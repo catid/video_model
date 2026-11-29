@@ -7346,6 +7346,12 @@ def set_all_nvfp4_enabled(model: nn.Module, enabled: bool) -> dict[str, int]:
                     ring = getattr(orig, attr, None)
                     if isinstance(ring, torch.Tensor):
                         reset_nvfp4_amax_ring(ring)
+                        if attr == "_nvfp4_amax_ring":
+                            try:
+                                from second_opt.vos import nvfp4_mlp as _native_nv4m
+                                _native_nv4m.reset_nvfp4_amax_ring(ring)
+                            except Exception:
+                                pass
             mlp_toggled += 1
     qkv_toggled = set_wave7_nvfp4_qkv_enabled(model, en)
     return {"mlp_toggled": mlp_toggled, "qkv_toggled": qkv_toggled, "total": mlp_toggled + qkv_toggled}

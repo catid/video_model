@@ -93,6 +93,8 @@ from .nvfp4_fused_relu2 import _is_checkpoint_recomputing
 S15_SITE_Q: int = 0
 S15_SITE_K: int = 1
 S15_SITE_V: int = 2
+S15_STATIC_TRAIN_LS: frozenset[int] = STATIC_TRAIN_LS | frozenset({12808, 25608})
+S15_STATIC_KV_LS: frozenset[int] = STATIC_ASYM_KV_LS | frozenset({2824, 3272, 4408, 4872, 5080, 7608})
 S15_SITE_DO: int = 3
 S15_RING_NUM_SITES: int = 4
 S15_RING_SLOTS: int = 6  # [hist0, hist1, hist2, hist3, cur_max, next_amax]
@@ -114,7 +116,7 @@ _S15_RING_FINALIZERS: dict[int, weakref.finalize] = {}
 _S15_RING_TOKENS: dict[int, Any] = {}
 
 _ENABLE_S15_FAST_TRITON_LAUNCH: bool = True
-_S15_TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any]] = {}
+_S15_TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any, Any]] = {}
 _S15_FWD_UIDS = (ctypes.c_int64 * 14)(1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17)
 _S15_BWD_UIDS = (ctypes.c_int64 * 27)(
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
@@ -223,7 +225,7 @@ def _s15_fast_triton_launch(
     aligned_16 = all((not isinstance(a, torch.Tensor)) or ((a.data_ptr() & 15) == 0) for a in runtime_args)
     entry = _S15_TRITON_CK_CACHE.get(cache_key) if (_ENABLE_S15_FAST_TRITON_LAUNCH and aligned_16) else None
     if entry is not None and not _s15_has_triton_hooks():
-        run_fn, fn_handle, packed_meta = entry
+        run_fn, fn_handle, packed_meta, _ck = entry
         g0 = grid[0]
         g1 = grid[1] if len(grid) > 1 else 1
         g2 = grid[2] if len(grid) > 2 else 1
@@ -246,7 +248,12 @@ def _s15_fast_triton_launch(
         and hasattr(ck, "function")
         and hasattr(ck, "packed_metadata")
     ):
-        _S15_TRITON_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata)
+        _S15_TRITON_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata, ck)
+
+
+def get_s15_compiled_kernels() -> dict[Any, Any]:
+    """Return cached Triton CompiledKernel objects for `sm_103` spill/SMEM hardware auditing."""
+    return {k: v[3] for k, v in _S15_TRITON_CK_CACHE.items()}
 
 
 def _cast_cuda_autocast_fp(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
@@ -795,6 +802,80 @@ if _HAS_TRITON:
             qv = tl.clamp(xv * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
             tl.store(out_fp8_ptr + idx, qv, mask=m)
             base += stride
+
+        if UPDATE_NEXT:
+            tl.atomic_max(ring_ptr + 3 * 6 + 5, tl.cast(local_max, tl.int32, bitcast=True))
+
+    @triton.jit
+    def _s15_fp8_do_delayed_quant_strided_kernel(
+        do_ptr,          # [B, H, L_q, D] bf16/fp16 strided (stride(-1) == 1, e.g., BLHD-strided from wo bwd!)
+        ring_ptr,        # [4, 6] int32 delayed-amax ring (site 3!)
+        qkv_scales_ptr,  # [4] f32 (`qkv_scales[3] == amax_v`, 16B-aligned base pointer!)
+        out_fp8_ptr,     # [B, H, L_q, D] fp8e4m3 strided (target BHLD or BLHD layout, stride(-1) == 1!)
+        bwd_scales_ptr,  # [3] f32: [s_do, scale_dp, descale_dp]
+        src_sb, src_sh, src_sl,
+        dst_sb, dst_sh, dst_sl,
+        B,
+        H,
+        L_q,
+        n_tiles_l,
+        hr_do,
+        sm_ds_coef,
+        D: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+        UPDATE_NEXT: tl.constexpr,
+    ):
+        """`S15b` Persistent Zero-Copy Strided 1-Pass Delayed-Amax `dO (BLHD <-> BHLD) -> FP8 E4M3`."""
+        pid = tl.program_id(0).to(tl.int64)
+        n_progs = tl.num_programs(0).to(tl.int64)
+        H64 = tl.full((), H, tl.int64)
+        L64 = tl.full((), L_q, tl.int64)
+        ntl64 = tl.full((), n_tiles_l, tl.int64)
+        total_tiles = tl.full((), B, tl.int64) * H64 * ntl64
+        ssb = tl.full((), src_sb, tl.int64)
+        ssh = tl.full((), src_sh, tl.int64)
+        ssl = tl.full((), src_sl, tl.int64)
+        dsb = tl.full((), dst_sb, tl.int64)
+        dsh = tl.full((), dst_sh, tl.int64)
+        dsl = tl.full((), dst_sl, tl.int64)
+
+        raw_i = tl.load(ring_ptr + 3 * 6 + 4)
+        amax_do = tl.maximum(
+            tl.where(raw_i > 0, tl.cast(raw_i, tl.float32, bitcast=True) * hr_do, 0.5),
+            1e-12,
+        )
+        s_do = amax_do * (1.0 / 448.0)
+        inv_scale = 448.0 / amax_do
+
+        if pid == 0:
+            amax_v = tl.load(qkv_scales_ptr + 3)
+            est_ds = tl.clamp(amax_do * amax_v * sm_ds_coef, 1e-20, 1e20)
+            tl.store(bwd_scales_ptr + 0, s_do)
+            tl.store(bwd_scales_ptr + 1, 448.0 / est_ds)
+            tl.store(bwd_scales_ptr + 2, est_ds * (1.0 / 448.0))
+
+        l_local = tl.arange(0, BLOCK_L).to(tl.int64)
+        d_offs = tl.arange(0, D).to(tl.int64)
+        local_max = tl.full((), 0.0, dtype=tl.float32)
+
+        t_idx = pid
+        while t_idx < total_tiles:
+            bh = t_idx // ntl64
+            tl_id = t_idx % ntl64
+            b = bh // H64
+            h = bh % H64
+            l_offs = tl_id * BLOCK_L + l_local
+            m = (l_offs < L64)[:, None]
+            src_offs = b * ssb + h * ssh + l_offs[:, None] * ssl + d_offs[None, :]
+            dst_offs = b * dsb + h * dsh + l_offs[:, None] * dsl + d_offs[None, :]
+            xv = tl.load(do_ptr + src_offs, mask=m, other=0.0).to(tl.float32)
+            if UPDATE_NEXT:
+                ax = tl.abs(xv)
+                ax = tl.where(m, tl.where(ax == ax, tl.minimum(ax, 3.4e38), 3.4e38), 0.0)
+                local_max = tl.maximum(local_max, tl.max(ax))
+            qv = tl.clamp(xv * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
+            tl.store(out_fp8_ptr + dst_offs, qv, mask=m)
+            t_idx += n_progs
 
         if UPDATE_NEXT:
             tl.atomic_max(ring_ptr + 3 * 6 + 5, tl.cast(local_max, tl.int32, bitcast=True))
@@ -1686,33 +1767,86 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
     if o_c.stride() != q_fp8.stride():
         o_c = o_c.transpose(1, 2).contiguous().transpose(1, 2) if q_is_blhd else o_c.contiguous()
     do_c = do.to(dtype=out_dtype) if do.dtype != out_dtype else do
-    if do_c.stride() != q_fp8.stride():
-        do_c = do_c.transpose(1, 2).contiguous().transpose(1, 2) if q_is_blhd else do_c.contiguous()
 
     qkv_sc = qkv_scales.contiguous()
     stats_c = stats.contiguous()
     sm_ds_coef = float(sm_scale) * float(ds_scale_coef)
 
-    # 1. 1-Pass Delayed-Amax `dO -> FP8` (ZERO double-read!) or Step-0 exact seed
+    # 1. 1-Pass Delayed-Amax `dO -> FP8` (ZERO double-read + S15b ZERO-COPY strided BLHD<->BHLD!) or Step-0 seed
     if _HAS_TRITON and q_in.is_cuda and is_cudnn_fp8_sdpa_available(dev):
         if use_delayed_do:
-            do_src = (do_c.transpose(1, 2) if q_is_blhd else do_c).reshape(-1)
             do_fp8 = _alloc_fp8_sdpa_tensor(B, H, L_q, D, dev, out_bhld=(not q_is_blhd))
-            do_dst = (do_fp8.transpose(1, 2) if q_is_blhd else do_fp8).reshape(-1)
             bwd_scales = torch.empty((3,), device=dev, dtype=torch.float32)
-            N_do = int(do_src.numel())
-            BLOCK_DO = 8192
-            n_b_do = min(triton.cdiv(N_do, BLOCK_DO), 320)
-            ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), _s15_int_spec_tag(N_do))
-            _s15_fast_triton_launch(
-                _s15_fp8_do_delayed_quant_kernel,
-                ck_do,
-                (n_b_do,),
-                (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef),
-                {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "num_warps": 8},
-                dev,
-            )
+            if do_c.stride() == q_fp8.stride():
+                do_src = (do_c.transpose(1, 2) if q_is_blhd else do_c).reshape(-1)
+                do_dst = (do_fp8.transpose(1, 2) if q_is_blhd else do_fp8).reshape(-1)
+                N_do = int(do_src.numel())
+                BLOCK_DO = 8192
+                n_b_do = min(triton.cdiv(N_do, BLOCK_DO), 320)
+                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), _s15_int_spec_tag(N_do))
+                _s15_fast_triton_launch(
+                    _s15_fp8_do_delayed_quant_kernel,
+                    ck_do,
+                    (n_b_do,),
+                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef),
+                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "num_warps": 8},
+                    dev,
+                )
+            elif do_c.stride(-1) == 1 and D in (64, 128, 256):
+                # S15b: Persistent strided 1-pass quant reading BLHD/BHLD `dO` directly into `do_fp8` (ZERO .contiguous()!)
+                src_sb, src_sh, src_sl, _ = do_c.stride()
+                dst_sb, dst_sh, dst_sl, _ = do_fp8.stride()
+                BLOCK_L = 32
+                n_tiles_l = triton.cdiv(L_q, BLOCK_L)
+                n_progs_do = min(B * H * n_tiles_l, 512)
+                ck_dos = (
+                    "s15_do_strided",
+                    dev.index,
+                    do_c.dtype,
+                    D,
+                    bool(update_next_do),
+                    _s15_int_spec_tag(src_sb),
+                    _s15_int_spec_tag(src_sh),
+                    _s15_int_spec_tag(src_sl),
+                    _s15_int_spec_tag(dst_sb),
+                    _s15_int_spec_tag(dst_sh),
+                    _s15_int_spec_tag(dst_sl),
+                    _s15_int_spec_tag(B),
+                    _s15_int_spec_tag(H),
+                    _s15_int_spec_tag(L_q),
+                    _s15_int_spec_tag(n_tiles_l),
+                )
+                _s15_fast_triton_launch(
+                    _s15_fp8_do_delayed_quant_strided_kernel,
+                    ck_dos,
+                    (n_progs_do,),
+                    (
+                        do_c, amax_ring, qkv_sc, do_fp8, bwd_scales,
+                        src_sb, src_sh, src_sl, dst_sb, dst_sh, dst_sl,
+                        B, H, L_q, n_tiles_l, float(hr_do), sm_ds_coef,
+                    ),
+                    {"D": D, "BLOCK_L": BLOCK_L, "UPDATE_NEXT": bool(update_next_do), "num_warps": 4},
+                    dev,
+                )
+            else:
+                do_m = do_c.transpose(1, 2).contiguous().transpose(1, 2) if q_is_blhd else do_c.contiguous()
+                do_src = (do_m.transpose(1, 2) if q_is_blhd else do_m).reshape(-1)
+                do_dst = (do_fp8.transpose(1, 2) if q_is_blhd else do_fp8).reshape(-1)
+                N_do = int(do_src.numel())
+                BLOCK_DO = 8192
+                n_b_do = min(triton.cdiv(N_do, BLOCK_DO), 320)
+                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), _s15_int_spec_tag(N_do))
+                _s15_fast_triton_launch(
+                    _s15_fp8_do_delayed_quant_kernel,
+                    ck_do,
+                    (n_b_do,),
+                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef),
+                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "num_warps": 8},
+                    dev,
+                )
         else:
+            if do_c.stride() != q_fp8.stride():
+                do_c = do_c.transpose(1, 2).contiguous().transpose(1, 2) if q_is_blhd else do_c.contiguous()
             do_fp8, bwd_scales = _quantize_do_fp8_fused(do_c, qkv_sc.narrow(0, 3, 1), sm_ds_coef)
             if seed_do_ring and amax_ring.numel() >= S15_RING_NUM_SITES * S15_RING_SLOTS:
                 _s15_seed_ring_from_do_scales_kernel[(1,)](bwd_scales, amax_ring, num_warps=1)
@@ -2371,11 +2505,13 @@ def _s15_asym_forward_from_qkv(
         return out
 
     orig_fn = getattr(self, "_orig_s15_forward_from_asym_qkv")
+    extra_kw = {"bhld_wo_fn": bhld_wo_fn} if bhld_wo_fn is not None else {}
     return orig_fn(
         q, k, v,
         B=B, L_q=L_q, thw=thw, kv_hw=kv_hw, is_5d=is_5d,
         n_prefix_tokens=n_prefix_tokens, return_kv=return_kv,
         v0_resid=v0_resid, v_resid_lambda=v_resid_lambda,
+        **extra_kw,
     )
 
 
@@ -2473,6 +2609,7 @@ def _s15_generic_forward_from_qkv(
             B=B, L=L, thw=thw, is_5d=is_5d, is_causal=is_causal,
             attn_mask=attn_mask, n_prefix_tokens=n_prefix_tokens,
             return_kv=return_kv, v0_resid=v0_resid, v_resid_lambda=v_resid_lambda,
+            **extra_kw,
         )
     return orig_fn(
         q_in, k_in, v_in,
@@ -2486,8 +2623,8 @@ def _s15_generic_forward_from_qkv(
 def patch_fa3d_fused_fp8_sdpa(
     model: nn.Module,
     *,
-    static_train_ls: frozenset[int] | set[int] | tuple[int, ...] = STATIC_TRAIN_LS,
-    static_kv_ls: frozenset[int] | set[int] | tuple[int, ...] = STATIC_ASYM_KV_LS | frozenset({2824, 4872}),
+    static_train_ls: frozenset[int] | set[int] | tuple[int, ...] = S15_STATIC_TRAIN_LS,
+    static_kv_ls: frozenset[int] | set[int] | tuple[int, ...] = S15_STATIC_KV_LS,
     use_delayed_amax: bool = True,
     headrooms: tuple[float, float, float, float] = DEFAULT_S15_HEADROOMS,
     ds_scale_coef: float = 0.25,
