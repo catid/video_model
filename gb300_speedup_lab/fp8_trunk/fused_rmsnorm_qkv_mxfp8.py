@@ -1671,6 +1671,8 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
             return False, False
         if not isinstance(self.mlp, VOSMLP) or self.mlp.w3 is not None:
             return False, False
+        if getattr(self.mlp, "_skip_fused_norm2_mxfp8", False):
+            return False, False
         if _has_module_hooks(self.norm2) or _has_module_hooks(self.mlp):
             return False, False
         w1 = self.mlp.w1

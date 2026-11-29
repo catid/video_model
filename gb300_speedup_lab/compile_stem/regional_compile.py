@@ -171,6 +171,10 @@ def configure_dynamo_for_regional_compile(
         pass
     # Pre-warm lazy `_CORR_KERNELS_MOD` global before Dynamo traces any region
     _vos_models._get_corr_kernels()
+    # Lock PyTorch 2.15 internal `cuda_matmul_precision` from "unset" -> explicit before tracing,
+    # eliminating a spurious 1-time Step-1 recompile when `it_cancels.no_tf32()` toggles `allow_tf32`.
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = bool(torch.backends.cuda.matmul.allow_tf32)
 
 
 def patch_channels_last_1x1(model: nn.Module) -> int:

@@ -910,3 +910,552 @@ def test_end_to_end_corrgdn2_patched_optimizer_and_cooldown() -> None:
 
     assert unpatch_trunk_fused_rmsnorm_mxfp8(model) == 4
     assert unpatch_vos_mlp_fused_relu2(model) == 4
+
+
+# =============================================================================
+# 7. Milestone 2a Tests: `fa3d_fused_prep.py` (Q/K Norm + RoPE + v0_resid + BHLD->BLC MXFP8)
+# =============================================================================
+
+
+@pytest.mark.parametrize("out_bhld", [False, True])
+@pytest.mark.parametrize("n_prefix", [0, 8])
+@pytest.mark.parametrize("v0_mode", ["none", "fixed", "scalar", "per_head"])
+def test_fa3d_qkv_prep_fwd_bwd_exact_parity(out_bhld: bool, n_prefix: int, v0_mode: str):
+    """Verify `vos_fa3d_qkv_prep_v1` fwd+bwd exact parity vs reference across layouts & v0_resid modes."""
+    from second_opt.vos.attention_3d import _apply_norm_and_3d_rope
+    from gb300_speedup_lab.fp8_trunk.fa3d_fused_prep import vos_fa3d_qkv_prep_v1
+
+    device = torch.device("cuda")
+    torch.manual_seed(2026 + int(out_bhld) * 17 + n_prefix)
+    B, L, H_Q, H_KV, D = 2, n_prefix + 64, 8, 4, 128  # includes GQA (H_Q != H_KV)!
+    q0 = (torch.randn(B, L, H_Q, D, device=device, dtype=torch.bfloat16) * 0.6).requires_grad_(True)
+    k0 = (torch.randn(B, L, H_KV, D, device=device, dtype=torch.bfloat16) * 0.6).requires_grad_(True)
+    v0_in = (torch.randn(B, L, H_KV, D, device=device, dtype=torch.bfloat16) * 0.6).requires_grad_(True)
+    qw0 = (torch.ones(D, device=device, dtype=torch.float32) + 0.1 * torch.randn(D, device=device)).requires_grad_(True)
+    kw0 = (torch.ones(D, device=device, dtype=torch.float32) + 0.1 * torch.randn(D, device=device)).requires_grad_(True)
+
+    angles = torch.randn(L - n_prefix, D // 2, device=device, dtype=torch.float32)
+    cos = torch.cos(angles)
+    sin = torch.sin(angles)
+
+    if v0_mode == "none":
+        v0_res0, lam0 = None, None
+    elif v0_mode == "fixed":
+        v0_res0 = (torch.randn(B, L, H_KV, D, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+        lam0 = None
+    elif v0_mode == "scalar":
+        v0_res0 = (torch.randn(B, L, H_KV, D, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+        lam0 = torch.tensor(0.35, device=device, dtype=torch.float32, requires_grad=True)
+    else:
+        v0_res0 = (torch.randn(B, L, H_KV, D, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+        lam0 = (torch.randn(H_KV, device=device, dtype=torch.float32) * 0.5).requires_grad_(True)
+
+    # Reference path
+    q_r, k_r, v_r = [t.detach().clone().requires_grad_(True) for t in (q0, k0, v0_in)]
+    qw_r, kw_r = qw0.detach().clone().requires_grad_(True), kw0.detach().clone().requires_grad_(True)
+    v0_r = v0_res0.detach().clone().requires_grad_(True) if v0_res0 is not None else None
+    lam_r = lam0.detach().clone().requires_grad_(True) if lam0 is not None else None
+
+    qo_r = _apply_norm_and_3d_rope(q_r, qw_r, cos, sin, 1e-6, False, n_prefix)
+    ko_r = _apply_norm_and_3d_rope(k_r, kw_r, cos, sin, 1e-6, False, n_prefix)
+    if v0_r is not None:
+        if lam_r is None:
+            vo_r = (0.5 * v_r.float() + 0.5 * v0_r.float()).to(v_r.dtype)
+        else:
+            l_s = torch.sigmoid(lam_r.float()).view(1, 1, -1 if lam_r.ndim == 1 else 1, 1)
+            vo_r = ((1.0 - l_s) * v_r.float() + l_s * v0_r.float()).to(v_r.dtype)
+    else:
+        vo_r = v_r
+    if out_bhld:
+        qo_r, ko_r, vo_r = qo_r.transpose(1, 2).contiguous(), ko_r.transpose(1, 2).contiguous(), vo_r.transpose(1, 2).contiguous()
+
+    # Fused Triton path
+    qo_f, ko_f, vo_f = vos_fa3d_qkv_prep_v1(
+        q0, k0, v0_in,
+        q_norm_w=qw0, k_norm_w=kw0,
+        cos=cos, sin=sin,
+        v0_resid=v0_res0, v_resid_lambda=lam0,
+        eps=1e-6, n_prefix_tokens=n_prefix, out_bhld=out_bhld,
+    )
+    assert qo_f.shape == qo_r.shape and ko_f.shape == ko_r.shape and vo_f.shape == vo_r.shape
+    assert _rel_l2(qo_f, qo_r) < 6e-3 and _cos_sim(qo_f, qo_r) > 0.99995
+    assert _rel_l2(ko_f, ko_r) < 6e-3 and _cos_sim(ko_f, ko_r) > 0.99995
+    assert _rel_l2(vo_f, vo_r) < 6e-3 and _cos_sim(vo_f, vo_r) > 0.99995
+
+    # Test with non-contiguous transposed upstream grads (exact cuDNN SDPA backward stride pattern!)
+    dq = torch.randn_like(qo_r)
+    dk = torch.randn_like(ko_r)
+    dv = torch.randn_like(vo_r)
+    if not out_bhld:
+        # Simulate BHLD-contiguous grad transposed back to BLHD
+        dq = dq.transpose(1, 2).contiguous().transpose(1, 2)
+        dk = dk.transpose(1, 2).contiguous().transpose(1, 2)
+        dv = dv.transpose(1, 2).contiguous().transpose(1, 2)
+
+    (qo_r * dq).sum().add((ko_r * dk).sum()).add((vo_r * dv).sum()).backward()
+    (qo_f * dq).sum().add((ko_f * dk).sum()).add((vo_f * dv).sum()).backward()
+
+    assert _rel_l2(q0.grad, q_r.grad) < 6e-3 and _cos_sim(q0.grad, q_r.grad) > 0.99995
+    assert _rel_l2(k0.grad, k_r.grad) < 6e-3 and _cos_sim(k0.grad, k_r.grad) > 0.99995
+    assert _rel_l2(v0_in.grad, v_r.grad) < 6e-3 and _cos_sim(v0_in.grad, v_r.grad) > 0.99995
+    assert _rel_l2(qw0.grad, qw_r.grad) < 6e-3 and _cos_sim(qw0.grad, qw_r.grad) > 0.99995
+    assert _rel_l2(kw0.grad, kw_r.grad) < 6e-3 and _cos_sim(kw0.grad, kw_r.grad) > 0.99995
+    if v0_res0 is not None:
+        assert _rel_l2(v0_res0.grad, v0_r.grad) < 6e-3 and _cos_sim(v0_res0.grad, v0_r.grad) > 0.99995
+    if lam0 is not None:
+        assert _rel_l2(lam0.grad, lam_r.grad) < 6e-3
+
+
+def test_fa3d_qkv_prep_bug29_regressions_and_faketensor():
+    """Regression tests for #29 audit fixes: None upstream grad, FP32 under autocast, FakeTensorMode."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from gb300_speedup_lab.fp8_trunk.fa3d_fused_prep import (
+        _vos_fa3d_qkv_prep_v1_fwd,
+        vos_fa3d_qkv_prep_v1,
+    )
+
+    device = torch.device("cuda")
+    B, L, H, D = 2, 40, 4, 128
+    q = torch.randn(B, L, H, D, device=device, dtype=torch.float32, requires_grad=True)
+    k = torch.randn(B, L, H, D, device=device, dtype=torch.float32, requires_grad=True)
+    v = torch.randn(B, L, H, D, device=device, dtype=torch.float32, requires_grad=True)
+    qw = torch.ones(D, device=device, dtype=torch.float32, requires_grad=True)
+    kw = torch.ones(D, device=device, dtype=torch.float32, requires_grad=True)
+
+    # 1. Under autocast(bf16) with process_v=False (v0_resid=None, out_bhld=False): v_out must match q_out dtype!
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        qo, ko, vo = vos_fa3d_qkv_prep_v1(q, k, v, q_norm_w=qw, k_norm_w=kw, out_bhld=False)
+        assert qo.dtype == torch.bfloat16
+        assert ko.dtype == torch.bfloat16
+        assert vo.dtype == torch.bfloat16, f"Expected vo bf16 under autocast, got {vo.dtype}"
+        # 2. Upstream loss depending ONLY on qo (grad_k=None, grad_v=None) must NOT crash in backward!
+        qo.float().square().mean().backward()
+    assert q.grad is not None and torch.isfinite(q.grad).all()
+    assert qw.grad is not None and torch.isfinite(qw.grad).all()
+
+    # 3. FakeTensorMode + no aliasing under autocast
+    empty = torch.empty((0,), device=device, dtype=torch.float32)
+    with FakeTensorMode() as mode:
+        fq = mode.from_tensor(torch.randn(B, L, H, D, device=device, dtype=torch.float32))
+        fk = mode.from_tensor(torch.randn(B, L, H, D, device=device, dtype=torch.float32))
+        fv = mode.from_tensor(torch.randn(B, L, H, D, device=device, dtype=torch.float32))
+        fqw = mode.from_tensor(torch.ones(D, device=device, dtype=torch.float32))
+        fkw = mode.from_tensor(torch.ones(D, device=device, dtype=torch.float32))
+        fe = mode.from_tensor(empty)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            outs = _vos_fa3d_qkv_prep_v1_fwd(
+                fq, fk, fv, fe, fqw, fkw, fe, fe, fe,
+                1e-6, 0, True, True, False, False, False, False, False,
+            )
+            assert outs[0].dtype == torch.bfloat16
+            assert outs[1].dtype == torch.bfloat16
+            assert outs[3].dtype == torch.float32  # rstd stays FP32!
+
+
+@pytest.mark.parametrize("bhld_contig", [True, False])
+def test_mxfp8_quant_bhld_to_blc_bit_exact_and_out_proj(bhld_contig: bool):
+    """Verify `mxfp8_quant_bhld_to_blc_v1` is bit-exact vs `quantize_mxfp8_swizzled` & parity on `wo`."""
+    from second_opt.vos.fp8_linear import quantize_mxfp8_swizzled
+    from gb300_speedup_lab.fp8_trunk.fa3d_fused_prep import (
+        fused_bhld_out_proj_mxfp8,
+        mxfp8_quant_bhld_to_blc_v1,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(77 + int(bhld_contig))
+    B, H, L, D = 2, 8, 136, 128  # non-128-multiple B*L=272!
+    if bhld_contig:
+        attn = torch.randn(B, H, L, D, device=device, dtype=torch.bfloat16)
+    else:
+        # BLHD transposed to BHLD (exact cuDNN SDPA output layout!)
+        attn = torch.randn(B, L, H, D, device=device, dtype=torch.bfloat16).transpose(1, 2)
+
+    attn_2d = attn.transpose(1, 2).reshape(B * L, H * D).contiguous()
+    qr_ref, sr_ref, qc_ref, sc_ref = quantize_mxfp8_swizzled(attn_2d, False, True)
+    qr_fus, sr_fus, qc_fus, sc_fus = mxfp8_quant_bhld_to_blc_v1(attn, True)
+
+    assert torch.equal(qr_fus.view(torch.uint8), qr_ref.view(torch.uint8))
+    assert torch.equal(sr_fus.view(torch.uint8), sr_ref.view(torch.uint8))
+    assert torch.equal(qc_fus.view(torch.uint8), qc_ref.view(torch.uint8))
+    assert torch.equal(sc_fus.view(torch.uint8), sc_ref.view(torch.uint8))
+
+    # Full fused_bhld_out_proj_mxfp8 fwd+bwd parity vs FP8Linear
+    wo = FP8Linear(H * D, H * D, bias=False, fp8_cfg=FP8Config(enabled=True, recipe="mxfp8", min_m=128, min_dim=512)).to(device)
+    a_r = attn.detach().clone().requires_grad_(True)
+    a_f = attn.detach().clone().requires_grad_(True)
+    w_r = wo.weight.detach().clone().requires_grad_(True)
+    w_f = wo.weight.detach().clone().requires_grad_(True)
+    dy = torch.randn(B, L, H * D, device=device, dtype=torch.bfloat16)
+
+    wo.weight = nn.Parameter(w_r)
+    y_r = wo(a_r.transpose(1, 2).reshape(B, L, H * D))
+    y_r.backward(dy)
+
+    y_f = fused_bhld_out_proj_mxfp8(a_f, w_f)
+    y_f.backward(dy)
+    assert _rel_l2(y_f, y_r) < 1e-4
+    assert _rel_l2(a_f.grad, a_r.grad) < 1e-4
+    assert _rel_l2(w_f.grad, wo.weight.grad) < 1e-4
+
+
+@pytest.mark.parametrize("patch_order", ["m1_then_m2a", "m2a_then_m1"])
+def test_fa3d_fused_prep_stacks_with_m1_and_cooldown(patch_order: str):
+    """Verify `patch_fa3d_fused_prep` stacks cleanly with M1 in BOTH orders, supports bias fallback & cooldown."""
+    from second_opt.vos.attention_3d import FlashAttention3D
+    from gb300_speedup_lab.fp8_trunk.fa3d_fused_prep import (
+        FusedPrepFlashAttention3D,
+        patch_fa3d_fused_prep,
+        unpatch_fa3d_fused_prep,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(99)
+    B, T, Hp, Wp, C = 2, 4, 8, 8, 512
+    blk_ref = VOSHybridBlock(
+        d_model=C, d_ff=1024, kind="A", l_cache=(T, Hp, Wp), mlp_type="relu2",
+        head_dim=128, qk_norm=True, use_3d_rope=True, temporal_rope=False,
+        rope_mode="2d_spatial", fov_norm_rope=True, film_mode="none", use_value_resid=True,
+    ).to(device)
+    cfg = FP8Config(enabled=True, recipe="mxfp8", min_m=256, min_dim=512, fp8_eval=False)
+    for role in ("wq", "wk", "wv", "wo"):
+        setattr(blk_ref.mixer, role, FP8Linear.from_linear(getattr(blk_ref.mixer, role), cfg))
+    blk_ref.mlp.w1 = FP8Linear.from_linear(blk_ref.mlp.w1, cfg)
+    blk_ref.mlp.w2 = FP8Linear.from_linear(blk_ref.mlp.w2, cfg)
+    blk_fus = copy.deepcopy(blk_ref)
+
+    if patch_order == "m1_then_m2a":
+        patch_trunk_fused_rmsnorm_mxfp8(blk_fus, fuse_norm2=True)
+        stats = patch_fa3d_fused_prep(blk_fus)
+    else:
+        stats = patch_fa3d_fused_prep(blk_fus)
+        patch_trunk_fused_rmsnorm_mxfp8(blk_fus, fuse_norm2=True)
+    assert stats["patched"] == 1
+    assert isinstance(blk_fus.mixer, FusedPrepFlashAttention3D)
+
+    # Bias fallback check (#29)
+    fa_bias = FlashAttention3D(512, n_heads=4, head_dim=128, qk_norm=True, use_3d_rope=True, backend="triton").to(device)
+    fa_bias.wo = FP8Linear(512, 512, bias=True, fp8_cfg=FP8Config(enabled=True, recipe="mxfp8", min_m=128, min_dim=256)).to(device)
+    patch_fa3d_fused_prep(fa_bias)
+    assert not fa_bias._can_use_fused_wo_mxfp8(torch.randn(2, 4, 128, 128, device=device, dtype=torch.bfloat16), 256)
+
+    # Full stacked fwd+bwd parity under autocast + BF16 cooldown
+    x_r = (torch.randn(B, T, Hp, Wp, C, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    x_f = x_r.detach().clone().requires_grad_(True)
+    reg_r = (torch.randn(B, 8, C, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    reg_f = reg_r.detach().clone().requires_grad_(True)
+    v0_r = (torch.randn(B, 8 + T * Hp * Wp, 4, 128, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    v0_f = v0_r.detach().clone().requires_grad_(True)
+    dy = torch.randn(B, T, Hp, Wp, C, device=device, dtype=torch.bfloat16)
+
+    for fp8_on in (True, False):
+        set_fp8_enabled(blk_ref, fp8_on)
+        set_fp8_enabled(blk_fus, fp8_on)
+        x_r.grad = x_f.grad = reg_r.grad = reg_f.grad = v0_r.grad = v0_f.grad = None
+        for p in list(blk_ref.parameters()) + list(blk_fus.parameters()):
+            p.grad = None
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            yr, rgr = blk_ref(x_r, registers=reg_r, v0_resid=v0_r)
+            yf, rgf = blk_fus(x_f, registers=reg_f, v0_resid=v0_f)
+        (yr * dy).sum().add(rgr.sum() * 0.1).backward()
+        (yf * dy).sum().add(rgf.sum() * 0.1).backward()
+        assert _cos_sim(yf, yr) > (0.998 if fp8_on else 0.9999)
+        assert _cos_sim(x_f.grad, x_r.grad) > (0.997 if fp8_on else 0.9999)
+        assert _cos_sim(v0_f.grad, v0_r.grad) > (0.997 if fp8_on else 0.9999)
+
+    assert unpatch_fa3d_fused_prep(blk_fus) == 1
+    assert unpatch_trunk_fused_rmsnorm_mxfp8(blk_fus) == 1
+
+
+# =============================================================================
+# 7b. Milestone 2b Tests: `triton_fp8_fa_sm103.py` (TMA + tl.dot_scaled MXFP8 FA)
+# =============================================================================
+
+
+@pytest.mark.parametrize("L", [520, 4616])
+def test_triton_fp8_fa_sm103_fwd_bwd_parity(L: int):
+    """Verify `triton_fp8_fa_sm103` fwd+bwd parity vs cuDNN SDPA (including non-128-multiple L!)."""
+    from gb300_speedup_lab.fp8_trunk.triton_fp8_fa_sm103 import triton_fp8_fa_sm103
+
+    device = torch.device("cuda")
+    torch.manual_seed(606 + L)
+    B, H, D = 1, 8, 128
+    q0 = (torch.randn(B, H, L, D, device=device, dtype=torch.bfloat16) * 0.6).requires_grad_(True)
+    # Add non-zero K mean (+0.7) to exercise K-mean smoothing exact softmax identity in fwd & bwd!
+    k0 = (torch.randn(B, H, L, D, device=device, dtype=torch.bfloat16) * 0.6 + 0.7).requires_grad_(True)
+    v0 = (torch.randn(B, H, L, D, device=device, dtype=torch.bfloat16) * 0.6).requires_grad_(True)
+    do = torch.randn(B, H, L, D, device=device, dtype=torch.bfloat16)
+
+    qr, kr, vr = [t.detach().clone().requires_grad_(True) for t in (q0, k0, v0)]
+    o_r = F.scaled_dot_product_attention(qr, kr, vr)
+    (o_r * do).sum().backward()
+
+    o_f = triton_fp8_fa_sm103(q0, k0, v0)
+    (o_f * do).sum().backward()
+
+    assert o_f.shape == o_r.shape and o_f.dtype == torch.bfloat16
+    assert torch.isfinite(o_f).all()
+    assert _cos_sim(o_f, o_r) > 0.998, f"L={L} o_cos={_cos_sim(o_f, o_r):.6f}"
+    assert _cos_sim(q0.grad, qr.grad) > 0.996, f"L={L} dq_cos={_cos_sim(q0.grad, qr.grad):.6f}"
+    assert _cos_sim(k0.grad, kr.grad) > 0.996, f"L={L} dk_cos={_cos_sim(k0.grad, kr.grad):.6f}"
+    assert _cos_sim(v0.grad, vr.grad) > 0.997, f"L={L} dv_cos={_cos_sim(v0.grad, vr.grad):.6f}"
+
+
+def test_triton_fp8_fa_sm103_static_guard_cooldown_and_faketensor():
+    """Verify strict STATIC_TRAIN_LS guard, variable-aspect val/eval/cooldown cuDNN fallback,
+    AutocastCUDA + FakeTensorMode compliance, and clean patch/unpatch.
+    """
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from second_opt.vos.attention_3d import FlashAttention3D
+    from second_opt.vos.fp8_linear import replace_linear_with_fp8
+    from gb300_speedup_lab.fp8_trunk.triton_fp8_fa_sm103 import (
+        STATIC_TRAIN_LS,
+        _triton_fp8_fa_sm103_fwd_op,
+        patch_fa3d_triton_fp8,
+        unpatch_fa3d_triton_fp8,
+    )
+    fa_mod = sys.modules["gb300_speedup_lab.fp8_trunk.triton_fp8_fa_sm103"]
+
+    device = torch.device("cuda")
+    assert 4616 in STATIC_TRAIN_LS and 8200 in STATIC_TRAIN_LS and 16392 in STATIC_TRAIN_LS
+    assert 6152 not in STATIC_TRAIN_LS  # variable-aspect 384x512 val MUST fall back to cuDNN!
+
+    # 1. FakeTensorMode + AutocastCUDA
+    with FakeTensorMode() as mode:
+        fq = mode.from_tensor(torch.randn(1, 4, 256, 128, device=device, dtype=torch.float32))
+        fk = mode.from_tensor(torch.randn(1, 4, 256, 128, device=device, dtype=torch.float32))
+        fv = mode.from_tensor(torch.randn(1, 4, 256, 128, device=device, dtype=torch.float32))
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            outs = _triton_fp8_fa_sm103_fwd_op(fq, fk, fv, 128.0 ** -0.5, True)
+            assert outs[0].dtype == torch.bfloat16 and outs[0].shape == (1, 4, 256, 128)
+            assert outs[1].dtype == torch.float32  # lse2 stays FP32!
+
+    # 2. Strict static training shape guard & eager cuDNN fallback verification
+    fa = FlashAttention3D(512, n_heads=4, head_dim=128, qk_norm=True, use_3d_rope=True, backend="triton").to(device)
+    replace_linear_with_fp8(fa, FP8Config(enabled=True, recipe="mxfp8", min_m=256, min_dim=256))
+    stats = patch_fa3d_triton_fp8(fa, static_train_ls=(264,))
+    assert stats["patched"] == 1
+
+    called = {"count": 0}
+    orig_fn = fa_mod.triton_fp8_fa_sm103
+
+    def _spy(q, k, v, **kw):
+        called["count"] += 1
+        return orig_fn(q, k, v, **kw)
+
+    fa_mod.triton_fp8_fa_sm103 = _spy
+    try:
+        # (a) Static train shape L=264 (8 + 4*8*8) -> MUST invoke Triton FP8 FA!
+        fa.train()
+        x_stat = torch.randn(1, 264, 512, device=device, dtype=torch.bfloat16)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_stat = fa(x_stat, grid_thw=(4, 8, 8), n_prefix_tokens=8)
+        assert called["count"] == 1 and torch.isfinite(y_stat).all()
+
+        # (b) Variable-aspect shape L=200 (8 + 4*6*8) -> MUST fall back to cuDNN!
+        x_var = torch.randn(1, 200, 512, device=device, dtype=torch.bfloat16)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_var = fa(x_var, grid_thw=(4, 6, 8), n_prefix_tokens=8)
+        assert called["count"] == 1 and torch.isfinite(y_var).all()
+
+        # (c) Eval mode even on static shape L=264 -> MUST fall back to cuDNN!
+        fa.eval()
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            _ = fa(x_stat, grid_thw=(4, 8, 8), n_prefix_tokens=8)
+        assert called["count"] == 1
+
+        # (d) BF16 cooldown (set_fp8_enabled(False)) in train mode -> MUST fall back to cuDNN!
+        fa.train()
+        set_fp8_enabled(fa, False)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            _ = fa(x_stat, grid_thw=(4, 8, 8), n_prefix_tokens=8)
+        assert called["count"] == 1
+    finally:
+        fa_mod.triton_fp8_fa_sm103 = orig_fn
+
+    assert unpatch_fa3d_triton_fp8(fa) == 1
+    assert not hasattr(fa, "_sdpa_override")
+
+
+# =============================================================================
+# 8. Milestone 3 Tests: `nvfp4_mlp.py` (Native Blackwell NVFP4 + RHT + SR + Surgical Patcher)
+# =============================================================================
+
+
+def test_nvfp4_rht16_orthogonality_and_butterfly_exactness():
+    """Verify `get_rht16_matrix` is exact orthogonal (`Q @ Q^T == I`) and matches Triton butterfly."""
+    from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import (
+        _nvfp4_quant_dual_v1,
+        dequantize_nvfp4_reference,
+        get_rht16_matrix,
+    )
+
+    device = torch.device("cuda")
+    Q = get_rht16_matrix(device)
+    assert Q.shape == (16, 16)
+    eye_err = (Q @ Q.t() - torch.eye(16, device=device)).abs().max().item()
+    assert eye_err < 1e-6, f"RHT16 not orthogonal: max|Q@Q^T - I|={eye_err}"
+
+    torch.manual_seed(303)
+    for R, C in [(256, 256), (160, 192), (300, 128)]:
+        x = torch.randn(R, C, device=device, dtype=torch.bfloat16)
+        empty = x.new_empty((0,))
+        qr, sr, qc, sc, sg = _nvfp4_quant_dual_v1(x, empty, 0, True, False, 0, True, True)
+        xr_rec = dequantize_nvfp4_reference(qr, sr, sg, use_rht=True)[:R]
+        xc_rec = dequantize_nvfp4_reference(qc, sc, sg, use_rht=True)[:, :R].t()
+        assert _cos_sim(xr_rec, x) > 0.992, f"Row NVFP4+RHT cos too low on ({R},{C}): {_cos_sim(xr_rec, x)}"
+        assert _cos_sim(xc_rec, x) > 0.992, f"Col NVFP4+RHT cos too low on ({R},{C}): {_cos_sim(xc_rec, x)}"
+
+        qr_cpu, sr_cpu, qc_cpu, sc_cpu, sg_cpu = _nvfp4_quant_dual_v1(
+            x.cpu(), empty.cpu(), 0, True, False, 0, True, True
+        )
+        assert abs(sg.item() - sg_cpu.item()) <= 1e-6 * max(1.0, abs(sg_cpu.item()))
+        assert _rel_l2(
+            dequantize_nvfp4_reference(qr, sr, sg, use_rht=True)[:R],
+            dequantize_nvfp4_reference(qr_cpu.cuda(), sr_cpu.cuda(), sg_cpu.cuda(), use_rht=True)[:R],
+        ) < 5e-3
+
+
+def test_nvfp4_backward_sr_unbiasedness_and_rht_snr_gain():
+    """Verify backward Stochastic Rounding is unbiased (`E[Q_SR(g)] == g`) & RHT boosts outlier SNR."""
+    from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import (
+        _nvfp4_quant_dual_v1,
+        dequantize_nvfp4_reference,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(404)
+    g = torch.randn(128, 128, device=device, dtype=torch.bfloat16) * 0.5
+    empty = g.new_empty((0,))
+    acc_sr = torch.zeros_like(g, dtype=torch.float32)
+    n_trials = 64
+    for trial in range(n_trials):
+        qr, sr, _, _, sg = _nvfp4_quant_dual_v1(g, empty, 0, True, True, 1000 + trial * 97, True, False)
+        acc_sr += dequantize_nvfp4_reference(qr, sr, sg, use_rht=True)
+    # Regression guard for Triton 3.9 int==1 / div-by-16 specialization on sr_seed:
+    for edge_seed in (0, 1, 16, 32):
+        q_e, s_e, _, _, g_e = _nvfp4_quant_dual_v1(g, empty, 0, True, True, edge_seed, True, True)
+        assert torch.isfinite(g_e).all() and q_e.shape == (128, 64)
+    mean_sr = acc_sr / n_trials
+    qr_rtn, sr_rtn, _, _, sg_rtn = _nvfp4_quant_dual_v1(g, empty, 0, True, False, 0, True, False)
+    rtn_err = _rel_l2(dequantize_nvfp4_reference(qr_rtn, sr_rtn, sg_rtn, use_rht=True), g)
+    sr_mean_err = _rel_l2(mean_sr, g)
+    assert sr_mean_err < rtn_err * 0.35, f"SR appears biased! sr_mean_err={sr_mean_err:.5f}, rtn_err={rtn_err:.5f}"
+
+    # Misaligned activation/weight outlier GEMM SNR gain with 16x16 RHT (NVIDIA arXiv:2509.25149):
+    # Activation A has a channel-0 outlier (=15), while weight B has a channel-1 outlier (=8) and small
+    # signal (=0.25) on channel 0. Without RHT, B[:,0] rounds to 0 under B[:,1]'s scale, collapsing A@B^T;
+    # with 16x16 RHT, (A Q)(B Q)^T spreads both outliers evenly across all 16 coordinates (+4 dB SNR gain!).
+    from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import _nvfp4_scaled_mm
+    A_out = torch.randn(256, 256, device=device, dtype=torch.bfloat16) * 0.2
+    A_out[:, ::16] = 15.0
+    B_out = torch.randn(256, 256, device=device, dtype=torch.bfloat16) * 0.2
+    B_out[:, ::16] = 0.25
+    B_out[:, 1::16] = 8.0
+    ref_mm = A_out.float() @ B_out.float().t()
+    qa0, sa0, _, _, ga0 = _nvfp4_quant_dual_v1(A_out, empty, 0, False, False, 0, True, False)
+    qb0, sb0, _, _, gb0 = _nvfp4_quant_dual_v1(B_out, empty, 0, False, False, 0, True, False)
+    mm_no = _nvfp4_scaled_mm(qa0, sa0, ga0, qb0.t(), sb0, gb0)
+    qa1, sa1, _, _, ga1 = _nvfp4_quant_dual_v1(A_out, empty, 0, True, False, 0, True, False)
+    qb1, sb1, _, _, gb1 = _nvfp4_quant_dual_v1(B_out, empty, 0, True, False, 0, True, False)
+    mm_yes = _nvfp4_scaled_mm(qa1, sa1, ga1, qb1.t(), sb1, gb1)
+    err_mm_no = _rel_l2(mm_no, ref_mm)
+    err_mm_yes = _rel_l2(mm_yes, ref_mm)
+    assert err_mm_yes < err_mm_no * 0.75, (
+        f"Expected 16x16 RHT to cut misaligned-outlier GEMM error: "
+        f"rht={err_mm_yes:.4f} vs no_rht={err_mm_no:.4f}"
+    )
+
+
+def test_nvfp4_mlp_parity_faketensor_and_surgical_8layer_patching():
+    """Verify NVFP4 MLP fwd+bwd parity, FakeTensorMode+autocast, surgical `blocks[0..6]` patching,
+    M1 stacking (`block 7` keeps MXFP8 while `blocks[0..6]` run NVFP4!), and 10% BF16 cooldown!
+    """
+    from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import (
+        NVFP4ReLU2MLP,
+        _nvfp4_quant_dual_v1,
+        nvfp4_relu2_mlp,
+        patch_vos_mlp_nvfp4,
+        set_nvfp4_enabled,
+        unpatch_vos_mlp_nvfp4,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(505)
+
+    x = (torch.randn(512, 512, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    w1 = (torch.randn(1024, 512, device=device, dtype=torch.bfloat16) * 0.04).requires_grad_(True)
+    w2 = (torch.randn(512, 1024, device=device, dtype=torch.bfloat16) * 0.04).requires_grad_(True)
+    dy = torch.randn(512, 512, device=device, dtype=torch.bfloat16)
+    xr, w1r, w2r = [t.detach().clone().requires_grad_(True) for t in (x, w1, w2)]
+
+    yr = F.linear(F.relu(F.linear(xr, w1r)).square(), w2r)
+    yr.backward(dy)
+    yf = nvfp4_relu2_mlp(x, w1, w2, use_rht=True, use_bwd_sr=True)
+    yf.backward(dy)
+    assert _cos_sim(yf, yr) > 0.96
+    assert _cos_sim(x.grad, xr.grad) > 0.94
+    assert _cos_sim(w1.grad, w1r.grad) > 0.94
+    assert _cos_sim(w2.grad, w2r.grad) > 0.95
+
+    empty = torch.empty((0,), device=device, dtype=torch.float32)
+    with FakeTensorMode() as mode:
+        fx = mode.from_tensor(torch.randn(256, 256, device=device, dtype=torch.float32))
+        fe = mode.from_tensor(empty)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            qr, sr, qc, sc, sg = _nvfp4_quant_dual_v1(fx, fe, 0, True, False, 0, True, True)
+            assert qr.dtype == torch.float4_e2m1fn_x2 and qr.shape == (256, 128)
+            assert sr.dtype == torch.float8_e4m3fn
+            assert qc.dtype == torch.float4_e2m1fn_x2 and qc.shape == (256, 128)
+            assert sg.dtype == torch.float32 and sg.shape == (1,)
+
+    model = build_vos_model(
+        "debug_corrgdn2_v2",
+        d_model=512,
+        d_ff=1024,
+        n_layers=8,
+        layer_pattern=("H", "G", "A", "A", "H", "G", "A", "A"),
+        head_dim=128,
+        min_matrix_dim=512,
+    ).to(device)
+    keys_before = list(model.state_dict().keys())
+    part_before = partition_vos_model(model)
+    convert_vos_trunk_to_fp8(model, FP8Config(enabled=True, recipe="mxfp8", min_m=256, min_dim=512, fp8_eval=False))
+    patch_vos_mlp_fused_relu2(model)
+    patch_trunk_fused_rmsnorm_mxfp8(model, fuse_norm2=True)
+    nv_stats = patch_vos_mlp_nvfp4(model, skip_last_n_blocks=1, min_m=256, min_dim=512)
+    assert nv_stats["patched"] == 7 and nv_stats["skipped"] == 1
+
+    for i in range(7):
+        assert isinstance(model.blocks[i].mlp, NVFP4ReLU2MLP)
+        assert isinstance(model.blocks[i].mlp.w1, FP8Linear)
+        assert isinstance(model.blocks[i].mlp.w2, FP8Linear)
+        assert not model.blocks[i]._can_use_fused_norm2_w1(torch.empty(256, 512, device=device, dtype=torch.bfloat16), 256)[0]
+    assert isinstance(model.blocks[7].mlp, FusedReLU2MXFP8MLP)
+    assert not isinstance(model.blocks[7].mlp, NVFP4ReLU2MLP)
+    assert model.blocks[7]._can_use_fused_norm2_w1(torch.empty(256, 512, device=device, dtype=torch.bfloat16), 256) == (True, True)
+    assert list(model.state_dict().keys()) == keys_before
+    assert [s.name for s in partition_vos_model(model).matrix_params] == [s.name for s in part_before.matrix_params]
+
+    mlp0 = model.blocks[0].mlp
+    x_cd = torch.randn(256, 512, device=device, dtype=torch.bfloat16)
+    model.train()
+    assert set_nvfp4_enabled(model, False) == 7
+    with torch.no_grad():
+        y_cd = mlp0(x_cd)
+        y_bf16 = F.linear(F.relu(F.linear(x_cd, mlp0.w1.weight.to(x_cd.dtype))).square(), mlp0.w2.weight.to(x_cd.dtype))
+    assert _rel_l2(y_cd, y_bf16) < 1e-4, "BF16 cooldown did not bypass NVFP4/FP8!"
+    assert set_nvfp4_enabled(model, True) == 7
+
+    with torch.no_grad():
+        y_before = mlp0(x_cd)
+    mlp0.w2.weight.data.mul_(2.0)
+    with torch.no_grad():
+        y_after = mlp0(x_cd)
+    assert _rel_l2(y_after, 2.0 * y_before) < 2e-2, "Stale weight cache detected in NVFP4ReLU2MLP!"
+
+    assert unpatch_vos_mlp_nvfp4(model) == 7
+    for i in range(8):
+        assert isinstance(model.blocks[i].mlp, FusedReLU2MXFP8MLP)
+        assert not isinstance(model.blocks[i].mlp, NVFP4ReLU2MLP)
+    assert unpatch_trunk_fused_rmsnorm_mxfp8(model) == 8
+    assert unpatch_vos_mlp_fused_relu2(model) == 8

@@ -86,11 +86,64 @@ def parse_enable_features(enable_str: str | None) -> list[str]:
 
 
 # Stage registries populated once each milestone passes independent verification.
+def _apply_preset_2h4g2a(ctx: SpeedupContext) -> None:
+    # Preset registration & build_vos_model("corrgdn2_2h4g2a_2048_l8") happens pre-build in bench_corrgdn2.py.
+    ctx.meta["preset_2h4g2a"] = {"layer_pattern": list(getattr(ctx.model.config, "layer_pattern", []))}
+
+
+def _apply_rmsnorm2d_stem_decoder(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import patch_rmsnorm2d_stem_decoder
+
+    rep = patch_rmsnorm2d_stem_decoder(ctx.model, fuse_register_concat=False)
+    ctx.meta["rmsnorm2d_stem_decoder"] = {
+        "replaced_groupnorms": rep.replaced_groupnorms,
+        "patched_stems_p4": rep.patched_stems_p4,
+        "patched_dual_path_s4": rep.patched_dual_path_s4,
+        "patched_sobel_ups": rep.patched_sobel_ups,
+        "patched_decoders_interp": rep.patched_decoders_interp,
+    }
+
+
+def _apply_gaa_flat_concat(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import patch_flat_register_concat
+
+    patched = patch_flat_register_concat(ctx.model)
+    ctx.meta["gaa_flat_concat"] = {"patched": bool(patched)}
+
+
+def _apply_asymkv_fa3d(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.compile_stem.arch_speedups import patch_asymkv_fa3d
+
+    n_rep = patch_asymkv_fa3d(ctx.model, pool_mode="avg")
+    ctx.meta["asymkv_fa3d"] = {"replaced": n_rep, "pool_mode": "avg"}
+
+
+def _apply_pixelshuffle4x(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.compile_stem.arch_speedups import patch_sobel_s4_pixelshuffle4x
+
+    info = patch_sobel_s4_pixelshuffle4x(ctx.model)
+    ctx.meta["pixelshuffle4x"] = info
+
+
 def _apply_fused_relu2_mxfp8(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.fp8_trunk.fused_relu2_mxfp8 import patch_vos_mlp_fused_relu2
 
     info = patch_vos_mlp_fused_relu2(ctx.model)
     ctx.meta["fused_relu2_mxfp8"] = info
+
+
+def _apply_nvfp4_mlp(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import patch_vos_mlp_nvfp4
+
+    # min_m=20000 automatically selects fused MXFP8 @ 384^2 (M=18464) and native NVFP4 @ 512^2 (M=32800).
+    info = patch_vos_mlp_nvfp4(
+        ctx.model,
+        skip_last_n_blocks=1,
+        use_rht=True,
+        use_bwd_sr=True,
+        min_m=20000,
+    )
+    ctx.meta["nvfp4_mlp"] = info
 
 
 def _apply_fused_rmsnorm_qkv_mxfp8(ctx: SpeedupContext) -> None:
@@ -100,6 +153,20 @@ def _apply_fused_rmsnorm_qkv_mxfp8(ctx: SpeedupContext) -> None:
 
     info = patch_trunk_fused_rmsnorm_mxfp8(ctx.model, fuse_norm2=True)
     ctx.meta["fused_rmsnorm_qkv_mxfp8"] = info
+
+
+def _apply_fa3d_fused_prep(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.fa3d_fused_prep import patch_fa3d_fused_prep
+
+    info = patch_fa3d_fused_prep(ctx.model, prefer_bhld=False)
+    ctx.meta["fa3d_fused_prep"] = info
+
+
+def _apply_triton_fp8_fa(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.triton_fp8_fa_sm103 import patch_fa3d_triton_fp8
+
+    info = patch_fa3d_triton_fp8(ctx.model)
+    ctx.meta["triton_fp8_fa"] = info
 
 
 def _apply_gdn2_fast(ctx: SpeedupContext) -> None:
@@ -229,10 +296,20 @@ def _apply_regional_compile(ctx: SpeedupContext) -> None:
 
 
 _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
-    "pre_fp8": {},
+    "pre_fp8": {
+        "preset_2h4g2a": _apply_preset_2h4g2a,
+        "rmsnorm2d_stem_decoder": _apply_rmsnorm2d_stem_decoder,
+        "gaa_flat_concat": _apply_gaa_flat_concat,
+        "asymkv_fa3d": _apply_asymkv_fa3d,
+        "pixelshuffle4x": _apply_pixelshuffle4x,
+    },
     "fp8": {
+        # Canonical order: fused_relu2 -> nvfp4_mlp (sets _skip_fused_norm2_mxfp8) -> fused_rmsnorm_qkv -> fa3d_fused_prep -> triton_fp8_fa
         "fused_relu2_mxfp8": _apply_fused_relu2_mxfp8,
+        "nvfp4_mlp": _apply_nvfp4_mlp,
         "fused_rmsnorm_qkv_mxfp8": _apply_fused_rmsnorm_qkv_mxfp8,
+        "fa3d_fused_prep": _apply_fa3d_fused_prep,
+        "triton_fp8_fa": _apply_triton_fp8_fa,
     },
     "post_fp8_pre_partition": {
         "gdn2_fast": _apply_gdn2_fast,
