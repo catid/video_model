@@ -221,8 +221,68 @@ def test_dry_run_audit_all_arms_succeeds() -> None:
         "arm4_progres3_safe",
         "arm5_arch_tier1",
         "arm6_stacked_champion",
+        "arm7_proven_winner_stack",
+        "arm8_2h4g2a_only",
+        "arm9_asymkv_only",
     ):
         assert name in rep
+
+
+def test_arm7_arm8_arm9_isolation_invariants_cpu() -> None:
+    """Verify exact architectural isolation for `arm7_proven_winner_stack`, `arm8_2h4g2a_only`, and `arm9_asymkv_only`."""
+    from gb300_speedup_lab.compile_stem.arch_speedups import AsymKVFlashAttention3D, PATTERN_2H4G2A
+    from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import RMSNorm2D
+
+    # Verify declarative flags first
+    a7 = TRANSFER_ABLATION_ARMS["arm7_proven_winner_stack"]
+    assert (a7.use_preset_2h4g2a, a7.use_asymkv_fa3d, a7.use_rmsnorm2d_stem_decoder) == (False, False, False)
+    assert a7.schedule_name == "cos_wsd_30_d2z"
+    assert a7.progres_name == "three_stage_safe"
+    assert a7.averager_mode == "paired"
+    assert a7.attn_wd == pytest.approx(0.008)
+    assert a7.aux_lr == pytest.approx(0.00135)
+    assert a7.gdn2_gate_no_wd is True
+
+    a8 = TRANSFER_ABLATION_ARMS["arm8_2h4g2a_only"]
+    assert (a8.use_preset_2h4g2a, a8.use_asymkv_fa3d, a8.use_rmsnorm2d_stem_decoder) == (True, False, False)
+    assert a8.schedule_name == "sqrt_wsd_22"
+    assert a8.progres_name == "two_stage_40_60"
+    assert a8.attn_wd == pytest.approx(0.015)
+    assert a8.aux_lr == pytest.approx(0.0009)
+    assert a8.gdn2_gate_no_wd is False
+
+    a9 = TRANSFER_ABLATION_ARMS["arm9_asymkv_only"]
+    assert (a9.use_preset_2h4g2a, a9.use_asymkv_fa3d, a9.use_rmsnorm2d_stem_decoder) == (False, True, False)
+    assert a9.schedule_name == "sqrt_wsd_22"
+    assert a9.progres_name == "two_stage_40_60"
+    assert a9.attn_wd == pytest.approx(0.015)
+    assert a9.aux_lr == pytest.approx(0.0009)
+    assert a9.gdn2_gate_no_wd is False
+
+    # Verify real constructed module isolation (GroupNorm intact, 0 RMSNorm2D, exact AsymKV / layer_pattern counts)
+    for arm_name, exp_pat_a, exp_asym in (
+        ("arm7_proven_winner_stack", 4, 0),
+        ("arm8_2h4g2a_only", 2, 0),
+        ("arm9_asymkv_only", 4, 4),
+    ):
+        b = build_ablation_stack(
+            arm_name, total_steps=100, use_s7_lossless=False, fp8_enabled=False, device="cpu"
+        )
+        raw = b.raw_model
+        pat = tuple(raw.config.layer_pattern)
+        assert pat.count("A") == exp_pat_a
+        if arm_name == "arm8_2h4g2a_only":
+            assert pat == PATTERN_2H4G2A
+        n_gn = sum(isinstance(m, nn.GroupNorm) for m in raw.modules())
+        n_rms2d = sum(isinstance(m, RMSNorm2D) for m in raw.modules())
+        n_asym = sum(isinstance(m, AsymKVFlashAttention3D) for m in raw.modules())
+        assert n_gn > 0, f"{arm_name} must preserve original GroupNorm layers"
+        assert n_rms2d == 0, f"{arm_name} must NOT contain RMSNorm2D"
+        assert n_asym == exp_asym, f"{arm_name} expected {exp_asym} AsymKV blocks, got {n_asym}"
+        assert b.compliance["n_prefix"] == 8
+        assert b.compliance["zero1_8gpu_imbalance"] == pytest.approx(1.0)
+        del b
+        gc.collect()
 
 
 # =============================================================================

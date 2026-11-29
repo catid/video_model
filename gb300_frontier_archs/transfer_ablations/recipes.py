@@ -162,6 +162,26 @@ TRANSFER_ABLATION_ARMS: dict[str, TransferAblationArm] = {
         aux_lr=0.00135,
         gdn2_gate_no_wd=True,
     ),
+    "arm7_proven_winner_stack": TransferAblationArm(
+        name="arm7_proven_winner_stack",
+        description="Proven Winner Stack on intact corrgdn2_v2_2048_l8 (original GroupNorm, 2H:2G:4A, dense FA3D): cosWSD(0.30, min=0.00) + attn_wd=0.008 + aux_lr=1.35e-3 + GDN2 gate no_wd + Guarded 3-stage ProgRes(15/30/55) + paired EMA/SWA",
+        schedule_name="cos_wsd_30_d2z",
+        progres_name="three_stage_safe",
+        averager_mode="paired",
+        attn_wd=0.008,
+        aux_lr=0.00135,
+        gdn2_gate_no_wd=True,
+    ),
+    "arm8_2h4g2a_only": TransferAblationArm(
+        name="arm8_2h4g2a_only",
+        description="arm5 Bisect A: corrgdn2_2h4g2a_2048_l8 (3:1 H-G-G-A) keeping original GroupNorm + dense FA3D + exact arm0_ctrl recipe",
+        use_preset_2h4g2a=True,
+    ),
+    "arm9_asymkv_only": TransferAblationArm(
+        name="arm9_asymkv_only",
+        description="arm5 Bisect B: AsymKV-FA3D (4/4 FA3D blocks) keeping intact 2H:2G:4A + original GroupNorm + exact arm0_ctrl recipe",
+        use_asymkv_fa3d=True,
+    ),
 }
 
 
