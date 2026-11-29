@@ -12,10 +12,13 @@ from gb300_frontier_archs.synthetic_t16.curriculum import HORIZON_PRESETS
 from gb300_frontier_archs.transfer_ablations.gen9_lossv2_hexa_ab_runner import (
     DEFAULT_G8B_ARM4_ANCHOR_JSON,
     G9_LOSSV2_ARM1,
+    G9_LOSSV2_ARM2,
+    G9_LOSSV2_ARM3,
     GEN8A_CURRICULUM_NAME,
     GEN9_LOSSV2_SPECS,
     HexaAveragerAdapter,
     build_comparison_vs_anchor,
+    compute_gen9_staged_loss_weights,
     compute_gen9_stationary_ldist_v2_weight,
     compute_stationary_cooldown_remain,
     compute_stationary_r14_aug_params,
@@ -37,6 +40,10 @@ requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA r
 def test_gen9_lossv2_arm_spec_and_stationary_schedules_cpu() -> None:
     assert resolve_gen9_lossv2_arm_name("arm1") == G9_LOSSV2_ARM1
     assert resolve_gen9_lossv2_arm_name("lossv2_hexa") == G9_LOSSV2_ARM1
+    assert resolve_gen9_lossv2_arm_name("arm2") == G9_LOSSV2_ARM2
+    assert resolve_gen9_lossv2_arm_name("ldistv2_only") == G9_LOSSV2_ARM2
+    assert resolve_gen9_lossv2_arm_name("arm3") == G9_LOSSV2_ARM3
+    assert resolve_gen9_lossv2_arm_name("staged_proto_flicker") == G9_LOSSV2_ARM3
     with pytest.raises(ValueError, match="Unknown Gen 9A Loss v2 arm"):
         resolve_gen9_lossv2_arm_name("does_not_exist")
 
@@ -45,6 +52,23 @@ def test_gen9_lossv2_arm_spec_and_stationary_schedules_cpu() -> None:
     assert spec.expected_gn == 16
     assert spec.nvfp4_qkv_skip_kinds == ("A",)
     assert spec.aug_cooldown_end_frac == 0.90
+
+    # Verify Arm 2 (`L_dist v2` ONLY) and Arm 3 (ProgRes-staged `L_proto` @ 384+ & `L_flicker` @ 512+) schedules!
+    s2 = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM2]
+    for prog, sz, exp_ld in ((0.05, 256, 0.0), (0.25, 384, 0.15), (0.55, 512, 0.15), (0.95, 512, 0.06)):
+        w2 = compute_gen9_staged_loss_weights(s2, prog, sz)
+        assert w2["ldist_w"] == pytest.approx(exp_ld)
+        assert w2["proto_w"] == 0.0 and w2["flicker_mask_w"] == 0.0 and w2["flicker_occ_w"] == 0.0
+
+    s3 = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM3]
+    w3_256 = compute_gen9_staged_loss_weights(s3, 0.05, 256)
+    w3_384 = compute_gen9_staged_loss_weights(s3, 0.25, 384)
+    w3_512 = compute_gen9_staged_loss_weights(s3, 0.55, 512)
+    w3_cd = compute_gen9_staged_loss_weights(s3, 0.95, 512)
+    assert w3_256 == {"ldist_w": 0.0, "proto_w": 0.0, "flicker_mask_w": 0.0, "flicker_occ_w": 0.0}
+    assert w3_384 == {"ldist_w": 0.15, "proto_w": 0.03, "flicker_mask_w": 0.0, "flicker_occ_w": 0.0}
+    assert w3_512 == {"ldist_w": 0.15, "proto_w": 0.03, "flicker_mask_w": 0.03, "flicker_occ_w": 0.03}
+    assert w3_cd == {"ldist_w": 0.06, "proto_w": 0.03, "flicker_mask_w": 0.03, "flicker_occ_w": 0.03}
 
     # Stationary cooldown remain: 1.0 on [0, 0.65], linear 1->0 on [0.65, 0.90], exact 0.0 on [0.90, 1.00]!
     assert compute_stationary_cooldown_remain(0.00) == pytest.approx(1.0)
@@ -133,17 +157,18 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
     assert rep["zero_leakage_verified"] is True
     assert rep["hygiene_clean"] is True
     assert rep["sibling_coverage"]["coverage_pct"] > 50.0
-    a1 = rep["arms"][G9_LOSSV2_ARM1]
-    assert a1["n_tier1_matrices"] == 48
-    assert abs(float(a1["zero1_8gpu_imbalance"]) - 1.0) < 1e-6
-    assert a1["norm_counts"]["groupnorm_count"] == 16
-    assert a1["norm_counts"]["rmsnorm2d_count"] == 0
-    assert a1["trunk_cudagraph_wrappers"] == 0
-    assert a1["native_nvfp4_mlp"]["enabled"] == 7
-    assert a1["gen9_q1_v2"]["blocks_patched"] == 8
-    assert a1["gen9_q1_v2"]["fa3d_wo_patched"] == 4
-    assert a1["s15b_fp8_sdpa"]["patched"] == 4
-    assert a1["param_ids_preserved"] is True and a1["unpatch_clean"] is True
+    for arm_id in (G9_LOSSV2_ARM1, G9_LOSSV2_ARM2, G9_LOSSV2_ARM3):
+        a = rep["arms"][arm_id]
+        assert a["n_tier1_matrices"] == 48
+        assert abs(float(a["zero1_8gpu_imbalance"]) - 1.0) < 1e-6
+        assert a["norm_counts"]["groupnorm_count"] == 16
+        assert a["norm_counts"]["rmsnorm2d_count"] == 0
+        assert a["trunk_cudagraph_wrappers"] == 0
+        assert a["native_nvfp4_mlp"]["enabled"] == 7
+        assert a["gen9_q1_v2"]["blocks_patched"] == 8
+        assert a["gen9_q1_v2"]["fa3d_wo_patched"] == 4
+        assert a["s15b_fp8_sdpa"]["patched"] == 4
+        assert a["param_ids_preserved"] is True and a["unpatch_clean"] is True
 
     # File size & static hygiene check on BOTH runner & test
     runner_p = Path(__file__).resolve().parent / "gen9_lossv2_hexa_ab_runner.py"
@@ -206,20 +231,32 @@ def test_cli_guard_rejects_multi_arm_gpu_cpu() -> None:
 
 
 @requires_cuda
-def test_gen9_lossv2_hexa_gpu_smoke_cuda() -> None:
-    """Verify full Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid + S15b lifecycle on GB300."""
+@pytest.mark.parametrize("arm_id", [G9_LOSSV2_ARM2, G9_LOSSV2_ARM3])
+def test_gen9_lossv2_hexa_gpu_smoke_cuda(arm_id: str) -> None:
+    """Verify Arm 2 (`L_dist v2` only) & Arm 3 (ProgRes-staged `L_proto` @ 384+, `L_flicker` @ 512+) on GB300."""
     import json
 
-    res = run_gen9_lossv2_gpu_smoke(G9_LOSSV2_ARM1, seed=42)
-    print("\n=== GPU SMOKE TELEMETRY ===\n" + json.dumps(res, indent=2))
+    res = run_gen9_lossv2_gpu_smoke(arm_id, seed=42)
+    print(f"\n=== GPU SMOKE TELEMETRY ({arm_id}) ===\n" + json.dumps(res, indent=2))
     assert res["all_finite"] is True
     assert res["q1_v2_hybrid_active_blocks"] == [(1, "G"), (4, "H"), (5, "G")]
-    # Verify ALL 4 Gen 9A Loss v2 terms fired actively!
-    lt = res["loss_terms_verified"]
-    assert lt.get("loss_distractor_v2", 0.0) > 0.0, f"L_dist v2 did not fire: {lt}"
-    assert lt.get("loss_proto", 0.0) > 0.0, f"L_proto did not fire: {lt}"
-    assert lt.get("loss_flicker_mask", 0.0) > 0.0, f"L_flicker_mask did not fire: {lt}"
-    assert lt.get("loss_flicker_occ", 0.0) > 0.0, f"L_flicker_occ did not fire: {lt}"
+    by_res = res["loss_terms_verified_by_res"]
+    assert by_res["256_T8"]["loss_distractor_v2"] == 0.0
+    assert by_res["384_T8"]["loss_distractor_v2"] > 0.0
+    assert by_res["512_T8"]["loss_distractor_v2"] > 0.0
+    if arm_id == G9_LOSSV2_ARM2:
+        for rk in ("256_T8", "384_T8", "512_T8"):
+            assert by_res[rk]["loss_proto"] == 0.0
+            assert by_res[rk]["loss_flicker_mask"] == 0.0
+            assert by_res[rk]["loss_flicker_occ"] == 0.0
+    elif arm_id == G9_LOSSV2_ARM3:
+        # 256^2: proto==0 & flicker==0; 384^2: proto>0 & flicker==0; 512^2: all 4 > 0!
+        assert by_res["256_T8"]["loss_proto"] == 0.0
+        assert by_res["256_T8"]["loss_flicker_mask"] == 0.0 and by_res["256_T8"]["loss_flicker_occ"] == 0.0
+        assert by_res["384_T8"]["loss_proto"] > 0.0
+        assert by_res["384_T8"]["loss_flicker_mask"] == 0.0 and by_res["384_T8"]["loss_flicker_occ"] == 0.0
+        assert by_res["512_T8"]["loss_proto"] > 0.0
+        assert by_res["512_T8"]["loss_flicker_mask"] > 0.0 and by_res["512_T8"]["loss_flicker_occ"] > 0.0
     assert res["interleave_recompiles"] == 0, f"Interleave recompiles: {res}"
     assert res["cooldown_recompiles"] == 0, f"BF16 cooldown recompiles: {res}"
     assert res["ddp_grad_stride_mismatches"] == [], f"DDP grad stride mismatches: {res['ddp_grad_stride_mismatches']}"

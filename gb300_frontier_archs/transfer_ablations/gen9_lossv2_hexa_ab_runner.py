@@ -170,6 +170,8 @@ except Exception:  # pragma: no cover
 
 
 G9_LOSSV2_ARM1 = "g9_lossv2_arm1_ldistv2_proto_flicker_hexa"
+G9_LOSSV2_ARM2 = "g9_lossv2_arm2_ldistv2_only_hexa_q1v2"
+G9_LOSSV2_ARM3 = "g9_lossv2_arm3_staged_proto_flicker_hexa_q1v2"
 
 DEFAULT_GEN9_LOSSV2_TMP_ROOT = "/dev/shm/gb300_tmp/gen9_lossv2_hexa_ab"
 DEFAULT_G8B_ARM4_ANCHOR_JSON = (
@@ -183,6 +185,11 @@ DEFAULT_G9_ARM1_ANCHOR_JSON = (
     / "gen9_frontier"
     / "results"
     / "g9_arm1_recipe_cure_evalv3.json"
+)
+DEFAULT_G9_LOSSV2_ARM1_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM1}.json"
 )
 DISTRACTOR_FOCUS_DOMAINS: tuple[str, ...] = ("dancetrack", "mosev2", "personpath22", "lvos_v2", "fred")
 
@@ -211,7 +218,7 @@ class Gen9LossV2ArmSpec:
     # Gen 9A Trunk (`Q1-v2 Hybrid skipA` + `S15b`)
     nvfp4_qkv_skip_kinds: tuple[str, ...] = ("A",)
     nvfp4_min_m: int = GEN8A_NVFP4_MIN_M
-    # Gen 9A Loss v2 (`L_dist` v2 + `L_proto` + `L_flicker`)
+    # Gen 9A Loss v2 (`L_dist` v2 + optional ProgRes-staged `L_proto` + `L_flicker`)
     ldist_stage1_end: float = 0.15
     ldist_peak_weight: float = 0.15
     ldist_cooldown_floor: float = 0.06
@@ -219,8 +226,10 @@ class Gen9LossV2ArmSpec:
     ldist_topk_frac: float = 0.5
     ldist_guard_radius: int = 2
     proto_loss_weight: float = 0.05
+    proto_min_img_size: int = 0
     flicker_mask_weight: float = 0.10
     flicker_occ_weight: float = 0.05
+    flicker_min_img_size: int = 0
     load_siblings: bool = True
     # Gen 9A HexaPowerEMASWA + Stationary `[0.90, 1.00]` Cooldown (`tsp=0.0`)
     hexa_preset: str = "gen9_cd10"
@@ -254,6 +263,36 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
             "0.5*EMA+0.5*SWA_95 blend + aug_cooldown_end_frac=0.90) + Q1-v2 Hybrid (skipA) + S15b FP8 SDPA"
         ),
     ),
+    G9_LOSSV2_ARM2: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM2,
+        short="g9_lossv2_arm2_ldistv2_only",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9A Clean Core 1-Var Isolation (`#528` Arm 2): L_dist v2 ONLY (0.5 Mean + 0.5 Top-512 annealed "
+            "0->0.15->0.06 stationary [0.90,1.00], L_proto=0.0, L_flicker=0.0) + HexaPowerEMASWA (gen9_cd10, "
+            "aug_cooldown_end_frac=0.90) + Q1-v2 Hybrid (skipA) + S15b FP8 SDPA + tsp=0.0 + Eval-v3"
+        ),
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+    ),
+    G9_LOSSV2_ARM3: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM3,
+        short="g9_lossv2_arm3_staged_proto_flicker",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9A ProgRes-Staged Loss v2 (`#528` Arm 3): Clean Core (L_dist v2 0->0.15->0.06 + HexaPowerEMASWA "
+            "+ Q1-v2 Hybrid skipA + S15b + tsp=0.0) + ProgRes-staged L_proto (0.0 @ 256^2 -> 0.03 @ 384^2+) "
+            "& L_flicker (0.0 @ 256^2/384^2 -> 0.03 mask/occ @ 512^2+, 0 recompiles via 0-D GPU buffers!)"
+        ),
+        proto_loss_weight=0.03,
+        proto_min_img_size=384,
+        flicker_mask_weight=0.03,
+        flicker_occ_weight=0.03,
+        flicker_min_img_size=512,
+    ),
 }
 
 GEN9_LOSSV2_ALIASES: dict[str, str] = {
@@ -261,7 +300,57 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     "g9_lossv2_arm1": G9_LOSSV2_ARM1,
     "lossv2_hexa": G9_LOSSV2_ARM1,
     G9_LOSSV2_ARM1: G9_LOSSV2_ARM1,
+    "arm2": G9_LOSSV2_ARM2,
+    "g9_lossv2_arm2": G9_LOSSV2_ARM2,
+    "ldistv2_only": G9_LOSSV2_ARM2,
+    G9_LOSSV2_ARM2: G9_LOSSV2_ARM2,
+    "arm3": G9_LOSSV2_ARM3,
+    "g9_lossv2_arm3": G9_LOSSV2_ARM3,
+    "staged_proto_flicker": G9_LOSSV2_ARM3,
+    G9_LOSSV2_ARM3: G9_LOSSV2_ARM3,
 }
+
+
+def compute_gen9_staged_loss_weights(
+    spec: Gen9LossV2ArmSpec,
+    progress: float,
+    img_size: int,
+) -> dict[str, float]:
+    """Compute exact ProgRes-staged Gen 9A Loss v2 scalar weights at `(progress, img_size)` (`0` recompiles!)."""
+    sz = int(img_size)
+    ldist_w = compute_gen9_stationary_ldist_v2_weight(
+        progress,
+        stage1_end=spec.ldist_stage1_end,
+        aug_cooldown_frac=spec.aug_cooldown_frac,
+        aug_cooldown_end_frac=spec.aug_cooldown_end_frac,
+        peak_weight=spec.ldist_peak_weight,
+        cooldown_floor=spec.ldist_cooldown_floor,
+    )
+    proto_w = float(spec.proto_loss_weight) if (spec.proto_loss_weight > 0.0 and sz >= int(spec.proto_min_img_size)) else 0.0
+    flick_on = sz >= int(spec.flicker_min_img_size)
+    flick_m_w = float(spec.flicker_mask_weight) if (spec.flicker_mask_weight > 0.0 and flick_on) else 0.0
+    flick_o_w = float(spec.flicker_occ_weight) if (spec.flicker_occ_weight > 0.0 and flick_on) else 0.0
+    return {
+        "ldist_w": ldist_w,
+        "proto_w": proto_w,
+        "flicker_mask_w": flick_m_w,
+        "flicker_occ_w": flick_o_w,
+    }
+
+
+def _apply_gen9_staged_loss_weights(
+    criterion: VOSLossGen9V2,
+    spec: Gen9LossV2ArmSpec,
+    progress: float,
+    img_size: int,
+) -> dict[str, float]:
+    """Update all 4 `VOSLossGen9V2` 0-D GPU weight buffers in-place (`0` Dynamo recompiles!)."""
+    ws = compute_gen9_staged_loss_weights(spec, progress, img_size)
+    criterion.set_distractor_loss_weight(ws["ldist_w"])
+    criterion.set_proto_loss_weight(ws["proto_w"])
+    criterion.set_flicker_mask_weight(ws["flicker_mask_w"])
+    criterion.set_flicker_occ_weight(ws["flicker_occ_w"])
+    return ws
 
 
 def resolve_gen9_lossv2_arm_name(name: str) -> str:
@@ -909,8 +998,10 @@ def build_gen9_lossv2_stack(
         "ldist_topk": int(spec.ldist_topk),
         "ldist_topk_frac": float(spec.ldist_topk_frac),
         "proto_loss_weight": float(spec.proto_loss_weight),
+        "proto_min_img_size": int(spec.proto_min_img_size),
         "flicker_mask_weight": float(spec.flicker_mask_weight),
         "flicker_occ_weight": float(spec.flicker_occ_weight),
+        "flicker_min_img_size": int(spec.flicker_min_img_size),
     }
     patch_info["hexa_ema_swa"] = {
         "preset": spec.hexa_preset,
@@ -1269,6 +1360,12 @@ def run_gen9_lossv2_dry_run_audit(
             "trunk_cudagraph_wrappers": p_info["trunk_cudagraph_wrappers"],
             "param_ids_preserved": True,
             "unpatch_clean": True,
+            "staged_loss_checkpoints": {
+                "256_p0.05": compute_gen9_staged_loss_weights(spec, 0.05, 256),
+                "384_p0.25": compute_gen9_staged_loss_weights(spec, 0.25, 384),
+                "512_p0.55": compute_gen9_staged_loss_weights(spec, 0.55, 512),
+                "512_p0.95": compute_gen9_staged_loss_weights(spec, 0.95, 512),
+            },
             "ldist_schedule_checkpoints": {
                 "p0.00": compute_gen9_stationary_ldist_v2_weight(0.00),
                 "p0.14": compute_gen9_stationary_ldist_v2_weight(0.14),
@@ -1306,6 +1403,7 @@ def run_gen9_lossv2_dry_run_audit(
         "eval_v3_available": bool(_HAS_GEN9_EVAL_V3),
         "g8b_arm4_anchor_present": DEFAULT_G8B_ARM4_ANCHOR_JSON.exists(),
         "g9_arm1_anchor_present": DEFAULT_G9_ARM1_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm1_anchor_present": DEFAULT_G9_LOSSV2_ARM1_ANCHOR_JSON.exists(),
         "hygiene_clean": True,
     }
 
@@ -1372,6 +1470,7 @@ def run_gen9_lossv2_gpu_smoke(
     all_finite = True
     ddp_grad_stride_mismatches: list[str] = []
     loss_terms_verified: dict[str, float] = {}
+    loss_terms_verified_by_res: dict[str, dict[str, float]] = {}
 
     def _one_step(
         step_idx: int,
@@ -1385,7 +1484,7 @@ def run_gen9_lossv2_gpu_smoke(
     ) -> float:
         nonlocal all_finite, ddp_grad_stride_mismatches
         apply_annealed_loss_scalars(crit.base_criterion, progress)
-        crit.set_distractor_loss_weight(compute_gen9_stationary_ldist_v2_weight(progress))
+        _apply_gen9_staged_loss_weights(crit, spec, progress, sz)
         frames, pm, tgt, dist, vfm, sw = _synth(sz, t_len, include_dist=include_dist)
         ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
         ev0.record()
@@ -1410,9 +1509,14 @@ def run_gen9_lossv2_gpu_smoke(
                 **extra,
             )
         if read_metrics:
+            rkey = f"{sz}_T{t_len}"
+            rd: dict[str, float] = {}
             for k in ("loss_distractor_v2", "loss_proto", "loss_flicker_mask", "loss_flicker_occ"):
                 if k in metrics:
-                    loss_terms_verified[k] = max(loss_terms_verified.get(k, 0.0), float(metrics[k]))
+                    v = float(metrics[k])
+                    rd[k] = v
+                    loss_terms_verified[k] = max(loss_terms_verified.get(k, 0.0), v)
+            loss_terms_verified_by_res[rkey] = rd
         loss.backward()
         if check_strides:
             ddp_grad_stride_mismatches = _check_ddp_grad_stride_parity(raw_model)
@@ -1431,7 +1535,7 @@ def run_gen9_lossv2_gpu_smoke(
 
     step_ms: dict[str, float] = {}
     step_c = 1
-    # 1. Stage 1 (256^2 T=8, L_dist=0.0) -> Stage 2 (384^2 T=8, L_dist=0.15) -> Stage 3 (512^2 T=8 & T=16)
+    # 1. Stage 1 (256^2 T=8) -> Stage 2 (384^2 T=8) -> Stage 3 (512^2 T=8 & T=16)
     for sz, t_len, prog in ((256, 8, 0.05), (384, 8, 0.25), (512, 8, 0.55), (512, 16, 0.70)):
         _reset_gen9_trunk_rings(raw_model)
         for it in range(3):
@@ -1442,7 +1546,7 @@ def run_gen9_lossv2_gpu_smoke(
                 t_len,
                 include_dist=(it != 1),  # test both present & None distractor_mask!
                 check_strides=(sz == 512 and t_len == 8 and it == 0),
-                read_metrics=(sz == 512 and t_len == 8 and it == 2),
+                read_metrics=(it == 2 and t_len == 8),
             )
             step_c += 1
             if it == 2:
@@ -1502,6 +1606,7 @@ def run_gen9_lossv2_gpu_smoke(
         "all_finite": all_finite,
         "q1_v2_hybrid_active_blocks": q1_active_kinds,
         "loss_terms_verified": {k: float(v) for k, v in loss_terms_verified.items()},
+        "loss_terms_verified_by_res": loss_terms_verified_by_res,
         "step_ms": step_ms,
         "interleave_recompiles": interleave_recompiles,
         "cooldown_recompiles": cooldown_recompiles,
@@ -1620,10 +1725,11 @@ def _run_gen9_lossv2_iso_time_inner(
             has_step_async_p = hasattr(probe["optimizer"], "step_async")
 
             def _bench_stage_once(st: Any, *, force_synth: bool, n_warm: int = 4, n_timed: int = 5) -> float:
-                # Calibrate with peak L_dist v2 active on 384/512 stages (accurate steady cost!)
-                p_prog = 0.05 if int(st.img_size) <= 256 else 0.50
+                # Calibrate with exact per-stage Loss v2 weights active at each resolution!
+                st_sz = int(st.img_size)
+                p_prog = 0.05 if st_sz <= 256 else (0.25 if st_sz <= 384 else 0.50)
                 apply_annealed_loss_scalars(probe["criterion"].base_criterion, p_prog)
-                probe["criterion"].set_distractor_loss_weight(compute_gen9_stationary_ldist_v2_weight(p_prog))
+                _apply_gen9_staged_loss_weights(probe["criterion"], spec, p_prog, st_sz)
                 times: list[float] = []
                 for it in range(n_warm + n_timed):
                     batch, meta = adapter_p.next_stage_batch(
@@ -1736,6 +1842,8 @@ def _run_gen9_lossv2_iso_time_inner(
     synth_t16_steps = 0
     stage3_native_t8_steps = 0
     ldist_active_steps = 0
+    proto_active_steps = 0
+    flicker_active_steps = 0
     prev_progress: float | None = None
     prev_img_size: int | None = None
 
@@ -1760,16 +1868,9 @@ def _run_gen9_lossv2_iso_time_inner(
             progress = float(step - 1) / float(max(1, total_steps))
             set_lr_scale(optimizer, compute_lr_scale(sched, step, total_steps))
             apply_annealed_loss_scalars(criterion.base_criterion, progress)
-            cur_ldist_w = compute_gen9_stationary_ldist_v2_weight(
-                progress,
-                stage1_end=spec.ldist_stage1_end,
-                aug_cooldown_frac=spec.aug_cooldown_frac,
-                aug_cooldown_end_frac=spec.aug_cooldown_end_frac,
-                peak_weight=spec.ldist_peak_weight,
-                cooldown_floor=spec.ldist_cooldown_floor,
-            )
-            criterion.set_distractor_loss_weight(cur_ldist_w)
             _, cur_st = curriculum.stage_for_progress(progress)
+            cur_lw = _apply_gen9_staged_loss_weights(criterion, spec, progress, int(cur_st.img_size))
+            cur_ldist_w = cur_lw["ldist_w"]
 
             if prev_img_size is not None and int(cur_st.img_size) != prev_img_size:
                 ring_reset_events.append(_reset_gen9_trunk_rings(raw_model))
@@ -1823,6 +1924,10 @@ def _run_gen9_lossv2_iso_time_inner(
             dist_m = getattr(batch, "distractor_mask", None)
             if cur_ldist_w > 0.0 and dist_m is not None:
                 ldist_active_steps += 1
+            if cur_lw["proto_w"] > 0.0 and dist_m is not None:
+                proto_active_steps += 1
+            if cur_lw["flicker_mask_w"] > 0.0 or cur_lw["flicker_occ_w"] > 0.0:
+                flicker_active_steps += 1
 
             ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
             ev0.record()
@@ -2083,6 +2188,8 @@ def _run_gen9_lossv2_iso_time_inner(
             "averager_mode": "hexa_power_ema_swa_gen9_cd10",
             "averager_summary": averagers.get_summary(),
             "ldist_active_steps": int(ldist_active_steps),
+            "proto_active_steps": int(proto_active_steps),
+            "flicker_active_steps": int(flicker_active_steps),
             "aug_cooldown_frac": float(spec.aug_cooldown_frac),
             "aug_cooldown_end_frac": float(spec.aug_cooldown_end_frac),
             "temporal_stride_prob": 0.0,
@@ -2159,6 +2266,10 @@ def _run_gen9_lossv2_iso_time_inner(
     result["domain_focus_summary"] = _extract_focus_metrics(result)
     result["comparison_vs_g8b_arm4"] = build_comparison_vs_anchor(result, DEFAULT_G8B_ARM4_ANCHOR_JSON)
     result["comparison_vs_g9_arm1"] = build_comparison_vs_anchor(result, DEFAULT_G9_ARM1_ANCHOR_JSON)
+    if arm != G9_LOSSV2_ARM1:
+        result["comparison_vs_g9_lossv2_arm1"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM1_ANCHOR_JSON
+        )
     return result
 
 
@@ -2169,8 +2280,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--arm",
         type=str,
-        default="arm1",
-        help="Arm name/alias: arm1 (g9_lossv2_arm1_ldistv2_proto_flicker_hexa), or all (--dry-run only).",
+        default="arm2",
+        help="Arm name/alias: arm1 (bundled Loss v2), arm2 (L_dist v2 only), arm3 (ProgRes-staged proto/flicker), or all (--dry-run only).",
     )
     p.add_argument("--dry-run", action="store_true", help="Zero-GPU meta/CPU readiness audit.")
     p.add_argument("--smoke", action="store_true", help="Fast GB300 smoke (256/384/512 T=8/16 + Loss v2 + Hexa + CD + eval).")
