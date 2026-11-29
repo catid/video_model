@@ -484,7 +484,9 @@ def run_dry_run_audit(arm_names: Sequence[str] | None = None) -> dict[str, Any]:
             "arch_flags": {
                 "preset_2h4g2a": arm.use_preset_2h4g2a,
                 "asymkv_fa3d": arm.use_asymkv_fa3d,
+                "asymkv_min_hw": arm.asymkv_min_hw,
                 "rmsnorm2d_stem_decoder": arm.use_rmsnorm2d_stem_decoder,
+                "s8_wave3_cg": arm.use_s8_wave3_cg,
             },
         }
     return report

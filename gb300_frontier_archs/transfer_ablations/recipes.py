@@ -84,6 +84,7 @@ class TransferAblationArm:
     model_preset: str = "corrgdn2_v2_2048_l8"
     use_preset_2h4g2a: bool = False
     use_asymkv_fa3d: bool = False
+    asymkv_min_hw: int = 0  # If > 0 (e.g. 24), keep min(H, W) < asymkv_min_hw on dense FlashAttention3D
     use_rmsnorm2d_stem_decoder: bool = False
     # Runtime stack acceleration (False = locked S7 Pure Lossless; True = S8 Pure Lossless + TrunkCUDAGraph)
     use_s8_wave3_cg: bool = False
@@ -226,22 +227,137 @@ TRANSFER_ABLATION_ARMS: dict[str, TransferAblationArm] = {
         aux_lr=0.00135,
         gdn2_gate_no_wd=True,
     ),
+    "arm13_s8_asymkv_minhw24": TransferAblationArm(
+        name="arm13_s8_asymkv_minhw24",
+        description="S8 Pure-Lossless + TrunkCUDAGraph + Guarded AsymKV (min_hw=24): keeps Stage-1 256^2 dense 16x16 K/V while 384^2/512^2 use AsymKV (12x12/16x16), orig GroupNorm + W1 winners",
+        schedule_name="cos_wsd_30_d2z",
+        progres_name="three_stage_safe",
+        averager_mode="paired",
+        use_asymkv_fa3d=True,
+        asymkv_min_hw=24,
+        use_s8_wave3_cg=True,
+        attn_wd=0.008,
+        aux_lr=0.00135,
+        gdn2_gate_no_wd=True,
+    ),
+    "arm14_s8_dense_w1": TransferAblationArm(
+        name="arm14_s8_dense_w1",
+        description="S8 Pure-Lossless + TrunkCUDAGraph Dense Baseline: exact arm7_proven_winner_stack (orig GroupNorm, dense FA3D across all 3 stages) accelerated by S8",
+        schedule_name="cos_wsd_30_d2z",
+        progres_name="three_stage_safe",
+        averager_mode="paired",
+        use_s8_wave3_cg=True,
+        attn_wd=0.008,
+        aux_lr=0.00135,
+        gdn2_gate_no_wd=True,
+    ),
 }
 
 
+def apply_asymkv_min_hw_guard(raw_model: nn.Module, *, min_hw: int = 24) -> int:
+    """Wrap `AsymKVFlashAttention3D` modules with a `min(H, W) < min_hw` dense fallback guard.
+
+    Prevents Stage-1 `256^2` (`16x16`) + `AsymKV` `2x2` K/V pooling from collapsing propagated K/V
+    to an `8x8` grid (`32x` spatial stride, which dropped `SA-V` by `-4.0 pp` in `arm10`/`arm11`).
+    At `min(H, W) < min_hw` (e.g. `16x16` or odd narrow eval clips), ALL `AsymKV` blocks fall back
+    uniformly to `FlashAttention3D.forward` (dense `L_kv = L_q`, exact `ResFormer v0_resid` shape
+    parity), while `384^2` (`24x24 -> 12x12`) and `512^2` (`32x32 -> 16x16`) retain `AsymKV` pooling.
+
+    Strictly self-contained in `gb300_frontier_archs/transfer_ablations/recipes.py` (zero edits to
+    `gb300_speedup_lab/` or `b300_400m_scratch/`).
+    """
+    from gb300_speedup_lab.compile_stem.arch_speedups import AsymKVFlashAttention3D
+    from second_opt.vos.attention_3d import FlashAttention3D
+
+    min_hw_int = int(min_hw)
+    if min_hw_int <= 0:
+        return 0
+
+    class _MinHWAsymKVFlashAttention3D(AsymKVFlashAttention3D):
+        def forward(
+            self,
+            x: torch.Tensor,
+            *,
+            grid_thw: tuple[int, int, int] | None = None,
+            is_causal: bool | None = None,
+            attn_mask: torch.Tensor | None = None,
+            n_prefix_tokens: int = 0,
+            external_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+            return_kv: bool = False,
+            v0_resid: torch.Tensor | None = None,
+            v_resid_lambda: torch.Tensor | float | None = None,
+        ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+            guard_hw = int(getattr(self, "_asymkv_min_hw", 0))
+            if guard_hw > 0:
+                thw = (
+                    (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
+                    if x.ndim == 5
+                    else grid_thw
+                )
+                if thw is not None and min(int(thw[1]), int(thw[2])) < guard_hw:
+                    return FlashAttention3D.forward(
+                        self,
+                        x,
+                        grid_thw=grid_thw,
+                        is_causal=is_causal,
+                        attn_mask=attn_mask,
+                        n_prefix_tokens=n_prefix_tokens,
+                        external_kv=external_kv,
+                        return_kv=return_kv,
+                        v0_resid=v0_resid,
+                        v_resid_lambda=v_resid_lambda,
+                    )
+            return AsymKVFlashAttention3D.forward(
+                self,
+                x,
+                grid_thw=grid_thw,
+                is_causal=is_causal,
+                attn_mask=attn_mask,
+                n_prefix_tokens=n_prefix_tokens,
+                external_kv=external_kv,
+                return_kv=return_kv,
+                v0_resid=v0_resid,
+                v_resid_lambda=v_resid_lambda,
+            )
+
+    # Reuse a single module-level subclass type so repeated calls preserve class identity & Dynamo guards
+    cls = _get_min_hw_asymkv_cls(_MinHWAsymKVFlashAttention3D)
+    guarded = 0
+    for mod in raw_model.modules():
+        if isinstance(mod, AsymKVFlashAttention3D):
+            mod._asymkv_min_hw = min_hw_int  # type: ignore[attr-defined]
+            if not isinstance(mod, cls):
+                mod.__class__ = cls
+            guarded += 1
+    return guarded
+
+
+_MIN_HW_ASYMKV_CLS: type[nn.Module] | None = None
+
+
+def _get_min_hw_asymkv_cls(candidate: type[nn.Module]) -> type[nn.Module]:
+    global _MIN_HW_ASYMKV_CLS
+    if _MIN_HW_ASYMKV_CLS is None:
+        _MIN_HW_ASYMKV_CLS = candidate
+    return _MIN_HW_ASYMKV_CLS
+
+
 def tag_gdn2_gates_no_wd(raw_model: nn.Module) -> int:
-    """Tag zero-init GDN2 dynamic gate projections (`gate_up`, `gate_down`, `salience_proj`) with `_no_weight_decay=True`.
+    """Ensure zero-init GDN2 dynamic gate projections (`gate_up`, `gate_down`, `salience_proj`) carry `_no_weight_decay=True`.
 
     Per `docs/transfer_opt_schedule_audit.md §3`: prevents `C-AdamW`'s `embed_wd=0.02` + `cautious=True`
     from damping zero-init GDN2 gate openings while keeping `partition_vos_model` 100% unmodified.
+    Idempotent across upstream `second_opt` versions that already set `_no_weight_decay=True`; returns
+    the total count of protected GDN2 gate parameters.
     """
-    tagged = 0
+    protected = 0
     tokens = ("gate_up", "gate_down", "salience_proj")
     for name, p in raw_model.named_parameters():
-        if any(tok in name for tok in tokens) and not bool(getattr(p, "_no_weight_decay", False)):
-            p._no_weight_decay = True  # type: ignore[attr-defined]
-            tagged += 1
-    return tagged
+        if any(tok in name for tok in tokens):
+            if not bool(getattr(p, "_no_weight_decay", False)):
+                p._no_weight_decay = True  # type: ignore[attr-defined]
+            protected += 1
+    return protected
 
 
 def audit_model_compliance(
@@ -446,6 +562,17 @@ def build_ablation_stack(
     apply_stage("pre_fp8", ctx)
     raw_model = ctx.model
 
+    if int(arm_cfg.asymkv_min_hw) > 0:
+        if not arm_cfg.use_asymkv_fa3d:
+            raise ValueError(
+                f"Arm {arm_cfg.name!r} sets asymkv_min_hw={arm_cfg.asymkv_min_hw} without use_asymkv_fa3d=True"
+            )
+        n_guarded = apply_asymkv_min_hw_guard(raw_model, min_hw=int(arm_cfg.asymkv_min_hw))
+        ctx.meta["asymkv_min_hw_guard"] = {
+            "min_hw": int(arm_cfg.asymkv_min_hw),
+            "guarded": n_guarded,
+        }
+
     # 3. MXFP8 trunk conversion (48/48 layers)
     fp8_converted = 0
     if fp8_enabled:
@@ -577,6 +704,7 @@ __all__ = [
     "TRANSFER_ABLATION_ARMS",
     "TransferAblationArm",
     "TransferStackBundle",
+    "apply_asymkv_min_hw_guard",
     "audit_model_compliance",
     "build_ablation_stack",
     "inspect_optimizer_hyperparams",

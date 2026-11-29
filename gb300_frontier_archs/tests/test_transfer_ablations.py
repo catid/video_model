@@ -227,8 +227,109 @@ def test_dry_run_audit_all_arms_succeeds() -> None:
         "arm10_gn_asymkv_w1",
         "arm11_gn_2h4g2a_asymkv_w1",
         "arm12_s8_trunkcg_arm10",
+        "arm13_s8_asymkv_minhw24",
+        "arm14_s8_dense_w1",
     ):
         assert name in rep
+
+
+def test_asymkv_min_hw_24_guard_dense_16x16_pooled_24x24_32x32() -> None:
+    """Verify `apply_asymkv_min_hw_guard(min_hw=24)` routes `16x16` & odd `<24` grids to dense
+    `FlashAttention3D` (`L_kv == L_q`, 0.0 diff vs dense) while pooling `24x24` and `32x32` via
+    `AsymKVFlashAttention3D` (0.0 diff vs unguarded AsymKV), including `ResFormer v0_resid` parity
+    and `arm13`/`arm14` 400M architectural isolation invariants.
+    """
+    from gb300_speedup_lab.compile_stem.arch_speedups import AsymKVFlashAttention3D
+    from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import RMSNorm2D
+    from gb300_frontier_archs.transfer_ablations.recipes import apply_asymkv_min_hw_guard
+    from second_opt.vos.attention_3d import FlashAttention3D
+
+    torch.manual_seed(123)
+    d_model = 64
+    B, T, R = 1, 4, 8
+
+    # Build 3 identical-weight FA3D modules: dense reference, unguarded AsymKV, and min_hw=24 guarded AsymKV
+    base_dense = FlashAttention3D(
+        d_model, n_heads=4, n_kv_heads=2, head_dim=16, use_3d_rope=True, fov_norm_rope=True, backend="pytorch"
+    ).eval()
+    asym_unguarded = FlashAttention3D(
+        d_model, n_heads=4, n_kv_heads=2, head_dim=16, use_3d_rope=True, fov_norm_rope=True, backend="pytorch"
+    ).eval()
+    asym_guarded = FlashAttention3D(
+        d_model, n_heads=4, n_kv_heads=2, head_dim=16, use_3d_rope=True, fov_norm_rope=True, backend="pytorch"
+    ).eval()
+    asym_unguarded.load_state_dict(base_dense.state_dict())
+    asym_guarded.load_state_dict(base_dense.state_dict())
+
+    asym_unguarded = AsymKVFlashAttention3D.from_flash_attention_3d(asym_unguarded, pool_mode="avg")
+    asym_guarded = AsymKVFlashAttention3D.from_flash_attention_3d(asym_guarded, pool_mode="avg")
+    wrap = nn.ModuleList([asym_guarded])
+    assert apply_asymkv_min_hw_guard(wrap, min_hw=24) == 1
+    assert getattr(asym_guarded, "_skip_fused_shared_qkv", False) is True
+    assert isinstance(asym_guarded, AsymKVFlashAttention3D)
+    assert isinstance(asym_guarded, FlashAttention3D)
+
+    with torch.no_grad():
+        # 1. Stage-1 256^2 (16x16) and odd narrow eval (15x27): MUST stay 100% dense (L_kv == L_q, 0.0 diff vs dense!)
+        for H, W in ((16, 16), (15, 27)):
+            L = R + T * H * W
+            x = torch.randn((B, L, d_model), dtype=torch.float32)
+            y_dense, (k_dense, v_dense) = base_dense(x, grid_thw=(T, H, W), n_prefix_tokens=R, return_kv=True)
+            y_guard, (k_guard, v_guard) = asym_guarded(x, grid_thw=(T, H, W), n_prefix_tokens=R, return_kv=True)
+            assert k_guard.shape[1] == L and v_guard.shape[1] == L
+            assert float((y_guard - y_dense).abs().max()) == 0.0
+            # Verify downstream ResFormer v0_resid consumer block parity at dense shape!
+            y_dense2 = base_dense(x, grid_thw=(T, H, W), n_prefix_tokens=R, v0_resid=v_dense, v_resid_lambda=0.0)
+            y_guard2 = asym_guarded(x, grid_thw=(T, H, W), n_prefix_tokens=R, v0_resid=v_guard, v_resid_lambda=0.0)
+            assert float((y_guard2 - y_dense2).abs().max()) == 0.0
+
+        # 2. Stage-2 384^2 (24x24) and Stage-3 512^2 (32x32): MUST activate AsymKV pooling (0.0 diff vs AsymKV!)
+        for H, W in ((24, 24), (32, 32)):
+            L = R + T * H * W
+            exp_l_kv = R + H * W + (T - 1) * (H // 2) * (W // 2)
+            x = torch.randn((B, L, d_model), dtype=torch.float32)
+            y_asym, (k_asym, v_asym) = asym_unguarded(x, grid_thw=(T, H, W), n_prefix_tokens=R, return_kv=True)
+            y_guard, (k_guard, v_guard) = asym_guarded(x, grid_thw=(T, H, W), n_prefix_tokens=R, return_kv=True)
+            assert k_guard.shape[1] == exp_l_kv and v_guard.shape[1] == exp_l_kv
+            assert k_guard.shape[1] < L
+            assert float((y_guard - y_asym).abs().max()) == 0.0
+            # Downstream ResFormer v0_resid consumer parity at pooled L_kv!
+            y_asym2 = asym_unguarded(x, grid_thw=(T, H, W), n_prefix_tokens=R, v0_resid=v_asym, v_resid_lambda=0.0)
+            y_guard2 = asym_guarded(x, grid_thw=(T, H, W), n_prefix_tokens=R, v0_resid=v_guard, v_resid_lambda=0.0)
+            assert float((y_guard2 - y_asym2).abs().max()) == 0.0
+
+    # 3. Verify 400M model isolation invariants for arm13 & arm14 (orig GroupNorm, 0 RMSNorm2D, exact S8/min_hw flags)
+    for arm_name, exp_asym, exp_min_hw in (
+        ("arm13_s8_asymkv_minhw24", 4, 24),
+        ("arm14_s8_dense_w1", 0, 0),
+    ):
+        cfg = TRANSFER_ABLATION_ARMS[arm_name]
+        assert cfg.use_rmsnorm2d_stem_decoder is False
+        assert cfg.use_preset_2h4g2a is False
+        assert cfg.use_s8_wave3_cg is True
+        assert cfg.asymkv_min_hw == exp_min_hw
+        assert cfg.schedule_name == "cos_wsd_30_d2z"
+        assert cfg.progres_name == "three_stage_safe"
+        assert cfg.averager_mode == "paired"
+        assert cfg.attn_wd == pytest.approx(0.008)
+        assert cfg.aux_lr == pytest.approx(0.00135)
+        assert cfg.gdn2_gate_no_wd is True
+
+        b = build_ablation_stack(
+            arm_name, total_steps=100, use_s7_lossless=False, fp8_enabled=False, device="cpu"
+        )
+        raw = b.raw_model
+        assert sum(isinstance(m, nn.GroupNorm) for m in raw.modules()) > 0
+        assert sum(isinstance(m, RMSNorm2D) for m in raw.modules()) == 0
+        asym_mods = [m for m in raw.modules() if isinstance(m, AsymKVFlashAttention3D)]
+        assert len(asym_mods) == exp_asym
+        if exp_min_hw > 0:
+            assert b.meta["asymkv_min_hw_guard"] == {"min_hw": exp_min_hw, "guarded": exp_asym}
+            assert all(int(getattr(m, "_asymkv_min_hw", 0)) == exp_min_hw for m in asym_mods)
+        assert b.compliance["n_prefix"] == 8
+        assert b.compliance["zero1_8gpu_imbalance"] == pytest.approx(1.0)
+        del b
+        gc.collect()
 
 
 def test_arm10_arm11_arm12_groupnorm_champion_invariants_cpu() -> None:
@@ -364,7 +465,21 @@ def test_arm3_optimizer_hyperparams_and_gdn2_no_wd_on_gb300() -> None:
     assert hp_arm3["aux_conv_lr"] == pytest.approx(0.001)  # aux_conv_normuon LR strictly unchanged!
     assert hp_arm3["mlp_lr"] == pytest.approx(0.00105)
     assert b_arm3.meta["gdn2_gates_no_wd_tagged"] >= 6  # 2 GDN2 blocks x (gate_up, gate_down, salience_proj)
-    assert hp_arm3["cadamw_no_wd_params"] > ctrl_no_wd
+    assert hp_arm3["cadamw_no_wd_params"] >= ctrl_no_wd
+    # Directly confirm every GDN2 gate param carries `_no_weight_decay=True` and lands in a `wd=0.0` group
+    gdn2_gate_ids = {
+        id(p)
+        for n, p in b_arm3.raw_model.named_parameters()
+        if any(tok in n for tok in ("gate_up", "gate_down", "salience_proj"))
+    }
+    assert len(gdn2_gate_ids) >= 6
+    zero_wd_ids: set[int] = set()
+    aux_opt = b_arm3.optimizer.aux_opt
+    for sub in getattr(aux_opt, "sub_optimizers", [aux_opt]):
+        for g in getattr(sub, "param_groups", []):
+            if float(g.get("weight_decay", 0.0)) == 0.0:
+                zero_wd_ids.update(id(p) for p in g.get("params", []))
+    assert gdn2_gate_ids.issubset(zero_wd_ids)
     assert b_arm3.compliance["zero1_8gpu_imbalance"] == pytest.approx(1.0)
     del b_arm3
     torch.cuda.empty_cache()
@@ -427,4 +542,47 @@ def test_arm6_stacked_3stage_progres_tier1_arch_s7_and_dual_val_smoke() -> None:
             assert 0.0 <= sr["raw_JF"] <= 1.0
             assert 0.0 <= sr["occ50_JF"] <= 1.0
             assert 0.0 <= sr["hmm_bayes_best_JF"] <= 1.0
+            assert math.isfinite(sr["val_loss"])
+
+
+@requires_staged_data
+def test_arm13_s8_asymkv_minhw24_3stage_zero_recompile_smoke() -> None:
+    """End-to-end GB300 Bug Gate for `arm13_s8_asymkv_minhw24`:
+    Verifies S8 (`hyena_wave3 + vos_loss_wave3 + trunk_cudagraph`) + `AsymKV(min_hw=24)` across
+    `256^2` (dense `16x16` K/V) -> `384^2` (AsymKV `12x12` K/V) -> `512^2` (AsymKV `16x16` K/V)
+    + Step-90% BF16 cooldown + paired EMA/SWA + Dual-Val with `0` recompiles, `0` cache growth,
+    `0.0` restore diff, and `< 42 GiB` peak VRAM!
+    """
+    torch.cuda.empty_cache()
+    gc.collect()
+
+    rep = run_ablation_arm(
+        "arm13_s8_asymkv_minhw24",
+        steps=15,
+        batch_size=4,
+        seed=42,
+        val_batch_size=16,
+        val_max_batches=1,
+        augment=True,
+        use_s7_lossless=True,
+    )
+    assert rep["all_finite"] is True
+    assert rep["compliance"]["n_prefix"] == 8
+    assert rep["compliance"]["zero1_8gpu_imbalance"] == pytest.approx(1.0)
+    assert rep["stage_steps"]["256"] >= 2
+    assert rep["stage_steps"]["384"] >= 4
+    assert rep["stage_steps"]["512"] >= 8
+    assert rep["stage_steady_recompiles"] == {"256": 0, "384": 0, "512": 0}
+    assert rep["cooldown_recompiles"] == 0
+    assert rep["cooldown_info"]["fp8_toggled"] == 48
+    assert rep["peak_vram_gib"] < 42.0
+
+    dv = rep["dual_val"]
+    assert dv is not None
+    assert dv["max_restore_diff"] == 0.0
+    for split_res in dv["weight_sets"].values():
+        for sp_name in ("primary", "custom"):
+            sr = split_res[sp_name]
+            assert sr["cache_delta"] == 0
+            assert sr["eval_recompiles"] == 0
             assert math.isfinite(sr["val_loss"])
