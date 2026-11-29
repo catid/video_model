@@ -1,4 +1,4 @@
-# Ultimate Track 1+2 Full-Stack `S9` 4-Arm `180s` Iso-Time Dual-Val Showdown
+# Ultimate Track 1+2 Full-Stack `S9` 5-Arm `180s` Iso-Time Dual-Val & `T=16` Showdown
 
 **Commit baseline:** `0e9209c` / `ec5f145` (on clean `be4ca92` optimizer fix + `701f844` S9 `P1-K6` Lossless `GroupNorm` & `Fused AsymKV-FA3D MXFP8`)  
 **Protocol:** Locked `R6*` `VOSLoss v2` + `hyb_norokls_normuon_v3` + W1 winners (`cosWSD 0.30 d2z`, `attn_wd=0.008`, `aux_lr=1.35e-3`, `GDN2` gate `no_wd`, Guarded 3-stage `256²(15%) -> 384²(30%) -> 512²(55%)`) + Paired `Power-EMA (0.025/0.060/0.105)` + pure-BF16 `LateTailSWA (85/90)` + strict `t=0 -> t=1..7` **1,883-track Dual-Val** (`598` Primary + `1,285` Custom / `26` domains), `B=4, T=8`, `seed=42`, `180s` iso-time, **`17/17` original `GroupNorm` intact (`0` `RMSNorm2D`!)**, zero checkpoints saved on `/home`.
@@ -130,5 +130,41 @@
    - **Recommend swapping `flagship2_ult1_dense_asymkv_600s` (or adding `ult3`) in `flagship_600s` AND promoting `s9_ult3_dense_nvfp4_asymkv` into `walnut_dropin/`!**
 2. **#1 SPRINT FLAGSHIP — PROMOTE `ult2_s9_nvfp4_cudnn_fp8_sprint` (`3:1`):**
    - Decisively beats `ult4` (`2:2` SPRINT) by `+0.69 pp` Pri HMM (`40.50%` vs `39.81%`), `+0.63 pp` Cust Micro (`65.02%` vs `64.39%`), and `+22` steps (`1,456` st), while setting all-time highs on `LVOS_v2` (`35.60%`), `mosev2` (`40.07%`), and `lvvis` (`76.08%`).
-3. **Blackwell Precision Law Confirmed Twice Independently (`ult2` vs `champ2` AND `ult3` vs `ult1`):**
-   - Native Blackwell **Fused `NVFP4 (blocks[0..6], 16×16 RHT + SR bwd, min_m=10000)` + Native `cuDNN 9.26` FP8 SDPA + Step-90% pure-BF16 cooldown (`+ OKLS` flush)** is NOT an accuracy-speed trade-off — it delivers **simultaneous throughput (`+16` steps), memory (`0` to `-1.2 GiB`), AND accuracy (`+0.23..+0.39 pp` Pri HMM, `+0.54..+1.02 pp` Cust Micro, `+0.99..+1.15 pp` DAVIS17, `+1.43..+1.97 pp` reappear_J) gains** on GB300!
+3. **Blackwell Precision Law Confirmed Three Times Independently (`ult2` vs `champ2`, `ult3` vs `ult1`, AND `ult5` vs `t16_arm5`):**
+   - Native Blackwell **Fused `NVFP4 (blocks[0..6], 16×16 RHT + SR bwd, min_m=10000)` + Native `cuDNN 9.26` FP8 SDPA + Step-90% pure-BF16 cooldown (`+ OKLS` flush)** is NOT an accuracy-speed trade-off — it delivers **simultaneous throughput (`+16..+55` steps, `-99.1 ms` at `512² T=16`), memory (`0` to `-1.66 GiB`), AND accuracy (`+0.23..+0.39 pp` `T=8` HMM, `+0.58 pp` `T=16` HMM, `+0.54..+1.39 pp` Cust Micro, `+0.99..+1.15 pp` DAVIS17, `+1.43..+1.97 pp` `reappear_J`) gains** on GB300!
+
+---
+
+## 6. Arm 5: `ult5_s9_nvfp4_cudnn_fp8_dense_asymkv_t16` — #1 ALL-TIME UNIFIED `T=8 + T=16` GEN-7 FLAGSHIP (`#273`)
+
+Combines our undisputed #1 `T=8` champion (**`ult3`**: `corrgdn2_v2_2048_l8`, `100%` dense query, zero token dropping, `17/17` intact `GroupNorm` via `P1-K6` `fused_gn_gelu`, `Fused AsymKV(min_hw=24)`, `NVFP4[0..6]` MRO, **`4×` Native `cuDNN 9.26` FP8 SDPA firing on BOTH `T=8 (8200, 2824)` AND `T=16 (16392, 4872)`**, `TrunkCUDAGraph(max_cached_stages=2)`, `vos_loss_wave3(max_graph_entries=4)`) WITH our proven Stage-3 **`fwd_interleave50`** `Synthetic-T16` curriculum (`r7_4stage_15_25_45_15_fwd_interleave50`: `98` `T=16` + `99` native fwd `T=8`, `h_sw=1`, zero late OKLS flush).
+
+**Result:** **FIRST MODEL IN PROJECT HISTORY TO HIT `44.00%` `T=16` HMM-BAYES** while simultaneously setting a **NEW #1 ALL-TIME SWARM `T=8` `Pri Raw` RECORD (`39.51%`)**, crushing prior #1 unified champion `t16_arm5_sprint_s8_fwd_interleave50` on BOTH `T=8` AND `T=16` at **`-99.11 ms` (`1.357×`) faster `512² T=16`** and **`-1.66 GiB` lower VRAM** (`53.08 GiB` — #1 lowest `T=16` VRAM in the swarm)!
+
+### Unified `T=8 + T=16` Head-to-Head Leaderboard (`180s` Iso-Time, `seed=42`, `598` Pri + `1,285` Cust + `598`-Clip Native `T=16`)
+
+| Arm | Steps | Peak VRAM | `512² T=16` ms | `T=8` Raw | `T=8` Occ50 | **`T=8` HMM** | `T=8` `DAV` | **`T=8` Cust Mic** | `T=16` Raw (`live`) | `T=16` Occ50 (`live`) | **`T=16` HMM (`live`)** | `T=16` Drift | `T=16` `dbl_occ` (o50) | `T=16` `cut_re` (o50) | `T=16` `abs_acc` (o50) | `T=16` Best `reapp_J` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `t16_ctrl_t8_only` | `1,217` | `54.08 GiB` | `—` | `38.31%` | `39.39%` | `39.09%` | `47.47%` | `63.45%` | `37.43%` | `41.34%` | `41.45%` | `+0.0241` | `40.44%` | `41.43%` | `53.56%` | `25.75%` (`e105`) |
+| `t16_stage3_fwd_interleave50` | `1,104` | `85.37 GiB` | `377.07` | `38.69%` | `39.19%` | `39.11%` | `47.05%` | `61.43%` | `39.70%` | `42.29%` | `43.07%` | `+0.0111` | `43.21%` | `43.85%` | `61.34%` | `23.41%` (`live`) |
+| `yaad_arm5_cg_fwd_interleave_t16` | `1,069` | `54.25 GiB` | `377.07` | `38.53%` | `39.59%` | `39.57%` | `48.45%` | `61.60%` | `38.10%` | `42.51%` | `43.20%` | `+0.0209` | `42.41%` | `45.39%` | `59.85%` | `25.45%` (`e105`) |
+| `t16_arm6_sprint_3to1_s9` | `1,299` | `54.74 GiB` | `336.41` | `38.52%` | `39.29%` | `39.46%` | `48.13%` | `63.20%` | `38.06%` | `41.86%` | `42.73%` | **`+0.0007`** | `41.74%` | `44.04%` | `57.16%` | **`26.97%`** (`e105`) |
+| `t16_arm5_sprint_2to2_s9` | `1,260` | `54.74 GiB` | `376.69` | `38.81%` | `39.15%` | `40.18%` | `48.49%` | `62.43%` | `39.45%` | `41.91%` | `43.42%` | `+0.0008` | `41.28%` | `45.41%` | `59.12%` | `26.53%` (`e105`) |
+| **`ult5_s9_nvfp4_cudnn_fp8_dense_asymkv_t16`** | **`1,315`** | **`53.08 GiB`** | **`277.58`** | **`39.51%`** | **`40.30%`** | **`40.32%`** | **`49.61%`** | **`63.82%`** | **`39.89%`** | **`43.89%`** | **`44.00%`** | `+0.0014` | **`44.97%`** | **`45.80%`** | **`65.36%`** | `26.02%` (`e105`) |
+
+### `ult5` Complete 6-Tag `T=8` Dual-Val & Native `T=16` Breakdown (`1,315` st, `53.081 GiB`, `0/0/0/0` steady + `0` BF16-CD + `0` eval recompiles, `0` cache delta, `0.0` restore diff)
+
+| Weight Set | Pri Loss | Pri Raw | Pri Occ@0.50 | Pri HMM | `DAVIS17` | `LVOS_v2` | `Pri SA-V` | `occ_f1` | `reapp_J` | Cust Loss | Cust Macro | Cust Micro | `Cust SA-V` | `lvvis` | `mosev2` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `live` | `1.7693` | `39.23%` | **`40.30%`** | `39.98%` | `49.06%` | `34.00%` | `34.63%` | `84.39%` | `21.12%` | `1.3523` | `61.46%` | `63.60%` | `59.26%` | `75.15%` | `37.60%` |
+| `ema_0.025` | `1.7751` | `39.28%` | `40.25%` | `39.89%` | `49.01%` | `33.95%` | `34.87%` | `84.62%` | `21.03%` | `1.3562` | `61.54%` | `63.59%` | `59.25%` | `75.08%` | `37.48%` |
+| `ema_0.060` | `1.7670` | **`39.51%`** | `40.10%` | `40.10%` | `49.42%` | `34.27%` | `34.84%` | `85.96%` | `21.14%` | `1.3485` | `61.70%` | `63.76%` | `59.48%` | `75.24%` | `37.87%` |
+| `ema_0.105` | **`1.7535`** | `39.36%` | `39.76%` | **`40.32%`** | **`49.61%`** | **`34.37%`** | `34.10%` | **`88.04%`** | **`21.81%`** | **`1.3414`** | **`61.79%`** | **`63.82%`** | **`59.76%`** | **`75.26%`** | **`38.60%`** |
+| `swa_85` | `1.7661` | `39.44%` | `39.93%` | `39.97%` | `49.08%` | `34.12%` | **`35.11%`** | `85.28%` | `20.72%` | `1.3506` | `61.41%` | `63.54%` | `59.19%` | `75.16%` | `37.44%` |
+| `swa_90` | `1.7747` | `39.35%` | `40.02%` | `39.86%` | `49.07%` | `33.88%` | `35.09%` | `85.51%` | `20.75%` | `1.3545` | `61.68%` | `63.60%` | `59.28%` | `75.02%` | `37.51%` |
+
+- **`ult5` Native `T=16` (`598` Primary Clips):**
+  - `live`: **Raw `39.89%`**, **Occ50 `43.89%`**, **HMM `44.00%` (#1 ALL-TIME!)**, drift `+0.001432`, `reapp_J 24.71%`, `DAVIS17 44.52%`, `LVOS_v2 35.53%`, `SA-V 39.61%`; Occ50 modes: **`double_occ 44.97%`**, **`cut_reentry 45.80%`**, **`absent_empty_acc 65.36%`**, `crossing_JF 32.09%`, `pingpong_crossing 39.09%`.
+  - `ema_0.105`: Raw `38.53%`, Occ50 `40.36%`, HMM `42.72%`, drift `+0.001516`, **`reapp_J 26.02%`** (`gap1 27.04%`, `gap2 24.75%`, `1st-fr 23.42%`), `DAVIS17 43.46%`, `LVOS_v2 34.54%`, `SA-V 37.58%`.
+- **Invariants:** `zero_leakage=True`, `all_finite=True`, `17/17` `GroupNorm` / `0` `RMSNorm2D`, `48/48` FP8, `7` NVFP4 (`3` AsymKV MRO upgraded), `4` cuDNN FP8 SDPA (`fwd == bwd == [[8200, 2824], [16392, 4872]]`), `1.0000×` ZeRO-1, `stage_median_ms`: `73.54 / 103.56 / 152.86 / 277.58 ms`, `h_sw=1` (`98` `T=16` + `99` native `T=8`), `48` CG captures / `10,520` replays / `active_stages=2` / `4` evictions, `0/0/0/0` steady + `0` BF16-CD + `0` eval recompiles, `0` cache delta, `0.0` `max_restore_diff`.
+
