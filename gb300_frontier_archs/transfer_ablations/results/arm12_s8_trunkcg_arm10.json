@@ -1,0 +1,914 @@
+{
+  "arm": "arm12_s8_trunkcg_arm10",
+  "description": "S8 Pure-Lossless + TrunkCUDAGraph Champion: exact arm10_gn_asymkv_w1 recipe accelerated by S8 (S7 + hyena_wave3 + vos_loss_wave3 + trunk_cudagraph)",
+  "schedule": "cos_wsd_30_d2z",
+  "progres": "three_stage_safe",
+  "averager_mode": "paired",
+  "total_steps": 1360,
+  "budget_s": 180.0,
+  "batch_size": 4,
+  "seed": 42,
+  "use_s7_lossless": true,
+  "compliance": {
+    "params_total": 396592839,
+    "params_m": 396.59,
+    "n_prefix": 8,
+    "n_tier1_matrices": 48,
+    "tier1_share": 0.973,
+    "zero1_8gpu_imbalance": 1.0,
+    "zero1_8gpu_rank_numels": [
+      48234496,
+      48234496,
+      48234496,
+      48234496,
+      48234496,
+      48234496,
+      48234496,
+      48234496
+    ]
+  },
+  "geometry": [
+    {
+      "img_size": 256,
+      "frac": 0.15,
+      "grid_hw": [
+        16,
+        16
+      ],
+      "L_tokens": 2056,
+      "M_tokens": 8224,
+      "M_mod_32": 0,
+      "mxfp8_active": true,
+      "hyena_fft_size": 32,
+      "hyena_sram_32pt": true,
+      "asymkv_L_kv": 712,
+      "asymkv_M_kv": 2848,
+      "asymkv_M_mod_32": 0
+    },
+    {
+      "img_size": 384,
+      "frac": 0.3,
+      "grid_hw": [
+        24,
+        24
+      ],
+      "L_tokens": 4616,
+      "M_tokens": 18464,
+      "M_mod_32": 0,
+      "mxfp8_active": true,
+      "hyena_fft_size": 48,
+      "hyena_sram_32pt": false,
+      "asymkv_L_kv": 1592,
+      "asymkv_M_kv": 6368,
+      "asymkv_M_mod_32": 0
+    },
+    {
+      "img_size": 512,
+      "frac": 0.55,
+      "grid_hw": [
+        32,
+        32
+      ],
+      "L_tokens": 8200,
+      "M_tokens": 32800,
+      "M_mod_32": 0,
+      "mxfp8_active": true,
+      "hyena_fft_size": 64,
+      "hyena_sram_32pt": false,
+      "asymkv_L_kv": 2824,
+      "asymkv_M_kv": 11296,
+      "asymkv_M_mod_32": 0
+    }
+  ],
+  "opt_hyperparams": {
+    "attn_lr": 0.03,
+    "attn_wd": 0.008,
+    "mlp_lr": 0.00105,
+    "mlp_wd": 0.043,
+    "cadamw_max_lr": 0.00135,
+    "cadamw_no_wd_params": 160,
+    "aux_conv_lr": 0.001,
+    "aux_conv_wd": 0.03
+  },
+  "calib_stage_ms": {
+    "256": 67.888,
+    "384": 107.617,
+    "512": 163.39
+  },
+  "blended_calib_ms": 132.333,
+  "stage_median_ms": {
+    "256": 68.108,
+    "384": 107.773,
+    "512": 164.359
+  },
+  "stage_steps": {
+    "256": 204,
+    "384": 408,
+    "512": 748
+  },
+  "stage_steady_recompiles": {
+    "256": 0,
+    "384": 0,
+    "512": 0
+  },
+  "cooldown_recompiles": 0,
+  "cooldown_info": {
+    "fp8_toggled": 48,
+    "nvfp4_toggled": 0,
+    "okls_refreshed": 2
+  },
+  "train_wall_s": 205.198,
+  "total_wall_s": 399.936,
+  "peak_vram_gib": 37.652,
+  "all_finite": true,
+  "loss_step_1": 2.991879,
+  "loss_step_mid": 1.478725,
+  "loss_last_10_mean": 1.369952,
+  "active_averagers": [
+    "ema_0.025",
+    "ema_0.060",
+    "ema_0.105",
+    "swa_85",
+    "swa_90"
+  ],
+  "dual_val": {
+    "primary_clips": 598,
+    "custom_clips": 1285,
+    "custom_domains": 26,
+    "weight_sets": {
+      "live": {
+        "primary": {
+          "n_clips": 598,
+          "n_datasets": 3,
+          "val_loss": 1.766038,
+          "raw_J": 0.357717,
+          "raw_F": 0.421677,
+          "raw_JF": 0.389697,
+          "raw_micro_JF": 0.35917,
+          "occ50_JF": 0.398582,
+          "occ50_micro_JF": 0.37266,
+          "hmm_bayes_best_JF": 0.400615,
+          "hmm_bayes_best_micro_JF": 0.375754,
+          "hmm_bayes_best_gamma": 0.5,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.365265,
+              "F": 0.42662,
+              "JF": 0.395943,
+              "micro_JF": 0.368746
+            },
+            "0.35": {
+              "J": 0.368605,
+              "F": 0.428903,
+              "JF": 0.398754,
+              "micro_JF": 0.372702
+            },
+            "0.50": {
+              "J": 0.37127,
+              "F": 0.42996,
+              "JF": 0.400615,
+              "micro_JF": 0.375754
+            },
+            "0.75": {
+              "J": 0.370978,
+              "F": 0.426889,
+              "JF": 0.398934,
+              "micro_JF": 0.375351
+            }
+          },
+          "occ_acc": 0.779742,
+          "occ_f1": 0.864052,
+          "reappear_J": 0.218582,
+          "per_dataset_JF": {
+            "davis2017": 0.481083,
+            "lvos_v2": 0.343601,
+            "sav": 0.344408
+          },
+          "eval_s": 10.226,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        },
+        "custom": {
+          "n_clips": 1285,
+          "n_datasets": 26,
+          "val_loss": 1.333089,
+          "raw_J": 0.578539,
+          "raw_F": 0.668861,
+          "raw_JF": 0.6237,
+          "raw_micro_JF": 0.642783,
+          "occ50_JF": 0.617239,
+          "occ50_micro_JF": 0.638901,
+          "hmm_bayes_best_JF": 0.620084,
+          "hmm_bayes_best_micro_JF": 0.638974,
+          "hmm_bayes_best_gamma": 0.25,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.576631,
+              "F": 0.663536,
+              "JF": 0.620084,
+              "micro_JF": 0.638974
+            },
+            "0.35": {
+              "J": 0.575895,
+              "F": 0.660643,
+              "JF": 0.618269,
+              "micro_JF": 0.637429
+            },
+            "0.50": {
+              "J": 0.5742,
+              "F": 0.659102,
+              "JF": 0.616651,
+              "micro_JF": 0.635035
+            },
+            "0.75": {
+              "J": 0.571634,
+              "F": 0.653824,
+              "JF": 0.612729,
+              "micro_JF": 0.630702
+            }
+          },
+          "occ_acc": 0.963937,
+          "occ_f1": 0.981637,
+          "reappear_J": null,
+          "per_dataset_JF": {
+            "animaltrack": 0.748929,
+            "aot": 0.281163,
+            "bdd100k_mot": 0.679418,
+            "bop_industrial": 0.839487,
+            "burst": 0.656871,
+            "dancetrack": 0.413775,
+            "droid": 0.856209,
+            "fred": 0.447312,
+            "imageomics_4k_drones": 0.590068,
+            "lvos_v2": 0.792762,
+            "lvvis": 0.757699,
+            "mosev2": 0.358847,
+            "objectron": 0.773461,
+            "openvid_hd": 0.754553,
+            "personpath22": 0.589838,
+            "physicalai_manip": 0.710669,
+            "sav": 0.595982,
+            "smartspaces": 0.826014,
+            "synth_prototype_100": 0.340557,
+            "trackingnet": 0.670569,
+            "trackingnet_b2": 0.736973,
+            "ua_detrac": 0.275777,
+            "uco3d": 0.828291,
+            "vidor": 0.625793,
+            "xsvid_v2": 0.650788,
+            "youtube_ugc_4k": 0.41439
+          },
+          "eval_s": 21.625,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        }
+      },
+      "ema_0.025": {
+        "primary": {
+          "n_clips": 598,
+          "n_datasets": 3,
+          "val_loss": 1.767458,
+          "raw_J": 0.356746,
+          "raw_F": 0.42078,
+          "raw_JF": 0.388763,
+          "raw_micro_JF": 0.357683,
+          "occ50_JF": 0.397446,
+          "occ50_micro_JF": 0.371015,
+          "hmm_bayes_best_JF": 0.400112,
+          "hmm_bayes_best_micro_JF": 0.374734,
+          "hmm_bayes_best_gamma": 0.5,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.364424,
+              "F": 0.426063,
+              "JF": 0.395244,
+              "micro_JF": 0.367575
+            },
+            "0.35": {
+              "J": 0.36713,
+              "F": 0.427783,
+              "JF": 0.397456,
+              "micro_JF": 0.371381
+            },
+            "0.50": {
+              "J": 0.370524,
+              "F": 0.4297,
+              "JF": 0.400112,
+              "micro_JF": 0.374734
+            },
+            "0.75": {
+              "J": 0.370481,
+              "F": 0.42672,
+              "JF": 0.398601,
+              "micro_JF": 0.37462
+            }
+          },
+          "occ_acc": 0.778786,
+          "occ_f1": 0.863864,
+          "reappear_J": 0.219206,
+          "per_dataset_JF": {
+            "davis2017": 0.481599,
+            "lvos_v2": 0.342699,
+            "sav": 0.341991
+          },
+          "eval_s": 10.108,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        },
+        "custom": {
+          "n_clips": 1285,
+          "n_datasets": 26,
+          "val_loss": 1.333448,
+          "raw_J": 0.578317,
+          "raw_F": 0.668531,
+          "raw_JF": 0.623424,
+          "raw_micro_JF": 0.642608,
+          "occ50_JF": 0.617489,
+          "occ50_micro_JF": 0.639015,
+          "hmm_bayes_best_JF": 0.619664,
+          "hmm_bayes_best_micro_JF": 0.638706,
+          "hmm_bayes_best_gamma": 0.25,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.576204,
+              "F": 0.663123,
+              "JF": 0.619664,
+              "micro_JF": 0.638706
+            },
+            "0.35": {
+              "J": 0.575413,
+              "F": 0.660197,
+              "JF": 0.617805,
+              "micro_JF": 0.63714
+            },
+            "0.50": {
+              "J": 0.573848,
+              "F": 0.658946,
+              "JF": 0.616397,
+              "micro_JF": 0.634845
+            },
+            "0.75": {
+              "J": 0.571259,
+              "F": 0.653419,
+              "JF": 0.612339,
+              "micro_JF": 0.630511
+            }
+          },
+          "occ_acc": 0.96506,
+          "occ_f1": 0.982219,
+          "reappear_J": null,
+          "per_dataset_JF": {
+            "animaltrack": 0.748797,
+            "aot": 0.280733,
+            "bdd100k_mot": 0.678846,
+            "bop_industrial": 0.840632,
+            "burst": 0.656544,
+            "dancetrack": 0.4141,
+            "droid": 0.856024,
+            "fred": 0.441652,
+            "imageomics_4k_drones": 0.59105,
+            "lvos_v2": 0.792399,
+            "lvvis": 0.75733,
+            "mosev2": 0.358793,
+            "objectron": 0.772061,
+            "openvid_hd": 0.754014,
+            "personpath22": 0.58926,
+            "physicalai_manip": 0.709435,
+            "sav": 0.596018,
+            "smartspaces": 0.82601,
+            "synth_prototype_100": 0.343052,
+            "trackingnet": 0.670106,
+            "trackingnet_b2": 0.736019,
+            "ua_detrac": 0.276855,
+            "uco3d": 0.827793,
+            "vidor": 0.625773,
+            "xsvid_v2": 0.650376,
+            "youtube_ugc_4k": 0.415359
+          },
+          "eval_s": 21.608,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        }
+      },
+      "ema_0.060": {
+        "primary": {
+          "n_clips": 598,
+          "n_datasets": 3,
+          "val_loss": 1.760545,
+          "raw_J": 0.355067,
+          "raw_F": 0.417591,
+          "raw_JF": 0.386329,
+          "raw_micro_JF": 0.353178,
+          "occ50_JF": 0.396299,
+          "occ50_micro_JF": 0.367306,
+          "hmm_bayes_best_JF": 0.400952,
+          "hmm_bayes_best_micro_JF": 0.375783,
+          "hmm_bayes_best_gamma": 0.75,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.363204,
+              "F": 0.424357,
+              "JF": 0.39378,
+              "micro_JF": 0.364976
+            },
+            "0.35": {
+              "J": 0.365265,
+              "F": 0.425786,
+              "JF": 0.395526,
+              "micro_JF": 0.368292
+            },
+            "0.50": {
+              "J": 0.370227,
+              "F": 0.429196,
+              "JF": 0.399712,
+              "micro_JF": 0.372134
+            },
+            "0.75": {
+              "J": 0.372763,
+              "F": 0.42914,
+              "JF": 0.400952,
+              "micro_JF": 0.375783
+            }
+          },
+          "occ_acc": 0.791687,
+          "occ_f1": 0.873879,
+          "reappear_J": 0.22267,
+          "per_dataset_JF": {
+            "davis2017": 0.483899,
+            "lvos_v2": 0.343292,
+            "sav": 0.331796
+          },
+          "eval_s": 10.106,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        },
+        "custom": {
+          "n_clips": 1285,
+          "n_datasets": 26,
+          "val_loss": 1.327515,
+          "raw_J": 0.579821,
+          "raw_F": 0.669981,
+          "raw_JF": 0.624901,
+          "raw_micro_JF": 0.643329,
+          "occ50_JF": 0.620955,
+          "occ50_micro_JF": 0.640355,
+          "hmm_bayes_best_JF": 0.622143,
+          "hmm_bayes_best_micro_JF": 0.639622,
+          "hmm_bayes_best_gamma": 0.25,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.577461,
+              "F": 0.666824,
+              "JF": 0.622143,
+              "micro_JF": 0.639622
+            },
+            "0.35": {
+              "J": 0.576284,
+              "F": 0.664386,
+              "JF": 0.620335,
+              "micro_JF": 0.638044
+            },
+            "0.50": {
+              "J": 0.574879,
+              "F": 0.659084,
+              "JF": 0.616982,
+              "micro_JF": 0.635763
+            },
+            "0.75": {
+              "J": 0.572436,
+              "F": 0.656263,
+              "JF": 0.614349,
+              "micro_JF": 0.632203
+            }
+          },
+          "occ_acc": 0.970565,
+          "occ_f1": 0.985063,
+          "reappear_J": null,
+          "per_dataset_JF": {
+            "animaltrack": 0.749561,
+            "aot": 0.307822,
+            "bdd100k_mot": 0.678169,
+            "bop_industrial": 0.847328,
+            "burst": 0.656182,
+            "dancetrack": 0.414976,
+            "droid": 0.855565,
+            "fred": 0.444807,
+            "imageomics_4k_drones": 0.592941,
+            "lvos_v2": 0.791936,
+            "lvvis": 0.757145,
+            "mosev2": 0.362044,
+            "objectron": 0.770518,
+            "openvid_hd": 0.752229,
+            "personpath22": 0.586522,
+            "physicalai_manip": 0.703396,
+            "sav": 0.598048,
+            "smartspaces": 0.824044,
+            "synth_prototype_100": 0.350912,
+            "trackingnet": 0.670621,
+            "trackingnet_b2": 0.733855,
+            "ua_detrac": 0.283525,
+            "uco3d": 0.826953,
+            "vidor": 0.626361,
+            "xsvid_v2": 0.650319,
+            "youtube_ugc_4k": 0.411645
+          },
+          "eval_s": 21.601,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        }
+      },
+      "ema_0.105": {
+        "primary": {
+          "n_clips": 598,
+          "n_datasets": 3,
+          "val_loss": 1.752161,
+          "raw_J": 0.351048,
+          "raw_F": 0.412904,
+          "raw_JF": 0.381976,
+          "raw_micro_JF": 0.349387,
+          "occ50_JF": 0.395806,
+          "occ50_micro_JF": 0.366031,
+          "hmm_bayes_best_JF": 0.400152,
+          "hmm_bayes_best_micro_JF": 0.373855,
+          "hmm_bayes_best_gamma": 0.75,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.36153,
+              "F": 0.421252,
+              "JF": 0.391391,
+              "micro_JF": 0.361296
+            },
+            "0.35": {
+              "J": 0.364642,
+              "F": 0.423716,
+              "JF": 0.394179,
+              "micro_JF": 0.366251
+            },
+            "0.50": {
+              "J": 0.367587,
+              "F": 0.425298,
+              "JF": 0.396443,
+              "micro_JF": 0.368512
+            },
+            "0.75": {
+              "J": 0.372249,
+              "F": 0.428055,
+              "JF": 0.400152,
+              "micro_JF": 0.373855
+            }
+          },
+          "occ_acc": 0.791209,
+          "occ_f1": 0.873626,
+          "reappear_J": 0.225305,
+          "per_dataset_JF": {
+            "davis2017": 0.476144,
+            "lvos_v2": 0.347012,
+            "sav": 0.322772
+          },
+          "eval_s": 10.11,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        },
+        "custom": {
+          "n_clips": 1285,
+          "n_datasets": 26,
+          "val_loss": 1.32763,
+          "raw_J": 0.581999,
+          "raw_F": 0.669981,
+          "raw_JF": 0.62599,
+          "raw_micro_JF": 0.64208,
+          "occ50_JF": 0.621935,
+          "occ50_micro_JF": 0.63924,
+          "hmm_bayes_best_JF": 0.621753,
+          "hmm_bayes_best_micro_JF": 0.638583,
+          "hmm_bayes_best_gamma": 0.25,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.578649,
+              "F": 0.664858,
+              "JF": 0.621753,
+              "micro_JF": 0.638583
+            },
+            "0.35": {
+              "J": 0.577903,
+              "F": 0.664302,
+              "JF": 0.621103,
+              "micro_JF": 0.636966
+            },
+            "0.50": {
+              "J": 0.576016,
+              "F": 0.663358,
+              "JF": 0.619687,
+              "micro_JF": 0.634914
+            },
+            "0.75": {
+              "J": 0.571937,
+              "F": 0.656412,
+              "JF": 0.614174,
+              "micro_JF": 0.630949
+            }
+          },
+          "occ_acc": 0.973711,
+          "occ_f1": 0.98668,
+          "reappear_J": null,
+          "per_dataset_JF": {
+            "animaltrack": 0.749555,
+            "aot": 0.366593,
+            "bdd100k_mot": 0.6759,
+            "bop_industrial": 0.841239,
+            "burst": 0.65556,
+            "dancetrack": 0.414523,
+            "droid": 0.853046,
+            "fred": 0.439323,
+            "imageomics_4k_drones": 0.58987,
+            "lvos_v2": 0.792595,
+            "lvvis": 0.753967,
+            "mosev2": 0.369551,
+            "objectron": 0.765788,
+            "openvid_hd": 0.748997,
+            "personpath22": 0.583844,
+            "physicalai_manip": 0.698863,
+            "sav": 0.597773,
+            "smartspaces": 0.81701,
+            "synth_prototype_100": 0.361929,
+            "trackingnet": 0.669385,
+            "trackingnet_b2": 0.729613,
+            "ua_detrac": 0.298223,
+            "uco3d": 0.82446,
+            "vidor": 0.624231,
+            "xsvid_v2": 0.642445,
+            "youtube_ugc_4k": 0.411463
+          },
+          "eval_s": 21.606,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        }
+      },
+      "swa_85": {
+        "primary": {
+          "n_clips": 598,
+          "n_datasets": 3,
+          "val_loss": 1.760147,
+          "raw_J": 0.352892,
+          "raw_F": 0.414543,
+          "raw_JF": 0.383717,
+          "raw_micro_JF": 0.350562,
+          "occ50_JF": 0.395465,
+          "occ50_micro_JF": 0.365317,
+          "hmm_bayes_best_JF": 0.400131,
+          "hmm_bayes_best_micro_JF": 0.373489,
+          "hmm_bayes_best_gamma": 0.75,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.36394,
+              "F": 0.423984,
+              "JF": 0.393962,
+              "micro_JF": 0.364451
+            },
+            "0.35": {
+              "J": 0.365612,
+              "F": 0.425469,
+              "JF": 0.395541,
+              "micro_JF": 0.367496
+            },
+            "0.50": {
+              "J": 0.368847,
+              "F": 0.427583,
+              "JF": 0.398215,
+              "micro_JF": 0.37009
+            },
+            "0.75": {
+              "J": 0.372013,
+              "F": 0.428248,
+              "JF": 0.400131,
+              "micro_JF": 0.373489
+            }
+          },
+          "occ_acc": 0.800287,
+          "occ_f1": 0.880708,
+          "reappear_J": 0.22397,
+          "per_dataset_JF": {
+            "davis2017": 0.481015,
+            "lvos_v2": 0.34187,
+            "sav": 0.328266
+          },
+          "eval_s": 10.105,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        },
+        "custom": {
+          "n_clips": 1285,
+          "n_datasets": 26,
+          "val_loss": 1.326524,
+          "raw_J": 0.579672,
+          "raw_F": 0.668596,
+          "raw_JF": 0.624134,
+          "raw_micro_JF": 0.641967,
+          "occ50_JF": 0.620259,
+          "occ50_micro_JF": 0.639281,
+          "hmm_bayes_best_JF": 0.62173,
+          "hmm_bayes_best_micro_JF": 0.638747,
+          "hmm_bayes_best_gamma": 0.25,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.577645,
+              "F": 0.665814,
+              "JF": 0.62173,
+              "micro_JF": 0.638747
+            },
+            "0.35": {
+              "J": 0.576844,
+              "F": 0.66557,
+              "JF": 0.621207,
+              "micro_JF": 0.637353
+            },
+            "0.50": {
+              "J": 0.574899,
+              "F": 0.658154,
+              "JF": 0.616527,
+              "micro_JF": 0.635117
+            },
+            "0.75": {
+              "J": 0.572506,
+              "F": 0.65538,
+              "JF": 0.613943,
+              "micro_JF": 0.631693
+            }
+          },
+          "occ_acc": 0.973936,
+          "occ_f1": 0.986796,
+          "reappear_J": null,
+          "per_dataset_JF": {
+            "animaltrack": 0.751315,
+            "aot": 0.308093,
+            "bdd100k_mot": 0.676487,
+            "bop_industrial": 0.854294,
+            "burst": 0.650572,
+            "dancetrack": 0.41355,
+            "droid": 0.854689,
+            "fred": 0.449684,
+            "imageomics_4k_drones": 0.592434,
+            "lvos_v2": 0.790818,
+            "lvvis": 0.756472,
+            "mosev2": 0.360938,
+            "objectron": 0.765427,
+            "openvid_hd": 0.750875,
+            "personpath22": 0.583031,
+            "physicalai_manip": 0.705175,
+            "sav": 0.597357,
+            "smartspaces": 0.82476,
+            "synth_prototype_100": 0.35365,
+            "trackingnet": 0.670086,
+            "trackingnet_b2": 0.733157,
+            "ua_detrac": 0.283727,
+            "uco3d": 0.822277,
+            "vidor": 0.624253,
+            "xsvid_v2": 0.645134,
+            "youtube_ugc_4k": 0.40923
+          },
+          "eval_s": 21.597,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        }
+      },
+      "swa_90": {
+        "primary": {
+          "n_clips": 598,
+          "n_datasets": 3,
+          "val_loss": 1.774363,
+          "raw_J": 0.352717,
+          "raw_F": 0.415923,
+          "raw_JF": 0.38432,
+          "raw_micro_JF": 0.351851,
+          "occ50_JF": 0.395305,
+          "occ50_micro_JF": 0.366528,
+          "hmm_bayes_best_JF": 0.398738,
+          "hmm_bayes_best_micro_JF": 0.372952,
+          "hmm_bayes_best_gamma": 0.75,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.361237,
+              "F": 0.422855,
+              "JF": 0.392046,
+              "micro_JF": 0.363331
+            },
+            "0.35": {
+              "J": 0.363186,
+              "F": 0.424237,
+              "JF": 0.393712,
+              "micro_JF": 0.366329
+            },
+            "0.50": {
+              "J": 0.366258,
+              "F": 0.425481,
+              "JF": 0.39587,
+              "micro_JF": 0.369519
+            },
+            "0.75": {
+              "J": 0.369915,
+              "F": 0.427561,
+              "JF": 0.398738,
+              "micro_JF": 0.372952
+            }
+          },
+          "occ_acc": 0.794075,
+          "occ_f1": 0.876007,
+          "reappear_J": 0.22148,
+          "per_dataset_JF": {
+            "davis2017": 0.479791,
+            "lvos_v2": 0.342559,
+            "sav": 0.330611
+          },
+          "eval_s": 10.108,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        },
+        "custom": {
+          "n_clips": 1285,
+          "n_datasets": 26,
+          "val_loss": 1.331958,
+          "raw_J": 0.578636,
+          "raw_F": 0.666965,
+          "raw_JF": 0.6228,
+          "raw_micro_JF": 0.642223,
+          "occ50_JF": 0.619038,
+          "occ50_micro_JF": 0.639427,
+          "hmm_bayes_best_JF": 0.620135,
+          "hmm_bayes_best_micro_JF": 0.638771,
+          "hmm_bayes_best_gamma": 0.25,
+          "hmm_bayes_by_gamma": {
+            "0.25": {
+              "J": 0.576505,
+              "F": 0.663765,
+              "JF": 0.620135,
+              "micro_JF": 0.638771
+            },
+            "0.35": {
+              "J": 0.575775,
+              "F": 0.662269,
+              "JF": 0.619022,
+              "micro_JF": 0.637463
+            },
+            "0.50": {
+              "J": 0.574313,
+              "F": 0.659354,
+              "JF": 0.616833,
+              "micro_JF": 0.635279
+            },
+            "0.75": {
+              "J": 0.572218,
+              "F": 0.654537,
+              "JF": 0.613377,
+              "micro_JF": 0.631817
+            }
+          },
+          "occ_acc": 0.971239,
+          "occ_f1": 0.98541,
+          "reappear_J": null,
+          "per_dataset_JF": {
+            "animaltrack": 0.743981,
+            "aot": 0.279795,
+            "bdd100k_mot": 0.676873,
+            "bop_industrial": 0.847636,
+            "burst": 0.654716,
+            "dancetrack": 0.416424,
+            "droid": 0.85539,
+            "fred": 0.438838,
+            "imageomics_4k_drones": 0.593679,
+            "lvos_v2": 0.789983,
+            "lvvis": 0.756471,
+            "mosev2": 0.359943,
+            "objectron": 0.76849,
+            "openvid_hd": 0.751649,
+            "personpath22": 0.587782,
+            "physicalai_manip": 0.706759,
+            "sav": 0.596725,
+            "smartspaces": 0.823954,
+            "synth_prototype_100": 0.341874,
+            "trackingnet": 0.669823,
+            "trackingnet_b2": 0.733733,
+            "ua_detrac": 0.283528,
+            "uco3d": 0.826103,
+            "vidor": 0.625915,
+            "xsvid_v2": 0.647053,
+            "youtube_ugc_4k": 0.415693
+          },
+          "eval_s": 21.603,
+          "cache_delta": 0,
+          "eval_recompiles": 0
+        }
+      }
+    },
+    "max_restore_diff": 0.0,
+    "headline": {
+      "best_pri_raw_tag": "live",
+      "best_pri_raw_JF": 0.389697,
+      "best_pri_occ50_JF": 0.398582,
+      "best_pri_hmm_tag": "ema_0.060",
+      "best_pri_hmm_JF": 0.400952,
+      "best_cust_raw_tag": "ema_0.105",
+      "best_cust_macro_JF": 0.62599,
+      "best_cust_micro_JF": 0.64208
+    }
+  }
+}

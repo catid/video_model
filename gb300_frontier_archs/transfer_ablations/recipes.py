@@ -50,6 +50,13 @@ S7_LOSSLESS_CORE_NO_EMA: tuple[str, ...] = (
     "opt_wave2",
 )
 
+# Verified S8 Pure Lossless Wave-3 + Shared-Pool TrunkCUDAGraph extras (`3d0fb89`: 1.432x + -13.36 GiB VRAM!)
+S8_WAVE3_CG_EXTRA: tuple[str, ...] = (
+    "hyena_wave3",
+    "vos_loss_wave3",
+    "trunk_cudagraph",
+)
+
 # Locked `R6*` base GPU augmentation probabilities (`docs/gen6_recipe_spec.md` & `docs/speedup_data_eval_curriculum.md`)
 R6_STAR_BASE_AUG: dict[str, float] = {
     "occ_aug_prob": 0.40,
@@ -78,6 +85,8 @@ class TransferAblationArm:
     use_preset_2h4g2a: bool = False
     use_asymkv_fa3d: bool = False
     use_rmsnorm2d_stem_decoder: bool = False
+    # Runtime stack acceleration (False = locked S7 Pure Lossless; True = S8 Pure Lossless + TrunkCUDAGraph)
+    use_s8_wave3_cg: bool = False
     # Optimizer hyperparams (c) — exact gen6c_2 control defaults
     attn_lr: float = 0.030
     attn_wd: float = 0.015
@@ -181,6 +190,41 @@ TRANSFER_ABLATION_ARMS: dict[str, TransferAblationArm] = {
         name="arm9_asymkv_only",
         description="arm5 Bisect B: AsymKV-FA3D (4/4 FA3D blocks) keeping intact 2H:2G:4A + original GroupNorm + exact arm0_ctrl recipe",
         use_asymkv_fa3d=True,
+    ),
+    "arm10_gn_asymkv_w1": TransferAblationArm(
+        name="arm10_gn_asymkv_w1",
+        description="GroupNorm-Intact Champion (S7): intact corrgdn2_v2_2048_l8 (orig GroupNorm, 2H:2G:4A) + AsymKV-FA3D (4/4) + arm7 proven winner recipe (cosWSD(0.30) + attn_wd=0.008 + aux_lr=1.35e-3 + GDN2 gate no_wd + Guarded 3-stage ProgRes 15/30/55 + paired EMA/SWA)",
+        schedule_name="cos_wsd_30_d2z",
+        progres_name="three_stage_safe",
+        averager_mode="paired",
+        use_asymkv_fa3d=True,
+        attn_wd=0.008,
+        aux_lr=0.00135,
+        gdn2_gate_no_wd=True,
+    ),
+    "arm11_gn_2h4g2a_asymkv_w1": TransferAblationArm(
+        name="arm11_gn_2h4g2a_asymkv_w1",
+        description="GroupNorm-Intact 3:1 Champion (S7): corrgdn2_2h4g2a_2048_l8 (orig GroupNorm, 2H:4G:2A) + AsymKV-FA3D (2/2) + arm7 proven winner recipe (cosWSD(0.30) + attn_wd=0.008 + aux_lr=1.35e-3 + GDN2 gate no_wd + Guarded 3-stage ProgRes 15/30/55 + paired EMA/SWA)",
+        schedule_name="cos_wsd_30_d2z",
+        progres_name="three_stage_safe",
+        averager_mode="paired",
+        use_preset_2h4g2a=True,
+        use_asymkv_fa3d=True,
+        attn_wd=0.008,
+        aux_lr=0.00135,
+        gdn2_gate_no_wd=True,
+    ),
+    "arm12_s8_trunkcg_arm10": TransferAblationArm(
+        name="arm12_s8_trunkcg_arm10",
+        description="S8 Pure-Lossless + TrunkCUDAGraph Champion: exact arm10_gn_asymkv_w1 recipe accelerated by S8 (S7 + hyena_wave3 + vos_loss_wave3 + trunk_cudagraph)",
+        schedule_name="cos_wsd_30_d2z",
+        progres_name="three_stage_safe",
+        averager_mode="paired",
+        use_asymkv_fa3d=True,
+        use_s8_wave3_cg=True,
+        attn_wd=0.008,
+        aux_lr=0.00135,
+        gdn2_gate_no_wd=True,
     ),
 }
 
@@ -374,6 +418,10 @@ def build_ablation_stack(
         for f in S7_LOSSLESS_CORE_NO_EMA:
             if f not in features:
                 features.append(f)
+        if arm_cfg.use_s8_wave3_cg:
+            for f in S8_WAVE3_CG_EXTRA:
+                if f not in features:
+                    features.append(f)
 
     eff_model_preset = arm_cfg.model_preset
     if arm_cfg.use_preset_2h4g2a:
@@ -525,6 +573,7 @@ __all__ = [
     "DEFAULT_TRAIN_MANIFEST",
     "R6_STAR_BASE_AUG",
     "S7_LOSSLESS_CORE_NO_EMA",
+    "S8_WAVE3_CG_EXTRA",
     "TRANSFER_ABLATION_ARMS",
     "TransferAblationArm",
     "TransferStackBundle",

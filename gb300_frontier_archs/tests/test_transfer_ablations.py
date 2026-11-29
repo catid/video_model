@@ -224,8 +224,56 @@ def test_dry_run_audit_all_arms_succeeds() -> None:
         "arm7_proven_winner_stack",
         "arm8_2h4g2a_only",
         "arm9_asymkv_only",
+        "arm10_gn_asymkv_w1",
+        "arm11_gn_2h4g2a_asymkv_w1",
+        "arm12_s8_trunkcg_arm10",
     ):
         assert name in rep
+
+
+def test_arm10_arm11_arm12_groupnorm_champion_invariants_cpu() -> None:
+    """Verify GroupNorm-intact champion arms (`arm10`..`arm12`): original GroupNorm, 0 RMSNorm2D, exact AsymKV/S8 flags."""
+    from gb300_speedup_lab.compile_stem.arch_speedups import AsymKVFlashAttention3D, PATTERN_2H4G2A
+    from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import RMSNorm2D
+    from gb300_frontier_archs.transfer_ablations.recipes import S8_WAVE3_CG_EXTRA
+
+    for arm_name, exp_2h4g2a, exp_pat_a, exp_asym, exp_s8 in (
+        ("arm10_gn_asymkv_w1", False, 4, 4, False),
+        ("arm11_gn_2h4g2a_asymkv_w1", True, 2, 2, False),
+        ("arm12_s8_trunkcg_arm10", False, 4, 4, True),
+    ):
+        cfg = TRANSFER_ABLATION_ARMS[arm_name]
+        assert cfg.use_rmsnorm2d_stem_decoder is False
+        assert cfg.use_preset_2h4g2a is exp_2h4g2a
+        assert cfg.use_asymkv_fa3d is True
+        assert cfg.use_s8_wave3_cg is exp_s8
+        assert cfg.schedule_name == "cos_wsd_30_d2z"
+        assert cfg.progres_name == "three_stage_safe"
+        assert cfg.averager_mode == "paired"
+        assert cfg.attn_wd == pytest.approx(0.008)
+        assert cfg.aux_lr == pytest.approx(0.00135)
+        assert cfg.gdn2_gate_no_wd is True
+
+        b = build_ablation_stack(
+            arm_name, total_steps=100, use_s7_lossless=False, fp8_enabled=False, device="cpu"
+        )
+        raw = b.raw_model
+        pat = tuple(raw.config.layer_pattern)
+        assert pat.count("A") == exp_pat_a
+        if exp_2h4g2a:
+            assert pat == PATTERN_2H4G2A
+        assert sum(isinstance(m, nn.GroupNorm) for m in raw.modules()) > 0
+        assert sum(isinstance(m, RMSNorm2D) for m in raw.modules()) == 0
+        assert sum(isinstance(m, AsymKVFlashAttention3D) for m in raw.modules()) == exp_asym
+        assert b.compliance["n_prefix"] == 8
+        assert b.compliance["zero1_8gpu_imbalance"] == pytest.approx(1.0)
+        assert b.opt_hyperparams["attn_wd"] == pytest.approx(0.008)
+        assert b.opt_hyperparams["cadamw_max_lr"] == pytest.approx(0.00135)
+        assert b.meta["gdn2_gates_no_wd_tagged"] >= (12 if exp_2h4g2a else 6)
+        del b
+        gc.collect()
+
+    assert set(S8_WAVE3_CG_EXTRA) == {"hyena_wave3", "vos_loss_wave3", "trunk_cudagraph"}
 
 
 def test_arm7_arm8_arm9_isolation_invariants_cpu() -> None:
