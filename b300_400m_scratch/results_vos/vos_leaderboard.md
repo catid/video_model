@@ -3,14 +3,27 @@
 All throughput metrics use **strict harmonic steady-state rates** (`clips_per_step / mean_step_s`). All tables are grouped by `(phase, dataset_version)` and display both **Raw** and **EMA** Val Macro J&F (`gen1_arch`/`gen2_tune` ranked by **`max(Raw, EMA) J&F`**; `gen2_full`+ ranked by **Best EMA Val Macro J&F**).
 
 ## Headline Summary
-- **Overall Leader:** `g6e_full_3_flagship_2tap_v6b` (`corrgdn2_3to1_asym_mfbank_2tap_2048_l8` / `HybOpt v3`, `395.9M` params, dataset `v6b_lvos`)
-  - **EMA Macro J&F:** **`56.34%`** | **Occ-Gated EMA J&F:** **`56.67%`** | **Raw Macro J&F:** **`55.90%`** (J=`52.93%`, F=`59.75%`) | **S2L+HMM Pri:** **`57.11%`** | **Causal ROI-Zoom (+HMM) Pri:** **`57.55%` (`57.74%`)**
-  - **Custom Val EMA J&F:** **`76.53%`** Macro (`78.25%` Micro) | **Causal ROI-Zoom Custom:** **`78.75%`** (`g6e_full_4` **`79.09%`**, `g6e_full_2` **`79.03%`**)
-  - **Per-Dataset J&F:** `DAVIS17=69.02%` (`g6e_full_8` `69.82%`) | `SA-V=49.64%` | `LVOS v2=50.36%` | `Occ F1=87.62%`
-  - **Efficiency:** `active=611.4s` (`total=668.9s` incl. `57.5s` JIT; `4,125` steps), `209.8 clips/s` (`1678 fr/s`), `40.1 GiB` VRAM, `0` spikes
-  - **Gen 6C Bridge (`v4` iso-dataset):** `g6e_full_1_v4_gen6c2_ctrl` (`corrgdn2_v2_2048_l8`, `v4`) reached **`54.54%`** EMA (`+1.78 pp` over Gen 6C `#1` `gen6c_2` `52.76%`, `+1,172` steps, `-13.5 GiB` VRAM)
+- **👑 Overall Primary Leader (Gen 7B `600.0 s`):** `g7b_7_ult3_2h2g4a_ps4x_nvfp4` (`corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8` / `HybOpt v3`, `395.7M` params, `S9 + NVFP4[0..6] + 4× FP8-SDPA`, dataset `v6b_lvos`)
+  - **EMA Macro J&F:** **`57.48%`** (`+1.14 pp` vs Gen 6E `56.34%`, `+4.72 pp` vs Gen 6C!) | **Occ-Gated EMA J&F:** **`58.15%`** | **Raw Macro J&F:** **`57.37%`** (J=`53.96%`, F=`60.99%`) | **S2L+HMM Pri:** **`58.23%`** | **Causal ROI-Zoom (+HMM) Pri:** **`58.45%` (`58.68%`)**
+  - **Per-Dataset J&F:** **`DAVIS17=70.47%`** | **`SA-V=50.67%`** | **`LVOS v2=51.29%`** (`#1` all three!) | **`reapp_J=37.31%`** | `Occ F1=89.12%` | **`vLoss=1.2571`**
+  - **Efficiency:** `active=612.5s` (`total=657.9s` incl. `45.4s` JIT; **`5,239` steps**), **`266.4 clips/s` (`2131 fr/s`)**, `120.1 ms` mean (`opt_p50=0.329 ms`), **`35.0 GiB` VRAM**
+- **👑 Overall Custom Leader (Gen 7B `600.0 s`):** `g7b_6_2tap_ic2_devos_nvfp4` (`corrgdn2_3to1_asym_mfbank_2tap_ic2_2048_l8`, `396.5M` params, `4,302` steps): **`77.68%`** Cust Macro (**`78.62%`** Micro, **`78.62%`** Cust S2L+HMM, **`79.59%`** Causal ROI-Zoom Custom; `#1 fred 65.82%`, `#1 aot 70.27%`, `#1 mosev2 56.13%`, `70.30%` DAVIS17, `1` spike)
+- **Prior Gen 6E Champion (`600.0 s`):** `g6e_full_3_flagship_2tap_v6b` (`395.9M`, `4,125` st, `40.1 GiB`, `0` spikes): `56.34%` Pri EMA / `57.74%` RZ+HMM / `76.53%` Cust Macro (`78.75%` Cust RZ)
 - **120.0 s Screen Leader (Gen 7A):** `g7a_6_dense_ic2_devos_lunc` **`47.59%`** Pri EMA (`48.71%` RZ+HMM, `50.99%` F, `26.62%` `reapp_J`) & `g7a_3_ps4x_orig_gn` **`1,000` steps** / **`47.51%`** EMA / **`47.59%`** Raw / **`47.99%`** Occ@50 / **`48.43%`** S2L+HMM / **`70.81%`** Cust Macro (**`73.05%`** Cust RZ) / **`35.58 GiB`** VRAM (`+1.26–1.34 pp` over Gen 6E Screen `#1` `46.25%`)
-- **Integrity:** Total runs=`194` | Frozen Val SHA-256(s)=`['4484cfb5c484']` | Timing `sum_ratio <= 1.05`: **PASS (0 violations)** | Audits: [`docs/gen6e_full_audit.md`](../docs/gen6e_full_audit.md) | [`docs/gen7a_screen_audit.md`](../docs/gen7a_screen_audit.md)
+- **Integrity:** Total runs=`202` | Frozen Val SHA-256(s)=`['4484cfb5c484']` | Timing `sum_ratio <= 1.05`: **PASS (0 violations)** | Audits: [`docs/gen6e_full_audit.md`](../docs/gen6e_full_audit.md) | [`docs/gen7a_screen_audit.md`](../docs/gen7a_screen_audit.md) | [`docs/gen7b_full_audit.md`](../docs/gen7b_full_audit.md)
+
+## Phase `gen7b_full` — Consolidated `8 × 600.0 s` Mega-Showdown (Sorted by Primary `EMA J&F`)
+
+| Rank | Run | Preset (`Params`) | Prec | Active (s) | Steps | **EMA J&F** | **Occ@50** | Raw J&F | **S2L+HMM** | **ROI-Zoom+HMM** | **Cust EMA (`µ`)** | **Cust RZ** | DAVIS17 | SA-V | LVOS v2 | Step (ms) | VRAM (GB) | Spikes |
+|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1** | **`g7b_7_ult3_2h2g4a_ps4x_nvfp4`** | `corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8` (`395.7M`) | `NVFP4+4×FP8` | 612.5 | **5,239** | **57.48%** | **58.15%** | **57.37%** | **58.23%** | **58.68%** | 76.05% (78.57%) | 78.99% | **70.47%** | **50.67%** | **51.29%** | **120.1** | 35.0 | 4 |
+| 2 | `g7b_1_2tap_s9_mxfp8_ctrl` | `corrgdn2_3to1_asym_mfbank_2tap_2048_l8` (`395.9M`) | `MXFP8` | 606.5 | 4,622 | **56.78%** | 57.21% | 56.66% | 57.38% | 58.37% | 76.55% (78.31%) | 79.11% | 69.94% | 50.27% | 50.14% | 141.4 | 37.7 | 4 |
+| 3 | `g7b_4_ps4x_s9_nvfp4_flagship` | `corrgdn2_3to1_asym_mfbank_ps4x_2048_l8` (`395.9M`) | `NVFP4+2×FP8` | 609.8 | 5,170 | **56.73%** | 57.15% | 56.42% | 57.33% | 58.44% | 76.01% (78.27%) | 78.74% | 69.82% | 50.46% | 49.90% | 121.2 | **34.7** | **1** |
+| 4 | `g7b_2_2tap_s9_nvfp4_ult` | `corrgdn2_3to1_asym_mfbank_2tap_2048_l8` (`395.9M`) | `NVFP4+2×FP8` | 608.0 | 4,674 | **56.68%** | 57.41% | 56.29% | 57.58% | 58.03% | 75.91% (78.16%) | 78.26% | 69.61% | 50.46% | 49.96% | 133.0 | 37.7 | 5 |
+| 5 | **`g7b_6_2tap_ic2_devos_nvfp4`** | `corrgdn2_3to1_asym_mfbank_2tap_ic2_2048_l8` (`396.5M`) | `NVFP4+2×FP8` | 610.4 | 4,302 | **56.35%** | 56.86% | 55.90% | 57.38% | 57.17% | **77.68%** (**78.62%**) | **79.59%** | 70.30% | 49.21% | 49.53% | 162.5 | 40.5 | **1** |
+| 6 | `g7b_5_ps4x_ic2_devos_nvfp4` | `corrgdn2_3to1_asym_mfbank_ps4x_ic2_2048_l8` (`396.5M`) | `NVFP4+2×FP8` | 608.2 | 4,726 | **56.12%** | 56.85% | 55.85% | 57.07% | 57.51% | 76.82% (78.56%) | 79.13% | 70.27% | 49.07% | 49.03% | 138.8 | 37.5 | 4 |
+| 7 | `g7b_3_ps4x_s9_mxfp8` | `corrgdn2_3to1_asym_mfbank_ps4x_2048_l8` (`395.9M`) | `MXFP8` | 608.6 | 5,117 | **55.98%** | 57.20% | 55.64% | 57.14% | 58.21% | 76.35% (78.55%) | 79.06% | 69.41% | 49.46% | 49.06% | 121.4 | **34.7** | 3 |
+| 8 | `g7b_8_ps4x_nvfp4_stage4_t16_inter50` | `corrgdn2_3to1_asym_mfbank_ps4x_2048_l8` (`395.9M`) | `NVFP4+T16i` | 565.3 | 4,282 | **55.36%** | 56.33% | 55.19% | 56.33% | 56.58% | 75.69% (77.42%) | 78.71% | 68.88% | 48.80% | 48.38% | 137.5 | 61.9 | 4 |
 
 ## Phase `gen6e_full` — Consolidated `8 × 600.0 s` Mega-Showdown (Sorted by Primary `EMA J&F`)
 
@@ -467,3 +480,11 @@ All throughput metrics use **strict harmonic steady-state rates** (`clips_per_st
 | `g7a_1_sprint_2h2g4a_fp8_sdpa` | 166.08 | 4.69 | 68.43 | 90.58 | 1.01 | 2.03 | 1.02 | 1.55 | 2.42 | 0.00 | 0.9961 (OK) | 192.7 | 1541 |
 | `g7a_7_sprint_3to1_ic2_devos` | 183.09 | 4.76 | 76.63 | 99.49 | 1.05 | 2.09 | 1.06 | 2.78 | 2.70 | 0.00 | 0.9972 (OK) | 174.8 | 1398 |
 | `g7a_4_sprint_3to1_cd20` | 159.47 | 1.84 | 63.39 | 92.42 | 1.05 | 2.08 | 1.03 | 2.69 | 2.70 | 0.00 | 0.9972 (OK) | 200.7 | 1605 |
+| `g7b_7_ult3_2h2g4a_ps4x_nvfp4` | 120.11 | 3.46 | 43.75 | 71.53 | 1.04 | 2.05 | 1.00 | 1.40 | 2.61 | 0.00 | 0.9969 (OK) | 266.4 | 2131 |
+| `g7b_1_2tap_s9_mxfp8_ctrl` | 141.42 | 2.29 | 53.86 | 83.99 | 1.04 | 2.06 | 1.04 | 1.27 | 2.65 | 0.00 | 0.9974 (OK) | 226.3 | 1810 |
+| `g7b_4_ps4x_s9_nvfp4_flagship` | 121.21 | 1.21 | 41.90 | 76.89 | 1.04 | 2.05 | 1.00 | 1.47 | 2.66 | 0.00 | 0.9971 (OK) | 264.0 | 2112 |
+| `g7b_2_2tap_s9_nvfp4_ult` | 132.98 | 2.79 | 50.63 | 78.09 | 1.03 | 2.05 | 1.02 | 1.17 | 2.57 | 0.00 | 0.9970 (OK) | 240.6 | 1925 |
+| `g7b_6_2tap_ic2_devos_nvfp4` | 162.49 | 2.29 | 63.16 | 95.71 | 1.05 | 2.06 | 1.03 | 1.25 | 2.65 | 0.00 | 0.9977 (OK) | 196.9 | 1575 |
+| `g7b_5_ps4x_ic2_devos_nvfp4` | 138.76 | 2.89 | 49.16 | 85.32 | 1.04 | 2.08 | 1.03 | 1.51 | 2.67 | 0.00 | 0.9973 (OK) | 230.6 | 1845 |
+| `g7b_3_ps4x_s9_mxfp8` | 121.44 | 4.63 | 44.02 | 71.31 | 1.01 | 2.15 | 1.01 | 1.04 | 1.95 | 0.00 | 0.9963 (OK) | 263.5 | 2108 |
+| `g7b_8_ps4x_nvfp4_stage4_t16_inter50` | 137.48 | 1.44 | 49.69 | 85.13 | 1.04 | 2.05 | 1.00 | 1.46 | 2.64 | 0.00 | 0.9974 (OK) | 232.8 | 1862 |
