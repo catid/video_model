@@ -179,6 +179,8 @@ from gb300_frontier_archs.transfer_ablations.schedules import (
 
 Q1_ARM1_NAME = "q1_arm1_s14_ult3_q1_t8"
 Q1_ARM2_NAME = "q1_arm2_s14_ult5_q1_t16"
+Q1_ARM3_NAME = "q1_arm3_skip_last_n0_t8"
+Q1_ARM4_NAME = "q1_arm4_600s_s14_ult5_q1_t16"
 DEFAULT_Q1_TMP_DIR = "/dev/shm/gb300_tmp/q1_nvfp4_ab"
 
 
@@ -187,6 +189,7 @@ class Q1ArmSpec:
     name: str
     description: str
     is_t16: bool
+    default_budget_s: float = 180.0
     schedule_name: str = "cos_wsd_30_d2z"
     progres_name: str = "three_stage_safe"
     horizon_curriculum_name: str | None = None
@@ -237,8 +240,10 @@ Q1_AB_SPECS: dict[str, Q1ArmSpec] = {
             "+ Step-90% BF16 CD (apples-to-apples vs committed ult3)"
         ),
         is_t16=False,
+        default_budget_s=180.0,
         progres_name="three_stage_safe",
         horizon_curriculum_name=None,
+        nvfp4_skip_last_n=1,
         trunk_cg_max_stages=1,
         loss_cg_max_entries=1,
         val_batch_size=16,
@@ -252,8 +257,45 @@ Q1_AB_SPECS: dict[str, Q1ArmSpec] = {
             "+ Step-90% BF16 CD + full T=8 Dual-Val & 598-clip T=16 Stress Eval (apples-to-apples vs ult5)"
         ),
         is_t16=True,
+        default_budget_s=180.0,
         progres_name="three_stage_safe",
         horizon_curriculum_name="r7_4stage_15_25_45_15_fwd_interleave50",
+        nvfp4_skip_last_n=1,
+        trunk_cg_max_stages=2,
+        loss_cg_max_entries=4,
+        val_batch_size=8,
+    ),
+    Q1_ARM3_NAME: Q1ArmSpec(
+        name=Q1_ARM3_NAME,
+        description=(
+            "Wave 8C Arm 3 (S14-CG + ult3-W6 + Q1 + nvfp4_skip_last_n=0 T=8): direct A/B vs committed "
+            "q1_arm1 (42.24% Pri HMM) enabling Wave 6A NVFP4 on ALL 8/8 MLPs (blocks[0..7] incl. block[7]!), "
+            "while keeping Wave 7A Q1 NVFP4 QKV+O strictly on interior blocks[1..6] (blocks[0,7] QKV+O & "
+            "AsymKV wk/wv MXFP8) + Step-90% BF16 CD (toggling 48 FP8 + 8 NVFP4 MLPs + 6 Q1 QKV+O + 4 FP8 SDPA)"
+        ),
+        is_t16=False,
+        default_budget_s=180.0,
+        progres_name="three_stage_safe",
+        horizon_curriculum_name=None,
+        nvfp4_skip_last_n=0,
+        trunk_cg_max_stages=1,
+        loss_cg_max_entries=1,
+        val_batch_size=16,
+    ),
+    Q1_ARM4_NAME: Q1ArmSpec(
+        name=Q1_ARM4_NAME,
+        description=(
+            "Wave 8C Arm 4 (600s walnut-horizon S14-CG + ult5-W6 + Q1 + T=16): exact apples-to-apples "
+            "600s proof of q1_arm2 vs committed flagship3_ult5_600s (49.61% T=16 HMM / 45.02% T=8 HMM / "
+            "69.82% Cust Macro / 4,403 steps): S14-CG + Wave 6A NVFP4 MLPs[0..6] + Wave 7A Q1 QKV+O[1..6] "
+            "+ r7_4stage_15_25_45_15_fwd_interleave50 + TrunkCG(2) + vos_loss_wave3(4) + G6 flush "
+            "+ Step-90% BF16 CD + full 1,883-track T=8 Dual-Val & 598-clip native T=16 Stress Eval"
+        ),
+        is_t16=True,
+        default_budget_s=600.0,
+        progres_name="three_stage_safe",
+        horizon_curriculum_name="r7_4stage_15_25_45_15_fwd_interleave50",
+        nvfp4_skip_last_n=1,
         trunk_cg_max_stages=2,
         loss_cg_max_entries=4,
         val_batch_size=8,
@@ -278,7 +320,11 @@ class Q1StackBundle:
     meta: dict[str, Any]
 
 
-def audit_q1_section51_invariants(raw_model: nn.Module) -> dict[str, Any]:
+def audit_q1_section51_invariants(
+    raw_model: nn.Module,
+    *,
+    nvfp4_skip_last_n: int = 1,
+) -> dict[str, Any]:
     """Verify every §5.1 Wave 7A `Q1` & Wave 6A `NVFP4` precision/headroom/subclass guardrail."""
     blocks = list(getattr(raw_model, "blocks", []))
     n_blocks = len(blocks)
@@ -328,15 +374,21 @@ def audit_q1_section51_invariants(raw_model: nn.Module) -> dict[str, Any]:
         if getattr(mixer, "_hyena_q3_wave7_patched", False):
             hyena_q3_indices.append(idx)
 
+    block0_qkv_mxfp8 = (0 not in q1_allowed_indices) and (0 not in q1_active_indices)
+    block_last_qkv_mxfp8 = ((n_blocks - 1) not in q1_allowed_indices) and ((n_blocks - 1) not in q1_active_indices)
+    block_last_mlp_nvfp4 = (n_blocks - 1) in wave6_mlp_indices
+
     return {
         "n_blocks": n_blocks,
+        "nvfp4_skip_last_n": int(nvfp4_skip_last_n),
         "q1_allowed_indices": q1_allowed_indices,
         "q1_active_indices": q1_active_indices,
         "q1_non_interior_leaks": sorted(set(q1_non_interior_leaks)),
-        "block0_mxfp8_only": (0 not in q1_allowed_indices) and (0 not in q1_active_indices),
-        "block_last_mxfp8_only": ((n_blocks - 1) not in q1_allowed_indices)
-        and ((n_blocks - 1) not in q1_active_indices)
-        and ((n_blocks - 1) not in wave6_mlp_indices),
+        "block0_mxfp8_only": block0_qkv_mxfp8,
+        "block0_qkv_mxfp8_only": block0_qkv_mxfp8,
+        "block_last_qkv_mxfp8_only": block_last_qkv_mxfp8,
+        "block_last_mlp_nvfp4": block_last_mlp_nvfp4,
+        "block_last_mxfp8_only": block_last_qkv_mxfp8 and (not block_last_mlp_nvfp4),
         "wave6_mlp_indices": wave6_mlp_indices,
         "asymkv_fa3d_indices": asymkv_fa3d_indices,
         "asymkv_wk_wv_mxfp8_guaranteed": True,  # Wave 7A AsymKV hybrid keeps wk/wv strictly MXFP8
@@ -522,7 +574,7 @@ def build_q1_s14_stack(
     fp8_conv, meta = _apply_s14_q1_model_patches(
         raw_model, spec, is_cuda=(dev.type == "cuda"), fp8_enabled=bool(fp8_enabled)
     )
-    q1_audit = audit_q1_section51_invariants(raw_model)
+    q1_audit = audit_q1_section51_invariants(raw_model, nvfp4_skip_last_n=int(spec.nvfp4_skip_last_n))
 
     part = partition_vos_model(raw_model)
     compliance = audit_model_compliance(raw_model, part)
@@ -727,7 +779,7 @@ def run_q1_dry_run_audit(
                 fov_norm_rope=True,
             )
             fp8_conv, meta = _apply_s14_q1_model_patches(m, spec, is_cuda=False, fp8_enabled=True)
-            q1_audit = audit_q1_section51_invariants(m)
+            q1_audit = audit_q1_section51_invariants(m, nvfp4_skip_last_n=int(spec.nvfp4_skip_last_n))
             part = partition_vos_model(m)
             comp = audit_model_compliance(m, part)
 
@@ -805,11 +857,15 @@ def run_q1_dry_run_audit(
     }
 
 
-def run_q1_gpu_smoke(*, use_cudagraph: bool = True) -> dict[str, Any]:
-    """Fast GB300 smoke (<25s) verifying `256^2 -> 384^2 -> 512^2 T=8 <-> 512^2 T=16`,
-    ProgRes ring resets, G6 `on_precision_switch`, Step-90% BF16 CD (toggling all 48+7+6+4 sites),
+def run_q1_gpu_smoke(*, arm_name: str = Q1_ARM2_NAME, use_cudagraph: bool = True) -> dict[str, Any]:
+    """Fast GB300 smoke (<25s) verifying ProgRes ladder (`256^2 -> 384^2 -> 512^2`, plus `T=16` when `is_t16`),
+    ProgRes ring resets, G6 `on_precision_switch`, Step-90% BF16 CD (toggling all 48+7/8+6+4 sites),
     `cuDNN 9.26` FP8 SDPA plans, `0` interleave evictions/recompiles, AND `eval_eager_guard` odd-aspect val!"""
     from second_opt.vos.train_vos import set_lr_scale
+
+    if arm_name not in Q1_AB_SPECS:
+        raise ValueError(f"Unknown smoke arm {arm_name!r}. Choices: {sorted(Q1_AB_SPECS)}")
+    spec_in = Q1_AB_SPECS[arm_name]
 
     device = torch.device("cuda")
     torch.cuda.empty_cache()
@@ -817,13 +873,13 @@ def run_q1_gpu_smoke(*, use_cudagraph: bool = True) -> dict[str, Any]:
     torch.cuda.reset_peak_memory_stats(device)
 
     bundle = build_q1_s14_stack(
-        Q1_ARM2_NAME,
+        arm_name,
         total_steps=40,
         device=device,
         seed=42,
         use_cudagraph=bool(use_cudagraph),
-        trunk_cg_max_stages=2,
-        loss_cg_max_entries=4,
+        trunk_cg_max_stages=int(spec_in.trunk_cg_max_stages),
+        loss_cg_max_entries=int(spec_in.loss_cg_max_entries),
     )
     model = bundle.model
     raw_model = bundle.raw_model
@@ -875,19 +931,22 @@ def run_q1_gpu_smoke(*, use_cudagraph: bool = True) -> dict[str, Any]:
     stage_ms: dict[str, float] = {}
     ring_resets: list[dict[str, int]] = []
 
-    # 1. Exercise full ProgRes ladder: 256^2 T=8 (MXFP8) -> 384^2 T=8 (Q1!) -> 512^2 T=8 (Q1 + FP8 SDPA!) -> 512^2 T=16 (Q1 + FP8 SDPA!)
+    # 1. Exercise full ProgRes ladder (plus T=16 when `spec.is_t16=True`)
     b256 = _SynthBatch(256, 256, 8, 4)
     b384 = _SynthBatch(384, 384, 8, 4)
     b512_t8 = _SynthBatch(512, 512, 8, 4)
-    b512_t16 = _SynthBatch(512, 512, 16, 4)
+    b512_t16 = _SynthBatch(512, 512, 16, 4) if spec.is_t16 else None
 
-    prev_sz = 256
-    for label, b_st, sz in (
+    stages_to_run: list[tuple[str, Any, int]] = [
         ("256_T8", b256, 256),
         ("384_T8", b384, 384),
         ("512_T8", b512_t8, 512),
-        ("512_T16", b512_t16, 512),
-    ):
+    ]
+    if b512_t16 is not None:
+        stages_to_run.append(("512_T16", b512_t16, 512))
+
+    prev_sz = 256
+    for label, b_st, sz in stages_to_run:
         if sz != prev_sz:
             ring_resets.append(_reset_all_nvfp4_rings(raw_model))
             prev_sz = sz
@@ -900,13 +959,15 @@ def run_q1_gpu_smoke(*, use_cudagraph: bool = True) -> dict[str, Any]:
             ts.append(ms)
         stage_ms[label] = round(statistics.median(ts[2:]), 3)
 
-    # 2. Verify 50/50 T=8 <-> T=16 interleaving has ZERO Dynamo recompiles & ZERO TrunkCG stage evictions!
+    # 2. Verify steady-state (or 50/50 T=8 <-> T=16 interleaving) has ZERO Dynamo recompiles & ZERO CG evictions!
     c_before_il = dynamo_compile_count()
     ev_before_il = int(get_trunk_cudagraph_stats(raw_model)["total_stage_evictions"]) if use_cudagraph else 0
     for _ in range(2):
         _, l8 = _run_step(b512_t8)
-        _, l16 = _run_step(b512_t16)
-        all_finite = all_finite and math.isfinite(l8) and math.isfinite(l16)
+        all_finite = all_finite and math.isfinite(l8)
+        if b512_t16 is not None:
+            _, l16 = _run_step(b512_t16)
+            all_finite = all_finite and math.isfinite(l16)
     interleave_recompiles = int(dynamo_compile_count() - c_before_il)
     interleave_evictions = (
         int(get_trunk_cudagraph_stats(raw_model)["total_stage_evictions"]) - ev_before_il
@@ -914,14 +975,16 @@ def run_q1_gpu_smoke(*, use_cudagraph: bool = True) -> dict[str, Any]:
         else 0
     )
 
-    # 3. Verify Step-90% BF16 cooldown toggles ALL 48 FP8 + 7 NVFP4 MLP + 6 Q1 QKV+O + 4 cuDNN FP8 SDPA (0 recompiles!)
+    # 3. Verify Step-90% BF16 cooldown toggles ALL 48 FP8 + 7/8 NVFP4 MLP + 6 Q1 QKV+O + 4 cuDNN FP8 SDPA (0 recompiles!)
     c_before_cd = dynamo_compile_count()
     cooldown_info = _apply_full_q1_cooldown_bf16(raw_model, opt)
-    q1_after_cd = audit_q1_section51_invariants(raw_model)
+    q1_after_cd = audit_q1_section51_invariants(raw_model, nvfp4_skip_last_n=int(spec.nvfp4_skip_last_n))
     for _ in range(2):
         _, l8 = _run_step(b512_t8)
-        _, l16 = _run_step(b512_t16)
-        all_finite = all_finite and math.isfinite(l8) and math.isfinite(l16)
+        all_finite = all_finite and math.isfinite(l8)
+        if b512_t16 is not None:
+            _, l16 = _run_step(b512_t16)
+            all_finite = all_finite and math.isfinite(l16)
     cooldown_recompiles = int(dynamo_compile_count() - c_before_cd)
 
     cudnn_fp8_fwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._FWD_PLAN_CACHE})
@@ -957,7 +1020,8 @@ def run_q1_gpu_smoke(*, use_cudagraph: bool = True) -> dict[str, Any]:
     gc.collect()
 
     return {
-        "arm": Q1_ARM2_NAME,
+        "arm": arm_name,
+        "nvfp4_skip_last_n": int(spec.nvfp4_skip_last_n),
         "use_cudagraph": bool(use_cudagraph),
         "all_finite": bool(all_finite),
         "stage_median_ms": stage_ms,
@@ -1418,6 +1482,7 @@ def run_q1_iso_time_arm(
         "arm": arm_name,
         "description": spec.description,
         "is_t16": spec.is_t16,
+        "nvfp4_skip_last_n": int(spec.nvfp4_skip_last_n),
         "schedule": spec.schedule_name,
         "curriculum": spec.horizon_curriculum_name if spec.is_t16 else spec.progres_name,
         "zero_leakage": bool(leak_report["zero_leakage_verified"]),
@@ -1463,7 +1528,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Track 2 Gen 8 Wave 8C Q1 NVFP4 Dual-Val + T=16 Gate Runner")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--smoke", action="store_true")
-    p.add_argument("--arm", type=str, default=Q1_ARM1_NAME)
+    p.add_argument("--arm", type=str, default=None)
     p.add_argument("--steps", type=int, default=None)
     p.add_argument("--budget-s", type=float, default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -1480,12 +1545,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.dry_run:
         rep = run_q1_dry_run_audit()
     elif args.smoke:
-        rep = run_q1_gpu_smoke(use_cudagraph=(not args.no_cudagraph))
+        smoke_arm = args.arm if args.arm is not None else Q1_ARM2_NAME
+        rep = run_q1_gpu_smoke(arm_name=smoke_arm, use_cudagraph=(not args.no_cudagraph))
     else:
-        if args.arm == "all":
+        run_arm = args.arm if args.arm is not None else Q1_ARM1_NAME
+        if run_arm == "all":
             raise ValueError("--arm all is forbidden for full GPU runs; run strictly 1 arm per gpu_lock.sh hold!")
         rep = run_q1_iso_time_arm(
-            args.arm,
+            run_arm,
             steps=args.steps,
             budget_s=args.budget_s,
             seed=int(args.seed),
@@ -1506,6 +1573,8 @@ __all__ = [
     "Q1_AB_SPECS",
     "Q1_ARM1_NAME",
     "Q1_ARM2_NAME",
+    "Q1_ARM3_NAME",
+    "Q1_ARM4_NAME",
     "Q1ArmSpec",
     "Q1StackBundle",
     "audit_q1_section51_invariants",
