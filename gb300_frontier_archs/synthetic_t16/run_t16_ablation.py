@@ -358,7 +358,9 @@ def run_t16_ablation(
                 seen_keys.add(key)
                 times: list[float] = []
                 for it in range(8):
-                    batch, meta = adapter.next_stage_batch(st, return_metadata=True)
+                    batch, meta = adapter.next_stage_batch(
+                        st, return_metadata=True, force_synth=bool(st.use_synth_t16)
+                    )
                     ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
                     if it >= 3:
                         ev0.record()
@@ -430,6 +432,8 @@ def run_t16_ablation(
     )
     in_bf16_cooldown = False
     horizon_switches = 0
+    synth_t16_steps = 0
+    stage3_native_t8_steps = 0
     prev_progress: float | None = None
     losses: list[float] = []
     stage_ms: dict[str, list[float]] = {}
@@ -473,6 +477,11 @@ def run_t16_ablation(
             prev_progress = progress
 
             batch, meta = adapter.next_stage_batch(cur_st, return_metadata=True)
+            if cur_st.use_synth_t16:
+                if meta is not None:
+                    synth_t16_steps += 1
+                else:
+                    stage3_native_t8_steps += 1
             ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
             ev0.record()
             optimizer.zero_grad(set_to_none=True)
@@ -506,7 +515,7 @@ def run_t16_ablation(
             averagers.update(step)
             ev1.record()
             ev1.synchronize()
-            skey = f"{cur_st.img_size}_T{cur_st.t_len}"
+            skey = f"{cur_st.img_size}_T{int(batch.frames.shape[1])}"
             stage_ms.setdefault(skey, []).append(float(ev0.elapsed_time(ev1)))
             losses.append(float(loss.detach().item()))
     finally:
@@ -560,6 +569,8 @@ def run_t16_ablation(
         "wall_s": round(time.perf_counter() - t_wall0, 3),
         "peak_vram_gib": round(peak_gib, 3),
         "horizon_switches": horizon_switches,
+        "synth_t16_steps": synth_t16_steps,
+        "stage3_native_t8_steps": stage3_native_t8_steps,
         "fp8_converted": stack["fp8_converted"],
         "compliance": stack["compliance"],
         "zero_leakage": leak_report["zero_leakage_verified"],

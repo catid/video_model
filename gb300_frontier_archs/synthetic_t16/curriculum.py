@@ -51,6 +51,7 @@ class HorizonStage:
     use_synth_t16: bool = False
     synth_preset: str = "default_r7"
     is_polish: bool = False
+    synth_interleave_prob: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,10 @@ class HorizonCurriculum:
             if st.t_len < prev_t and not (st.is_polish and not st.use_synth_t16):
                 raise ValueError(
                     "Stage t_len must be monotonically non-decreasing (except clean T=8 polish tail)"
+                )
+            if not (0.0 <= float(st.synth_interleave_prob) <= 1.0):
+                raise ValueError(
+                    f"Stage synth_interleave_prob must be in [0, 1], got {st.synth_interleave_prob}"
                 )
             prev_sz = st.img_size
             prev_t = st.t_len
@@ -277,6 +282,24 @@ HORIZON_PRESETS: dict[str, HorizonCurriculum] = {
             HorizonStage(512, 16, 0.15, mbs=4, use_synth_t16=True, synth_preset="balanced_eval_density"),
         ),
     ),
+    # Forward-only interleaved 4-stage (`#199`): 50% native forward T=8 + 50% Synthetic-T16 (p_clean_long=0.15)
+    "r7_4stage_15_25_45_15_fwd_interleave50": HorizonCurriculum(
+        name="r7_4stage_15_25_45_15_fwd_interleave50",
+        stages=(
+            HorizonStage(256, 8, 0.15, mbs=4, use_synth_t16=False),
+            HorizonStage(384, 8, 0.25, mbs=4, use_synth_t16=False),
+            HorizonStage(512, 8, 0.45, mbs=4, use_synth_t16=False),
+            HorizonStage(
+                512,
+                16,
+                0.15,
+                mbs=4,
+                use_synth_t16=True,
+                synth_preset="fwd_interleave_r7",
+                synth_interleave_prob=0.50,
+            ),
+        ),
+    ),
     # Calibrated 5-stage (`#193`): 50% clean_long in Stage-3 T=16 + final 5% clean T=8 tail polish!
     "r7_5stage_calib_clean50_polish": HorizonCurriculum(
         name="r7_5stage_calib_clean50_polish",
@@ -321,7 +344,17 @@ def compute_calibrated_steps_multistage(
         key = (int(st.img_size), int(st.t_len))
         if key not in stage_ms:
             raise KeyError(f"Missing calibrated step time for stage {key}; available={sorted(stage_ms)}")
-        blended_ms += float(st.frac) * float(stage_ms[key])
+        p_syn = float(st.synth_interleave_prob) if st.use_synth_t16 else 1.0
+        if st.use_synth_t16 and p_syn < 1.0 - 1e-9:
+            base_key = (int(st.img_size), 8)
+            if base_key not in stage_ms:
+                raise KeyError(
+                    f"Missing interleaved T=8 calibrated step time {base_key}; available={sorted(stage_ms)}"
+                )
+            st_ms = p_syn * float(stage_ms[key]) + (1.0 - p_syn) * float(stage_ms[base_key])
+        else:
+            st_ms = float(stage_ms[key])
+        blended_ms += float(st.frac) * st_ms
     usable_ms = max(1.0, (float(budget_s) - float(warmup_s)) * 1000.0)
     n_steps = max(int(min_steps), int(math.floor(usable_ms / max(1.0, blended_ms))))
     return n_steps, round(blended_ms, 3)
@@ -401,6 +434,7 @@ class SyntheticT16BatchAdapter:
         self.use_second_batch = bool(use_second_batch)
         self._seed = int(seed)
         self._gen_by_dev: dict[tuple[str, int | None], torch.Generator] = {}
+        self._interleave_ctr: int = 0
 
     def _get_generator(self, device: torch.device) -> torch.Generator:
         key = (device.type, device.index)
@@ -417,9 +451,27 @@ class SyntheticT16BatchAdapter:
         *,
         return_metadata: bool = False,
         config_override: SyntheticT16Config | str | None = None,
+        force_synth: bool | None = None,
+        step_idx: int | None = None,
     ) -> VOSBatch | tuple[VOSBatch, SyntheticT16Metadata | None]:
         batch_a = resize_batch_for_stage(self.prefetcher.next_batch(), int(stage.img_size))
         if not stage.use_synth_t16:
+            return (batch_a, None) if return_metadata else batch_a
+
+        if force_synth is not None:
+            do_synth = bool(force_synth)
+        else:
+            p_syn = float(stage.synth_interleave_prob)
+            if p_syn >= 1.0 - 1e-9:
+                do_synth = True
+            elif p_syn <= 1e-9:
+                do_synth = False
+            else:
+                idx = self._interleave_ctr if step_idx is None else int(step_idx)
+                self._interleave_ctr += 1
+                do_synth = int(math.floor((idx + 1) * p_syn + 1e-12)) > int(math.floor(idx * p_syn + 1e-12))
+
+        if not do_synth:
             return (batch_a, None) if return_metadata else batch_a
 
         batch_b = (

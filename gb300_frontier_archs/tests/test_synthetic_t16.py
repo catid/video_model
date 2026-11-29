@@ -508,6 +508,45 @@ def test_calib_clean50_polish_curriculum_and_dual_horizon_switches() -> None:
         )
 
 
+def test_fwd_interleave50_curriculum_cadence_and_calibrator() -> None:
+    """Verify r7_4stage_15_25_45_15_fwd_interleave50 exact 50/50 T=8/T=16 cadence & blended calibration."""
+    from gb300_frontier_archs.synthetic_t16.generator import SYNTH_T16_PRESETS
+    from gb300_frontier_archs.transfer_ablations.schedules import SCHEDULE_PRESETS
+
+    cfg = SYNTH_T16_PRESETS["fwd_interleave_r7"]
+    assert cfg.normalized_mode_probs() == pytest.approx((0.45, 0.25, 0.15, 0.15), abs=1e-6)
+
+    cur = HORIZON_PRESETS["r7_4stage_15_25_45_15_fwd_interleave50"]
+    cur.validate_with_schedule(SCHEDULE_PRESETS["cos_wsd_30_d2z"])
+    geom = cur.validate_mxfp8_geometry(patch_size=16, n_prefix=8, fp8_min_m=4096)
+    assert all(r["M_mod_32"] == 0 for r in geom)
+    # Exactly ONE horizon switch at 0.85 (ZERO late progress=0.95 curvature flush!)
+    assert cur.is_horizon_transition(0.84, 0.85) is True
+    assert cur.is_horizon_transition(0.94, 0.95) is False
+
+    # Calibrator blends Stage-3 50/50 between (512, 16) and (512, 8)
+    n_st, b_ms = compute_calibrated_steps_multistage(
+        180.0,
+        {(256, 8): 110.0, (384, 8): 120.0, (512, 8): 170.0, (512, 16): 350.0},
+        cur,
+    )
+    expected_blended = 0.15 * 110.0 + 0.25 * 120.0 + 0.45 * 170.0 + 0.15 * (0.5 * 350.0 + 0.5 * 170.0)
+    assert abs(b_ms - expected_blended) < 1e-2
+    assert n_st == int(180000.0 // expected_blended)
+
+    # Exact deterministic 50/50 alternating cadence (T=8, T=16, T=8, T=16, ...) + force_synth override
+    class _FakePref:
+        def next_batch(self) -> VOSBatch:
+            return _make_synthetic_vos_batch(B=2, T=8, H=64, W=64)
+
+    adapter = SyntheticT16BatchAdapter(_FakePref(), seed=7)
+    st3 = HorizonStage(64, 16, 0.15, use_synth_t16=True, synth_preset="fwd_interleave_r7", synth_interleave_prob=0.50)
+    t_seq = [adapter.next_stage_batch(st3, return_metadata=True)[0].frames.shape[1] for _ in range(8)]
+    assert t_seq == [8, 16, 8, 16, 8, 16, 8, 16]
+    b_force, m_force = adapter.next_stage_batch(st3, return_metadata=True, force_synth=True)
+    assert b_force.frames.shape[1] == 16 and m_force is not None
+
+
 # =============================================================================
 # 4. Long-Horizon T=16 `reappear_J` Evaluator & Anchor-Pinned Sliding Window
 # =============================================================================

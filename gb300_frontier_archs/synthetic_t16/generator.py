@@ -147,6 +147,13 @@ SYNTH_T16_PRESETS: dict[str, SyntheticT16Config] = {
         p_cut_reentry=0.10,
         p_clean_long=0.50,
     ),
+    "fwd_interleave_r7": SyntheticT16Config(
+        target_t=16,
+        p_double_occ_reappear=0.45,
+        p_pingpong_crossing=0.25,
+        p_cut_reentry=0.15,
+        p_clean_long=0.15,
+    ),
     "hard_reappear": SyntheticT16Config(
         target_t=16,
         p_double_occ_reappear=0.60,
