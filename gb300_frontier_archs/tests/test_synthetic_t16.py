@@ -469,6 +469,45 @@ def test_r7_3a_model_forward_kwargs_and_batch_adapter() -> None:
     assert b_s3.frames.shape == (2, 16, 3, 64, 64) and m_s3 is not None
 
 
+def test_calib_clean50_polish_curriculum_and_dual_horizon_switches() -> None:
+    """Verify calib_clean50 (50% clean_long) + r7_5stage_calib_clean50_polish (final 5% clean T=8 polish)."""
+    from gb300_frontier_archs.synthetic_t16.generator import SYNTH_T16_PRESETS
+    from gb300_frontier_archs.transfer_ablations.schedules import SCHEDULE_PRESETS
+
+    cfg = SYNTH_T16_PRESETS["calib_clean50"]
+    assert cfg.normalized_mode_probs() == pytest.approx((0.25, 0.15, 0.10, 0.50), abs=1e-6)
+
+    cur = HORIZON_PRESETS["r7_5stage_calib_clean50_polish"]
+    cur.validate_with_schedule(SCHEDULE_PRESETS["cos_wsd_30_d2z"])
+    geom = cur.validate_mxfp8_geometry(patch_size=16, n_prefix=8, fp8_min_m=4096)
+    assert len(geom) == 5
+    assert all(r["M_mod_32"] == 0 for r in geom)
+    assert [r["t_len"] for r in geom] == [8, 8, 8, 16, 8]
+
+    # Exact dual horizon transitions (G6 OKLS flush on BOTH T=8->T=16 at 0.80 AND T=16->T=8 polish at 0.95)
+    assert cur.is_horizon_transition(0.79, 0.80) is True
+    assert cur.is_horizon_transition(0.85, 0.90) is False
+    assert cur.is_horizon_transition(0.94, 0.95) is True
+
+    # Polish stage keeps occ_aug minimal (0.05) while non-polish T=16 keeps 0.10
+    aug_t16 = cur.stage_aug_params(0.85, {"occ_aug_prob": 0.40}, aug_cooldown_frac=0.25)
+    aug_pol = cur.stage_aug_params(0.97, {"occ_aug_prob": 0.40}, aug_cooldown_frac=0.25)
+    assert aug_t16["use_synth_t16"] is True and aug_t16["synth_preset"] == "calib_clean50"
+    assert aug_t16["occ_aug_prob"] == pytest.approx(0.10, abs=1e-6)
+    assert aug_pol["use_synth_t16"] is False and aug_pol["t_len"] == 8
+    assert aug_pol["occ_aug_prob"] == pytest.approx(0.05, abs=1e-6)
+
+    # Non-polish decreasing t_len must still be rejected!
+    with pytest.raises(ValueError, match="monotonically non-decreasing"):
+        HorizonCurriculum(
+            name="bad_drop",
+            stages=(
+                HorizonStage(512, 16, 0.5, use_synth_t16=True),
+                HorizonStage(512, 8, 0.5, use_synth_t16=False, is_polish=False),
+            ),
+        )
+
+
 # =============================================================================
 # 4. Long-Horizon T=16 `reappear_J` Evaluator & Anchor-Pinned Sliding Window
 # =============================================================================

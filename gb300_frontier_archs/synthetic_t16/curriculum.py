@@ -50,6 +50,7 @@ class HorizonStage:
     mbs: int = 4
     use_synth_t16: bool = False
     synth_preset: str = "default_r7"
+    is_polish: bool = False
 
 
 @dataclass(frozen=True)
@@ -79,8 +80,10 @@ class HorizonCurriculum:
                 raise ValueError(f"Stage t_len must be >= 2, got {st.t_len}")
             if st.img_size < prev_sz:
                 raise ValueError("Stage img_size must be monotonically non-decreasing")
-            if st.t_len < prev_t:
-                raise ValueError("Stage t_len must be monotonically non-decreasing")
+            if st.t_len < prev_t and not (st.is_polish and not st.use_synth_t16):
+                raise ValueError(
+                    "Stage t_len must be monotonically non-decreasing (except clean T=8 polish tail)"
+                )
             prev_sz = st.img_size
             prev_t = st.t_len
 
@@ -104,12 +107,12 @@ class HorizonCurriculum:
     def is_horizon_transition(
         self, prev_progress: float | None, cur_progress: float
     ) -> bool:
-        """Return True on the exact step crossing into a longer temporal horizon (`T=8 -> T=16`, `G6`)."""
+        """Return True on any temporal-horizon switch (`T=8 -> T=16` or `T=16 -> T=8` polish, `G6`)."""
         if prev_progress is None:
             return False
         _, st_prev = self.stage_for_progress(prev_progress)
         _, st_cur = self.stage_for_progress(cur_progress)
-        return int(st_cur.t_len) > int(st_prev.t_len)
+        return int(st_cur.t_len) != int(st_prev.t_len)
 
     def validate_with_schedule(self, sched: ScheduleConfig) -> None:
         max_sz = self.stages[-1].img_size
@@ -184,9 +187,14 @@ class HorizonCurriculum:
         eff_tiny_zoom_in = max(base_tzi, float(self.boost_tiny_zoom_in_256)) if in_256 else base_tzi
         eff_pj_radius = int(self.prompt_jitter_radius_256 if in_256 else self.prompt_jitter_radius_high)
 
-        # During Stage-3 Synthetic-T16, avoid double-stacking heavy T=8 occ_aug on top of Synthetic-T16 gaps:
-        # keep base T=8 occ_aug modest (0.10) so combined Stage-3 absent density stays calibrated (~16-20%)!
-        base_occ = 0.10 if st.use_synth_t16 else float(base_aug.get("occ_aug_prob", 0.40))
+        # During Stage-3 Synthetic-T16, avoid double-stacking heavy T=8 occ_aug on top of Synthetic-T16 gaps;
+        # during clean T=8 tail polish (`is_polish=True`), keep occ_aug minimal (`0.05`) to calibrate visible recall!
+        if st.is_polish:
+            base_occ = 0.05
+        elif st.use_synth_t16:
+            base_occ = 0.10
+        else:
+            base_occ = float(base_aug.get("occ_aug_prob", 0.40))
         base_cp = float(base_aug.get("copy_paste_prob", 0.25))
         base_ar = float(base_aug.get("aniso_ar_prob", 0.15))
         base_as = float(base_aug.get("anchor_swap_prob", 0.15))
@@ -267,6 +275,17 @@ HORIZON_PRESETS: dict[str, HorizonCurriculum] = {
             HorizonStage(384, 8, 0.25, mbs=4, use_synth_t16=False),
             HorizonStage(512, 8, 0.45, mbs=4, use_synth_t16=False),
             HorizonStage(512, 16, 0.15, mbs=4, use_synth_t16=True, synth_preset="balanced_eval_density"),
+        ),
+    ),
+    # Calibrated 5-stage (`#193`): 50% clean_long in Stage-3 T=16 + final 5% clean T=8 tail polish!
+    "r7_5stage_calib_clean50_polish": HorizonCurriculum(
+        name="r7_5stage_calib_clean50_polish",
+        stages=(
+            HorizonStage(256, 8, 0.15, mbs=4, use_synth_t16=False),
+            HorizonStage(384, 8, 0.25, mbs=4, use_synth_t16=False),
+            HorizonStage(512, 8, 0.40, mbs=4, use_synth_t16=False),
+            HorizonStage(512, 16, 0.15, mbs=4, use_synth_t16=True, synth_preset="calib_clean50"),
+            HorizonStage(512, 8, 0.05, mbs=4, use_synth_t16=False, is_polish=True),
         ),
     ),
     "r7_t12_fast": HorizonCurriculum(
