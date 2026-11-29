@@ -14,10 +14,11 @@ The 5 Locked Flagship Arms (`seed=42`, `mbs=4`, `17/17` original `GroupNorm` int
 `0` eval leaks, `1.0000x` 8-GPU ZeRO-1, `0` checkpoints on `/home`):
   1. **`flagship0_ctrl_600s`**: Exact `arm0_ctrl` baseline (`corrgdn2_v2_2048_l8`, S7 Pure Lossless,
      `sqrtWSD(0.22)`, `384^2(40%) -> 512^2(60%)`).
-  2. **`flagship1_ult2_nvfp4_sprint_600s`**: #1 Overall `ult2_s9_nvfp4_cudnn_fp8_sprint`
+  2. **`flagship1_ult2_nvfp4_sprint_600s`**: #1 SPRINT `ult2_s9_nvfp4_cudnn_fp8_sprint`
      (`SPRINT 3:1` + `S9` + `NVFP4[0..6]` + `cuDNN 9.26 FP8 SDPA` + `20%` dense cd + `10%` BF16 cd + W1).
-  3. **`flagship2_ult1_dense_asymkv_600s`**: #1 100% Dense-Query Zero-Token-Drop
-     `ult1_s9_fused_asymkv_gn` (`corrgdn2_v2` + `S9` + `Fused AsymKV(min_hw=24)` + W1).
+  3. **`flagship2_ult3_nvfp4_dense_asymkv_600s`**: #1 All-Time 5/5 Grand Slam 100% Dense-Query Zero-Token-Drop
+     `ult3_s9_nvfp4_cudnn_fp8_dense_asymkv` (`corrgdn2_v2` + `S9` + `Fused AsymKV(min_hw=24)` +
+     `NVFP4[0..6]` + `4x cuDNN 9.26 FP8 SDPA` + `10%` BF16 cd + W1).
   4. **`flagship3_arm5_unified_t16_600s`**: #1 Unified `T=8 + T=16` `t16_arm5_sprint_s8_fwd_interleave50`
      (`SPRINT 2:2` + `S9` + `fwd_interleave50` + `20%` dense cd + `paired` EMA/SWA + W1).
   5. **`flagship4_yaad_s9_600s`**: #1 Fast-Weight Memory `yaad_arm6_s9_fused_asymkv_gn`
@@ -156,27 +157,27 @@ FLAGSHIP_600S_ARMS: dict[str, FlagshipArmSpec] = {
     ),
     "flagship1_ult2_nvfp4_sprint_600s": FlagshipArmSpec(
         name="flagship1_ult2_nvfp4_sprint_600s",
-        role="#1 Overall (NVFP4 + cuDNN FP8 + SPRINT 3:1)",
+        role="#1 SPRINT (ult2: NVFP4 + cuDNN FP8 + SPRINT 3:1)",
         backend="ultimate_s9",
         source_arm="ult2_s9_nvfp4_cudnn_fp8_sprint",
         model_name="corrgdn2_sprint_2h4g2a_2048_l8",
         description=(
-            "#1 Overall ult2_s9_nvfp4_cudnn_fp8_sprint at 600s iso-time: SPRINT 3:1 (20% dense cd) + "
+            "#1 SPRINT ult2_s9_nvfp4_cudnn_fp8_sprint at 600s iso-time: SPRINT 3:1 (20% dense cd) + "
             "S9 (P1-K6 Lossless GroupNorm + TrunkCUDAGraph + hyena_loss_wave3) + NVFP4 MLPs[0..6] "
-            "(RHT+SR, min_m=10000) + cuDNN 9.26 FP8 SDPA + last-10% BF16 cd + W1 winners + paired EMA/SWA"
+            "(RHT+SR, min_m=10000) + 2x cuDNN 9.26 FP8 SDPA + last-10% BF16 cd + W1 winners + paired EMA/SWA"
         ),
     ),
-    "flagship2_ult1_dense_asymkv_600s": FlagshipArmSpec(
-        name="flagship2_ult1_dense_asymkv_600s",
-        role="#1 Dense-Query Zero-Token-Drop (S9 + AsymKV)",
+    "flagship2_ult3_nvfp4_dense_asymkv_600s": FlagshipArmSpec(
+        name="flagship2_ult3_nvfp4_dense_asymkv_600s",
+        role="#1 Overall 100% Dense-Query (ult3: NVFP4 + cuDNN FP8 + AsymKV)",
         backend="ultimate_s9",
-        source_arm="ult1_s9_fused_asymkv_gn",
+        source_arm="ult3_s9_nvfp4_cudnn_fp8_dense_asymkv",
         model_name="corrgdn2_v2_2048_l8",
         description=(
-            "#1 100% Dense-Query Zero-Token-Drop ult1_s9_fused_asymkv_gn at 600s iso-time: "
-            "corrgdn2_v2_2048_l8 + S9 (P1-K6 Lossless GroupNorm + Fused AsymKV-FA3D(min_hw=24) + "
-            "TrunkCUDAGraph + hyena_loss_wave3) + W1 winners (cosWSD 0.30, attn_wd=0.008, aux_lr=1.35e-3, "
-            "256^2->384^2->512^2) + paired EMA/SWA"
+            "#1 All-Time 5/5 Grand Slam 100% Dense-Query Zero-Token-Drop ult3_s9_nvfp4_cudnn_fp8_dense_asymkv "
+            "at 600s iso-time: corrgdn2_v2_2048_l8 + S9 (P1-K6 Lossless GroupNorm + Fused AsymKV-FA3D(min_hw=24) "
+            "+ TrunkCUDAGraph + hyena_loss_wave3) + NVFP4 MLPs[0..6] (RHT+SR, min_m=10000, MRO-composed with "
+            "FusedAsymKV) + 4x cuDNN 9.26 FP8 SDPA (L_kv=2824) + last-10% BF16 cd + W1 winners + paired EMA/SWA"
         ),
     ),
     "flagship3_arm5_unified_t16_600s": FlagshipArmSpec(
@@ -541,6 +542,7 @@ def run_flagship_dry_run_audit(
                 "fp8_conversion": rep["fp8_conversion"],
                 "nvfp4_blocks": int(rep.get("nvfp4_block_count", 0)),
                 "fused_norm2_nvfp4_blocks": int(rep.get("fused_norm2_nvfp4_block_count", 0)),
+                "asymkv_nvfp4_blocks_upgraded": int(rep.get("asymkv_nvfp4_blocks_upgraded", 0)),
                 "cudnn_fp8_sdpa": rep.get("cudnn_fp8_sdpa", {}),
                 "asymkv_fused_mxfp8": rep.get("asymkv_fused_mxfp8", {}),
                 "geometry": rep["geometry"],
@@ -895,7 +897,7 @@ def _run_ultimate_flagship(
     skip_val: bool,
     tmp_dir: str | Path,
 ) -> dict[str, Any]:
-    """Run `flagship1_ult2_nvfp4_sprint_600s` or `flagship2_ult1_dense_asymkv_600s` + Dual-Val + T=16."""
+    """Run `flagship1_ult2_nvfp4_sprint_600s` or `flagship2_ult3_nvfp4_dense_asymkv_600s` + Dual-Val + T=16."""
     from second_opt.vos.train_vos import set_lr_scale
 
     ult_spec = ULTIMATE_S9_SPECS[spec.source_arm]

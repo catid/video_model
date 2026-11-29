@@ -18,10 +18,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import torch
 import torch.nn as nn
 
 from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import RMSNorm2D
+from gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe import set_cudnn_fp8_attn_enabled
 from gb300_frontier_archs.deltatok_v5_active.iso_comparison import _ensure_clean_shm_tmp
+from gb300_frontier_archs.deltatok_v5_active.ultimate_s9_showdown import (
+    ULTIMATE_S9_SPECS,
+    _instantiate_ultimate_model,
+    _upgrade_asymkv_nvfp4_blocks,
+)
 from gb300_frontier_archs.flagship_600s.run_flagship_600s import (
     FLAGSHIP_600S_ARMS,
     _assert_groupnorm_intact,
@@ -40,7 +47,7 @@ def test_flagship_registry_and_dry_run_all_5_arms() -> None:
     expected_arms = [
         "flagship0_ctrl_600s",
         "flagship1_ult2_nvfp4_sprint_600s",
-        "flagship2_ult1_dense_asymkv_600s",
+        "flagship2_ult3_nvfp4_dense_asymkv_600s",
         "flagship3_arm5_unified_t16_600s",
         "flagship4_yaad_s9_600s",
     ]
@@ -90,8 +97,11 @@ def test_flagship_registry_and_dry_run_all_5_arms() -> None:
     assert int(f1["cudnn_fp8_sdpa"].get("patched", 0)) == 2
     assert int(f1["fused_gn_gelu"]["patched_groupnorms"]) == 17
 
-    f2 = arms["flagship2_ult1_dense_asymkv_600s"]
-    assert int(f2["nvfp4_blocks"]) == 0
+    f2 = arms["flagship2_ult3_nvfp4_dense_asymkv_600s"]
+    assert int(f2["nvfp4_blocks"]) == 7
+    assert int(f2["fused_norm2_nvfp4_blocks"]) == 7
+    assert int(f2["asymkv_nvfp4_blocks_upgraded"]) == 3
+    assert int(f2["cudnn_fp8_sdpa"].get("patched", 0)) == 4
     assert int(f2["asymkv_fused_mxfp8"]["min_hw"]) == 24
     assert int(f2["asymkv_fused_mxfp8"]["mixers_patched"]) == 4
     assert int(f2["fused_gn_gelu"]["patched_groupnorms"]) == 17
@@ -413,3 +423,61 @@ def test_flagship_summary_and_markdown_report_rendering(tmp_path: Path) -> None:
     assert "+0.0040" in md and "-0.0012" in md
     assert "None" not in md
     assert "nan" not in md.lower()
+
+
+def test_flagship2_ult3_meta_t16_eval_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Zero-GPU `meta` forward proof that `ult3` (`_FusedAsymKVNorm2NVFP4HybridBlock`) runs `T=16` eval cleanly."""
+    from second_opt.vos.fp8_linear import FP8Config, convert_vos_trunk_to_fp8
+    from gb300_speedup_lab.compile_stem.arch_speedups import patch_asymkv_fa3d
+    from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import patch_flat_register_concat
+    from gb300_speedup_lab.fp8_trunk.asymkv_fused_mxfp8 import patch_asymkv_fused_mxfp8
+    from gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe import (
+        STATIC_ASYM_KV_LS,
+        STATIC_TRAIN_LS,
+        patch_fa3d_cudnn_fp8,
+    )
+    from gb300_speedup_lab.fp8_trunk.fused_relu2_mxfp8 import patch_vos_mlp_fused_relu2
+    from gb300_speedup_lab.fp8_trunk.fused_rmsnorm_qkv_mxfp8 import patch_trunk_fused_rmsnorm_mxfp8
+    from gb300_speedup_lab.fp8_trunk.nvfp4_fused_rmsnorm import patch_trunk_fused_nvfp4_rmsnorm
+    from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import patch_vos_mlp_nvfp4
+    from gb300_speedup_lab.loss_corr.fused_gn_gelu import patch_fused_groupnorm_stem_decoder
+
+    _orig_autocast = torch.amp.autocast
+
+    def _meta_safe_autocast(device_type: str, *args: Any, **kwargs: Any) -> Any:
+        if device_type == "meta":
+            return _orig_autocast("cpu", enabled=False)
+        return _orig_autocast(device_type, *args, **kwargs)
+
+    monkeypatch.setattr(torch.amp, "autocast", _meta_safe_autocast)
+
+    spec = ULTIMATE_S9_SPECS["ult3_s9_nvfp4_cudnn_fp8_dense_asymkv"]
+    with torch.device("meta"):
+        m = _instantiate_ultimate_model(spec, t_len=8, img_size=512, hyena_backend="pytorch")
+        patch_flat_register_concat(m)
+        patch_fused_groupnorm_stem_decoder(m)
+        patch_asymkv_fa3d(m, pool_mode="avg")
+        convert_vos_trunk_to_fp8(
+            m, FP8Config(enabled=True, recipe="mxfp8", min_m=4096, min_dim=512, grad_dtype="e4m3fn")
+        )
+        patch_vos_mlp_fused_relu2(m)
+        patch_vos_mlp_nvfp4(m, skip_last_n_blocks=1, use_rht=True, use_bwd_sr=True, min_m=10000, min_dim=512)
+        patch_trunk_fused_rmsnorm_mxfp8(m, fuse_norm2=True)
+        patch_trunk_fused_nvfp4_rmsnorm(m, fuse_norm2=True)
+        patch_asymkv_fused_mxfp8(m, min_hw=24)
+        upgraded = int(_upgrade_asymkv_nvfp4_blocks(m))
+        assert upgraded == 3
+        patch_fa3d_cudnn_fp8(
+            m,
+            static_train_ls=STATIC_TRAIN_LS,
+            static_kv_ls=STATIC_ASYM_KV_LS | frozenset(spec.cudnn_fp8_extra_kv_ls),
+        )
+        assert _assert_groupnorm_intact(m) == {"groupnorm_count": 17, "rmsnorm2d_count": 0}
+        assert int(set_cudnn_fp8_attn_enabled(m, False)) == 4
+        m.eval()
+        frames = torch.empty((2, 16, 3, 512, 512), dtype=torch.float32, device="meta")
+        prompt = torch.empty((2, 1, 512, 512), dtype=torch.float32, device="meta")
+        with torch.inference_mode():
+            out = m(frames, prompt, return_aux=False)
+        assert tuple(out["mask_logits"].shape) == (2, 16, 1, 512, 512)
+        assert tuple(out["occ_logits"].shape) == (2, 16, 1)
