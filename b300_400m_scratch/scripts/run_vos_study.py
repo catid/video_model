@@ -1,0 +1,2889 @@
+#!/usr/bin/env python3
+"""8-GPU B300 orchestrator for the ~400M Hybrid HyenaND+FA VOS architecture x optimizer campaign.
+
+All outputs are strictly isolated under `/home/catid/second/results_vos/` (never touching
+`results/` or `results_d4096/`). Aligns 1:1 with `second_opt.vos.train_vos` CLI flags and
+enforces pinned versioned train manifests (`train_manifest_vN.json`) + immutable SHA-256
+verified frozen validation (`val_videos.json`).
+
+Phases:
+  - `--phase bench_shapes`:
+      Profile micro-batch sizes & `--compile` per ~400M shape -> `results_vos/shape_perf_profiles.json`.
+  - `--phase gen1_arch`:
+      `120 s` step-calibrated screen across all 4 VOS families (`IsoHyena-FPN`, `PyraHyena-UNETR`,
+      `StreamHyena-Mem`, `HyenaEoMT`), HyenaND:FA ratio & placement ladder, width/depth, and
+      SwiGLU vs ReLU² -> `results_vos/gen1_arch_summary.json`.
+  - `--phase gen2_tune`:
+      `90–120 s` per-shape LR / `aux_lr` / WD / secondary knob sweeps across all 7 optimizers
+      (`adamw`, `muon`, `normuon`, `okls_fast`, `okls_cans`, `shampoo_fast`, `kfac_fast`)
+      -> `results_vos/tuned_hparams.json`.
+  - `--phase gen2_full`:
+      Strict `<= 600.0 s` step-calibrated full showdown (Raw + Multi-Decay EMA frozen-val J&F)
+      -> `results_vos/gen2_full_summary.json`.
+  - `--phase custom --spec-file <json>`:
+      Arbitrary Gen 3+ continuous experiment specifications with automatic calibration & resume.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import resource
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_ROOT = REPO_ROOT / "src"
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+
+from second_opt.vos.data import compute_file_sha256, verify_manifest_sha256  # noqa: E402
+
+DEFAULT_TORCHRUN = Path(sys.executable).parent / "torchrun"
+DEFAULT_RESULTS_DIR = REPO_ROOT / "results_vos"
+DEFAULT_TRAIN_MANIFEST = REPO_ROOT / "data" / "manifests" / "latest_train_manifest.json"
+DEFAULT_VAL_MANIFEST = REPO_ROOT / "data" / "manifests" / "val_videos.json"
+
+DEFAULT_FULL_BUDGET_S = 600.0
+DEFAULT_GEN1_BUDGET_S = 120.0
+DEFAULT_TUNE_BUDGET_S = 105.0
+DEFAULT_EMA_DECAYS_SCREEN = "0.97,0.985,0.99,0.995"
+DEFAULT_EMA_DECAYS_FULL = "0.98,0.99,0.995,0.997"
+CALIB_PROBE_STEPS = 25
+CALIB_STAGE1_PROBE_STEPS = 12
+CALIB_STAGE1_WARMUP_TIMING_STEPS = 4
+PROG_RES_SWITCH_OVERHEAD_S = 2.5
+BENCH_PROBE_STEPS = 25
+DEFAULT_SAFETY_MARGIN = 1.015  # Guards against +1-1.5% thermal steady-state drift over 600s!
+MAX_EAGER_WARMUP_OVERHEAD_S = 12.0  # Caps one-time cold Triton JIT spikes on short `--no-compile` screens
+MAX_EAGER_WARMUP_OVERHEAD_FULL_S = 70.0  # Full 600s runs deduct cold s1..10 JIT+CG capture so wall <= 600.0s!
+COLD_JIT_PROG_RES_EXTRA_OVERHEAD_S = 3.0  # Extra 384->512 second-stage JIT cushion on full-budget cold runs
+MAX_COMPILE_WARMUP_OVERHEAD_S = 45.0  # Caps warmup overhead on `--compile` probes
+
+ALL_OPTIMIZERS: tuple[str, ...] = (
+    "adamw",
+    "muon",
+    "normuon",
+    "okls_fast",
+    "okls_cans",
+    "shampoo_fast",
+    "kfac_fast",
+)
+
+# 6 new Gen 3 optimizers from `#314` (registered in `second_opt.optimizers`)
+GEN3_OPTIMIZERS: tuple[str, ...] = (
+    "nor_okls",
+    "hyb_norokls_normuon",
+    "normuon_v2",
+    "nor_shampoo",
+    "sqrt_kfac",
+    "nor_sqrt_kfac",
+)
+
+# 3 new Gen 4 optimizers from `#365` / `#367` (registered in `second_opt.optimizers`)
+GEN4_OPTIMIZERS: tuple[str, ...] = (
+    "normuon_v25",
+    "hyb_norokls_normuon_v2",
+    "psgd_kron",
+)
+
+# 3 new Gen 6 optimizers from `#482` / `#496` (registered in `second_opt.optimizers`)
+GEN6_OPTIMIZERS: tuple[str, ...] = (
+    "hyb_norokls_normuon_v3",
+    "hyb_norokls_v3_1s",
+    "normuon_v3",
+)
+
+ALL_SUPPORTED_OPTIMIZERS: tuple[str, ...] = (
+    ALL_OPTIMIZERS + GEN3_OPTIMIZERS + GEN4_OPTIMIZERS + GEN6_OPTIMIZERS
+)
+
+# All 14 Gen 1 ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+GEN1_ARCH_PRESETS: list[dict[str, Any]] = [
+    {"preset": "iso_bal_1408_3to1", "family": "iso_fpn", "tag": "iso_3to1", "default_bs": 4},
+    {"preset": "pyra_hhaa", "family": "pyra_unetr", "tag": "pyra_hhaa", "default_bs": 4},
+    {"preset": "pyra_12h4a", "family": "pyra_unetr", "tag": "pyra_12h4a", "default_bs": 4},
+    {"preset": "stream_mem", "family": "stream_mem", "tag": "stream_mem", "default_bs": 4},
+    {"preset": "hyena_eomt", "family": "hyena_eomt", "tag": "hyena_eomt", "default_bs": 4},
+    {"preset": "iso_bal_1408_1to1", "family": "iso_fpn", "tag": "iso_1to1", "default_bs": 4},
+    {"preset": "iso_bal_1408_7to1", "family": "iso_fpn", "tag": "iso_7to1", "default_bs": 4},
+    {"preset": "iso_bal_1408_5to1", "family": "iso_fpn", "tag": "iso_5to1", "default_bs": 4},
+    {"preset": "iso_bal_1408_hhaa", "family": "iso_fpn", "tag": "iso_hhaa", "default_bs": 4},
+    {"preset": "iso_bal_1408_all_hyena", "family": "iso_fpn", "tag": "iso_all_hyena", "default_bs": 4},
+    {"preset": "iso_bal_1408_all_fa", "family": "iso_fpn", "tag": "iso_all_fa", "default_bs": 4},
+    {"preset": "iso_nd_1024_l24", "family": "iso_fpn", "tag": "iso_nd_1024", "default_bs": 4},
+    {"preset": "iso_ws_2048_l8", "family": "iso_fpn", "tag": "iso_ws_2048", "default_bs": 4},
+    {"preset": "iso_bal_1408_relu2", "family": "iso_fpn", "tag": "iso_relu2", "default_bs": 4},
+]
+
+# 9 Gen 1B ("Compose the Winners") ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+GEN1B_COMPOSE_PRESETS: list[dict[str, Any]] = [
+    {"preset": "iso_bal_1408_1to1_fnone", "family": "iso_fpn", "tag": "iso_1to1_fnone", "default_bs": 4},
+    {"preset": "iso_bal_1408_1to1_relu2_fnone", "family": "iso_fpn", "tag": "iso_1to1_relu2_fnone", "default_bs": 4},
+    {"preset": "iso_bal_1408_1to3_fnone", "family": "iso_fpn", "tag": "iso_1to3_fnone", "default_bs": 4},
+    {"preset": "iso_ws_2048_1to1_fnone", "family": "iso_fpn", "tag": "iso_ws2048_1to1_fnone", "default_bs": 4},
+    {"preset": "iso_ws_2048_1to1_swiglu_fnone", "family": "iso_fpn", "tag": "iso_ws2048_1to1_swiglu", "default_bs": 4},
+    {"preset": "iso_mid_1792_l12_1to1_fnone", "family": "iso_fpn", "tag": "iso_mid1792_1to1", "default_bs": 4},
+    {"preset": "iso_ws_2048_1to3_fnone", "family": "iso_fpn", "tag": "iso_ws2048_1to3_fnone", "default_bs": 4},
+    {"preset": "iso_mid_1792_l12_1to3_fnone", "family": "iso_fpn", "tag": "iso_mid1792_1to3_fnone", "default_bs": 4},
+    {"preset": "pyra_1to1_interleaved", "family": "pyra_unetr", "tag": "pyra_1to1", "default_bs": 4},
+]
+
+# 22 Gen 3 ~400M presets (6 Factorized 2D+1D/NoPE/S4-ConvUp IsoHyena + 9 DeltaGridHyena v1 + 7 DeltaGridHyena v1.5)
+GEN3_ARCH_PRESETS: list[dict[str, Any]] = [
+    {"preset": "iso_mid_1792_l12_1to3_nope_fnone", "family": "iso_fpn", "tag": "iso_1to3_nope", "default_bs": 4},
+    {"preset": "iso_mid_1792_l12_1to3_tnope_fnone", "family": "iso_fpn", "tag": "iso_1to3_tnope", "default_bs": 4},
+    {"preset": "iso_mid_1792_l12_1to3_2d1d_fnone", "family": "iso_fpn", "tag": "iso_1to3_2d1d", "default_bs": 4},
+    {"preset": "iso_mid_1792_l12_3to1_2d1d_nope_fnone", "family": "iso_fpn", "tag": "iso_3to1_2d1d_nope", "default_bs": 4},
+    {"preset": "iso_mid_1792_l12_1to1_2d1d_tnope_fnone", "family": "iso_fpn", "tag": "iso_1to1_2d1d_tnope", "default_bs": 4},
+    {"preset": "iso_mid_1792_l12_1to3_2d1d_s4convup_fnone", "family": "iso_fpn", "tag": "iso_1to3_2d1d_s4convup", "default_bs": 4},
+    {"preset": "delta_g16_1792_1to3_fnone", "family": "delta_grid", "tag": "delta_g16_1to3", "default_bs": 4},
+    {"preset": "delta_g16_1792_1to3_gated_fnone", "family": "delta_grid", "tag": "delta_g16_1to3_gated", "default_bs": 4},
+    {"preset": "delta_g16_1792_1to3_nope_fnone", "family": "delta_grid", "tag": "delta_g16_1to3_nope", "default_bs": 4},
+    {"preset": "delta_g16_1792_3to1_fnone", "family": "delta_grid", "tag": "delta_g16_3to1", "default_bs": 4},
+    {"preset": "delta_g16_1792_3to1_2d1d_nope_fnone", "family": "delta_grid", "tag": "delta_g16_3to1_2d1d_nope", "default_bs": 4},
+    {"preset": "delta_g16_1792_1to1_fnone", "family": "delta_grid", "tag": "delta_g16_1to1", "default_bs": 4},
+    {"preset": "delta_g16_2048_1to3_fnone", "family": "delta_grid", "tag": "delta_g16_2048_1to3", "default_bs": 4},
+    {"preset": "delta_g8_1792_1to3_fnone", "family": "delta_grid", "tag": "delta_g8_1to3", "default_bs": 4},
+    {"preset": "delta_g8_1792_3to1_fnone", "family": "delta_grid", "tag": "delta_g8_3to1", "default_bs": 4},
+    {"preset": "delta_g16_v15_1792_1to1_2d1d", "family": "delta_grid", "tag": "delta_g16_v15_1to1", "default_bs": 4},
+    {"preset": "delta_g16_v15_1792_1to1_cumsum", "family": "delta_grid", "tag": "delta_g16_v15_1to1_cumsum", "default_bs": 4},
+    {"preset": "delta_g16_v15_1792_1to1_nocarry", "family": "delta_grid", "tag": "delta_g16_v15_1to1_nocarry", "default_bs": 4},
+    {"preset": "delta_g16_v15_1792_3to1_2d1d", "family": "delta_grid", "tag": "delta_g16_v15_3to1", "default_bs": 4},
+    {"preset": "delta_g16_v15_1792_1to3_2d1d", "family": "delta_grid", "tag": "delta_g16_v15_1to3", "default_bs": 4},
+    {"preset": "delta_g16_v15_2048_1to1_2d1d", "family": "delta_grid", "tag": "delta_g16_v15_2048_1to1", "default_bs": 4},
+    {"preset": "delta_g8_v15_1792_1to1_2d1d", "family": "delta_grid", "tag": "delta_g8_v15_1to1", "default_bs": 4},
+]
+
+# 8 Gen 4 ~400M presets (`#342` / `#362`: HymbaVOS-Parallel, DualScale-HyenaFA, CorrHyena-4D, DeltaGrid v2)
+GEN4_ARCH_PRESETS: list[dict[str, Any]] = [
+    {"preset": "hymba_1792_l12_cla2_tnope", "family": "hymba_parallel", "tag": "hymba_1792_l12", "default_bs": 4},
+    {"preset": "hymba_ws_2048_l8_cla2_tnope", "family": "hymba_parallel", "tag": "hymba_ws_2048_l8", "default_bs": 4},
+    {"preset": "dualscale_64h512_16a1792_l12", "family": "dual_scale", "tag": "dualscale_1792_l12", "default_bs": 4},
+    {"preset": "dualscale_64h512_16a2048_l8", "family": "dual_scale", "tag": "dualscale_2048_l8", "default_bs": 4},
+    {"preset": "corr4d_1792_l12_1to3_2d1d", "family": "corr_4d", "tag": "corr4d_1792_1to3", "default_bs": 4},
+    {"preset": "corr4d_1792_l12_1to1_2d1d", "family": "corr_4d", "tag": "corr4d_1792_1to1", "default_bs": 4},
+    {"preset": "delta_v2_g16_1792_l12_1to3", "family": "delta_grid_v2", "tag": "delta_v2_1792_l12", "default_bs": 4},
+    {"preset": "delta_v2_g16_2048_l8_1to3", "family": "delta_grid_v2", "tag": "delta_v2_2048_l8", "default_bs": 4},
+]
+
+# 6 Gen 5 ~400M presets (`#411` / `#430` / `#431`: CorrHyena-4D v2, CorrHymba-4D, CorrDeltaGrid v3)
+GEN5_ARCH_PRESETS: list[dict[str, Any]] = [
+    {"preset": "corr4d_v2_1792_l12_1to3", "family": "corr_4d_v2", "tag": "corr4d_v2_1792_1to3", "default_bs": 4},
+    {"preset": "corr4d_v2_2048_l8_1to3", "family": "corr_4d_v2", "tag": "corr4d_v2_2048_1to3", "default_bs": 4},
+    {"preset": "corr4d_v2_2048_l8_1to1", "family": "corr_4d_v2", "tag": "corr4d_v2_2048_1to1", "default_bs": 4},
+    {"preset": "corr4d_v2_2048_l8_1to3_mhc2", "family": "corr_4d_v2", "tag": "corr4d_v2_2048_mhc2", "default_bs": 4},
+    {"preset": "corrhymba_2048_l8_cla2", "family": "corr_hymba_4d", "tag": "corrhymba_2048_l8", "default_bs": 4},
+    {"preset": "corrdelta_v3_2048_l8_1to3", "family": "corr_delta_v3", "tag": "corrdelta_v3_2048_l8", "default_bs": 4},
+]
+
+# 5 Gen 6 ~400M presets (`#481` / `#497` / `#498` / `#534`: CorrHyena-4D v3, v3+ROI, CorrGDN2 v2/v3, CorrDeltaGrid v4)
+GEN6_ARCH_PRESETS: list[dict[str, Any]] = [
+    {"preset": "corr4d_v3_2048_l8_1to3", "family": "corr_4d_v3", "tag": "corr4d_v3_2048_1to3", "default_bs": 4},
+    {"preset": "corr4d_v3_2048_l8_roi", "family": "corr_4d_v3", "tag": "corr4d_v3_2048_roi", "default_bs": 4},
+    {"preset": "corrgdn2_v2_2048_l8", "family": "corr_4d_v2", "tag": "corrgdn2_v2_2048_l8", "default_bs": 4},
+    {"preset": "corrgdn2_v3_2048_l8", "family": "corr_gdn2_v3", "tag": "corrgdn2_v3_2048_l8", "default_bs": 4},
+    {"preset": "corrdelta_v4_2048_l8_1to3", "family": "corr_delta_v4", "tag": "corrdelta_v4_2048_l8", "default_bs": 4},
+]
+
+# All 64 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
+    GEN1_ARCH_PRESETS
+    + GEN1B_COMPOSE_PRESETS
+    + GEN3_ARCH_PRESETS
+    + GEN4_ARCH_PRESETS
+    + GEN5_ARCH_PRESETS
+    + GEN6_ARCH_PRESETS
+)
+
+# Default B300-optimized VOS optimizer kwargs (`#250` + `#314`/`#319` Gen 3 optimizers)
+DEFAULT_OPT_KWARGS: dict[str, dict[str, Any]] = {
+    "adamw": {},
+    "muon": {"ns_steps": 5, "ns_mode": "jordan"},
+    "normuon": {"ns_steps": 5, "beta2": 0.95},
+    "okls_fast": {
+        "refresh_freq": 25,
+        "sketch_rank": 8,
+        "q_poles": 4,
+        "exact_cov_tracking": True,
+        "sketch_mode": "ortho",
+        "use_bf16_apply": True,
+    },
+    "okls_cans": {"update_freq": 1},
+    "shampoo_fast": {
+        "refresh_freq": 25,
+        "sketch_rank": 8,
+        "q_poles": 4,
+        "exact_cov_tracking": True,
+        "sketch_mode": "ortho",
+        "use_bf16_apply": True,
+    },
+    "kfac_fast": {
+        "refresh_freq": 25,
+        "sketch_rank": 4,
+        "subblock_size": 1024,
+        "damping_mode": "relative",
+        "rel_damping": 0.5,
+        "eps_damp": 1e-10,
+        "kl_clip": 3e-2,
+        "kl_clip_schedule": "cosine",
+    },
+    "nor_okls": {
+        "refresh_freq": 25,
+        "sketch_rank": 8,
+        "q_poles": 6,
+        "exact_cov_tracking": True,
+        "sketch_mode": "ortho",
+        "use_bf16_apply": True,
+        "max_precond_dim": 1792,
+        "cautious_wd": True,
+    },
+    "hyb_norokls_normuon": {
+        "refresh_freq": 25,
+        "sketch_rank": 8,
+        "q_poles": 6,
+        "exact_cov_tracking": True,
+        "sketch_mode": "ortho",
+        "use_bf16_apply": True,
+        "max_precond_dim": 1792,
+        "cautious_wd": True,
+    },
+    "normuon_v2": {
+        "ns_steps": 5,
+        "beta2": 0.95,
+        "adamc_wd": True,
+        "cautious_wd": True,
+        "scale_mode": "mup_okls",
+    },
+    "nor_shampoo": {
+        "refresh_freq": 25,
+        "sketch_rank": 8,
+        "q_poles": 4,
+        "exact_cov_tracking": True,
+        "sketch_mode": "ortho",
+        "use_bf16_apply": True,
+        "cautious_wd": True,
+    },
+    "sqrt_kfac": {
+        "power": -0.5,
+        "q_poles": 4,
+        "exact_cov_tracking": True,
+        "subblock_size": 1024,
+        "sketch_rank": 8,
+        "sketch_mode": "ortho",
+        "refresh_freq": 25,
+        "cautious": True,
+        "cautious_wd": True,
+    },
+    "nor_sqrt_kfac": {
+        "power": -0.5,
+        "q_poles": 4,
+        "exact_cov_tracking": True,
+        "subblock_size": 1024,
+        "sketch_rank": 8,
+        "sketch_mode": "ortho",
+        "refresh_freq": 25,
+        "cautious": True,
+        "cautious_wd": True,
+    },
+    "normuon_v25": {
+        "ns_steps": 5,
+        "ns_mode": "jordan",
+        "beta2": 0.95,
+        "adamc_wd": True,
+        "cautious_wd": True,
+        "scale_mode": "mup_okls",
+        "mup_gamma": 0.5,
+        "aux_opt_mode": "cautious_adamw",
+    },
+    "hyb_norokls_normuon_v2": {
+        "refresh_freq": 25,
+        "sketch_rank": 8,
+        "q_poles": 4,
+        "exact_cov_tracking": True,
+        "sketch_mode": "ortho",
+        "use_bf16_apply": True,
+        "max_precond_dim": 1792,
+        "cautious_wd": True,
+        "mlp_lr": 1.35e-3,
+        "mlp_wd": 0.06,
+        "mup_gamma": 0.5,
+        "aux_opt_mode": "cautious_adamw",
+    },
+    "psgd_kron": {
+        "max_size_triangular": 2048,
+        "precond_lr": 0.20,
+        "adamc_wd": True,
+        "cautious_wd": True,
+        "aux_opt_mode": "cautious_adamw",
+    },
+    "hyb_norokls_normuon_v3": {
+        "refresh_freq": 15,
+        "sketch_rank": 8,
+        "q_poles": 4,
+        "exact_cov_tracking": True,
+        "sketch_mode": "ortho",
+        "use_bf16_apply": True,
+        "max_precond_dim": 2048,
+        "cautious_wd": True,
+        "mlp_lr": 1.35e-3,
+        "mlp_wd": 0.048,
+        "mup_gamma": 0.5,
+        "mlp_ns_mode": "polar_express",
+        "ns_steps": 6,
+        "mlp_ns_precond": "specnorm",
+        "aux_opt_mode": "cautious_adamw",
+        "aux_conv_normuon": True,
+        "aux_conv_lr": 1.0e-3,
+        "aux_conv_wd": 0.033,
+        "aux_conv_ns_mode": "polar_express",
+        "aux_conv_ns_steps": 6,
+        "aux_corr_lr_scale": 1.5,
+    },
+    "hyb_norokls_v3_1s": {
+        "refresh_freq": 15,
+        "sketch_rank": 8,
+        "q_poles": 4,
+        "exact_cov_tracking": True,
+        "sketch_mode": "ortho",
+        "use_bf16_apply": True,
+        "max_precond_dim": 2048,
+        "one_sided_dim_threshold": 2048,
+        "cautious_wd": True,
+        "mlp_lr": 0.024,
+        "mlp_wd": 0.022,
+        "mup_gamma": 0.5,
+        "aux_opt_mode": "cautious_adamw",
+        "aux_conv_normuon": True,
+        "aux_conv_lr": 1.0e-3,
+        "aux_conv_wd": 0.033,
+        "aux_conv_ns_mode": "polar_express",
+        "aux_conv_ns_steps": 6,
+        "aux_corr_lr_scale": 1.5,
+    },
+    "normuon_v3": {
+        "ns_steps": 6,
+        "ns_mode": "polar_express",
+        "ns_precond": "aol",
+        "beta2": 0.95,
+        "adamc_wd": True,
+        "cautious_wd": True,
+        "scale_mode": "mup_okls",
+        "mup_gamma": 0.5,
+        "aux_opt_mode": "cautious_adamw",
+        "aux_conv_normuon": True,
+        "aux_conv_lr": 1.0e-3,
+        "aux_conv_wd": 0.033,
+        "aux_conv_ns_mode": "polar_express",
+        "aux_conv_ns_steps": 6,
+        "aux_corr_lr_scale": 1.5,
+    },
+}
+
+# Per-optimizer base weight decay (`#250` + `#281`/`#282` Wave 1 + `#314`/`#319` Gen 3 + `#365` Gen 4 + `#482` Gen 6)
+DEFAULT_BASE_WDS: dict[str, float] = {
+    "adamw": 0.10,
+    "muon": 0.02,
+    "normuon": 0.02,
+    "okls_fast": 0.0303,
+    "okls_cans": 0.0303,
+    "shampoo_fast": 0.05,
+    "kfac_fast": 0.01,
+    "nor_okls": 0.0303,
+    "hyb_norokls_normuon": 0.0303,
+    "normuon_v2": 0.20,
+    "nor_shampoo": 0.05,
+    "sqrt_kfac": 0.01,
+    "nor_sqrt_kfac": 0.01,
+    "normuon_v25": 0.06,
+    "hyb_norokls_normuon_v2": 0.02,
+    "psgd_kron": 0.06,
+    "hyb_norokls_normuon_v3": 0.017,
+    "hyb_norokls_v3_1s": 0.017,
+    "normuon_v3": 0.040,
+}
+
+# Secondary knob sweep variants per optimizer (run at each (shape, opt)'s winning LR in `gen2_tune`,
+# centered on `#281`/`#282` Wave 1 + `#314` Gen 3 findings so Waves 2–4 avoid boundary misses)
+SECONDARY_KNOB_SWEEPS: dict[str, list[tuple[str, dict[str, Any]]]] = {
+    "adamw": [
+        ("wd005", {"weight_decay": 0.05}),
+        ("b2_098", {"beta2": 0.98}),
+    ],
+    "muon": [
+        ("caut", {"optimizer_kwargs": {"cautious": True}}),
+        ("wd005", {"weight_decay": 0.05}),
+        ("aux1p5x", {"aux_lr_mult": 1.5}),
+    ],
+    "normuon": [
+        ("caut", {"optimizer_kwargs": {"cautious": True}}),
+        ("wd005", {"weight_decay": 0.05}),
+        ("aux1p5x", {"aux_lr_mult": 1.5}),
+    ],
+    "okls_fast": [
+        ("q6", {"optimizer_kwargs": {"q_poles": 6}}),
+        ("caut", {"optimizer_kwargs": {"cautious": True}}),
+        ("aux0p67x", {"aux_lr_mult": 2.0 / 3.0}),
+    ],
+    "okls_cans": [
+        ("caut", {"optimizer_kwargs": {"cautious": True}}),
+        ("wd0015", {"weight_decay": 0.015}),
+    ],
+    "shampoo_fast": [
+        ("caut", {"optimizer_kwargs": {"cautious": True}}),
+        ("wd002", {"weight_decay": 0.02}),
+        ("aux1p5x", {"aux_lr_mult": 1.5}),
+    ],
+    "kfac_fast": [
+        ("reld1p5", {"optimizer_kwargs": {"rel_damping": 1.5}}),
+        ("reld015", {"optimizer_kwargs": {"rel_damping": 0.15}}),
+        ("aux1p5x", {"aux_lr_mult": 1.5}),
+    ],
+    "nor_okls": [
+        ("nocwd", {"optimizer_kwargs": {"cautious_wd": False}}),
+        ("unblk", {"optimizer_kwargs": {"max_precond_dim": 0}}),
+        ("aux0p67x", {"aux_lr_mult": 2.0 / 3.0}),
+    ],
+    "hyb_norokls_normuon": [
+        ("nocwd", {"optimizer_kwargs": {"cautious_wd": False}}),
+        ("aux0p67x", {"aux_lr_mult": 2.0 / 3.0}),
+    ],
+    "normuon_v2": [
+        ("wd010", {"weight_decay": 0.10}),
+        ("caut", {"optimizer_kwargs": {"cautious": True}}),
+        ("aux1p5x", {"aux_lr_mult": 1.5}),
+    ],
+    "nor_shampoo": [
+        ("caut", {"optimizer_kwargs": {"cautious": True}}),
+        ("wd002", {"weight_decay": 0.02}),
+        ("aux1p5x", {"aux_lr_mult": 1.5}),
+    ],
+    "sqrt_kfac": [
+        ("nocwd", {"optimizer_kwargs": {"cautious_wd": False}}),
+        ("aux1p5x", {"aux_lr_mult": 1.5}),
+    ],
+    "nor_sqrt_kfac": [
+        ("nocwd", {"optimizer_kwargs": {"cautious_wd": False}}),
+        ("aux1p5x", {"aux_lr_mult": 1.5}),
+    ],
+    "normuon_v25": [
+        ("wd004", {"weight_decay": 0.04}),
+        ("wd008", {"weight_decay": 0.08}),
+        ("polex", {"optimizer_kwargs": {"ns_mode": "polar_express"}}),
+        ("convnm", {"optimizer_kwargs": {"aux_conv_normuon": True}}),
+    ],
+    "hyb_norokls_normuon_v2": [
+        ("q6", {"optimizer_kwargs": {"q_poles": 6}}),
+        ("convnm", {"optimizer_kwargs": {"aux_conv_normuon": True}}),
+        ("mlp_wd004", {"optimizer_kwargs": {"mlp_wd": 0.04}}),
+    ],
+    "psgd_kron": [
+        ("plr015", {"optimizer_kwargs": {"precond_lr": 0.15}}),
+        ("wd004", {"weight_decay": 0.04}),
+        ("convnm", {"optimizer_kwargs": {"aux_conv_normuon": True}}),
+    ],
+    "hyb_norokls_normuon_v3": [
+        ("aol", {"optimizer_kwargs": {"mlp_ns_precond": "aol"}}),
+        ("ref25", {"optimizer_kwargs": {"refresh_freq": 25}}),
+        ("corr10", {"optimizer_kwargs": {"aux_corr_lr_scale": 1.0}}),
+    ],
+    "hyb_norokls_v3_1s": [
+        ("mlp030", {"optimizer_kwargs": {"mlp_lr": 0.030, "mlp_wd": 0.018}}),
+        ("ref25", {"optimizer_kwargs": {"refresh_freq": 25}}),
+    ],
+    "normuon_v3": [
+        ("specnorm", {"optimizer_kwargs": {"ns_precond": "specnorm"}}),
+        ("wd0033", {"weight_decay": 0.033}),
+    ],
+}
+
+# Sharp 3-point LR grids centered on Wave 1 (`#281`/`#282`), Gen 3 (`#314`), Gen 4 (`#365`), & Gen 6 (`#482`)
+DEFAULT_TUNE_LR_GRIDS: dict[str, list[float]] = {
+    "adamw": [7.0e-5, 1.5e-4, 3.0e-4],
+    "muon": [1.2e-3, 2.5e-3, 5.0e-3],
+    "normuon": [1.0e-3, 2.0e-3, 4.0e-3],
+    "okls_fast": [1.5e-2, 3.5e-2, 7.5e-2],
+    "okls_cans": [1.5e-2, 3.5e-2, 7.5e-2],
+    "shampoo_fast": [7.5e-5, 1.5e-4, 3.0e-4],
+    "kfac_fast": [7.5e-5, 1.5e-4, 3.0e-4],
+    "nor_okls": [1.5e-2, 3.5e-2, 7.0e-2],
+    "hyb_norokls_normuon": [1.5e-2, 3.5e-2, 7.0e-2],
+    "normuon_v2": [8.0e-4, 1.2e-3, 2.0e-3],
+    "nor_shampoo": [7.5e-5, 1.5e-4, 3.0e-4],
+    "sqrt_kfac": [7.5e-4, 1.5e-3, 3.0e-3],
+    "nor_sqrt_kfac": [7.5e-4, 1.5e-3, 3.0e-3],
+    "normuon_v25": [1.2e-3, 1.35e-3, 1.5e-3],
+    "hyb_norokls_normuon_v2": [2.2e-2, 2.8e-2, 3.5e-2],
+    "psgd_kron": [1.0e-3, 1.35e-3, 1.8e-3],
+    "hyb_norokls_normuon_v3": [2.5e-2, 3.0e-2, 3.6e-2],
+    "hyb_norokls_v3_1s": [2.4e-2, 3.0e-2, 3.6e-2],
+    "normuon_v3": [1.2e-3, 1.45e-3, 1.75e-3],
+}
+
+DEFAULT_BASE_LRS: dict[str, float] = {
+    "adamw": 1.5e-4,
+    "muon": 2.5e-3,
+    "normuon": 2.0e-3,
+    "okls_fast": 3.5e-2,
+    "okls_cans": 3.5e-2,
+    "shampoo_fast": 1.5e-4,
+    "kfac_fast": 1.5e-4,
+    "nor_okls": 3.5e-2,
+    "hyb_norokls_normuon": 3.5e-2,
+    "normuon_v2": 1.2e-3,
+    "nor_shampoo": 1.5e-4,
+    "sqrt_kfac": 1.5e-3,
+    "nor_sqrt_kfac": 1.5e-3,
+    "normuon_v25": 1.35e-3,
+    "hyb_norokls_normuon_v2": 2.8e-2,
+    "psgd_kron": 1.35e-3,
+    "hyb_norokls_normuon_v3": 3.0e-2,
+    "hyb_norokls_v3_1s": 3.0e-2,
+    "normuon_v3": 1.45e-3,
+}
+
+
+@dataclass
+class VOSRunSpec:
+    run_name: str
+    phase: str
+    model_preset: str
+    optimizer: str
+    lr: float
+    aux_lr: float | None = None
+    weight_decay: float = 0.05
+    beta2: float | None = None
+    lr_schedule: str = "cosine"
+    min_lr_ratio: float | None = None
+    wsd_decay_frac: float = 0.2
+    wsd_decay_type: str = "sqrt"
+    micro_batch_size: int = 4
+    grad_accum: int = 1
+    compile_model: bool = False
+    compile_mode: str = "default"
+    channels_last_2d: bool = False
+    compile_conv_heads: bool = False
+    film_mode: str | None = None
+    hyena_backend: str | None = None
+    dataset_weights: str = "natural"
+    extra_val_manifest: str | None = None
+    budget_seconds: float = DEFAULT_FULL_BUDGET_S
+    steps: int | None = None
+    warmup_frac: float = 0.08
+    eval_every: int = 0
+    skip_final_eval: bool = False
+    ema_mode: str = "fixed"
+    ema_decays: str = DEFAULT_EMA_DECAYS_SCREEN
+    ema_power_sigmas: str = "0.015,0.025,0.045"
+    ema_warmup_mode: str = "short"
+    ema_update_every: int = 1
+    # Gen 3 recipe & systems flags (all off/v1 default -> 100% backward-compatible!)
+    zclip: bool = False
+    zclip_zmax: float | None = None
+    zclip_alpha: float | None = None
+    zclip_max_norm: float | None = None
+    grad_clip: float | None = None
+    drop_path: float = 0.0
+    loss_version: str = "v1"
+    loss_kwargs: dict[str, Any] = field(default_factory=dict)
+    aux_loss_weight: float | None = None
+    aux_loss_min_weight: float | None = None
+    occ_gate_thresh: float = 0.0
+    prog_res_frac: float = 0.0
+    prog_res_size: int = 384
+    occ_aug_prob: float = 0.0
+    copy_paste_prob: float = 0.0
+    tiny_zoom_prob: float = 0.0
+    anchor_swap_prob: float = 0.0
+    temporal_stride_prob: float = 0.0
+    prompt_jitter_prob: float = 0.0
+    prompt_jitter_radius: int = 2
+    # Gen 4 recipe & Blackwell FP8 flags (`#343` / `#358` / `#362`; all off/None default -> 100% backward-compatible!)
+    fp8_linear: bool = False
+    fp8_recipe: str = "rowwise"
+    fp8_min_m: int | None = None
+    fp8_min_features: int | None = None
+    fp8_grad_dtype: str | None = None
+    fp8_bf16_cooldown_frac: float | None = None
+    aug_cooldown_frac: float = 0.0
+    occ_cooldown_floor: float | None = None
+    empty_logit_cooldown_floor: float | None = None
+    ohem_anneal_start: float | None = None
+    ohem_anneal_end: float | None = None
+    lovasz_weight: float | None = None
+    # Gen 5 (`R5`, `#409` / `#430`) data, loss & eval flags (all off/None default -> 100% backward-compatible!)
+    occ_aug_v2: bool = False
+    occ_max_frames: int | None = None
+    hard_distractor_prob: float = 0.0
+    boundary_tversky_weight: float | None = None
+    corr_aux_weight: float | None = None
+    corr_aux_weight_end: float | None = None
+    frame_photo_drift_prob: float = 0.0
+    frame_blur_prob: float = 0.0
+    occ_gate_sweep: str | None = None
+    # Gen 6 (`R6`, `#480` / `#481` / `#482` / `#497`) recipe, PointRend, eval & cooldown flags (all off/None default!)
+    occ_joint_gamma_sweep: str | None = None
+    occ_focal_gamma: float | None = None
+    occ_pos_weight: float | None = None
+    joint_empty_weight: float | None = None
+    empty_max_logit_weight: float | None = None
+    occ_detach_trunk: bool = False
+    prompt_part_drop_prob: float = 0.0
+    tiny_zoom_in_prob: float = 0.0
+    aniso_ar_prob: float = 0.0
+    anchor_swap_monotonic: bool | None = None
+    temporal_stride_v2: bool = False
+    pointrend_weight: float | None = None
+    eval_viterbi: bool = False
+    eval_hmm_bayes: bool | None = None
+    hmm_bayes_stay: float | None = None
+    hmm_bayes_gamma_sweep: str | None = None
+    eval_sam2long: bool = False
+    ema_prox_gamma: float = 0.0
+    bucket_cap_mb: int | None = None
+    val_batch_size: int | None = None
+    optimizer_kwargs: dict[str, Any] = field(default_factory=dict)
+    model_kwargs: dict[str, Any] = field(default_factory=dict)
+    extra_args: list[str] = field(default_factory=list)
+    seed: int = 42
+    aux_lr_custom: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Pure Utility & Audit Functions (Unit-Tested on CPU)
+# ---------------------------------------------------------------------------
+
+
+def cap_warmup_overhead_s(
+    raw_warmup_s: float,
+    *,
+    compile_model: bool = False,
+    budget_seconds: float | None = None,
+) -> float:
+    """Cap probe warmup overhead to avoid starving short screens while keeping 600s runs <= 600.0s.
+
+    Full-budget (`>= 300 s`) eager runs use `MAX_EAGER_WARMUP_OVERHEAD_FULL_S` (`36.0 s`) so
+    measured cold Step-1 Triton/NCCL JIT (`~23–36 s` on 8× B300) is properly deducted instead
+    of causing `+5–30 s` wall-clock overruns; short screens (`< 300 s`) keep `12.0 s`.
+    """
+    if compile_model:
+        cap = MAX_COMPILE_WARMUP_OVERHEAD_S
+    elif budget_seconds is not None and float(budget_seconds) >= 300.0:
+        cap = MAX_EAGER_WARMUP_OVERHEAD_FULL_S
+    else:
+        cap = MAX_EAGER_WARMUP_OVERHEAD_S
+    return min(max(0.0, float(raw_warmup_s)), float(cap))
+
+
+def compute_calibrated_steps(
+    target_budget_s: float,
+    steady_step_ms: float,
+    warmup_overhead_s: float = 0.0,
+    *,
+    safety_margin: float = DEFAULT_SAFETY_MARGIN,
+    min_steps: int = 20,
+    max_steps: int = 50_000,
+) -> int:
+    """Compute exact step count so 100% of LR schedule completes strictly <= `target_budget_s`."""
+    if target_budget_s <= 0.0:
+        raise ValueError(f"target_budget_s must be positive, got {target_budget_s}")
+    if steady_step_ms <= 0.0:
+        raise ValueError(f"steady_step_ms must be positive, got {steady_step_ms}")
+    if safety_margin < 1.0:
+        raise ValueError(f"safety_margin must be >= 1.0, got {safety_margin}")
+
+    eff_step_s = (float(steady_step_ms) / 1000.0) * float(safety_margin)
+    avail_s = max(eff_step_s, float(target_budget_s) - max(0.0, float(warmup_overhead_s)))
+    steps = int(math.floor(avail_s / eff_step_s))
+    return max(int(min_steps), min(int(max_steps), steps))
+
+
+def compute_warmup_steps(total_steps: int, warmup_frac: float = 0.08) -> int:
+    return max(5, min(int(total_steps // 4), int(round(total_steps * warmup_frac))))
+
+
+def extract_run_metrics(summary: dict[str, Any]) -> dict[str, Any]:
+    """Extract canonical VOS metrics, true harmonic throughput, and hook-accounting ratio."""
+    tc = summary.get("training_config", {})
+    res = summary.get("results", {})
+    ts = summary.get("timing_summary", {})
+    ds = summary.get("dataset", {})
+    mp = summary.get("model_params", {})
+
+    def _mean(k: str) -> float:
+        entry = ts.get(k)
+        if isinstance(entry, dict):
+            return float(entry.get("mean", 0.0))
+        return float(entry or 0.0)
+
+    step_ms = _mean("step_total_ms")
+    clips_per_step = int(tc.get("clips_per_step", 0))
+    frames_per_step = int(tc.get("frames_per_step", 0))
+
+    # Strict harmonic mean throughput (avoids Jensen inflation from periodic optimizer refresh!)
+    if step_ms > 1e-6 and clips_per_step > 0:
+        harmonic_clips_s = clips_per_step / (step_ms / 1000.0)
+        harmonic_frames_s = frames_per_step / (step_ms / 1000.0)
+    else:
+        harmonic_clips_s = _mean("clips_per_sec")
+        harmonic_frames_s = _mean("frames_per_sec")
+
+    # Step breakdown sum_ratio integrity check (must be <= 1.05 -> zero hook double-counting!)
+    data_ms = _mean("data_ms")
+    fwd_ms = _mean("fwd_ms")
+    bwd_ms = _mean("bwd_allreduce_ms")
+    opt_ms = _mean("opt_total_ms")
+    ema_ms = _mean("t_ema_ms")
+    parts_sum = data_ms + fwd_ms + bwd_ms + opt_ms + ema_ms
+    sum_ratio = (parts_sum / step_ms) if step_ms > 1e-6 else 1.0
+
+    raw_val = res.get("final_val_raw") or {}
+    ema_val = res.get("final_val_ema") or {}
+    raw_jf = res.get("final_val_jf", raw_val.get("J_and_F", raw_val.get("macro_JF")))
+    ema_jf = res.get("final_ema_val_jf", ema_val.get("J_and_F", ema_val.get("macro_JF")))
+    best_jf = ema_jf if ema_jf is not None else raw_jf
+    jf_vals = [float(v) for v in (raw_jf, ema_jf) if v is not None]
+    max_jf = max(jf_vals) if jf_vals else None
+
+    best_dict = ema_val if ema_val else raw_val
+    per_ds = best_dict.get("per_dataset") or {}
+
+    def _ds_jf(pretty_key: str, raw_key: str) -> float | None:
+        if pretty_key in best_dict and best_dict[pretty_key] is not None:
+            return float(best_dict[pretty_key])
+        if raw_key in per_ds and isinstance(per_ds[raw_key], dict):
+            val = per_ds[raw_key].get("JF")
+            return float(val) if val is not None else None
+        return None
+
+    cal = res.get("iso_time_calibration") or {}
+    warmup_overhead_s = float(cal.get("warmup_overhead_s", 0.0))
+    projected_budget_clips = int(cal.get("projected_clips", 0))
+    if projected_budget_clips <= 0 and step_ms > 1e-6 and clips_per_step > 0:
+        est_steps = compute_calibrated_steps(DEFAULT_FULL_BUDGET_S, step_ms, warmup_overhead_s)
+        projected_budget_clips = est_steps * clips_per_step
+
+    return {
+        "status": "ok",
+        "run_name": summary.get("run_name"),
+        "model_preset": summary.get("model_preset"),
+        "model_family": summary.get("model_family"),
+        "optimizer": summary.get("optimizer"),
+        "optimizer_kwargs": dict(summary.get("optimizer_kwargs") or {}),
+        "compile": bool(summary.get("compile", False)),
+        "film_mode": str(summary.get("film_mode") or summary.get("model_config", {}).get("film_mode") or "auto"),
+        "micro_batch_size": int(tc.get("micro_batch_size", 4)),
+        "grad_accum": int(tc.get("grad_accum", 1)),
+        "lr": float(tc.get("lr", 0.0)),
+        "aux_lr": float(tc["aux_lr"]) if tc.get("aux_lr") is not None else None,
+        "weight_decay": float(tc.get("weight_decay", 0.05)),
+        "beta2": float(tc["betas"][1]) if isinstance(tc.get("betas"), (list, tuple)) and len(tc["betas"]) >= 2 else None,
+        "dataset_version": ds.get("dataset_version", "unknown"),
+        "train_manifest_sha256": ds.get("train_manifest_sha256"),
+        "val_manifest_sha256": ds.get("val_manifest_sha256"),
+        "params_m": round(float(mp.get("total", 0)) / 1e6, 2),
+        "completed_steps": int(res.get("completed_steps", tc.get("completed_steps", 0))),
+        "total_clips_seen": int(tc.get("total_clips_seen", 0)),
+        "train_wall_clock_s": float(res.get("train_wall_clock_s", 0.0)),
+        "warmup_overhead_s": round(warmup_overhead_s, 3),
+        "projected_budget_clips": projected_budget_clips,
+        "step_total_ms": round(step_ms, 3),
+        "opt_decomp_ms": round(_mean("opt_decomp_ms"), 3),
+        "sum_ratio": round(sum_ratio, 4),
+        "sum_ratio_ok": bool(sum_ratio <= 1.05),
+        "harmonic_clips_per_s": round(harmonic_clips_s, 3),
+        "harmonic_frames_per_s": round(harmonic_frames_s, 1),
+        "peak_vram_gb": float(res.get("peak_vram_allocated_gb", 0.0)),
+        "loss_spike_count": int(res.get("loss_spike_count", 0)),
+        "raw_jf": float(raw_jf) if raw_jf is not None else None,
+        "ema_jf": float(ema_jf) if ema_jf is not None else None,
+        "occ_gated_raw_jf": float(res["final_val_occ_gated_jf"])
+        if res.get("final_val_occ_gated_jf") is not None
+        else (float(raw_val["occ_gated_jf"]) if raw_val.get("occ_gated_jf") is not None else None),
+        "occ_gated_ema_jf": float(res["final_ema_occ_gated_jf"])
+        if res.get("final_ema_occ_gated_jf") is not None
+        else (float(ema_val["occ_gated_jf"]) if ema_val.get("occ_gated_jf") is not None else None),
+        "best_jf": float(best_jf) if best_jf is not None else None,
+        "max_jf": float(max_jf) if max_jf is not None else None,
+        "best_j": float(best_dict.get("J", res.get("final_ema_val_j", res.get("final_val_j", 0.0))))
+        if best_dict or res.get("final_val_j") is not None
+        else None,
+        "best_f": float(best_dict.get("F", res.get("final_ema_val_f", res.get("final_val_f", 0.0))))
+        if best_dict or res.get("final_val_f") is not None
+        else None,
+        "davis17_jf": _ds_jf("DAVIS17", "davis2017"),
+        "sav_jf": _ds_jf("SA-V", "sav"),
+        "lvos_v2_jf": _ds_jf("LVOS_v2", "lvos_v2"),
+        "occ_f1": float(best_dict["occ_f1"]) if "occ_f1" in best_dict and best_dict["occ_f1"] is not None else None,
+        "occ_acc": float(best_dict["occ_acc"]) if "occ_acc" in best_dict and best_dict["occ_acc"] is not None else None,
+        "best_ema_decay": res.get("best_ema_decay"),
+        "extra_val_manifest": res.get("extra_val_manifest", ds.get("extra_val_manifest")),
+        "extra_val_sha256": res.get("extra_val_sha256", ds.get("extra_val_sha256")),
+        "extra_val_raw_jf": float(res["extra_val_raw_jf"])
+        if res.get("extra_val_raw_jf") is not None
+        else (
+            float((res.get("extra_val_raw") or {})["J_and_F"])
+            if isinstance(res.get("extra_val_raw"), dict) and (res["extra_val_raw"].get("J_and_F") is not None)
+            else None
+        ),
+        "extra_val_ema_jf": float(res["extra_val_ema_jf"])
+        if res.get("extra_val_ema_jf") is not None
+        else (
+            float((res.get("extra_val_ema") or {})["J_and_F"])
+            if isinstance(res.get("extra_val_ema"), dict) and (res["extra_val_ema"].get("J_and_F") is not None)
+            else None
+        ),
+    }
+
+
+def resolve_pinned_manifests(
+    train_manifest: Path,
+    val_manifest: Path,
+    *,
+    verify_val_sha: bool = True,
+) -> dict[str, Any]:
+    """Resolve symlinks to concrete versioned manifests and compute/verify SHA-256 digests."""
+    resolved_train = train_manifest.resolve()
+    resolved_val = val_manifest.resolve()
+    if not resolved_train.is_file():
+        raise FileNotFoundError(f"Train manifest not found: {resolved_train}")
+    if not resolved_val.is_file():
+        raise FileNotFoundError(f"Val manifest not found: {resolved_val}")
+
+    val_sha = verify_manifest_sha256(resolved_val) if verify_val_sha else compute_file_sha256(resolved_val)
+    train_sha = compute_file_sha256(resolved_train)
+    train_meta = json.loads(resolved_train.read_text())
+    val_meta = json.loads(resolved_val.read_text())
+
+    return {
+        "train_manifest": str(resolved_train),
+        "train_manifest_sha256": train_sha,
+        "dataset_version": str(train_meta.get("version", resolved_train.stem)),
+        "train_clips": int(train_meta.get("num_clips", 0)),
+        "val_manifest": str(resolved_val),
+        "val_manifest_sha256": val_sha,
+        "val_clips": int(val_meta.get("num_clips", 0)),
+    }
+
+
+def is_valid_completed_run(
+    run_dir: Path,
+    *,
+    expected_train_sha: str | None = None,
+    expected_val_sha: str | None = None,
+    require_eval: bool = True,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Check whether `run_dir/summary.json` is complete and matches pinned manifest SHAs."""
+    sp = run_dir / "summary.json"
+    if not sp.is_file():
+        return False, None
+    try:
+        summary = json.loads(sp.read_text())
+    except Exception:
+        return False, None
+    res = summary.get("results", {})
+    if int(res.get("completed_steps", 0)) <= 0:
+        return False, None
+    if require_eval and res.get("final_val_jf") is None and res.get("final_ema_val_jf") is None:
+        return False, None
+    ds = summary.get("dataset", {})
+    if expected_train_sha and ds.get("train_manifest_sha256") and ds["train_manifest_sha256"] != expected_train_sha:
+        return False, None
+    if expected_val_sha and ds.get("val_manifest_sha256") and ds["val_manifest_sha256"] != expected_val_sha:
+        return False, None
+    return True, summary
+
+
+def build_torchrun_command(
+    spec: VOSRunSpec,
+    *,
+    output_dir: Path,
+    train_manifest: str,
+    val_manifest: str,
+    nproc: int = 8,
+    master_port: int = 29540,
+    torchrun_bin: Path = DEFAULT_TORCHRUN,
+    calibrate_budget_s: float = 0.0,
+) -> list[str]:
+    """Build exact `torchrun --standalone --nproc_per_node=N -m second_opt.vos.train_vos` CLI."""
+    steps = int(spec.steps) if spec.steps is not None else 1000
+    warmup_steps = compute_warmup_steps(steps, spec.warmup_frac)
+
+    cmd = [
+        str(torchrun_bin),
+        "--standalone",
+        f"--nproc_per_node={int(nproc)}",
+        f"--master_port={int(master_port)}",
+        "-m",
+        "second_opt.vos.train_vos",
+        "--run-name",
+        spec.run_name,
+        "--output-dir",
+        str(output_dir),
+        "--train-manifest",
+        str(train_manifest),
+        "--val-manifest",
+        str(val_manifest),
+        "--verify-val-sha256",
+        "--model-preset",
+        spec.model_preset,
+        "--optimizer",
+        spec.optimizer,
+        "--lr",
+        f"{spec.lr:.8g}",
+        "--weight-decay",
+        f"{spec.weight_decay:.6g}",
+        "--lr-schedule",
+        spec.lr_schedule,
+        "--micro-batch-size",
+        str(int(spec.micro_batch_size)),
+        "--grad-accum",
+        str(int(spec.grad_accum)),
+        "--steps",
+        str(steps),
+        "--warmup-steps",
+        str(warmup_steps),
+        "--ema-decays",
+        spec.ema_decays,
+        "--ema-warmup",
+        "--ema-warmup-mode",
+        spec.ema_warmup_mode,
+        "--ema-update-every",
+        str(int(spec.ema_update_every)),
+        "--dtype",
+        "bf16",
+        "--seed",
+        str(int(spec.seed)),
+        "--compile" if spec.compile_model else "--no-compile",
+    ]
+    if spec.compile_model:
+        cmd.extend(["--compile-mode", spec.compile_mode])
+    if spec.channels_last_2d:
+        cmd.append("--channels-last-2d")
+    if spec.compile_conv_heads:
+        cmd.append("--compile-conv-heads")
+    if spec.film_mode is not None:
+        cmd.extend(["--film-mode", str(spec.film_mode)])
+    if spec.hyena_backend is not None:
+        cmd.extend(["--hyena-backend", str(spec.hyena_backend)])
+    if spec.dataset_weights:
+        cmd.extend(["--dataset-weights", str(spec.dataset_weights)])
+    if spec.extra_val_manifest:
+        cmd.extend(["--extra-val-manifest", str(spec.extra_val_manifest)])
+    if spec.aux_lr is not None:
+        cmd.extend(["--aux-lr", f"{spec.aux_lr:.8g}"])
+    if spec.beta2 is not None:
+        cmd.extend(["--beta2", f"{spec.beta2:.6g}"])
+    if spec.min_lr_ratio is not None:
+        cmd.extend(["--min-lr-ratio", f"{spec.min_lr_ratio:.6g}"])
+    if spec.lr_schedule == "wsd":
+        cmd.extend(["--wsd-decay-frac", f"{spec.wsd_decay_frac:.4g}", "--wsd-decay-type", spec.wsd_decay_type])
+    if str(spec.ema_mode).lower() != "fixed":
+        cmd.extend(["--ema-mode", str(spec.ema_mode), "--ema-power-sigmas", str(spec.ema_power_sigmas)])
+    if spec.zclip:
+        cmd.append("--zclip")
+        if spec.zclip_zmax is not None:
+            cmd.extend(["--zclip-zmax", f"{spec.zclip_zmax:.6g}"])
+        if spec.zclip_alpha is not None:
+            cmd.extend(["--zclip-alpha", f"{spec.zclip_alpha:.6g}"])
+        if spec.zclip_max_norm is not None:
+            cmd.extend(["--zclip-max-norm", f"{spec.zclip_max_norm:.6g}"])
+    if spec.grad_clip is not None:
+        cmd.extend(["--grad-clip", f"{spec.grad_clip:.6g}"])
+    if spec.drop_path > 0.0:
+        cmd.extend(["--drop-path", f"{spec.drop_path:.6g}"])
+    if str(spec.loss_version).lower() != "v1":
+        cmd.extend(["--loss-version", str(spec.loss_version)])
+    if spec.loss_kwargs:
+        cmd.extend(["--loss-kwargs", json.dumps(spec.loss_kwargs, sort_keys=True)])
+    if spec.aux_loss_weight is not None:
+        cmd.extend(["--aux-loss-weight", f"{spec.aux_loss_weight:.6g}"])
+    if spec.aux_loss_min_weight is not None:
+        cmd.extend(["--aux-loss-min-weight", f"{spec.aux_loss_min_weight:.6g}"])
+    if spec.occ_gate_thresh > 0.0:
+        cmd.extend(["--occ-gate-thresh", f"{spec.occ_gate_thresh:.6g}"])
+    if spec.prog_res_frac > 0.0:
+        cmd.extend(["--prog-res-frac", f"{spec.prog_res_frac:.6g}", "--prog-res-size", str(int(spec.prog_res_size))])
+    if spec.occ_aug_prob > 0.0:
+        cmd.extend(["--occ-aug-prob", f"{spec.occ_aug_prob:.6g}"])
+    if spec.copy_paste_prob > 0.0:
+        cmd.extend(["--copy-paste-prob", f"{spec.copy_paste_prob:.6g}"])
+    if spec.tiny_zoom_prob > 0.0:
+        cmd.extend(["--tiny-zoom-prob", f"{spec.tiny_zoom_prob:.6g}"])
+    if spec.anchor_swap_prob > 0.0:
+        cmd.extend(["--anchor-swap-prob", f"{spec.anchor_swap_prob:.6g}"])
+    if spec.temporal_stride_prob > 0.0:
+        cmd.extend(["--temporal-stride-prob", f"{spec.temporal_stride_prob:.6g}"])
+    if spec.prompt_jitter_prob > 0.0:
+        cmd.extend(
+            [
+                "--prompt-jitter-prob",
+                f"{spec.prompt_jitter_prob:.6g}",
+                "--prompt-jitter-radius",
+                str(int(spec.prompt_jitter_radius)),
+            ]
+        )
+    if spec.fp8_linear:
+        cmd.extend(["--fp8-linear", "--fp8-recipe", str(spec.fp8_recipe)])
+        if spec.fp8_min_m is not None:
+            cmd.extend(["--fp8-min-m", str(int(spec.fp8_min_m))])
+        if spec.fp8_min_features is not None and int(spec.fp8_min_features) > 0:
+            cmd.extend(["--fp8-min-features", str(int(spec.fp8_min_features))])
+        if spec.fp8_grad_dtype is not None:
+            cmd.extend(["--fp8-grad-dtype", str(spec.fp8_grad_dtype)])
+        if spec.fp8_bf16_cooldown_frac is not None:
+            cmd.extend(["--fp8-bf16-cooldown-frac", f"{spec.fp8_bf16_cooldown_frac:.6g}"])
+    if spec.aug_cooldown_frac > 0.0:
+        cmd.extend(["--aug-cooldown-frac", f"{spec.aug_cooldown_frac:.6g}"])
+    if spec.occ_cooldown_floor is not None:
+        cmd.extend(["--occ-cooldown-floor", f"{spec.occ_cooldown_floor:.6g}"])
+    if spec.empty_logit_cooldown_floor is not None:
+        cmd.extend(["--empty-logit-cooldown-floor", f"{spec.empty_logit_cooldown_floor:.6g}"])
+    if spec.ohem_anneal_start is not None:
+        cmd.extend(["--ohem-anneal-start", f"{spec.ohem_anneal_start:.6g}"])
+    if spec.ohem_anneal_end is not None:
+        cmd.extend(["--ohem-anneal-end", f"{spec.ohem_anneal_end:.6g}"])
+    if spec.lovasz_weight is not None:
+        cmd.extend(["--lovasz-weight", f"{spec.lovasz_weight:.6g}"])
+    if spec.occ_aug_v2:
+        cmd.append("--occ-aug-v2")
+    if spec.occ_max_frames is not None:
+        cmd.extend(["--occ-max-frames", str(int(spec.occ_max_frames))])
+    if spec.hard_distractor_prob > 0.0:
+        cmd.extend(["--hard-distractor-prob", f"{spec.hard_distractor_prob:.6g}"])
+    if spec.boundary_tversky_weight is not None:
+        cmd.extend(["--boundary-tversky-weight", f"{spec.boundary_tversky_weight:.6g}"])
+    if spec.corr_aux_weight is not None:
+        cmd.extend(["--corr-aux-weight", f"{spec.corr_aux_weight:.6g}"])
+    if spec.corr_aux_weight_end is not None:
+        cmd.extend(["--corr-aux-weight-end", f"{spec.corr_aux_weight_end:.6g}"])
+    if spec.frame_photo_drift_prob > 0.0:
+        cmd.extend(["--frame-photo-drift-prob", f"{spec.frame_photo_drift_prob:.6g}"])
+    if spec.frame_blur_prob > 0.0:
+        cmd.extend(["--frame-blur-prob", f"{spec.frame_blur_prob:.6g}"])
+    if spec.occ_gate_sweep:
+        cmd.extend(["--occ-gate-sweep", str(spec.occ_gate_sweep)])
+    if spec.occ_joint_gamma_sweep:
+        cmd.extend(["--occ-joint-gamma-sweep", str(spec.occ_joint_gamma_sweep)])
+    if spec.occ_focal_gamma is not None:
+        cmd.extend(["--occ-focal-gamma", f"{spec.occ_focal_gamma:.6g}"])
+    if spec.occ_pos_weight is not None:
+        cmd.extend(["--occ-pos-weight", f"{spec.occ_pos_weight:.6g}"])
+    if spec.joint_empty_weight is not None:
+        cmd.extend(["--joint-empty-weight", f"{spec.joint_empty_weight:.6g}"])
+    if spec.empty_max_logit_weight is not None:
+        cmd.extend(["--empty-max-logit-weight", f"{spec.empty_max_logit_weight:.6g}"])
+    if spec.occ_detach_trunk:
+        cmd.append("--occ-detach-trunk")
+    if spec.prompt_part_drop_prob > 0.0:
+        cmd.extend(["--prompt-part-drop-prob", f"{spec.prompt_part_drop_prob:.6g}"])
+    if spec.tiny_zoom_in_prob > 0.0:
+        cmd.extend(["--tiny-zoom-in-prob", f"{spec.tiny_zoom_in_prob:.6g}"])
+    if spec.aniso_ar_prob > 0.0:
+        cmd.extend(["--aniso-ar-prob", f"{spec.aniso_ar_prob:.6g}"])
+    if spec.anchor_swap_monotonic is True:
+        cmd.append("--anchor-swap-monotonic")
+    elif spec.anchor_swap_monotonic is False:
+        cmd.append("--no-anchor-swap-monotonic")
+    if spec.temporal_stride_v2:
+        cmd.append("--temporal-stride-v2")
+    if spec.pointrend_weight is not None:
+        cmd.extend(["--pointrend-weight", f"{spec.pointrend_weight:.6g}"])
+    if spec.eval_viterbi:
+        cmd.append("--eval-viterbi")
+    if spec.eval_hmm_bayes is True:
+        cmd.append("--eval-hmm-bayes")
+    elif spec.eval_hmm_bayes is False:
+        cmd.append("--no-eval-hmm-bayes")
+    if spec.hmm_bayes_stay is not None:
+        cmd.extend(["--hmm-bayes-stay", f"{spec.hmm_bayes_stay:.6g}"])
+    if spec.hmm_bayes_gamma_sweep:
+        cmd.extend(["--hmm-bayes-gamma-sweep", str(spec.hmm_bayes_gamma_sweep)])
+    if spec.eval_sam2long:
+        cmd.append("--eval-sam2long")
+    if spec.ema_prox_gamma > 0.0:
+        cmd.extend(["--ema-prox-gamma", f"{spec.ema_prox_gamma:.6g}"])
+    if spec.bucket_cap_mb is not None:
+        cmd.extend(["--bucket-cap-mb", str(int(spec.bucket_cap_mb))])
+    if spec.val_batch_size is not None:
+        cmd.extend(["--val-batch-size", str(int(spec.val_batch_size))])
+    if spec.optimizer_kwargs:
+        cmd.extend(["--optimizer-kwargs", json.dumps(spec.optimizer_kwargs, sort_keys=True)])
+    if spec.model_kwargs:
+        cmd.extend(["--model-kwargs", json.dumps(spec.model_kwargs, sort_keys=True)])
+    if spec.eval_every > 0:
+        cmd.extend(["--eval-every", str(int(spec.eval_every))])
+    if spec.skip_final_eval:
+        cmd.append("--skip-final-eval")
+    if calibrate_budget_s > 0.0:
+        cmd.extend(["--calibrate-steps-for-budget", f"{calibrate_budget_s:.2f}"])
+    if spec.extra_args:
+        cmd.extend(spec.extra_args)
+    return cmd
+
+
+def _calib_cache_key(spec: VOSRunSpec, nproc: int, *, stage1_size: int | None = None) -> str:
+    payload: dict[str, Any] = {
+        "preset": spec.model_preset,
+        "opt": spec.optimizer,
+        "bs": spec.micro_batch_size,
+        "ga": spec.grad_accum,
+        "compile": spec.compile_model,
+        "compile_mode": spec.compile_mode if spec.compile_model else None,
+        "film_mode": spec.film_mode,
+        "opt_kw": spec.optimizer_kwargs,
+        "mod_kw": spec.model_kwargs,
+        "nproc": nproc,
+        "extra": spec.extra_args,
+    }
+    # Only include Gen 3/4 perf-impacting keys when non-default so existing calibration_cache.json hashes stay 100% compatible!
+    # Stage-2 (512^2) probes omit prog_res_frac so `prog_res=0.0` and `prog_res>0` share the exact same 512^2 entry;
+    # Stage-1 probes key explicitly on `prog_res_stage1_size`.
+    gen3_extras = {
+        "channels_last_2d": spec.channels_last_2d or None,
+        "compile_conv_heads": spec.compile_conv_heads or None,
+        "hyena_backend": spec.hyena_backend,
+        "ema_mode": spec.ema_mode if str(spec.ema_mode).lower() != "fixed" else None,
+        "ema_power_sigmas": spec.ema_power_sigmas if str(spec.ema_mode).lower() != "fixed" else None,
+        "loss_version": spec.loss_version if str(spec.loss_version).lower() != "v1" else None,
+        "loss_kwargs": spec.loss_kwargs or None,
+        "aux_loss_weight": spec.aux_loss_weight,
+        "drop_path": spec.drop_path if spec.drop_path > 0.0 else None,
+        "prog_res_stage1_size": int(stage1_size) if stage1_size is not None else None,
+        "occ_aug_prob": spec.occ_aug_prob if spec.occ_aug_prob > 0.0 else None,
+        "copy_paste_prob": spec.copy_paste_prob if spec.copy_paste_prob > 0.0 else None,
+        "tiny_zoom_prob": spec.tiny_zoom_prob if spec.tiny_zoom_prob > 0.0 else None,
+        "anchor_swap_prob": spec.anchor_swap_prob if spec.anchor_swap_prob > 0.0 else None,
+        "temporal_stride_prob": spec.temporal_stride_prob if spec.temporal_stride_prob > 0.0 else None,
+        # Exclude <0.2 ms data/loss/eval flags (occ_aug_v2, occ_max_frames, hard_distractor_prob,
+        # boundary_tversky_weight, frame_photo_drift_prob, frame_blur_prob, occ_gate_sweep) from
+        # calibration cache key; keep corr_aux_weight > 0 (and mod_kw above) since they affect step time!
+        "corr_aux_active": True
+        if (spec.corr_aux_weight is not None and spec.corr_aux_weight > 0.0)
+        else None,
+        "fp8_linear": True if spec.fp8_linear else None,
+        "fp8_recipe": str(spec.fp8_recipe) if spec.fp8_linear else None,
+        "fp8_min_m": int(spec.fp8_min_m) if (spec.fp8_linear and spec.fp8_min_m is not None) else None,
+        "fp8_min_features": (
+            int(spec.fp8_min_features)
+            if (spec.fp8_linear and spec.fp8_min_features is not None and int(spec.fp8_min_features) > 0)
+            else None
+        ),
+        "fp8_grad_dtype": str(spec.fp8_grad_dtype) if (spec.fp8_linear and spec.fp8_grad_dtype is not None) else None,
+        "bucket_cap_mb": spec.bucket_cap_mb,
+    }
+    for gk, gv in gen3_extras.items():
+        if gv is not None:
+            payload[gk] = gv
+    raw = json.dumps(payload, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _run_subprocess_guarded(cmd: list[str], *, log_path: Path, env: dict[str, str]) -> int:
+    """Run a torchrun command inside its own process group with guaranteed `os.killpg` cleanup."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        with open(log_path, "w", encoding="utf-8") as log_fh:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                log_fh.write(line)
+                log_fh.flush()
+                sys.stdout.write(line)
+                sys.stdout.flush()
+        return proc.wait()
+    except BaseException:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        raise
+
+
+def _make_ddp_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["NCCL_NVLS_ENABLE"] = "0"
+    env.setdefault("OMP_NUM_THREADS", "4")
+    env.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    return env
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
+# Phase Execution Engine
+# ---------------------------------------------------------------------------
+
+
+class VOSStudyRunner:
+    def __init__(
+        self,
+        *,
+        output_dir: Path,
+        pinned: dict[str, Any],
+        nproc: int,
+        master_port: int,
+        resume: bool,
+        dry_run: bool,
+        filter_pat: str | None,
+        safety_margin: float,
+        torchrun_bin: Path,
+    ) -> None:
+        self.output_dir = output_dir
+        self.pinned = pinned
+        self.nproc = int(nproc)
+        self.master_port = int(master_port)
+        self.resume = bool(resume)
+        self.dry_run = bool(dry_run)
+        self.filter_re = re.compile(filter_pat) if filter_pat else None
+        self.safety_margin = float(safety_margin)
+        self.torchrun_bin = torchrun_bin
+
+        self.calib_path = self.output_dir / "calibration_cache.json"
+        self.calib_cache: dict[str, Any] = (
+            json.loads(self.calib_path.read_text()) if self.calib_path.is_file() else {}
+        )
+        self._port_offset = 0
+
+    def _next_port(self) -> int:
+        p = self.master_port + (self._port_offset % 40)
+        self._port_offset += 1
+        return p
+
+    def _matches_filter(self, run_name: str) -> bool:
+        if self.filter_re is None:
+            return True
+        return bool(self.filter_re.search(run_name))
+
+    def _probe_or_load_stage_timing(
+        self,
+        spec: VOSRunSpec,
+        *,
+        stage1_size: int | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Return `(source, entry)` with `steady_step_ms` & warmup overhead for Stage-2 (`512^2`) or Stage-1 (`prog_res_size`)."""
+        has_compile = bool(spec.compile_model or spec.compile_conv_heads)
+        key = _calib_cache_key(spec, self.nproc, stage1_size=stage1_size)
+        cached = self.calib_cache.get(key)
+        if cached is not None:
+            raw_warmup_s = float(cached.get("raw_warmup_s", cached.get("warmup_overhead_s", 0.0)))
+            effective_warmup_s = cap_warmup_overhead_s(
+                raw_warmup_s,
+                compile_model=has_compile,
+                budget_seconds=spec.budget_seconds,
+            )
+            return "cache", {
+                "key": key,
+                **cached,
+                "steady_step_ms": float(cached["steady_step_ms"]),
+                "raw_warmup_s": raw_warmup_s,
+                "effective_warmup_s": effective_warmup_s,
+                "warmup_overhead_s": effective_warmup_s,
+            }
+
+        is_s1 = stage1_size is not None
+        probe_steps = CALIB_STAGE1_PROBE_STEPS if is_s1 else CALIB_PROBE_STEPS
+        probe_extra = list(spec.extra_args)
+        if is_s1 and "--warmup-timing-steps" not in probe_extra:
+            probe_extra.extend(["--warmup-timing-steps", str(CALIB_STAGE1_WARMUP_TIMING_STEPS)])
+        tag_s1 = f"_s1r{int(stage1_size)}" if is_s1 else ""
+        probe_spec = VOSRunSpec(
+            **{
+                **asdict(spec),
+                "run_name": f"_calib_{spec.model_preset}_{spec.optimizer}_bs{spec.micro_batch_size}{tag_s1}_{key[:6]}",
+                "phase": "calib",
+                "extra_val_manifest": None,
+                "occ_gate_sweep": None,
+                "occ_joint_gamma_sweep": None,
+                "eval_viterbi": False,
+                "eval_hmm_bayes": False,
+                "hmm_bayes_stay": None,
+                "hmm_bayes_gamma_sweep": None,
+                "eval_sam2long": False,
+                "ema_prox_gamma": 0.0,
+                "steps": probe_steps,
+                "warmup_frac": 0.2,
+                "eval_every": 0,
+                "skip_final_eval": True,
+                "prog_res_frac": 1.0 if is_s1 else 0.0,
+                "prog_res_size": int(stage1_size) if is_s1 else int(spec.prog_res_size),
+                "aug_cooldown_frac": 0.0,
+                "fp8_bf16_cooldown_frac": 0.0 if spec.fp8_linear else None,
+                "extra_args": probe_extra,
+            }
+        )
+        cmd = build_torchrun_command(
+            probe_spec,
+            output_dir=self.output_dir,
+            train_manifest=self.pinned["train_manifest"],
+            val_manifest=self.pinned["val_manifest"],
+            nproc=self.nproc,
+            master_port=self._next_port(),
+            torchrun_bin=self.torchrun_bin,
+            calibrate_budget_s=spec.budget_seconds,
+        )
+        if self.dry_run:
+            est_ms = 130.0 * ((float(stage1_size) / 512.0) ** 1.5) if is_s1 else 130.0
+            lbl = "dry-run calib stage1" if is_s1 else "dry-run calib"
+            print(f"[{lbl}] {probe_spec.run_name}: {shlex.join(cmd)}", flush=True)
+            return "dry_run_estimate", {
+                "key": key,
+                "steady_step_ms": est_ms,
+                "raw_warmup_s": 6.0,
+                "effective_warmup_s": 6.0,
+                "warmup_overhead_s": 6.0,
+            }
+
+        rc = _run_subprocess_guarded(
+            cmd,
+            log_path=self.output_dir / probe_spec.run_name / "stdout.log",
+            env=_make_ddp_env(),
+        )
+        if rc != 0:
+            raise RuntimeError(f"Calibration probe failed (rc={rc}): {probe_spec.run_name}")
+        summary = json.loads((self.output_dir / probe_spec.run_name / "summary.json").read_text())
+        cal = summary["results"].get("iso_time_calibration") or {}
+        steady_ms = float(cal.get("steady_step_ms") or summary["timing_summary"]["step_total_ms"]["mean"])
+        raw_warmup_s = float(cal.get("warmup_overhead_s", 0.0))
+        effective_warmup_s = cap_warmup_overhead_s(
+            raw_warmup_s,
+            compile_model=has_compile,
+            budget_seconds=spec.budget_seconds,
+        )
+        entry = {
+            "steady_step_ms": steady_ms,
+            "raw_warmup_s": raw_warmup_s,
+            "effective_warmup_s": effective_warmup_s,
+            "warmup_overhead_s": effective_warmup_s,
+            "compile": bool(spec.compile_model),
+            "stage1_size": int(stage1_size) if is_s1 else None,
+            "peak_vram_gb": float(summary["results"].get("peak_vram_allocated_gb", 0.0)),
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        self.calib_cache[key] = entry
+        _atomic_write_json(self.calib_path, self.calib_cache)
+        return "probed", {"key": key, **entry}
+
+    def ensure_calibrated_steps(self, spec: VOSRunSpec) -> tuple[int, dict[str, Any]]:
+        """Probe steady step_ms & warmup overhead (or reuse calibration_cache.json) to lock steps.
+
+        When `spec.prog_res_frac > 0`, probes BOTH Stage-2 (`512^2`, `ms_s2`) and Stage-1
+        (`--prog-res-frac 1.0 --prog-res-size <size>`, `12` steps -> `ms_s1`), blending
+        `blended_ms = frac * ms_s1 + (1 - frac) * ms_s2` and deducting switch + cold-JIT
+        warmup overhead so full `600.0 s` runs finish comfortably `<= 600.0 s`!
+        """
+        if spec.steps is not None:
+            return int(spec.steps), {"source": "explicit_steps", "steps": int(spec.steps)}
+
+        has_compile = bool(spec.compile_model or spec.compile_conv_heads)
+        src_s2, info_s2 = self._probe_or_load_stage_timing(spec, stage1_size=None)
+        ms_s2 = float(info_s2["steady_step_ms"])
+        raw_warmup_s = float(info_s2["raw_warmup_s"])
+        effective_warmup_s = float(info_s2["effective_warmup_s"])
+
+        prog_frac = float(spec.prog_res_frac)
+        if prog_frac > 0.0 and int(spec.prog_res_size) > 0:
+            frac = max(0.0, min(1.0, prog_frac))
+            src_s1, info_s1 = self._probe_or_load_stage_timing(spec, stage1_size=int(spec.prog_res_size))
+            ms_s1 = float(info_s1["steady_step_ms"])
+            raw_warmup_s = max(raw_warmup_s, float(info_s1["raw_warmup_s"]))
+            effective_warmup_s = cap_warmup_overhead_s(
+                raw_warmup_s,
+                compile_model=has_compile,
+                budget_seconds=spec.budget_seconds,
+            )
+            blended_ms = frac * ms_s1 + (1.0 - frac) * ms_s2
+            cold_extra_s = (
+                COLD_JIT_PROG_RES_EXTRA_OVERHEAD_S
+                if (float(spec.budget_seconds) >= 300.0 and raw_warmup_s > MAX_EAGER_WARMUP_OVERHEAD_S)
+                else 0.0
+            )
+            switch_overhead_s = PROG_RES_SWITCH_OVERHEAD_S + cold_extra_s
+            total_warmup_s = effective_warmup_s + switch_overhead_s
+            steps = compute_calibrated_steps(
+                spec.budget_seconds,
+                blended_ms,
+                total_warmup_s,
+                safety_margin=self.safety_margin,
+            )
+            source = (
+                "dry_run_estimate"
+                if ("dry_run_estimate" in (src_s1, src_s2))
+                else ("cache" if (src_s1 == "cache" and src_s2 == "cache") else "probed")
+            )
+            if not self.dry_run:
+                print(
+                    f"[calib {source} prog_res] {spec.run_name}: "
+                    f"s1({int(spec.prog_res_size)})={ms_s1:.1f}ms s2(512)={ms_s2:.1f}ms "
+                    f"frac={frac:.2f} -> blended={blended_ms:.1f}ms "
+                    f"warmup={effective_warmup_s:.2f}s+switch={switch_overhead_s:.2f}s "
+                    f"-> steps={steps} (budget={spec.budget_seconds:.1f}s)",
+                    flush=True,
+                )
+            return steps, {
+                "source": source,
+                **info_s2,
+                "stage1_key": info_s1["key"],
+                "stage1_step_ms": ms_s1,
+                "stage2_step_ms": ms_s2,
+                "prog_res_frac": frac,
+                "prog_res_size": int(spec.prog_res_size),
+                "switch_overhead_s": switch_overhead_s,
+                "blended_step_ms": blended_ms,
+                "steady_step_ms": blended_ms,
+                "raw_warmup_s": raw_warmup_s,
+                "effective_warmup_s": effective_warmup_s,
+                "warmup_overhead_s": total_warmup_s,
+                "calibrated_steps": steps,
+            }
+
+        steps = compute_calibrated_steps(
+            spec.budget_seconds,
+            ms_s2,
+            effective_warmup_s,
+            safety_margin=self.safety_margin,
+        )
+        if not self.dry_run:
+            lbl = "calib cache" if src_s2 == "cache" else "calib probe"
+            print(
+                f"[{lbl}] {spec.run_name}: steady={ms_s2:.1f}ms "
+                f"raw_warmup_s={raw_warmup_s:.2f}s effective_warmup_s={effective_warmup_s:.2f}s "
+                f"-> steps={steps} (budget={spec.budget_seconds:.1f}s)",
+                flush=True,
+            )
+        return steps, {
+            "source": src_s2,
+            **info_s2,
+            "calibrated_steps": steps,
+        }
+
+    def execute_run(
+        self,
+        spec: VOSRunSpec,
+        *,
+        calibrate_budget_s: float = 0.0,
+        allow_failure: bool = False,
+    ) -> dict[str, Any] | None:
+        if not self._matches_filter(spec.run_name):
+            return None
+
+        run_dir = self.output_dir / spec.run_name
+        if self.resume and not self.dry_run:
+            ok, existing = is_valid_completed_run(
+                run_dir,
+                expected_train_sha=self.pinned["train_manifest_sha256"],
+                expected_val_sha=self.pinned["val_manifest_sha256"],
+                require_eval=not spec.skip_final_eval,
+            )
+            if ok and existing is not None:
+                m = extract_run_metrics(existing)
+                m["phase"] = spec.phase
+                m["aux_lr_custom"] = bool(spec.aux_lr_custom)
+                print(
+                    f"[resume] skipping completed {spec.run_name}: "
+                    f"EMA J&F={m['ema_jf']} wall={m['train_wall_clock_s']:.1f}s",
+                    flush=True,
+                )
+                return m
+
+        steps, cal_info = self.ensure_calibrated_steps(spec)
+        eff_spec = VOSRunSpec(**{**asdict(spec), "steps": steps})
+        cmd = build_torchrun_command(
+            eff_spec,
+            output_dir=self.output_dir,
+            train_manifest=self.pinned["train_manifest"],
+            val_manifest=self.pinned["val_manifest"],
+            nproc=self.nproc,
+            master_port=self._next_port(),
+            torchrun_bin=self.torchrun_bin,
+            calibrate_budget_s=calibrate_budget_s,
+        )
+        if self.dry_run:
+            print(
+                f"[dry-run {spec.phase}] {spec.run_name} ({spec.model_preset} / {spec.optimizer}, "
+                f"mbs={spec.micro_batch_size}, ga={spec.grad_accum}, compile={spec.compile_model}, "
+                f"film={spec.film_mode or 'auto'}, steps={steps}, budget={spec.budget_seconds:.1f}s): "
+                f"{shlex.join(cmd)}",
+                flush=True,
+            )
+            return {
+                "status": "dry_run",
+                "run_name": spec.run_name,
+                "phase": spec.phase,
+                "model_preset": spec.model_preset,
+                "optimizer": spec.optimizer,
+                "micro_batch_size": spec.micro_batch_size,
+                "grad_accum": spec.grad_accum,
+                "compile": spec.compile_model,
+                "film_mode": spec.film_mode or "auto",
+                "steps": steps,
+                "budget_seconds": spec.budget_seconds,
+                "dry_run": True,
+                "cmd": cmd,
+                "calibration": cal_info,
+            }
+
+        log_path = run_dir / "stdout.log"
+        rc = _run_subprocess_guarded(
+            cmd,
+            log_path=log_path,
+            env=_make_ddp_env(),
+        )
+        if rc != 0:
+            if allow_failure:
+                log_tail = ""
+                if log_path.is_file():
+                    log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+                is_oom = ("OutOfMemoryError" in log_tail) or ("CUDA out of memory" in log_tail)
+                status = "oom" if is_oom else "failed"
+                print(
+                    f"[{spec.phase}] {status.upper()} on {spec.run_name} "
+                    f"(mbs={spec.micro_batch_size}, ga={spec.grad_accum}, rc={rc}) — skipping",
+                    flush=True,
+                )
+                return {
+                    "status": status,
+                    "returncode": rc,
+                    "run_name": spec.run_name,
+                    "phase": spec.phase,
+                    "model_preset": spec.model_preset,
+                    "optimizer": spec.optimizer,
+                    "micro_batch_size": spec.micro_batch_size,
+                    "grad_accum": spec.grad_accum,
+                    "compile": spec.compile_model,
+                    "film_mode": spec.film_mode or "auto",
+                    "harmonic_clips_per_s": 0.0,
+                    "projected_budget_clips": 0,
+                    "step_total_ms": 0.0,
+                    "peak_vram_gb": 0.0,
+                }
+            raise RuntimeError(f"Run failed (rc={rc}): {spec.run_name}")
+        summary = json.loads((run_dir / "summary.json").read_text())
+        m = extract_run_metrics(summary)
+        m["phase"] = spec.phase
+        m["aux_lr_custom"] = bool(spec.aux_lr_custom)
+        if not m["sum_ratio_ok"]:
+            print(
+                f"[WARN] Hook/timing sum_ratio={m['sum_ratio']:.4f} > 1.05 on {spec.run_name}!",
+                flush=True,
+            )
+        return m
+
+
+# ---------------------------------------------------------------------------
+# Phase Plan Builders (Cleanly Testable on CPU!)
+# ---------------------------------------------------------------------------
+
+
+def load_shape_profiles(output_dir: Path) -> dict[str, dict[str, Any]]:
+    p = output_dir / "shape_perf_profiles.json"
+    if not p.is_file():
+        return {}
+    return json.loads(p.read_text()).get("best_by_preset", {})
+
+
+def load_tuned_hparams(output_dir: Path) -> dict[str, Any]:
+    p = output_dir / "tuned_hparams.json"
+    return json.loads(p.read_text()) if p.is_file() else {}
+
+
+def load_gen2_full_summary(output_dir: Path) -> dict[str, Any]:
+    p = output_dir / "gen2_full_summary.json"
+    return json.loads(p.read_text()) if p.is_file() else {}
+
+
+def load_custom_summary(output_dir: Path, gen_name: str) -> dict[str, Any]:
+    p = output_dir / f"{gen_name}_summary.json"
+    return json.loads(p.read_text()) if p.is_file() else {}
+
+
+def merge_runs_by_name(
+    existing_runs: Sequence[dict[str, Any]],
+    new_runs: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Wave-safe merge of run records keyed by `run_name` (updates re-runs, preserves prior shapes)."""
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for r in existing_runs:
+        rn = str(r.get("run_name") or "")
+        if not rn:
+            continue
+        if rn not in merged:
+            order.append(rn)
+        merged[rn] = dict(r)
+    for r in new_runs:
+        rn = str(r.get("run_name") or "")
+        if not rn:
+            continue
+        if rn not in merged:
+            order.append(rn)
+        merged[rn] = dict(r)
+    return [merged[rn] for rn in order]
+
+
+def build_bench_shapes_specs(
+    presets: Sequence[str],
+    *,
+    bs_grid: Sequence[int] = (4, 8, 12, 16),
+    compile_grid: Sequence[bool] = (False, True),
+    film_modes: Sequence[str] = ("auto",),
+    matched_effective_mbs: int = 16,
+    budget_seconds: float = DEFAULT_FULL_BUDGET_S,
+    optimizer: str = "normuon",
+) -> list[VOSRunSpec]:
+    """Build B300 HBM3e utilization sweep across `mbs`, `grad_accum` matched batches, `compile`, and `film_mode`."""
+    specs: list[VOSRunSpec] = []
+    seen: set[tuple[str, int, int, bool, str]] = set()
+
+    def _add(preset: str, bs: int, ga: int, comp: bool, fm: str) -> None:
+        key = (preset, int(bs), int(ga), bool(comp), str(fm))
+        if key in seen:
+            return
+        seen.add(key)
+        ctag = "c1" if comp else "c0"
+        gatag = f"_ga{ga}" if ga > 1 else ""
+        fmtag = f"_f{fm}" if fm != "auto" else ""
+        specs.append(
+            VOSRunSpec(
+                run_name=f"bench_{preset}_bs{bs}{gatag}_{ctag}{fmtag}",
+                phase="bench_shapes",
+                model_preset=preset,
+                optimizer=optimizer,
+                lr=DEFAULT_BASE_LRS.get(optimizer, 1.5e-2),
+                aux_lr=1.0e-3 if optimizer != "adamw" else None,
+                micro_batch_size=int(bs),
+                grad_accum=int(ga),
+                compile_model=bool(comp),
+                film_mode=None if fm == "auto" else str(fm),
+                budget_seconds=float(budget_seconds),
+                steps=BENCH_PROBE_STEPS,
+                skip_final_eval=True,
+                optimizer_kwargs=dict(DEFAULT_OPT_KWARGS.get(optimizer, {})),
+            )
+        )
+
+    for preset in presets:
+        for fm in film_modes:
+            # 1. Peak raw throughput sweep at grad_accum=1 across mbs_grid x compile_grid
+            for bs in bs_grid:
+                for comp in compile_grid:
+                    _add(preset, int(bs), 1, bool(comp), str(fm))
+            # 2. Matched effective batch comparison (e.g., mbs=4,ga=4 and mbs=8,ga=2 vs mbs=16,ga=1)
+            if matched_effective_mbs > 0:
+                for bs in bs_grid:
+                    bs_i = int(bs)
+                    if bs_i > 0 and matched_effective_mbs > bs_i and matched_effective_mbs % bs_i == 0:
+                        ga = matched_effective_mbs // bs_i
+                        _add(preset, bs_i, ga, False, str(fm))
+    return specs
+
+
+def summarize_bench_shapes(
+    runs: Sequence[dict[str, Any]],
+    *,
+    pinned: dict[str, Any],
+    budget_seconds: float = DEFAULT_FULL_BUDGET_S,
+) -> dict[str, Any]:
+    """Select peak iso-time B300 config per preset (handling OOM gracefully)."""
+    best_by_preset: dict[str, dict[str, Any]] = {}
+    best_ga1_by_preset: dict[str, dict[str, Any]] = {}
+    oom_configs: list[dict[str, Any]] = []
+
+    def _score(r: dict[str, Any]) -> tuple[int, float]:
+        # Maximize projected clips within budget_seconds (accounts for compile warmup overhead!),
+        # breaking ties by steady-state harmonic clips/s.
+        return (int(r.get("projected_budget_clips", 0)), float(r.get("harmonic_clips_per_s", 0.0)))
+
+    def _entry(r: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "run_name": r.get("run_name"),
+            "micro_batch_size": int(r.get("micro_batch_size", 4)),
+            "grad_accum": int(r.get("grad_accum", 1)),
+            "compile": bool(r.get("compile", False)),
+            "film_mode": str(r.get("film_mode", "auto")),
+            "projected_budget_clips": int(r.get("projected_budget_clips", 0)),
+            "harmonic_clips_per_s": float(r.get("harmonic_clips_per_s", 0.0)),
+            "step_total_ms": float(r.get("step_total_ms", 0.0)),
+            "warmup_overhead_s": float(r.get("warmup_overhead_s", 0.0)),
+            "peak_vram_gb": float(r.get("peak_vram_gb", 0.0)),
+        }
+
+    for r in runs:
+        if r.get("status", "ok") != "ok":
+            oom_configs.append(
+                {
+                    "run_name": r.get("run_name"),
+                    "model_preset": r.get("model_preset"),
+                    "micro_batch_size": r.get("micro_batch_size"),
+                    "grad_accum": r.get("grad_accum"),
+                    "compile": r.get("compile"),
+                    "film_mode": r.get("film_mode", "auto"),
+                    "status": r.get("status"),
+                }
+            )
+            continue
+        pr = str(r["model_preset"])
+        cur = best_by_preset.get(pr)
+        if cur is None or _score(r) > (int(cur["projected_budget_clips"]), float(cur["harmonic_clips_per_s"])):
+            best_by_preset[pr] = _entry(r)
+        if int(r.get("grad_accum", 1)) == 1:
+            cur1 = best_ga1_by_preset.get(pr)
+            if cur1 is None or _score(r) > (int(cur1["projected_budget_clips"]), float(cur1["harmonic_clips_per_s"])):
+                best_ga1_by_preset[pr] = _entry(r)
+
+    return {
+        "pinned": pinned,
+        "budget_seconds": float(budget_seconds),
+        "best_by_preset": best_by_preset,
+        "best_ga1_by_preset": best_ga1_by_preset,
+        "oom_configs": oom_configs,
+        "runs": list(runs),
+    }
+
+
+def parse_preset_mbs_overrides(raw: str) -> dict[str, int]:
+    """Parse `--preset-mbs-overrides` like `'stream_mem=8,hyena_eomt=8'`."""
+    out: dict[str, int] = {}
+    if not raw or not raw.strip():
+        return out
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "=" not in tok:
+            raise ValueError(f"Invalid --preset-mbs-overrides item {tok!r}; expected 'preset=mbs'")
+        k, v = tok.split("=", 1)
+        mbs = int(v.strip())
+        if mbs <= 0:
+            raise ValueError(f"micro_batch_size override for {k!r} must be positive, got {mbs}")
+        out[k.strip()] = mbs
+    return out
+
+
+def parse_extra_gen1_variants(raw: str) -> list[dict[str, Any]]:
+    """Parse `--extra-gen1-variants` like `'iso_bal_1408_3to1:film=none,pyra_hhaa:film=none'`."""
+    variants: list[dict[str, Any]] = []
+    if not raw or not raw.strip():
+        return variants
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if ":" not in tok:
+            raise ValueError(
+                f"Invalid --extra-gen1-variants entry {tok!r}; expected 'preset:k=v' (e.g. 'pyra_hhaa:film=none')"
+            )
+        preset, kv_str = tok.split(":", 1)
+        entry: dict[str, Any] = {"preset": preset.strip()}
+        for kv in kv_str.split(";"):
+            kv = kv.strip()
+            if not kv:
+                continue
+            if "=" not in kv:
+                raise ValueError(f"Invalid variant option {kv!r} in {tok!r}; expected key=value")
+            k, v = kv.split("=", 1)
+            k_low = k.strip().lower()
+            v_str = v.strip()
+            if k_low in ("film", "film_mode"):
+                entry["film_mode"] = v_str
+            elif k_low in ("mbs", "bs", "micro_batch_size"):
+                entry["micro_batch_size"] = int(v_str)
+            elif k_low in ("ga", "grad_accum"):
+                entry["grad_accum"] = int(v_str)
+            elif k_low in ("compile", "c"):
+                entry["compile"] = v_str.lower() in ("1", "true", "yes")
+            elif k_low in ("opt", "optimizer"):
+                entry["optimizer"] = v_str
+            elif k_low == "lr":
+                entry["lr"] = float(v_str)
+            else:
+                raise ValueError(f"Unknown --extra-gen1-variants option {k!r} in {tok!r}")
+        variants.append(entry)
+    return variants
+
+
+def apply_runtime_overrides(
+    specs: Sequence[VOSRunSpec],
+    *,
+    force_mbs: int = 0,
+    force_no_compile: bool = False,
+    preset_mbs_overrides: dict[str, int] | None = None,
+) -> list[VOSRunSpec]:
+    """Apply explicit CLI batch-size and compile overrides cleanly across specs."""
+    pmap = preset_mbs_overrides or {}
+    out: list[VOSRunSpec] = []
+    for s in specs:
+        d = asdict(s)
+        if force_mbs and int(force_mbs) > 0:
+            d["micro_batch_size"] = int(force_mbs)
+            d["grad_accum"] = 1
+        if s.model_preset in pmap:
+            d["micro_batch_size"] = int(pmap[s.model_preset])
+            d["grad_accum"] = 1
+        if force_no_compile:
+            d["compile_model"] = False
+        out.append(VOSRunSpec(**d))
+    return out
+
+
+def build_gen1_arch_specs(
+    presets: Sequence[str] | None,
+    *,
+    budget_seconds: float = DEFAULT_GEN1_BUDGET_S,
+    optimizer: str = "normuon",
+    shape_profiles: dict[str, dict[str, Any]] | None = None,
+    dataset_weights: str = "natural",
+    extra_val_manifest: str | None = None,
+    extra_variants: Sequence[dict[str, Any]] | None = None,
+) -> list[VOSRunSpec]:
+    profiles = shape_profiles or {}
+    preset_list = list(presets) if presets else [p["preset"] for p in GEN1_ARCH_PRESETS]
+    specs: list[VOSRunSpec] = []
+    for preset in preset_list:
+        prof = profiles.get(preset, {})
+        bs = int(prof.get("micro_batch_size", 4))
+        ga = int(prof.get("grad_accum", 1))
+        comp = bool(prof.get("compile", False))
+        fm = prof.get("film_mode")
+        fm_opt = None if (not fm or fm == "auto") else str(fm)
+        specs.append(
+            VOSRunSpec(
+                run_name=f"gen1_{preset}_{optimizer}",
+                phase="gen1_arch",
+                model_preset=preset,
+                optimizer=optimizer,
+                lr=DEFAULT_BASE_LRS.get(optimizer, 1.5e-2),
+                aux_lr=1.0e-3 if optimizer != "adamw" else None,
+                micro_batch_size=bs,
+                grad_accum=ga,
+                compile_model=comp,
+                film_mode=fm_opt,
+                dataset_weights=dataset_weights,
+                extra_val_manifest=extra_val_manifest,
+                budget_seconds=budget_seconds,
+                optimizer_kwargs=dict(DEFAULT_OPT_KWARGS.get(optimizer, {})),
+            )
+        )
+    for var in (extra_variants or ()):
+        preset = str(var["preset"])
+        prof = profiles.get(preset, {})
+        opt = str(var.get("optimizer", optimizer))
+        bs = int(var.get("micro_batch_size", prof.get("micro_batch_size", 4)))
+        ga = int(var.get("grad_accum", prof.get("grad_accum", 1)))
+        comp = bool(var.get("compile", prof.get("compile", False)))
+        fm = var.get("film_mode", prof.get("film_mode"))
+        fm_opt = None if (not fm or fm == "auto") else str(fm)
+        tags: list[str] = []
+        if "film_mode" in var:
+            tags.append(f"f{var['film_mode']}")
+        if "micro_batch_size" in var:
+            tags.append(f"bs{bs}")
+        if "compile" in var:
+            tags.append("c1" if comp else "c0")
+        tag_s = ("_" + "_".join(tags)) if tags else "_var"
+        specs.append(
+            VOSRunSpec(
+                run_name=f"gen1_{preset}{tag_s}_{opt}",
+                phase="gen1_arch",
+                model_preset=preset,
+                optimizer=opt,
+                lr=float(var.get("lr", DEFAULT_BASE_LRS.get(opt, 1.5e-2))),
+                aux_lr=1.0e-3 if opt != "adamw" else None,
+                micro_batch_size=bs,
+                grad_accum=ga,
+                compile_model=comp,
+                film_mode=fm_opt,
+                dataset_weights=dataset_weights,
+                extra_val_manifest=extra_val_manifest,
+                budget_seconds=budget_seconds,
+                optimizer_kwargs=dict(DEFAULT_OPT_KWARGS.get(opt, {})),
+            )
+        )
+    return specs
+
+
+def format_lr_tag(lr: float) -> str:
+    """Collision-free filesystem tag for LR values (e.g. 1.2e-2 -> '0p012', 4e-4 -> '0p0004')."""
+    return f"{float(lr):.2g}".replace("+", "").replace("-0", "-").replace(".", "p")
+
+
+def clamp_shape_aux_lr(best_adamw_lr: float | None, *, default: float = 9.0e-4) -> float:
+    """Derive per-shape aux AdamW LR from best AdamW LR, clamped to [9e-4, 1.6e-3].
+
+    Floor at 9e-4 (`#266`/`#267`): trunk-limited full-model AdamW (lr <= 4e-4) under-trains
+    the ConvNeXt stem / FPN pixel decoder / HyenaND SIREN kernels when matrix optimizers
+    stabilize the trunk (`aux_lr=9e-4` beat `6e-4` by +1.81 J&F pts).
+    """
+    if best_adamw_lr is None or not math.isfinite(float(best_adamw_lr)) or float(best_adamw_lr) <= 0.0:
+        return float(default)
+    return float(max(9.0e-4, min(1.6e-3, float(best_adamw_lr))))
+
+
+def tune_rank_key(r: dict[str, Any]) -> tuple[int, int, float]:
+    """Rank gen2_tune candidates: strictly prefer 0 loss spikes, then highest max(Raw, EMA) J&F."""
+    spikes = int(r.get("loss_spike_count", 0))
+    score = float(r.get("max_jf") if r.get("max_jf") is not None else (r.get("best_jf") or -1.0))
+    return (1 if spikes == 0 else 0, -spikes, score)
+
+
+def build_gen2_tune_lr_specs(
+    preset: str,
+    opt: str,
+    *,
+    budget_seconds: float = DEFAULT_TUNE_BUDGET_S,
+    shape_profiles: dict[str, dict[str, Any]] | None = None,
+    aux_lr: float = 9.0e-4,
+    dataset_weights: str = "natural",
+    extra_val_manifest: str | None = None,
+) -> list[VOSRunSpec]:
+    prof = (shape_profiles or {}).get(preset, {})
+    bs = int(prof.get("micro_batch_size", 4))
+    ga = int(prof.get("grad_accum", 1))
+    comp = bool(prof.get("compile", False))
+    fm = prof.get("film_mode")
+    fm_opt = None if (not fm or fm == "auto") else str(fm)
+    base_wd = float(DEFAULT_BASE_WDS.get(opt, 0.05))
+    specs: list[VOSRunSpec] = []
+    for lr in DEFAULT_TUNE_LR_GRIDS.get(opt, [DEFAULT_BASE_LRS.get(opt, 1e-3)]):
+        lr_tag = format_lr_tag(lr)
+        specs.append(
+            VOSRunSpec(
+                run_name=f"tune_{preset}_{opt}_lr{lr_tag}",
+                phase="gen2_tune",
+                model_preset=preset,
+                optimizer=opt,
+                lr=float(lr),
+                aux_lr=None if opt == "adamw" else float(aux_lr),
+                weight_decay=base_wd,
+                micro_batch_size=bs,
+                grad_accum=ga,
+                compile_model=comp,
+                film_mode=fm_opt,
+                dataset_weights=dataset_weights,
+                extra_val_manifest=extra_val_manifest,
+                budget_seconds=budget_seconds,
+                ema_decays=DEFAULT_EMA_DECAYS_SCREEN,
+                optimizer_kwargs=dict(DEFAULT_OPT_KWARGS.get(opt, {})),
+                aux_lr_custom=False,
+            )
+        )
+    return specs
+
+
+def build_gen2_tune_secondary_specs(
+    preset: str,
+    opt: str,
+    *,
+    winning_lr: float,
+    budget_seconds: float = DEFAULT_TUNE_BUDGET_S,
+    shape_profiles: dict[str, dict[str, Any]] | None = None,
+    aux_lr: float = 9.0e-4,
+    dataset_weights: str = "natural",
+    extra_val_manifest: str | None = None,
+) -> list[VOSRunSpec]:
+    prof = (shape_profiles or {}).get(preset, {})
+    bs = int(prof.get("micro_batch_size", 4))
+    ga = int(prof.get("grad_accum", 1))
+    comp = bool(prof.get("compile", False))
+    fm = prof.get("film_mode")
+    fm_opt = None if (not fm or fm == "auto") else str(fm)
+    base_wd = float(DEFAULT_BASE_WDS.get(opt, 0.05))
+    specs: list[VOSRunSpec] = []
+    for ktag, ov in SECONDARY_KNOB_SWEEPS.get(opt, []):
+        okw = dict(DEFAULT_OPT_KWARGS.get(opt, {}))
+        okw.update(ov.get("optimizer_kwargs", {}))
+        aux_mult = float(ov.get("aux_lr_mult", 1.0))
+        eff_aux = None if opt == "adamw" else float(aux_lr) * aux_mult
+        specs.append(
+            VOSRunSpec(
+                run_name=f"tune_{preset}_{opt}_{ktag}",
+                phase="gen2_tune",
+                model_preset=preset,
+                optimizer=opt,
+                lr=float(ov.get("lr", winning_lr)),
+                aux_lr=eff_aux,
+                weight_decay=float(ov.get("weight_decay", base_wd)),
+                beta2=float(ov["beta2"]) if ov.get("beta2") is not None else None,
+                micro_batch_size=bs,
+                grad_accum=ga,
+                compile_model=comp,
+                film_mode=fm_opt,
+                dataset_weights=dataset_weights,
+                extra_val_manifest=extra_val_manifest,
+                budget_seconds=budget_seconds,
+                ema_decays=DEFAULT_EMA_DECAYS_SCREEN,
+                optimizer_kwargs=okw,
+                aux_lr_custom=(opt != "adamw" and abs(aux_mult - 1.0) > 1e-6),
+            )
+        )
+    return specs
+
+
+def build_gen2_tune_specs(
+    shapes: Sequence[str],
+    optimizers: Sequence[str],
+    *,
+    budget_seconds: float = DEFAULT_TUNE_BUDGET_S,
+    shape_profiles: dict[str, dict[str, Any]] | None = None,
+    aux_lr: float = 9.0e-4,
+    include_secondary_knobs: bool = False,
+    dataset_weights: str = "natural",
+    extra_val_manifest: str | None = None,
+) -> list[VOSRunSpec]:
+    specs: list[VOSRunSpec] = []
+    # Always put adamw first so per-shape aux_lr calibration runs first
+    ordered_opts = (["adamw"] if "adamw" in optimizers else []) + [o for o in optimizers if o != "adamw"]
+    for preset in shapes:
+        for opt in ordered_opts:
+            specs.extend(
+                build_gen2_tune_lr_specs(
+                    preset,
+                    opt,
+                    budget_seconds=budget_seconds,
+                    shape_profiles=shape_profiles,
+                    aux_lr=aux_lr,
+                    dataset_weights=dataset_weights,
+                    extra_val_manifest=extra_val_manifest,
+                )
+            )
+            if include_secondary_knobs:
+                specs.extend(
+                    build_gen2_tune_secondary_specs(
+                        preset,
+                        opt,
+                        winning_lr=DEFAULT_BASE_LRS.get(opt, 1e-3),
+                        budget_seconds=budget_seconds,
+                        shape_profiles=shape_profiles,
+                        aux_lr=aux_lr,
+                        dataset_weights=dataset_weights,
+                        extra_val_manifest=extra_val_manifest,
+                    )
+                )
+    return specs
+
+
+def build_gen2_full_specs(
+    shapes: Sequence[str],
+    optimizers: Sequence[str],
+    *,
+    budget_seconds: float = DEFAULT_FULL_BUDGET_S,
+    shape_profiles: dict[str, dict[str, Any]] | None = None,
+    tuned_hparams: dict[str, Any] | None = None,
+    eval_every: int = 0,
+    dataset_weights: str = "natural",
+    extra_val_manifest: str | None = None,
+) -> list[VOSRunSpec]:
+    profiles = shape_profiles or {}
+    tuned_map = (tuned_hparams or {}).get("best_by_shape_and_optimizer", {})
+    aux_by_shape = (tuned_hparams or {}).get("aux_lr_by_shape", {})
+
+    specs: list[VOSRunSpec] = []
+    for preset in shapes:
+        prof = profiles.get(preset, {})
+        bs = int(prof.get("micro_batch_size", 4))
+        ga = int(prof.get("grad_accum", 1))
+        comp = bool(prof.get("compile", False))
+        fm = prof.get("film_mode")
+        fm_opt = None if (not fm or fm == "auto") else str(fm)
+        for opt in optimizers:
+            hp = tuned_map.get(f"{preset}::{opt}", {})
+            lr = float(hp.get("lr", DEFAULT_BASE_LRS.get(opt, 1e-3)))
+            if opt == "adamw":
+                aux_lr = None
+            elif hp.get("aux_lr_custom") and hp.get("aux_lr") is not None:
+                aux_lr = float(hp["aux_lr"])
+            elif preset in aux_by_shape:
+                aux_lr = clamp_shape_aux_lr(float(aux_by_shape[preset]))
+            elif hp.get("aux_lr") is not None:
+                aux_lr = float(hp["aux_lr"])
+            else:
+                aux_lr = 9.0e-4
+            wd = float(hp.get("weight_decay", DEFAULT_BASE_WDS.get(opt, 0.05)))
+            beta2 = float(hp["beta2"]) if hp.get("beta2") is not None else None
+            opt_kw = dict(DEFAULT_OPT_KWARGS.get(opt, {}))
+            opt_kw.update(hp.get("optimizer_kwargs", {}))
+            specs.append(
+                VOSRunSpec(
+                    run_name=f"full_{preset}_{opt}",
+                    phase="gen2_full",
+                    model_preset=preset,
+                    optimizer=opt,
+                    lr=lr,
+                    aux_lr=aux_lr,
+                    weight_decay=wd,
+                    beta2=beta2,
+                    micro_batch_size=bs,
+                    grad_accum=ga,
+                    compile_model=comp,
+                    film_mode=fm_opt,
+                    dataset_weights=dataset_weights,
+                    extra_val_manifest=extra_val_manifest,
+                    budget_seconds=budget_seconds,
+                    eval_every=eval_every,
+                    ema_decays=DEFAULT_EMA_DECAYS_FULL,
+                    optimizer_kwargs=opt_kw,
+                )
+            )
+    return specs
+
+
+def load_custom_spec_file(
+    spec_file: Path,
+    default_budget_s: float,
+    *,
+    default_dataset_weights: str = "natural",
+    default_extra_val_manifest: str | None = None,
+) -> tuple[str, list[VOSRunSpec]]:
+    data = json.loads(spec_file.read_text())
+    gen_name = str(data.get("generation", spec_file.stem))
+    base_defaults: dict[str, Any] = dict(data.get("defaults") or {})
+    # Allow Gen 3 defaults either at top-level or inside `defaults: {...}`
+    for k, v in data.items():
+        if k not in ("generation", "runs", "defaults") and k not in base_defaults:
+            base_defaults[k] = v
+
+    def _get(item: dict[str, Any], key: str, fallback: Any = None) -> Any:
+        if key in item and item[key] is not None:
+            return item[key]
+        if key in base_defaults and base_defaults[key] is not None:
+            return base_defaults[key]
+        return fallback
+
+    base_budget = float(base_defaults.get("budget_seconds", default_budget_s))
+    base_dw = str(base_defaults.get("dataset_weights", default_dataset_weights))
+    base_evm = base_defaults.get("extra_val_manifest", default_extra_val_manifest)
+    base_extra_args = list(base_defaults.get("extra_args") or [])
+
+    specs: list[VOSRunSpec] = []
+    for item in data["runs"]:
+        evm = item.get("extra_val_manifest", base_evm)
+        opt_name = str(item["optimizer"])
+        run_budget = float(_get(item, "budget_seconds", base_budget))
+        inherit_opt_kw = bool(_get(item, "inherit_default_opt_kwargs", False))
+        opt_kw: dict[str, Any] = dict(DEFAULT_OPT_KWARGS.get(opt_name, {})) if inherit_opt_kw else {}
+        opt_kw.update(dict(base_defaults.get("optimizer_kwargs") or {}))
+        opt_kw.update(dict(item.get("optimizer_kwargs") or {}))
+        # Fold ergonomic Gen 4 optimizer shorthand keys cleanly into `--optimizer-kwargs` JSON
+        for src_k, dst_k, caster in (
+            ("mup_gamma", "mup_gamma", float),
+            ("ns_mode", "ns_mode", str),
+            ("conv_normuon", "aux_conv_normuon", bool),
+            ("aux_conv_normuon", "aux_conv_normuon", bool),
+            ("aux_opt_mode", "aux_opt_mode", str),
+            ("mlp_lr", "mlp_lr", float),
+            ("mlp_wd", "mlp_wd", float),
+            ("q_poles", "q_poles", int),
+            ("precond_lr", "precond_lr", float),
+            ("max_size_triangular", "max_size_triangular", int),
+        ):
+            val = _get(item, src_k, None)
+            if val is not None:
+                opt_kw[dst_k] = caster(val)
+        aux_caut_val = _get(item, "aux_cautious", None)
+        if aux_caut_val is not None and _get(item, "aux_opt_mode", None) is None:
+            opt_kw["aux_opt_mode"] = "cautious_adamw" if bool(aux_caut_val) else "adamw"
+
+        loss_kw: dict[str, Any] = dict(base_defaults.get("loss_kwargs") or {})
+        loss_kw.update(dict(item.get("loss_kwargs") or {}))
+
+        mod_kw: dict[str, Any] = dict(base_defaults.get("model_overrides") or {})
+        mod_kw.update(dict(base_defaults.get("model_kwargs") or {}))
+        mod_kw.update(dict(item.get("model_overrides") or {}))
+        mod_kw.update(dict(item.get("model_kwargs") or {}))
+
+        aux_lr_val = _get(item, "aux_lr", None)
+        beta2_val = _get(item, "beta2", None)
+        min_lr_val = _get(item, "min_lr_ratio", None)
+        steps_val = _get(item, "steps", None)
+        film_val = _get(item, "film_mode", None)
+        hyena_be = _get(item, "hyena_backend", None)
+        occ_gate = _get(item, "occ_gate_thresh", _get(item, "occ_gate_threshold", 0.0))
+        cl2d = bool(_get(item, "channels_last_2d", _get(item, "channels_last_conv", False)))
+        cch = bool(_get(item, "compile_conv_heads", _get(item, "compile_regions", False)))
+        zclip_zmax = _get(item, "zclip_zmax", None)
+        zclip_alpha = _get(item, "zclip_alpha", None)
+        zclip_max_norm = _get(item, "zclip_max_norm", None)
+        grad_clip_val = _get(item, "grad_clip", None)
+        aux_w_val = _get(item, "aux_loss_weight", None)
+        aux_min_w_val = _get(item, "aux_loss_min_weight", None)
+        fp8_min_m_val = _get(item, "fp8_min_m", None)
+        fp8_min_feat_val = _get(item, "fp8_min_features", None)
+        fp8_grad_dtype_val = _get(item, "fp8_grad_dtype", None)
+        fp8_bf16_cd_val = _get(item, "fp8_bf16_cooldown_frac", None)
+        occ_cd_floor_val = _get(item, "occ_cooldown_floor", None)
+        empty_cd_floor_val = _get(item, "empty_logit_cooldown_floor", None)
+        ohem_start_val = _get(item, "ohem_anneal_start", _get(item, "ohem_top_start", None))
+        ohem_end_val = _get(item, "ohem_anneal_end", _get(item, "ohem_top_end", None))
+        lovasz_w_val = _get(item, "lovasz_weight", None)
+        occ_v2_mode = _get(item, "occ_aug_mode", None)
+        occ_v2_val = bool(_get(item, "occ_aug_v2", False)) or (
+            occ_v2_mode is not None and str(occ_v2_mode).strip().lower() in ("v2", "v2_3way", "3way")
+        )
+        occ_max_fr_val = _get(item, "occ_max_frames", None)
+        hard_dist_val = float(_get(item, "hard_distractor_prob", 0.0))
+        bd_tv_val = _get(item, "boundary_tversky_weight", None)
+        corr_aux_val = _get(item, "corr_aux_weight", None)
+        corr_aux_end_val = _get(item, "corr_aux_weight_end", _get(item, "corr_aux_min_weight", None))
+        photo_drift_val = float(_get(item, "frame_photo_drift_prob", _get(item, "per_frame_photo_prob", 0.0)))
+        frame_blur_val = float(_get(item, "frame_blur_prob", _get(item, "blur_t_prob", 0.0)))
+        occ_sweep_val = _get(item, "occ_gate_sweep", None)
+        occ_joint_sweep_val = _get(item, "occ_joint_gamma_sweep", None)
+        occ_focal_g_val = _get(item, "occ_focal_gamma", None)
+        occ_pos_w_val = _get(item, "occ_pos_weight", None)
+        joint_emp_w_val = _get(item, "joint_empty_weight", None)
+        empty_max_w_val = _get(item, "empty_max_logit_weight", None)
+        occ_detach_val = bool(_get(item, "occ_detach_trunk", False))
+        part_drop_val = float(_get(item, "prompt_part_drop_prob", 0.0))
+        tiny_zi_val = float(_get(item, "tiny_zoom_in_prob", 0.0))
+        aniso_ar_val = float(_get(item, "aniso_ar_prob", 0.0))
+        anc_mono_raw = _get(item, "anchor_swap_monotonic", None)
+        tstride_v2_val = bool(_get(item, "temporal_stride_v2", False))
+        pr_w_val = _get(item, "pointrend_weight", None)
+        eval_vit_val = bool(_get(item, "eval_viterbi", False))
+        eval_hb_raw = _get(item, "eval_hmm_bayes", None)
+        hb_stay_val = _get(item, "hmm_bayes_stay", _get(item, "hmm_stay_prob", None))
+        hb_gamma_val = _get(item, "hmm_bayes_gamma_sweep", _get(item, "hmm_gamma_sweep", None))
+        eval_s2l_val = bool(_get(item, "eval_sam2long", False))
+        ema_prox_val = float(_get(item, "ema_prox_gamma", 0.0))
+        bcap_val = _get(item, "bucket_cap_mb", None)
+        vbs_val = _get(item, "val_batch_size", None)
+
+        specs.append(
+            VOSRunSpec(
+                run_name=str(item["run_name"]),
+                phase=str(item.get("phase", gen_name)),
+                model_preset=str(item["model_preset"]),
+                optimizer=opt_name,
+                lr=float(item.get("lr", DEFAULT_BASE_LRS.get(opt_name, 1e-3))),
+                aux_lr=float(aux_lr_val) if aux_lr_val is not None else None,
+                weight_decay=float(_get(item, "weight_decay", DEFAULT_BASE_WDS.get(opt_name, 0.05))),
+                beta2=float(beta2_val) if beta2_val is not None else None,
+                lr_schedule=str(_get(item, "lr_schedule", "cosine")),
+                min_lr_ratio=float(min_lr_val) if min_lr_val is not None else None,
+                wsd_decay_frac=float(_get(item, "wsd_decay_frac", 0.2)),
+                wsd_decay_type=str(_get(item, "wsd_decay_type", "sqrt")),
+                micro_batch_size=int(_get(item, "micro_batch_size", 4)),
+                grad_accum=int(_get(item, "grad_accum", 1)),
+                compile_model=bool(_get(item, "compile", False)),
+                compile_mode=str(_get(item, "compile_mode", "default")),
+                channels_last_2d=cl2d,
+                compile_conv_heads=cch,
+                film_mode=str(film_val) if film_val is not None else None,
+                hyena_backend=str(hyena_be) if hyena_be is not None else None,
+                dataset_weights=str(_get(item, "dataset_weights", base_dw)),
+                extra_val_manifest=str(evm) if evm else None,
+                budget_seconds=run_budget,
+                steps=int(steps_val) if steps_val is not None else None,
+                warmup_frac=float(_get(item, "warmup_frac", 0.08)),
+                eval_every=int(_get(item, "eval_every", 0)),
+                ema_mode=str(_get(item, "ema_mode", "fixed")),
+                ema_decays=str(
+                    _get(
+                        item,
+                        "ema_decays",
+                        DEFAULT_EMA_DECAYS_FULL if run_budget >= 300.0 else DEFAULT_EMA_DECAYS_SCREEN,
+                    )
+                ),
+                ema_power_sigmas=str(_get(item, "ema_power_sigmas", "0.015,0.025,0.045")),
+                ema_warmup_mode=str(_get(item, "ema_warmup_mode", "short")),
+                ema_update_every=int(_get(item, "ema_update_every", 1)),
+                zclip=bool(_get(item, "zclip", False)),
+                zclip_zmax=float(zclip_zmax) if zclip_zmax is not None else None,
+                zclip_alpha=float(zclip_alpha) if zclip_alpha is not None else None,
+                zclip_max_norm=float(zclip_max_norm) if zclip_max_norm is not None else None,
+                grad_clip=float(grad_clip_val) if grad_clip_val is not None else None,
+                drop_path=float(_get(item, "drop_path", 0.0)),
+                loss_version=str(_get(item, "loss_version", "v1")),
+                loss_kwargs=loss_kw,
+                aux_loss_weight=float(aux_w_val) if aux_w_val is not None else None,
+                aux_loss_min_weight=float(aux_min_w_val) if aux_min_w_val is not None else None,
+                occ_gate_thresh=float(occ_gate or 0.0),
+                prog_res_frac=float(_get(item, "prog_res_frac", 0.0)),
+                prog_res_size=int(_get(item, "prog_res_size", 384)),
+                occ_aug_prob=float(_get(item, "occ_aug_prob", 0.0)),
+                copy_paste_prob=float(_get(item, "copy_paste_prob", 0.0)),
+                tiny_zoom_prob=float(_get(item, "tiny_zoom_prob", 0.0)),
+                anchor_swap_prob=float(_get(item, "anchor_swap_prob", 0.0)),
+                temporal_stride_prob=float(_get(item, "temporal_stride_prob", 0.0)),
+                prompt_jitter_prob=float(_get(item, "prompt_jitter_prob", 0.0)),
+                prompt_jitter_radius=int(_get(item, "prompt_jitter_radius", 2)),
+                fp8_linear=bool(_get(item, "fp8_linear", False)),
+                fp8_recipe=str(_get(item, "fp8_recipe", "rowwise")),
+                fp8_min_m=int(fp8_min_m_val) if fp8_min_m_val is not None else None,
+                fp8_min_features=int(fp8_min_feat_val) if fp8_min_feat_val is not None else None,
+                fp8_grad_dtype=str(fp8_grad_dtype_val) if fp8_grad_dtype_val is not None else None,
+                fp8_bf16_cooldown_frac=float(fp8_bf16_cd_val) if fp8_bf16_cd_val is not None else None,
+                aug_cooldown_frac=float(_get(item, "aug_cooldown_frac", 0.0)),
+                occ_cooldown_floor=float(occ_cd_floor_val) if occ_cd_floor_val is not None else None,
+                empty_logit_cooldown_floor=float(empty_cd_floor_val) if empty_cd_floor_val is not None else None,
+                ohem_anneal_start=float(ohem_start_val) if ohem_start_val is not None else None,
+                ohem_anneal_end=float(ohem_end_val) if ohem_end_val is not None else None,
+                lovasz_weight=float(lovasz_w_val) if lovasz_w_val is not None else None,
+                occ_aug_v2=occ_v2_val,
+                occ_max_frames=int(occ_max_fr_val) if occ_max_fr_val is not None else None,
+                hard_distractor_prob=hard_dist_val,
+                boundary_tversky_weight=float(bd_tv_val) if bd_tv_val is not None else None,
+                corr_aux_weight=float(corr_aux_val) if corr_aux_val is not None else None,
+                corr_aux_weight_end=float(corr_aux_end_val) if corr_aux_end_val is not None else None,
+                frame_photo_drift_prob=photo_drift_val,
+                frame_blur_prob=frame_blur_val,
+                occ_gate_sweep=str(occ_sweep_val) if occ_sweep_val else None,
+                occ_joint_gamma_sweep=str(occ_joint_sweep_val) if occ_joint_sweep_val else None,
+                occ_focal_gamma=float(occ_focal_g_val) if occ_focal_g_val is not None else None,
+                occ_pos_weight=float(occ_pos_w_val) if occ_pos_w_val is not None else None,
+                joint_empty_weight=float(joint_emp_w_val) if joint_emp_w_val is not None else None,
+                empty_max_logit_weight=float(empty_max_w_val) if empty_max_w_val is not None else None,
+                occ_detach_trunk=occ_detach_val,
+                prompt_part_drop_prob=part_drop_val,
+                tiny_zoom_in_prob=tiny_zi_val,
+                aniso_ar_prob=aniso_ar_val,
+                anchor_swap_monotonic=bool(anc_mono_raw) if anc_mono_raw is not None else None,
+                temporal_stride_v2=tstride_v2_val,
+                pointrend_weight=float(pr_w_val) if pr_w_val is not None else None,
+                eval_viterbi=eval_vit_val,
+                eval_hmm_bayes=bool(eval_hb_raw) if eval_hb_raw is not None else None,
+                hmm_bayes_stay=float(hb_stay_val) if hb_stay_val is not None else None,
+                hmm_bayes_gamma_sweep=str(hb_gamma_val) if hb_gamma_val else None,
+                eval_sam2long=eval_s2l_val,
+                ema_prox_gamma=ema_prox_val,
+                bucket_cap_mb=int(bcap_val) if bcap_val is not None else None,
+                val_batch_size=int(vbs_val) if vbs_val is not None else None,
+                optimizer_kwargs=opt_kw,
+                model_kwargs=mod_kw,
+                extra_args=base_extra_args + list(item.get("extra_args") or []),
+                seed=int(_get(item, "seed", 42)),
+            )
+        )
+    return gen_name, specs
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument(
+        "--phase",
+        type=str,
+        required=True,
+        choices=["bench_shapes", "gen1_arch", "gen2_tune", "gen2_full", "custom"],
+    )
+    p.add_argument("--output-dir", type=Path, default=DEFAULT_RESULTS_DIR)
+    p.add_argument(
+        "--dataset-manifest",
+        "--train-manifest",
+        dest="dataset_manifest",
+        type=Path,
+        default=DEFAULT_TRAIN_MANIFEST,
+    )
+    p.add_argument("--val-manifest", type=Path, default=DEFAULT_VAL_MANIFEST)
+    p.add_argument(
+        "--extra-val-manifest",
+        type=str,
+        default=None,
+        help="Optional extra frozen val manifest (auto-defaults to custom_val_videos.json in gen2_full/custom if present; pass 'none' to disable)",
+    )
+    p.add_argument(
+        "--dataset-weights",
+        type=str,
+        default="natural",
+        help="Dataset sampling policy forwarded to train_vos ('natural', 'temp:<alpha>', 'v4_balanced_hard', 'v0_default', or JSON dict)",
+    )
+    p.add_argument("--no-verify-val-sha", action="store_true")
+    p.add_argument("--nproc", type=int, default=8)
+    p.add_argument("--master-port", type=int, default=29540)
+    p.add_argument("--budget-seconds", type=float, default=DEFAULT_FULL_BUDGET_S)
+    p.add_argument("--screen-budget-seconds", type=float, default=None)
+    p.add_argument("--tune-budget-seconds", type=float, default=None)
+    p.add_argument("--safety-margin", type=float, default=DEFAULT_SAFETY_MARGIN)
+    p.add_argument("--shapes", type=str, default="", help="Comma-separated model presets override")
+    p.add_argument("--optimizers", type=str, default="", help="Comma-separated optimizer override")
+    p.add_argument("--spec-file", type=Path, default=None, help="JSON spec file for --phase custom")
+    p.add_argument("--filter", type=str, default=None, help="Regex filter on run_name")
+    p.add_argument("--resume", action="store_true", help="Skip already completed valid runs")
+    p.add_argument("--dry-run", action="store_true", help="Print commands & plan without launching GPUs")
+    p.add_argument(
+        "--include-secondary-knobs",
+        action="store_true",
+        help="Include WD / aux_lr / cautious / refresh_freq knob sweeps during gen2_tune",
+    )
+    p.add_argument(
+        "--force-mbs",
+        type=int,
+        default=0,
+        help="Override per-GPU micro-batch size (and set grad_accum=1) across gen1_arch/gen2_tune/gen2_full",
+    )
+    p.add_argument(
+        "--force-no-compile",
+        action="store_true",
+        help="Force --no-compile (eager) across gen1_arch/gen2_tune/gen2_full regardless of shape_perf_profiles.json",
+    )
+    p.add_argument(
+        "--preset-mbs-overrides",
+        type=str,
+        default="",
+        help="Per-preset micro-batch size overrides, e.g. 'stream_mem=8,hyena_eomt=8' (applied after --force-mbs)",
+    )
+    p.add_argument(
+        "--extra-gen1-variants",
+        type=str,
+        default="",
+        help="Bonus gen1_arch variants, e.g. 'iso_bal_1408_3to1:film=none,pyra_hhaa:film=none'",
+    )
+    p.add_argument(
+        "--bench-bs-grid",
+        type=str,
+        default="4,8,12,16",
+        help="Comma-separated per-GPU micro-batch sizes for --phase bench_shapes (B300 HBM3e sweep)",
+    )
+    p.add_argument(
+        "--bench-compile-grid",
+        type=str,
+        default="0,1",
+        help="Comma-separated compile flags (0=eager, 1=--compile) for --phase bench_shapes",
+    )
+    p.add_argument(
+        "--bench-film-modes",
+        type=str,
+        default="auto",
+        help="Comma-separated --film-mode values (e.g. auto,none) for --phase bench_shapes",
+    )
+    p.add_argument(
+        "--bench-matched-effective-mbs",
+        type=int,
+        default=16,
+        help="Matched effective per-GPU batch size via grad_accum in bench_shapes (0 to disable)",
+    )
+    p.add_argument("--eval-every", type=int, default=0, help="Optional mid-run val eval cadence for gen2_full")
+    p.add_argument("--torchrun-bin", type=Path, default=DEFAULT_TORCHRUN)
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
+    # Raise soft RLIMIT_NOFILE so spawned 8-GPU torchrun workers never hit EMFILE on large multi-shard manifests.
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        desired = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
+        if soft < desired:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+    except Exception:
+        pass
+    args = build_arg_parser().parse_args(argv)
+    if not args.dry_run:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    pinned = resolve_pinned_manifests(
+        args.dataset_manifest,
+        args.val_manifest,
+        verify_val_sha=not args.no_verify_val_sha,
+    )
+    print(
+        f"[vos-study] phase={args.phase} dataset_version={pinned['dataset_version']} "
+        f"(train={pinned['train_clips']:,} sha={pinned['train_manifest_sha256'][:12]}, "
+        f"val={pinned['val_clips']:,} sha={pinned['val_manifest_sha256'][:12]})",
+        flush=True,
+    )
+
+    runner = VOSStudyRunner(
+        output_dir=args.output_dir,
+        pinned=pinned,
+        nproc=args.nproc,
+        master_port=args.master_port,
+        resume=args.resume,
+        dry_run=args.dry_run,
+        filter_pat=args.filter,
+        safety_margin=args.safety_margin,
+        torchrun_bin=args.torchrun_bin,
+    )
+
+    shapes_override = [s.strip() for s in args.shapes.split(",") if s.strip()] if args.shapes else []
+    opts_override = [o.strip() for o in args.optimizers.split(",") if o.strip()] if args.optimizers else list(ALL_OPTIMIZERS)
+    shape_profiles = load_shape_profiles(args.output_dir)
+    preset_mbs_overrides = parse_preset_mbs_overrides(args.preset_mbs_overrides)
+    extra_gen1_variants = parse_extra_gen1_variants(args.extra_gen1_variants)
+    runtime_overrides_meta = {
+        "force_mbs": int(args.force_mbs),
+        "force_no_compile": bool(args.force_no_compile),
+        "preset_mbs_overrides": preset_mbs_overrides,
+        "extra_gen1_variants": extra_gen1_variants,
+    }
+    if args.force_mbs > 0 or args.force_no_compile or preset_mbs_overrides:
+        print(
+            f"[vos-study] runtime overrides active: force_mbs={args.force_mbs} "
+            f"force_no_compile={args.force_no_compile} preset_mbs_overrides={preset_mbs_overrides}",
+            flush=True,
+        )
+
+    # Resolve optional extra frozen val manifest (defaults to sibling custom_val_videos.json on gen2_full/custom)
+    extra_val_manifest: str | None = None
+    if args.extra_val_manifest is not None:
+        raw_evm = args.extra_val_manifest.strip()
+        if raw_evm and raw_evm.lower() not in ("none", "false", "0"):
+            extra_val_manifest = str(Path(raw_evm).resolve())
+    elif args.phase in ("gen2_full", "custom"):
+        cand_cval = Path(pinned["val_manifest"]).parent / "custom_val_videos.json"
+        if cand_cval.is_file():
+            extra_val_manifest = str(cand_cval.resolve())
+
+    if args.phase == "bench_shapes":
+        presets = shapes_override or [p["preset"] for p in GEN1_ARCH_PRESETS[:5]]
+        bs_grid = [int(x.strip()) for x in args.bench_bs_grid.split(",") if x.strip()]
+        comp_grid = [x.strip().lower() in ("1", "true", "yes") for x in args.bench_compile_grid.split(",") if x.strip()]
+        film_modes = [x.strip() for x in args.bench_film_modes.split(",") if x.strip()] or ["auto"]
+        specs = build_bench_shapes_specs(
+            presets,
+            bs_grid=bs_grid,
+            compile_grid=comp_grid,
+            film_modes=film_modes,
+            matched_effective_mbs=args.bench_matched_effective_mbs,
+            budget_seconds=args.budget_seconds,
+        )
+        for s in specs:
+            s.dataset_weights = args.dataset_weights
+        runs = [
+            r
+            for r in (
+                runner.execute_run(s, calibrate_budget_s=args.budget_seconds, allow_failure=True)
+                for s in specs
+            )
+            if r is not None
+        ]
+        if not args.dry_run:
+            out = summarize_bench_shapes(runs, pinned=pinned, budget_seconds=args.budget_seconds)
+            _atomic_write_json(args.output_dir / "shape_perf_profiles.json", out)
+            return out
+        return {"phase": args.phase, "pinned": pinned, "dry_run": True, "runs": runs}
+
+    if args.phase == "gen1_arch":
+        eff_screen_budget = (
+            float(args.screen_budget_seconds)
+            if args.screen_budget_seconds is not None
+            else (float(args.budget_seconds) if float(args.budget_seconds) < 300.0 else DEFAULT_GEN1_BUDGET_S)
+        )
+        specs = build_gen1_arch_specs(
+            shapes_override or None,
+            budget_seconds=eff_screen_budget,
+            shape_profiles=shape_profiles,
+            dataset_weights=args.dataset_weights,
+            extra_val_manifest=extra_val_manifest,
+            extra_variants=extra_gen1_variants,
+        )
+        specs = apply_runtime_overrides(
+            specs,
+            force_mbs=args.force_mbs,
+            force_no_compile=args.force_no_compile,
+            preset_mbs_overrides=preset_mbs_overrides,
+        )
+        runs = [r for r in (runner.execute_run(s) for s in specs) if r is not None]
+        if not args.dry_run:
+            # Rank 120s short screens by max(raw_jf, ema_jf) since Raw can edge EMA(0.985) at ~180 steps!
+            ranked = sorted(
+                runs,
+                key=lambda r: float(r.get("max_jf") if r.get("max_jf") is not None else (r.get("best_jf") or -1.0)),
+                reverse=True,
+            )
+            top3_shapes: list[str] = []
+            for r in ranked:
+                pr = str(r["model_preset"])
+                if pr not in top3_shapes:
+                    top3_shapes.append(pr)
+                if len(top3_shapes) >= 3:
+                    break
+            out = {
+                "phase": "gen1_arch",
+                "pinned": pinned,
+                "overrides": runtime_overrides_meta,
+                "ranking_metric": "max(raw_jf, ema_jf)",
+                "top_shapes": top3_shapes,
+                "ranked_runs": ranked,
+            }
+            _atomic_write_json(args.output_dir / "gen1_arch_summary.json", out)
+            return out
+        return {"phase": args.phase, "pinned": pinned, "overrides": runtime_overrides_meta, "dry_run": True, "runs": runs}
+
+    if args.phase == "gen2_tune":
+        eff_tune_budget = (
+            float(args.tune_budget_seconds)
+            if args.tune_budget_seconds is not None
+            else (float(args.budget_seconds) if float(args.budget_seconds) < 300.0 else DEFAULT_TUNE_BUDGET_S)
+        )
+        if not shapes_override:
+            g1 = args.output_dir / "gen1_arch_summary.json"
+            if g1.is_file():
+                shapes_override = json.loads(g1.read_text()).get("top_shapes", [])
+            if not shapes_override:
+                shapes_override = ["pyra_hhaa", "iso_bal_1408_3to1", "stream_mem"]
+
+        # Load prior tuned_hparams.json so sequential single-shape Waves 1–4 MERGE cleanly (never overwrite!).
+        existing_tuned = load_tuned_hparams(args.output_dir)
+        merged_best_by_so: dict[str, dict[str, Any]] = dict(existing_tuned.get("best_by_shape_and_optimizer") or {})
+        merged_aux_by_shape: dict[str, float] = {
+            str(k): float(v) for k, v in (existing_tuned.get("aux_lr_by_shape") or {}).items()
+        }
+        existing_runs: list[dict[str, Any]] = list(existing_tuned.get("runs") or [])
+
+        # Two-stage per-(shape, optimizer) loop:
+        # 1) Run AdamW first per shape -> derive clamped `shape_aux_lr = clamp(best_adamw_lr, 6e-4, 1.6e-3)`
+        #    (or inherit previously calibrated `aux_lr_by_shape[preset]` on single-optimizer reruns).
+        # 2) For each optimizer, run 3-point LR grid -> pick winning LR (strictly prioritizing 0 loss spikes)
+        #    -> run optional secondary knobs AT that winning LR!
+        ordered_opts = (["adamw"] if "adamw" in opts_override else []) + [o for o in opts_override if o != "adamw"]
+        runs: list[dict[str, Any]] = []
+
+        for preset in shapes_override:
+            shape_aux_lr = clamp_shape_aux_lr(merged_aux_by_shape.get(preset))
+            for opt in ordered_opts:
+                lr_specs = build_gen2_tune_lr_specs(
+                    preset,
+                    opt,
+                    budget_seconds=eff_tune_budget,
+                    shape_profiles=shape_profiles,
+                    aux_lr=shape_aux_lr,
+                    dataset_weights=args.dataset_weights,
+                    extra_val_manifest=extra_val_manifest,
+                )
+                lr_specs = apply_runtime_overrides(
+                    lr_specs,
+                    force_mbs=args.force_mbs,
+                    force_no_compile=args.force_no_compile,
+                    preset_mbs_overrides=preset_mbs_overrides,
+                )
+                lr_runs = [r for r in (runner.execute_run(s) for s in lr_specs) if r is not None]
+                runs.extend(lr_runs)
+
+                winning_lr = DEFAULT_BASE_LRS.get(opt, 1e-3)
+                opt_runs = list(lr_runs)
+                if not args.dry_run and lr_runs:
+                    best_lr_run = max(lr_runs, key=tune_rank_key)
+                    if float(best_lr_run.get("lr", 0.0)) > 0.0:
+                        winning_lr = float(best_lr_run["lr"])
+                    if opt == "adamw":
+                        shape_aux_lr = clamp_shape_aux_lr(winning_lr)
+                        merged_aux_by_shape[preset] = shape_aux_lr
+
+                if args.include_secondary_knobs:
+                    sec_specs = build_gen2_tune_secondary_specs(
+                        preset,
+                        opt,
+                        winning_lr=winning_lr,
+                        budget_seconds=eff_tune_budget,
+                        shape_profiles=shape_profiles,
+                        aux_lr=shape_aux_lr,
+                        dataset_weights=args.dataset_weights,
+                        extra_val_manifest=extra_val_manifest,
+                    )
+                    sec_specs = apply_runtime_overrides(
+                        sec_specs,
+                        force_mbs=args.force_mbs,
+                        force_no_compile=args.force_no_compile,
+                        preset_mbs_overrides=preset_mbs_overrides,
+                    )
+                    sec_runs = [r for r in (runner.execute_run(s) for s in sec_specs) if r is not None]
+                    runs.extend(sec_runs)
+                    opt_runs.extend(sec_runs)
+
+                if not args.dry_run and opt_runs:
+                    winner = max(opt_runs, key=tune_rank_key)
+                    merged_best_by_so[f"{preset}::{opt}"] = dict(winner)
+                    if opt == "adamw" and float(winner.get("lr", 0.0)) > 0.0:
+                        shape_aux_lr = clamp_shape_aux_lr(float(winner["lr"]))
+                        merged_aux_by_shape[preset] = shape_aux_lr
+
+            if not args.dry_run and runs:
+                out_partial = {
+                    "phase": "gen2_tune",
+                    "pinned": pinned,
+                    "overrides": runtime_overrides_meta,
+                    "tune_budget_seconds": eff_tune_budget,
+                    "aux_lr_by_shape": merged_aux_by_shape,
+                    "best_by_shape_and_optimizer": merged_best_by_so,
+                    "runs": merge_runs_by_name(existing_runs, runs),
+                }
+                _atomic_write_json(args.output_dir / "tuned_hparams.json", out_partial)
+
+        if not args.dry_run:
+            out = {
+                "phase": "gen2_tune",
+                "pinned": pinned,
+                "overrides": runtime_overrides_meta,
+                "tune_budget_seconds": eff_tune_budget,
+                "aux_lr_by_shape": merged_aux_by_shape,
+                "best_by_shape_and_optimizer": merged_best_by_so,
+                "runs": merge_runs_by_name(existing_runs, runs),
+            }
+            _atomic_write_json(args.output_dir / "tuned_hparams.json", out)
+            return out
+        return {
+            "phase": args.phase,
+            "pinned": pinned,
+            "overrides": runtime_overrides_meta,
+            "tune_budget_seconds": eff_tune_budget,
+            "dry_run": True,
+            "runs": runs,
+        }
+
+    if args.phase == "gen2_full":
+        tuned = load_tuned_hparams(args.output_dir)
+        existing_full = load_gen2_full_summary(args.output_dir)
+        existing_full_runs: list[dict[str, Any]] = list(existing_full.get("ranked_runs") or [])
+        if not shapes_override:
+            g1 = args.output_dir / "gen1_arch_summary.json"
+            if g1.is_file():
+                shapes_override = json.loads(g1.read_text()).get("top_shapes", [])
+            if not shapes_override:
+                shapes_override = ["pyra_hhaa", "iso_bal_1408_3to1", "stream_mem"]
+        specs = build_gen2_full_specs(
+            shapes_override,
+            opts_override,
+            budget_seconds=args.budget_seconds,
+            shape_profiles=shape_profiles,
+            tuned_hparams=tuned,
+            eval_every=args.eval_every,
+            dataset_weights=args.dataset_weights,
+            extra_val_manifest=extra_val_manifest,
+        )
+        specs = apply_runtime_overrides(
+            specs,
+            force_mbs=args.force_mbs,
+            force_no_compile=args.force_no_compile,
+            preset_mbs_overrides=preset_mbs_overrides,
+        )
+        runs: list[dict[str, Any]] = []
+        for s in specs:
+            r = runner.execute_run(s)
+            if r is None:
+                continue
+            runs.append(r)
+            if not args.dry_run:
+                merged_ranked = sorted(
+                    merge_runs_by_name(existing_full_runs, runs),
+                    key=lambda x: float(x.get("best_jf") or -1.0),
+                    reverse=True,
+                )
+                out_partial = {
+                    "phase": "gen2_full",
+                    "pinned": pinned,
+                    "overrides": runtime_overrides_meta,
+                    "budget_seconds": args.budget_seconds,
+                    "ranked_runs": merged_ranked,
+                }
+                _atomic_write_json(args.output_dir / "gen2_full_summary.json", out_partial)
+        if not args.dry_run:
+            ranked = sorted(
+                merge_runs_by_name(existing_full_runs, runs),
+                key=lambda r: float(r.get("best_jf") or -1.0),
+                reverse=True,
+            )
+            out = {
+                "phase": "gen2_full",
+                "pinned": pinned,
+                "overrides": runtime_overrides_meta,
+                "budget_seconds": args.budget_seconds,
+                "ranked_runs": ranked,
+            }
+            _atomic_write_json(args.output_dir / "gen2_full_summary.json", out)
+            return out
+        return {"phase": args.phase, "pinned": pinned, "overrides": runtime_overrides_meta, "dry_run": True, "runs": runs}
+
+    if args.phase == "custom":
+        if args.spec_file is None or not args.spec_file.is_file():
+            raise FileNotFoundError(f"--phase custom requires an existing --spec-file, got {args.spec_file}")
+        gen_name, specs = load_custom_spec_file(
+            args.spec_file,
+            default_budget_s=args.budget_seconds,
+            default_dataset_weights=args.dataset_weights,
+            default_extra_val_manifest=extra_val_manifest,
+        )
+        specs = apply_runtime_overrides(
+            specs,
+            force_mbs=args.force_mbs,
+            force_no_compile=args.force_no_compile,
+            preset_mbs_overrides=preset_mbs_overrides,
+        )
+        existing_custom = load_custom_summary(args.output_dir, gen_name) if not args.dry_run else {}
+        existing_custom_runs: list[dict[str, Any]] = list(existing_custom.get("ranked_runs") or [])
+        prior_spec_files: list[str] = list(existing_custom.get("spec_files") or [])
+        if existing_custom.get("spec_file") and str(existing_custom["spec_file"]) not in prior_spec_files:
+            prior_spec_files.append(str(existing_custom["spec_file"]))
+        cur_spec_str = str(args.spec_file)
+        if cur_spec_str not in prior_spec_files:
+            prior_spec_files.append(cur_spec_str)
+
+        runs: list[dict[str, Any]] = []
+        for s in specs:
+            r = runner.execute_run(s)
+            if r is None:
+                continue
+            runs.append(r)
+            if not args.dry_run:
+                merged_ranked = sorted(
+                    merge_runs_by_name(existing_custom_runs, runs),
+                    key=lambda x: float(x.get("best_jf") or -1.0),
+                    reverse=True,
+                )
+                out_partial = {
+                    "phase": gen_name,
+                    "pinned": pinned,
+                    "overrides": runtime_overrides_meta,
+                    "spec_file": cur_spec_str,
+                    "spec_files": prior_spec_files,
+                    "ranked_runs": merged_ranked,
+                }
+                _atomic_write_json(args.output_dir / f"{gen_name}_summary.json", out_partial)
+        if not args.dry_run:
+            ranked = sorted(
+                merge_runs_by_name(existing_custom_runs, runs),
+                key=lambda r: float(r.get("best_jf") or -1.0),
+                reverse=True,
+            )
+            out = {
+                "phase": gen_name,
+                "pinned": pinned,
+                "overrides": runtime_overrides_meta,
+                "spec_file": cur_spec_str,
+                "spec_files": prior_spec_files,
+                "ranked_runs": ranked,
+            }
+            _atomic_write_json(args.output_dir / f"{gen_name}_summary.json", out)
+            return out
+        return {
+            "phase": gen_name,
+            "pinned": pinned,
+            "overrides": runtime_overrides_meta,
+            "dry_run": True,
+            "runs": runs,
+        }
+
+    raise ValueError(f"Unsupported phase: {args.phase}")
+
+
+if __name__ == "__main__":
+    main()

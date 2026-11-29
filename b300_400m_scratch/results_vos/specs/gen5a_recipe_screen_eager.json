@@ -1,0 +1,120 @@
+{
+  "generation": "gen5a_screen",
+  "budget_seconds": 120.0,
+  "defaults": {
+    "dataset_weights": "v4_balanced_hard",
+    "extra_val_manifest": "/home/catid/second/data/manifests/custom_val_videos.json",
+    "micro_batch_size": 4,
+    "grad_accum": 1,
+    "compile": false,
+    "channels_last_2d": true,
+    "compile_conv_heads": false,
+    "loss_version": "v2",
+    "lovasz_weight": 0.45,
+    "ohem_anneal_start": 0.35,
+    "ohem_anneal_end": 0.15,
+    "aux_loss_weight": 0.35,
+    "aux_loss_min_weight": 0.1,
+    "occ_aug_prob": 0.35,
+    "copy_paste_prob": 0.35,
+    "tiny_zoom_prob": 0.2,
+    "anchor_swap_prob": 0.3,
+    "temporal_stride_prob": 0.25,
+    "prompt_jitter_prob": 0.25,
+    "prompt_jitter_radius": 3,
+    "aug_cooldown_frac": 0.25,
+    "occ_cooldown_floor": 0.35,
+    "empty_logit_cooldown_floor": 0.25,
+    "lr_schedule": "wsd",
+    "wsd_decay_frac": 0.22,
+    "wsd_decay_type": "sqrt",
+    "min_lr_ratio": 0.02,
+    "zclip": true,
+    "ema_mode": "power",
+    "ema_power_sigmas": "0.015,0.030,0.060",
+    "occ_gate_thresh": 0.5,
+    "occ_gate_sweep": "0.35,0.45,0.50,0.55,0.65",
+    "prog_res_size": 384,
+    "prog_res_frac": 0.4,
+    "fp8_linear": true,
+    "fp8_recipe": "mxfp8",
+    "fp8_bf16_cooldown_frac": 0.1,
+    "weight_decay": 0.05,
+    "aux_lr": 0.0009,
+    "optimizer_kwargs": {
+      "mup_gamma": 0.5,
+      "aux_opt_mode": "cautious_adamw",
+      "aux_conv_normuon": true,
+      "aux_conv_lr": 0.001,
+      "aux_conv_wd": 0.035,
+      "ns_mode": "polar_express"
+    },
+    "seed": 42
+  },
+  "runs": [
+    {
+      "run_name": "g5a_0_v1_r4star_speed",
+      "model_preset": "corr4d_1792_l12_1to3_2d1d",
+      "optimizer": "normuon_v25",
+      "lr": 0.0012
+    },
+    {
+      "run_name": "g5a_1_v2_r4star",
+      "model_preset": "corr4d_v2_1792_l12_1to3",
+      "optimizer": "normuon_v25",
+      "lr": 0.0012
+    },
+    {
+      "run_name": "g5a_2_v2_r5_occ2",
+      "model_preset": "corr4d_v2_1792_l12_1to3",
+      "optimizer": "normuon_v25",
+      "lr": 0.0012,
+      "occ_aug_v2": true,
+      "occ_aug_prob": 0.4,
+      "occ_max_frames": 4,
+      "occ_cooldown_floor": 0.35
+    },
+    {
+      "run_name": "g5a_3_v2_r5_eviltwin",
+      "model_preset": "corr4d_v2_1792_l12_1to3",
+      "optimizer": "normuon_v25",
+      "lr": 0.0012,
+      "hard_distractor_prob": 0.25,
+      "copy_paste_prob": 0.2
+    },
+    {
+      "run_name": "g5a_4_v2_r5_bdtversky",
+      "model_preset": "corr4d_v2_1792_l12_1to3",
+      "optimizer": "normuon_v25",
+      "lr": 0.0012,
+      "boundary_tversky_weight": 0.25
+    },
+    {
+      "run_name": "g5a_5_v2_r5_corraux",
+      "model_preset": "corr4d_v2_1792_l12_1to3",
+      "optimizer": "normuon_v25",
+      "lr": 0.0012,
+      "corr_aux_weight": 0.15,
+      "corr_aux_weight_end": 0.05,
+      "frame_photo_drift_prob": 0.4,
+      "frame_blur_prob": 0.15
+    },
+    {
+      "run_name": "g5a_6_v2_r5_all",
+      "model_preset": "corr4d_v2_1792_l12_1to3",
+      "optimizer": "normuon_v25",
+      "lr": 0.0012,
+      "occ_aug_v2": true,
+      "occ_aug_prob": 0.4,
+      "occ_max_frames": 4,
+      "occ_cooldown_floor": 0.35,
+      "hard_distractor_prob": 0.25,
+      "copy_paste_prob": 0.2,
+      "boundary_tversky_weight": 0.25,
+      "corr_aux_weight": 0.15,
+      "corr_aux_weight_end": 0.05,
+      "frame_photo_drift_prob": 0.4,
+      "frame_blur_prob": 0.15
+    }
+  ]
+}

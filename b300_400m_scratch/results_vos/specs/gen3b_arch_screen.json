@@ -1,0 +1,96 @@
+{
+  "generation": "gen3b_arch_screen",
+  "budget_seconds": 120.0,
+  "defaults": {
+    "dataset_weights": "natural",
+    "micro_batch_size": 4,
+    "grad_accum": 1,
+    "compile": false,
+    "lr": 0.035,
+    "aux_lr": 0.0009,
+    "weight_decay": 0.0303,
+    "optimizer_kwargs": {
+      "refresh_freq": 25,
+      "sketch_rank": 8,
+      "q_poles": 6,
+      "exact_cov_tracking": true,
+      "sketch_mode": "ortho",
+      "use_bf16_apply": true,
+      "max_precond_dim": 1792,
+      "cautious_wd": true
+    },
+    "loss_version": "v2",
+    "occ_aug_prob": 0.35,
+    "occ_gate_thresh": 0.35,
+    "copy_paste_prob": 0.35,
+    "tiny_zoom_prob": 0.20,
+    "anchor_swap_prob": 0.15,
+    "temporal_stride_prob": 0.15,
+    "prompt_jitter_prob": 0.25,
+    "prompt_jitter_radius": 3,
+    "aux_loss_weight": 0.35,
+    "aux_loss_min_weight": 0.10,
+    "ema_mode": "power",
+    "ema_power_sigmas": "0.015,0.025,0.045",
+    "lr_schedule": "wsd",
+    "wsd_decay_frac": 0.22,
+    "wsd_decay_type": "sqrt",
+    "min_lr_ratio": 0.02,
+    "zclip": true,
+    "channels_last_2d": true,
+    "compile_conv_heads": false,
+    "seed": 42
+  },
+  "runs": [
+    {
+      "run_name": "gen3_g3_0_iso_1to3_2d1d",
+      "model_preset": "iso_mid_1792_l12_1to3_2d1d_fnone",
+      "optimizer": "nor_okls"
+    },
+    {
+      "run_name": "gen3_g3_1_iso_3to1_2d1d_nope",
+      "model_preset": "iso_mid_1792_l12_3to1_2d1d_nope_fnone",
+      "optimizer": "nor_okls"
+    },
+    {
+      "run_name": "gen3_g3_2_iso_1to1_2d1d_tnope",
+      "model_preset": "iso_mid_1792_l12_1to1_2d1d_tnope_fnone",
+      "optimizer": "nor_okls"
+    },
+    {
+      "run_name": "gen3_g3_3_iso_1to3_2d1d_s4convup",
+      "model_preset": "iso_mid_1792_l12_1to3_2d1d_s4convup_fnone",
+      "optimizer": "nor_okls"
+    },
+    {
+      "run_name": "gen3_g3_4_delta_g16_v15_1to1",
+      "model_preset": "delta_g16_v15_1792_1to1_2d1d",
+      "optimizer": "nor_okls"
+    },
+    {
+      "run_name": "gen3_g3_5_delta_g16_v15_3to1",
+      "model_preset": "delta_g16_v15_1792_3to1_2d1d",
+      "optimizer": "nor_okls"
+    },
+    {
+      "run_name": "gen3_g3_6_delta_g16_v15_1to3",
+      "model_preset": "delta_g16_v15_1792_1to3_2d1d",
+      "optimizer": "nor_okls"
+    },
+    {
+      "run_name": "gen3_g3_7_delta_g16_v15_cumsum",
+      "model_preset": "delta_g16_v15_1792_1to1_cumsum",
+      "optimizer": "nor_okls"
+    },
+    {
+      "run_name": "gen3_g3_8_delta_g8_v15_1to1",
+      "model_preset": "delta_g8_v15_1792_1to1_2d1d",
+      "optimizer": "nor_okls"
+    },
+    {
+      "run_name": "gen3_g3_9_delta_g16_v15_2048_1to1",
+      "model_preset": "delta_g16_v15_2048_1to1_2d1d",
+      "optimizer": "nor_okls"
+    }
+  ]
+}

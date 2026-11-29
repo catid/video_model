@@ -1,0 +1,62 @@
+{
+  "generation": "gen3c_full",
+  "budget_seconds": 565.0,
+  "defaults": {
+    "dataset_weights": "natural",
+    "micro_batch_size": 4,
+    "grad_accum": 1,
+    "compile": false,
+    "loss_version": "v2",
+    "occ_aug_prob": 0.35,
+    "occ_gate_thresh": 0.35,
+    "copy_paste_prob": 0.35,
+    "tiny_zoom_prob": 0.20,
+    "anchor_swap_prob": 0.15,
+    "temporal_stride_prob": 0.15,
+    "prompt_jitter_prob": 0.25,
+    "prompt_jitter_radius": 3,
+    "aux_loss_weight": 0.35,
+    "aux_loss_min_weight": 0.10,
+    "ema_mode": "power",
+    "ema_power_sigmas": "0.015,0.025,0.045",
+    "lr_schedule": "wsd",
+    "wsd_decay_frac": 0.22,
+    "wsd_decay_type": "sqrt",
+    "min_lr_ratio": 0.02,
+    "zclip": true,
+    "channels_last_2d": true,
+    "compile_conv_heads": false,
+    "seed": 42
+  },
+  "runs": [
+    {
+      "run_name": "gen3c_8_g3_2_normuon",
+      "model_preset": "iso_mid_1792_l12_1to1_2d1d_tnope_fnone",
+      "optimizer": "normuon",
+      "lr": 0.0012,
+      "aux_lr": 0.0009,
+      "weight_decay": 0.02,
+      "optimizer_kwargs": {}
+    },
+    {
+      "run_name": "gen3c_9_g3_3_normuon",
+      "model_preset": "iso_mid_1792_l12_1to3_2d1d_s4convup_fnone",
+      "optimizer": "normuon",
+      "lr": 0.0012,
+      "aux_lr": 0.0009,
+      "weight_decay": 0.02,
+      "optimizer_kwargs": {}
+    },
+    {
+      "run_name": "gen3c_10_g3_9_normuon",
+      "model_preset": "delta_g16_v15_2048_1to1_2d1d",
+      "optimizer": "normuon",
+      "lr": 0.0012,
+      "aux_lr": 0.0009,
+      "weight_decay": 0.015,
+      "compile_conv_heads": true,
+      "budget_seconds": 585.0,
+      "optimizer_kwargs": {}
+    }
+  ]
+}

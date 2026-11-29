@@ -1,0 +1,41 @@
+{
+  "generation": "gen3a_controls",
+  "budget_seconds": 120.0,
+  "defaults": {
+    "dataset_weights": "natural",
+    "micro_batch_size": 4,
+    "grad_accum": 1,
+    "compile": false,
+    "lr": 0.035,
+    "aux_lr": 0.0006,
+    "weight_decay": 0.0303,
+    "optimizer_kwargs": {
+      "refresh_freq": 25,
+      "sketch_rank": 8,
+      "q_poles": 6,
+      "exact_cov_tracking": true,
+      "sketch_mode": "ortho",
+      "use_bf16_apply": true
+    },
+    "seed": 42
+  },
+  "runs": [
+    {
+      "run_name": "gen3_r3_v1loss",
+      "model_preset": "iso_mid_1792_l12_1to3_fnone",
+      "optimizer": "okls_fast",
+      "loss_version": "v1",
+      "aux_loss_weight": 0.35,
+      "aux_loss_min_weight": 0.10,
+      "ema_mode": "power",
+      "ema_power_sigmas": "0.015,0.025,0.045",
+      "lr_schedule": "wsd",
+      "wsd_decay_frac": 0.22,
+      "wsd_decay_type": "sqrt",
+      "min_lr_ratio": 0.02,
+      "zclip": true,
+      "channels_last_2d": true,
+      "compile_conv_heads": false
+    }
+  ]
+}
