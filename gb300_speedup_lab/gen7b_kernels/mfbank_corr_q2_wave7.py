@@ -81,11 +81,16 @@ def _tma_scratch_alloc(size: int, align: int, stream: int | None) -> torch.Tenso
 
 def _ensure_tma_allocator() -> None:
     """Register PyTorch CUDA scratch allocator per-thread (`ContextVar`) for Triton 3.9 `tl.make_tensor_descriptor`."""
+    if not _HAS_TRITON:
+        return
     if _TRITON_ALLOC_MOD is not None:
-        if isinstance(_TRITON_ALLOC_MOD._allocator.get(), _TRITON_ALLOC_MOD.NullAllocator):
-            triton.set_allocator(_tma_scratch_alloc)
-    elif _HAS_TRITON:
-        triton.set_allocator(_tma_scratch_alloc)
+        try:
+            if isinstance(_TRITON_ALLOC_MOD._allocator.get(), _TRITON_ALLOC_MOD.NullAllocator):
+                triton.set_allocator(_tma_scratch_alloc)
+            return
+        except Exception:
+            pass
+    triton.set_allocator(_tma_scratch_alloc)
 
 
 def _as_f32_contig(t: torch.Tensor) -> torch.Tensor:
@@ -3086,10 +3091,16 @@ def _q2_mf_bank_forward(
         p_mid = m0_area.unsqueeze(1)
         p_mid_max = m0_max.unsqueeze(1)
 
+    use_ptr_dist_bank = bool(getattr(self, "use_ptr_dist_bank", False))
     phi_slice = phi_mid_n[..., :c_mf]
-    phi_mf_d = _l2_normalize_last_fast(phi_slice, dtype).reshape(B, T, N, c_mf)
-
-    gap_phi = phi_mf_d.float().mean(dim=2)
+    if use_ptr_dist_bank:
+        phi_mf = F.normalize(phi_slice.float(), p=2.0, dim=-1, eps=1e-6).reshape(B, T, N, c_mf)
+        phi_mf_d = phi_mf.to(dtype=dtype)
+        gap_phi = phi_mf.mean(dim=2)
+    else:
+        phi_mf = None
+        phi_mf_d = _l2_normalize_last_fast(phi_slice, dtype).reshape(B, T, N, c_mf)
+        gap_phi = phi_mf_d.mean(dim=2, dtype=torch.float32)
     if occ_stats_in is not None:
         os_in = occ_stats_in.float()
         if os_in.shape[-1] != self.occ_stats_in_dim:
@@ -3133,6 +3144,7 @@ def _q2_mf_bank_forward(
     scale_f = self.logit_scale.float().exp().clamp(max=50.0)
     z_dust_f = self.dustbin_cos.float().clamp(-0.5, 0.95) * scale_f
 
+    base_dim = self.c_mf + 6
     mf_res = triton_mf_bank_flash_q2(
         phi_mf_d, m_mem, t_prev_idx, t_best_idx, w_prev, w_best, scale_f, z_dust_f, fg_thresh=0.05
     )
@@ -3147,7 +3159,21 @@ def _q2_mf_bank_forward(
             p_mid_ch,
         ],
         dim=-1,
-    ).view(B, T, Hp, Wp, self.out_dim)
+    ).view(B, T, Hp, Wp, base_dim)
+    if use_ptr_dist_bank:
+        assert phi_mf is not None
+        ptr_feats = self._compute_ptr_dist_features(
+            phi_mf,
+            phi_mf_d,
+            p_mid,
+            p_mid_max,
+            conf,
+            t_prev_idx,
+            Hp=Hp,
+            Wp=Wp,
+            dtype=dtype,
+        )
+        dense_mf = torch.cat([dense_mf, ptr_feats], dim=-1)
     return {
         "dense": dense_mf,
         "mid_mask_logits": mid_mask_logits.unsqueeze(2),

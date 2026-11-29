@@ -72,6 +72,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "opt_wave3_syrk_ns_fp8",
     "opt_wave4_okls_tma_syrk",
     "mfbank_corr_q2_wave7",
+    "vos_loss_q4_wave7",
     "late_tail_swa",
 )
 
@@ -435,6 +436,18 @@ def _apply_vos_loss_wave3(ctx: SpeedupContext) -> None:
     ctx.meta["vos_loss_wave3"] = {"lovasz_mode": "hist_exact", "use_cudagraph": True}
 
 
+def _apply_vos_loss_q4_wave7(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import patch_vos_loss_q4_wave7
+
+    dev = next(ctx.model.parameters()).device
+    ctx.criterion = patch_vos_loss_q4_wave7(
+        ctx.criterion,
+        device=dev,
+        compile_core=False,
+    )
+    ctx.meta["vos_loss_q4_wave7"] = {"compile_core": False}
+
+
 def _apply_channels_last_1x1(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.compile_stem.regional_compile import patch_channels_last_1x1
 
@@ -596,15 +609,21 @@ def _apply_fused_vos_loss_v2(ctx: SpeedupContext) -> None:
 def _apply_regional_compile(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
 
-    model, crit = apply_regional_compile(
+    skip_loss_compile = ctx.has("vos_loss_q4_wave7") or ctx.has("vos_loss_wave3")
+    res = apply_regional_compile(
         ctx.model,
-        ctx.criterion,
+        None if skip_loss_compile else ctx.criterion,
         mode="default",
         dynamic=False,
         fullgraph=True,
         compile_gdn2_prologue=True,
         patch_1x1_channels_last=False,
     )
+    if skip_loss_compile:
+        model = res
+        crit = ctx.criterion
+    else:
+        model, crit = res
     ctx.model = model
     ctx.criterion = crit
     rep = getattr(model, "_regional_compile_report", None)
@@ -680,6 +699,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "regional_compile": _apply_regional_compile,
         "mfbank_corr_q2_wave7": _apply_mfbank_corr_q2_wave7_compile,
         "vos_loss_wave3": _apply_vos_loss_wave3,
+        "vos_loss_q4_wave7": _apply_vos_loss_q4_wave7,
         "trunk_cudagraph": _apply_trunk_cudagraph,
     },
 }

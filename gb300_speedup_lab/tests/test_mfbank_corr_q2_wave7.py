@@ -919,3 +919,51 @@ def test_cuda_q2_bug362_bf16_autocast_preservation_and_large_fallback_no_alias()
     res = q2.triton_anchor_cv_q2(phi, phi[:, 0], m0, torch.tensor(3.0, device=dev), torch.tensor(12.0, device=dev), grid_hw=(8, 8), return_aux_maps=True)
     assert res["aux_maps"]["logit_scale"].ndim == 0
 
+
+@SKIP_NO_CUDA
+def test_cuda_q2_eda7b58_ptr_dist_bank_parity() -> None:
+    """Regression test for `#391` / `#392` #2 / `gen8b_s12_s13` [P0-1]+[P0-2]: `use_ptr_dist_bank=True` (`out_dim=160`)."""
+    from second_opt.vos.models import SelfBootstrappedMultiFrameBank
+
+    dev = torch.device("cuda")
+    torch.manual_seed(77)
+    ref_mod = SelfBootstrappedMultiFrameBank(
+        d_in=192, c_mf=128, occ_stats_in_dim=8, use_ptr_dist_bank=True, ptr_k_fg=4, ptr_k_neg=4
+    ).to(dev)
+    assert ref_mod.out_dim == 160
+
+    q2_mod = SelfBootstrappedMultiFrameBank(
+        d_in=192, c_mf=128, occ_stats_in_dim=8, use_ptr_dist_bank=True, ptr_k_fg=4, ptr_k_neg=4
+    ).to(dev)
+    q2_mod.load_state_dict(ref_mod.state_dict())
+    rep = q2.patch_mfbank_corr_q2_wave7(q2_mod)
+    assert rep.patched_mf_bank == 1
+
+    B, T, Hp, Wp = 2, 4, 16, 16
+    x_mid = torch.randn((B, T, Hp, Wp, 192), device=dev, dtype=torch.bfloat16)
+    phi_mid_n = F.normalize(torch.randn((B, T, Hp, Wp, 192), device=dev, dtype=torch.bfloat16), dim=-1)
+    pm = torch.zeros((B, 1, 64, 64), device=dev, dtype=torch.float32)
+    pm[:, :, 16:40, 16:40] = 1.0
+    occ_st = torch.randn((B, T, 8), device=dev, dtype=torch.bfloat16)
+
+    xr = x_mid.clone().requires_grad_(True)
+    pr = phi_mid_n.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_r = ref_mod(xr, pr, pm, occ_stats_in=occ_st)
+        loss_r = out_r["dense"].float().square().mean() + out_r["mid_mask_logits"].float().square().mean()
+    loss_r.backward()
+
+    xq = x_mid.clone().requires_grad_(True)
+    pq = phi_mid_n.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_q = q2_mod(xq, pq, pm, occ_stats_in=occ_st)
+        loss_q = out_q["dense"].float().square().mean() + out_q["mid_mask_logits"].float().square().mean()
+    loss_q.backward()
+
+    assert out_q["dense"].shape == (B, T, Hp, Wp, 160)
+    assert (out_r["dense"].float() - out_q["dense"].float()).abs().max().item() < 3e-2
+    assert abs(loss_r.item() - loss_q.item()) < 1e-3
+    assert (xr.grad.float() - xq.grad.float()).abs().max().item() < 2e-2
+    assert (pr.grad.float() - pq.grad.float()).abs().max().item() < 2e-2
+
+
