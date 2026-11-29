@@ -1,23 +1,19 @@
 """1-Call `walnut` Drop-In Speedup Integration & Full `train_vos.py` Lifecycle Verification.
 
-Provides production-ready drop-in integration for the verified GB300 / B300 Gen-7 Track-1 stacks
-— including Wave-4 Pure-Lossless `S9` / `S9-CG` (`fused_gn_gelu`, 100% intact `GroupNorm`, `35.02 GiB`),
-Dense-Query Champion `S9-CG+AsymKV` (`asymkv_fused_mxfp8` with built-in `min_hw=24` guard,
-`99.58 / 153.06 ms`, `1.553×`, `34.70 GiB`), Gen-7 `SPRINT` Champions (`s9_sprint_2h2g4a`,
-`s9_sprint_2h4g2a`, `a12_sprint_ps4x_swa` `2.001×` @ `29.73 GiB`, ZERO `RMSNorm2D`), and legacy
-`S6` / `A2` / `A5` presets — with full compatibility for:
-  - Stage-1 (`384^2`) -> Stage-2 (`512^2`) Progressive Resolution switching (`0` unexpected
-    Dynamo recompiles after the single expected `512^2` compile + bounded `TrunkCUDAGraph` LRU),
-  - Per-step annealed `VOSLoss v2` scalars (`ohem_top_frac`, `aux_weight`, `corr_aux_weight`,
-    `empty_max_logit_weight`, `boundary_tversky_weight`) backed by 0-D GPU buffers (`0` recompiles),
-  - `SPRINT -> Dense` 20% cooldown (`set_sprint_active(False)`, `0` recompiles) AND Step-90%
-    `FP8 + NVFP4 + cuDNN-FP8 -> BF16` cooldown (`set_cooldown_bf16`, `0` recompiles + clean OKLS
-    curvature refresh),
-  - Variable-aspect mid-run validation under `eval_eager_guard` (`0` dynamic cache growth,
-    `0` eval recompiles, `0` post-val recompiles, `0` extra `TrunkCUDAGraph` captures),
-  - Uniform `swap_in -> eval -> swap_out` across `PowerModelEMA`, `ShardedPowerModelEMA`, and
-    `LateTailSWA` (bit-exact live weight restore),
-  - 8-GPU `SplitPhaseShardingPlan` + `PipelinedHybridOptimizer` BF16 `all_gather` drop-in.
+Provides production-ready drop-in integration for the verified GB300 / B300 Gen-7 Wave-4/5 Track-1+2 stacks
+— including **#1 ALL-TIME Pure-Lossless `S10-CG + opt_wave3_syrk_ns`** (`s10_lossless`: `stem_decoder_wave5` +
+`fused_gn_gelu` + `opt_wave3_syrk_ns`, `17/17` original `GroupNorm` intact, `384^2 97.75 ms / 512^2 155.73 ms`,
+blended `132.54 ms` [`1.543×`] @ `34.65 GiB`), **#1 ALL-TIME 5/5 `T=8` Dense-Query Grand Slam
+`s10_ult3_nvfp4_dense_asymkv`** (`ult3` + `S10` + `opt_wave3_syrk_ns`: `100%` dense query,
+`FusedAsymKV(min_hw=24)` + `NVFP4[0..6]` MRO + `4× cuDNN 9.26 FP8 SDPA (8200, 2824)` — `40.60%` Pri HMM /
+`64.48%` Cust Macro / `65.20%` Cust Micro @ `36.26 GiB`), **#1 ALL-TIME Unified `T=8 + T=16` Flagship
+`s10_ult5_nvfp4_dense_asymkv_t16`** (`ult5` + `S10` + `opt_wave3_syrk_ns` + `TrunkCUDAGraph(max_cached_stages=2)`
++ `FastVOSLossV2Wave3(max_graph_entries=4)`: `44.00%` `T=16` HMM / `39.51%` `T=8` Raw / `277.6 ms` `512^2 T=16`
+@ `53.08 GiB`), plus Wave-4 `S9` / `S9-CG+AsymKV` / `s9_ult2_nvfp4_cudnn_fp8` / `SPRINT` / `A12` and legacy
+`S6` / `A2` / `A5` presets — with full compatibility for `6c29c46` (`pre/post_aux_conv_opt`,
+`steady_mono_graphs`), progressive resolution (`256^2 -> 384^2 -> 512^2 -> 512^2 T=16`), zero-recompile BF16 &
+SPRINT cooldowns, variable-aspect `eval_eager_guard`, bit-exact EMA/SWA restore, and 8-GPU
+`SplitPhaseShardingPlan` BF16 `all_gather`.
 
 Strictly read-only imports from `second_opt` and sibling `gb300_speedup_lab/` modules.
 """
@@ -117,6 +113,38 @@ _S9_CORE_NO_CG_NO_EMA: tuple[str, ...] = (
 )
 _S9_CORE_NO_EMA: tuple[str, ...] = _S9_CORE_NO_CG_NO_EMA + ("trunk_cudagraph",)
 
+# Gen 7 Wave-5 Pure Lossless Core (S10 / S10-CG): adds `stem_decoder_wave5` (pure-Triton fused
+# SobelBoundaryConvexUpsample2x + zero-cat ConvGNAct splits, `17/17` original `GroupNorm` intact,
+# ZERO `RMSNorm2D`!) + Wave-5B `opt_wave3_syrk_ns` (Blackwell 2D-TMA upper-tri SYRK & fused A^2+Poly!).
+_S10_CORE_NO_CG_NO_EMA: tuple[str, ...] = (
+    "fused_gn_gelu",
+    "stem_decoder_wave5",
+    "fused_relu2_mxfp8",
+    "fused_rmsnorm_qkv_mxfp8",
+    "fa3d_fused_prep",
+    "gdn2_fast",
+    "corr_hyena_fast",
+    "hyena_wave3",
+    "gaa_flat_concat",
+    "channels_last_1x1",
+    "regional_compile",
+    "vos_loss_wave3",
+    "fused_zclip",
+    "unified_aux_conv_normuon",
+    "dual_stream_cg_opt",
+    "opt_wave2",
+    "opt_wave3_syrk_ns",
+)
+_S10_CORE_NO_EMA: tuple[str, ...] = _S10_CORE_NO_CG_NO_EMA + ("trunk_cudagraph",)
+
+# Presets whose default TrunkCUDAGraph / VOSLoss CG capacity targets interleaved `T=8 <-> T=16`
+_T16_INTERLEAVE_PRESETS: frozenset[str] = frozenset(
+    {
+        "s10_ult5_nvfp4_dense_asymkv_t16",
+        "s10_ult5_nvfp4_dense_asymkv_t16_swa",
+    }
+)
+
 WALNUT_PRESETS: dict[str, tuple[str, ...]] = {
     "baseline": (),
     # --- Legacy Wave-2 S6 / A2 / A5 presets (preserved for 100% backward compatibility) ---
@@ -205,6 +233,51 @@ WALNUT_PRESETS: dict[str, tuple[str, ...]] = {
     )
     + _S9_CORE_NO_EMA
     + ("late_tail_swa",),
+    # --- Gen 7 Wave-5 Production Presets (`S10` + `ult3` + `ult5` + `opt_wave3_syrk_ns` — ALL 1-Line Drop-Ins!) ---
+    # 10. `7285e23`+`bba28c3`+`b3e4db7` #1 ALL-TIME Pure Lossless S10-CG+OptW3 (`384^2 97.75 ms / 512^2 155.73 ms`, `1.543x`, `34.65 GiB`, 17/17 GN!)
+    "s10_lossless": _S10_CORE_NO_EMA + ("batched_sharded_ema", "ema_k4"),
+    # 11. Pure Lossless S10 without TrunkCUDAGraph (`512^2 153.73 ms`, `47.89 GiB`, 8x B300 DDP overlap friendly!)
+    "s10_lossless_no_cg": _S10_CORE_NO_CG_NO_EMA + ("batched_sharded_ema", "ema_k4"),
+    # 12. Pure Lossless S10-CG + LateTailSWA
+    "s10_lossless_swa": _S10_CORE_NO_EMA + ("late_tail_swa",),
+    # 13. `f8b5f07`+`7285e23`+`bba28c3` #1 ALL-TIME 5/5 `T=8` GRAND SLAM (`ult3` + `S10` + `opt_wave3_syrk_ns`):
+    #     100% Dense Query (ZERO token drop!), FusedAsymKV(min_hw=24) + NVFP4[0..6] MRO (min_m=10000) +
+    #     4x cuDNN 9.26 FP8 SDPA (8200, 2824) + S10 Pure Lossless (17/17 GN!) + opt_wave3_syrk_ns — literal 1-line drop-in!
+    "s10_ult3_nvfp4_dense_asymkv": (
+        "asymkv_fused_mxfp8",
+        "nvfp4_mlp",
+        "nvfp4_fused_rmsnorm",
+        "cudnn_fp8_sdpa",
+    )
+    + _S10_CORE_NO_EMA
+    + ("batched_sharded_ema", "ema_k4"),
+    "s10_ult3_nvfp4_dense_asymkv_swa": (
+        "asymkv_fused_mxfp8",
+        "nvfp4_mlp",
+        "nvfp4_fused_rmsnorm",
+        "cudnn_fp8_sdpa",
+    )
+    + _S10_CORE_NO_EMA
+    + ("late_tail_swa",),
+    # 14. `189a65f`+`7285e23`+`bba28c3` #1 ALL-TIME UNIFIED `T=8 + T=16` FLAGSHIP (`44.00%` T=16 HMM / `39.51%` T=8 Raw):
+    #     Exact `s10_ult3_nvfp4_dense_asymkv` stack auto-configured with `TrunkCUDAGraph(max_cached_stages=2)` +
+    #     `FastVOSLossV2Wave3(max_graph_entries=4)` + cuDNN FP8 SDPA on BOTH `(8200, 2824)` & `(16392, 4872)`!
+    "s10_ult5_nvfp4_dense_asymkv_t16": (
+        "asymkv_fused_mxfp8",
+        "nvfp4_mlp",
+        "nvfp4_fused_rmsnorm",
+        "cudnn_fp8_sdpa",
+    )
+    + _S10_CORE_NO_EMA
+    + ("batched_sharded_ema", "ema_k4"),
+    "s10_ult5_nvfp4_dense_asymkv_t16_swa": (
+        "asymkv_fused_mxfp8",
+        "nvfp4_mlp",
+        "nvfp4_fused_rmsnorm",
+        "cudnn_fp8_sdpa",
+    )
+    + _S10_CORE_NO_EMA
+    + ("late_tail_swa",),
 }
 
 
@@ -240,9 +313,9 @@ def resolve_preset_features(
 
     if out:
         validate_wired_features(out)
-        if "fused_gn_gelu" in out and "rmsnorm2d_stem_decoder" in out:
+        if ("fused_gn_gelu" in out or "stem_decoder_wave5" in out) and "rmsnorm2d_stem_decoder" in out:
             raise ValueError(
-                "Cannot combine 'fused_gn_gelu' (lossless GroupNorm) and 'rmsnorm2d_stem_decoder'!"
+                "Cannot combine 'fused_gn_gelu'/'stem_decoder_wave5' (lossless GroupNorm) and 'rmsnorm2d_stem_decoder'!"
             )
         model_presets = [
             f
@@ -302,13 +375,25 @@ def _flush_optimizer_curvature_on_precision_switch(optimizer: Any) -> int:
         if callable(fn):
             res = fn()
             refreshed += int(res) if isinstance(res, int) else 1
-        for attr in ("matrix_opt", "aux_opt", "inner", "optimizer", "_optimizer"):
+        for attr in (
+            "matrix_opt",
+            "aux_opt",
+            "attn_opt",
+            "mlp_opt",
+            "aux_conv_opt",
+            "pre_aux_conv_opt",
+            "post_aux_conv_opt",
+            "inner",
+            "optimizer",
+            "_optimizer",
+        ):
             sub = getattr(cur, attr, None)
             if sub is not None:
                 stack.append(sub)
-        subs = getattr(cur, "optimizers", None)
-        if isinstance(subs, (list, tuple)):
-            stack.extend(subs)
+        for list_attr in ("optimizers", "sub_optimizers"):
+            subs = getattr(cur, list_attr, None)
+            if isinstance(subs, (list, tuple)):
+                stack.extend(subs)
     return refreshed
 
 
@@ -603,12 +688,59 @@ def sprint_cudnn_fp8_context(enabled: bool = True) -> Iterator[None]:
         _tcg_mod._fa3d_sparse_post_qkv = orig_cg  # type: ignore[assignment]
 
 
+_FUSED_ASYMKV_NORM2_NVFP4_CLS: type[Any] | None = None
+
+
+def _get_fused_asymkv_norm2_nvfp4_cls() -> type[Any]:
+    """Return the composed `FusedAsymKVHybridBlock + FusedNorm2NVFP4HybridBlock` class (cached singleton)."""
+    global _FUSED_ASYMKV_NORM2_NVFP4_CLS
+    if _FUSED_ASYMKV_NORM2_NVFP4_CLS is None:
+        from gb300_speedup_lab.fp8_trunk.asymkv_fused_mxfp8 import FusedAsymKVHybridBlock
+        from gb300_speedup_lab.fp8_trunk.nvfp4_fused_rmsnorm import FusedNorm2NVFP4HybridBlock
+
+        class _FusedAsymKVNorm2NVFP4HybridBlock(FusedAsymKVHybridBlock, FusedNorm2NVFP4HybridBlock):
+            """Composes `FusedAsymKVHybridBlock` (`norm1+AsymKV MXFP8`) with `FusedNorm2NVFP4HybridBlock` (`norm2->NVFP4`)."""
+
+            _run_norm2_mlp = FusedNorm2NVFP4HybridBlock._run_norm2_mlp
+
+        _FUSED_ASYMKV_NORM2_NVFP4_CLS = _FusedAsymKVNorm2NVFP4HybridBlock
+    return _FUSED_ASYMKV_NORM2_NVFP4_CLS
+
+
+def _upgrade_asymkv_nvfp4_blocks(model: nn.Module) -> int:
+    """Restore fused `norm2->NVFP4` on `FusedAsymKVHybridBlock` blocks carrying `NVFP4ReLU2MLP` (idempotent)."""
+    from gb300_speedup_lab.fp8_trunk.asymkv_fused_mxfp8 import FusedAsymKVHybridBlock
+    from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import NVFP4ReLU2MLP
+
+    target_cls = _get_fused_asymkv_norm2_nvfp4_cls()
+    upgraded = 0
+    for mod in model.modules():
+        if isinstance(mod, FusedAsymKVHybridBlock) and isinstance(getattr(mod, "mlp", None), NVFP4ReLU2MLP):
+            if not isinstance(mod, target_cls):
+                mod.__class__ = target_cls
+            upgraded += 1
+    return upgraded
+
+
 def _resolve_nvfp4_min_m(feat_list: Sequence[str], nvfp4_min_m: int | None) -> int:
     if nvfp4_min_m is not None:
         return int(nvfp4_min_m)
-    if "nvfp4_mlp" in feat_list and "sprint_vos" in feat_list:
+    if "nvfp4_mlp" in feat_list and ("sprint_vos" in feat_list or "asymkv_fused_mxfp8" in feat_list):
         return 10000
     return 20000
+
+
+def _resolve_cg_capacities(
+    preset: str | None,
+    trunk_cg_max_stages: int | None,
+    loss_cg_max_entries: int | None,
+    *,
+    t_len: int = 8,
+) -> tuple[int, int]:
+    is_t16 = (str(preset or "").strip().lower() in _T16_INTERLEAVE_PRESETS) or (int(t_len) >= 16)
+    eff_trunk = int(trunk_cg_max_stages) if trunk_cg_max_stages is not None else (2 if is_t16 else 1)
+    eff_loss = int(loss_cg_max_entries) if loss_cg_max_entries is not None else (4 if is_t16 else 2)
+    return max(1, eff_trunk), max(1, eff_loss)
 
 
 def _apply_nvfp4_with_min_m(raw_model: nn.Module, *, min_m: int = 20000) -> dict[str, int]:
@@ -636,8 +768,9 @@ def apply_walnut_pre_opt_stack(
     Call this BEFORE `partition_vos_model` / `create_vos_optimizer` when integrating parameter-mutating
     presets (`s9_ult2_nvfp4_cudnn_fp8`, `s9_sprint_2h2g4a`, `s9_sprint_2h4g2a`, `a12_sprint_ps4x_swa`,
     `a12b_sprint_ps4x_swa`, `s6_rmsnorm2d`, `a2_nvfp4`, `a5_tier2_swa`) into an existing `train_vos.py` setup.
-    For `s9_lossless`, `s9_lossless_no_cg`, `s9_lossless_swa`, `s9_asymkv_champ`, and `s6_lossless`,
-    this step is optional — `apply_walnut_speedup_stack(...)` runs everything in 1 call!
+    For `s10_lossless`, `s10_lossless_no_cg`, `s10_lossless_swa`, `s10_ult3_nvfp4_dense_asymkv`,
+    `s10_ult5_nvfp4_dense_asymkv_t16`, `s9_lossless`, `s9_asymkv_champ`, and `s6_lossless`, this step is
+    optional — `apply_walnut_speedup_stack(...)` runs everything in 1 call!
     """
     from second_opt.vos.fp8_linear import FP8Config, convert_vos_trunk_to_fp8
 
@@ -669,30 +802,44 @@ def apply_walnut_pre_opt_stack(
         conv_info = convert_vos_trunk_to_fp8(raw, fp8_cfg)
         fp8_converted = int(conv_info.get("converted", 0))
 
-    # 3. fp8 stage (honor custom nvfp4_min_m cleanly in exact canonical hook order)
+    # 3. fp8 stage (honor custom nvfp4_min_m, AsymKV+NVFP4 MRO bridge, & AsymKV (8200, 2824) FP8 SDPA!)
     applied_fp8: list[str] = []
-    if "nvfp4_mlp" in pending and eff_nvfp4_min_m != 20000:
-        if "fused_relu2_mxfp8" in pending:
-            from gb300_speedup_lab.fp8_trunk.fused_relu2_mxfp8 import patch_vos_mlp_fused_relu2
+    has_asymkv_any = ("asymkv_fused_mxfp8" in feat_list) or ("asymkv_fa3d" in feat_list)
+    for f in (
+        "fused_relu2_mxfp8",
+        "nvfp4_mlp",
+        "fused_rmsnorm_qkv_mxfp8",
+        "nvfp4_fused_rmsnorm",
+        "fa3d_fused_prep",
+        "asymkv_fused_mxfp8",
+        "cudnn_fp8_sdpa",
+        "triton_fp8_fa",
+    ):
+        if f not in pending:
+            continue
+        if f == "nvfp4_mlp":
+            ctx.meta["nvfp4_mlp"] = _apply_nvfp4_with_min_m(raw, min_m=eff_nvfp4_min_m)
+        elif f == "cudnn_fp8_sdpa" and has_asymkv_any:
+            from gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe import (
+                STATIC_ASYM_KV_LS,
+                STATIC_TRAIN_LS,
+                patch_fa3d_cudnn_fp8,
+            )
 
-            ctx.meta["fused_relu2_mxfp8"] = patch_vos_mlp_fused_relu2(raw)
-            applied_fp8.append("fused_relu2_mxfp8")
-        ctx.meta["nvfp4_mlp"] = _apply_nvfp4_with_min_m(raw, min_m=eff_nvfp4_min_m)
-        applied_fp8.append("nvfp4_mlp")
-        for f in (
-            "fused_rmsnorm_qkv_mxfp8",
-            "nvfp4_fused_rmsnorm",
-            "fa3d_fused_prep",
-            "asymkv_fused_mxfp8",
-            "cudnn_fp8_sdpa",
-            "triton_fp8_fa",
-        ):
-            if f in pending:
-                sub_ctx = SpeedupContext(enabled=[f], model=raw, meta=ctx.meta)
-                apply_stage("fp8", sub_ctx)
-                applied_fp8.append(f)
-    else:
-        applied_fp8 = apply_stage("fp8", ctx)
+            # Unlock BOTH (8200, 2824) [512^2 T=8 AsymKV] AND (16392, 4872) [512^2 T=16 AsymKV]!
+            ctx.meta["cudnn_fp8_sdpa"] = patch_fa3d_cudnn_fp8(
+                raw,
+                static_train_ls=STATIC_TRAIN_LS,
+                static_kv_ls=STATIC_ASYM_KV_LS | frozenset({2824}),
+            )
+        else:
+            sub_ctx = SpeedupContext(enabled=[f], model=raw, meta=ctx.meta)
+            apply_stage("fp8", sub_ctx)
+        applied_fp8.append(f)
+
+    # Restore fused `norm2->NVFP4` MRO whenever BOTH `asymkv_fused_mxfp8` and `nvfp4_fused_rmsnorm` are active
+    if "asymkv_fused_mxfp8" in feat_list and "nvfp4_fused_rmsnorm" in feat_list:
+        ctx.meta["asymkv_nvfp4_blocks_upgraded"] = int(_upgrade_asymkv_nvfp4_blocks(raw))
 
     # 4. post_fp8_pre_partition
     applied_post_fp8 = apply_stage("post_fp8_pre_partition", ctx)
@@ -836,25 +983,31 @@ def apply_walnut_speedup_stack(
     fp8_enabled: bool = True,
     channels_last_2d: bool = True,
     nvfp4_min_m: int | None = None,
+    trunk_cg_max_stages: int | None = None,
+    loss_cg_max_entries: int | None = None,
 ) -> WalnutStackHandle:
     """1-Call `walnut` drop-in speedup patcher for existing `train_vos.py` objects.
 
     Safety guarantees:
-      - For `preset="s9_lossless"`, `"s9_lossless_no_cg"`, `"s9_lossless_swa"`, `"s9_asymkv_champ"`,
-        and `"s6_lossless"` (zero parameter-mutating features; 100% of `nn.Parameter` IDs & `GroupNorm`
-        weights preserved in-place!), works as a literal 1-line call right after `create_vos_optimizer`
-        / `PowerModelEMA` / `GPUZClip` creation!
+      - For `preset="s10_lossless"`, `"s10_lossless_no_cg"`, `"s10_lossless_swa"`,
+        `"s10_ult3_nvfp4_dense_asymkv"`, `"s10_ult5_nvfp4_dense_asymkv_t16"`, `"s9_lossless"`,
+        `"s9_asymkv_champ"`, and `"s6_lossless"` (zero parameter-mutating features; 100% of
+        `nn.Parameter` IDs & `GroupNorm` weights preserved in-place!), works as a literal 1-line call
+        right after `create_vos_optimizer` / `PowerModelEMA` / `GPUZClip` creation!
       - If a parameter-mutating feature (`preset_2h4g2a`, `preset_sprint_2h2g4a`, `preset_sprint_2h4g2a`,
         `sprint_vos`, `rmsnorm2d_stem_decoder`, `asymkv_fa3d`, `pixelshuffle4x`, `two_tap_decoder`) is
         requested AFTER `optimizer` already exists and wasn't applied via `apply_walnut_pre_opt_stack(...)`,
         raises a clear `ValueError` instead of silently leaving dangling optimizer/EMA parameter references.
       - When `enable_pipelined_allgather=True` (or `None` with `sharding.world_size > 1`),
         wraps `(sharding, optimizer)` in `SplitPhaseShardingPlan` + `PipelinedHybridOptimizer`
-        AFTER `unified_aux_conv_normuon` / `dual_stream_cg_opt` / `opt_wave2` / `fused_zclip`,
-        keeping all CUDAGraph & ZClip hooks 100% intact.
+        AFTER `unified_aux_conv_normuon` / `dual_stream_cg_opt` / `opt_wave2` / `opt_wave3_syrk_ns` /
+        `fused_zclip`, keeping all CUDAGraph & ZClip hooks 100% intact.
     """
     raw = _unwrap_model(model)
     feat_list = resolve_preset_features(preset=preset, features=features)
+    eff_trunk_cg_stages, eff_loss_cg_entries = _resolve_cg_capacities(
+        preset, trunk_cg_max_stages, loss_cg_max_entries
+    )
     already_pre: set[str] = set(getattr(raw, "_walnut_pre_opt_applied", set()))
 
     if optimizer is not None:
@@ -907,7 +1060,15 @@ def apply_walnut_speedup_stack(
         ctx.enabled = [
             f
             for f in ctx.enabled
-            if f not in ("unified_aux_conv_normuon", "dual_stream_cg_opt", "opt_wave2", "fused_zclip")
+            if f
+            not in (
+                "unified_aux_conv_normuon",
+                "dual_stream_cg_opt",
+                "opt_wave2",
+                "opt_wave3_syrk_ns",
+                "opt_wave3_syrk_ns_fp8",
+                "fused_zclip",
+            )
         ]
     if ctx.criterion is None:
         ctx.enabled = [f for f in ctx.enabled if f != "fused_vos_loss_v2"]
@@ -978,21 +1139,40 @@ def apply_walnut_speedup_stack(
     ctx.ema = ema_ctx.ema
 
     # Stage 5: compile (`regional_compile` -> `vos_loss_wave3` -> `trunk_cudagraph`, strictly LAST!)
-    compile_feats = [
-        f
-        for f in ("regional_compile", "vos_loss_wave3", "trunk_cudagraph")
-        if f in feat_list and (f != "vos_loss_wave3" or ctx.criterion is not None)
-    ]
-    if compile_feats:
-        compile_ctx = SpeedupContext(
-            enabled=compile_feats,
+    if "regional_compile" in feat_list:
+        rc_ctx = SpeedupContext(
+            enabled=["regional_compile"],
             model=ctx.model,
             criterion=ctx.criterion,
             meta=ctx.meta,
         )
-        apply_stage("compile", compile_ctx)
-        ctx.model = compile_ctx.model
-        ctx.criterion = compile_ctx.criterion
+        apply_stage("compile", rc_ctx)
+        ctx.model = rc_ctx.model
+        ctx.criterion = rc_ctx.criterion
+    if "vos_loss_wave3" in feat_list and ctx.criterion is not None:
+        from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import patch_vos_loss_v2_wave3
+
+        dev = next(raw.parameters()).device
+        ctx.criterion = patch_vos_loss_v2_wave3(
+            ctx.criterion,
+            lovasz_mode="hist_exact",
+            use_cudagraph=(dev.type == "cuda"),
+            max_graph_entries=eff_loss_cg_entries,
+            device=dev,
+        )
+        ctx.meta["vos_loss_wave3"] = {
+            "lovasz_mode": "hist_exact",
+            "use_cudagraph": bool(dev.type == "cuda"),
+            "max_graph_entries": int(eff_loss_cg_entries),
+        }
+    if "trunk_cudagraph" in feat_list:
+        from gb300_speedup_lab.compile_stem.trunk_cudagraph import patch_trunk_cudagraph
+
+        ctx.meta["trunk_cudagraph"] = patch_trunk_cudagraph(
+            ctx.model,
+            num_warmup_iters=2,
+            max_cached_stages=eff_trunk_cg_stages,
+        )
 
     return WalnutStackHandle(
         model=ctx.model,
@@ -1033,6 +1213,8 @@ def build_walnut_training_stack(
     channels_last_2d: bool = True,
     grad_checkpoint: bool = False,
     nvfp4_min_m: int | None = None,
+    trunk_cg_max_stages: int | None = None,
+    loss_cg_max_entries: int | None = None,
     opt_kwargs: dict[str, Any] | None = None,
     lr: float = 0.03,
     aux_lr: float = 0.0009,
@@ -1055,6 +1237,9 @@ def build_walnut_training_stack(
         torch.cuda.manual_seed_all(int(seed))
 
     feat_list = resolve_preset_features(preset=preset, features=features)
+    eff_trunk_cg_stages, eff_loss_cg_entries = _resolve_cg_capacities(
+        preset, trunk_cg_max_stages, loss_cg_max_entries, t_len=t_len
+    )
     eff_model_preset = model_preset
     if "preset_sprint_2h4g2a" in feat_list or "preset_sprint_2h2g4a" in feat_list:
         from gb300_speedup_lab.compile_stem.sprint_vos import register_sprint_presets
@@ -1171,6 +1356,8 @@ def build_walnut_training_stack(
         fp8_enabled=fp8_enabled,
         channels_last_2d=channels_last_2d,
         nvfp4_min_m=nvfp4_min_m,
+        trunk_cg_max_stages=eff_trunk_cg_stages,
+        loss_cg_max_entries=eff_loss_cg_entries,
     )
     handle.preset = str(preset)
     handle.meta["model_preset"] = eff_model_preset

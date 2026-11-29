@@ -65,7 +65,16 @@ def test_presets_resolve_and_validate() -> None:
         "s9_ult2_nvfp4_cudnn_fp8",
         "s9_ult2_nvfp4_cudnn_fp8_swa",
     )
-    for name in legacy + gen7_s9:
+    gen7_s10 = (
+        "s10_lossless",
+        "s10_lossless_no_cg",
+        "s10_lossless_swa",
+        "s10_ult3_nvfp4_dense_asymkv",
+        "s10_ult3_nvfp4_dense_asymkv_swa",
+        "s10_ult5_nvfp4_dense_asymkv_t16",
+        "s10_ult5_nvfp4_dense_asymkv_t16_swa",
+    )
+    for name in legacy + gen7_s9 + gen7_s10:
         assert name in WALNUT_PRESETS
         feats = resolve_preset_features(preset=name)
         assert isinstance(feats, list)
@@ -74,15 +83,46 @@ def test_presets_resolve_and_validate() -> None:
     assert "nvfp4_mlp" in resolve_preset_features("a2_nvfp4")
     assert "late_tail_swa" in resolve_preset_features("a5_tier2_swa")
 
-    # Gen 7 Law #1: ALL S9 / A12 production presets MUST preserve original GroupNorm via `fused_gn_gelu`
+    # Gen 7 Law #1: ALL S9 / S10 / A12 production presets MUST preserve original GroupNorm via `fused_gn_gelu`
     # and NEVER include `rmsnorm2d_stem_decoder`!
-    for name in gen7_s9:
+    for name in gen7_s9 + gen7_s10:
         feats = resolve_preset_features(preset=name)
         assert "fused_gn_gelu" in feats, f"{name} must include fused_gn_gelu"
         assert "rmsnorm2d_stem_decoder" not in feats, f"{name} must NEVER include rmsnorm2d_stem_decoder"
         assert "hyena_wave3" in feats and "vos_loss_wave3" in feats
-        if name != "s9_lossless_no_cg":
+        if name not in ("s9_lossless_no_cg", "s10_lossless_no_cg"):
             assert "trunk_cudagraph" in feats
+        else:
+            assert "trunk_cudagraph" not in feats
+
+    # Gen 7 Wave-5 S10 invariants: `stem_decoder_wave5` + `opt_wave3_syrk_ns` + ZERO parameter-mutating features!
+    for name in gen7_s10:
+        feats = resolve_preset_features(preset=name)
+        assert "stem_decoder_wave5" in feats, f"{name} must include stem_decoder_wave5"
+        assert "opt_wave3_syrk_ns" in feats, f"{name} must include opt_wave3_syrk_ns"
+        assert not (set(feats) & PRE_OPT_MUTATING_FEATURES), f"{name} must be a 1-line post-opt drop-in"
+
+    for name in (
+        "s10_ult3_nvfp4_dense_asymkv",
+        "s10_ult3_nvfp4_dense_asymkv_swa",
+        "s10_ult5_nvfp4_dense_asymkv_t16",
+        "s10_ult5_nvfp4_dense_asymkv_t16_swa",
+    ):
+        feats = resolve_preset_features(preset=name)
+        assert {
+            "asymkv_fused_mxfp8",
+            "nvfp4_mlp",
+            "nvfp4_fused_rmsnorm",
+            "cudnn_fp8_sdpa",
+            "fused_gn_gelu",
+            "stem_decoder_wave5",
+            "opt_wave3_syrk_ns",
+            "trunk_cudagraph",
+        }.issubset(feats)
+        if name.endswith("_swa"):
+            assert "late_tail_swa" in feats
+        else:
+            assert "batched_sharded_ema" in feats and "ema_k4" in feats
 
     assert "asymkv_fused_mxfp8" in resolve_preset_features("s9_asymkv_champ")
     assert "preset_sprint_2h2g4a" in resolve_preset_features("s9_sprint_2h2g4a")
@@ -95,15 +135,73 @@ def test_presets_resolve_and_validate() -> None:
     assert "late_tail_swa" in resolve_preset_features("s9_ult2_nvfp4_cudnn_fp8_swa")
 
     # 1-line post-optimizer drop-ins MUST have zero parameter-mutating features
-    for name in ("s9_lossless", "s9_lossless_no_cg", "s9_lossless_swa", "s9_asymkv_champ", "s6_lossless"):
+    for name in ("s9_lossless", "s9_lossless_no_cg", "s9_lossless_swa", "s9_asymkv_champ", "s6_lossless") + gen7_s10:
         assert not (set(resolve_preset_features(name)) & PRE_OPT_MUTATING_FEATURES)
 
     with pytest.raises(ValueError, match="Unknown walnut preset"):
         resolve_preset_features(preset="nonexistent_preset")
     with pytest.raises(ValueError, match="fused_gn_gelu"):
         resolve_preset_features(preset="s9_lossless", features=["rmsnorm2d_stem_decoder"])
+    with pytest.raises(ValueError, match="stem_decoder_wave5"):
+        resolve_preset_features(preset="s10_lossless", features=["rmsnorm2d_stem_decoder"])
+    with pytest.raises(ValueError, match="stem_decoder_wave5"):
+        resolve_preset_features(preset=None, features=["stem_decoder_wave5", "rmsnorm2d_stem_decoder"])
     with pytest.raises(ValueError, match="mutually exclusive"):
         resolve_preset_features(preset="s9_sprint_2h2g4a", features=["preset_sprint_2h4g2a"])
+
+
+def test_s10_nvfp4_min_m_cg_capacity_and_6c29c46_flush() -> None:
+    """CPU unit test for S10/ult3/ult5 auto-config helpers + `6c29c46` `pre/post_aux_conv_opt` curvature flush."""
+    from types import SimpleNamespace
+
+    from gb300_speedup_lab.walnut_dropin.lifecycle_e2e import (
+        _flush_optimizer_curvature_on_precision_switch,
+        _resolve_cg_capacities,
+        _resolve_nvfp4_min_m,
+    )
+
+    # NVFP4 min_m defaults: 10000 for SPRINT or AsymKV (ult2/ult3/ult5), 20000 for legacy a2_nvfp4
+    assert _resolve_nvfp4_min_m(resolve_preset_features("s10_ult3_nvfp4_dense_asymkv"), None) == 10000
+    assert _resolve_nvfp4_min_m(resolve_preset_features("s10_ult5_nvfp4_dense_asymkv_t16"), None) == 10000
+    assert _resolve_nvfp4_min_m(resolve_preset_features("s9_ult2_nvfp4_cudnn_fp8"), None) == 10000
+    assert _resolve_nvfp4_min_m(resolve_preset_features("a2_nvfp4"), None) == 20000
+    assert _resolve_nvfp4_min_m(resolve_preset_features("s10_ult3_nvfp4_dense_asymkv"), 12345) == 12345
+
+    # CG capacity defaults: (2, 4) for T=16 interleave presets or t_len>=16, (1, 2) for T=8 presets
+    assert _resolve_cg_capacities("s10_ult5_nvfp4_dense_asymkv_t16", None, None) == (2, 4)
+    assert _resolve_cg_capacities("s10_ult5_nvfp4_dense_asymkv_t16_swa", None, None) == (2, 4)
+    assert _resolve_cg_capacities("s10_ult3_nvfp4_dense_asymkv", None, None, t_len=16) == (2, 4)
+    assert _resolve_cg_capacities("s10_ult3_nvfp4_dense_asymkv", None, None, t_len=8) == (1, 2)
+    assert _resolve_cg_capacities("s10_lossless", None, None) == (1, 2)
+    assert _resolve_cg_capacities("s10_lossless", 3, 6) == (3, 6)
+
+    # `6c29c46` regression: `_flush_optimizer_curvature_on_precision_switch` must traverse split
+    # `pre_aux_conv_opt` / `post_aux_conv_opt` + `attn_opt` / `mlp_opt` / `sub_optimizers` without double-counting!
+    hits: list[str] = []
+
+    class _MockOpt:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def on_precision_switch(self) -> int:
+            hits.append(self.tag)
+            return 1
+
+    attn = _MockOpt("attn")
+    mlp = _MockOpt("mlp")
+    pre_conv = _MockOpt("pre_aux_conv")
+    post_conv = _MockOpt("post_aux_conv")
+    fake_hybrid = SimpleNamespace(
+        matrix_opt=SimpleNamespace(attn_opt=attn, mlp_opt=mlp, sub_optimizers=[attn, mlp]),
+        aux_opt=SimpleNamespace(
+            pre_aux_conv_opt=pre_conv,
+            post_aux_conv_opt=post_conv,
+            sub_optimizers=[pre_conv, post_conv],
+        ),
+    )
+    refreshed = _flush_optimizer_curvature_on_precision_switch(fake_hybrid)
+    assert refreshed == 4
+    assert set(hits) == {"attn", "mlp", "pre_aux_conv", "post_aux_conv"}
 
 
 def test_guard_blocks_pre_opt_mutation_after_optimizer_created() -> None:
@@ -880,3 +978,379 @@ def test_s9_ult2_nvfp4_cudnn_fp8_full_lifecycle_real_data() -> None:
     # Scoped SPRINT cuDNN FP8 bridge must restore module globals cleanly on exit!
     assert _sv_mod._fa3d_sparse_post_qkv is orig_sv_fn
     assert _tcg_mod._fa3d_sparse_post_qkv is orig_cg_fn
+
+
+@requires_staged_data
+def test_s10_lossless_one_line_dropin_and_opt_wave3_real_data() -> None:
+    """Verify #1 ALL-TIME Pure-Lossless 1-line drop-in `preset='s10_lossless'` (`7285e23`+`bba28c3`+`b3e4db7`)
+    on vanilla `train_vos.py` objects:
+      - 100% of `nn.Parameter` IDs & all `17/17` `nn.GroupNorm` preserved in-place (`0` `RMSNorm2D`),
+      - `stem_decoder_wave5` + `fused_gn_gelu` + `opt_wave3_syrk_ns` + `TrunkCUDAGraph` all active,
+      - finite real `512^2` steps -> variable-aspect `eval_eager_guard` (`0` cache delta, `0` eval
+        recompiles, `0` extra CG captures) -> BF16 cooldown (`fp8_toggled == 48`, `0` recompiles) ->
+        `0.0` bit-exact EMA restore!
+    """
+    from second_opt.distributed import build_sharding_plan
+    from second_opt.vos.fp8_linear import FP8Config, convert_vos_trunk_to_fp8
+    from second_opt.vos.metrics import VOSLoss
+    from second_opt.vos.models import build_vos_model, partition_vos_model
+    from second_opt.vos.train_vos import (
+        GPUZClip,
+        PowerModelEMA,
+        create_vos_optimizer,
+        parse_power_ema_sigmas,
+    )
+
+    from gb300_speedup_lab.benchmarks.bench_corrgdn2 import _build_real_batches
+    from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import FastVOSLossV2Wave3
+    from gb300_speedup_lab.opt_ema.batched_sharded_ema import ShardedPowerModelEMA
+    from gb300_speedup_lab.opt_ema.fused_zclip import FusedGPUZClip
+    from gb300_speedup_lab.walnut_dropin.lifecycle_e2e import GEN6C_OPT_KWARGS
+
+    torch.cuda.empty_cache()
+    gc.collect()
+    dev = torch.device("cuda")
+
+    raw_model = build_vos_model(
+        "corrgdn2_v2_2048_l8", t_len=8, img_size=512, hyena_backend="triton", fov_norm_rope=True
+    ).to(dev)
+    convert_vos_trunk_to_fp8(
+        raw_model,
+        FP8Config(enabled=True, recipe="mxfp8", min_m=4096, min_dim=512, grad_dtype="e4m3fn", fp8_eval=False),
+    )
+    partition = partition_vos_model(raw_model)
+    sharding = build_sharding_plan(partition.matrix_params, rank=0, world_size=1)
+    raw_model.enable_channels_last_conv()
+    optimizer = create_vos_optimizer(
+        name="hyb_norokls_normuon_v3",
+        partition=partition,
+        sharding=sharding,
+        lr=0.03,
+        aux_lr=0.0009,
+        weight_decay=0.015,
+        embed_weight_decay=0.02,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        shard_optimizer=False,
+        kwargs=dict(GEN6C_OPT_KWARGS),
+    )
+    criterion = VOSLoss(
+        loss_version="v2",
+        bce_weight=1.0,
+        focal_weight=2.0,
+        dice_weight=1.0,
+        occ_weight=0.5,
+        prompt_recon_weight=0.05,
+        aux_weight=0.35,
+        lovasz_weight=0.45,
+        boundary_tversky_weight=0.10,
+        corr_aux_weight=0.10,
+        occ_focal_gamma=1.5,
+        occ_pos_weight=0.50,
+        joint_empty_weight=0.15,
+        empty_max_logit_weight=0.30,
+    )
+    zclip = GPUZClip(dev, zmax=2.5, alpha=0.97, max_norm=5.0)
+    ema = PowerModelEMA(raw_model, parse_power_ema_sigmas("0.025,0.060,0.105"), update_every=1)
+
+    orig_param_ids = [id(p) for p in raw_model.parameters()]
+    orig_gn_count = sum(1 for m in raw_model.modules() if isinstance(m, nn.GroupNorm))
+    assert orig_gn_count == 17
+
+    handle = apply_walnut_speedup_stack(
+        raw_model,
+        criterion=criterion,
+        optimizer=optimizer,
+        zclip=zclip,
+        ema=ema,
+        partition=partition,
+        sharding=sharding,
+        preset="s10_lossless",
+    )
+    try:
+        assert [id(p) for p in handle.raw_model.parameters()] == orig_param_ids
+        gns = [m for m in handle.raw_model.modules() if isinstance(m, nn.GroupNorm)]
+        assert len(gns) == 17
+        assert all(getattr(m, "_fused_gn_patched", False) for m in gns)
+        assert not any(type(m).__name__ == "RMSNorm2D" for m in handle.raw_model.modules())
+        assert handle.meta["stem_decoder_wave5"]["patched_sobel_convex_fused"] >= 1
+        assert handle.meta["stem_decoder_wave5"]["patched_decoders_interp"] >= 1
+        assert handle.meta["opt_wave3_syrk_ns"]["patched_count"] >= 1
+        assert handle.meta["opt_wave3_syrk_ns"]["mode"] == "auto"
+        assert isinstance(handle.criterion, FastVOSLossV2Wave3)
+        assert isinstance(handle.zclip, FusedGPUZClip)
+        assert isinstance(handle.ema, ShardedPowerModelEMA)
+        assert handle.trunk_cg_stats()["enabled"] is True
+
+        train_512 = _build_real_batches(
+            DEFAULT_TRAIN_MANIFEST, n_batches=2, batch_size=4, img_size=512, device=dev, seed=23
+        )
+        val_512, val_ds_names, _ = load_stratified_val_batches(
+            DEFAULT_VAL_MANIFEST, n_batches=2, batch_size=4, device=dev
+        )
+        var_val = [val_512[0], resize_vos_batch_hw(val_512[1], 384, 512)]
+
+        c_lock = 0
+        for s in range(1, 5):
+            sc = apply_annealed_loss_scalars(handle.criterion, float(s - 1) / 10.0)
+            lv = run_train_step(
+                handle, train_512[s % len(train_512)], step=s, lr_scale=1.0, corr_aux_weight=sc["corr_aux_weight"]
+            )
+            assert math.isfinite(lv)
+            if s == 2:
+                c_lock = dynamo_compile_count()
+        assert dynamo_compile_count() - c_lock == 0
+        assert handle.trunk_cg_stats()["total_replays"] > 0
+
+        cg_before_val = int(handle.trunk_cg_stats()["total_captures"])
+        v_res = evaluate_val_batches_eager(handle, var_val, val_ds_names, check_cache_zero_growth=True)
+        assert v_res["cache_delta"] == 0
+        assert v_res["eval_recompiles"] == 0
+        assert int(handle.trunk_cg_stats()["total_captures"]) == cg_before_val
+
+        c_before_cd = dynamo_compile_count()
+        cd = handle.set_cooldown_bf16(enabled=False, flush_okls=True)
+        assert cd["fp8_toggled"] == 48
+        assert cd["okls_refreshed"] >= 1
+        for s in range(5, 7):
+            sc = apply_annealed_loss_scalars(handle.criterion, 0.90 + 0.04 * (s - 5))
+            lv = run_train_step(
+                handle, train_512[s % len(train_512)], step=s, lr_scale=0.25, corr_aux_weight=sc["corr_aux_weight"]
+            )
+            assert math.isfinite(lv)
+        assert dynamo_compile_count() == c_before_cd
+
+        live_snap = [p.detach().clone() for p in handle.raw_model.parameters()]
+        ema_v = evaluate_val_batches_eager(
+            handle, val_512[:1], val_ds_names, use_ema_or_swa=True, check_cache_zero_growth=True
+        )
+        assert ema_v["swapped_ema_or_swa"] is True
+        assert ema_v["cache_delta"] == 0
+        for p, orig in zip(handle.raw_model.parameters(), live_snap):
+            assert torch.equal(p.detach(), orig)
+    finally:
+        handle.clear_trunk_graphs()
+
+
+@requires_staged_data
+def test_s10_ult3_and_ult5_t16_interleave_lifecycle_real_data() -> None:
+    """Verify #1 ALL-TIME 5/5 `T=8` (`s10_ult3_nvfp4_dense_asymkv`) & #1 ALL-TIME Unified `T=8+T=16`
+    (`s10_ult5_nvfp4_dense_asymkv_t16`) literal 1-line post-optimizer drop-in on vanilla `corrgdn2_v2_2048_l8`:
+      - 100% `nn.Parameter` IDs & `17/17` `nn.GroupNorm` preserved (`0` `RMSNorm2D`),
+      - `7` `NVFP4ReLU2MLP` (`min_m=10000`, `block 7` MXFP8), `4` `FusedAsymKVFlashAttention3D` (`min_hw=24`),
+        `3` `_FusedAsymKVNorm2NVFP4HybridBlock` MRO upgrades (idempotent on repeated pre-opt calls!),
+      - `4` `cuDNN 9.26 FP8 SDPA` mixers unlocking BOTH `(8200, 2824)` [`T=8`] AND `(16392, 4872)` [`T=16`],
+      - `TrunkCUDAGraph(max_cached_stages=2)` + `FastVOSLossV2Wave3(max_graph_entries=4)`:
+        interleaved `512^2 T=8 (B=4)` <-> `512^2 T=16 (B=2)` retains `active_stages == 2` with
+        **`0` stage evictions** and **`0` Dynamo recompiles** during interleaving!
+      - variable-aspect `eval_eager_guard` (`0` cache delta, `0` eval recompiles, `0` extra CG captures),
+      - Step-90% BF16 cooldown (`fp8=48, nvfp4=7, cudnn_fp8=4, okls>=1`, `0` recompiles),
+      - `0.0` bit-exact ShardedEMA restore!
+    """
+    from second_opt.distributed import build_sharding_plan
+    from second_opt.vos.data import VOSBatch
+    from second_opt.vos.fp8_linear import FP8Config, convert_vos_trunk_to_fp8
+    from second_opt.vos.metrics import VOSLoss
+    from second_opt.vos.models import build_vos_model, partition_vos_model
+    from second_opt.vos.train_vos import (
+        GPUZClip,
+        PowerModelEMA,
+        create_vos_optimizer,
+        parse_power_ema_sigmas,
+    )
+
+    from gb300_speedup_lab.benchmarks.bench_corrgdn2 import _build_real_batches
+    from gb300_speedup_lab.fp8_trunk.asymkv_fused_mxfp8 import (
+        FusedAsymKVFlashAttention3D,
+        FusedAsymKVHybridBlock,
+    )
+    from gb300_speedup_lab.fp8_trunk.nvfp4_fused_rmsnorm import FusedNorm2NVFP4HybridBlock
+    from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import NVFP4ReLU2MLP
+    from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import FastVOSLossV2Wave3
+    from gb300_speedup_lab.walnut_dropin.lifecycle_e2e import GEN6C_OPT_KWARGS
+
+    torch.cuda.empty_cache()
+    gc.collect()
+    dev = torch.device("cuda")
+
+    raw_model = build_vos_model(
+        "corrgdn2_v2_2048_l8", t_len=8, img_size=512, hyena_backend="triton", fov_norm_rope=True
+    ).to(dev)
+    convert_vos_trunk_to_fp8(
+        raw_model,
+        FP8Config(enabled=True, recipe="mxfp8", min_m=4096, min_dim=512, grad_dtype="e4m3fn", fp8_eval=False),
+    )
+    partition = partition_vos_model(raw_model)
+    sharding = build_sharding_plan(partition.matrix_params, rank=0, world_size=1)
+    raw_model.enable_channels_last_conv()
+    optimizer = create_vos_optimizer(
+        name="hyb_norokls_normuon_v3",
+        partition=partition,
+        sharding=sharding,
+        lr=0.03,
+        aux_lr=0.0009,
+        weight_decay=0.015,
+        embed_weight_decay=0.02,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        shard_optimizer=False,
+        kwargs=dict(GEN6C_OPT_KWARGS),
+    )
+    criterion = VOSLoss(
+        loss_version="v2",
+        bce_weight=1.0,
+        focal_weight=2.0,
+        dice_weight=1.0,
+        occ_weight=0.5,
+        prompt_recon_weight=0.05,
+        aux_weight=0.35,
+        lovasz_weight=0.45,
+        boundary_tversky_weight=0.10,
+        corr_aux_weight=0.10,
+        occ_focal_gamma=1.5,
+        occ_pos_weight=0.50,
+        joint_empty_weight=0.15,
+        empty_max_logit_weight=0.30,
+    )
+    zclip = GPUZClip(dev, zmax=2.5, alpha=0.97, max_norm=5.0)
+    ema = PowerModelEMA(raw_model, parse_power_ema_sigmas("0.025,0.060,0.105"), update_every=1)
+
+    orig_param_ids = [id(p) for p in raw_model.parameters()]
+
+    # Verify idempotency when calling `apply_walnut_pre_opt_stack(..., preset="s10_ult3_nvfp4_dense_asymkv")`
+    # followed by 1-line `apply_walnut_speedup_stack(..., preset="s10_ult5_nvfp4_dense_asymkv_t16")`!
+    pre_meta = apply_walnut_pre_opt_stack(raw_model, preset="s10_ult3_nvfp4_dense_asymkv")
+    assert pre_meta["asymkv_nvfp4_blocks_upgraded"] == 3
+
+    handle = apply_walnut_speedup_stack(
+        raw_model,
+        criterion=criterion,
+        optimizer=optimizer,
+        zclip=zclip,
+        ema=ema,
+        partition=partition,
+        sharding=sharding,
+        preset="s10_ult5_nvfp4_dense_asymkv_t16",
+    )
+    try:
+        # 1. Exact param identity, GroupNorm, NVFP4, AsymKV MRO, cuDNN FP8 SDPA, S10, opt_wave3, & CG capacity!
+        assert [id(p) for p in handle.raw_model.parameters()] == orig_param_ids
+        gns = [m for m in handle.raw_model.modules() if isinstance(m, nn.GroupNorm)]
+        assert len(gns) == 17
+        assert all(getattr(m, "_fused_gn_patched", False) for m in gns)
+        assert not any(type(m).__name__ == "RMSNorm2D" for m in handle.raw_model.modules())
+
+        nvfp4_mods = [m for m in handle.raw_model.modules() if isinstance(m, NVFP4ReLU2MLP)]
+        assert len(nvfp4_mods) == 7
+        assert all(int(m.nvfp4_min_m) == 10000 for m in nvfp4_mods)
+
+        asym_mixers = [m for m in handle.raw_model.modules() if isinstance(m, FusedAsymKVFlashAttention3D)]
+        assert len(asym_mixers) == 4
+        for mx in asym_mixers:
+            assert int(getattr(mx, "_asymkv_min_hw", 0)) == 24
+            assert getattr(mx, "cudnn_fp8_attn_active", False) is True
+            kv_ls = getattr(mx, "_cudnn_fp8_static_kv_ls", frozenset())
+            assert 2824 in kv_ls and 4872 in kv_ls
+
+        mro_blocks = [
+            m
+            for m in handle.raw_model.modules()
+            if isinstance(m, FusedAsymKVHybridBlock) and isinstance(m, FusedNorm2NVFP4HybridBlock)
+        ]
+        assert len(mro_blocks) == 3
+        assert handle.meta["asymkv_nvfp4_blocks_upgraded"] == 3
+        assert handle.meta["opt_wave3_syrk_ns"]["patched_count"] >= 1
+        assert isinstance(handle.criterion, FastVOSLossV2Wave3)
+        assert handle.meta["vos_loss_wave3"]["max_graph_entries"] == 4
+        assert handle.raw_model._trunk_cg_mgr.max_cached_stages == 2  # type: ignore[attr-defined]
+
+        # 2. Build real `512^2 T=8 (B=4)` AND real `512^2 T=16 (B=2)` batches
+        train_t8 = _build_real_batches(
+            DEFAULT_TRAIN_MANIFEST, n_batches=2, batch_size=4, img_size=512, device=dev, seed=29
+        )
+        b0 = train_t8[0]
+        train_t16 = VOSBatch(
+            frames=torch.cat([b0.frames[:2], b0.frames[2:4]], dim=1).contiguous(),
+            prompt_mask=b0.prompt_mask[:2].contiguous(),
+            target_masks=torch.cat([b0.target_masks[:2], b0.target_masks[2:4]], dim=1).contiguous(),
+            valid_frame_mask=torch.cat([b0.valid_frame_mask[:2], b0.valid_frame_mask[2:4]], dim=1).contiguous(),
+            present_mask=torch.cat([b0.present_mask[:2], b0.present_mask[2:4]], dim=1).contiguous(),
+            ignore_pixel_mask=(
+                torch.cat([b0.ignore_pixel_mask[:2], b0.ignore_pixel_mask[2:4]], dim=1).contiguous()
+                if b0.ignore_pixel_mask is not None
+                else None
+            ),
+            sample_weights=b0.sample_weights[:2].contiguous(),
+            dataset_ids=b0.dataset_ids[:2].contiguous(),
+            is_pad=b0.is_pad[:2].contiguous() if b0.is_pad is not None else None,
+        )
+
+        # Warm up BOTH `512^2 T=8` (3 steps -> captured) AND `512^2 T=16` (3 steps -> captured)
+        step = 0
+        for _ in range(3):
+            step += 1
+            sc = apply_annealed_loss_scalars(handle.criterion, float(step) / 20.0)
+            lv = run_train_step(handle, train_t8[step % 2], step=step, lr_scale=1.0, corr_aux_weight=sc["corr_aux_weight"])
+            assert math.isfinite(lv)
+        for _ in range(3):
+            step += 1
+            sc = apply_annealed_loss_scalars(handle.criterion, float(step) / 20.0)
+            lv = run_train_step(handle, train_t16, step=step, lr_scale=1.0, corr_aux_weight=sc["corr_aux_weight"])
+            assert math.isfinite(lv)
+
+        cg_pre_interleave = handle.trunk_cg_stats()
+        assert cg_pre_interleave["active_stages"] == 2
+        evictions_before = int(cg_pre_interleave["total_stage_evictions"])
+        captures_before = int(cg_pre_interleave["total_captures"])
+        c_before_interleave = dynamo_compile_count()
+
+        # Interleave T=8 -> T=16 -> T=8 -> T=16: MUST hit ZERO recompiles, ZERO new captures, ZERO evictions!
+        for batch_cur in (train_t8[0], train_t16, train_t8[1], train_t16):
+            step += 1
+            sc = apply_annealed_loss_scalars(handle.criterion, float(step) / 20.0)
+            lv = run_train_step(handle, batch_cur, step=step, lr_scale=0.8, corr_aux_weight=sc["corr_aux_weight"])
+            assert math.isfinite(lv)
+
+        cg_post_interleave = handle.trunk_cg_stats()
+        assert dynamo_compile_count() == c_before_interleave
+        assert cg_post_interleave["active_stages"] == 2
+        assert int(cg_post_interleave["total_stage_evictions"]) == evictions_before
+        assert int(cg_post_interleave["total_captures"]) == captures_before
+        assert int(cg_post_interleave["total_replays"]) > int(cg_pre_interleave["total_replays"])
+
+        # 3. Variable-aspect `eval_eager_guard` -> 0 cache delta, 0 recompiles, 0 extra CG captures
+        val_512, val_ds_names, _ = load_stratified_val_batches(
+            DEFAULT_VAL_MANIFEST, n_batches=2, batch_size=4, device=dev
+        )
+        var_val = [val_512[0], resize_vos_batch_hw(val_512[1], 384, 512)]
+        cg_before_val = int(handle.trunk_cg_stats()["total_captures"])
+        v_res = evaluate_val_batches_eager(handle, var_val, val_ds_names, check_cache_zero_growth=True)
+        assert v_res["cache_delta"] == 0
+        assert v_res["eval_recompiles"] == 0
+        assert int(handle.trunk_cg_stats()["total_captures"]) == cg_before_val
+
+        # 4. Step-90% BF16 cooldown -> toggles 48 FP8 + 7 NVFP4 + 4 cuDNN FP8 SDPA + OKLS flush, 0 recompiles!
+        c_before_cd = dynamo_compile_count()
+        cd = handle.set_cooldown_bf16(enabled=False, flush_okls=True)
+        assert cd["fp8_toggled"] == 48
+        assert cd["nvfp4_toggled"] == 7
+        assert cd["cudnn_fp8_toggled"] == 4
+        assert cd["okls_refreshed"] >= 1
+        for i in range(2):
+            step += 1
+            sc = apply_annealed_loss_scalars(handle.criterion, 0.90 + 0.04 * i)
+            lv = run_train_step(handle, train_t8[i % 2], step=step, lr_scale=0.25, corr_aux_weight=sc["corr_aux_weight"])
+            assert math.isfinite(lv)
+        assert dynamo_compile_count() == c_before_cd
+
+        # 5. Bit-exact ShardedEMA restore
+        live_snap = [p.detach().clone() for p in handle.raw_model.parameters()]
+        ema_v = evaluate_val_batches_eager(
+            handle, val_512[:1], val_ds_names, use_ema_or_swa=True, check_cache_zero_growth=True
+        )
+        assert ema_v["swapped_ema_or_swa"] is True
+        assert ema_v["cache_delta"] == 0
+        for p, orig in zip(handle.raw_model.parameters(), live_snap):
+            assert torch.equal(p.detach(), orig)
+    finally:
+        handle.clear_trunk_graphs()
