@@ -604,15 +604,10 @@ if _HAS_TRITON:
         gamma_ps: torch.Tensor,
     ) -> torch.Tensor:
         N, _C, H4, W4 = logits_s4.shape
-        out_dt = (
-            torch.get_autocast_dtype("cuda")
-            if (logits_s4.is_cuda and torch.is_autocast_enabled("cuda"))
-            else logits_s4.dtype
-        )
         return torch.empty(
             (N, 1, H4 * 4, W4 * 4),
             device=logits_s4.device,
-            dtype=out_dt,
+            dtype=logits_s4.dtype,
             memory_format=torch.contiguous_format,
         )
 
@@ -982,25 +977,30 @@ def _wave8_sobel_s4_ps4x_forward(
         edges_s4 = edges_s4 if edges_s4.dtype == target_dtype else edges_s4.to(dtype=target_dtype)
         fused = self.weight_net(torch.cat([f4_t, s2_un, edges_s4], dim=1))
 
-    # Mask head & pixel-shuffle head (`autocast=False` safe for BF16 inputs + FP32 weights!)
-    mh_w = self.mask_head_s4.weight
-    mh_b = self.mask_head_s4.bias
-    ps_w = self.ps_head.weight
-    ps_b = self.ps_head.bias
-    if not (f4_t.is_cuda and torch.is_autocast_enabled("cuda")):
-        if mh_w.dtype != target_dtype:
-            mh_w = mh_w.to(dtype=target_dtype)
-        if mh_b is not None and mh_b.dtype != target_dtype:
-            mh_b = mh_b.to(dtype=target_dtype)
-        if ps_w.dtype != fused.dtype:
-            ps_w = ps_w.to(dtype=fused.dtype)
-        if ps_b is not None and ps_b.dtype != fused.dtype:
-            ps_b = ps_b.to(dtype=fused.dtype)
-
-    logits_s4 = F.conv2d(f4_t, mh_w, mh_b)
+    # Mask head & pixel-shuffle head: call real nn.Conv2d modules to preserve forward hooks & DDP tracking
+    # (`gen8b_s12_s13_wave8_dropin_plan.md` [P1-4]), falling back to explicit cast ONLY on non-autocast mismatch!
+    in_ac = f4_t.is_cuda and torch.is_autocast_enabled("cuda")
+    if in_ac or (
+        self.mask_head_s4.weight.dtype == target_dtype
+        and (self.mask_head_s4.bias is None or self.mask_head_s4.bias.dtype == target_dtype)
+    ):
+        logits_s4 = self.mask_head_s4(f4_t)
+    else:
+        mh_w = self.mask_head_s4.weight.to(dtype=target_dtype)
+        mh_b = None if self.mask_head_s4.bias is None else self.mask_head_s4.bias.to(dtype=target_dtype)
+        logits_s4 = F.conv2d(f4_t, mh_w, mh_b)
     if slot_bias_s4 is not None:
         logits_s4 = logits_s4 + slot_bias_s4.to(dtype=logits_s4.dtype)
-    ps_logits = F.conv2d(fused, ps_w, ps_b)
+
+    if in_ac or (
+        self.ps_head.weight.dtype == fused.dtype
+        and (self.ps_head.bias is None or self.ps_head.bias.dtype == fused.dtype)
+    ):
+        ps_logits = self.ps_head(fused)
+    else:
+        ps_w = self.ps_head.weight.to(dtype=fused.dtype)
+        ps_b = None if self.ps_head.bias is None else self.ps_head.bias.to(dtype=fused.dtype)
+        ps_logits = F.conv2d(fused, ps_w, ps_b)
 
     # S10-PS4x-c: 1-launch zero-atomic fused 4x bilinear + tanh(gamma_ps)*pixel_shuffle(ps_logits, 4)!
     if (

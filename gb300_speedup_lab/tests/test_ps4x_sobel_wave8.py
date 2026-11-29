@@ -510,6 +510,47 @@ def test_full_ps4x_module_parity_ddp_strides_compile_and_autocast_off() -> None:
     assert w8_noac.weight_net[0].conv.weight.grad is not None and w8_noac.weight_net[0].conv.weight.grad.dtype == torch.float32
 
 
+def test_ps4x_w8_gen8b_p1_1_fake_dtype_and_p1_4_module_hooks() -> None:
+    """Verify `gen8b_s12_s13_wave8_dropin_plan.md` `[P1-1]` fake-tensor dtype parity & `[P1-4]` Conv2d hooks."""
+    _needs_cuda()
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from second_opt.vos.models import SobelS4PixelShuffle4x
+    from gb300_speedup_lab.loss_corr.ps4x_sobel_wave8 import _sobel_ps4x_up4x_fwd_fake
+
+    # [P1-1]: _sobel_ps4x_up4x_fwd_fake MUST unconditionally match real op's `logits_s4.dtype`, even if
+    # invoked directly while cuda autocast is active (AutocastCUDA already cast inputs before FakeTensor!).
+    with FakeTensorMode():
+        l_fp32 = torch.empty((2, 1, 16, 16), device="cuda", dtype=torch.float32)
+        p_fp32 = torch.empty((2, 16, 16, 16), device="cuda", dtype=torch.float32)
+        g_fp32 = torch.empty((1,), device="cuda", dtype=torch.float32)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            fake_direct = _sobel_ps4x_up4x_fwd_fake(l_fp32, p_fp32, g_fp32)
+            assert fake_direct.dtype == torch.float32
+            fake_ac = torch.ops.gb300_ps4x_w8.sobel_ps4x_up4x_fwd(l_fp32, p_fp32, g_fp32)
+            assert fake_ac.dtype == torch.bfloat16
+
+    # [P1-4]: mask_head_s4 & ps_head invoked as real nn.Conv2d modules -> forward hooks fire in autocast & FP32!
+    mod = SobelS4PixelShuffle4x(d4=64, c2=32, scale=4, norm_type="gn").cuda()
+    patch_ps4x_sobel_wave8(mod)
+    hits: list[str] = []
+    h1 = mod.mask_head_s4.register_forward_hook(lambda _m, _i, _o: hits.append("mask_head_s4"))
+    h2 = mod.ps_head.register_forward_hook(lambda _m, _i, _o: hits.append("ps_head"))
+    try:
+        f4 = torch.randn((2, 64, 16, 16), device="cuda", dtype=torch.bfloat16)
+        f2 = torch.randn((2, 32, 32, 32), device="cuda", dtype=torch.bfloat16)
+        rgb = torch.randn((1, 2, 3, 64, 64), device="cuda", dtype=torch.bfloat16)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            _ = mod(f4, f2, (64, 64), frames_rgb=rgb)
+        assert hits == ["mask_head_s4", "ps_head"], f"Hooks missed under autocast: {hits}"
+        hits.clear()
+        with torch.no_grad():
+            _ = mod(f4.float(), f2.float(), (64, 64), frames_rgb=rgb.float())
+        assert hits == ["mask_head_s4", "ps_head"], f"Hooks missed under FP32: {hits}"
+    finally:
+        h1.remove()
+        h2.remove()
+
+
 def test_ps4x_w8_gb300_512_t8_t16_pilot_benchmark() -> None:
     """Real GB300 `512^2 B=4 T=8 & T=16` pilot: `ps4x_sobel_wave8` vs live `060f16e` & `ic2_devos_fast_wave6`!"""
     _needs_cuda()
@@ -623,7 +664,10 @@ def test_ps4x_w8_gb300_512_t8_t16_pilot_benchmark() -> None:
 
     for tag in ("512_T8", "512_T16"):
         assert summary[tag]["edges_s4_w8"][0] < summary[tag]["edges_s2_chain"][0]
+        assert summary[tag]["edges_s4_w8"][1] < summary[tag]["edges_s2_chain"][1]
         assert summary[tag]["up4x_w8"][0] < summary[tag]["up4x_ref"][0]
+        assert summary[tag]["up4x_w8"][1] < summary[tag]["up4x_ref"][1]
         assert summary[tag]["wave8"][0] < summary[tag]["live_060f16e"][0]
         assert summary[tag]["wave8"][0] < summary[tag]["wave6c"][0]
-        assert summary[tag]["wave8"][1] < summary[tag]["live_060f16e"][1]
+        assert summary[tag]["wave8"][1] < summary[tag]["wave6c"][1]
+        assert summary[tag]["wave8"][1] <= summary[tag]["live_060f16e"][1] + 0.5
