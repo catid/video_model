@@ -638,14 +638,39 @@ def _bf16_simple_fpn_decoder_forward(
         f_s4 = self.s4_prompt_skip(f_s4, prompt_mask, B, T)
 
     f4_up = _bilinear_keep_dtype(f8, size=f_s4.shape[-2:])
+    devos_skip = getattr(self, "devos_skip", None)
+    if devos_skip is not None:
+        f_s4 = devos_skip(f8, f4_up, f_s4)
     f4 = self.fuse_s4(torch.cat([f4_up, f_s4], dim=1))
+
+    pass1_mask_logits_s4: torch.Tensor | None = None
+    unc_logits: torch.Tensor | None = None
+    iter_corr = getattr(self, "iter_corr", None)
+    if iter_corr is not None:
+        f4, pass1_mask_logits_s4, unc_logits = iter_corr(
+            f4, prompt_mask, occ_logits, B=B, T=T
+        )
 
     if slot_bias_s4 is None and slot_fn_s4 is not None:
         slot_bias_s4 = slot_fn_s4(f4)
 
     f2: torch.Tensor | None = None
     sobel_mag: torch.Tensor | None = None
-    if self.convex_up is not None:
+    pixelshuffle_4x = getattr(self, "pixelshuffle_4x", None)
+    if pixelshuffle_4x is not None:
+        res = pixelshuffle_4x(
+            f4,
+            f_s2,
+            out_hw,
+            frames_rgb=frames_rgb,
+            slot_bias_s4=slot_bias_s4,
+            return_sobel_mag=return_feats,
+        )
+        if return_feats:
+            logits_full, sobel_mag = res
+        else:
+            logits_full = res
+    elif self.convex_up is not None:
         logits_full = self.convex_up(f4, f_s2, out_hw)
         if slot_bias_s4 is not None:
             logits_full = logits_full + _bilinear_keep_dtype(
@@ -685,6 +710,10 @@ def _bf16_simple_fpn_decoder_forward(
         "mask_logits": logits_full.view(B, T, 1, out_hw[0], out_hw[1]),
         "occ_logits": occ_logits,
     }
+    if pass1_mask_logits_s4 is not None:
+        out["pass1_mask_logits_s4"] = pass1_mask_logits_s4
+    if unc_logits is not None:
+        out["unc_logits"] = unc_logits
     if return_feats:
         out["_f2"] = f2 if f2 is not None else f_s2
         out["_f4"] = f4

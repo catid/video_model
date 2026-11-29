@@ -910,3 +910,45 @@ def test_m1_exact_fp32_grad_parity_and_zero_weight_nan_guard() -> None:
     assert torch.isfinite(l_z) and torch.isfinite(ml.grad).all()
 
 
+def test_060f16e_gen7ab_decoder_hooks_preserved() -> None:
+    """CPU regression for `#322`: `devos_skip`, `iter_corr`, & `pixelshuffle_4x` preserved after decoder patches."""
+    from gb300_speedup_lab.compile_stem.arch_speedups import patch_sobel_s4_pixelshuffle4x
+    from gb300_speedup_lab.loss_corr.fused_gn_gelu import patch_fused_groupnorm_stem_decoder
+
+    fr = torch.randn(1, 4, 3, 64, 64)
+    pm = torch.zeros(1, 1, 64, 64)
+    pm[:, :, 16:40, 16:40] = 1.0
+
+    # 1. Native Gen 7A/7B preset (`use_pixelshuffle_4x=True`, `devos_skip`, `iter_corr`)
+    m1 = build_vos_model(
+        "debug_corrgdn2_3to1_asym_mfbank_ps4x_ic2", t_len=4, img_size=64, hyena_backend="pytorch"
+    )
+    patch_fused_groupnorm_stem_decoder(m1)
+    out1 = m1(fr, pm, return_aux=True)
+    assert "pass1_mask_logits_s4" in out1 and "unc_logits" in out1
+    (out1["mask_logits"].sum() + out1["pass1_mask_logits_s4"].sum() + out1["unc_logits"].sum()).backward()
+    for sub_name in ("devos_skip", "iter_corr", "pixelshuffle_4x"):
+        sub = getattr(m1.decoder, sub_name)
+        assert sub is not None
+        assert all(p.grad is not None for p in sub.parameters() if p.requires_grad)
+
+    # 2. Same preset with `use_pixelshuffle_4x=False` under `fused_gn_gelu` & `patch_sobel_s4_pixelshuffle4x`
+    for patch_fn in (patch_fused_groupnorm_stem_decoder, patch_sobel_s4_pixelshuffle4x):
+        m = build_vos_model(
+            "debug_corrgdn2_3to1_asym_mfbank_ps4x_ic2",
+            t_len=4,
+            img_size=64,
+            hyena_backend="pytorch",
+            use_pixelshuffle_4x=False,
+        )
+        patch_fn(m)
+        out = m(fr, pm, return_aux=True)
+        assert "pass1_mask_logits_s4" in out and "unc_logits" in out
+        (out["mask_logits"].sum() + out["pass1_mask_logits_s4"].sum() + out["unc_logits"].sum()).backward()
+        for sub_name in ("devos_skip", "iter_corr"):
+            sub = getattr(m.decoder, sub_name)
+            assert sub is not None
+            assert all(p.grad is not None for p in sub.parameters() if p.requires_grad)
+
+
+
