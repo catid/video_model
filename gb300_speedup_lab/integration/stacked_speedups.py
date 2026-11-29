@@ -37,9 +37,12 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "fused_vos_loss_v2",
     "gdn2_fast",
     "corr_hyena_fast",
+    "hyena_wave3",
+    "vos_loss_wave3",
     # W4 + W5 (compile-stem-worker)
     "channels_last_1x1",
     "regional_compile",
+    "trunk_cudagraph",
     "rmsnorm2d_stem_decoder",
     "gaa_flat_concat",
     "asymkv_fa3d",
@@ -233,6 +236,27 @@ def _apply_corr_hyena_fast(ctx: SpeedupContext) -> None:
     ctx.meta["corr_hyena_fast"] = info
 
 
+def _apply_hyena_wave3(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import patch_hyena_wave3
+
+    n_patched = patch_hyena_wave3(ctx.model)
+    ctx.meta["hyena_wave3"] = {"patched": n_patched}
+
+
+def _apply_vos_loss_wave3(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import patch_vos_loss_v2_wave3
+
+    dev = next(ctx.model.parameters()).device
+    ctx.criterion = patch_vos_loss_v2_wave3(
+        ctx.criterion,
+        lovasz_mode="hist_exact",
+        use_cudagraph=True,
+        max_graph_entries=2,
+        device=dev,
+    )
+    ctx.meta["vos_loss_wave3"] = {"lovasz_mode": "hist_exact", "use_cudagraph": True}
+
+
 def _apply_channels_last_1x1(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.compile_stem.regional_compile import patch_channels_last_1x1
 
@@ -392,6 +416,13 @@ def _apply_regional_compile(ctx: SpeedupContext) -> None:
     )
 
 
+def _apply_trunk_cudagraph(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.compile_stem.trunk_cudagraph import patch_trunk_cudagraph
+
+    info = patch_trunk_cudagraph(ctx.model, num_warmup_iters=2, max_cached_stages=1)
+    ctx.meta["trunk_cudagraph"] = info
+
+
 _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
     "pre_fp8": {
         "preset_2h4g2a": _apply_preset_2h4g2a,
@@ -417,6 +448,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
     "post_fp8_pre_partition": {
         "gdn2_fast": _apply_gdn2_fast,
         "corr_hyena_fast": _apply_corr_hyena_fast,
+        "hyena_wave3": _apply_hyena_wave3,
     },
     "post_partition_pre_opt": {
         "channels_last_1x1": _apply_channels_last_1x1,
@@ -434,6 +466,8 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
     },
     "compile": {
         "regional_compile": _apply_regional_compile,
+        "vos_loss_wave3": _apply_vos_loss_wave3,
+        "trunk_cudagraph": _apply_trunk_cudagraph,
     },
 }
 

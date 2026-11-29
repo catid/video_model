@@ -18,18 +18,32 @@ from gb300_speedup_lab.loss_corr.fused_vos_loss_v2 import (
     patch_vos_loss_v2,
 )
 from gb300_speedup_lab.loss_corr.gdn2_fast import patch_gdn2_fast
+from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import (
+    FastVOSLossV2Wave3,
+    hyena_dwconv2d_qkv_fast,
+    hyena_fftconv2d_fast,
+    patch_hyena_loss_wave3,
+    patch_hyena_wave3,
+    patch_vos_loss_v2_wave3,
+)
 
 __all__ = [
+    "FastVOSLossV2Wave3",
     "FusedVOSLossV2",
     "compute_joint_empty_from_top_z",
+    "hyena_dwconv2d_qkv_fast",
+    "hyena_fftconv2d_fast",
     "hyena_fused_dw1d_t_inner_gate",
     "lovasz_tile_stratified_sample",
     "patch_anchor_cv_fast",
     "patch_corr_hyena_fast",
     "patch_gdn2_fast",
     "patch_hyena_fused_dw1d_gate",
+    "patch_hyena_loss_wave3",
+    "patch_hyena_wave3",
     "patch_local_4d_corr_fast",
     "patch_vos_loss_v2",
+    "patch_vos_loss_v2_wave3",
     "triton_anchor_bwd_warp_fast",
     "triton_anchor_cost_volume_v2_fast",
     "triton_local_4d_corr_fast",

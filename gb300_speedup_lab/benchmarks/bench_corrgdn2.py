@@ -388,7 +388,16 @@ def run_benchmark_for_resolution(
         "trunk_end": None,
     }
     hook_handles: list[Any] = []
-    if hasattr(model, "blocks") and len(model.blocks) > 0:
+    if getattr(model, "_trunk_cg_patched", False) and hasattr(model, "corr_to_trunk"):
+        # Avoid registering a forward hook on CUDA-graphed blocks[0]; corr_to_trunk is eager right before blk0!
+        def _post_corr_to_trunk(_m, _inp, _out):
+            if phase_state["recording"]:
+                ev = torch.cuda.Event(enable_timing=True)
+                ev.record()
+                phase_state["trunk_start"] = ev
+
+        hook_handles.append(model.corr_to_trunk.register_forward_hook(_post_corr_to_trunk))
+    elif hasattr(model, "blocks") and len(model.blocks) > 0:
         def _pre_blk0(_m, _inp):
             if phase_state["recording"]:
                 ev = torch.cuda.Event(enable_timing=True)
