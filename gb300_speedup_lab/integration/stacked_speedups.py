@@ -29,6 +29,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "fused_relu2_mxfp8",
     "fused_rmsnorm_qkv_mxfp8",
     "fa3d_fused_prep",
+    "asymkv_fused_mxfp8",
     "cudnn_fp8_sdpa",
     "triton_fp8_fa",
     "nvfp4_mlp",
@@ -39,6 +40,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "corr_hyena_fast",
     "hyena_wave3",
     "vos_loss_wave3",
+    "fused_gn_gelu",
     # W4 + W5 (compile-stem-worker)
     "channels_last_1x1",
     "regional_compile",
@@ -162,6 +164,22 @@ def _apply_two_tap_decoder(ctx: SpeedupContext) -> None:
     }
 
 
+def _apply_fused_gn_gelu(ctx: SpeedupContext) -> None:
+    if ctx.has("rmsnorm2d_stem_decoder"):
+        raise ValueError("Cannot enable both 'fused_gn_gelu' (lossless GroupNorm) and 'rmsnorm2d_stem_decoder'")
+    from gb300_speedup_lab.loss_corr.fused_gn_gelu import patch_fused_groupnorm_stem_decoder
+
+    rep = patch_fused_groupnorm_stem_decoder(ctx.model)
+    ctx.meta["fused_gn_gelu"] = {
+        "patched_conv_gn_act": rep.patched_conv_gn_act,
+        "patched_groupnorms": rep.patched_groupnorms,
+        "patched_stems_p4": rep.patched_stems_p4,
+        "patched_dual_path_s4": rep.patched_dual_path_s4,
+        "patched_sobel_ups": rep.patched_sobel_ups,
+        "patched_decoders_interp": rep.patched_decoders_interp,
+    }
+
+
 def _apply_fused_relu2_mxfp8(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.fp8_trunk.fused_relu2_mxfp8 import patch_vos_mlp_fused_relu2
 
@@ -206,6 +224,20 @@ def _apply_fa3d_fused_prep(ctx: SpeedupContext) -> None:
 
     info = patch_fa3d_fused_prep(ctx.model, prefer_bhld=False)
     ctx.meta["fa3d_fused_prep"] = info
+
+
+def _apply_asymkv_fused_mxfp8(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.asymkv_fused_mxfp8 import patch_asymkv_fused_mxfp8
+
+    info = patch_asymkv_fused_mxfp8(
+        ctx.model,
+        min_hw=24,
+        pool_mode="avg",
+        prefer_bhld=False,
+        convert_plain_fa3d=True,
+        fuse_norm2=True,
+    )
+    ctx.meta["asymkv_fused_mxfp8"] = info
 
 
 def _apply_cudnn_fp8_sdpa(ctx: SpeedupContext) -> None:
@@ -434,6 +466,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "asymkv_fa3d": _apply_asymkv_fa3d,
         "pixelshuffle4x": _apply_pixelshuffle4x,
         "two_tap_decoder": _apply_two_tap_decoder,
+        "fused_gn_gelu": _apply_fused_gn_gelu,
     },
     "fp8": {
         # Canonical order: fused_relu2 -> nvfp4_mlp (sets _skip_fused_norm2_mxfp8) -> fused_rmsnorm_qkv -> nvfp4_fused_rmsnorm -> fa3d_fused_prep -> cudnn_fp8_sdpa -> triton_fp8_fa
@@ -442,6 +475,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "fused_rmsnorm_qkv_mxfp8": _apply_fused_rmsnorm_qkv_mxfp8,
         "nvfp4_fused_rmsnorm": _apply_nvfp4_fused_rmsnorm,
         "fa3d_fused_prep": _apply_fa3d_fused_prep,
+        "asymkv_fused_mxfp8": _apply_asymkv_fused_mxfp8,
         "cudnn_fp8_sdpa": _apply_cudnn_fp8_sdpa,
         "triton_fp8_fa": _apply_triton_fp8_fa,
     },

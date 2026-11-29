@@ -11,6 +11,12 @@ from gb300_speedup_lab.loss_corr.corr_hyena_fast import (
     triton_local_4d_corr_fast,
     unpatch_corr_kernels_module,
 )
+from gb300_speedup_lab.loss_corr.fused_gn_gelu import (
+    FusedGroupNormPatchReport,
+    fused_groupnorm,
+    fused_groupnorm_gelu,
+    patch_fused_groupnorm_stem_decoder,
+)
 from gb300_speedup_lab.loss_corr.fused_vos_loss_v2 import (
     FusedVOSLossV2,
     compute_joint_empty_from_top_z,
@@ -29,14 +35,18 @@ from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import (
 
 __all__ = [
     "FastVOSLossV2Wave3",
+    "FusedGroupNormPatchReport",
     "FusedVOSLossV2",
     "compute_joint_empty_from_top_z",
+    "fused_groupnorm",
+    "fused_groupnorm_gelu",
     "hyena_dwconv2d_qkv_fast",
     "hyena_fftconv2d_fast",
     "hyena_fused_dw1d_t_inner_gate",
     "lovasz_tile_stratified_sample",
     "patch_anchor_cv_fast",
     "patch_corr_hyena_fast",
+    "patch_fused_groupnorm_stem_decoder",
     "patch_gdn2_fast",
     "patch_hyena_fused_dw1d_gate",
     "patch_hyena_loss_wave3",

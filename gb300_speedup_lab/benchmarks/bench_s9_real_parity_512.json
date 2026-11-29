@@ -1,0 +1,132 @@
+{
+  "gpu": "NVIDIA GB300",
+  "torch": "2.15.0+cu132",
+  "cuda": "13.2",
+  "cudnn": 92600,
+  "features": [
+    "gaa_flat_concat",
+    "fused_relu2_mxfp8",
+    "fused_rmsnorm_qkv_mxfp8",
+    "fa3d_fused_prep",
+    "gdn2_fast",
+    "corr_hyena_fast",
+    "hyena_wave3",
+    "channels_last_1x1",
+    "regional_compile",
+    "vos_loss_wave3",
+    "ema_k4",
+    "batched_sharded_ema",
+    "fused_zclip",
+    "unified_aux_conv_normuon",
+    "dual_stream_cg_opt",
+    "opt_wave2",
+    "fused_gn_gelu"
+  ],
+  "runs": {
+    "512": {
+      "img_size": 512,
+      "batch_size": 4,
+      "t_len": 8,
+      "warmup_steps": 3,
+      "timed_steps": 10,
+      "warmup_wall_s": 23.179,
+      "timed_wall_s": 1.719,
+      "features": [
+        "gaa_flat_concat",
+        "fused_relu2_mxfp8",
+        "fused_rmsnorm_qkv_mxfp8",
+        "fa3d_fused_prep",
+        "gdn2_fast",
+        "corr_hyena_fast",
+        "hyena_wave3",
+        "channels_last_1x1",
+        "regional_compile",
+        "vos_loss_wave3",
+        "ema_k4",
+        "batched_sharded_ema",
+        "fused_zclip",
+        "unified_aux_conv_normuon",
+        "dual_stream_cg_opt",
+        "opt_wave2",
+        "fused_gn_gelu"
+      ],
+      "model_info": {
+        "preset": "corrgdn2_v2_2048_l8",
+        "params_total": 396592839,
+        "params_m": 396.59,
+        "fp8_converted_layers": 48,
+        "ema_update_every": 4,
+        "compile_setup_s": 0.142
+      },
+      "data_source": "/dev/shm/gb300_vos/manifests/train_manifest_v4_local_subset.json",
+      "peak_vram_gib": 48.574,
+      "peak_reserved_gib": 52.33,
+      "clips_per_sec": 24.15,
+      "loss_first": 2.86937,
+      "loss_last": 2.06369,
+      "loss_all_finite": true,
+      "phases": {
+        "total_ms": {
+          "med": 165.621,
+          "p90": 177.018,
+          "p10": 163.377,
+          "mean": 171.865
+        },
+        "model_fwd_ms": {
+          "med": 52.817,
+          "p90": 64.798,
+          "p10": 51.788,
+          "mean": 59.509
+        },
+        "stem_ms": {
+          "med": 7.783,
+          "p90": 10.622,
+          "p10": 7.672,
+          "mean": 8.93
+        },
+        "trunk_fwd_ms": {
+          "med": 26.253,
+          "p90": 34.671,
+          "p10": 25.766,
+          "mean": 31.24
+        },
+        "decoder_ms": {
+          "med": 18.65,
+          "p90": 19.69,
+          "p10": 18.35,
+          "mean": 19.339
+        },
+        "loss_fwd_ms": {
+          "med": 2.139,
+          "p90": 2.18,
+          "p10": 2.097,
+          "mean": 2.141
+        },
+        "bwd_ms": {
+          "med": 91.291,
+          "p90": 91.774,
+          "p10": 91.191,
+          "mean": 91.416
+        },
+        "zclip_ms": {
+          "med": 0.723,
+          "p90": 0.731,
+          "p10": 0.717,
+          "mean": 0.724
+        },
+        "opt_ms": {
+          "med": 17.385,
+          "p90": 17.451,
+          "p10": 17.351,
+          "mean": 17.401
+        },
+        "ema_ms": {
+          "med": 0.002,
+          "p90": 2.018,
+          "p10": 0.002,
+          "mean": 0.537
+        }
+      }
+    }
+  }
+}
