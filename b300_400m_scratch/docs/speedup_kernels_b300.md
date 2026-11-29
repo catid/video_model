@@ -211,7 +211,18 @@ All four wins live strictly inside our already-owned kernel modules (`corr_kerne
 
 ---
 
-## 8. Recommended 2-Sprint Implementation Order (Post-Gen 6C)
+## 8. Mandatory Blackwell (`sm_103`) Guardrails & Anti-Patterns (`#561` Brief)
+
+1. **DO NOT Use `QuACK` `RMSNorm` (`use_quack=True`):** Causes **`8+ min` CuTe DSL JIT hangs** on variable-aspect validation clips (and `quack` is not installed). Keep **100% pure Triton 3.9** for `_fused_rmsnorm_mxfp8_quant_kernel` (`16 KB` per-CTA working set, static `BLOCK_D=2048` independent of `H, W` -> **zero** variable-aspect recompilation!).
+2. **SMEM Cliff Guard (`<= 99 KB` / `232 KB` B300 ceiling):** Avoid fused spatial-tile kernels whose per-CTA SMEM scales with `H × W` (like `subq_ops_fused` hitting the `99 KB` SMEM cliff above `16×16`). Every kernel in §§2–7 uses fixed-size tiles (`128×32`, `32×128`, `16×32`, `64×64`, `10×22×192 = 84 KB` max) with zero resolution-dependent SMEM growth.
+3. **Mandatory Custom-Op Autocast & Stride Hygiene (`#546`/`#549`):** Every new `@torch.library.custom_op` MUST:
+   - Explicitly honor `torch.is_autocast_enabled("cuda")` -> `torch.get_autocast_dtype("cuda")` so FP32 upstream outputs (e.g., `GroupNorm`) never silently drop into `280 ms` IEEE FP32 fallback.
+   - Register exact `register_fake` shapes/dtypes (zero input-output aliasing) for seamless composition with `@sys-perf-architect`'s regional `torch.compile(mode="default")`.
+   - Preserve exact `channels_last` 1×1 conv weight grad strides `(d_in, 1, d_in, d_in)` to keep PyTorch DDP `reducer.cpp` warning-free.
+
+---
+
+## 9. Recommended 2-Sprint Implementation Order (Post-Gen 6C)
 
 1. **Sprint A (Highest ROI, `< 2` hours, Zero Risk — Target **`-18 to -28 ms/st`**, **`-6 to -9 GB`** VRAM):**
    - `P0-K1a`: `joint_empty` `top_z` reuse (`10` LOC -> `-1.5 to -2.5 ms`)
