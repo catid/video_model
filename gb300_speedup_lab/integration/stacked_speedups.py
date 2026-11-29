@@ -29,8 +29,10 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "fused_relu2_mxfp8",
     "fused_rmsnorm_qkv_mxfp8",
     "fa3d_fused_prep",
+    "cudnn_fp8_sdpa",
     "triton_fp8_fa",
     "nvfp4_mlp",
+    "nvfp4_fused_rmsnorm",
     # W2 + P0-3 (loss-corr-kernels)
     "fused_vos_loss_v2",
     "gdn2_fast",
@@ -187,11 +189,27 @@ def _apply_fused_rmsnorm_qkv_mxfp8(ctx: SpeedupContext) -> None:
     ctx.meta["fused_rmsnorm_qkv_mxfp8"] = info
 
 
+def _apply_nvfp4_fused_rmsnorm(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.nvfp4_fused_rmsnorm import (
+        patch_trunk_fused_nvfp4_rmsnorm,
+    )
+
+    info = patch_trunk_fused_nvfp4_rmsnorm(ctx.model, fuse_norm2=True)
+    ctx.meta["nvfp4_fused_rmsnorm"] = info
+
+
 def _apply_fa3d_fused_prep(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.fp8_trunk.fa3d_fused_prep import patch_fa3d_fused_prep
 
     info = patch_fa3d_fused_prep(ctx.model, prefer_bhld=False)
     ctx.meta["fa3d_fused_prep"] = info
+
+
+def _apply_cudnn_fp8_sdpa(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe import patch_fa3d_cudnn_fp8
+
+    info = patch_fa3d_cudnn_fp8(ctx.model)
+    ctx.meta["cudnn_fp8_sdpa"] = info
 
 
 def _apply_triton_fp8_fa(ctx: SpeedupContext) -> None:
@@ -387,11 +405,13 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "two_tap_decoder": _apply_two_tap_decoder,
     },
     "fp8": {
-        # Canonical order: fused_relu2 -> nvfp4_mlp (sets _skip_fused_norm2_mxfp8) -> fused_rmsnorm_qkv -> fa3d_fused_prep -> triton_fp8_fa
+        # Canonical order: fused_relu2 -> nvfp4_mlp (sets _skip_fused_norm2_mxfp8) -> fused_rmsnorm_qkv -> nvfp4_fused_rmsnorm -> fa3d_fused_prep -> cudnn_fp8_sdpa -> triton_fp8_fa
         "fused_relu2_mxfp8": _apply_fused_relu2_mxfp8,
         "nvfp4_mlp": _apply_nvfp4_mlp,
         "fused_rmsnorm_qkv_mxfp8": _apply_fused_rmsnorm_qkv_mxfp8,
+        "nvfp4_fused_rmsnorm": _apply_nvfp4_fused_rmsnorm,
         "fa3d_fused_prep": _apply_fa3d_fused_prep,
+        "cudnn_fp8_sdpa": _apply_cudnn_fp8_sdpa,
         "triton_fp8_fa": _apply_triton_fp8_fa,
     },
     "post_fp8_pre_partition": {
