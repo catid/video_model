@@ -9,8 +9,9 @@ All throughput metrics use **strict harmonic steady-state rates** (`clips_per_st
   - **Efficiency:** `active=612.5s` (`total=657.9s` incl. `45.4s` JIT; **`5,239` steps**), **`266.4 clips/s` (`2131 fr/s`)**, `120.1 ms` mean (`opt_p50=0.329 ms`), **`35.0 GiB` VRAM**
 - **👑 Overall Custom Leader (Gen 7B `600.0 s`):** `g7b_6_2tap_ic2_devos_nvfp4` (`corrgdn2_3to1_asym_mfbank_2tap_ic2_2048_l8`, `396.5M` params, `4,302` steps): **`77.68%`** Cust Macro (**`78.62%`** Micro, **`78.62%`** Cust S2L+HMM, **`79.59%`** Causal ROI-Zoom Custom; `#1 fred 65.82%`, `#1 aot 70.27%`, `#1 mosev2 56.13%`, `70.30%` DAVIS17, `1` spike)
 - **Prior Gen 6E Champion (`600.0 s`):** `g6e_full_3_flagship_2tap_v6b` (`395.9M`, `4,125` st, `40.1 GiB`, `0` spikes): `56.34%` Pri EMA / `57.74%` RZ+HMM / `76.53%` Cust Macro (`78.75%` Cust RZ)
-- **120.0 s Screen Leader (Gen 7A):** `g7a_6_dense_ic2_devos_lunc` **`47.59%`** Pri EMA (`48.71%` RZ+HMM, `50.99%` F, `26.62%` `reapp_J`) & `g7a_3_ps4x_orig_gn` **`1,000` steps** / **`47.51%`** EMA / **`47.59%`** Raw / **`47.99%`** Occ@50 / **`48.43%`** S2L+HMM / **`70.81%`** Cust Macro (**`73.05%`** Cust RZ) / **`35.58 GiB`** VRAM (`+1.26–1.34 pp` over Gen 6E Screen `#1` `46.25%`)
-- **Integrity:** Total runs=`202` | Frozen Val SHA-256(s)=`['4484cfb5c484']` | Timing `sum_ratio <= 1.05`: **PASS (0 violations)** | Audits: [`docs/gen6e_full_audit.md`](../docs/gen6e_full_audit.md) | [`docs/gen7a_screen_audit.md`](../docs/gen7a_screen_audit.md) | [`docs/gen7b_full_audit.md`](../docs/gen7b_full_audit.md)
+- **👑 120.0 s Screen Leader (Gen 8A):** `g8a_1_no_teleport_stride` **`48.40%`** Pri BestEMA (`swa_90`, **`+0.81 pp`** vs Gen 7A `47.59%`, **`48.25%`** Raw, **`48.69%`** Occ@50, **`49.30%`** S2L+HMM, **`49.43%`** RZ+HMM, **`59.73%`** DAVIS17, `34.60 GiB`) | `g8a_2_ldist_020` **`50.16%`** Composed S2L+RZ+HMM (**FIRST `>50%` at `120 s`!**) | `g8a_0_ult3_s11_ctrl` **`1,049` steps** / **`71.54%`** Cust Macro | `g8a_4_ult3_ps4x_ic2_champ` **`74.83%`** Composed Cust / **`72.51%`** Cust µ / **`1.4545`** `vLoss` | `g8a_9_chimera_v8_clean` **`73.62%`** Multi-Clip Cust `M23`
+- **Prior 120.0 s Screen Leader (Gen 7A):** `g7a_6_dense_ic2_devos_lunc` `47.59%` Pri EMA (`48.71%` RZ+HMM) & `g7a_3_ps4x_orig_gn` `1,000` steps / `47.51%` EMA / `70.81%` Cust Macro (`73.05%` Cust RZ)
+- **Integrity:** Total runs=`212` | Frozen Val SHA-256(s)=`['4484cfb5c484']` | Timing `sum_ratio <= 1.05`: **PASS (0 violations)** | Audits: [`docs/gen6e_full_audit.md`](../docs/gen6e_full_audit.md) | [`docs/gen7a_screen_audit.md`](../docs/gen7a_screen_audit.md) | [`docs/gen7b_full_audit.md`](../docs/gen7b_full_audit.md) | [`docs/gen8a_screen_audit.md`](../docs/gen8a_screen_audit.md)
 
 ## Phase `gen7b_full` — Consolidated `8 × 600.0 s` Mega-Showdown (Sorted by Primary `EMA J&F`)
 
@@ -267,6 +268,21 @@ All throughput metrics use **strict harmonic steady-state rates** (`clips_per_st
 | 5 | `g6e_full_6_m3_asym_2tap_v6b` | `corrgdn2_m3_3to1_asym_2tap_2048_l8` (`396.1M`) | HybOpt v3 | 817.0 | 3,766 | **55.46%** | **55.80%** | 54.97% | **75.80%** | 52.08% | 58.85% | 68.62% | 48.50% | 49.27% | 88.41% | 159.7 | 200.4 | 40.1 | 1 |
 | 6 | `g6e_full_7_m3_asym_mfbank_v6b` | `corrgdn2_m3_3to1_asym_mfbank_gn_2048_l8` (`397.6M`) | HybOpt v3 | 660.3 | 3,557 | **55.19%** | **55.49%** | 54.76% | **76.00%** | 51.82% | 58.55% | 68.10% | 49.25% | 48.21% | 88.65% | 181.9 | 175.9 | 41.3 | 0 |
 
+## Phase `gen8a_screen` — Dataset `v6b_lvos` (`+ v8_clean` on `g8a_9`, 10 runs, `120.0 s`, sorted by `BestEMA J&F`)
+
+| Rank | Run | Shape (`Params`) | Optimizer | Wall (s) | Steps | **EMA J&F** | **Occ@50** | Raw J&F | **S2L+HMM** | **RZ+HMM** | **Comp S2L+RZ+H** | Custom EMA J&F (`Comp Cust`) | J | F | DAVIS17 | SA-V | LVOS v2 | Occ F1 | Clips/s | Step (ms) | VRAM (GB) | Spikes |
+|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1** | **`g8a_1_no_teleport_stride`** | `corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8` (`395.7M`) | HybOpt v3 W4 | 169.1 | 1,024 | **48.40%** | **48.69%** | **48.25%** | **49.30%** | **49.43%** | 49.98% | 70.71% (73.35%) | **45.20%** | **51.60%** | **59.73%** | 44.97% | 40.52% | 87.46% | 240.9 | 132.8 | **34.6** | 0 |
+| **2** | **`g8a_8_ult3_s10_2tap`** | `corrgdn2_2h2g4a_asym_mfbank_2tap_2048_l8` (`395.7M`) | HybOpt v3 W4 | 205.4 | 962 | **48.06%** | 48.04% | 48.11% | 48.67% | 49.05% | 49.72% | 70.27% (73.88%) | 45.05% | 51.08% | 59.16% | **45.05%** | 39.98% | 87.72% | 208.2 | 153.7 | 37.4 | 0 |
+| **3** | **`g8a_2_ldist_020`** | `corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8` (`395.7M`) | HybOpt v3 W4 | 212.5 | 1,029 | **48.02%** | 48.22% | 47.67% | 49.14% | 49.27% | **50.16%** | 70.13% (72.94%) | 44.73% | 51.32% | 58.37% | **45.05%** | 40.65% | 87.79% | 223.8 | 143.0 | 34.7 | 0 |
+| 4 | `g8a_3_ptrbank_ldist` | `corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8` (`395.8M`) | HybOpt v3 W4 | 244.7 | 1,027 | **47.88%** | 48.07% | 47.90% | 48.70% | 49.10% | 49.79% | 70.81% (74.26%) | 44.55% | 51.21% | 59.05% | 44.19% | 40.40% | 86.87% | 191.9 | 166.8 | 34.8 | 0 |
+| 5 | `g8a_5_2h0g6a_6x_fa3d` | `corrgdn2_2h0g6a_asym_mfbank_ps4x_2048_l8` (`395.5M`) | HybOpt v3 W4 | 174.6 | 1,044 | **47.82%** | 48.13% | 47.64% | 48.84% | 48.99% | 49.69% | 70.54% (73.76%) | 44.41% | 51.23% | 58.97% | 44.69% | 39.81% | **88.33%** | 245.0 | 130.6 | 34.9 | 0 |
+| **6** | **`g8a_4_ult3_ps4x_ic2_champ`** | `corrgdn2_2h2g4a_asym_mfbank_ps4x_ic2_2048_l8` (`396.3M`) | HybOpt v3 W4 | 234.2 | 958 | **47.74%** | 48.47% | 47.56% | 48.63% | 49.12% | 49.95% | 70.86% (**74.83%**) | 44.22% | 51.26% | 59.49% | 42.71% | 41.02% | 87.25% | 185.0 | 173.0 | 36.8 | 0 |
+| **7** | **`g8a_0_ult3_s11_ctrl`** | `corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8` (`395.7M`) | HybOpt v3 W4 | 157.5 | **1,049** | **47.64%** | 48.03% | 47.66% | 48.34% | 48.90% | 49.51% | **71.54%** (74.12%) | 44.44% | 50.84% | 59.00% | 43.17% | 40.76% | 87.98% | **246.5** | **129.8** | **34.6** | 0 |
+| 8 | `g8a_9_chimera_v8_clean` | `corrgdn2_2h2g4a_asym_mfbank_ps4x_ic2_2048_l8` (`396.3M`) | HybOpt v3 W4 | 217.2 | 951 | **47.39%** | 47.95% | 47.22% | 48.39% | 48.86% | 49.33% | 70.81% (74.55%) | 43.81% | 50.97% | 58.28% | 42.18% | **41.70%** | 87.55% | 192.9 | 165.9 | 36.9 | 0 |
+| 9 | `g8a_7_l12_d1536_deep` | `corrgdn2_l12_1536_asym_mfbank_ps4x_2048` (`395.3M`) | HybOpt v3 W4 | 227.1 | 843 | **47.05%** | 47.39% | 46.48% | 47.72% | 48.62% | 49.11% | 69.57% (72.72%) | 43.91% | 50.18% | 58.81% | 43.13% | 39.19% | 87.43% | 172.7 | 185.3 | 39.1 | 1 |
+| 10 | `g8a_6_corryaad_y128_2h2y4a` | `corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8` (`397.3M`) | HybOpt v3 W4 | 169.0 | 874 | **45.69%** | 45.95% | 45.59% | 46.53% | 47.00% | 47.94% | 68.55% (72.23%) | 42.48% | 48.90% | 55.82% | 42.61% | 38.64% | 88.03% | 204.6 | 156.4 | 35.3 | 0 |
+
 ## Phase `gen7a_screen` — Dataset `v6b_lvos` (`+ v7_t16_real` on `g7a_8/9`, 10 runs, `120.0 s`, sorted by `EMA J&F`)
 
 | Rank | Run | Shape (`Params`) | Optimizer | Wall (s) | Steps | **EMA J&F** | **Occ-Gated EMA J&F** | Raw J&F | **S2L+HMM** | **ROI-Zoom+HMM** | Custom EMA J&F (`Cust RZ`) | J | F | DAVIS17 | SA-V | LVOS v2 | Occ F1 | Clips/s | Step (ms) | VRAM (GB) | Spikes |
@@ -488,3 +504,13 @@ All throughput metrics use **strict harmonic steady-state rates** (`clips_per_st
 | `g7b_5_ps4x_ic2_devos_nvfp4` | 138.76 | 2.89 | 49.16 | 85.32 | 1.04 | 2.08 | 1.03 | 1.51 | 2.67 | 0.00 | 0.9973 (OK) | 230.6 | 1845 |
 | `g7b_3_ps4x_s9_mxfp8` | 121.44 | 4.63 | 44.02 | 71.31 | 1.01 | 2.15 | 1.01 | 1.04 | 1.95 | 0.00 | 0.9963 (OK) | 263.5 | 2108 |
 | `g7b_8_ps4x_nvfp4_stage4_t16_inter50` | 137.48 | 1.44 | 49.69 | 85.13 | 1.04 | 2.05 | 1.00 | 1.46 | 2.64 | 0.00 | 0.9974 (OK) | 232.8 | 1862 |
+| `g8a_1_no_teleport_stride` | 132.84 | 4.92 | 52.44 | 73.77 | 0.92 | 1.98 | 1.02 | 2.00 | 1.12 | 0.00 | 0.9963 (OK) | 240.9 | 1927 |
+| `g8a_8_ult3_s10_2tap` | 153.67 | 5.33 | 58.01 | 88.72 | 0.92 | 1.98 | 1.04 | 1.91 | 0.99 | 0.00 | 0.9969 (OK) | 208.2 | 1666 |
+| `g8a_2_ldist_020` | 142.96 | 4.27 | 58.67 | 78.56 | 0.97 | 1.96 | 1.03 | 2.49 | 1.35 | 0.00 | 0.9972 (OK) | 223.8 | 1791 |
+| `g8a_3_ptrbank_ldist` | 166.76 | 4.60 | 69.52 | 90.85 | 0.92 | 2.09 | 1.01 | 1.95 | 1.04 | 0.00 | 0.9970 (OK) | 191.9 | 1535 |
+| `g8a_5_2h0g6a_6x_fa3d` | 130.63 | 5.01 | 51.06 | 72.93 | 0.92 | 2.01 | 1.03 | 1.98 | 1.12 | 0.00 | 0.9965 (OK) | 245.0 | 1960 |
+| `g8a_4_ult3_ps4x_ic2_champ` | 172.99 | 5.16 | 74.67 | 91.54 | 0.96 | 2.04 | 1.03 | 2.07 | 1.28 | 0.00 | 0.9974 (OK) | 185.0 | 1480 |
+| `g8a_0_ult3_s11_ctrl` | 129.84 | 4.80 | 51.28 | 72.18 | 0.94 | 2.04 | 1.03 | 1.98 | 1.15 | 0.00 | 0.9965 (OK) | 246.5 | 1972 |
+| `g8a_9_chimera_v8_clean` | 165.89 | 5.02 | 73.50 | 85.84 | 0.96 | 1.94 | 1.00 | 2.36 | 1.28 | 0.00 | 0.9972 (OK) | 192.9 | 1543 |
+| `g8a_7_l12_d1536_deep` | 185.29 | 6.09 | 74.12 | 102.64 | 0.82 | 1.64 | 0.83 | 1.88 | 1.10 | 0.00 | 0.9966 (OK) | 172.7 | 1382 |
+| `g8a_6_corryaad_y128_2h2y4a` | 156.39 | 4.46 | 60.89 | 88.78 | 0.98 | 1.96 | 1.03 | 2.37 | 1.34 | 0.00 | 0.9969 (OK) | 204.6 | 1637 |
