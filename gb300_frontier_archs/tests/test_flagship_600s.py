@@ -48,7 +48,7 @@ def test_flagship_registry_and_dry_run_all_5_arms() -> None:
         "flagship0_ctrl_600s",
         "flagship1_ult2_nvfp4_sprint_600s",
         "flagship2_ult3_nvfp4_dense_asymkv_600s",
-        "flagship3_arm5_unified_t16_600s",
+        "flagship3_ult5_nvfp4_dense_asymkv_t16_600s",
         "flagship4_yaad_s9_600s",
     ]
     assert list(FLAGSHIP_600S_ARMS.keys()) == expected_arms
@@ -106,13 +106,23 @@ def test_flagship_registry_and_dry_run_all_5_arms() -> None:
     assert int(f2["asymkv_fused_mxfp8"]["mixers_patched"]) == 4
     assert int(f2["fused_gn_gelu"]["patched_groupnorms"]) == 17
 
-    f3 = arms["flagship3_arm5_unified_t16_600s"]
+    f3 = arms["flagship3_ult5_nvfp4_dense_asymkv_t16_600s"]
+    assert int(f3["nvfp4_blocks"]) == 7
+    assert int(f3["fused_norm2_nvfp4_blocks"]) == 7
+    assert int(f3["asymkv_nvfp4_blocks_upgraded"]) == 3
+    assert int(f3["cudnn_fp8_sdpa"].get("patched", 0)) == 4
+    assert int(f3["asymkv_fused_mxfp8"]["min_hw"]) == 24
+    assert int(f3["asymkv_fused_mxfp8"]["mixers_patched"]) == 4
     assert int(f3["fused_gn_gelu"]["patched_groupnorms"]) == 17
-    f3_spec = FLAGSHIP_600S_ARMS["flagship3_arm5_unified_t16_600s"]
-    assert f3_spec.t16_sprint_dense_cooldown_frac == pytest.approx(0.20)
+    f3_spec = FLAGSHIP_600S_ARMS["flagship3_ult5_nvfp4_dense_asymkv_t16_600s"]
     curr3 = HORIZON_PRESETS[f3_spec.t16_curriculum_name]
     assert curr3.stages[-1].t_len == 16
     assert curr3.stages[-1].synth_interleave_prob == pytest.approx(0.50)
+    t_geom = f3["asymkv_t_geometry"]
+    assert all(int(g["M_q_mod_32"]) == 0 and int(g["M_kv_mod_32"]) == 0 for g in t_geom)
+    # Verify cuDNN FP8 SDPA expected on BOTH 512^2 T=8 (8200,2824) and 512^2 T=16 (16392,4872)
+    fp8_pairs = {(int(g["L_q"]), int(g["L_kv"])) for g in t_geom if g["cudnn_fp8_expected"]}
+    assert (8200, 2824) in fp8_pairs and (16392, 4872) in fp8_pairs
 
     f4 = arms["flagship4_yaad_s9_600s"]
     assert int(f4["fused_gn_gelu"]["patched_groupnorms"]) == 17
@@ -324,14 +334,15 @@ def test_flagship_summary_and_markdown_report_rendering(tmp_path: Path) -> None:
                 drift_best=-0.0012,
             ),
         },
-        "flagship3_arm5_unified_t16_600s": {
-            "arm": "flagship3_arm5_unified_t16_600s",
+        "flagship3_ult5_nvfp4_dense_asymkv_t16_600s": {
+            "arm": "flagship3_ult5_nvfp4_dense_asymkv_t16_600s",
             "budget_s": 600.0,
-            "total_steps": 3820,
-            "train_s": 603.0,
-            "wall_s": 900.1,
-            "peak_vram_gib": 58.10,
-            "stage_median_ms": {"256_T8": 86.0, "384_T8": 117.0, "512_T16": 265.0},
+            "total_steps": 4420,
+            "train_wall_s": 603.0,
+            "total_wall_s": 900.1,
+            "peak_vram_gib": 53.08,
+            "norm_counts": {"groupnorm_count": 17, "rmsnorm2d_count": 0},
+            "stage_median_ms": {"256_T8": 71.0, "384_T8": 103.5, "512_T8": 153.2, "512_T16": 277.6},
             "bf16_cooldown_recompiles": 0,
             "zero_leakage": True,
             "dual_val": _make_mock_dual_val(
@@ -414,7 +425,7 @@ def test_flagship_summary_and_markdown_report_rendering(tmp_path: Path) -> None:
     assert "# Grand `600s` (`walnut`-Horizon!) 5-Arm Flagship Showdown Results" in md
     assert "flagship0_ctrl_600s" in md
     assert "flagship1_ult2_nvfp4_sprint_600s" in md
-    assert "flagship3_arm5_unified_t16_600s" in md
+    assert "flagship3_ult5_nvfp4_dense_asymkv_t16_600s" in md
     assert "flagship4_yaad_s9_600s" in md
     assert "53.15%" in md
     assert "53.40%" in md

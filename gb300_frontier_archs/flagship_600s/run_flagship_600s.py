@@ -19,8 +19,10 @@ The 5 Locked Flagship Arms (`seed=42`, `mbs=4`, `17/17` original `GroupNorm` int
   3. **`flagship2_ult3_nvfp4_dense_asymkv_600s`**: #1 All-Time 5/5 Grand Slam 100% Dense-Query Zero-Token-Drop
      `ult3_s9_nvfp4_cudnn_fp8_dense_asymkv` (`corrgdn2_v2` + `S9` + `Fused AsymKV(min_hw=24)` +
      `NVFP4[0..6]` + `4x cuDNN 9.26 FP8 SDPA` + `10%` BF16 cd + W1).
-  4. **`flagship3_arm5_unified_t16_600s`**: #1 Unified `T=8 + T=16` `t16_arm5_sprint_s8_fwd_interleave50`
-     (`SPRINT 2:2` + `S9` + `fwd_interleave50` + `20%` dense cd + `paired` EMA/SWA + W1).
+  4. **`flagship3_ult5_nvfp4_dense_asymkv_t16_600s`**: #1 Unified `T=8 + T=16` 100% Dense-Query
+     `ult5_s9_nvfp4_cudnn_fp8_dense_asymkv_t16` (`corrgdn2_v2` + `S9` + `Fused AsymKV(min_hw=24)` +
+     `NVFP4[0..6]` + `4x cuDNN 9.26 FP8 SDPA` on BOTH `T=8 (8200,2824)` & `T=16 (16392,4872)` +
+     `fwd_interleave50` + `10%` BF16 cd + `paired` EMA/SWA + W1).
   5. **`flagship4_yaad_s9_600s`**: #1 Fast-Weight Memory `yaad_arm6_s9_fused_asymkv_gn`
      (`CorrYaad-ETTT` + `YaadCUDAGraph` + `S9` + `Fused AsymKV(min_hw=24)` + W1).
 
@@ -84,17 +86,18 @@ from gb300_frontier_archs.deltatok_v5_active.ultimate_s9_showdown import (
     run_ultimate_dry_run_audit,
     run_ultimate_pilot_timing,
 )
+from gb300_frontier_archs.deltatok_v5_active.ultimate_s9_t16_runner import (
+    ULT5_ARM_NAME,
+    ULT5_CURRICULUM_NAME,
+    run_ult5_dry_run_audit,
+    run_ult5_iso_time,
+)
 from gb300_frontier_archs.miras_yaad_ettt.run_yaad_ablation import (
     YAAD_ABLATION_ARMS,
     run_yaad_arm,
 )
-from gb300_frontier_archs.synthetic_t16.curriculum import HORIZON_PRESETS
 from gb300_frontier_archs.synthetic_t16.evaluator import evaluate_long_horizon_t16
 from gb300_frontier_archs.synthetic_t16.generator import verify_zero_eval_leakage
-from gb300_frontier_archs.synthetic_t16.run_t16_ablation import (
-    _build_model_by_name,
-    run_t16_ablation,
-)
 from gb300_frontier_archs.transfer_ablations.dual_val import (
     DEFAULT_CUSTOM_VAL_MANIFEST,
     DEFAULT_PRIMARY_VAL_MANIFEST,
@@ -132,14 +135,12 @@ class FlagshipArmSpec:
 
     name: str
     role: str
-    backend: str  # "ctrl_s7" | "ultimate_s9" | "t16_unified_s9" | "yaad_s9"
+    backend: str  # "ctrl_s7" | "ultimate_s9" | "ult5_t16_s9" | "yaad_s9"
     source_arm: str
     model_name: str
     description: str
     default_budget_s: float = 600.0
-    t16_model_name: str = ""
     t16_curriculum_name: str = ""
-    t16_sprint_dense_cooldown_frac: float = 0.0
 
 
 FLAGSHIP_600S_ARMS: dict[str, FlagshipArmSpec] = {
@@ -180,21 +181,21 @@ FLAGSHIP_600S_ARMS: dict[str, FlagshipArmSpec] = {
             "FusedAsymKV) + 4x cuDNN 9.26 FP8 SDPA (L_kv=2824) + last-10% BF16 cd + W1 winners + paired EMA/SWA"
         ),
     ),
-    "flagship3_arm5_unified_t16_600s": FlagshipArmSpec(
-        name="flagship3_arm5_unified_t16_600s",
-        role="#1 Unified T=8 + T=16 (SPRINT 2:2 + Fwd-Interleave50)",
-        backend="t16_unified_s9",
-        source_arm="t16_arm5_sprint_s8_fwd_interleave50",
-        model_name="corrgdn2_sprint_2h2g4a_2048_l8",
+    "flagship3_ult5_nvfp4_dense_asymkv_t16_600s": FlagshipArmSpec(
+        name="flagship3_ult5_nvfp4_dense_asymkv_t16_600s",
+        role="#1 Unified T=8 + T=16 100% Dense-Query (ult5: NVFP4 + cuDNN FP8 + AsymKV + T=16)",
+        backend="ult5_t16_s9",
+        source_arm=ULT5_ARM_NAME,
+        model_name="corrgdn2_v2_2048_l8",
         description=(
-            "#1 Unified T=8 + T=16 t16_arm5_sprint_s8_fwd_interleave50 at 600s iso-time: "
-            "SPRINT 2:2 (20% dense cd) + S9 (P1-K6 Lossless GroupNorm + TrunkCUDAGraph(max_stages=2) + "
-            "vos_loss_wave3(max_entries=4)) + r7_4stage_15_25_45_15_fwd_interleave50 (50% native forward "
-            "T=8 / 50% Synthetic-T16 p_clean_long=0.15) + W1 winners + paired EMA/SWA"
+            "#1 Unified T=8 + T=16 100% Dense-Query ult5_s9_nvfp4_cudnn_fp8_dense_asymkv_t16 at 600s iso-time: "
+            "corrgdn2_v2_2048_l8 + S9 (P1-K6 Lossless GroupNorm + Fused AsymKV-FA3D(min_hw=24) + "
+            "TrunkCUDAGraph(max_stages=2) + vos_loss_wave3(max_entries=4)) + NVFP4 MLPs[0..6] (RHT+SR, min_m=10000, "
+            "MRO-composed with FusedAsymKV) + 4x cuDNN 9.26 FP8 SDPA on BOTH T=8 (8200,2824) & T=16 (16392,4872) + "
+            "r7_4stage_15_25_45_15_fwd_interleave50 (50% native fwd T=8 / 50% Synth-T16 p_clean_long=0.15) + "
+            "last-10% BF16 cd + W1 winners + paired EMA/SWA"
         ),
-        t16_model_name="corrgdn2_sprint_2h2g4a_2048_l8",
-        t16_curriculum_name="r7_4stage_15_25_45_15_fwd_interleave50",
-        t16_sprint_dense_cooldown_frac=0.20,
+        t16_curriculum_name=ULT5_CURRICULUM_NAME,
     ),
     "flagship4_yaad_s9_600s": FlagshipArmSpec(
         name="flagship4_yaad_s9_600s",
@@ -572,32 +573,29 @@ def run_flagship_dry_run_audit(
                 "fp8_conversion": fp8_conv,
                 "geometry": geom,
             }
-        elif spec.backend == "t16_unified_s9":
-            curr = HORIZON_PRESETS[spec.t16_curriculum_name]
-            sched = SCHEDULE_PRESETS["cos_wsd_30_d2z"]
-            curr.validate_with_schedule(sched)
-            geom = curr.validate_mxfp8_geometry(patch_size=16, n_prefix=8, fp8_min_m=4096)
-            with torch.device("meta"):
-                m, fp8_fn, _ = _build_model_by_name(spec.t16_model_name, device=torch.device("meta"))
-                gn_rep = patch_fused_groupnorm_stem_decoder(m)
-                norm_counts = _assert_groupnorm_intact(m)
-                fp8_conv = fp8_fn(
-                    m,
-                    FP8Config(enabled=True, recipe="mxfp8", min_m=4096, min_dim=512, grad_dtype="e4m3fn"),
-                )
-                comp = audit_model_compliance(m, partition_vos_model(m))
+        elif spec.backend == "ult5_t16_s9":
+            u5 = run_ult5_dry_run_audit(
+                train_manifest=train_manifest,
+                primary_val_manifest=primary_val_manifest,
+                custom_val_manifest=custom_val_manifest,
+            )
+            assert u5["norm_counts"]["rmsnorm2d_count"] == 0
+            assert u5["norm_counts"]["groupnorm_count"] > 0
             arm_reports[name] = {
                 "role": spec.role,
                 "source_arm": spec.source_arm,
                 "model_name": spec.model_name,
-                "norm_counts": norm_counts,
-                "fused_gn_gelu": {
-                    "patched_conv_gn_act": gn_rep.patched_conv_gn_act,
-                    "patched_groupnorms": gn_rep.patched_groupnorms,
-                },
-                "compliance": comp,
-                "fp8_conversion": fp8_conv,
-                "geometry": geom,
+                "norm_counts": u5["norm_counts"],
+                "fused_gn_gelu": u5.get("fused_gn_gelu"),
+                "compliance": u5["compliance"],
+                "fp8_conversion": u5["fp8_conversion"],
+                "nvfp4_blocks": int(u5.get("nvfp4_block_count", 0)),
+                "fused_norm2_nvfp4_blocks": int(u5.get("fused_norm2_nvfp4_block_count", 0)),
+                "asymkv_nvfp4_blocks_upgraded": int(u5.get("asymkv_nvfp4_blocks_upgraded", 0)),
+                "cudnn_fp8_sdpa": u5.get("cudnn_fp8_sdpa", {}),
+                "asymkv_fused_mxfp8": u5.get("asymkv_fused_mxfp8", {}),
+                "geometry": u5["horizon_geometry"],
+                "asymkv_t_geometry": u5["asymkv_t_geometry"],
             }
         elif spec.backend == "yaad_s9":
             from gb300_frontier_archs.miras_yaad_ettt import (
@@ -1217,12 +1215,8 @@ def run_flagship_arm(
             skip_val=skip_val,
             tmp_dir=tmp_dir,
         )
-    elif spec.backend == "t16_unified_s9":
-        res = run_t16_ablation(
-            model_name=spec.t16_model_name,
-            curriculum_name=spec.t16_curriculum_name,
-            schedule_name="cos_wsd_30_d2z",
-            averager_mode="paired",
+    elif spec.backend == "ult5_t16_s9":
+        res = run_ult5_iso_time(
             steps=steps,
             budget_s=eff_budget,
             seed=seed,
@@ -1231,12 +1225,11 @@ def run_flagship_arm(
             custom_val_manifest=custom_val_manifest,
             val_batch_size=min(int(val_batch_size), int(t16_val_batch_size)),
             val_max_batches=val_max_batches,
-            skip_val=skip_val,
-            use_s8=True,
-            use_fused_gn_gelu=True,
-            sprint_dense_cooldown_frac=float(spec.t16_sprint_dense_cooldown_frac),
+            use_cudagraph=True,
             trunk_cg_max_stages=2,
             loss_cg_max_entries=4,
+            tmp_dir=tmp_dir,
+            skip_val=skip_val,
         )
         res["arm"] = spec.name
         res["source_arm"] = spec.source_arm
