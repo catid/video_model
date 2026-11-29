@@ -31,6 +31,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "fa3d_fused_prep",
     "asymkv_fused_mxfp8",
     "cudnn_fp8_sdpa",
+    "fa3d_fused_fp8_sdpa",
     "triton_fp8_fa",
     "nvfp4_mlp",
     "nvfp4_mlp_m10k",
@@ -333,6 +334,13 @@ def _apply_cudnn_fp8_sdpa(ctx: SpeedupContext) -> None:
 
     info = patch_fa3d_cudnn_fp8(ctx.model)
     ctx.meta["cudnn_fp8_sdpa"] = info
+
+
+def _apply_fa3d_fused_fp8_sdpa(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.fa3d_fused_fp8_sdpa import patch_fa3d_fused_fp8_sdpa
+
+    info = patch_fa3d_fused_fp8_sdpa(ctx.model, use_delayed_amax=True)
+    ctx.meta["fa3d_fused_fp8_sdpa"] = info
 
 
 def _apply_triton_fp8_fa(ctx: SpeedupContext) -> None:
@@ -666,6 +674,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "asymkv_fused_mxfp8": _apply_asymkv_fused_mxfp8,
         "nvfp4_fused_relu2_wave6": _apply_nvfp4_fused_relu2_wave6,
         "cudnn_fp8_sdpa": _apply_cudnn_fp8_sdpa,
+        "fa3d_fused_fp8_sdpa": _apply_fa3d_fused_fp8_sdpa,
         "triton_fp8_fa": _apply_triton_fp8_fa,
     },
     "post_fp8_pre_partition": {

@@ -1190,10 +1190,19 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
             return False
         return wo._can_use_fp8(attn_bhld, M)
 
-    def _run_out_proj(self, attn_out: torch.Tensor, B: int, L: int) -> torch.Tensor:
+    def _run_out_proj(
+        self,
+        attn_out: torch.Tensor,
+        B: int,
+        L: int,
+        *,
+        bhld_wo_fn: Any = None,
+    ) -> torch.Tensor:
         """Project SDPA output `attn_out [B, H, L, D]` through `self.wo` with zero-copy MXFP8 when eligible."""
         if self.wo is None:
             return attn_out.transpose(1, 2).reshape(B, L, self.d_attn)
+        if bhld_wo_fn is not None:
+            return bhld_wo_fn(attn_out)
         M = B * L
         if self._can_use_fused_wo_mxfp8(attn_out, M):
             target_dtype = _resolve_cuda_compute_dtype(attn_out)
@@ -1207,9 +1216,9 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
 
     def _forward_from_qkv(
         self,
-        q: torch.Tensor,            # [B, L, H_Q, D]
-        k: torch.Tensor,            # [B, L, H_KV, D]
-        v: torch.Tensor,            # [B, L, H_KV, D]
+        q: torch.Tensor,            # [B, L, H_Q, D] or 1716a62 3D [B, L, d_attn]
+        k: torch.Tensor,            # [B, L, H_KV, D] or 1716a62 3D [B, L_kv, kv_dim]
+        v: torch.Tensor,            # [B, L, H_KV, D] or 1716a62 3D [B, L_kv, kv_dim]
         *,
         B: int,
         L: int,
@@ -1221,7 +1230,32 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
         return_kv: bool = False,
         v0_resid: torch.Tensor | None = None,
         v_resid_lambda: torch.Tensor | float | None = None,
+        kv_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        bhld_wo_fn: Any = None,
     ) -> Any:
+        if q.ndim == 3:
+            if k.shape[1] != L or kv_cos_sin is not None:
+                return FlashAttention3D._forward_from_qkv(
+                    self,
+                    q,
+                    k,
+                    v,
+                    B=B,
+                    L=L,
+                    thw=thw,
+                    is_5d=is_5d,
+                    is_causal=is_causal,
+                    attn_mask=attn_mask,
+                    n_prefix_tokens=n_prefix_tokens,
+                    return_kv=return_kv,
+                    v0_resid=v0_resid,
+                    v_resid_lambda=v_resid_lambda,
+                    kv_cos_sin=kv_cos_sin,
+                    bhld_wo_fn=bhld_wo_fn,
+                )
+            q = q.view(B, L, self.n_heads, self.head_dim)
+            k = k.view(B, L, self.n_kv_heads, self.head_dim)
+            v = v.view(B, L, self.n_kv_heads, self.head_dim)
         use_triton = (
             (self.backend != "pytorch")
             and _HAS_TRITON
@@ -1296,7 +1330,7 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
                 enable_gqa=self.enable_gqa,
             )
 
-        out = self._run_out_proj(attn_out, B, L)
+        out = self._run_out_proj(attn_out, B, L, bhld_wo_fn=bhld_wo_fn)
         if is_5d:
             assert thw is not None
             out_dim = self.d_model if self.wo is not None else self.d_attn

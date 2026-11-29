@@ -5714,10 +5714,19 @@ def _get_or_init_qkv_ring(mod: nn.Module, device: torch.device) -> torch.Tensor:
     return ring
 
 
-def _wave7_fa3d_run_out_proj(self: FlashAttention3D, attn_out: torch.Tensor, B: int, L: int) -> torch.Tensor:
+def _wave7_fa3d_run_out_proj(
+    self: FlashAttention3D,
+    attn_out: torch.Tensor,
+    B: int,
+    L: int,
+    *,
+    bhld_wo_fn: Any = None,
+) -> torch.Tensor:
     """`Q1` drop-in replacement for `FlashAttention3D._run_out_proj` (uses NVFP4 on `blocks[1..6]`, MXFP8 elsewhere)."""
     if self.wo is None:
         return attn_out.transpose(1, 2).reshape(B, L, self.d_attn)
+    if bhld_wo_fn is not None:
+        return bhld_wo_fn(attn_out)
     M = B * L
     blk_ref = getattr(self, "_wave7_parent_blk_ref", None)
     parent_blk = blk_ref() if blk_ref is not None else None
@@ -5759,8 +5768,22 @@ def _wave7_hyena_post_qkv(
     conditioning: torch.Tensor | None = None,
     prompt_mask: torch.Tensor | None = None,
     z_fg: torch.Tensor | None = None,
+    wo_fn: Any = None,
 ) -> torch.Tensor:
     """`L2`/`Q1` HyenaND3D `_forward_from_qkv` fusing `outer_gate + RMSNorm` directly into `wo` (MXFP8 or NVFP4)!"""
+    if wo_fn is not None:
+        return HyenaND3D._forward_from_qkv(
+            self,
+            x_5d,
+            q_proj,
+            k_proj,
+            v_proj,
+            is_flat=is_flat,
+            conditioning=conditioning,
+            prompt_mask=prompt_mask,
+            z_fg=z_fg,
+            wo_fn=wo_fn,
+        )
     B, T, H, W, C = q_proj.shape
     M = B * T * H * W
     use_triton = self._use_triton(q_proj)
@@ -5920,12 +5943,30 @@ def _wave7_gdn2_post_qkv(
     frame_vis: torch.Tensor | None = None,
     init_state: torch.Tensor | None = None,
     return_state: bool = False,
+    wo_fn: Any = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """`L2`/`Q1` GDN2 `_forward_from_qkv`:
     - When `gdn2_core_wave6` is NOT attached: fuses `out_norm_skip -> wo` (MXFP8 or NVFP4, ZERO `out_4d` HBM!).
     - When `gdn2_core_wave6` IS attached: preserves `gdn2_core_wave6`'s zero-intermediate core untouched and
       upgrades `self.wo` to Wave 7A NVFP4 on `Q1` `blocks[1..6]`!
     """
+    if wo_fn is not None:
+        return FrameChunkGatedDeltaNet2._forward_from_qkv(
+            self,
+            x_flat,
+            q_flat,
+            k_flat,
+            v_flat,
+            B=B,
+            L=L,
+            thw=thw,
+            is_5d=is_5d,
+            n_prefix_tokens=n_prefix_tokens,
+            frame_vis=frame_vis,
+            init_state=init_state,
+            return_state=return_state,
+            wo_fn=wo_fn,
+        )
     orig_fn = getattr(self, "_orig_wave7_gdn2_post_qkv", None)
     wo = self.wo
     M = B * L
@@ -6249,6 +6290,23 @@ class _Wave7BlockMixin:
             mixer._get_asym_kv_rope(thw, q_flat.device, stride=mixer.asym_kv_stride, t_offset=0)
             if (used_asym and mixer.use_3d_rope) else None
         )
+        if getattr(mixer, "_s15_generic_patched", False):
+            return mixer._forward_from_qkv(
+                q_flat,
+                k_flat,
+                v_flat,
+                B=B,
+                L=L,
+                thw=thw,
+                is_5d=is_5d,
+                is_causal=None,
+                attn_mask=attn_mask,
+                n_prefix_tokens=n_prefix_tokens,
+                return_kv=return_kv,
+                v0_resid=v0_resid,
+                v_resid_lambda=v_resid_lambda,
+                kv_cos_sin=kv_cs,
+            )
         return FlashAttention3D._forward_from_qkv(
             mixer,
             q_flat,

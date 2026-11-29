@@ -2157,6 +2157,7 @@ class FusedAsymKVFlashAttention3D(AsymKVFlashAttention3D, FusedPrepFlashAttentio
         return_kv: bool = False,
         v0_resid: torch.Tensor | None = None,
         v_resid_lambda: torch.Tensor | float | None = None,
+        bhld_wo_fn: Any = None,
     ) -> Any:
         """Fused post-QKV path for asymmetric `L_q != L_kv`: prep -> SDPA -> zero-copy MXFP8 `wo`."""
         use_triton = (
@@ -2219,7 +2220,7 @@ class FusedAsymKVFlashAttention3D(AsymKVFlashAttention3D, FusedPrepFlashAttentio
             k_ret, v_ret = (k, v) if return_kv else (None, None)
 
         attn_out = self._dispatch_sdpa(q_sdpa, k_sdpa, v_sdpa, attn_mask=None, is_causal=False)
-        out = self._run_out_proj(attn_out, B, L_q)
+        out = self._run_out_proj(attn_out, B, L_q, bhld_wo_fn=bhld_wo_fn)
         if is_5d:
             out_dim = self.d_model if self.wo is not None else self.d_attn
             out = out.view(B, thw[0], thw[1], thw[2], out_dim)
