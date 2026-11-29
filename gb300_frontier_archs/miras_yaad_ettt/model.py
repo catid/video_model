@@ -999,6 +999,7 @@ def convert_corryaad_trunk_to_fp8(
             for role in ("wq", "wk", "wv", "wo"):
                 lin = getattr(mixer, role, None)
                 if isinstance(lin, FP8Linear):
+                    yaad_converted += 1
                     continue
                 if (
                     isinstance(lin, nn.Linear)
