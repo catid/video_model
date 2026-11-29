@@ -1799,6 +1799,10 @@ def _run_sparse_block(
     use_ckpt: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Execute `'G'` or `'A'` block on sparse `[B, L_sub, C]` with full `P0-K2`/`P0-K3` stacking!"""
+    if blk.kind not in ("G", "A"):
+        raise ValueError(
+            f"SPRINT sparse block execution only supports kind in ('G', 'A'), got {blk.kind!r}"
+        )
     B, L_sub, _C = x_cat.shape
     dp = float(getattr(blk, "drop_path", 0.0))
     p0k3_qkv_fn = _get_p0k3_shared_qkv_fn()
@@ -1843,7 +1847,7 @@ def _run_sparse_block(
                 cos_sub=cos_sub,
                 sin_sub=sin_sub,
             )
-        else:
+        elif blk.kind == "A":
             use_vr = bool(getattr(blk, "use_value_resid", False))
             sp_mask = (
                 _build_sparse_block_causal_mask(T, N, K_t, R, q_f.device)
@@ -1906,16 +1910,30 @@ def _run_dense_flat_block(
     v0: torch.Tensor | None,
     need_v0: bool,
     use_ckpt: bool,
+    prompt_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Dense flat `[B, R + L, C]` block runner (P1-2 + P0-K3 stacked) used in cooldown & eval."""
     dp = float(getattr(blk, "drop_path", 0.0))
+    orig_blk = getattr(blk, "_orig_mod", blk)
+    blk_kind = getattr(orig_blk, "kind", None)
+    pass_pm = prompt_mask is not None and blk_kind == "Y"
 
-    def _fn(xc: torch.Tensor, v0_in: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def _fn(
+        xc: torch.Tensor,
+        v0_in: torch.Tensor | None,
+        pm_in: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         fwd_flat = getattr(blk, "forward_flat_registers", None)
         if callable(fwd_flat):
-            res = fwd_flat(
-                xc, grid_thw=grid_thw, n_prefix_tokens=R, v0_resid=v0_in, return_kv=need_v0
-            )
+            fwd_kw: dict[str, Any] = {
+                "grid_thw": grid_thw,
+                "n_prefix_tokens": R,
+                "v0_resid": v0_in,
+                "return_kv": need_v0,
+            }
+            if pass_pm:
+                fwd_kw["prompt_mask"] = pm_in
+            res = fwd_flat(xc, **fwd_kw)
             if need_v0:
                 out_cat, kv_out = res
                 return out_cat, (kv_out[1] if kv_out is not None else v0_in)
@@ -1925,7 +1943,14 @@ def _run_dense_flat_block(
         kv_out: Any = None
         if blk.kind == "G":
             mix_raw = blk.mixer(h_cat, grid_thw=grid_thw, n_prefix_tokens=R)  # type: ignore[operator]
-        else:
+        elif blk.kind == "Y":
+            mix_raw = blk.mixer(  # type: ignore[operator]
+                h_cat,
+                grid_thw=grid_thw,
+                n_prefix_tokens=R,
+                prompt_mask=pm_in,
+            )
+        elif blk.kind == "A":
             fa_kw: dict[str, Any] = {"grid_thw": grid_thw, "n_prefix_tokens": R}
             if getattr(blk, "use_value_resid", False) and v0_in is not None:
                 fa_kw["v0_resid"] = v0_in
@@ -1934,20 +1959,29 @@ def _run_dense_flat_block(
                 mix_raw, kv_out = blk.mixer(h_cat, return_kv=True, **fa_kw)  # type: ignore[operator]
             else:
                 mix_raw = blk.mixer(h_cat, **fa_kw)  # type: ignore[operator]
+        else:
+            raise ValueError(
+                f"Unsupported VOSHybridBlock kind={blk.kind!r} in _run_dense_flat_block"
+            )
         mix_cat = _drop_path(mix_raw, dp, blk.training)
         x_sum, h2 = blk.norm2.add_norm(xc, mix_cat)  # type: ignore[operator]
         out_cat = x_sum + _drop_path(blk.mlp(h2), dp, blk.training)  # type: ignore[operator]
         return out_cat, (kv_out[1] if (need_v0 and kv_out is not None) else v0_in)
 
     if not use_ckpt:
-        return _fn(x_cat, v0)
+        return _fn(x_cat, v0, prompt_mask if pass_pm else None)
     if need_v0:
-        out_cat, v_cap = grad_ckpt(lambda xc_i: _fn(xc_i, None), x_cat, use_reentrant=False)
+        out_cat, v_cap = grad_ckpt(lambda xc_i: _fn(xc_i, None, None), x_cat, use_reentrant=False)
         return out_cat, v_cap
     if v0 is not None and getattr(blk, "use_value_resid", False):
-        out_cat = grad_ckpt(lambda xc_i, v0_i: _fn(xc_i, v0_i)[0], x_cat, v0, use_reentrant=False)
+        out_cat = grad_ckpt(lambda xc_i, v0_i: _fn(xc_i, v0_i, None)[0], x_cat, v0, use_reentrant=False)
         return out_cat, v0
-    out_cat = grad_ckpt(lambda xc_i: _fn(xc_i, None)[0], x_cat, use_reentrant=False)
+    if pass_pm:
+        out_cat = grad_ckpt(
+            lambda xc_i, pm_i: _fn(xc_i, None, pm_i)[0], x_cat, prompt_mask, use_reentrant=False
+        )
+        return out_cat, v0
+    out_cat = grad_ckpt(lambda xc_i: _fn(xc_i, None, None)[0], x_cat, use_reentrant=False)
     return out_cat, v0
 
 
@@ -2090,7 +2124,14 @@ def _corrgdn2_sprint_forward(
                 if x_cat is None:
                     x_cat = torch.cat([regs, x.reshape(B, L_tok, C_dim)], dim=1)
                 x_cat, v0 = _run_dense_flat_block(
-                    blk, x_cat, (T, Hp, Wp), R, v0, need_v0, use_ckpt
+                    blk,
+                    x_cat,
+                    (T, Hp, Wp),
+                    R,
+                    v0,
+                    need_v0,
+                    use_ckpt,
+                    prompt_mask=prompt_mask,
                 )
 
             if idx == 0:
@@ -2156,8 +2197,8 @@ def _corrgdn2_sprint_forward(
             need_v0 = self.use_value_resid and (idx == self.first_a_idx)
             blk_kind = getattr(getattr(blk, "_orig_mod", blk), "kind", "H")
 
-            if blk_kind == "H":
-                # Graceful dense detour if an interior 'H' block exists (e.g. un-reordered H-G-A-A-H-G-A-A)
+            if blk_kind not in ("G", "A"):
+                # Graceful dense detour if an interior 'H' or 'Y' block exists (e.g. un-reordered H-G-A-A or H-Y-A-A)
                 assert x_sub is not None
                 regs = x_sub[:, :R] if R > 0 else None
                 x_full = fusion.scatter_sparse_to_dense(

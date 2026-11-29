@@ -423,7 +423,10 @@ class TrunkCUDAGraphManager:
             return self.graph_h_blocks
         if blk_kind == "G":
             return self.graph_g_blocks
-        return self.graph_a_blocks
+        if blk_kind == "A":
+            return self.graph_a_blocks
+        # Native Yaad-ETTT (`kind="Y"`) and unknown mixers stay eager (incompatible with TrunkCUDAGraph)
+        return False
 
     def get_or_create_stage(
         self,
@@ -817,7 +820,14 @@ def _make_dense_flat_block_fn(
         kv_out: Any = None
         if blk.kind == "G":
             mix_raw = blk.mixer(h_cat, grid_thw=grid_thw, n_prefix_tokens=R)  # type: ignore[operator]
-        else:
+        elif blk.kind == "Y":
+            mix_raw = blk.mixer(  # type: ignore[operator]
+                h_cat,
+                grid_thw=grid_thw,
+                n_prefix_tokens=R,
+                prompt_mask=None,
+            )
+        elif blk.kind == "A":
             fa_kw: dict[str, Any] = {"grid_thw": grid_thw, "n_prefix_tokens": R}
             if getattr(blk, "use_value_resid", False) and v0_in is not None:
                 fa_kw["v0_resid"] = v0_in
@@ -826,6 +836,10 @@ def _make_dense_flat_block_fn(
                 mix_raw, kv_out = blk.mixer(h_cat, return_kv=True, **fa_kw)  # type: ignore[operator]
             else:
                 mix_raw = blk.mixer(h_cat, **fa_kw)  # type: ignore[operator]
+        else:
+            raise ValueError(
+                f"Unsupported VOSHybridBlock kind={blk.kind!r} in _make_dense_flat_block_fn"
+            )
         mix_cat = _drop_path(mix_raw, dp, blk.training)
         x_sum, h2 = blk.norm2.add_norm(xc, mix_cat)  # type: ignore[operator]
         out_cat = x_sum + _drop_path(blk.mlp(h2), dp, blk.training)  # type: ignore[operator]
@@ -852,6 +866,10 @@ def _make_sprint_sparse_block_fn(
     has_v0: bool,
 ) -> Callable[[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]], tuple[torch.Tensor, ...]]:
     """Executable single-block fn for sparse SPRINT `[B, L_sub, C]` `'G'`/`'A'` blocks (+ P0-K2/K3!)."""
+    if blk.kind not in ("G", "A"):
+        raise ValueError(
+            f"SPRINT sparse CUDA-graph block only supports kind in ('G', 'A'), got {blk.kind!r}"
+        )
     dp = float(getattr(blk, "drop_path", 0.0))
     p0k3_qkv_fn = _get_p0k3_shared_qkv_fn()
 
@@ -903,7 +921,7 @@ def _make_sprint_sparse_block_fn(
                 cos_sub=cos_sub,
                 sin_sub=sin_sub,
             )
-        else:
+        elif blk.kind == "A":
             use_vr = bool(getattr(blk, "use_value_resid", False))
             sp_mask = (
                 _build_sparse_block_causal_mask(T, N, K_t, R, q_f.device)
@@ -1159,7 +1177,16 @@ def _corrgdn2_trunk_cg_forward(
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         blk_kind = getattr(getattr(blk, "_orig_mod", blk), "kind", "A")
         if not mgr.should_graph_block(blk_kind, is_sprint_sparse=False):
-            out_c, v_o = _run_dense_flat_block(blk, x_cat_in, (T, Hp, Wp), R, v0_in, need_v0, use_ckpt)
+            out_c, v_o = _run_dense_flat_block(
+                blk,
+                x_cat_in,
+                (T, Hp, Wp),
+                R,
+                v0_in,
+                need_v0,
+                use_ckpt,
+                prompt_mask=prompt_mask,
+            )
             if touch_v_resid_zero:
                 v_logit = getattr(blk, "v_resid_logit", None)
                 if isinstance(v_logit, torch.Tensor) and v_logit.requires_grad:
@@ -1400,7 +1427,7 @@ def _corrgdn2_trunk_cg_forward(
             need_v0 = self.use_value_resid and (idx == self.first_a_idx)
             blk_kind = getattr(getattr(blk, "_orig_mod", blk), "kind", "H")
 
-            if blk_kind == "H":
+            if blk_kind not in ("G", "A"):
                 regs = x_sub[:, :R] if R > 0 else None
                 x_full = fusion_sp.scatter_sparse_to_dense(
                     x_sub[:, R:],

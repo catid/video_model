@@ -951,4 +951,151 @@ def test_060f16e_gen7ab_decoder_hooks_preserved() -> None:
             assert all(p.grad is not None for p in sub.parameters() if p.requires_grad)
 
 
+def test_eda7b58_kind_y_guards_compile_stem() -> None:
+    """CPU regression for `#392` #3: `VOSHybridBlock(kind='Y')` guarded cleanly across `compile_stem`."""
+    from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import (
+        _run_flat_register_block,
+        patch_flat_register_concat,
+    )
+    from gb300_speedup_lab.compile_stem.sprint_vos import (
+        _run_dense_flat_block,
+        _run_sparse_block,
+        patch_sprint_vos,
+    )
+    from gb300_speedup_lab.compile_stem.trunk_cudagraph import (
+        TrunkCUDAGraphManager,
+        _make_dense_flat_block_fn,
+        _make_sprint_sparse_block_fn,
+    )
+    from second_opt.vos.models import CorrHyena4DV2, VOSHybridBlock, VOSModelConfig
+
+    torch.manual_seed(7)
+    B, T, Hp, Wp, C, R = 1, 4, 4, 4, 128, 4
+    L_tok = T * Hp * Wp
+    x_cat = torch.randn(B, R + L_tok, C, requires_grad=True)
+    pm = torch.zeros(B, 1, Hp * 16, Wp * 16)
+    pm[:, :, 16:40, 16:40] = 1.0
+
+    # Real eda7b58 VOSHybridBlock(kind="Y") wrapping YaadETTTMemoryBlock
+    blk_y = VOSHybridBlock(
+        d_model=C,
+        d_ff=256,
+        kind="Y",
+        l_cache=(T, Hp, Wp),
+        head_dim=32,
+        causal_temporal=True,
+        yaad_heads=2,
+        yaad_ns_steps=2,
+    )
+    blk_y.eval()
+    ref_out = blk_y.forward_flat_registers(
+        x_cat.detach(), grid_thw=(T, Hp, Wp), n_prefix_tokens=R, prompt_mask=pm
+    )
+
+    # 1. Both fast forward_flat_registers and eager fallback paths match ref_out bit-exact
+    o_flat, _ = _run_flat_register_block(
+        blk_y, x_cat.detach(), (T, Hp, Wp), R, None, False, False, prompt_mask=pm
+    )
+    o_sp_dense, _ = _run_dense_flat_block(
+        blk_y, x_cat.detach(), (T, Hp, Wp), R, None, False, False, prompt_mask=pm
+    )
+    torch.testing.assert_close(o_flat, ref_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(o_sp_dense, ref_out, rtol=1e-5, atol=1e-5)
+
+    # Fallback path (simulating wrapper without forward_flat_registers) must dispatch to kind="Y", NOT FA3D!
+    class _NoFlatWrapper(torch.nn.Module):
+        def __init__(self, inner: VOSHybridBlock) -> None:
+            super().__init__()
+            self.kind = inner.kind
+            self.norm1 = inner.norm1
+            self.mixer = inner.mixer
+            self.norm2 = inner.norm2
+            self.mlp = inner.mlp
+            self.drop_path = inner.drop_path
+
+    w_y = _NoFlatWrapper(blk_y)
+    w_y.eval()
+    o_fb_flat, _ = _run_flat_register_block(
+        w_y, x_cat.detach(), (T, Hp, Wp), R, None, False, False, prompt_mask=pm
+    )
+    o_fb_sp, _ = _run_dense_flat_block(
+        w_y, x_cat.detach(), (T, Hp, Wp), R, None, False, False, prompt_mask=pm
+    )
+    torch.testing.assert_close(o_fb_flat, ref_out, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(o_fb_sp, ref_out, rtol=1e-5, atol=1e-5)
+
+    # 2. TrunkCUDAGraphManager & dense/sparse block fn guards on kind="Y"
+    mgr = TrunkCUDAGraphManager(enabled=True)
+    assert mgr.should_graph_block("H", is_sprint_sparse=False) is True
+    assert mgr.should_graph_block("G", is_sprint_sparse=False) is True
+    assert mgr.should_graph_block("A", is_sprint_sparse=False) is True
+    assert mgr.should_graph_block("Y", is_sprint_sparse=False) is False
+    assert mgr.should_graph_block("Y", is_sprint_sparse=True) is False
+
+    cg_dense_fn = _make_dense_flat_block_fn(
+        w_y, grid_thw=(T, Hp, Wp), R=R, need_v0=False, has_v0=False, touch_v_resid_zero=False
+    )
+    cg_out = cg_dense_fn((x_cat.detach(),), ())
+    assert tuple(cg_out[0].shape) == (B, R + L_tok, C) and torch.isfinite(cg_out[0]).all()
+
+    with pytest.raises(ValueError, match="kind"):
+        _make_sprint_sparse_block_fn(
+            blk_y, T=T, N=Hp * Wp, K_t=8, R=R, has_rope=False, need_v0=False, has_v0=False
+        )
+    with pytest.raises(ValueError, match="kind"):
+        _run_sparse_block(
+            blk_y,
+            x_cat.detach(),
+            T=T,
+            N=Hp * Wp,
+            K_t=8,
+            R=R,
+            cos_sub=None,
+            sin_sub=None,
+            v0=None,
+            need_v0=False,
+            use_ckpt=False,
+        )
+
+    # 3. End-to-end CorrHyena4DV2 with kind="Y" passes patch_flat_register_concat & patch_sprint_vos (dense + sparse)
+    cfg_y = VOSModelConfig(
+        d_model=128,
+        n_layers=4,
+        d_ff=256,
+        head_dim=32,
+        patch_size=16,
+        img_size=64,
+        t_len=4,
+        hyena_backend="pytorch",
+        layer_pattern=("H", "Y", "A", "A"),
+        yaad_heads=2,
+        yaad_ns_steps=2,
+    )
+    fr = torch.randn(1, 4, 3, 64, 64)
+    m_flat = CorrHyena4DV2(cfg_y)
+    assert patch_flat_register_concat(m_flat) is True
+    out_m = m_flat(fr, pm, return_aux=False)
+    assert tuple(out_m["mask_logits"].shape) == (1, 4, 1, 64, 64)
+    out_m["mask_logits"].sum().backward()
+    assert all(p.grad is not None for p in m_flat.blocks[1].mixer.parameters() if p.requires_grad)
+
+    m_sp = CorrHyena4DV2(cfg_y)
+    rep_sp = patch_sprint_vos(m_sp, keep_ratio=0.5, min_tokens_per_frame=8, active=True)
+    assert rep_sp["all_middle_sparse"] is False
+    # Sparse path: interior kind='Y' takes graceful dense detour without crashing into FA3D
+    out_sp = m_sp(fr, pm, return_aux=False)
+    assert tuple(out_sp["mask_logits"].shape) == (1, 4, 1, 64, 64)
+    out_sp["mask_logits"].sum().backward()
+    assert all(p.grad is not None for p in m_sp.blocks[1].mixer.parameters() if p.requires_grad)
+
+    # Dense cooldown/eval path through _corrgdn2_sprint_forward
+    m_sp.zero_grad(set_to_none=True)
+    m_sp._sprint_cfg.active = False  # type: ignore[attr-defined]
+    out_sp_d = m_sp(fr, pm, return_aux=False)
+    assert tuple(out_sp_d["mask_logits"].shape) == (1, 4, 1, 64, 64)
+    out_sp_d["mask_logits"].sum().backward()
+    assert all(p.grad is not None for p in m_sp.blocks[1].mixer.parameters() if p.requires_grad)
+
+
+
 

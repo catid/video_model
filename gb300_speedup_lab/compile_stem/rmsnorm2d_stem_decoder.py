@@ -315,25 +315,35 @@ def _run_flat_register_block(
     v0: torch.Tensor | None,
     need_v0: bool,
     use_ckpt: bool,
+    prompt_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Execute a `'G'` or `'A'` `VOSHybridBlock` directly on flat `[B, R + L, C]` tokens!
+    """Execute a `'G'`, `'Y'`, or `'A'` `VOSHybridBlock` directly on flat `[B, R + L, C]` tokens!
 
     Eliminates intermediate `torch.cat([registers, x])` (`134 MB` @ 512^2) across consecutive
-    `'G'`/`'A'` blocks (`P1-2`) while preserving exact bit-for-bit forward/backward math.
+    `'G'`/`'Y'`/`'A'` blocks (`P1-2`) while preserving exact bit-for-bit forward/backward math.
     """
     dp = float(getattr(blk, "drop_path", 0.0))
+    orig_blk = getattr(blk, "_orig_mod", blk)
+    blk_kind = getattr(orig_blk, "kind", None)
+    pass_pm = prompt_mask is not None and blk_kind == "Y"
 
-    def _fn(xc: torch.Tensor, v0_in: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def _fn(
+        xc: torch.Tensor,
+        v0_in: torch.Tensor | None,
+        pm_in: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # Cross-worker stacking hook: delegate to FusedRMSNormMXFP8HybridBlock (`P0-K3`) when present!
         fwd_flat = getattr(blk, "forward_flat_registers", None)
         if callable(fwd_flat):
-            res = fwd_flat(
-                xc,
-                grid_thw=grid_thw,
-                n_prefix_tokens=R,
-                v0_resid=v0_in,
-                return_kv=need_v0,
-            )
+            fwd_kw: dict[str, Any] = {
+                "grid_thw": grid_thw,
+                "n_prefix_tokens": R,
+                "v0_resid": v0_in,
+                "return_kv": need_v0,
+            }
+            if pass_pm:
+                fwd_kw["prompt_mask"] = pm_in
+            res = fwd_flat(xc, **fwd_kw)
             if need_v0:
                 out_cat, kv_out = res
                 v_ret = kv_out[1] if kv_out is not None else v0_in
@@ -344,7 +354,14 @@ def _run_flat_register_block(
         kv_out: Any = None
         if blk.kind == "G":
             mix_raw = blk.mixer(h_cat, grid_thw=grid_thw, n_prefix_tokens=R)  # type: ignore[operator]
-        else:
+        elif blk.kind == "Y":
+            mix_raw = blk.mixer(  # type: ignore[operator]
+                h_cat,
+                grid_thw=grid_thw,
+                n_prefix_tokens=R,
+                prompt_mask=pm_in,
+            )
+        elif blk.kind == "A":
             fa_kw: dict[str, Any] = {"grid_thw": grid_thw, "n_prefix_tokens": R}
             if getattr(blk, "use_value_resid", False) and v0_in is not None:
                 fa_kw["v0_resid"] = v0_in
@@ -353,6 +370,10 @@ def _run_flat_register_block(
                 mix_raw, kv_out = blk.mixer(h_cat, return_kv=True, **fa_kw)  # type: ignore[operator]
             else:
                 mix_raw = blk.mixer(h_cat, **fa_kw)  # type: ignore[operator]
+        else:
+            raise ValueError(
+                f"Unsupported VOSHybridBlock kind={blk.kind!r} in _run_flat_register_block"
+            )
         mix_cat = _drop_path(mix_raw, dp, blk.training)
         x_sum, h2 = blk.norm2.add_norm(xc, mix_cat)  # type: ignore[operator]
         out_cat = x_sum + _drop_path(blk.mlp(h2), dp, blk.training)  # type: ignore[operator]
@@ -360,11 +381,11 @@ def _run_flat_register_block(
         return out_cat, v_ret
 
     if not use_ckpt:
-        return _fn(x_cat, v0)
+        return _fn(x_cat, v0, prompt_mask if pass_pm else None)
 
     if need_v0:
         out_cat, v_cap = grad_ckpt(
-            lambda xc_i: _fn(xc_i, None),
+            lambda xc_i: _fn(xc_i, None, None),
             x_cat,
             use_reentrant=False,
         )
@@ -372,15 +393,24 @@ def _run_flat_register_block(
 
     if v0 is not None and getattr(blk, "use_value_resid", False):
         out_cat = grad_ckpt(
-            lambda xc_i, v0_i: _fn(xc_i, v0_i)[0],
+            lambda xc_i, v0_i: _fn(xc_i, v0_i, None)[0],
             x_cat,
             v0,
             use_reentrant=False,
         )
         return out_cat, v0
 
+    if pass_pm:
+        out_cat = grad_ckpt(
+            lambda xc_i, pm_i: _fn(xc_i, None, pm_i)[0],
+            x_cat,
+            prompt_mask,
+            use_reentrant=False,
+        )
+        return out_cat, v0
+
     out_cat = grad_ckpt(
-        lambda xc_i: _fn(xc_i, None)[0],
+        lambda xc_i: _fn(xc_i, None, None)[0],
         x_cat,
         use_reentrant=False,
     )
@@ -485,7 +515,14 @@ def _corrgdn2_flat_reg_forward(
                 if x_cat is None:
                     x_cat = torch.cat([regs, x.reshape(B, L_tok, C_dim)], dim=1)
                 x_cat, v0 = _run_flat_register_block(
-                    blk, x_cat, (T, Hp, Wp), R, v0, need_v0, use_ckpt
+                    blk,
+                    x_cat,
+                    (T, Hp, Wp),
+                    R,
+                    v0,
+                    need_v0,
+                    use_ckpt,
+                    prompt_mask=prompt_mask,
                 )
 
             # Mid-trunk correspondence re-query operates on 5D spatial tokens
