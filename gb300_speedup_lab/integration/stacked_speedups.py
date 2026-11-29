@@ -39,6 +39,9 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "nvfp4_fused_relu2_wave6",
     "wave7_l2_crossblock",
     "wave7_q1_nvfp4_qkv",
+    "native_asym_kv",
+    "gen9_mxfp8_v2",
+    "gen9_q1_v2_hybrid",
     # W2 + P0-3 (loss-corr-kernels)
     "fused_vos_loss_v2",
     "gdn2_fast",
@@ -49,6 +52,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "vos_loss_wave3",
     "fused_gn_gelu",
     "stem_decoder_wave5",
+    "gen9_decoder_2tap_ic2_fast",
     # W4 + W5 (compile-stem-worker)
     "channels_last_1x1",
     "regional_compile",
@@ -72,6 +76,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "opt_wave3_syrk_ns",
     "opt_wave3_syrk_ns_fp8",
     "opt_wave4_okls_tma_syrk",
+    "opt_wave5_gen9_okls",
     "mfbank_corr_q2_wave7",
     "vos_loss_q4_wave7",
     "late_tail_swa",
@@ -208,6 +213,110 @@ def _apply_stem_decoder_wave5(ctx: SpeedupContext) -> None:
         "patched_sobel_edges_bf16": rep.patched_sobel_edges_bf16,
         "patched_sobel_convex_fused": rep.patched_sobel_convex_fused,
         "patched_hybrid_s2_convex": rep.patched_hybrid_s2_convex,
+    }
+
+
+def _apply_gen9_decoder_2tap_ic2_fast(ctx: SpeedupContext) -> None:
+    if ctx.has("rmsnorm2d_stem_decoder"):
+        raise ValueError(
+            "Cannot enable both 'gen9_decoder_2tap_ic2_fast' (lossless GroupNorm) and 'rmsnorm2d_stem_decoder'"
+        )
+    from gb300_speedup_lab.loss_corr.gen9_decoder_2tap_ic2_fast import (
+        patch_gen9_decoder_2tap_ic2_fast,
+    )
+
+    rep = patch_gen9_decoder_2tap_ic2_fast(ctx.model)
+    ctx.meta["gen9_decoder_2tap_ic2_fast"] = {
+        "patched_fpn_decoder": rep.patched_fpn_decoder,
+        "patched_convnext_s2": rep.patched_convnext_s2,
+        "patched_devos_skip": rep.patched_devos_skip,
+        "patched_iter_corr": rep.patched_iter_corr,
+        "patched_sobel_up2x": rep.patched_sobel_up2x,
+        "skipped_already_patched": rep.skipped_already_patched,
+        "skipped_unsupported": rep.skipped_unsupported,
+    }
+
+
+def _apply_native_asym_kv(ctx: SpeedupContext) -> None:
+    from second_opt.vos.models import FlashAttention3D
+
+    if ctx.has("asymkv_fa3d") or ctx.has("asymkv_fused_mxfp8"):
+        raise ValueError("Cannot mix 'native_asym_kv' with legacy 'asymkv_fa3d'/'asymkv_fused_mxfp8'")
+    n_enabled = 0
+    for mod in ctx.model.modules():
+        if isinstance(mod, FlashAttention3D):
+            mod.asym_kv_pool = True
+            n_enabled += 1
+    ctx.meta["native_asym_kv"] = {"enabled_fa3d": n_enabled}
+
+
+_LEGACY_TRUNK_FP8_CONFLICTS = (
+    "fused_relu2_mxfp8",
+    "nvfp4_mlp",
+    "nvfp4_mlp_m10k",
+    "fused_rmsnorm_qkv_mxfp8",
+    "nvfp4_fused_rmsnorm",
+    "fa3d_fused_prep",
+    "asymkv_fused_mxfp8",
+    "nvfp4_fused_relu2_wave6",
+    "wave7_l2_crossblock",
+    "wave7_q1_nvfp4_qkv",
+    "corr_hyena_fast",
+)
+
+
+def _apply_gen9_mxfp8_v2(ctx: SpeedupContext) -> None:
+    bad = [f for f in _LEGACY_TRUNK_FP8_CONFLICTS if ctx.has(f)]
+    if bad or ctx.has("gen9_q1_v2_hybrid"):
+        raise ValueError(f"Cannot mix 'gen9_mxfp8_v2' with {bad or ['gen9_q1_v2_hybrid']}")
+    from gb300_speedup_lab.fp8_trunk.gen9_q1_v2_mxfp8_fast import patch_trunk_gen9_q1_v2
+
+    info = patch_trunk_gen9_q1_v2(
+        ctx.model,
+        patch_nvfp4_mlp_fast=False,
+        patch_mxfp8_v2=True,
+        patch_fp8_linears=True,
+    )
+    ctx.meta["gen9_mxfp8_v2"] = info
+
+
+def _apply_gen9_q1_v2_hybrid(ctx: SpeedupContext) -> None:
+    bad = [f for f in _LEGACY_TRUNK_FP8_CONFLICTS if ctx.has(f)]
+    if bad:
+        raise ValueError(f"Cannot mix 'gen9_q1_v2_hybrid' with legacy trunk patches: {bad}")
+    from second_opt.vos.nvfp4_mlp import enable_nvfp4_mlp
+    from second_opt.vos.nvfp4_qkv import enable_nvfp4_qkv
+
+    from gb300_speedup_lab.fp8_trunk.gen9_q1_v2_mxfp8_fast import patch_trunk_gen9_q1_v2
+
+    mlp_info = enable_nvfp4_mlp(
+        ctx.model,
+        skip_last_n_blocks=1,
+        min_m=8000,
+        use_rht=True,
+        use_bwd_sr=True,
+    )
+    qkv_info = enable_nvfp4_qkv(
+        ctx.model,
+        skip_first_n_blocks=1,
+        skip_last_n_blocks=1,
+        min_m=8000,
+        use_rht=True,
+        use_bwd_sr=True,
+        use_delayed_amax=True,
+    )
+    g9_info = patch_trunk_gen9_q1_v2(
+        ctx.model,
+        nvfp4_min_m=8000,
+        nvfp4_qkv_skip_kinds=("A",),
+        patch_nvfp4_mlp_fast=True,
+        patch_mxfp8_v2=True,
+        patch_fp8_linears=True,
+    )
+    ctx.meta["gen9_q1_v2_hybrid"] = {
+        "nvfp4_mlp": mlp_info,
+        "nvfp4_qkv": qkv_info,
+        "gen9_q1_v2": g9_info,
     }
 
 
@@ -529,6 +638,26 @@ def _apply_opt_wave4_okls_tma_syrk(ctx: SpeedupContext) -> None:
     ctx.meta["opt_wave4_okls_tma_syrk"] = info
 
 
+def _apply_opt_wave5_gen9_okls(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import (
+        patch_okls_g9_s3_staggered_refresh,
+    )
+
+    rep = patch_okls_g9_s3_staggered_refresh(
+        ctx.optimizer,
+        max_chunks=8,
+        refresh_freq=32,
+        split_pole_streams=False,
+        schur_min_block=256,
+    )
+    ctx.meta["opt_wave5_gen9_okls"] = {
+        "patched_count": rep.patched_count,
+        "patched_targets": list(rep.patched_targets),
+        "max_chunks": rep.max_chunks,
+        "refresh_freq": rep.refresh_freq,
+    }
+
+
 def _apply_late_tail_swa(ctx: SpeedupContext) -> None:
     import torch
 
@@ -658,13 +787,15 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "gaa_flat_concat": _apply_gaa_flat_concat,
         "sprint_vos": _apply_sprint_vos,
         "asymkv_fa3d": _apply_asymkv_fa3d,
+        "native_asym_kv": _apply_native_asym_kv,
         "pixelshuffle4x": _apply_pixelshuffle4x,
         "two_tap_decoder": _apply_two_tap_decoder,
         "fused_gn_gelu": _apply_fused_gn_gelu,
         "stem_decoder_wave5": _apply_stem_decoder_wave5,
+        "gen9_decoder_2tap_ic2_fast": _apply_gen9_decoder_2tap_ic2_fast,
     },
     "fp8": {
-        # Canonical order: fused_relu2 -> nvfp4_mlp (sets _skip_fused_norm2_mxfp8) -> fused_rmsnorm_qkv -> nvfp4_fused_rmsnorm -> fa3d_fused_prep -> asymkv_fused_mxfp8 -> nvfp4_fused_relu2_wave6 -> cudnn_fp8_sdpa -> triton_fp8_fa
+        # Canonical order: fused_relu2 -> nvfp4_mlp (sets _skip_fused_norm2_mxfp8) -> fused_rmsnorm_qkv -> nvfp4_fused_rmsnorm -> fa3d_fused_prep -> asymkv_fused_mxfp8 -> nvfp4_fused_relu2_wave6 -> gen9_{mxfp8_v2,q1_v2_hybrid} -> cudnn_fp8_sdpa -> fa3d_fused_fp8_sdpa -> triton_fp8_fa
         "fused_relu2_mxfp8": _apply_fused_relu2_mxfp8,
         "nvfp4_mlp": _apply_nvfp4_mlp,
         "nvfp4_mlp_m10k": _apply_nvfp4_mlp_m10k,
@@ -673,6 +804,8 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "fa3d_fused_prep": _apply_fa3d_fused_prep,
         "asymkv_fused_mxfp8": _apply_asymkv_fused_mxfp8,
         "nvfp4_fused_relu2_wave6": _apply_nvfp4_fused_relu2_wave6,
+        "gen9_mxfp8_v2": _apply_gen9_mxfp8_v2,
+        "gen9_q1_v2_hybrid": _apply_gen9_q1_v2_hybrid,
         "cudnn_fp8_sdpa": _apply_cudnn_fp8_sdpa,
         "fa3d_fused_fp8_sdpa": _apply_fa3d_fused_fp8_sdpa,
         "triton_fp8_fa": _apply_triton_fp8_fa,
@@ -698,6 +831,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "opt_wave3_syrk_ns": _apply_opt_wave3_syrk_ns,
         "opt_wave3_syrk_ns_fp8": _apply_opt_wave3_syrk_ns_fp8,
         "opt_wave4_okls_tma_syrk": _apply_opt_wave4_okls_tma_syrk,
+        "opt_wave5_gen9_okls": _apply_opt_wave5_gen9_okls,
         "fused_zclip": _apply_fused_zclip,
         "ema_k4": _apply_ema_k4,
         "batched_sharded_ema": _apply_batched_sharded_ema,
