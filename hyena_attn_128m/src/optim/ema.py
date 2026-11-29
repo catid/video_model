@@ -205,9 +205,23 @@ class SingleEMAShadow:
         return beta
 
     def export_state_dict(self, model: nn.Module, cpu: bool = True) -> Dict[str, torch.Tensor]:
-        """Build a clean full `state_dict` (EMA params + current model buffers) for checkpointing."""
+        """Build a clean full `state_dict` (EMA params + current model buffers) for checkpointing.
+
+        Maps every parameter alias (e.g. `feature_encoder.backbone.*` aliasing `backbone.*`)
+        by object identity `id(param)` so duplicate/aliased keys in `state_dict()` always receive
+        the exact EMA shadow weight rather than falling back to raw weights.
+        """
         out: Dict[str, torch.Tensor] = {}
-        shadow_map = dict(zip(self.param_names, self.shadow_params))
+        canon_by_id = {
+            id(p): shadow
+            for (_, p), shadow in zip(model.named_parameters(), self.shadow_params)
+        }
+        shadow_map: Dict[str, torch.Tensor] = dict(zip(self.param_names, self.shadow_params))
+        for alias_name, p in model.named_parameters(remove_duplicate=False):
+            clean_alias = alias_name.replace("_orig_mod.", "").replace("module.", "")
+            if id(p) in canon_by_id:
+                shadow_map[clean_alias] = canon_by_id[id(p)]
+
         for k, v in model.state_dict().items():
             clean_k = k.replace("_orig_mod.", "").replace("module.", "")
             src = shadow_map.get(clean_k, v)

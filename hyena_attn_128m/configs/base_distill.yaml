@@ -16,6 +16,8 @@ data:
   max_objects: 3
   max_stride: 5
   reverse_prob: 0.25
+  # Opt-in tiny-target zoom-in augmentation (0.0 -> disabled, 100% backward compatible)
+  tiny_zoom_prob: 0.0
   # Opt-in GPU non-prompt frame random occlusion augmentation (strictly never touches prompt frames!)
   random_occlude_prob: 0.0
   random_occlude_min_area: 0.04
@@ -66,6 +68,10 @@ loss:
   bootstrapped_top_p: 0.15
   bootstrapped_warmup_steps: 1000
   bootstrapped_warmup_frac: 0.15
+  # Opt-in Empty-Frame Max-Logit Calibration (0.0 -> disabled, 100% backward compatible)
+  empty_max_logit_weight: 0.0
+  empty_max_logit_margin: 1.0
+  empty_topk_pixels: 1024
   # Multi-scale video Feature KD (1x1 Conv + LayerNorm projectors kept outside student weights)
   feat_weight: 1.5
   feat_schedule: cosine
@@ -164,7 +170,9 @@ train:
   muon_weight_decay: null
   muon_momentum: 0.95
   muon_nesterov: true
+  muon_nesterov_alpha: 1.0
   muon_ns_steps: 5
+  muon_precond: none
   muon_rms_scale: 0.2
   muon_include_conv1x1: false
   muon_include_siren_kernels: false
@@ -209,3 +217,9 @@ eval:
   max_long_side: 960
   window_size: 8
   max_videos: null
+  # Opt-in zero-train-cost HMM-Bayes temporal gating at evaluation (false -> disabled)
+  hmm_bayes: false
+  hmm_stay_prob: 0.80
+  hmm_gamma: 0.50
+  hmm_presence_topk: 16
+  hmm_thresh: 0.50

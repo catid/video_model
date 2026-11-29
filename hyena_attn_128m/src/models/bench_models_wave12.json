@@ -1,0 +1,378 @@
+{
+  "ddp_384x640": {
+    "vid_hhha_st_heavy_128m": {
+      "arch": "vid_hhha_st_heavy_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "eff_bs": 8,
+      "params_m": 128.796,
+      "muon_params_m": 118.743,
+      "n_compiled_regions": 37,
+      "warmup_sec": 334.58,
+      "ms_per_step": 926.9,
+      "clips_per_sec": 8.63,
+      "peak_vram_gb": 60.4,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_vit5_s8_hhha_128m": {
+      "arch": "vid_vit5_s8_hhha_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "eff_bs": 8,
+      "params_m": 128.135,
+      "muon_params_m": 118.129,
+      "n_compiled_regions": 30,
+      "warmup_sec": 226.37,
+      "ms_per_step": 943.2,
+      "clips_per_sec": 8.48,
+      "peak_vram_gb": 61.37,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_hhha_corr16_128m": {
+      "arch": "vid_hhha_corr16_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "eff_bs": 8,
+      "params_m": 128.908,
+      "muon_params_m": 118.825,
+      "n_compiled_regions": 37,
+      "warmup_sec": 51.37,
+      "ms_per_step": 962.6,
+      "clips_per_sec": 8.31,
+      "peak_vram_gb": 62.78,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_vit5_s8_corr16_128m": {
+      "arch": "vid_vit5_s8_corr16_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "eff_bs": 8,
+      "params_m": 128.247,
+      "muon_params_m": 118.211,
+      "n_compiled_regions": 30,
+      "warmup_sec": 47.89,
+      "ms_per_step": 976.5,
+      "clips_per_sec": 8.19,
+      "peak_vram_gb": 63.74,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_hgha_trihybrid_128m": {
+      "arch": "vid_hgha_trihybrid_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "eff_bs": 8,
+      "params_m": 128.665,
+      "muon_params_m": 118.735,
+      "n_compiled_regions": 37,
+      "warmup_sec": 280.71,
+      "ms_per_step": 914.7,
+      "clips_per_sec": 8.75,
+      "peak_vram_gb": 60.22,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_hgha_corr16_128m": {
+      "arch": "vid_hgha_corr16_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "eff_bs": 8,
+      "params_m": 128.777,
+      "muon_params_m": 118.817,
+      "n_compiled_regions": 37,
+      "warmup_sec": 53.8,
+      "ms_per_step": 948.4,
+      "clips_per_sec": 8.43,
+      "peak_vram_gb": 62.55,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    }
+  },
+  "ddp_448x768_b2": {
+    "vid_hhha_corr16_128m": {
+      "arch": "vid_hhha_corr16_128m",
+      "hw": [
+        448,
+        768
+      ],
+      "eff_bs": 4,
+      "params_m": 128.908,
+      "muon_params_m": 118.825,
+      "n_compiled_regions": 37,
+      "warmup_sec": 312.33,
+      "ms_per_step": 803.1,
+      "clips_per_sec": 4.98,
+      "peak_vram_gb": 46.74,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_vit5_s8_corr16_128m": {
+      "arch": "vid_vit5_s8_corr16_128m",
+      "hw": [
+        448,
+        768
+      ],
+      "eff_bs": 4,
+      "params_m": 128.247,
+      "muon_params_m": 118.211,
+      "n_compiled_regions": 30,
+      "warmup_sec": 223.84,
+      "ms_per_step": 819.3,
+      "clips_per_sec": 4.88,
+      "peak_vram_gb": 46.58,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_hgha_trihybrid_128m": {
+      "arch": "vid_hgha_trihybrid_128m",
+      "hw": [
+        448,
+        768
+      ],
+      "eff_bs": 4,
+      "params_m": 128.665,
+      "muon_params_m": 118.735,
+      "n_compiled_regions": 37,
+      "warmup_sec": 271.39,
+      "ms_per_step": 759.2,
+      "clips_per_sec": 5.27,
+      "peak_vram_gb": 44.38,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_hgha_corr16_128m": {
+      "arch": "vid_hgha_corr16_128m",
+      "hw": [
+        448,
+        768
+      ],
+      "eff_bs": 4,
+      "params_m": 128.777,
+      "muon_params_m": 118.817,
+      "n_compiled_regions": 37,
+      "warmup_sec": 53.59,
+      "ms_per_step": 795.6,
+      "clips_per_sec": 5.03,
+      "peak_vram_gb": 46.59,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    }
+  },
+  "inference": {
+    "vid_hhha_st_heavy_128m": {
+      "384x640_k1": {
+        "fps": 32.83,
+        "peak_vram_gb": 1.79,
+        "state_mb": 238.32,
+        "mem_mb_per_obj": 6.09,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 30.69,
+        "peak_vram_gb": 2.32,
+        "state_mb": 400.82,
+        "mem_mb_per_obj": 10.28,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 13.93,
+        "peak_vram_gb": 4.1,
+        "state_mb": 596.21,
+        "mem_mb_per_obj": 10.28,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 7.29,
+        "peak_vram_gb": 6.82,
+        "state_mb": 2020.35,
+        "mem_mb_per_obj": 51.8,
+        "finite": true
+      }
+    },
+    "vid_vit5_s8_hhha_128m": {
+      "384x640_k1": {
+        "fps": 31.95,
+        "peak_vram_gb": 1.87,
+        "state_mb": 268.44,
+        "mem_mb_per_obj": 6.09,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 30.62,
+        "peak_vram_gb": 2.45,
+        "state_mb": 451.31,
+        "mem_mb_per_obj": 10.28,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 14.13,
+        "peak_vram_gb": 4.19,
+        "state_mb": 646.69,
+        "mem_mb_per_obj": 10.28,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 6.73,
+        "peak_vram_gb": 7.56,
+        "state_mb": 2271.29,
+        "mem_mb_per_obj": 51.8,
+        "finite": true
+      }
+    },
+    "vid_hhha_corr16_128m": {
+      "384x640_k1": {
+        "fps": 31.37,
+        "peak_vram_gb": 1.8,
+        "state_mb": 238.79,
+        "mem_mb_per_obj": 6.57,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 29.47,
+        "peak_vram_gb": 2.32,
+        "state_mb": 401.63,
+        "mem_mb_per_obj": 11.09,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 12.96,
+        "peak_vram_gb": 4.16,
+        "state_mb": 604.76,
+        "mem_mb_per_obj": 10.71,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 7.16,
+        "peak_vram_gb": 6.83,
+        "state_mb": 2021.36,
+        "mem_mb_per_obj": 52.81,
+        "finite": true
+      }
+    },
+    "vid_vit5_s8_corr16_128m": {
+      "384x640_k1": {
+        "fps": 30.45,
+        "peak_vram_gb": 1.87,
+        "state_mb": 268.92,
+        "mem_mb_per_obj": 6.57,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 29.2,
+        "peak_vram_gb": 2.45,
+        "state_mb": 452.12,
+        "mem_mb_per_obj": 11.09,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 13.13,
+        "peak_vram_gb": 4.25,
+        "state_mb": 655.25,
+        "mem_mb_per_obj": 10.71,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 6.61,
+        "peak_vram_gb": 7.56,
+        "state_mb": 2272.3,
+        "mem_mb_per_obj": 52.81,
+        "finite": true
+      }
+    },
+    "vid_hgha_trihybrid_128m": {
+      "384x640_k1": {
+        "fps": 32.0,
+        "peak_vram_gb": 1.72,
+        "state_mb": 211.17,
+        "mem_mb_per_obj": 6.09,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 30.58,
+        "peak_vram_gb": 2.17,
+        "state_mb": 354.92,
+        "mem_mb_per_obj": 10.28,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 13.87,
+        "peak_vram_gb": 3.96,
+        "state_mb": 550.31,
+        "mem_mb_per_obj": 10.28,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 7.34,
+        "peak_vram_gb": 6.15,
+        "state_mb": 1787.31,
+        "mem_mb_per_obj": 51.8,
+        "finite": true
+      }
+    },
+    "vid_hgha_corr16_128m": {
+      "384x640_k1": {
+        "fps": 30.52,
+        "peak_vram_gb": 1.73,
+        "state_mb": 211.64,
+        "mem_mb_per_obj": 6.57,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 29.12,
+        "peak_vram_gb": 2.19,
+        "state_mb": 355.73,
+        "mem_mb_per_obj": 11.09,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 12.9,
+        "peak_vram_gb": 4.02,
+        "state_mb": 558.86,
+        "mem_mb_per_obj": 10.71,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 7.21,
+        "peak_vram_gb": 6.15,
+        "state_mb": 1788.32,
+        "mem_mb_per_obj": 52.81,
+        "finite": true
+      }
+    }
+  }
+}

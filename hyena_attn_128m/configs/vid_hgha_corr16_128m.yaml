@@ -1,0 +1,35 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_hgha_corr16_128m (128.78M params)
+# Wave-12 Full ~128M CorrGDN2-v2 Combo: Tri-Hybrid Pyramid (H-G-H-A) + Explicit s16 AnchorCorrS16
+# Infinite-horizon O(1) GDN2 matrix state + explicit Frame-to-Anchor/Prev dual-softmax correspondence.
+# Measured on acorn (2x RTX PRO 6000 Server Ed, 384x640, T=8, K=3, Muon+conv1x1, Regional Compile):
+#   2G DDP 384x640 (B=4x2=8, ckpt=0): 948.4 ms/step (8.43 clips/s, 62.55 GB VRAM, 0 recompiles, ddp_diff=0.00e+00)
+#   2G DDP 448x768 (B=2x2=4, ckpt=0): 795.6 ms/step (5.03 clips/s, 46.59 GB VRAM, 0 recompiles)
+#   1080p streaming: 7.21 FPS (6.15 GB), MOSE K=20 480p: 12.9 FPS (4.02 GB)
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_hgha_corr16_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

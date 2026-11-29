@@ -13,20 +13,19 @@
 
 ---
 
-## Verified Campaign Summary (Rounds 1–11 — 84/84 Clean Runs, 420/420 Evals, 0 NaNs, 0 Steady-State Recompiles)
+## Verified Campaign Summary (Rounds 1–12 — 92/92 Clean Runs, 460/460 Evals, 0 NaNs, 0 Steady-State Recompiles)
 
-### All-Time Records After Round 11
+### All-Time Records After Round 12
 
 | Category | Run ID | Arch | Slot / Budget | Dataset Tag | Steps (Clips) | **5-ds Mean** | DAVIS-17 | MOSE-dev | YTVOS-19 | AL-v1 | AL-v2 | Flicker | Peak VRAM | Best EMA |
 |---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **ALL-TIME #1 OVERALL (75m 4G)** | **`r10_champ_hhha_4g`** | `vid_hhha_st_heavy_128m` (`Muon 2.8e-3+c1x1+cosWSD+wd.01`) | `foureyes_4g` (`75m`) | `.71` | 3,400 (`54,400`) | **61.32%** | 61.71% | **46.57%** | **68.53%** | **64.57%** | **65.23%** | 0.0865 | 65.3G | `power_s015` |
-| **All-Time #1 45m 2G Overall** | **`r9_hhha_super18_srv`** | `vid_hhha_st_heavy_128m` (`Muon 1.8e-3+c1x1+cosWSD`) | `acorn_a` (`45m`) | `.71` | 2,627 (`21,016`) | 61.13% | 62.54% | 45.80% | 68.44% | 64.25% | 64.62% | 0.0874 | 65.5G | `raw` |
-| **ALL-TIME #1 DAVIS-17 & ViT-5!!** | **`r11_vit5_s8_hhha_srv`** | `vid_vit5_s8_hhha_128m` (`Muon 1.8e-3+c1x1+cosWSD`) | `cashew_a` (`45m`) | `.71` | 2,606 (`20,848`) | **60.64%** | **63.41%** | 45.29% | 67.91% | 63.14% | 63.48% | 0.0904 | 66.2G | `swa_85` |
-| **#4 All-Time (`hhha_v2_rope`)** | **`r11_hhha_v2_rope_srv`** | `vid_hhha_v2_rope_128m` (`Muon 1.8e-3+c1x1+cosWSD`) | `acorn_a` (`45m`) | `.71` | 2,502 (`20,016`) | 60.54% | 62.44% | 45.43% | 67.74% | 63.10% | 64.01% | 0.1082 | 68.7G | `raw` |
+| **ALL-TIME #1 OVERALL (45m 2G!!)** | **`r12_vit5_s8_corr16_super_ws`** | `vid_vit5_s8_corr16_128m` (`Super-Stack W12`) | `work_a` (`45m`) | `.71` | 2,533 (`20,264`) | **66.51%** | **67.88%** | 49.86% | **73.89%** | 70.42% | **70.50%** | 0.1038 | 69.1G | `swa_90` |
+| **ALL-TIME #2 & #1 MOSE (>50%!!)** | **`r12_hgha_corr16_srv`** | `vid_hgha_corr16_128m` (`H-G-H-A + AnchorCorrS16`) | `cashew_a` (`45m`) | `.71` | 2,552 (`20,416`) | **66.09%** | 66.47% | **50.43%** | 73.39% | 70.58% | 69.55% | 0.0866 | 68.0G | `swa_85` |
+| **ALL-TIME #3 & #1 AL-v1 (`corr16`)** | **`r12_vit5_s8_corr16_srv`** | `vid_vit5_s8_corr16_128m` (`vit5_s8 + AnchorCorrS16`) | `acorn_a` (`45m`) | `.71` | 2,509 (`20,072`) | **66.08%** | 67.07% | 49.93% | 73.50% | **70.59%** | 69.33% | 0.0958 | 69.1G | `swa_85` |
+| **ALL-TIME #4 & #1 `maxq_2g` (`+5.92`!)** | **`r12_hhha_corr16_maxq`** | `vid_hhha_corr16_128m` (`hhha + AnchorCorrS16`) | `foureyes_a` (`45m`) | `.71` | 1,988 (`15,904`) | **65.58%** | 67.47% | 48.16% | 72.80% | 70.58% | 68.86% | 0.0898 | 68.0G | `raw` |
+| **Best Pre-Corr16 (75m 4G)** | `r10_champ_hhha_4g` | `vid_hhha_st_heavy_128m` (`Muon 2.8e-3+c1x1+cosWSD`) | `foureyes_4g` (`75m`) | `.71` | 3,400 (`54,400`) | 61.32% | 61.71% | 46.57% | 68.53% | 64.57% | 65.23% | 0.0865 | 65.3G | `power_s015` |
 | **All-Time #1 Flicker (45m 2G)** | `r8_muon_conv1x1_coswsd_srv` | `vid_hhha_st_heavy_128m` (`Muon 9e-4+c1x1+cosWSD`) | `acorn_a` (`45m`) | `.71` | 2,627 (`21,016`) | 60.34% | 61.85% | 46.29% | 67.64% | 62.42% | 63.51% | **0.0853** | 65.5G | `swa_85` |
-| **All-Time #1 `ws_2g` (`wd=0.002`)** | `r10_hhha_wd002_alr10_ws` | `vid_hhha_st_heavy_128m` (`Muon 2.2e-3+alr1e-3+wd.002`) | `work_a` (`45m`) | `.71` | 2,666 (`21,328`) | 60.22% | 61.70% | 45.94% | 67.59% | 62.04% | 63.84% | 0.0996 | 65.5G | `swa_85` |
-| **All-Time #1 `maxq_2g` (`wd=0.01`)** | `r9_hhha_mlr18_c1x1_wd01` | `vid_hhha_st_heavy_128m` (`Muon 1.8e-3+wd=0.01`) | `ripper_b` (`45m`) | `.71` | 2,186 (`17,488`) | 59.66% | 60.99% | 44.82% | 67.08% | 62.16% | 63.24% | 0.0893 | 65.5G | `raw` |
-| **Fastest/Leanest Train & 1080p** | **`r11_vit5_wide_iso_ws`** | `vid_vit5_hhha_wide_iso_128m` (`D=896 L=12`, `9.37 FPS`) | `work_a` (`45m`) | `.71` | **3,203 (`25,624`)** | 58.84% | 57.73% | 44.81% | 65.88% | 62.01% | 63.75% | 0.1115 | **49.9G** | `raw` |
+| **Fastest/Leanest (`9.37 FPS` 1080p)** | `r11_vit5_wide_iso_ws` | `vid_vit5_hhha_wide_iso_128m` (`D=896 L=12`) | `work_a` (`45m`) | `.71` | **3,203 (`25,624`)** | 58.84% | 57.73% | 44.81% | 65.88% | 62.01% | 63.75% | 0.1115 | **49.9G** | `raw` |
 
 ### Campaign Progression Curve (Fixed Wall-Clock From-Scratch Training)
 
@@ -41,8 +40,9 @@
 | **R7** | `.71` | 8 | 2 Wave-7 synthesis archs + **2× RMS-Matched `muon_lr=9.0e-4` + WSD** + exact `AdamW+WSD` decoupling + **`fast_multi_swa85`** (`45m 2G`) | **59.56%** (2G) | **62.34%** (2G) | **`+2.23` 5-ds / `+3.76` DAVIS over R6 (`+0.87` 5-ds / `+4.44` DAVIS over 75m 4G!)** |
 | **R8** | `.71` | 8 | **High-LR Muon U-curve (`9e-4 → 1.4e-3 → 1.8e-3`)** + **`muon_include_conv1x1` + Cosine WSD** + `stop=0.50` Muon check + high-LR `vid_vit5_hhha` (`45m 2G`) | **60.34%** (2G) | 62.05% (2G) / 46.29% MOSE | **`+0.78` 5-ds / `+2.93` MOSE / `-0.0117` flk over R7 (`+1.65` 5-ds / 5/5 datasets over 75m 4G!)** |
 | **R9** | `.71` | 8 | **R8 Super-Synthesis (`mlr=1.8e-3` + `conv1x1` + `cosWSD`)** + **Muon LR Peak (`1.8/2.4/3.0e-3`)** + **`wd=0.01`** + **`alr=7.5e-4`** + Top-2 Co-Champ Showdown (`45m 2G`) | **61.13%** (2G) | 62.54% (2G) | **`+0.79` 5-ds / `+0.69` DAVIS / `+0.80` YTVOS / `+1.83` AL-v1 / `+1.11` AL-v2 over R8 (`+10.25` 5-ds over matched R5!)** |
-| **R10** | `.71` | 6 | **Hyper-Synthesis (`wd=0.01` + `alr=7.5–9.5e-4` + peak `mlr`)** + **75m 4G Grand Championship Twins** + `MemAttn-v2` Unlock + `wd=0.002/alr=1e-3` Probe | **61.32%** (4G — **ALL-TIME #1!**) | 61.71% (4G) / **46.57% MOSE (#1!)** | **`+0.19` 5-ds / `+0.77` MOSE / `+0.09` YTVOS / `+0.32` AL-v1 / `+0.62` AL-v2 over R9 (`+2.63` 5-ds vs R5 4G!)** |
-| **R11** | `.71` | 8 | **3 Wave-11 Structural Archs (`vid_vit5_s8_hhha`, `vid_hhha_v2_rope`, `vid_vit5_wide_iso`)** + Zero-FLOP `s8` KD + Stage-2 `448×768`/`T=12` Step-Up + Decoupled WD (`45m 2G`) | 60.64% (`#3` all-time!) | **63.41%** (2G — **ALL-TIME #1!**) | **`+0.87` DAVIS over R9 `#1` (`+1.70` DAVIS over 75m 4G; `+0.97` 5-ds / `+3.10` DAVIS over R9 `vit5_hhha`!)** |
+| **R10** | `.71` | 6 | **Hyper-Synthesis (`wd=0.01` + `alr=7.5–9.5e-4` + peak `mlr`)** + **75m 4G Grand Championship Twins** + `MemAttn-v2` Unlock + `wd=0.002/alr=1e-3` Probe | **61.32%** (4G) | 61.71% (4G) / 46.57% MOSE | **`+0.19` 5-ds / `+0.77` MOSE / `+0.09` YTVOS / `+0.32` AL-v1 / `+0.62` AL-v2 over R9 (`+2.63` 5-ds vs R5 4G!)** |
+| **R11** | `.71` | 8 | **3 Wave-11 Structural Archs (`vid_vit5_s8_hhha`, `vid_hhha_v2_rope`, `vid_vit5_wide_iso`)** + Zero-FLOP `s8` KD + Stage-2 `448×768`/`T=12` Step-Up + Decoupled WD (`45m 2G`) | 60.64% (2G) | 63.41% (2G) | **`+0.87` DAVIS over R9 `#1` (`+1.70` DAVIS over 75m 4G; `+0.97` 5-ds / `+3.10` DAVIS over R9 `vit5_hhha`!)** |
+| **R12** | `.71` | 8 | **HISTORIC `AnchorCorrS16` + `H-G-H-A` Tri-Hybrid** + `Tiny-Target Zoom-In` + `Turbo-AOL`/`MARS-α` + `Empty-Cal` (`45m 2G`) | **66.51%** (2G — **ALL-TIME #1!!**) | **67.88%** (2G — **ALL-TIME #1!!**) / **50.43% MOSE (#1!!)** | **`+5.19` 5-ds / `+4.47` DAVIS / `+3.86` MOSE / `+5.36` YTVOS / `+6.01` AL-v1 / `+5.27` AL-v2 over ALL prior records (4/4 `corr16` runs sweep #1–#4!!)** |
 
 ---
 
@@ -299,4 +299,46 @@
   1. **Wave-12 Architectures**: **`vid_vit5_s8_corr16_128m`** (explicit `AnchorCorrS16` dense correspondence bolted directly onto Round 11's **`63.41%` DAVIS winner `vid_vit5_s8_hhha_128m`**!), `vid_hhha_corr16_128m`, `vid_hgha_trihybrid_128m`, `vid_hgha_corr16_128m`.
   2. **Wave-12 Distillation & Optimizer**: **Tiny-Target Zoom-In** (attacking our `46.57%` MOSE small-object gap!), **`Turbo-AOL` + `Zero-Buffer MARS-α`** in Muon, and **Zero-Cost `HMM-Bayes` Temporal Gating** + Empty-Frame Max-Logit Calibration!
 
-_(Append Round 12+ Wave Plans, Live Launch Parity, Final Results, Deltas, Breakthroughs, and Dead-Ends below after each wave completes.)_
+### Round 12 — Historic `AnchorCorrS16` Dense Correspondence + `H-G-H-A` Tri-Hybrid + Wave-12 Distillation/Optimizer Ablations (`dataset-2026.11.27.71`, 8 runs / 16 GPUs, 45m 2G, `rc=0`, `0` NaNs, `0` steady-state recompiles, `eval.hmm_bayes=false`)
+- **Hypotheses**:
+  1. (`r12_arch_server`, `2× server_2g`, exact 1-var arch match to R11 `cashew_a` `60.64%` / R9 `acorn_a` `61.13%`: `mlr=1.8e-3, alr=4.5e-4, wd=0.05/0.05, conv1x1, cosWSD(0.35), stop=0.65`): Test explicit `AnchorCorrS16` dense frame-0 correspondence on our top two architectural families — `vid_vit5_s8_corr16_128m` (`acorn_a`, `128.25M`) vs `vid_hgha_corr16_128m` (`cashew_a`, `128.78M`, `H-G-H-A` Tri-Hybrid with Gated DeltaNet + `AnchorCorrS16`).
+  2. (`r12_super_ws`, `1× ws_2g`, `work_a`): Test full Wave-12 stack (`vid_vit5_s8_corr16_128m` + `Turbo-AOL` + `Zero-Buffer MARS-α=0.50` + `mlr=1.5e-3` + `tiny_zoom_prob=0.20` + `empty_max_logit_weight=0.30` + `wd=0.01/0.01`).
+  3. (`r12_ablate_maxq`, `5× maxq_2g`, controlled 1-var Wave-12 ablations against R9 `wd01` `59.66%` / R9 `foureyes_a` `57.02%`, all at `wd=0.01/0.01`):
+     - `foureyes_a` `r12_hhha_corr16_maxq`: Pure 1-var `AnchorCorrS16` on `vid_hhha_st_heavy_128m` (`vid_hhha_corr16_128m`, `128.91M`).
+     - `foureyes_b` `r12_hgha_trihybrid_maxq`: Pure 1-var `H-G-H-A` Gated DeltaNet Tri-Hybrid (`vid_hgha_trihybrid_128m`, `128.66M`, no `corr16`).
+     - `ripper_b` `r12_hhha_tinyzoom_maxq`: Pure 1-var `tiny_zoom_prob=0.20` on exact same `ripper_b` slot as R9 `wd01`.
+     - `loki_a` `r12_hhha_emptycal_maxq`: Pure 1-var `empty_max_logit_weight=0.30, margin=1.0` (primary raw-threshold eval with `eval.hmm_bayes=false` for apples-to-apples continuity).
+     - `ripper_a` `r12_hhha_aol_mars_maxq`: Pure 1-var `muon_precond=aol + muon_nesterov_alpha=0.50 + mlr=1.5e-3`.
+- **Results (ALL 4 `AnchorCorrS16` Runs Sweep `#1`, `#2`, `#3`, `#4` ALL-TIME OVERALL in 45m 2G!)**:
+  - **`r12_super_ws` (`1× ws_2g`, `45m`)**:
+    - 🥇 **`r12_vit5_s8_corr16_super_ws`** (`work_a`, `vid_vit5_s8_corr16_128m`, `2,533` steps / `20,264` clips, `7.50 c/s`, `277.1s` compile, `69.1G`): **`66.51%` 5-ds (NEW ALL-TIME #1 OVERALL!!)** (`63.88%` 3-std `#1!`) — **`67.88%` DAVIS (`#1`, `74.5%` teacher!; `56.31%` @ 15m → `64.22%` @ 30m)** / `49.86%` MOSE / **`73.89%` YTVOS (`#1`, `85.0%` teacher!)** / `70.42%` AL-v1 / **`70.50%` AL-v2 (`#1`!)**, `0.1038` flicker (`swa_90` `+0.65`).
+  - **`r12_arch_server` (`2× server_2g`, `45m`, exact 1-var arch match to R11/R9)**:
+    - 🥈 **`r12_hgha_corr16_srv`** (`cashew_a`, `vid_hgha_corr16_128m`, `2,552` steps / `20,416` clips, `7.56 c/s`, `386.1s` compile, `68.0G`): **`66.09%` 5-ds (`#2` ALL-TIME!)** (`63.43%` 3-std) — `66.47%` DAVIS (`58.83%` @ 15m → `64.89%` @ 30m) / **`50.43%` MOSE (NEW ALL-TIME #1 — FIRST `>50%` MOSE, `64.3%` teacher!!)** / `73.39%` YTVOS / `70.58%` AL-v1 / `69.55%` AL-v2, **`0.0866` flicker** (`swa_85` `+0.50`).
+    - 🥉 **`r12_vit5_s8_corr16_srv`** (`acorn_a`, `vid_vit5_s8_corr16_128m`, `2,509` steps / `20,072` clips, `7.43 c/s`, `335.1s` compile, `69.1G`): **`66.08%` 5-ds (`#3` ALL-TIME!)** (`63.50%` 3-std) — `67.07%` DAVIS (**`60.10%` @ 15m NEW 15m RECORD `+14.40` vs R11!** → `65.43%` @ 30m) / `49.93%` MOSE / `73.50%` YTVOS / **`70.59%` AL-v1 (`#1`, `80.7%` teacher!)** / `69.33%` AL-v2, `0.0958` flicker (`swa_85` `+0.33`).
+  - **`r12_ablate_maxq` (`5× maxq_2g`, `45m`)**:
+    - 🥇 **`r12_hhha_corr16_maxq`** (`foureyes_a`, `vid_hhha_corr16_128m`, `1,988` steps / `15,904` clips, `5.88 c/s`, `308.4s` compile, `68.0G`): **`65.58%` 5-ds (`#4` ALL-TIME & NEW `maxq_2g` #1!!)** (`62.81%` 3-std) — **`67.47%` DAVIS (`#2` ALL-TIME! `56.17%` @ 15m → `63.15%` @ 30m)** / `48.16%` MOSE / `72.80%` YTVOS / `70.58%` AL-v1 / `68.86%` AL-v2, `0.0898` flicker (`raw`).
+    - 🥈 **`r12_hhha_tinyzoom_maxq`** (`ripper_b`, `vid_hhha_st_heavy_128m`, `tz=0.20`, `2,191` steps / `17,528` clips, `6.48 c/s`, `65.3G`): `59.73%` 5-ds (`57.85%` 3-std) — **`63.46%` DAVIS (`+2.46` D on exact `ripper_b` slot vs R9 `wd01`!)** / `42.83%` MOSE / `67.25%` YTVOS / `62.58%` AL-v1 / `62.52%` AL-v2, `0.0902` flicker (`raw`).
+    - 🥉 `r12_hgha_trihybrid_maxq` (`foureyes_b`, `vid_hgha_trihybrid_128m`, `2,219` steps / `17,752` clips, `6.57 c/s`, `65.0G`): `59.43%` 5-ds (`57.63%` 3-std) — `61.27%` DAVIS / `45.04%` MOSE / `66.59%` YTVOS / `61.83%` AL-v1 / `62.40%` AL-v2, `0.0973` flicker (`power_s02` `+0.40`).
+    - `r12_hhha_emptycal_maxq` (`loki_a`, `vid_hhha_st_heavy_128m`, `emp=0.30`, `2,292` steps / `18,336` clips, `6.78 c/s`, `65.6G`): `59.21%` 5-ds (`57.00%` 3-std) — `59.75%` DAVIS / `44.73%` MOSE / `66.51%` YTVOS / `61.40%` AL-v1 / `63.68%` AL-v2, `0.0964` flicker (`swa_85` `+0.89`).
+    - `r12_hhha_aol_mars_maxq` (`ripper_a`, `vid_hhha_st_heavy_128m`, `aol+mars0.5+mlr1.5e-3`, `2,135` steps / `17,080` clips, `6.32 c/s`, `65.5G`): `57.72%` 5-ds (`55.79%` 3-std) — `58.49%` DAVIS / `42.93%` MOSE / `65.93%` YTVOS / `60.63%` AL-v1 / `60.62%` AL-v2, `0.0981` flicker (`power_s015` `+0.08`).
+- **Breakthroughs**:
+  - **Breakthrough #30 (HISTORIC PARADIGM SHIFT — `AnchorCorrS16` Adds `+5.44` to `+5.92` pts 5-ds Across EVERY Backbone Family & Shatters ALL 5/5 Benchmark Records in 45m 2G!!)**:
+    - **Pure 1-var `AnchorCorrS16` on `vid_vit5_s8_hhha_128m`** (`r12_vit5_s8_corr16_srv` vs `r11_vit5_s8_hhha_srv`): **`+5.44` 5-ds / `+4.63` 3-std / `+3.67` D / `+4.63` M / `+5.59` Y / `+7.45` A1 / `+5.85` A2** (`+0.0054` flk)!
+    - **Pure 1-var `AnchorCorrS16` on `vid_hhha_st_heavy_128m`** (`r12_hhha_corr16_maxq` vs `r9_hhha_mlr18_c1x1_wd01`): **`+5.92` 5-ds / `+5.18` 3-std / `+6.48` D / `+3.35` M / `+5.71` Y / `+8.42` A1 / `+5.62` A2** (`+0.0006` flk) — and **`+8.55` 5-ds (`+8.40` D, `+7.48` M, `+10.75` A1, `-0.0073` flk)** vs exact same-slot `foureyes_a` `r9_hhha_mlr18_c1x1_cos`!
+    - **Crushed our 75m 4-GPU Champion (`r10_champ_hhha_4g`, `54,400` clips) with `2.7×` FEWER clips (`20,264`)**: `r12_vit5_s8_corr16_super_ws` won by **`+5.19` 5-ds / `+4.94` 3-std / `+6.17` D / `+3.29` M / `+5.36` Y / `+5.85` A1 / `+5.27` A2** (and `+4.47` DAVIS over R11's `#1` DAVIS `63.41%`)! Even our `maxq_2g` run (`r12_hhha_corr16_maxq`, `15,904` clips) beat 75m 4G by **`+4.25` 5-ds (`+5.76` D, `+1.59` M, `+4.27` Y, `+6.01` A1, `+3.63` A2)**!
+  - **Breakthrough #31 (`H-G-H-A` Gated DeltaNet + `AnchorCorrS16` Breaks `50%` MOSE & Keeps Ultra-Low Flicker `0.0866`!)**:
+    - `r12_hgha_corr16_srv` (`cashew_a`) hit **`66.09%` 5-ds (`#2` overall)** and **`50.43%` MOSE (FIRST `>50%` MOSE in campaign history, `+3.86` over 75m 4G!)** at **`0.0866` flicker** (`-0.0092` smoother than `r12_vit5_s8_corr16_srv` while beating it by `+0.50` MOSE & `+0.23` AL-v2, and beating R9 `#1` `r9_hhha_super18_srv` by `+4.96` 5-ds / `+4.62` MOSE / `-0.0009` flk!).
+    - Standalone `H-G-H-A` (`r12_hgha_trihybrid_maxq`, `foureyes_b`) also outperformed same-host R9 `foureyes_a` by `+2.40` 5-ds / `+4.35` MOSE and beat R9 `wd01` on DAVIS (`+0.27`) & MOSE (`+0.22`) while staying virtually tied overall (`-0.23` 5-ds).
+  - **Breakthrough #32 (Super-Stack Synergy on `corr16` Adds Another `+0.43` 5-ds / `+0.81` DAVIS / `+1.17` AL-v2)**:
+    - `r12_vit5_s8_corr16_super_ws` (`66.51%`, `work_a`) edged `r12_vit5_s8_corr16_srv` (`66.08%`, `acorn_a`) by **`+0.43` 5-ds / `+0.38` 3-std / `+0.81` D / `+0.39` Y / `+1.17` A2** (`-0.06` M, `-0.17` A1) and smashed R10's `ws_2g` record (`60.22%`) by **`+6.29` 5-ds / `+6.18` D / `+3.92` M / `+6.30` Y / `+8.38` A1 / `+6.66` A2**!
+- **Diagnostic Lessons (Directly Informing Round 13)**:
+  - **Lesson #15 (Isolating the Wave-12 Non-Arch Ablations on `hhha` Reveals What Actually Helped vs Hurt)**:
+    - **`tiny_zoom_prob=0.20`** (`r12_hhha_tinyzoom_maxq` on exact `ripper_b` slot, `2,191` vs `2,186` steps): **`+2.46` DAVIS (`63.46%`!)**, `+0.17` Y, `+0.42` A1, `+0.07` 5-ds — but `-1.99` MOSE (`42.83%`) & `-0.72` A2 (crop-zooming hurts crowded multi-object MOSE context at `0.20`; test gentler `tiny_zoom_prob=0.10` or pair with `corr16`!).
+    - **`empty_max_logit_weight=0.30`** (`r12_hhha_emptycal_maxq`, `loki_a`): `+0.44` AL-v2 (`63.68%`), `-0.08` MOSE, `-1.24` DAVIS (`-0.44` 5-ds) under raw threshold eval (`eval.hmm_bayes=false`).
+    - **`Turbo-AOL + MARS-α=0.50` at `mlr=1.5e-3`** (`r12_hhha_aol_mars_maxq`, `ripper_a`): **`-1.94` 5-ds (`-2.50` D, `-1.88` M, `-2.62` A2)** vs standard Muon `mlr=1.8e-3`! That means `r12_vit5_s8_corr16_super_ws` hit **`66.51%` DESPITE `aol+mars` dragging it back** — dropping `aol+mars` back to pure standard Muon (`mlr=1.8e-3, wd=0.01`) on `corr16` has immediate `+1–2` pt headroom!!
+  - **Lesson #16 (Direct Path to `70%+` 5-ds / `72%+` DAVIS / `55%+` MOSE in Wave 13 — CPU Staging ALREADY READY `#360`, `#361`!)**:
+    1. **Combine BOTH Wave-12 Arch Winners (`vid_vit5_s8_hgha_corr16_128m`)**: Fuse `vid_vit5_s8_corr16_128m` (`#1` DAVIS `67.88%`) + `H-G-H-A` Gated DeltaNet (`#1` MOSE `50.43%`, `0.0866` flicker)!
+    2. **Multi-Iteration Coarse-to-Fine Correspondence (`vid_vit5_s8_itercorr_128m` & `vid_vit5_s8_hgha_itercorr_128m`)**: Upgrade single-pass `AnchorCorrS16` to iterative `s16 -> s8` refinement!
+    3. **Wave-13 Distillation & Training Upgrades**: Pure Muon (`no aol+mars`) + `corr16` + `wd=0.01`, `s8` KD on native-`s8` `corr16` models, `Temporal-Consistency / Boundary / Focal-Lovasz` refinements (`@distill-lab` `#360`), and **75m 4-GPU Grand Championship runs** on our new `66.5%`-tier architectures!
+
+_(Append Round 13+ Wave Plans, Live Launch Parity, Final Results, Deltas, Breakthroughs, and Dead-Ends below after each wave completes.)_

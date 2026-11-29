@@ -215,6 +215,9 @@ class VOSTrainClipDataset(Dataset):
         samples_per_epoch: Optional[int] = None,
         seed: int = 42,
         *,
+        tiny_zoom_prob: float = 0.0,
+        tiny_zoom_scale_range: Tuple[float, float] = (1.35, 1.80),
+        tiny_zoom_area_range: Tuple[float, float] = (2.0e-4, 2.5e-2),
         autolabel_data_root: Optional[str | Path] = None,
         dataset_roots: Optional[Mapping[str, str | Path]] = None,
         verify_roots: bool = True,
@@ -232,6 +235,21 @@ class VOSTrainClipDataset(Dataset):
         self.max_objects = max(int(max_objects), 1)
         self.max_stride = max(int(max_stride), 1)
         self.reverse_prob = float(reverse_prob)
+        self.tiny_zoom_prob = float(tiny_zoom_prob)
+        if not (0.0 <= self.tiny_zoom_prob <= 1.0):
+            raise ValueError(f"tiny_zoom_prob must be in [0, 1], got {tiny_zoom_prob}")
+        tz_s_lo, tz_s_hi = float(tiny_zoom_scale_range[0]), float(tiny_zoom_scale_range[1])
+        if tz_s_lo < 1.0 or tz_s_hi < tz_s_lo:
+            raise ValueError(
+                f"tiny_zoom_scale_range must satisfy 1.0 <= lo <= hi, got {tiny_zoom_scale_range}"
+            )
+        self.tiny_zoom_scale_range = (tz_s_lo, tz_s_hi)
+        tz_a_lo, tz_a_hi = float(tiny_zoom_area_range[0]), float(tiny_zoom_area_range[1])
+        if tz_a_lo <= 0.0 or tz_a_hi < tz_a_lo or tz_a_hi > 1.0:
+            raise ValueError(
+                f"tiny_zoom_area_range must satisfy 0 < lo <= hi <= 1, got {tiny_zoom_area_range}"
+            )
+        self.tiny_zoom_area_range = (tz_a_lo, tz_a_hi)
         self.base_seed = int(seed)
         self._pread_pool = PreadFilePool(max_open_fds=64)
 
@@ -358,17 +376,49 @@ class VOSTrainClipDataset(Dataset):
 
         return indices
 
+    def _select_tiny_zoom_target(self, mask0: np.ndarray, rng: random.Random) -> Optional[int]:
+        """Return a frame-0 small object ID eligible for target-centered zoom-in, or None."""
+        if self.tiny_zoom_prob <= 0.0:
+            return None
+        h0, w0 = int(mask0.shape[0]), int(mask0.shape[1])
+        total_px = float(max(h0 * w0, 1))
+        a_lo, a_hi = self.tiny_zoom_area_range
+        oids = [int(x) for x in np.unique(mask0) if 0 < int(x) < 255]
+        if not oids:
+            return None
+        tiny_oids: List[int] = []
+        for oid in oids:
+            area_frac = float(np.count_nonzero(mask0 == oid)) / total_px
+            if a_lo <= area_frac <= a_hi:
+                tiny_oids.append(oid)
+        if not tiny_oids:
+            return None
+        if rng.random() >= self.tiny_zoom_prob:
+            return None
+        return int(rng.choice(tiny_oids))
+
     def _apply_paired_augmentations(
         self,
         rgb_list: List[Image.Image],
         mask_list: List[np.ndarray],
         rng: random.Random,
-    ) -> Tuple[torch.Tensor, np.ndarray]:
-        """Clip-consistent geometric + photometric augmentations with strict NEAREST mask resizing."""
+    ) -> Tuple[torch.Tensor, np.ndarray, Optional[int]]:
+        """Clip-consistent geometric + photometric augmentations with strict NEAREST mask resizing.
+
+        When `self.tiny_zoom_prob > 0` and a frame-0 small target (`area_frac in tiny_zoom_area_range`)
+        is selected, zooms in (`1.35-1.80x`) centered on that target with jitter clamped so the
+        target is strictly preserved inside the crop (zero border padding, zero target drop).
+        When `self.tiny_zoom_prob == 0.0`, executes zero extra RNG calls (100% bit-exact legacy parity).
+        """
         orig_w, orig_h = rgb_list[0].size
 
         min_scale = max(self.crop_h / max(orig_h, 1), self.crop_w / max(orig_w, 1))
-        scale = min_scale * rng.uniform(1.0, 1.35)
+        tiny_oid = self._select_tiny_zoom_target(mask_list[0], rng)
+        if tiny_oid is not None:
+            tz_lo, tz_hi = self.tiny_zoom_scale_range
+            scale = min_scale * rng.uniform(tz_lo, tz_hi)
+        else:
+            scale = min_scale * rng.uniform(1.0, 1.35)
         new_h = max(int(round(orig_h * scale)), self.crop_h)
         new_w = max(int(round(orig_w * scale)), self.crop_w)
 
@@ -396,19 +446,51 @@ class VOSTrainClipDataset(Dataset):
         best_y = rng.randint(0, max_y) if max_y > 0 else 0
         best_x = rng.randint(0, max_x) if max_x > 0 else 0
 
-        fg0 = (resized_masks[0] > 0) & (resized_masks[0] < 255)
-        if fg0.any() and (max_y > 0 or max_x > 0):
-            for _ in range(6):
-                cy = rng.randint(0, max_y) if max_y > 0 else 0
-                cx = rng.randint(0, max_x) if max_x > 0 else 0
-                if int(fg0[cy : cy + self.crop_h, cx : cx + self.crop_w].sum()) >= 32:
-                    best_y, best_x = cy, cx
-                    break
-            else:
-                ys, xs = np.nonzero(fg0)
-                pick = rng.randrange(len(ys))
-                best_y = int(np.clip(int(ys[pick]) - self.crop_h // 2, 0, max_y))
-                best_x = int(np.clip(int(xs[pick]) - self.crop_w // 2, 0, max_x))
+        placed_tiny = False
+        if tiny_oid is not None:
+            t_mask0 = resized_masks[0] == tiny_oid
+            if t_mask0.any():
+                ys, xs = np.nonzero(t_mask0)
+                y_min, y_max = int(ys.min()), int(ys.max())
+                x_min, x_max = int(xs.min()), int(xs.max())
+                cy = float(ys.mean())
+                cx = float(xs.mean())
+                cand_y = int(round(cy + rng.uniform(-0.10, 0.10) * self.crop_h)) - self.crop_h // 2
+                cand_x = int(round(cx + rng.uniform(-0.10, 0.10) * self.crop_w)) - self.crop_w // 2
+                # Clamp crop so the entire tiny target bounding box stays strictly inside the crop
+                # whenever it fits (zero target clipping / zero dropping); fall back to centroid guard.
+                lo_y = max(0, y_max - self.crop_h + 1)
+                hi_y = min(max_y, y_min)
+                lo_x = max(0, x_max - self.crop_w + 1)
+                hi_x = min(max_x, x_min)
+                if lo_y <= hi_y:
+                    best_y = int(np.clip(cand_y, lo_y, hi_y))
+                else:
+                    best_y = int(np.clip(cand_y, 0, max_y))
+                if lo_x <= hi_x:
+                    best_x = int(np.clip(cand_x, lo_x, hi_x))
+                else:
+                    best_x = int(np.clip(cand_x, 0, max_x))
+                if not t_mask0[best_y : best_y + self.crop_h, best_x : best_x + self.crop_w].any():
+                    pick = len(ys) // 2
+                    best_y = int(np.clip(int(ys[pick]) - self.crop_h // 2, 0, max_y))
+                    best_x = int(np.clip(int(xs[pick]) - self.crop_w // 2, 0, max_x))
+                placed_tiny = True
+
+        if not placed_tiny:
+            fg0 = (resized_masks[0] > 0) & (resized_masks[0] < 255)
+            if fg0.any() and (max_y > 0 or max_x > 0):
+                for _ in range(6):
+                    cy = rng.randint(0, max_y) if max_y > 0 else 0
+                    cx = rng.randint(0, max_x) if max_x > 0 else 0
+                    if int(fg0[cy : cy + self.crop_h, cx : cx + self.crop_w].sum()) >= 32:
+                        best_y, best_x = cy, cx
+                        break
+                else:
+                    ys, xs = np.nonzero(fg0)
+                    pick = rng.randrange(len(ys))
+                    best_y = int(np.clip(int(ys[pick]) - self.crop_h // 2, 0, max_y))
+                    best_x = int(np.clip(int(xs[pick]) - self.crop_w // 2, 0, max_x))
 
         clip_bright = rng.uniform(0.85, 1.15)
         clip_contrast = rng.uniform(0.85, 1.15)
@@ -431,7 +513,7 @@ class VOSTrainClipDataset(Dataset):
 
         frames_tensor = _normalize_rgb_clip(np.stack(cropped_rgbs_np, axis=0))  # [T, 3, H, W]
         raw_masks = np.stack(cropped_masks_np, axis=0)                          # [T, H, W]
-        return frames_tensor, raw_masks
+        return frames_tensor, raw_masks, (tiny_oid if placed_tiny else None)
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         rng = random
@@ -459,7 +541,7 @@ class VOSTrainClipDataset(Dataset):
                 rgb_list.append(_read_rgb(resolve_frame_file(vroot, f_meta["image_rel"])))
                 mask_list.append(_read_mask_uint8(resolve_frame_file(vroot, f_meta["mask_rel"])))
 
-        frames_tensor, raw_masks = self._apply_paired_augmentations(rgb_list, mask_list, rng)
+        frames_tensor, raw_masks, priority_oid = self._apply_paired_augmentations(rgb_list, mask_list, rng)
 
         # Select up to max_objects present in the cropped clip (strictly excluding void label 255!)
         present_f0 = sorted(int(x) for x in np.unique(raw_masks[0]) if 0 < int(x) < 255)
@@ -468,6 +550,8 @@ class VOSTrainClipDataset(Dataset):
 
         rng.shuffle(present_f0)
         rng.shuffle(later_only)
+        if priority_oid is not None and priority_oid in present_f0:
+            present_f0 = [priority_oid] + [oid for oid in present_f0 if oid != priority_oid]
         chosen: List[int] = present_f0[: self.max_objects]
         if len(chosen) < self.max_objects and later_only:
             chosen.extend(later_only[: self.max_objects - len(chosen)])

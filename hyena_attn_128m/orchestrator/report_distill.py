@@ -143,6 +143,26 @@ def _load_arch_benchmarks(repo_root: Path = DISTILL_REPO_ROOT) -> dict[str, dict
             for arch, entry in models.items():
                 if isinstance(entry, dict) and str(arch) not in by_arch:
                     by_arch[str(arch)] = entry
+        elif isinstance(raw, dict) and (isinstance(raw.get("ddp_384x640"), dict) or isinstance(raw.get("inference"), dict)):
+            ddp_map = raw.get("ddp_384x640") if isinstance(raw.get("ddp_384x640"), dict) else {}
+            inf_map = raw.get("inference") if isinstance(raw.get("inference"), dict) else {}
+            for arch in sorted(set(ddp_map.keys()) | set(inf_map.keys())):
+                if str(arch) in by_arch:
+                    continue
+                d_entry = ddp_map.get(arch) if isinstance(ddp_map.get(arch), dict) else {}
+                i_entry = inf_map.get(arch) if isinstance(inf_map.get(arch), dict) else {}
+                r384 = {}
+                r1080 = {}
+                i384 = i_entry.get("384x640_k1") if isinstance(i_entry.get("384x640_k1"), dict) else {}
+                i1080 = i_entry.get("1080p_k1") if isinstance(i_entry.get("1080p_k1"), dict) else {}
+                if isinstance(i384.get("fps"), (int, float)):
+                    r384["stream_fps"] = float(i384["fps"])
+                if isinstance(i1080.get("fps"), (int, float)):
+                    r1080["stream_fps"] = float(i1080["fps"])
+                by_arch[str(arch)] = {
+                    "params_m": d_entry.get("params_m"),
+                    "resolutions": {"384x640": r384, "1080x1920": r1080},
+                }
     return by_arch
 
 
@@ -310,6 +330,8 @@ def generate_distill_report(
                 fps384_s = f"{c384:.1f} / {f384:.1f}"
             elif isinstance(c384, (int, float)):
                 fps384_s = f"{c384:.1f} / win"
+            elif isinstance(f384, (int, float)):
+                fps384_s = f"— / {f384:.1f}"
             else:
                 fps384_s = "—"
             lines.append(

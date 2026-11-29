@@ -248,6 +248,19 @@ architectures:
   vid_vit5_hhha_wide_iso_128m:
     family: "Wide Isotropic Video ViT-5 (D=896, L=12, 3x HHHA, 3D RoPE + 4 regs) + SimpleFPN"
     target_params_m: 128.0
+  # Wave-12 ~128M AnchorCorrS16 & Tri-Hybrid (H-G-H-A) Architectures (#351/#356).
+  vid_hhha_corr16_128m:
+    family: "4-stage 3:1 HHHA pyramid + AnchorCorrS16 (dual-softmax Frame-to-Anchor + Frame-to-Prev s16 corr)"
+    target_params_m: 128.0
+  vid_vit5_s8_corr16_128m:
+    family: "Native s4+s8 HyenaND skips + ViT-5 (3:1 HHHAx4) + AnchorCorrS16 (s16 dense correspondence)"
+    target_params_m: 128.0
+  vid_hgha_trihybrid_128m:
+    family: "4-stage Tri-Hybrid (H-G-H-A: HyenaND + Causal Frame-Chunk GatedDeltaNet + FullAttn) pyramid"
+    target_params_m: 128.0
+  vid_hgha_corr16_128m:
+    family: "4-stage Tri-Hybrid (H-G-H-A) pyramid + AnchorCorrS16 (full ~128M CorrGDN2-v2 combo)"
+    target_params_m: 128.0
 
 # Optional built-in wave templates (external wave manifests can also be passed via --manifest).
 waves: {}

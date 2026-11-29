@@ -34,9 +34,13 @@ from .components import (
     SimpleFPNNeck,
 )
 from .temporal_mem_attn import (
+    AnchorCorrS16,
+    AnchorCorrS16State,
+    Corr16MemAttnState,
     MemAttnState,
     MemAttnStateV2,
     MemoryBankAttentionPropagator,
+    MemoryBankAttentionPropagatorCorr16,
     MemoryBankAttentionPropagatorV2,
 )
 from .video_backbones import (
@@ -76,9 +80,21 @@ WAVE11_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_vit5_hhha_wide_iso_128m",
 )
 
+# Wave 12 AnchorCorrS16 + Causal Frame-Chunk GDN2 Tri-Hybrid (~128M ± 2%, strictly causal video-native)
+WAVE12_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_hhha_corr16_128m",
+    "vid_vit5_s8_corr16_128m",
+    "vid_hgha_trihybrid_128m",
+    "vid_hgha_corr16_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
-    DISTILL_ARCH_NAMES + WAVE6_DISTILL_ARCH_NAMES + WAVE7_DISTILL_ARCH_NAMES + WAVE11_DISTILL_ARCH_NAMES
+    DISTILL_ARCH_NAMES
+    + WAVE6_DISTILL_ARCH_NAMES
+    + WAVE7_DISTILL_ARCH_NAMES
+    + WAVE11_DISTILL_ARCH_NAMES
+    + WAVE12_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -194,6 +210,16 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 num_object_slots=8,
                 occ_write_thresh=0.20,
                 layer_mlp_ratio=2.15,
+            )
+        elif self.propagator_version == "corr16":
+            self.propagator = MemoryBankAttentionPropagatorCorr16(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=max_recent_frames,
+                num_object_slots=16,
+                corr_dim=128,
+                max_corr_tokens=2048,
             )
         elif self.propagator_version == "v1":
             self.propagator = MemoryBankAttentionPropagator(
@@ -504,6 +530,18 @@ _PYRAMID_SPECS: Dict[str, Dict[str, Any]] = {
         "use_swiglu": True,
         "use_hyena_qk_norm": True,
     },
+    # 7. Wave-12 Tri-Hybrid Pyramid: HyenaND (H_st) + Causal FrameChunk GDN2 (G_st) + 3D-RoPE FullAttn (A_st)
+    "vid_hgha_trihybrid_128m": {
+        "dims": (128, 256, 576, 896),
+        "num_heads": (4, 8, 9, 14),
+        "stage_patterns": (
+            ("H_st", "H_st"),
+            ("H_st", "G_st", "H_st", "A_st"),
+            ("H_st", "G_st", "H_st", "A_st") * 4,
+            ("H_st", "G_st", "H_st", "A_st"),
+        ),
+        "mlp_ratio": 3.75,  # hidden=(480, 960, 2160, 3360), all 16/32-aligned -> ~128.67M / ~128.78M exact!
+    },
 }
 
 
@@ -617,7 +655,8 @@ def build_distill_vos_model(
             mem_num_layers=mem_num_layers,
         )
 
-    if arch_name == "vid_vit5_s8_hhha_128m":
+    if arch_name in ("vid_vit5_s8_hhha_128m", "vid_vit5_s8_corr16_128m"):
+        prop_ver = "corr16" if arch_name == "vid_vit5_s8_corr16_128m" else "v1"
         backbone = VideoViT5ConvStemBackbone(
             stem_dims=(128, 256),
             dim=768,
@@ -625,7 +664,7 @@ def build_distill_vos_model(
             num_heads=12,
             num_registers=4,
             block_pattern=("H_st", "H_st", "H_st", "A_st"),
-            mlp_ratio=3.0,  # hidden=2304 (9x256 Tensor-Core aligned) -> ~128.6M exact!
+            mlp_ratio=3.0,  # hidden=2304 (9x256 Tensor-Core aligned) -> ~128.14M / ~128.25M exact!
             stem_mlp_ratio=4.0,
             window_t=window_t,
             fft_backend=fft_backend,
@@ -647,6 +686,7 @@ def build_distill_vos_model(
             p4_dim=128,
             max_recent_frames=max_recent_frames,
             mem_num_layers=mem_num_layers,
+            propagator_version=prop_ver,
         )
 
     if arch_name in ("vid_vit5_convstem_hhha_128m", "vid_vit5_resformer_hhha_128m"):
@@ -684,8 +724,10 @@ def build_distill_vos_model(
             mem_num_layers=mem_num_layers,
         )
 
-    if arch_name == "vid_hhha_memv2_128m":
-        spec = _PYRAMID_SPECS["vid_hhha_st_heavy_128m"]
+    if arch_name in ("vid_hhha_memv2_128m", "vid_hhha_corr16_128m", "vid_hgha_corr16_128m"):
+        spec_key = "vid_hgha_trihybrid_128m" if arch_name == "vid_hgha_corr16_128m" else "vid_hhha_st_heavy_128m"
+        prop_ver = "v2" if arch_name == "vid_hhha_memv2_128m" else "corr16"
+        spec = _PYRAMID_SPECS[spec_key]
         backbone = VideoHybridPyramidBackbone(
             dims=spec["dims"],
             num_heads=spec["num_heads"],
@@ -697,6 +739,9 @@ def build_distill_vos_model(
             grad_checkpointing=grad_checkpointing,
             ref_hw=ref_hw,
             ref_t=ref_t,
+            mlp_ratio=float(spec.get("mlp_ratio", 4.0)),
+            use_swiglu=bool(spec.get("use_swiglu", False)),
+            use_hyena_qk_norm=bool(spec.get("use_hyena_qk_norm", False)),
         )
         neck = SharedFPNNeck(in_channels=spec["dims"], mem_dim=256, p8_dim=256, p4_dim=128)
         return CausalVideoDistillVOS(
@@ -709,7 +754,7 @@ def build_distill_vos_model(
             p4_dim=128,
             max_recent_frames=max_recent_frames,
             mem_num_layers=mem_num_layers,
-            propagator_version="v2",
+            propagator_version=prop_ver,
         )
 
     spec = _PYRAMID_SPECS[arch_name]

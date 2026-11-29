@@ -219,3 +219,51 @@ All 3 Wave-11 upgrades are **100% opt-in and backward-compatible** (all Rounds 1
 ### 6.3 Decoupled `--muon-wd` vs `--adamw-wd` + `--muon-momentum` + `--muon-include-conv1x1`
 - Exposed cleanly via CLI and YAML in `src/train_distill.py` & `src/optim/muon.py`, logged explicitly in the startup Muon partition banner and `summary.json` (`adamw_wd`, `muon_wd`, `muon_momentum`, `muon_include_conv1x1`), and unit-tested for exact per-group weight decay & momentum separation (including `muon_wd=0.0` vs `adamw_wd>0`, `no_wd=0.0`, and `0.0` momentum bleed into Aux-AdamW).
 - Added Wave-11 per-architecture configs: `configs/{vid_hhha_v2_rope_128m,vid_vit5_s8_hhha_128m,vid_vit5_hhha_wide_iso_128m}.yaml` (all verified in `test_distill_stack.py`, `24/24` PASS).
+
+---
+
+## 7. Wave 12 Distillation, Optimizer, Data & Eval Upgrades — Verified Benchmarks (`cashew`, `work`, `foureyes`)
+
+All 4 Wave-12 upgrades are **100% opt-in and backward-compatible** (`tiny_zoom_prob=0.0`, `muon_precond=none`, `muon_nesterov_alpha=1.0`, `empty_max_logit_weight=0.0`, `eval.hmm_bayes=false`), verified by **`37/37` Blackwell GPU pytest PASS** (`13/13` `test_wave12_distill.py` + `24/24` `test_distill_stack.py` in `27.03s` on `work` GPU 0).
+
+### 7.1 `Turbo-AOL` + `Zero-Buffer MARS-α` (`src/optim/muon.py`)
+- **`Turbo-AOL` (`--muon-precond aol`, Boissin et al. `arXiv:2512.04632`)**: Zero-extra-GEMM Step-0 Gram-reuse preconditioner (`D_ii = (sum_j |A_ij|)^{-1/2} / 1.01` accumulated in FP32; Schur's test guarantees `||(D/1.01)A(D/1.01)||_2 <= 0.980 < 1`, zero-row/zero-matrix safe). Cuts rectangular row-imbalanced orth error `~2.0×` (`0.64 → 0.32`, Jordan 5-step minimax floor), rescues collapsed singular values (`sv_min` `0.02 → 0.67`, `>10×`), lifts `||U||_F / sqrt(r)` `0.76 → 0.92`, and matches `b300_400m_scratch` reference (`cos = 0.9995`). *Round-12 LR note*: test `~0.80–0.85×` `muon_lr` alongside iso-`muon_lr` because AOL lifts update Frobenius norm on ill-conditioned layers.
+- **`Zero-Buffer MARS-α` (`--muon-nesterov-alpha 0.50`, default `1.0`)**: Exact scale-invariant equivalent `u = α(1-β)g + β b_new` with **`0` extra state tensors (`0 MB` VRAM)**; `α=1.0` hits the bit-exact legacy `torch._foreach_lerp` path (`0.0` diff), `α=0.0` matches `nesterov=False` bit-for-bit.
+- **Measured Standalone GPU Microbenchmark (`work` Blackwell GPU 0, `include_conv1x1=True`, 10 warmup + 40 timed)**:
+
+| Model | `precond` | `alpha` | `muon_ms / step` | Delta vs Baseline | Steady VRAM | Peak VRAM | Extra State Keys | Non-Finite |
+|---|---|---:|---:|---:|---:|---:|---|---:|
+| `vid_vit5_s8_hhha_128m` (`118.13M` / `176t`) | `none` | `1.00` | `17.503 ms` | — | `1613.2 MB` | `2807.8 MB` | `[]` | `0` |
+| `vid_vit5_s8_hhha_128m` | `aol` | `1.00` | `18.587 ms` | **`+1.084 ms` (`+0.10%`/step)** | `1617.8 MB` | `2812.4 MB` | `[]` | `0` |
+| `vid_vit5_s8_hhha_128m` | `aol` | `0.50` | `19.172 ms` | **`+1.669 ms` (`+0.16%`/step)** | `1622.4 MB` | `2817.0 MB` | `[]` | `0` |
+| `vid_hhha_st_heavy_128m` (`118.74M` / `206t`) | `none` | `1.00` | `14.971 ms` | — | `1641.8 MB` | `2412.0 MB` | `[]` | `0` |
+| `vid_hhha_st_heavy_128m` | `aol` | `1.00` | `15.820 ms` | **`+0.849 ms` (`+0.08%`/step)** | `1623.4 MB` | `2393.6 MB` | `[]` | `0` |
+| `vid_hhha_st_heavy_128m` | `aol` | `0.50` | `16.452 ms` | **`+1.481 ms` (`+0.14%`/step)** | `1628.2 MB` | `2398.4 MB` | `[]` | `0` |
+
+- **2-GPU DDP Bit-Exact Rank Consistency (`work` 2G, `Turbo-AOL + MARS-α=0.50`, 8 steps)**:
+  - `vid_vit5_s8_hhha_128m`: **`max_rank_diff = 0.000e+00`**, `non_finite = 0`
+  - `vid_hhha_st_heavy_128m`: **`max_rank_diff = 0.000e+00`**, `non_finite = 0`
+
+### 7.2 Tiny-Target Zoom-In (`src/data/vos_dataset.py`) + Empty-Frame Max-Logit Calibration (`src/losses/distill_loss.py`) + Aliased-Submodule EMA Fix (`src/optim/ema.py`)
+- **Tiny-Target Zoom-In (`--tiny-zoom-prob`, default `0.0`)**: Zooms `1.35–1.80×` (`~1.8–3.2×` pixel area) centered on frame-0 targets with `area ∈ [2e-4, 2.5e-2]`, strictly clamping crop bounds around the full target bbox (0 drops across all 4 corners + center, exact RGB↔mask↔prompt alignment), prioritizing the zoomed target into `chosen[0]`, and consuming `0` extra RNG calls when disabled.
+- **Empty-Frame Max-Logit Calibration (`--empty-max-logit-weight`, default `0.0`, `margin=1.0`, `topk=1024`)**: Applies top-k `F.softplus(top_z + margin)` strictly on active supervised absent object-frames (`fg_count < 0.5 & valid_pix >= 1`), masking DAVIS void-255 and concurrently-prompted pixels to `-1e4`, contributing exact `0.0` grad on visible/prompt frames, and normalizing by **total active object-frames `vm.sum()`** (zero single-frame Dirac spikes, `DDP(static_graph=True)` safe).
+- **Critical `ema.py` Aliased-Submodule Export Bug Fix**: Discovered during R11 checkpoint verification that models aliasing `feature_encoder.backbone = self.backbone` had duplicate keys in `state_dict()` where `SingleEMAShadow.export_state_dict` only overwrote canonical `named_parameters()` (`backbone.*`), leaving trailing `feature_encoder.backbone.*` at raw weights (silently reverting `r11_vit5_s8_hhha_srv` `swa_85` `63.41% → 62.62%` on reload!). Fixed `SingleEMAShadow.export_state_dict` via `id(param)` mapping across `named_parameters(remove_duplicate=False)` AND added `_reconcile_aliased_state_dict` on `--init-from` load in `src/train_distill.py` (restoring exact **`63.41% == 63.41%`** reload parity!).
+- **Full Wave-12 Combo 2-GPU DDP Regional-Compile Verification (`Turbo-AOL + MARS-α=0.50 + tiny_zoom=0.20 + empty_w=0.30 + eval_hmm_bayes`, `384×640`, `T=8`, `bs=4×1`, `768×768` feat-only teacher, `stop=0.65`, real `train_distill_v2_clips.json`, 25 steps)**:
+
+| Model | Host (2G) | S1 `c/s` → S2 `c/s` (Blended) | Peak VRAM | Compile (`2` stp) | Ongoing Recompiles | NaNs | `loss_empty` Range |
+|---|---|---|---:|---:|---:|---:|---|
+| `vid_vit5_s8_hhha_128m` | `cashew` | `6.7 → 8.3 c/s` (**`7.16 c/s`**) | **`66.33G`** | `343.1s` | **`0`** | **`0`** | `0.0492–0.1928` (smooth, finite) |
+| `vid_hhha_st_heavy_128m` | `cashew` | `6.7 → 8.4 c/s` (**`7.21 c/s`**) | **`65.07G`** | `368.9s` | **`0`** | **`0`** | `0.0290–0.1745` (smooth, finite) |
+| `vid_hhha_st_heavy_128m` | `work` | `7.1 → 9.1 c/s` (**`7.66 c/s`**) | **`65.07G`** | `428.0s` | **`0`** | **`0`** | `0.0290–0.1752` (smooth, finite) |
+
+### 7.3 Zero-Train-Cost `HMM-Bayes` Temporal Gating (`src/optim/eval_utils.py`) — Instant Read-Only 5-Dataset Eval
+- Fixed zero-shot defaults (`--eval-hmm-bayes`, `stay_prob=0.80`, `gamma=0.50`, `presence_topk=16`, `thresh=0.50` — **zero validation tuning, zero retraining**), evaluated single-pass on exact matched logits (zero `bf16` run-to-run variance) on both `#1` checkpoints (strictly read-only):
+
+| Checkpoint (Host) | Mode | DAVIS-17 | MOSE-dev | YTVOS-19 | AutoLabel-v1 | AutoLabel-v2 | **3-std Mean** | **5-ds Mean** | Overhead |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`r10_champ_hhha_4g`** (`foureyes`, `power_s015`) | Raw | `61.73%` | `46.57%` | `68.53%` | `64.57%` | `65.22%` | `58.94%` | `61.33%` | — |
+| **`r10_champ_hhha_4g`** + **`HMM-Bayes`** | HMM | `61.70%` (`-0.03`) | `46.61%` (`+0.04`) | `68.57%` (`+0.04`) | `64.64%` (`+0.06`) | `65.32%` (`+0.10`) | **`58.96%` (`+0.02`)** | **`61.37%` (`+0.04`)** | `0.15–0.89 ms/fr` |
+| **`r11_vit5_s8_hhha_srv`** (`cashew`, `swa_85`) | Raw | `63.41%` | `45.29%` | `67.91%` | `63.14%` | `63.48%` | `58.87%` | `60.64%` | — |
+| **`r11_vit5_s8_hhha_srv`** + **`HMM-Bayes`** | HMM | `63.32%` (`-0.09`, flk `-0.0032`) | **`45.56%` (`+0.26`, flk `-0.0032`)** | `67.92%` (`+0.01`) | `63.26%` (`+0.12`) | **`63.85%` (`+0.37`)** | **`58.93%` (`+0.06`)** | **`60.78%` (`+0.13`)** | `0.19–1.18 ms/fr` |
+
+- **Takeaway**: Zero-shot `HMM-Bayes` is **net positive on 4/5 datasets and BOTH aggregates (`+0.04` to `+0.13 pp` 5-ds, up to `+0.26 pp` MOSE & `+0.37 pp` AutoLabel-v2, `-0.0032` flicker)** even on uncalibrated R10/R11 checkpoints, at `< 1.2 ms/frame` overhead. Pairing `--eval-hmm-bayes` with `--empty-max-logit-weight 0.30` in Round 12 directly calibrates absent-frame emission logits for even larger occlusion gains.

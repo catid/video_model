@@ -224,8 +224,17 @@ class HardVOSLoss(nn.Module):
         bootstrapped_top_p: float = 0.15,
         warmup_steps: int = 2000,
         warmup_frac: Optional[float] = None,
+        empty_max_logit_weight: float = 0.0,
+        empty_max_logit_margin: float = 1.0,
+        empty_topk_pixels: int = 1024,
     ) -> None:
         super().__init__()
+        if float(empty_max_logit_weight) < 0.0:
+            raise ValueError(
+                f"empty_max_logit_weight must be >= 0.0, got {empty_max_logit_weight}"
+            )
+        if int(empty_topk_pixels) < 1:
+            raise ValueError(f"empty_topk_pixels must be >= 1, got {empty_topk_pixels}")
         self.ce_weight = float(ce_weight)
         self.dice_weight = float(dice_weight)
         self.bce_weight = float(bce_weight)
@@ -233,6 +242,9 @@ class HardVOSLoss(nn.Module):
         self.bootstrapped_top_p = float(bootstrapped_top_p)
         self.warmup_steps = int(warmup_steps)
         self.warmup_frac = None if warmup_frac is None else float(warmup_frac)
+        self.empty_max_logit_weight = float(empty_max_logit_weight)
+        self.empty_max_logit_margin = float(empty_max_logit_margin)
+        self.empty_topk_pixels = int(empty_topk_pixels)
 
         self.ce_loss = BootstrappedCrossEntropyLoss(top_p=bootstrapped_top_p)
         self.dice_loss = SoftDiceLoss(smooth=1.0)
@@ -294,6 +306,7 @@ class HardVOSLoss(nn.Module):
                 "loss_dice": zero.detach(),
                 "loss_bce": zero.detach(),
                 "loss_aux": zero.detach(),
+                "loss_empty": zero.detach(),
                 "top_p": torch.tensor(top_p, device=device),
             }
 
@@ -333,6 +346,28 @@ class HardVOSLoss(nn.Module):
         bce_map = (bce_pix * vp_f).sum(dim=(-2, -1)) / vp_f.sum(dim=(-2, -1)).clamp_min(1.0)
         vm = active_obj_flat.float()
         loss_bce = (bce_map * vm).sum() / vm.sum().clamp_min(1.0)
+
+        # 3b. Opt-in Empty-Frame Max-Logit Calibration (suppresses absent-frame false-positive peaks)
+        # Strictly targets active supervised absent object-frames, excludes void/prompt pixels,
+        # never touches visible frames, and normalizes by TOTAL active object-frames (`vm.sum()`)
+        # to eliminate single-frame Dirac gradient spikes.
+        loss_empty = obj_logits.sum() * 0.0
+        if self.empty_max_logit_weight > 0.0:
+            valid_pix_count = vp_f.sum(dim=(-2, -1))  # [N_sup, 1]
+            fg_pix_count = (target_bin * vp_f).sum(dim=(-2, -1))  # [N_sup, K]
+            is_empty_obj = active_obj_flat & (fg_pix_count < 0.5) & (valid_pix_count >= 1.0)
+            k_emp = min(self.empty_topk_pixels, h * w)
+            emp_logits = torch.where(
+                valid_pix_4d.expand_as(obj_logits_safe),
+                obj_logits_safe,
+                torch.full_like(obj_logits_safe, NEG_INF_LOGIT),
+            ).reshape(obj_logits_safe.shape[0], k, h * w)
+            top_z = torch.topk(emp_logits, k=k_emp, dim=-1, sorted=False).values
+            top_pen = F.softplus(top_z + self.empty_max_logit_margin)
+            k_eff = valid_pix_count.clamp(min=1.0, max=float(k_emp))
+            frame_empty = top_pen.sum(dim=-1) / k_eff  # [N_sup, K]
+            emp_w = is_empty_obj.float()
+            loss_empty = (frame_empty * emp_w).sum() / vm.sum().clamp_min(1.0)
 
         # 4. Auxiliary 1/8 supervision
         loss_aux = obj_logits.sum() * 0.0
@@ -374,6 +409,7 @@ class HardVOSLoss(nn.Module):
             + self.dice_weight * loss_dice
             + self.bce_weight * loss_bce
             + self.aux_weight * loss_aux
+            + self.empty_max_logit_weight * loss_empty
         )
         return {
             "loss": total,
@@ -381,6 +417,7 @@ class HardVOSLoss(nn.Module):
             "loss_dice": loss_dice.detach(),
             "loss_bce": loss_bce.detach(),
             "loss_aux": loss_aux.detach(),
+            "loss_empty": loss_empty.detach(),
             "top_p": torch.tensor(top_p, device=device),
         }
 
@@ -970,6 +1007,9 @@ class DistillVOSLoss(nn.Module):
         bootstrapped_top_p: float = 0.15,
         bootstrapped_warmup_steps: int = 2000,
         bootstrapped_warmup_frac: Optional[float] = 0.10,
+        empty_max_logit_weight: float = 0.0,
+        empty_max_logit_margin: float = 1.0,
+        empty_topk_pixels: int = 1024,
         # Feature KD weights & schedule
         feat_weight: float = 1.0,
         feat_schedule: str = "cosine",
@@ -1117,6 +1157,9 @@ class DistillVOSLoss(nn.Module):
             bootstrapped_top_p=bootstrapped_top_p,
             warmup_steps=bootstrapped_warmup_steps,
             warmup_frac=bootstrapped_warmup_frac,
+            empty_max_logit_weight=empty_max_logit_weight,
+            empty_max_logit_margin=empty_max_logit_margin,
+            empty_topk_pixels=empty_topk_pixels,
         )
         self.feature_kd = MultiScaleFeatureKDLoss(
             scale_weights=feat_scale_weights,
@@ -1367,6 +1410,7 @@ class DistillVOSLoss(nn.Module):
             "loss_dice": zero.detach(),
             "loss_bce": zero.detach(),
             "loss_aux": zero.detach(),
+            "loss_empty": zero.detach(),
             "loss_feat": zero.detach(),
             "loss_aux_feat": zero.detach(),
             "loss_s8_feat": zero.detach(),
@@ -1402,6 +1446,7 @@ class DistillVOSLoss(nn.Module):
             out["loss_dice"] = gt_res["loss_dice"]
             out["loss_bce"] = gt_res["loss_bce"]
             out["loss_aux"] = gt_res["loss_aux"]
+            out["loss_empty"] = gt_res["loss_empty"]
             out["top_p"] = gt_res["top_p"]
 
         # Normalize teacher feature mapping (supports distilling `scene_mem_feat_16` as `feat_16`)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 import importlib.util
+import math
 import sys
 import time
 from pathlib import Path
@@ -88,6 +89,222 @@ def assign_videos_lpt(
     return rank_bins
 
 
+def hmm_smooth_occ_posterior(
+    occ_scores: torch.Tensor,
+    stay_prob: float = 0.80,
+    *,
+    from_logits: bool = False,
+    pin_t0_visible: bool = True,
+    thresh_bias: float = 0.0,
+) -> torch.Tensor:
+    """Overflow-proof exact log-space 2-state Forward-Backward HMM visibility smoother.
+
+    Computes exact smoothed marginal visibility posteriors `P(s_t = 1 | z_{0:T-1})` using
+    per-step log-sum-exp normalization (`torch.logaddexp`, numerically stable for `T = 1..10,000+`).
+
+    Args:
+        occ_scores: `(T,)`, `(B, T)`, or `(B, T, 1)` visibility probabilities (or logits if `from_logits=True`).
+        stay_prob: self-transition probability `P(s_t == s_{t-1})` in `(0, 1)` (default `0.80`).
+        from_logits: if True, treat `occ_scores` as emission log-odds; otherwise probabilities in `[0, 1]`.
+        pin_t0_visible: if True, pins `P(s_0 = 1) = 1.0` (ground-truth prompt frame anchor).
+        thresh_bias: optional scalar shift subtracted from emission log-odds.
+    Returns:
+        `float32` tensor in `[0, 1]` matching exact `occ_scores.shape`.
+    """
+    sp_raw = float(stay_prob)
+    if not (0.0 < sp_raw < 1.0):
+        raise ValueError(f"hmm_stay_prob must be in (0, 1), got {stay_prob}")
+
+    orig_shape = occ_scores.shape
+    x = occ_scores.float()
+    if x.ndim == 1:
+        x = x.unsqueeze(0)
+    elif x.ndim == 3 and x.shape[-1] == 1:
+        x = x.squeeze(-1)
+    elif x.ndim != 2:
+        raise ValueError(f"Expected 1D/2D/3D occ_scores, got shape={tuple(orig_shape)}")
+
+    bsz, t_len = x.shape
+    device = x.device
+    if t_len == 0:
+        return torch.zeros(orig_shape, dtype=torch.float32, device=device)
+
+    if from_logits:
+        logits = x
+    else:
+        p = x.clamp(1e-6, 1.0 - 1e-6)
+        logits = torch.log(p) - torch.log1p(-p)
+    if float(thresh_bias) != 0.0:
+        logits = logits - float(thresh_bias)
+
+    if t_len == 1:
+        out_1 = (
+            torch.ones((bsz, 1), dtype=torch.float32, device=device)
+            if pin_t0_visible
+            else torch.sigmoid(logits)
+        )
+        return out_1.reshape(orig_shape)
+
+    emit_1 = F.logsigmoid(logits)   # [B, T]
+    emit_0 = F.logsigmoid(-logits)  # [B, T]
+
+    sp = max(1e-6, min(1.0 - 1e-6, sp_raw))
+    log_stay = math.log(sp)
+    log_switch = math.log(1.0 - sp)
+
+    # Forward pass (normalized per step via logaddexp -> overflow/underflow proof)
+    if pin_t0_visible:
+        a0 = torch.full((bsz,), -1e9, dtype=torch.float32, device=device)
+        a1 = torch.zeros((bsz,), dtype=torch.float32, device=device)
+    else:
+        a0 = emit_0[:, 0]
+        a1 = emit_1[:, 0]
+        z0 = torch.logaddexp(a0, a1)
+        a0 = a0 - z0
+        a1 = a1 - z0
+
+    alpha0: List[torch.Tensor] = [a0]
+    alpha1: List[torch.Tensor] = [a1]
+    for t in range(1, t_len):
+        na0 = torch.logaddexp(a0 + log_stay, a1 + log_switch) + emit_0[:, t]
+        na1 = torch.logaddexp(a0 + log_switch, a1 + log_stay) + emit_1[:, t]
+        zt = torch.logaddexp(na0, na1)
+        a0 = na0 - zt
+        a1 = na1 - zt
+        alpha0.append(a0)
+        alpha1.append(a1)
+
+    # Backward pass (normalized per step)
+    b0 = torch.zeros((bsz,), dtype=torch.float32, device=device)
+    b1 = torch.zeros((bsz,), dtype=torch.float32, device=device)
+    beta0: List[torch.Tensor] = [b0]
+    beta1: List[torch.Tensor] = [b1]
+    for t in range(t_len - 2, -1, -1):
+        e0_next = emit_0[:, t + 1] + b0
+        e1_next = emit_1[:, t + 1] + b1
+        nb0 = torch.logaddexp(log_stay + e0_next, log_switch + e1_next)
+        nb1 = torch.logaddexp(log_switch + e0_next, log_stay + e1_next)
+        zb = torch.logaddexp(nb0, nb1)
+        b0 = nb0 - zb
+        b1 = nb1 - zb
+        beta0.append(b0)
+        beta1.append(b1)
+    beta0.reverse()
+    beta1.reverse()
+
+    log_a0 = torch.stack(alpha0, dim=1)
+    log_a1 = torch.stack(alpha1, dim=1)
+    log_b0 = torch.stack(beta0, dim=1)
+    log_b1 = torch.stack(beta1, dim=1)
+    log_odds = (log_a1 + log_b1) - (log_a0 + log_b0)
+    post = torch.sigmoid(log_odds)
+    if pin_t0_visible:
+        ones_t0 = torch.ones((bsz, 1), dtype=torch.float32, device=device)
+        post = torch.cat([ones_t0, post[:, 1:]], dim=1)
+    return post.reshape(orig_shape)
+
+
+def extract_frame_presence_logits(
+    obj_logits_tkhw: torch.Tensor,
+    presence_topk: int = 16,
+) -> torch.Tensor:
+    """Extract per-frame object presence logits `[T, K]` via top-k spatial logit mean."""
+    if obj_logits_tkhw.ndim != 4:
+        raise ValueError(
+            f"Expected 4D [T, K, H, W] object logits, got shape={tuple(obj_logits_tkhw.shape)}"
+        )
+    t_len, k, h, w = obj_logits_tkhw.shape
+    if t_len == 0 or k == 0:
+        return torch.zeros((t_len, k), dtype=torch.float32, device=obj_logits_tkhw.device)
+    q = min(max(int(presence_topk), 1), h * w)
+    flat = obj_logits_tkhw.float().reshape(t_len, k, h * w)
+    top_vals = torch.topk(flat, k=q, dim=-1, sorted=False).values
+    return top_vals.mean(dim=-1)
+
+
+def apply_hmm_bayes_to_multiobj_logits(
+    logits_tkp1hw: torch.Tensor,
+    *,
+    object_first_frames: Optional[Sequence[int]] = None,
+    occ_logits_tk: Optional[torch.Tensor] = None,
+    stay_prob: float = 0.80,
+    gamma: float = 0.50,
+    thresh: float = 0.50,
+    presence_topk: int = 16,
+    thresh_bias: float = 0.0,
+    preserve_first_frame: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Zero-train-cost `HMM-Bayes` temporal gating on multi-object VOS logits `[T, K+1, H, W]`.
+
+    For each object slot `k`, computes smoothed visibility posteriors `p_hmm[t, k]` strictly
+    over its active span `[t_first_k : T]` (pinning `t_first_k` visible and leaving `t < t_first_k`
+    untouched), then applies exact log-space Bayesian probability-product gating:
+        `p_gated = (p_hmm ** gamma) * sigmoid(z)`
+    mapped back to log-odds `z_gated = logit(p_gated) - logit(thresh)` so `z_gated >= 0` iff
+    `p_hmm^gamma * sigmoid(z) >= thresh`. Channel `0` (background) and prompt frames are preserved.
+    """
+    if logits_tkp1hw.ndim != 4 or logits_tkp1hw.shape[1] < 1:
+        raise ValueError(
+            f"Expected 4D [T, K+1, H, W] logits, got shape={tuple(logits_tkp1hw.shape)}"
+        )
+    g_val = float(gamma)
+    if not math.isfinite(g_val) or g_val < 0.0:
+        raise ValueError(f"hmm_gamma must be finite and >= 0.0, got {gamma}")
+    th_val = float(thresh)
+    if not (0.0 < th_val < 1.0):
+        raise ValueError(f"hmm_thresh must be in (0, 1), got {thresh}")
+    sp_val = float(stay_prob)
+    if not (0.0 < sp_val < 1.0):
+        raise ValueError(f"hmm_stay_prob must be in (0, 1), got {stay_prob}")
+
+    out = logits_tkp1hw.float().clone()
+    t_len, kp1, _h, _w = out.shape
+    k = kp1 - 1
+    device = out.device
+    p_hmm_tk = torch.zeros((t_len, k), dtype=torch.float32, device=device)
+    if t_len == 0 or k == 0:
+        return out, p_hmm_tk
+
+    if object_first_frames is not None and len(object_first_frames) != k:
+        raise ValueError(
+            f"object_first_frames length ({len(object_first_frames)}) != num_objects ({k})"
+        )
+
+    if occ_logits_tk is not None:
+        if tuple(occ_logits_tk.shape) != (t_len, k):
+            raise ValueError(
+                f"occ_logits_tk must have shape {(t_len, k)}, got {tuple(occ_logits_tk.shape)}"
+            )
+        occ_tk = occ_logits_tk.to(device=device, dtype=torch.float32)
+    else:
+        occ_tk = extract_frame_presence_logits(out[:, 1:], presence_topk=presence_topk)
+
+    logit_thresh = math.log(th_val / (1.0 - th_val))
+    for slot_idx in range(k):
+        t0 = 0 if object_first_frames is None else max(0, min(int(object_first_frames[slot_idx]), t_len))
+        if t0 >= t_len:
+            continue
+        p_k = hmm_smooth_occ_posterior(
+            occ_tk[t0:, slot_idx],
+            stay_prob=sp_val,
+            from_logits=True,
+            pin_t0_visible=True,
+            thresh_bias=thresh_bias,
+        )  # [T - t0]
+        p_hmm_tk[t0:, slot_idx] = p_k
+
+        gate_start = (t0 + 1) if preserve_first_frame else t0
+        if gate_start >= t_len:
+            continue
+        z_sub = out[gate_start:, slot_idx + 1].clamp(-30.0, 30.0)
+        p_sub = p_k[gate_start - t0 :].view(-1, 1, 1)
+        log_p_gated = g_val * torch.log(p_sub.clamp_min(1e-7)) + F.logsigmoid(z_sub)
+        z_gated = log_p_gated - torch.log((-torch.expm1(log_p_gated)).clamp_min(1e-30)) - logit_thresh
+        out[gate_start:, slot_idx + 1] = z_gated
+
+    return out, p_hmm_tk
+
+
 def _infer_video_items(
     model: nn.Module,
     items: Sequence[Dict[str, Any]],
@@ -95,6 +312,12 @@ def _infer_video_items(
     amp_dtype: Optional[torch.dtype],
     window_size: int,
     evaluate_video_predictions,
+    *,
+    eval_hmm_bayes: bool = False,
+    hmm_stay_prob: float = 0.80,
+    hmm_gamma: float = 0.50,
+    hmm_presence_topk: int = 16,
+    hmm_thresh: float = 0.50,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Run uncompiled `model.predict_video` over a sequence of preloaded or loaded video items."""
     local_obj_results: List[Dict[str, Any]] = []
@@ -132,6 +355,18 @@ def _infer_video_items(
                 clear_fn()
 
             logits_t = logits[0].float()
+            if eval_hmm_bayes:
+                first_frame_map = item.get("object_first_frame_idx", {})
+                obj_first_frames = [int(first_frame_map.get(oid, 0)) for oid in object_ids]
+                logits_t, _ = apply_hmm_bayes_to_multiobj_logits(
+                    logits_t,
+                    object_first_frames=obj_first_frames,
+                    stay_prob=hmm_stay_prob,
+                    gamma=hmm_gamma,
+                    thresh=hmm_thresh,
+                    presence_topk=hmm_presence_topk,
+                    preserve_first_frame=True,
+                )
             t_len = int(logits_t.shape[0])
             if (logits_t.shape[-2], logits_t.shape[-1]) != (orig_h, orig_w):
                 # Upsample frame-by-frame to cap peak VRAM on long high-res MOSE clips
@@ -257,6 +492,11 @@ def evaluate_manifest_distill(
     window_size: int = 8,
     max_videos: Optional[int] = None,
     distributed: bool = False,
+    eval_hmm_bayes: bool = False,
+    hmm_stay_prob: float = 0.80,
+    hmm_gamma: float = 0.50,
+    hmm_presence_topk: int = 16,
+    hmm_thresh: float = 0.50,
 ) -> Dict[str, Any]:
     """Evaluate an UNCOMPILED VOS model across a manifest JSON with LPT DDP sharding."""
     evaluate_video_predictions, aggregate_dataset_metrics = get_vos_metrics_funcs()
@@ -299,6 +539,11 @@ def evaluate_manifest_distill(
                     amp_dtype=amp_dtype,
                     window_size=window_size,
                     evaluate_video_predictions=evaluate_video_predictions,
+                    eval_hmm_bayes=eval_hmm_bayes,
+                    hmm_stay_prob=hmm_stay_prob,
+                    hmm_gamma=hmm_gamma,
+                    hmm_presence_topk=hmm_presence_topk,
+                    hmm_thresh=hmm_thresh,
                 )
                 local_obj_results.extend(r_obj)
                 local_frames += r_fr
@@ -340,6 +585,11 @@ def evaluate_multi_ema_manifest(
     distributed: bool = False,
     include_raw: bool = True,
     preload_max_frames_per_rank: int = 2500,
+    eval_hmm_bayes: bool = False,
+    hmm_stay_prob: float = 0.80,
+    hmm_gamma: float = 0.50,
+    hmm_presence_topk: int = 16,
+    hmm_thresh: float = 0.50,
 ) -> Dict[str, Any]:
     """Score `raw` + all parallel EMA shadows on one manifest (preloading small sets like DAVIS-17 once)."""
     evaluate_video_predictions, aggregate_dataset_metrics = get_vos_metrics_funcs()
@@ -387,19 +637,28 @@ def evaluate_multi_ema_manifest(
             results_by_variant: Dict[str, Dict[str, Any]] = {}
             best_name = variants[0]
             best_jf = -1.0
+            hmm_kwargs = dict(
+                eval_hmm_bayes=eval_hmm_bayes,
+                hmm_stay_prob=hmm_stay_prob,
+                hmm_gamma=hmm_gamma,
+                hmm_presence_topk=hmm_presence_topk,
+                hmm_thresh=hmm_thresh,
+            )
 
             for vname in variants:
                 t0 = time.perf_counter()
                 if vname == "raw" or ema_tracker is None:
                     if preloaded is not None:
                         local_res, local_fr = _infer_video_items(
-                            raw_model, preloaded, device, amp_dtype, window_size, evaluate_video_predictions
+                            raw_model, preloaded, device, amp_dtype, window_size, evaluate_video_predictions,
+                            **hmm_kwargs,
                         )
                     else:
                         local_res, local_fr = [], 0
                         for vid_idx in indices:
                             r_o, r_f = _infer_video_items(
-                                raw_model, [ds[vid_idx]], device, amp_dtype, window_size, evaluate_video_predictions
+                                raw_model, [ds[vid_idx]], device, amp_dtype, window_size, evaluate_video_predictions,
+                                **hmm_kwargs,
                             )
                             local_res.extend(r_o)
                             local_fr += r_f
@@ -407,13 +666,15 @@ def evaluate_multi_ema_manifest(
                     with ema_tracker.apply_shadow(vname, raw_model):
                         if preloaded is not None:
                             local_res, local_fr = _infer_video_items(
-                                raw_model, preloaded, device, amp_dtype, window_size, evaluate_video_predictions
+                                raw_model, preloaded, device, amp_dtype, window_size, evaluate_video_predictions,
+                                **hmm_kwargs,
                             )
                         else:
                             local_res, local_fr = [], 0
                             for vid_idx in indices:
                                 r_o, r_f = _infer_video_items(
-                                    raw_model, [ds[vid_idx]], device, amp_dtype, window_size, evaluate_video_predictions
+                                    raw_model, [ds[vid_idx]], device, amp_dtype, window_size, evaluate_video_predictions,
+                                    **hmm_kwargs,
                                 )
                                 local_res.extend(r_o)
                                 local_fr += r_f

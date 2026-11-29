@@ -589,11 +589,12 @@ class CausalSTHyena2D1DBlock(nn.Module):
         return STHyenaBlockState(grid_t_state=grid_st, reg_t_state=reg_st)
 
     def _mlp_frame_2d(self, x_bt_hw_c: torch.Tensor) -> torch.Tensor:
+        x_in = self.norm_mlp(x_bt_hw_c).contiguous()
         if self.use_swiglu:
-            g, v = self.fc1(self.norm_mlp(x_bt_hw_c)).chunk(2, dim=-1)
+            g, v = self.fc1(x_in).chunk(2, dim=-1)
             h = self.grn(F.silu(g) * v)
             return self.fc2(h)
-        h = self.act(self.fc1(self.norm_mlp(x_bt_hw_c)))
+        h = self.act(self.fc1(x_in))
         h = self.grn(h)  # strictly per-frame [B*T, H, W, 4C] -> 100% causal!
         return self.fc2(h)
 
@@ -1479,7 +1480,7 @@ class CausalSTConvBlock(nn.Module):
 
     def _spatial_mix(self, x_n_hw_c: torch.Tensor) -> torch.Tensor:
         h = self.norm_s(x_n_hw_c)
-        h = self.dwconv(h.permute(0, 3, 1, 2)).permute(0, 2, 3, 1)
+        h = self.dwconv(h.permute(0, 3, 1, 2)).permute(0, 2, 3, 1).contiguous()
         g, v = self.sp_in(h).chunk(2, dim=-1)
         return self.sp_out(F.silu(g) * v)
 
@@ -1562,6 +1563,331 @@ class CausalSTConvBlock(nn.Module):
 
         x = x + self._mlp_frame_2d(x) * self.ls_mlp
         return x, regs_frame, CausalSTConvState(short_buf=next_short_buf.to(dtype=st_dtype))
+
+
+# ---------------------------------------------------------------------------
+# 6b. Strictly Causal Frame-Chunk Gated DeltaNet-2 Video Block (G_st)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CausalGDN2State:
+    """Compact `O(1)`-memory infinite-horizon matrix state for CausalSTGatedDeltaNetBlock."""
+
+    S: torch.Tensor  # [B, H, head_dim, head_dim] in streaming dtype (bf16 / fp32)
+
+
+def _rotate_half_2axis(x: torch.Tensor, d_y: int, d_x: int) -> torch.Tensor:
+    """Orthogonal 2D split-half rotation preserving exact L2 norm `||x||_2`."""
+    xy = x[..., :d_y]
+    xx = x[..., d_y:]
+    hy, hx = d_y // 2, d_x // 2
+    return torch.cat(
+        [-xy[..., hy:], xy[..., :hy], -xx[..., hx:], xx[..., :hx]],
+        dim=-1,
+    )
+
+
+class CausalSTGatedDeltaNetBlock(nn.Module):
+    """Strictly causal Frame-Chunk Gated DeltaNet-2 spatio-temporal mixer block (`G_st`).
+
+    Drop-in peer to `CausalSTHyena2D1DBlock` (`H_st`) and `CausalSTAttentionBlock` (`A_st`) inside
+    `VideoHybridPyramidBackbone` (`H-G-H-A` Tri-Hybrid). Pure PyTorch / `torch.compile`-friendly
+    (0 custom CUDA build blockers on Blackwell sm_120), 0 graph breaks, `<0.1 MB/block` infinite-horizon
+    matrix state `S_t`, and `<1e-5` exact FP32 clip==streaming parity.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        ref_hw: Tuple[int, int] = (24, 40),
+        gate_rank: int = 8,
+        rope_base: float = 10000.0,
+        mlp_ratio: float = 4.0,
+        layer_scale_init: float = 1e-4,
+        drop_path: float = 0.0,
+        use_swiglu: bool = False,
+    ) -> None:
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError(f"dim={dim} must be divisible by num_heads={num_heads}")
+        self.dim = int(dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.dim // self.num_heads
+        if self.head_dim % 4 != 0 or self.head_dim < 8:
+            raise ValueError(f"G_st head_dim must be divisible by 4 >= 8, got {self.head_dim}")
+        self.d_y = (self.head_dim // 2 // 2) * 2
+        self.d_x = self.head_dim - self.d_y
+        self.ref_hw = (int(ref_hw[0]), int(ref_hw[1]))
+        self.gate_rank = max(4, min(int(gate_rank), self.dim))
+        self.rope_base = float(rope_base)
+        self.drop_path_prob = float(drop_path)
+        self.use_swiglu = bool(use_swiglu)
+
+        # Precompute CUDA-graph / torch.compile-safe 2D spatial RoPE tables for ref_hw
+        ref_ang = _get_shared_spatial_rope_angles(
+            h=self.ref_hw[0],
+            w=self.ref_hw[1],
+            d_y=self.d_y,
+            d_x=self.d_x,
+            device=torch.device("cpu"),
+            rope_base=self.rope_base,
+            num_registers=0,
+        )
+        self.register_buffer("_ref_cos", ref_ang.cos(), persistent=False)
+        self.register_buffer("_ref_sin", ref_ang.sin(), persistent=False)
+
+        # 1. Pre-norm + exact 4 x D^2 bias-free Linear projections (100% Muon-eligible)
+        self.norm1 = RMSNorm(dim=self.dim, eps=1e-6, use_quack=False)
+        self.wq = nn.Linear(self.dim, self.dim, bias=False)
+        self.wk = nn.Linear(self.dim, self.dim, bias=False)
+        self.wv = nn.Linear(self.dim, self.dim, bias=False)
+        self.wo = nn.Linear(self.dim, self.dim, bias=False)
+        for lin in (self.wq, self.wk, self.wv, self.wo):
+            nn.init.trunc_normal_(lin.weight, std=0.02)
+
+        # 2. Decoupled retention (a), Householder erase (b), write (w) gates (Aux-AdamW)
+        self.gate_down = nn.Linear(self.dim, self.gate_rank, bias=False)
+        self.gate_up = nn.Linear(self.gate_rank, 3 * self.dim, bias=True)
+        nn.init.normal_(self.gate_down.weight, std=0.02)
+        nn.init.zeros_(self.gate_up.weight)
+        with torch.no_grad():
+            b_view = self.gate_up.bias.view(self.num_heads, 3, self.head_dim)
+            b_view[:, 0, :].fill_(2.2)    # retention a_t ~ 0.90
+            b_view[:, 1, :].fill_(-0.85)  # erase b_t ~ 0.60 in (0, 2)
+            b_view[:, 2, :].fill_(0.0)    # write w_t ~ 0.50 in (0, 1)
+        self.gate_down.weight._no_muon = True  # type: ignore[attr-defined]
+        self.gate_up.weight._no_muon = True  # type: ignore[attr-defined]
+        self.gate_up.bias._no_weight_decay = True  # type: ignore[attr-defined]
+
+        # 3. Tiny-object-aware normalized write salience (tr(G_t) == 1.0 -> strictly contractive)
+        self.salience_proj = nn.Linear(self.dim, self.num_heads, bias=False)
+        nn.init.zeros_(self.salience_proj.weight)
+        self.salience_proj.weight._no_muon = True  # type: ignore[attr-defined]
+
+        # 4. Self-predicted occlusion-freezing frame visibility v_t (strictly per-frame, Aux-AdamW)
+        self.vis_proj = nn.Linear(self.dim, 1, bias=True)
+        nn.init.zeros_(self.vis_proj.weight)
+        nn.init.constant_(self.vis_proj.bias, 2.2)  # v_t ~ 0.90 open at init
+        self.vis_proj.weight._no_muon = True  # type: ignore[attr-defined]
+        self.vis_proj.bias._no_weight_decay = True  # type: ignore[attr-defined]
+
+        # 5. Per-head RMSNorm(use_quack=False) + intra-token value skip + LayerScale
+        self.head_norm = RMSNorm(dim=self.head_dim, eps=1e-6, use_quack=False)
+        self.d_skip = nn.Parameter(torch.full((self.num_heads,), 0.5))
+        self.d_skip._no_weight_decay = True  # type: ignore[attr-defined]
+        self.d_skip._no_muon = True  # type: ignore[attr-defined]
+        self.ls1 = nn.Parameter(torch.full((self.dim,), layer_scale_init))
+
+        # 6. Per-frame MLP + GRN (GELU or fused SwiGLU)
+        self.norm2 = RMSNorm(dim=self.dim, eps=1e-6, use_quack=False)
+        hidden = int(round(self.dim * mlp_ratio))
+        if self.use_swiglu:
+            self.fc1 = nn.Linear(self.dim, 2 * hidden, bias=False)
+            self.act: nn.Module = nn.Identity()
+        else:
+            self.fc1 = nn.Linear(self.dim, hidden, bias=False)
+            self.act = nn.GELU()
+        self.grn = GlobalResponseNorm(dim=hidden)
+        self.fc2 = nn.Linear(hidden, self.dim, bias=False)
+        self.ls2 = nn.Parameter(torch.full((self.dim,), layer_scale_init))
+        nn.init.trunc_normal_(self.fc1.weight, std=0.02)
+        nn.init.trunc_normal_(self.fc2.weight, std=0.02)
+
+    def _drop_path(self, x: torch.Tensor) -> torch.Tensor:
+        if self.drop_path_prob == 0.0 or not self.training:
+            return x
+        keep = 1.0 - self.drop_path_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        mask = x.new_empty(shape).bernoulli_(keep)
+        return x * (mask / keep)
+
+    def _apply_2d_rope(self, x: torch.Tensor, h: int, w: int) -> torch.Tensor:
+        """Apply orthogonal 2D split-half spatial RoPE to `x: [..., N, H, head_dim]`."""
+        if (h, w) == self.ref_hw:
+            cos_2d = self._ref_cos.to(dtype=x.dtype)
+            sin_2d = self._ref_sin.to(dtype=x.dtype)
+        else:
+            ang_yx = _get_shared_spatial_rope_angles(
+                h=h,
+                w=w,
+                d_y=self.d_y,
+                d_x=self.d_x,
+                device=x.device,
+                rope_base=self.rope_base,
+                num_registers=0,
+            )  # [N, head_dim] FP32
+            cos_2d = ang_yx.cos().to(dtype=x.dtype)
+            sin_2d = ang_yx.sin().to(dtype=x.dtype)
+        cos = cos_2d.view(1, h * w, 1, self.head_dim)
+        sin = sin_2d.view(1, h * w, 1, self.head_dim)
+        if x.ndim == 5:  # [B, T, N, H, D]
+            cos = cos.unsqueeze(1)
+            sin = sin.unsqueeze(1)
+        return x * cos + _rotate_half_2axis(x, self.d_y, self.d_x) * sin
+
+    def _mlp_per_frame(self, x_n_hw_c: torch.Tensor) -> torch.Tensor:
+        x_in = self.norm2(x_n_hw_c).contiguous()
+        if self.use_swiglu:
+            g, v = self.fc1(x_in).chunk(2, dim=-1)
+            h = self.grn(F.silu(g) * v)
+            return self.fc2(h)
+        h = self.act(self.fc1(x_in))
+        h = self.grn(h)
+        return self.fc2(h)
+
+    def init_state(
+        self,
+        batch_size: int,
+        h: int,
+        w: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> CausalGDN2State:
+        del h, w  # O(1) state independent of spatial resolution
+        return CausalGDN2State(
+            S=torch.zeros(
+                (batch_size, self.num_heads, self.head_dim, self.head_dim),
+                device=device,
+                dtype=dtype,
+            )
+        )
+
+    def forward_clip(
+        self,
+        x: torch.Tensor,
+        regs: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Strictly causal video clip forward `x: [B, T, H, W, C]` -> `(out_x, regs)`."""
+        b, t, h, w, c = x.shape
+        n = h * w
+        nh, hd = self.num_heads, self.head_dim
+        orig_dtype = x.dtype
+
+        x_norm = self.norm1(x).reshape(b, t, n, c)  # [B, T, N, C]
+        q_raw = self.wq(x_norm).reshape(b, t, n, nh, hd)
+        k_raw = self.wk(x_norm).reshape(b, t, n, nh, hd)
+        v_raw = self.wv(x_norm).reshape(b, t, n, nh, hd)
+
+        # Frame-level decoupled gates + occlusion-freezing visibility (strictly per-frame)
+        x_pool = x_norm.float().mean(dim=2).to(dtype=x_norm.dtype)  # [B, T, C]
+        raw_g = self.gate_up(F.silu(self.gate_down(x_pool))).reshape(b, t, nh, 3, hd).float()
+        a_t = torch.sigmoid(raw_g[:, :, :, 0, :])
+        sb_base = torch.sqrt(2.0 * torch.sigmoid(raw_g[:, :, :, 1, :]))
+        w_base = torch.sigmoid(raw_g[:, :, :, 2, :])
+        vis = torch.sigmoid(self.vis_proj(x_pool).float()).reshape(b, t, 1, 1)
+        sb_t = vis * sb_base
+        w_t = vis * w_base
+
+        # Normalized token write salience (tr(G_t) == 1.0 -> strictly contractive)
+        sal_logits = self.salience_proj(x_norm).float()  # [B, T, N, H]
+        sqrt_pi = torch.sqrt(torch.softmax(sal_logits, dim=2).clamp_min(1e-12))
+
+        # Unit-L2 Q/K + orthogonal 2D spatial RoPE (explicit .contiguous() prevents Blackwell cuBLAS strided-BMM faults)
+        q = F.normalize(F.silu(q_raw.float()), p=2.0, dim=-1, eps=1e-6).to(dtype=v_raw.dtype)
+        k = F.normalize(F.silu(k_raw.float()), p=2.0, dim=-1, eps=1e-6).to(dtype=v_raw.dtype)
+        q = self._apply_2d_rope(q, h, w).permute(0, 1, 3, 2, 4).contiguous()  # [B, T, H, N, D]
+        k = self._apply_2d_rope(k, h, w).permute(0, 1, 3, 2, 4).contiguous()  # [B, T, H, N, D]
+        v = v_raw.permute(0, 1, 3, 2, 4).contiguous()                         # [B, T, H, N, D]
+
+        spi = sqrt_pi.permute(0, 1, 3, 2).unsqueeze(-1).to(dtype=k.dtype).contiguous()
+        k_w = (k * spi).contiguous()
+        v_w = (v * spi).contiguous()
+
+        # Batched frame summaries G_t = K_w^T K_w, U_t = K_w^T V_w
+        k_w_t = k_w.transpose(-1, -2).contiguous()  # [B, T, H, D, N]
+        G = torch.matmul(k_w_t, k_w).float()        # [B, T, H, D, D]
+        U = torch.matmul(k_w_t, v_w).float()        # [B, T, H, D, D]
+
+        # Strictly causal FP32 WY matrix recurrence (pure PyTorch, torch.compile-friendly)
+        S = torch.zeros((b, nh, hd, hd), device=x.device, dtype=torch.float32)
+        states = []
+        for ti in range(t):
+            S_dec = a_t[:, ti, :, :, None] * S
+            sb_col = sb_t[:, ti, :, :, None]
+            X = (sb_col * S_dec).contiguous()
+            G_ti = G[:, ti].contiguous()
+            S = S_dec - sb_col * torch.matmul(G_ti, X) + U[:, ti] * w_t[:, ti, :, None, :]
+            states.append(S.to(dtype=v.dtype))
+        S_all = torch.stack(states, dim=1).contiguous()  # [B, T, H, D, D]
+
+        # Readout + intra-token skip + per-head RMSNorm(use_quack=False) + output proj
+        o_mem = torch.matmul(q, S_all)  # [B, T, H, N, D]
+        skip_s = self.d_skip.to(dtype=o_mem.dtype).view(1, 1, nh, 1, 1)
+        o_sp = self.head_norm(o_mem + skip_s * v)
+        o_flat = o_sp.permute(0, 1, 3, 2, 4).reshape(b, t, h, w, c).contiguous()
+        g_out = self.wo(o_flat).to(dtype=orig_dtype)
+        x = x + self._drop_path(g_out * self.ls1)
+
+        m_out = self._mlp_per_frame(x.reshape(b * t, h, w, c)).reshape(b, t, h, w, c)
+        x = x + self._drop_path(m_out * self.ls2)
+        return x, regs
+
+    def forward_step(
+        self,
+        x_frame: torch.Tensor,
+        state: CausalGDN2State,
+        regs_frame: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], CausalGDN2State]:
+        """Causal single-frame step `[B, H, W, C]` with `O(1)` matrix state `S`."""
+        b, h, w, c = x_frame.shape
+        n = h * w
+        nh, hd = self.num_heads, self.head_dim
+        orig_dtype = x_frame.dtype
+        st_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (x_frame.is_cuda and torch.is_autocast_enabled("cuda"))
+            else x_frame.dtype
+        )
+
+        x_norm = self.norm1(x_frame).reshape(b, n, c)
+        q_raw = self.wq(x_norm).reshape(b, n, nh, hd)
+        k_raw = self.wk(x_norm).reshape(b, n, nh, hd)
+        v_raw = self.wv(x_norm).reshape(b, n, nh, hd)
+
+        x_pool = x_norm.float().mean(dim=1).to(dtype=x_norm.dtype)  # [B, C]
+        raw_g = self.gate_up(F.silu(self.gate_down(x_pool))).reshape(b, nh, 3, hd).float()
+        a_t = torch.sigmoid(raw_g[:, :, 0, :])
+        sb_base = torch.sqrt(2.0 * torch.sigmoid(raw_g[:, :, 1, :]))
+        w_base = torch.sigmoid(raw_g[:, :, 2, :])
+        vis = torch.sigmoid(self.vis_proj(x_pool).float()).reshape(b, 1, 1)
+        sb_t = vis * sb_base
+        w_t = vis * w_base
+
+        sal_logits = self.salience_proj(x_norm).float()  # [B, N, H]
+        sqrt_pi = torch.sqrt(torch.softmax(sal_logits, dim=1).clamp_min(1e-12))
+
+        q = F.normalize(F.silu(q_raw.float()), p=2.0, dim=-1, eps=1e-6).to(dtype=st_dtype)
+        k = F.normalize(F.silu(k_raw.float()), p=2.0, dim=-1, eps=1e-6).to(dtype=st_dtype)
+        v = v_raw.to(dtype=st_dtype)
+        q = self._apply_2d_rope(q, h, w).permute(0, 2, 1, 3).contiguous()  # [B, H, N, D]
+        k = self._apply_2d_rope(k, h, w).permute(0, 2, 1, 3).contiguous()  # [B, H, N, D]
+        v = v.permute(0, 2, 1, 3).contiguous()                              # [B, H, N, D]
+
+        spi = sqrt_pi.permute(0, 2, 1).unsqueeze(-1).to(dtype=st_dtype).contiguous()
+        k_w = (k * spi).contiguous()
+        v_w = (v * spi).contiguous()
+
+        k_w_t = k_w.transpose(-1, -2).contiguous()          # [B, H, D, N]
+        G_t = torch.matmul(k_w_t, k_w).float().contiguous() # [B, H, D, D]
+        U_t = torch.matmul(k_w_t, v_w).float()              # [B, H, D, D]
+
+        S_prev = state.S.float()
+        S_dec = a_t[:, :, :, None] * S_prev
+        sb_col = sb_t[:, :, :, None]
+        X = (sb_col * S_dec).contiguous()
+        S_cur = S_dec - sb_col * torch.matmul(G_t, X) + U_t * w_t[:, :, None, :]
+        S_st = S_cur.to(dtype=st_dtype).contiguous()
+
+        o_mem = torch.matmul(q, S_st)
+        skip_s = self.d_skip.to(dtype=st_dtype).view(1, nh, 1, 1)
+        o_sp = self.head_norm(o_mem + skip_s * v)
+        o_flat = o_sp.permute(0, 2, 1, 3).reshape(b, h, w, c).contiguous()
+        x = x_frame + self.wo(o_flat).to(dtype=orig_dtype) * self.ls1
+        x = x + self._mlp_per_frame(x).to(dtype=orig_dtype) * self.ls2
+
+        return x, regs_frame, CausalGDN2State(S=S_st)
 
 
 # ---------------------------------------------------------------------------

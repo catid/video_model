@@ -36,6 +36,77 @@ _NS_A = 3.4445
 _NS_B = -4.7750
 _NS_C = 2.0315
 
+_NS_PRECOND_ALIASES: Dict[str, str] = {
+    "none": "none",
+    "off": "none",
+    "": "none",
+    "specnorm": "specnorm",
+    "spec_norm": "specnorm",
+    "spectral": "specnorm",
+    "aol": "aol",
+    "turbo": "aol",
+    "turbo_aol": "aol",
+}
+
+
+def normalize_ns_precond(ns_precond: Optional[str] = "none") -> str:
+    """Normalize Step-0 Newton-Schulz preconditioner mode to `'none'`, `'aol'`, or `'specnorm'`."""
+    key = "none" if ns_precond is None else str(ns_precond).strip().lower()
+    if key not in _NS_PRECOND_ALIASES:
+        raise ValueError(
+            f"Unsupported muon_precond={ns_precond!r}; expected 'none', 'aol' (Turbo-AOL), or 'specnorm'"
+        )
+    return _NS_PRECOND_ALIASES[key]
+
+
+def _apply_step0_ns_precond_(
+    X: torch.Tensor,
+    A: torch.Tensor,
+    *,
+    ns_precond: str,
+    safety_factor: float = 1.01,
+    eps: float = 1e-7,
+) -> None:
+    """Apply zero-extra-GEMM Step-0 Gram-reuse preconditioning in-place on `(X, A)`.
+
+    All norms/row-sums accumulate in FP32 so BF16 squaring never overflows, zero matrices
+    and zero rows remain strictly 0.0 (zero NaNs/Infs), and 2D/3D shapes behave identically.
+    """
+    if ns_precond == "none":
+        return
+    sf = float(safety_factor)
+    if not math.isfinite(sf) or sf <= 0.0:
+        raise ValueError(f"safety_factor must be finite and > 0, got {safety_factor}")
+
+    if ns_precond == "aol":
+        # Turbo-Muon AOL (Boissin et al., arXiv:2512.04632): D_ii = (sum_j |A_ij|)^{-1/2} / sf.
+        # Reuses Step-0 Gram matrix A = X @ X^T (0 extra GEMMs). By Schur's test on symmetric PSD A,
+        # ||(D / sf) A (D / sf)||_2 <= 1 / sf^2 < 1 even under BF16 rounding.
+        row_sum = A.float().abs().sum(dim=-1)
+        d_f = torch.where(
+            row_sum > 0.0,
+            row_sum.clamp_min(eps).rsqrt().mul_(1.0 / sf),
+            torch.zeros_like(row_sum),
+        )
+        d = d_f.to(dtype=X.dtype)
+        X.mul_(d.unsqueeze(-1))
+        A.mul_(d.unsqueeze(-1)).mul_(d.unsqueeze(-2))
+        return
+
+    if ns_precond == "specnorm":
+        # Isotropic spectral upper bound: ||X||_2 = ||A||_2^{1/2} <= ||A||_F^{1/2}.
+        a_norm = A.float().square().sum(dim=(-2, -1), keepdim=True).sqrt()
+        inv_s = torch.where(
+            a_norm > 0.0,
+            (a_norm.sqrt() * sf + eps).reciprocal(),
+            torch.zeros_like(a_norm),
+        )
+        X.mul_(inv_s.to(dtype=X.dtype))
+        A.mul_((inv_s * inv_s).to(dtype=A.dtype))
+        return
+
+    raise ValueError(f"Unsupported ns_precond={ns_precond!r}")
+
 # Default name tokens that should stay on AdamW (non-hidden-linear params)
 _DEFAULT_MUON_EXCLUDE_TOKENS: Tuple[str, ...] = (
     "bias",
@@ -87,17 +158,24 @@ def zeropower_via_newtonschulz5(
     G: torch.Tensor,
     steps: int = 5,
     eps: float = 1e-7,
+    ns_precond: str = "none",
+    safety_factor: float = 1.01,
 ) -> torch.Tensor:
     """Compute approximate orthogonal polar factor `U V^T` of 2D `[M, N]` or 3D `[B, M, N]` matrix.
 
     Runs Frobenius normalization in FP32 (preventing bf16 underflow/overflow and
     guaranteeing exact 0.0 on zero gradients), followed by `steps` quintic Newton-Schulz
     iterations in `bfloat16` along the smaller matrix dimension.
+
+    Optional zero-extra-GEMM Step-0 preconditioning (`ns_precond='aol'` for Turbo-AOL or
+    `'specnorm'`) reuses the Step-0 Gram matrix `A = X @ X^T` to accelerate rectangular
+    orthogonalization convergence; `ns_precond='none'` is bit-for-bit legacy Muon.
     """
     if G.ndim not in (2, 3):
         raise ValueError(f"zeropower_via_newtonschulz5 expects 2D or 3D tensor, got shape {tuple(G.shape)}")
     if steps < 1:
         raise ValueError(f"ns_steps must be >= 1, got {steps}")
+    precond = normalize_ns_precond(ns_precond)
 
     # Normalize in FP32 first so huge/tiny/zero grads never produce NaN/Inf in bf16
     g_fp32 = G.float()
@@ -108,8 +186,16 @@ def zeropower_via_newtonschulz5(
     if transposed:
         X = X.mT.contiguous()
 
-    for _ in range(int(steps)):
+    for step_idx in range(int(steps)):
         A = X @ X.mT
+        if step_idx == 0 and precond != "none":
+            _apply_step0_ns_precond_(
+                X,
+                A,
+                ns_precond=precond,
+                safety_factor=safety_factor,
+                eps=eps,
+            )
         B = _NS_B * A + _NS_C * (A @ A)
         X = _NS_A * X + B @ X
 
@@ -179,7 +265,9 @@ def build_muon_param_groups(
     include_siren_kernels: bool = False,
     muon_momentum: float = 0.95,
     muon_nesterov: bool = True,
+    muon_nesterov_alpha: float = 1.0,
     muon_ns_steps: int = 5,
+    muon_precond: str = "none",
     muon_rms_scale: float = 0.2,
     adamw_betas: Tuple[float, float] = (0.9, 0.999),
     adamw_eps: float = 1e-8,
@@ -191,6 +279,12 @@ def build_muon_param_groups(
     """
     if not (0.0 <= float(muon_momentum) < 1.0):
         raise ValueError(f"muon_momentum must be in [0, 1), got {muon_momentum}")
+    eff_nesterov_alpha = float(muon_nesterov_alpha)
+    if not math.isfinite(eff_nesterov_alpha) or eff_nesterov_alpha < 0.0:
+        raise ValueError(
+            f"muon_nesterov_alpha must be finite and >= 0.0, got {muon_nesterov_alpha}"
+        )
+    eff_precond = normalize_ns_precond(muon_precond)
     eff_muon_lr = float(lr) if muon_lr is None else float(muon_lr)
     eff_muon_wd = float(weight_decay) if muon_weight_decay is None else float(muon_weight_decay)
 
@@ -243,7 +337,9 @@ def build_muon_param_groups(
                 "is_projector": False,
                 "momentum": float(muon_momentum),
                 "nesterov": bool(muon_nesterov),
+                "nesterov_alpha": eff_nesterov_alpha,
                 "ns_steps": int(muon_ns_steps),
+                "ns_precond": eff_precond,
                 "rms_scale": float(muon_rms_scale),
                 "eps": 1e-7,
             }
@@ -283,12 +379,20 @@ class MuonWithAuxAdamW(Optimizer):
         weight_decay: float = 0.05,
         momentum: float = 0.95,
         nesterov: bool = True,
+        nesterov_alpha: float = 1.0,
         ns_steps: int = 5,
+        ns_precond: str = "none",
         rms_scale: float = 0.2,
         betas: Tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
         fused_adamw: bool = True,
     ) -> None:
+        eff_nesterov_alpha = float(nesterov_alpha)
+        if not math.isfinite(eff_nesterov_alpha) or eff_nesterov_alpha < 0.0:
+            raise ValueError(
+                f"nesterov_alpha must be finite and >= 0.0, got {nesterov_alpha}"
+            )
+        eff_precond = normalize_ns_precond(ns_precond)
         defaults: Dict[str, Any] = dict(
             lr=float(lr),
             base_lr=float(lr),
@@ -297,12 +401,21 @@ class MuonWithAuxAdamW(Optimizer):
             is_projector=False,
             momentum=float(momentum),
             nesterov=bool(nesterov),
+            nesterov_alpha=eff_nesterov_alpha,
             ns_steps=int(ns_steps),
+            ns_precond=eff_precond,
             rms_scale=float(rms_scale),
             betas=(float(betas[0]), float(betas[1])),
             eps=float(eps),
         )
         super().__init__(params, defaults)
+        for group in self.param_groups:
+            if group.get("use_muon", False):
+                ga = float(group.get("nesterov_alpha", 1.0))
+                if not math.isfinite(ga) or ga < 0.0:
+                    raise ValueError(f"nesterov_alpha must be finite and >= 0.0, got {ga}")
+                group["nesterov_alpha"] = ga
+                group["ns_precond"] = normalize_ns_precond(group.get("ns_precond", "none"))
         self.fused_adamw = bool(fused_adamw)
 
     def param_count_summary(self) -> Dict[str, int]:
@@ -332,7 +445,9 @@ class MuonWithAuxAdamW(Optimizer):
         wd = float(group["weight_decay"])
         momentum = float(group.get("momentum", 0.95))
         nesterov = bool(group.get("nesterov", True))
+        nesterov_alpha = float(group.get("nesterov_alpha", 1.0))
         ns_steps = int(group.get("ns_steps", 5))
+        ns_precond = normalize_ns_precond(group.get("ns_precond", "none"))
         rms_scale = float(group.get("rms_scale", 0.2))
         eps = float(group.get("eps", 1e-7))
 
@@ -363,9 +478,19 @@ class MuonWithAuxAdamW(Optimizer):
             g_all = [e[1] for e in entries]
             b_all = [e[2] for e in entries]
 
-            # Fused multi-tensor momentum update (1-2 kernel launches instead of 3*N!)
+            # Fused multi-tensor momentum update (1-2 kernel launches instead of 3*N!):
+            # b_new = beta * b_old + (1 - beta) * g = (1 - beta) * m_unnorm.
+            # Zero-buffer MARS-alpha lookahead:
+            #   u = alpha * (1 - beta) * g + beta * b_new = (1 - beta) * (alpha * g + beta * m_unnorm)
+            # Scale-invariant under Newton-Schulz; alpha=1.0 hits the bit-exact legacy lerp path.
             torch._foreach_lerp_(b_all, g_all, 1.0 - momentum)
-            u_all = torch._foreach_lerp(g_all, b_all, momentum) if nesterov else b_all
+            if (not nesterov) or nesterov_alpha == 0.0:
+                u_all = b_all
+            elif nesterov_alpha == 1.0:
+                u_all = torch._foreach_lerp(g_all, b_all, momentum)
+            else:
+                u_all = torch._foreach_mul(g_all, nesterov_alpha * (1.0 - momentum))
+                torch._foreach_add_(u_all, b_all, alpha=momentum)
 
             # Apply decoupled weight decay in one fused pass per uniform dtype
             if wd != 0.0 and lr != 0.0:
@@ -391,10 +516,20 @@ class MuonWithAuxAdamW(Optimizer):
         for (_dev, out_dim, in_dim), items in buckets.items():
             p_list = [p for p, _ in items]
             if len(items) == 1:
-                orth_stack = zeropower_via_newtonschulz5(items[0][1], steps=ns_steps, eps=eps).unsqueeze(0)
+                orth_stack = zeropower_via_newtonschulz5(
+                    items[0][1],
+                    steps=ns_steps,
+                    eps=eps,
+                    ns_precond=ns_precond,
+                ).unsqueeze(0)
             else:
                 stacked = torch.stack([u for _, u in items], dim=0)
-                orth_stack = zeropower_via_newtonschulz5(stacked, steps=ns_steps, eps=eps)
+                orth_stack = zeropower_via_newtonschulz5(
+                    stacked,
+                    steps=ns_steps,
+                    eps=eps,
+                    ns_precond=ns_precond,
+                )
 
             eff_scale = rms_scale * math.sqrt(float(max(out_dim, in_dim)))
             step_alpha = -lr * eff_scale
@@ -508,7 +643,9 @@ def build_muon_optimizer(
     include_siren_kernels: bool = False,
     muon_momentum: float = 0.95,
     muon_nesterov: bool = True,
+    muon_nesterov_alpha: float = 1.0,
     muon_ns_steps: int = 5,
+    muon_precond: str = "none",
     muon_rms_scale: float = 0.2,
     fused_adamw: bool = True,
 ) -> MuonWithAuxAdamW:
@@ -529,7 +666,9 @@ def build_muon_optimizer(
         include_siren_kernels=include_siren_kernels,
         muon_momentum=muon_momentum,
         muon_nesterov=muon_nesterov,
+        muon_nesterov_alpha=muon_nesterov_alpha,
         muon_ns_steps=muon_ns_steps,
+        muon_precond=muon_precond,
         muon_rms_scale=muon_rms_scale,
     )
     return MuonWithAuxAdamW(
@@ -538,7 +677,9 @@ def build_muon_optimizer(
         weight_decay=weight_decay,
         momentum=muon_momentum,
         nesterov=muon_nesterov,
+        nesterov_alpha=muon_nesterov_alpha,
         ns_steps=muon_ns_steps,
+        ns_precond=muon_precond,
         rms_scale=muon_rms_scale,
         fused_adamw=fused_adamw,
     )

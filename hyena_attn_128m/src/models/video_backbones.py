@@ -32,6 +32,7 @@ from .components import LayerNorm2d
 from .st_blocks import (
     CausalSTAttentionBlock,
     CausalSTConvBlock,
+    CausalSTGatedDeltaNetBlock,
     CausalSTHyena2D1DBlock,
     SpatialPatchMerging3D,
     build_joint_3d_hyena_block,
@@ -155,6 +156,18 @@ class VideoHybridPyramidBackbone(nn.Module):
                             use_swiglu=use_swiglu,
                         )
                     )
+                elif tok == "G_st":
+                    blocks.append(
+                        CausalSTGatedDeltaNetBlock(
+                            dim=dim,
+                            num_heads=nh,
+                            ref_hw=(sh, sw),
+                            gate_rank=8,
+                            mlp_ratio=mlp_ratio,
+                            drop_path=dp,
+                            use_swiglu=use_swiglu,
+                        )
+                    )
                 elif tok == "A_st":
                     blocks.append(
                         CausalSTAttentionBlock(
@@ -188,7 +201,7 @@ class VideoHybridPyramidBackbone(nn.Module):
                 self.downsamples.append(SpatialPatchMerging3D(dim, self.dims[s_idx + 1]))
 
     def _run_block_clip(self, blk: nn.Module, x: torch.Tensor) -> torch.Tensor:
-        if isinstance(blk, (CausalSTHyena2D1DBlock, CausalSTAttentionBlock)):
+        if isinstance(blk, (CausalSTHyena2D1DBlock, CausalSTAttentionBlock, CausalSTGatedDeltaNetBlock)):
             out, _ = blk.forward_clip(x, regs=None)
             return out
         return blk(x)
@@ -197,7 +210,7 @@ class VideoHybridPyramidBackbone(nn.Module):
         """Encode `[B, T, 3, H, W]` -> `[f4, f8, f16, f32]` each `[B, T, C_s, H_s, W_s]`."""
         b, t, c, h, w = frames.shape
         x_bt = _pad_to_multiple(frames.reshape(b * t, c, h, w), 4)
-        x_bt = self.stem_conv(x_bt).permute(0, 2, 3, 1)  # [BT, H4, W4, C0]
+        x_bt = self.stem_conv(x_bt).permute(0, 2, 3, 1).contiguous()  # [BT, H4, W4, C0]
         x_bt = self.stem_norm(x_bt)
         x = x_bt.reshape(b, t, x_bt.shape[1], x_bt.shape[2], x_bt.shape[3])
 
@@ -231,7 +244,7 @@ class VideoHybridPyramidBackbone(nn.Module):
             for blk in blocks:
                 if isinstance(blk, CausalSTHyena2D1DBlock):
                     s_list.append(blk.init_state(batch_size, sh, sw, device, dtype, num_registers=0))
-                elif isinstance(blk, CausalSTAttentionBlock):
+                elif isinstance(blk, (CausalSTAttentionBlock, CausalSTGatedDeltaNetBlock)):
                     s_list.append(blk.init_state(batch_size, sh, sw, device, dtype))
                 else:
                     raise RuntimeError(f"Unexpected block type in causal backbone: {type(blk)}")
@@ -245,7 +258,7 @@ class VideoHybridPyramidBackbone(nn.Module):
     ) -> Tuple[List[torch.Tensor], PyramidBackboneState]:
         """Causal single-frame step `[B, 3, H, W]` -> (`[f4, f8, f16, f32]` each `[B, Cs, Hs, Ws]`, next_state)."""
         x = _pad_to_multiple(frame, 4)
-        x = self.stem_norm(self.stem_conv(x).permute(0, 2, 3, 1))  # [B, H4, W4, C0]
+        x = self.stem_norm(self.stem_conv(x).permute(0, 2, 3, 1).contiguous())  # [B, H4, W4, C0]
 
         outs: List[torch.Tensor] = []
         next_stage_states: List[List[Any]] = []
@@ -391,7 +404,7 @@ class VideoViT5IsotropicBackbone(nn.Module):
         """Encode `[B, T, 3, H, W]` -> `[B, T, D, H16, W16]` (or list of multi-tap tensors if `tap_indices` is set)."""
         b, t, c, h, w = frames.shape
         x_bt = _pad_to_multiple(frames.reshape(b * t, c, h, w), 16)
-        x_bt = self.stem_norm(self.stem_conv(x_bt).permute(0, 2, 3, 1))  # [BT, H16, W16, D]
+        x_bt = self.stem_norm(self.stem_conv(x_bt).permute(0, 2, 3, 1).contiguous())  # [BT, H16, W16, D]
         x = x_bt.reshape(b, t, x_bt.shape[1], x_bt.shape[2], self.dim)
         regs = self.reg_tokens.to(dtype=x.dtype).expand(b, t, -1, -1).contiguous()
 
@@ -445,7 +458,7 @@ class VideoViT5IsotropicBackbone(nn.Module):
         """Causal single-frame step `[B, 3, H, W]` -> (`[B, D, H16, W16]` or list of taps, next_state)."""
         b = frame.shape[0]
         x = _pad_to_multiple(frame, 16)
-        x = self.stem_norm(self.stem_conv(x).permute(0, 2, 3, 1))  # [B, H16, W16, D]
+        x = self.stem_norm(self.stem_conv(x).permute(0, 2, 3, 1).contiguous())  # [B, H16, W16, D]
         regs = self.reg_tokens[0].to(dtype=x.dtype).expand(b, -1, -1).contiguous()  # [B, R, D]
 
         taps: Optional[List[torch.Tensor]] = [] if self.tap_indices is not None else None
@@ -713,7 +726,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
         """Encode `[B, T, 3, H, W]` -> `[f4, f8, f16_iso]` each `[B, T, C_s, H_s, W_s]`."""
         b, t, c, h, w = frames.shape
         x_bt = _pad_to_multiple(frames.reshape(b * t, c, h, w), 4)
-        x_bt = self.stem_norm(self.stem_conv(x_bt).permute(0, 2, 3, 1))  # [BT, H4, W4, C4]
+        x_bt = self.stem_norm(self.stem_conv(x_bt).permute(0, 2, 3, 1).contiguous())  # [BT, H4, W4, C4]
         x = x_bt.reshape(b, t, x_bt.shape[1], x_bt.shape[2], self.stem_dims[0])
 
         outs: List[torch.Tensor] = []
@@ -794,7 +807,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
         """Causal single-frame step `[B, 3, H, W]` -> (`[f4, f8, f16_iso]`, next_state)."""
         b = frame.shape[0]
         x = _pad_to_multiple(frame, 4)
-        x = self.stem_norm(self.stem_conv(x).permute(0, 2, 3, 1))  # [B, H4, W4, C4]
+        x = self.stem_norm(self.stem_conv(x).permute(0, 2, 3, 1).contiguous())  # [B, H4, W4, C4]
 
         outs: List[torch.Tensor] = []
         next_stage_states: List[List[Any]] = []
