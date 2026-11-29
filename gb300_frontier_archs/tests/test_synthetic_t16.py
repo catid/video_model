@@ -546,6 +546,29 @@ def test_fwd_interleave50_curriculum_cadence_and_calibrator() -> None:
     b_force, m_force = adapter.next_stage_batch(st3, return_metadata=True, force_synth=True)
     assert b_force.frames.shape[1] == 16 and m_force is not None
 
+    # SPRINT 20% dense cooldown exact interval-overlap calibration (40% 512_sp + 5% 512_dn + 15% 50/50 dn)
+    n_sp, b_sp = compute_calibrated_steps_multistage(
+        180.0,
+        {
+            (256, 8): 66.0,
+            (384, 8): 98.0,
+            (512, 8): 144.0,
+            (512, 8, "dense"): 162.0,
+            (512, 16, "dense"): 340.0,
+        },
+        cur,
+        sprint_dense_cooldown_frac=0.20,
+    )
+    expected_sp = (
+        0.15 * 66.0
+        + 0.25 * 98.0
+        + 0.40 * 144.0
+        + 0.05 * 162.0
+        + 0.15 * (0.5 * 340.0 + 0.5 * 162.0)
+    )
+    assert abs(b_sp - expected_sp) < 1e-2
+    assert n_sp == int(180000.0 // expected_sp)
+
 
 # =============================================================================
 # 4. Long-Horizon T=16 `reappear_J` Evaluator & Anchor-Pinned Sliding Window

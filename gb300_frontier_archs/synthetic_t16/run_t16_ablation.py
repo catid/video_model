@@ -30,6 +30,7 @@ import argparse
 import gc
 import inspect
 import json
+import math
 import statistics
 import time
 from pathlib import Path
@@ -82,7 +83,8 @@ def _build_model_by_name(
     *,
     device: torch.device,
 ) -> tuple[nn.Module, Any, Any | None]:
-    """Instantiate `corrgdn2_v2_2048_l8`, `corrgdn2_2h4g2a_2048_l8`, or `corryaad_ettt_2048_l8`.
+    """Instantiate `corrgdn2_v2_2048_l8`, `corrgdn2_sprint_2h2g4a_2048_l8`, `corrgdn2_sprint_2h4g2a_2048_l8`,
+    `corrgdn2_2h4g2a_2048_l8`, or `corryaad_ettt_2048_l8`.
 
     Returns `(raw_model, fp8_converter_fn, yaad_mod_or_none)` BEFORE FP8 conversion so
     `apply_stage("pre_fp8", ctx)` always executes prior to FP8 wrapping!
@@ -99,6 +101,29 @@ def _build_model_by_name(
         fp8_conv = getattr(yaad_mod, "convert_corryaad_trunk_to_fp8", convert_vos_trunk_to_fp8)
         return raw_model, fp8_conv, yaad_mod
 
+    if model_name in ("corrgdn2_sprint_2h2g4a_2048_l8", "corrgdn2_sprint_2h4g2a_2048_l8"):
+        from gb300_speedup_lab.compile_stem.sprint_vos import (
+            build_corrgdn2_sprint_2048_l8,
+            build_corrgdn2_sprint_2h4g2a_2048_l8,
+        )
+
+        builder = (
+            build_corrgdn2_sprint_2048_l8
+            if model_name == "corrgdn2_sprint_2h2g4a_2048_l8"
+            else build_corrgdn2_sprint_2h4g2a_2048_l8
+        )
+        raw_model = builder(
+            t_len=8,
+            img_size=512,
+            keep_ratio=0.50,
+            salient_frac=0.875,
+            apply_sprint=True,
+            hyena_backend="triton",
+            grad_checkpoint=False,
+            fov_norm_rope=True,
+        ).to(device)
+        return raw_model, convert_vos_trunk_to_fp8, None
+
     if model_name == "corrgdn2_2h4g2a_2048_l8":
         from gb300_speedup_lab.compile_stem.arch_speedups import register_arch_speedup_presets
 
@@ -114,6 +139,18 @@ def _build_model_by_name(
     return raw_model, convert_vos_trunk_to_fp8, None
 
 
+def _clear_t16_cudagraphs(raw_model: nn.Module, criterion: Any | None = None) -> None:
+    """Release any TrunkCUDAGraph & Wave-3 VOSLoss CUDA graphs cleanly before eval or teardown."""
+    try:
+        from gb300_speedup_lab.compile_stem.trunk_cudagraph import clear_trunk_graphs
+
+        clear_trunk_graphs(raw_model)
+    except Exception:
+        pass
+    if criterion is not None and hasattr(criterion, "clear_graphs") and callable(criterion.clear_graphs):
+        criterion.clear_graphs()
+
+
 def _build_t16_stack(
     model_name: str,
     curriculum: HorizonCurriculum,
@@ -124,6 +161,10 @@ def _build_t16_stack(
     device: torch.device,
     seed: int = 42,
     use_s7_lossless: bool = True,
+    use_s8: bool = False,
+    use_fused_gn_gelu: bool = False,
+    trunk_cg_max_stages: int = 2,
+    loss_cg_max_entries: int = 4,
     fp8_enabled: bool = True,
 ) -> dict[str, Any]:
     from second_opt.distributed import build_sharding_plan
@@ -141,8 +182,12 @@ def _build_t16_stack(
         torch.cuda.manual_seed_all(int(seed))
 
     raw_model, fp8_conv, yaad_mod = _build_model_by_name(model_name, device=device)
-    # Apply S7 Pure Lossless (skip GDN2/CorrHyena4DV2-only patches on CorrYaadETTT!)
+    # Apply S7 Pure Lossless (+ optional S8 Wave-3 Hyena/Loss/TrunkCG + optional P1-K6 fused_gn_gelu!)
     features = list(S7_LOSSLESS_CORE_NO_EMA) if use_s7_lossless else []
+    if use_fused_gn_gelu and "fused_gn_gelu" not in features:
+        features.append("fused_gn_gelu")
+    if use_s8 and "hyena_wave3" not in features:
+        features.append("hyena_wave3")
     if yaad_mod is not None:
         features = [f for f in features if f not in ("gdn2_fast", "gaa_flat_concat")]
 
@@ -237,6 +282,28 @@ def _build_t16_stack(
         swa_dtype=torch.bfloat16,
     )
     apply_stage("compile", ctx)
+    if use_s8 and device.type == "cuda":
+        from gb300_speedup_lab.compile_stem.trunk_cudagraph import patch_trunk_cudagraph
+        from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import patch_vos_loss_v2_wave3
+
+        ctx.criterion = patch_vos_loss_v2_wave3(
+            ctx.criterion,
+            lovasz_mode="hist_exact",
+            use_cudagraph=True,
+            max_graph_entries=int(loss_cg_max_entries),
+            device=device,
+        )
+        if yaad_mod is None:
+            patch_trunk_cudagraph(
+                raw_model,
+                num_warmup_iters=2,
+                max_cached_stages=int(trunk_cg_max_stages),
+                graph_h_blocks=True,
+                graph_g_blocks=True,
+                graph_a_blocks=True,
+                graph_sprint_blocks=True,
+                enabled=True,
+            )
     if yaad_mod is not None and "regional_compile" in features and hasattr(yaad_mod, "compile_yaad_inner_steps"):
         yaad_mod.compile_yaad_inner_steps(raw_model, mode="default", fullgraph=True)
 
@@ -252,6 +319,8 @@ def _build_t16_stack(
         "compliance": compliance,
         "geometry": geom,
         "fp8_converted": fp8_converted,
+        "features": features,
+        "speedup_meta": ctx.meta,
     }
 
 
@@ -315,7 +384,13 @@ def run_t16_ablation(
     val_batch_size: int = 8,
     val_max_batches: int | None = None,
     skip_val: bool = False,
+    use_s8: bool = False,
+    use_fused_gn_gelu: bool = False,
+    sprint_dense_cooldown_frac: float = 0.0,
+    trunk_cg_max_stages: int = 2,
+    loss_cg_max_entries: int = 4,
 ) -> dict[str, Any]:
+    from gb300_speedup_lab.compile_stem.sprint_vos import is_sprint_active, set_sprint_active
     from second_opt.vos.train_vos import _enrich_corr_aux_bwd_warp, set_lr_scale
 
     if curriculum_name not in HORIZON_PRESETS:
@@ -332,15 +407,25 @@ def run_t16_ablation(
     torch.cuda.empty_cache()
     gc.collect()
 
-    calib_ms: dict[tuple[int, int], float] | None = None
+    cd_sprint_frac = max(0.0, min(1.0, float(sprint_dense_cooldown_frac)))
+    calib_ms: dict[tuple[Any, ...], float] | None = None
     blended_calib_ms: float | None = None
     if steps is not None:
         total_steps = int(steps)
     else:
         assert budget_s is not None
         probe = _build_t16_stack(
-            model_name, curriculum, schedule_name=schedule_name, averager_mode=averager_mode,
-            total_steps=100, device=device, seed=seed,
+            model_name,
+            curriculum,
+            schedule_name=schedule_name,
+            averager_mode=averager_mode,
+            total_steps=100,
+            device=device,
+            seed=seed,
+            use_s8=use_s8,
+            use_fused_gn_gelu=use_fused_gn_gelu,
+            trunk_cg_max_stages=trunk_cg_max_stages,
+            loss_cg_max_entries=loss_cg_max_entries,
         )
         pref = _build_train_prefetcher(train_manifest, batch_size=4, device=device, seed=seed + 777)
         adapter = SyntheticT16BatchAdapter(pref, seed=seed + 999)
@@ -349,23 +434,22 @@ def run_t16_ablation(
             probe["model"].train()
             accepts_corr_aux = "corr_aux_dict" in inspect.signature(probe["criterion"].forward).parameters
             has_step_async = hasattr(probe["optimizer"], "step_async")
-            calib_ms = {}
-            seen_keys: set[tuple[int, int]] = set()
-            for st in curriculum.stages:
-                key = (int(st.img_size), int(st.t_len))
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
+            probe_has_sprint = bool(is_sprint_active(probe["raw_model"]))
+            dense_start = (1.0 - cd_sprint_frac) if (probe_has_sprint and cd_sprint_frac > 0.0) else 2.0
+
+            def _bench_stage_once(st: Any, *, force_synth: bool, n_warm: int = 4, n_timed: int = 5) -> float:
                 times: list[float] = []
-                for it in range(8):
+                for it in range(n_warm + n_timed):
                     batch, meta = adapter.next_stage_batch(
-                        st, return_metadata=True, force_synth=bool(st.use_synth_t16)
+                        st, return_metadata=True, force_synth=force_synth
                     )
                     ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
-                    if it >= 3:
+                    if it >= n_warm:
                         ev0.record()
                     probe["optimizer"].zero_grad(set_to_none=True)
-                    fwd_kw = build_model_forward_kwargs(probe["raw_model"], batch, return_aux=True, progress=0.0, meta=meta)
+                    fwd_kw = build_model_forward_kwargs(
+                        probe["raw_model"], batch, return_aux=True, progress=0.0, meta=meta
+                    )
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                         out = probe["model"](batch.frames, batch.prompt_mask, **fwd_kw)
                         corr_aux = out.get("corr_aux")
@@ -392,25 +476,64 @@ def run_t16_ablation(
                         probe["optimizer"].step_async()
                     else:
                         probe["optimizer"].step()
-                    if it >= 3:
+                    if it >= n_warm:
                         ev1.record()
                         ev1.synchronize()
                         times.append(float(ev0.elapsed_time(ev1)))
-                calib_ms[key] = round(statistics.median(times), 3) if times else 180.0
+                return round(statistics.median(times), 3) if times else 180.0
+
+            calib_ms = {}
+            seen_sp: set[tuple[int, int]] = set()
+            dense_specs: list[tuple[tuple[int, int, str], Any, bool]] = []
+            seen_dn: set[tuple[int, int]] = set()
+            for st, lo, hi in curriculum.stage_boundaries():
+                sp_frac = max(0.0, min(hi, dense_start) - lo)
+                dn_frac = max(0.0, hi - max(lo, dense_start))
+                key = (int(st.img_size), int(st.t_len))
+                if sp_frac > 1e-12 and key not in seen_sp:
+                    seen_sp.add(key)
+                    calib_ms[key] = _bench_stage_once(st, force_synth=bool(st.use_synth_t16))
+                if dn_frac > 1e-12:
+                    if key not in seen_dn:
+                        seen_dn.add(key)
+                        dense_specs.append(((key[0], key[1], "dense"), st, bool(st.use_synth_t16)))
+                    if st.use_synth_t16 and float(st.synth_interleave_prob) < 1.0 - 1e-9:
+                        k8 = (int(st.img_size), 8)
+                        if k8 not in seen_dn:
+                            seen_dn.add(k8)
+                            dense_specs.append(((k8[0], 8, "dense"), st, False))
+
+            if dense_specs:
+                set_sprint_active(probe["raw_model"], False)
+                for dn_key, st, fsyn in dense_specs:
+                    calib_ms[dn_key] = _bench_stage_once(st, force_synth=fsyn)
         finally:
             pref.close()
+            _clear_t16_cudagraphs(probe["raw_model"], probe["criterion"])
             del probe
             torch.cuda.empty_cache()
             gc.collect()
         total_steps, blended_calib_ms = compute_calibrated_steps_multistage(
-            float(budget_s), calib_ms, curriculum
+            float(budget_s),
+            calib_ms,
+            curriculum,
+            sprint_dense_cooldown_frac=cd_sprint_frac if cd_sprint_frac > 0.0 else 0.0,
         )
 
     torch.cuda.reset_peak_memory_stats(device)
     t_wall0 = time.perf_counter()
     stack = _build_t16_stack(
-        model_name, curriculum, schedule_name=schedule_name, averager_mode=averager_mode,
-        total_steps=total_steps, device=device, seed=seed,
+        model_name,
+        curriculum,
+        schedule_name=schedule_name,
+        averager_mode=averager_mode,
+        total_steps=total_steps,
+        device=device,
+        seed=seed,
+        use_s8=use_s8,
+        use_fused_gn_gelu=use_fused_gn_gelu,
+        trunk_cg_max_stages=trunk_cg_max_stages,
+        loss_cg_max_entries=loss_cg_max_entries,
     )
     pref = _build_train_prefetcher(train_manifest, batch_size=4, device=device, seed=seed)
     adapter = SyntheticT16BatchAdapter(pref, seed=seed + 17)
@@ -425,12 +548,23 @@ def run_t16_ablation(
     accepts_corr_aux = "corr_aux_dict" in inspect.signature(criterion.forward).parameters
     has_step_async = hasattr(optimizer, "step_async")
 
+    sprint_dense_start = (
+        total_steps - max(1, int(round(cd_sprint_frac * total_steps))) + 1
+        if (cd_sprint_frac > 0.0 and is_sprint_active(raw_model))
+        else total_steps + 1
+    )
     cooldown_start = (
         total_steps - max(1, int(round(sched.fp8_cooldown_frac * total_steps))) + 1
         if sched.fp8_cooldown_frac > 0.0
         else total_steps + 1
     )
+    in_sprint_dense_cooldown = False
+    sprint_cd_locked = False
     in_bf16_cooldown = False
+    c_before_sprint_cd = 0
+    c_before_bf16_cd = 0
+    sprint_cooldown_recompiles = 0
+    bf16_cooldown_recompiles = 0
     horizon_switches = 0
     synth_t16_steps = 0
     stage3_native_t8_steps = 0
@@ -466,12 +600,25 @@ def run_t16_ablation(
                     prompt_part_drop_prob=float(aug_p["prompt_part_drop_prob"]),
                 )
 
+            # Optional SPRINT -> Dense cooldown (0 Dynamo recompiles!)
+            if (not in_sprint_dense_cooldown) and step >= sprint_dense_start and is_sprint_active(raw_model):
+                c_before_sprint_cd = dynamo_compile_count()
+                set_sprint_active(raw_model, False)
+                in_sprint_dense_cooldown = True
+
             # G6 Guardrail: flush OKLS curvature cleanly on BOTH T=8->T=16 AND MXFP8->BF16 transitions!
             if curriculum.is_horizon_transition(prev_progress, progress):
+                if in_sprint_dense_cooldown and not sprint_cd_locked:
+                    sprint_cooldown_recompiles = dynamo_compile_count() - c_before_sprint_cd
+                    sprint_cd_locked = True
                 if hasattr(optimizer, "on_precision_switch"):
                     optimizer.on_precision_switch()
                 horizon_switches += 1
             if (not in_bf16_cooldown) and step >= cooldown_start:
+                if in_sprint_dense_cooldown and not sprint_cd_locked:
+                    sprint_cooldown_recompiles = dynamo_compile_count() - c_before_sprint_cd
+                    sprint_cd_locked = True
+                c_before_bf16_cd = dynamo_compile_count()
                 set_cooldown_bf16(raw_model, enabled=False, optimizer=optimizer, flush_okls=True)
                 in_bf16_cooldown = True
             prev_progress = progress
@@ -515,14 +662,40 @@ def run_t16_ablation(
             averagers.update(step)
             ev1.record()
             ev1.synchronize()
-            skey = f"{cur_st.img_size}_T{int(batch.frames.shape[1])}"
+            t_cur = int(batch.frames.shape[1])
+            skey = (
+                f"{cur_st.img_size}_T{t_cur}_dense"
+                if (cd_sprint_frac > 0.0 and in_sprint_dense_cooldown)
+                else f"{cur_st.img_size}_T{t_cur}"
+            )
             stage_ms.setdefault(skey, []).append(float(ev0.elapsed_time(ev1)))
-            losses.append(float(loss.detach().item()))
+            loss_f = float(loss.detach().item())
+            if not math.isfinite(loss_f):
+                raise RuntimeError(f"Non-finite loss on {model_name} at step {step} ({skey}): {loss_f}")
+            losses.append(loss_f)
+
+        if in_sprint_dense_cooldown and not sprint_cd_locked:
+            sprint_cooldown_recompiles = dynamo_compile_count() - c_before_sprint_cd
+            sprint_cd_locked = True
+        if in_bf16_cooldown:
+            bf16_cooldown_recompiles = dynamo_compile_count() - c_before_bf16_cd
     finally:
         pref.close()
 
     train_s = time.perf_counter() - t_train0
     peak_gib = torch.cuda.max_memory_allocated(device) / (1024.0**3)
+
+    cg_stats: dict[str, Any] | None = None
+    if use_s8:
+        try:
+            from gb300_speedup_lab.compile_stem.trunk_cudagraph import get_trunk_cudagraph_stats
+
+            raw_cg = get_trunk_cudagraph_stats(raw_model)
+            cg_stats = {k: v for k, v in raw_cg.items() if k != "stage_keys"}
+        except Exception:
+            cg_stats = None
+        _clear_t16_cudagraphs(raw_model, criterion)
+        torch.cuda.empty_cache()
 
     dual_val_res = None
     t16_eval_res = None
@@ -560,10 +733,18 @@ def run_t16_ablation(
                         device=device,
                     )
 
+    def _fmt_calib_key(k: tuple[Any, ...]) -> str:
+        if len(k) == 3:
+            return f"{k[0]}_T{k[1]}_{k[2]}"
+        return f"{k[0]}_T{k[1]}"
+
     return {
         "model_name": model_name,
         "curriculum": curriculum_name,
         "schedule": schedule_name,
+        "use_s8": bool(use_s8),
+        "use_fused_gn_gelu": bool(use_fused_gn_gelu),
+        "sprint_dense_cooldown_frac": cd_sprint_frac,
         "total_steps": total_steps,
         "train_s": round(train_s, 3),
         "wall_s": round(time.perf_counter() - t_wall0, 3),
@@ -571,12 +752,19 @@ def run_t16_ablation(
         "horizon_switches": horizon_switches,
         "synth_t16_steps": synth_t16_steps,
         "stage3_native_t8_steps": stage3_native_t8_steps,
+        "sprint_cooldown_recompiles": sprint_cooldown_recompiles,
+        "bf16_cooldown_recompiles": bf16_cooldown_recompiles,
+        "cudagraph_stats": cg_stats,
         "fp8_converted": stack["fp8_converted"],
         "compliance": stack["compliance"],
         "zero_leakage": leak_report["zero_leakage_verified"],
-        "calib_ms": {f"{k[0]}_T{k[1]}": v for k, v in calib_ms.items()} if calib_ms else None,
+        "calib_ms": (
+            {_fmt_calib_key(k): v for k, v in calib_ms.items()} if calib_ms else None
+        ),
         "blended_calib_ms": blended_calib_ms,
-        "stage_median_ms": {k: round(statistics.median(v), 3) for k, v in stage_ms.items() if v},
+        "stage_median_ms": {
+            k: round(statistics.median(v[min(2, len(v) - 1) :]), 3) for k, v in stage_ms.items() if v
+        },
         "loss_first": round(losses[0], 5) if losses else None,
         "loss_last10_mean": round(sum(losses[-10:]) / max(1, len(losses[-10:])), 5) if losses else None,
         "dual_val": dual_val_res,
@@ -618,6 +806,11 @@ def main() -> None:
     ap.add_argument("--val-batch-size", type=int, default=8)
     ap.add_argument("--val-max-batches", type=int, default=None)
     ap.add_argument("--skip-val", action="store_true")
+    ap.add_argument("--use-s8", action="store_true")
+    ap.add_argument("--use-fused-gn-gelu", action="store_true")
+    ap.add_argument("--sprint-dense-cooldown-frac", type=float, default=0.0)
+    ap.add_argument("--trunk-cg-max-stages", type=int, default=2)
+    ap.add_argument("--loss-cg-max-entries", type=int, default=4)
     ap.add_argument("--out", type=str, default=None)
     args = ap.parse_args()
 
@@ -636,6 +829,11 @@ def main() -> None:
         val_batch_size=args.val_batch_size,
         val_max_batches=args.val_max_batches,
         skip_val=args.skip_val,
+        use_s8=args.use_s8,
+        use_fused_gn_gelu=args.use_fused_gn_gelu,
+        sprint_dense_cooldown_frac=args.sprint_dense_cooldown_frac,
+        trunk_cg_max_stages=args.trunk_cg_max_stages,
+        loss_cg_max_entries=args.loss_cg_max_entries,
     )
     txt = json.dumps(res, indent=2)
     print(txt)

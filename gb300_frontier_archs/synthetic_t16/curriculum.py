@@ -332,29 +332,54 @@ HORIZON_PRESETS: dict[str, HorizonCurriculum] = {
 
 def compute_calibrated_steps_multistage(
     budget_s: float,
-    stage_ms: Mapping[tuple[int, int], float],
+    stage_ms: Mapping[tuple[Any, ...], float],
     curriculum: HorizonCurriculum,
     *,
     warmup_s: float = 0.0,
     min_steps: int = 20,
+    sprint_dense_cooldown_frac: float = 0.0,
 ) -> tuple[int, float]:
-    """Compute exact iso-time step budget `(N_total, blended_ms)` across multi-stage `(img_size, t_len)`."""
-    blended_ms = 0.0
-    for st in curriculum.stages:
-        key = (int(st.img_size), int(st.t_len))
-        if key not in stage_ms:
-            raise KeyError(f"Missing calibrated step time for stage {key}; available={sorted(stage_ms)}")
+    """Compute exact iso-time step budget `(N_total, blended_ms)` across multi-stage `(img_size, t_len)`.
+
+    When `sprint_dense_cooldown_frac > 0.0`, splits every stage boundary `[lo, hi]` against
+    `dense_start = 1.0 - sprint_dense_cooldown_frac`, weighting the SPRINT portion by
+    `(img_size, t_len)` and the dense-cooldown portion by `(img_size, t_len, "dense")`
+    (falling back to `(img_size, t_len)` if no separate dense measurement is present).
+    """
+
+    def _lookup_stage_ms(st: HorizonStage, *, dense: bool) -> float:
+        sz = int(st.img_size)
+        tl = int(st.t_len)
+        key_dn = (sz, tl, "dense")
+        key_sp = (sz, tl)
+        eff_key = key_dn if (dense and key_dn in stage_ms) else key_sp
+        if eff_key not in stage_ms:
+            raise KeyError(
+                f"Missing calibrated step time for stage {eff_key}; available={sorted(stage_ms, key=str)}"
+            )
         p_syn = float(st.synth_interleave_prob) if st.use_synth_t16 else 1.0
         if st.use_synth_t16 and p_syn < 1.0 - 1e-9:
-            base_key = (int(st.img_size), 8)
+            b_dn = (sz, 8, "dense")
+            b_sp = (sz, 8)
+            base_key = b_dn if (dense and b_dn in stage_ms) else b_sp
             if base_key not in stage_ms:
                 raise KeyError(
-                    f"Missing interleaved T=8 calibrated step time {base_key}; available={sorted(stage_ms)}"
+                    f"Missing interleaved T=8 calibrated step time {base_key}; available={sorted(stage_ms, key=str)}"
                 )
-            st_ms = p_syn * float(stage_ms[key]) + (1.0 - p_syn) * float(stage_ms[base_key])
-        else:
-            st_ms = float(stage_ms[key])
-        blended_ms += float(st.frac) * st_ms
+            return p_syn * float(stage_ms[eff_key]) + (1.0 - p_syn) * float(stage_ms[base_key])
+        return float(stage_ms[eff_key])
+
+    cd_frac = max(0.0, min(1.0, float(sprint_dense_cooldown_frac)))
+    dense_start = (1.0 - cd_frac) if cd_frac > 0.0 else 2.0
+
+    blended_ms = 0.0
+    for st, lo, hi in curriculum.stage_boundaries():
+        sp_frac = max(0.0, min(hi, dense_start) - lo)
+        dn_frac = max(0.0, hi - max(lo, dense_start))
+        if sp_frac > 1e-12:
+            blended_ms += sp_frac * _lookup_stage_ms(st, dense=False)
+        if dn_frac > 1e-12:
+            blended_ms += dn_frac * _lookup_stage_ms(st, dense=True)
     usable_ms = max(1.0, (float(budget_s) - float(warmup_s)) * 1000.0)
     n_steps = max(int(min_steps), int(math.floor(usable_ms / max(1.0, blended_ms))))
     return n_steps, round(blended_ms, 3)
