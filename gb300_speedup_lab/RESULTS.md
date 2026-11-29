@@ -43,8 +43,9 @@
 | Feature (`--enable`) | Owner | Category | `384²` Total (`Δ ms`) | `512²` Total (`Δ ms`) | Blended `Δ ms` | `512²` VRAM (`Δ GiB`) | Parity / Gate Status | Commit |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | `baseline` | `bench-verifier` | Anchor | `174.46 ms` (`—`) | `224.53 ms` (`—`) | `204.50 ms` (`—`) | `61.74 GiB` (`—`) | Golden reference | `0e15fad` |
-| `fused_relu2_mxfp8` | `fp8-kernels` | Lossless (P0-K2) | `167.02 ms` (`-7.44`) | `216.41 ms` (`-8.12`) | `-7.84 ms` | `61.75 GiB` (`+0.01`) | `87/87` pytest + `[audit-pass]` | pending |
-| `fused_rmsnorm_qkv_mxfp8` | `fp8-kernels` | Lossless (P0-K3) | `166.17 ms` (`-8.29`) | `212.59 ms` (`-11.94`) | `-10.48 ms` | `60.72 GiB` (`-1.02`) | `87/87` pytest + `[audit-pass]` | pending |
+| `fused_relu2_mxfp8` | `fp8-kernels` | Lossless (P0-K2) | `167.02 ms` (`-7.44`) | `216.41 ms` (`-8.12`) | `-7.84 ms` | `61.75 GiB` (`+0.01`) | `87/87` pytest + `[audit-pass]` | `f8200af` |
+| `fused_rmsnorm_qkv_mxfp8` | `fp8-kernels` | Lossless (P0-K3) | `166.17 ms` (`-8.29`) | `212.59 ms` (`-11.94`) | `-10.48 ms` | `60.72 GiB` (`-1.02`) | `87/87` pytest + `[audit-pass]` | `f8200af` |
+| `channels_last_1x1,regional_compile` | `compile-stem-worker` | Lossless (P0-1) | `155.35 ms` (`-19.11`) | `212.29 ms` (`-12.24`) | `-14.99 ms` | `53.68 GiB` (`-8.06`) | `10/10` pytest + `[audit-pass]` | pending |
 
 ---
 
@@ -55,7 +56,8 @@
 | Stack Stage | Enabled Features | `384²` Total (`Δ ms`) | `512²` Total (`Δ ms`) | Blended (`Δ ms`, Speedup) | `512²` Peak VRAM | Real `train_v4` Loss Parity | Commit |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | S0 | `baseline` | `174.46 ms` | `224.53 ms` | `204.50 ms` (`1.00×`) | `61.74 GiB` | Reference (`2.44473`) | `0e15fad` |
-| S1 | `fused_relu2_mxfp8,fused_rmsnorm_qkv_mxfp8` | `162.24 ms` (`-12.22`) | `207.97 ms` (`-16.56`) | `189.67 ms` (`-14.83`, `1.078×`) | `60.72 GiB` (`-1.02`) | `2.44458` (`Δ=0.00015`) | pending |
+| S1 | `fused_relu2_mxfp8,fused_rmsnorm_qkv_mxfp8` | `162.24 ms` (`-12.22`) | `207.97 ms` (`-16.56`) | `189.67 ms` (`-14.83`, `1.078×`) | `60.72 GiB` (`-1.02`) | `2.44458` (`Δ=0.00015`) | `f8200af` |
+| S2 | `S1 + channels_last_1x1,regional_compile` | `144.56 ms` (`-29.90`) | `200.37 ms` (`-24.16`) | `178.05 ms` (`-26.45`, `1.149×`) | `52.65 GiB` (`-9.09`) | `2.44076` (`Δ=0.00397`) | pending |
 
 ### 4B. Architecture-Accelerated Stack (`RMSNorm2D`, `AsymKV-FA3D`, `PixelShuffle4x`, `2H:4G:2A`, `NVFP4`)
 

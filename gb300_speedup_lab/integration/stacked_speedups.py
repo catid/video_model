@@ -102,6 +102,35 @@ def _apply_fused_rmsnorm_qkv_mxfp8(ctx: SpeedupContext) -> None:
     ctx.meta["fused_rmsnorm_qkv_mxfp8"] = info
 
 
+def _apply_channels_last_1x1(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.compile_stem.regional_compile import patch_channels_last_1x1
+
+    n_conv = patch_channels_last_1x1(ctx.model)
+    ctx.meta["channels_last_1x1"] = {"converted": n_conv}
+
+
+def _apply_regional_compile(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
+
+    model, crit = apply_regional_compile(
+        ctx.model,
+        ctx.criterion,
+        mode="default",
+        dynamic=False,
+        fullgraph=True,
+        compile_gdn2_prologue=True,
+        patch_1x1_channels_last=False,
+    )
+    ctx.model = model
+    ctx.criterion = crit
+    rep = getattr(model, "_regional_compile_report", None)
+    ctx.meta["regional_compile"] = (
+        {"regions": list(rep.compiled_regions), "gdn2_prologues": rep.compiled_gdn2_prologues}
+        if rep is not None
+        else {}
+    )
+
+
 _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
     "pre_fp8": {},
     "fp8": {
@@ -109,9 +138,13 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "fused_rmsnorm_qkv_mxfp8": _apply_fused_rmsnorm_qkv_mxfp8,
     },
     "post_fp8_pre_partition": {},
-    "post_partition_pre_opt": {},
+    "post_partition_pre_opt": {
+        "channels_last_1x1": _apply_channels_last_1x1,
+    },
     "post_opt_pre_compile": {},
-    "compile": {},
+    "compile": {
+        "regional_compile": _apply_regional_compile,
+    },
 }
 
 
