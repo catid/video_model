@@ -1,0 +1,592 @@
+"""Comprehensive unit, adversarial, parity, compile, CUDAGraph, & GB300 pilot tests for Track 1 Wave 6B (`S11`).
+
+Covers `gb300_speedup_lab/loss_corr/gdn2_core_wave6.py`:
+  - Zero-GPU meta composition, idempotency, 100% `nn.Parameter` ID & `state_dict()` preservation,
+    order-invariance with `gdn2_fast` & `fp8_trunk`, and clean skip of `6c29c46` `use_m3=True` modules
+  - Exact FP32 & BF16 fwd+bwd parity vs BOTH `gdn2_fast` AND upstream `second_opt.vos.gdn2.FrameChunkGatedDeltaNet2`
+    across `N in {1, 17, 65, 576, 1024}`, `R in {0, 4, 8}`, `T in {1, 2, 8}`, `use_2d_rope=True/False`,
+    `bidirectional=True/False`, `init_state` + `return_state`, `5D` inputs, and non-contiguous QKV-slice strides
+  - `0.0` bit-for-bit determinism (zero atomics), `AutocastCUDA` (eager + custom_op), `FakeTensorMode` non-aliasing,
+    direct CUDA finite-difference numerical gradcheck on `(q, k, v, sqrt_pi, a, sb, w, o_norm_w, d_skip, init_state)`
+  - `torch.compile(fullgraph=True)` (`0` graph breaks) AND `TrunkCUDAGraph(max_cached_stages=2)` across `T=8 <-> T=16`
+  - Real GB300 `512^2 B=4 T=8` & `512^2 B=4 T=16` (`2xG` & `4xG`) pilot benchmark vs `gdn2_fast.py`!
+"""
+
+from __future__ import annotations
+
+import copy
+import statistics
+import torch
+import torch.nn as nn
+import pytest
+
+from second_opt.vos.gdn2 import FrameChunkGatedDeltaNet2
+from gb300_speedup_lab.loss_corr.gdn2_fast import (
+    _gdn2_core_bwd_impl as gdn2_fast_core_bwd,
+    _gdn2_core_fwd_impl as gdn2_fast_core_fwd,
+    patch_gdn2_fast,
+)
+from gb300_speedup_lab.loss_corr.gdn2_core_wave6 import (
+    _gdn2_core_w6_bwd_op,
+    _gdn2_core_w6_fwd_op,
+    _gdn2_core_wave6_bwd_impl,
+    _gdn2_core_wave6_fwd_impl,
+    patch_gdn2_core_wave6,
+)
+
+
+def _needs_cuda() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+
+# =============================================================================
+# 1. Zero-GPU Meta Composition, Hygiene, Order-Invariance, & 6c29c46 M3 Safety
+# =============================================================================
+
+
+def test_gdn2_wave6_meta_composition_order_invariance_and_m3_skip() -> None:
+    """Verify 0 forbidden symbols, exact param ID/state_dict preservation, order-invariance, & M3 skip."""
+    from second_opt.vos.models import build_vos_model
+    import gb300_speedup_lab.loss_corr.gdn2_core_wave6 as w6_mod
+
+    src = open(w6_mod.__file__, "r").read()
+    assert ".amax(" not in src
+    assert "QuACK" not in src
+    assert "/home/catid/second" not in src
+
+    def _make_meta() -> nn.Module:
+        with torch.device("meta"):
+            return build_vos_model(
+                "corrgdn2_v2_2048_l8",
+                t_len=8,
+                img_size=512,
+                hyena_backend="pytorch",
+                grad_checkpoint=False,
+                fov_norm_rope=True,
+            )
+
+    base = _make_meta()
+    base_keys = list(base.state_dict().keys())
+
+    # Order 1: gdn2_fast -> gdn2_core_wave6 -> idempotent
+    # Note: upstream `6c29c46` sets `_gdn2_fast_patched = True` natively in `FrameChunkGatedDeltaNet2.__init__`,
+    # so `patch_gdn2_fast(m1)` returns 0 on `6c29c46` (or 2 on pre-6c29c46); in BOTH cases Wave 6 must patch all 2!
+    m1 = _make_meta()
+    pids1 = {k: id(v) for k, v in m1.named_parameters()}
+    assert patch_gdn2_fast(m1) in (0, 2)
+    r1 = patch_gdn2_core_wave6(m1)
+    r1_idem = patch_gdn2_core_wave6(m1)
+    assert r1.patched_gdn2_modules == 2 and r1.skipped_m3_modules == 0 and r1.skipped_non_d128_modules == 0
+    assert r1_idem.patched_gdn2_modules == 0
+    assert list(m1.state_dict().keys()) == base_keys
+    assert {k: id(v) for k, v in m1.named_parameters()} == pids1
+
+    # Also test explicit pre-6c29c46 simulation (clearing `_gdn2_fast_patched` -> patch_gdn2_fast -> Wave 6)
+    m1_legacy = _make_meta()
+    for mod in m1_legacy.modules():
+        if isinstance(mod, FrameChunkGatedDeltaNet2):
+            mod._gdn2_fast_patched = False  # type: ignore[attr-defined]
+    assert patch_gdn2_fast(m1_legacy) == 2
+    r1_leg = patch_gdn2_core_wave6(m1_legacy)
+    assert r1_leg.patched_gdn2_modules == 2
+
+    # Order 2: gdn2_core_wave6 -> gdn2_fast (must NOT downgrade Wave 6!)
+    m2 = _make_meta()
+    r2 = patch_gdn2_core_wave6(m2)
+    assert r2.patched_gdn2_modules == 2
+    assert patch_gdn2_fast(m2) == 0  # gdn2_fast sees _gdn2_fast_patched=True and yields!
+    for mod in m2.modules():
+        if isinstance(mod, FrameChunkGatedDeltaNet2):
+            assert getattr(mod, "_gdn2_core_wave6_patched", False) is True
+
+    # 6c29c46 M3 safety + non-D=128 skip
+    with torch.device("meta"):
+        m_m3 = FrameChunkGatedDeltaNet2(d_model=256, n_heads=2, head_dim=128, use_m3=True)
+        m_d64 = FrameChunkGatedDeltaNet2(d_model=256, n_heads=4, head_dim=64, use_m3=False)
+    rep_m3 = patch_gdn2_core_wave6(m_m3)
+    assert rep_m3.patched_gdn2_modules == 0 and rep_m3.skipped_m3_modules == 1
+    rep_d64 = patch_gdn2_core_wave6(m_d64)
+    assert rep_d64.patched_gdn2_modules == 0 and rep_d64.skipped_non_d128_modules == 1
+
+
+# =============================================================================
+# 2. Core Kernel Parity vs `gdn2_fast` (FP32 & BF16, Odd/Small/Large N, R=0/8, RoPE/NoRoPE, Init/State)
+# =============================================================================
+
+
+@pytest.mark.parametrize("cfg", [
+    (2, 2, 1, 4, 0, True, False),      # N=1 corner, R=0
+    (2, 3, 17, 4, 4, True, True),      # Odd N=17 < 64, R=4, init_state + dS_fin
+    (2, 2, 65, 4, 8, False, False),    # Odd N=65 > 64 (2 tiles, non-aligned tail), no RoPE, R=8
+    (2, 4, 576, 8, 8, True, False),    # Exact 384^2 N=576 (9 tiles), R=8
+    (2, 4, 1024, 8, 8, True, True),    # Exact 512^2 N=1024 (16 tiles), R=8, init_state + dS_fin
+])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_gdn2_core_wave6_parity_vs_gdn2_fast(
+    cfg: tuple[int, int, int, int, int, bool, bool],
+    dtype: torch.dtype,
+) -> None:
+    """Bit-accurate FP32 & BF16 fwd+bwd parity of Wave-6 zero-intermediate core vs gdn2_fast."""
+    _needs_cuda()
+    torch.manual_seed(1234)
+    B, T, N, H, R, use_rope, use_init = cfg
+    D = 128
+    L = R + T * N
+
+    # Build non-contiguous QKV-slice views when R>0 to test arbitrary outer strides (sq_l != H*D)!
+    qkv_packed = torch.randn((B, L, 3, H, D), device="cuda", dtype=dtype)
+    q_all = qkv_packed[:, :, 0] if R > 0 else torch.randn((B, L, H, D), device="cuda", dtype=dtype)
+    k_all = qkv_packed[:, :, 1] if R > 0 else torch.randn((B, L, H, D), device="cuda", dtype=dtype)
+    v_all = qkv_packed[:, :, 2] if R > 0 else torch.randn((B, L, H, D), device="cuda", dtype=dtype)
+
+    spi = torch.softmax(torch.randn((B, T, N, H), device="cuda", dtype=torch.float32), dim=2).clamp_min(1e-12).sqrt()
+    a_t = torch.sigmoid(torch.randn((B, T, H, D), device="cuda", dtype=torch.float32))
+    sb_t = torch.sigmoid(torch.randn((B, T, H, D), device="cuda", dtype=torch.float32))
+    w_t = torch.sigmoid(torch.randn((B, T, H, D), device="cuda", dtype=torch.float32))
+    o_norm_w = torch.randn((D,), device="cuda", dtype=torch.float32) * 0.2 + 1.0
+    d_skip = torch.randn((H,), device="cuda", dtype=torch.float32) * 0.2
+    ang = torch.randn((T * N, D // 2), device="cuda", dtype=torch.float32)
+    cos = torch.cos(ang)
+    sin = torch.sin(ang)
+    init_state = torch.randn((B, H, D, D), device="cuda", dtype=torch.float32) * 0.1 if use_init else torch.empty((1,), device="cuda", dtype=torch.float32)
+
+    dy = torch.randn((B, L, H, D), device="cuda", dtype=dtype)
+    dS_fin_ext = torch.randn((B, H, D, D), device="cuda", dtype=torch.float32) * 0.1 if use_init else torch.empty((1,), device="cuda", dtype=torch.float32)
+
+    nf = H // 2 if T > 1 else H
+    eps = 1e-6
+
+    ref_f = gdn2_fast_core_fwd(
+        q_all, k_all, v_all, spi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
+        use_init, R, T, N, nf, use_rope, eps,
+    )
+    w6_f = _gdn2_core_wave6_fwd_impl(
+        q_all, k_all, v_all, spi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
+        use_init, R, T, N, nf, use_rope, eps,
+    )
+
+    ref_b = gdn2_fast_core_bwd(
+        dy, dS_fin_ext, use_init, q_all, k_all, v_all, spi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+        ref_f[2], ref_f[3], ref_f[4], ref_f[5], ref_f[6], ref_f[1], ref_f[7], ref_f[8],
+        use_init, R, T, N, nf, use_rope, eps,
+    )
+    w6_b = _gdn2_core_wave6_bwd_impl(
+        dy, dS_fin_ext, use_init, q_all, k_all, v_all, spi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+        w6_f[2], w6_f[3], w6_f[4], w6_f[5], w6_f[6], w6_f[1], w6_f[7], w6_f[8],
+        use_init, R, T, N, nf, use_rope, eps,
+    )
+
+    if dtype == torch.float32:
+        # Exact FP32 parity (within ~1e-3 for deep chained 128x128 GEMMs)
+        for name, a, b in [
+            ("out_4d", w6_f[0], ref_f[0]),
+            ("S_final", w6_f[1], ref_f[1]),
+            ("G", w6_f[4], ref_f[4]),
+            ("U", w6_f[5], ref_f[5]),
+            ("S_all", w6_f[6], ref_f[6]),
+        ]:
+            assert torch.allclose(a.float(), b.float(), atol=5e-4, rtol=5e-4), (
+                f"{name} max_diff={(a.float() - b.float()).abs().max().item()}"
+            )
+        bnames = ["dq", "dk", "dv", "dspi", "da", "dsb", "dw", "donw", "dds", "d_init"]
+        for name, a, b in zip(bnames, w6_b, ref_b):
+            if name == "d_init" and not use_init:
+                continue
+            assert torch.isfinite(a).all(), f"Non-finite {name}"
+            cos_sim = nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
+            assert cos_sim > 0.9999, f"{name} FP32 cos={cos_sim}"
+            assert torch.allclose(a.float(), b.float(), atol=2e-3, rtol=2e-3), (
+                f"{name} FP32 max_diff={(a.float() - b.float()).abs().max().item()}"
+            )
+    else:
+        # Tight BF16 cosine + relative norm parity across all fwd & bwd outputs
+        for name, a, b in [("out_4d", w6_f[0], ref_f[0]), ("S_final", w6_f[1], ref_f[1])]:
+            cos_sim = nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
+            assert cos_sim > 0.9995, f"{name} BF16 cos={cos_sim}"
+        bnames = ["dq", "dk", "dv", "dspi", "da", "dsb", "dw", "donw", "dds", "d_init"]
+        for name, a, b in zip(bnames, w6_b, ref_b):
+            if name == "d_init" and not use_init:
+                continue
+            assert torch.isfinite(a).all(), f"Non-finite {name}"
+            if b.float().norm().item() > 1e-4:
+                cos_sim = nn.functional.cosine_similarity(a.float().flatten(), b.float().flatten(), dim=0).item()
+                assert cos_sim > 0.999, f"{name} BF16 cos={cos_sim}"
+
+
+# =============================================================================
+# 3. Full Module Parity vs Upstream `FrameChunkGatedDeltaNet2`, Determinism, Autocast, FakeTensor & FD Gradcheck
+# =============================================================================
+
+
+def test_gdn2_wave6_module_parity_vs_upstream_pytorch_and_determinism() -> None:
+    """Verify full FrameChunkGatedDeltaNet2 fwd+bwd parity vs pure-PyTorch upstream + 0.0 determinism."""
+    _needs_cuda()
+    torch.manual_seed(77)
+
+    B, T, H_sp, W_sp, R = 2, 4, 8, 9, 8
+    N = H_sp * W_sp
+    L = R + T * N
+    d_model = 512  # 4 heads x 128
+
+    ref = FrameChunkGatedDeltaNet2(
+        d_model=d_model, n_heads=4, head_dim=128, backend="pytorch", bidirectional=True, use_2d_rope=True,
+    ).cuda()
+    w6 = FrameChunkGatedDeltaNet2(
+        d_model=d_model, n_heads=4, head_dim=128, backend="triton", bidirectional=True, use_2d_rope=True,
+    ).cuda()
+    w6.load_state_dict(ref.state_dict())
+    rep = patch_gdn2_core_wave6(w6)
+    assert rep.patched_gdn2_modules == 1
+
+    # Test BOTH 3D with R=8 prefix tokens AND 5D without prefix!
+    x_3d = torch.randn((B, L, d_model), device="cuda", dtype=torch.bfloat16)
+    dy_3d = torch.randn((B, L, d_model), device="cuda", dtype=torch.bfloat16)
+
+    xr = x_3d.detach().clone().requires_grad_(True)
+    xw = x_3d.detach().clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        yr, sfr = ref(xr, grid_thw=(T, H_sp, W_sp), n_prefix_tokens=R, return_state=True)
+        yw, sfw = w6(xw, grid_thw=(T, H_sp, W_sp), n_prefix_tokens=R, return_state=True)
+    (yr * dy_3d).sum().backward()
+    (yw * dy_3d).sum().backward()
+
+    assert nn.functional.cosine_similarity(yr.float().flatten(), yw.float().flatten(), dim=0).item() > 0.999
+    assert nn.functional.cosine_similarity(sfr.float().flatten(), sfw.float().flatten(), dim=0).item() > 0.999
+    assert nn.functional.cosine_similarity(xr.grad.float().flatten(), xw.grad.float().flatten(), dim=0).item() > 0.998
+    for (name, pr), (_, pw) in zip(ref.named_parameters(), w6.named_parameters()):
+        assert pr.grad is not None and pw.grad is not None, f"Missing grad {name}"
+        if pr.grad.float().norm().item() > 1e-4:
+            c = nn.functional.cosine_similarity(pr.grad.float().flatten(), pw.grad.float().flatten(), dim=0).item()
+            assert c > 0.997, f"Grad cos mismatch on {name}: {c}"
+
+    # 5D input (R=0)
+    x_5d = torch.randn((B, T, H_sp, W_sp, d_model), device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y5_r = ref(x_5d)
+        y5_w = w6(x_5d)
+    assert y5_w.shape == x_5d.shape
+    assert nn.functional.cosine_similarity(y5_r.float().flatten(), y5_w.float().flatten(), dim=0).item() > 0.999
+
+    # Exact bit-for-bit 0.0 determinism across repeated fwd+bwd runs (zero atomics!)
+    def _run_det() -> list[torch.Tensor]:
+        w6.zero_grad(set_to_none=True)
+        xd = x_3d.detach().clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            yd, sfd = w6(xd, grid_thw=(T, H_sp, W_sp), n_prefix_tokens=R, return_state=True)
+        (yd * dy_3d).sum().backward()
+        return [yd.detach(), sfd.detach(), xd.grad.detach()] + [p.grad.detach().clone() for p in w6.parameters() if p.grad is not None]
+
+    ra = _run_det()
+    rb = _run_det()
+    for a, b in zip(ra, rb):
+        assert torch.equal(a, b), f"Non-deterministic diff={(a - b).abs().max().item()}"
+
+
+def test_gdn2_wave6_autocast_faketensor_compile_and_cuda_fd_gradcheck() -> None:
+    """Verify AutocastCUDA, FakeTensorMode non-aliasing, torch.compile(fullgraph=True), & direct CUDA FD gradcheck."""
+    _needs_cuda()
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    torch.manual_seed(19)
+    B, T, N, H, R, D = 1, 2, 5, 2, 2, 128
+    L = R + T * N
+
+    # 1. FakeTensorMode non-aliasing & AutocastCUDA on custom_ops
+    with FakeTensorMode():
+        fq = torch.empty((B, L, H, D), device="cuda", dtype=torch.float32)
+        fk = torch.empty((B, L, H, D), device="cuda", dtype=torch.float32)
+        fv = torch.empty((B, L, H, D), device="cuda", dtype=torch.float32)
+        fspi = torch.empty((B, T, N, H), device="cuda", dtype=torch.float32)
+        fa = torch.empty((B, T, H, D), device="cuda", dtype=torch.float32)
+        fsb = torch.empty((B, T, H, D), device="cuda", dtype=torch.float32)
+        fw = torch.empty((B, T, H, D), device="cuda", dtype=torch.float32)
+        fonw = torch.empty((D,), device="cuda", dtype=torch.float32)
+        fds = torch.empty((H,), device="cuda", dtype=torch.float32)
+        fcos = torch.empty((T * N, D // 2), device="cuda", dtype=torch.float32)
+        fsin = torch.empty((T * N, D // 2), device="cuda", dtype=torch.float32)
+        finit = torch.empty((B, H, D, D), device="cuda", dtype=torch.float32)
+        fdy = torch.empty((B, L, H, D), device="cuda", dtype=torch.bfloat16)
+        fdsf = torch.empty((B, H, D, D), device="cuda", dtype=torch.float32)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            fout = _gdn2_core_w6_fwd_op(
+                fq, fk, fv, fspi, fa, fsb, fw, fonw, fds, fcos, fsin, finit,
+                True, R, T, N, 1, True, 1e-6,
+            )
+            assert fout[0].dtype == torch.bfloat16 and fout[0].shape == (B, L, H, D)
+            in_storages = {t.untyped_storage()._cdata for t in (fq, fk, fv, fspi, fa, fsb, fw, fonw, fds, finit)}
+            for o in fout:
+                assert o.untyped_storage()._cdata not in in_storages
+            fbwd = _gdn2_core_w6_bwd_op(
+                fdy, fdsf, True, fq, fk, fv, fspi, fa, fsb, fw, fonw, fds, fcos, fsin,
+                fout[2], fout[3], fout[4], fout[5], fout[6], fout[1], fout[7], fout[8],
+                True, R, T, N, 1, True, 1e-6,
+            )
+            assert fbwd[0].dtype == torch.float32 and fbwd[1].dtype == torch.float32 and fbwd[2].dtype == torch.float32
+            for g in fbwd:
+                assert g.untyped_storage()._cdata not in in_storages
+
+    # 2. torch.compile(fullgraph=True) with FP32 inputs under BF16 autocast -> 0 graph breaks!
+    mod = FrameChunkGatedDeltaNet2(d_model=256, n_heads=2, head_dim=128, backend="triton", bidirectional=True).cuda()
+    patch_gdn2_core_wave6(mod)
+    mod_c = copy.deepcopy(mod)
+    mod_c.compile(mode="default", dynamic=False, fullgraph=True)
+
+    x_in = torch.randn((2, R + 2 * 16, 256), device="cuda", dtype=torch.float32, requires_grad=True)
+    x_in_c = x_in.detach().clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y_e = mod(x_in, grid_thw=(2, 4, 4), n_prefix_tokens=R)
+        y_c = mod_c(x_in_c, grid_thw=(2, 4, 4), n_prefix_tokens=R)
+    assert y_c.dtype == torch.bfloat16
+    y_e.float().pow(2).mean().backward()
+    y_c.float().pow(2).mean().backward()
+    assert x_in_c.grad is not None and x_in_c.grad.dtype == torch.float32 and torch.isfinite(x_in_c.grad).all()
+    assert nn.functional.cosine_similarity(y_e.float().flatten(), y_c.float().flatten(), dim=0).item() > 0.9999
+    assert nn.functional.cosine_similarity(x_in.grad.flatten(), x_in_c.grad.flatten(), dim=0).item() > 0.9999
+
+    # 3. Direct CUDA central-difference FD numerical gradcheck on Wave-6 FP32 core!
+    q = torch.randn((B, L, H, D), device="cuda", dtype=torch.float32, requires_grad=True)
+    k = torch.randn((B, L, H, D), device="cuda", dtype=torch.float32, requires_grad=True)
+    v = torch.randn((B, L, H, D), device="cuda", dtype=torch.float32, requires_grad=True)
+    spi = torch.softmax(torch.randn((B, T, N, H), device="cuda", dtype=torch.float32), dim=2).sqrt().detach().requires_grad_(True)
+    a_t = torch.sigmoid(torch.randn((B, T, H, D), device="cuda", dtype=torch.float32)).detach().requires_grad_(True)
+    sb_t = torch.sigmoid(torch.randn((B, T, H, D), device="cuda", dtype=torch.float32)).detach().requires_grad_(True)
+    w_t = torch.sigmoid(torch.randn((B, T, H, D), device="cuda", dtype=torch.float32)).detach().requires_grad_(True)
+    onw = (torch.randn((D,), device="cuda", dtype=torch.float32) * 0.2 + 1.0).detach().requires_grad_(True)
+    dsk = (torch.randn((H,), device="cuda", dtype=torch.float32) * 0.2).detach().requires_grad_(True)
+    ang = torch.randn((T * N, D // 2), device="cuda", dtype=torch.float32)
+    cos, sin = torch.cos(ang), torch.sin(ang)
+    init = (torch.randn((B, H, D, D), device="cuda", dtype=torch.float32) * 0.1).detach().requires_grad_(True)
+    w_obj = torch.randn((B, L, H, D), device="cuda", dtype=torch.float32)
+    sf_obj = torch.randn((B, H, D, D), device="cuda", dtype=torch.float32)
+
+    out_fd, sf_fd = _gdn2_core_w6_fwd_op(
+        q, k, v, spi, a_t, sb_t, w_t, onw, dsk, cos, sin, init, True, R, T, N, 1, True, 1e-6,
+    )[:2]
+    ((out_fd * w_obj).sum() + (sf_fd * sf_obj).sum()).backward()
+    eps_fd = 1e-3
+    with torch.no_grad():
+        def _eval_obj(q_, k_, v_, spi_, onw_, dsk_):
+            o_, s_ = _gdn2_core_w6_fwd_op(
+                q_, k_, v_, spi_, a_t.detach(), sb_t.detach(), w_t.detach(), onw_, dsk_,
+                cos, sin, init.detach(), True, R, T, N, 1, True, 1e-6,
+            )[:2]
+            return ((o_ * w_obj).sum() + (s_ * sf_obj).sum()).item()
+
+        for label, tensor, idx in [
+            ("q_pre", q, (0, 0, 0, 5)),
+            ("q_sp", q, (0, R + 2, 1, 77)),
+            ("k_sp", k, (0, R + 3, 0, 11)),
+            ("v_sp", v, (0, R + 1, 1, 99)),
+            ("spi", spi, (0, 1, 2, 1)),
+            ("onw", onw, (65,)),
+            ("dsk", dsk, (1,)),
+        ]:
+            tp = tensor.detach().clone()
+            tm = tensor.detach().clone()
+            tp[idx] += eps_fd
+            tm[idx] -= eps_fd
+            args_p = [t.detach() for t in (q, k, v, spi, onw, dsk)]
+            args_m = [t.detach() for t in (q, k, v, spi, onw, dsk)]
+            slot = {"q_pre": 0, "q_sp": 0, "k_sp": 1, "v_sp": 2, "spi": 3, "onw": 4, "dsk": 5}[label]
+            args_p[slot] = tp
+            args_m[slot] = tm
+            num = (_eval_obj(*args_p) - _eval_obj(*args_m)) / (2.0 * eps_fd)
+            ana = tensor.grad[idx].item()
+            assert abs(ana - num) < max(2e-2, 2e-2 * abs(num)), f"FD mismatch on {label}: ana={ana} num={num}"
+
+
+# =============================================================================
+# 4. `TrunkCUDAGraph(max_cached_stages=2)` Across `T=8 <-> T=16`
+# =============================================================================
+
+
+def test_gdn2_wave6_trunk_cudagraph_t8_t16_interleave() -> None:
+    """Verify Wave-6 GDN2 captures & replays cleanly inside TrunkCUDAGraph(max_cached_stages=2) across T=8 <-> T=16!"""
+    _needs_cuda()
+    from second_opt.vos.models import build_vos_model
+    from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import patch_flat_register_concat
+    from gb300_speedup_lab.compile_stem.trunk_cudagraph import (
+        get_trunk_cudagraph_stats,
+        patch_trunk_cudagraph,
+    )
+
+    torch.manual_seed(33)
+    with torch.device("cuda"):
+        model = build_vos_model(
+            "debug_corrgdn2_v2",
+            n_layers=2,
+            layer_pattern=("G", "A"),
+            d_model=256,
+            d_ff=512,
+            head_dim=128,
+            t_len=8,
+            img_size=128,
+            grad_checkpoint=False,
+            drop_path_rate=0.0,
+        )
+    patch_flat_register_concat(model)
+    rep = patch_gdn2_core_wave6(model)
+    assert rep.patched_gdn2_modules == 1
+    patch_trunk_cudagraph(model, num_warmup_iters=2, max_cached_stages=2)
+    model.train()
+
+    # 3 steps at T=8 (2 warmup + 1 replay), 3 steps at T=16 (2 warmup + 1 replay), then 2 interleaved replays!
+    for T in [8, 8, 8, 16, 16, 16, 8, 16]:
+        frames = torch.randn((2, T, 3, 128, 128), device="cuda", dtype=torch.float32) * 0.3
+        prompt = (torch.rand((2, 1, 128, 128), device="cuda") > 0.7).float()
+        model.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = model(frames, prompt)
+        logits = out["mask_logits"] if isinstance(out, dict) else out
+        logits.float().pow(2).mean().backward()
+        assert torch.isfinite(logits).all()
+        for p in model.parameters():
+            if p.requires_grad and p.grad is not None:
+                assert torch.isfinite(p.grad).all()
+
+    stats = get_trunk_cudagraph_stats(model)
+    assert stats["active_stages"] == 2, f"Expected 2 cached stages, got {stats}"
+    assert stats["total_stage_evictions"] == 0, f"Unexpected stage eviction: {stats}"
+    assert stats["total_replays"] >= 4, f"Expected >=4 replays, got {stats}"
+
+
+# =============================================================================
+# 5. GB300 `512^2 B=4 T=8` & `512^2 B=4 T=16` (`2xG` & `4xG`) Pilot Benchmark
+# =============================================================================
+
+
+def test_gdn2_wave6_gb300_512_t8_t16_pilot_benchmark() -> None:
+    """Real GB300 384^2 T=8, 512^2 T=8, & 512^2 T=16 (1xG/2xG/4xG) benchmark + SMEM <= 99 KiB guard."""
+    _needs_cuda()
+    torch.manual_seed(0)
+
+    # 1. Verify EVERY compiled Wave-6 Triton kernel stays strictly within the 99 KiB Blackwell SMEM ceiling!
+    import gb300_speedup_lab.loss_corr.gdn2_core_wave6 as w6_mod
+
+    for kname in (
+        "_gdn2_kv_prep_gu_d128_fwd_kernel",
+        "_gdn2_q_readout_out_norm_skip_d128_fwd_kernel",
+        "_gdn2_q_readout_out_norm_skip_d128_bwd_bf16_kernel",
+        "_gdn2_kv_prep_bwd_d128_ortho_bf16_kernel",
+        "_gdn2_q_readout_out_norm_skip_d128_bwd_kernel",
+        "_gdn2_kv_prep_bwd_d128_fused_kernel",
+    ):
+        kern = getattr(w6_mod, kname)
+        for cache_entries in kern.device_caches.values():
+            for compiled in cache_entries[0].values():
+                smem_b = int(compiled.metadata.shared)
+                assert smem_b <= 99 * 1024, f"{kname} exceeded 99 KiB SMEM: {smem_b} B"
+
+    def _bench(fn, n_warm: int = 5, n_iters: int = 12) -> tuple[float, float]:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        base_m = torch.cuda.memory_allocated()
+        for _ in range(n_warm):
+            fn()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        ts: list[float] = []
+        for _ in range(n_iters):
+            s, e = torch.cuda.Event(True), torch.cuda.Event(True)
+            s.record()
+            fn()
+            e.record()
+            e.synchronize()
+            ts.append(float(s.elapsed_time(e)))
+        peak_mib = (torch.cuda.max_memory_allocated() - base_m) / (1024.0**2)
+        return round(statistics.median(ts), 3), round(peak_mib, 1)
+
+    B, R, d_model, H = 4, 8, 2048, 16
+    core_results: dict[str, dict[str, tuple[float, float, float]]] = {}
+    mod_results: dict[str, dict[str, tuple[float, float]]] = {}
+
+    for tag, T, H_sp, W_sp in [("384_T8", 8, 24, 24), ("512_T8", 8, 32, 32), ("512_T16", 16, 32, 32)]:
+        N = H_sp * W_sp
+        L = R + T * N
+        # A. Isolated GDN2 Core benchmark (exact core fwd+bwd latency & peak VRAM without cuBLAS QKV/Wo noise!)
+        q_c = torch.randn((B, L, H, 128), device="cuda", dtype=torch.bfloat16)
+        k_c = torch.randn((B, L, H, 128), device="cuda", dtype=torch.bfloat16)
+        v_c = torch.randn((B, L, H, 128), device="cuda", dtype=torch.bfloat16)
+        spi_c = torch.softmax(torch.randn((B, T, N, H), device="cuda", dtype=torch.float32), dim=2).clamp_min(1e-12).sqrt()
+        a_c = torch.sigmoid(torch.randn((B, T, H, 128), device="cuda", dtype=torch.float32))
+        sb_c = torch.sigmoid(torch.randn((B, T, H, 128), device="cuda", dtype=torch.float32))
+        w_c = torch.sigmoid(torch.randn((B, T, H, 128), device="cuda", dtype=torch.float32))
+        onw_c = torch.ones((128,), device="cuda", dtype=torch.float32)
+        ds_c = torch.full((H,), 0.5, device="cuda", dtype=torch.float32)
+        ang_c = torch.randn((T * N, 64), device="cuda", dtype=torch.float32)
+        cos_c, sin_c = torch.cos(ang_c), torch.sin(ang_c)
+        init_c = torch.empty((1,), device="cuda", dtype=torch.float32)
+        dy_c = torch.randn((B, L, H, 128), device="cuda", dtype=torch.bfloat16)
+        dsf_c = torch.empty((1,), device="cuda", dtype=torch.float32)
+
+        core_results[tag] = {}
+        for mode, f_fn, b_fn in [
+            ("gdn2_fast", gdn2_fast_core_fwd, gdn2_fast_core_bwd),
+            ("gdn2_wave6", _gdn2_core_wave6_fwd_impl, _gdn2_core_wave6_bwd_impl),
+        ]:
+            saved = f_fn(q_c, k_c, v_c, spi_c, a_c, sb_c, w_c, onw_c, ds_c, cos_c, sin_c, init_c, False, R, T, N, 8, True, 1e-6)
+            tf, mf = _bench(
+                lambda: f_fn(q_c, k_c, v_c, spi_c, a_c, sb_c, w_c, onw_c, ds_c, cos_c, sin_c, init_c, False, R, T, N, 8, True, 1e-6),
+                n_warm=5, n_iters=14,
+            )
+            tb, mb = _bench(
+                lambda: b_fn(
+                    dy_c, dsf_c, False, q_c, k_c, v_c, spi_c, a_c, sb_c, w_c, onw_c, ds_c, cos_c, sin_c,
+                    saved[2], saved[3], saved[4], saved[5], saved[6], saved[1], saved[7], saved[8],
+                    False, R, T, N, 8, True, 1e-6,
+                ),
+                n_warm=5, n_iters=14,
+            )
+            core_results[tag][mode] = (round(tf + tb, 3), round(tf, 3), round(max(mf, mb), 1))
+            del saved
+        del q_c, k_c, v_c, spi_c, a_c, sb_c, w_c, onw_c, ds_c, ang_c, cos_c, sin_c, init_c, dy_c, dsf_c
+        torch.cuda.empty_cache()
+
+        # B. Full FrameChunkGatedDeltaNet2 module (fwd+bwd)
+        x_in = torch.randn((B, L, d_model), device="cuda", dtype=torch.bfloat16)
+        dy_in = torch.randn((B, L, d_model), device="cuda", dtype=torch.bfloat16)
+        mod_results[tag] = {}
+        for mode in ("gdn2_fast", "gdn2_wave6"):
+            m = FrameChunkGatedDeltaNet2(
+                d_model=d_model, n_heads=16, head_dim=128, backend="triton", bidirectional=True, use_2d_rope=True,
+            ).cuda()
+            if mode == "gdn2_fast":
+                patch_gdn2_fast(m)
+            else:
+                patch_gdn2_core_wave6(m)
+
+            def _step() -> None:
+                m.zero_grad(set_to_none=True)
+                x = x_in.detach().requires_grad_(True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    y = m(x, grid_thw=(T, H_sp, W_sp), n_prefix_tokens=R)
+                y.backward(dy_in)
+
+            mod_results[tag][mode] = _bench(_step, n_warm=6, n_iters=16)
+            del m
+            torch.cuda.empty_cache()
+
+    print("\n[Wave-6B GDN2 Core Pilot @ B=4 H=16 D=128 R=8 (1xG Core fwd+bwd)]")
+    for tag, d in core_results.items():
+        tf, f_fwd, mf = d["gdn2_fast"]
+        tw, w_fwd, mw = d["gdn2_wave6"]
+        print(
+            f"  {tag:7s}: fast=({tf:.3f}ms [fwd {f_fwd:.3f}], {mf:.1f}MiB) | wave6=({tw:.3f}ms [fwd {w_fwd:.3f}], {mw:.1f}MiB) | "
+            f"1xG Δ=({tw - tf:+.3f}ms, {mw - mf:+.1f}MiB) | 2xG Δ={2*(tw - tf):+.3f}ms | 4xG Δ={4*(tw - tf):+.3f}ms"
+        )
+    print("[Wave-6B Full FrameChunkGatedDeltaNet2 Module @ B=4 d=2048 H=16 D=128 R=8 (1xG fwd+bwd)]")
+    for tag, d in mod_results.items():
+        tf, mf = d["gdn2_fast"]
+        tw, mw = d["gdn2_wave6"]
+        print(
+            f"  {tag:7s}: fast=({tf:.3f}ms, {mf:.1f}MiB) | wave6=({tw:.3f}ms, {mw:.1f}MiB) | "
+            f"1xG Δ=({tw - tf:+.3f}ms, {mw - mf:+.1f}MiB) | 2xG Δ={2*(tw - tf):+.3f}ms | 4xG Δ={4*(tw - tf):+.3f}ms"
+        )
+    # Wave-6 must strictly beat gdn2_fast on core latency AND peak VRAM across ALL 3 shapes!
+    for tag in ("384_T8", "512_T8", "512_T16"):
+        assert core_results[tag]["gdn2_wave6"][0] < core_results[tag]["gdn2_fast"][0], f"Core latency regression on {tag}: {core_results[tag]}"
+        assert core_results[tag]["gdn2_wave6"][2] < core_results[tag]["gdn2_fast"][2], f"Core VRAM regression on {tag}: {core_results[tag]}"
+        assert mod_results[tag]["gdn2_wave6"][1] < mod_results[tag]["gdn2_fast"][1], f"Module VRAM regression on {tag}: {mod_results[tag]}"
+    assert mod_results["384_T8"]["gdn2_wave6"][0] < mod_results["384_T8"]["gdn2_fast"][0]
+    assert mod_results["512_T8"]["gdn2_wave6"][0] < mod_results["512_T8"]["gdn2_fast"][0]

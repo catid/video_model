@@ -358,6 +358,18 @@ def test_triton_sobel_convex_up2x_autocast_faketensor_and_cuda_fd_gradcheck() ->
             assert abs(gwe_an[0, k_i, 2, 2].item() - num) < 2e-2
 
 
+def _disable_upstream_s9_defaults(m: nn.Module) -> None:
+    """Disable `060f16e` default-on native S9 fused_gn_gelu / pure_bf16_interp so `ref`/`base` stay pure PyTorch."""
+    try:
+        from second_opt.vos.fused_gn_gelu import set_fused_gn_gelu_enabled
+        set_fused_gn_gelu_enabled(m, False)
+    except Exception:
+        pass
+    for sub in m.modules():
+        if hasattr(sub, "_pure_bf16_interp"):
+            sub._pure_bf16_interp = False  # type: ignore[attr-defined]
+
+
 def test_sobel_module_and_full_stem_decoder_v2_parity_and_fullgraph_compile() -> None:
     """Verify full HighResBoundaryStem + SimpleFPNSkipDecoderV2 parity, zero FP32 leak, & fullgraph=True compile."""
     _needs_cuda()
@@ -415,6 +427,7 @@ def test_sobel_module_and_full_stem_decoder_v2_parity_and_fullgraph_compile() ->
 
     w5 = _StemDecPair().cuda()
     w5.load_state_dict(ref.state_dict())
+    _disable_upstream_s9_defaults(ref)
     # Enable channels_last on both for fair training parity
     for m in (ref, w5):
         m.stem._channels_last_input = True
@@ -553,6 +566,8 @@ def test_wave5_gb300_512_pilot_speed_and_vram() -> None:
         for sub in m.modules():
             if isinstance(sub, nn.Conv2d) and sub.weight.ndim == 4:
                 sub.weight.data = sub.weight.data.to(memory_format=torch.channels_last)
+        if mode == "base":
+            _disable_upstream_s9_defaults(m)
         if mode in ("s9", "s10"):
             patch_fused_groupnorm_stem_decoder(m)
         if mode == "s10":
@@ -588,6 +603,9 @@ def test_wave5_gb300_512_pilot_speed_and_vram() -> None:
             for sub in mod.modules():
                 if isinstance(sub, nn.Conv2d) and sub.weight.ndim == 4:
                     sub.weight.data = sub.weight.data.to(memory_format=torch.channels_last)
+        if mode == "base":
+            _disable_upstream_s9_defaults(st)
+            _disable_upstream_s9_defaults(dec)
         if mode in ("s9", "s10"):
             patch_fused_groupnorm_stem_decoder(st)
             patch_fused_groupnorm_stem_decoder(dec)
@@ -623,3 +641,51 @@ def test_wave5_gb300_512_pilot_speed_and_vram() -> None:
     assert sobel_stats["s10"][1] < sobel_stats["s9"][1] < sobel_stats["base"][1]
     assert sd_stats["s10"][0] < sd_stats["s9"][0] < sd_stats["base"][0]
     assert sd_stats["s10"][1] < sd_stats["s9"][1] < sd_stats["base"][1]
+
+
+@pytest.mark.parametrize("use_pixelshuffle_4x", [True, False])
+def test_wave5_060f16e_gen7ab_decoder_hooks_preserved(use_pixelshuffle_4x: bool) -> None:
+    """CPU regression test (`#322`/`#327`): verify S10 preserves 060f16e devos_skip, iter_corr, & pixelshuffle_4x!"""
+    from second_opt.vos.models import build_vos_model
+
+    torch.manual_seed(7)
+    m = build_vos_model(
+        "debug_corrgdn2_3to1_asym_mfbank_ps4x_ic2",
+        t_len=2,
+        img_size=64,
+        hyena_backend="pytorch",
+        grad_checkpoint=False,
+        use_pixelshuffle_4x=use_pixelshuffle_4x,
+    )
+    rep = patch_stem_decoder_lossless_wave5(m)
+    assert rep.patched_decoders_interp == 1
+
+    frames = torch.randn((1, 2, 3, 64, 64))
+    pm = (torch.rand((1, 1, 64, 64)) > 0.5).float()
+    out = m(frames, pm, return_aux=True)
+
+    assert "mask_logits" in out and tuple(out["mask_logits"].shape) == (1, 2, 1, 64, 64)
+    assert "pass1_mask_logits_s4" in out, "S10 decoder dropped iter_corr pass1_mask_logits_s4!"
+    assert "unc_logits" in out, "S10 decoder dropped iter_corr unc_logits!"
+
+    loss = (
+        out["mask_logits"].pow(2).mean()
+        + out["occ_logits"].pow(2).mean()
+        + out["pass1_mask_logits_s4"].pow(2).mean()
+        + out["unc_logits"].pow(2).mean()
+    )
+    loss.backward()
+
+    dec = m.decoder
+    for sub_name in ("devos_skip", "iter_corr"):
+        sub = getattr(dec, sub_name, None)
+        assert sub is not None
+        grads = [p.grad for p in sub.parameters() if p.requires_grad]
+        assert len(grads) > 0 and all(g is not None and torch.isfinite(g).all() for g in grads), (
+            f"Missing/non-finite grad in decoder.{sub_name} (use_pixelshuffle_4x={use_pixelshuffle_4x})"
+        )
+    if use_pixelshuffle_4x:
+        ps = getattr(dec, "pixelshuffle_4x", None)
+        assert ps is not None
+        grads = [p.grad for p in ps.parameters() if p.requires_grad]
+        assert len(grads) > 0 and all(g is not None and torch.isfinite(g).all() for g in grads)
