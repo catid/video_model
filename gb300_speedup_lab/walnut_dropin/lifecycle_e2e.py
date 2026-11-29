@@ -1,19 +1,17 @@
 """1-Call `walnut` Drop-In Speedup Integration & Full `train_vos.py` Lifecycle Verification.
 
-Provides production-ready drop-in integration for the verified GB300 / B300 Gen-7 Wave-4/5 Track-1+2 stacks
-— including **#1 ALL-TIME Pure-Lossless `S10-CG + opt_wave3_syrk_ns`** (`s10_lossless`: `stem_decoder_wave5` +
-`fused_gn_gelu` + `opt_wave3_syrk_ns`, `17/17` original `GroupNorm` intact, `384^2 97.75 ms / 512^2 155.73 ms`,
-blended `132.54 ms` [`1.543×`] @ `34.65 GiB`), **#1 ALL-TIME 5/5 `T=8` Dense-Query Grand Slam
-`s10_ult3_nvfp4_dense_asymkv`** (`ult3` + `S10` + `opt_wave3_syrk_ns`: `100%` dense query,
-`FusedAsymKV(min_hw=24)` + `NVFP4[0..6]` MRO + `4× cuDNN 9.26 FP8 SDPA (8200, 2824)` — `40.60%` Pri HMM /
-`64.48%` Cust Macro / `65.20%` Cust Micro @ `36.26 GiB`), **#1 ALL-TIME Unified `T=8 + T=16` Flagship
-`s10_ult5_nvfp4_dense_asymkv_t16`** (`ult5` + `S10` + `opt_wave3_syrk_ns` + `TrunkCUDAGraph(max_cached_stages=2)`
-+ `FastVOSLossV2Wave3(max_graph_entries=4)`: `44.00%` `T=16` HMM / `39.51%` `T=8` Raw / `277.6 ms` `512^2 T=16`
-@ `53.08 GiB`), plus Wave-4 `S9` / `S9-CG+AsymKV` / `s9_ult2_nvfp4_cudnn_fp8` / `SPRINT` / `A12` and legacy
-`S6` / `A2` / `A5` presets — with full compatibility for `6c29c46` (`pre/post_aux_conv_opt`,
-`steady_mono_graphs`), progressive resolution (`256^2 -> 384^2 -> 512^2 -> 512^2 T=16`), zero-recompile BF16 &
-SPRINT cooldowns, variable-aspect `eval_eager_guard`, bit-exact EMA/SWA restore, and 8-GPU
-`SplitPhaseShardingPlan` BF16 `all_gather`.
+Provides production-ready drop-in integration for the verified GB300 / B300 Gen-7 & Gen-8B Track-1+2 stacks
+— including **Gen 8B 1-Line Presets (`1c1e3da` + `1716a62` + `2e2a2fc` + `38ca7f3` + `c7a7f8b`)**:
+  * `s14_lossless` (#1 ALL-TIME Blended Pure Lossless: `S10 + S11 + Q2/PtrBank-W8 + Q3 + S14 L2 + Q4 + PS4x-W8 + OptW3/W4 + TrunkCG` — `95.24 / 151.13 / 128.78 ms` [`1.588×`] @ `34.58 GiB`, `17/17` original `GroupNorm`!),
+  * `s14_q1_ult3` (#1 ALL-TIME Sub-`110 ms` 100% Dense-Query `T=8`: `S14-CG + AsymKV(min_hw=24) + NVFP4-W6 MLP[0..L-2] + Q1 QKV/O[1..L-2] + 4× cuDNN 9.26 FP8 SDPA + Q4`, `nvfp4_skip_last_n=1` locked — `84.88 / 126.60 / 109.91 ms` [`1.861×`] @ `34.34 GiB`, `42.24%` `180s` Pri HMM!),
+  * `s14_q1_ult5_t16` (#1 ALL-TIME `600s` Unified `T=8 + T=16` Flagship: `TrunkCUDAGraph(max_cached_stages=2)` + `Q4` zero-CG eager loss + `cuDNN 9.26 FP8 SDPA` on `(8200, 2824)` & `(16392, 4872)` — `50.80%` `T=16` HMM / `70.25%` Cust Macro / `71.03%` Cust Micro @ `52.05 GiB`!),
+  * `gen8b_ddp_l2_nocg` (#1 DDP-Native Pure Lossless — **ZERO Trunk/Loss CUDAGraphs**: full cross-block `S14 L2 + S11 + Q2/PtrBank-W8 + Q3 + Q4 + PS4x-W8 (post-CL1x1!) + OptW3/W4` — `147.62 ms` `512²` on `1× GB300`, `16/16` or `17/17` original `GroupNorm`!),
+  * `gen8b_ddp_q1_nocg` (#1 DDP-Native Gen 8B Flagship — **ZERO Trunk/Loss CUDAGraphs**: `gen8b_ddp_l2_nocg + AsymKV(min_hw=24) + NVFP4-W6 MLP[0..L-2] + Q1 QKV/O[1..L-2] + cuDNN 9.26 FP8 SDPA`, `nvfp4_skip_last_n=1` locked, full `reset_nvfp4_amax_rings` & Step-90% BF16 cooldown!),
+plus all Gen-7 Wave-4/5 (`s10_*`, `s9_*`, `a12*`) and legacy (`s6_*`, `a2_*`, `a5_*`) presets — with full
+compatibility for live `1716a62` / `eda7b58` / `6c29c46` (`pre/post_aux_conv_opt`, `steady_mono_graphs`,
+`PtrBank`, `PS4x`, `L=12 D=1536`, `kind="Y"`), progressive resolution (`256^2 -> 384^2 -> 512^2 -> 512^2 T=16`),
+zero-recompile BF16 & SPRINT cooldowns, variable-aspect `eval_eager_guard`, bit-exact EMA/SWA restore, and
+8-GPU `SplitPhaseShardingPlan` BF16 `all_gather`.
 
 Strictly read-only imports from `second_opt` and sibling `gb300_speedup_lab/` modules.
 """
@@ -137,11 +135,49 @@ _S10_CORE_NO_CG_NO_EMA: tuple[str, ...] = (
 )
 _S10_CORE_NO_EMA: tuple[str, ...] = _S10_CORE_NO_CG_NO_EMA + ("trunk_cudagraph",)
 
+# Wave-8 / Gen-7B kernel features orchestrated locally inside `walnut_dropin` (no edits to `stacked_speedups.py`)
+_WALNUT_LOCAL_FEATURES: frozenset[str] = frozenset(
+    {
+        "ps4x_sobel_wave8",
+        "ptr_distractor_mfbank_wave8",
+        "ic2_devos_fast_wave6",
+    }
+)
+
+# Gen 8B Full Kernel Core (`S10 + S11 + Q2/PtrBank-W8 + Q3 + Q4 + PS4x-W8 + OptW3/W4`):
+# 100% pure lossless, ZERO `RMSNorm2D` (`16/16` or `17/17` original `GroupNorm` intact!), ZERO loss CUDAGraphs (`Q4`).
+_S14_CORE_NO_CG_NO_EMA: tuple[str, ...] = (
+    "fused_gn_gelu",
+    "stem_decoder_wave5",
+    "fused_relu2_mxfp8",
+    "fused_rmsnorm_qkv_mxfp8",
+    "fa3d_fused_prep",
+    "gdn2_fast",
+    "gdn2_core_wave6",
+    "corr_hyena_fast",
+    "ptr_distractor_mfbank_wave8",
+    "mfbank_corr_q2_wave7",
+    "hyena_wave3",
+    "hyena_q3_wave7",
+    "gaa_flat_concat",
+    "channels_last_1x1",
+    "ps4x_sobel_wave8",
+    "regional_compile",
+    "vos_loss_q4_wave7",
+    "fused_zclip",
+    "unified_aux_conv_normuon",
+    "dual_stream_cg_opt",
+    "opt_wave2",
+    "opt_wave3_syrk_ns",
+    "opt_wave4_okls_tma_syrk",
+)
+
 # Presets whose default TrunkCUDAGraph / VOSLoss CG capacity targets interleaved `T=8 <-> T=16`
 _T16_INTERLEAVE_PRESETS: frozenset[str] = frozenset(
     {
         "s10_ult5_nvfp4_dense_asymkv_t16",
         "s10_ult5_nvfp4_dense_asymkv_t16_swa",
+        "s14_q1_ult5_t16",
     }
 )
 
@@ -278,6 +314,57 @@ WALNUT_PRESETS: dict[str, tuple[str, ...]] = {
     )
     + _S10_CORE_NO_EMA
     + ("late_tail_swa",),
+    # --- Gen 8B Production Presets (`S11 + Q2 + Q3 + Q4 + L2/Q1 + PS4x-W8 + PtrBank-W8 + OptW3/W4`, ALL 1-Line!) ---
+    # 15. `1c1e3da` #1 ALL-TIME Blended Pure Lossless (`S14-CG + Q4`: `95.24 / 151.13 / 128.78 ms`, `1.588x`, `34.58 GiB`, orig `GN`!)
+    "s14_lossless": (
+        "wave7_l2_crossblock",
+    )
+    + _S14_CORE_NO_CG_NO_EMA
+    + ("trunk_cudagraph", "batched_sharded_ema", "ema_k4"),
+    # 16. `1c1e3da`+`2be8f51` #1 ALL-TIME Sub-110ms 100% Dense-Query `T=8` (`84.88 / 126.60 / 109.91 ms`, `34.34 GiB`, `42.24%` `180s` HMM!):
+    #     `S14-CG + Q4 + AsymKV(min_hw=24) + NVFP4-W6 MLP[0..L-2] + Q1 QKV/O[1..L-2] + 4x cuDNN FP8 SDPA` (`nvfp4_skip_last_n=1` locked!)
+    "s14_q1_ult3": (
+        "asymkv_fused_mxfp8",
+        "nvfp4_mlp",
+        "nvfp4_fused_rmsnorm",
+        "nvfp4_fused_relu2_wave6",
+        "cudnn_fp8_sdpa",
+        "wave7_q1_nvfp4_qkv",
+    )
+    + _S14_CORE_NO_CG_NO_EMA
+    + ("trunk_cudagraph", "batched_sharded_ema", "ema_k4"),
+    # 17. `bbd1c35`+`1c1e3da` #1 ALL-TIME `600s` Unified `T=8 + T=16` Flagship (`50.80%` T=16 HMM / `70.25%` Cust Mac / `71.03%` Mic!):
+    #     Exact `s14_q1_ult3` stack auto-configured with `TrunkCUDAGraph(max_cached_stages=2)` + `Q4` (0 loss CG) +
+    #     `cuDNN 9.26 FP8 SDPA` on BOTH `(8200, 2824)` & `(16392, 4872)` (`nvfp4_skip_last_n=1` locked!)
+    "s14_q1_ult5_t16": (
+        "asymkv_fused_mxfp8",
+        "nvfp4_mlp",
+        "nvfp4_fused_rmsnorm",
+        "nvfp4_fused_relu2_wave6",
+        "cudnn_fp8_sdpa",
+        "wave7_q1_nvfp4_qkv",
+    )
+    + _S14_CORE_NO_CG_NO_EMA
+    + ("trunk_cudagraph", "batched_sharded_ema", "ema_k4"),
+    # 18. `1c1e3da`+`1716a62` #1 DDP-Native Pure Lossless (`0` Trunk/Loss CUDAGraphs!, `147.62 ms` `512^2` non-CG on `1x GB300`):
+    #     Full cross-block `S14 L2 + S11 + Q2/PtrBank-W8 + Q3 + Q4 + PS4x-W8 (post-CL1x1!) + OptW3/W4`, `16/16` or `17/17` orig `GN`!
+    "gen8b_ddp_l2_nocg": (
+        "wave7_l2_crossblock",
+    )
+    + _S14_CORE_NO_CG_NO_EMA
+    + ("batched_sharded_ema", "ema_k4"),
+    # 19. `1c1e3da`+`1716a62`+`5e643ae` #1 DDP-Native Gen 8B Flagship (`0` Trunk/Loss CUDAGraphs!, `nvfp4_skip_last_n=1` locked!):
+    #     Full cross-block `S14 L2+Q1 + S11 + Q2/PtrBank-W8 + Q3 + Q4 + PS4x-W8 + AsymKV(min_hw=24) + NVFP4-W6 + cuDNN FP8 SDPA + OptW3/W4`!
+    "gen8b_ddp_q1_nocg": (
+        "asymkv_fused_mxfp8",
+        "nvfp4_mlp",
+        "nvfp4_fused_rmsnorm",
+        "nvfp4_fused_relu2_wave6",
+        "cudnn_fp8_sdpa",
+        "wave7_q1_nvfp4_qkv",
+    )
+    + _S14_CORE_NO_CG_NO_EMA
+    + ("batched_sharded_ema", "ema_k4"),
 }
 
 
@@ -306,16 +393,37 @@ def resolve_preset_features(
         out.extend(WALNUT_PRESETS[key])
 
     if features is not None:
-        extra = parse_enable_features(features) if isinstance(features, str) else list(features)
+        if isinstance(features, str):
+            raw_items = [x.strip() for x in features.split(",") if x.strip() and x.strip().lower() != "none"]
+            extra: list[str] = []
+            for f in raw_items:
+                if f not in _WALNUT_LOCAL_FEATURES:
+                    parse_enable_features(f)
+                if f not in extra:
+                    extra.append(f)
+        else:
+            extra = list(features)
         for f in extra:
             if f not in out:
                 out.append(f)
 
     if out:
-        validate_wired_features(out)
-        if ("fused_gn_gelu" in out or "stem_decoder_wave5" in out) and "rmsnorm2d_stem_decoder" in out:
+        validate_wired_features([f for f in out if f not in _WALNUT_LOCAL_FEATURES])
+        if (
+            "fused_gn_gelu" in out
+            or "stem_decoder_wave5" in out
+            or "ps4x_sobel_wave8" in out
+        ) and "rmsnorm2d_stem_decoder" in out:
             raise ValueError(
-                "Cannot combine 'fused_gn_gelu'/'stem_decoder_wave5' (lossless GroupNorm) and 'rmsnorm2d_stem_decoder'!"
+                "Cannot combine 'fused_gn_gelu'/'stem_decoder_wave5'/'ps4x_sobel_wave8' (lossless GroupNorm) and 'rmsnorm2d_stem_decoder'!"
+            )
+        if "wave7_l2_crossblock" in out and "wave7_q1_nvfp4_qkv" in out:
+            raise ValueError(
+                "Cannot combine 'wave7_l2_crossblock' and 'wave7_q1_nvfp4_qkv' ('wave7_q1_nvfp4_qkv' already includes full L2)!"
+            )
+        if "vos_loss_wave3" in out and "vos_loss_q4_wave7" in out:
+            raise ValueError(
+                "Cannot combine 'vos_loss_wave3' and 'vos_loss_q4_wave7' (choose one VOSLoss kernel)!"
             )
         model_presets = [
             f
@@ -397,6 +505,62 @@ def _flush_optimizer_curvature_on_precision_switch(optimizer: Any) -> int:
     return refreshed
 
 
+def reset_nvfp4_amax_rings(model: nn.Module) -> dict[str, int]:
+    """Reset ALL NVFP4 delayed-amax rings (Wave 6A MLP, Wave 7A `Q1` QKV+O, & native `1716a62` MLP/QKV+O).
+
+    Call on every ProgRes resolution transition (`256^2 -> 384^2 -> 512^2`) so stale delayed-amax history
+    never leaks across spatial scales (`OptimizedModule`-deduplicated; zero double-counting).
+    """
+    raw = _unwrap_model(model)
+    mlp_count = 0
+    qkv_count = 0
+    seen_rings: set[int] = set()
+    seen_mods: set[int] = set()
+
+    lab_reset = None
+    try:
+        from gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2 import reset_nvfp4_amax_ring as lab_reset
+    except Exception:
+        lab_reset = None
+
+    native_reset = None
+    try:
+        from second_opt.vos.nvfp4_mlp import reset_nvfp4_amax_ring as native_reset
+    except Exception:
+        native_reset = None
+
+    def _do_reset(ring: torch.Tensor) -> None:
+        if lab_reset is not None:
+            lab_reset(ring)
+        if native_reset is not None:
+            native_reset(ring)
+        if lab_reset is None and native_reset is None:
+            ring.zero_()
+
+    for mod in raw.modules():
+        orig = mod
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen_mods:
+            continue
+        seen_mods.add(oid)
+        for attr in ("_nvfp4_wave6_amax_ring", "_nvfp4_amax_ring"):
+            ring = getattr(orig, attr, None)
+            if isinstance(ring, torch.Tensor) and id(ring) not in seen_rings:
+                seen_rings.add(id(ring))
+                _do_reset(ring)
+                mlp_count += 1
+        for attr in ("_wave7_qkv_amax_ring", "_nvfp4_qkv_amax_ring"):
+            ring = getattr(orig, attr, None)
+            if isinstance(ring, torch.Tensor) and id(ring) not in seen_rings:
+                seen_rings.add(id(ring))
+                _do_reset(ring)
+                qkv_count += 1
+
+    return {"mlp_rings_reset": mlp_count, "qkv_rings_reset": qkv_count, "total": mlp_count + qkv_count}
+
+
 def set_cooldown_bf16(
     model: nn.Module,
     *,
@@ -405,16 +569,18 @@ def set_cooldown_bf16(
     flush_okls: bool = True,
 ) -> dict[str, int]:
     """Toggle MXFP8 (`FP8Linear` / `FusedReLU2MXFP8MLP` / `FusedAsymKVHybridBlock`), NVFP4
-    (`NVFP4ReLU2MLP`), and cuDNN FP8 SDPA cleanly.
+    (`NVFP4ReLU2MLP` / `Wave6NVFP4ReLU2MLP` / native `_nvfp4_active`), Wave 7A / native `Q1` NVFP4
+    QKV+O (`nvfp4_qkv_active` / `_nvfp4_qkv_active`), and cuDNN FP8 SDPA cleanly.
 
     Designed for Step-90% BF16 cooldown (`enabled=False`) with **0 Dynamo recompiles**:
       1. Calls `second_opt.vos.fp8_linear.set_fp8_enabled(raw_model, enabled)`.
-      2. Calls `gb300_speedup_lab.fp8_trunk.nvfp4_mlp.set_nvfp4_enabled(raw_model, enabled)`
-         and `gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe.set_cudnn_fp8_attn_enabled(raw_model, enabled)`,
-         and synchronizes `.fp8_active` / `.fp8_attn_active` flags on any patched block/MLP/mixer.
+      2. Calls `set_all_nvfp4_enabled(raw_model, enabled)` (`OptimizedModule`-deduped across Wave 6A
+         MLP, Wave 7A `Q1` QKV+O, & native `second_opt` MLPs), plus toggles native `1716a62`
+         `_nvfp4_qkv_active` blocks and `set_cudnn_fp8_attn_enabled(raw_model, enabled)`, and
+         synchronizes `.fp8_active` / `.fp8_attn_active` flags on any patched block/MLP/mixer.
       3. When `flush_okls=True` and `optimizer is not None` (and transitioning to BF16), invokes
          `on_precision_switch()` / `request_refresh()` across optimizer sub-components (exact
-         parity with `train_vos.py:2985-3006`).
+         parity with `train_vos.py:2985-3006` + `6c29c46` `pre/post_aux_conv_opt`).
     """
     from second_opt.vos.fp8_linear import set_fp8_enabled
 
@@ -423,12 +589,79 @@ def set_cooldown_bf16(
     fp8_toggled = int(set_fp8_enabled(raw, flag))
 
     nvfp4_toggled = 0
-    try:
-        from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import set_nvfp4_enabled
+    nvfp4_qkv_toggled = 0
+    # Capture native `1716a62` `_nvfp4_enabled` MLP rings transitioning `False -> True` BEFORE calling
+    # lab `set_all_nvfp4_enabled` (which zeroes `_nvfp4_amax_ring` via lab's reset without clearing
+    # `second_opt.vos.nvfp4_mlp._RING_SEEDED_MASK`!).
+    native_mlp_rings_to_reset: list[torch.Tensor] = []
+    if flag:
+        seen_n_mlp: set[int] = set()
+        for mod in raw.modules():
+            orig = mod
+            while hasattr(orig, "_orig_mod"):
+                orig = getattr(orig, "_orig_mod")
+            oid = id(orig)
+            if oid in seen_n_mlp:
+                continue
+            seen_n_mlp.add(oid)
+            if getattr(orig, "_nvfp4_enabled", False) and (not bool(getattr(orig, "_nvfp4_active", True))):
+                ring = getattr(orig, "_nvfp4_amax_ring", None)
+                if isinstance(ring, torch.Tensor):
+                    native_mlp_rings_to_reset.append(ring)
 
-        nvfp4_toggled = int(set_nvfp4_enabled(raw, flag))
+    used_unified_nvfp4 = False
+    try:
+        from gb300_speedup_lab.fp8_trunk.nvfp4_shared_qkv_crossblock import set_all_nvfp4_enabled
+
+        nv_info = set_all_nvfp4_enabled(raw, flag)
+        nvfp4_toggled = int(nv_info.get("mlp_toggled", 0))
+        nvfp4_qkv_toggled = int(nv_info.get("qkv_toggled", 0))
+        used_unified_nvfp4 = True
     except Exception:
-        nvfp4_toggled = 0
+        used_unified_nvfp4 = False
+
+    if not used_unified_nvfp4:
+        try:
+            from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import set_nvfp4_enabled
+
+            nvfp4_toggled = int(set_nvfp4_enabled(raw, flag))
+        except Exception:
+            nvfp4_toggled = 0
+
+    if native_mlp_rings_to_reset:
+        try:
+            from second_opt.vos.nvfp4_mlp import reset_nvfp4_amax_ring as _native_ring_reset
+        except Exception:
+            _native_ring_reset = None
+        for ring in native_mlp_rings_to_reset:
+            if _native_ring_reset is not None:
+                _native_ring_reset(ring)
+            else:
+                ring.zero_()
+
+    # Also toggle native `1716a62` `_nvfp4_qkv_enabled` blocks cleanly without double-counting Wave 7A blocks
+    seen_native_qkv: set[int] = set()
+    for mod in raw.modules():
+        orig = mod
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen_native_qkv:
+            continue
+        if getattr(orig, "_nvfp4_qkv_enabled", False) and not getattr(orig, "_wave7_q1_qkv_allowed", False):
+            seen_native_qkv.add(oid)
+            was_en = bool(getattr(orig, "_nvfp4_qkv_active", True))
+            orig._nvfp4_qkv_active = flag  # type: ignore[attr-defined]
+            if flag and (not was_en):
+                ring = getattr(orig, "_nvfp4_qkv_amax_ring", None)
+                if isinstance(ring, torch.Tensor):
+                    try:
+                        from second_opt.vos.nvfp4_mlp import reset_nvfp4_amax_ring as _n_reset
+
+                        _n_reset(ring)
+                    except Exception:
+                        ring.zero_()
+            nvfp4_qkv_toggled += 1
 
     cudnn_fp8_toggled = 0
     try:
@@ -452,6 +685,7 @@ def set_cooldown_bf16(
     return {
         "fp8_toggled": fp8_toggled,
         "nvfp4_toggled": nvfp4_toggled,
+        "nvfp4_qkv_toggled": nvfp4_qkv_toggled,
         "cudnn_fp8_toggled": cudnn_fp8_toggled,
         "okls_refreshed": okls_refreshed,
     }
@@ -525,6 +759,10 @@ class WalnutStackHandle:
             optimizer=self.optimizer,
             flush_okls=flush_okls,
         )
+
+    def reset_nvfp4_amax_rings(self) -> dict[str, int]:
+        """Reset all Wave-6A/Wave-7A/native NVFP4 delayed-amax rings (call on ProgRes resolution switch!)."""
+        return reset_nvfp4_amax_rings(self.raw_model)
 
     def eval_guard(self, *, extra_modules: Sequence[nn.Module] = ()) -> Any:
         return eval_eager_guard(self.raw_model, extra_modules=extra_modules)
@@ -725,7 +963,10 @@ def _upgrade_asymkv_nvfp4_blocks(model: nn.Module) -> int:
 def _resolve_nvfp4_min_m(feat_list: Sequence[str], nvfp4_min_m: int | None) -> int:
     if nvfp4_min_m is not None:
         return int(nvfp4_min_m)
-    if "nvfp4_mlp" in feat_list and ("sprint_vos" in feat_list or "asymkv_fused_mxfp8" in feat_list):
+    if (
+        ("nvfp4_mlp" in feat_list or "wave7_q1_nvfp4_qkv" in feat_list)
+        and ("sprint_vos" in feat_list or "asymkv_fused_mxfp8" in feat_list or "wave7_q1_nvfp4_qkv" in feat_list)
+    ):
         return 10000
     return 20000
 
@@ -743,16 +984,45 @@ def _resolve_cg_capacities(
     return max(1, eff_trunk), max(1, eff_loss)
 
 
-def _apply_nvfp4_with_min_m(raw_model: nn.Module, *, min_m: int = 20000) -> dict[str, int]:
+def _apply_nvfp4_with_min_m(
+    raw_model: nn.Module,
+    *,
+    min_m: int = 20000,
+    skip_last_n_blocks: int = 1,
+) -> dict[str, int]:
     from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import patch_vos_mlp_nvfp4
 
     return patch_vos_mlp_nvfp4(
         raw_model,
-        skip_last_n_blocks=1,
+        skip_last_n_blocks=int(skip_last_n_blocks),
         use_rht=True,
         use_bwd_sr=True,
         min_m=int(min_m),
     )
+
+
+def _model_has_ptr_dist_bank(raw_model: nn.Module) -> bool:
+    for mod in raw_model.modules():
+        orig = getattr(mod, "_orig_mod", mod)
+        if bool(getattr(orig, "use_ptr_dist_bank", False)):
+            return True
+    return False
+
+
+def _set_native_crossblock_l2(raw_model: nn.Module, enabled: bool) -> int:
+    """Sync live `1716a62` `CorrHyena4DV3._enable_crossblock_l2` with the active preset's trunk blocks."""
+    try:
+        from second_opt.vos.nvfp4_qkv import set_crossblock_l2_enabled
+
+        return int(set_crossblock_l2_enabled(raw_model, bool(enabled)))
+    except Exception:
+        count = 0
+        for mod in raw_model.modules():
+            orig = getattr(mod, "_orig_mod", mod)
+            if hasattr(orig, "_enable_crossblock_l2"):
+                setattr(orig, "_enable_crossblock_l2", bool(enabled))
+                count += 1
+        return count
 
 
 def apply_walnut_pre_opt_stack(
@@ -762,14 +1032,15 @@ def apply_walnut_pre_opt_stack(
     features: Sequence[str] | str | None = None,
     fp8_enabled: bool = True,
     nvfp4_min_m: int | None = None,
+    nvfp4_skip_last_n: int = 1,
 ) -> dict[str, Any]:
     """Apply pre-partition model patches (`pre_fp8` -> MXFP8 conversion -> `fp8` -> `post_fp8_pre_partition`).
 
     Call this BEFORE `partition_vos_model` / `create_vos_optimizer` when integrating parameter-mutating
     presets (`s9_ult2_nvfp4_cudnn_fp8`, `s9_sprint_2h2g4a`, `s9_sprint_2h4g2a`, `a12_sprint_ps4x_swa`,
     `a12b_sprint_ps4x_swa`, `s6_rmsnorm2d`, `a2_nvfp4`, `a5_tier2_swa`) into an existing `train_vos.py` setup.
-    For `s10_lossless`, `s10_lossless_no_cg`, `s10_lossless_swa`, `s10_ult3_nvfp4_dense_asymkv`,
-    `s10_ult5_nvfp4_dense_asymkv_t16`, `s9_lossless`, `s9_asymkv_champ`, and `s6_lossless`, this step is
+    For ALL Gen 8B (`s14_lossless`, `s14_q1_ult3`, `s14_q1_ult5_t16`, `gen8b_ddp_l2_nocg`, `gen8b_ddp_q1_nocg`),
+    Gen 7 Wave-5 (`s10_*`), `s9_lossless`, `s9_asymkv_champ`, and `s6_lossless` presets, this step is
     optional — `apply_walnut_speedup_stack(...)` runs everything in 1 call!
     """
     from second_opt.vos.fp8_linear import FP8Config, convert_vos_trunk_to_fp8
@@ -777,11 +1048,14 @@ def apply_walnut_pre_opt_stack(
     raw = _unwrap_model(model)
     feat_list = resolve_preset_features(preset=preset, features=features)
     eff_nvfp4_min_m = _resolve_nvfp4_min_m(feat_list, nvfp4_min_m)
+    eff_skip_last_n = int(nvfp4_skip_last_n)
     already: set[str] = set(getattr(raw, "_walnut_pre_opt_applied", set()))
+    prev_meta: dict[str, Any] = dict(getattr(raw, "_walnut_pre_opt_meta", {}))
 
-    # Only run un-applied pre-opt features (strict idempotency!)
+    # Only run un-applied pre-opt features (strict idempotency, preserving prior pre-opt metadata!)
     pending = [f for f in feat_list if f not in already]
-    ctx = SpeedupContext(enabled=pending, model=raw)
+    pending_wired = [f for f in pending if f not in _WALNUT_LOCAL_FEATURES]
+    ctx = SpeedupContext(enabled=pending_wired, model=raw, meta=prev_meta)
 
     # 1. pre_fp8
     applied_pre = apply_stage("pre_fp8", ctx)
@@ -802,23 +1076,33 @@ def apply_walnut_pre_opt_stack(
         conv_info = convert_vos_trunk_to_fp8(raw, fp8_cfg)
         fp8_converted = int(conv_info.get("converted", 0))
 
-    # 3. fp8 stage (honor custom nvfp4_min_m, AsymKV+NVFP4 MRO bridge, & AsymKV (8200, 2824) FP8 SDPA!)
+    # 3. fp8 stage (honor nvfp4_min_m, nvfp4_skip_last_n, Wave-6A NVFP4 ReLU2, AsymKV MRO, & (8200, 2824) FP8 SDPA!)
     applied_fp8: list[str] = []
     has_asymkv_any = ("asymkv_fused_mxfp8" in feat_list) or ("asymkv_fa3d" in feat_list)
+    has_nvfp4_w6 = "nvfp4_fused_relu2_wave6" in feat_list
     for f in (
         "fused_relu2_mxfp8",
         "nvfp4_mlp",
+        "nvfp4_mlp_m10k",
         "fused_rmsnorm_qkv_mxfp8",
         "nvfp4_fused_rmsnorm",
         "fa3d_fused_prep",
         "asymkv_fused_mxfp8",
+        "nvfp4_fused_relu2_wave6",
         "cudnn_fp8_sdpa",
+        "fa3d_fused_fp8_sdpa",
         "triton_fp8_fa",
     ):
         if f not in pending:
             continue
         if f == "nvfp4_mlp":
-            ctx.meta["nvfp4_mlp"] = _apply_nvfp4_with_min_m(raw, min_m=eff_nvfp4_min_m)
+            ctx.meta["nvfp4_mlp"] = _apply_nvfp4_with_min_m(
+                raw, min_m=eff_nvfp4_min_m, skip_last_n_blocks=eff_skip_last_n
+            )
+        elif f == "nvfp4_mlp_m10k":
+            ctx.meta["nvfp4_mlp_m10k"] = _apply_nvfp4_with_min_m(
+                raw, min_m=10000, skip_last_n_blocks=eff_skip_last_n
+            )
         elif f == "cudnn_fp8_sdpa" and has_asymkv_any:
             from gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe import (
                 STATIC_ASYM_KV_LS,
@@ -837,18 +1121,111 @@ def apply_walnut_pre_opt_stack(
             apply_stage("fp8", sub_ctx)
         applied_fp8.append(f)
 
-    # Restore fused `norm2->NVFP4` MRO whenever BOTH `asymkv_fused_mxfp8` and `nvfp4_fused_rmsnorm` are active
-    if "asymkv_fused_mxfp8" in feat_list and "nvfp4_fused_rmsnorm" in feat_list:
+    # Restore Wave-4/5 fused `norm2->NVFP4` MRO ONLY when Wave-6A `nvfp4_fused_relu2_wave6` is NOT active
+    # (Wave-6A already upgrades `FusedAsymKVHybridBlock` -> `Wave6FusedAsymKVNorm2NVFP4HybridBlock`!).
+    if ("asymkv_fused_mxfp8" in feat_list) and ("nvfp4_fused_rmsnorm" in feat_list) and (not has_nvfp4_w6):
         ctx.meta["asymkv_nvfp4_blocks_upgraded"] = int(_upgrade_asymkv_nvfp4_blocks(raw))
 
-    # 4. post_fp8_pre_partition
-    applied_post_fp8 = apply_stage("post_fp8_pre_partition", ctx)
+    # 4. post_fp8_pre_partition (canonical Gen 8B order: GDN2 -> CorrHyena -> PtrBank-W8+Q2 -> Hyena-Q3 -> S14 L2/Q1!)
+    # Note: `ptr_distractor_mfbank_wave8(attach_if_disabled=False)` patches `_compute_ptr_dist_features` in-place
+    # while `mfbank_corr_q2_wave7(patch_mf_bank=True)` patches `MFBank.forward` (which calls
+    # `self._compute_ptr_dist_features(...)`), so BOTH compose natively for full Pure-Triton 3.9 PtrBank + MFBank!
+    applied_post_fp8: list[str] = []
+    ctx.meta["has_native_ptr_dist_bank"] = _model_has_ptr_dist_bank(raw)
+
+    for f in (
+        "gdn2_fast",
+        "gdn2_core_wave6",
+        "corr_hyena_fast",
+        "ptr_distractor_mfbank_wave8",
+        "mfbank_corr_q2_wave7",
+        "hyena_wave3",
+        "hyena_q3_wave7",
+        "wave7_l2_crossblock",
+        "wave7_q1_nvfp4_qkv",
+    ):
+        if f not in pending:
+            continue
+        if f == "ptr_distractor_mfbank_wave8":
+            from gb300_speedup_lab.loss_corr.ptr_distractor_mfbank_wave8 import (
+                patch_ptr_distractor_mfbank_wave8,
+            )
+
+            rep_ptr = patch_ptr_distractor_mfbank_wave8(raw, attach_if_disabled=False)
+            ctx.meta["ptr_distractor_mfbank_wave8"] = {
+                "patched_mf_banks": int(rep_ptr.patched_mf_banks),
+                "patched_native_ptr_banks": int(rep_ptr.patched_native_ptr_banks),
+                "attached_residual_adapters": int(rep_ptr.attached_residual_adapters),
+                "added_params": int(rep_ptr.added_params),
+            }
+        elif f == "mfbank_corr_q2_wave7":
+            from gb300_speedup_lab.gen7b_kernels.mfbank_corr_q2_wave7 import (
+                patch_mfbank_corr_q2_wave7,
+            )
+
+            rep_q2 = patch_mfbank_corr_q2_wave7(
+                raw,
+                patch_mf_bank=True,
+                compile_corr_in=False,
+                compile_mid_corr=False,
+            )
+            ctx.meta["mfbank_corr_q2_wave7"] = {
+                "patched_mf_bank": int(rep_q2.patched_mf_bank),
+                "patched_adj_corr": int(rep_q2.patched_adj_corr),
+                "patched_anchor_cv": int(rep_q2.patched_anchor_cv),
+                "patched_mid_corr_v3": int(rep_q2.patched_mid_corr_v3),
+                "patched_mid_corr_v2": int(rep_q2.patched_mid_corr_v2),
+            }
+        elif f in ("wave7_l2_crossblock", "wave7_q1_nvfp4_qkv"):
+            from gb300_speedup_lab.fp8_trunk.nvfp4_shared_qkv_crossblock import (
+                patch_trunk_crossblock_l2_q1,
+            )
+
+            is_q1 = f == "wave7_q1_nvfp4_qkv"
+            ctx.meta[f] = patch_trunk_crossblock_l2_q1(
+                raw,
+                mode=("q1" if is_q1 else "l2"),
+                nvfp4_skip_last_n=eff_skip_last_n,
+                nvfp4_min_m=eff_nvfp4_min_m,
+                use_rht=True,
+                use_bwd_sr=True,
+                use_delayed_amax=True,
+                fuse_mixer_wo=True,
+            )
+        else:
+            sub_ctx = SpeedupContext(enabled=[f], model=raw, meta=ctx.meta)
+            apply_stage("post_fp8_pre_partition", sub_ctx)
+        applied_post_fp8.append(f)
+
+    # Sync live `1716a62` `CorrHyena4DV3._enable_crossblock_l2`:
+    # - ON when `wave7_l2_crossblock` / `wave7_q1_nvfp4_qkv` is active (Wave7 blocks implement `forward_*_pending`!)
+    # - OFF for legacy non-S14 lab trunk subclasses (`s6_*`, `a2_*`, `s9_*`, `s10_*`) so `1716a62` doesn't bypass them!
+    has_s14_wave7 = ("wave7_l2_crossblock" in feat_list) or ("wave7_q1_nvfp4_qkv" in feat_list)
+    has_legacy_lab_trunk = any(
+        f in feat_list
+        for f in (
+            "fused_rmsnorm_qkv_mxfp8",
+            "asymkv_fused_mxfp8",
+            "nvfp4_mlp",
+            "nvfp4_mlp_m10k",
+            "nvfp4_fused_rmsnorm",
+            "nvfp4_fused_relu2_wave6",
+        )
+    )
+    if has_s14_wave7:
+        ctx.meta["native_crossblock_l2_enabled"] = True
+        _set_native_crossblock_l2(raw, True)
+    elif has_legacy_lab_trunk:
+        ctx.meta["native_crossblock_l2_enabled"] = False
+        _set_native_crossblock_l2(raw, False)
 
     done = already | set(applied_pre) | set(applied_fp8) | set(applied_post_fp8)
     raw._walnut_pre_opt_applied = done  # type: ignore[attr-defined]
-    ctx.meta["fp8_converted_layers"] = fp8_converted
+    if fp8_converted > 0 or "fp8_converted_layers" not in ctx.meta:
+        ctx.meta["fp8_converted_layers"] = fp8_converted
     ctx.meta["applied_pre_opt"] = sorted(done)
-    return ctx.meta
+    raw._walnut_pre_opt_meta = dict(ctx.meta)  # type: ignore[attr-defined]
+    return dict(ctx.meta)
 
 
 def _install_configured_ema_or_swa(
@@ -983,17 +1360,18 @@ def apply_walnut_speedup_stack(
     fp8_enabled: bool = True,
     channels_last_2d: bool = True,
     nvfp4_min_m: int | None = None,
+    nvfp4_skip_last_n: int = 1,
     trunk_cg_max_stages: int | None = None,
     loss_cg_max_entries: int | None = None,
 ) -> WalnutStackHandle:
     """1-Call `walnut` drop-in speedup patcher for existing `train_vos.py` objects.
 
     Safety guarantees:
-      - For `preset="s10_lossless"`, `"s10_lossless_no_cg"`, `"s10_lossless_swa"`,
-        `"s10_ult3_nvfp4_dense_asymkv"`, `"s10_ult5_nvfp4_dense_asymkv_t16"`, `"s9_lossless"`,
-        `"s9_asymkv_champ"`, and `"s6_lossless"` (zero parameter-mutating features; 100% of
-        `nn.Parameter` IDs & `GroupNorm` weights preserved in-place!), works as a literal 1-line call
-        right after `create_vos_optimizer` / `PowerModelEMA` / `GPUZClip` creation!
+      - For ALL Gen 8B presets (`s14_lossless`, `s14_q1_ult3`, `s14_q1_ult5_t16`, `gen8b_ddp_l2_nocg`,
+        `gen8b_ddp_q1_nocg`) and Gen 7 presets (`s10_*`, `s9_lossless`, `s9_asymkv_champ`, `s6_lossless`)
+        — zero parameter-mutating features; 100% of `nn.Parameter` IDs & `GroupNorm` weights preserved
+        in-place! — works as a literal 1-line call right after `create_vos_optimizer` / `PowerModelEMA`
+        / `GPUZClip` creation!
       - If a parameter-mutating feature (`preset_2h4g2a`, `preset_sprint_2h2g4a`, `preset_sprint_2h4g2a`,
         `sprint_vos`, `rmsnorm2d_stem_decoder`, `asymkv_fa3d`, `pixelshuffle4x`, `two_tap_decoder`) is
         requested AFTER `optimizer` already exists and wasn't applied via `apply_walnut_pre_opt_stack(...)`,
@@ -1001,7 +1379,7 @@ def apply_walnut_speedup_stack(
       - When `enable_pipelined_allgather=True` (or `None` with `sharding.world_size > 1`),
         wraps `(sharding, optimizer)` in `SplitPhaseShardingPlan` + `PipelinedHybridOptimizer`
         AFTER `unified_aux_conv_normuon` / `dual_stream_cg_opt` / `opt_wave2` / `opt_wave3_syrk_ns` /
-        `fused_zclip`, keeping all CUDAGraph & ZClip hooks 100% intact.
+        `opt_wave4_okls_tma_syrk` / `fused_zclip`, keeping all CUDAGraph & ZClip hooks 100% intact.
     """
     raw = _unwrap_model(model)
     feat_list = resolve_preset_features(preset=preset, features=features)
@@ -1028,17 +1406,18 @@ def apply_walnut_speedup_stack(
             features=feat_list,
             fp8_enabled=fp8_enabled,
             nvfp4_min_m=nvfp4_min_m,
+            nvfp4_skip_last_n=nvfp4_skip_last_n,
         )
         meta.update(pre_meta)
 
     if channels_last_2d and hasattr(raw, "enable_channels_last_conv"):
         raw.enable_channels_last_conv()
 
-    # Build SpeedupContext for post-partition stages (skip EMA hooks in stacked_speedups since we configure them with exact swa/k params below)
+    # Build SpeedupContext for post-partition stages (skip EMA hooks & local Wave-8 hooks handled explicitly below)
     post_feats = [
         f
         for f in feat_list
-        if f not in ("batched_sharded_ema", "ema_k4", "late_tail_swa")
+        if f not in ("batched_sharded_ema", "ema_k4", "late_tail_swa") and f not in _WALNUT_LOCAL_FEATURES
     ]
     ctx = SpeedupContext(
         enabled=post_feats,
@@ -1052,8 +1431,32 @@ def apply_walnut_speedup_stack(
         meta=meta,
     )
 
-    # Stage 4a: channels_last_1x1
+    # Stage 4a: channels_last_1x1 FIRST, then PS4x-W8 (fixes `weight_net[0].conv` DDP grad stride -> 0 reducer warnings!)
     apply_stage("post_partition_pre_opt", ctx)
+    if "ps4x_sobel_wave8" in feat_list:
+        from gb300_speedup_lab.loss_corr.ps4x_sobel_wave8 import patch_ps4x_sobel_wave8
+
+        rep_ps4x = patch_ps4x_sobel_wave8(raw, fix_1x1_ddp_grad_stride=True)
+        ctx.meta["ps4x_sobel_wave8"] = {
+            "patched_ps4x_modules": int(rep_ps4x.patched_ps4x_modules),
+            "upgraded_from_wave6": int(rep_ps4x.upgraded_from_wave6),
+            "fixed_1x1_grad_stride_weights": int(rep_ps4x.fixed_1x1_grad_stride_weights),
+        }
+    if "ic2_devos_fast_wave6" in feat_list:
+        from gb300_speedup_lab.gen7b_kernels.ic2_devos_fast_wave6 import patch_ic2_devos_fast_wave6
+
+        rep_ic2 = patch_ic2_devos_fast_wave6(
+            raw,
+            apply_fused_gn_gelu=False,
+            patch_ps4x_zero_cat=("ps4x_sobel_wave8" not in feat_list),
+            patch_decoder_bf16_interp=False,
+            patch_sobel_convex_wave5=False,
+        )
+        ctx.meta["ic2_devos_fast_wave6"] = {
+            "patched_devos_skip": int(getattr(rep_ic2, "patched_devos_skip", 0)),
+            "patched_iter_corr_2pass": int(getattr(rep_ic2, "patched_iter_corr_2pass", 0)),
+            "patched_ps4x_zero_cat": int(getattr(rep_ic2, "patched_ps4x_zero_cat", 0)),
+        }
 
     # Stage 4b: optimizer, zclip, optional fused_vos_loss_v2 (guard None components cleanly!)
     if ctx.optimizer is None:
@@ -1067,6 +1470,7 @@ def apply_walnut_speedup_stack(
                 "opt_wave2",
                 "opt_wave3_syrk_ns",
                 "opt_wave3_syrk_ns_fp8",
+                "opt_wave4_okls_tma_syrk",
                 "fused_zclip",
             )
         ]
@@ -1138,18 +1542,66 @@ def apply_walnut_speedup_stack(
     )
     ctx.ema = ema_ctx.ema
 
-    # Stage 5: compile (`regional_compile` -> `vos_loss_wave3` -> `trunk_cudagraph`, strictly LAST!)
+    # Stage 5: compile (`regional_compile` -> `Q2 corr_in compile` -> `vos_loss_q4_wave7`/`vos_loss_wave3` -> optional `trunk_cudagraph`, strictly LAST!)
+    skip_loss_compile = (
+        ("vos_loss_q4_wave7" in feat_list)
+        or ("vos_loss_wave3" in feat_list)
+        or (ctx.criterion is None)
+    )
     if "regional_compile" in feat_list:
-        rc_ctx = SpeedupContext(
-            enabled=["regional_compile"],
-            model=ctx.model,
-            criterion=ctx.criterion,
-            meta=ctx.meta,
+        from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
+
+        rc_res = apply_regional_compile(
+            ctx.model,
+            None if skip_loss_compile else ctx.criterion,
+            mode="default",
+            dynamic=False,
+            fullgraph=True,
+            compile_gdn2_prologue=True,
+            patch_1x1_channels_last=False,
         )
-        apply_stage("compile", rc_ctx)
-        ctx.model = rc_ctx.model
-        ctx.criterion = rc_ctx.criterion
-    if "vos_loss_wave3" in feat_list and ctx.criterion is not None:
+        if skip_loss_compile:
+            ctx.model = rc_res
+        else:
+            ctx.model, ctx.criterion = rc_res
+        rep_rc = getattr(ctx.model, "_regional_compile_report", None)
+        ctx.meta["regional_compile"] = (
+            {
+                "regions": list(rep_rc.compiled_regions),
+                "gdn2_prologues": int(rep_rc.compiled_gdn2_prologues),
+                "compiled_criterion": bool(rep_rc.compiled_criterion),
+            }
+            if rep_rc is not None
+            else {}
+        )
+    if ("mfbank_corr_q2_wave7" in feat_list) and ("regional_compile" in feat_list):
+        from gb300_speedup_lab.gen7b_kernels.mfbank_corr_q2_wave7 import (
+            patch_mfbank_corr_q2_wave7,
+        )
+
+        rep_q2_c = patch_mfbank_corr_q2_wave7(
+            raw,
+            patch_mf_bank=False,
+            patch_adj_corr=False,
+            patch_anchor_cv=False,
+            patch_mid_corr_block=False,
+            compile_corr_in=True,
+            compile_mid_corr=False,
+        )
+        ctx.meta.setdefault("mfbank_corr_q2_wave7", {})["compiled_corr_in_mods"] = int(
+            rep_q2_c.compiled_corr_in_mods
+        )
+    if "vos_loss_q4_wave7" in feat_list and ctx.criterion is not None:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import patch_vos_loss_q4_wave7
+
+        dev = next(raw.parameters()).device
+        ctx.criterion = patch_vos_loss_q4_wave7(
+            ctx.criterion,
+            device=dev,
+            compile_core=False,
+        )
+        ctx.meta["vos_loss_q4_wave7"] = {"compile_core": False, "use_cudagraph": False}
+    elif "vos_loss_wave3" in feat_list and ctx.criterion is not None:
         from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import patch_vos_loss_v2_wave3
 
         dev = next(raw.parameters()).device
@@ -1213,12 +1665,16 @@ def build_walnut_training_stack(
     channels_last_2d: bool = True,
     grad_checkpoint: bool = False,
     nvfp4_min_m: int | None = None,
+    nvfp4_skip_last_n: int = 1,
     trunk_cg_max_stages: int | None = None,
     loss_cg_max_entries: int | None = None,
     opt_kwargs: dict[str, Any] | None = None,
     lr: float = 0.03,
     aux_lr: float = 0.0009,
     weight_decay: float = 0.015,
+    distractor_loss_weight: float = 0.0,
+    unc_weight: float = 0.0,
+    pass1_aux_weight: float = 0.0,
 ) -> WalnutStackHandle:
     """Complete 1-call factory matching `walnut`'s exact `gen6c_2` recipe + canonical speedup stack."""
     from second_opt.distributed import build_sharding_plan
@@ -1273,6 +1729,7 @@ def build_walnut_training_stack(
         features=feat_list,
         fp8_enabled=fp8_enabled,
         nvfp4_min_m=nvfp4_min_m,
+        nvfp4_skip_last_n=nvfp4_skip_last_n,
     )
 
     # 3. Partition + ShardingPlan BEFORE channels_last / compile
@@ -1305,7 +1762,15 @@ def build_walnut_training_stack(
         kwargs=eff_opt_kwargs,
     )
 
-    # 5. Build VOSLoss v2 (exact gen6c_2 weights)
+    # 5. Build VOSLoss v2 (exact gen6c_2 / Gen 8B weights)
+    loss_extra: dict[str, Any] = {}
+    vos_loss_sig = inspect.signature(VOSLoss.__init__).parameters
+    if "distractor_loss_weight" in vos_loss_sig and float(distractor_loss_weight) > 0.0:
+        loss_extra["distractor_loss_weight"] = float(distractor_loss_weight)
+    if "unc_weight" in vos_loss_sig and float(unc_weight) > 0.0:
+        loss_extra["unc_weight"] = float(unc_weight)
+    if "pass1_aux_weight" in vos_loss_sig and float(pass1_aux_weight) > 0.0:
+        loss_extra["pass1_aux_weight"] = float(pass1_aux_weight)
     criterion = VOSLoss(
         loss_version="v2",
         bce_weight=1.0,
@@ -1321,6 +1786,7 @@ def build_walnut_training_stack(
         occ_pos_weight=0.50,
         joint_empty_weight=0.15,
         empty_max_logit_weight=0.30,
+        **loss_extra,
     )
     criterion.set_ohem_top_frac(0.35)
 
@@ -1356,6 +1822,7 @@ def build_walnut_training_stack(
         fp8_enabled=fp8_enabled,
         channels_last_2d=channels_last_2d,
         nvfp4_min_m=nvfp4_min_m,
+        nvfp4_skip_last_n=nvfp4_skip_last_n,
         trunk_cg_max_stages=eff_trunk_cg_stages,
         loss_cg_max_entries=eff_loss_cg_entries,
     )
@@ -1673,7 +2140,8 @@ def run_train_step(
     set_lr_scale(optimizer, float(lr_scale))
     optimizer.zero_grad(set_to_none=True)
 
-    accepts_corr_aux = "corr_aux_dict" in inspect.signature(criterion.forward).parameters
+    crit_params = inspect.signature(criterion.forward).parameters
+    accepts_corr_aux = "corr_aux_dict" in crit_params
     prompt_in = batch.prompt_mask.contiguous()
 
     with handle.sprint_cudnn_fp8_context():
@@ -1686,6 +2154,13 @@ def run_train_step(
             if accepts_corr_aux and corr_aux:
                 extra["corr_aux_dict"] = corr_aux
                 extra["corr_aux_weight"] = float(corr_aux_weight)
+            if "pass1_mask_logits_s4" in crit_params and out.get("pass1_mask_logits_s4") is not None:
+                extra["pass1_mask_logits_s4"] = out["pass1_mask_logits_s4"]
+            if "unc_logits" in crit_params and out.get("unc_logits") is not None:
+                extra["unc_logits"] = out["unc_logits"]
+            dist_mask = getattr(batch, "distractor_mask", None)
+            if "distractor_mask" in crit_params and dist_mask is not None:
+                extra["distractor_mask"] = dist_mask
             loss, _ = criterion(
                 out["mask_logits"],
                 batch.target_masks,
@@ -1758,6 +2233,7 @@ def apply_annealed_loss_scalars(criterion: Any, progress: float) -> dict[str, fl
 def run_full_lifecycle_verification(
     *,
     preset: str = "s9_lossless",
+    model_preset: str = "corrgdn2_v2_2048_l8",
     train_manifest: str | Path = DEFAULT_TRAIN_MANIFEST,
     val_manifest: str | Path = DEFAULT_VAL_MANIFEST,
     batch_size: int = 4,
@@ -1769,20 +2245,22 @@ def run_full_lifecycle_verification(
     ema_mode: str | None = None,
     swa_start_step: int | None = None,
     grad_checkpoint: bool = False,
+    distractor_loss_weight: float = 0.0,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Run complete end-to-end `train_vos.py` lifecycle verification on real staged clips.
 
     Verifies:
       1. Stage-1 (`384^2`) training + per-step annealed scalars -> `0` steady recompiles.
-      2. Stage-1 (`384^2`) -> Stage-2 (`512^2`) ProgRes switch -> single expected `512^2` compile,
-         bounded `TrunkCUDAGraph` LRU eviction, then `0` steady recompiles across annealed scalars.
+      2. Stage-1 (`384^2`) -> Stage-2 (`512^2`) ProgRes switch (`reset_nvfp4_amax_rings()` hook!) ->
+         single expected `512^2` compile, bounded `TrunkCUDAGraph` LRU eviction (or `0` CG in
+         `gen8b_ddp_*_nocg`), then `0` steady recompiles across annealed scalars.
       3. Mid-run variable-aspect real `val_videos_local.json` evaluation under `eval_eager_guard`
          at `(512, 512)`, `(384, 512)`, `(512, 384)`, `(320, 448)` -> `0` dynamic cache growth,
          `0` eval recompiles, `0` post-val recompiles, `0` extra `TrunkCUDAGraph` captures.
       4. Optional `SPRINT -> Dense` 20% cooldown (`set_sprint_active(False)`) -> `0` recompiles,
-         followed by Step-90% `FP8 + NVFP4 + cuDNN-FP8 -> BF16` cooldown (`set_cooldown_bf16`) ->
-         `0` recompiles.
+         followed by Step-90% `FP8 + NVFP4 + NVFP4-QKV + cuDNN-FP8 -> BF16` cooldown (`set_cooldown_bf16`)
+         -> `0` recompiles.
       5. `ShardedPowerModelEMA` / `LateTailSWA` `swap_in -> eval -> swap_out` -> bit-exact
          (`max_abs_diff == 0.0`) live weight restore.
     """
@@ -1819,6 +2297,7 @@ def run_full_lifecycle_verification(
 
     handle = build_walnut_training_stack(
         preset=preset,
+        model_preset=model_preset,
         img_size=512,
         t_len=8,
         device=device,
@@ -1827,6 +2306,7 @@ def run_full_lifecycle_verification(
         swa_start_step=swa_start_step,
         swa_total_steps=total_steps,
         grad_checkpoint=grad_checkpoint,
+        distractor_loss_weight=distractor_loss_weight,
     )
 
     losses: list[float] = []
@@ -1850,6 +2330,8 @@ def run_full_lifecycle_verification(
                 stage1_steady_recompiles = dynamo_compile_count() - c_stage1_after_warmup
 
         # --- Phase 2: Stage-1 (384^2) -> Stage-2 (512^2) ProgRes switch ---
+        # Reset NVFP4 delayed-amax rings at resolution jump so 384^2 history doesn't clip 512^2 step 1!
+        nvfp4_ring_resets = handle.reset_nvfp4_amax_rings()
         c_before_512 = dynamo_compile_count()
         c_after_512_warmup = 0
         stage2_steady_recompiles = 0
@@ -1906,7 +2388,7 @@ def run_full_lifecycle_verification(
                 losses.append(loss_val)
             sprint_cooldown_recompiles = dynamo_compile_count() - c_before_sprint_cd
 
-        # --- Phase 4: Step-90% FP8 -> BF16 AND NVFP4 -> BF16 cooldown -> 0 recompiles! ---
+        # --- Phase 4: Step-90% FP8 -> BF16 AND NVFP4/NVFP4-QKV -> BF16 cooldown -> 0 recompiles! ---
         c_before_cooldown = dynamo_compile_count()
         cooldown_info = handle.set_cooldown_bf16(enabled=False, flush_okls=True)
         for i in range(cooldown_steps):
@@ -1952,6 +2434,7 @@ def run_full_lifecycle_verification(
             "all_finite": all(math.isfinite(x) for x in losses),
             "losses": [round(x, 6) for x in losses],
             "n_groupnorms": int(n_groupnorms),
+            "nvfp4_ring_resets": nvfp4_ring_resets,
             "stage1_steady_recompiles": int(stage1_steady_recompiles),
             "progres_compile_delta": int(progres_compile_delta),
             "stage2_steady_recompiles": int(stage2_steady_recompiles),
@@ -1989,6 +2472,7 @@ __all__ = [
     "ema_or_swa_eval_context",
     "evaluate_val_batches_eager",
     "load_stratified_val_batches",
+    "reset_nvfp4_amax_rings",
     "resize_vos_batch_hw",
     "resolve_preset_features",
     "run_full_lifecycle_verification",
