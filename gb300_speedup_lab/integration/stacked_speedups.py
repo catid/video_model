@@ -102,6 +102,13 @@ def _apply_fused_rmsnorm_qkv_mxfp8(ctx: SpeedupContext) -> None:
     ctx.meta["fused_rmsnorm_qkv_mxfp8"] = info
 
 
+def _apply_gdn2_fast(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.loss_corr.gdn2_fast import patch_gdn2_fast
+
+    n_patched = patch_gdn2_fast(ctx.model)
+    ctx.meta["gdn2_fast"] = {"patched": n_patched}
+
+
 def _apply_channels_last_1x1(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.compile_stem.regional_compile import patch_channels_last_1x1
 
@@ -227,7 +234,9 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "fused_relu2_mxfp8": _apply_fused_relu2_mxfp8,
         "fused_rmsnorm_qkv_mxfp8": _apply_fused_rmsnorm_qkv_mxfp8,
     },
-    "post_fp8_pre_partition": {},
+    "post_fp8_pre_partition": {
+        "gdn2_fast": _apply_gdn2_fast,
+    },
     "post_partition_pre_opt": {
         "channels_last_1x1": _apply_channels_last_1x1,
     },

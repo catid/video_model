@@ -1,0 +1,190 @@
+{
+  "gpu": "NVIDIA GB300",
+  "torch": "2.15.0+cu132",
+  "cuda": "13.2",
+  "cudnn": 92600,
+  "features": [
+    "gdn2_fast"
+  ],
+  "runs": {
+    "384": {
+      "img_size": 384,
+      "batch_size": 4,
+      "t_len": 8,
+      "warmup_steps": 8,
+      "timed_steps": 20,
+      "warmup_wall_s": 12.664,
+      "timed_wall_s": 3.432,
+      "features": [
+        "gdn2_fast"
+      ],
+      "model_info": {
+        "preset": "corrgdn2_v2_2048_l8",
+        "params_total": 396592839,
+        "params_m": 396.59,
+        "fp8_converted_layers": 48,
+        "ema_update_every": 1,
+        "compile_setup_s": 0.0
+      },
+      "data_source": "synthetic_realistic_occ20",
+      "peak_vram_gib": 42.889,
+      "peak_reserved_gib": 56.889,
+      "clips_per_sec": 24.26,
+      "loss_first": 1.28243,
+      "loss_last": 0.46736,
+      "loss_all_finite": true,
+      "phases": {
+        "total_ms": {
+          "med": 164.89,
+          "p90": 195.332,
+          "p10": 163.79,
+          "mean": 171.083
+        },
+        "model_fwd_ms": {
+          "med": 56.786,
+          "p90": 57.559,
+          "p10": 56.461,
+          "mean": 58.615
+        },
+        "stem_ms": {
+          "med": 9.065,
+          "p90": 9.291,
+          "p10": 8.972,
+          "mean": 9.248
+        },
+        "trunk_fwd_ms": {
+          "med": 36.153,
+          "p90": 36.567,
+          "p10": 35.88,
+          "mean": 37.222
+        },
+        "decoder_ms": {
+          "med": 11.574,
+          "p90": 11.649,
+          "p10": 11.523,
+          "mean": 12.145
+        },
+        "loss_fwd_ms": {
+          "med": 7.23,
+          "p90": 7.906,
+          "p10": 6.911,
+          "mean": 7.503
+        },
+        "bwd_ms": {
+          "med": 66.992,
+          "p90": 68.029,
+          "p10": 66.707,
+          "mean": 67.293
+        },
+        "zclip_ms": {
+          "med": 0.85,
+          "p90": 0.862,
+          "p10": 0.84,
+          "mean": 0.851
+        },
+        "opt_ms": {
+          "med": 26.28,
+          "p90": 29.397,
+          "p10": 26.182,
+          "mean": 30.568
+        },
+        "ema_ms": {
+          "med": 5.703,
+          "p90": 5.886,
+          "p10": 5.568,
+          "mean": 5.711
+        }
+      }
+    },
+    "512": {
+      "img_size": 512,
+      "batch_size": 4,
+      "t_len": 8,
+      "warmup_steps": 8,
+      "timed_steps": 20,
+      "warmup_wall_s": 2.219,
+      "timed_wall_s": 4.338,
+      "features": [
+        "gdn2_fast"
+      ],
+      "model_info": {
+        "preset": "corrgdn2_v2_2048_l8",
+        "params_total": 396592839,
+        "params_m": 396.59,
+        "fp8_converted_layers": 48,
+        "ema_update_every": 1,
+        "compile_setup_s": 0.0
+      },
+      "data_source": "synthetic_realistic_occ20",
+      "peak_vram_gib": 60.747,
+      "peak_reserved_gib": 74.74,
+      "clips_per_sec": 18.73,
+      "loss_first": 1.31271,
+      "loss_last": 0.48891,
+      "loss_all_finite": true,
+      "phases": {
+        "total_ms": {
+          "med": 213.611,
+          "p90": 214.485,
+          "p10": 212.791,
+          "mean": 216.341
+        },
+        "model_fwd_ms": {
+          "med": 67.073,
+          "p90": 67.569,
+          "p10": 66.666,
+          "mean": 67.088
+        },
+        "stem_ms": {
+          "med": 14.637,
+          "p90": 14.763,
+          "p10": 14.59,
+          "mean": 14.674
+        },
+        "trunk_fwd_ms": {
+          "med": 35.209,
+          "p90": 35.685,
+          "p10": 34.739,
+          "mean": 35.221
+        },
+        "decoder_ms": {
+          "med": 17.185,
+          "p90": 17.233,
+          "p10": 17.177,
+          "mean": 17.194
+        },
+        "loss_fwd_ms": {
+          "med": 3.962,
+          "p90": 3.973,
+          "p10": 3.946,
+          "mean": 3.961
+        },
+        "bwd_ms": {
+          "med": 108.908,
+          "p90": 109.276,
+          "p10": 108.108,
+          "mean": 108.803
+        },
+        "zclip_ms": {
+          "med": 0.852,
+          "p90": 0.858,
+          "p10": 0.845,
+          "mean": 0.852
+        },
+        "opt_ms": {
+          "med": 26.568,
+          "p90": 26.78,
+          "p10": 26.425,
+          "mean": 29.377
+        },
+        "ema_ms": {
+          "med": 5.719,
+          "p90": 5.858,
+          "p10": 5.506,
+          "mean": 5.697
+        }
+      }
+    }
+  },
+  "blended_40_60_ms": 194.123
+}
