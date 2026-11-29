@@ -44,7 +44,7 @@ import inspect
 import json
 import statistics
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -53,12 +53,16 @@ import torch
 from gb300_frontier_archs.miras_yaad_ettt import (
     audit_yaad_param_routing,
     build_corryaad_training_stack,
+    compile_yaad_inner_steps,
 )
 from gb300_frontier_archs.miras_yaad_ettt.yaad_cudagraph import (
     clear_corryaad_graphs,
     get_corryaad_cudagraph_stats,
     patch_corryaad_cudagraph,
 )
+from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
+from gb300_speedup_lab.fp8_trunk.asymkv_fused_mxfp8 import patch_asymkv_fused_mxfp8
+from gb300_speedup_lab.loss_corr.fused_gn_gelu import patch_fused_groupnorm_stem_decoder
 from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import (
     patch_hyena_wave3,
     patch_vos_loss_v2_wave3,
@@ -129,6 +133,7 @@ class YaadAblationArm:
     use_asymkv_fa3d: bool = False
     use_rmsnorm2d_stem_decoder: bool = False  # LOCKED False per #143 bisect (keep GroupNorm!)
     use_s8_yaad_cg: bool = False
+    use_s9_fused_gn_asymkv: bool = False
     attn_lr: float = 0.030
     attn_wd: float = 0.015
     aux_lr: float = 0.0009
@@ -216,6 +221,23 @@ YAAD_ABLATION_ARMS: dict[str, YaadAblationArm] = {
         averager_mode="paired",
         use_asymkv_fa3d=True,
         use_s8_yaad_cg=True,
+        attn_wd=0.008,
+        aux_lr=0.00135,
+    ),
+    "yaad_arm6_s9_fused_asymkv_gn": YaadAblationArm(
+        name="yaad_arm6_s9_fused_asymkv_gn",
+        description=(
+            "Capstone S9 + YaadCUDAGraph + P1-K6 Lossless GroupNorm + FusedAsymKV(min_hw=24) on "
+            "corryaad_ettt_2048_l8 (original GroupNorm intact, 0 RMSNorm2D): S8 + P1-K6 fused_gn_gelu + "
+            "asymkv_fused_mxfp8(min_hw=24) + YaadCUDAGraph + cosWSD(0.30, min=0.00) + attn_wd=0.008 / "
+            "aux_lr=1.35e-3 + 256^2->384^2->512^2 T=8 + R7-3A vis TF + paired EMA/SWA"
+        ),
+        curriculum=_THREE_STAGE_SAFE_T8,
+        schedule_name="cos_wsd_30_d2z",
+        averager_mode="paired",
+        use_asymkv_fa3d=True,
+        use_s8_yaad_cg=True,
+        use_s9_fused_gn_asymkv=True,
         attn_wd=0.008,
         aux_lr=0.00135,
     ),
@@ -354,12 +376,32 @@ def _build_yaad_arm_stack(
         averager_mode=arm.averager_mode,
         hyena_backend="triton",
         grad_checkpoint=False,
-        compile_regions=True,
+        compile_regions=(not arm.use_s9_fused_gn_asymkv),
     )
-    if arm.use_asymkv_fa3d:
+    if arm.use_s9_fused_gn_asymkv:
+        gn_rep = patch_fused_groupnorm_stem_decoder(stack["raw_model"])
+        asym_rep = patch_asymkv_fused_mxfp8(stack["raw_model"], min_hw=24, fuse_norm2=True)
+        stack["asymkv_min24_guarded"] = int(asym_rep.get("mixers_patched", 0))
+        assert int(gn_rep.patched_groupnorms) > 0, f"Expected fused_gn_gelu to patch GroupNorms, got {gn_rep}"
+        stack["s9_info"] = {
+            "fused_gn_gelu": asdict(gn_rep),
+            "asymkv_fused_mxfp8": dict(asym_rep),
+        }
+        # Strict invariant: original nn.GroupNorm intact, ZERO RMSNorm2D!
+        n_gn = sum(1 for m in stack["raw_model"].modules() if isinstance(m, torch.nn.GroupNorm))
+        n_rms2d = sum(
+            1 for m in stack["raw_model"].modules() if type(m).__name__ == "RMSNorm2D"
+        )
+        assert n_gn > 0 and n_rms2d == 0, f"GroupNorm invariant violated: n_gn={n_gn}, n_rms2d={n_rms2d}"
+        stack["s9_info"]["n_groupnorm"] = n_gn
+        stack["s9_info"]["n_rmsnorm2d"] = n_rms2d
+    elif arm.use_asymkv_fa3d:
         stack["asymkv_min24_guarded"] = _guard_asymkv_min_grid_hw(stack["raw_model"], min_hw=24)
+        stack["s9_info"] = None
     else:
         stack["asymkv_min24_guarded"] = 0
+        stack["s9_info"] = None
+
     if arm.use_s8_yaad_cg:
         stack["hyena_wave3_patched"] = patch_hyena_wave3(stack["raw_model"])
         stack["criterion"] = patch_vos_loss_v2_wave3(
@@ -369,6 +411,17 @@ def _build_yaad_arm_stack(
             max_graph_entries=2,
             device=device,
         )
+        if arm.use_s9_fused_gn_asymkv:
+            stack["model"], stack["criterion"] = apply_regional_compile(
+                stack["raw_model"],
+                stack["criterion"],
+                mode="default",
+                dynamic=False,
+                fullgraph=True,
+                compile_gdn2_prologue=False,
+                patch_1x1_channels_last=False,
+            )
+            compile_yaad_inner_steps(stack["raw_model"], mode="default", fullgraph=True)
         stack["yaad_cg_info"] = patch_corryaad_cudagraph(
             stack["raw_model"],
             num_warmup_iters=2,
@@ -751,6 +804,8 @@ def run_yaad_arm(
         "use_asymkv_fa3d": arm.use_asymkv_fa3d,
         "use_rmsnorm2d_stem_decoder": arm.use_rmsnorm2d_stem_decoder,
         "use_s8_yaad_cg": arm.use_s8_yaad_cg,
+        "use_s9_fused_gn_asymkv": arm.use_s9_fused_gn_asymkv,
+        "s9_info": stack["s9_info"],
         "total_steps": total_steps,
         "train_s": round(train_s, 3),
         "wall_s": round(time.perf_counter() - t_wall0, 3),
@@ -797,8 +852,8 @@ def _dry_run() -> None:
             for r in geom
         )
         print(
-            f"  [Arm] {name:32s} | s8_cg={str(arm.use_s8_yaad_cg):5s} | asymkv={str(arm.use_asymkv_fa3d):5s} | "
-            f"{arm.schedule_name:15s} | wd={arm.attn_wd:.3f} aux_lr={arm.aux_lr:.5f} | {stages_s} [MXFP8 OK]"
+            f"  [Arm] {name:32s} | s8_cg={str(arm.use_s8_yaad_cg):5s} | s9={str(arm.use_s9_fused_gn_asymkv):5s} | "
+            f"asymkv={str(arm.use_asymkv_fa3d):5s} | {arm.schedule_name:15s} | wd={arm.attn_wd:.3f} aux_lr={arm.aux_lr:.5f} | {stages_s} [MXFP8 OK]"
         )
 
 
