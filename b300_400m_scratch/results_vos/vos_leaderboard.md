@@ -9,7 +9,8 @@ All throughput metrics use **strict harmonic steady-state rates** (`clips_per_st
   - **Per-Dataset J&F:** `DAVIS17=69.02%` (`g6e_full_8` `69.82%`) | `SA-V=49.64%` | `LVOS v2=50.36%` | `Occ F1=87.62%`
   - **Efficiency:** `active=611.4s` (`total=668.9s` incl. `57.5s` JIT; `4,125` steps), `209.8 clips/s` (`1678 fr/s`), `40.1 GiB` VRAM, `0` spikes
   - **Gen 6C Bridge (`v4` iso-dataset):** `g6e_full_1_v4_gen6c2_ctrl` (`corrgdn2_v2_2048_l8`, `v4`) reached **`54.54%`** EMA (`+1.78 pp` over Gen 6C `#1` `gen6c_2` `52.76%`, `+1,172` steps, `-13.5 GiB` VRAM)
-- **Integrity:** Total runs=`184` | Frozen Val SHA-256(s)=`['4484cfb5c484']` | Timing `sum_ratio <= 1.05`: **PASS (0 violations)** | Full Gen 6E Audit: [`docs/gen6e_full_audit.md`](../docs/gen6e_full_audit.md)
+- **120.0 s Screen Leader (Gen 7A):** `g7a_6_dense_ic2_devos_lunc` **`47.59%`** Pri EMA (`48.71%` RZ+HMM, `50.99%` F, `26.62%` `reapp_J`) & `g7a_3_ps4x_orig_gn` **`1,000` steps** / **`47.51%`** EMA / **`47.59%`** Raw / **`47.99%`** Occ@50 / **`48.43%`** S2L+HMM / **`70.81%`** Cust Macro (**`73.05%`** Cust RZ) / **`35.58 GiB`** VRAM (`+1.26–1.34 pp` over Gen 6E Screen `#1` `46.25%`)
+- **Integrity:** Total runs=`194` | Frozen Val SHA-256(s)=`['4484cfb5c484']` | Timing `sum_ratio <= 1.05`: **PASS (0 violations)** | Audits: [`docs/gen6e_full_audit.md`](../docs/gen6e_full_audit.md) | [`docs/gen7a_screen_audit.md`](../docs/gen7a_screen_audit.md)
 
 ## Phase `gen6e_full` — Consolidated `8 × 600.0 s` Mega-Showdown (Sorted by Primary `EMA J&F`)
 
@@ -253,6 +254,21 @@ All throughput metrics use **strict harmonic steady-state rates** (`clips_per_st
 | 5 | `g6e_full_6_m3_asym_2tap_v6b` | `corrgdn2_m3_3to1_asym_2tap_2048_l8` (`396.1M`) | HybOpt v3 | 817.0 | 3,766 | **55.46%** | **55.80%** | 54.97% | **75.80%** | 52.08% | 58.85% | 68.62% | 48.50% | 49.27% | 88.41% | 159.7 | 200.4 | 40.1 | 1 |
 | 6 | `g6e_full_7_m3_asym_mfbank_v6b` | `corrgdn2_m3_3to1_asym_mfbank_gn_2048_l8` (`397.6M`) | HybOpt v3 | 660.3 | 3,557 | **55.19%** | **55.49%** | 54.76% | **76.00%** | 51.82% | 58.55% | 68.10% | 49.25% | 48.21% | 88.65% | 181.9 | 175.9 | 41.3 | 0 |
 
+## Phase `gen7a_screen` — Dataset `v6b_lvos` (`+ v7_t16_real` on `g7a_8/9`, 10 runs, `120.0 s`, sorted by `EMA J&F`)
+
+| Rank | Run | Shape (`Params`) | Optimizer | Wall (s) | Steps | **EMA J&F** | **Occ-Gated EMA J&F** | Raw J&F | **S2L+HMM** | **ROI-Zoom+HMM** | Custom EMA J&F (`Cust RZ`) | J | F | DAVIS17 | SA-V | LVOS v2 | Occ F1 | Clips/s | Step (ms) | VRAM (GB) | Spikes |
+|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1** | **`g7a_6_dense_ic2_devos_lunc`** | `corrgdn2_3to1_asym_mfbank_2tap_ic2_2048_l8` (`396.5M`) | HybOpt v3 | 251.0 | 794 | **47.59%** | **47.80%** | 47.09% | 48.42% | **48.71%** | 69.23% (72.32%) | 44.20% | **50.99%** | 59.04% | 43.33% | 40.40% | 87.46% | 141.1 | 226.8 | 41.9 | 0 |
+| **2** | **`g7a_3_ps4x_orig_gn`** | `corrgdn2_3to1_asym_mfbank_ps4x_2048_l8` (`395.9M`) | HybOpt v3 | 178.3 | **1,000** | **47.51%** | **47.99%** | **47.59%** | **48.43%** | 48.55% | **70.81%** (**73.05%**) | 44.25% | 50.77% | **59.43%** | 42.79% | 40.30% | 86.62% | **224.0** | **142.9** | **35.6** | 0 |
+| 3 | `g7a_0_v7_lossless_ctrl` | `corrgdn2_3to1_asym_mfbank_2tap_2048_l8` (`395.9M`) | HybOpt v3 | 148.1 | 884 | **47.47%** | **47.66%** | 47.14% | 48.30% | 48.70% | 69.88% (72.03%) | **44.36%** | 50.57% | 58.66% | 42.75% | **40.99%** | 87.76% | 216.4 | 147.9 | 40.2 | 0 |
+| 4 | `g7a_2_w32b_stagger_tz10` | `corrgdn2_3to1_asym_mfbank_2tap_2048_l8` (`395.9M`) | HybOpt v3 | 169.1 | 890 | **46.99%** | **47.28%** | 46.81% | 48.12% | 47.97% | 69.94% (72.19%) | 43.92% | 50.06% | 58.02% | 42.70% | 40.26% | 87.54% | 219.8 | 145.6 | 40.2 | 0 |
+| 5 | `g7a_8_dense_stage4_t16_real70` | `corrgdn2_3to1_asym_mfbank_2tap_2048_l8` (`395.9M`) | HybOpt v3 | 178.4 | 719 | **46.74%** | **47.00%** | 46.66% | 47.22% | 47.79% | 68.40% (69.87%) | 43.93% | 49.55% | 57.48% | **44.43%** | 38.30% | 83.34% | 162.4 | 197.0 | 69.4 | 0 |
+| 6 | `g7a_5_sprint_2h2g4a_cd20` | `corrgdn2_sprint_2h2g4a_mfbank_2tap_2048_l8` (`395.7M`) | HybOpt v3 | 167.8 | 855 | **46.63%** | **47.01%** | 46.32% | 47.65% | 47.99% | 69.60% (72.22%) | 43.55% | 49.71% | 57.29% | 42.24% | 40.36% | 87.95% | 209.6 | 152.7 | 40.5 | 0 |
+| 7 | `g7a_9_sprint_3to1_stage4_t16` | `corrgdn2_sprint_3to1_mfbank_2tap_2048_l8` (`395.9M`) | HybOpt v3 | 179.8 | 687 | **46.57%** | **46.80%** | 46.12% | 47.30% | 47.78% | 67.78% (70.47%) | 43.67% | 49.47% | 56.73% | 44.25% | 38.74% | 83.94% | 139.1 | 230.1 | 70.7 | 0 |
+| 8 | `g7a_1_sprint_2h2g4a_fp8_sdpa` | `corrgdn2_sprint_2h2g4a_mfbank_2tap_2048_l8` (`395.7M`) | HybOpt v3 | 185.2 | 842 | **46.47%** | **46.70%** | 46.40% | 47.36% | 47.89% | 69.17% (72.02%) | 43.23% | 49.71% | 57.34% | 42.99% | 39.09% | 87.84% | 192.7 | 166.1 | 40.5 | 0 |
+| 9 | `g7a_7_sprint_3to1_ic2_devos` | `corrgdn2_sprint_3to1_mfbank_2tap_ic2_2048_l8` (`396.5M`) | HybOpt v3 | 170.3 | 720 | **46.27%** | **46.20%** | 46.10% | 47.16% | 47.60% | 69.74% (72.65%) | 43.12% | 49.42% | 57.11% | 41.84% | 39.87% | 86.58% | 174.8 | 183.1 | 42.5 | 0 |
+| 10 | `g7a_4_sprint_3to1_cd20` | `corrgdn2_sprint_3to1_mfbank_2tap_2048_l8` (`395.9M`) | HybOpt v3 | 166.3 | 813 | **45.99%** | **46.45%** | 45.96% | 46.99% | 47.40% | 69.33% (72.08%) | 43.01% | 48.96% | 57.21% | 41.49% | 39.26% | **88.51%** | 200.7 | 159.5 | 40.5 | 0 |
+
 ## Step Timing Breakdown & Hook-Accounting Audit (`sum_ratio <= 1.05`)
 
 | Run | Step (ms) | Data | Fwd | Bwd+AR | Opt Stats | Opt Decomp | Opt Apply | Opt Sync | Opt Aux | EMA | `sum_ratio` | Clips/s | Frames/s |
@@ -441,3 +457,13 @@ All throughput metrics use **strict harmonic steady-state rates** (`clips_per_st
 | `g6e_7_3to1_mfbank_2tap` | 174.84 | 1.90 | 57.33 | 110.22 | 1.00 | 3.22 | 1.09 | 0.66 | 1.21 | 0.00 | 0.9977 (OK) | 183.0 | 1464 |
 | `g6e_3_3to1_mfbank_gn` | 192.76 | 2.24 | 60.33 | 124.51 | 1.01 | 3.22 | 1.10 | 0.80 | 1.26 | 0.00 | 0.9978 (OK) | 166.0 | 1328 |
 | `g6e_6_m3_3to1_mfbank_gn` | 210.29 | 1.87 | 65.61 | 136.72 | 1.10 | 3.38 | 1.17 | 1.01 | 1.37 | 0.00 | 0.9980 (OK) | 152.2 | 1217 |
+| `g7a_6_dense_ic2_devos_lunc` | 226.81 | 2.73 | 104.22 | 118.12 | 1.05 | 2.06 | 1.03 | 1.43 | 2.63 | 0.00 | 0.9979 (OK) | 141.1 | 1129 |
+| `g7a_3_ps4x_orig_gn` | 142.86 | 2.48 | 55.50 | 83.22 | 1.04 | 2.05 | 1.02 | 1.63 | 2.58 | 0.00 | 0.9966 (OK) | 224.0 | 1792 |
+| `g7a_0_v7_lossless_ctrl` | 147.88 | 1.56 | 57.96 | 86.91 | 1.03 | 2.07 | 1.02 | 1.69 | 2.63 | 0.00 | 0.9972 (OK) | 216.4 | 1731 |
+| `g7a_2_w32b_stagger_tz10` | 145.59 | 2.06 | 58.48 | 83.38 | 0.58 | 5.40 | 0.93 | 1.46 | 2.37 | 0.00 | 0.9970 (OK) | 219.8 | 1758 |
+| `g7a_8_dense_stage4_t16_real70` | 197.00 | 3.22 | 84.23 | 107.77 | 1.04 | 2.09 | 1.03 | 1.23 | 2.61 | 0.00 | 0.9975 (OK) | 162.4 | 1299 |
+| `g7a_5_sprint_2h2g4a_cd20` | 152.70 | 2.47 | 61.91 | 86.51 | 1.06 | 2.10 | 1.05 | 1.92 | 2.71 | 0.00 | 0.9971 (OK) | 209.6 | 1676 |
+| `g7a_9_sprint_3to1_stage4_t16` | 230.10 | 2.92 | 96.19 | 128.90 | 1.06 | 2.08 | 1.04 | 2.22 | 2.69 | 0.00 | 0.9978 (OK) | 139.1 | 1113 |
+| `g7a_1_sprint_2h2g4a_fp8_sdpa` | 166.08 | 4.69 | 68.43 | 90.58 | 1.01 | 2.03 | 1.02 | 1.55 | 2.42 | 0.00 | 0.9961 (OK) | 192.7 | 1541 |
+| `g7a_7_sprint_3to1_ic2_devos` | 183.09 | 4.76 | 76.63 | 99.49 | 1.05 | 2.09 | 1.06 | 2.78 | 2.70 | 0.00 | 0.9972 (OK) | 174.8 | 1398 |
+| `g7a_4_sprint_3to1_cd20` | 159.47 | 1.84 | 63.39 | 92.42 | 1.05 | 2.08 | 1.03 | 2.69 | 2.70 | 0.00 | 0.9972 (OK) | 200.7 | 1605 |
