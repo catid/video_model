@@ -69,6 +69,7 @@ _INSTANCE_CACHE_ATTRS: tuple[str, ...] = (
     "_rope_tables",
     "_asym_rope_tables",
     "_grid_cache",
+    "_ptr_grid_cache",
     "_causal_mask_cache",
     "_rope_cache",
     "_coord_cache",
