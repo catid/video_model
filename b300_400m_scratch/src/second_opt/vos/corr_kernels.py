@@ -427,6 +427,351 @@ if _HAS_TRITON:
                 tl.store(dpa_ptr + out_base + c_offs[None, :], acc_a, mask=cm)
                 tl.store(dpb_ptr + out_base + c_offs[None, :], acc_b, mask=cm)
 
+    @triton.jit
+    def _local_corr2d_tc_fwd_kernel(
+        pa_ptr,                         # [N, H, W, C] contiguous
+        pb_ptr,                         # [N, H, W, C] contiguous
+        c2d_ptr,                        # [N, H, W, K2] contiguous
+        H, W, C,
+        RADIUS: tl.constexpr,
+        K_SZ: tl.constexpr,
+        BLOCK_W: tl.constexpr,          # 32
+        W_HALO_PAD: tl.constexpr,       # 64 (>= BLOCK_W + 2*RADIUS for R <= 4)
+        BLOCK_C: tl.constexpr,          # 64 -> zero register spills, fast JIT, arbitrary C!
+        SAME_TEMPORAL: tl.constexpr,
+        T_LEN: tl.constexpr,
+        PREC: tl.constexpr,
+    ):
+        """Blackwell Tensor-Core banded halo 2D correlation: C-tiled (`BLOCK_C=64`) zero-spill TC!"""
+        pid_n = tl.program_id(0).to(tl.int64)
+        pid_h = tl.program_id(1).to(tl.int64)
+        pid_w = tl.program_id(2).to(tl.int64)
+
+        H64 = tl.full((), H, tl.int64)
+        W64 = tl.full((), W, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        K2_64 = tl.full((), K_SZ * K_SZ, tl.int64)
+
+        if SAME_TEMPORAL:
+            b_idx = pid_n // T_LEN
+            t_idx = pid_n % T_LEN
+            n_a = b_idx * T_LEN + tl.maximum(t_idx - 1, 0)
+            n_b = pid_n
+        else:
+            n_a = pid_n
+            n_b = pid_n
+
+        i_offs = tl.arange(0, BLOCK_W).to(tl.int64)
+        j_offs = tl.arange(0, W_HALO_PAD).to(tl.int64)
+
+        w0 = pid_w * BLOCK_W
+        w_offs = w0 + i_offs
+        w_mask = w_offs < W64
+
+        a_base = (n_a * H64 + pid_h) * W64 * C64 + w_offs[:, None] * C64
+        c2d_base = (pid_n * H64 + pid_h) * W64 * K2_64 + w_offs * K2_64
+
+        wb_offs = (w0 - RADIUS) + j_offs
+        wb_ok = (wb_offs >= 0) & (wb_offs < W64)
+        wb_safe = tl.maximum(tl.minimum(wb_offs, W64 - 1), 0)
+
+        v_idx = j_offs[None, :] - i_offs[:, None]
+        s_store_mask = w_mask[:, None] & (v_idx >= 0) & (v_idx < K_SZ)
+        v_safe = tl.maximum(tl.minimum(v_idx, K_SZ - 1), 0)
+
+        for u in range(0, K_SZ):
+            hb = pid_h + (u - RADIUS)
+            h_ok = (hb >= 0) & (hb < H64)
+            S = tl.zeros((BLOCK_W, W_HALO_PAD), dtype=tl.float32)
+            if h_ok:
+                b_row = (n_b * H64 + hb) * W64 * C64
+                for c0 in range(0, C, BLOCK_C):
+                    c_offs = tl.full((), 1, tl.int64) * c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+                    c_in = c_offs < C64
+                    a_tile = tl.load(pa_ptr + a_base + c_offs[None, :], mask=w_mask[:, None] & c_in[None, :], other=0.0)
+                    b_halo = tl.load(
+                        pb_ptr + b_row + wb_safe[:, None] * C64 + c_offs[None, :],
+                        mask=wb_ok[:, None] & c_in[None, :],
+                        other=0.0,
+                    )
+                    S += tl.dot(a_tile, tl.trans(b_halo), input_precision=PREC)
+            tl.store(c2d_ptr + c2d_base[:, None] + (u * K_SZ + v_safe), S, mask=s_store_mask)
+
+    @triton.jit
+    def _gather_3x3_4d_coalesced_fwd_kernel(
+        c2d_ptr,                        # [N, H, W, K2] contiguous
+        c4d_ptr,                        # [N, H, W, K2 * 9] contiguous
+        H, W, K2,
+        BLOCK_OUT: tl.constexpr,        # next_pow2(9 * K2)
+    ):
+        """100% unit-stride coalesced `c4d` write (eliminates 9x stride-9 scatter amplification!)."""
+        pid_n = tl.program_id(0).to(tl.int64)
+        pid_hw = tl.program_id(1).to(tl.int64)
+        H64 = tl.full((), H, tl.int64)
+        W64 = tl.full((), W, tl.int64)
+        K2_64 = tl.full((), K2, tl.int64)
+        out_dim = K2_64 * 9
+
+        h = pid_hw // W64
+        w = pid_hw % W64
+        out_offs = tl.arange(0, BLOCK_OUT).to(tl.int64)
+        om = out_offs < out_dim
+
+        k_idx = out_offs // 9
+        slot = out_offs - k_idx * 9
+        dh = slot // 3 - 1
+        dw = slot - (slot // 3) * 3 - 1
+
+        hn = h + dh
+        wn = w + dw
+        valid = om & (hn >= 0) & (hn < H64) & (wn >= 0) & (wn < W64)
+        hn_s = tl.maximum(tl.minimum(hn, H64 - 1), 0)
+        wn_s = tl.maximum(tl.minimum(wn, W64 - 1), 0)
+
+        vals = tl.load(c2d_ptr + ((pid_n * H64 + hn_s) * W64 + wn_s) * K2_64 + k_idx, mask=valid, other=0.0)
+        out_base = (pid_n * H64 * W64 + pid_hw) * out_dim
+        tl.store(c4d_ptr + out_base + out_offs, vals, mask=om)
+
+    @triton.jit
+    def _local_corr2d_tc_bwd_kernel(
+        pa_ptr, pb_ptr, dc2d_ptr,
+        dpa_ptr, dpb_ptr,
+        H, W, C, n_c_tiles,
+        RADIUS: tl.constexpr,
+        K_SZ: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        W_HALO_PAD: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        SAME_TEMPORAL: tl.constexpr,
+        T_LEN: tl.constexpr,
+        PREC: tl.constexpr,
+    ):
+        """Zero-atomic C-parallelized Tensor-Core banded halo backward: 1-load banded `G_fwd`/`G_rev`!"""
+        pid_n = tl.program_id(0).to(tl.int64)
+        pid_h = tl.program_id(1).to(tl.int64)
+        pid_wc = tl.program_id(2).to(tl.int64)
+
+        n_ct = tl.full((), n_c_tiles, tl.int64)
+        pid_w = pid_wc // n_ct
+        pid_c = pid_wc % n_ct
+
+        H64 = tl.full((), H, tl.int64)
+        W64 = tl.full((), W, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        K2_64 = tl.full((), K_SZ * K_SZ, tl.int64)
+
+        i_offs = tl.arange(0, BLOCK_W).to(tl.int64)
+        j_offs = tl.arange(0, W_HALO_PAD).to(tl.int64)
+        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        c_in = c_offs < C64
+
+        w0 = pid_w * BLOCK_W
+        w_offs = w0 + i_offs
+        w_mask = w_offs < W64
+        out_base = (pid_n * H64 + pid_h) * W64 * C64 + w_offs[:, None] * C64
+        cm = w_mask[:, None] & c_in[None, :]
+
+        wh_offs = (w0 - RADIUS) + j_offs
+        wh_ok = (wh_offs >= 0) & (wh_offs < W64)
+        wh_safe = tl.maximum(tl.minimum(wh_offs, W64 - 1), 0)
+
+        v_fwd = j_offs[None, :] - i_offs[:, None]
+        fwd_mask = w_mask[:, None] & (v_fwd >= 0) & (v_fwd < K_SZ)
+        v_fwd_s = tl.maximum(tl.minimum(v_fwd, K_SZ - 1), 0)
+
+        v_rev = i_offs[:, None] + (2 * RADIUS) - j_offs[None, :]
+        rev_mask_base = w_mask[:, None] & wh_ok[None, :] & (v_rev >= 0) & (v_rev < K_SZ)
+        v_rev_s = tl.maximum(tl.minimum(v_rev, K_SZ - 1), 0)
+
+        if SAME_TEMPORAL:
+            b_idx = pid_n // T_LEN
+            t_idx = pid_n % T_LEN
+            n_prev = b_idx * T_LEN + tl.maximum(t_idx - 1, 0)
+            n_next = b_idx * T_LEN + tl.minimum(t_idx + 1, T_LEN - 1)
+            has_next = t_idx < (T_LEN - 1)
+            is_t0 = t_idx == 0
+
+            acc = tl.zeros((BLOCK_W, BLOCK_C), dtype=tl.float32)
+
+            for u in range(0, K_SZ):
+                ho = pid_h - (u - RADIUS)
+                if (ho >= 0) & (ho < H64):
+                    pa_row = (n_prev * H64 + ho) * W64 * C64
+                    dc_row = (pid_n * H64 + ho) * W64 * K2_64
+                    pa_halo = tl.load(
+                        pa_ptr + pa_row + wh_safe[:, None] * C64 + c_offs[None, :],
+                        mask=wh_ok[:, None] & c_in[None, :],
+                        other=0.0,
+                    )
+                    G_rev = tl.load(
+                        dc2d_ptr + dc_row + wh_safe[None, :] * K2_64 + (u * K_SZ + v_rev_s),
+                        mask=rev_mask_base,
+                        other=0.0,
+                    ).to(pa_halo.dtype)
+                    acc += tl.dot(G_rev, pa_halo, input_precision=PREC)
+
+            if is_t0:
+                dc_self = (pid_n * H64 + pid_h) * W64 * K2_64 + w_offs[:, None] * K2_64
+                for u in range(0, K_SZ):
+                    hb = pid_h + (u - RADIUS)
+                    if (hb >= 0) & (hb < H64):
+                        pb_row = (pid_n * H64 + hb) * W64 * C64
+                        pb_halo = tl.load(
+                            pb_ptr + pb_row + wh_safe[:, None] * C64 + c_offs[None, :],
+                            mask=wh_ok[:, None] & c_in[None, :],
+                            other=0.0,
+                        )
+                        G_fwd = tl.load(
+                            dc2d_ptr + dc_self + (u * K_SZ + v_fwd_s),
+                            mask=fwd_mask,
+                            other=0.0,
+                        ).to(pb_halo.dtype)
+                        acc += tl.dot(G_fwd, pb_halo, input_precision=PREC)
+
+            if has_next:
+                dc_nxt = (n_next * H64 + pid_h) * W64 * K2_64 + w_offs[:, None] * K2_64
+                for u in range(0, K_SZ):
+                    hb = pid_h + (u - RADIUS)
+                    if (hb >= 0) & (hb < H64):
+                        pb_row = (n_next * H64 + hb) * W64 * C64
+                        pb_halo = tl.load(
+                            pb_ptr + pb_row + wh_safe[:, None] * C64 + c_offs[None, :],
+                            mask=wh_ok[:, None] & c_in[None, :],
+                            other=0.0,
+                        )
+                        G_fwd = tl.load(
+                            dc2d_ptr + dc_nxt + (u * K_SZ + v_fwd_s),
+                            mask=fwd_mask,
+                            other=0.0,
+                        ).to(pb_halo.dtype)
+                        acc += tl.dot(G_fwd, pb_halo, input_precision=PREC)
+
+            tl.store(dpa_ptr + out_base + c_offs[None, :], acc, mask=cm)
+        else:
+            acc_a = tl.zeros((BLOCK_W, BLOCK_C), dtype=tl.float32)
+            acc_b = tl.zeros((BLOCK_W, BLOCK_C), dtype=tl.float32)
+            dc_self = (pid_n * H64 + pid_h) * W64 * K2_64 + w_offs[:, None] * K2_64
+            for u in range(0, K_SZ):
+                du = u - RADIUS
+                hb = pid_h + du
+                if (hb >= 0) & (hb < H64):
+                    pb_row = (pid_n * H64 + hb) * W64 * C64
+                    pb_halo = tl.load(
+                        pb_ptr + pb_row + wh_safe[:, None] * C64 + c_offs[None, :],
+                        mask=wh_ok[:, None] & c_in[None, :],
+                        other=0.0,
+                    )
+                    G_fwd = tl.load(
+                        dc2d_ptr + dc_self + (u * K_SZ + v_fwd_s),
+                        mask=fwd_mask,
+                        other=0.0,
+                    ).to(pb_halo.dtype)
+                    acc_a += tl.dot(G_fwd, pb_halo, input_precision=PREC)
+
+                ho = pid_h - du
+                if (ho >= 0) & (ho < H64):
+                    pa_row = (pid_n * H64 + ho) * W64 * C64
+                    dc_row = (pid_n * H64 + ho) * W64 * K2_64
+                    pa_halo = tl.load(
+                        pa_ptr + pa_row + wh_safe[:, None] * C64 + c_offs[None, :],
+                        mask=wh_ok[:, None] & c_in[None, :],
+                        other=0.0,
+                    )
+                    G_rev = tl.load(
+                        dc2d_ptr + dc_row + wh_safe[None, :] * K2_64 + (u * K_SZ + v_rev_s),
+                        mask=rev_mask_base,
+                        other=0.0,
+                    ).to(pa_halo.dtype)
+                    acc_b += tl.dot(G_rev, pa_halo, input_precision=PREC)
+
+            tl.store(dpa_ptr + out_base + c_offs[None, :], acc_a, mask=cm)
+            tl.store(dpb_ptr + out_base + c_offs[None, :], acc_b, mask=cm)
+
+    def _local_4d_corr_fast_fwd_impl(
+        phi_a: torch.Tensor, phi_b: torch.Tensor,
+        radius: int, same_temporal: bool, t_len: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        N, H, W, C = phi_a.shape
+        k_sz = 2 * radius + 1
+        k2 = k_sz * k_sz
+        comp_dtype = torch.get_autocast_dtype("cuda") if (phi_a.is_cuda and torch.is_autocast_enabled("cuda")) else phi_a.dtype
+        pa = phi_a.to(dtype=comp_dtype).contiguous()
+        pb = pa if same_temporal else phi_b.to(dtype=comp_dtype).contiguous()
+        c2d = torch.empty((N, H, W, k2), device=pa.device, dtype=pa.dtype)
+        c4d = torch.empty((N, H, W, 9 * k2), device=pa.device, dtype=pa.dtype)
+
+        BLOCK_W = 32
+        W_HALO_PAD = 64
+        BLOCK_C = 64 if C >= 64 else max(16, triton.next_power_of_2(C))
+        prec = _dot_prec(pa.dtype)
+        _local_corr2d_tc_fwd_kernel[(N, H, triton.cdiv(W, BLOCK_W))](
+            pa, pb, c2d, H, W, C,
+            RADIUS=radius, K_SZ=k_sz, BLOCK_W=BLOCK_W, W_HALO_PAD=W_HALO_PAD, BLOCK_C=BLOCK_C,
+            SAME_TEMPORAL=same_temporal, T_LEN=max(t_len, 1), PREC=prec, num_warps=4, num_stages=2,
+        )
+
+        BLOCK_OUT = triton.next_power_of_2(max(9 * k2, 32))
+        _gather_3x3_4d_coalesced_fwd_kernel[(N, H * W)](
+            c2d, c4d, H, W, k2, BLOCK_OUT=BLOCK_OUT, num_warps=4,
+        )
+        return c4d, c2d
+
+    def _local_4d_corr_fast_bwd_impl(
+        phi_a: torch.Tensor, phi_b: torch.Tensor,
+        dc4d: torch.Tensor, dc2d_ext: torch.Tensor, has_dc2d_ext: bool,
+        radius: int, same_temporal: bool, t_len: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        N, H, W, C = phi_a.shape
+        k_sz = 2 * radius + 1
+        k2 = k_sz * k_sz
+        comp_dtype = dc4d.dtype
+        pa = phi_a.to(dtype=comp_dtype).contiguous()
+        pb = pa if same_temporal else phi_b.to(dtype=comp_dtype).contiguous()
+        dc4dc = dc4d.contiguous()
+        dc2d = torch.empty((N, H, W, k2), device=pa.device, dtype=torch.float32)
+
+        BLOCK_K = triton.next_power_of_2(max(k2, 16))
+        _gather_3x3_4d_bwd_kernel[(N, H * W)](
+            dc4dc,
+            dc2d_ext.contiguous() if has_dc2d_ext else dc2d,
+            dc2d, H, W, k2,
+            HAS_DC2D_EXT=has_dc2d_ext, BLOCK_K=BLOCK_K, num_warps=2,
+        )
+
+        dpa = torch.empty((N, H, W, C), device=pa.device, dtype=phi_a.dtype)
+        dpb = pa.new_empty(0, dtype=phi_b.dtype) if same_temporal else torch.empty((N, H, W, C), device=pa.device, dtype=phi_b.dtype)
+        BLOCK_W = 32
+        W_HALO_PAD = 64
+        BLOCK_C = 64 if C >= 64 else max(16, triton.next_power_of_2(C))
+        n_c_tiles = triton.cdiv(C, BLOCK_C)
+        prec = _dot_prec(pa.dtype)
+        _local_corr2d_tc_bwd_kernel[(N, H, triton.cdiv(W, BLOCK_W) * n_c_tiles)](
+            pa, pb, dc2d, dpa, dpa if same_temporal else dpb,
+            H, W, C, n_c_tiles, RADIUS=radius, K_SZ=k_sz,
+            BLOCK_W=BLOCK_W, W_HALO_PAD=W_HALO_PAD, BLOCK_C=BLOCK_C,
+            SAME_TEMPORAL=same_temporal, T_LEN=max(t_len, 1), PREC=prec, num_warps=4, num_stages=2,
+        )
+        return dpa, dpb
+
+    class _Local4DCorrFastFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx: Any, phi_a, phi_b, radius: int, same_temporal: bool, t_len: int):
+            c4d, c2d = _local_4d_corr_fast_fwd_impl(phi_a, phi_b, radius, same_temporal, t_len)
+            ctx.save_for_backward(phi_a, phi_b)
+            ctx.meta = (radius, same_temporal, t_len)
+            return c4d, c2d
+
+        @staticmethod
+        def backward(ctx: Any, dc4d, dc2d_ext):
+            phi_a, phi_b = ctx.saved_tensors
+            radius, same_temporal, t_len = ctx.meta
+            has_ext = dc2d_ext is not None
+            ext_arg = dc2d_ext if has_ext else phi_a.new_empty(0)
+            dc4d_dt = dc2d_ext.dtype if (dc4d is None and has_ext) else (dc4d.dtype if dc4d is not None else phi_a.dtype)
+            dc4d_arg = dc4d if dc4d is not None else torch.zeros((phi_a.shape[0], phi_a.shape[1], phi_a.shape[2], 9 * (2 * radius + 1) ** 2), device=phi_a.device, dtype=dc4d_dt)
+            dpa, dpb = _local_4d_corr_fast_bwd_impl(phi_a, phi_b, dc4d_arg, ext_arg, has_ext, radius, same_temporal, t_len)
+            return dpa, (None if same_temporal else dpb), None, None, None
+
     @torch.library.custom_op("second_opt::local_4d_corr_v1_fwd", mutates_args=())
     def _local_4d_corr_v1_fwd_op(
         phi_a: torch.Tensor,            # [N, H, W, C] contiguous
@@ -435,29 +780,7 @@ if _HAS_TRITON:
         same_temporal: bool,
         t_len: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        N, H, W, C = phi_a.shape
-        k_sz = 2 * radius + 1
-        k2 = k_sz * k_sz
-        pa = phi_a.contiguous()
-        pb = pa if same_temporal else phi_b.contiguous()
-        c2d = torch.empty((N, H, W, k2), device=pa.device, dtype=pa.dtype)
-        c4d = torch.empty((N, H, W, 9 * k2), device=pa.device, dtype=pa.dtype)
-
-        BLOCK_W = 16 if W >= 16 else triton.next_power_of_2(max(W, 1))
-        BLOCK_C = min(256, triton.next_power_of_2(max(C, 16)))
-        _local_corr2d_fwd_kernel[(N, H, triton.cdiv(W, BLOCK_W))](
-            pa, pb, c2d,
-            H, W, C,
-            RADIUS=radius, K_SZ=k_sz,
-            BLOCK_W=BLOCK_W, BLOCK_C=BLOCK_C,
-            SAME_TEMPORAL=same_temporal, T_LEN=max(t_len, 1),
-            num_warps=4,
-        )
-        BLOCK_K = triton.next_power_of_2(max(k2, 16))
-        _gather_3x3_4d_fwd_kernel[(N, H * W)](
-            c2d, c4d, H, W, k2, BLOCK_K=BLOCK_K, num_warps=2,
-        )
-        return c4d, c2d
+        return _local_4d_corr_fast_fwd_impl(phi_a, phi_b, radius, same_temporal, t_len)
 
     @_local_4d_corr_v1_fwd_op.register_fake
     def _(phi_a, phi_b, radius, same_temporal, t_len):
@@ -479,38 +802,9 @@ if _HAS_TRITON:
         same_temporal: bool,
         t_len: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        N, H, W, C = phi_a.shape
-        k_sz = 2 * radius + 1
-        k2 = k_sz * k_sz
-        pa = phi_a.contiguous()
-        pb = pa if same_temporal else phi_b.contiguous()
-        dc4dc = dc4d.contiguous()
-        dc2d = torch.empty((N, H, W, k2), device=pa.device, dtype=torch.float32)
-
-        BLOCK_K = triton.next_power_of_2(max(k2, 16))
-        _gather_3x3_4d_bwd_kernel[(N, H * W)](
-            dc4dc,
-            dc2d_ext.contiguous() if has_dc2d_ext else dc2d,
-            dc2d,
-            H, W, k2,
-            HAS_DC2D_EXT=has_dc2d_ext,
-            BLOCK_K=BLOCK_K,
-            num_warps=2,
+        return _local_4d_corr_fast_bwd_impl(
+            phi_a, phi_b, dc4d, dc2d_ext, has_dc2d_ext, radius, same_temporal, t_len
         )
-
-        dpa = torch.empty_like(pa)
-        dpb = pa.new_empty(0) if same_temporal else torch.empty_like(pb)
-        BLOCK_W = 16 if W >= 16 else triton.next_power_of_2(max(W, 1))
-        BLOCK_C = min(128, triton.next_power_of_2(max(C, 16)))
-        _local_corr2d_bwd_kernel[(N, H, triton.cdiv(W, BLOCK_W))](
-            pa, pb, dc2d, dpa, dpa if same_temporal else dpb,
-            H, W, C,
-            RADIUS=radius, K_SZ=k_sz,
-            BLOCK_W=BLOCK_W, BLOCK_C=BLOCK_C,
-            SAME_TEMPORAL=same_temporal, T_LEN=max(t_len, 1),
-            num_warps=4,
-        )
-        return dpa, dpb
 
     @_local_4d_corr_v1_bwd_op.register_fake
     def _(phi_a, phi_b, dc4d, dc2d_ext, has_dc2d_ext, radius, same_temporal, t_len):
@@ -524,13 +818,15 @@ if _HAS_TRITON:
         ctx.save_for_backward(phi_a, phi_b)
         ctx.meta = (radius, same_temporal, t_len)
 
-    def _local_4d_bwd(ctx: Any, dc4d: torch.Tensor, dc2d_ext: torch.Tensor | None):
+    def _local_4d_bwd(ctx: Any, dc4d: torch.Tensor | None, dc2d_ext: torch.Tensor | None):
         phi_a, phi_b = ctx.saved_tensors
         radius, same_temporal, t_len = ctx.meta
         has_ext = dc2d_ext is not None
         ext_arg = dc2d_ext if dc2d_ext is not None else phi_a.new_empty(0)
+        dc4d_dt = dc2d_ext.dtype if (dc4d is None and has_ext) else (dc4d.dtype if dc4d is not None else phi_a.dtype)
+        dc4d_arg = dc4d if dc4d is not None else torch.zeros((phi_a.shape[0], phi_a.shape[1], phi_a.shape[2], 9 * (2 * radius + 1) ** 2), device=phi_a.device, dtype=dc4d_dt)
         dpa, dpb = _local_4d_corr_v1_bwd_op(
-            phi_a, phi_b, dc4d, ext_arg, has_ext, radius, same_temporal, t_len
+            phi_a, phi_b, dc4d_arg, ext_arg, has_ext, radius, same_temporal, t_len
         )
         return dpa, (None if same_temporal else dpb), None, None, None
 
@@ -544,16 +840,7 @@ def triton_local_4d_corr(
     *,
     return_c2d: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Fused B300 Triton 4D local correlation (fwd + zero-atomic bwd) with exact PyTorch fallback.
-
-    Args:
-        phi_a: `[B, T, H, W, C]` (or `[N, H, W, C]`) query features (e.g. L2-normalized).
-        phi_b: Optional matching target features of same shape (or `[B, 1, H, W, C]` broadcast).
-               When `phi_b is None` on a 5D input, computes exact temporal `(t-1 -> t)` correlation
-               with `t_prev = max(t-1, 0)` directly in-kernel (zero `torch.cat` copy!).
-        radius: Local window radius `r` (`(2r+1)^2` displacements; default `3` -> `49` & `441`-dim 4D).
-        return_c2d: If True, returns `(c4d, c2d)` where `c2d` has shape `[..., H, W, (2r+1)^2]`.
-    """
+    """Fused B300 Triton 4D local correlation (Tensor-Core banded halo + coalesced 3x3 gather)."""
     r = int(radius)
     if (
         not _HAS_TRITON
@@ -564,24 +851,29 @@ def triton_local_4d_corr(
     ):
         return local_4d_corr_pytorch(phi_a, phi_b, radius=r, return_c2d=return_c2d)
 
-    is_5d = phi_a.ndim == 5
+    out_dtype = torch.get_autocast_dtype("cuda") if (phi_a.is_cuda and torch.is_autocast_enabled("cuda")) else phi_a.dtype
+    pa_cast = phi_a.to(dtype=out_dtype)
+    pb_cast = phi_b.to(dtype=out_dtype) if phi_b is not None else None
+    run_fn = _local_4d_corr_v1_fwd_op if torch.compiler.is_compiling() else _Local4DCorrFastFn.apply
+
+    is_5d = pa_cast.ndim == 5
     if is_5d:
-        B, T, Hp, Wp, C = phi_a.shape
+        B, T, Hp, Wp, C = pa_cast.shape
         lead_shape: tuple[int, ...] = (B, T)
-        if phi_b is None:
-            pa_4d = phi_a.reshape(B * T, Hp, Wp, C)
-            c4d, c2d = _local_4d_corr_v1_fwd_op(pa_4d, pa_4d, r, True, T)
+        if pb_cast is None:
+            pa_4d = pa_cast.reshape(B * T, Hp, Wp, C)
+            c4d, c2d = run_fn(pa_4d, pa_4d, r, True, T)
         else:
-            pb_full = phi_b.expand(B, T, Hp, Wp, C) if (phi_b.shape[1] == 1 and T > 1) else phi_b
-            pa_4d = phi_a.reshape(B * T, Hp, Wp, C)
+            pb_full = pb_cast.expand(B, T, Hp, Wp, C) if (pb_cast.shape[1] == 1 and T > 1) else pb_cast
+            pa_4d = pa_cast.reshape(B * T, Hp, Wp, C)
             pb_4d = pb_full.reshape(B * T, Hp, Wp, C)
-            c4d, c2d = _local_4d_corr_v1_fwd_op(pa_4d, pb_4d, r, False, 1)
-    elif phi_a.ndim == 4:
-        N, Hp, Wp, C = phi_a.shape
-        if phi_b is None:
+            c4d, c2d = run_fn(pa_4d, pb_4d, r, False, 1)
+    elif pa_cast.ndim == 4:
+        N, Hp, Wp, C = pa_cast.shape
+        if pb_cast is None:
             raise ValueError("phi_b is required when passing 4D [N, H, W, C] tensor")
         lead_shape = (N,)
-        c4d, c2d = _local_4d_corr_v1_fwd_op(phi_a, phi_b, r, False, 1)
+        c4d, c2d = run_fn(pa_cast, pb_cast, r, False, 1)
     else:
         raise ValueError(f"Expected 5D [B, T, H, W, C] or 4D [N, H, W, C], got {tuple(phi_a.shape)}")
 
@@ -1947,6 +2239,1210 @@ if _HAS_TRITON:
 
     _anchor_bwd_warp_v1_fwd_op.register_autograd(_bwd_warp_bwd, setup_context=_bwd_warp_setup_ctx)
 
+    # ---- S7 Fast AnchorCV2 & AnchorBwdWarp (T-split bwd_dk + SFU exp2 + fused pre-D + dual eager/compile) ----
+
+    @triton.jit
+    def _anchor_cv_lse_col_exp2_kernel(
+        q_ptr, k_ptr, scale_ptr, lse_col_ptr,
+        T, N, C,
+        BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_C: tl.constexpr, PREC: tl.constexpr,
+    ):
+        pid_k = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+        b_idx = pid_bt // T
+        N64 = tl.full((), N, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        scale2 = tl.load(scale_ptr).to(tl.float32) * 1.4426950408889634
+
+        k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+        k_mask = k_offs < N64
+        q_bt_base = pid_bt * N64 * C64
+        k_b_base = b_idx * N64 * C64
+
+        m_j = tl.full((BLOCK_K,), -1e20, dtype=tl.float32)
+        l_j = tl.zeros((BLOCK_K,), dtype=tl.float32)
+
+        for q0 in range(0, N, BLOCK_Q):
+            q_offs = tl.full((), 1, tl.int64) * q0 + tl.arange(0, BLOCK_Q).to(tl.int64)
+            q_mask = q_offs < N64
+            s_ij = tl.zeros((BLOCK_Q, BLOCK_K), dtype=tl.float32)
+            for c0 in range(0, C, BLOCK_C):
+                c_offs = tl.full((), 1, tl.int64) * c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+                c_in = c_offs < C64
+                q_tile = tl.load(q_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], mask=q_mask[:, None] & c_in[None, :], other=0.0)
+                k_tile = tl.load(k_ptr + k_b_base + k_offs[:, None] * C64 + c_offs[None, :], mask=k_mask[:, None] & c_in[None, :], other=0.0)
+                s_ij += tl.dot(q_tile, tl.trans(k_tile), input_precision=PREC)
+            sim2 = tl.where(q_mask[:, None] & k_mask[None, :], s_ij * scale2, -1e20)
+            m_new = tl.maximum(m_j, tl.max(sim2, axis=0))
+            alpha = tl.math.exp2(m_j - m_new)
+            p = tl.where(q_mask[:, None], tl.math.exp2(sim2 - m_new[None, :]), 0.0)
+            l_j = l_j * alpha + tl.sum(p, axis=0)
+            m_j = m_new
+
+        lse = m_j * 0.6931471805599453 + tl.log(tl.maximum(l_j, 1e-30))
+        tl.store(lse_col_ptr + pid_bt * N64 + k_offs, lse, mask=k_mask)
+
+    @triton.jit
+    def _anchor_cv_v2_fwd_exp2_kernel(
+        q_ptr, k_ptr, m0_ptr, fg_u8_ptr, has_fg_u8_ptr, has_bg_u8_ptr, coords_ptr,
+        z_dust_ptr, scale_ptr, lse_col_ptr,
+        pw_ptr, fw_ptr, uraw_ptr, ufg_raw_ptr, sfg_ptr, sbg_ptr, pdust_ptr, pcyc_ptr,
+        lse_ptr, lse_fg_ptr, fg_idx_ptr, bg_idx_ptr,
+        T, N, C,
+        HAS_DUSTBIN: tl.constexpr, COMPUTE_F_WARP: tl.constexpr, USE_CYCLE: tl.constexpr,
+        BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_C: tl.constexpr, PREC: tl.constexpr,
+    ):
+        pid_q = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+        b_idx = pid_bt // T
+        N64 = tl.full((), N, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+
+        scale = tl.load(scale_ptr).to(tl.float32)
+        scale2 = scale * 1.4426950408889634
+        z_dust = tl.load(z_dust_ptr).to(tl.float32) if HAS_DUSTBIN else -1e20
+        z_dust2 = z_dust * 1.4426950408889634
+        has_fg = tl.load(has_fg_u8_ptr + b_idx) != 0
+        has_bg = tl.load(has_bg_u8_ptr + b_idx) != 0
+
+        q_offs = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q).to(tl.int64)
+        q_mask = q_offs < N64
+        q_bt_base = pid_bt * N64 * C64
+        k_b_base = b_idx * N64 * C64
+
+        if HAS_DUSTBIN:
+            m_i = tl.full((BLOCK_Q,), z_dust2, dtype=tl.float32)
+            l_i = tl.full((BLOCK_Q,), 1.0, dtype=tl.float32)
+        else:
+            m_i = tl.full((BLOCK_Q,), -1e20, dtype=tl.float32)
+            l_i = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+
+        pw0 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        pw1 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        ur0 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        ur1 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        pcyc_acc = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+
+        m_fg = tl.full((BLOCK_Q,), -1e20, dtype=tl.float32)
+        l_fg = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        ufg0 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        ufg1 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+
+        sfg_max = tl.full((BLOCK_Q,), -1e20, dtype=tl.float32)
+        sfg_idx = tl.zeros((BLOCK_Q,), dtype=tl.int32)
+        sbg_max = tl.full((BLOCK_Q,), -1e20, dtype=tl.float32)
+        sbg_idx = tl.zeros((BLOCK_Q,), dtype=tl.int32)
+
+        for k0 in range(0, N, BLOCK_K):
+            k_offs = tl.full((), 1, tl.int64) * k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+            k_mask = k_offs < N64
+
+            s_ij = tl.zeros((BLOCK_Q, BLOCK_K), dtype=tl.float32)
+            for c0 in range(0, C, BLOCK_C):
+                c_offs = tl.full((), 1, tl.int64) * c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+                c_in = c_offs < C64
+                q_tile = tl.load(q_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], mask=q_mask[:, None] & c_in[None, :], other=0.0)
+                k_tile = tl.load(k_ptr + k_b_base + k_offs[:, None] * C64 + c_offs[None, :], mask=k_mask[:, None] & c_in[None, :], other=0.0)
+                s_ij += tl.dot(q_tile, tl.trans(k_tile), input_precision=PREC)
+
+            fg_j = tl.load(fg_u8_ptr + b_idx * N64 + k_offs, mask=k_mask, other=0) != 0
+            bg_j = (~fg_j) & k_mask
+            fg_valid = fg_j & k_mask
+
+            s_fg_tile = tl.where(fg_valid[None, :], s_ij, -1e20)
+            tm_fg, ti_fg = tl.max(s_fg_tile, axis=1, return_indices=True)
+            upd_fg = tm_fg > sfg_max
+            sfg_max = tl.where(upd_fg, tm_fg, sfg_max)
+            sfg_idx = tl.where(upd_fg, (k0 + ti_fg).to(tl.int32), sfg_idx)
+
+            s_bg_tile = tl.where(bg_j[None, :], s_ij, -1e20)
+            tm_bg, ti_bg = tl.max(s_bg_tile, axis=1, return_indices=True)
+            upd_bg = tm_bg > sbg_max
+            sbg_max = tl.where(upd_bg, tm_bg, sbg_max)
+            sbg_idx = tl.where(upd_bg, (k0 + ti_bg).to(tl.int32), sbg_idx)
+
+            sim2 = tl.where(k_mask[None, :], s_ij * scale2, -1e20)
+            m_new = tl.maximum(m_i, tl.max(sim2, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.where(k_mask[None, :], tl.math.exp2(sim2 - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+
+            m0_0 = tl.load(m0_ptr + (b_idx * N64 + k_offs) * 2 + 0, mask=k_mask, other=0.0).to(tl.float32)
+            m0_1 = tl.load(m0_ptr + (b_idx * N64 + k_offs) * 2 + 1, mask=k_mask, other=0.0).to(tl.float32)
+            cy = tl.load(coords_ptr + k_offs * 2 + 0, mask=k_mask, other=0.0).to(tl.float32)
+            cx = tl.load(coords_ptr + k_offs * 2 + 1, mask=k_mask, other=0.0).to(tl.float32)
+
+            pw0 = pw0 * alpha + tl.sum(p * m0_0[None, :], axis=1)
+            pw1 = pw1 * alpha + tl.sum(p * m0_1[None, :], axis=1)
+            ur0 = ur0 * alpha + tl.sum(p * cy[None, :], axis=1)
+            ur1 = ur1 * alpha + tl.sum(p * cx[None, :], axis=1)
+
+            if USE_CYCLE:
+                lc2_j = tl.load(lse_col_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+                a_rev = tl.where(k_mask[None, :], tl.math.exp2(sim2 - lc2_j[None, :]), 0.0)
+                pcyc_acc = pcyc_acc * alpha + tl.sum(p * a_rev, axis=1)
+
+            m_i = m_new
+
+            sim_fg2 = tl.where(fg_valid[None, :], s_ij * scale2, -1e20)
+            mfg_new = tl.maximum(m_fg, tl.max(sim_fg2, axis=1))
+            afg = tl.math.exp2(m_fg - mfg_new)
+            p_fg = tl.where(fg_valid[None, :], tl.math.exp2(sim_fg2 - mfg_new[:, None]), 0.0)
+            l_fg = l_fg * afg + tl.sum(p_fg, axis=1)
+            ufg0 = ufg0 * afg + tl.sum(p_fg * cy[None, :], axis=1)
+            ufg1 = ufg1 * afg + tl.sum(p_fg * cx[None, :], axis=1)
+            m_fg = mfg_new
+
+        inv_l = 1.0 / tl.maximum(l_i, 1e-30)
+        lse_i = m_i * 0.6931471805599453 + tl.log(tl.maximum(l_i, 1e-30))
+        lse_fg_i = m_fg * 0.6931471805599453 + tl.log(tl.maximum(l_fg, 1e-30))
+        inv_lfg = tl.where(has_fg & (l_fg > 1e-30), 1.0 / tl.maximum(l_fg, 1e-30), 0.0)
+
+        bt_n = pid_bt * N64 + q_offs
+        tl.store(pw_ptr + bt_n * 2 + 0, pw0 * inv_l, mask=q_mask)
+        tl.store(pw_ptr + bt_n * 2 + 1, pw1 * inv_l, mask=q_mask)
+        tl.store(uraw_ptr + bt_n * 2 + 0, ur0 * inv_l, mask=q_mask)
+        tl.store(uraw_ptr + bt_n * 2 + 1, ur1 * inv_l, mask=q_mask)
+        tl.store(ufg_raw_ptr + bt_n * 2 + 0, ufg0 * inv_lfg, mask=q_mask)
+        tl.store(ufg_raw_ptr + bt_n * 2 + 1, ufg1 * inv_lfg, mask=q_mask)
+        tl.store(sfg_ptr + bt_n, tl.where(has_fg, sfg_max, 0.0), mask=q_mask)
+        tl.store(sbg_ptr + bt_n, tl.where(has_bg, sbg_max, 0.0), mask=q_mask)
+        tl.store(pdust_ptr + bt_n, tl.exp(z_dust - lse_i) if HAS_DUSTBIN else tl.zeros((BLOCK_Q,), dtype=tl.float32), mask=q_mask)
+        tl.store(pcyc_ptr + bt_n, pcyc_acc * inv_l if USE_CYCLE else tl.zeros((BLOCK_Q,), dtype=tl.float32), mask=q_mask)
+        tl.store(lse_ptr + bt_n, lse_i, mask=q_mask)
+        tl.store(lse_fg_ptr + bt_n, lse_fg_i, mask=q_mask)
+        tl.store(fg_idx_ptr + bt_n, sfg_idx, mask=q_mask)
+        tl.store(bg_idx_ptr + bt_n, sbg_idx, mask=q_mask)
+
+        if COMPUTE_F_WARP:
+            lse2_i = lse_i * 1.4426950408889634
+            for c0 in range(0, C, BLOCK_C):
+                c_offs = tl.full((), 1, tl.int64) * c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+                c_in = c_offs < C64
+                acc_fw = tl.zeros((BLOCK_Q, BLOCK_C), dtype=tl.float32)
+                for k0 in range(0, N, BLOCK_K):
+                    k_offs = tl.full((), 1, tl.int64) * k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+                    k_mask = k_offs < N64
+                    s_ij = tl.zeros((BLOCK_Q, BLOCK_K), dtype=tl.float32)
+                    for cc0 in range(0, C, BLOCK_C):
+                        cc_offs = tl.full((), 1, tl.int64) * cc0 + tl.arange(0, BLOCK_C).to(tl.int64)
+                        cc_in = cc_offs < C64
+                        qt = tl.load(q_ptr + q_bt_base + q_offs[:, None] * C64 + cc_offs[None, :], mask=q_mask[:, None] & cc_in[None, :], other=0.0)
+                        kt = tl.load(k_ptr + k_b_base + k_offs[:, None] * C64 + cc_offs[None, :], mask=k_mask[:, None] & cc_in[None, :], other=0.0)
+                        s_ij += tl.dot(qt, tl.trans(kt), input_precision=PREC)
+                    p = tl.where(k_mask[None, :], tl.math.exp2(s_ij * scale2 - lse2_i[:, None]), 0.0)
+                    kv = tl.load(k_ptr + k_b_base + k_offs[:, None] * C64 + c_offs[None, :], mask=k_mask[:, None] & c_in[None, :], other=0.0)
+                    acc_fw += tl.dot(p.to(kv.dtype), kv, input_precision=PREC)
+                tl.store(fw_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], acc_fw, mask=q_mask[:, None] & c_in[None, :])
+
+    @triton.jit
+    def _anchor_cv_v2_fwd_fused_fw_exp2_kernel(
+        q_ptr, k_ptr, m0_ptr, fg_u8_ptr, has_fg_u8_ptr, has_bg_u8_ptr, coords_ptr,
+        z_dust_ptr, scale_ptr, lse_col_ptr,
+        pw_ptr, fw_ptr, uraw_ptr, ufg_raw_ptr, sfg_ptr, sbg_ptr, pdust_ptr, pcyc_ptr,
+        lse_ptr, lse_fg_ptr, fg_idx_ptr, bg_idx_ptr,
+        T, N, C,
+        HAS_DUSTBIN: tl.constexpr, USE_CYCLE: tl.constexpr,
+        BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr, C_PAD: tl.constexpr, PREC: tl.constexpr,
+    ):
+        pid_q = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+        b_idx = pid_bt // T
+        N64 = tl.full((), N, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+
+        scale = tl.load(scale_ptr).to(tl.float32)
+        scale2 = scale * 1.4426950408889634
+        z_dust = tl.load(z_dust_ptr).to(tl.float32) if HAS_DUSTBIN else -1e20
+        z_dust2 = z_dust * 1.4426950408889634
+        has_fg = tl.load(has_fg_u8_ptr + b_idx) != 0
+        has_bg = tl.load(has_bg_u8_ptr + b_idx) != 0
+
+        q_offs = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q).to(tl.int64)
+        q_mask = q_offs < N64
+        c_offs = tl.arange(0, C_PAD).to(tl.int64)
+        c_in = c_offs < C64
+        q_bt_base = pid_bt * N64 * C64
+        k_b_base = b_idx * N64 * C64
+
+        q_tile = tl.load(q_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], mask=q_mask[:, None] & c_in[None, :], other=0.0)
+
+        if HAS_DUSTBIN:
+            m_i = tl.full((BLOCK_Q,), z_dust2, dtype=tl.float32)
+            l_i = tl.full((BLOCK_Q,), 1.0, dtype=tl.float32)
+        else:
+            m_i = tl.full((BLOCK_Q,), -1e20, dtype=tl.float32)
+            l_i = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+
+        pw0 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        pw1 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        ur0 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        ur1 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        pcyc_acc = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        acc_fw = tl.zeros((BLOCK_Q, C_PAD), dtype=tl.float32)
+
+        m_fg = tl.full((BLOCK_Q,), -1e20, dtype=tl.float32)
+        l_fg = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        ufg0 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+        ufg1 = tl.zeros((BLOCK_Q,), dtype=tl.float32)
+
+        sfg_max = tl.full((BLOCK_Q,), -1e20, dtype=tl.float32)
+        sfg_idx = tl.zeros((BLOCK_Q,), dtype=tl.int32)
+        sbg_max = tl.full((BLOCK_Q,), -1e20, dtype=tl.float32)
+        sbg_idx = tl.zeros((BLOCK_Q,), dtype=tl.int32)
+
+        for k0 in range(0, N, BLOCK_K):
+            k_offs = tl.full((), 1, tl.int64) * k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+            k_mask = k_offs < N64
+            k_tile = tl.load(k_ptr + k_b_base + k_offs[:, None] * C64 + c_offs[None, :], mask=k_mask[:, None] & c_in[None, :], other=0.0)
+            s_ij = tl.dot(q_tile, tl.trans(k_tile), input_precision=PREC)
+
+            fg_j = tl.load(fg_u8_ptr + b_idx * N64 + k_offs, mask=k_mask, other=0) != 0
+            bg_j = (~fg_j) & k_mask
+            fg_valid = fg_j & k_mask
+
+            s_fg_tile = tl.where(fg_valid[None, :], s_ij, -1e20)
+            tm_fg, ti_fg = tl.max(s_fg_tile, axis=1, return_indices=True)
+            upd_fg = tm_fg > sfg_max
+            sfg_max = tl.where(upd_fg, tm_fg, sfg_max)
+            sfg_idx = tl.where(upd_fg, (k0 + ti_fg).to(tl.int32), sfg_idx)
+
+            s_bg_tile = tl.where(bg_j[None, :], s_ij, -1e20)
+            tm_bg, ti_bg = tl.max(s_bg_tile, axis=1, return_indices=True)
+            upd_bg = tm_bg > sbg_max
+            sbg_max = tl.where(upd_bg, tm_bg, sbg_max)
+            sbg_idx = tl.where(upd_bg, (k0 + ti_bg).to(tl.int32), sbg_idx)
+
+            sim2 = tl.where(k_mask[None, :], s_ij * scale2, -1e20)
+            m_new = tl.maximum(m_i, tl.max(sim2, axis=1))
+            alpha = tl.math.exp2(m_i - m_new)
+            p = tl.where(k_mask[None, :], tl.math.exp2(sim2 - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+
+            m0_0 = tl.load(m0_ptr + (b_idx * N64 + k_offs) * 2 + 0, mask=k_mask, other=0.0).to(tl.float32)
+            m0_1 = tl.load(m0_ptr + (b_idx * N64 + k_offs) * 2 + 1, mask=k_mask, other=0.0).to(tl.float32)
+            cy = tl.load(coords_ptr + k_offs * 2 + 0, mask=k_mask, other=0.0).to(tl.float32)
+            cx = tl.load(coords_ptr + k_offs * 2 + 1, mask=k_mask, other=0.0).to(tl.float32)
+
+            pw0 = pw0 * alpha + tl.sum(p * m0_0[None, :], axis=1)
+            pw1 = pw1 * alpha + tl.sum(p * m0_1[None, :], axis=1)
+            ur0 = ur0 * alpha + tl.sum(p * cy[None, :], axis=1)
+            ur1 = ur1 * alpha + tl.sum(p * cx[None, :], axis=1)
+            acc_fw = acc_fw * alpha[:, None] + tl.dot(p.to(k_tile.dtype), k_tile, input_precision=PREC)
+
+            if USE_CYCLE:
+                lc2_j = tl.load(lse_col_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+                a_rev = tl.where(k_mask[None, :], tl.math.exp2(sim2 - lc2_j[None, :]), 0.0)
+                pcyc_acc = pcyc_acc * alpha + tl.sum(p * a_rev, axis=1)
+
+            m_i = m_new
+
+            sim_fg2 = tl.where(fg_valid[None, :], s_ij * scale2, -1e20)
+            mfg_new = tl.maximum(m_fg, tl.max(sim_fg2, axis=1))
+            afg = tl.math.exp2(m_fg - mfg_new)
+            p_fg = tl.where(fg_valid[None, :], tl.math.exp2(sim_fg2 - mfg_new[:, None]), 0.0)
+            l_fg = l_fg * afg + tl.sum(p_fg, axis=1)
+            ufg0 = ufg0 * afg + tl.sum(p_fg * cy[None, :], axis=1)
+            ufg1 = ufg1 * afg + tl.sum(p_fg * cx[None, :], axis=1)
+            m_fg = mfg_new
+
+        inv_l = 1.0 / tl.maximum(l_i, 1e-30)
+        lse_i = m_i * 0.6931471805599453 + tl.log(tl.maximum(l_i, 1e-30))
+        lse_fg_i = m_fg * 0.6931471805599453 + tl.log(tl.maximum(l_fg, 1e-30))
+        inv_lfg = tl.where(has_fg & (l_fg > 1e-30), 1.0 / tl.maximum(l_fg, 1e-30), 0.0)
+
+        bt_n = pid_bt * N64 + q_offs
+        tl.store(pw_ptr + bt_n * 2 + 0, pw0 * inv_l, mask=q_mask)
+        tl.store(pw_ptr + bt_n * 2 + 1, pw1 * inv_l, mask=q_mask)
+        tl.store(uraw_ptr + bt_n * 2 + 0, ur0 * inv_l, mask=q_mask)
+        tl.store(uraw_ptr + bt_n * 2 + 1, ur1 * inv_l, mask=q_mask)
+        tl.store(ufg_raw_ptr + bt_n * 2 + 0, ufg0 * inv_lfg, mask=q_mask)
+        tl.store(ufg_raw_ptr + bt_n * 2 + 1, ufg1 * inv_lfg, mask=q_mask)
+        tl.store(sfg_ptr + bt_n, tl.where(has_fg, sfg_max, 0.0), mask=q_mask)
+        tl.store(sbg_ptr + bt_n, tl.where(has_bg, sbg_max, 0.0), mask=q_mask)
+        tl.store(pdust_ptr + bt_n, tl.exp(z_dust - lse_i) if HAS_DUSTBIN else tl.zeros((BLOCK_Q,), dtype=tl.float32), mask=q_mask)
+        tl.store(pcyc_ptr + bt_n, pcyc_acc * inv_l if USE_CYCLE else tl.zeros((BLOCK_Q,), dtype=tl.float32), mask=q_mask)
+        tl.store(lse_ptr + bt_n, lse_i, mask=q_mask)
+        tl.store(lse_fg_ptr + bt_n, lse_fg_i, mask=q_mask)
+        tl.store(fg_idx_ptr + bt_n, sfg_idx, mask=q_mask)
+        tl.store(bg_idx_ptr + bt_n, sbg_idx, mask=q_mask)
+        tl.store(
+            fw_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :],
+            acc_fw * inv_l[:, None],
+            mask=q_mask[:, None] & c_in[None, :],
+        )
+
+    @triton.jit
+    def _anchor_cv_pre_d_kernel(
+        pw_ptr, dpw_ptr, uraw_ptr, duraw_ptr, ufg_ptr, dufg_ptr,
+        fw_ptr, dfw_ptr, pdust_ptr, dpdust_ptr, pcyc_ptr, dpcyc_ptr,
+        D_row_ptr, D_fg_ptr, dzdust_part_ptr,
+        N, C,
+        HAS_DUSTBIN: tl.constexpr, COMPUTE_F_WARP: tl.constexpr, USE_CYCLE: tl.constexpr,
+        BLOCK_N: tl.constexpr, BLOCK_C: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+        n_tiles = tl.num_programs(0).to(tl.int64)
+        N64 = tl.full((), N, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+
+        n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+        n_mask = n_offs < N64
+        bt_n = pid_bt * N64 + n_offs
+
+        pw0 = tl.load(pw_ptr + bt_n * 2 + 0, mask=n_mask, other=0.0).to(tl.float32)
+        pw1 = tl.load(pw_ptr + bt_n * 2 + 1, mask=n_mask, other=0.0).to(tl.float32)
+        dpw0 = tl.load(dpw_ptr + bt_n * 2 + 0, mask=n_mask, other=0.0).to(tl.float32)
+        dpw1 = tl.load(dpw_ptr + bt_n * 2 + 1, mask=n_mask, other=0.0).to(tl.float32)
+        ur0 = tl.load(uraw_ptr + bt_n * 2 + 0, mask=n_mask, other=0.0).to(tl.float32)
+        ur1 = tl.load(uraw_ptr + bt_n * 2 + 1, mask=n_mask, other=0.0).to(tl.float32)
+        dur0 = tl.load(duraw_ptr + bt_n * 2 + 0, mask=n_mask, other=0.0).to(tl.float32)
+        dur1 = tl.load(duraw_ptr + bt_n * 2 + 1, mask=n_mask, other=0.0).to(tl.float32)
+        uf0 = tl.load(ufg_ptr + bt_n * 2 + 0, mask=n_mask, other=0.0).to(tl.float32)
+        uf1 = tl.load(ufg_ptr + bt_n * 2 + 1, mask=n_mask, other=0.0).to(tl.float32)
+        duf0 = tl.load(dufg_ptr + bt_n * 2 + 0, mask=n_mask, other=0.0).to(tl.float32)
+        duf1 = tl.load(dufg_ptr + bt_n * 2 + 1, mask=n_mask, other=0.0).to(tl.float32)
+
+        d_row = pw0 * dpw0 + pw1 * dpw1 + ur0 * dur0 + ur1 * dur1
+        d_fg = uf0 * duf0 + uf1 * duf1
+
+        if COMPUTE_F_WARP:
+            fw_base = pid_bt * N64 * C64 + n_offs[:, None] * C64
+            for c0 in range(0, C, BLOCK_C):
+                c_offs = tl.full((), 1, tl.int64) * c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+                m = n_mask[:, None] & (c_offs[None, :] < C64)
+                fv = tl.load(fw_ptr + fw_base + c_offs[None, :], mask=m, other=0.0).to(tl.float32)
+                dfv = tl.load(dfw_ptr + fw_base + c_offs[None, :], mask=m, other=0.0).to(tl.float32)
+                d_row += tl.sum(fv * dfv, axis=1)
+
+        if USE_CYCLE:
+            pc = tl.load(pcyc_ptr + bt_n, mask=n_mask, other=0.0).to(tl.float32)
+            dpc = tl.load(dpcyc_ptr + bt_n, mask=n_mask, other=0.0).to(tl.float32)
+            d_row += pc * dpc
+
+        if HAS_DUSTBIN:
+            pd = tl.load(pdust_ptr + bt_n, mask=n_mask, other=0.0).to(tl.float32)
+            dpd = tl.load(dpdust_ptr + bt_n, mask=n_mask, other=0.0).to(tl.float32)
+            d_row += pd * dpd
+            dz_blk = tl.sum(tl.where(n_mask, pd * (dpd - d_row), 0.0), axis=0)
+            tl.store(dzdust_part_ptr + pid_bt * n_tiles + pid_n, dz_blk)
+
+        tl.store(D_row_ptr + bt_n, d_row, mask=n_mask)
+        tl.store(D_fg_ptr + bt_n, d_fg, mask=n_mask)
+
+    @triton.jit
+    def _anchor_cv_dcol_pre_exp2_kernel(
+        q_ptr, k_ptr, scale_ptr, lse_ptr, lse_col_ptr, dpcyc_ptr, dcol_ptr,
+        T, N, C,
+        BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_C: tl.constexpr, PREC: tl.constexpr,
+    ):
+        pid_k = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+        b_idx = pid_bt // T
+        N64 = tl.full((), N, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        scale2 = tl.load(scale_ptr).to(tl.float32) * 1.4426950408889634
+
+        k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+        k_mask = k_offs < N64
+        lc2_j = tl.load(lse_col_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+        q_bt_base = pid_bt * N64 * C64
+        k_b_base = b_idx * N64 * C64
+
+        acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+        for q0 in range(0, N, BLOCK_Q):
+            q_offs = tl.full((), 1, tl.int64) * q0 + tl.arange(0, BLOCK_Q).to(tl.int64)
+            q_mask = q_offs < N64
+            s_ij = tl.zeros((BLOCK_Q, BLOCK_K), dtype=tl.float32)
+            for c0 in range(0, C, BLOCK_C):
+                c_offs = tl.full((), 1, tl.int64) * c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+                c_in = c_offs < C64
+                qt = tl.load(q_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], mask=q_mask[:, None] & c_in[None, :], other=0.0)
+                kt = tl.load(k_ptr + k_b_base + k_offs[:, None] * C64 + c_offs[None, :], mask=k_mask[:, None] & c_in[None, :], other=0.0)
+                s_ij += tl.dot(qt, tl.trans(kt), input_precision=PREC)
+            sim2 = s_ij * scale2
+            lse2_i = tl.load(lse_ptr + pid_bt * N64 + q_offs, mask=q_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+            dpc_i = tl.load(dpcyc_ptr + pid_bt * N64 + q_offs, mask=q_mask, other=0.0).to(tl.float32)
+            valid = q_mask[:, None] & k_mask[None, :]
+            a_ij = tl.where(valid, tl.math.exp2(sim2 - lse2_i[:, None]), 0.0)
+            a_rev = tl.where(valid, tl.math.exp2(sim2 - lc2_j[None, :]), 0.0)
+            acc += tl.sum(a_rev * a_ij * dpc_i[:, None], axis=0)
+
+        tl.store(dcol_ptr + pid_bt * N64 + k_offs, acc, mask=k_mask)
+
+    @triton.jit
+    def _anchor_cv_v2_bwd_dq_exp2_kernel(
+        q_ptr, k_ptr, m0_ptr, fg_u8_ptr, has_fg_u8_ptr, has_bg_u8_ptr, coords_ptr,
+        scale_ptr, lse_ptr, lse_fg_ptr, lse_col_ptr, fg_idx_ptr, bg_idx_ptr,
+        D_row_ptr, D_fg_ptr, D_col_ptr,
+        dpw_ptr, dfw_ptr, duraw_ptr, dufg_ptr, dsfg_ptr, dsbg_ptr, dpcyc_ptr,
+        dq_ptr, dscale_part_ptr,
+        T, N, C,
+        COMPUTE_F_WARP: tl.constexpr, USE_CYCLE: tl.constexpr,
+        BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr, C_PAD: tl.constexpr, PREC: tl.constexpr,
+    ):
+        pid_q = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+        n_q_tiles = tl.num_programs(0).to(tl.int64)
+        b_idx = pid_bt // T
+        N64 = tl.full((), N, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+
+        scale = tl.load(scale_ptr).to(tl.float32)
+        scale2 = scale * 1.4426950408889634
+        has_fg = tl.load(has_fg_u8_ptr + b_idx) != 0
+        has_bg = tl.load(has_bg_u8_ptr + b_idx) != 0
+
+        q_offs = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q).to(tl.int64)
+        q_mask = q_offs < N64
+        c_offs = tl.arange(0, C_PAD).to(tl.int64)
+        c_in = c_offs < C64
+        q_bt_base = pid_bt * N64 * C64
+        k_b_base = b_idx * N64 * C64
+        bt_n = pid_bt * N64 + q_offs
+
+        q_tile = tl.load(q_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], mask=q_mask[:, None] & c_in[None, :], other=0.0)
+        if COMPUTE_F_WARP:
+            dfw_tile = tl.load(dfw_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], mask=q_mask[:, None] & c_in[None, :], other=0.0)
+
+        lse2_i = tl.load(lse_ptr + bt_n, mask=q_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+        lse_fg2_i = tl.load(lse_fg_ptr + bt_n, mask=q_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+        D_row_i = tl.load(D_row_ptr + bt_n, mask=q_mask, other=0.0).to(tl.float32)
+        D_fg_i = tl.load(D_fg_ptr + bt_n, mask=q_mask, other=0.0).to(tl.float32)
+        fgi = tl.load(fg_idx_ptr + bt_n, mask=q_mask, other=-1)
+        bgi = tl.load(bg_idx_ptr + bt_n, mask=q_mask, other=-1)
+
+        dpw0 = tl.load(dpw_ptr + bt_n * 2 + 0, mask=q_mask, other=0.0).to(tl.float32)
+        dpw1 = tl.load(dpw_ptr + bt_n * 2 + 1, mask=q_mask, other=0.0).to(tl.float32)
+        dur0 = tl.load(duraw_ptr + bt_n * 2 + 0, mask=q_mask, other=0.0).to(tl.float32)
+        dur1 = tl.load(duraw_ptr + bt_n * 2 + 1, mask=q_mask, other=0.0).to(tl.float32)
+        duf0 = tl.load(dufg_ptr + bt_n * 2 + 0, mask=q_mask, other=0.0).to(tl.float32)
+        duf1 = tl.load(dufg_ptr + bt_n * 2 + 1, mask=q_mask, other=0.0).to(tl.float32)
+        dsfg = tl.where(has_fg, tl.load(dsfg_ptr + bt_n, mask=q_mask, other=0.0).to(tl.float32), 0.0)
+        dsbg = tl.where(has_bg, tl.load(dsbg_ptr + bt_n, mask=q_mask, other=0.0).to(tl.float32), 0.0)
+        dpc_i = tl.load(dpcyc_ptr + bt_n, mask=q_mask, other=0.0).to(tl.float32) if USE_CYCLE else tl.zeros((BLOCK_Q,), dtype=tl.float32)
+
+        dq_acc = tl.zeros((BLOCK_Q, C_PAD), dtype=tl.float32)
+        dscale_acc = 0.0
+
+        for k0 in range(0, N, BLOCK_K):
+            k_offs = tl.full((), 1, tl.int64) * k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+            k_mask = k_offs < N64
+            valid = q_mask[:, None] & k_mask[None, :]
+
+            k_tile = tl.load(k_ptr + k_b_base + k_offs[:, None] * C64 + c_offs[None, :], mask=k_mask[:, None] & c_in[None, :], other=0.0)
+            s_ij = tl.dot(q_tile, tl.trans(k_tile), input_precision=PREC)
+            sim2 = s_ij * scale2
+            a_ij = tl.where(valid, tl.math.exp2(sim2 - lse2_i[:, None]), 0.0)
+
+            m0_0 = tl.load(m0_ptr + (b_idx * N64 + k_offs) * 2 + 0, mask=k_mask, other=0.0).to(tl.float32)
+            m0_1 = tl.load(m0_ptr + (b_idx * N64 + k_offs) * 2 + 1, mask=k_mask, other=0.0).to(tl.float32)
+            cy = tl.load(coords_ptr + k_offs * 2 + 0, mask=k_mask, other=0.0).to(tl.float32)
+            cx = tl.load(coords_ptr + k_offs * 2 + 1, mask=k_mask, other=0.0).to(tl.float32)
+
+            dA = (
+                dpw0[:, None] * m0_0[None, :]
+                + dpw1[:, None] * m0_1[None, :]
+                + dur0[:, None] * cy[None, :]
+                + dur1[:, None] * cx[None, :]
+            )
+            if COMPUTE_F_WARP:
+                dA += tl.dot(dfw_tile, tl.trans(k_tile), input_precision=PREC)
+
+            if USE_CYCLE:
+                lc2_j = tl.load(lse_col_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+                dcol_j = tl.load(D_col_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+                a_rev = tl.where(valid, tl.math.exp2(sim2 - lc2_j[None, :]), 0.0)
+                dA += dpc_i[:, None] * a_rev
+                d_sim = a_ij * (dA - D_row_i[:, None]) + a_rev * (a_ij * dpc_i[:, None] - dcol_j[None, :])
+            else:
+                d_sim = a_ij * (dA - D_row_i[:, None])
+
+            fg_j = (tl.load(fg_u8_ptr + b_idx * N64 + k_offs, mask=k_mask, other=0) != 0) & k_mask
+            if has_fg:
+                a_fg = tl.where(q_mask[:, None] & fg_j[None, :], tl.math.exp2(sim2 - lse_fg2_i[:, None]), 0.0)
+                dA_fg = duf0[:, None] * cy[None, :] + duf1[:, None] * cx[None, :]
+                d_sim += a_fg * (dA_fg - D_fg_i[:, None])
+
+            d_sim = tl.where(valid, d_sim, 0.0)
+            dscale_acc += tl.sum(d_sim * s_ij)
+
+            d_s = d_sim * scale
+            k_i32 = k_offs.to(tl.int32)
+            d_s += tl.where(valid & (k_i32[None, :] == fgi[:, None]), dsfg[:, None], 0.0)
+            d_s += tl.where(valid & (k_i32[None, :] == bgi[:, None]), dsbg[:, None], 0.0)
+
+            dq_acc += tl.dot(d_s.to(k_tile.dtype), k_tile, input_precision=PREC)
+
+        tl.store(dq_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], dq_acc, mask=q_mask[:, None] & c_in[None, :])
+        tl.store(dscale_part_ptr + pid_bt * n_q_tiles + pid_q, dscale_acc)
+
+    @triton.jit
+    def _anchor_cv_v2_bwd_dk_tsplit_exp2_kernel(
+        q_ptr, k_ptr, m0_ptr, fg_u8_ptr, has_fg_u8_ptr, has_bg_u8_ptr, coords_ptr,
+        scale_ptr, lse_ptr, lse_fg_ptr, lse_col_ptr, fg_idx_ptr, bg_idx_ptr,
+        D_row_ptr, D_fg_ptr, D_col_ptr,
+        dpw_ptr, dfw_ptr, duraw_ptr, dufg_ptr, dsfg_ptr, dsbg_ptr, dpcyc_ptr,
+        dk_bt_ptr,
+        T, N, C,
+        COMPUTE_F_WARP: tl.constexpr, USE_CYCLE: tl.constexpr,
+        BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr, C_PAD: tl.constexpr, PREC: tl.constexpr,
+    ):
+        pid_k = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+        b_idx = pid_bt // T
+        N64 = tl.full((), N, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+
+        scale = tl.load(scale_ptr).to(tl.float32)
+        scale2 = scale * 1.4426950408889634
+        has_fg = tl.load(has_fg_u8_ptr + b_idx) != 0
+        has_bg = tl.load(has_bg_u8_ptr + b_idx) != 0
+
+        k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+        k_mask = k_offs < N64
+        k_i32 = k_offs.to(tl.int32)
+        c_offs = tl.arange(0, C_PAD).to(tl.int64)
+        c_in = c_offs < C64
+        k_b_base = b_idx * N64 * C64
+        q_bt_base = pid_bt * N64 * C64
+
+        k_tile = tl.load(k_ptr + k_b_base + k_offs[:, None] * C64 + c_offs[None, :], mask=k_mask[:, None] & c_in[None, :], other=0.0)
+        m0_0 = tl.load(m0_ptr + (b_idx * N64 + k_offs) * 2 + 0, mask=k_mask, other=0.0).to(tl.float32)
+        m0_1 = tl.load(m0_ptr + (b_idx * N64 + k_offs) * 2 + 1, mask=k_mask, other=0.0).to(tl.float32)
+        cy = tl.load(coords_ptr + k_offs * 2 + 0, mask=k_mask, other=0.0).to(tl.float32)
+        cx = tl.load(coords_ptr + k_offs * 2 + 1, mask=k_mask, other=0.0).to(tl.float32)
+        fg_j = (tl.load(fg_u8_ptr + b_idx * N64 + k_offs, mask=k_mask, other=0) != 0) & k_mask
+
+        if USE_CYCLE:
+            lc2_j = tl.load(lse_col_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+            dcol_j = tl.load(D_col_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+
+        dk_acc = tl.zeros((BLOCK_K, C_PAD), dtype=tl.float32)
+
+        for q0 in range(0, N, BLOCK_Q):
+            q_offs = tl.full((), 1, tl.int64) * q0 + tl.arange(0, BLOCK_Q).to(tl.int64)
+            q_mask = q_offs < N64
+            valid = q_mask[:, None] & k_mask[None, :]
+            bt_n = pid_bt * N64 + q_offs
+
+            q_tile = tl.load(q_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], mask=q_mask[:, None] & c_in[None, :], other=0.0)
+            s_ij = tl.dot(q_tile, tl.trans(k_tile), input_precision=PREC)
+            sim2 = s_ij * scale2
+            lse2_i = tl.load(lse_ptr + bt_n, mask=q_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+            a_ij = tl.where(valid, tl.math.exp2(sim2 - lse2_i[:, None]), 0.0)
+
+            D_row_i = tl.load(D_row_ptr + bt_n, mask=q_mask, other=0.0).to(tl.float32)
+            dpw0 = tl.load(dpw_ptr + bt_n * 2 + 0, mask=q_mask, other=0.0).to(tl.float32)
+            dpw1 = tl.load(dpw_ptr + bt_n * 2 + 1, mask=q_mask, other=0.0).to(tl.float32)
+            dur0 = tl.load(duraw_ptr + bt_n * 2 + 0, mask=q_mask, other=0.0).to(tl.float32)
+            dur1 = tl.load(duraw_ptr + bt_n * 2 + 1, mask=q_mask, other=0.0).to(tl.float32)
+
+            dA = (
+                dpw0[:, None] * m0_0[None, :]
+                + dpw1[:, None] * m0_1[None, :]
+                + dur0[:, None] * cy[None, :]
+                + dur1[:, None] * cx[None, :]
+            )
+            if COMPUTE_F_WARP:
+                dfw_tile = tl.load(dfw_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], mask=q_mask[:, None] & c_in[None, :], other=0.0)
+                dA += tl.dot(dfw_tile, tl.trans(k_tile), input_precision=PREC)
+                dk_acc += tl.dot(tl.trans(a_ij).to(dfw_tile.dtype), dfw_tile, input_precision=PREC)
+
+            if USE_CYCLE:
+                dpc_i = tl.load(dpcyc_ptr + bt_n, mask=q_mask, other=0.0).to(tl.float32)
+                a_rev = tl.where(valid, tl.math.exp2(sim2 - lc2_j[None, :]), 0.0)
+                dA += dpc_i[:, None] * a_rev
+                d_sim = a_ij * (dA - D_row_i[:, None]) + a_rev * (a_ij * dpc_i[:, None] - dcol_j[None, :])
+            else:
+                d_sim = a_ij * (dA - D_row_i[:, None])
+
+            if has_fg:
+                lse_fg2_i = tl.load(lse_fg_ptr + bt_n, mask=q_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+                D_fg_i = tl.load(D_fg_ptr + bt_n, mask=q_mask, other=0.0).to(tl.float32)
+                duf0 = tl.load(dufg_ptr + bt_n * 2 + 0, mask=q_mask, other=0.0).to(tl.float32)
+                duf1 = tl.load(dufg_ptr + bt_n * 2 + 1, mask=q_mask, other=0.0).to(tl.float32)
+                a_fg = tl.where(q_mask[:, None] & fg_j[None, :], tl.math.exp2(sim2 - lse_fg2_i[:, None]), 0.0)
+                dA_fg = duf0[:, None] * cy[None, :] + duf1[:, None] * cx[None, :]
+                d_sim += a_fg * (dA_fg - D_fg_i[:, None])
+
+            d_sim = tl.where(valid, d_sim, 0.0)
+            d_s = d_sim * scale
+            fgi = tl.load(fg_idx_ptr + bt_n, mask=q_mask, other=-1)
+            bgi = tl.load(bg_idx_ptr + bt_n, mask=q_mask, other=-1)
+            dsfg = tl.where(has_fg, tl.load(dsfg_ptr + bt_n, mask=q_mask, other=0.0).to(tl.float32), 0.0)
+            dsbg = tl.where(has_bg, tl.load(dsbg_ptr + bt_n, mask=q_mask, other=0.0).to(tl.float32), 0.0)
+            d_s += tl.where(valid & (k_i32[None, :] == fgi[:, None]), dsfg[:, None], 0.0)
+            d_s += tl.where(valid & (k_i32[None, :] == bgi[:, None]), dsbg[:, None], 0.0)
+
+            dk_acc += tl.dot(tl.trans(d_s).to(q_tile.dtype), q_tile, input_precision=PREC)
+
+        tl.store(dk_bt_ptr + q_bt_base + k_offs[:, None] * C64 + c_offs[None, :], dk_acc, mask=k_mask[:, None] & c_in[None, :])
+
+    @triton.jit
+    def _anchor_bwd_warp_fwd_exp2_kernel(
+        q_ptr, k_ptr, y_ptr, scale_ptr, lse_col_ptr, pbwd_ptr,
+        T, N, C,
+        BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_C: tl.constexpr, PREC: tl.constexpr,
+    ):
+        pid_k = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+        b_idx = pid_bt // T
+        N64 = tl.full((), N, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        scale2 = tl.load(scale_ptr).to(tl.float32) * 1.4426950408889634
+
+        k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+        k_mask = k_offs < N64
+        lc2_j = tl.load(lse_col_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+        q_bt_base = pid_bt * N64 * C64
+        k_b_base = b_idx * N64 * C64
+
+        acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+        for q0 in range(0, N, BLOCK_Q):
+            q_offs = tl.full((), 1, tl.int64) * q0 + tl.arange(0, BLOCK_Q).to(tl.int64)
+            q_mask = q_offs < N64
+            s_ij = tl.zeros((BLOCK_Q, BLOCK_K), dtype=tl.float32)
+            for c0 in range(0, C, BLOCK_C):
+                c_offs = tl.full((), 1, tl.int64) * c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+                c_in = c_offs < C64
+                qt = tl.load(q_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], mask=q_mask[:, None] & c_in[None, :], other=0.0)
+                kt = tl.load(k_ptr + k_b_base + k_offs[:, None] * C64 + c_offs[None, :], mask=k_mask[:, None] & c_in[None, :], other=0.0)
+                s_ij += tl.dot(qt, tl.trans(kt), input_precision=PREC)
+            y_i = tl.load(y_ptr + pid_bt * N64 + q_offs, mask=q_mask, other=0.0).to(tl.float32)
+            a_rev = tl.where(q_mask[:, None] & k_mask[None, :], tl.math.exp2(s_ij * scale2 - lc2_j[None, :]), 0.0)
+            acc += tl.sum(a_rev * y_i[:, None], axis=0)
+
+        tl.store(pbwd_ptr + pid_bt * N64 + k_offs, acc, mask=k_mask)
+
+    @triton.jit
+    def _anchor_bwd_warp_bwd_dq_exp2_kernel(
+        q_ptr, k_ptr, y_ptr, scale_ptr, lse_col_ptr, pbwd_ptr, dpbwd_ptr,
+        dq_ptr, dscale_part_ptr,
+        T, N, C,
+        BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr, C_PAD: tl.constexpr, PREC: tl.constexpr,
+    ):
+        pid_q = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+        n_q_tiles = tl.num_programs(0).to(tl.int64)
+        b_idx = pid_bt // T
+        N64 = tl.full((), N, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        scale = tl.load(scale_ptr).to(tl.float32)
+        scale2 = scale * 1.4426950408889634
+
+        q_offs = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q).to(tl.int64)
+        q_mask = q_offs < N64
+        c_offs = tl.arange(0, C_PAD).to(tl.int64)
+        c_in = c_offs < C64
+        q_bt_base = pid_bt * N64 * C64
+        k_b_base = b_idx * N64 * C64
+
+        q_tile = tl.load(q_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], mask=q_mask[:, None] & c_in[None, :], other=0.0)
+        y_i = tl.load(y_ptr + pid_bt * N64 + q_offs, mask=q_mask, other=0.0).to(tl.float32)
+
+        dq_acc = tl.zeros((BLOCK_Q, C_PAD), dtype=tl.float32)
+        dscale_acc = 0.0
+        for k0 in range(0, N, BLOCK_K):
+            k_offs = tl.full((), 1, tl.int64) * k0 + tl.arange(0, BLOCK_K).to(tl.int64)
+            k_mask = k_offs < N64
+            valid = q_mask[:, None] & k_mask[None, :]
+            k_tile = tl.load(k_ptr + k_b_base + k_offs[:, None] * C64 + c_offs[None, :], mask=k_mask[:, None] & c_in[None, :], other=0.0)
+            s_ij = tl.dot(q_tile, tl.trans(k_tile), input_precision=PREC)
+            lc2_j = tl.load(lse_col_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+            pb_j = tl.load(pbwd_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            dpb_j = tl.load(dpbwd_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            a_rev = tl.where(valid, tl.math.exp2(s_ij * scale2 - lc2_j[None, :]), 0.0)
+            d_sim = tl.where(valid, a_rev * dpb_j[None, :] * (y_i[:, None] - pb_j[None, :]), 0.0)
+            dscale_acc += tl.sum(d_sim * s_ij)
+            dq_acc += tl.dot((d_sim * scale).to(k_tile.dtype), k_tile, input_precision=PREC)
+
+        tl.store(dq_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], dq_acc, mask=q_mask[:, None] & c_in[None, :])
+        tl.store(dscale_part_ptr + pid_bt * n_q_tiles + pid_q, dscale_acc)
+
+    @triton.jit
+    def _anchor_bwd_warp_bwd_dk_tsplit_exp2_kernel(
+        q_ptr, k_ptr, y_ptr, scale_ptr, lse_col_ptr, pbwd_ptr, dpbwd_ptr, dk_bt_ptr,
+        T, N, C,
+        BLOCK_Q: tl.constexpr, BLOCK_K: tl.constexpr, C_PAD: tl.constexpr, PREC: tl.constexpr,
+    ):
+        pid_k = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+        b_idx = pid_bt // T
+        N64 = tl.full((), N, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        scale = tl.load(scale_ptr).to(tl.float32)
+        scale2 = scale * 1.4426950408889634
+
+        k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+        k_mask = k_offs < N64
+        c_offs = tl.arange(0, C_PAD).to(tl.int64)
+        c_in = c_offs < C64
+        k_b_base = b_idx * N64 * C64
+        q_bt_base = pid_bt * N64 * C64
+
+        k_tile = tl.load(k_ptr + k_b_base + k_offs[:, None] * C64 + c_offs[None, :], mask=k_mask[:, None] & c_in[None, :], other=0.0)
+        lc2_j = tl.load(lse_col_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=1e20).to(tl.float32) * 1.4426950408889634
+        pb_j = tl.load(pbwd_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        dpb_j = tl.load(dpbwd_ptr + pid_bt * N64 + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+
+        dk_acc = tl.zeros((BLOCK_K, C_PAD), dtype=tl.float32)
+        for q0 in range(0, N, BLOCK_Q):
+            q_offs = tl.full((), 1, tl.int64) * q0 + tl.arange(0, BLOCK_Q).to(tl.int64)
+            q_mask = q_offs < N64
+            valid = q_mask[:, None] & k_mask[None, :]
+            q_tile = tl.load(q_ptr + q_bt_base + q_offs[:, None] * C64 + c_offs[None, :], mask=q_mask[:, None] & c_in[None, :], other=0.0)
+            y_i = tl.load(y_ptr + pid_bt * N64 + q_offs, mask=q_mask, other=0.0).to(tl.float32)
+            s_ij = tl.dot(q_tile, tl.trans(k_tile), input_precision=PREC)
+            a_rev = tl.where(valid, tl.math.exp2(s_ij * scale2 - lc2_j[None, :]), 0.0)
+            d_sim = tl.where(valid, a_rev * dpb_j[None, :] * (y_i[:, None] - pb_j[None, :]), 0.0)
+            dk_acc += tl.dot(tl.trans(d_sim * scale).to(q_tile.dtype), q_tile, input_precision=PREC)
+
+        tl.store(dk_bt_ptr + q_bt_base + k_offs[:, None] * C64 + c_offs[None, :], dk_acc, mask=k_mask[:, None] & c_in[None, :])
+
+    def _anchor_cv_fast_fwd_impl(
+        q: torch.Tensor, k: torch.Tensor, m0_2ch: torch.Tensor, fg_u8: torch.Tensor,
+        has_fg_u8: torch.Tensor, has_bg_u8: torch.Tensor, coords: torch.Tensor,
+        z_dust: torch.Tensor, scale: torch.Tensor,
+        has_dustbin: bool, compute_f_warp: bool, use_cycle: bool, compute_lse_col: bool,
+    ):
+        B, T, N, C = q.shape
+        comp_dtype = torch.get_autocast_dtype("cuda") if (q.is_cuda and torch.is_autocast_enabled("cuda")) else q.dtype
+        qc = q.to(dtype=comp_dtype).contiguous()
+        kc = k.to(dtype=comp_dtype).contiguous()
+        m0c = m0_2ch.float().contiguous()
+        fgc = fg_u8.contiguous()
+        hfgc = has_fg_u8.contiguous()
+        hbgc = has_bg_u8.contiguous()
+        coordsc = coords.float().contiguous()
+        zdc = z_dust.float().reshape(1).contiguous()
+        scc = scale.float().reshape(1).contiguous()
+        prec = _dot_prec(qc.dtype)
+
+        need_lse_col = bool(use_cycle or compute_lse_col)
+        if need_lse_col:
+            lse_col = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+            BLOCK_C_LC = min(64, triton.next_power_of_2(max(C, 16)))
+            _anchor_cv_lse_col_exp2_kernel[(triton.cdiv(N, 64), B * T)](
+                qc, kc, scc, lse_col, T, N, C,
+                BLOCK_Q=64, BLOCK_K=64, BLOCK_C=BLOCK_C_LC, PREC=prec, num_warps=4,
+            )
+        else:
+            lse_col = torch.empty((1,), device=qc.device, dtype=torch.float32)
+
+        pw = torch.empty((B, T, N, 2), device=qc.device, dtype=torch.float32)
+        fw = torch.empty((B, T, N, C), device=qc.device, dtype=qc.dtype) if compute_f_warp else qc.new_empty(0)
+        uraw = torch.empty((B, T, N, 2), device=qc.device, dtype=torch.float32)
+        ufg_raw = torch.empty((B, T, N, 2), device=qc.device, dtype=torch.float32)
+        sfg = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+        sbg = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+        pdust = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+        pcyc = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+        lse = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+        lse_fg = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+        fg_idx = torch.empty((B, T, N), device=qc.device, dtype=torch.int32)
+        bg_idx = torch.empty((B, T, N), device=qc.device, dtype=torch.int32)
+
+        if compute_f_warp and C <= 256:
+            C_PAD = triton.next_power_of_2(max(C, 16))
+            is_wide = C_PAD >= 256
+            BLOCK_Q = 32 if C_PAD >= 128 else 64
+            BLOCK_K = 32 if is_wide else 64
+            stages = 2 if is_wide else 3
+            _anchor_cv_v2_fwd_fused_fw_exp2_kernel[(triton.cdiv(N, BLOCK_Q), B * T)](
+                qc, kc, m0c, fgc, hfgc, hbgc, coordsc, zdc, scc, lse_col,
+                pw, fw, uraw, ufg_raw, sfg, sbg, pdust, pcyc,
+                lse, lse_fg, fg_idx, bg_idx,
+                T, N, C,
+                HAS_DUSTBIN=has_dustbin, USE_CYCLE=use_cycle,
+                BLOCK_Q=BLOCK_Q, BLOCK_K=BLOCK_K, C_PAD=C_PAD, PREC=prec,
+                num_warps=4, num_stages=stages,
+            )
+        else:
+            BLOCK_C = min(64, triton.next_power_of_2(max(C, 16)))
+            _anchor_cv_v2_fwd_exp2_kernel[(triton.cdiv(N, 64), B * T)](
+                qc, kc, m0c, fgc, hfgc, hbgc, coordsc, zdc, scc, lse_col,
+                pw, fw if compute_f_warp else qc, uraw, ufg_raw, sfg, sbg, pdust, pcyc,
+                lse, lse_fg, fg_idx, bg_idx,
+                T, N, C,
+                HAS_DUSTBIN=has_dustbin, COMPUTE_F_WARP=compute_f_warp, USE_CYCLE=use_cycle,
+                BLOCK_Q=64, BLOCK_K=64, BLOCK_C=BLOCK_C, PREC=prec, num_warps=4,
+            )
+        return pw, fw, uraw, ufg_raw, sfg, sbg, pdust, pcyc, lse, lse_fg, lse_col, fg_idx, bg_idx
+
+    def _anchor_cv_fast_bwd_impl(
+        q: torch.Tensor, k: torch.Tensor, m0_2ch: torch.Tensor, fg_u8: torch.Tensor,
+        has_fg_u8: torch.Tensor, has_bg_u8: torch.Tensor, coords: torch.Tensor, scale: torch.Tensor,
+        pw: torch.Tensor, fw: torch.Tensor, uraw: torch.Tensor, ufg_raw: torch.Tensor,
+        pdust: torch.Tensor, pcyc: torch.Tensor, lse: torch.Tensor, lse_fg: torch.Tensor,
+        lse_col: torch.Tensor, fg_idx: torch.Tensor, bg_idx: torch.Tensor,
+        dpw: torch.Tensor, dfw: torch.Tensor, duraw: torch.Tensor, dufg: torch.Tensor,
+        dsfg: torch.Tensor, dsbg: torch.Tensor, dpdust: torch.Tensor, dpcyc: torch.Tensor,
+        has_dustbin: bool, compute_f_warp: bool, use_cycle: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, T, N, C = q.shape
+        comp_dtype = fw.dtype if (compute_f_warp and fw.numel() > 0) else q.dtype
+        qc = q.to(dtype=comp_dtype).contiguous()
+        kc = k.to(dtype=comp_dtype).contiguous()
+        m0c = m0_2ch.float().contiguous()
+        fgc = fg_u8.contiguous()
+        hfgc = has_fg_u8.contiguous()
+        hbgc = has_bg_u8.contiguous()
+        coordsc = coords.float().contiguous()
+        scc = scale.float().reshape(1).contiguous()
+        prec = _dot_prec(qc.dtype)
+
+        dpwc = dpw.contiguous()
+        durc = duraw.contiguous()
+        dufc = dufg.contiguous()
+        dsfgc = dsfg.contiguous()
+        dsbgc = dsbg.contiguous()
+        dpdc = dpdust.contiguous()
+        dpcc = dpcyc.contiguous()
+        dfw_arg = dfw.to(dtype=qc.dtype).contiguous() if compute_f_warp else qc
+
+        BLOCK_N_D = 64
+        n_d_tiles = triton.cdiv(N, BLOCK_N_D)
+        D_row = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+        D_fg = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+        dzdust_part = torch.empty((B * T, n_d_tiles), device=qc.device, dtype=torch.float32) if has_dustbin else torch.empty((1,), device=qc.device, dtype=torch.float32)
+        _anchor_cv_pre_d_kernel[(n_d_tiles, B * T)](
+            pw, dpwc, uraw, durc, ufg_raw, dufc,
+            fw if compute_f_warp else qc, dfw_arg, pdust, dpdc, pcyc, dpcc,
+            D_row, D_fg, dzdust_part, N, C,
+            HAS_DUSTBIN=has_dustbin, COMPUTE_F_WARP=compute_f_warp, USE_CYCLE=use_cycle,
+            BLOCK_N=BLOCK_N_D, BLOCK_C=min(64, triton.next_power_of_2(max(C, 16))), num_warps=4,
+        )
+        dz_dust = dzdust_part.sum().reshape(1) if has_dustbin else torch.zeros((1,), device=qc.device, dtype=torch.float32)
+
+        if use_cycle:
+            D_col = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+            BLOCK_C_DC = min(64, triton.next_power_of_2(max(C, 16)))
+            _anchor_cv_dcol_pre_exp2_kernel[(triton.cdiv(N, 64), B * T)](
+                qc, kc, scc, lse, lse_col, dpcc, D_col,
+                T, N, C, BLOCK_Q=64, BLOCK_K=64, BLOCK_C=BLOCK_C_DC, PREC=prec, num_warps=4,
+            )
+        else:
+            D_col = torch.empty((1,), device=qc.device, dtype=torch.float32)
+
+        C_PAD = triton.next_power_of_2(max(C, 16))
+        is_wide = C_PAD >= 256
+        BLOCK_Q = 32 if C_PAD >= 128 else 64
+        BLOCK_K = 32 if is_wide else 64
+        stages = 2 if is_wide else 3
+        n_q_tiles = triton.cdiv(N, BLOCK_Q)
+        dq = torch.empty_like(qc)
+        dscale_part = torch.empty((B * T, n_q_tiles), device=qc.device, dtype=torch.float32)
+
+        _anchor_cv_v2_bwd_dq_exp2_kernel[(n_q_tiles, B * T)](
+            qc, kc, m0c, fgc, hfgc, hbgc, coordsc,
+            scc, lse, lse_fg, lse_col, fg_idx, bg_idx,
+            D_row, D_fg, D_col,
+            dpwc, dfw_arg, durc, dufc, dsfgc, dsbgc, dpcc,
+            dq, dscale_part,
+            T, N, C,
+            COMPUTE_F_WARP=compute_f_warp, USE_CYCLE=use_cycle,
+            BLOCK_Q=BLOCK_Q, BLOCK_K=BLOCK_K, C_PAD=C_PAD, PREC=prec,
+            num_warps=4, num_stages=stages,
+        )
+
+        BLOCK_K_DK = 32 if C_PAD >= 128 else 64
+        BLOCK_Q_DK = 32 if is_wide else 64
+        dk_bt = torch.empty((B, T, N, C), device=qc.device, dtype=torch.float32)
+        _anchor_cv_v2_bwd_dk_tsplit_exp2_kernel[(triton.cdiv(N, BLOCK_K_DK), B * T)](
+            qc, kc, m0c, fgc, hfgc, hbgc, coordsc,
+            scc, lse, lse_fg, lse_col, fg_idx, bg_idx,
+            D_row, D_fg, D_col,
+            dpwc, dfw_arg, durc, dufc, dsfgc, dsbgc, dpcc,
+            dk_bt,
+            T, N, C,
+            COMPUTE_F_WARP=compute_f_warp, USE_CYCLE=use_cycle,
+            BLOCK_Q=BLOCK_Q_DK, BLOCK_K=BLOCK_K_DK, C_PAD=C_PAD, PREC=prec,
+            num_warps=4, num_stages=stages,
+        )
+        dk = dk_bt.sum(dim=1).to(dtype=k.dtype)
+        del dk_bt
+        dscale = dscale_part.sum().reshape(1)
+        return dq.to(dtype=q.dtype), dk, dz_dust, dscale
+
+    class _AnchorCV2FastFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx: Any,
+            q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, z_dust, scale,
+            has_dustbin: bool, compute_f_warp: bool, use_cycle: bool, compute_lse_col: bool,
+        ):
+            outs = _anchor_cv_fast_fwd_impl(
+                q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, z_dust, scale,
+                has_dustbin, compute_f_warp, use_cycle, compute_lse_col,
+            )
+            pw, fw, uraw, ufg_raw, _sfg, _sbg, pdust, pcyc, lse, lse_fg, lse_col, fg_idx, bg_idx = outs
+            ctx.save_for_backward(
+                q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, scale,
+                pw, fw, uraw, ufg_raw, pdust, pcyc, lse, lse_fg, lse_col, fg_idx, bg_idx,
+            )
+            ctx.meta = (has_dustbin, compute_f_warp, use_cycle)
+            ctx.mark_non_differentiable(lse, lse_fg, lse_col, fg_idx, bg_idx)
+            return outs
+
+        @staticmethod
+        def backward(ctx: Any, dpw, dfw, duraw, dufg, dsfg, dsbg, dpdust, dpcyc, *_unused):
+            (
+                q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, scale,
+                pw, fw, uraw, ufg_raw, pdust, pcyc, lse, lse_fg, lse_col, fg_idx, bg_idx,
+            ) = ctx.saved_tensors
+            has_dustbin, compute_f_warp, use_cycle = ctx.meta
+            dpw_t = dpw if dpw is not None else torch.zeros_like(pw)
+            dfw_t = dfw if (dfw is not None and compute_f_warp) else (torch.zeros_like(fw) if compute_f_warp else q.new_empty(0))
+            duraw_t = duraw if duraw is not None else torch.zeros_like(uraw)
+            dufg_t = dufg if dufg is not None else torch.zeros_like(ufg_raw)
+            dsfg_t = dsfg if dsfg is not None else torch.zeros_like(pdust)
+            dsbg_t = dsbg if dsbg is not None else torch.zeros_like(pdust)
+            dpdust_t = dpdust if dpdust is not None else torch.zeros_like(pdust)
+            dpcyc_t = dpcyc if dpcyc is not None else torch.zeros_like(pcyc)
+            dq, dk, dz_dust, dscale = _anchor_cv_fast_bwd_impl(
+                q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, scale,
+                pw, fw, uraw, ufg_raw, pdust, pcyc, lse, lse_fg, lse_col, fg_idx, bg_idx,
+                dpw_t, dfw_t, duraw_t, dufg_t, dsfg_t, dsbg_t, dpdust_t, dpcyc_t,
+                has_dustbin, compute_f_warp, use_cycle,
+            )
+            return (
+                dq, dk, None, None, None, None, None,
+                dz_dust if has_dustbin else None,
+                dscale,
+                None, None, None, None,
+            )
+
+    @torch.library.custom_op("second_opt::anchor_cv_fast_fwd", mutates_args=())
+    def _anchor_cv_fast_fwd_op(
+        q: torch.Tensor, k: torch.Tensor, m0_2ch: torch.Tensor, fg_u8: torch.Tensor,
+        has_fg_u8: torch.Tensor, has_bg_u8: torch.Tensor, coords: torch.Tensor,
+        z_dust: torch.Tensor, scale: torch.Tensor,
+        has_dustbin: bool, compute_f_warp: bool, use_cycle: bool, compute_lse_col: bool,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+    ]:
+        return _anchor_cv_fast_fwd_impl(
+            q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, z_dust, scale,
+            has_dustbin, compute_f_warp, use_cycle, compute_lse_col,
+        )
+
+    @_anchor_cv_fast_fwd_op.register_fake
+    def _(q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, z_dust, scale, has_dustbin, compute_f_warp, use_cycle, compute_lse_col):
+        B, T, N, C = q.shape
+        dt = q.dtype
+        need_lc = bool(use_cycle or compute_lse_col)
+        return (
+            torch.empty((B, T, N, 2), device=q.device, dtype=torch.float32),
+            torch.empty((B, T, N, C), device=q.device, dtype=dt) if compute_f_warp else q.new_empty(0, dtype=dt),
+            torch.empty((B, T, N, 2), device=q.device, dtype=torch.float32),
+            torch.empty((B, T, N, 2), device=q.device, dtype=torch.float32),
+            torch.empty((B, T, N), device=q.device, dtype=torch.float32),
+            torch.empty((B, T, N), device=q.device, dtype=torch.float32),
+            torch.empty((B, T, N), device=q.device, dtype=torch.float32),
+            torch.empty((B, T, N), device=q.device, dtype=torch.float32),
+            torch.empty((B, T, N), device=q.device, dtype=torch.float32),
+            torch.empty((B, T, N), device=q.device, dtype=torch.float32),
+            torch.empty((B, T, N) if need_lc else (1,), device=q.device, dtype=torch.float32),
+            torch.empty((B, T, N), device=q.device, dtype=torch.int32),
+            torch.empty((B, T, N), device=q.device, dtype=torch.int32),
+        )
+
+    @torch.library.custom_op("second_opt::anchor_cv_fast_bwd", mutates_args=())
+    def _anchor_cv_fast_bwd_op(
+        q: torch.Tensor, k: torch.Tensor, m0_2ch: torch.Tensor, fg_u8: torch.Tensor,
+        has_fg_u8: torch.Tensor, has_bg_u8: torch.Tensor, coords: torch.Tensor, scale: torch.Tensor,
+        pw: torch.Tensor, fw: torch.Tensor, uraw: torch.Tensor, ufg_raw: torch.Tensor,
+        pdust: torch.Tensor, pcyc: torch.Tensor, lse: torch.Tensor, lse_fg: torch.Tensor,
+        lse_col: torch.Tensor, fg_idx: torch.Tensor, bg_idx: torch.Tensor,
+        dpw: torch.Tensor, dfw: torch.Tensor, duraw: torch.Tensor, dufg: torch.Tensor,
+        dsfg: torch.Tensor, dsbg: torch.Tensor, dpdust: torch.Tensor, dpcyc: torch.Tensor,
+        has_dustbin: bool, compute_f_warp: bool, use_cycle: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _anchor_cv_fast_bwd_impl(
+            q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, scale,
+            pw, fw, uraw, ufg_raw, pdust, pcyc, lse, lse_fg, lse_col, fg_idx, bg_idx,
+            dpw, dfw, duraw, dufg, dsfg, dsbg, dpdust, dpcyc,
+            has_dustbin, compute_f_warp, use_cycle,
+        )
+
+    @_anchor_cv_fast_bwd_op.register_fake
+    def _(q, k, *rest):
+        return (
+            torch.empty_like(q),
+            torch.empty_like(k),
+            torch.empty((1,), device=q.device, dtype=torch.float32),
+            torch.empty((1,), device=q.device, dtype=torch.float32),
+        )
+
+    def _anchor_cv_fast_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: tuple[Any, ...]) -> None:
+        q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, _zd, scale, has_dustbin, compute_f_warp, use_cycle, _clc = inputs
+        pw, fw, uraw, ufg_raw, _sfg, _sbg, pdust, pcyc, lse, lse_fg, lse_col, fg_idx, bg_idx = output
+        ctx.save_for_backward(
+            q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, scale,
+            pw, fw, uraw, ufg_raw, pdust, pcyc, lse, lse_fg, lse_col, fg_idx, bg_idx,
+        )
+        ctx.meta = (has_dustbin, compute_f_warp, use_cycle)
+
+    def _anchor_cv_fast_bwd(ctx: Any, dpw, dfw, duraw, dufg, dsfg, dsbg, dpdust, dpcyc, *_unused):
+        (
+            q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, scale,
+            pw, fw, uraw, ufg_raw, pdust, pcyc, lse, lse_fg, lse_col, fg_idx, bg_idx,
+        ) = ctx.saved_tensors
+        has_dustbin, compute_f_warp, use_cycle = ctx.meta
+        dpw_t = dpw if dpw is not None else torch.zeros_like(pw)
+        dfw_t = dfw if (dfw is not None and compute_f_warp) else (torch.zeros_like(fw) if compute_f_warp else q.new_empty(0))
+        duraw_t = duraw if duraw is not None else torch.zeros_like(uraw)
+        dufg_t = dufg if dufg is not None else torch.zeros_like(ufg_raw)
+        dsfg_t = dsfg if dsfg is not None else torch.zeros_like(pdust)
+        dsbg_t = dsbg if dsbg is not None else torch.zeros_like(pdust)
+        dpdust_t = dpdust if dpdust is not None else torch.zeros_like(pdust)
+        dpcyc_t = dpcyc if dpcyc is not None else torch.zeros_like(pcyc)
+        dq, dk, dz_dust, dscale = _anchor_cv_fast_bwd_op(
+            q, k, m0_2ch, fg_u8, has_fg_u8, has_bg_u8, coords, scale,
+            pw, fw, uraw, ufg_raw, pdust, pcyc, lse, lse_fg, lse_col, fg_idx, bg_idx,
+            dpw_t, dfw_t, duraw_t, dufg_t, dsfg_t, dsbg_t, dpdust_t, dpcyc_t,
+            has_dustbin, compute_f_warp, use_cycle,
+        )
+        return (
+            dq, dk, None, None, None, None, None,
+            dz_dust if has_dustbin else None,
+            dscale,
+            None, None, None, None,
+        )
+
+    _anchor_cv_fast_fwd_op.register_autograd(_anchor_cv_fast_bwd, setup_context=_anchor_cv_fast_setup_ctx)
+
+    def _anchor_bwd_warp_fast_fwd_impl(
+        q: torch.Tensor, k: torch.Tensor, y_t: torch.Tensor,
+        scale: torch.Tensor, lse_col_in: torch.Tensor, has_lse_col: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, T, N, C = q.shape
+        comp_dtype = torch.get_autocast_dtype("cuda") if (q.is_cuda and torch.is_autocast_enabled("cuda")) else q.dtype
+        qc = q.to(dtype=comp_dtype).contiguous()
+        kc = k.to(dtype=comp_dtype).contiguous()
+        yc = y_t.float().contiguous()
+        scc = scale.float().reshape(1).contiguous()
+        prec = _dot_prec(qc.dtype)
+        BLOCK_C = min(64, triton.next_power_of_2(max(C, 16)))
+
+        if has_lse_col:
+            lse_col = lse_col_in.float().contiguous()
+            lse_col_ret = q.new_empty(0, dtype=torch.float32)
+        else:
+            lse_col = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+            _anchor_cv_lse_col_exp2_kernel[(triton.cdiv(N, 64), B * T)](
+                qc, kc, scc, lse_col, T, N, C,
+                BLOCK_Q=64, BLOCK_K=64, BLOCK_C=BLOCK_C, PREC=prec, num_warps=4,
+            )
+            lse_col_ret = lse_col
+
+        pbwd = torch.empty((B, T, N), device=qc.device, dtype=torch.float32)
+        _anchor_bwd_warp_fwd_exp2_kernel[(triton.cdiv(N, 64), B * T)](
+            qc, kc, yc, scc, lse_col, pbwd, T, N, C,
+            BLOCK_Q=64, BLOCK_K=64, BLOCK_C=BLOCK_C, PREC=prec, num_warps=4,
+        )
+        return pbwd, lse_col_ret
+
+    def _anchor_bwd_warp_fast_bwd_impl(
+        q: torch.Tensor, k: torch.Tensor, y_t: torch.Tensor,
+        scale: torch.Tensor, lse_col: torch.Tensor, pbwd: torch.Tensor, dpbwd: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, T, N, C = q.shape
+        comp_dtype = torch.get_autocast_dtype("cuda") if (q.is_cuda and torch.is_autocast_enabled("cuda")) else q.dtype
+        qc = q.to(dtype=comp_dtype).contiguous()
+        kc = k.to(dtype=comp_dtype).contiguous()
+        yc = y_t.float().contiguous()
+        scc = scale.float().reshape(1).contiguous()
+        lcc = lse_col.float().contiguous()
+        pbwc = pbwd.contiguous()
+        dpbc = dpbwd.contiguous()
+        prec = _dot_prec(qc.dtype)
+
+        C_PAD = triton.next_power_of_2(max(C, 16))
+        is_wide = C_PAD >= 256
+        BLOCK_Q = 32 if C_PAD >= 128 else 64
+        BLOCK_K = 32 if is_wide else 64
+        stages = 2 if is_wide else 3
+        n_q_tiles = triton.cdiv(N, BLOCK_Q)
+        dq = torch.empty_like(qc)
+        dscale_part = torch.empty((B * T, n_q_tiles), device=qc.device, dtype=torch.float32)
+
+        _anchor_bwd_warp_bwd_dq_exp2_kernel[(n_q_tiles, B * T)](
+            qc, kc, yc, scc, lcc, pbwc, dpbc,
+            dq, dscale_part, T, N, C,
+            BLOCK_Q=BLOCK_Q, BLOCK_K=BLOCK_K, C_PAD=C_PAD, PREC=prec, num_warps=4, num_stages=stages,
+        )
+        BLOCK_K_DK = 32 if C_PAD >= 128 else 64
+        BLOCK_Q_DK = 32 if is_wide else 64
+        dk_bt = torch.empty((B, T, N, C), device=qc.device, dtype=torch.float32)
+        _anchor_bwd_warp_bwd_dk_tsplit_exp2_kernel[(triton.cdiv(N, BLOCK_K_DK), B * T)](
+            qc, kc, yc, scc, lcc, pbwc, dpbc,
+            dk_bt, T, N, C,
+            BLOCK_Q=BLOCK_Q_DK, BLOCK_K=BLOCK_K_DK, C_PAD=C_PAD, PREC=prec, num_warps=4, num_stages=stages,
+        )
+        dk = dk_bt.sum(dim=1).to(dtype=k.dtype)
+        del dk_bt
+        return dq.to(dtype=q.dtype), dk, dscale_part.sum().reshape(1)
+
+    class _AnchorBwdWarpFastFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx: Any, q, k, y_t, scale, lse_col_in, has_lse_col: bool):
+            pbwd, lse_col_ret = _anchor_bwd_warp_fast_fwd_impl(q, k, y_t, scale, lse_col_in, has_lse_col)
+            lse_col = lse_col_in if has_lse_col else lse_col_ret
+            ctx.save_for_backward(q, k, y_t, scale, lse_col, pbwd)
+            ctx.mark_non_differentiable(lse_col_ret)
+            return pbwd, lse_col_ret
+
+        @staticmethod
+        def backward(ctx: Any, dpbwd, _dlse):
+            q, k, y_t, scale, lse_col, pbwd = ctx.saved_tensors
+            dpbwd_t = dpbwd if dpbwd is not None else torch.zeros_like(pbwd)
+            dq, dk, dscale = _anchor_bwd_warp_fast_bwd_impl(q, k, y_t, scale, lse_col, pbwd, dpbwd_t)
+            return dq, dk, None, dscale, None, None
+
+    @torch.library.custom_op("second_opt::anchor_bwd_warp_fast_fwd", mutates_args=())
+    def _anchor_bwd_warp_fast_fwd_op(
+        q: torch.Tensor, k: torch.Tensor, y_t: torch.Tensor,
+        scale: torch.Tensor, lse_col_in: torch.Tensor, has_lse_col: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return _anchor_bwd_warp_fast_fwd_impl(q, k, y_t, scale, lse_col_in, has_lse_col)
+
+    @_anchor_bwd_warp_fast_fwd_op.register_fake
+    def _(q, k, y_t, scale, lse_col_in, has_lse_col):
+        B, T, N, _C = q.shape
+        return (
+            torch.empty((B, T, N), device=q.device, dtype=torch.float32),
+            q.new_empty(0, dtype=torch.float32) if has_lse_col else torch.empty((B, T, N), device=q.device, dtype=torch.float32),
+        )
+
+    @torch.library.custom_op("second_opt::anchor_bwd_warp_fast_bwd", mutates_args=())
+    def _anchor_bwd_warp_fast_bwd_op(
+        q: torch.Tensor, k: torch.Tensor, y_t: torch.Tensor,
+        scale: torch.Tensor, lse_col: torch.Tensor, pbwd: torch.Tensor, dpbwd: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _anchor_bwd_warp_fast_bwd_impl(q, k, y_t, scale, lse_col, pbwd, dpbwd)
+
+    @_anchor_bwd_warp_fast_bwd_op.register_fake
+    def _(q, k, y_t, scale, lse_col, pbwd, dpbwd):
+        return torch.empty_like(q), torch.empty_like(k), torch.empty((1,), device=q.device, dtype=torch.float32)
+
+    def _bwd_warp_fast_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: tuple[Any, ...]) -> None:
+        q, k, y_t, scale, lse_col_in, has_lse_col = inputs
+        pbwd, lse_col_out = output
+        ctx.save_for_backward(q, k, y_t, scale, lse_col_in if has_lse_col else lse_col_out, pbwd)
+
+    def _bwd_warp_fast_bwd(ctx: Any, dpbwd, _dlse):
+        q, k, y_t, scale, lse_col, pbwd = ctx.saved_tensors
+        dpbwd_t = dpbwd if dpbwd is not None else torch.zeros_like(pbwd)
+        dq, dk, dscale = _anchor_bwd_warp_fast_bwd_op(q, k, y_t, scale, lse_col, pbwd, dpbwd_t)
+        return dq, dk, None, dscale, None, None
+
+    _anchor_bwd_warp_fast_fwd_op.register_autograd(_bwd_warp_fast_bwd, setup_context=_bwd_warp_fast_setup_ctx)
+
 
 def triton_anchor_bwd_warp(
     q: torch.Tensor,
@@ -1955,7 +3451,7 @@ def triton_anchor_bwd_warp(
     logit_scale: torch.Tensor | float,
     lse_col: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Zero-HBM Flash kernel for `R5-4` backward warp `p_bwd = softmax(sim, dim=-2)^T @ y_t` (`[B, T, N]`)."""
+    """Zero-HBM Flash kernel for `R5-4` backward warp (`T`-split `bwd_dk` + `exp2` + dual eager/compile)."""
     k3 = k.squeeze(1) if k.ndim == 4 else k
     C = q.shape[-1]
     if (
@@ -1973,8 +3469,14 @@ def triton_anchor_bwd_warp(
     )
     has_lc = lse_col is not None
     lc_arg = lse_col.detach() if lse_col is not None else torch.empty((1,), device=q.device, dtype=torch.float32)
-    pbwd, _ = _anchor_bwd_warp_v1_fwd_op(q, k3, target_masks_ds, sc, lc_arg, has_lc)
-    return pbwd.to(dtype=q.dtype)
+    out_dtype = torch.get_autocast_dtype("cuda") if (q.is_cuda and torch.is_autocast_enabled("cuda")) else q.dtype
+    q_in = q.to(dtype=out_dtype)
+    k_in = k3.to(dtype=out_dtype)
+    if torch.compiler.is_compiling():
+        pbwd, _ = _anchor_bwd_warp_fast_fwd_op(q_in, k_in, target_masks_ds, sc, lc_arg, has_lc)
+    else:
+        pbwd, _ = _AnchorBwdWarpFastFn.apply(q_in, k_in, target_masks_ds, sc, lc_arg, has_lc)
+    return pbwd.to(dtype=out_dtype)
 
 
 def triton_anchor_cost_volume_v2(
@@ -1992,28 +3494,7 @@ def triton_anchor_cost_volume_v2(
     target_masks_ds: torch.Tensor | None = None,
     fg_thresh: float = 0.05,
 ) -> dict[str, Any]:
-    """Flash-style B300 Triton `AllPairsAnchorCostVolumeV2` with ZERO `[B, T, N, N]` HBM materialization.
-
-    Args:
-        q: `[B, T, N, C]` L2-normalized query features across `T` frames.
-        k: `[B, N, C]` (or `[B, 1, N, C]`) L2-normalized `t=0` anchor features.
-        fg_mask: `[B, N, 2]` (`[m0_area, m0_max]`), `[B, N, 1]`, or `[B, N]` anchor prompt mask.
-        z_dust: Dustbin logit scalar (e.g. `dustbin_cos * logit_scale`), or `None` to disable dustbin.
-        logit_scale: Positive multiplicative temperature (`self.logit_scale.exp().clamp(max=50.0)`).
-        coords: Optional `[N, 2]` (or `[1, 1, N, 2]`) normalized `(y, x)` coordinates in `[-1, 1]`.
-        grid_hw: Optional `(Hp, Wp)` used to build/cache `coords` when `coords is None`.
-        compute_f_warp: If False, skips `f_warp` (`A @ k`) and returns `"f_warp": None`.
-        use_dual_softmax_cycle: If True, computes mutual-match `p_cycle = (A * softmax(sim, dim=-2)).sum(-1)`.
-        return_aux_maps: If True, attaches `"aux_maps"` (`p_fwd`, `lse_col`, `q`, `k`, `logit_scale`,
-                         plus `"p_bwd"` if `target_masks_ds` is supplied) for `R5-4` supervision.
-        target_masks_ds: Optional `[B, T, N]` area-downsampled targets for fused `p_bwd`.
-        fg_thresh: Foreground membership threshold on `m0_max` (default `0.05`).
-
-    Returns:
-        dict with keys: `p_warp [B,T,N,2]`, `f_warp [B,T,N,C] | None`, `u_flow [B,T,N,2]`,
-        `u_fg_flow [B,T,N,2]`, `fg_bg_margin [B,T,N,1]`, `s_fg_max [B,T,N,1]`, `s_bg_max [B,T,N,1]`,
-        `p_dust [B,T,N,1]`, `p_cycle [B,T,N,1]`, `occ_stats [B,T,8]`, and optional `aux_maps`.
-    """
+    """Flash-style B300 Triton `AllPairsAnchorCostVolumeV2` (`T`-split `bwd_dk` + `exp2` + fused pre-D)."""
     B, T, N, C = q.shape
     k3 = k.squeeze(1) if k.ndim == 4 else k
     if (
@@ -2050,12 +3531,13 @@ def triton_anchor_cost_volume_v2(
     else:
         sc_t = torch.tensor([float(logit_scale)], device=q.device, dtype=torch.float32)
 
+    out_dtype = torch.get_autocast_dtype("cuda") if (q.is_cuda and torch.is_autocast_enabled("cuda")) else q.dtype
+    q_in = q.to(dtype=out_dtype)
+    k_in = k3.to(dtype=out_dtype)
     compute_lse_col = bool(use_dual_softmax_cycle or return_aux_maps)
-    (
-        pw, fw, uraw, ufg_raw, sfg, sbg, pdust, pcyc, _lse, _lse_fg, lse_col, _fgi, _bgi
-    ) = _anchor_cv_v2_fwd_op(
-        q,
-        k3,
+    args = (
+        q_in,
+        k_in,
         m0_2ch.float(),
         fg_bool.to(torch.uint8),
         has_fg.to(torch.uint8),
@@ -2068,6 +3550,10 @@ def triton_anchor_cost_volume_v2(
         bool(use_dual_softmax_cycle),
         compute_lse_col,
     )
+    if torch.compiler.is_compiling():
+        pw, fw, uraw, ufg_raw, sfg, sbg, pdust, pcyc, _lse, _lse_fg, lse_col, _fgi, _bgi = _anchor_cv_fast_fwd_op(*args)
+    else:
+        pw, fw, uraw, ufg_raw, sfg, sbg, pdust, pcyc, _lse, _lse_fg, lse_col, _fgi, _bgi = _AnchorCV2FastFn.apply(*args)
 
     coords_v = coords_f.view(1, 1, N, 2)
     pdust_f = pdust.unsqueeze(-1)
@@ -2076,25 +3562,25 @@ def triton_anchor_cost_volume_v2(
     sbg_f = sbg.unsqueeze(-1)
 
     if has_dustbin:
-        u_flow = (uraw / (1.0 - pdust_f).clamp_min(1e-4) - coords_v).to(q.dtype)
+        u_flow = (uraw / (1.0 - pdust_f).clamp_min(1e-4) - coords_v).to(out_dtype)
     else:
-        u_flow = (uraw - coords_v).to(q.dtype)
+        u_flow = (uraw - coords_v).to(out_dtype)
 
     u_fg_flow = torch.where(
         has_fg.view(B, 1, 1, 1),
-        (ufg_raw - coords_v).to(q.dtype),
-        torch.zeros((B, T, N, 2), device=q.device, dtype=q.dtype),
+        (ufg_raw - coords_v).to(out_dtype),
+        torch.zeros((B, T, N, 2), device=q.device, dtype=out_dtype),
     )
     fg_bg_margin = torch.where(
         (has_fg & has_bg).view(B, 1, 1, 1),
-        (sfg_f - sbg_f).to(q.dtype),
-        torch.zeros((B, T, N, 1), device=q.device, dtype=q.dtype),
+        (sfg_f - sbg_f).to(out_dtype),
+        torch.zeros((B, T, N, 1), device=q.device, dtype=out_dtype),
     )
-    pw_o = pw.to(q.dtype)
-    sfg_o = sfg_f.to(q.dtype)
-    sbg_o = sbg_f.to(q.dtype)
-    pdust_o = pdust_f.to(q.dtype)
-    pcyc_o = pcyc_f.to(q.dtype)
+    pw_o = pw.to(out_dtype)
+    sfg_o = sfg_f.to(out_dtype)
+    sbg_o = sbg_f.to(out_dtype)
+    pdust_o = pdust_f.to(out_dtype)
+    pcyc_o = pcyc_f.to(out_dtype)
     occ_stats = _compute_occ_stats(sfg_o, fg_bg_margin, pw_o, pcyc_o, pdust_o)
 
     res: dict[str, Any] = {

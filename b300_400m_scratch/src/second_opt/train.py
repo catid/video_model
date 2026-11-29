@@ -171,6 +171,10 @@ class HybridOptimizer:
         self.sharding = sharding
         self.shard_optimizer = shard_optimizer
         self.handles_own_sync = handles_own_sync
+        self._dual_stream_enabled: bool = False
+        self._side_stream: torch.cuda.Stream | None = None
+        self._ev_start: torch.cuda.Event | None = None
+        self._ev_mlp_done: torch.cuda.Event | None = None
 
         self.param_groups: list[dict[str, Any]] = []
         if self.matrix_opt is not None:
@@ -181,6 +185,37 @@ class HybridOptimizer:
             for g in self.aux_opt.param_groups:
                 g.setdefault("base_lr", float(g["lr"]))
                 self.param_groups.append(g)
+
+    def on_precision_switch(self, *args: Any, **kwargs: Any) -> int:
+        """Forward precision-switch refresh hooks (e.g. MXFP8 -> BF16 cooldown) to all sub-opts."""
+        refreshed = 0
+        for sub in (self.matrix_opt, self.aux_opt):
+            if sub is None:
+                continue
+            fn = getattr(sub, "on_precision_switch", None) or getattr(sub, "request_refresh", None)
+            if callable(fn):
+                res = fn(*args, **kwargs)
+                if isinstance(res, int):
+                    refreshed += res
+        return refreshed
+
+    request_refresh = on_precision_switch
+
+    def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
+        """Bind or clear a static 0-D GPU `clip_scale` buffer across sub-optimizers."""
+        for sub in (self.matrix_opt, self.aux_opt):
+            if sub is None:
+                continue
+            fn = getattr(sub, "set_fused_clip_scale", None)
+            if callable(fn):
+                fn(clip_scale)
+
+    def enable_dual_stream(self, enabled: bool = True) -> None:
+        """Enable concurrent `mlp_opt` (side stream) || `attn_opt` (main stream) execution."""
+        self._dual_stream_enabled = bool(enabled)
+        fn = getattr(self.matrix_opt, "enable_dual_stream", None)
+        if callable(fn):
+            fn(enabled)
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         if self.matrix_opt is not None:
@@ -202,13 +237,27 @@ class HybridOptimizer:
         if self.aux_opt is not None and hasattr(self.aux_opt, "close"):
             self.aux_opt.close()
 
-    def step_async(self) -> Callable[[], dict[str, float]]:
-        """Launch matrix step, overlapped async parameter sync, and aux step without host sync.
+    def step_async(
+        self,
+        *,
+        ema: Any | None = None,
+        ema_step: int | None = None,
+        ema_progress: float | None = None,
+        ema_prox_gamma: float = 0.0,
+    ) -> Callable[[], dict[str, float]]:
+        """Launch matrix step, overlapped async parameter sync, aux step, and optional sharded EMA.
+
+        Supports unified dual-stream (`mlp_opt` on `side_stream` || `attn_opt` on `main_stream`)
+        AND split-phase pipelined BF16 `all_gather` (`MLP` enqueued strictly before `Attn` across
+        all ranks for 100% deadlock-free `NCCL_NVLS_ENABLE=0` safety!). When `ema` is passed with
+        `ema_prox_gamma == 0.0` and `ema.is_sharded == True`, overlaps `ema.update(...)` inside the
+        in-flight `all_gather` window (`0.00 ms` exposed).
 
         Returns a zero-argument `resolve()` closure to be invoked AFTER CUDA has been
-        synchronized, returning the exact phase timing dict (including non-overlapping
-        `sync_ms` and `aux_ms`, plus any optional K-FAC hook timing keys).
+        synchronized, returning the exact phase timing dict (plus `"ema_ms"` when `ema` ran here).
         """
+        from second_opt.distributed import SplitPhaseShardingPlan
+
         use_cuda = torch.cuda.is_available()
         do_sync = bool(
             self.shard_optimizer
@@ -216,6 +265,18 @@ class HybridOptimizer:
             and self.sharding.world_size > 1
             and not self.handles_own_sync
         )
+        run_ema_here = ema is not None and ema_step is not None and float(ema_prox_gamma) <= 0.0
+        can_overlap_ema = bool(run_ema_here and getattr(ema, "is_sharded", False))
+
+        def _invoke_ema() -> None:
+            assert ema is not None and ema_step is not None
+            if ema_progress is not None:
+                try:
+                    ema.update(ema_step, progress=ema_progress)
+                    return
+                except TypeError:
+                    pass
+            ema.update(ema_step)
 
         if not use_cuda:
             timings: dict[str, float] = {k: 0.0 for k in TIMING_KEYS}
@@ -250,10 +311,18 @@ class HybridOptimizer:
                 ta0 = time.perf_counter()
                 self.aux_opt.step()
                 timings["aux_ms"] = (time.perf_counter() - ta0) * 1000.0
+            if can_overlap_ema:
+                te0 = time.perf_counter()
+                _invoke_ema()
+                timings["ema_ms"] = (time.perf_counter() - te0) * 1000.0
             if sync_handle is not None:
                 tw0 = time.perf_counter()
                 sync_handle.wait()
                 timings["sync_ms"] += (time.perf_counter() - tw0) * 1000.0
+            if run_ema_here and not can_overlap_ema:
+                te0 = time.perf_counter()
+                _invoke_ema()
+                timings["ema_ms"] = (time.perf_counter() - te0) * 1000.0
 
             return lambda: timings
 
@@ -261,65 +330,204 @@ class HybridOptimizer:
         mat_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         pack_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         aux_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+        ema_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         wait_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
 
         custom_breakdown_cuda: dict[str, float] | None = None
-        if self.matrix_opt is not None:
-            m0 = torch.cuda.Event(enable_timing=True)
-            m1 = torch.cuda.Event(enable_timing=True)
-            m0.record()
-            ret = self.matrix_opt.step()
-            m1.record()
-            mat_evs = (m0, m1)
-            if isinstance(ret, dict):
-                custom_breakdown_cuda = ret
-
-        do_aux = self.aux_opt is not None and (
-            custom_breakdown_cuda is None or "aux_ms" not in custom_breakdown_cuda
+        is_split = (
+            do_sync
+            and isinstance(self.sharding, SplitPhaseShardingPlan)
+            and self.sharding.has_split
+            and self.matrix_opt is not None
+            and getattr(self.matrix_opt, "mlp_opt", None) is not None
+            and getattr(self.matrix_opt, "attn_opt", None) is not None
         )
 
-        # Launch async parameter all_gather BEFORE aux_opt.step() so NVLink transfer overlaps
-        # concurrently with embeddings + RMSNorm AdamW compute!
-        sync_handle = None
-        if do_sync and self.sharding is not None:
+        if is_split:
+            assert isinstance(self.sharding, SplitPhaseShardingPlan)
+            mlp_opt = self.matrix_opt.mlp_opt  # type: ignore[union-attr]
+            attn_opt = self.matrix_opt.attn_opt  # type: ignore[union-attr]
+            # Find device from matrix_opt params
+            dev = next(
+                (p.device for g in self.matrix_opt.param_groups for p in g["params"] if p.is_cuda),
+                torch.device("cuda"),
+            )
+            main_stream = torch.cuda.current_stream(device=dev)
+
+            m0 = torch.cuda.Event(enable_timing=True)
+            m1 = torch.cuda.Event(enable_timing=True)
+            m0.record(main_stream)
+
+            sub_dicts: list[dict[str, float]] = []
+            ev_mlp_done: torch.cuda.Event | None = None
+
+            if self._dual_stream_enabled:
+                if self._side_stream is None or self._side_stream.device != dev:
+                    self._side_stream = torch.cuda.Stream(device=dev)
+                    self._ev_start = torch.cuda.Event()
+                    self._ev_mlp_done = torch.cuda.Event()
+                assert self._ev_start is not None and self._ev_mlp_done is not None
+                side_stream = self._side_stream
+                self._ev_start.record(main_stream)
+                side_stream.wait_event(self._ev_start)
+                # Strictly enqueue MLP step + MLP all_gather FIRST in host order across all ranks!
+                with torch.cuda.stream(side_stream):
+                    mlp_ret = mlp_opt.step()
+                    self._ev_mlp_done.record(side_stream)
+                    mlp_packed = bool(getattr(mlp_opt, "_sendbuf_packed_this_step", False))
+                    mlp_handle = self.sharding.sync_phase_async(
+                        "mlp", skip_pack=mlp_packed, comm_dtype=self.sharding.default_comm_dtype
+                    )
+                ev_mlp_done = self._ev_mlp_done
+                if isinstance(mlp_ret, dict):
+                    sub_dicts.append(mlp_ret)
+            else:
+                mlp_ret = mlp_opt.step()
+                if isinstance(mlp_ret, dict):
+                    sub_dicts.append(mlp_ret)
+                mlp_packed = bool(getattr(mlp_opt, "_sendbuf_packed_this_step", False))
+                mlp_handle = self.sharding.sync_phase_async(
+                    "mlp", skip_pack=mlp_packed, comm_dtype=self.sharding.default_comm_dtype
+                )
+
+            # Run Attn (NorOKLS) on main_stream concurrently with side_stream MLP + MLP all_gather!
+            attn_ret = attn_opt.step()
+            if isinstance(attn_ret, dict):
+                sub_dicts.append(attn_ret)
+            m1.record(main_stream)
+            mat_evs = (m0, m1)
+            if sub_dicts:
+                custom_breakdown_cuda = {"_sub_dicts": sub_dicts}  # type: ignore[dict-item]
+
+            # Launch Attn all_gather SECOND across all ranks (deterministic NCCL order: MLP -> Attn)
             p0 = torch.cuda.Event(enable_timing=True)
             p1 = torch.cuda.Event(enable_timing=True)
-            p0.record()
-            sync_handle = self.sharding.sync_parameters_async()
-            p1.record()
+            p0.record(main_stream)
+            attn_packed = bool(getattr(attn_opt, "_sendbuf_packed_this_step", False))
+            attn_handle = self.sharding.sync_phase_async(
+                "attn", skip_pack=attn_packed, comm_dtype=self.sharding.default_comm_dtype
+            )
+            p1.record(main_stream)
             pack_evs = (p0, p1)
 
-        if do_aux and self.aux_opt is not None:
-            a0 = torch.cuda.Event(enable_timing=True)
-            a1 = torch.cuda.Event(enable_timing=True)
-            a0.record()
-            self.aux_opt.step()
-            a1.record()
-            aux_evs = (a0, a1)
+            if self.aux_opt is not None:
+                a0 = torch.cuda.Event(enable_timing=True)
+                a1 = torch.cuda.Event(enable_timing=True)
+                a0.record(main_stream)
+                self.aux_opt.step()
+                a1.record(main_stream)
+                aux_evs = (a0, a1)
 
-        if sync_handle is not None:
+            # Ensure side_stream MLP local weight writes are visible before EMA reads owned weights
+            if ev_mlp_done is not None:
+                main_stream.wait_event(ev_mlp_done)
+
+            if can_overlap_ema:
+                e0 = torch.cuda.Event(enable_timing=True)
+                e1 = torch.cuda.Event(enable_timing=True)
+                e0.record(main_stream)
+                _invoke_ema()
+                e1.record(main_stream)
+                ema_evs = (e0, e1)
+
             w0 = torch.cuda.Event(enable_timing=True)
             w1 = torch.cuda.Event(enable_timing=True)
-            w0.record()
-            sync_handle.wait()
-            w1.record()
+            w0.record(main_stream)
+            mlp_handle.wait()
+            attn_handle.wait()
+            w1.record(main_stream)
             wait_evs = (w0, w1)
+
+            if run_ema_here and not can_overlap_ema:
+                e0 = torch.cuda.Event(enable_timing=True)
+                e1 = torch.cuda.Event(enable_timing=True)
+                e0.record(main_stream)
+                _invoke_ema()
+                e1.record(main_stream)
+                ema_evs = (e0, e1)
+        else:
+            if self.matrix_opt is not None:
+                m0 = torch.cuda.Event(enable_timing=True)
+                m1 = torch.cuda.Event(enable_timing=True)
+                m0.record()
+                ret = self.matrix_opt.step()
+                m1.record()
+                mat_evs = (m0, m1)
+                if isinstance(ret, dict):
+                    custom_breakdown_cuda = ret
+
+            do_aux = self.aux_opt is not None and (
+                custom_breakdown_cuda is None or "aux_ms" not in custom_breakdown_cuda
+            )
+
+            sync_handle = None
+            if do_sync and self.sharding is not None:
+                p0 = torch.cuda.Event(enable_timing=True)
+                p1 = torch.cuda.Event(enable_timing=True)
+                p0.record()
+                if isinstance(self.sharding, SplitPhaseShardingPlan):
+                    mat_packed = bool(getattr(self.matrix_opt, "_sendbuf_packed_this_step", False))
+                    sync_handle = self.sharding.sync_phase_async(
+                        "full", skip_pack=mat_packed, comm_dtype=self.sharding.default_comm_dtype
+                    )
+                else:
+                    sync_handle = self.sharding.sync_parameters_async()
+                p1.record()
+                pack_evs = (p0, p1)
+
+            if do_aux and self.aux_opt is not None:
+                a0 = torch.cuda.Event(enable_timing=True)
+                a1 = torch.cuda.Event(enable_timing=True)
+                a0.record()
+                self.aux_opt.step()
+                a1.record()
+                aux_evs = (a0, a1)
+
+            if can_overlap_ema:
+                e0 = torch.cuda.Event(enable_timing=True)
+                e1 = torch.cuda.Event(enable_timing=True)
+                e0.record()
+                _invoke_ema()
+                e1.record()
+                ema_evs = (e0, e1)
+
+            if sync_handle is not None:
+                w0 = torch.cuda.Event(enable_timing=True)
+                w1 = torch.cuda.Event(enable_timing=True)
+                w0.record()
+                sync_handle.wait()
+                w1.record()
+                wait_evs = (w0, w1)
+
+            if run_ema_here and not can_overlap_ema:
+                e0 = torch.cuda.Event(enable_timing=True)
+                e1 = torch.cuda.Event(enable_timing=True)
+                e0.record()
+                _invoke_ema()
+                e1.record()
+                ema_evs = (e0, e1)
 
         def _resolve() -> dict[str, float]:
             out: dict[str, float] = {k: 0.0 for k in TIMING_KEYS}
             if mat_evs is not None:
                 mat_ms = float(mat_evs[0].elapsed_time(mat_evs[1]))
                 if custom_breakdown_cuda is not None:
-                    for k in TIMING_KEYS:
-                        if k in custom_breakdown_cuda:
-                            out[k] = float(custom_breakdown_cuda[k])
-                    for hk in _HOOK_KEYS:
-                        if hk in custom_breakdown_cuda:
-                            out[hk] = float(custom_breakdown_cuda[hk])
-                    if not any(
-                        k in custom_breakdown_cuda for k in ("stats_ms", "decomp_ms", "apply_ms")
-                    ):
-                        out["apply_ms"] = mat_ms
+                    if "_sub_dicts" in custom_breakdown_cuda:
+                        for d in custom_breakdown_cuda["_sub_dicts"]:  # type: ignore[union-attr]
+                            for k in ("stats_ms", "decomp_ms", "apply_ms"):
+                                if k in d:
+                                    out[k] += float(d[k])
+                    else:
+                        for k in TIMING_KEYS:
+                            if k in custom_breakdown_cuda:
+                                out[k] = float(custom_breakdown_cuda[k])
+                        for hk in _HOOK_KEYS:
+                            if hk in custom_breakdown_cuda:
+                                out[hk] = float(custom_breakdown_cuda[hk])
+                        if not any(
+                            k in custom_breakdown_cuda for k in ("stats_ms", "decomp_ms", "apply_ms")
+                        ):
+                            out["apply_ms"] = mat_ms
                 else:
                     out["apply_ms"] = mat_ms
 
@@ -329,6 +537,8 @@ class HybridOptimizer:
                 out["sync_ms"] += float(wait_evs[0].elapsed_time(wait_evs[1]))
             if aux_evs is not None:
                 out["aux_ms"] = float(aux_evs[0].elapsed_time(aux_evs[1]))
+            if ema_evs is not None:
+                out["ema_ms"] = float(ema_evs[0].elapsed_time(ema_evs[1]))
             return out
 
         return _resolve

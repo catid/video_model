@@ -4373,6 +4373,625 @@ if _HAS_TRITON:
 
     _hyena_outer_gate_fwd_op.register_autograd(_outer_gate_bwd, setup_context=_outer_gate_setup_ctx)
 
+    # =========================================================================
+    # S7: Fused 3-Tap `dwconv1d_t(Q, K) + inner_gate` (`short_conv_mode="separable"`)
+    # =========================================================================
+
+    @triton.jit
+    def _hyena_fused_dw1d_qk_gate_fwd_kernel(
+        qs_ptr, ks_ptr,                 # [B, T, S, C] contiguous
+        w_t_ptr,                        # [3, 3, C] contiguous (0..2=wq, 3..5=wk)
+        in_norm_w_ptr,                  # [C]
+        z_bhl_ptr,                      # [B, C, T*S] contiguous
+        inv_ql2_ptr, rstd_ptr,          # [B, T, S] FP32
+        T, S, C,
+        T_SHIFT: tl.constexpr,          # 1 for bidir, 2 for causal
+        eps: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Zero-atomic 1-launch fused `dwconv1d_t(Q, K) + inner_gate + BLH->BHL` (zero q/k HBM!)."""
+        pid_s = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+
+        T64 = tl.full((), T, tl.int64)
+        S64 = tl.full((), S, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        N64 = T64 * S64
+        SC64 = S64 * C64
+        C_f32 = tl.full((), C, tl.float32)
+
+        b = pid_bt // T64
+        t = pid_bt % T64
+
+        s_offs = pid_s * BLOCK_S + tl.arange(0, BLOCK_S).to(tl.int64)
+        s_mask = s_offs < S64
+        s_c_off = s_offs[:, None] * C64
+        bhl_base = b * (C64 * N64)
+        ts_offs = t * S64 + s_offs
+
+        t0 = t - T_SHIFT
+        t1 = t + 1 - T_SHIFT
+        t2 = t + 2 - T_SHIFT
+        ok0 = (t0 >= 0) & (t0 < T64)
+        ok1 = (t1 >= 0) & (t1 < T64)
+        ok2 = (t2 >= 0) & (t2 < T64)
+        r0 = (b * T64 + tl.maximum(tl.minimum(t0, T64 - 1), 0)) * SC64
+        r1 = (b * T64 + tl.maximum(tl.minimum(t1, T64 - 1), 0)) * SC64
+        r2 = (b * T64 + tl.maximum(tl.minimum(t2, T64 - 1), 0)) * SC64
+
+        # Pass 1: accumulate q_sq & qk_sq in registers AND stage u_raw into L2-hot z_bhl
+        q_sq = tl.zeros((BLOCK_S,), dtype=tl.float32)
+        qk_sq = tl.zeros((BLOCK_S,), dtype=tl.float32)
+        for c0 in range(0, C, BLOCK_C):
+            c_offs = tl.full((), 1, tl.int64) * c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+            c_mask = c_offs < C64
+            m = s_mask[:, None] & c_mask[None, :]
+            sc = s_c_off + c_offs[None, :]
+
+            q = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
+            k = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
+            if ok0:
+                wq0 = tl.load(w_t_ptr + 0 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                wk0 = tl.load(w_t_ptr + 3 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                q += tl.load(qs_ptr + r0 + sc, mask=m, other=0.0).to(tl.float32) * wq0[None, :]
+                k += tl.load(ks_ptr + r0 + sc, mask=m, other=0.0).to(tl.float32) * wk0[None, :]
+            if ok1:
+                wq1 = tl.load(w_t_ptr + 1 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                wk1 = tl.load(w_t_ptr + 4 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                q += tl.load(qs_ptr + r1 + sc, mask=m, other=0.0).to(tl.float32) * wq1[None, :]
+                k += tl.load(ks_ptr + r1 + sc, mask=m, other=0.0).to(tl.float32) * wk1[None, :]
+            if ok2:
+                wq2 = tl.load(w_t_ptr + 2 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                wk2 = tl.load(w_t_ptr + 5 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                q += tl.load(qs_ptr + r2 + sc, mask=m, other=0.0).to(tl.float32) * wq2[None, :]
+                k += tl.load(ks_ptr + r2 + sc, mask=m, other=0.0).to(tl.float32) * wk2[None, :]
+
+            u = q * (k * tl.sigmoid(k))
+            q_sq += tl.sum(tl.where(m, q * q, 0.0), axis=1)
+            qk_sq += tl.sum(tl.where(m, u * u, 0.0), axis=1)
+            tl.store(
+                z_bhl_ptr + bhl_base + c_offs[:, None] * N64 + ts_offs[None, :],
+                tl.trans(u),
+                mask=c_mask[:, None] & s_mask[None, :],
+            )
+
+        inv_ql2 = 1.0 / tl.maximum(tl.sqrt(q_sq), 1e-12)
+        rstd = tl.math.rsqrt((qk_sq * inv_ql2 * inv_ql2) / C_f32 + eps)
+        combined = inv_ql2 * rstd
+        bt_s = pid_bt * S64 + s_offs
+        tl.store(inv_ql2_ptr + bt_s, inv_ql2, mask=s_mask)
+        tl.store(rstd_ptr + bt_s, rstd, mask=s_mask)
+
+        # Pass 2: pure in-place L2-hot scale on z_bhl (zero qs/ks reload, zero SiLU, zero transpose)
+        for c0 in range(0, C, BLOCK_C):
+            c_offs = tl.full((), 1, tl.int64) * c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+            c_mask = c_offs < C64
+            m_cn = c_mask[:, None] & s_mask[None, :]
+            z_off = bhl_base + c_offs[:, None] * N64 + ts_offs[None, :]
+            u_cn = tl.load(z_bhl_ptr + z_off, mask=m_cn, other=0.0).to(tl.float32)
+            wn = tl.load(in_norm_w_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+            z_cn = u_cn * (wn[:, None] * combined[None, :])
+            tl.store(z_bhl_ptr + z_off, z_cn, mask=m_cn)
+
+    @triton.jit
+    def _hyena_dw1d_v_fwd_kernel(
+        vs_ptr,                         # [B, T, S, C]
+        wv_ptr,                         # [3, C]
+        v_out_ptr,                      # [B, T, S, C]
+        T, S, C,
+        T_SHIFT: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """1-pass coalesced `dwconv1d_t` for V only."""
+        pid_s = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1).to(tl.int64)
+        pid_bt = tl.program_id(2).to(tl.int64)
+
+        T64 = tl.full((), T, tl.int64)
+        S64 = tl.full((), S, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        SC64 = S64 * C64
+        b = pid_bt // T64
+        t = pid_bt % T64
+
+        s_offs = pid_s * BLOCK_S + tl.arange(0, BLOCK_S).to(tl.int64)
+        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        sm = s_offs < S64
+        cm = c_offs < C64
+        m = sm[:, None] & cm[None, :]
+        sc = s_offs[:, None] * C64 + c_offs[None, :]
+
+        acc = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
+        for kt in tl.static_range(3):
+            in_t = t + (kt - T_SHIFT)
+            if (in_t >= 0) & (in_t < T64):
+                wk = tl.load(wv_ptr + kt * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+                xv = tl.load(vs_ptr + (b * T64 + in_t) * SC64 + sc, mask=m, other=0.0).to(tl.float32)
+                acc += xv * wk[None, :]
+        tl.store(v_out_ptr + pid_bt * SC64 + sc, acc, mask=m)
+
+    @triton.jit
+    def _hyena_fused_dw1d_qk_gate_bwd_kernel(
+        qs_ptr, ks_ptr,                 # [B, T, S, C] contiguous
+        w_t_ptr,                        # [3, 3, C] contiguous
+        in_norm_w_ptr,                  # [C]
+        dz_bhl_ptr,                     # [B, C, T*S] contiguous
+        inv_ql2_ptr, rstd_ptr,          # [B, T, S] FP32
+        dq_out_ptr, dk_out_ptr,         # [B, T, S, C] contiguous (Pass 1 stages q,k; Pass 2 overwrites dq,dk)
+        dw_norm_part_ptr,               # [n_progs, C] FP32
+        T, S, C, n_s_progs,
+        T_SHIFT: tl.constexpr,
+        eps: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Zero-atomic 1x-qs/ks-read fused inner-gate bwd (in-place L2-hot `q,k -> dq,dk` staging)."""
+        pid_s = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+        prog_id = pid_bt * tl.full((), n_s_progs, tl.int64) + pid_s
+
+        T64 = tl.full((), T, tl.int64)
+        S64 = tl.full((), S, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        N64 = T64 * S64
+        SC64 = S64 * C64
+        C_f32 = tl.full((), C, tl.float32)
+
+        b = pid_bt // T64
+        t = pid_bt % T64
+
+        s_offs = pid_s * BLOCK_S + tl.arange(0, BLOCK_S).to(tl.int64)
+        s_mask = s_offs < S64
+        s_c_off = s_offs[:, None] * C64
+        bhl_base = b * (C64 * N64)
+        ts_offs = t * S64 + s_offs
+        bt_s = pid_bt * S64 + s_offs
+        out_row = pid_bt * SC64
+
+        inv_ql2 = tl.load(inv_ql2_ptr + bt_s, mask=s_mask, other=0.0).to(tl.float32)
+        rstd = tl.load(rstd_ptr + bt_s, mask=s_mask, other=0.0).to(tl.float32)
+        combined = inv_ql2 * rstd
+
+        t0 = t - T_SHIFT
+        t1 = t + 1 - T_SHIFT
+        t2 = t + 2 - T_SHIFT
+        ok0 = (t0 >= 0) & (t0 < T64)
+        ok1 = (t1 >= 0) & (t1 < T64)
+        ok2 = (t2 >= 0) & (t2 < T64)
+        r0 = (b * T64 + tl.maximum(tl.minimum(t0, T64 - 1), 0)) * SC64
+        r1 = (b * T64 + tl.maximum(tl.minimum(t1, T64 - 1), 0)) * SC64
+        r2 = (b * T64 + tl.maximum(tl.minimum(t2, T64 - 1), 0)) * SC64
+
+        # Pass 1: compute q,k once -> stage in dq_out_ptr/dk_out_ptr (L2-hot) + c_rms + dw_norm_part
+        c_rms = tl.zeros((BLOCK_S,), dtype=tl.float32)
+        for c0 in range(0, C, BLOCK_C):
+            c_offs = tl.full((), 1, tl.int64) * c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+            c_mask = c_offs < C64
+            m = s_mask[:, None] & c_mask[None, :]
+            sc = s_c_off + c_offs[None, :]
+
+            q = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
+            k = tl.zeros((BLOCK_S, BLOCK_C), dtype=tl.float32)
+            if ok0:
+                wq0 = tl.load(w_t_ptr + 0 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                wk0 = tl.load(w_t_ptr + 3 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                q += tl.load(qs_ptr + r0 + sc, mask=m, other=0.0).to(tl.float32) * wq0[None, :]
+                k += tl.load(ks_ptr + r0 + sc, mask=m, other=0.0).to(tl.float32) * wk0[None, :]
+            if ok1:
+                wq1 = tl.load(w_t_ptr + 1 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                wk1 = tl.load(w_t_ptr + 4 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                q += tl.load(qs_ptr + r1 + sc, mask=m, other=0.0).to(tl.float32) * wq1[None, :]
+                k += tl.load(ks_ptr + r1 + sc, mask=m, other=0.0).to(tl.float32) * wk1[None, :]
+            if ok2:
+                wq2 = tl.load(w_t_ptr + 2 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                wk2 = tl.load(w_t_ptr + 5 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                q += tl.load(qs_ptr + r2 + sc, mask=m, other=0.0).to(tl.float32) * wq2[None, :]
+                k += tl.load(ks_ptr + r2 + sc, mask=m, other=0.0).to(tl.float32) * wk2[None, :]
+
+            tl.store(dq_out_ptr + out_row + sc, q, mask=m)
+            tl.store(dk_out_ptr + out_row + sc, k, mask=m)
+
+            dz = tl.trans(
+                tl.load(
+                    dz_bhl_ptr + bhl_base + c_offs[:, None] * N64 + ts_offs[None, :],
+                    mask=c_mask[:, None] & s_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+            )
+            wn = tl.load(in_norm_w_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+            u_hat = (q * (k * tl.sigmoid(k))) * combined[:, None]
+            dw_c = tl.sum(tl.where(m, dz * u_hat, 0.0), axis=0)
+            tl.store(dw_norm_part_ptr + prog_id * C64 + c_offs, dw_c, mask=c_mask)
+            c_rms += tl.sum(tl.where(m, (dz * wn[None, :]) * u_hat, 0.0), axis=1)
+
+        c_rms = c_rms / C_f32
+        dot_q = c_rms * (C_f32 * eps) * (rstd * rstd)
+
+        # Pass 2: read staged L2-hot q,k -> overwrite dq,dk in place (zero qs/ks reloads)
+        for c0 in range(0, C, BLOCK_C):
+            c_offs = tl.full((), 1, tl.int64) * c0 + tl.arange(0, BLOCK_C).to(tl.int64)
+            c_mask = c_offs < C64
+            m = s_mask[:, None] & c_mask[None, :]
+            sc = s_c_off + c_offs[None, :]
+
+            q = tl.load(dq_out_ptr + out_row + sc, mask=m, other=0.0).to(tl.float32)
+            k = tl.load(dk_out_ptr + out_row + sc, mask=m, other=0.0).to(tl.float32)
+            dz = tl.trans(
+                tl.load(
+                    dz_bhl_ptr + bhl_base + c_offs[:, None] * N64 + ts_offs[None, :],
+                    mask=c_mask[:, None] & s_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+            )
+            wn = tl.load(in_norm_w_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+            sig = tl.sigmoid(k)
+            sk = k * sig
+            q_hat = q * inv_ql2[:, None]
+            u_hat = q_hat * sk * rstd[:, None]
+            du = (dz * wn[None, :] - u_hat * c_rms[:, None]) * rstd[:, None]
+            dq = (du * sk - q_hat * dot_q[:, None]) * inv_ql2[:, None]
+            dk = du * q_hat * (sig * (1.0 + k * (1.0 - sig)))
+
+            tl.store(dq_out_ptr + out_row + sc, dq, mask=m)
+            tl.store(dk_out_ptr + out_row + sc, dk, mask=m)
+
+    @triton.jit
+    def _hyena_dw1d_v_bwd_fused_kernel(
+        vs_ptr, dv_ptr,                 # [B, T, S, C]
+        wv_ptr,                         # [3, C]
+        dvs_ptr,                        # [B, T, S, C]
+        dwv_part_ptr,                   # [B*T, 3, C] FP32
+        T, S, C,
+        T_SHIFT: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Fused 1-launch zero-atomic `dx + dw` backward for a single Q/K/V stream (reuses `dy[t]` in regs)."""
+        pid_c = tl.program_id(0).to(tl.int64)
+        pid_bt = tl.program_id(1).to(tl.int64)
+
+        T64 = tl.full((), T, tl.int64)
+        S64 = tl.full((), S, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        SC64 = S64 * C64
+        b = pid_bt // T64
+        t = pid_bt % T64
+
+        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        cm = c_offs < C64
+        wv0 = tl.load(wv_ptr + 0 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+        wv1 = tl.load(wv_ptr + 1 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+        wv2 = tl.load(wv_ptr + 2 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+
+        dw0 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        dw1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        dw2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+
+        in0 = t - T_SHIFT
+        in1 = t + 1 - T_SHIFT
+        in2 = t + 2 - T_SHIFT
+        ok_in0 = (in0 >= 0) & (in0 < T64)
+        ok_in1 = (in1 >= 0) & (in1 < T64)
+        ok_in2 = (in2 >= 0) & (in2 < T64)
+        rin0 = (b * T64 + tl.maximum(tl.minimum(in0, T64 - 1), 0)) * SC64
+        rin1 = (b * T64 + tl.maximum(tl.minimum(in1, T64 - 1), 0)) * SC64
+        rin2 = (b * T64 + tl.maximum(tl.minimum(in2, T64 - 1), 0)) * SC64
+
+        r_cur = pid_bt * SC64
+        ok_tp1 = (t + 1) < T64
+        r_tp1 = (b * T64 + tl.minimum(t + 1, T64 - 1)) * SC64
+        ok_tm1 = (t - 1) >= 0
+        r_tm1 = (b * T64 + tl.maximum(t - 1, 0)) * SC64
+        ok_tp2 = (t + 2) < T64
+        r_tp2 = (b * T64 + tl.minimum(t + 2, T64 - 1)) * SC64
+
+        for s0 in range(0, S, BLOCK_S):
+            s_offs = tl.full((), 1, tl.int64) * s0 + tl.arange(0, BLOCK_S).to(tl.int64)
+            m = (s_offs < S64)[:, None] & cm[None, :]
+            sc = s_offs[:, None] * C64 + c_offs[None, :]
+
+            dv_cur = tl.load(dv_ptr + r_cur + sc, mask=m, other=0.0).to(tl.float32)
+            if ok_in0:
+                dw0 += tl.sum(tl.where(m, tl.load(vs_ptr + rin0 + sc, mask=m, other=0.0).to(tl.float32) * dv_cur, 0.0), axis=0)
+            if ok_in1:
+                dw1 += tl.sum(tl.where(m, tl.load(vs_ptr + rin1 + sc, mask=m, other=0.0).to(tl.float32) * dv_cur, 0.0), axis=0)
+            if ok_in2:
+                dw2 += tl.sum(tl.where(m, tl.load(vs_ptr + rin2 + sc, mask=m, other=0.0).to(tl.float32) * dv_cur, 0.0), axis=0)
+
+            if T_SHIFT == 1:
+                acc = dv_cur * wv1[None, :]
+                if ok_tp1:
+                    acc += tl.load(dv_ptr + r_tp1 + sc, mask=m, other=0.0).to(tl.float32) * wv0[None, :]
+                if ok_tm1:
+                    acc += tl.load(dv_ptr + r_tm1 + sc, mask=m, other=0.0).to(tl.float32) * wv2[None, :]
+            else:
+                acc = dv_cur * wv2[None, :]
+                if ok_tp1:
+                    acc += tl.load(dv_ptr + r_tp1 + sc, mask=m, other=0.0).to(tl.float32) * wv1[None, :]
+                if ok_tp2:
+                    acc += tl.load(dv_ptr + r_tp2 + sc, mask=m, other=0.0).to(tl.float32) * wv0[None, :]
+            tl.store(dvs_ptr + r_cur + sc, acc, mask=m)
+
+        dw_base = pid_bt * (3 * C64)
+        tl.store(dwv_part_ptr + dw_base + 0 * C64 + c_offs, dw0, mask=cm)
+        tl.store(dwv_part_ptr + dw_base + 1 * C64 + c_offs, dw1, mask=cm)
+        tl.store(dwv_part_ptr + dw_base + 2 * C64 + c_offs, dw2, mask=cm)
+
+    def _hyena_fused_dw1d_gate_fwd_impl(
+        qs: torch.Tensor,
+        ks: torch.Tensor,
+        vs: torch.Tensor,
+        w_t: torch.Tensor,
+        in_norm_w: torch.Tensor,
+        eps: float,
+        causal_temporal: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, T, H, W, C = qs.shape
+        S = H * W
+        t_shift = 2 if causal_temporal else 1
+        out_dtype = qs.dtype
+        qsc = qs.contiguous()
+        ksc = ks.contiguous()
+        vsc = vs.contiguous()
+        w_3_3_c = w_t.contiguous().view(3, C, 3).transpose(1, 2).contiguous()
+        inwc = in_norm_w.contiguous()
+
+        z = torch.empty((B, C, T, H, W), device=qsc.device, dtype=out_dtype)
+        v = torch.empty((B, T, H, W, C), device=qsc.device, dtype=out_dtype)
+        inv_ql2 = torch.empty((B, T, S), device=qsc.device, dtype=torch.float32)
+        rstd = torch.empty((B, T, S), device=qsc.device, dtype=torch.float32)
+
+        BLOCK_S, BLOCK_C = 64, 64
+        _hyena_fused_dw1d_qk_gate_fwd_kernel[(triton.cdiv(S, BLOCK_S), B * T)](
+            qsc.view(B, T, S, C), ksc.view(B, T, S, C), w_3_3_c, inwc,
+            z.view(B, C, T * S), inv_ql2, rstd,
+            T, S, C, T_SHIFT=t_shift, eps=eps, BLOCK_S=BLOCK_S, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        _hyena_dw1d_v_fwd_kernel[(triton.cdiv(S, BLOCK_S), triton.cdiv(C, BLOCK_C), B * T)](
+            vsc.view(B, T, S, C), w_3_3_c[2], v.view(B, T, S, C),
+            T, S, C, T_SHIFT=t_shift, BLOCK_S=BLOCK_S, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        return z, v, inv_ql2, rstd
+
+    def _hyena_fused_dw1d_gate_bwd_impl(
+        qs: torch.Tensor,
+        ks: torch.Tensor,
+        vs: torch.Tensor,
+        w_t: torch.Tensor,
+        in_norm_w: torch.Tensor,
+        dz_bhl: torch.Tensor,
+        dv_blh: torch.Tensor,
+        inv_ql2: torch.Tensor,
+        rstd: torch.Tensor,
+        eps: float,
+        causal_temporal: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, T, H, W, C = qs.shape
+        S = H * W
+        t_shift = 2 if causal_temporal else 1
+        qsc = qs.contiguous()
+        ksc = ks.contiguous()
+        vsc = vs.contiguous()
+        w_3_3_c = w_t.contiguous().view(3, C, 3).transpose(1, 2).contiguous()
+        inwc = in_norm_w.contiguous()
+        dzc = dz_bhl.contiguous()
+        dvc = dv_blh.contiguous()
+
+        BLOCK_S, BLOCK_C = 64, 64
+        n_s_progs = triton.cdiv(S, BLOCK_S)
+        n_progs = B * T * n_s_progs
+
+        dq_tmp = torch.empty_like(qsc)
+        dk_tmp = torch.empty_like(ksc)
+        dw_norm_part = torch.empty((n_progs, C), device=qsc.device, dtype=torch.float32)
+        _hyena_fused_dw1d_qk_gate_bwd_kernel[(n_s_progs, B * T)](
+            qsc.view(B, T, S, C), ksc.view(B, T, S, C), w_3_3_c, inwc,
+            dzc.view(B, C, T * S), inv_ql2, rstd,
+            dq_tmp.view(B, T, S, C), dk_tmp.view(B, T, S, C), dw_norm_part,
+            T, S, C, n_s_progs, T_SHIFT=t_shift, eps=eps, BLOCK_S=BLOCK_S, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+
+        grid_dw = (triton.cdiv(C, BLOCK_C), B * T)
+        dw_part = torch.empty((3, B * T, 3, C), device=qsc.device, dtype=torch.float32)
+        dqs = torch.empty_like(qsc)
+        _hyena_dw1d_v_bwd_fused_kernel[grid_dw](
+            qsc.view(B, T, S, C), dq_tmp.view(B, T, S, C), w_3_3_c[0],
+            dqs.view(B, T, S, C), dw_part[0],
+            T, S, C, T_SHIFT=t_shift, BLOCK_S=BLOCK_S, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        del dq_tmp
+
+        dks = torch.empty_like(ksc)
+        _hyena_dw1d_v_bwd_fused_kernel[grid_dw](
+            ksc.view(B, T, S, C), dk_tmp.view(B, T, S, C), w_3_3_c[1],
+            dks.view(B, T, S, C), dw_part[1],
+            T, S, C, T_SHIFT=t_shift, BLOCK_S=BLOCK_S, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        del dk_tmp
+
+        dvs = torch.empty_like(vsc)
+        _hyena_dw1d_v_bwd_fused_kernel[grid_dw](
+            vsc.view(B, T, S, C), dvc.view(B, T, S, C), w_3_3_c[2],
+            dvs.view(B, T, S, C), dw_part[2],
+            T, S, C, T_SHIFT=t_shift, BLOCK_S=BLOCK_S, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+
+        dw_norm = dw_norm_part.sum(dim=0).to(dtype=in_norm_w.dtype)
+        dw_3_3_c = dw_part.sum(dim=1)
+        dw_t = dw_3_3_c.transpose(1, 2).contiguous().view_as(w_t).to(dtype=w_t.dtype)
+        return dqs, dks, dvs, dw_t, dw_norm
+
+    class _HyenaFusedDW1DGateFn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx: Any,
+            qs: torch.Tensor,
+            ks: torch.Tensor,
+            vs: torch.Tensor,
+            w_t: torch.Tensor,
+            in_norm_w: torch.Tensor,
+            eps: float,
+            causal_temporal: bool,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            z, v, inv_ql2, rstd = _hyena_fused_dw1d_gate_fwd_impl(
+                qs, ks, vs, w_t, in_norm_w, eps, causal_temporal
+            )
+            ctx.save_for_backward(qs, ks, vs, w_t, in_norm_w, inv_ql2, rstd)
+            ctx.meta = (float(eps), bool(causal_temporal))
+            return z, v
+
+        @staticmethod
+        def backward(ctx: Any, dz_bhl: torch.Tensor | None, dv_blh: torch.Tensor | None):
+            qs, ks, vs, w_t, in_norm_w, inv_ql2, rstd = ctx.saved_tensors
+            eps, causal_temporal = ctx.meta
+            dz_arg = (
+                dz_bhl
+                if dz_bhl is not None
+                else torch.zeros(
+                    (qs.shape[0], qs.shape[4], qs.shape[1], qs.shape[2], qs.shape[3]),
+                    device=qs.device,
+                    dtype=qs.dtype,
+                )
+            )
+            dv_arg = dv_blh if dv_blh is not None else torch.zeros_like(vs)
+            dqs, dks, dvs, dw_t, d_inw = _hyena_fused_dw1d_gate_bwd_impl(
+                qs, ks, vs, w_t, in_norm_w, dz_arg, dv_arg, inv_ql2, rstd, eps, causal_temporal
+            )
+            return dqs, dks, dvs, dw_t, d_inw, None, None
+
+    @torch.library.custom_op("second_opt::hyena_fused_dw1d_gate_fwd", mutates_args=())
+    def _hyena_fused_dw1d_gate_fwd_op(
+        qs: torch.Tensor,
+        ks: torch.Tensor,
+        vs: torch.Tensor,
+        w_t: torch.Tensor,
+        in_norm_w: torch.Tensor,
+        eps: float,
+        causal_temporal: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _hyena_fused_dw1d_gate_fwd_impl(qs, ks, vs, w_t, in_norm_w, eps, causal_temporal)
+
+    @_hyena_fused_dw1d_gate_fwd_op.register_fake
+    def _hyena_fused_dw1d_gate_fwd_fake(qs, ks, vs, w_t, in_norm_w, eps, causal_temporal):
+        B, T, H, W, C = qs.shape
+        return (
+            torch.empty((B, C, T, H, W), device=qs.device, dtype=qs.dtype),
+            torch.empty((B, T, H, W, C), device=qs.device, dtype=qs.dtype),
+            torch.empty((B, T, H * W), device=qs.device, dtype=torch.float32),
+            torch.empty((B, T, H * W), device=qs.device, dtype=torch.float32),
+        )
+
+    @torch.library.custom_op("second_opt::hyena_fused_dw1d_gate_bwd", mutates_args=())
+    def _hyena_fused_dw1d_gate_bwd_op(
+        qs: torch.Tensor,
+        ks: torch.Tensor,
+        vs: torch.Tensor,
+        w_t: torch.Tensor,
+        in_norm_w: torch.Tensor,
+        dz_bhl: torch.Tensor,
+        dv_blh: torch.Tensor,
+        inv_ql2: torch.Tensor,
+        rstd: torch.Tensor,
+        eps: float,
+        causal_temporal: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _hyena_fused_dw1d_gate_bwd_impl(
+            qs, ks, vs, w_t, in_norm_w, dz_bhl, dv_blh, inv_ql2, rstd, eps, causal_temporal
+        )
+
+    @_hyena_fused_dw1d_gate_bwd_op.register_fake
+    def _hyena_fused_dw1d_gate_bwd_fake(qs, ks, vs, w_t, in_norm_w, dz_bhl, dv_blh, inv_ql2, rstd, eps, causal_temporal):
+        return (
+            torch.empty_like(qs),
+            torch.empty_like(ks),
+            torch.empty_like(vs),
+            torch.empty_like(w_t),
+            torch.empty_like(in_norm_w),
+        )
+
+    def _hyena_fused_dw1d_gate_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: tuple[Any, ...]) -> None:
+        qs, ks, vs, w_t, in_norm_w, eps, causal_temporal = inputs
+        _z, _v, inv_ql2, rstd = output
+        ctx.save_for_backward(qs, ks, vs, w_t, in_norm_w, inv_ql2, rstd)
+        ctx.meta = (float(eps), bool(causal_temporal))
+
+    def _hyena_fused_dw1d_gate_bwd(ctx: Any, dz_bhl, dv_blh, _dinv, _drstd):
+        qs, ks, vs, w_t, in_norm_w, inv_ql2, rstd = ctx.saved_tensors
+        eps, causal_temporal = ctx.meta
+        dz_arg = (
+            dz_bhl
+            if dz_bhl is not None
+            else torch.zeros(
+                (qs.shape[0], qs.shape[4], qs.shape[1], qs.shape[2], qs.shape[3]),
+                device=qs.device,
+                dtype=qs.dtype,
+            )
+        )
+        dv_arg = dv_blh if dv_blh is not None else torch.zeros_like(vs)
+        dqs, dks, dvs, dw_t, d_inw = _hyena_fused_dw1d_gate_bwd_op(
+            qs, ks, vs, w_t, in_norm_w, dz_arg, dv_arg, inv_ql2, rstd, eps, causal_temporal
+        )
+        return dqs, dks, dvs, dw_t, d_inw, None, None
+
+    _hyena_fused_dw1d_gate_fwd_op.register_autograd(
+        _hyena_fused_dw1d_gate_bwd, setup_context=_hyena_fused_dw1d_gate_setup_ctx
+    )
+
+    _HYENA_AUTOCAST_LIB = torch.library.Library("second_opt", "IMPL")
+
+    def _hyena_fused_dw1d_gate_fwd_autocast(
+        qs: torch.Tensor,
+        ks: torch.Tensor,
+        vs: torch.Tensor,
+        w_t: torch.Tensor,
+        in_norm_w: torch.Tensor,
+        eps: float,
+        causal_temporal: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ac_dt = torch.get_autocast_dtype("cuda")
+        with torch.amp.autocast("cuda", enabled=False):
+            return _hyena_fused_dw1d_gate_fwd_op(
+                qs.to(dtype=ac_dt) if qs.is_floating_point() else qs,
+                ks.to(dtype=ac_dt) if ks.is_floating_point() else ks,
+                vs.to(dtype=ac_dt) if vs.is_floating_point() else vs,
+                w_t,
+                in_norm_w,
+                eps,
+                causal_temporal,
+            )
+
+    _HYENA_AUTOCAST_LIB.impl(
+        "hyena_fused_dw1d_gate_fwd", _hyena_fused_dw1d_gate_fwd_autocast, "AutocastCUDA"
+    )
+
+
+def hyena_fused_dw1d_t_inner_gate(
+    qs: torch.Tensor,
+    ks: torch.Tensor,
+    vs: torch.Tensor,
+    w_t: torch.Tensor,
+    in_norm_w: torch.Tensor,
+    eps: float,
+    causal_temporal: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused 3-tap `dwconv1d_t(Q, K) + inner_gate + BLH->BHL` (zero intermediate `q, k` HBM)."""
+    if not (_HAS_TRITON and qs.is_cuda):
+        raise RuntimeError("hyena_fused_dw1d_t_inner_gate requires CUDA + Triton")
+    out_dtype = torch.get_autocast_dtype("cuda") if (qs.is_cuda and torch.is_autocast_enabled("cuda")) else qs.dtype
+    qs_in = qs.to(dtype=out_dtype)
+    ks_in = ks.to(dtype=out_dtype)
+    vs_in = vs.to(dtype=out_dtype)
+    if torch.compiler.is_compiling():
+        z, v, _, _ = _hyena_fused_dw1d_gate_fwd_op(
+            qs_in, ks_in, vs_in, w_t, in_norm_w, float(eps), bool(causal_temporal)
+        )
+        return z, v
+    return _HyenaFusedDW1DGateFn.apply(
+        qs_in, ks_in, vs_in, w_t, in_norm_w, float(eps), bool(causal_temporal)
+    )
+
 
 # =============================================================================
 # Core HyenaND3D Modules (Reference + B300 Triton Backends)
@@ -5070,6 +5689,19 @@ class HyenaND3D(nn.Module):
             self.shortcut.uniform_(-1.0 / math.sqrt(self.d_model), 1.0 / math.sqrt(self.d_model))
         self.shortcut._no_weight_decay = True  # type: ignore[attr-defined]
 
+        # Eval-mode static SIREN + GaussianMask (+ RFFT2 spectrum) filter cache (auto-cleared on train(True) / EMA swap)
+        self._eval_filter_cache: dict[tuple[Any, ...], Any] = {}
+        self._eval_filter_cache_enabled: bool = True
+
+    def clear_eval_filter_cache(self) -> None:
+        """Clear cached eval-mode SIREN/mask/FFT filters (call after weight/EMA swaps)."""
+        self._eval_filter_cache.clear()
+
+    def train(self, mode: bool = True) -> HyenaND3D:
+        if mode and self._eval_filter_cache:
+            self._eval_filter_cache.clear()
+        return super().train(mode)
+
     def _use_triton(self, x: torch.Tensor) -> bool:
         if self.backend == "pytorch":
             return False
@@ -5153,60 +5785,147 @@ class HyenaND3D(nn.Module):
             y = y_1d.view(H, W, B, C, T).permute(2, 3, 4, 0, 1)
         return (y + shortcut_t.float().view(1, C, 1, 1, 1) * xf).to(x.dtype)
 
-    def forward(
+    def _run_fftconv2d_eval_cached(
         self,
-        x: torch.Tensor,
+        z: torch.Tensor,
+        k_spec: tuple[Any, ...],
+        crop_h: int,
+        crop_w: int,
+    ) -> torch.Tensor:
+        """Execute Triton 2D FFT-conv + shortcut directly from cached eval-mode kernel spectra."""
+        mode = k_spec[0]
+        B, C, T, H, W = z.shape
+        N_frames = B * C * T
+        C_k = self.kernel_channels
+        group_size = C // C_k
+        prec = _dot_prec_for_dtype(z.dtype)
+        spec_dt = torch.bfloat16 if z.dtype == torch.bfloat16 else torch.float32
+        xc = z.contiguous()
+        sc = self.shortcut.contiguous()
+
+        if mode == "nyq64":
+            _, Kr, Ki, Knr, Kni = k_spec
+            tab = _get_spatial_2d_dft_tables(H, W, 64, 64, crop_h, crop_w, H, W, z.device)
+            Yr = torch.empty((N_frames, 64, 32), device=z.device, dtype=spec_dt)
+            Yi = torch.empty((N_frames, 64, 32), device=z.device, dtype=spec_dt)
+            Ynr = torch.empty((N_frames, 64), device=z.device, dtype=spec_dt)
+            Yni = torch.empty((N_frames, 64), device=z.device, dtype=spec_dt)
+            _rfft2_cmul_64_s32_kernel[(N_frames,)](
+                xc.view(N_frames, H, W),
+                Kr, Ki, Knr, Kni,
+                tab["Wr_re32"], tab["Wr_im32"], tab["w_sign"],
+                tab["Wh_re"], tab["Wh_im"],
+                Yr, Yi, Ynr, Yni,
+                Yr, Yi, Ynr, Yni,
+                C, C_k, T,
+                H_in=H, W_in=W, H_in_pad=_next_pow2_min16(H), W_in_pad=_next_pow2_min16(W),
+                GROUP_SIZE=group_size, FILM_BATCHED=False,
+                CONJ_K=False, SAVE_RAW=False, PREC=prec, num_warps=4,
+            )
+            out = torch.empty((N_frames, H, W), device=z.device, dtype=z.dtype)
+            _irfft2_64_s32_shortcut_kernel[(N_frames,)](
+                Yr, Yi, Ynr, Yni,
+                xc.view(N_frames, H, W), sc,
+                tab["IWh_re"], tab["IWh_im"],
+                tab["IWr_re32"], tab["IWr_im32"], tab["w_nyq"],
+                out, sc, xc.view(N_frames, H, W),
+                C, T,
+                H_out=H, W_out=W, H_out_pad=_next_pow2_min16(H), W_out_pad=_next_pow2_min16(W),
+                COMPUTE_DS=False, PREC=prec, num_warps=2,
+            )
+            return out.view(B, C, T, H, W)
+
+        _, Kr_3d, Ki_3d = k_spec
+        FH, FW = 2 * H, 2 * W
+        FW_half = FW // 2 + 1
+        tab = _get_spatial_2d_dft_tables(H, W, FH, FW, crop_h, crop_w, H, W, z.device)
+        Yr = torch.empty((N_frames, FH, FW_half), device=z.device, dtype=spec_dt)
+        Yi = torch.empty((N_frames, FH, FW_half), device=z.device, dtype=spec_dt)
+        _rfft2_cmul_small_kernel[(N_frames,)](
+            xc.view(N_frames, H, W),
+            Kr_3d, Ki_3d,
+            tab["Wr_re"], tab["Wr_im"], tab["Wh_re"], tab["Wh_im"],
+            Yr, Yi, Yr, Yi,
+            C, C_k, T,
+            H_in=H, W_in=W, FH=FH, FW_HALF=FW_half,
+            H_in_pad=_next_pow2_min16(H), W_in_pad=_next_pow2_min16(W),
+            FH_PAD=_next_pow2_min16(FH), FWH_PAD=_next_pow2_min16(FW_half),
+            GROUP_SIZE=group_size, FILM_BATCHED=False,
+            CONJ_K=False, SAVE_RAW=False, PREC=prec, num_warps=2,
+        )
+        out = torch.empty((N_frames, H, W), device=z.device, dtype=z.dtype)
+        _irfft2_small_shortcut_kernel[(N_frames,)](
+            Yr, Yi, xc.view(N_frames, H, W), sc,
+            tab["IWh_re"], tab["IWh_im"], tab["IWr_re"], tab["IWr_im"],
+            out, sc, xc.view(N_frames, H, W),
+            C, T,
+            FH=FH, FW_HALF=FW_half, H_out=H, W_out=W,
+            FH_PAD=_next_pow2_min16(FH), FWH_PAD=_next_pow2_min16(FW_half),
+            H_out_pad=_next_pow2_min16(H), W_out_pad=_next_pow2_min16(W),
+            COMPUTE_DS=False, PREC=prec, num_warps=2,
+        )
+        return out.view(B, C, T, H, W)
+
+    def _forward_from_qkv(
+        self,
+        x_5d: torch.Tensor | None,
+        q_proj: torch.Tensor,
+        k_proj: torch.Tensor,
+        v_proj: torch.Tensor,
         *,
-        grid_thw: tuple[int, int, int] | None = None,
+        is_flat: bool = False,
         conditioning: torch.Tensor | None = None,
         prompt_mask: torch.Tensor | None = None,
         z_fg: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Forward pass on `[B, T, H, W, C_in]` (or `[B, L, C_in]` with `grid_thw`)."""
-        is_flat = x.ndim == 3
-        if is_flat:
-            if grid_thw is None:
-                raise ValueError("grid_thw=(T, H, W) is required when passing flattened [B, L, C] input")
-            B, L, C_in = x.shape
-            T, H, W = grid_thw
-            if L != T * H * W:
-                raise ValueError(f"Expected L={T*H*W} for grid_thw={grid_thw}, got {L}")
-            x_5d = x.view(B, T, H, W, C_in)
-        elif x.ndim == 5:
-            B, T, H, W, C_in = x.shape
-            x_5d = x
+        """Execute post-QKV HyenaND3D pipeline from pre-projected `[B, T, H, W, d_model]` Q, K, V tensors.
+
+        Shared directly by `forward()` and fused `(RMSNorm + 1x MXFP8 QKV)` dispatch in `VOSHybridBlock`.
+        When `self.film_mode == "none"`, `x_5d` may be `None` (avoiding BF16 `h` materialization!).
+        """
+        B, T, H, W, C = q_proj.shape
+        use_triton = self._use_triton(q_proj)
+        if self.film_mode == "none":
+            cond = None
+        elif self.film_mode == "external":
+            cond = conditioning
         else:
-            raise ValueError(f"Expected 5D [B, T, H, W, C] or 3D [B, L, C], got shape {tuple(x.shape)}")
-        if C_in != self.d_in:
-            raise ValueError(f"Expected input channels C_in={self.d_in}, got {C_in}")
-        C = self.d_model
+            if x_5d is None:
+                raise ValueError(f"x_5d is required for HyenaND3D._forward_from_qkv when film_mode={self.film_mode!r}")
+            cond = self._resolve_conditioning(x_5d, conditioning, prompt_mask, z_fg)
 
-        use_triton = self._use_triton(x_5d)
-        cond = self._resolve_conditioning(x_5d, conditioning, prompt_mask, z_fg)
-
-        # 1. Separate QKV linear projections -> Short Depthwise Conv (3d / separable / spatial_2d / none)
-        q_proj = self.wq(x_5d)
-        k_proj = self.wk(x_5d)
-        v_proj = self.wv(x_5d)
         if use_triton:
             if self.short_conv_mode == "3d":
                 assert self.short_conv is not None
                 q, k, v = _hyena_dwconv3d_qkv_fwd_op(
                     q_proj, k_proj, v_proj, self.short_conv.weight, self.causal_temporal
                 )
+                z, _, _ = _hyena_inner_gate_fwd_op(q, k, self.in_norm_w, self.rms_norm_eps)
             elif self.short_conv_mode == "spatial_2d":
                 assert self.short_conv is not None
                 q, k, v = _hyena_dwconv2d_qkv_fwd_op(q_proj, k_proj, v_proj, self.short_conv.weight)
+                z, _, _ = _hyena_inner_gate_fwd_op(q, k, self.in_norm_w, self.rms_norm_eps)
             elif self.short_conv_mode == "separable":
                 assert self.short_conv is not None and self.short_conv_t is not None
                 qs, ks, vs = _hyena_dwconv2d_qkv_fwd_op(q_proj, k_proj, v_proj, self.short_conv.weight)
-                q, k, v = _hyena_dwconv1d_t_qkv_fwd_op(
-                    qs, ks, vs, self.short_conv_t.weight, self.causal_temporal
-                )
+                if self.short_conv_t.weight.shape[2] == 3:
+                    z, v = hyena_fused_dw1d_t_inner_gate(
+                        qs,
+                        ks,
+                        vs,
+                        self.short_conv_t.weight,
+                        self.in_norm_w,
+                        self.rms_norm_eps,
+                        self.causal_temporal,
+                    )
+                else:
+                    q, k, v = _hyena_dwconv1d_t_qkv_fwd_op(
+                        qs, ks, vs, self.short_conv_t.weight, self.causal_temporal
+                    )
+                    z, _, _ = _hyena_inner_gate_fwd_op(q, k, self.in_norm_w, self.rms_norm_eps)
             else:
                 q, k, v = q_proj, k_proj, v_proj
-            # 2. Inner gate + L2Norm(q) + RMSNorm -> z in BHL [B, C, T, H, W]
-            z, _, _ = _hyena_inner_gate_fwd_op(q, k, self.in_norm_w, self.rms_norm_eps)
+                z, _, _ = _hyena_inner_gate_fwd_op(q, k, self.in_norm_w, self.rms_norm_eps)
         else:
             if self.short_conv_mode == "none":
                 q = q_proj.movedim(-1, 1).contiguous()
@@ -5233,21 +5952,79 @@ class HyenaND3D(nn.Module):
             q_hat = F.normalize(q.float(), p=2.0, dim=1, eps=1e-12)
             z = self._rmsnorm_cf_pytorch(q_hat * F.silu(k.float()), self.in_norm_w, self.rms_norm_eps).to(qkv_dtype)
 
+        use_eval_cache = (
+            (not self.training)
+            and (not torch.is_grad_enabled())
+            and self._eval_filter_cache_enabled
+            and (cond is None)
+            and (not torch.compiler.is_compiling())
+        )
+
         # 3 & 4. Long Convolution: Factorized 2D-HW + Exact 1D-T OR Joint 3D FFT-Conv
         if self.spatial_temporal_mode != "3d":
             assert self.temporal_kernel is not None
-            # 3a. 2D Spatial Kernel (KT=1 -> 15x smaller SIREN + GaussMask!)
-            kern_blh, coords = self.kernel_gen((1, H, W), conditioning=cond, use_triton=use_triton)
-            kern_hw = self.mask.apply_and_to_bhl(kern_blh, coords, use_triton=use_triton).squeeze(2)
-            # 3b. 1D Temporal Kernel [Bk, C_k, KT]
-            kern_t = self.temporal_kernel(
-                T, conditioning=cond, causal=self.causal_temporal, out_dtype=z.dtype
-            )
+            k_spec: tuple[Any, ...] | None = None
+            if use_eval_cache:
+                cache_key = ("2d1d", T, H, W, self.causal_temporal, use_triton, z.device.type, z.device.index, z.dtype)
+                cached = self._eval_filter_cache.get(cache_key)
+                if cached is not None:
+                    kern_hw, kern_t, k_spec = cached
+                else:
+                    with torch.inference_mode(False), torch.no_grad():
+                        kern_blh, coords = self.kernel_gen((1, H, W), conditioning=None, use_triton=use_triton)
+                        kern_hw = self.mask.apply_and_to_bhl(kern_blh, coords, use_triton=use_triton).squeeze(2).contiguous()
+                        kern_t = self.temporal_kernel(
+                            T, conditioning=None, causal=self.causal_temporal, out_dtype=z.dtype
+                        ).contiguous()
+                        if use_triton:
+                            KH, KW = kern_hw.shape[-2], kern_hw.shape[-1]
+                            prec = _dot_prec_for_dtype(z.dtype)
+                            if _can_use_nyq64(H, W, KH, KW, H - 1, W - 1):
+                                C_k = self.kernel_channels
+                                tabk = _get_spatial_2d_dft_tables(KH, KW, 64, 64, 0, 0, KH, KW, z.device)
+                                Kr = torch.empty((C_k, 64, 32), device=z.device, dtype=torch.float32)
+                                Ki = torch.empty((C_k, 64, 32), device=z.device, dtype=torch.float32)
+                                Knr = torch.empty((C_k, 64), device=z.device, dtype=torch.float32)
+                                Kni = torch.empty((C_k, 64), device=z.device, dtype=torch.float32)
+                                _rfft2_64_s32_kernel[(C_k,)](
+                                    kern_hw.view(C_k, KH, KW),
+                                    tabk["Wr_re32"], tabk["Wr_im32"], tabk["w_sign"],
+                                    tabk["Wh_re"], tabk["Wh_im"],
+                                    Kr, Ki, Knr, Kni,
+                                    H_in=KH, W_in=KW,
+                                    H_in_pad=_next_pow2_min16(KH), W_in_pad=_next_pow2_min16(KW),
+                                    PREC=prec, num_warps=4,
+                                )
+                                k_spec = ("nyq64", Kr, Ki, Knr, Kni)
+                            elif (2 * H) <= 32 and (2 * W) <= 32:
+                                FH, FW = 2 * H, 2 * W
+                                FW_half = FW // 2 + 1
+                                C_k = self.kernel_channels
+                                Kr, Ki = _run_triton_rfft2(kern_hw, FH, FW, prec, spec_dtype=torch.float32)
+                                k_spec = ("small", Kr.view(C_k, FH, FW_half), Ki.view(C_k, FH, FW_half))
+                    if len(self._eval_filter_cache) >= 8:
+                        self._eval_filter_cache.pop(next(iter(self._eval_filter_cache)))
+                    self._eval_filter_cache[cache_key] = (kern_hw, kern_t, k_spec)
+            else:
+                kern_blh, coords = self.kernel_gen((1, H, W), conditioning=cond, use_triton=use_triton)
+                kern_hw = self.mask.apply_and_to_bhl(kern_blh, coords, use_triton=use_triton).squeeze(2)
+                kern_t = self.temporal_kernel(
+                    T, conditioning=cond, causal=self.causal_temporal, out_dtype=z.dtype
+                )
+
             # 4a. Spatial 2D-HW FFT-Conv + spatial shortcut: h_hw = (K_2D *_{HW} z) + s_hw * z
             if use_triton:
-                h_hw = _hyena_fftconv2d_v1_fwd_op(
-                    z, kern_hw, self.shortcut, H - 1, W - 1, self.save_fft_cache
-                )
+                if k_spec is not None:
+                    h_hw = self._run_fftconv2d_eval_cached(z, k_spec, H - 1, W - 1)
+                else:
+                    h_hw = _hyena_fftconv2d_v1_fwd_op(
+                        z,
+                        kern_hw,
+                        self.shortcut,
+                        H - 1,
+                        W - 1,
+                        self.save_fft_cache and torch.is_grad_enabled(),
+                    )
             else:
                 k_exp = (
                     kern_hw
@@ -5282,14 +6059,33 @@ class HyenaND3D(nn.Module):
                 ).to(z.dtype)
                 y_blh = y_cf.movedim(1, -1).contiguous()
         else:
-            # Joint 3D mode (100% backward-compatible default + Triton v3 BF16 spectral cache & groups)
-            kern_blh, coords = self.kernel_gen((T, H, W), conditioning=cond, use_triton=use_triton)
-            kern_bhl = self.mask.apply_and_to_bhl(kern_blh, coords, use_triton=use_triton)
-            if self.causal_temporal:
-                kern_bhl = kern_bhl[:, :, T - 1 :, :, :].contiguous()
-                crop_t, crop_h, crop_w = 0, H - 1, W - 1
+            # Joint 3D mode (100% backward-compatible default + eval filter cache)
+            if use_eval_cache:
+                cache_key = ("3d", T, H, W, self.causal_temporal, use_triton, z.device.type, z.device.index, z.dtype)
+                cached = self._eval_filter_cache.get(cache_key)
+                if cached is not None:
+                    kern_bhl, crop_t, crop_h, crop_w = cached
+                else:
+                    with torch.inference_mode(False), torch.no_grad():
+                        kern_blh, coords = self.kernel_gen((T, H, W), conditioning=None, use_triton=use_triton)
+                        kern_bhl = self.mask.apply_and_to_bhl(kern_blh, coords, use_triton=use_triton)
+                        if self.causal_temporal:
+                            kern_bhl = kern_bhl[:, :, T - 1 :, :, :].contiguous()
+                            crop_t, crop_h, crop_w = 0, H - 1, W - 1
+                        else:
+                            kern_bhl = kern_bhl.contiguous()
+                            crop_t, crop_h, crop_w = T - 1, H - 1, W - 1
+                    if len(self._eval_filter_cache) >= 8:
+                        self._eval_filter_cache.pop(next(iter(self._eval_filter_cache)))
+                    self._eval_filter_cache[cache_key] = (kern_bhl, crop_t, crop_h, crop_w)
             else:
-                crop_t, crop_h, crop_w = T - 1, H - 1, W - 1
+                kern_blh, coords = self.kernel_gen((T, H, W), conditioning=cond, use_triton=use_triton)
+                kern_bhl = self.mask.apply_and_to_bhl(kern_blh, coords, use_triton=use_triton)
+                if self.causal_temporal:
+                    kern_bhl = kern_bhl[:, :, T - 1 :, :, :].contiguous()
+                    crop_t, crop_h, crop_w = 0, H - 1, W - 1
+                else:
+                    crop_t, crop_h, crop_w = T - 1, H - 1, W - 1
 
             if use_triton and (2 * T) <= 64:
                 chunk = self.fft_chunk_size
@@ -5299,7 +6095,13 @@ class HyenaND3D(nn.Module):
                     elif (H >= 128 or W >= 128) and C > 128 and self.kernel_group_size == 1:
                         chunk = 128
                 h_conv = _hyena_fftconv3d_fwd_op(
-                    z, kern_bhl, crop_t, crop_h, crop_w, chunk, self.save_fft_cache
+                    z,
+                    kern_bhl,
+                    crop_t,
+                    crop_h,
+                    crop_w,
+                    chunk,
+                    self.save_fft_cache and torch.is_grad_enabled(),
                 )
             else:
                 k_exp = (
@@ -5328,6 +6130,47 @@ class HyenaND3D(nn.Module):
 
         out = self.wo(y_blh) if self.wo is not None else y_blh
         return out.view(B, T * H * W, C) if is_flat else out
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        grid_thw: tuple[int, int, int] | None = None,
+        conditioning: torch.Tensor | None = None,
+        prompt_mask: torch.Tensor | None = None,
+        z_fg: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Forward pass on `[B, T, H, W, C_in]` (or `[B, L, C_in]` with `grid_thw`)."""
+        is_flat = x.ndim == 3
+        if is_flat:
+            if grid_thw is None:
+                raise ValueError("grid_thw=(T, H, W) is required when passing flattened [B, L, C] input")
+            B, L, C_in = x.shape
+            T, H, W = grid_thw
+            if L != T * H * W:
+                raise ValueError(f"Expected L={T*H*W} for grid_thw={grid_thw}, got {L}")
+            x_5d = x.view(B, T, H, W, C_in)
+        elif x.ndim == 5:
+            B, T, H, W, C_in = x.shape
+            x_5d = x
+        else:
+            raise ValueError(f"Expected 5D [B, T, H, W, C] or 3D [B, L, C], got shape {tuple(x.shape)}")
+        if C_in != self.d_in:
+            raise ValueError(f"Expected input channels C_in={self.d_in}, got {C_in}")
+
+        q_proj = self.wq(x_5d)
+        k_proj = self.wk(x_5d)
+        v_proj = self.wv(x_5d)
+        return self._forward_from_qkv(
+            x_5d,
+            q_proj,
+            k_proj,
+            v_proj,
+            is_flat=is_flat,
+            conditioning=conditioning,
+            prompt_mask=prompt_mask,
+            z_fg=z_fg,
+        )
 
     def hyena_param_group_tags(self, prefix: str = "") -> dict[str, Any]:
         """Partition 100% of this HyenaND3D module's parameters into matrix vs 4 aux AdamW groups.
@@ -5428,9 +6271,30 @@ class HyenaND3D(nn.Module):
         }
 
 
+def invalidate_eval_filter_cache(model: nn.Module) -> int:
+    """Clear eval-mode static SIREN+mask+FFT filter caches across all `HyenaND3D` modules in `model`.
+
+    Must be called on `EMA.swap_in()` enter/exit and any manual in-place weight reload in eval mode.
+    Returns the number of `HyenaND3D` modules invalidated.
+    """
+    count = 0
+    seen: set[int] = set()
+    for mod in model.modules():
+        orig = getattr(mod, "_orig_mod", mod)
+        if id(orig) in seen:
+            continue
+        seen.add(id(orig))
+        if isinstance(orig, HyenaND3D):
+            orig.clear_eval_filter_cache()
+            count += 1
+    return count
+
+
 __all__ = [
     "BlockAlignedGaussianMask3D",
     "BlockDiagonalLearnableOmegaSIREN3D",
     "HyenaND3D",
     "TemporalKernel1D",
+    "hyena_fused_dw1d_t_inner_gate",
+    "invalidate_eval_filter_cache",
 ]

@@ -43,6 +43,8 @@ from second_opt.distributed import ShardingPlan
 from second_opt.model import ParameterPartition
 from second_opt.optimizers.common import (
     StepTimingRecorder,
+    _EventGuardedPinnedRing,
+    _safe_scale_tensor,
     build_hybrid_matrix_optimizer,
     is_flat_contiguous,
     matrix_shape_2d,
@@ -91,14 +93,98 @@ _CLASSIC_QUINTIC_COEFFICIENTS: tuple[float, float, float] = (1.875, -1.25, 0.375
 if _HAS_TRITON:
 
     @triton.jit
+    def _aol_row_l1_kernel(
+        A_ptr,  # (K, R, R) BF16
+        D_ptr,  # (K, R) BF16 output
+        R,
+        inv_sf,
+        eps,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Compute `d[k, i] = (rsqrt(max(sum_j |A[k, i, j]|, eps)) * inv_sf)` (0 if row_sum == 0)."""
+        pid_r = tl.program_id(0)
+        pid_k = tl.program_id(1).to(tl.int64)
+        r64 = tl.full((), R, tl.int64)
+        row_base = pid_k * r64 * r64 + pid_r.to(tl.int64) * r64
+        acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        for c0 in range(0, R, BLOCK_C):
+            rc = c0 + tl.arange(0, BLOCK_C)
+            v = tl.load(A_ptr + row_base + rc.to(tl.int64), mask=rc < R, other=0.0).to(tl.float32)
+            acc += tl.abs(v)
+        s = tl.sum(acc, axis=0)
+        d = tl.where(s > 0.0, tl.rsqrt(tl.maximum(s, eps)) * inv_sf, 0.0)
+        tl.store(D_ptr + pid_k * r64 + pid_r.to(tl.int64), d.to(tl.bfloat16))
+
+    @triton.jit
+    def _aol_scale_x_flat_kernel(
+        X_ptr,  # (K, R, C) BF16 in-place
+        D_ptr,  # (K, R) BF16
+        R,
+        C,
+        BLOCK: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0)
+        pid_k = tl.program_id(1).to(tl.int64)
+        r64 = tl.full((), R, tl.int64)
+        c64 = tl.full((), C, tl.int64)
+        rc_tot = r64 * c64
+        offs = pid_b.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = offs < rc_tot
+        row = offs // c64
+        d = tl.load(D_ptr + pid_k * r64 + row, mask=mask, other=0.0).to(tl.float32)
+        xv = tl.load(X_ptr + pid_k * rc_tot + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(X_ptr + pid_k * rc_tot + offs, (xv * d).to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _aol_scale_a_flat_kernel(
+        A_ptr,  # (K, R, R) BF16 in-place
+        D_ptr,  # (K, R) BF16
+        R,
+        BLOCK: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0)
+        pid_k = tl.program_id(1).to(tl.int64)
+        r64 = tl.full((), R, tl.int64)
+        rr = r64 * r64
+        offs = pid_b.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = offs < rr
+        row = offs // r64
+        col = offs - row * r64
+        di = tl.load(D_ptr + pid_k * r64 + row, mask=mask, other=0.0).to(tl.float32)
+        dj = tl.load(D_ptr + pid_k * r64 + col, mask=mask, other=0.0).to(tl.float32)
+        av = tl.load(A_ptr + pid_k * rr + offs, mask=mask, other=0.0).to(tl.float32)
+        # Match PyTorch `A.mul_(d.unsqueeze(-1)).mul_(d.unsqueeze(-2))` BF16 rounding faithfully
+        mid = (av * di).to(tl.bfloat16).to(tl.float32)
+        tl.store(A_ptr + pid_k * rr + offs, (mid * dj).to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _add_diag_bf16_kernel(
+        B_ptr,  # (K, R, R) BF16 in-place
+        R,
+        a_val,
+        BLOCK: tl.constexpr,
+    ):
+        """In-place `B[k, i, i] += a_val` so `(a*I + B) @ X` replaces slow `baddbmm(X, B, X, beta=a)`."""
+        pid_r = tl.program_id(0)
+        pid_k = tl.program_id(1).to(tl.int64)
+        r64 = tl.full((), R, tl.int64)
+        idx = pid_r * BLOCK + tl.arange(0, BLOCK)
+        mask = idx < R
+        off = pid_k * r64 * r64 + idx.to(tl.int64) * (r64 + 1)
+        v = tl.load(B_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        tl.store(B_ptr + off, (v + a_val).to(tl.bfloat16), mask=mask)
+
+    @triton.jit
     def _muon_stats_pass1_kernel(
         M_ptr,          # (K, MN) contiguous FP32 momentum buffer
         G_ptrs_ptr,     # (K,) int64 device pointers to contiguous FP32 gradients
         U_ptr,          # (K, MN) contiguous FP32 scratch (written only when NESTEROV=True)
+        ClipScale_ptr,  # (1,) FP32 static clip scale (read iff HAS_CLIP_SCALE)
         MN,
         momentum,
         nesterov_alpha,
         NESTEROV: tl.constexpr,
+        HAS_CLIP_SCALE: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         pid_b = tl.program_id(0)
@@ -110,6 +196,9 @@ if _HAS_TRITON:
         slice_off = pid_k.to(tl.int64) * MN
 
         g = tl.load(g_ptr + offs, mask=mask, other=0.0)
+        if HAS_CLIP_SCALE:
+            cs = tl.load(ClipScale_ptr)
+            g = tl.where(cs == 0.0, 0.0, g * cs)
         m = tl.load(M_ptr + slice_off + offs, mask=mask, other=0.0)
         m_new = momentum * m + g
         tl.store(M_ptr + slice_off + offs, m_new, mask=mask)
@@ -196,6 +285,8 @@ if _HAS_TRITON:
         U_ptr,          # (K, MN) contiguous BF16 or FP32 orthogonalized updates
         Scale_ptr,      # (K, v_len) FP32 NorMuon per-row/col scale (used iff HAS_NORMUON)
         Caut_ptr,       # (K,) FP32 cautious rescale factor (used iff CAUTIOUS)
+        SendBuf_ptr,    # flat BF16 all_gather send_buf (written iff WRITE_SENDBUF)
+        SendOffs_ptr,   # (K,) int64 offsets into SendBuf_ptr (used iff WRITE_SENDBUF)
         m,
         n,
         MN,
@@ -205,6 +296,7 @@ if _HAS_TRITON:
         NORM_ROW: tl.constexpr,
         CAUTIOUS: tl.constexpr,
         CAUTIOUS_WD: tl.constexpr,
+        WRITE_SENDBUF: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         pid_b = tl.program_id(0)
@@ -234,7 +326,11 @@ if _HAS_TRITON:
             eff_wd = tl.where((uv * pv) > 0.0, wd_factor, 1.0)
         else:
             eff_wd = wd_factor
-        tl.store(p_ptr + offs, pv * eff_wd + neg_eff_lr * uv, mask=mask)
+        p_new = pv * eff_wd + neg_eff_lr * uv
+        tl.store(p_ptr + offs, p_new, mask=mask)
+        if WRITE_SENDBUF:
+            sb_off = tl.load(SendOffs_ptr + pid_k)
+            tl.store(SendBuf_ptr + sb_off + offs, p_new.to(tl.bfloat16), mask=mask)
 
     @triton.jit
     def _muon_apply_trans_kernel(
@@ -243,6 +339,8 @@ if _HAS_TRITON:
         U_ptr,          # (K, n, m) contiguous BF16 or FP32 orthogonalized updates
         Scale_ptr,      # (K, m) FP32 NorMuon per-row scale (used iff HAS_NORMUON)
         Caut_ptr,       # (K,) FP32 cautious rescale factor (used iff CAUTIOUS)
+        SendBuf_ptr,    # flat BF16 all_gather send_buf (written iff WRITE_SENDBUF)
+        SendOffs_ptr,   # (K,) int64 offsets into SendBuf_ptr (used iff WRITE_SENDBUF)
         m,
         n,
         mn,
@@ -251,6 +349,7 @@ if _HAS_TRITON:
         HAS_NORMUON: tl.constexpr,
         CAUTIOUS: tl.constexpr,
         CAUTIOUS_WD: tl.constexpr,
+        WRITE_SENDBUF: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
     ):
@@ -266,7 +365,6 @@ if _HAS_TRITON:
         slice_off = pid_k.to(tl.int64) * mn
         u_base = U_ptr + slice_off
 
-        # Coalesced load of U[k, rn, rm] followed by in-register transpose
         u_tile_t = tl.load(
             u_base + rn[:, None].to(tl.int64) * m + rm[None, :].to(tl.int64),
             mask=tl.trans(mask),
@@ -292,13 +390,222 @@ if _HAS_TRITON:
             c_sc = tl.load(Caut_ptr + pid_k)
             u_tile = tl.where((u_tile * g_tile) > 0.0, u_tile * c_sc, 0.0)
 
-        p_ptrs = p_ptr + rm[:, None].to(tl.int64) * n + rn[None, :].to(tl.int64)
+        lin_offs = rm[:, None].to(tl.int64) * n + rn[None, :].to(tl.int64)
+        p_ptrs = p_ptr + lin_offs
         pv = tl.load(p_ptrs, mask=mask, other=0.0)
         if CAUTIOUS_WD:
             eff_wd = tl.where((u_tile * pv) > 0.0, wd_factor, 1.0)
         else:
             eff_wd = wd_factor
-        tl.store(p_ptrs, pv * eff_wd + neg_eff_lr * u_tile, mask=mask)
+        p_new = pv * eff_wd + neg_eff_lr * u_tile
+        tl.store(p_ptrs, p_new, mask=mask)
+        if WRITE_SENDBUF:
+            sb_off = tl.load(SendOffs_ptr + pid_k)
+            tl.store(SendBuf_ptr + sb_off + lin_offs, p_new.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _canon_normuon_vmean_kernel(
+        U_ptr,          # (K, R, C) contiguous BF16 or FP32 NS output
+        V_mean_ptr,     # (K, v_len) FP32 output per-neuron mean square
+        R,
+        C,
+        REDUCE_DIM1: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+        BLOCK_J: tl.constexpr,
+    ):
+        """Zero-alloc BF16/FP32 -> FP32 mean-square reduction for canonical NorMuon (CUDAGraph-safe)."""
+        pid_v = tl.program_id(0)
+        pid_k = tl.program_id(1).to(tl.int64)
+        v_len = C if REDUCE_DIM1 else R
+        v_start = pid_v * BLOCK_V
+        if v_start >= v_len:
+            return
+        v_idx = v_start + tl.arange(0, BLOCK_V)
+        vmask = v_idx < v_len
+        u_base = U_ptr + pid_k * (tl.full((), R, tl.int64) * tl.full((), C, tl.int64))
+        acc = tl.zeros((BLOCK_V,), dtype=tl.float32)
+
+        if REDUCE_DIM1:
+            j0 = 0
+            while j0 < R:
+                jj = j0 + tl.arange(0, BLOCK_J)
+                jmask = (jj[:, None] < R) & vmask[None, :]
+                tile = tl.load(
+                    u_base + jj[:, None].to(tl.int64) * C + v_idx[None, :].to(tl.int64),
+                    mask=jmask,
+                    other=0.0,
+                ).to(tl.float32)
+                acc += tl.sum(tile * tile, axis=0)
+                j0 += BLOCK_J
+            v_mean = acc / tl.full((), R, tl.float32)
+        else:
+            j0 = 0
+            while j0 < C:
+                jj = j0 + tl.arange(0, BLOCK_J)
+                jmask = vmask[:, None] & (jj[None, :] < C)
+                tile = tl.load(
+                    u_base + v_idx[:, None].to(tl.int64) * C + jj[None, :].to(tl.int64),
+                    mask=jmask,
+                    other=0.0,
+                ).to(tl.float32)
+                acc += tl.sum(tile * tile, axis=1)
+                j0 += BLOCK_J
+            v_mean = acc / tl.full((), C, tl.float32)
+
+        tl.store(V_mean_ptr + pid_k * v_len + v_idx, v_mean, mask=vmask)
+
+    @triton.jit
+    def _normuon_v_ema_scale_cg_kernel(
+        V_mean_ptr,     # (K, v_len) FP32 per-neuron mean square
+        V_buf_ptr,      # (K, v_len) FP32 EMA buffer (updated in-place)
+        Scale_ptr,      # (K, v_len) FP32 output Frobenius-preserving scale vector
+        Scalars_ptr,    # (3,) FP32 dynamic scalars [lr, wd_factor, inv_bc2]
+        v_len,
+        beta2,
+        eps_v,
+        BLOCK_V: tl.constexpr,
+    ):
+        """CUDA-Graph-safe NorMuon V EMA update + Frobenius-preserving ratio (1 CTA per matrix)."""
+        pid_k = tl.program_id(0).to(tl.int64)
+        base = pid_k * v_len
+        inv_bc2 = tl.load(Scalars_ptr + 2)
+
+        orig_sq = 0.0
+        new_sq = 0.0
+        j0 = 0
+        while j0 < v_len:
+            offs = j0 + tl.arange(0, BLOCK_V)
+            mask = offs < v_len
+            vm = tl.load(V_mean_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+            vb = tl.load(V_buf_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+            v_new = beta2 * vb + (1.0 - beta2) * vm
+            tl.store(V_buf_ptr + base + offs, v_new, mask=mask)
+            inv_rms = tl.math.rsqrt(tl.maximum(v_new * inv_bc2, eps_v))
+            tl.store(Scale_ptr + base + offs, inv_rms, mask=mask)
+            orig_sq += tl.sum(tl.where(mask, vm, 0.0), axis=0)
+            new_sq += tl.sum(tl.where(mask, vm * inv_rms * inv_rms, 0.0), axis=0)
+            j0 += BLOCK_V
+
+        ratio = tl.where(orig_sq > 0.0, tl.sqrt(orig_sq / tl.maximum(new_sq, 1e-30)), 1.0)
+        j0 = 0
+        while j0 < v_len:
+            offs = j0 + tl.arange(0, BLOCK_V)
+            mask = offs < v_len
+            inv_rms = tl.load(Scale_ptr + base + offs, mask=mask, other=1.0)
+            tl.store(Scale_ptr + base + offs, inv_rms * ratio, mask=mask)
+            j0 += BLOCK_V
+
+    @triton.jit
+    def _muon_apply_contig_cg_kernel(
+        P_ptrs_ptr,
+        U_ptr,
+        Scale_ptr,
+        Scalars_ptr,    # (3,) FP32 dynamic scalars [lr, wd_factor, inv_bc2]
+        SendBuf_ptr,
+        SendOffs_ptr,
+        scale_factor,
+        m,
+        n,
+        MN,
+        HAS_NORMUON: tl.constexpr,
+        NORM_ROW: tl.constexpr,
+        CAUTIOUS_WD: tl.constexpr,
+        WRITE_SENDBUF: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """CUDA-Graph-safe canonical Muon/NorMuon contiguous apply (+ optional BF16 send_buf pack)."""
+        pid_b = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        offs = pid_b.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < MN
+
+        lr = tl.load(Scalars_ptr + 0)
+        wd_factor = tl.load(Scalars_ptr + 1)
+        neg_eff_lr = -(lr * scale_factor)
+
+        p_ptr = tl.load(P_ptrs_ptr + pid_k).to(tl.pointer_type(tl.float32))
+        slice_off = pid_k.to(tl.int64) * MN
+        pv = tl.load(p_ptr + offs, mask=mask, other=0.0)
+        uv = tl.load(U_ptr + slice_off + offs, mask=mask, other=0.0).to(tl.float32)
+        if HAS_NORMUON:
+            if NORM_ROW:
+                idx_v = offs // n
+                sv = tl.load(Scale_ptr + pid_k.to(tl.int64) * m + idx_v, mask=mask, other=1.0)
+            else:
+                idx_v = offs - (offs // n) * n
+                sv = tl.load(Scale_ptr + pid_k.to(tl.int64) * n + idx_v, mask=mask, other=1.0)
+            uv = uv * sv
+        if CAUTIOUS_WD:
+            eff_wd = tl.where((uv * pv) > 0.0, wd_factor, 1.0)
+        else:
+            eff_wd = wd_factor
+        p_new = pv * eff_wd + neg_eff_lr * uv
+        tl.store(p_ptr + offs, p_new, mask=mask)
+        if WRITE_SENDBUF:
+            sb_off = tl.load(SendOffs_ptr + pid_k)
+            tl.store(SendBuf_ptr + sb_off + offs, p_new.to(tl.bfloat16), mask=mask)
+
+    @triton.jit
+    def _muon_apply_trans_cg_kernel(
+        P_ptrs_ptr,
+        U_ptr,
+        Scale_ptr,
+        Scalars_ptr,    # (3,) FP32 dynamic scalars [lr, wd_factor, inv_bc2]
+        SendBuf_ptr,
+        SendOffs_ptr,
+        scale_factor,
+        m,
+        n,
+        mn,
+        HAS_NORMUON: tl.constexpr,
+        CAUTIOUS_WD: tl.constexpr,
+        WRITE_SENDBUF: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """CUDA-Graph-safe canonical Muon/NorMuon transposed apply (+ optional BF16 send_buf pack)."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        pid_k = tl.program_id(2)
+
+        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = (rm[:, None] < m) & (rn[None, :] < n)
+
+        lr = tl.load(Scalars_ptr + 0)
+        wd_factor = tl.load(Scalars_ptr + 1)
+        neg_eff_lr = -(lr * scale_factor)
+
+        p_ptr = tl.load(P_ptrs_ptr + pid_k).to(tl.pointer_type(tl.float32))
+        slice_off = pid_k.to(tl.int64) * mn
+        u_base = U_ptr + slice_off
+        u_tile_t = tl.load(
+            u_base + rn[:, None].to(tl.int64) * m + rm[None, :].to(tl.int64),
+            mask=tl.trans(mask),
+            other=0.0,
+        ).to(tl.float32)
+        u_tile = tl.trans(u_tile_t)
+
+        if HAS_NORMUON:
+            s_m = tl.load(
+                Scale_ptr + pid_k.to(tl.int64) * m + rm.to(tl.int64),
+                mask=rm < m,
+                other=1.0,
+            )
+            u_tile = u_tile * s_m[:, None]
+
+        lin_offs = rm[:, None].to(tl.int64) * n + rn[None, :].to(tl.int64)
+        p_ptrs = p_ptr + lin_offs
+        pv = tl.load(p_ptrs, mask=mask, other=0.0)
+        if CAUTIOUS_WD:
+            eff_wd = tl.where((u_tile * pv) > 0.0, wd_factor, 1.0)
+        else:
+            eff_wd = wd_factor
+        p_new = pv * eff_wd + neg_eff_lr * u_tile
+        tl.store(p_ptrs, p_new, mask=mask)
+        if WRITE_SENDBUF:
+            sb_off = tl.load(SendOffs_ptr + pid_k)
+            tl.store(SendBuf_ptr + sb_off + lin_offs, p_new.to(tl.bfloat16), mask=mask)
 
     @triton.jit
     def _muon_cautious_count_contig_kernel(
@@ -385,9 +692,11 @@ if _HAS_TRITON:
         M_offs_ptr,    # (K,) int64 starting flat offset per matrix
         MN_ptr,        # (K,) int64 numel per matrix
         NormSq_ptr,    # (K,) float32 Frobenius norm-squared accum (zeroed before launch)
+        ClipScale_ptr, # (1,) FP32 static clip scale (read iff HAS_CLIP_SCALE)
         momentum,
         nesterov_alpha,
         NESTEROV: tl.constexpr,
+        HAS_CLIP_SCALE: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         """Super-bucket Pass 1: update FP32 momentum, compute Nesterov/MARS-alpha, accumulate ||U_k||_F^2."""
@@ -403,6 +712,9 @@ if _HAS_TRITON:
         g_ptr = tl.load(G_ptrs_ptr + pid_k).to(tl.pointer_type(tl.float32))
         m_off = tl.load(M_offs_ptr + pid_k)
         g = tl.load(g_ptr + offs, mask=mask, other=0.0)
+        if HAS_CLIP_SCALE:
+            cs = tl.load(ClipScale_ptr)
+            g = tl.where(cs == 0.0, 0.0, g * cs)
         m = tl.load(M_flat_ptr + m_off + offs, mask=mask, other=0.0)
         m_new = momentum * m + g
         tl.store(M_flat_ptr + m_off + offs, m_new, mask=mask)
@@ -607,14 +919,17 @@ if _HAS_TRITON:
         Trans_ptr,     # (K,) int32 1 iff m_k > n_k
         Norm_row_ptr,  # (K,) int32 1 iff norm_row_wise
         ScaleFac_ptr,  # (K,) float32 muon_scale_factor(m_k, n_k)
-        Scalars_ptr,   # (3,) FP32 dynamic GPU scalars: [lr, wd_factor, inv_bc2]
+        LrMult_ptr,    # (K,) float32 per-matrix LR multiplier (used iff HAS_MULT)
+        WdMult_ptr,    # (K,) float32 per-matrix WD multiplier (used iff HAS_MULT)
+        Scalars_ptr,   # (3,) FP32 dynamic GPU scalars: [ref_lr, wd_factor_or_ref_wd_eff, inv_bc2]
         R,
         C,
         HAS_NORMUON: tl.constexpr,
         CAUTIOUS_WD: tl.constexpr,
+        HAS_MULT: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        """Super-bucket Pass 3c: CUDA-Graph-safe unpack + NorMuon scale + CWD + parameter update."""
+        """Super-bucket Pass 3c: CUDA-Graph-safe unpack + NorMuon scale + per-matrix LR/WD + CWD."""
         pid_r = tl.program_id(0)
         pid_c = tl.program_id(1)
         pid_k = tl.program_id(2).to(tl.int64)
@@ -651,9 +966,16 @@ if _HAS_TRITON:
                 u_tile = u_tile * s_r[:, None]
 
         lr = tl.load(Scalars_ptr + 0)
-        wd_factor = tl.load(Scalars_ptr + 1)
+        s1 = tl.load(Scalars_ptr + 1)
         scale_fac = tl.load(ScaleFac_ptr + pid_k)
-        neg_eff_lr = -(lr * scale_fac)
+        if HAS_MULT:
+            lr_m = tl.load(LrMult_ptr + pid_k)
+            wd_m = tl.load(WdMult_ptr + pid_k)
+            neg_eff_lr = -(lr * lr_m * scale_fac)
+            wd_factor = 1.0 - wd_m * s1
+        else:
+            neg_eff_lr = -(lr * scale_fac)
+            wd_factor = s1
         p_ptr = tl.load(P_ptrs_ptr + pid_k).to(tl.pointer_type(tl.float32))
 
         if is_tr != 0:
@@ -947,6 +1269,10 @@ class _OrientationSlice:
     g_ptrs_cpu: torch.Tensor | None = None
     cached_p_ptrs: tuple[int, ...] = ()
     cached_g_ptrs: tuple[int, ...] = ()
+    p_ptr_ring: _EventGuardedPinnedRing | None = None
+    g_ptr_ring: _EventGuardedPinnedRing | None = None
+    norms_buf: torch.Tensor | None = None
+    v_mean_buf: torch.Tensor | None = None
 
 
 @dataclass
@@ -964,6 +1290,7 @@ class _CanonicalBucket:
     B_buf: torch.Tensor
     out_buf: torch.Tensor
     slices: list[_OrientationSlice] = field(default_factory=list)
+    _aol_d_buf: torch.Tensor | None = None
 
 
 @dataclass
@@ -1020,6 +1347,16 @@ class _PaddedSuperBucket:
     scale_fac_dev: torch.Tensor | None = None
     v_offs_dev: torch.Tensor | None = None
     v_len_dev: torch.Tensor | None = None
+    p_ptr_ring: _EventGuardedPinnedRing | None = None
+    g_ptr_ring: _EventGuardedPinnedRing | None = None
+    param_group_indices: list[int] = field(default_factory=list)
+    lr_mult_dev: torch.Tensor | None = None
+    wd_mult_dev: torch.Tensor | None = None
+    lr_mult_ring: _EventGuardedPinnedRing | None = None
+    wd_mult_ring: _EventGuardedPinnedRing | None = None
+    cached_lr_mult: tuple[float, ...] = ()
+    cached_wd_mult: tuple[float, ...] = ()
+    _aol_d_buf: torch.Tensor | None = None
 
 
 def _cluster_padded_buckets(
@@ -1100,6 +1437,10 @@ class _GroupPlan:
     cg_key: tuple[Any, ...] | None = None
     cg_last_key: tuple[Any, ...] | None = None
     cg_capture_count: int = 0
+    cg_scalar_ring: _EventGuardedPinnedRing | None = None
+    cg_warmed_streams: set[int] = field(default_factory=set)
+    canon_cg_packed_sendbuf: bool = False
+    is_unified_multigroup: bool = False
 
 
 # =============================================================================
@@ -1149,6 +1490,7 @@ class MuonOptimizer(torch.optim.Optimizer):
         use_cudagraph: bool = False,
         use_bf16_ns: bool | None = None,
         use_triton: bool = True,
+        fast_ns: bool = True,
         profile_timings: bool = True,
     ) -> None:
         if lr < 0.0:
@@ -1226,17 +1568,48 @@ class MuonOptimizer(torch.optim.Optimizer):
         self.use_cudagraph = bool(use_cudagraph)
         self.use_bf16_ns = use_bf16_ns
         self.use_triton = bool(use_triton)
+        self.fast_ns = bool(fast_ns)
         self.profile_timings = bool(profile_timings)
+        self._supports_native_clip_scale: bool = True
 
         self._group_plans: dict[int, _GroupPlan] = {}
         self._recorder = StepTimingRecorder(use_cuda=False, enabled=self.profile_timings)
         self.last_step_timings: dict[str, float] = {k: 0.0 for k in _MATRIX_TIMING_KEYS}
+        self._fused_clip_scale: torch.Tensor | None = None
+        self._sendbuf_sharding: Any = None
+        self._sendbuf_phase: str = "mlp"
+        self._sendbuf_cache: dict[int, tuple[tuple[int, ...], Any]] = {}
+        self._sendbuf_packed_this_step: bool = False
+
+    def _invalidate_cudagraphs(self) -> None:
+        for plan in self._group_plans.values():
+            plan.cg_graph = None
+            plan.cg_phase_graphs = None
+            plan.cg_key = None
+            plan.cg_last_key = None
+            plan.cg_capture_count = 0
+
+    def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
+        """Bind or clear a static 0-D GPU `clip_scale` buffer for Pass-1 register fusion."""
+        self._fused_clip_scale = clip_scale
+        self._invalidate_cudagraphs()
+
+    def set_fused_sendbuf(self, sharding: Any | None, phase: str = "mlp") -> None:
+        """Bind or clear fused BF16 `send_buf` writeback inside the apply Triton kernel."""
+        self._sendbuf_sharding = sharding
+        self._sendbuf_phase = str(phase)
+        self._sendbuf_cache.clear()
+        self._invalidate_cudagraphs()
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         super().load_state_dict(state_dict)
         # Immediately rebuild contiguous bucket buffers so restored momentum/NorMuon state
         # is copied into this optimizer's own storage and never aliases another instance.
         self._group_plans.clear()
+        can_unify_sb, non_empty_groups = self._can_unify_superbucket_groups()
+        if can_unify_sb:
+            self._get_or_build_unified_superbucket_plan(non_empty_groups)
+            return
         for group_idx, group in enumerate(self.param_groups):
             if group["params"]:
                 self._get_or_build_plan(group_idx, group)
@@ -1250,9 +1623,12 @@ class MuonOptimizer(torch.optim.Optimizer):
 
     def _build_padded_superbucket_plan(
         self,
-        group_idx: int,
+        plan_key: int,
         params: list[torch.nn.Parameter],
         param_keys: tuple[tuple[int, torch.device, tuple[int, int]], ...],
+        *,
+        param_to_group_idx: dict[int, int] | None = None,
+        is_unified_multigroup: bool = False,
     ) -> _GroupPlan:
         for p in params:
             if p.ndim not in (2, 4, 5):
@@ -1356,20 +1732,24 @@ class MuonOptimizer(torch.optim.Optimizer):
             out_buf = X1_buf if (len(self.step_coeffs) % 2 == 1) else X0_buf
 
             p_ptrs_dev = g_ptrs_dev = p_ptrs_cpu = g_ptrs_cpu = None
+            p_ptr_ring = g_ptr_ring = None
+            lr_mult_dev = wd_mult_dev = None
+            lr_mult_ring = wd_mult_ring = None
             cached_p_ptrs: tuple[int, ...] = ()
             m_offs_dev = mn_dev = orig_m_dev = orig_n_dev = trans_dev = None
             norm_row_dev = scale_fac_dev = v_offs_dev = v_len_dev = None
+            pg_indices = (
+                [param_to_group_idx[id(p)] for p in plist]
+                if param_to_group_idx is not None
+                else [plan_key] * K
+            )
 
             if device.type == "cuda":
                 cached_p_ptrs = tuple(p.data_ptr() for p in plist)
                 p_ptrs_dev = torch.tensor(cached_p_ptrs, device=device, dtype=torch.int64)
                 g_ptrs_dev = torch.empty(K, device=device, dtype=torch.int64)
-                try:
-                    p_ptrs_cpu = torch.empty(K, dtype=torch.int64, pin_memory=True)
-                    g_ptrs_cpu = torch.empty(K, dtype=torch.int64, pin_memory=True)
-                except RuntimeError:
-                    p_ptrs_cpu = torch.empty(K, dtype=torch.int64)
-                    g_ptrs_cpu = torch.empty(K, dtype=torch.int64)
+                p_ptr_ring = _EventGuardedPinnedRing(K, torch.int64, device)
+                g_ptr_ring = _EventGuardedPinnedRing(K, torch.int64, device)
                 m_offs_dev = torch.tensor(m_offs, device=device, dtype=torch.int64)
                 mn_dev = torch.tensor(mn_list, device=device, dtype=torch.int64)
                 orig_m_dev = torch.tensor(orig_m, device=device, dtype=torch.int32)
@@ -1379,6 +1759,11 @@ class MuonOptimizer(torch.optim.Optimizer):
                 scale_fac_dev = torch.tensor(scale_factors, device=device, dtype=torch.float32)
                 v_offs_dev = torch.tensor(v_offs, device=device, dtype=torch.int64)
                 v_len_dev = torch.tensor(v_lens, device=device, dtype=torch.int32)
+                if is_unified_multigroup:
+                    lr_mult_dev = torch.ones(K, device=device, dtype=torch.float32)
+                    wd_mult_dev = torch.ones(K, device=device, dtype=torch.float32)
+                    lr_mult_ring = _EventGuardedPinnedRing(K, torch.float32, device)
+                    wd_mult_ring = _EventGuardedPinnedRing(K, torch.float32, device)
 
             super_buckets.append(
                 _PaddedSuperBucket(
@@ -1426,18 +1811,23 @@ class MuonOptimizer(torch.optim.Optimizer):
                     scale_fac_dev=scale_fac_dev,
                     v_offs_dev=v_offs_dev,
                     v_len_dev=v_len_dev,
+                    p_ptr_ring=p_ptr_ring,
+                    g_ptr_ring=g_ptr_ring,
+                    param_group_indices=pg_indices,
+                    lr_mult_dev=lr_mult_dev,
+                    wd_mult_dev=wd_mult_dev,
+                    lr_mult_ring=lr_mult_ring,
+                    wd_mult_ring=wd_mult_ring,
                 )
             )
 
         is_single_cuda = len(devices_seen) == 1 and next(iter(devices_seen)).type == "cuda"
-        cg_scalars_dev = cg_scalars_cpu = None
+        cg_scalars_dev = None
+        cg_scalar_ring = None
         if is_single_cuda:
             dev0 = next(iter(devices_seen))
             cg_scalars_dev = torch.zeros((3,), device=dev0, dtype=torch.float32)
-            try:
-                cg_scalars_cpu = torch.zeros((64, 3), dtype=torch.float32, pin_memory=True)
-            except RuntimeError:
-                cg_scalars_cpu = torch.zeros((64, 3), dtype=torch.float32)
+            cg_scalar_ring = _EventGuardedPinnedRing(3, torch.float32, dev0)
 
         plan = _GroupPlan(
             param_keys=param_keys,
@@ -1446,10 +1836,55 @@ class MuonOptimizer(torch.optim.Optimizer):
             all_params=[p for sb in super_buckets for p in sb.params],
             is_single_cuda_device=is_single_cuda,
             cg_scalars_dev=cg_scalars_dev,
-            cg_scalars_cpu=cg_scalars_cpu,
+            cg_scalar_ring=cg_scalar_ring,
+            is_unified_multigroup=is_unified_multigroup,
         )
-        self._group_plans[group_idx] = plan
+        self._group_plans[plan_key] = plan
         return plan
+
+    def _can_unify_superbucket_groups(self) -> tuple[bool, list[int]]:
+        """Return `(can_unify, non_empty_group_indices)` when multiple super-bucket groups can merge."""
+        non_empty = [idx for idx, g in enumerate(self.param_groups) if g["params"]]
+        if self.max_padded_buckets <= 0 or len(non_empty) <= 1:
+            return False, non_empty
+        g0 = self.param_groups[non_empty[0]]
+        ref = (
+            float(g0["momentum"]),
+            bool(g0["nesterov"]),
+            float(g0.get("nesterov_alpha", self.nesterov_alpha)),
+        )
+        for idx in non_empty[1:]:
+            gi = self.param_groups[idx]
+            cur = (
+                float(gi["momentum"]),
+                bool(gi["nesterov"]),
+                float(gi.get("nesterov_alpha", self.nesterov_alpha)),
+            )
+            if cur != ref:
+                return False, non_empty
+        return True, non_empty
+
+    def _get_or_build_unified_superbucket_plan(self, group_indices: list[int]) -> _GroupPlan:
+        all_params: list[torch.nn.Parameter] = []
+        param_to_g: dict[int, int] = {}
+        for g_idx in group_indices:
+            for p in self.param_groups[g_idx]["params"]:
+                all_params.append(p)
+                param_to_g[id(p)] = g_idx
+        param_keys = tuple(
+            (id(p), p.device, matrix_shape_2d(p, allow_conv2d=True, allow_conv3d=True))
+            for p in all_params
+        )
+        cached = self._group_plans.get(-1)
+        if cached is not None and cached.param_keys == param_keys:
+            return cached
+        return self._build_padded_superbucket_plan(
+            -1,
+            all_params,
+            param_keys,
+            param_to_group_idx=param_to_g,
+            is_unified_multigroup=True,
+        )
 
     def _get_or_build_plan(self, group_idx: int, group: dict[str, Any]) -> _GroupPlan:
         params: list[torch.nn.Parameter] = list(group["params"])
@@ -1547,17 +1982,20 @@ class MuonOptimizer(torch.optim.Optimizer):
                 g_ptrs_dev: torch.Tensor | None = None
                 p_ptrs_cpu: torch.Tensor | None = None
                 g_ptrs_cpu: torch.Tensor | None = None
+                p_ptr_ring: _EventGuardedPinnedRing | None = None
+                g_ptr_ring: _EventGuardedPinnedRing | None = None
+                norms_buf: torch.Tensor | None = None
+                v_mean_buf: torch.Tensor | None = None
                 cached_p_ptrs: tuple[int, ...] = ()
                 if device.type == "cuda":
                     cached_p_ptrs = tuple(p.data_ptr() for p in plist)
                     p_ptrs_dev = torch.tensor(cached_p_ptrs, device=device, dtype=torch.int64)
                     g_ptrs_dev = torch.empty(k_sub, device=device, dtype=torch.int64)
-                    try:
-                        p_ptrs_cpu = torch.empty(k_sub, dtype=torch.int64, pin_memory=True)
-                        g_ptrs_cpu = torch.empty(k_sub, dtype=torch.int64, pin_memory=True)
-                    except RuntimeError:
-                        p_ptrs_cpu = torch.empty(k_sub, dtype=torch.int64)
-                        g_ptrs_cpu = torch.empty(k_sub, dtype=torch.int64)
+                    p_ptr_ring = _EventGuardedPinnedRing(k_sub, torch.int64, device)
+                    g_ptr_ring = _EventGuardedPinnedRing(k_sub, torch.int64, device)
+                    norms_buf = torch.empty((k_sub,), device=device, dtype=torch.float32)
+                    if self.normuon:
+                        v_mean_buf = torch.empty((k_sub, v_len), device=device, dtype=torch.float32)
 
                 slices.append(
                     _OrientationSlice(
@@ -1587,6 +2025,10 @@ class MuonOptimizer(torch.optim.Optimizer):
                         g_ptrs_cpu=g_ptrs_cpu,
                         cached_p_ptrs=cached_p_ptrs,
                         cached_g_ptrs=(),
+                        p_ptr_ring=p_ptr_ring,
+                        g_ptr_ring=g_ptr_ring,
+                        norms_buf=norms_buf,
+                        v_mean_buf=v_mean_buf,
                     )
                 )
                 offset += k_sub
@@ -1607,7 +2049,23 @@ class MuonOptimizer(torch.optim.Optimizer):
                 )
             )
 
-        plan = _GroupPlan(param_keys=param_keys, canonical_buckets=canonical_buckets)
+        devices_seen = {b.device for b in canonical_buckets}
+        is_single_cuda = len(devices_seen) == 1 and next(iter(devices_seen)).type == "cuda"
+        cg_scalars_dev = None
+        cg_scalar_ring = None
+        if is_single_cuda:
+            dev0 = next(iter(devices_seen))
+            cg_scalars_dev = torch.zeros((3,), device=dev0, dtype=torch.float32)
+            cg_scalar_ring = _EventGuardedPinnedRing(3, torch.float32, dev0)
+
+        plan = _GroupPlan(
+            param_keys=param_keys,
+            canonical_buckets=canonical_buckets,
+            all_params=[p for b in canonical_buckets for sub in b.slices for p in sub.params],
+            is_single_cuda_device=is_single_cuda,
+            cg_scalars_dev=cg_scalars_dev,
+            cg_scalar_ring=cg_scalar_ring,
+        )
         self._group_plans[group_idx] = plan
         return plan
 
@@ -1676,28 +2134,42 @@ class MuonOptimizer(torch.optim.Optimizer):
                 if g.is_sparse:
                     raise RuntimeError("MuonOptimizer does not support sparse gradients")
 
-            if self._can_use_triton_stats(sub, grads):
+            cs = self._fused_clip_scale
+            use_cs_triton = cs is not None and cs.device == sub.device
+            if self._can_use_triton_stats(sub, grads) and (cs is None or use_cs_triton):
                 assert sub.g_ptrs_dev is not None
                 cur_g_ptrs = tuple(g.data_ptr() for g in grads)
-                sub.cached_g_ptrs = self._refresh_ptr_table(
-                    cur_g_ptrs, sub.cached_g_ptrs, sub.g_ptrs_dev, sub.g_ptrs_cpu
-                )
+                if cur_g_ptrs != sub.cached_g_ptrs:
+                    if sub.g_ptr_ring is not None:
+                        sub.g_ptr_ring.copy_to_device(cur_g_ptrs, sub.g_ptrs_dev)
+                        sub.cached_g_ptrs = cur_g_ptrs
+                    else:
+                        sub.cached_g_ptrs = self._refresh_ptr_table(
+                            cur_g_ptrs, sub.cached_g_ptrs, sub.g_ptrs_dev, sub.g_ptrs_cpu
+                        )
                 k_sub = len(grads)
                 mn = sub.m * sub.n
                 block = 1024
+                cs_arg = cs if (use_cs_triton and cs is not None) else sub.M_buf
                 _muon_stats_pass1_kernel[(triton.cdiv(mn, block), k_sub)](
                     sub.M_buf,
                     sub.g_ptrs_dev,
                     sub.U_buf,
+                    cs_arg,
                     mn,
                     momentum,
                     nesterov_alpha,
                     NESTEROV=nesterov,
+                    HAS_CLIP_SCALE=use_cs_triton,
                     BLOCK=block,
                     num_warps=8,
                 )
                 u_src = sub.U_buf if nesterov else sub.M_buf
-                norms = torch.linalg.vector_norm(u_src, dim=(1, 2))
+                if sub.norms_buf is not None:
+                    torch.linalg.vector_norm(u_src, dim=(1, 2), out=sub.norms_buf)
+                    norms = sub.norms_buf
+                else:
+                    norms = torch.linalg.vector_norm(u_src, dim=(1, 2))
                 out_bf16 = bucket.ns_dtype == torch.bfloat16
                 if sub.transposed:
                     _muon_norm_pack_trans_kernel[
@@ -1742,6 +2214,8 @@ class MuonOptimizer(torch.optim.Optimizer):
             else:
                 for idx_g, g in enumerate(g_2d_list):
                     sub.U_buf[idx_g].copy_(g)
+            if cs is not None:
+                sub.U_buf.copy_(_safe_scale_tensor(sub.U_buf, cs))
 
             sub.M_buf.mul_(momentum).add_(sub.U_buf)
             if nesterov:
@@ -1760,6 +2234,7 @@ class MuonOptimizer(torch.optim.Optimizer):
             return True, None
 
         # Partial grad=None path: leave inactive momentum buffers untouched & zero their NS slot
+        cs = self._fused_clip_scale
         active_mask: list[bool] = []
         for idx_p, (p, g) in enumerate(zip(sub.params, raw_grads)):
             if g is None:
@@ -1769,6 +2244,8 @@ class MuonOptimizer(torch.optim.Optimizer):
             if g.is_sparse:
                 raise RuntimeError("MuonOptimizer does not support sparse gradients")
             g_f = param_as_2d(g.detach(), allow_conv2d=True, allow_conv3d=True, ref=p).to(torch.float32)
+            if cs is not None:
+                g_f = _safe_scale_tensor(g_f, cs)
             m_i = sub.M_buf[idx_p]
             m_i.mul_(momentum).add_(g_f)
             if nesterov:
@@ -1792,6 +2269,58 @@ class MuonOptimizer(torch.optim.Optimizer):
         A = bucket.A_buf
         B = bucket.B_buf
         precond = self.ns_precond
+
+        if (
+            self.fast_ns
+            and self.use_triton
+            and _HAS_TRITON
+            and bucket.ns_dtype == torch.bfloat16
+            and bucket.device.type == "cuda"
+        ):
+            K, R, C = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
+            sf = float(self.safety_factor)
+            eps = float(self.eps)
+            d_buf = bucket._aol_d_buf
+            if precond == "aol" and (
+                d_buf is None or d_buf.shape != (K, R) or d_buf.device != x.device
+            ):
+                d_buf = torch.empty((K, R), device=x.device, dtype=torch.bfloat16)
+                bucket._aol_d_buf = d_buf
+
+            blk_l1 = 512 if R >= 512 else (256 if R >= 256 else 128)
+            grid_x = (triton.cdiv(R * C, 2048), K)
+            grid_a = (triton.cdiv(R * R, 2048), K)
+            use_fast_bmm = R >= 128
+            grid_diag = (triton.cdiv(R, 256), K)
+
+            for step_idx, (a, b, c) in enumerate(self.step_coeffs):
+                torch.bmm(x, x.mT, out=A)
+                if step_idx == 0 and precond != "none":
+                    if precond == "aol":
+                        assert d_buf is not None
+                        _aol_row_l1_kernel[(R, K)](
+                            A, d_buf, R, 1.0 / sf, eps, BLOCK_C=blk_l1, num_warps=4
+                        )
+                        _aol_scale_x_flat_kernel[grid_x](
+                            x, d_buf, R, C, BLOCK=2048, num_warps=8
+                        )
+                        _aol_scale_a_flat_kernel[grid_a](
+                            A, d_buf, R, BLOCK=2048, num_warps=8
+                        )
+                    else:
+                        _apply_step0_ns_precond_(
+                            x, A, ns_precond=precond, safety_factor=sf, eps=eps
+                        )
+                torch.baddbmm(A, A, A, beta=b, alpha=c, out=B)
+                if use_fast_bmm:
+                    _add_diag_bf16_kernel[grid_diag](B, R, float(a), BLOCK=256, num_warps=4)
+                    torch.bmm(B, x, out=x_next)
+                else:
+                    torch.baddbmm(x, B, x, beta=a, alpha=1.0, out=x_next)
+                x, x_next = x_next, x
+
+            bucket.out_buf = x
+            return
 
         ctx = (
             no_tf32()
@@ -1827,7 +2356,28 @@ class MuonOptimizer(torch.optim.Optimizer):
         #       norm_row_wise=True  -> reduce dim=2 (n) -> (K, m)
         #       norm_row_wise=False -> reduce dim=1 (m) -> (K, n)
         red_dim = 1 if (sub.transposed or not sub.norm_row_wise) else 2
-        v_mean = u_canon.to(torch.float32).square().mean(dim=red_dim)  # (K, v_len)
+        if (
+            self.use_triton
+            and _HAS_TRITON
+            and u_canon.is_cuda
+            and u_canon.is_contiguous()
+            and sub.v_mean_buf is not None
+        ):
+            k_sub, r_u, c_u = (int(u_canon.shape[0]), int(u_canon.shape[1]), int(u_canon.shape[2]))
+            v_len = int(sub.v_mean_buf.shape[1])
+            _canon_normuon_vmean_kernel[(triton.cdiv(v_len, 64), k_sub)](
+                u_canon,
+                sub.v_mean_buf,
+                r_u,
+                c_u,
+                REDUCE_DIM1=(red_dim == 1),
+                BLOCK_V=64,
+                BLOCK_J=64,
+                num_warps=4,
+            )
+            v_mean = sub.v_mean_buf
+        else:
+            v_mean = u_canon.to(torch.float32).square().mean(dim=red_dim)  # (K, v_len)
 
         if active_mask is None:
             for idx_p, p in enumerate(sub.params):
@@ -1905,6 +2455,19 @@ class MuonOptimizer(torch.optim.Optimizer):
             sub.scale_vec_buf[idx_p].copy_(inv_rms_i * ratio)
         return sub.scale_vec_buf
 
+    def _resolve_sendbuf_entry(self, sub: _OrientationSlice) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
+        if self._sendbuf_sharding is None:
+            return None
+        p_ids = tuple(id(p) for p in sub.params)
+        cached = self._sendbuf_cache.get(id(sub))
+        if cached is not None and cached[0] == p_ids:
+            return cached[1]
+        entry = self._sendbuf_sharding.get_send_buf_and_offsets(
+            self._sendbuf_phase, sub.params, comm_dtype=torch.bfloat16
+        )
+        self._sendbuf_cache[id(sub)] = (p_ids, entry)
+        return entry
+
     def _run_apply_slice(
         self,
         bucket: _CanonicalBucket,
@@ -1912,8 +2475,11 @@ class MuonOptimizer(torch.optim.Optimizer):
         lr: float,
         wd_factor: float,
         active_mask: list[bool] | None,
-    ) -> None:
-        """Apply optional NorMuon scaling, optional cautious masking/CWD, decoupled WD, and step."""
+    ) -> bool:
+        """Apply optional NorMuon scaling, optional cautious masking/CWD, decoupled WD, and step.
+
+        Returns True iff every parameter in `sub` was written directly into BF16 `send_buf`.
+        """
         eff_lr = lr * sub.scale_factor
         u_canon = bucket.out_buf[sub.bucket_slice]
 
@@ -1935,21 +2501,36 @@ class MuonOptimizer(torch.optim.Optimizer):
                 can_triton = False
             else:
                 cur_g_ptrs = tuple(g.data_ptr() for g in grads_opt if g is not None)
-                sub.cached_g_ptrs = self._refresh_ptr_table(
-                    cur_g_ptrs, sub.cached_g_ptrs, sub.g_ptrs_dev, sub.g_ptrs_cpu
-                )
+                if cur_g_ptrs != sub.cached_g_ptrs:
+                    if sub.g_ptr_ring is not None:
+                        sub.g_ptr_ring.copy_to_device(cur_g_ptrs, sub.g_ptrs_dev)
+                        sub.cached_g_ptrs = cur_g_ptrs
+                    else:
+                        sub.cached_g_ptrs = self._refresh_ptr_table(
+                            cur_g_ptrs, sub.cached_g_ptrs, sub.g_ptrs_dev, sub.g_ptrs_cpu
+                        )
 
         if can_triton:
             assert sub.p_ptrs_dev is not None
             cur_p_ptrs = tuple(p.data_ptr() for p in sub.params)
-            sub.cached_p_ptrs = self._refresh_ptr_table(
-                cur_p_ptrs, sub.cached_p_ptrs, sub.p_ptrs_dev, sub.p_ptrs_cpu
-            )
+            if cur_p_ptrs != sub.cached_p_ptrs:
+                if sub.p_ptr_ring is not None:
+                    sub.p_ptr_ring.copy_to_device(cur_p_ptrs, sub.p_ptrs_dev)
+                    sub.cached_p_ptrs = cur_p_ptrs
+                else:
+                    sub.cached_p_ptrs = self._refresh_ptr_table(
+                        cur_p_ptrs, sub.cached_p_ptrs, sub.p_ptrs_dev, sub.p_ptrs_cpu
+                    )
             k_sub = len(sub.params)
             mn = sub.m * sub.n
             g_ptrs_arg = sub.g_ptrs_dev if (self.cautious and sub.g_ptrs_dev is not None) else sub.p_ptrs_dev
             scale_arg = scale_vec if scale_vec is not None else sub.M_buf
             caut_arg = sub.cautious_buf if (self.cautious and sub.cautious_buf is not None) else sub.M_buf
+
+            sb_entry = self._resolve_sendbuf_entry(sub)
+            write_sb = bool(sb_entry is not None and sb_entry[2])
+            sb_buf_arg = sb_entry[0] if (write_sb and sb_entry is not None) else sub.M_buf
+            sb_offs_arg = sb_entry[1] if (write_sb and sb_entry is not None) else sub.p_ptrs_dev
 
             if self.cautious:
                 assert sub.cautious_buf is not None and sub.g_ptrs_dev is not None
@@ -1988,6 +2569,8 @@ class MuonOptimizer(torch.optim.Optimizer):
                     u_canon,
                     scale_arg,
                     caut_arg,
+                    sb_buf_arg,
+                    sb_offs_arg,
                     sub.m,
                     sub.n,
                     mn,
@@ -1996,6 +2579,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                     HAS_NORMUON=self.normuon,
                     CAUTIOUS=self.cautious,
                     CAUTIOUS_WD=self.cautious_wd,
+                    WRITE_SENDBUF=write_sb,
                     BLOCK_M=64,
                     BLOCK_N=64,
                     num_warps=8,
@@ -2008,6 +2592,8 @@ class MuonOptimizer(torch.optim.Optimizer):
                     u_canon,
                     scale_arg,
                     caut_arg,
+                    sb_buf_arg,
+                    sb_offs_arg,
                     sub.m,
                     sub.n,
                     mn,
@@ -2017,10 +2603,11 @@ class MuonOptimizer(torch.optim.Optimizer):
                     NORM_ROW=sub.norm_row_wise,
                     CAUTIOUS=self.cautious,
                     CAUTIOUS_WD=self.cautious_wd,
+                    WRITE_SENDBUF=write_sb,
                     BLOCK=block,
                     num_warps=8,
                 )
-            return
+            return write_sb
 
         u_orient = (u_canon.mT if sub.transposed else u_canon).to(torch.float32)
         if scale_vec is not None:
@@ -2055,7 +2642,7 @@ class MuonOptimizer(torch.optim.Optimizer):
             else:
                 sub.U_buf.copy_(u_orient)
                 torch._foreach_add_(sub.params, list(sub.U_buf.unbind(0)), alpha=-eff_lr)
-            return
+            return False
 
         for idx_p, p in enumerate(sub.params):
             if active_mask is not None and not active_mask[idx_p]:
@@ -2083,6 +2670,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                     p_2d.copy_(p_f)
                 else:
                     p.data.copy_(p_f.view_as(p.data))
+        return False
 
     def _launch_sb_stats(
         self,
@@ -2091,10 +2679,11 @@ class MuonOptimizer(torch.optim.Optimizer):
         nesterov: bool,
         nesterov_alpha: float = 1.0,
     ) -> None:
-        """Launch fused Triton super-bucket Pass 1 (mom+normsq) & Pass 2 (norm+pack+zero-pad)."""
+        """Launch fused Triton super-bucket Pass 1 (mom+normsq+clip_scale) & Pass 2 (norm+pack+pad)."""
         sf = self._pack_safety_factor
         eps = self.eps
         block = 1024
+        cs = self._fused_clip_scale
         for sb in plan.super_buckets:
             assert (
                 sb.g_ptrs_dev is not None
@@ -2104,6 +2693,8 @@ class MuonOptimizer(torch.optim.Optimizer):
                 and sb.orig_n_dev is not None
                 and sb.trans_dev is not None
             )
+            use_cs = cs is not None and cs.device == sb.device
+            cs_arg = cs if (use_cs and cs is not None) else sb.NormSq_buf
             sb.NormSq_buf.zero_()
             _sb_mom_normsq_kernel[(triton.cdiv(sb.max_mn, block), sb.count)](
                 sb.g_ptrs_dev,
@@ -2112,9 +2703,11 @@ class MuonOptimizer(torch.optim.Optimizer):
                 sb.m_offs_dev,
                 sb.mn_dev,
                 sb.NormSq_buf,
+                cs_arg,
                 momentum,
                 nesterov_alpha,
                 NESTEROV=nesterov,
+                HAS_CLIP_SCALE=use_cs,
                 BLOCK=block,
                 num_warps=8,
             )
@@ -2144,8 +2737,9 @@ class MuonOptimizer(torch.optim.Optimizer):
             self._run_ns_bucket(sb)  # type: ignore[arg-type]
 
     def _launch_sb_apply(self, plan: _GroupPlan) -> None:
-        """Launch fused Triton NorMuon V-EMA scale + unpack + CWD + parameter update."""
+        """Launch fused Triton NorMuon V-EMA scale + unpack + per-matrix LR/WD + CWD + update."""
         assert plan.cg_scalars_dev is not None
+        has_mult = bool(plan.is_unified_multigroup)
         for sb in plan.super_buckets:
             assert (
                 sb.p_ptrs_dev is not None
@@ -2188,6 +2782,8 @@ class MuonOptimizer(torch.optim.Optimizer):
                     num_warps=4,
                 )
 
+            lr_m_arg = sb.lr_mult_dev if (has_mult and sb.lr_mult_dev is not None) else sb.scale_fac_dev
+            wd_m_arg = sb.wd_mult_dev if (has_mult and sb.wd_mult_dev is not None) else sb.scale_fac_dev
             _sb_unpack_apply_kernel[(triton.cdiv(sb.R, 64), triton.cdiv(sb.C, 64), sb.count)](
                 sb.p_ptrs_dev,
                 sb.out_buf,
@@ -2198,11 +2794,14 @@ class MuonOptimizer(torch.optim.Optimizer):
                 sb.trans_dev,
                 sb.norm_row_dev,
                 sb.scale_fac_dev,
+                lr_m_arg,
+                wd_m_arg,
                 plan.cg_scalars_dev,
                 sb.R,
                 sb.C,
                 HAS_NORMUON=self.normuon,
                 CAUTIOUS_WD=self.cautious_wd,
+                HAS_MULT=has_mult,
                 BLOCK=64,
                 num_warps=8,
             )
@@ -2216,12 +2815,14 @@ class MuonOptimizer(torch.optim.Optimizer):
         nesterov: bool,
         recorder: StepTimingRecorder,
         nesterov_alpha: float = 1.0,
+        group_lr_wd: dict[int, tuple[float, float]] | None = None,
     ) -> None:
         """Exact PyTorch fallback for super-buckets (CPU / BF16 params / partial grad=None / cautious)."""
         sf = self._pack_safety_factor
         eps = self.eps
         beta2 = self.beta2
         eps_v = self.normuon_eps
+        cs = self._fused_clip_scale
 
         sb_active: list[list[bool]] = []
         with recorder.record("stats_ms"):
@@ -2239,6 +2840,8 @@ class MuonOptimizer(torch.optim.Optimizer):
                     m_i, n_i = sb.orig_m[idx_p], sb.orig_n[idx_p]
                     off_m, mn_i = sb.m_offs[idx_p], sb.mn_list[idx_p]
                     g_f = param_as_2d(g.detach(), allow_conv2d=True, allow_conv3d=True, ref=p).to(torch.float32)
+                    if cs is not None:
+                        g_f = _safe_scale_tensor(g_f, cs)
                     m_view = sb.M_flat[off_m : off_m + mn_i].view(m_i, n_i)
                     m_view.mul_(momentum).add_(g_f)
                     if nesterov:
@@ -2302,27 +2905,33 @@ class MuonOptimizer(torch.optim.Optimizer):
                     if self.cautious:
                         assert p.grad is not None
                         g_2d = param_as_2d(p.grad.detach(), allow_conv2d=True, allow_conv3d=True, ref=p).to(torch.float32)
+                        if cs is not None:
+                            g_2d = _safe_scale_tensor(g_2d, cs)
                         m_mask = (u_orig * g_2d) > 0.0
                         c_sc = 1.0 / max(float(m_mask.to(torch.float32).mean().item()), 1e-3)
                         u_orig = torch.where(m_mask, u_orig * c_sc, torch.zeros_like(u_orig))
 
-                    eff_lr = lr * sb.scale_factors[idx_p]
+                    if group_lr_wd is not None and sb.param_group_indices:
+                        p_lr, p_wd_factor = group_lr_wd[sb.param_group_indices[idx_p]]
+                    else:
+                        p_lr, p_wd_factor = lr, wd_factor
+                    eff_lr = p_lr * sb.scale_factors[idx_p]
                     p_2d = param_as_2d(p.data, allow_conv2d=True, allow_conv3d=True)
                     is_view = p_2d.data_ptr() == p.data.data_ptr()
                     if p.dtype == torch.float32 and is_view:
-                        if wd_factor != 1.0:
+                        if p_wd_factor != 1.0:
                             if self.cautious_wd:
-                                p_2d.mul_(torch.where((u_orig * p_2d) > 0.0, wd_factor, 1.0))
+                                p_2d.mul_(torch.where((u_orig * p_2d) > 0.0, p_wd_factor, 1.0))
                             else:
-                                p_2d.mul_(wd_factor)
+                                p_2d.mul_(p_wd_factor)
                         p_2d.add_(u_orig, alpha=-eff_lr)
                     else:
                         p_f = p_2d.to(torch.float32)
-                        if wd_factor != 1.0:
+                        if p_wd_factor != 1.0:
                             if self.cautious_wd:
-                                p_f.mul_(torch.where((u_orig * p_f) > 0.0, wd_factor, 1.0))
+                                p_f.mul_(torch.where((u_orig * p_f) > 0.0, p_wd_factor, 1.0))
                             else:
-                                p_f.mul_(wd_factor)
+                                p_f.mul_(p_wd_factor)
                         p_f.add_(u_orig, alpha=-eff_lr)
                         if is_view:
                             p_2d.copy_(p_f)
@@ -2338,13 +2947,18 @@ class MuonOptimizer(torch.optim.Optimizer):
         nesterov: bool,
         recorder: StepTimingRecorder,
         nesterov_alpha: float = 1.0,
+        group_lr_wd_eff: dict[int, tuple[float, float]] | None = None,
     ) -> None:
-        """Execute one zero-padded super-bucket step with optional static-buffer CUDAGraph replay."""
+        """Execute one zero-padded super-bucket step with pointer-ring CUDAGraph replay."""
         all_grads = [p.grad for p in plan.all_params]
         if all(g is None for g in all_grads):
             return
         all_present = all(g is not None for g in all_grads)
 
+        cs = self._fused_clip_scale
+        cs_ok = (cs is None) or (
+            plan.cg_scalars_dev is not None and cs.device == plan.cg_scalars_dev.device
+        )
         can_triton = (
             all_present
             and self.use_triton
@@ -2352,7 +2966,8 @@ class MuonOptimizer(torch.optim.Optimizer):
             and plan.is_single_cuda_device
             and not self.cautious
             and plan.cg_scalars_dev is not None
-            and plan.cg_scalars_cpu is not None
+            and plan.cg_scalar_ring is not None
+            and cs_ok
             and all(
                 p.dtype == torch.float32
                 and g is not None
@@ -2363,23 +2978,45 @@ class MuonOptimizer(torch.optim.Optimizer):
             )
         )
         if not can_triton:
+            grp_lr_wdf = (
+                {g_idx: (glr, 1.0 - gwde) for g_idx, (glr, gwde) in group_lr_wd_eff.items()}
+                if group_lr_wd_eff is not None
+                else None
+            )
             self._step_superbucket_fallback(
-                plan, lr, wd_factor, momentum, nesterov, recorder, nesterov_alpha=nesterov_alpha
+                plan,
+                lr,
+                wd_factor,
+                momentum,
+                nesterov,
+                recorder,
+                nesterov_alpha=nesterov_alpha,
+                group_lr_wd=grp_lr_wdf,
             )
             return
 
-        # Check uniform NorMuon step count across all params in this group (True on all normal runs)
         s0 = plan.super_buckets[0].step_counts[0]
         uniform_step = (not self.normuon) or all(
             s == s0 for sb in plan.super_buckets for s in sb.step_counts
         )
         if not uniform_step:
+            grp_lr_wdf = (
+                {g_idx: (glr, 1.0 - gwde) for g_idx, (glr, gwde) in group_lr_wd_eff.items()}
+                if group_lr_wd_eff is not None
+                else None
+            )
             self._step_superbucket_fallback(
-                plan, lr, wd_factor, momentum, nesterov, recorder, nesterov_alpha=nesterov_alpha
+                plan,
+                lr,
+                wd_factor,
+                momentum,
+                nesterov,
+                recorder,
+                nesterov_alpha=nesterov_alpha,
+                group_lr_wd=grp_lr_wdf,
             )
             return
 
-        # Advance step counts & push dynamic scalars [lr, wd_factor, inv_bc2] via 64-slot pinned ring
         next_step = s0 + 1
         if self.normuon:
             for sb in plan.super_buckets:
@@ -2390,34 +3027,67 @@ class MuonOptimizer(torch.optim.Optimizer):
         else:
             inv_bc2 = 1.0
 
-        assert plan.cg_scalars_dev is not None and plan.cg_scalars_cpu is not None
-        r_idx = plan.cg_ring_slot & 63
-        plan.cg_ring_slot += 1
-        slot = plan.cg_scalars_cpu[r_idx]
-        slot[0] = float(lr)
-        slot[1] = float(wd_factor)
-        slot[2] = float(inv_bc2)
-        plan.cg_scalars_dev.copy_(slot, non_blocking=plan.cg_scalars_cpu.is_pinned())
+        assert plan.cg_scalars_dev is not None and plan.cg_scalar_ring is not None
+        if plan.is_unified_multigroup and group_lr_wd_eff is not None:
+            ref_lr = max((glr for glr, _ in group_lr_wd_eff.values()), default=0.0)
+            ref_wd_eff = max((gwde for _, gwde in group_lr_wd_eff.values()), default=0.0)
+            plan.cg_scalar_ring.copy_to_device(
+                (float(ref_lr), float(ref_wd_eff), float(inv_bc2)), plan.cg_scalars_dev
+            )
+            for sb in plan.super_buckets:
+                assert (
+                    sb.lr_mult_dev is not None
+                    and sb.wd_mult_dev is not None
+                    and sb.lr_mult_ring is not None
+                    and sb.wd_mult_ring is not None
+                )
+                cur_lm = tuple(
+                    (group_lr_wd_eff[gi][0] / ref_lr) if ref_lr > 0.0 else 0.0
+                    for gi in sb.param_group_indices
+                )
+                cur_wm = tuple(
+                    (group_lr_wd_eff[gi][1] / ref_wd_eff) if ref_wd_eff > 0.0 else 0.0
+                    for gi in sb.param_group_indices
+                )
+                if cur_lm != sb.cached_lr_mult:
+                    sb.lr_mult_ring.copy_to_device(cur_lm, sb.lr_mult_dev)
+                    sb.cached_lr_mult = cur_lm
+                if cur_wm != sb.cached_wd_mult:
+                    sb.wd_mult_ring.copy_to_device(cur_wm, sb.wd_mult_dev)
+                    sb.cached_wd_mult = cur_wm
+        else:
+            plan.cg_scalar_ring.copy_to_device(
+                (float(lr), float(wd_factor), float(inv_bc2)), plan.cg_scalars_dev
+            )
 
-        # Refresh cached device pointer tables (zero-copy when pointers are static!)
-        all_p_ptrs: list[int] = []
-        all_g_ptrs: list[int] = []
+        # Refresh static device pointer tables via event-guarded 64-slot pinned rings!
+        # Because kernels dereference p_ptrs_dev / g_ptrs_dev indirectly, changing grad
+        # pointers NEVER invalidate the captured CUDAGraph (works on both DDP and solo-GPU!).
         for sb in plan.super_buckets:
-            assert sb.p_ptrs_dev is not None and sb.g_ptrs_dev is not None
+            assert (
+                sb.p_ptrs_dev is not None
+                and sb.g_ptrs_dev is not None
+                and sb.p_ptr_ring is not None
+                and sb.g_ptr_ring is not None
+            )
             cur_p = tuple(p.data_ptr() for p in sb.params)
             cur_g = tuple(p.grad.data_ptr() for p in sb.params if p.grad is not None)
-            sb.cached_p_ptrs = self._refresh_ptr_table(
-                cur_p, sb.cached_p_ptrs, sb.p_ptrs_dev, sb.p_ptrs_cpu
-            )
-            sb.cached_g_ptrs = self._refresh_ptr_table(
-                cur_g, sb.cached_g_ptrs, sb.g_ptrs_dev, sb.g_ptrs_cpu
-            )
-            all_p_ptrs.extend(cur_p)
-            all_g_ptrs.extend(cur_g)
+            if cur_p != sb.cached_p_ptrs:
+                sb.p_ptr_ring.copy_to_device(cur_p, sb.p_ptrs_dev)
+                sb.cached_p_ptrs = cur_p
+            if cur_g != sb.cached_g_ptrs:
+                sb.g_ptr_ring.copy_to_device(cur_g, sb.g_ptrs_dev)
+                sb.cached_g_ptrs = cur_g
 
+        dev = plan.cg_scalars_dev.device
+        cur_stream = torch.cuda.current_stream(device=dev)
+        cur_stream_id = int(cur_stream.cuda_stream)
+        cap_stream = None if cur_stream == torch.cuda.default_stream(device=dev) else cur_stream
+        cs_ptr = int(cs.data_ptr()) if cs is not None else 0
         cur_key: tuple[Any, ...] = (
-            tuple(all_p_ptrs),
-            tuple(all_g_ptrs),
+            cs_ptr,
+            cur_stream_id,
+            plan.is_unified_multigroup,
             momentum,
             nesterov,
             nesterov_alpha,
@@ -2425,18 +3095,18 @@ class MuonOptimizer(torch.optim.Optimizer):
             self.ns_precond,
             self.cautious_wd,
             self.profile_timings,
+            self.fast_ns,
             bool(torch.backends.cuda.matmul.allow_tf32),
         )
 
-        # Static-buffer CUDAGraph fast path (captures once after 2 consecutive identical pointer keys)
-        if self.use_cudagraph and plan.cg_warmup_done:
+        if self.use_cudagraph and plan.cg_warmup_done and cur_stream_id in plan.cg_warmed_streams:
             if not self.profile_timings:
                 if plan.cg_graph is not None and plan.cg_key == cur_key:
                     plan.cg_graph.replay()
                     return
                 if plan.cg_last_key == cur_key and plan.cg_capture_count < 4:
                     g_all = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g_all):
+                    with torch.cuda.graph(g_all, stream=cap_stream):
                         self._launch_sb_stats(plan, momentum, nesterov, nesterov_alpha)
                         self._launch_sb_decomp(plan)
                         self._launch_sb_apply(plan)
@@ -2460,11 +3130,11 @@ class MuonOptimizer(torch.optim.Optimizer):
                     g_st = torch.cuda.CUDAGraph()
                     g_dc = torch.cuda.CUDAGraph()
                     g_ap = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g_st):
+                    with torch.cuda.graph(g_st, stream=cap_stream):
                         self._launch_sb_stats(plan, momentum, nesterov, nesterov_alpha)
-                    with torch.cuda.graph(g_dc):
+                    with torch.cuda.graph(g_dc, stream=cap_stream):
                         self._launch_sb_decomp(plan)
-                    with torch.cuda.graph(g_ap):
+                    with torch.cuda.graph(g_ap, stream=cap_stream):
                         self._launch_sb_apply(plan)
                     plan.cg_graph = None
                     plan.cg_phase_graphs = (g_st, g_dc, g_ap)
@@ -2478,8 +3148,8 @@ class MuonOptimizer(torch.optim.Optimizer):
                         g_ap.replay()
                     return
 
-        # Eager super-bucket Triton + batched NS path (step 1 warmup or dynamic grad pointers)
         plan.cg_warmup_done = True
+        plan.cg_warmed_streams.add(cur_stream_id)
         plan.cg_last_key = cur_key
         with recorder.record("stats_ms"):
             self._launch_sb_stats(plan, momentum, nesterov, nesterov_alpha)
@@ -2488,6 +3158,331 @@ class MuonOptimizer(torch.optim.Optimizer):
         with recorder.record("apply_ms"):
             self._launch_sb_apply(plan)
 
+    def _launch_canon_stats(
+        self,
+        plan: _GroupPlan,
+        momentum: float,
+        nesterov: bool,
+        nesterov_alpha: float = 1.0,
+    ) -> None:
+        sf = self._pack_safety_factor
+        eps = self.eps
+        cs = self._fused_clip_scale
+        block = 1024
+        for bucket in plan.canonical_buckets:
+            out_bf16 = bucket.ns_dtype == torch.bfloat16
+            for sub in bucket.slices:
+                assert sub.g_ptrs_dev is not None and sub.norms_buf is not None
+                k_sub = len(sub.params)
+                mn = sub.m * sub.n
+                use_cs = cs is not None and cs.device == sub.device
+                cs_arg = cs if (use_cs and cs is not None) else sub.M_buf
+                _muon_stats_pass1_kernel[(triton.cdiv(mn, block), k_sub)](
+                    sub.M_buf,
+                    sub.g_ptrs_dev,
+                    sub.U_buf,
+                    cs_arg,
+                    mn,
+                    momentum,
+                    nesterov_alpha,
+                    NESTEROV=nesterov,
+                    HAS_CLIP_SCALE=use_cs,
+                    BLOCK=block,
+                    num_warps=8,
+                )
+                u_src = sub.U_buf if nesterov else sub.M_buf
+                torch.linalg.vector_norm(u_src, dim=(1, 2), out=sub.norms_buf)
+                dst = bucket.X0_buf[sub.bucket_slice]
+                if sub.transposed:
+                    _muon_norm_pack_trans_kernel[
+                        (triton.cdiv(sub.m, 64), triton.cdiv(sub.n, 64), k_sub)
+                    ](
+                        u_src,
+                        dst,
+                        sub.norms_buf,
+                        sub.m,
+                        sub.n,
+                        mn,
+                        sf,
+                        eps,
+                        OUT_BF16=out_bf16,
+                        BLOCK_M=64,
+                        BLOCK_N=64,
+                        num_warps=8,
+                    )
+                else:
+                    _muon_norm_pack_contig_kernel[(triton.cdiv(mn, block), k_sub)](
+                        u_src,
+                        dst,
+                        sub.norms_buf,
+                        mn,
+                        sf,
+                        eps,
+                        OUT_BF16=out_bf16,
+                        BLOCK=block,
+                        num_warps=8,
+                    )
+
+    def _launch_canon_decomp(self, plan: _GroupPlan) -> None:
+        for bucket in plan.canonical_buckets:
+            self._run_ns_bucket(bucket)
+
+    def _launch_canon_apply(self, plan: _GroupPlan) -> None:
+        assert plan.cg_scalars_dev is not None
+        all_sent = self._sendbuf_sharding is not None
+        for bucket in plan.canonical_buckets:
+            for sub in bucket.slices:
+                assert sub.p_ptrs_dev is not None
+                k_sub = len(sub.params)
+                mn = sub.m * sub.n
+                u_canon = bucket.out_buf[sub.bucket_slice]
+                scale_arg = sub.M_buf
+                if self.normuon:
+                    assert (
+                        sub.V_buf is not None
+                        and sub.scale_vec_buf is not None
+                        and sub.v_mean_buf is not None
+                    )
+                    red_dim = 1 if (sub.transposed or not sub.norm_row_wise) else 2
+                    r_u, c_u = int(u_canon.shape[1]), int(u_canon.shape[2])
+                    v_len = int(sub.V_buf.shape[1])
+                    _canon_normuon_vmean_kernel[(triton.cdiv(v_len, 64), k_sub)](
+                        u_canon,
+                        sub.v_mean_buf,
+                        r_u,
+                        c_u,
+                        REDUCE_DIM1=(red_dim == 1),
+                        BLOCK_V=64,
+                        BLOCK_J=64,
+                        num_warps=4,
+                    )
+                    _normuon_v_ema_scale_cg_kernel[(k_sub,)](
+                        sub.v_mean_buf,
+                        sub.V_buf,
+                        sub.scale_vec_buf,
+                        plan.cg_scalars_dev,
+                        v_len,
+                        self.beta2,
+                        self.normuon_eps,
+                        BLOCK_V=1024,
+                        num_warps=4,
+                    )
+                    scale_arg = sub.scale_vec_buf
+
+                sb_entry = self._resolve_sendbuf_entry(sub)
+                write_sb = bool(sb_entry is not None and sb_entry[2])
+                if not write_sb:
+                    all_sent = False
+                sb_buf_arg = sb_entry[0] if (write_sb and sb_entry is not None) else sub.M_buf
+                sb_offs_arg = sb_entry[1] if (write_sb and sb_entry is not None) else sub.p_ptrs_dev
+
+                if sub.transposed:
+                    _muon_apply_trans_cg_kernel[
+                        (triton.cdiv(sub.m, 64), triton.cdiv(sub.n, 64), k_sub)
+                    ](
+                        sub.p_ptrs_dev,
+                        u_canon,
+                        scale_arg,
+                        plan.cg_scalars_dev,
+                        sb_buf_arg,
+                        sb_offs_arg,
+                        sub.scale_factor,
+                        sub.m,
+                        sub.n,
+                        mn,
+                        HAS_NORMUON=self.normuon,
+                        CAUTIOUS_WD=self.cautious_wd,
+                        WRITE_SENDBUF=write_sb,
+                        BLOCK_M=64,
+                        BLOCK_N=64,
+                        num_warps=8,
+                    )
+                else:
+                    block = 1024
+                    _muon_apply_contig_cg_kernel[(triton.cdiv(mn, block), k_sub)](
+                        sub.p_ptrs_dev,
+                        u_canon,
+                        scale_arg,
+                        plan.cg_scalars_dev,
+                        sb_buf_arg,
+                        sb_offs_arg,
+                        sub.scale_factor,
+                        sub.m,
+                        sub.n,
+                        mn,
+                        HAS_NORMUON=self.normuon,
+                        NORM_ROW=sub.norm_row_wise,
+                        CAUTIOUS_WD=self.cautious_wd,
+                        WRITE_SENDBUF=write_sb,
+                        BLOCK=block,
+                        num_warps=8,
+                    )
+        plan.canon_cg_packed_sendbuf = bool(all_sent)
+
+    def _step_canonical_cg_group(
+        self,
+        plan: _GroupPlan,
+        lr: float,
+        wd_factor: float,
+        momentum: float,
+        nesterov: bool,
+        recorder: StepTimingRecorder,
+        nesterov_alpha: float = 1.0,
+    ) -> tuple[bool, bool]:
+        """Execute one canonical-bucket step via pointer-ring CUDAGraph.
+
+        Returns `(handled, packed_sendbuf)`.
+        """
+        if not (
+            self.use_cudagraph
+            and self.use_triton
+            and _HAS_TRITON
+            and not self.cautious
+            and plan.is_single_cuda_device
+            and plan.cg_scalars_dev is not None
+            and plan.cg_scalar_ring is not None
+            and bool(plan.canonical_buckets)
+        ):
+            return False, False
+
+        cs = self._fused_clip_scale
+        if cs is not None and cs.device != plan.cg_scalars_dev.device:
+            return False, False
+
+        all_grads = [p.grad for p in plan.all_params]
+        if all(g is None for g in all_grads):
+            return True, False
+        if not all(
+            p.dtype == torch.float32
+            and g is not None
+            and g.dtype == torch.float32
+            and not g.is_sparse
+            and is_flat_contiguous(p)
+            and same_flat_layout(p, g)
+            for p, g in zip(plan.all_params, all_grads)
+        ):
+            return False, False
+
+        s0 = plan.canonical_buckets[0].slices[0].step_counts[0]
+        if self.normuon and not all(
+            s == s0 for b in plan.canonical_buckets for sub in b.slices for s in sub.step_counts
+        ):
+            return False, False
+
+        next_step = s0 + 1
+        if self.normuon:
+            for b in plan.canonical_buckets:
+                for sub in b.slices:
+                    for idx_p, p in enumerate(sub.params):
+                        sub.step_counts[idx_p] = next_step
+                        self.state[p]["step"] = next_step
+            inv_bc2 = 1.0 / (1.0 - (self.beta2**next_step))
+        else:
+            inv_bc2 = 1.0
+
+        plan.cg_scalar_ring.copy_to_device(
+            (float(lr), float(wd_factor), float(inv_bc2)), plan.cg_scalars_dev
+        )
+
+        for b in plan.canonical_buckets:
+            for sub in b.slices:
+                assert (
+                    sub.p_ptrs_dev is not None
+                    and sub.g_ptrs_dev is not None
+                    and sub.p_ptr_ring is not None
+                    and sub.g_ptr_ring is not None
+                )
+                cur_p = tuple(p.data_ptr() for p in sub.params)
+                cur_g = tuple(p.grad.data_ptr() for p in sub.params if p.grad is not None)
+                if cur_p != sub.cached_p_ptrs:
+                    sub.p_ptr_ring.copy_to_device(cur_p, sub.p_ptrs_dev)
+                    sub.cached_p_ptrs = cur_p
+                if cur_g != sub.cached_g_ptrs:
+                    sub.g_ptr_ring.copy_to_device(cur_g, sub.g_ptrs_dev)
+                    sub.cached_g_ptrs = cur_g
+
+        dev = plan.cg_scalars_dev.device
+        cur_stream = torch.cuda.current_stream(device=dev)
+        cur_stream_id = int(cur_stream.cuda_stream)
+        cap_stream = None if cur_stream == torch.cuda.default_stream(device=dev) else cur_stream
+        cs_ptr = int(cs.data_ptr()) if cs is not None else 0
+        sb_id = id(self._sendbuf_sharding) if self._sendbuf_sharding is not None else 0
+        cur_key: tuple[Any, ...] = (
+            cs_ptr,
+            sb_id,
+            self._sendbuf_phase if self._sendbuf_sharding is not None else "",
+            cur_stream_id,
+            momentum,
+            nesterov,
+            nesterov_alpha,
+            self.ns_steps,
+            self.ns_precond,
+            self.cautious_wd,
+            self.profile_timings,
+            self.fast_ns,
+            bool(torch.backends.cuda.matmul.allow_tf32),
+        )
+
+        if plan.cg_warmup_done and cur_stream_id in plan.cg_warmed_streams:
+            if not self.profile_timings:
+                if plan.cg_graph is not None and plan.cg_key == cur_key:
+                    plan.cg_graph.replay()
+                    return True, bool(plan.canon_cg_packed_sendbuf)
+                if plan.cg_last_key == cur_key and plan.cg_capture_count < 4:
+                    g_all = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_all, stream=cap_stream):
+                        self._launch_canon_stats(plan, momentum, nesterov, nesterov_alpha)
+                        self._launch_canon_decomp(plan)
+                        self._launch_canon_apply(plan)
+                    plan.cg_graph = g_all
+                    plan.cg_phase_graphs = None
+                    plan.cg_key = cur_key
+                    plan.cg_capture_count += 1
+                    g_all.replay()
+                    return True, bool(plan.canon_cg_packed_sendbuf)
+            else:
+                if plan.cg_phase_graphs is not None and plan.cg_key == cur_key:
+                    g_st, g_dc, g_ap = plan.cg_phase_graphs
+                    with recorder.record("stats_ms"):
+                        g_st.replay()
+                    with recorder.record("decomp_ms"):
+                        g_dc.replay()
+                    with recorder.record("apply_ms"):
+                        g_ap.replay()
+                    return True, bool(plan.canon_cg_packed_sendbuf)
+                if plan.cg_last_key == cur_key and plan.cg_capture_count < 4:
+                    g_st = torch.cuda.CUDAGraph()
+                    g_dc = torch.cuda.CUDAGraph()
+                    g_ap = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_st, stream=cap_stream):
+                        self._launch_canon_stats(plan, momentum, nesterov, nesterov_alpha)
+                    with torch.cuda.graph(g_dc, stream=cap_stream):
+                        self._launch_canon_decomp(plan)
+                    with torch.cuda.graph(g_ap, stream=cap_stream):
+                        self._launch_canon_apply(plan)
+                    plan.cg_graph = None
+                    plan.cg_phase_graphs = (g_st, g_dc, g_ap)
+                    plan.cg_key = cur_key
+                    plan.cg_capture_count += 1
+                    with recorder.record("stats_ms"):
+                        g_st.replay()
+                    with recorder.record("decomp_ms"):
+                        g_dc.replay()
+                    with recorder.record("apply_ms"):
+                        g_ap.replay()
+                    return True, bool(plan.canon_cg_packed_sendbuf)
+
+        plan.cg_warmup_done = True
+        plan.cg_warmed_streams.add(cur_stream_id)
+        plan.cg_last_key = cur_key
+        with recorder.record("stats_ms"):
+            self._launch_canon_stats(plan, momentum, nesterov, nesterov_alpha)
+        with recorder.record("decomp_ms"):
+            self._launch_canon_decomp(plan)
+        with recorder.record("apply_ms"):
+            self._launch_canon_apply(plan)
+        return True, bool(plan.canon_cg_packed_sendbuf)
+
     @torch.no_grad()
     def step(self, closure: Callable[[], Any] | None = None) -> dict[str, float]:
         """Perform a single Muon optimization step and return granular phase timings."""
@@ -2495,6 +3490,7 @@ class MuonOptimizer(torch.optim.Optimizer):
             with torch.enable_grad():
                 closure()
 
+        self._sendbuf_packed_this_step = False
         has_any_grad = any(
             p.grad is not None for group in self.param_groups for p in group["params"]
         )
@@ -2510,9 +3506,46 @@ class MuonOptimizer(torch.optim.Optimizer):
         recorder.configure(use_cuda=has_cuda, enabled=self.profile_timings)
         recorder.reset()
 
+        # Fast unified multi-group super-bucket path (e.g. aux_conv + aux_corr_lr_scale in 1 CG!)
+        can_unify_sb, non_empty_groups = self._can_unify_superbucket_groups()
+        if can_unify_sb:
+            g0 = self.param_groups[non_empty_groups[0]]
+            momentum = float(g0["momentum"])
+            nesterov = bool(g0["nesterov"])
+            nesterov_alpha = float(g0.get("nesterov_alpha", self.nesterov_alpha))
+            group_lr_wd_eff: dict[int, tuple[float, float]] = {}
+            for g_idx in non_empty_groups:
+                g = self.param_groups[g_idx]
+                glr = float(g["lr"])
+                gpeak = float(g.get("base_lr", glr))
+                gwd = float(g["weight_decay"])
+                if self.adamc_wd:
+                    gwde = (gwd * glr * (glr / gpeak)) if gpeak > 0.0 else 0.0
+                else:
+                    gwde = glr * gwd
+                group_lr_wd_eff[g_idx] = (glr, gwde)
+            uplan = self._get_or_build_unified_superbucket_plan(non_empty_groups)
+            ref_lr0, ref_wde0 = group_lr_wd_eff[non_empty_groups[0]]
+            self._step_superbucket_group(
+                uplan,
+                ref_lr0,
+                1.0 - ref_wde0,
+                momentum,
+                nesterov,
+                recorder,
+                nesterov_alpha=nesterov_alpha,
+                group_lr_wd_eff=group_lr_wd_eff,
+            )
+            timings = recorder.collect(keys=_MATRIX_TIMING_KEYS, lazy=True)
+            self.last_step_timings = timings
+            return timings
+
+        all_groups_packed = self._sendbuf_sharding is not None
+        any_group_ran = False
         for group_idx, group in enumerate(self.param_groups):
             if not group["params"]:
                 continue
+            any_group_ran = True
 
             lr = float(group["lr"])
             peak_lr = float(group.get("base_lr", lr))
@@ -2538,7 +3571,23 @@ class MuonOptimizer(torch.optim.Optimizer):
                     recorder,
                     nesterov_alpha=nesterov_alpha,
                 )
+                all_groups_packed = False
                 continue
+
+            if self.use_cudagraph:
+                handled, packed = self._step_canonical_cg_group(
+                    plan,
+                    lr,
+                    wd_factor,
+                    momentum,
+                    nesterov,
+                    recorder,
+                    nesterov_alpha=nesterov_alpha,
+                )
+                if handled:
+                    if not packed:
+                        all_groups_packed = False
+                    continue
 
             # -----------------------------------------------------------------
             # Phase 1: stats_ms (Momentum + Nesterov + Frobenius Norm + Pack)
@@ -2576,12 +3625,17 @@ class MuonOptimizer(torch.optim.Optimizer):
                     plan.canonical_buckets, bucket_active, slice_states
                 ):
                     if not is_active:
+                        all_groups_packed = False
                         continue
                     for sub, (any_act, act_mask) in zip(bucket.slices, sub_states):
                         if not any_act:
+                            all_groups_packed = False
                             continue
-                        self._run_apply_slice(bucket, sub, lr, wd_factor, act_mask)
+                        sub_packed = self._run_apply_slice(bucket, sub, lr, wd_factor, act_mask)
+                        if not sub_packed:
+                            all_groups_packed = False
 
+        self._sendbuf_packed_this_step = bool(any_group_ran and all_groups_packed)
         timings = recorder.collect(keys=_MATRIX_TIMING_KEYS, lazy=True)
         self.last_step_timings = timings
         return timings
@@ -2619,6 +3673,7 @@ class NorMuonOptimizer(MuonOptimizer):
         use_cudagraph: bool = False,
         use_bf16_ns: bool | None = None,
         use_triton: bool = True,
+        fast_ns: bool = True,
         profile_timings: bool = True,
     ) -> None:
         super().__init__(
@@ -2649,6 +3704,7 @@ class NorMuonOptimizer(MuonOptimizer):
             use_cudagraph=use_cudagraph,
             use_bf16_ns=use_bf16_ns,
             use_triton=use_triton,
+            fast_ns=fast_ns,
             profile_timings=profile_timings,
         )
 
@@ -2724,6 +3780,7 @@ def _build_muon_hybrid(
     if use_bf16_ns is not None:
         use_bf16_ns = bool(use_bf16_ns)
     use_triton = bool(kwargs.get("use_triton", True))
+    fast_ns = bool(kwargs.get("fast_ns", True))
     profile_timings = bool(kwargs.get("profile_timings", True))
 
     matrix_opt: MuonOptimizer | None = None
@@ -2752,6 +3809,7 @@ def _build_muon_hybrid(
             adamc_wd=adamc_wd,
             use_bf16_ns=use_bf16_ns,
             use_triton=use_triton,
+            fast_ns=fast_ns,
             profile_timings=profile_timings,
         )
         if opt_cls is MuonOptimizer:

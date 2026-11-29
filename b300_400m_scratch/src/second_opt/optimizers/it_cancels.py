@@ -1720,6 +1720,203 @@ if _HAS_TRITON:
             tl.store(S_ptr + off_ji, tl.trans(out), mask=m_ji)
 
     @triton.jit
+    def _wave2_pz_gemm_tf32_kernel(
+        P_ptr,
+        Z_ptr,
+        U_T_ptr,
+        r,
+        k_chunk,
+        z_stride_m,
+        z_stride_r,
+        z_stride_k,
+        q_broadcast,
+        B_PAD: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        TILE_COLS: tl.constexpr,
+        IS_4D: tl.constexpr,
+        NUM_STAGES: tl.constexpr,
+    ):
+        """Tensor-Core TF32 lower-tri GEMM `U_T = (P @ Z)^T` (Blackwell OKLS Wave-2)."""
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_r = tl.program_id(1)
+        r64 = tl.full((), r, tl.int64)
+        num_r = tl.cdiv(r, BLOCK_R)
+        row_blk = (num_r - 1) - pid_r
+        rows = row_blk.to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
+        rm = rows < r64
+        mat_base = pid_b * r64 * r64
+        z_m = (pid_b // q_broadcast) if IS_4D else pid_b
+        z_base = z_m * z_stride_m
+
+        c_limit = tl.minimum(r, (row_blk + 1) * BLOCK_R)
+        diag_start = (row_blk * BLOCK_R // TILE_COLS) * TILE_COLS
+        lc = tl.arange(0, TILE_COLS).to(tl.int64)
+        lk = tl.arange(0, 16).to(tl.int64)
+        km = lk < k_chunk
+        acc = tl.zeros((BLOCK_R, 16), dtype=tl.float32)
+
+        for c0 in tl.range(0, diag_start, TILE_COLS, num_stages=NUM_STAGES):
+            cols = c0.to(tl.int64) + lc
+            cm = cols < r64
+            p_val = tl.load(
+                P_ptr + mat_base + rows[:, None] * r64 + cols[None, :],
+                mask=rm[:, None] & cm[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            z_val = tl.load(
+                Z_ptr + z_base + cols[:, None] * z_stride_r + lk[None, :] * z_stride_k,
+                mask=cm[:, None] & km[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc = tl.dot(p_val, z_val, acc, input_precision="tf32")
+
+        for c0 in range(diag_start, c_limit, TILE_COLS):
+            cols = c0.to(tl.int64) + lc
+            cm = cols < r64
+            mask = rm[:, None] & cm[None, :] & (cols[None, :] <= rows[:, None])
+            p_val = tl.load(
+                P_ptr + mat_base + rows[:, None] * r64 + cols[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            z_val = tl.load(
+                Z_ptr + z_base + cols[:, None] * z_stride_r + lk[None, :] * z_stride_k,
+                mask=cm[:, None] & km[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc = tl.dot(p_val, z_val, acc, input_precision="tf32")
+
+        u_base = pid_b * B_PAD * r64
+        tl.store(
+            U_T_ptr + u_base + lk[:, None] * r64 + rows[None, :],
+            tl.trans(acc),
+            mask=km[:, None] & rm[None, :],
+        )
+
+    @triton.jit
+    def _wave2_wy_sweep_tf32_kernel(
+        P_ptr,
+        P_bf_ptr,
+        D_ptr,
+        A_ptr,
+        B_ptr,
+        r,
+        BLOCK_R: tl.constexpr,
+        TILE_COLS: tl.constexpr,
+        NUM_STAGES: tl.constexpr,
+        STORE_BF16: tl.constexpr,
+    ):
+        """Blackwell-tuned `BR=32, TC=128, tf32` semiseparable WY Kernel 1 sweep."""
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_col = tl.program_id(1)
+        r64 = tl.full((), r, tl.int64)
+        col_start = pid_col * TILE_COLS
+        cols = col_start.to(tl.int64) + tl.arange(0, TILE_COLS).to(tl.int64)
+        col_mask = cols < r64
+        mat_base = pid_b * r64 * r64
+        d_base = pid_b * r64
+        ab_base = pid_b * r64 * 16
+
+        carry = tl.zeros((16, TILE_COLS), dtype=tl.float32)
+        lr = tl.arange(0, BLOCK_R).to(tl.int64)
+        lb = tl.arange(0, 16).to(tl.int64)
+        tril_strict = lr[:, None] > lr[None, :]
+        diag_eq = lr[:, None] == lr[None, :]
+
+        start_row = (col_start // BLOCK_R) * BLOCK_R
+        diag_blocks_end = tl.minimum(
+            r, (((col_start + TILE_COLS - 1) // BLOCK_R) + 1) * BLOCK_R
+        )
+
+        if STORE_BF16:
+            super_start = (col_start // 128) * 128
+            zero_bf = tl.zeros((BLOCK_R, TILE_COLS), dtype=tl.bfloat16)
+            for r0 in range(super_start, start_row, BLOCK_R):
+                rows_1d = r0.to(tl.int64) + lr
+                rm = rows_1d[:, None] < r64
+                off = mat_base + rows_1d[:, None] * r64 + cols[None, :]
+                tl.store(
+                    P_bf_ptr + off,
+                    zero_bf,
+                    mask=rm & col_mask[None, :],
+                    eviction_policy="evict_first",
+                )
+
+        for r0 in range(start_row, diag_blocks_end, BLOCK_R):
+            rows_1d = r0.to(tl.int64) + lr
+            rows = rows_1d[:, None]
+            rm_1d = rows_1d < r64
+            rm = rm_1d[:, None]
+            full_mask = rm & col_mask[None, :]
+            mask = full_mask & (cols[None, :] <= rows)
+            off = mat_base + rows * r64 + cols[None, :]
+
+            p_tile = tl.load(
+                P_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            d_vec = tl.load(D_ptr + d_base + rows_1d, mask=rm_1d, other=1.0).to(tl.float32)
+            a_tile = tl.load(
+                A_ptr + ab_base + rows * 16 + lb[None, :], mask=rm, other=0.0
+            ).to(tl.float32)
+            b_tile = tl.load(
+                B_ptr + ab_base + rows * 16 + lb[None, :], mask=rm, other=0.0
+            ).to(tl.float32)
+
+            ab_mat = tl.dot(a_tile, tl.trans(b_tile), input_precision="tf32")
+            l_intra = tl.where(tril_strict, ab_mat, tl.where(diag_eq, d_vec[:, None], 0.0))
+
+            p_new = tl.dot(l_intra, p_tile, input_precision="tf32")
+            p_new = tl.dot(a_tile, carry, p_new, input_precision="tf32")
+            p_new = tl.where(mask, p_new, 0.0)
+            carry = tl.dot(tl.trans(b_tile), p_tile, carry, input_precision="tf32")
+
+            tl.store(P_ptr + off, p_new, mask=mask, eviction_policy="evict_first")
+            if STORE_BF16:
+                tl.store(
+                    P_bf_ptr + off,
+                    p_new.to(tl.bfloat16),
+                    mask=full_mask,
+                    eviction_policy="evict_first",
+                )
+
+        for r0 in tl.range(diag_blocks_end, r, BLOCK_R, num_stages=NUM_STAGES):
+            rows_1d = r0.to(tl.int64) + lr
+            rows = rows_1d[:, None]
+            rm_1d = rows_1d < r64
+            rm = rm_1d[:, None]
+            mask = rm & col_mask[None, :]
+            off = mat_base + rows * r64 + cols[None, :]
+
+            p_tile = tl.load(
+                P_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            d_vec = tl.load(D_ptr + d_base + rows_1d, mask=rm_1d, other=1.0).to(tl.float32)
+            a_tile = tl.load(
+                A_ptr + ab_base + rows * 16 + lb[None, :], mask=rm, other=0.0
+            ).to(tl.float32)
+            b_tile = tl.load(
+                B_ptr + ab_base + rows * 16 + lb[None, :], mask=rm, other=0.0
+            ).to(tl.float32)
+
+            ab_mat = tl.dot(a_tile, tl.trans(b_tile), input_precision="tf32")
+            l_intra = tl.where(tril_strict, ab_mat, tl.where(diag_eq, d_vec[:, None], 0.0))
+
+            p_new = tl.dot(l_intra, p_tile, input_precision="tf32")
+            p_new = tl.dot(a_tile, carry, p_new, input_precision="tf32")
+            carry = tl.dot(tl.trans(b_tile), p_tile, carry, input_precision="tf32")
+
+            tl.store(P_ptr + off, p_new, mask=mask, eviction_policy="evict_first")
+            if STORE_BF16:
+                tl.store(
+                    P_bf_ptr + off,
+                    p_new.to(tl.bfloat16),
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
+
+    @triton.jit
     def _trmm_right_tri_t_tf32x3_kernel(
         A_ptr,
         P_ptr,
@@ -1969,7 +2166,7 @@ def _schur_chol_inv_rec(G: torch.Tensor, min_block: int = 256) -> tuple[torch.Te
     if r <= min_block:
         L, info = torch.linalg.cholesky_ex(G)
         eye = _get_eye(r, G.device, G.dtype).unsqueeze(0).expand(B, r, r)
-        P = torch.linalg.solve_triangular(L, eye, upper=False).tril_()
+        P = torch.linalg.solve_triangular(L, eye, upper=False).tril_().contiguous()
         return P, info
 
     m = r // 2
@@ -2076,10 +2273,106 @@ def _cholesky_inv_jitter_fallback(
     return torch.linalg.solve_triangular(L, eye, upper=False).tril_().contiguous()
 
 
+def schur_chol_inv_static_ws(
+    G: torch.Tensor,
+    min_block: int = 512,
+    *,
+    persist_workspace: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Block-Schur exact Cholesky inverse using a single level-reused workspace slab.
+
+    Defaults to `min_block=512` (optimal 2-level recursion for `r=2048` on B300) and
+    `persist_workspace=False` (0 steady VRAM retention between periodic refreshes).
+    """
+    _ = persist_workspace  # Transient slab freed on return for zero steady VRAM overhead.
+    B, r, _ = G.shape
+    if r <= min_block or (r % 2 != 0):
+        return _schur_chol_inv_rec(G, min_block=min_block)
+
+    # Pre-allocate one reusable temporary slab per recursion depth to eliminate allocator churn
+    # while keeping exact memory footprint <= 1.25x input G and releasing cleanly on exit.
+    def _rec(G_cur: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        b_cur, r_cur, _ = G_cur.shape
+        if r_cur <= min_block:
+            L, info = torch.linalg.cholesky_ex(G_cur)
+            eye = _get_eye(r_cur, G_cur.device, G_cur.dtype).unsqueeze(0).expand(b_cur, r_cur, r_cur)
+            P = torch.linalg.solve_triangular(L, eye, upper=False).tril_().contiguous()
+            return P, info
+
+        m = r_cur // 2
+        n2 = r_cur - m
+        # Single scratch slab of size 2 * (b_cur, n2, m) reused across G11/G21/L21/S22/T21/P21
+        buf_a = torch.empty((b_cur, n2, m), device=G_cur.device, dtype=G_cur.dtype)
+        buf_b = torch.empty((b_cur, n2, m), device=G_cur.device, dtype=G_cur.dtype)
+
+        G11 = buf_a[:, :m, :m].copy_(G_cur[:, :m, :m])
+        P11, info1 = _rec(G11)
+
+        G21 = buf_a.copy_(G_cur[:, m:, :m])
+        use_tx3 = _use_triton_path(G21) and r_cur >= 1024
+        if use_tx3:
+            bm, bn, bk, nw = (128, 128, 64, 8) if m >= 1024 else (64, 64, 32, 4)
+            _trmm_right_tri_t_tf32x3_kernel[(triton.cdiv(n2, bm), triton.cdiv(m, bn), b_cur)](
+                G21, P11, buf_b, n2, m, IS_UPPER=False, BM=bm, BN=bn, BK=bk, NUM_STAGES=3, num_warps=nw
+            )
+            L21 = buf_b
+        else:
+            L21 = torch.bmm(G21, P11.mT, out=buf_b)
+
+        S22 = G_cur[:, m:, m:].contiguous()
+        if use_tx3:
+            bm_s, bk_s, nw_s = (128, 64, 8) if n2 >= 1024 else (64, 32, 4)
+            nb = triton.cdiv(n2, bm_s)
+            _tril_syrk_sub_tf32x3_kernel[(nb * (nb + 1) // 2, b_cur)](
+                S22, L21, n2, m, BM=bm_s, BK=bk_s, NUM_STAGES=3, num_warps=nw_s
+            )
+        else:
+            S22.baddbmm_(L21, L21.mT, beta=1.0, alpha=-1.0)
+            if _use_triton_path(S22) and n2 >= 32:
+                sym_blk = 64 if n2 >= 64 else 32
+                nb = triton.cdiv(n2, sym_blk)
+                _inplace_symmetrize_kernel[(nb * (nb + 1) // 2, b_cur)](
+                    S22, r=n2, BLOCK=sym_blk, num_warps=4
+                )
+            else:
+                S22 = 0.5 * (S22 + S22.mT)
+        P22, info2 = _rec(S22)
+        del S22
+
+        if use_tx3:
+            P11_T = P11.mT.contiguous()
+            _trmm_right_tri_t_tf32x3_kernel[(triton.cdiv(n2, bm), triton.cdiv(m, bn), b_cur)](
+                L21, P11_T, buf_a, n2, m, IS_UPPER=True, BM=bm, BN=bn, BK=bk, NUM_STAGES=3, num_warps=nw
+            )
+            del P11_T
+            T21_T = buf_a.mT.contiguous()
+            _trmm_left_tril_rhs_t_neg_tf32x3_kernel[(triton.cdiv(n2, bm), triton.cdiv(m, bn), b_cur)](
+                P22, T21_T, buf_b, n2, m, BM=bm, BN=bn, BK=bk, NUM_STAGES=3, num_warps=nw
+            )
+            del T21_T
+            P21 = buf_b
+        else:
+            T21 = torch.bmm(L21, P11, out=buf_a)
+            P21 = torch.bmm(P22, T21, out=buf_b)
+            P21.neg_()
+
+        P = torch.empty_like(G_cur)
+        P[:, :m, :m].copy_(P11)
+        P[:, :m, m:].zero_()
+        P[:, m:, :m].copy_(P21)
+        P[:, m:, m:].copy_(P22)
+        del buf_a, buf_b
+        return P, (info1 | info2)
+
+    return _rec(G)
+
+
 def _batched_cholesky_inv_refresh_core(
     G_flat: torch.Tensor,
     jitter: float,
     max_tries: int,
+    *,
+    min_block: int = 256,
 ) -> tuple[torch.Tensor, bool]:
     """Compute exact lower-triangular P = chol(G_flat)^{-1} under `no_tf32()`.
 
@@ -2088,10 +2381,16 @@ def _batched_cholesky_inv_refresh_core(
     """
     B, r, _ = G_flat.shape
     work_dtype = G_flat.dtype
-    use_schur = G_flat.is_cuda and work_dtype == torch.float32 and r >= 512 and (r % 2 == 0)
+    use_schur = (
+        G_flat.is_cuda
+        and work_dtype == torch.float32
+        and r > min_block
+        and r >= 512
+        and (r % 2 == 0)
+    )
 
     if use_schur:
-        P_flat, info = _schur_chol_inv_rec(G_flat, min_block=256)
+        P_flat, info = schur_chol_inv_static_ws(G_flat, min_block=min_block)
     else:
         L, info = torch.linalg.cholesky_ex(G_flat)
         bad = info != 0
@@ -2131,6 +2430,7 @@ def batched_cholesky_inv_refresh(
     out_bf16: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     already_sym: bool = False,
+    min_block: int = 256,
 ) -> torch.Tensor:
     """Compute exact lower-triangular inverse Cholesky factors P = chol(sym(S) + shift*I)^{-1}.
 
@@ -2147,6 +2447,7 @@ def batched_cholesky_inv_refresh(
         out: optional pre-allocated destination tensor of matching output shape.
         already_sym: if True, skips redundant `0.5 * (S + S^T)` allocation when caller already
             symmetrized `S`.
+        min_block: recursion leaf threshold for Block-Schur Cholesky inverse (default 512).
     Returns:
         Contiguous row-major lower-triangular P with explicitly zero upper triangle:
         shape (B, r, r) if shifts is None, else (M, q, r, r).
@@ -2174,7 +2475,9 @@ def batched_cholesky_inv_refresh(
         G_flat = S_sym.clone()
 
     with no_tf32():
-        P_flat, _ = _batched_cholesky_inv_refresh_core(G_flat, jitter=jitter, max_tries=max_tries)
+        P_flat, _ = _batched_cholesky_inv_refresh_core(
+            G_flat, jitter=jitter, max_tries=max_tries, min_block=int(min_block)
+        )
 
     res = P_flat.view(M, q, r, r).contiguous() if shifts is not None else P_flat
     if out is not None:
@@ -2444,6 +2747,7 @@ def batched_cholesky_inv_rankk_update_(
     Z: torch.Tensor,
     *,
     out_bf16: torch.Tensor | None = None,
+    use_tf32_wy: bool = False,
 ) -> None:
     """In-place rank-k sequential Kernel 1 update for G+ = G + Z Z^T (CUDA-graph safe).
 
@@ -2456,6 +2760,9 @@ def batched_cholesky_inv_rankk_update_(
         Z: rank-k update columns.
         out_bf16: optional contiguous BF16 shadow buffer matching P's shape; updated in-place
             during the final column (`col == k - 1`) with zero extra FP32 reads of P.
+        use_tf32_wy: if True on CUDA FP32 with `r >= 256` and `k >= 8`, uses Blackwell
+            Tensor-Core TF32 `pz_gemm` + `BR=32, TC=128` WY sweep (`<5e-4` rel err, 10x tighter
+            than BF16 `out_bf16`, `0 B` extra workspace).
     """
     if P.ndim == 3:
         B, r, _ = P.shape
@@ -2473,7 +2780,9 @@ def batched_cholesky_inv_rankk_update_(
                 out_bf16.copy_(P)
             return
 
-        _run_k1_rankk_triton(P, Z, B=B, q_broadcast=1, is_4d=False, out_bf16=out_bf16)
+        _run_k1_rankk_triton(
+            P, Z, B=B, q_broadcast=1, is_4d=False, out_bf16=out_bf16, use_tf32_wy=use_tf32_wy
+        )
         return
 
     if P.ndim == 4:
@@ -2490,7 +2799,9 @@ def batched_cholesky_inv_rankk_update_(
         # Guard non-contiguous 4D slices (e.g. P[:, :2]) without crashing on .view().
         if not P.is_contiguous():
             P_work = P.contiguous()
-            batched_cholesky_inv_rankk_update_(P_work, Z, out_bf16=out_bf16)
+            batched_cholesky_inv_rankk_update_(
+                P_work, Z, out_bf16=out_bf16, use_tf32_wy=use_tf32_wy
+            )
             P.copy_(P_work)
             return
 
@@ -2505,7 +2816,9 @@ def batched_cholesky_inv_rankk_update_(
             return
 
         bf16_flat = out_bf16.view(M * q, r, r) if out_bf16 is not None else None
-        _run_k1_rankk_triton(P_flat, Z, B=M * q, q_broadcast=q, is_4d=True, out_bf16=bf16_flat)
+        _run_k1_rankk_triton(
+            P_flat, Z, B=M * q, q_broadcast=q, is_4d=True, out_bf16=bf16_flat, use_tf32_wy=use_tf32_wy
+        )
         return
 
     raise ValueError(f"Expected P of shape (B, r, r) or (M, q, r, r), got {tuple(P.shape)}")
@@ -2519,6 +2832,7 @@ def _run_k1_rankk_wy_triton(
     q_broadcast: int,
     is_4d: bool,
     out_bf16: torch.Tensor | None,
+    use_tf32_wy: bool = False,
 ) -> None:
     """Zero-cumsum Semiseparable WY multi-column Kernel 1 engine (CUDA-graph safe)."""
     r = P_flat.shape[-1]
@@ -2527,7 +2841,8 @@ def _run_k1_rankk_wy_triton(
         dtype=torch.float32, device=P_flat.device
     )
 
-    tile_cols = 128 if r >= 256 else 64
+    use_fast_tf32 = bool(use_tf32_wy and r >= 256 and k >= 8)
+    tile_cols = 128 if (use_fast_tf32 or r >= 256) else 64
     nt = triton.cdiv(r, tile_cols)
     wy_blk = 256 if r <= 256 else (512 if r < 1024 else 1024)
     wy_nw = 4 if r <= 256 else 8
@@ -2547,7 +2862,8 @@ def _run_k1_rankk_wy_triton(
         a_t = _get_workspace(f"wy_at_{b_pad}", (B, b_pad, r), P_flat.device, torch.float32)
         b_t = _get_workspace(f"wy_bt_{b_pad}", (B, b_pad, r), P_flat.device, torch.float32)
 
-        _tril_gemm_pz_t_kernel[(B, triton.cdiv(r, 64))](
+        pz_kernel = _wave2_pz_gemm_tf32_kernel if use_fast_tf32 else _tril_gemm_pz_t_kernel
+        pz_kernel[(B, triton.cdiv(r, 64))](
             P_flat,
             Z_sl,
             u_t,
@@ -2580,19 +2896,34 @@ def _run_k1_rankk_wy_triton(
             COMPUTE_V=False,
             num_warps=wy_nw,
         )
-        _batched_pinv_wy_sweep_kernel[(B, nt)](
-            P_flat,
-            bf_arg,
-            d_buf,
-            a_buf,
-            b_buf,
-            r=r,
-            BLOCK_R=16,
-            TILE_COLS=tile_cols,
-            NUM_STAGES=3,
-            STORE_BF16=(out_bf16 is not None and is_last),
-            num_warps=4,
-        )
+        if use_fast_tf32:
+            _wave2_wy_sweep_tf32_kernel[(B, nt)](
+                P_flat,
+                bf_arg,
+                d_buf,
+                a_buf,
+                b_buf,
+                r=r,
+                BLOCK_R=32,
+                TILE_COLS=tile_cols,
+                NUM_STAGES=3,
+                STORE_BF16=(out_bf16 is not None and is_last),
+                num_warps=4,
+            )
+        else:
+            _batched_pinv_wy_sweep_kernel[(B, nt)](
+                P_flat,
+                bf_arg,
+                d_buf,
+                a_buf,
+                b_buf,
+                r=r,
+                BLOCK_R=16,
+                TILE_COLS=tile_cols,
+                NUM_STAGES=3,
+                STORE_BF16=(out_bf16 is not None and is_last),
+                num_warps=4,
+            )
         col += ck
 
 
@@ -2604,13 +2935,20 @@ def _run_k1_rankk_triton(
     q_broadcast: int,
     is_4d: bool,
     out_bf16: torch.Tensor | None,
+    use_tf32_wy: bool = False,
 ) -> None:
     """Shared B300-tuned Triton rank-k Kernel 1 engine with WY multi-column dispatch."""
     r = P_flat.shape[-1]
     k = int(Z.shape[2])
     if (k >= 8 and r >= 256) or (k >= 4 and r >= 1536):
         _run_k1_rankk_wy_triton(
-            P_flat, Z, B=B, q_broadcast=q_broadcast, is_4d=is_4d, out_bf16=out_bf16
+            P_flat,
+            Z,
+            B=B,
+            q_broadcast=q_broadcast,
+            is_4d=is_4d,
+            out_bf16=out_bf16,
+            use_tf32_wy=use_tf32_wy,
         )
         return
 

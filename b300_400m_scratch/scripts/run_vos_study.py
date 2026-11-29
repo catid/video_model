@@ -188,16 +188,24 @@ GEN5_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrdelta_v3_2048_l8_1to3", "family": "corr_delta_v3", "tag": "corrdelta_v3_2048_l8", "default_bs": 4},
 ]
 
-# 5 Gen 6 ~400M presets (`#481` / `#497` / `#498` / `#534`: CorrHyena-4D v3, v3+ROI, CorrGDN2 v2/v3, CorrDeltaGrid v4)
+# 13 Gen 6/6E ~400M presets (`#481`..`#623`: CorrHyena-4D v3, CorrGDN2 v2/v3, 3:1 GDN2:FA, GDN2-M3, 2-Tap, CorrDeltaGrid v4)
 GEN6_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corr4d_v3_2048_l8_1to3", "family": "corr_4d_v3", "tag": "corr4d_v3_2048_1to3", "default_bs": 4},
     {"preset": "corr4d_v3_2048_l8_roi", "family": "corr_4d_v3", "tag": "corr4d_v3_2048_roi", "default_bs": 4},
     {"preset": "corrgdn2_v2_2048_l8", "family": "corr_4d_v2", "tag": "corrgdn2_v2_2048_l8", "default_bs": 4},
     {"preset": "corrgdn2_v3_2048_l8", "family": "corr_gdn2_v3", "tag": "corrgdn2_v3_2048_l8", "default_bs": 4},
     {"preset": "corrdelta_v4_2048_l8_1to3", "family": "corr_delta_v4", "tag": "corrdelta_v4_2048_l8", "default_bs": 4},
+    {"preset": "corrgdn2_3to1_v2_2048_l8", "family": "corr_4d_v2", "tag": "corrgdn2_3to1_v2", "default_bs": 4},
+    {"preset": "corrgdn2_3to1_asym_v2_2048_l8", "family": "corr_4d_v2", "tag": "corrgdn2_3to1_asym", "default_bs": 4},
+    {"preset": "corrgdn2_3to1_mfbank_2048_l8", "family": "corr_gdn2_v3", "tag": "corrgdn2_3to1_mfbank", "default_bs": 4},
+    {"preset": "corrgdn2_3to1_mfbank_gn_2048_l8", "family": "corr_gdn2_v3", "tag": "corrgdn2_3to1_mfbank_gn", "default_bs": 4},
+    {"preset": "corrgdn2_3to1_asym_gn_2048_l8", "family": "corr_4d_v2", "tag": "corrgdn2_3to1_asym_gn", "default_bs": 4},
+    {"preset": "corrgdn2_m3_3to1_v2_2048_l8", "family": "corr_4d_v2", "tag": "corrgdn2_m3_3to1_v2", "default_bs": 4},
+    {"preset": "corrgdn2_m3_3to1_mfbank_gn_2048_l8", "family": "corr_gdn2_v3", "tag": "corrgdn2_m3_3to1_mfbank", "default_bs": 4},
+    {"preset": "corrgdn2_3to1_mfbank_2tap_2048_l8", "family": "corr_gdn2_v3", "tag": "corrgdn2_3to1_mfbank_2tap", "default_bs": 4},
 ]
 
-# All 64 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+# All 72 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
 ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     GEN1_ARCH_PRESETS
     + GEN1B_COMPOSE_PRESETS
@@ -650,9 +658,23 @@ class VOSRunSpec:
     hmm_bayes_stay: float | None = None
     hmm_bayes_gamma_sweep: str | None = None
     eval_sam2long: bool = False
+    eval_sam2long_best_only: bool = False
     ema_prox_gamma: float = 0.0
     bucket_cap_mb: int | None = None
     val_batch_size: int | None = None
+    # Post-Gen-6C Speedup + Transfer Sprint flags (`#591` / `#595`; all off/None default -> 100% backward-compatible!)
+    train_manifest: str | None = None
+    prog_res_stages: str | None = None
+    self_calibrate_budget: float = 0.0
+    swa_tail_fracs: str | None = None
+    sharded_ema: bool | None = None
+    fused_zclip: bool | None = None
+    fused_vos_loss: bool | None = None
+    val_cache: bool | None = None
+    hmm_bayes_stay_vis: float | None = None
+    hmm_bayes_stay_abs: float | None = None
+    hmm_bayes_tau_vis: float | None = None
+    prefetch_slots: int | None = None
     optimizer_kwargs: dict[str, Any] = field(default_factory=dict)
     model_kwargs: dict[str, Any] = field(default_factory=dict)
     extra_args: list[str] = field(default_factory=list)
@@ -844,6 +866,11 @@ def extract_run_metrics(summary: dict[str, Any]) -> dict[str, Any]:
             if isinstance(res.get("extra_val_ema"), dict) and (res["extra_val_ema"].get("J_and_F") is not None)
             else None
         ),
+        "best_swa_jf": float(res["best_swa_jf"]) if res.get("best_swa_jf") is not None else None,
+        "best_swa_frac": res.get("best_swa_frac"),
+        "sam2long_hmm_bayes_jf": float(best_dict["sam2long_hmm_bayes_jf"])
+        if isinstance(best_dict, dict) and best_dict.get("sam2long_hmm_bayes_jf") is not None
+        else None,
     }
 
 
@@ -1112,12 +1139,44 @@ def build_torchrun_command(
         cmd.extend(["--hmm-bayes-gamma-sweep", str(spec.hmm_bayes_gamma_sweep)])
     if spec.eval_sam2long:
         cmd.append("--eval-sam2long")
+    if spec.eval_sam2long_best_only:
+        cmd.append("--eval-sam2long-best-only")
     if spec.ema_prox_gamma > 0.0:
         cmd.extend(["--ema-prox-gamma", f"{spec.ema_prox_gamma:.6g}"])
     if spec.bucket_cap_mb is not None:
         cmd.extend(["--bucket-cap-mb", str(int(spec.bucket_cap_mb))])
     if spec.val_batch_size is not None:
         cmd.extend(["--val-batch-size", str(int(spec.val_batch_size))])
+    if spec.prog_res_stages:
+        cmd.extend(["--prog-res-stages", str(spec.prog_res_stages)])
+    if spec.self_calibrate_budget > 0.0:
+        cmd.extend(["--self-calibrate-budget", f"{spec.self_calibrate_budget:.6g}"])
+    if spec.swa_tail_fracs:
+        cmd.extend(["--swa-tail-fracs", str(spec.swa_tail_fracs)])
+    if spec.sharded_ema is True:
+        cmd.append("--sharded-ema")
+    elif spec.sharded_ema is False:
+        cmd.append("--no-sharded-ema")
+    if spec.fused_zclip is True:
+        cmd.append("--fused-zclip")
+    elif spec.fused_zclip is False:
+        cmd.append("--no-fused-zclip")
+    if spec.fused_vos_loss is True:
+        cmd.append("--fused-vos-loss")
+    elif spec.fused_vos_loss is False:
+        cmd.append("--no-fused-vos-loss")
+    if spec.val_cache is True:
+        cmd.append("--val-cache")
+    elif spec.val_cache is False:
+        cmd.append("--no-val-cache")
+    if spec.hmm_bayes_stay_vis is not None:
+        cmd.extend(["--hmm-bayes-stay-vis", f"{spec.hmm_bayes_stay_vis:.6g}"])
+    if spec.hmm_bayes_stay_abs is not None:
+        cmd.extend(["--hmm-bayes-stay-abs", f"{spec.hmm_bayes_stay_abs:.6g}"])
+    if spec.hmm_bayes_tau_vis is not None:
+        cmd.extend(["--hmm-bayes-tau-vis", f"{spec.hmm_bayes_tau_vis:.6g}"])
+    if spec.prefetch_slots is not None:
+        cmd.extend(["--prefetch-slots", str(int(spec.prefetch_slots))])
     if spec.optimizer_kwargs:
         cmd.extend(["--optimizer-kwargs", json.dumps(spec.optimizer_kwargs, sort_keys=True)])
     if spec.model_kwargs:
@@ -1133,6 +1192,67 @@ def build_torchrun_command(
     return cmd
 
 
+# Scalar LR/WD/alpha/seed optimizer kwargs that never change step timing (`#591` clean_calib_cache_key).
+# NOTE: Intentionally keeps `aux_corr_lr_scale` in the timing key (`#591` Item 2) because `!= 1.0` can
+# create an extra param group until `unified_aux_conv_normuon` is unconditionally active!
+_CALIB_IGNORED_OPT_KWARGS: frozenset[str] = frozenset(
+    {
+        "lr",
+        "aux_lr",
+        "mlp_lr",
+        "mlp_wd",
+        "weight_decay",
+        "wd",
+        "embed_weight_decay",
+        "aux_conv_lr",
+        "aux_conv_wd",
+        "nesterov_alpha",
+        "mup_gamma",
+        "sketch_seed",
+        "seed",
+        "beta1",
+        "beta2",
+        "betas",
+        "eps",
+        "momentum",
+        "mars_gamma",
+        "damping",
+        "clip_norm",
+        "warmup_steps",
+        "min_lr_ratio",
+        "wsd_decay_frac",
+        "lr_scale",
+    }
+)
+
+
+def clean_opt_kwargs_for_calib(opt_kwargs: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip scalar LR/WD/alpha/seed optimizer kwargs from calibration cache keys (`#591`)."""
+    if not opt_kwargs:
+        return {}
+    return {k: v for k, v in opt_kwargs.items() if k not in _CALIB_IGNORED_OPT_KWARGS}
+
+
+def _parse_prog_res_stages_spec(stages_str: str) -> list[tuple[int, float]]:
+    """Parse `--prog-res-stages` (e.g. `256:0.20,384:0.40,512:0.40`) into `(hw, stage_frac)` tuples."""
+    raw: list[tuple[int, float]] = []
+    for tok in str(stages_str).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if ":" not in tok:
+            raise ValueError(f"Expected 'SIZE:FRAC' in prog_res_stages, got {tok!r}")
+        sz_s, fr_s = tok.split(":", 1)
+        sz, fr = int(sz_s.strip()), float(fr_s.strip())
+        if sz <= 0 or fr <= 0.0:
+            continue
+        raw.append((sz, fr))
+    if not raw:
+        return [(512, 1.0)]
+    total = sum(fr for _, fr in raw)
+    return [(sz, fr / total) for sz, fr in raw]
+
+
 def _calib_cache_key(spec: VOSRunSpec, nproc: int, *, stage1_size: int | None = None) -> str:
     payload: dict[str, Any] = {
         "preset": spec.model_preset,
@@ -1142,7 +1262,7 @@ def _calib_cache_key(spec: VOSRunSpec, nproc: int, *, stage1_size: int | None = 
         "compile": spec.compile_model,
         "compile_mode": spec.compile_mode if spec.compile_model else None,
         "film_mode": spec.film_mode,
-        "opt_kw": spec.optimizer_kwargs,
+        "opt_kw": clean_opt_kwargs_for_calib(spec.optimizer_kwargs),
         "mod_kw": spec.model_kwargs,
         "nproc": nproc,
         "extra": spec.extra_args,
@@ -1156,6 +1276,10 @@ def _calib_cache_key(spec: VOSRunSpec, nproc: int, *, stage1_size: int | None = 
         "hyena_backend": spec.hyena_backend,
         "ema_mode": spec.ema_mode if str(spec.ema_mode).lower() != "fixed" else None,
         "ema_power_sigmas": spec.ema_power_sigmas if str(spec.ema_mode).lower() != "fixed" else None,
+        "ema_update_every": int(spec.ema_update_every) if int(spec.ema_update_every) != 1 else None,
+        "sharded_ema": bool(spec.sharded_ema) if spec.sharded_ema is not None else None,
+        "fused_zclip": bool(spec.fused_zclip) if spec.fused_zclip is not None else None,
+        "fused_vos_loss": bool(spec.fused_vos_loss) if spec.fused_vos_loss is not None else None,
         "loss_version": spec.loss_version if str(spec.loss_version).lower() != "v1" else None,
         "loss_kwargs": spec.loss_kwargs or None,
         "aux_loss_weight": spec.aux_loss_weight,
@@ -1230,6 +1354,8 @@ def _make_ddp_env() -> dict[str, str]:
     env["NCCL_NVLS_ENABLE"] = "0"
     env.setdefault("OMP_NUM_THREADS", "4")
     env.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+    env.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    env.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     return env
 
@@ -1329,9 +1455,17 @@ class VOSStudyRunner:
                 "eval_viterbi": False,
                 "eval_hmm_bayes": False,
                 "hmm_bayes_stay": None,
+                "hmm_bayes_stay_vis": None,
+                "hmm_bayes_stay_abs": None,
+                "hmm_bayes_tau_vis": None,
                 "hmm_bayes_gamma_sweep": None,
                 "eval_sam2long": False,
+                "eval_sam2long_best_only": False,
                 "ema_prox_gamma": 0.0,
+                "swa_tail_fracs": None,
+                "self_calibrate_budget": 0.0,
+                "val_cache": None,
+                "prog_res_stages": None,
                 "steps": probe_steps,
                 "warmup_frac": 0.2,
                 "eval_every": 0,
@@ -1406,7 +1540,73 @@ class VOSStudyRunner:
         if spec.steps is not None:
             return int(spec.steps), {"source": "explicit_steps", "steps": int(spec.steps)}
 
+        if float(spec.self_calibrate_budget) > 0.0:
+            # In-loop `SelfCalibratingStepBudget` eliminates separate calibration probe launches!
+            # Estimate realistic initial steps (~155 ms/step on B300) so `warmup_steps = round(init_steps * warmup_frac)`
+            # scales cleanly for both 120s (~774 steps -> 62 warmup) and 600s (~3871 steps -> 310 warmup) runs.
+            init_steps = max(200, int(round(float(spec.self_calibrate_budget) / 0.155)))
+            return init_steps, {
+                "source": "self_calibrate",
+                "target_budget_s": float(spec.self_calibrate_budget),
+                "calibrated_steps": init_steps,
+            }
+
         has_compile = bool(spec.compile_model or spec.compile_conv_heads)
+        if spec.prog_res_stages:
+            stages = _parse_prog_res_stages_spec(spec.prog_res_stages)
+            blended_ms = 0.0
+            raw_warmup_s = 0.0
+            stage_sources: list[str] = []
+            stage_timings: dict[str, float] = {}
+            last_info: dict[str, Any] = {}
+            for hw, frac in stages:
+                s_src, s_info = self._probe_or_load_stage_timing(
+                    spec, stage1_size=(None if int(hw) >= 512 else int(hw))
+                )
+                s_ms = float(s_info["steady_step_ms"])
+                blended_ms += float(frac) * s_ms
+                raw_warmup_s = max(raw_warmup_s, float(s_info["raw_warmup_s"]))
+                stage_sources.append(s_src)
+                stage_timings[f"hw_{int(hw)}_ms"] = s_ms
+                last_info = s_info
+            effective_warmup_s = cap_warmup_overhead_s(
+                raw_warmup_s,
+                compile_model=has_compile,
+                budget_seconds=spec.budget_seconds,
+            )
+            n_switches = max(0, len(stages) - 1)
+            cold_extra_s = (
+                COLD_JIT_PROG_RES_EXTRA_OVERHEAD_S * n_switches
+                if (float(spec.budget_seconds) >= 300.0 and raw_warmup_s > MAX_EAGER_WARMUP_OVERHEAD_S)
+                else 0.0
+            )
+            switch_overhead_s = PROG_RES_SWITCH_OVERHEAD_S * n_switches + cold_extra_s
+            total_warmup_s = effective_warmup_s + switch_overhead_s
+            steps = compute_calibrated_steps(
+                spec.budget_seconds,
+                blended_ms,
+                total_warmup_s,
+                safety_margin=self.safety_margin,
+            )
+            source = (
+                "dry_run_estimate"
+                if "dry_run_estimate" in stage_sources
+                else ("cache" if all(s == "cache" for s in stage_sources) else "probed")
+            )
+            return steps, {
+                "source": source,
+                **last_info,
+                "prog_res_stages": spec.prog_res_stages,
+                "stage_timings": stage_timings,
+                "switch_overhead_s": switch_overhead_s,
+                "blended_step_ms": blended_ms,
+                "steady_step_ms": blended_ms,
+                "raw_warmup_s": raw_warmup_s,
+                "effective_warmup_s": effective_warmup_s,
+                "warmup_overhead_s": total_warmup_s,
+                "calibrated_steps": steps,
+            }
+
         src_s2, info_s2 = self._probe_or_load_stage_timing(spec, stage1_size=None)
         ms_s2 = float(info_s2["steady_step_ms"])
         raw_warmup_s = float(info_s2["raw_warmup_s"])
@@ -1498,11 +1698,22 @@ class VOSStudyRunner:
         if not self._matches_filter(spec.run_name):
             return None
 
+        run_train_manifest = (
+            str(Path(spec.train_manifest).resolve())
+            if spec.train_manifest
+            else self.pinned["train_manifest"]
+        )
+        run_train_sha = (
+            compute_file_sha256(Path(run_train_manifest))
+            if (spec.train_manifest and Path(run_train_manifest).is_file())
+            else self.pinned["train_manifest_sha256"]
+        )
+
         run_dir = self.output_dir / spec.run_name
         if self.resume and not self.dry_run:
             ok, existing = is_valid_completed_run(
                 run_dir,
-                expected_train_sha=self.pinned["train_manifest_sha256"],
+                expected_train_sha=run_train_sha,
                 expected_val_sha=self.pinned["val_manifest_sha256"],
                 require_eval=not spec.skip_final_eval,
             )
@@ -1522,7 +1733,7 @@ class VOSStudyRunner:
         cmd = build_torchrun_command(
             eff_spec,
             output_dir=self.output_dir,
-            train_manifest=self.pinned["train_manifest"],
+            train_manifest=run_train_manifest,
             val_manifest=self.pinned["val_manifest"],
             nproc=self.nproc,
             master_port=self._next_port(),
@@ -2275,9 +2486,22 @@ def load_custom_spec_file(
         hb_stay_val = _get(item, "hmm_bayes_stay", _get(item, "hmm_stay_prob", None))
         hb_gamma_val = _get(item, "hmm_bayes_gamma_sweep", _get(item, "hmm_gamma_sweep", None))
         eval_s2l_val = bool(_get(item, "eval_sam2long", False))
+        eval_s2l_bo_val = bool(_get(item, "eval_sam2long_best_only", False))
         ema_prox_val = float(_get(item, "ema_prox_gamma", 0.0))
         bcap_val = _get(item, "bucket_cap_mb", None)
         vbs_val = _get(item, "val_batch_size", None)
+        tm_val = _get(item, "train_manifest", None)
+        prs_val = _get(item, "prog_res_stages", None)
+        scb_val = float(_get(item, "self_calibrate_budget", 0.0))
+        swa_val = _get(item, "swa_tail_fracs", None)
+        sema_raw = _get(item, "sharded_ema", None)
+        fzclip_raw = _get(item, "fused_zclip", None)
+        fvos_raw = _get(item, "fused_vos_loss", None)
+        vcache_raw = _get(item, "val_cache", None)
+        hb_svis_val = _get(item, "hmm_bayes_stay_vis", None)
+        hb_sabs_val = _get(item, "hmm_bayes_stay_abs", None)
+        hb_tvis_val = _get(item, "hmm_bayes_tau_vis", None)
+        pslots_val = _get(item, "prefetch_slots", None)
 
         specs.append(
             VOSRunSpec(
@@ -2376,9 +2600,22 @@ def load_custom_spec_file(
                 hmm_bayes_stay=float(hb_stay_val) if hb_stay_val is not None else None,
                 hmm_bayes_gamma_sweep=str(hb_gamma_val) if hb_gamma_val else None,
                 eval_sam2long=eval_s2l_val,
+                eval_sam2long_best_only=eval_s2l_bo_val,
                 ema_prox_gamma=ema_prox_val,
                 bucket_cap_mb=int(bcap_val) if bcap_val is not None else None,
                 val_batch_size=int(vbs_val) if vbs_val is not None else None,
+                train_manifest=str(tm_val) if tm_val else None,
+                prog_res_stages=str(prs_val) if prs_val else None,
+                self_calibrate_budget=scb_val,
+                swa_tail_fracs=str(swa_val) if swa_val else None,
+                sharded_ema=bool(sema_raw) if sema_raw is not None else None,
+                fused_zclip=bool(fzclip_raw) if fzclip_raw is not None else None,
+                fused_vos_loss=bool(fvos_raw) if fvos_raw is not None else None,
+                val_cache=bool(vcache_raw) if vcache_raw is not None else None,
+                hmm_bayes_stay_vis=float(hb_svis_val) if hb_svis_val is not None else None,
+                hmm_bayes_stay_abs=float(hb_sabs_val) if hb_sabs_val is not None else None,
+                hmm_bayes_tau_vis=float(hb_tvis_val) if hb_tvis_val is not None else None,
+                prefetch_slots=int(pslots_val) if pslots_val is not None else None,
                 optimizer_kwargs=opt_kw,
                 model_kwargs=mod_kw,
                 extra_args=base_extra_args + list(item.get("extra_args") or []),

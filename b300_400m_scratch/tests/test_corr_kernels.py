@@ -714,3 +714,80 @@ def test_triton_drm_s4_and_mf_bank_autocast_and_channels_last_weight_strides() -
     assert res["f_warp_mf"].dtype == torch.bfloat16 and res["p_warp_mf"].dtype == torch.bfloat16
     sum(v.float().mean() for v in res.values()).backward()
     assert phi.grad is not None and torch.isfinite(phi.grad).all()
+
+
+# =============================================================================
+# 5. Gen 6E S7: Variable-Aspect & Fullgraph Compile for Local4DCorr / AnchorCV2 / BwdWarp
+# =============================================================================
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("grid_hw,T", [((20, 30), 8), ((30, 54), 4), ((16, 16), 16)])
+def test_s7_corr_kernels_variable_aspect_and_fullgraph_compile(
+    grid_hw: tuple[int, int], T: int
+) -> None:
+    """Verify S7 TC Local4DCorr, T-split SFU-exp2 AnchorCV2 & AnchorBwdWarp on non-square/T=16 + fullgraph compile."""
+    device = torch.device("cuda")
+    torch.manual_seed(941 + T)
+    B, C = 2, 192
+    Hp, Wp = grid_hw
+    N = Hp * Wp
+
+    # 1. Local4DCorr variable-aspect FP32 parity + fullgraph BF16 compile
+    a = F.normalize(torch.randn(B, T, Hp, Wp, C, device=device), dim=-1)
+    a_r, a_t = a.clone().requires_grad_(True), a.clone().requires_grad_(True)
+    c4_r, c2_r = local_4d_corr_pytorch(a_r, None, radius=3, return_c2d=True)
+    c4_t, c2_t = triton_local_4d_corr(a_t, None, radius=3, return_c2d=True)
+    assert _rel_l2(c4_t, c4_r) < 5e-5 and _rel_l2(c2_t, c2_r) < 5e-5
+    g4, g2 = torch.randn_like(c4_r), torch.randn_like(c2_r)
+    ((c4_r * g4).sum() + (c2_r * g2).sum()).backward()
+    ((c4_t * g4).sum() + (c2_t * g2).sum()).backward()
+    assert _rel_l2(a_t.grad, a_r.grad) < 5e-5
+
+    # 2. AnchorCV2 & AnchorBwdWarp variable-aspect + T=16 parity
+    q = F.normalize(torch.randn(B, T, N, C, device=device), dim=-1)
+    k = F.normalize(torch.randn(B, N, C, device=device), dim=-1)
+    m0 = torch.zeros(B, N, 2, device=device)
+    m0[:, : N // 4, :] = 1.0
+    y_ds = (torch.rand(B, T, N, device=device) > 0.7).float()
+
+    q_r, k_r = q.clone().requires_grad_(True), k.clone().requires_grad_(True)
+    q_t, k_t = q.clone().requires_grad_(True), k.clone().requires_grad_(True)
+    sc_r = torch.tensor(12.0, device=device, requires_grad=True)
+    sc_t = torch.tensor(12.0, device=device, requires_grad=True)
+    zd_r = torch.tensor(4.0, device=device, requires_grad=True)
+    zd_t = torch.tensor(4.0, device=device, requires_grad=True)
+
+    o_r = anchor_cost_volume_v2_pytorch(q_r, k_r, m0, zd_r, sc_r, grid_hw=grid_hw, compute_f_warp=True, use_dual_softmax_cycle=True, return_aux_maps=True, target_masks_ds=y_ds)
+    o_t = triton_anchor_cost_volume_v2(q_t, k_t, m0, zd_t, sc_t, grid_hw=grid_hw, compute_f_warp=True, use_dual_softmax_cycle=True, return_aux_maps=True, target_masks_ds=y_ds)
+    for key in ("p_warp", "f_warp", "u_flow", "p_cycle", "occ_stats"):
+        assert _rel_l2(o_t[key], o_r[key]) < 2e-4
+    assert _rel_l2(o_t["aux_maps"]["p_bwd"], o_r["aux_maps"]["p_bwd"]) < 2e-4
+
+    loss_r = o_r["p_warp"].square().mean() + o_r["f_warp"].square().mean() + o_r["aux_maps"]["p_bwd"].square().mean()
+    loss_t = o_t["p_warp"].square().mean() + o_t["f_warp"].square().mean() + o_t["aux_maps"]["p_bwd"].square().mean()
+    loss_r.backward()
+    loss_t.backward()
+    assert _rel_l2(q_t.grad, q_r.grad) < 5e-4 and _rel_l2(k_t.grad, k_r.grad) < 5e-4
+    assert _rel_l2(sc_t.grad, sc_r.grad) < 5e-4 and _rel_l2(zd_t.grad, zd_r.grad) < 5e-4
+
+    # 3. Fullgraph torch.compile(BF16) on (20, 30)
+    if grid_hw == (20, 30):
+        fn_l4 = torch.compile(lambda x: triton_local_4d_corr(x, radius=3), fullgraph=True)
+        ab = a.bfloat16().clone().requires_grad_(True)
+        y_l4 = fn_l4(ab)
+        y_l4.float().square().mean().backward()
+        assert ab.grad is not None and torch.isfinite(ab.grad).all()
+
+        fn_acv = torch.compile(
+            lambda qq, kk, mm, zz, ss, yy: triton_anchor_cost_volume_v2(
+                qq, kk, mm, zz, ss, grid_hw=grid_hw, compute_f_warp=True, use_dual_softmax_cycle=True, target_masks_ds=yy
+            )["p_warp"],
+            fullgraph=True,
+        )
+        qb, kb = q.bfloat16().clone().requires_grad_(True), k.bfloat16().clone().requires_grad_(True)
+        zb = torch.tensor(4.0, device=device, requires_grad=True)
+        sb = torch.tensor(12.0, device=device, requires_grad=True)
+        out_acv = fn_acv(qb, kb, m0, zb, sb, y_ds)
+        out_acv.float().square().mean().backward()
+        assert qb.grad is not None and kb.grad is not None and torch.isfinite(qb.grad).all()

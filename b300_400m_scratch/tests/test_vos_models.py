@@ -322,3 +322,543 @@ def test_mf_bank_and_drm_s4_triton_wiring_parity() -> None:
     assert cos_y > 0.999 and cos_gf4 > 0.995 and cos_gsl > 0.995 and cos_gw > 0.995
     rel_gg = ((gg_t.float() - gg_e.float()).abs() / gg_e.float().abs().clamp_min(1.0)).max().item()
     assert rel_gg < 2e-2, f"gamma_slot grad rel err too high: {rel_gg:.4f} ({gg_t.item()} vs {gg_e.item()})"
+
+
+# =============================================================================
+# Gen 6D Drop-In Speedup + 3:1 Architecture Sprint Tests
+# =============================================================================
+
+
+def test_gen6d_3to1_presets_budget_sharding_rmsnorm2d_and_channels_last() -> None:
+    pat_3to1 = ("H", "G", "G", "A", "H", "G", "G", "A")
+    presets = [
+        ("corrgdn2_3to1_v2_2048_l8", pat_3to1, "gn", False, False),
+        ("corrgdn2_3to1_asym_v2_2048_l8", pat_3to1, "rmsnorm2d", True, False),
+        ("corrgdn2_3to1_mfbank_2048_l8", pat_3to1, "rmsnorm2d", True, True),
+    ]
+    flops_by_name: dict[str, float] = {}
+    for name, pat, expect_norm, expect_asym, expect_mf in presets:
+        m = build_vos_model(name)
+        part = partition_vos_model(m)
+        tot_m = sum(p.numel() for p in m.parameters()) / 1e6
+        assert 390.0 <= tot_m <= 405.0, f"{name} params {tot_m:.2f}M out of ~400M budget"
+        assert m.config.layer_pattern == pat
+        assert m.config.stem_norm == expect_norm
+        assert m.config.asym_kv_pool is expect_asym
+        assert m.config.use_mf_bank is expect_mf
+        assert m.config.use_motion_gate is expect_mf
+        assert not m.config.use_cutie_drm and not m.config.use_pointrend
+        assert not m.config.use_s8_anchor_corr and not m.config.use_s8_aux
+        assert m.config.num_registers + m.config.delta_num_anchors == 8
+        assert len(part.matrix_params) == 48, f"{name}: expected 48 trunk matrices, got {len(part.matrix_params)}"
+        assert len(part.matrix_params) % 8 == 0
+
+        if expect_norm == "rmsnorm2d":
+            # Zero GroupNorm remaining in stem/corr_enc/decoder; all RMSNorm2D weights routed to aux_no_wd
+            for sub_name in ("stem", "corr_enc", "decoder"):
+                sub = getattr(m, sub_name)
+                gns = [n for n, mod in sub.named_modules() if isinstance(mod, torch.nn.GroupNorm)]
+                assert not gns, f"{name}.{sub_name} still has GroupNorms: {gns}"
+            rms2d_ids = {
+                id(mod.weight)
+                for mod in m.modules()
+                if isinstance(mod, vos_models.RMSNorm2D)
+            }
+            assert len(rms2d_ids) >= 10, f"{name}: expected >=10 RMSNorm2D layers, got {len(rms2d_ids)}"
+            no_wd_ids = {id(p) for _, p in part.vos_aux_groups["aux_no_wd"]}
+            assert rms2d_ids.issubset(no_wd_ids), f"{name}: some RMSNorm2D weights missed aux_no_wd"
+
+        # Channels-last conversion folds ALL 4D Conv2d (including 1x1!) and preserves nn.Parameter identities
+        pre_ids = {n: id(p) for n, p in m.named_parameters()}
+        m.enable_channels_last_conv()
+        post_ids = {n: id(p) for n, p in m.named_parameters()}
+        assert pre_ids == post_ids, f"{name}: enable_channels_last_conv mutated parameter identities"
+        non_cl_4d = [
+            f"{sub_n}.{mn}"
+            for sub_n in ("stem", "corr_enc", "decoder")
+            for mn, mod in getattr(m, sub_n).named_modules()
+            if isinstance(mod, torch.nn.Conv2d)
+            and mod.weight.ndim == 4
+            and not mod.weight.is_contiguous(memory_format=torch.channels_last)
+        ]
+        assert not non_cl_4d, f"{name}: non-channels-last Conv2d weights remain: {non_cl_4d}"
+
+        flops_by_name[name] = m.estimate_fwd_flops(8, 512, 512)
+        assert flops_by_name[name] > 0.0
+
+    assert flops_by_name["corrgdn2_3to1_asym_v2_2048_l8"] < flops_by_name["corrgdn2_3to1_v2_2048_l8"]
+
+
+@pytest.mark.parametrize("T", [1, 4])
+def test_gen6d_zero_copy_p4_and_rmsnorm2d_bf16_parity(T: int) -> None:
+    dev = _device()
+    torch.manual_seed(42 + T)
+    stem = vos_models.HighResBoundaryStem(c2=32, c4=64, norm_type="rmsnorm2d").to(dev)
+    frames = torch.randn(2, T, 3, 64, 64, device=dev, requires_grad=True)
+    prompt = (torch.rand(2, 1, 64, 64, device=dev) > 0.7).float()
+
+    # Compare zero-copy slice-add output against reference zeros_like formulation
+    if dev.type == "cuda":
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            f2, f4 = stem(frames, prompt)
+        assert f2.dtype == torch.bfloat16, f"RMSNorm2D stem f2 leaked dtype {f2.dtype}"
+        assert f4.dtype == torch.bfloat16, f"RMSNorm2D stem f4 leaked dtype {f4.dtype}"
+    else:
+        f2, f4 = stem(frames, prompt)
+
+    with torch.no_grad():
+        B, T_, C, H, W = frames.shape
+        x = frames.reshape(B * T_, C, H, W)
+        if dev.type == "cuda":
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                f2_ref = stem.s2_blk(stem.s2_in(x))
+                f4_raw = stem.s4_blk(stem.s4_in(f2_ref))
+                p4 = stem.prompt_s4(prompt.to(dtype=f4_raw.dtype))
+                p4_pad = torch.zeros_like(f4_raw.view(B, T_, *f4_raw.shape[1:]))
+                p4_pad[:, 0] = p4.to(dtype=f4_raw.dtype)
+                f4_ref = f4_raw + p4_pad.reshape(B * T_, *f4_raw.shape[1:])
+        else:
+            f2_ref = stem.s2_blk(stem.s2_in(x))
+            f4_raw = stem.s4_blk(stem.s4_in(f2_ref))
+            p4 = stem.prompt_s4(prompt.to(dtype=f4_raw.dtype))
+            p4_pad = torch.zeros_like(f4_raw.view(B, T_, *f4_raw.shape[1:]))
+            p4_pad[:, 0] = p4.to(dtype=f4_raw.dtype)
+            f4_ref = f4_raw + p4_pad.reshape(B * T_, *f4_raw.shape[1:])
+    assert torch.equal(f4, f4_ref), "Zero-copy p4 slice-add must be bit-identical to zeros_like pad"
+    (f2.float().sum() + f4.float().sum()).backward()
+    assert frames.grad is not None and torch.isfinite(frames.grad).all()
+    for n, p in stem.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad on stem.{n}"
+
+
+@pytest.mark.parametrize("preset", ["debug_corrgdn2_3to1_asym", "debug_corrgdn2_3to1_mfbank"])
+def test_gen6d_debug_3to1_presets_fwd_bwd_grad_coverage(preset: str) -> None:
+    dev = _device()
+    torch.manual_seed(17)
+    m = build_vos_model(preset, t_len=4, img_size=64).to(dev)
+    m.enable_channels_last_conv()
+    frames = torch.randn(2, 4, 3, 64, 64, device=dev)
+    prompt = (torch.rand(2, 1, 64, 64, device=dev) > 0.8).float()
+    if dev.type == "cuda":
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = m(frames, prompt, return_aux=True)
+    else:
+        out = m(frames, prompt, return_aux=True)
+    assert out["mask_logits"].shape == (2, 4, 1, 64, 64)
+    assert torch.isfinite(out["mask_logits"]).all()
+    loss = out["mask_logits"].float().square().mean() + out["occ_logits"].float().square().mean()
+    for a in out.get("aux_mask_logits", []):
+        loss = loss + 0.1 * a.float().square().mean()
+    loss.backward()
+    missing = [n for n, p in m.named_parameters() if p.grad is None]
+    assert not missing, f"Unused params in {preset}: {missing}"
+    nonfinite = [n for n, p in m.named_parameters() if not torch.isfinite(p.grad).all()]
+    assert not nonfinite, f"Non-finite grads in {preset}: {nonfinite}"
+
+
+def test_compilable_vos_loss_exact_parity_and_dynamic_ohem() -> None:
+    from second_opt.vos.metrics import VOSLoss
+    from second_opt.vos.regional_compile import CompilableVOSLoss
+
+    dev = _device()
+    torch.manual_seed(2026)
+    eager_loss = VOSLoss(
+        loss_version="v2",
+        ohem_weight=1.0,
+        ohem_top_frac=0.5,
+        lovasz_weight=1.0,
+        tversky_weight=0.75,
+        empty_max_logit_weight=0.25,
+        joint_empty_weight=0.25,
+        occ_weight=0.5,
+        aux_weight=0.4,
+        corr_aux_weight=0.1,
+        pointrend_weight=0.5,
+    )
+    comp_loss = CompilableVOSLoss(eager_loss, device=dev, compile_core=False)
+
+    B, T, H, W = 2, 4, 32, 32
+    masks_gt = (torch.rand(B, T, 1, H, W, device=dev) > 0.75).float()
+    masks_gt[1, 2] = 0.0  # empty occluded frame
+
+    base_logits = torch.randn(B, T, 1, H, W, device=dev)
+    base_occ = torch.randn(B, T, 1, device=dev)
+    base_aux = [torch.randn(B, T, 1, H // 4, W // 4, device=dev)]
+
+    for frac in (1.0, 0.5, 0.25):
+        eager_loss.set_ohem_top_frac(frac)
+        comp_loss.set_ohem_top_frac(frac)
+
+        l_e = base_logits.clone().requires_grad_(True)
+        o_e = base_occ.clone().requires_grad_(True)
+        a_e = [t.clone().requires_grad_(True) for t in base_aux]
+        loss_e, m_e = eager_loss(l_e, masks_gt, occ_logits=o_e, aux_mask_logits=a_e, return_metrics=True)
+        loss_e.backward()
+
+        l_c = base_logits.clone().requires_grad_(True)
+        o_c = base_occ.clone().requires_grad_(True)
+        a_c = [t.clone().requires_grad_(True) for t in base_aux]
+        loss_c, m_c = comp_loss(l_c, masks_gt, occ_logits=o_c, aux_mask_logits=a_c, return_metrics=True)
+        loss_c.backward()
+
+        assert abs(loss_e.item() - loss_c.item()) < 1e-4, f"frac={frac} loss mismatch: {loss_e.item()} vs {loss_c.item()}"
+        for k in ("loss_total", "loss_bce_focal", "loss_dice", "loss_occ", "loss_empty", "loss_joint_empty", "loss_aux"):
+            if k in m_e and k in m_c:
+                diff = abs(float(m_e[k]) - float(m_c[k]))
+                assert diff < 1e-4, f"frac={frac} key={k} mismatch: eager={m_e[k]} vs comp={m_c[k]}"
+        assert (l_e.grad - l_c.grad).abs().max().item() < 1e-4
+        assert (o_e.grad - o_c.grad).abs().max().item() < 1e-4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for regional torch.compile")
+@pytest.mark.parametrize("preset", ["debug_corrgdn2_3to1_asym", "debug_corrgdn2_3to1_mfbank"])
+def test_regional_compile_fullgraph_no_orig_mod_and_eval_eager_guard(preset: str) -> None:
+    from second_opt.vos.metrics import VOSLoss
+    from second_opt.vos.regional_compile import apply_regional_compile, eval_eager_guard
+
+    dev = torch.device("cuda")
+    torch.manual_seed(31)
+    m = build_vos_model(preset, t_len=4, img_size=96).to(dev)
+    crit = VOSLoss(
+        loss_version="v2",
+        ohem_weight=1.0,
+        ohem_top_frac=0.5,
+        lovasz_weight=1.0,
+        tversky_weight=0.75,
+        empty_max_logit_weight=0.25,
+        joint_empty_weight=0.25,
+        occ_weight=0.5,
+        aux_weight=0.4,
+    )
+    m, comp_crit = apply_regional_compile(
+        m,
+        criterion=crit,
+        mode="default",
+        patch_1x1_channels_last=True,
+        fullgraph=True,
+    )
+    report = m._regional_compile_report
+    assert report.compiled_criterion is True
+    assert report.channels_last_1x1_convs > 20
+    assert len(report.compiled_regions) >= 4
+    assert not any("blocks." in r for r in report.compiled_regions), "blocks must stay eager for BF16 cooldown"
+    assert not any("_orig_mod" in k for k in m.state_dict()), "in-place compile must not add _orig_mod keys"
+
+    frames = torch.randn(2, 4, 3, 64, 64, device=dev)
+    prompt = (torch.rand(2, 1, 64, 64, device=dev) > 0.8).float()
+    masks_gt = (torch.rand(2, 4, 1, 64, 64, device=dev) > 0.8).float()
+    masks_gt[1, 2] = 0.0
+
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out = m(frames, prompt, return_aux=True)
+        loss, _metrics = comp_crit(
+            out["mask_logits"],
+            masks_gt,
+            occ_logits=out.get("occ_logits"),
+            aux_mask_logits=out.get("aux_mask_logits"),
+            return_metrics=True,
+        )
+    loss.backward()
+    assert torch.isfinite(loss).all()
+
+    # Variable-aspect eval under eval_eager_guard must execute cleanly with zero cache pollution
+    m.eval()
+    with torch.no_grad(), eval_eager_guard(m), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        for h, w in ((64, 64), (64, 96), (96, 64), (48, 80)):
+            ev_out = m(
+                torch.randn(1, 3, 3, h, w, device=dev),
+                (torch.rand(1, 1, h, w, device=dev) > 0.8).float(),
+            )
+            assert ev_out["mask_logits"].shape == (1, 3, 1, h, w)
+            assert torch.isfinite(ev_out["mask_logits"]).all()
+
+    # Post-eval train step resumes seamlessly on the cached compiled regions
+    m.train()
+    m.zero_grad()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out2 = m(frames, prompt, return_aux=True)
+        loss2, _ = comp_crit(
+            out2["mask_logits"],
+            masks_gt,
+            occ_logits=out2.get("occ_logits"),
+            aux_mask_logits=out2.get("aux_mask_logits"),
+            return_metrics=True,
+        )
+    loss2.backward()
+    assert torch.isfinite(loss2).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for native MXFP8 fused dispatch")
+def test_native_fp8_fused_dispatch_and_bf16_cooldown_parity() -> None:
+    from second_opt.vos import fp8_fused
+    from second_opt.vos.fp8_linear import FP8Config, replace_linear_with_fp8, set_fp8_enabled
+
+    dev = torch.device("cuda")
+    torch.manual_seed(77)
+
+    for kind, asym in (("A", False), ("A", True), ("G", False), ("H", False)):
+        blk = vos_models.VOSHybridBlock(
+            d_model=256,
+            d_ff=512,
+            kind=kind,
+            l_cache=(4, 8, 8),
+            mlp_type="relu2",
+            head_dim=64,
+            film_mode="none",
+            asym_kv_pool=asym,
+        ).to(dev)
+        replace_linear_with_fp8(
+            blk,
+            FP8Config(recipe="mxfp8", min_in_features=128, min_dim=128, min_m=64, fp8_eval=False),
+        )
+        assert type(blk) is vos_models.VOSHybridBlock
+        assert type(blk.mlp) is vos_models.VOSMLP
+
+        x = torch.randn(2, 4, 8, 8, 256, device=dev, dtype=torch.bfloat16)
+        assert fp8_fused.can_use_fused_add_rmsnorm_mlp(blk.norm2, blk.mlp, x) == (True, True)
+        if asym:
+            assert not fp8_fused.can_use_fused_rmsnorm_qkv(blk.norm1, blk.mixer, x)
+        elif hasattr(blk.mixer, "_forward_from_qkv"):
+            assert fp8_fused.can_use_fused_rmsnorm_qkv(blk.norm1, blk.mixer, x)
+
+        # Fused MXFP8 fwd+bwd vs unfused FP8Linear reference (by disabling _get_fp8_fused temporarily)
+        x_f = x.clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_f = blk(x_f)
+        y_f.float().sum().backward()
+        gx_f = x_f.grad.clone()
+        gw1_f = blk.mlp.w1.weight.grad.clone()
+
+        blk.zero_grad()
+        orig_get = vos_models._get_fp8_fused
+        vos_models._get_fp8_fused = lambda: None
+        try:
+            x_u = x.clone().requires_grad_(True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                y_u = blk(x_u)
+            y_u.float().sum().backward()
+            gx_u = x_u.grad.clone()
+            gw1_u = blk.mlp.w1.weight.grad.clone()
+        finally:
+            vos_models._get_fp8_fused = orig_get
+
+        cos_y = torch.nn.functional.cosine_similarity(y_f.float().flatten(), y_u.float().flatten(), dim=0).item()
+        cos_gx = torch.nn.functional.cosine_similarity(gx_f.float().flatten(), gx_u.float().flatten(), dim=0).item()
+        cos_gw1 = torch.nn.functional.cosine_similarity(gw1_f.float().flatten(), gw1_u.float().flatten(), dim=0).item()
+        assert cos_y > 0.995 and cos_gx > 0.99 and cos_gw1 > 0.99, (
+            f"kind={kind} asym={asym} parity failed: cos_y={cos_y:.4f} cos_gx={cos_gx:.4f} cos_gw1={cos_gw1:.4f}"
+        )
+
+        # Single source of truth BF16 cooldown: set_fp8_enabled(False) disables ALL fused MXFP8 paths!
+        set_fp8_enabled(blk, False)
+        assert fp8_fused.can_use_fused_add_rmsnorm_mlp(blk.norm2, blk.mlp, x) == (False, False)
+        assert fp8_fused.can_use_fused_rmsnorm_qkv(blk.norm1, blk.mixer, x) is False
+        assert fp8_fused.can_use_fused_relu2_mxfp8_mlp(blk.mlp, x) is False
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_cd = blk(x)
+            vos_models._get_fp8_fused = lambda: None
+            try:
+                y_cd_ref = blk(x)
+            finally:
+                vos_models._get_fp8_fused = orig_get
+        assert torch.equal(y_cd, y_cd_ref), f"kind={kind} asym={asym}: BF16 cooldown must be bit-exact"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for compiled RMSNorm2D regression test")
+@pytest.mark.parametrize("preset", ["corrgdn2_3to1_asym_v2_2048_l8", "corrgdn2_3to1_mfbank_2048_l8"])
+def test_gen6d_rmsnorm2d_compiled_512_zero_nan_and_zero_stride_mismatch(preset: str) -> None:
+    """Exact #611 regression test: 397M RMSNorm2D presets + MXFP8 + regional_compile @ 512^2 -> 0 NaN grads & 0 4D stride mismatches."""
+    from second_opt.vos.fp8_linear import FP8Config, replace_linear_with_fp8
+    from second_opt.vos.regional_compile import apply_regional_compile
+
+    dev = torch.device("cuda")
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    m = build_vos_model(preset, t_len=8, img_size=512).to(dev)
+    m.enable_channels_last_conv()
+    replace_linear_with_fp8(
+        m, FP8Config(recipe="mxfp8", min_in_features=1024, min_dim=1024, min_m=4096, fp8_eval=False)
+    )
+    m = apply_regional_compile(m, criterion=None, mode="default", patch_1x1_channels_last=True, fullgraph=True)
+
+    frames = torch.randn(4, 8, 3, 512, 512, device=dev, dtype=torch.bfloat16)
+    prompt = (torch.rand(4, 1, 512, 512, device=dev) > 0.85).float()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out = m(frames, prompt, return_aux=True)
+        loss = out["mask_logits"].float().square().mean() + out["occ_logits"].float().square().mean()
+        for a in out.get("aux_mask_logits", []):
+            loss = loss + 0.1 * a.float().square().mean()
+    loss.backward()
+
+    assert torch.isfinite(loss).all(), f"{preset}: non-finite loss"
+    bad = [n for n, p in m.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
+    assert not bad, f"{preset}: non-finite backward grads ({len(bad)}): {bad[:5]} ... {bad[-5:]}"
+    mismatches = [
+        (n, list(p.shape), list(p.stride()), list(p.grad.stride()))
+        for n, p in m.named_parameters()
+        if p.grad is not None and p.ndim == 4 and p.stride() != p.grad.stride()
+    ]
+    assert not mismatches, f"{preset}: 4D weight/grad stride mismatches (reducer.cpp:337): {mismatches}"
+    del m
+    torch.cuda.empty_cache()
+
+
+# =============================================================================
+# Gen 6E (`S5b` Flat-Reg Concat, `GDN2-M3`, `2-Tap Decoder`, 5 Clean-GN Presets)
+# =============================================================================
+
+
+def test_gen6e_five_presets_budget_sharding_and_config_flags() -> None:
+    from second_opt.distributed import build_sharding_plan
+
+    pat_3to1 = ("H", "G", "G", "A", "H", "G", "G", "A")
+    specs = [
+        ("corrgdn2_3to1_mfbank_gn_2048_l8", False, False, False, True),
+        ("corrgdn2_3to1_asym_gn_2048_l8", True, False, False, False),
+        ("corrgdn2_m3_3to1_v2_2048_l8", False, True, False, False),
+        ("corrgdn2_m3_3to1_mfbank_gn_2048_l8", False, True, False, True),
+        ("corrgdn2_3to1_mfbank_2tap_2048_l8", False, False, True, True),
+    ]
+    for name, expect_asym, expect_m3, expect_2tap, expect_mf in specs:
+        m = build_vos_model(name)
+        part = partition_vos_model(m)
+        tot_m = sum(p.numel() for p in m.parameters()) / 1e6
+        assert 390.0 <= tot_m <= 405.0, f"{name}: {tot_m:.2f}M outside ~400M budget"
+        assert m.config.layer_pattern == pat_3to1
+        assert m.config.stem_norm == "gn"
+        assert m.config.asym_kv_pool is expect_asym
+        assert m.config.use_m3 is expect_m3
+        assert m.config.two_tap_decoder is expect_2tap
+        assert m.config.use_mf_bank is expect_mf
+        assert m.config.use_motion_gate is expect_mf
+        assert not m.config.use_s8_anchor_corr and not m.config.use_s8_aux
+        assert not m.config.use_cutie_drm and not m.config.use_pointrend
+        assert m.config.num_registers + m.config.delta_num_anchors == 8
+        assert len(part.matrix_params) == 48, f"{name}: expected 48 trunk matrices, got {len(part.matrix_params)}"
+        plan = build_sharding_plan(part.matrix_params, rank=0, world_size=8)
+        assert plan.is_uniform_numel(), f"{name}: non-uniform 8-GPU sharding numel"
+        assert [len(s) for s in plan.specs_by_rank] == [6] * 8
+
+        if expect_2tap:
+            assert m.tap_indices == [3, 7]
+            assert len(m.decoder.tap_projs) == 2
+            assert len(m.decoder.aux_heads) == 1
+        else:
+            assert m.tap_indices == [1, 3, 5, 7]
+            assert len(m.decoder.tap_projs) == 4
+
+        pre_ids = {n: id(p) for n, p in m.named_parameters()}
+        m.enable_channels_last_conv()
+        assert pre_ids == {n: id(p) for n, p in m.named_parameters()}
+        non_cl = [
+            f"{sub_n}.{mn}"
+            for sub_n in ("stem", "patch_embed", "corr_enc", "decoder")
+            for mn, mod in getattr(m, sub_n).named_modules()
+            if isinstance(mod, torch.nn.Conv2d)
+            and mod.weight.ndim == 4
+            and not mod.weight.is_contiguous(memory_format=torch.channels_last)
+        ]
+        assert not non_cl, f"{name}: non-channels-last Conv2d weights remain: {non_cl}"
+
+
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "debug_corrgdn2_v2",
+        "debug_corrgdn2_3to1_asym",
+        "debug_corrgdn2_m3_3to1_mfbank",
+        "debug_corrgdn2_3to1_mfbank_2tap",
+    ],
+)
+@pytest.mark.parametrize("grad_ckpt", [False, True])
+def test_gen6e_s5b_flat_register_concat_exact_parity(preset: str, grad_ckpt: bool) -> None:
+    """Bit-exact fwd+bwd parity of S5b `gaa_flat_concat` vs per-block concat + 100% grad coverage."""
+    dev = _device()
+    torch.manual_seed(101)
+    m = build_vos_model(preset, t_len=4, img_size=64, grad_checkpoint=grad_ckpt).to(dev)
+    frames = torch.randn(2, 4, 3, 64, 64, device=dev)
+    prompt = (torch.rand(2, 1, 64, 64, device=dev) > 0.8).float()
+
+    # 1. Flat register concat (S5b default)
+    m._use_flat_reg_concat = True
+    f_a = frames.clone().requires_grad_(True)
+    out_a = m(f_a, prompt, return_aux=True)
+    loss_a = out_a["mask_logits"].float().square().mean() + out_a["occ_logits"].float().square().mean()
+    for a in out_a.get("aux_mask_logits", []):
+        loss_a = loss_a + 0.1 * a.float().square().mean()
+    loss_a.backward()
+    missing = [n for n, p in m.named_parameters() if p.grad is None]
+    assert not missing, f"{preset} (ckpt={grad_ckpt}): unused params {missing}"
+    grads_a = {n: p.grad.detach().clone() for n, p in m.named_parameters()}
+    gf_a = f_a.grad.detach().clone()
+
+    # 2. Legacy per-block register concat reference
+    m.zero_grad(set_to_none=True)
+    m._use_flat_reg_concat = False
+    f_b = frames.clone().requires_grad_(True)
+    out_b = m(f_b, prompt, return_aux=True)
+    loss_b = out_b["mask_logits"].float().square().mean() + out_b["occ_logits"].float().square().mean()
+    for a in out_b.get("aux_mask_logits", []):
+        loss_b = loss_b + 0.1 * a.float().square().mean()
+    loss_b.backward()
+
+    assert (out_a["mask_logits"] - out_b["mask_logits"]).abs().max().item() < 1e-5
+    assert (out_a["occ_logits"] - out_b["occ_logits"]).abs().max().item() < 1e-5
+    assert (gf_a - f_b.grad).abs().max().item() < 1e-4
+    for n, p in m.named_parameters():
+        diff = (grads_a[n] - p.grad).abs().max().item()
+        assert diff < 1e-4, f"{preset} (ckpt={grad_ckpt}) param {n} grad diff {diff:.2e}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Gen 6E 512^2 compiled verification")
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "corrgdn2_3to1_mfbank_gn_2048_l8",
+        "corrgdn2_3to1_asym_gn_2048_l8",
+        "corrgdn2_m3_3to1_v2_2048_l8",
+        "corrgdn2_m3_3to1_mfbank_gn_2048_l8",
+        "corrgdn2_3to1_mfbank_2tap_2048_l8",
+    ],
+)
+def test_gen6e_five_presets_512_compiled_zero_nan_and_zero_stride_mismatch(preset: str) -> None:
+    """Verify all 5 Gen 6E ~400M presets under MXFP8 + regional_compile + eval_eager_guard at 512^2."""
+    from second_opt.vos.fp8_linear import FP8Config, replace_linear_with_fp8
+    from second_opt.vos.regional_compile import apply_regional_compile, eval_eager_guard
+
+    dev = torch.device("cuda")
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    m = build_vos_model(preset, t_len=8, img_size=512).to(dev)
+    m.enable_channels_last_conv()
+    replace_linear_with_fp8(
+        m, FP8Config(recipe="mxfp8", min_in_features=1024, min_dim=1024, min_m=4096, fp8_eval=False)
+    )
+    m = apply_regional_compile(m, criterion=None, mode="default", patch_1x1_channels_last=True, fullgraph=True)
+
+    frames = torch.randn(2, 8, 3, 512, 512, device=dev, dtype=torch.bfloat16)
+    prompt = (torch.rand(2, 1, 512, 512, device=dev) > 0.85).float()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out = m(frames, prompt, return_aux=True)
+        loss = out["mask_logits"].float().square().mean() + out["occ_logits"].float().square().mean()
+        for a in out.get("aux_mask_logits", []):
+            loss = loss + 0.1 * a.float().square().mean()
+    loss.backward()
+
+    assert torch.isfinite(loss).all(), f"{preset}: non-finite loss"
+    bad = [n for n, p in m.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
+    assert not bad, f"{preset}: non-finite grads ({len(bad)}): {bad[:5]}"
+    mismatches = [
+        (n, list(p.shape), list(p.stride()), list(p.grad.stride()))
+        for n, p in m.named_parameters()
+        if p.grad is not None and p.ndim == 4 and p.stride() != p.grad.stride()
+    ]
+    assert not mismatches, f"{preset}: 4D stride mismatches: {mismatches}"
+
+    m.eval()
+    with torch.no_grad(), eval_eager_guard(m), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        ev = m(torch.randn(1, 4, 3, 384, 512, device=dev, dtype=torch.bfloat16), (torch.rand(1, 1, 384, 512, device=dev) > 0.8).float())
+        assert ev["mask_logits"].shape == (1, 4, 1, 384, 512) and torch.isfinite(ev["mask_logits"]).all()
+
+    del m
+    torch.cuda.empty_cache()

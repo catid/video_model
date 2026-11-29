@@ -46,6 +46,8 @@ from second_opt.distributed import ShardingPlan
 from second_opt.model import ParameterPartition
 from second_opt.optimizers.common import (
     StepTimingRecorder,
+    _EventGuardedPinnedRing,
+    _safe_scale_tensor,
     build_hybrid_matrix_optimizer,
     exact_eigh_power,
     fill_ortho_rademacher_philox_,
@@ -59,6 +61,7 @@ from second_opt.optimizers.common import (
     fused_okls_nesterov_,
     fused_okls_param_update_,
     fused_sym_rankk_ema_,
+    is_flat_contiguous,
     matrix_shape_2d,
     orthogonalize_sketch_columns_,
     param_as_2d,
@@ -77,7 +80,165 @@ from second_opt.optimizers.it_cancels import (
 )
 from second_opt.train import HybridOptimizer, register_optimizer
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:  # pragma: no cover
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
+
 _MATRIX_TIMING_KEYS = ("stats_ms", "decomp_ms", "apply_ms")
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _okls_stack_scale_kernel(
+        G_ptrs_ptr,
+        Dst_ptrs_ptr,
+        Sizes_ptr,
+        BlkTIdx_ptr,
+        BlkOff_ptr,
+        ClipScale_ptr,
+        BLOCK: tl.constexpr,
+    ):
+        """1-launch fused OKLS grad stack + Pass-1 `clip_scale` multiply (zero extra HBM pass)."""
+        pid = tl.program_id(0)
+        t_idx = tl.load(BlkTIdx_ptr + pid)
+        start = tl.load(BlkOff_ptr + pid)
+        n_el = tl.load(Sizes_ptr + t_idx)
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < n_el
+        scale = tl.load(ClipScale_ptr)
+        src_ptr = tl.load(G_ptrs_ptr + t_idx).to(tl.pointer_type(tl.float32))
+        dst_ptr = tl.load(Dst_ptrs_ptr + t_idx).to(tl.pointer_type(tl.float32))
+        g = tl.load(src_ptr + offs, mask=mask, other=0.0)
+        g_scaled = tl.where(scale == 0.0, 0.0, g * scale)
+        tl.store(dst_ptr + offs, g_scaled, mask=mask)
+
+    @triton.jit
+    def _okls_syrk_ema_epilogue_kernel(
+        S_ptr,      # (M, R, R) FP32 in-place
+        T_ptr,      # (M, R, R) FP32 from cuBLAS bmm(Y, Y.mT)
+        Alpha_ptr,  # (M,) FP32 per-matrix alpha_vec
+        beta,
+        diag_add,
+        R,
+        BLOCK: tl.constexpr,
+    ):
+        """Fused symmetric covariance EMA epilogue: `S = beta * S + alpha[m] * T + diag_add * I`."""
+        pid_b = tl.program_id(0)
+        pid_m = tl.program_id(1).to(tl.int64)
+        alpha = tl.load(Alpha_ptr + pid_m)
+        r64 = tl.full((), R, tl.int64)
+        rr = r64 * r64
+        offs = pid_b.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        mask = offs < rr
+        base = pid_m * rr + offs
+        sv = tl.load(S_ptr + base, mask=mask, other=0.0)
+        tv = tl.load(T_ptr + base, mask=mask, other=0.0)
+        row = offs // r64
+        col = offs - row * r64
+        out = beta * sv + alpha * tv + tl.where(row == col, diag_add, 0.0)
+        tl.store(S_ptr + base, out, mask=mask)
+
+
+class _CachedOKLSGradStackScaler:
+    """Cached 1-launch Triton grad stack + `clip_scale` multiply using a 64-slot pinned ring."""
+
+    def __init__(self, device: torch.device, block_size: int = 4096) -> None:
+        dev = torch.device(device)
+        if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+            dev = torch.device("cuda", torch.cuda.current_device())
+        self.device = dev
+        self.block_size = int(block_size)
+        self._cached_key: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+        self._cached_g_ptrs: tuple[int, ...] | None = None
+        self._total_blocks: int = 0
+        self._g_ptrs_dev: torch.Tensor | None = None
+        self._dst_ptrs_dev: torch.Tensor | None = None
+        self._sizes_dev: torch.Tensor | None = None
+        self._blk_tidx_dev: torch.Tensor | None = None
+        self._blk_off_dev: torch.Tensor | None = None
+        self._g_ptr_ring: _EventGuardedPinnedRing | None = None
+
+    @torch.no_grad()
+    def stack_and_scale(
+        self,
+        dst_list: list[torch.Tensor],
+        src_list: list[torch.Tensor],
+        clip_scale: torch.Tensor,
+    ) -> None:
+        if not dst_list:
+            return
+        can_triton = (
+            _HAS_TRITON
+            and self.device.type == "cuda"
+            and clip_scale.device == self.device
+            and all(
+                d.device == self.device
+                and s.device == self.device
+                and d.dtype == torch.float32
+                and s.dtype == torch.float32
+                and d.is_contiguous()
+                and is_flat_contiguous(s)
+                for d, s in zip(dst_list, src_list)
+            )
+        )
+        if not can_triton:
+            for dst, src in zip(dst_list, src_list):
+                dst.copy_(_safe_scale_tensor(src.to(torch.float32), clip_scale))
+            return
+
+        sizes = tuple(int(d.numel()) for d in dst_list)
+        dst_ptrs = tuple(int(d.data_ptr()) for d in dst_list)
+        g_ptrs = tuple(int(s.data_ptr()) for s in src_list)
+        sched_key = (sizes, dst_ptrs)
+        if sched_key != self._cached_key:
+            block = self.block_size
+            blk_tidx: list[int] = []
+            blk_off: list[int] = []
+            for tidx, n_el in enumerate(sizes):
+                n_blks = (n_el + block - 1) // block
+                for b in range(n_blks):
+                    blk_tidx.append(tidx)
+                    blk_off.append(b * block)
+            n_t = len(sizes)
+            self._total_blocks = len(blk_tidx)
+            self._g_ptrs_dev = torch.empty((n_t,), device=self.device, dtype=torch.int64)
+            self._dst_ptrs_dev = torch.tensor(dst_ptrs, device=self.device, dtype=torch.int64)
+            self._sizes_dev = torch.tensor(sizes, device=self.device, dtype=torch.int32)
+            self._blk_tidx_dev = torch.tensor(blk_tidx, device=self.device, dtype=torch.int32)
+            self._blk_off_dev = torch.tensor(blk_off, device=self.device, dtype=torch.int32)
+            self._g_ptr_ring = _EventGuardedPinnedRing(n_t, torch.int64, self.device)
+            self._cached_key = sched_key
+            self._cached_g_ptrs = None
+
+        if g_ptrs != self._cached_g_ptrs:
+            assert self._g_ptrs_dev is not None and self._g_ptr_ring is not None
+            self._g_ptr_ring.copy_to_device(g_ptrs, self._g_ptrs_dev)
+            self._cached_g_ptrs = g_ptrs
+
+        assert (
+            self._g_ptrs_dev is not None
+            and self._dst_ptrs_dev is not None
+            and self._sizes_dev is not None
+            and self._blk_tidx_dev is not None
+            and self._blk_off_dev is not None
+        )
+        _okls_stack_scale_kernel[(self._total_blocks,)](
+            self._g_ptrs_dev,
+            self._dst_ptrs_dev,
+            self._sizes_dev,
+            self._blk_tidx_dev,
+            self._blk_off_dev,
+            clip_scale,
+            BLOCK=self.block_size,
+            num_warps=8,
+        )
 
 # =============================================================================
 # Official Scaled-CANS Coupled Newton-Schulz Constants (Appendix A.2, arXiv:2506.10935)
@@ -552,14 +713,17 @@ class _GroupPlan:
         None
     )
     steady_graph_meta: tuple[Any, ...] | None = None
+    steady_packed_sendbuf: bool = False
 
 
 def _stack_grads_fp32(
     params: list[torch.nn.Parameter],
     out: torch.Tensor,
     out_views: list[torch.Tensor],
+    *,
+    clip_scale: torch.Tensor | None = None,
 ) -> tuple[bool, list[bool] | None]:
-    """Copy parameter gradients into contiguous FP32 staging buffer `out`."""
+    """Copy parameter gradients into contiguous FP32 staging buffer `out` (with optional `clip_scale`)."""
     grads = [p.grad for p in params]
     if all(g is not None for g in grads):
         g_list = [param_as_2d(g.detach(), allow_conv2d=True) for g in grads if g is not None]
@@ -572,6 +736,8 @@ def _stack_grads_fp32(
         else:
             for i, g in enumerate(g_list):
                 out[i].copy_(g)
+        if clip_scale is not None:
+            out.copy_(_safe_scale_tensor(out, clip_scale))
         return True, None
 
     active_mask = [g is not None for g in grads]
@@ -579,7 +745,10 @@ def _stack_grads_fp32(
         return False, active_mask
     for i, g in enumerate(grads):
         if g is not None:
-            out[i].copy_(param_as_2d(g.detach(), allow_conv2d=True))
+            g_2d = param_as_2d(g.detach(), allow_conv2d=True).to(torch.float32)
+            if clip_scale is not None:
+                g_2d = _safe_scale_tensor(g_2d, clip_scale)
+            out[i].copy_(g_2d)
         else:
             out[i].zero_()
     return True, active_mask
@@ -690,6 +859,9 @@ class OKLSOptimizer(torch.optim.Optimizer):
         sketch_seed: int = 12345,
         profile_timings: bool = True,
         use_cudagraph: bool = True,
+        schur_min_block: int = 256,
+        fast_wy_tf32: bool = True,
+        fast_syrk_cublas: bool = True,
     ) -> None:
         mode = decomp_mode.lower()
         if mode not in ("eigh", "cans", "it_cancels"):
@@ -786,12 +958,22 @@ class OKLSOptimizer(torch.optim.Optimizer):
         self._base_philox_seed: int = int(sketch_seed) & 0x3FFF_FFFF
         self.profile_timings: bool = bool(profile_timings)
         self.use_cudagraph: bool = bool(use_cudagraph)
+        self.schur_min_block: int = int(schur_min_block)
+        self.fast_wy_tf32: bool = bool(fast_wy_tf32)
+        self.fast_syrk_cublas: bool = bool(fast_syrk_cublas)
+        self._supports_native_clip_scale: bool = True
 
         self.last_step_timings: dict[str, float] = {k: 0.0 for k in _MATRIX_TIMING_KEYS}
         self._recorder = StepTimingRecorder(use_cuda=False, enabled=self.profile_timings)
         self._group_plans: dict[int, _GroupPlan] = {}
         self._poles_cache: dict[torch.device, tuple[torch.Tensor, torch.Tensor, float]] = {}
         self._generators: dict[torch.device, torch.Generator] = {}
+        self._fused_clip_scale: torch.Tensor | None = None
+        self._grad_scalers: dict[int, _CachedOKLSGradStackScaler] = {}
+        self._sendbuf_sharding: Any = None
+        self._sendbuf_phase: str = "attn"
+        self._sendbuf_cache: dict[int, tuple[tuple[int, ...], Any]] = {}
+        self._sendbuf_packed_this_step: bool = False
 
         if self.decomp_mode == "it_cancels":
             self._cpu_sigmas, self._cpu_weights, self._c0 = compute_rational_poles(
@@ -801,6 +983,47 @@ class OKLSOptimizer(torch.optim.Optimizer):
             self._cpu_sigmas = None
             self._cpu_weights = None
             self._c0 = 0.0
+
+    def _invalidate_steady_graphs(self) -> None:
+        for plan in self._group_plans.values():
+            plan.steady_graphs = None
+            plan.steady_graph_meta = None
+
+    def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
+        """Bind or clear a static 0-D GPU `clip_scale` buffer for Pass-1 fused grad staging."""
+        self._fused_clip_scale = clip_scale
+        self._invalidate_steady_graphs()
+
+    def set_fused_sendbuf(self, sharding: Any | None, phase: str = "attn") -> None:
+        """Bind or clear fused BF16 `send_buf` writeback inside `fused_okls_param_update_`."""
+        self._sendbuf_sharding = sharding
+        self._sendbuf_phase = str(phase)
+        self._sendbuf_cache.clear()
+        self._invalidate_steady_graphs()
+
+    def _resolve_sendbuf_entry(self, mb: _MatrixBucket) -> tuple[torch.Tensor, torch.Tensor, bool] | None:
+        if self._sendbuf_sharding is None:
+            return None
+        p_ids = tuple(id(p) for p in mb.params)
+        cached = self._sendbuf_cache.get(id(mb))
+        if cached is not None and cached[0] == p_ids:
+            return cached[1]
+        entry = self._sendbuf_sharding.get_send_buf_and_offsets(
+            self._sendbuf_phase, mb.params, comm_dtype=torch.bfloat16
+        )
+        self._sendbuf_cache[id(mb)] = (p_ids, entry)
+        return entry
+
+    def _stack_plan_grads_(self, plan_key: int, plan: _GroupPlan, g_detached: list[torch.Tensor]) -> None:
+        cs = self._fused_clip_scale
+        if cs is None:
+            torch._foreach_copy_(plan.all_G_views, g_detached)
+            return
+        scaler = self._grad_scalers.get(plan_key)
+        if scaler is None or scaler.device != plan.device:
+            scaler = _CachedOKLSGradStackScaler(plan.device)
+            self._grad_scalers[plan_key] = scaler
+        scaler.stack_and_scale(plan.all_G_views, g_detached, cs)
 
     def on_precision_switch(self, *_args: Any, **_kwargs: Any) -> int:
         """Request an immediate clean preconditioner refresh on the next `step()` (e.g. MXFP8 -> BF16).
@@ -1664,6 +1887,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
                         out=db.P,
                         out_bf16=db.P_bf16,
                         already_sym=True,
+                        min_block=self.schur_min_block,
                     )
                     if materialize_q:
                         self._materialize_db_q_bf16_(db)
@@ -1681,6 +1905,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 out=db.P,
                 out_bf16=db.P_bf16,
                 already_sym=True,
+                min_block=self.schur_min_block,
             )
             if materialize_q:
                 self._materialize_db_q_bf16_(db)
@@ -1893,20 +2118,48 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 om_b = mb.right_bucket.omega_bf16[mb.right_slice]
 
                 mb.N_bf16.copy_(G)
+                can_ubuf_syrk = (
+                    self.fast_syrk_cublas
+                    and _HAS_TRITON
+                    and mb.m == mb.n
+                    and mb.U_buf is not None
+                    and tuple(mb.U_buf.shape) == tuple(S_a.shape)
+                    and tuple(mb.U_buf.shape) == tuple(S_b.shape)
+                    and mb.U_buf.dtype == torch.float32
+                    and S_a.is_contiguous()
+                    and S_b.is_contiguous()
+                )
+                K_mb = int(S_a.shape[0])
+                R_mb = int(S_a.shape[1])
+
                 # Left side: Y_a = G @ Q_b -> Z_a = (Y_a @ omega_b) * (eta_b / sqrt(n)) & exact SYRK S_a
                 torch.bmm(mb.N_bf16, q_b, out=mb.Y_bf16)
                 torch.bmm(mb.Y_bf16, om_b, out_dtype=torch.float32, out=z_a)
                 torch.mul(eta_b, 1.0 / math.sqrt(float(mb.n)), out=mb.exact_alpha_a_buf)
                 z_a.mul_(mb.exact_alpha_a_buf[:, None, None])
                 mb.exact_alpha_a_buf.square_().mul_(1.0 - beta2)
-                fused_bf16_syrk_ema_(
-                    S_a,
-                    mb.Y_bf16,
-                    beta=beta2,
-                    alpha_vec=mb.exact_alpha_a_buf,
-                    diag_add=eps,
-                    transpose_a=False,
-                )
+                if can_ubuf_syrk:
+                    assert mb.U_buf is not None
+                    torch.bmm(mb.Y_bf16, mb.Y_bf16.mT, out_dtype=torch.float32, out=mb.U_buf)
+                    _okls_syrk_ema_epilogue_kernel[(triton.cdiv(R_mb * R_mb, 1024), K_mb)](
+                        S_a,
+                        mb.U_buf,
+                        mb.exact_alpha_a_buf,
+                        beta2,
+                        eps,
+                        R_mb,
+                        BLOCK=1024,
+                        num_warps=8,
+                    )
+                else:
+                    fused_bf16_syrk_ema_(
+                        S_a,
+                        mb.Y_bf16,
+                        beta=beta2,
+                        alpha_vec=mb.exact_alpha_a_buf,
+                        diag_add=eps,
+                        transpose_a=False,
+                    )
 
                 # Right side: Y_b = Q_a @ G -> Z_b = (Y_b^T @ omega_a) * (eta_a / sqrt(m)) & exact SYRK S_b
                 torch.bmm(q_a, mb.N_bf16, out=mb.Y_bf16)
@@ -1914,14 +2167,28 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 torch.mul(eta_a, 1.0 / math.sqrt(float(mb.m)), out=mb.exact_alpha_b_buf)
                 z_b.mul_(mb.exact_alpha_b_buf[:, None, None])
                 mb.exact_alpha_b_buf.square_().mul_(1.0 - beta2)
-                fused_bf16_syrk_ema_(
-                    S_b,
-                    mb.Y_bf16,
-                    beta=beta2,
-                    alpha_vec=mb.exact_alpha_b_buf,
-                    diag_add=eps,
-                    transpose_a=True,
-                )
+                if can_ubuf_syrk:
+                    assert mb.U_buf is not None
+                    torch.bmm(mb.Y_bf16.mT, mb.Y_bf16, out_dtype=torch.float32, out=mb.U_buf)
+                    _okls_syrk_ema_epilogue_kernel[(triton.cdiv(R_mb * R_mb, 1024), K_mb)](
+                        S_b,
+                        mb.U_buf,
+                        mb.exact_alpha_b_buf,
+                        beta2,
+                        eps,
+                        R_mb,
+                        BLOCK=1024,
+                        num_warps=8,
+                    )
+                else:
+                    fused_bf16_syrk_ema_(
+                        S_b,
+                        mb.Y_bf16,
+                        beta=beta2,
+                        alpha_vec=mb.exact_alpha_b_buf,
+                        diag_add=eps,
+                        transpose_a=True,
+                    )
                 continue
 
             assert mb.left_bucket.V is not None and mb.right_bucket.V is not None
@@ -1969,10 +2236,18 @@ class OKLSOptimizer(torch.optim.Optimizer):
             torch.div(gamma_dt_t, db.s0, out=db.z_scale_buf.view(-1))
             db.z_scale_buf.sqrt_()
             torch.mul(db.Z, db.z_scale_buf, out=db.Z_scaled)
-            batched_cholesky_inv_rankk_update_(db.P, db.Z_scaled, out_bf16=db.P_bf16)
+            batched_cholesky_inv_rankk_update_(
+                db.P,
+                db.Z_scaled,
+                out_bf16=db.P_bf16,
+                use_tf32_wy=(self.fast_wy_tf32 and self.use_bf16_apply),
+            )
 
     def _run_steady_fast_apply(self, plan: _GroupPlan, beta1: float) -> None:
         assert plan.scalars_buf is not None and plan.device is not None
+        plan.steady_packed_sendbuf = bool(
+            self._sendbuf_sharding is not None and plan.matrix_buckets
+        )
         _, weights, c0 = self._get_poles(plan.device)
         eta_cur_dt_t = plan.scalars_buf[4]
         for db in plan.dim_buckets:
@@ -2083,7 +2358,10 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 fused_cautious_mask_scale_(
                     U_full, G_full, mb.cautious_partial_buf, mb.cautious_scales
                 )
-            fused_okls_param_update_(
+            sb_entry = self._resolve_sendbuf_entry(mb)
+            sb_buf = sb_entry[0] if (sb_entry is not None and sb_entry[2]) else None
+            sb_offs = sb_entry[1] if (sb_entry is not None and sb_entry[2]) else None
+            mb_sent = fused_okls_param_update_(
                 mb.params,
                 mb.param_ptrs,
                 U_full,
@@ -2095,7 +2373,11 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 cautious_scales=mb.cautious_scales,
                 cautious=self.cautious,
                 cautious_wd=self.cautious_wd,
+                send_buf=sb_buf,
+                send_offsets=sb_offs,
             )
+            if not mb_sent:
+                plan.steady_packed_sendbuf = False
 
     def _run_steady_cans_stats(self, plan: _GroupPlan, beta2: float, eps: float) -> None:
         for mb in plan.matrix_buckets:
@@ -2139,6 +2421,9 @@ class OKLSOptimizer(torch.optim.Optimizer):
 
     def _run_steady_dense_apply(self, plan: _GroupPlan, beta1: float) -> None:
         assert plan.scalars_buf is not None
+        plan.steady_packed_sendbuf = bool(
+            self._sendbuf_sharding is not None and plan.matrix_buckets
+        )
         for mb in plan.matrix_buckets:
             assert mb.U_buf is not None
             fused_okls_nesterov_(mb.G_buf, mb.M, mb.N_buf, beta1, self.nesterov_alpha)
@@ -2181,7 +2466,10 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 fused_cautious_mask_scale_(
                     U_full, G_full, mb.cautious_partial_buf, mb.cautious_scales
                 )
-            fused_okls_param_update_(
+            sb_entry = self._resolve_sendbuf_entry(mb)
+            sb_buf = sb_entry[0] if (sb_entry is not None and sb_entry[2]) else None
+            sb_offs = sb_entry[1] if (sb_entry is not None and sb_entry[2]) else None
+            mb_sent = fused_okls_param_update_(
                 mb.params,
                 mb.param_ptrs,
                 U_full,
@@ -2193,7 +2481,11 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 cautious_scales=mb.cautious_scales,
                 cautious=self.cautious,
                 cautious_wd=self.cautious_wd,
+                send_buf=sb_buf,
+                send_offsets=sb_offs,
             )
+            if not mb_sent:
+                plan.steady_packed_sendbuf = False
 
     @torch.no_grad()
     def step(self, closure: Callable[[], Any] | None = None) -> dict[str, float]:
@@ -2202,6 +2494,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
             with torch.enable_grad():
                 closure()
 
+        self._sendbuf_packed_this_step = False
         has_any_grad = any(
             p.grad is not None for group in self.param_groups for p in group["params"]
         )
@@ -2221,7 +2514,10 @@ class OKLSOptimizer(torch.optim.Optimizer):
             [(0, non_empty_groups)] if can_unify else [(g_idx, [g_idx]) for g_idx in non_empty_groups]
         )
 
+        all_plans_packed = self._sendbuf_sharding is not None
+        any_plan_ran = False
         for plan_key, grp_indices in plan_specs:
+            any_plan_ran = True
             plan = self._get_or_build_plan(plan_key, grp_indices)
             g0 = self.param_groups[grp_indices[0]]
             beta1 = float(g0["beta1"])
@@ -2321,6 +2617,14 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     plan.steady_graphs = None
                     plan.steady_graph_meta = None
 
+                cs_ptr = int(self._fused_clip_scale.data_ptr()) if self._fused_clip_scale is not None else 0
+                sb_id = id(self._sendbuf_sharding) if self._sendbuf_sharding is not None else 0
+                sb_phase = self._sendbuf_phase if self._sendbuf_sharding is not None else ""
+                cur_stream = torch.cuda.current_stream(device=plan.device)
+                cur_stream_id = int(cur_stream.cuda_stream)
+                cap_stream = (
+                    None if cur_stream == torch.cuda.default_stream(device=plan.device) else cur_stream
+                )
                 graph_meta = (
                     self.decomp_mode,
                     beta1,
@@ -2337,8 +2641,14 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     self.normuon_beta2,
                     self.normuon_eps,
                     self.normuon_axis,
+                    self.fast_wy_tf32,
+                    self.fast_syrk_cublas,
                     bool(torch.backends.cuda.matmul.allow_tf32),
                     cur_ptrs,
+                    cs_ptr,
+                    sb_id,
+                    sb_phase,
+                    cur_stream_id,
                 )
                 inv_sqrt_k = 1.0 / math.sqrt(float(self.sketch_rank))
                 g_detached = [
@@ -2351,25 +2661,25 @@ class OKLSOptimizer(torch.optim.Optimizer):
                         g_decomp = torch.cuda.CUDAGraph()
                         g_apply = torch.cuda.CUDAGraph()
                         if is_fast_steady:
-                            with torch.cuda.graph(g_stats):
+                            with torch.cuda.graph(g_stats, stream=cap_stream):
                                 self._run_steady_fast_stats(plan, beta2, eps, inv_sqrt_k)
-                            with torch.cuda.graph(g_decomp):
+                            with torch.cuda.graph(g_decomp, stream=cap_stream):
                                 self._run_steady_fast_decomp(plan)
-                            with torch.cuda.graph(g_apply):
+                            with torch.cuda.graph(g_apply, stream=cap_stream):
                                 self._run_steady_fast_apply(plan, beta1)
                         else:
-                            with torch.cuda.graph(g_stats):
+                            with torch.cuda.graph(g_stats, stream=cap_stream):
                                 self._run_steady_cans_stats(plan, beta2, eps)
-                            with torch.cuda.graph(g_decomp):
+                            with torch.cuda.graph(g_decomp, stream=cap_stream):
                                 self._run_steady_cans_decomp(plan)
-                            with torch.cuda.graph(g_apply):
+                            with torch.cuda.graph(g_apply, stream=cap_stream):
                                 self._run_steady_dense_apply(plan, beta1)
                         plan.steady_graphs = (g_stats, g_decomp, g_apply)
                         plan.steady_graph_meta = graph_meta
 
                     g_stats, g_decomp, g_apply = plan.steady_graphs
                     with recorder.record("stats_ms"):
-                        torch._foreach_copy_(plan.all_G_views, g_detached)
+                        self._stack_plan_grads_(plan_key, plan, g_detached)
                         g_stats.replay()
                     with recorder.record("decomp_ms"):
                         g_decomp.replay()
@@ -2378,7 +2688,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 else:
                     if is_fast_steady:
                         with recorder.record("stats_ms"):
-                            torch._foreach_copy_(plan.all_G_views, g_detached)
+                            self._stack_plan_grads_(plan_key, plan, g_detached)
                             self._run_steady_fast_stats(plan, beta2, eps, inv_sqrt_k)
                         with recorder.record("decomp_ms"):
                             self._run_steady_fast_decomp(plan)
@@ -2386,7 +2696,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
                             self._run_steady_fast_apply(plan, beta1)
                     else:
                         with recorder.record("stats_ms"):
-                            torch._foreach_copy_(plan.all_G_views, g_detached)
+                            self._stack_plan_grads_(plan_key, plan, g_detached)
                             self._run_steady_cans_stats(plan, beta2, eps)
                         with recorder.record("decomp_ms"):
                             self._run_steady_cans_decomp(plan)
@@ -2394,6 +2704,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
                             self._run_steady_dense_apply(plan, beta1)
                     plan.steady_warmup_done = True
 
+                if not plan.steady_packed_sendbuf:
+                    all_plans_packed = False
                 if self.normuon_norm:
                     for mb in plan.matrix_buckets:
                         mb.nor_steps = [s + 1 for s in mb.nor_steps]
@@ -2416,8 +2728,9 @@ class OKLSOptimizer(torch.optim.Optimizer):
             bucket_activity: list[tuple[bool, list[bool] | None]] = []
             with recorder.record("stats_ms"):
                 if all_group_grads_present and plan.is_single_cuda_device:
-                    torch._foreach_copy_(
-                        plan.all_G_views,
+                    self._stack_plan_grads_(
+                        plan_key,
+                        plan,
                         [
                             param_as_2d(g.detach(), allow_conv2d=True)
                             for g in all_grads
@@ -2430,7 +2743,9 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 else:
                     for mb in plan.matrix_buckets:
                         g_dst = mb.G_raw_buf if (mb.is_blocked and mb.G_raw_buf is not None) else mb.G_buf
-                        active, mask = _stack_grads_fp32(mb.params, g_dst, mb.G_views)
+                        active, mask = _stack_grads_fp32(
+                            mb.params, g_dst, mb.G_views, clip_scale=self._fused_clip_scale
+                        )
                         if active and mb.is_blocked:
                             self._pack_blocked_grads_(mb)
                         bucket_activity.append((active, mask))
@@ -3050,7 +3365,10 @@ class OKLSOptimizer(torch.optim.Optimizer):
                         )
 
                     if mask is None and plan.group_scalars_views:
-                        fused_okls_param_update_(
+                        sb_entry = self._resolve_sendbuf_entry(mb)
+                        sb_buf = sb_entry[0] if (sb_entry is not None and sb_entry[2]) else None
+                        sb_offs = sb_entry[1] if (sb_entry is not None and sb_entry[2]) else None
+                        mb_sent = fused_okls_param_update_(
                             mb.params,
                             mb.param_ptrs,
                             U_full,
@@ -3062,8 +3380,13 @@ class OKLSOptimizer(torch.optim.Optimizer):
                             cautious_scales=mb.cautious_scales,
                             cautious=self.cautious,
                             cautious_wd=self.cautious_wd,
+                            send_buf=sb_buf,
+                            send_offsets=sb_offs,
                         )
+                        if not mb_sent:
+                            all_plans_packed = False
                     else:
+                        all_plans_packed = False
                         lr_g, wd_eff_g, decay_factor_g = group_fallback_meta[mb.local_group_idx]
                         step_scale = lr_g * c_mom * mb.s_shape
                         for i, p in enumerate(mb.params):
@@ -3101,6 +3424,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
 
             plan.step += 1
 
+        self._sendbuf_packed_this_step = bool(any_plan_ran and all_plans_packed)
         timings = recorder.collect(keys=_MATRIX_TIMING_KEYS, lazy=True)
         self.last_step_timings = timings
         return timings

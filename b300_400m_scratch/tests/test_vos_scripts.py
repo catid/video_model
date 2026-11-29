@@ -327,9 +327,9 @@ def test_presets_and_optimizers_match_live_registry() -> None:
     assert len(rvs.GEN3_ARCH_PRESETS) == 22
     assert len(rvs.GEN4_ARCH_PRESETS) == 8
     assert len(rvs.GEN5_ARCH_PRESETS) == 6
-    assert len(rvs.GEN6_ARCH_PRESETS) == 5
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 64
-    assert len(script_official) == 64
+    assert len(rvs.GEN6_ARCH_PRESETS) == 13
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 72
+    assert len(script_official) == 72
 
     assert len(rvs.ALL_OPTIMIZERS) == 7
     assert len(rvs.GEN3_OPTIMIZERS) == 6
@@ -2265,9 +2265,17 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
         "corrgdn2_v2_2048_l8": "corr_4d_v2",
         "corrgdn2_v3_2048_l8": "corr_gdn2_v3",
         "corrdelta_v4_2048_l8_1to3": "corr_delta_v4",
+        "corrgdn2_3to1_v2_2048_l8": "corr_4d_v2",
+        "corrgdn2_3to1_asym_v2_2048_l8": "corr_4d_v2",
+        "corrgdn2_3to1_mfbank_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_3to1_mfbank_gn_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_3to1_asym_gn_2048_l8": "corr_4d_v2",
+        "corrgdn2_m3_3to1_v2_2048_l8": "corr_4d_v2",
+        "corrgdn2_m3_3to1_mfbank_gn_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_3to1_mfbank_2tap_2048_l8": "corr_gdn2_v3",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN6_ARCH_PRESETS} == expected_gen6_presets
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 64
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 72
     expected_gen6_opts = ("hyb_norokls_normuon_v3", "hyb_norokls_v3_1s", "normuon_v3")
     assert rvs.GEN6_OPTIMIZERS == expected_gen6_opts
     for opt in expected_gen6_opts:
@@ -2429,7 +2437,7 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
     )
     assert rvs._calib_cache_key(s_r6, 8) == rvs._calib_cache_key(s_base, 8)
 
-    # 3. Plot leaderboard renders all 5 Gen 6 presets & 3 Gen 6 optimizers cleanly
+    # 3. Plot leaderboard renders all 8 Gen 6 presets & 3 Gen 6 optimizers cleanly
     lb_dir = tmp_path / "results_gen6_lb"
     for rn, pr, fam, opt, jf in [
         ("gen6_1_v3", "corr4d_v3_2048_l8_1to3", "corr_4d_v3", "hyb_norokls_normuon_v3", 0.5620),
@@ -2437,6 +2445,14 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
         ("gen6_3_gdn2v2", "corrgdn2_v2_2048_l8", "corr_4d_v2", "hyb_norokls_normuon_v3", 0.5560),
         ("gen6_4_gdn2", "corrgdn2_v3_2048_l8", "corr_gdn2_v3", "normuon_v3", 0.5510),
         ("gen6_5_delta4", "corrdelta_v4_2048_l8_1to3", "corr_delta_v4", "hyb_norokls_normuon_v3", 0.5470),
+        ("gen6_6_3to1_v2", "corrgdn2_3to1_v2_2048_l8", "corr_4d_v2", "hyb_norokls_normuon_v3", 0.5600),
+        ("gen6_7_3to1_asym", "corrgdn2_3to1_asym_v2_2048_l8", "corr_4d_v2", "hyb_norokls_normuon_v3", 0.5590),
+        ("gen6_8_3to1_mfbank", "corrgdn2_3to1_mfbank_2048_l8", "corr_gdn2_v3", "hyb_norokls_normuon_v3", 0.5550),
+        ("gen6_9_mfbank_gn", "corrgdn2_3to1_mfbank_gn_2048_l8", "corr_gdn2_v3", "hyb_norokls_normuon_v3", 0.5610),
+        ("gen6_10_asym_gn", "corrgdn2_3to1_asym_gn_2048_l8", "corr_4d_v2", "hyb_norokls_normuon_v3", 0.5570),
+        ("gen6_11_m3_v2", "corrgdn2_m3_3to1_v2_2048_l8", "corr_4d_v2", "hyb_norokls_normuon_v3", 0.5605),
+        ("gen6_12_m3_mfbank", "corrgdn2_m3_3to1_mfbank_gn_2048_l8", "corr_gdn2_v3", "hyb_norokls_normuon_v3", 0.5615),
+        ("gen6_13_2tap", "corrgdn2_3to1_mfbank_2tap_2048_l8", "corr_gdn2_v3", "hyb_norokls_normuon_v3", 0.5595),
     ]:
         _make_synthetic_summary(
             lb_dir / rn,

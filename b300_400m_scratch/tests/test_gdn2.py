@@ -248,3 +248,184 @@ def test_gdn2_param_count_tags_mxfp8_and_compile_2048() -> None:
     assert x.grad is not None and torch.isfinite(x.grad).all()
     for nm, p in mod.named_parameters():
         assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad MXFP8 grad on {nm}"
+
+
+# =============================================================================
+# 3. Gen 6E: S4-Fused GDN2-M3 Parity, Occlusion Freeze, Tags, Compile & FakeTensor
+# =============================================================================
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("grid_thw", [(8, 24, 24), (8, 32, 32), (16, 16, 16)])
+@pytest.mark.parametrize("n_prefix", [0, 8])
+@pytest.mark.parametrize("bidirectional", [True, False])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_gdn2_m3_triton_vs_pytorch_parity(
+    grid_thw: tuple[int, int, int],
+    n_prefix: int,
+    bidirectional: bool,
+    dtype: torch.dtype,
+) -> None:
+    """Verify exact S4-fused Triton vs PyTorch parity for GDN2-M3 (exp-trap + temp-RoPE + rank-2 MIMO)."""
+    device = torch.device("cuda")
+    torch.manual_seed(773)
+    B = 2
+    T, H, W = grid_thw
+    d_model, head_dim = 256, 64
+
+    mod_ref = FrameChunkGatedDeltaNet2(
+        d_model=d_model, head_dim=head_dim, bidirectional=bidirectional,
+        default_grid_thw=grid_thw, fov_norm_rope=True, use_m3=True, backend="pytorch",
+    ).to(device=device, dtype=dtype)
+    # Perturb zero-init M3 projections so temporal RoPE, MIMO-2, and exp-trapezoidal are all active!
+    with torch.no_grad():
+        assert mod_ref.theta_proj is not None and mod_ref.tau_proj is not None
+        assert mod_ref.mimo_proj is not None and mod_ref.mimo_mix_proj is not None and mod_ref.mimo_v_scale is not None
+        nn.init.normal_(mod_ref.theta_proj[2].weight, std=0.1)
+        nn.init.normal_(mod_ref.tau_proj.weight, std=0.1)
+        nn.init.normal_(mod_ref.mimo_proj.weight, std=0.05)
+        nn.init.normal_(mod_ref.mimo_mix_proj.weight, std=0.1)
+        mod_ref.mimo_mix_proj.bias.fill_(0.0)
+        nn.init.normal_(mod_ref.mimo_v_scale, std=0.1)
+
+    mod_tri = FrameChunkGatedDeltaNet2(
+        d_model=d_model, head_dim=head_dim, bidirectional=bidirectional,
+        default_grid_thw=grid_thw, fov_norm_rope=True, use_m3=True, backend="triton",
+    ).to(device=device, dtype=dtype)
+    mod_tri.load_state_dict(mod_ref.state_dict())
+
+    if n_prefix == 0:
+        x_base = torch.randn(B, T, H, W, d_model, device=device, dtype=dtype)
+        x_ref = x_base.clone().requires_grad_(True)
+        x_tri = x_base.clone().requires_grad_(True)
+        y_ref = mod_ref(x_ref)
+        y_tri = mod_tri(x_tri)
+    else:
+        L = n_prefix + T * H * W
+        x_base = torch.randn(B, L, d_model, device=device, dtype=dtype)
+        x_ref = x_base.clone().requires_grad_(True)
+        x_tri = x_base.clone().requires_grad_(True)
+        y_ref = mod_ref(x_ref, grid_thw=grid_thw, n_prefix_tokens=n_prefix)
+        y_tri = mod_tri(x_tri, grid_thw=grid_thw, n_prefix_tokens=n_prefix)
+
+    tol = 6e-4 if dtype == torch.float32 else 4.0e-2
+    assert y_tri.shape == y_ref.shape and y_tri.dtype == dtype and torch.isfinite(y_tri).all()
+    assert _rel_l2(y_tri, y_ref) < tol, f"GDN2-M3 fwd mismatch: {_rel_l2(y_tri, y_ref)}"
+
+    dy = torch.randn_like(y_ref)
+    (y_ref.float() * dy.float()).sum().backward()
+    (y_tri.float() * dy.float()).sum().backward()
+    assert x_tri.grad is not None and torch.isfinite(x_tri.grad).all()
+    assert _rel_l2(x_tri.grad, x_ref.grad) < tol, f"GDN2-M3 dx mismatch: {_rel_l2(x_tri.grad, x_ref.grad)}"
+    for (nm, p_t), (_, p_r) in zip(mod_tri.named_parameters(), mod_ref.named_parameters()):
+        assert p_t.grad is not None and torch.isfinite(p_t.grad).all(), f"Missing/non-finite M3 grad on {nm}"
+        if p_r.grad is not None and p_r.grad.norm().item() > 1e-6:
+            err = _rel_l2(p_t.grad, p_r.grad)
+            if dtype == torch.bfloat16 and p_r.numel() == 1:
+                abs_err = (p_t.grad.float() - p_r.grad.float()).abs().max().item()
+                assert err < tol or abs_err < 2e-2, f"M3 scalar grad mismatch on {nm}: rel={err}, abs={abs_err}"
+            else:
+                assert err < tol, f"M3 grad mismatch on {nm}: {err}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gdn2_m3_occlusion_freeze_tags_fullgraph_and_faketensor() -> None:
+    """Verify GDN2-M3 occlusion freeze, _no_weight_decay/_lr_scale tags, +125K budget, fullgraph compile & FakeTensor."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from second_opt.vos.gdn2 import (
+        _gdn2_core_fwd_op,
+        _gdn2_m3_readout_fwd_op,
+        _gdn2_m3_summary_fwd_op,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(787)
+
+    # 1. Exact GDN2-M3 occlusion freeze invariance (frames 2..4 occluded -> S_final unchanged!)
+    B, T, H, W, D_m = 2, 6, 8, 8, 256
+    mod_occ = FrameChunkGatedDeltaNet2(
+        d_model=D_m, head_dim=64, bidirectional=False,
+        default_grid_thw=(T, H, W), use_m3=True, backend="triton",
+    ).to(device=device, dtype=torch.float32)
+    with torch.no_grad():
+        assert mod_occ.theta_proj is not None and mod_occ.tau_proj is not None
+        assert mod_occ.mimo_proj is not None and mod_occ.mimo_mix_proj is not None and mod_occ.mimo_v_scale is not None
+        mod_occ.gate_down.weight.zero_()
+        nn.init.normal_(mod_occ.theta_proj[2].weight, std=0.1)
+        nn.init.normal_(mod_occ.tau_proj.weight, std=0.1)
+        nn.init.normal_(mod_occ.mimo_proj.weight, std=0.05)
+        nn.init.normal_(mod_occ.mimo_mix_proj.weight, std=0.1)
+        nn.init.normal_(mod_occ.mimo_v_scale, std=0.1)
+        x1 = torch.randn(B, T, H, W, D_m, device=device)
+        x2 = x1.clone()
+        x2[:, 2:5] = torch.randn_like(x2[:, 2:5]) * 5.0
+        vis = torch.tensor([[1.0, 1.0, 0.0, 0.0, 0.0, 1.0]] * B, device=device)
+        _, s_fin1 = mod_occ(x1, frame_vis=vis, return_state=True)
+        _, s_fin2 = mod_occ(x2, frame_vis=vis, return_state=True)
+        assert (s_fin1 - s_fin2).abs().max().item() < 1e-5
+
+    # 2. Exact 2048-dim parameter tags, _no_weight_decay=True, _lr_scale=0.5, and +124,960 budget
+    mod_base = FrameChunkGatedDeltaNet2(d_model=2048, head_dim=128, use_m3=False)
+    mod_m3 = FrameChunkGatedDeltaNet2(d_model=2048, head_dim=128, use_m3=True)
+    delta_params = sum(p.numel() for p in mod_m3.parameters()) - sum(p.numel() for p in mod_base.parameters())
+    assert delta_params == 124_960, f"Expected exact +124,960 M3 params, got {delta_params}"
+
+    tags = gdn2_param_group_tags(mod_m3, prefix="blocks.1.mixer")
+    assert len(tags["matrix_params"]) == 4
+    mat_ids = {id(p) for _, p, _ in tags["matrix_params"]}
+    no_wd_ids = {id(p) for _, p in tags["aux_no_wd"]}
+    dec_ids = {id(p) for _, p in tags["aux_decay"]}
+    assert mat_ids.isdisjoint(no_wd_ids) and mat_ids.isdisjoint(dec_ids) and no_wd_ids.isdisjoint(dec_ids)
+    assert (mat_ids | no_wd_ids | dec_ids) == {id(p) for p in mod_m3.parameters()}
+    assert {n for n, _ in tags["aux_decay"]} == {"blocks.1.mixer.vis_proj.weight"}
+
+    for attr in ("gate_down", "gate_up", "salience_proj", "tau_proj", "theta_proj", "mimo_proj", "mimo_mix_proj"):
+        sub = getattr(mod_m3, attr)
+        for p in sub.parameters():
+            assert getattr(p, "_no_weight_decay", False) is True, f"Missing _no_weight_decay on {attr}"
+    assert getattr(mod_m3.mimo_v_scale, "_no_weight_decay", False) is True
+    for attr in ("tau_proj", "theta_proj"):
+        for p in getattr(mod_m3, attr).parameters():
+            assert getattr(p, "_lr_scale", 1.0) == pytest.approx(0.5), f"Expected _lr_scale=0.5 on {attr}"
+
+    # 3. Fullgraph torch.compile + autocast(bf16) + MXFP8 on BOTH S4 (use_m3=False) & M3 (use_m3=True) across R=1,8,32
+    for use_m3 in (False, True):
+        for R in (1, 8, 32):
+            torch._dynamo.reset()
+            m = FrameChunkGatedDeltaNet2(
+                d_model=512, head_dim=128, bidirectional=True, default_grid_thw=(4, 16, 16), use_m3=use_m3
+            ).to(device=device)
+            cfg = FP8Config(enabled=True, recipe="mxfp8", min_m=128, min_dim=512)
+            for role in ("wq", "wk", "wv", "wo"):
+                setattr(m, role, FP8Linear.from_linear(getattr(m, role), cfg))
+            fn = torch.compile(lambda inp: m(inp, grid_thw=(4, 16, 16), n_prefix_tokens=R), fullgraph=True)
+            x = torch.randn(2, R + 4 * 16 * 16, 512, device=device, dtype=torch.bfloat16, requires_grad=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                y = fn(x)
+            assert y.shape == x.shape and y.dtype == torch.bfloat16 and torch.isfinite(y).all()
+            y.float().square().mean().backward()
+            assert x.grad is not None and torch.isfinite(x.grad).all()
+            for nm, p in m.named_parameters():
+                assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad ({use_m3}, R={R}) on {nm}"
+
+    # 4. FakeTensorMode + autocast(bf16) on custom ops
+    with FakeTensorMode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        B2, R2, T2, N2, H2, D2 = 2, 8, 4, 64, 4, 64
+        L2 = R2 + T2 * N2
+        q_f = torch.empty((B2, L2, H2, D2), device="cuda", dtype=torch.float32)
+        k_f = torch.empty((B2, L2, H2, D2), device="cuda", dtype=torch.float32)
+        v_f = torch.empty((B2, L2, H2, D2), device="cuda", dtype=torch.float32)
+        spi_f = torch.empty((B2, T2, N2, H2), device="cuda", dtype=torch.float32)
+        a_f = torch.empty((B2, T2, H2, D2), device="cuda", dtype=torch.float32)
+        onw_f = torch.empty((D2,), device="cuda", dtype=torch.float32)
+        ds_f = torch.empty((H2,), device="cuda", dtype=torch.float32)
+        cs_f = torch.empty((T2 * N2, D2 // 2), device="cuda", dtype=torch.float32)
+        init_f = torch.empty((1,), device="cuda", dtype=torch.float32)
+        out_c = _gdn2_core_fwd_op(q_f, k_f, v_f, spi_f, a_f, a_f, a_f, onw_f, ds_f, cs_f, cs_f, init_f, False, R2, T2, N2, 2, True, 1e-6)
+        assert out_c[0].dtype == torch.bfloat16 and out_c[1].dtype == torch.float32
+        out_s = _gdn2_m3_summary_fwd_op(k_f, v_f, spi_f, spi_f, cs_f, cs_f, True, R2, T2, N2, True)
+        assert out_s[0].dtype == torch.bfloat16 and out_s[4].dtype == torch.float32
+        sr_f = torch.empty((B2, T2, H2, D2, D2), device="cuda", dtype=torch.float32)
+        sf_f = torch.empty((B2, H2, D2, D2), device="cuda", dtype=torch.float32)
+        out_r = _gdn2_m3_readout_fwd_op(q_f, v_f, sr_f, sf_f, onw_f, ds_f, cs_f, cs_f, R2, T2, N2, True, 1e-6)
+        assert out_r[0].dtype == torch.bfloat16

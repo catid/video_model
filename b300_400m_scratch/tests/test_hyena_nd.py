@@ -1065,3 +1065,75 @@ def test_hyena_nd3d_stage1_nonpow2_nyquist64_parity(hw: tuple[int, int], st_mode
     for (nr, pr), (nt, pt) in zip(hy_ref.named_parameters(), hy_tri.named_parameters()):
         assert nr == nt and pr.grad is not None and pt.grad is not None
         assert _rel_l2_err(pt.grad, pr.grad) < 3e-4, f"Hyena ({st_mode}, {hw}) grad mismatch on {nr}"
+
+
+# =============================================================================
+# Gen 6E S7: Fused 3-Tap `dwconv1d_t(Q, K) + inner_gate` Parity, Compile & FakeTensor
+# =============================================================================
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("shape", [(2, 8, 24, 24, 128), (2, 16, 16, 16, 128)])
+@pytest.mark.parametrize("causal_temporal", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_s7_hyena_fused_dw1d_t_inner_gate_parity_and_compile(
+    shape: tuple[int, int, int, int, int],
+    causal_temporal: bool,
+    dtype: torch.dtype,
+) -> None:
+    """Verify S7 hyena_fused_dw1d_t_inner_gate exact fwd+bwd parity, fullgraph compile & FakeTensorMode."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from second_opt.vos.hyena_nd import (
+        _hyena_dwconv1d_t_qkv_fwd_op,
+        _hyena_fused_dw1d_gate_fwd_op,
+        _hyena_inner_gate_fwd_op,
+        hyena_fused_dw1d_t_inner_gate,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(919)
+    B, T, H, W, C = shape
+
+    qs0 = torch.randn(shape, device=device, dtype=dtype)
+    ks0 = torch.randn(shape, device=device, dtype=dtype)
+    vs0 = torch.randn(shape, device=device, dtype=dtype)
+    wt0 = torch.randn(3 * C, 1, 3, 1, 1, device=device, dtype=dtype) * 0.25
+    nw0 = (1.0 + 0.1 * torch.randn(C, device=device, dtype=dtype))
+
+    qs_r, ks_r, vs_r, wt_r, nw_r = [t.clone().requires_grad_(True) for t in (qs0, ks0, vs0, wt0, nw0)]
+    qs_f, ks_f, vs_f, wt_f, nw_f = [t.clone().requires_grad_(True) for t in (qs0, ks0, vs0, wt0, nw0)]
+
+    q_u, k_u, v_u = _hyena_dwconv1d_t_qkv_fwd_op(qs_r, ks_r, vs_r, wt_r, causal_temporal)
+    z_u, _, _ = _hyena_inner_gate_fwd_op(q_u, k_u, nw_r, 1e-6)
+    z_f, v_f = hyena_fused_dw1d_t_inner_gate(qs_f, ks_f, vs_f, wt_f, nw_f, 1e-6, causal_temporal)
+
+    tol = 2e-5 if dtype == torch.float32 else 2.5e-2
+    assert z_f.shape == z_u.shape and v_f.shape == v_u.shape and z_f.dtype == dtype
+    assert _rel_l2_err(z_f, z_u) < tol and _rel_l2_err(v_f, v_u) < tol
+
+    gz, gv = torch.randn_like(z_u), torch.randn_like(v_u)
+    ((z_u.float() * gz.float()).sum() + (v_u.float() * gv.float()).sum()).backward()
+    ((z_f.float() * gz.float()).sum() + (v_f.float() * gv.float()).sum()).backward()
+    for nm, a, b in (("dqs", qs_f.grad, qs_r.grad), ("dks", ks_f.grad, ks_r.grad), ("dvs", vs_f.grad, vs_r.grad), ("dwt", wt_f.grad, wt_r.grad), ("dnw", nw_f.grad, nw_r.grad)):
+        assert a is not None and torch.isfinite(a).all()
+        assert _rel_l2_err(a, b) < tol, f"S7 {nm} mismatch ({shape}, {causal_temporal}, {dtype}): {_rel_l2_err(a, b)}"
+
+    # Fullgraph compile + autocast(bf16) + FakeTensorMode on the first shape
+    if shape == (2, 8, 24, 24, 128) and dtype == torch.bfloat16:
+        fn = torch.compile(
+            lambda q, k, v, w, n: hyena_fused_dw1d_t_inner_gate(q, k, v, w, n, 1e-6, causal_temporal),
+            fullgraph=True,
+        )
+        qc, kc, vc, wc, nc = [t.clone().requires_grad_(True) for t in (qs0, ks0, vs0, wt0, nw0)]
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            zc, v_out = fn(qc, kc, vc, wc, nc)
+        assert zc.dtype == torch.bfloat16 and torch.isfinite(zc).all() and torch.isfinite(v_out).all()
+        (zc.float().square().mean() + v_out.float().square().mean()).backward()
+        assert qc.grad is not None and wc.grad is not None and nc.grad is not None
+
+        with FakeTensorMode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            fq = torch.empty(shape, device="cuda", dtype=torch.float32)
+            fw = torch.empty((3 * C, 1, 3, 1, 1), device="cuda", dtype=torch.float32)
+            fnw = torch.empty((C,), device="cuda", dtype=torch.float32)
+            fo = _hyena_fused_dw1d_gate_fwd_op(fq, fq, fq, fw, fnw, 1e-6, causal_temporal)
+            assert fo[0].dtype == torch.bfloat16 and fo[1].dtype == torch.bfloat16 and fo[2].dtype == torch.float32

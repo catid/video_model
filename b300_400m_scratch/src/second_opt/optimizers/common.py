@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import dataclass, field
 import math
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import torch
 import torch.nn as nn
@@ -496,6 +497,20 @@ _DEFAULT_EXCLUDE_SEGMENTS: frozenset[str] = frozenset(
     }
 )
 
+_GDN2_NO_WD_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "gate_up",
+        "gate_down",
+        "salience_proj",
+        "vis_proj",
+        "tau_proj",
+        "theta_proj",
+        "mimo_proj",
+        "mimo_mix_proj",
+        "mimo_v_scale",
+    }
+)
+
 _DEFAULT_NO_WD_SEGMENTS: frozenset[str] = frozenset(
     {
         "a_log",
@@ -532,6 +547,8 @@ _DEFAULT_NO_WD_SEGMENTS: frozenset[str] = frozenset(
         "pos_linear",
         "hidden_linears",
         "positional_embedding",
+        # GDN2 / GDN2-M3 dynamic gate & temporal RoPE/MIMO projections (#620 / #624)
+        *_GDN2_NO_WD_SEGMENTS,
     }
 )
 
@@ -879,6 +896,15 @@ def select_owned_specs(
     return list(partition.matrix_params)
 
 
+def _is_gdn2_no_wd_name(param_name: str) -> bool:
+    """Return True if any path segment matches a GDN2 / GDN2-M3 dynamic gate/M3 projection."""
+    for seg in param_name.split("."):
+        low = seg.lower()
+        if low != "_orig_mod" and low in _GDN2_NO_WD_SEGMENTS:
+            return True
+    return False
+
+
 def build_aux_param_groups(
     partition: ParameterPartition,
     *,
@@ -887,15 +913,24 @@ def build_aux_param_groups(
 ) -> list[dict[str, Any]]:
     """Build auxiliary AdamW param groups, honoring optional per-parameter tags.
 
-    Supports HyenaND / Vision parameter annotations (`_lr_scale`, `_weight_decay`,
-    `_no_weight_decay`) without modifying `ParameterPartition`. For untagged models,
-    returns the exact 2 groups from `partition.aux_param_groups(...)` unchanged.
+    Supports HyenaND / Vision / GDN2-M3 parameter annotations (`_lr_scale`, `_weight_decay`,
+    `_no_weight_decay`, plus name-based GDN2/M3 gate protection) without modifying
+    `ParameterPartition`. For untagged models, returns the exact 2 groups from
+    `partition.aux_param_groups(...)` unchanged.
     """
     raw_groups = partition.aux_param_groups(lr=lr, embed_weight_decay=embed_weight_decay)
+    gdn2_no_wd_ids: set[int] = {
+        id(p)
+        for name, p in (*partition.embedding_params, *partition.norm_params)
+        if _is_gdn2_no_wd_name(name)
+    }
     has_any_tag = any(
         getattr(p, "_lr_scale", None) is not None
         or getattr(p, "_weight_decay", None) is not None
-        or (bool(getattr(p, "_no_weight_decay", False)) and float(g.get("weight_decay", 0.0)) != 0.0)
+        or (
+            (bool(getattr(p, "_no_weight_decay", False)) or (id(p) in gdn2_no_wd_ids))
+            and float(g.get("weight_decay", 0.0)) != 0.0
+        )
         for g in raw_groups
         for p in g["params"]
     )
@@ -912,7 +947,7 @@ def build_aux_param_groups(
         for p in g["params"]:
             lr_scale = getattr(p, "_lr_scale", None)
             eff_lr = base_lr * float(lr_scale) if lr_scale is not None else base_lr
-            if bool(getattr(p, "_no_weight_decay", False)):
+            if bool(getattr(p, "_no_weight_decay", False)) or (id(p) in gdn2_no_wd_ids):
                 eff_wd = 0.0
             else:
                 p_wd = getattr(p, "_weight_decay", None)
@@ -990,6 +1025,8 @@ _AUX_CONV_NORMUON_EXCLUDE_SEGMENTS: frozenset[str] = frozenset(
         "lambda_el",
         "saliency",
         "nsa_gate",
+        # GDN2 / GDN2-M3 dynamic gates & temporal RoPE/MIMO projections (never promote to NorMuon)
+        *_GDN2_NO_WD_SEGMENTS,
     }
 )
 
@@ -1048,6 +1085,69 @@ def _is_aux_corr_lr_scaled(name: str) -> bool:
     return any(tok in low for tok in _AUX_CORR_LR_SCALE_TOKENS)
 
 
+class _EventGuardedPinnedRing:
+    """64-slot event-guarded pinned CPU -> GPU async H2D ring buffer (zero host/device race).
+
+    Each slot records a CUDA event after its async H2D copy; before reusing slot `idx`
+    64 steps later, we synchronize only if that event has not yet completed (zero stalls in
+    steady state). Safe for both `float32` dynamic scalars and `int64` pointer tables.
+    """
+
+    def __init__(
+        self,
+        width: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        *,
+        ring_size: int = 64,
+    ) -> None:
+        self.width = int(width)
+        self.dtype = dtype
+        dev = torch.device(device)
+        if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+            dev = torch.device("cuda", torch.cuda.current_device())
+        self.device = dev
+        self.ring_size = int(ring_size)
+        self._slot = 0
+        self._events: list[torch.cuda.Event | None] = [None] * self.ring_size
+        try:
+            self._cpu_ring = torch.empty(
+                (self.ring_size, self.width), dtype=dtype, pin_memory=(self.device.type == "cuda")
+            )
+        except RuntimeError:
+            self._cpu_ring = torch.empty((self.ring_size, self.width), dtype=dtype)
+        try:
+            self._cpu_ring_np: Any = self._cpu_ring.numpy()
+        except Exception:
+            self._cpu_ring_np = None
+
+    @torch.no_grad()
+    def copy_to_device(self, values: Sequence[int | float], dst_dev: torch.Tensor) -> None:
+        idx = self._slot % self.ring_size
+        self._slot += 1
+        prev_ev = self._events[idx]
+        if prev_ev is not None and not prev_ev.query():
+            prev_ev.synchronize()
+        slot = self._cpu_ring[idx]
+        if self._cpu_ring_np is not None:
+            self._cpu_ring_np[idx] = values
+        else:
+            for i, v in enumerate(values):
+                slot[i] = v
+        is_pinned = self._cpu_ring.is_pinned()
+        dst_dev.copy_(slot, non_blocking=is_pinned)
+        if is_pinned and self.device.type == "cuda":
+            ev = prev_ev if prev_ev is not None else torch.cuda.Event()
+            ev.record()
+            self._events[idx] = ev
+
+
+def _safe_scale_tensor(g: torch.Tensor, clip_scale: torch.Tensor) -> torch.Tensor:
+    """Multiply `g` by 0-D `clip_scale` with exact `0.0 * inf/nan -> 0.0` guard."""
+    s = clip_scale.to(device=g.device, dtype=g.dtype)
+    return torch.where(s == 0.0, torch.zeros_like(g), g * s)
+
+
 if _HAS_TRITON:
 
     @triton.jit
@@ -1055,12 +1155,14 @@ if _HAS_TRITON:
         Ptrs_ptr,  # (4, T) int64 table: row 0=P, 1=G, 2=M, 3=V
         Sizes_ptr,  # (T,) int64 tensor numels
         Cnt_ptr,  # (T,) float32 aligned counts (zero-initialized)
+        ClipScale_ptr,  # (1,) float32 static clip scale (read iff HAS_CLIP_SCALE)
         n_tensors,
         beta1,
         beta2,
         inv_bc1,
         inv_bc2,
         eps,
+        HAS_CLIP_SCALE: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         pid_b = tl.program_id(0).to(tl.int64)
@@ -1077,6 +1179,9 @@ if _HAS_TRITON:
         v_ptr = tl.load(Ptrs_ptr + 3 * n_tensors + pid_t).to(tl.pointer_type(tl.float32))
 
         g = tl.load(g_ptr + offs, mask=mask, other=0.0)
+        if HAS_CLIP_SCALE:
+            cs = tl.load(ClipScale_ptr)
+            g = tl.where(cs == 0.0, 0.0, g * cs)
         m = tl.load(m_ptr + offs, mask=mask, other=0.0)
         v = tl.load(v_ptr + offs, mask=mask, other=0.0)
         m_new = beta1 * m + (1.0 - beta1) * g
@@ -1092,6 +1197,7 @@ if _HAS_TRITON:
         Ptrs_ptr,  # (4, T) int64 table: row 0=P, 1=G, 2=M, 3=V
         Sizes_ptr,  # (T,) int64 tensor numels
         Cnt_ptr,  # (T,) float32 aligned counts from pass 1
+        ClipScale_ptr,  # (1,) float32 static clip scale (read iff HAS_CLIP_SCALE)
         n_tensors,
         inv_bc1,
         inv_bc2,
@@ -1101,6 +1207,7 @@ if _HAS_TRITON:
         caut_cap,
         HAS_WD: tl.constexpr,
         CAUTIOUS_WD: tl.constexpr,
+        HAS_CLIP_SCALE: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         pid_b = tl.program_id(0).to(tl.int64)
@@ -1122,6 +1229,9 @@ if _HAS_TRITON:
 
         p = tl.load(p_ptr + offs, mask=mask, other=0.0)
         g = tl.load(g_ptr + offs, mask=mask, other=0.0)
+        if HAS_CLIP_SCALE:
+            cs = tl.load(ClipScale_ptr)
+            g = tl.where(cs == 0.0, 0.0, g * cs)
         m = tl.load(m_ptr + offs, mask=mask, other=0.0)
         v = tl.load(v_ptr + offs, mask=mask, other=0.0)
         u = (m * inv_bc1) / (tl.sqrt(v * inv_bc2) + eps)
@@ -1134,15 +1244,308 @@ if _HAS_TRITON:
             p = p * eff_wd
         tl.store(p_ptr + offs, p - lr * u_tilde, mask=mask)
 
+    @triton.jit
+    def _plain_adamw_batched_scaled_kernel(
+        Ptrs_ptr,  # (4, T) int64 table: row 0=P, 1=G, 2=M, 3=V
+        Sizes_ptr,  # (T,) int64 tensor numels
+        ClipScale_ptr,  # (1,) float32 static clip scale
+        n_tensors,
+        beta1,
+        beta2,
+        inv_bc1,
+        inv_bc2,
+        eps,
+        lr,
+        wd_factor,
+        HAS_WD: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """1-launch batched FP32 AdamW fusing Pass-1 `g = g * (*ClipScale_ptr)` in registers."""
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_t = tl.program_id(1).to(tl.int64)
+        n_el = tl.load(Sizes_ptr + pid_t)
+        start = pid_b * BLOCK
+        if start >= n_el:
+            return
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < n_el
+
+        cs = tl.load(ClipScale_ptr)
+        p_ptr = tl.load(Ptrs_ptr + pid_t).to(tl.pointer_type(tl.float32))
+        g_ptr = tl.load(Ptrs_ptr + n_tensors + pid_t).to(tl.pointer_type(tl.float32))
+        m_ptr = tl.load(Ptrs_ptr + 2 * n_tensors + pid_t).to(tl.pointer_type(tl.float32))
+        v_ptr = tl.load(Ptrs_ptr + 3 * n_tensors + pid_t).to(tl.pointer_type(tl.float32))
+
+        p = tl.load(p_ptr + offs, mask=mask, other=0.0)
+        g_raw = tl.load(g_ptr + offs, mask=mask, other=0.0)
+        g = tl.where(cs == 0.0, 0.0, g_raw * cs)
+        m = tl.load(m_ptr + offs, mask=mask, other=0.0)
+        v = tl.load(v_ptr + offs, mask=mask, other=0.0)
+
+        m_new = beta1 * m + (1.0 - beta1) * g
+        v_new = beta2 * v + (1.0 - beta2) * (g * g)
+        tl.store(m_ptr + offs, m_new, mask=mask)
+        tl.store(v_ptr + offs, v_new, mask=mask)
+
+        u = (m_new * inv_bc1) / (tl.sqrt(v_new * inv_bc2) + eps)
+        if HAS_WD:
+            p = p * wd_factor
+        tl.store(p_ptr + offs, p - lr * u, mask=mask)
+
+    @triton.jit
+    def _cadamw_plain_flat_block_kernel(
+        P_ptrs_ptr,       # (N,) int64
+        G_ptrs_ptr,       # (N,) int64 (refreshed via pinned ring before CG replay)
+        M_ptrs_ptr,       # (N,) int64
+        V_ptrs_ptr,       # (N,) int64
+        Sizes_ptr,        # (N,) int32
+        Grp_idx_ptr,      # (N,) int32
+        Blk_tidx_ptr,     # (total_blocks,) int32
+        Blk_off_ptr,      # (total_blocks,) int32
+        Grp_scalars_ptr,  # (G, 8) FP32: [lr, wd_factor, beta1, beta2, inv_bc1, inv_bc2, eps, has_wd]
+        Clip_scale_ptr,   # 0-D FP32 GPU scalar (1.0 when unscaled)
+        BLOCK: tl.constexpr,
+    ):
+        """1-launch flat-block-table Plain AdamW across all groups with register-fused `clip_scale`."""
+        pid = tl.program_id(0)
+        tidx = tl.load(Blk_tidx_ptr + pid)
+        off0 = tl.load(Blk_off_ptr + pid)
+        n = tl.load(Sizes_ptr + tidx)
+        g_idx = tl.load(Grp_idx_ptr + tidx)
+
+        s_base = g_idx * 8
+        lr = tl.load(Grp_scalars_ptr + s_base + 0)
+        wd_factor = tl.load(Grp_scalars_ptr + s_base + 1)
+        beta1 = tl.load(Grp_scalars_ptr + s_base + 2)
+        beta2 = tl.load(Grp_scalars_ptr + s_base + 3)
+        inv_bc1 = tl.load(Grp_scalars_ptr + s_base + 4)
+        inv_bc2 = tl.load(Grp_scalars_ptr + s_base + 5)
+        eps = tl.load(Grp_scalars_ptr + s_base + 6)
+        has_wd = tl.load(Grp_scalars_ptr + s_base + 7)
+        scale = tl.load(Clip_scale_ptr)
+
+        p_ptr = tl.load(P_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
+        g_ptr = tl.load(G_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
+        m_ptr = tl.load(M_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
+        v_ptr = tl.load(V_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
+
+        offs = off0 + tl.arange(0, BLOCK)
+        mask = offs < n
+
+        g_raw = tl.load(g_ptr + offs, mask=mask, other=0.0)
+        g = tl.where(scale == 0.0, 0.0, g_raw * scale)
+        m = tl.load(m_ptr + offs, mask=mask, other=0.0)
+        v = tl.load(v_ptr + offs, mask=mask, other=0.0)
+        p = tl.load(p_ptr + offs, mask=mask, other=0.0)
+
+        m_new = beta1 * m + (1.0 - beta1) * g
+        v_new = beta2 * v + (1.0 - beta2) * (g * g)
+        u = (m_new * inv_bc1) / (tl.sqrt(v_new * inv_bc2) + eps)
+
+        p_dec = tl.where(has_wd > 0.5, p * wd_factor, p)
+        p_new = p_dec - lr * u
+
+        tl.store(m_ptr + offs, m_new, mask=mask)
+        tl.store(v_ptr + offs, v_new, mask=mask)
+        tl.store(p_ptr + offs, p_new, mask=mask)
+
+    @triton.jit
+    def _cadamw_caut_pass1_flat_block_kernel(
+        G_ptrs_ptr,       # (N,) int64
+        M_ptrs_ptr,       # (N,) int64
+        V_ptrs_ptr,       # (N,) int64
+        Sizes_ptr,        # (N,) int32
+        Grp_idx_ptr,      # (N,) int32
+        Blk_tidx_ptr,     # (total_blocks,) int32
+        Blk_off_ptr,      # (total_blocks,) int32
+        Cnt_ptr,          # (N,) FP32 (zeroed before launch)
+        Grp_scalars_ptr,  # (G, 10) FP32
+        Clip_scale_ptr,   # 0-D FP32 GPU scalar
+        BLOCK: tl.constexpr,
+    ):
+        """Pass 1: update (m, v) in-place & atomic-accumulate cautious sign-alignment counts."""
+        pid = tl.program_id(0)
+        tidx = tl.load(Blk_tidx_ptr + pid)
+        off0 = tl.load(Blk_off_ptr + pid)
+        n = tl.load(Sizes_ptr + tidx)
+        g_idx = tl.load(Grp_idx_ptr + tidx)
+
+        s_base = g_idx * 10
+        beta1 = tl.load(Grp_scalars_ptr + s_base + 2)
+        beta2 = tl.load(Grp_scalars_ptr + s_base + 3)
+        inv_bc1 = tl.load(Grp_scalars_ptr + s_base + 4)
+        inv_bc2 = tl.load(Grp_scalars_ptr + s_base + 5)
+        eps = tl.load(Grp_scalars_ptr + s_base + 6)
+        scale = tl.load(Clip_scale_ptr)
+
+        g_ptr = tl.load(G_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
+        m_ptr = tl.load(M_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
+        v_ptr = tl.load(V_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
+
+        offs = off0 + tl.arange(0, BLOCK)
+        mask = offs < n
+
+        g_raw = tl.load(g_ptr + offs, mask=mask, other=0.0)
+        g = tl.where(scale == 0.0, 0.0, g_raw * scale)
+        m = tl.load(m_ptr + offs, mask=mask, other=0.0)
+        v = tl.load(v_ptr + offs, mask=mask, other=0.0)
+
+        m_new = beta1 * m + (1.0 - beta1) * g
+        v_new = beta2 * v + (1.0 - beta2) * (g * g)
+        tl.store(m_ptr + offs, m_new, mask=mask)
+        tl.store(v_ptr + offs, v_new, mask=mask)
+
+        u = (m_new * inv_bc1) / (tl.sqrt(v_new * inv_bc2) + eps)
+        aligned = mask & ((u * g) > 0.0)
+        cnt = tl.sum(tl.where(aligned, 1.0, 0.0), axis=0)
+        tl.atomic_add(Cnt_ptr + tidx, cnt)
+
+    @triton.jit
+    def _cadamw_caut_pass2_flat_block_kernel(
+        P_ptrs_ptr,       # (N,) int64
+        G_ptrs_ptr,       # (N,) int64
+        M_ptrs_ptr,       # (N,) int64
+        V_ptrs_ptr,       # (N,) int64
+        Sizes_ptr,        # (N,) int32
+        Grp_idx_ptr,      # (N,) int32
+        Blk_tidx_ptr,     # (total_blocks,) int32
+        Blk_off_ptr,      # (total_blocks,) int32
+        Cnt_ptr,          # (N,) FP32
+        Grp_scalars_ptr,  # (G, 10) FP32: [lr, wd_fac, b1, b2, inv_bc1, inv_bc2, eps, has_wd, caut_cap, cwd]
+        Clip_scale_ptr,   # 0-D FP32 GPU scalar
+        BLOCK: tl.constexpr,
+    ):
+        """Pass 2: apply cautious masked update + optional cautious weight decay."""
+        pid = tl.program_id(0)
+        tidx = tl.load(Blk_tidx_ptr + pid)
+        off0 = tl.load(Blk_off_ptr + pid)
+        n = tl.load(Sizes_ptr + tidx)
+        g_idx = tl.load(Grp_idx_ptr + tidx)
+
+        s_base = g_idx * 10
+        lr = tl.load(Grp_scalars_ptr + s_base + 0)
+        wd_factor = tl.load(Grp_scalars_ptr + s_base + 1)
+        inv_bc1 = tl.load(Grp_scalars_ptr + s_base + 4)
+        inv_bc2 = tl.load(Grp_scalars_ptr + s_base + 5)
+        eps = tl.load(Grp_scalars_ptr + s_base + 6)
+        has_wd = tl.load(Grp_scalars_ptr + s_base + 7)
+        caut_cap = tl.load(Grp_scalars_ptr + s_base + 8)
+        cwd_f = tl.load(Grp_scalars_ptr + s_base + 9)
+        scale = tl.load(Clip_scale_ptr)
+
+        p_ptr = tl.load(P_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
+        g_ptr = tl.load(G_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
+        m_ptr = tl.load(M_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
+        v_ptr = tl.load(V_ptrs_ptr + tidx).to(tl.pointer_type(tl.float32))
+
+        cnt = tl.load(Cnt_ptr + tidx)
+        frac = cnt / tl.maximum(n.to(tl.float32), 1.0)
+        rescale = tl.minimum(1.0 / tl.maximum(frac, 1e-3), caut_cap)
+
+        offs = off0 + tl.arange(0, BLOCK)
+        mask = offs < n
+
+        g_raw = tl.load(g_ptr + offs, mask=mask, other=0.0)
+        g = tl.where(scale == 0.0, 0.0, g_raw * scale)
+        m = tl.load(m_ptr + offs, mask=mask, other=0.0)
+        v = tl.load(v_ptr + offs, mask=mask, other=0.0)
+        p = tl.load(p_ptr + offs, mask=mask, other=0.0)
+
+        u = (m * inv_bc1) / (tl.sqrt(v * inv_bc2) + eps)
+        u_eff = tl.where((u * g) > 0.0, u * rescale, 0.0)
+
+        use_cwd = cwd_f > 0.5
+        eff_wd = tl.where(
+            has_wd > 0.5,
+            tl.where(use_cwd, tl.where((u_eff * p) > 0.0, wd_factor, 1.0), wd_factor),
+            1.0,
+        )
+        p_new = p * eff_wd - lr * u_eff
+        tl.store(p_ptr + offs, p_new, mask=mask)
+
+
+_CADAMW_FLAT_BLOCK: int = 1024
+
+
+def _build_flat_block_schedule(
+    sizes: Sequence[int],
+    block_size: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Build int32 `(sizes_dev, blk_tidx_dev, blk_off_dev, total_blocks)` with zero wasted CTAs."""
+    tidx_list: list[int] = []
+    off_list: list[int] = []
+    for tidx, sz in enumerate(sizes):
+        nb = (int(sz) + block_size - 1) // block_size
+        for b in range(nb):
+            tidx_list.append(tidx)
+            off_list.append(b * block_size)
+    sizes_dev = torch.tensor(list(sizes), device=device, dtype=torch.int32)
+    blk_tidx_dev = torch.tensor(tidx_list, device=device, dtype=torch.int32)
+    blk_off_dev = torch.tensor(off_list, device=device, dtype=torch.int32)
+    return sizes_dev, blk_tidx_dev, blk_off_dev, len(tidx_list)
+
+
+@dataclass
+class _FastCAdamWPlan:
+    device: torch.device
+    n_groups: int
+    all_params: list[nn.Parameter]
+    all_param_strides: list[tuple[int, ...]]
+    # Plain AdamW flat-block-table bucket
+    plain_params: list[nn.Parameter]
+    plain_states: list[dict[str, Any]]
+    plain_p_ptrs_dev: torch.Tensor | None
+    plain_g_ptrs_dev: torch.Tensor | None
+    plain_m_ptrs_dev: torch.Tensor | None
+    plain_v_ptrs_dev: torch.Tensor | None
+    plain_sizes_dev: torch.Tensor | None
+    plain_grp_idx_dev: torch.Tensor | None
+    plain_blk_tidx_dev: torch.Tensor | None
+    plain_blk_off_dev: torch.Tensor | None
+    plain_total_blocks: int
+    plain_g_ring: _EventGuardedPinnedRing | None
+    plain_p_ring: _EventGuardedPinnedRing | None
+    plain_cached_p_ptrs: tuple[int, ...]
+    plain_cached_g_ptrs: tuple[int, ...]
+    plain_scalars_dev: torch.Tensor | None  # (G * 8,) FP32
+    plain_scalars_ring: _EventGuardedPinnedRing | None
+    # Cautious AdamW flat-block-table bucket
+    caut_params: list[nn.Parameter]
+    caut_states: list[dict[str, Any]]
+    caut_p_ptrs_dev: torch.Tensor | None
+    caut_g_ptrs_dev: torch.Tensor | None
+    caut_m_ptrs_dev: torch.Tensor | None
+    caut_v_ptrs_dev: torch.Tensor | None
+    caut_sizes_dev: torch.Tensor | None
+    caut_grp_idx_dev: torch.Tensor | None
+    caut_blk_tidx_dev: torch.Tensor | None
+    caut_blk_off_dev: torch.Tensor | None
+    caut_total_blocks: int
+    caut_cnt_buf: torch.Tensor | None
+    caut_g_ring: _EventGuardedPinnedRing | None
+    caut_p_ring: _EventGuardedPinnedRing | None
+    caut_cached_p_ptrs: tuple[int, ...]
+    caut_cached_g_ptrs: tuple[int, ...]
+    caut_scalars_dev: torch.Tensor | None  # (G * 10,) FP32
+    caut_scalars_ring: _EventGuardedPinnedRing | None
+    ones_scale_dev: torch.Tensor
+    cg_graph: Any = None
+    cg_key: tuple[Any, ...] | None = None
+    cg_capture_count: int = 0
+    warmed_streams: set[int] = field(default_factory=set)
+    group_flags: tuple[tuple[int, bool, bool, int], ...] = ()
+
 
 class CautiousAdamW(torch.optim.Optimizer):
     """Cautious AdamW + Cautious Weight Decay (`C-AdamW + CWD`) for auxiliary parameter groups.
 
     Applies Liang et al. (2024) cautious sign-masking with capped rescale (`caut_cap=2.5`)
     and Chen et al. (2025) Cautious Weight Decay strictly to `ndim >= 2` tensors in eligible
-    groups (using a 2-launch batched pointer-table Triton kernel on CUDA), while applying fast
-    batched `_foreach` plain AdamW to all 0D/1D tensors (`p.ndim <= 1`) and excluded groups
-    (`aux_norms`, `aux_lr_scaled`). Zero D2H syncs on CUDA.
+    groups, while applying plain AdamW to all 0D/1D tensors (`p.ndim <= 1`) and excluded groups
+    (`aux_norms`, `aux_lr_scaled`, `aux_no_wd`). On CUDA, unifies ALL parameter groups into
+    a zero-wasted-CTA flat-block-table 1-CUDAGraph engine using 64-slot event-guarded pinned
+    rings for dynamic `g_ptrs` and cosine WSD scalars (`~0.18 ms`, zero D2H syncs).
     """
 
     def __init__(
@@ -1157,6 +1560,7 @@ class CautiousAdamW(torch.optim.Optimizer):
         cautious_wd: bool = True,
         caut_cap: float = 2.5,
         use_triton: bool = True,
+        use_cudagraph: bool = True,
     ) -> None:
         if lr < 0.0:
             raise ValueError(f"Invalid lr: {lr}")
@@ -1179,6 +1583,8 @@ class CautiousAdamW(torch.optim.Optimizer):
         }
         super().__init__(params, defaults)
         self.use_triton = bool(use_triton)
+        self.use_cudagraph = bool(use_cudagraph)
+        self._supports_native_clip_scale: bool = True
         self._cnt_bufs: dict[torch.device, torch.Tensor] = {}
         self._ptr_cache: dict[
             tuple[int, torch.device],
@@ -1188,11 +1594,19 @@ class CautiousAdamW(torch.optim.Optimizer):
         self._step_ring: dict[torch.device, tuple[torch.Tensor, torch.Tensor, int]] = {}
         # Fast-path steady-state per-group execution cache (avoids 180+ per-param layout checks/step)
         self._fast_group_cache: dict[int, dict[str, Any]] = {}
+        self._fast_plan: _FastCAdamWPlan | None = None
+        self._fused_clip_scale: torch.Tensor | None = None
+
+    def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
+        """Bind or clear a static 0-D GPU `clip_scale` buffer for Pass-1 register fusion."""
+        self._fused_clip_scale = clip_scale
+        self._fast_group_cache.clear()
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         super().load_state_dict(state_dict)
         self._ptr_cache.clear()
         self._fast_group_cache.clear()
+        self._fast_plan = None
         # Clone restored moment buffers (preserving each parameter's memory format) so state
         # never aliases another optimizer instance and channels_last layouts remain aligned.
         for group in self.param_groups:
@@ -1278,12 +1692,410 @@ class CautiousAdamW(torch.optim.Optimizer):
         self._ptr_cache[cache_key] = (key_tuple, ptrs_dev, sizes_dev, max_n)
         return ptrs_dev, sizes_dev, max_n
 
+    def _build_fast_plan(self) -> _FastCAdamWPlan | None:
+        if not (self.use_triton and _HAS_TRITON):
+            return None
+        devices: set[torch.device] = set()
+        all_params: list[nn.Parameter] = []
+        all_strides: list[tuple[int, ...]] = []
+        plain_items: list[tuple[nn.Parameter, int, dict[str, Any]]] = []
+        caut_items: list[tuple[nn.Parameter, int, dict[str, Any]]] = []
+        grp_flags: list[tuple[int, bool, bool, int]] = []
+        max_i32_el = (1 << 31) - _CADAMW_FLAT_BLOCK
+
+        for g_idx, group in enumerate(self.param_groups):
+            grp_caut = bool(group.get("cautious", True))
+            grp_cwd = bool(group.get("cautious_wd", True))
+            grp_flags.append((g_idx, grp_caut, grp_cwd, len(group["params"])))
+            for p in group["params"]:
+                if (
+                    p.dtype != torch.float32
+                    or p.device.type != "cuda"
+                    or p.numel() <= 0
+                    or p.numel() >= max_i32_el
+                    or not is_flat_contiguous(p)
+                ):
+                    return None
+                devices.add(p.device)
+                if len(devices) > 1:
+                    return None
+                use_caut_p = grp_caut and (p.ndim >= 2)
+                use_cwd_p = grp_cwd and (p.ndim >= 2)
+                if (not use_caut_p) and use_cwd_p:
+                    return None
+
+                st = self.state[p]
+                if not st:
+                    st["step"] = 0
+                    st["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                    st["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                m_t = st.get("exp_avg")
+                v_t = st.get("exp_avg_sq")
+                if (
+                    not isinstance(m_t, torch.Tensor)
+                    or not isinstance(v_t, torch.Tensor)
+                    or m_t.dtype != torch.float32
+                    or v_t.dtype != torch.float32
+                    or m_t.device != p.device
+                    or v_t.device != p.device
+                    or not same_flat_layout(p, m_t)
+                    or not same_flat_layout(p, v_t)
+                ):
+                    return None
+
+                all_params.append(p)
+                all_strides.append(tuple(p.stride()))
+                if use_caut_p:
+                    caut_items.append((p, g_idx, st))
+                else:
+                    plain_items.append((p, g_idx, st))
+
+        if not all_params or not devices:
+            return None
+        dev = next(iter(devices))
+        n_groups = len(self.param_groups)
+
+        if plain_items:
+            p_ps = [x[0] for x in plain_items]
+            p_gs = [x[1] for x in plain_items]
+            p_sts = [x[2] for x in plain_items]
+            p_sizes = [int(p.numel()) for p in p_ps]
+            p_sizes_dev, p_btidx, p_boff, p_tot_blk = _build_flat_block_schedule(
+                p_sizes, _CADAMW_FLAT_BLOCK, dev
+            )
+            p_p_ptrs = tuple(p.data_ptr() for p in p_ps)
+            p_p_dev = torch.tensor(p_p_ptrs, device=dev, dtype=torch.int64)
+            p_g_dev = torch.empty((len(p_ps),), device=dev, dtype=torch.int64)
+            p_m_dev = torch.tensor(
+                [st["exp_avg"].data_ptr() for st in p_sts], device=dev, dtype=torch.int64
+            )
+            p_v_dev = torch.tensor(
+                [st["exp_avg_sq"].data_ptr() for st in p_sts], device=dev, dtype=torch.int64
+            )
+            p_gidx_dev = torch.tensor(p_gs, device=dev, dtype=torch.int32)
+            p_g_ring = _EventGuardedPinnedRing(len(p_ps), torch.int64, dev, ring_size=64)
+            p_p_ring = _EventGuardedPinnedRing(len(p_ps), torch.int64, dev, ring_size=64)
+            p_sc_dev = torch.empty((n_groups * 8,), device=dev, dtype=torch.float32)
+            p_sc_ring = _EventGuardedPinnedRing(n_groups * 8, torch.float32, dev, ring_size=64)
+        else:
+            p_ps, p_sts = [], []
+            p_p_dev = p_g_dev = p_m_dev = p_v_dev = p_sizes_dev = p_gidx_dev = None
+            p_btidx = p_boff = p_sc_dev = None
+            p_tot_blk = 0
+            p_g_ring = p_p_ring = p_sc_ring = None
+            p_p_ptrs = ()
+
+        if caut_items:
+            c_ps = [x[0] for x in caut_items]
+            c_gs = [x[1] for x in caut_items]
+            c_sts = [x[2] for x in caut_items]
+            c_sizes = [int(p.numel()) for p in c_ps]
+            c_sizes_dev, c_btidx, c_boff, c_tot_blk = _build_flat_block_schedule(
+                c_sizes, _CADAMW_FLAT_BLOCK, dev
+            )
+            c_p_ptrs = tuple(p.data_ptr() for p in c_ps)
+            c_p_dev = torch.tensor(c_p_ptrs, device=dev, dtype=torch.int64)
+            c_g_dev = torch.empty((len(c_ps),), device=dev, dtype=torch.int64)
+            c_m_dev = torch.tensor(
+                [st["exp_avg"].data_ptr() for st in c_sts], device=dev, dtype=torch.int64
+            )
+            c_v_dev = torch.tensor(
+                [st["exp_avg_sq"].data_ptr() for st in c_sts], device=dev, dtype=torch.int64
+            )
+            c_gidx_dev = torch.tensor(c_gs, device=dev, dtype=torch.int32)
+            c_cnt_buf = torch.zeros((len(c_ps),), device=dev, dtype=torch.float32)
+            c_g_ring = _EventGuardedPinnedRing(len(c_ps), torch.int64, dev, ring_size=64)
+            c_p_ring = _EventGuardedPinnedRing(len(c_ps), torch.int64, dev, ring_size=64)
+            c_sc_dev = torch.empty((n_groups * 10,), device=dev, dtype=torch.float32)
+            c_sc_ring = _EventGuardedPinnedRing(n_groups * 10, torch.float32, dev, ring_size=64)
+        else:
+            c_ps, c_sts = [], []
+            c_p_dev = c_g_dev = c_m_dev = c_v_dev = c_sizes_dev = c_gidx_dev = None
+            c_btidx = c_boff = c_cnt_buf = c_sc_dev = None
+            c_tot_blk = 0
+            c_g_ring = c_p_ring = c_sc_ring = None
+            c_p_ptrs = ()
+
+        return _FastCAdamWPlan(
+            device=dev,
+            n_groups=n_groups,
+            all_params=all_params,
+            all_param_strides=all_strides,
+            plain_params=p_ps,
+            plain_states=p_sts,
+            plain_p_ptrs_dev=p_p_dev,
+            plain_g_ptrs_dev=p_g_dev,
+            plain_m_ptrs_dev=p_m_dev,
+            plain_v_ptrs_dev=p_v_dev,
+            plain_sizes_dev=p_sizes_dev,
+            plain_grp_idx_dev=p_gidx_dev,
+            plain_blk_tidx_dev=p_btidx,
+            plain_blk_off_dev=p_boff,
+            plain_total_blocks=p_tot_blk,
+            plain_g_ring=p_g_ring,
+            plain_p_ring=p_p_ring,
+            plain_cached_p_ptrs=p_p_ptrs,
+            plain_cached_g_ptrs=(),
+            plain_scalars_dev=p_sc_dev,
+            plain_scalars_ring=p_sc_ring,
+            caut_params=c_ps,
+            caut_states=c_sts,
+            caut_p_ptrs_dev=c_p_dev,
+            caut_g_ptrs_dev=c_g_dev,
+            caut_m_ptrs_dev=c_m_dev,
+            caut_v_ptrs_dev=c_v_dev,
+            caut_sizes_dev=c_sizes_dev,
+            caut_grp_idx_dev=c_gidx_dev,
+            caut_blk_tidx_dev=c_btidx,
+            caut_blk_off_dev=c_boff,
+            caut_total_blocks=c_tot_blk,
+            caut_cnt_buf=c_cnt_buf,
+            caut_g_ring=c_g_ring,
+            caut_p_ring=c_p_ring,
+            caut_cached_p_ptrs=c_p_ptrs,
+            caut_cached_g_ptrs=(),
+            caut_scalars_dev=c_sc_dev,
+            caut_scalars_ring=c_sc_ring,
+            ones_scale_dev=torch.ones((), device=dev, dtype=torch.float32),
+            warmed_streams=set(),
+            group_flags=tuple(grp_flags),
+        )
+
+    @staticmethod
+    def _launch_fast_kernels(plan: _FastCAdamWPlan, cs_arg: torch.Tensor) -> None:
+        if plan.plain_total_blocks > 0:
+            _cadamw_plain_flat_block_kernel[(plan.plain_total_blocks,)](
+                plan.plain_p_ptrs_dev,
+                plan.plain_g_ptrs_dev,
+                plan.plain_m_ptrs_dev,
+                plan.plain_v_ptrs_dev,
+                plan.plain_sizes_dev,
+                plan.plain_grp_idx_dev,
+                plan.plain_blk_tidx_dev,
+                plan.plain_blk_off_dev,
+                plan.plain_scalars_dev,
+                cs_arg,
+                BLOCK=_CADAMW_FLAT_BLOCK,
+                num_warps=8,
+            )
+        if plan.caut_total_blocks > 0:
+            assert plan.caut_cnt_buf is not None
+            plan.caut_cnt_buf.zero_()
+            _cadamw_caut_pass1_flat_block_kernel[(plan.caut_total_blocks,)](
+                plan.caut_g_ptrs_dev,
+                plan.caut_m_ptrs_dev,
+                plan.caut_v_ptrs_dev,
+                plan.caut_sizes_dev,
+                plan.caut_grp_idx_dev,
+                plan.caut_blk_tidx_dev,
+                plan.caut_blk_off_dev,
+                plan.caut_cnt_buf,
+                plan.caut_scalars_dev,
+                cs_arg,
+                BLOCK=_CADAMW_FLAT_BLOCK,
+                num_warps=8,
+            )
+            _cadamw_caut_pass2_flat_block_kernel[(plan.caut_total_blocks,)](
+                plan.caut_p_ptrs_dev,
+                plan.caut_g_ptrs_dev,
+                plan.caut_m_ptrs_dev,
+                plan.caut_v_ptrs_dev,
+                plan.caut_sizes_dev,
+                plan.caut_grp_idx_dev,
+                plan.caut_blk_tidx_dev,
+                plan.caut_blk_off_dev,
+                plan.caut_cnt_buf,
+                plan.caut_scalars_dev,
+                cs_arg,
+                BLOCK=_CADAMW_FLAT_BLOCK,
+                num_warps=8,
+            )
+
+    def _try_fast_flat_step(self) -> bool:
+        """Unified flat-block-table 1-CUDAGraph step across all groups (returns False on fallback)."""
+        if not (self.use_triton and _HAS_TRITON):
+            return False
+
+        plan = self._fast_plan
+        if plan is None or plan.n_groups != len(self.param_groups):
+            # Guard: do NOT allocate state for params whose grad is None!
+            if not all(p.grad is not None for g in self.param_groups for p in g["params"]):
+                return False
+            plan = self._build_fast_plan()
+            self._fast_plan = plan
+        else:
+            n_tot = sum(len(g["params"]) for g in self.param_groups)
+            if n_tot != len(plan.all_params) or any(
+                plan.group_flags[g_idx]
+                != (
+                    g_idx,
+                    bool(group.get("cautious", True)),
+                    bool(group.get("cautious_wd", True)),
+                    len(group["params"]),
+                )
+                for g_idx, group in enumerate(self.param_groups)
+            ):
+                if not all(p.grad is not None for g in self.param_groups for p in g["params"]):
+                    return False
+                plan = self._build_fast_plan()
+                self._fast_plan = plan
+
+        if plan is None:
+            return False
+
+        cs = self._fused_clip_scale
+        if cs is not None and cs.device != plan.device:
+            return False
+
+        all_grads = [p.grad for p in plan.all_params]
+        if all(g is None for g in all_grads):
+            return True
+        if not all(
+            g is not None
+            and g.device == plan.device
+            and g.dtype == torch.float32
+            and not g.is_sparse
+            and (g.stride() == st or same_flat_layout(p, g))
+            for p, g, st in zip(plan.all_params, all_grads, plan.all_param_strides)
+        ):
+            return False
+
+        # Verify uniform step count within each param_group (allows different step counts across groups)
+        group_steps: list[int] = []
+        for group in self.param_groups:
+            ps = group["params"]
+            if not ps:
+                group_steps.append(0)
+                continue
+            s0 = int(self.state[ps[0]]["step"])
+            if not all(int(self.state[p]["step"]) == s0 for p in ps):
+                return False
+            group_steps.append(s0 + 1)
+
+        # Commit step increments
+        for st_list in (plan.plain_states, plan.caut_states):
+            for st in st_list:
+                st["step"] = int(st["step"]) + 1
+
+        if plan.plain_total_blocks > 0:
+            assert (
+                plan.plain_scalars_ring is not None
+                and plan.plain_scalars_dev is not None
+                and plan.plain_p_ring is not None
+                and plan.plain_g_ring is not None
+                and plan.plain_p_ptrs_dev is not None
+                and plan.plain_g_ptrs_dev is not None
+            )
+            p_sc: list[float] = []
+            for g_idx, group in enumerate(self.param_groups):
+                lr = float(group["lr"])
+                b1, b2 = float(group["betas"][0]), float(group["betas"][1])
+                eps = float(group["eps"])
+                wd = float(group["weight_decay"])
+                st_g = max(1, group_steps[g_idx])
+                p_sc.extend(
+                    (
+                        lr,
+                        1.0 - lr * wd,
+                        b1,
+                        b2,
+                        1.0 / (1.0 - (b1**st_g)),
+                        1.0 / (1.0 - (b2**st_g)),
+                        eps,
+                        1.0 if (wd > 0.0 and lr > 0.0) else 0.0,
+                    )
+                )
+            plan.plain_scalars_ring.copy_to_device(p_sc, plan.plain_scalars_dev)
+            cur_p = tuple(p.data_ptr() for p in plan.plain_params)
+            cur_g = tuple(p.grad.data_ptr() for p in plan.plain_params if p.grad is not None)
+            if cur_p != plan.plain_cached_p_ptrs:
+                plan.plain_p_ring.copy_to_device(cur_p, plan.plain_p_ptrs_dev)
+                plan.plain_cached_p_ptrs = cur_p
+            if cur_g != plan.plain_cached_g_ptrs:
+                plan.plain_g_ring.copy_to_device(cur_g, plan.plain_g_ptrs_dev)
+                plan.plain_cached_g_ptrs = cur_g
+
+        if plan.caut_total_blocks > 0:
+            assert (
+                plan.caut_scalars_ring is not None
+                and plan.caut_scalars_dev is not None
+                and plan.caut_p_ring is not None
+                and plan.caut_g_ring is not None
+                and plan.caut_p_ptrs_dev is not None
+                and plan.caut_g_ptrs_dev is not None
+            )
+            c_sc: list[float] = []
+            for g_idx, group in enumerate(self.param_groups):
+                lr = float(group["lr"])
+                b1, b2 = float(group["betas"][0]), float(group["betas"][1])
+                eps = float(group["eps"])
+                wd = float(group["weight_decay"])
+                caut_cap = float(group.get("caut_cap", 2.5))
+                grp_cwd = 1.0 if bool(group.get("cautious_wd", True)) else 0.0
+                st_g = max(1, group_steps[g_idx])
+                c_sc.extend(
+                    (
+                        lr,
+                        1.0 - lr * wd,
+                        b1,
+                        b2,
+                        1.0 / (1.0 - (b1**st_g)),
+                        1.0 / (1.0 - (b2**st_g)),
+                        eps,
+                        1.0 if (wd > 0.0 and lr > 0.0) else 0.0,
+                        caut_cap,
+                        grp_cwd,
+                    )
+                )
+            plan.caut_scalars_ring.copy_to_device(c_sc, plan.caut_scalars_dev)
+            cur_p = tuple(p.data_ptr() for p in plan.caut_params)
+            cur_g = tuple(p.grad.data_ptr() for p in plan.caut_params if p.grad is not None)
+            if cur_p != plan.caut_cached_p_ptrs:
+                plan.caut_p_ring.copy_to_device(cur_p, plan.caut_p_ptrs_dev)
+                plan.caut_cached_p_ptrs = cur_p
+            if cur_g != plan.caut_cached_g_ptrs:
+                plan.caut_g_ring.copy_to_device(cur_g, plan.caut_g_ptrs_dev)
+                plan.caut_cached_g_ptrs = cur_g
+
+        cs_arg = cs if cs is not None else plan.ones_scale_dev
+        cur_stream = torch.cuda.current_stream(device=plan.device)
+        cur_stream_id = int(cur_stream.cuda_stream)
+        cap_stream = (
+            None if cur_stream == torch.cuda.default_stream(device=plan.device) else cur_stream
+        )
+        cur_key = (int(cs_arg.data_ptr()), cur_stream_id)
+
+        if (
+            self.use_cudagraph
+            and cur_stream_id in plan.warmed_streams
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            if plan.cg_graph is not None and plan.cg_key == cur_key:
+                plan.cg_graph.replay()
+                return True
+            if plan.cg_capture_count < 4:
+                g_cg = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_cg, stream=cap_stream):
+                    self._launch_fast_kernels(plan, cs_arg)
+                plan.cg_graph = g_cg
+                plan.cg_key = cur_key
+                plan.cg_capture_count += 1
+                g_cg.replay()
+                return True
+
+        plan.warmed_streams.add(cur_stream_id)
+        self._launch_fast_kernels(plan, cs_arg)
+        return True
+
     @torch.no_grad()
     def step(self, closure: Callable[[], Any] | None = None) -> Any:
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
+
+        if self._try_fast_flat_step():
+            return loss
 
         for group_idx, group in enumerate(self.param_groups):
             params = group["params"]
@@ -1321,23 +2133,66 @@ class CautiousAdamW(torch.optim.Optimizer):
                             for st in f_states:
                                 st["step"] = next_step
                             dev = fast_entry["device"]
+                            cs = self._fused_clip_scale
+                            use_cs = cs is not None and cs.device == dev
                             if f_kind == "plain":
-                                step_dev = self._get_step_scalar_dev(dev, next_step)
-                                torch._fused_adamw_(
-                                    fast_entry["p_data"],
-                                    gs_raw,
-                                    fast_entry["ms"],
-                                    fast_entry["vs"],
-                                    [],
-                                    [step_dev] * len(params),
-                                    lr=lr,
-                                    beta1=beta1,
-                                    beta2=beta2,
-                                    weight_decay=wd,
-                                    eps=eps,
-                                    amsgrad=False,
-                                    maximize=False,
-                                )
+                                if use_cs and self.use_triton and _HAS_TRITON and "ptrs_dev" in fast_entry:
+                                    inv_bc1 = 1.0 / (1.0 - (beta1**next_step))
+                                    inv_bc2 = 1.0 / (1.0 - (beta2**next_step))
+                                    n_t = fast_entry["n_t"]
+                                    block = 1024
+                                    grid = (triton.cdiv(fast_entry["max_n"], block), n_t)
+                                    assert cs is not None
+                                    _plain_adamw_batched_scaled_kernel[grid](
+                                        fast_entry["ptrs_dev"],
+                                        fast_entry["sizes_dev"],
+                                        cs,
+                                        n_t,
+                                        beta1,
+                                        beta2,
+                                        inv_bc1,
+                                        inv_bc2,
+                                        eps,
+                                        lr,
+                                        wd_factor,
+                                        HAS_WD=has_wd,
+                                        BLOCK=block,
+                                        num_warps=8,
+                                    )
+                                elif cs is None:
+                                    step_dev = self._get_step_scalar_dev(dev, next_step)
+                                    torch._fused_adamw_(
+                                        fast_entry["p_data"],
+                                        gs_raw,
+                                        fast_entry["ms"],
+                                        fast_entry["vs"],
+                                        [],
+                                        [step_dev] * len(params),
+                                        lr=lr,
+                                        beta1=beta1,
+                                        beta2=beta2,
+                                        weight_decay=wd,
+                                        eps=eps,
+                                        amsgrad=False,
+                                        maximize=False,
+                                    )
+                                else:
+                                    inv_bc1 = 1.0 / (1.0 - (beta1**next_step))
+                                    inv_bc2 = 1.0 / (1.0 - (beta2**next_step))
+                                    gs_s = [_safe_scale_tensor(g, cs) for g in gs_raw if g is not None]
+                                    ms_f = fast_entry["ms"]
+                                    vs_f = fast_entry["vs"]
+                                    ps_f = fast_entry["p_data"]
+                                    torch._foreach_mul_(ms_f, beta1)
+                                    torch._foreach_add_(ms_f, gs_s, alpha=1.0 - beta1)
+                                    torch._foreach_mul_(vs_f, beta2)
+                                    torch._foreach_addcmul_(vs_f, gs_s, gs_s, value=1.0 - beta2)
+                                    denom = torch._foreach_mul(vs_f, inv_bc2)
+                                    torch._foreach_sqrt_(denom)
+                                    torch._foreach_add_(denom, eps)
+                                    if has_wd:
+                                        torch._foreach_mul_(ps_f, wd_factor)
+                                    torch._foreach_addcdiv_(ps_f, ms_f, denom, value=-lr * inv_bc1)
                             else:
                                 inv_bc1 = 1.0 / (1.0 - (beta1**next_step))
                                 inv_bc2 = 1.0 / (1.0 - (beta2**next_step))
@@ -1345,16 +2200,19 @@ class CautiousAdamW(torch.optim.Optimizer):
                                 cnt_buf = self._get_cnt_buf(dev, n_t)
                                 block = 1024
                                 grid = (triton.cdiv(fast_entry["max_n"], block), n_t)
+                                cs_arg = cs if use_cs and cs is not None else cnt_buf
                                 _cadamw_batched_pass1_kernel[grid](
                                     fast_entry["ptrs_dev"],
                                     fast_entry["sizes_dev"],
                                     cnt_buf,
+                                    cs_arg,
                                     n_t,
                                     beta1,
                                     beta2,
                                     inv_bc1,
                                     inv_bc2,
                                     eps,
+                                    HAS_CLIP_SCALE=use_cs,
                                     BLOCK=block,
                                     num_warps=8,
                                 )
@@ -1362,6 +2220,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                                     fast_entry["ptrs_dev"],
                                     fast_entry["sizes_dev"],
                                     cnt_buf,
+                                    cs_arg,
                                     n_t,
                                     inv_bc1,
                                     inv_bc2,
@@ -1371,6 +2230,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                                     caut_cap,
                                     HAS_WD=has_wd,
                                     CAUTIOUS_WD=grp_cwd,
+                                    HAS_CLIP_SCALE=use_cs,
                                     BLOCK=block,
                                     num_warps=8,
                                 )
@@ -1385,6 +2245,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                 list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
             ] = {}
 
+            cs = self._fused_clip_scale
             for p in params:
                 if p.grad is None:
                     continue
@@ -1414,6 +2275,8 @@ class CautiousAdamW(torch.optim.Optimizer):
                         plain_by_dev.setdefault((p.device, p.dtype, step_t), []).append((p.data, g_al, m, v))
                     else:
                         g_f = g.to(torch.float32)
+                        if cs is not None:
+                            g_f = _safe_scale_tensor(g_f, cs)
                         m.mul_(beta1).add_(g_f, alpha=1.0 - beta1)
                         v.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
                         u = (m * inv_bc1) / ((v * inv_bc2).sqrt_() + eps)
@@ -1444,6 +2307,8 @@ class CautiousAdamW(torch.optim.Optimizer):
 
                 # Exact PyTorch fallback (CPU / BF16 / exotic non-contiguous / non-cautious CWD)
                 g_f = g.to(torch.float32)
+                if cs is not None:
+                    g_f = _safe_scale_tensor(g_f, cs)
                 m.mul_(beta1).add_(g_f, alpha=1.0 - beta1)
                 v.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
                 u = (m * inv_bc1) / ((v * inv_bc2).sqrt_() + eps)
@@ -1472,13 +2337,81 @@ class CautiousAdamW(torch.optim.Optimizer):
                     p.data.copy_(p_f)
 
             # Fast single-launch fused AdamW on CUDA (or _foreach on CPU) for 0D/1D & excluded groups
+            cs = self._fused_clip_scale
             for (dev, _dt, step_t), items in plain_by_dev.items():
                 ps = [x[0] for x in items]
                 gs = [x[1] for x in items]
                 ms = [x[2] for x in items]
                 vs = [x[3] for x in items]
+                use_cs_dev = cs is not None and cs.device == dev
                 if (
-                    dev.type == "cuda"
+                    use_cs_dev
+                    and cs is not None
+                    and self.use_triton
+                    and _HAS_TRITON
+                    and dev.type == "cuda"
+                    and _dt == torch.float32
+                    and all(
+                        is_flat_contiguous(p_i)
+                        and same_flat_layout(p_i, g_i)
+                        and same_flat_layout(p_i, m_i)
+                        and same_flat_layout(p_i, v_i)
+                        for p_i, g_i, m_i, v_i in items
+                    )
+                ):
+                    n_t = len(items)
+                    inv_bc1 = 1.0 / (1.0 - (beta1**step_t))
+                    inv_bc2 = 1.0 / (1.0 - (beta2**step_t))
+                    ptrs_dev, sizes_dev, max_n = self._get_batched_ptr_tables(
+                        group_idx + 100000, dev, items
+                    )
+                    block = 1024
+                    grid = (triton.cdiv(max_n, block), n_t)
+                    _plain_adamw_batched_scaled_kernel[grid](
+                        ptrs_dev,
+                        sizes_dev,
+                        cs,
+                        n_t,
+                        beta1,
+                        beta2,
+                        inv_bc1,
+                        inv_bc2,
+                        eps,
+                        lr,
+                        wd_factor,
+                        HAS_WD=has_wd,
+                        BLOCK=block,
+                        num_warps=8,
+                    )
+                    if (
+                        not grp_caut
+                        and not grp_cwd
+                        and len(items) == len(params)
+                        and len(plain_by_dev) == 1
+                        and not triton_caut_by_dev_step
+                        and all(
+                            p.grad is not None and g_i.data_ptr() == p.grad.data_ptr()
+                            for p, g_i in zip(params, gs)
+                        )
+                    ):
+                        self._fast_group_cache[group_idx] = {
+                            "kind": "plain",
+                            "device": dev,
+                            "n_params": len(params),
+                            "n_t": n_t,
+                            "ptrs_dev": ptrs_dev,
+                            "sizes_dev": sizes_dev,
+                            "max_n": max_n,
+                            "p_data": ps,
+                            "ms": ms,
+                            "vs": vs,
+                            "states": [self.state[p] for p in params],
+                            "p_ptrs": tuple(p.data_ptr() for p in params),
+                            "g_ptrs": tuple(g_i.data_ptr() for g_i in gs),
+                        }
+                elif (
+                    cs is None
+                    and dev.type == "cuda"
                     and hasattr(torch, "_fused_adamw_")
                     and all(
                         same_flat_layout(p_i, g_i)
@@ -1529,10 +2462,11 @@ class CautiousAdamW(torch.optim.Optimizer):
                 else:
                     inv_bc1 = 1.0 / (1.0 - (beta1**step_t))
                     inv_bc2 = 1.0 / (1.0 - (beta2**step_t))
+                    gs_eff = [_safe_scale_tensor(g, cs) for g in gs] if cs is not None else gs
                     torch._foreach_mul_(ms, beta1)
-                    torch._foreach_add_(ms, gs, alpha=1.0 - beta1)
+                    torch._foreach_add_(ms, gs_eff, alpha=1.0 - beta1)
                     torch._foreach_mul_(vs, beta2)
-                    torch._foreach_addcmul_(vs, gs, gs, value=1.0 - beta2)
+                    torch._foreach_addcmul_(vs, gs_eff, gs_eff, value=1.0 - beta2)
                     denom = torch._foreach_mul(vs, inv_bc2)
                     torch._foreach_sqrt_(denom)
                     torch._foreach_add_(denom, eps)
@@ -1547,18 +2481,22 @@ class CautiousAdamW(torch.optim.Optimizer):
                 inv_bc2 = 1.0 / (1.0 - (beta2**step_t))
                 ptrs_dev, sizes_dev, max_n = self._get_batched_ptr_tables(group_idx, dev, items)
                 cnt_buf = self._get_cnt_buf(dev, n_t)
+                use_cs_dev = cs is not None and cs.device == dev
+                cs_arg = cs if use_cs_dev and cs is not None else cnt_buf
                 block = 1024
                 grid = (triton.cdiv(max_n, block), n_t)
                 _cadamw_batched_pass1_kernel[grid](
                     ptrs_dev,
                     sizes_dev,
                     cnt_buf,
+                    cs_arg,
                     n_t,
                     beta1,
                     beta2,
                     inv_bc1,
                     inv_bc2,
                     eps,
+                    HAS_CLIP_SCALE=use_cs_dev,
                     BLOCK=block,
                     num_warps=8,
                 )
@@ -1566,6 +2504,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                     ptrs_dev,
                     sizes_dev,
                     cnt_buf,
+                    cs_arg,
                     n_t,
                     inv_bc1,
                     inv_bc2,
@@ -1575,6 +2514,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                     caut_cap,
                     HAS_WD=has_wd,
                     CAUTIOUS_WD=grp_cwd,
+                    HAS_CLIP_SCALE=use_cs_dev,
                     BLOCK=block,
                     num_warps=8,
                 )
@@ -1734,6 +2674,9 @@ def resolve_aux_opt_kwargs(
         "aux_corr_lr_scale": aux_corr_lr_scale,
         "aux_conv_max_padded_buckets": int(kwargs.get("aux_conv_max_padded_buckets", 4)),
         "aux_conv_use_cudagraph": bool(kwargs.get("aux_conv_use_cudagraph", True)),
+        "aux_use_cudagraph": bool(
+            kwargs.get("aux_use_cudagraph", kwargs.get("use_cudagraph", True))
+        ),
     }
 
 
@@ -1761,6 +2704,7 @@ def build_hybrid_matrix_optimizer(
     aux_corr_lr_scale: float = 1.0,
     aux_conv_max_padded_buckets: int = 4,
     aux_conv_use_cudagraph: bool = True,
+    aux_use_cudagraph: bool = True,
 ) -> HybridOptimizer:
     """Wrap a custom 2D-matrix optimizer with auxiliary AdamW / C-AdamW+CWD (+ optional 4D-Conv NorMuon)."""
     conv_normuon_named: list[tuple[str, nn.Parameter]] = []
@@ -1811,6 +2755,7 @@ def build_hybrid_matrix_optimizer(
                 cautious=True,
                 cautious_wd=aux_cautious_wd,
                 caut_cap=aux_caut_cap,
+                use_cudagraph=aux_use_cudagraph,
             )
             if aux_groups
             else None
@@ -1868,11 +2813,6 @@ def build_hybrid_matrix_optimizer(
                 }
             )
 
-        eff_max_sb = (
-            max(1, int(aux_conv_max_padded_buckets) // len(conv_groups))
-            if int(aux_conv_max_padded_buckets) > 0 and len(conv_groups) > 1
-            else int(aux_conv_max_padded_buckets)
-        )
         aux_conv_opt = NorMuonOptimizer(
             conv_groups,
             lr=eff_conv_lr,
@@ -1888,7 +2828,7 @@ def build_hybrid_matrix_optimizer(
             mup_gamma=0.5,
             cautious_wd=True,
             adamc_wd=True,
-            max_padded_buckets=eff_max_sb,
+            max_padded_buckets=int(aux_conv_max_padded_buckets),
             use_cudagraph=bool(aux_conv_use_cudagraph),
             profile_timings=False,
         )
@@ -2668,14 +3608,17 @@ if _HAS_TRITON:
         G_ptr,
         cautious_scales_ptr,
         scalars_ptr,
+        send_buf_ptr,
+        send_offs_ptr,
         s_shape,
         n_per_mat,
         CAUTIOUS: tl.constexpr,
         CAUTIOUS_WD: tl.constexpr,
         IS_BF16: tl.constexpr,
+        WRITE_SENDBUF: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        """Fused OKLS AdamC decay + optional cautious mask/CWD + muP scaled step update.
+        """Fused OKLS AdamC decay + optional cautious mask/CWD + muP step + optional BF16 send_buf pack.
 
         scalars_ptr layout:
           [0] = lr * c_mom, [1] = decay_factor (1.0 - wd_eff)
@@ -2709,9 +3652,16 @@ if _HAS_TRITON:
         p_new = eff_decay * p_val + alpha * u_val
 
         if IS_BF16:
-            tl.store(p_ptr + offs, p_new.to(tl.bfloat16), mask=mask)
+            p_bf16 = p_new.to(tl.bfloat16)
+            tl.store(p_ptr + offs, p_bf16, mask=mask)
+            if WRITE_SENDBUF:
+                sb_off = tl.load(send_offs_ptr + pid_b)
+                tl.store(send_buf_ptr + sb_off + offs, p_bf16, mask=mask)
         else:
             tl.store(p_ptr + offs, p_new, mask=mask)
+            if WRITE_SENDBUF:
+                sb_off = tl.load(send_offs_ptr + pid_b)
+                tl.store(send_buf_ptr + sb_off + offs, p_new.to(tl.bfloat16), mask=mask)
 
     @triton.jit
     def _cans_step0_init_kernel(
@@ -3759,13 +4709,25 @@ def fused_okls_param_update_(
     cautious_scales: torch.Tensor | None = None,
     cautious: bool = False,
     cautious_wd: bool = False,
-) -> None:
-    """Fused OKLS AdamC decay + optional cautious mask/CWD + muP-scaled update into FP32/BF16 params."""
+    send_buf: torch.Tensor | None = None,
+    send_offsets: torch.Tensor | None = None,
+) -> bool:
+    """Fused OKLS AdamC decay + optional cautious mask/CWD + muP update (+ optional BF16 send_buf).
+
+    Returns True iff `send_buf` was populated directly in-register for every parameter in `params`.
+    """
     K = len(params)
     n_per_mat = int(U.numel() // K) if K > 0 else 0
     if K == 0 or n_per_mat == 0:
-        return
+        return False
     use_caut = bool(cautious and G is not None and cautious_scales is not None)
+    write_sb = bool(
+        send_buf is not None
+        and send_offsets is not None
+        and send_buf.is_cuda
+        and send_buf.dtype == torch.bfloat16
+        and send_offsets.is_cuda
+    )
     if (
         _can_use_triton_fp32(U)
         and (not use_caut or (_can_use_triton_fp32(G) and cautious_scales is not None and cautious_scales.is_cuda))
@@ -3778,21 +4740,26 @@ def fused_okls_param_update_(
         grid = (triton.cdiv(n_per_mat, block), K)
         g_arg = G if use_caut and G is not None else U
         cs_arg = cautious_scales if use_caut and cautious_scales is not None else scalars_buf
+        sb_arg = send_buf if write_sb and send_buf is not None else U
+        sb_offs_arg = send_offsets if write_sb and send_offsets is not None else param_ptrs
         _okls_param_update_kernel[grid](
             param_ptrs,
             U,
             g_arg,
             cs_arg,
             scalars_buf,
+            sb_arg,
+            sb_offs_arg,
             s_shape=float(s_shape),
             n_per_mat=n_per_mat,
             CAUTIOUS=use_caut,
             CAUTIOUS_WD=bool(cautious_wd),
             IS_BF16=all_bf16,
+            WRITE_SENDBUF=write_sb,
             BLOCK=block,
             num_warps=4,
         )
-        return
+        return write_sb
 
     lr_cmom = float(scalars_buf[0].item())
     decay_factor = float(scalars_buf[1].item())
@@ -3819,6 +4786,7 @@ def fused_okls_param_update_(
                     p_fp32.mul_(decay_factor)
             p_fp32.add_(u_i, alpha=-step_scale)
             p_2d.copy_(p_fp32)
+    return False
 
 
 @torch.no_grad()

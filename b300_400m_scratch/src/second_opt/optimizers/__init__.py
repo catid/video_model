@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 import torch
 
-from second_opt.distributed import ShardingPlan
+from second_opt.distributed import ShardingPlan, SplitPhaseShardingPlan
 from second_opt.model import MatrixParamSpec, ParameterPartition
 from second_opt.optimizers import common, it_cancels
 from second_opt.optimizers.common import (
@@ -106,16 +106,32 @@ class CompositeMatrixOptimizer:
         *,
         attn_opt: torch.optim.Optimizer | None = None,
         mlp_opt: torch.optim.Optimizer | None = None,
+        route_fn: Callable[[MatrixParamSpec], bool] | None = None,
     ) -> None:
         self.sub_optimizers: list[torch.optim.Optimizer] = list(sub_optimizers)
         self.attn_opt = attn_opt
         self.mlp_opt = mlp_opt
+        self.route_fn = route_fn
+        self._dual_stream_enabled: bool = False
+        self._side_stream: torch.cuda.Stream | None = None
+        self._ev_start: torch.cuda.Event | None = None
+        self._ev_done: torch.cuda.Event | None = None
         self.param_groups: list[dict[str, Any]] = []
         for opt in self.sub_optimizers:
             for g in opt.param_groups:
                 g.setdefault("base_lr", float(g["lr"]))
                 self.param_groups.append(g)
         self.last_step_timings: dict[str, float] = {k: 0.0 for k in _COMPOSITE_TIMING_KEYS}
+
+    def enable_dual_stream(self, enabled: bool = True) -> None:
+        """Enable concurrent `mlp_opt` (side stream) || `attn_opt` (main stream) execution."""
+        self._dual_stream_enabled = bool(enabled)
+
+    def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
+        for opt in self.sub_optimizers:
+            fn = getattr(opt, "set_fused_clip_scale", None)
+            if callable(fn):
+                fn(clip_scale)
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         for opt in self.sub_optimizers:
@@ -143,12 +159,42 @@ class CompositeMatrixOptimizer:
         if closure is not None:
             with torch.enable_grad():
                 closure()
-        sub_dicts: list[dict[str, float]] = []
+        if (
+            self._dual_stream_enabled
+            and self.attn_opt is not None
+            and self.mlp_opt is not None
+            and len(self.sub_optimizers) == 2
+            and torch.cuda.is_available()
+        ):
+            dev = next(
+                (p.device for g in self.param_groups for p in g["params"] if p.is_cuda),
+                None,
+            )
+            if dev is not None:
+                main_stream = torch.cuda.current_stream(device=dev)
+                if self._side_stream is None or self._side_stream.device != dev:
+                    self._side_stream = torch.cuda.Stream(device=dev)
+                    self._ev_start = torch.cuda.Event()
+                    self._ev_done = torch.cuda.Event()
+                assert self._ev_start is not None and self._ev_done is not None
+                self._ev_start.record(main_stream)
+                self._side_stream.wait_event(self._ev_start)
+                with torch.cuda.stream(self._side_stream):
+                    mlp_ret = self.mlp_opt.step()
+                    self._ev_done.record(self._side_stream)
+                attn_ret = self.attn_opt.step()
+                main_stream.wait_event(self._ev_done)
+                sub_dicts = [r for r in (attn_ret, mlp_ret) if isinstance(r, dict)]
+                timings: dict[str, float] = _SummedDeferredTimingDict(sub_dicts)
+                self.last_step_timings = timings
+                return timings
+
+        sub_dicts = []
         for opt in self.sub_optimizers:
             ret = opt.step()
             if isinstance(ret, dict):
                 sub_dicts.append(ret)
-        timings: dict[str, float] = _SummedDeferredTimingDict(sub_dicts)
+        timings = _SummedDeferredTimingDict(sub_dicts)
         self.last_step_timings = timings
         return timings
 
@@ -324,6 +370,7 @@ def _build_hyb_norokls_normuon(
             sketch_seed=sketch_seed,
             profile_timings=bool(kwargs.get("profile_timings", True)),
             use_cudagraph=bool(kwargs.get("use_cudagraph", True)),
+            schur_min_block=int(kwargs.get("schur_min_block", 256)),
         )
 
     mlp_ns_mode = str(kwargs.get("mlp_ns_mode", kwargs.get("ns_mode", default_mlp_ns_mode)))
@@ -371,12 +418,15 @@ def _build_hyb_norokls_normuon(
             cautious=bool(kwargs.get("mlp_cautious", False)),
             cautious_wd=bool(kwargs.get("mlp_cautious_wd", cautious_wd)),
             adamc_wd=bool(kwargs.get("mlp_adamc_wd", True)),
+            use_cudagraph=bool(kwargs.get("mlp_use_cudagraph", kwargs.get("use_cudagraph", True))),
             profile_timings=bool(kwargs.get("profile_timings", True)),
         )
 
     subs = [opt for opt in (attn_opt, mlp_opt) if opt is not None]
     matrix_opt: CompositeMatrixOptimizer | None = (
-        CompositeMatrixOptimizer(subs, attn_opt=attn_opt, mlp_opt=mlp_opt) if subs else None
+        CompositeMatrixOptimizer(subs, attn_opt=attn_opt, mlp_opt=mlp_opt, route_fn=route_fn)
+        if subs
+        else None
     )
 
     aux_kw = resolve_aux_opt_kwargs(
@@ -634,6 +684,7 @@ def build_hyb_norokls_v3_1s_optimizer(
             sketch_seed=sketch_seed,
             profile_timings=bool(kwargs.get("profile_timings", True)),
             use_cudagraph=bool(kwargs.get("use_cudagraph", True)),
+            schur_min_block=int(kwargs.get("schur_min_block", 256)),
         )
 
     aux_kw = resolve_aux_opt_kwargs(
@@ -657,10 +708,87 @@ def build_hyb_norokls_v3_1s_optimizer(
     )
 
 
+def enable_optimizer_speedups(
+    optimizer: Any,
+    sharding: ShardingPlan | None = None,
+    *,
+    enable_mlp_cudagraph: bool = True,
+    enable_dual_stream: bool = True,
+    enable_bf16_pipelined_sync: bool = True,
+    schur_min_block: int = 256,
+    default_comm_dtype: torch.dtype = torch.bfloat16,
+    all_gather_op: Callable[[torch.Tensor, torch.Tensor, Any, bool], Any] | None = None,
+) -> ShardingPlan | None:
+    """Enable B300 optimizer speedups natively on a `HybridOptimizer` (zero monkey-patching).
+
+    Configures:
+      1. Canonical `NorMuon` full-step CUDAGraph (`use_cudagraph=True` w/ zero-alloc vmean).
+      2. Block-Schur Cholesky refresh `min_block=512` (preserving multi-stream dim-bucket refresh).
+      3. Dual-stream `mlp_opt` (side stream) || `attn_opt` (main stream) execution.
+      4. `SplitPhaseShardingPlan` (BF16 split-phase `MLP -> Attn` all_gather + register-fused
+         BF16 `send_buf` writeback + transient FP32 sync for `ShardedPowerModelEMA.swap_in()`).
+
+    Returns the active `ShardingPlan` (upgraded to `SplitPhaseShardingPlan` when distributed
+    and `enable_bf16_pipelined_sync=True`) so the caller can pass the exact same instance into
+    `ShardedPowerModelEMA(..., sharding=sharding)`.
+    """
+    from second_opt.optimizers.muon import MuonOptimizer
+    from second_opt.optimizers.okls import OKLSOptimizer
+
+    mat_opt = getattr(optimizer, "matrix_opt", None)
+    if isinstance(mat_opt, CompositeMatrixOptimizer):
+        if mat_opt.mlp_opt is not None and isinstance(mat_opt.mlp_opt, MuonOptimizer):
+            mat_opt.mlp_opt.use_cudagraph = bool(enable_mlp_cudagraph)
+            mat_opt.mlp_opt._invalidate_cudagraphs()
+        if mat_opt.attn_opt is not None and isinstance(mat_opt.attn_opt, OKLSOptimizer):
+            mat_opt.attn_opt.schur_min_block = int(schur_min_block)
+    elif isinstance(mat_opt, MuonOptimizer):
+        mat_opt.use_cudagraph = bool(enable_mlp_cudagraph)
+        mat_opt._invalidate_cudagraphs()
+    elif isinstance(mat_opt, OKLSOptimizer):
+        mat_opt.schur_min_block = int(schur_min_block)
+
+    if hasattr(optimizer, "enable_dual_stream") and callable(optimizer.enable_dual_stream):
+        optimizer.enable_dual_stream(bool(enable_dual_stream))
+    elif hasattr(mat_opt, "enable_dual_stream") and callable(mat_opt.enable_dual_stream):
+        mat_opt.enable_dual_stream(bool(enable_dual_stream))
+
+    eff_sharding = sharding if sharding is not None else getattr(optimizer, "sharding", None)
+    if (
+        enable_bf16_pipelined_sync
+        and eff_sharding is not None
+        and int(eff_sharding.world_size) > 1
+        and mat_opt is not None
+    ):
+        if isinstance(eff_sharding, SplitPhaseShardingPlan):
+            split_sharding = eff_sharding
+        else:
+            split_sharding = SplitPhaseShardingPlan.from_optimizer(
+                eff_sharding,
+                optimizer,
+                default_comm_dtype=default_comm_dtype,
+                all_gather_op=all_gather_op,
+            )
+        if hasattr(optimizer, "sharding"):
+            optimizer.sharding = split_sharding
+
+        if isinstance(mat_opt, CompositeMatrixOptimizer) and split_sharding.has_split:
+            if mat_opt.mlp_opt is not None and callable(getattr(mat_opt.mlp_opt, "set_fused_sendbuf", None)):
+                mat_opt.mlp_opt.set_fused_sendbuf(split_sharding, phase="mlp")
+            if mat_opt.attn_opt is not None and callable(getattr(mat_opt.attn_opt, "set_fused_sendbuf", None)):
+                mat_opt.attn_opt.set_fused_sendbuf(split_sharding, phase="attn")
+        elif callable(getattr(mat_opt, "set_fused_sendbuf", None)):
+            mat_opt.set_fused_sendbuf(split_sharding, phase="full")
+        return split_sharding
+
+    return eff_sharding
+
+
 __all__ = [
     "it_cancels",
     "common",
     "CompositeMatrixOptimizer",
+    "enable_optimizer_speedups",
     "build_hyb_norokls_normuon_optimizer",
     "build_hyb_norokls_normuon_v2_optimizer",
     "build_hyb_norokls_normuon_v3_optimizer",

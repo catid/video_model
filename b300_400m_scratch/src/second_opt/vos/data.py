@@ -29,6 +29,7 @@ import os
 import queue
 import resource
 import threading
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -242,6 +243,25 @@ class VOSShardHandle:
         ignore_out.fill(0)
         return False
 
+    def advise_willneed(self, local_idx: int) -> None:
+        """Issue non-blocking `MADV_WILLNEED` hint for one clip's RGB & mask pages."""
+        if not self._opened or not hasattr(mmap, "MADV_WILLNEED"):
+            return
+        if local_idx < 0 or local_idx >= self.n_clips or len(self._mmaps) < 2:
+            return
+        try:
+            ps = mmap.PAGESIZE
+            rgb_row = self.t_len * self.height * self.width * 3
+            off_r = local_idx * rgb_row
+            aligned_r = (off_r // ps) * ps
+            self._mmaps[0].madvise(mmap.MADV_WILLNEED, aligned_r, rgb_row + (off_r - aligned_r))
+            m_row = self.t_len * self.height * self.packed_w
+            off_m = local_idx * m_row
+            aligned_m = (off_m // ps) * ps
+            self._mmaps[1].madvise(mmap.MADV_WILLNEED, aligned_m, m_row + (off_m - aligned_m))
+        except Exception:
+            pass
+
 
 class VOSMemmapDataset:
     """Indexable zero-copy dataset backed by a versioned VOS manifest JSON."""
@@ -334,6 +354,12 @@ class VOSMemmapDataset:
         loc_idx = int(self.local_ids[index])
         has_ign = self.shards[s_idx].read_into(loc_idx, rgb_out, mask_out, valid_out, present_out, ignore_out)
         return has_ign, float(self.sample_weights[index]), int(self.dataset_ids[index])
+
+    def advise_clip(self, index: int) -> None:
+        """Non-blocking `MADV_WILLNEED` page-cache prefetch hint for clip `index`."""
+        s_idx = int(self.shard_ids[index])
+        loc_idx = int(self.local_ids[index])
+        self.shards[s_idx].advise_willneed(loc_idx)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         rgb = np.empty((self.t_len, self.height, self.width, 3), dtype=np.uint8)
@@ -518,12 +544,14 @@ def gpu_vos_augment(
     frame_photo_drift_prob: float = 0.0,
     frame_blur_prob: float = 0.0,
     min_prompt_pixels: int = 8,
+    target_hw: int | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Consistent batched RGB+mask augmentations & ImageNet normalization on GPU (or CPU).
 
     100% branchless with zero CUDA D2H synchronizations. Supports a zero-ignore fast path
-    (`ignore_bool=None` skips all ignore allocations & warps and returns `None`).
+    (`ignore_bool=None` skips all ignore allocations & warps and returns `None`), plus
+    optional pre-augmentation downsampling (`target_hw`) directly on `_copy_stream`.
 
     Inputs:
       - `rgb_u8`:      `(B, T, H, W, 3)` uint8 in `[0, 255]`
@@ -532,10 +560,10 @@ def gpu_vos_augment(
       - `ignore_bool`: `(B, T, H, W)` bool, or `None`
 
     Returns:
-      - `frames`:      `(B, T, 3, H, W)` normalized in `dtype`
-      - `masks_out`:   `(B, T, 1, H, W)` float32 `{0, 1}` (guaranteed non-empty at `t = 0` when input is non-empty)
+      - `frames`:      `(B, T, 3, H_out, W_out)` normalized in `dtype`
+      - `masks_out`:   `(B, T, 1, H_out, W_out)` float32 `{0, 1}` (guaranteed non-empty at `t = 0` when input is non-empty)
       - `valid_out`:   `(B, T)` bool
-      - `ignore_out`:  `(B, T, 1, H, W)` bool, or `None` when `ignore_bool is None`
+      - `ignore_out`:  `(B, T, 1, H_out, W_out)` bool, or `None` when `ignore_bool is None`
     """
     bsz, t_len, h, w, _ = rgb_u8.shape
     device = rgb_u8.device
@@ -547,6 +575,47 @@ def gpu_vos_augment(
         ignore_bool.unsqueeze(2).to(dtype=torch.float32) if ignore_bool is not None else None
     )
     valid = valid_bool
+
+    # Optional pre-augmentation tiny-preserving resize directly on `_copy_stream` (1.78x-4.0x lower Stage-1 bandwidth!)
+    if target_hw is not None and int(target_hw) > 0:
+        th = int(target_hw)
+        if th != h or th != w:
+            orig_h = h
+            frames = F.interpolate(
+                frames.reshape(bsz * t_len, 3, h, w),
+                size=(th, th),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            ).reshape(bsz, t_len, 3, th, th)
+            m4 = masks.reshape(bsz * t_len, 1, h, w)
+            if h % th == 0 and w % th == 0:
+                k = h // th
+                m_avg = F.avg_pool2d(m4, kernel_size=k, stride=k)
+                m_mx = F.max_pool2d(m4, kernel_size=k, stride=k)
+            else:
+                m_avg = F.interpolate(m4, size=(th, th), mode="area")
+                m_mx = F.adaptive_max_pool2d(m4, (th, th))
+            keep_avg = m_avg >= 0.25
+            lost_target = (m_mx.amax(dim=(-2, -1), keepdim=True) > 0.5) & (
+                keep_avg.sum(dim=(-2, -1), keepdim=True) < 0.5
+            )
+            masks = torch.where(lost_target, m_mx > 0.5, keep_avg).to(dtype=torch.float32).reshape(
+                bsz, t_len, 1, th, th
+            )
+            if ignore is not None:
+                i4 = ignore.reshape(bsz * t_len, 1, h, w)
+                if h % th == 0 and w % th == 0:
+                    k = h // th
+                    ignore = (F.max_pool2d(i4, kernel_size=k, stride=k) > 0.5).to(dtype=torch.float32).reshape(
+                        bsz, t_len, 1, th, th
+                    )
+                else:
+                    ignore = (F.adaptive_max_pool2d(i4, (th, th)) > 0.5).to(dtype=torch.float32).reshape(
+                        bsz, t_len, 1, th, th
+                    )
+            h, w = th, th
+            min_prompt_pixels = max(2, int(round(float(min_prompt_pixels) * (float(th) / max(1.0, float(orig_h))) ** 2)))
 
     if training:
         # 1a. Optional temporal reversal (ONLY on clips where frame T-1 is valid & >= min_prompt_pixels)
@@ -1311,6 +1380,102 @@ def compute_v4_balanced_hard_weights(
     return locked
 
 
+V6_NATOCC_HARD_DOMAINS: frozenset[str] = V4_BALANCED_HARD_DOMAINS | frozenset({"animaltrack"})
+V6_NATOCC_DOMAIN_CAPS: dict[str, float] = {
+    "sav": 0.28,
+    "mosev2": 0.080,
+    "lvvis": 0.078,
+    "burst": 0.028,
+    "davis2017": 0.006,
+    "pvsg": 0.012,
+}
+
+
+def compute_v6_natocc_balanced_weights(
+    dataset_counts: dict[str, int],
+    *,
+    alpha: float = 0.75,
+    hard_boost: float = 2.0,
+    hard_domains: frozenset[str] | set[str] = V6_NATOCC_HARD_DOMAINS,
+    domain_caps: dict[str, float] = V6_NATOCC_DOMAIN_CAPS,
+    sav_floor: float = 0.28,
+    max_repeats: float = 5.0,
+    small_hard_max_repeats: float = 6.5,
+    small_domain_thresh: int = 100,
+    ref_budget_clips: float = 100_000.0,
+) -> dict[str, float]:
+    """Compute Gen 6E `v6_natocc_balanced` per-domain sampling probabilities (`sum == 1.0`, `#627`).
+
+    Preserves `v4_balanced_hard`'s exact small/custom-domain shares while upgrading `sav`, `mosev2`,
+    `lvvis`, `burst`, `davis2017`, and `pvsg` to `train_manifest_v6_natocc.json`'s `181x` real
+    occlusion clips:
+      1. Caps the 6 upgraded pools (`sav<=28%`, `mosev2<=8.0%`, `lvvis<=7.8%`, `burst<=2.8%`,
+         `davis2017<=0.6%`, `pvsg<=1.2%` -> `48.4%` combined vs `57.7%` uncapped).
+      2. Lifts repeat cap to `6.5x` for `<100`-clip `hard_domains` (`fred`, `aot`, `animaltrack`,
+         `imageomics_4k_drones`, `ua_detrac`, `youtube_ugc_4k`) and `5.0x` for all others.
+      3. Projects via exact KKT active-set solver with `sav >= 0.28` floor (`sum(p) == 1.0`).
+    """
+    pos = {str(k): int(v) for k, v in dataset_counts.items() if int(v) > 0}
+    if not pos:
+        return {}
+
+    w = {
+        k: (float(n) ** float(alpha)) * (float(hard_boost) if k in hard_domains else 1.0)
+        for k, n in pos.items()
+    }
+    caps: dict[str, float] = {}
+    for k, n in pos.items():
+        rep_lim = (
+            float(small_hard_max_repeats)
+            if (n < int(small_domain_thresh) and k in hard_domains)
+            else float(max_repeats)
+        )
+        c_val = (rep_lim * float(n) / float(ref_budget_clips)) if (rep_lim > 0.0 and ref_budget_clips > 0.0) else 1.0
+        if k in domain_caps and float(domain_caps[k]) > 0.0:
+            c_val = min(c_val, float(domain_caps[k]))
+        caps[k] = min(1.0, c_val)
+    apply_cap = sum(caps.values()) > 1.0 + 1e-9
+
+    floors: dict[str, float] = {}
+    if "sav" in pos and sav_floor > 0.0 and len(pos) > 1:
+        floors["sav"] = min(float(sav_floor), caps["sav"]) if apply_cap else min(float(sav_floor), 1.0)
+
+    locked: dict[str, float] = {}
+    free = set(pos.keys())
+    for _ in range(len(pos) + 4):
+        rem_mass = 1.0 - sum(locked.values())
+        if not free or rem_mass <= 0.0:
+            break
+        free_w_sum = sum(w[k] for k in free)
+        if free_w_sum <= 0.0:
+            break
+        cand = {k: rem_mass * (w[k] / free_w_sum) for k in free}
+
+        cap_viol = [k for k, val in cand.items() if apply_cap and val > caps[k] + 1e-12]
+        if cap_viol:
+            for k in cap_viol:
+                locked[k] = caps[k]
+                free.remove(k)
+            continue
+
+        floor_viol = [k for k, val in cand.items() if k in floors and val < floors[k] - 1e-12]
+        if floor_viol:
+            for k in floor_viol:
+                locked[k] = floors[k]
+                free.remove(k)
+            continue
+
+        for k, val in cand.items():
+            locked[k] = val
+        free.clear()
+        break
+
+    tot = sum(locked.values())
+    if tot > 0.0 and not math.isclose(tot, 1.0, rel_tol=0.0, abs_tol=1e-12):
+        locked = {k: v / tot for k, v in locked.items()}
+    return locked
+
+
 class DistributedVOSLoader:
     """Rank-sharded deterministic index generator + parallel CPU memmap batch assembler."""
 
@@ -1350,8 +1515,12 @@ class DistributedVOSLoader:
             spec = dataset_sampling_weights.strip().lower()
             if spec in ("", "none", "natural"):
                 self._probs = None
-            elif spec == "v4_balanced_hard":
-                domain_p = compute_v4_balanced_hard_weights(counts)
+            elif spec in ("v4_balanced_hard", "v6_natocc_balanced"):
+                domain_p = (
+                    compute_v6_natocc_balanced_weights(counts)
+                    if spec == "v6_natocc_balanced"
+                    else compute_v4_balanced_hard_weights(counts)
+                )
                 raw_p = np.zeros(len(dataset), dtype=np.float64)
                 for ds_i, name in enumerate(dataset.dataset_names):
                     cnt = counts.get(name, 0)
@@ -1397,15 +1566,18 @@ class DistributedVOSLoader:
                 self._probs = raw_p / s
 
         self._pool = ThreadPoolExecutor(max_workers=self.num_threads) if self.num_threads > 1 else None
+        self._next_epoch_future: Any = None
+        self._next_epoch_num: int = -1
         self._reset_epoch()
 
     def close(self) -> None:
+        self._next_epoch_future = None
         if self._pool is not None:
             self._pool.shutdown(wait=False)
             self._pool = None
 
-    def _reset_epoch(self) -> None:
-        rng = np.random.default_rng(self.seed + 104729 * self._epoch)
+    def _build_epoch_order(self, epoch: int) -> np.ndarray:
+        rng = np.random.default_rng(self.seed + 104729 * int(epoch))
         n = len(self.dataset)
         if self._probs is not None:
             full_order = rng.choice(n, size=n, replace=True, p=self._probs).astype(np.int64)
@@ -1419,7 +1591,15 @@ class DistributedVOSLoader:
         if len(rank_indices) < self.batch_size:
             reps = (self.batch_size + len(rank_indices) - 1) // max(1, len(rank_indices))
             rank_indices = np.tile(rank_indices, reps)
-        self._order = rank_indices
+        return rank_indices
+
+    def _reset_epoch(self) -> None:
+        if self._next_epoch_future is not None and self._next_epoch_num == self._epoch:
+            self._order = self._next_epoch_future.result()
+            self._next_epoch_future = None
+            self._next_epoch_num = -1
+        else:
+            self._order = self._build_epoch_order(self._epoch)
         self._cursor = 0
 
     def next_indices(self) -> np.ndarray:
@@ -1428,7 +1608,24 @@ class DistributedVOSLoader:
             self._reset_epoch()
         idx = self._order[self._cursor : self._cursor + self.batch_size]
         self._cursor += self.batch_size
+        # Asynchronously precompute next epoch's index table at 80% progress (eliminates 10-15ms boundary stall!)
+        if (
+            self._pool is not None
+            and self._next_epoch_future is None
+            and len(self._order) >= 4 * self.batch_size
+            and self._cursor >= int(0.8 * len(self._order))
+        ):
+            nxt = self._epoch + 1
+            self._next_epoch_num = nxt
+            self._next_epoch_future = self._pool.submit(self._build_epoch_order, nxt)
         return idx
+
+    def peek_upcoming_indices(self, n_batches: int = 2) -> np.ndarray:
+        """Peek up to `n_batches` ahead without advancing cursor (for `MADV_WILLNEED` read-ahead)."""
+        end = min(len(self._order), self._cursor + max(1, int(n_batches)) * self.batch_size)
+        if end <= self._cursor:
+            return np.empty((0,), dtype=np.int64)
+        return self._order[self._cursor : end]
 
     def fill_host_buffers(
         self,
@@ -1486,12 +1683,12 @@ class _HostSlot:
 
 
 class AsyncVOSBatchPrefetcher:
-    """Triple-buffered pinned-memory + true GPU-stream double-buffered VOS batch prefetcher.
+    """Multi-buffered pinned-memory + 2-deep GPU-stream VOS batch prefetcher (`n_slots=8`).
 
-    Overlaps H2D transfer, bitmask unpack, and GPU augmentations for batch `t + 1` on a
-    dedicated CUDA stream while the default stream executes step `t` forward/backward/optimizer,
-    reducing exposed `data_ms` to `<0.1 ms` on B300. Also skips `ignore_pixel_mask` H2D copy,
-    unpack, and warp completely on zero-ignore batches (`~99%` of `train_v4`).
+    Overlaps H2D transfer, bitmask unpack, pre-aug ProgRes resize, and GPU augmentations
+    for up to 2 upcoming batches on a dedicated CUDA stream while the default stream executes
+    step `t` forward/backward/optimizer, eliminating exposed `data_ms` p95/max stalls on B300.
+    Also skips `ignore_pixel_mask` H2D copy, unpack, and warp completely on zero-ignore batches.
     """
 
     def __init__(
@@ -1502,7 +1699,9 @@ class AsyncVOSBatchPrefetcher:
         dtype: torch.dtype = torch.bfloat16,
         training: bool = True,
         augment: bool = True,
-        n_slots: int = 3,
+        n_slots: int = 8,
+        gpu_queue_depth: int = 2,
+        target_hw: int | None = None,
         prompt_jitter_prob: float = 0.0,
         prompt_jitter_radius: int = 2,
         prompt_part_drop_prob: float = 0.0,
@@ -1530,7 +1729,9 @@ class AsyncVOSBatchPrefetcher:
         self.training = bool(training)
         self.augment = bool(augment)
         self.double_buffer = bool(double_buffer and self.is_cuda)
+        self._gpu_queue_depth = max(1, int(gpu_queue_depth))
         self._aug_lock = threading.Lock()
+        self._target_hw: int | None = int(target_hw) if (target_hw is not None and int(target_hw) > 0) else None
         self.aug_kwargs = dict(aug_kwargs or {})
         self.prompt_jitter_prob = float(
             self.aug_kwargs.pop("prompt_jitter_prob", prompt_jitter_prob)
@@ -1577,9 +1778,60 @@ class AsyncVOSBatchPrefetcher:
 
         self._stop = threading.Event()
         self._copy_stream = torch.cuda.Stream(device=self.device) if self.is_cuda else None
-        self._prefetched: tuple[VOSBatch, torch.cuda.Event] | None = None
+        self._gpu_ready_q: deque[tuple[VOSBatch, torch.cuda.Event]] = deque()
         self._thread = threading.Thread(target=self._worker_loop, daemon=True)
         self._thread.start()
+
+    @property
+    def _prefetched(self) -> tuple[VOSBatch, torch.cuda.Event] | None:
+        return self._gpu_ready_q[0] if self._gpu_ready_q else None
+
+    @_prefetched.setter
+    def _prefetched(self, val: tuple[VOSBatch, torch.cuda.Event] | None) -> None:
+        self._gpu_ready_q.clear()
+        if val is not None:
+            self._gpu_ready_q.append(val)
+
+    def set_target_size(self, hw: int | None) -> None:
+        """Set pre-augmentation target square resolution (`256`, `384`, `512`, or `None`).
+
+        Flushes any stale-resolution staged GPU batches on stage transitions (once per stage).
+        """
+        new_hw = int(hw) if (hw is not None and int(hw) > 0) else None
+        changed = False
+        with self._aug_lock:
+            if self._target_hw != new_hw:
+                self._target_hw = new_hw
+                changed = True
+        if changed and self._gpu_ready_q:
+            # Wait for in-flight copy events before dropping stale-res tensors so allocator reuse is safe
+            while self._gpu_ready_q:
+                _, ev = self._gpu_ready_q.popleft()
+                try:
+                    ev.synchronize()
+                except Exception:
+                    pass
+
+    def get_target_size(self) -> int | None:
+        with self._aug_lock:
+            return self._target_hw
+
+    def prime(self, count: int | None = None) -> int:
+        """Synchronously stage up to `count` (default `gpu_queue_depth`) warm GPU batches before barrier.
+
+        Zero data is discarded; warms OS page cache + `_copy_stream` GPU augmentation kernels cleanly.
+        """
+        if not (self.is_cuda and self._copy_stream is not None and self.double_buffer):
+            return 0
+        want = self._gpu_queue_depth if count is None else max(1, min(int(count), len(self._slots)))
+        staged = 0
+        while len(self._gpu_ready_q) < want and not self._stop.is_set():
+            built = self._build_gpu_batch_async(block=True)
+            if built is None:
+                break
+            self._gpu_ready_q.append(built)
+            staged += 1
+        return staged
 
     def _worker_loop(self) -> None:
         try:
@@ -1595,6 +1847,10 @@ class AsyncVOSBatchPrefetcher:
                     slot.copy_done_event.synchronize()
                     slot.copy_done_event = None
                 indices = self.loader.next_indices()
+                # Non-blocking MADV_WILLNEED hint 2 batches ahead so Linux pipelines page-cache reads
+                upcoming = self.loader.peek_upcoming_indices(2)
+                for u_idx in upcoming:
+                    self.loader.dataset.advise_clip(int(u_idx))
                 slot.has_ignore = self.loader.fill_host_buffers(
                     indices,
                     slot.rgb.numpy(),
@@ -1704,17 +1960,18 @@ class AsyncVOSBatchPrefetcher:
             }
             return snap
 
-    def _snapshot_aug_state(self) -> tuple[dict[str, Any], float, int, float]:
+    def _snapshot_aug_state(self) -> tuple[dict[str, Any], float, int, float, int | None]:
         with self._aug_lock:
             return (
                 dict(self.aug_kwargs),
                 float(self.prompt_jitter_prob),
                 int(self.prompt_jitter_radius),
                 float(self.prompt_part_drop_prob),
+                self._target_hw,
             )
 
     def _build_gpu_batch_async(self, *, block: bool = True) -> tuple[VOSBatch, torch.cuda.Event] | None:
-        """Enqueue H2D + bitmask unpack + GPU augmentations for one batch onto `_copy_stream`."""
+        """Enqueue H2D + bitmask unpack + pre-aug resize + GPU augmentations onto `_copy_stream`."""
         assert self._copy_stream is not None
         if block:
             item = self._ready_q.get()
@@ -1729,7 +1986,7 @@ class AsyncVOSBatchPrefetcher:
         slot = self._slots[item]
         w = self.loader.dataset.width
         has_ignore = bool(slot.has_ignore)
-        aug_kw, pj_prob, pj_rad, ppd_prob = self._snapshot_aug_state()
+        aug_kw, pj_prob, pj_rad, ppd_prob, target_hw = self._snapshot_aug_state()
 
         with torch.cuda.stream(self._copy_stream):
             rgb_g = slot.rgb.to(self.device, non_blocking=True)
@@ -1754,6 +2011,7 @@ class AsyncVOSBatchPrefetcher:
                 ignore_bool,
                 training=self.training and self.augment,
                 dtype=self.dtype,
+                target_hw=target_hw,
                 **aug_kw,
             )
             prompt_mask = masks_out[:, 0]
@@ -1789,18 +2047,21 @@ class AsyncVOSBatchPrefetcher:
         if self.is_cuda and self._copy_stream is not None:
             cur_stream = torch.cuda.current_stream(self.device)
             if self.double_buffer:
-                if self._prefetched is None:
+                if not self._gpu_ready_q:
                     built = self._build_gpu_batch_async(block=True)
                     assert built is not None
                     batch, ready_ev = built
                 else:
-                    batch, ready_ev = self._prefetched
-                    self._prefetched = None
+                    batch, ready_ev = self._gpu_ready_q.popleft()
                 cur_stream.wait_event(ready_ev)
                 self._record_batch_stream(batch, cur_stream)
                 if not self._stop.is_set():
-                    # Non-blocking pre-launch avoids stalling current GPU step on a cold-disk hiccup!
-                    self._prefetched = self._build_gpu_batch_async(block=False)
+                    # Top up 2-deep GPU queue non-blockingly so OS page-cache hiccups never stall compute!
+                    while len(self._gpu_ready_q) < self._gpu_queue_depth:
+                        nxt = self._build_gpu_batch_async(block=False)
+                        if nxt is None:
+                            break
+                        self._gpu_ready_q.append(nxt)
                 return batch
             built = self._build_gpu_batch_async(block=True)
             assert built is not None
@@ -1816,7 +2077,7 @@ class AsyncVOSBatchPrefetcher:
         slot = self._slots[item]
         w = self.loader.dataset.width
         has_ignore = bool(slot.has_ignore)
-        aug_kw, pj_prob, pj_rad, ppd_prob = self._snapshot_aug_state()
+        aug_kw, pj_prob, pj_rad, ppd_prob, target_hw = self._snapshot_aug_state()
 
         rgb_g = slot.rgb.clone()
         masks_p_g = slot.masks_p.clone()
@@ -1837,6 +2098,7 @@ class AsyncVOSBatchPrefetcher:
             ignore_bool,
             training=self.training and self.augment,
             dtype=self.dtype,
+            target_hw=target_hw,
             **aug_kw,
         )
         prompt_mask = masks_out[:, 0]
@@ -1868,7 +2130,7 @@ class AsyncVOSBatchPrefetcher:
 
     def close(self) -> None:
         self._stop.set()
-        self._prefetched = None
+        self._gpu_ready_q.clear()
         if self._copy_stream is not None:
             try:
                 self._copy_stream.synchronize()
@@ -1899,8 +2161,29 @@ VOSDataset = VOSMemmapDataset
 VOSBatchPrefetcher = AsyncVOSBatchPrefetcher
 
 
+def assign_indices_lpt(loads: Sequence[float | int], world_size: int) -> list[list[int]]:
+    """Deterministic greedy Longest-Processing-Time-First (LPT) sharding for variable-length eval clips."""
+    ws = max(1, int(world_size))
+    order = sorted(range(len(loads)), key=lambda i: (-float(loads[i]), i))
+    bins: list[list[int]] = [[] for _ in range(ws)]
+    bin_loads = [0.0] * ws
+    for idx in order:
+        r = min(range(ws), key=lambda k: (bin_loads[k], k))
+        bins[r].append(idx)
+        bin_loads[r] += float(loads[idx])
+    return bins
+
+
 class FixedVOSValidationLoader:
-    """Deterministic DDP-sharded validation iterator with zero drop and zero double-counting."""
+    """Deterministic DDP-sharded validation iterator with compact GPU/RAM shard caching & zero-ignore fast path.
+
+    Features (`#563` Pillar 1E):
+      - Strided sharding (`range(rank, n, world_size)`) balances datasets, `has_ignore`, and occlusion
+        rates evenly across all ranks with zero drops and zero double-counting.
+      - Compact rank-sharded cache (`~0.47 GB` Pri + `~1.01 GB` Cust = `1.48 GB` uint8/bitpacked on GPU,
+        loaded ONCE via 4 threads on Pass 1 and sliced directly across Raw + EMA + SWA passes!).
+      - Yields `ignore_pixel_mask=None` on zero-ignore batches to preserve `VOSLoss`'s zero-ignore fast path.
+    """
 
     def __init__(
         self,
@@ -1911,6 +2194,10 @@ class FixedVOSValidationLoader:
         world_size: int = 1,
         device: torch.device | str = "cpu",
         dtype: torch.dtype = torch.bfloat16,
+        cache_shard: bool = True,
+        cache_on_gpu: bool = True,
+        max_gpu_cache_bytes: int = 3 * 1024 * 1024 * 1024,
+        num_load_threads: int = 4,
     ) -> None:
         self.dataset = dataset
         self.batch_size = int(batch_size)
@@ -1918,31 +2205,206 @@ class FixedVOSValidationLoader:
         self.world_size = int(world_size)
         self.device = torch.device(device)
         self.dtype = dtype
+        self.cache_shard = bool(cache_shard)
+        self.cache_on_gpu = bool(cache_on_gpu and self.device.type == "cuda")
+        self.max_gpu_cache_bytes = int(max_gpu_cache_bytes)
+        self.num_load_threads = max(1, int(num_load_threads))
 
         n = len(dataset)
-        # Partition deterministically across ranks; pad final batch uniformly so DDP collectives stay locked
+        # Strided sharding balances datasets, `has_ignore`, and SAM2Long work uniformly across all ranks
+        self._real_indices = list(range(self.rank, n, self.world_size))
         per_rank = int(math.ceil(n / float(self.world_size)))
-        start = self.rank * per_rank
-        end = min(n, start + per_rank)
-        self._real_indices = list(range(start, end))
         self._padded_total = int(math.ceil(per_rank / float(self.batch_size))) * self.batch_size
+
+        # Lazy compact cache populated on first pass and reused across Raw + EMA + SWA passes
+        self._cached_rgb: torch.Tensor | None = None
+        self._cached_masks_p: torch.Tensor | None = None
+        self._cached_valid: torch.Tensor | None = None
+        self._cached_present: torch.Tensor | None = None
+        self._cached_ignore_map: dict[int, torch.Tensor] = {}
+        self._cached_weights: torch.Tensor | None = None
+        self._cached_ds_ids: torch.Tensor | None = None
+        self._cache_is_gpu: bool = False
 
     def __len__(self) -> int:
         return self._padded_total // self.batch_size
+
+    def clear_cache(self) -> None:
+        """Release cached rank shard tensors (freeing ~0.5-1.0 GB HBM when validation finishes)."""
+        self._cached_rgb = None
+        self._cached_masks_p = None
+        self._cached_valid = None
+        self._cached_present = None
+        self._cached_ignore_map.clear()
+        self._cached_weights = None
+        self._cached_ds_ids = None
+        self._cache_is_gpu = False
+
+    def _ensure_cached(self) -> None:
+        if self._cached_rgb is not None:
+            return
+        ds = self.dataset
+        n_real = len(self._real_indices)
+        n_store = max(1, n_real)
+        est_bytes = n_store * ds.t_len * (ds.height * ds.width * 3 + ds.height * ds.packed_w + 2)
+        store_on_gpu = self.cache_on_gpu and (est_bytes <= self.max_gpu_cache_bytes)
+        pin = self.device.type == "cuda" and (not store_on_gpu)
+
+        rgb_h = torch.empty((n_store, ds.t_len, ds.height, ds.width, 3), dtype=torch.uint8, pin_memory=pin)
+        masks_h = torch.empty((n_store, ds.t_len, ds.height, ds.packed_w), dtype=torch.uint8, pin_memory=pin)
+        valid_h = torch.empty((n_store, ds.t_len), dtype=torch.uint8, pin_memory=pin)
+        present_h = torch.empty((n_store, ds.t_len), dtype=torch.uint8, pin_memory=pin)
+        weights_h = torch.empty((n_store,), dtype=torch.float32, pin_memory=pin)
+        ds_ids_h = torch.empty((n_store,), dtype=torch.int64, pin_memory=pin)
+
+        rgb_np = rgb_h.numpy()
+        masks_np = masks_h.numpy()
+        valid_np = valid_h.numpy()
+        present_np = present_h.numpy()
+        weights_np = weights_h.numpy()
+        ds_ids_np = ds_ids_h.numpy()
+        ign_results: list[np.ndarray | None] = [None] * n_store
+
+        def _load_one(pos: int) -> None:
+            idx = self._real_indices[pos] if pos < n_real else 0
+            ign_tmp = np.empty((ds.t_len, ds.height, ds.packed_w), dtype=np.uint8)
+            has_ign, w, d_id = ds.read_clip_into(
+                idx, rgb_np[pos], masks_np[pos], valid_np[pos], present_np[pos], ign_tmp
+            )
+            weights_np[pos] = w
+            ds_ids_np[pos] = d_id
+            if has_ign:
+                ign_results[pos] = ign_tmp
+
+        if self.num_load_threads > 1 and n_store > 1:
+            with ThreadPoolExecutor(max_workers=min(self.num_load_threads, n_store)) as pool:
+                list(pool.map(_load_one, range(n_store)))
+        else:
+            for pos in range(n_store):
+                _load_one(pos)
+
+        target_dev = self.device if store_on_gpu else torch.device("cpu")
+        self._cached_rgb = rgb_h.to(target_dev, non_blocking=store_on_gpu)
+        self._cached_masks_p = masks_h.to(target_dev, non_blocking=store_on_gpu)
+        self._cached_valid = valid_h.to(target_dev, non_blocking=store_on_gpu)
+        self._cached_present = present_h.to(target_dev, non_blocking=store_on_gpu)
+        self._cached_weights = weights_h.to(target_dev, non_blocking=store_on_gpu)
+        self._cached_ds_ids = ds_ids_h.to(target_dev, non_blocking=store_on_gpu)
+        self._cached_ignore_map = {
+            pos: torch.from_numpy(arr).to(target_dev, non_blocking=store_on_gpu)
+            for pos, arr in enumerate(ign_results)
+            if arr is not None
+        }
+        self._cache_is_gpu = store_on_gpu
 
     def __iter__(self) -> Iterator[VOSBatch]:
         ds = self.dataset
         bsz = self.batch_size
         n_real = len(self._real_indices)
-        rgb = np.empty((bsz, ds.t_len, ds.height, ds.width, 3), dtype=np.uint8)
-        masks_p = np.empty((bsz, ds.t_len, ds.height, ds.packed_w), dtype=np.uint8)
-        valid = np.empty((bsz, ds.t_len), dtype=np.uint8)
-        present = np.empty((bsz, ds.t_len), dtype=np.uint8)
-        ignore_p = np.empty((bsz, ds.t_len, ds.height, ds.packed_w), dtype=np.uint8)
-        weights = np.empty((bsz,), dtype=np.float32)
-        ds_ids = np.empty((bsz,), dtype=np.int64)
+        is_cuda = self.device.type == "cuda"
+
+        if self.cache_shard:
+            self._ensure_cached()
+            assert self._cached_rgb is not None
+            assert self._cached_masks_p is not None
+            assert self._cached_valid is not None
+            assert self._cached_present is not None
+            assert self._cached_weights is not None
+            assert self._cached_ds_ids is not None
+
+            for offset in range(0, self._padded_total, bsz):
+                if offset + bsz <= n_real:
+                    sl = slice(offset, offset + bsz)
+                    rgb_t = self._cached_rgb[sl]
+                    masks_p_t = self._cached_masks_p[sl]
+                    valid_u8 = self._cached_valid[sl]
+                    present_u8 = self._cached_present[sl]
+                    weights_t = self._cached_weights[sl]
+                    ds_ids_t = self._cached_ds_ids[sl]
+                    pos_list = list(range(offset, offset + bsz))
+                    is_pad_t = torch.zeros((bsz,), dtype=torch.bool, device=self.device)
+                else:
+                    pos_list = [
+                        (offset + b) if (offset + b) < n_real else 0 for b in range(bsz)
+                    ]
+                    idx_dev = torch.tensor(
+                        pos_list, dtype=torch.long, device=self._cached_rgb.device
+                    )
+                    rgb_t = self._cached_rgb.index_select(0, idx_dev)
+                    masks_p_t = self._cached_masks_p.index_select(0, idx_dev)
+                    valid_u8 = self._cached_valid.index_select(0, idx_dev)
+                    present_u8 = self._cached_present.index_select(0, idx_dev)
+                    weights_t = self._cached_weights.index_select(0, idx_dev)
+                    ds_ids_t = self._cached_ds_ids.index_select(0, idx_dev)
+                    is_pad_t = torch.tensor(
+                        [(offset + b) >= n_real for b in range(bsz)],
+                        dtype=torch.bool,
+                        device=self.device,
+                    )
+
+                if not self._cache_is_gpu:
+                    rgb_t = rgb_t.to(self.device, non_blocking=is_cuda)
+                    masks_p_t = masks_p_t.to(self.device, non_blocking=is_cuda)
+                    valid_u8 = valid_u8.to(self.device, non_blocking=is_cuda)
+                    present_u8 = present_u8.to(self.device, non_blocking=is_cuda)
+                    weights_t = weights_t.to(self.device, non_blocking=is_cuda)
+                    ds_ids_t = ds_ids_t.to(self.device, non_blocking=is_cuda)
+
+                masks_f32 = unpack_bitmasks_torch(masks_p_t, width=ds.width)
+                valid_t = valid_u8 > 0
+
+                if self._cached_ignore_map and any(p in self._cached_ignore_map for p in pos_list):
+                    ign_p_batch = torch.zeros(
+                        (bsz, ds.t_len, ds.height, ds.packed_w),
+                        dtype=torch.uint8,
+                        device=self.device,
+                    )
+                    for b, p in enumerate(pos_list):
+                        ig = self._cached_ignore_map.get(p)
+                        if ig is not None:
+                            ign_p_batch[b] = ig.to(self.device, non_blocking=is_cuda) if not self._cache_is_gpu else ig
+                    ignore_t: torch.Tensor | None = unpack_bitmasks_torch(ign_p_batch, width=ds.width) > 0.5
+                else:
+                    ignore_t = None
+
+                frames, masks_out, valid_out, ignore_out = gpu_vos_augment(
+                    rgb_t,
+                    masks_f32,
+                    valid_t,
+                    ignore_t,
+                    training=False,
+                    dtype=self.dtype,
+                )
+                present_out = present_u8 > 0
+                yield VOSBatch(
+                    frames=frames,
+                    prompt_mask=masks_out[:, 0],
+                    target_masks=masks_out,
+                    valid_frame_mask=valid_out,
+                    present_mask=present_out,
+                    ignore_pixel_mask=ignore_out,
+                    sample_weights=weights_t,
+                    dataset_ids=ds_ids_t,
+                    is_pad=is_pad_t,
+                )
+            return
+
+        # Uncached streaming fallback (pinned host buffers + zero-ignore fast path)
+        rgb_h = torch.empty((bsz, ds.t_len, ds.height, ds.width, 3), dtype=torch.uint8, pin_memory=is_cuda)
+        masks_p_h = torch.empty((bsz, ds.t_len, ds.height, ds.packed_w), dtype=torch.uint8, pin_memory=is_cuda)
+        valid_h = torch.empty((bsz, ds.t_len), dtype=torch.uint8, pin_memory=is_cuda)
+        present_h = torch.empty((bsz, ds.t_len), dtype=torch.uint8, pin_memory=is_cuda)
+        ignore_p_h = torch.empty((bsz, ds.t_len, ds.height, ds.packed_w), dtype=torch.uint8, pin_memory=is_cuda)
+        weights_h = torch.empty((bsz,), dtype=torch.float32, pin_memory=is_cuda)
+        ds_ids_h = torch.empty((bsz,), dtype=torch.int64, pin_memory=is_cuda)
+        rgb = rgb_h.numpy()
+        masks_p = masks_p_h.numpy()
+        valid = valid_h.numpy()
+        present = present_h.numpy()
+        ignore_p = ignore_p_h.numpy()
+        weights = weights_h.numpy()
+        ds_ids = ds_ids_h.numpy()
         is_pad = np.zeros((bsz,), dtype=bool)
-        zero_ign_cached: torch.Tensor | None = None
 
         for offset in range(0, self._padded_total, bsz):
             batch_has_ign = False
@@ -1961,18 +2423,16 @@ class FixedVOSValidationLoader:
                 weights[b] = w
                 ds_ids[b] = d_id
 
-            rgb_t = torch.from_numpy(rgb).to(self.device, non_blocking=self.device.type == "cuda")
+            rgb_t = rgb_h.to(self.device, non_blocking=is_cuda)
             masks_f32 = unpack_bitmasks_torch(
-                torch.from_numpy(masks_p).to(self.device, non_blocking=self.device.type == "cuda"),
+                masks_p_h.to(self.device, non_blocking=is_cuda),
                 width=ds.width,
             )
-            valid_t = torch.from_numpy(valid).to(self.device) > 0
+            valid_t = valid_h.to(self.device, non_blocking=is_cuda) > 0
             if batch_has_ign:
-                ignore_t: torch.Tensor | None = (
+                ignore_t = (
                     unpack_bitmasks_torch(
-                        torch.from_numpy(ignore_p).to(
-                            self.device, non_blocking=self.device.type == "cuda"
-                        ),
+                        ignore_p_h.to(self.device, non_blocking=is_cuda),
                         width=ds.width,
                     )
                     > 0.5
@@ -1987,13 +2447,7 @@ class FixedVOSValidationLoader:
                 training=False,
                 dtype=self.dtype,
             )
-            if ignore_out is None:
-                if zero_ign_cached is None:
-                    zero_ign_cached = torch.zeros(
-                        (bsz, ds.t_len, 1, ds.height, ds.width), dtype=torch.bool, device=self.device
-                    )
-                ignore_out = zero_ign_cached
-            present_out = torch.from_numpy(present).to(self.device) > 0
+            present_out = present_h.to(self.device, non_blocking=is_cuda) > 0
             yield VOSBatch(
                 frames=frames,
                 prompt_mask=masks_out[:, 0],
@@ -2001,7 +2455,7 @@ class FixedVOSValidationLoader:
                 valid_frame_mask=valid_out,
                 present_mask=present_out,
                 ignore_pixel_mask=ignore_out,
-                sample_weights=torch.from_numpy(weights).to(self.device),
-                dataset_ids=torch.from_numpy(ds_ids).to(self.device),
+                sample_weights=weights_h.to(self.device, non_blocking=is_cuda),
+                dataset_ids=ds_ids_h.to(self.device, non_blocking=is_cuda),
                 is_pad=torch.from_numpy(is_pad.copy()).to(self.device),
             )
