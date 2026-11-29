@@ -1643,12 +1643,32 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
 
     _fuse_norm2: bool = True
 
-    def _can_use_fused_qkv(self, x: torch.Tensor, M: int) -> bool:
+    def _can_use_fused_qkv(
+        self,
+        x: torch.Tensor,
+        M: int,
+        *,
+        thw: tuple[int, int, int] | None = None,
+    ) -> bool:
         if not getattr(self, "fp8_active", True):
             return False
         if not x.is_cuda or self.d_model > 8192 or (self.d_model % 32 != 0):
             return False
         if getattr(self.mixer, "_skip_fused_shared_qkv", False):
+            return False
+        if getattr(self.mixer, "asym_kv_pool", False):
+            eff_thw = thw
+            if eff_thw is None and x.ndim == 5:
+                eff_thw = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
+            stride = int(getattr(self.mixer, "asym_kv_stride", 2))
+            min_hw = int(getattr(self.mixer, "asym_kv_min_hw", 0))
+            asym_active = stride > 1 and (
+                eff_thw is None
+                or (int(eff_thw[0]) > 1 and min(int(eff_thw[1]), int(eff_thw[2])) >= min_hw)
+            )
+            if asym_active:
+                return False
+        if self.kind == "Y" and not hasattr(self.mixer, "_forward_from_qkv"):
             return False
         if _has_module_hooks(self.norm1) or _has_module_hooks(self.mixer):
             return False
@@ -1656,6 +1676,8 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
         wk = getattr(self.mixer, "wk", None)
         wv = getattr(self.mixer, "wv", None)
         if not (isinstance(wq, FP8Linear) and isinstance(wk, FP8Linear) and isinstance(wv, FP8Linear)):
+            return False
+        if wq.bias is not None or wk.bias is not None or wv.bias is not None:
             return False
         if wq.fp8_cfg.recipe != "mxfp8" or wk.fp8_cfg.recipe != "mxfp8" or wv.fp8_cfg.recipe != "mxfp8":
             return False
@@ -1751,14 +1773,17 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
         *,
         grid_thw: tuple[int, int, int],
         n_prefix_tokens: int,
+        prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
         return_kv: bool = False,
     ) -> Any:
-        """Execute `'G'` or `'A'` block directly on flat `[B, R + T*H*W, C]` tokens with P0-K3 fusion.
+        """Execute `'G'`, `'Y'`, or `'A'` block directly on flat `[B, R + T*H*W, C]` tokens with P0-K3 fusion.
 
-        Allows `rmsnorm2d_stem_decoder._run_flat_register_block` to stack cleanly with
-        `patch_trunk_fused_rmsnorm_mxfp8` without bypassing fused norm1/QKV or norm2/MLP!
+        Allows `rmsnorm2d_stem_decoder._run_flat_register_block` and `eda7b58` `CorrHyena4DV3` to stack
+        cleanly with `patch_trunk_fused_rmsnorm_mxfp8` without bypassing fused norm1/QKV or norm2/MLP!
         """
+        if self.kind == "H":
+            raise ValueError("forward_flat_registers is only valid for kind in ('G', 'Y', 'A')")
         dp = self.drop_path
         kv_out: tuple[torch.Tensor, torch.Tensor] | None = None
         B, L, _C = x_cat.shape
@@ -1766,7 +1791,7 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
         R = int(n_prefix_tokens)
         M = B * L
 
-        if self._can_use_fused_qkv(x_cat, M):
+        if self._can_use_fused_qkv(x_cat, M, thw=(T, H_sp, W_sp)):
             if self.kind == "G":
                 assert isinstance(self.mixer, FrameChunkGatedDeltaNet2)
                 h_cat, q_f, k_f, v_f = fused_rmsnorm_shared_qkv_mxfp8(
@@ -1777,6 +1802,17 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
                 mix_cat_raw = _gdn2_post_qkv(
                     self.mixer, h_cat, q_f, k_f, v_f,
                     B=B, L=L, thw=(T, H_sp, W_sp), is_5d=False, n_prefix_tokens=R,
+                )
+            elif self.kind == "Y":
+                h_cat, q_f, k_f, v_f = fused_rmsnorm_shared_qkv_mxfp8(
+                    x_cat, self.norm1.weight, self.mixer.wq.weight, self.mixer.wk.weight, self.mixer.wv.weight,
+                    eps=self.norm1.eps, return_y=True,
+                )
+                assert h_cat is not None
+                mix_cat_raw = self.mixer._forward_from_qkv(
+                    h_cat, q_f, k_f, v_f,
+                    B=B, L=L, thw=(T, H_sp, W_sp), is_5d=False, n_prefix_tokens=R,
+                    prompt_mask=prompt_mask,
                 )
             else:
                 assert isinstance(self.mixer, FlashAttention3D)
@@ -1800,6 +1836,10 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
             h_cat = self.norm1(x_cat)
             if self.kind == "G":
                 mix_cat_raw = self.mixer(h_cat, grid_thw=(T, H_sp, W_sp), n_prefix_tokens=R)
+            elif self.kind == "Y":
+                mix_cat_raw = self.mixer(
+                    h_cat, grid_thw=(T, H_sp, W_sp), n_prefix_tokens=R, prompt_mask=prompt_mask
+                )
             else:
                 fa_kw_r: dict[str, Any] = {"grid_thw": (T, H_sp, W_sp), "n_prefix_tokens": R}
                 if self.use_value_resid and v0_resid is not None:
@@ -1842,7 +1882,7 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
 
         if registers is None:
             M = x.numel() // x.shape[-1]
-            if self._can_use_fused_qkv(x, M):
+            if self._can_use_fused_qkv(x, M, thw=(int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))):
                 if self.kind == "H":
                     assert isinstance(self.mixer, HyenaND3D)
                     need_h = self.mixer.film_mode != "none"
@@ -1865,6 +1905,20 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
                     mix_out = _gdn2_post_qkv(
                         self.mixer, h_flat, q_f, k_f, v_f, B=B, L=T * H_sp * W_sp,
                         thw=(T, H_sp, W_sp), is_5d=True, n_prefix_tokens=0,
+                    )
+                elif self.kind == "Y":
+                    B, T, H_sp, W_sp, C = x.shape
+                    L = T * H_sp * W_sp
+                    x_flat = x.reshape(B, L, C)
+                    h_flat, q_f, k_f, v_f = fused_rmsnorm_shared_qkv_mxfp8(
+                        x_flat, self.norm1.weight, self.mixer.wq.weight, self.mixer.wk.weight, self.mixer.wv.weight,
+                        eps=self.norm1.eps, return_y=True,
+                    )
+                    assert h_flat is not None
+                    mix_out = self.mixer._forward_from_qkv(
+                        h_flat, q_f, k_f, v_f,
+                        B=B, L=L, thw=(T, H_sp, W_sp), is_5d=True, n_prefix_tokens=0,
+                        prompt_mask=prompt_mask,
                     )
                 else:
                     assert isinstance(self.mixer, FlashAttention3D)
@@ -1898,6 +1952,8 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
                     mix_out = self.mixer(h, prompt_mask=prompt_mask, conditioning=conditioning)
                 elif self.kind == "G":
                     mix_out = self.mixer(h)
+                elif self.kind == "Y":
+                    mix_out = self.mixer(h, prompt_mask=prompt_mask)
                 else:
                     fa_kw: dict[str, Any] = {}
                     if self.causal_temporal and h.shape[1] > 1:
@@ -1943,6 +1999,7 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
             x_cat,
             grid_thw=(T, H_sp, W_sp),
             n_prefix_tokens=R,
+            prompt_mask=prompt_mask,
             v0_resid=v0_resid,
             return_kv=return_kv,
         )

@@ -1651,3 +1651,269 @@ def test_wave7_bug369_t1_vis_proj_ddp_anchor_and_mid_vis_gate_parity() -> None:
         )
     assert len(seen_vis) == 1 and seen_vis[0] is vg
     assert xb.shape == x_v.shape and xd.shape == x_v.shape and reg_o.shape == r_v.shape
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL, reason="Blackwell sm_100+ required")
+def test_eda7b58_kind_y_prompt_mask_and_parity_all_three_block_subclasses() -> None:
+    """Regression for `#397` Step 1 + `#398` (`eda7b58` `VOSHybridBlock(kind='Y')` + `prompt_mask`):
+    Verifies all 3 `fp8_trunk` block subclasses (`FusedRMSNormMXFP8HybridBlock`, `FusedAsymKVHybridBlock`,
+    and `_Wave7BlockMixin` in `L2` & `Q1` modes) + `run_crossblock_trunk_sequence` handle `kind='Y'`
+    with genuine `prompt_mask` forwarding, exact fwd+bwd parity, BF16 cooldown fallback, and clean unpatch."""
+    import copy
+    from gb300_speedup_lab.fp8_trunk.asymkv_fused_mxfp8 import (
+        patch_asymkv_fused_mxfp8,
+        unpatch_asymkv_fused_mxfp8,
+    )
+    from gb300_speedup_lab.fp8_trunk.fused_rmsnorm_qkv_mxfp8 import (
+        patch_trunk_fused_rmsnorm_mxfp8,
+        unpatch_trunk_fused_rmsnorm_mxfp8,
+    )
+    from second_opt.vos.fp8_linear import FP8Config, convert_vos_trunk_to_fp8, set_fp8_enabled
+    from second_opt.vos.models import RMSNorm, VOSHybridBlock
+
+    torch.manual_seed(397)
+    dev = torch.device("cuda")
+    D, D_ff = 256, 512
+    B, T, H, W, R = 2, 2, 8, 8, 4
+
+    class _MiniHYAA(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([
+                VOSHybridBlock(
+                    d_model=D,
+                    d_ff=D_ff,
+                    kind=k,
+                    head_dim=64,
+                    yaad_heads=2,
+                    yaad_ns_steps=3,
+                    mlp_type="relu2",
+                    l_cache=(T, H, W),
+                    spatial_temporal_mode="2d_plus_1d_bidir",
+                    kernel_groups=8,
+                    short_conv_mode="separable",
+                    use_3d_rope=True,
+                    temporal_rope=False,
+                    rope_mode="2d_spatial",
+                    asym_kv_pool=(k == "A"),
+                    asym_kv_min_hw=8,
+                )
+                for k in ("H", "Y", "A", "A")
+            ])
+            self.norm_f = RMSNorm(D)
+
+    base = _MiniHYAA().to(dev)
+    convert_vos_trunk_to_fp8(
+        base,
+        FP8Config(enabled=True, recipe="mxfp8", min_dim=64, min_m=1, fp8_eval=False),
+    )
+
+    x0 = torch.randn(B, T, H, W, D, device=dev, dtype=torch.bfloat16)
+    regs0 = torch.randn(B, R, D, device=dev, dtype=torch.bfloat16)
+    pm_a = torch.zeros(B, 1, H, W, device=dev, dtype=torch.float32)
+    pm_a[:, :, :4, :4] = 1.0
+    pm_b = torch.zeros(B, 1, H, W, device=dev, dtype=torch.float32)
+    pm_b[:, :, 4:, 4:] = 1.0
+
+    # 1. Unpatched reference forward_flat_registers + 5D forward on `kind="Y"` block
+    y_blk_ref = base.blocks[1]
+    assert y_blk_ref.kind == "Y"
+    x_cat0 = torch.cat([regs0, x0.reshape(B, T * H * W, D)], dim=1)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        ref_flat_a = y_blk_ref.forward_flat_registers(
+            x_cat0, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=pm_a
+        )
+        ref_flat_b = y_blk_ref.forward_flat_registers(
+            x_cat0, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=pm_b
+        )
+        ref_5d_a = y_blk_ref(x0, prompt_mask=pm_a)
+    # Confirm prompt_mask genuinely modulates `Y` block output in reference!
+    ref_pm_diff = (ref_flat_a.float() - ref_flat_b.float()).abs().max().item()
+    assert ref_pm_diff > 1e-4, f"Expected prompt_mask to affect kind='Y' output, got diff={ref_pm_diff}"
+
+    # 2. `FusedRMSNormMXFP8HybridBlock` (`patch_trunk_fused_rmsnorm_mxfp8`): flat + 5D + registers + cooldown
+    m_k3 = copy.deepcopy(base)
+    patch_trunk_fused_rmsnorm_mxfp8(m_k3)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        k3_flat_a = m_k3.blocks[1].forward_flat_registers(
+            x_cat0, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=pm_a
+        )
+        k3_flat_b = m_k3.blocks[1].forward_flat_registers(
+            x_cat0, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=pm_b
+        )
+        k3_5d_a = m_k3.blocks[1](x0, prompt_mask=pm_a)
+        k3_reg_x, k3_reg_r = m_k3.blocks[1](x0, prompt_mask=pm_a, registers=regs0)
+    assert _cos(k3_flat_a, ref_flat_a) > 0.999
+    assert _cos(k3_flat_b, ref_flat_b) > 0.999
+    assert _cos(k3_flat_a - k3_flat_b, ref_flat_a - ref_flat_b) > 0.99
+    assert _cos(k3_5d_a, ref_5d_a) > 0.999
+    assert _cos(k3_reg_x, ref_flat_a[:, R:].view(B, T, H, W, D)) > 0.999
+    assert _cos(k3_reg_r, ref_flat_a[:, :R]) > 0.999
+    # Verify BF16 cooldown path on `FusedRMSNormMXFP8HybridBlock(kind='Y')`
+    set_fp8_enabled(m_k3, False)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        k3_cd = m_k3.blocks[1].forward_flat_registers(
+            x_cat0, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=pm_a
+        )
+    assert torch.isfinite(k3_cd).all() and _cos(k3_cd, ref_flat_a) > 0.995
+    set_fp8_enabled(m_k3, True)
+
+    # 3. `FusedAsymKVHybridBlock` (`patch_asymkv_fused_mxfp8`): `forward_flat_registers(..., prompt_mask=...)`
+    patch_asymkv_fused_mxfp8(m_k3, min_hw=8, convert_plain_fa3d=True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        # Calls with `prompt_mask` on BOTH `A` (FusedAsymKVHybridBlock) and `Y` (FusedRMSNormMXFP8HybridBlock)!
+        akv_a = m_k3.blocks[2].forward_flat_registers(
+            x_cat0, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=None
+        )
+        akv_y = m_k3.blocks[1].forward_flat_registers(
+            x_cat0, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=pm_a
+        )
+    assert torch.isfinite(akv_a).all() and _cos(akv_y, ref_flat_a) > 0.999
+    unpatch_asymkv_fused_mxfp8(m_k3)
+    unpatch_trunk_fused_rmsnorm_mxfp8(m_k3)
+
+    # 4. Full sequential unpatched trunk vs Wave 7A `L2` & `Q1` (`run_crossblock_trunk_sequence`) fwd + bwd!
+    def _run_unpatched_seq(m: nn.Module, xi: torch.Tensor, ri: torch.Tensor, pm: torch.Tensor) -> torch.Tensor:
+        x_cur, r_cur = xi, ri
+        for b in m.blocks:
+            x_cur, r_cur = b(x_cur, prompt_mask=pm, registers=r_cur)
+        return m.norm_f(x_cur)
+
+    m_ref = copy.deepcopy(base)
+    xr = x0.clone().requires_grad_(True)
+    rr = regs0.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        yr = _run_unpatched_seq(m_ref, xr, rr, pm_a)
+    go = torch.randn_like(yr)
+    yr.backward(go)
+
+    # Wave 7A `L2` (pure lossless MXFP8 + cross-block deferred residuals across H -> Y -> A -> A!)
+    m_l2 = copy.deepcopy(base)
+    patch_trunk_crossblock_l2_q1(m_l2, mode="l2", nvfp4_min_m=16)
+    xl2 = x0.clone().requires_grad_(True)
+    rl2 = regs0.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_l2 = run_crossblock_trunk_sequence(
+            m_l2.blocks, xl2, regs=rl2, prompt_mask=pm_a, norm_f=m_l2.norm_f, tap_set={3}
+        )
+        yl2 = out_l2["taps"][0]
+        # Verify prompt_mask modulation on Wave 7A `Y` block directly too!
+        w7_y_a = m_l2.blocks[1].forward_flat_registers(
+            x_cat0, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=pm_a
+        )
+        w7_y_b = m_l2.blocks[1].forward_flat_registers(
+            x_cat0, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=pm_b
+        )
+        w7_y_5d = m_l2.blocks[1](x0, prompt_mask=pm_a)
+    yl2.backward(go)
+    assert _cos(yl2, yr) > 0.998, f"Wave7 L2 H-Y-A-A fwd cos={_cos(yl2, yr):.5f}"
+    assert _cos(xl2.grad, xr.grad) > 0.995, f"Wave7 L2 H-Y-A-A dx cos={_cos(xl2.grad, xr.grad):.5f}"
+    assert _cos(rl2.grad, rr.grad) > 0.995, f"Wave7 L2 H-Y-A-A dregs cos={_cos(rl2.grad, rr.grad):.5f}"
+    assert _cos(m_l2.blocks[1].mixer.wq.weight.grad, m_ref.blocks[1].mixer.wq.weight.grad) > 0.995
+    assert _cos(m_l2.blocks[1].mixer.wo.weight.grad, m_ref.blocks[1].mixer.wo.weight.grad) > 0.995
+    assert _cos(w7_y_a - w7_y_b, ref_flat_a - ref_flat_b) > 0.99
+    assert _cos(w7_y_5d, ref_5d_a) > 0.999
+
+    # Wave 7A `Q1` (NVFP4 Shared-QKV on interior `kind='Y'` block + `A` block!) + clean unpatch
+    m_q1 = copy.deepcopy(base)
+    info_q1 = patch_trunk_crossblock_l2_q1(m_q1, mode="q1", nvfp4_min_m=16)
+    assert info_q1["blocks_patched"] == 4 and info_q1["q1_nvfp4_blocks"] == 2
+    xq1 = x0.clone().requires_grad_(True)
+    rq1 = regs0.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_q1 = run_crossblock_trunk_sequence(
+            m_q1.blocks, xq1, regs=rq1, prompt_mask=pm_a, norm_f=m_q1.norm_f, tap_set={3}
+        )
+        yq1 = out_q1["taps"][0]
+    yq1.backward(go)
+    assert torch.isfinite(yq1).all() and _cos(yq1, yr) > 0.96
+    assert torch.isfinite(xq1.grad).all() and torch.isfinite(rq1.grad).all()
+    for name, p in m_q1.blocks[1].named_parameters():
+        if p.requires_grad and p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite grad on Y block param {name}"
+    rest = unpatch_trunk_crossblock_l2_q1(m_q1)
+    assert rest["blocks_restored"] == 4
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL, reason="Blackwell sm_100+ required")
+def test_eda7b58_native_corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8_full_model() -> None:
+    """End-to-end regression on native `eda7b58` `corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8`
+    (`8` blocks `H-Y-A-A-H-Y-A-A`, `d_model=2048`, `asym_kv_pool=True`, `CorrHyena4DV3._run_flat_register_block`
+    passing `prompt_mask=...` unconditionally!): verifies `patch_trunk_fused_rmsnorm_mxfp8`,
+    `patch_trunk_crossblock_l2_q1(mode='l2' and 'q1')`, BF16 cooldown, and clean `unpatch`."""
+    from gb300_speedup_lab.fp8_trunk.fused_rmsnorm_qkv_mxfp8 import (
+        patch_trunk_fused_rmsnorm_mxfp8,
+        unpatch_trunk_fused_rmsnorm_mxfp8,
+    )
+    from second_opt.vos.fp8_linear import FP8Config, convert_vos_trunk_to_fp8, set_fp8_enabled
+    from second_opt.vos.models import build_vos_model
+
+    torch.manual_seed(2048)
+    dev = torch.device("cuda")
+    model = build_vos_model("corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8").to(dev)
+    convert_vos_trunk_to_fp8(
+        model,
+        FP8Config(enabled=True, recipe="mxfp8", min_dim=256, min_m=128, fp8_eval=False),
+    )
+    orig_sd_keys = set(model.state_dict().keys())
+
+    # Test both `256x256` (`16x16 < asym_kv_min_hw=24` dense path) AND `384x384` (`24x24 >= 24` AsymKV path)!
+    frames_256 = torch.randn(1, 2, 3, 256, 256, device=dev, dtype=torch.bfloat16)
+    pm_256 = torch.zeros(1, 1, 256, 256, device=dev, dtype=torch.float32)
+    pm_256[:, :, 64:192, 64:192] = 1.0
+
+    frames_384 = torch.randn(1, 2, 3, 384, 384, device=dev, dtype=torch.bfloat16)
+    pm_384 = torch.zeros(1, 1, 384, 384, device=dev, dtype=torch.float32)
+    pm_384[:, :, 96:288, 96:288] = 1.0
+
+    # 1. Native unpatched reference
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        ref_256 = model(frames_256, pm_256)["mask_logits"]
+        ref_384 = model(frames_384, pm_384)["mask_logits"]
+    assert torch.isfinite(ref_256).all() and torch.isfinite(ref_384).all()
+
+    # 2. `patch_trunk_fused_rmsnorm_mxfp8` (both 256² and 384² AsymKV + backward!)
+    patch_trunk_fused_rmsnorm_mxfp8(model)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        k3_256 = model(frames_256, pm_256)["mask_logits"]
+        k3_384 = model(frames_384, pm_384)["mask_logits"]
+    assert _cos(k3_256, ref_256) > 0.995, f"corryaad K3 256^2 cos={_cos(k3_256, ref_256):.5f}"
+    assert _cos(k3_384, ref_384) > 0.995, f"corryaad K3 384^2 AsymKV cos={_cos(k3_384, ref_384):.5f}"
+    k3_384.float().mean().backward()
+    assert model.blocks[1].mixer.wq.weight.grad is not None and torch.isfinite(model.blocks[1].mixer.wq.weight.grad).all()
+    assert model.blocks[5].mixer.wq.weight.grad is not None and torch.isfinite(model.blocks[5].mixer.wq.weight.grad).all()
+    model.zero_grad(set_to_none=True)
+    unpatch_trunk_fused_rmsnorm_mxfp8(model)
+
+    # 3. `patch_trunk_crossblock_l2_q1(mode="l2")` + `mode="q1"` (fires Q1 NVFP4 on blocks[1..6] incl. Y blocks 1 & 5!)
+    for mode in ("l2", "q1"):
+        info = patch_trunk_crossblock_l2_q1(model, mode=mode, nvfp4_min_m=512)
+        assert info["blocks_patched"] == 8
+        assert info["q1_nvfp4_blocks"] == (6 if mode == "q1" else 0)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out_256 = model(frames_256, pm_256)["mask_logits"]
+            out_384 = model(frames_384, pm_384)["mask_logits"]
+        tol_cos = 0.995 if mode == "l2" else 0.92
+        assert torch.isfinite(out_256).all() and _cos(out_256, ref_256) > tol_cos
+        assert torch.isfinite(out_384).all() and _cos(out_384, ref_384) > tol_cos
+        out_384.float().mean().backward()
+        assert model.blocks[1].mixer.wq.weight.grad is not None and torch.isfinite(model.blocks[1].mixer.wq.weight.grad).all()
+        assert model.blocks[5].mixer.wq.weight.grad is not None and torch.isfinite(model.blocks[5].mixer.wq.weight.grad).all()
+        model.zero_grad(set_to_none=True)
+
+        # Verify Step-90% BF16 cooldown inside `q1` mode!
+        if mode == "q1":
+            set_wave7_nvfp4_qkv_enabled(model, False)
+            set_fp8_enabled(model, False)
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out_cd = model(frames_384, pm_384)["mask_logits"]
+            assert torch.isfinite(out_cd).all() and _cos(out_cd, ref_384) > 0.99
+            set_fp8_enabled(model, True)
+            set_wave7_nvfp4_qkv_enabled(model, True)
+
+        rest = unpatch_trunk_crossblock_l2_q1(model)
+        assert rest["blocks_restored"] == 8
+        assert set(model.state_dict().keys()) == orig_sd_keys
+        for blk in model.blocks:
+            assert "_wave7_qkv_amax_ring" not in blk._buffers
+

@@ -6356,21 +6356,22 @@ class _Wave7BlockMixin:
         *,
         grid_thw: tuple[int, int, int],
         n_prefix_tokens: int,
+        prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
         return_kv: bool = False,
         defer_output_residual: bool = False,
         return_x_in_sum: bool = False,
     ) -> Any:
-        """Execute a `'G'` or `'A'` block with optional incoming AND outgoing deferred residuals (`L2 + Q1`)!"""
+        """Execute a `'G'`, `'Y'`, or `'A'` block with optional incoming AND outgoing deferred residuals (`L2 + Q1`)!"""
         if self.kind == "H":
-            raise ValueError("forward_flat_registers_pending is only valid for kind in ('G', 'A')")
+            raise ValueError("forward_flat_registers_pending is only valid for kind in ('G', 'Y', 'A')")
         B, L_cat, _ = x_cat.shape
         T, H, W = int(grid_thw[0]), int(grid_thw[1]), int(grid_thw[2])
         R = int(n_prefix_tokens)
         dp = self.drop_path
         kv_out: tuple[torch.Tensor, torch.Tensor] | None = None
 
-        need_h = (self.kind == "G")
+        need_h = self.kind in ("G", "Y")
         x_sum, h_cat, q_flat, k_flat, v_flat, used_asym = self._wave7_run_norm1_qkv(
             x_cat, pending_res, thw=(T, H, W), n_prefix_tokens=R, return_y=need_h, attn_mask=None
         )
@@ -6383,6 +6384,17 @@ class _Wave7BlockMixin:
             else:
                 assert h_cat is not None
                 mix_raw = self.mixer(h_cat, grid_thw=(T, H, W), n_prefix_tokens=R)
+        elif self.kind == "Y":
+            if q_flat is not None:
+                assert h_cat is not None
+                mix_raw = self.mixer._forward_from_qkv(
+                    h_cat, q_flat, k_flat, v_flat,
+                    B=B, L=L_cat, thw=(T, H, W), is_5d=False, n_prefix_tokens=R,
+                    prompt_mask=prompt_mask,
+                )
+            else:
+                assert h_cat is not None
+                mix_raw = self.mixer(h_cat, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=prompt_mask)
         else:
             fa_kw_r: dict[str, Any] = {"grid_thw": (T, H, W), "n_prefix_tokens": R}
             if self.use_value_resid and v0_resid is not None:
@@ -6427,7 +6439,7 @@ class _Wave7BlockMixin:
         defer_output_residual: bool = False,
         return_x_in_sum: bool = False,
     ) -> Any:
-        """Execute a 5D `'H'`, `'G'`, or `'A'` block with optional incoming AND outgoing deferred residuals!"""
+        """Execute a 5D `'H'`, `'G'`, `'Y'`, or `'A'` block with optional incoming AND outgoing deferred residuals!"""
         dp = self.drop_path
         kv_out: tuple[torch.Tensor, torch.Tensor] | None = None
 
@@ -6453,7 +6465,8 @@ class _Wave7BlockMixin:
                     reg_out = out_cat[:, :R]
             else:
                 res_cat = self.forward_flat_registers_pending(
-                    x_cat, None, grid_thw=(T, H, W), n_prefix_tokens=R, v0_resid=v0_resid,
+                    x_cat, None, grid_thw=(T, H, W), n_prefix_tokens=R,
+                    prompt_mask=prompt_mask, v0_resid=v0_resid,
                     return_kv=return_kv, defer_output_residual=defer_output_residual, return_x_in_sum=return_x_in_sum,
                 )
                 if return_x_in_sum:
@@ -6500,7 +6513,7 @@ class _Wave7BlockMixin:
                 return (out_val, None, x_sum) if return_kv else (out_val, x_sum)
             return (out_val, None) if return_kv else out_val
 
-        # Non-register 'G' or 'A' on 5D input
+        # Non-register 'G', 'Y', or 'A' on 5D input
         B, T, H, W, C = x.shape
         L = T * H * W
         x_flat = x.reshape(B, L, C)
@@ -6523,6 +6536,21 @@ class _Wave7BlockMixin:
                 else:
                     assert h_f is not None
                     mix_raw = self.mixer(h_f.view(B, T, H, W, C))
+        elif self.kind == "Y":
+            x_sum_f, h_f, q_f, k_f, v_f, _ = self._wave7_run_norm1_qkv(
+                x_flat, r_flat, thw=(T, H, W), n_prefix_tokens=0, return_y=True, attn_mask=None
+            )
+            x_sum = x_sum_f.view(B, T, H, W, C)
+            if q_f is not None:
+                assert h_f is not None
+                mix_raw = self.mixer._forward_from_qkv(
+                    h_f, q_f, k_f, v_f,
+                    B=B, L=L, thw=(T, H, W), is_5d=True, n_prefix_tokens=0,
+                    prompt_mask=prompt_mask,
+                )
+            else:
+                assert h_f is not None
+                mix_raw = self.mixer(h_f.view(B, T, H, W, C), prompt_mask=prompt_mask)
         else:
             fa_kw: dict[str, Any] = {}
             if self.causal_temporal and T > 1:
@@ -6565,12 +6593,13 @@ class _Wave7BlockMixin:
         *,
         grid_thw: tuple[int, int, int],
         n_prefix_tokens: int,
+        prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
         return_kv: bool = False,
     ) -> Any:
         return self.forward_flat_registers_pending(
             x_cat, None, grid_thw=grid_thw, n_prefix_tokens=n_prefix_tokens,
-            v0_resid=v0_resid, return_kv=return_kv, defer_output_residual=False,
+            prompt_mask=prompt_mask, v0_resid=v0_resid, return_kv=return_kv, defer_output_residual=False,
         )
 
     def forward(
@@ -6743,7 +6772,7 @@ def run_crossblock_trunk_sequence(
                     else:
                         x = blk(x, prompt_mask=prompt_mask, v0_resid=v0, **vis_kw)
         else:
-            # Flat register path (`G` or `A` with `R > 0`)
+            # Flat register path (`G`, `Y`, or `A` with `R > 0`)
             if x_cat is None:
                 assert regs is not None
                 if pending_5d is not None:
@@ -6757,12 +6786,13 @@ def run_crossblock_trunk_sequence(
 
             defer_out = bool(
                 can_defer and (not is_mid_here) and (
-                    (not is_last and next_has_wave7 and next_kind in ("G", "A"))
+                    (not is_last and next_has_wave7 and next_kind in ("G", "Y", "A"))
                     or (is_last and norm_f is not None and hasattr(norm_f, "add_norm"))
                 )
             )
             res = orig_blk.forward_flat_registers_pending(
                 x_cat, pending_cat, grid_thw=(T, Hp, Wp), n_prefix_tokens=R,
+                prompt_mask=(prompt_mask if blk_kind == "Y" else None),
                 v0_resid=v0, return_kv=need_v0, defer_output_residual=defer_out,
                 return_x_in_sum=pending_tap_prev,
             )

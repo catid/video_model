@@ -2474,6 +2474,7 @@ class FusedAsymKVHybridBlock(FusedRMSNormMXFP8HybridBlock):
         *,
         grid_thw: tuple[int, int, int],
         n_prefix_tokens: int,
+        prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
         return_kv: bool = False,
     ) -> Any:
@@ -2482,6 +2483,7 @@ class FusedAsymKVHybridBlock(FusedRMSNormMXFP8HybridBlock):
                 x_cat,
                 grid_thw=grid_thw,
                 n_prefix_tokens=n_prefix_tokens,
+                prompt_mask=prompt_mask,
                 v0_resid=v0_resid,
                 return_kv=return_kv,
             )
@@ -2529,6 +2531,7 @@ class FusedAsymKVHybridBlock(FusedRMSNormMXFP8HybridBlock):
                 x_cat,
                 grid_thw=(T, H_sp, W_sp),
                 n_prefix_tokens=R,
+                prompt_mask=prompt_mask,
                 v0_resid=v0_resid,
                 return_kv=return_kv,
             )
