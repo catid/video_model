@@ -35,7 +35,6 @@ from second_opt.optimizers.muon import (
     _GroupPlan,
     _PaddedSuperBucket,
     _cluster_padded_buckets,
-    _sb_mom_normsq_kernel,
     _sb_norm_pack_pad_kernel,
     _sb_normuon_vema_kernel,
     _sb_normuon_vmean_kernel,
@@ -258,8 +257,9 @@ class UnifiedAuxConvNorMuonOptimizer(NorMuonOptimizer):
         group_idx: int,
         params: list[torch.nn.Parameter],
         param_keys: tuple[tuple[int, torch.device, tuple[int, int]], ...],
+        **kwargs: Any,
     ) -> _GroupPlan:
-        plan = super()._build_padded_superbucket_plan(group_idx, params, param_keys)
+        plan = super()._build_padded_superbucket_plan(group_idx, params, param_keys, **kwargs)
         for sb in plan.super_buckets:
             lr_mults = [self._lr_mult_for(p) for p in sb.params]
             wd_mults = [self._wd_mult_for(p) for p in sb.params]
@@ -412,6 +412,7 @@ class UnifiedAuxConvNorMuonOptimizer(NorMuonOptimizer):
         nesterov: bool,
         recorder: Any,
         nesterov_alpha: float = 1.0,
+        group_lr_wd: dict[int, tuple[float, float]] | None = None,
     ) -> None:
         """Exact PyTorch fallback honoring per-matrix `lr_mult` & `wd_mult` (wd_factor = 1 - wd_eff)."""
         sf = self._pack_safety_factor
@@ -536,6 +537,7 @@ class UnifiedAuxConvNorMuonOptimizer(NorMuonOptimizer):
         nesterov: bool,
         recorder: Any,
         nesterov_alpha: float = 1.0,
+        group_lr_wd_eff: dict[int, tuple[float, float]] | None = None,
     ) -> None:
         """Override scalar packing so `cg_scalars_dev[1]` carries `base_wd_eff = 1.0 - wd_factor`."""
         all_grads = [p.grad for p in plan.all_params]
@@ -543,6 +545,13 @@ class UnifiedAuxConvNorMuonOptimizer(NorMuonOptimizer):
             return
         all_present = all(g is not None for g in all_grads)
 
+        cs = self._fused_clip_scale
+        cs_ok = (cs is None) or (
+            plan.cg_scalars_dev is not None and cs.device == plan.cg_scalars_dev.device
+        )
+        has_scalar_src = (
+            getattr(plan, "cg_scalar_ring", None) is not None or plan.cg_scalars_cpu is not None
+        )
         can_triton = (
             all_present
             and self.use_triton
@@ -550,7 +559,8 @@ class UnifiedAuxConvNorMuonOptimizer(NorMuonOptimizer):
             and plan.is_single_cuda_device
             and not self.cautious
             and plan.cg_scalars_dev is not None
-            and plan.cg_scalars_cpu is not None
+            and has_scalar_src
+            and cs_ok
             and all(
                 p.dtype == torch.float32
                 and g is not None
@@ -588,14 +598,19 @@ class UnifiedAuxConvNorMuonOptimizer(NorMuonOptimizer):
 
         # Store [base_lr, base_wd_eff, inv_bc2] so kernel computes `1.0 - wd_mult_k * base_wd_eff`!
         base_wd_eff = 1.0 - wd_factor
-        assert plan.cg_scalars_dev is not None and plan.cg_scalars_cpu is not None
-        r_idx = plan.cg_ring_slot & 63
-        plan.cg_ring_slot += 1
-        slot = plan.cg_scalars_cpu[r_idx]
-        slot[0] = float(lr)
-        slot[1] = float(base_wd_eff)
-        slot[2] = float(inv_bc2)
-        plan.cg_scalars_dev.copy_(slot, non_blocking=plan.cg_scalars_cpu.is_pinned())
+        assert plan.cg_scalars_dev is not None
+        scalar_ring = getattr(plan, "cg_scalar_ring", None)
+        if scalar_ring is not None:
+            scalar_ring.copy_to_device((float(lr), float(base_wd_eff), float(inv_bc2)), plan.cg_scalars_dev)
+        else:
+            assert plan.cg_scalars_cpu is not None
+            r_idx = plan.cg_ring_slot & 63
+            plan.cg_ring_slot += 1
+            slot = plan.cg_scalars_cpu[r_idx]
+            slot[0] = float(lr)
+            slot[1] = float(base_wd_eff)
+            slot[2] = float(inv_bc2)
+            plan.cg_scalars_dev.copy_(slot, non_blocking=plan.cg_scalars_cpu.is_pinned())
 
         all_p_ptrs: list[int] = []
         all_g_ptrs: list[int] = []
@@ -603,20 +618,37 @@ class UnifiedAuxConvNorMuonOptimizer(NorMuonOptimizer):
             assert sb.p_ptrs_dev is not None and sb.g_ptrs_dev is not None
             cur_p = tuple(p.data_ptr() for p in sb.params)
             cur_g = tuple(p.grad.data_ptr() for p in sb.params if p.grad is not None)
-            sb.cached_p_ptrs = self._refresh_ptr_table(
-                cur_p, sb.cached_p_ptrs, sb.p_ptrs_dev, sb.p_ptrs_cpu
-            )
-            sb.cached_g_ptrs = self._refresh_ptr_table(
-                cur_g, sb.cached_g_ptrs, sb.g_ptrs_dev, sb.g_ptrs_cpu
-            )
+            p_ring = getattr(sb, "p_ptr_ring", None)
+            if p_ring is not None:
+                if cur_p != sb.cached_p_ptrs:
+                    p_ring.copy_to_device(cur_p, sb.p_ptrs_dev)
+                    sb.cached_p_ptrs = cur_p
+            else:
+                sb.cached_p_ptrs = self._refresh_ptr_table(
+                    cur_p, sb.cached_p_ptrs, sb.p_ptrs_dev, sb.p_ptrs_cpu
+                )
+            g_ring = getattr(sb, "g_ptr_ring", None)
+            if g_ring is not None:
+                if cur_g != sb.cached_g_ptrs:
+                    g_ring.copy_to_device(cur_g, sb.g_ptrs_dev)
+                    sb.cached_g_ptrs = cur_g
+            else:
+                sb.cached_g_ptrs = self._refresh_ptr_table(
+                    cur_g, sb.cached_g_ptrs, sb.g_ptrs_dev, sb.g_ptrs_cpu
+                )
             all_p_ptrs.extend(cur_p)
             all_g_ptrs.extend(cur_g)
 
-        cs_ptr = int(self._fused_clip_scale.data_ptr()) if self._fused_clip_scale is not None else 0
+        cs_ptr = int(cs.data_ptr()) if cs is not None else 0
+        dev = plan.cg_scalars_dev.device
+        cur_stream = torch.cuda.current_stream(device=dev)
+        cur_stream_id = int(cur_stream.cuda_stream)
+        cap_stream = None if cur_stream == torch.cuda.default_stream(device=dev) else cur_stream
         cur_key: tuple[Any, ...] = (
             tuple(all_p_ptrs),
             tuple(all_g_ptrs),
             cs_ptr,
+            cur_stream_id,
             momentum,
             nesterov,
             nesterov_alpha,
@@ -624,17 +656,19 @@ class UnifiedAuxConvNorMuonOptimizer(NorMuonOptimizer):
             self.ns_precond,
             self.cautious_wd,
             self.profile_timings,
+            bool(getattr(self, "fast_ns", False)),
             bool(torch.backends.cuda.matmul.allow_tf32),
         )
 
-        if self.use_cudagraph and plan.cg_warmup_done:
+        warmed_streams: set[int] = getattr(plan, "_sb_warmed_streams", set())
+        if self.use_cudagraph and plan.cg_warmup_done and cur_stream_id in warmed_streams:
             if not self.profile_timings:
                 if plan.cg_graph is not None and plan.cg_key == cur_key:
                     plan.cg_graph.replay()
                     return
                 if plan.cg_last_key == cur_key and plan.cg_capture_count < 4:
                     g_all = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g_all):
+                    with torch.cuda.graph(g_all, stream=cap_stream):
                         self._launch_sb_stats(plan, momentum, nesterov, nesterov_alpha)
                         self._launch_sb_decomp(plan)
                         self._launch_sb_apply(plan)
@@ -658,11 +692,11 @@ class UnifiedAuxConvNorMuonOptimizer(NorMuonOptimizer):
                     g_st = torch.cuda.CUDAGraph()
                     g_dc = torch.cuda.CUDAGraph()
                     g_ap = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g_st):
+                    with torch.cuda.graph(g_st, stream=cap_stream):
                         self._launch_sb_stats(plan, momentum, nesterov, nesterov_alpha)
-                    with torch.cuda.graph(g_dc):
+                    with torch.cuda.graph(g_dc, stream=cap_stream):
                         self._launch_sb_decomp(plan)
-                    with torch.cuda.graph(g_ap):
+                    with torch.cuda.graph(g_ap, stream=cap_stream):
                         self._launch_sb_apply(plan)
                     plan.cg_graph = None
                     plan.cg_phase_graphs = (g_st, g_dc, g_ap)
@@ -677,6 +711,11 @@ class UnifiedAuxConvNorMuonOptimizer(NorMuonOptimizer):
                     return
 
         plan.cg_warmup_done = True
+        warmed = getattr(plan, "_sb_warmed_streams", None)
+        if warmed is None:
+            warmed = set()
+            plan._sb_warmed_streams = warmed
+        warmed.add(cur_stream_id)
         plan.cg_last_key = cur_key
         with recorder.record("stats_ms"):
             self._launch_sb_stats(plan, momentum, nesterov, nesterov_alpha)
@@ -772,6 +811,22 @@ def unify_normuon_param_groups(
         profile_timings=aux_conv_opt.profile_timings,
     )
 
+    # Preserve upstream flags/bindings (e.g., fast_ns, _aux_conv_sharding, fused sendbuf, clip_scale)
+    if hasattr(aux_conv_opt, "fast_ns"):
+        unified.fast_ns = bool(aux_conv_opt.fast_ns)
+    if hasattr(aux_conv_opt, "_aux_conv_sharding"):
+        unified._aux_conv_sharding = getattr(aux_conv_opt, "_aux_conv_sharding")
+    old_sb_sharding = getattr(aux_conv_opt, "_sendbuf_sharding", None)
+    if old_sb_sharding is not None:
+        old_sb_phase = str(getattr(aux_conv_opt, "_sendbuf_phase", "aux_conv"))
+        if callable(getattr(unified, "set_fused_sendbuf", None)):
+            unified.set_fused_sendbuf(old_sb_sharding, phase=old_sb_phase)
+        else:
+            unified._sendbuf_sharding = old_sb_sharding
+            unified._sendbuf_phase = old_sb_phase
+    if eff_cs is not None and callable(getattr(unified, "set_fused_clip_scale", None)):
+        unified.set_fused_clip_scale(eff_cs)
+
     # Preserve any existing state if called after warmup
     for p in all_params:
         old_st = aux_conv_opt.state.get(p)
@@ -794,8 +849,9 @@ def patch_hybrid_optimizer_unified_aux_conv(
     """Drop-in patcher replacing a `HybridOptimizer`'s multi-group `aux_conv_opt` with unified 1-group.
 
     Compatible with `hyb_norokls_normuon_v3`, `hyb_norokls_v3_1s`, `normuon_v3`, and any optimizer
-    built via `build_hybrid_matrix_optimizer`. Updates `aux_opt.param_groups` and
-    `optimizer.param_groups` in-place so WSD `set_lr_scale` schedules work seamlessly.
+    built via `build_hybrid_matrix_optimizer`. Updates `aux_opt.aux_conv_opt` (required by
+    `_CompositeAuxOptimizer.step_with_sync`), `aux_opt.param_groups`, and `optimizer.param_groups`
+    in-place so dual-stream aux execution and WSD `set_lr_scale` schedules work seamlessly.
     """
     aux_opt = getattr(optimizer, "aux_opt", None)
     if aux_opt is None:
@@ -814,6 +870,17 @@ def patch_hybrid_optimizer_unified_aux_conv(
                     clip_scale=clip_scale,
                 )
                 aux_opt.sub_optimizers[idx] = unified_opt
+                if getattr(aux_opt, "aux_conv_opt", None) is sub:
+                    aux_opt.aux_conv_opt = unified_opt
+                if getattr(optimizer, "aux_conv_opt", None) is sub:
+                    optimizer.aux_conv_opt = unified_opt
+            elif isinstance(sub, UnifiedAuxConvNorMuonOptimizer):
+                # Idempotency guard: keep `aux_conv_opt` synchronized if already unified
+                cur_conv = getattr(aux_opt, "aux_conv_opt", None)
+                if cur_conv is not None and cur_conv is not sub and cur_conv not in aux_opt.sub_optimizers:
+                    aux_opt.aux_conv_opt = sub
+                if getattr(optimizer, "aux_conv_opt", None) is cur_conv and cur_conv is not sub:
+                    optimizer.aux_conv_opt = sub
         if unified_opt is not None:
             aux_opt.param_groups = []
             for sub in aux_opt.sub_optimizers:
@@ -823,13 +890,16 @@ def patch_hybrid_optimizer_unified_aux_conv(
     elif isinstance(aux_opt, NorMuonOptimizer) and not isinstance(
         aux_opt, UnifiedAuxConvNorMuonOptimizer
     ):
+        old_aux = aux_opt
         unified_opt = unify_normuon_param_groups(
-            aux_opt,
+            old_aux,
             max_padded_buckets=max_padded_buckets,
             use_cudagraph=use_cudagraph,
             clip_scale=clip_scale,
         )
         optimizer.aux_opt = unified_opt
+        if getattr(optimizer, "aux_conv_opt", None) is old_aux:
+            optimizer.aux_conv_opt = unified_opt
 
     if unified_opt is not None and hasattr(optimizer, "param_groups"):
         # Rebuild HybridOptimizer.param_groups cleanly

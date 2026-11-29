@@ -1067,6 +1067,14 @@ def _attach_clip_scale_to_muon(opt: Any, clip_scale: torch.Tensor) -> None:
         _sb_norm_pack_pad_kernel,
     )
 
+    # Prefer upstream native `set_fused_clip_scale` (present on `ed592bc+` MuonOptimizer,
+    # NorMuonOptimizer, and UnifiedAuxConvNorMuonOptimizer) to guarantee zero double-scaling
+    # and clean CUDAGraph invalidation across canonical, super-bucket, and fallback paths.
+    set_native = getattr(opt, "set_fused_clip_scale", None)
+    if callable(set_native):
+        set_native(clip_scale)
+        return
+
     opt._fused_clip_scale = clip_scale
     # Invalidate any previously captured CUDAGraphs so they capture the scaled Pass-1 kernel
     for plan in getattr(opt, "_group_plans", {}).values():
@@ -1310,6 +1318,11 @@ def _attach_clip_scale_to_cadamw(opt: Any, clip_scale: torch.Tensor) -> None:
     import types
 
     from second_opt.optimizers.common import same_flat_layout
+
+    set_native = getattr(opt, "set_fused_clip_scale", None)
+    if callable(set_native):
+        set_native(clip_scale)
+        return
 
     opt._fused_clip_scale = clip_scale
     if getattr(opt, "_supports_native_clip_scale", False):
@@ -1639,10 +1652,16 @@ def _attach_clip_scale_to_cadamw(opt: Any, clip_scale: torch.Tensor) -> None:
 def _attach_clip_scale_to_okls(opt: Any, clip_scale: torch.Tensor) -> None:
     """Bind Pass-1 register-fused `clip_scale` read onto an `OKLSOptimizer` instance.
 
-    On steady-state CUDA steps (including CUDAGraph replay), replaces `torch._foreach_copy_`
-    with `_okls_stack_scale_kernel` (1 launch, zero extra HBM pass, zero writes to `p.grad`).
+    Delegates directly to upstream `OKLSOptimizer.set_fused_clip_scale` when available
+    (preventing `clip_scale**2` double-scaling on fallback paths and avoiding global
+    `torch._foreach_copy_` monkeypatching during dual-stream execution).
     """
     import types
+
+    set_native = getattr(opt, "set_fused_clip_scale", None)
+    if callable(set_native):
+        set_native(clip_scale)
+        return
 
     opt._fused_clip_scale = clip_scale
     opt._okls_grad_scalers = {}
@@ -1737,7 +1756,7 @@ def attach_clip_scale_to_optimizer(optimizer: Any, zclip_or_scale: FusedGPUZClip
         if isinstance(obj, OKLSOptimizer):
             _attach_clip_scale_to_okls(obj, clip_scale)
             return
-        for attr in ("matrix_opt", "aux_opt", "attn_opt", "mlp_opt"):
+        for attr in ("matrix_opt", "aux_opt", "attn_opt", "mlp_opt", "aux_conv_opt"):
             sub = getattr(obj, attr, None)
             if sub is not None:
                 _visit(sub)

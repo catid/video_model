@@ -900,14 +900,19 @@ def test_bug_hunter_64_regressions() -> None:
         ps_pw[0].grad = torch.randn_like(ps_pw[0]) * 0.01
         opt_pw.step()
     assert opt_pw._group_plans[0].cg_capture_count == 1
-    # Now patch fast NS AFTER CG already captured! Must reset warmup and recapture cleanly without crash!
+    old_pw_graph = opt_pw._group_plans[0].cg_graph
+    assert old_pw_graph is not None
+    # Now patch fast NS AFTER CG already captured! Must invalidate, reset warmup, and recapture cleanly!
     enable_fast_ns_muon(opt_pw)
     assert opt_pw._group_plans[0].cg_warmup_done is False
+    assert opt_pw._group_plans[0].cg_graph is None
     for _ in range(4):
         ps_pw[0].grad = torch.randn_like(ps_pw[0]) * 0.01
         opt_pw.step()
     torch.cuda.synchronize()
-    assert opt_pw._group_plans[0].cg_capture_count == 2
+    assert opt_pw._group_plans[0].cg_graph is not None
+    assert opt_pw._group_plans[0].cg_graph is not old_pw_graph
+    assert opt_pw._group_plans[0].cg_capture_count >= 1
     assert torch.isfinite(ps_pw[0].data).all()
 
     # 4d. Minor: _fast_cadamw_step returns closure loss even on fallback path!
@@ -920,4 +925,96 @@ def test_bug_hunter_64_regressions() -> None:
     ret_loss = opt_cl.step(closure=lambda: torch.tensor(1.234))
     assert ret_loss is not None and abs(float(ret_loss.item()) - 1.234) < 1e-6
 
+    clear_schur_workspace_cache()
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="Monolithic OKLS CG regression test requires CUDA")
+def test_p0_ed592bc_wave2_monolithic_cg_and_exact_cov_every_2() -> None:
+    """P0 regression (`ed592bc`): verify `enable_fast_okls_wave2` with `profile_timings=False`
+    (monolithic `steady_mono_graph` mode):
+      1. Patching AFTER `steady_mono_graph` capture cleanly invalidates & recaptures `steady_mono_graph`.
+      2. `exact_cov_every=2` in `profile_timings=False` CUDAGraph mode skips `S` update on odd steps
+         (via `_wave2_sketch_only_mono_graph`) and updates `S` cleanly on even steps!
+    """
+    clear_schur_workspace_cache()
+    torch.manual_seed(5922)
+
+    # 1. Post-capture invalidation of steady_mono_graph
+    ps1 = [nn.Parameter(torch.randn(512, 512, device=DEVICE) * 0.02) for _ in range(2)]
+    opt1 = OKLSOptimizer(
+        ps1,
+        lr=0.015,
+        weight_decay=0.02,
+        decomp_mode="it_cancels",
+        q_poles=4,
+        sketch_rank=8,
+        refresh_freq=10,
+        use_bf16_apply=True,
+        exact_cov_tracking=True,
+        sketch_seed=5922,
+        use_cudagraph=True,
+        profile_timings=False,
+    )
+    for _ in range(3):
+        for p in ps1:
+            p.grad = torch.randn_like(p) * 0.01
+        opt1.step()
+    torch.cuda.synchronize()
+    old_mono = opt1._group_plans[0].steady_mono_graph
+    assert old_mono is not None
+
+    enable_fast_okls_wave2(opt1, schur_min_block=256)
+    assert opt1._group_plans[0].steady_mono_graph is None
+    for _ in range(3):
+        for p in ps1:
+            p.grad = torch.randn_like(p) * 0.01
+        opt1.step()
+    torch.cuda.synchronize()
+    new_mono = opt1._group_plans[0].steady_mono_graph
+    assert new_mono is not None and new_mono is not old_mono
+
+    # 2. exact_cov_every=2 in profile_timings=False monolithic CUDAGraph mode
+    ps2 = [nn.Parameter(torch.randn(512, 512, device=DEVICE) * 0.02) for _ in range(2)]
+    opt2 = OKLSOptimizer(
+        ps2,
+        lr=0.015,
+        weight_decay=0.02,
+        decomp_mode="it_cancels",
+        q_poles=4,
+        sketch_rank=8,
+        refresh_freq=20,
+        use_bf16_apply=True,
+        exact_cov_tracking=True,
+        sketch_seed=5923,
+        use_cudagraph=True,
+        profile_timings=False,
+    )
+    enable_fast_okls_wave2(opt2, exact_cov_every=2, schur_min_block=256)
+    # Steps 1..3: warm-start (pl.step=0), warmup (pl.step=1), even capture (pl.step=2)
+    for _ in range(3):
+        for p in ps2:
+            p.grad = torch.randn_like(p) * 0.01
+        opt2.step()
+    torch.cuda.synchronize()
+    assert opt2._group_plans[0].steady_mono_graph is not None
+    S_after_even = opt2._group_plans[0].dim_buckets[0].S.clone()
+
+    # Step 4 (pl.step == 3 -> odd!): must swap _wave2_sketch_only_mono_graph -> S bit-exact unchanged!
+    for p in ps2:
+        p.grad = torch.randn_like(p) * 0.01
+    opt2.step()
+    torch.cuda.synchronize()
+    S_after_odd = opt2._group_plans[0].dim_buckets[0].S.clone()
+    assert getattr(opt2._group_plans[0], "_wave2_sketch_only_mono_graph", None) is not None
+    assert torch.equal(S_after_even, S_after_odd), "Monolithic CG exact_cov_every=2 failed to skip S on odd step!"
+
+    # Step 5 (pl.step == 4 -> even!): must restore & replay full steady_mono_graph -> S updates cleanly!
+    for p in ps2:
+        p.grad = torch.randn_like(p) * 0.01
+    opt2.step()
+    torch.cuda.synchronize()
+    S_after_even2 = opt2._group_plans[0].dim_buckets[0].S.clone()
+    assert not torch.equal(S_after_odd, S_after_even2), "Monolithic CG exact_cov_every=2 failed to update S on even step!"
+    for p in ps2:
+        assert torch.isfinite(p.data).all()
     clear_schur_workspace_cache()

@@ -1870,3 +1870,297 @@ def test_okls_fast_refresh_zero_persistent_vram_overhead() -> None:
     del params_ref, params_opt, opt_ref, opt_fast
     clear_schur_workspace_cache()
     torch.cuda.empty_cache()
+
+
+# =============================================================================
+# P0 Upstream-Drift (`ed592bc`) Regression Tests
+# =============================================================================
+
+
+@pytest.mark.skipif(not CUDA_AVAILABLE, reason="Full S7/S8 P0 regression test requires CUDA")
+def test_p0_ed592bc_unified_aux_conv_sync_and_cadamw_step_parity() -> None:
+    """P0 regression (`#203`/`#204`): verify full S7/S8 optimizer stack against `ed592bc`.
+
+    Explicitly guards:
+      1. `aux_opt.aux_conv_opt is aux_opt.sub_optimizers[1]` (no orphaned NorMuonOptimizer!),
+      2. Every `CautiousAdamW` parameter steps on EVERY iteration (`step == n_steps`, non-zero delta,
+         exact parity vs unpatched `second_opt` reference),
+      3. Zero dual-stream race on 4D `channels_last` `aux_conv` / `aux_corr` params across
+         `HybridOptimizer.step_async()` with `profile_timings=False` (`steady_mono_graph`),
+      4. Exact 1x `FusedGPUZClip` scaling on clipped spike steps AND zero NaN poison on NaN steps.
+    """
+    from second_opt.optimizers.common import CautiousAdamW
+
+    from gb300_speedup_lab.opt_ema.dual_stream_cg_opt import (
+        clear_schur_workspace_cache,
+        optimize_hybrid_optimizer_m3,
+    )
+    from gb300_speedup_lab.opt_ema.opt_wave2 import optimize_hybrid_optimizer_wave2
+    from gb300_speedup_lab.opt_ema.unified_aux_conv_normuon import (
+        UnifiedAuxConvNorMuonOptimizer,
+        patch_hybrid_optimizer_unified_aux_conv,
+    )
+
+    clear_schur_workspace_cache()
+    torch.manual_seed(203204)
+    m_ref = _MiniHybridVOSModel(n_layers=2, d_model=64, d_ff=128).to(DEVICE).to_channels_last_convs()
+    m_opt = _clone_model(m_ref)
+    m_init = _clone_model(m_ref)
+
+    opt_kw: dict[str, Any] = {
+        "sketch_seed": 2032,
+        "use_cudagraph": True,
+        "aux_conv_use_cudagraph": True,
+        "aux_corr_lr_scale": 1.5,
+        "aux_conv_ns_precond": "aol",
+        "mlp_ns_precond": "aol",
+        "nesterov_alpha": 0.5,
+        "profile_timings": False,  # Real production mode -> OKLS steady_mono_graph!
+    }
+    opt_ref = build_hyb_norokls_normuon_v3_optimizer(
+        _partition_mini_model(m_ref),
+        None,
+        lr=0.02,
+        aux_lr=1e-3,
+        weight_decay=0.02,
+        embed_weight_decay=0.01,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        shard_optimizer=False,
+        kwargs=dict(opt_kw),
+    )
+    opt_patched = build_hyb_norokls_normuon_v3_optimizer(
+        _partition_mini_model(m_opt),
+        None,
+        lr=0.02,
+        aux_lr=1e-3,
+        weight_decay=0.02,
+        embed_weight_decay=0.01,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        shard_optimizer=False,
+        kwargs=dict(opt_kw),
+    )
+
+    # Verify `_aux_conv_sharding` propagates cleanly onto unified aux_conv_opt (`#207` Bug #1)
+    sentinel_sharding = object()
+    opt_patched.aux_opt.sub_optimizers[1]._aux_conv_sharding = sentinel_sharding  # type: ignore[union-attr]
+
+    # Apply the exact production S7/S8 optimizer stack in order
+    uni = patch_hybrid_optimizer_unified_aux_conv(opt_patched, max_padded_buckets=4)
+    assert isinstance(uni, UnifiedAuxConvNorMuonOptimizer)
+    assert getattr(uni, "_aux_conv_sharding", None) is sentinel_sharding
+    # Critical P0 invariant: _CompositeAuxOptimizer.aux_conv_opt MUST alias sub_optimizers[1]!
+    assert opt_patched.aux_opt.aux_conv_opt is uni  # type: ignore[union-attr]
+    assert opt_patched.aux_opt.aux_conv_opt is opt_patched.aux_opt.sub_optimizers[1]  # type: ignore[union-attr]
+    # Idempotency check
+    patch_hybrid_optimizer_unified_aux_conv(opt_patched, max_padded_buckets=4)
+    assert opt_patched.aux_opt.aux_conv_opt is opt_patched.aux_opt.sub_optimizers[1]  # type: ignore[union-attr]
+
+    optimize_hybrid_optimizer_m3(
+        opt_patched,
+        enable_mlp_cudagraph=True,
+        enable_dual_stream=True,
+        schur_min_block=512,
+        staggered_refresh=False,
+    )
+    w2_info = optimize_hybrid_optimizer_wave2(opt_patched, schur_min_block=256)
+    assert all(w2_info.values()), f"Expected all Wave-2 patches active, got {w2_info}"
+
+    zc_ref = GPUZClip(DEVICE, warmup_steps=2, max_norm=1.0)
+    zc_opt = FusedGPUZClip(DEVICE, warmup_steps=2, max_norm=1.0, apply_scale=False, guard_nonfinite=True)
+    attach_clip_scale_to_optimizer(opt_patched, zc_opt)
+
+    ref_named = list(dict.fromkeys((n, p) for n, p in m_ref.named_parameters()))
+    opt_named = list(dict.fromkeys((n, p) for n, p in m_opt.named_parameters()))
+    init_by_name = {n: p.detach().clone() for n, p in m_init.named_parameters()}
+
+    cadamw_sub = next(s for s in opt_patched.aux_opt.sub_optimizers if isinstance(s, CautiousAdamW))  # type: ignore[union-attr]
+    cadamw_ids = {id(p) for g in cadamw_sub.param_groups for p in g["params"]}
+    assert len(cadamw_ids) > 0
+
+    n_parity_steps = 7
+    lr_sched = [0.25, 0.5, 0.75, 1.0, 1.0, 0.8, 0.6]
+    saw_clip = False
+    for step, lr_scale in enumerate(lr_sched, start=1):
+        for g in opt_ref.param_groups:
+            g["lr"] = float(g["base_lr"]) * lr_scale
+        for g in opt_patched.param_groups:
+            g["lr"] = float(g["base_lr"]) * lr_scale
+
+        opt_ref.zero_grad(set_to_none=True)
+        opt_patched.zero_grad(set_to_none=True)
+
+        # Step 5: strong spike (triggers clip_scale < 0.5, proving exact 1x scaling!)
+        g_scale = 0.5 if step == 5 else 0.004
+        gen = torch.Generator(device=DEVICE)
+        gen.manual_seed(9900 + step)
+        with torch.no_grad():
+            for (_, pr), (_, po) in zip(ref_named, opt_named):
+                g_val = torch.randn(pr.shape, generator=gen, device=DEVICE, dtype=pr.dtype) * g_scale
+                if pr.ndim == 4 and pr.is_contiguous(memory_format=torch.channels_last):
+                    g_val = g_val.to(memory_format=torch.channels_last)
+                pr.grad = g_val.clone()
+                po.grad = g_val.clone()
+
+        zc_ref.clip(p for _, p in ref_named)
+        zc_opt.clip(p for _, p in opt_named)
+        if step == 5:
+            cs_val = float(zc_opt.clip_scale.item())
+            assert 0.0 < cs_val < 0.5, f"Expected active spike clipping on step 5, got {cs_val}"
+            saw_clip = True
+
+        r_ref = opt_ref.step_async()
+        r_opt = opt_patched.step_async()
+        torch.cuda.synchronize()
+        _ = r_ref()
+        _ = r_opt()
+
+    assert saw_clip
+    # 1. Every CautiousAdamW parameter MUST have stepped all 7 times and actually moved!
+    for name, po in opt_named:
+        assert torch.isfinite(po.data).all(), f"Non-finite parameter {name}!"
+        if id(po) in cadamw_ids:
+            st = cadamw_sub.state[po]
+            assert int(st["step"]) == n_parity_steps, (
+                f"CautiousAdamW param {name} step={st.get('step')} != {n_parity_steps}"
+            )
+            moved = (po.data - init_by_name[name]).abs().max().item()
+            assert moved > 1e-6, f"CautiousAdamW param {name} appears frozen (delta={moved:.3e})!"
+
+    # 2. Tight numerical parity across EVERY parameter (OKLS, NorMuon MLP, 4D aux_conv, CautiousAdamW)!
+    for (name, pr), (_, po) in zip(ref_named, opt_named):
+        diff = (pr.data - po.data).abs().max().item()
+        tol = 1e-4 if id(po) in cadamw_ids else 1e-3
+        assert diff < tol, f"P0 S7/S8 parity mismatch on {name}: max_diff={diff:.3e} (tol={tol})"
+
+    # 3. Verify all 4 sub-optimizers captured CUDAGraphs in profile_timings=False production mode!
+    assert opt_patched.matrix_opt.attn_opt._group_plans[0].steady_mono_graph is not None  # type: ignore[union-attr]
+    assert opt_patched.matrix_opt.mlp_opt._group_plans[0].cg_graph is not None  # type: ignore[union-attr]
+    assert uni._group_plans[0].cg_graph is not None
+    assert cadamw_sub._wave2_cadamw_plan.cg_graph is not None
+
+    # 4. Step 8: inject NaN grad -> guard_nonfinite sets clip_scale == 0.0 -> ZERO NaN poisoning!
+    opt_patched.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        for _, po in opt_named:
+            g_val = torch.randn_like(po) * 0.004
+            if po.ndim == 4 and po.is_contiguous(memory_format=torch.channels_last):
+                g_val = g_val.to(memory_format=torch.channels_last)
+            po.grad = g_val
+        opt_named[0][1].grad.view(-1)[0] = float("nan")  # type: ignore[union-attr]
+    zc_opt.clip(p for _, p in opt_named)
+    assert float(zc_opt.clip_scale.item()) == 0.0
+    r_nan = opt_patched.step_async()
+    torch.cuda.synchronize()
+    _ = r_nan()
+    for name, po in opt_named:
+        assert torch.isfinite(po.data).all(), f"NaN poisoned parameter {name} on guard_nonfinite step!"
+
+    clear_schur_workspace_cache()
+
+
+def test_p0_ed592bc_no_double_clip_scale_fallback_and_cuda() -> None:
+    """P0 regression: `attach_clip_scale_to_optimizer` must apply 1x `clip_scale` (NEVER `clip_scale**2`)
+    across OKLS, NorMuon, UnifiedAuxConvNorMuon, and CautiousAdamW on CUDA, partial-grad fallback, and CPU!
+    Also guards `enable_canonical_cudagraph_muon` with `clip_scale=None` against `_muon_stats_pass1_kernel` drift.
+    """
+    from second_opt.optimizers.common import CautiousAdamW
+    from second_opt.optimizers.muon import NorMuonOptimizer
+    from second_opt.optimizers.okls import OKLSOptimizer
+
+    from gb300_speedup_lab.opt_ema.dual_stream_cg_opt import enable_canonical_cudagraph_muon
+    from gb300_speedup_lab.opt_ema.unified_aux_conv_normuon import UnifiedAuxConvNorMuonOptimizer
+
+    scale_val = 0.25
+
+    # 1. Partial-grad fallback & CPU fallback on OKLSOptimizer, NorMuonOptimizer, UnifiedAuxConv, CautiousAdamW
+    for dev in ([torch.device("cpu"), DEVICE] if CUDA_AVAILABLE else [torch.device("cpu")]):
+        torch.manual_seed(5920)
+        cs = torch.tensor(scale_val, device=dev, dtype=torch.float32)
+
+        # (a) OKLSOptimizer partial-grad fallback (p1.grad = None -> hits _stack_grads_fp32!)
+        p_ref = [nn.Parameter(torch.randn(32, 32, device=dev) * 0.05) for _ in range(2)]
+        p_opt = [nn.Parameter(p.detach().clone()) for p in p_ref]
+        p_sq = [nn.Parameter(p.detach().clone()) for p in p_ref]
+        okls_kw = dict(lr=0.05, weight_decay=0.0, decomp_mode="eigh", sketch_seed=77, use_cudagraph=False)
+        o_ref, o_opt, o_sq = OKLSOptimizer(p_ref, **okls_kw), OKLSOptimizer(p_opt, **okls_kw), OKLSOptimizer(p_sq, **okls_kw)
+        attach_clip_scale_to_optimizer(o_opt, cs)
+        g0 = torch.randn(32, 32, device=dev) * 0.1
+        p_ref[0].grad, p_ref[1].grad = g0 * scale_val, None
+        p_opt[0].grad, p_opt[1].grad = g0.clone(), None
+        p_sq[0].grad, p_sq[1].grad = g0 * (scale_val**2), None
+        o_ref.step()
+        o_opt.step()
+        o_sq.step()
+        diff_1x = (p_opt[0].data - p_ref[0].data).abs().max().item()
+        diff_2x = (p_opt[0].data - p_sq[0].data).abs().max().item()
+        assert diff_1x < 1e-4, f"OKLS ({dev}) partial-grad 1x scale mismatch: {diff_1x:.3e}"
+        assert diff_2x > 1e-3 or diff_1x < diff_2x * 0.1, (
+            f"OKLS ({dev}) looks double-scaled! diff_1x={diff_1x:.3e}, diff_2x={diff_2x:.3e}"
+        )
+
+        # (b) CautiousAdamW partial-grad & full-grad (check exact 1x exp_avg — step-1 param step is sign-invariant!)
+        a_ref = [nn.Parameter(torch.randn(32, device=dev) * 0.1) for _ in range(2)]
+        a_opt = [nn.Parameter(p.detach().clone()) for p in a_ref]
+        a_sq = [nn.Parameter(p.detach().clone()) for p in a_ref]
+        ca_ref = CautiousAdamW(a_ref, lr=0.05, weight_decay=0.0)
+        ca_opt = CautiousAdamW(a_opt, lr=0.05, weight_decay=0.0)
+        ca_sq = CautiousAdamW(a_sq, lr=0.05, weight_decay=0.0)
+        attach_clip_scale_to_optimizer(ca_opt, cs)
+        ga = torch.randn(32, device=dev) * 0.2
+        a_ref[0].grad, a_ref[1].grad = ga * scale_val, None
+        a_opt[0].grad, a_opt[1].grad = ga.clone(), None
+        a_sq[0].grad, a_sq[1].grad = ga * (scale_val**2), None
+        ca_ref.step()
+        ca_opt.step()
+        ca_sq.step()
+        assert (a_opt[0].data - a_ref[0].data).abs().max().item() < 1e-5, f"CautiousAdamW ({dev}) 1x param mismatch"
+        m_ref = ca_ref.state[a_ref[0]]["exp_avg"]
+        m_opt = ca_opt.state[a_opt[0]]["exp_avg"]
+        m_sq = ca_sq.state[a_sq[0]]["exp_avg"]
+        assert (m_opt - m_ref).abs().max().item() < 1e-6, f"CautiousAdamW ({dev}) 1x exp_avg mismatch"
+        assert (m_opt - m_sq).abs().max().item() > 1e-3, f"CautiousAdamW ({dev}) double-scaled!"
+
+        # (c) UnifiedAuxConvNorMuonOptimizer partial-grad fallback (verify both param & momentum 1x scale!)
+        u_ref = [nn.Parameter(torch.randn(16, 16, 3, 3, device=dev) * 0.05) for _ in range(2)]
+        u_opt = [nn.Parameter(p.detach().clone()) for p in u_ref]
+        u_sq = [nn.Parameter(p.detach().clone()) for p in u_ref]
+        ukw = dict(lr=0.05, weight_decay=0.0, use_bf16_ns=False, use_cudagraph=False)
+        uo_ref = UnifiedAuxConvNorMuonOptimizer(u_ref, **ukw)
+        uo_opt = UnifiedAuxConvNorMuonOptimizer(u_opt, **ukw)
+        uo_sq = UnifiedAuxConvNorMuonOptimizer(u_sq, **ukw)
+        attach_clip_scale_to_optimizer(uo_opt, cs)
+        gu = torch.randn(16, 16, 3, 3, device=dev) * 0.1
+        u_ref[0].grad, u_ref[1].grad = gu * scale_val, None
+        u_opt[0].grad, u_opt[1].grad = gu.clone(), None
+        u_sq[0].grad, u_sq[1].grad = gu * (scale_val**2), None
+        uo_ref.step()
+        uo_opt.step()
+        uo_sq.step()
+        assert (u_opt[0].data - u_ref[0].data).abs().max().item() < 1e-4, f"UnifiedAuxConv ({dev}) 1x scale mismatch"
+        um_ref = uo_ref.state[u_ref[0]]["momentum_buffer"]
+        um_opt = uo_opt.state[u_opt[0]]["momentum_buffer"]
+        um_sq = uo_sq.state[u_sq[0]]["momentum_buffer"]
+        assert (um_opt - um_ref).abs().max().item() < 1e-5, f"UnifiedAuxConv ({dev}) 1x momentum mismatch"
+        assert (um_opt - um_sq).abs().max().item() > 1e-2, f"UnifiedAuxConv ({dev}) double-scaled!"
+
+    # 2. Canonical CUDAGraph NorMuon WITHOUT FusedGPUZClip (guards `_muon_stats_pass1_kernel` HAS_CLIP_SCALE!)
+    if CUDA_AVAILABLE:
+        torch.manual_seed(5921)
+        m_ref = [nn.Parameter(torch.randn(128, 64, device=DEVICE) * 0.05)]
+        m_cg = [nn.Parameter(m_ref[0].detach().clone())]
+        mkw = dict(lr=0.02, weight_decay=0.01, use_bf16_ns=False, profile_timings=False)
+        mo_ref = NorMuonOptimizer(m_ref, **mkw)
+        mo_cg = NorMuonOptimizer(m_cg, **mkw)
+        enable_canonical_cudagraph_muon(mo_cg, use_cudagraph=True)
+        for step in range(4):
+            g = torch.randn(128, 64, device=DEVICE) * 0.05
+            m_ref[0].grad = g.clone()
+            m_cg[0].grad = g.clone()
+            mo_ref.step()
+            mo_cg.step()
+        torch.cuda.synchronize()
+        assert mo_cg._group_plans[0].cg_graph is not None
+        assert (m_ref[0].data - m_cg[0].data).abs().max().item() < 1e-4
+

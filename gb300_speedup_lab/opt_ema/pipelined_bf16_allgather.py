@@ -896,6 +896,27 @@ def attach_fused_sendbuf_to_muon(
     if split_sharding.default_comm_dtype != torch.bfloat16 or not _HAS_TRITON:
         return False
 
+    # Prefer upstream native `set_fused_sendbuf` (present on `ed592bc+` MuonOptimizer) unless
+    # M3 canonical CG (`_canonical_cg_enabled`) already replaced `mlp_opt.step`!
+    set_native = getattr(mlp_opt, "set_fused_sendbuf", None)
+    if callable(set_native) and not getattr(mlp_opt, "_canonical_cg_enabled", False):
+        set_native(split_sharding, phase=phase)
+        mlp_opt._last_step_packed_sendbuf = False
+        if not getattr(mlp_opt, "_native_sendbuf_flag_shimmed", False):
+            orig_native_step = mlp_opt.step
+
+            @torch.no_grad()
+            def _muon_step_sync_packed_flag(self: Any, closure: Any = None) -> dict[str, float]:
+                ret = orig_native_step(closure=closure)
+                self._last_step_packed_sendbuf = bool(
+                    getattr(self, "_sendbuf_packed_this_step", False)
+                )
+                return ret
+
+            mlp_opt.step = types.MethodType(_muon_step_sync_packed_flag, mlp_opt)
+            mlp_opt._native_sendbuf_flag_shimmed = True
+        return True
+
     mlp_opt._sendbuf_sharding = split_sharding
     mlp_opt._sendbuf_phase = phase
     mlp_opt._sendbuf_cache = {}
@@ -1134,11 +1155,13 @@ def attach_fused_sendbuf_to_muon(
 
         if self._sendbuf_used_fallback or expected_total == 0:
             self._last_step_packed_sendbuf = False
+            self._sendbuf_packed_this_step = False
             return ret
 
         # Record any CUDAGraph captured during this step when sendbuf kernels packed all params
         if self._sendbuf_packed_params_this_step == expected_total:
             self._last_step_packed_sendbuf = True
+            self._sendbuf_packed_this_step = True
             for pl in getattr(self, "_group_plans", {}).values():
                 if pl.cg_graph is not None:
                     self._sendbuf_captured_graph_ids.add(id(pl.cg_graph))
@@ -1157,6 +1180,7 @@ def attach_fused_sendbuf_to_muon(
                 for pl in self._group_plans.values()
             )
             self._last_step_packed_sendbuf = all_replayed_sendbuf_cg
+            self._sendbuf_packed_this_step = all_replayed_sendbuf_cg
         return ret
 
     mlp_opt._run_apply_slice = types.MethodType(_run_apply_slice_sendbuf, mlp_opt)
@@ -1180,6 +1204,27 @@ def attach_fused_sendbuf_to_okls(
 
     if split_sharding.default_comm_dtype != torch.bfloat16 or not _HAS_TRITON:
         return False
+
+    # Prefer upstream native `set_fused_sendbuf` (present on `ed592bc+` OKLSOptimizer)
+    # to avoid global module monkeypatching and support steady_mono_graph natively.
+    set_native = getattr(attn_opt, "set_fused_sendbuf", None)
+    if callable(set_native):
+        set_native(split_sharding, phase=phase)
+        attn_opt._last_step_packed_sendbuf = False
+        if not getattr(attn_opt, "_native_sendbuf_flag_shimmed", False):
+            orig_native_step = attn_opt.step
+
+            @torch.no_grad()
+            def _step_sync_packed_flag(self: Any, closure: Any = None) -> dict[str, float]:
+                ret = orig_native_step(closure=closure)
+                self._last_step_packed_sendbuf = bool(
+                    getattr(self, "_sendbuf_packed_this_step", False)
+                )
+                return ret
+
+            attn_opt.step = types.MethodType(_step_sync_packed_flag, attn_opt)
+            attn_opt._native_sendbuf_flag_shimmed = True
+        return True
 
     attn_opt._sendbuf_sharding = split_sharding
     attn_opt._sendbuf_phase = phase

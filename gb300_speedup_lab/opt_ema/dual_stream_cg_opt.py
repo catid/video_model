@@ -368,17 +368,32 @@ def enable_canonical_cudagraph_muon(
                         num_warps=8,
                     )
                 else:
-                    _muon_stats_pass1_kernel[(triton.cdiv(mn, block), k_sub)](
-                        sub.M_buf,
-                        sub.g_ptrs_dev,
-                        sub.U_buf,
-                        mn,
-                        momentum,
-                        nesterov_alpha,
-                        NESTEROV=nesterov,
-                        BLOCK=block,
-                        num_warps=8,
-                    )
+                    if "HAS_CLIP_SCALE" in getattr(_muon_stats_pass1_kernel, "arg_names", ()):
+                        _muon_stats_pass1_kernel[(triton.cdiv(mn, block), k_sub)](
+                            sub.M_buf,
+                            sub.g_ptrs_dev,
+                            sub.U_buf,
+                            sub.M_buf,
+                            mn,
+                            momentum,
+                            nesterov_alpha,
+                            NESTEROV=nesterov,
+                            HAS_CLIP_SCALE=False,
+                            BLOCK=block,
+                            num_warps=8,
+                        )
+                    else:
+                        _muon_stats_pass1_kernel[(triton.cdiv(mn, block), k_sub)](
+                            sub.M_buf,
+                            sub.g_ptrs_dev,
+                            sub.U_buf,
+                            mn,
+                            momentum,
+                            nesterov_alpha,
+                            NESTEROV=nesterov,
+                            BLOCK=block,
+                            num_warps=8,
+                        )
                 u_src = sub.U_buf if nesterov else sub.M_buf
                 torch.linalg.vector_norm(u_src, dim=(1, 2), out=sub._norms_buf)
                 dst = bucket.X0_buf[sub.bucket_slice]
@@ -540,6 +555,9 @@ def enable_canonical_cudagraph_muon(
             return False, False
         if not _ensure_canonical_cg_state(self, plan):
             return False, False
+        cs_chk = getattr(self, "_fused_clip_scale", None)
+        if cs_chk is not None and plan.cg_scalars_dev is not None and cs_chk.device != plan.cg_scalars_dev.device:
+            return False, False
 
         all_grads = [p.grad for p in plan.all_params]
         if all(g is None for g in all_grads):
@@ -691,6 +709,7 @@ def enable_canonical_cudagraph_muon(
 
         sb_active = getattr(self, "_sendbuf_sharding", None) is not None
         self._last_step_packed_sendbuf = False
+        self._sendbuf_packed_this_step = False
         self._sendbuf_used_fallback = False
         self._sendbuf_packed_params_this_step = 0
 
@@ -815,7 +834,9 @@ def enable_canonical_cudagraph_muon(
                 (after_cnt - before_cnt) == len(group["params"])
             )
 
-        self._last_step_packed_sendbuf = bool(sb_active and any_non_empty_group and all_groups_packed_sendbuf)
+        packed_all = bool(sb_active and any_non_empty_group and all_groups_packed_sendbuf)
+        self._last_step_packed_sendbuf = packed_all
+        self._sendbuf_packed_this_step = packed_all
         timings = recorder.collect(keys=_MATRIX_TIMING_KEYS, lazy=True)
         self.last_step_timings = timings
         return timings
@@ -874,9 +895,17 @@ def enable_dual_stream_composite(
         plans = getattr(attn_opt, "_group_plans", {})
         if not plans:
             return True
+        prof = bool(getattr(attn_opt, "profile_timings", False))
         for pl in plans.values():
-            if getattr(pl, "steady_graphs", None) is None:
-                return True
+            if prof:
+                if getattr(pl, "steady_graphs", None) is None:
+                    return True
+            else:
+                if (
+                    getattr(pl, "steady_mono_graph", None) is None
+                    and getattr(pl, "steady_graphs", None) is None
+                ):
+                    return True
         return False
 
     def _mlp_will_capture(mlp_opt: Any) -> bool:
@@ -1496,10 +1525,16 @@ def patch_okls_fast_refresh(
                 db._s0_raw.copy_(db.s0)
                 db._s0_rsqrt_raw.copy_(db.s0_rsqrt)
 
-    # Clear any previously captured graphs so they capture the per-slice wrappers cleanly
+    # Clear any previously captured graphs (both monolithic & phased) so per-slice wrappers capture cleanly
+    inv_fn = getattr(okls_opt, "_invalidate_steady_graphs", None)
+    if callable(inv_fn):
+        inv_fn()
     for pl in getattr(okls_opt, "_group_plans", {}).values():
         pl.steady_graphs = None
         pl.steady_graph_meta = None
+        if hasattr(pl, "steady_mono_graph"):
+            pl.steady_mono_graph = None
+            pl.steady_mono_meta = None
 
     okls_opt._refresh_it_cancels_buckets_ = types.MethodType(
         _refresh_it_cancels_buckets_stagger_, okls_opt
