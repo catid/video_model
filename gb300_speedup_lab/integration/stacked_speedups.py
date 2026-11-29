@@ -33,10 +33,13 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "cudnn_fp8_sdpa",
     "triton_fp8_fa",
     "nvfp4_mlp",
+    "nvfp4_mlp_m10k",
     "nvfp4_fused_rmsnorm",
+    "nvfp4_fused_relu2_wave6",
     # W2 + P0-3 (loss-corr-kernels)
     "fused_vos_loss_v2",
     "gdn2_fast",
+    "gdn2_core_wave6",
     "corr_hyena_fast",
     "hyena_wave3",
     "vos_loss_wave3",
@@ -223,6 +226,20 @@ def _apply_nvfp4_mlp(ctx: SpeedupContext) -> None:
     ctx.meta["nvfp4_mlp"] = info
 
 
+def _apply_nvfp4_mlp_m10k(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import patch_vos_mlp_nvfp4
+
+    # ult3/ult5 Blackwell Precision Law threshold: enables NVFP4 at BOTH 384^2 (M=18464) & 512^2 (M=32800).
+    info = patch_vos_mlp_nvfp4(
+        ctx.model,
+        skip_last_n_blocks=1,
+        use_rht=True,
+        use_bwd_sr=True,
+        min_m=10000,
+    )
+    ctx.meta["nvfp4_mlp_m10k"] = info
+
+
 def _apply_fused_rmsnorm_qkv_mxfp8(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.fp8_trunk.fused_rmsnorm_qkv_mxfp8 import (
         patch_trunk_fused_rmsnorm_mxfp8,
@@ -262,6 +279,19 @@ def _apply_asymkv_fused_mxfp8(ctx: SpeedupContext) -> None:
     ctx.meta["asymkv_fused_mxfp8"] = info
 
 
+def _apply_nvfp4_fused_relu2_wave6(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2 import (
+        patch_nvfp4_fused_relu2_wave6,
+    )
+
+    info = patch_nvfp4_fused_relu2_wave6(
+        ctx.model,
+        use_delayed_amax=True,
+        fuse_norm2=True,
+    )
+    ctx.meta["nvfp4_fused_relu2_wave6"] = info
+
+
 def _apply_cudnn_fp8_sdpa(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe import patch_fa3d_cudnn_fp8
 
@@ -281,6 +311,17 @@ def _apply_gdn2_fast(ctx: SpeedupContext) -> None:
 
     n_patched = patch_gdn2_fast(ctx.model)
     ctx.meta["gdn2_fast"] = {"patched": n_patched}
+
+
+def _apply_gdn2_core_wave6(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.loss_corr.gdn2_core_wave6 import patch_gdn2_core_wave6
+
+    rep = patch_gdn2_core_wave6(ctx.model)
+    ctx.meta["gdn2_core_wave6"] = {
+        "patched": rep.patched_gdn2_modules,
+        "skipped_m3": rep.skipped_m3_modules,
+        "skipped_head_dim": rep.skipped_non_d128_modules,
+    }
 
 
 def _apply_corr_hyena_fast(ctx: SpeedupContext) -> None:
@@ -513,18 +554,21 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "stem_decoder_wave5": _apply_stem_decoder_wave5,
     },
     "fp8": {
-        # Canonical order: fused_relu2 -> nvfp4_mlp (sets _skip_fused_norm2_mxfp8) -> fused_rmsnorm_qkv -> nvfp4_fused_rmsnorm -> fa3d_fused_prep -> cudnn_fp8_sdpa -> triton_fp8_fa
+        # Canonical order: fused_relu2 -> nvfp4_mlp (sets _skip_fused_norm2_mxfp8) -> fused_rmsnorm_qkv -> nvfp4_fused_rmsnorm -> fa3d_fused_prep -> asymkv_fused_mxfp8 -> nvfp4_fused_relu2_wave6 -> cudnn_fp8_sdpa -> triton_fp8_fa
         "fused_relu2_mxfp8": _apply_fused_relu2_mxfp8,
         "nvfp4_mlp": _apply_nvfp4_mlp,
+        "nvfp4_mlp_m10k": _apply_nvfp4_mlp_m10k,
         "fused_rmsnorm_qkv_mxfp8": _apply_fused_rmsnorm_qkv_mxfp8,
         "nvfp4_fused_rmsnorm": _apply_nvfp4_fused_rmsnorm,
         "fa3d_fused_prep": _apply_fa3d_fused_prep,
         "asymkv_fused_mxfp8": _apply_asymkv_fused_mxfp8,
+        "nvfp4_fused_relu2_wave6": _apply_nvfp4_fused_relu2_wave6,
         "cudnn_fp8_sdpa": _apply_cudnn_fp8_sdpa,
         "triton_fp8_fa": _apply_triton_fp8_fa,
     },
     "post_fp8_pre_partition": {
         "gdn2_fast": _apply_gdn2_fast,
+        "gdn2_core_wave6": _apply_gdn2_core_wave6,
         "corr_hyena_fast": _apply_corr_hyena_fast,
         "hyena_wave3": _apply_hyena_wave3,
     },

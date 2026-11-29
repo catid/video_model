@@ -861,8 +861,9 @@ class _NVFP4ReLU2MLPFn(torch.autograd.Function):
                 dy, empty, 0, use_rht, use_bwd_sr, _next_sr_seed(), need_dh, need_dw2
             )
             if need_dw2:
-                dw2_bf16 = _nvfp4_scaled_mm(dy_col_t, sdy_col, sdy_g, a_col_t.t(), sa_col, sa_g)
-                dw2 = dw2_bf16.to(dtype=w2_dtype) if dw2_bf16.dtype != w2_dtype else dw2_bf16
+                dw2_mm_dt = w2_dtype if w2_dtype in (torch.float32, torch.bfloat16) else torch.bfloat16
+                dw2_raw = _nvfp4_scaled_mm(dy_col_t, sdy_col, sdy_g, a_col_t.t(), sa_col, sa_g, output_dtype=dw2_mm_dt)
+                dw2 = dw2_raw.to(dtype=w2_dtype) if dw2_raw.dtype != w2_dtype else dw2_raw
 
             if need_dh:
                 da_pad = _nvfp4_scaled_mm(dy_row, sdy_row, sdy_g, w2_col_t.t(), sw2_col, sw2_g)
@@ -879,8 +880,9 @@ class _NVFP4ReLU2MLPFn(torch.autograd.Function):
                         dx = dx.to(dtype=x_dtype)
 
                 if need_dw1:
-                    dw1_bf16 = _nvfp4_scaled_mm(dh_col_t, sdh_col, sdh_g, x_col_t.t(), sx_col, sx_g)
-                    dw1 = dw1_bf16.to(dtype=w1_dtype) if dw1_bf16.dtype != w1_dtype else dw1_bf16
+                    dw1_mm_dt = w1_dtype if w1_dtype in (torch.float32, torch.bfloat16) else torch.bfloat16
+                    dw1_raw = _nvfp4_scaled_mm(dh_col_t, sdh_col, sdh_g, x_col_t.t(), sx_col, sx_g, output_dtype=dw1_mm_dt)
+                    dw1 = dw1_raw.to(dtype=w1_dtype) if dw1_raw.dtype != w1_dtype else dw1_raw
 
         return dx, dw1, dw2, None, None, None, None, None
 
