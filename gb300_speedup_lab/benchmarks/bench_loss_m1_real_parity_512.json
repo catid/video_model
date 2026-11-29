@@ -1,0 +1,100 @@
+{
+  "gpu": "NVIDIA GB300",
+  "torch": "2.15.0+cu132",
+  "cuda": "13.2",
+  "cudnn": 92600,
+  "features": [
+    "fused_vos_loss_v2"
+  ],
+  "runs": {
+    "512": {
+      "img_size": 512,
+      "batch_size": 4,
+      "t_len": 8,
+      "warmup_steps": 2,
+      "timed_steps": 10,
+      "warmup_wall_s": 4.406,
+      "timed_wall_s": 2.384,
+      "features": [
+        "fused_vos_loss_v2"
+      ],
+      "model_info": {
+        "preset": "corrgdn2_v2_2048_l8",
+        "params_total": 396592839,
+        "params_m": 396.59,
+        "fp8_converted_layers": 48,
+        "ema_update_every": 1,
+        "compile_setup_s": 0.0
+      },
+      "data_source": "/dev/shm/gb300_vos/manifests/train_manifest_v4_local_subset.json",
+      "peak_vram_gib": 61.76,
+      "peak_reserved_gib": 68.404,
+      "clips_per_sec": 17.37,
+      "loss_first": 2.44026,
+      "loss_last": 2.53732,
+      "loss_all_finite": true,
+      "phases": {
+        "total_ms": {
+          "med": 230.248,
+          "p90": 280.27,
+          "p10": 212.401,
+          "mean": 237.802
+        },
+        "model_fwd_ms": {
+          "med": 68.937,
+          "p90": 127.778,
+          "p10": 68.564,
+          "mean": 80.953
+        },
+        "stem_ms": {
+          "med": 14.745,
+          "p90": 17.637,
+          "p10": 14.639,
+          "mean": 15.37
+        },
+        "trunk_fwd_ms": {
+          "med": 36.966,
+          "p90": 78.071,
+          "p10": 36.716,
+          "mean": 45.494
+        },
+        "decoder_ms": {
+          "med": 17.22,
+          "p90": 31.369,
+          "p10": 17.172,
+          "mean": 20.089
+        },
+        "loss_fwd_ms": {
+          "med": 2.604,
+          "p90": 6.734,
+          "p10": 2.432,
+          "mean": 3.434
+        },
+        "bwd_ms": {
+          "med": 107.905,
+          "p90": 112.072,
+          "p10": 107.825,
+          "mean": 108.764
+        },
+        "zclip_ms": {
+          "med": 0.844,
+          "p90": 0.85,
+          "p10": 0.84,
+          "mean": 0.844
+        },
+        "opt_ms": {
+          "med": 26.25,
+          "p90": 63.129,
+          "p10": 26.177,
+          "mean": 37.565
+        },
+        "ema_ms": {
+          "med": 5.772,
+          "p90": 6.014,
+          "p10": 5.253,
+          "mean": 5.705
+        }
+      }
+    }
+  }
+}

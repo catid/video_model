@@ -109,6 +109,96 @@ def _apply_channels_last_1x1(ctx: SpeedupContext) -> None:
     ctx.meta["channels_last_1x1"] = {"converted": n_conv}
 
 
+def _apply_unified_aux_conv_normuon(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.opt_ema.unified_aux_conv_normuon import (
+        patch_hybrid_optimizer_unified_aux_conv,
+    )
+
+    unified = patch_hybrid_optimizer_unified_aux_conv(ctx.optimizer, max_padded_buckets=4)
+    ctx.meta["unified_aux_conv_normuon"] = {"patched": unified is not None}
+
+
+def _apply_dual_stream_cg_opt(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.opt_ema.dual_stream_cg_opt import optimize_hybrid_optimizer_m3
+
+    optimize_hybrid_optimizer_m3(
+        ctx.optimizer,
+        enable_mlp_cudagraph=True,
+        enable_dual_stream=True,
+        schur_min_block=512,
+        staggered_refresh=False,
+    )
+    ctx.meta["dual_stream_cg_opt"] = {
+        "mlp_cudagraph": True,
+        "dual_stream": True,
+        "schur_min_block": 512,
+        "staggered_refresh": False,
+    }
+
+
+def _apply_fused_zclip(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.opt_ema.fused_zclip import (
+        FusedGPUZClip,
+        attach_clip_scale_to_optimizer,
+    )
+
+    old = ctx.zclip
+    dev = getattr(old, "device", None) or next(ctx.model.parameters()).device
+    zclip = FusedGPUZClip(
+        dev,
+        zmax=float(getattr(old, "zmax", 2.5)),
+        alpha=float(getattr(old, "alpha", 0.97)),
+        max_norm=float(getattr(old, "max_norm", 5.0)),
+        apply_scale=False,
+    )
+    attach_clip_scale_to_optimizer(ctx.optimizer, zclip)
+    ctx.zclip = zclip
+    ctx.meta["fused_zclip"] = {"apply_scale": False, "pass1_fused": True}
+
+
+def _apply_ema_k4(ctx: SpeedupContext) -> None:
+    # Handled via `eff_ema_k = 4` in bench_corrgdn2.py and propagated to ShardedPowerModelEMA.
+    if ctx.ema is not None and hasattr(ctx.ema, "update_every"):
+        ctx.ema.update_every = 4
+    ctx.meta["ema_k4"] = {"update_every": 4}
+
+
+def _apply_batched_sharded_ema(ctx: SpeedupContext) -> None:
+    import torch
+
+    from gb300_speedup_lab.opt_ema.batched_sharded_ema import ShardedPowerModelEMA
+
+    old = ctx.ema
+    sigmas = list(getattr(old, "sigmas", [0.025, 0.060, 0.105]))
+    update_every = int(getattr(old, "update_every", 1))
+    # Release baseline EMA shadow tensors before allocating batched shadows
+    ctx.ema = None
+    del old
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    ctx.ema = ShardedPowerModelEMA(
+        ctx.model,
+        sigmas,
+        update_every=update_every,
+        sharding=ctx.sharding,
+        shard_ema=True,
+    )
+    ctx.meta["batched_sharded_ema"] = {
+        "sigmas": sigmas,
+        "update_every": update_every,
+        "sharded": bool(ctx.ema.shard_ema),
+    }
+
+
+def _apply_fused_vos_loss_v2(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.loss_corr.fused_vos_loss_v2 import patch_vos_loss_v2
+
+    dev = next(ctx.model.parameters()).device
+    ctx.criterion = patch_vos_loss_v2(ctx.criterion, lovasz_mode="hist_exact", device=dev)
+    ctx.meta["fused_vos_loss_v2"] = {"lovasz_mode": "hist_exact"}
+
+
 def _apply_regional_compile(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.compile_stem.regional_compile import apply_regional_compile
 
@@ -141,7 +231,15 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
     "post_partition_pre_opt": {
         "channels_last_1x1": _apply_channels_last_1x1,
     },
-    "post_opt_pre_compile": {},
+    "post_opt_pre_compile": {
+        # Canonical ordering: replace aux_opt -> enable dual-stream CG -> attach fused clip_scale -> EMA -> loss
+        "unified_aux_conv_normuon": _apply_unified_aux_conv_normuon,
+        "dual_stream_cg_opt": _apply_dual_stream_cg_opt,
+        "fused_zclip": _apply_fused_zclip,
+        "ema_k4": _apply_ema_k4,
+        "batched_sharded_ema": _apply_batched_sharded_ema,
+        "fused_vos_loss_v2": _apply_fused_vos_loss_v2,
+    },
     "compile": {
         "regional_compile": _apply_regional_compile,
     },
@@ -149,16 +247,16 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
 
 
 def apply_stage(stage: str, ctx: SpeedupContext) -> list[str]:
-    """Apply all registered hooks for `stage` matching `ctx.enabled`.
+    """Apply all registered hooks for `stage` matching `ctx.enabled` in canonical stage order.
 
     Raises NotImplementedError if an enabled feature has not yet been verified/wired
-    into ANY stage (checked on `compile` or via `validate_wired_features`).
+    into ANY stage (checked via `validate_wired_features`).
     """
     hooks = _STAGE_HOOKS[stage]
+    enabled_set = set(ctx.enabled)
     applied: list[str] = []
-    for feat in ctx.enabled:
-        fn = hooks.get(feat)
-        if fn is not None:
+    for feat, fn in hooks.items():
+        if feat in enabled_set:
             fn(ctx)
             applied.append(feat)
     return applied

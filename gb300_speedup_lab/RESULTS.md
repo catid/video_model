@@ -45,7 +45,10 @@
 | `baseline` | `bench-verifier` | Anchor | `174.46 ms` (`—`) | `224.53 ms` (`—`) | `204.50 ms` (`—`) | `61.74 GiB` (`—`) | Golden reference | `0e15fad` |
 | `fused_relu2_mxfp8` | `fp8-kernels` | Lossless (P0-K2) | `167.02 ms` (`-7.44`) | `216.41 ms` (`-8.12`) | `-7.84 ms` | `61.75 GiB` (`+0.01`) | `87/87` pytest + `[audit-pass]` | `f8200af` |
 | `fused_rmsnorm_qkv_mxfp8` | `fp8-kernels` | Lossless (P0-K3) | `166.17 ms` (`-8.29`) | `212.59 ms` (`-11.94`) | `-10.48 ms` | `60.72 GiB` (`-1.02`) | `87/87` pytest + `[audit-pass]` | `f8200af` |
-| `channels_last_1x1,regional_compile` | `compile-stem-worker` | Lossless (P0-1) | `155.35 ms` (`-19.11`) | `212.29 ms` (`-12.24`) | `-14.99 ms` | `53.68 GiB` (`-8.06`) | `10/10` pytest + `[audit-pass]` | pending |
+| `channels_last_1x1,regional_compile` | `compile-stem-worker` | Lossless (P0-1) | `155.35 ms` (`-19.11`) | `212.29 ms` (`-12.24`) | `-14.99 ms` | `53.68 GiB` (`-8.06`) | `10/10` pytest + `[audit-pass]` | `8369686` |
+| `opt_ema W6 (k=1)` (`batched_sharded_ema,fused_zclip,unified_aux_conv_normuon,dual_stream_cg_opt`) | `opt-ema-worker` | Lossless (W6) | `161.50 ms` (`-12.96`) | `212.35 ms` (`-12.18`) | `-12.49 ms` | `61.70 GiB` (`-0.04`) | `26/26` pytest + `[audit-pass]` | pending |
+| `opt_ema W6 (ema_k4)` | `opt-ema-worker` | Lossless* (W6, `<0.03%` EMA drift) | `163.38 ms` (`-11.08`) | `212.17 ms` (`-12.36`) | `-11.85 ms` | `61.70 GiB` (`-0.04`) | `26/26` pytest + `[audit-pass]` | pending |
+| `fused_vos_loss_v2` | `loss-corr-kernels` | Lossless (P0-K1) | `167.43 ms` (`-7.03`) | `217.74 ms` (`-6.79`) | `-6.89 ms` | `61.75 GiB` (`+0.01`) | `56/56` pytest + `[audit-pass]` | pending |
 
 ---
 
@@ -57,7 +60,10 @@
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | S0 | `baseline` | `174.46 ms` | `224.53 ms` | `204.50 ms` (`1.00×`) | `61.74 GiB` | Reference (`2.44473`) | `0e15fad` |
 | S1 | `fused_relu2_mxfp8,fused_rmsnorm_qkv_mxfp8` | `162.24 ms` (`-12.22`) | `207.97 ms` (`-16.56`) | `189.67 ms` (`-14.83`, `1.078×`) | `60.72 GiB` (`-1.02`) | `2.44458` (`Δ=0.00015`) | `f8200af` |
-| S2 | `S1 + channels_last_1x1,regional_compile` | `144.56 ms` (`-29.90`) | `200.37 ms` (`-24.16`) | `178.05 ms` (`-26.45`, `1.149×`) | `52.65 GiB` (`-9.09`) | `2.44076` (`Δ=0.00397`) | pending |
+| S2 | `S1 + channels_last_1x1,regional_compile` | `144.56 ms` (`-29.90`) | `200.37 ms` (`-24.16`) | `178.05 ms` (`-26.45`, `1.149×`) | `52.65 GiB` (`-9.09`) | `2.44076` (`Δ=0.00397`) | `8369686` |
+| S3 | `S2 + opt_ema W6 (ema_k4, fused_zclip, unified_aux_conv_normuon, dual_stream_cg_opt)` | `138.98 ms` (`-35.48`) | `194.01 ms` (`-30.52`, p90 `-38.69`) | `172.00 ms` (`-32.50`, `1.189×`) | `52.60 GiB` (`-9.14`) | `2.44063` (`Δ=0.00410`) | pending |
+
+> **Stacking Note (`fused_vos_loss_v2` vs `regional_compile`):** Standalone against eager `VOSLoss`, `fused_vos_loss_v2` wins **`-6.89 ms` blended** (`-7.03 ms @ 384²`, `-6.79 ms @ 512²`, `bwd -5.08 ms @ 512²`). When stacked with `regional_compile` (`CompilableVOSLoss` compiled by Inductor), eager `FusedVOSLossV2` (`S2 + fused_vos_loss_v2`: `148.52 / 201.10 / 180.07 ms`) is `+2.02 ms` slower in median than Inductor-compiled `CompilableVOSLoss` (`178.05 ms`) while tightening `512²` p90 by `-19.5 ms` (`251.87 -> 232.38 ms`). Therefore `fused_vos_loss_v2` is best used when `regional_compile` is disabled (eager mode / dynamic shapes) or compiled end-to-end; S3 keeps Inductor-compiled `CompilableVOSLoss` for fastest steady-state median.
 
 ### 4B. Architecture-Accelerated Stack (`RMSNorm2D`, `AsymKV-FA3D`, `PixelShuffle4x`, `2H:4G:2A`, `NVFP4`)
 
