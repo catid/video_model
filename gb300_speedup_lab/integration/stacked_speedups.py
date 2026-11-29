@@ -86,9 +86,28 @@ def parse_enable_features(enable_str: str | None) -> list[str]:
 
 
 # Stage registries populated once each milestone passes independent verification.
+def _apply_fused_relu2_mxfp8(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.fused_relu2_mxfp8 import patch_vos_mlp_fused_relu2
+
+    info = patch_vos_mlp_fused_relu2(ctx.model)
+    ctx.meta["fused_relu2_mxfp8"] = info
+
+
+def _apply_fused_rmsnorm_qkv_mxfp8(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.fused_rmsnorm_qkv_mxfp8 import (
+        patch_trunk_fused_rmsnorm_mxfp8,
+    )
+
+    info = patch_trunk_fused_rmsnorm_mxfp8(ctx.model, fuse_norm2=True)
+    ctx.meta["fused_rmsnorm_qkv_mxfp8"] = info
+
+
 _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
     "pre_fp8": {},
-    "fp8": {},
+    "fp8": {
+        "fused_relu2_mxfp8": _apply_fused_relu2_mxfp8,
+        "fused_rmsnorm_qkv_mxfp8": _apply_fused_rmsnorm_qkv_mxfp8,
+    },
     "post_fp8_pre_partition": {},
     "post_partition_pre_opt": {},
     "post_opt_pre_compile": {},

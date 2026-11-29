@@ -394,6 +394,8 @@ def run_benchmark_for_resolution(
     criterion_fwd_sig = inspect.signature(criterion.forward).parameters
     accepts_corr_aux = "corr_aux_dict" in criterion_fwd_sig
 
+    resolvers: list[Any] = []
+
     def _run_one_step(step_idx: int, record_events: bool) -> tuple[dict[str, Any] | None, torch.Tensor]:
         batch = batches[step_idx % len(batches)]
         prompt_in = batch.prompt_mask.contiguous()
@@ -461,8 +463,7 @@ def run_benchmark_for_resolution(
             evs["zclip_end"].record()
 
         if has_step_async:
-            resolver = optimizer.step_async()
-            resolver()
+            resolvers.append(optimizer.step_async())
         else:
             optimizer.step()
         if record_events:
@@ -481,6 +482,9 @@ def run_benchmark_for_resolution(
         _, l_t = _run_one_step(w_i, record_events=False)
         losses_warm.append(l_t)
     torch.cuda.synchronize()
+    for r_fn in resolvers:
+        r_fn()
+    resolvers.clear()
     warmup_wall_s = time.perf_counter() - t_warm0
 
     torch.cuda.reset_peak_memory_stats()
@@ -493,6 +497,9 @@ def run_benchmark_for_resolution(
         recorded.append(evs)
         losses_timed.append(l_t)
     torch.cuda.synchronize()
+    for r_fn in resolvers:
+        r_fn()
+    resolvers.clear()
     timed_wall_s = time.perf_counter() - t_timed0
     peak_vram_gib = torch.cuda.max_memory_allocated() / (1024**3)
     peak_reserved_gib = torch.cuda.max_memory_reserved() / (1024**3)
