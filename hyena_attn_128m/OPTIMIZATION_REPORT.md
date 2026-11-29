@@ -341,10 +341,10 @@ All Wave-14 upgrades are **100% opt-in and backward-compatible** (`init_strict: 
   - Freeze/unfreeze integrity: **`0` backbone optimizer state entries** during freeze, **`0.00e+00` optimizer drift** across all backbone parameters (isolated pre-step vs post-step check confirms `pre == post` bit-for-bit; only `nvSubquadratic` `CKConvND.mask.std_param` performs a 1-ULP `4.66e-10` forward-time clamp on step 0), unfrozen `mask_decoder` trains immediately (`refine_gamma_abs=0.000986`), post-unfreeze backbone updates cleanly, **`0` NaNs**, **`0` steady recompiles**, **`max_ddp_param_diff=0.00e+00`**, **`max_ddp_state_diff=0.00e+00`**, **`1649.37 ms/step` (`4.85 c/s`)**, **`48.32G` peak VRAM**.
 
 ### 9.2 Causal ROI-Zoom / Scale-Jitter & Tiny-Guarded Prompt-Part Drop (`src/data/vos_dataset.py`) + Real-Data E2E Smoke
-- **Flags**: `--scale-jitter-prob` (default `0.0`, `range=[0.75, 1.30]`), `--prompt-part-drop-prob` (default `0.0`, `cut_range=[0.20, 0.40]`).
+- **Flags**: `--scale-jitter-prob` (default `0.0`, `scale_jitter_range=(0.70, 1.65)`), `--prompt-part-drop-prob` (default `0.0`, `prompt_part_drop_cut_range=(0.72, 0.88)`).
 - **Design**:
-  - **Clip-Consistent Causal ROI-Zoom / Scale-Jitter**: Samples one uniform scale factor per clip, protects tiny targets (`area_frac < 0.015`) from zoom-out collapse, clamps zoom-in crops around the prompt target bbox, and pads zoom-out borders with void label `255` (ignored by GT loss) + zero prompt masks; consumes `0` extra RNG draws when disabled.
-  - **Tiny-Guarded Prompt-Part Drop**: Corrupts strictly the frame-0 prompt mask (cutting a random `20–40%` box strictly on targets `>= 400 px` while guaranteeing `>= 30%` and `>= 64 px` survival) while keeping GT masks 100% untouched; consumes `0` extra RNG draws when disabled.
+  - **Clip-Consistent Causal ROI-Zoom / Scale-Jitter**: Samples one uniform scale factor per clip from `(0.70, 1.65)`, protects tiny frame-0 targets (`< 256 px` or `< 0.5%` frame area) from zoom-out collapse (`eff_lo = max(1.0, sj_lo)`), clamps zoom-in crops around the frame-0 prompt target bbox, and pads zoom-out borders with void label `255` (ignored by GT loss) + zero prompt masks; consumes `0` extra RNG draws when disabled.
+  - **Tiny-Guarded Prompt-Part Drop**: Corrupts strictly the frame-0 prompt mask (dropping a `12–28%` outer directional slice via `cut_frac ∈ (0.72, 0.88)` strictly on targets `>= 512 px` while guaranteeing `>= 64 px` survival) while keeping GT masks 100% untouched; consumes `0` extra RNG draws when disabled.
 - **2-GPU `cashew` Real-Data (`train_distill_v2_clips.json`) `src.train_distill` E2E Smoke** (`vid_vit5_s8_corr16_128m -> vid_vit5_s8_itercorr_128m`, `448×768 bs=2×2`, `--init-strict false --freeze-backbone-frac 0.35 --scale-jitter-prob 0.25 --prompt-part-drop-prob 0.10 --temporal-stride-mix --tiny-zoom-prob 0.20 --boundary-loss-weight 0.25 --tiny-obj-loss-boost 2.0 --adamw-cautious --muon-scale-mode mup --muon-include-conv1x1 1 --eval-tta-hflip`, `12` steps, Regional Compile, `/home/catid/distill_vos_env/scratch_w14_eval/smoke_s2_cashew_summary.json`):
   - **`0` NaNs**, **`0` steady recompiles** (`36` dynamo frames), exact `1722` loaded / `18` missing warm-start, clean unfreeze at `step=5 (progress=0.417 >= 0.35)`, **`4.84 c/s`**, **`48.44G` peak VRAM**, all Wave-14 metadata persisted in `summary.json`, and final `--eval-tta-hflip` DAVIS-17 evaluation passed cleanly (`19.7–20.7 fps`).
 
@@ -375,5 +375,51 @@ All Wave-14 upgrades are **100% opt-in and backward-compatible** (`init_strict: 
 | **5-ds Mean** | `66.88%` | **`67.54%`** | **`+0.66 pp`** | — | — | — |
 
 - **Scientific Takeaway**: Zero-train-cost `--eval-tta-hflip` delivers a massive **`+0.66 pp` 5-ds (`66.88% → 67.54%`) / `+0.61 pp` 3-std (`64.49% → 65.10%`)** jump on our already-strongest R13 champion — breaking **`67.5%+` 5-ds** and **`75.1%+` YTVOS-19 (`+1.06 pp`)** with **`+0.87 pp` MOSE** and **`+0.89 pp` AutoLabel-v1** at `34–39 fps` on 2 GPUs and `<= 29.0G` VRAM! Keep `eval.tta_hflip: false` for fast apples-to-apples primary training leaderboard runs, and apply `--eval-tta-hflip` as a zero-train-cost finalist/deployment boost.
+
+---
+
+## 10. Wave 15 Synthetic Mid-Clip Occlusion, Stage-2 `448×768` Teacher-Anchored Distillation, Pass-1 Margin-Uncertainty Aux Loss & R14 `448×768` H-Flip TTA — Verified Benchmarks (`cashew` & `work`, Blackwell)
+
+All Wave-15 upgrades are **100% opt-in and backward-compatible** (`synth_occlusion_prob: 0.0`, `aux_pass1_weight: 0.0`, `aux_pass1_unc_boost: 2.0`), verified by **`79/79` Blackwell GPU pytest PASS** (`15/15` `test_wave15_distill.py` + `14/14` `test_wave14_distill.py` + `13/13` `test_wave13_distill.py` + `13/13` `test_wave12_distill.py` + `24/24` `test_distill_stack.py`, `0` failed, `0` skipped, including CUDA BF16 compiled `SAM-2.1` `448×768` & `HardVOSLoss` verification).
+
+### 10.1 Realistic Synthetic Mid-Clip Occlusion & Re-Entry (`src/data/vos_dataset.py`)
+- **Flag**: `--synth-occlusion-prob` (default `0.0`, e.g., `0.25`; `synth_occlusion_len_range=(1, 3)`, `synth_occlusion_full_prob=0.65`).
+- **Design**:
+  - Consumes `0` extra RNG draws when `synth_occlusion_prob == 0.0` (exact bit-for-bit legacy clip parity) and enforces a `T >= 6` clip-length guard.
+  - Strictly protects `t=0..1` prompts/tracking, DAVIS void-255 pixels, and late-frame target re-appearance (`>= 8 px` visible on at least one frame `t > t_e`).
+  - Pastes real RGB distractor patches (cross-video via file or zero-extraction `ustar_tar` `os.pread`, or same-clip minimum-target-overlap fallback — never flat black boxes) with smooth `±3 px` temporal motion drift over `1–3` consecutive mid-clip frames (`t ∈ [2, T-2]`) in **full occlusion** (`65%` when `max_frac <= 0.60`, inscribing the target bbox and cleanly zeroing non-void target GT so `EmptyCal` and `MFBankCorr16` `t_prev_vis` train on genuine disappear/reappear transitions) or **partial occlusion** (`35%`, directional `55–85%` strip).
+  - Real-manifest audit (`24` clips from `train_distill_v2_clips.json`): `0` errors / `0` void or prompt leaks; `+7.43 ms/clip` CPU DataLoader cost at `p=0.25` (`0.00 c/s` GPU throughput impact in multi-worker training).
+
+### 10.2 Stage-2 High-Res (`448×768`) Teacher-Anchored Distillation & Pass-1 Margin-Uncertainty Aux Loss (`src/losses/distill_loss.py`, `src/train_distill.py`)
+- **Flags**: `--img-size H W`, `--teacher-hw H W`, `--aux-pass1-weight` (default `0.0`, e.g., `0.25`), `--aux-pass1-unc-boost` (default `2.0`).
+- **Design**:
+  - **Compiled `SAM-2.1` `features_only` at `448×768`** (`cashew`, `bs=2, T=8`, `/home/catid/distill_vos_env/scratch_w15_eval/ddp_verify_w15.json`): outputs exact `(P4=[2,8,256,112,192], P8=[2,8,256,56,96], F16=[2,8,256,28,48])` with `all_finite=True`, **`55.48 ms` microbatch (`27.74 ms/clip`)**, and **`1.77G` peak VRAM**.
+  - **Pass-1 Coarse-Mask & Margin-Uncertainty Aux Loss (`HardVOSLoss`)**: Auto-discovers Wave-15 `outputs["coarse_logits"]` / `pass1_logits` (`[B, T, K, H4, W4]` or `[B, T, K+1, H4, W4]` — directly compatible with `UncIterCorr2PassMaskDecoder` `return_aux=True`) or falls back cleanly to `aux_logits_8` on Wave-13/14 models. Uses tiny-object-safe GT downsampling (`area >= 0.25` with `max_pool2d` rescue for `<8 px` targets), detached multi-object margin uncertainty `u_1 = 1 - |p_top1 - p_top2|` BCE boosting (`aux_pass1_unc_boost`), optional `gt_vis`-protected boundary FocalBCE (`alpha=0.75` on rare errors, `0.0` on absent frames) for `unc_logits`, and `DDP(static_graph=True)`-safe zero-touch when `aux_pass1_weight == 0.0`.
+- **2-GPU `cashew` DDP Regional-Compile Stage-2 `448×768` Verification (`bs=2×2`, `eff_bs=8`, `teacher_hw=448×768`, `/home/catid/distill_vos_env/scratch_w15_eval/ddp_verify_w15.json`)**:
+
+| Model | Mode (`aux_pass1`) | Mean `ms/step` | Overhead | `clips/s` | Peak VRAM | Steady Recompiles | NaNs | DDP Param / State Diff | `loss_aux_pass1` |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|
+| `vid_vit5_s8_sprint_mfcorr16_128m` | `0.00` (Baseline) | `1716.80 ms` | — | `4.66 c/s` | `49.53G` | `0` | `0` | `0.00e+00 / 0.00e+00` | `0.0000` |
+| `vid_vit5_s8_sprint_mfcorr16_128m` | **`0.25` (`unc=2.0`)** | **`1717.34 ms`** | **`+0.54 ms` (`+0.03%`)** | **`4.66 c/s`** | **`49.55G`** | **`0`** | **`0`** | **`0.00e+00 / 0.00e+00`** | `0.4157` |
+| `vid_vit5_s8_mfcorr16_128m` | **`0.25` (`unc=2.0`)** | **`1895.71 ms`** | — | **`4.22 c/s`** | **`52.09G`** | **`0`** | **`0`** | **`0.00e+00 / 0.00e+00`** | `0.3905` |
+
+- **2-GPU `cashew` Real-Data (`train_distill_v2_clips.json`) `src.train_distill` E2E Smoke** (`vid_vit5_s8_sprint_mfcorr16_128m`, `448×768 bs=2×2`, real `SAM-2.1` `448×768`, `--synth-occlusion-prob 0.25 --aux-pass1-weight 0.25 --aux-pass1-unc-boost 2.0 --teacher-stop-frac 0.50 --scale-jitter-prob 0.25 --prompt-part-drop-prob 0.10 --tiny-zoom-prob 0.20 --empty-max-logit-weight 0.30 --adamw-cautious --muon-include-conv1x1 1`, `12` steps, Regional Compile, `/home/catid/distill_vos_env/scratch_w15_eval/smoke_w15_cashew_summary.json`):
+  - **`0` NaNs**, **`0` steady recompiles** (`38` dynamo frames), **`4.91 c/s` blended** (`S1 4.6–4.7 → S2 5.1 c/s`, `0.00 c/s` DataLoader bottleneck), **`49.78G` peak VRAM**, clean step-6 teacher drop (`stage=2`, `swa_85` `6` updates), and all Wave-15 fields (`synth_occlusion_prob`, `aux_pass1_weight`, `aux_pass1_unc_boost`, `teacher_hw`, `crop_hw`) persisted cleanly in `summary.json`.
+
+### 10.3 Bonus Zero-Train-Cost `--eval-tta-hflip` 5-Dataset A/B on R14 Stage-2 `448×768` Winner (`work` 2G)
+- **Read-Only Paired 5-Dataset A/B on `r14_stage2_448_polish_ws` (`vid_vit5_s8_mfcorr16_128m`, `swa_85`, `work` 2G, `/home/catid/distill_vos_env/scratch_w15_eval/tta_eval_r14_stage2_448_polish_ws.json`)**:
+
+| Dataset | Raw J&F | **`--eval-tta-hflip` J&F** | **Delta (pp)** | Raw Flk → TTA Flk | Raw FPS → TTA FPS | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| `davis17` | `69.53%` | **`69.92%`** | **`+0.39 pp`** | `0.0956 → 0.0974` | `72.2 → 36.3` | `3.79G` |
+| `mose_dev` | `51.30%` | **`52.11%`** | **`+0.80 pp`** | `0.1972 → 0.1976` | `62.5 → 31.4` | `29.04G` |
+| `ytvos19_dev` | `75.83%` | **`76.88%`** | **`+1.05 pp`** | `0.0913 → 0.0888` | `70.8 → 35.5` | `2.89G` |
+| `autolabel` | `71.76%` | **`72.62%`** | **`+0.86 pp`** | `0.1100 → 0.1087` | `35.8 → 17.9` | `6.94G` |
+| `autolabel_v2` | `71.57%` | **`72.19%`** | **`+0.62 pp`** | `0.1303 → 0.1297` | `39.1 → 19.6` | `8.64G` |
+| **3-std Mean** (`D/M/Y`) | `65.55%` | **`66.30%`** | **`+0.75 pp`** | — | — | — |
+| **5-ds Mean** | `68.00%` | **`68.74%`** | **`+0.74 pp`** | — | — | — |
+
+- **Scientific Takeaway**: Zero-train-cost `--eval-tta-hflip` scales even stronger on high-resolution Stage-2 `448×768` models — improving **ALL 5/5 datasets** (`+0.39` DAVIS, `+0.80` MOSE, `+1.05` YTVOS, `+0.86` AL-v1, `+0.62` AL-v2) for **`+0.74 pp` 5-ds (`68.00% → 68.74%`) / `+0.75 pp` 3-std (`65.55% → 66.30%`)** while also lowering flicker on YTVOS (`-0.0026`), AL-v1 (`-0.0013`), and AL-v2 (`-0.0006`) at `31.4–36.3 fps` on 2 GPUs and `<= 29.04G` peak VRAM.
+
 
 

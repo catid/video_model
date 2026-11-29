@@ -207,6 +207,62 @@ class SoftDiceLoss(nn.Module):
         return loss_nk.mean()
 
 
+_PASS1_LOGIT_KEYS: Tuple[str, ...] = (
+    "coarse_logits",
+    "pass1_obj_logits",
+    "pass1_logits",
+    "pass1_mask_logits_s4",
+)
+_OPTIONAL_HEAD_KEYS: Tuple[str, ...] = _PASS1_LOGIT_KEYS + ("unc_logits",)
+
+
+def _extract_pass1_logits(
+    outputs: Mapping[str, torch.Tensor],
+) -> Tuple[Optional[str], Optional[torch.Tensor]]:
+    """Discover optional Pass-1 coarse logits from model outputs, falling back to `aux_logits_8`."""
+    for key in _PASS1_LOGIT_KEYS:
+        val = outputs.get(key)
+        if val is not None:
+            return key, val
+    aux8 = outputs.get("aux_logits_8")
+    if aux8 is not None:
+        return "aux_logits_8", aux8
+    return None, None
+
+
+@torch.no_grad()
+def _downsample_gt_tiny_safe(
+    target_bin: torch.Tensor,
+    vp_f: torch.Tensor,
+    is_vis_obj: torch.Tensor,
+    size_hw: Tuple[int, int],
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Downsample binary GT masks & valid-pixel masks to `(Hc, Wc)` without erasing tiny objects.
+
+    Uses `(area >= 0.25)` plus max-pool rescue (`y_max >= 0.5`) for any visible object (`is_vis_obj`)
+    whose area-pooled mask would otherwise collapse to zero pixels (Gen-7 tiny-object guard).
+    """
+    n_sup, _k, h, w = target_bin.shape
+    hc, wc = int(size_hw[0]), int(size_hw[1])
+    if (h, w) == (hc, wc):
+        vp_c = vp_f >= 0.5
+        y_bin_c = target_bin * vp_c.float()
+    else:
+        vp_c = F.interpolate(vp_f, size=(hc, wc), mode="area") >= 0.5  # [N_sup, 1, Hc, Wc]
+        y_area = F.interpolate(target_bin, size=(hc, wc), mode="area")  # [N_sup, K, Hc, Wc]
+        y_max = F.adaptive_max_pool2d(target_bin, output_size=(hc, wc))  # [N_sup, K, Hc, Wc]
+        y_bin_c = (y_area >= 0.25).float()
+        erased = is_vis_obj & (y_bin_c.sum(dim=(-2, -1)) < 0.5)
+        y_bin_c = torch.where(erased.unsqueeze(-1).unsqueeze(-1), (y_max >= 0.5).float(), y_bin_c)
+        y_bin_c = y_bin_c * vp_c.float()
+
+    target_ce_c = torch.zeros((n_sup, hc, wc), dtype=torch.long, device=target_bin.device)
+    fg_any_c = y_bin_c.sum(dim=1) > 0.5
+    target_ce_c = torch.where(fg_any_c, y_bin_c.argmax(dim=1) + 1, target_ce_c)
+    target_ce_c = torch.where(~vp_c[:, 0], torch.full_like(target_ce_c, 255), target_ce_c)
+    return target_ce_c, y_bin_c, vp_c
+
+
 class HardVOSLoss(nn.Module):
     """Hard GT multi-object VOS loss (Bootstrapped CE + Soft Dice + Binary BCE + Aux 1/8).
 
@@ -231,6 +287,8 @@ class HardVOSLoss(nn.Module):
         boundary_kernel: int = 5,
         tiny_obj_loss_boost: float = 1.0,
         tiny_obj_area_thresh: float = 0.025,
+        aux_pass1_weight: float = 0.0,
+        aux_pass1_unc_boost: float = 2.0,
     ) -> None:
         super().__init__()
         if float(empty_max_logit_weight) < 0.0:
@@ -255,6 +313,14 @@ class HardVOSLoss(nn.Module):
             raise ValueError(
                 f"tiny_obj_area_thresh must be in (0, 1], got {tiny_obj_area_thresh}"
             )
+        if float(aux_pass1_weight) < 0.0:
+            raise ValueError(
+                f"aux_pass1_weight must be >= 0.0, got {aux_pass1_weight}"
+            )
+        if float(aux_pass1_unc_boost) < 0.0:
+            raise ValueError(
+                f"aux_pass1_unc_boost must be >= 0.0, got {aux_pass1_unc_boost}"
+            )
         self.ce_weight = float(ce_weight)
         self.dice_weight = float(dice_weight)
         self.bce_weight = float(bce_weight)
@@ -269,6 +335,8 @@ class HardVOSLoss(nn.Module):
         self.boundary_kernel = int(boundary_kernel)
         self.tiny_obj_loss_boost = float(tiny_obj_loss_boost)
         self.tiny_obj_area_thresh = float(tiny_obj_area_thresh)
+        self.aux_pass1_weight = float(aux_pass1_weight)
+        self.aux_pass1_unc_boost = float(aux_pass1_unc_boost)
 
         self.ce_loss = BootstrappedCrossEntropyLoss(top_p=bootstrapped_top_p)
         self.dice_loss = SoftDiceLoss(smooth=1.0)
@@ -324,6 +392,10 @@ class HardVOSLoss(nn.Module):
 
         if logits_flat.shape[0] == 0 or k == 0:
             zero = obj_logits.sum() * 0.0
+            for opt_k in _OPTIONAL_HEAD_KEYS:
+                opt_v = outputs.get(opt_k)
+                if opt_v is not None and opt_v.requires_grad:
+                    zero = zero + opt_v.float().sum() * 0.0
             return {
                 "loss": zero,
                 "loss_ce": zero.detach(),
@@ -332,6 +404,8 @@ class HardVOSLoss(nn.Module):
                 "loss_aux": zero.detach(),
                 "loss_empty": zero.detach(),
                 "loss_boundary": zero.detach(),
+                "loss_aux_pass1": zero.detach(),
+                "loss_unc": zero.detach(),
                 "top_p": torch.tensor(top_p, device=device),
             }
 
@@ -360,6 +434,7 @@ class HardVOSLoss(nn.Module):
             self.tiny_obj_loss_boost > 1.0
             or self.empty_max_logit_weight > 0.0
             or self.boundary_loss_weight > 0.0
+            or self.aux_pass1_weight > 0.0
         )
         if need_area_stats:
             valid_pix_count = vp_f.sum(dim=(-2, -1))  # [N_sup, 1]
@@ -473,6 +548,129 @@ class HardVOSLoss(nn.Module):
             )
             loss_aux = 0.5 * (aux_ce + aux_dice)
 
+        # 4b. Opt-in Wave-15 Pass-1 Coarse-Mask & Multi-Object Margin Uncertainty Supervision
+        # Supports explicit Wave-15 `coarse_logits` / `pass1_*` heads AND gracefully falls back
+        # to `aux_logits_8` on Wave-13/14 models. Optionally supervises `unc_logits` if present.
+        loss_aux_pass1 = obj_logits.sum() * 0.0
+        loss_unc = obj_logits.sum() * 0.0
+        used_opt_keys: set[str] = set()
+        if self.aux_pass1_weight > 0.0:
+            p1_key, p1_raw = _extract_pass1_logits(outputs)
+            if p1_raw is not None:
+                if p1_key is not None and p1_key in _OPTIONAL_HEAD_KEYS:
+                    used_opt_keys.add(p1_key)
+                p1 = p1_raw.float()
+                _, _, p1_c, hc, wc = p1.shape
+                if p1_c == k:
+                    p1_mc = soft_aggregate_logits(p1, valid_objects=valid_objects, seen_objects=seen_obj)
+                elif p1_c == kp1:
+                    p1_mc = p1
+                else:
+                    raise ValueError(
+                        f"Expected {p1_key} channel dim {k} or {kp1}, got shape={tuple(p1.shape)}"
+                    )
+                p1_flat = p1_mc.reshape(b * t, kp1, hc, wc)[bt_mask]
+                p1_fg_sup = torch.where(
+                    fg_sup_mask,
+                    p1_flat[:, 1:],
+                    torch.full_like(p1_flat[:, 1:], NEG_INF_LOGIT),
+                )
+                p1_sup = torch.cat([p1_flat[:, :1], p1_fg_sup], dim=1)
+                p1_safe = torch.where(
+                    torch.isfinite(p1_sup),
+                    p1_sup,
+                    torch.full_like(p1_sup, NEG_INF_LOGIT),
+                )
+
+                target_ce_c, y_bin_c, vp_c = _downsample_gt_tiny_safe(
+                    target_bin=target_bin,
+                    vp_f=vp_f,
+                    is_vis_obj=is_vis_obj,
+                    size_hw=(hc, wc),
+                )
+                p1_ce = self.ce_loss(p1_safe, target_ce_c, top_p=top_p)
+                p1_dice = self.dice_loss(
+                    F.softmax(p1_safe, dim=1)[:, 1:],
+                    y_bin_c,
+                    valid_mask=dice_valid_mask,
+                    valid_pixels=vp_c,
+                )
+                loss_p1_coarse = 0.5 * (p1_ce + p1_dice)
+
+                if self.aux_pass1_unc_boost > 0.0:
+                    with torch.no_grad():
+                        p1_probs = F.softmax(p1_safe.detach(), dim=1)  # [N_sup, K+1, Hc, Wc]
+                        if kp1 >= 2:
+                            top2 = torch.topk(p1_probs, k=2, dim=1, sorted=True).values
+                            u1_c = (1.0 - (top2[:, 0:1] - top2[:, 1:2]).abs()).clamp(0.0, 1.0)
+                        else:
+                            u1_c = torch.zeros((p1_probs.shape[0], 1, hc, wc), dtype=torch.float32, device=device)
+                        if (hc, wc) != (h, w):
+                            u1_full = F.interpolate(
+                                u1_c, size=(h, w), mode="bilinear", align_corners=False
+                            ).clamp(0.0, 1.0)
+                        else:
+                            u1_full = u1_c
+                        w_unc_pix = (1.0 + self.aux_pass1_unc_boost * u1_full) * vp_f
+                    bce_unc_map = (bce_pix * w_unc_pix).sum(dim=(-2, -1)) / w_unc_pix.sum(dim=(-2, -1)).clamp_min(1.0)
+                    loss_unc_focus = (bce_unc_map * vm_w).sum() / vm_w.sum().clamp_min(1.0)
+                    loss_aux_pass1 = 0.5 * loss_p1_coarse + 0.5 * loss_unc_focus
+                else:
+                    loss_aux_pass1 = loss_p1_coarse
+
+                # Optional explicit `unc_logits` supervision (gt_vis-protected boundary FocalBCE)
+                unc_raw = outputs.get("unc_logits")
+                if unc_raw is not None:
+                    used_opt_keys.add("unc_logits")
+                    unc_f = unc_raw.float()
+                    _, _, unc_c, hu, wu = unc_f.shape
+                    unc_flat = unc_f.reshape(b * t, unc_c, hu, wu)[bt_mask].clamp(-30.0, 30.0)
+                    with torch.no_grad():
+                        if (hc, wc) != (hu, wu):
+                            p1_u = F.interpolate(
+                                p1_safe.detach(), size=(hu, wu), mode="bilinear", align_corners=False
+                            )
+                            tce_u, ybin_u, vp_u = _downsample_gt_tiny_safe(
+                                target_bin=target_bin,
+                                vp_f=vp_f,
+                                is_vis_obj=is_vis_obj,
+                                size_hw=(hu, wu),
+                            )
+                        else:
+                            p1_u = p1_safe.detach()
+                            tce_u, ybin_u, vp_u = target_ce_c, y_bin_c, vp_c
+                        if unc_c == 1:
+                            p1_pred_u = p1_u.argmax(dim=1)
+                            err_tgt = ((p1_pred_u != tce_u) & vp_u[:, 0]).float().unsqueeze(1)
+                            fg_u = ((tce_u > 0) & vp_u[:, 0]).float().unsqueeze(1)
+                            dil_u = F.max_pool2d(fg_u, kernel_size=3, stride=1, padding=1)
+                            ero_u = -F.max_pool2d(-fg_u, kernel_size=3, stride=1, padding=1)
+                            w_u = (1.0 + 2.0 * (dil_u - ero_u).clamp(0.0, 1.0)) * vp_u.float()
+                            vis_gate = is_vis_obj.any(dim=1).float().view(-1, 1)  # [N_sup, 1]
+                            u_denom = float(max(unc_flat.shape[0], 1))
+                        elif unc_c == k:
+                            err_tgt = (((p1_u[:, 1:] > 0.0).float() != ybin_u) & vp_u).float()
+                            n_u = ybin_u.shape[0]
+                            yb_flat = ybin_u.reshape(n_u * k, 1, hu, wu)
+                            dil_u = F.max_pool2d(yb_flat, kernel_size=3, stride=1, padding=1)
+                            ero_u = -F.max_pool2d(-yb_flat, kernel_size=3, stride=1, padding=1)
+                            w_u = (1.0 + 2.0 * (dil_u - ero_u).clamp(0.0, 1.0).reshape(n_u, k, hu, wu)) * vp_u.float()
+                            vis_gate = is_vis_obj.float()  # [N_sup, K]
+                            u_denom = vm.sum().clamp_min(1.0)
+                        else:
+                            raise ValueError(
+                                f"Expected unc_logits channel dim 1 or {k}, got shape={tuple(unc_f.shape)}"
+                            )
+                    bce_u = F.binary_cross_entropy_with_logits(unc_flat, err_tgt, reduction="none")
+                    pt_u = torch.exp(-bce_u)
+                    # Weight rare Pass-1 error pixels (err_tgt == 1) higher (0.75 vs 0.25) so unc_logits
+                    # cannot collapse to predicting all-zero on high-accuracy frames.
+                    alpha_u = torch.where(err_tgt > 0.5, torch.full_like(bce_u, 0.75), torch.full_like(bce_u, 0.25))
+                    focal_u = alpha_u * ((1.0 - pt_u) ** 2.0) * bce_u
+                    frame_u = (focal_u * w_u).sum(dim=(-2, -1)) / w_u.sum(dim=(-2, -1)).clamp_min(1.0)
+                    loss_unc = (frame_u * vis_gate).sum() / u_denom
+                    loss_aux_pass1 = loss_aux_pass1 + 0.25 * loss_unc
+
         total = (
             self.ce_weight * loss_ce
             + self.dice_weight * loss_dice
@@ -480,7 +678,14 @@ class HardVOSLoss(nn.Module):
             + self.aux_weight * loss_aux
             + self.empty_max_logit_weight * loss_empty
             + self.boundary_loss_weight * loss_boundary
+            + self.aux_pass1_weight * loss_aux_pass1
         )
+        # DDP(static_graph=True) safety: zero-touch any unused optional Wave-15 head outputs
+        for opt_k in _OPTIONAL_HEAD_KEYS:
+            if opt_k not in used_opt_keys:
+                opt_v = outputs.get(opt_k)
+                if opt_v is not None and opt_v.requires_grad:
+                    total = total + opt_v.float().sum() * 0.0
         return {
             "loss": total,
             "loss_ce": loss_ce.detach(),
@@ -489,6 +694,8 @@ class HardVOSLoss(nn.Module):
             "loss_aux": loss_aux.detach(),
             "loss_empty": loss_empty.detach(),
             "loss_boundary": loss_boundary.detach(),
+            "loss_aux_pass1": loss_aux_pass1.detach(),
+            "loss_unc": loss_unc.detach(),
             "top_p": torch.tensor(top_p, device=device),
         }
 
@@ -1085,6 +1292,8 @@ class DistillVOSLoss(nn.Module):
         boundary_kernel: int = 5,
         tiny_obj_loss_boost: float = 1.0,
         tiny_obj_area_thresh: float = 0.025,
+        aux_pass1_weight: float = 0.0,
+        aux_pass1_unc_boost: float = 2.0,
         # Feature KD weights & schedule
         feat_weight: float = 1.0,
         feat_schedule: str = "cosine",
@@ -1239,6 +1448,8 @@ class DistillVOSLoss(nn.Module):
             boundary_kernel=boundary_kernel,
             tiny_obj_loss_boost=tiny_obj_loss_boost,
             tiny_obj_area_thresh=tiny_obj_area_thresh,
+            aux_pass1_weight=aux_pass1_weight,
+            aux_pass1_unc_boost=aux_pass1_unc_boost,
         )
         self.feature_kd = MultiScaleFeatureKDLoss(
             scale_weights=feat_scale_weights,
@@ -1491,6 +1702,8 @@ class DistillVOSLoss(nn.Module):
             "loss_aux": zero.detach(),
             "loss_empty": zero.detach(),
             "loss_boundary": zero.detach(),
+            "loss_aux_pass1": zero.detach(),
+            "loss_unc": zero.detach(),
             "loss_feat": zero.detach(),
             "loss_aux_feat": zero.detach(),
             "loss_s8_feat": zero.detach(),
@@ -1528,6 +1741,8 @@ class DistillVOSLoss(nn.Module):
             out["loss_aux"] = gt_res["loss_aux"]
             out["loss_empty"] = gt_res["loss_empty"]
             out["loss_boundary"] = gt_res["loss_boundary"]
+            out["loss_aux_pass1"] = gt_res["loss_aux_pass1"]
+            out["loss_unc"] = gt_res["loss_unc"]
             out["top_p"] = gt_res["top_p"]
 
         # Normalize teacher feature mapping (supports distilling `scene_mem_feat_16` as `feat_16`)

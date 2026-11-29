@@ -281,6 +281,16 @@ architectures:
   vid_hgha_mfcorr16_128m:
     family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + MFBankCorr16 (t_prev_vis + 7x7 Local4DCorr) + IterCorr2Pass"
     target_params_m: 128.0
+  # Wave-15 ~128M DiscMFBankCorr16 (Online Ridge-LDA + MIRAS-Yaad Hard-Neg Huber) & UncIterCorr2Pass Architectures (#427/#431).
+  vid_vit5_s8_discmf_128m:
+    family: "Native s4+s8 HyenaND + ViT-5 (HHHAx4) + DiscMFBankCorr16 (Ridge-LDA/Yaad + s8 warp) + UncIterCorr2Pass"
+    target_params_m: 128.0
+  vid_vit5_s8_sprint_discmf_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A (Prompt-Pinned AsymKV) + DiscMFBankCorr16 + UncIterCorr2Pass"
+    target_params_m: 128.0
+  vid_hgha_discmf_128m:
+    family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + DiscMFBankCorr16 (Ridge-LDA/Yaad + s8 warp) + UncIterCorr2Pass"
+    target_params_m: 128.0
 
 # Optional built-in wave templates (external wave manifests can also be passed via --manifest).
 waves: {}

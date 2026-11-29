@@ -1,0 +1,331 @@
+{
+  "ddp_384x640": {
+    "vid_vit5_s8_sprint_mfcorr16_128m": {
+      "arch": "vid_vit5_s8_sprint_mfcorr16_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "eff_bs": 8,
+      "params_m": 128.022,
+      "muon_params_m": 118.266,
+      "n_compiled_regions": 30,
+      "warmup_sec": 46.22,
+      "ms_per_step": 957.4,
+      "clips_per_sec": 8.36,
+      "peak_vram_gb": 64.52,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_vit5_s8_discmf_128m": {
+      "arch": "vid_vit5_s8_discmf_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "eff_bs": 8,
+      "params_m": 128.515,
+      "muon_params_m": 118.299,
+      "n_compiled_regions": 30,
+      "warmup_sec": 70.79,
+      "ms_per_step": 1069.0,
+      "clips_per_sec": 7.48,
+      "peak_vram_gb": 68.89,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_vit5_s8_sprint_discmf_128m": {
+      "arch": "vid_vit5_s8_sprint_discmf_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "eff_bs": 8,
+      "params_m": 128.088,
+      "muon_params_m": 118.299,
+      "n_compiled_regions": 30,
+      "warmup_sec": 46.91,
+      "ms_per_step": 960.1,
+      "clips_per_sec": 8.33,
+      "peak_vram_gb": 65.44,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_hgha_discmf_128m": {
+      "arch": "vid_hgha_discmf_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "eff_bs": 8,
+      "params_m": 129.045,
+      "muon_params_m": 118.905,
+      "n_compiled_regions": 37,
+      "warmup_sec": 258.35,
+      "ms_per_step": 1041.5,
+      "clips_per_sec": 7.68,
+      "peak_vram_gb": 67.9,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    }
+  },
+  "ddp_448x768_b2": {
+    "vid_vit5_s8_discmf_128m": {
+      "arch": "vid_vit5_s8_discmf_128m",
+      "hw": [
+        448,
+        768
+      ],
+      "eff_bs": 4,
+      "params_m": 128.515,
+      "muon_params_m": 118.299,
+      "n_compiled_regions": 30,
+      "warmup_sec": 286.6,
+      "ms_per_step": 894.6,
+      "clips_per_sec": 4.47,
+      "peak_vram_gb": 50.75,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_vit5_s8_sprint_discmf_128m": {
+      "arch": "vid_vit5_s8_sprint_discmf_128m",
+      "hw": [
+        448,
+        768
+      ],
+      "eff_bs": 4,
+      "params_m": 128.088,
+      "muon_params_m": 118.299,
+      "n_compiled_regions": 30,
+      "warmup_sec": 174.43,
+      "ms_per_step": 815.6,
+      "clips_per_sec": 4.9,
+      "peak_vram_gb": 48.05,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_hgha_discmf_128m": {
+      "arch": "vid_hgha_discmf_128m",
+      "hw": [
+        448,
+        768
+      ],
+      "eff_bs": 4,
+      "params_m": 129.045,
+      "muon_params_m": 118.905,
+      "n_compiled_regions": 37,
+      "warmup_sec": 313.61,
+      "ms_per_step": 884.0,
+      "clips_per_sec": 4.53,
+      "peak_vram_gb": 50.82,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    }
+  },
+  "inference": {
+    "vid_vit5_s8_discmf_128m": {
+      "384x640_k1": {
+        "fps": 26.3,
+        "peak_vram_gb": 1.29,
+        "state_mb": 269.16,
+        "bb_state_mb": 262.35,
+        "mem_mb_per_obj": 6.82,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 25.78,
+        "peak_vram_gb": 1.88,
+        "state_mb": 452.53,
+        "bb_state_mb": 441.03,
+        "mem_mb_per_obj": 11.5,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 10.75,
+        "peak_vram_gb": 3.89,
+        "state_mb": 663.53,
+        "bb_state_mb": 441.03,
+        "mem_mb_per_obj": 11.13,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 6.29,
+        "peak_vram_gb": 6.94,
+        "state_mb": 2272.87,
+        "bb_state_mb": 2219.5,
+        "mem_mb_per_obj": 53.38,
+        "state_drift_bytes": 0,
+        "finite": true
+      }
+    },
+    "vid_vit5_s8_sprint_discmf_128m": {
+      "384x640_k1": {
+        "fps": 25.35,
+        "peak_vram_gb": 1.05,
+        "state_mb": 173.94,
+        "bb_state_mb": 167.12,
+        "mem_mb_per_obj": 6.82,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 25.89,
+        "peak_vram_gb": 1.43,
+        "state_mb": 291.56,
+        "bb_state_mb": 280.06,
+        "mem_mb_per_obj": 11.5,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 10.74,
+        "peak_vram_gb": 3.42,
+        "state_mb": 502.57,
+        "bb_state_mb": 280.06,
+        "mem_mb_per_obj": 11.13,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 7.48,
+        "peak_vram_gb": 4.69,
+        "state_mb": 1460.46,
+        "bb_state_mb": 1407.08,
+        "mem_mb_per_obj": 53.38,
+        "state_drift_bytes": 0,
+        "finite": true
+      }
+    },
+    "vid_hgha_discmf_128m": {
+      "384x640_k1": {
+        "fps": 26.15,
+        "peak_vram_gb": 1.15,
+        "state_mb": 211.89,
+        "bb_state_mb": 205.07,
+        "mem_mb_per_obj": 6.82,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 25.51,
+        "peak_vram_gb": 1.61,
+        "state_mb": 356.14,
+        "bb_state_mb": 344.64,
+        "mem_mb_per_obj": 11.5,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 10.91,
+        "peak_vram_gb": 3.84,
+        "state_mb": 567.15,
+        "bb_state_mb": 344.64,
+        "mem_mb_per_obj": 11.13,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 6.94,
+        "peak_vram_gb": 5.54,
+        "state_mb": 1788.89,
+        "bb_state_mb": 1735.51,
+        "mem_mb_per_obj": 53.38,
+        "state_drift_bytes": 0,
+        "finite": true
+      }
+    },
+    "vid_vit5_s8_mfcorr16_128m": {
+      "384x640_k1": {
+        "fps": 27.54,
+        "peak_vram_gb": 1.29,
+        "state_mb": 269.16,
+        "bb_state_mb": 262.35,
+        "mem_mb_per_obj": 6.81,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 26.45,
+        "peak_vram_gb": 1.88,
+        "state_mb": 452.52,
+        "bb_state_mb": 441.03,
+        "mem_mb_per_obj": 11.49,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 11.34,
+        "peak_vram_gb": 3.88,
+        "state_mb": 663.28,
+        "bb_state_mb": 441.03,
+        "mem_mb_per_obj": 11.11,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 6.46,
+        "peak_vram_gb": 6.95,
+        "state_mb": 2272.81,
+        "bb_state_mb": 2219.5,
+        "mem_mb_per_obj": 53.31,
+        "state_drift_bytes": 0,
+        "finite": true
+      }
+    },
+    "vid_vit5_s8_sprint_mfcorr16_128m": {
+      "384x640_k1": {
+        "fps": 27.99,
+        "peak_vram_gb": 1.06,
+        "state_mb": 173.93,
+        "bb_state_mb": 167.12,
+        "mem_mb_per_obj": 6.81,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 26.87,
+        "peak_vram_gb": 1.43,
+        "state_mb": 291.55,
+        "bb_state_mb": 280.06,
+        "mem_mb_per_obj": 11.49,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 11.41,
+        "peak_vram_gb": 3.42,
+        "state_mb": 502.31,
+        "bb_state_mb": 280.06,
+        "mem_mb_per_obj": 11.11,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 7.6,
+        "peak_vram_gb": 4.69,
+        "state_mb": 1460.4,
+        "bb_state_mb": 1407.08,
+        "mem_mb_per_obj": 53.31,
+        "state_drift_bytes": 0,
+        "finite": true
+      }
+    }
+  }
+}

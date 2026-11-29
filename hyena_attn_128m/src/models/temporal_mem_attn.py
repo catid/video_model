@@ -24,6 +24,7 @@ from .components import (
     SharedHighResMaskDecoder,
     SharedMaskValueEncoder,
     _gn_groups,
+    _safe_l2_normalize,
     build_2d_sincos_pos_emb,
 )
 
@@ -2303,3 +2304,862 @@ class MemoryBankAttentionPropagatorMFCorr16(MemoryBankAttentionPropagatorCorr16)
         if return_readout:
             return logits, obj_logits, aux_logits_8, next_state, readout
         return logits, obj_logits, aux_logits_8, next_state
+
+# ---------------------------------------------------------------------------
+# Wave-15: Test-Time Discriminative Fast-Weight DiscMFBankCorr16 + s8 Flow Warp
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DiscMFBankCorr16State(MFBankCorr16State):
+    """Streaming state for `DiscMFBankCorr16`: adds compact O(D_p) fast weights + s8 previous prob."""
+
+    disc_w: torch.Tensor         # [B, K, D_p] current unit-norm fast-weight vector in st_dtype
+    disc_b: torch.Tensor         # [B, K, 1] current fast-weight bias in st_dtype
+    disc_w0: torch.Tensor        # [B, K, D_p] frozen t=0 ETTT anchor weight in st_dtype
+    disc_b0: torch.Tensor        # [B, K, 1] frozen t=0 ETTT anchor bias in st_dtype
+    disc_cov_diag: torch.Tensor  # [B, K, D_p] diagonal Ridge-LDA inverse variance preconditioner
+    prev_prob_s8: torch.Tensor   # [B, K, 2*H16, 2*W16] previous frame s8 probability map in st_dtype
+
+
+def _warp_prev_mask_s8(
+    prev_prob_s8: torch.Tensor,  # [B, K, H8_st, W8_st]
+    corr_2d: torch.Tensor,       # [B*K, 17, H16, W16]
+    has_prev: torch.Tensor,      # [B, K] bool
+    h8: int,
+    w8: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """O(HW) upsample s16 object-agnostic backward flow (`corr_2d[:, 11:13]`) & warp `prev_prob_s8` to `(h8, w8)`."""
+    b, k, _, _ = prev_prob_s8.shape
+    bk = b * k
+    h16, w16 = corr_2d.shape[-2], corr_2d.shape[-1]
+
+    # Recover shared object-agnostic backward flow & dustbin averaged across seen objects (safe if obj 0 is unseen!)
+    corr_bk = corr_2d.reshape(b, k, 17, h16, w16).float()
+    hp_f = has_prev.float().view(b, k, 1, 1, 1)
+    hp_den = hp_f.sum(dim=1).clamp_min(1.0)  # [B, 1, 1, 1]
+    flow_prev_16 = (corr_bk[:, :, 11:13] * hp_f).sum(dim=1) / hp_den  # [B, 2, H16, W16] = [dy, dx]
+    p_dust_16 = (corr_bk[:, :, 15:16] * hp_f).sum(dim=1) / hp_den     # [B, 1, H16, W16]
+
+    flow_s8 = F.interpolate(flow_prev_16, size=(h8, w8), mode="bilinear", align_corners=True)
+    conf_s8 = (1.0 - F.interpolate(p_dust_16, size=(h8, w8), mode="bilinear", align_corners=True)).clamp(0.0, 1.0)
+
+    # Exact align_corners=True interval-ratio rescale: 1 s16 cell = (h8 / h16) s8 pixels
+    scale_y = (float(max(h16 - 1, 1)) / float(max(h16, 1))) * (float(max(h8, 1)) / float(max(h8 - 1, 1)))
+    scale_x = (float(max(w16 - 1, 1)) / float(max(w16, 1))) * (float(max(w8, 1)) / float(max(w8 - 1, 1)))
+
+    ys = torch.linspace(-1.0, 1.0, steps=h8, device=prev_prob_s8.device, dtype=torch.float32)
+    xs = torch.linspace(-1.0, 1.0, steps=w8, device=prev_prob_s8.device, dtype=torch.float32)
+    yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+
+    # F.grid_sample expects (x, y) in dim=-1; flow_s8[:, 0] = dy, flow_s8[:, 1] = dx
+    grid_x = (xx.unsqueeze(0) + flow_s8[:, 1] * scale_x).clamp(-1.5, 1.5)
+    grid_y = (yy.unsqueeze(0) + flow_s8[:, 0] * scale_y).clamp(-1.5, 1.5)
+    grid = torch.stack([grid_x, grid_y], dim=-1).contiguous()  # [B, h8, w8, 2]
+
+    # Warp ALL K objects simultaneously in one single kernel launch (K treated as channels)
+    warped = F.grid_sample(
+        prev_prob_s8.float().contiguous(),
+        grid,
+        mode="bilinear",
+        padding_mode="zeros",
+        align_corners=True,
+    )  # [B, K, h8, w8]
+
+    hp_spatial = has_prev.float().view(b, k, 1, 1)
+    warped_bk = (warped * hp_spatial).reshape(bk, 1, h8, w8).contiguous()
+    conf_bk = (conf_s8.expand(b, k, h8, w8) * hp_spatial).reshape(bk, 1, h8, w8).contiguous()
+    return warped_bk, conf_bk
+
+
+class DiscMFBankCorr16(MFBankCorr16):
+    """Wave-15 `MFBankCorr16` + Closed-Form Ridge-LDA & MIRAS-Yaad Huber/ETTT Fast-Weight Matcher."""
+
+    DISC_CHANNELS: int = 6  # [s_cur_tanh, s_anc_tanh, margin_cur_tanh, margin_anc_tanh, p_disc, agree_disc]
+
+    def __init__(
+        self,
+        mem_dim: int = 256,
+        corr_dim: int = 128,
+        disc_dim: int = 64,
+        max_full_tokens: int = 2048,
+    ) -> None:
+        super().__init__(mem_dim=mem_dim, corr_dim=corr_dim, max_full_tokens=max_full_tokens)
+        self.disc_dim = int(disc_dim)
+
+        self.disc_proj = nn.Sequential(
+            nn.Conv2d(mem_dim, self.disc_dim, kernel_size=1, bias=False),
+            LayerNorm2d(self.disc_dim),
+        )
+        # Learnable fast-weight hyperparameters (ALL strictly AdamW, wd=0.0, no Muon!)
+        self.disc_logit_scale = nn.Parameter(torch.tensor(math.log(10.0)))  # exp -> ~10.0
+        self.disc_ridge_raw = nn.Parameter(torch.tensor(-2.0))              # (softplus + 0.02)/D_p -> ~0.0023 @ D_p=64
+        self.disc_eta_raw = nn.Parameter(torch.tensor(-1.4))                # sigmoid * 0.5 -> ~0.10
+        self.disc_el_raw = nn.Parameter(torch.tensor(-1.4))                 # sigmoid * 0.5 -> ~0.10
+        self.disc_huber_raw = nn.Parameter(torch.tensor(0.0))               # softplus + 0.1 -> ~0.79
+        self.disc_q_gamma = nn.Parameter(torch.tensor(0.0))
+        self.disc_out_gamma = nn.Parameter(torch.tensor(0.0))
+        for p in (
+            self.disc_logit_scale,
+            self.disc_ridge_raw,
+            self.disc_eta_raw,
+            self.disc_el_raw,
+            self.disc_huber_raw,
+            self.disc_q_gamma,
+            self.disc_out_gamma,
+        ):
+            p._no_weight_decay = True  # type: ignore[attr-defined]
+            p._no_muon = True  # type: ignore[attr-defined]
+
+        # Strictly original GroupNorm (NEVER RMSNorm2D!)
+        self.disc_q_proj = nn.Sequential(
+            nn.Conv2d(self.DISC_CHANNELS, 32, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(32), 32),
+            nn.GELU(),
+            nn.Conv2d(32, mem_dim, kernel_size=1, bias=False),
+        )
+        self.disc_out_proj = nn.Sequential(
+            nn.Conv2d(self.DISC_CHANNELS, 32, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(32), 32),
+            nn.GELU(),
+            nn.Conv2d(32, mem_dim, kernel_size=1, bias=False),
+        )
+
+    def init_state(
+        self,
+        batch_size: int,
+        num_objects: int,
+        h16: int,
+        w16: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> DiscMFBankCorr16State:
+        base = super().init_state(batch_size, num_objects, h16, w16, device, dtype)
+        return DiscMFBankCorr16State(
+            anchor_phi=base.anchor_phi,
+            anchor_mask=base.anchor_mask,
+            prev_phi=base.prev_phi,
+            prev_mask=base.prev_mask,
+            has_prev=base.has_prev,
+            prev_vis_phi=base.prev_vis_phi,
+            prev_vis_mask=base.prev_vis_mask,
+            has_prev_vis=base.has_prev_vis,
+            prev_vis_age=base.prev_vis_age,
+            disc_w=torch.zeros((batch_size, num_objects, self.disc_dim), device=device, dtype=dtype),
+            disc_b=torch.zeros((batch_size, num_objects, 1), device=device, dtype=dtype),
+            disc_w0=torch.zeros((batch_size, num_objects, self.disc_dim), device=device, dtype=dtype),
+            disc_b0=torch.zeros((batch_size, num_objects, 1), device=device, dtype=dtype),
+            disc_cov_diag=torch.ones((batch_size, num_objects, self.disc_dim), device=device, dtype=dtype),
+            prev_prob_s8=torch.zeros((batch_size, num_objects, max(h16 * 2, 1), max(w16 * 2, 1)), device=device, dtype=dtype),
+        )
+
+    def encode_disc_z(self, f16: torch.Tensor, hc: int, wc: int, st_dtype: torch.dtype) -> torch.Tensor:
+        """Encode `[B, D, H16, W16]` -> unit-L2 `[B, hc*wc, disc_dim]` in `st_dtype`."""
+        b, _, h16, w16 = f16.shape
+        z = self.disc_proj(f16)
+        if (hc, wc) != (h16, w16):
+            z = F.interpolate(z, size=(hc, wc), mode="bilinear", align_corners=False)
+        z_tok = z.reshape(b, self.disc_dim, hc * wc).transpose(1, 2)
+        return _safe_l2_normalize(z_tok.float(), dim=-1).to(dtype=st_dtype).contiguous()
+
+    @staticmethod
+    def _leave_one_out_margin(scores: torch.Tensor, has_vis: torch.Tensor) -> torch.Tensor:
+        """Compute O(K) `scores - max_{j != k, vis} scores_j` with exact padded/unseen invariance."""
+        b, k, nc = scores.shape
+        if k <= 1:
+            return scores
+        s_masked = torch.where(has_vis.unsqueeze(-1), scores, torch.full_like(scores, -1e4))
+        top2_v, top2_i = torch.topk(s_masked, k=2, dim=1)  # [B, 2, N_c]
+        obj_idx = torch.arange(k, device=scores.device).view(1, k, 1)
+        other_max = torch.where(obj_idx == top2_i[:, 0:1], top2_v[:, 1:2], top2_v[:, 0:1])
+        seen_cnt = has_vis.to(dtype=torch.int32).sum(dim=1, keepdim=True)  # [B, 1]
+        has_other = ((seen_cnt - has_vis.to(dtype=torch.int32)) > 0).unsqueeze(-1)  # [B, K, 1]
+        other_max = torch.where(has_other, other_max, torch.zeros_like(other_max))
+        return scores - other_max
+
+    def compute_disc_maps(
+        self,
+        z_cur: torch.Tensor,          # [B, N_c, D_p]
+        state: DiscMFBankCorr16State,
+        hc: int,
+        wc: int,
+        h16: int,
+        w16: int,
+        st_dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Causal read from fast-weight discriminator -> `(disc_2d [BK, 6, H16, W16], p_disc [B, K, N_c])`."""
+        b, nc, dp = z_cur.shape
+        k = state.has_prev_vis.shape[1]
+        bk = b * k
+
+        z_t = z_cur.float().transpose(1, 2).contiguous()  # [B, D_p, N_c]
+        w_cur = state.disc_w.float().contiguous()         # [B, K, D_p]
+        b_cur = state.disc_b.float()                      # [B, K, 1]
+        w0 = state.disc_w0.float().contiguous()           # [B, K, D_p]
+        b0 = state.disc_b0.float()                        # [B, K, 1]
+
+        scale = self.disc_logit_scale.float().exp().clamp(1.0, 25.0)
+        s_cur = scale * (torch.bmm(w_cur, z_t) + b_cur)   # [B, K, N_c]
+        s_anc = scale * (torch.bmm(w0, z_t) + b0)         # [B, K, N_c]
+
+        has_vis = state.has_prev_vis
+        m_cur = self._leave_one_out_margin(s_cur, has_vis)
+        m_anc = self._leave_one_out_margin(s_anc, has_vis)
+
+        p_cur = torch.sigmoid(s_cur)
+        p_anc = torch.sigmoid(s_anc)
+        agree = p_cur * p_anc
+
+        vis_f = has_vis.float().unsqueeze(-1)  # [B, K, 1]
+        disc_tok = torch.stack(
+            [
+                torch.tanh(s_cur * 0.25),
+                torch.tanh(s_anc * 0.25),
+                torch.tanh(m_cur * 0.25),
+                torch.tanh(m_anc * 0.25),
+                p_cur,
+                agree,
+            ],
+            dim=2,
+        ) * vis_f.unsqueeze(2)  # [B, K, 6, N_c]
+
+        disc_2d = disc_tok.reshape(bk, self.DISC_CHANNELS, hc, wc).to(dtype=st_dtype).contiguous()
+        if (hc, wc) != (h16, w16):
+            disc_2d = F.interpolate(disc_2d, size=(h16, w16), mode="bilinear", align_corners=False)
+        if torch.is_grad_enabled():
+            # Guarantee 0 unused DDP parameters even on 1-frame, all-prompt, or all-prompt-dropped clips
+            # when `run_imprint` or `run_online` is gated off (exact +0.0 numerical effect).
+            zero_anchor = 0.0 * (
+                self.disc_ridge_raw
+                + self.disc_huber_raw
+                + self.disc_eta_raw
+                + self.disc_el_raw
+            )
+            disc_2d = disc_2d + zero_anchor.to(dtype=disc_2d.dtype)
+        p_disc_out = (p_cur * vis_f).detach()  # detached hard-negative miner signal for next-step update
+        return disc_2d, p_disc_out
+
+    def fuse_disc_query_and_readout(
+        self,
+        corr_2d: torch.Tensor,
+        extra_2d: torch.Tensor,
+        disc_2d: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Exact Wave-14 `MFBankCorr16` fusion + zero-gated `DiscMFBankCorr16` residual."""
+        q_tok, out_2d = super().fuse_mf_query_and_readout(corr_2d, extra_2d)
+        bk, _, h16, w16 = disc_2d.shape
+        dq_2d = self.disc_q_proj(disc_2d) * self.disc_q_gamma.to(dtype=disc_2d.dtype)
+        dq_tok = dq_2d.reshape(bk, self.mem_dim, h16 * w16).transpose(1, 2)
+        dout_2d = self.disc_out_proj(disc_2d) * self.disc_out_gamma.to(dtype=disc_2d.dtype)
+        return q_tok + dq_tok, out_2d + dout_2d
+
+    def update_fast_weights(
+        self,
+        z_cur: torch.Tensor,          # [B, N_c, D_p]
+        cur_dual: torch.Tensor,       # [B, K, N_c, 2]
+        p_disc_prev: torch.Tensor,    # [B, K, N_c] detached FP32
+        hp_mask: torch.Tensor,        # [B, K] bool
+        is_conf_vis: torch.Tensor,    # [B, K] bool
+        new_seen: torch.Tensor,       # [B, K] bool
+        hc: int,
+        wc: int,
+        state: DiscMFBankCorr16State,
+        st_dtype: torch.dtype,
+        run_imprint: bool = True,
+        run_online: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Closed-form `t=0` Ridge-LDA + 2-step Huber imprint (`run_imprint`) + `t >= 1` Huber/ETTT step (`run_online`)."""
+        if (not run_imprint) and (not run_online):
+            return (
+                state.disc_w.to(dtype=st_dtype),
+                state.disc_b.to(dtype=st_dtype),
+                state.disc_w0.to(dtype=st_dtype),
+                state.disc_b0.to(dtype=st_dtype),
+                state.disc_cov_diag.to(dtype=st_dtype),
+            )
+
+        b, k, nc, _ = cur_dual.shape
+        z_f = z_cur.float().contiguous()          # [B, N_c, D_p]
+        z_t = z_f.transpose(1, 2).contiguous()    # [B, D_p, N_c]
+        m_fg = cur_dual[..., 0].float().clamp(0.0, 1.0).contiguous()  # [B, K, N_c]
+
+        # Build hard negative BG weights: 2.0*other_seen + 1.5*local_5x5_ring + 0.5*global_bg + 1.5*hard_FP
+        m_fg_2d = m_fg.reshape(b, k, hc, wc)
+        other_2d = compute_other_masks(m_fg_2d, new_seen).reshape(b, k, nc)
+        dilated = F.max_pool2d(m_fg_2d.reshape(b * k, 1, hc, wc), kernel_size=5, stride=1, padding=2).reshape(b, k, nc)
+        ring_bg = (dilated - m_fg).clamp(0.0, 1.0) * (1.0 - other_2d).clamp(0.0, 1.0)
+        global_bg = (1.0 - m_fg - other_2d).clamp(0.0, 1.0)
+        hard_fp = (1.0 - m_fg).clamp(0.0, 1.0) * p_disc_prev.float().clamp(0.0, 1.0)
+        w_bg = (2.0 * other_2d + 1.5 * ring_bg + 0.5 * global_bg + 1.5 * hard_fp).clamp_min(0.0).contiguous()
+
+        fg_mass = m_fg.sum(dim=-1, keepdim=True)  # [B, K, 1]
+        bg_mass = w_bg.sum(dim=-1, keepdim=True)  # [B, K, 1]
+        has_both = ((fg_mass > 1e-4) & (bg_mass > 1e-4)).squeeze(-1)  # [B, K] bool
+
+        y_t = 2.0 * m_fg - 1.0  # +1 FG, -1 BG
+        delta = F.softplus(self.disc_huber_raw.float()) + 0.1
+        scale_in = self.disc_logit_scale.float().exp().clamp(1.0, 25.0)
+
+        # --- Path 1: Closed-form Diagonal Ridge-LDA + 2-Step Damped Hard-Negative Huber Imprint (Prompt Frames ONLY!) ---
+        if run_imprint:
+            z_sq = z_f.square().contiguous()
+            m_fg_norm = (m_fg / fg_mass.clamp_min(1e-4)).contiguous()
+            w_bg_norm = (w_bg / bg_mass.clamp_min(1e-4)).contiguous()
+
+            mu_fg = torch.bmm(m_fg_norm, z_f)                                      # [B, K, D_p]
+            mu_bg = torch.bmm(w_bg_norm, z_f)                                      # [B, K, D_p]
+            var_fg = (torch.bmm(m_fg_norm, z_sq) - mu_fg.square()).clamp_min(0.0)  # [B, K, D_p]
+            var_bg = (torch.bmm(w_bg_norm, z_sq) - mu_bg.square()).clamp_min(0.0)  # [B, K, D_p]
+
+            ridge = (F.softplus(self.disc_ridge_raw.float()) + 0.02) / float(self.disc_dim)
+            var_pool = 0.5 * (var_fg + var_bg) + ridge
+            inv_var_raw = 1.0 / var_pool
+            inv_var_0 = (inv_var_raw / inv_var_raw.mean(dim=-1, keepdim=True).clamp_min(1e-4)).clamp(0.1, 10.0)
+
+            w0_cand = _safe_l2_normalize((mu_fg - mu_bg) * inv_var_0, dim=-1)
+            b0_cand = (-0.5 * ((mu_fg + mu_bg) * w0_cand).sum(dim=-1, keepdim=True)).clamp(-2.0, 2.0)
+
+            for _ in range(2):
+                dots0 = torch.bmm(w0_cand.contiguous(), z_t)
+                p0 = scale_in * (dots0 + b0_cand)
+                h_fg = m_fg * torch.sigmoid(-p0 + 1.0)
+                h_bg = w_bg * torch.sigmoid(p0 + 1.0).square()
+                pi0_fg = h_fg / h_fg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
+                pi0_bg = h_bg / h_bg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
+                r0 = torch.tanh(p0 * 0.5) - y_t
+                g0 = (r0 / torch.hypot(r0, delta).clamp_min(1e-6)) * delta
+                wg0 = ((0.5 * pi0_fg + 0.5 * pi0_bg) * g0).contiguous()
+                gw0 = torch.bmm(wg0, z_f) * inv_var_0
+                gw0_step = gw0 * torch.rsqrt(gw0.square().sum(dim=-1, keepdim=True) + 0.0625)
+                w0_cand = _safe_l2_normalize(w0_cand - 0.60 * gw0_step, dim=-1)
+                dots_new = torch.bmm(w0_cand.contiguous(), z_t)
+                s_fg = (m_fg_norm * dots_new).sum(dim=-1, keepdim=True)
+                s_hbg = (pi0_bg * dots_new).sum(dim=-1, keepdim=True)
+                b0_cand = (-0.5 * (s_fg + s_hbg)).clamp(-2.0, 2.0)
+
+            imp_3d = (hp_mask & has_both).unsqueeze(-1)
+            next_w0 = torch.where(imp_3d, w0_cand, state.disc_w0.float())
+            next_b0 = torch.where(imp_3d, b0_cand, state.disc_b0.float())
+            next_cov = torch.where(imp_3d, inv_var_0, state.disc_cov_diag.float())
+        else:
+            imp_3d = None
+            w0_cand = None
+            b0_cand = None
+            next_w0 = state.disc_w0.float()
+            next_b0 = state.disc_b0.float()
+            next_cov = state.disc_cov_diag.float()
+
+        # --- Path 2: Online MIRAS-Yaad Hard-Negative Huber + ETTT Anchor-Elastic step (`run_online`) ---
+        w_cur = state.disc_w.float().contiguous()
+        b_cur = state.disc_b.float()
+        if run_online:
+            pred_t = scale_in * (torch.bmm(w_cur, z_t) + b_cur)  # [B, K, N_c]
+            resid = torch.tanh(pred_t * 0.5) - y_t
+            g_huber = (resid / torch.hypot(resid, delta).clamp_min(1e-6)) * delta
+
+            oh_fg = m_fg * torch.sigmoid(-pred_t + 1.0)
+            oh_bg = w_bg * torch.sigmoid(pred_t + 1.0).square()
+            pi_t = (
+                0.5 * oh_fg / oh_fg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
+                + 0.5 * oh_bg / oh_bg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
+            )
+            wg = (pi_t * g_huber).contiguous()
+            grad_w_raw = torch.bmm(wg, z_f) * state.disc_cov_diag.float()
+            grad_w = grad_w_raw * torch.rsqrt(grad_w_raw.square().sum(dim=-1, keepdim=True) + 0.0625)
+            grad_b = wg.sum(dim=-1, keepdim=True)
+
+            eta = 0.5 * torch.sigmoid(self.disc_eta_raw.float())
+            lam_el = 0.5 * torch.sigmoid(self.disc_el_raw.float())
+
+            w_tilde = w_cur - eta * grad_w - lam_el * (w_cur - state.disc_w0.float())
+            w_step = _safe_l2_normalize(w_tilde, dim=-1)
+            b_step = (b_cur - eta * grad_b - lam_el * (b_cur - state.disc_b0.float())).clamp(-2.0, 2.0)
+
+            vis_3d = (is_conf_vis & has_both).unsqueeze(-1)
+            w_after_vis = torch.where(vis_3d, w_step, w_cur)
+            b_after_vis = torch.where(vis_3d, b_step, b_cur)
+        else:
+            w_after_vis = w_cur
+            b_after_vis = b_cur
+
+        if imp_3d is not None and w0_cand is not None and b0_cand is not None:
+            next_w = torch.where(imp_3d, w0_cand, w_after_vis)
+            next_b = torch.where(imp_3d, b0_cand, b_after_vis)
+        else:
+            next_w = w_after_vis
+            next_b = b_after_vis
+
+        return (
+            next_w.to(dtype=st_dtype),
+            next_b.to(dtype=st_dtype),
+            next_w0.to(dtype=st_dtype),
+            next_b0.to(dtype=st_dtype),
+            next_cov.to(dtype=st_dtype),
+        )
+
+
+class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFCorr16):
+    """Wave-15 Propagator: `DiscMFBankCorr16` + O(HW) `s16->s8` flow-warped prior to `UncIterCorr2Pass`."""
+
+    supports_coarse_logits: bool = True
+
+    def __init__(
+        self,
+        mem_dim: int = 256,
+        num_layers: int = 4,
+        num_heads: int = 8,
+        max_recent_frames: int = 5,
+        num_object_slots: int = 16,
+        corr_dim: int = 128,
+        disc_dim: int = 64,
+        max_corr_tokens: int = 2048,
+        prev_vis_conf_thresh: float = 0.35,
+        prev_vis_min_area: float = 0.20,
+    ) -> None:
+        super().__init__(
+            mem_dim=mem_dim,
+            num_layers=num_layers,
+            num_heads=num_heads,
+            max_recent_frames=max_recent_frames,
+            num_object_slots=num_object_slots,
+            corr_dim=corr_dim,
+            max_corr_tokens=max_corr_tokens,
+            prev_vis_conf_thresh=prev_vis_conf_thresh,
+            prev_vis_min_area=prev_vis_min_area,
+        )
+        self.corr16: DiscMFBankCorr16 = DiscMFBankCorr16(
+            mem_dim=mem_dim,
+            corr_dim=corr_dim,
+            disc_dim=disc_dim,
+            max_full_tokens=max_corr_tokens,
+        )
+
+    def step_from_features(
+        self,
+        f16: torch.Tensor,
+        p8: torch.Tensor,
+        p4: torch.Tensor,
+        out_hw: Tuple[int, int],
+        prompt_mask: Optional[torch.Tensor],
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor],
+        state: Corr16MemAttnState,
+        mask_encoder: SharedMaskValueEncoder,
+        mask_decoder: SharedHighResMaskDecoder,
+        return_aux: bool = False,
+        mem_update_stride: int = 1,
+        has_any_prompt_hint: Optional[bool] = None,
+        has_any_non_prompt_seen_hint: Optional[bool] = None,
+        return_readout: bool = False,
+        return_coarse: bool = False,
+    ) -> Tuple[Any, ...]:
+        b, d, h16, w16 = f16.shape
+        k = has_prompt.shape[1]
+        bk = b * k
+        n = h16 * w16
+
+        if valid_objects is None:
+            valid_objects = torch.ones((b, k), dtype=torch.bool, device=f16.device)
+        else:
+            valid_objects = valid_objects.to(dtype=torch.bool, device=f16.device)
+        hp_mask = has_prompt.to(dtype=torch.bool, device=f16.device) & valid_objects
+
+        if f16.is_cuda and torch.is_autocast_enabled("cuda"):
+            st_dtype = torch.get_autocast_dtype("cuda")
+        elif (not f16.is_cuda) and torch.is_autocast_enabled("cpu"):
+            st_dtype = torch.get_autocast_dtype("cpu")
+        else:
+            st_dtype = f16.dtype
+        f16 = f16.to(dtype=st_dtype)
+        m_st = state.mem_state
+        c_st = state.corr_state
+        assert isinstance(c_st, DiscMFBankCorr16State)
+
+        # 1. Wave-12 AnchorCorr + Wave-14 MFBankCorr16 + Wave-15 OnlineDiscriminativeMatcher
+        phi_cur, hc, wc = self.corr16.encode_phi(f16, st_dtype)
+        nc = hc * wc
+        corr_2d = self.corr16.compute_correspondence_maps(
+            phi_cur=phi_cur, state=c_st, has_seen=m_st.has_seen,
+            hc=hc, wc=wc, h16=h16, w16=w16, st_dtype=st_dtype,
+        )
+        extra_2d = self.corr16.compute_mf_extra_maps(
+            phi_cur=phi_cur, state=c_st,
+            hc=hc, wc=wc, h16=h16, w16=w16, st_dtype=st_dtype,
+        )
+        z_cur = self.corr16.encode_disc_z(f16, hc, wc, st_dtype)
+        disc_2d, p_disc_prev = self.corr16.compute_disc_maps(
+            z_cur=z_cur, state=c_st, hc=hc, wc=wc, h16=h16, w16=w16, st_dtype=st_dtype,
+        )
+        corr_q_tok, corr_out_2d = self.corr16.fuse_disc_query_and_readout(corr_2d, extra_2d, disc_2d)
+
+        # 2. MemAttn Readout + Sensory GRU
+        pos2d = build_2d_sincos_pos_emb(h16, w16, d, f16.device, st_dtype)
+        k_frame = self.key_enc(f16).to(dtype=st_dtype).reshape(b, d, n).transpose(1, 2) + pos2d
+        q_frame = self.query_enc(f16).to(dtype=st_dtype).reshape(b, d, n).transpose(1, 2) + pos2d
+
+        k_bk = k_frame.unsqueeze(1).expand(b, k, n, d)
+        q_bk = q_frame.unsqueeze(1).expand(b, k, n, d).reshape(bk, n, d) + corr_q_tok
+
+        prompt_k = m_st.prompt_k.to(dtype=st_dtype)
+        prompt_v = m_st.prompt_v.to(dtype=st_dtype)
+        fifo_k = m_st.fifo_k.to(dtype=st_dtype)
+        fifo_v = m_st.fifo_v.to(dtype=st_dtype)
+        sensory_cur = m_st.sensory.to(dtype=st_dtype)
+
+        mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k], dim=2)
+        mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v], dim=2)
+        mem_v = mem_v + self.slot_time_emb.to(dtype=st_dtype).unsqueeze(0)
+        slot_valid = torch.cat([m_st.has_seen.unsqueeze(2), m_st.fifo_valid], dim=2)
+
+        any_valid = slot_valid.any(dim=2, keepdim=True)
+        safe_valid = slot_valid.clone()
+        safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
+
+        m_slots = self.max_total_slots
+        mem_k_flat = mem_k.reshape(bk, m_slots * n, d)
+        mem_v_flat = mem_v.reshape(bk, m_slots * n, d)
+        attn_mask = (
+            safe_valid.reshape(bk, m_slots, 1).expand(bk, m_slots, n).reshape(bk, 1, 1, m_slots * n)
+        )
+
+        x = q_bk
+        for layer in self.layers:
+            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
+        x = self.obj_summary(x)
+        readout_2d = x.transpose(1, 2).reshape(bk, d, h16, w16).to(dtype=st_dtype) + corr_out_2d
+
+        sensory_prev = sensory_cur.reshape(bk, d, h16, w16)
+        sensory_cand = self.sensory_gru(readout_2d, sensory_prev).to(dtype=st_dtype)
+        readout_2d = self.sensory_fuse(torch.cat([readout_2d, sensory_cand], dim=1)).to(dtype=st_dtype)
+        readout = readout_2d.reshape(b, k, d, h16, w16)
+
+        # 3. Prompt Injection (0 graph breaks)
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
+            has_any_prompt = True
+        elif prompt_mask is None:
+            has_any_prompt = False
+        elif has_any_prompt_hint is not None:
+            has_any_prompt = has_any_prompt_hint
+        else:
+            has_any_prompt = bool(hp_mask.any().item())
+
+        if prompt_mask is not None and has_any_prompt:
+            p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
+            p_other = compute_other_masks(p_m, valid_objects)
+            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
+            v_prompt = mask_encoder(
+                f16_bk, p_m_bk, p_other.reshape(bk, 1, out_hw[0], out_hw[1])
+            ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
+            prompt_dual = (
+                _dual_area_max_mask(p_m_bk, hc, wc).reshape(b, k, 2, nc).transpose(-2, -1).to(dtype=st_dtype)
+            )
+            hp_spatial = hp_mask[:, :, None, None, None]
+            readout = torch.where(hp_spatial, v_prompt, readout)
+            sensory_after_prompt = torch.where(hp_spatial, v_prompt, sensory_cand.reshape(b, k, d, h16, w16))
+        else:
+            v_prompt = None
+            prompt_dual = None
+            sensory_after_prompt = sensory_cand.reshape(b, k, d, h16, w16)
+
+        # 4. O(HW) s16 -> s8 Flow-Warped Prior + High-Res Mask Decode
+        new_seen = m_st.has_seen | hp_mask
+        h8, w8 = p8.shape[-2], p8.shape[-1]
+        coarse_obj_4: Optional[torch.Tensor] = None
+        if getattr(mask_decoder, "accepts_flow_prior", False):
+            warped_prev_s8, prev_flow_conf_s8 = _warp_prev_mask_s8(
+                prev_prob_s8=c_st.prev_prob_s8,
+                corr_2d=corr_2d,
+                has_prev=c_st.has_prev,
+                h8=h8,
+                w8=w8,
+            )
+            dec_out = mask_decoder(
+                readout=readout, f16=f16, p8=p8, p4=p4, out_hw=out_hw,
+                return_aux=return_aux, valid_objects=valid_objects, seen_objects=new_seen,
+                warped_prev_s8=warped_prev_s8, prev_flow_conf_s8=prev_flow_conf_s8,
+                return_pass1=return_coarse,
+            )
+            if return_coarse:
+                obj_logits, aux_obj_8, coarse_obj_4 = dec_out
+            else:
+                obj_logits, aux_obj_8 = dec_out
+        elif getattr(mask_decoder, "accepts_competition_masks", False):
+            obj_logits, aux_obj_8 = mask_decoder(
+                readout=readout, f16=f16, p8=p8, p4=p4, out_hw=out_hw,
+                return_aux=return_aux, valid_objects=valid_objects, seen_objects=new_seen,
+            )
+        else:
+            obj_logits, aux_obj_8 = mask_decoder(
+                readout=readout, f16=f16, p8=p8, p4=p4, out_hw=out_hw, return_aux=return_aux,
+            )
+        logits = soft_aggregate_logits(obj_logits, valid_objects=valid_objects, seen_objects=new_seen)
+        aux_logits_8 = (
+            soft_aggregate_logits(aux_obj_8, valid_objects=valid_objects, seen_objects=new_seen)
+            if aux_obj_8 is not None
+            else None
+        )
+        coarse_logits_4 = (
+            soft_aggregate_logits(coarse_obj_4, valid_objects=valid_objects, seen_objects=new_seen)
+            if coarse_obj_4 is not None
+            else None
+        )
+
+        # 5. Update Permanent Anchor, FIFO, Occlusion-Frozen `t_prev_vis`, s8 prev_prob & Disc Fast Weights
+        phi_cur_exp = phi_cur.unsqueeze(1).expand(b, k, nc, self.corr16.corr_dim)
+        if v_prompt is not None and prompt_dual is not None:
+            v_prompt_tok = v_prompt.reshape(b, k, d, n).transpose(-2, -1)
+            hp_tok = hp_mask[:, :, None, None]
+            next_prompt_k = torch.where(hp_tok, k_bk, prompt_k)
+            next_prompt_v = torch.where(hp_tok, v_prompt_tok, prompt_v)
+            next_anchor_phi = torch.where(hp_tok, phi_cur_exp, c_st.anchor_phi.to(dtype=st_dtype))
+            next_anchor_mask = torch.where(hp_tok, prompt_dual, c_st.anchor_mask.to(dtype=st_dtype))
+        else:
+            next_prompt_k = prompt_k
+            next_prompt_v = prompt_v
+            next_anchor_phi = c_st.anchor_phi.to(dtype=st_dtype)
+            next_anchor_mask = c_st.anchor_mask.to(dtype=st_dtype)
+
+        probs = torch.softmax(logits.float(), dim=1)[:, 1:].to(dtype=st_dtype)
+        probs_bk = probs.reshape(bk, 1, out_hw[0], out_hw[1])
+        pred_dual = (
+            _dual_area_max_mask(probs_bk, hc, wc).reshape(b, k, 2, nc).transpose(-2, -1).to(dtype=st_dtype)
+        )
+        cur_dual = (
+            torch.where(hp_mask[:, :, None, None], prompt_dual, pred_dual)
+            if prompt_dual is not None
+            else pred_dual
+        )
+        next_prev_mask = torch.where(new_seen[:, :, None, None], cur_dual, c_st.prev_mask.to(dtype=st_dtype))
+
+        # Fixed (2*h16, 2*w16) s8 mask state -> exact 0B state drift on ALL resolutions (even odd 130x214!)
+        h8_st, w8_st = c_st.prev_prob_s8.shape[-2], c_st.prev_prob_s8.shape[-1]
+        cur_full_mask = (
+            torch.where(hp_mask[:, :, None, None], prompt_mask.to(device=f16.device, dtype=torch.float32), probs.float())
+            if (prompt_mask is not None and has_any_prompt)
+            else probs.float()
+        )
+        cur_prob_s8 = F.interpolate(
+            cur_full_mask.reshape(bk, 1, out_hw[0], out_hw[1]),
+            size=(h8_st, w8_st),
+            mode="area",
+        ).reshape(b, k, h8_st, w8_st).to(dtype=st_dtype)
+        next_prev_prob_s8 = torch.where(new_seen[:, :, None, None], cur_prob_s8, c_st.prev_prob_s8.to(dtype=st_dtype))
+
+        # Branchless occlusion-frozen `t_prev_vis` bank + Huber/ETTT fast-weight update
+        max_p = pred_dual[..., 1].float().amax(dim=-1)
+        area_s16 = pred_dual[..., 0].float().sum(dim=-1)
+        is_conf_vis = (
+            new_seen
+            & (~hp_mask)
+            & (max_p >= self.prev_vis_conf_thresh)
+            & (area_s16 >= self.prev_vis_min_area)
+        )
+        do_vis_upd = hp_mask | is_conf_vis
+        vis_upd_tok = do_vis_upd[:, :, None, None]
+        next_prev_vis_phi = torch.where(vis_upd_tok, phi_cur_exp, c_st.prev_vis_phi.to(dtype=st_dtype))
+        next_prev_vis_mask = torch.where(vis_upd_tok, cur_dual, c_st.prev_vis_mask.to(dtype=st_dtype))
+        next_has_prev_vis = c_st.has_prev_vis | do_vis_upd
+        next_prev_vis_age = torch.where(
+            do_vis_upd,
+            torch.zeros_like(c_st.prev_vis_age),
+            (c_st.prev_vis_age + c_st.has_prev_vis.to(dtype=torch.int32)).clamp_max(1000),
+        )
+
+        do_fifo_write = (mem_update_stride <= 1) or (m_st.step_idx % mem_update_stride == 0)
+        non_prompt_seen = new_seen & (~hp_mask)
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
+            has_non_prompt = True
+        elif has_any_non_prompt_seen_hint is not None:
+            has_non_prompt = has_any_non_prompt_seen_hint
+        else:
+            has_non_prompt = bool(non_prompt_seen.any().item())
+
+        next_disc_w, next_disc_b, next_disc_w0, next_disc_b0, next_disc_cov = self.corr16.update_fast_weights(
+            z_cur=z_cur,
+            cur_dual=cur_dual,
+            p_disc_prev=p_disc_prev,
+            hp_mask=hp_mask,
+            is_conf_vis=is_conf_vis,
+            new_seen=new_seen,
+            hc=hc,
+            wc=wc,
+            state=c_st,
+            st_dtype=st_dtype,
+            run_imprint=(prompt_mask is not None and has_any_prompt),
+            run_online=has_non_prompt,
+        )
+
+        if do_fifo_write and has_non_prompt:
+            pred_other = compute_other_masks(probs, valid_objects)
+            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            v_pred = mask_encoder(
+                f16_bk, probs_bk, pred_other.reshape(bk, 1, out_hw[0], out_hw[1])
+            ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
+            v_pred_tok = v_pred.reshape(b, k, d, n).transpose(-2, -1)
+            if self.max_recent_frames > 1:
+                pushed_k = torch.cat([fifo_k[:, :, 1:], k_bk.unsqueeze(2)], dim=2)
+                pushed_v = torch.cat([fifo_v[:, :, 1:], v_pred_tok.unsqueeze(2)], dim=2)
+                pushed_valid = torch.cat(
+                    [m_st.fifo_valid[:, :, 1:], torch.ones((b, k, 1), dtype=torch.bool, device=f16.device)],
+                    dim=2,
+                )
+            else:
+                pushed_k = k_bk.unsqueeze(2)
+                pushed_v = v_pred_tok.unsqueeze(2)
+                pushed_valid = torch.ones((b, k, 1), dtype=torch.bool, device=f16.device)
+            upd_tok = non_prompt_seen[:, :, None, None, None]
+            upd_v = non_prompt_seen[:, :, None]
+            next_fifo_k = torch.where(upd_tok, pushed_k, fifo_k)
+            next_fifo_v = torch.where(upd_tok, pushed_v, fifo_v)
+            next_fifo_valid = torch.where(upd_v, pushed_valid, m_st.fifo_valid)
+        else:
+            next_fifo_k = fifo_k
+            next_fifo_v = fifo_v
+            next_fifo_valid = m_st.fifo_valid
+
+        next_sensory = torch.where(new_seen[:, :, None, None, None], sensory_after_prompt, sensory_cur)
+
+        next_state = Corr16MemAttnState(
+            mem_state=MemAttnState(
+                prompt_k=next_prompt_k.to(dtype=st_dtype),
+                prompt_v=next_prompt_v.to(dtype=st_dtype),
+                fifo_k=next_fifo_k.to(dtype=st_dtype),
+                fifo_v=next_fifo_v.to(dtype=st_dtype),
+                fifo_valid=next_fifo_valid,
+                has_seen=new_seen,
+                sensory=next_sensory.to(dtype=st_dtype),
+                step_idx=m_st.step_idx + 1,
+            ),
+            corr_state=DiscMFBankCorr16State(
+                anchor_phi=next_anchor_phi.to(dtype=st_dtype),
+                anchor_mask=next_anchor_mask.to(dtype=st_dtype),
+                prev_phi=phi_cur.to(dtype=st_dtype),
+                prev_mask=next_prev_mask.to(dtype=st_dtype),
+                has_prev=new_seen,
+                prev_vis_phi=next_prev_vis_phi.to(dtype=st_dtype),
+                prev_vis_mask=next_prev_vis_mask.to(dtype=st_dtype),
+                has_prev_vis=next_has_prev_vis,
+                prev_vis_age=next_prev_vis_age,
+                disc_w=next_disc_w,
+                disc_b=next_disc_b,
+                disc_w0=next_disc_w0,
+                disc_b0=next_disc_b0,
+                disc_cov_diag=next_disc_cov,
+                prev_prob_s8=next_prev_prob_s8,
+            ),
+        )
+        if return_readout and return_coarse:
+            return logits, obj_logits, aux_logits_8, next_state, readout, coarse_logits_4
+        if return_readout:
+            return logits, obj_logits, aux_logits_8, next_state, readout
+        if return_coarse:
+            return logits, obj_logits, aux_logits_8, next_state, coarse_logits_4
+        return logits, obj_logits, aux_logits_8, next_state
+
+    def forward_clip_from_features(
+        self,
+        f16_seq: torch.Tensor,
+        p8_seq: torch.Tensor,
+        p4_seq: torch.Tensor,
+        out_hw: Tuple[int, int],
+        prompt_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor],
+        mask_encoder: SharedMaskValueEncoder,
+        mask_decoder: SharedHighResMaskDecoder,
+        return_aux: bool = True,
+        mem_update_stride: int = 1,
+        state: Optional[Corr16MemAttnState] = None,
+        return_mem_features: bool = False,
+        return_coarse: bool = False,
+    ) -> Tuple[Any, ...]:
+        if not return_coarse:
+            return super().forward_clip_from_features(
+                f16_seq=f16_seq,
+                p8_seq=p8_seq,
+                p4_seq=p4_seq,
+                out_hw=out_hw,
+                prompt_masks=prompt_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                mask_encoder=mask_encoder,
+                mask_decoder=mask_decoder,
+                return_aux=return_aux,
+                mem_update_stride=mem_update_stride,
+                state=state,
+                return_mem_features=return_mem_features,
+            )
+        b, t, _, h16, w16 = f16_seq.shape
+        k = has_prompt.shape[2]
+        if state is None:
+            if f16_seq.is_cuda and torch.is_autocast_enabled("cuda"):
+                st_dtype = torch.get_autocast_dtype("cuda")
+            elif (not f16_seq.is_cuda) and torch.is_autocast_enabled("cpu"):
+                st_dtype = torch.get_autocast_dtype("cpu")
+            else:
+                st_dtype = f16_seq.dtype
+            state = self.init_state(b, k, h16, w16, f16_seq.device, st_dtype)
+
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
+            any_prompt_per_t = [True] * t
+            any_non_prompt_per_t = [True] * t
+        else:
+            if valid_objects is not None:
+                hp_valid = has_prompt.to(dtype=torch.bool) & valid_objects.to(dtype=torch.bool).unsqueeze(1)
+            else:
+                hp_valid = has_prompt.to(dtype=torch.bool)
+            seen_prefix = (hp_valid.to(torch.int32).cumsum(dim=1) > 0) | state.mem_state.has_seen[:, None, :]
+            non_p_all = seen_prefix & (~hp_valid)
+            flags_cpu = (
+                torch.stack([hp_valid.any(dim=(0, 2)), non_p_all.any(dim=(0, 2))], dim=0)
+                .cpu()
+                .tolist()
+            )
+            any_prompt_per_t = [bool(v) for v in flags_cpu[0]]
+            any_non_prompt_per_t = [bool(v) for v in flags_cpu[1]]
+
+        logits_list = []
+        obj_list = []
+        aux_list = []
+        mem_list = []
+        coarse_list = []
+        for idx in range(t):
+            step_out = self.step_from_features(
+                f16=f16_seq[:, idx],
+                p8=p8_seq[:, idx],
+                p4=p4_seq[:, idx],
+                out_hw=out_hw,
+                prompt_mask=prompt_masks[:, idx],
+                has_prompt=has_prompt[:, idx],
+                valid_objects=valid_objects,
+                state=state,
+                mask_encoder=mask_encoder,
+                mask_decoder=mask_decoder,
+                return_aux=return_aux,
+                mem_update_stride=mem_update_stride,
+                has_any_prompt_hint=any_prompt_per_t[idx],
+                has_any_non_prompt_seen_hint=any_non_prompt_per_t[idx],
+                return_readout=return_mem_features,
+                return_coarse=True,
+            )
+            if return_mem_features:
+                logits_t, obj_t, aux_t, state, readout_t, coarse_t = step_out
+                mem_list.append(readout_t)
+            else:
+                logits_t, obj_t, aux_t, state, coarse_t = step_out
+            logits_list.append(logits_t)
+            obj_list.append(obj_t)
+            if aux_t is not None:
+                aux_list.append(aux_t)
+            if coarse_t is not None:
+                coarse_list.append(coarse_t)
+
+        logits_seq = torch.stack(logits_list, dim=1)
+        obj_seq = torch.stack(obj_list, dim=1)
+        aux_seq = torch.stack(aux_list, dim=1) if aux_list else None
+        coarse_seq = torch.stack(coarse_list, dim=1) if coarse_list else None
+        if return_mem_features:
+            mem_seq = torch.stack(mem_list, dim=1)
+            return logits_seq, obj_seq, aux_seq, state, mem_seq, coarse_seq
+        return logits_seq, obj_seq, aux_seq, state, coarse_seq

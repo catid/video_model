@@ -33,15 +33,19 @@ from .components import (
     SharedHighResMaskDecoder,
     SharedMaskValueEncoder,
     SimpleFPNNeck,
+    UncIterCorr2PassMaskDecoder,
 )
 from .temporal_mem_attn import (
     AnchorCorrS16,
     AnchorCorrS16State,
     Corr16MemAttnState,
+    DiscMFBankCorr16,
+    DiscMFBankCorr16State,
     MemAttnState,
     MemAttnStateV2,
     MemoryBankAttentionPropagator,
     MemoryBankAttentionPropagatorCorr16,
+    MemoryBankAttentionPropagatorDiscMFCorr16,
     MemoryBankAttentionPropagatorMFCorr16,
     MemoryBankAttentionPropagatorV2,
     MFBankCorr16,
@@ -106,6 +110,13 @@ WAVE14_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_hgha_mfcorr16_128m",
 )
 
+# Wave 15 Test-Time Discriminative Fast-Weight DiscMFBankCorr16 + UncIterCorr2Pass (~128M ± 2%, strictly causal)
+WAVE15_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_s8_discmf_128m",
+    "vid_vit5_s8_sprint_discmf_128m",
+    "vid_hgha_discmf_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     DISTILL_ARCH_NAMES
@@ -115,6 +126,7 @@ SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     + WAVE12_DISTILL_ARCH_NAMES
     + WAVE13_DISTILL_ARCH_NAMES
     + WAVE14_DISTILL_ARCH_NAMES
+    + WAVE15_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -216,8 +228,17 @@ class CausalVideoDistillVOS(BaseDistillVOS):
         self.neck = neck
         self.feature_encoder = _VideoFeatureEncoder(backbone=backbone, neck=neck, is_isotropic=is_isotropic)
         self.mask_encoder = SharedMaskValueEncoder(mem_dim=mem_dim)
-        if self.decoder_version == "itercorr2":
-            self.mask_decoder: SharedHighResMaskDecoder = IterCorr2PassMaskDecoder(
+        if self.decoder_version == "unc_itercorr2":
+            self.mask_decoder: SharedHighResMaskDecoder = UncIterCorr2PassMaskDecoder(
+                mem_dim=mem_dim,
+                p8_dim=p8_dim,
+                p4_dim=p4_dim,
+                proto8_dim=64,
+                proto4_dim=48,
+                unc_dim=32,
+            )
+        elif self.decoder_version == "itercorr2":
+            self.mask_decoder = IterCorr2PassMaskDecoder(
                 mem_dim=mem_dim,
                 p8_dim=p8_dim,
                 p4_dim=p4_dim,
@@ -262,6 +283,19 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 max_recent_frames=max_recent_frames,
                 num_object_slots=16,
                 corr_dim=128,
+                max_corr_tokens=2048,
+                prev_vis_conf_thresh=0.35,
+                prev_vis_min_area=0.20,
+            )
+        elif self.propagator_version == "discmf16":
+            self.propagator = MemoryBankAttentionPropagatorDiscMFCorr16(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=max_recent_frames,
+                num_object_slots=16,
+                corr_dim=128,
+                disc_dim=64,
                 max_corr_tokens=2048,
                 prev_vis_conf_thresh=0.35,
                 prev_vis_min_area=0.20,
@@ -342,31 +376,61 @@ class CausalVideoDistillVOS(BaseDistillVOS):
     ) -> Dict[str, torch.Tensor]:
         out_hw = (frames.shape[-2], frames.shape[-1])
         f16_seq, p8_seq, p4_seq = self.feature_encoder.forward_clip(frames)
-        prop_out = self.propagator.forward_clip_from_features(
-            f16_seq=f16_seq,
-            p8_seq=p8_seq,
-            p4_seq=p4_seq,
-            out_hw=out_hw,
-            prompt_masks=prompt_masks,
-            has_prompt=has_prompt,
-            valid_objects=valid_objects,
-            mask_encoder=self.mask_encoder,
-            mask_decoder=self.mask_decoder,
-            return_aux=return_aux,
-            mem_update_stride=mem_update_stride,
-            return_mem_features=return_mem_features,
+        want_coarse = bool(
+            return_aux
+            and getattr(self.propagator, "supports_coarse_logits", False)
+            and getattr(self.mask_decoder, "accepts_flow_prior", False)
         )
-        if return_mem_features:
-            logits, obj_logits, aux_logits_8, _, mem_feat_16 = prop_out
+        if want_coarse:
+            prop_out = self.propagator.forward_clip_from_features(
+                f16_seq=f16_seq,
+                p8_seq=p8_seq,
+                p4_seq=p4_seq,
+                out_hw=out_hw,
+                prompt_masks=prompt_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                mask_encoder=self.mask_encoder,
+                mask_decoder=self.mask_decoder,
+                return_aux=return_aux,
+                mem_update_stride=mem_update_stride,
+                return_mem_features=return_mem_features,
+                return_coarse=True,
+            )
+            if return_mem_features:
+                logits, obj_logits, aux_logits_8, _, mem_feat_16, coarse_logits = prop_out
+            else:
+                logits, obj_logits, aux_logits_8, _, coarse_logits = prop_out
+                mem_feat_16 = None
         else:
-            logits, obj_logits, aux_logits_8, _ = prop_out
-            mem_feat_16 = None
+            prop_out = self.propagator.forward_clip_from_features(
+                f16_seq=f16_seq,
+                p8_seq=p8_seq,
+                p4_seq=p4_seq,
+                out_hw=out_hw,
+                prompt_masks=prompt_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                mask_encoder=self.mask_encoder,
+                mask_decoder=self.mask_decoder,
+                return_aux=return_aux,
+                mem_update_stride=mem_update_stride,
+                return_mem_features=return_mem_features,
+            )
+            coarse_logits = None
+            if return_mem_features:
+                logits, obj_logits, aux_logits_8, _, mem_feat_16 = prop_out
+            else:
+                logits, obj_logits, aux_logits_8, _ = prop_out
+                mem_feat_16 = None
         out: Dict[str, torch.Tensor] = {
             "logits": logits,
             "obj_logits": obj_logits,
         }
         if aux_logits_8 is not None:
             out["aux_logits_8"] = aux_logits_8
+        if coarse_logits is not None:
+            out["coarse_logits"] = coarse_logits
         if return_features:
             out["feat_4"] = p4_seq
             out["feat_8"] = p8_seq
@@ -433,31 +497,61 @@ class Windowed3DVideoDistillVOS(BaseDistillVOS):
     ) -> Dict[str, torch.Tensor]:
         out_hw = (frames.shape[-2], frames.shape[-1])
         f16_seq, p8_seq, p4_seq = self.feature_encoder.forward_clip(frames)
-        prop_out = self.propagator.forward_clip_from_features(
-            f16_seq=f16_seq,
-            p8_seq=p8_seq,
-            p4_seq=p4_seq,
-            out_hw=out_hw,
-            prompt_masks=prompt_masks,
-            has_prompt=has_prompt,
-            valid_objects=valid_objects,
-            mask_encoder=self.mask_encoder,
-            mask_decoder=self.mask_decoder,
-            return_aux=return_aux,
-            mem_update_stride=mem_update_stride,
-            return_mem_features=return_mem_features,
+        want_coarse = bool(
+            return_aux
+            and getattr(self.propagator, "supports_coarse_logits", False)
+            and getattr(self.mask_decoder, "accepts_flow_prior", False)
         )
-        if return_mem_features:
-            logits, obj_logits, aux_logits_8, _, mem_feat_16 = prop_out
+        if want_coarse:
+            prop_out = self.propagator.forward_clip_from_features(
+                f16_seq=f16_seq,
+                p8_seq=p8_seq,
+                p4_seq=p4_seq,
+                out_hw=out_hw,
+                prompt_masks=prompt_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                mask_encoder=self.mask_encoder,
+                mask_decoder=self.mask_decoder,
+                return_aux=return_aux,
+                mem_update_stride=mem_update_stride,
+                return_mem_features=return_mem_features,
+                return_coarse=True,
+            )
+            if return_mem_features:
+                logits, obj_logits, aux_logits_8, _, mem_feat_16, coarse_logits = prop_out
+            else:
+                logits, obj_logits, aux_logits_8, _, coarse_logits = prop_out
+                mem_feat_16 = None
         else:
-            logits, obj_logits, aux_logits_8, _ = prop_out
-            mem_feat_16 = None
+            prop_out = self.propagator.forward_clip_from_features(
+                f16_seq=f16_seq,
+                p8_seq=p8_seq,
+                p4_seq=p4_seq,
+                out_hw=out_hw,
+                prompt_masks=prompt_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                mask_encoder=self.mask_encoder,
+                mask_decoder=self.mask_decoder,
+                return_aux=return_aux,
+                mem_update_stride=mem_update_stride,
+                return_mem_features=return_mem_features,
+            )
+            coarse_logits = None
+            if return_mem_features:
+                logits, obj_logits, aux_logits_8, _, mem_feat_16 = prop_out
+            else:
+                logits, obj_logits, aux_logits_8, _ = prop_out
+                mem_feat_16 = None
         out: Dict[str, torch.Tensor] = {
             "logits": logits,
             "obj_logits": obj_logits,
         }
         if aux_logits_8 is not None:
             out["aux_logits_8"] = aux_logits_8
+        if coarse_logits is not None:
+            out["coarse_logits"] = coarse_logits
         if return_features:
             out["feat_4"] = p4_seq
             out["feat_8"] = p8_seq
@@ -708,9 +802,12 @@ def build_distill_vos_model(
         "vid_vit5_s8_hgha_itercorr_128m",
         "vid_vit5_s8_mfcorr16_128m",
         "vid_vit5_s8_sprint_mfcorr16_128m",
+        "vid_vit5_s8_discmf_128m",
+        "vid_vit5_s8_sprint_discmf_128m",
     ):
         is_hgha = arch_name in ("vid_vit5_s8_hgha_corr16_128m", "vid_vit5_s8_hgha_itercorr_128m")
-        is_sprint = arch_name == "vid_vit5_s8_sprint_mfcorr16_128m"
+        is_sprint = arch_name in ("vid_vit5_s8_sprint_mfcorr16_128m", "vid_vit5_s8_sprint_discmf_128m")
+        is_discmf = arch_name in ("vid_vit5_s8_discmf_128m", "vid_vit5_s8_sprint_discmf_128m")
         is_mfcorr = arch_name in ("vid_vit5_s8_mfcorr16_128m", "vid_vit5_s8_sprint_mfcorr16_128m")
         is_itercorr = arch_name in (
             "vid_vit5_s8_itercorr_128m",
@@ -720,13 +817,20 @@ def build_distill_vos_model(
         )
         if arch_name == "vid_vit5_s8_hhha_128m":
             prop_ver = "v1"
+        elif is_discmf:
+            prop_ver = "discmf16"
         elif is_mfcorr:
             prop_ver = "mfcorr16"
         else:
             prop_ver = "corr16"
-        dec_ver = "itercorr2" if is_itercorr else "v1"
+        if is_discmf:
+            dec_ver = "unc_itercorr2"
+        elif is_itercorr:
+            dec_ver = "itercorr2"
+        else:
+            dec_ver = "v1"
         if is_sprint:
-            # Wave-14 SPRINT 2H:2G:4A (Prompt-Pinned AsymKV stride=2): hidden=2688 (42x64) -> ~128.02M exact!
+            # Wave-14/15 SPRINT 2H:2G:4A (Prompt-Pinned AsymKV stride=2): hidden=2688 (42x64) -> 128.02M / 128.13M exact!
             block_pattern: Tuple[str, ...] = ("H_st", "G_st", "A_asym", "A_asym")
             mlp_ratio = 3.5
         elif is_hgha:
@@ -807,19 +911,32 @@ def build_distill_vos_model(
             mem_num_layers=mem_num_layers,
         )
 
-    if arch_name in ("vid_hhha_memv2_128m", "vid_hhha_corr16_128m", "vid_hgha_corr16_128m", "vid_hgha_mfcorr16_128m"):
+    if arch_name in (
+        "vid_hhha_memv2_128m",
+        "vid_hhha_corr16_128m",
+        "vid_hgha_corr16_128m",
+        "vid_hgha_mfcorr16_128m",
+        "vid_hgha_discmf_128m",
+    ):
         spec_key = (
             "vid_hgha_trihybrid_128m"
-            if arch_name in ("vid_hgha_corr16_128m", "vid_hgha_mfcorr16_128m")
+            if arch_name in ("vid_hgha_corr16_128m", "vid_hgha_mfcorr16_128m", "vid_hgha_discmf_128m")
             else "vid_hhha_st_heavy_128m"
         )
         if arch_name == "vid_hhha_memv2_128m":
             prop_ver = "v2"
+        elif arch_name == "vid_hgha_discmf_128m":
+            prop_ver = "discmf16"
         elif arch_name == "vid_hgha_mfcorr16_128m":
             prop_ver = "mfcorr16"
         else:
             prop_ver = "corr16"
-        dec_ver = "itercorr2" if arch_name == "vid_hgha_mfcorr16_128m" else "v1"
+        if arch_name == "vid_hgha_discmf_128m":
+            dec_ver = "unc_itercorr2"
+        elif arch_name == "vid_hgha_mfcorr16_128m":
+            dec_ver = "itercorr2"
+        else:
+            dec_ver = "v1"
         spec = _PYRAMID_SPECS[spec_key]
         backbone = VideoHybridPyramidBackbone(
             dims=spec["dims"],

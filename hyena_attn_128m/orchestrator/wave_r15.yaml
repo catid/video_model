@@ -1,0 +1,402 @@
+# Round 15 Wave Manifest — Part A: 4G Grand Championship & 448x768 Teacher-Anchored Champion Polish + Part B: 45m 2G Wave-15 Discovery (#432)
+# - All 6 runs / 16 Blackwell GPUs launched simultaneously with strict hardware-tier matching:
+#     * Part A (2x 4-GPU maxq_4g, eff_bs=16):
+#         - foureyes_4g (90m / 5400s, val=1800s): SPRINT + DiscMFBankCorr16 + UncIterCorr2Pass from-scratch Grand Champion
+#         - ripper_4g   (75m / 4500s, val=1500s): 70.21% R14 #1 -> vid_hgha_discmf_128m @ 448x768 Teacher-Anchored Polish!
+#     * Part B (4x 2-GPU, 45m / 2700s, val=900s, eff_bs=8): acorn_a, cashew_a, work_a, loki_a
+# - Dataset: train_distill_v2_clips.json (dataset-2026.11.27.71, 29,460 clips, dataset_weights: null -> recommended).
+# - Eval continuity: eval.hmm_bayes=false, eval.tta_hflip=false, train.channels_last=false on all 6/6 runs.
+
+waves:
+  round15:
+    # =========================================================================
+    # Part A — Group r15_champ_maxq4g (2x 4-GPU maxq_4g, eff_bs=16)
+    # =========================================================================
+    - run_id: r15_champ_sprint_discmf_4g
+      group: r15_champ_maxq4g
+      slot: foureyes_4g
+      arch: vid_vit5_s8_sprint_discmf_128m
+      config: configs/vid_vit5_s8_sprint_discmf_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 5400
+      val_every_sec: 1800
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          temporal_stride_mix: true
+          tiny_zoom_prob: 0.20
+          scale_jitter_prob: 0.25
+          prompt_part_drop_prob: 0.10
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          empty_max_logit_weight: 0.30
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 6.0e-4
+          muon_lr: 2.2e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          muon_scale_mode: spectral
+          adamw_cautious: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          channels_last: false
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+          tta_hflip: false
+
+    - run_id: r15_stage2_448_champ_hgha_4g
+      group: r15_champ_maxq4g
+      slot: ripper_4g
+      arch: vid_hgha_discmf_128m
+      config: configs/vid_hgha_discmf_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 4500
+      val_every_sec: 1500
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          crop_h: 448
+          crop_w: 768
+          temporal_stride_mix: true
+          tiny_zoom_prob: 0.20
+          scale_jitter_prob: 0.25
+          prompt_part_drop_prob: 0.10
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [448, 768]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          empty_max_logit_weight: 0.30
+          teacher_stop_frac: 0.50
+        train:
+          init_from: /home/catid/distill_vos_env/runs/r14_champ_hgha_mfcorr16_4g/best.ckpt
+          init_strict: false
+          freeze_backbone_frac: 0.10
+          optimizer: muon
+          lr: 3.0e-4
+          muon_lr: 5.5e-4
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          muon_scale_mode: mup
+          adamw_cautious: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.40
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 2
+          grad_accum: 2
+          stage1_batch_size: 2
+          stage1_grad_accum: 2
+          channels_last: false
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: false
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+          tta_hflip: false
+
+    # =========================================================================
+    # Part B — Group r15_arch_server (2x IDENTICAL server_2g, 45m / 2700s, wd=0.05/0.05)
+    # Exact 1-Var DiscMFBankCorr16 + UncIterCorr2Pass vs R14 acorn_a (66.67%) & cashew_a (66.81%)
+    # =========================================================================
+    - run_id: r15_vit5_s8_discmf_srv
+      group: r15_arch_server
+      slot: acorn_a
+      arch: vid_vit5_s8_discmf_128m
+      config: configs/vid_vit5_s8_discmf_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.05
+          muon_weight_decay: 0.05
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          channels_last: false
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+          tta_hflip: false
+
+    - run_id: r15_vit5_s8_sprint_discmf_srv
+      group: r15_arch_server
+      slot: cashew_a
+      arch: vid_vit5_s8_sprint_discmf_128m
+      config: configs/vid_vit5_s8_sprint_discmf_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.05
+          muon_weight_decay: 0.05
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          channels_last: false
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+          tta_hflip: false
+
+    # =========================================================================
+    # Part B — Group r15_stage2_teacher_ws (1x ws_2g, 45m / 2700s, 448x768 Teacher-Anchored)
+    # Direct Comparison vs R14 work_a Pure-GT 448x768 Warm-Start (67.98%)
+    # =========================================================================
+    - run_id: r15_stage2_448_teacher_ws
+      group: r15_stage2_teacher_ws
+      slot: work_a
+      arch: vid_vit5_s8_mfcorr16_128m
+      config: configs/vid_vit5_s8_mfcorr16_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          crop_h: 448
+          crop_w: 768
+          temporal_stride_mix: true
+          tiny_zoom_prob: 0.20
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [448, 768]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          empty_max_logit_weight: 0.30
+          teacher_stop_frac: 0.50
+        train:
+          init_from: /home/catid/distill_vos_env/runs/r13_vit5_s8_corr16_clean_ws/best.ckpt
+          init_strict: false
+          freeze_backbone_frac: 0.15
+          optimizer: muon
+          lr: 3.0e-4
+          muon_lr: 4.5e-4
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          adamw_cautious: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.40
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 2
+          grad_accum: 2
+          stage1_batch_size: 2
+          stage1_grad_accum: 2
+          channels_last: false
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: false
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+          tta_hflip: false
+
+    # =========================================================================
+    # Part B — Group r15_ablate_maxq (1x maxq_2g, 45m / 2700s, wd=0.01/0.01)
+    # Wave-15 Synth-Occlusion (0.25) + Aux-Pass1 (0.25, unc_boost=2.0) on SPRINT+DiscMF
+    # =========================================================================
+    - run_id: r15_sprint_discmf_synthocc_auxp1_maxq
+      group: r15_ablate_maxq
+      slot: loki_a
+      arch: vid_vit5_s8_sprint_discmf_128m
+      config: configs/vid_vit5_s8_sprint_discmf_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          temporal_stride_mix: true
+          tiny_zoom_prob: 0.20
+          synth_occlusion_prob: 0.25
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          empty_max_logit_weight: 0.30
+          aux_pass1_weight: 0.25
+          aux_pass1_unc_boost: 2.0
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          adamw_cautious: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          channels_last: false
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+          tta_hflip: false

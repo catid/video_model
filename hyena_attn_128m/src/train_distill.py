@@ -1569,7 +1569,9 @@ def main() -> None:
     parser.add_argument("--stage-mem-start", type=float, default=None, help="3-stage progressive mem KD transition frac")
     parser.add_argument("--teacher-stop-frac", type=float, default=None)
     parser.add_argument("--teacher-features-only", type=int, default=None)
+    parser.add_argument("--teacher-hw", nargs=2, type=int, default=None, metavar=("H", "W"), help="Override SAM-2.1 teacher input resolution H W (e.g. 448 768)")
     parser.add_argument("--teacher-s8-weight", type=float, default=None, help="Zero-extra-FLOP SAM-2.1 high-res s8 KD weight (default 0.0)")
+    parser.add_argument("--img-size", nargs=2, type=int, default=None, metavar=("H", "W"), help="Override training crop resolution H W (e.g. 448 768)")
     parser.add_argument("--stage2-img-size", nargs=2, type=int, default=None, metavar=("H", "W"), help="Post-teacher Stage-2 resolution H W (e.g. 448 768)")
     parser.add_argument("--stage2-num-frames", type=int, default=None, help="Post-teacher Stage-2 clip length T (e.g. 12; >= 4)")
     parser.add_argument("--stage2-batch-size", type=int, default=None, help="Optional post-teacher Stage-2 per-GPU microbatch size")
@@ -1582,6 +1584,7 @@ def main() -> None:
     parser.add_argument("--tiny-zoom-prob", type=float, default=None, help="Opt-in tiny-target 1.35-1.80x zoom-in prob (default 0.0)")
     parser.add_argument("--scale-jitter-prob", type=float, default=None, help="Opt-in Causal ROI-Zoom / wide scale-jitter prob (default 0.0)")
     parser.add_argument("--prompt-part-drop-prob", type=float, default=None, help="Opt-in tiny-guarded frame-0 prompt outer-slice drop prob (default 0.0)")
+    parser.add_argument("--synth-occlusion-prob", type=float, default=None, help="Opt-in Wave-15 realistic mid-clip distractor-patch occlusion & re-entry prob (default 0.0)")
     parser.add_argument("--random-occlude-prob", type=float, default=None, help="GPU non-prompt frame occlusion prob")
     parser.add_argument("--empty-max-logit-weight", type=float, default=None, help="Opt-in empty-frame max-logit calibration weight (default 0.0)")
     parser.add_argument("--empty-max-logit-margin", type=float, default=None, help="Empty-frame max-logit softplus margin (default 1.0)")
@@ -1589,6 +1592,8 @@ def main() -> None:
     parser.add_argument("--boundary-kernel", type=int, default=None, help="Morphological boundary-band odd kernel size (default 5)")
     parser.add_argument("--tiny-obj-loss-boost", type=float, default=None, help="Opt-in small-object (<2.5%% area) GT loss boost cap (default 1.0)")
     parser.add_argument("--tiny-obj-area-thresh", type=float, default=None, help="Small-object area threshold for loss boost (default 0.025)")
+    parser.add_argument("--aux-pass1-weight", type=float, default=None, help="Opt-in Wave-15 Pass-1 coarse-mask & margin-uncertainty aux loss weight (default 0.0)")
+    parser.add_argument("--aux-pass1-unc-boost", type=float, default=None, help="Wave-15 Pass-1 margin-uncertainty BCE focus boost (default 2.0)")
     parser.add_argument("--eval-hmm-bayes", action="store_true", help="Enable zero-train-cost HMM-Bayes temporal gating at evaluation")
     parser.add_argument("--hmm-stay-prob", type=float, default=None, help="HMM-Bayes self-transition stay_prob (default 0.80)")
     parser.add_argument("--hmm-gamma", type=float, default=None, help="HMM-Bayes probability-product exponent gamma (default 0.50)")
@@ -1691,8 +1696,13 @@ def main() -> None:
         cfg["loss"]["teacher_stop_frac"] = float(args.teacher_stop_frac)
     if args.teacher_features_only is not None:
         cfg["teacher"]["features_only"] = bool(args.teacher_features_only)
+    if args.teacher_hw is not None:
+        cfg["teacher"]["teacher_hw"] = [int(args.teacher_hw[0]), int(args.teacher_hw[1])]
     if args.teacher_s8_weight is not None:
         cfg["loss"]["teacher_s8_weight"] = float(args.teacher_s8_weight)
+    if args.img_size is not None:
+        cfg["data"]["crop_h"] = int(args.img_size[0])
+        cfg["data"]["crop_w"] = int(args.img_size[1])
     if args.stage2_img_size is not None:
         cfg["data"]["stage2_img_size"] = [int(args.stage2_img_size[0]), int(args.stage2_img_size[1])]
     if args.stage2_num_frames is not None:
@@ -1717,6 +1727,8 @@ def main() -> None:
         cfg["data"]["scale_jitter_prob"] = float(args.scale_jitter_prob)
     if args.prompt_part_drop_prob is not None:
         cfg["data"]["prompt_part_drop_prob"] = float(args.prompt_part_drop_prob)
+    if args.synth_occlusion_prob is not None:
+        cfg["data"]["synth_occlusion_prob"] = float(args.synth_occlusion_prob)
     if args.random_occlude_prob is not None:
         cfg["data"]["random_occlude_prob"] = float(args.random_occlude_prob)
     if args.empty_max_logit_weight is not None:
@@ -1731,6 +1743,10 @@ def main() -> None:
         cfg["loss"]["tiny_obj_loss_boost"] = float(args.tiny_obj_loss_boost)
     if args.tiny_obj_area_thresh is not None:
         cfg["loss"]["tiny_obj_area_thresh"] = float(args.tiny_obj_area_thresh)
+    if args.aux_pass1_weight is not None:
+        cfg["loss"]["aux_pass1_weight"] = float(args.aux_pass1_weight)
+    if args.aux_pass1_unc_boost is not None:
+        cfg["loss"]["aux_pass1_unc_boost"] = float(args.aux_pass1_unc_boost)
     if args.eval_hmm_bayes:
         cfg["eval"]["hmm_bayes"] = True
     if args.hmm_stay_prob is not None:
@@ -1994,6 +2010,7 @@ def main() -> None:
     tiny_zoom_prob = float(d_cfg.get("tiny_zoom_prob", 0.0))
     scale_jitter_prob = float(d_cfg.get("scale_jitter_prob", 0.0))
     prompt_part_drop_prob = float(d_cfg.get("prompt_part_drop_prob", 0.0))
+    synth_occlusion_prob = float(d_cfg.get("synth_occlusion_prob", 0.0))
     empty_max_logit_weight = float(l_cfg.get("empty_max_logit_weight", 0.0))
     empty_max_logit_margin = float(l_cfg.get("empty_max_logit_margin", 1.0))
     empty_topk_pixels = int(l_cfg.get("empty_topk_pixels", 1024))
@@ -2001,6 +2018,8 @@ def main() -> None:
     boundary_kernel = int(l_cfg.get("boundary_kernel", 5))
     tiny_obj_loss_boost = float(l_cfg.get("tiny_obj_loss_boost", 1.0))
     tiny_obj_area_thresh = float(l_cfg.get("tiny_obj_area_thresh", 0.025))
+    aux_pass1_weight = float(l_cfg.get("aux_pass1_weight", 0.0))
+    aux_pass1_unc_boost = float(l_cfg.get("aux_pass1_unc_boost", 2.0))
     eval_hmm_bayes = bool(e_cfg.get("hmm_bayes", False))
     hmm_stay_prob = float(e_cfg.get("hmm_stay_prob", 0.80))
     hmm_gamma = float(e_cfg.get("hmm_gamma", 0.50))
@@ -2067,6 +2086,8 @@ def main() -> None:
             w12_parts.append(f"scale_jitter={scale_jitter_prob:g}")
         if prompt_part_drop_prob > 0.0:
             w12_parts.append(f"prompt_drop={prompt_part_drop_prob:g}")
+        if synth_occlusion_prob > 0.0:
+            w12_parts.append(f"synth_occ={synth_occlusion_prob:g}")
         if temporal_stride_mix:
             w12_parts.append("stride_mix=1")
         if freeze_backbone_frac > 0.0:
@@ -2077,6 +2098,8 @@ def main() -> None:
             w12_parts.append(f"bnd_w={boundary_loss_weight:g}(k={boundary_kernel})")
         if tiny_obj_loss_boost > 1.0:
             w12_parts.append(f"tiny_boost={tiny_obj_loss_boost:g}")
+        if aux_pass1_weight > 0.0:
+            w12_parts.append(f"aux_p1={aux_pass1_weight:g}(u={aux_pass1_unc_boost:g})")
         if eff_adamw_cautious:
             w12_parts.append("cautious_adamw=1")
         if eval_hmm_bayes:
@@ -2154,6 +2177,8 @@ def main() -> None:
         boundary_kernel=boundary_kernel,
         tiny_obj_loss_boost=tiny_obj_loss_boost,
         tiny_obj_area_thresh=tiny_obj_area_thresh,
+        aux_pass1_weight=aux_pass1_weight,
+        aux_pass1_unc_boost=aux_pass1_unc_boost,
         feat_weight=float(l_cfg.get("feat_weight", 1.0)),
         feat_schedule=str(l_cfg.get("feat_schedule", "cosine")),
         feat_min_ratio=float(l_cfg.get("feat_min_ratio", 0.2)),
@@ -2332,6 +2357,24 @@ def main() -> None:
         elif prompt_part_drop_prob > 0.0:
             raise TypeError(
                 "data.prompt_part_drop_prob > 0 requested, but VOSTrainClipDataset does not support prompt_part_drop_prob"
+            )
+        if "synth_occlusion_prob" in ds_sig:
+            ds_kwargs["synth_occlusion_prob"] = synth_occlusion_prob
+            if d_cfg.get("synth_occlusion_len_range") is not None and "synth_occlusion_len_range" in ds_sig:
+                r = d_cfg["synth_occlusion_len_range"]
+                ds_kwargs["synth_occlusion_len_range"] = (int(r[0]), int(r[1]))
+            if d_cfg.get("synth_occlusion_full_prob") is not None and "synth_occlusion_full_prob" in ds_sig:
+                ds_kwargs["synth_occlusion_full_prob"] = float(d_cfg["synth_occlusion_full_prob"])
+            if (
+                d_cfg.get("synth_occlusion_cross_video_prob") is not None
+                and "synth_occlusion_cross_video_prob" in ds_sig
+            ):
+                ds_kwargs["synth_occlusion_cross_video_prob"] = float(
+                    d_cfg["synth_occlusion_cross_video_prob"]
+                )
+        elif synth_occlusion_prob > 0.0:
+            raise TypeError(
+                "data.synth_occlusion_prob > 0 requested, but VOSTrainClipDataset does not support synth_occlusion_prob"
             )
         ds = VOSTrainClipDataset(**ds_kwargs)
         samp = (
@@ -2539,6 +2582,7 @@ def main() -> None:
     running_bce_t = torch.zeros((), device=device, dtype=torch.float64)
     running_empty_t = torch.zeros((), device=device, dtype=torch.float64)
     running_boundary_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_aux_pass1_t = torch.zeros((), device=device, dtype=torch.float64)
     running_feat_t = torch.zeros((), device=device, dtype=torch.float64)
     running_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
     running_s8_feat_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -2775,6 +2819,7 @@ def main() -> None:
         step_bce_t = torch.zeros((), device=device, dtype=torch.float64)
         step_empty_t = torch.zeros((), device=device, dtype=torch.float64)
         step_boundary_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_aux_pass1_t = torch.zeros((), device=device, dtype=torch.float64)
         step_feat_t = torch.zeros((), device=device, dtype=torch.float64)
         step_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
         step_s8_feat_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -2883,6 +2928,7 @@ def main() -> None:
             step_bce_t.add_(loss_dict["loss_bce"].detach().double(), alpha=inv_ga)
             step_empty_t.add_(loss_dict["loss_empty"].detach().double(), alpha=inv_ga)
             step_boundary_t.add_(loss_dict["loss_boundary"].detach().double(), alpha=inv_ga)
+            step_aux_pass1_t.add_(loss_dict["loss_aux_pass1"].detach().double(), alpha=inv_ga)
             step_feat_t.add_(loss_dict["loss_feat"].detach().double(), alpha=inv_ga)
             step_aux_feat_t.add_(loss_dict["loss_aux_feat"].detach().double(), alpha=inv_ga)
             step_s8_feat_t.add_(loss_dict["loss_s8_feat"].detach().double(), alpha=inv_ga)
@@ -2919,6 +2965,7 @@ def main() -> None:
             running_bce_t.add_(step_bce_t)
             running_empty_t.add_(step_empty_t)
             running_boundary_t.add_(step_boundary_t)
+            running_aux_pass1_t.add_(step_aux_pass1_t)
             running_feat_t.add_(step_feat_t)
             running_aux_feat_t.add_(step_aux_feat_t)
             running_s8_feat_t.add_(step_s8_feat_t)
@@ -3064,6 +3111,7 @@ def main() -> None:
                 "loss_bce": round(float(running_bce_t.item()) / denom, 5),
                 "loss_empty": round(float(running_empty_t.item()) / denom, 5),
                 "loss_boundary": round(float(running_boundary_t.item()) / denom, 5),
+                "loss_aux_pass1": round(float(running_aux_pass1_t.item()) / denom, 5),
                 "loss_feat": round(float(running_feat_t.item()) / denom, 5),
                 "loss_aux_feat": round(float(running_aux_feat_t.item()) / denom, 5),
                 "loss_s8_feat": round(float(running_s8_feat_t.item()) / denom, 5),
@@ -3086,9 +3134,10 @@ def main() -> None:
                 s8_log = f" s8f={rec['loss_s8_feat']:.4f}" if s8_projector is not None else ""
                 emp_log = f" emp={rec['loss_empty']:.4f}" if empty_max_logit_weight > 0.0 else ""
                 bnd_log = f" bnd={rec['loss_boundary']:.4f}" if boundary_loss_weight > 0.0 else ""
+                p1_log = f" p1={rec['loss_aux_pass1']:.4f}" if aux_pass1_weight > 0.0 else ""
                 print(
                     f"[step {global_step:6d} | {budget_str} | S{cur_stage}] "
-                    f"loss={rec['loss']:.4f} (gt={rec['loss_gt']:.4f}{emp_log}{bnd_log} feat={rec['loss_feat']:.4f}{aux_log}{s8_log} "
+                    f"loss={rec['loss']:.4f} (gt={rec['loss_gt']:.4f}{emp_log}{bnd_log}{p1_log} feat={rec['loss_feat']:.4f}{aux_log}{s8_log} "
                     f"lkd={rec['loss_logit_kd']:.4f} aff={rec['loss_affinity']:.4f}) "
                     f"lr={cur_lr:.2e} gn={last_grad_norm:.2f} {it_s:.2f} it/s ({clips_s:.1f} clips/s) "
                     f"vram={peak_gb:.1f}G"
@@ -3100,6 +3149,7 @@ def main() -> None:
             running_bce_t.zero_()
             running_empty_t.zero_()
             running_boundary_t.zero_()
+            running_aux_pass1_t.zero_()
             running_feat_t.zero_()
             running_aux_feat_t.zero_()
             running_s8_feat_t.zero_()
@@ -3117,6 +3167,7 @@ def main() -> None:
             running_bce_t.zero_()
             running_empty_t.zero_()
             running_boundary_t.zero_()
+            running_aux_pass1_t.zero_()
             running_feat_t.zero_()
             running_aux_feat_t.zero_()
             running_s8_feat_t.zero_()
@@ -3502,6 +3553,12 @@ def main() -> None:
             "teacher_compile_mode": teacher_compile_mode,
             "aux_teacher_compile_mode": aux_teacher_compile_mode if had_aux_teacher else "none",
             "teacher_features_only": effective_teacher_features_only,
+            "teacher_hw": (
+                list(getattr(getattr(teacher, "_orig_mod", teacher), "teacher_hw", None))
+                if (teacher is not None and getattr(getattr(teacher, "_orig_mod", teacher), "teacher_hw", None) is not None)
+                else (list(teacher_cfg.get("teacher_hw")) if isinstance(teacher_cfg.get("teacher_hw"), (list, tuple)) else None)
+            ),
+            "crop_hw": list(crop_hw),
             "teacher_stop_frac": round(teacher_stop_frac, 4),
             "stage_mem_start": None if stage_mem_start is None else round(stage_mem_start, 4),
             "logit_schedule": str(l_cfg.get("logit_schedule", "constant")),
@@ -3511,6 +3568,7 @@ def main() -> None:
             "tiny_zoom_prob": round(tiny_zoom_prob, 4),
             "scale_jitter_prob": round(scale_jitter_prob, 4),
             "prompt_part_drop_prob": round(prompt_part_drop_prob, 4),
+            "synth_occlusion_prob": round(synth_occlusion_prob, 4),
             "random_occlude_prob": round(random_occlude_prob, 4),
             "empty_max_logit_weight": round(empty_max_logit_weight, 4),
             "empty_max_logit_margin": round(empty_max_logit_margin, 4),
@@ -3518,6 +3576,8 @@ def main() -> None:
             "boundary_kernel": boundary_kernel,
             "tiny_obj_loss_boost": round(tiny_obj_loss_boost, 4),
             "tiny_obj_area_thresh": round(tiny_obj_area_thresh, 4),
+            "aux_pass1_weight": round(aux_pass1_weight, 4),
+            "aux_pass1_unc_boost": round(aux_pass1_unc_boost, 4),
             "eval_hmm_bayes": eval_hmm_bayes,
             "hmm_stay_prob": round(hmm_stay_prob, 4),
             "hmm_gamma": round(hmm_gamma, 4),

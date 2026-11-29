@@ -1,0 +1,36 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_hgha_discmf_128m (129.04M params)
+# Wave-15 4-Stage Multi-Width Tri-Hybrid Pyramid (dims=(128,256,576,896), H-G-H-A, mlp=3.75) +
+# DiscMFBankCorr16 (Online Ridge-LDA + MIRAS-Yaad Hard-Neg Huber/ETTT fast weights + MFBankCorr16 +
+# O(HW) s16->s8 flow warp) + UncIterCorr2PassMaskDecoder (Top1-vs-Top2 uncertainty + coarse_logits).
+# Exact 0.00e+00 Step-0 warm-startable from vid_hgha_{mfcorr16,corr16}_128m!
+# Measured on acorn (2x RTX PRO 6000 Server Ed, T=8, K=3, Muon+conv1x1, Regional Compile):
+#   384x640 B=4x2=8: 1041.5 ms (7.68 c/s), 67.90 GB, recomp=0 | 448x768 B=2x2=4: 884.0 ms (4.53 c/s), 50.82 GB
+#   Deploy: 26.15 FPS 384p (1.15G), 25.51 FPS 480p (1.61G), 10.91 FPS MOSE K=20 (3.84G), 6.94 FPS 1080p (5.54G)
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_hgha_discmf_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

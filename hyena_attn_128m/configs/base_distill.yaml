@@ -23,6 +23,8 @@ data:
   # Opt-in Wave-14 Causal ROI-Zoom / Scale-Jitter & Tiny-Guarded Prompt-Part Drop (0.0 -> disabled)
   scale_jitter_prob: 0.0
   prompt_part_drop_prob: 0.0
+  # Opt-in Wave-15 Realistic Synthetic Mid-Clip Occlusion & Re-Entry (0.0 -> disabled, T>=6 only)
+  synth_occlusion_prob: 0.0
   # Opt-in GPU non-prompt frame random occlusion augmentation (strictly never touches prompt frames!)
   random_occlude_prob: 0.0
   random_occlude_min_area: 0.04
@@ -82,6 +84,9 @@ loss:
   boundary_kernel: 5
   tiny_obj_loss_boost: 1.0
   tiny_obj_area_thresh: 0.025
+  # Opt-in Wave-15 Pass-1 Coarse-Mask & Multi-Object Margin Uncertainty Aux Loss (0.0 -> disabled)
+  aux_pass1_weight: 0.0
+  aux_pass1_unc_boost: 2.0
   # Multi-scale video Feature KD (1x1 Conv + LayerNorm projectors kept outside student weights)
   feat_weight: 1.5
   feat_schedule: cosine

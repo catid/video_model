@@ -225,6 +225,10 @@ class VOSTrainClipDataset(Dataset):
         prompt_part_drop_min_area_px: int = 512,
         prompt_part_drop_min_out_pixels: int = 64,
         prompt_part_drop_cut_range: Tuple[float, float] = (0.72, 0.88),
+        synth_occlusion_prob: float = 0.0,
+        synth_occlusion_len_range: Tuple[int, int] = (1, 3),
+        synth_occlusion_full_prob: float = 0.65,
+        synth_occlusion_cross_video_prob: float = 0.50,
         temporal_stride_mix: bool = False,
         temporal_stride_choices: Tuple[int, ...] = (1, 2, 3, 4),
         autolabel_data_root: Optional[str | Path] = None,
@@ -281,6 +285,27 @@ class VOSTrainClipDataset(Dataset):
                 f"prompt_part_drop_cut_range must satisfy 0 < lo <= hi < 1, got {prompt_part_drop_cut_range}"
             )
         self.prompt_part_drop_cut_range = (pp_lo, pp_hi)
+        self.synth_occlusion_prob = float(synth_occlusion_prob)
+        if not (0.0 <= self.synth_occlusion_prob <= 1.0):
+            raise ValueError(
+                f"synth_occlusion_prob must be in [0, 1], got {synth_occlusion_prob}"
+            )
+        occ_lo, occ_hi = int(synth_occlusion_len_range[0]), int(synth_occlusion_len_range[1])
+        if occ_lo < 1 or occ_hi < occ_lo:
+            raise ValueError(
+                f"synth_occlusion_len_range must satisfy 1 <= lo <= hi, got {synth_occlusion_len_range}"
+            )
+        self.synth_occlusion_len_range = (occ_lo, occ_hi)
+        self.synth_occlusion_full_prob = float(synth_occlusion_full_prob)
+        if not (0.0 <= self.synth_occlusion_full_prob <= 1.0):
+            raise ValueError(
+                f"synth_occlusion_full_prob must be in [0, 1], got {synth_occlusion_full_prob}"
+            )
+        self.synth_occlusion_cross_video_prob = float(synth_occlusion_cross_video_prob)
+        if not (0.0 <= self.synth_occlusion_cross_video_prob <= 1.0):
+            raise ValueError(
+                f"synth_occlusion_cross_video_prob must be in [0, 1], got {synth_occlusion_cross_video_prob}"
+            )
         self.temporal_stride_mix = bool(temporal_stride_mix)
         parsed_strides = tuple(sorted({int(s) for s in temporal_stride_choices}))
         if not parsed_strides or parsed_strides[0] < 1:
@@ -487,6 +512,7 @@ class VOSTrainClipDataset(Dataset):
         rgb_list: List[Image.Image],
         mask_list: List[np.ndarray],
         rng: random.Random,
+        vid_idx: Optional[int] = None,
     ) -> Tuple[torch.Tensor, np.ndarray, Optional[int]]:
         """Clip-consistent geometric + photometric augmentations with strict NEAREST mask resizing.
 
@@ -660,9 +686,325 @@ class VOSTrainClipDataset(Dataset):
             cropped_rgbs_np.append(np.asarray(img_c, dtype=np.uint8))
             cropped_masks_np.append(m_c)
 
-        frames_tensor = _normalize_rgb_clip(np.stack(cropped_rgbs_np, axis=0))  # [T, 3, H, W]
         raw_masks = np.stack(cropped_masks_np, axis=0)                          # [T, H, W]
-        return frames_tensor, raw_masks, (roi_oid if placed_roi else None)
+        eff_priority_oid = roi_oid if placed_roi else None
+        if self.synth_occlusion_prob > 0.0:
+            cropped_rgbs_np, raw_masks, eff_priority_oid = self._apply_synthetic_midclip_occlusion(
+                cropped_rgbs_np=cropped_rgbs_np,
+                raw_masks=raw_masks,
+                priority_oid=eff_priority_oid,
+                vid_idx=vid_idx,
+                clip_color=(clip_bright, clip_contrast, clip_sat, clip_hue),
+                rng=rng,
+            )
+        frames_tensor = _normalize_rgb_clip(np.stack(cropped_rgbs_np, axis=0))  # [T, 3, H, W]
+        return frames_tensor, raw_masks, eff_priority_oid
+
+    def _read_random_donor_frame(
+        self,
+        exclude_vid_idx: Optional[int],
+        rng: random.Random,
+    ) -> Optional[Image.Image]:
+        """Read one random RGB frame from a different video in `self.videos` (file or TAR)."""
+        n_vids = len(self.videos)
+        if n_vids < 2:
+            return None
+        for _ in range(4):
+            cand_idx = rng.randrange(n_vids)
+            if exclude_vid_idx is not None and cand_idx == exclude_vid_idx:
+                continue
+            dvid = self.videos[cand_idx]
+            droot: Path = dvid["_resolved_root"]
+            try:
+                if dvid.get("storage") == "ustar_tar":
+                    jsonl_path = droot / str(dvid["jsonl_rel"])
+                    frames_dir = droot / str(dvid["frames_dir_rel"])
+                    rec = self._pread_pool.read_jsonl_record(
+                        jsonl_path, int(dvid["jsonl_offset"]), int(dvid["jsonl_size"])
+                    )
+                    tar_path = frames_dir / str(rec["tar_shard"])
+                    bidx = rec["ctx_byte_index"] if rec.get("tile_streams") else rec["frame_byte_index"]
+                    if not bidx:
+                        continue
+                    off, sz = bidx[rng.randrange(len(bidx))]
+                    return self._pread_pool.read_jpeg_pil(tar_path, int(off), int(sz))
+                frames_meta = dvid.get("frames") or ()
+                if not frames_meta:
+                    continue
+                f_meta = frames_meta[rng.randrange(len(frames_meta))]
+                return _read_rgb(resolve_frame_file(droot, f_meta["image_rel"]))
+            except Exception:
+                continue
+        return None
+
+    def _sample_distractor_patch(
+        self,
+        *,
+        cropped_rgbs_np: List[np.ndarray],
+        raw_masks: np.ndarray,
+        target_oid: int,
+        patch_hw: Tuple[int, int],
+        vid_idx: Optional[int],
+        clip_color: Tuple[float, float, float, float],
+        rng: random.Random,
+    ) -> np.ndarray:
+        """Sample a realistic `[ph, pw, 3]` uint8 RGB distractor patch (never a black/solid box)."""
+        ph, pw = int(patch_hw[0]), int(patch_hw[1])
+        h, w = int(raw_masks.shape[1]), int(raw_masks.shape[2])
+
+        # Source A: Cross-video real RGB patch with matched clip color jitter
+        if len(self.videos) > 1 and rng.random() < self.synth_occlusion_cross_video_prob:
+            donor_img = self._read_random_donor_frame(vid_idx, rng)
+            if donor_img is not None:
+                dw, dh = donor_img.size
+                if dh < ph or dw < pw:
+                    scale_up = max(float(ph) / max(dh, 1), float(pw) / max(dw, 1))
+                    new_dw = max(int(math.ceil(dw * scale_up)), pw)
+                    new_dh = max(int(math.ceil(dh * scale_up)), ph)
+                    donor_img = donor_img.resize((new_dw, new_dh), Image.BILINEAR)
+                    dw, dh = new_dw, new_dh
+                cy = rng.randint(0, max(dh - ph, 0))
+                cx = rng.randint(0, max(dw - pw, 0))
+                patch_pil = TF.crop(donor_img, cy, cx, ph, pw)
+                if rng.random() < 0.5:
+                    patch_pil = TF.hflip(patch_pil)
+                c_b, c_c, c_s, c_h = clip_color
+                patch_pil = TF.adjust_brightness(patch_pil, c_b)
+                patch_pil = TF.adjust_contrast(patch_pil, c_c)
+                patch_pil = TF.adjust_saturation(patch_pil, c_s)
+                patch_pil = TF.adjust_hue(patch_pil, c_h)
+                return np.asarray(patch_pil, dtype=np.uint8)
+
+        # Source B: Same-clip non-target RGB patch (minimizing overlap with target_oid!)
+        t_src = rng.randrange(len(cropped_rgbs_np))
+        src_rgb = cropped_rgbs_np[t_src]
+        src_tgt = raw_masks[t_src] == target_oid
+        max_y = max(h - ph, 0)
+        max_x = max(w - pw, 0)
+        candidates: List[Tuple[int, int]] = [
+            (0, 0),
+            (0, max_x),
+            (max_y, 0),
+            (max_y, max_x),
+        ]
+        for _ in range(8):
+            candidates.append(
+                (rng.randint(0, max_y) if max_y > 0 else 0, rng.randint(0, max_x) if max_x > 0 else 0)
+            )
+        best_pos = candidates[0]
+        best_ov = ph * pw + 1
+        for cy, cx in candidates:
+            ov = int(src_tgt[cy : cy + ph, cx : cx + pw].sum())
+            if ov < best_ov:
+                best_ov = ov
+                best_pos = (cy, cx)
+                if ov == 0:
+                    break
+        by, bx = best_pos
+        patch = src_rgb[by : by + ph, bx : bx + pw].copy()
+        if rng.random() < 0.5:
+            patch = patch[:, ::-1, :].copy()
+        if rng.random() < 0.35:
+            patch = patch[::-1, :, :].copy()
+        return patch
+
+    def _apply_synthetic_midclip_occlusion(
+        self,
+        *,
+        cropped_rgbs_np: List[np.ndarray],
+        raw_masks: np.ndarray,
+        priority_oid: Optional[int],
+        vid_idx: Optional[int],
+        clip_color: Tuple[float, float, float, float],
+        rng: random.Random,
+    ) -> Tuple[List[np.ndarray], np.ndarray, Optional[int]]:
+        """Realistic synthetic mid-clip occlusion & re-entry augmentation (`T >= 6`).
+
+        Pastes a real image distractor patch (from another video or a non-target region of the
+        same clip — never a black box) over a target object for `1-3` consecutive mid-clip
+        frames (`t in [2, T-2]`), cleanly zeroing GT on occluded non-void pixels while strictly
+        preserving `t=0..1` prompts/tracking, DAVIS void-255 pixels, and late-frame re-entry.
+        """
+        if self.synth_occlusion_prob <= 0.0:
+            return cropped_rgbs_np, raw_masks, priority_oid
+        t_len, h, w = raw_masks.shape
+        if t_len < 6:
+            return cropped_rgbs_np, raw_masks, priority_oid
+        if rng.random() >= self.synth_occlusion_prob:
+            return cropped_rgbs_np, raw_masks, priority_oid
+
+        frame_area = float(max(h * w, 1))
+        min_occ_len, max_occ_len_cfg = self.synth_occlusion_len_range
+
+        # Find objects first visible at t <= 1 so t=0..1 remain strictly untouched
+        cand_oids: List[int] = sorted(
+            int(x) for x in np.unique(raw_masks[:2]) if 0 < int(x) < 255
+        )
+        if not cand_oids:
+            return cropped_rgbs_np, raw_masks, priority_oid
+        rng.shuffle(cand_oids)
+        if priority_oid is not None and priority_oid in cand_oids:
+            cand_oids = [priority_oid] + [o for o in cand_oids if o != priority_oid]
+
+        chosen_target: Optional[Tuple[int, int, int, float]] = None
+        for oid in cand_oids:
+            obj_bin = raw_masks == oid  # [T, H, W]
+            areas = obj_bin.reshape(t_len, -1).sum(axis=1)
+            vis_ts = np.nonzero(areas > 0)[0]
+            if len(vis_ts) < 3:
+                continue
+            first_t = int(vis_ts[0])
+            if first_t > 1:
+                continue
+            t_lo = max(2, first_t + 2)
+            t_hi_end = t_len - 2
+            max_occ_len = min(max_occ_len_cfg, t_hi_end - t_lo + 1)
+            if max_occ_len < min_occ_len:
+                continue
+            valid_windows: List[Tuple[int, int, float]] = []
+            for occ_len in range(min_occ_len, max_occ_len + 1):
+                for t_s in range(t_lo, t_hi_end - occ_len + 2):
+                    t_e = t_s + occ_len - 1
+                    win_areas = areas[t_s : t_e + 1]
+                    if int(win_areas.max()) < 8:
+                        continue
+                    # Guarantee genuine post-occlusion re-appearance on >= 1 frame t > t_e!
+                    if int(areas[t_e + 1 :].max()) < 8:
+                        continue
+                    max_frac = float(win_areas.max()) / frame_area
+                    if max_frac > 0.85:
+                        continue
+                    valid_windows.append((t_s, t_e, max_frac))
+            if valid_windows:
+                t_s, t_e, max_frac = rng.choice(valid_windows)
+                chosen_target = (oid, t_s, t_e, max_frac)
+                break
+
+        if chosen_target is None:
+            return cropped_rgbs_np, raw_masks, priority_oid
+
+        target_oid, t_s, t_e, max_frac = chosen_target
+        is_full = (max_frac <= 0.60) and (rng.random() < self.synth_occlusion_full_prob)
+
+        # Compute per-frame bboxes across [t_s, t_e] (reusing nearest visible bbox if already absent)
+        frame_bboxes: Dict[int, Tuple[int, int, int, int]] = {}
+        for t in range(t_s, t_e + 1):
+            ys, xs = np.nonzero(raw_masks[t] == target_oid)
+            if ys.size > 0:
+                frame_bboxes[t] = (int(ys.min()), int(xs.min()), int(ys.max()) + 1, int(xs.max()) + 1)
+        if not frame_bboxes:
+            return cropped_rgbs_np, raw_masks, priority_oid
+        vis_win_ts = sorted(frame_bboxes.keys())
+        for t in range(t_s, t_e + 1):
+            if t not in frame_bboxes:
+                nearest_t = min(vis_win_ts, key=lambda vt: abs(vt - t))
+                frame_bboxes[t] = frame_bboxes[nearest_t]
+
+        margin_y = rng.randint(4, 12)
+        margin_x = rng.randint(4, 12)
+        partial_side = rng.choice(("left", "right", "top", "bottom"))
+        partial_frac = rng.uniform(0.55, 0.85)
+        yy_grid, xx_grid = np.ogrid[:h, :w]
+
+        paste_masks_by_t: Dict[int, np.ndarray] = {}
+        max_bh_m = 16
+        max_bw_m = 16
+        for t in range(t_s, t_e + 1):
+            y0, x0, y1, x1 = frame_bboxes[t]
+            bh = max(y1 - y0, 1)
+            bw = max(x1 - x0, 1)
+            tgt_t = raw_masks[t] == target_oid
+            if is_full:
+                cy = 0.5 * (y0 + y1 - 1)
+                cx = 0.5 * (x0 + x1 - 1)
+                # Semi-axes 0.72 * dim + margin mathematically inscribe the full rectangle bh x bw!
+                ry = max(8.0, 0.72 * bh + float(margin_y))
+                rx = max(8.0, 0.72 * bw + float(margin_x))
+                pm = (((yy_grid - cy) / ry) ** 2 + ((xx_grid - cx) / rx) ** 2) <= 1.0
+                pm = pm | tgt_t
+            else:
+                py0, px0, py1, px1 = y0, x0, y1, x1
+                if partial_side == "left":
+                    px1 = max(x0 + 1, min(x1, x0 + int(round(bw * partial_frac))))
+                    px0 = max(0, x0 - margin_x)
+                    py0 = max(0, y0 - margin_y // 2)
+                    py1 = min(h, y1 + margin_y // 2)
+                elif partial_side == "right":
+                    px0 = min(x1 - 1, max(x0, x1 - int(round(bw * partial_frac))))
+                    px1 = min(w, x1 + margin_x)
+                    py0 = max(0, y0 - margin_y // 2)
+                    py1 = min(h, y1 + margin_y // 2)
+                elif partial_side == "top":
+                    py1 = max(y0 + 1, min(y1, y0 + int(round(bh * partial_frac))))
+                    py0 = max(0, y0 - margin_y)
+                    px0 = max(0, x0 - margin_x // 2)
+                    px1 = min(w, x1 + margin_x // 2)
+                else:
+                    py0 = min(y1 - 1, max(y0, y1 - int(round(bh * partial_frac))))
+                    py1 = min(h, y1 + margin_y)
+                    px0 = max(0, x0 - margin_x // 2)
+                    px1 = min(w, x1 + margin_x // 2)
+                cy = 0.5 * (py0 + py1 - 1)
+                cx = 0.5 * (px0 + px1 - 1)
+                ry = max(6.0, 0.60 * max(py1 - py0, 1))
+                rx = max(6.0, 0.60 * max(px1 - px0, 1))
+                pm = (((yy_grid - cy) / ry) ** 2 + ((xx_grid - cx) / rx) ** 2) <= 1.0
+                rect_clip = np.zeros((h, w), dtype=bool)
+                rect_clip[py0:py1, px0:px1] = True
+                pm = pm & rect_clip
+
+            # Strictly preserve DAVIS void-255 pixels!
+            pm = pm & (raw_masks[t] != 255)
+            if not pm.any():
+                continue
+            paste_masks_by_t[t] = pm
+            pys, pxs = np.nonzero(pm)
+            max_bh_m = max(max_bh_m, int(pys.max()) - int(pys.min()) + 1)
+            max_bw_m = max(max_bw_m, int(pxs.max()) - int(pxs.min()) + 1)
+
+        if not paste_masks_by_t:
+            return cropped_rgbs_np, raw_masks, priority_oid
+
+        # Reserve small extra margin (up to 6 px) for smooth +/-3 px/frame occluder motion drift
+        ph = min(h, max_bh_m + 6)
+        pw = min(w, max_bw_m + 6)
+        donor_patch = self._sample_distractor_patch(
+            cropped_rgbs_np=cropped_rgbs_np,
+            raw_masks=raw_masks,
+            target_oid=target_oid,
+            patch_hw=(ph, pw),
+            vid_idx=vid_idx,
+            clip_color=clip_color,
+            rng=rng,
+        )
+
+        out_masks = raw_masks.copy()
+        out_rgbs = list(cropped_rgbs_np)
+        for t, pm in paste_masks_by_t.items():
+            pys, pxs = np.nonzero(pm)
+            y0_m, y1_m = int(pys.min()), int(pys.max()) + 1
+            x0_m, x1_m = int(pxs.min()), int(pxs.max()) + 1
+            bh_m = y1_m - y0_m
+            bw_m = x1_m - x0_m
+            off_y = rng.randint(0, max(ph - bh_m, 0)) if ph >= bh_m else 0
+            off_x = rng.randint(0, max(pw - bw_m, 0)) if pw >= bw_m else 0
+            if ph >= bh_m and pw >= bw_m:
+                patch_slice = donor_patch[off_y : off_y + bh_m, off_x : off_x + bw_m]
+            else:
+                patch_slice = np.asarray(
+                    Image.fromarray(donor_patch, mode="RGB").resize((bw_m, bh_m), Image.BILINEAR),
+                    dtype=np.uint8,
+                )
+            local_pm = pm[y0_m:y1_m, x0_m:x1_m]
+            rgb_t = out_rgbs[t].copy()
+            sub_rgb = rgb_t[y0_m:y1_m, x0_m:x1_m]
+            sub_rgb[local_pm] = patch_slice[local_pm]
+            out_rgbs[t] = rgb_t
+            sub_m = out_masks[t, y0_m:y1_m, x0_m:x1_m]
+            sub_m[local_pm] = 0
+
+        eff_prio = priority_oid if priority_oid is not None else target_oid
+        return out_rgbs, out_masks, eff_prio
 
     @staticmethod
     def _apply_prompt_part_drop(
@@ -729,7 +1071,9 @@ class VOSTrainClipDataset(Dataset):
                 rgb_list.append(_read_rgb(resolve_frame_file(vroot, f_meta["image_rel"])))
                 mask_list.append(_read_mask_uint8(resolve_frame_file(vroot, f_meta["mask_rel"])))
 
-        frames_tensor, raw_masks, priority_oid = self._apply_paired_augmentations(rgb_list, mask_list, rng)
+        frames_tensor, raw_masks, priority_oid = self._apply_paired_augmentations(
+            rgb_list, mask_list, rng, vid_idx=vid_idx
+        )
 
         # Select up to max_objects present in the cropped clip (strictly excluding void label 255!)
         present_f0 = sorted(int(x) for x in np.unique(raw_masks[0]) if 0 < int(x) < 255)
