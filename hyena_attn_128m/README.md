@@ -1,6 +1,6 @@
 # ~128M Video-Native HyenaND + Full Attention VOS Distillation (`hyena_attn_128m`)
 
-> **Campaign Status**: **70/70 clean from-scratch runs** across **9 completed rounds** (`350/350` 5-dataset evaluations, `0` NaNs, `0` steady-state recompiles, **Round 10 75m 4-GPU Grand Championship Wave currently live**).  
+> **Campaign Status**: **76/76 clean from-scratch runs** across **10 completed rounds** (`380/380` 5-dataset evaluations, `0` NaNs, `0` steady-state recompiles; **Wave-11 structural/distillation sprint currently in progress**).  
 > **Hardware**: 6-host / 16× NVIDIA RTX PRO 6000 Blackwell (96 GB, `sm_120`) cluster.  
 > **Teacher Ceiling (`facebook/sam2.1-hiera-large`, `1024×1024`)**: DAVIS-17 **91.06%** | MOSE-dev **78.38%** | YTVOS-19 **86.90%** | AutoLabel-v1 **87.52%**.
 
@@ -8,17 +8,18 @@ This subfolder shares our full codebase, configs, orchestrator, test suites, and
 
 ---
 
-## 1. 60-Second Executive Takeaways (70 Verified Runs)
+## 1. 60-Second Executive Takeaways (76 Verified Runs)
 
-From **Round 1 (`37.49%` 5-ds)** to **Round 9 (`61.13%` 5-ds)** under the **exact same 45-minute 2-GPU from-scratch budget** (`+23.64` pts 5-ds / `+26.89` pts DAVIS-17 — beating our R5 75-min 4-GPU AdamW champion by `+2.44` pts on all 5/5 datasets in `3.3×` less GPU-time!):
+From **Round 1 (`37.49%` 5-ds)** to **Round 9 (`61.13%` 5-ds, 45m 2G)** and **Round 10 (`61.32%` 5-ds / `46.57%` MOSE / `68.53%` YTVOS / `64.57%` AL-v1 / `65.23%` AL-v2, 75m 4G)** — beating our R5 75-min 4-GPU AdamW champion by `+2.63` pts on all 5/5 datasets (and hitting `60.13%` DAVIS in just 25 minutes on 4G!):
 
 | Rank / Category | Run ID | Arch | Budget / Tier | **5-ds Mean** | DAVIS-17 | MOSE-dev | YTVOS-19 | AL-v1 | AL-v2 | Flicker | Peak VRAM | Throughput |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **All-Time #1 Overall** | `r9_hhha_super18_srv` | `vid_hhha_st_heavy_128m` | 45m `2G` (`server_2g`) | **61.13%** | **62.54%** | 45.80% | **68.44%** | **64.25%** | **64.62%** | 0.0874 | 65.5G | `7.78 c/s` |
-| **#1 MOSE & Flicker** | `r8_muon_conv1x1_coswsd_srv` | `vid_hhha_st_heavy_128m` | 45m `2G` (`server_2g`) | 60.34% | 61.85% | **46.29%** | 67.64% | 62.42% | 63.51% | **0.0853** | 65.5G | `7.78 c/s` |
+| **All-Time #1 Overall (75m 4G)** | `r10_champ_hhha_4g` | `vid_hhha_st_heavy_128m` | 75m `4G` (`maxq_4g`) | **61.32%** | 61.71% | **46.57%** | **68.53%** | **64.57%** | **65.23%** | 0.0865 | 65.3G | `12.09 c/s` |
+| **#1 45m 2G & All-Time DAVIS** | `r9_hhha_super18_srv` | `vid_hhha_st_heavy_128m` | 45m `2G` (`server_2g`) | **61.13%** | **62.54%** | 45.80% | 68.44% | 64.25% | 64.62% | 0.0874 | 65.5G | `7.78 c/s` |
+| **#1 Flicker (45m 2G)** | `r8_muon_conv1x1_coswsd_srv` | `vid_hhha_st_heavy_128m` | 45m `2G` (`server_2g`) | 60.34% | 61.85% | 46.29% | 67.64% | 62.42% | 63.51% | **0.0853** | 65.5G | `7.78 c/s` |
+| **#1 `ws_2g` (`wd=0.002`)** | `r10_hhha_wd002_alr10_ws` | `vid_hhha_st_heavy_128m` | 45m `2G` (`ws_2g`) | **60.22%** | 61.70% | 45.94% | 67.59% | 62.04% | 63.84% | 0.0996 | 65.5G | `7.90 c/s` |
 | **#1 Isotropic ViT-5 Pareto** | `r9_vit5_hhha_super18_srv` | `vid_vit5_hhha_3d_iso_128m` | 45m `2G` (`server_2g`) | **59.67%** | 60.31% | 45.23% | 67.11% | 62.15% | 63.56% | 0.0905 | **52.5G** | **`9.25 c/s`** |
 | **#1 `maxq_2g` (`wd=0.01`)** | `r9_hhha_mlr18_c1x1_wd01` | `vid_hhha_st_heavy_128m` | 45m `2G` (`maxq_2g`) | **59.66%** | 60.99% | 44.82% | 67.08% | 62.16% | 63.24% | 0.0893 | 65.5G | `6.48 c/s` |
-| **#1 `maxq_2g` MOSE (`alr=7.5e-4`)** | `r9_hhha_mlr18_c1x1_alr75` | `vid_hhha_st_heavy_128m` | 45m `2G` (`maxq_2g`) | 59.46% | 60.14% | **45.81%** | 66.62% | 61.91% | 62.81% | 0.0974 | 65.5G | `6.79 c/s` |
 | **R5 75m 4G AdamW Baseline** | `r5_champ_hhha_4g` | `vid_hhha_st_heavy_128m` | 75m `4G` (`maxq_4g`) | 58.69% | 57.90% | 45.49% | 66.39% | 61.24% | 62.44% | 0.1200 | 65.8G | `12.44 c/s` |
 
 ---
@@ -35,6 +36,7 @@ See `src/optim/muon.py` and `src/train_distill.py`:
    - At `eff_bs=8`: `muon_lr` peaks at **`2.0e-3 – 2.4e-3`** (monotonic `4.5e-4 → 9e-4 → 1.4e-3 → 1.8e-3 → 2.4e-3`, slight roll-off at `3.0e-3` with `0` NaNs).
    - **Weight Decay `0.01` (`weight_decay=0.01`, `muon_weight_decay=0.01`)**: Massive **`+2.64` pts 5-ds / `+4.13` pts MOSE** over `wd=0.05` (`wd=0.05` over-damps Muon's unit-RMS spectral updates!).
    - **Raised Aux-AdamW LR (`lr=7.5e-4` vs `4.5e-4`)**: Massive **`+2.44` pts 5-ds / `+5.13` pts MOSE** (`+0.89` 5-ds / `+3.62` MOSE at exact identical step count on `loki_a`!) so stems/SIREN/heads keep pace with high-LR Muon.
+   - **Important R10 Caution (Do NOT Stack All 3 Aggressively on Long Runs)**: Stacking higher `mlr (2.2–2.8e-3)` + higher `alr (7.5–9.5e-4)` + lower `wd=0.01` simultaneously on high-step (`server_2g` / `4G 75m`) runs overshot the plateau (`60.13% @ 25m -> 58.36% @ 50m` on `r10_champ_hhha_4g`, `-0.85` to `-1.16` 5-ds on `server_2g`); decouple `muon_wd` vs `adamw_wd` cleanly instead of dropping both at elevated LR!
 5. **Late-Tail SWA + Multi-EMA (`--ema-mode fast_multi_swa85`)**: Evaluates `raw`, `power_s015/s02/s03`, and late-tail SWA (`swa_85`, `swa_90` starting during final `15%/10%` of WSD decay) for free (`+0.15` to `+1.96` pts over `raw`).
 
 ### B. Online Distillation Recipe
