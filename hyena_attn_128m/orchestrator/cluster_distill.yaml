@@ -1,0 +1,243 @@
+# 6-Host / 16-GPU Hardware-Matched 2-GPU Slot Inventory for Fixed-Budget VOS Distillation.
+# Strictly /home-only storage: ZERO writes to /tmp, /var/tmp, or /scratch.
+# Intra-node DDP ONLY per slot (distinct MASTER_PORT per slot so dual 2-GPU jobs coexist cleanly
+# on foureyes and ripper with zero port or GPU contention).
+
+defaults:
+  user: catid
+  repo_root: /home/catid/distill_vos
+  edge_video_root: /home/catid/edge_video
+  multidim_root: /home/catid/multidim
+  nvsubq_dir: /home/catid/multidim/nvSubquadratic
+  env_root: /home/catid/distill_vos_env
+  data_root: /home/catid/edge_video_env/data
+  autolabel_data_root: /home/catid/distill_vos_env/data
+  multidim_env_sh: /home/catid/multidim_env/env.sh
+  venv_python: /home/catid/multidim_env/venv/bin/python
+  venv_torchrun: /home/catid/multidim_env/venv/bin/torchrun
+  cuda_cache_path: /home/catid/multidim_env/cache/nv_compute
+  cuda_cache_maxsize: "4294967296"  # 4 GiB pre-warmed Blackwell sm_120 PTX cache
+  cuda_home: /usr/local/cuda-13.4   # Never cuda-13.5 (cuDNN NVRTC CCCL regression)
+  runs_dir: /home/catid/distill_vos_env/runs
+  logs_dir: /home/catid/distill_vos_env/logs
+  reports_dir: /home/catid/distill_vos/reports
+  tmux_prefix: dv_
+  ssh_connect_timeout: 8
+  gpu_idle_mem_mb_threshold: 500
+  stale_heartbeat_minutes: 15
+  omp_num_threads: 4                # Prevents CPU oversubscription on dual-slot 4-GPU hosts
+  default_time_budget_sec: 1800     # Default 30-min wall-clock budget for architecture sweeps
+  train_module: src.train_distill
+
+hosts:
+  foureyes:
+    ssh_host: foureyes
+    local: true
+    gpus: 4
+    gpu_model: "RTX PRO 6000 Blackwell Max-Q"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 10000
+    cuda_home: /usr/local/cuda-13.2
+    hf_sync_mode: direct
+
+  ripper:
+    ssh_host: ripper
+    local: false
+    gpus: 4
+    gpu_model: "RTX PRO 6000 Blackwell Max-Q"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 100  # 100 Mbps NIC — intra-node DDP ONLY; download HF teacher directly on ripper!
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+
+  work:
+    ssh_host: work
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Workstation"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 2500
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+
+  loki:
+    ssh_host: loki
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Max-Q"
+    vram_gb: 96
+    cpu_threads: 128
+    nic_mbps: 10000
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+
+  acorn:
+    ssh_host: acorn.stratabaremetal.com
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Server Edition"
+    vram_gb: 96
+    cpu_threads: 64
+    nic_mbps: 10000
+    wan_from_controller_mbps: 7  # ~0.9 MB/s WAN from foureyes -> download HF teacher directly on acorn!
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: direct
+    nccl_env:
+      NCCL_IB_DISABLE: "1"
+      NCCL_SOCKET_IFNAME: "bond-data"
+
+  cashew:
+    ssh_host: cashew.stratabaremetal.com
+    local: false
+    gpus: 2
+    gpu_model: "RTX PRO 6000 Blackwell Server Edition"
+    vram_gb: 96
+    cpu_threads: 64
+    nic_mbps: 10000
+    wan_from_controller_mbps: 7
+    cuda_home: /usr/local/cuda-13.4
+    hf_sync_mode: lan_from
+    hf_sync_source_host: acorn
+    hf_sync_lan_target: cashew  # acorn -> cashew 444 MB/s LAN rsync!
+    nccl_env:
+      NCCL_IB_DISABLE: "1"
+      NCCL_SOCKET_IFNAME: "bond-data"
+
+# Zero-confounder hardware-matched tiers for strictly fair wall-clock comparisons.
+hardware_tiers:
+  maxq_2g:
+    description: "2x RTX PRO 6000 Blackwell Max-Q (96 GB/GPU)"
+    num_gpus: 2
+    slots: [foureyes_a, foureyes_b, ripper_a, ripper_b, loki_a]
+  server_2g:
+    description: "2x RTX PRO 6000 Blackwell Server Edition (96 GB/GPU)"
+    num_gpus: 2
+    slots: [acorn_a, cashew_a]
+  ws_2g:
+    description: "2x RTX PRO 6000 Blackwell Workstation (96 GB/GPU)"
+    num_gpus: 2
+    slots: [work_a]
+  maxq_4g:
+    description: "4x RTX PRO 6000 Blackwell Max-Q (96 GB/GPU, full-node champion runs)"
+    num_gpus: 4
+    slots: [foureyes_4g, ripper_4g]
+
+# 8 canonical 2-GPU slots (+ 2 optional 4-GPU full-node slots).
+# Distinct master_port values guarantee two 2-GPU DDP jobs coexist cleanly on foureyes & ripper.
+slots:
+  foureyes_a:
+    host: foureyes
+    gpus: "0,1"
+    tier: maxq_2g
+    master_port: 29510
+    canonical_2g: true
+
+  foureyes_b:
+    host: foureyes
+    gpus: "2,3"
+    tier: maxq_2g
+    master_port: 29520
+    canonical_2g: true
+
+  ripper_a:
+    host: ripper
+    gpus: "0,1"
+    tier: maxq_2g
+    master_port: 29510
+    canonical_2g: true
+
+  ripper_b:
+    host: ripper
+    gpus: "2,3"
+    tier: maxq_2g
+    master_port: 29520
+    canonical_2g: true
+
+  loki_a:
+    host: loki
+    gpus: "0,1"
+    tier: maxq_2g
+    master_port: 29510
+    canonical_2g: true
+
+  acorn_a:
+    host: acorn
+    gpus: "0,1"
+    tier: server_2g
+    master_port: 29510
+    canonical_2g: true
+
+  cashew_a:
+    host: cashew
+    gpus: "0,1"
+    tier: server_2g
+    master_port: 29510
+    canonical_2g: true
+
+  work_a:
+    host: work
+    gpus: "0,1"
+    tier: ws_2g
+    master_port: 29510
+    canonical_2g: true
+
+  foureyes_4g:
+    host: foureyes
+    gpus: "0,1,2,3"
+    tier: maxq_4g
+    master_port: 29530
+    canonical_2g: false
+
+  ripper_4g:
+    host: ripper
+    gpus: "0,1,2,3"
+    tier: maxq_4g
+    master_port: 29530
+    canonical_2g: false
+
+# Canonical ~128M Video-Native HyenaND + Full Attention Hybrid VOS Student Architectures (#172).
+architectures:
+  vid_hhaa_2d1d_pyr_128m:
+    family: "4-stage video pyramid (S1-2 2D+1D-T HyenaND, S3-4 Causal ST Full Attn)"
+    target_params_m: 128.0
+  vid_ha_interleaved_st_128m:
+    family: "4-stage video pyramid (1:1 (H_st-A_st)xN interleaved)"
+    target_params_m: 128.0
+  vid_hhha_st_heavy_128m:
+    family: "4-stage video pyramid (3:1 (H_st-H_st-H_st-A_st)xN subquadratic-heavy)"
+    target_params_m: 128.0
+  vid_hhaa_3d_native_128m:
+    family: "4-stage video pyramid (S1-2 native joint 3D HyenaND, S3-4 Causal ST Attn)"
+    target_params_m: 128.0
+  vid_hhaa_wide_shallow_128m:
+    family: "4-stage wide-shallow video pyramid (2D+1D-T HyenaND + Causal ST Attn)"
+    target_params_m: 128.0
+  vid_vit5_ha_3d_iso_128m:
+    family: "Isotropic Video ViT-5 (HA) p=1x16x16 (3D RoPE + 4 regs) + SimpleFPN"
+    target_params_m: 128.0
+  # Wave-6 ~128M Video-Native Breakthrough Architectures (#264).
+  vid_vit5_hhha_3d_iso_128m:
+    family: "Isotropic Video ViT-5 (3:1 HHHAx4) p=1x16x16 (3D RoPE + 4 regs) + SimpleFPN"
+    target_params_m: 128.0
+  vid_vit5_convstem_hhha_128m:
+    family: "Multi-scale 1/4+1/8 Conv/Hyena stem + Isotropic ViT-5 (3:1 HHHAx4) + HybridStemFPN"
+    target_params_m: 128.0
+  vid_vit5_resformer_hhha_128m:
+    family: "ConvStem + ViT-5 HHHA + Value-Residual (ResFormer) + FiLM SIREN + Hyena QK-Norm"
+    target_params_m: 128.0
+  vid_hhha_memv2_128m:
+    family: "4-stage 3:1 HHHA pyramid + MemAttn-v2 (multi-horizon spatial + 16 obj pointers + occ gate)"
+    target_params_m: 128.0
+  # Wave-7 ~128M Video-Native Synthesis Architectures (#283).
+  vid_vit5_hhha_memv2_128m:
+    family: "Isotropic ViT-5 (3:1 HHHAx4) + SimpleFPN + MemAttn-v2 (multi-horizon + 16 obj pointers)"
+    target_params_m: 128.0
+  vid_vit5_hhha_multitap_memv2_128m:
+    family: "Isotropic ViT-5 (3:1 HHHAx4) + 4-Tap {3,7,11,15} MultiTapSimpleFPN + MemAttn-v2"
+    target_params_m: 128.0
+
+# Optional built-in wave templates (external wave manifests can also be passed via --manifest).
+waves: {}

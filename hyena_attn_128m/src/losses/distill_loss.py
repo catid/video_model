@@ -1,0 +1,1477 @@
+"""Modular Video-Native Distillation Loss Suite for ~128M HyenaND + Full Attention VOS.
+
+All loss terms execute strictly in float32 regardless of bf16/fp16 autocast context.
+
+Components:
+1. Hard GT VOS Loss (`HardVOSLoss`):
+   - Bootstrapped Top-p Multi-Object CE (official DAVIS void-255 ignore, finite -1e4 guard)
+   - Per-Object Soft Dice Loss (valid-object & valid-pixel masked)
+   - Per-Object Binary BCE on raw `obj_logits`
+   - Optional 1/8 auxiliary supervision (`aux_logits_8`)
+   - Strictly zero mid-video prompt leakage (any object on its own prompt frame is excluded
+     from all supervised pixel & channel losses).
+2. Multi-Scale Feature KD (`FeatureProjectorBank` + `MultiScaleFeatureKDLoss`):
+   - Learnable 1x1 Conv + LayerNorm/GroupNorm projectors mapping student `(feat_4, feat_8, feat_16)`
+     -> teacher `(feat_4, feat_8, feat_16)` (kept outside student weights so inference param count
+     stays untouched).
+   - Configurable Cosine + Smooth-L1 / Normalized-L2 + per-scale weights + video-native
+     Temporal-Delta feature matching (`f_t - f_{t-1}`).
+   - Optional wall-clock cosine decay schedule over training progress in `[0, 1]`.
+3. Mask Logit KD (`MaskLogitKDLoss`):
+   - Temperature-scaled exact zero-floor Binary KL (soft-BCE minus teacher entropy) and/or
+     Multi-Object Softmax KL on strictly non-prompt, valid, seen objects and non-void pixels.
+   - Optional GPU morphological boundary weighting on teacher mask edges.
+4. Spatial & Spatio-Temporal Affinity / Relation KD (`SpatialAffinityKDLoss`):
+   - Toggleable dimension-agnostic relation KD on `feat_16`: intra-frame self-similarity,
+     cross-frame temporal correspondence (`t <-> t-1`), combined (`both`), or fg/bg prototype
+     contrast.
+5. Unified 2-Stage Video-Native Wrapper (`DistillVOSLoss`):
+   - Supports single-stage joint video distillation OR 2-stage video-native fixed-budget
+     distillation (Stage 1: video-clip feature-heavy warmup on `T >= 4` clips -> Stage 2:
+     full-clip joint GT + Feature + Logit + Affinity KD).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+NEG_INF_LOGIT = -1e4
+
+
+def soft_aggregate_logits(
+    obj_logits: torch.Tensor,
+    valid_objects: Optional[torch.Tensor] = None,
+    seen_objects: Optional[torch.Tensor] = None,
+    neg_fill: float = NEG_INF_LOGIT,
+) -> torch.Tensor:
+    """Exact log-space Bayes soft-aggregation: `[..., K, H, W]` -> `[..., K+1, H, W]`."""
+    masked = obj_logits
+    active: Optional[torch.Tensor] = None
+
+    if valid_objects is not None:
+        v = valid_objects.to(dtype=torch.bool, device=obj_logits.device)
+        while v.ndim < obj_logits.ndim - 2:
+            v = v.unsqueeze(1)
+        active = v
+
+    if seen_objects is not None:
+        s = seen_objects.to(dtype=torch.bool, device=obj_logits.device)
+        while s.ndim < obj_logits.ndim - 2:
+            s = s.unsqueeze(1)
+        active = s if active is None else (active & s)
+
+    if active is not None:
+        masked = torch.where(active.unsqueeze(-1).unsqueeze(-1), masked, torch.full_like(masked, neg_fill))
+
+    bg_zeros = torch.zeros_like(masked[..., :1, :, :])
+    return torch.cat([bg_zeros, masked], dim=-3)
+
+
+def _compute_supervision_masks(
+    target_masks: Optional[torch.Tensor],
+    has_prompt: torch.Tensor,
+    valid_objects: Optional[torch.Tensor],
+    b: int,
+    t: int,
+    k: int,
+    h: int,
+    w: int,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute strictly leak-free per-object and per-pixel supervision masks.
+
+    Guarantees:
+    - Any object `k` on its own prompt frame (frame 0 OR mid-video entry `t > 0`) is excluded
+      from `sup_obj`, so it contributes exact 0.0 gradient.
+    - Official DAVIS void pixels (`target == 255`) AND pixels belonging to an object prompted
+      on the current frame `t` are excluded via `ignore_pix`.
+    """
+    if valid_objects is None:
+        vo = torch.ones((b, k), dtype=torch.bool, device=device)
+    else:
+        vo = valid_objects.to(dtype=torch.bool, device=device)
+
+    hp = has_prompt.to(device=device, dtype=torch.bool) & vo[:, None, :]
+    seen_obj = (hp.to(dtype=torch.int64).cumsum(dim=1) > 0) & vo[:, None, :]
+    sup_obj = seen_obj & (~hp)  # [B, T, K] True iff object k was prompted on a strictly earlier frame
+    sup_frames = sup_obj.any(dim=-1)  # [B, T] (always False on t == 0)
+
+    bt_mask = sup_frames.reshape(-1)  # [B*T]
+    active_obj_flat = sup_obj.reshape(b * t, k)[bt_mask]      # [N_sup, K]
+    prompted_now_flat = hp.reshape(b * t, k)[bt_mask]         # [N_sup, K]
+    n_sup = int(active_obj_flat.shape[0])
+
+    if target_masks is not None:
+        target_flat = target_masks.to(device=device, dtype=torch.long).reshape(b * t, h, w)[bt_mask]
+        void_pix = target_flat == 255  # [N_sup, H, W]
+        if n_sup > 0 and k > 0:
+            obj_indices = torch.arange(1, k + 1, device=device, dtype=torch.long).view(1, k, 1, 1)
+            raw_bin = target_flat.unsqueeze(1) == obj_indices  # [N_sup, K, H, W]
+            prompted_pix = (raw_bin & prompted_now_flat.unsqueeze(-1).unsqueeze(-1)).any(dim=1)
+        else:
+            raw_bin = torch.zeros((n_sup, k, h, w), dtype=torch.bool, device=device)
+            prompted_pix = torch.zeros_like(void_pix)
+        ignore_pix = void_pix | prompted_pix
+    else:
+        target_flat = torch.zeros((n_sup, h, w), dtype=torch.long, device=device)
+        raw_bin = torch.zeros((n_sup, k, h, w), dtype=torch.bool, device=device)
+        ignore_pix = torch.zeros((n_sup, h, w), dtype=torch.bool, device=device)
+
+    return seen_obj, sup_obj, bt_mask, active_obj_flat, target_flat, raw_bin, ignore_pix
+
+
+class BootstrappedCrossEntropyLoss(nn.Module):
+    """Online Hard Example Mining (top-p pixel) Cross-Entropy Loss in FP32."""
+
+    def __init__(self, top_p: float = 0.15, min_pixels: int = 128, ignore_index: int = 255) -> None:
+        super().__init__()
+        if not (0.0 < top_p <= 1.0):
+            raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+        self.top_p = float(top_p)
+        self.min_pixels = int(min_pixels)
+        self.ignore_index = int(ignore_index)
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        target: torch.Tensor,
+        top_p: Optional[float] = None,
+    ) -> torch.Tensor:
+        logits_fp32 = logits.float()
+        target_long = target.long()
+        if logits_fp32.shape[0] == 0:
+            return logits_fp32.sum() * 0.0
+
+        logits_safe = torch.where(
+            torch.isfinite(logits_fp32),
+            logits_fp32,
+            torch.full_like(logits_fp32, NEG_INF_LOGIT),
+        )
+        per_pixel = F.cross_entropy(
+            logits_safe, target_long, ignore_index=self.ignore_index, reduction="none"
+        )
+        valid_pix = target_long != self.ignore_index
+        n = per_pixel.shape[0]
+        flat = per_pixel.reshape(n, -1)
+        valid_flat = valid_pix.reshape(n, -1)
+        hw = flat.shape[1]
+
+        p = self.top_p if top_p is None else float(top_p)
+        if p >= 1.0:
+            denom = valid_flat.float().sum().clamp_min(1.0)
+            return (flat * valid_flat.float()).sum() / denom
+
+        k = max(min(int(round(hw * p)), hw), min(self.min_pixels, hw))
+        topk_vals, topk_idx = torch.topk(flat, k=k, dim=1, sorted=False)
+        topk_valid = torch.gather(valid_flat.float(), 1, topk_idx)
+        return (topk_vals * topk_valid).sum() / topk_valid.sum().clamp_min(1.0)
+
+
+class SoftDiceLoss(nn.Module):
+    """Per-object Soft Dice Loss in FP32 with valid-object & valid-pixel masking."""
+
+    def __init__(self, smooth: float = 1.0) -> None:
+        super().__init__()
+        self.smooth = float(smooth)
+
+    def forward(
+        self,
+        probs: torch.Tensor,
+        target_binary: torch.Tensor,
+        valid_mask: Optional[torch.Tensor] = None,
+        valid_pixels: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        p = probs.float().clamp(0.0, 1.0)
+        y = target_binary.float()
+        if p.shape[0] == 0 or p.shape[1] == 0:
+            return p.sum() * 0.0
+
+        if valid_pixels is not None:
+            vp = valid_pixels.to(dtype=torch.float32, device=p.device)
+            p = p * vp
+            y = y * vp
+
+        inter = (p * y).sum(dim=(-2, -1))
+        denom = p.sum(dim=(-2, -1)) + y.sum(dim=(-2, -1))
+        dice = (2.0 * inter + self.smooth) / (denom + self.smooth)
+        loss_nk = 1.0 - dice
+
+        if valid_mask is not None:
+            vm = valid_mask.to(dtype=torch.float32, device=loss_nk.device)
+            return (loss_nk * vm).sum() / vm.sum().clamp_min(1.0)
+        return loss_nk.mean()
+
+
+class HardVOSLoss(nn.Module):
+    """Hard GT multi-object VOS loss (Bootstrapped CE + Soft Dice + Binary BCE + Aux 1/8).
+
+    Exact parity with verified `edge_video` VOS loss (DAVIS void-255 handling & zero
+    mid-video prompt target leakage), plus progress-based `top_p` warmup support for
+    fixed-wall-clock training.
+    """
+
+    def __init__(
+        self,
+        ce_weight: float = 1.0,
+        dice_weight: float = 1.0,
+        bce_weight: float = 0.5,
+        aux_weight: float = 0.25,
+        bootstrapped_top_p: float = 0.15,
+        warmup_steps: int = 2000,
+        warmup_frac: Optional[float] = None,
+    ) -> None:
+        super().__init__()
+        self.ce_weight = float(ce_weight)
+        self.dice_weight = float(dice_weight)
+        self.bce_weight = float(bce_weight)
+        self.aux_weight = float(aux_weight)
+        self.bootstrapped_top_p = float(bootstrapped_top_p)
+        self.warmup_steps = int(warmup_steps)
+        self.warmup_frac = None if warmup_frac is None else float(warmup_frac)
+
+        self.ce_loss = BootstrappedCrossEntropyLoss(top_p=bootstrapped_top_p)
+        self.dice_loss = SoftDiceLoss(smooth=1.0)
+
+    def current_top_p(self, step: int = 0, progress: Optional[float] = None) -> float:
+        if progress is not None and self.warmup_frac is not None:
+            if self.warmup_frac <= 0.0 or progress >= self.warmup_frac:
+                return self.bootstrapped_top_p
+            frac = max(0.0, min(1.0, float(progress) / float(self.warmup_frac)))
+            return 1.0 - frac * (1.0 - self.bootstrapped_top_p)
+        if self.warmup_steps <= 0 or step >= self.warmup_steps:
+            return self.bootstrapped_top_p
+        frac = max(0.0, min(1.0, float(step) / float(self.warmup_steps)))
+        return 1.0 - frac * (1.0 - self.bootstrapped_top_p)
+
+    def forward(
+        self,
+        outputs: Mapping[str, torch.Tensor],
+        target_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        step: int = 0,
+        progress: Optional[float] = None,
+    ) -> Dict[str, torch.Tensor]:
+        obj_logits = outputs["obj_logits"].float()  # [B, T, K, H, W]
+        b, t, k, h, w = obj_logits.shape
+        device = obj_logits.device
+
+        seen_obj, _sup_obj, bt_mask, active_obj_flat, target_flat, raw_bin, ignore_pix = (
+            _compute_supervision_masks(
+                target_masks=target_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                b=b,
+                t=t,
+                k=k,
+                h=h,
+                w=w,
+                device=device,
+            )
+        )
+
+        if "logits" in outputs and outputs["logits"] is not None:
+            logits = outputs["logits"].float()  # [B, T, K+1, H, W]
+        else:
+            logits = soft_aggregate_logits(obj_logits, valid_objects=valid_objects, seen_objects=seen_obj)
+        kp1 = logits.shape[2]
+
+        top_p = self.current_top_p(step=step, progress=progress)
+
+        logits_flat = logits.reshape(b * t, kp1, h, w)[bt_mask]
+        obj_logits_flat = obj_logits.reshape(b * t, k, h, w)[bt_mask]
+
+        if logits_flat.shape[0] == 0 or k == 0:
+            zero = obj_logits.sum() * 0.0
+            return {
+                "loss": zero,
+                "loss_ce": zero.detach(),
+                "loss_dice": zero.detach(),
+                "loss_bce": zero.detach(),
+                "loss_aux": zero.detach(),
+                "top_p": torch.tensor(top_p, device=device),
+            }
+
+        valid_pix_4d = (~ignore_pix).unsqueeze(1)  # [N_sup, 1, H, W]
+        target_bin = raw_bin.float().masked_fill((~active_obj_flat).unsqueeze(-1).unsqueeze(-1), 0.0)
+        target_ce = torch.zeros_like(target_flat)
+        fg_any = target_bin.sum(dim=1) > 0.5
+        target_ce = torch.where(fg_any, target_bin.argmax(dim=1) + 1, target_ce)
+        target_ce = torch.where(ignore_pix, torch.full_like(target_ce, 255), target_ce)
+
+        fg_sup_mask = active_obj_flat.unsqueeze(-1).unsqueeze(-1)
+        logits_fg_sup = torch.where(
+            fg_sup_mask,
+            logits_flat[:, 1:],
+            torch.full_like(logits_flat[:, 1:], NEG_INF_LOGIT),
+        )
+        logits_sup = torch.cat([logits_flat[:, :1], logits_fg_sup], dim=1)
+
+        # 1. Bootstrapped Multi-Object CE
+        loss_ce = self.ce_loss(logits_sup, target_ce, top_p=top_p)
+
+        # 2. Per-Object Soft Dice
+        logits_safe = torch.where(
+            torch.isfinite(logits_sup),
+            logits_sup,
+            torch.full_like(logits_sup, NEG_INF_LOGIT),
+        )
+        probs_fg = F.softmax(logits_safe, dim=1)[:, 1:]
+        loss_dice = self.dice_loss(
+            probs_fg, target_bin, valid_mask=active_obj_flat, valid_pixels=valid_pix_4d
+        )
+
+        # 3. Per-Object Binary Cross-Entropy on raw obj_logits
+        obj_logits_safe = obj_logits_flat.clamp(-30.0, 30.0)
+        bce_pix = F.binary_cross_entropy_with_logits(obj_logits_safe, target_bin, reduction="none")
+        vp_f = valid_pix_4d.float()
+        bce_map = (bce_pix * vp_f).sum(dim=(-2, -1)) / vp_f.sum(dim=(-2, -1)).clamp_min(1.0)
+        vm = active_obj_flat.float()
+        loss_bce = (bce_map * vm).sum() / vm.sum().clamp_min(1.0)
+
+        # 4. Auxiliary 1/8 supervision
+        loss_aux = obj_logits.sum() * 0.0
+        aux_logits_raw = outputs.get("aux_logits_8")
+        if self.aux_weight > 0.0 and aux_logits_raw is not None:
+            aux_logits = aux_logits_raw.float()
+            _, _, aux_c, h8, w8 = aux_logits.shape
+            if aux_c == k:
+                # Some models may emit per-object aux logits [B, T, K, H8, W8]; aggregate cleanly.
+                aux_logits = soft_aggregate_logits(aux_logits, valid_objects=valid_objects, seen_objects=seen_obj)
+            aux_flat = aux_logits.reshape(b * t, kp1, h8, w8)[bt_mask]
+            target_ce_8 = F.interpolate(
+                target_ce.unsqueeze(1).float(), size=(h8, w8), mode="nearest"
+            ).squeeze(1).long()
+            target_bin_8 = F.interpolate(target_bin, size=(h8, w8), mode="nearest")
+            valid_pix_8 = (target_ce_8 != 255).unsqueeze(1)
+            aux_fg_sup = torch.where(
+                fg_sup_mask,
+                aux_flat[:, 1:],
+                torch.full_like(aux_flat[:, 1:], NEG_INF_LOGIT),
+            )
+            aux_sup = torch.cat([aux_flat[:, :1], aux_fg_sup], dim=1)
+            aux_safe = torch.where(
+                torch.isfinite(aux_sup),
+                aux_sup,
+                torch.full_like(aux_sup, NEG_INF_LOGIT),
+            )
+            aux_ce = self.ce_loss(aux_safe, target_ce_8, top_p=top_p)
+            aux_dice = self.dice_loss(
+                F.softmax(aux_safe, dim=1)[:, 1:],
+                target_bin_8,
+                valid_mask=active_obj_flat,
+                valid_pixels=valid_pix_8,
+            )
+            loss_aux = 0.5 * (aux_ce + aux_dice)
+
+        total = (
+            self.ce_weight * loss_ce
+            + self.dice_weight * loss_dice
+            + self.bce_weight * loss_bce
+            + self.aux_weight * loss_aux
+        )
+        return {
+            "loss": total,
+            "loss_ce": loss_ce.detach(),
+            "loss_dice": loss_dice.detach(),
+            "loss_bce": loss_bce.detach(),
+            "loss_aux": loss_aux.detach(),
+            "top_p": torch.tensor(top_p, device=device),
+        }
+
+
+def _choose_gn_groups(channels: int, max_groups: int = 32) -> int:
+    for g in (32, 16, 8, 4, 2, 1):
+        if g <= max_groups and channels % g == 0:
+            return g
+    return 1
+
+
+class ChannelLayerNorm2d(nn.Module):
+    """Channel-wise LayerNorm over `[N, C, H, W]` tensors (pure PyTorch, compile-safe)."""
+
+    def __init__(self, num_channels: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.num_channels = int(num_channels)
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(self.num_channels))
+        self.bias = nn.Parameter(torch.zeros(self.num_channels))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_cl = x.permute(0, 2, 3, 1)
+        y_cl = F.layer_norm(x_cl, (self.num_channels,), self.weight, self.bias, self.eps)
+        return y_cl.permute(0, 3, 1, 2)
+
+
+class ScaleFeatureProjector(nn.Module):
+    """Learnable 1x1 Conv + LN/GN (or 2-layer MLP) feature projector for a single FPN scale."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        proj_norm: str = "ln",
+        proj_type: str = "conv1x1",
+    ) -> None:
+        super().__init__()
+        self.in_channels = int(in_channels)
+        self.out_channels = int(out_channels)
+        self.proj_norm = str(proj_norm).lower()
+        self.proj_type = str(proj_type).lower()
+
+        if self.proj_type == "identity":
+            if self.in_channels != self.out_channels:
+                raise ValueError(
+                    f"identity projector requires in_channels==out_channels, got {in_channels} vs {out_channels}"
+                )
+            self.net: nn.Module = nn.Identity()
+            return
+
+        if self.proj_norm == "ln":
+            norm_layer: nn.Module = ChannelLayerNorm2d(out_channels)
+            use_bias = False
+        elif self.proj_norm == "gn":
+            norm_layer = nn.GroupNorm(_choose_gn_groups(out_channels), out_channels)
+            use_bias = False
+        elif self.proj_norm == "none":
+            norm_layer = nn.Identity()
+            use_bias = True
+        else:
+            raise ValueError(f"Unsupported proj_norm={proj_norm!r}; expected 'ln', 'gn', or 'none'")
+
+        if self.proj_type == "conv1x1":
+            self.net = nn.Sequential(
+                nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=use_bias),
+                norm_layer,
+            )
+        elif self.proj_type == "mlp":
+            hidden = max(in_channels, out_channels)
+            self.net = nn.Sequential(
+                nn.Conv2d(in_channels, hidden, kernel_size=1, bias=True),
+                nn.GELU(),
+                nn.Conv2d(hidden, out_channels, kernel_size=1, bias=use_bias),
+                norm_layer,
+            )
+        else:
+            raise ValueError(f"Unsupported proj_type={proj_type!r}; expected 'conv1x1', 'mlp', or 'identity'")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.ndim == 5:
+            b, t, c, h, w = x.shape
+            y = self.net(x.reshape(b * t, c, h, w))
+            return y.reshape(b, t, self.out_channels, y.shape[-2], y.shape[-1])
+        if x.ndim == 4:
+            return self.net(x)
+        raise ValueError(f"Expected 4D or 5D feature tensor, got shape {tuple(x.shape)}")
+
+
+class FeatureProjectorBank(nn.Module):
+    """Multi-scale learnable projectors mapping student `(feat_4, feat_8, feat_16)` -> teacher dims."""
+
+    def __init__(
+        self,
+        student_dims: Mapping[str, int],
+        teacher_dims: Mapping[str, int],
+        scales: Sequence[str] = ("feat_4", "feat_8", "feat_16"),
+        proj_norm: str = "ln",
+        proj_type: str = "conv1x1",
+    ) -> None:
+        super().__init__()
+        self.scales = tuple(s for s in scales if s in student_dims and s in teacher_dims)
+        if not self.scales:
+            raise ValueError(
+                f"No overlapping feature scales between student {dict(student_dims)} and teacher {dict(teacher_dims)}"
+            )
+        self.projectors = nn.ModuleDict(
+            {
+                scale: ScaleFeatureProjector(
+                    in_channels=int(student_dims[scale]),
+                    out_channels=int(teacher_dims[scale]),
+                    proj_norm=proj_norm,
+                    proj_type=proj_type,
+                )
+                for scale in self.scales
+            }
+        )
+
+    def forward(self, student_feats: Mapping[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        projected: Dict[str, torch.Tensor] = {}
+        for scale in self.scales:
+            if scale in student_feats and student_feats[scale] is not None:
+                projected[scale] = self.projectors[scale](student_feats[scale])
+        return projected
+
+
+def _to_5d_feat(feat: torch.Tensor, batch_size: Optional[int] = None) -> torch.Tensor:
+    """Normalize feature tensor to `[B, T, C, H, W]` (treating 4D `[N, C, H, W]` as `[N, 1, C, H, W]`)."""
+    if feat.ndim == 5:
+        return feat
+    if feat.ndim == 4:
+        if batch_size is not None and feat.shape[0] % batch_size == 0:
+            t = feat.shape[0] // batch_size
+            return feat.reshape(batch_size, t, feat.shape[1], feat.shape[2], feat.shape[3])
+        return feat.unsqueeze(1)
+    raise ValueError(f"Expected 4D or 5D feature tensor, got shape {tuple(feat.shape)}")
+
+
+def _channel_layer_norm_4d_fp32(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Parameter-free per-token channel LayerNorm in FP32 on `[N, C, H, W]`."""
+    c = x.shape[1]
+    x_cl = x.float().permute(0, 2, 3, 1)
+    y_cl = F.layer_norm(x_cl, (c,), eps=eps)
+    return y_cl.permute(0, 3, 1, 2)
+
+
+class MultiScaleFeatureKDLoss(nn.Module):
+    """Multi-scale dense video feature distillation loss in FP32.
+
+    Combines:
+    - Cosine directional alignment: `1 - cos(proj(s), t_ref)`
+    - Magnitude/structure alignment: Smooth-L1 or Normalized-L2 against `t_ref`
+    - Optional video-native Temporal-Delta matching (`f_t - f_{t-1}`) to supervise
+      spatio-temporal operators (`1D-T Hyena`, `3D Hyena`, `Causal ST Attention`).
+    """
+
+    def __init__(
+        self,
+        scale_weights: Optional[Mapping[str, float]] = None,
+        cosine_weight: float = 1.0,
+        l1_weight: float = 1.0,
+        l2_weight: float = 0.0,
+        smooth_l1_beta: float = 0.5,
+        normalize_teacher: bool = True,
+        normalize_student_for_reg: bool = False,
+        temporal_delta_weight: float = 0.0,
+        temporal_delta_scales: Sequence[str] = ("feat_8", "feat_16"),
+    ) -> None:
+        super().__init__()
+        self.scale_weights = dict(
+            scale_weights if scale_weights is not None else {"feat_4": 0.5, "feat_8": 1.0, "feat_16": 1.5}
+        )
+        self.cosine_weight = float(cosine_weight)
+        self.l1_weight = float(l1_weight)
+        self.l2_weight = float(l2_weight)
+        self.smooth_l1_beta = float(smooth_l1_beta)
+        self.normalize_teacher = bool(normalize_teacher)
+        self.normalize_student_for_reg = bool(normalize_student_for_reg)
+        self.temporal_delta_weight = float(temporal_delta_weight)
+        self.temporal_delta_scales = tuple(temporal_delta_scales)
+
+    def forward(
+        self,
+        projected_student_feats: Mapping[str, torch.Tensor],
+        teacher_feats: Mapping[str, torch.Tensor],
+        batch_size: Optional[int] = None,
+    ) -> Dict[str, torch.Tensor]:
+        total_feat = None
+        total_weight = 0.0
+        total_delta = None
+        delta_weight_sum = 0.0
+        per_scale_logs: Dict[str, torch.Tensor] = {}
+
+        for scale, sw in self.scale_weights.items():
+            w = float(sw)
+            if w <= 0.0:
+                continue
+            if scale not in projected_student_feats or scale not in teacher_feats:
+                continue
+            s_raw = projected_student_feats[scale]
+            t_raw = teacher_feats[scale]
+            if s_raw is None or t_raw is None:
+                continue
+
+            s5 = _to_5d_feat(s_raw, batch_size=batch_size).float()
+            t5 = _to_5d_feat(t_raw.detach(), batch_size=s5.shape[0]).float()
+            b, t_len, c_s, hs, ws = s5.shape
+            _, _, c_t, ht, wt = t5.shape
+            if c_s != c_t:
+                raise ValueError(
+                    f"Projected student channels ({c_s}) != teacher channels ({c_t}) at {scale}"
+                )
+
+            s4 = s5.reshape(b * t_len, c_s, hs, ws)
+            t4 = t5.reshape(b * t_len, c_t, ht, wt)
+            if (hs, ws) != (ht, wt):
+                s4 = F.interpolate(s4, size=(ht, wt), mode="bilinear", align_corners=False)
+
+            t_ref = _channel_layer_norm_4d_fp32(t4) if self.normalize_teacher else t4
+            s_reg = _channel_layer_norm_4d_fp32(s4) if self.normalize_student_for_reg else s4
+
+            scale_loss = s4.sum() * 0.0
+            if self.cosine_weight > 0.0:
+                cos_loss = (1.0 - F.cosine_similarity(s4, t_ref, dim=1, eps=1e-6)).mean()
+                scale_loss = scale_loss + self.cosine_weight * cos_loss
+            if self.l1_weight > 0.0:
+                l1_loss = F.smooth_l1_loss(s_reg, t_ref, beta=self.smooth_l1_beta)
+                scale_loss = scale_loss + self.l1_weight * l1_loss
+            if self.l2_weight > 0.0:
+                l2_loss = F.mse_loss(s_reg, t_ref)
+                scale_loss = scale_loss + self.l2_weight * l2_loss
+
+            per_scale_logs[f"loss_{scale}"] = scale_loss.detach()
+            total_feat = scale_loss * w if total_feat is None else (total_feat + scale_loss * w)
+            total_weight += w
+
+            # Video-native temporal delta KD: match frame-to-frame feature motion
+            if self.temporal_delta_weight > 0.0 and t_len >= 2 and scale in self.temporal_delta_scales:
+                s_seq = s_reg.reshape(b, t_len, c_t, ht, wt)
+                t_seq = t_ref.reshape(b, t_len, c_t, ht, wt)
+                ds = s_seq[:, 1:] - s_seq[:, :-1]  # [B, T-1, C, H, W]
+                dt = t_seq[:, 1:] - t_seq[:, :-1]
+                ds_flat = ds.reshape(b * (t_len - 1), c_t, ht, wt)
+                dt_flat = dt.reshape(b * (t_len - 1), c_t, ht, wt)
+                dl1 = F.smooth_l1_loss(ds_flat, dt_flat, beta=self.smooth_l1_beta)
+                # Mask cosine term to tokens with non-trivial motion so static frames stay exact & stable
+                motion_mag = dt_flat.norm(dim=1)  # [N, H, W]
+                motion_mask = (motion_mag > 1e-3).float()
+                cos_map = 1.0 - F.cosine_similarity(ds_flat, dt_flat, dim=1, eps=1e-6)
+                dcos = (cos_map * motion_mask).sum() / motion_mask.sum().clamp_min(1.0)
+                d_loss = 0.5 * (dl1 + dcos)
+                total_delta = d_loss * w if total_delta is None else (total_delta + d_loss * w)
+                delta_weight_sum += w
+
+        if total_feat is None or total_weight <= 0.0:
+            ref_t = next(iter(projected_student_feats.values()))
+            zero = ref_t.float().sum() * 0.0
+            return {"loss_feat": zero, "loss_temp_delta": zero.detach(), **per_scale_logs}
+
+        loss_feat = total_feat / total_weight
+        if total_delta is not None and delta_weight_sum > 0.0:
+            loss_delta = total_delta / delta_weight_sum
+            combined = loss_feat + self.temporal_delta_weight * loss_delta
+        else:
+            loss_delta = loss_feat.detach() * 0.0
+            combined = loss_feat
+
+        return {
+            "loss_feat": combined,
+            "loss_feat_spatial": loss_feat.detach(),
+            "loss_temp_delta": loss_delta.detach(),
+            **per_scale_logs,
+        }
+
+
+class MaskLogitKDLoss(nn.Module):
+    """Temperature-scaled Mask Logit KD (Binary Soft-KL + Multi-Object KL + Boundary Weighting).
+
+    Strictly enforces zero prompt leakage and DAVIS void-255 exclusion identically to `HardVOSLoss`.
+    """
+
+    def __init__(
+        self,
+        temperature: float = 2.0,
+        binary_weight: float = 1.0,
+        multiclass_weight: float = 0.5,
+        boundary_alpha: float = 0.0,
+        boundary_kernel: int = 3,
+    ) -> None:
+        super().__init__()
+        if temperature <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
+        self.temperature = float(temperature)
+        self.binary_weight = float(binary_weight)
+        self.multiclass_weight = float(multiclass_weight)
+        self.boundary_alpha = float(boundary_alpha)
+        self.boundary_kernel = int(boundary_kernel)
+        if self.boundary_kernel < 1 or self.boundary_kernel % 2 == 0:
+            raise ValueError(f"boundary_kernel must be a positive odd integer, got {boundary_kernel}")
+
+    def _compute_boundary_edge(self, teacher_probs: torch.Tensor) -> torch.Tensor:
+        """Pure-GPU morphological gradient (dilate - erode) in [0, 1] along teacher mask boundaries."""
+        n, k, h, w = teacher_probs.shape
+        p = teacher_probs.reshape(n * k, 1, h, w)
+        pad = self.boundary_kernel // 2
+        dil = F.max_pool2d(p, kernel_size=self.boundary_kernel, stride=1, padding=pad)
+        ero = -F.max_pool2d(-p, kernel_size=self.boundary_kernel, stride=1, padding=pad)
+        return (dil - ero).clamp(0.0, 1.0).reshape(n, k, h, w)
+
+    def forward(
+        self,
+        student_obj_logits: torch.Tensor,
+        teacher_obj_logits: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        target_masks: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        s_obj = student_obj_logits.float()            # [B, T, K, H, W]
+        t_obj = teacher_obj_logits.detach().float()   # [B, T, K, Ht, Wt]
+        b, t, k, h, w = s_obj.shape
+        device = s_obj.device
+
+        _seen, _sup, bt_mask, active_obj_flat, _tflat, _rbin, ignore_pix = _compute_supervision_masks(
+            target_masks=target_masks,
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            b=b,
+            t=t,
+            k=k,
+            h=h,
+            w=w,
+            device=device,
+        )
+
+        s_flat = s_obj.reshape(b * t, k, h, w)[bt_mask]
+        if s_flat.shape[0] == 0 or k == 0:
+            zero = s_obj.sum() * 0.0
+            return {
+                "loss_logit_kd": zero,
+                "loss_logit_bin": zero.detach(),
+                "loss_logit_mc": zero.detach(),
+            }
+
+        _, _, _, ht, wt = t_obj.shape
+        t_flat = t_obj.reshape(b * t, k, ht, wt)[bt_mask]
+        if (ht, wt) != (h, w):
+            t_flat = F.interpolate(t_flat, size=(h, w), mode="bilinear", align_corners=False)
+
+        s_safe = s_flat.clamp(-30.0, 30.0)
+        t_safe = t_flat.clamp(-30.0, 30.0)
+        tau = self.temperature
+        tau2 = tau * tau
+
+        valid_pix_3d = (~ignore_pix).float()          # [N_sup, H, W]
+        valid_pix_4d = valid_pix_3d.unsqueeze(1)      # [N_sup, 1, H, W]
+        active_4d = active_obj_flat.unsqueeze(-1).unsqueeze(-1)
+
+        # Optional morphological boundary weights from teacher probabilities
+        if self.boundary_alpha > 0.0:
+            with torch.no_grad():
+                p_t_raw = torch.sigmoid(t_safe)
+                edge_nk = self._compute_boundary_edge(p_t_raw)  # [N_sup, K, H, W]
+            w_bin_pix = (1.0 + self.boundary_alpha * edge_nk) * valid_pix_4d
+            edge_mc = edge_nk.masked_fill(~active_4d, 0.0).max(dim=1).values
+            w_mc_pix = (1.0 + self.boundary_alpha * edge_mc) * valid_pix_3d
+        else:
+            w_bin_pix = valid_pix_4d.expand_as(s_safe)
+            w_mc_pix = valid_pix_3d
+
+        # 1. Exact zero-floor temperature-scaled Binary KL (= Soft-BCE - H(p_T))
+        loss_bin = s_obj.sum() * 0.0
+        if self.binary_weight > 0.0:
+            s_scaled = s_safe / tau
+            t_scaled = t_safe / tau
+            p_t = torch.sigmoid(t_scaled).detach()
+            h_t = F.binary_cross_entropy_with_logits(t_scaled, p_t, reduction="none").detach()
+            bce_st = F.binary_cross_entropy_with_logits(s_scaled, p_t, reduction="none")
+            kl_bin = tau2 * (bce_st - h_t)  # [N_sup, K, H, W], >= 0, exact 0 when s == t
+            per_obj = (kl_bin * w_bin_pix).sum(dim=(-2, -1)) / w_bin_pix.sum(dim=(-2, -1)).clamp_min(1.0)
+            vm = active_obj_flat.float()
+            loss_bin = (per_obj * vm).sum() / vm.sum().clamp_min(1.0)
+
+        # 2. Temperature-scaled Multi-Object Softmax KL on soft-aggregated [bg, obj_1..K]
+        loss_mc = s_obj.sum() * 0.0
+        if self.multiclass_weight > 0.0:
+            neg = torch.full_like(s_safe, NEG_INF_LOGIT)
+            s_fg = torch.where(active_4d, s_safe / tau, neg)
+            t_fg = torch.where(active_4d, t_safe / tau, neg)
+            zeros_bg = torch.zeros_like(s_fg[:, :1])
+            s_mc = torch.cat([zeros_bg, s_fg], dim=1)
+            t_mc = torch.cat([zeros_bg, t_fg], dim=1)
+
+            log_p_s = F.log_softmax(s_mc, dim=1)
+            log_p_t = F.log_softmax(t_mc, dim=1).detach()
+            p_t_mc = log_p_t.exp()
+            kl_mc = tau2 * (p_t_mc * (log_p_t - log_p_s)).sum(dim=1)  # [N_sup, H, W]
+            loss_mc = (kl_mc * w_mc_pix).sum() / w_mc_pix.sum().clamp_min(1.0)
+
+        total = self.binary_weight * loss_bin + self.multiclass_weight * loss_mc
+        return {
+            "loss_logit_kd": total,
+            "loss_logit_bin": loss_bin.detach(),
+            "loss_logit_mc": loss_mc.detach(),
+        }
+
+
+class SpatialAffinityKDLoss(nn.Module):
+    """Toggleable relation / affinity KD on `1/16` normalized features (dimension-agnostic).
+
+    Modes:
+    - `self_sim`: intra-frame normalized token cosine Gram matrix (`N x N`).
+    - `temporal_sim`: cross-frame normalized token correspondence (`t <-> t-1`, `N x N`).
+    - `both`: `0.5 * self_sim + 0.5 * temporal_sim` (video-native spatial + temporal affinity).
+    - `proto_contrast`: fg/bg masked prototype cosine similarity matching on `feat_16`.
+    """
+
+    def __init__(
+        self,
+        mode: str = "both",
+        scale_key: str = "feat_16",
+        max_tokens: int = 1024,
+        loss_type: str = "smooth_l1",
+        smooth_l1_beta: float = 0.2,
+    ) -> None:
+        super().__init__()
+        mode_l = str(mode).lower()
+        if mode_l not in ("self_sim", "temporal_sim", "both", "proto_contrast"):
+            raise ValueError(f"Unsupported SpatialAffinityKDLoss mode={mode!r}")
+        self.mode = mode_l
+        self.scale_key = str(scale_key)
+        self.max_tokens = int(max_tokens)
+        self.loss_type = str(loss_type).lower()
+        self.smooth_l1_beta = float(smooth_l1_beta)
+
+    def _pool_to_budget(self, feat_4d: torch.Tensor, target_hw: Tuple[int, int]) -> torch.Tensor:
+        ht, wt = target_hw
+        if ht * wt > self.max_tokens:
+            scale = math.sqrt(float(self.max_tokens) / float(ht * wt))
+            ht = max(4, int(round(ht * scale)))
+            wt = max(4, int(round(wt * scale)))
+        if (feat_4d.shape[-2], feat_4d.shape[-1]) != (ht, wt):
+            return F.adaptive_avg_pool2d(feat_4d, (ht, wt))
+        return feat_4d
+
+    def _matrix_loss(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if self.loss_type == "mse":
+            return F.mse_loss(pred, target)
+        return F.smooth_l1_loss(pred, target, beta=self.smooth_l1_beta)
+
+    def _proto_contrast(
+        self,
+        s_norm: torch.Tensor,
+        t_norm: torch.Tensor,
+        target_masks: Optional[torch.Tensor],
+        b: int,
+        t_len: int,
+        ht: int,
+        wt: int,
+    ) -> torch.Tensor:
+        """Match per-pixel similarity to fg/bg prototypes between student and teacher."""
+        # s_norm: [B*T, C_s, H, W], t_norm: [B*T, C_t, H, W] (L2-normalized along C)
+        if target_masks is None:
+            # Graceful fallback to self-similarity if no masks supplied
+            n = ht * wt
+            s_tok = s_norm.flatten(2).transpose(1, 2)
+            t_tok = t_norm.flatten(2).transpose(1, 2)
+            return self._matrix_loss(
+                torch.bmm(s_tok, s_tok.transpose(1, 2)),
+                torch.bmm(t_tok, t_tok.transpose(1, 2)),
+            )
+
+        m = target_masks.to(device=s_norm.device, dtype=torch.float32).reshape(b * t_len, 1, -1)
+        h_orig, w_orig = target_masks.shape[-2], target_masks.shape[-1]
+        m_low = F.interpolate(
+            target_masks.to(device=s_norm.device, dtype=torch.float32).reshape(b * t_len, 1, h_orig, w_orig),
+            size=(ht, wt),
+            mode="nearest",
+        ).squeeze(1).long()  # [BT, H, W]
+
+        valid = (m_low != 255)
+        fg = ((m_low > 0) & valid).float().flatten(1)  # [BT, N]
+        bg = ((m_low == 0) & valid).float().flatten(1)  # [BT, N]
+        valid_f = valid.float().flatten(1)
+
+        has_both = (fg.sum(dim=1) >= 1.0) & (bg.sum(dim=1) >= 1.0)
+        if not has_both.any():
+            return s_norm.sum() * 0.0
+
+        s_tok = s_norm.flatten(2)[has_both]  # [M, C_s, N]
+        t_tok = t_norm.flatten(2)[has_both]  # [M, C_t, N]
+        fg_m = fg[has_both]                  # [M, N]
+        bg_m = bg[has_both]                  # [M, N]
+        val_m = valid_f[has_both]            # [M, N]
+
+        def _proto_scores(tok: torch.Tensor) -> torch.Tensor:
+            fg_p = F.normalize((tok * fg_m.unsqueeze(1)).sum(dim=-1) / fg_m.sum(dim=-1, keepdim=True).clamp_min(1.0), dim=1, eps=1e-6)
+            bg_p = F.normalize((tok * bg_m.unsqueeze(1)).sum(dim=-1) / bg_m.sum(dim=-1, keepdim=True).clamp_min(1.0), dim=1, eps=1e-6)
+            # Cosine similarity of every token to fg prototype and bg prototype -> [M, 2, N]
+            sim_fg = torch.einsum("mcn,mc->mn", tok, fg_p)
+            sim_bg = torch.einsum("mcn,mc->mn", tok, bg_p)
+            return torch.stack([sim_fg, sim_bg], dim=1)
+
+        s_scores = _proto_scores(s_tok)
+        t_scores = _proto_scores(t_tok).detach()
+        diff = F.smooth_l1_loss(s_scores, t_scores, beta=self.smooth_l1_beta, reduction="none")
+        w = val_m.unsqueeze(1).expand_as(diff)
+        return (diff * w).sum() / w.sum().clamp_min(1.0)
+
+    def forward(
+        self,
+        student_feats: Mapping[str, torch.Tensor],
+        teacher_feats: Mapping[str, torch.Tensor],
+        target_masks: Optional[torch.Tensor] = None,
+        batch_size: Optional[int] = None,
+    ) -> torch.Tensor:
+        if self.scale_key not in student_feats or self.scale_key not in teacher_feats:
+            ref = next(iter(student_feats.values()))
+            return ref.float().sum() * 0.0
+
+        s5 = _to_5d_feat(student_feats[self.scale_key], batch_size=batch_size).float()
+        t5 = _to_5d_feat(teacher_feats[self.scale_key].detach(), batch_size=s5.shape[0]).float()
+        b, t_len, c_s, hs, ws = s5.shape
+        _, _, c_t, ht, wt = t5.shape
+
+        s4 = self._pool_to_budget(s5.reshape(b * t_len, c_s, hs, ws), (ht, wt))
+        t4 = self._pool_to_budget(t5.reshape(b * t_len, c_t, ht, wt), (ht, wt))
+        ha, wa = t4.shape[-2], t4.shape[-1]
+
+        s_norm = F.normalize(s4, dim=1, eps=1e-6)
+        t_norm = F.normalize(t4, dim=1, eps=1e-6).detach()
+
+        if self.mode == "proto_contrast":
+            return self._proto_contrast(s_norm, t_norm, target_masks, b, t_len, ha, wa)
+
+        n_tok = ha * wa
+        s_tok = s_norm.reshape(b * t_len, c_s, n_tok).transpose(1, 2)  # [BT, N, C_s]
+        t_tok = t_norm.reshape(b * t_len, c_t, n_tok).transpose(1, 2)  # [BT, N, C_t]
+
+        loss_self = None
+        if self.mode in ("self_sim", "both") or (self.mode == "temporal_sim" and t_len < 2):
+            s_gram = torch.bmm(s_tok, s_tok.transpose(1, 2))
+            t_gram = torch.bmm(t_tok, t_tok.transpose(1, 2)).detach()
+            loss_self = self._matrix_loss(s_gram, t_gram)
+
+        loss_temp = None
+        if self.mode in ("temporal_sim", "both") and t_len >= 2:
+            s_seq = s_tok.reshape(b, t_len, n_tok, c_s)
+            t_seq = t_tok.reshape(b, t_len, n_tok, c_t)
+            s_cur = s_seq[:, 1:].reshape(b * (t_len - 1), n_tok, c_s)
+            s_prv = s_seq[:, :-1].reshape(b * (t_len - 1), n_tok, c_s)
+            t_cur = t_seq[:, 1:].reshape(b * (t_len - 1), n_tok, c_t)
+            t_prv = t_seq[:, :-1].reshape(b * (t_len - 1), n_tok, c_t)
+            s_corr = torch.bmm(s_cur, s_prv.transpose(1, 2))
+            t_corr = torch.bmm(t_cur, t_prv.transpose(1, 2)).detach()
+            loss_temp = self._matrix_loss(s_corr, t_corr)
+
+        if loss_self is not None and loss_temp is not None:
+            return 0.5 * (loss_self + loss_temp)
+        if loss_temp is not None:
+            return loss_temp
+        assert loss_self is not None
+        return loss_self
+
+
+class DistillVOSLoss(nn.Module):
+    """Unified fixed-budget video-native VOS distillation objective.
+
+    Supports:
+    - Hard GT VOS supervision (`gt_weight`)
+    - Multi-Scale Feature KD (`feat_weight` with optional wall-clock cosine decay schedule)
+    - Mask Logit KD (`logit_weight`)
+    - Spatial / Spatio-Temporal Affinity KD (`affinity_weight`)
+    - Seamless 2-stage video-native budget split (`stage1_frac` in `[0, 1)`):
+        * Stage 1 (`progress < stage1_frac`): video-clip feature-focused warmup (`T >= 4` clips,
+          all temporal layers active!) with configurable `stage1_*` weights.
+        * Stage 2 (`progress >= stage1_frac`): full-clip joint GT + Feature + Logit + Affinity KD.
+    """
+
+    def __init__(
+        self,
+        # Hard GT VOS weights
+        gt_weight: float = 1.0,
+        ce_weight: float = 1.0,
+        dice_weight: float = 1.0,
+        bce_weight: float = 0.5,
+        aux_weight: float = 0.25,
+        bootstrapped_top_p: float = 0.15,
+        bootstrapped_warmup_steps: int = 2000,
+        bootstrapped_warmup_frac: Optional[float] = 0.10,
+        # Feature KD weights & schedule
+        feat_weight: float = 1.0,
+        feat_schedule: str = "cosine",
+        feat_min_ratio: float = 0.2,
+        feat_scale_weights: Optional[Mapping[str, float]] = None,
+        feat_cosine_weight: float = 1.0,
+        feat_l1_weight: float = 1.0,
+        feat_l2_weight: float = 0.0,
+        feat_smooth_l1_beta: float = 0.5,
+        feat_normalize_teacher: bool = True,
+        feat_normalize_student_for_reg: bool = False,
+        temporal_delta_weight: float = 0.25,
+        # Mask Logit KD weights & schedule
+        logit_weight: float = 1.0,
+        logit_schedule: str = "constant",
+        logit_min_ratio: float = 0.0,
+        logit_temperature: float = 2.0,
+        logit_binary_weight: float = 1.0,
+        logit_multiclass_weight: float = 0.5,
+        logit_boundary_alpha: float = 0.0,
+        logit_boundary_kernel: int = 3,
+        # Spatial / ST Affinity KD weights
+        affinity_weight: float = 0.0,
+        affinity_mode: str = "both",
+        affinity_scale_key: str = "feat_16",
+        affinity_max_tokens: int = 1024,
+        # Optional override to distill SAM2.1's memory-conditioned `scene_mem_feat_16` into `feat_16`
+        teacher_feat16_key: str = "feat_16",
+        # Optional Dual-Teacher Auxiliary Feature KD (e.g. DINOv2-Large `feat_16` semantic correspondence)
+        aux_feat_weight: float = 0.0,
+        aux_feat_schedule: str = "cosine",
+        aux_feat_min_ratio: float = 0.2,
+        aux_feat_scale_key: str = "feat_16",
+        aux_temporal_delta_weight: float = 0.0,
+        aux_affinity_weight: float = 0.0,
+        stage1_aux_feat_weight: Optional[float] = None,
+        # 2-Stage fixed-budget video-native split & optional teacher-drop sharpening stage
+        stage1_frac: float = 0.0,
+        stage1_gt_weight: float = 0.25,
+        stage1_feat_weight: float = 2.0,
+        stage1_logit_weight: float = 0.0,
+        stage1_affinity_weight: Optional[float] = None,
+        teacher_stop_frac: float = 1.0,
+        # Optional 3-Stage Progressive Memory Distillation:
+        #   0..stage_mem_start: features_only fast spatial imprint
+        #   stage_mem_start..teacher_stop_frac: full-video SAM-2.1 scene_mem_feat_16 + boundary-logit KD
+        #   teacher_stop_frac..1.0: teacher OFF, pure GT sharpening
+        stage_mem_start: Optional[float] = None,
+        mem_stage_feat_weight: Optional[float] = None,
+        mem_stage_logit_weight: float = 0.5,
+        mem_stage_use_scene_mem_feat: bool = True,
+        mem_stage_affinity_weight: Optional[float] = None,
+        mem_stage_aux_feat_weight: Optional[float] = None,
+    ) -> None:
+        super().__init__()
+        if not (0.0 <= stage1_frac < 1.0):
+            raise ValueError(f"stage1_frac must be in [0, 1), got {stage1_frac}")
+        if not (0.0 <= teacher_stop_frac <= 1.0):
+            raise ValueError(f"teacher_stop_frac must be in [0, 1], got {teacher_stop_frac}")
+        resolved_mem_start: Optional[float] = None
+        if stage_mem_start is not None and float(stage_mem_start) > 0.0:
+            resolved_mem_start = float(stage_mem_start)
+            if not (0.0 < resolved_mem_start < 1.0):
+                raise ValueError(f"stage_mem_start must be in (0, 1), got {resolved_mem_start}")
+            if teacher_stop_frac > 0.0 and resolved_mem_start >= teacher_stop_frac:
+                raise ValueError(
+                    f"stage_mem_start ({resolved_mem_start}) must be strictly < teacher_stop_frac ({teacher_stop_frac})"
+                )
+            if resolved_mem_start < stage1_frac:
+                raise ValueError(
+                    f"stage_mem_start ({resolved_mem_start}) must be >= stage1_frac ({stage1_frac})"
+                )
+
+        self.gt_weight = float(gt_weight)
+        self.feat_weight = float(feat_weight)
+        self.feat_schedule = str(feat_schedule).lower()
+        self.feat_min_ratio = float(feat_min_ratio)
+        self.logit_weight = float(logit_weight)
+        self.logit_schedule = str(logit_schedule).lower()
+        self.logit_min_ratio = float(logit_min_ratio)
+        self.affinity_weight = float(affinity_weight)
+        self.teacher_feat16_key = str(teacher_feat16_key)
+
+        self.aux_feat_weight = float(aux_feat_weight)
+        self.aux_feat_schedule = str(aux_feat_schedule).lower()
+        self.aux_feat_min_ratio = float(aux_feat_min_ratio)
+        self.aux_feat_scale_key = str(aux_feat_scale_key)
+        self.aux_affinity_weight = float(aux_affinity_weight)
+        self.stage1_aux_feat_weight = (
+            float(aux_feat_weight) if stage1_aux_feat_weight is None else float(stage1_aux_feat_weight)
+        )
+
+        for sched_name, sched_val in (
+            ("feat_schedule", self.feat_schedule),
+            ("logit_schedule", self.logit_schedule),
+            ("aux_feat_schedule", self.aux_feat_schedule),
+        ):
+            if sched_val not in ("cosine", "linear", "constant"):
+                raise ValueError(f"Unsupported {sched_name}={sched_val!r}; expected 'cosine', 'linear', or 'constant'")
+
+        self.stage1_frac = float(stage1_frac)
+        self.stage1_gt_weight = float(stage1_gt_weight)
+        self.stage1_feat_weight = float(stage1_feat_weight)
+        self.stage1_logit_weight = float(stage1_logit_weight)
+        self.stage1_affinity_weight = (
+            float(affinity_weight) if stage1_affinity_weight is None else float(stage1_affinity_weight)
+        )
+        self.teacher_stop_frac = float(teacher_stop_frac)
+
+        self.stage_mem_start = resolved_mem_start
+        self.mem_stage_feat_weight = (
+            None if mem_stage_feat_weight is None else float(mem_stage_feat_weight)
+        )
+        self.mem_stage_logit_weight = float(mem_stage_logit_weight)
+        self.mem_stage_use_scene_mem_feat = bool(mem_stage_use_scene_mem_feat)
+        self.mem_stage_affinity_weight = (
+            None if mem_stage_affinity_weight is None else float(mem_stage_affinity_weight)
+        )
+        self.mem_stage_aux_feat_weight = (
+            None if mem_stage_aux_feat_weight is None else float(mem_stage_aux_feat_weight)
+        )
+
+        self.hard_vos = HardVOSLoss(
+            ce_weight=ce_weight,
+            dice_weight=dice_weight,
+            bce_weight=bce_weight,
+            aux_weight=aux_weight,
+            bootstrapped_top_p=bootstrapped_top_p,
+            warmup_steps=bootstrapped_warmup_steps,
+            warmup_frac=bootstrapped_warmup_frac,
+        )
+        self.feature_kd = MultiScaleFeatureKDLoss(
+            scale_weights=feat_scale_weights,
+            cosine_weight=feat_cosine_weight,
+            l1_weight=feat_l1_weight,
+            l2_weight=feat_l2_weight,
+            smooth_l1_beta=feat_smooth_l1_beta,
+            normalize_teacher=feat_normalize_teacher,
+            normalize_student_for_reg=feat_normalize_student_for_reg,
+            temporal_delta_weight=temporal_delta_weight,
+        )
+        self.aux_feature_kd = MultiScaleFeatureKDLoss(
+            scale_weights={self.aux_feat_scale_key: 1.0},
+            cosine_weight=feat_cosine_weight,
+            l1_weight=feat_l1_weight,
+            l2_weight=feat_l2_weight,
+            smooth_l1_beta=feat_smooth_l1_beta,
+            normalize_teacher=feat_normalize_teacher,
+            normalize_student_for_reg=feat_normalize_student_for_reg,
+            temporal_delta_weight=aux_temporal_delta_weight,
+            temporal_delta_scales=(self.aux_feat_scale_key,),
+        )
+        self.logit_kd = MaskLogitKDLoss(
+            temperature=logit_temperature,
+            binary_weight=logit_binary_weight,
+            multiclass_weight=logit_multiclass_weight,
+            boundary_alpha=logit_boundary_alpha,
+            boundary_kernel=logit_boundary_kernel,
+        )
+        self.affinity_kd = SpatialAffinityKDLoss(
+            mode=affinity_mode,
+            scale_key=affinity_scale_key,
+            max_tokens=affinity_max_tokens,
+        )
+        self.aux_affinity_kd = SpatialAffinityKDLoss(
+            mode=affinity_mode,
+            scale_key=self.aux_feat_scale_key,
+            max_tokens=affinity_max_tokens,
+        )
+
+    @staticmethod
+    def _schedule_mult(prog: float, schedule: str, min_ratio: float) -> float:
+        if schedule == "cosine":
+            return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
+        if schedule == "linear":
+            return 1.0 - prog * (1.0 - min_ratio)
+        if schedule == "constant":
+            return 1.0
+        raise ValueError(f"Unsupported schedule={schedule!r}")
+
+    def current_stage_state(self, progress: float) -> Dict[str, Any]:
+        """Return full stage & loss-weight state for wall-clock `progress in [0, 1]`.
+
+        Supports:
+        - Standard 1-stage / 2-stage (`stage1_frac`, `teacher_stop_frac`)
+        - 3-stage Progressive Memory Distillation (`stage_mem_start` in `(0, teacher_stop_frac)`):
+            * Stage 1 (`0 <= p < stage_mem_start`): `features_only` fast spatial imprint (`w_logit=0`)
+            * Stage 2 (`stage_mem_start <= p < teacher_stop_frac`): Full-Video SAM-2.1
+              `scene_mem_feat_16` + soft boundary-logit KD
+            * Stage 3 (`p >= teacher_stop_frac`): Teacher OFF, pure GT sharpening
+        """
+        p = max(0.0, min(1.0, float(progress)))
+
+        # Post-teacher-drop pure GT VOS sharpening stage
+        if self.teacher_stop_frac <= 0.0 or (self.teacher_stop_frac < 1.0 and p >= self.teacher_stop_frac):
+            post_stage = 3 if (self.stage1_frac > 0.0 or self.stage_mem_start is not None) else 2
+            return {
+                "stage": post_stage,
+                "w_gt": self.gt_weight,
+                "w_feat": 0.0,
+                "w_logit": 0.0,
+                "w_affinity": 0.0,
+                "w_aux_feat": 0.0,
+                "w_aux_affinity": 0.0,
+                "use_scene_mem_feat": False,
+                "teacher_features_only": True,
+                "teacher_active": False,
+            }
+
+        # 3-Stage Progressive Memory Distillation mode
+        if self.stage_mem_start is not None:
+            kd_span = max(self.teacher_stop_frac, 1e-6)
+            kd_prog = max(0.0, min(1.0, p / kd_span))
+            feat_mult = self._schedule_mult(kd_prog, self.feat_schedule, self.feat_min_ratio)
+            aux_feat_mult = self._schedule_mult(kd_prog, self.aux_feat_schedule, self.aux_feat_min_ratio)
+
+            if p < self.stage_mem_start:
+                return {
+                    "stage": 1,
+                    "w_gt": self.gt_weight,
+                    "w_feat": self.feat_weight * feat_mult,
+                    "w_logit": 0.0,
+                    "w_affinity": self.affinity_weight,
+                    "w_aux_feat": self.aux_feat_weight * aux_feat_mult,
+                    "w_aux_affinity": self.aux_affinity_weight,
+                    "use_scene_mem_feat": False,
+                    "teacher_features_only": True,
+                    "teacher_active": True,
+                }
+
+            mem_span = max(self.teacher_stop_frac - self.stage_mem_start, 1e-6)
+            mem_prog = max(0.0, min(1.0, (p - self.stage_mem_start) / mem_span))
+            logit_mult = self._schedule_mult(mem_prog, self.logit_schedule, self.logit_min_ratio)
+            base_mem_feat = self.feat_weight if self.mem_stage_feat_weight is None else self.mem_stage_feat_weight
+            base_mem_aff = self.affinity_weight if self.mem_stage_affinity_weight is None else self.mem_stage_affinity_weight
+            base_mem_aux = (
+                self.aux_feat_weight if self.mem_stage_aux_feat_weight is None else self.mem_stage_aux_feat_weight
+            )
+            return {
+                "stage": 2,
+                "w_gt": self.gt_weight,
+                "w_feat": base_mem_feat * feat_mult,
+                "w_logit": self.mem_stage_logit_weight * logit_mult,
+                "w_affinity": base_mem_aff,
+                "w_aux_feat": base_mem_aux * aux_feat_mult,
+                "w_aux_affinity": self.aux_affinity_weight,
+                "use_scene_mem_feat": self.mem_stage_use_scene_mem_feat,
+                "teacher_features_only": False,
+                "teacher_active": True,
+            }
+
+        # Legacy 1-stage / 2-stage video-native mode (100% bit-for-bit backward compatible)
+        if self.stage1_frac > 0.0 and p < self.stage1_frac:
+            return {
+                "stage": 1,
+                "w_gt": self.stage1_gt_weight,
+                "w_feat": self.stage1_feat_weight,
+                "w_logit": self.stage1_logit_weight,
+                "w_affinity": self.stage1_affinity_weight,
+                "w_aux_feat": self.stage1_aux_feat_weight,
+                "w_aux_affinity": self.aux_affinity_weight,
+                "use_scene_mem_feat": (self.teacher_feat16_key == "scene_mem_feat_16"),
+                "teacher_features_only": (
+                    self.stage1_logit_weight <= 0.0 and self.teacher_feat16_key == "feat_16"
+                ),
+                "teacher_active": True,
+            }
+
+        kd_span = max(self.teacher_stop_frac - self.stage1_frac, 1e-6)
+        kd_prog = max(0.0, min(1.0, (p - self.stage1_frac) / kd_span))
+
+        feat_mult = self._schedule_mult(kd_prog, self.feat_schedule, self.feat_min_ratio)
+        logit_mult = self._schedule_mult(kd_prog, self.logit_schedule, self.logit_min_ratio)
+        aux_feat_mult = self._schedule_mult(kd_prog, self.aux_feat_schedule, self.aux_feat_min_ratio)
+
+        if self.stage1_frac > 0.0:
+            active_stage = 2
+        elif self.teacher_stop_frac < 1.0:
+            active_stage = 1
+        else:
+            active_stage = 0
+
+        w_logit_now = self.logit_weight * logit_mult
+        return {
+            "stage": active_stage,
+            "w_gt": self.gt_weight,
+            "w_feat": self.feat_weight * feat_mult,
+            "w_logit": w_logit_now,
+            "w_affinity": self.affinity_weight,
+            "w_aux_feat": self.aux_feat_weight * aux_feat_mult,
+            "w_aux_affinity": self.aux_affinity_weight,
+            "use_scene_mem_feat": (self.teacher_feat16_key == "scene_mem_feat_16"),
+            "teacher_features_only": (w_logit_now <= 0.0 and self.teacher_feat16_key == "feat_16"),
+            "teacher_active": True,
+        }
+
+    def current_weights(self, progress: float) -> Tuple[int, float, float, float, float]:
+        """Return `(stage, w_gt, w_feat, w_logit, w_affinity)` for wall-clock `progress in [0, 1]`."""
+        st = self.current_stage_state(progress)
+        return (
+            int(st["stage"]),
+            float(st["w_gt"]),
+            float(st["w_feat"]),
+            float(st["w_logit"]),
+            float(st["w_affinity"]),
+        )
+
+    def forward(
+        self,
+        student_outputs: Mapping[str, torch.Tensor],
+        target_masks: Optional[torch.Tensor] = None,
+        has_prompt: Optional[torch.Tensor] = None,
+        valid_objects: Optional[torch.Tensor] = None,
+        teacher_outputs: Optional[Mapping[str, torch.Tensor]] = None,
+        projected_student_feats: Optional[Mapping[str, torch.Tensor]] = None,
+        step: int = 0,
+        progress: float = 0.0,
+        backbone_only_mode: bool = False,
+        aux_teacher_outputs: Optional[Mapping[str, torch.Tensor]] = None,
+        projected_aux_feats: Optional[Mapping[str, torch.Tensor]] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Compute total video distillation loss and full metric breakdown."""
+        st = self.current_stage_state(progress)
+        stage = int(st["stage"])
+        w_gt = float(st["w_gt"])
+        w_feat = float(st["w_feat"])
+        w_logit = float(st["w_logit"])
+        w_aff = float(st["w_affinity"])
+        w_aux_feat = float(st["w_aux_feat"])
+        w_aux_aff = float(st["w_aux_affinity"])
+        use_scene_mem_feat = bool(st["use_scene_mem_feat"])
+
+        # Pick a live tensor for zero initialization & device
+        ref_tensor: Optional[torch.Tensor] = None
+        for key in ("obj_logits", "logits", "feat_16", "feat_8", "feat_4"):
+            val = student_outputs.get(key)
+            if val is not None:
+                ref_tensor = val
+                break
+        if ref_tensor is None and projected_student_feats:
+            ref_tensor = next(iter(projected_student_feats.values()))
+        if ref_tensor is None:
+            raise ValueError("student_outputs contains no recognized tensor outputs")
+
+        device = ref_tensor.device
+        batch_size = int(ref_tensor.shape[0])
+        zero = ref_tensor.float().sum() * 0.0
+
+        total = zero
+        out: Dict[str, torch.Tensor] = {
+            "loss_gt": zero.detach(),
+            "loss_ce": zero.detach(),
+            "loss_dice": zero.detach(),
+            "loss_bce": zero.detach(),
+            "loss_aux": zero.detach(),
+            "loss_feat": zero.detach(),
+            "loss_aux_feat": zero.detach(),
+            "loss_temp_delta": zero.detach(),
+            "loss_logit_kd": zero.detach(),
+            "loss_logit_bin": zero.detach(),
+            "loss_logit_mc": zero.detach(),
+            "loss_affinity": zero.detach(),
+            "w_gt": torch.tensor(w_gt, device=device),
+            "w_feat": torch.tensor(w_feat, device=device),
+            "w_aux_feat": torch.tensor(w_aux_feat, device=device),
+            "w_logit": torch.tensor(w_logit, device=device),
+            "w_affinity": torch.tensor(w_aff, device=device),
+            "stage": torch.tensor(stage, device=device, dtype=torch.int64),
+        }
+
+        # 1. Hard GT VOS Loss (skipped only in explicit Stage-1 video-backbone-only mode)
+        if not backbone_only_mode and w_gt > 0.0 and "obj_logits" in student_outputs:
+            if target_masks is None or has_prompt is None:
+                raise ValueError("target_masks and has_prompt are required for Hard GT VOS loss")
+            gt_res = self.hard_vos(
+                outputs=student_outputs,
+                target_masks=target_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                step=step,
+                progress=progress,
+            )
+            total = total + w_gt * gt_res["loss"]
+            out["loss_gt"] = gt_res["loss"].detach()
+            out["loss_ce"] = gt_res["loss_ce"]
+            out["loss_dice"] = gt_res["loss_dice"]
+            out["loss_bce"] = gt_res["loss_bce"]
+            out["loss_aux"] = gt_res["loss_aux"]
+            out["top_p"] = gt_res["top_p"]
+
+        # Normalize teacher feature mapping (supports distilling `scene_mem_feat_16` as `feat_16`)
+        eff_feat16_key = "scene_mem_feat_16" if use_scene_mem_feat else self.teacher_feat16_key
+        teacher_feats_mapped: Optional[Mapping[str, torch.Tensor]] = teacher_outputs
+        if (
+            teacher_outputs is not None
+            and eff_feat16_key != "feat_16"
+            and teacher_outputs.get(eff_feat16_key) is not None
+        ):
+            teacher_feats_mapped = dict(teacher_outputs)
+            teacher_feats_mapped["feat_16"] = teacher_outputs[eff_feat16_key]
+
+        # Extract auxiliary projector outputs if packed into projected_student_feats under `aux_*`
+        resolved_aux_proj: Optional[Dict[str, torch.Tensor]] = None
+        if projected_aux_feats is not None:
+            resolved_aux_proj = dict(projected_aux_feats)
+        elif projected_student_feats is not None:
+            extracted = {
+                k[4:]: v
+                for k, v in projected_student_feats.items()
+                if k.startswith("aux_") and v is not None
+            }
+            if extracted:
+                resolved_aux_proj = extracted
+
+        # 2. Primary Multi-Scale Feature KD (SAM-2.1 P4, P8, F16 / scene_mem_feat_16)
+        used_primary_proj = False
+        if teacher_feats_mapped is not None and w_feat > 0.0:
+            proj_feats = projected_student_feats if projected_student_feats is not None else student_outputs
+            feat_res = self.feature_kd(
+                projected_student_feats=proj_feats,
+                teacher_feats=teacher_feats_mapped,
+                batch_size=batch_size,
+            )
+            total = total + w_feat * feat_res["loss_feat"]
+            out["loss_feat"] = feat_res["loss_feat"].detach()
+            out["loss_temp_delta"] = feat_res["loss_temp_delta"]
+            for k_log, v_log in feat_res.items():
+                if k_log.startswith("loss_feat_"):
+                    out[k_log] = v_log
+            used_primary_proj = True
+        if (not used_primary_proj) and projected_student_feats is not None:
+            for k_p, v_p in projected_student_feats.items():
+                if k_p != "_ddp_zero" and not k_p.startswith("aux_") and v_p is not None and v_p.requires_grad:
+                    total = total + v_p.float().sum() * 0.0
+
+        # 2b. Optional Dual-Teacher Auxiliary Feature KD (e.g. DINOv2-Large F16 semantic correspondence)
+        used_aux_proj = False
+        if aux_teacher_outputs is not None and w_aux_feat > 0.0:
+            aux_proj_in = resolved_aux_proj if resolved_aux_proj is not None else student_outputs
+            aux_feat_res = self.aux_feature_kd(
+                projected_student_feats=aux_proj_in,
+                teacher_feats=aux_teacher_outputs,
+                batch_size=batch_size,
+            )
+            total = total + w_aux_feat * aux_feat_res["loss_feat"]
+            out["loss_aux_feat"] = aux_feat_res["loss_feat"].detach()
+            used_aux_proj = True
+        if (not used_aux_proj) and resolved_aux_proj is not None:
+            for v_a in resolved_aux_proj.values():
+                if v_a is not None and v_a.requires_grad:
+                    total = total + v_a.float().sum() * 0.0
+
+        # 3. Mask Logit KD (strictly non-prompt, valid objects, non-void pixels)
+        teacher_mask_logits: Optional[torch.Tensor] = None
+        if teacher_outputs is not None:
+            teacher_mask_logits = teacher_outputs.get("obj_logits")
+            if teacher_mask_logits is None:
+                teacher_mask_logits = teacher_outputs.get("mask_logits")
+            if teacher_mask_logits is None:
+                teacher_mask_logits = teacher_outputs.get("mask_logits_4")
+
+        if (
+            not backbone_only_mode
+            and teacher_mask_logits is not None
+            and w_logit > 0.0
+            and "obj_logits" in student_outputs
+        ):
+            if has_prompt is None:
+                raise ValueError("has_prompt is required for leak-free MaskLogitKDLoss")
+            lkd_res = self.logit_kd(
+                student_obj_logits=student_outputs["obj_logits"],
+                teacher_obj_logits=teacher_mask_logits,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                target_masks=target_masks,
+            )
+            total = total + w_logit * lkd_res["loss_logit_kd"]
+            out["loss_logit_kd"] = lkd_res["loss_logit_kd"].detach()
+            out["loss_logit_bin"] = lkd_res["loss_logit_bin"]
+            out["loss_logit_mc"] = lkd_res["loss_logit_mc"]
+
+        # 4. Spatial / Spatio-Temporal Affinity KD (native student features vs primary & optional aux teacher)
+        aff_total_logged = zero.detach()
+        if teacher_feats_mapped is not None and w_aff > 0.0:
+            aff_loss = self.affinity_kd(
+                student_feats=student_outputs,
+                teacher_feats=teacher_feats_mapped,
+                target_masks=target_masks,
+                batch_size=batch_size,
+            )
+            total = total + w_aff * aff_loss
+            aff_total_logged = aff_total_logged + aff_loss.detach()
+        if aux_teacher_outputs is not None and w_aux_aff > 0.0:
+            aux_aff_loss = self.aux_affinity_kd(
+                student_feats=student_outputs,
+                teacher_feats=aux_teacher_outputs,
+                target_masks=target_masks,
+                batch_size=batch_size,
+            )
+            total = total + w_aux_aff * aux_aff_loss
+            aff_total_logged = aff_total_logged + aux_aff_loss.detach()
+        out["loss_affinity"] = aff_total_logged
+
+        out["loss"] = total
+        return out

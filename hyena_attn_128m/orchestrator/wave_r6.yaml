@@ -1,0 +1,413 @@
+# Round 6 Wave Manifest — Next-Gen Wave-6 Architectures + Top-3 Wave-6 Recipe/Optimizer Breakthroughs (#269)
+# - All 8 canonical 2-GPU slots / 16 Blackwell GPUs launched simultaneously with strict hardware-tier matching.
+# - Dataset: train_distill_v2_clips.json (dataset-2026.11.27.71, 29,460 clips, dataset_weights: null -> recommended).
+# - Fixed pure-training budget: 2700s (45 min) post compile-warmup, val_every_sec=900, --final-full-eval (5 val sets).
+# - Common winning base: 384x640 aspect-matched SAM-2.1 Large, features_only=true, stop=0.65, bs=4x1 (eff_bs=8),
+#   drop_path=0.05, ddp.static_graph=true, lr=4.5e-4, 6-way fast EMA (+ swa_stage2 on #6).
+
+waves:
+  round6:
+    # =========================================================================
+    # Group r6_arch_maxq (5x IDENTICAL maxq_2g slots — 5-Way Architecture Showdown)
+    # Identical recipe: adamw, lr=4.5e-4, cosine, 384x640 feat-only, stop=0.65
+    # =========================================================================
+    - run_id: r6_base_hhha
+      group: r6_arch_maxq
+      slot: foureyes_a
+      arch: vid_hhha_st_heavy_128m
+      config: configs/vid_hhha_st_heavy_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: adamw
+          lr_schedule: cosine
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          lr: 4.5e-4
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+          variants:
+            - {name: power_s015, mode: power, sigma_rel: 0.015}
+            - {name: power_s02, mode: power, sigma_rel: 0.02}
+            - {name: power_s03, mode: power, sigma_rel: 0.03}
+            - {name: power_s05, mode: power, sigma_rel: 0.05}
+            - {name: warmup_990, mode: warmup, decay: 0.990, warmup_offset: 10.0}
+
+    - run_id: r6_vit5_hhha_iso
+      group: r6_arch_maxq
+      slot: foureyes_b
+      arch: vid_vit5_hhha_3d_iso_128m
+      config: configs/vid_vit5_hhha_3d_iso_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: adamw
+          lr_schedule: cosine
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          lr: 4.5e-4
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+          variants:
+            - {name: power_s015, mode: power, sigma_rel: 0.015}
+            - {name: power_s02, mode: power, sigma_rel: 0.02}
+            - {name: power_s03, mode: power, sigma_rel: 0.03}
+            - {name: power_s05, mode: power, sigma_rel: 0.05}
+            - {name: warmup_990, mode: warmup, decay: 0.990, warmup_offset: 10.0}
+
+    - run_id: r6_vit5_convstem_hhha
+      group: r6_arch_maxq
+      slot: ripper_a
+      arch: vid_vit5_convstem_hhha_128m
+      config: configs/vid_vit5_convstem_hhha_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: adamw
+          lr_schedule: cosine
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          lr: 4.5e-4
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+          variants:
+            - {name: power_s015, mode: power, sigma_rel: 0.015}
+            - {name: power_s02, mode: power, sigma_rel: 0.02}
+            - {name: power_s03, mode: power, sigma_rel: 0.03}
+            - {name: power_s05, mode: power, sigma_rel: 0.05}
+            - {name: warmup_990, mode: warmup, decay: 0.990, warmup_offset: 10.0}
+
+    - run_id: r6_vit5_resformer_hhha
+      group: r6_arch_maxq
+      slot: ripper_b
+      arch: vid_vit5_resformer_hhha_128m
+      config: configs/vid_vit5_resformer_hhha_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: adamw
+          lr_schedule: cosine
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          lr: 4.5e-4
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+          variants:
+            - {name: power_s015, mode: power, sigma_rel: 0.015}
+            - {name: power_s02, mode: power, sigma_rel: 0.02}
+            - {name: power_s03, mode: power, sigma_rel: 0.03}
+            - {name: power_s05, mode: power, sigma_rel: 0.05}
+            - {name: warmup_990, mode: warmup, decay: 0.990, warmup_offset: 10.0}
+
+    - run_id: r6_hhha_memv2
+      group: r6_arch_maxq
+      slot: loki_a
+      arch: vid_hhha_memv2_128m
+      config: configs/vid_hhha_memv2_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: adamw
+          lr_schedule: cosine
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          lr: 4.5e-4
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+          variants:
+            - {name: power_s015, mode: power, sigma_rel: 0.015}
+            - {name: power_s02, mode: power, sigma_rel: 0.02}
+            - {name: power_s03, mode: power, sigma_rel: 0.03}
+            - {name: power_s05, mode: power, sigma_rel: 0.05}
+            - {name: warmup_990, mode: warmup, decay: 0.990, warmup_offset: 10.0}
+
+    # =========================================================================
+    # Group r6_recipe_server (2x IDENTICAL server_2g slots — vid_hhha_st_heavy_128m)
+    # Isolating Top-2 Wave-6 Recipes: Muon+WSD+SWA vs Dual-Teacher SAM-2.1+DINOv2-L
+    # =========================================================================
+    - run_id: r6_muon_wsd_srv
+      group: r6_recipe_server
+      slot: acorn_a
+      arch: vid_hhha_st_heavy_128m
+      config: configs/vid_hhha_st_heavy_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 4.5e-4
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: sqrt
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+          variants:
+            - {name: power_s015, mode: power, sigma_rel: 0.015}
+            - {name: power_s02, mode: power, sigma_rel: 0.02}
+            - {name: power_s03, mode: power, sigma_rel: 0.03}
+            - {name: power_s05, mode: power, sigma_rel: 0.05}
+            - {name: warmup_990, mode: warmup, decay: 0.990, warmup_offset: 10.0}
+            - {name: swa_stage2, mode: swa_stage2, start_frac: 0.65}
+
+    - run_id: r6_dual_dinov2_srv
+      group: r6_recipe_server
+      slot: cashew_a
+      arch: vid_hhha_st_heavy_128m
+      config: configs/vid_hhha_st_heavy_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        aux_teacher:
+          enabled: true
+          model_id: facebook/dinov2-with-registers-large
+          teacher_hw: [336, 560]
+          compile_mode: default
+          local_files_only: true
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          aux_feat_weight: 1.5
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: adamw
+          lr_schedule: cosine
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          lr: 4.5e-4
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+          variants:
+            - {name: power_s015, mode: power, sigma_rel: 0.015}
+            - {name: power_s02, mode: power, sigma_rel: 0.02}
+            - {name: power_s03, mode: power, sigma_rel: 0.03}
+            - {name: power_s05, mode: power, sigma_rel: 0.05}
+            - {name: warmup_990, mode: warmup, decay: 0.990, warmup_offset: 10.0}
+
+    # =========================================================================
+    # Group r6_memkd_ws (1x ws_2g slot — vid_hhha_st_heavy_128m)
+    # 3-Stage Progressive Memory KD (0..45% feat -> 45..65% mem+logit -> 65..100% GT)
+    # + GPU Non-Prompt Random Occlusion (0.25) + max_stride=10
+    # =========================================================================
+    - run_id: r6_3stage_memkd_occ_ws
+      group: r6_memkd_ws
+      slot: work_a
+      arch: vid_hhha_st_heavy_128m
+      config: configs/vid_hhha_st_heavy_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          random_occlude_prob: 0.25
+          max_stride: 10
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: false
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          stage_mem_start: 0.45
+          mem_stage_logit_weight: 0.5
+          mem_stage_use_scene_mem_feat: true
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: adamw
+          lr_schedule: cosine
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          lr: 4.5e-4
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+          variants:
+            - {name: power_s015, mode: power, sigma_rel: 0.015}
+            - {name: power_s02, mode: power, sigma_rel: 0.02}
+            - {name: power_s03, mode: power, sigma_rel: 0.03}
+            - {name: power_s05, mode: power, sigma_rel: 0.05}
+            - {name: warmup_990, mode: warmup, decay: 0.990, warmup_offset: 10.0}

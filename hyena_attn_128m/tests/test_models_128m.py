@@ -1,0 +1,877 @@
+"""Comprehensive unit, causality, streaming-parity, static-cache, 0-graph-break, MOSE-VRAM, and gradient tests for all ~128M video VOS models."""
+
+from __future__ import annotations
+
+import gc
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from nvSubquadratic.nvsubquadratic.modules.rms_norm import RMSNorm
+
+from src.models import (
+    DISTILL_ARCH_NAMES,
+    NEG_INF_LOGIT,
+    STUDENT_FEATURE_DIMS,
+    SUPPORTED_DISTILL_ARCH_NAMES,
+    WAVE6_DISTILL_ARCH_NAMES,
+    WAVE7_DISTILL_ARCH_NAMES,
+    DistillProjectorHead,
+    build_distill_vos_model,
+    tensor_tree_nbytes,
+)
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+CAUSAL_ARCHS = tuple(a for a in SUPPORTED_DISTILL_ARCH_NAMES if a != "vid_hhaa_3d_native_128m")
+NEXTGEN_ARCHS = WAVE6_DISTILL_ARCH_NAMES + WAVE7_DISTILL_ARCH_NAMES
+
+
+def _iter_state_tensors(obj):
+    if isinstance(obj, torch.Tensor):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _iter_state_tensors(v)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            yield from _iter_state_tensors(v)
+    elif hasattr(obj, "__dict__"):
+        for v in vars(obj).values():
+            yield from _iter_state_tensors(v)
+
+
+def test_all_6_models_parameter_matched_128m():
+    """Verify backward-compatible 6-arch baseline + Wave-6 + Wave-7 registries and 128M ± 2% (125.5M–130.5M) param matching."""
+    assert len(DISTILL_ARCH_NAMES) == 6
+    assert len(WAVE6_DISTILL_ARCH_NAMES) == 4
+    assert len(WAVE7_DISTILL_ARCH_NAMES) == 2
+    assert SUPPORTED_DISTILL_ARCH_NAMES == DISTILL_ARCH_NAMES + WAVE6_DISTILL_ARCH_NAMES + WAVE7_DISTILL_ARCH_NAMES
+    counts = {}
+    for arch in SUPPORTED_DISTILL_ARCH_NAMES:
+        m = build_distill_vos_model(arch)
+        assert m.student_feature_dims == STUDENT_FEATURE_DIMS == (128, 256, 256)
+        n_m = sum(p.numel() for p in m.parameters()) / 1e6
+        counts[arch] = n_m
+        assert 125.5 <= n_m <= 130.5, f"{arch} param count {n_m:.2f}M outside 128M ± 2% [125.5, 130.5]"
+    spread = (max(counts.values()) - min(counts.values())) / 128.0
+    assert spread < 0.03, f"Param spread too wide ({spread*100:.2f}%): {counts}"
+
+
+@pytest.mark.parametrize("arch", SUPPORTED_DISTILL_ARCH_NAMES)
+def test_zero_use_quack_across_all_6_models(arch: str):
+    """Gate B invariant: every RMSNorm must set use_quack=False to avoid CuTe DSL .gclock stalls."""
+    m = build_distill_vos_model(arch)
+    bad = [
+        name
+        for name, mod in m.named_modules()
+        if isinstance(mod, RMSNorm) and getattr(mod, "use_quack", False)
+    ]
+    assert not bad, f"{arch} has RMSNorm(use_quack=True): {bad[:5]}"
+
+
+@pytest.mark.parametrize("arch", SUPPORTED_DISTILL_ARCH_NAMES)
+def test_genuine_video_temporal_mixing_and_causality(arch: str):
+    """Prove every backbone mixes across time T, and all causal models have ZERO future-frame leakage."""
+    torch.manual_seed(7)
+    h, w, t = 64, 96, 5
+    model = build_distill_vos_model(arch, ref_hw=(h, w), ref_t=t, window_t=4).to(DEVICE).eval()
+    # Set non-zero initial LayerScale on temporal/attn layers so temporal mixing is measurable even before training
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if any(tok in name for tok in ("ls_s", "ls_t", "ls_mlp", "ls1", "ls2", "layer_scale")):
+                p.fill_(0.2)
+
+    frames_a = torch.randn(1, t, 3, h, w, device=DEVICE, dtype=torch.float32)
+
+    # 1. Perturb past frame t=0 -> MUST change later frame t=3 features (proves true video-native backbone!)
+    frames_past_pert = frames_a.clone()
+    frames_past_pert[:, 0] += 5.0
+    with torch.no_grad():
+        fa = model.forward_features_only(frames_a)
+        fp = model.forward_features_only(frames_past_pert)
+    diff_t3 = (fa["feat_16"][:, 3] - fp["feat_16"][:, 3]).abs().max().item()
+    assert diff_t3 > 1e-4, f"{arch}: frame 0 did not influence frame 3 feat_16 (diff={diff_t3:.2e})!"
+
+    # 2. For all causal models, perturbing future frame t=3 MUST have 0.0 effect on frames t=0,1,2!
+    if model.supports_streaming:
+        frames_fut_pert = frames_a.clone()
+        frames_fut_pert[:, 3] += 10.0
+        with torch.no_grad():
+            ff = model.forward_features_only(frames_fut_pert)
+        for key in ("feat_4", "feat_8", "feat_16"):
+            leak = (fa[key][:, :3] - ff[key][:, :3]).abs().max().item()
+            assert leak == 0.0, f"{arch} leaked future frame t=3 into t<3 on {key}: max_diff={leak:.2e}"
+
+
+@pytest.mark.parametrize("arch", CAUSAL_ARCHS)
+def test_exact_causal_streaming_equivalence_beyond_window(arch: str):
+    """Verify IEEE FP32 clip_forward == streaming_step even when T > window_t (FIFO & KV-cache wraparound!)."""
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.manual_seed(19)
+        b, t, k, h, w = 1, 6, 2, 64, 96  # T=6 > window_t=4 exercises full buffer wraparound!
+        model = build_distill_vos_model(arch, ref_hw=(h, w), ref_t=t, window_t=4).to(DEVICE).eval()
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if any(tok in name for tok in ("ls_s", "ls_t", "ls_mlp", "ls1", "ls2")):
+                    p.fill_(0.15)
+
+        frames = torch.randn(b, t, 3, h, w, device=DEVICE, dtype=torch.float32)
+        pmasks = torch.zeros(b, t, k, h, w, device=DEVICE, dtype=torch.float32)
+        pmasks[:, 0, 0, 10:40, 15:55] = 1.0
+        pmasks[:, 2, 1, 25:58, 35:80] = 1.0  # Mid-video entering object
+        hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+        hp[:, 0, 0] = True
+        hp[:, 2, 1] = True
+        valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+        with torch.no_grad():
+            clip_logits = model.forward_clip(
+                frames, pmasks, hp, valid_objects=valid, return_aux=False, return_features=False
+            )["logits"]
+            st = model.init_streaming_state(b, k, h, w, DEVICE, torch.float32)
+            steps = []
+            for idx in range(t):
+                lt, _, st = model.streaming_step(frames[:, idx], pmasks[:, idx], hp[:, idx], st, valid_objects=valid)
+                steps.append(lt)
+            stream_logits = torch.stack(steps, dim=1)
+
+        max_diff = (clip_logits - stream_logits).abs().max().item()
+        assert max_diff < 5e-4, f"{arch} streaming parity failed (T={t} > W_t=4): max_diff={max_diff:.2e}"
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
+
+
+@pytest.mark.parametrize("arch", SUPPORTED_DISTILL_ARCH_NAMES)
+def test_static_filter_cache_exact_equivalence_and_train_invalidation(arch: str):
+    """Verify enable_static_filter_cache() matches uncached eval exactly and clears on .train()."""
+    torch.manual_seed(11)
+    h, w, t = 64, 96, 3
+    model = build_distill_vos_model(arch, ref_hw=(h, w), ref_t=t, window_t=4).to(DEVICE).eval()
+    frames = torch.randn(1, t, 3, h, w, device=DEVICE, dtype=torch.float32)
+
+    with torch.no_grad():
+        ref = model.forward_features_only(frames)["feat_16"]
+
+    model.enable_static_filter_cache()
+    with torch.no_grad():
+        c1 = model.forward_features_only(frames)["feat_16"]  # populate cache
+        c2 = model.forward_features_only(frames)["feat_16"]  # hit cache
+
+    assert (ref - c1).abs().max().item() < 1e-5
+    assert (ref - c2).abs().max().item() < 1e-5
+
+    # Entering train() must clear all cached static filters so gradients never flow into stale caches
+    model.train()
+    for mod in model.modules():
+        if hasattr(mod, "_static_filter_cache"):
+            assert len(mod._static_filter_cache) == 0
+        if hasattr(mod, "_cached_causal_kernel"):
+            assert len(mod._cached_causal_kernel) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for bf16 autocast check")
+@pytest.mark.parametrize("arch", CAUSAL_ARCHS)
+def test_true_bf16_streaming_state_preservation(arch: str):
+    """Verify streaming_step under bf16 autocast keeps ALL floating-point state tensors in bf16."""
+    h, w = 128, 192
+    model = build_distill_vos_model(arch, ref_hw=(h, w), ref_t=4, window_t=4).to(DEVICE).eval()
+    f = torch.randn(1, 3, h, w, device=DEVICE, dtype=torch.float32)
+    pm = torch.zeros(1, 1, h, w, device=DEVICE, dtype=torch.float32)
+    pm[:, 0, 20:80, 40:120] = 1.0
+
+    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        st = model.init_streaming_state(1, 1, h, w, DEVICE, torch.bfloat16)
+        _, _, st = model.streaming_step(f, pm, torch.tensor([[True]], device=DEVICE), st)
+        for _ in range(4):
+            _, _, st = model.streaming_step(f, None, torch.tensor([[False]], device=DEVICE), st)
+
+    float_dtypes = {t.dtype for t in _iter_state_tensors(st) if t.is_floating_point()}
+    assert float_dtypes == {torch.bfloat16}, f"{arch} state promoted from bf16: {float_dtypes}"
+    assert tensor_tree_nbytes(st) > 0
+
+
+@pytest.mark.parametrize("arch", SUPPORTED_DISTILL_ARCH_NAMES)
+def test_non_divisible_bf16_fwd_bwd_projector_and_zero_unused_params(arch: str):
+    """Verify non-divisible 130x214 bf16 fwd+bwd, DistillProjectorHead, grad_checkpointing, & 0 unused params."""
+    b, t, k, h, w = 1, 3, 2, 130, 214
+    model = build_distill_vos_model(
+        arch, ref_hw=(128, 192), ref_t=4, window_t=4, grad_checkpointing=True
+    ).to(DEVICE).train()
+    proj = DistillProjectorHead(
+        student_dims=model.student_feature_dims,
+        teacher_dims=(256, 256, 256),
+        mem_student_dim=256,
+        mem_teacher_dim=256,
+    ).to(DEVICE).train()
+
+    frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+    pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+    pmasks[:, 0, 0, 20:80, 30:120] = 1.0
+    pmasks[:, 1, 1, 40:100, 60:160] = 1.0
+    hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+    hp[:, 0, 0] = True
+    hp[:, 1, 1] = True
+    valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+    amp_enabled = DEVICE.type == "cuda"
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+        out = model.forward_clip(
+            frames, pmasks, hp, valid_objects=valid, return_aux=True, return_features=True, return_mem_features=True
+        )
+        projected = proj(
+            out,
+            target_hws={"feat_4": (33, 54), "feat_8": (17, 27), "feat_16": (9, 14), "mem_feat_16": (9, 14)},
+        )
+
+    assert out["logits"].shape == (b, t, k + 1, h, w)
+    assert out["obj_logits"].shape == (b, t, k, h, w)
+    assert out["feat_4"].shape[:3] == (b, t, 128)
+    assert out["feat_8"].shape[:3] == (b, t, 256)
+    assert out["feat_16"].shape[:3] == (b, t, 256)
+    assert out["mem_feat_16"].shape[:4] == (b, t, k, 256)
+    assert projected["feat_4"].shape == (b, t, 256, 33, 54)
+    assert projected["feat_8"].shape == (b, t, 256, 17, 27)
+    assert projected["feat_16"].shape == (b, t, 256, 9, 14)
+    assert projected["mem_feat_16"].shape == (b, t, k, 256, 9, 14)
+
+    loss = (
+        out["logits"].float().pow(2).mean()
+        + out["aux_logits_8"].float().pow(2).mean()
+        + projected["feat_4"].float().pow(2).mean()
+        + projected["feat_8"].float().pow(2).mean()
+        + projected["feat_16"].float().pow(2).mean()
+        + projected["mem_feat_16"].float().pow(2).mean()
+    )
+    assert torch.isfinite(loss), f"{arch} produced non-finite loss!"
+    loss.backward()
+
+    unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    nonfinite = [n for n, p in model.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
+    assert not unused, f"{arch} has unused params (breaks DDP find_unused_parameters=False): {unused[:10]}"
+    assert not nonfinite, f"{arch} has non-finite grads: {nonfinite[:10]}"
+
+
+@pytest.mark.parametrize("arch", SUPPORTED_DISTILL_ARCH_NAMES)
+def test_predict_video_long_clip_and_pre_entry_suppression(arch: str):
+    """Verify predict_video (streaming + 3D sliding-window) on non-divisible 130x214, T=10, mid-video entry."""
+    b, t, k, h, w = 1, 10, 2, 130, 214
+    model = build_distill_vos_model(arch, ref_hw=(128, 192), ref_t=4, window_t=4).to(DEVICE).eval()
+    frames = torch.randn(b, t, 3, h, w, device=DEVICE, dtype=torch.float32)
+    pmasks = torch.zeros(b, t, k, h, w, device=DEVICE, dtype=torch.float32)
+    pmasks[:, 0, 0, 20:80, 30:120] = 1.0
+    pmasks[:, 5, 1, 40:100, 60:160] = 1.0  # Object 1 enters at t=5
+    hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+    hp[:, 0, 0] = True
+    hp[:, 5, 1] = True
+    valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+    amp_enabled = DEVICE.type == "cuda"
+    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+        logits = model.predict_video(frames, pmasks, hp, valid_objects=valid, window_size=4)
+
+    assert logits.shape == (b, t, k + 1, h, w)
+    assert torch.isfinite(logits).all()
+    # Object 1 (channel 2) must be suppressed to NEG_INF_LOGIT before frame t=5
+    assert (logits[:, :5, 2] == NEG_INF_LOGIT).all()
+
+
+def test_causal_temporal_hyena_long_t40_no_hang_and_exact_streaming_parity():
+    """Gate-2 regression: T=40 with window_t=8 must use fast causal F.conv1d (never hang) & match streaming."""
+    import time
+    from src.models.st_blocks import CausalTemporalHyena1D
+
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.manual_seed(42)
+        mod = CausalTemporalHyena1D(dim=64, temporal_dim=32, window_t=8).to(DEVICE).eval()
+        x = torch.randn(1, 40, 64, 64, device=DEVICE, dtype=torch.float32)
+
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            y_clip = mod.forward_clip(x)
+        if DEVICE.type == "cuda":
+            torch.cuda.synchronize(DEVICE)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 5.0, f"T=40 CausalTemporalHyena1D took too long ({elapsed:.2f}s)!"
+        assert torch.isfinite(y_clip).all()
+
+        with torch.no_grad():
+            st = mod.init_state(1, 64, DEVICE, torch.float32)
+            ys = []
+            for idx in range(40):
+                yt, st = mod.forward_step(x[:, idx], st)
+                ys.append(yt)
+            y_stream = torch.stack(ys, dim=1)
+        assert (y_clip - y_stream).abs().max().item() < 1e-4
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
+
+
+def test_mem_attn_propagator_zero_graph_breaks_and_compile_parity():
+    """Gate-2 regression: MemoryBankAttentionPropagator.forward_clip_from_features has 0 graph breaks."""
+    from src.models import (
+        MemoryBankAttentionPropagator,
+        SharedHighResMaskDecoder,
+        SharedMaskValueEncoder,
+    )
+
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.manual_seed(123)
+        prop = MemoryBankAttentionPropagator(mem_dim=64, num_layers=1, num_heads=4, max_recent_frames=3, num_object_slots=4).to(DEVICE).eval()
+        m_enc = SharedMaskValueEncoder(mem_dim=64).to(DEVICE).eval()
+        m_dec = SharedHighResMaskDecoder(mem_dim=64, p8_dim=64, p4_dim=32).to(DEVICE).eval()
+
+        b, t, k, h, w = 1, 4, 2, 64, 64
+        f16 = torch.randn(b, t, 64, 4, 4, device=DEVICE)
+        p8 = torch.randn(b, t, 64, 8, 8, device=DEVICE)
+        p4 = torch.randn(b, t, 32, 16, 16, device=DEVICE)
+        pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+        pmasks[:, 0, 0, 10:30, 10:30] = 1.0
+        pmasks[:, 2, 1, 20:50, 20:50] = 1.0
+        hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+        hp[:, 0, 0] = True
+        hp[:, 2, 1] = True
+        valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+        def _run(f16_s, p8_s, p4_s, pm_s, hp_s, val_s):
+            logits, obj, aux, _ = prop.forward_clip_from_features(
+                f16_seq=f16_s,
+                p8_seq=p8_s,
+                p4_seq=p4_s,
+                out_hw=(h, w),
+                prompt_masks=pm_s,
+                has_prompt=hp_s,
+                valid_objects=val_s,
+                mask_encoder=m_enc,
+                mask_decoder=m_dec,
+                return_aux=True,
+            )
+            return logits, obj, aux
+
+        with torch.no_grad():
+            eager_l, eager_o, eager_a = _run(f16, p8, p4, pmasks, hp, valid)
+            expl = torch._dynamo.explain(_run)(f16, p8, p4, pmasks, hp, valid)
+            assert expl.graph_break_count == 0, f"Expected 0 graph breaks, got {expl.graph_break_count}: {expl.break_reasons}"
+            compiled_fn = torch.compile(_run, fullgraph=True)
+            comp_l, comp_o, comp_a = compiled_fn(f16, p8, p4, pmasks, hp, valid)
+
+        assert (eager_l - comp_l).abs().max().item() < 1e-4
+        assert (eager_o - comp_o).abs().max().item() < 1e-4
+        assert (eager_a - comp_a).abs().max().item() < 1e-4
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
+
+
+def test_mem_attn_v2_zero_graph_breaks_compile_parity_and_occlusion_retention():
+    """Wave-6 Gate: MemAttn-v2 has 0 graph breaks, <1e-4 fullgraph compile parity, <=12MB/obj state, and protects long-term memory across 15-frame occlusion."""
+    from src.models import (
+        MemoryBankAttentionPropagatorV2,
+        SharedHighResMaskDecoder,
+        SharedMaskValueEncoder,
+    )
+
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.manual_seed(321)
+        prop = MemoryBankAttentionPropagatorV2(
+            mem_dim=64,
+            num_layers=1,
+            num_heads=4,
+            max_recent_frames=3,
+            max_long_frames=2,
+            long_term_stride=4,
+            max_ptr_history=6,
+            ptr_stride=2,
+            num_object_slots=4,
+        ).to(DEVICE).eval()
+        m_enc = SharedMaskValueEncoder(mem_dim=64).to(DEVICE).eval()
+        m_dec = SharedHighResMaskDecoder(mem_dim=64, p8_dim=64, p4_dim=32).to(DEVICE).eval()
+
+        b, t, k, h, w = 1, 6, 2, 64, 64
+        f16 = torch.randn(b, t, 64, 4, 4, device=DEVICE)
+        p8 = torch.randn(b, t, 64, 8, 8, device=DEVICE)
+        p4 = torch.randn(b, t, 32, 16, 16, device=DEVICE)
+        pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+        pmasks[:, 0, 0, 10:30, 10:30] = 1.0
+        pmasks[:, 2, 1, 20:50, 20:50] = 1.0
+        hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+        hp[:, 0, 0] = True
+        hp[:, 2, 1] = True
+        valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+        def _run(f16_s, p8_s, p4_s, pm_s, hp_s, val_s):
+            logits, obj, aux, _ = prop.forward_clip_from_features(
+                f16_seq=f16_s,
+                p8_seq=p8_s,
+                p4_seq=p4_s,
+                out_hw=(h, w),
+                prompt_masks=pm_s,
+                has_prompt=hp_s,
+                valid_objects=val_s,
+                mask_encoder=m_enc,
+                mask_decoder=m_dec,
+                return_aux=True,
+            )
+            return logits, obj, aux
+
+        with torch.no_grad():
+            eager_l, eager_o, eager_a = _run(f16, p8, p4, pmasks, hp, valid)
+            expl = torch._dynamo.explain(_run)(f16, p8, p4, pmasks, hp, valid)
+            assert expl.graph_break_count == 0, f"MemAttn-v2 expected 0 graph breaks, got {expl.graph_break_count}: {expl.break_reasons}"
+            compiled_fn = torch.compile(_run, fullgraph=True)
+            comp_l, comp_o, comp_a = compiled_fn(f16, p8, p4, pmasks, hp, valid)
+
+        assert (eager_l - comp_l).abs().max().item() < 1e-4
+        assert (eager_o - comp_o).abs().max().item() < 1e-4
+        assert (eager_a - comp_a).abs().max().item() < 1e-4
+
+        # Verify bf16 per-object streaming state <= 12 MB/obj @ 384x640 (H16=24, W16=40)
+        prop_full = MemoryBankAttentionPropagatorV2(mem_dim=256, max_recent_frames=5, max_long_frames=3)
+        st_384 = prop_full.init_state(1, 1, 24, 40, torch.device("cpu"), torch.bfloat16)
+        mb_per_obj = tensor_tree_nbytes(st_384) / (1024**2)
+        assert mb_per_obj <= 12.0, f"MemAttn-v2 bf16 state {mb_per_obj:.2f} MB/obj exceeds 12 MB/obj budget!"
+
+        # Verify occlusion protection: force decoder bias strongly negative so object disappears (fg_peak ~ 0)
+        # after t=1 fills initial long-term & pointer slots; long_k/v & hist_ptr MUST remain uncorrupted!
+        with torch.no_grad():
+            st = prop.init_state(1, 1, 4, 4, DEVICE, torch.float32)
+            # Frame 0: prompt
+            _, _, _, st = prop.step_from_features(
+                f16[:, 0], p8[:, 0], p4[:, 0], (h, w), pmasks[:, 0, :1], hp[:, 0, :1], valid[:, :1], st, m_enc, m_dec
+            )
+            # Frame 1: object clearly visible (bias +6 -> prob ~ 0.997) -> populates long_k/v & hist_ptr
+            m_dec.out_head.bias.fill_(6.0)
+            _, _, _, st = prop.step_from_features(
+                f16[:, 1], p8[:, 1], p4[:, 1], (h, w), None, torch.zeros((1, 1), dtype=torch.bool, device=DEVICE), valid[:, :1], st, m_enc, m_dec
+            )
+            assert st.long_valid.any().item() and st.hist_ptr_valid.any().item()
+            saved_long_k = st.long_k.clone()
+            saved_long_v = st.long_v.clone()
+            saved_hist_ptr = st.hist_ptr.clone()
+
+            # Frames 2..17 (16 consecutive full-occlusion frames: bias -12 -> prob ~ 6e-6 < occ_write_thresh=0.20)
+            m_dec.out_head.bias.fill_(-12.0)
+            for step_t in range(16):
+                f_idx = step_t % t
+                _, _, _, st = prop.step_from_features(
+                    f16[:, f_idx] + float(step_t + 1),
+                    p8[:, f_idx],
+                    p4[:, f_idx],
+                    (h, w),
+                    None,
+                    torch.zeros((1, 1), dtype=torch.bool, device=DEVICE),
+                    valid[:, :1],
+                    st,
+                    m_enc,
+                    m_dec,
+                )
+            assert torch.equal(st.long_k, saved_long_k), "Long-term memory keys were corrupted during 16-frame occlusion!"
+            assert torch.equal(st.long_v, saved_long_v), "Long-term memory values were corrupted during 16-frame occlusion!"
+            assert torch.equal(st.hist_ptr, saved_hist_ptr), "Object pointer bank was corrupted during 16-frame occlusion!"
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
+
+
+def test_resformer_film_and_qknorm_active_gradients():
+    """Verify ResFormer value-residual, per-frame FiLM SIREN conditioning, and Hyena QK-Norm receive finite non-zero grads."""
+    b, t, k, h, w = 1, 3, 1, 64, 96
+    model = build_distill_vos_model(
+        "vid_vit5_resformer_hhha_128m", ref_hw=(h, w), ref_t=t, window_t=4
+    ).to(DEVICE).train()
+    frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+    pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+    pmasks[:, 0, 0, 10:40, 15:60] = 1.0
+    hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+    hp[:, 0, 0] = True
+    valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+    amp_enabled = DEVICE.type == "cuda"
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+        out = model.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True, return_features=True)
+    loss = out["logits"].float().pow(2).mean() + out["aux_logits_8"].float().pow(2).mean()
+    loss.backward()
+
+    vres_params = [(n, p) for n, p in model.named_parameters() if "v_res_logit" in n]
+    film_params = [(n, p) for n, p in model.named_parameters() if "film_generator" in n or "film_reg_pool" in n]
+    qnorm_params = [(n, p) for n, p in model.named_parameters() if "spatial_hyena.mixer.q_norm" in n]
+    assert len(vres_params) == 3, f"Expected 3 ResFormer v_res_logit params (blocks 7,11,15), got {len(vres_params)}"
+    assert len(film_params) > 0, "Expected FiLM generator & register pooling params"
+    assert len(qnorm_params) > 0, "Expected Hyena QK-Norm params"
+    for group_name, group in (("vres", vres_params), ("film", film_params), ("qnorm", qnorm_params)):
+        for n, p in group:
+            assert p.grad is not None and torch.isfinite(p.grad).all(), f"{group_name} param {n} missing/non-finite grad"
+        assert any(p.grad.abs().max().item() > 0.0 for _, p in group), f"{group_name} group received all-zero grads"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for regional compile test")
+@pytest.mark.parametrize("arch", NEXTGEN_ARCHS)
+def test_wave6_regional_compile_compatibility_and_zero_recompiles(arch: str):
+    """Verify every Wave-6 model compiles cleanly under production `_apply_regional_compile` with 0 steady-state recompiles."""
+    from src.models.st_blocks import _BLOCK_CAUSAL_MASK_CACHE, _SPATIAL_ROPE_ANGLES_CACHE
+    from src.optim.eval_utils import _preserve_training_caches
+    from src.train_distill import DistillTrainWrapper, _apply_regional_compile, _get_dynamo_frame_count
+
+    torch._dynamo.reset()
+    _BLOCK_CAUSAL_MASK_CACHE.clear()
+    _SPATIAL_ROPE_ANGLES_CACHE.clear()
+
+    b, t, k, h, w = 1, 4, 2, 128, 192
+    model = build_distill_vos_model(arch, drop_path_rate=0.05, ref_hw=(h, w), ref_t=t, window_t=4).to(DEVICE).train()
+    wrapper = DistillTrainWrapper(student=model, projectors=None).to(DEVICE).train()
+    n_comp = _apply_regional_compile(wrapper, mode="default", fullgraph=False)
+    assert n_comp > 0
+
+    frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+    pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+    pmasks[:, 0, 0, 20:80, 30:120] = 1.0
+    pmasks[:, 1, 1, 30:90, 50:150] = 1.0
+    hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+    hp[:, 0, 0] = True
+    hp[:, 1, 1] = True
+    valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+    try:
+        # Warmup 3 steps (matches production `compile_warmup_steps=3`)
+        for _ in range(3):
+            wrapper.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out, _ = wrapper(frames, pmasks, hp, valid_objects=valid, return_aux=True, return_features=True)
+                loss = out["logits"].float().pow(2).mean() + out["aux_logits_8"].float().pow(2).mean()
+            assert torch.isfinite(loss)
+            loss.backward()
+
+        c_after_warmup = _get_dynamo_frame_count()
+        # Steady-state step + variable-res eager eval + post-eval steady-state step
+        for _ in range(2):
+            wrapper.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out, _ = wrapper(frames, pmasks, hp, valid_objects=valid, return_aux=True, return_features=True)
+                loss = out["logits"].float().pow(2).mean() + out["aux_logits_8"].float().pow(2).mean()
+            assert torch.isfinite(loss)
+            loss.backward()
+        c_steady = _get_dynamo_frame_count()
+        assert c_steady == c_after_warmup, f"{arch} steady-state recompiles: {c_steady - c_after_warmup}"
+
+        # Variable-resolution uncompiled validation must not trigger post-val recompiles
+        model.eval()
+        with _preserve_training_caches(model), torch.compiler.set_stance("force_eager"), torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            fv = torch.randn(1, 5, 3, 160, 240, device=DEVICE)
+            pmv = torch.zeros(1, 5, 1, 160, 240, device=DEVICE)
+            pmv[:, 0, 0, 20:100, 30:140] = 1.0
+            hpv = torch.zeros(1, 5, 1, device=DEVICE, dtype=torch.bool)
+            hpv[:, 0, 0] = True
+            lv = model.predict_video(fv, pmv, hpv, torch.ones(1, 1, dtype=torch.bool, device=DEVICE), window_size=4)
+            assert torch.isfinite(lv).all()
+
+        model.train()
+        wrapper.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out, _ = wrapper(frames, pmasks, hp, valid_objects=valid, return_aux=True, return_features=True)
+            loss = out["logits"].float().pow(2).mean() + out["aux_logits_8"].float().pow(2).mean()
+        assert torch.isfinite(loss)
+        loss.backward()
+        c_post_val = _get_dynamo_frame_count()
+        assert c_post_val == c_steady, f"{arch} post-val recompiles: {c_post_val - c_steady}"
+    finally:
+        del wrapper, model
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MOSE worst-case VRAM stress test")
+@pytest.mark.parametrize("arch", NEXTGEN_ARCHS)
+def test_mose_worst_case_k20_zero_oom(arch: str):
+    """Verify MOSE worst-case K=20 objects @ 480x854 streaming across T=12 frames runs with 0 OOM and finite logits."""
+    h, w, k = 480, 854, 20
+    model = None
+    try:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(DEVICE)
+        model = build_distill_vos_model(arch, ref_hw=(384, 640), ref_t=8, window_t=8).to(DEVICE).eval()
+        model.enable_static_filter_cache()
+
+        frame = torch.randn(1, 3, h, w, device=DEVICE, dtype=torch.bfloat16)
+        pm = torch.zeros(1, k, h, w, device=DEVICE, dtype=torch.bfloat16)
+        for obj_i in range(k):
+            y0 = (obj_i * 20) % (h - 40)
+            x0 = (obj_i * 37) % (w - 40)
+            pm[:, obj_i, y0 : y0 + 32, x0 : x0 + 32] = 1.0
+        hp0 = torch.ones(1, k, device=DEVICE, dtype=torch.bool)
+        hp1 = torch.zeros(1, k, device=DEVICE, dtype=torch.bool)
+        valid = torch.ones(1, k, device=DEVICE, dtype=torch.bool)
+
+        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            st = model.init_streaming_state(1, k, h, w, DEVICE, torch.bfloat16)
+            logits, _, st = model.streaming_step(frame, pm, hp0, st, valid_objects=valid)
+            assert torch.isfinite(logits).all()
+            for _ in range(11):
+                logits, _, st = model.streaming_step(frame, None, hp1, st, valid_objects=valid)
+            assert torch.isfinite(logits).all()
+
+        peak_gb = torch.cuda.max_memory_allocated(DEVICE) / (1024**3)
+        assert peak_gb < 24.0, f"{arch} MOSE K=20 480p peak VRAM too high: {peak_gb:.2f} GB"
+    finally:
+        if model is not None:
+            del model
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for MOSE T=500 K=10 long-horizon stress test")
+@pytest.mark.parametrize(
+    "arch",
+    (
+        "vid_hhha_memv2_128m",
+        "vid_vit5_convstem_hhha_128m",
+        "vid_vit5_hhha_memv2_128m",
+        "vid_vit5_hhha_multitap_memv2_128m",
+    ),
+)
+def test_mose_long_video_t500_k10_constant_vram_zero_oom(arch: str):
+    """Verify MOSE ultra-long T=500, K=10 @ 480x854 runs with O(1) constant VRAM (zero leak) and finite logits."""
+    h, w, k = 480, 854, 10
+    model = None
+    try:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(DEVICE)
+        model = build_distill_vos_model(arch, ref_hw=(384, 640), ref_t=8, window_t=8).to(DEVICE).eval()
+        model.enable_static_filter_cache()
+
+        frame = torch.randn(1, 3, h, w, device=DEVICE, dtype=torch.bfloat16)
+        pm = torch.zeros(1, k, h, w, device=DEVICE, dtype=torch.bfloat16)
+        for obj_i in range(k):
+            pm[:, obj_i, obj_i * 40 : obj_i * 40 + 32, obj_i * 60 : obj_i * 60 + 32] = 1.0
+        hp0 = torch.ones(1, k, device=DEVICE, dtype=torch.bool)
+        hp1 = torch.zeros(1, k, device=DEVICE, dtype=torch.bool)
+        valid = torch.ones(1, k, device=DEVICE, dtype=torch.bool)
+
+        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            st = model.init_streaming_state(1, k, h, w, DEVICE, torch.bfloat16)
+            logits, _, st = model.streaming_step(frame, pm, hp0, st, valid_objects=valid)
+            mem_at_20 = 0
+            state_bytes_at_20 = 0
+            for step_idx in range(1, 500):
+                logits, _, st = model.streaming_step(frame, None, hp1, st, valid_objects=valid)
+                if step_idx == 20:
+                    gc.collect()
+                    torch.cuda.synchronize(DEVICE)
+                    mem_at_20 = torch.cuda.memory_allocated(DEVICE)
+                    state_bytes_at_20 = tensor_tree_nbytes(st)
+            gc.collect()
+            torch.cuda.synchronize(DEVICE)
+            mem_at_500 = torch.cuda.memory_allocated(DEVICE)
+            state_bytes_at_500 = tensor_tree_nbytes(st)
+            assert torch.isfinite(logits).all()
+
+        # Exact O(1) streaming state footprint (0 bytes drift) + bounded GPU allocator footprint over T=500
+        assert state_bytes_at_500 == state_bytes_at_20, (
+            f"{arch} state bytes drifted over T=500: {state_bytes_at_20} -> {state_bytes_at_500}"
+        )
+        drift_mb = abs(mem_at_500 - mem_at_20) / (1024**2)
+        assert drift_mb < 16.0, f"{arch} leaked GPU memory over T=500 frames: drift={drift_mb:.2f} MB"
+    finally:
+        if model is not None:
+            del model
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def test_mem_attn_v2_stride2_writes_long_and_ptr_and_matches_streaming():
+    """Wave-7 regression (#268 nit): mem_update_stride=2 populates long-term & pointer banks on write ticks and matches streaming."""
+    from src.models import (
+        MemoryBankAttentionPropagatorV2,
+        SharedHighResMaskDecoder,
+        SharedMaskValueEncoder,
+    )
+
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.manual_seed(777)
+        prop = MemoryBankAttentionPropagatorV2(
+            mem_dim=64,
+            num_layers=1,
+            num_heads=4,
+            max_recent_frames=3,
+            max_long_frames=2,
+            long_term_stride=4,
+            max_ptr_history=6,
+            ptr_stride=2,
+            num_object_slots=4,
+        ).to(DEVICE).eval()
+        m_enc = SharedMaskValueEncoder(mem_dim=64).to(DEVICE).eval()
+        m_dec = SharedHighResMaskDecoder(mem_dim=64, p8_dim=64, p4_dim=32).to(DEVICE).eval()
+
+        b, t, k, h, w = 1, 12, 2, 64, 64
+        f16 = torch.randn(b, t, 64, 4, 4, device=DEVICE)
+        p8 = torch.randn(b, t, 64, 8, 8, device=DEVICE)
+        p4 = torch.randn(b, t, 32, 16, 16, device=DEVICE)
+        pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+        pmasks[:, 0, 0, 10:30, 10:30] = 1.0
+        pmasks[:, 4, 1, 20:50, 20:50] = 1.0
+        hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+        hp[:, 0, 0] = True
+        hp[:, 4, 1] = True
+        valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+        with torch.no_grad():
+            m_dec.out_head.bias.fill_(4.0)  # visible object -> fg_peak >= occ_write_thresh
+            clip_l, _, _, st_clip = prop.forward_clip_from_features(
+                f16_seq=f16,
+                p8_seq=p8,
+                p4_seq=p4,
+                out_hw=(h, w),
+                prompt_masks=pmasks,
+                has_prompt=hp,
+                valid_objects=valid,
+                mask_encoder=m_enc,
+                mask_decoder=m_dec,
+                return_aux=False,
+                mem_update_stride=2,
+            )
+            assert st_clip.fifo_valid[:, 0].any().item(), "FIFO bank not written with mem_update_stride=2"
+            assert st_clip.long_valid[:, 0].any().item(), "Long-term bank not written with mem_update_stride=2"
+            assert st_clip.hist_ptr_valid[:, 0].any().item(), "Pointer bank not written with mem_update_stride=2"
+            assert st_clip.long_valid[:, 0].sum().item() >= 2, "Expected >=2 long-term writes over T=12 stride=2"
+            assert st_clip.hist_ptr_valid[:, 0].sum().item() >= 3, "Expected >=3 pointer writes over T=12 stride=2"
+
+            # Verify exact streaming parity at mem_update_stride=2
+            st = prop.init_state(b, k, 4, 4, DEVICE, torch.float32)
+            step_ls = []
+            for ti in range(t):
+                lt, _, _, st = prop.step_from_features(
+                    f16[:, ti],
+                    p8[:, ti],
+                    p4[:, ti],
+                    (h, w),
+                    pmasks[:, ti],
+                    hp[:, ti],
+                    valid,
+                    st,
+                    m_enc,
+                    m_dec,
+                    return_aux=False,
+                    mem_update_stride=2,
+                )
+                step_ls.append(lt)
+            stream_l = torch.stack(step_ls, dim=1)
+            assert (clip_l - stream_l).abs().max().item() < 1e-4
+
+            # Verify 0 graph breaks with mem_update_stride=2
+            def _run_s2(f16_s, p8_s, p4_s, pm_s, hp_s, val_s):
+                lo, ob, _, _ = prop.forward_clip_from_features(
+                    f16_s, p8_s, p4_s, (h, w), pm_s, hp_s, val_s, m_enc, m_dec, return_aux=False, mem_update_stride=2
+                )
+                return lo, ob
+
+            expl = torch._dynamo.explain(_run_s2)(f16[:, :6], p8[:, :6], p4[:, :6], pmasks[:, :6], hp[:, :6], valid)
+            assert expl.graph_break_count == 0, f"stride=2 graph breaks: {expl.graph_break_count}"
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
+
+
+def test_multitap_deep_supervision_all_four_taps_and_stage2_zero_unused_params():
+    """Wave-7 Gate: vid_vit5_hhha_multitap_memv2_128m taps {3,7,11,15}, gets active grads on all 4 taps even in Stage-2 mask-only mode."""
+    b, t, k, h, w = 1, 3, 2, 130, 214
+    model = build_distill_vos_model(
+        "vid_vit5_hhha_multitap_memv2_128m", ref_hw=(128, 192), ref_t=t, window_t=4, grad_checkpointing=True
+    ).to(DEVICE).train()
+    assert model.backbone.tap_indices == (3, 7, 11, 15)
+
+    frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+    pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+    pmasks[:, 0, 0, 20:80, 30:120] = 1.0
+    pmasks[:, 1, 1, 40:100, 60:160] = 1.0
+    hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+    hp[:, 0, 0] = True
+    hp[:, 1, 1] = True
+    valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+    # Pure Stage-2 GT-only mode (return_features=False, return_aux=False) must still use 100% of tap/neck params!
+    amp_enabled = DEVICE.type == "cuda"
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+        out = model.forward_clip(
+            frames, pmasks, hp, valid_objects=valid, return_aux=False, return_features=False
+        )
+    loss = out["logits"].float().pow(2).mean()
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    # Every param except mask_decoder.aux_head_8 (when return_aux=False) must receive a finite grad
+    unused = [
+        n
+        for n, p in model.named_parameters()
+        if p.requires_grad and p.grad is None and "aux_head_8" not in n
+    ]
+    assert not unused, f"Multi-tap Stage-2 mask-only mode left unused params: {unused[:10]}"
+
+    for prefix in ("backbone.tap_norms.", "neck.lat15.", "neck.lat11.", "neck.up8_t7.", "neck.up4_t3."):
+        group = [(n, p) for n, p in model.named_parameters() if n.startswith(prefix)]
+        assert len(group) > 0, f"Missing expected multi-tap param group {prefix}"
+        assert any(p.grad is not None and p.grad.abs().max().item() > 0.0 for _, p in group), (
+            f"Multi-tap group {prefix} received all-zero grads!"
+        )
+
+
+@pytest.mark.parametrize("arch", WAVE7_DISTILL_ARCH_NAMES)
+def test_wave7_muon_partitioning_zero_leaks(arch: str):
+    """Verify Muon+AuxAdamW partitioning on Wave-7 architectures routes 85–92% to Muon with 0 suspect leaks."""
+    from src.optim.muon import is_muon_parameter
+
+    model = build_distill_vos_model(arch)
+    muon_params = 0
+    total_params = 0
+    suspect_tokens = (
+        "tap_norms",
+        "slot_time_emb",
+        "ptr_time_emb",
+        "obj_queries_init",
+        "no_obj_ptr",
+        "occ_null_val",
+        "reg_tokens",
+        "occ_head.3",
+        "stem_conv",
+        "neck.",
+        "mask_encoder.",
+        "mask_decoder.",
+    )
+    leaks = []
+    for name, param in model.named_parameters():
+        total_params += param.numel()
+        if is_muon_parameter(name, param):
+            muon_params += param.numel()
+            if any(tok in name for tok in suspect_tokens):
+                leaks.append((name, tuple(param.shape)))
+    frac = muon_params / max(total_params, 1)
+    assert not leaks, f"{arch} leaked non-hidden params into Muon: {leaks}"
+    assert 0.85 <= frac <= 0.93, f"{arch} Muon fraction {frac*100:.2f}% outside expected [85%, 93%]"
+
+
+

@@ -1,0 +1,32 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_vit5_convstem_hhha_128m (127.65M params)
+# Wave-6 Conv+Hyena High-Res Stem (1/4 CausalSTConv + 1/8 CausalSTHyena) + HybridStemFPNNeck + 1/16 ViT-5 HHHAx4 trunk.
+# Measured on acorn (RTX PRO 6000 Server Ed, 384x640, T=8, K=3, B=4 student fwd+bwd):
+#   Regional default (B=4, ckpt=0): 788.4 ms (5.07 c/s 1G, 49.64 GB VRAM, 0 recompiles, 8.22 FPS 1080p streaming)
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_vit5_convstem_hhha_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

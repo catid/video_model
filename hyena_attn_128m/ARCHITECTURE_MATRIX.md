@@ -1,0 +1,174 @@
+# Fixed-Budget ~128M Video-Native HyenaND + Full Attention VOS Architecture Matrix
+
+> **Objective**: Design and parameter-match (`128M ± 2%`, achieved **`126.11M – 129.43M`**, `< 2.6%` spread!) **6 genuine video-native spatio-temporal architectures** combining `HyenaND` (`nvSubquadratic`, `arXiv:2607.19378v3`) and `Full Attention` (`Flash/cuDNN SDPA + 3D Factorized Split-Half RoPE`) for fixed-wall-clock distillation from `facebook/sam2.1-hiera-large` (`224.45M`).
+> **Video-Native Mandate (#172)**: Every single architecture mixes across **BOTH time `T` AND space `(H, W)` directly inside the backbone blocks** — ZERO frame-independent still-image backbones!
+> **Engineering Invariants**: Strictly `RMSNorm(..., use_quack=False)` across 100% of layers, zero unused parameters (`DDP(find_unused_parameters=False)` safe), exact causal streaming parity (`T=6 > window_t=4` verified to `< 5e-4` in IEEE FP32 across all 5 causal models), true `bf16` streaming state, bit-exact eval-mode static FFT filter caching (`enable_static_filter_cache()`), and shared lazy block-causal masks + spatial RoPE tables (zero per-layer mask duplication).
+
+---
+
+## 1. Controlled 6-Architecture Matrix (`128M ± 2%`)
+
+All 6 models share the **exact same**:
+- Multi-scale Feature-KD output widths **`(C4, C8, C16) = (128, 256, 256)`** (full top-down FPN fusion `S4 -> F16 -> P8 -> P4` so 100% of backbone stages receive direct Feature-KD gradients!)
+- **`SharedMaskValueEncoder` + `SharedHighResMaskDecoder`** (`3.55M` params)
+- **`MemoryBankAttentionPropagator`** (`8.98M` params, `M=6` fixed-capacity bank: Slot 0 permanent prompt + 5 FIFO recent frames + `ConvGRUCell2D`, `6.09 MB/obj` `bf16` @ `384×640`)
+- Optional training-only **`DistillProjectorHead(student_dims=(128, 256, 256), teacher_dims=(256, 256, 256), mem_student_dim=256, mem_teacher_dim=256)`** (excluded from the `~128M` inference param budget & deployment export!)
+
+| # | Architecture (`DISTILL_ARCH_NAMES`) | Shape / Dims | Stage Composition (`H_st`=2D+1D-T Hyena, `A_st`=Causal 3D-RoPE Full Attn, `H_3d`=Joint 3D Hyena) | Total Params | Backbone | Neck | Head+Prop | Causal Streaming | Scientific Axis Isolated |
+|---|---|---|---|---:|---:|---:|---:|:---:|---|
+| 1 | **`vid_hhaa_2d1d_pyr_128m`** | 4-stage deep `(128, 256, 512, 1024)`, depths `[2, 2, 18, 4]` | S1–2: `H_st`, S3–4: `A_st` (`kv_s=1`) | **126.91M** | 112.27M | 2.11M | 12.53M | **Yes** (`T=1`) | Baseline stage-split `HHAA` video pyramid |
+| 2 | **`vid_ha_interleaved_st_128m`** | 4-stage deep `(128, 256, 512, 1024)`, depths `[2, 2, 16, 4]` | S1: `H_st×2`; S2: `(H_st, A_st*)`; S3: `(H_st, A_st)×8`; S4: `(H_st, A_st)×2` | **129.43M** | 114.79M | 2.11M | 12.53M | **Yes** (`T=1`) | 1:1 interleaved `(HA)` vs stage-split `HHAA` |
+| 3 | **`vid_hhha_st_heavy_128m`** | 4-stage deep `(128, 256, 512, 960)`, depths `[2, 4, 16, 4]` | S1: `H_st×2`; S2: `HHHA*`; S3: `(HHHA)×4`; S4: `HHHA` | **128.80M** | 114.17M | 2.11M | 12.53M | **Yes** (`T=1`) | Paper Table 2 3:1 subquadratic-heavy `(HHHA)` |
+| 4 | **`vid_hhaa_3d_native_128m`** | 4-stage deep `(128, 256, 512, 1024)`, depths `[2, 2, 18, 4]` | S1–2: **Joint 3D `H_3d`** (`CKConvND(3D)`), S3–4: `A_st` | **126.59M** | 111.95M | 2.11M | 12.53M | Windowed (`T=8`) | Native joint 3D FFT Hyena vs factorized 2D+1D `subq_ops` |
+| 5 | **`vid_hhaa_wide_shallow_128m`** | 4-stage wide-shallow `(160, 320, 640, 1280)`, depths `[2, 2, 9, 3]` | S1–2: `H_st`, S3–4: `A_st` (`16` vs `26` blocks) | **126.11M** | 111.35M | 2.23M | 12.53M | **Yes** (`T=1`) | Width vs depth at fixed ~128M & wall-clock |
+| 6 | **`vid_vit5_ha_3d_iso_128m`** | Isotropic `p=1×16×16`, `D=768`, `depth=14`, `heads=12`, `4` regs | Alternating `(H_st, A_st)×7` w/ 3D dual-base RoPE + `SimpleFPN` | **126.28M** | 109.18M | 4.58M | 12.53M | **Yes** (`T=1`) | Isotropic Video ViT-5 vs 4-stage hierarchical pyramid |
+
+*\*Note on Stage-2 (`1/8`) `A_st`*: In Architectures #2 and #3, Stage-2 `A_st` applies `2×` depthwise spatial KV pooling (`kv_stride=2`, preserving exact centered `2j+0.5` RoPE coordinates) so every `1/8` query still attends globally across the full frame and all causal past frames at `4×` lower cost and 1080p safety; Stages 3, 4, and Isotropic `p=16` all use pure unpooled `kv_stride=1` Full Attention.
+
+---
+
+## 2. Core Video-Native Spatio-Temporal Mechanisms (`src/models/st_blocks.py`)
+
+1. **`CausalSTHyena2D1DBlock` (`H_st`)**:
+   - **Spatial 2D HyenaND**: `QKVSequenceMixer(Hyena(CKConvND(data_dim=2, subq_ops_auto)))` dispatching `subq_ops_fused` (`<=16×16` CUDA), `subq_ops` (`>16` CUDA), and `torch_fft` (CPU/ONNX), wrapped with bit-exact eval-mode `attach_ckconv_static_filter_cache`.
+   - **Causal 1D-T Temporal Hyena (`CausalTemporalHyena1D`)**: Factorized `D_t = C/2` gated Hyena across `T` with `k=3` causal short conv + implicit `SIRENKernelND(1D) * GaussianModulationND(1D)` causal long kernel (`window_t = 8`). Auto-dispatches exact causal `F.conv1d` for short clips (`T <= 32` — **156× faster** than cuFFT at `N=61,440, T=8`: `0.79 ms` vs `123.34 ms`, `3.8e-6` exact parity!) and `subq_ops` `causal_fftconv1d_bhl` for `T > 32`. Streaming uses bounded FIFO buffers (`short_buf` len 2, `long_buf` len 7 in `bf16`), guaranteeing exact clip == streaming equivalence even for `T > window_t`.
+   - **Strictly Causal Per-Frame GRN**: Reshapes `[B, T, H, W, 4C] -> [B*T, H, W, 4C]` before `GlobalResponseNorm` so L2 normalization never leaks across time `T`.
+2. **`CausalSTAttentionBlock` (`A_st`)**:
+   - Per-head `RMSNorm(head_dim, use_quack=False)` QK-Norm applied **before** **3D Factorized Split-Half RoPE** (`[T | Y | X]`, e.g., `64 -> (16, 24, 24)` matching `nvSubquadratic` ViT-5 convention, with dual-base `reg_rope_base=100.0` on `2×2` perfect-square registers in Architecture #6).
+   - Shared lazy block-causal sliding-window mask (`get_shared_block_causal_window_mask`) across all layers (zero per-block buffer duplication — cut `1080p` streaming VRAM by `9.5×`: `83 GB -> 8.8 GB` and saved `1–5.6 GB` training VRAM!) and shared 2D spatial RoPE tables.
+   - Streaming uses a bounded rolling post-RoPE KV cache (`window_t - 1 = 7` frames in `bf16`) with **`attn_mask=None`** (pure Flash/Efficient SDPA).
+
+---
+
+## 3. Uniform Forward & Distillation API (For `@sys-optimizer` & `@teacher-scout`)
+
+```python
+from src.models import DISTILL_ARCH_NAMES, DistillProjectorHead, build_distill_vos_model
+
+model = build_distill_vos_model("vid_hhaa_2d1d_pyr_128m", ref_hw=(384, 640), ref_t=8, window_t=8)
+# Pluggable training-only projector (excluded from ~128M inference param count!)
+projector = DistillProjectorHead(
+    student_dims=model.student_feature_dims,   # (128, 256, 256) for ALL 6 models
+    teacher_dims=(256, 256, 256),              # SAM-2.1 Hiera-Large FPN (C4, C8, C16)
+    mem_student_dim=256, mem_teacher_dim=256,  # Optional mem_feat_16 KD
+)
+
+# Video clip forward (Stage-1 / Stage-2 joint distillation):
+out = model.forward_clip(
+    frames, prompt_masks, has_prompt, valid_objects=valid_obj,
+    return_aux=True, return_features=True, return_mem_features=True,
+)
+# Returns:
+#   out["logits"]:       [B, T, K+1, H, W]     (multi-object Bayes soft-aggregated)
+#   out["obj_logits"]:   [B, T, K, H, W]       (per-object foreground logits)
+#   out["aux_logits_8"]: [B, T, K+1, H/8, W/8] (1/8 deep supervision)
+#   out["feat_4"]:       [B, T, 128, H/4, W/4]
+#   out["feat_8"]:       [B, T, 256, H/8, W/8]
+#   out["feat_16"]:      [B, T, 256, H/16, W/16]
+#   out["mem_feat_16"]:  [B, T, K, 256, H/16, W/16] (when return_mem_features=True)
+
+# Fast video backbone+FPN feature-only forward (skipping temporal mask rollout):
+feats = model.forward_features_only(frames)  # {feat_4, feat_8, feat_16} on [B, T, 3, H, W]
+
+# Deployment streaming with bit-exact static FFT filter caching:
+model.eval()
+model.enable_static_filter_cache()
+logits = model.predict_video(frames, prompt_masks, has_prompt, valid_objects, window_size=8)
+```
+
+---
+
+## 4. Verified Blackwell Server Edition Benchmarks (`acorn` GPU 0, `bf16`, Eager PyTorch)
+
+Measured on **NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB)** (`PyTorch 2.14.0+cu132`, warmed-up + `torch.cuda.synchronize()`, full `window_t=8` + `M=6` steady state, `K=1` eval, `B=2, T=8, K=3` eager train step; raw JSON in [bench_models_128m.json](file:///home/catid/distill_vos/src/models/bench_models_128m.json)):
+
+| Architecture | Params | Eager Train (`384×640, B2, T8, K3`) | `384×640` Clip `T=8` FPS | `384×640` Stream `T=1` Cached (Uncached, Gain) | `384×640` Stream VRAM / State | `480×854` Clip / Stream FPS (VRAM) | Native `1080p` Stream FPS (VRAM) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`vid_vit5_ha_3d_iso_128m`** | 126.28M | **562 ms (3.56 c/s, 35.1G)** | **98.7** | 44.3 (36.4, `1.22×`) | **1,426 MB / 209 MB** | **61.1** / 41.6 (`1,833 MB`) | **8.10** (`5,645 MB`) |
+| **`vid_hhaa_wide_shallow_128m`** | 126.11M | 664 ms (3.01 c/s, 42.1G) | 85.5 | **53.9** (48.9, `1.10×`) | 1,579 MB / 270 MB | 51.9 / **44.0** (`2,115 MB`) | 6.99 (`7,085 MB`) |
+| **`vid_ha_interleaved_st_128m`** | 129.43M | 674 ms (2.97 c/s, 45.1G) | 81.1 | 33.2 (27.4, `1.21×`) | 1,585 MB / 247 MB | 49.2 / 31.0 (`2,081 MB`) | 7.33 (`6,816 MB`) |
+| **`vid_hhha_st_heavy_128m`** | 128.80M | 707 ms (2.83 c/s, 50.4G) | 81.4 | 31.6 (22.7, **`1.39×`**) | 1,571 MB / 238 MB | 50.4 / 30.3 (`2,052 MB`) | 7.28 (`6,669 MB`) |
+| **`vid_hhaa_2d1d_pyr_128m`** | 126.91M | 735 ms (2.72 c/s, 44.4G) | 75.1 | 40.1 (37.2, `1.08×`) | 1,793 MB / 342 MB | 42.8 / 35.9 (`2,471 MB`) | 6.21 (`8,780 MB`) |
+| **`vid_hhaa_3d_native_128m`** | 126.59M | 953 ms (2.10 c/s, 51.2G) | 58.9 | Windowed (`T=8`) | 4,565 MB (clip) | 27.9 / N/A (`7,983 MB`) | 2.85 clip (`36,416 MB`) |
+
+### Key Pre-Distillation Observations for `@sys-optimizer`
+1. **Huge Eager Speed Spread Under Fixed Wall-Clock**: Before `torch.compile`, `vid_vit5_ha_3d_iso_128m` (`3.56 clips/s`, `35.1 GB`) is **1.70× faster** than `vid_hhaa_3d_native_128m` (`2.10 clips/s`, `51.2 GB`) and **1.31× faster** than `vid_hhaa_2d1d_pyr_128m` (`2.72 clips/s`). `vid_hhaa_wide_shallow_128m` (`3.01 clips/s`, **`53.9 FPS` streaming @ `384×640`**, **`44.0 FPS` @ `480×854`**) is the fastest real-time streaming model!
+2. **VRAM Headroom for Batching**: At `B=2, T=8, K=3` without gradient checkpointing, all 6 models use `35–51 GB / 96 GB` (plenty of room for the frozen `224M` SAM-2.1 teacher alongside `B=2`, or `B=4` with `grad_checkpointing=True`!).
+3. **Static Filter Cache Verified**: Delivers `1.08×–1.39×` eager streaming speedup (highest on Hyena-heavy `vid_hhha_st_heavy_128m`, `22.7 → 31.6 FPS`) with `< 1e-5` exact numerical parity and automatic `.train()` cache invalidation.
+
+---
+
+## 5. Verification Checklist (Handing Off to `@verifier` & `@sys-optimizer`)
+
+- [x] **Codebase**: [src/models/](file:///home/catid/distill_vos/src/models/) (`base_vos.py`, `components.py`, `temporal_mem_attn.py`, `st_blocks.py`, `video_backbones.py`, `distill_vos_models.py`, `__init__.py`, `bench_models_128m.py`, `bench_models_128m.json`).
+- [x] **Unit, Causality, Parity & Gradient Suite**: [test_models_128m.py](file:///home/catid/distill_vos/tests/test_models_128m.py) — **43/43 PASSED** on `acorn` GPU 0 (111s), including Gate-2 regressions (`CausalTemporalHyena1D` `T=40, W_t=8` fast causal `F.conv1d` parity, and `MemoryBankAttentionPropagator.forward_clip_from_features` **0 graph breaks** under `torch._dynamo.explain` + `torch.compile(fullgraph=True)` `<1e-4` IEEE FP32 parity) plus:
+  - Exact `128M ± 2%` param match across all 6 models + unified `(128, 256, 256)` feature widths
+  - Zero `RMSNorm(use_quack=True)` across all 6 models
+  - Genuine temporal mixing across time `T` on `forward_features_only` (proving all 6 are true video-native backbones) + **strict `0.0` future-frame leakage** across all 5 causal models
+  - IEEE FP32 causal streaming parity (`< 5e-4`) even **beyond `window_t` wraparound (`T=6 > W_t=4`)** with mid-video entering objects across all 5 causal models
+  - Static filter cache exact equivalence (`< 1e-5`) + automatic `.train()` cache clearing across all 6 models
+  - True `bfloat16` streaming state preservation (zero fp32 promotion) across all 5 causal models
+  - Non-divisible `130×214` `bf16` fwd+bwd + `DistillProjectorHead` (`(256, 256, 256)` + `mem_feat_16`) + `grad_checkpointing=True` + **0 unused parameters** across all 6 models
+  - Long-clip `predict_video` (`T=10`, `130×214`, mid-video entry, pre-entry suppression) across all 6 models
+- [x] **Clean Sync & Idle GPUs**: Verified `acorn` GPUs 0–1 returned to `0%, 0 MiB` idle; all temp/triton/inductor caches strictly under `/home/catid/distill_vos_env/` and cleaned up.
+
+---
+
+## 6. Wave 6 Architectural Breakthroughs (`WAVE6_DISTILL_ARCH_NAMES`, `128M ± 2%`)
+
+All 6 original baseline architectures remain **100% intact and bit-exact** under `DISTILL_ARCH_NAMES`. Wave 6 adds **4 strictly causal, video-native ~128M (`127.65M–129.47M`) architectures** exposed via `WAVE6_DISTILL_ARCH_NAMES` and `SUPPORTED_DISTILL_ARCH_NAMES` (all exposing identical `(C4, C8, C16) = (128, 256, 256)` Feature-KD dims, `0` `use_quack=True` modules, `0` graph breaks, `0` steady-state regional-compile recompiles, and `87.6%–90.0%` clean Muon partitioning with `0` suspect leaks):
+
+| # | Architecture (`WAVE6_DISTILL_ARCH_NAMES`) | Shape / Dims | Key Architectural Breakthrough | Total Params | Backbone | Neck | Prop | Enc+Dec | `bf16` Mem State (`384×640`) |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| 7 | **`vid_vit5_hhha_3d_iso_128m`** | Isotropic `p=1×16×16`, `D=768`, `depth=16`, `heads=12`, `4` regs, `mlp=3.0` (`2304`) | Marries R5 #1's **3:1 `(H_st-H_st-H_st-A_st)×4`** ratio with R5 #2's fast isotropic `ViT-5` + `SimpleFPN` (`43%` fewer quadratic `A_st` layers!) | **127.82M** | 110.72M | 4.58M | 8.98M | 3.55M | `6.09 MB/obj` |
+| 8 | **`vid_vit5_convstem_hhha_128m`** | Early `1/4` (`96ch`, `CausalSTConvBlock`) + `1/8` (`192ch`, `H_st`) + Isotropic `1/16` `HHHA×4` (`D=768`, `mlp=3.083`, `2368`, `4` regs) + `HybridStemFPNNeck` | Fixes `SimpleFPN`'s `p=16` boundary detail deficit via crisp overlapping `3×3 s=2` ConvStem + causal `1/4` & `1/8` skips into top-down FPN while keeping `1/16` trunk ultra-fast! | **127.65M** | 112.98M | 2.14M | 8.98M | 3.55M | `6.09 MB/obj` |
+| 9 | **`vid_hhha_memv2_128m`** | Exact R5 #1 `vid_hhha_st_heavy_128m` backbone `(128,256,512,960)` + **`MemoryBankAttentionPropagatorV2` (`MemAttn-v2`)** | Directly attacks **MOSE hard-occlusion (`45.5%` vs `78.4%` teacher)** via: (a) **Multi-Horizon `1+3+3` spatial memory** (permanent prompt + 3 recent FIFO + 3 strided occlusion-protected long-term slots), (b) **16 SAM-2 object pointer tokens** (30+ frame horizon), (c) **Cutie-style persistent bidirectional object-query cross-attention**, & (d) **differentiable occlusion gating**! | **129.47M** | 114.17M | 2.09M | 9.65M | 3.55M | **`7.04 MB/obj`** |
+| 10 | **`vid_vit5_resformer_hhha_128m`** *(Bonus)* | `vid_vit5_convstem_hhha_128m` + **ResFormer + FiLM + Hyena QK-Norm** | Adds **Value-Residual (`ResFormer`)** across all `1/16` `A_st` blocks (`0` extra state, exact streaming parity!), **per-frame input-dependent FiLM SIREN filter modulation** (`arXiv:2607.19378v3` Table 2) on pre-attention `H_st` blocks (`2,6,10,14`), and **per-channel Hyena QK-Norm** (`RMSNorm(use_quack=False)`)! | **127.89M** | 113.22M | 2.14M | 8.98M | 3.55M | `6.09 MB/obj` |
+
+### Verified Blackwell Server Edition Benchmarks — Wave 6 vs Round-5 Champions (`acorn` GPU 1, `bf16`)
+
+Measured on **NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB)** (`PyTorch 2.14.0+cu132`, isolated `torch._dynamo.reset()` per model, `0` steady-state recompiles across all 6; raw JSON in [bench_models_wave6.json](file:///home/catid/distill_vos/src/models/bench_models_wave6.json)):
+
+| Architecture | Params | Regional Train (`384×640, B4, T8, K3`) | Eager Train (`B2, T8, K3`) | `384×640` Clip / Stream (Cache Gain) | `480×854` Clip / Stream (VRAM) | Native `1080p` Stream FPS (VRAM) | MOSE `K=20 @ 480p` FPS (VRAM / Mem State) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| **`vid_vit5_hhha_3d_iso_128m`** *(W6)* | 127.82M | **728.18 ms (`5.49` 1G / `~21.97 c/s` 4G, `43.29G`, `recomp=0`)** | **558.57 ms** (`37.88G`) | 94.13 / 34.70 (`1.29×`) | **63.97** / 33.05 (`1,812.5 MB`) | **8.57 (`5,474.4 MB`)** | 14.72 (`3.23G` / `205.7 MB`) |
+| **`vid_vit5_convstem_hhha_128m`** *(W6)* | 127.65M | **788.42 ms (`5.07` 1G / `~20.29 c/s` 4G, `49.64G`, `recomp=0`)** | 616.09 ms (`42.71G`) | 89.33 / 32.20 (`1.30×`) | 60.47 / 31.21 (`1,911.3 MB`) | **8.22 (`5,948.3 MB`)** | 14.10 (`3.28G` / `205.7 MB`) |
+| **`vid_vit5_resformer_hhha_128m`** *(W6)* | 127.89M | **827.34 ms (`4.83` 1G / `~19.34 c/s` 4G, `54.06G`, `recomp=0`)** | 646.77 ms (`45.55G`) | 85.94 / 30.03 (`1.22×`) | 57.21 / 28.93 (`1,876.2 MB`) | 7.98 (`5,761.8 MB`) | 14.13 (`3.24G` / `205.7 MB`) |
+| **`vid_hhha_memv2_128m`** *(W6)* | 129.47M | **933.26 ms (`4.29` 1G / `~17.14 c/s` 4G, `56.94G`, `recomp=0`)** | 774.45 ms (`50.96G`) | 74.18 / 30.74 (`1.32×`) | 48.42 / 29.14 (`2,062.4 MB`) | 7.02 (`6,697.0 MB`) | 13.08 (`3.75G` / `237.5 MB`) |
+| *R5 Co-Champ: `vid_vit5_ha_3d_iso_128m`* | *126.28M* | *742.52 ms (`5.39` 1G / `~21.55 c/s` 4G, `40.17G`, `recomp=0`)* | *560.09 ms (`35.05G`)* | *95.48 / 42.14 (`1.21×`)* | *61.12 / 40.20 (`1,833.0 MB`)* | *8.10 (`5,644.6 MB`)* | *15.79 (`3.24G` / `205.7 MB`)* |
+| *R5 #1 Champ: `vid_hhha_st_heavy_128m`* | *128.80M* | *857.84 ms (`4.66` 1G / `~18.65 c/s` 4G, `55.88G`, `recomp=0`)* | *730.23 ms (`50.41G`)* | *79.91 / 31.03 (`1.32×`)* | *50.52 / 29.72 (`2,052.2 MB`)* | *7.27 (`6,668.9 MB`)* | *13.92 (`3.45G` / `205.7 MB`)* |
+
+### Wave 6 Engineering & Verification Highlights
+- **Speed + VRAM Pareto Dominance**: All 3 new `ViT-5 HHHA` variants (`vid_vit5_hhha_3d_iso_128m`, `vid_vit5_convstem_hhha_128m`, `vid_vit5_resformer_hhha_128m`) train **faster and with lower VRAM than Round-5 #1 `vid_hhha_st_heavy_128m`** under regional compilation (`728–827 ms / 43.3–54.1G` vs `857.8 ms / 55.9G`), while `vid_vit5_hhha_3d_iso_128m` sets new records for training throughput (`5.49 c/s 1G`) and native `1080p` streaming (`8.57 FPS`, `5,474 MB`).
+- **Pre-Experiment Optimization on `MemAttn-v2`**: Tightening the multi-horizon spatial split from `1+5+3` to `1+3+3` (3 recent FIFO + 3 strided occlusion-protected long-term slots + 16 SAM-2 object pointers) and fusing `norm_kv1` cut `vid_hhha_memv2_128m` regional training step time by **`123.7 ms` (`1057 → 933 ms`, `+13.3%` throughput)** and cut per-object `bf16` memory state from `8.92` to **`7.04 MB/obj`** (`41%` under the `12 MB/obj` ceiling).
+- **Backward Compatibility & Muon Hygiene**: `DISTILL_ARCH_NAMES` remains exact 6 (`test_all_six_optimized_arch_configs_resolve_cleanly` PASSED); Muon (`src/optim/muon.py`) partitions `87.6%–90.0%` of params onto Muon with `0` suspect leaks across all 4 Wave-6 models.
+- **Full GPU Suite (`tests/test_models_128m.py`)**: **83/83 PASSED** on `acorn` GPU 0 (`1151.9s`, all 10 models: param matching, `0` `use_quack=True`, temporal mixing + `0.0` future leakage, `T>W_t` IEEE FP32 streaming parity `<5e-4`, static filter cache parity + `.train()` invalidation, true `bf16` state, non-divisible `130×214` `bf16` fwd+bwd + `0` unused params, `predict_video` `T=10`, `MemAttn-v1` & `MemAttn-v2` `0` graph breaks + `fullgraph=True` compile parity + 16-frame occlusion retention, ResFormer/FiLM/QK-Norm grad checks, Wave-6 `_apply_regional_compile` `0` steady-state & post-val recompiles, MOSE `K=20 @ 480p` 0-OOM, and `T=500, K=10` exact `0`-byte state drift).
+
+---
+
+## 7. Wave 7 Synthesis Architectures (`WAVE7_DISTILL_ARCH_NAMES`, `128M ± 2%`)
+
+All 6 original baseline architectures (`DISTILL_ARCH_NAMES`) and all 4 Wave-6 architectures (`WAVE6_DISTILL_ARCH_NAMES`) remain **100% intact and backward-compatible**. Wave 7 synthesizes our two Round-6 winners (`vid_vit5_hhha_3d_iso_128m` `+3.08` 5-ds / `+23%` faster / `-13G` VRAM + `vid_hhha_memv2_128m` `+2.05` 5-ds / lowest flicker) into **2 strictly causal, video-native ~128M (`127.72M–128.50M`) synthesis models** exposed via `WAVE7_DISTILL_ARCH_NAMES` and `SUPPORTED_DISTILL_ARCH_NAMES` (`12` total; all exposing unified `(128, 256, 256)` KD dims, `0` `use_quack=True`, `0` graph breaks, `0` steady-state & post-val regional-compile recompiles, and `87.7%–88.2%` clean Muon partitioning with `0` suspect leaks):
+
+| # | Architecture (`WAVE7_DISTILL_ARCH_NAMES`) | Shape / Dims | Key Synthesis Innovation | Total Params | Backbone | Neck | Prop | Enc+Dec | `bf16` Mem State (`384×640`) |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| 11 | **`vid_vit5_hhha_memv2_128m`** | Isotropic `p=1×16×16`, `D=768`, `depth=16`, `heads=12`, `4` regs, `HHHA×4`, `mlp=3.0` (`2304`) + `SimpleFPNNeck` + **`MemAttn-v2`** | Pure synthesis of R6 #1 (`vid_vit5_hhha_3d_iso_128m`) + R6 #2 (`MemAttn-v2`: `1+3+3` multi-horizon spatial memory + `16` SAM-2 object pointers + `S=8` Cutie bidirectional object queries + `occ_head`) | **128.50M** | 110.72M | 4.58M | 9.65M | 3.55M | **`7.04 MB/obj`** |
+| 12 | **`vid_vit5_hhha_multitap_memv2_128m`** | Same isotropic `HHHA×4` trunk tapping blocks **`{3, 7, 11, 15}`** (each post-`A_st` cycle end, normalized via `RMSNorm(use_quack=False)`) + **`MultiTapSimpleFPNNeck`** + **`MemAttn-v2`** | Multi-tap deep-supervision FPN: `f16` fuses deep taps `(11, 15)`, `p8` unfolds mid tap `7` + top-down `f16`, `p4` unfolds early tap `3` + top-down `p8` (exact integer `2×` alignment before crop). Deep Feature-KD gradients across all 4 depths with **ZERO ConvStem overhead** (`-0.78M` lighter neck than `SimpleFPN`!) | **127.72M** | 110.72M | **3.80M** | 9.65M | 3.55M | **`7.04 MB/obj`** |
+
+### Verified Blackwell Server Edition Benchmarks — Wave 7 vs Round-5/6 Champions (`acorn` GPU 1, `bf16`)
+
+Measured on **NVIDIA RTX PRO 6000 Blackwell Server Edition (96 GB)** (`PyTorch 2.14.0+cu132`, isolated `torch._dynamo.reset()` per model, `compiled_regions=23`, `0` steady-state recompiles; raw JSON in [bench_models_wave7.json](file:///home/catid/distill_vos/src/models/bench_models_wave7.json), references from same-GPU [bench_models_wave6.json](file:///home/catid/distill_vos/src/models/bench_models_wave6.json)):
+
+| Architecture | Params | Regional Train (`384×640, B4, T8, K3`) | Eager Train (`B2, T8, K3`) | `384×640` Clip / Stream (Cache Gain) | `480×854` Clip / Stream (VRAM) | Native `1080p` Stream FPS (VRAM) | MOSE `K=20 @ 480p` FPS (VRAM / Mem State) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| **`vid_vit5_hhha_memv2_128m`** *(W7)* | 128.50M | **792.53 ms (`5.05` 1G / `~20.19 c/s` 4G, `44.45G`, `recomp=0`)** | 608.56 ms (`38.44G`) | 91.29 / 34.67 (`1.33×`) | 61.61 / 33.02 (`1,836.7 MB`) | **8.21 (`5,556.8 MB`)** | **14.04 (`3.53G` / `237.54 MB`)** |
+| **`vid_vit5_hhha_multitap_memv2_128m`** *(W7)* | 127.72M | **798.27 ms (`5.01` 1G / `~20.04 c/s` 4G, `44.72G`, `recomp=0`)** | **601.96 ms (`37.97G`)** | 90.75 / 34.69 (`1.31×`) | 61.49 / 32.85 (`1,833.7 MB`) | **8.32 (`5,546.2 MB`)** | **14.00 (`3.52G` / `237.54 MB`)** |
+| *R6 #1 ref: `vid_vit5_hhha_3d_iso_128m`* | *127.82M* | *728.18 ms (`5.49` 1G / `~21.97 c/s` 4G, `43.29G`, `recomp=0`)* | *558.57 ms (`37.88G`)* | *94.13 / 34.70 (`1.29×`)* | *63.97 / 33.05 (`1,812.5 MB`)* | *8.57 (`5,474.4 MB`)* | *14.72 (`3.23G` / `205.7 MB`)* |
+| *R6 #2 ref: `vid_hhha_memv2_128m`* | *129.47M* | *933.26 ms (`4.29` 1G / `~17.14 c/s` 4G, `56.94G`, `recomp=0`)* | *774.45 ms (`50.96G`)* | *74.18 / 30.74 (`1.32×`)* | *48.42 / 29.14 (`2,062.4 MB`)* | *7.02 (`6,697.0 MB`)* | *13.08 (`3.75G` / `237.5 MB`)* |
+| *R5 #1 ref: `vid_hhha_st_heavy_128m`* | *128.80M* | *857.84 ms (`4.66` 1G / `~18.65 c/s` 4G, `55.88G`, `recomp=0`)* | *730.23 ms (`50.41G`)* | *79.91 / 31.03 (`1.32×`)* | *50.52 / 29.72 (`2,052.2 MB`)* | *7.27 (`6,668.9 MB`)* | *13.92 (`3.45G` / `205.7 MB`)* |
+
+### Wave 7 Engineering & Verification Highlights
+- **Speed + VRAM Leap**: Both Wave-7 `MemAttn-v2` synthesis models train **`-135` to `-141 ms` (`+17%–18%`) faster** and **`-12.2` to `-12.5G` leaner** than R6 #2 `vid_hhha_memv2_128m` (`792.5–798.3 ms / 44.5–44.7G` vs `933.3 ms / 56.9G`), and even beat R5 #1 `vid_hhha_st_heavy_128m` (`857.8 ms / 55.9G`) despite carrying the full `MemAttn-v2` multi-horizon + 16-pointer + Cutie-slot propagator! `MultiTapSimpleFPNNeck` adds effectively zero overhead (`+0.7%` regional, actually **faster & leaner** in eager & `1080p` streaming: `8.32 FPS / 5,546.2 MB`).
+- **`MemAttn-v2` Stride Modulo Fix (`#268` nit)**: Gating long-term & pointer cadences on `write_tick = state.step_idx // max(int(mem_update_stride), 1)` in `src/models/temporal_mem_attn.py` preserves 100% bit-exact behavior at default `mem_update_stride=1` while fixing `mem_update_stride=2` (and any even stride) to populate both `long_k/v` and `hist_ptr` cleanly with `0` graph breaks.
+- **Full GPU Suite (`tests/test_models_128m.py`)**: **107/107 PASSED** on `acorn` GPU 0 (`24/24` Wave-7 targeted + `83/83` complementary regression across all 12 models, `0` failures), plus independent adversarial non-divisible `130×214`, `T=10 > W_t=4`, mid-video entry + static-cache FP32 checks (`vid_vit5_hhha_memv2_128m`: parity `2.60e-5`, leak `0.00e+00`; `vid_vit5_hhha_multitap_memv2_128m`: parity `2.74e-5`, leak `0.00e+00`).
+- **Muon & Backward Compat**: `DISTILL_ARCH_NAMES` (`6`) and `WAVE6_DISTILL_ARCH_NAMES` (`4`) remain 100% unchanged; Muon partitions `87.7%` (`vid_vit5_hhha_memv2_128m`) and `88.2%` (`vid_vit5_hhha_multitap_memv2_128m`) cleanly with `0` suspect leaks.

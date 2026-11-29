@@ -1,0 +1,101 @@
+# Round 1 Fixed-Budget (~128M Video-Native HyenaND + Full Attention) Distillation Wave Manifest (#212)
+# - All 8 slots / 16 Blackwell GPUs launched simultaneously with strict hardware-tier matching.
+# - Dataset: train_distill_v2_clips.json (dataset-2026.11.26.17, 29,577 clips, recommended_dataset_weights).
+# - Fixed pure-training budget: 2700s (45 min) post compile-warmup, val_every_sec=900, --final-full-eval (5 val sets).
+
+waves:
+  round1:
+    # Group r1_arch_maxq (5x identical 2x RTX PRO 6000 Blackwell Max-Q slots)
+    - run_id: r1_vit5_ha_iso
+      group: r1_arch_maxq
+      slot: foureyes_a
+      arch: vid_vit5_ha_3d_iso_128m
+      config: configs/vid_vit5_ha_3d_iso_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+
+    - run_id: r1_hhaa_wide
+      group: r1_arch_maxq
+      slot: foureyes_b
+      arch: vid_hhaa_wide_shallow_128m
+      config: configs/vid_hhaa_wide_shallow_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+
+    - run_id: r1_ha_interleaved
+      group: r1_arch_maxq
+      slot: ripper_a
+      arch: vid_ha_interleaved_st_128m
+      config: configs/vid_ha_interleaved_st_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+
+    - run_id: r1_hhaa_2d1d_pyr
+      group: r1_arch_maxq
+      slot: ripper_b
+      arch: vid_hhaa_2d1d_pyr_128m
+      config: configs/vid_hhaa_2d1d_pyr_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+
+    - run_id: r1_hhha_heavy
+      group: r1_arch_maxq
+      slot: loki_a
+      arch: vid_hhha_st_heavy_128m
+      config: configs/vid_hhha_st_heavy_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+
+    # Group r1_arch_server (2x identical 2x RTX PRO 6000 Blackwell Server Edition slots)
+    - run_id: r1_hhaa_3d_native_srv
+      group: r1_arch_server
+      slot: acorn_a
+      arch: vid_hhaa_3d_native_128m
+      config: configs/vid_hhaa_3d_native_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+
+    - run_id: r1_hhaa_wide_srv
+      group: r1_arch_server
+      slot: cashew_a
+      arch: vid_hhaa_wide_shallow_128m
+      config: configs/vid_hhaa_wide_shallow_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+
+    # Group r1_ctrl_ws (1x 2x RTX PRO 6000 Blackwell Workstation slot — Scratch Control w/ Teacher & KD Disabled)
+    - run_id: r1_scratch_ctrl_wide
+      group: r1_ctrl_ws
+      slot: work_a
+      arch: vid_hhaa_wide_shallow_128m
+      config: configs/vid_hhaa_wide_shallow_128m.yaml
+      teacher: none
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      final_full_eval: true
+      overrides:
+        teacher:
+          enabled: false
+          model_id: none
+        loss:
+          feat_weight: 0.0
+          logit_weight: 0.0
+          affinity_weight: 0.0
+          stage1_feat_weight: 0.0
+          stage1_logit_weight: 0.0
+          stage1_affinity_weight: 0.0

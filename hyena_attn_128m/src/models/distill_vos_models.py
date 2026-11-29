@@ -1,0 +1,669 @@
+"""All 6 Parameter-Matched (~128M ± 2%) Video-Native HyenaND + Full Attention VOS Models.
+
+Every model mixes across BOTH time `T` and space `(H, W)` directly inside the video backbone:
+  1. `vid_hhaa_2d1d_pyr_128m`    : 4-stage video pyramid — S1-S2 2D+1D-T causal HyenaND, S3-S4 Causal 3D-RoPE Full Attn
+  2. `vid_ha_interleaved_st_128m`: 1:1 (H_st, A_st) interleaved spatio-temporal pyramid across S2-S4
+  3. `vid_hhha_st_heavy_128m`    : 3:1 (H_st, H_st, H_st, A_st) subquadratic-heavy spatio-temporal pyramid
+  4. `vid_hhaa_3d_native_128m`   : Native Joint 3D HyenaND (CKConvND data_dim=3) S1-S2 + Causal ST Full Attn S3-S4
+  5. `vid_hhaa_wide_shallow_128m`: Wide-shallow shape variant (wider channels, shallower depth) of HHAA video pyramid
+  6. `vid_vit5_ha_3d_iso_128m`   : Isotropic Video ViT-5 (HA) p=16 (3D RoPE + 4 registers) + SimpleFPN
+
+All 6 models share:
+  - Identical multi-scale KD feature widths `(C4, C8, C16) = (128, 256, 256)`
+  - Identical `SharedMaskValueEncoder`, `SharedHighResMaskDecoder`, and `MemoryBankAttentionPropagator`
+  - Uniform forward outputs: `{logits, obj_logits, aux_logits_8, feat_4, feat_8, feat_16}`
+  - Pluggable `DistillProjectorHead` (attached externally during training, excluded from ~128M inference params)
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+import torch.nn as nn
+
+from .base_vos import BaseDistillVOS
+from .components import (
+    HybridStemFPNNeck,
+    MultiTapSimpleFPNNeck,
+    SharedFPNNeck,
+    SharedHighResMaskDecoder,
+    SharedMaskValueEncoder,
+    SimpleFPNNeck,
+)
+from .temporal_mem_attn import (
+    MemAttnState,
+    MemAttnStateV2,
+    MemoryBankAttentionPropagator,
+    MemoryBankAttentionPropagatorV2,
+)
+from .video_backbones import (
+    VideoHybridPyramidBackbone,
+    VideoViT5ConvStemBackbone,
+    VideoViT5IsotropicBackbone,
+)
+
+# Original 6 controlled baseline architectures (preserved 100% intact for backward compatibility)
+DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_hhaa_2d1d_pyr_128m",
+    "vid_ha_interleaved_st_128m",
+    "vid_hhha_st_heavy_128m",
+    "vid_hhaa_3d_native_128m",
+    "vid_hhaa_wide_shallow_128m",
+    "vid_vit5_ha_3d_iso_128m",
+)
+
+# Wave 6 architectural breakthroughs (~128M ± 2%, strictly causal video-native)
+WAVE6_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_hhha_3d_iso_128m",
+    "vid_vit5_convstem_hhha_128m",
+    "vid_hhha_memv2_128m",
+    "vid_vit5_resformer_hhha_128m",
+)
+
+# Wave 7 synthesis architectures (~128M ± 2%, strictly causal video-native)
+WAVE7_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_hhha_memv2_128m",
+    "vid_vit5_hhha_multitap_memv2_128m",
+)
+
+# Full registry exposed by build_distill_vos_model
+SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    DISTILL_ARCH_NAMES + WAVE6_DISTILL_ARCH_NAMES + WAVE7_DISTILL_ARCH_NAMES
+)
+
+# Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
+STUDENT_FEATURE_DIMS: Tuple[int, int, int] = (128, 256, 256)
+
+
+@dataclass
+class CausalVideoVOSState:
+    """Combined causal streaming state: video backbone temporal state + MemAttn object memory state."""
+
+    backbone_state: Any
+    mem_state: Any
+
+
+class _VideoFeatureEncoder(nn.Module):
+    """Wraps backbone + FPN neck so Stage-1/feature-only callers share one clean nn.Module."""
+
+    def __init__(
+        self,
+        backbone: nn.Module,
+        neck: nn.Module,
+        is_isotropic: bool = False,
+    ) -> None:
+        super().__init__()
+        self.backbone = backbone
+        self.neck = neck
+        self.is_isotropic = is_isotropic
+
+    def forward_clip(self, frames: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode `[B, T, 3, H, W]` -> `(f16_seq, p8_seq, p4_seq)` each `[B, T, C, Hs, Ws]`."""
+        b, t, _, h, w = frames.shape
+        if self.is_isotropic:
+            iso_out = self.backbone.forward_clip(frames)
+            if isinstance(iso_out, (list, tuple)):
+                taps_bt = tuple(
+                    f.reshape(b * t, f.shape[2], f.shape[3], f.shape[4]) for f in iso_out
+                )
+                f16_bt, p8_bt, p4_bt = self.neck(taps_bt, orig_hw=(h, w))
+            else:
+                f16_bt, p8_bt, p4_bt = self.neck(
+                    iso_out.reshape(b * t, iso_out.shape[2], iso_out.shape[3], iso_out.shape[4]),
+                    orig_hw=(h, w),
+                )
+        else:
+            feats_3d = self.backbone.forward_clip(frames)  # 4 x [B, T, Cs, Hs, Ws]
+            feats_bt = [f.reshape(b * t, f.shape[2], f.shape[3], f.shape[4]) for f in feats_3d]
+            f16_bt, p8_bt, p4_bt = self.neck(feats_bt)
+
+        f16_seq = f16_bt.reshape(b, t, f16_bt.shape[1], f16_bt.shape[2], f16_bt.shape[3])
+        p8_seq = p8_bt.reshape(b, t, p8_bt.shape[1], p8_bt.shape[2], p8_bt.shape[3])
+        p4_seq = p4_bt.reshape(b, t, p4_bt.shape[1], p4_bt.shape[2], p4_bt.shape[3])
+        return f16_seq, p8_seq, p4_seq
+
+    def forward_step(
+        self,
+        frame: torch.Tensor,
+        backbone_state: Any,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any]:
+        """Causal single-frame encode `[B, 3, H, W]` -> `(f16, p8, p4, next_backbone_state)`."""
+        h, w = frame.shape[-2], frame.shape[-1]
+        if self.is_isotropic:
+            iso_out, next_st = self.backbone.forward_step(frame, backbone_state)
+            if isinstance(iso_out, (list, tuple)):
+                f16, p8, p4 = self.neck(tuple(iso_out), orig_hw=(h, w))
+            else:
+                f16, p8, p4 = self.neck(iso_out, orig_hw=(h, w))
+        else:
+            feats_2d, next_st = self.backbone.forward_step(frame, backbone_state)
+            f16, p8, p4 = self.neck(feats_2d)
+        return f16, p8, p4, next_st
+
+
+class CausalVideoDistillVOS(BaseDistillVOS):
+    """Unified wrapper for the 5 strictly causal streaming video-native ~128M VOS models."""
+
+    supports_streaming: bool = True
+    student_feature_dims: Tuple[int, int, int] = STUDENT_FEATURE_DIMS
+
+    def __init__(
+        self,
+        arch_name: str,
+        backbone: nn.Module,
+        neck: nn.Module,
+        is_isotropic: bool = False,
+        mem_dim: int = 256,
+        p8_dim: int = 256,
+        p4_dim: int = 128,
+        max_recent_frames: int = 5,
+        mem_num_layers: int = 4,
+        propagator_version: str = "v1",
+    ) -> None:
+        super().__init__()
+        self.arch_name = arch_name
+        self.is_isotropic = is_isotropic
+        self.propagator_version = str(propagator_version)
+        self.backbone = backbone
+        self.neck = neck
+        self.feature_encoder = _VideoFeatureEncoder(backbone=backbone, neck=neck, is_isotropic=is_isotropic)
+        self.mask_encoder = SharedMaskValueEncoder(mem_dim=mem_dim)
+        self.mask_decoder = SharedHighResMaskDecoder(mem_dim=mem_dim, p8_dim=p8_dim, p4_dim=p4_dim)
+        if self.propagator_version == "v2":
+            # Multi-horizon split: 1 permanent prompt + 3 recent FIFO + 3 strided occlusion-protected long-term
+            # (= 7 spatial slots, ~7.0 MB/obj bf16 @ 384x640) + 16 SAM-2 object pointers spanning 30+ frames!
+            self.propagator: nn.Module = MemoryBankAttentionPropagatorV2(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=min(max(int(max_recent_frames), 1), 3),
+                max_long_frames=3,
+                long_term_stride=4,
+                max_ptr_history=15,
+                ptr_stride=2,
+                num_object_slots=8,
+                occ_write_thresh=0.20,
+                layer_mlp_ratio=2.15,
+            )
+        elif self.propagator_version == "v1":
+            self.propagator = MemoryBankAttentionPropagator(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=max_recent_frames,
+                num_object_slots=16,
+            )
+        else:
+            raise ValueError(f"Unknown propagator_version={propagator_version!r}")
+
+    def forward_features_only(self, frames: torch.Tensor) -> Dict[str, torch.Tensor]:
+        squeeze_t = frames.ndim == 4
+        if squeeze_t:
+            frames_5d = frames.unsqueeze(1)
+        else:
+            frames_5d = frames
+        f16_seq, p8_seq, p4_seq = self.feature_encoder.forward_clip(frames_5d)
+        if squeeze_t:
+            return {"feat_4": p4_seq[:, 0], "feat_8": p8_seq[:, 0], "feat_16": f16_seq[:, 0]}
+        return {"feat_4": p4_seq, "feat_8": p8_seq, "feat_16": f16_seq}
+
+    def init_streaming_state(
+        self,
+        batch_size: int,
+        num_objects: int,
+        height: int,
+        width: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> CausalVideoVOSState:
+        bb_state = self.backbone.init_state(batch_size, height, width, device, dtype)
+        h16, w16 = max(math.ceil(height / 16), 1), max(math.ceil(width / 16), 1)
+        mem_state = self.propagator.init_state(batch_size, num_objects, h16, w16, device, dtype)
+        return CausalVideoVOSState(backbone_state=bb_state, mem_state=mem_state)
+
+    def streaming_step(
+        self,
+        frame: torch.Tensor,
+        prompt_mask: Optional[torch.Tensor],
+        has_prompt: torch.Tensor,
+        state: CausalVideoVOSState,
+        valid_objects: Optional[torch.Tensor] = None,
+        mem_update_stride: int = 1,
+    ) -> Tuple[torch.Tensor, torch.Tensor, CausalVideoVOSState]:
+        out_hw = (frame.shape[-2], frame.shape[-1])
+        f16, p8, p4, next_bb_state = self.feature_encoder.forward_step(frame, state.backbone_state)
+        logits, obj_logits, _, next_mem_state = self.propagator.step_from_features(
+            f16=f16,
+            p8=p8,
+            p4=p4,
+            out_hw=out_hw,
+            prompt_mask=prompt_mask,
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            state=state.mem_state,
+            mask_encoder=self.mask_encoder,
+            mask_decoder=self.mask_decoder,
+            return_aux=False,
+            mem_update_stride=mem_update_stride,
+        )
+        return logits, obj_logits, CausalVideoVOSState(backbone_state=next_bb_state, mem_state=next_mem_state)
+
+    def forward_clip(
+        self,
+        frames: torch.Tensor,
+        prompt_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        return_aux: bool = True,
+        return_features: bool = True,
+        return_mem_features: bool = False,
+        mem_update_stride: int = 1,
+    ) -> Dict[str, torch.Tensor]:
+        out_hw = (frames.shape[-2], frames.shape[-1])
+        f16_seq, p8_seq, p4_seq = self.feature_encoder.forward_clip(frames)
+        prop_out = self.propagator.forward_clip_from_features(
+            f16_seq=f16_seq,
+            p8_seq=p8_seq,
+            p4_seq=p4_seq,
+            out_hw=out_hw,
+            prompt_masks=prompt_masks,
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            mask_encoder=self.mask_encoder,
+            mask_decoder=self.mask_decoder,
+            return_aux=return_aux,
+            mem_update_stride=mem_update_stride,
+            return_mem_features=return_mem_features,
+        )
+        if return_mem_features:
+            logits, obj_logits, aux_logits_8, _, mem_feat_16 = prop_out
+        else:
+            logits, obj_logits, aux_logits_8, _ = prop_out
+            mem_feat_16 = None
+        out: Dict[str, torch.Tensor] = {
+            "logits": logits,
+            "obj_logits": obj_logits,
+        }
+        if aux_logits_8 is not None:
+            out["aux_logits_8"] = aux_logits_8
+        if return_features:
+            out["feat_4"] = p4_seq
+            out["feat_8"] = p8_seq
+            out["feat_16"] = f16_seq
+        if mem_feat_16 is not None:
+            out["mem_feat_16"] = mem_feat_16
+        return out
+
+
+class Windowed3DVideoDistillVOS(BaseDistillVOS):
+    """Wrapper for `vid_hhaa_3d_native_128m` (Joint 3D HyenaND S1-S2 + Causal ST Attn S3-S4).
+
+    Processes arbitrary long videos via sliding `window_size=8` frame clips carrying the
+    persistent `MemAttnState` across windows.
+    """
+
+    supports_streaming: bool = False
+    student_feature_dims: Tuple[int, int, int] = STUDENT_FEATURE_DIMS
+
+    def __init__(
+        self,
+        arch_name: str,
+        backbone: VideoHybridPyramidBackbone,
+        neck: SharedFPNNeck,
+        mem_dim: int = 256,
+        p8_dim: int = 256,
+        p4_dim: int = 128,
+        max_recent_frames: int = 5,
+        mem_num_layers: int = 4,
+    ) -> None:
+        super().__init__()
+        self.arch_name = arch_name
+        self.backbone = backbone
+        self.neck = neck
+        self.feature_encoder = _VideoFeatureEncoder(backbone=backbone, neck=neck, is_isotropic=False)
+        self.mask_encoder = SharedMaskValueEncoder(mem_dim=mem_dim)
+        self.mask_decoder = SharedHighResMaskDecoder(mem_dim=mem_dim, p8_dim=p8_dim, p4_dim=p4_dim)
+        self.propagator = MemoryBankAttentionPropagator(
+            mem_dim=mem_dim,
+            num_layers=mem_num_layers,
+            num_heads=8,
+            max_recent_frames=max_recent_frames,
+            num_object_slots=16,
+        )
+
+    def forward_features_only(self, frames: torch.Tensor) -> Dict[str, torch.Tensor]:
+        squeeze_t = frames.ndim == 4
+        frames_5d = frames.unsqueeze(1) if squeeze_t else frames
+        f16_seq, p8_seq, p4_seq = self.feature_encoder.forward_clip(frames_5d)
+        if squeeze_t:
+            return {"feat_4": p4_seq[:, 0], "feat_8": p8_seq[:, 0], "feat_16": f16_seq[:, 0]}
+        return {"feat_4": p4_seq, "feat_8": p8_seq, "feat_16": f16_seq}
+
+    def forward_clip(
+        self,
+        frames: torch.Tensor,
+        prompt_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        return_aux: bool = True,
+        return_features: bool = True,
+        return_mem_features: bool = False,
+        mem_update_stride: int = 1,
+    ) -> Dict[str, torch.Tensor]:
+        out_hw = (frames.shape[-2], frames.shape[-1])
+        f16_seq, p8_seq, p4_seq = self.feature_encoder.forward_clip(frames)
+        prop_out = self.propagator.forward_clip_from_features(
+            f16_seq=f16_seq,
+            p8_seq=p8_seq,
+            p4_seq=p4_seq,
+            out_hw=out_hw,
+            prompt_masks=prompt_masks,
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            mask_encoder=self.mask_encoder,
+            mask_decoder=self.mask_decoder,
+            return_aux=return_aux,
+            mem_update_stride=mem_update_stride,
+            return_mem_features=return_mem_features,
+        )
+        if return_mem_features:
+            logits, obj_logits, aux_logits_8, _, mem_feat_16 = prop_out
+        else:
+            logits, obj_logits, aux_logits_8, _ = prop_out
+            mem_feat_16 = None
+        out: Dict[str, torch.Tensor] = {
+            "logits": logits,
+            "obj_logits": obj_logits,
+        }
+        if aux_logits_8 is not None:
+            out["aux_logits_8"] = aux_logits_8
+        if return_features:
+            out["feat_4"] = p4_seq
+            out["feat_8"] = p8_seq
+            out["feat_16"] = f16_seq
+        if mem_feat_16 is not None:
+            out["mem_feat_16"] = mem_feat_16
+        return out
+
+    @torch.no_grad()
+    def predict_video(
+        self,
+        frames: torch.Tensor,
+        prompt_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        window_size: int = 8,
+    ) -> torch.Tensor:
+        """Sliding-window 3D clip inference carrying persistent MemAttnState across windows."""
+        _, t, _, h, w = frames.shape
+        out_hw = (h, w)
+        state: Optional[MemAttnState] = None
+        chunks: List[torch.Tensor] = []
+
+        for start in range(0, t, max(window_size, 1)):
+            end = min(start + window_size, t)
+            f16_seq, p8_seq, p4_seq = self.feature_encoder.forward_clip(frames[:, start:end])
+            logits_w, _, _, state = self.propagator.forward_clip_from_features(
+                f16_seq=f16_seq,
+                p8_seq=p8_seq,
+                p4_seq=p4_seq,
+                out_hw=out_hw,
+                prompt_masks=prompt_masks[:, start:end],
+                has_prompt=has_prompt[:, start:end],
+                valid_objects=valid_objects,
+                mask_encoder=self.mask_encoder,
+                mask_decoder=self.mask_decoder,
+                return_aux=False,
+                state=state,
+            )
+            chunks.append(logits_w)
+        return torch.cat(chunks, dim=1)
+
+
+# ---------------------------------------------------------------------------
+# Exact Parameter-Matched (~128.0M ± 1%) Architectural Specifications
+# ---------------------------------------------------------------------------
+
+_PYRAMID_SPECS: Dict[str, Dict[str, Any]] = {
+    # 1. Stage-Split Video Pyramid (Deep-Standard): H_st in S1-S2, A_st in S3-S4
+    "vid_hhaa_2d1d_pyr_128m": {
+        "dims": (128, 256, 512, 1024),
+        "num_heads": (4, 8, 8, 16),
+        "stage_patterns": (
+            ("H_st",) * 2,
+            ("H_st",) * 2,
+            ("A_st",) * 18,
+            ("A_st",) * 4,
+        ),
+    },
+    # 2. 1:1 Interleaved Spatio-Temporal Pyramid: (H_st, A_st) across S2-S4
+    "vid_ha_interleaved_st_128m": {
+        "dims": (128, 256, 512, 1024),
+        "num_heads": (4, 8, 8, 16),
+        "stage_patterns": (
+            ("H_st", "H_st"),
+            ("H_st", "A_st"),
+            ("H_st", "A_st") * 8,
+            ("H_st", "A_st") * 2,
+        ),
+    },
+    # 3. 3:1 Subquadratic-Heavy Spatio-Temporal Pyramid: (H_st, H_st, H_st, A_st) across S2-S4
+    "vid_hhha_st_heavy_128m": {
+        "dims": (128, 256, 512, 960),
+        "num_heads": (4, 8, 8, 15),
+        "stage_patterns": (
+            ("H_st", "H_st"),
+            ("H_st", "H_st", "H_st", "A_st"),
+            ("H_st", "H_st", "H_st", "A_st") * 4,
+            ("H_st", "H_st", "H_st", "A_st"),
+        ),
+    },
+    # 4. Native Joint 3D HyenaND (CKConvND data_dim=3) in S1-S2 + Causal ST Attn in S3-S4
+    "vid_hhaa_3d_native_128m": {
+        "dims": (128, 256, 512, 1024),
+        "num_heads": (4, 8, 8, 16),
+        "stage_patterns": (
+            ("H_3d",) * 2,
+            ("H_3d",) * 2,
+            ("A_st",) * 18,
+            ("A_st",) * 4,
+        ),
+    },
+    # 5. Wide-Shallow Video Pyramid Shape Variant (1.25x wider channels, ~1.6x shallower depth)
+    "vid_hhaa_wide_shallow_128m": {
+        "dims": (160, 320, 640, 1280),
+        "num_heads": (5, 10, 10, 20),
+        "stage_patterns": (
+            ("H_st",) * 2,
+            ("H_st",) * 2,
+            ("A_st",) * 9,
+            ("A_st",) * 3,
+        ),
+    },
+}
+
+
+def build_distill_vos_model(
+    arch_name: str,
+    drop_path_rate: float = 0.15,
+    grad_checkpointing: bool = False,
+    fft_backend: str = "subq_ops_auto",
+    ref_hw: Tuple[int, int] = (384, 640),
+    ref_t: int = 8,
+    window_t: int = 8,
+    max_recent_frames: int = 5,
+    mem_num_layers: int = 4,
+    use_chunked_3d_fft: bool = True,
+) -> BaseDistillVOS:
+    """Construct any of the parameter-matched (~128M ± 2%) video-native VOS models."""
+    if arch_name not in SUPPORTED_DISTILL_ARCH_NAMES:
+        raise ValueError(
+            f"Unknown arch_name={arch_name!r}. Valid options: {SUPPORTED_DISTILL_ARCH_NAMES}"
+        )
+
+    if arch_name == "vid_vit5_ha_3d_iso_128m":
+        backbone = VideoViT5IsotropicBackbone(
+            dim=768,
+            depth=14,
+            num_heads=12,
+            num_registers=4,
+            window_t=window_t,
+            fft_backend=fft_backend,
+            drop_path_rate=drop_path_rate,
+            grad_checkpointing=grad_checkpointing,
+            ref_hw=ref_hw,
+            ref_t=ref_t,
+            block_pattern=("H_st", "A_st"),
+            mlp_ratio=4.0,
+        )
+        neck = SimpleFPNNeck(in_dim=768, mem_dim=256, p8_dim=256, p4_dim=128)
+        return CausalVideoDistillVOS(
+            arch_name=arch_name,
+            backbone=backbone,
+            neck=neck,
+            is_isotropic=True,
+            mem_dim=256,
+            p8_dim=256,
+            p4_dim=128,
+            max_recent_frames=max_recent_frames,
+            mem_num_layers=mem_num_layers,
+        )
+
+    if arch_name in ("vid_vit5_hhha_3d_iso_128m", "vid_vit5_hhha_memv2_128m", "vid_vit5_hhha_multitap_memv2_128m"):
+        is_multitap = arch_name == "vid_vit5_hhha_multitap_memv2_128m"
+        prop_ver = "v2" if arch_name in ("vid_vit5_hhha_memv2_128m", "vid_vit5_hhha_multitap_memv2_128m") else "v1"
+        backbone = VideoViT5IsotropicBackbone(
+            dim=768,
+            depth=16,
+            num_heads=12,
+            num_registers=4,
+            window_t=window_t,
+            fft_backend=fft_backend,
+            drop_path_rate=drop_path_rate,
+            grad_checkpointing=grad_checkpointing,
+            ref_hw=ref_hw,
+            ref_t=ref_t,
+            block_pattern=("H_st", "H_st", "H_st", "A_st"),
+            mlp_ratio=3.0,  # hidden=2304 (9x256 Tensor-Core aligned) -> ~127.7M–128.5M exact!
+            tap_indices=(3, 7, 11, 15) if is_multitap else None,
+        )
+        neck: nn.Module = (
+            MultiTapSimpleFPNNeck(in_dim=768, mem_dim=256, p8_dim=256, p4_dim=128)
+            if is_multitap
+            else SimpleFPNNeck(in_dim=768, mem_dim=256, p8_dim=256, p4_dim=128)
+        )
+        return CausalVideoDistillVOS(
+            arch_name=arch_name,
+            backbone=backbone,
+            neck=neck,
+            is_isotropic=True,
+            mem_dim=256,
+            p8_dim=256,
+            p4_dim=128,
+            max_recent_frames=max_recent_frames,
+            mem_num_layers=mem_num_layers,
+            propagator_version=prop_ver,
+        )
+
+    if arch_name in ("vid_vit5_convstem_hhha_128m", "vid_vit5_resformer_hhha_128m"):
+        is_resformer = arch_name == "vid_vit5_resformer_hhha_128m"
+        backbone = VideoViT5ConvStemBackbone(
+            stem_dims=(96, 192),
+            dim=768,
+            depth=16,
+            num_heads=12,
+            num_registers=4,
+            block_pattern=("H_st", "H_st", "H_st", "A_st"),
+            mlp_ratio=3.083334,  # hidden=2368 (37x64) -> ~127.8M–128.0M exact!
+            stem_mlp_ratio=3.0,
+            window_t=window_t,
+            fft_backend=fft_backend,
+            drop_path_rate=drop_path_rate,
+            grad_checkpointing=grad_checkpointing,
+            ref_hw=ref_hw,
+            ref_t=ref_t,
+            use_resformer=is_resformer,
+            film_pattern_indices=(2,) if is_resformer else (),
+            film_hidden_dim=64,
+            use_hyena_qk_norm=is_resformer,
+        )
+        neck = HybridStemFPNNeck(in_channels=(96, 192, 768), mem_dim=256, p8_dim=256, p4_dim=128)
+        return CausalVideoDistillVOS(
+            arch_name=arch_name,
+            backbone=backbone,
+            neck=neck,
+            is_isotropic=False,  # returns [f4, f8, f16_iso] directly into HybridStemFPNNeck
+            mem_dim=256,
+            p8_dim=256,
+            p4_dim=128,
+            max_recent_frames=max_recent_frames,
+            mem_num_layers=mem_num_layers,
+        )
+
+    if arch_name == "vid_hhha_memv2_128m":
+        spec = _PYRAMID_SPECS["vid_hhha_st_heavy_128m"]
+        backbone = VideoHybridPyramidBackbone(
+            dims=spec["dims"],
+            num_heads=spec["num_heads"],
+            stage_patterns=spec["stage_patterns"],
+            window_t=window_t,
+            fft_backend=fft_backend,
+            use_chunked_3d_fft=use_chunked_3d_fft,
+            drop_path_rate=drop_path_rate,
+            grad_checkpointing=grad_checkpointing,
+            ref_hw=ref_hw,
+            ref_t=ref_t,
+        )
+        neck = SharedFPNNeck(in_channels=spec["dims"], mem_dim=256, p8_dim=256, p4_dim=128)
+        return CausalVideoDistillVOS(
+            arch_name=arch_name,
+            backbone=backbone,
+            neck=neck,
+            is_isotropic=False,
+            mem_dim=256,
+            p8_dim=256,
+            p4_dim=128,
+            max_recent_frames=max_recent_frames,
+            mem_num_layers=mem_num_layers,
+            propagator_version="v2",
+        )
+
+    spec = _PYRAMID_SPECS[arch_name]
+    backbone = VideoHybridPyramidBackbone(
+        dims=spec["dims"],
+        num_heads=spec["num_heads"],
+        stage_patterns=spec["stage_patterns"],
+        window_t=window_t,
+        fft_backend=fft_backend,
+        use_chunked_3d_fft=use_chunked_3d_fft,
+        drop_path_rate=drop_path_rate,
+        grad_checkpointing=grad_checkpointing,
+        ref_hw=ref_hw,
+        ref_t=ref_t,
+    )
+    neck = SharedFPNNeck(in_channels=spec["dims"], mem_dim=256, p8_dim=256, p4_dim=128)
+    if arch_name == "vid_hhaa_3d_native_128m":
+        return Windowed3DVideoDistillVOS(
+            arch_name=arch_name,
+            backbone=backbone,
+            neck=neck,
+            mem_dim=256,
+            p8_dim=256,
+            p4_dim=128,
+            max_recent_frames=max_recent_frames,
+            mem_num_layers=mem_num_layers,
+        )
+    return CausalVideoDistillVOS(
+        arch_name=arch_name,
+        backbone=backbone,
+        neck=neck,
+        is_isotropic=False,
+        mem_dim=256,
+        p8_dim=256,
+        p4_dim=128,
+        max_recent_frames=max_recent_frames,
+        mem_num_layers=mem_num_layers,
+    )

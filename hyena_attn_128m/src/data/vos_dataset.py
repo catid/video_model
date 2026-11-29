@@ -1,0 +1,754 @@
+"""Video-Native Multi-Root VOS Dataset & Paired Augmentation Pipeline (`edge_vos_v1` schema).
+
+Seamlessly loads BOTH:
+  1. Standard file-based `edge_vos_v1` manifests (DAVIS-17, MOSE, YTVOS-19, `autolabel_vos`), AND
+  2. Zero-extraction `os.pread` USTAR TAR + on-the-fly COCO RLE manifests (`storage: "ustar_tar"`
+     for `labeled_video_release`: `train_v2` 23.7k clips + `exp_4k_v1` 623 native-4K clips).
+
+Key guarantees:
+  - Pure PIL + NumPy + PyTorch (zero OpenCV/pycocotools dependency).
+  - Multi-root path resolution cached ONCE per video in `__init__` (zero per-frame `stat()`).
+  - Strict video-native clip sampling (`clip_len >= 2`), NEAREST-only mask interpolation,
+    official DAVIS/autolabel void-255 safety, mid-video entering object support, and
+    native-resolution ground-truth validation.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+from PIL import Image
+import torch
+from torch.utils.data import DataLoader, Dataset
+import torchvision.transforms.functional as TF
+
+from src.data.tar_vos_reader import PreadFilePool, load_tar_clip_rgb_and_masks
+
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+_MEAN_4D = torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
+_STD_4D = torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
+
+DEFAULT_EDGE_DATA_ROOT = Path(os.environ.get("EDGE_VIDEO_DATA_ROOT", "/home/catid/edge_video_env/data"))
+DEFAULT_AUTOLABEL_DATA_ROOT = Path(os.environ.get("AUTOLABEL_DATA_ROOT", "/home/catid/distill_vos_env/data"))
+DEFAULT_LABELED_RELEASE_ROOT = Path(
+    os.environ.get("AUTOLABEL_RELEASE_ROOT", "/home/catid/distill_vos_env/data/labeled_video_release")
+)
+
+# Balanced multi-dataset resampling weights for Wave 1 (DAVIS-17 + MOSE + YTVOS-19 + autolabel_vos).
+# Note: `train_distill_v2_clips.json` embeds its own `recommended_dataset_weights` for the 23.7k-clip corpus.
+DEFAULT_DISTILL_DATASET_WEIGHTS: Dict[str, int] = {
+    "davis17": 5,
+    "mose": 2,
+    "ytvos19": 1,
+    "autolabel_video": 3,
+    "autolabel_unified": 2,
+    "autolabel_v2": 1,
+    "autolabel_4k": 2,
+}
+
+
+def load_manifest_with_meta(manifest_path: str | Path) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Load an `edge_vos_v1` manifest JSON and return ``(videos, metadata_dict)``."""
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if isinstance(data, dict) and "videos" in data:
+        meta = {k: v for k, v in data.items() if k != "videos"}
+        return list(data["videos"]), meta
+    if isinstance(data, list):
+        return list(data), {}
+    raise ValueError(f"Unrecognized manifest format in {manifest_path}")
+
+
+def load_manifest(manifest_path: str | Path) -> List[Dict[str, Any]]:
+    """Load `edge_vos_v1` manifest JSON and return list of video metadata dicts."""
+    videos, _ = load_manifest_with_meta(manifest_path)
+    return videos
+
+
+def resolve_video_data_root(
+    video: Mapping[str, Any],
+    *,
+    primary_root: Path,
+    manifest_meta: Mapping[str, Any],
+    extra_dataset_roots: Optional[Mapping[str, str | Path]] = None,
+    autolabel_root: Optional[Path] = None,
+    edge_root: Optional[Path] = None,
+    verify_exists: bool = True,
+) -> Path:
+    """Resolve the filesystem root for one video entry once at dataset initialization.
+
+    Supports both standard file-based entries (`frames[0]["image_rel"]`) and zero-extraction
+    `storage == "ustar_tar"` entries (`jsonl_rel`).
+    """
+    is_tar = video.get("storage") == "ustar_tar"
+    if is_tar:
+        probe_rel = str(video.get("jsonl_rel", ""))
+        if not probe_rel:
+            return primary_root
+    else:
+        frames = video.get("frames") or []
+        if not frames:
+            return primary_root
+        probe_rel = str(frames[0]["image_rel"])
+
+    if Path(probe_rel).is_absolute():
+        return Path("/")
+
+    ds_name = str(video.get("dataset", ""))
+    candidates: List[Path] = []
+    seen: set[str] = set()
+
+    def _add(root_val: Any) -> None:
+        if not root_val:
+            return
+        p = Path(str(root_val))
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(p)
+
+    _add(primary_root)
+    _add(video.get("data_root"))
+    if extra_dataset_roots and ds_name in extra_dataset_roots:
+        _add(extra_dataset_roots[ds_name])
+    m_ds_roots = manifest_meta.get("dataset_roots")
+    if isinstance(m_ds_roots, Mapping) and ds_name in m_ds_roots:
+        _add(m_ds_roots[ds_name])
+    _add(manifest_meta.get("data_root"))
+    if is_tar:
+        _add(DEFAULT_LABELED_RELEASE_ROOT)
+    _add(autolabel_root or DEFAULT_AUTOLABEL_DATA_ROOT)
+    _add(edge_root or DEFAULT_EDGE_DATA_ROOT)
+
+    if not verify_exists:
+        return candidates[0] if candidates else primary_root
+
+    for cand in candidates:
+        if (cand / probe_rel).is_file():
+            return cand
+
+    tried = ", ".join(str(c / probe_rel) for c in candidates)
+    raise FileNotFoundError(
+        f"Could not locate media for video {video.get('uid', '<unknown>')} "
+        f"(dataset={ds_name!r}, storage={video.get('storage', 'files')!r}, probe={probe_rel!r}). Tried: {tried}"
+    )
+
+
+def resolve_frame_file(root: Path, rel_path: str | Path) -> Path:
+    """Join ``root`` and ``rel_path``, handling absolute paths cleanly."""
+    p = Path(rel_path)
+    return p if p.is_absolute() else (root / p)
+
+
+def _read_rgb(path: Path) -> Image.Image:
+    with Image.open(path) as img:
+        return img.convert("RGB")
+
+
+def _read_mask_uint8(path: Path) -> np.ndarray:
+    with Image.open(path) as img:
+        arr = np.asarray(img, dtype=np.uint8)
+    if arr.ndim == 3:
+        arr = arr[:, :, 0]
+    if not arr.flags.writeable:
+        arr = arr.copy()
+    return arr
+
+
+def _normalize_rgb_clip(rgb_uint8_thwc: np.ndarray) -> torch.Tensor:
+    """Convert uint8 ``[T, H, W, 3]`` -> ImageNet-normalized float32 ``[T, 3, H, W]`` in one vectorized op."""
+    t = torch.from_numpy(rgb_uint8_thwc).permute(0, 3, 1, 2).to(dtype=torch.float32)
+    t.div_(255.0)
+    t.sub_(_MEAN_4D)
+    t.div_(_STD_4D)
+    return t
+
+
+def _normalize_rgb_tensor(rgb_uint8_hwc: np.ndarray) -> torch.Tensor:
+    """Convert uint8 ``[H, W, 3]`` -> ImageNet-normalized float32 ``[3, H, W]``."""
+    t = torch.from_numpy(rgb_uint8_hwc).permute(2, 0, 1).to(dtype=torch.float32)
+    t.div_(255.0)
+    t.sub_(_MEAN_4D[0])
+    t.div_(_STD_4D[0])
+    return t
+
+
+def vos_worker_init_fn(worker_id: int) -> None:
+    """Deterministic per-worker RNG seeding for Python ``random`` and NumPy."""
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
+class VOSTrainClipDataset(Dataset):
+    """Multi-dataset video-native training clip sampler for semi-supervised VOS & distillation.
+
+    Seamlessly mixes file-based (`DAVIS-17`, `MOSE`, `YTVOS-19`, `autolabel_vos`) and
+    zero-extraction `os.pread` TAR+RLE (`train_v2`, `exp_4k_v1`) videos in the same DataLoader.
+
+    Each item returns a fixed-shape clip dict:
+      - ``frames``: float32 ``[T, 3, crop_h, crop_w]`` (ImageNet-normalized)
+      - ``masks``: long ``[T, crop_h, crop_w]`` (contiguous object IDs ``0..K``, void=``255``)
+      - ``prompt_masks``: float32 ``[T, max_objects, crop_h, crop_w]`` (binary GT on prompt frame, 0 elsewhere)
+      - ``has_prompt``: bool ``[T, max_objects]`` (True at each object's first visible frame in clip)
+      - ``valid_objects``: bool ``[max_objects]``
+      - ``uid``: str
+      - ``dataset``: str
+    """
+
+    def __init__(
+        self,
+        manifest_path: str | Path,
+        data_root: str | Path = DEFAULT_EDGE_DATA_ROOT,
+        clip_len: int = 8,
+        crop_hw: Tuple[int, int] = (384, 640),
+        max_objects: int = 3,
+        max_stride: int = 5,
+        reverse_prob: float = 0.25,
+        dataset_weights: Optional[Mapping[str, int]] = None,
+        samples_per_epoch: Optional[int] = None,
+        seed: int = 42,
+        *,
+        autolabel_data_root: Optional[str | Path] = None,
+        dataset_roots: Optional[Mapping[str, str | Path]] = None,
+        verify_roots: bool = True,
+    ) -> None:
+        super().__init__()
+        self.manifest_path = Path(manifest_path)
+        self.data_root = Path(data_root)
+        self.autolabel_data_root = Path(autolabel_data_root) if autolabel_data_root else DEFAULT_AUTOLABEL_DATA_ROOT
+        self.clip_len = int(clip_len)
+        if self.clip_len < 2:
+            raise ValueError(f"VOSTrainClipDataset is strictly video-native and requires clip_len >= 2, got {clip_len}")
+        self.crop_h, self.crop_w = int(crop_hw[0]), int(crop_hw[1])
+        if self.crop_h <= 0 or self.crop_w <= 0:
+            raise ValueError(f"Invalid crop_hw: {crop_hw}")
+        self.max_objects = max(int(max_objects), 1)
+        self.max_stride = max(int(max_stride), 1)
+        self.reverse_prob = float(reverse_prob)
+        self.base_seed = int(seed)
+        self._pread_pool = PreadFilePool(max_open_fds=64)
+
+        raw_videos, manifest_meta = load_manifest_with_meta(self.manifest_path)
+        self.manifest_meta = manifest_meta
+
+        # Determine dataset resampling weights (module defaults -> manifest recommendations -> caller overrides)
+        merged_weights: Dict[str, int] = dict(DEFAULT_DISTILL_DATASET_WEIGHTS)
+        rec_w = manifest_meta.get("recommended_dataset_weights")
+        if isinstance(rec_w, Mapping):
+            for k, v in rec_w.items():
+                merged_weights[str(k)] = int(v)
+        if dataset_weights is not None:
+            for k, v in dataset_weights.items():
+                merged_weights[str(k)] = int(v)
+        self.dataset_weights = merged_weights
+
+        # Cache resolved roots by (dataset, data_root, storage, jsonl_rel) to keep __init__ < 0.2s on 30k videos!
+        root_cache: Dict[Tuple[str, str, str, str], Path] = {}
+
+        self.videos: List[Dict[str, Any]] = []
+        self.index_pool: List[int] = []
+        for v in raw_videos:
+            ds_name = str(v.get("dataset", ""))
+            rep = int(self.dataset_weights.get(ds_name, 1))
+            if rep <= 0:
+                continue
+
+            is_tar = v.get("storage") == "ustar_tar"
+            if is_tar:
+                n_frames = int(v.get("num_frames", 0))
+                if n_frames < 2:
+                    continue
+                non_empty = [int(i) for i in (v.get("non_empty_frames") or ())]
+                if not non_empty:
+                    non_empty = list(range(n_frames))
+            else:
+                frames = v.get("frames", [])
+                n_frames = len(frames)
+                if n_frames < 2:
+                    continue
+                non_empty = [
+                    idx
+                    for idx, fr in enumerate(frames)
+                    if any(0 < int(oid) < 255 for oid in fr.get("present_objects", []))
+                ]
+                if not non_empty:
+                    continue
+
+            cache_key = (
+                ds_name,
+                str(v.get("data_root", "")),
+                str(v.get("storage", "files")),
+                str(v.get("jsonl_rel", "")) if is_tar else "",
+            )
+            if is_tar and cache_key in root_cache:
+                resolved_root = root_cache[cache_key]
+            else:
+                resolved_root = resolve_video_data_root(
+                    v,
+                    primary_root=self.data_root,
+                    manifest_meta=manifest_meta,
+                    extra_dataset_roots=dataset_roots,
+                    autolabel_root=self.autolabel_data_root,
+                    edge_root=DEFAULT_EDGE_DATA_ROOT,
+                    verify_exists=verify_roots,
+                )
+                if is_tar:
+                    root_cache[cache_key] = resolved_root
+
+            v_copy = dict(v)
+            v_copy["_num_frames"] = n_frames
+            v_copy["_non_empty_indices"] = non_empty
+            v_copy["_resolved_root"] = resolved_root
+            vid_idx = len(self.videos)
+            self.videos.append(v_copy)
+            self.index_pool.extend([vid_idx] * rep)
+
+        if not self.videos or not self.index_pool:
+            raise ValueError(f"No valid training videos found in {manifest_path}")
+
+        self.samples_per_epoch = int(samples_per_epoch) if samples_per_epoch is not None else len(self.index_pool)
+
+    def __len__(self) -> int:
+        return self.samples_per_epoch
+
+    def dataset_pool_counts(self) -> Dict[str, int]:
+        """Return effective per-epoch video slot count by dataset name."""
+        counts: Dict[str, int] = {}
+        for vid_idx in self.index_pool:
+            ds = str(self.videos[vid_idx].get("dataset", "unknown"))
+            counts[ds] = counts.get(ds, 0) + 1
+        return counts
+
+    def _sample_frame_indices(self, video: Dict[str, Any], rng: random.Random) -> List[int]:
+        n = int(video["_num_frames"])
+        t = self.clip_len
+        non_empty: List[int] = video["_non_empty_indices"]
+
+        if n <= 1:
+            return [0] * t
+
+        max_useful_stride = max(1, (n - 1) // max(t - 1, 1) + 1)
+        stride = rng.randint(1, min(self.max_stride, max_useful_stride))
+        reverse = rng.random() < self.reverse_prob
+
+        anchor = rng.choice(non_empty)
+        if not reverse:
+            max_start = max(0, n - 1 - stride * (t - 1))
+            if anchor <= max_start:
+                start = anchor
+            else:
+                candidates = [i for i in non_empty if i <= max_start]
+                start = rng.choice(candidates) if candidates else max_start
+            indices = [min(start + i * stride, n - 1) for i in range(t)]
+        else:
+            min_start = min(n - 1, stride * (t - 1))
+            if anchor >= min_start:
+                start = anchor
+            else:
+                candidates = [i for i in non_empty if i >= min_start]
+                start = rng.choice(candidates) if candidates else min_start
+            indices = [max(start - i * stride, 0) for i in range(t)]
+
+        return indices
+
+    def _apply_paired_augmentations(
+        self,
+        rgb_list: List[Image.Image],
+        mask_list: List[np.ndarray],
+        rng: random.Random,
+    ) -> Tuple[torch.Tensor, np.ndarray]:
+        """Clip-consistent geometric + photometric augmentations with strict NEAREST mask resizing."""
+        orig_w, orig_h = rgb_list[0].size
+
+        min_scale = max(self.crop_h / max(orig_h, 1), self.crop_w / max(orig_w, 1))
+        scale = min_scale * rng.uniform(1.0, 1.35)
+        new_h = max(int(round(orig_h * scale)), self.crop_h)
+        new_w = max(int(round(orig_w * scale)), self.crop_w)
+
+        do_hflip = rng.random() < 0.5
+
+        resized_rgbs: List[Image.Image] = []
+        resized_masks: List[np.ndarray] = []
+        for img, m in zip(rgb_list, mask_list):
+            if img.size != (new_w, new_h):
+                img_r = img.resize((new_w, new_h), Image.BILINEAR)
+            else:
+                img_r = img
+            if m.shape != (new_h, new_w):
+                m_pil = Image.fromarray(m, mode="L").resize((new_w, new_h), Image.NEAREST)
+            else:
+                m_pil = Image.fromarray(m, mode="L")
+            if do_hflip:
+                img_r = TF.hflip(img_r)
+                m_pil = TF.hflip(m_pil)
+            resized_rgbs.append(img_r)
+            resized_masks.append(np.asarray(m_pil, dtype=np.uint8))
+
+        max_y = new_h - self.crop_h
+        max_x = new_w - self.crop_w
+        best_y = rng.randint(0, max_y) if max_y > 0 else 0
+        best_x = rng.randint(0, max_x) if max_x > 0 else 0
+
+        fg0 = (resized_masks[0] > 0) & (resized_masks[0] < 255)
+        if fg0.any() and (max_y > 0 or max_x > 0):
+            for _ in range(6):
+                cy = rng.randint(0, max_y) if max_y > 0 else 0
+                cx = rng.randint(0, max_x) if max_x > 0 else 0
+                if int(fg0[cy : cy + self.crop_h, cx : cx + self.crop_w].sum()) >= 32:
+                    best_y, best_x = cy, cx
+                    break
+            else:
+                ys, xs = np.nonzero(fg0)
+                pick = rng.randrange(len(ys))
+                best_y = int(np.clip(int(ys[pick]) - self.crop_h // 2, 0, max_y))
+                best_x = int(np.clip(int(xs[pick]) - self.crop_w // 2, 0, max_x))
+
+        clip_bright = rng.uniform(0.85, 1.15)
+        clip_contrast = rng.uniform(0.85, 1.15)
+        clip_sat = rng.uniform(0.85, 1.15)
+        clip_hue = rng.uniform(-0.04, 0.04)
+
+        cropped_rgbs_np: List[np.ndarray] = []
+        cropped_masks_np: List[np.ndarray] = []
+        for img_r, m_r in zip(resized_rgbs, resized_masks):
+            img_c = TF.crop(img_r, best_y, best_x, self.crop_h, self.crop_w)
+            m_c = m_r[best_y : best_y + self.crop_h, best_x : best_x + self.crop_w]
+
+            img_c = TF.adjust_brightness(img_c, clip_bright * rng.uniform(0.95, 1.05))
+            img_c = TF.adjust_contrast(img_c, clip_contrast * rng.uniform(0.95, 1.05))
+            img_c = TF.adjust_saturation(img_c, clip_sat)
+            img_c = TF.adjust_hue(img_c, clip_hue)
+
+            cropped_rgbs_np.append(np.asarray(img_c, dtype=np.uint8))
+            cropped_masks_np.append(m_c)
+
+        frames_tensor = _normalize_rgb_clip(np.stack(cropped_rgbs_np, axis=0))  # [T, 3, H, W]
+        raw_masks = np.stack(cropped_masks_np, axis=0)                          # [T, H, W]
+        return frames_tensor, raw_masks
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        rng = random
+        vid_idx = self.index_pool[idx % len(self.index_pool)]
+        video = self.videos[vid_idx]
+        vroot: Path = video["_resolved_root"]
+
+        frame_indices = self._sample_frame_indices(video, rng)
+        if video.get("storage") == "ustar_tar":
+            rgb_list, mask_list, _, _ = load_tar_clip_rgb_and_masks(
+                self._pread_pool,
+                video,
+                vroot,
+                frame_indices,
+                max_objects=self.max_objects,
+                rng=rng,
+                allow_void_ignore=True,
+                val_mode=False,
+            )
+        else:
+            rgb_list = []
+            mask_list = []
+            for f_idx in frame_indices:
+                f_meta = video["frames"][f_idx]
+                rgb_list.append(_read_rgb(resolve_frame_file(vroot, f_meta["image_rel"])))
+                mask_list.append(_read_mask_uint8(resolve_frame_file(vroot, f_meta["mask_rel"])))
+
+        frames_tensor, raw_masks = self._apply_paired_augmentations(rgb_list, mask_list, rng)
+
+        # Select up to max_objects present in the cropped clip (strictly excluding void label 255!)
+        present_f0 = sorted(int(x) for x in np.unique(raw_masks[0]) if 0 < int(x) < 255)
+        present_all = sorted(int(x) for x in np.unique(raw_masks) if 0 < int(x) < 255)
+        later_only = [oid for oid in present_all if oid not in present_f0]
+
+        rng.shuffle(present_f0)
+        rng.shuffle(later_only)
+        chosen: List[int] = present_f0[: self.max_objects]
+        if len(chosen) < self.max_objects and later_only:
+            chosen.extend(later_only[: self.max_objects - len(chosen)])
+
+        t_len = self.clip_len
+        h, w = self.crop_h, self.crop_w
+        k_max = self.max_objects
+
+        target_masks = torch.zeros((t_len, h, w), dtype=torch.long)
+        prompt_masks = torch.zeros((t_len, k_max, h, w), dtype=torch.float32)
+        has_prompt = torch.zeros((t_len, k_max), dtype=torch.bool)
+        valid_objects = torch.zeros((k_max,), dtype=torch.bool)
+
+        slot_idx = 0
+        for raw_oid in chosen:
+            if slot_idx >= k_max:
+                break
+            obj_bin = raw_masks == raw_oid  # [T, H, W]
+            per_frame_area = obj_bin.reshape(t_len, -1).sum(axis=1)
+            vis_frames = np.nonzero(per_frame_area > 0)[0]
+            if len(vis_frames) == 0:
+                continue
+            first_t = int(vis_frames[0])
+            if t_len > 1 and first_t >= t_len - 1:
+                continue
+            valid_objects[slot_idx] = True
+            has_prompt[first_t, slot_idx] = True
+            prompt_masks[first_t, slot_idx] = torch.from_numpy(obj_bin[first_t].astype(np.float32))
+            target_masks[torch.from_numpy(obj_bin)] = slot_idx + 1
+            slot_idx += 1
+
+        void_mask = raw_masks == 255
+        if void_mask.any():
+            target_masks[torch.from_numpy(void_mask)] = 255
+
+        if not valid_objects.any():
+            valid_objects[0] = True
+            has_prompt[0, 0] = True
+
+        return {
+            "frames": frames_tensor,
+            "masks": target_masks,
+            "prompt_masks": prompt_masks,
+            "has_prompt": has_prompt,
+            "valid_objects": valid_objects,
+            "uid": str(video.get("uid", f"vid_{vid_idx}")),
+            "dataset": str(video.get("dataset", "unknown")),
+        }
+
+
+class VOSValVideoDataset(Dataset):
+    """Full-video deterministic validation dataset (DAVIS-17 / MOSE / YTVOS-19 / AutoLabel / AutoLabel-v2).
+
+    Supports both standard file-based manifests and zero-extraction `storage == "ustar_tar"` manifests.
+    Loads every frame at exact native resolution for GT masks (zero GT resampling!).
+    """
+
+    def __init__(
+        self,
+        manifest_path: str | Path,
+        data_root: str | Path = DEFAULT_EDGE_DATA_ROOT,
+        infer_hw: Optional[Tuple[int, int]] = None,
+        max_short_side: Optional[int] = 480,
+        max_long_side: Optional[int] = 960,
+        max_videos: Optional[int] = None,
+        *,
+        autolabel_data_root: Optional[str | Path] = None,
+        dataset_roots: Optional[Mapping[str, str | Path]] = None,
+        verify_roots: bool = True,
+    ) -> None:
+        super().__init__()
+        self.manifest_path = Path(manifest_path)
+        self.data_root = Path(data_root)
+        self.autolabel_data_root = Path(autolabel_data_root) if autolabel_data_root else DEFAULT_AUTOLABEL_DATA_ROOT
+        self.infer_hw = infer_hw
+        self.max_short_side = max_short_side
+        self.max_long_side = max_long_side
+        self._pread_pool = PreadFilePool(max_open_fds=64)
+
+        videos, manifest_meta = load_manifest_with_meta(self.manifest_path)
+        self.manifest_meta = manifest_meta
+        if max_videos is not None and max_videos > 0:
+            videos = videos[: int(max_videos)]
+
+        self.videos: List[Dict[str, Any]] = []
+        for v in videos:
+            v_copy = dict(v)
+            v_copy["_resolved_root"] = resolve_video_data_root(
+                v_copy,
+                primary_root=self.data_root,
+                manifest_meta=manifest_meta,
+                extra_dataset_roots=dataset_roots,
+                autolabel_root=self.autolabel_data_root,
+                edge_root=DEFAULT_EDGE_DATA_ROOT,
+                verify_exists=verify_roots,
+            )
+            self.videos.append(v_copy)
+
+    def _resolve_infer_hw(self, orig_h: int, orig_w: int) -> Tuple[int, int]:
+        if self.infer_hw is not None:
+            return int(self.infer_hw[0]), int(self.infer_hw[1])
+        scale = 1.0
+        if self.max_short_side is not None and min(orig_h, orig_w) > self.max_short_side:
+            scale = min(scale, float(self.max_short_side) / float(min(orig_h, orig_w)))
+        if self.max_long_side is not None and max(orig_h, orig_w) > self.max_long_side:
+            scale = min(scale, float(self.max_long_side) / float(max(orig_h, orig_w)))
+        if scale >= 0.9999:
+            return orig_h, orig_w
+        in_h = max(32, int(round(orig_h * scale)))
+        in_w = max(32, int(round(orig_w * scale)))
+        return in_h, in_w
+
+    def __len__(self) -> int:
+        return len(self.videos)
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        video = self.videos[idx]
+        vroot: Path = video["_resolved_root"]
+
+        if video.get("storage") == "ustar_tar":
+            t_len = int(video["num_frames"])
+            max_eval_k = int(video.get("max_eval_objects", 16))
+            rgb_list, gt_masks_native, object_ids, first_frame_map = load_tar_clip_rgb_and_masks(
+                self._pread_pool,
+                video,
+                vroot,
+                list(range(t_len)),
+                max_objects=max_eval_k,
+                rng=None,
+                allow_void_ignore=False,
+                val_mode=True,
+            )
+            orig_h, orig_w = int(gt_masks_native[0].shape[0]), int(gt_masks_native[0].shape[1])
+            in_h, in_w = self._resolve_infer_hw(orig_h, orig_w)
+            k = len(object_ids)
+            frames_in_np: List[np.ndarray] = []
+            prompt_masks_in = torch.zeros((t_len, max(k, 1), in_h, in_w), dtype=torch.float32)
+            has_prompt = torch.zeros((t_len, max(k, 1)), dtype=torch.bool)
+            for t_idx in range(t_len):
+                rgb = rgb_list[t_idx]
+                gt_m = gt_masks_native[t_idx]
+                rgb_in = rgb.resize((in_w, in_h), Image.BILINEAR) if rgb.size != (in_w, in_h) else rgb
+                frames_in_np.append(np.asarray(rgb_in, dtype=np.uint8))
+                for slot_idx, oid in enumerate(object_ids):
+                    if t_idx == first_frame_map.get(oid, 0):
+                        has_prompt[t_idx, slot_idx] = True
+                        bin_m = (gt_m == oid).astype(np.uint8)
+                        if (orig_h, orig_w) != (in_h, in_w):
+                            bin_m_in = np.array(
+                                Image.fromarray(bin_m, mode="L").resize((in_w, in_h), Image.NEAREST),
+                                dtype=np.float32,
+                                copy=True,
+                            )
+                            if bin_m.any() and not bin_m_in.any():
+                                ys, xs = np.nonzero(bin_m)
+                                cy = int(np.clip(round(float(ys.mean()) * in_h / max(orig_h, 1)), 0, in_h - 1))
+                                cx = int(np.clip(round(float(xs.mean()) * in_w / max(orig_w, 1)), 0, in_w - 1))
+                                bin_m_in[cy, cx] = 1.0
+                        else:
+                            bin_m_in = bin_m.astype(np.float32, copy=True)
+                        prompt_masks_in[t_idx, slot_idx] = torch.from_numpy(bin_m_in)
+            return {
+                "uid": str(video["uid"]),
+                "dataset": str(video.get("dataset", "autolabel_v2")),
+                "frames": _normalize_rgb_clip(np.stack(frames_in_np, axis=0)),
+                "prompt_masks": prompt_masks_in,
+                "has_prompt": has_prompt,
+                "gt_masks_native": np.stack(gt_masks_native, axis=0),
+                "object_ids": object_ids,
+                "object_first_frame_idx": first_frame_map,
+                "orig_hw": (orig_h, orig_w),
+            }
+
+        frames_meta = video["frames"]
+        t_len = len(frames_meta)
+
+        orig_h = int(video["height"])
+        orig_w = int(video["width"])
+        in_h, in_w = self._resolve_infer_hw(orig_h, orig_w)
+
+        object_ids = [int(oid) for oid in video["object_ids"] if 0 < int(oid) < 255]
+        k = len(object_ids)
+        first_frame_map = {
+            int(k_str): int(v_idx)
+            for k_str, v_idx in video.get("object_first_frame_idx", {}).items()
+            if 0 < int(k_str) < 255
+        }
+
+        frames_in_np = []
+        gt_masks_native = []
+        prompt_masks_in = torch.zeros((t_len, max(k, 1), in_h, in_w), dtype=torch.float32)
+        has_prompt = torch.zeros((t_len, max(k, 1)), dtype=torch.bool)
+
+        for t_idx, f_meta in enumerate(frames_meta):
+            rgb = _read_rgb(resolve_frame_file(vroot, f_meta["image_rel"]))
+            gt_m = _read_mask_uint8(resolve_frame_file(vroot, f_meta["mask_rel"]))
+            if gt_m.shape != (orig_h, orig_w):
+                raise ValueError(
+                    f"GT mask shape mismatch in {video['uid']} frame {t_idx}: "
+                    f"expected {(orig_h, orig_w)}, got {gt_m.shape}"
+                )
+            gt_masks_native.append(gt_m)
+
+            if rgb.size != (in_w, in_h):
+                rgb_in = rgb.resize((in_w, in_h), Image.BILINEAR)
+            else:
+                rgb_in = rgb
+            frames_in_np.append(np.asarray(rgb_in, dtype=np.uint8))
+
+            for slot_idx, oid in enumerate(object_ids):
+                first_t = first_frame_map.get(oid, 0)
+                if t_idx == first_t:
+                    has_prompt[t_idx, slot_idx] = True
+                    bin_m = (gt_m == oid).astype(np.uint8)
+                    if (orig_h, orig_w) != (in_h, in_w):
+                        bin_m_in = np.array(
+                            Image.fromarray(bin_m, mode="L").resize((in_w, in_h), Image.NEAREST),
+                            dtype=np.float32,
+                            copy=True,
+                        )
+                        if bin_m.any() and not bin_m_in.any():
+                            ys, xs = np.nonzero(bin_m)
+                            cy = int(np.clip(round(float(ys.mean()) * in_h / max(orig_h, 1)), 0, in_h - 1))
+                            cx = int(np.clip(round(float(xs.mean()) * in_w / max(orig_w, 1)), 0, in_w - 1))
+                            bin_m_in[cy, cx] = 1.0
+                    else:
+                        bin_m_in = bin_m.astype(np.float32, copy=True)
+                    prompt_masks_in[t_idx, slot_idx] = torch.from_numpy(bin_m_in)
+
+        return {
+            "uid": str(video["uid"]),
+            "dataset": str(video.get("dataset", "davis17")),
+            "frames": _normalize_rgb_clip(np.stack(frames_in_np, axis=0)),  # [T, 3, in_h, in_w]
+            "prompt_masks": prompt_masks_in,                               # [T, K, in_h, in_w]
+            "has_prompt": has_prompt,                                      # [T, K]
+            "gt_masks_native": np.stack(gt_masks_native, axis=0),          # [T, orig_h, orig_w] uint8
+            "object_ids": object_ids,                                      # List[int] length K
+            "object_first_frame_idx": first_frame_map,                     # Dict[int, int]
+            "orig_hw": (orig_h, orig_w),
+        }
+
+
+def build_train_dataloader(
+    manifest_path: str | Path,
+    *,
+    data_root: str | Path = DEFAULT_AUTOLABEL_DATA_ROOT,
+    clip_len: int = 8,
+    crop_hw: Tuple[int, int] = (384, 640),
+    max_objects: int = 3,
+    max_stride: int = 5,
+    reverse_prob: float = 0.25,
+    dataset_weights: Optional[Mapping[str, int]] = None,
+    batch_size: int = 4,
+    num_workers: int = 4,
+    shuffle: bool = True,
+    pin_memory: bool = True,
+    drop_last: bool = True,
+    seed: int = 42,
+) -> DataLoader:
+    """Convenience helper to construct a multi-worker VOS training DataLoader."""
+    ds = VOSTrainClipDataset(
+        manifest_path=manifest_path,
+        data_root=data_root,
+        clip_len=clip_len,
+        crop_hw=crop_hw,
+        max_objects=max_objects,
+        max_stride=max_stride,
+        reverse_prob=reverse_prob,
+        dataset_weights=dataset_weights,
+        seed=seed,
+    )
+    gen = torch.Generator()
+    gen.manual_seed(int(seed))
+    return DataLoader(
+        ds,
+        batch_size=int(batch_size),
+        shuffle=bool(shuffle),
+        num_workers=int(num_workers),
+        pin_memory=bool(pin_memory),
+        drop_last=bool(drop_last),
+        persistent_workers=(int(num_workers) > 0),
+        worker_init_fn=vos_worker_init_fn,
+        generator=gen,
+    )

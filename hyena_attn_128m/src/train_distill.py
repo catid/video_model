@@ -1,0 +1,2641 @@
+"""Fixed-Wall-Clock Synchronized DDP Video Distillation Trainer (`src.train_distill`).
+
+Features:
+- Strictly `/home`-only caches (`DISTILL_VOS_ENV_ROOT`, per-rank `_r{LOCAL_RANK}` Triton &
+  Inductor dirs, shared Blackwell `CUDA_CACHE_PATH`, `TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS=ATEN`,
+  explicit rejection of `/tmp`, `/var/tmp`, `/scratch`, and `cuda-13.5`).
+- Video-native end-to-end clip training (`T >= 4` enforced from step 0 across all stages).
+- Synchronized DDP wall-clock budget (`--time-budget-sec`): rank 0 broadcasts elapsed pure
+  training seconds, stop flag, and periodic val/save triggers so ALL ranks stop on the exact
+  same step with zero NCCL deadlock, finish full cosine LR decay cleanly at budget end, and
+  report BOTH pure training time AND total wall-clock time including compile warmup.
+- Modular Distillation Loss Suite (`HardVOSLoss` + `MultiScaleFeatureKDLoss` w/ learnable
+  projectors kept outside student weights + `MaskLogitKDLoss` + `SpatialAffinityKDLoss`).
+- Parallel Multi-EMA Shadow Tracking (Karras EDM2 Power-EMA + standard warmup EMA) scored
+  simultaneously at validation checkpoints on uncompiled `raw_model`.
+- Full 4-dataset final evaluation (DAVIS-17, MOSE-dev, YTVOS-19-dev, AutoLabel-val) via LPT
+  DDP sharding and 0-pixel-diff GPU `F.conv2d` contour-F metrics.
+- Full systems optimization stack: fused AdamW, `channels_last`, DDP bucket/view/static_graph/
+  `no_sync`, `torch.compile` (`default`, `max-autotune-no-cudagraphs`, `reduce-overhead`) for
+  student and teacher independently, zero-recompile counter tracking, and 60-min NCCL timeout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime
+import inspect
+import json
+import math
+import os
+import random
+import time
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
+import yaml
+
+from src.losses import DistillVOSLoss, FeatureProjectorBank
+from src.optim.ema import EMAConfig, MultiEMATracker, build_multi_ema_from_config
+from src.optim.eval_utils import (
+    evaluate_manifest_distill,
+    evaluate_multi_ema_manifest,
+    get_vos_dataset_classes,
+)
+from src.optim.muon import build_muon_optimizer
+
+_FORBIDDEN_PREFIXES = ("/tmp", "/var/tmp", "/scratch")
+
+
+def _ensure_home_caches() -> None:
+    """Enforce strictly /home-only caches, per-rank Triton/Inductor dirs, and non-13.5 CUDA."""
+    env_root = os.environ.get("DISTILL_VOS_ENV_ROOT", "/home/catid/distill_vos_env")
+    for bad in _FORBIDDEN_PREFIXES:
+        if env_root == bad or env_root.startswith(bad + "/"):
+            raise ValueError(f"DISTILL_VOS_ENV_ROOT must live under /home, got {env_root!r}")
+
+    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or ""
+    if "13.5" in cuda_home:
+        raise ValueError(f"CUDA 13.5 is forbidden due to cuDNN NVRTC CCCL regression: {cuda_home!r}")
+
+    local_rank = os.environ.get("LOCAL_RANK", "0")
+    defaults = {
+        "DISTILL_VOS_ENV_ROOT": env_root,
+        "TMPDIR": f"{env_root}/tmp",
+        "TEMP": f"{env_root}/tmp",
+        "TMP": f"{env_root}/tmp",
+        "XDG_CACHE_HOME": f"{env_root}/cache",
+        "HF_HOME": f"{env_root}/cache/hf",
+        "TORCH_HOME": f"{env_root}/cache/torch",
+        "TRITON_CACHE_DIR": f"{env_root}/cache/triton_r{local_rank}",
+        "TORCHINDUCTOR_CACHE_DIR": f"{env_root}/cache/inductor_r{local_rank}",
+        "CUDA_CACHE_PATH": "/home/catid/multidim_env/cache/nv_compute",
+        "TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS": "ATEN",
+    }
+    for k, v in defaults.items():
+        cur = os.environ.get(k, "")
+        if not cur or any(cur == bad or cur.startswith(bad + "/") for bad in _FORBIDDEN_PREFIXES):
+            os.environ[k] = v
+        elif k in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR") and "LOCAL_RANK" in os.environ:
+            if not cur.endswith(f"_r{local_rank}"):
+                os.environ[k] = f"{cur}_r{local_rank}"
+        if k != "TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS":
+            Path(os.environ[k]).mkdir(parents=True, exist_ok=True)
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _append_jsonl(path: Path, record: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record) + "\n")
+        f.flush()
+
+
+def _atomic_torch_save(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = copy.deepcopy(v)
+    return merged
+
+
+def _load_yaml_with_base(config_path: Path) -> Dict[str, Any]:
+    with open(config_path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+    base_ref = cfg.pop("base_config", None)
+    if base_ref:
+        base_path = (config_path.parent / base_ref).resolve()
+        base_cfg = _load_yaml_with_base(base_path)
+        return _deep_merge(base_cfg, cfg)
+    return cfg
+
+
+def _get_dynamo_frame_count() -> int:
+    try:
+        import torch._dynamo.utils as dynamo_utils
+
+        return int(dynamo_utils.counters["frames"]["total"])
+    except Exception:
+        return 0
+
+
+def _clean_state_dict(sd: Mapping[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    return {
+        k.replace("_orig_mod.", "").replace("module.", ""): v.detach().cpu()
+        for k, v in sd.items()
+    }
+
+
+def _apply_channels_last_conv2d(module: nn.Module) -> None:
+    """Convert 4D Conv2d weights in-place to channels_last without touching 3D/5D/Linear params."""
+    for mod in module.modules():
+        if isinstance(mod, nn.Conv2d) and mod.weight.ndim == 4:
+            mod.weight.data = mod.weight.data.to(memory_format=torch.channels_last)
+
+
+class DistillTrainWrapper(nn.Module):
+    """Wraps pure student model + training-only FeatureProjectorBank(s) into one compile/DDP unit.
+
+    Keeping primary & auxiliary projectors in this wrapper guarantees `raw_model` remains the exact
+    ~128M student with zero training-only weights polluting `EMA` shadows, `best.ckpt["model"]`, or inference.
+    """
+
+    def __init__(
+        self,
+        student: nn.Module,
+        projectors: Optional[FeatureProjectorBank] = None,
+        mem_update_stride: int = 1,
+        aux_projectors: Optional[FeatureProjectorBank] = None,
+    ) -> None:
+        super().__init__()
+        self.student = student
+        self.projectors = projectors
+        self.aux_projectors = aux_projectors
+        self.mem_update_stride = max(int(mem_update_stride), 1)
+        self._has_mem_stride = "mem_update_stride" in inspect.signature(student.forward).parameters
+        self._has_return_features = "return_features" in inspect.signature(student.forward).parameters
+
+    def forward(
+        self,
+        frames: torch.Tensor,
+        prompt_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        return_aux: bool = True,
+        return_features: bool = True,
+        backbone_only: bool = False,
+    ) -> Tuple[Dict[str, torch.Tensor], Optional[Dict[str, torch.Tensor]]]:
+        if backbone_only:
+            student_out = self.student.forward_features_only(frames)
+        else:
+            kwargs: Dict[str, Any] = {
+                "frames": frames,
+                "prompt_masks": prompt_masks,
+                "has_prompt": has_prompt,
+                "valid_objects": valid_objects,
+                "return_aux": return_aux,
+            }
+            if self._has_return_features:
+                kwargs["return_features"] = return_features
+            if self._has_mem_stride and self.mem_update_stride > 1:
+                kwargs["mem_update_stride"] = self.mem_update_stride
+            student_out = self.student(**kwargs)
+
+        projected: Optional[Dict[str, torch.Tensor]] = None
+        if self.projectors is not None or self.aux_projectors is not None:
+            if return_features:
+                projected = {}
+                if self.projectors is not None:
+                    projected.update(self.projectors(student_out))
+                if self.aux_projectors is not None:
+                    for k_aux, v_aux in self.aux_projectors(student_out).items():
+                        projected[f"aux_{k_aux}"] = v_aux
+            else:
+                # Zero-cost autograd touch keeps DDP(static_graph=True) bucket hooks
+                # satisfied after `teacher_stop_frac` without running projector ops.
+                proj_params: List[nn.Parameter] = []
+                if self.projectors is not None:
+                    proj_params.extend(p for p in self.projectors.parameters() if p.requires_grad)
+                if self.aux_projectors is not None:
+                    proj_params.extend(p for p in self.aux_projectors.parameters() if p.requires_grad)
+                if proj_params:
+                    projected = {"_ddp_zero": sum(p.float().sum() for p in proj_params) * 0.0}
+        return student_out, projected
+
+
+class _ToyVideoVOSForTests(nn.Module):
+    """Lightweight deterministic spatio-temporal video VOS model strictly for unit/smoke tests."""
+
+    supports_streaming: bool = True
+    arch_name: str = "toy_video_vos"
+    student_feature_dims: Tuple[int, int, int] = (32, 64, 96)
+
+    def __init__(self, **_: Any) -> None:
+        super().__init__()
+        self.stem = nn.Sequential(
+            nn.Conv2d(3, 32, kernel_size=4, stride=4),
+            nn.GELU(),
+        )
+        self.s8 = nn.Sequential(nn.Conv2d(32, 64, kernel_size=2, stride=2), nn.GELU())
+        self.s16 = nn.Sequential(nn.Conv2d(64, 96, kernel_size=2, stride=2), nn.GELU())
+        # Causal 1D temporal conv along T on feat_16
+        self.temp_conv = nn.Conv1d(96, 96, kernel_size=3, padding=0, groups=96)
+        self.mask_enc = nn.Conv2d(1, 96, kernel_size=16, stride=16)
+        self.head = nn.Conv2d(96, 1, kernel_size=1)
+        self.aux_head = nn.Conv2d(64, 1, kernel_size=1)
+
+    def forward_features_only(self, frames: torch.Tensor) -> Dict[str, torch.Tensor]:
+        b, t, c, h, w = frames.shape
+        x = frames.reshape(b * t, c, h, w)
+        f4 = self.stem(x)
+        f8 = self.s8(f4)
+        f16 = self.s16(f8)
+        _, c16, h16, w16 = f16.shape
+        # Causal 1D temporal mixing along T
+        seq = f16.reshape(b, t, c16, h16 * w16).permute(0, 3, 2, 1).reshape(b * h16 * w16, c16, t)
+        seq_pad = torch.nn.functional.pad(seq, (2, 0))
+        seq_t = self.temp_conv(seq_pad) + seq
+        f16_t = seq_t.reshape(b, h16 * w16, c16, t).permute(0, 3, 2, 1).reshape(b, t, c16, h16, w16)
+        return {
+            "feat_4": f4.reshape(b, t, 32, f4.shape[-2], f4.shape[-1]),
+            "feat_8": f8.reshape(b, t, 64, f8.shape[-2], f8.shape[-1]),
+            "feat_16": f16_t,
+        }
+
+    def forward(
+        self,
+        frames: torch.Tensor,
+        prompt_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        return_aux: bool = True,
+        return_features: bool = True,
+    ) -> Dict[str, torch.Tensor]:
+        b, t, _, h, w = frames.shape
+        k = prompt_masks.shape[2]
+        feats = self.forward_features_only(frames)
+        f16 = feats["feat_16"]  # [B, T, 96, H16, W16]
+        f8 = feats["feat_8"]
+
+        obj_logits_list = []
+        aux_obj_list = []
+        mem = torch.zeros((b, k, 96, f16.shape[-2], f16.shape[-1]), device=frames.device, dtype=f16.dtype)
+        for ti in range(t):
+            pm = prompt_masks[:, ti].reshape(b * k, 1, h, w)
+            pm_emb = self.mask_enc(pm).reshape(b, k, 96, f16.shape[-2], f16.shape[-1])
+            hp = has_prompt[:, ti].view(b, k, 1, 1, 1).to(dtype=f16.dtype)
+            mem = mem * (1.0 - hp) + pm_emb * hp
+            fused = f16[:, ti].unsqueeze(1) + 0.25 * mem
+            lo16 = self.head(fused.reshape(b * k, 96, f16.shape[-2], f16.shape[-1])).reshape(b, k, f16.shape[-2], f16.shape[-1])
+            lo_full = torch.nn.functional.interpolate(lo16, size=(h, w), mode="bilinear", align_corners=False)
+            obj_logits_list.append(lo_full)
+            if return_aux:
+                a8 = self.aux_head(f8[:, ti]).expand(b, k, f8.shape[-2], f8.shape[-1]) + 0.1 * torch.nn.functional.interpolate(lo16, size=(f8.shape[-2], f8.shape[-1]), mode="bilinear", align_corners=False)
+                aux_obj_list.append(a8)
+
+        obj_logits = torch.stack(obj_logits_list, dim=1)
+        from src.losses import soft_aggregate_logits
+
+        hp_b = has_prompt.bool()
+        if valid_objects is not None:
+            hp_b = hp_b & valid_objects[:, None, :].bool()
+        seen = hp_b.long().cumsum(dim=1) > 0
+        logits = soft_aggregate_logits(obj_logits, valid_objects=valid_objects, seen_objects=seen)
+        out: Dict[str, torch.Tensor] = {"logits": logits, "obj_logits": obj_logits}
+        if return_aux:
+            aux_obj = torch.stack(aux_obj_list, dim=1)
+            out["aux_logits_8"] = soft_aggregate_logits(aux_obj, valid_objects=valid_objects, seen_objects=seen)
+        if return_features:
+            out.update(feats)
+        return out
+
+    @torch.no_grad()
+    def predict_video(
+        self,
+        frames: torch.Tensor,
+        prompt_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        window_size: int = 8,
+    ) -> torch.Tensor:
+        return self.forward(
+            frames=frames,
+            prompt_masks=prompt_masks,
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            return_aux=False,
+            return_features=False,
+        )["logits"]
+
+
+class _MockVideoTeacher(nn.Module):
+    """Deterministic frozen mock video teacher for fast unit/smoke/CI tests without HF weights."""
+
+    def __init__(self, feature_dims: Tuple[int, int, int] = (256, 256, 256)) -> None:
+        super().__init__()
+        c4, c8, c16 = feature_dims
+        self.feature_dims = {"feat_4": c4, "feat_8": c8, "feat_16": c16}
+        self.p4 = nn.Conv2d(3, c4, kernel_size=4, stride=4)
+        self.p8 = nn.Conv2d(c4, c8, kernel_size=2, stride=2)
+        self.p16 = nn.Conv2d(c8, c16, kernel_size=2, stride=2)
+        self.eval()
+        for p in self.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def forward_features_only(self, frames: torch.Tensor) -> Dict[str, torch.Tensor]:
+        b, t, c, h, w = frames.shape
+        x = frames.reshape(b * t, c, h, w)
+        f4 = self.p4(x)
+        f8 = self.p8(f4)
+        f16 = self.p16(f8)
+        return {
+            "feat_4": f4.reshape(b, t, f4.shape[1], f4.shape[-2], f4.shape[-1]),
+            "feat_8": f8.reshape(b, t, f8.shape[1], f8.shape[-2], f8.shape[-1]),
+            "feat_16": f16.reshape(b, t, f16.shape[1], f16.shape[-2], f16.shape[-1]),
+        }
+
+    extract_features = forward_features_only
+
+    @torch.no_grad()
+    def forward(
+        self,
+        images: torch.Tensor,
+        prompt_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        valid_obj: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        del valid_objects, valid_obj
+        feats = self.forward_features_only(images)
+        b, t, k, h, w = prompt_masks.shape
+        # Propagate prompt mask cleanly forward (zero GT leakage from non-prompt frames!)
+        cur = torch.zeros((b, k, h, w), device=images.device, dtype=images.dtype)
+        logits_t = []
+        for ti in range(t):
+            hp = has_prompt[:, ti].view(b, k, 1, 1).to(dtype=images.dtype)
+            cur = cur * (1.0 - hp) + prompt_masks[:, ti].to(dtype=images.dtype) * hp
+            logits_t.append((cur * 2.0 - 1.0) * 3.0)
+        # Emit memory-conditioned `scene_mem_feat_16` distinct from raw `feat_16` for 3-stage tests
+        scene_mem_feat_16 = feats["feat_16"] * 0.8 + 0.2
+        return {
+            **feats,
+            "scene_mem_feat_16": scene_mem_feat_16,
+            "mask_logits": torch.stack(logits_t, dim=1),
+            "obj_logits": torch.stack(logits_t, dim=1),
+        }
+
+
+class _MockAuxTeacher(nn.Module):
+    """Deterministic frozen mock semantic teacher (e.g. DINOv2-L stand-in) for unit/CI tests."""
+
+    def __init__(self, feat_dim: int = 1024) -> None:
+        super().__init__()
+        self.hidden_dim = int(feat_dim)
+        self.feature_dims = {"feat_16": self.hidden_dim}
+        self.proj16 = nn.Conv2d(3, self.hidden_dim, kernel_size=16, stride=16)
+        self.eval()
+        for p in self.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def extract_features(self, frames: torch.Tensor) -> Dict[str, torch.Tensor]:
+        b, t, c, h, w = frames.shape
+        x = frames.reshape(b * t, c, h, w)
+        f16 = self.proj16(x)
+        return {"feat_16": f16.reshape(b, t, self.hidden_dim, f16.shape[-2], f16.shape[-1])}
+
+    forward_features_only = extract_features
+    forward = extract_features
+
+
+def build_student_model(m_cfg: Mapping[str, Any], crop_hw: Tuple[int, int], clip_len: int) -> nn.Module:
+    """Build student model from `src.models` (supporting `@arch-designer`'s factory or toy test arch)."""
+    arch = str(m_cfg["arch"])
+    if arch == "toy_video_vos":
+        return _ToyVideoVOSForTests()
+
+    import src.models as models_pkg  # type: ignore
+
+    factory = (
+        getattr(models_pkg, "build_distill_vos_model", None)
+        or getattr(models_pkg, "build_vos_model", None)
+        or getattr(models_pkg, "build_model", None)
+    )
+    if factory is None:
+        raise ImportError(
+            "src.models must export build_distill_vos_model or build_vos_model"
+        )
+
+    sig = inspect.signature(factory)
+    candidate_kwargs: Dict[str, Any] = {
+        "arch_name": arch,
+        "drop_path_rate": float(m_cfg.get("drop_path_rate", 0.15)),
+        "grad_checkpointing": bool(m_cfg.get("grad_checkpointing", False)),
+        "fft_backend": str(m_cfg.get("fft_backend", "subq_ops_auto")),
+        "ref_hw": crop_hw,
+        "ref_t": clip_len,
+        "window_t": int(m_cfg.get("window_t", clip_len)),
+        "max_recent_frames": int(m_cfg.get("max_recent_frames", 5)),
+        "pretrained": bool(m_cfg.get("pretrained", False)),
+        "use_chunked_3d_fft": bool(m_cfg.get("use_chunked_3d_fft", True)),
+    }
+    if m_cfg.get("mem_num_layers") is not None:
+        candidate_kwargs["mem_num_layers"] = int(m_cfg["mem_num_layers"])
+    if m_cfg.get("backbone_ckpt") is not None:
+        candidate_kwargs["backbone_ckpt"] = m_cfg["backbone_ckpt"]
+
+    accepted = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+    if "arch_name" not in sig.parameters and "arch" in sig.parameters:
+        accepted["arch"] = arch
+    return factory(**accepted)
+
+
+def _extract_feature_dims_dict(raw_dims: Any) -> Dict[str, int]:
+    if isinstance(raw_dims, Mapping):
+        return {str(k): int(v) for k, v in raw_dims.items()}
+    if isinstance(raw_dims, (tuple, list)) and len(raw_dims) == 3:
+        return {"feat_4": int(raw_dims[0]), "feat_8": int(raw_dims[1]), "feat_16": int(raw_dims[2])}
+    raise ValueError(f"Unrecognized feature_dims specification: {raw_dims!r}")
+
+
+@torch.no_grad()
+def infer_student_feature_dims(
+    student: nn.Module,
+    crop_hw: Tuple[int, int],
+    clip_len: int,
+    device: torch.device,
+) -> Dict[str, int]:
+    """Read `student.student_feature_dims` or infer exact `(feat_4, feat_8, feat_16)` dims."""
+    for attr in ("student_feature_dims", "feature_dims"):
+        val = getattr(student, attr, None)
+        if val is not None:
+            return _extract_feature_dims_dict(val)
+
+    was_training = student.training
+    student.eval()
+    dummy = torch.zeros((1, max(2, min(clip_len, 4)), 3, crop_hw[0], crop_hw[1]), device=device)
+    feats = student.forward_features_only(dummy)
+    dims = {k: int(v.shape[2] if v.ndim == 5 else v.shape[1]) for k, v in feats.items() if k in ("feat_4", "feat_8", "feat_16")}
+    if was_training:
+        student.train()
+    return dims
+
+
+def build_teacher_module(
+    teacher_cfg: Mapping[str, Any],
+    device: torch.device,
+    use_bf16: bool,
+) -> Tuple[Optional[nn.Module], Optional[Dict[str, int]]]:
+    """Instantiate frozen video teacher (or None for GT-only / Mock for unit tests)."""
+    if not teacher_cfg or not bool(teacher_cfg.get("enabled", True)):
+        return None, None
+    model_id = str(teacher_cfg.get("model_id", "none")).strip()
+    if not model_id or model_id.lower() in ("none", "off", "disabled"):
+        return None, None
+
+    if model_id.lower() == "mock":
+        mock_dims = teacher_cfg.get("mock_dims", [256, 256, 256])
+        teacher = _MockVideoTeacher(tuple(int(x) for x in mock_dims)).to(device)
+        return teacher, dict(teacher.feature_dims)
+
+    import src.teacher as teacher_pkg  # type: ignore
+
+    factory = (
+        getattr(teacher_pkg, "build_teacher", None)
+        or getattr(teacher_pkg, "load_teacher", None)
+        or getattr(teacher_pkg, "SAM2VideoTeacher", None)
+        or getattr(teacher_pkg, "VideoTeacherWrapper", None)
+    )
+    if factory is None:
+        raise ImportError(
+            "src.teacher must export build_teacher, load_teacher, SAM2VideoTeacher, or VideoTeacherWrapper"
+        )
+
+    sig = inspect.signature(factory)
+    dtype = torch.bfloat16 if use_bf16 else torch.float32
+    raw_cmode = str(teacher_cfg.get("compile_mode", "none") or "none").strip().lower()
+    resolved_cmode: Optional[str] = (
+        None if raw_cmode in ("none", "off", "eager", "false", "0", "") else raw_cmode
+    )
+    raw_thw = teacher_cfg.get("teacher_hw", "__default__")
+    cand_kwargs: Dict[str, Any] = {
+        "model_id": model_id,
+        "model_name": model_id,
+        "checkpoint": model_id,
+        "device": device,
+        "dtype": dtype,
+        "bf16": use_bf16,
+        "compile_mode": resolved_cmode,
+        "compile_full_video_modules": bool(teacher_cfg.get("compile_full_video_modules", False)),
+        "cache_dir": os.environ.get("HF_HOME"),
+    }
+    if raw_thw != "__default__":
+        cand_kwargs["teacher_hw"] = None if raw_thw is None else (int(raw_thw[0]), int(raw_thw[1]))
+    if teacher_cfg.get("vision_chunk_size") is not None:
+        cand_kwargs["vision_chunk_size"] = int(teacher_cfg["vision_chunk_size"])
+    if teacher_cfg.get("non_overlap_masks") is not None:
+        cand_kwargs["non_overlap_masks"] = bool(teacher_cfg["non_overlap_masks"])
+
+    accepted = {k: v for k, v in cand_kwargs.items() if k in sig.parameters}
+    teacher = factory(**accepted)
+    if isinstance(teacher, nn.Module):
+        teacher = teacher.to(device)
+        teacher.eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+
+    # Extract teacher feature dims
+    raw_dims = (
+        getattr(teacher, "feature_dims", None)
+        or getattr(teacher, "teacher_feature_dims", None)
+        or getattr(teacher_pkg, "TEACHER_FEATURE_DIMS", None)
+        or teacher_cfg.get("feature_dims")
+    )
+    if raw_dims is None and getattr(teacher, "hidden_dim", None) is not None:
+        hd = int(teacher.hidden_dim)
+        raw_dims = (hd, hd, hd)
+    if raw_dims is None:
+        raise ValueError("Teacher must expose `.feature_dims` or config must set `teacher.feature_dims`")
+    return teacher, _extract_feature_dims_dict(raw_dims)
+
+
+def _call_teacher(
+    teacher: nn.Module,
+    frames: torch.Tensor,
+    prompt_masks: torch.Tensor,
+    has_prompt: torch.Tensor,
+    valid_objects: torch.Tensor,
+    features_only: bool = False,
+) -> Dict[str, torch.Tensor]:
+    """Call frozen video teacher cleanly across `Sam2VideoTeacher` and mock/custom wrappers."""
+    orig_teacher = getattr(teacher, "_orig_mod", teacher)
+    if features_only:
+        fn = (
+            getattr(teacher, "extract_features", None)
+            or getattr(teacher, "forward_features_only", None)
+            or getattr(teacher, "encode_video_features", None)
+            or getattr(orig_teacher, "extract_features", None)
+            or getattr(orig_teacher, "forward_features_only", None)
+            or getattr(orig_teacher, "encode_video_features", None)
+        )
+        if callable(fn):
+            return fn(frames)
+    fn = getattr(teacher, "forward_clip", None)
+    if callable(fn):
+        return fn(
+            frames=frames,
+            prompt_masks=prompt_masks,
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+        )
+    params = inspect.signature(orig_teacher.forward).parameters
+    if "images" in params:
+        kwargs: Dict[str, Any] = {
+            "images": frames,
+            "prompt_masks": prompt_masks,
+            "has_prompt": has_prompt,
+        }
+        if "valid_objects" in params:
+            kwargs["valid_objects"] = valid_objects
+        elif "valid_obj" in params:
+            kwargs["valid_obj"] = valid_objects
+        return teacher(**kwargs)
+    return teacher(
+        frames=frames,
+        prompt_masks=prompt_masks,
+        has_prompt=has_prompt,
+        valid_objects=valid_objects,
+    )
+
+
+def build_aux_teacher_module(
+    aux_cfg: Mapping[str, Any],
+    device: torch.device,
+    use_bf16: bool,
+) -> Tuple[Optional[nn.Module], Optional[Dict[str, int]]]:
+    """Instantiate optional frozen auxiliary semantic teacher (e.g. DINOv2-Large with Registers)."""
+    if not aux_cfg or not bool(aux_cfg.get("enabled", False)):
+        return None, None
+    model_id = str(aux_cfg.get("model_id", "none")).strip()
+    if not model_id or model_id.lower() in ("none", "off", "disabled"):
+        return None, None
+
+    if model_id.lower() == "mock":
+        mock_dim = int(aux_cfg.get("mock_dim", 1024))
+        aux_t = _MockAuxTeacher(feat_dim=mock_dim).to(device)
+        return aux_t, dict(aux_t.feature_dims)
+
+    from src.teacher import build_dinov2_teacher
+
+    dtype = torch.bfloat16 if use_bf16 else torch.float32
+    raw_cmode = str(aux_cfg.get("compile_mode", "none") or "none").strip().lower()
+    resolved_cmode: Optional[str] = (
+        None if raw_cmode in ("none", "off", "eager", "false", "0", "") else raw_cmode
+    )
+    raw_thw = aux_cfg.get("teacher_hw", "__default__")
+    kwargs: Dict[str, Any] = {
+        "model_id": model_id,
+        "device": device,
+        "dtype": dtype,
+        "compile_mode": resolved_cmode,
+        "vision_chunk_size": int(aux_cfg.get("vision_chunk_size", 32)),
+        "local_files_only": bool(aux_cfg.get("local_files_only", False)),
+        "cache_dir": os.environ.get("HF_HOME"),
+    }
+    if raw_thw != "__default__":
+        kwargs["teacher_hw"] = None if raw_thw is None else (int(raw_thw[0]), int(raw_thw[1]))
+
+    aux_t = build_dinov2_teacher(**kwargs)
+    aux_t.eval()
+    for p in aux_t.parameters():
+        p.requires_grad_(False)
+    return aux_t, dict(aux_t.feature_dims)
+
+
+def _call_aux_teacher(aux_teacher: nn.Module, frames: torch.Tensor) -> Dict[str, torch.Tensor]:
+    """Call frozen auxiliary semantic teacher strictly on RGB `frames` (zero GT/prompt leakage)."""
+    orig = getattr(aux_teacher, "_orig_mod", aux_teacher)
+    fn = (
+        getattr(aux_teacher, "extract_features", None)
+        or getattr(aux_teacher, "forward_features_only", None)
+        or getattr(orig, "extract_features", None)
+        or getattr(orig, "forward_features_only", None)
+    )
+    if callable(fn):
+        return fn(frames)
+    return aux_teacher(frames)
+
+
+@torch.no_grad()
+def apply_gpu_random_occlusion(
+    frames: torch.Tensor,
+    has_prompt: torch.Tensor,
+    valid_objects: Optional[torch.Tensor] = None,
+    *,
+    prob: float = 0.0,
+    min_area_frac: float = 0.04,
+    max_area_frac: float = 0.25,
+    min_aspect: float = 0.4,
+    max_aspect: float = 2.5,
+    max_boxes: int = 1,
+    fill_mode: str = "mixed",
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Fast pure-GPU random box occlusion strictly restricted to non-prompt frames.
+
+    Guarantees:
+    - Frame `t == 0` AND any frame `(b, t)` where any valid object has `has_prompt[b, t, k] == True`
+      are NEVER modified (exact `0.0` bit-for-bit diff).
+    - Zero CPU-GPU synchronizations (no `.item()` calls), zero DataLoader overhead, static tensor shapes.
+    - Non-destructive: never mutates the input `frames` tensor in-place (preserving clean teacher inputs).
+    """
+    p = float(prob)
+    n_boxes = int(max_boxes)
+    if p <= 0.0 or n_boxes <= 0:
+        return frames
+    if frames.ndim != 5:
+        raise ValueError(f"Expected 5D frames [B, T, 3, H, W], got shape {tuple(frames.shape)}")
+
+    b, t, c, h, w = frames.shape
+    if t <= 1 or h < 2 or w < 2:
+        return frames
+
+    dev = frames.device
+    dt = frames.dtype
+    hp = has_prompt.to(device=dev, dtype=torch.bool)
+    if valid_objects is not None:
+        hp = hp & valid_objects.to(device=dev, dtype=torch.bool)[:, None, :]
+    is_prompt_frame = hp.any(dim=-1)  # [B, T]
+    is_prompt_frame[:, 0] = True      # Strictly protect initial reference frame t == 0
+    eligible = ~is_prompt_frame       # [B, T]
+
+    min_a = max(1e-4, min(float(min_area_frac), 0.9))
+    max_a = max(min_a, min(float(max_area_frac), 0.9))
+    log_min_asp = math.log(max(float(min_aspect), 0.1))
+    log_max_asp = math.log(max(float(max_aspect), float(min_aspect)))
+    hw_area = float(h * w)
+    mode = str(fill_mode).lower().strip()
+
+    ys = torch.arange(h, device=dev, dtype=torch.float32).view(1, 1, h, 1)
+    xs = torch.arange(w, device=dev, dtype=torch.float32).view(1, 1, 1, w)
+    out = frames
+
+    for _ in range(n_boxes):
+        do_occ = (torch.rand((b, t), device=dev, generator=generator) < p) & eligible  # [B, T]
+        area = (min_a + (max_a - min_a) * torch.rand((b, t), device=dev, generator=generator)) * hw_area
+        aspect = torch.exp(
+            log_min_asp + (log_max_asp - log_min_asp) * torch.rand((b, t), device=dev, generator=generator)
+        )
+        bh = torch.sqrt(area / aspect).clamp(min=1.0, max=float(h))
+        bw = torch.sqrt(area * aspect).clamp(min=1.0, max=float(w))
+        y0 = torch.rand((b, t), device=dev, generator=generator) * (float(h) - bh).clamp_min(0.0)
+        x0 = torch.rand((b, t), device=dev, generator=generator) * (float(w) - bw).clamp_min(0.0)
+        y1 = y0 + bh
+        x1 = x0 + bw
+
+        box_mask = (
+            (ys >= y0.view(b, t, 1, 1))
+            & (ys < y1.view(b, t, 1, 1))
+            & (xs >= x0.view(b, t, 1, 1))
+            & (xs < x1.view(b, t, 1, 1))
+            & do_occ.view(b, t, 1, 1)
+        ).unsqueeze(2)  # [B, T, 1, H, W]
+
+        if mode == "zero":
+            fill_vals = torch.zeros((1, 1, c, 1, 1), device=dev, dtype=dt)
+        elif mode == "random_color":
+            fill_vals = (
+                torch.rand((b, t, c, 1, 1), device=dev, generator=generator) * 4.0 - 2.0
+            ).to(dtype=dt)
+        elif mode == "noise":
+            fill_vals = torch.randn(frames.shape, device=dev, generator=generator, dtype=torch.float32).to(dtype=dt)
+        elif mode == "mixed":
+            rand_col = (
+                torch.rand((b, t, c, 1, 1), device=dev, generator=generator) * 4.0 - 2.0
+            ).to(dtype=dt)
+            use_mean = (torch.rand((b, t, 1, 1, 1), device=dev, generator=generator) < 0.5)
+            fill_vals = torch.where(use_mean, torch.zeros_like(rand_col), rand_col)
+        else:
+            raise ValueError(f"Unsupported random_occlude_fill={fill_mode!r}; expected 'mixed', 'zero', 'random_color', or 'noise'")
+
+        out = torch.where(box_mask, fill_vals, out)
+
+    return out
+
+
+def _build_optimizer(
+    student: nn.Module,
+    projectors: Optional[nn.Module],
+    lr: float,
+    weight_decay: float,
+    backbone_lr_scale: float = 1.0,
+    projector_lr_scale: float = 1.0,
+    fused: bool = True,
+    device: torch.device = torch.device("cuda"),
+    aux_projectors: Optional[nn.Module] = None,
+    optimizer_name: str = "adamw",
+    muon_lr: Optional[float] = None,
+    muon_weight_decay: Optional[float] = None,
+    muon_momentum: float = 0.95,
+    muon_nesterov: bool = True,
+    muon_ns_steps: int = 5,
+    muon_rms_scale: float = 0.2,
+    muon_include_conv1x1: bool = False,
+    muon_include_siren_kernels: bool = False,
+) -> torch.optim.Optimizer:
+    """Create Fused AdamW or Muon+AuxAdamW with strict no-WD grouping and optional LR scales."""
+    opt_kind = str(optimizer_name or "adamw").lower().strip()
+    if opt_kind == "muon":
+        return build_muon_optimizer(
+            student=student,
+            projectors=projectors,
+            aux_projectors=aux_projectors,
+            lr=lr,
+            muon_lr=muon_lr,
+            weight_decay=weight_decay,
+            muon_weight_decay=muon_weight_decay,
+            backbone_lr_scale=backbone_lr_scale,
+            projector_lr_scale=projector_lr_scale,
+            include_conv1x1=muon_include_conv1x1,
+            include_siren_kernels=muon_include_siren_kernels,
+            muon_momentum=muon_momentum,
+            muon_nesterov=muon_nesterov,
+            muon_ns_steps=muon_ns_steps,
+            muon_rms_scale=muon_rms_scale,
+            fused_adamw=bool(fused) and (device.type == "cuda"),
+        )
+    if opt_kind != "adamw":
+        raise ValueError(f"Unsupported train.optimizer={optimizer_name!r}; expected 'adamw' or 'muon'")
+
+    groups: Dict[Tuple[float, float, bool], List[nn.Parameter]] = {}
+
+    def _add_module(mod: nn.Module, prefix: str, scale_override: Optional[float] = None, is_proj: bool = False) -> None:
+        for name, param in mod.named_parameters():
+            if not param.requires_grad:
+                continue
+            full_name = f"{prefix}{name}"
+            no_wd = (
+                param.ndim <= 1
+                or full_name.endswith(".bias")
+                or getattr(param, "_no_weight_decay", False)
+                or any(
+                    tok in full_name
+                    for tok in (
+                        "norm",
+                        "A_log",
+                        "dt_bias",
+                        ".D",
+                        "gamma",
+                        "ls1",
+                        "ls2",
+                        "_ls",
+                        "_emb",
+                        "queries",
+                        "pos_embed",
+                        "register",
+                        "freq",
+                        "omega",
+                    )
+                )
+            )
+            wd = 0.0 if no_wd else weight_decay
+            if scale_override is not None:
+                eff_lr = lr * scale_override
+            else:
+                is_backbone = name.startswith("backbone.")
+                eff_lr = lr * (backbone_lr_scale if is_backbone else 1.0)
+            groups.setdefault((eff_lr, wd, is_proj), []).append(param)
+
+    _add_module(student, "", is_proj=False)
+    if projectors is not None:
+        _add_module(projectors, "projectors.", scale_override=projector_lr_scale, is_proj=True)
+    if aux_projectors is not None:
+        _add_module(aux_projectors, "aux_projectors.", scale_override=projector_lr_scale, is_proj=True)
+
+    param_groups = [
+        {"params": params, "lr": g_lr, "weight_decay": g_wd, "base_lr": g_lr, "is_projector": is_proj}
+        for (g_lr, g_wd, is_proj), params in groups.items()
+    ]
+    use_fused = bool(fused) and (device.type == "cuda")
+    try:
+        return torch.optim.AdamW(param_groups, betas=(0.9, 0.999), eps=1e-8, fused=use_fused)
+    except Exception:
+        return torch.optim.AdamW(param_groups, betas=(0.9, 0.999), eps=1e-8)
+
+
+def _set_lr_by_progress(
+    optimizer: torch.optim.Optimizer,
+    progress: float,
+    warmup_frac: float = 0.05,
+    min_lr_ratio: float = 0.01,
+    step: int = 0,
+    warmup_steps: int = 0,
+    lr_schedule: str = "cosine",
+    wsd_decay_frac: float = 0.35,
+    wsd_decay_type: str = "cosine",
+) -> float:
+    """Wall-clock LR schedule supporting both standard `cosine` and `wsd` (Warmup-Stable-Decay).
+
+    In `wsd` mode:
+      - `[0, warmup_frac)`: linear warmup to `1.0`
+      - `[warmup_frac, 1 - wsd_decay_frac]`: flat peak LR (`1.0`, ideal for Stage-1 teacher imprint)
+      - `(1 - wsd_decay_frac, 1.0]`: clean `cosine` / `sqrt` (`1 - sqrt(u)`) / `linear` decay to `min_lr_ratio`
+    """
+    sched = str(lr_schedule or "cosine").lower().strip()
+    if sched not in ("cosine", "wsd"):
+        raise ValueError(f"Unsupported train.lr_schedule={lr_schedule!r}; expected 'cosine' or 'wsd'")
+    decay_kind = str(wsd_decay_type or "cosine").lower().strip()
+    if decay_kind not in ("cosine", "sqrt", "linear"):
+        raise ValueError(
+            f"Unsupported train.wsd_decay_type={wsd_decay_type!r}; expected 'cosine', 'sqrt', or 'linear'"
+        )
+    w_decay_frac = float(wsd_decay_frac)
+    if not (0.0 <= w_decay_frac <= 1.0):
+        raise ValueError(f"train.wsd_decay_frac must be in [0, 1], got {wsd_decay_frac}")
+
+    p = max(0.0, min(1.0, float(progress)))
+    if warmup_steps > 0 and step < warmup_steps:
+        mult = float(step + 1) / float(warmup_steps)
+    elif warmup_frac > 0.0 and p < warmup_frac:
+        # True linear warmup over [0, warmup_frac) with non-zero floor at p==0.0 (compile warmup)
+        mult = max(float(min_lr_ratio), p / warmup_frac)
+        mult = min(1.0, mult)
+    elif sched == "cosine":
+        decay_p = (p - warmup_frac) / max(1.0 - warmup_frac, 1e-6)
+        decay_p = max(0.0, min(1.0, decay_p))
+        mult = min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * decay_p))
+    else:
+        decay_start = max(float(warmup_frac), 1.0 - w_decay_frac)
+        if p <= decay_start or w_decay_frac <= 0.0:
+            mult = 1.0
+        else:
+            decay_p = (p - decay_start) / max(1.0 - decay_start, 1e-6)
+            decay_p = max(0.0, min(1.0, decay_p))
+            if decay_kind == "cosine":
+                mult = min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * decay_p))
+            elif decay_kind == "sqrt":
+                mult = min_lr_ratio + (1.0 - min_lr_ratio) * (1.0 - math.sqrt(decay_p))
+            else:
+                mult = min_lr_ratio + (1.0 - min_lr_ratio) * (1.0 - decay_p)
+
+    student_lr = 0.0
+    max_lr = 0.0
+    for pg in optimizer.param_groups:
+        pg["lr"] = pg["base_lr"] * mult
+        max_lr = max(max_lr, pg["lr"])
+        if not pg.get("is_projector", False):
+            student_lr = max(student_lr, pg["lr"])
+    return student_lr if student_lr > 0.0 else max_lr
+
+
+def _set_cosine_lr_by_progress(
+    optimizer: torch.optim.Optimizer,
+    progress: float,
+    warmup_frac: float = 0.05,
+    min_lr_ratio: float = 0.01,
+    step: int = 0,
+    warmup_steps: int = 0,
+) -> float:
+    """Backward-compatible Cosine LR helper delegating to `_set_lr_by_progress`."""
+    return _set_lr_by_progress(
+        optimizer=optimizer,
+        progress=progress,
+        warmup_frac=warmup_frac,
+        min_lr_ratio=min_lr_ratio,
+        step=step,
+        warmup_steps=warmup_steps,
+        lr_schedule="cosine",
+    )
+
+
+def _worker_init_fn(worker_id: int) -> None:
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
+def _setup_distributed() -> Tuple[bool, int, int, int, torch.device]:
+    if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+        rank = int(os.environ["RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        torch.cuda.set_device(local_rank)
+        dev = torch.device(f"cuda:{local_rank}")
+        init_kwargs: Dict[str, Any] = {
+            "backend": "nccl",
+            "init_method": "env://",
+            "timeout": datetime.timedelta(minutes=60),
+        }
+        if "device_id" in inspect.signature(dist.init_process_group).parameters:
+            init_kwargs["device_id"] = dev
+        dist.init_process_group(**init_kwargs)
+        return True, rank, world_size, local_rank, dev
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    return False, 0, 1, 0, device
+
+
+def _ensure_regional_dynamo_limits(min_limit: int = 64, min_accum: int = 512) -> None:
+    """Raise TorchDynamo cache/recompile limits for regional compilation across heterogeneous blocks.
+
+    When `drop_path_rate > 0`, up to 22 blocks of the same class (`CausalSTAttentionBlock` or
+    `CausalSTHyena2D1DBlock`) share one `forward_clip.__code__` object with distinct scalar
+    `drop_path_prob` guards (up to 44 entries in 2-stage `T=4 -> T=8`). Raising the default limit
+    of 8 prevents silent eager fallback on deeper blocks while keeping Inductor kernel reuse intact.
+    """
+    dyn = getattr(torch, "_dynamo", None)
+    cfg = getattr(dyn, "config", None)
+    if cfg is None:
+        return
+    if hasattr(cfg, "recompile_limit"):
+        cfg.recompile_limit = max(int(cfg.recompile_limit), int(min_limit))
+    if hasattr(cfg, "cache_size_limit"):
+        cfg.cache_size_limit = max(int(cfg.cache_size_limit), int(min_limit))
+    if hasattr(cfg, "accumulated_cache_size_limit"):
+        cfg.accumulated_cache_size_limit = max(int(cfg.accumulated_cache_size_limit), int(min_accum))
+
+
+def _apply_regional_compile(
+    wrapper: DistillTrainWrapper,
+    mode: str,
+    fullgraph: bool = False,
+) -> int:
+    """Apply PyTorch Regional Compilation in-place to repeated student & projector submodules.
+
+    Compiling each repeated Transformer/Hyena block, FPN neck, mask encoder/decoder, fixed-shape
+    propagator projections, and feature projectors individually avoids unrolling the 8-frame
+    growing-memory VOS loop into a 10,000-node monolithic graph (cutting compile time >10x while
+    fusing >85% of training FLOPs with zero state_dict key mutation). Variable-res validation runs
+    under `torch.compiler.set_stance("force_eager")` with training cache preservation so it
+    triggers 0 steady-state recompiles.
+    """
+    _ensure_regional_dynamo_limits()
+    compiled_count = 0
+    student = wrapper.student
+
+    def _compile_sub(mod: Optional[nn.Module], dynamic: bool = False) -> None:
+        nonlocal compiled_count
+        if mod is None:
+            return
+        # `CausalSTHyena2D1DBlock` & `CausalSTAttentionBlock` are invoked via `.forward_clip(...)`
+        # directly (without overriding `nn.Module.forward`), so compile `.forward_clip` in that case!
+        if type(mod).forward is nn.Module.forward and hasattr(mod, "forward_clip"):
+            mod.forward_clip = torch.compile(  # type: ignore[method-assign]
+                mod.forward_clip,
+                mode=mode,
+                fullgraph=fullgraph,
+                dynamic=dynamic,
+            )
+        else:
+            mod.compile(mode=mode, fullgraph=fullgraph, dynamic=dynamic)
+        compiled_count += 1
+
+    backbone = getattr(student, "backbone", None)
+    if backbone is not None:
+        blocks = getattr(backbone, "blocks", None)
+        if isinstance(blocks, nn.ModuleList):
+            for blk in blocks:
+                _compile_sub(blk)
+        stages = getattr(backbone, "stages", None)
+        if isinstance(stages, nn.ModuleList):
+            for stg in stages:
+                if isinstance(stg, (nn.ModuleList, nn.Sequential)):
+                    for blk in stg:
+                        _compile_sub(blk)
+                else:
+                    _compile_sub(stg)
+        downsamples = getattr(backbone, "downsamples", None)
+        if isinstance(downsamples, nn.ModuleList):
+            for ds in downsamples:
+                _compile_sub(ds)
+
+    for attr in ("neck", "mask_encoder", "mask_decoder"):
+        _compile_sub(getattr(student, attr, None))
+
+    propagator = getattr(student, "propagator", None)
+    if propagator is not None:
+        for attr in ("key_enc", "query_enc", "sensory_gru", "sensory_fuse"):
+            _compile_sub(getattr(propagator, attr, None))
+
+    if wrapper.projectors is not None:
+        _compile_sub(wrapper.projectors)
+    if wrapper.aux_projectors is not None:
+        _compile_sub(wrapper.aux_projectors)
+
+    return compiled_count
+
+
+def _compile_module(
+    mod: nn.Module,
+    compile_mode: str,
+    fullgraph: bool = False,
+    compile_scope: str = "regional",
+) -> nn.Module:
+    mode = str(compile_mode or "none").lower().strip()
+    if mode in ("none", "off", "eager", "false", "0", ""):
+        return mod
+    if mode == "true":
+        mode = "default"
+    scope = str(compile_scope or "regional").lower().strip()
+    if scope == "regional" and isinstance(mod, DistillTrainWrapper):
+        n_comp = _apply_regional_compile(mod, mode=mode, fullgraph=fullgraph)
+        if n_comp > 0:
+            return mod
+    return torch.compile(mod, mode=mode, fullgraph=fullgraph)
+
+
+def _wrap_ddp_and_compile(
+    wrapper: DistillTrainWrapper,
+    compile_mode: str,
+    compile_fullgraph: bool,
+    distributed: bool,
+    local_rank: int,
+    ddp_cfg: Mapping[str, Any],
+    force_find_unused: bool = False,
+    will_use_no_sync: bool = False,
+    compile_scope: str = "regional",
+) -> nn.Module:
+    """Wrap `DistillTrainWrapper` with optional `torch.compile` (regional or full) and tuned `DDP`.
+
+    Note: PyTorch DDP `static_graph=True` conflicts with `no_sync()` during gradient
+    accumulation (`reducer.cpp: expect_autograd_hooks_`), so `static_graph` is enabled
+    only when `not will_use_no_sync` and `not find_unused_parameters`.
+    """
+    mod: nn.Module = _compile_module(
+        wrapper,
+        compile_mode=compile_mode,
+        fullgraph=compile_fullgraph,
+        compile_scope=compile_scope,
+    )
+    if not distributed:
+        return mod
+    find_unused = bool(force_find_unused or ddp_cfg.get("find_unused_parameters", False))
+    static_graph = (
+        bool(ddp_cfg.get("static_graph", False))
+        and (not find_unused)
+        and (not will_use_no_sync)
+    )
+    return DDP(
+        mod,
+        device_ids=[local_rank],
+        output_device=local_rank,
+        bucket_cap_mb=int(ddp_cfg.get("bucket_cap_mb", 50)),
+        gradient_as_bucket_view=bool(ddp_cfg.get("gradient_as_bucket_view", True)),
+        find_unused_parameters=find_unused,
+        static_graph=static_graph,
+    )
+
+
+def _resolve_eval_manifests(e_cfg: Mapping[str, Any], default_data_root: str) -> List[Tuple[str, str, str]]:
+    """Return list of `(key, manifest_path, data_root)` for all configured & existing eval sets."""
+    specs = [
+        ("davis17", "val_davis_manifest", "val_davis_data_root"),
+        ("mose_dev", "val_mose_manifest", "val_mose_data_root"),
+        ("ytvos19_dev", "val_ytvos_manifest", "val_ytvos_data_root"),
+        ("autolabel", "val_autolabel_manifest", "val_autolabel_data_root"),
+        ("autolabel_v2", "val_autolabel_v2_manifest", "val_autolabel_v2_data_root"),
+    ]
+    out: List[Tuple[str, str, str]] = []
+    for key, m_key, dr_key in specs:
+        mpath = e_cfg.get(m_key)
+        if mpath and Path(str(mpath)).is_file():
+            droot = str(e_cfg.get(dr_key) or default_data_root)
+            out.append((key, str(mpath), droot))
+    return out
+
+
+def _apply_ema_mode_override(cfg: Dict[str, Any], ema_mode: str) -> None:
+    """Apply `--ema-mode` CLI shortcut cleanly onto `cfg['ema']`."""
+    m = ema_mode.strip().lower()
+    ema_cfg = cfg.setdefault("ema", {})
+    if m in ("none", "off", "disabled"):
+        ema_cfg["enabled"] = False
+        return
+    ema_cfg["enabled"] = True
+    if m == "multi":
+        ema_cfg.pop("variants", None)
+        for k in ("mode", "decay", "gamma", "sigma_rel"):
+            ema_cfg.pop(k, None)
+        return
+    if m in ("fast_multi", "multi_fast"):
+        ema_cfg["variants"] = [
+            {"name": "power_s02", "mode": "power", "sigma_rel": 0.02},
+            {"name": "power_s03", "mode": "power", "sigma_rel": 0.03},
+            {"name": "power_s05", "mode": "power", "sigma_rel": 0.05},
+            {"name": "warmup_995", "mode": "warmup", "decay": 0.995, "warmup_offset": 10.0},
+        ]
+        return
+    if m in ("fast_multi_swa", "multi_fast_swa"):
+        ema_cfg["variants"] = [
+            {"name": "power_s015", "mode": "power", "sigma_rel": 0.015},
+            {"name": "power_s02", "mode": "power", "sigma_rel": 0.02},
+            {"name": "power_s03", "mode": "power", "sigma_rel": 0.03},
+            {"name": "power_s05", "mode": "power", "sigma_rel": 0.05},
+            {"name": "swa_stage2", "mode": "swa_stage2", "start_frac": 0.65},
+        ]
+        return
+    if m in ("fast_multi_swa85", "multi_fast_swa85"):
+        ema_cfg["variants"] = [
+            {"name": "power_s015", "mode": "power", "sigma_rel": 0.015},
+            {"name": "power_s02", "mode": "power", "sigma_rel": 0.02},
+            {"name": "power_s03", "mode": "power", "sigma_rel": 0.03},
+            {"name": "swa_85", "mode": "swa_stage2", "start_frac": 0.85},
+            {"name": "swa_90", "mode": "swa_stage2", "start_frac": 0.90},
+        ]
+        return
+    if m == "swa_stage2":
+        ema_cfg["variants"] = [{"name": "swa_stage2", "mode": "swa_stage2", "start_frac": 0.65}]
+        return
+    if m.startswith("swa_stage2:"):
+        val = float(m.split(":", 1)[1])
+        ema_cfg["variants"] = [{"name": f"swa_s2_{int(round(val * 100)):02d}", "mode": "swa_stage2", "start_frac": val}]
+        return
+    if m.startswith("power:"):
+        val = float(m.split(":", 1)[1])
+        ema_cfg["variants"] = [{"name": f"power_{val:g}", "mode": "power", "gamma": val}]
+        return
+    if m.startswith("sigma:"):
+        val = float(m.split(":", 1)[1])
+        ema_cfg["variants"] = [{"name": f"power_s{int(round(val * 100)):02d}", "mode": "power", "sigma_rel": val}]
+        return
+    if m.startswith("warmup:"):
+        val = float(m.split(":", 1)[1])
+        ema_cfg["variants"] = [{"name": f"warmup_{val:g}", "mode": "warmup", "decay": val}]
+        return
+    if m.startswith("constant:"):
+        val = float(m.split(":", 1)[1])
+        ema_cfg["variants"] = [{"name": f"const_{val:g}", "mode": "constant", "decay": val}]
+        return
+    if m in ("power", "warmup", "constant"):
+        ema_cfg["variants"] = [{"name": m, "mode": m}]
+        return
+    raise ValueError(
+        f"Unrecognized --ema-mode={ema_mode!r}; expected 'multi', 'none', 'power:<gamma>', "
+        "'sigma:<sigma_rel>', 'warmup:<decay>', or 'constant:<decay>'"
+    )
+
+
+def main() -> None:
+    _ensure_home_caches()
+
+    parser = argparse.ArgumentParser(description="Fixed-Wall-Clock DDP Video Distillation Trainer")
+    parser.add_argument("--config", type=str, required=True, help="Path to YAML config")
+    parser.add_argument("--run-dir", type=str, required=True, help="Output directory for logs & checkpoints")
+    parser.add_argument("--arch", type=str, default=None)
+    parser.add_argument("--teacher", type=str, default=None, help="Teacher model ID, 'mock', or 'none'")
+    parser.add_argument("--aux-teacher", type=str, default=None, help="Optional aux semantic teacher ID (e.g. DINOv2-L), 'mock', or 'none'")
+    parser.add_argument("--time-budget-sec", type=float, default=None, help="Strict synchronized pure training budget (sec)")
+    parser.add_argument("--total-steps", type=int, default=None, help="Optional hard step cap (or budget if time-budget-sec=0)")
+    parser.add_argument("--batch-size", type=int, default=None, help="Per-GPU microbatch size")
+    parser.add_argument("--grad-accum", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--optimizer", type=str, default=None, help="Optimizer: adamw | muon")
+    parser.add_argument("--muon-lr", type=float, default=None, help="Optional Muon LR override (defaults to train.lr)")
+    parser.add_argument("--lr-schedule", type=str, default=None, help="LR schedule: cosine | wsd")
+    parser.add_argument("--wsd-decay-frac", type=float, default=None, help="WSD trailing decay fraction (e.g. 0.35)")
+    parser.add_argument("--wsd-decay-type", type=str, default=None, help="WSD decay curve: cosine | sqrt | linear")
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--stage1-frac", type=float, default=None)
+    parser.add_argument("--stage-mem-start", type=float, default=None, help="3-stage progressive mem KD transition frac")
+    parser.add_argument("--teacher-stop-frac", type=float, default=None)
+    parser.add_argument("--teacher-features-only", type=int, default=None)
+    parser.add_argument("--logit-schedule", type=str, default=None)
+    parser.add_argument("--logit-min-ratio", type=float, default=None)
+    parser.add_argument("--drop-path-rate", type=float, default=None)
+    parser.add_argument("--max-stride", type=int, default=None, help="Max temporal frame sampling stride")
+    parser.add_argument("--random-occlude-prob", type=float, default=None, help="GPU non-prompt frame occlusion prob")
+    parser.add_argument("--val-every-sec", type=float, default=None)
+    parser.add_argument("--val-every", type=int, default=None)
+    parser.add_argument("--log-every", type=int, default=None)
+    parser.add_argument("--save-every", type=int, default=None)
+    parser.add_argument("--save-every-sec", type=float, default=None)
+    parser.add_argument("--eval-max-videos", type=int, default=None)
+    parser.add_argument("--ema-mode", type=str, default=None)
+    parser.add_argument("--compile-mode", type=str, default=None)
+    parser.add_argument("--compile", action="store_true", help="Alias for --compile-mode default")
+    parser.add_argument("--grad-checkpointing", type=int, default=None)
+    parser.add_argument("--channels-last", type=int, default=None)
+    parser.add_argument("--fft-backend", type=str, default=None)
+    parser.add_argument("--train-manifest", type=str, default=None)
+    parser.add_argument("--data-root", type=str, default=None)
+    parser.add_argument("--val-autolabel-manifest", type=str, default=None)
+    parser.add_argument("--init-from", type=str, default=None)
+    parser.add_argument("--no-resume", action="store_true")
+    parser.add_argument("--final-full-eval", action="store_true")
+    parser.add_argument("--eval-raw-all", action="store_true", help="Also run all 4 final evals on raw weights")
+    args = parser.parse_args()
+
+    cfg = _load_yaml_with_base(Path(args.config))
+    cfg.setdefault("model", {})
+    cfg.setdefault("teacher", {})
+    cfg.setdefault("aux_teacher", {})
+    cfg.setdefault("data", {})
+    cfg.setdefault("loss", {})
+    cfg.setdefault("train", {})
+    cfg.setdefault("ema", {})
+    cfg.setdefault("eval", {})
+    cfg.setdefault("ddp", {})
+
+    if args.arch is not None:
+        cfg["model"]["arch"] = args.arch
+    if args.teacher is not None:
+        cfg["teacher"]["model_id"] = args.teacher
+        cfg["teacher"]["enabled"] = args.teacher.lower() not in ("none", "off", "disabled")
+    if args.aux_teacher is not None:
+        cfg["aux_teacher"]["model_id"] = args.aux_teacher
+        cfg["aux_teacher"]["enabled"] = args.aux_teacher.lower() not in ("none", "off", "disabled")
+    if args.time_budget_sec is not None:
+        cfg["train"]["time_budget_sec"] = float(args.time_budget_sec)
+    if args.total_steps is not None:
+        cfg["train"]["total_steps"] = int(args.total_steps)
+    if args.batch_size is not None:
+        cfg["train"]["batch_size"] = int(args.batch_size)
+    if args.grad_accum is not None:
+        cfg["train"]["grad_accum"] = int(args.grad_accum)
+    if args.lr is not None:
+        cfg["train"]["lr"] = float(args.lr)
+    if args.optimizer is not None:
+        cfg["train"]["optimizer"] = str(args.optimizer)
+    if args.muon_lr is not None:
+        cfg["train"]["muon_lr"] = float(args.muon_lr)
+    if args.lr_schedule is not None:
+        cfg["train"]["lr_schedule"] = str(args.lr_schedule)
+    if args.wsd_decay_frac is not None:
+        cfg["train"]["wsd_decay_frac"] = float(args.wsd_decay_frac)
+    if args.wsd_decay_type is not None:
+        cfg["train"]["wsd_decay_type"] = str(args.wsd_decay_type)
+    if args.seed is not None:
+        cfg["train"]["seed"] = int(args.seed)
+    if args.stage1_frac is not None:
+        cfg["loss"]["stage1_frac"] = float(args.stage1_frac)
+    if args.stage_mem_start is not None:
+        cfg["loss"]["stage_mem_start"] = float(args.stage_mem_start)
+    if args.teacher_stop_frac is not None:
+        cfg["loss"]["teacher_stop_frac"] = float(args.teacher_stop_frac)
+    if args.teacher_features_only is not None:
+        cfg["teacher"]["features_only"] = bool(args.teacher_features_only)
+    if args.logit_schedule is not None:
+        cfg["loss"]["logit_schedule"] = str(args.logit_schedule)
+    if args.logit_min_ratio is not None:
+        cfg["loss"]["logit_min_ratio"] = float(args.logit_min_ratio)
+    if args.drop_path_rate is not None:
+        cfg["model"]["drop_path_rate"] = float(args.drop_path_rate)
+    if args.max_stride is not None:
+        cfg["data"]["max_stride"] = int(args.max_stride)
+    if args.random_occlude_prob is not None:
+        cfg["data"]["random_occlude_prob"] = float(args.random_occlude_prob)
+    if args.val_every_sec is not None:
+        cfg["train"]["val_every_sec"] = float(args.val_every_sec)
+    if args.val_every is not None:
+        cfg["train"]["val_every"] = int(args.val_every)
+    if args.log_every is not None:
+        cfg["train"]["log_every"] = int(args.log_every)
+    if args.save_every is not None:
+        cfg["train"]["save_every"] = int(args.save_every)
+    if args.save_every_sec is not None:
+        cfg["train"]["save_every_sec"] = float(args.save_every_sec)
+    if args.eval_max_videos is not None:
+        cfg["eval"]["max_videos"] = int(args.eval_max_videos)
+    if args.ema_mode is not None:
+        _apply_ema_mode_override(cfg, args.ema_mode)
+    if args.compile_mode is not None:
+        cfg["train"]["compile_mode"] = args.compile_mode
+    elif args.compile:
+        cfg["train"]["compile_mode"] = "default"
+    if args.grad_checkpointing is not None:
+        cfg["model"]["grad_checkpointing"] = bool(args.grad_checkpointing)
+    if args.channels_last is not None:
+        cfg["train"]["channels_last"] = bool(args.channels_last)
+    if args.fft_backend is not None:
+        cfg["model"]["fft_backend"] = args.fft_backend
+    if args.train_manifest is not None:
+        cfg["data"]["train_manifest"] = args.train_manifest
+    if args.data_root is not None:
+        cfg["data"]["data_root"] = args.data_root
+    if args.val_autolabel_manifest is not None:
+        cfg["eval"]["val_autolabel_manifest"] = args.val_autolabel_manifest
+    if args.init_from is not None:
+        cfg["train"]["init_from"] = args.init_from
+
+    # Enforce video-native clip requirement (NO still-image T=1 stage!)
+    d_cfg = cfg["data"]
+    clip_len = int(d_cfg.get("clip_len", 8))
+    stage1_clip_len = int(d_cfg.get("stage1_clip_len", clip_len))
+    if clip_len < 4:
+        raise ValueError(f"Video-native requirement violated: data.clip_len must be >= 4, got {clip_len}")
+    if stage1_clip_len < 4:
+        raise ValueError(
+            f"Video-native requirement violated: data.stage1_clip_len must be >= 4, got {stage1_clip_len}"
+        )
+
+    distributed, rank, world_size, local_rank, device = _setup_distributed()
+    is_main = rank == 0
+    t_wall_script_start = time.perf_counter()
+
+    run_dir = Path(args.run_dir)
+    if is_main:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(run_dir / "resolved_config.json", cfg)
+
+    # Independent per-rank RNG seeding
+    t_cfg = cfg["train"]
+    m_cfg = cfg["model"]
+    l_cfg = cfg["loss"]
+    e_cfg = cfg["eval"]
+    ddp_cfg = cfg["ddp"]
+    teacher_cfg = cfg["teacher"]
+    aux_teacher_cfg = cfg["aux_teacher"]
+
+    base_seed = int(t_cfg.get("seed", 42))
+    rank_seed = base_seed + rank * 1009
+    random.seed(rank_seed)
+    np.random.seed(rank_seed)
+    torch.manual_seed(rank_seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(rank_seed)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    crop_hw = (int(d_cfg.get("crop_h", 384)), int(d_cfg.get("crop_w", 640)))
+    use_bf16 = bool(t_cfg.get("bf16", True)) and (device.type == "cuda")
+    amp_dtype = torch.bfloat16 if use_bf16 else None
+
+    # 1. Build pure student model (~128M)
+    raw_model = build_student_model(m_cfg, crop_hw=crop_hw, clip_len=clip_len).to(device)
+    if bool(t_cfg.get("channels_last", False)):
+        _apply_channels_last_conv2d(raw_model)
+
+    student_params = sum(p.numel() for p in raw_model.parameters())
+
+    # Optional warm-start (--init-from) before EMA / optimizer init (skipped on auto-resume)
+    last_ckpt = run_dir / "last.ckpt"
+    will_resume = (not args.no_resume) and last_ckpt.exists()
+    init_from = t_cfg.get("init_from")
+    if init_from and not will_resume:
+        init_path = Path(str(init_from))
+        if not init_path.is_file():
+            raise FileNotFoundError(f"--init-from checkpoint not found: {init_path}")
+        init_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
+        if isinstance(init_ckpt, dict) and init_ckpt.get("ema_model") is not None:
+            init_sd = init_ckpt["ema_model"]
+            init_src = "ema_model"
+        elif isinstance(init_ckpt, dict) and init_ckpt.get("model") is not None:
+            init_sd = init_ckpt["model"]
+            init_src = "model"
+        else:
+            init_sd = init_ckpt
+            init_src = "state_dict"
+        cleaned_sd = {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in init_sd.items()}
+        raw_model.load_state_dict(cleaned_sd, strict=True)
+        if is_main:
+            print(f"[distill] Warm-started student from {init_path} (source={init_src})")
+
+    # 2. Build frozen video teacher(s) + learnable multi-scale FeatureProjectorBank(s)
+    teacher_stop_frac = float(l_cfg.get("teacher_stop_frac", 1.0))
+    if teacher_stop_frac <= 0.0:
+        teacher, teacher_dims = None, None
+        aux_teacher, aux_teacher_dims = None, None
+    else:
+        teacher, teacher_dims = build_teacher_module(teacher_cfg, device=device, use_bf16=use_bf16)
+        aux_teacher, aux_teacher_dims = build_aux_teacher_module(aux_teacher_cfg, device=device, use_bf16=use_bf16)
+    teacher_compile_mode = str(teacher_cfg.get("compile_mode", "none"))
+    if (
+        teacher is not None
+        and teacher_compile_mode.lower() not in ("none", "off", "eager", "false", "0", "")
+        and not hasattr(teacher, "compile_teacher")
+        and not getattr(teacher, "_is_compiled", False)
+    ):
+        teacher = _compile_module(teacher, compile_mode=teacher_compile_mode, fullgraph=False)
+    aux_teacher_compile_mode = str(aux_teacher_cfg.get("compile_mode", "none"))
+    if (
+        aux_teacher is not None
+        and aux_teacher_compile_mode.lower() not in ("none", "off", "eager", "false", "0", "")
+        and not hasattr(aux_teacher, "compile_teacher")
+        and not getattr(aux_teacher, "_is_compiled", False)
+    ):
+        aux_teacher = _compile_module(aux_teacher, compile_mode=aux_teacher_compile_mode, fullgraph=False)
+
+    stage_mem_start_raw = l_cfg.get("stage_mem_start")
+    stage_mem_start: Optional[float] = (
+        float(stage_mem_start_raw)
+        if stage_mem_start_raw is not None and float(stage_mem_start_raw) > 0.0
+        else None
+    )
+    use_3stage_mem_kd = (stage_mem_start is not None) and (teacher is not None) and (teacher_stop_frac > 0.0)
+
+    teacher_cfg_features_only = bool(teacher_cfg.get("features_only", False))
+    uses_mem_feat = (
+        use_3stage_mem_kd
+        or str(l_cfg.get("teacher_feat16_key", "feat_16")) != "feat_16"
+        or float(l_cfg.get("mem_feat_weight", 0.0)) > 0.0
+    )
+    stage1_frac_preview = float(l_cfg.get("stage1_frac", 0.0))
+    static_no_logit_kd = (
+        (not use_3stage_mem_kd)
+        and float(l_cfg.get("logit_weight", 1.0)) <= 0.0
+        and (stage1_frac_preview <= 0.0 or float(l_cfg.get("stage1_logit_weight", 0.0)) <= 0.0)
+        and (not uses_mem_feat)
+    )
+    effective_teacher_features_only = (not use_3stage_mem_kd) and (teacher_cfg_features_only or static_no_logit_kd)
+
+    student_dims: Optional[Dict[str, int]] = None
+    projectors: Optional[FeatureProjectorBank] = None
+    if teacher is not None and teacher_dims is not None and (
+        float(l_cfg.get("feat_weight", 1.0)) > 0.0
+        or float(l_cfg.get("stage1_feat_weight", 0.0)) > 0.0
+        or (l_cfg.get("mem_stage_feat_weight") is not None and float(l_cfg["mem_stage_feat_weight"]) > 0.0)
+    ):
+        student_dims = infer_student_feature_dims(raw_model, crop_hw=crop_hw, clip_len=clip_len, device=device)
+        projectors = FeatureProjectorBank(
+            student_dims=student_dims,
+            teacher_dims=teacher_dims,
+            scales=tuple(l_cfg.get("feat_scales", ("feat_4", "feat_8", "feat_16"))),
+            proj_norm=str(l_cfg.get("proj_norm", "ln")),
+            proj_type=str(l_cfg.get("proj_type", "conv1x1")),
+        ).to(device)
+        if bool(t_cfg.get("channels_last", False)):
+            _apply_channels_last_conv2d(projectors)
+
+    aux_projectors: Optional[FeatureProjectorBank] = None
+    aux_feat_scale_key = str(l_cfg.get("aux_feat_scale_key", "feat_16"))
+    if aux_teacher is not None and aux_teacher_dims is not None and (
+        float(l_cfg.get("aux_feat_weight", 0.0)) > 0.0
+        or (l_cfg.get("stage1_aux_feat_weight") is not None and float(l_cfg["stage1_aux_feat_weight"]) > 0.0)
+        or (l_cfg.get("mem_stage_aux_feat_weight") is not None and float(l_cfg["mem_stage_aux_feat_weight"]) > 0.0)
+    ):
+        if student_dims is None:
+            student_dims = infer_student_feature_dims(raw_model, crop_hw=crop_hw, clip_len=clip_len, device=device)
+        aux_projectors = FeatureProjectorBank(
+            student_dims=student_dims,
+            teacher_dims=aux_teacher_dims,
+            scales=(aux_feat_scale_key,),
+            proj_norm=str(l_cfg.get("proj_norm", "ln")),
+            proj_type=str(l_cfg.get("proj_type", "conv1x1")),
+        ).to(device)
+        if bool(t_cfg.get("channels_last", False)):
+            _apply_channels_last_conv2d(aux_projectors)
+
+    projector_params = sum(p.numel() for p in projectors.parameters()) if projectors is not None else 0
+    aux_projector_params = sum(p.numel() for p in aux_projectors.parameters()) if aux_projectors is not None else 0
+
+    optimizer_name = str(t_cfg.get("optimizer", "adamw")).lower().strip()
+    lr_schedule = str(t_cfg.get("lr_schedule", "cosine")).lower().strip()
+    wsd_decay_frac = float(t_cfg.get("wsd_decay_frac", 0.35))
+    wsd_decay_type = str(t_cfg.get("wsd_decay_type", "cosine")).lower().strip()
+
+    if is_main:
+        if teacher is None:
+            t_mode_str = "none"
+        elif use_3stage_mem_kd:
+            t_mode_str = f"3stage_mem(start={stage_mem_start:.2f},stop={teacher_stop_frac:.2f})"
+        elif effective_teacher_features_only:
+            t_mode_str = "features_only"
+        else:
+            t_mode_str = "full_video"
+        aux_str = (
+            f" aux_teacher={aux_teacher_cfg.get('model_id', 'none')}(proj={aux_projector_params/1e6:.2f}M)"
+            if aux_teacher is not None
+            else ""
+        )
+        print(
+            f"[distill] arch={m_cfg['arch']} student_params={student_params/1e6:.2f}M "
+            f"proj_params={projector_params/1e6:.2f}M teacher={teacher_cfg.get('model_id', 'none') if teacher is not None else 'none'} "
+            f"teacher_mode={t_mode_str}{aux_str} teacher_stop_frac={teacher_stop_frac:.2f} "
+            f"opt={optimizer_name} sched={lr_schedule} world_size={world_size} device={device}"
+        )
+
+    # 3. Parallel Multi-EMA Shadow Tracker (tracks pure student weights ONLY)
+    ema_tracker = build_multi_ema_from_config(raw_model, cfg.get("ema"))
+
+    # 4. Optimizer (Fused AdamW or GPU Muon + Fused Aux AdamW)
+    optimizer = _build_optimizer(
+        student=raw_model,
+        projectors=projectors,
+        aux_projectors=aux_projectors,
+        lr=float(t_cfg.get("lr", 3.0e-4)),
+        weight_decay=float(t_cfg.get("weight_decay", 0.05)),
+        backbone_lr_scale=float(t_cfg.get("backbone_lr_scale", 1.0)),
+        projector_lr_scale=float(t_cfg.get("projector_lr_scale", 1.0)),
+        fused=bool(t_cfg.get("adamw_fused", True)),
+        device=device,
+        optimizer_name=optimizer_name,
+        muon_lr=None if t_cfg.get("muon_lr") is None else float(t_cfg["muon_lr"]),
+        muon_weight_decay=None if t_cfg.get("muon_weight_decay") is None else float(t_cfg["muon_weight_decay"]),
+        muon_momentum=float(t_cfg.get("muon_momentum", 0.95)),
+        muon_nesterov=bool(t_cfg.get("muon_nesterov", True)),
+        muon_ns_steps=int(t_cfg.get("muon_ns_steps", 5)),
+        muon_rms_scale=float(t_cfg.get("muon_rms_scale", 0.2)),
+        muon_include_conv1x1=bool(t_cfg.get("muon_include_conv1x1", False)),
+        muon_include_siren_kernels=bool(t_cfg.get("muon_include_siren_kernels", False)),
+    )
+    if is_main and optimizer_name == "muon" and hasattr(optimizer, "param_count_summary"):
+        msum = optimizer.param_count_summary()
+        eff_adamw_lr = float(t_cfg.get("lr", 3.0e-4))
+        eff_muon_lr = eff_adamw_lr if t_cfg.get("muon_lr") is None else float(t_cfg["muon_lr"])
+        print(
+            f"[distill] Muon partition: muon={msum['muon_params']/1e6:.2f}M ({msum['muon_tensors']} tensors, "
+            f"muon_lr={eff_muon_lr:.2e}), aux_adamw={msum['adamw_params']/1e6:.2f}M "
+            f"({msum['adamw_tensors']} tensors, adamw_lr={eff_adamw_lr:.2e})"
+        )
+
+    # 5. Modular Distillation Loss Suite
+    criterion = DistillVOSLoss(
+        gt_weight=float(l_cfg.get("gt_weight", 1.0)),
+        ce_weight=float(l_cfg.get("ce_weight", 1.0)),
+        dice_weight=float(l_cfg.get("dice_weight", 1.0)),
+        bce_weight=float(l_cfg.get("bce_weight", 0.5)),
+        aux_weight=float(l_cfg.get("aux_weight", 0.25)),
+        bootstrapped_top_p=float(l_cfg.get("bootstrapped_top_p", 0.15)),
+        bootstrapped_warmup_steps=int(l_cfg.get("bootstrapped_warmup_steps", 2000)),
+        bootstrapped_warmup_frac=l_cfg.get("bootstrapped_warmup_frac", 0.10),
+        feat_weight=float(l_cfg.get("feat_weight", 1.0)),
+        feat_schedule=str(l_cfg.get("feat_schedule", "cosine")),
+        feat_min_ratio=float(l_cfg.get("feat_min_ratio", 0.2)),
+        feat_scale_weights=l_cfg.get("feat_scale_weights"),
+        feat_cosine_weight=float(l_cfg.get("feat_cosine_weight", 1.0)),
+        feat_l1_weight=float(l_cfg.get("feat_l1_weight", 1.0)),
+        feat_l2_weight=float(l_cfg.get("feat_l2_weight", 0.0)),
+        feat_smooth_l1_beta=float(l_cfg.get("feat_smooth_l1_beta", 0.5)),
+        feat_normalize_teacher=bool(l_cfg.get("feat_normalize_teacher", True)),
+        feat_normalize_student_for_reg=bool(l_cfg.get("feat_normalize_student_for_reg", False)),
+        temporal_delta_weight=float(l_cfg.get("temporal_delta_weight", 0.25)),
+        logit_weight=float(l_cfg.get("logit_weight", 1.0)),
+        logit_schedule=str(l_cfg.get("logit_schedule", "constant")),
+        logit_min_ratio=float(l_cfg.get("logit_min_ratio", 0.0)),
+        logit_temperature=float(l_cfg.get("logit_temperature", 2.0)),
+        logit_binary_weight=float(l_cfg.get("logit_binary_weight", 1.0)),
+        logit_multiclass_weight=float(l_cfg.get("logit_multiclass_weight", 0.5)),
+        logit_boundary_alpha=float(l_cfg.get("logit_boundary_alpha", 0.0)),
+        logit_boundary_kernel=int(l_cfg.get("logit_boundary_kernel", 3)),
+        affinity_weight=float(l_cfg.get("affinity_weight", 0.0)),
+        affinity_mode=str(l_cfg.get("affinity_mode", "both")),
+        affinity_scale_key=str(l_cfg.get("affinity_scale_key", "feat_16")),
+        affinity_max_tokens=int(l_cfg.get("affinity_max_tokens", 1024)),
+        teacher_feat16_key=str(l_cfg.get("teacher_feat16_key", "feat_16")),
+        aux_feat_weight=float(l_cfg.get("aux_feat_weight", 0.0)),
+        aux_feat_schedule=str(l_cfg.get("aux_feat_schedule", "cosine")),
+        aux_feat_min_ratio=float(l_cfg.get("aux_feat_min_ratio", 0.2)),
+        aux_feat_scale_key=aux_feat_scale_key,
+        aux_temporal_delta_weight=float(l_cfg.get("aux_temporal_delta_weight", 0.0)),
+        aux_affinity_weight=float(l_cfg.get("aux_affinity_weight", 0.0)),
+        stage1_aux_feat_weight=l_cfg.get("stage1_aux_feat_weight"),
+        stage1_frac=float(l_cfg.get("stage1_frac", 0.0)),
+        stage1_gt_weight=float(l_cfg.get("stage1_gt_weight", 0.25)),
+        stage1_feat_weight=float(l_cfg.get("stage1_feat_weight", 2.0)),
+        stage1_logit_weight=float(l_cfg.get("stage1_logit_weight", 0.0)),
+        stage1_affinity_weight=l_cfg.get("stage1_affinity_weight"),
+        teacher_stop_frac=teacher_stop_frac,
+        stage_mem_start=stage_mem_start,
+        mem_stage_feat_weight=l_cfg.get("mem_stage_feat_weight"),
+        mem_stage_logit_weight=float(l_cfg.get("mem_stage_logit_weight", 0.5)),
+        mem_stage_use_scene_mem_feat=bool(l_cfg.get("mem_stage_use_scene_mem_feat", True)),
+        mem_stage_affinity_weight=l_cfg.get("mem_stage_affinity_weight"),
+        mem_stage_aux_feat_weight=l_cfg.get("mem_stage_aux_feat_weight"),
+    ).to(device)
+
+    # 6. Auto-resume from local last.ckpt BEFORE compile/DDP wrap
+    start_step = 0
+    best_jf = -1.0
+    best_ema_name = "raw"
+    resume_epoch = 0
+    nan_skips = 0
+    prior_train_elapsed_sec = 0.0
+    prior_total_wall_sec = 0.0
+    prior_total_clips = 0
+    if will_resume:
+        ckpt = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+        raw_model.load_state_dict(ckpt["model"], strict=True)
+        if projectors is not None and ckpt.get("projectors") is not None:
+            projectors.load_state_dict(ckpt["projectors"], strict=True)
+        if aux_projectors is not None and ckpt.get("aux_projectors") is not None:
+            aux_projectors.load_state_dict(ckpt["aux_projectors"], strict=True)
+        optimizer.load_state_dict(ckpt["optimizer"])
+        if ema_tracker is not None and ckpt.get("ema_tracker") is not None:
+            ema_tracker.load_state_dict(ckpt["ema_tracker"])
+        start_step = int(ckpt.get("step", 0))
+        best_jf = float(ckpt.get("best_jf", -1.0))
+        best_ema_name = str(ckpt.get("best_ema", "raw"))
+        resume_epoch = int(ckpt.get("epoch", 0)) + 1
+        nan_skips = int(ckpt.get("nan_skips", 0))
+        prior_train_elapsed_sec = float(ckpt.get("train_elapsed_sec", 0.0))
+        prior_total_wall_sec = float(ckpt.get("total_wall_sec", prior_train_elapsed_sec))
+        prior_total_clips = int(ckpt.get("total_clips_seen", 0))
+        if is_main:
+            print(
+                f"[distill] Resumed {last_ckpt} step={start_step} elapsed={prior_train_elapsed_sec:.1f}s "
+                f"best_jf={best_jf:.4f} ({best_ema_name}) nan_skips={nan_skips}"
+            )
+
+    # 7. Compile + DDP Wrap
+    stage1_frac = float(l_cfg.get("stage1_frac", 0.0))
+    stage1_backbone_only = bool(l_cfg.get("stage1_backbone_only", False)) and (stage1_frac > 0.0)
+    compile_mode = str(t_cfg.get("compile_mode", "none"))
+    compile_scope = str(t_cfg.get("compile_scope", "regional"))
+    compile_fullgraph = bool(t_cfg.get("compile_fullgraph", False))
+    use_no_sync = bool(ddp_cfg.get("use_no_sync", True))
+    batch_size = int(t_cfg.get("batch_size", 4))
+    grad_accum = max(int(t_cfg.get("grad_accum", 1)), 1)
+    stage1_batch_size = int(t_cfg.get("stage1_batch_size", batch_size))
+    stage1_grad_accum = max(int(t_cfg.get("stage1_grad_accum", grad_accum)), 1)
+    will_use_no_sync_now = use_no_sync and (
+        grad_accum > 1 or (stage1_frac > 0.0 and stage1_grad_accum > 1)
+    )
+
+    train_wrapper = DistillTrainWrapper(
+        student=raw_model,
+        projectors=projectors,
+        mem_update_stride=int(m_cfg.get("mem_update_stride", 1)),
+        aux_projectors=aux_projectors,
+    )
+    train_model = _wrap_ddp_and_compile(
+        wrapper=train_wrapper,
+        compile_mode=compile_mode,
+        compile_fullgraph=compile_fullgraph,
+        distributed=distributed,
+        local_rank=local_rank,
+        ddp_cfg=ddp_cfg,
+        force_find_unused=stage1_backbone_only,
+        will_use_no_sync=will_use_no_sync_now,
+        compile_scope=compile_scope,
+    )
+
+    # 8. DataLoader(s) — supports optional faster Stage-1 clip length (strictly >= 4!)
+    VOSTrainClipDataset, _ = get_vos_dataset_classes()
+    num_workers = int(d_cfg.get("num_workers", 4))
+
+    def _build_loader(c_len: int, bs: int, seed_offset: int = 0) -> Tuple[DataLoader, Optional[DistributedSampler]]:
+        ds = VOSTrainClipDataset(
+            manifest_path=d_cfg["train_manifest"],
+            data_root=d_cfg["data_root"],
+            clip_len=c_len,
+            crop_hw=crop_hw,
+            max_objects=int(d_cfg.get("max_objects", 3)),
+            max_stride=int(d_cfg.get("max_stride", 5)),
+            reverse_prob=float(d_cfg.get("reverse_prob", 0.25)),
+            dataset_weights=d_cfg.get("dataset_weights"),
+            seed=base_seed + seed_offset,
+        )
+        samp = (
+            DistributedSampler(
+                ds,
+                num_replicas=world_size,
+                rank=rank,
+                shuffle=True,
+                seed=base_seed + seed_offset,
+                drop_last=True,
+            )
+            if distributed
+            else None
+        )
+        dl = DataLoader(
+            ds,
+            batch_size=bs,
+            shuffle=(samp is None),
+            sampler=samp,
+            num_workers=num_workers,
+            pin_memory=(device.type == "cuda"),
+            drop_last=True,
+            persistent_workers=(num_workers > 0),
+            worker_init_fn=_worker_init_fn,
+        )
+        return dl, samp
+
+    loader_s2, sampler_s2 = _build_loader(clip_len, batch_size, seed_offset=0)
+    need_separate_s1_loader = (stage1_frac > 0.0) and (
+        stage1_clip_len != clip_len or stage1_batch_size != batch_size
+    )
+    if need_separate_s1_loader:
+        loader_s1, sampler_s1 = _build_loader(stage1_clip_len, stage1_batch_size, seed_offset=31337)
+    else:
+        loader_s1, sampler_s1 = loader_s2, sampler_s2
+
+    epoch_s2 = resume_epoch
+    epoch_s1 = resume_epoch
+    if sampler_s2 is not None:
+        sampler_s2.set_epoch(epoch_s2)
+    if sampler_s1 is not None and sampler_s1 is not sampler_s2:
+        sampler_s1.set_epoch(epoch_s1)
+    iter_s2 = iter(loader_s2)
+    iter_s1 = iter(loader_s1) if need_separate_s1_loader else iter_s2
+
+    def _next_batch(in_stage1: bool) -> Dict[str, Any]:
+        nonlocal epoch_s1, epoch_s2, iter_s1, iter_s2
+        if in_stage1 and need_separate_s1_loader:
+            try:
+                return next(iter_s1)
+            except StopIteration:
+                epoch_s1 += 1
+                if sampler_s1 is not None:
+                    sampler_s1.set_epoch(epoch_s1)
+                iter_s1 = iter(loader_s1)
+                return next(iter_s1)
+        try:
+            return next(iter_s2)
+        except StopIteration:
+            epoch_s2 += 1
+            if sampler_s2 is not None:
+                sampler_s2.set_epoch(epoch_s2)
+            iter_s2 = iter(loader_s2)
+            return next(iter_s2)
+
+    # 9. Budget & Schedule Controls
+    time_budget_sec = float(t_cfg.get("time_budget_sec", 0.0))
+    total_steps_cap = int(t_cfg.get("total_steps", 0))
+    if time_budget_sec <= 0.0 and total_steps_cap <= 0:
+        raise ValueError("Must configure either positive train.time_budget_sec or positive train.total_steps")
+
+    warmup_frac = float(t_cfg.get("warmup_frac", 0.05))
+    warmup_steps = int(t_cfg.get("warmup_steps", 0))
+    min_lr_ratio = float(t_cfg.get("min_lr_ratio", 0.01))
+    clip_grad = float(t_cfg.get("clip_grad", 1.0))
+    log_every = max(int(t_cfg.get("log_every", 25)), 1)
+    val_every_sec = float(t_cfg.get("val_every_sec", 0.0))
+    val_every_steps = int(t_cfg.get("val_every", 0))
+    save_every_sec = float(t_cfg.get("save_every_sec", 0.0))
+    save_every_steps = int(t_cfg.get("save_every", 0))
+    val_autolabel_periodic = bool(e_cfg.get("val_autolabel_periodic", False))
+    include_raw_in_val = bool(e_cfg.get("include_raw_in_val", True))
+
+    _EAGER_MODES = ("none", "off", "eager", "false", "0", "")
+    default_warmup_steps = 2 if compile_mode.lower() not in _EAGER_MODES else 1
+    compile_warmup_steps = int(t_cfg.get("compile_warmup_steps", default_warmup_steps))
+    if total_steps_cap > 0 and compile_warmup_steps >= total_steps_cap:
+        compile_warmup_steps = max(0, total_steps_cap - 1)
+    if will_resume:
+        # On resume, re-measure compile warmup only for freshly compiled runs
+        compile_warmup_steps = default_warmup_steps if compile_mode.lower() not in _EAGER_MODES else 0
+
+    trainable_params = (
+        list(raw_model.parameters())
+        + (list(projectors.parameters()) if projectors is not None else [])
+        + (list(aux_projectors.parameters()) if aux_projectors is not None else [])
+    )
+    metrics_jsonl = run_dir / "metrics.jsonl"
+
+    random_occlude_prob = float(d_cfg.get("random_occlude_prob", 0.0))
+    random_occlude_min_area = float(d_cfg.get("random_occlude_min_area", 0.04))
+    random_occlude_max_area = float(d_cfg.get("random_occlude_max_area", 0.25))
+    random_occlude_min_aspect = float(d_cfg.get("random_occlude_min_aspect", 0.4))
+    random_occlude_max_aspect = float(d_cfg.get("random_occlude_max_aspect", 2.5))
+    random_occlude_max_boxes = int(d_cfg.get("random_occlude_max_boxes", 1))
+    random_occlude_fill = str(d_cfg.get("random_occlude_fill", "mixed"))
+    random_occlude_apply_to_teacher = bool(d_cfg.get("random_occlude_apply_to_teacher", False))
+
+    def _all_ranks_finite_tensor(ok_tensor: torch.Tensor) -> bool:
+        flag = ok_tensor.to(device=device, dtype=torch.int32).reshape(())
+        if distributed:
+            dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+        return bool(flag.item() == 1)
+
+    def _broadcast_sync_state(
+        elapsed_val: float,
+        stop_flag: bool,
+        val_flag: bool,
+        save_flag: bool,
+    ) -> Tuple[float, bool, bool, bool]:
+        buf = torch.tensor(
+            [
+                float(elapsed_val),
+                1.0 if stop_flag else 0.0,
+                1.0 if val_flag else 0.0,
+                1.0 if save_flag else 0.0,
+            ],
+            device=device,
+            dtype=torch.float64,
+        )
+        if distributed:
+            dist.broadcast(buf, src=0)
+        return float(buf[0].item()), bool(buf[1].item() > 0.5), bool(buf[2].item() > 0.5), bool(buf[3].item() > 0.5)
+
+    def _save_last_checkpoint(step_num: int, elapsed_s: float, clips_seen: int) -> None:
+        if not is_main:
+            return
+        _atomic_torch_save(
+            last_ckpt,
+            {
+                "step": step_num,
+                "epoch": epoch_s2,
+                "nan_skips": nan_skips,
+                "arch": m_cfg["arch"],
+                "best_jf": best_jf,
+                "best_ema": best_ema_name,
+                "train_elapsed_sec": elapsed_s,
+                "total_wall_sec": prior_total_wall_sec + (time.perf_counter() - t_wall_script_start),
+                "total_clips_seen": clips_seen,
+                "model": _clean_state_dict(raw_model.state_dict()),
+                "projectors": _clean_state_dict(projectors.state_dict()) if projectors is not None else None,
+                "aux_projectors": _clean_state_dict(aux_projectors.state_dict()) if aux_projectors is not None else None,
+                "optimizer": optimizer.state_dict(),
+                "ema_tracker": ema_tracker.state_dict() if ema_tracker is not None else None,
+            },
+        )
+
+    # 10. Synchronized Wall-Clock Training Loop
+    train_model.train()
+    if distributed:
+        dist.barrier()
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+    t_loop_enter = time.perf_counter()
+    compile_sec = 0.0
+    warmup_done = compile_warmup_steps == 0
+    dynamo_compiles_after_warmup = _get_dynamo_frame_count()
+    train_elapsed_sec = prior_train_elapsed_sec
+    t_seg_start = time.perf_counter()
+    last_val_elapsed_sec = train_elapsed_sec
+    last_save_elapsed_sec = train_elapsed_sec
+
+    running_loss_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_gt_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_ce_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_dice_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_bce_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_feat_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_logit_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_aff_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_steps = 0
+    last_grad_norm_t = torch.zeros((), device=device, dtype=torch.float32)
+    t_log = time.perf_counter()
+
+    global_step = start_step
+    local_steps_run = 0
+    total_clips_seen = prior_total_clips
+    steady_steps_run = 0
+    steady_clips_seen = 0
+    last_stage_logged = 1 if (stage1_frac > 0.0 or teacher_stop_frac < 1.0 or use_3stage_mem_kd) else 0
+    transitioned_from_s1_backbone = False
+    logged_teacher_drop = False
+    logged_mem_stage_start = False
+    prewarmed_full_video_teacher = False
+    any_teacher_present = (teacher is not None) or (aux_teacher is not None)
+
+    def _compute_progress(elapsed_s: float, step_idx: int) -> float:
+        if time_budget_sec > 0.0:
+            return max(0.0, min(1.0, elapsed_s / time_budget_sec))
+        return max(0.0, min(1.0, float(step_idx) / float(max(total_steps_cap, 1))))
+
+    cur_elapsed = train_elapsed_sec
+    already_completed = (
+        (time_budget_sec > 0.0 and cur_elapsed >= time_budget_sec)
+        or (total_steps_cap > 0 and global_step >= total_steps_cap)
+    )
+    if already_completed and is_main:
+        print(
+            f"[distill] Resumed checkpoint already reached budget "
+            f"(step={global_step}, elapsed={cur_elapsed:.1f}s/{time_budget_sec:.0f}s); skipping straight to final eval."
+        )
+    while not already_completed:
+        progress = _compute_progress(cur_elapsed, global_step)
+        stage_state = criterion.current_stage_state(progress)
+        cur_stage = int(stage_state["stage"])
+        teacher_active = (
+            any_teacher_present
+            and teacher_stop_frac > 0.0
+            and (teacher_stop_frac >= 1.0 or progress < teacher_stop_frac)
+        )
+        if any_teacher_present and not teacher_active and not logged_teacher_drop:
+            logged_teacher_drop = True
+            if is_main:
+                print(
+                    f"[distill] Teacher(s) dropped at step={global_step} elapsed={cur_elapsed:.1f}s "
+                    f"(progress={progress:.3f} >= teacher_stop_frac={teacher_stop_frac:.2f}); "
+                    f"switching to fast pure-GT VOS sharpening."
+                )
+
+        in_stage1 = (stage1_frac > 0.0) and (progress < stage1_frac)
+        backbone_only_step = in_stage1 and stage1_backbone_only
+        if use_3stage_mem_kd:
+            step_teacher_features_only = bool(stage_state["teacher_features_only"])
+            if teacher_active and (not step_teacher_features_only) and (not logged_mem_stage_start):
+                logged_mem_stage_start = True
+                if is_main:
+                    print(
+                        f"[distill] Stage 2 Progressive Memory KD activated at step={global_step} "
+                        f"elapsed={cur_elapsed:.1f}s (progress={progress:.3f} >= stage_mem_start={stage_mem_start:.2f}): "
+                        f"full-video SAM-2.1 scene_mem_feat_16={bool(stage_state['use_scene_mem_feat'])} "
+                        f"+ soft boundary-logit KD (w_logit={stage_state['w_logit']:.3f})."
+                    )
+        else:
+            step_teacher_features_only = (
+                backbone_only_step
+                or effective_teacher_features_only
+                or (in_stage1 and float(l_cfg.get("stage1_logit_weight", 0.0)) <= 0.0 and not uses_mem_feat)
+            )
+
+        # If Stage 1 used backbone-only (find_unused_parameters=True), cleanly transition to
+        # Stage 2 static-graph DDP wrapper on the exact synchronized step!
+        if stage1_backbone_only and (not in_stage1) and (not transitioned_from_s1_backbone):
+            if distributed:
+                dist.barrier()
+            train_model = _wrap_ddp_and_compile(
+                wrapper=train_wrapper,
+                compile_mode="none",  # Regional submodules are already compiled in-place on train_wrapper
+                compile_fullgraph=compile_fullgraph,
+                distributed=distributed,
+                local_rank=local_rank,
+                ddp_cfg=ddp_cfg,
+                force_find_unused=False,
+                will_use_no_sync=(use_no_sync and grad_accum > 1),
+                compile_scope=compile_scope,
+            ) if compile_scope == "regional" else _wrap_ddp_and_compile(
+                wrapper=train_wrapper,
+                compile_mode=compile_mode,
+                compile_fullgraph=compile_fullgraph,
+                distributed=distributed,
+                local_rank=local_rank,
+                ddp_cfg=ddp_cfg,
+                force_find_unused=False,
+                will_use_no_sync=(use_no_sync and grad_accum > 1),
+                compile_scope=compile_scope,
+            )
+            train_model.train()
+            transitioned_from_s1_backbone = True
+            if is_main:
+                print(f"[distill] Transitioned Stage 1 (video backbone) -> Stage 2 (full clip) at step={global_step} elapsed={cur_elapsed:.1f}s")
+
+        cur_lr = _set_lr_by_progress(
+            optimizer,
+            progress=progress,
+            warmup_frac=warmup_frac,
+            min_lr_ratio=min_lr_ratio,
+            step=global_step,
+            warmup_steps=warmup_steps,
+            lr_schedule=lr_schedule,
+            wsd_decay_frac=wsd_decay_frac,
+            wsd_decay_type=wsd_decay_type,
+        )
+        optimizer.zero_grad(set_to_none=True)
+
+        active_grad_accum = stage1_grad_accum if in_stage1 else grad_accum
+        active_bs = stage1_batch_size if (in_stage1 and need_separate_s1_loader) else batch_size
+
+        step_loss_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_gt_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_ce_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_dice_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_bce_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_feat_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_logit_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_aff_t = torch.zeros((), device=device, dtype=torch.float64)
+
+        for micro in range(active_grad_accum):
+            batch = _next_batch(in_stage1)
+            frames = batch["frames"].to(device, non_blocking=True)
+            masks = batch["masks"].to(device, non_blocking=True)
+            prompt_masks = batch["prompt_masks"].to(device, non_blocking=True)
+            has_prompt = batch["has_prompt"].to(device, non_blocking=True)
+            valid_objects = batch["valid_objects"].to(device, non_blocking=True)
+
+            # Fast GPU-side non-prompt frame random occlusion (strictly never modifies prompt frames!)
+            frames_student = (
+                apply_gpu_random_occlusion(
+                    frames=frames,
+                    has_prompt=has_prompt,
+                    valid_objects=valid_objects,
+                    prob=random_occlude_prob,
+                    min_area_frac=random_occlude_min_area,
+                    max_area_frac=random_occlude_max_area,
+                    min_aspect=random_occlude_min_aspect,
+                    max_aspect=random_occlude_max_aspect,
+                    max_boxes=random_occlude_max_boxes,
+                    fill_mode=random_occlude_fill,
+                )
+                if random_occlude_prob > 0.0
+                else frames
+            )
+            teacher_frames = frames_student if random_occlude_apply_to_teacher else frames
+
+            # Frozen video teacher(s) forward (strictly no_grad, bf16; skipped cleanly after teacher_stop_frac)
+            teacher_out: Optional[Dict[str, torch.Tensor]] = None
+            aux_teacher_out: Optional[Dict[str, torch.Tensor]] = None
+            if teacher_active:
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    if teacher is not None:
+                        # Pre-warm full-video teacher graph ONCE inside compile warmup so the Stage 1 ->
+                        # Stage 2 (`features_only -> full_video`) switch triggers exact 0 steady recompiles!
+                        if (
+                            (not warmup_done)
+                            and (not prewarmed_full_video_teacher)
+                            and use_3stage_mem_kd
+                            and step_teacher_features_only
+                        ):
+                            _ = _call_teacher(
+                                teacher=teacher,
+                                frames=teacher_frames,
+                                prompt_masks=prompt_masks,
+                                has_prompt=has_prompt,
+                                valid_objects=valid_objects,
+                                features_only=False,
+                            )
+                            prewarmed_full_video_teacher = True
+                        teacher_out = _call_teacher(
+                            teacher=teacher,
+                            frames=teacher_frames,
+                            prompt_masks=prompt_masks,
+                            has_prompt=has_prompt,
+                            valid_objects=valid_objects,
+                            features_only=step_teacher_features_only,
+                        )
+                    if aux_teacher is not None:
+                        aux_teacher_out = _call_aux_teacher(aux_teacher, teacher_frames)
+
+            sync_ctx = (
+                train_model.no_sync()
+                if (distributed and use_no_sync and micro < active_grad_accum - 1)
+                else torch.enable_grad()
+            )
+            with sync_ctx:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    student_out, projected_feats = train_model(
+                        frames=frames_student,
+                        prompt_masks=prompt_masks,
+                        has_prompt=has_prompt,
+                        valid_objects=valid_objects,
+                        return_aux=not backbone_only_step,
+                        return_features=teacher_active,
+                        backbone_only=backbone_only_step,
+                    )
+                loss_dict = criterion(
+                    student_outputs=student_out,
+                    target_masks=masks,
+                    has_prompt=has_prompt,
+                    valid_objects=valid_objects,
+                    teacher_outputs=teacher_out,
+                    projected_student_feats=(projected_feats if teacher_active else None),
+                    aux_teacher_outputs=aux_teacher_out,
+                    step=global_step,
+                    progress=progress,
+                    backbone_only_mode=backbone_only_step,
+                )
+                loss = loss_dict["loss"] / float(active_grad_accum)
+                if projected_feats is not None and "_ddp_zero" in projected_feats:
+                    loss = loss + projected_feats["_ddp_zero"]
+                loss.backward()
+
+            inv_ga = 1.0 / float(active_grad_accum)
+            step_loss_t.add_(loss_dict["loss"].detach().double(), alpha=inv_ga)
+            step_gt_t.add_(loss_dict["loss_gt"].detach().double(), alpha=inv_ga)
+            step_ce_t.add_(loss_dict["loss_ce"].detach().double(), alpha=inv_ga)
+            step_dice_t.add_(loss_dict["loss_dice"].detach().double(), alpha=inv_ga)
+            step_bce_t.add_(loss_dict["loss_bce"].detach().double(), alpha=inv_ga)
+            step_feat_t.add_(loss_dict["loss_feat"].detach().double(), alpha=inv_ga)
+            step_aux_feat_t.add_(loss_dict["loss_aux_feat"].detach().double(), alpha=inv_ga)
+            step_logit_t.add_(loss_dict["loss_logit_kd"].detach().double(), alpha=inv_ga)
+            step_aff_t.add_(loss_dict["loss_affinity"].detach().double(), alpha=inv_ga)
+
+        # Single symmetric DDP finite guard per optimizer step (catches non-finite loss AND grads!)
+        grad_norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=clip_grad)
+        local_ok_t = torch.isfinite(step_loss_t) & torch.isfinite(grad_norm_t)
+        if not _all_ranks_finite_tensor(local_ok_t):
+            nan_skips += 1
+            optimizer.zero_grad(set_to_none=True)
+            if is_main:
+                print(
+                    f"[distill] WARNING step={global_step + 1}: non-finite loss/grad across rank(s) "
+                    f"(skip #{nan_skips})"
+                )
+        else:
+            optimizer.step()
+            if ema_tracker is not None:
+                ema_tracker.update(raw_model, progress=progress)
+            running_loss_t.add_(step_loss_t)
+            running_gt_t.add_(step_gt_t)
+            running_ce_t.add_(step_ce_t)
+            running_dice_t.add_(step_dice_t)
+            running_bce_t.add_(step_bce_t)
+            running_feat_t.add_(step_feat_t)
+            running_aux_feat_t.add_(step_aux_feat_t)
+            running_logit_t.add_(step_logit_t)
+            running_aff_t.add_(step_aff_t)
+            running_steps += 1
+            last_grad_norm_t.copy_(grad_norm_t.detach().float())
+
+        global_step += 1
+        local_steps_run += 1
+        step_clips = active_bs * active_grad_accum * world_size
+        total_clips_seen += step_clips
+        last_stage_logged = cur_stage
+
+        # Separate compile/warmup timing cleanly from pure steady-state budget clock
+        just_finished_warmup = False
+        if not warmup_done:
+            if local_steps_run >= compile_warmup_steps:
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                if distributed:
+                    dist.barrier()
+                compile_sec_local = time.perf_counter() - t_loop_enter
+                c_buf = torch.tensor([compile_sec_local], device=device, dtype=torch.float64)
+                if distributed:
+                    dist.broadcast(c_buf, src=0)
+                compile_sec = float(c_buf.item())
+                warmup_done = True
+                just_finished_warmup = True
+                dynamo_compiles_after_warmup = _get_dynamo_frame_count()
+                t_seg_start = time.perf_counter()
+                if is_main:
+                    print(
+                        f"[distill] Compile/warmup finished ({compile_warmup_steps} steps) in "
+                        f"{compile_sec:.2f}s (dynamo_frames={dynamo_compiles_after_warmup}); "
+                        f"starting pure training budget timer ({time_budget_sec:.0f}s)."
+                    )
+            elapsed_candidate = train_elapsed_sec
+        else:
+            steady_steps_run += 1
+            steady_clips_seen += step_clips
+            elapsed_candidate = train_elapsed_sec + (time.perf_counter() - t_seg_start)
+
+        # Rank 0 computes synchronized stop/val/save decisions and broadcasts to ALL ranks
+        stop_cand = False
+        if warmup_done and time_budget_sec > 0.0 and elapsed_candidate >= time_budget_sec:
+            stop_cand = True
+        if total_steps_cap > 0 and global_step >= total_steps_cap:
+            stop_cand = True
+
+        val_cand = False
+        if not stop_cand:
+            if val_every_sec > 0.0 and warmup_done and (elapsed_candidate - last_val_elapsed_sec >= val_every_sec):
+                val_cand = True
+            elif val_every_steps > 0 and (global_step % val_every_steps == 0):
+                val_cand = True
+
+        save_cand = False
+        if not stop_cand:
+            if save_every_sec > 0.0 and warmup_done and (elapsed_candidate - last_save_elapsed_sec >= save_every_sec):
+                save_cand = True
+            elif save_every_steps > 0 and (global_step % save_every_steps == 0):
+                save_cand = True
+
+        cur_elapsed, stop_now, need_val, need_save = _broadcast_sync_state(
+            elapsed_candidate, stop_cand, val_cand, save_cand
+        )
+
+        if global_step % log_every == 0 or stop_now:
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            dt = max(time.perf_counter() - t_log, 1e-6)
+            denom = max(running_steps, 1)
+            it_s = running_steps / dt
+            clips_s = it_s * step_clips
+            peak_gb = torch.cuda.max_memory_allocated(device) / (1024**3) if device.type == "cuda" else 0.0
+            total_wall_now = prior_total_wall_sec + (time.perf_counter() - t_wall_script_start)
+            last_grad_norm = float(last_grad_norm_t.item())
+            rec = {
+                "type": "train",
+                "step": global_step,
+                "total_steps": total_steps_cap,
+                "time_budget_sec": time_budget_sec,
+                "elapsed_train_sec": round(cur_elapsed, 2),
+                "elapsed_sec": round(cur_elapsed, 2),
+                "total_wall_sec": round(total_wall_now, 2),
+                "compile_sec": round(compile_sec, 2),
+                "stage": cur_stage,
+                "epoch": epoch_s2,
+                "lr": cur_lr,
+                "loss": round(float(running_loss_t.item()) / denom, 5),
+                "loss_gt": round(float(running_gt_t.item()) / denom, 5),
+                "loss_ce": round(float(running_ce_t.item()) / denom, 5),
+                "loss_dice": round(float(running_dice_t.item()) / denom, 5),
+                "loss_bce": round(float(running_bce_t.item()) / denom, 5),
+                "loss_feat": round(float(running_feat_t.item()) / denom, 5),
+                "loss_aux_feat": round(float(running_aux_feat_t.item()) / denom, 5),
+                "loss_logit_kd": round(float(running_logit_t.item()) / denom, 5),
+                "loss_affinity": round(float(running_aff_t.item()) / denom, 5),
+                "grad_norm": round(last_grad_norm, 4),
+                "it_s": round(it_s, 3),
+                "clips_s": round(clips_s, 2),
+                "peak_vram_gb": round(peak_gb, 2),
+                "nan_skips": nan_skips,
+            }
+            if is_main:
+                _append_jsonl(metrics_jsonl, rec)
+                budget_str = (
+                    f"{cur_elapsed:6.1f}/{time_budget_sec:.0f}s"
+                    if time_budget_sec > 0
+                    else f"step {global_step}/{total_steps_cap}"
+                )
+                aux_log = f" auxf={rec['loss_aux_feat']:.4f}" if aux_teacher is not None else ""
+                print(
+                    f"[step {global_step:6d} | {budget_str} | S{cur_stage}] "
+                    f"loss={rec['loss']:.4f} (gt={rec['loss_gt']:.4f} feat={rec['loss_feat']:.4f}{aux_log} "
+                    f"lkd={rec['loss_logit_kd']:.4f} aff={rec['loss_affinity']:.4f}) "
+                    f"lr={cur_lr:.2e} gn={last_grad_norm:.2f} {it_s:.2f} it/s ({clips_s:.1f} clips/s) "
+                    f"vram={peak_gb:.1f}G"
+                )
+            running_loss_t.zero_()
+            running_gt_t.zero_()
+            running_ce_t.zero_()
+            running_dice_t.zero_()
+            running_bce_t.zero_()
+            running_feat_t.zero_()
+            running_aux_feat_t.zero_()
+            running_logit_t.zero_()
+            running_aff_t.zero_()
+            running_steps = 0
+            t_log = time.perf_counter()
+        elif just_finished_warmup:
+            # Start steady-state throughput window cleanly at warmup exit so the first steady-state
+            # log interval is neither diluted by compile time nor spiked by an empty dt window.
+            running_loss_t.zero_()
+            running_gt_t.zero_()
+            running_ce_t.zero_()
+            running_dice_t.zero_()
+            running_bce_t.zero_()
+            running_feat_t.zero_()
+            running_aux_feat_t.zero_()
+            running_logit_t.zero_()
+            running_aff_t.zero_()
+            running_steps = 0
+            t_log = t_seg_start
+
+        # Pause pure training-budget timer during periodic validation & checkpointing
+        if need_val or need_save:
+            t_pause = time.perf_counter()
+            if warmup_done:
+                train_elapsed_sec = cur_elapsed
+            if need_val and e_cfg.get("val_davis_manifest") and Path(str(e_cfg["val_davis_manifest"])).is_file():
+                val_multi = evaluate_multi_ema_manifest(
+                    raw_model=raw_model,
+                    ema_tracker=ema_tracker,
+                    manifest_path=e_cfg["val_davis_manifest"],
+                    data_root=str(e_cfg.get("val_davis_data_root") or d_cfg["data_root"]),
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    max_short_side=int(e_cfg.get("max_short_side", 480)),
+                    max_long_side=int(e_cfg.get("max_long_side", 960)),
+                    window_size=int(e_cfg.get("window_size", 8)),
+                    max_videos=e_cfg.get("max_videos"),
+                    distributed=distributed,
+                    include_raw=include_raw_in_val,
+                )
+                v_best_name = str(val_multi["best_variant"])
+                v_best_jf = float(val_multi["best_jf"])
+                v_best_sum = val_multi["best_summary"]
+                is_best = v_best_jf > best_jf
+                if is_best:
+                    best_jf = v_best_jf
+                    best_ema_name = v_best_name
+
+                if is_main:
+                    val_rec = {
+                        "type": "val_davis17",
+                        "step": global_step,
+                        "elapsed_train_sec": round(cur_elapsed, 2),
+                        "best_jf": round(best_jf, 5),
+                        "best_ema": best_ema_name,
+                        "step_best_ema": v_best_name,
+                        "ema_results": val_multi["variants"],
+                        **v_best_sum,
+                    }
+                    _append_jsonl(metrics_jsonl, val_rec)
+                    ema_str = ", ".join(
+                        f"{k}:{v['JF_mean']*100:.2f}%" for k, v in val_multi["variants"].items()
+                    )
+                    print(
+                        f"[VAL DAVIS-17 @ step {global_step} ({cur_elapsed:.0f}s)] "
+                        f"best={v_best_name} J&F={v_best_jf*100:.2f}% "
+                        f"(J={v_best_sum['J_mean']*100:.2f}%, F={v_best_sum['F_mean']*100:.2f}%, "
+                        f"flk={v_best_sum['flicker_abs_err']:.4f}) [{ema_str}] "
+                        f"{'*BEST*' if is_best else ''}"
+                    )
+                    if is_best:
+                        best_sd = (
+                            ema_tracker.export_state_dict(v_best_name, raw_model, cpu=True)
+                            if (ema_tracker is not None and v_best_name != "raw")
+                            else _clean_state_dict(raw_model.state_dict())
+                        )
+                        _atomic_torch_save(
+                            run_dir / "best.ckpt",
+                            {
+                                "step": global_step,
+                                "elapsed_train_sec": cur_elapsed,
+                                "arch": m_cfg["arch"],
+                                "best_jf": best_jf,
+                                "best_ema": best_ema_name,
+                                "model": _clean_state_dict(raw_model.state_dict()),
+                                "ema_model": best_sd,
+                                "ema_results": val_multi["variants"],
+                                "val_davis17": v_best_sum,
+                            },
+                        )
+
+                # Optional periodic AutoLabel validation on current best variant
+                auto_m = e_cfg.get("val_autolabel_manifest")
+                if val_autolabel_periodic and auto_m and Path(str(auto_m)).is_file():
+                    auto_root = str(e_cfg.get("val_autolabel_data_root") or d_cfg["data_root"])
+                    if ema_tracker is not None and v_best_name != "raw":
+                        with ema_tracker.apply_shadow(v_best_name, raw_model):
+                            auto_res = evaluate_manifest_distill(
+                                model=raw_model,
+                                manifest_path=auto_m,
+                                data_root=auto_root,
+                                device=device,
+                                amp_dtype=amp_dtype,
+                                max_short_side=int(e_cfg.get("max_short_side", 480)),
+                                max_long_side=int(e_cfg.get("max_long_side", 960)),
+                                window_size=int(e_cfg.get("window_size", 8)),
+                                max_videos=e_cfg.get("max_videos"),
+                                distributed=distributed,
+                            )
+                    else:
+                        auto_res = evaluate_manifest_distill(
+                            model=raw_model,
+                            manifest_path=auto_m,
+                            data_root=auto_root,
+                            device=device,
+                            amp_dtype=amp_dtype,
+                            max_short_side=int(e_cfg.get("max_short_side", 480)),
+                            max_long_side=int(e_cfg.get("max_long_side", 960)),
+                            window_size=int(e_cfg.get("window_size", 8)),
+                            max_videos=e_cfg.get("max_videos"),
+                            distributed=distributed,
+                        )
+                    if is_main:
+                        _append_jsonl(
+                            metrics_jsonl,
+                            {
+                                "type": "val_autolabel",
+                                "step": global_step,
+                                "elapsed_train_sec": round(cur_elapsed, 2),
+                                "ema_name": v_best_name,
+                                **auto_res["summary"],
+                            },
+                        )
+                        print(
+                            f"[VAL AUTOLABEL @ step {global_step}] ({v_best_name}) "
+                            f"J&F={auto_res['summary']['JF_mean']*100:.2f}%"
+                        )
+
+                last_val_elapsed_sec = cur_elapsed
+                train_model.train()
+
+            if need_save:
+                _save_last_checkpoint(global_step, cur_elapsed, total_clips_seen)
+                last_save_elapsed_sec = cur_elapsed
+
+            if distributed:
+                dist.barrier()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_seg_start = time.perf_counter()
+            t_log += t_seg_start - t_pause
+
+        if stop_now:
+            if warmup_done:
+                train_elapsed_sec = cur_elapsed
+            break
+
+    # Finalize training-loop timing & dynamo recompile audit
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    if distributed:
+        dist.barrier()
+
+    total_wall_excl_final_eval_sec = prior_total_wall_sec + (time.perf_counter() - t_wall_script_start)
+    dynamo_compiles_end = _get_dynamo_frame_count()
+    steady_recompiles = max(0, dynamo_compiles_end - dynamo_compiles_after_warmup)
+    if is_main and compile_mode.lower() not in _EAGER_MODES and steady_recompiles > 0:
+        print(
+            f"[distill] WARNING: detected {steady_recompiles} steady-state torch.compile recompiles "
+            f"(after_warmup={dynamo_compiles_after_warmup} -> end={dynamo_compiles_end})"
+        )
+
+    _save_last_checkpoint(global_step, train_elapsed_sec, total_clips_seen)
+
+    # 11. Final Multi-EMA DAVIS-17 Selection + Full 4-Dataset Evaluation (Best EMA + Raw)
+    final_ema_evals: Dict[str, Any] = {}
+    final_evals: Dict[str, Any] = {}
+    raw_final_evals: Dict[str, Any] = {}
+    final_best_ema = best_ema_name
+
+    eval_manifests = _resolve_eval_manifests(e_cfg, default_data_root=str(d_cfg["data_root"]))
+    davis_entry = next(((m, r) for k, m, r in eval_manifests if k == "davis17"), None)
+
+    if davis_entry is not None:
+        davis_m, davis_r = davis_entry
+        final_multi = evaluate_multi_ema_manifest(
+            raw_model=raw_model,
+            ema_tracker=ema_tracker,
+            manifest_path=davis_m,
+            data_root=davis_r,
+            device=device,
+            amp_dtype=amp_dtype,
+            max_short_side=int(e_cfg.get("max_short_side", 480)),
+            max_long_side=int(e_cfg.get("max_long_side", 960)),
+            window_size=int(e_cfg.get("window_size", 8)),
+            max_videos=e_cfg.get("max_videos"),
+            distributed=distributed,
+            include_raw=True,
+        )
+        final_ema_evals = final_multi["variants"]
+        final_best_ema = str(final_multi["best_variant"])
+        final_best_jf = float(final_multi["best_jf"])
+        final_evals["davis17"] = final_multi["best_summary"]
+        if "raw" in final_ema_evals:
+            raw_final_evals["davis17"] = final_ema_evals["raw"]
+
+        if final_best_jf > best_jf:
+            best_jf = final_best_jf
+            best_ema_name = final_best_ema
+            if is_main:
+                best_sd = (
+                    ema_tracker.export_state_dict(final_best_ema, raw_model, cpu=True)
+                    if (ema_tracker is not None and final_best_ema != "raw")
+                    else _clean_state_dict(raw_model.state_dict())
+                )
+                _atomic_torch_save(
+                    run_dir / "best.ckpt",
+                    {
+                        "step": global_step,
+                        "elapsed_train_sec": train_elapsed_sec,
+                        "arch": m_cfg["arch"],
+                        "best_jf": best_jf,
+                        "best_ema": best_ema_name,
+                        "model": _clean_state_dict(raw_model.state_dict()),
+                        "ema_model": best_sd,
+                        "ema_results": final_ema_evals,
+                        "val_davis17": final_multi["best_summary"],
+                    },
+                )
+        if is_main:
+            ema_str = ", ".join(f"{k}:{v['JF_mean']*100:.2f}%" for k, v in final_ema_evals.items())
+            print(f"[FINAL DAVIS-17 MULTI-EMA] winner={final_best_ema} ({final_best_jf*100:.2f}%) | {ema_str}")
+
+    if args.final_full_eval:
+        for key, mpath, droot in eval_manifests:
+            if key == "davis17" and "davis17" in final_evals:
+                continue
+            if ema_tracker is not None and final_best_ema != "raw":
+                with ema_tracker.apply_shadow(final_best_ema, raw_model):
+                    res = evaluate_manifest_distill(
+                        model=raw_model,
+                        manifest_path=mpath,
+                        data_root=droot,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        max_short_side=int(e_cfg.get("max_short_side", 480)),
+                        max_long_side=int(e_cfg.get("max_long_side", 960)),
+                        window_size=int(e_cfg.get("window_size", 8)),
+                        max_videos=e_cfg.get("max_videos"),
+                        distributed=distributed,
+                    )
+            else:
+                res = evaluate_manifest_distill(
+                    model=raw_model,
+                    manifest_path=mpath,
+                    data_root=droot,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    max_short_side=int(e_cfg.get("max_short_side", 480)),
+                    max_long_side=int(e_cfg.get("max_long_side", 960)),
+                    window_size=int(e_cfg.get("window_size", 8)),
+                    max_videos=e_cfg.get("max_videos"),
+                    distributed=distributed,
+                )
+            final_evals[key] = res["summary"]
+            if is_main:
+                s = res["summary"]
+                print(
+                    f"[FINAL {key}] ({final_best_ema}) J&F={s['JF_mean']*100:.2f}% "
+                    f"(J={s['J_mean']*100:.2f}%, F={s['F_mean']*100:.2f}%, fps={s['eval_fps']:.1f})"
+                )
+
+            if args.eval_raw_all and final_best_ema != "raw":
+                raw_res = evaluate_manifest_distill(
+                    model=raw_model,
+                    manifest_path=mpath,
+                    data_root=droot,
+                    device=device,
+                    amp_dtype=amp_dtype,
+                    max_short_side=int(e_cfg.get("max_short_side", 480)),
+                    max_long_side=int(e_cfg.get("max_long_side", 960)),
+                    window_size=int(e_cfg.get("window_size", 8)),
+                    max_videos=e_cfg.get("max_videos"),
+                    distributed=distributed,
+                )
+                raw_final_evals[key] = raw_res["summary"]
+
+    total_wall_incl_eval_sec = prior_total_wall_sec + (time.perf_counter() - t_wall_script_start)
+    pure_steady_sec = max(train_elapsed_sec - prior_train_elapsed_sec, 1e-6)
+    steady_it_s = float(steady_steps_run) / pure_steady_sec if steady_steps_run > 0 else 0.0
+    steady_clips_s = float(steady_clips_seen) / pure_steady_sec if steady_clips_seen > 0 else 0.0
+    peak_vram_gb = torch.cuda.max_memory_allocated(device) / (1024**3) if device.type == "cuda" else 0.0
+
+    if is_main:
+        summary_payload = {
+            "arch": m_cfg["arch"],
+            "teacher": teacher_cfg.get("model_id", "none") if teacher is not None else "none",
+            "aux_teacher": aux_teacher_cfg.get("model_id", "none") if aux_teacher is not None else "none",
+            "params_m": round(student_params / 1e6, 3),
+            "projector_params_m": round(projector_params / 1e6, 3),
+            "aux_projector_params_m": round(aux_projector_params / 1e6, 3),
+            "optimizer": optimizer_name,
+            "adamw_lr": float(t_cfg.get("lr", 3.0e-4)),
+            "muon_lr": (
+                None
+                if optimizer_name != "muon"
+                else (float(t_cfg.get("lr", 3.0e-4)) if t_cfg.get("muon_lr") is None else float(t_cfg["muon_lr"]))
+            ),
+            "lr_schedule": lr_schedule,
+            "wsd_decay_frac": round(wsd_decay_frac, 4),
+            "wsd_decay_type": wsd_decay_type,
+            "world_size": world_size,
+            "steps_completed": global_step,
+            "total_steps": total_steps_cap,
+            "time_budget_sec": round(time_budget_sec, 2),
+            "train_elapsed_sec": round(train_elapsed_sec, 2),
+            "pure_train_sec": round(train_elapsed_sec, 2),
+            "compile_sec": round(compile_sec, 2),
+            "total_wall_sec": round(total_wall_excl_final_eval_sec, 2),
+            "total_wall_incl_eval_sec": round(total_wall_incl_eval_sec, 2),
+            "steady_state_it_s": round(steady_it_s, 4),
+            "steady_state_clips_s": round(steady_clips_s, 2),
+            "total_clips_seen": total_clips_seen,
+            "peak_vram_gb": round(peak_vram_gb, 2),
+            "compile_mode": compile_mode,
+            "teacher_compile_mode": teacher_compile_mode,
+            "aux_teacher_compile_mode": aux_teacher_compile_mode if aux_teacher is not None else "none",
+            "teacher_features_only": effective_teacher_features_only,
+            "teacher_stop_frac": round(teacher_stop_frac, 4),
+            "stage_mem_start": None if stage_mem_start is None else round(stage_mem_start, 4),
+            "logit_schedule": str(l_cfg.get("logit_schedule", "constant")),
+            "logit_min_ratio": float(l_cfg.get("logit_min_ratio", 0.0)),
+            "max_stride": int(d_cfg.get("max_stride", 5)),
+            "random_occlude_prob": round(random_occlude_prob, 4),
+            "batch_size": batch_size,
+            "grad_accum": grad_accum,
+            "dynamo_compile_count": dynamo_compiles_end,
+            "steady_state_recompiles": steady_recompiles,
+            "stage": last_stage_logged,
+            "nan_skips": nan_skips,
+            "best_davis17_jf": round(best_jf, 5),
+            "best_jf": round(best_jf, 5),
+            "best_ema": best_ema_name,
+            "final_best_ema": final_best_ema,
+            "ema_evals": final_ema_evals,
+            "ema_metadata": ema_tracker.metadata_summary() if ema_tracker is not None else {},
+            "final_evals": final_evals,
+            "raw_final_evals": raw_final_evals,
+        }
+        _atomic_write_json(run_dir / "summary.json", summary_payload)
+        print(
+            f"[distill] DONE arch={m_cfg['arch']} steps={global_step} "
+            f"pure_train={train_elapsed_sec:.1f}s compile={compile_sec:.1f}s "
+            f"wall={total_wall_excl_final_eval_sec:.1f}s best_davis17={best_jf*100:.2f}% ({best_ema_name})"
+        )
+
+    if distributed:
+        dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    main()

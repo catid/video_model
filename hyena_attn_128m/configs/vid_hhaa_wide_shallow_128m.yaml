@@ -1,0 +1,34 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_hhaa_wide_shallow_128m (126.11M params)
+# Measured on cashew (2x RTX PRO 6000 Server Ed, 384x640, T=8, K=3, eff_batch=16, SAM-2.1 Large 768x768):
+#   Eager ref (bs=2x4):          4.21 clips/s (3,803.8 ms/step, 49.0 GB VRAM)
+#   Eager bs=4x2 ckpt=0:         4.29 clips/s (3,733.6 ms/step, 91.5 GB VRAM)
+#   Regional default (bs=4x2):   6.24 clips/s (2,564.0 ms/step, 58.4 GB VRAM) [+48.2%, -33.1 GB, 0/0 recompiles, 0 NaNs]
+#   Regional default (bs=2x4):   5.84 clips/s (2,739.6 ms/step, 32.5 GB VRAM)
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_hhaa_wide_shallow_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

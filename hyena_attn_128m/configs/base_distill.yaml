@@ -1,0 +1,202 @@
+# Shared base configuration for Fixed-Wall-Clock ~128M Video-Native VOS Distillation Search.
+# Strictly video-native (`clip_len >= 4`, default `T=8` @ `384x640`) across all stages.
+# Per-architecture configs override batch_size, grad_accum, compile_mode, fft_backend, and DDP
+# tuning strictly from measured `cashew` 2x Blackwell Server Ed benchmarks (OPTIMIZATION_REPORT.md).
+
+data:
+  data_root: /home/catid/edge_video_env/data
+  train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_clips.json
+  clip_len: 8
+  stage1_clip_len: 8
+  crop_h: 384
+  crop_w: 640
+  max_objects: 3
+  max_stride: 5
+  reverse_prob: 0.25
+  # Opt-in GPU non-prompt frame random occlusion augmentation (strictly never touches prompt frames!)
+  random_occlude_prob: 0.0
+  random_occlude_min_area: 0.04
+  random_occlude_max_area: 0.25
+  random_occlude_max_boxes: 1
+  random_occlude_fill: mixed
+  random_occlude_apply_to_teacher: false
+  num_workers: 4
+  # Leave null so VOSTrainClipDataset automatically uses each manifest's recommended_dataset_weights
+  # (works seamlessly for both Wave 1 train_distill_clips.json and Wave 2 train_distill_v2_clips.json).
+  dataset_weights: null
+
+model:
+  arch: vid_hhaa_2d1d_pyr_128m
+  drop_path_rate: 0.15
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+  max_recent_frames: 5
+  use_chunked_3d_fft: true
+  mem_update_stride: 1
+
+teacher:
+  enabled: true
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+  non_overlap_masks: true
+  # Set true (or set loss.logit_weight=0) to call teacher.extract_features() directly
+  # (~4x faster @ 512x512 by skipping SAM 2.1 video memory decoder).
+  features_only: false
+
+# Optional Dual-Teacher Auxiliary Semantic Teacher (e.g. DINOv2-Large with Registers; opt-in)
+aux_teacher:
+  enabled: false
+  model_id: none
+  teacher_hw: [336, 560]
+  compile_mode: default
+  vision_chunk_size: 32
+  local_files_only: false
+
+loss:
+  # Hard GT VOS (void-255 & zero mid-video prompt leakage)
+  gt_weight: 1.0
+  ce_weight: 1.0
+  dice_weight: 1.0
+  bce_weight: 0.5
+  aux_weight: 0.25
+  bootstrapped_top_p: 0.15
+  bootstrapped_warmup_steps: 1000
+  bootstrapped_warmup_frac: 0.15
+  # Multi-scale video Feature KD (1x1 Conv + LayerNorm projectors kept outside student weights)
+  feat_weight: 1.5
+  feat_schedule: cosine
+  feat_min_ratio: 0.20
+  feat_scales: [feat_4, feat_8, feat_16]
+  feat_scale_weights:
+    feat_4: 0.5
+    feat_8: 1.0
+    feat_16: 1.5
+  proj_norm: ln
+  proj_type: conv1x1
+  feat_cosine_weight: 1.0
+  feat_l1_weight: 1.0
+  feat_l2_weight: 0.0
+  feat_smooth_l1_beta: 0.5
+  feat_normalize_teacher: true
+  feat_normalize_student_for_reg: false
+  temporal_delta_weight: 0.25
+  # Temperature-scaled Mask Logit KD (strictly non-prompt, valid objects, non-void pixels)
+  logit_weight: 1.0
+  logit_schedule: constant
+  logit_min_ratio: 0.0
+  logit_temperature: 2.0
+  logit_binary_weight: 1.0
+  logit_multiclass_weight: 0.5
+  logit_boundary_alpha: 1.0
+  logit_boundary_kernel: 3
+  # Optional Spatial + Temporal Affinity KD on feat_16 (toggleable)
+  affinity_weight: 0.25
+  affinity_mode: both
+  affinity_scale_key: feat_16
+  affinity_max_tokens: 1024
+  # Optional Dual-Teacher Auxiliary Feature KD (e.g. DINOv2-Large F16 semantic correspondence; opt-in)
+  aux_feat_weight: 0.0
+  aux_feat_schedule: cosine
+  aux_feat_min_ratio: 0.20
+  aux_feat_scale_key: feat_16
+  aux_temporal_delta_weight: 0.0
+  aux_affinity_weight: 0.0
+  # Optional 2-stage video-native split & teacher-drop pure-GT sharpening (teacher_stop_frac=1.0 -> always on)
+  stage1_frac: 0.0
+  stage1_backbone_only: false
+  stage1_gt_weight: 0.25
+  stage1_feat_weight: 2.5
+  stage1_logit_weight: 0.0
+  stage1_affinity_weight: 0.5
+  teacher_stop_frac: 1.0
+  # Optional 3-Stage Progressive Memory Distillation (null -> disabled, 100% backward compatible):
+  #   0..stage_mem_start (features_only) -> stage_mem_start..teacher_stop_frac (full-video scene_mem_feat_16 + boundary-logit KD) -> teacher_stop_frac..1.0 (pure GT)
+  stage_mem_start: null
+  mem_stage_feat_weight: null
+  mem_stage_logit_weight: 0.5
+  mem_stage_use_scene_mem_feat: true
+  mem_stage_affinity_weight: null
+  mem_stage_aux_feat_weight: null
+
+ema:
+  enabled: true
+  storage_dtype: fp32
+  # Fast-budget 4-shadow Multi-EMA comparison (+ raw): directly sweeps short-horizon EMAs for free
+  variants:
+    - name: power_s02
+      mode: power
+      sigma_rel: 0.02
+    - name: power_s03
+      mode: power
+      sigma_rel: 0.03
+    - name: power_s05
+      mode: power
+      sigma_rel: 0.05
+    - name: warmup_995
+      mode: warmup
+      decay: 0.995
+      warmup_offset: 10.0
+
+train:
+  seed: 42
+  time_budget_sec: 1800
+  total_steps: 0
+  compile_warmup_steps: 2
+  warmup_frac: 0.05
+  warmup_steps: 0
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  lr: 3.0e-4
+  optimizer: adamw
+  muon_lr: null
+  muon_weight_decay: null
+  muon_momentum: 0.95
+  muon_nesterov: true
+  muon_ns_steps: 5
+  muon_rms_scale: 0.2
+  muon_include_conv1x1: false
+  muon_include_siren_kernels: false
+  lr_schedule: cosine
+  wsd_decay_frac: 0.35
+  wsd_decay_type: cosine
+  backbone_lr_scale: 1.0
+  projector_lr_scale: 1.5
+  weight_decay: 0.05
+  min_lr_ratio: 0.01
+  clip_grad: 1.0
+  bf16: true
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+  compile_fullgraph: false
+  log_every: 25
+  val_every_sec: 600
+  val_every: 0
+  save_every_sec: 900
+  save_every: 0
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  find_unused_parameters: false
+  use_no_sync: true
+
+eval:
+  val_davis_manifest: /home/catid/edge_video_env/data/manifests/val_davis17.json
+  val_mose_manifest: /home/catid/edge_video_env/data/manifests/val_mose_dev.json
+  val_ytvos_manifest: /home/catid/edge_video_env/data/manifests/val_ytvos19_dev.json
+  val_autolabel_manifest: /home/catid/distill_vos_env/data/manifests/val_autolabel.json
+  val_autolabel_data_root: /home/catid/distill_vos_env/data
+  val_autolabel_v2_manifest: /home/catid/distill_vos_env/data/manifests/val_autolabel_v2.json
+  val_autolabel_v2_data_root: /home/catid/distill_vos_env/data
+  val_autolabel_periodic: false
+  include_raw_in_val: true
+  max_short_side: 480
+  max_long_side: 960
+  window_size: 8
+  max_videos: null
