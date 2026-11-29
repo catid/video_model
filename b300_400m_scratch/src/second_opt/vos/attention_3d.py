@@ -22,7 +22,7 @@ import math
 import os
 import sys
 import threading
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
@@ -4100,14 +4100,23 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             enable_gqa=self.enable_gqa,
         )
 
-    def _run_out_proj(self, attn_out: torch.Tensor, B: int, L: int) -> torch.Tensor:
-        """Project SDPA output `attn_out [B, H, L, D]` through `self.wo` with zero-copy MXFP8 when eligible.
+    def _run_out_proj(
+        self,
+        attn_out: torch.Tensor,
+        B: int,
+        L: int,
+        *,
+        bhld_wo_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Project SDPA output `attn_out [B, H, L, D]` through `self.wo` with zero-copy MXFP8/NVFP4 when eligible.
 
         Shared natively by dense `FA3D`, `AsymKV-FA3D`, and `external_kv` paths; falls back seamlessly
         to BF16 `self.wo(...)` on BF16 cooldown & eval with zero Dynamo recompiles.
         """
         if self.wo is None:
             return attn_out.transpose(1, 2).reshape(B, L, self.d_attn)
+        if bhld_wo_fn is not None:
+            return bhld_wo_fn(attn_out)
         M = B * L
         if self._can_use_fused_wo_mxfp8(attn_out, M):
             target_dtype = _resolve_cuda_compute_dtype(attn_out)
@@ -4136,6 +4145,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         v0_resid: torch.Tensor | None = None,
         v_resid_lambda: torch.Tensor | float | None = None,
         kv_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        bhld_wo_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """Execute post-QKV 3D FlashAttention from pre-projected `[B, L_q, d_attn]` Q and `[B, L_kv, kv_dim]` K, V.
 
@@ -4223,7 +4233,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             attn_mask=attn_mask,
             is_causal=causal_flag and attn_mask is None and (L == L_kv),
         )
-        out = self._run_out_proj(attn_out, B, L)
+        out = self._run_out_proj(attn_out, B, L, bhld_wo_fn=bhld_wo_fn)
         if is_5d:
             assert thw is not None
             out_dim = self.d_model if self.wo is not None else self.d_attn

@@ -590,6 +590,9 @@ def _apply_prompt_morph_jitter(
     max_dilate_area_ratio: float = 2.0,
     dilate_guard_min_area: float = 512.0,
     generator: torch.Generator | None = None,
+    prob_tensor: torch.Tensor | None = None,
+    eff_max_radius_tensor: torch.Tensor | None = None,
+    min_prompt_pixels_tensor: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Branchless GPU morphological erosion/dilation jitter (`r in 1..min(3, max_radius)`) on `t=0` prompt.
 
@@ -597,15 +600,18 @@ def _apply_prompt_morph_jitter(
     objects (`src_area < dilate_guard_min_area`) from >`max_dilate_area_ratio`x dilation blowup,
     and performs strictly zero D2H synchronizations.
     """
-    if prob <= 0.0 or max_radius <= 0:
+    if prob_tensor is None and (prob <= 0.0 or max_radius <= 0):
+        return prompt_mask
+    if max_radius <= 0:
         return prompt_mask
     bsz = prompt_mask.shape[0]
     dev = prompt_mask.device
     max_r = min(3, int(max_radius))
 
     r_draw = torch.rand((bsz,), device=dev, generator=generator)
-    do_dil = r_draw < (0.5 * prob)
-    do_ero = (r_draw >= (0.5 * prob)) & (r_draw < prob)
+    p_eff: float | torch.Tensor = prob_tensor if prob_tensor is not None else float(prob)
+    do_dil = r_draw < (0.5 * p_eff)
+    do_ero = (r_draw >= (0.5 * p_eff)) & (r_draw < p_eff)
 
     # Iteratively apply 3x3 dilation/erosion to build exact r=1..max_r masks in <0.02 ms
     dil_r = F.max_pool2d(prompt_mask, kernel_size=3, stride=1, padding=1)
@@ -614,7 +620,13 @@ def _apply_prompt_morph_jitter(
         dilated = dil_r
         eroded = ero_r
     else:
-        r_sel = torch.randint(1, max_r + 1, (bsz, 1, 1, 1), device=dev, generator=generator)
+        if eff_max_radius_tensor is not None:
+            r_sel = 1 + (
+                torch.rand((bsz, 1, 1, 1), device=dev, generator=generator) * eff_max_radius_tensor.clamp(min=1.0, max=float(max_r))
+            ).floor().to(torch.long)
+            r_sel = r_sel.clamp(min=1, max=max_r)
+        else:
+            r_sel = torch.randint(1, max_r + 1, (bsz, 1, 1, 1), device=dev, generator=generator)
         dilated = dil_r
         eroded = ero_r
         cur_d = dil_r
@@ -629,7 +641,10 @@ def _apply_prompt_morph_jitter(
     src_area = prompt_mask.sum(dim=(1, 2, 3))
     dil_area = dilated.sum(dim=(1, 2, 3))
     dil_ok = do_dil & ((dil_area <= float(max_dilate_area_ratio) * src_area) | (src_area >= float(dilate_guard_min_area)))
-    ero_ok = do_ero & (eroded.sum(dim=(1, 2, 3)) >= float(min_prompt_pixels))
+    min_px_eff: float | torch.Tensor = (
+        min_prompt_pixels_tensor if min_prompt_pixels_tensor is not None else float(min_prompt_pixels)
+    )
+    ero_ok = do_ero & (eroded.sum(dim=(1, 2, 3)) >= min_px_eff)
     out = torch.where(dil_ok.view(bsz, 1, 1, 1), dilated, prompt_mask)
     out = torch.where(ero_ok.view(bsz, 1, 1, 1), eroded, out)
     return out
@@ -643,6 +658,7 @@ def _apply_prompt_part_drop(
     min_out_pixels: float = 64.0,
     cut_frac_range: tuple[float, float] = (0.72, 0.88),
     generator: torch.Generator | None = None,
+    prob_tensor: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Gen 6 (`R6-2`) tiny-guarded random outer-slice part-drop on `t=0` prompt mask ONLY.
 
@@ -651,24 +667,29 @@ def _apply_prompt_part_drop(
     outer `12-28%` slice along a random unit direction while preserving `>= min_out_pixels`
     and executing with strictly zero D2H synchronizations.
     """
-    if prob <= 0.0:
+    if prob_tensor is None and prob <= 0.0:
         return prompt_mask
     bsz, _, h, w = prompt_mask.shape
     dev = prompt_mask.device
     src_area = prompt_mask.sum(dim=(1, 2, 3))
-    do_drop = (torch.rand((bsz,), device=dev, generator=generator) < float(prob)) & (
+    p_eff: float | torch.Tensor = prob_tensor if prob_tensor is not None else float(prob)
+    do_drop = (torch.rand((bsz,), device=dev, generator=generator) < p_eff) & (
         src_area >= float(min_area_px)
     )
 
-    coord_key = (dev, h, w)
-    coords = _SPATIAL_COORD_CACHE.get(coord_key)
-    if coords is None:
-        coords = (
-            torch.arange(h, device=dev, dtype=torch.float32).view(1, 1, h),
-            torch.arange(w, device=dev, dtype=torch.float32).view(1, 1, w),
-        )
-        _SPATIAL_COORD_CACHE[coord_key] = coords
-    ys_1d, xs_1d = coords
+    if torch.compiler.is_compiling():
+        ys_1d = torch.arange(h, device=dev, dtype=torch.float32).view(1, 1, h)
+        xs_1d = torch.arange(w, device=dev, dtype=torch.float32).view(1, 1, w)
+    else:
+        coord_key = (dev, h, w)
+        coords = _SPATIAL_COORD_CACHE.get(coord_key)
+        if coords is None:
+            coords = (
+                torch.arange(h, device=dev, dtype=torch.float32).view(1, 1, h),
+                torch.arange(w, device=dev, dtype=torch.float32).view(1, 1, w),
+            )
+            _SPATIAL_COORD_CACHE[coord_key] = coords
+        ys_1d, xs_1d = coords
     ys_2d = ys_1d.view(1, h, 1)
     xs_2d = xs_1d.view(1, 1, w)
 
@@ -686,6 +707,149 @@ def _apply_prompt_part_drop(
 
     drop_ok = do_drop & (dropped.sum(dim=(1, 2, 3)) >= float(min_out_pixels))
     return torch.where(drop_ok.view(bsz, 1, 1, 1), dropped, prompt_mask)
+
+
+# Static slot indices for zero-recompile tensor-backed GPU augmentation probabilities
+_AUG_PROB_IDX: dict[str, int] = {
+    "hflip_prob": 0,
+    "affine_prob": 1,
+    "color_jitter_prob": 2,
+    "temporal_reverse_prob": 3,
+    "occ_aug_prob": 4,
+    "copy_paste_prob": 5,
+    "hard_distractor_prob": 6,
+    "tiny_zoom_prob": 7,
+    "tiny_zoom_in_prob": 8,
+    "scale_jitter_prob": 9,
+    "aniso_ar_prob": 10,
+    "anchor_swap_prob": 11,
+    "temporal_stride_prob": 12,
+    "frame_photo_drift_prob": 13,
+    "frame_blur_prob": 14,
+    "prompt_jitter_prob": 15,
+    "prompt_part_drop_prob": 16,
+}
+
+
+def _get_imagenet_norm(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(mean, std)` `(1, 1, 3, 1, 1)` FP32 tensors without dict-mutation guards under `torch.compile`."""
+    if torch.compiler.is_compiling():
+        return (
+            torch.tensor(IMAGENET_MEAN, device=device, dtype=torch.float32).view(1, 1, 3, 1, 1),
+            torch.tensor(IMAGENET_STD, device=device, dtype=torch.float32).view(1, 1, 3, 1, 1),
+        )
+    norm = _IMAGENET_NORM_CACHE.get(device)
+    if norm is None:
+        norm = (
+            torch.tensor(IMAGENET_MEAN, device=device, dtype=torch.float32).view(1, 1, 3, 1, 1),
+            torch.tensor(IMAGENET_STD, device=device, dtype=torch.float32).view(1, 1, 3, 1, 1),
+        )
+        _IMAGENET_NORM_CACHE[device] = norm
+    return norm
+
+
+def _get_spatial_coords(device: torch.device, h: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(ys_1d: (1, 1, H), xs_1d: (1, 1, W))` without SymInt specialization under `torch.compile`."""
+    if torch.compiler.is_compiling():
+        return (
+            torch.arange(h, device=device, dtype=torch.float32).view(1, 1, h),
+            torch.arange(w, device=device, dtype=torch.float32).view(1, 1, w),
+        )
+    coord_key = (device, h, w)
+    coords = _SPATIAL_COORD_CACHE.get(coord_key)
+    if coords is None:
+        coords = (
+            torch.arange(h, device=device, dtype=torch.float32).view(1, 1, h),
+            torch.arange(w, device=device, dtype=torch.float32).view(1, 1, w),
+        )
+        _SPATIAL_COORD_CACHE[coord_key] = coords
+    return coords
+
+
+def _affine_grid_2d(theta: torch.Tensor, h: int, w: int) -> torch.Tensor:
+    """SymInt-native 2D affine grid exact equivalent of `F.affine_grid(theta, (B, 1, h, w), align_corners=False)`.
+
+    Avoids `F.affine_grid`'s C++ `IntArrayRef` specialization so ONE `torch.compile`
+    graph serves `256^2 -> 384^2 -> 512^2` with 0 recompiles (`<1e-6` FP32 parity).
+    """
+    device, dtype = theta.device, theta.dtype
+    xs = (torch.arange(w, device=device, dtype=dtype) + 0.5) * (2.0 / w) - 1.0
+    ys = (torch.arange(h, device=device, dtype=dtype) + 0.5) * (2.0 / h) - 1.0
+    gx = (
+        theta[:, 0, 0].view(-1, 1, 1) * xs.view(1, 1, w)
+        + theta[:, 0, 1].view(-1, 1, 1) * ys.view(1, h, 1)
+        + theta[:, 0, 2].view(-1, 1, 1)
+    )
+    gy = (
+        theta[:, 1, 0].view(-1, 1, 1) * xs.view(1, 1, w)
+        + theta[:, 1, 1].view(-1, 1, 1) * ys.view(1, h, 1)
+        + theta[:, 1, 2].view(-1, 1, 1)
+    )
+    return torch.stack([gx, gy], dim=-1)
+
+
+def _pre_resize_vos_tensors(
+    frames: torch.Tensor,
+    masks: torch.Tensor,
+    ignore: torch.Tensor | None,
+    distractor: torch.Tensor | None,
+    target_hw: int | None,
+    min_prompt_pixels: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, int]:
+    """Tiny-preserving pre-augmentation spatial downsample on `_copy_stream` (runs outside compiled aug core)."""
+    bsz, t_len, _, h, w = frames.shape
+    if target_hw is None or int(target_hw) <= 0:
+        return frames, masks, ignore, distractor, int(min_prompt_pixels)
+    th = int(target_hw)
+    if th == h and th == w:
+        return frames, masks, ignore, distractor, int(min_prompt_pixels)
+    orig_h = h
+    frames = F.interpolate(
+        frames.reshape(bsz * t_len, 3, h, w),
+        size=(th, th),
+        mode="bilinear",
+        align_corners=False,
+        antialias=True,
+    ).reshape(bsz, t_len, 3, th, th)
+    m4 = masks.reshape(bsz * t_len, 1, h, w)
+    if h % th == 0 and w % th == 0:
+        k = h // th
+        m_avg = F.avg_pool2d(m4, kernel_size=k, stride=k)
+        m_mx = F.max_pool2d(m4, kernel_size=k, stride=k)
+    else:
+        m_avg = F.interpolate(m4, size=(th, th), mode="area")
+        m_mx = F.adaptive_max_pool2d(m4, (th, th))
+    keep_avg = m_avg >= 0.25
+    lost_target = (m_mx.amax(dim=(-2, -1), keepdim=True) > 0.5) & (
+        keep_avg.sum(dim=(-2, -1), keepdim=True) < 0.5
+    )
+    masks = torch.where(lost_target, m_mx > 0.5, keep_avg).to(dtype=torch.float32).reshape(
+        bsz, t_len, 1, th, th
+    )
+    if ignore is not None:
+        i4 = ignore.reshape(bsz * t_len, 1, h, w)
+        if h % th == 0 and w % th == 0:
+            k = h // th
+            ignore = (F.max_pool2d(i4, kernel_size=k, stride=k) > 0.5).to(dtype=torch.float32).reshape(
+                bsz, t_len, 1, th, th
+            )
+        else:
+            ignore = (F.adaptive_max_pool2d(i4, (th, th)) > 0.5).to(dtype=torch.float32).reshape(
+                bsz, t_len, 1, th, th
+            )
+    if distractor is not None:
+        d4 = distractor.reshape(bsz * t_len, 1, h, w)
+        if h % th == 0 and w % th == 0:
+            k = h // th
+            distractor = (F.max_pool2d(d4, kernel_size=k, stride=k) > 0.5).to(dtype=torch.float32).reshape(
+                bsz, t_len, 1, th, th
+            )
+        else:
+            distractor = (F.adaptive_max_pool2d(d4, (th, th)) > 0.5).to(dtype=torch.float32).reshape(
+                bsz, t_len, 1, th, th
+            )
+    new_min_px = max(2, int(round(float(min_prompt_pixels) * (float(th) / max(1.0, float(orig_h))) ** 2)))
+    return frames, masks, ignore, distractor, new_min_px
 
 
 def gpu_vos_augment(
@@ -715,6 +879,9 @@ def gpu_vos_augment(
     tiny_zoom_in_prob: float = 0.0,
     tiny_zoom_in_scale_range: tuple[float, float] = (1.35, 1.80),
     tiny_zoom_in_area_range: tuple[float, float] = (0.0002, 0.025),
+    scale_jitter_prob: float = 0.0,
+    scale_jitter_range: tuple[float, float] = (0.70, 1.65),
+    zoom_out_mean_pad: bool = False,
     aniso_ar_prob: float = 0.0,
     aniso_ar_range: tuple[float, float] = (0.88, 1.14),
     anchor_swap_prob: float = 0.0,
@@ -728,99 +895,69 @@ def gpu_vos_augment(
     generator: torch.Generator | None = None,
     distractor_bool: torch.Tensor | None = None,
     return_distractor: bool = False,
+    probs_tensor: torch.Tensor | None = None,
+    min_prompt_pixels_tensor: torch.Tensor | None = None,
+    pre_converted: bool = False,
 ) -> tuple[Any, ...]:
     """Consistent batched RGB+mask augmentations & ImageNet normalization on GPU (or CPU).
 
     100% branchless with zero CUDA D2H synchronizations. Supports a zero-ignore fast path
     (`ignore_bool=None` skips all ignore allocations & warps and returns `None`), plus
-    optional pre-augmentation downsampling (`target_hw`) directly on `_copy_stream` and
+    optional pre-augmentation downsampling (`target_hw`) directly on `_copy_stream`,
+    Gen 8B causal all-size `scale_jitter` (`(0.70, 1.65)`) + ghost-reflection-free
+    `zoom_out_mean_pad`, zero-recompile `probs_tensor` compilation support, and
     exact geometric/temporal tracking for optional same-video sibling `distractor_bool`.
-
-    Inputs:
-      - `rgb_u8`:      `(B, T, H, W, 3)` uint8 in `[0, 255]`
-      - `masks_f32`:   `(B, T, H, W)` float32 in `{0, 1}`
-      - `valid_bool`:  `(B, T)` bool
-      - `ignore_bool`: `(B, T, H, W)` bool, or `None`
-      - `distractor_bool`: optional `(B, T, H, W)` bool sibling distractor union, or `None`
-
-    Returns:
-      - `frames`:      `(B, T, 3, H_out, W_out)` normalized in `dtype`
-      - `masks_out`:   `(B, T, 1, H_out, W_out)` float32 `{0, 1}` (guaranteed non-empty at `t = 0` when input is non-empty)
-      - `valid_out`:   `(B, T)` bool
-      - `ignore_out`:  `(B, T, 1, H_out, W_out)` bool, or `None` when `ignore_bool is None`
-      - `distractor_out` (only when `return_distractor=True`): `(B, T, 1, H_out, W_out)` bool, or `None`
     """
-    bsz, t_len, h, w, _ = rgb_u8.shape
     device = rgb_u8.device
-
-    # Convert to (B, T, 3, H, W) float32 in [0, 1] for clean photometric/geometric ops
-    frames = rgb_u8.permute(0, 1, 4, 2, 3).contiguous().to(dtype=torch.float32).mul_(1.0 / 255.0)
-    masks = masks_f32.unsqueeze(2)  # (B, T, 1, H, W)
-    ignore: torch.Tensor | None = (
-        ignore_bool.unsqueeze(2).to(dtype=torch.float32) if ignore_bool is not None else None
-    )
-    distractor: torch.Tensor | None = (
-        distractor_bool.unsqueeze(2).to(dtype=torch.float32) if distractor_bool is not None else None
-    )
+    if pre_converted:
+        frames = rgb_u8
+        masks = masks_f32
+        ignore = ignore_bool
+        distractor = distractor_bool
+        bsz, t_len, _, h, w = frames.shape
+    else:
+        bsz, t_len, h, w, _ = rgb_u8.shape
+        frames = rgb_u8.permute(0, 1, 4, 2, 3).contiguous().to(dtype=torch.float32).mul_(1.0 / 255.0)
+        masks = masks_f32.unsqueeze(2)  # (B, T, 1, H, W)
+        ignore = (
+            ignore_bool.unsqueeze(2).to(dtype=torch.float32) if ignore_bool is not None else None
+        )
+        distractor = (
+            distractor_bool.unsqueeze(2).to(dtype=torch.float32) if distractor_bool is not None else None
+        )
     valid = valid_bool
 
-    # Optional pre-augmentation tiny-preserving resize directly on `_copy_stream` (1.78x-4.0x lower Stage-1 bandwidth!)
-    if target_hw is not None and int(target_hw) > 0:
-        th = int(target_hw)
-        if th != h or th != w:
-            orig_h = h
-            frames = F.interpolate(
-                frames.reshape(bsz * t_len, 3, h, w),
-                size=(th, th),
-                mode="bilinear",
-                align_corners=False,
-                antialias=True,
-            ).reshape(bsz, t_len, 3, th, th)
-            m4 = masks.reshape(bsz * t_len, 1, h, w)
-            if h % th == 0 and w % th == 0:
-                k = h // th
-                m_avg = F.avg_pool2d(m4, kernel_size=k, stride=k)
-                m_mx = F.max_pool2d(m4, kernel_size=k, stride=k)
-            else:
-                m_avg = F.interpolate(m4, size=(th, th), mode="area")
-                m_mx = F.adaptive_max_pool2d(m4, (th, th))
-            keep_avg = m_avg >= 0.25
-            lost_target = (m_mx.amax(dim=(-2, -1), keepdim=True) > 0.5) & (
-                keep_avg.sum(dim=(-2, -1), keepdim=True) < 0.5
-            )
-            masks = torch.where(lost_target, m_mx > 0.5, keep_avg).to(dtype=torch.float32).reshape(
-                bsz, t_len, 1, th, th
-            )
-            if ignore is not None:
-                i4 = ignore.reshape(bsz * t_len, 1, h, w)
-                if h % th == 0 and w % th == 0:
-                    k = h // th
-                    ignore = (F.max_pool2d(i4, kernel_size=k, stride=k) > 0.5).to(dtype=torch.float32).reshape(
-                        bsz, t_len, 1, th, th
-                    )
-                else:
-                    ignore = (F.adaptive_max_pool2d(i4, (th, th)) > 0.5).to(dtype=torch.float32).reshape(
-                        bsz, t_len, 1, th, th
-                    )
-            if distractor is not None:
-                d4 = distractor.reshape(bsz * t_len, 1, h, w)
-                if h % th == 0 and w % th == 0:
-                    k = h // th
-                    distractor = (F.max_pool2d(d4, kernel_size=k, stride=k) > 0.5).to(dtype=torch.float32).reshape(
-                        bsz, t_len, 1, th, th
-                    )
-                else:
-                    distractor = (F.adaptive_max_pool2d(d4, (th, th)) > 0.5).to(dtype=torch.float32).reshape(
-                        bsz, t_len, 1, th, th
-                    )
-            h, w = th, th
-            min_prompt_pixels = max(2, int(round(float(min_prompt_pixels) * (float(th) / max(1.0, float(orig_h))) ** 2)))
+    # Optional pre-augmentation tiny-preserving resize directly on `_copy_stream`
+    if not pre_converted and target_hw is not None and int(target_hw) > 0:
+        frames, masks, ignore, distractor, min_prompt_pixels = _pre_resize_vos_tensors(
+            frames, masks, ignore, distractor, target_hw, min_prompt_pixels
+        )
+        h, w = frames.shape[-2], frames.shape[-1]
+
+    min_px_eff: float | torch.Tensor = (
+        min_prompt_pixels_tensor if min_prompt_pixels_tensor is not None else float(min_prompt_pixels)
+    )
+    p_hflip: float | torch.Tensor = probs_tensor[0] if probs_tensor is not None else float(hflip_prob)
+    p_aff: float | torch.Tensor = probs_tensor[1] if probs_tensor is not None else float(affine_prob)
+    p_cj: float | torch.Tensor = probs_tensor[2] if probs_tensor is not None else float(color_jitter_prob)
+    p_rev: float | torch.Tensor = probs_tensor[3] if probs_tensor is not None else float(temporal_reverse_prob)
+    p_occ: float | torch.Tensor = probs_tensor[4] if probs_tensor is not None else float(occ_aug_prob)
+    p_cp: float | torch.Tensor = probs_tensor[5] if probs_tensor is not None else float(copy_paste_prob)
+    p_hd: float | torch.Tensor = probs_tensor[6] if probs_tensor is not None else float(hard_distractor_prob)
+    p_tz: float | torch.Tensor = probs_tensor[7] if probs_tensor is not None else float(tiny_zoom_prob)
+    p_zi: float | torch.Tensor = probs_tensor[8] if probs_tensor is not None else float(tiny_zoom_in_prob)
+    p_sj: float | torch.Tensor = probs_tensor[9] if probs_tensor is not None else float(scale_jitter_prob)
+    p_ar: float | torch.Tensor = probs_tensor[10] if probs_tensor is not None else float(aniso_ar_prob)
+    p_as: float | torch.Tensor = probs_tensor[11] if probs_tensor is not None else float(anchor_swap_prob)
+    p_ts: float | torch.Tensor = probs_tensor[12] if probs_tensor is not None else float(temporal_stride_prob)
+    p_pfd: float | torch.Tensor = probs_tensor[13] if probs_tensor is not None else float(frame_photo_drift_prob)
+    p_bl: float | torch.Tensor = probs_tensor[14] if probs_tensor is not None else float(frame_blur_prob)
 
     if training:
         # 1a. Optional temporal reversal (ONLY on clips where frame T-1 is valid & >= min_prompt_pixels)
         if temporal_reverse_prob > 0.0 and t_len > 1:
-            last_ok = valid[:, -1] & (masks[:, -1].sum(dim=(1, 2, 3)) >= min_prompt_pixels)
-            rev_draw = torch.rand((bsz,), device=device, generator=generator) < temporal_reverse_prob
+            last_ok = valid[:, -1] & (masks[:, -1].sum(dim=(1, 2, 3)) >= min_px_eff)
+            rev_draw = torch.rand((bsz,), device=device, generator=generator) < p_rev
             do_rev = last_ok & rev_draw
             m5 = do_rev.view(bsz, 1, 1, 1, 1)
             m2 = do_rev.view(bsz, 1)
@@ -834,13 +971,13 @@ def gpu_vos_augment(
 
         # 1b. Optional Random-Anchor Swap (promote a valid visible t>=1 frame to t=0, order by |t - anchor|)
         if anchor_swap_prob > 0.0 and t_len > 2:
-            frame_ok = valid & (masks.sum(dim=(2, 3, 4)) >= min_prompt_pixels)  # (B, T)
+            frame_ok = valid & (masks.sum(dim=(2, 3, 4)) >= min_px_eff)  # (B, T)
             cand_scores = torch.rand((bsz, t_len), device=device, generator=generator)
             cand_scores = torch.where(frame_ok, cand_scores, torch.full_like(cand_scores, -1.0))
             cand_scores[:, 0] = -2.0  # force candidate anchor from t >= 1
             best_score, anchor_t = cand_scores.max(dim=1)  # (B,)
             do_swap = (best_score >= 0.0) & (
-                torch.rand((bsz,), device=device, generator=generator) < anchor_swap_prob
+                torch.rand((bsz,), device=device, generator=generator) < p_as
             )
             t_idx = torch.arange(t_len, device=device).view(1, t_len).expand(bsz, t_len)
             anc_b = anchor_t.view(bsz, 1)
@@ -867,7 +1004,7 @@ def gpu_vos_augment(
 
         # 1c. Optional Temporal Stride: legacy 2x ping-pong OR Gen 6 (`R6-2`) 3-way jump mixture (preserving t=0)
         if temporal_stride_prob > 0.0 and t_len >= 4:
-            do_stride = torch.rand((bsz,), device=device, generator=generator) < temporal_stride_prob
+            do_stride = torch.rand((bsz,), device=device, generator=generator) < p_ts
             pp_key = (device, t_len)
             if temporal_stride_v2:
                 s2_tbl = _STRIDE_V2_PERM_CACHE.get(pp_key)
@@ -915,12 +1052,40 @@ def gpu_vos_augment(
             if distractor is not None:
                 distractor = distractor.gather(1, p5_m)
 
-        # 2 & 3. Fused Horizontal Flip + Random Affine + Small-Object Zoom-Out + Gen 6 (`R6-3`) Tiny Zoom-In & Aniso AR
-        if affine_prob > 0.0 or tiny_zoom_prob > 0.0 or tiny_zoom_in_prob > 0.0 or aniso_ar_prob > 0.0:
+        # 2 & 3. Fused Horizontal Flip + 4-Way Priority Cascade (tiny_zoom -> tiny_zoom_in -> scale_jitter -> affine) + Aniso AR
+        if (
+            affine_prob > 0.0
+            or tiny_zoom_prob > 0.0
+            or tiny_zoom_in_prob > 0.0
+            or scale_jitter_prob > 0.0
+            or aniso_ar_prob > 0.0
+        ):
+            m0_hw = masks[:, 0, 0]  # (B, H, W)
+            m0_area_px = m0_hw.sum(dim=(-2, -1))
+            m0_area_frac = m0_area_px / float(max(1, h * w)) if not torch.compiler.is_compiling() else (
+                m0_area_px / (masks.new_tensor(1.0) * (h * w)).clamp(min=1.0)
+            )
+            is_small_t0 = (m0_area_px < 256.0) | (m0_area_frac < 0.005)
+
             if affine_prob > 0.0:
-                do_aff = torch.rand((bsz,), device=device, generator=generator) < affine_prob
-                s_lo, s_hi = scale_range
-                scales = torch.empty((bsz,), device=device).uniform_(s_lo, s_hi, generator=generator)
+                do_aff = torch.rand((bsz,), device=device, generator=generator) < p_aff
+                s_lo, s_hi = float(scale_range[0]), float(scale_range[1])
+                if scale_jitter_prob > 0.0:
+                    # Gen 8B (`#763` §2.2): tiny-t0 zoom-out guard protects <256px / <0.5% targets from shrinking!
+                    eff_aff_lo = torch.where(
+                        is_small_t0,
+                        torch.full((bsz,), max(1.0, s_lo), device=device),
+                        torch.full((bsz,), s_lo, device=device),
+                    )
+                    eff_aff_hi = torch.where(
+                        is_small_t0,
+                        torch.full((bsz,), max(1.0, s_hi), device=device),
+                        torch.full((bsz,), s_hi, device=device),
+                    )
+                    u_aff = torch.rand((bsz,), device=device, generator=generator)
+                    scales = eff_aff_lo + u_aff * (eff_aff_hi - eff_aff_lo).clamp(min=0.0)
+                else:
+                    scales = torch.empty((bsz,), device=device).uniform_(s_lo, s_hi, generator=generator)
                 angles_rad = (
                     torch.empty((bsz,), device=device).uniform_(
                         -max_rotation_deg, max_rotation_deg, generator=generator
@@ -932,23 +1097,24 @@ def gpu_vos_augment(
                 scales = torch.ones((bsz,), device=device)
                 angles_rad = torch.zeros((bsz,), device=device)
 
+            # Priority 1: Large-object synthetic zoom-out (`tiny_zoom_prob`, (0.35, 0.55))
             do_tiny = torch.zeros((bsz,), dtype=torch.bool, device=device)
             if tiny_zoom_prob > 0.0:
                 m_area_frac = masks.mean(dim=(1, 2, 3, 4))  # (B,)
                 do_tiny = (
-                    torch.rand((bsz,), device=device, generator=generator) < tiny_zoom_prob
+                    torch.rand((bsz,), device=device, generator=generator) < p_tz
                 ) & (m_area_frac >= float(tiny_zoom_min_area_frac))
                 tz_lo, tz_hi = tiny_zoom_scale_range
                 tiny_scales = torch.empty((bsz,), device=device).uniform_(tz_lo, tz_hi, generator=generator)
                 scales = torch.where(do_tiny, tiny_scales, scales)
                 do_aff = do_aff | do_tiny
 
+            # Priority 2: Tiny-object zoom-in (`tiny_zoom_in_prob`, (1.35, 1.80) on area <= 2.5%)
             do_zoom_in = torch.zeros((bsz,), dtype=torch.bool, device=device)
             if tiny_zoom_in_prob > 0.0:
-                m0_area_frac = masks[:, 0].mean(dim=(1, 2, 3))  # (B,)
                 zi_a_lo, zi_a_hi = float(tiny_zoom_in_area_range[0]), float(tiny_zoom_in_area_range[1])
                 do_zoom_in = (
-                    (torch.rand((bsz,), device=device, generator=generator) < float(tiny_zoom_in_prob))
+                    (torch.rand((bsz,), device=device, generator=generator) < p_zi)
                     & (m0_area_frac >= zi_a_lo)
                     & (m0_area_frac <= zi_a_hi)
                     & (~do_tiny)
@@ -958,8 +1124,36 @@ def gpu_vos_augment(
                 scales = torch.where(do_zoom_in, zi_scales, scales)
                 do_aff = do_aff | do_zoom_in
 
+            # Priority 3 (Gen 8B R14 `#763`): Causal all-size ROI Scale-Jitter (`scale_jitter_prob=0.25`, (0.70, 1.65))
+            do_sj = torch.zeros((bsz,), dtype=torch.bool, device=device)
+            do_sj_zoom_in = torch.zeros((bsz,), dtype=torch.bool, device=device)
+            if scale_jitter_prob > 0.0:
+                do_sj = (
+                    (torch.rand((bsz,), device=device, generator=generator) < p_sj)
+                    & (~do_tiny)
+                    & (~do_zoom_in)
+                )
+                sj_lo, sj_hi = float(scale_jitter_range[0]), float(scale_jitter_range[1])
+                eff_sj_lo = torch.where(
+                    is_small_t0,
+                    torch.full((bsz,), max(1.0, sj_lo), device=device),
+                    torch.full((bsz,), sj_lo, device=device),
+                )
+                eff_sj_hi = torch.where(
+                    is_small_t0,
+                    torch.full((bsz,), max(1.0, sj_hi), device=device),
+                    torch.full((bsz,), sj_hi, device=device),
+                )
+                u_sj = torch.rand((bsz,), device=device, generator=generator)
+                sj_scales = eff_sj_lo + u_sj * (eff_sj_hi - eff_sj_lo).clamp(min=0.0)
+                scales = torch.where(do_sj, sj_scales, scales)
+                do_sj_zoom_in = do_sj & (sj_scales > 1.0)
+                # Keep rotation 0 deg on causal ROI-Zoom close-ups (matching R14 a0fd570)
+                angles_rad = torch.where(do_sj_zoom_in, torch.zeros_like(angles_rad), angles_rad)
+                do_aff = do_aff | do_sj
+
             if aniso_ar_prob > 0.0:
-                do_ar = torch.rand((bsz,), device=device, generator=generator) < float(aniso_ar_prob)
+                do_ar = torch.rand((bsz,), device=device, generator=generator) < p_ar
                 ar_lo, ar_hi = max(0.25, float(aniso_ar_range[0])), float(aniso_ar_range[1])
                 log_ar = torch.empty((bsz,), device=device).uniform_(
                     math.log(ar_lo), math.log(ar_hi), generator=generator
@@ -984,23 +1178,50 @@ def gpu_vos_augment(
             tx = torch.empty((bsz,), device=device).uniform_(-1.0, 1.0, generator=generator) * max_shift
             ty = torch.empty((bsz,), device=device).uniform_(-1.0, 1.0, generator=generator) * max_shift
 
-            if tiny_zoom_in_prob > 0.0:
-                # Target-centered zoom-in around t=0 centroid clamped inside [-1, 1] (zero border artifacts!)
-                coord_key_zi = (device, h, w)
-                coords_zi = _SPATIAL_COORD_CACHE.get(coord_key_zi)
-                if coords_zi is None:
-                    coords_zi = (
-                        torch.arange(h, device=device, dtype=torch.float32).view(1, 1, h),
-                        torch.arange(w, device=device, dtype=torch.float32).view(1, 1, w),
-                    )
-                    _SPATIAL_COORD_CACHE[coord_key_zi] = coords_zi
-                ys_zi, xs_zi = coords_zi
-                m0_hw_zi = masks[:, 0, 0]  # (B, H, W)
-                m0_mass_zi = m0_hw_zi.sum(dim=(-2, -1)).clamp(min=1.0)
-                cy_px_zi = (m0_hw_zi.sum(dim=-1) * ys_zi.view(1, h)).sum(dim=-1) / m0_mass_zi
-                cx_px_zi = (m0_hw_zi.sum(dim=-2) * xs_zi.view(1, w)).sum(dim=-1) / m0_mass_zi
-                cx_norm_zi = (cx_px_zi + 0.5) * (2.0 / float(w)) - 1.0
-                cy_norm_zi = (cy_px_zi + 0.5) * (2.0 / float(h)) - 1.0
+            do_target_center = do_zoom_in | do_sj_zoom_in
+            if scale_jitter_prob > 0.0:
+                # Causal t=0 bbox-preserving target-centered translation for BOTH do_zoom_in & do_sj_zoom_in!
+                ys_zi, xs_zi = _get_spatial_coords(device, h, w)
+                m0_mass = m0_area_px.clamp(min=1.0)
+                cy_px = (m0_hw.sum(dim=-1) * ys_zi.view(1, h)).sum(dim=-1) / m0_mass
+                cx_px = (m0_hw.sum(dim=-2) * xs_zi.view(1, w)).sum(dim=-1) / m0_mass
+                cx_n = (cx_px + 0.5) * (2.0 / w) - 1.0
+                cy_n = (cy_px + 0.5) * (2.0 / h) - 1.0
+                row_has = m0_hw.amax(dim=-1) > 0.5
+                col_has = m0_hw.amax(dim=-2) > 0.5
+                ys_row = ys_zi.view(1, h)
+                xs_col = xs_zi.view(1, w)
+                z_row = torch.zeros_like(ys_row)
+                z_col = torch.zeros_like(xs_col)
+                y_min_n = (torch.where(row_has, ys_row, z_row + (h - 1)).amin(dim=-1) + 0.5) * (2.0 / h) - 1.0
+                y_max_n = (torch.where(row_has, ys_row, z_row).amax(dim=-1) + 0.5) * (2.0 / h) - 1.0
+                x_min_n = (torch.where(col_has, xs_col, z_col + (w - 1)).amin(dim=-1) + 0.5) * (2.0 / w) - 1.0
+                x_max_n = (torch.where(col_has, xs_col, z_col).amax(dim=-1) + 0.5) * (2.0 / w) - 1.0
+
+                lim_x = (1.0 - inv_sx).clamp(min=0.0)
+                lim_y = (1.0 - inv_sy).clamp(min=0.0)
+                bb_lo_x = torch.maximum(-lim_x, x_max_n - inv_sx)
+                bb_hi_x = torch.minimum(lim_x, x_min_n + inv_sx)
+                bb_lo_y = torch.maximum(-lim_y, y_max_n - inv_sy)
+                bb_hi_y = torch.minimum(lim_y, y_min_n + inv_sy)
+                fit_x = bb_lo_x <= bb_hi_x
+                fit_y = bb_lo_y <= bb_hi_y
+
+                j_mag = torch.where(do_zoom_in, torch.full((bsz,), 0.10, device=device), torch.full((bsz,), 0.15, device=device))
+                jx = torch.empty((bsz,), device=device).uniform_(-1.0, 1.0, generator=generator) * j_mag
+                jy = torch.empty((bsz,), device=device).uniform_(-1.0, 1.0, generator=generator) * j_mag
+                tx_c = torch.where(fit_x, (cx_n + jx).clamp(bb_lo_x, bb_hi_x), (cx_n + jx).clamp(-lim_x, lim_x))
+                ty_c = torch.where(fit_y, (cy_n + jy).clamp(bb_lo_y, bb_hi_y), (cy_n + jy).clamp(-lim_y, lim_y))
+                tx = torch.where(do_target_center, tx_c, tx)
+                ty = torch.where(do_target_center, ty_c, ty)
+            elif tiny_zoom_in_prob > 0.0:
+                # Legacy bit-exact target-centered zoom-in when scale_jitter_prob == 0.0
+                ys_zi, xs_zi = _get_spatial_coords(device, h, w)
+                m0_mass_zi = m0_area_px.clamp(min=1.0)
+                cy_px_zi = (m0_hw.sum(dim=-1) * ys_zi.view(1, h)).sum(dim=-1) / m0_mass_zi
+                cx_px_zi = (m0_hw.sum(dim=-2) * xs_zi.view(1, w)).sum(dim=-1) / m0_mass_zi
+                cx_norm_zi = (cx_px_zi + 0.5) * (2.0 / w) - 1.0
+                cy_norm_zi = (cy_px_zi + 0.5) * (2.0 / h) - 1.0
                 lim_x_zi = (1.0 - inv_sx).clamp(min=0.0)
                 lim_y_zi = (1.0 - inv_sy).clamp(min=0.0)
                 jx_zi = torch.empty((bsz,), device=device).uniform_(-0.10, 0.10, generator=generator)
@@ -1021,13 +1242,13 @@ def gpu_vos_augment(
 
             # Fold horizontal flip directly into affine theta (keeps target-centered tx exact under flip!)
             if hflip_prob > 0.0:
-                do_flip = torch.rand((bsz,), device=device, generator=generator) < hflip_prob
+                do_flip = torch.rand((bsz,), device=device, generator=generator) < p_hflip
                 flip_sign = torch.where(do_flip, torch.full((bsz,), -1.0, device=device), eye_c)
             else:
                 do_flip = torch.zeros((bsz,), dtype=torch.bool, device=device)
                 flip_sign = eye_c
 
-            tx_eff = torch.where(do_zoom_in, tx, flip_sign * tx)
+            tx_eff = torch.where(do_target_center, tx, flip_sign * tx)
             theta = torch.stack(
                 [
                     torch.stack([flip_sign * cos_ax, -sin_ax, tx_eff], dim=-1),
@@ -1036,19 +1257,25 @@ def gpu_vos_augment(
                 dim=1,
             )  # (B, 2, 3)
 
-            grid_base = F.affine_grid(theta, size=(bsz, 1, h, w), align_corners=False)  # (B, H, W, 2)
+            grid_base = _affine_grid_2d(theta, h, w)  # (B, H, W, 2)
             m0_warped = F.grid_sample(
                 masks[:, 0], grid_base, mode="nearest", padding_mode="zeros", align_corners=False
             )
-            keep_warp = (do_aff | do_flip) & (m0_warped.sum(dim=(1, 2, 3)) >= min_prompt_pixels)
+            keep_warp = (do_aff | do_flip) & (m0_warped.sum(dim=(1, 2, 3)) >= min_px_eff)
             grid_bt = grid_base.unsqueeze(1).expand(bsz, t_len, h, w, 2).reshape(bsz * t_len, h, w, 2)
+            # Gen 8B (`#763` Gap 3): border+OOB ImageNet-mean RGB fill eliminates reflected ghost targets/siblings!
+            pad_mode_rgb = "border" if zoom_out_mean_pad else "reflection"
             f_warped = F.grid_sample(
                 frames.reshape(bsz * t_len, 3, h, w),
                 grid_bt,
                 mode="bilinear",
-                padding_mode="reflection",
+                padding_mode=pad_mode_rgb,
                 align_corners=False,
             ).reshape(bsz, t_len, 3, h, w)
+            if zoom_out_mean_pad:
+                oob = ((grid_base[..., 0].abs() > 1.0) | (grid_base[..., 1].abs() > 1.0)).view(bsz, 1, 1, h, w)
+                mean_z, _ = _get_imagenet_norm(device)
+                f_warped = torch.where(oob, mean_z, f_warped)
             m_warped = F.grid_sample(
                 masks.reshape(bsz * t_len, 1, h, w),
                 grid_bt,
@@ -1078,7 +1305,7 @@ def gpu_vos_augment(
                 ).reshape(bsz, t_len, 1, h, w)
                 distractor = torch.where(k5, d_warped, distractor)
         elif hflip_prob > 0.0:
-            do_flip = torch.rand((bsz,), device=device, generator=generator) < hflip_prob
+            do_flip = torch.rand((bsz,), device=device, generator=generator) < p_hflip
             m5 = do_flip.view(bsz, 1, 1, 1, 1)
             frames = torch.where(m5, frames.flip(dims=(-1,)), frames)
             masks = torch.where(m5, masks.flip(dims=(-1,)), masks)
@@ -1089,7 +1316,7 @@ def gpu_vos_augment(
 
         # 4. Optional Same-Batch Dynamic Copy-Paste Distractors (donor (b+1)%B; t=0 prompt strictly untouched!)
         if copy_paste_prob > 0.0 and bsz > 1:
-            do_cp = torch.rand((bsz,), device=device, generator=generator) < copy_paste_prob
+            do_cp = torch.rand((bsz,), device=device, generator=generator) < p_cp
             donor_f = torch.roll(frames, shifts=-1, dims=0)
             donor_m = torch.roll(masks, shifts=-1, dims=0)
 
@@ -1105,7 +1332,7 @@ def gpu_vos_augment(
                 ],
                 dim=1,
             )
-            grid_cp = F.affine_grid(theta_cp, size=(bsz, 1, h, w), align_corners=False)
+            grid_cp = _affine_grid_2d(theta_cp, h, w)
             grid_cp_bt = grid_cp.unsqueeze(1).expand(bsz, t_len, h, w, 2).reshape(bsz * t_len, h, w, 2)
             d_f = F.grid_sample(
                 donor_f.reshape(bsz * t_len, 3, h, w),
@@ -1147,7 +1374,7 @@ def gpu_vos_augment(
 
         # 4b. Gen 5 (`R5-2`) Self-Clone ("Evil Twin") Hard Distractor Copy-Paste (t=0 mask strictly invariant!)
         if hard_distractor_prob > 0.0:
-            do_twin = torch.rand((bsz,), device=device, generator=generator) < hard_distractor_prob
+            do_twin = torch.rand((bsz,), device=device, generator=generator) < p_hd
             theta_ang = torch.empty((bsz,), device=device).uniform_(0.0, 2.0 * math.pi, generator=generator)
             rad_tw = torch.empty((bsz,), device=device).uniform_(0.20, 0.42, generator=generator)
             tx0_tw = rad_tw * torch.cos(theta_ang)
@@ -1177,7 +1404,7 @@ def gpu_vos_augment(
                 ],
                 dim=1,
             )  # (B*T, 2, 3)
-            grid_tw = F.affine_grid(theta_tw, size=(bsz * t_len, 1, h, w), align_corners=False)
+            grid_tw = _affine_grid_2d(theta_tw, h, w)
             twin_f = F.grid_sample(
                 frames.reshape(bsz * t_len, 3, h, w),
                 grid_tw,
@@ -1225,7 +1452,7 @@ def gpu_vos_augment(
             occ_aug_mode is not None and str(occ_aug_mode).strip().lower() in ("v2", "v2_3way", "3way")
         )
         if occ_aug_prob > 0.0 and t_len > 1:
-            do_occ_clip = torch.rand((bsz,), device=device, generator=generator) < occ_aug_prob
+            do_occ_clip = torch.rand((bsz,), device=device, generator=generator) < p_occ
             k_lo = max(1, min(int(occ_min_frames), t_len - 1))
             k_hi = max(k_lo, min(int(occ_max_frames), t_len - 1))
             k_run = torch.randint(k_lo, k_hi + 1, (bsz, 1), device=device, generator=generator)
@@ -1244,19 +1471,13 @@ def gpu_vos_augment(
             m_hw = masks[:, :, 0]
             row_has = m_hw.amax(dim=-1) > 0.5  # (B, T, H)
             col_has = m_hw.amax(dim=-2) > 0.5  # (B, T, W)
-            coord_key = (device, h, w)
-            coords = _SPATIAL_COORD_CACHE.get(coord_key)
-            if coords is None:
-                coords = (
-                    torch.arange(h, device=device, dtype=torch.float32).view(1, 1, h),
-                    torch.arange(w, device=device, dtype=torch.float32).view(1, 1, w),
-                )
-                _SPATIAL_COORD_CACHE[coord_key] = coords
-            ys, xs = coords
-            y_min = torch.where(row_has, ys, torch.full_like(ys, float(h))).amin(dim=-1)
-            y_max = torch.where(row_has, ys, torch.full_like(ys, -1.0)).amax(dim=-1)
-            x_min = torch.where(col_has, xs, torch.full_like(xs, float(w))).amin(dim=-1)
-            x_max = torch.where(col_has, xs, torch.full_like(xs, -1.0)).amax(dim=-1)
+            ys, xs = _get_spatial_coords(device, h, w)
+            z_ys = torch.zeros_like(ys)
+            z_xs = torch.zeros_like(xs)
+            y_min = torch.where(row_has, ys, z_ys + h).amin(dim=-1)
+            y_max = torch.where(row_has, ys, z_ys - 1.0).amax(dim=-1)
+            x_min = torch.where(col_has, xs, z_xs + w).amin(dim=-1)
+            x_max = torch.where(col_has, xs, z_xs - 1.0).amax(dim=-1)
 
             bh = (y_max - y_min + 1.0).clamp(min=16.0)
             bw = (x_max - x_min + 1.0).clamp(min=16.0)
@@ -1264,10 +1485,12 @@ def gpu_vos_augment(
             m_bot = torch.empty((bsz, t_len), device=device).uniform_(0.15, 0.40, generator=generator) * bh + 6.0
             m_lft = torch.empty((bsz, t_len), device=device).uniform_(0.15, 0.40, generator=generator) * bw + 6.0
             m_rgt = torch.empty((bsz, t_len), device=device).uniform_(0.15, 0.40, generator=generator) * bw + 6.0
-            y0 = (y_min - m_top).clamp(0.0, float(h - 1))
-            y1 = (y_max + m_bot).clamp(0.0, float(h - 1))
-            x0 = (x_min - m_lft).clamp(0.0, float(w - 1))
-            x1 = (x_max + m_rgt).clamp(0.0, float(w - 1))
+            hm1_t = z_ys.new_zeros(()) + (h - 1)
+            wm1_t = z_xs.new_zeros(()) + (w - 1)
+            y0 = torch.minimum((y_min - m_top).clamp(min=0.0), hm1_t)
+            y1 = torch.minimum((y_max + m_bot).clamp(min=0.0), hm1_t)
+            x0 = torch.minimum((x_min - m_lft).clamp(min=0.0), wm1_t)
+            x1 = torch.minimum((x_max + m_rgt).clamp(min=0.0), wm1_t)
 
             in_y = (ys.view(1, 1, h, 1) >= y0.view(bsz, t_len, 1, 1)) & (
                 ys.view(1, 1, h, 1) <= y1.view(bsz, t_len, 1, 1)
@@ -1320,23 +1543,27 @@ def gpu_vos_augment(
                 dm_hw = d_eff_m[:, :, 0]
                 d_row = dm_hw.amax(dim=-1) > 0.5
                 d_col = dm_hw.amax(dim=-2) > 0.5
-                dy_min = torch.where(d_row, ys, torch.full_like(ys, float(h))).amin(dim=-1)
-                dy_max = torch.where(d_row, ys, torch.full_like(ys, -1.0)).amax(dim=-1)
-                dx_min = torch.where(d_col, xs, torch.full_like(xs, float(w))).amin(dim=-1)
-                dx_max = torch.where(d_col, xs, torch.full_like(xs, -1.0)).amax(dim=-1)
+                dy_min = torch.where(d_row, ys, z_ys + h).amin(dim=-1)
+                dy_max = torch.where(d_row, ys, z_ys - 1.0).amax(dim=-1)
+                dx_min = torch.where(d_col, xs, z_xs + w).amin(dim=-1)
+                dx_max = torch.where(d_col, xs, z_xs - 1.0).amax(dim=-1)
                 dbh = (dy_max - dy_min + 1.0).clamp(min=16.0)
                 dbw = (dx_max - dx_min + 1.0).clamp(min=16.0)
 
                 # Target & donor centers in normalized [-1, 1] grid coordinates
                 has_fg_bt = y_max >= y_min
-                cy_t = torch.where(has_fg_bt, 0.5 * (y_min + y_max), torch.full_like(y_min, 0.5 * float(h - 1)))
-                cx_t = torch.where(has_fg_bt, 0.5 * (x_min + x_max), torch.full_like(x_min, 0.5 * float(w - 1)))
+                cy_t = torch.where(has_fg_bt, 0.5 * (y_min + y_max), torch.zeros_like(y_min) + (0.5 * (h - 1)))
+                cx_t = torch.where(has_fg_bt, 0.5 * (x_min + x_max), torch.zeros_like(x_min) + (0.5 * (w - 1)))
                 d_ok_bt = dy_max >= dy_min
-                cy_d = torch.where(d_ok_bt, 0.5 * (dy_min + dy_max), torch.full_like(dy_min, 0.5 * float(h - 1)))
-                cx_d = torch.where(d_ok_bt, 0.5 * (dx_min + dx_max), torch.full_like(dx_min, 0.5 * float(w - 1)))
+                cy_d = torch.where(d_ok_bt, 0.5 * (dy_min + dy_max), torch.zeros_like(dy_min) + (0.5 * (h - 1)))
+                cx_d = torch.where(d_ok_bt, 0.5 * (dx_min + dx_max), torch.zeros_like(dx_min) + (0.5 * (w - 1)))
 
-                inv_wm1 = 2.0 / max(1.0, float(w - 1))
-                inv_hm1 = 2.0 / max(1.0, float(h - 1))
+                if torch.compiler.is_compiling():
+                    inv_wm1 = 2.0 / (w - 1)
+                    inv_hm1 = 2.0 / (h - 1)
+                else:
+                    inv_wm1 = 2.0 / (w - 1) if w > 1 else 2.0
+                    inv_hm1 = 2.0 / (h - 1) if h > 1 else 2.0
                 nx_t = cx_t * inv_wm1 - 1.0
                 ny_t = cy_t * inv_hm1 - 1.0
                 nx_d = cx_d * inv_wm1 - 1.0
@@ -1350,7 +1577,7 @@ def gpu_vos_augment(
                 sw_denom = (0.5 * k_run.to(torch.float32)).clamp(min=1.0)
                 sw_prog = ((t_grid.to(torch.float32) - t_mid) / sw_denom).clamp(-1.0, 1.0)
                 ang_sw = torch.empty((bsz, 1), device=device).uniform_(0.0, 2.0 * math.pi, generator=generator)
-                max_side_n = torch.maximum(bh / float(h), bw / float(w)) * 2.0
+                max_side_n = torch.maximum(bh / h, bw / w) * 2.0
                 des_x = nx_t + torch.cos(ang_sw) * sw_prog * 0.55 * max_side_n
                 des_y = ny_t + torch.sin(ang_sw) * sw_prog * 0.55 * max_side_n
 
@@ -1365,7 +1592,7 @@ def gpu_vos_augment(
                     ],
                     dim=1,
                 )
-                grid_m1 = F.affine_grid(theta_m1, size=(bsz * t_len, 1, h, w), align_corners=False)
+                grid_m1 = _affine_grid_2d(theta_m1, h, w)
                 df_m1 = F.grid_sample(
                     d_eff_f.reshape(bsz * t_len, 3, h, w),
                     grid_m1,
@@ -1404,7 +1631,7 @@ def gpu_vos_augment(
                     ],
                     dim=1,
                 )
-                grid_pan = F.affine_grid(theta_pan, size=(bsz * t_len, 1, h, w), align_corners=False)
+                grid_pan = _affine_grid_2d(theta_pan, h, w)
                 f_pan = F.grid_sample(
                     frames.reshape(bsz * t_len, 3, h, w),
                     grid_pan,
@@ -1424,7 +1651,13 @@ def gpu_vos_augment(
 
                 # --- Mode 3: Scene-Consistent Local Patch Occluder (50% same-clip shifted bg / 50% donor) ---
                 use_same_bg = (torch.rand((bsz,), device=device, generator=generator) < 0.5).view(bsz, 1, 1, 1, 1)
-                same_bg = frames.roll(shifts=(max(1, h // 3), max(1, w // 3)), dims=(-2, -1))
+                if torch.compiler.is_compiling():
+                    sy_r = h // 3
+                    sx_r = w // 3
+                    same_bg = torch.cat([frames[..., -sy_r:, :], frames[..., :-sy_r, :]], dim=-2)
+                    same_bg = torch.cat([same_bg[..., :, -sx_r:], same_bg[..., :, :-sx_r]], dim=-1)
+                else:
+                    same_bg = frames.roll(shifts=(max(1, h // 3), max(1, w // 3)), dims=(-2, -1))
                 patch_src = torch.where(use_same_bg, same_bg, donor_rgb)
                 f_m3 = frames * (1.0 - alpha_occ) + patch_src * alpha_occ
                 m_m3 = torch.zeros_like(masks)
@@ -1460,7 +1693,7 @@ def gpu_vos_augment(
 
         # 6. RGB-only photometric color jitter (branchless, clip-consistent brightness/contrast/sat + mild drift)
         if color_jitter_prob > 0.0:
-            do_cj = torch.rand((bsz,), device=device, generator=generator) < color_jitter_prob
+            do_cj = torch.rand((bsz,), device=device, generator=generator) < p_cj
             bri = torch.empty((bsz, 1, 1, 1, 1), device=device).uniform_(0.80, 1.20, generator=generator)
             con = torch.empty((bsz, 1, 1, 1, 1), device=device).uniform_(0.80, 1.20, generator=generator)
             sat = torch.empty((bsz, 1, 1, 1, 1), device=device).uniform_(0.75, 1.25, generator=generator)
@@ -1478,7 +1711,7 @@ def gpu_vos_augment(
 
         # 6b. Gen 5 (`R5-4`) Per-Frame t>=1 Illumination/Contrast Drift & Mild Motion/Gaussian Blur (t=0 untouched!)
         if frame_photo_drift_prob > 0.0 and t_len > 1:
-            do_pfd = torch.rand((bsz,), device=device, generator=generator) < frame_photo_drift_prob
+            do_pfd = torch.rand((bsz,), device=device, generator=generator) < p_pfd
             g_rgb = torch.empty((bsz, t_len, 3, 1, 1), device=device).uniform_(0.92, 1.08, generator=generator)
             c_fr = torch.empty((bsz, t_len, 1, 1, 1), device=device).uniform_(0.90, 1.10, generator=generator)
             is_prop_t = torch.arange(t_len, device=device).view(1, t_len, 1, 1, 1) >= 1
@@ -1488,7 +1721,7 @@ def gpu_vos_augment(
             frames = torch.where(do_pfd.view(bsz, 1, 1, 1, 1) & is_prop_t, f_pfd, frames)
 
         if frame_blur_prob > 0.0 and t_len > 1:
-            do_bl = torch.rand((bsz,), device=device, generator=generator) < frame_blur_prob
+            do_bl = torch.rand((bsz,), device=device, generator=generator) < p_bl
             max_k_bl = min(3, t_len - 1)
             k_bl = torch.randint(1, max_k_bl + 1, (bsz, 1), device=device, generator=generator)
             bl_scores = torch.rand((bsz, t_len), device=device, generator=generator)
@@ -1502,13 +1735,7 @@ def gpu_vos_augment(
             frames = torch.where(bl_frame_mask.view(bsz, t_len, 1, 1, 1), f_blur, frames)
 
     # ImageNet normalization (device-cached mean/std -> zero per-step H2D alloc) and cast to target dtype
-    norm = _IMAGENET_NORM_CACHE.get(device)
-    if norm is None:
-        mean = torch.tensor(IMAGENET_MEAN, device=device, dtype=torch.float32).view(1, 1, 3, 1, 1)
-        std = torch.tensor(IMAGENET_STD, device=device, dtype=torch.float32).view(1, 1, 3, 1, 1)
-        norm = (mean, std)
-        _IMAGENET_NORM_CACHE[device] = norm
-    mean, std = norm
+    mean, std = _get_imagenet_norm(device)
     frames = ((frames - mean) / std).to(dtype=dtype)
     ignore_out = (ignore > 0.5) if ignore is not None else None
     if return_distractor:
@@ -2099,6 +2326,9 @@ class AsyncVOSBatchPrefetcher:
         hard_distractor_prob: float | None = None,
         tiny_zoom_prob: float | None = None,
         tiny_zoom_in_prob: float | None = None,
+        scale_jitter_prob: float | None = None,
+        scale_jitter_range: tuple[float, float] | None = None,
+        zoom_out_mean_pad: bool | None = None,
         aniso_ar_prob: float | None = None,
         anchor_swap_prob: float | None = None,
         anchor_swap_monotonic: bool | None = None,
@@ -2110,6 +2340,7 @@ class AsyncVOSBatchPrefetcher:
         aug_kwargs: dict[str, Any] | None = None,
         worker_cpus: Sequence[int] | set[int] | None = None,
         load_distractors: bool | None = None,
+        compile_gpu_aug: bool | None = None,
     ) -> None:
         self.loader = loader
         self.device = torch.device(device)
@@ -2137,6 +2368,7 @@ class AsyncVOSBatchPrefetcher:
             ("hard_distractor_prob", hard_distractor_prob),
             ("tiny_zoom_prob", tiny_zoom_prob),
             ("tiny_zoom_in_prob", tiny_zoom_in_prob),
+            ("scale_jitter_prob", scale_jitter_prob),
             ("aniso_ar_prob", aniso_ar_prob),
             ("anchor_swap_prob", anchor_swap_prob),
             ("temporal_stride_prob", temporal_stride_prob),
@@ -2145,6 +2377,10 @@ class AsyncVOSBatchPrefetcher:
         ):
             if v is not None:
                 self.aug_kwargs[k] = float(v)
+        if scale_jitter_range is not None:
+            self.aug_kwargs["scale_jitter_range"] = (float(scale_jitter_range[0]), float(scale_jitter_range[1]))
+        if zoom_out_mean_pad is not None:
+            self.aug_kwargs["zoom_out_mean_pad"] = bool(zoom_out_mean_pad)
         if occ_aug_v2 is not None:
             self.aug_kwargs["occ_aug_v2"] = bool(occ_aug_v2)
         if occ_max_frames is not None:
@@ -2160,6 +2396,36 @@ class AsyncVOSBatchPrefetcher:
             bool(load_distractors)
             if load_distractors is not None
             else bool(getattr(ds, "load_siblings", False))
+        )
+        # Gen 8B (`#770` #4.1): Compile GPU aug core (`dynamic=True`) on real-res CUDA training
+        # to eliminate 10-12 ms main-thread Python dispatch stalls at Stage 1-2 (256^2 / 384^2)!
+        self._compile_gpu_aug: bool = (
+            bool(compile_gpu_aug and self.is_cuda)
+            if compile_gpu_aug is not None
+            else bool(self.is_cuda and self.training and self.augment and ds.height >= 256)
+        )
+        self.compile_gpu_aug: bool = self._compile_gpu_aug
+        self._dataset_has_ignore: bool = bool(
+            any(
+                (int(getattr(sh, "_n_ignore", 0)) > 0) if getattr(sh, "_opened", False) else True
+                for sh in getattr(ds, "shards", ())
+            )
+        )
+        self._ever_enabled_augs: set[str] = self._collect_enabled_augs(
+            self.aug_kwargs, self.prompt_jitter_prob, self.prompt_part_drop_prob
+        )
+        # Always cap compiled morph jitter at radius=3 so 256^2(r=1) -> 384^2(r=2) -> 512^2(r=3) triggers 0 recompiles!
+        self._pj_radius_cap: int = 3
+        self._compiled_aug_fn: Any = None
+        self._compiled_aug_sig: tuple[Any, ...] | None = None
+        self._probs_host_pin: torch.Tensor | None = (
+            torch.zeros((19,), dtype=torch.float32, pin_memory=True) if self._compile_gpu_aug else None
+        )
+        self._probs_host_np: np.ndarray | None = (
+            self._probs_host_pin.numpy() if self._probs_host_pin is not None else None
+        )
+        self._probs_gpu: torch.Tensor | None = (
+            torch.zeros((19,), dtype=torch.float32, device=self.device) if self._compile_gpu_aug else None
         )
         self._slots = [
             _HostSlot(
@@ -2304,6 +2570,134 @@ class AsyncVOSBatchPrefetcher:
         batch.sample_weights.record_stream(stream)
         batch.dataset_ids.record_stream(stream)
 
+    @staticmethod
+    def _collect_enabled_augs(
+        aug_kw: dict[str, Any], pj_prob: float, ppd_prob: float
+    ) -> set[str]:
+        enabled: set[str] = set()
+        defaults = {
+            "hflip_prob": 0.5,
+            "affine_prob": 0.75,
+            "color_jitter_prob": 0.75,
+            "temporal_reverse_prob": 0.25,
+        }
+        for key in _AUG_PROB_IDX:
+            if key == "prompt_jitter_prob":
+                v = float(pj_prob)
+            elif key == "prompt_part_drop_prob":
+                v = float(ppd_prob)
+            else:
+                v = float(aug_kw.get(key, defaults.get(key, 0.0)))
+            if v > 0.0:
+                enabled.add(key)
+        return enabled
+
+    def _get_or_build_compiled_aug(
+        self,
+        aug_kw: dict[str, Any],
+        ever_on: frozenset[str],
+        pj_cap: int,
+        use_ignore: bool,
+        use_distractor: bool,
+    ) -> Any:
+        sj_r = aug_kw.get("scale_jitter_range", (0.70, 1.65))
+        sj_t = (float(sj_r[0]), float(sj_r[1]))
+        sig = (
+            ever_on,
+            bool(aug_kw.get("occ_aug_v2", False)),
+            int(aug_kw.get("occ_max_frames", 3)),
+            bool(aug_kw.get("anchor_swap_monotonic", True)),
+            bool(aug_kw.get("temporal_stride_v2", False)),
+            bool(aug_kw.get("zoom_out_mean_pad", False)),
+            sj_t,
+            int(pj_cap),
+            bool(use_ignore),
+            bool(use_distractor),
+            self.dtype,
+        )
+        if self._compiled_aug_fn is not None and self._compiled_aug_sig == sig:
+            return self._compiled_aug_fn
+
+        static_kw: dict[str, Any] = {
+            "hflip_prob": 1.0 if "hflip_prob" in ever_on else 0.0,
+            "affine_prob": 1.0 if "affine_prob" in ever_on else 0.0,
+            "color_jitter_prob": 1.0 if "color_jitter_prob" in ever_on else 0.0,
+            "temporal_reverse_prob": 1.0 if "temporal_reverse_prob" in ever_on else 0.0,
+            "occ_aug_prob": 1.0 if "occ_aug_prob" in ever_on else 0.0,
+            "occ_aug_v2": bool(aug_kw.get("occ_aug_v2", False)),
+            "occ_max_frames": int(aug_kw.get("occ_max_frames", 3)),
+            "copy_paste_prob": 1.0 if "copy_paste_prob" in ever_on else 0.0,
+            "hard_distractor_prob": 1.0 if "hard_distractor_prob" in ever_on else 0.0,
+            "tiny_zoom_prob": 1.0 if "tiny_zoom_prob" in ever_on else 0.0,
+            "tiny_zoom_in_prob": 1.0 if "tiny_zoom_in_prob" in ever_on else 0.0,
+            "scale_jitter_prob": 1.0 if "scale_jitter_prob" in ever_on else 0.0,
+            "scale_jitter_range": sj_t,
+            "zoom_out_mean_pad": bool(aug_kw.get("zoom_out_mean_pad", False)),
+            "aniso_ar_prob": 1.0 if "aniso_ar_prob" in ever_on else 0.0,
+            "anchor_swap_prob": 1.0 if "anchor_swap_prob" in ever_on else 0.0,
+            "anchor_swap_monotonic": bool(aug_kw.get("anchor_swap_monotonic", True)),
+            "temporal_stride_prob": 1.0 if "temporal_stride_prob" in ever_on else 0.0,
+            "temporal_stride_v2": bool(aug_kw.get("temporal_stride_v2", False)),
+            "frame_photo_drift_prob": 1.0 if "frame_photo_drift_prob" in ever_on else 0.0,
+            "frame_blur_prob": 1.0 if "frame_blur_prob" in ever_on else 0.0,
+        }
+        has_pj = "prompt_jitter_prob" in ever_on
+        has_ppd = "prompt_part_drop_prob" in ever_on
+        out_dtype = self.dtype
+
+        def _compiled_aug_core(
+            frames_f32: torch.Tensor,
+            masks_f32: torch.Tensor,
+            valid_g: torch.Tensor,
+            ign_f32: torch.Tensor | None,
+            dist_f32: torch.Tensor | None,
+            probs_meta_g: torch.Tensor,
+        ) -> tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor | None,
+            torch.Tensor | None,
+        ]:
+            fr, mk, vo, io, do = gpu_vos_augment(
+                frames_f32,
+                masks_f32,
+                valid_g,
+                ign_f32,
+                training=True,
+                dtype=out_dtype,
+                distractor_bool=dist_f32,
+                return_distractor=True,
+                probs_tensor=probs_meta_g,
+                min_prompt_pixels_tensor=probs_meta_g[18],
+                pre_converted=True,
+                **static_kw,
+            )
+            pm = mk[:, 0]
+            if has_pj:
+                pm = _apply_prompt_morph_jitter(
+                    pm,
+                    prob=1.0,
+                    max_radius=int(pj_cap),
+                    prob_tensor=probs_meta_g[15],
+                    eff_max_radius_tensor=probs_meta_g[17],
+                    min_prompt_pixels_tensor=probs_meta_g[18],
+                )
+            if has_ppd:
+                pm = _apply_prompt_part_drop(
+                    pm,
+                    prob=1.0,
+                    prob_tensor=probs_meta_g[16],
+                )
+            pres = (mk.sum(dim=(2, 3, 4)) > 0.5) & vo
+            return fr, pm, mk, vo, pres, io, do
+
+        self._compiled_aug_fn = torch.compile(_compiled_aug_core, mode="default", dynamic=False)
+        self._compiled_aug_sig = sig
+        return self._compiled_aug_fn
+
     def set_aug_probs(
         self,
         occ_aug_prob: float | None = None,
@@ -2318,6 +2712,9 @@ class AsyncVOSBatchPrefetcher:
         frame_blur_prob: float | None = None,
         prompt_part_drop_prob: float | None = None,
         tiny_zoom_in_prob: float | None = None,
+        scale_jitter_prob: float | None = None,
+        scale_jitter_range: tuple[float, float] | None = None,
+        zoom_out_mean_pad: bool | None = None,
         aniso_ar_prob: float | None = None,
         anchor_swap_monotonic: bool | None = None,
         temporal_stride_v2: bool | None = None,
@@ -2332,7 +2729,7 @@ class AsyncVOSBatchPrefetcher:
         """Thread-safely update active GPU augmentation probabilities with zero D2H syncs.
 
         Arguments left as `None` remain unchanged (e.g., for Stage-1 `tiny_zoom_prob=0.0`
-        gating or WSD cooldown annealing in `docs/gen4_recipe_spec.md` .. `docs/gen6_recipe_spec.md`).
+        gating or WSD cooldown annealing in `docs/gen4_recipe_spec.md` .. `docs/gen8b_r14_scale_jitter_and_tta_spec.md`).
         """
         with self._aug_lock:
             for key, val in (
@@ -2341,6 +2738,7 @@ class AsyncVOSBatchPrefetcher:
                 ("hard_distractor_prob", hard_distractor_prob),
                 ("tiny_zoom_prob", tiny_zoom_prob),
                 ("tiny_zoom_in_prob", tiny_zoom_in_prob),
+                ("scale_jitter_prob", scale_jitter_prob),
                 ("aniso_ar_prob", aniso_ar_prob),
                 ("anchor_swap_prob", anchor_swap_prob),
                 ("temporal_stride_prob", temporal_stride_prob),
@@ -2352,7 +2750,17 @@ class AsyncVOSBatchPrefetcher:
                 ("temporal_reverse_prob", temporal_reverse_prob),
             ):
                 if val is not None:
-                    self.aug_kwargs[key] = float(max(0.0, min(1.0, float(val))))
+                    fv = float(max(0.0, min(1.0, float(val))))
+                    self.aug_kwargs[key] = fv
+                    if fv > 0.0:
+                        self._ever_enabled_augs.add(key)
+            if scale_jitter_range is not None:
+                self.aug_kwargs["scale_jitter_range"] = (
+                    float(scale_jitter_range[0]),
+                    float(scale_jitter_range[1]),
+                )
+            if zoom_out_mean_pad is not None:
+                self.aug_kwargs["zoom_out_mean_pad"] = bool(zoom_out_mean_pad)
             if occ_aug_v2 is not None:
                 self.aug_kwargs["occ_aug_v2"] = bool(occ_aug_v2)
             if occ_max_frames is not None:
@@ -2363,10 +2771,15 @@ class AsyncVOSBatchPrefetcher:
                 self.aug_kwargs["temporal_stride_v2"] = bool(temporal_stride_v2)
             if prompt_jitter_prob is not None:
                 self.prompt_jitter_prob = float(max(0.0, min(1.0, float(prompt_jitter_prob))))
+                if self.prompt_jitter_prob > 0.0:
+                    self._ever_enabled_augs.add("prompt_jitter_prob")
             if prompt_jitter_radius is not None:
                 self.prompt_jitter_radius = max(0, int(prompt_jitter_radius))
+                self._pj_radius_cap = max(self._pj_radius_cap, min(3, self.prompt_jitter_radius))
             if prompt_part_drop_prob is not None:
                 self.prompt_part_drop_prob = float(max(0.0, min(1.0, float(prompt_part_drop_prob))))
+                if self.prompt_part_drop_prob > 0.0:
+                    self._ever_enabled_augs.add("prompt_part_drop_prob")
 
     def get_aug_probs(self) -> dict[str, float]:
         """Return a thread-safe snapshot of current active augmentation probabilities."""
@@ -2377,6 +2790,7 @@ class AsyncVOSBatchPrefetcher:
                 "hard_distractor_prob": float(self.aug_kwargs.get("hard_distractor_prob", 0.0)),
                 "tiny_zoom_prob": float(self.aug_kwargs.get("tiny_zoom_prob", 0.0)),
                 "tiny_zoom_in_prob": float(self.aug_kwargs.get("tiny_zoom_in_prob", 0.0)),
+                "scale_jitter_prob": float(self.aug_kwargs.get("scale_jitter_prob", 0.0)),
                 "aniso_ar_prob": float(self.aug_kwargs.get("aniso_ar_prob", 0.0)),
                 "anchor_swap_prob": float(self.aug_kwargs.get("anchor_swap_prob", 0.0)),
                 "temporal_stride_prob": float(self.aug_kwargs.get("temporal_stride_prob", 0.0)),
@@ -2387,7 +2801,7 @@ class AsyncVOSBatchPrefetcher:
             }
             return snap
 
-    def _snapshot_aug_state(self) -> tuple[dict[str, Any], float, int, float, int | None]:
+    def _snapshot_aug_state(self) -> tuple[dict[str, Any], float, int, float, int | None, frozenset[str], int]:
         with self._aug_lock:
             return (
                 dict(self.aug_kwargs),
@@ -2395,6 +2809,8 @@ class AsyncVOSBatchPrefetcher:
                 int(self.prompt_jitter_radius),
                 float(self.prompt_part_drop_prob),
                 self._target_hw,
+                frozenset(self._ever_enabled_augs),
+                int(self._pj_radius_cap),
             )
 
     def _build_gpu_batch_async(self, *, block: bool = True) -> tuple[VOSBatch, torch.cuda.Event] | None:
@@ -2414,7 +2830,7 @@ class AsyncVOSBatchPrefetcher:
         w = self.loader.dataset.width
         has_ignore = bool(slot.has_ignore)
         has_distractor = bool(slot.has_distractor and slot.distractor_p is not None)
-        aug_kw, pj_prob, pj_rad, ppd_prob, target_hw = self._snapshot_aug_state()
+        aug_kw, pj_prob, pj_rad, ppd_prob, target_hw, ever_on, pj_cap = self._snapshot_aug_state()
 
         with torch.cuda.stream(self._copy_stream):
             rgb_g = slot.rgb.to(self.device, non_blocking=True)
@@ -2440,32 +2856,101 @@ class AsyncVOSBatchPrefetcher:
             distractor_bool = (
                 unpack_bitmasks_torch(distractor_p_g, width=w) > 0.5 if distractor_p_g is not None else None
             )
-            frames, masks_out, valid_out, ignore_out, distractor_out = gpu_vos_augment(
-                rgb_g,
-                masks_f32,
-                valid_g,
-                ignore_bool,
-                training=self.training and self.augment,
-                dtype=self.dtype,
-                target_hw=target_hw,
-                distractor_bool=distractor_bool,
-                return_distractor=True,
-                **aug_kw,
+
+            use_compiled_path = (
+                self._compile_gpu_aug
+                and self.training
+                and self.augment
+                and self._probs_host_pin is not None
+                and self._probs_gpu is not None
             )
-            prompt_mask = masks_out[:, 0]
-            if self.training and self.augment:
-                if pj_prob > 0.0:
-                    prompt_mask = _apply_prompt_morph_jitter(
-                        prompt_mask,
-                        prob=pj_prob,
-                        max_radius=pj_rad,
+            if use_compiled_path:
+                frames_in = rgb_g.permute(0, 1, 4, 2, 3).contiguous().to(dtype=torch.float32).mul_(1.0 / 255.0)
+                masks_in = masks_f32.unsqueeze(2)
+                use_ign_slot = bool(self._dataset_has_ignore or has_ignore)
+                if use_ign_slot:
+                    ign_in: torch.Tensor | None = (
+                        ignore_bool.unsqueeze(2).to(dtype=torch.float32)
+                        if ignore_bool is not None
+                        else torch.zeros_like(masks_in)
                     )
-                if ppd_prob > 0.0:
-                    prompt_mask = _apply_prompt_part_drop(
-                        prompt_mask,
-                        prob=ppd_prob,
+                else:
+                    ign_in = None
+                if self.load_distractors:
+                    dist_in: torch.Tensor | None = (
+                        distractor_bool.unsqueeze(2).to(dtype=torch.float32)
+                        if distractor_bool is not None
+                        else torch.zeros_like(masks_in)
                     )
-            present_out = (masks_out.sum(dim=(2, 3, 4)) > 0.5) & valid_out
+                else:
+                    dist_in = None
+                frames_in, masks_in, ign_in, dist_in, eff_min_px = _pre_resize_vos_tensors(
+                    frames_in, masks_in, ign_in, dist_in, target_hw, int(aug_kw.get("min_prompt_pixels", 8))
+                )
+                p_host = self._probs_host_pin
+                p_np = self._probs_host_np
+                assert p_host is not None and p_np is not None and self._probs_gpu is not None
+                p_np[:] = (
+                    float(aug_kw.get("hflip_prob", 0.5)),
+                    float(aug_kw.get("affine_prob", 0.75)),
+                    float(aug_kw.get("color_jitter_prob", 0.75)),
+                    float(aug_kw.get("temporal_reverse_prob", 0.25)),
+                    float(aug_kw.get("occ_aug_prob", 0.0)),
+                    float(aug_kw.get("copy_paste_prob", 0.0)),
+                    float(aug_kw.get("hard_distractor_prob", 0.0)),
+                    float(aug_kw.get("tiny_zoom_prob", 0.0)),
+                    float(aug_kw.get("tiny_zoom_in_prob", 0.0)),
+                    float(aug_kw.get("scale_jitter_prob", 0.0)),
+                    float(aug_kw.get("aniso_ar_prob", 0.0)),
+                    float(aug_kw.get("anchor_swap_prob", 0.0)),
+                    float(aug_kw.get("temporal_stride_prob", 0.0)),
+                    float(aug_kw.get("frame_photo_drift_prob", 0.0)),
+                    float(aug_kw.get("frame_blur_prob", 0.0)),
+                    float(pj_prob),
+                    float(ppd_prob),
+                    float(max(1, pj_rad)),
+                    float(eff_min_px),
+                )
+                self._probs_gpu.copy_(p_host, non_blocking=True)
+                compiled_fn = self._get_or_build_compiled_aug(
+                    aug_kw, ever_on, pj_cap, use_ign_slot, self.load_distractors
+                )
+                for _t_dyn in (frames_in, masks_in, ign_in, dist_in):
+                    if _t_dyn is not None:
+                        torch._dynamo.mark_dynamic(_t_dyn, 3)
+                        torch._dynamo.mark_dynamic(_t_dyn, 4)
+                frames, prompt_mask, masks_out, valid_out, present_out, ign_out, dist_out = compiled_fn(
+                    frames_in, masks_in, valid_g, ign_in, dist_in, self._probs_gpu
+                )
+                ignore_out = ign_out if has_ignore else None
+                distractor_out = dist_out if has_distractor else None
+            else:
+                frames, masks_out, valid_out, ignore_out, distractor_out = gpu_vos_augment(
+                    rgb_g,
+                    masks_f32,
+                    valid_g,
+                    ignore_bool,
+                    training=self.training and self.augment,
+                    dtype=self.dtype,
+                    target_hw=target_hw,
+                    distractor_bool=distractor_bool,
+                    return_distractor=True,
+                    **aug_kw,
+                )
+                prompt_mask = masks_out[:, 0]
+                if self.training and self.augment:
+                    if pj_prob > 0.0:
+                        prompt_mask = _apply_prompt_morph_jitter(
+                            prompt_mask,
+                            prob=pj_prob,
+                            max_radius=pj_rad,
+                        )
+                    if ppd_prob > 0.0:
+                        prompt_mask = _apply_prompt_part_drop(
+                            prompt_mask,
+                            prob=ppd_prob,
+                        )
+                present_out = (masks_out.sum(dim=(2, 3, 4)) > 0.5) & valid_out
             ready_ev = self._copy_stream.record_event()
 
         batch = VOSBatch(
@@ -2517,7 +3002,7 @@ class AsyncVOSBatchPrefetcher:
         w = self.loader.dataset.width
         has_ignore = bool(slot.has_ignore)
         has_distractor = bool(slot.has_distractor and slot.distractor_p is not None)
-        aug_kw, pj_prob, pj_rad, ppd_prob, target_hw = self._snapshot_aug_state()
+        aug_kw, pj_prob, pj_rad, ppd_prob, target_hw, _, _ = self._snapshot_aug_state()
 
         rgb_g = slot.rgb.clone()
         masks_p_g = slot.masks_p.clone()

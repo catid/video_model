@@ -1187,16 +1187,62 @@ def _flush_optimizer_curvature(optimizer: Any) -> int:
 
 
 def _reset_nvfp4_amax_rings_safe(raw_model: nn.Module) -> int:
-    """Safely reset Wave-6A NVFP4 delayed-amax history rings on ProgRes/horizon switches (`#731` P1-1)."""
+    """Safely reset Wave-6A/S14 NVFP4 delayed-amax history rings on ProgRes/horizon switches (`#731` P1-1, `#769` P0-4)."""
+    n_reset = 0
     try:
         from second_opt.vos import nvfp4_mlp as _nvfp4_mod  # type: ignore[import-not-found]
 
         fn = getattr(_nvfp4_mod, "reset_nvfp4_amax_rings", None)
         if callable(fn):
-            return int(fn(raw_model) or 0)
+            n_reset += int(fn(raw_model) or 0)
     except Exception:
         pass
-    return 0
+    return n_reset
+
+
+def _parse_scale_range_pair(spec: Any, default: tuple[float, float] = (0.70, 1.65)) -> tuple[float, float]:
+    """Parse `'0.70,1.65'` or `(0.70, 1.65)` into a validated `(lo, hi)` float pair."""
+    if spec is None:
+        return default
+    if isinstance(spec, (list, tuple)) and len(spec) == 2:
+        lo, hi = float(spec[0]), float(spec[1])
+    else:
+        raw = str(spec).strip()
+        if not raw:
+            return default
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if len(parts) != 2:
+            raise ValueError(f"Expected 2 comma-separated floats for scale_jitter_range, got {spec!r}")
+        lo, hi = float(parts[0]), float(parts[1])
+    if lo <= 0.0 or hi < lo:
+        raise ValueError(f"Invalid scale_jitter_range ({lo}, {hi}); expected 0 < lo <= hi")
+    return (lo, hi)
+
+
+def _compute_extra_val_summary_stats(extra_dict: dict[str, Any]) -> tuple[float | None, int, float | None]:
+    """Compute `(multi_clip_macro_jf, n_multi_clip_domains, micro_clip_jf)` from `per_dataset`."""
+    pds = extra_dict.get("per_dataset")
+    if not isinstance(pds, dict) or not pds:
+        return (None, 0, None)
+    multi_vals: list[float] = []
+    tot_clips = 0
+    weighted_sum = 0.0
+    for info in pds.values():
+        if not isinstance(info, dict):
+            continue
+        jf_v = info.get("JF")
+        if jf_v is None:
+            continue
+        nc = int(info.get("n_clips", 0))
+        jf_f = float(jf_v)
+        if nc > 1:
+            multi_vals.append(jf_f)
+        if nc > 0:
+            tot_clips += nc
+            weighted_sum += float(nc) * jf_f
+    m_macro = round(sum(multi_vals) / float(len(multi_vals)), 6) if multi_vals else None
+    micro = round(weighted_sum / float(tot_clips), 6) if tot_clips > 0 else None
+    return (m_macro, len(multi_vals), micro)
 
 
 def parse_prog_res_horizon_stages(
@@ -1828,6 +1874,65 @@ def _apply_viterbi_and_blob_filter(
     return torch.where(vis_states.view(B, T, 1, 1, 1), out_logits, neg_fill)
 
 
+def _combine_binary_hflip_tta(
+    logits_orig: torch.Tensor,
+    logits_flip_raw: torch.Tensor,
+    *,
+    spatial_unflip: bool = True,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Probability-space H-Flip TTA converted back to exact FP32 log-odds (`#763` §1.1).
+
+    Computes `p_avg = 0.5 * (sigmoid(z_orig) + sigmoid(unflip(z_flip_raw)))` and returns
+    `logit(clamp(p_avg, eps, 1 - eps))`. Strictly bounded against single-pass outlier logits
+    and exact under `sigmoid(z_tta) == p_avg` for all downstream threshold / Knee-HMM /
+    SAM2Long / ROI-Zoom-v2 consumers.
+    """
+    z1 = logits_orig.float()
+    z2 = torch.flip(logits_flip_raw, dims=(-1,)).float() if spatial_unflip else logits_flip_raw.float()
+    p_avg = 0.5 * (torch.sigmoid(z1) + torch.sigmoid(z2))
+    p_clamped = p_avg.clamp(min=float(eps), max=1.0 - float(eps))
+    return torch.log(p_clamped) - torch.log1p(-p_clamped)
+
+
+@torch.inference_mode()
+def _eval_model_forward_tta(
+    eval_model: nn.Module,
+    frames: torch.Tensor,
+    prompt: torch.Tensor,
+    amp_ctx_factory: Callable[[], Any],
+    *,
+    tta_hflip: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
+    """Run `eval_model` forward (optionally with strictly-causal H-Flip TTA, `#763` §1.2).
+
+    Returns `(mask_logits_eff, occ_logits_eff, mask_logits_orig, occ_logits_orig)`.
+    When `tta_hflip=False`, returns `(z1, o1, z1, o1)` with 0 extra ops/allocs.
+    """
+    with amp_ctx_factory():
+        out1 = eval_model(frames, prompt, return_aux=False)
+    z1 = out1["mask_logits"]
+    o1 = out1.get("occ_logits")
+    if not tta_hflip:
+        return z1, o1, z1, o1
+
+    frames_f = torch.flip(frames, dims=(-1,)).contiguous()
+    prompt_f = torch.flip(prompt, dims=(-1,)).contiguous()
+    with amp_ctx_factory():
+        out2 = eval_model(frames_f, prompt_f, return_aux=False)
+    z2 = out2["mask_logits"]
+    o2 = out2.get("occ_logits")
+    del frames_f, prompt_f, out1, out2
+
+    z_tta = _combine_binary_hflip_tta(z1, z2, spatial_unflip=True).to(dtype=z1.dtype)
+    o_tta = (
+        _combine_binary_hflip_tta(o1, o2, spatial_unflip=False).to(dtype=o1.dtype)
+        if (o1 is not None and o2 is not None)
+        else o1
+    )
+    return z_tta, o_tta, z1, o1
+
+
 @torch.inference_mode()
 def _eval_sam2long_batch(
     eval_model: nn.Module,
@@ -1840,6 +1945,7 @@ def _eval_sam2long_batch(
     min_fg_conf: float = 0.72,
     min_occ: float = 0.80,
     return_occ: bool = False,
+    tta_hflip: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
     """Gen 6D Mode B: Vectorized 2-pass `SAM2Long-v2` mid-clip re-anchor + `B_tree=2` path-scored rollout (`#563` 1F + `#582`).
 
@@ -1890,10 +1996,9 @@ def _eval_sam2long_batch(
         idx_t = torch.tensor(b_list, device=frames.device, dtype=torch.long)
         fr_sub = frames.index_select(0, idx_t)[:, t_mid:].contiguous()  # (K, T - t_mid, 3, H, W)
         pm_sub = (probs_1.index_select(0, idx_t)[:, t_mid] >= 0.5).to(dtype=frames.dtype).contiguous()
-        with amp_ctx_factory():
-            out_2 = eval_model(fr_sub, pm_sub, return_aux=False)
-        logits_2 = out_2["mask_logits"]  # (K, T - t_mid, 1, H, W)
-        occ_2 = out_2.get("occ_logits")
+        logits_2, occ_2, _, _ = _eval_model_forward_tta(
+            eval_model, fr_sub, pm_sub, amp_ctx_factory, tta_hflip=tta_hflip
+        )
         probs_2 = torch.sigmoid(logits_2.float())
         occ_p2 = (
             torch.sigmoid(occ_2.float()).squeeze(-1)
@@ -2051,7 +2156,8 @@ def _eval_roi_zoom_batch(
     return_debug: bool = False,
     use_v2_tiers: bool = False,
     use_v2_chunk2_anchor: bool = False,
-    c1_cache: dict[tuple[int, tuple[int, int, int, int]], tuple[torch.Tensor, torch.Tensor | None]] | None = None,
+    c1_cache: dict[Any, tuple[torch.Tensor, torch.Tensor | None]] | None = None,
+    tta_hflip: bool = False,
 ) -> Any:
     """Training-free strictly-causal tiny-object `ROI-Zoom` / `ROI-Zoom-v2` eval pass (`#644` §1.2, `#722` Pillar 1).
 
@@ -2209,7 +2315,7 @@ def _eval_roi_zoom_batch(
         debug_info["chunk1_boxes"][b] = box1
         c1_valid_b.append(b)
 
-        cache_key = (b, box1)
+        cache_key: Any = (b, box1, "tta_hflip") if tta_hflip else (b, box1)
         if c1_cache is not None and cache_key in c1_cache:
             c1_results[b] = c1_cache[cache_key]
             debug_info["c1_cache_hits"] = int(debug_info["c1_cache_hits"]) + 1
@@ -2231,10 +2337,9 @@ def _eval_roi_zoom_batch(
     if c1_miss_b:
         fr_c1 = torch.stack(c1_miss_frames_list, dim=0).contiguous()  # (K_miss, t_split+1, 3, H, W)
         pm_c1 = torch.stack(c1_miss_prompt_list, dim=0).contiguous()  # (K_miss, 1, H, W)
-        with amp_ctx_factory():
-            out_c1 = eval_model(fr_c1, pm_c1, return_aux=False)
-        logits_c1 = out_c1["mask_logits"]  # (K_miss, t_split+1, 1, H, W)
-        occ_c1 = out_c1.get("occ_logits")
+        logits_c1, occ_c1, _, _ = _eval_model_forward_tta(
+            eval_model, fr_c1, pm_c1, amp_ctx_factory, tta_hflip=tta_hflip
+        )
         for k_idx, b in enumerate(c1_miss_b):
             res_pair = (
                 logits_c1[k_idx].detach(),
@@ -2242,7 +2347,7 @@ def _eval_roi_zoom_batch(
             )
             c1_results[b] = res_pair
             if c1_cache is not None:
-                c1_cache[(b, c1_boxes[b])] = res_pair
+                c1_cache[(b, c1_boxes[b], "tta_hflip") if tta_hflip else (b, c1_boxes[b])] = res_pair
 
     for b in c1_valid_b:
         b_logits_c1, b_occ_c1 = c1_results[b]
@@ -2351,10 +2456,9 @@ def _eval_roi_zoom_batch(
         if c2_valid_b:
             fr_c2 = torch.stack(c2_frames_list, dim=0).contiguous()
             pm_c2 = torch.stack(c2_prompt_list, dim=0).contiguous()
-            with amp_ctx_factory():
-                out_c2 = eval_model(fr_c2, pm_c2, return_aux=False)
-            logits_c2 = out_c2["mask_logits"]  # (K, 1 + len(tail_ts), 1, H, W)
-            occ_c2 = out_c2.get("occ_logits")
+            logits_c2, occ_c2, _, _ = _eval_model_forward_tta(
+                eval_model, fr_c2, pm_c2, amp_ctx_factory, tta_hflip=tta_hflip
+            )
 
             for k_idx, b in enumerate(c2_valid_b):
                 for j_idx, t in enumerate(tail_ts):
@@ -2406,6 +2510,8 @@ def evaluate_vos_validation(
     composed_rz_area_thresh: float | None = None,
     composed_rz_ultra_thresh: float = 0.0020,
     composed_s2l_min_area: float = 256.0,
+    eval_tta_hflip: bool = False,
+    eval_tta_hflip_mode: str = "base",
 ) -> dict[str, Any]:
     """Bit-exact `3.5-4.5x` fast Dual-Val (`#563` Pillars 1A-1F) + Composed `SAM2Long + Knee-HMM-Bayes` (`#582`).
 
@@ -2458,6 +2564,27 @@ def evaluate_vos_validation(
         if composed_rz_area_thresh is not None
         else float(roi_zoom_area_thresh)
     )
+    tta_mode_l = str(eval_tta_hflip_mode or "base").strip().lower()
+    if eval_tta_hflip and tta_mode_l not in ("base", "full"):
+        raise ValueError(f"Unsupported eval_tta_hflip_mode={eval_tta_hflip_mode!r}; expected 'base' or 'full'")
+    acc_tta_hflip = VOSMetricAccumulator(dataset_names, threshold=threshold) if eval_tta_hflip else None
+    tta_hmm_gammas = (
+        list(hmm_gammas)
+        if (eval_tta_hflip and hmm_gammas)
+        else ([0.25, 0.35, 0.50, 0.75] if eval_tta_hflip else [])
+    )
+    acc_tta_hflip_hmm: dict[float, VOSMetricAccumulator] = {
+        g: VOSMetricAccumulator(dataset_names, threshold=threshold) for g in tta_hmm_gammas
+    }
+    acc_tta_comp = (
+        VOSMetricAccumulator(dataset_names, threshold=threshold)
+        if (eval_tta_hflip and eval_composed_s2l_rz)
+        else None
+    )
+    tta_comp_hmm_gammas = list(comp_hmm_gammas) if (eval_tta_hflip and eval_composed_s2l_rz) else []
+    acc_tta_comp_hmm: dict[float, VOSMetricAccumulator] = {
+        g: VOSMetricAccumulator(dataset_names, threshold=threshold) for g in tta_comp_hmm_gammas
+    }
     loss_sum = torch.zeros(1, device=ctx.device, dtype=torch.float64)
     n_batches = 0
 
@@ -2512,6 +2639,28 @@ def evaluate_vos_validation(
 
                 if mask_logits.shape[1] <= 1 or mask_logits.shape[0] == 0:
                     continue
+
+                # Gen 8B (`#763` §1): 1 flipped Pass-2 forward (val_loss & all legacy keys strictly unmutated!)
+                z_tta: torch.Tensor | None = None
+                o_tta: torch.Tensor | None = None
+                if eval_tta_hflip:
+                    frames_f = torch.flip(frames, dims=(-1,)).contiguous()
+                    prompt_f = torch.flip(prompt, dims=(-1,)).contiguous()
+                    with amp_ctx_factory():
+                        out_f = eval_model(frames_f, prompt_f, return_aux=False)
+                    z2_f = out_f["mask_logits"]
+                    o2_f = out_f.get("occ_logits")
+                    del frames_f, prompt_f, out_f
+                    z_tta = _combine_binary_hflip_tta(mask_logits, z2_f, spatial_unflip=True).to(
+                        dtype=mask_logits.dtype
+                    )
+                    o_tta = (
+                        _combine_binary_hflip_tta(occ_logits, o2_f, spatial_unflip=False).to(
+                            dtype=occ_logits.dtype
+                        )
+                        if (occ_logits is not None and o2_f is not None)
+                        else occ_logits
+                    )
 
                 # --- Bit-exact fast GPU path (Pillars 1A + 1B + 1C + 1D) ---
                 if mask_logits.is_cuda:
@@ -2826,6 +2975,145 @@ def evaluate_vos_validation(
                                 packed_preds.append(pb_ch)
                                 packed_occ_vis.append(comp_occ_vis)
 
+                    # 7. Gen 8B (`#763` §1): Strictly-Causal Training-Free H-Flip TTA (separate keys, 0 mutation!)
+                    if acc_tta_hflip is not None and z_tta is not None:
+                        tta_occ_vis: torch.Tensor | None = None
+                        if o_tta is not None:
+                            to2 = o_tta[:, :, 0] if o_tta.ndim == 3 else o_tta
+                            tta_occ_vis = to2[:, 1:] > 0.0
+                        else:
+                            tta_occ_vis = occ_vis_t
+                        packed_accs.append(acc_tta_hflip)
+                        packed_preds.append(z_tta[:, 1:, 0] > logit_th)
+                        packed_occ_vis.append(tta_occ_vis)
+
+                        if acc_tta_hflip_hmm:
+                            p_hmm_tta: torch.Tensor | None = None
+                            if o_tta is not None:
+                                p_hmm_tta = _vos_metrics.hmm_smooth_occ_posterior(
+                                    o_tta,
+                                    stay_prob=float(hmm_bayes_stay),
+                                    stay_vis=hmm_bayes_stay_vis,
+                                    stay_abs=hmm_bayes_stay_abs,
+                                    from_logits=True,
+                                    pin_t0_visible=True,
+                                )
+                            for g_val, acc_thb in acc_tta_hflip_hmm.items():
+                                if p_hmm_tta is not None:
+                                    eval_thb, fl_thb = _apply_hmm_bayesian_from_p_hmm(
+                                        z_tta,
+                                        p_hmm_tta,
+                                        g_val,
+                                        threshold=threshold,
+                                        tau_vis=float(hmm_bayes_tau_vis),
+                                    )
+                                    pb_thb = (
+                                        eval_thb[:, 1:, 0]
+                                        if eval_thb.dtype == torch.bool
+                                        else (
+                                            (eval_thb[:, 1:, 0] > logit_th)
+                                            if fl_thb
+                                            else (eval_thb[:, 1:, 0] > threshold)
+                                        )
+                                    )
+                                else:
+                                    pb_thb = z_tta[:, 1:, 0] > logit_th
+                                packed_accs.append(acc_thb)
+                                packed_preds.append(pb_thb)
+                                packed_occ_vis.append(tta_occ_vis)
+
+                        if acc_tta_comp is not None:
+                            tta_inner = tta_mode_l == "full"
+                            tta_rz_c1_cache: dict[Any, tuple[torch.Tensor, torch.Tensor | None]] = {}
+                            tta_s2l_out = _eval_sam2long_batch(
+                                eval_model,
+                                frames,
+                                z_tta,
+                                o_tta,
+                                amp_ctx_factory,
+                                return_occ=True,
+                                tta_hflip=tta_inner,
+                            )
+                            assert isinstance(tta_s2l_out, tuple)
+                            tta_s2l_logits, tta_s2l_occ = tta_s2l_out
+                            p0_tcomp = prompt if prompt.ndim == 4 else prompt.unsqueeze(1)
+                            p0_area_tcomp = (p0_tcomp[:, 0] > 0.5).sum(dim=(-2, -1)).float()
+                            use_ts2l_b = p0_area_tcomp >= float(composed_s2l_min_area)
+                            tta_comp_base_logits = torch.where(
+                                use_ts2l_b.view(-1, 1, 1, 1, 1), tta_s2l_logits, z_tta
+                            )
+                            if o_tta is not None and tta_s2l_occ is not None:
+                                use_ts2l_occ = use_ts2l_b.view(-1, *([1] * (o_tta.ndim - 1)))
+                                tta_comp_base_occ = torch.where(use_ts2l_occ, tta_s2l_occ, o_tta)
+                            else:
+                                tta_comp_base_occ = tta_s2l_occ if tta_s2l_occ is not None else o_tta
+
+                            tta_comp_out = _eval_roi_zoom_batch(
+                                eval_model,
+                                frames,
+                                prompt,
+                                tta_comp_base_logits,
+                                tta_comp_base_occ,
+                                amp_ctx_factory,
+                                mode=str(roi_zoom_mode),
+                                area_thresh=eff_comp_rz_area,
+                                ultra_area_thresh=float(composed_rz_ultra_thresh),
+                                return_occ=True,
+                                use_v2_tiers=True,
+                                use_v2_chunk2_anchor=True,
+                                c1_cache=tta_rz_c1_cache,
+                                tta_hflip=tta_inner,
+                            )
+                            tta_comp_logits, tta_comp_occ = tta_comp_out
+                            tta_comp_occ_vis: torch.Tensor | None = None
+                            if tta_comp_occ is not None:
+                                tco2 = tta_comp_occ[:, :, 0] if tta_comp_occ.ndim == 3 else tta_comp_occ
+                                tta_comp_occ_vis = tco2[:, 1:] > 0.0
+                            else:
+                                tta_comp_occ_vis = tta_occ_vis
+                            packed_accs.append(acc_tta_comp)
+                            packed_preds.append(tta_comp_logits[:, 1:, 0] > logit_th)
+                            packed_occ_vis.append(tta_comp_occ_vis)
+
+                            if acc_tta_comp_hmm:
+                                eff_occ_tcomp = tta_comp_occ if tta_comp_occ is not None else tta_comp_base_occ
+                                p_hmm_tcomp: torch.Tensor | None = None
+                                if eff_occ_tcomp is not None:
+                                    eff_sv_tc = 0.85 if hmm_bayes_stay_vis is None else float(hmm_bayes_stay_vis)
+                                    eff_sa_tc = 0.72 if hmm_bayes_stay_abs is None else float(hmm_bayes_stay_abs)
+                                    p_hmm_tcomp = _vos_metrics.hmm_smooth_occ_posterior(
+                                        eff_occ_tcomp,
+                                        stay_prob=float(hmm_bayes_stay),
+                                        stay_vis=eff_sv_tc,
+                                        stay_abs=eff_sa_tc,
+                                        from_logits=True,
+                                        pin_t0_visible=True,
+                                    )
+                                eff_tau_tc = float(hmm_bayes_tau_vis) if float(hmm_bayes_tau_vis) < 1.0 else 0.70
+                                for g_val, acc_tch in acc_tta_comp_hmm.items():
+                                    if p_hmm_tcomp is not None:
+                                        eval_tch, fl_tch = _apply_hmm_bayesian_from_p_hmm(
+                                            tta_comp_logits,
+                                            p_hmm_tcomp,
+                                            g_val,
+                                            threshold=threshold,
+                                            tau_vis=eff_tau_tc,
+                                        )
+                                        pb_tch = (
+                                            eval_tch[:, 1:, 0]
+                                            if eval_tch.dtype == torch.bool
+                                            else (
+                                                (eval_tch[:, 1:, 0] > logit_th)
+                                                if fl_tch
+                                                else (eval_tch[:, 1:, 0] > threshold)
+                                            )
+                                        )
+                                    else:
+                                        pb_tch = tta_comp_logits[:, 1:, 0] > logit_th
+                                    packed_accs.append(acc_tch)
+                                    packed_preds.append(pb_tch)
+                                    packed_occ_vis.append(tta_comp_occ_vis)
+
                     if packed_preds:
                         j_list, f_list, pany_list = compute_vos_frame_jf_packed_sweeps(
                             pred_raw_b, packed_preds, gt_cache, j_raw, f_raw
@@ -3080,6 +3368,103 @@ def evaluate_vos_validation(
                                 valid_frame_mask=valid, occ_logits=eff_occ_comp_c,
                                 is_pad=batch.is_pad, from_logits=fl_ch,
                             )
+                if acc_tta_hflip is not None and z_tta is not None:
+                    acc_tta_hflip.update_batch(
+                        z_tta, targets, batch.dataset_ids,
+                        valid_frame_mask=valid, occ_logits=o_tta,
+                        is_pad=batch.is_pad, from_logits=True,
+                    )
+                    if acc_tta_hflip_hmm:
+                        p_hmm_tta_c: torch.Tensor | None = None
+                        if o_tta is not None:
+                            p_hmm_tta_c = _vos_metrics.hmm_smooth_occ_posterior(
+                                o_tta,
+                                stay_prob=float(hmm_bayes_stay),
+                                stay_vis=hmm_bayes_stay_vis,
+                                stay_abs=hmm_bayes_stay_abs,
+                                from_logits=True,
+                                pin_t0_visible=True,
+                            )
+                        for g_val, acc_thb in acc_tta_hflip_hmm.items():
+                            if p_hmm_tta_c is not None:
+                                eval_thb, fl_thb = _apply_hmm_bayesian_from_p_hmm(
+                                    z_tta, p_hmm_tta_c, g_val, threshold=threshold, tau_vis=float(hmm_bayes_tau_vis)
+                                )
+                            else:
+                                eval_thb, fl_thb = z_tta, True
+                            acc_thb.update_batch(
+                                eval_thb, targets, batch.dataset_ids,
+                                valid_frame_mask=valid, occ_logits=o_tta,
+                                is_pad=batch.is_pad, from_logits=fl_thb,
+                            )
+                    if acc_tta_comp is not None:
+                        tta_inner_c = tta_mode_l == "full"
+                        tta_rz_c1_cache_c: dict[Any, tuple[torch.Tensor, torch.Tensor | None]] = {}
+                        tta_s2l_c = _eval_sam2long_batch(
+                            eval_model, frames, z_tta, o_tta, amp_ctx_factory, return_occ=True, tta_hflip=tta_inner_c
+                        )
+                        assert isinstance(tta_s2l_c, tuple)
+                        tta_s2l_logits_c, tta_s2l_occ_c = tta_s2l_c
+                        p0_tcomp_c = prompt if prompt.ndim == 4 else prompt.unsqueeze(1)
+                        p0_area_tc = (p0_tcomp_c[:, 0] > 0.5).sum(dim=(-2, -1)).float()
+                        use_ts2l_c = p0_area_tc >= float(composed_s2l_min_area)
+                        tta_comp_base_logits_c = torch.where(
+                            use_ts2l_c.view(-1, 1, 1, 1, 1), tta_s2l_logits_c, z_tta
+                        )
+                        if o_tta is not None and tta_s2l_occ_c is not None:
+                            use_ts2l_occ_c = use_ts2l_c.view(-1, *([1] * (o_tta.ndim - 1)))
+                            tta_comp_base_occ_c = torch.where(use_ts2l_occ_c, tta_s2l_occ_c, o_tta)
+                        else:
+                            tta_comp_base_occ_c = tta_s2l_occ_c if tta_s2l_occ_c is not None else o_tta
+                        tta_comp_out_c = _eval_roi_zoom_batch(
+                            eval_model,
+                            frames,
+                            prompt,
+                            tta_comp_base_logits_c,
+                            tta_comp_base_occ_c,
+                            amp_ctx_factory,
+                            mode=str(roi_zoom_mode),
+                            area_thresh=eff_comp_rz_area,
+                            ultra_area_thresh=float(composed_rz_ultra_thresh),
+                            return_occ=True,
+                            use_v2_tiers=True,
+                            use_v2_chunk2_anchor=True,
+                            c1_cache=tta_rz_c1_cache_c,
+                            tta_hflip=tta_inner_c,
+                        )
+                        tta_comp_logits_c, tta_comp_occ_c = tta_comp_out_c
+                        eff_occ_tcomp_c = tta_comp_occ_c if tta_comp_occ_c is not None else tta_comp_base_occ_c
+                        acc_tta_comp.update_batch(
+                            tta_comp_logits_c, targets, batch.dataset_ids,
+                            valid_frame_mask=valid, occ_logits=eff_occ_tcomp_c,
+                            is_pad=batch.is_pad, from_logits=True,
+                        )
+                        if acc_tta_comp_hmm:
+                            p_hmm_tcomp_c: torch.Tensor | None = None
+                            if eff_occ_tcomp_c is not None:
+                                eff_sv_tcc = 0.85 if hmm_bayes_stay_vis is None else float(hmm_bayes_stay_vis)
+                                eff_sa_tcc = 0.72 if hmm_bayes_stay_abs is None else float(hmm_bayes_stay_abs)
+                                p_hmm_tcomp_c = _vos_metrics.hmm_smooth_occ_posterior(
+                                    eff_occ_tcomp_c,
+                                    stay_prob=float(hmm_bayes_stay),
+                                    stay_vis=eff_sv_tcc,
+                                    stay_abs=eff_sa_tcc,
+                                    from_logits=True,
+                                    pin_t0_visible=True,
+                                )
+                            eff_tau_tcc = float(hmm_bayes_tau_vis) if float(hmm_bayes_tau_vis) < 1.0 else 0.70
+                            for g_val, acc_tch in acc_tta_comp_hmm.items():
+                                if p_hmm_tcomp_c is not None:
+                                    eval_tch, fl_tch = _apply_hmm_bayesian_from_p_hmm(
+                                        tta_comp_logits_c, p_hmm_tcomp_c, g_val, threshold=threshold, tau_vis=eff_tau_tcc
+                                    )
+                                else:
+                                    eval_tch, fl_tch = tta_comp_logits_c, True
+                                acc_tch.update_batch(
+                                    eval_tch, targets, batch.dataset_ids,
+                                    valid_frame_mask=valid, occ_logits=eff_occ_tcomp_c,
+                                    is_pad=batch.is_pad, from_logits=fl_tch,
+                                )
 
         # Single batched DDP all-reduce + single D2H transfer across ALL accumulators (`18+ -> 1`, `#563` 1D)!
         all_accs: list[VOSMetricAccumulator] = [acc]
@@ -3099,6 +3484,12 @@ def evaluate_vos_validation(
         if acc_composed_s2l_rz is not None:
             all_accs.append(acc_composed_s2l_rz)
         all_accs.extend(acc_composed_s2l_rz_hmm.values())
+        if acc_tta_hflip is not None:
+            all_accs.append(acc_tta_hflip)
+        all_accs.extend(acc_tta_hflip_hmm.values())
+        if acc_tta_comp is not None:
+            all_accs.append(acc_tta_comp)
+        all_accs.extend(acc_tta_comp_hmm.values())
         VOSMetricAccumulator.sync_many_distributed(all_accs, ctx.device)
 
         if ctx.is_distributed:
@@ -3241,6 +3632,53 @@ def evaluate_vos_validation(
             summary["composed_s2l_rz_hmm_bayes_jf"] = best_ch_jf
             if best_ch_s is not None:
                 summary["composed_s2l_rz_hmm_bayes"] = best_ch_s
+        if acc_tta_hflip is not None:
+            tta_s = acc_tta_hflip.summarize()
+            tta_s["val_loss"] = round(val_loss, 6)
+            summary["tta_hflip"] = tta_s
+            summary["tta_hflip_jf"] = tta_s["J_and_F"]
+            summary["tta_hflip_mode"] = tta_mode_l
+        if acc_tta_hflip_hmm:
+            thb_by_g: dict[str, dict[str, Any]] = {}
+            best_thb_g = tta_hmm_gammas[0]
+            best_thb_jf = -1.0
+            best_thb_s: dict[str, Any] | None = None
+            for g_val, acc_thb in acc_tta_hflip_hmm.items():
+                s_thb = acc_thb.summarize()
+                s_thb["val_loss"] = round(val_loss, 6)
+                thb_by_g[f"{g_val:g}"] = s_thb
+                if float(s_thb["J_and_F"]) > best_thb_jf:
+                    best_thb_jf = float(s_thb["J_and_F"])
+                    best_thb_g = g_val
+                    best_thb_s = s_thb
+            summary["tta_hflip_hmm_bayes_by_gamma"] = thb_by_g
+            summary["tta_hflip_hmm_bayes_best_gamma"] = best_thb_g
+            summary["tta_hflip_hmm_bayes_jf"] = best_thb_jf
+            if best_thb_s is not None:
+                summary["tta_hflip_hmm_bayes"] = best_thb_s
+        if acc_tta_comp is not None:
+            tc_s = acc_tta_comp.summarize()
+            tc_s["val_loss"] = round(val_loss, 6)
+            summary["tta_hflip_composed_s2l_rz"] = tc_s
+            summary["tta_hflip_composed_s2l_rz_jf"] = tc_s["J_and_F"]
+        if acc_tta_comp_hmm:
+            tch_by_g: dict[str, dict[str, Any]] = {}
+            best_tch_g = tta_comp_hmm_gammas[0]
+            best_tch_jf = -1.0
+            best_tch_s: dict[str, Any] | None = None
+            for g_val, acc_tch in acc_tta_comp_hmm.items():
+                s_tch = acc_tch.summarize()
+                s_tch["val_loss"] = round(val_loss, 6)
+                tch_by_g[f"{g_val:g}"] = s_tch
+                if float(s_tch["J_and_F"]) > best_tch_jf:
+                    best_tch_jf = float(s_tch["J_and_F"])
+                    best_tch_g = g_val
+                    best_tch_s = s_tch
+            summary["tta_hflip_composed_s2l_rz_hmm_bayes_by_gamma"] = tch_by_g
+            summary["tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"] = best_tch_g
+            summary["tta_hflip_composed_s2l_rz_hmm_bayes_jf"] = best_tch_jf
+            if best_tch_s is not None:
+                summary["tta_hflip_composed_s2l_rz_hmm_bayes"] = best_tch_s
         return summary
     finally:
         eval_model.train(was_training)
@@ -3399,6 +3837,31 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Gen 6 R6-3: Area-preserving anisotropic aspect-ratio jitter strength/prob (e.g. 0.12, annealed in cooldown)",
+    )
+    # Gen 8B (`#763` §2 / `#770` §4.1): Causal R14 Scale-Jitter, Mean-Pad Zoom-Out Border, & Compiled GPU Aug
+    p.add_argument(
+        "--scale-jitter-prob",
+        type=float,
+        default=0.0,
+        help="Gen 8B R14 (#763): Causal all-size t=0 bbox-preserving ROI scale-jitter probability (e.g. 0.25, annealed in cooldown)",
+    )
+    p.add_argument(
+        "--scale-jitter-range",
+        type=str,
+        default="0.70,1.65",
+        help="Gen 8B R14 (#763): Scale-jitter (lo,hi) range (default: '0.70,1.65'; tiny t=0 targets clamped >=1.0)",
+    )
+    p.add_argument(
+        "--zoom-out-mean-pad",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 8B R14 (#763): Pad zoom-out OOB RGB pixels with ImageNet mean instead of reflection (eliminates ghost targets/siblings)",
+    )
+    p.add_argument(
+        "--compile-gpu-aug",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Gen 8B (#770 §4.1): Compile GPU augmentation pipeline in AsyncVOSBatchPrefetcher (default: None -> auto True on >=256^2 CUDA)",
     )
     p.add_argument(
         "--aug-cooldown-frac",
@@ -3593,6 +4056,26 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=256.0,
         help="Minimum t=0 prompt pixels for Stage-A SAM2Long-v2 inside Composed eval (default: 256.0 px)",
+    )
+    # Gen 8B (`#763` §1): Training-free strictly-causal Horizontal-Flip TTA eval (separate keys, 0 mutation!)
+    p.add_argument(
+        "--eval-tta-hflip",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 8B (#763): Strictly-causal probability-mean log-odds H-Flip TTA eval (emits separate tta_hflip_* keys; 0 ms train)",
+    )
+    p.add_argument(
+        "--eval-tta-hflip-best-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Gen 8B (#763): Run H-Flip TTA strictly on #1 BestEMA/SWA (default: True; +5.3s base / +9.0s full across Dual-Val)",
+    )
+    p.add_argument(
+        "--eval-tta-hflip-mode",
+        type=str,
+        default="base",
+        choices=["base", "full"],
+        help="Gen 8B (#763): 'base' applies TTA to Pass-1 only (+5.3s); 'full' wraps Pass-1 + S2L + ROI-Zoom-v2 crops (+9.0s)",
     )
 
     # Loss configuration
@@ -3879,6 +4362,36 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="Gen 7B (#693): Number of final trunk blocks kept in MXFP8 under --nvfp4-mlp (default: 1 -> block 7 MXFP8)",
+    )
+    p.add_argument(
+        "--nvfp4-qkv",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 8B S14 Q1 (#769): Enable opt-in interior NVFP4 shared-QKV/O on blocks[skip_first..n-skip_last-1] (default: False)",
+    )
+    p.add_argument(
+        "--nvfp4-qkv-min-m",
+        type=int,
+        default=None,
+        help="Gen 8B S14 Q1 (#769): Minimum token rows M for NVFP4 QKV/O dispatch (default: None -> --nvfp4-min-m)",
+    )
+    p.add_argument(
+        "--nvfp4-qkv-skip-first-n",
+        type=int,
+        default=1,
+        help="Gen 8B S14 Q1 (#769): Number of leading trunk blocks kept in MXFP8 under --nvfp4-qkv (default: 1 -> block 0 MXFP8)",
+    )
+    p.add_argument(
+        "--nvfp4-qkv-skip-last-n",
+        type=int,
+        default=1,
+        help="Gen 8B S14 Q1 (#769): Number of trailing trunk blocks kept in MXFP8 under --nvfp4-qkv (default: 1 -> last block MXFP8)",
+    )
+    p.add_argument(
+        "--crossblock-l2",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Gen 8B S14 L2 (#769): Toggle cross-block deferred residual path when supported (default: None -> model default)",
     )
     p.add_argument(
         "--fp8-sdpa",
@@ -4169,10 +4682,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "temporal_stride_prob",
                 "prompt_part_drop_prob",
                 "tiny_zoom_in_prob",
+                "scale_jitter_prob",
             ):
                 val = float(getattr(args, flag_name, 0.0))
                 if val > 0.0:
                     aug_extra[flag_name] = val
+            if float(getattr(args, "scale_jitter_prob", 0.0)) > 0.0:
+                aug_extra["scale_jitter_range"] = _parse_scale_range_pair(
+                    getattr(args, "scale_jitter_range", "0.70,1.65")
+                )
+            if bool(getattr(args, "zoom_out_mean_pad", False)):
+                aug_extra["zoom_out_mean_pad"] = True
+            compile_gpu_aug_arg = getattr(args, "compile_gpu_aug", None)
+            if compile_gpu_aug_arg is not None and "compile_gpu_aug" in prefetch_sig:
+                prefetch_kwargs["compile_gpu_aug"] = bool(compile_gpu_aug_arg)
             aniso_ar_val = float(getattr(args, "aspect_ratio_jitter", 0.0))
             if aniso_ar_val > 0.0:
                 if "aniso_ar_prob" in prefetch_sig:
@@ -4363,15 +4886,32 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             fp8_stats["converted_layers"] = int(conv_info.get("converted", 0))
             fp8_stats["skipped_layers"] = int(conv_info.get("skipped", 0))
 
-        # Gen 7B (`#693` / `#700`): Opt-in native Blackwell NVFP4[0..6] RHT+SR MLPs (zero subclassing!)
+        # Gen 7B/8B (`#693` / `#700` / `#769`): Opt-in native Blackwell NVFP4 MLPs & S14 Q1 Shared-QKV/O (zero subclassing!)
         nvfp4_enabled = False
+        nvfp4_mlp_enabled = False
+        nvfp4_qkv_enabled = False
         req_nvfp4_mlp = bool(getattr(args, "nvfp4_mlp", False))
-        if req_nvfp4_mlp:
+        req_nvfp4_qkv = bool(getattr(args, "nvfp4_qkv", False))
+        nvfp4_qkv_min_m = int(
+            getattr(args, "nvfp4_qkv_min_m", None)
+            if getattr(args, "nvfp4_qkv_min_m", None) is not None
+            else getattr(args, "nvfp4_min_m", 10000)
+        )
+        nvfp4_qkv_skip_first = int(getattr(args, "nvfp4_qkv_skip_first_n", 1))
+        nvfp4_qkv_skip_last = int(getattr(args, "nvfp4_qkv_skip_last_n", 1))
+        req_crossblock_l2 = getattr(args, "crossblock_l2", None)
+        if req_nvfp4_mlp or req_nvfp4_qkv:
             try:
                 from second_opt.vos import nvfp4_mlp as _nvfp4_mod  # type: ignore[import-not-found]
 
                 if hasattr(_nvfp4_mod, "seed_nvfp4_sr_rank"):
                     _nvfp4_mod.seed_nvfp4_sr_rank(int(ctx.rank), int(args.seed))
+            except ImportError:
+                pass
+        if req_nvfp4_mlp:
+            try:
+                from second_opt.vos import nvfp4_mlp as _nvfp4_mod  # type: ignore[import-not-found]
+
                 _en_nv4 = getattr(_nvfp4_mod, "enable_nvfp4_mlp", None)
                 if callable(_en_nv4):
                     nv4_params = inspect.signature(_en_nv4).parameters
@@ -4382,6 +4922,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         nv4_kw["skip_last_n_blocks"] = int(getattr(args, "nvfp4_skip_last_n", 1))
                     nv4_info = _en_nv4(raw_model, **nv4_kw)
                     nvfp4_enabled = True
+                    nvfp4_mlp_enabled = True
                     fp8_stats["nvfp4_mlp"] = nv4_info if isinstance(nv4_info, dict) else {"enabled": int(nv4_info or 0)}
                     if ctx.is_main:
                         print(
@@ -4392,6 +4933,53 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             except ImportError:
                 if ctx.is_main:
                     print("[init] WARNING: --nvfp4-mlp requested but second_opt.vos.nvfp4_mlp not available yet", flush=True)
+        if req_nvfp4_qkv:
+            try:
+                from second_opt.vos import nvfp4_qkv as _nvfp4_qkv_mod  # type: ignore[import-not-found]
+
+                _en_qkv = getattr(_nvfp4_qkv_mod, "enable_nvfp4_qkv", None)
+                if callable(_en_qkv):
+                    qkv_params = inspect.signature(_en_qkv).parameters
+                    qkv_kw: dict[str, Any] = {}
+                    if "min_m" in qkv_params:
+                        qkv_kw["min_m"] = nvfp4_qkv_min_m
+                    if "skip_first_n_blocks" in qkv_params:
+                        qkv_kw["skip_first_n_blocks"] = nvfp4_qkv_skip_first
+                    if "skip_last_n_blocks" in qkv_params:
+                        qkv_kw["skip_last_n_blocks"] = nvfp4_qkv_skip_last
+                    qkv_info = _en_qkv(raw_model, **qkv_kw)
+                    nvfp4_enabled = True
+                    nvfp4_qkv_enabled = True
+                    fp8_stats["nvfp4_qkv"] = qkv_info if isinstance(qkv_info, dict) else {"enabled": int(qkv_info or 0)}
+                    if ctx.is_main:
+                        print(
+                            f"[init] Gen 8B S14 --nvfp4-qkv enabled (min_m={nvfp4_qkv_min_m}, "
+                            f"skip_first={nvfp4_qkv_skip_first}, skip_last={nvfp4_qkv_skip_last}, "
+                            f"info={fp8_stats['nvfp4_qkv']})",
+                            flush=True,
+                        )
+            except ImportError:
+                if ctx.is_main:
+                    print("[init] WARNING: --nvfp4-qkv requested but second_opt.vos.nvfp4_qkv not available yet", flush=True)
+        if req_crossblock_l2 is not None:
+            _l2_set = False
+            try:
+                from second_opt.vos import nvfp4_qkv as _nvfp4_qkv_mod  # type: ignore[import-not-found]
+
+                _l2_fn = getattr(_nvfp4_qkv_mod, "set_crossblock_l2_enabled", None)
+                if callable(_l2_fn):
+                    _l2_fn(raw_model, bool(req_crossblock_l2))
+                    _l2_set = True
+            except ImportError:
+                pass
+            if not _l2_set:
+                for _attr_l2 in ("enable_crossblock_l2", "_enable_crossblock_l2", "use_crossblock_l2"):
+                    if hasattr(raw_model, _attr_l2):
+                        setattr(raw_model, _attr_l2, bool(req_crossblock_l2))
+                        _l2_set = True
+            fp8_stats["crossblock_l2"] = bool(req_crossblock_l2)
+            if ctx.is_main:
+                print(f"[init] Gen 8B S14 --crossblock-l2={bool(req_crossblock_l2)} (applied={_l2_set})", flush=True)
 
         req_fp8_sdpa_asym = bool(getattr(args, "fp8_sdpa_allow_asym_t8", False))
         if req_fp8_sdpa:
@@ -4723,8 +5311,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             composed_rz_area_thresh = float(composed_rz_area_thresh)
         composed_rz_ultra_thresh = float(getattr(args, "composed_rz_ultra_thresh", 0.0020))
         composed_s2l_min_area = float(getattr(args, "composed_s2l_min_area", 256.0))
+        eval_tta_hflip = bool(getattr(args, "eval_tta_hflip", False))
+        eval_tta_hflip_best_only = bool(getattr(args, "eval_tta_hflip_best_only", True))
+        eval_tta_hflip_mode = str(getattr(args, "eval_tta_hflip_mode", "base") or "base").strip().lower()
 
-        # Gen 4/5/6/6D WSD augmentation cooldown + 2/3-Stage ProgRes tiny_zoom & 256^2 guards
+        # Gen 4/5/6/6D/8B WSD augmentation cooldown + 2/3-Stage ProgRes tiny_zoom & 256^2 guards
         aug_cooldown_frac = float(getattr(args, "aug_cooldown_frac", 0.0))
         occ_cooldown_floor = float(getattr(args, "occ_cooldown_floor", 0.15))
         empty_logit_cooldown_floor = float(getattr(args, "empty_logit_cooldown_floor", 0.10))
@@ -4740,6 +5331,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         base_prompt_jitter_radius = int(getattr(args, "prompt_jitter_radius", 2))
         base_prompt_part_drop = float(getattr(args, "prompt_part_drop_prob", 0.0))
         base_tiny_zoom_in = float(getattr(args, "tiny_zoom_in_prob", 0.0))
+        base_scale_jitter = float(getattr(args, "scale_jitter_prob", 0.0))
+        base_scale_jitter_range = _parse_scale_range_pair(getattr(args, "scale_jitter_range", "0.70,1.65"))
+        base_zoom_out_mean_pad = bool(getattr(args, "zoom_out_mean_pad", False))
         base_aniso_ar = float(getattr(args, "aspect_ratio_jitter", 0.0))
         set_aug_sig = (
             inspect.signature(prefetcher.set_aug_probs).parameters
@@ -4835,6 +5429,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         t16_pf_kw["worker_cpus"] = worker_cpus
                     if use_distractor_loss and "load_distractors" in t16_pf_sig:
                         t16_pf_kw["load_distractors"] = True
+                    if base_zoom_out_mean_pad and "zoom_out_mean_pad" in t16_pf_sig:
+                        t16_pf_kw["zoom_out_mean_pad"] = True
+                    if getattr(args, "compile_gpu_aug", None) is not None and "compile_gpu_aug" in t16_pf_sig:
+                        t16_pf_kw["compile_gpu_aug"] = bool(args.compile_gpu_aug)
                     real_t16_prefetcher = AsyncVOSBatchPrefetcher(t16_loader, ctx.device, **t16_pf_kw)
                     if ctx.is_main:
                         print(
@@ -4944,6 +5542,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             _invalidate_all_eval_caches()
             occ_gate_th = float(getattr(args, "occ_gate_threshold", 0.0))
             val_crit = base_criterion
+            has_ema_shadows = bool(ema is not None and eval_step > 0)
+            raw_tta_hflip = bool(eval_tta_hflip and (not eval_tta_hflip_best_only or not has_ema_shadows))
             raw_metrics = evaluate_vos_validation(
                 model,
                 eval_loader,
@@ -4969,6 +5569,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 composed_rz_area_thresh=composed_rz_area_thresh,
                 composed_rz_ultra_thresh=composed_rz_ultra_thresh,
                 composed_s2l_min_area=composed_s2l_min_area,
+                eval_tta_hflip=raw_tta_hflip,
+                eval_tta_hflip_mode=eval_tta_hflip_mode,
             )
             entry: dict[str, Any] = {
                 "event": event_name,
@@ -4983,7 +5585,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "val_loss": raw_metrics["val_loss"],
                 "val_occ_acc": raw_metrics["occ_acc"],
             }
-            if ema is not None and eval_step > 0:
+            if has_ema_shadows:
+                assert ema is not None
                 ema_by_decay: dict[str, dict[str, Any]] = {}
                 swa_by_key: dict[str, dict[str, Any]] = {}
                 best_jf = -1.0
@@ -4997,6 +5600,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 shadow_s2l = bool(eval_sam2long and not eval_sam2long_best_only)
                 shadow_rz = bool(eval_roi_zoom and not eval_sam2long_best_only)
                 shadow_comp = bool(eval_composed_s2l_rz and not eval_sam2long_best_only)
+                shadow_tta = bool(eval_tta_hflip and not eval_tta_hflip_best_only)
                 for d in eval_keys:
                     k_str = f"{d:g}" if isinstance(d, float) else str(d)
                     swap_cm = (
@@ -5032,6 +5636,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             composed_rz_area_thresh=composed_rz_area_thresh,
                             composed_rz_ultra_thresh=composed_rz_ultra_thresh,
                             composed_s2l_min_area=composed_s2l_min_area,
+                            eval_tta_hflip=shadow_tta,
+                            eval_tta_hflip_mode=eval_tta_hflip_mode,
                         )
                     if not swap_has_inv:
                         _invalidate_all_eval_caches()
@@ -5046,8 +5652,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         best_decay = d
                         best_metrics = em
                 assert best_metrics is not None and best_decay is not None
-                # Gen 6E/8 (`--eval-sam2long-best-only`): run 2-pass SAM2Long / ROI-Zoom / Composed ONLY on #1 BestEMA/SWA!
-                if (eval_sam2long or eval_roi_zoom or eval_composed_s2l_rz) and eval_sam2long_best_only:
+                # Gen 6E/8/8B: run 2-pass SAM2Long / ROI-Zoom / Composed / H-Flip TTA strictly on #1 BestEMA/SWA!
+                need_best_repass = bool(
+                    ((eval_sam2long or eval_roi_zoom or eval_composed_s2l_rz) and eval_sam2long_best_only)
+                    or (eval_tta_hflip and eval_tta_hflip_best_only)
+                )
+                if need_best_repass:
                     best_k_str = f"{best_decay:g}" if isinstance(best_decay, float) else str(best_decay)
                     swap_best = (
                         ema.swap_in(best_decay, invalidate_cache_fn=_invalidate_all_eval_caches)
@@ -5082,6 +5692,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             composed_rz_area_thresh=composed_rz_area_thresh,
                             composed_rz_ultra_thresh=composed_rz_ultra_thresh,
                             composed_s2l_min_area=composed_s2l_min_area,
+                            eval_tta_hflip=eval_tta_hflip,
+                            eval_tta_hflip_mode=eval_tta_hflip_mode,
                         )
                     if not swap_has_inv:
                         _invalidate_all_eval_caches()
@@ -5605,6 +6217,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             _nvfp4_mod.set_nvfp4_enabled(raw_model, False)
                     except Exception:
                         pass
+                    if nvfp4_qkv_enabled:
+                        for _m_qkv in raw_model.modules():
+                            if getattr(_m_qkv, "_nvfp4_qkv_active", False):
+                                setattr(_m_qkv, "_nvfp4_qkv_active", False)
                 if req_fp8_sdpa:
                     try:
                         from second_opt.vos import attention_3d as _a3d_mod
@@ -5780,6 +6396,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         cd_kwargs["prompt_part_drop_prob"] = base_prompt_part_drop * remain
                     if "tiny_zoom_in_prob" in set_aug_sig:
                         cd_kwargs["tiny_zoom_in_prob"] = eff_tiny_zoom_in * remain
+                    if "scale_jitter_prob" in set_aug_sig:
+                        cd_kwargs["scale_jitter_prob"] = base_scale_jitter * remain
                     if "aniso_ar_prob" in set_aug_sig:
                         cd_kwargs["aniso_ar_prob"] = base_aniso_ar * remain
                     elif "aspect_ratio_jitter" in set_aug_sig:
@@ -6508,6 +7126,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             if "composed_s2l_rz_hmm_bayes_jf" in last_eval_entry["raw"]:
                 results_dict["final_val_composed_s2l_rz_hmm_bayes_jf"] = last_eval_entry["raw"]["composed_s2l_rz_hmm_bayes_jf"]
                 results_dict["final_val_composed_s2l_rz_hmm_bayes_best_gamma"] = last_eval_entry["raw"]["composed_s2l_rz_hmm_bayes_best_gamma"]
+            if "tta_hflip_jf" in last_eval_entry["raw"]:
+                results_dict["final_val_tta_hflip_jf"] = last_eval_entry["raw"]["tta_hflip_jf"]
+            if "tta_hflip_hmm_bayes_jf" in last_eval_entry["raw"]:
+                results_dict["final_val_tta_hflip_hmm_bayes_jf"] = last_eval_entry["raw"]["tta_hflip_hmm_bayes_jf"]
+                results_dict["final_val_tta_hflip_hmm_bayes_best_gamma"] = last_eval_entry["raw"]["tta_hflip_hmm_bayes_best_gamma"]
+            if "tta_hflip_composed_s2l_rz_jf" in last_eval_entry["raw"]:
+                results_dict["final_val_tta_hflip_composed_s2l_rz_jf"] = last_eval_entry["raw"]["tta_hflip_composed_s2l_rz_jf"]
+            if "tta_hflip_composed_s2l_rz_hmm_bayes_jf" in last_eval_entry["raw"]:
+                results_dict["final_val_tta_hflip_composed_s2l_rz_hmm_bayes_jf"] = last_eval_entry["raw"]["tta_hflip_composed_s2l_rz_hmm_bayes_jf"]
+                results_dict["final_val_tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"] = last_eval_entry["raw"]["tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"]
             if "ema" in last_eval_entry:
                 results_dict["final_val_ema"] = last_eval_entry["ema"]
                 results_dict["final_ema_val_jf"] = last_eval_entry["ema_val_jf"]
@@ -6563,6 +7191,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 if "composed_s2l_rz_hmm_bayes_jf" in last_eval_entry["ema"]:
                     results_dict["final_ema_composed_s2l_rz_hmm_bayes_jf"] = last_eval_entry["ema"]["composed_s2l_rz_hmm_bayes_jf"]
                     results_dict["final_ema_composed_s2l_rz_hmm_bayes_best_gamma"] = last_eval_entry["ema"]["composed_s2l_rz_hmm_bayes_best_gamma"]
+                if "tta_hflip_jf" in last_eval_entry["ema"]:
+                    results_dict["final_ema_tta_hflip_jf"] = last_eval_entry["ema"]["tta_hflip_jf"]
+                if "tta_hflip_hmm_bayes_jf" in last_eval_entry["ema"]:
+                    results_dict["final_ema_tta_hflip_hmm_bayes_jf"] = last_eval_entry["ema"]["tta_hflip_hmm_bayes_jf"]
+                    results_dict["final_ema_tta_hflip_hmm_bayes_best_gamma"] = last_eval_entry["ema"]["tta_hflip_hmm_bayes_best_gamma"]
+                if "tta_hflip_composed_s2l_rz_jf" in last_eval_entry["ema"]:
+                    results_dict["final_ema_tta_hflip_composed_s2l_rz_jf"] = last_eval_entry["ema"]["tta_hflip_composed_s2l_rz_jf"]
+                if "tta_hflip_composed_s2l_rz_hmm_bayes_jf" in last_eval_entry["ema"]:
+                    results_dict["final_ema_tta_hflip_composed_s2l_rz_hmm_bayes_jf"] = last_eval_entry["ema"]["tta_hflip_composed_s2l_rz_hmm_bayes_jf"]
+                    results_dict["final_ema_tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"] = last_eval_entry["ema"]["tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"]
         if iso_calibration is not None:
             results_dict["iso_time_calibration"] = iso_calibration
         if extra_eval_entry is not None:
@@ -6614,6 +7252,19 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "composed_s2l_rz_hmm_bayes_jf",
                 "composed_s2l_rz_hmm_bayes_best_gamma",
                 "composed_s2l_rz_hmm_bayes_by_gamma",
+                "tta_hflip",
+                "tta_hflip_jf",
+                "tta_hflip_mode",
+                "tta_hflip_hmm_bayes",
+                "tta_hflip_hmm_bayes_jf",
+                "tta_hflip_hmm_bayes_best_gamma",
+                "tta_hflip_hmm_bayes_by_gamma",
+                "tta_hflip_composed_s2l_rz",
+                "tta_hflip_composed_s2l_rz_jf",
+                "tta_hflip_composed_s2l_rz_hmm_bayes",
+                "tta_hflip_composed_s2l_rz_hmm_bayes_jf",
+                "tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma",
+                "tta_hflip_composed_s2l_rz_hmm_bayes_by_gamma",
             }
             extra_raw = extra_eval_entry["raw"]
             results_dict["extra_val_manifest"] = extra_val_manifest_path
@@ -6644,6 +7295,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 results_dict["extra_val_raw_composed_s2l_rz_jf"] = extra_raw["composed_s2l_rz_jf"]
             if "composed_s2l_rz_hmm_bayes_jf" in extra_raw:
                 results_dict["extra_val_raw_composed_s2l_rz_hmm_bayes_jf"] = extra_raw["composed_s2l_rz_hmm_bayes_jf"]
+            if "tta_hflip_jf" in extra_raw:
+                results_dict["extra_val_raw_tta_hflip_jf"] = extra_raw["tta_hflip_jf"]
+            if "tta_hflip_hmm_bayes_jf" in extra_raw:
+                results_dict["extra_val_raw_tta_hflip_hmm_bayes_jf"] = extra_raw["tta_hflip_hmm_bayes_jf"]
+            if "tta_hflip_composed_s2l_rz_jf" in extra_raw:
+                results_dict["extra_val_raw_tta_hflip_composed_s2l_rz_jf"] = extra_raw["tta_hflip_composed_s2l_rz_jf"]
+            if "tta_hflip_composed_s2l_rz_hmm_bayes_jf" in extra_raw:
+                results_dict["extra_val_raw_tta_hflip_composed_s2l_rz_hmm_bayes_jf"] = extra_raw["tta_hflip_composed_s2l_rz_hmm_bayes_jf"]
             if "ema" in extra_eval_entry:
                 extra_ema = extra_eval_entry["ema"]
                 results_dict["extra_val_ema"] = extra_ema
@@ -6656,6 +7315,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 results_dict["extra_val_per_domain_ema"] = {
                     k: v for k, v in extra_ema.items() if k not in _scalar_val_keys
                 }
+                _m_macro_jf, _m_n_doms, _micro_jf = _compute_extra_val_summary_stats(extra_ema)
+                if _m_macro_jf is not None:
+                    results_dict["extra_val_ema_m24_jf"] = _m_macro_jf
+                    results_dict["extra_val_ema_multi_clip_macro_jf"] = _m_macro_jf
+                    results_dict["extra_val_ema_multi_clip_n_domains"] = _m_n_doms
+                if _micro_jf is not None:
+                    results_dict["extra_val_ema_micro_jf"] = _micro_jf
                 if "best_joint_gated_jf" in extra_ema:
                     results_dict["extra_val_ema_best_joint_gamma"] = extra_ema["best_joint_gamma"]
                     results_dict["extra_val_ema_best_joint_gated_jf"] = extra_ema["best_joint_gated_jf"]
@@ -6695,6 +7361,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 if "composed_s2l_rz_hmm_bayes_jf" in extra_ema:
                     results_dict["extra_val_ema_composed_s2l_rz_hmm_bayes_jf"] = extra_ema["composed_s2l_rz_hmm_bayes_jf"]
                     results_dict["extra_val_ema_composed_s2l_rz_hmm_bayes_best_gamma"] = extra_ema["composed_s2l_rz_hmm_bayes_best_gamma"]
+                if "tta_hflip_jf" in extra_ema:
+                    results_dict["extra_val_ema_tta_hflip_jf"] = extra_ema["tta_hflip_jf"]
+                if "tta_hflip_hmm_bayes_jf" in extra_ema:
+                    results_dict["extra_val_ema_tta_hflip_hmm_bayes_jf"] = extra_ema["tta_hflip_hmm_bayes_jf"]
+                    results_dict["extra_val_ema_tta_hflip_hmm_bayes_best_gamma"] = extra_ema["tta_hflip_hmm_bayes_best_gamma"]
+                if "tta_hflip_composed_s2l_rz_jf" in extra_ema:
+                    results_dict["extra_val_ema_tta_hflip_composed_s2l_rz_jf"] = extra_ema["tta_hflip_composed_s2l_rz_jf"]
+                if "tta_hflip_composed_s2l_rz_hmm_bayes_jf" in extra_ema:
+                    results_dict["extra_val_ema_tta_hflip_composed_s2l_rz_hmm_bayes_jf"] = extra_ema["tta_hflip_composed_s2l_rz_hmm_bayes_jf"]
+                    results_dict["extra_val_ema_tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"] = extra_ema["tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"]
                 if last_eval_entry is not None and "best_ema_decay" in last_eval_entry:
                     p_bd = last_eval_entry["best_ema_decay"]
                     pkey = f"{float(p_bd):g}" if isinstance(p_bd, (int, float)) else str(p_bd)
@@ -6796,6 +7472,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "composed_rz_area_thresh": composed_rz_area_thresh if composed_rz_area_thresh is not None else roi_zoom_area_thresh,
                 "composed_rz_ultra_thresh": composed_rz_ultra_thresh,
                 "composed_s2l_min_area": composed_s2l_min_area,
+                "eval_tta_hflip": eval_tta_hflip,
+                "eval_tta_hflip_best_only": eval_tta_hflip_best_only,
+                "eval_tta_hflip_mode": eval_tta_hflip_mode,
                 "distractor_loss_weight": distractor_loss_weight,
                 "distractor_margin": distractor_margin,
                 "distractor_gamma": distractor_gamma,
@@ -6805,9 +7484,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "overlap_trunk_opt": req_overlap_trunk_opt,
                 "overlap_trunk_opt_active": can_overlap_trunk_opt,
                 "fused_gn_gelu": req_fused_gn,
-                "nvfp4_mlp": nvfp4_enabled,
-                "nvfp4_min_m": int(getattr(args, "nvfp4_min_m", 10000)) if nvfp4_enabled else None,
-                "nvfp4_skip_last_n": int(getattr(args, "nvfp4_skip_last_n", 1)) if nvfp4_enabled else None,
+                "nvfp4_mlp": nvfp4_mlp_enabled,
+                "nvfp4_min_m": int(getattr(args, "nvfp4_min_m", 10000)) if nvfp4_mlp_enabled else None,
+                "nvfp4_skip_last_n": int(getattr(args, "nvfp4_skip_last_n", 1)) if nvfp4_mlp_enabled else None,
+                "nvfp4_qkv": nvfp4_qkv_enabled,
+                "nvfp4_qkv_min_m": nvfp4_qkv_min_m if nvfp4_qkv_enabled else None,
+                "nvfp4_qkv_skip_first_n": nvfp4_qkv_skip_first if nvfp4_qkv_enabled else None,
+                "nvfp4_qkv_skip_last_n": nvfp4_qkv_skip_last if nvfp4_qkv_enabled else None,
+                "crossblock_l2": req_crossblock_l2,
                 "fp8_sdpa": req_fp8_sdpa,
                 "fp8_sdpa_allow_asym_t8": req_fp8_sdpa_asym if req_fp8_sdpa else False,
                 "fp8_cd_flush_okls": fp8_cd_flush_mode,
@@ -6828,6 +7512,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "temporal_stride_v2": bool(getattr(args, "temporal_stride_v2", False) and base_temporal_stride > 0.0),
                 "prompt_part_drop_prob": base_prompt_part_drop,
                 "tiny_zoom_in_prob": base_tiny_zoom_in,
+                "scale_jitter_prob": base_scale_jitter,
+                "scale_jitter_range": list(base_scale_jitter_range),
+                "zoom_out_mean_pad": base_zoom_out_mean_pad,
+                "compile_gpu_aug": bool(getattr(prefetcher, "compile_gpu_aug", False)) if prefetcher is not None else False,
                 "aniso_ar_prob": base_aniso_ar,
                 "prog_res_frac": prog_res_frac,
                 "prog_res_size": prog_res_size,

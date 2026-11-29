@@ -171,16 +171,17 @@ def reset_nvfp4_amax_ring(amax_ring: torch.Tensor) -> None:
 
 
 def reset_nvfp4_amax_rings(model: nn.Module) -> int:
-    """Reset all NVFP4 `amax_ring` buffers across `model` (e.g. on ProgRes stage change / cooldown exit)."""
+    """Reset all NVFP4 `amax_ring` buffers (both MLP `_nvfp4_amax_ring` and QKV+O `_nvfp4_qkv_amax_ring`) across `model`."""
     count = 0
     seen: set[int] = set()
     for mod in model.modules():
         orig = getattr(mod, "_orig_mod", mod)
-        ring = getattr(orig, "_nvfp4_amax_ring", None)
-        if isinstance(ring, torch.Tensor) and id(ring) not in seen:
-            seen.add(id(ring))
-            reset_nvfp4_amax_ring(ring)
-            count += 1
+        for attr in ("_nvfp4_amax_ring", "_nvfp4_qkv_amax_ring"):
+            ring = getattr(orig, attr, None)
+            if isinstance(ring, torch.Tensor) and id(ring) not in seen:
+                seen.add(id(ring))
+                reset_nvfp4_amax_ring(ring)
+                count += 1
     return count
 
 
@@ -1206,6 +1207,16 @@ if _HAS_TRITON:
                 s_col_u8_ptr + (last_tile_c * nr_atoms64 + pid_r64) * 512 + swiz_pad,
                 tl.zeros((64, 4), dtype=tl.uint8),
             )
+else:  # pragma: no cover
+    _quant_e2m1_pack64_u16 = None  # type: ignore[assignment]
+    _pack_e2m1_rtn_u16_64 = None  # type: ignore[assignment]
+    _pack128x4_fp8_to_u32 = None  # type: ignore[assignment]
+    _nvfp4_fused_amax_kernel = None  # type: ignore[assignment]
+    _nvfp4_single_load_128x128_kernel = None  # type: ignore[assignment]
+    _rotate_amax_ring_kernel = None  # type: ignore[assignment]
+    _add_rmsnorm_stats_kernel = None  # type: ignore[assignment]
+    _rmsnorm_nvfp4_single_load_128x128_kernel = None  # type: ignore[assignment]
+    _fused_rmsnorm_nvfp4_dual_kernel = None  # type: ignore[assignment]
 
 
 def _launch_single_load_cuda(
@@ -2027,7 +2038,17 @@ _SECOND_OPT_NVFP4_AUTOCAST_LIB.impl("fused_rmsnorm_nvfp4_quant_v1", _fused_rmsno
 _SECOND_OPT_NVFP4_AUTOCAST_LIB.impl("fused_rmsnorm_nvfp4_w6_v1", _fused_rmsnorm_nvfp4_w6_autocast_cuda, "AutocastCUDA")
 
 
-def _nvfp4_scaled_mm(
+_HAS_SCALED_MM_V2: bool = hasattr(torch, "_scaled_mm_v2")
+try:
+    _NVFP4_RECIPE_INTS: list[int] = [F.ScalingType.BlockWise1x16.value, F.ScalingType.TensorWise.value]
+    _NVFP4_SWIZ_INTS: list[int] = [F.SwizzleType.SWIZZLE_32_4_4.value, F.SwizzleType.NO_SWIZZLE.value]
+except Exception:  # pragma: no cover
+    _HAS_SCALED_MM_V2 = False
+    _NVFP4_RECIPE_INTS = []
+    _NVFP4_SWIZ_INTS = []
+
+
+def _nvfp4_scaled_mm_fast(
     a_fp4: torch.Tensor,
     sa_blk: torch.Tensor,
     sa_glob: torch.Tensor,
@@ -2037,6 +2058,22 @@ def _nvfp4_scaled_mm(
     *,
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
+    """Fast NVFP4 scaled_mm dispatching `torch._scaled_mm_v2` with pre-allocated recipe/swizzle int lists."""
+    if _HAS_SCALED_MM_V2:
+        return torch._scaled_mm_v2(
+            a_fp4,
+            b_fp4_t,
+            [sa_blk, sa_glob],
+            _NVFP4_RECIPE_INTS,
+            _NVFP4_SWIZ_INTS,
+            [sb_blk, sb_glob],
+            _NVFP4_RECIPE_INTS,
+            _NVFP4_SWIZ_INTS,
+            None,
+            output_dtype,
+            (),
+            False,
+        )
     return F.scaled_mm(
         a_fp4,
         b_fp4_t,
@@ -2048,6 +2085,21 @@ def _nvfp4_scaled_mm(
         swizzle_b=[F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE],
         output_dtype=output_dtype,
         use_fast_accum=False,
+    )
+
+
+def _nvfp4_scaled_mm(
+    a_fp4: torch.Tensor,
+    sa_blk: torch.Tensor,
+    sa_glob: torch.Tensor,
+    b_fp4_t: torch.Tensor,
+    sb_blk: torch.Tensor,
+    sb_glob: torch.Tensor,
+    *,
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    return _nvfp4_scaled_mm_fast(
+        a_fp4, sa_blk, sa_glob, b_fp4_t, sb_blk, sb_glob, output_dtype=output_dtype
     )
 
 
@@ -2688,21 +2740,25 @@ def enable_nvfp4_mlp(
 
 
 def set_nvfp4_enabled(model: nn.Module, enabled: bool) -> int:
-    """Toggle `_nvfp4_active` across all NVFP4-enabled MLPs in `model` (`0` class mutations, `0` recompiles).
+    """Toggle `_nvfp4_active` (MLPs) and `_nvfp4_qkv_active` (QKV+O blocks) across `model` (`0` class mutations, `0` recompiles).
 
-    When re-enabling (`enabled=True`), automatically resets all `_nvfp4_amax_ring` buffers so the next
-    training step re-seeds exact post-RHT amaxes cleanly (e.g. after BF16 cooldown or stage switch).
+    When re-enabling (`enabled=True`), automatically resets BOTH `_nvfp4_amax_ring` (MLP) and
+    `_nvfp4_qkv_amax_ring` (QKV+O) buffers so the next training step re-seeds exact post-RHT amaxes cleanly.
     """
     flag = bool(enabled)
     count = 0
-    seen: set[int] = set()
+    seen_mlp: set[int] = set()
+    seen_qkv: set[int] = set()
     for mod in model.modules():
         orig = getattr(mod, "_orig_mod", mod)
-        if id(orig) in seen:
-            continue
-        if getattr(orig, "_nvfp4_enabled", False):
-            seen.add(id(orig))
+        oid = id(orig)
+        if getattr(orig, "_nvfp4_enabled", False) and oid not in seen_mlp:
+            seen_mlp.add(oid)
             orig._nvfp4_active = flag
+            count += 1
+        if getattr(orig, "_nvfp4_qkv_enabled", False) and oid not in seen_qkv:
+            seen_qkv.add(oid)
+            orig._nvfp4_qkv_active = flag
             count += 1
     if flag:
         reset_nvfp4_amax_rings(model)
@@ -2728,6 +2784,7 @@ __all__ = [
     "_nvfp4_quant_dual_auto_sr_v1",
     "_nvfp4_quant_dual_v1",
     "_nvfp4_rotate_amax_ring_v1",
+    "_nvfp4_scaled_mm_fast",
     "_nvfp4_single_load_delayed_v1",
     "can_use_fused_add_rmsnorm_nvfp4_mlp",
     "can_use_nvfp4_relu2_mlp",

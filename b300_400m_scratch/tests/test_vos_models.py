@@ -1017,7 +1017,12 @@ def test_mfbank_t_prev_vis_causal_occlusion_bridge_and_compile() -> None:
 
     captured: list[torch.Tensor] = []
     ck = vos_models._get_corr_kernels()
-    orig_flash = getattr(ck, "triton_mf_bank_flash_v1", None) if ck is not None else None
+    flash_attr = (
+        "triton_mf_bank_flash_q2"
+        if (ck is not None and getattr(ck, "triton_mf_bank_flash_q2", None) is not None)
+        else "triton_mf_bank_flash_v1"
+    )
+    orig_flash = getattr(ck, flash_attr, None) if ck is not None else None
 
     def _run_and_capture_prev_idx(conf_target: list[float]) -> torch.Tensor:
         T = len(conf_target)
@@ -1035,11 +1040,11 @@ def test_mfbank_t_prev_vis_causal_occlusion_bridge_and_compile() -> None:
             def _spy(*args, **kwargs):
                 captured.append(args[2].detach().cpu())  # t_prev_idx
                 return orig_flash(*args, **kwargs)
-            ck.triton_mf_bank_flash_v1 = _spy
+            setattr(ck, flash_attr, _spy)
             try:
                 mf(x_mid, phi_mid_n, prompt, occ_stats_in=occ_in)
             finally:
-                ck.triton_mf_bank_flash_v1 = orig_flash
+                setattr(ck, flash_attr, orig_flash)
             assert len(captured) == 1
             return captured[0][0]
 
@@ -1415,12 +1420,12 @@ def test_gen7b_two_monster_presets_512_compiled_nvfp4_s9_fp8_sdpa_and_cooldown(p
 
 
 def test_gen8a_six_monster_presets_budget_sharding_gn_mxfp8_and_debug_twins() -> None:
-    """Verify all 6 new Gen 8A ~396M presets (89 total), strictly orig GN, 1.0000x ZeRO-1, MXFP8 coverage, & debug twins."""
+    """Verify all Gen 8A/8B ~396M presets (90 total), strictly orig GN, 1.0000x ZeRO-1, MXFP8 coverage, & debug twins."""
     from second_opt.distributed import build_sharding_plan
     from second_opt.vos.fp8_linear import FP8Config, replace_linear_with_fp8
     from second_opt.vos.fused_gn_gelu import set_fused_gn_gelu_enabled
 
-    assert len(vos_models.VOS_PRESETS) == 89, f"Expected 89 official VOS_PRESETS, got {len(vos_models.VOS_PRESETS)}"
+    assert len(vos_models.VOS_PRESETS) == 90, f"Expected 90 official VOS_PRESETS, got {len(vos_models.VOS_PRESETS)}"
 
     specs = [
         (
@@ -1489,6 +1494,17 @@ def test_gen8a_six_monster_presets_budget_sharding_gn_mxfp8_and_debug_twins() ->
             False,
             False,
         ),
+        (
+            "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8",
+            ("H", "G", "A", "A", "H", "G", "A", "A"),
+            48,
+            [6] * 8,
+            [3, 7],
+            True,
+            True,
+            False,
+            False,
+        ),
     ]
     for name, exp_pat, exp_mats, exp_per_rank, exp_taps, exp_devos, exp_ic2, exp_ptr, exp_ps4x in specs:
         m = build_vos_model(name)
@@ -1529,6 +1545,7 @@ def test_gen8a_six_monster_presets_budget_sharding_gn_mxfp8_and_debug_twins() ->
         "debug_corryaad_2h2y4a_asym_mfbank_ps4x",
         "debug_corrgdn2_l12_1536_asym_mfbank_ps4x",
         "debug_corrgdn2_2h2g4a_asym_mfbank_2tap",
+        "debug_corrgdn2_2h2g4a_asym_mfbank_2tap_ic2",
     ):
         torch.manual_seed(810)
         dm = build_vos_model(dp, t_len=4, img_size=64).to(dev)
@@ -1560,12 +1577,13 @@ def test_gen8a_six_monster_presets_budget_sharding_gn_mxfp8_and_debug_twins() ->
         ("corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8", 7),
         ("corrgdn2_l12_1536_asym_mfbank_ps4x_2048", 11),
         ("corrgdn2_2h2g4a_asym_mfbank_2tap_2048_l8", 7),
+        ("corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8", 7),
     ],
 )
 def test_gen8a_six_presets_512_compiled_s11_nvfp4_fp8_sdpa_and_zero_stride_mismatch(
     preset: str, exp_nvfp4_blocks: int
 ) -> None:
-    """Verify all 6 Gen 8A ~396M presets @ 512^2 with S11 + NVFP4 + FP8 SDPA + fullgraph compile + 0 stride mismatch."""
+    """Verify all 7 Gen 8A/8B ~396M presets @ 512^2 with S11+S12+S13+W8+S14-L2 + NVFP4 + FP8 SDPA + 0 stride mismatch."""
     from second_opt.vos.attention_3d import enable_cudnn_fp8_sdpa, is_cudnn_fp8_sdpa_available
     from second_opt.vos.fp8_linear import FP8Config, replace_linear_with_fp8, set_fp8_enabled
     from second_opt.vos.nvfp4_mlp import enable_nvfp4_mlp, is_nvfp4_available, seed_nvfp4_sr_rank
@@ -1587,6 +1605,7 @@ def test_gen8a_six_presets_512_compiled_s11_nvfp4_fp8_sdpa_and_zero_stride_misma
         enable_cudnn_fp8_sdpa(m, True, allow_asym_t8=True)
     vos_models._get_fused_gn()
     vos_models._get_nvfp4_mlp()
+    vos_models._get_nvfp4_qkv()
     m = apply_regional_compile(m, criterion=None, mode="default", patch_1x1_channels_last=True, fullgraph=True)
 
     frames = torch.randn(2, 8, 3, 512, 512, device=dev, dtype=torch.bfloat16)
@@ -1609,9 +1628,9 @@ def test_gen8a_six_presets_512_compiled_s11_nvfp4_fp8_sdpa_and_zero_stride_misma
     mismatches = [
         (n, list(p.stride()), list(p.grad.stride()))
         for n, p in m.named_parameters()
-        if p.ndim == 4 and p.stride() != p.grad.stride()
+        if p.stride() != p.grad.stride()
     ]
-    assert not mismatches, f"{preset}: 4D stride mismatches {mismatches}"
+    assert not mismatches, f"{preset}: param/grad stride mismatches {mismatches}"
 
     # BF16 cooldown + odd-aspect eval
     m.zero_grad(set_to_none=True)
@@ -1629,6 +1648,132 @@ def test_gen8a_six_presets_512_compiled_s11_nvfp4_fp8_sdpa_and_zero_stride_misma
             (torch.rand(1, 1, 384, 512, device=dev) > 0.8).float(),
         )
         assert ev["mask_logits"].shape == (1, 4, 1, 384, 512) and torch.isfinite(ev["mask_logits"]).all()
+
+    del m
+    torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Gen 8B S14-Q1 512^2 verification")
+@pytest.mark.parametrize(
+    "preset,grad_ckpt",
+    [
+        ("corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8", False),
+        ("corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8", False),
+        ("corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8", True),
+        ("corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8", False),
+        ("corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8", False),
+    ],
+)
+def test_gen8b_full_stack_s12_s13_w8_s14_q1_512_compiled_lifecycle_and_zero_stride_mismatch(
+    preset: str, grad_ckpt: bool
+) -> None:
+    """Verify full Gen 8B native stack (`S12+S13+W8+S14 L2+Q1`) @ 512^2: §5.1 safety, ring reset, cooldown, eval, & 0 stride mismatch."""
+    from second_opt.vos.attention_3d import enable_cudnn_fp8_sdpa, is_cudnn_fp8_sdpa_available
+    from second_opt.vos.fp8_linear import FP8Config, replace_linear_with_fp8, set_fp8_enabled
+    from second_opt.vos.nvfp4_mlp import (
+        enable_nvfp4_mlp,
+        is_nvfp4_available,
+        reset_nvfp4_amax_rings,
+        seed_nvfp4_sr_rank,
+        set_nvfp4_enabled,
+    )
+    from second_opt.vos.nvfp4_qkv import enable_nvfp4_qkv, set_crossblock_l2_enabled
+    from second_opt.vos.regional_compile import apply_regional_compile, eval_eager_guard
+
+    dev = torch.device("cuda")
+    torch._dynamo.reset()
+    torch.manual_seed(808)
+    m = build_vos_model(preset, t_len=8, img_size=512, grad_checkpoint=grad_ckpt).to(dev)
+    pre_keys = list(m.state_dict().keys())
+    pre_ids = {n: id(p) for n, p in m.named_parameters()}
+
+    m.enable_channels_last_conv()
+    replace_linear_with_fp8(
+        m, FP8Config(recipe="mxfp8", min_in_features=1024, min_dim=1024, min_m=2048, fp8_eval=False)
+    )
+    if is_nvfp4_available(dev):
+        seed_nvfp4_sr_rank(0, 42)
+        st_mlp = enable_nvfp4_mlp(m, skip_last_n_blocks=1, min_m=10000)
+        st_qkv = enable_nvfp4_qkv(m, skip_first_n_blocks=1, skip_last_n_blocks=1, min_m=10000)
+        assert st_mlp["enabled"] == 7 and st_mlp["skipped_blocks"] == [7]
+        assert st_qkv["enabled"] == 6 and st_qkv["enabled_blocks"] == [1, 2, 3, 4, 5, 6]
+        assert st_qkv["skipped_blocks"] == [0, 7]
+    if is_cudnn_fp8_sdpa_available(dev):
+        enable_cudnn_fp8_sdpa(m, True, allow_asym_t8=True)
+
+    assert list(m.state_dict().keys()) == pre_keys
+    assert {n: id(p) for n, p in m.named_parameters()} == pre_ids
+
+    m = apply_regional_compile(m, criterion=None, mode="default", patch_1x1_channels_last=True, fullgraph=True)
+
+    frames = torch.randn(2, 8, 3, 512, 512, device=dev, dtype=torch.bfloat16)
+    prompt = (torch.rand(2, 1, 512, 512, device=dev) > 0.85).float()
+
+    # Run 2 steps to verify delayed amax ring rotation + steady state
+    for _step in range(2):
+        m.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = m(frames, prompt, return_aux=True)
+            loss = out["mask_logits"].float().square().mean() + out["occ_logits"].float().square().mean()
+            for a in out.get("aux_mask_logits", []):
+                loss = loss + 0.1 * a.float().square().mean()
+            if "pass1_mask_logits_s4" in out:
+                loss = loss + 0.1 * out["pass1_mask_logits_s4"].float().square().mean()
+            if "unc_logits" in out:
+                loss = loss + 0.1 * out["unc_logits"].float().square().mean()
+        loss.backward()
+        assert torch.isfinite(loss).all()
+
+    missing = [n for n, p in m.named_parameters() if p.grad is None]
+    assert not missing, f"{preset} (ckpt={grad_ckpt}): missing grads {missing}"
+    bad = [n for n, p in m.named_parameters() if not torch.isfinite(p.grad).all()]
+    assert not bad, f"{preset} (ckpt={grad_ckpt}): non-finite grads {bad[:5]}"
+    mismatches = [
+        (n, list(p.stride()), list(p.grad.stride()))
+        for n, p in m.named_parameters()
+        if p.stride() != p.grad.stride()
+    ]
+    assert not mismatches, f"{preset} (ckpt={grad_ckpt}): stride mismatches {mismatches}"
+
+    # Unified ring reset covers BOTH MLP (7) and QKV (6) = 13 rings!
+    if is_nvfp4_available(dev):
+        assert reset_nvfp4_amax_rings(m) == 13
+        # Unified BF16 cooldown disables BOTH MLP & QKV atomically
+        assert set_nvfp4_enabled(m, False) == 13
+    assert set_crossblock_l2_enabled(m, False) >= 1 and m._enable_crossblock_l2 is False
+    set_fp8_enabled(m, False)
+    m.zero_grad(set_to_none=True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_cd = m(frames, prompt, return_aux=True)
+        loss_cd = out_cd["mask_logits"].float().square().mean() + out_cd["occ_logits"].float().square().mean()
+    loss_cd.backward()
+    assert torch.isfinite(loss_cd).all()
+    assert set_crossblock_l2_enabled(m, True) >= 1 and m._enable_crossblock_l2 is True
+
+    # Re-enable + odd-aspect eval (no_grad must NOT mutate amax rings!)
+    set_fp8_enabled(m, True)
+    if is_nvfp4_available(dev):
+        set_nvfp4_enabled(m, True)
+        qkv_rings_before = [
+            b._nvfp4_qkv_amax_ring.clone()
+            for b in m.blocks
+            if hasattr(b, "_nvfp4_qkv_amax_ring")
+        ]
+    m.eval()
+    with torch.no_grad(), eval_eager_guard(m), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        ev = m(
+            torch.randn(1, 4, 3, 384, 512, device=dev, dtype=torch.bfloat16),
+            (torch.rand(1, 1, 384, 512, device=dev) > 0.8).float(),
+        )
+        assert ev["mask_logits"].shape == (1, 4, 1, 384, 512) and torch.isfinite(ev["mask_logits"]).all()
+    if is_nvfp4_available(dev):
+        qkv_rings_after = [
+            b._nvfp4_qkv_amax_ring
+            for b in m.blocks
+            if hasattr(b, "_nvfp4_qkv_amax_ring")
+        ]
+        for rb, ra in zip(qkv_rings_before, qkv_rings_after):
+            assert torch.equal(rb, ra), "eval/no_grad mutated _nvfp4_qkv_amax_ring!"
 
     del m
     torch.cuda.empty_cache()

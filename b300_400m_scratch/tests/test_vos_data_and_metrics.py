@@ -2766,3 +2766,209 @@ def test_gen8_zero_rebuild_sibling_distractor_data_loss_and_zero_recompile(tmp_p
         assert ds_v8.dataset_counts().get("mots20", 0) > 0 and ds_v8.dataset_counts().get("vkitti2", 0) > 0
 
 
+# ---------------------------------------------------------------------------
+# 12. Gen 8B (`#763` §2 / `#770` §4.1): Causal Scale-Jitter, Zoom-Out Mean-Pad & Compiled GPU Aug
+# ---------------------------------------------------------------------------
+
+
+def test_gen8b_scale_jitter_zoom_out_mean_pad_and_compiled_prefetcher(tmp_path: Path) -> None:
+    """Verify #763 §3 Tests #4-#6 (zero extra RNG, causality/tiny-guard/bbox-clamp, mean-pad+distractor) & compiled aug."""
+    import inspect
+    from second_opt.vos.data import _apply_prompt_morph_jitter, _apply_prompt_part_drop
+
+    # 1. Strict zero-D2H-sync invariant across all Gen 8B data/aug hot-path functions
+    for fn_name, fn in [
+        ("gpu_vos_augment", gpu_vos_augment),
+        ("_apply_prompt_morph_jitter", _apply_prompt_morph_jitter),
+        ("_apply_prompt_part_drop", _apply_prompt_part_drop),
+        ("AsyncVOSBatchPrefetcher._build_gpu_batch_async", AsyncVOSBatchPrefetcher._build_gpu_batch_async),
+        ("AsyncVOSBatchPrefetcher._get_or_build_compiled_aug", AsyncVOSBatchPrefetcher._get_or_build_compiled_aug),
+        ("AsyncVOSBatchPrefetcher.set_aug_probs", AsyncVOSBatchPrefetcher.set_aug_probs),
+    ]:
+        src = inspect.getsource(fn)
+        assert ".any()" not in src, f"D2H sync `.any()` found in {fn_name}"
+        assert ".item()" not in src, f"D2H sync `.item()` found in {fn_name}"
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda:0"))
+
+    for dev in devices:
+        # 2. Spec §3 Test #4: scale_jitter_prob=0.0 + zoom_out_mean_pad=False -> bit-exact parity (0 extra RNG draws!)
+        b, t, h, w = 2, 4, 64, 64
+        rgb = torch.randint(0, 256, (b, t, h, w, 3), dtype=torch.uint8, device=dev)
+        masks = torch.zeros((b, t, h, w), dtype=torch.float32, device=dev)
+        masks[:, :, 16:40, 16:40] = 1.0
+        valid = torch.ones((b, t), dtype=torch.bool, device=dev)
+
+        g1 = torch.Generator(device=dev).manual_seed(2026)
+        f1, m1, v1, i1 = gpu_vos_augment(
+            rgb, masks, valid, None,
+            training=True, dtype=torch.float32,
+            hflip_prob=0.5, affine_prob=0.75, color_jitter_prob=0.75, temporal_reverse_prob=0.25,
+            tiny_zoom_prob=0.20, tiny_zoom_in_prob=0.20, aniso_ar_prob=0.12,
+            generator=g1,
+        )
+        g2 = torch.Generator(device=dev).manual_seed(2026)
+        f2, m2, v2, i2 = gpu_vos_augment(
+            rgb, masks, valid, None,
+            training=True, dtype=torch.float32,
+            hflip_prob=0.5, affine_prob=0.75, color_jitter_prob=0.75, temporal_reverse_prob=0.25,
+            tiny_zoom_prob=0.20, tiny_zoom_in_prob=0.20, aniso_ar_prob=0.12,
+            scale_jitter_prob=0.0, scale_jitter_range=(0.70, 1.65), zoom_out_mean_pad=False,
+            generator=g2,
+        )
+        assert torch.equal(f1, f2)
+        assert torch.equal(m1, m2)
+        assert torch.equal(v1, v2)
+        assert i1 is None and i2 is None
+
+        # 3. Spec §3 Test #5a: Strict t=0 causality (perturbing masks[:, 1:] produces bit-identical frames & masks[:, 0]!)
+        masks_p = masks.clone()
+        masks_p[:, 1:] = 0.0
+        masks_p[:, 1:, 0:8, 0:8] = 1.0
+        ga = torch.Generator(device=dev).manual_seed(777)
+        fa, ma, _, _ = gpu_vos_augment(
+            rgb, masks, valid, None,
+            training=True, dtype=torch.float32,
+            hflip_prob=0.5, affine_prob=0.0, color_jitter_prob=0.0, temporal_reverse_prob=0.0,
+            scale_jitter_prob=1.0, scale_jitter_range=(0.70, 1.65), zoom_out_mean_pad=True,
+            generator=ga,
+        )
+        gb = torch.Generator(device=dev).manual_seed(777)
+        fb, mb, _, _ = gpu_vos_augment(
+            rgb, masks_p, valid, None,
+            training=True, dtype=torch.float32,
+            hflip_prob=0.5, affine_prob=0.0, color_jitter_prob=0.0, temporal_reverse_prob=0.0,
+            scale_jitter_prob=1.0, scale_jitter_range=(0.70, 1.65), zoom_out_mean_pad=True,
+            generator=gb,
+        )
+        assert torch.equal(fa, fb)
+        assert torch.equal(ma[:, 0], mb[:, 0])
+
+        # 4. Spec §3 Test #5b: Tiny-object zoom-out guard (10x10=100 px < 256 px on 512^2 NEVER shrinks below 1.0x!)
+        h5, w5 = 512, 512
+        rgb_tiny = torch.full((1, 2, h5, w5, 3), 100, dtype=torch.uint8, device=dev)
+        m_tiny = torch.zeros((1, 2, h5, w5), dtype=torch.float32, device=dev)
+        m_tiny[0, :, 250:260, 250:260] = 1.0  # 100 px < 256 px and < 0.5%
+        v_tiny = torch.ones((1, 2), dtype=torch.bool, device=dev)
+        for seed in range(25):
+            gt = torch.Generator(device=dev).manual_seed(5000 + seed)
+            _, mt_out, _, _ = gpu_vos_augment(
+                rgb_tiny, m_tiny, v_tiny, None,
+                training=True, dtype=torch.float32,
+                hflip_prob=0.0, affine_prob=0.0, color_jitter_prob=0.0, temporal_reverse_prob=0.0,
+                scale_jitter_prob=1.0, scale_jitter_range=(0.70, 0.85), zoom_out_mean_pad=True,
+                generator=gt,
+            )
+            area_out = float(mt_out[0, 0, 0].sum().item())
+            assert area_out >= 95.0, f"Tiny target shrunk on seed={seed}: {area_out} < 95 px!"
+
+        # 5. Spec §3 Test #5c: Corner 64x64 target under scale_jitter=(1.40, 1.65) preserves 100% of t=0 bbox inside crop!
+        m_corner = torch.zeros((1, 2, h5, w5), dtype=torch.float32, device=dev)
+        m_corner[0, :, 20:84, 20:84] = 1.0  # 64x64 = 4096 px near top-left corner (20, 20)
+        for seed in range(12):
+            gc = torch.Generator(device=dev).manual_seed(6000 + seed)
+            _, mc_out, _, _ = gpu_vos_augment(
+                rgb_tiny, m_corner, v_tiny, None,
+                training=True, dtype=torch.float32,
+                hflip_prob=0.0, affine_prob=0.0, color_jitter_prob=0.0, temporal_reverse_prob=0.0,
+                scale_jitter_prob=1.0, scale_jitter_range=(1.40, 1.65), zoom_out_mean_pad=True,
+                generator=gc,
+            )
+            m0_c = mc_out[0, 0, 0] > 0.5
+            area_c = float(m0_c.sum().item())
+            # Scale in [1.40, 1.65] -> unclipped area must be >= 0.90 * 1.40^2 * 4096 (~7225 px)!
+            assert area_c >= 0.90 * (1.40 ** 2) * 4096.0, f"Corner target clipped on seed={seed}: area={area_c}"
+            # Because original bbox had 20 px margin from image border, bbox-clamped crop preserves non-clipped mask!
+            assert not bool(m0_c[0, :].any().item()) and not bool(m0_c[-1, :].any().item())
+            assert not bool(m0_c[:, 0].any().item()) and not bool(m0_c[:, -1].any().item())
+
+        # 6. Spec §3 Test #6: Zoom-out mean-RGB pad (0.0 post-norm!) vs reflection & distractor_bool OOB zeroing!
+        h_z, w_z = 64, 64
+        rgb_edge = torch.zeros((1, 2, h_z, w_z, 3), dtype=torch.uint8, device=dev)
+        rgb_edge[:, :, :, :16, 0] = 255  # bright red edge strip -> reflection duplicates bright red into OOB!
+        rgb_edge[:, :, :, 16:, 1] = 220  # bright green interior
+        m_edge = torch.zeros((1, 2, h_z, w_z), dtype=torch.float32, device=dev)
+        m_edge[0, :, 8:56, 0:16] = 1.0  # edge-touching target
+        d_edge = torch.zeros((1, 2, h_z, w_z), dtype=torch.bool, device=dev)
+        d_edge[0, :, 8:56, 48:64] = True  # edge-touching sibling distractor on right edge!
+        v_edge = torch.ones((1, 2), dtype=torch.bool, device=dev)
+
+        g_mp = torch.Generator(device=dev).manual_seed(9001)
+        f_mp, m_mp, _, _, d_mp = gpu_vos_augment(
+            rgb_edge, m_edge, v_edge, None,
+            training=True, dtype=torch.float32,
+            hflip_prob=0.0, affine_prob=0.0, color_jitter_prob=0.0, temporal_reverse_prob=0.0,
+            max_rotation_deg=0.0,
+            scale_jitter_prob=1.0, scale_jitter_range=(0.70, 0.70), zoom_out_mean_pad=True,
+            distractor_bool=d_edge, return_distractor=True,
+            generator=g_mp,
+        )
+        g_ref = torch.Generator(device=dev).manual_seed(9001)
+        f_ref, _, _, _, _ = gpu_vos_augment(
+            rgb_edge, m_edge, v_edge, None,
+            training=True, dtype=torch.float32,
+            hflip_prob=0.0, affine_prob=0.0, color_jitter_prob=0.0, temporal_reverse_prob=0.0,
+            max_rotation_deg=0.0,
+            scale_jitter_prob=1.0, scale_jitter_range=(0.70, 0.70), zoom_out_mean_pad=False,
+            distractor_bool=d_edge, return_distractor=True,
+            generator=g_ref,
+        )
+        assert d_mp is not None and d_mp.dtype == torch.bool
+        # With scale=0.70, ~51% of pixels are OOB -> exact IMAGENET_MEAN normalizes to exact 0.0 across all 3 RGB channels!
+        is_exact_mean_px = f_mp[0, 0].abs().amax(dim=0) < 1e-5
+        oob_frac = float(is_exact_mean_px.float().mean().item())
+        assert oob_frac >= 0.30, f"Expected >=30% exact IMAGENET_MEAN OOB pixels at scale=0.70, got {oob_frac:.3f}"
+        # Every OOB pixel has exact 0 target mask AND exact False distractor mask!
+        assert float(m_mp[0, 0, 0][is_exact_mean_px].sum().item()) == 0.0
+        assert int(d_mp[0, 0, 0][is_exact_mean_px].sum().item()) == 0
+        # Meanwhile reflection mode (zoom_out_mean_pad=False) reflects bright red/green pixels into those OOB pixels!
+        assert float(f_ref[0, 0][:, is_exact_mean_px].abs().mean().item()) > 0.5
+
+    # 7. Compiled AsyncVOSBatchPrefetcher (compile_gpu_aug=True) on CUDA: WSD cooldown + RNG variation + target_hw switch
+    if torch.cuda.is_available():
+        _, man_path = _make_synthetic_shard_dataset(tmp_path / "comp_aug", n_clips=12, t=6, size=64)
+        ds_c = VOSMemmapDataset(man_path)
+        ld_c = DistributedVOSLoader(ds_c, batch_size=4, seed=13, num_threads=2)
+        with AsyncVOSBatchPrefetcher(
+            ld_c,
+            device="cuda:0",
+            dtype=torch.bfloat16,
+            training=True,
+            augment=True,
+            occ_aug_prob=0.5,
+            copy_paste_prob=0.35,
+            tiny_zoom_in_prob=0.20,
+            scale_jitter_prob=0.25,
+            scale_jitter_range=(0.70, 1.65),
+            zoom_out_mean_pad=True,
+            aniso_ar_prob=0.12,
+            prompt_jitter_prob=0.5,
+            prompt_jitter_radius=2,
+            prompt_part_drop_prob=0.15,
+            target_hw=48,
+            compile_gpu_aug=True,
+        ) as pref:
+            assert pref.compile_gpu_aug is True
+            b0 = pref.next_batch()
+            b1 = pref.next_batch()
+            assert b0.frames.shape == (4, 6, 3, 48, 48)
+            assert not torch.equal(b0.frames, b1.frames)
+            # Switch resolution & anneal cooldown probs -> 0.0
+            pref.set_target_size(None)
+            pref.set_aug_probs(
+                occ_aug_prob=0.0,
+                scale_jitter_prob=0.0,
+                prompt_jitter_prob=0.0,
+                prompt_part_drop_prob=0.0,
+            )
+            pref.flush_gpu_queue()
+            b2 = pref.next_batch()
+            assert b2.frames.shape == (4, 6, 3, 64, 64)
+            assert torch.equal(b2.prompt_mask, b2.target_masks[:, 0])
+            assert torch.all(b2.target_masks[:, 1:].sum(dim=(2, 3, 4)) > 0.5)
+            torch.cuda.synchronize("cuda:0")
+
+
+

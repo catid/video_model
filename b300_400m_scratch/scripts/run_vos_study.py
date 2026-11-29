@@ -221,7 +221,7 @@ GEN7_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8", "family": "corr_gdn2_v3", "tag": "g7b_2h2g4a_ps4x", "default_bs": 4},
 ]
 
-# 6 Gen 8 ~400M presets (`#733`: 2H:2G:4A PS4x+IC2, PtrBank, 2H:0G:6A, Y-128 CorrYaad-ETTT, L=12 D=1536, 2H:2G:4A 2-Tap)
+# 7 Gen 8/8B ~400M presets (`#733`/`#771`: 2H:2G:4A PS4x+IC2, PtrBank, 2H:0G:6A, Y-128 CorrYaad-ETTT, L=12 D=1536, 2H:2G:4A 2-Tap, 2H:2G:4A 2-Tap+IC2)
 GEN8_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_ps4x_ic2_2048_l8", "family": "corr_gdn2_v3", "tag": "g8_2h2g4a_ps4x_ic2", "default_bs": 4},
     {"preset": "corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8", "family": "corr_gdn2_v3", "tag": "g8_2h2g4a_ptrbank_ps4x", "default_bs": 4},
@@ -229,9 +229,10 @@ GEN8_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8", "family": "corr_gdn2_v3", "tag": "g8_yaad_2h2y4a_ps4x", "default_bs": 4},
     {"preset": "corrgdn2_l12_1536_asym_mfbank_ps4x_2048", "family": "corr_gdn2_v3", "tag": "g8_l12_1536_ps4x", "default_bs": 4},
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_2tap_2048_l8", "family": "corr_gdn2_v3", "tag": "g8_2h2g4a_2tap", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8", "family": "corr_gdn2_v3", "tag": "g8b_2h2g4a_2tap_ic2", "default_bs": 4},
 ]
 
-# All 89 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+# All 90 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
 ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     GEN1_ARCH_PRESETS
     + GEN1B_COMPOSE_PRESETS
@@ -695,6 +696,13 @@ class VOSRunSpec:
     composed_rz_area_thresh: float | None = None
     composed_rz_ultra_thresh: float | None = None
     composed_s2l_min_area: float | None = None
+    # Gen 8B (`#763`/`#769`/`#771`) Causal Scale-Jitter, Training-Free H-Flip TTA, & S14 NVFP4-QKV/L2 flags (all off/None default!)
+    scale_jitter_prob: float = 0.0
+    scale_jitter_range: str | None = None
+    zoom_out_mean_pad: bool | None = None
+    eval_tta_hflip: bool = False
+    eval_tta_hflip_best_only: bool | None = None
+    eval_tta_hflip_mode: str | None = None
     distractor_loss_weight: float = 0.0
     distractor_margin: float | None = None
     distractor_gamma: float | None = None
@@ -708,6 +716,11 @@ class VOSRunSpec:
     nvfp4_mlp: bool = False
     nvfp4_min_m: int | None = None
     nvfp4_skip_last_n: int | None = None
+    nvfp4_qkv: bool = False
+    nvfp4_qkv_min_m: int | None = None
+    nvfp4_qkv_skip_first_n: int | None = None
+    nvfp4_qkv_skip_last_n: int | None = None
+    crossblock_l2: bool | None = None
     fp8_sdpa: bool = False
     fp8_sdpa_allow_asym_t8: bool | None = None
     fp8_cd_flush_okls: str | None = None
@@ -813,6 +826,29 @@ def _resolve_best_swa_frac(res: dict[str, Any]) -> float | None:
         except ValueError:
             return None
     return None
+
+
+def _extract_multi_clip_macro_jf(res: dict[str, Any]) -> float | None:
+    """Extract or compute Custom Val M24 macro J&F across all multi-clip domains (`n_clips > 1`, excl. 1-clip fred/aot)."""
+    direct = res.get("extra_val_ema_m24_jf")
+    if direct is not None:
+        try:
+            return float(direct)
+        except (TypeError, ValueError):
+            pass
+    ee = res.get("extra_val_ema")
+    if not isinstance(ee, dict):
+        return None
+    pds = ee.get("per_dataset")
+    if not isinstance(pds, dict) or not pds:
+        return None
+    vals: list[float] = []
+    for info in pds.values():
+        if isinstance(info, dict) and int(info.get("n_clips", 0)) > 1 and info.get("JF") is not None:
+            vals.append(float(info["JF"]))
+    if not vals:
+        return None
+    return round(sum(vals) / float(len(vals)), 6)
 
 
 def extract_run_metrics(summary: dict[str, Any]) -> dict[str, Any]:
@@ -964,6 +1000,55 @@ def extract_run_metrics(summary: dict[str, Any]) -> dict[str, Any]:
         "composed_s2l_rz_hmm_bayes_jf": float(best_dict["composed_s2l_rz_hmm_bayes_jf"])
         if isinstance(best_dict, dict) and best_dict.get("composed_s2l_rz_hmm_bayes_jf") is not None
         else None,
+        "tta_hflip_jf": float(best_dict["tta_hflip_jf"])
+        if isinstance(best_dict, dict) and best_dict.get("tta_hflip_jf") is not None
+        else None,
+        "tta_hflip_hmm_bayes_jf": float(best_dict["tta_hflip_hmm_bayes_jf"])
+        if isinstance(best_dict, dict) and best_dict.get("tta_hflip_hmm_bayes_jf") is not None
+        else None,
+        "tta_hflip_composed_s2l_rz_jf": float(best_dict["tta_hflip_composed_s2l_rz_jf"])
+        if isinstance(best_dict, dict) and best_dict.get("tta_hflip_composed_s2l_rz_jf") is not None
+        else None,
+        "tta_hflip_composed_s2l_rz_hmm_bayes_jf": float(best_dict["tta_hflip_composed_s2l_rz_hmm_bayes_jf"])
+        if isinstance(best_dict, dict) and best_dict.get("tta_hflip_composed_s2l_rz_hmm_bayes_jf") is not None
+        else None,
+        "extra_val_ema_micro_jf": float((res.get("extra_val_ema") or {})["micro_JF"])
+        if isinstance(res.get("extra_val_ema"), dict) and (res["extra_val_ema"].get("micro_JF") is not None)
+        else None,
+        "extra_val_ema_m24_jf": _extract_multi_clip_macro_jf(res),
+        "extra_val_ema_composed_s2l_rz_hmm_bayes_jf": float(res["extra_val_ema_composed_s2l_rz_hmm_bayes_jf"])
+        if res.get("extra_val_ema_composed_s2l_rz_hmm_bayes_jf") is not None
+        else (
+            float((res.get("extra_val_ema") or {})["composed_s2l_rz_hmm_bayes_jf"])
+            if isinstance(res.get("extra_val_ema"), dict)
+            and (res["extra_val_ema"].get("composed_s2l_rz_hmm_bayes_jf") is not None)
+            else None
+        ),
+        "extra_val_ema_tta_hflip_jf": float(res["extra_val_ema_tta_hflip_jf"])
+        if res.get("extra_val_ema_tta_hflip_jf") is not None
+        else (
+            float((res.get("extra_val_ema") or {})["tta_hflip_jf"])
+            if isinstance(res.get("extra_val_ema"), dict) and (res["extra_val_ema"].get("tta_hflip_jf") is not None)
+            else None
+        ),
+        "extra_val_ema_tta_hflip_hmm_bayes_jf": float(res["extra_val_ema_tta_hflip_hmm_bayes_jf"])
+        if res.get("extra_val_ema_tta_hflip_hmm_bayes_jf") is not None
+        else (
+            float((res.get("extra_val_ema") or {})["tta_hflip_hmm_bayes_jf"])
+            if isinstance(res.get("extra_val_ema"), dict)
+            and (res["extra_val_ema"].get("tta_hflip_hmm_bayes_jf") is not None)
+            else None
+        ),
+        "extra_val_ema_tta_hflip_composed_s2l_rz_hmm_bayes_jf": float(
+            res["extra_val_ema_tta_hflip_composed_s2l_rz_hmm_bayes_jf"]
+        )
+        if res.get("extra_val_ema_tta_hflip_composed_s2l_rz_hmm_bayes_jf") is not None
+        else (
+            float((res.get("extra_val_ema") or {})["tta_hflip_composed_s2l_rz_hmm_bayes_jf"])
+            if isinstance(res.get("extra_val_ema"), dict)
+            and (res["extra_val_ema"].get("tta_hflip_composed_s2l_rz_hmm_bayes_jf") is not None)
+            else None
+        ),
     }
 
 
@@ -1210,6 +1295,14 @@ def build_torchrun_command(
         cmd.extend(["--prompt-part-drop-prob", f"{spec.prompt_part_drop_prob:.6g}"])
     if spec.tiny_zoom_in_prob > 0.0:
         cmd.extend(["--tiny-zoom-in-prob", f"{spec.tiny_zoom_in_prob:.6g}"])
+    if spec.scale_jitter_prob > 0.0:
+        cmd.extend(["--scale-jitter-prob", f"{spec.scale_jitter_prob:.6g}"])
+    if spec.scale_jitter_range:
+        cmd.extend(["--scale-jitter-range", str(spec.scale_jitter_range)])
+    if spec.zoom_out_mean_pad is True:
+        cmd.append("--zoom-out-mean-pad")
+    elif spec.zoom_out_mean_pad is False:
+        cmd.append("--no-zoom-out-mean-pad")
     if spec.aniso_ar_prob > 0.0:
         cmd.extend(["--aniso-ar-prob", f"{spec.aniso_ar_prob:.6g}"])
     if spec.anchor_swap_monotonic is True:
@@ -1248,6 +1341,14 @@ def build_torchrun_command(
         cmd.extend(["--composed-rz-ultra-thresh", f"{spec.composed_rz_ultra_thresh:.6g}"])
     if spec.composed_s2l_min_area is not None:
         cmd.extend(["--composed-s2l-min-area", f"{spec.composed_s2l_min_area:.6g}"])
+    if spec.eval_tta_hflip:
+        cmd.append("--eval-tta-hflip")
+    if spec.eval_tta_hflip_best_only is True:
+        cmd.append("--eval-tta-hflip-best-only")
+    elif spec.eval_tta_hflip_best_only is False:
+        cmd.append("--no-eval-tta-hflip-best-only")
+    if spec.eval_tta_hflip_mode:
+        cmd.extend(["--eval-tta-hflip-mode", str(spec.eval_tta_hflip_mode)])
     if spec.distractor_loss_weight > 0.0:
         cmd.extend(["--distractor-loss-weight", f"{spec.distractor_loss_weight:.6g}"])
     if spec.distractor_margin is not None:
@@ -1274,6 +1375,18 @@ def build_torchrun_command(
         cmd.extend(["--nvfp4-min-m", str(int(spec.nvfp4_min_m))])
     if spec.nvfp4_skip_last_n is not None:
         cmd.extend(["--nvfp4-skip-last-n", str(int(spec.nvfp4_skip_last_n))])
+    if spec.nvfp4_qkv:
+        cmd.append("--nvfp4-qkv")
+    if spec.nvfp4_qkv_min_m is not None:
+        cmd.extend(["--nvfp4-qkv-min-m", str(int(spec.nvfp4_qkv_min_m))])
+    if spec.nvfp4_qkv_skip_first_n is not None:
+        cmd.extend(["--nvfp4-qkv-skip-first-n", str(int(spec.nvfp4_qkv_skip_first_n))])
+    if spec.nvfp4_qkv_skip_last_n is not None:
+        cmd.extend(["--nvfp4-qkv-skip-last-n", str(int(spec.nvfp4_qkv_skip_last_n))])
+    if spec.crossblock_l2 is True:
+        cmd.append("--crossblock-l2")
+    elif spec.crossblock_l2 is False:
+        cmd.append("--no-crossblock-l2")
     if spec.fp8_sdpa:
         cmd.append("--fp8-sdpa")
     if spec.fp8_sdpa_allow_asym_t8 is True:
@@ -1466,6 +1579,11 @@ def _calib_cache_key(spec: VOSRunSpec, nproc: int, *, stage1_size: int | None = 
         "nvfp4_mlp": True if spec.nvfp4_mlp else None,
         "nvfp4_min_m": int(spec.nvfp4_min_m) if (spec.nvfp4_mlp and spec.nvfp4_min_m is not None) else None,
         "nvfp4_skip_last_n": int(spec.nvfp4_skip_last_n) if (spec.nvfp4_mlp and spec.nvfp4_skip_last_n is not None) else None,
+        "nvfp4_qkv": True if spec.nvfp4_qkv else None,
+        "nvfp4_qkv_min_m": int(spec.nvfp4_qkv_min_m) if (spec.nvfp4_qkv and spec.nvfp4_qkv_min_m is not None) else None,
+        "nvfp4_qkv_skip_first_n": int(spec.nvfp4_qkv_skip_first_n) if (spec.nvfp4_qkv and spec.nvfp4_qkv_skip_first_n is not None) else None,
+        "nvfp4_qkv_skip_last_n": int(spec.nvfp4_qkv_skip_last_n) if (spec.nvfp4_qkv and spec.nvfp4_qkv_skip_last_n is not None) else None,
+        "crossblock_l2": bool(spec.crossblock_l2) if spec.crossblock_l2 is not None else None,
         "fp8_sdpa": True if spec.fp8_sdpa else None,
         "fp8_sdpa_allow_asym_t8": bool(spec.fp8_sdpa_allow_asym_t8) if (spec.fp8_sdpa and spec.fp8_sdpa_allow_asym_t8 is not None) else None,
         "sprint_keep_ratio": float(spec.sprint_keep_ratio) if spec.sprint_keep_ratio is not None else None,
@@ -1632,6 +1750,9 @@ class VOSStudyRunner:
                 "composed_rz_area_thresh": None,
                 "composed_rz_ultra_thresh": None,
                 "composed_s2l_min_area": None,
+                "eval_tta_hflip": False,
+                "eval_tta_hflip_best_only": None,
+                "eval_tta_hflip_mode": None,
                 "t16_manifest": None,
                 "t16_real_mix_prob": None,
                 "t16_t8_interleave_prob": None,
@@ -2651,6 +2772,15 @@ def load_custom_spec_file(
         occ_detach_val = bool(_get(item, "occ_detach_trunk", False))
         part_drop_val = float(_get(item, "prompt_part_drop_prob", 0.0))
         tiny_zi_val = float(_get(item, "tiny_zoom_in_prob", 0.0))
+        sj_prob_val = float(_get(item, "scale_jitter_prob", 0.0))
+        sj_range_raw = _get(item, "scale_jitter_range", None)
+        if isinstance(sj_range_raw, (list, tuple)) and len(sj_range_raw) == 2:
+            sj_range_val: str | None = f"{float(sj_range_raw[0]):g},{float(sj_range_raw[1]):g}"
+        elif sj_range_raw is not None and str(sj_range_raw).strip():
+            sj_range_val = str(sj_range_raw).strip()
+        else:
+            sj_range_val = None
+        zom_pad_raw = _get(item, "zoom_out_mean_pad", None)
         aniso_ar_val = float(_get(item, "aniso_ar_prob", 0.0))
         anc_mono_raw = _get(item, "anchor_swap_monotonic", None)
         tstride_prob_val = float(_get(item, "temporal_stride_prob", 0.0))
@@ -2672,6 +2802,9 @@ def load_custom_spec_file(
         comp_rz_ath_val = _get(item, "composed_rz_area_thresh", None)
         comp_rz_uth_val = _get(item, "composed_rz_ultra_thresh", None)
         comp_s2l_ma_val = _get(item, "composed_s2l_min_area", None)
+        eval_tta_val = bool(_get(item, "eval_tta_hflip", False))
+        eval_tta_bo_raw = _get(item, "eval_tta_hflip_best_only", None)
+        eval_tta_mode_val = _get(item, "eval_tta_hflip_mode", None)
         dist_w_val = float(_get(item, "distractor_loss_weight", 0.0))
         dist_m_val = _get(item, "distractor_margin", None)
         dist_g_val = _get(item, "distractor_gamma", None)
@@ -2684,6 +2817,11 @@ def load_custom_spec_file(
         nvfp4_val = bool(_get(item, "nvfp4_mlp", False))
         nvfp4_min_m_val = _get(item, "nvfp4_min_m", None)
         nvfp4_skip_val = _get(item, "nvfp4_skip_last_n", None)
+        nvfp4_qkv_val = bool(_get(item, "nvfp4_qkv", False))
+        nvfp4_qkv_min_m_val = _get(item, "nvfp4_qkv_min_m", None)
+        nvfp4_qkv_sf_val = _get(item, "nvfp4_qkv_skip_first_n", None)
+        nvfp4_qkv_sl_val = _get(item, "nvfp4_qkv_skip_last_n", None)
+        crossblock_l2_raw = _get(item, "crossblock_l2", None)
         fp8_sdpa_val = bool(_get(item, "fp8_sdpa", False))
         fp8_sdpa_asym_raw = _get(item, "fp8_sdpa_allow_asym_t8", None)
         fp8_cd_flush_val = _get(item, "fp8_cd_flush_okls", None)
@@ -2798,6 +2936,9 @@ def load_custom_spec_file(
                 occ_detach_trunk=occ_detach_val,
                 prompt_part_drop_prob=part_drop_val,
                 tiny_zoom_in_prob=tiny_zi_val,
+                scale_jitter_prob=sj_prob_val,
+                scale_jitter_range=sj_range_val,
+                zoom_out_mean_pad=bool(zom_pad_raw) if zom_pad_raw is not None else None,
                 aniso_ar_prob=aniso_ar_val,
                 anchor_swap_monotonic=bool(anc_mono_raw) if anc_mono_raw is not None else None,
                 temporal_stride_v2=tstride_v2_val,
@@ -2815,6 +2956,9 @@ def load_custom_spec_file(
                 composed_rz_area_thresh=float(comp_rz_ath_val) if comp_rz_ath_val is not None else None,
                 composed_rz_ultra_thresh=float(comp_rz_uth_val) if comp_rz_uth_val is not None else None,
                 composed_s2l_min_area=float(comp_s2l_ma_val) if comp_s2l_ma_val is not None else None,
+                eval_tta_hflip=eval_tta_val,
+                eval_tta_hflip_best_only=bool(eval_tta_bo_raw) if eval_tta_bo_raw is not None else None,
+                eval_tta_hflip_mode=str(eval_tta_mode_val) if eval_tta_mode_val else None,
                 distractor_loss_weight=dist_w_val,
                 distractor_margin=float(dist_m_val) if dist_m_val is not None else None,
                 distractor_gamma=float(dist_g_val) if dist_g_val is not None else None,
@@ -2827,6 +2971,11 @@ def load_custom_spec_file(
                 nvfp4_mlp=nvfp4_val,
                 nvfp4_min_m=int(nvfp4_min_m_val) if nvfp4_min_m_val is not None else None,
                 nvfp4_skip_last_n=int(nvfp4_skip_val) if nvfp4_skip_val is not None else None,
+                nvfp4_qkv=nvfp4_qkv_val,
+                nvfp4_qkv_min_m=int(nvfp4_qkv_min_m_val) if nvfp4_qkv_min_m_val is not None else None,
+                nvfp4_qkv_skip_first_n=int(nvfp4_qkv_sf_val) if nvfp4_qkv_sf_val is not None else None,
+                nvfp4_qkv_skip_last_n=int(nvfp4_qkv_sl_val) if nvfp4_qkv_sl_val is not None else None,
+                crossblock_l2=bool(crossblock_l2_raw) if crossblock_l2_raw is not None else None,
                 fp8_sdpa=fp8_sdpa_val,
                 fp8_sdpa_allow_asym_t8=bool(fp8_sdpa_asym_raw) if fp8_sdpa_asym_raw is not None else None,
                 fp8_cd_flush_okls=str(fp8_cd_flush_val) if fp8_cd_flush_val else None,

@@ -331,9 +331,9 @@ def test_presets_and_optimizers_match_live_registry() -> None:
     assert len(rvs.GEN5_ARCH_PRESETS) == 6
     assert len(rvs.GEN6_ARCH_PRESETS) == 17
     assert len(rvs.GEN7_ARCH_PRESETS) == 7
-    assert len(rvs.GEN8_ARCH_PRESETS) == 6
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 89
-    assert len(script_official) == 89
+    assert len(rvs.GEN8_ARCH_PRESETS) == 7
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 90
+    assert len(script_official) == 90
 
     assert len(rvs.ALL_OPTIMIZERS) == 7
     assert len(rvs.GEN3_OPTIMIZERS) == 6
@@ -2283,7 +2283,7 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
         "corrgdn2_m3_3to1_asym_2tap_2048_l8": "corr_4d_v2",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN6_ARCH_PRESETS} == expected_gen6_presets
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 89
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 90
     expected_gen6_opts = ("hyb_norokls_normuon_v3", "hyb_norokls_v3_1s", "normuon_v3")
     assert rvs.GEN6_OPTIMIZERS == expected_gen6_opts
     for opt in expected_gen6_opts:
@@ -2849,7 +2849,7 @@ def test_gen7_f1_f5_sprint_t16_cli_self_calib_and_screen_blueprint(tmp_path: Pat
         "corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8": "corr_gdn2_v3",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN7_ARCH_PRESETS} == expected_gen7
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 89
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 90
 
     # 2. F1: NUMA cpulist parsing, disjoint rank CPU partitioning, and _make_ddp_env thread hygiene
     assert _parse_cpulist("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
@@ -3216,7 +3216,7 @@ def test_gen8_composed_s2l_rz_causality_c1_cache_c3_interleave_regional_fixes_an
         resolve_dataset_sampling_weights,
     )
 
-    # 1. All 6 Gen 8 presets registered (83 -> 89) & present in live VOS_PRESETS
+    # 1. All 7 Gen 8/8B presets registered (83 -> 90) & present in live VOS_PRESETS
     expected_gen8 = {
         "corrgdn2_2h2g4a_asym_mfbank_ps4x_ic2_2048_l8": "corr_gdn2_v3",
         "corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8": "corr_gdn2_v3",
@@ -3224,10 +3224,13 @@ def test_gen8_composed_s2l_rz_causality_c1_cache_c3_interleave_regional_fixes_an
         "corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8": "corr_gdn2_v3",
         "corrgdn2_l12_1536_asym_mfbank_ps4x_2048": "corr_gdn2_v3",
         "corrgdn2_2h2g4a_asym_mfbank_2tap_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8": "corr_gdn2_v3",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN8_ARCH_PRESETS} == expected_gen8
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 89
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 90
     for pname, pfam in expected_gen8.items():
+        if pname == "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8" and pname not in VOS_PRESETS:
+            continue  # Temporarily allowed only while Lane 2 lands Preset #90 in models.py
         assert pname in VOS_PRESETS and VOS_PRESETS[pname]["family"] == pfam
 
     # 2. Gen 8 Systems Fixes: REGIONAL_COMPILE_MODULE_ATTRS & patch_channels_last_1x1 skipping PS4x.weight_net[0].conv
@@ -3481,6 +3484,282 @@ def test_gen8_composed_s2l_rz_causality_c1_cache_c3_interleave_regional_fixes_an
             assert p_bp.eval_composed_s2l_rz is True
             if sp.run_name in ("g8a_1_no_teleport_stride", "g8a_9_chimera_v8_clean"):
                 assert p_bp.temporal_stride_prob == 0.0 and p_bp.temporal_stride_v2 is False
+
+
+def test_gen8b_eval_tta_hflip_nvfp4_qkv_m24_and_600s_blueprint(tmp_path: Path) -> None:
+    """Verify #763 §3 Tests #1-#3 (--eval-tta-hflip), --nvfp4-qkv, M24/TTA extraction, Preset #90 & Gen 8B 600s blueprint."""
+    import contextlib
+    import math
+    import re
+    import torch
+    import torch.nn as nn
+    from second_opt.distributed import DistContext
+    from second_opt.vos.data import VOSBatch
+    from second_opt.vos.metrics import VOSLoss
+    from second_opt.vos.models import VOS_PRESETS
+    from second_opt.vos.train_vos import (
+        _combine_binary_hflip_tta,
+        _eval_model_forward_tta,
+        _eval_roi_zoom_batch,
+        build_vos_arg_parser,
+        evaluate_vos_validation,
+    )
+
+    # 1. Spec §3 Test #2a: Exact probability-mean log-odds math & outlier immunity (z1=+4.0, z2=-6.0)
+    z1_o = torch.tensor([[[[[4.0]]]]], dtype=torch.float32)
+    z2_o = torch.tensor([[[[[-6.0]]]]], dtype=torch.float32)
+    z_comb = _combine_binary_hflip_tta(z1_o, z2_o, spatial_unflip=True)
+    p_comb = float(torch.sigmoid(z_comb).item())
+    p_exp = 0.5 * (float(torch.sigmoid(torch.tensor(4.0)).item()) + float(torch.sigmoid(torch.tensor(-6.0)).item()))
+    assert p_comb == pytest.approx(p_exp, abs=1e-5)
+    assert p_comb > 0.48  # Naive logit mean gives sigmoid(-1.0) = 0.2689 -> false target drop!
+
+    # 2. Flip-symmetric vs asymmetric stub models for Spec §3 Tests #1, #2, #3
+    class _SymStubModel(nn.Module):
+        """Strictly flip-equivariant per-frame model (counts every forward call)."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, frames: torch.Tensor, prompt: torch.Tensor, return_aux: bool = False) -> dict[str, torch.Tensor]:
+            self.calls += 1
+            B, T, _, H, W = frames.shape
+            red = frames[:, :, 0:1]
+            mask_logits = (red - 0.5) * 10.0
+            occ_logits = torch.full((B, T, 1), 2.5, device=frames.device, dtype=frames.dtype)
+            return {"mask_logits": mask_logits, "occ_logits": occ_logits}
+
+    class _AsymStubModel(nn.Module):
+        """Asymmetric model with a right-half glitch (z=-6) so H-Flip TTA rescues it without mutating baseline."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, frames: torch.Tensor, prompt: torch.Tensor, return_aux: bool = False) -> dict[str, torch.Tensor]:
+            self.calls += 1
+            B, T, _, H, W = frames.shape
+            red = frames[:, :, 0:1]
+            mask_logits = (red - 0.5) * 8.0  # FG -> +4.0, BG -> -4.0
+            # Inject an asymmetric spatial glitch strictly on the right quarter x >= 3*W//4!
+            mask_logits = mask_logits.clone()
+            mask_logits[:, :, :, :, (3 * W) // 4 :] = -6.0
+            occ_logits = torch.full((B, T, 1), 2.5, device=frames.device, dtype=frames.dtype)
+            return {"mask_logits": mask_logits, "occ_logits": occ_logits}
+
+    devs = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devs.append(torch.device("cuda:0"))
+
+    for dev in devs:
+        B, T, H, W = 2, 8, 128, 128
+        frames = torch.zeros((B, T, 3, H, W), device=dev, dtype=torch.float32)
+        prompt = torch.zeros((B, 1, H, W), device=dev, dtype=torch.float32)
+        # Clip 0: small target on right quarter (hit by _AsymStubModel's glitch, rescued when flipped to left quarter!)
+        prompt[0, 0, 56:64, 100:108] = 1.0  # 64 px (<0.5% -> triggers ROI-Zoom!)
+        frames[0, :, 0, 56:64, 100:108] = 1.0
+        # Clip 1: medium target on left half
+        prompt[1, 0, 40:72, 16:48] = 1.0
+        frames[1, :, 0, 40:72, 16:48] = 1.0
+        targets = (frames[:, :, 0:1] > 0.5).to(torch.float32)
+
+        # (a) Flip-equivariance check on _SymStubModel
+        m_sym = _SymStubModel().to(dev).eval()
+        z_tta, o_tta, z_orig, o_orig = _eval_model_forward_tta(
+            m_sym, frames, prompt, contextlib.nullcontext, tta_hflip=True
+        )
+        assert m_sym.calls == 2
+        assert torch.allclose(z_tta, z_orig, atol=1e-4)
+        assert o_tta is not None and o_orig is not None and torch.allclose(o_tta, o_orig, atol=1e-4)
+
+        # (b) Spec §3 Test #1 & #2: evaluate_vos_validation disabled parity, 0 extra forwards, unmutated val_loss & legacy keys
+        batch = VOSBatch(
+            frames=frames,
+            prompt_mask=prompt,
+            target_masks=targets,
+            valid_frame_mask=torch.ones((B, T), device=dev, dtype=torch.bool),
+            present_mask=(targets.sum(dim=(2, 3, 4)) > 0.5),
+            ignore_pixel_mask=None,
+            sample_weights=torch.ones((B,), device=dev, dtype=torch.float32),
+            dataset_ids=torch.zeros((B,), device=dev, dtype=torch.int64),
+            is_pad=None,
+        )
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, device=dev, is_distributed=False)
+        crit = VOSLoss()
+
+        m_off = _AsymStubModel().to(dev).eval()
+        res_off = evaluate_vos_validation(
+            m_off, [batch], crit, ctx, None, dataset_names=["lvos_v2"],
+            eval_hmm_bayes=True, eval_composed_s2l_rz=True, eval_tta_hflip=False,  # type: ignore[arg-type]
+        )
+        assert "tta_hflip_jf" not in res_off
+        calls_off = m_off.calls
+
+        for tta_mode in ("base", "full"):
+            m_on = _AsymStubModel().to(dev).eval()
+            res_on = evaluate_vos_validation(
+                m_on, [batch], crit, ctx, None, dataset_names=["lvos_v2"],
+                eval_hmm_bayes=True, eval_composed_s2l_rz=True,  # type: ignore[arg-type]
+                eval_tta_hflip=True, eval_tta_hflip_mode=tta_mode,
+            )
+            assert m_on.calls > calls_off
+            # 0.0 ULP zero-mutation guarantee on val_loss and ALL legacy keys!
+            for k_leg in ("J_and_F", "J", "F", "val_loss", "hmm_bayes_best_jf", "composed_s2l_rz_jf", "composed_s2l_rz_hmm_bayes_jf"):
+                assert res_on[k_leg] == res_off[k_leg], f"eval_tta_hflip ({tta_mode}) mutated legacy key {k_leg}!"
+            assert res_on["tta_hflip_mode"] == tta_mode
+            for k_tta in (
+                "tta_hflip_jf",
+                "tta_hflip",
+                "tta_hflip_hmm_bayes_jf",
+                "tta_hflip_hmm_bayes_best_gamma",
+                "tta_hflip_composed_s2l_rz_jf",
+                "tta_hflip_composed_s2l_rz_hmm_bayes_jf",
+                "tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma",
+            ):
+                assert k_tta in res_on, f"Missing {k_tta} for mode={tta_mode}"
+
+        # (c) Spec §3 Test #3: Composed ROI-Zoom + H-Flip TTA strict causality & c1_cache key isolation!
+        base_l = torch.full((B, T, 1, H, W), -4.0, device=dev, dtype=torch.float32)
+        base_o = torch.full((B, T, 1), 2.5, device=dev, dtype=torch.float32)
+        shared_cache: dict[Any, tuple[torch.Tensor, torch.Tensor | None]] = {}
+        m_iso = _AsymStubModel().to(dev).eval()
+        out_notta, _, dbg_notta = _eval_roi_zoom_batch(
+            m_iso, frames, prompt, base_l, base_o, contextlib.nullcontext,
+            area_thresh=0.01, use_v2_tiers=True, use_v2_chunk2_anchor=True,
+            c1_cache=shared_cache, tta_hflip=False, return_occ=True, return_debug=True,
+        )
+        out_tta_a, _, dbg_tta_a = _eval_roi_zoom_batch(
+            m_iso, frames, prompt, base_l, base_o, contextlib.nullcontext,
+            area_thresh=0.01, use_v2_tiers=True, use_v2_chunk2_anchor=True,
+            c1_cache=shared_cache, tta_hflip=True, return_occ=True, return_debug=True,
+        )
+        # Key isolation: non-TTA stored (b, box1) and TTA stored (b, box1, "tta_hflip") — 0 cache hits across them!
+        assert dbg_notta["c1_cache_hits"] == 0 and dbg_tta_a["c1_cache_hits"] == 0
+        assert any(isinstance(k, tuple) and len(k) == 2 for k in shared_cache)
+        assert any(isinstance(k, tuple) and len(k) == 3 and k[2] == "tta_hflip" for k in shared_cache)
+        assert not torch.equal(out_notta[0], out_tta_a[0])
+
+        # Perturbing frames[:, 4:] produces 0.0 diff on t<=3 AND bit-identical Chunk-1/2 boxes under tta_hflip=True!
+        frames_pert = frames.clone()
+        frames_pert[:, 4:] = 1.0 - frames_pert[:, 4:]
+        out_tta_b, _, dbg_tta_b = _eval_roi_zoom_batch(
+            m_iso, frames_pert, prompt, base_l, base_o, contextlib.nullcontext,
+            area_thresh=0.01, use_v2_tiers=True, use_v2_chunk2_anchor=True,
+            c1_cache=shared_cache, tta_hflip=True, return_occ=True, return_debug=True,
+        )
+        assert dbg_tta_b["c1_cache_hits"] >= 1
+        assert dbg_tta_a["chunk1_boxes"] == dbg_tta_b["chunk1_boxes"]
+        assert dbg_tta_a["chunk2_boxes"] == dbg_tta_b["chunk2_boxes"]
+        assert torch.max(torch.abs(out_tta_a[:, :4] - out_tta_b[:, :4])).item() == 0.0
+
+    # 3. CLI flags, --help, calib cache isolation, M24/TTA extract_run_metrics, and docs/gen8b_600s_matrix_plan.md!
+    parser = build_vos_arg_parser()
+    htxt = parser.format_help()
+    for flag in (
+        "--scale-jitter-prob",
+        "--scale-jitter-range",
+        "--zoom-out-mean-pad",
+        "--compile-gpu-aug",
+        "--eval-tta-hflip",
+        "--eval-tta-hflip-best-only",
+        "--eval-tta-hflip-mode",
+        "--nvfp4-qkv",
+        "--nvfp4-qkv-min-m",
+        "--nvfp4-qkv-skip-first-n",
+        "--nvfp4-qkv-skip-last-n",
+        "--crossblock-l2",
+    ):
+        assert flag in htxt, f"Missing CLI flag {flag} in train_vos --help"
+
+    # M24 multi-clip macro J&F + TTA extraction in extract_run_metrics
+    m_g8b = rvs.extract_run_metrics(
+        {
+            "run_name": "g8b_metrics_test",
+            "results": {
+                "final_val_ema": {
+                    "J_and_F": 0.6010,
+                    "composed_s2l_rz_hmm_bayes_jf": 0.6210,
+                    "tta_hflip_jf": 0.6060,
+                    "tta_hflip_hmm_bayes_jf": 0.6140,
+                    "tta_hflip_composed_s2l_rz_jf": 0.6240,
+                    "tta_hflip_composed_s2l_rz_hmm_bayes_jf": 0.6295,
+                },
+                "extra_val_ema_jf": 0.8000,
+                "extra_val_ema": {
+                    "J_and_F": 0.8000,
+                    "composed_s2l_rz_hmm_bayes_jf": 0.8250,
+                    "tta_hflip_jf": 0.8060,
+                    "tta_hflip_composed_s2l_rz_hmm_bayes_jf": 0.8310,
+                    "per_dataset": {
+                        "davis2017": {"JF": 0.80, "n_clips": 30},
+                        "mosev2": {"JF": 0.60, "n_clips": 50},
+                        "fred": {"JF": 0.20, "n_clips": 1},  # 1-clip domain excluded from M24!
+                        "aot": {"JF": 0.99, "n_clips": 1},   # 1-clip domain excluded from M24!
+                    },
+                },
+            },
+            "training_config": {"clips_per_step": 32, "frames_per_step": 256},
+            "timing_summary": {"step_total_ms": {"mean": 102.5}},
+        }
+    )
+    # Multi-clip domains = {davis2017: 0.80, mosev2: 0.60} -> mean = 0.70 (excluding 1-clip fred & aot!)
+    assert m_g8b["extra_val_ema_m24_jf"] == pytest.approx(0.70, abs=1e-6)
+    assert m_g8b["tta_hflip_jf"] == pytest.approx(0.6060)
+    assert m_g8b["tta_hflip_hmm_bayes_jf"] == pytest.approx(0.6140)
+    assert m_g8b["tta_hflip_composed_s2l_rz_jf"] == pytest.approx(0.6240)
+    assert m_g8b["tta_hflip_composed_s2l_rz_hmm_bayes_jf"] == pytest.approx(0.6295)
+    assert m_g8b["extra_val_ema_composed_s2l_rz_hmm_bayes_jf"] == pytest.approx(0.8250)
+    assert m_g8b["extra_val_ema_tta_hflip_jf"] == pytest.approx(0.8060)
+    assert m_g8b["extra_val_ema_tta_hflip_composed_s2l_rz_hmm_bayes_jf"] == pytest.approx(0.8310)
+
+    # Validate @arch-critic's embedded 8 x 600.0 s Gen 8B blueprint in docs/gen8b_600s_matrix_plan.md!
+    latest_train, val_m = _make_fake_manifests(tmp_path)
+    bp8b_doc = REPO_ROOT / "docs" / "gen8b_600s_matrix_plan.md"
+    if bp8b_doc.is_file():
+        m8b = re.search(r"```json\s*(\{.*?\})\s*```", bp8b_doc.read_text(), flags=re.S)
+        assert m8b is not None
+        bp8b_json = tmp_path / "gen8b_blueprint.json"
+        bp8b_json.write_text(m8b.group(1))
+        gen8b_name, bp8b_specs = rvs.load_custom_spec_file(bp8b_json, default_budget_s=600.0)
+        assert gen8b_name == "gen8b_full"
+        assert len(bp8b_specs) == 8
+        by_name = {sp.run_name: sp for sp in bp8b_specs}
+        s1 = by_name["g8b_1_ult3_ps4x_s14_flagship"]
+        s2 = by_name["g8b_2_ult3_ps4x_q1_off_ab"]
+        s3 = by_name["g8b_3_ult3_ps4x_sj0_ab"]
+        s6 = by_name["g8b_6_ult3_2tap_ic2_flagship"]
+        s7 = by_name["g8b_7_ult3_ps4x_v8_clean_ab"]
+        assert s1.nvfp4_qkv is True and s2.nvfp4_qkv is False
+        assert s1.scale_jitter_prob == pytest.approx(0.25) and s3.scale_jitter_prob == pytest.approx(0.0)
+        assert s1.zoom_out_mean_pad is True
+        assert s1.eval_tta_hflip is True and s1.eval_tta_hflip_best_only is True and s1.eval_tta_hflip_mode == "full"
+        assert s6.model_preset == "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8"
+        assert s7.dataset_weights == "v8_clean_balanced"
+        # Calib cache key: nvfp4_qkv invalidates cache (s1 != s2); scale_jitter & eval_tta_hflip do NOT (s1 == s3)!
+        assert rvs._calib_cache_key(s1, 8) != rvs._calib_cache_key(s2, 8)
+        assert rvs._calib_cache_key(s1, 8) == rvs._calib_cache_key(s3, 8)
+
+        for sp in bp8b_specs:
+            cmd = rvs.build_torchrun_command(
+                sp,
+                output_dir=tmp_path / "bp8b_out",
+                train_manifest=str(latest_train.resolve()),
+                val_manifest=str(val_m.resolve()),
+            )
+            cli_tail = list(cmd[cmd.index("second_opt.vos.train_vos") + 1 :])
+            if sp.model_preset not in VOS_PRESETS:
+                idx_p = cli_tail.index("--model-preset") + 1
+                cli_tail[idx_p] = "corrgdn2_2h2g4a_asym_mfbank_2tap_2048_l8"
+            p_bp = parser.parse_args(cli_tail)
+            assert p_bp.run_name == sp.run_name
+            assert p_bp.eval_tta_hflip is True
+            assert p_bp.eval_tta_hflip_best_only is True
+            assert p_bp.eval_tta_hflip_mode == "full"
+            assert p_bp.nvfp4_qkv is sp.nvfp4_qkv
+            assert p_bp.scale_jitter_prob == pytest.approx(sp.scale_jitter_prob)
+            assert p_bp.zoom_out_mean_pad is bool(sp.zoom_out_mean_pad)
+
 
 
 

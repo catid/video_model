@@ -133,6 +133,23 @@ def _get_nvfp4_mlp() -> Any:
     return _NVFP4_MLP_MOD
 
 
+_NVFP4_QKV_MOD: Any = None
+_NVFP4_QKV_CHECKED: bool = False
+
+
+def _get_nvfp4_qkv() -> Any:
+    global _NVFP4_QKV_MOD, _NVFP4_QKV_CHECKED
+    if not _NVFP4_QKV_CHECKED:
+        try:
+            from second_opt.vos import nvfp4_qkv as _nv4q  # type: ignore[import-not-found]
+
+            _NVFP4_QKV_MOD = _nv4q
+        except Exception:
+            _NVFP4_QKV_MOD = None
+        _NVFP4_QKV_CHECKED = True
+    return _NVFP4_QKV_MOD
+
+
 def _autocast_compute_dtype(x: torch.Tensor) -> torch.dtype:
     """Return active CUDA autocast dtype (e.g. bf16) so custom Triton kernels never fall back to slow IEEE FP32
     when upstream GroupNorm (`ConvGNAct`) promotes activations to FP32!
@@ -2736,6 +2753,60 @@ VOS_PRESETS: dict[str, dict[str, Any]] = {
         two_tap_decoder=True,
         use_pixelshuffle_4x=False,
     ),
+    "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8": dict(
+        family="corr_gdn2_v3",
+        d_model=2048,
+        n_layers=8,
+        d_ff=7680,
+        mlp_type="relu2",
+        head_dim=128,
+        layer_pattern=("H", "G", "A", "A", "H", "G", "A", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=256,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=192,
+        corr_out_dim=256,
+        corr_mid_dim=192,
+        corr_mid_out_dim=256,
+        corr_radius=3,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=True,
+        use_sobel_boundary=True,
+        use_s8_aux=False,
+        use_mhc2=False,
+        use_mf_bank=True,
+        mf_bank_dim=128,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        asym_kv_min_hw=24,
+        use_m3=False,
+        two_tap_decoder=True,
+        use_pixelshuffle_4x=False,
+        use_devos_skip=True,
+        devos_n_points=4,
+        devos_max_offset_px=8.0,
+        use_iter_corr_2pass=True,
+        iter_corr_dim=64,
+        iter_corr_radius=2,
+    ),
     "corrgdn2_v3_2048_l8": dict(
         family="corr_gdn2_v3",
         d_model=2048,
@@ -4510,6 +4581,67 @@ DEBUG_VOS_PRESETS: dict[str, dict[str, Any]] = {
         is_debug=True,
         min_matrix_dim=32,
     ),
+    "debug_corrgdn2_2h2g4a_asym_mfbank_2tap_ic2": dict(
+        family="corr_gdn2_v3",
+        d_model=64,
+        n_layers=4,
+        d_ff=128,
+        mlp_type="relu2",
+        head_dim=32,
+        layer_pattern=("H", "G", "A", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=8,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=32,
+        corr_out_dim=32,
+        corr_mid_dim=32,
+        corr_mid_out_dim=32,
+        corr_radius=2,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=True,
+        use_sobel_boundary=True,
+        use_s8_aux=False,
+        use_mf_bank=True,
+        mf_bank_dim=32,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        asym_kv_min_hw=0,
+        use_m3=False,
+        two_tap_decoder=True,
+        use_pixelshuffle_4x=False,
+        use_devos_skip=True,
+        devos_n_points=4,
+        devos_max_offset_px=8.0,
+        use_iter_corr_2pass=True,
+        iter_corr_dim=32,
+        iter_corr_radius=2,
+        dec_dim=32,
+        stem_c2=16,
+        stem_c4=32,
+        kernel_hidden_dim=16,
+        num_blocks=4,
+        film_hidden_dim=16,
+        is_debug=True,
+        min_matrix_dim=32,
+    ),
     "debug_corrgdn2_v3": dict(
         family="corr_gdn2_v3",
         d_model=64,
@@ -5150,12 +5282,13 @@ class VOSHybridBlock(nn.Module):
             self._causal_mask_cache[key] = mask
         return mask
 
-    def _apply_norm2_mlp(
+    def _apply_norm2_mlp_pair(
         self,
         x_base: torch.Tensor,
         mix_delta: torch.Tensor,
         dp: float,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run fused `Add+RMSNorm2 + MLP` returning deferred `(x_sum, mlp_delta)` for cross-block `L2` fusion."""
         nv4 = _get_nvfp4_mlp()
         if nv4 is not None and nv4.can_use_fused_add_rmsnorm_nvfp4_mlp(self.norm2, self.mlp, x_base):
             amax_ring = getattr(self.mlp, "_nvfp4_amax_ring", None)
@@ -5182,7 +5315,7 @@ class VOSHybridBlock(nn.Module):
                     use_rht=bool(getattr(self.mlp, "_nvfp4_use_rht", True)),
                     use_bwd_sr=bool(getattr(self.mlp, "_nvfp4_use_bwd_sr", True)),
                 )
-            return x_sum + _drop_path(mlp_out, dp, self.training)
+            return x_sum, _drop_path(mlp_out, dp, self.training)
         fp8f = _get_fp8_fused()
         if fp8f is not None:
             can_w1, can_full = fp8f.can_use_fused_add_rmsnorm_mlp(self.norm2, self.mlp, x_base)
@@ -5195,7 +5328,7 @@ class VOSHybridBlock(nn.Module):
                     self.mlp.w2.weight,
                     eps=float(self.norm2.eps),
                 )
-                return x_sum + _drop_path(mlp_out, dp, self.training)
+                return x_sum, _drop_path(mlp_out, dp, self.training)
             if can_w1:
                 x_sum, h_pre = fp8f.fused_add_rmsnorm_linear_mxfp8(
                     x_base,
@@ -5205,43 +5338,250 @@ class VOSHybridBlock(nn.Module):
                     eps=float(self.norm2.eps),
                 )
                 mlp_out = self.mlp.w2(_relu2(h_pre))
-                return x_sum + _drop_path(mlp_out, dp, self.training)
+                return x_sum, _drop_path(mlp_out, dp, self.training)
         x_sum, h2 = self.norm2.add_norm(x_base, mix_delta)
-        return x_sum + _drop_path(self.mlp(h2), dp, self.training)
+        return x_sum, _drop_path(self.mlp(h2), dp, self.training)
 
-    def forward_flat_registers(
+    def _apply_norm2_mlp(
+        self,
+        x_base: torch.Tensor,
+        mix_delta: torch.Tensor,
+        dp: float,
+    ) -> torch.Tensor:
+        x_sum, mlp_delta = self._apply_norm2_mlp_pair(x_base, mix_delta, dp)
+        return x_sum + mlp_delta
+
+    def _make_q1_wo_fn(self, x_ref: torch.Tensor, M: int) -> Any:
+        nv4q = _get_nvfp4_qkv()
+        if nv4q is None or not nv4q.can_use_nvfp4_qkv(self, x_ref, M, require_qkv=False):
+            return None
+        use_delayed = bool(getattr(self, "_nvfp4_qkv_delayed_amax", True))
+        ring = getattr(self, "_nvfp4_qkv_amax_ring", None) if use_delayed else None
+        rot = bool(use_delayed and ring is not None and not getattr(self, "_nvfp4_qkv_ring_rotated_this_step", False))
+        use_rht = bool(getattr(self, "_nvfp4_qkv_use_rht", True))
+        use_bwd_sr = bool(getattr(self, "_nvfp4_qkv_use_bwd_sr", True))
+        w_o = self.mixer.wo.weight
+        return lambda y_in: nv4q.nvfp4_linear_q1(
+            y_in,
+            w_o,
+            amax_ring=ring,
+            rotate_ring=rot,
+            use_rht=use_rht,
+            use_bwd_sr=use_bwd_sr,
+            use_delayed_amax=use_delayed,
+        )
+
+    def _make_q1_bhld_wo_fn(self, x_ref: torch.Tensor, M: int) -> Any:
+        nv4q = _get_nvfp4_qkv()
+        if nv4q is None or not nv4q.can_use_nvfp4_qkv(self, x_ref, M, require_qkv=False):
+            return None
+        hd = int(getattr(self.mixer, "head_dim", 0))
+        if hd <= 0 or (hd % 64 != 0) or int(getattr(self.mixer, "d_attn", 0)) != int(self.mixer.wo.in_features):
+            return None
+        use_delayed = bool(getattr(self, "_nvfp4_qkv_delayed_amax", True))
+        ring = getattr(self, "_nvfp4_qkv_amax_ring", None) if use_delayed else None
+        rot = bool(use_delayed and ring is not None and not getattr(self, "_nvfp4_qkv_ring_rotated_this_step", False))
+        use_rht = bool(getattr(self, "_nvfp4_qkv_use_rht", True))
+        use_bwd_sr = bool(getattr(self, "_nvfp4_qkv_use_bwd_sr", True))
+        w_o = self.mixer.wo.weight
+        return lambda attn_bhld: nv4q.fused_bhld_out_proj_nvfp4(
+            attn_bhld,
+            w_o,
+            amax_ring=ring,
+            rotate_ring=rot,
+            use_rht=use_rht,
+            use_bwd_sr=use_bwd_sr,
+            use_delayed_amax=use_delayed,
+        )
+
+    def _run_norm1_qkv_pending(
+        self,
+        x_base: torch.Tensor,
+        pending_res: torch.Tensor | None,
+        *,
+        thw: tuple[int, int, int] | None,
+        n_prefix_tokens: int,
+        return_y: bool,
+        attn_mask: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        bool,
+    ]:
+        """Execute native `S14` `(Add+)RMSNorm1 + QKV` (`Q1` NVFP4 -> `L2` MXFP8 -> BF16 fallback)."""
+        self._nvfp4_qkv_ring_rotated_this_step = False
+        M = int(x_base.numel() // max(int(x_base.shape[-1]), 1))
+        nv4q = _get_nvfp4_qkv()
+
+        if (
+            self.kind == "A"
+            and thw is not None
+            and nv4q is not None
+            and nv4q.can_use_l2_rmsnorm_asym_qkv(
+                self.norm1, self.mixer, x_base, thw=thw, n_prefix_tokens=n_prefix_tokens, attn_mask=attn_mask
+            )
+        ):
+            B, L, D = (
+                x_base.shape
+                if x_base.ndim == 3
+                else (x_base.shape[0], int(thw[0]) * int(thw[1]) * int(thw[2]), x_base.shape[-1])
+            )
+            x_3d = x_base if x_base.ndim == 3 else x_base.reshape(B, L, D)
+            r_3d = (
+                (pending_res if pending_res.ndim == 3 else pending_res.reshape(B, L, D))
+                if pending_res is not None
+                else None
+            )
+            asym_stride = int(getattr(self.mixer, "asym_kv_stride", 2))
+            if nv4q.can_use_nvfp4_qkv(self, x_3d, M, require_qkv=True):
+                use_delayed = bool(getattr(self, "_nvfp4_qkv_delayed_amax", True))
+                ring = getattr(self, "_nvfp4_qkv_amax_ring", None) if use_delayed else None
+                self._nvfp4_qkv_ring_rotated_this_step = bool(use_delayed and ring is not None)
+                x_sum_3d, q, k, v = nv4q.fused_add_rmsnorm_asym_q_nvfp4_kv_mxfp8(
+                    x_3d,
+                    r_3d,
+                    self.norm1.weight,
+                    self.mixer.wq.weight,
+                    self.mixer.wk.weight,
+                    self.mixer.wv.weight,
+                    thw=thw,
+                    n_prefix_tokens=n_prefix_tokens,
+                    stride=asym_stride,
+                    amax_ring=ring,
+                    eps=float(self.norm1.eps),
+                    use_rht=bool(getattr(self, "_nvfp4_qkv_use_rht", True)),
+                    use_bwd_sr=bool(getattr(self, "_nvfp4_qkv_use_bwd_sr", True)),
+                    use_delayed_amax=use_delayed,
+                )
+            else:
+                x_sum_3d, q, k, v = nv4q.fused_add_rmsnorm_asym_kv_qkv_mxfp8(
+                    x_3d,
+                    r_3d,
+                    self.norm1.weight,
+                    self.mixer.wq.weight,
+                    self.mixer.wk.weight,
+                    self.mixer.wv.weight,
+                    thw=thw,
+                    n_prefix_tokens=n_prefix_tokens,
+                    stride=asym_stride,
+                    eps=float(self.norm1.eps),
+                )
+            x_sum = x_sum_3d if x_base.ndim == 3 else x_sum_3d.view(x_base.shape)
+            return x_sum, None, q, k, v, True
+
+        if nv4q is not None and nv4q.can_use_l2_rmsnorm_qkv(self.norm1, self.mixer, x_base, thw=thw):
+            if nv4q.can_use_nvfp4_qkv(self, x_base, M, require_qkv=True):
+                use_delayed = bool(getattr(self, "_nvfp4_qkv_delayed_amax", True))
+                ring = getattr(self, "_nvfp4_qkv_amax_ring", None) if use_delayed else None
+                self._nvfp4_qkv_ring_rotated_this_step = bool(use_delayed and ring is not None)
+                x_sum, h_opt, q, k, v = nv4q.fused_add_rmsnorm_shared_qkv_nvfp4(
+                    x_base,
+                    pending_res,
+                    self.norm1.weight,
+                    self.mixer.wq.weight,
+                    self.mixer.wk.weight,
+                    self.mixer.wv.weight,
+                    amax_ring=ring,
+                    eps=float(self.norm1.eps),
+                    return_y=return_y,
+                    use_rht=bool(getattr(self, "_nvfp4_qkv_use_rht", True)),
+                    use_bwd_sr=bool(getattr(self, "_nvfp4_qkv_use_bwd_sr", True)),
+                    use_delayed_amax=use_delayed,
+                )
+            else:
+                x_sum, h_opt, q, k, v = nv4q.fused_add_rmsnorm_shared_qkv_mxfp8(
+                    x_base,
+                    pending_res,
+                    self.norm1.weight,
+                    self.mixer.wq.weight,
+                    self.mixer.wk.weight,
+                    self.mixer.wv.weight,
+                    eps=float(self.norm1.eps),
+                    return_y=return_y,
+                )
+            return x_sum, h_opt, q, k, v, False
+
+        if nv4q is None and pending_res is None:
+            fp8f = _get_fp8_fused()
+            if fp8f is not None:
+                if (
+                    self.kind == "A"
+                    and thw is not None
+                    and fp8f.can_use_fused_rmsnorm_asym_qkv(
+                        self.norm1, self.mixer, x_base, thw=thw, n_prefix_tokens=n_prefix_tokens, attn_mask=attn_mask
+                    )
+                ):
+                    B, L, D = (
+                        x_base.shape
+                        if x_base.ndim == 3
+                        else (x_base.shape[0], int(thw[0]) * int(thw[1]) * int(thw[2]), x_base.shape[-1])
+                    )
+                    x_3d = x_base if x_base.ndim == 3 else x_base.reshape(B, L, D)
+                    q, k, v = fp8f.fused_rmsnorm_asym_kv_qkv_mxfp8(
+                        x_3d,
+                        self.norm1.weight,
+                        self.mixer.wq.weight,
+                        self.mixer.wk.weight,
+                        self.mixer.wv.weight,
+                        thw=thw,
+                        n_prefix_tokens=n_prefix_tokens,
+                        stride=int(getattr(self.mixer, "asym_kv_stride", 2)),
+                        eps=float(self.norm1.eps),
+                    )
+                    return x_base, None, q, k, v, True
+                if fp8f.can_use_fused_rmsnorm_qkv(self.norm1, self.mixer, x_base, thw=thw):
+                    h_opt, q, k, v = fp8f.fused_rmsnorm_shared_qkv_mxfp8(
+                        x_base,
+                        self.norm1.weight,
+                        self.mixer.wq.weight,
+                        self.mixer.wk.weight,
+                        self.mixer.wv.weight,
+                        eps=float(self.norm1.eps),
+                        return_y=return_y,
+                    )
+                    return x_base, h_opt, q, k, v, False
+
+        if pending_res is not None:
+            x_sum, h = self.norm1.add_norm(x_base, pending_res)
+        else:
+            x_sum = x_base
+            h = self.norm1(x_base)
+        return x_sum, h, None, None, None, False
+
+    def forward_flat_registers_pending(
         self,
         x_cat: torch.Tensor,
+        pending_res: torch.Tensor | None = None,
         *,
         grid_thw: tuple[int, int, int],
         n_prefix_tokens: int,
         prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
         return_kv: bool = False,
+        defer_output_residual: bool = False,
+        return_x_in_sum: bool = False,
     ) -> Any:
-        """Execute a `'G'`, `'Y'`, or `'A'` block directly on pre-concatenated `[B, R + L, C]` tokens (`S5b`)."""
+        """Execute a `'G'`, `'Y'`, or `'A'` block on `[B, R + L, C]` with optional incoming & outgoing deferred residuals (`S14 L2 + Q1`)."""
         if self.kind == "H":
-            raise ValueError("forward_flat_registers is only valid for kind in ('G', 'Y', 'A')")
-        B, L_cat, _ = x_cat.shape
+            raise ValueError("forward_flat_registers_pending is only valid for kind in ('G', 'Y', 'A')")
+        B, L_cat, C = x_cat.shape
         T, H, W = int(grid_thw[0]), int(grid_thw[1]), int(grid_thw[2])
         R = int(n_prefix_tokens)
         dp = self.drop_path
         kv_out: tuple[torch.Tensor, torch.Tensor] | None = None
-        fp8f = _get_fp8_fused()
-        can_qkv_cat = fp8f is not None and fp8f.can_use_fused_rmsnorm_qkv(
-            self.norm1, self.mixer, x_cat, thw=(T, H, W)
+        need_h = self.kind in ("G", "Y")
+        M = B * L_cat
+
+        x_sum, h_cat, q_flat, k_flat, v_flat, used_asym = self._run_norm1_qkv_pending(
+            x_cat, pending_res, thw=(T, H, W), n_prefix_tokens=R, return_y=need_h, attn_mask=None
         )
         if self.kind == "G":
-            if can_qkv_cat:
-                h_cat, q_flat, k_flat, v_flat = fp8f.fused_rmsnorm_shared_qkv_mxfp8(
-                    x_cat,
-                    self.norm1.weight,
-                    self.mixer.wq.weight,
-                    self.mixer.wk.weight,
-                    self.mixer.wv.weight,
-                    eps=float(self.norm1.eps),
-                    return_y=True,
-                )
+            if q_flat is not None:
+                assert h_cat is not None and k_flat is not None and v_flat is not None
+                wo_fn = self._make_q1_wo_fn(x_sum, M)
                 mix_cat_raw = self.mixer._forward_from_qkv(
                     h_cat,
                     q_flat,
@@ -5252,21 +5592,14 @@ class VOSHybridBlock(nn.Module):
                     thw=(T, H, W),
                     is_5d=False,
                     n_prefix_tokens=R,
+                    wo_fn=wo_fn,
                 )
             else:
-                h_cat = self.norm1(x_cat)
+                assert h_cat is not None
                 mix_cat_raw = self.mixer(h_cat, grid_thw=(T, H, W), n_prefix_tokens=R)
         elif self.kind == "Y":
-            if can_qkv_cat:
-                h_cat, q_flat, k_flat, v_flat = fp8f.fused_rmsnorm_shared_qkv_mxfp8(
-                    x_cat,
-                    self.norm1.weight,
-                    self.mixer.wq.weight,
-                    self.mixer.wk.weight,
-                    self.mixer.wv.weight,
-                    eps=float(self.norm1.eps),
-                    return_y=True,
-                )
+            if q_flat is not None:
+                assert h_cat is not None and k_flat is not None and v_flat is not None
                 mix_cat_raw = self.mixer._forward_from_qkv(
                     h_cat,
                     q_flat,
@@ -5280,7 +5613,7 @@ class VOSHybridBlock(nn.Module):
                     prompt_mask=prompt_mask,
                 )
             else:
-                h_cat = self.norm1(x_cat)
+                assert h_cat is not None
                 mix_cat_raw = self.mixer(
                     h_cat, grid_thw=(T, H, W), n_prefix_tokens=R, prompt_mask=prompt_mask
                 )
@@ -5289,54 +5622,14 @@ class VOSHybridBlock(nn.Module):
             if self.use_value_resid and v0_resid is not None:
                 fa_kw_r["v0_resid"] = v0_resid
                 fa_kw_r["v_resid_lambda"] = self.v_resid_logit
-            if can_qkv_cat:
-                _, q_flat, k_flat, v_flat = fp8f.fused_rmsnorm_shared_qkv_mxfp8(
-                    x_cat,
-                    self.norm1.weight,
-                    self.mixer.wq.weight,
-                    self.mixer.wk.weight,
-                    self.mixer.wv.weight,
-                    eps=float(self.norm1.eps),
-                    return_y=False,
-                )
-                fa_res_r = self.mixer._forward_from_qkv(
-                    q_flat,
-                    k_flat,
-                    v_flat,
-                    B=B,
-                    L=L_cat,
-                    thw=(T, H, W),
-                    is_5d=False,
-                    is_causal=None,
-                    attn_mask=None,
-                    n_prefix_tokens=R,
-                    return_kv=return_kv,
-                    v0_resid=fa_kw_r.get("v0_resid"),
-                    v_resid_lambda=fa_kw_r.get("v_resid_lambda"),
-                )
-                if return_kv:
-                    mix_cat_raw, kv_out = fa_res_r
-                else:
-                    mix_cat_raw = fa_res_r
-            elif fp8f is not None and fp8f.can_use_fused_rmsnorm_asym_qkv(
-                self.norm1, self.mixer, x_cat, thw=(T, H, W), n_prefix_tokens=R
-            ):
-                q_flat, k_flat, v_flat = fp8f.fused_rmsnorm_asym_kv_qkv_mxfp8(
-                    x_cat,
-                    self.norm1.weight,
-                    self.mixer.wq.weight,
-                    self.mixer.wk.weight,
-                    self.mixer.wv.weight,
-                    thw=(T, H, W),
-                    n_prefix_tokens=R,
-                    stride=self.mixer.asym_kv_stride,
-                    eps=float(self.norm1.eps),
-                )
+            if q_flat is not None:
+                assert k_flat is not None and v_flat is not None
                 kv_cs = (
                     self.mixer._get_asym_kv_rope((T, H, W), x_cat.device, stride=self.mixer.asym_kv_stride, t_offset=0)
-                    if self.mixer.use_3d_rope
+                    if (used_asym and self.mixer.use_3d_rope)
                     else None
                 )
+                bhld_wo_fn = self._make_q1_bhld_wo_fn(x_sum, M)
                 fa_res_r = self.mixer._forward_from_qkv(
                     q_flat,
                     k_flat,
@@ -5352,20 +5645,252 @@ class VOSHybridBlock(nn.Module):
                     v0_resid=fa_kw_r.get("v0_resid"),
                     v_resid_lambda=fa_kw_r.get("v_resid_lambda"),
                     kv_cos_sin=kv_cs,
+                    bhld_wo_fn=bhld_wo_fn,
                 )
                 if return_kv:
                     mix_cat_raw, kv_out = fa_res_r
                 else:
                     mix_cat_raw = fa_res_r
             else:
-                h_cat = self.norm1(x_cat)
+                assert h_cat is not None
                 if return_kv:
                     mix_cat_raw, kv_out = self.mixer(h_cat, return_kv=True, **fa_kw_r)
                 else:
                     mix_cat_raw = self.mixer(h_cat, **fa_kw_r)
+
         mix_cat = _drop_path(mix_cat_raw, dp, self.training)
-        out_cat = self._apply_norm2_mlp(x_cat, mix_cat, dp)
-        return (out_cat, kv_out) if return_kv else out_cat
+        out_base, out_delta = self._apply_norm2_mlp_pair(x_sum, mix_cat, dp)
+        out_val: Any = (out_base, out_delta) if defer_output_residual else (out_base + out_delta)
+        if return_x_in_sum:
+            return (out_val, kv_out, x_sum) if return_kv else (out_val, x_sum)
+        return (out_val, kv_out) if return_kv else out_val
+
+    def forward_flat_registers(
+        self,
+        x_cat: torch.Tensor,
+        *,
+        grid_thw: tuple[int, int, int],
+        n_prefix_tokens: int,
+        prompt_mask: torch.Tensor | None = None,
+        v0_resid: torch.Tensor | None = None,
+        return_kv: bool = False,
+    ) -> Any:
+        """Execute a `'G'`, `'Y'`, or `'A'` block directly on pre-concatenated `[B, R + L, C]` tokens (`S5b`)."""
+        return self.forward_flat_registers_pending(
+            x_cat,
+            None,
+            grid_thw=grid_thw,
+            n_prefix_tokens=n_prefix_tokens,
+            prompt_mask=prompt_mask,
+            v0_resid=v0_resid,
+            return_kv=return_kv,
+            defer_output_residual=False,
+        )
+
+    def forward_5d_pending(
+        self,
+        x: torch.Tensor,
+        pending_res: torch.Tensor | None = None,
+        *,
+        prompt_mask: torch.Tensor | None = None,
+        conditioning: torch.Tensor | None = None,
+        registers: torch.Tensor | None = None,
+        v0_resid: torch.Tensor | None = None,
+        vis_gate: torch.Tensor | None = None,
+        return_kv: bool = False,
+        defer_output_residual: bool = False,
+        return_x_in_sum: bool = False,
+    ) -> Any:
+        """Execute a 5D `'H'`, `'G'`, `'Y'`, or `'A'` block with optional incoming & outgoing deferred residuals (`S14 L2 + Q1`)."""
+        dp = self.drop_path
+        kv_out: tuple[torch.Tensor, torch.Tensor] | None = None
+
+        if registers is not None and self.kind != "H":
+            B, T, H, W, C = x.shape
+            R = registers.shape[1]
+            if pending_res is not None:
+                nv4q = _get_nvfp4_qkv()
+                if nv4q is not None and registers.is_cuda and x.is_cuda and pending_res.is_cuda:
+                    x_cat = nv4q.fused_add_cat_prefix(
+                        registers, x.reshape(B, T * H * W, C), pending_res.reshape(B, T * H * W, C)
+                    )
+                else:
+                    x_cat = torch.cat([registers, (x + pending_res).reshape(B, T * H * W, C)], dim=1)
+            else:
+                x_cat = torch.cat([registers, x.reshape(B, T * H * W, C)], dim=1)
+            if self.kind == "G" and self._gdn2_accepts_vis and vis_gate is not None:
+                h_cat = self.norm1(x_cat)
+                mix_raw = self.mixer(h_cat, grid_thw=(T, H, W), n_prefix_tokens=R, vis_gate=vis_gate)
+                mix_cat = _drop_path(mix_raw, dp, self.training)
+                out_base, out_delta = self._apply_norm2_mlp_pair(x_cat, mix_cat, dp)
+                x_in_s = x_cat if return_x_in_sum else None
+                if defer_output_residual:
+                    x_out: Any = (out_base[:, R:].view(B, T, H, W, C), out_delta[:, R:].view(B, T, H, W, C))
+                    reg_out = out_base[:, :R] + out_delta[:, :R]
+                else:
+                    out_cat = out_base + out_delta
+                    x_out = out_cat[:, R:].view(B, T, H, W, C)
+                    reg_out = out_cat[:, :R]
+            else:
+                res_cat = self.forward_flat_registers_pending(
+                    x_cat,
+                    None,
+                    grid_thw=(T, H, W),
+                    n_prefix_tokens=R,
+                    prompt_mask=prompt_mask,
+                    v0_resid=v0_resid,
+                    return_kv=return_kv,
+                    defer_output_residual=defer_output_residual,
+                    return_x_in_sum=return_x_in_sum,
+                )
+                if return_x_in_sum:
+                    if return_kv:
+                        out_cat, kv_out, x_in_s = res_cat
+                    else:
+                        out_cat, x_in_s = res_cat
+                else:
+                    if return_kv:
+                        out_cat, kv_out = res_cat
+                    else:
+                        out_cat = res_cat
+                    x_in_s = None
+                if defer_output_residual:
+                    out_base, out_delta = out_cat
+                    x_out = (out_base[:, R:].view(B, T, H, W, C), out_delta[:, R:].view(B, T, H, W, C))
+                    reg_out = out_base[:, :R] + out_delta[:, :R]
+                else:
+                    x_out = out_cat[:, R:].view(B, T, H, W, C)
+                    reg_out = out_cat[:, :R]
+            if return_x_in_sum:
+                x_in_5d = x_in_s[:, R:].view(B, T, H, W, C) if x_in_s is not None else x
+                return (x_out, reg_out, kv_out, x_in_5d) if return_kv else (x_out, reg_out, x_in_5d)
+            return (x_out, reg_out, kv_out) if return_kv else (x_out, reg_out)
+
+        if self.kind == "H":
+            need_h = getattr(self.mixer, "film_mode", "none") != "none"
+            M = int(x.numel() // max(int(x.shape[-1]), 1))
+            x_sum, h_5d, q_p, k_p, v_p, _ = self._run_norm1_qkv_pending(
+                x, pending_res, thw=None, n_prefix_tokens=0, return_y=need_h, attn_mask=None
+            )
+            if q_p is not None:
+                assert k_p is not None and v_p is not None
+                wo_fn = self._make_q1_wo_fn(x_sum, M)
+                mix_raw = self.mixer._forward_from_qkv(
+                    h_5d, q_p, k_p, v_p, prompt_mask=prompt_mask, conditioning=conditioning, wo_fn=wo_fn
+                )
+            else:
+                assert h_5d is not None
+                mix_raw = self.mixer(h_5d, prompt_mask=prompt_mask, conditioning=conditioning)
+            mix_out = _drop_path(mix_raw, dp, self.training)
+            out_base, out_delta = self._apply_norm2_mlp_pair(x_sum, mix_out, dp)
+            out_val: Any = (out_base, out_delta) if defer_output_residual else (out_base + out_delta)
+            if registers is not None:
+                if return_x_in_sum:
+                    return (out_val, registers, None, x_sum) if return_kv else (out_val, registers, x_sum)
+                return (out_val, registers, None) if return_kv else (out_val, registers)
+            if return_x_in_sum:
+                return (out_val, None, x_sum) if return_kv else (out_val, x_sum)
+            return (out_val, None) if return_kv else out_val
+
+        # Non-register 'G', 'Y', or 'A' on 5D input
+        B, T, H, W, C = x.shape
+        L = T * H * W
+        M = B * L
+        x_flat = x.reshape(B, L, C)
+        r_flat = pending_res.reshape(B, L, C) if pending_res is not None else None
+        if self.kind == "G":
+            if self._gdn2_accepts_vis and vis_gate is not None:
+                x_sum, h_5d = self.norm1.add_norm(x, pending_res) if pending_res is not None else (x, self.norm1(x))
+                mix_raw = self.mixer(h_5d, vis_gate=vis_gate)
+            else:
+                x_sum_f, h_f, q_f, k_f, v_f, _ = self._run_norm1_qkv_pending(
+                    x_flat, r_flat, thw=(T, H, W), n_prefix_tokens=0, return_y=True, attn_mask=None
+                )
+                x_sum = x_sum_f.view(B, T, H, W, C)
+                if q_f is not None:
+                    assert h_f is not None and k_f is not None and v_f is not None
+                    wo_fn = self._make_q1_wo_fn(x_sum_f, M)
+                    mix_raw = self.mixer._forward_from_qkv(
+                        h_f, q_f, k_f, v_f, B=B, L=L, thw=(T, H, W), is_5d=True, n_prefix_tokens=0, wo_fn=wo_fn
+                    )
+                else:
+                    assert h_f is not None
+                    mix_raw = self.mixer(h_f.view(B, T, H, W, C))
+        elif self.kind == "Y":
+            x_sum_f, h_f, q_f, k_f, v_f, _ = self._run_norm1_qkv_pending(
+                x_flat, r_flat, thw=(T, H, W), n_prefix_tokens=0, return_y=True, attn_mask=None
+            )
+            x_sum = x_sum_f.view(B, T, H, W, C)
+            if q_f is not None:
+                assert h_f is not None and k_f is not None and v_f is not None
+                mix_raw = self.mixer._forward_from_qkv(
+                    h_f,
+                    q_f,
+                    k_f,
+                    v_f,
+                    B=B,
+                    L=L,
+                    thw=(T, H, W),
+                    is_5d=True,
+                    n_prefix_tokens=0,
+                    prompt_mask=prompt_mask,
+                )
+            else:
+                assert h_f is not None
+                mix_raw = self.mixer(h_f.view(B, T, H, W, C), prompt_mask=prompt_mask)
+        else:
+            fa_kw: dict[str, Any] = {}
+            if self.causal_temporal and T > 1:
+                fa_kw["attn_mask"] = self._get_block_causal_mask(T, H * W, x.device)
+            if self.use_value_resid and v0_resid is not None:
+                fa_kw["v0_resid"] = v0_resid
+                fa_kw["v_resid_lambda"] = self.v_resid_logit
+            x_sum_f, h_f, q_f, k_f, v_f, used_asym = self._run_norm1_qkv_pending(
+                x_flat, r_flat, thw=(T, H, W), n_prefix_tokens=0, return_y=False, attn_mask=fa_kw.get("attn_mask")
+            )
+            x_sum = x_sum_f.view(B, T, H, W, C)
+            if q_f is not None:
+                assert k_f is not None and v_f is not None
+                kv_cs = (
+                    self.mixer._get_asym_kv_rope((T, H, W), x_flat.device, stride=self.mixer.asym_kv_stride, t_offset=0)
+                    if (used_asym and self.mixer.use_3d_rope)
+                    else None
+                )
+                bhld_wo_fn = self._make_q1_bhld_wo_fn(x_sum_f, M)
+                fa_res = self.mixer._forward_from_qkv(
+                    q_f,
+                    k_f,
+                    v_f,
+                    B=B,
+                    L=L,
+                    thw=(T, H, W),
+                    is_5d=True,
+                    is_causal=None,
+                    attn_mask=fa_kw.get("attn_mask"),
+                    n_prefix_tokens=0,
+                    return_kv=return_kv,
+                    v0_resid=fa_kw.get("v0_resid"),
+                    v_resid_lambda=fa_kw.get("v_resid_lambda"),
+                    kv_cos_sin=kv_cs,
+                    bhld_wo_fn=bhld_wo_fn,
+                )
+                if return_kv:
+                    mix_raw, kv_out = fa_res
+                else:
+                    mix_raw = fa_res
+            else:
+                assert h_f is not None
+                if return_kv:
+                    mix_raw, kv_out = self.mixer(h_f.view(B, T, H, W, C), return_kv=True, **fa_kw)
+                else:
+                    mix_raw = self.mixer(h_f.view(B, T, H, W, C), **fa_kw)
+
+        mix_out = _drop_path(mix_raw, dp, self.training)
+        out_base, out_delta = self._apply_norm2_mlp_pair(x_sum, mix_out, dp)
+        out_val = (out_base, out_delta) if defer_output_residual else (out_base + out_delta)
+        if return_x_in_sum:
+            return (out_val, kv_out, x_sum) if return_kv else (out_val, x_sum)
+        return (out_val, kv_out) if return_kv else out_val
 
     def forward(
         self,
@@ -5378,230 +5903,17 @@ class VOSHybridBlock(nn.Module):
         vis_gate: torch.Tensor | None = None,
         return_kv: bool = False,
     ) -> Any:
-        dp = self.drop_path
-        kv_out: tuple[torch.Tensor, torch.Tensor] | None = None
-        fp8f = _get_fp8_fused()
-        if registers is None:
-            can_qkv = fp8f is not None and fp8f.can_use_fused_rmsnorm_qkv(self.norm1, self.mixer, x)
-            if self.kind == "H":
-                if can_qkv:
-                    need_h = getattr(self.mixer, "film_mode", "none") != "none"
-                    h_5d, q_p, k_p, v_p = fp8f.fused_rmsnorm_shared_qkv_mxfp8(
-                        x,
-                        self.norm1.weight,
-                        self.mixer.wq.weight,
-                        self.mixer.wk.weight,
-                        self.mixer.wv.weight,
-                        eps=float(self.norm1.eps),
-                        return_y=need_h,
-                    )
-                    mix_out = self.mixer._forward_from_qkv(
-                        h_5d, q_p, k_p, v_p, prompt_mask=prompt_mask, conditioning=conditioning
-                    )
-                else:
-                    h = self.norm1(x)
-                    mix_out = self.mixer(h, prompt_mask=prompt_mask, conditioning=conditioning)
-            elif self.kind == "G":
-                if can_qkv and not (self._gdn2_accepts_vis and vis_gate is not None):
-                    B, T, H, W, C = x.shape
-                    L = T * H * W
-                    x_flat = x.reshape(B, L, C)
-                    h_flat, q_flat, k_flat, v_flat = fp8f.fused_rmsnorm_shared_qkv_mxfp8(
-                        x_flat,
-                        self.norm1.weight,
-                        self.mixer.wq.weight,
-                        self.mixer.wk.weight,
-                        self.mixer.wv.weight,
-                        eps=float(self.norm1.eps),
-                        return_y=True,
-                    )
-                    mix_out = self.mixer._forward_from_qkv(
-                        h_flat,
-                        q_flat,
-                        k_flat,
-                        v_flat,
-                        B=B,
-                        L=L,
-                        thw=(T, H, W),
-                        is_5d=True,
-                        n_prefix_tokens=0,
-                    )
-                else:
-                    h = self.norm1(x)
-                    if self._gdn2_accepts_vis and vis_gate is not None:
-                        mix_out = self.mixer(h, vis_gate=vis_gate)
-                    else:
-                        mix_out = self.mixer(h)
-            elif self.kind == "Y":
-                if can_qkv:
-                    B, T, H, W, C = x.shape
-                    L = T * H * W
-                    x_flat = x.reshape(B, L, C)
-                    h_flat, q_flat, k_flat, v_flat = fp8f.fused_rmsnorm_shared_qkv_mxfp8(
-                        x_flat,
-                        self.norm1.weight,
-                        self.mixer.wq.weight,
-                        self.mixer.wk.weight,
-                        self.mixer.wv.weight,
-                        eps=float(self.norm1.eps),
-                        return_y=True,
-                    )
-                    mix_out = self.mixer._forward_from_qkv(
-                        h_flat,
-                        q_flat,
-                        k_flat,
-                        v_flat,
-                        B=B,
-                        L=L,
-                        thw=(T, H, W),
-                        is_5d=True,
-                        n_prefix_tokens=0,
-                        prompt_mask=prompt_mask,
-                    )
-                else:
-                    h = self.norm1(x)
-                    mix_out = self.mixer(h, prompt_mask=prompt_mask)
-            else:
-                fa_kw: dict[str, Any] = {}
-                if self.causal_temporal and x.shape[1] > 1:
-                    fa_kw["attn_mask"] = self._get_block_causal_mask(
-                        x.shape[1], x.shape[2] * x.shape[3], x.device
-                    )
-                if self.use_value_resid and v0_resid is not None:
-                    fa_kw["v0_resid"] = v0_resid
-                    fa_kw["v_resid_lambda"] = self.v_resid_logit
-                if can_qkv:
-                    B, T, H, W, C = x.shape
-                    L = T * H * W
-                    x_flat = x.reshape(B, L, C)
-                    _, q_flat, k_flat, v_flat = fp8f.fused_rmsnorm_shared_qkv_mxfp8(
-                        x_flat,
-                        self.norm1.weight,
-                        self.mixer.wq.weight,
-                        self.mixer.wk.weight,
-                        self.mixer.wv.weight,
-                        eps=float(self.norm1.eps),
-                        return_y=False,
-                    )
-                    fa_res = self.mixer._forward_from_qkv(
-                        q_flat,
-                        k_flat,
-                        v_flat,
-                        B=B,
-                        L=L,
-                        thw=(T, H, W),
-                        is_5d=True,
-                        is_causal=None,
-                        attn_mask=fa_kw.get("attn_mask"),
-                        n_prefix_tokens=0,
-                        return_kv=return_kv,
-                        v0_resid=fa_kw.get("v0_resid"),
-                        v_resid_lambda=fa_kw.get("v_resid_lambda"),
-                    )
-                    if return_kv:
-                        mix_out, kv_out = fa_res
-                    else:
-                        mix_out = fa_res
-                elif fp8f is not None and fp8f.can_use_fused_rmsnorm_asym_qkv(
-                    self.norm1,
-                    self.mixer,
-                    x,
-                    thw=(x.shape[1], x.shape[2], x.shape[3]),
-                    n_prefix_tokens=0,
-                    attn_mask=fa_kw.get("attn_mask"),
-                ):
-                    B, T, H, W, C = x.shape
-                    L = T * H * W
-                    x_flat = x.reshape(B, L, C)
-                    q_flat, k_flat, v_flat = fp8f.fused_rmsnorm_asym_kv_qkv_mxfp8(
-                        x_flat,
-                        self.norm1.weight,
-                        self.mixer.wq.weight,
-                        self.mixer.wk.weight,
-                        self.mixer.wv.weight,
-                        thw=(T, H, W),
-                        n_prefix_tokens=0,
-                        stride=self.mixer.asym_kv_stride,
-                        eps=float(self.norm1.eps),
-                    )
-                    kv_cs = (
-                        self.mixer._get_asym_kv_rope((T, H, W), x_flat.device, stride=self.mixer.asym_kv_stride, t_offset=0)
-                        if self.mixer.use_3d_rope
-                        else None
-                    )
-                    fa_res = self.mixer._forward_from_qkv(
-                        q_flat,
-                        k_flat,
-                        v_flat,
-                        B=B,
-                        L=L,
-                        thw=(T, H, W),
-                        is_5d=True,
-                        is_causal=None,
-                        attn_mask=fa_kw.get("attn_mask"),
-                        n_prefix_tokens=0,
-                        return_kv=return_kv,
-                        v0_resid=fa_kw.get("v0_resid"),
-                        v_resid_lambda=fa_kw.get("v_resid_lambda"),
-                        kv_cos_sin=kv_cs,
-                    )
-                    if return_kv:
-                        mix_out, kv_out = fa_res
-                    else:
-                        mix_out = fa_res
-                else:
-                    h = self.norm1(x)
-                    if return_kv:
-                        mix_out, kv_out = self.mixer(h, return_kv=True, **fa_kw)
-                    else:
-                        mix_out = self.mixer(h, **fa_kw)
-            mix_out = _drop_path(mix_out, dp, self.training)
-            out = self._apply_norm2_mlp(x, mix_out, dp)
-            return (out, kv_out) if return_kv else out
-
-        # Register-augmented path (ViT-5 / DINOv2-Registers):
-        # 'H' operates strictly on the 5D spatial-temporal grid and passes registers untouched;
-        # 'A' and 'G' prepend registers as unrotated prefix tokens (`n_prefix_tokens=R`)!
-        if self.kind == "H":
-            if fp8f is not None and fp8f.can_use_fused_rmsnorm_qkv(self.norm1, self.mixer, x):
-                need_h = getattr(self.mixer, "film_mode", "none") != "none"
-                h_5d, q_p, k_p, v_p = fp8f.fused_rmsnorm_shared_qkv_mxfp8(
-                    x,
-                    self.norm1.weight,
-                    self.mixer.wq.weight,
-                    self.mixer.wk.weight,
-                    self.mixer.wv.weight,
-                    eps=float(self.norm1.eps),
-                    return_y=need_h,
-                )
-                mix_raw = self.mixer._forward_from_qkv(
-                    h_5d, q_p, k_p, v_p, prompt_mask=prompt_mask, conditioning=conditioning
-                )
-            else:
-                h = self.norm1(x)
-                mix_raw = self.mixer(h, prompt_mask=prompt_mask, conditioning=conditioning)
-            mix_out = _drop_path(mix_raw, dp, self.training)
-            out = self._apply_norm2_mlp(x, mix_out, dp)
-            return (out, registers, None) if return_kv else (out, registers)
-
-        B, T, H, W, C = x.shape
-        R = registers.shape[1]
-        x_cat = torch.cat([registers, x.reshape(B, T * H * W, C)], dim=1)  # (B, R + L, C)
-        res_cat = self.forward_flat_registers(
-            x_cat,
-            grid_thw=(T, H, W),
-            n_prefix_tokens=R,
+        return self.forward_5d_pending(
+            x,
+            None,
             prompt_mask=prompt_mask,
+            conditioning=conditioning,
+            registers=registers,
             v0_resid=v0_resid,
+            vis_gate=vis_gate,
             return_kv=return_kv,
+            defer_output_residual=False,
         )
-        if return_kv:
-            out_cat, kv_out = res_cat
-        else:
-            out_cat = res_cat
-        x_out = out_cat[:, R:].view(B, T, H, W, C)
-        reg_out = out_cat[:, :R]
-        return (x_out, reg_out, kv_out) if return_kv else (x_out, reg_out)
 
 
 class MHC2ResidualMix(nn.Module):
@@ -6546,6 +6858,13 @@ class SobelS4PixelShuffle4x(nn.Module):
                 rgb = F.interpolate(rgb.float(), size=(full_h, full_w), mode="bilinear", align_corners=False)
 
             ck = _get_corr_kernels()
+            if ck is not None and hasattr(ck, "triton_sobel_edges_s4") and ref.is_cuda and rgb.is_cuda:
+                res = ck.triton_sobel_edges_s4(rgb, out_dtype=out_dtype, channels_last=cl, return_mag=return_mag)
+                if return_mag:
+                    edges_s4, mag = res
+                else:
+                    edges_s4, mag = res, None
+                return edges_s4, mag
             if ck is not None and hasattr(ck, "triton_sobel_edges_s2") and ref.is_cuda and rgb.is_cuda:
                 res = ck.triton_sobel_edges_s2(rgb, out_dtype=out_dtype, channels_last=cl, return_mag=return_mag)
                 if return_mag:
@@ -6626,7 +6945,21 @@ class SobelS4PixelShuffle4x(nn.Module):
                     sobel_mag = torch.zeros((N, 1, full_h, full_w), device=f4_t.device, dtype=target_dtype)
             else:
                 ck = _get_corr_kernels()
-                if ck is not None and hasattr(ck, "triton_sobel_edges_s2") and f4_t.is_cuda and frames_rgb.is_cuda:
+                if ck is not None and hasattr(ck, "triton_sobel_edges_s4") and f4_t.is_cuda and frames_rgb.is_cuda:
+                    cl = bool(f4_t.is_contiguous(memory_format=torch.channels_last))
+                    with torch.no_grad():
+                        rgb = frames_rgb.reshape(N, 3, frames_rgb.shape[-2], frames_rgb.shape[-1])
+                        if rgb.shape[-2:] != (full_h, full_w):
+                            rgb = F.interpolate(rgb.float(), size=(full_h, full_w), mode="bilinear", align_corners=False)
+                        res = ck.triton_sobel_edges_s4(
+                            rgb, out_dtype=target_dtype, channels_last=cl, return_mag=return_sobel_mag
+                        )
+                        if return_sobel_mag:
+                            edges_s4, sobel_mag = res
+                        else:
+                            edges_s4, sobel_mag = res, None
+                    h = h + F.conv2d(edges_s4, w[:, c_f4 + 4 * c_s2 :], None)
+                elif ck is not None and hasattr(ck, "triton_sobel_edges_s2") and f4_t.is_cuda and frames_rgb.is_cuda:
                     cl = bool(f4_t.is_contiguous(memory_format=torch.channels_last))
                     with torch.no_grad():
                         rgb = frames_rgb.reshape(N, 3, frames_rgb.shape[-2], frames_rgb.shape[-1])
@@ -6662,14 +6995,24 @@ class SobelS4PixelShuffle4x(nn.Module):
         logits_s4 = self.mask_head_s4(f4_t)
         if slot_bias_s4 is not None:
             logits_s4 = logits_s4 + slot_bias_s4.to(dtype=logits_s4.dtype)
-        coarse_full = _bilinear_keep_dtype(logits_s4, size=out_hw)
-
-        delta_full = F.pixel_shuffle(self.ps_head(fused), self.scale)
-        if delta_full.shape[-2:] != out_hw:
-            delta_full = _bilinear_keep_dtype(delta_full, size=out_hw)
-
-        gamma = torch.tanh(self.gamma_ps.float()).to(dtype=coarse_full.dtype)
-        up = coarse_full + gamma * delta_full
+        ps_logits = self.ps_head(fused)
+        ck_up = _get_corr_kernels()
+        if (
+            self.scale == 4
+            and out_hw == (4 * H4, 4 * W4)
+            and ck_up is not None
+            and hasattr(ck_up, "triton_sobel_ps4x_up4x")
+            and logits_s4.is_cuda
+            and ps_logits.is_cuda
+        ):
+            up = ck_up.triton_sobel_ps4x_up4x(logits_s4, ps_logits, self.gamma_ps)
+        else:
+            coarse_full = _bilinear_keep_dtype(logits_s4, size=out_hw)
+            delta_full = F.pixel_shuffle(ps_logits, self.scale)
+            if delta_full.shape[-2:] != out_hw:
+                delta_full = _bilinear_keep_dtype(delta_full, size=out_hw)
+            gamma = torch.tanh(self.gamma_ps.float()).to(dtype=coarse_full.dtype)
+            up = coarse_full + gamma * delta_full
         if return_sobel_mag:
             assert sobel_mag is not None
             if sobel_mag.shape[-2:] != out_hw:
@@ -11414,11 +11757,13 @@ class AllPairsAnchorCostVolumeV2(nn.Module):
         B, T, Hp, Wp, C = phi.shape
         N = Hp * Wp
         dtype = _autocast_compute_dtype(phi)
-        phi_n = (
-            phi.to(dtype=dtype)
-            if pre_normalized
-            else F.normalize(phi.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=dtype)
-        )
+        ck = _get_corr_kernels()
+        if pre_normalized:
+            phi_n = phi.to(dtype=dtype)
+        elif ck is not None and hasattr(ck, "l2_normalize_last_fast"):
+            phi_n = ck.l2_normalize_last_fast(phi, dtype)
+        else:
+            phi_n = F.normalize(phi.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=dtype)
         phi_flat = phi_n.reshape(B, T, N, C)
         phi0 = phi_flat[:, :1]  # (B, 1, N, C)
 
@@ -11432,16 +11777,14 @@ class AllPairsAnchorCostVolumeV2(nn.Module):
             else None
         )
 
-        # Zero-HBM Flash-style Triton path (`triton_anchor_cost_volume_v2`, supports dustbin, FG-BG margin,
-        # FG-only flow, dual-softmax cycle, fused f_warp, AND R5-4 zero-HBM `aux_maps`!)
-        ck = _get_corr_kernels()
-        if (
-            ck is not None
-            and hasattr(ck, "triton_anchor_cost_volume_v2")
-            and phi_n.is_cuda
-            and C <= 256
-        ):
-            triton_out = ck.triton_anchor_cost_volume_v2(
+        # Zero-HBM Flash-style Triton path (`triton_anchor_cv_q2` Blackwell 2D-TMA Split-C -> `v2` fallback)
+        anchor_fn = (
+            getattr(ck, "triton_anchor_cv_q2", None) or getattr(ck, "triton_anchor_cost_volume_v2", None)
+            if ck is not None
+            else None
+        )
+        if anchor_fn is not None and phi_n.is_cuda and C <= 256:
+            triton_out = anchor_fn(
                 phi_flat,
                 phi0.squeeze(1),
                 m0_2ch,
@@ -11642,13 +11985,14 @@ class AdjacentFrameCostVolume(nn.Module):
         """phi: `(B, T, Hp, Wp, C)` -> `(e_motion [B,T,Hp,Wp,out_dim], adj_aux [B,T,Hp,Wp,4])`."""
         B, T, Hp, Wp, C = phi.shape
         dtype = _autocast_compute_dtype(phi)
-        phi_n = (
-            phi.to(dtype=dtype)
-            if pre_normalized
-            else F.normalize(phi.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=dtype)
-        )
-
         ck = _get_corr_kernels()
+        if pre_normalized:
+            phi_n = phi.to(dtype=dtype)
+        elif ck is not None and hasattr(ck, "l2_normalize_last_fast"):
+            phi_n = ck.l2_normalize_last_fast(phi, dtype)
+        else:
+            phi_n = F.normalize(phi.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=dtype)
+
         use_triton = ck is not None and hasattr(ck, "triton_local_4d_corr") and phi_n.is_cuda
 
         if use_triton:
@@ -11681,14 +12025,22 @@ class AdjacentFrameCostVolume(nn.Module):
                 c4d = 0.5 * (c4d + c4d_f)
 
         scale_adj = self.logit_scale.float().exp().clamp(max=40.0)
-        c2d_f = c2d.float()
-        attn_adj = torch.softmax(c2d_f * scale_adj, dim=-1)  # (B, T, Hp, Wp, k2)
-        grid = self._offset_grid.to(device=phi.device, dtype=torch.float32)  # type: ignore[operator]
-        u_adj = torch.matmul(attn_adj, grid)  # (B, T, Hp, Wp, 2)
-        top2 = c2d_f.topk(k=min(2, c2d_f.shape[-1]), dim=-1).values
-        s_adj_max = top2[..., 0:1]
-        s_adj_mrg = top2[..., 0:1] - top2[..., 1:2] if top2.shape[-1] == 2 else torch.zeros_like(s_adj_max)
-        adj_aux = torch.cat([u_adj, s_adj_max, s_adj_mrg], dim=-1).to(dtype=dtype)  # (B, T, Hp, Wp, 4)
+        if (
+            not torch.compiler.is_compiling()
+            and ck is not None
+            and hasattr(ck, "triton_adj_c2d_stats_flow")
+            and c2d.is_cuda
+        ):
+            adj_aux = ck.triton_adj_c2d_stats_flow(c2d, scale_adj, radius=self.radius).to(dtype=dtype)
+        else:
+            c2d_f = c2d.float()
+            attn_adj = torch.softmax(c2d_f * scale_adj, dim=-1)  # (B, T, Hp, Wp, k2)
+            grid = self._offset_grid.to(device=phi.device, dtype=torch.float32)  # type: ignore[operator]
+            u_adj = torch.matmul(attn_adj, grid)  # (B, T, Hp, Wp, 2)
+            top2 = c2d_f.topk(k=min(2, c2d_f.shape[-1]), dim=-1).values
+            s_adj_max = top2[..., 0:1]
+            s_adj_mrg = top2[..., 0:1] - top2[..., 1:2] if top2.shape[-1] == 2 else torch.zeros_like(s_adj_max)
+            adj_aux = torch.cat([u_adj, s_adj_max, s_adj_mrg], dim=-1).to(dtype=dtype)  # (B, T, Hp, Wp, 4)
 
         e_motion = self.mlp(c4d)
         return e_motion, adj_aux
@@ -11750,7 +12102,11 @@ class MidTrunkDualCorrBlock(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any] | None]:
         """Return `(delta_x, u_flow_mid, occ_stats_mid, corr_aux_mid)`."""
         phi_mid = self.mid_to_corr(self.mid_q_norm(x))
-        phi_mid_n = F.normalize(phi_mid.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=phi_mid.dtype)
+        ck = _get_corr_kernels()
+        if ck is not None and hasattr(ck, "l2_normalize_last_fast"):
+            phi_mid_n = ck.l2_normalize_last_fast(phi_mid, phi_mid.dtype)
+        else:
+            phi_mid_n = F.normalize(phi_mid.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=phi_mid.dtype)
         cv = self.anchor_cv_mid(
             phi_mid_n,
             prompt_mask,
@@ -11762,8 +12118,18 @@ class MidTrunkDualCorrBlock(nn.Module):
         if self.adj_corr_mid is not None:
             e_adj, adj_aux = self.adj_corr_mid(phi_mid_n, pre_normalized=True)
             feats.extend([e_adj, adj_aux])
-        mid_cat = torch.cat(feats, dim=-1)
-        delta_x = torch.tanh(self.gamma_mid.to(dtype=x.dtype)) * self.mid_proj_back(self.mid_out_norm(mid_cat))
+        if (
+            ck is not None
+            and hasattr(ck, "triton_concat_rmsnorm")
+            and feats[0].is_cuda
+            and 2 <= len(feats) <= 5
+            and sum(int(t.shape[-1]) for t in feats) <= 2048
+            and not self.mid_out_norm._forward_hooks
+        ):
+            mid_normed = ck.triton_concat_rmsnorm(feats, self.mid_out_norm.weight, float(self.mid_out_norm.eps))
+        else:
+            mid_normed = self.mid_out_norm(torch.cat(feats, dim=-1))
+        delta_x = torch.tanh(self.gamma_mid.to(dtype=x.dtype)) * self.mid_proj_back(mid_normed)
         return delta_x, cv["u_flow"], cv["occ_stats"], cv.get("corr_aux")
 
 
@@ -13703,12 +14069,20 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
             p_mid = m0_area.unsqueeze(1)
             p_mid_max = m0_max.unsqueeze(1)
 
+        ck = _get_corr_kernels()
         phi_slice = phi_mid_n[..., :c_mf]
-        phi_mf = F.normalize(phi_slice.float(), p=2.0, dim=-1, eps=1e-6).reshape(B, T, N, c_mf)
-        phi_mf_d = phi_mf.to(dtype=dtype)
-
-        # Frame confidence `conf_t` with `t=0` pinned to 1.0
-        gap_phi = phi_mf.mean(dim=2)  # (B, T, c_mf)
+        if self.use_ptr_dist_bank:
+            # [P0-1] Keep FP32 `phi_mf` when PtrBank is enabled (`_compute_ptr_dist_features` FP32 einsum!).
+            phi_mf = F.normalize(phi_slice.float(), p=2.0, dim=-1, eps=1e-6).reshape(B, T, N, c_mf)
+            phi_mf_d = phi_mf.to(dtype=dtype)
+            gap_phi = phi_mf.mean(dim=2)  # (B, T, c_mf)
+        else:
+            if ck is not None and hasattr(ck, "l2_normalize_last_fast"):
+                phi_mf_d = ck.l2_normalize_last_fast(phi_slice, dtype).reshape(B, T, N, c_mf)
+            else:
+                phi_mf_d = F.normalize(phi_slice.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=dtype).reshape(B, T, N, c_mf)
+            phi_mf = phi_mf_d
+            gap_phi = phi_mf_d.mean(dim=2, dtype=torch.float32)  # (B, T, c_mf)
         if occ_stats_in is not None:
             os_in = occ_stats_in.float()
             if os_in.shape[-1] != self.occ_stats_in_dim:
@@ -13755,14 +14129,13 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
         z_dust_f = self.dustbin_cos.float().clamp(-0.5, 0.95) * scale_f
 
         base_dim = self.c_mf + 6
-        ck = _get_corr_kernels()
-        if (
-            ck is not None
-            and getattr(ck, "triton_mf_bank_flash_v1", None) is not None
-            and phi_mf_d.is_cuda
-            and c_mf <= 256
-        ):
-            mf_res = ck.triton_mf_bank_flash_v1(
+        mf_fn = (
+            getattr(ck, "triton_mf_bank_flash_q2", None) or getattr(ck, "triton_mf_bank_flash_v1", None)
+            if ck is not None
+            else None
+        )
+        if mf_fn is not None and phi_mf_d.is_cuda and c_mf <= 256:
+            mf_res = mf_fn(
                 phi_mf_d,
                 m_mem,
                 t_prev_idx,
@@ -13935,7 +14308,11 @@ class MidTrunkDualCorrBlockV3(nn.Module):
         """Return dict with `delta_x`, `u_flow`, `occ_stats`, `corr_aux`, `mid_mask_logits`, `log_g`, `conf`."""
         x_norm = self.mid_q_norm(x)
         phi_mid = self.mid_to_corr(x_norm)
-        phi_mid_n = F.normalize(phi_mid.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=phi_mid.dtype)
+        ck_m = _get_corr_kernels()
+        if ck_m is not None and hasattr(ck_m, "l2_normalize_last_fast"):
+            phi_mid_n = ck_m.l2_normalize_last_fast(phi_mid, phi_mid.dtype)
+        else:
+            phi_mid_n = F.normalize(phi_mid.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=phi_mid.dtype)
 
         # Always keep exact GT-pinned t=0 AnchorCV2 in parallel!
         cv = self.anchor_cv_mid(
@@ -13981,8 +14358,18 @@ class MidTrunkDualCorrBlockV3(nn.Module):
             mot_feats, log_g = self.motion_gate(p_mid, conf)
             feats.append(mot_feats)
 
-        mid_cat = torch.cat(feats, dim=-1)
-        delta_x = torch.tanh(self.gamma_mid.to(dtype=x.dtype)) * self.mid_proj_back(self.mid_out_norm(mid_cat))
+        if (
+            ck_m is not None
+            and hasattr(ck_m, "triton_concat_rmsnorm")
+            and feats[0].is_cuda
+            and 2 <= len(feats) <= 5
+            and sum(int(t.shape[-1]) for t in feats) <= 2048
+            and not self.mid_out_norm._forward_hooks
+        ):
+            mid_normed = ck_m.triton_concat_rmsnorm(feats, self.mid_out_norm.weight, float(self.mid_out_norm.eps))
+        else:
+            mid_normed = self.mid_out_norm(torch.cat(feats, dim=-1))
+        delta_x = torch.tanh(self.gamma_mid.to(dtype=x.dtype)) * self.mid_proj_back(mid_normed)
         return {
             "delta_x": delta_x,
             "u_flow": cv["u_flow"],
@@ -14692,6 +15079,7 @@ class CorrHyena4DV3(BaseVOSModel):
     def __init__(self, config: VOSModelConfig) -> None:
         super().__init__()
         self.config = config
+        self._enable_crossblock_l2: bool = True
         assert len(config.layer_pattern) == config.n_layers
         hp = config.img_size // config.patch_size
         wp = config.img_size // config.patch_size
@@ -15138,14 +15526,30 @@ class CorrHyena4DV3(BaseVOSModel):
         if phi_map.shape[-2:] != (Hp, Wp):
             phi_map = F.interpolate(phi_map, size=(Hp, Wp), mode="bilinear", align_corners=False)
         phi_in = phi_map.view(B, T, -1, Hp, Wp).permute(0, 1, 3, 4, 2).contiguous()
-        phi_in_n = F.normalize(phi_in.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=phi_in.dtype)
+        ck_in = _get_corr_kernels()
+        if ck_in is not None and hasattr(ck_in, "l2_normalize_last_fast"):
+            phi_in_n = ck_in.l2_normalize_last_fast(phi_in, phi_in.dtype)
+        else:
+            phi_in_n = F.normalize(phi_in.float(), p=2.0, dim=-1, eps=1e-6).to(dtype=phi_in.dtype)
 
         cv_in = self.anchor_cv_in(
             phi_in_n, prompt_mask, compute_f_warp=True, pre_normalized=True, return_corr_aux=return_aux
         )
         e_adj_in, adj_aux_in = self.adj_corr_in(phi_in_n, pre_normalized=True)
-        corr_cat = torch.cat([cv_in["dense"], e_adj_in, adj_aux_in], dim=-1)
-        x = x + torch.tanh(self.gamma_in.to(dtype=x.dtype)) * self.corr_to_trunk(self.corr_in_norm(corr_cat))
+        corr_feats = [cv_in["dense"], e_adj_in, adj_aux_in]
+        if (
+            ck_in is not None
+            and hasattr(ck_in, "triton_concat_rmsnorm")
+            and corr_feats[0].is_cuda
+            and sum(int(t.shape[-1]) for t in corr_feats) <= 2048
+            and not self.corr_in_norm._forward_hooks
+        ):
+            corr_normed = ck_in.triton_concat_rmsnorm(
+                corr_feats, self.corr_in_norm.weight, float(self.corr_in_norm.eps)
+            )
+        else:
+            corr_normed = self.corr_in_norm(torch.cat(corr_feats, dim=-1))
+        corr_delta = torch.tanh(self.gamma_in.to(dtype=x.dtype)) * self.corr_to_trunk(corr_normed)
 
         corr_aux_list: list[dict[str, Any]] = []
         if return_aux and "corr_aux" in cv_in:
@@ -15202,6 +15606,20 @@ class CorrHyena4DV3(BaseVOSModel):
 
         if self._pre_trunk_wait_fn is not None:
             self._pre_trunk_wait_fn()
+
+        can_defer_l2 = bool(
+            bool(getattr(self, "_enable_crossblock_l2", True))
+            and (not use_sprint)
+            and (self.sprint_fusion is None)
+            and (not (self.config.grad_checkpoint and self.training))
+            and n_blocks > 0
+            and hasattr(getattr(self.blocks[0], "_orig_mod", self.blocks[0]), "forward_5d_pending")
+        )
+        pending_in_res: torch.Tensor | None = None
+        if can_defer_l2:
+            pending_in_res = corr_delta
+        else:
+            x = x + corr_delta
 
         if use_sprint:
             assert self.sprint_fusion is not None and keep_idx_tail is not None and rev_idx_tail is not None
@@ -15344,8 +15762,231 @@ class CorrHyena4DV3(BaseVOSModel):
                     x_last = x_last + (v_logit_last.sum().to(dtype=x_last.dtype) * 0.0)
             if last_idx in tap_set:
                 taps.append(self.norm_f(x_last))
+        elif can_defer_l2:
+            # Native S14 L2 cross-block deferred residual loop (deletes inter-block 134MB round-trips!)
+            use_flat = bool(getattr(self, "_use_flat_reg_concat", True)) and regs is not None
+            nv4q = _get_nvfp4_qkv()
+            x_cat: torch.Tensor | None = None
+            pending_5d: torch.Tensor | None = pending_in_res
+            pending_cat: torch.Tensor | None = None
+            pending_tap_prev: bool = False
+            for idx, blk in enumerate(self.blocks):
+                need_v0 = self.use_value_resid and (idx == self.first_a_idx)
+                orig_blk = getattr(blk, "_orig_mod", blk)
+                blk_kind = getattr(orig_blk, "kind", "H")
+                has_blk_hooks = bool(blk._forward_pre_hooks or blk._forward_hooks)
+                has_pending = hasattr(orig_blk, "forward_flat_registers_pending") and not has_blk_hooks
+                next_raw_blk = self.blocks[idx + 1] if (idx + 1 < n_blocks) else None
+                next_blk = getattr(next_raw_blk, "_orig_mod", next_raw_blk) if next_raw_blk is not None else None
+                next_kind = getattr(next_blk, "kind", "H") if next_blk is not None else None
+                next_has_hooks = next_raw_blk is not None and bool(
+                    next_raw_blk._forward_pre_hooks or next_raw_blk._forward_hooks
+                )
+                next_has_pending = (
+                    next_blk is not None
+                    and hasattr(next_blk, "forward_flat_registers_pending")
+                    and not next_has_hooks
+                )
+                is_mid_here = (idx == self.mid_requery_idx) and (
+                    self.mid_corr_block is not None or self.cutie_drm is not None
+                )
+                is_last = idx == n_blocks - 1
+                want_tap_here = idx in tap_set
+                pass_vis = mid_vis_gate is not None and getattr(orig_blk, "_gdn2_accepts_vis", False)
+
+                if not use_flat or blk_kind == "H" or pass_vis or not has_pending:
+                    if x_cat is not None:
+                        if pending_cat is not None:
+                            x_cat = x_cat + pending_cat
+                            pending_cat = None
+                        regs = x_cat[:, :R]
+                        x = x_cat[:, R:].view(B, T, Hp, Wp, C_dim)
+                        x_cat = None
+                        if pending_tap_prev:
+                            taps.append(x)
+                            pending_tap_prev = False
+
+                    defer_out = bool(
+                        has_pending
+                        and (not is_mid_here)
+                        and (
+                            (not is_last and next_has_pending and (next_kind == "H" or use_flat))
+                            or (is_last and hasattr(self.norm_f, "add_norm"))
+                        )
+                    )
+                    if has_pending:
+                        res = orig_blk.forward_5d_pending(
+                            x,
+                            pending_5d,
+                            prompt_mask=prompt_mask,
+                            registers=regs,
+                            v0_resid=v0,
+                            vis_gate=(mid_vis_gate if pass_vis else None),
+                            return_kv=need_v0,
+                            defer_output_residual=defer_out,
+                            return_x_in_sum=pending_tap_prev,
+                        )
+                        pending_5d = None
+                        if pending_tap_prev:
+                            if regs is not None:
+                                if need_v0:
+                                    out_v, regs, kv, x_in_s = res
+                                else:
+                                    out_v, regs, x_in_s = res
+                                    kv = None
+                            else:
+                                if need_v0:
+                                    out_v, kv, x_in_s = res
+                                else:
+                                    out_v, x_in_s = res
+                                    kv = None
+                            taps.append(x_in_s)
+                            pending_tap_prev = False
+                        else:
+                            if regs is not None:
+                                if need_v0:
+                                    out_v, regs, kv = res
+                                else:
+                                    out_v, regs = res
+                                    kv = None
+                            else:
+                                if need_v0:
+                                    out_v, kv = res
+                                else:
+                                    out_v = res
+                                    kv = None
+                        if need_v0 and kv is not None:
+                            v0 = kv[1]
+                        if defer_out:
+                            x, pending_5d = out_v
+                        else:
+                            x = out_v
+                    else:
+                        if pending_5d is not None:
+                            x = x + pending_5d
+                            pending_5d = None
+                            if pending_tap_prev:
+                                taps.append(x)
+                                pending_tap_prev = False
+                        x, regs, v0 = self._run_block(blk, x, regs, prompt_mask, v0, need_v0, vis_gate=mid_vis_gate)
+                else:
+                    if x_cat is None:
+                        assert regs is not None
+                        if pending_5d is not None:
+                            if nv4q is not None and regs.is_cuda and x.is_cuda and pending_5d.is_cuda:
+                                x_cat = nv4q.fused_add_cat_prefix(
+                                    regs, x.reshape(B, L_tok, C_dim), pending_5d.reshape(B, L_tok, C_dim)
+                                )
+                            else:
+                                x_cat = torch.cat([regs, (x + pending_5d).reshape(B, L_tok, C_dim)], dim=1)
+                            pending_5d = None
+                            if pending_tap_prev:
+                                taps.append(x_cat[:, R:].view(B, T, Hp, Wp, C_dim))
+                                pending_tap_prev = False
+                        else:
+                            x_cat = torch.cat([regs, x.reshape(B, L_tok, C_dim)], dim=1)
+
+                    defer_out = bool(
+                        (not is_mid_here)
+                        and (
+                            (not is_last and next_has_pending and next_kind in ("G", "Y", "A"))
+                            or (is_last and hasattr(self.norm_f, "add_norm"))
+                        )
+                    )
+                    res = orig_blk.forward_flat_registers_pending(
+                        x_cat,
+                        pending_cat,
+                        grid_thw=(T, Hp, Wp),
+                        n_prefix_tokens=R,
+                        prompt_mask=(prompt_mask if blk_kind == "Y" else None),
+                        v0_resid=v0,
+                        return_kv=need_v0,
+                        defer_output_residual=defer_out,
+                        return_x_in_sum=pending_tap_prev,
+                    )
+                    pending_cat = None
+                    if pending_tap_prev:
+                        if need_v0:
+                            out_v, kv, x_in_s = res
+                        else:
+                            out_v, x_in_s = res
+                            kv = None
+                        taps.append(x_in_s[:, R:].view(B, T, Hp, Wp, C_dim))
+                        pending_tap_prev = False
+                    else:
+                        if need_v0:
+                            out_v, kv = res
+                        else:
+                            out_v = res
+                            kv = None
+                    if need_v0 and kv is not None:
+                        v0 = kv[1]
+                    if defer_out:
+                        x_cat, pending_cat = out_v
+                    else:
+                        x_cat = out_v
+
+                if is_mid_here:
+                    if x_cat is not None:
+                        if pending_cat is not None:
+                            x_cat = x_cat + pending_cat
+                            pending_cat = None
+                        regs = x_cat[:, :R]
+                        x = x_cat[:, R:].view(B, T, Hp, Wp, C_dim)
+                        x_cat = None
+                    elif pending_5d is not None:
+                        x = x + pending_5d
+                        pending_5d = None
+
+                    log_g_d: torch.Tensor | None = None
+                    dx_mid_acc: torch.Tensor | None = None
+                    if self.mid_corr_block is not None:
+                        mid_out = self.mid_corr_block(
+                            x, prompt_mask, occ_stats_in=occ_stats_in, return_corr_aux=return_aux
+                        )
+                        dx_mid_acc = mid_out["delta_x"]
+                        u_flow_s16 = mid_out["u_flow"]
+                        occ_stats_mid = mid_out["occ_stats"]
+                        mid_mask_logits = mid_out["mid_mask_logits"]
+                        log_g_d = mid_out["log_g"]
+                        mid_vis_gate = mid_out["conf"]
+                        if return_aux and mid_out["corr_aux"] is not None:
+                            corr_aux_list.append(mid_out["corr_aux"])
+                    if self.cutie_drm is not None:
+                        x_for_drm = (x + dx_mid_acc) if dx_mid_acc is not None else x
+                        dx_drm, drm_slots = self.cutie_drm(x_for_drm, prompt_mask, log_g=log_g_d)
+                        x = x_for_drm
+                        dx_mid_acc = dx_drm
+                    if dx_mid_acc is not None:
+                        if (not is_last) and next_has_pending and (next_kind == "H" or use_flat):
+                            pending_5d = dx_mid_acc
+                        else:
+                            x = x + dx_mid_acc
+
+                if want_tap_here:
+                    if is_last:
+                        if x_cat is not None:
+                            if pending_cat is not None and hasattr(self.norm_f, "add_norm"):
+                                _, x_norm_cat = self.norm_f.add_norm(x_cat, pending_cat)
+                                taps.append(x_norm_cat[:, R:].view(B, T, Hp, Wp, C_dim))
+                            else:
+                                x_fin = (x_cat + pending_cat) if pending_cat is not None else x_cat
+                                taps.append(self.norm_f(x_fin[:, R:].view(B, T, Hp, Wp, C_dim)))
+                        else:
+                            if pending_5d is not None and hasattr(self.norm_f, "add_norm"):
+                                _, x_norm = self.norm_f.add_norm(x, pending_5d)
+                                taps.append(x_norm)
+                            else:
+                                x_fin = (x + pending_5d) if pending_5d is not None else x
+                                taps.append(self.norm_f(x_fin))
+                    else:
+                        if pending_cat is not None or pending_5d is not None:
+                            pending_tap_prev = True
+                        else:
+                            x_tap = x_cat[:, R:].view(B, T, Hp, Wp, C_dim) if x_cat is not None else x
+                            taps.append(x_tap)
         else:
-            # S5b flat register-concat dense path (also used for SPRINT dense cooldown / eval / odd grids!)
+            # S5b flat register-concat dense path (grad_checkpoint=True & SPRINT dense cooldown / eval / odd grids!)
             use_flat = bool(getattr(self, "_use_flat_reg_concat", True)) and regs is not None
             x_cat: torch.Tensor | None = None
             x_dense_highway_d: torch.Tensor | None = None

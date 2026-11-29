@@ -25,7 +25,7 @@ tailored to 3D Video Object Segmentation (`~400M` `CorrGDN2-2048x8`, `docs/gen6_
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Callable
 
 import torch
 import torch.nn as nn
@@ -5927,6 +5927,7 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         frame_vis: torch.Tensor | None = None,
         init_state: torch.Tensor | None = None,
         return_state: bool = False,
+        wo_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Execute post-QKV GDN2 / GDN2-M3 pipeline from pre-projected `[B, L, d_attn]` Q, K, V tensors.
 
@@ -6018,7 +6019,7 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
                     )
 
             o_flat = out_4d.reshape(B, L, self.d_attn)
-            out = self.wo(o_flat) if self.wo is not None else o_flat
+            out = (wo_fn(o_flat) if wo_fn is not None else self.wo(o_flat)) if self.wo is not None else o_flat
             if is_5d:
                 out_dim = self.d_model if self.wo is not None else self.d_attn
                 out = out.view(B, T, H_sp, W_sp, out_dim)
@@ -6133,7 +6134,7 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
                 )
 
             o_flat = out_4d.reshape(B, L, self.d_attn)
-            out = self.wo(o_flat) if self.wo is not None else o_flat
+            out = (wo_fn(o_flat) if wo_fn is not None else self.wo(o_flat)) if self.wo is not None else o_flat
             if is_5d:
                 out_dim = self.d_model if self.wo is not None else self.d_attn
                 out = out.view(B, T, H_sp, W_sp, out_dim)
@@ -6389,7 +6390,7 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
             o_sp = o_sp.permute(0, 1, 3, 2, 4).reshape(B, T * N, self.d_attn)
             o_flat = torch.cat([o_pre_4d.reshape(B, R, self.d_attn), o_sp], dim=1) if R > 0 else o_sp
 
-        out = self.wo(o_flat) if self.wo is not None else o_flat
+        out = (wo_fn(o_flat) if wo_fn is not None else self.wo(o_flat)) if self.wo is not None else o_flat
         if is_5d:
             out_dim = self.d_model if self.wo is not None else self.d_attn
             out = out.view(B, T, H_sp, W_sp, out_dim)
