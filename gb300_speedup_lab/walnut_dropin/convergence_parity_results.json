@@ -1,0 +1,607 @@
+{
+  "baseline": {
+    "config": "baseline",
+    "label": "Baseline (Unpatched MXFP8 + PowerEMA k=1)",
+    "preset": "baseline",
+    "steps": 100,
+    "batch_size": 4,
+    "seed": 42,
+    "n_val_clips": 96,
+    "val_datasets": [
+      "davis2017",
+      "sav",
+      "lvos_v2"
+    ],
+    "params_m": 396.59,
+    "all_finite": true,
+    "median_step_ms": 220.119,
+    "bf16_cooldown_median_ms": 217.594,
+    "train_wall_s": 32.692,
+    "total_wall_s": 43.692,
+    "peak_vram_gib": 63.362,
+    "vram_before_swa_gib": null,
+    "steady_recompiles": 0,
+    "cooldown_recompiles": 0,
+    "cooldown_info": {
+      "fp8_toggled": 48,
+      "nvfp4_toggled": 0,
+      "okls_refreshed": 2
+    },
+    "ema_max_restore_diff": 0.0,
+    "loss_milestones": {
+      "step_1": 2.959794,
+      "step_10": 2.597088,
+      "step_25": 2.440512,
+      "step_50": 2.506039,
+      "step_75": 2.20224,
+      "step_90": 2.235233,
+      "step_91_bf16": 2.285843,
+      "step_100": 2.289558,
+      "mean_steps_81_90": 2.301295,
+      "mean_last_10": 2.244398
+    },
+    "loss_curve_every_5": {
+      "1": 2.959794,
+      "5": 2.414747,
+      "10": 2.597088,
+      "15": 2.39546,
+      "20": 3.427926,
+      "25": 2.440512,
+      "30": 2.640484,
+      "35": 2.306063,
+      "40": 2.669254,
+      "45": 2.205523,
+      "50": 2.506039,
+      "55": 1.98512,
+      "60": 2.077091,
+      "65": 2.149808,
+      "70": 2.483039,
+      "75": 2.20224,
+      "80": 2.251252,
+      "85": 2.247048,
+      "90": 2.235233,
+      "95": 2.167469,
+      "100": 2.289558
+    },
+    "live_val": {
+      "val_loss": 2.347693,
+      "J": 0.134877,
+      "F": 0.167225,
+      "JF": 0.151051,
+      "micro_JF": 0.151051,
+      "occ_acc": 0.886905,
+      "per_dataset_JF": {
+        "davis2017": 0.139848,
+        "lvos_v2": 0.164654,
+        "sav": 0.148652
+      },
+      "cache_delta": 0,
+      "eval_recompiles": 0
+    },
+    "ema_swa_val": {
+      "0.025": {
+        "val_loss": 2.349862,
+        "J": 0.135789,
+        "F": 0.167856,
+        "JF": 0.151823,
+        "micro_JF": 0.151823,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.137425,
+          "lvos_v2": 0.166996,
+          "sav": 0.151047
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      },
+      "0.06": {
+        "val_loss": 2.353707,
+        "J": 0.133645,
+        "F": 0.16342,
+        "JF": 0.148532,
+        "micro_JF": 0.148532,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.129515,
+          "lvos_v2": 0.160459,
+          "sav": 0.155622
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      },
+      "0.105": {
+        "val_loss": 2.359784,
+        "J": 0.136106,
+        "F": 0.163425,
+        "JF": 0.149765,
+        "micro_JF": 0.149765,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.119242,
+          "lvos_v2": 0.157569,
+          "sav": 0.172484
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      }
+    }
+  },
+  "s6_lossless": {
+    "config": "s6_lossless",
+    "label": "S6 Full Lossless (MXFP8 + ShardedEMA k=4 + Wave-2 Opt)",
+    "preset": "s6_lossless",
+    "steps": 100,
+    "batch_size": 4,
+    "seed": 42,
+    "n_val_clips": 96,
+    "val_datasets": [
+      "davis2017",
+      "sav",
+      "lvos_v2"
+    ],
+    "params_m": 396.59,
+    "all_finite": true,
+    "median_step_ms": 174.666,
+    "bf16_cooldown_median_ms": 183.121,
+    "train_wall_s": 27.502,
+    "total_wall_s": 41.63,
+    "peak_vram_gib": 52.981,
+    "vram_before_swa_gib": null,
+    "steady_recompiles": 0,
+    "cooldown_recompiles": 0,
+    "cooldown_info": {
+      "fp8_toggled": 48,
+      "nvfp4_toggled": 0,
+      "okls_refreshed": 2
+    },
+    "ema_max_restore_diff": 0.0,
+    "loss_milestones": {
+      "step_1": 2.961131,
+      "step_10": 2.557442,
+      "step_25": 2.44265,
+      "step_50": 2.533697,
+      "step_75": 2.201568,
+      "step_90": 2.246457,
+      "step_91_bf16": 2.26958,
+      "step_100": 2.275851,
+      "mean_steps_81_90": 2.297359,
+      "mean_last_10": 2.244419
+    },
+    "loss_curve_every_5": {
+      "1": 2.961131,
+      "5": 2.418717,
+      "10": 2.557442,
+      "15": 2.380009,
+      "20": 3.433884,
+      "25": 2.44265,
+      "30": 2.63283,
+      "35": 2.350019,
+      "40": 2.636161,
+      "45": 2.213554,
+      "50": 2.533697,
+      "55": 1.975963,
+      "60": 2.089741,
+      "65": 2.173864,
+      "70": 2.481038,
+      "75": 2.201568,
+      "80": 2.246358,
+      "85": 2.239551,
+      "90": 2.246457,
+      "95": 2.178514,
+      "100": 2.275851
+    },
+    "live_val": {
+      "val_loss": 2.339687,
+      "J": 0.126157,
+      "F": 0.150162,
+      "JF": 0.13816,
+      "micro_JF": 0.13816,
+      "occ_acc": 0.886905,
+      "per_dataset_JF": {
+        "davis2017": 0.114592,
+        "lvos_v2": 0.16476,
+        "sav": 0.135127
+      },
+      "cache_delta": 0,
+      "eval_recompiles": 0
+    },
+    "ema_swa_val": {
+      "0.025": {
+        "val_loss": 2.341175,
+        "J": 0.124375,
+        "F": 0.148541,
+        "JF": 0.136458,
+        "micro_JF": 0.136458,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.111782,
+          "lvos_v2": 0.163783,
+          "sav": 0.133809
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      },
+      "0.06": {
+        "val_loss": 2.344436,
+        "J": 0.127095,
+        "F": 0.152645,
+        "JF": 0.13987,
+        "micro_JF": 0.13987,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.110939,
+          "lvos_v2": 0.16071,
+          "sav": 0.14796
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      },
+      "0.105": {
+        "val_loss": 2.349227,
+        "J": 0.135909,
+        "F": 0.161677,
+        "JF": 0.148793,
+        "micro_JF": 0.148793,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.106389,
+          "lvos_v2": 0.15865,
+          "sav": 0.181339
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      }
+    }
+  },
+  "s6_rmsnorm2d": {
+    "config": "s6_rmsnorm2d",
+    "label": "S6 + RMSNorm2D (MXFP8 Control for A2)",
+    "preset": "s6_rmsnorm2d",
+    "steps": 100,
+    "batch_size": 4,
+    "seed": 42,
+    "n_val_clips": 96,
+    "val_datasets": [
+      "davis2017",
+      "sav",
+      "lvos_v2"
+    ],
+    "params_m": 396.59,
+    "all_finite": true,
+    "median_step_ms": 169.407,
+    "bf16_cooldown_median_ms": 177.406,
+    "train_wall_s": 28.222,
+    "total_wall_s": 39.077,
+    "peak_vram_gib": 51.644,
+    "vram_before_swa_gib": null,
+    "steady_recompiles": 0,
+    "cooldown_recompiles": 0,
+    "cooldown_info": {
+      "fp8_toggled": 48,
+      "nvfp4_toggled": 0,
+      "okls_refreshed": 2
+    },
+    "ema_max_restore_diff": 0.0,
+    "loss_milestones": {
+      "step_1": 2.778806,
+      "step_10": 2.502469,
+      "step_25": 2.462056,
+      "step_50": 2.512938,
+      "step_75": 2.178354,
+      "step_90": 2.199665,
+      "step_91_bf16": 2.225543,
+      "step_100": 2.189796,
+      "mean_steps_81_90": 2.26321,
+      "mean_last_10": 2.246399
+    },
+    "loss_curve_every_5": {
+      "1": 2.778806,
+      "5": 2.279794,
+      "10": 2.502469,
+      "15": 2.38889,
+      "20": 3.406326,
+      "25": 2.462056,
+      "30": 2.70223,
+      "35": 2.268727,
+      "40": 2.7132,
+      "45": 2.237165,
+      "50": 2.512938,
+      "55": 1.980438,
+      "60": 2.024308,
+      "65": 2.291708,
+      "70": 2.473574,
+      "75": 2.178354,
+      "80": 2.264996,
+      "85": 2.253623,
+      "90": 2.199665,
+      "95": 2.162342,
+      "100": 2.189796
+    },
+    "live_val": {
+      "val_loss": 2.231644,
+      "J": 0.090702,
+      "F": 0.127181,
+      "JF": 0.108942,
+      "micro_JF": 0.108942,
+      "occ_acc": 0.886905,
+      "per_dataset_JF": {
+        "davis2017": 0.123833,
+        "lvos_v2": 0.10345,
+        "sav": 0.099542
+      },
+      "cache_delta": 0,
+      "eval_recompiles": 0
+    },
+    "ema_swa_val": {
+      "0.025": {
+        "val_loss": 2.234484,
+        "J": 0.091578,
+        "F": 0.126778,
+        "JF": 0.109178,
+        "micro_JF": 0.109178,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.126354,
+          "lvos_v2": 0.104692,
+          "sav": 0.096489
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      },
+      "0.06": {
+        "val_loss": 2.241584,
+        "J": 0.086124,
+        "F": 0.127152,
+        "JF": 0.106638,
+        "micro_JF": 0.106638,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.119013,
+          "lvos_v2": 0.10301,
+          "sav": 0.097892
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      },
+      "0.105": {
+        "val_loss": 2.240191,
+        "J": 0.082087,
+        "F": 0.115293,
+        "JF": 0.09869,
+        "micro_JF": 0.09869,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.081863,
+          "lvos_v2": 0.067343,
+          "sav": 0.146864
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      }
+    }
+  },
+  "a2_nvfp4": {
+    "config": "a2_nvfp4",
+    "label": "A2 (S6 + RMSNorm2D + NVFP4 blocks[0..6] + 10% BF16 Cooldown)",
+    "preset": "a2_nvfp4",
+    "steps": 100,
+    "batch_size": 4,
+    "seed": 42,
+    "n_val_clips": 96,
+    "val_datasets": [
+      "davis2017",
+      "sav",
+      "lvos_v2"
+    ],
+    "params_m": 396.59,
+    "all_finite": true,
+    "median_step_ms": 170.901,
+    "bf16_cooldown_median_ms": 178.228,
+    "train_wall_s": 29.183,
+    "total_wall_s": 40.69,
+    "peak_vram_gib": 51.644,
+    "vram_before_swa_gib": null,
+    "steady_recompiles": 0,
+    "cooldown_recompiles": 0,
+    "cooldown_info": {
+      "fp8_toggled": 48,
+      "nvfp4_toggled": 7,
+      "okls_refreshed": 2
+    },
+    "ema_max_restore_diff": 0.0,
+    "loss_milestones": {
+      "step_1": 2.754965,
+      "step_10": 2.500616,
+      "step_25": 2.444575,
+      "step_50": 2.516586,
+      "step_75": 2.186913,
+      "step_90": 2.20608,
+      "step_91_bf16": 2.207607,
+      "step_100": 2.201258,
+      "mean_steps_81_90": 2.265265,
+      "mean_last_10": 2.249724
+    },
+    "loss_curve_every_5": {
+      "1": 2.754965,
+      "5": 2.280964,
+      "10": 2.500616,
+      "15": 2.402538,
+      "20": 3.390589,
+      "25": 2.444575,
+      "30": 2.623933,
+      "35": 2.275224,
+      "40": 2.713212,
+      "45": 2.225468,
+      "50": 2.516586,
+      "55": 1.992198,
+      "60": 2.001025,
+      "65": 2.285093,
+      "70": 2.480692,
+      "75": 2.186913,
+      "80": 2.269029,
+      "85": 2.245058,
+      "90": 2.20608,
+      "95": 2.172558,
+      "100": 2.201258
+    },
+    "live_val": {
+      "val_loss": 2.205236,
+      "J": 0.083677,
+      "F": 0.124934,
+      "JF": 0.104306,
+      "micro_JF": 0.104306,
+      "occ_acc": 0.886905,
+      "per_dataset_JF": {
+        "davis2017": 0.129128,
+        "lvos_v2": 0.106281,
+        "sav": 0.077507
+      },
+      "cache_delta": 0,
+      "eval_recompiles": 0
+    },
+    "ema_swa_val": {
+      "0.025": {
+        "val_loss": 2.207827,
+        "J": 0.085394,
+        "F": 0.126661,
+        "JF": 0.106028,
+        "micro_JF": 0.106028,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.131231,
+          "lvos_v2": 0.107012,
+          "sav": 0.07984
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      },
+      "0.06": {
+        "val_loss": 2.213053,
+        "J": 0.080323,
+        "F": 0.125612,
+        "JF": 0.102967,
+        "micro_JF": 0.102967,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.122927,
+          "lvos_v2": 0.111968,
+          "sav": 0.074007
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      },
+      "0.105": {
+        "val_loss": 2.215502,
+        "J": 0.077967,
+        "F": 0.115138,
+        "JF": 0.096553,
+        "micro_JF": 0.096553,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.087472,
+          "lvos_v2": 0.06196,
+          "sav": 0.140226
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      }
+    }
+  },
+  "s6_late_tail_swa": {
+    "config": "s6_late_tail_swa",
+    "label": "S6 + LateTailSWA (Pure-BF16 SR, Last 15% Steps 86..100)",
+    "preset": "s6_lossless_swa",
+    "steps": 100,
+    "batch_size": 4,
+    "seed": 42,
+    "n_val_clips": 96,
+    "val_datasets": [
+      "davis2017",
+      "sav",
+      "lvos_v2"
+    ],
+    "params_m": 396.59,
+    "all_finite": true,
+    "median_step_ms": 176.147,
+    "bf16_cooldown_median_ms": 184.586,
+    "train_wall_s": 28.248,
+    "total_wall_s": 36.149,
+    "peak_vram_gib": 49.288,
+    "vram_before_swa_gib": 45.691,
+    "steady_recompiles": 0,
+    "cooldown_recompiles": 0,
+    "cooldown_info": {
+      "fp8_toggled": 48,
+      "nvfp4_toggled": 0,
+      "okls_refreshed": 2
+    },
+    "ema_max_restore_diff": 0.0,
+    "loss_milestones": {
+      "step_1": 2.961131,
+      "step_10": 2.561939,
+      "step_25": 2.439825,
+      "step_50": 2.513273,
+      "step_75": 2.213855,
+      "step_90": 2.261634,
+      "step_91_bf16": 2.269428,
+      "step_100": 2.291024,
+      "mean_steps_81_90": 2.302608,
+      "mean_last_10": 2.244385
+    },
+    "loss_curve_every_5": {
+      "1": 2.961131,
+      "5": 2.41992,
+      "10": 2.561939,
+      "15": 2.381826,
+      "20": 3.431591,
+      "25": 2.439825,
+      "30": 2.645048,
+      "35": 2.320631,
+      "40": 2.649779,
+      "45": 2.21216,
+      "50": 2.513273,
+      "55": 1.966167,
+      "60": 2.068389,
+      "65": 2.181539,
+      "70": 2.511315,
+      "75": 2.213855,
+      "80": 2.248755,
+      "85": 2.251063,
+      "90": 2.261634,
+      "95": 2.185276,
+      "100": 2.291024
+    },
+    "live_val": {
+      "val_loss": 2.306028,
+      "J": 0.131226,
+      "F": 0.161869,
+      "JF": 0.146548,
+      "micro_JF": 0.146548,
+      "occ_acc": 0.886905,
+      "per_dataset_JF": {
+        "davis2017": 0.123345,
+        "lvos_v2": 0.174384,
+        "sav": 0.141913
+      },
+      "cache_delta": 0,
+      "eval_recompiles": 0
+    },
+    "ema_swa_val": {
+      "swa": {
+        "val_loss": 2.318244,
+        "J": 0.130812,
+        "F": 0.159429,
+        "JF": 0.14512,
+        "micro_JF": 0.14512,
+        "occ_acc": 0.886905,
+        "per_dataset_JF": {
+          "davis2017": 0.10115,
+          "lvos_v2": 0.165877,
+          "sav": 0.168335
+        },
+        "cache_delta": 0,
+        "eval_recompiles": 0
+      }
+    }
+  }
+}

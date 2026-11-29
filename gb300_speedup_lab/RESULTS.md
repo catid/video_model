@@ -50,7 +50,7 @@
 | `opt_ema W6 (ema_k4)` | `opt-ema-worker` | Lossless* (W6, `<0.03%` EMA drift) | `163.38 ms` (`-11.08`) | `212.17 ms` (`-12.36`) | `-11.85 ms` | `61.70 GiB` (`-0.04`) | `26/26` pytest + `[audit-pass]` | `6f79d11` |
 | `fused_vos_loss_v2` | `loss-corr-kernels` | Lossless (P0-K1) | `167.43 ms` (`-7.03`) | `217.74 ms` (`-6.79`) | `-6.89 ms` | `61.75 GiB` (`+0.01`) | `56/56` pytest + `[audit-pass]` | `6f79d11` |
 | `gdn2_fast` | `loss-corr-kernels` | Lossless (P0-3/P1-K5c) | `164.89 ms` (`-9.57`) | `213.61 ms` (`-10.92`) | `-10.38 ms` | `60.75 GiB` (`-0.99`) | `20/20` pytest + `[audit-pass]` | `0ebe73e` |
-| `corr_hyena_fast` (`AnchorCV2` + `HyenaND3D` fused `dw1d+gate` + `Local4DCorr` TC) | `loss-corr-kernels` | Lossless (M3 P1-K5) | `166.79 ms` (`-7.67`) | `217.53 ms` (`-7.00`, `bwd=109.01`) | `-7.26 ms` | `61.25 GiB` (`-0.49`) | `30/30` pytest + `[audit-pass]` | pending |
+| `corr_hyena_fast` (`AnchorCV2` + `HyenaND3D` fused `dw1d+gate` + `Local4DCorr` TC) | `loss-corr-kernels` | Lossless (M3 P1-K5) | `166.79 ms` (`-7.67`) | `217.53 ms` (`-7.00`, `bwd=109.01`) | `-7.26 ms` | `61.25 GiB` (`-0.49`) | `30/30` pytest + `[audit-pass]` | `f735029` |
 | `gaa_flat_concat` | `compile-stem-worker` | Lossless (P1-2) | `168.65 ms` (`-5.81`) | `217.14 ms` (`-7.39`) | `-6.75 ms` | `61.62 GiB` (`-0.12`) | `19/19` pytest + `[audit-pass]` | `2ed699a` |
 | `fa3d_fused_prep` | `fp8-kernels` | Lossless (W3 M2a) | `163.80 ms` (`-10.66`) | `213.10 ms` (`-11.43`) | `-11.12 ms` | `60.62 GiB` (`-1.12`) | `114/114` pytest + `[audit-pass]` | `2ed699a` |
 | `opt_wave2` (Dynamic-CG Aux + Fast NS/AOL + Fast OKLS) | `opt-ema-worker` | Lossless (W6 Wave-2) | `151.53 ms` (`-22.93`) | `199.63 ms` (`-24.90`, `opt=17.88`) | `-24.11 ms` | `61.74 GiB` (`+0.00`) | `40/40` pytest + `[audit-pass]` | `f488fab` |
@@ -77,7 +77,7 @@
 | S4 | `S3 + gdn2_fast` | `136.21 ms` (`-38.25`) | `189.27 ms` (`-35.26`) | `168.05 ms` (`-36.45`, `1.217×`) | `51.60 GiB` (`-10.14`) | `2.44191` (`Δ=0.00282`) | `0ebe73e` |
 | S5 | `S4 + gaa_flat_concat + fa3d_fused_prep` | `130.13 ms` (`-44.33`) | `183.23 ms` (`-41.30`, p90 `-49.17`) | `161.99 ms` (`-42.51`, `1.262×`) | `50.34 GiB` (`-11.40`) | `2.44132` (`Δ=0.00341`) | `2ed699a` |
 | S6 | `S5 + opt_wave2` | `107.65 ms` (`-66.81`, `1.621×`) | `171.48 ms` (`-53.05`, p90 `-60.94`) | `145.95 ms` (`-58.55`, `1.401×`) | `50.34 GiB` (`-11.40`) | `2.44130` (`Δ=0.00343`, `172.71 ms`) | `f488fab` |
-| S7 | `S6 + corr_hyena_fast` | **`104.53 ms` (`-69.93`, `1.669×`)** | **`168.88 ms` (`-55.65`, p90 `-64.93`)** | **`143.14 ms` (`-61.36`, `1.429×`)** | **`49.84 GiB` (`-11.90`)** | `2.43987` (`Δ=0.00486`, `168.38 ms`) | pending |
+| S7 | `S6 + corr_hyena_fast` | **`104.53 ms` (`-69.93`, `1.669×`)** | **`168.88 ms` (`-55.65`, p90 `-64.93`)** | **`143.14 ms` (`-61.36`, `1.429×`)** | **`49.84 GiB` (`-11.90`)** | `2.43987` (`Δ=0.00486`, `168.38 ms`) | `f735029` |
 
 > **Stacking Note (`fused_vos_loss_v2` vs `regional_compile`):** Standalone against eager `VOSLoss`, `fused_vos_loss_v2` wins **`-6.89 ms` blended** (`-7.03 ms @ 384²`, `-6.79 ms @ 512²`, `bwd -5.08 ms @ 512²`). Under `regional_compile`, even compiled `FusedVOSLossV2` (`4.15/4.36 ms`) trails Inductor-compiled `CompilableVOSLoss` (`2.12/2.30 ms`) while using `4.3×` less loss VRAM (`71 MiB` vs `304 MiB`); S3–S6 keep `CompilableVOSLoss` for fastest steady-state latency and `fused_vos_loss_v2` remains the optimal eager / dynamic-shape drop-in.
 > **Stacking Note (`triton_fp8_fa` vs `cuDNN 9.26`):** Per M2b audit (`#54`), `cuDNN 9.26` native `sm_100` BF16 SDPA (`5.08 ms @ L=8200`) beats Triton 3.9 `tl.dot_scaled` MXFP8 FA due to Triton 3.9 warp-specialization limits; `triton_fp8_fa` is wired as an opt-in reference only.
@@ -94,7 +94,7 @@
 | A6 | `S6 + rmsnorm2d + preset_sprint_2h2g4a + sprint_vos + late_tail_swa` | `119.11 ms` (`-55.35`) | `142.26 ms` (`-82.27`, `1.578×`) | `133.00 ms` (`-71.50`, `1.538×`) | `41.38 GiB` (`-20.36`) | SPRINT 50% drop, full 4×FA3D + full s=2 dec (`bwd=76.70 ms`) | `997ee74` |
 | A7 | `A6 + pixelshuffle4x` (SPRINT `2H:2G:4A` + PS4x Frontier) | `111.32 ms` (`-63.14`, `1.567×`) | `118.03 ms` (`-106.50`, `1.902×`) | `115.35 ms` (`-89.15`, `1.773×`) | `36.30 GiB` (`-25.44`) | Real `train_v4`: `2.4509 -> 2.5409` (`118.42 ms`, finite; all 4×FA3D intact!) | `997ee74` |
 | A8 | `A7 + two_tap_decoder` (SPRINT `2H:2G:4A` + PS4x + 2-Tap) | `112.66 ms` (`-61.80`, `1.549×`) | `118.15 ms` (`-106.38`, `1.900×`) | `115.95 ms` (`-88.55`, `1.764×`) | `35.98 GiB` (`-25.76`) | `bwd` `-0.61 ms` (`62.72 ms`), `-0.32 GiB` VRAM (`< 36 GiB`!) | `2b40bae` |
-| A9 | `A7 + corr_hyena_fast` (SPRINT `2H:2G:4A` + PS4x + M3) | **`107.54 ms` (`-66.92`, `1.622×`)** | **`114.34 ms` (`-110.19`, `1.964×`)** | **`111.62 ms` (`-92.88`, `1.832×`)** | **`35.80 GiB` (`-25.94`)** | `bwd=60.19 ms`, all 4×FA3D intact, zero NVFP4, finite | pending |
+| A9 | `A7 + corr_hyena_fast` (SPRINT `2H:2G:4A` + PS4x + M3) | **`107.54 ms` (`-66.92`, `1.622×`)** | **`114.34 ms` (`-110.19`, `1.964×`)** | **`111.62 ms` (`-92.88`, `1.832×`)** | **`35.80 GiB` (`-25.94`)** | `bwd=60.19 ms`, all 4×FA3D intact, zero NVFP4, finite | `f735029` |
 
 > **Stacking Note (`SPRINT-VOS` `2H:2G:4A` vs `2H:4G:2A + NVFP4`):** On `T=8, 512²`, `A7` (`preset_sprint_2h2g4a + pixelshuffle4x`, `118.03 ms`, `36.30 GiB`) outperforms `preset_sprint_2h4g2a + nvfp4_mlp` (`131.46 ms`, `36.02 GiB`, `bench_a7_frontier_sprint.json`) by **`-13.43 ms`** while keeping all 4 `FA3D` blocks and zero NVFP4 quantization: (1) eager `_gdn2_sparse_post_qkv` adds `~5.5 ms/block` Grace ARM64 Python dispatch overhead in `trunk_fwd` (`20.91 ms` @ 2 GDN2 vs `32.57 ms` @ 4 GDN2), and (2) under SPRINT `50%` token drop `M_sub = 4×4616 = 18,464 < nvfp4_mlp min_m=20000`, so middle blocks skip NVFP4 while disabling `fused_norm2_mxfp8`. Using `2H:2G:4A` MXFP8 under SPRINT gives the fastest frontier!
 
@@ -109,3 +109,17 @@ Verified independently on real `396M` `corrgdn2_sprint_2048_l8` (`512×512, B=2,
 | Dense `T=16` | `L=16,392` | `194.89 ms` | `1.000×` | `14.31 GiB` |
 | `AsymKV-FA3D` (`avg`) | `L_kv=4,872` | `168.09 ms` (`-26.80 ms`) | `1.159×` | `16.86 GiB` |
 | **`SPRINT-VOS` (`50%`)** | `L_sub=8,712` | **`156.50 ms` (`-38.39 ms`)** | **`1.245×`** | **`14.17 GiB`** |
+
+---
+
+## 6. `walnut` 1-Call Drop-In Lifecycle & 100-Step Real-Data Convergence Parity (`walnut_dropin/`)
+
+Verified independently via `tests/test_walnut_dropin.py` (**`8/8` PASSED in `47.67s`**) + `[audit-pass]` (`#92`): `384² -> 512²` ProgRes (`0` steady recompiles), per-step annealed `VOSLoss v2` scalars (`0` recompiles), variable-aspect real `eval_eager_guard` (`0` cache growth, `0` eval/post-val recompiles), Step-90% `FP8+NVFP4 -> BF16` cooldown (`0` recompiles), bit-exact (`0.0`) EMA/SWA restore, and mock 8-GPU `SplitPhaseShardingPlan` BF16 `all_gather` parity. See [`walnut_dropin/WALNUT_INTEGRATION_GUIDE.md`](walnut_dropin/WALNUT_INTEGRATION_GUIDE.md) and [`walnut_dropin/convergence_parity_report.md`](walnut_dropin/convergence_parity_report.md):
+
+| 100-Step `train_v4` `512²` Config (`seed=42`, `400` real clips + `96` real `val_videos`) | `512²` Median | Peak VRAM | Mean Last-10 Loss | Live Val Loss | Best EMA/SWA `J&F` | Recompiles (Steady / Cooldown) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `baseline` (`PowerModelEMA k=1`) | `220.12 ms` | `63.36 GiB` | `2.244398` | `2.3477` | `15.18%` (`0.025`) | `0 / 0` |
+| **`s6_lossless`** (`ShardedPowerModelEMA k=4`) | **`174.67 ms` (`1.260×`)** | **`52.98 GiB` (`-10.38`)** | **`2.244419` (`Δ=+0.000021`)** | **`2.3397` (`-0.0080`)** | `14.88%` (`0.105`) | `0 / 0` |
+| `s6_rmsnorm2d` (MXFP8 control) | `169.41 ms` | `51.64 GiB` | `2.246399` | `2.2316` | `10.92%` (`0.025`) | `0 / 0` |
+| **`a2_nvfp4`** (`blocks[0..6]` NVFP4 + 10% BF16 cooldown) | **`170.90 ms`** | **`51.64 GiB`** | `2.249724` (`+0.15%`) | **`2.2052` (`-0.0264`)** | `10.60%` (`0.025`) | `0 / 0` (`48` FP8 + `7` NVFP4) |
+| **`s6_late_tail_swa`** (BF16 SR last 15% steps `86..100`) | `176.15 ms` | **`49.29 GiB` (`-14.07`)** | `2.244385` | **`2.3182` (SWA)** | `14.51%` (`swa`) | `0 / 0` |
