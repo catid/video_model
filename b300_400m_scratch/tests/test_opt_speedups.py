@@ -2143,3 +2143,730 @@ def test_w3_4_solo_gpu_grad_memory_safety_under_zero_grad() -> None:
     finally:
         torch.backends.cudnn.deterministic = prev_det
         torch.backends.cudnn.benchmark = prev_bench
+
+
+# =============================================================================
+# 8. Gen 7 Opt Wave-3 Part 2 (`W3-1c`, `W3-2a`, `W3-2b`, `W3-3a/b`)
+# =============================================================================
+
+
+class _ToySplitPrePostVOSModel(nn.Module):
+    """Realistic VOS hierarchy with Pre-Trunk (`stem.*/corr_enc.*`), Trunk (`blocks.*`),
+    and Post-Trunk (`mid_corr_block.*`, `decoder.*`, `decoder.iter_corr.*`, `decoder.unc_head`)
+    read strictly in forward order across the `_pre_trunk_wait_fn` boundary."""
+
+    def __init__(self, d: int = 128, d_ff: int = 256, n_layers: int = 4) -> None:
+        super().__init__()
+        self.stem = nn.ModuleDict(
+            {
+                "rgb": nn.Conv2d(3, 64, kernel_size=3, padding=1, bias=True),
+                "c1": nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
+                "c2": nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
+            }
+        )
+        self.corr_enc = nn.ModuleDict(
+            {
+                "c1": nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
+                "c2": nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
+            }
+        )
+        self.corr_to_trunk = nn.Linear(64, d, bias=False)
+        self.norm1 = nn.LayerNorm(d)
+        self.blocks = nn.ModuleList()
+        for _ in range(n_layers):
+            self.blocks.append(
+                nn.ModuleDict(
+                    {
+                        "wq": nn.Linear(d, d, bias=False),
+                        "wk": nn.Linear(d, d, bias=False),
+                        "wv": nn.Linear(d, d, bias=False),
+                        "wo": nn.Linear(d, d, bias=False),
+                        "w1": nn.Linear(d, d_ff, bias=False),
+                        "w2": nn.Linear(d_ff, d, bias=False),
+                    }
+                )
+            )
+        self.mid_corr_block = nn.ModuleDict(
+            {
+                "c1": nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
+                "proj_back": nn.Linear(64, d, bias=False),
+            }
+        )
+        self.decoder = nn.ModuleDict(
+            {
+                "up16_8": nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
+                "fuse_s4": nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
+                "iter_corr": nn.ModuleDict(
+                    {
+                        "s8_sem_proj": nn.Conv2d(64, 64, kernel_size=1, bias=False),
+                        "iter_fb_s4": nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
+                    }
+                ),
+                "unc_head": nn.Conv2d(64, 64, kernel_size=1, bias=True),
+                "pass1_mask_head": nn.Conv2d(64, 64, kernel_size=1, bias=True),
+                "coarse_head": nn.Conv2d(64, 64, kernel_size=1, bias=True),
+                "out_proj": nn.Linear(d, 4, bias=True),
+            }
+        )
+        self._pre_trunk_wait_fn: Any = None
+        self.pre_trunk_wait_calls: int = 0
+
+    def set_pre_trunk_wait_fn(self, fn: Any) -> None:
+        self._pre_trunk_wait_fn = fn
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Phase A (Pre-Trunk ONLY: stem + corr_enc + corr_to_trunk)
+        h = torch.relu(self.stem["rgb"](x))
+        h = h + 0.1 * torch.relu(self.stem["c1"](h))
+        h = h + 0.1 * torch.relu(self.stem["c2"](h))
+        c = torch.relu(self.corr_enc["c2"](torch.relu(self.corr_enc["c1"](h))))
+        tokens = c.flatten(2).transpose(1, 2)
+        z = self.norm1(self.corr_to_trunk(tokens))
+
+        # Exact pre-trunk boundary (blocks + mid_corr_block + decoder run strictly AFTER!)
+        if self._pre_trunk_wait_fn is not None:
+            self.pre_trunk_wait_calls += 1
+            self._pre_trunk_wait_fn()
+
+        for blk in self.blocks:
+            q = blk["wq"](z)
+            k = blk["wk"](z)
+            v = blk["wv"](z)
+            z = z + 0.1 * blk["wo"](torch.tanh(q + k) * v)
+            z = z + 0.1 * blk["w2"](torch.relu(blk["w1"](z)))
+
+        m = torch.relu(self.mid_corr_block["c1"](c))
+        z = z + 0.1 * self.mid_corr_block["proj_back"](m.flatten(2).transpose(1, 2))
+
+        d_f = torch.relu(self.decoder["fuse_s4"](torch.relu(self.decoder["up16_8"](m))))
+        ic = self.decoder["iter_corr"]
+        d_f = d_f + 0.1 * torch.relu(ic["iter_fb_s4"](torch.relu(ic["s8_sem_proj"](d_f))))
+        aux_heads = (
+            self.decoder["unc_head"](d_f)
+            + self.decoder["pass1_mask_head"](d_f)
+            + self.decoder["coarse_head"](d_f)
+        )
+        return self.decoder["out_proj"](z) + 0.01 * aux_heads.mean(dim=(1, 2, 3), keepdim=False).view(-1, 1, 1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w3_1c_pre_post_aux_conv_split_4rank_and_zero_mainstream_collectives() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    torch.manual_seed(701)
+    device = torch.device("cuda")
+    world_size = 4
+    base_model = _ToySplitPrePostVOSModel(d=128, d_ff=256, n_layers=4).to(device)
+    # Put 4D convs across both pre-trunk and post-trunk into channels_last
+    for mod in (
+        base_model.stem["c1"],
+        base_model.corr_enc["c1"],
+        base_model.mid_corr_block["c1"],
+        base_model.decoder["up16_8"],
+        base_model.decoder["iter_corr"]["iter_fb_s4"],
+    ):
+        mod.weight.data = mod.weight.data.to(memory_format=torch.channels_last)
+
+    models = [copy.deepcopy(base_model) for _ in range(world_size)]
+    ref_model = copy.deepcopy(base_model)
+    mock_ag = MockCollectiveAllGather(world_size)
+
+    opt_kw = dict(
+        aux_opt_mode="cautious_adamw",
+        aux_conv_normuon=True,
+        aux_conv_ns_mode="polar_express",
+        aux_conv_ns_steps=6,
+        aux_conv_ns_precond="aol",
+        aux_corr_lr_scale=1.5,
+        mlp_ns_mode="polar_express",
+        mlp_ns_steps=6,
+        mlp_ns_precond="aol",
+        nesterov_alpha=0.5,
+        use_cudagraph=False,
+        mlp_use_cudagraph=False,
+        aux_conv_use_cudagraph=False,
+        aux_use_cudagraph=False,
+        shard_aux_conv=True,
+        split_aux_conv_pre_post=True,
+    )
+
+    ref_opt = create_optimizer(
+        "hyb_norokls_normuon_v3",
+        _partition_toy_model(ref_model),
+        sharding=None,
+        lr=1e-3,
+        aux_lr=1e-3,
+        weight_decay=0.04,
+        embed_weight_decay=0.02,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        shard_optimizer=False,
+        kwargs=opt_kw,
+    )
+    # Verify Pre/Post split & #667 routing tokens on reference model!
+    assert ref_opt.aux_opt.has_post_trunk is True
+    assert ref_opt.aux_opt.pre_aux_conv_opt.ns_mode == "polar_express_aol5"
+    assert ref_opt.aux_opt.pre_aux_conv_opt.ns_steps == 5
+    assert ref_opt.aux_opt.post_aux_conv_opt.ns_mode == "polar_express"
+    assert ref_opt.aux_opt.post_aux_conv_opt.ns_steps == 6
+
+    post_p_to_grp = {
+        id(p): g for g in ref_opt.aux_opt.post_aux_conv_opt.param_groups for p in g["params"]
+    }
+    adam_p_ids = {id(p) for g in ref_opt.aux_opt.aux_adam_opt.param_groups for p in g["params"]}
+    # #667: iter_corr weights get 1.5x corr LR in post_aux_conv_opt; unc/pass1/coarse heads stay in C-AdamW!
+    for ic_name in ("s8_sem_proj", "iter_fb_s4"):
+        p_ic = ref_model.decoder["iter_corr"][ic_name].weight
+        assert id(p_ic) in post_p_to_grp
+        assert post_p_to_grp[id(p_ic)]["group_name"] == "aux_corr_normuon"
+        assert post_p_to_grp[id(p_ic)]["lr"] == pytest.approx(1.5e-3)
+    for hd_name in ("unc_head", "pass1_mask_head", "coarse_head"):
+        assert id(ref_model.decoder[hd_name].weight) in adam_p_ids
+        assert id(ref_model.decoder[hd_name].weight) not in post_p_to_grp
+
+    ref_ema = ShardedPowerModelEMA(
+        ref_model, [0.025, 0.060], update_every=2, shard_ema=False, swa_tail_fracs=(0.15,)
+    )
+    ref_zc = FusedGPUZClip(device, warmup_steps=2, apply_scale=False)
+    assert attach_clip_scale_to_optimizer(ref_opt, ref_zc) is True
+
+    opts = []
+    shardings: list[SplitPhaseShardingPlan] = []
+    emas = []
+    zclips = []
+    for r, m in enumerate(models):
+        part = _partition_toy_model(m)
+        base_sh = build_sharding_plan(part.matrix_params, rank=r, world_size=world_size)
+        opt = create_optimizer(
+            "hyb_norokls_normuon_v3",
+            part,
+            sharding=base_sh,
+            lr=1e-3,
+            aux_lr=1e-3,
+            weight_decay=0.04,
+            embed_weight_decay=0.02,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            shard_optimizer=True,
+            kwargs=opt_kw,
+        )
+        split_sh = enable_optimizer_speedups(
+            opt,
+            base_sh,
+            enable_mlp_cudagraph=False,
+            enable_dual_stream=True,
+            enable_bf16_pipelined_sync=True,
+            schur_min_block=256,
+            all_gather_op=mock_ag.make_rank_op(r),
+        )
+        assert isinstance(split_sh, SplitPhaseShardingPlan)
+        assert split_sh.has_split is True
+        assert split_sh.has_aux_conv is True
+        # ONLY the 6 post-trunk convs (mid_corr_block + decoder) are in aux_conv_sharding!
+        sharded_aux_names = {s.name for s in split_sh.aux_conv_sharding.all_specs}  # type: ignore[union-attr]
+        assert len(sharded_aux_names) == 6
+        assert all(n.startswith(("mid_corr_block.", "decoder.")) for n in sharded_aux_names)
+
+        ema = ShardedPowerModelEMA(
+            m,
+            [0.025, 0.060],
+            update_every=2,
+            sharding=split_sh,
+            shard_ema=True,
+            swa_tail_fracs=(0.15,),
+            swa_update_every=1,
+        )
+        zc = FusedGPUZClip(device, warmup_steps=2, apply_scale=False)
+        assert attach_clip_scale_to_optimizer(opt, zc) is True
+        opts.append(opt)
+        shardings.append(split_sh)
+        emas.append(ema)
+        zclips.append(zc)
+
+    # Prove Phase 1 (`step_pre_trunk`) launches ZERO collectives on main_stream!
+    for m in models:
+        for p in m.parameters():
+            p.grad = torch.randn_like(p) * 0.01
+    for r in range(world_size):
+        opts[r].aux_opt.step_pre_trunk(sharding=shardings[r], do_sync=True)
+    torch.cuda.synchronize()
+    assert mock_ag.call_count == 0, f"Expected 0 collectives in Phase 1, got {mock_ag.call_count}"
+    # Reset models cleanly before full 6-step parity test
+    for r in range(world_size):
+        models[r].load_state_dict(ref_model.state_dict())
+        opts[r].zero_grad(set_to_none=True)
+        for sub in opts[r].aux_opt.sub_optimizers:
+            sub.state.clear()
+            if hasattr(sub, "_group_plans"):
+                sub._group_plans.clear()
+            if hasattr(sub, "_fast_plan"):
+                sub._fast_plan = None
+        emas[r] = ShardedPowerModelEMA(
+            models[r],
+            [0.025, 0.060],
+            update_every=2,
+            sharding=shardings[r],
+            shard_ema=True,
+            swa_tail_fracs=(0.15,),
+            swa_update_every=1,
+        )
+
+    with ThreadPoolExecutor(max_workers=world_size) as pool:
+        for step in range(1, 7):
+            progress = 0.70 + 0.05 * step
+            if step == 4:
+                ref_opt.on_precision_switch()
+                for opt in opts:
+                    opt.on_precision_switch()
+
+            shared_grads = [torch.randn_like(p) * 0.08 for p in ref_model.parameters()]
+            for p, g in zip(ref_model.parameters(), shared_grads):
+                p.grad = g.clone()
+            ref_zc.clip(ref_model.parameters())
+            ref_res = ref_opt.step_async(ema=ref_ema, ema_step=step, ema_progress=progress)
+            torch.cuda.synchronize()
+            _ = ref_res()
+            ref_opt.zero_grad(set_to_none=True)
+
+            for m, zc in zip(models, zclips):
+                for p, g in zip(m.parameters(), shared_grads):
+                    p.grad = g.clone()
+                zc.clip(m.parameters())
+
+            defer = step in (2, 3, 5)
+
+            def _run_rank(r_idx: int) -> dict[str, float]:
+                res = opts[r_idx].step_async(
+                    ema=emas[r_idx],
+                    ema_step=step,
+                    ema_progress=progress,
+                    ema_prox_gamma=0.0,
+                    defer_trunk_wait=defer,
+                )
+                if defer:
+                    opts[r_idx].zero_grad_aux_only(set_to_none=True)
+                    opts[r_idx].wait_trunk_ready(zero_matrix_grads=True)
+                else:
+                    opts[r_idx].zero_grad(set_to_none=True)
+                torch.cuda.synchronize()
+                return res()
+
+            list(pool.map(_run_rank, range(world_size)))
+            for m in models:
+                for p in m.parameters():
+                    assert p.grad is None
+
+        # 6 steps * 3 phases (#1 post_aux_conv -> #2 mlp -> #3 attn) = 18 collectives!
+        assert mock_ag.call_count == 18
+
+        # Exact BF16 equality across all 4 ranks on sharded post_aux_conv (incl. channels_last!)
+        for r_owner in range(world_size):
+            aux_sh = shardings[r_owner].aux_conv_sharding
+            assert aux_sh is not None
+            for spec in aux_sh.owned_specs:
+                owner_bf16 = spec.param.data.to(torch.bfloat16).to(torch.float32)
+                for r_other in range(world_size):
+                    other_p = dict(models[r_other].named_parameters())[spec.name]
+                    assert other_p.stride() == spec.param.stride()
+                    if r_other != r_owner:
+                        assert torch.equal(other_p.data, owner_bf16)
+
+        for (name, p_ref), (_, p0) in zip(ref_model.named_parameters(), models[0].named_parameters()):
+            diff = float(torch.max(torch.abs(p_ref - p0)).item())
+            assert diff < 1.5e-3, f"4-rank W3-1c parity mismatch on {name}: {diff}"
+
+        # Transient FP32 swap_in syncs all 3 sharded phases cleanly
+        prev_calls = mock_ag.call_count
+        list(pool.map(lambda r_idx: shardings[r_idx].sync_parameters(comm_dtype=torch.float32), range(world_size)))
+        torch.cuda.synchronize()
+        assert mock_ag.call_count == prev_calls + 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w3_1c_cadamw_ddp_fastpath_and_ev_aux_done_parity() -> None:
+    from second_opt.optimizers.common import CautiousAdamW
+
+    prev_det = torch.backends.cudnn.deterministic
+    prev_bench = torch.backends.cudnn.benchmark
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    try:
+        torch.manual_seed(702)
+        device = torch.device("cuda")
+
+        # 1. CautiousAdamW steady DDP fixed-ptr fast path: exact 0.0 parity vs eager fallback
+        p_ref = [
+            nn.Parameter(torch.randn(128, 64, device=device)),
+            nn.Parameter(torch.randn(64, 32, 3, 3, device=device).to(memory_format=torch.channels_last)),
+            nn.Parameter(torch.randn(128, device=device)),
+        ]
+        p_fast = [nn.Parameter(p.detach().clone()) for p in p_ref]
+        g_ref_grps = [
+            {"params": p_ref[:2], "lr": 1e-3, "weight_decay": 0.02, "cautious": True, "cautious_wd": True},
+            {"params": p_ref[2:], "lr": 1e-3, "weight_decay": 0.0, "cautious": False, "cautious_wd": False},
+        ]
+        g_fast_grps = [
+            {"params": p_fast[:2], "lr": 1e-3, "weight_decay": 0.02, "cautious": True, "cautious_wd": True},
+            {"params": p_fast[2:], "lr": 1e-3, "weight_decay": 0.0, "cautious": False, "cautious_wd": False},
+        ]
+        opt_r = CautiousAdamW(g_ref_grps, use_triton=True, use_cudagraph=False)
+        opt_f = CautiousAdamW(g_fast_grps, use_triton=True, use_cudagraph=True)
+        # Persistent DDP-style static grad buffers (same data_ptr across steps!)
+        static_grads = [torch.empty_like(p) for p in p_fast]
+        for step in range(1, 9):
+            for pr, pf, sg in zip(p_ref, p_fast, static_grads):
+                g_val = torch.randn_like(pr) * 0.1
+                pr.grad = g_val.clone()
+                if step == 6:
+                    # Mid-run dynamic grad pointer reallocation must fallback cleanly & re-cache!
+                    pf.grad = g_val.clone()
+                else:
+                    sg.copy_(g_val)
+                    pf.grad = sg
+            opt_r.step()
+            opt_f.step()
+        assert opt_f._fast_plan is not None
+        assert bool(opt_f._fast_plan.cached_all_g_ptrs)
+        assert opt_f._fast_plan.cached_group_steps == [8, 8]
+        for pr, pf in zip(p_ref, p_fast):
+            assert int(opt_f.state[pf]["step"]) == 8
+            assert float(torch.max(torch.abs(pr - pf)).item()) == 0.0
+
+        # 2. W3-1c ev_aux_done Phase-2 gating + zero-alloc non-profiled events: 0.0 exact trajectory parity!
+        m_sync = _ToySplitPrePostVOSModel(d=128, d_ff=256, n_layers=4).to(device)
+        m_ovl = copy.deepcopy(m_sync)
+        opt_kw = dict(
+            aux_opt_mode="cautious_adamw",
+            aux_conv_normuon=True,
+            aux_conv_max_padded_buckets=0,
+            aux_conv_ns_mode="polar_express",
+            aux_conv_ns_steps=6,
+            aux_conv_ns_precond="aol",
+            aux_corr_lr_scale=1.5,
+            mlp_ns_mode="polar_express",
+            mlp_ns_steps=6,
+            mlp_ns_precond="aol",
+            use_cudagraph=True,
+            mlp_use_cudagraph=True,
+            aux_conv_use_cudagraph=True,
+            aux_use_cudagraph=True,
+            split_aux_conv_pre_post=True,
+        )
+        o_sync = create_optimizer(
+            "hyb_norokls_normuon_v3",
+            _partition_toy_model(m_sync),
+            sharding=None,
+            lr=1e-3,
+            aux_lr=1e-3,
+            weight_decay=0.04,
+            embed_weight_decay=0.02,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            shard_optimizer=False,
+            kwargs=opt_kw,
+        )
+        o_ovl = create_optimizer(
+            "hyb_norokls_normuon_v3",
+            _partition_toy_model(m_ovl),
+            sharding=None,
+            lr=1e-3,
+            aux_lr=1e-3,
+            weight_decay=0.04,
+            embed_weight_decay=0.02,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            shard_optimizer=False,
+            kwargs=opt_kw,
+        )
+        enable_optimizer_speedups(o_sync, None, enable_dual_stream=True, enable_bf16_pipelined_sync=False)
+        enable_optimizer_speedups(o_ovl, None, enable_dual_stream=True, enable_bf16_pipelined_sync=False)
+        m_ovl.set_pre_trunk_wait_fn(lambda: o_ovl.wait_trunk_ready(zero_matrix_grads=True))
+
+        for step in range(1, 9):
+            is_log = step in (4, 8)
+            o_sync.set_profile_timings(is_log)
+            o_ovl.set_profile_timings(is_log)
+            x = torch.randn(2, 3, 12, 12, device=device)
+
+            o_sync.zero_grad(set_to_none=True)
+            m_sync(x).square().mean().backward()
+            rs = o_sync.step_async(defer_trunk_wait=False)
+            torch.cuda.synchronize()
+            _ = rs()
+
+            if o_ovl._trunk_pending:
+                o_ovl.zero_grad_aux_only(set_to_none=True)
+            else:
+                o_ovl.zero_grad(set_to_none=True)
+            m_ovl(x).square().mean().backward()
+            defer = step >= 3 and not is_log
+            ro = o_ovl.step_async(defer_trunk_wait=defer)
+            if not defer:
+                torch.cuda.synchronize()
+                td = ro()
+                assert "trunk_bg_ms" not in td
+            else:
+                td = ro()
+                assert "trunk_bg_ms" in td and td["trunk_bg_ms"] == 0.0
+
+        o_ovl.wait_trunk_ready(zero_matrix_grads=True)
+        torch.cuda.synchronize()
+        for (name, ps), (_, po) in zip(m_sync.named_parameters(), m_ovl.named_parameters()):
+            assert float(torch.max(torch.abs(ps - po)).item()) == 0.0, f"W3-1c ev_aux_done drift on {name}"
+    finally:
+        torch.backends.cudnn.deterministic = prev_det
+        torch.backends.cudnn.benchmark = prev_bench
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w3_2a_okls_fused_zscale_nbf16_and_nw8_materialize_parity() -> None:
+    from second_opt.optimizers.common import fused_okls_nesterov_, no_tf32
+    from second_opt.optimizers.it_cancels import (
+        batched_cholesky_inv_rankk_update_,
+        compute_rational_poles,
+        materialize_poles,
+    )
+    from second_opt.optimizers.okls import _CachedOKLSGradStackScaler
+
+    torch.manual_seed(703)
+    device = torch.device("cuda")
+
+    # 1. materialize_poles (nw=8 on r=256) parity vs exact FP32 reference
+    M, q, r, k = 4, 4, 256, 8
+    A = torch.randn(M, r, r, device=device) / math.sqrt(r)
+    S = A @ A.mT + 0.2 * torch.eye(r, device=device)
+    sigmas, weights, c0 = compute_rational_poles(alpha=0.5, lmin=1e-4, lmax=4.0, q=q)
+    sigmas, weights = sigmas.to(device), weights.to(device)
+    with no_tf32():
+        G = S.unsqueeze(1) + sigmas.view(1, q, 1, 1) * torch.eye(r, device=device)
+        L = torch.linalg.cholesky(G)
+        P_base = torch.linalg.solve_triangular(
+            L, torch.eye(r, device=device).expand_as(L), upper=False
+        ).tril_().contiguous()
+    P_bf = P_base.to(torch.bfloat16)
+    Q_nw8 = materialize_poles(P_base, weights, c0, use_bf16_bmm=True, P_bf16=P_bf, out_dtype=torch.bfloat16)
+    Q_ref = materialize_poles(P_base, weights, c0, use_bf16_bmm=False, out_dtype=torch.float32)
+    cos_q = float(torch.nn.functional.cosine_similarity(Q_nw8.float().flatten(), Q_ref.flatten(), dim=0).item())
+    assert cos_q >= 0.9999, f"materialize_poles nw=8 cos too low: {cos_q}"
+
+    # 2. Fused (gamma_dt, s0) scaling inside _wave2_pz_gemm_tf32_kernel (scalar AND vector w/ zero identity-WY!)
+    Z = torch.randn(M, r, k, device=device) * 0.12
+    s0 = torch.tensor([1.5, 2.2, 0.9, 3.1], device=device, dtype=torch.float32)
+    gamma_vec = torch.tensor([0.08, 0.0, 0.14, 0.05], device=device, dtype=torch.float32)
+    z_sc = torch.where(gamma_vec > 0.0, torch.sqrt(gamma_vec / s0), torch.zeros_like(s0)).view(M, 1, 1)
+    Z_scaled = Z * z_sc
+
+    for use_tf32 in (False, True):
+        P_ref = P_base.clone()
+        P_fus = P_base.clone()
+        P_bf_r = torch.empty_like(P_base, dtype=torch.bfloat16)
+        P_bf_f = torch.empty_like(P_base, dtype=torch.bfloat16)
+        batched_cholesky_inv_rankk_update_(P_ref, Z_scaled, out_bf16=P_bf_r, use_tf32_wy=use_tf32)
+        batched_cholesky_inv_rankk_update_(
+            P_fus, Z, out_bf16=P_bf_f, use_tf32_wy=use_tf32, gamma_dt=gamma_vec, s0=s0
+        )
+        # Slice 1 has gamma_dt == 0.0 -> EXACT 0.0 bit-exact identity-WY!
+        assert torch.equal(P_fus[1], P_base[1]), f"Zero gamma_dt failed identity-WY (tf32={use_tf32})"
+        rel = float((P_fus - P_ref).norm().item() / P_ref.norm().item())
+        assert rel < (5e-4 if use_tf32 else 1e-5), f"Fused z_scale mismatch (tf32={use_tf32}): {rel}"
+
+    # 3. fused_okls_nesterov_ direct BF16 register write (bit-exact == FP32 + .copy_())
+    G_n = torch.randn(4, 128, 128, device=device)
+    M_r = torch.randn_like(G_n)
+    M_f = M_r.clone()
+    N_r = torch.empty_like(G_n)
+    N_f_unused = torch.full_like(G_n, -999.0)
+    N_bf_r = torch.empty_like(G_n, dtype=torch.bfloat16)
+    N_bf_f = torch.empty_like(G_n, dtype=torch.bfloat16)
+    fused_okls_nesterov_(G_n, M_r, N_r, beta1=0.95, nesterov_alpha=0.5)
+    N_bf_r.copy_(N_r)
+    fused_okls_nesterov_(
+        G_n, M_f, N_f_unused, beta1=0.95, nesterov_alpha=0.5, N_bf16_out=N_bf_f, write_fp32_n=False
+    )
+    assert torch.equal(M_f, M_r)
+    assert torch.equal(N_bf_f, N_bf_r)
+    assert float(N_f_unused[0, 0, 0].item()) == -999.0  # FP32 N_buf write skipped!
+
+    # 4. _CachedOKLSGradStackScaler dual FP32+BF16 write (with and without clip_scale)
+    srcs = [torch.randn(128, 128, device=device) for _ in range(3)]
+    dst_f32 = [torch.empty_like(s) for s in srcs]
+    dst_bf16 = [torch.empty_like(s, dtype=torch.bfloat16) for s in srcs]
+    scaler = _CachedOKLSGradStackScaler(device)
+    for cs in (None, torch.tensor(0.37, device=device, dtype=torch.float32)):
+        assert scaler.prepare_ptrs(dst_f32, srcs, cs, dst_bf16_list=dst_bf16) is True
+        scaler.launch(cs)
+        for s, df, db in zip(srcs, dst_f32, dst_bf16):
+            exp = s * cs if cs is not None else s
+            assert torch.equal(df, exp)
+            assert torch.equal(db, exp.to(torch.bfloat16))
+    # Toggling dst_bf16_list=None (refresh step) -> dst_bf16 (steady step) must NEVER reallocate!
+    gen_before = scaler._alloc_gen
+    assert scaler.prepare_ptrs(dst_f32, srcs, None, dst_bf16_list=None) is True
+    assert scaler.prepare_ptrs(dst_f32, srcs, None, dst_bf16_list=dst_bf16) is True
+    assert scaler._alloc_gen == gen_before
+
+    # Regression: toggling profile_timings across refresh_freq boundary must NEVER invalidate CG or crash!
+    from second_opt.optimizers.okls import OKLSOptimizer
+
+    ps_ref_cg = [nn.Parameter(torch.randn(128, 128, device=device)) for _ in range(2)]
+    opt_ref_cg = OKLSOptimizer(
+        ps_ref_cg,
+        lr=1e-2,
+        decomp_mode="it_cancels",
+        q_poles=4,
+        sketch_rank=8,
+        refresh_freq=5,
+        exact_cov_tracking=True,
+        sketch_mode="ortho",
+        use_cudagraph=True,
+        profile_timings=True,
+    )
+    cs_buf = torch.ones((), device=device, dtype=torch.float32)
+    opt_ref_cg.set_fused_clip_scale(cs_buf)
+    for st in range(1, 13):
+        opt_ref_cg.set_profile_timings(st in (3, 11))
+        for p in ps_ref_cg:
+            p.grad = torch.randn_like(p) * 0.05
+        opt_ref_cg.step()
+    torch.cuda.synchronize()
+    pl_cg = opt_ref_cg._group_plans[0]
+    assert pl_cg.steady_mono_capture_count == 1 and pl_cg.steady_phase_capture_count == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w3_2b_okls_exact_cov_every2_and_staggered_refresh_parity() -> None:
+    from second_opt.optimizers.okls import OKLSOptimizer
+
+    torch.manual_seed(704)
+    device = torch.device("cuda")
+    ps_ref = [nn.Parameter(torch.randn(256, 256, device=device)) for _ in range(4)]
+    ps_w3 = [nn.Parameter(p.detach().clone()) for p in ps_ref]
+
+    base_kw = dict(
+        lr=1e-2,
+        beta1=0.9,
+        beta2=0.95,
+        decomp_mode="it_cancels",
+        q_poles=4,
+        sketch_rank=8,
+        refresh_freq=16,
+        exact_cov_tracking=True,
+        sketch_mode="ortho",
+        use_bf16_apply=True,
+        normuon_norm=True,
+        cautious_wd=True,
+        nesterov_alpha=0.5,
+        use_cudagraph=True,
+        profile_timings=False,
+    )
+    opt_ref = OKLSOptimizer(ps_ref, exact_cov_every=1, staggered_refresh=False, **base_kw)
+    opt_w3 = OKLSOptimizer(ps_w3, exact_cov_every=2, staggered_refresh=True, **base_kw)
+
+    for step in range(1, 27):
+        if step == 20:
+            assert opt_ref.on_precision_switch() > 0
+            assert opt_w3.on_precision_switch() > 0
+        for pr, pw in zip(ps_ref, ps_w3):
+            g = torch.randn_like(pr) * 0.04
+            pr.grad = g.clone()
+            pw.grad = g.clone()
+        opt_ref.step()
+        opt_w3.step()
+        opt_ref.zero_grad(set_to_none=True)
+        opt_w3.zero_grad(set_to_none=True)
+
+    plan_w3 = opt_w3._group_plans[0]
+    # Dual-key even/odd CUDAGraph cache: captured EXACTLY ONCE for even (True) & ONCE for odd (False)!
+    assert len(plan_w3.steady_mono_graphs) == 2
+    assert plan_w3.steady_mono_capture_count == 2
+    # Staggered slice refreshes ran >= 4 times across 26 steps; full refresh ONLY on step 0 + precision switch (2)!
+    assert plan_w3.staggered_refresh_count >= 4
+    assert plan_w3.refresh_count == 2
+
+    # Covariance tracking & parameter trajectory match baseline closely
+    s_ref = opt_ref._group_plans[0].dim_buckets[0].S
+    s_w3 = plan_w3.dim_buckets[0].S
+    cos_s = float(torch.nn.functional.cosine_similarity(s_ref.flatten(), s_w3.flatten(), dim=0).item())
+    assert cos_s >= 0.985, f"W3-2b covariance cosine too low: {cos_s}"
+    for idx, (pr, pw) in enumerate(zip(ps_ref, ps_w3)):
+        cos_p = float(torch.nn.functional.cosine_similarity(pr.flatten(), pw.flatten(), dim=0).item())
+        assert cos_p >= 0.999, f"W3-2b param p{idx} cosine too low: {cos_p}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w3_3_polar_express_aol5_and_widened_vmean_parity() -> None:
+    from second_opt.optimizers.muon import (
+        POLAR_EXPRESS_AOL5_COEFFICIENTS,
+        NorMuonOptimizer,
+        _canon_normuon_vmean_kernel,
+        newton_schulz_orthogonalize,
+        resolve_ns_coefficients,
+    )
+
+    torch.manual_seed(705)
+    device = torch.device("cuda")
+
+    # 1. polar_express_aol5 schedule resolution & spectral conditioning vs raw PE-5
+    coeffs, sf = resolve_ns_coefficients("polar_express_aol5", ns_steps=6)
+    assert len(coeffs) == 5
+    assert coeffs == POLAR_EXPRESS_AOL5_COEFFICIENTS
+    assert sf == pytest.approx(1.02)
+
+    for kappa in (10.0, 100.0):
+        U, _ = torch.linalg.qr(torch.randn(256, 256, device=device))
+        V, _ = torch.linalg.qr(torch.randn(512, 256, device=device))
+        s = torch.logspace(0.0, -math.log10(kappa), 256, device=device)
+        G = (U * s.unsqueeze(0)) @ V.T
+        O_aol5 = newton_schulz_orthogonalize(
+            G, ns_steps=5, ns_mode="polar_express_aol5", ns_precond="aol"
+        ).float()
+        O_pe5 = newton_schulz_orthogonalize(
+            G, ns_steps=5, ns_mode="polar_express", ns_precond="aol"
+        ).float()
+        eye = torch.eye(256, device=device)
+        err_aol5 = float(torch.sqrt(torch.mean((O_aol5 @ O_aol5.T - eye) ** 2)).item())
+        err_pe5 = float(torch.sqrt(torch.mean((O_pe5 @ O_pe5.T - eye) ** 2)).item())
+        assert err_aol5 < 0.015, f"polar_express_aol5 err too high at kappa={kappa}: {err_aol5}"
+        assert err_aol5 < err_pe5 * 0.1, (
+            f"Expected polar_express_aol5 ({err_aol5:.4f}) << raw PE-5 ({err_pe5:.4f})"
+        )
+
+    # 2. Widened _canon_normuon_vmean_kernel (BLOCK_V=32, BLOCK_J=256, nw=8) exactness on both dims
+    for (K, R, C, red_dim) in ((2, 2048, 7680, 1), (2, 2048, 7680, 2), (3, 192, 576, 1), (3, 192, 576, 2)):
+        u = torch.randn(K, R, C, device=device, dtype=torch.bfloat16)
+        v_len = C if red_dim == 1 else R
+        out = torch.empty((K, v_len), device=device, dtype=torch.float32)
+        import triton
+
+        _canon_normuon_vmean_kernel[(triton.cdiv(v_len, 32), K)](
+            u,
+            out,
+            R,
+            C,
+            REDUCE_DIM1=(red_dim == 1),
+            BLOCK_V=32,
+            BLOCK_J=256,
+            num_warps=8,
+        )
+        ref = u.float().square().mean(dim=red_dim)
+        assert float(torch.max(torch.abs(out - ref)).item()) < 1e-5
+
+    # 3. End-to-end NorMuonOptimizer with polar_express_aol5 + widened vmean + 1-CG
+    ps_a = [nn.Parameter(torch.randn(256, 512, device=device)) for _ in range(2)]
+    ps_b = [nn.Parameter(p.detach().clone()) for p in ps_a]
+    opt_a = NorMuonOptimizer(
+        ps_a, lr=1e-3, ns_mode="polar_express_aol5", ns_precond="aol", use_cudagraph=False
+    )
+    opt_b = NorMuonOptimizer(
+        ps_b, lr=1e-3, ns_mode="polar_express_aol5", ns_precond="aol", use_cudagraph=True
+    )
+    for _ in range(4):
+        for pa, pb in zip(ps_a, ps_b):
+            g = torch.randn_like(pa) * 0.1
+            pa.grad = g.clone()
+            pb.grad = g.clone()
+        opt_a.step()
+        opt_b.step()
+    assert opt_b._group_plans[0].cg_capture_count == 1
+    for pa, pb in zip(ps_a, ps_b):
+        assert float(torch.max(torch.abs(pa - pb)).item()) < 1e-6

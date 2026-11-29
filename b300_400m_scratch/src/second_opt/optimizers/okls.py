@@ -99,13 +99,15 @@ if _HAS_TRITON:
     def _okls_stack_scale_kernel(
         G_ptrs_ptr,
         Dst_ptrs_ptr,
+        Dst_bf16_ptrs_ptr,
         Sizes_ptr,
         BlkTIdx_ptr,
         BlkOff_ptr,
         ClipScale_ptr,
+        WRITE_BF16: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        """1-launch fused OKLS grad stack + Pass-1 `clip_scale` multiply (zero extra HBM pass)."""
+        """1-launch fused OKLS grad stack + Pass-1 `clip_scale` multiply (+ optional BF16 shadow write)."""
         pid = tl.program_id(0)
         t_idx = tl.load(BlkTIdx_ptr + pid)
         start = tl.load(BlkOff_ptr + pid)
@@ -118,17 +120,22 @@ if _HAS_TRITON:
         g = tl.load(src_ptr + offs, mask=mask, other=0.0)
         g_scaled = tl.where(scale == 0.0, 0.0, g * scale)
         tl.store(dst_ptr + offs, g_scaled, mask=mask)
+        if WRITE_BF16:
+            dst_bf_ptr = tl.load(Dst_bf16_ptrs_ptr + t_idx).to(tl.pointer_type(tl.bfloat16))
+            tl.store(dst_bf_ptr + offs, g_scaled.to(tl.bfloat16), mask=mask)
 
     @triton.jit
     def _okls_stack_copy_kernel(
         G_ptrs_ptr,
         Dst_ptrs_ptr,
+        Dst_bf16_ptrs_ptr,
         Sizes_ptr,
         BlkTIdx_ptr,
         BlkOff_ptr,
+        WRITE_BF16: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        """1-launch CUDAGraph-safe OKLS grad stack (no `clip_scale`)."""
+        """1-launch CUDAGraph-safe OKLS grad stack (no `clip_scale`, + optional BF16 shadow write)."""
         pid = tl.program_id(0)
         t_idx = tl.load(BlkTIdx_ptr + pid)
         start = tl.load(BlkOff_ptr + pid)
@@ -139,6 +146,9 @@ if _HAS_TRITON:
         dst_ptr = tl.load(Dst_ptrs_ptr + t_idx).to(tl.pointer_type(tl.float32))
         g = tl.load(src_ptr + offs, mask=mask, other=0.0)
         tl.store(dst_ptr + offs, g, mask=mask)
+        if WRITE_BF16:
+            dst_bf_ptr = tl.load(Dst_bf16_ptrs_ptr + t_idx).to(tl.pointer_type(tl.bfloat16))
+            tl.store(dst_bf_ptr + offs, g.to(tl.bfloat16), mask=mask)
 
     @triton.jit
     def _okls_syrk_ema_epilogue_kernel(
@@ -177,10 +187,14 @@ class _CachedOKLSGradStackScaler:
         self.device = dev
         self.block_size = int(block_size)
         self._cached_key: tuple[tuple[int, ...], tuple[int, ...]] | None = None
+        self._cached_bf16_ptrs: tuple[int, ...] | None = None
         self._cached_g_ptrs: tuple[int, ...] | None = None
+        self._alloc_gen: int = 0
         self._total_blocks: int = 0
         self._g_ptrs_dev: torch.Tensor | None = None
         self._dst_ptrs_dev: torch.Tensor | None = None
+        self._dst_bf16_ptrs_dev: torch.Tensor | None = None
+        self._write_bf16: bool = False
         self._sizes_dev: torch.Tensor | None = None
         self._blk_tidx_dev: torch.Tensor | None = None
         self._blk_off_dev: torch.Tensor | None = None
@@ -192,11 +206,14 @@ class _CachedOKLSGradStackScaler:
         dst_list: list[torch.Tensor],
         src_list: list[torch.Tensor],
         clip_scale: torch.Tensor | None,
+        *,
+        dst_bf16_list: list[torch.Tensor] | None = None,
     ) -> bool:
         """Prepare static block schedule & async-copy changed grad pointers via 64-slot pinned ring.
 
         Must run OUTSIDE CUDAGraph capture/replay; returns True iff `launch(clip_scale)` can
-        then run inside the captured CUDAGraph.
+        then run inside the captured CUDAGraph. Never reallocates base schedule tensors when
+        `dst_bf16_list` toggles between steady (`N_bf16`) and refresh (`None`) steps!
         """
         if not dst_list:
             return False
@@ -215,7 +232,20 @@ class _CachedOKLSGradStackScaler:
             )
         )
         if not can_triton:
+            self._write_bf16 = False
             return False
+
+        use_bf16 = bool(
+            dst_bf16_list is not None
+            and len(dst_bf16_list) == len(dst_list)
+            and all(
+                b.device == self.device
+                and b.dtype == torch.bfloat16
+                and b.is_contiguous()
+                and b.numel() == d.numel()
+                for b, d in zip(dst_bf16_list, dst_list)
+            )
+        )
 
         sizes = tuple(int(d.numel()) for d in dst_list)
         dst_ptrs = tuple(int(d.data_ptr()) for d in dst_list)
@@ -234,12 +264,27 @@ class _CachedOKLSGradStackScaler:
             self._total_blocks = len(blk_tidx)
             self._g_ptrs_dev = torch.empty((n_t,), device=self.device, dtype=torch.int64)
             self._dst_ptrs_dev = torch.tensor(dst_ptrs, device=self.device, dtype=torch.int64)
+            self._dst_bf16_ptrs_dev = None
+            self._cached_bf16_ptrs = None
             self._sizes_dev = torch.tensor(sizes, device=self.device, dtype=torch.int32)
             self._blk_tidx_dev = torch.tensor(blk_tidx, device=self.device, dtype=torch.int32)
             self._blk_off_dev = torch.tensor(blk_off, device=self.device, dtype=torch.int32)
             self._g_ptr_ring = _EventGuardedPinnedRing(n_t, torch.int64, self.device)
             self._cached_key = sched_key
             self._cached_g_ptrs = None
+            self._alloc_gen += 1
+
+        if use_bf16 and dst_bf16_list is not None:
+            bf16_ptrs = tuple(int(b.data_ptr()) for b in dst_bf16_list)
+            if bf16_ptrs != self._cached_bf16_ptrs or self._dst_bf16_ptrs_dev is None:
+                self._dst_bf16_ptrs_dev = torch.tensor(
+                    bf16_ptrs, device=self.device, dtype=torch.int64
+                )
+                self._cached_bf16_ptrs = bf16_ptrs
+                self._alloc_gen += 1
+            self._write_bf16 = True
+        else:
+            self._write_bf16 = False
 
         if g_ptrs != self._cached_g_ptrs:
             assert self._g_ptrs_dev is not None and self._g_ptr_ring is not None
@@ -249,7 +294,7 @@ class _CachedOKLSGradStackScaler:
 
     @torch.no_grad()
     def launch(self, clip_scale: torch.Tensor | None) -> None:
-        """100% CUDAGraph-capturable 1-launch grad stack (+ optional `clip_scale` multiply)."""
+        """100% CUDAGraph-capturable 1-launch grad stack (+ optional `clip_scale` & BF16 shadow write)."""
         assert (
             self._g_ptrs_dev is not None
             and self._dst_ptrs_dev is not None
@@ -257,14 +302,21 @@ class _CachedOKLSGradStackScaler:
             and self._blk_tidx_dev is not None
             and self._blk_off_dev is not None
         )
+        bf16_ptrs_arg = (
+            self._dst_bf16_ptrs_dev
+            if (self._write_bf16 and self._dst_bf16_ptrs_dev is not None)
+            else self._dst_ptrs_dev
+        )
         if clip_scale is not None:
             _okls_stack_scale_kernel[(self._total_blocks,)](
                 self._g_ptrs_dev,
                 self._dst_ptrs_dev,
+                bf16_ptrs_arg,
                 self._sizes_dev,
                 self._blk_tidx_dev,
                 self._blk_off_dev,
                 clip_scale,
+                WRITE_BF16=self._write_bf16,
                 BLOCK=self.block_size,
                 num_warps=8,
             )
@@ -272,9 +324,11 @@ class _CachedOKLSGradStackScaler:
             _okls_stack_copy_kernel[(self._total_blocks,)](
                 self._g_ptrs_dev,
                 self._dst_ptrs_dev,
+                bf16_ptrs_arg,
                 self._sizes_dev,
                 self._blk_tidx_dev,
                 self._blk_off_dev,
+                WRITE_BF16=self._write_bf16,
                 BLOCK=self.block_size,
                 num_warps=8,
             )
@@ -684,6 +738,11 @@ class _DimBucket:
     degenerate_mask: torch.Tensor | None = None
     cans_ws: _CansWorkspace | None = None
     dt: int = 0
+    dt_vec: list[int] = field(default_factory=list)
+    stag_slices: list[slice] = field(default_factory=list)
+    stag_cursor: int = 0
+    stag_scalars_buf: torch.Tensor | None = None  # (3, count): [gamma_dt, eta_prev_dt, eta_cur_dt]
+    stag_ring: _EventGuardedPinnedRing | None = None
     has_degenerate_anchor: bool = False
 
 
@@ -752,10 +811,12 @@ class _GroupPlan:
     rng_counter: int = 0
     force_refresh: bool = False
     refresh_count: int = 0
+    staggered_refresh_count: int = 0
     matrix_buckets: list[_MatrixBucket] = field(default_factory=list)
     dim_buckets: list[_DimBucket] = field(default_factory=list)
     all_params: list[torch.nn.Parameter] = field(default_factory=list)
     all_G_views: list[torch.Tensor] = field(default_factory=list)
+    all_G_bf16_views: list[torch.Tensor] | None = None
     all_param_ptrs_tuple: tuple[int, ...] = ()
     scalars_buf: torch.Tensor | None = None
     scalars_cpu: torch.Tensor | None = None
@@ -771,12 +832,23 @@ class _GroupPlan:
     steady_mono_meta: tuple[Any, ...] | None = None
     steady_mono_capture_count: int = 0
     steady_mono_packed_sendbuf: bool = False
+    steady_mono_graphs: dict[bool, tuple[torch.cuda.CUDAGraph, tuple[Any, ...], bool]] = field(
+        default_factory=dict
+    )
     steady_graphs: tuple[torch.cuda.CUDAGraph, torch.cuda.CUDAGraph, torch.cuda.CUDAGraph] | None = (
         None
     )
     steady_graph_meta: tuple[Any, ...] | None = None
     steady_phase_capture_count: int = 0
     steady_phase_packed_sendbuf: bool = False
+    steady_phase_graphs: dict[
+        bool,
+        tuple[
+            tuple[torch.cuda.CUDAGraph, torch.cuda.CUDAGraph, torch.cuda.CUDAGraph],
+            tuple[Any, ...],
+            bool,
+        ],
+    ] = field(default_factory=dict)
     steady_packed_sendbuf: bool = False
 
 
@@ -926,6 +998,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
         schur_min_block: int = 256,
         fast_wy_tf32: bool = True,
         fast_syrk_cublas: bool = True,
+        exact_cov_every: int = 1,
+        staggered_refresh: bool = False,
     ) -> None:
         mode = decomp_mode.lower()
         if mode not in ("eigh", "cans", "it_cancels"):
@@ -977,6 +1051,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
             raise ValueError(f"Invalid mup_gamma: {mup_gamma}")
         if refresh_freq < 1:
             raise ValueError(f"refresh_freq must be >= 1, got {refresh_freq}")
+        if int(exact_cov_every) < 1:
+            raise ValueError(f"exact_cov_every must be >= 1, got {exact_cov_every}")
 
         # NOTE: Do NOT put `base_lr` in `defaults`! Otherwise `super().__init__` overwrites
         # each param group's `base_lr` with the top-level `lr` before setdefault() runs.
@@ -1025,6 +1101,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
         self.schur_min_block: int = int(schur_min_block)
         self.fast_wy_tf32: bool = bool(fast_wy_tf32)
         self.fast_syrk_cublas: bool = bool(fast_syrk_cublas)
+        self.exact_cov_every: int = int(exact_cov_every)
+        self.staggered_refresh: bool = bool(staggered_refresh)
         self._supports_native_clip_scale: bool = True
 
         self.last_step_timings: dict[str, float] = {k: 0.0 for k in _MATRIX_TIMING_KEYS}
@@ -1053,9 +1131,11 @@ class OKLSOptimizer(torch.optim.Optimizer):
             plan.steady_mono_graph = None
             plan.steady_mono_meta = None
             plan.steady_mono_capture_count = 0
+            plan.steady_mono_graphs.clear()
             plan.steady_graphs = None
             plan.steady_graph_meta = None
             plan.steady_phase_capture_count = 0
+            plan.steady_phase_graphs.clear()
 
     def set_profile_timings(self, enabled: bool) -> None:
         """Toggle per-phase CUDA timing without invalidating cached dual-slot CUDAGraphs."""
@@ -1313,6 +1393,22 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 )
                 deg_mask = torch.zeros((total_count,), device=dev, dtype=torch.bool)
                 cans_ws = None
+                if self.staggered_refresh:
+                    n_chunks = min(4, max(1, total_count // 2)) if total_count >= 2 else 1
+                    stag_slices = [
+                        slice((i * total_count) // n_chunks, ((i + 1) * total_count) // n_chunks)
+                        for i in range(n_chunks)
+                    ]
+                    stag_scalars_buf: torch.Tensor | None = torch.empty(
+                        (3, total_count), device=dev, dtype=torch.float32
+                    )
+                    stag_ring: _EventGuardedPinnedRing | None = _EventGuardedPinnedRing(
+                        3 * total_count, torch.float32, dev, ring_size=64
+                    )
+                else:
+                    stag_slices = []
+                    stag_scalars_buf = None
+                    stag_ring = None
             else:
                 P = torch.zeros((total_count, dim, dim), device=dev, dtype=torch.float32)
                 P_bf16 = None
@@ -1330,6 +1426,9 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 gram_buf = None
                 eye_k = None
                 deg_mask = None
+                stag_slices = []
+                stag_scalars_buf = None
+                stag_ring = None
                 cans_ws = (
                     _CansWorkspace.allocate(total_count, dim, dev)
                     if (self.decomp_mode == "cans" and dev.type == "cuda")
@@ -1358,6 +1457,11 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 degenerate_mask=deg_mask,
                 cans_ws=cans_ws,
                 dt=0,
+                dt_vec=[0] * total_count,
+                stag_slices=stag_slices,
+                stag_cursor=0,
+                stag_scalars_buf=stag_scalars_buf,
+                stag_ring=stag_ring,
             )
 
         matrix_buckets: list[_MatrixBucket] = []
@@ -1662,6 +1766,17 @@ class OKLSOptimizer(torch.optim.Optimizer):
             else None
         )
 
+        all_G_bf16_views: list[torch.Tensor] | None = None
+        if matrix_buckets and all(
+            (not mb.is_blocked) and (mb.N_bf16 is not None) for mb in matrix_buckets
+        ):
+            all_G_bf16_views = [
+                mb.N_bf16[i]
+                for mb in matrix_buckets
+                if mb.N_bf16 is not None
+                for i in range(len(mb.params))
+            ]
+
         plan = _GroupPlan(
             param_ids=param_ids,
             group_indices=group_indices_t,
@@ -1674,6 +1789,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
             dim_buckets=list(dim_buckets_map.values()),
             all_params=all_params,
             all_G_views=all_G_views,
+            all_G_bf16_views=all_G_bf16_views,
             all_param_ptrs_tuple=tuple(p.data_ptr() for p in all_params),
             scalars_buf=scalars_buf,
             scalars_cpu=scalars_cpu,
@@ -1936,8 +2052,20 @@ class OKLSOptimizer(torch.optim.Optimizer):
             sigmas_list.append(sigmas)
             deg_mask = raw_s0 <= 10.0 * max(safe_eps, 1e-12)
             db.degenerate_mask.copy_(deg_mask)
-            db.has_degenerate_anchor = bool(deg_mask.any().item())
+            if plan.step == 0 or db.has_degenerate_anchor or plan.force_refresh:
+                db.has_degenerate_anchor = bool(deg_mask.any().item())
             db.dt = 0
+            db.dt_vec = [0] * db.count
+            db.stag_cursor = 0
+
+        # Zero-sync steady-state refresh: when non-degenerate & pole-shifted (sigma_min >= 1e-5),
+        # G = sym(S)/s0 + sigma*I is strictly SPD -> skip synchronous D2H `info != 0` check!
+        do_check_info = bool(
+            plan.step == 0
+            or plan.force_refresh
+            or any(db.has_degenerate_anchor for db in refresh_dbs)
+            or self.pole_lmin < 1e-5
+        )
 
         # Step 2: run Cholesky+Inverse refresh concurrently across dim buckets on CUDA!
         can_par = (
@@ -1962,6 +2090,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
                         out_bf16=db.P_bf16,
                         already_sym=True,
                         min_block=self.schur_min_block,
+                        check_info=do_check_info,
                     )
                     if materialize_q:
                         self._materialize_db_q_bf16_(db)
@@ -1980,9 +2109,65 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 out_bf16=db.P_bf16,
                 already_sym=True,
                 min_block=self.schur_min_block,
+                check_info=do_check_info,
             )
             if materialize_q:
                 self._materialize_db_q_bf16_(db)
+
+    @torch.no_grad()
+    def _refresh_it_cancels_slice_(
+        self,
+        plan: _GroupPlan,
+        db: _DimBucket,
+        sl: slice,
+        eps: float,
+        *,
+        materialize_q: bool = True,
+    ) -> None:
+        """Refresh a single factor slice `sl` of `db` in-place (zero-sync W3-2b staggered refresh)."""
+        assert (
+            db.s0 is not None
+            and db.s0_rsqrt is not None
+            and db.degenerate_mask is not None
+        )
+        plan.staggered_refresh_count += 1
+        safe_eps = eps if eps > 0.0 else 1e-12
+        S_sl = db.S[sl]
+        P_sl = db.P[sl]
+        P_bf16_sl = db.P_bf16[sl] if db.P_bf16 is not None else None
+        Q_bf16_sl = db.Q_bf16[sl] if db.Q_bf16 is not None else None
+
+        symmetrize_inplace_(S_sl)
+        raw_s0 = estimate_max_eigenvalue(S_sl)
+        s0 = raw_s0.clamp_min(max(safe_eps, 1e-12))
+        db.s0[sl].copy_(s0)
+        db.s0_rsqrt[sl].copy_(s0.rsqrt())
+        s_norm = S_sl / s0[:, None, None]
+        sigmas, weights, c0 = self._get_poles(db.device)
+        do_check_info = bool(db.has_degenerate_anchor or self.pole_lmin < 1e-5)
+
+        batched_cholesky_inv_refresh(
+            s_norm,
+            shifts=sigmas,
+            out=P_sl,
+            out_bf16=P_bf16_sl,
+            already_sym=True,
+            min_block=self.schur_min_block,
+            check_info=do_check_info,
+        )
+        if materialize_q and Q_bf16_sl is not None and P_bf16_sl is not None:
+            materialize_poles(
+                P_sl,
+                weights,
+                c0,
+                use_bf16_bmm=True,
+                P_bf16=P_bf16_sl,
+                out_dtype=torch.bfloat16,
+                out=Q_bf16_sl,
+            )
+        start, stop, _ = sl.indices(db.count)
+        for idx in range(start, stop):
+            db.dt_vec[idx] = 0
 
     @torch.no_grad()
     def _decompose_dim_buckets(
@@ -2008,10 +2193,22 @@ class OKLSOptimizer(torch.optim.Optimizer):
         beta2: float,
         eps: float,
         inv_sqrt_k: float,
+        *,
+        do_exact_syrk: bool = True,
+        n_bf16_prepopulated: bool = False,
     ) -> None:
         assert plan.scalars_buf is not None and plan.rng_seed_buf is not None and plan.device is not None
         _, weights, c0 = self._get_poles(plan.device)
         eta_prev_dt_t = plan.scalars_buf[3]
+
+        if self.exact_cov_every > 1:
+            beta2_syrk = beta2 ** self.exact_cov_every
+            alpha_syrk = 1.0 - beta2_syrk
+            eps_syrk = eps * alpha_syrk / max(1.0 - beta2, 1e-12)
+        else:
+            beta2_syrk = beta2
+            alpha_syrk = 1.0 - beta2
+            eps_syrk = eps
 
         # When exact_cov_tracking + BF16 apply are active, we compute Y_a = G @ Q_b and
         # Y_b = Q_a @ G anyway for exact BF16 SYRK; reusing them for Z_a = (Y_a @ omega_b) * eta_b/sqrt(n)
@@ -2046,7 +2243,10 @@ class OKLSOptimizer(torch.optim.Optimizer):
 
         for db_idx, db in enumerate(plan.dim_buckets):
             assert db.omega_buf is not None and db.s0_rsqrt is not None and db.eta_prev_buf is not None
-            torch.mul(db.s0_rsqrt, eta_prev_dt_t, out=db.eta_prev_buf)
+            if db.stag_scalars_buf is not None:
+                torch.mul(db.s0_rsqrt, db.stag_scalars_buf[1], out=db.eta_prev_buf)
+            else:
+                torch.mul(db.s0_rsqrt, eta_prev_dt_t, out=db.eta_prev_buf)
             if self.sketch_mode == "ortho":
                 fill_ortho_rademacher_philox_(
                     db.omega_buf,
@@ -2083,6 +2283,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
         for mb_idx, mb in enumerate(plan.matrix_buckets):
             self._pack_blocked_grads_(mb)
             G = mb.G_buf
+            need_n_bf16_copy = not (n_bf16_prepopulated and not mb.is_blocked)
 
             if mb.one_sided_mode == "right":
                 assert mb.right_bucket is not None and mb.right_slice is not None
@@ -2097,28 +2298,30 @@ class OKLSOptimizer(torch.optim.Optimizer):
                         and mb.one_sided_omega_bf16 is not None
                         and mb.exact_alpha_b_buf is not None
                     )
-                    S_b = mb.right_bucket.S[mb.right_slice]
-                    mb.N_bf16.copy_(G)
+                    if need_n_bf16_copy:
+                        mb.N_bf16.copy_(G)
                     torch.bmm(
                         mb.N_bf16.mT, mb.one_sided_omega_bf16, out_dtype=torch.float32, out=z_b
                     )
                     z_b.mul_(1.0 / math.sqrt(float(mb.m)))
-                    mb.exact_alpha_b_buf.fill_((1.0 - beta2) / float(mb.m))
-                    fused_bf16_syrk_ema_(
-                        S_b,
-                        mb.N_bf16,
-                        beta=beta2,
-                        alpha_vec=mb.exact_alpha_b_buf,
-                        diag_add=eps,
-                        transpose_a=True,
-                    )
+                    if do_exact_syrk:
+                        S_b = mb.right_bucket.S[mb.right_slice]
+                        mb.exact_alpha_b_buf.fill_(alpha_syrk / float(mb.m))
+                        fused_bf16_syrk_ema_(
+                            S_b,
+                            mb.N_bf16,
+                            beta=beta2_syrk,
+                            alpha_vec=mb.exact_alpha_b_buf,
+                            diag_add=eps_syrk,
+                            transpose_a=True,
+                        )
                 else:
                     torch.bmm(G.mT, mb.one_sided_omega_buf, out=z_b)
                     z_b.mul_(1.0 / math.sqrt(float(mb.m)))
-                    if self.exact_cov_tracking:
+                    if self.exact_cov_tracking and do_exact_syrk:
                         S_b = mb.right_bucket.S[mb.right_slice]
-                        S_b.baddbmm_(G.mT, G, beta=beta2, alpha=(1.0 - beta2) / float(mb.m))
-                        symmetrize_inplace_(S_b, diag_add=eps)
+                        S_b.baddbmm_(G.mT, G, beta=beta2_syrk, alpha=alpha_syrk / float(mb.m))
+                        symmetrize_inplace_(S_b, diag_add=eps_syrk)
                 continue
 
             if mb.one_sided_mode == "left":
@@ -2134,28 +2337,30 @@ class OKLSOptimizer(torch.optim.Optimizer):
                         and mb.one_sided_omega_bf16 is not None
                         and mb.exact_alpha_a_buf is not None
                     )
-                    S_a = mb.left_bucket.S[mb.left_slice]
-                    mb.N_bf16.copy_(G)
+                    if need_n_bf16_copy:
+                        mb.N_bf16.copy_(G)
                     torch.bmm(
                         mb.N_bf16, mb.one_sided_omega_bf16, out_dtype=torch.float32, out=z_a
                     )
                     z_a.mul_(1.0 / math.sqrt(float(mb.n)))
-                    mb.exact_alpha_a_buf.fill_((1.0 - beta2) / float(mb.n))
-                    fused_bf16_syrk_ema_(
-                        S_a,
-                        mb.N_bf16,
-                        beta=beta2,
-                        alpha_vec=mb.exact_alpha_a_buf,
-                        diag_add=eps,
-                        transpose_a=False,
-                    )
+                    if do_exact_syrk:
+                        S_a = mb.left_bucket.S[mb.left_slice]
+                        mb.exact_alpha_a_buf.fill_(alpha_syrk / float(mb.n))
+                        fused_bf16_syrk_ema_(
+                            S_a,
+                            mb.N_bf16,
+                            beta=beta2_syrk,
+                            alpha_vec=mb.exact_alpha_a_buf,
+                            diag_add=eps_syrk,
+                            transpose_a=False,
+                        )
                 else:
                     torch.bmm(G, mb.one_sided_omega_buf, out=z_a)
                     z_a.mul_(1.0 / math.sqrt(float(mb.n)))
-                    if self.exact_cov_tracking:
+                    if self.exact_cov_tracking and do_exact_syrk:
                         S_a = mb.left_bucket.S[mb.left_slice]
-                        S_a.baddbmm_(G, G.mT, beta=beta2, alpha=(1.0 - beta2) / float(mb.n))
-                        symmetrize_inplace_(S_a, diag_add=eps)
+                        S_a.baddbmm_(G, G.mT, beta=beta2_syrk, alpha=alpha_syrk / float(mb.n))
+                        symmetrize_inplace_(S_a, diag_add=eps_syrk)
                 continue
 
             assert (
@@ -2191,9 +2396,11 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 om_a = mb.left_bucket.omega_bf16[mb.left_slice]
                 om_b = mb.right_bucket.omega_bf16[mb.right_slice]
 
-                mb.N_bf16.copy_(G)
+                if need_n_bf16_copy:
+                    mb.N_bf16.copy_(G)
                 can_ubuf_syrk = (
-                    self.fast_syrk_cublas
+                    do_exact_syrk
+                    and self.fast_syrk_cublas
                     and _HAS_TRITON
                     and mb.m == mb.n
                     and mb.U_buf is not None
@@ -2206,63 +2413,65 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 K_mb = int(S_a.shape[0])
                 R_mb = int(S_a.shape[1])
 
-                # Left side: Y_a = G @ Q_b -> Z_a = (Y_a @ omega_b) * (eta_b / sqrt(n)) & exact SYRK S_a
+                # Left side: Y_a = G @ Q_b -> Z_a = (Y_a @ omega_b) * (eta_b / sqrt(n)) & optional exact SYRK S_a
                 torch.bmm(mb.N_bf16, q_b, out=mb.Y_bf16)
                 torch.bmm(mb.Y_bf16, om_b, out_dtype=torch.float32, out=z_a)
                 torch.mul(eta_b, 1.0 / math.sqrt(float(mb.n)), out=mb.exact_alpha_a_buf)
                 z_a.mul_(mb.exact_alpha_a_buf[:, None, None])
-                mb.exact_alpha_a_buf.square_().mul_(1.0 - beta2)
-                if can_ubuf_syrk:
-                    assert mb.U_buf is not None
-                    torch.bmm(mb.Y_bf16, mb.Y_bf16.mT, out_dtype=torch.float32, out=mb.U_buf)
-                    _okls_syrk_ema_epilogue_kernel[(triton.cdiv(R_mb * R_mb, 1024), K_mb)](
-                        S_a,
-                        mb.U_buf,
-                        mb.exact_alpha_a_buf,
-                        beta2,
-                        eps,
-                        R_mb,
-                        BLOCK=1024,
-                        num_warps=8,
-                    )
-                else:
-                    fused_bf16_syrk_ema_(
-                        S_a,
-                        mb.Y_bf16,
-                        beta=beta2,
-                        alpha_vec=mb.exact_alpha_a_buf,
-                        diag_add=eps,
-                        transpose_a=False,
-                    )
+                if do_exact_syrk:
+                    mb.exact_alpha_a_buf.square_().mul_(alpha_syrk)
+                    if can_ubuf_syrk:
+                        assert mb.U_buf is not None
+                        torch.bmm(mb.Y_bf16, mb.Y_bf16.mT, out_dtype=torch.float32, out=mb.U_buf)
+                        _okls_syrk_ema_epilogue_kernel[(triton.cdiv(R_mb * R_mb, 1024), K_mb)](
+                            S_a,
+                            mb.U_buf,
+                            mb.exact_alpha_a_buf,
+                            beta2_syrk,
+                            eps_syrk,
+                            R_mb,
+                            BLOCK=1024,
+                            num_warps=8,
+                        )
+                    else:
+                        fused_bf16_syrk_ema_(
+                            S_a,
+                            mb.Y_bf16,
+                            beta=beta2_syrk,
+                            alpha_vec=mb.exact_alpha_a_buf,
+                            diag_add=eps_syrk,
+                            transpose_a=False,
+                        )
 
-                # Right side: Y_b = Q_a @ G -> Z_b = (Y_b^T @ omega_a) * (eta_a / sqrt(m)) & exact SYRK S_b
+                # Right side: Y_b = Q_a @ G -> Z_b = (Y_b^T @ omega_a) * (eta_a / sqrt(m)) & optional exact SYRK S_b
                 torch.bmm(q_a, mb.N_bf16, out=mb.Y_bf16)
                 torch.bmm(mb.Y_bf16.mT, om_a, out_dtype=torch.float32, out=z_b)
                 torch.mul(eta_a, 1.0 / math.sqrt(float(mb.m)), out=mb.exact_alpha_b_buf)
                 z_b.mul_(mb.exact_alpha_b_buf[:, None, None])
-                mb.exact_alpha_b_buf.square_().mul_(1.0 - beta2)
-                if can_ubuf_syrk:
-                    assert mb.U_buf is not None
-                    torch.bmm(mb.Y_bf16.mT, mb.Y_bf16, out_dtype=torch.float32, out=mb.U_buf)
-                    _okls_syrk_ema_epilogue_kernel[(triton.cdiv(R_mb * R_mb, 1024), K_mb)](
-                        S_b,
-                        mb.U_buf,
-                        mb.exact_alpha_b_buf,
-                        beta2,
-                        eps,
-                        R_mb,
-                        BLOCK=1024,
-                        num_warps=8,
-                    )
-                else:
-                    fused_bf16_syrk_ema_(
-                        S_b,
-                        mb.Y_bf16,
-                        beta=beta2,
-                        alpha_vec=mb.exact_alpha_b_buf,
-                        diag_add=eps,
-                        transpose_a=True,
-                    )
+                if do_exact_syrk:
+                    mb.exact_alpha_b_buf.square_().mul_(alpha_syrk)
+                    if can_ubuf_syrk:
+                        assert mb.U_buf is not None
+                        torch.bmm(mb.Y_bf16.mT, mb.Y_bf16, out_dtype=torch.float32, out=mb.U_buf)
+                        _okls_syrk_ema_epilogue_kernel[(triton.cdiv(R_mb * R_mb, 1024), K_mb)](
+                            S_b,
+                            mb.U_buf,
+                            mb.exact_alpha_b_buf,
+                            beta2_syrk,
+                            eps_syrk,
+                            R_mb,
+                            BLOCK=1024,
+                            num_warps=8,
+                        )
+                    else:
+                        fused_bf16_syrk_ema_(
+                            S_b,
+                            mb.Y_bf16,
+                            beta=beta2_syrk,
+                            alpha_vec=mb.exact_alpha_b_buf,
+                            diag_add=eps_syrk,
+                            transpose_a=True,
+                        )
                 continue
 
             assert mb.left_bucket.V is not None and mb.right_bucket.V is not None
@@ -2273,7 +2482,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
             torch.bmm(G.mT, V_a, out=z_b)
             z_b.mul_(1.0 / math.sqrt(float(mb.m)))
 
-            if self.exact_cov_tracking:
+            if self.exact_cov_tracking and do_exact_syrk:
                 assert (
                     mb.left_bucket.eta_prev_buf is not None
                     and mb.right_bucket.eta_prev_buf is not None
@@ -2286,10 +2495,10 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 P_b = mb.right_bucket.P[mb.right_slice]
                 GPb = apply_poles_right(P_b, weights, c0, G, scale=eta_b, use_bf16_bmm=False)
                 PaG = apply_poles_left(P_a, weights, c0, G, scale=eta_a, use_bf16_bmm=False)
-                S_a.baddbmm_(GPb, GPb.mT, beta=beta2, alpha=(1.0 - beta2) / float(mb.n))
-                S_b.baddbmm_(PaG.mT, PaG, beta=beta2, alpha=(1.0 - beta2) / float(mb.m))
-                symmetrize_inplace_(S_a, diag_add=eps)
-                symmetrize_inplace_(S_b, diag_add=eps)
+                S_a.baddbmm_(GPb, GPb.mT, beta=beta2_syrk, alpha=alpha_syrk / float(mb.n))
+                S_b.baddbmm_(PaG.mT, PaG, beta=beta2_syrk, alpha=alpha_syrk / float(mb.m))
+                symmetrize_inplace_(S_a, diag_add=eps_syrk)
+                symmetrize_inplace_(S_b, diag_add=eps_syrk)
 
         for db in plan.dim_buckets:
             assert db.Z is not None
@@ -2299,22 +2508,17 @@ class OKLSOptimizer(torch.optim.Optimizer):
 
     def _run_steady_fast_decomp(self, plan: _GroupPlan) -> None:
         assert plan.scalars_buf is not None
-        gamma_dt_t = plan.scalars_buf[2]
+        gamma_dt_scalar = plan.scalars_buf[2:3]
         for db in plan.dim_buckets:
-            assert (
-                db.s0 is not None
-                and db.Z is not None
-                and db.Z_scaled is not None
-                and db.z_scale_buf is not None
-            )
-            torch.div(gamma_dt_t, db.s0, out=db.z_scale_buf.view(-1))
-            db.z_scale_buf.sqrt_()
-            torch.mul(db.Z, db.z_scale_buf, out=db.Z_scaled)
+            assert db.s0 is not None and db.Z is not None
+            gamma_arg = db.stag_scalars_buf[0] if db.stag_scalars_buf is not None else gamma_dt_scalar
             batched_cholesky_inv_rankk_update_(
                 db.P,
-                db.Z_scaled,
+                db.Z,
                 out_bf16=db.P_bf16,
                 use_tf32_wy=(self.fast_wy_tf32 and self.use_bf16_apply),
+                gamma_dt=gamma_arg,
+                s0=db.s0,
             )
 
     def _run_steady_fast_apply(self, plan: _GroupPlan, beta1: float) -> None:
@@ -2326,13 +2530,15 @@ class OKLSOptimizer(torch.optim.Optimizer):
         eta_cur_dt_t = plan.scalars_buf[4]
         for db in plan.dim_buckets:
             assert db.s0_rsqrt is not None and db.eta_cur_buf is not None
-            torch.mul(db.s0_rsqrt, eta_cur_dt_t, out=db.eta_cur_buf)
+            if db.stag_scalars_buf is not None:
+                torch.mul(db.s0_rsqrt, db.stag_scalars_buf[2], out=db.eta_cur_buf)
+            else:
+                torch.mul(db.s0_rsqrt, eta_cur_dt_t, out=db.eta_cur_buf)
             if db.Q_bf16 is not None:
                 # Materialize Q_t ONCE per dim bucket for both apply AND next step's KL sketch!
                 self._materialize_db_q_bf16_(db)
 
         for mb in plan.matrix_buckets:
-            fused_okls_nesterov_(mb.G_buf, mb.M, mb.N_buf, beta1, self.nesterov_alpha)
             if mb.one_sided_mode == "right":
                 assert (
                     mb.right_bucket is not None
@@ -2345,12 +2551,21 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     and mb.U_buf is not None
                     and mb.right_bucket.Q_bf16 is not None
                 ):
-                    mb.N_bf16.copy_(mb.N_buf)
+                    fused_okls_nesterov_(
+                        mb.G_buf,
+                        mb.M,
+                        mb.N_buf,
+                        beta1,
+                        self.nesterov_alpha,
+                        N_bf16_out=mb.N_bf16,
+                        write_fp32_n=False,
+                    )
                     q_b = mb.right_bucket.Q_bf16[mb.right_slice]
                     torch.bmm(mb.N_bf16, q_b, out_dtype=torch.float32, out=mb.U_buf)
                     mb.U_buf.mul_(eta_b[:, None, None])
                     U = mb.U_buf
                 else:
+                    fused_okls_nesterov_(mb.G_buf, mb.M, mb.N_buf, beta1, self.nesterov_alpha)
                     P_b = mb.right_bucket.P[mb.right_slice]
                     U = apply_poles_right(
                         P_b, weights, c0, mb.N_buf, scale=eta_b, use_bf16_bmm=False
@@ -2367,12 +2582,21 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     and mb.U_buf is not None
                     and mb.left_bucket.Q_bf16 is not None
                 ):
-                    mb.N_bf16.copy_(mb.N_buf)
+                    fused_okls_nesterov_(
+                        mb.G_buf,
+                        mb.M,
+                        mb.N_buf,
+                        beta1,
+                        self.nesterov_alpha,
+                        N_bf16_out=mb.N_bf16,
+                        write_fp32_n=False,
+                    )
                     q_a = mb.left_bucket.Q_bf16[mb.left_slice]
                     torch.bmm(q_a, mb.N_bf16, out_dtype=torch.float32, out=mb.U_buf)
                     mb.U_buf.mul_(eta_a[:, None, None])
                     U = mb.U_buf
                 else:
+                    fused_okls_nesterov_(mb.G_buf, mb.M, mb.N_buf, beta1, self.nesterov_alpha)
                     P_a = mb.left_bucket.P[mb.left_slice]
                     U = apply_poles_left(
                         P_a, weights, c0, mb.N_buf, scale=eta_a, use_bf16_bmm=False
@@ -2396,7 +2620,15 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     and mb.left_bucket.Q_bf16 is not None
                     and mb.right_bucket.Q_bf16 is not None
                 ):
-                    mb.N_bf16.copy_(mb.N_buf)
+                    fused_okls_nesterov_(
+                        mb.G_buf,
+                        mb.M,
+                        mb.N_buf,
+                        beta1,
+                        self.nesterov_alpha,
+                        N_bf16_out=mb.N_bf16,
+                        write_fp32_n=False,
+                    )
                     q_a = mb.left_bucket.Q_bf16[mb.left_slice]
                     q_b = mb.right_bucket.Q_bf16[mb.right_slice]
                     torch.bmm(q_a, mb.N_bf16, out=mb.Y_bf16)
@@ -2405,6 +2637,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     mb.U_buf.mul_(mb.eta_ab_buf)
                     U = mb.U_buf
                 else:
+                    fused_okls_nesterov_(mb.G_buf, mb.M, mb.N_buf, beta1, self.nesterov_alpha)
                     P_a = mb.left_bucket.P[mb.left_slice]
                     P_b = mb.right_bucket.P[mb.right_slice]
                     Y = apply_poles_left(
@@ -2622,16 +2855,25 @@ class OKLSOptimizer(torch.optim.Optimizer):
             # -----------------------------------------------------------------
             # Fast steady-state path for CUDA `okls_fast` & `okls_cans` (with CUDA Graphs)
             # -----------------------------------------------------------------
-            is_fast_steady = (
-                self.decomp_mode == "it_cancels"
-                and cur_step > 0
-                and not force_refresh
-                and (cur_step % self.refresh_freq != 0)
-                and not any(db.dt >= self.refresh_freq for db in plan.dim_buckets)
-                and not any(db.has_degenerate_anchor for db in plan.dim_buckets)
-                and bool(plan.dim_buckets)
-                and all(db.dt == plan.dim_buckets[0].dt for db in plan.dim_buckets)
-            )
+            if self.staggered_refresh:
+                is_fast_steady = (
+                    self.decomp_mode == "it_cancels"
+                    and cur_step > 0
+                    and not force_refresh
+                    and not any(db.has_degenerate_anchor for db in plan.dim_buckets)
+                    and bool(plan.dim_buckets)
+                )
+            else:
+                is_fast_steady = (
+                    self.decomp_mode == "it_cancels"
+                    and cur_step > 0
+                    and not force_refresh
+                    and (cur_step % self.refresh_freq != 0)
+                    and not any(db.dt >= self.refresh_freq for db in plan.dim_buckets)
+                    and not any(db.has_degenerate_anchor for db in plan.dim_buckets)
+                    and bool(plan.dim_buckets)
+                    and all(db.dt == plan.dim_buckets[0].dt for db in plan.dim_buckets)
+                )
             is_cans_steady = (
                 self.decomp_mode == "cans"
                 and cur_step > 0
@@ -2657,13 +2899,52 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 if self.normuon_norm
                 else 1.0
             )
+            do_exact_syrk = (
+                (not self.exact_cov_tracking)
+                or (self.exact_cov_every <= 1)
+                or (cur_step % self.exact_cov_every == 0)
+            )
 
             if can_steady_fast:
-                dt_prev = plan.dim_buckets[0].dt if is_fast_steady else 0
-                dt_cur = dt_prev + 1 if is_fast_steady else 0
+                dt_prev = plan.dim_buckets[0].dt if (is_fast_steady and not self.staggered_refresh) else 0
+                dt_cur = dt_prev + 1 if (is_fast_steady and not self.staggered_refresh) else 0
                 if is_fast_steady:
-                    for db in plan.dim_buckets:
-                        db.dt = dt_cur
+                    if self.staggered_refresh:
+                        for db in plan.dim_buckets:
+                            assert db.stag_scalars_buf is not None and db.stag_ring is not None
+                            n_chunks = max(1, len(db.stag_slices))
+                            stag_period = max(1, (self.refresh_freq + n_chunks - 1) // n_chunks)
+                            if (
+                                self.exact_cov_every > 1
+                                and (stag_period % self.exact_cov_every == 0)
+                            ):
+                                do_stag = (cur_step >= stag_period) and (
+                                    (cur_step - 1) % stag_period == 0
+                                )
+                            else:
+                                do_stag = (cur_step % stag_period == 0)
+                            if do_stag and db.stag_slices:
+                                sl = db.stag_slices[db.stag_cursor % n_chunks]
+                                db.stag_cursor = (db.stag_cursor + 1) % n_chunks
+                                with recorder.record("decomp_ms"):
+                                    self._refresh_it_cancels_slice_(
+                                        plan, db, sl, eps, materialize_q=True
+                                    )
+                            dt_prev_vec = list(db.dt_vec) if len(db.dt_vec) == db.count else [db.dt] * db.count
+                            dt_cur_vec = [d + 1 for d in dt_prev_vec]
+                            db.dt_vec = dt_cur_vec
+                            db.dt = max(dt_cur_vec) if dt_cur_vec else 0
+                            gamma_vec = [(1.0 - beta2) * (beta2 ** (-d)) for d in dt_cur_vec]
+                            eta_prev_vec = [beta2 ** (-0.5 * d) for d in dt_prev_vec]
+                            eta_cur_vec = [beta2 ** (-0.5 * d) for d in dt_cur_vec]
+                            db.stag_ring.copy_to_device(
+                                gamma_vec + eta_prev_vec + eta_cur_vec,
+                                db.stag_scalars_buf.view(-1),
+                            )
+                    else:
+                        for db in plan.dim_buckets:
+                            db.dt = dt_cur
+                            db.dt_vec = [dt_cur] * db.count
                     plan.rng_counter += 1
                     assert plan.rng_seed_buf is not None and plan.rng_seed_cpu is not None
                     step_seed = (
@@ -2690,8 +2971,10 @@ class OKLSOptimizer(torch.optim.Optimizer):
                         self._refresh_param_ptrs_if_needed(mb)
                     plan.steady_mono_graph = None
                     plan.steady_mono_meta = None
+                    plan.steady_mono_graphs.clear()
                     plan.steady_graphs = None
                     plan.steady_graph_meta = None
+                    plan.steady_phase_graphs.clear()
 
                 cs = self._fused_clip_scale
                 cs_ptr = int(cs.data_ptr()) if cs is not None else 0
@@ -2711,12 +2994,17 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 if scaler is None or scaler.device != plan.device:
                     scaler = _CachedOKLSGradStackScaler(plan.device)
                     self._grad_scalers[plan_key] = scaler
-                can_in_graph_gather = scaler.prepare_ptrs(plan.all_G_views, g_detached, cs)
-                scaler_ptr = (
-                    int(scaler._g_ptrs_dev.data_ptr())
-                    if (can_in_graph_gather and scaler._g_ptrs_dev is not None)
-                    else 0
+                bf16_gather_dst = (
+                    plan.all_G_bf16_views
+                    if (is_fast_steady and self.exact_cov_tracking and plan.all_G_bf16_views is not None)
+                    else None
                 )
+                can_in_graph_gather = scaler.prepare_ptrs(
+                    plan.all_G_views, g_detached, cs, dst_bf16_list=bf16_gather_dst
+                )
+                n_bf16_prepop = bool(can_in_graph_gather and scaler._write_bf16)
+                scaler_gen = int(scaler._alloc_gen) if can_in_graph_gather else 0
+                syrk_key = bool(do_exact_syrk) if is_fast_steady else True
 
                 graph_meta = (
                     self.decomp_mode,
@@ -2736,6 +3024,10 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     self.normuon_axis,
                     self.fast_wy_tf32,
                     self.fast_syrk_cublas,
+                    self.exact_cov_every,
+                    self.staggered_refresh,
+                    syrk_key,
+                    n_bf16_prepop,
                     bool(torch.backends.cuda.matmul.allow_tf32),
                     cur_ptrs,
                     cs_ptr,
@@ -2743,7 +3035,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     sb_phase,
                     cur_stream_id,
                     can_in_graph_gather,
-                    scaler_ptr,
+                    scaler_gen,
                 )
 
                 if (
@@ -2752,29 +3044,40 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     and cur_stream_id in plan.steady_warmed_streams
                 ):
                     if not self.profile_timings:
-                        if plan.steady_mono_graph is None or plan.steady_mono_meta != graph_meta:
+                        mono_entry = plan.steady_mono_graphs.get(syrk_key)
+                        if mono_entry is None or mono_entry[1] != graph_meta:
                             g_all = torch.cuda.CUDAGraph()
                             with torch.cuda.graph(g_all, stream=cap_stream):
                                 if can_in_graph_gather:
                                     scaler.launch(cs)
                                 if is_fast_steady:
-                                    self._run_steady_fast_stats(plan, beta2, eps, inv_sqrt_k)
+                                    self._run_steady_fast_stats(
+                                        plan,
+                                        beta2,
+                                        eps,
+                                        inv_sqrt_k,
+                                        do_exact_syrk=do_exact_syrk,
+                                        n_bf16_prepopulated=n_bf16_prepop,
+                                    )
                                     self._run_steady_fast_decomp(plan)
                                     self._run_steady_fast_apply(plan, beta1)
                                 else:
                                     self._run_steady_cans_stats(plan, beta2, eps)
                                     self._run_steady_cans_decomp(plan)
                                     self._run_steady_dense_apply(plan, beta1)
+                            mono_entry = (g_all, graph_meta, bool(plan.steady_packed_sendbuf))
+                            plan.steady_mono_graphs[syrk_key] = mono_entry
                             plan.steady_mono_graph = g_all
                             plan.steady_mono_meta = graph_meta
-                            plan.steady_mono_packed_sendbuf = bool(plan.steady_packed_sendbuf)
+                            plan.steady_mono_packed_sendbuf = mono_entry[2]
                             plan.steady_mono_capture_count += 1
                         if not can_in_graph_gather:
                             self._stack_plan_grads_(plan_key, plan, g_detached)
-                        plan.steady_mono_graph.replay()
-                        plan.steady_packed_sendbuf = bool(plan.steady_mono_packed_sendbuf)
+                        mono_entry[0].replay()
+                        plan.steady_packed_sendbuf = bool(mono_entry[2])
                     else:
-                        if plan.steady_graphs is None or plan.steady_graph_meta != graph_meta:
+                        phase_entry = plan.steady_phase_graphs.get(syrk_key)
+                        if phase_entry is None or phase_entry[1] != graph_meta:
                             g_stats = torch.cuda.CUDAGraph()
                             g_decomp = torch.cuda.CUDAGraph()
                             g_apply = torch.cuda.CUDAGraph()
@@ -2782,7 +3085,14 @@ class OKLSOptimizer(torch.optim.Optimizer):
                                 with torch.cuda.graph(g_stats, stream=cap_stream):
                                     if can_in_graph_gather:
                                         scaler.launch(cs)
-                                    self._run_steady_fast_stats(plan, beta2, eps, inv_sqrt_k)
+                                    self._run_steady_fast_stats(
+                                        plan,
+                                        beta2,
+                                        eps,
+                                        inv_sqrt_k,
+                                        do_exact_syrk=do_exact_syrk,
+                                        n_bf16_prepopulated=n_bf16_prepop,
+                                    )
                                 with torch.cuda.graph(g_decomp, stream=cap_stream):
                                     self._run_steady_fast_decomp(plan)
                                 with torch.cuda.graph(g_apply, stream=cap_stream):
@@ -2796,12 +3106,18 @@ class OKLSOptimizer(torch.optim.Optimizer):
                                     self._run_steady_cans_decomp(plan)
                                 with torch.cuda.graph(g_apply, stream=cap_stream):
                                     self._run_steady_dense_apply(plan, beta1)
-                            plan.steady_graphs = (g_stats, g_decomp, g_apply)
+                            phase_entry = (
+                                (g_stats, g_decomp, g_apply),
+                                graph_meta,
+                                bool(plan.steady_packed_sendbuf),
+                            )
+                            plan.steady_phase_graphs[syrk_key] = phase_entry
+                            plan.steady_graphs = phase_entry[0]
                             plan.steady_graph_meta = graph_meta
-                            plan.steady_phase_packed_sendbuf = bool(plan.steady_packed_sendbuf)
+                            plan.steady_phase_packed_sendbuf = phase_entry[2]
                             plan.steady_phase_capture_count += 1
 
-                        g_stats, g_decomp, g_apply = plan.steady_graphs
+                        g_stats, g_decomp, g_apply = phase_entry[0]
                         with recorder.record("stats_ms"):
                             if not can_in_graph_gather:
                                 self._stack_plan_grads_(plan_key, plan, g_detached)
@@ -2810,7 +3126,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
                             g_decomp.replay()
                         with recorder.record("apply_ms"):
                             g_apply.replay()
-                        plan.steady_packed_sendbuf = bool(plan.steady_phase_packed_sendbuf)
+                        plan.steady_packed_sendbuf = bool(phase_entry[2])
                 else:
                     if is_fast_steady:
                         with recorder.record("stats_ms"):
@@ -2818,7 +3134,14 @@ class OKLSOptimizer(torch.optim.Optimizer):
                                 scaler.launch(cs)
                             else:
                                 self._stack_plan_grads_(plan_key, plan, g_detached)
-                            self._run_steady_fast_stats(plan, beta2, eps, inv_sqrt_k)
+                            self._run_steady_fast_stats(
+                                plan,
+                                beta2,
+                                eps,
+                                inv_sqrt_k,
+                                do_exact_syrk=do_exact_syrk,
+                                n_bf16_prepopulated=n_bf16_prepop,
+                            )
                         with recorder.record("decomp_ms"):
                             self._run_steady_fast_decomp(plan)
                         with recorder.record("apply_ms"):
@@ -2993,7 +3316,14 @@ class OKLSOptimizer(torch.optim.Optimizer):
                                 )
                             if db.omega_bf16 is not None:
                                 db.omega_bf16.copy_(db.omega_buf)
-                        eta_prev = db.s0_rsqrt * (beta2 ** (-0.5 * db.dt))
+                        if self.staggered_refresh and len(db.dt_vec) == db.count:
+                            eta_prev = db.s0_rsqrt * torch.tensor(
+                                [beta2 ** (-0.5 * d) for d in db.dt_vec],
+                                device=db.device,
+                                dtype=torch.float32,
+                            )
+                        else:
+                            eta_prev = db.s0_rsqrt * (beta2 ** (-0.5 * db.dt))
                         if db.eta_prev_buf is not None:
                             db.eta_prev_buf.copy_(eta_prev)
                         if (
@@ -3268,8 +3598,20 @@ class OKLSOptimizer(torch.optim.Optimizer):
                             and db.z_scale_buf is not None
                         )
                         db.dt += 1
-                        gamma_dt = (1.0 - beta2) * (beta2 ** (-db.dt))
-                        torch.sqrt(gamma_dt / db.s0, out=db.z_scale_buf.view(-1))
+                        if len(db.dt_vec) == db.count:
+                            db.dt_vec = [d + 1 for d in db.dt_vec]
+                        else:
+                            db.dt_vec = [db.dt] * db.count
+                        if self.staggered_refresh:
+                            gamma_dt_t = torch.tensor(
+                                [(1.0 - beta2) * (beta2 ** (-d)) for d in db.dt_vec],
+                                device=db.device,
+                                dtype=torch.float32,
+                            )
+                            torch.sqrt(gamma_dt_t / db.s0, out=db.z_scale_buf.view(-1))
+                        else:
+                            gamma_dt = (1.0 - beta2) * (beta2 ** (-db.dt))
+                            torch.sqrt(gamma_dt / db.s0, out=db.z_scale_buf.view(-1))
                         torch.mul(db.Z, db.z_scale_buf, out=db.Z_scaled)
                         batched_cholesky_inv_rankk_update_(
                             db.P, db.Z_scaled, out_bf16=db.P_bf16
@@ -3281,7 +3623,14 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 if self.decomp_mode == "it_cancels":
                     for db in plan.dim_buckets:
                         assert db.s0_rsqrt is not None
-                        eta_by_bucket[id(db)] = db.s0_rsqrt * (beta2 ** (-0.5 * db.dt))
+                        if self.staggered_refresh and len(db.dt_vec) == db.count:
+                            eta_by_bucket[id(db)] = db.s0_rsqrt * torch.tensor(
+                                [beta2 ** (-0.5 * d) for d in db.dt_vec],
+                                device=db.device,
+                                dtype=torch.float32,
+                            )
+                        else:
+                            eta_by_bucket[id(db)] = db.s0_rsqrt * (beta2 ** (-0.5 * db.dt))
                         if db.Q_bf16 is not None:
                             self._materialize_db_q_bf16_(db)
 
@@ -3679,6 +4028,8 @@ def _build_okls_hybrid(
             sketch_seed=sketch_seed,
             profile_timings=bool(kwargs.get("profile_timings", True)),
             use_cudagraph=bool(kwargs.get("use_cudagraph", True)),
+            exact_cov_every=int(kwargs.get("exact_cov_every", 1)),
+            staggered_refresh=bool(kwargs.get("staggered_refresh", False)),
         )
 
     from second_opt.optimizers.common import resolve_aux_opt_kwargs

@@ -243,11 +243,19 @@ class HybridOptimizer:
                     spec.param.grad = None
                 elif spec.param.grad is not None:
                     spec.param.grad.zero_()
+        if self.aux_opt is not None and getattr(self.aux_opt, "has_post_trunk", False):
+            z_post = getattr(self.aux_opt, "zero_grad_post_trunk", None)
+            if callable(z_post):
+                z_post(set_to_none=set_to_none)
 
     def zero_grad_aux_only(self, set_to_none: bool = True) -> None:
-        """Zero only auxiliary gradients (safe while deferred trunk optimizer is in flight)."""
+        """Zero ONLY Phase-1 auxiliary gradients (safe while deferred trunk + post_aux_conv are in flight)."""
         if self.aux_opt is not None:
-            self.aux_opt.zero_grad(set_to_none=set_to_none)
+            z_pre = getattr(self.aux_opt, "zero_grad_pre_trunk_only", None)
+            if callable(z_pre):
+                z_pre(set_to_none=set_to_none)
+            else:
+                self.aux_opt.zero_grad(set_to_none=set_to_none)
 
     def wait_trunk_ready(self, *, zero_matrix_grads: bool = False) -> None:
         """Idempotently join deferred trunk optimizer (`opt_stream`) onto `current_stream`."""
@@ -422,15 +430,22 @@ class HybridOptimizer:
             and float(ema_prox_gamma) <= 0.0
         )
 
+        want_ev = bool(self.profile_timings)
+        has_post_aux = bool(
+            self.aux_opt is not None and getattr(self.aux_opt, "has_post_trunk", False)
+        )
+
         # Legacy self-syncing optimizer path (e.g. K-FAC handles_own_sync=True)
         if self.handles_own_sync:
             if self.matrix_opt is not None:
-                m0 = torch.cuda.Event(enable_timing=True)
-                m1 = torch.cuda.Event(enable_timing=True)
-                m0.record()
+                if want_ev:
+                    m0 = torch.cuda.Event(enable_timing=True)
+                    m1 = torch.cuda.Event(enable_timing=True)
+                    m0.record()
                 ret = self.matrix_opt.step()
-                m1.record()
-                mat_evs = (m0, m1)
+                if want_ev:
+                    m1.record()
+                    mat_evs = (m0, m1)
                 if isinstance(ret, dict):
                     custom_breakdown_cuda = ret
 
@@ -438,19 +453,23 @@ class HybridOptimizer:
                 custom_breakdown_cuda is None or "aux_ms" not in custom_breakdown_cuda
             )
             if do_aux and self.aux_opt is not None:
-                a0 = torch.cuda.Event(enable_timing=True)
-                a1 = torch.cuda.Event(enable_timing=True)
-                a0.record()
+                if want_ev:
+                    a0 = torch.cuda.Event(enable_timing=True)
+                    a1 = torch.cuda.Event(enable_timing=True)
+                    a0.record()
                 _run_aux_step()
-                a1.record()
-                aux_evs = (a0, a1)
+                if want_ev:
+                    a1.record()
+                    aux_evs = (a0, a1)
             if run_ema_here:
-                e0 = torch.cuda.Event(enable_timing=True)
-                e1 = torch.cuda.Event(enable_timing=True)
-                e0.record()
+                if want_ev:
+                    e0 = torch.cuda.Event(enable_timing=True)
+                    e1 = torch.cuda.Event(enable_timing=True)
+                    e0.record()
                 _invoke_ema()
-                e1.record()
-                ema_evs = (e0, e1)
+                if want_ev:
+                    e1.record()
+                    ema_evs = (e0, e1)
         else:
             dev = cuda_dev
             self._opt_dev = dev
@@ -469,20 +488,38 @@ class HybridOptimizer:
             opt_stream = self._opt_stream
             self._ev_zclip_done.record(main_stream)
 
-            # Phase 1 (Pre-Stem on main_stream || aux_side_stream):
-            # Runs CautiousAdamW || sharded aux_conv_opt + Collective #1 ("aux_conv" AG).
+            # Phase 1 (Pre-Stem on main_stream || high-prio aux_side_stream):
+            # When W3-1c split is active & matrix_opt is present, runs ONLY CautiousAdamW ||
+            # replicated pre_aux_conv_opt (15 tiny params, ZERO NCCL collectives on main_stream!).
             if self.aux_opt is not None:
-                a0 = torch.cuda.Event(enable_timing=True)
-                a1 = torch.cuda.Event(enable_timing=True)
-                a0.record(main_stream)
-                _run_aux_step()
-                a1.record(main_stream)
-                aux_evs = (a0, a1)
+                if want_ev:
+                    a0 = torch.cuda.Event(enable_timing=True)
+                    a1 = torch.cuda.Event(enable_timing=True)
+                    a0.record(main_stream)
+                if has_post_aux and self.matrix_opt is not None:
+                    self.aux_opt.step_pre_trunk(  # type: ignore[union-attr]
+                        sharding=self.sharding if do_sync else None,
+                        do_sync=do_sync,
+                    )
+                else:
+                    _run_aux_step()
+                if want_ev:
+                    a1.record(main_stream)
+                    aux_evs = (a0, a1)
             self._ev_aux_done.record(main_stream)
 
             # Phase 2 (Background on side_stream || opt_stream):
-            # Deterministic NCCL order across all ranks: #1 aux_conv AG -> #2 MLP AG -> #3 Attn AG.
+            # - On deferred steps (`can_defer=True`), gate Phase 2 on `_ev_aux_done` so Phase 1
+            #   runs on 100% uncontested B300 SMs (~0.30 ms exposed!), then Phase 2 hides completely
+            #   behind Step t+1 `stem`!
+            # - Deterministic NCCL order across all ranks: #1 post_aux_conv AG -> #2 MLP AG -> #3 Attn AG.
             if self.matrix_opt is not None:
+                phase2_start_ev = self._ev_aux_done if can_defer else self._ev_zclip_done
+                if can_defer and has_post_aux and self.aux_opt is not None:
+                    rec_post = getattr(self.aux_opt, "record_post_trunk_grad_stream", None)
+                    if callable(rec_post):
+                        rec_post(opt_stream)
+
                 use_dual = bool(self._dual_stream_enabled and has_composite)
                 if use_dual:
                     if self._side_stream is None or self._side_stream.device != dev:
@@ -506,7 +543,25 @@ class HybridOptimizer:
                                     p.grad.record_stream(opt_stream)
 
                     sub_dicts: list[dict[str, float]] = []
-                    side_stream.wait_event(self._ev_zclip_done)
+                    opt_stream.wait_event(phase2_start_ev)
+                    side_stream.wait_event(phase2_start_ev)
+
+                    # Part A on opt_stream: post_aux_conv_opt + Collective #1 ("aux_conv" AG FIRST!)
+                    bg0: torch.cuda.Event | None = None
+                    bg1: torch.cuda.Event | None = None
+                    post_aux_handle = None
+                    with torch.cuda.stream(opt_stream):
+                        if want_ev:
+                            bg0 = torch.cuda.Event(enable_timing=True)
+                            bg1 = torch.cuda.Event(enable_timing=True)
+                            bg0.record(opt_stream)
+                        if has_post_aux and self.aux_opt is not None:
+                            post_aux_handle = self.aux_opt.step_post_trunk_async(  # type: ignore[union-attr]
+                                sharding=self.sharding if do_sync else None,
+                                do_sync=do_sync,
+                            )
+
+                    # Side stream: mlp_opt + Collective #2 ("mlp" AG SECOND!)
                     mlp_handle = None
                     with torch.cuda.stream(side_stream):
                         mlp_ret = mlp_opt.step()
@@ -522,18 +577,16 @@ class HybridOptimizer:
                     if isinstance(mlp_ret, dict):
                         sub_dicts.append(mlp_ret)
 
-                    opt_stream.wait_event(self._ev_zclip_done)
+                    # Part B on opt_stream: attn_opt + Collective #3 ("attn" AG THIRD!) + EMA + waits
                     with torch.cuda.stream(opt_stream):
-                        bg0 = torch.cuda.Event(enable_timing=True)
-                        bg1 = torch.cuda.Event(enable_timing=True)
-                        bg0.record(opt_stream)
-
-                        m0 = torch.cuda.Event(enable_timing=True)
-                        m1 = torch.cuda.Event(enable_timing=True)
-                        m0.record(opt_stream)
+                        if want_ev:
+                            m0 = torch.cuda.Event(enable_timing=True)
+                            m1 = torch.cuda.Event(enable_timing=True)
+                            m0.record(opt_stream)
                         attn_ret = attn_opt.step()
-                        m1.record(opt_stream)
-                        mat_evs = (m0, m1)
+                        if want_ev:
+                            m1.record(opt_stream)
+                            mat_evs = (m0, m1)
                         if isinstance(attn_ret, dict):
                             sub_dicts.append(attn_ret)
                         if sub_dicts:
@@ -543,61 +596,80 @@ class HybridOptimizer:
                         full_handle = None
                         if is_split:
                             assert isinstance(self.sharding, SplitPhaseShardingPlan)
-                            p0 = torch.cuda.Event(enable_timing=True)
-                            p1 = torch.cuda.Event(enable_timing=True)
-                            p0.record(opt_stream)
+                            if want_ev:
+                                p0 = torch.cuda.Event(enable_timing=True)
+                                p1 = torch.cuda.Event(enable_timing=True)
+                                p0.record(opt_stream)
                             attn_packed = bool(getattr(attn_opt, "_sendbuf_packed_this_step", False))
                             attn_handle = self.sharding.sync_phase_async(
                                 "attn",
                                 skip_pack=attn_packed,
                                 comm_dtype=self.sharding.default_comm_dtype,
                             )
-                            p1.record(opt_stream)
-                            pack_evs = (p0, p1)
+                            if want_ev:
+                                p1.record(opt_stream)
+                                pack_evs = (p0, p1)
 
-                        # Join side_stream MLP local writes & main_stream Phase-1 aux writes
+                        # Join side_stream MLP local writes (& Phase-1 aux writes if not already gated)
                         opt_stream.wait_event(self._ev_mlp_done)
-                        opt_stream.wait_event(self._ev_aux_done)
+                        if not can_defer:
+                            opt_stream.wait_event(self._ev_aux_done)
 
                         if do_sync and not is_split and self.sharding is not None:
-                            p0 = torch.cuda.Event(enable_timing=True)
-                            p1 = torch.cuda.Event(enable_timing=True)
-                            p0.record(opt_stream)
+                            if want_ev:
+                                p0 = torch.cuda.Event(enable_timing=True)
+                                p1 = torch.cuda.Event(enable_timing=True)
+                                p0.record(opt_stream)
                             full_handle = self.sharding.sync_parameters_async()
-                            p1.record(opt_stream)
-                            pack_evs = (p0, p1)
+                            if want_ev:
+                                p1.record(opt_stream)
+                                pack_evs = (p0, p1)
 
                         if run_ema_here and (can_overlap_ema or not do_sync):
-                            e0 = torch.cuda.Event(enable_timing=True)
-                            e1 = torch.cuda.Event(enable_timing=True)
-                            e0.record(opt_stream)
+                            if want_ev:
+                                e0 = torch.cuda.Event(enable_timing=True)
+                                e1 = torch.cuda.Event(enable_timing=True)
+                                e0.record(opt_stream)
                             _invoke_ema()
-                            e1.record(opt_stream)
-                            ema_evs = (e0, e1)
+                            if want_ev:
+                                e1.record(opt_stream)
+                                ema_evs = (e0, e1)
 
-                        if mlp_handle is not None or attn_handle is not None or full_handle is not None:
-                            w0 = torch.cuda.Event(enable_timing=True)
-                            w1 = torch.cuda.Event(enable_timing=True)
-                            w0.record(opt_stream)
+                        if (
+                            post_aux_handle is not None
+                            or mlp_handle is not None
+                            or attn_handle is not None
+                            or full_handle is not None
+                        ):
+                            if want_ev:
+                                w0 = torch.cuda.Event(enable_timing=True)
+                                w1 = torch.cuda.Event(enable_timing=True)
+                                w0.record(opt_stream)
+                            if post_aux_handle is not None:
+                                post_aux_handle.wait()
                             if mlp_handle is not None:
                                 mlp_handle.wait()
                             if attn_handle is not None:
                                 attn_handle.wait()
                             if full_handle is not None:
                                 full_handle.wait()
-                            w1.record(opt_stream)
-                            wait_evs = (w0, w1)
+                            if want_ev:
+                                w1.record(opt_stream)
+                                wait_evs = (w0, w1)
 
                         if run_ema_here and not can_overlap_ema and do_sync:
-                            e0 = torch.cuda.Event(enable_timing=True)
-                            e1 = torch.cuda.Event(enable_timing=True)
-                            e0.record(opt_stream)
+                            if want_ev:
+                                e0 = torch.cuda.Event(enable_timing=True)
+                                e1 = torch.cuda.Event(enable_timing=True)
+                                e0.record(opt_stream)
                             _invoke_ema()
-                            e1.record(opt_stream)
-                            ema_evs = (e0, e1)
+                            if want_ev:
+                                e1.record(opt_stream)
+                                ema_evs = (e0, e1)
 
-                        bg1.record(opt_stream)
-                        bg_evs = (bg0, bg1)
+                        if want_ev and bg0 is not None and bg1 is not None:
+                            bg1.record(opt_stream)
+                            bg_evs = (bg0, bg1)
                         self._ev_trunk_ready.record(opt_stream)
                 else:
                     # Single-stream trunk (non-dual composite or standalone matrix_opt) on opt_stream
@@ -607,11 +679,21 @@ class HybridOptimizer:
                                 if p.grad is not None and p.grad.is_cuda:
                                     p.grad.record_stream(opt_stream)
 
-                    opt_stream.wait_event(self._ev_zclip_done)
+                    opt_stream.wait_event(phase2_start_ev)
                     with torch.cuda.stream(opt_stream):
-                        bg0 = torch.cuda.Event(enable_timing=True)
-                        bg1 = torch.cuda.Event(enable_timing=True)
-                        bg0.record(opt_stream)
+                        bg0 = None
+                        bg1 = None
+                        if want_ev:
+                            bg0 = torch.cuda.Event(enable_timing=True)
+                            bg1 = torch.cuda.Event(enable_timing=True)
+                            bg0.record(opt_stream)
+
+                        post_aux_handle = None
+                        if has_post_aux and self.aux_opt is not None:
+                            post_aux_handle = self.aux_opt.step_post_trunk_async(  # type: ignore[union-attr]
+                                sharding=self.sharding if do_sync else None,
+                                do_sync=do_sync,
+                            )
 
                         mlp_handle = None
                         attn_handle = None
@@ -621,9 +703,10 @@ class HybridOptimizer:
                             mlp_opt = self.matrix_opt.mlp_opt  # type: ignore[union-attr]
                             attn_opt = self.matrix_opt.attn_opt  # type: ignore[union-attr]
                             sub_dicts = []
-                            m0 = torch.cuda.Event(enable_timing=True)
-                            m1 = torch.cuda.Event(enable_timing=True)
-                            m0.record(opt_stream)
+                            if want_ev:
+                                m0 = torch.cuda.Event(enable_timing=True)
+                                m1 = torch.cuda.Event(enable_timing=True)
+                                m0.record(opt_stream)
                             mlp_ret = mlp_opt.step()
                             if isinstance(mlp_ret, dict):
                                 sub_dicts.append(mlp_ret)
@@ -636,34 +719,40 @@ class HybridOptimizer:
                             attn_ret = attn_opt.step()
                             if isinstance(attn_ret, dict):
                                 sub_dicts.append(attn_ret)
-                            m1.record(opt_stream)
-                            mat_evs = (m0, m1)
+                            if want_ev:
+                                m1.record(opt_stream)
+                                mat_evs = (m0, m1)
                             if sub_dicts:
                                 custom_breakdown_cuda = {"_sub_dicts": sub_dicts}  # type: ignore[dict-item]
-                            p0 = torch.cuda.Event(enable_timing=True)
-                            p1 = torch.cuda.Event(enable_timing=True)
-                            p0.record(opt_stream)
+                            if want_ev:
+                                p0 = torch.cuda.Event(enable_timing=True)
+                                p1 = torch.cuda.Event(enable_timing=True)
+                                p0.record(opt_stream)
                             attn_packed = bool(getattr(attn_opt, "_sendbuf_packed_this_step", False))
                             attn_handle = self.sharding.sync_phase_async(
                                 "attn",
                                 skip_pack=attn_packed,
                                 comm_dtype=self.sharding.default_comm_dtype,
                             )
-                            p1.record(opt_stream)
-                            pack_evs = (p0, p1)
+                            if want_ev:
+                                p1.record(opt_stream)
+                                pack_evs = (p0, p1)
                         else:
-                            m0 = torch.cuda.Event(enable_timing=True)
-                            m1 = torch.cuda.Event(enable_timing=True)
-                            m0.record(opt_stream)
+                            if want_ev:
+                                m0 = torch.cuda.Event(enable_timing=True)
+                                m1 = torch.cuda.Event(enable_timing=True)
+                                m0.record(opt_stream)
                             ret = self.matrix_opt.step()
-                            m1.record(opt_stream)
-                            mat_evs = (m0, m1)
+                            if want_ev:
+                                m1.record(opt_stream)
+                                mat_evs = (m0, m1)
                             if isinstance(ret, dict):
                                 custom_breakdown_cuda = ret
                             if do_sync and self.sharding is not None:
-                                p0 = torch.cuda.Event(enable_timing=True)
-                                p1 = torch.cuda.Event(enable_timing=True)
-                                p0.record(opt_stream)
+                                if want_ev:
+                                    p0 = torch.cuda.Event(enable_timing=True)
+                                    p1 = torch.cuda.Event(enable_timing=True)
+                                    p0.record(opt_stream)
                                 if isinstance(self.sharding, SplitPhaseShardingPlan):
                                     mat_packed = bool(
                                         getattr(self.matrix_opt, "_sendbuf_packed_this_step", False)
@@ -675,53 +764,71 @@ class HybridOptimizer:
                                     )
                                 else:
                                     sync_handle = self.sharding.sync_parameters_async()
-                                p1.record(opt_stream)
-                                pack_evs = (p0, p1)
+                                if want_ev:
+                                    p1.record(opt_stream)
+                                    pack_evs = (p0, p1)
 
-                        opt_stream.wait_event(self._ev_aux_done)
+                        if not can_defer:
+                            opt_stream.wait_event(self._ev_aux_done)
                         if run_ema_here and (can_overlap_ema or not do_sync):
-                            e0 = torch.cuda.Event(enable_timing=True)
-                            e1 = torch.cuda.Event(enable_timing=True)
-                            e0.record(opt_stream)
+                            if want_ev:
+                                e0 = torch.cuda.Event(enable_timing=True)
+                                e1 = torch.cuda.Event(enable_timing=True)
+                                e0.record(opt_stream)
                             _invoke_ema()
-                            e1.record(opt_stream)
-                            ema_evs = (e0, e1)
+                            if want_ev:
+                                e1.record(opt_stream)
+                                ema_evs = (e0, e1)
 
-                        if mlp_handle is not None or attn_handle is not None or sync_handle is not None:
-                            w0 = torch.cuda.Event(enable_timing=True)
-                            w1 = torch.cuda.Event(enable_timing=True)
-                            w0.record(opt_stream)
+                        if (
+                            post_aux_handle is not None
+                            or mlp_handle is not None
+                            or attn_handle is not None
+                            or sync_handle is not None
+                        ):
+                            if want_ev:
+                                w0 = torch.cuda.Event(enable_timing=True)
+                                w1 = torch.cuda.Event(enable_timing=True)
+                                w0.record(opt_stream)
+                            if post_aux_handle is not None:
+                                post_aux_handle.wait()
                             if mlp_handle is not None:
                                 mlp_handle.wait()
                             if attn_handle is not None:
                                 attn_handle.wait()
                             if sync_handle is not None:
                                 sync_handle.wait()
-                            w1.record(opt_stream)
-                            wait_evs = (w0, w1)
+                            if want_ev:
+                                w1.record(opt_stream)
+                                wait_evs = (w0, w1)
 
                         if run_ema_here and not can_overlap_ema and do_sync:
-                            e0 = torch.cuda.Event(enable_timing=True)
-                            e1 = torch.cuda.Event(enable_timing=True)
-                            e0.record(opt_stream)
+                            if want_ev:
+                                e0 = torch.cuda.Event(enable_timing=True)
+                                e1 = torch.cuda.Event(enable_timing=True)
+                                e0.record(opt_stream)
                             _invoke_ema()
-                            e1.record(opt_stream)
-                            ema_evs = (e0, e1)
+                            if want_ev:
+                                e1.record(opt_stream)
+                                ema_evs = (e0, e1)
 
-                        bg1.record(opt_stream)
-                        bg_evs = (bg0, bg1)
+                        if want_ev and bg0 is not None and bg1 is not None:
+                            bg1.record(opt_stream)
+                            bg_evs = (bg0, bg1)
                         self._ev_trunk_ready.record(opt_stream)
 
                 self._trunk_pending = True
                 if not can_defer:
                     self.wait_trunk_ready(zero_matrix_grads=False)
             elif run_ema_here:
-                e0 = torch.cuda.Event(enable_timing=True)
-                e1 = torch.cuda.Event(enable_timing=True)
-                e0.record(main_stream)
+                if want_ev:
+                    e0 = torch.cuda.Event(enable_timing=True)
+                    e1 = torch.cuda.Event(enable_timing=True)
+                    e0.record(main_stream)
                 _invoke_ema()
-                e1.record(main_stream)
-                ema_evs = (e0, e1)
+                if want_ev:
+                    e1.record(main_stream)
+                    ema_evs = (e0, e1)
 
         def _elapsed_ms(ev_pair: tuple[torch.cuda.Event, torch.cuda.Event]) -> float:
             if not ev_pair[1].query():
@@ -751,6 +858,11 @@ class HybridOptimizer:
                             out["apply_ms"] = mat_ms
                 else:
                     out["apply_ms"] = mat_ms
+            elif custom_breakdown_cuda is not None and "_sub_dicts" in custom_breakdown_cuda:
+                for d in custom_breakdown_cuda["_sub_dicts"]:  # type: ignore[union-attr]
+                    for k in ("stats_ms", "decomp_ms", "apply_ms"):
+                        if k in d:
+                            out[k] += float(d[k])
 
             if pack_evs is not None:
                 out["sync_ms"] += _elapsed_ms(pack_evs)
@@ -760,8 +872,8 @@ class HybridOptimizer:
                 out["aux_ms"] = _elapsed_ms(aux_evs)
             if ema_evs is not None:
                 out["ema_ms"] = _elapsed_ms(ema_evs)
-            if can_defer and bg_evs is not None:
-                out["trunk_bg_ms"] = _elapsed_ms(bg_evs)
+            if can_defer:
+                out["trunk_bg_ms"] = _elapsed_ms(bg_evs) if bg_evs is not None else 0.0
             return out
 
         return _resolve

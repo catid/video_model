@@ -45,11 +45,14 @@ Segmentation `(B, T, H, W, C)` on 8x NVIDIA B300 (`sm_103`):
 from __future__ import annotations
 
 import math
+import os
 from typing import Any, Literal, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+_HYENA_WAVE3_ENABLED: bool = os.environ.get("SECOND_HYENA_WAVE3", "1") != "0"
 
 try:
     import triton
@@ -3231,7 +3234,436 @@ if _HAS_TRITON:
         )
         return y
 
-    # ---- Custom Op: Zero-Spill Split-32 2-Stage Cached 2D FFT-Conv (+ Fused Shortcut) ----
+    # ---- Gen 7 Stateless Hyena Wave-3 Kernels: Zero-HBM-Spectra 2D FFT-Conv (v3) ----
+
+    @triton.jit
+    def _fftconv2d_64_s32_fused_fwd_kernel(
+        x_ptr,                          # [B * C * T, H_in, W_in] contiguous
+        K_re_ptr, K_im_ptr,             # [Bk * C_k, 64, 32] FP32
+        Kn_re_ptr, Kn_im_ptr,           # [Bk * C_k, 64] FP32
+        shortcut_ptr,                   # [C]
+        Wr_re_ptr, Wr_im_ptr, w_sign_ptr,
+        Wh_re_ptr, Wh_im_ptr,
+        IWh_re_ptr, IWh_im_ptr,
+        IWr_re_ptr, IWr_im_ptr, w_nyq_ptr,
+        out_ptr,                        # [B * C * T, H_in, W_in]
+        C, C_k, T,
+        H_in: tl.constexpr, W_in: tl.constexpr,
+        H_in_pad: tl.constexpr, W_in_pad: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        FILM_BATCHED: tl.constexpr,
+        PREC: tl.constexpr,
+    ):
+        """Single-launch zero-HBM-spectra `rfft2 -> cmul -> irfft2 + shortcut` (`nw=2`)."""
+        pid = tl.program_id(0).to(tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        Ck64 = tl.full((), C_k, tl.int64)
+        bc = pid // T64
+        b = bc // C64
+        c = bc % C64
+        ck = c // GROUP_SIZE
+        bk = b if FILM_BATCHED else tl.full((), 0, tl.int64)
+
+        h_offs = tl.arange(0, H_in_pad)
+        w_offs = tl.arange(0, W_in_pad)
+        fh_offs = tl.arange(0, 64)
+        fw_offs = tl.arange(0, 32)
+        xm = (h_offs[:, None] < H_in) & (w_offs[None, :] < W_in)
+        f_off = pid * (H_in * W_in) + h_offs[:, None] * W_in + w_offs[None, :]
+
+        x = tl.load(x_ptr + f_off, mask=xm, other=0.0).to(tl.float32)
+
+        Wr_r = tl.load(Wr_re_ptr + w_offs[:, None] * 32 + fw_offs[None, :])
+        row_r = tl.dot(x, Wr_r, input_precision=PREC)
+        Wr_i = tl.load(Wr_im_ptr + w_offs[:, None] * 32 + fw_offs[None, :])
+        row_i = tl.dot(x, Wr_i, input_precision=PREC)
+        w_sign = tl.load(w_sign_ptr + w_offs)
+        nyq_row = tl.sum(x * w_sign[None, :], axis=1)
+
+        Wh_r = tl.load(Wh_re_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+        Wh_i = tl.load(Wh_im_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+        xr = tl.dot(Wh_r, row_r, input_precision=PREC) - tl.dot(Wh_i, row_i, input_precision=PREC)
+        xi = tl.dot(Wh_r, row_i, input_precision=PREC) + tl.dot(Wh_i, row_r, input_precision=PREC)
+        xnr = tl.sum(Wh_r * nyq_row[None, :], axis=1)
+        xni = tl.sum(Wh_i * nyq_row[None, :], axis=1)
+
+        k_base = (bk * Ck64 + ck) * (64 * 32)
+        kn_base = (bk * Ck64 + ck) * 64
+        kr = tl.load(K_re_ptr + k_base + fh_offs[:, None] * 32 + fw_offs[None, :]).to(tl.float32)
+        ki = tl.load(K_im_ptr + k_base + fh_offs[:, None] * 32 + fw_offs[None, :]).to(tl.float32)
+        knr = tl.load(Kn_re_ptr + kn_base + fh_offs).to(tl.float32)
+        kni = tl.load(Kn_im_ptr + kn_base + fh_offs).to(tl.float32)
+
+        yr = xr * kr - xi * ki
+        yi = xr * ki + xi * kr
+        ynr = xnr * knr - xni * kni
+        yni = xnr * kni + xni * knr
+
+        IWh_r = tl.load(IWh_re_ptr + h_offs[:, None] * 64 + fh_offs[None, :])
+        IWh_i = tl.load(IWh_im_ptr + h_offs[:, None] * 64 + fh_offs[None, :])
+        col_r = tl.dot(IWh_r, yr, input_precision=PREC) - tl.dot(IWh_i, yi, input_precision=PREC)
+        col_i = tl.dot(IWh_r, yi, input_precision=PREC) + tl.dot(IWh_i, yr, input_precision=PREC)
+        nyq_col_r = tl.sum(IWh_r * ynr[None, :] - IWh_i * yni[None, :], axis=1)
+
+        IWr_r = tl.load(IWr_re_ptr + fw_offs[:, None] * W_in_pad + w_offs[None, :])
+        IWr_i = tl.load(IWr_im_ptr + fw_offs[:, None] * W_in_pad + w_offs[None, :])
+        w_nyq = tl.load(w_nyq_ptr + w_offs)
+        y = tl.dot(col_r, IWr_r, input_precision=PREC) - tl.dot(col_i, IWr_i, input_precision=PREC) + nyq_col_r[:, None] * w_nyq[None, :]
+
+        s_c = tl.load(shortcut_ptr + c).to(tl.float32)
+        x_l1 = tl.load(x_ptr + f_off, mask=xm, other=0.0).to(tl.float32)
+        tl.store(out_ptr + f_off, y + s_c * x_l1, mask=xm)
+
+    @triton.jit
+    def _fftconv2d_64_s32_dx_ds_kernel(
+        x_ptr, dy_ptr,                  # [B * C * T, H_in, W_in] contiguous
+        K_re_ptr, K_im_ptr,             # [Bk * C_k, 64, 32] FP32
+        Kn_re_ptr, Kn_im_ptr,           # [Bk * C_k, 64] FP32
+        shortcut_ptr,                   # [C]
+        Wrg_re_ptr, Wrg_im_ptr, w_sign_g_ptr,
+        Whg_re_ptr, Whg_im_ptr,
+        IWh_re_ptr, IWh_im_ptr,
+        IWr_re_ptr, IWr_im_ptr, w_nyq_ptr,
+        dx_ptr,                         # [B * C * T, H_in, W_in]
+        ds_part_ptr,                    # [B * C * T] FP32
+        C, C_k, T,
+        H_in: tl.constexpr, W_in: tl.constexpr,
+        H_in_pad: tl.constexpr, W_in_pad: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        FILM_BATCHED: tl.constexpr,
+        PREC: tl.constexpr,
+    ):
+        """Zero-HBM-spectra `dx + ds_part` backward (`nw=2`, zero register spilling)."""
+        pid = tl.program_id(0).to(tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        Ck64 = tl.full((), C_k, tl.int64)
+        bc = pid // T64
+        b = bc // C64
+        c = bc % C64
+        ck = c // GROUP_SIZE
+        bk = b if FILM_BATCHED else tl.full((), 0, tl.int64)
+
+        h_offs = tl.arange(0, H_in_pad)
+        w_offs = tl.arange(0, W_in_pad)
+        fh_offs = tl.arange(0, 64)
+        fw_offs = tl.arange(0, 32)
+        xm = (h_offs[:, None] < H_in) & (w_offs[None, :] < W_in)
+        f_off = pid * (H_in * W_in) + h_offs[:, None] * W_in + w_offs[None, :]
+
+        dy = tl.load(dy_ptr + f_off, mask=xm, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + f_off, mask=xm, other=0.0).to(tl.float32)
+        tl.store(ds_part_ptr + pid, tl.sum(dy * x))
+
+        Wrg_r = tl.load(Wrg_re_ptr + w_offs[:, None] * 32 + fw_offs[None, :])
+        grow_r = tl.dot(dy, Wrg_r, input_precision=PREC)
+        Wrg_i = tl.load(Wrg_im_ptr + w_offs[:, None] * 32 + fw_offs[None, :])
+        grow_i = tl.dot(dy, Wrg_i, input_precision=PREC)
+        wsg = tl.load(w_sign_g_ptr + w_offs)
+        gnyq = tl.sum(dy * wsg[None, :], axis=1)
+
+        Whg_r = tl.load(Whg_re_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+        Whg_i = tl.load(Whg_im_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+        Gr = tl.dot(Whg_r, grow_r, input_precision=PREC) - tl.dot(Whg_i, grow_i, input_precision=PREC)
+        Gi = tl.dot(Whg_r, grow_i, input_precision=PREC) + tl.dot(Whg_i, grow_r, input_precision=PREC)
+        Gnr = tl.sum(Whg_r * gnyq[None, :], axis=1)
+        Gni = tl.sum(Whg_i * gnyq[None, :], axis=1)
+
+        k_base = (bk * Ck64 + ck) * (64 * 32)
+        kn_base = (bk * Ck64 + ck) * 64
+        Kr = tl.load(K_re_ptr + k_base + fh_offs[:, None] * 32 + fw_offs[None, :]).to(tl.float32)
+        Ki = tl.load(K_im_ptr + k_base + fh_offs[:, None] * 32 + fw_offs[None, :]).to(tl.float32)
+        Knr = tl.load(Kn_re_ptr + kn_base + fh_offs).to(tl.float32)
+        Kni = tl.load(Kn_im_ptr + kn_base + fh_offs).to(tl.float32)
+
+        dXr = Gr * Kr + Gi * Ki
+        dXi = Gi * Kr - Gr * Ki
+        dXnr = Gnr * Knr + Gni * Kni
+        dXni = Gni * Knr - Gnr * Kni
+
+        IWh_r = tl.load(IWh_re_ptr + h_offs[:, None] * 64 + fh_offs[None, :])
+        IWh_i = tl.load(IWh_im_ptr + h_offs[:, None] * 64 + fh_offs[None, :])
+        col_r = tl.dot(IWh_r, dXr, input_precision=PREC) - tl.dot(IWh_i, dXi, input_precision=PREC)
+        col_i = tl.dot(IWh_r, dXi, input_precision=PREC) + tl.dot(IWh_i, dXr, input_precision=PREC)
+        nyq_col_r = tl.sum(IWh_r * dXnr[None, :] - IWh_i * dXni[None, :], axis=1)
+
+        IWr_r = tl.load(IWr_re_ptr + fw_offs[:, None] * W_in_pad + w_offs[None, :])
+        IWr_i = tl.load(IWr_im_ptr + fw_offs[:, None] * W_in_pad + w_offs[None, :])
+        wn = tl.load(w_nyq_ptr + w_offs)
+        dx_v = tl.dot(col_r, IWr_r, input_precision=PREC) - tl.dot(col_i, IWr_i, input_precision=PREC) + nyq_col_r[:, None] * wn[None, :]
+
+        s_c = tl.load(shortcut_ptr + c).to(tl.float32)
+        dy_l1 = tl.load(dy_ptr + f_off, mask=xm, other=0.0).to(tl.float32)
+        tl.store(dx_ptr + f_off, dx_v + s_c * dy_l1, mask=xm)
+
+    @triton.jit
+    def _fftconv2d_64_s32_dk_zero_hbm_kernel(
+        x_ptr, dy_ptr,                  # [B * C * T, H_in, W_in] contiguous
+        Wr_re_ptr, Wr_im_ptr, w_sign_ptr, Wh_re_ptr, Wh_im_ptr,
+        Wrg_re_ptr, Wrg_im_ptr, w_sign_g_ptr, Whg_re_ptr, Whg_im_ptr,
+        dKr_part_ptr, dKi_part_ptr,     # [N_SPLITS, Bk * C_k, 64, 33] FP32
+        B, C, C_k, T, BkCk, N_SPLITS,
+        H_in: tl.constexpr, W_in: tl.constexpr,
+        H_in_pad: tl.constexpr, W_in_pad: tl.constexpr,
+        FH_TILE: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
+        FILM_BATCHED: tl.constexpr,
+        PREC: tl.constexpr,
+    ):
+        """Zero-HBM-spectra, zero-atomic `FH_TILE=32` `dK_hat` backward (`x` and `dy` never simultaneously live)."""
+        pid_s = tl.program_id(0).to(tl.int64)
+        pid_fh = tl.program_id(1).to(tl.int64)
+        pid_bkck = tl.program_id(2).to(tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        Ck64 = tl.full((), C_k, tl.int64)
+        BkCk64 = tl.full((), BkCk, tl.int64)
+
+        if FILM_BATCHED:
+            bk = pid_bkck // Ck64
+            ck = pid_bkck % Ck64
+            total_items = GROUP_SIZE * T
+        else:
+            bk = tl.full((), 0, tl.int64)
+            ck = pid_bkck
+            total_items = B * GROUP_SIZE * T
+
+        per_split = (total_items + N_SPLITS - 1) // N_SPLITS
+        start = tl.minimum(pid_s * per_split, total_items)
+        end = tl.minimum(start + per_split, total_items)
+
+        h_offs = tl.arange(0, H_in_pad)
+        w_offs = tl.arange(0, W_in_pad)
+        fh_offs = pid_fh * FH_TILE + tl.arange(0, FH_TILE)
+        fw_offs = tl.arange(0, 32)
+        xm = (h_offs[:, None] < H_in) & (w_offs[None, :] < W_in)
+
+        acc_r = tl.zeros((FH_TILE, 32), dtype=tl.float32)
+        acc_i = tl.zeros((FH_TILE, 32), dtype=tl.float32)
+        acc_nr = tl.zeros((FH_TILE,), dtype=tl.float32)
+        acc_ni = tl.zeros((FH_TILE,), dtype=tl.float32)
+
+        for item in range(start, end):
+            t = item % T
+            rem = item // T
+            g = rem % GROUP_SIZE
+            b_loc = rem // GROUP_SIZE
+            b = bk if FILM_BATCHED else tl.full((), 1, tl.int64) * b_loc
+            c = ck * GROUP_SIZE + tl.full((), 1, tl.int64) * g
+            fid = (b * C64 + c) * T64 + tl.full((), 1, tl.int64) * t
+            f_off = fid * (H_in * W_in) + h_offs[:, None] * W_in + w_offs[None, :]
+
+            x = tl.load(x_ptr + f_off, mask=xm, other=0.0).to(tl.float32)
+            Wr_r = tl.load(Wr_re_ptr + w_offs[:, None] * 32 + fw_offs[None, :])
+            Wr_i = tl.load(Wr_im_ptr + w_offs[:, None] * 32 + fw_offs[None, :])
+            ws = tl.load(w_sign_ptr + w_offs)
+            xrow_r = tl.dot(x, Wr_r, input_precision=PREC)
+            xrow_i = tl.dot(x, Wr_i, input_precision=PREC)
+            xnyq = tl.sum(x * ws[None, :], axis=1)
+            Wh_r = tl.load(Wh_re_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+            Wh_i = tl.load(Wh_im_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+            Xr = tl.dot(Wh_r, xrow_r, input_precision=PREC) - tl.dot(Wh_i, xrow_i, input_precision=PREC)
+            Xi = tl.dot(Wh_r, xrow_i, input_precision=PREC) + tl.dot(Wh_i, xrow_r, input_precision=PREC)
+            Xnr = tl.sum(Wh_r * xnyq[None, :], axis=1)
+            Xni = tl.sum(Wh_i * xnyq[None, :], axis=1)
+
+            dy = tl.load(dy_ptr + f_off, mask=xm, other=0.0).to(tl.float32)
+            Wrg_r = tl.load(Wrg_re_ptr + w_offs[:, None] * 32 + fw_offs[None, :])
+            Wrg_i = tl.load(Wrg_im_ptr + w_offs[:, None] * 32 + fw_offs[None, :])
+            wsg = tl.load(w_sign_g_ptr + w_offs)
+            grow_r = tl.dot(dy, Wrg_r, input_precision=PREC)
+            grow_i = tl.dot(dy, Wrg_i, input_precision=PREC)
+            gnyq = tl.sum(dy * wsg[None, :], axis=1)
+            Whg_r = tl.load(Whg_re_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+            Whg_i = tl.load(Whg_im_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+            Gr = tl.dot(Whg_r, grow_r, input_precision=PREC) - tl.dot(Whg_i, grow_i, input_precision=PREC)
+            Gi = tl.dot(Whg_r, grow_i, input_precision=PREC) + tl.dot(Whg_i, grow_r, input_precision=PREC)
+            Gnr = tl.sum(Whg_r * gnyq[None, :], axis=1)
+            Gni = tl.sum(Whg_i * gnyq[None, :], axis=1)
+
+            acc_r += Gr * Xr + Gi * Xi
+            acc_i += Gi * Xr - Gr * Xi
+            acc_nr += Gnr * Xnr + Gni * Xni
+            acc_ni += Gni * Xnr - Gnr * Xni
+
+        dk_base = (pid_s * BkCk64 + pid_bkck) * (64 * 33)
+        tl.store(dKr_part_ptr + dk_base + fh_offs[:, None] * 33 + fw_offs[None, :], acc_r)
+        tl.store(dKi_part_ptr + dk_base + fh_offs[:, None] * 33 + fw_offs[None, :], acc_i)
+        tl.store(dKr_part_ptr + dk_base + fh_offs * 33 + 32, acc_nr)
+        tl.store(dKi_part_ptr + dk_base + fh_offs * 33 + 32, acc_ni)
+
+    @triton.jit
+    def _fftconv2d_small_fused_fwd_kernel(
+        x_ptr,                          # [B, C, T, H_in, W_in]
+        K_re_ptr, K_im_ptr,             # [Bk*C_k, FH, FW_HALF] FP32
+        shortcut_ptr,                   # [C]
+        Wr_re_ptr, Wr_im_ptr, Wh_re_ptr, Wh_im_ptr,
+        IWh_re_ptr, IWh_im_ptr, IWr_re_ptr, IWr_im_ptr,
+        out_ptr,
+        B, C, C_k, T, n_g_chunks,
+        H_in: tl.constexpr, W_in: tl.constexpr,
+        FH: tl.constexpr, FW_HALF: tl.constexpr,
+        H_in_pad: tl.constexpr, W_in_pad: tl.constexpr,
+        FH_PAD: tl.constexpr, FWH_PAD: tl.constexpr,
+        GROUP_SIZE: tl.constexpr, G_CHUNK: tl.constexpr,
+        FILM_BATCHED: tl.constexpr,
+        PREC: tl.constexpr,
+    ):
+        """Single-launch fused 2D FFT-conv for small grids (`FH, FW <= 32`), 0 B spectra HBM."""
+        pid = tl.program_id(0).to(tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        Ck64 = tl.full((), C_k, tl.int64)
+        ngc = tl.full((), n_g_chunks, tl.int64)
+
+        gc = pid % ngc
+        rem = pid // ngc
+        t = rem % T64
+        rem = rem // T64
+        ck = rem % Ck64
+        b = rem // Ck64
+        bk = b if FILM_BATCHED else tl.full((), 0, tl.int64)
+
+        h_offs = tl.arange(0, H_in_pad)
+        w_offs = tl.arange(0, W_in_pad)
+        fh_offs = tl.arange(0, FH_PAD)
+        fw_offs = tl.arange(0, FWH_PAD)
+        xm = (h_offs[:, None] < H_in) & (w_offs[None, :] < W_in)
+        km = (fh_offs[:, None] < FH) & (fw_offs[None, :] < FW_HALF)
+        hw_off = h_offs[:, None] * W_in + w_offs[None, :]
+        HW64 = tl.full((), H_in * W_in, tl.int64)
+        k_base = (bk * Ck64 + ck) * (FH * FW_HALF)
+        g0 = gc * G_CHUNK
+
+        Wr_r = tl.load(Wr_re_ptr + w_offs[:, None] * FWH_PAD + fw_offs[None, :])
+        Wr_i = tl.load(Wr_im_ptr + w_offs[:, None] * FWH_PAD + fw_offs[None, :])
+        Wh_r = tl.load(Wh_re_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+        Wh_i = tl.load(Wh_im_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+        IWh_r = tl.load(IWh_re_ptr + h_offs[:, None] * FH_PAD + fh_offs[None, :])
+        IWh_i = tl.load(IWh_im_ptr + h_offs[:, None] * FH_PAD + fh_offs[None, :])
+        IWr_r = tl.load(IWr_re_ptr + fw_offs[:, None] * W_in_pad + w_offs[None, :])
+        IWr_i = tl.load(IWr_im_ptr + fw_offs[:, None] * W_in_pad + w_offs[None, :])
+        kr = tl.load(K_re_ptr + k_base + fh_offs[:, None] * FW_HALF + fw_offs[None, :], mask=km, other=0.0).to(tl.float32)
+        ki = tl.load(K_im_ptr + k_base + fh_offs[:, None] * FW_HALF + fw_offs[None, :], mask=km, other=0.0).to(tl.float32)
+
+        for gi in range(0, G_CHUNK):
+            g = g0 + tl.full((), 1, tl.int64) * gi
+            if g < GROUP_SIZE:
+                c = ck * GROUP_SIZE + g
+                f_base = ((b * C64 + c) * T64 + t) * HW64
+                x = tl.load(x_ptr + f_base + hw_off, mask=xm, other=0.0).to(tl.float32)
+                row_r = tl.dot(x, Wr_r, input_precision=PREC)
+                row_i = tl.dot(x, Wr_i, input_precision=PREC)
+                xr = tl.dot(Wh_r, row_r, input_precision=PREC) - tl.dot(Wh_i, row_i, input_precision=PREC)
+                xi = tl.dot(Wh_r, row_i, input_precision=PREC) + tl.dot(Wh_i, row_r, input_precision=PREC)
+                yr = tl.where(km, xr * kr - xi * ki, 0.0)
+                yi = tl.where(km, xr * ki + xi * kr, 0.0)
+                col_r = tl.dot(IWh_r, yr, input_precision=PREC) - tl.dot(IWh_i, yi, input_precision=PREC)
+                col_i = tl.dot(IWh_i, yr, input_precision=PREC) + tl.dot(IWh_r, yi, input_precision=PREC)
+                y = tl.dot(col_r, IWr_r, input_precision=PREC) - tl.dot(col_i, IWr_i, input_precision=PREC)
+                s_c = tl.load(shortcut_ptr + c).to(tl.float32)
+                x_l1 = tl.load(x_ptr + f_base + hw_off, mask=xm, other=0.0).to(tl.float32)
+                tl.store(out_ptr + f_base + hw_off, y + s_c * x_l1, mask=xm)
+
+    @triton.jit
+    def _fftconv2d_small_fused_bwd_kernel(
+        x_ptr, dy_ptr,
+        K_re_ptr, K_im_ptr,
+        shortcut_ptr,
+        Wr_g_re_ptr, Wr_g_im_ptr, Wh_g_re_ptr, Wh_g_im_ptr,
+        Wr_x_re_ptr, Wr_x_im_ptr, Wh_x_re_ptr, Wh_x_im_ptr,
+        IWh_dx_re_ptr, IWh_dx_im_ptr, IWr_dx_re_ptr, IWr_dx_im_ptr,
+        dx_ptr, ds_part_ptr, dKr_ptr, dKi_ptr,
+        B, C, C_k, T, n_g_chunks,
+        H_in: tl.constexpr, W_in: tl.constexpr,
+        FH: tl.constexpr, FW_HALF: tl.constexpr,
+        H_in_pad: tl.constexpr, W_in_pad: tl.constexpr,
+        FH_PAD: tl.constexpr, FWH_PAD: tl.constexpr,
+        GROUP_SIZE: tl.constexpr, G_CHUNK: tl.constexpr,
+        FILM_BATCHED: tl.constexpr,
+        PREC: tl.constexpr,
+    ):
+        """Single-launch fused 2D FFT-conv backward for small grids (`FH, FW <= 32`)."""
+        pid = tl.program_id(0).to(tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        Ck64 = tl.full((), C_k, tl.int64)
+        ngc = tl.full((), n_g_chunks, tl.int64)
+
+        gc = pid % ngc
+        rem = pid // ngc
+        t = rem % T64
+        rem = rem // T64
+        ck = rem % Ck64
+        b = rem // Ck64
+        bk = b if FILM_BATCHED else tl.full((), 0, tl.int64)
+
+        h_offs = tl.arange(0, H_in_pad)
+        w_offs = tl.arange(0, W_in_pad)
+        fh_offs = tl.arange(0, FH_PAD)
+        fw_offs = tl.arange(0, FWH_PAD)
+        xm = (h_offs[:, None] < H_in) & (w_offs[None, :] < W_in)
+        km = (fh_offs[:, None] < FH) & (fw_offs[None, :] < FW_HALF)
+        hw_off = h_offs[:, None] * W_in + w_offs[None, :]
+        HW64 = tl.full((), H_in * W_in, tl.int64)
+        k_base = (bk * Ck64 + ck) * (FH * FW_HALF)
+        g0 = gc * G_CHUNK
+
+        kr = tl.load(K_re_ptr + k_base + fh_offs[:, None] * FW_HALF + fw_offs[None, :], mask=km, other=0.0).to(tl.float32)
+        ki = tl.load(K_im_ptr + k_base + fh_offs[:, None] * FW_HALF + fw_offs[None, :], mask=km, other=0.0).to(tl.float32)
+
+        acc_dkr = tl.zeros((FH_PAD, FWH_PAD), dtype=tl.float32)
+        acc_dki = tl.zeros((FH_PAD, FWH_PAD), dtype=tl.float32)
+
+        for gi in range(0, G_CHUNK):
+            g = g0 + tl.full((), 1, tl.int64) * gi
+            if g < GROUP_SIZE:
+                c = ck * GROUP_SIZE + g
+                f_idx = (b * C64 + c) * T64 + t
+                f_base = f_idx * HW64
+                dy = tl.load(dy_ptr + f_base + hw_off, mask=xm, other=0.0).to(tl.float32)
+                x = tl.load(x_ptr + f_base + hw_off, mask=xm, other=0.0).to(tl.float32)
+                tl.store(ds_part_ptr + f_idx, tl.sum(dy * x))
+
+                Wrg_r = tl.load(Wr_g_re_ptr + w_offs[:, None] * FWH_PAD + fw_offs[None, :])
+                Wrg_i = tl.load(Wr_g_im_ptr + w_offs[:, None] * FWH_PAD + fw_offs[None, :])
+                Whg_r = tl.load(Wh_g_re_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+                Whg_i = tl.load(Wh_g_im_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+                gr_r = tl.dot(dy, Wrg_r, input_precision=PREC)
+                gi_r = tl.dot(dy, Wrg_i, input_precision=PREC)
+                gr = tl.dot(Whg_r, gr_r, input_precision=PREC) - tl.dot(Whg_i, gi_r, input_precision=PREC)
+                gi_m = tl.dot(Whg_r, gi_r, input_precision=PREC) + tl.dot(Whg_i, gr_r, input_precision=PREC)
+
+                Wrx_r = tl.load(Wr_x_re_ptr + w_offs[:, None] * FWH_PAD + fw_offs[None, :])
+                Wrx_i = tl.load(Wr_x_im_ptr + w_offs[:, None] * FWH_PAD + fw_offs[None, :])
+                Whx_r = tl.load(Wh_x_re_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+                Whx_i = tl.load(Wh_x_im_ptr + fh_offs[:, None] * H_in_pad + h_offs[None, :])
+                xr_r = tl.dot(x, Wrx_r, input_precision=PREC)
+                xi_r = tl.dot(x, Wrx_i, input_precision=PREC)
+                xr = tl.dot(Whx_r, xr_r, input_precision=PREC) - tl.dot(Whx_i, xi_r, input_precision=PREC)
+                xi = tl.dot(Whx_r, xi_r, input_precision=PREC) + tl.dot(Whx_i, xr_r, input_precision=PREC)
+
+                acc_dkr += gr * xr + gi_m * xi
+                acc_dki += gi_m * xr - gr * xi
+
+                dxr = tl.where(km, gr * kr + gi_m * ki, 0.0)
+                dxi = tl.where(km, gi_m * kr - gr * ki, 0.0)
+                IWh_r = tl.load(IWh_dx_re_ptr + h_offs[:, None] * FH_PAD + fh_offs[None, :])
+                IWh_i = tl.load(IWh_dx_im_ptr + h_offs[:, None] * FH_PAD + fh_offs[None, :])
+                IWr_r = tl.load(IWr_dx_re_ptr + fw_offs[:, None] * W_in_pad + w_offs[None, :])
+                IWr_i = tl.load(IWr_dx_im_ptr + fw_offs[:, None] * W_in_pad + w_offs[None, :])
+                col_r = tl.dot(IWh_r, dxr, input_precision=PREC) - tl.dot(IWh_i, dxi, input_precision=PREC)
+                col_i = tl.dot(IWh_i, dxr, input_precision=PREC) + tl.dot(IWh_r, dxi, input_precision=PREC)
+                dx_v = tl.dot(col_r, IWr_r, input_precision=PREC) - tl.dot(col_i, IWr_i, input_precision=PREC)
+                s_c = tl.load(shortcut_ptr + c).to(tl.float32)
+                dy_l1 = tl.load(dy_ptr + f_base + hw_off, mask=xm, other=0.0).to(tl.float32)
+                tl.store(dx_ptr + f_base + hw_off, dx_v + s_c * dy_l1, mask=xm)
+
+        tl.atomic_add(dKr_ptr + k_base + fh_offs[:, None] * FW_HALF + fw_offs[None, :], acc_dkr, mask=km)
+        tl.atomic_add(dKi_ptr + k_base + fh_offs[:, None] * FW_HALF + fw_offs[None, :], acc_dki, mask=km)
+
+    # ---- Custom Op: Zero-Spill Split-32 2-Stage / Wave-3 Zero-HBM-Spectra 2D FFT-Conv (+ Fused Shortcut) ----
 
     @torch.library.custom_op("second_opt::hyena_fftconv2d_v2_fwd", mutates_args=())
     def _hyena_fftconv2d_v2_fwd_op(
@@ -3277,6 +3709,25 @@ if _HAS_TRITON:
             )
 
             tab = _get_spatial_2d_dft_tables(H, W, 64, 64, crop_h, crop_w, H, W, x.device)
+            if _HYENA_WAVE3_ENABLED:
+                out = torch.empty_like(xc)
+                _fftconv2d_64_s32_fused_fwd_kernel[(N_frames,)](
+                    xc.view(N_frames, H, W), Kr, Ki, Knr, Kni, sc,
+                    tab["Wr_re32"], tab["Wr_im32"], tab["w_sign"],
+                    tab["Wh_re"], tab["Wh_im"],
+                    tab["IWh_re"], tab["IWh_im"],
+                    tab["IWr_re32"], tab["IWr_im32"], tab["w_nyq"],
+                    out.view(N_frames, H, W),
+                    C, C_k, T,
+                    H_in=H, W_in=W, H_in_pad=_next_pow2_min16(H), W_in_pad=_next_pow2_min16(W),
+                    GROUP_SIZE=group_size, FILM_BATCHED=film_batched, PREC=prec, num_warps=2,
+                )
+                return (
+                    out,
+                    xc.new_empty(0), xc.new_empty(0), xc.new_empty(0), xc.new_empty(0),
+                    Kr, Ki, Knr, Kni,
+                )
+
             Yr = torch.empty((N_frames, 64, 32), device=x.device, dtype=spec_dt)
             Yi = torch.empty((N_frames, 64, 32), device=x.device, dtype=spec_dt)
             Ynr = torch.empty((N_frames, 64), device=x.device, dtype=spec_dt)
@@ -3330,9 +3781,31 @@ if _HAS_TRITON:
             N_frames = B * C * T
             BkCk = Bk * C_k
             Kr, Ki = _run_triton_rfft2(kc, FH, FW, prec, spec_dtype=torch.float32)
-            Kr_3d = Kr.view(BkCk, FH, FW_half)
-            Ki_3d = Ki.view(BkCk, FH, FW_half)
+            Kr_3d = Kr.view(BkCk, FH, FW_half).contiguous()
+            Ki_3d = Ki.view(BkCk, FH, FW_half).contiguous()
             tab = _get_spatial_2d_dft_tables(H, W, FH, FW, crop_h, crop_w, H, W, x.device)
+            if _HYENA_WAVE3_ENABLED:
+                g_chunk = min(group_size, 8)
+                n_g_chunks = triton.cdiv(group_size, g_chunk)
+                out = torch.empty_like(xc)
+                _fftconv2d_small_fused_fwd_kernel[(B * C_k * T * n_g_chunks,)](
+                    xc, Kr_3d, Ki_3d, sc,
+                    tab["Wr_re"], tab["Wr_im"], tab["Wh_re"], tab["Wh_im"],
+                    tab["IWh_re"], tab["IWh_im"], tab["IWr_re"], tab["IWr_im"],
+                    out,
+                    B, C, C_k, T, n_g_chunks,
+                    H_in=H, W_in=W, FH=FH, FW_HALF=FW_half,
+                    H_in_pad=_next_pow2_min16(H), W_in_pad=_next_pow2_min16(W),
+                    FH_PAD=_next_pow2_min16(FH), FWH_PAD=_next_pow2_min16(FW_half),
+                    GROUP_SIZE=group_size, G_CHUNK=g_chunk,
+                    FILM_BATCHED=film_batched, PREC=prec, num_warps=2,
+                )
+                return (
+                    out,
+                    xc.new_empty(0), xc.new_empty(0), xc.new_empty(0), xc.new_empty(0),
+                    Kr_3d, Ki_3d, xc.new_empty(0), xc.new_empty(0),
+                )
+
             Yr = torch.empty((N_frames, FH, FW_half), device=x.device, dtype=spec_dt)
             Yi = torch.empty((N_frames, FH, FW_half), device=x.device, dtype=spec_dt)
             do_cache = save_cache and (N_frames * FH * FW_half) <= 120_000_000
@@ -3398,7 +3871,7 @@ if _HAS_TRITON:
         BkCk = Bk * C_k
         spec_dt = torch.bfloat16 if x.dtype == torch.bfloat16 else torch.float32
         if _can_use_nyq64(H, W, KH, KW, crop_h, crop_w):
-            do_cache = save_cache and (N_frames * 64 * 32) <= 120_000_000
+            do_cache = (not _HYENA_WAVE3_ENABLED) and save_cache and (N_frames * 64 * 32) <= 120_000_000
             Xr = torch.empty((N_frames, 64, 32), device=x.device, dtype=spec_dt) if do_cache else x.new_empty(0)
             Xi = torch.empty((N_frames, 64, 32), device=x.device, dtype=spec_dt) if do_cache else x.new_empty(0)
             Xnr = torch.empty((N_frames, 64), device=x.device, dtype=spec_dt) if do_cache else x.new_empty(0)
@@ -3409,7 +3882,7 @@ if _HAS_TRITON:
             Kni = torch.empty((BkCk, 64), device=x.device, dtype=torch.float32)
             return torch.empty_like(x), Xr, Xi, Xnr, Xni, Kr, Ki, Knr, Kni
         if FH <= 32 and FW <= 32:
-            do_cache = save_cache and (N_frames * FH * FW_half) <= 120_000_000
+            do_cache = (not _HYENA_WAVE3_ENABLED) and save_cache and (N_frames * FH * FW_half) <= 120_000_000
             Xr = torch.empty((N_frames, FH, FW_half), device=x.device, dtype=spec_dt) if do_cache else x.new_empty(0)
             Xi = torch.empty((N_frames, FH, FW_half), device=x.device, dtype=spec_dt) if do_cache else x.new_empty(0)
             Kr = torch.empty((BkCk, FH, FW_half), device=x.device, dtype=torch.float32)
@@ -3460,6 +3933,47 @@ if _HAS_TRITON:
             tab_g = _get_spatial_2d_dft_tables(H, W, 64, 64, crop_h, crop_w, H, W, x.device)
             tab_dx = _get_spatial_2d_dft_tables(H, W, 64, 64, 0, 0, H, W, x.device)
             Kr, Ki, Knr, Kni = cached_Kr, cached_Ki, cached_Knr, cached_Kni
+            if _HYENA_WAVE3_ENABLED:
+                dx = torch.empty_like(xc)
+                ds_part = torch.empty((N_frames,), device=x.device, dtype=torch.float32)
+                h_pad = _next_pow2_min16(H)
+                w_pad = _next_pow2_min16(W)
+                _fftconv2d_64_s32_dx_ds_kernel[(N_frames,)](
+                    xc.view(N_frames, H, W), dyc.view(N_frames, H, W),
+                    Kr, Ki, Knr, Kni, sc,
+                    tab_g["Wr_g_re32"], tab_g["Wr_g_im32"], tab_g["w_sign_g"],
+                    tab_g["Wh_g_re"], tab_g["Wh_g_im"],
+                    tab_dx["IWh_re"], tab_dx["IWh_im"],
+                    tab_dx["IWr_re32"], tab_dx["IWr_im32"], tab_dx["w_nyq"],
+                    dx.view(N_frames, H, W), ds_part,
+                    C, C_k, T,
+                    H_in=H, W_in=W, H_in_pad=h_pad, W_in_pad=w_pad,
+                    GROUP_SIZE=group_size, FILM_BATCHED=film_batched, PREC=prec, num_warps=2,
+                )
+                total_items = (group_size * T) if film_batched else (B * group_size * T)
+                n_splits = max(1, min(8, total_items))
+                dKr_part = torch.empty((n_splits, BkCk, 64, 33), device=x.device, dtype=torch.float32)
+                dKi_part = torch.empty((n_splits, BkCk, 64, 33), device=x.device, dtype=torch.float32)
+                _fftconv2d_64_s32_dk_zero_hbm_kernel[(n_splits, 2, BkCk)](
+                    xc.view(N_frames, H, W), dyc.view(N_frames, H, W),
+                    tab_dx["Wr_re32"], tab_dx["Wr_im32"], tab_dx["w_sign"],
+                    tab_dx["Wh_re"], tab_dx["Wh_im"],
+                    tab_g["Wr_g_re32"], tab_g["Wr_g_im32"], tab_g["w_sign_g"],
+                    tab_g["Wh_g_re"], tab_g["Wh_g_im"],
+                    dKr_part, dKi_part,
+                    B, C, C_k, T, BkCk, n_splits,
+                    H_in=H, W_in=W, H_in_pad=h_pad, W_in_pad=w_pad,
+                    FH_TILE=32, GROUP_SIZE=group_size, FILM_BATCHED=film_batched, PREC=prec, num_warps=2,
+                )
+                dKr = dKr_part.sum(dim=0) if n_splits > 1 else dKr_part[0]
+                dKi = dKi_part.sum(dim=0) if n_splits > 1 else dKi_part[0]
+                dk = _run_triton_irfft2_crop(
+                    dKr.view(Bk, C_k, 64, 33), dKi.view(Bk, C_k, 64, 33),
+                    64, 64, 0, 0, KH, KW, k.dtype, prec,
+                )
+                ds = ds_part.view(B, C, T).sum(dim=(0, 2)).to(shortcut.dtype)
+                return dx, dk, ds
+
             if cached_Xr.numel() > 0:
                 Xr, Xi, Xnr, Xni = cached_Xr, cached_Xi, cached_Xnr, cached_Xni
             else:
@@ -3532,6 +4046,33 @@ if _HAS_TRITON:
             tab_g = _get_spatial_2d_dft_tables(H, W, FH, FW, crop_h, crop_w, H, W, x.device)
             tab_dx = _get_spatial_2d_dft_tables(H, W, FH, FW, 0, 0, H, W, x.device)
             Kr_3d, Ki_3d = cached_Kr, cached_Ki
+            if _HYENA_WAVE3_ENABLED:
+                g_chunk = min(group_size, 8)
+                n_g_chunks = triton.cdiv(group_size, g_chunk)
+                dx = torch.empty_like(xc)
+                ds_part = torch.empty((N_frames,), device=x.device, dtype=torch.float32)
+                dKr = torch.zeros((BkCk, FH, FW_half), device=x.device, dtype=torch.float32)
+                dKi = torch.zeros((BkCk, FH, FW_half), device=x.device, dtype=torch.float32)
+                _fftconv2d_small_fused_bwd_kernel[(B * C_k * T * n_g_chunks,)](
+                    xc, dyc, Kr_3d, Ki_3d, sc,
+                    tab_g["Wr_g_re"], tab_g["Wr_g_im"], tab_g["Wh_g_re"], tab_g["Wh_g_im"],
+                    tab_dx["Wr_re"], tab_dx["Wr_im"], tab_dx["Wh_re"], tab_dx["Wh_im"],
+                    tab_dx["IWh_re"], tab_dx["IWh_im"], tab_dx["IWr_re"], tab_dx["IWr_im"],
+                    dx, ds_part, dKr, dKi,
+                    B, C, C_k, T, n_g_chunks,
+                    H_in=H, W_in=W, FH=FH, FW_HALF=FW_half,
+                    H_in_pad=_next_pow2_min16(H), W_in_pad=_next_pow2_min16(W),
+                    FH_PAD=_next_pow2_min16(FH), FWH_PAD=_next_pow2_min16(FW_half),
+                    GROUP_SIZE=group_size, G_CHUNK=g_chunk,
+                    FILM_BATCHED=film_batched, PREC=prec, num_warps=2,
+                )
+                dk = _run_triton_irfft2_crop(
+                    dKr.view(Bk, C_k, FH, FW_half), dKi.view(Bk, C_k, FH, FW_half),
+                    FH, FW, 0, 0, KH, KW, k.dtype, prec,
+                )
+                ds = ds_part.view(B, C, T).sum(dim=(0, 2)).to(shortcut.dtype)
+                return dx, dk, ds
+
             if cached_Xr.numel() > 0:
                 Xr, Xi = cached_Xr, cached_Xi
             else:
@@ -4021,6 +4562,173 @@ if _HAS_TRITON:
 
     _hyena_dwconv3d_qkv_fwd_op.register_autograd(_dwconv3d_qkv_bwd, setup_context=_dwconv3d_qkv_setup_ctx)
 
+    # ---- Gen 7 Stateless Hyena Wave-3 Kernels: 3-Stream Sliding DWConv2D (v3) ----
+
+    @triton.jit
+    def _dw2d_qkv_3stream_conv_kernel(
+        q_ptr, k_ptr, v_ptr,            # [B * T, H, W, C] contiguous
+        w_ptr,                          # [3, 9, C] contiguous
+        oq_ptr, ok_ptr, ov_ptr,         # [B * T, H, W, C]
+        BT, H, W, C, n_w,
+        SIGN: tl.constexpr,             # +1 for fwd, -1 for adjoint dx
+        BLOCK_H: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """1-launch 3-stream (Q/K/V) sliding-window `3x3` dwconv2d (`SIGN=+1` fwd / `SIGN=-1` dx)."""
+        pid_cw = tl.program_id(0).to(tl.int64)
+        pid_h = tl.program_id(1).to(tl.int64)
+        pid_sbt = tl.program_id(2).to(tl.int64)
+        nw64 = tl.full((), n_w, tl.int64)
+        pid_w = pid_cw % nw64
+        pid_c = pid_cw // nw64
+        BT64 = tl.full((), BT, tl.int64)
+        s = pid_sbt // BT64
+        bt = pid_sbt % BT64
+
+        H64 = tl.full((), H, tl.int64)
+        W64 = tl.full((), W, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        WC64 = W64 * C64
+
+        x_ptr = tl.where(s == 0, q_ptr, tl.where(s == 1, k_ptr, v_ptr))
+        y_ptr = tl.where(s == 0, oq_ptr, tl.where(s == 1, ok_ptr, ov_ptr))
+
+        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        cm = c_offs < C64
+        wb = s * (9 * C64)
+        if SIGN == 1:
+            w00 = tl.load(w_ptr + wb + 0 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w01 = tl.load(w_ptr + wb + 1 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w02 = tl.load(w_ptr + wb + 2 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w10 = tl.load(w_ptr + wb + 3 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w11 = tl.load(w_ptr + wb + 4 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w12 = tl.load(w_ptr + wb + 5 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w20 = tl.load(w_ptr + wb + 6 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w21 = tl.load(w_ptr + wb + 7 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w22 = tl.load(w_ptr + wb + 8 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+        else:
+            w00 = tl.load(w_ptr + wb + 8 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w01 = tl.load(w_ptr + wb + 7 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w02 = tl.load(w_ptr + wb + 6 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w10 = tl.load(w_ptr + wb + 5 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w11 = tl.load(w_ptr + wb + 4 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w12 = tl.load(w_ptr + wb + 3 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w20 = tl.load(w_ptr + wb + 2 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w21 = tl.load(w_ptr + wb + 1 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+            w22 = tl.load(w_ptr + wb + 0 * C64 + c_offs, mask=cm, other=0.0).to(tl.float32)
+
+        w_offs = pid_w * BLOCK_W + tl.arange(0, BLOCK_W).to(tl.int64)
+        wm = w_offs < W64
+        iw_m1 = w_offs - 1
+        iw_p1 = w_offs + 1
+        m_m1 = ((iw_m1 >= 0) & (iw_m1 < W64))[:, None] & cm[None, :]
+        m_0 = wm[:, None] & cm[None, :]
+        m_p1 = ((iw_p1 >= 0) & (iw_p1 < W64))[:, None] & cm[None, :]
+        off_m1 = iw_m1[:, None] * C64 + c_offs[None, :]
+        off_0 = w_offs[:, None] * C64 + c_offs[None, :]
+        off_p1 = iw_p1[:, None] * C64 + c_offs[None, :]
+
+        h0 = pid_h * BLOCK_H
+        h_end = tl.minimum(h0 + BLOCK_H, H64)
+        bt_base = bt * H64 * WC64
+
+        if h0 > 0:
+            rb = bt_base + (h0 - 1) * WC64
+            xm1 = tl.load(x_ptr + rb + off_m1, mask=m_m1, other=0.0).to(tl.float32)
+            x0 = tl.load(x_ptr + rb + off_0, mask=m_0, other=0.0).to(tl.float32)
+            xp1 = tl.load(x_ptr + rb + off_p1, mask=m_p1, other=0.0).to(tl.float32)
+            acc_cur = xm1 * w00[None, :] + x0 * w01[None, :] + xp1 * w02[None, :]
+        else:
+            acc_cur = tl.zeros((BLOCK_W, BLOCK_C), dtype=tl.float32)
+        acc_prev = tl.zeros((BLOCK_W, BLOCK_C), dtype=tl.float32)
+
+        for dr in range(0, BLOCK_H):
+            r = h0 + dr
+            if r < h_end:
+                rb = bt_base + r * WC64
+                xm1 = tl.load(x_ptr + rb + off_m1, mask=m_m1, other=0.0).to(tl.float32)
+                x0 = tl.load(x_ptr + rb + off_0, mask=m_0, other=0.0).to(tl.float32)
+                xp1 = tl.load(x_ptr + rb + off_p1, mask=m_p1, other=0.0).to(tl.float32)
+                if dr > 0:
+                    y_prev = acc_prev + xm1 * w20[None, :] + x0 * w21[None, :] + xp1 * w22[None, :]
+                    tl.store(y_ptr + bt_base + (r - 1) * WC64 + off_0, y_prev, mask=m_0)
+                acc_prev = acc_cur + xm1 * w10[None, :] + x0 * w11[None, :] + xp1 * w12[None, :]
+                acc_cur = xm1 * w00[None, :] + x0 * w01[None, :] + xp1 * w02[None, :]
+
+        if h_end > h0:
+            if h_end < H64:
+                rb = bt_base + h_end * WC64
+                xm1 = tl.load(x_ptr + rb + off_m1, mask=m_m1, other=0.0).to(tl.float32)
+                x0 = tl.load(x_ptr + rb + off_0, mask=m_0, other=0.0).to(tl.float32)
+                xp1 = tl.load(x_ptr + rb + off_p1, mask=m_p1, other=0.0).to(tl.float32)
+                acc_prev = acc_prev + xm1 * w20[None, :] + x0 * w21[None, :] + xp1 * w22[None, :]
+            tl.store(y_ptr + bt_base + (h_end - 1) * WC64 + off_0, acc_prev, mask=m_0)
+
+    @triton.jit
+    def _dw2d_qkv_3stream_dw_nobarrier_kernel(
+        q_ptr, k_ptr, v_ptr,            # [B * T, H, W, C] contiguous
+        dq_ptr, dk_ptr, dv_ptr,         # [B * T, H, W, C] contiguous
+        dw_part_ptr,                    # [3, B * T, 9, C] FP32
+        BT, H, W, C,
+        BLOCK_W: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """1-launch 3-stream zero-barrier `dw` kernel (zero `tl.sum` inside H/W loops)."""
+        pid_c = tl.program_id(0).to(tl.int64)
+        pid_kh = tl.program_id(1).to(tl.int64)
+        pid_sbt = tl.program_id(2).to(tl.int64)
+        BT64 = tl.full((), BT, tl.int64)
+        s = pid_sbt // BT64
+        bt = pid_sbt % BT64
+        H64 = tl.full((), H, tl.int64)
+        W64 = tl.full((), W, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        WC64 = W64 * C64
+
+        x_ptr = tl.where(s == 0, q_ptr, tl.where(s == 1, k_ptr, v_ptr))
+        dy_ptr = tl.where(s == 0, dq_ptr, tl.where(s == 1, dk_ptr, dv_ptr))
+
+        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        cm = c_offs < C64
+        bt_base = bt * H64 * WC64
+
+        acc0 = tl.zeros((BLOCK_W, BLOCK_C), dtype=tl.float32)
+        acc1 = tl.zeros((BLOCK_W, BLOCK_C), dtype=tl.float32)
+        acc2 = tl.zeros((BLOCK_W, BLOCK_C), dtype=tl.float32)
+
+        dh = pid_kh - 1
+        r_end = tl.maximum(tl.full((), 0, tl.int64), tl.minimum(H64, H64 - dh))
+        r_start = tl.minimum(tl.maximum(tl.full((), 0, tl.int64), -dh), r_end)
+
+        for w0 in range(0, W, BLOCK_W):
+            w_offs = tl.full((), 1, tl.int64) * w0 + tl.arange(0, BLOCK_W).to(tl.int64)
+            wm = w_offs < W64
+            iw_m1 = w_offs - 1
+            iw_p1 = w_offs + 1
+            m_m1 = ((iw_m1 >= 0) & (iw_m1 < W64))[:, None] & cm[None, :]
+            m_0 = wm[:, None] & cm[None, :]
+            m_p1 = ((iw_p1 >= 0) & (iw_p1 < W64))[:, None] & cm[None, :]
+            off_m1 = iw_m1[:, None] * C64 + c_offs[None, :]
+            off_0 = w_offs[:, None] * C64 + c_offs[None, :]
+            off_p1 = iw_p1[:, None] * C64 + c_offs[None, :]
+
+            for r in range(r_start, r_end):
+                rb_dy = bt_base + r * WC64
+                rb_x = bt_base + (r + dh) * WC64
+                dy0 = tl.load(dy_ptr + rb_dy + off_0, mask=m_0, other=0.0).to(tl.float32)
+                xm1 = tl.load(x_ptr + rb_x + off_m1, mask=m_m1, other=0.0).to(tl.float32)
+                x0 = tl.load(x_ptr + rb_x + off_0, mask=m_0, other=0.0).to(tl.float32)
+                xp1 = tl.load(x_ptr + rb_x + off_p1, mask=m_p1, other=0.0).to(tl.float32)
+                acc0 += xm1 * dy0
+                acc1 += x0 * dy0
+                acc2 += xp1 * dy0
+
+        dw_base = (s * BT64 + bt) * (9 * C64) + (pid_kh * 3) * C64
+        tl.store(dw_part_ptr + dw_base + 0 * C64 + c_offs, tl.sum(acc0, axis=0), mask=cm)
+        tl.store(dw_part_ptr + dw_base + 1 * C64 + c_offs, tl.sum(acc1, axis=0), mask=cm)
+        tl.store(dw_part_ptr + dw_base + 2 * C64 + c_offs, tl.sum(acc2, axis=0), mask=cm)
+
     # ---- Custom Ops: Fast Spatial 1x3x3 & Temporal 3x1x1 DWConv on (q, k, v) BLH ----
 
     @torch.library.custom_op("second_opt::hyena_dwconv2d_qkv_blh_fwd", mutates_args=())
@@ -4032,6 +4740,23 @@ if _HAS_TRITON:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T, H, W, C = q_blh.shape
         w_3_9_c = weight.contiguous().view(3, C, 9).transpose(1, 2).contiguous()
+        if _HYENA_WAVE3_ENABLED:
+            BT = B * T
+            qc, kc, vc = q_blh.contiguous(), k_blh.contiguous(), v_blh.contiguous()
+            oq = torch.empty_like(qc)
+            ok = torch.empty_like(kc)
+            ov = torch.empty_like(vc)
+            BLOCK_H = 16
+            BLOCK_W = 32 if W >= 16 else max(16, triton.next_power_of_2(max(W, 1)))
+            BLOCK_C = 64
+            n_w = triton.cdiv(W, BLOCK_W)
+            grid = (triton.cdiv(C, BLOCK_C) * n_w, triton.cdiv(H, BLOCK_H), 3 * BT)
+            _dw2d_qkv_3stream_conv_kernel[grid](
+                qc, kc, vc, w_3_9_c, oq, ok, ov,
+                BT, H, W, C, n_w, SIGN=1, BLOCK_H=BLOCK_H, BLOCK_W=BLOCK_W, BLOCK_C=BLOCK_C, num_warps=2,
+            )
+            return oq, ok, ov
+
         BLOCK_W, BLOCK_C = 32, 64
         grid = (triton.cdiv(W, BLOCK_W), triton.cdiv(C, BLOCK_C), B * T * H)
         outs = []
@@ -4060,6 +4785,32 @@ if _HAS_TRITON:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T, H, W, C = q_blh.shape
         w_3_9_c = weight.contiguous().view(3, C, 9).transpose(1, 2).contiguous()
+        if _HYENA_WAVE3_ENABLED:
+            BT = B * T
+            qc, kc, vc = q_blh.contiguous(), k_blh.contiguous(), v_blh.contiguous()
+            dqc, dkc, dvc = dq_blh.contiguous(), dk_blh.contiguous(), dv_blh.contiguous()
+            dxq = torch.empty_like(qc)
+            dxk = torch.empty_like(kc)
+            dxv = torch.empty_like(vc)
+            BLOCK_H = 16
+            BLOCK_W = 32 if W >= 16 else max(16, triton.next_power_of_2(max(W, 1)))
+            BLOCK_C_DX = 64
+            n_w = triton.cdiv(W, BLOCK_W)
+            grid_dx = (triton.cdiv(C, BLOCK_C_DX) * n_w, triton.cdiv(H, BLOCK_H), 3 * BT)
+            _dw2d_qkv_3stream_conv_kernel[grid_dx](
+                dqc, dkc, dvc, w_3_9_c, dxq, dxk, dxv,
+                BT, H, W, C, n_w, SIGN=-1, BLOCK_H=BLOCK_H, BLOCK_W=BLOCK_W, BLOCK_C=BLOCK_C_DX, num_warps=2,
+            )
+            BLOCK_C_DW = 128 if C >= 128 else 64
+            nw_dw = 4 if BLOCK_C_DW >= 128 else 2
+            dw_part = torch.empty((3, BT, 9, C), device=weight.device, dtype=torch.float32)
+            _dw2d_qkv_3stream_dw_nobarrier_kernel[(triton.cdiv(C, BLOCK_C_DW), 3, 3 * BT)](
+                qc, kc, vc, dqc, dkc, dvc, dw_part,
+                BT, H, W, C, BLOCK_W=BLOCK_W, BLOCK_C=BLOCK_C_DW, num_warps=nw_dw,
+            )
+            dw = dw_part.sum(dim=1).transpose(1, 2).contiguous().view_as(weight).to(dtype=weight.dtype)
+            return dxq, dxk, dxv, dw
+
         BLOCK_W, BLOCK_C = 32, 64
         grid_x = (triton.cdiv(W, BLOCK_W), triton.cdiv(C, BLOCK_C), B * T * H)
         grid_w = (triton.cdiv(C, BLOCK_C), B * T, 3)
@@ -5806,6 +6557,20 @@ class HyenaND3D(nn.Module):
         if mode == "nyq64":
             _, Kr, Ki, Knr, Kni = k_spec
             tab = _get_spatial_2d_dft_tables(H, W, 64, 64, crop_h, crop_w, H, W, z.device)
+            if _HYENA_WAVE3_ENABLED:
+                out = torch.empty_like(xc)
+                _fftconv2d_64_s32_fused_fwd_kernel[(N_frames,)](
+                    xc.view(N_frames, H, W), Kr, Ki, Knr, Kni, sc,
+                    tab["Wr_re32"], tab["Wr_im32"], tab["w_sign"],
+                    tab["Wh_re"], tab["Wh_im"],
+                    tab["IWh_re"], tab["IWh_im"],
+                    tab["IWr_re32"], tab["IWr_im32"], tab["w_nyq"],
+                    out.view(N_frames, H, W),
+                    C, C_k, T,
+                    H_in=H, W_in=W, H_in_pad=_next_pow2_min16(H), W_in_pad=_next_pow2_min16(W),
+                    GROUP_SIZE=group_size, FILM_BATCHED=False, PREC=prec, num_warps=2,
+                )
+                return out
             Yr = torch.empty((N_frames, 64, 32), device=z.device, dtype=spec_dt)
             Yi = torch.empty((N_frames, 64, 32), device=z.device, dtype=spec_dt)
             Ynr = torch.empty((N_frames, 64), device=z.device, dtype=spec_dt)
@@ -5839,6 +6604,23 @@ class HyenaND3D(nn.Module):
         FH, FW = 2 * H, 2 * W
         FW_half = FW // 2 + 1
         tab = _get_spatial_2d_dft_tables(H, W, FH, FW, crop_h, crop_w, H, W, z.device)
+        if _HYENA_WAVE3_ENABLED:
+            g_chunk = min(group_size, 8)
+            n_g_chunks = triton.cdiv(group_size, g_chunk)
+            out = torch.empty_like(xc)
+            _fftconv2d_small_fused_fwd_kernel[(B * C_k * T * n_g_chunks,)](
+                xc, Kr_3d.contiguous(), Ki_3d.contiguous(), sc,
+                tab["Wr_re"], tab["Wr_im"], tab["Wh_re"], tab["Wh_im"],
+                tab["IWh_re"], tab["IWh_im"], tab["IWr_re"], tab["IWr_im"],
+                out,
+                B, C, C_k, T, n_g_chunks,
+                H_in=H, W_in=W, FH=FH, FW_HALF=FW_half,
+                H_in_pad=_next_pow2_min16(H), W_in_pad=_next_pow2_min16(W),
+                FH_PAD=_next_pow2_min16(FH), FWH_PAD=_next_pow2_min16(FW_half),
+                GROUP_SIZE=group_size, G_CHUNK=g_chunk,
+                FILM_BATCHED=False, PREC=prec, num_warps=2,
+            )
+            return out
         Yr = torch.empty((N_frames, FH, FW_half), device=z.device, dtype=spec_dt)
         Yi = torch.empty((N_frames, FH, FW_half), device=z.device, dtype=spec_dt)
         _rfft2_cmul_small_kernel[(N_frames,)](

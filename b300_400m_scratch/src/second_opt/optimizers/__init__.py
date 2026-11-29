@@ -378,6 +378,8 @@ def _build_hyb_norokls_normuon(
             profile_timings=bool(kwargs.get("profile_timings", True)),
             use_cudagraph=bool(kwargs.get("use_cudagraph", True)),
             schur_min_block=int(kwargs.get("schur_min_block", 256)),
+            exact_cov_every=int(kwargs.get("exact_cov_every", 1)),
+            staggered_refresh=bool(kwargs.get("staggered_refresh", False)),
         )
 
     mlp_ns_mode = str(kwargs.get("mlp_ns_mode", kwargs.get("ns_mode", default_mlp_ns_mode)))
@@ -692,6 +694,8 @@ def build_hyb_norokls_v3_1s_optimizer(
             profile_timings=bool(kwargs.get("profile_timings", True)),
             use_cudagraph=bool(kwargs.get("use_cudagraph", True)),
             schur_min_block=int(kwargs.get("schur_min_block", 256)),
+            exact_cov_every=int(kwargs.get("exact_cov_every", 1)),
+            staggered_refresh=bool(kwargs.get("staggered_refresh", False)),
         )
 
     aux_kw = resolve_aux_opt_kwargs(

@@ -310,14 +310,15 @@ def test_presets_and_optimizers_match_live_registry() -> None:
     gen4_names = {item["preset"] for item in rvs.GEN4_ARCH_PRESETS}
     gen5_names = {item["preset"] for item in rvs.GEN5_ARCH_PRESETS}
     gen6_names = {item["preset"] for item in rvs.GEN6_ARCH_PRESETS}
-    pending_names = gen4_names | gen5_names | gen6_names
+    gen7_names = {item["preset"] for item in rvs.GEN7_ARCH_PRESETS}
+    pending_names = gen4_names | gen5_names | gen6_names | gen7_names
     for item in rvs.ALL_OFFICIAL_PRESETS:
         preset = item["preset"]
         if preset in VOS_PRESETS:
             assert VOS_PRESETS[preset]["family"] == item["family"]
         else:
-            # During parallel Gen 6 build sprints, only GEN6_ARCH_PRESETS may temporarily await models.py landing
-            assert preset in pending_names, f"Non-Gen4/5/6 preset {preset!r} missing from VOS_PRESETS"
+            # During parallel Gen 7 build sprints, only GEN7_ARCH_PRESETS may temporarily await models.py landing
+            assert preset in pending_names, f"Non-Gen4/5/6/7 preset {preset!r} missing from VOS_PRESETS"
     live_official = {k for k in VOS_PRESETS if not k.startswith("debug_")}
     script_official = {item["preset"] for item in rvs.ALL_OFFICIAL_PRESETS}
     assert live_official <= script_official, f"Live VOS_PRESETS missing from run_vos_study: {live_official - script_official}"
@@ -328,8 +329,9 @@ def test_presets_and_optimizers_match_live_registry() -> None:
     assert len(rvs.GEN4_ARCH_PRESETS) == 8
     assert len(rvs.GEN5_ARCH_PRESETS) == 6
     assert len(rvs.GEN6_ARCH_PRESETS) == 17
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 76
-    assert len(script_official) == 76
+    assert len(rvs.GEN7_ARCH_PRESETS) == 5
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 81
+    assert len(script_official) == 81
 
     assert len(rvs.ALL_OPTIMIZERS) == 7
     assert len(rvs.GEN3_OPTIMIZERS) == 6
@@ -2279,7 +2281,7 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
         "corrgdn2_m3_3to1_asym_2tap_2048_l8": "corr_4d_v2",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN6_ARCH_PRESETS} == expected_gen6_presets
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 76
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 81
     expected_gen6_opts = ("hyb_norokls_normuon_v3", "hyb_norokls_v3_1s", "normuon_v3")
     assert rvs.GEN6_OPTIMIZERS == expected_gen6_opts
     for opt in expected_gen6_opts:
@@ -2820,4 +2822,215 @@ def test_eval_roi_zoom_causality_guard_and_zero_baseline_mutation() -> None:
         assert "roi_zoom_jf" not in res_off
         assert "roi_zoom_jf" in res_on and "roi_zoom_hmm_bayes_jf" in res_on
         assert res_on["roi_zoom_mode"] == "causal_chunked"
+
+
+def test_gen7_f1_f5_sprint_t16_cli_self_calib_and_screen_blueprint(tmp_path: Path) -> None:
+    """Verify Gen 7 (#676): F1 NUMA pinning, F5 SelfCalib (hw,T,sprint)+C3, 5 presets, CLI flags & Gen 7A blueprint."""
+    import re
+    from second_opt.vos.models import VOS_PRESETS
+    from second_opt.vos.train_vos import (
+        SelfCalibratingStepBudget,
+        _parse_cpulist,
+        _select_numa_cpus_for_rank,
+        build_vos_arg_parser,
+        parse_prog_res_horizon_stages,
+    )
+
+    # 1. Exact 5 Gen 7 presets registered cleanly (76 -> 81 total)
+    expected_gen7 = {
+        "corrgdn2_sprint_3to1_mfbank_2tap_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_sprint_2h2g4a_mfbank_2tap_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_3to1_asym_mfbank_2tap_ic2_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_sprint_3to1_mfbank_2tap_ic2_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_3to1_asym_mfbank_ps4x_2048_l8": "corr_gdn2_v3",
+    }
+    assert {p["preset"]: p["family"] for p in rvs.GEN7_ARCH_PRESETS} == expected_gen7
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 81
+
+    # 2. F1: NUMA cpulist parsing, disjoint rank CPU partitioning, and _make_ddp_env thread hygiene
+    assert _parse_cpulist("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
+    assert _parse_cpulist("") == []
+    gpu_cpulists = {
+        0: list(range(0, 32)) + list(range(128, 160)),
+        1: list(range(0, 32)) + list(range(128, 160)),
+        2: list(range(32, 64)) + list(range(160, 192)),
+        3: list(range(32, 64)) + list(range(160, 192)),
+        4: list(range(64, 96)) + list(range(192, 224)),
+        5: list(range(64, 96)) + list(range(192, 224)),
+        6: list(range(96, 128)) + list(range(224, 256)),
+        7: list(range(96, 128)) + list(range(224, 256)),
+    }
+    rank_sets = []
+    for r in range(8):
+        cpus = _select_numa_cpus_for_rank(
+            r, 8, allowed_cpus=set(range(256)), gpu_cpulists=gpu_cpulists
+        )
+        assert len(cpus) == 32
+        assert set(cpus) <= set(gpu_cpulists[r])
+        rank_sets.append(set(cpus))
+    # All 8 ranks receive strictly disjoint CPU slices covering all 256 logical CPUs!
+    for i in range(8):
+        for j in range(i + 1, 8):
+            assert rank_sets[i].isdisjoint(rank_sets[j])
+    assert len(set().union(*rank_sets)) == 256
+
+    ddp_env = rvs._make_ddp_env()
+    assert ddp_env["OMP_NUM_THREADS"] == "4"
+    assert ddp_env["TORCH_INDUCTOR_COMPILE_THREADS"] == "4"
+
+    # 3. F5 + Stage-4 T=16 + SPRINT: parse_prog_res_horizon_stages & SelfCalibratingStepBudget
+    st_legacy = parse_prog_res_horizon_stages("256:0.15,384:0.35,512:0.50", 0.0, 384, 512, default_t_len=8)
+    assert st_legacy == [(256, 8, 0.15), (384, 8, 0.50), (512, 8, 1.0)]
+    st_t16 = parse_prog_res_horizon_stages(
+        "256:8:0.15,384:8:0.25,512:8:0.40,512:16:0.20", 0.0, 384, 512, default_t_len=8
+    )
+    assert st_t16 == [(256, 8, 0.15), (384, 8, 0.40), (512, 8, 0.80), (512, 16, 1.0)]
+
+    sc = SelfCalibratingStepBudget(
+        target_budget_s=120.0,
+        stages=st_t16,
+        sprint_dense_cooldown_frac=0.20,
+        is_sprint=True,
+    )
+    assert sc._res_prior_ratio(256, 384) == pytest.approx(1.16)
+    assert sc._res_prior_ratio(384, 512) == pytest.approx(1.58)
+    assert sc._res_prior_ratio(256, 512) == pytest.approx(1.84)
+
+    # F5 tightened outlier filter: 1400ms cold JIT spike must NOT pollute steady_ms_for_key (~80ms)!
+    for i in range(12):
+        ms = 1400.0 if i in (0, 1, 7) else 80.0
+        sc.record_step(i + 1, 256, ms, target_t=8, sprint_active=True)
+    med_s1 = sc.steady_ms_for_key(256, 8, sprint_active=True, default_ms=150.0, window=15)
+    assert med_s1 == pytest.approx(80.0, abs=1.0)
+    est_tot, ends_c1 = sc.update_check1(step=12, elapsed_wall_s=2.0, ms_s1=med_s1)
+    assert est_tot > 400 and len(ends_c1) == 4
+    assert ends_c1[0] < ends_c1[1] < ends_c1[2] < ends_c1[3] == est_tot
+
+    # Check 2 on stage 2 (512:8) and Check 3 on stage 3 (512:16) both produce valid monotonic total_steps!
+    for j in range(10):
+        sc.record_step(ends_c1[1] + 1 + j, 512, 125.0, target_t=8, sprint_active=True)
+    tot_c2 = sc.update_check2(step=ends_c1[1] + 20, elapsed_wall_s=50.0, ms_final=125.0, stage_idx=2)
+    assert tot_c2 > ends_c1[1] + 20
+    assert sc.stage_end_steps is not None and len(sc.stage_end_steps) == 4
+    for j in range(8):
+        sc.record_step(sc.stage_end_steps[2] + 1 + j, 512, 310.0, target_t=16, sprint_active=False)
+    tot_c3 = sc.update_check3(step=sc.stage_end_steps[2] + 10, elapsed_wall_s=95.0, ms_t16=310.0)
+    assert tot_c3 > sc.stage_end_steps[2] + 10
+
+    # 4. Gen 7 CLI flag forwarding, aliases (--unc-weight / --unc-loss-weight, --t16-manifest / --t16-real-manifest) & calib cache
+    latest_train, val_m = _make_fake_manifests(tmp_path)
+    t16_man = tmp_path / "train_manifest_v7_t16_real.json"
+    t16_man.write_text(latest_train.read_text())
+    spec_path = tmp_path / "gen7_custom_test.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "generation": "gen7_test",
+                "budget_seconds": 120.0,
+                "defaults": {
+                    "fp8_linear": True,
+                    "fp8_recipe": "mxfp8",
+                    "unc_loss_weight": 0.15,
+                    "pass1_aux_weight": 0.25,
+                    "fp8_sdpa": True,
+                    "sprint_dense_cooldown_frac": 0.20,
+                    "sprint_keep_ratio": 0.50,
+                    "prog_res_stages": "256:8:0.15,384:8:0.25,512:8:0.40,512:16:0.20",
+                    "t16_manifest": str(t16_man),
+                    "t16_real_mix_prob": 0.70,
+                    "synthetic_t16_mode": "gen7_safe",
+                    "t16_occ_aug_prob": 0.0,
+                },
+                "runs": [
+                    {
+                        "run_name": "g7_test_base",
+                        "model_preset": "corrgdn2_3to1_asym_mfbank_2tap_2048_l8",
+                        "optimizer": "hyb_norokls_normuon_v3",
+                        "lr": 0.03,
+                    },
+                    {
+                        "run_name": "g7_test_no_fp8_sdpa",
+                        "model_preset": "corrgdn2_3to1_asym_mfbank_2tap_2048_l8",
+                        "optimizer": "hyb_norokls_normuon_v3",
+                        "lr": 0.03,
+                        "fp8_sdpa": False,
+                    },
+                    {
+                        "run_name": "g7_test_diff_unc",
+                        "model_preset": "corrgdn2_3to1_asym_mfbank_2tap_2048_l8",
+                        "optimizer": "hyb_norokls_normuon_v3",
+                        "lr": 0.03,
+                        "unc_weight": 0.0,
+                        "pass1_aux_weight": 0.0,
+                    },
+                ],
+            }
+        )
+    )
+    _, g7_specs = rvs.load_custom_spec_file(spec_path, default_budget_s=120.0)
+    assert len(g7_specs) == 3
+    cmd0 = rvs.build_torchrun_command(
+        g7_specs[0],
+        output_dir=tmp_path / "g7_out",
+        train_manifest=str(latest_train.resolve()),
+        val_manifest=str(val_m.resolve()),
+    )
+    parser = build_vos_arg_parser()
+    parsed0 = parser.parse_args(cmd0[cmd0.index("second_opt.vos.train_vos") + 1 :])
+    assert parsed0.unc_weight == pytest.approx(0.15)
+    assert parsed0.pass1_aux_weight == pytest.approx(0.25)
+    assert parsed0.fp8_sdpa is True
+    assert parsed0.sprint_dense_cooldown_frac == pytest.approx(0.20)
+    assert parsed0.sprint_keep_ratio == pytest.approx(0.50)
+    assert str(parsed0.t16_manifest) == str(t16_man)
+    assert parsed0.t16_real_mix_prob == pytest.approx(0.70)
+    assert parsed0.synthetic_t16_mode == "gen7_safe"
+    assert parsed0.t16_occ_aug_prob == pytest.approx(0.0)
+
+    # Verify alias flags parse cleanly directly
+    p_alias = parser.parse_args(["--run-name", "alias_test", "--unc-loss-weight", "0.22", "--t16-real-manifest", str(t16_man)])
+    assert p_alias.unc_weight == pytest.approx(0.22)
+    assert str(p_alias.t16_manifest) == str(t16_man)
+
+    # Calib cache key: fp8_sdpa invalidates cache; loss weights unc_weight/pass1_aux_weight do NOT!
+    k0 = rvs._calib_cache_key(g7_specs[0], 8)
+    k_no_sdpa = rvs._calib_cache_key(g7_specs[1], 8)
+    k_diff_unc = rvs._calib_cache_key(g7_specs[2], 8)
+    assert k0 != k_no_sdpa
+    assert k0 == k_diff_unc
+
+    # 5. Validate `#674` Rule #2 guard in train_vos.py source (never flush OKLS curvature at progress >= 0.90!)
+    import inspect
+    import second_opt.vos.train_vos as _tv_mod
+
+    tv_src = inspect.getsource(_tv_mod.train_vos)
+    assert "progress < 0.895" in tv_src and "progress <= 0.905" not in tv_src
+    assert "progress < 0.90" in tv_src
+
+    # 6. Validate @arch-critic's embedded 10 x 120s Gen 7A screen blueprint in docs/gen7a_screen_matrix.md!
+    bp_doc = REPO_ROOT / "docs" / "gen7a_screen_matrix.md"
+    if bp_doc.is_file():
+        m = re.search(r"```json\s*(\{.*?\})\s*```", bp_doc.read_text(), flags=re.S)
+        assert m is not None
+        bp_json = tmp_path / "gen7a_blueprint.json"
+        bp_json.write_text(m.group(1))
+        gen_name, bp_specs = rvs.load_custom_spec_file(bp_json, default_budget_s=120.0)
+        assert gen_name == "gen7a_screen"
+        assert len(bp_specs) == 10
+        for sp in bp_specs:
+            cmd = rvs.build_torchrun_command(
+                sp,
+                output_dir=tmp_path / "bp_out",
+                train_manifest=str(latest_train.resolve()),
+                val_manifest=str(val_m.resolve()),
+            )
+            cli_tail = cmd[cmd.index("second_opt.vos.train_vos") + 1 :]
+            # If a Gen 7 preset is still awaiting Lane 2 models.py landing, swap preset temporarily to test all other flags!
+            if sp.model_preset not in VOS_PRESETS:
+                idx_p = cli_tail.index("--model-preset") + 1
+                cli_tail = list(cli_tail)
+                cli_tail[idx_p] = "corrgdn2_3to1_asym_mfbank_2tap_2048_l8"
+            p_bp = parser.parse_args(cli_tail)
+            assert p_bp.run_name == sp.run_name
+
 

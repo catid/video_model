@@ -44,6 +44,7 @@ from second_opt.vos.metrics import (
     _sampled_lovasz_hinge_visible,
     compute_corr_aux_loss,
     compute_pointrend_loss,
+    compute_uncertainty_loss,
 )
 
 # Standard pure-PyTorch model submodule targets (never includes `blocks` / `VOSHybridBlock`!)
@@ -118,6 +119,8 @@ _VOS_LOSS_SCALAR_FIELDS: tuple[str, ...] = (
     "occ_focal_gamma",
     "joint_empty_weight",
     "pointrend_weight",
+    "unc_weight",
+    "pass1_aux_weight",
 )
 
 
@@ -455,6 +458,16 @@ class CompilableVOSLoss(nn.Module):
             torch.tensor(float(base.pointrend_weight), dtype=torch.float32, device=dev),
             persistent=False,
         )
+        self.register_buffer(
+            "_buf_call_unc_weight",
+            torch.tensor(float(getattr(base, "unc_weight", 0.0)), dtype=torch.float32, device=dev),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_buf_call_pass1_aux_weight",
+            torch.tensor(float(getattr(base, "pass1_aux_weight", 0.0)), dtype=torch.float32, device=dev),
+            persistent=False,
+        )
 
         # Sticky static branch-enable flags (avoid Python-float guards on annealed values!)
         self._enable_focal: bool = float(base.focal_weight) > 0.0
@@ -475,6 +488,10 @@ class CompilableVOSLoss(nn.Module):
         self._enable_aux: bool = float(base.aux_weight) > 0.0
         self._enable_corr_aux: bool = float(base.corr_aux_weight) > 0.0
         self._enable_pointrend: bool = float(base.pointrend_weight) > 0.0
+        self._enable_unc: bool = float(getattr(base, "unc_weight", 0.0)) > 0.0
+        self._enable_pass1_aux: bool = float(getattr(base, "pass1_aux_weight", 0.0)) > 0.0
+        # F2 (`#670`): Cached all-False bool ignore mask per `(B, T, H, W, device)` -> 0 mid-run Dynamo recompiles!
+        self._zero_ignore_cache: dict[tuple[int, int, int, int, str, int | None], torch.Tensor] = {}
 
         object.__setattr__(self, "_buffers_ready", True)
 
@@ -535,6 +552,10 @@ class CompilableVOSLoss(nn.Module):
                 self._enable_corr_aux = True
             elif name == "pointrend_weight":
                 self._enable_pointrend = True
+            elif name == "unc_weight":
+                self._enable_unc = True
+            elif name == "pass1_aux_weight":
+                self._enable_pass1_aux = True
         if name == "ohem_pos_weight" and v != 1.0:
             self._enable_ohem_pw = True
         elif name == "occ_pos_weight" and v != 1.0:
@@ -578,6 +599,22 @@ class CompilableVOSLoss(nn.Module):
 
     def set_corr_aux_weight(self, weight: float) -> None:
         self._update_scalar("corr_aux_weight", max(0.0, float(weight)))
+
+    def set_unc_weight(self, weight: float) -> None:
+        self._update_scalar("unc_weight", max(0.0, float(weight)))
+
+    def set_pass1_aux_weight(self, weight: float) -> None:
+        self._update_scalar("pass1_aux_weight", max(0.0, float(weight)))
+
+    def _get_zero_ignore_mask(
+        self, bsz: int, t_len: int, h: int, w: int, device: torch.device
+    ) -> torch.Tensor:
+        key = (bsz, t_len, h, w, device.type, device.index)
+        buf = self._zero_ignore_cache.get(key)
+        if buf is None:
+            buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
+            self._zero_ignore_cache[key] = buf
+        return buf
 
     def _mask_loss_v1_core(
         self,
@@ -910,6 +947,10 @@ class CompilableVOSLoss(nn.Module):
         point_coords: torch.Tensor | None,
         point_valid: torch.Tensor | None,
         eff_pr_w_buf: torch.Tensor,
+        unc_logits: torch.Tensor | None,
+        pass1_mask_logits_s4: torch.Tensor | None,
+        eff_unc_w_buf: torch.Tensor,
+        eff_p1_w_buf: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         """Pure-tensor FP32 VOSLoss core (ZERO `.item()`, ZERO Python-float guards -> 0 graph breaks!)."""
         with torch.amp.autocast(device_type=mask_logits.device.type, enabled=False):
@@ -1018,15 +1059,7 @@ class CompilableVOSLoss(nn.Module):
                 prop_bd_tversky = zero
             else:
                 if t_len > 1:
-                    (
-                        prop_bf,
-                        prop_lovasz,
-                        prop_dice,
-                        prop_empty,
-                        prop_total,
-                        prop_bd_tversky,
-                        prop_top_z,
-                    ) = self._mask_loss_v2_core(
+                    _v2_res = self._mask_loss_v2_core(
                         logits_prop,
                         targets_prop,
                         pv_prop,
@@ -1038,6 +1071,8 @@ class CompilableVOSLoss(nn.Module):
                         return_bd_tversky=True,
                         return_top_z=need_joint_top_z,
                     )
+                    prop_bf, prop_lovasz, prop_dice, prop_empty, prop_total, prop_bd_tversky = _v2_res[:6]
+                    prop_top_z = _v2_res[6] if len(_v2_res) > 6 else None
                 else:
                     prop_bf = prop_lovasz = prop_dice = prop_empty = prop_total = prop_bd_tversky = zero
 
@@ -1214,6 +1249,63 @@ class CompilableVOSLoss(nn.Module):
             else:
                 pointrend_loss = zero
 
+            if pass1_mask_logits_s4 is not None and self._enable_pass1_aux and t_len > 1:
+                p1_f = pass1_mask_logits_s4.float()
+                if p1_f.ndim == 4:
+                    p1_f = p1_f.unsqueeze(2)
+                p1_prop = p1_f[:, 1:].contiguous()
+                h4_p, w4_p = int(p1_prop.shape[-2]), int(p1_prop.shape[-1])
+                ign_prop_p1 = None if ign_full is None else ign_full[:, 1:].contiguous()
+                if self.loss_version == "v1":
+                    if (h4_p, w4_p) != (h, w):
+                        b_p, t_p, c_p = p1_prop.shape[:3]
+                        p1_up = F.interpolate(
+                            p1_prop.reshape(b_p * t_p, c_p, h4_p, w4_p),
+                            size=(h, w),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).reshape(b_p, t_p, c_p, h, w)
+                    else:
+                        p1_up = p1_prop
+                    _, _, pass1_s4_loss = self._mask_loss_v1_core(
+                        p1_up, targets_prop, pv_prop, vf[:, 1:], sw
+                    )
+                else:
+                    t_p1, ign_p1 = VOSLoss._downsample_for_aux(targets_prop, ign_prop_p1, h4_p, w4_p)
+                    pv_p1 = (
+                        None
+                        if ign_p1 is None
+                        else (1.0 - ign_p1) * vf[:, 1:].view(bsz, t_len - 1, 1, 1, 1)
+                    )
+                    _, _, _, _, pass1_s4_loss = self._mask_loss_v2_core(
+                        p1_prop,
+                        t_p1,
+                        pv_p1,
+                        vf[:, 1:],
+                        sw,
+                        gt_vis_override=gt_vis_prop,
+                        scale_w_override=scale_w_prop,
+                        is_soft_targets=True,
+                        lightweight=True,
+                    )
+                total_loss = total_loss + eff_p1_w_buf * pass1_s4_loss
+            else:
+                pass1_s4_loss = zero
+
+            if unc_logits is not None and pass1_mask_logits_s4 is not None and self._enable_unc and t_len > 1:
+                unc_loss = compute_uncertainty_loss(
+                    unc_logits,
+                    pass1_mask_logits_s4,
+                    targets,
+                    gt_vis=gt_vis_prop,
+                    valid_frame_mask=vf[:, 1:],
+                    ignore_pixel_mask=ign_full,
+                    sample_weights=sw,
+                )
+                total_loss = total_loss + eff_unc_w_buf * unc_loss
+            else:
+                unc_loss = zero
+
             return (
                 total_loss,
                 prop_bf,
@@ -1227,6 +1319,8 @@ class CompilableVOSLoss(nn.Module):
                 prop_lovasz,
                 prop_bd_tversky,
                 prop_empty,
+                pass1_s4_loss,
+                unc_loss,
             )
 
     def forward(
@@ -1245,6 +1339,10 @@ class CompilableVOSLoss(nn.Module):
         point_coords: torch.Tensor | None = None,
         point_valid: torch.Tensor | None = None,
         pointrend_weight: float | None = None,
+        unc_logits: torch.Tensor | None = None,
+        pass1_mask_logits_s4: torch.Tensor | None = None,
+        unc_weight: float | None = None,
+        pass1_aux_weight: float | None = None,
         return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         if self._buf_aux_weight.device != mask_logits.device:
@@ -1268,6 +1366,40 @@ class CompilableVOSLoss(nn.Module):
             self._buf_call_pointrend_weight.fill_(pw)
             eff_pr_buf = self._buf_call_pointrend_weight
 
+        if unc_weight is None:
+            eff_unc_buf = self._buf_unc_weight
+        else:
+            uw = max(0.0, float(unc_weight))
+            if uw > 0.0:
+                self._enable_unc = True
+            self._buf_call_unc_weight.fill_(uw)
+            eff_unc_buf = self._buf_call_unc_weight
+
+        if pass1_aux_weight is None:
+            eff_p1_buf = self._buf_pass1_aux_weight
+        else:
+            p1w = max(0.0, float(pass1_aux_weight))
+            if p1w > 0.0:
+                self._enable_pass1_aux = True
+            self._buf_call_pass1_aux_weight.fill_(p1w)
+            eff_p1_buf = self._buf_call_pass1_aux_weight
+
+        # F2 (`#670`): Always pass a uniform bool ignore mask tensor into `_compiled_core` so
+        # `None` vs `Tensor` batches across ranks NEVER trigger 8-rank staggered Inductor recompiles!
+        t_shape = target_masks.shape
+        t_bsz, t_t = int(t_shape[0]), int(t_shape[1])
+        t_h, t_w = int(t_shape[-2]), int(t_shape[-1])
+        if ignore_pixel_mask is None:
+            eff_ignore_mask = self._get_zero_ignore_mask(t_bsz, t_t, t_h, t_w, mask_logits.device)
+        elif ignore_pixel_mask.dtype == torch.bool:
+            eff_ignore_mask = (
+                ignore_pixel_mask.unsqueeze(2) if ignore_pixel_mask.ndim == 4 else ignore_pixel_mask
+            )
+        else:
+            eff_ignore_mask = ignore_pixel_mask > 0.5
+            if eff_ignore_mask.ndim == 4:
+                eff_ignore_mask = eff_ignore_mask.unsqueeze(2)
+
         (
             total_loss,
             prop_bf,
@@ -1281,12 +1413,14 @@ class CompilableVOSLoss(nn.Module):
             prop_lovasz,
             prop_bd_tversky,
             prop_empty,
+            pass1_s4_loss,
+            unc_loss,
         ) = self._compiled_core(
             mask_logits,
             target_masks,
             occ_logits,
             valid_frame_mask,
-            ignore_pixel_mask,
+            eff_ignore_mask,
             sample_weights,
             aux_mask_logits,
             corr_aux_dict,
@@ -1295,6 +1429,10 @@ class CompilableVOSLoss(nn.Module):
             point_coords,
             point_valid,
             eff_pr_buf,
+            unc_logits,
+            pass1_mask_logits_s4,
+            eff_unc_buf,
+            eff_p1_buf,
         )
 
         if not return_metrics:
@@ -1310,6 +1448,8 @@ class CompilableVOSLoss(nn.Module):
             "loss_aux": float(aux_loss_total.detach().item()),
             "loss_corr_aux": float(corr_aux_loss.detach().item()),
             "loss_pointrend": float(pointrend_loss.detach().item()),
+            "loss_pass1_s4": float(pass1_s4_loss.detach().item()),
+            "loss_unc": float(unc_loss.detach().item()),
         }
         if self.loss_version == "v2":
             metrics["loss_ohem_bce"] = metrics["loss_bce_focal"]

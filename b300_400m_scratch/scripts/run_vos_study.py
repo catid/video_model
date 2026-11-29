@@ -210,7 +210,16 @@ GEN6_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrgdn2_m3_3to1_asym_2tap_2048_l8", "family": "corr_4d_v2", "tag": "corrgdn2_m3_3to1_asym_2t", "default_bs": 4},
 ]
 
-# All 76 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+# 5 Gen 7 ~400M presets (`#676`: SPRINT-VOS, Decoder IterCorr-2Pass + DeVOS, PixelShuffle4x orig GN)
+GEN7_ARCH_PRESETS: list[dict[str, Any]] = [
+    {"preset": "corrgdn2_sprint_3to1_mfbank_2tap_2048_l8", "family": "corr_gdn2_v3", "tag": "g7_sprint_3to1_2tap", "default_bs": 4},
+    {"preset": "corrgdn2_sprint_2h2g4a_mfbank_2tap_2048_l8", "family": "corr_gdn2_v3", "tag": "g7_sprint_2h2g4a_2tap", "default_bs": 4},
+    {"preset": "corrgdn2_3to1_asym_mfbank_2tap_ic2_2048_l8", "family": "corr_gdn2_v3", "tag": "g7_asym_2tap_ic2", "default_bs": 4},
+    {"preset": "corrgdn2_sprint_3to1_mfbank_2tap_ic2_2048_l8", "family": "corr_gdn2_v3", "tag": "g7_sprint_2tap_ic2", "default_bs": 4},
+    {"preset": "corrgdn2_3to1_asym_mfbank_ps4x_2048_l8", "family": "corr_gdn2_v3", "tag": "g7_asym_ps4x_gn", "default_bs": 4},
+]
+
+# All 81 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
 ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     GEN1_ARCH_PRESETS
     + GEN1B_COMPOSE_PRESETS
@@ -218,6 +227,7 @@ ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     + GEN4_ARCH_PRESETS
     + GEN5_ARCH_PRESETS
     + GEN6_ARCH_PRESETS
+    + GEN7_ARCH_PRESETS
 )
 
 # Default B300-optimized VOS optimizer kwargs (`#250` + `#314`/`#319` Gen 3 optimizers)
@@ -668,6 +678,16 @@ class VOSRunSpec:
     roi_zoom_mode: str | None = None
     roi_zoom_area_thresh: float | None = None
     overlap_trunk_opt: bool = False
+    # Gen 7 (`#676`) IterCorr+L_unc, SPRINT-VOS, FP8 SDPA, & Real+Synth Stage-4 T=16 flags (all off/None default!)
+    unc_weight: float | None = None
+    pass1_aux_weight: float | None = None
+    fp8_sdpa: bool = False
+    sprint_dense_cooldown_frac: float | None = None
+    sprint_keep_ratio: float | None = None
+    t16_manifest: str | None = None
+    t16_real_mix_prob: float | None = None
+    synthetic_t16_mode: str | None = None
+    t16_occ_aug_prob: float | None = None
     ema_prox_gamma: float = 0.0
     bucket_cap_mb: int | None = None
     val_batch_size: int | None = None
@@ -1186,6 +1206,24 @@ def build_torchrun_command(
         cmd.extend(["--roi-zoom-area-thresh", f"{spec.roi_zoom_area_thresh:.6g}"])
     if spec.overlap_trunk_opt:
         cmd.append("--overlap-trunk-opt")
+    if spec.unc_weight is not None:
+        cmd.extend(["--unc-weight", f"{spec.unc_weight:.6g}"])
+    if spec.pass1_aux_weight is not None:
+        cmd.extend(["--pass1-aux-weight", f"{spec.pass1_aux_weight:.6g}"])
+    if spec.fp8_sdpa:
+        cmd.append("--fp8-sdpa")
+    if spec.sprint_dense_cooldown_frac is not None:
+        cmd.extend(["--sprint-dense-cooldown-frac", f"{spec.sprint_dense_cooldown_frac:.6g}"])
+    if spec.sprint_keep_ratio is not None:
+        cmd.extend(["--sprint-keep-ratio", f"{spec.sprint_keep_ratio:.6g}"])
+    if spec.t16_manifest:
+        cmd.extend(["--t16-manifest", str(spec.t16_manifest)])
+    if spec.t16_real_mix_prob is not None:
+        cmd.extend(["--t16-real-mix-prob", f"{spec.t16_real_mix_prob:.6g}"])
+    if spec.synthetic_t16_mode:
+        cmd.extend(["--synthetic-t16-mode", str(spec.synthetic_t16_mode)])
+    if spec.t16_occ_aug_prob is not None:
+        cmd.extend(["--t16-occ-aug-prob", f"{spec.t16_occ_aug_prob:.6g}"])
     if spec.ema_prox_gamma > 0.0:
         cmd.extend(["--ema-prox-gamma", f"{spec.ema_prox_gamma:.6g}"])
     if spec.bucket_cap_mb is not None:
@@ -1352,6 +1390,8 @@ def _calib_cache_key(spec: VOSRunSpec, nproc: int, *, stage1_size: int | None = 
         "fp8_grad_dtype": str(spec.fp8_grad_dtype) if (spec.fp8_linear and spec.fp8_grad_dtype is not None) else None,
         "bucket_cap_mb": spec.bucket_cap_mb,
         "overlap_trunk_opt": True if spec.overlap_trunk_opt else None,
+        "fp8_sdpa": True if spec.fp8_sdpa else None,
+        "sprint_keep_ratio": float(spec.sprint_keep_ratio) if spec.sprint_keep_ratio is not None else None,
     }
     for gk, gv in gen3_extras.items():
         if gv is not None:
@@ -1399,6 +1439,7 @@ def _make_ddp_env() -> dict[str, str]:
     env = dict(os.environ)
     env["NCCL_NVLS_ENABLE"] = "0"
     env.setdefault("OMP_NUM_THREADS", "4")
+    env.setdefault("TORCH_INDUCTOR_COMPILE_THREADS", "4")
     env.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
     env.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
     env.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
@@ -1510,6 +1551,8 @@ class VOSStudyRunner:
                 "eval_roi_zoom": False,
                 "roi_zoom_mode": None,
                 "roi_zoom_area_thresh": None,
+                "t16_manifest": None,
+                "t16_real_mix_prob": None,
                 "ema_prox_gamma": 0.0,
                 "swa_tail_fracs": None,
                 "self_calibrate_budget": 0.0,
@@ -2540,6 +2583,15 @@ def load_custom_spec_file(
         rz_mode_val = _get(item, "roi_zoom_mode", None)
         rz_ath_val = _get(item, "roi_zoom_area_thresh", None)
         ovl_trunk_val = bool(_get(item, "overlap_trunk_opt", _get(item, "stem_opt_overlap", False)))
+        unc_w_val = _get(item, "unc_weight", _get(item, "unc_loss_weight", None))
+        p1_aux_w_val = _get(item, "pass1_aux_weight", None)
+        fp8_sdpa_val = bool(_get(item, "fp8_sdpa", False))
+        sprint_cd_val = _get(item, "sprint_dense_cooldown_frac", None)
+        sprint_kr_val = _get(item, "sprint_keep_ratio", None)
+        t16_man_val = _get(item, "t16_manifest", _get(item, "t16_real_manifest", None))
+        t16_mix_val = _get(item, "t16_real_mix_prob", None)
+        t16_mode_val = _get(item, "synthetic_t16_mode", None)
+        t16_occ_val = _get(item, "t16_occ_aug_prob", None)
         ema_prox_val = float(_get(item, "ema_prox_gamma", 0.0))
         bcap_val = _get(item, "bucket_cap_mb", None)
         vbs_val = _get(item, "val_batch_size", None)
@@ -2658,6 +2710,15 @@ def load_custom_spec_file(
                 roi_zoom_mode=str(rz_mode_val) if rz_mode_val else None,
                 roi_zoom_area_thresh=float(rz_ath_val) if rz_ath_val is not None else None,
                 overlap_trunk_opt=ovl_trunk_val,
+                unc_weight=float(unc_w_val) if unc_w_val is not None else None,
+                pass1_aux_weight=float(p1_aux_w_val) if p1_aux_w_val is not None else None,
+                fp8_sdpa=fp8_sdpa_val,
+                sprint_dense_cooldown_frac=float(sprint_cd_val) if sprint_cd_val is not None else None,
+                sprint_keep_ratio=float(sprint_kr_val) if sprint_kr_val is not None else None,
+                t16_manifest=str(t16_man_val) if t16_man_val else None,
+                t16_real_mix_prob=float(t16_mix_val) if t16_mix_val is not None else None,
+                synthetic_t16_mode=str(t16_mode_val) if t16_mode_val else None,
+                t16_occ_aug_prob=float(t16_occ_val) if t16_occ_val is not None else None,
                 ema_prox_gamma=ema_prox_val,
                 bucket_cap_mb=int(bcap_val) if bcap_val is not None else None,
                 val_batch_size=int(vbs_val) if vbs_val is not None else None,

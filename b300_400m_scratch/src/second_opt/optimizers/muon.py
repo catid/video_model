@@ -85,6 +85,16 @@ POLAR_EXPRESS_SAFETY_FACTOR: float = 1.02
 # Classical 5th-order Taylor expansion of (1 - (1 - x^2))^(-1/2) for optional steps > 5
 _CLASSIC_QUINTIC_COEFFICIENTS: tuple[float, float, float] = (1.875, -1.25, 0.375)
 
+# AOL-polished 5-step Polar Express (drops PE[1] made redundant by AOL row-L1 preconditioning
+# and appends classic quintic polish: rms_orth_err=0.0073 up to kappa=100, 26x tighter than raw PE-5!)
+POLAR_EXPRESS_AOL5_COEFFICIENTS: tuple[tuple[float, float, float], ...] = (
+    POLAR_EXPRESS_COEFFICIENTS[0],
+    POLAR_EXPRESS_COEFFICIENTS[2],
+    POLAR_EXPRESS_COEFFICIENTS[3],
+    POLAR_EXPRESS_COEFFICIENTS[4],
+    _CLASSIC_QUINTIC_COEFFICIENTS,
+)
+
 
 # =============================================================================
 # Fused Batched Triton Kernels (CUDA FP32 Master Weights & Grads)
@@ -1080,15 +1090,21 @@ def resolve_ns_coefficients(
     if raw_mode in ("polar_express_6", "pe6"):
         mode = "polar_express"
         eff_steps = 6 if ns_steps == 5 else int(ns_steps)
+    elif raw_mode in ("polar_express_aol5", "pe_aol5", "pe5_polished"):
+        mode = "polar_express_aol5"
+        eff_steps = 5 if ns_steps in (5, 6) else int(ns_steps)
     else:
         mode = "jordan" if raw_mode in ("jordan", "quintic") else raw_mode
         eff_steps = int(ns_steps)
-    if mode not in ("jordan", "polar_express"):
+    if mode not in ("jordan", "polar_express", "polar_express_aol5"):
         raise ValueError(
-            f"Unknown ns_mode {ns_mode!r}. Expected 'jordan', 'quintic', 'polar_express', or 'polar_express_6'."
+            f"Unknown ns_mode {ns_mode!r}. Expected 'jordan', 'quintic', 'polar_express', "
+            f"'polar_express_6', or 'polar_express_aol5'."
         )
 
-    default_sf = POLAR_EXPRESS_SAFETY_FACTOR if mode == "polar_express" else 1.0
+    default_sf = (
+        POLAR_EXPRESS_SAFETY_FACTOR if mode in ("polar_express", "polar_express_aol5") else 1.0
+    )
 
     if ns_coefficients is not None:
         seq = list(ns_coefficients)
@@ -1109,6 +1125,12 @@ def resolve_ns_coefficients(
 
     if mode == "jordan":
         return (JORDAN_NS_COEFFICIENTS,) * eff_steps, 1.0
+
+    if mode == "polar_express_aol5":
+        if eff_steps <= len(POLAR_EXPRESS_AOL5_COEFFICIENTS):
+            return POLAR_EXPRESS_AOL5_COEFFICIENTS[:eff_steps], POLAR_EXPRESS_SAFETY_FACTOR
+        extra = (_CLASSIC_QUINTIC_COEFFICIENTS,) * (eff_steps - len(POLAR_EXPRESS_AOL5_COEFFICIENTS))
+        return POLAR_EXPRESS_AOL5_COEFFICIENTS + extra, POLAR_EXPRESS_SAFETY_FACTOR
 
     # Polar Express minimax schedule (extend beyond 5 steps with classic quintic refinement)
     if eff_steps <= len(POLAR_EXPRESS_COEFFICIENTS):
@@ -2378,15 +2400,15 @@ class MuonOptimizer(torch.optim.Optimizer):
         ):
             k_sub, r_u, c_u = (int(u_canon.shape[0]), int(u_canon.shape[1]), int(u_canon.shape[2]))
             v_len = int(sub.v_mean_buf.shape[1])
-            _canon_normuon_vmean_kernel[(triton.cdiv(v_len, 64), k_sub)](
+            _canon_normuon_vmean_kernel[(triton.cdiv(v_len, 32), k_sub)](
                 u_canon,
                 sub.v_mean_buf,
                 r_u,
                 c_u,
                 REDUCE_DIM1=(red_dim == 1),
-                BLOCK_V=64,
-                BLOCK_J=64,
-                num_warps=4,
+                BLOCK_V=32,
+                BLOCK_J=256,
+                num_warps=8,
             )
             v_mean = sub.v_mean_buf
         else:
@@ -3258,15 +3280,15 @@ class MuonOptimizer(torch.optim.Optimizer):
                     red_dim = 1 if (sub.transposed or not sub.norm_row_wise) else 2
                     r_u, c_u = int(u_canon.shape[1]), int(u_canon.shape[2])
                     v_len = int(sub.V_buf.shape[1])
-                    _canon_normuon_vmean_kernel[(triton.cdiv(v_len, 64), k_sub)](
+                    _canon_normuon_vmean_kernel[(triton.cdiv(v_len, 32), k_sub)](
                         u_canon,
                         sub.v_mean_buf,
                         r_u,
                         c_u,
                         REDUCE_DIM1=(red_dim == 1),
-                        BLOCK_V=64,
-                        BLOCK_J=64,
-                        num_warps=4,
+                        BLOCK_V=32,
+                        BLOCK_J=256,
+                        num_warps=8,
                     )
                     _normuon_v_ema_scale_cg_kernel[(k_sub,)](
                         sub.v_mean_buf,

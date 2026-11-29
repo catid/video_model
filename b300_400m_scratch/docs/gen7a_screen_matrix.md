@@ -201,7 +201,7 @@ Once Lanes 2–5 (`#676` Items 2–5) post `[done]`, run a fast 3-check 8-GPU DD
       "model_preset": "corrgdn2_3to1_asym_mfbank_2tap_2048_l8",
       "optimizer": "hyb_norokls_normuon_v3",
       "lr": 0.03,
-      "extra_args": ["--fp8-sdpa"]
+      "fp8_sdpa": true
     },
     {
       "run_name": "g7a_2_w32b_stagger_tz10",
@@ -227,28 +227,31 @@ Once Lanes 2–5 (`#676` Items 2–5) post `[done]`, run a fast 3-check 8-GPU DD
       "model_preset": "corrgdn2_sprint_3to1_mfbank_2tap_2048_l8",
       "optimizer": "hyb_norokls_normuon_v3",
       "lr": 0.03,
-      "extra_args": ["--sprint-dense-cooldown-frac", "0.20"]
+      "sprint_dense_cooldown_frac": 0.20
     },
     {
       "run_name": "g7a_5_sprint_2h2g4a_cd20",
       "model_preset": "corrgdn2_sprint_2h2g4a_mfbank_2tap_2048_l8",
       "optimizer": "hyb_norokls_normuon_v3",
       "lr": 0.03,
-      "extra_args": ["--sprint-dense-cooldown-frac", "0.20"]
+      "sprint_dense_cooldown_frac": 0.20
     },
     {
       "run_name": "g7a_6_dense_ic2_devos_lunc",
       "model_preset": "corrgdn2_3to1_asym_mfbank_2tap_ic2_2048_l8",
       "optimizer": "hyb_norokls_normuon_v3",
       "lr": 0.03,
-      "extra_args": ["--unc-loss-weight", "0.15"]
+      "unc_weight": 0.15,
+      "pass1_aux_weight": 0.25
     },
     {
       "run_name": "g7a_7_sprint_3to1_ic2_devos",
       "model_preset": "corrgdn2_sprint_3to1_mfbank_2tap_ic2_2048_l8",
       "optimizer": "hyb_norokls_normuon_v3",
       "lr": 0.03,
-      "extra_args": ["--sprint-dense-cooldown-frac", "0.20", "--unc-loss-weight", "0.15"]
+      "sprint_dense_cooldown_frac": 0.20,
+      "unc_weight": 0.15,
+      "pass1_aux_weight": 0.25
     },
     {
       "run_name": "g7a_8_dense_stage4_t16_real70",
@@ -256,24 +259,22 @@ Once Lanes 2–5 (`#676` Items 2–5) post `[done]`, run a fast 3-check 8-GPU DD
       "optimizer": "hyb_norokls_normuon_v3",
       "lr": 0.03,
       "prog_res_stages": "256:8:0.15,384:8:0.25,512:8:0.40,512:16:0.20",
-      "extra_args": [
-        "--t16-manifest", "/home/catid/second/data/manifests/train_manifest_v7_t16_real.json",
-        "--t16-real-mix-prob", "0.70",
-        "--t16-occ-aug-prob", "0.0"
-      ]
+      "t16_manifest": "/home/catid/second/data/manifests/train_manifest_v7_t16_real.json",
+      "t16_real_mix_prob": 0.70,
+      "synthetic_t16_mode": "gen7_safe",
+      "t16_occ_aug_prob": 0.0
     },
     {
       "run_name": "g7a_9_sprint_3to1_stage4_t16",
       "model_preset": "corrgdn2_sprint_3to1_mfbank_2tap_2048_l8",
       "optimizer": "hyb_norokls_normuon_v3",
       "lr": 0.03,
+      "sprint_dense_cooldown_frac": 0.20,
       "prog_res_stages": "256:8:0.15,384:8:0.25,512:8:0.40,512:16:0.20",
-      "extra_args": [
-        "--sprint-dense-cooldown-frac", "0.20",
-        "--t16-manifest", "/home/catid/second/data/manifests/train_manifest_v7_t16_real.json",
-        "--t16-real-mix-prob", "0.70",
-        "--t16-occ-aug-prob", "0.0"
-      ]
+      "t16_manifest": "/home/catid/second/data/manifests/train_manifest_v7_t16_real.json",
+      "t16_real_mix_prob": 0.70,
+      "synthetic_t16_mode": "gen7_safe",
+      "t16_occ_aug_prob": 0.0
     }
   ]
 }

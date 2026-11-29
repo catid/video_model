@@ -1016,9 +1016,12 @@ _AUX_CONV_NORMUON_EXCLUDE_SEGMENTS: frozenset[str] = frozenset(
         "conv1d",
         "dw_pool",
         "carry",
-        # Gen 7 safe exclusions (Deformable Skip offsets, Yaad-ETTT fast-weight/inner gates, DeltaTok saliency, NSA gates)
+        # Gen 7 safe exclusions (Deformable Skip offsets, IterCorr/Unc heads, Yaad-ETTT fast-weight/inner gates, DeltaTok saliency, NSA gates)
         "offset_conv",
         "deform_offset",
+        "unc_head",
+        "pass1_mask_head",
+        "coarse_head",
         "fast_w",
         "eta_proj",
         "delta_huber",
@@ -1076,6 +1079,7 @@ _AUX_CORR_LR_SCALE_TOKENS: tuple[str, ...] = (
     "roi_refiner",
     "feedback_proj",
     "iter_fb",
+    "iter_corr",
 )
 
 
@@ -1083,6 +1087,28 @@ def _is_aux_corr_lr_scaled(name: str) -> bool:
     """Return True if an `aux_conv_normuon` parameter should receive `aux_corr_lr_scale` boost."""
     low = name.lower()
     return any(tok in low for tok in _AUX_CORR_LR_SCALE_TOKENS)
+
+
+_POST_TRUNK_AUX_CONV_PREFIXES: tuple[str, ...] = (
+    "mid_corr",
+    "decoder.",
+    "fpn.",
+    "mask_head.",
+    "refine.",
+    "upsample",
+)
+
+
+def _is_post_trunk_aux_conv(name: str) -> bool:
+    """True iff an `aux_conv_normuon` param is read ONLY at/after `blocks[0]` (mid_corr/decoder).
+
+    Uses a strict conservative allowlist so any unknown module prefix defaults safely to
+    Phase 1 (pre-trunk), eliminating any possibility of a read-before-write stream hazard.
+    """
+    low = name.lower()
+    while low.startswith("_orig_mod."):
+        low = low[len("_orig_mod.") :]
+    return low.startswith(_POST_TRUNK_AUX_CONV_PREFIXES)
 
 
 class _EventGuardedPinnedRing:
@@ -1535,6 +1561,11 @@ class _FastCAdamWPlan:
     cg_capture_count: int = 0
     warmed_streams: set[int] = field(default_factory=set)
     group_flags: tuple[tuple[int, bool, bool, int], ...] = ()
+    group_state_lists: list[list[dict[str, Any]]] = field(default_factory=list)
+    group_first_states: list[dict[str, Any] | None] = field(default_factory=list)
+    cached_all_p_ptrs: tuple[int, ...] = ()
+    cached_all_g_ptrs: tuple[int, ...] = ()
+    cached_group_steps: list[int] | None = None
 
 
 class CautiousAdamW(torch.optim.Optimizer):
@@ -1701,12 +1732,15 @@ class CautiousAdamW(torch.optim.Optimizer):
         plain_items: list[tuple[nn.Parameter, int, dict[str, Any]]] = []
         caut_items: list[tuple[nn.Parameter, int, dict[str, Any]]] = []
         grp_flags: list[tuple[int, bool, bool, int]] = []
+        grp_state_lists: list[list[dict[str, Any]]] = []
+        grp_first_states: list[dict[str, Any] | None] = []
         max_i32_el = (1 << 31) - _CADAMW_FLAT_BLOCK
 
         for g_idx, group in enumerate(self.param_groups):
             grp_caut = bool(group.get("cautious", True))
             grp_cwd = bool(group.get("cautious_wd", True))
             grp_flags.append((g_idx, grp_caut, grp_cwd, len(group["params"])))
+            g_sts: list[dict[str, Any]] = []
             for p in group["params"]:
                 if (
                     p.dtype != torch.float32
@@ -1745,10 +1779,13 @@ class CautiousAdamW(torch.optim.Optimizer):
 
                 all_params.append(p)
                 all_strides.append(tuple(p.stride()))
+                g_sts.append(st)
                 if use_caut_p:
                     caut_items.append((p, g_idx, st))
                 else:
                     plain_items.append((p, g_idx, st))
+            grp_state_lists.append(g_sts)
+            grp_first_states.append(g_sts[0] if g_sts else None)
 
         if not all_params or not devices:
             return None
@@ -1859,6 +1896,8 @@ class CautiousAdamW(torch.optim.Optimizer):
             ones_scale_dev=torch.ones((), device=dev, dtype=torch.float32),
             warmed_streams=set(),
             group_flags=tuple(grp_flags),
+            group_state_lists=grp_state_lists,
+            group_first_states=grp_first_states,
         )
 
     @staticmethod
@@ -1950,32 +1989,66 @@ class CautiousAdamW(torch.optim.Optimizer):
         all_grads = [p.grad for p in plan.all_params]
         if all(g is None for g in all_grads):
             return True
-        if not all(
-            g is not None
-            and g.device == plan.device
-            and g.dtype == torch.float32
-            and not g.is_sparse
-            and (g.stride() == st or same_flat_layout(p, g))
-            for p, g, st in zip(plan.all_params, all_grads, plan.all_param_strides)
-        ):
-            return False
 
-        # Verify uniform step count within each param_group (allows different step counts across groups)
-        group_steps: list[int] = []
-        for group in self.param_groups:
-            ps = group["params"]
-            if not ps:
-                group_steps.append(0)
-                continue
-            s0 = int(self.state[ps[0]]["step"])
-            if not all(int(self.state[p]["step"]) == s0 for p in ps):
+        cur_all_p = tuple(p.data_ptr() for p in plan.all_params)
+        cur_all_g = tuple(g.data_ptr() if g is not None else 0 for g in all_grads)
+        fast_ptr_hit = (
+            bool(plan.cached_all_g_ptrs)
+            and cur_all_g == plan.cached_all_g_ptrs
+            and cur_all_p == plan.cached_all_p_ptrs
+            and plan.cached_group_steps is not None
+            and all(g is not None and g.dtype is torch.float32 for g in all_grads)
+            and all(
+                (st0 is None) or (int(st0["step"]) == plan.cached_group_steps[g_idx])
+                for g_idx, st0 in enumerate(plan.group_first_states)
+            )
+        )
+
+        if fast_ptr_hit:
+            assert plan.cached_group_steps is not None
+            group_steps: list[int] = []
+            for g_idx, st_list in enumerate(plan.group_state_lists):
+                if not st_list:
+                    group_steps.append(0)
+                    continue
+                new_s = plan.cached_group_steps[g_idx] + 1
+                plan.cached_group_steps[g_idx] = new_s
+                for st in st_list:
+                    st["step"] = new_s
+                group_steps.append(new_s)
+        else:
+            if not all(
+                g is not None
+                and g.device == plan.device
+                and g.dtype == torch.float32
+                and not g.is_sparse
+                and (g.stride() == st or same_flat_layout(p, g))
+                for p, g, st in zip(plan.all_params, all_grads, plan.all_param_strides)
+            ):
+                plan.cached_all_g_ptrs = ()
+                plan.cached_group_steps = None
                 return False
-            group_steps.append(s0 + 1)
 
-        # Commit step increments
-        for st_list in (plan.plain_states, plan.caut_states):
-            for st in st_list:
-                st["step"] = int(st["step"]) + 1
+            # Verify uniform step count within each param_group (allows different step counts across groups)
+            group_steps = []
+            for g_idx, st_list in enumerate(plan.group_state_lists):
+                if not st_list:
+                    group_steps.append(0)
+                    continue
+                s0 = int(st_list[0]["step"])
+                if not all(int(st["step"]) == s0 for st in st_list):
+                    plan.cached_all_g_ptrs = ()
+                    plan.cached_group_steps = None
+                    return False
+                new_s = s0 + 1
+                group_steps.append(new_s)
+
+            # Commit step increments & prime DDP steady-state fast-path cache
+            for g_idx, st_list in enumerate(plan.group_state_lists):
+                new_s = group_steps[g_idx]
+                for st in st_list:
+                    st["step"] = new_s
+            plan.cached_group_steps = list(group_steps)
 
         if plan.plain_total_blocks > 0:
             assert (
@@ -2006,14 +2079,15 @@ class CautiousAdamW(torch.optim.Optimizer):
                     )
                 )
             plan.plain_scalars_ring.copy_to_device(p_sc, plan.plain_scalars_dev)
-            cur_p = tuple(p.data_ptr() for p in plan.plain_params)
-            cur_g = tuple(p.grad.data_ptr() for p in plan.plain_params if p.grad is not None)
-            if cur_p != plan.plain_cached_p_ptrs:
-                plan.plain_p_ring.copy_to_device(cur_p, plan.plain_p_ptrs_dev)
-                plan.plain_cached_p_ptrs = cur_p
-            if cur_g != plan.plain_cached_g_ptrs:
-                plan.plain_g_ring.copy_to_device(cur_g, plan.plain_g_ptrs_dev)
-                plan.plain_cached_g_ptrs = cur_g
+            if not fast_ptr_hit:
+                cur_p = tuple(p.data_ptr() for p in plan.plain_params)
+                cur_g = tuple(p.grad.data_ptr() for p in plan.plain_params if p.grad is not None)
+                if cur_p != plan.plain_cached_p_ptrs:
+                    plan.plain_p_ring.copy_to_device(cur_p, plan.plain_p_ptrs_dev)
+                    plan.plain_cached_p_ptrs = cur_p
+                if cur_g != plan.plain_cached_g_ptrs:
+                    plan.plain_g_ring.copy_to_device(cur_g, plan.plain_g_ptrs_dev)
+                    plan.plain_cached_g_ptrs = cur_g
 
         if plan.caut_total_blocks > 0:
             assert (
@@ -2048,14 +2122,19 @@ class CautiousAdamW(torch.optim.Optimizer):
                     )
                 )
             plan.caut_scalars_ring.copy_to_device(c_sc, plan.caut_scalars_dev)
-            cur_p = tuple(p.data_ptr() for p in plan.caut_params)
-            cur_g = tuple(p.grad.data_ptr() for p in plan.caut_params if p.grad is not None)
-            if cur_p != plan.caut_cached_p_ptrs:
-                plan.caut_p_ring.copy_to_device(cur_p, plan.caut_p_ptrs_dev)
-                plan.caut_cached_p_ptrs = cur_p
-            if cur_g != plan.caut_cached_g_ptrs:
-                plan.caut_g_ring.copy_to_device(cur_g, plan.caut_g_ptrs_dev)
-                plan.caut_cached_g_ptrs = cur_g
+            if not fast_ptr_hit:
+                cur_p = tuple(p.data_ptr() for p in plan.caut_params)
+                cur_g = tuple(p.grad.data_ptr() for p in plan.caut_params if p.grad is not None)
+                if cur_p != plan.caut_cached_p_ptrs:
+                    plan.caut_p_ring.copy_to_device(cur_p, plan.caut_p_ptrs_dev)
+                    plan.caut_cached_p_ptrs = cur_p
+                if cur_g != plan.caut_cached_g_ptrs:
+                    plan.caut_g_ring.copy_to_device(cur_g, plan.caut_g_ptrs_dev)
+                    plan.caut_cached_g_ptrs = cur_g
+
+        if not fast_ptr_hit:
+            plan.cached_all_p_ptrs = cur_all_p
+            plan.cached_all_g_ptrs = cur_all_g
 
         cs_arg = cs if cs is not None else plan.ones_scale_dev
         cur_stream = torch.cuda.current_stream(device=plan.device)
@@ -2545,23 +2624,53 @@ class CautiousAdamW(torch.optim.Optimizer):
 
 
 class _CompositeAuxOptimizer:
-    """Combines primary aux optimizer (AdamW / CautiousAdamW) + optional 4D-Conv NorMuon.
+    """Combines primary aux optimizer (`CautiousAdamW`) + optional Pre/Post-Trunk 4D-Conv NorMuon.
 
-    When both sub-optimizers run on CUDA, `step_with_sync()` launches `CautiousAdamW` on a
-    dedicated `aux_side_stream` concurrently with `aux_conv_opt` + optional sharded `"aux_conv"`
-    BF16 `all_gather` on `main_stream` (finishing Phase 1 in `max(t_cadamw, t_conv + t_ag)`).
+    In Gen 7 (`W3-1c`) split mode:
+      - **Phase 1 (`step_pre_trunk`, on `main_stream` || high-priority `aux_side_stream`):**
+        Runs `CautiousAdamW` || replicated `pre_aux_conv_opt` (`15` tiny stem/corr params)
+        with **ZERO NCCL collectives** on `main_stream`!
+      - **Phase 2 (`step_post_trunk_async`, on `opt_stream`):**
+        Runs 8-way ZeRO-1 sharded `post_aux_conv_opt` (`19–21` heavy `mid_corr*`/`decoder.*`
+        params) + Collective `#1 ("aux_conv"` BF16 AG) hidden behind `stem` forward!
+    In legacy unsplit mode (`post_aux_conv_opt is None`):
+      - `step_pre_trunk` / `step_with_sync` runs `CautiousAdamW` || `aux_conv_opt` + `"aux_conv"` AG.
     """
 
     def __init__(
         self,
         sub_optimizers: list[torch.optim.Optimizer],
         *,
+        aux_adam_opt: torch.optim.Optimizer | None = None,
         aux_conv_opt: torch.optim.Optimizer | None = None,
+        pre_aux_conv_opt: torch.optim.Optimizer | None = None,
+        post_aux_conv_opt: torch.optim.Optimizer | None = None,
         aux_conv_sharding: ShardingPlan | None = None,
     ) -> None:
         self.sub_optimizers = list(sub_optimizers)
-        self.aux_conv_opt = aux_conv_opt
+        self.post_aux_conv_opt = post_aux_conv_opt
+        if pre_aux_conv_opt is not None:
+            self.pre_aux_conv_opt: torch.optim.Optimizer | None = pre_aux_conv_opt
+        elif post_aux_conv_opt is None:
+            self.pre_aux_conv_opt = aux_conv_opt
+        else:
+            self.pre_aux_conv_opt = None
+        if aux_adam_opt is not None:
+            self.aux_adam_opt: torch.optim.Optimizer | None = aux_adam_opt
+        else:
+            self.aux_adam_opt = next(
+                (
+                    opt
+                    for opt in self.sub_optimizers
+                    if opt is not self.pre_aux_conv_opt and opt is not self.post_aux_conv_opt
+                ),
+                None,
+            )
+        self.aux_conv_opt = (
+            post_aux_conv_opt if post_aux_conv_opt is not None else (aux_conv_opt or self.pre_aux_conv_opt)
+        )
         self.aux_conv_sharding = aux_conv_sharding
+        self.has_post_trunk: bool = self.post_aux_conv_opt is not None
         self._aux_side_stream: torch.cuda.Stream | None = None
         self._ev_aux_start: torch.cuda.Event | None = None
         self._ev_cadamw_done: torch.cuda.Event | None = None
@@ -2576,6 +2685,46 @@ class _CompositeAuxOptimizer:
             fn = getattr(opt, "set_fused_clip_scale", None)
             if callable(fn):
                 fn(clip_scale)
+
+    def record_post_trunk_grad_stream(self, stream: torch.cuda.Stream) -> None:
+        """Record deferred `opt_stream` ownership for `post_aux_conv_opt` gradients."""
+        if self.post_aux_conv_opt is None:
+            return
+        for grp in self.post_aux_conv_opt.param_groups:
+            for p in grp["params"]:
+                if p.grad is not None and p.grad.is_cuda:
+                    p.grad.record_stream(stream)
+
+    def zero_grad_pre_trunk_only(self, set_to_none: bool = True) -> None:
+        """Clear ONLY Phase-1 (`CautiousAdamW` + `pre_aux_conv_opt`) gradients."""
+        for opt in (self.aux_adam_opt, self.pre_aux_conv_opt):
+            if opt is not None:
+                opt.zero_grad(set_to_none=set_to_none)
+        if (
+            not self.has_post_trunk
+            and self.aux_conv_sharding is not None
+            and self.aux_conv_sharding.world_size > 1
+        ):
+            for spec in self.aux_conv_sharding.all_specs:
+                if set_to_none:
+                    spec.param.grad = None
+                elif spec.param.grad is not None:
+                    spec.param.grad.zero_()
+
+    def zero_grad_post_trunk(self, set_to_none: bool = True) -> None:
+        """Clear ONLY Phase-2 (`post_aux_conv_opt` owned + non-owned sharded) gradients."""
+        if self.post_aux_conv_opt is not None:
+            self.post_aux_conv_opt.zero_grad(set_to_none=set_to_none)
+        if (
+            self.has_post_trunk
+            and self.aux_conv_sharding is not None
+            and self.aux_conv_sharding.world_size > 1
+        ):
+            for spec in self.aux_conv_sharding.all_specs:
+                if set_to_none:
+                    spec.param.grad = None
+                elif spec.param.grad is not None:
+                    spec.param.grad.zero_()
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         for opt in self.sub_optimizers:
@@ -2604,14 +2753,13 @@ class _CompositeAuxOptimizer:
 
     request_refresh = on_precision_switch
 
-    @torch.no_grad()
-    def step_with_sync(
+    def _launch_aux_conv_sync_async(
         self,
         *,
-        sharding: Any | None = None,
-        do_sync: bool = True,
-    ) -> None:
-        """Run CautiousAdamW || sharded aux_conv_opt + `"aux_conv"` all_gather concurrently."""
+        conv_opt: torch.optim.Optimizer | None,
+        sharding: Any | None,
+        do_sync: bool,
+    ) -> Any | None:
         from second_opt.distributed import SplitPhaseShardingPlan
 
         want_aux_sync = bool(
@@ -2619,31 +2767,40 @@ class _CompositeAuxOptimizer:
             and self.aux_conv_sharding is not None
             and self.aux_conv_sharding.world_size > 1
         )
+        if not want_aux_sync:
+            return None
+        if isinstance(sharding, SplitPhaseShardingPlan) and sharding.has_aux_conv:
+            aux_packed = bool(getattr(conv_opt, "_sendbuf_packed_this_step", False))
+            return sharding.sync_phase_async(
+                "aux_conv",
+                skip_pack=aux_packed,
+                comm_dtype=sharding.default_comm_dtype,
+            )
+        if self.aux_conv_sharding is not None:
+            return self.aux_conv_sharding.sync_parameters_async()
+        return None
 
-        def _sync_aux_conv() -> None:
-            if not want_aux_sync:
-                return
-            if isinstance(sharding, SplitPhaseShardingPlan) and sharding.has_aux_conv:
-                aux_packed = bool(getattr(self.aux_conv_opt, "_sendbuf_packed_this_step", False))
-                sharding.sync_phase_async(
-                    "aux_conv",
-                    skip_pack=aux_packed,
-                    comm_dtype=sharding.default_comm_dtype,
-                ).wait()
-            elif self.aux_conv_sharding is not None:
-                self.aux_conv_sharding.sync_parameters()
+    @torch.no_grad()
+    def step_pre_trunk(
+        self,
+        *,
+        sharding: Any | None = None,
+        do_sync: bool = True,
+    ) -> None:
+        """Phase 1: run `CautiousAdamW` (high-prio `aux_side_stream`) || `pre_aux_conv_opt` (`main_stream`).
+
+        When `has_post_trunk` is True (`W3-1c`), executes ZERO NCCL collectives on `main_stream`!
+        """
+        adam_opt = self.aux_adam_opt
+        pre_opt = self.pre_aux_conv_opt
+        sync_here = not self.has_post_trunk
 
         if (
-            len(self.sub_optimizers) == 2
-            and self.aux_conv_opt is not None
+            adam_opt is not None
+            and pre_opt is not None
             and torch.cuda.is_available()
             and not torch.cuda.is_current_stream_capturing()
         ):
-            other_opt = (
-                self.sub_optimizers[0]
-                if self.sub_optimizers[1] is self.aux_conv_opt
-                else self.sub_optimizers[1]
-            )
             dev = next(
                 (p.device for g in self.param_groups for p in g["params"] if p.is_cuda),
                 None,
@@ -2651,23 +2808,67 @@ class _CompositeAuxOptimizer:
             if dev is not None:
                 main_stream = torch.cuda.current_stream(device=dev)
                 if self._aux_side_stream is None or self._aux_side_stream.device != dev:
-                    self._aux_side_stream = torch.cuda.Stream(device=dev)
+                    try:
+                        self._aux_side_stream = torch.cuda.Stream(device=dev, priority=-1)
+                    except Exception:
+                        self._aux_side_stream = torch.cuda.Stream(device=dev)
                     self._ev_aux_start = torch.cuda.Event()
                     self._ev_cadamw_done = torch.cuda.Event()
                 assert self._ev_aux_start is not None and self._ev_cadamw_done is not None
                 self._ev_aux_start.record(main_stream)
                 self._aux_side_stream.wait_event(self._ev_aux_start)
                 with torch.cuda.stream(self._aux_side_stream):
-                    other_opt.step()
+                    adam_opt.step()
                     self._ev_cadamw_done.record(self._aux_side_stream)
-                self.aux_conv_opt.step()
-                _sync_aux_conv()
+                pre_opt.step()
+                if sync_here:
+                    h = self._launch_aux_conv_sync_async(
+                        conv_opt=pre_opt, sharding=sharding, do_sync=do_sync
+                    )
+                    if h is not None:
+                        h.wait()
                 main_stream.wait_event(self._ev_cadamw_done)
                 return
 
-        for opt in self.sub_optimizers:
-            opt.step()
-        _sync_aux_conv()
+        if adam_opt is not None:
+            adam_opt.step()
+        if pre_opt is not None:
+            pre_opt.step()
+        if sync_here:
+            h = self._launch_aux_conv_sync_async(
+                conv_opt=pre_opt, sharding=sharding, do_sync=do_sync
+            )
+            if h is not None:
+                h.wait()
+
+    @torch.no_grad()
+    def step_post_trunk_async(
+        self,
+        *,
+        sharding: Any | None = None,
+        do_sync: bool = True,
+    ) -> Any | None:
+        """Phase 2: run sharded `post_aux_conv_opt` on current stream (`opt_stream`) + async AG."""
+        if self.post_aux_conv_opt is None:
+            return None
+        self.post_aux_conv_opt.step()
+        return self._launch_aux_conv_sync_async(
+            conv_opt=self.post_aux_conv_opt, sharding=sharding, do_sync=do_sync
+        )
+
+    @torch.no_grad()
+    def step_with_sync(
+        self,
+        *,
+        sharding: Any | None = None,
+        do_sync: bool = True,
+    ) -> None:
+        """Run full Phase 1 (+ Phase 2 if split) synchronously on current stream."""
+        self.step_pre_trunk(sharding=sharding, do_sync=do_sync)
+        if self.has_post_trunk:
+            h = self.step_post_trunk_async(sharding=sharding, do_sync=do_sync)
+            if h is not None:
+                h.wait()
 
     @torch.no_grad()
     def step(self, closure: Callable[[], Any] | None = None) -> None:
@@ -2761,6 +2962,12 @@ def resolve_aux_opt_kwargs(
             kwargs.get("aux_use_cudagraph", kwargs.get("use_cudagraph", True))
         ),
         "shard_aux_conv": bool(kwargs.get("shard_aux_conv", True)),
+        "split_aux_conv_pre_post": (
+            None
+            if kwargs.get("split_aux_conv_pre_post", None) is None
+            else bool(kwargs["split_aux_conv_pre_post"])
+        ),
+        "pre_aux_conv_ns_mode": kwargs.get("pre_aux_conv_ns_mode", None),
     }
 
 
@@ -2790,6 +2997,8 @@ def build_hybrid_matrix_optimizer(
     aux_conv_use_cudagraph: bool = True,
     aux_use_cudagraph: bool = True,
     shard_aux_conv: bool = True,
+    split_aux_conv_pre_post: bool | None = None,
+    pre_aux_conv_ns_mode: str | None = None,
 ) -> HybridOptimizer:
     """Wrap a custom 2D-matrix optimizer with auxiliary AdamW / C-AdamW+CWD (+ optional 4D-Conv NorMuon)."""
     conv_normuon_named: list[tuple[str, nn.Parameter]] = []
@@ -2860,107 +3069,212 @@ def build_hybrid_matrix_optimizer(
         if corr_scale <= 0.0:
             raise ValueError(f"aux_corr_lr_scale must be > 0, got {corr_scale}")
 
-        aux_conv_sharding: ShardingPlan | None = None
-        active_conv_named = conv_normuon_named
-        if (
+        def _make_conv_groups(named_subset: list[tuple[str, nn.Parameter]]) -> list[dict[str, Any]]:
+            groups: list[dict[str, Any]] = []
+            if not math.isclose(corr_scale, 1.0, rel_tol=0.0, abs_tol=1e-12):
+                base_params = [p for n, p in named_subset if not _is_aux_corr_lr_scaled(n)]
+                corr_params = [p for n, p in named_subset if _is_aux_corr_lr_scaled(n)]
+                if base_params:
+                    groups.append(
+                        {
+                            "params": base_params,
+                            "lr": eff_conv_lr,
+                            "base_lr": eff_conv_lr,
+                            "weight_decay": float(aux_conv_wd),
+                            "group_name": "aux_conv_normuon",
+                            "is_aux": True,
+                        }
+                    )
+                if corr_params:
+                    eff_corr_lr = eff_conv_lr * corr_scale
+                    groups.append(
+                        {
+                            "params": corr_params,
+                            "lr": eff_corr_lr,
+                            "base_lr": eff_corr_lr,
+                            "weight_decay": float(aux_conv_wd),
+                            "group_name": "aux_corr_normuon",
+                            "is_aux": True,
+                        }
+                    )
+            elif named_subset:
+                groups.append(
+                    {
+                        "params": [p for _, p in named_subset],
+                        "lr": eff_conv_lr,
+                        "base_lr": eff_conv_lr,
+                        "weight_decay": float(aux_conv_wd),
+                        "group_name": "aux_conv_normuon",
+                        "is_aux": True,
+                    }
+                )
+            return groups
+
+        def _build_conv_opt(
+            named_subset: list[tuple[str, nn.Parameter]],
+            *,
+            ns_mode: str,
+            ns_steps: int,
+            max_buckets: int,
+        ) -> NorMuonOptimizer:
+            return NorMuonOptimizer(
+                _make_conv_groups(named_subset),
+                lr=eff_conv_lr,
+                momentum=0.95,
+                beta2=0.95,
+                nesterov=True,
+                nesterov_alpha=float(aux_conv_nesterov_alpha),
+                weight_decay=float(aux_conv_wd),
+                ns_steps=int(ns_steps),
+                ns_mode=str(ns_mode),
+                ns_precond=str(aux_conv_ns_precond),
+                scale_mode="mup_okls",
+                mup_gamma=0.5,
+                cautious_wd=True,
+                adamc_wd=True,
+                max_padded_buckets=int(max_buckets),
+                use_cudagraph=bool(aux_conv_use_cudagraph),
+                profile_timings=False,
+            )
+
+        want_sharded_conv = bool(
             shard_aux_conv
             and shard_optimizer
             and not handles_own_sync
             and sharding is not None
             and int(sharding.world_size) > 1
-            and len(conv_normuon_named) >= int(sharding.world_size)
-        ):
-            aux_conv_specs = [
-                MatrixParamSpec(
-                    name=pname,
-                    param=p,
-                    layer_idx=0,
-                    role="aux_conv",
-                )
-                for pname, p in conv_normuon_named
-            ]
-            aux_conv_sharding = build_sharding_plan(
-                aux_conv_specs,
-                rank=int(sharding.rank),
-                world_size=int(sharding.world_size),
-                cost_mode="muon",
-            )
-            active_conv_named = [(s.name, s.param) for s in aux_conv_sharding.owned_specs]
-
-        conv_groups: list[dict[str, Any]] = []
-        if not math.isclose(corr_scale, 1.0, rel_tol=0.0, abs_tol=1e-12):
-            base_params = [p for n, p in active_conv_named if not _is_aux_corr_lr_scaled(n)]
-            corr_params = [p for n, p in active_conv_named if _is_aux_corr_lr_scaled(n)]
-            if base_params:
-                conv_groups.append(
-                    {
-                        "params": base_params,
-                        "lr": eff_conv_lr,
-                        "base_lr": eff_conv_lr,
-                        "weight_decay": float(aux_conv_wd),
-                        "group_name": "aux_conv_normuon",
-                        "is_aux": True,
-                    }
-                )
-            if corr_params:
-                eff_corr_lr = eff_conv_lr * corr_scale
-                conv_groups.append(
-                    {
-                        "params": corr_params,
-                        "lr": eff_corr_lr,
-                        "base_lr": eff_corr_lr,
-                        "weight_decay": float(aux_conv_wd),
-                        "group_name": "aux_corr_normuon",
-                        "is_aux": True,
-                    }
-                )
-        else:
-            if active_conv_named:
-                conv_groups.append(
-                    {
-                        "params": [p for _, p in active_conv_named],
-                        "lr": eff_conv_lr,
-                        "base_lr": eff_conv_lr,
-                        "weight_decay": float(aux_conv_wd),
-                        "group_name": "aux_conv_normuon",
-                        "is_aux": True,
-                    }
-                )
-
-        aux_conv_opt = NorMuonOptimizer(
-            conv_groups,
-            lr=eff_conv_lr,
-            momentum=0.95,
-            beta2=0.95,
-            nesterov=True,
-            nesterov_alpha=float(aux_conv_nesterov_alpha),
-            weight_decay=float(aux_conv_wd),
-            ns_steps=int(aux_conv_ns_steps),
-            ns_mode=str(aux_conv_ns_mode),
-            ns_precond=str(aux_conv_ns_precond),
-            scale_mode="mup_okls",
-            mup_gamma=0.5,
-            cautious_wd=True,
-            adamc_wd=True,
-            max_padded_buckets=int(aux_conv_max_padded_buckets),
-            use_cudagraph=bool(aux_conv_use_cudagraph),
-            profile_timings=False,
         )
-        aux_conv_opt._aux_conv_sharding = aux_conv_sharding  # type: ignore[attr-defined]
-        if aux_adam_opt is not None:
-            aux_opt = _CompositeAuxOptimizer(
-                [aux_adam_opt, aux_conv_opt],
-                aux_conv_opt=aux_conv_opt,
-                aux_conv_sharding=aux_conv_sharding,
+        pre_conv_named = [(n, p) for n, p in conv_normuon_named if not _is_post_trunk_aux_conv(n)]
+        post_conv_named = [(n, p) for n, p in conv_normuon_named if _is_post_trunk_aux_conv(n)]
+        # Auto-enable W3-1c Pre/Post split whenever multi-rank DDP aux_conv sharding is active
+        # (eliminating Collective #1 on main_stream!), or when explicitly requested on 1-GPU.
+        eff_split_pre_post = (
+            want_sharded_conv if split_aux_conv_pre_post is None else bool(split_aux_conv_pre_post)
+        )
+        can_split_pre_post = bool(
+            eff_split_pre_post
+            and pre_conv_named
+            and post_conv_named
+            and (
+                not want_sharded_conv
+                or (sharding is not None and len(post_conv_named) >= int(sharding.world_size))
             )
-        elif aux_conv_sharding is not None:
+        )
+
+        if can_split_pre_post:
+            # Gen 7 W3-1c: Phase 1 keeps ONLY tiny pre-trunk convs replicated (0 collectives!),
+            # using polished 5-step `polar_express_aol5` when AOL+PE-6 is active; Phase 2 runs
+            # heavy post-trunk (`mid_corr*`/`decoder.*`) convs 8-way sharded on `opt_stream`!
+            if pre_aux_conv_ns_mode is not None:
+                eff_pre_ns_mode = str(pre_aux_conv_ns_mode)
+                eff_pre_ns_steps = (
+                    5
+                    if eff_pre_ns_mode.lower() in ("polar_express_aol5", "pe_aol5", "pe5_polished")
+                    else int(aux_conv_ns_steps)
+                )
+            elif (
+                str(aux_conv_ns_precond).lower().strip() in ("aol", "turbo", "turbo_aol")
+                and str(aux_conv_ns_mode).lower().strip() in ("polar_express", "polar_express_6", "pe6")
+                and int(aux_conv_ns_steps) == 6
+            ):
+                eff_pre_ns_mode = "polar_express_aol5"
+                eff_pre_ns_steps = 5
+            else:
+                eff_pre_ns_mode = str(aux_conv_ns_mode)
+                eff_pre_ns_steps = int(aux_conv_ns_steps)
+
+            split_buckets = (
+                min(3, int(aux_conv_max_padded_buckets)) if int(aux_conv_max_padded_buckets) > 0 else 0
+            )
+            pre_aux_conv_opt = _build_conv_opt(
+                pre_conv_named,
+                ns_mode=eff_pre_ns_mode,
+                ns_steps=eff_pre_ns_steps,
+                max_buckets=split_buckets,
+            )
+
+            post_aux_conv_sharding: ShardingPlan | None = None
+            active_post_named = post_conv_named
+            if want_sharded_conv and sharding is not None:
+                post_specs = [
+                    MatrixParamSpec(name=pname, param=p, layer_idx=0, role="aux_conv")
+                    for pname, p in post_conv_named
+                ]
+                post_aux_conv_sharding = build_sharding_plan(
+                    post_specs,
+                    rank=int(sharding.rank),
+                    world_size=int(sharding.world_size),
+                    cost_mode="muon",
+                )
+                active_post_named = [(s.name, s.param) for s in post_aux_conv_sharding.owned_specs]
+
+            post_aux_conv_opt = _build_conv_opt(
+                active_post_named,
+                ns_mode=str(aux_conv_ns_mode),
+                ns_steps=int(aux_conv_ns_steps),
+                max_buckets=split_buckets,
+            )
+            post_aux_conv_opt._aux_conv_sharding = post_aux_conv_sharding  # type: ignore[attr-defined]
+            sub_list: list[torch.optim.Optimizer] = []
+            if aux_adam_opt is not None:
+                sub_list.append(aux_adam_opt)
+            sub_list.append(pre_aux_conv_opt)
+            sub_list.append(post_aux_conv_opt)
             aux_opt = _CompositeAuxOptimizer(
-                [aux_conv_opt],
-                aux_conv_opt=aux_conv_opt,
-                aux_conv_sharding=aux_conv_sharding,
+                sub_list,
+                aux_adam_opt=aux_adam_opt,
+                pre_aux_conv_opt=pre_aux_conv_opt,
+                post_aux_conv_opt=post_aux_conv_opt,
+                aux_conv_sharding=post_aux_conv_sharding,
             )
         else:
-            aux_opt = aux_conv_opt
+            aux_conv_sharding: ShardingPlan | None = None
+            active_conv_named = conv_normuon_named
+            if (
+                want_sharded_conv
+                and sharding is not None
+                and len(conv_normuon_named) >= int(sharding.world_size)
+            ):
+                aux_conv_specs = [
+                    MatrixParamSpec(
+                        name=pname,
+                        param=p,
+                        layer_idx=0,
+                        role="aux_conv",
+                    )
+                    for pname, p in conv_normuon_named
+                ]
+                aux_conv_sharding = build_sharding_plan(
+                    aux_conv_specs,
+                    rank=int(sharding.rank),
+                    world_size=int(sharding.world_size),
+                    cost_mode="muon",
+                )
+                active_conv_named = [(s.name, s.param) for s in aux_conv_sharding.owned_specs]
+
+            aux_conv_opt = _build_conv_opt(
+                active_conv_named,
+                ns_mode=str(aux_conv_ns_mode),
+                ns_steps=int(aux_conv_ns_steps),
+                max_buckets=int(aux_conv_max_padded_buckets),
+            )
+            aux_conv_opt._aux_conv_sharding = aux_conv_sharding  # type: ignore[attr-defined]
+            if aux_adam_opt is not None:
+                aux_opt = _CompositeAuxOptimizer(
+                    [aux_adam_opt, aux_conv_opt],
+                    aux_adam_opt=aux_adam_opt,
+                    aux_conv_opt=aux_conv_opt,
+                    aux_conv_sharding=aux_conv_sharding,
+                )
+            elif aux_conv_sharding is not None:
+                aux_opt = _CompositeAuxOptimizer(
+                    [aux_conv_opt],
+                    aux_adam_opt=None,
+                    aux_conv_opt=aux_conv_opt,
+                    aux_conv_sharding=aux_conv_sharding,
+                )
+            else:
+                aux_opt = aux_conv_opt
 
     return _RefreshableHybridOptimizer(
         matrix_opt=matrix_opt,
@@ -3709,9 +4023,12 @@ if _HAS_TRITON:
         G_ptr,
         M_ptr,
         N_ptr,
+        N_bf16_ptr,
         beta1,
         n_beta,
         n_elements,
+        WRITE_FP32_N: tl.constexpr,
+        WRITE_BF16_N: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         """Single-pass OKLS Nesterov/MARS-alpha momentum: M = b1*M + (1-b1)*G; N = n_beta*M + (1-n_beta)*G."""
@@ -3724,7 +4041,10 @@ if _HAS_TRITON:
         m_new = beta1 * m + one_m_b1 * g
         n_new = n_beta * m_new + one_m_nb * g
         tl.store(M_ptr + offs, m_new, mask=mask)
-        tl.store(N_ptr + offs, n_new, mask=mask)
+        if WRITE_FP32_N:
+            tl.store(N_ptr + offs, n_new, mask=mask)
+        if WRITE_BF16_N:
+            tl.store(N_bf16_ptr + offs, n_new.to(tl.bfloat16), mask=mask)
 
     @triton.jit
     def _okls_param_update_kernel(
@@ -4787,13 +5107,18 @@ def fused_okls_nesterov_(
     N_out: torch.Tensor,
     beta1: float,
     nesterov_alpha: float = 1.0,
+    *,
+    N_bf16_out: torch.Tensor | None = None,
+    write_fp32_n: bool = True,
 ) -> None:
-    """Single-pass OKLS Nesterov / zero-buffer MARS-alpha momentum update into static `N_out`.
+    """Single-pass OKLS Nesterov / zero-buffer MARS-alpha momentum update into `N_out` and/or `N_bf16_out`.
 
     Uses exact convex MARS-alpha blend `n_beta = beta1 / (beta1 + alpha * (1 - beta1))` so
     `nesterov_alpha=1.0` gives bit-exact canonical OKLS Nesterov (`n_beta == beta1`),
     `nesterov_alpha=0.5` gives exact MARS-M (`gamma ~= 0.025` at `beta1=0.95`), and
     `nesterov_alpha=0.0` gives pure Heavy-Ball EMA (`N_out = M`).
+    When `N_bf16_out` is provided with `write_fp32_n=False`, writes BF16 directly from registers
+    (saving 160 MB HBM traffic per step on 2048x2048 OKLS steady apply!).
     """
     n = G.numel()
     if n == 0:
@@ -4802,15 +5127,26 @@ def fused_okls_nesterov_(
     alpha = float(nesterov_alpha)
     denom = b1 + alpha * (1.0 - b1)
     n_beta = (b1 / denom) if denom > 0.0 else 0.0
+    use_bf16 = (
+        N_bf16_out is not None
+        and N_bf16_out.is_cuda
+        and N_bf16_out.dtype == torch.bfloat16
+        and N_bf16_out.is_contiguous()
+        and N_bf16_out.numel() == n
+    )
     if _can_use_triton_fp32(G) and _can_use_triton_fp32(M) and _can_use_triton_fp32(N_out):
         block = 1024
+        bf16_arg = N_bf16_out if use_bf16 and N_bf16_out is not None else N_out
         _okls_nesterov_kernel[(triton.cdiv(n, block),)](
             G,
             M,
             N_out,
+            bf16_arg,
             beta1=b1,
             n_beta=n_beta,
             n_elements=n,
+            WRITE_FP32_N=bool(write_fp32_n),
+            WRITE_BF16_N=use_bf16,
             BLOCK=block,
             num_warps=4,
         )
@@ -4818,6 +5154,8 @@ def fused_okls_nesterov_(
 
     M.lerp_(G, 1.0 - b1)
     torch.lerp(G, M, n_beta, out=N_out)
+    if N_bf16_out is not None:
+        N_bf16_out.copy_(N_out)
 
 
 @torch.no_grad()

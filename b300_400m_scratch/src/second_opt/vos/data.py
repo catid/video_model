@@ -244,9 +244,14 @@ class VOSShardHandle:
         return False
 
     def advise_willneed(self, local_idx: int) -> None:
-        """Issue non-blocking `MADV_WILLNEED` hint for one clip's RGB & mask pages."""
-        if not self._opened or not hasattr(mmap, "MADV_WILLNEED"):
+        """Issue non-blocking `MADV_WILLNEED` hint for one clip's RGB & mask pages (`#670` F3)."""
+        if not hasattr(mmap, "MADV_WILLNEED"):
             return
+        if not self._opened:
+            try:
+                self._ensure_open()
+            except Exception:
+                return
         if local_idx < 0 or local_idx >= self.n_clips or len(self._mmaps) < 2:
             return
         try:
@@ -272,6 +277,7 @@ class VOSMemmapDataset:
         *,
         verify_sha256: bool = False,
         cache_root: str | Path | None = None,
+        eager_open_mmaps: bool = True,
     ) -> None:
         _raise_nofile_limit(65536)
         self.manifest_path = Path(manifest_path).resolve()
@@ -331,6 +337,15 @@ class VOSMemmapDataset:
         self.local_ids = np.asarray(local_ids, dtype=np.int32)
         self.dataset_ids = np.asarray(dataset_ids, dtype=np.int32)
         self.sample_weights = np.asarray(weights, dtype=np.float32)
+
+        # F3 (`#670`): Eagerly open read-only shard mmaps once at init (holds 0 persistent FDs, <50 ms)
+        # so 4-batch MADV_WILLNEED lookahead is live from Step 1 instead of silently no-oping!
+        if eager_open_mmaps:
+            for sh in self.shards:
+                try:
+                    sh._ensure_open()
+                except Exception:
+                    pass
 
     def __len__(self) -> int:
         return int(len(self.shard_ids))
@@ -1863,6 +1878,18 @@ class AsyncVOSBatchPrefetcher:
     def get_target_size(self) -> int | None:
         with self._aug_lock:
             return self._target_hw
+
+    def flush_gpu_queue(self) -> int:
+        """Synchronize and drop staged GPU batches (e.g. before Stage-4 T=16 `occ_aug_prob=0.0` switch)."""
+        dropped = 0
+        while self._gpu_ready_q:
+            _, ev = self._gpu_ready_q.popleft()
+            try:
+                ev.synchronize()
+            except Exception:
+                pass
+            dropped += 1
+        return dropped
 
     def prime(self, count: int | None = None) -> int:
         """Synchronously stage up to `count` (default `gpu_queue_depth`) warm GPU batches before barrier.

@@ -1011,66 +1011,233 @@ def _compute_pointrend_loss_dispatch(
     return (frame_loss * fw).sum() / fw.sum().clamp_min(1.0) * any_valid
 
 
+def _parse_cpulist(spec: str) -> list[int]:
+    cpus: list[int] = []
+    for part in str(spec or "").strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            cpus.extend(range(int(lo_s), int(hi_s) + 1))
+        else:
+            cpus.append(int(part))
+    return cpus
+
+
+def _select_numa_cpus_for_rank(
+    local_rank: int,
+    local_world_size: int,
+    *,
+    allowed_cpus: set[int] | None = None,
+    gpu_cpulists: dict[int, list[int]] | None = None,
+) -> list[int]:
+    """Select disjoint PCIe-local NUMA CPUs for `local_rank` (`#670` F1, strictly non-privileged)."""
+    if allowed_cpus is None:
+        try:
+            allowed_cpus = set(os.sched_getaffinity(0))
+        except Exception:
+            return []
+    if not allowed_cpus or local_world_size <= 1:
+        return sorted(allowed_cpus)
+
+    if gpu_cpulists is None:
+        gpu_cpulists = {}
+        try:
+            import subprocess
+
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"],
+                text=True,
+                timeout=3.0,
+            )
+            vis_env = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+            vis_ids = [int(x.strip()) for x in vis_env.split(",") if x.strip().isdigit()] if vis_env else None
+            phys_map: dict[int, list[int]] = {}
+            for line in out.strip().splitlines():
+                parts = [x.strip() for x in line.split(",")]
+                if len(parts) != 2:
+                    continue
+                g_idx, bus = int(parts[0]), parts[1].lower()
+                if len(bus.split(":")[0]) == 8:
+                    bus = bus[4:]
+                cp_path = Path(f"/sys/bus/pci/devices/{bus}/local_cpulist")
+                if cp_path.is_file():
+                    phys_map[g_idx] = _parse_cpulist(cp_path.read_text())
+            if vis_ids is not None:
+                for lr_i, phys_i in enumerate(vis_ids):
+                    if phys_i in phys_map:
+                        gpu_cpulists[lr_i] = phys_map[phys_i]
+            else:
+                gpu_cpulists = phys_map
+        except Exception:
+            gpu_cpulists = {}
+
+    my_node_cpus = [c for c in gpu_cpulists.get(int(local_rank), []) if c in allowed_cpus]
+    if my_node_cpus:
+        my_key = tuple(sorted(set(my_node_cpus)))
+        peers = sorted(
+            r
+            for r in range(int(local_world_size))
+            if tuple(sorted(set(c for c in gpu_cpulists.get(r, []) if c in allowed_cpus))) == my_key
+        )
+        if not peers or int(local_rank) not in peers:
+            peers = [int(local_rank)]
+        slot = peers.index(int(local_rank))
+        n_peers = len(peers)
+        # Split contiguous ranges cleanly (preserves HT sibling pairs on dual-socket Xeon!)
+        sorted_c = list(my_key)
+        # Group into contiguous blocks (e.g. [0..31], [128..159]) and take slice `slot/n_peers` from each block
+        blocks: list[list[int]] = []
+        for c in sorted_c:
+            if not blocks or c != blocks[-1][-1] + 1:
+                blocks.append([c])
+            else:
+                blocks[-1].append(c)
+        chosen: list[int] = []
+        for blk in blocks:
+            chunk = max(1, len(blk) // n_peers)
+            lo = slot * chunk
+            hi = len(blk) if slot == n_peers - 1 else min(len(blk), (slot + 1) * chunk)
+            chosen.extend(blk[lo:hi])
+        if chosen:
+            return sorted(set(chosen))
+
+    # Uniform disjoint fallback across allowed_cpus
+    all_sorted = sorted(allowed_cpus)
+    chunk = max(1, len(all_sorted) // int(local_world_size))
+    lo = int(local_rank) * chunk
+    hi = len(all_sorted) if int(local_rank) == int(local_world_size) - 1 else min(len(all_sorted), (int(local_rank) + 1) * chunk)
+    return all_sorted[lo:hi] or all_sorted
+
+
+def _pin_rank_cpu_affinity(local_rank: int, local_world_size: int) -> list[int]:
+    """Bind current rank process to its PCIe-local NUMA CPU slice (`#670` F1, non-privileged)."""
+    if local_world_size <= 1 or not hasattr(os, "sched_setaffinity"):
+        return []
+    try:
+        cpus = _select_numa_cpus_for_rank(local_rank, local_world_size)
+        if cpus:
+            os.sched_setaffinity(0, set(cpus))
+        return cpus
+    except Exception:
+        return []
+
+
+def _flush_optimizer_curvature(optimizer: Any) -> int:
+    """Invoke `on_precision_switch()` / `request_refresh()` across all sub-optimizers cleanly."""
+    flushed = 0
+    visited: set[int] = set()
+    stack: list[Any] = [optimizer]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in visited:
+            continue
+        visited.add(id(cur))
+        if hasattr(cur, "on_precision_switch") and callable(cur.on_precision_switch):
+            cur.on_precision_switch()
+            flushed += 1
+        elif hasattr(cur, "request_refresh") and callable(cur.request_refresh):
+            cur.request_refresh()
+            flushed += 1
+        for attr in ("matrix_opt", "aux_opt", "attn_opt", "mlp_opt", "inner", "optimizer", "_optimizer"):
+            sub = getattr(cur, attr, None)
+            if sub is not None:
+                stack.append(sub)
+        subs = getattr(cur, "optimizers", None) or getattr(cur, "sub_optimizers", None)
+        if isinstance(subs, (list, tuple)):
+            stack.extend(subs)
+    return flushed
+
+
+def parse_prog_res_horizon_stages(
+    stages_spec: str,
+    prog_res_frac: float,
+    prog_res_size: int,
+    full_size: int,
+    *,
+    default_t_len: int = 8,
+) -> list[tuple[int, int, float]]:
+    """Parse 2-field `SIZE:FRAC` or 3-field `SIZE:T:FRAC` stages into `(hw, t_len, cum_end_frac)` (`#668`).
+
+    Examples:
+      - `"256:0.15,384:0.35,512:0.50"` -> `[(256, 8, 0.15), (384, 8, 0.50), (512, 8, 1.0)]`
+      - `"256:8:0.15,384:8:0.25,512:8:0.40,512:16:0.20"` -> `[(256, 8, 0.15), (384, 8, 0.40), (512, 8, 0.80), (512, 16, 1.0)]`
+    """
+    full_hw = int(full_size)
+    base_t = int(default_t_len)
+    raw = str(stages_spec or "").strip()
+    if raw:
+        parsed: list[tuple[int, int, float]] = []
+        for tok in raw.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            parts = [x.strip() for x in tok.split(":")]
+            if len(parts) == 2:
+                hw = int(parts[0])
+                t_st = base_t
+                fr = float(parts[1])
+            elif len(parts) == 3:
+                hw = int(parts[0])
+                t_st = int(parts[1])
+                fr = float(parts[2])
+            else:
+                raise ValueError(
+                    f"Invalid --prog-res-stages token {tok!r}; expected 'SIZE:FRAC' or 'SIZE:T:FRAC'"
+                )
+            if hw <= 0 or t_st <= 0 or fr <= 0.0:
+                continue
+            parsed.append((hw, t_st, fr))
+        if parsed:
+            tot_f = sum(fr for _, _, fr in parsed)
+            if tot_f <= 0.0:
+                return [(full_hw, base_t, 1.0)]
+            cum = 0.0
+            out: list[tuple[int, int, float]] = []
+            for idx, (hw, t_st, fr) in enumerate(parsed):
+                cum += fr / tot_f
+                out.append((hw, t_st, 1.0 if idx == len(parsed) - 1 else min(0.999999, cum)))
+            return out
+    pf = float(prog_res_frac or 0.0)
+    ps = int(prog_res_size or full_hw)
+    if pf > 0.0 and ps < full_hw:
+        if pf >= 1.0:
+            return [(ps, base_t, 1.0)]
+        return [(ps, base_t, pf), (full_hw, base_t, 1.0)]
+    return [(full_hw, base_t, 1.0)]
+
+
 def parse_prog_res_stages(
     stages_spec: str,
     prog_res_frac: float,
     prog_res_size: int,
     full_size: int,
 ) -> list[tuple[int, float]]:
-    """Parse 2-stage or 3-stage ProgRes spec into `(hw, cum_end_frac)` stages ending at `(full_size, 1.0)`.
-
-    Examples:
-      - `stages_spec="256:0.15,384:0.35,512:0.50"` -> `[(256, 0.15), (384, 0.50), (512, 1.0)]`
-      - `stages_spec=""`, `prog_res_frac=0.40, prog_res_size=384` -> `[(384, 0.40), (512, 1.0)]`
-      - `stages_spec=""`, `prog_res_frac=0.0` -> `[(512, 1.0)]`
-    """
-    full_hw = int(full_size)
-    raw = str(stages_spec or "").strip()
-    if raw:
-        parsed: list[tuple[int, float]] = []
-        for tok in raw.split(","):
-            tok = tok.strip()
-            if not tok:
-                continue
-            if ":" not in tok:
-                raise ValueError(f"Invalid --prog-res-stages token {tok!r}; expected 'SIZE:FRAC'")
-            s_str, f_str = tok.split(":", 1)
-            hw = int(s_str.strip())
-            fr = float(f_str.strip())
-            if hw <= 0 or fr <= 0.0:
-                continue
-            parsed.append((hw, fr))
-        if parsed:
-            tot_f = sum(fr for _, fr in parsed)
-            if tot_f <= 0.0:
-                return [(full_hw, 1.0)]
-            cum = 0.0
-            out: list[tuple[int, float]] = []
-            for idx, (hw, fr) in enumerate(parsed):
-                cum += fr / tot_f
-                out.append((hw, 1.0 if idx == len(parsed) - 1 else min(0.999999, cum)))
-            return out
-    pf = float(prog_res_frac or 0.0)
-    ps = int(prog_res_size or full_hw)
-    if pf > 0.0 and ps < full_hw:
-        if pf >= 1.0:
-            return [(ps, 1.0)]
-        return [(ps, pf), (full_hw, 1.0)]
-    return [(full_hw, 1.0)]
+    """Parse 2-stage or 3-stage ProgRes spec into `(hw, cum_end_frac)` stages (backward-compatible)."""
+    stages_3d = parse_prog_res_horizon_stages(
+        stages_spec, prog_res_frac, prog_res_size, full_size, default_t_len=8
+    )
+    return [(hw, cum) for hw, _, cum in stages_3d]
 
 
 @dataclass
 class SelfCalibratingStepBudget:
-    """In-loop self-calibrating step budget with rank-0 `dist.broadcast`, pinned stage transitions,
-    and automatic cold-compile JIT exclusion (`#591` / `#612`).
+    """In-loop self-calibrating step budget keyed by `(hw, T, sprint)` with rank-0 `dist.broadcast`,
+    tightened `F5` outlier filtering (`max(450, 2.5*min)`), pinned stage transitions, & Check-3 Stage-4 `T=16` (`#591/#612/#668/#670`).
     """
 
     target_budget_s: float = 598.0
-    stages: list[tuple[int, float]] = None  # type: ignore[assignment]
+    stages: list[Any] = None  # type: ignore[assignment]
     fp8_cooldown_frac: float = 0.10
     bf16_cooldown_slowdown: float = 1.045
+    sprint_dense_cooldown_frac: float = 0.0
+    sprint_dense_slowdown: float = 1.18
+    is_asym_kv: bool = False
+    is_sprint: bool = False
     check1_step: int = 25
     check2_offset_steps: int = 15
+    check3_offset_steps: int = 10
     entry_steps_per_stage: int = 6
     jit_spike_mult: float = 2.5
 
@@ -1078,77 +1245,151 @@ class SelfCalibratingStepBudget:
     final_total_steps: int | None = None
     check1_done: bool = False
     check2_done: bool = False
-    _step_records: list[tuple[int, int, float, int]] = field(default_factory=list)
-    _stage_counts: dict[int, int] = field(default_factory=dict)
-    _steady_ms_by_hw: dict[int, list[float]] = field(default_factory=dict)
+    check3_done: bool = False
+    _stages_3d: list[tuple[int, int, float]] = field(default_factory=list)
+    _step_records: list[tuple[int, tuple[int, int, int], float, int]] = field(default_factory=list)
+    _stage_counts: dict[tuple[int, int, int], int] = field(default_factory=dict)
+    _steady_ms_by_key: dict[tuple[int, int, int], list[float]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.stages:
             self.stages = [(512, 1.0)]
+        norm: list[tuple[int, int, float]] = []
+        for item in self.stages:
+            if len(item) == 3:
+                norm.append((int(item[0]), int(item[1]), float(item[2])))
+            else:
+                norm.append((int(item[0]), 8, float(item[1])))
+        self._stages_3d = norm
 
     @staticmethod
     def _res_prior_ratio(hw_from: int, hw_to: int) -> float:
         if hw_from == hw_to or hw_from <= 0 or hw_to <= 0:
             return 1.0
-        # Empirical B300 step-time scaling across 256 / 384 / 512 (calibrated for 3:1 GDN2 + S4-S7, `#621`)
-        table = {(256, 384): 1.25, (384, 512): 1.42, (256, 512): 1.78}
+        # Empirical B300 step-time scaling after F1-F5 (`#670`)
+        table = {(256, 384): 1.16, (384, 512): 1.58, (256, 512): 1.84}
         if (hw_from, hw_to) in table:
             return table[(hw_from, hw_to)]
         return float((float(hw_to) / float(hw_from)) ** 1.15)
 
+    def _stage_prior_ratio(self, from_hw_t: tuple[int, int], to_hw_t: tuple[int, int]) -> float:
+        r_sp = self._res_prior_ratio(from_hw_t[0], to_hw_t[0])
+        t_from, t_to = int(from_hw_t[1]), int(to_hw_t[1])
+        if t_from == t_to or t_from <= 0 or t_to <= 0:
+            r_t = 1.0
+        elif t_from == 8 and t_to == 16:
+            if self.is_sprint:
+                r_t = 1.62
+            elif self.is_asym_kv:
+                r_t = 1.74
+            else:
+                r_t = 2.00
+        else:
+            r_t = float((float(t_to) / float(t_from)) ** 0.95)
+        return r_sp * r_t
+
     def stage_fracs(self) -> list[tuple[int, float]]:
         out: list[tuple[int, float]] = []
         prev = 0.0
-        for hw, cum in self.stages:
+        for hw, _, cum in self._stages_3d:
             out.append((hw, max(0.0, float(cum) - prev)))
             prev = float(cum)
         return out
 
-    def record_step(self, step: int, target_hw: int, step_ms: float) -> None:
-        """Record one completed step's wall time and resolution for active-compute vs compile-JIT separation."""
-        hw = int(target_hw)
-        ms = max(0.0, float(step_ms))
-        cnt = self._stage_counts.get(hw, 0) + 1
-        self._stage_counts[hw] = cnt
-        self._step_records.append((int(step), hw, ms, cnt))
-        if cnt > self.entry_steps_per_stage:
-            self._steady_ms_by_hw.setdefault(hw, []).append(ms)
+    def stage_fracs_3d(self) -> list[tuple[int, int, float]]:
+        out: list[tuple[int, int, float]] = []
+        prev = 0.0
+        for hw, t_st, cum in self._stages_3d:
+            out.append((hw, t_st, max(0.0, float(cum) - prev)))
+            prev = float(cum)
+        return out
 
-    def steady_ms_for_hw(self, target_hw: int, *, default_ms: float = 150.0, window: int = 15) -> float:
-        """Return robust median steady step time (ms) for resolution `target_hw`, excluding compile spikes."""
-        hw = int(target_hw)
-        samples = self._steady_ms_by_hw.get(hw, [])
+    def record_step(
+        self,
+        step: int,
+        target_hw: int,
+        step_ms: float,
+        *,
+        target_t: int = 8,
+        sprint_active: bool = False,
+    ) -> None:
+        """Record one completed step's wall time and `(hw, T, sprint)` key for active vs JIT separation."""
+        key = (int(target_hw), int(target_t), 1 if sprint_active else 0)
+        ms = max(0.0, float(step_ms))
+        cnt = self._stage_counts.get(key, 0) + 1
+        self._stage_counts[key] = cnt
+        self._step_records.append((int(step), key, ms, cnt))
+        if cnt > self.entry_steps_per_stage:
+            self._steady_ms_by_key.setdefault(key, []).append(ms)
+
+    @staticmethod
+    def _robust_median(samples: list[float]) -> float:
+        """Tightened `#670` F5 outlier filter: excludes warm recompiles & CG spikes (`> max(450, 2.5*min)`)."""
+        min_s = min(samples)
+        cap_ms = max(450.0, 2.5 * float(min_s))
+        clean = [x for x in samples if x <= cap_ms]
+        use = sorted(clean if clean else samples)
+        return float(use[len(use) // 2])
+
+    def steady_ms_for_key(
+        self,
+        target_hw: int,
+        target_t: int = 8,
+        *,
+        sprint_active: bool | None = None,
+        default_ms: float = 150.0,
+        window: int = 15,
+    ) -> float:
+        """Return robust median steady step time (ms) for `(target_hw, target_t, sprint_active)`."""
+        hw, t_i = int(target_hw), int(target_t)
+        if sprint_active is not None:
+            keys = [(hw, t_i, 1 if sprint_active else 0)]
+        else:
+            keys = [k for k in self._steady_ms_by_key if k[0] == hw and k[1] == t_i]
+            if not keys:
+                keys = [(hw, t_i, 0), (hw, t_i, 1)]
+        samples: list[float] = []
+        for k in keys:
+            samples.extend(self._steady_ms_by_key.get(k, []))
         if samples:
             tail = samples[max(0, len(samples) - max(1, int(window))) :]
-            # Filter any extreme mid-run lazy-JIT outlier (>2.5s) if smaller samples exist
-            clean = [x for x in tail if x <= 2500.0]
-            use = sorted(clean if clean else tail)
-            return float(use[len(use) // 2])
-        all_hw = [ms for _, h, ms, _ in self._step_records if h == hw]
+            return self._robust_median(tail)
+        all_k = [
+            ms
+            for _, k, ms, _ in self._step_records
+            if k[0] == hw and k[1] == t_i and (sprint_active is None or k[2] == (1 if sprint_active else 0))
+        ]
+        if all_k:
+            return self._robust_median(all_k)
+        return float(default_ms)
+
+    def steady_ms_for_hw(self, target_hw: int, *, default_ms: float = 150.0, window: int = 15) -> float:
+        """Backward-compatible wrapper returning robust steady step time (ms) for `target_hw`."""
+        hw = int(target_hw)
+        samples: list[float] = []
+        for k, vals in self._steady_ms_by_key.items():
+            if k[0] == hw:
+                samples.extend(vals)
+        if samples:
+            tail = samples[max(0, len(samples) - max(1, int(window))) :]
+            return self._robust_median(tail)
+        all_hw = [ms for _, k, ms, _ in self._step_records if k[0] == hw]
         if all_hw:
-            clean = [x for x in all_hw if x <= 2500.0]
-            use = sorted(clean if clean else all_hw)
-            return float(use[len(use) // 2])
+            return self._robust_median(all_hw)
         return float(default_ms)
 
     def compute_active_and_jit(self) -> tuple[float, float]:
-        """Split total recorded wall time into `(active_compute_s, compile_jit_s)` (`#612`).
-
-        Clamps resolution-entry compile spikes (`step <= 2` or within `entry_steps_per_stage` of a
-        resolution switch when `step_ms > max(350ms, 2.5 * steady_ms)`) and extreme mid-run lazy-JIT
-        outliers (`step_ms > max(2000ms, 5.0 * steady_ms)`) to `steady_ms` active compute, charging
-        the excess cleanly to `compile_jit_s`.
-        """
+        """Split total recorded wall time into `(active_compute_s, compile_jit_s)` (`#612`/`#668`)."""
         if not self._step_records:
             return 0.0, 0.0
-        steady_cache: dict[int, float] = {}
+        steady_cache: dict[tuple[int, int, int], float] = {}
         active_ms = 0.0
         jit_ms = 0.0
-        for st, hw, ms, cnt in self._step_records:
-            st_ms = steady_cache.get(hw)
+        for st, key, ms, cnt in self._step_records:
+            st_ms = steady_cache.get(key)
             if st_ms is None:
-                st_ms = self.steady_ms_for_hw(hw, default_ms=200.0)
-                steady_cache[hw] = st_ms
+                st_ms = self.steady_ms_for_key(key[0], key[1], sprint_active=bool(key[2]), default_ms=200.0)
+                steady_cache[key] = st_ms
             is_entry = (st <= 2) or (cnt <= self.entry_steps_per_stage)
             if is_entry and ms > max(350.0, self.jit_spike_mult * st_ms):
                 active_ms += st_ms
@@ -1169,35 +1410,45 @@ class SelfCalibratingStepBudget:
         min_steps: int = 60,
     ) -> tuple[int, list[int]]:
         """Estimate preliminary `(total_steps, stage_end_steps)` at Check 1 (rank 0)."""
+        s1_hw, s1_t, _ = self._stages_3d[0]
         if elapsed_wall_s is None:
             elapsed_wall_s, _ = self.compute_active_and_jit()
         if ms_s1 is None:
-            ms_s1 = self.steady_ms_for_hw(self.stages[0][0], default_ms=150.0)
+            ms_s1 = self.steady_ms_for_key(s1_hw, s1_t, default_ms=150.0)
         s1_s = max(1e-4, float(ms_s1) / 1000.0)
-        s1_hw = self.stages[0][0]
         actual_warmup_s = max(0.0, float(elapsed_wall_s) - float(step) * s1_s)
-        # Never let a residual warmup outlier starve >15% of active compute budget
         capped_warmup_s = min(actual_warmup_s, min(15.0, float(self.target_budget_s) * 0.15))
         steady_budget_s = max(5.0, float(self.target_budget_s) - capped_warmup_s)
 
-        fracs = self.stage_fracs()
+        fracs = self.stage_fracs_3d()
         eff_step_s = 0.0
-        for idx, (hw, fr) in enumerate(fracs):
-            st_s = s1_s * self._res_prior_ratio(s1_hw, hw)
-            if idx == len(fracs) - 1 and self.fp8_cooldown_frac > 0.0:
+        for idx, (hw, t_st, fr) in enumerate(fracs):
+            st_s = s1_s * self._stage_prior_ratio((s1_hw, s1_t), (hw, t_st))
+            if idx == len(fracs) - 1:
+                f_sp = min(fr, float(self.sprint_dense_cooldown_frac)) if self.is_sprint else 0.0
                 f_cd = min(fr, float(self.fp8_cooldown_frac))
-                eff_step_s += (fr - f_cd) * st_s + f_cd * st_s * float(self.bf16_cooldown_slowdown)
+                # Account for SPRINT->Dense + FP8->BF16 cooldown on final stage
+                base_part = max(0.0, fr - max(f_sp, f_cd))
+                sp_only = max(0.0, f_sp - f_cd)
+                both_part = min(f_sp, f_cd)
+                cd_only = max(0.0, f_cd - f_sp)
+                eff_step_s += (
+                    base_part * st_s
+                    + sp_only * st_s * float(self.sprint_dense_slowdown)
+                    + cd_only * st_s * float(self.bf16_cooldown_slowdown)
+                    + both_part * st_s * float(self.sprint_dense_slowdown) * float(self.bf16_cooldown_slowdown)
+                )
             else:
                 eff_step_s += fr * st_s
 
         est_total = max(int(min_steps), int(math.floor(steady_budget_s / max(1e-4, eff_step_s))))
         ends: list[int] = []
-        for idx, (_, cum) in enumerate(self.stages):
-            if idx == len(self.stages) - 1:
+        for idx, (_, _, cum) in enumerate(self._stages_3d):
+            if idx == len(self._stages_3d) - 1:
                 ends.append(est_total)
             else:
                 e_st = max(step + 1 if idx == 0 else (ends[-1] + 1), int(round(est_total * cum)))
-                ends.append(min(est_total - (len(self.stages) - 1 - idx), e_st))
+                ends.append(min(est_total - (len(self._stages_3d) - 1 - idx), e_st))
         self.stage_end_steps = ends
         self.check1_done = True
         return est_total, ends
@@ -1208,22 +1459,79 @@ class SelfCalibratingStepBudget:
         step: int,
         elapsed_wall_s: float | None = None,
         ms_final: float | None = None,
+        stage_idx: int | None = None,
     ) -> int:
-        """Lock exact `final_total_steps` once running in the final `512^2` stage (rank 0)."""
+        """Lock `final_total_steps` once running at full `512^2` spatial resolution (rank 0)."""
         if elapsed_wall_s is None:
             elapsed_wall_s, _ = self.compute_active_and_jit()
+        idx_c2 = (len(self._stages_3d) - 1) if stage_idx is None else int(stage_idx)
+        c2_hw, c2_t, _ = self._stages_3d[idx_c2]
         if ms_final is None:
-            ms_final = self.steady_ms_for_hw(self.stages[-1][0], default_ms=180.0)
+            ms_final = self.steady_ms_for_key(c2_hw, c2_t, default_ms=180.0)
         t_rem = max(0.0, float(self.target_budget_s) - float(elapsed_wall_s))
         s2_s = max(1e-4, float(ms_final) / 1000.0)
-        final_stage_frac = self.stage_fracs()[-1][1]
+
+        fracs = self.stage_fracs_3d()
+        rem_frac = sum(fr for _, _, fr in fracs[idx_c2:])
+        eff_rem_s = 0.0
+        for j in range(idx_c2, len(fracs)):
+            hw_j, t_j, fr_j = fracs[j]
+            rel_f = fr_j / max(1e-4, rem_frac)
+            st_s = s2_s * self._stage_prior_ratio((c2_hw, c2_t), (hw_j, t_j))
+            if j == len(fracs) - 1:
+                f_sp = min(rel_f, float(self.sprint_dense_cooldown_frac) / max(1e-4, rem_frac)) if self.is_sprint else 0.0
+                f_cd = min(rel_f, float(self.fp8_cooldown_frac) / max(1e-4, rem_frac))
+                base_part = max(0.0, rel_f - max(f_sp, f_cd))
+                sp_only = max(0.0, f_sp - f_cd)
+                cd_only = max(0.0, f_cd - f_sp)
+                both_part = min(f_sp, f_cd)
+                eff_rem_s += (
+                    base_part * st_s
+                    + sp_only * st_s * float(self.sprint_dense_slowdown)
+                    + cd_only * st_s * float(self.bf16_cooldown_slowdown)
+                    + both_part * st_s * float(self.sprint_dense_slowdown) * float(self.bf16_cooldown_slowdown)
+                )
+            else:
+                eff_rem_s += rel_f * st_s
+
+        rem_steps = int(math.floor(t_rem / max(1e-4, eff_rem_s)))
+        self.final_total_steps = max(step, step + rem_steps)
+        if self.stage_end_steps:
+            # Update stage boundaries for remaining stages proportionally if a Stage-4 T=16 follows
+            if idx_c2 < len(self._stages_3d) - 1:
+                prev_cum = 0.0 if idx_c2 == 0 else self._stages_3d[idx_c2 - 1][2]
+                rem_total_c = max(1e-4, 1.0 - prev_cum)
+                for j in range(idx_c2, len(self._stages_3d) - 1):
+                    rel_cum = (self._stages_3d[j][2] - prev_cum) / rem_total_c
+                    e_j = max(step + 1, int(round(step + rem_steps * rel_cum)))
+                    self.stage_end_steps[j] = min(self.final_total_steps - (len(self._stages_3d) - 1 - j), e_j)
+            self.stage_end_steps[-1] = self.final_total_steps
+        self.check2_done = True
+        return self.final_total_steps
+
+    def update_check3(
+        self,
+        *,
+        step: int,
+        elapsed_wall_s: float | None = None,
+        ms_t16: float | None = None,
+    ) -> int:
+        """Re-lock exact `final_total_steps` 10 steps into Stage-4 `T=16` using empirical `T=16` step time (`#668`)."""
+        f_hw, f_t, _ = self._stages_3d[-1]
+        if elapsed_wall_s is None:
+            elapsed_wall_s, _ = self.compute_active_and_jit()
+        if ms_t16 is None:
+            ms_t16 = self.steady_ms_for_key(f_hw, f_t, default_ms=280.0)
+        t_rem = max(0.0, float(self.target_budget_s) - float(elapsed_wall_s))
+        s_t16 = max(1e-4, float(ms_t16) / 1000.0)
+        final_stage_frac = self.stage_fracs_3d()[-1][2]
         cd_share = min(1.0, float(self.fp8_cooldown_frac) / max(1e-4, final_stage_frac))
-        eff_s = (1.0 - cd_share) * s2_s + cd_share * s2_s * float(self.bf16_cooldown_slowdown)
+        eff_s = (1.0 - cd_share) * s_t16 + cd_share * s_t16 * float(self.bf16_cooldown_slowdown)
         rem_steps = int(math.floor(t_rem / max(1e-4, eff_s)))
         self.final_total_steps = max(step, step + rem_steps)
         if self.stage_end_steps:
             self.stage_end_steps[-1] = self.final_total_steps
-        self.check2_done = True
+        self.check3_done = True
         return self.final_total_steps
 
 
@@ -1231,10 +1539,10 @@ def warmup_prefetcher_pre_barrier(
     prefetcher: Any,
     ctx: DistContext,
 ) -> None:
-    """Prime 2 warm GPU batches BEFORE `dist.barrier()` / `seg_wall_start` (`#591`, zero data discarded)."""
+    """Prime full `gpu_queue_depth` (`3`) warm GPU batches BEFORE `dist.barrier()` (`#591`/`#670` F3)."""
     if prefetcher is not None:
         if hasattr(prefetcher, "prime") and callable(prefetcher.prime):
-            prefetcher.prime(2)
+            prefetcher.prime()
         elif hasattr(prefetcher, "_build_gpu_batch_async") and callable(prefetcher._build_gpu_batch_async):
             if getattr(prefetcher, "_prefetched", None) is None:
                 warm = prefetcher._build_gpu_batch_async(block=True)
@@ -2597,6 +2905,8 @@ class _PendingVOSStep:
     update_rms_tensor: torch.Tensor | None
     opt_resolver: Callable[[], dict[str, float]]
     target_hw: int = 512
+    target_t: int = 8
+    sprint_active: bool = False
 
 
 # =============================================================================
@@ -2942,6 +3252,20 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         default=0.25,
         help="Gen 6: Sampled-point PointRend BCE loss weight when model emits point_logits (default: 0.25; 0 disables)",
     )
+    p.add_argument(
+        "--unc-weight",
+        "--unc-loss-weight",
+        dest="unc_weight",
+        type=float,
+        default=0.15,
+        help="Gen 7 (#667): Boundary-weighted FocalBCE uncertainty weight for DecoderIterCorr2Pass unc_logits (0 disables)",
+    )
+    p.add_argument(
+        "--pass1-aux-weight",
+        type=float,
+        default=0.25,
+        help="Gen 7 (#667): Lightweight s=4 supervision weight for DecoderIterCorr2Pass pass1_mask_logits_s4 (0 disables)",
+    )
     p.add_argument("--prompt-recon-weight", type=float, default=0.05)
     p.add_argument("--aux-loss-weight", type=float, default=0.0)
     p.add_argument(
@@ -3102,6 +3426,52 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Disable FP8Linear (BF16 cooldown) during final fraction of steps (e.g. 0.10; 0.0 keeps FP8 throughout)",
     )
+    # Gen 7 (`#668` / `#674` / `#676`): cuDNN FP8 SDPA, SPRINT-VOS, & Real+Synth Stage-4 T=16
+    p.add_argument(
+        "--fp8-sdpa",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 7: Enable opt-in cuDNN FP8 SDPA inside FlashAttention3D (strictly NO RMSNorm2D; auto-disabled in BF16 CD/eval)",
+    )
+    p.add_argument(
+        "--sprint-dense-cooldown-frac",
+        type=float,
+        default=0.20,
+        help="Gen 7: Final fraction of steps to run SPRINT-VOS models in 100%% dense mode (default: 0.20)",
+    )
+    p.add_argument(
+        "--sprint-keep-ratio",
+        type=float,
+        default=None,
+        help="Gen 7: Optional override for SPRINT-VOS t>0 kept token fraction (default: preset 0.50)",
+    )
+    p.add_argument(
+        "--t16-manifest",
+        "--t16-real-manifest",
+        dest="t16_manifest",
+        type=str,
+        default="",
+        help="Gen 7: Optional real native forward-only T=16 manifest (e.g. train_manifest_v7_t16_real.json) for Stage-4 T=16",
+    )
+    p.add_argument(
+        "--t16-real-mix-prob",
+        type=float,
+        default=0.70,
+        help="Gen 7 (#674): Probability of sampling a real native T=16 batch vs GPU Synthetic-T16 in Stage 4 (default: 0.70)",
+    )
+    p.add_argument(
+        "--synthetic-t16-mode",
+        type=str,
+        default="gen7_safe",
+        choices=["gen7_safe", "default_r7", "balanced_eval_density", "hard_reappear", "t12_fast"],
+        help="Gen 7: GPU Synthetic-T16 clip mixture preset (reversed clean_long capped <=0.15 per #674 Rule #1)",
+    )
+    p.add_argument(
+        "--t16-occ-aug-prob",
+        type=float,
+        default=0.0,
+        help="Gen 7: T=8 occ_aug_prob applied to Stage-4 T=16 source clips (default: 0.0 to avoid double-stacking gaps)",
+    )
 
     # Training horizon, iso-time calibration & evaluation cadence
     p.add_argument("--steps", type=int, default=1000)
@@ -3135,6 +3505,7 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
 
 def train_vos(args: argparse.Namespace) -> TrainResult:
     os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+    os.environ.setdefault("TORCH_INDUCTOR_COMPILE_THREADS", "4")
     try:
         soft_nofile, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
         target_nofile = min(hard_nofile, 65536) if hard_nofile > 0 else 65536
@@ -3143,11 +3514,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
     except Exception:
         pass
     ctx = setup_distributed()
+    if ctx.world_size > 1:
+        local_ws = int(os.environ.get("LOCAL_WORLD_SIZE", str(ctx.world_size)))
+        pinned_cpus = _pin_rank_cpu_affinity(ctx.local_rank, local_ws)
+        if ctx.is_main and pinned_cpus:
+            print(f"[init] F1 NUMA CPU affinity pinned: rank0 -> {len(pinned_cpus)} CPUs ({pinned_cpus[0]}..{pinned_cpus[-1]})", flush=True)
     run_dir = Path(args.output_dir) / args.run_name
     metrics_path = run_dir / "metrics.jsonl"
     summary_path = run_dir / "summary.json"
 
     prefetcher: AsyncVOSBatchPrefetcher | SyntheticVOSPrefetcher | None = None
+    real_t16_prefetcher: AsyncVOSBatchPrefetcher | None = None
     optimizer: ManagedOptimizer | None = None
     raw_model: nn.Module | None = None
     trunk_opt_pending = False
@@ -3361,12 +3738,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         prog_res_frac = float(getattr(args, "prog_res_frac", 0.0))
         prog_res_size = int(getattr(args, "prog_res_size", 384))
         prog_res_stages_str = str(getattr(args, "prog_res_stages", "") or "").strip()
-        prog_stages = parse_prog_res_stages(prog_res_stages_str, prog_res_frac, prog_res_size, clip_h)
-        has_prog_res = any(hw < clip_h for hw, _ in prog_stages)
+        prog_stages_3d = parse_prog_res_horizon_stages(
+            prog_res_stages_str, prog_res_frac, prog_res_size, clip_h, default_t_len=clip_t
+        )
+        prog_stages = [(hw, cum) for hw, _, cum in prog_stages_3d]
+        has_prog_res = any(hw < clip_h for hw, _, _ in prog_stages_3d)
+        has_t16_stage = any(t_st > clip_t for _, t_st, _ in prog_stages_3d)
         fov_norm_flag = getattr(args, "fov_norm_rope", None)
         use_fov_norm_rope = bool(fov_norm_flag) if fov_norm_flag is not None else has_prog_res
 
         extra_model_kwargs = json.loads(args.model_kwargs) if args.model_kwargs.strip() else {}
+        model_cfg_fields = set(getattr(VOSModelConfig, "__dataclass_fields__", {}).keys())
         if "film_mode" not in extra_model_kwargs and getattr(args, "film_mode", "auto") != "auto":
             extra_model_kwargs["film_mode"] = args.film_mode
         if "drop_path_rate" not in extra_model_kwargs and float(getattr(args, "drop_path", 0.0)) > 0.0:
@@ -3375,6 +3757,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             extra_model_kwargs["fov_norm_rope"] = True
         if "occ_detach_trunk" not in extra_model_kwargs and bool(getattr(args, "occ_detach_trunk", False)):
             extra_model_kwargs["occ_detach_trunk"] = True
+        req_fp8_sdpa = bool(getattr(args, "fp8_sdpa", False))
+        if req_fp8_sdpa and "use_fp8_sdpa" in model_cfg_fields and "use_fp8_sdpa" not in extra_model_kwargs:
+            extra_model_kwargs["use_fp8_sdpa"] = True
+        sprint_kr_arg = getattr(args, "sprint_keep_ratio", None)
+        if sprint_kr_arg is not None and "sprint_keep_ratio" in model_cfg_fields and "sprint_keep_ratio" not in extra_model_kwargs:
+            extra_model_kwargs["sprint_keep_ratio"] = float(sprint_kr_arg)
         hyena_backend = args.hyena_backend
         if hyena_backend == "auto":
             hyena_backend = "triton" if ctx.device.type == "cuda" else "pytorch"
@@ -3390,6 +3778,34 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         broadcast_model_state(raw_model, src=0)
 
         model_cfg: VOSModelConfig = raw_model.config
+        if req_fp8_sdpa:
+            # Defensively enable cuDNN FP8 SDPA on FlashAttention3D modules (strictly NO RMSNorm2D!)
+            _fp8_sdpa_enabled_n = 0
+            try:
+                from second_opt.vos import attention_3d as _a3d_mod
+
+                _en_fn = getattr(_a3d_mod, "enable_cudnn_fp8_sdpa", None) or getattr(_a3d_mod, "set_fp8_sdpa_enabled", None)
+                if callable(_en_fn):
+                    _en_fn(raw_model, True)
+                    _fp8_sdpa_enabled_n = 1
+            except Exception:
+                pass
+            if _fp8_sdpa_enabled_n == 0:
+                try:
+                    from second_opt.vos import cudnn_fp8_sdpa as _cfp8_mod  # type: ignore[import-not-found]
+
+                    if hasattr(_cfp8_mod, "enable_cudnn_fp8_sdpa"):
+                        _cfp8_mod.enable_cudnn_fp8_sdpa(raw_model, enabled=True)
+                        _fp8_sdpa_enabled_n = 1
+                except Exception:
+                    pass
+            if _fp8_sdpa_enabled_n == 0:
+                for _m in raw_model.modules():
+                    if hasattr(_m, "use_fp8_sdpa"):
+                        setattr(_m, "use_fp8_sdpa", True)
+                        _fp8_sdpa_enabled_n += 1
+            if ctx.is_main:
+                print(f"[init] Gen 7 --fp8-sdpa requested (applied_hooks={_fp8_sdpa_enabled_n})", flush=True)
 
         # Gen 4 Blackwell FP8/MXFP8 trunk conversion MUST occur BEFORE partition/DDP/EMA!
         fp8_enabled = bool(getattr(args, "fp8_linear", False))
@@ -3511,9 +3927,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             if args.bf16_allreduce is not None
             else (args.dtype == "bf16" and ctx.device.type == "cuda")
         )
-        # Auto-disable DDP static_graph whenever model.no_sync() will execute (`#575` A4 / `#591` crash guard!)
+        # Auto-disable DDP static_graph whenever model.no_sync() OR SPRINT sparse->dense switch will execute (`#575/#591/#668`!)
         will_use_no_sync = (int(args.grad_accum) > 1) or (int(args.profile_allreduce_every) > 0)
-        eff_static_graph = bool(args.static_graph) and (not will_use_no_sync)
+        has_sprint_vos = bool(getattr(raw_model, "sprint_fusion", None) is not None)
+        eff_static_graph = bool(args.static_graph) and (not will_use_no_sync) and (not has_sprint_vos)
+        if has_sprint_vos and bool(args.static_graph) and ctx.is_main:
+            print("[init] DDP static_graph forced False for SPRINT-VOS sparse->dense cooldown transition", flush=True)
         model: nn.Module = raw_model
         if ctx.is_distributed:
             ddp_kwargs: dict[str, Any] = {
@@ -3664,6 +4083,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         pointrend_weight = float(getattr(args, "pointrend_weight", 0.25))
         if pointrend_weight > 0.0 and "pointrend_weight" in loss_sig:
             criterion_kwargs["pointrend_weight"] = pointrend_weight
+        unc_weight = float(getattr(args, "unc_weight", 0.15))
+        if unc_weight > 0.0 and "unc_weight" in loss_sig:
+            criterion_kwargs["unc_weight"] = unc_weight
+        pass1_aux_weight = float(getattr(args, "pass1_aux_weight", 0.25))
+        if pass1_aux_weight > 0.0 and "pass1_aux_weight" in loss_sig:
+            criterion_kwargs["pass1_aux_weight"] = pass1_aux_weight
         base_criterion = VOSLoss(**criterion_kwargs)
         aux_loss_start = float(args.aux_loss_weight)
         aux_loss_min = float(getattr(args, "aux_loss_min_weight", -1.0))
@@ -3697,6 +4122,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         criterion_fwd_sig = inspect.signature(criterion.forward).parameters
         criterion_accepts_corr_aux = "corr_aux_dict" in criterion_fwd_sig
         criterion_accepts_pointrend = "point_logits" in criterion_fwd_sig and "point_coords" in criterion_fwd_sig
+        criterion_accepts_iter_corr = ("unc_logits" in criterion_fwd_sig) and ("pass1_mask_logits_s4" in criterion_fwd_sig)
         occ_gate_sweep = parse_occ_gate_sweep(str(getattr(args, "occ_gate_sweep", "") or ""))
         occ_joint_gamma_sweep = _parse_positive_float_list(str(getattr(args, "occ_joint_gamma_sweep", "") or ""))
         eval_viterbi = bool(getattr(args, "eval_viterbi", False))
@@ -3739,7 +4165,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             else {}
         )
 
-        def _apply_stage_aug_guards(target_hw_val: int) -> None:
+        def _apply_stage_aug_guards(target_hw_val: int, target_t_val: int = 8) -> None:
             if prefetcher is None:
                 return
             if hasattr(prefetcher, "set_target_size"):
@@ -3749,6 +4175,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             upd: dict[str, Any] = {}
             is_low_res = target_hw_val < clip_h
             is_256 = target_hw_val <= 256
+            if target_t_val > clip_t:
+                # Stage-4 T=16 (`#668`): disable T=8 occ_aug_v2 on source clips to prevent double-stacking gaps!
+                upd["occ_aug_prob"] = float(getattr(args, "t16_occ_aug_prob", 0.0))
             if base_tiny_zoom > 0.0:
                 upd["tiny_zoom_prob"] = 0.0 if is_low_res else base_tiny_zoom
             if base_tiny_zoom_in > 0.0 and "tiny_zoom_in_prob" in set_aug_sig:
@@ -3760,7 +4189,72 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             if upd:
                 prefetcher.set_aug_probs(**upd)
 
-        _apply_stage_aug_guards(prog_stages[0][0])
+        _apply_stage_aug_guards(prog_stages_3d[0][0], prog_stages_3d[0][1])
+
+        # Gen 7 Stage-4 Real+Synth T=16 adapter (`#668` / `#674` Laws #1 & #2)
+        t16_adapter: Any | None = None
+        t16_manifest_arg = str(getattr(args, "t16_manifest", "") or "").strip()
+        t16_real_mix_prob = float(getattr(args, "t16_real_mix_prob", 0.70))
+        t16_occ_aug_prob = float(getattr(args, "t16_occ_aug_prob", 0.0))
+        synth_t16_mode = str(getattr(args, "synthetic_t16_mode", "gen7_safe") or "gen7_safe")
+        if has_t16_stage:
+            from second_opt.vos.synthetic_t16 import (
+                SyntheticT16BatchAdapter,
+                validate_mxfp8_t16_geometry,
+            )
+
+            n_pref = int(getattr(model_cfg, "delta_num_anchors", 4)) + int(getattr(model_cfg, "num_registers", 4))
+            for st_hw, st_t, _ in prog_stages_3d:
+                if st_t > clip_t:
+                    validate_mxfp8_t16_geometry(
+                        int(args.micro_batch_size),
+                        int(st_hw),
+                        int(st_t),
+                        patch_size=int(getattr(model_cfg, "patch_size", 16)),
+                        n_prefix=n_pref,
+                        fp8_enabled=fp8_enabled,
+                    )
+            if (not args.synthetic_smoke) and t16_manifest_arg and t16_real_mix_prob > 0.0:
+                t16_path = Path(t16_manifest_arg).expanduser()
+                if t16_path.is_file():
+                    t16_ds = VOSMemmapDataset(t16_path, verify_sha256=False, cache_root=args.cache_root)
+                    t16_ds_weights = resolve_dataset_sampling_weights(
+                        args.dataset_weights, dataset_counts=t16_ds.dataset_counts()
+                    )
+                    t16_loader = DistributedVOSLoader(
+                        t16_ds,
+                        args.micro_batch_size,
+                        rank=ctx.rank,
+                        world_size=ctx.world_size,
+                        seed=int(args.seed) + 77,
+                        shuffle=True,
+                        dataset_sampling_weights=t16_ds_weights,
+                        num_threads=int(args.num_loader_threads),
+                    )
+                    t16_pf_kw: dict[str, Any] = {
+                        "dtype": input_dtype,
+                        "training": True,
+                        "augment": bool(args.augment),
+                        "n_slots": 8,
+                        "gpu_queue_depth": 2,
+                        "occ_aug_prob": t16_occ_aug_prob,
+                    }
+                    real_t16_prefetcher = AsyncVOSBatchPrefetcher(t16_loader, ctx.device, **t16_pf_kw)
+                    if ctx.is_main:
+                        print(
+                            f"[init] Gen 7 Stage-4 Real+Synth T=16 ready: real={t16_path.name} "
+                            f"({len(t16_ds)} clips, mix={t16_real_mix_prob:.2f}) + synth={synth_t16_mode} (clean_long<=0.15)",
+                            flush=True,
+                        )
+            t16_adapter = SyntheticT16BatchAdapter(
+                config=synth_t16_mode,
+                real_t16_prefetcher=real_t16_prefetcher,
+                real_t16_mix_prob=t16_real_mix_prob,
+                use_second_batch=False,
+                seed=int(args.seed),
+                rank=ctx.rank,
+                enforce_clean_long_cap=True,
+            )
 
         zclip: GPUZClip | FusedGPUZClip | None
         zclip_pass1_fused = False
@@ -4140,12 +4634,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 f"grad_accum={args.grad_accum}, ema_prox={ema_prox_gamma}, can_ema={can_overlap_ema})",
                 flush=True,
             )
+        sprint_cd_frac = float(getattr(args, "sprint_dense_cooldown_frac", 0.20) or 0.0) if has_sprint_vos else 0.0
         self_calib_budget_s = float(getattr(args, "self_calibrate_budget", 0.0) or 0.0)
         self_calib = (
             SelfCalibratingStepBudget(
                 target_budget_s=max(10.0, self_calib_budget_s - 2.0),
-                stages=prog_stages,
+                stages=prog_stages_3d,
                 fp8_cooldown_frac=fp8_cooldown_frac if fp8_enabled else 0.0,
+                sprint_dense_cooldown_frac=sprint_cd_frac,
+                is_asym_kv=bool(getattr(model_cfg, "asym_kv_pool", False)),
+                is_sprint=has_sprint_vos,
             )
             if self_calib_budget_s > 0.0
             else None
@@ -4155,10 +4653,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             if self_calib is not None
             else SelfCalibratingStepBudget(
                 target_budget_s=max(10.0, float(args.time_budget_s or 600.0)),
-                stages=prog_stages,
+                stages=prog_stages_3d,
                 fp8_cooldown_frac=fp8_cooldown_frac if fp8_enabled else 0.0,
+                sprint_dense_cooldown_frac=sprint_cd_frac,
+                is_asym_kv=bool(getattr(model_cfg, "asym_kv_pool", False)),
+                is_sprint=has_sprint_vos,
             )
         )
+        pending_max = 20 if (time_budget_s >= 300.0 or self_calib_budget_s >= 300.0) else 10
         recent_step_ms_by_hw: dict[int, list[float]] = {}
         total_steps = int(args.steps)
         pending: list[_PendingVOSStep] = []
@@ -4220,7 +4722,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     warmup_wall_s += step_total_ms / 1000.0
                 completed_steps = p.step
                 recent_step_ms_by_hw.setdefault(int(p.target_hw), []).append(step_total_ms)
-                jit_tracker.record_step(p.step, int(p.target_hw), step_total_ms)
+                jit_tracker.record_step(
+                    p.step,
+                    int(p.target_hw),
+                    step_total_ms,
+                    target_t=int(p.target_t),
+                    sprint_active=bool(p.sprint_active),
+                )
 
                 train_loss = float(loss_vals[idx])
                 last_train_loss = train_loss
@@ -4356,20 +4864,40 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         )
             pending.clear()
 
-        # 4. Main Training Loop (Pre-barrier 2-batch warmup + `while step <= total_steps:` + SelfCalibratingStepBudget!)
+        # 4. Main Training Loop (Pre-barrier full-queue warmup + `while step <= total_steps:` + SelfCalib C1/C2/C3!)
         model.train()
         warmup_prefetcher_pre_barrier(prefetcher, ctx)
         seg_wall_start = time.perf_counter()
         fp8_active = fp8_enabled
+        sprint_active = has_sprint_vos
+
+        def _set_sprint_active_safe(active: bool) -> None:
+            try:
+                from second_opt.vos.sprint_vos import set_sprint_active as _ssa  # type: ignore[import-not-found]
+
+                _ssa(raw_model, bool(active))
+                return
+            except Exception:
+                pass
+            cfg_sp = getattr(raw_model, "_sprint_cfg", None)
+            if cfg_sp is not None and hasattr(cfg_sp, "active"):
+                cfg_sp.active = bool(active)
 
         if self_calib is not None and total_steps <= self_calib.check1_step:
             total_steps = max(total_steps, 200)
-        # Monotonic stage index & pinned boundary steps (`#591` fix c: Check-2 never flickers a completed stage back!)
+        # Monotonic stage index & pinned boundary steps (`#591` fix c + `#668` Stage-4 T=16)
         cur_stage_idx = 0
         pinned_stage_ends: list[int] | None = None
-        cur_target_hw = prog_stages[0][0]
+        cur_target_hw = prog_stages_3d[0][0]
         prev_target_hw = cur_target_hw
+        cur_target_t = prog_stages_3d[0][1]
+        prev_target_t = cur_target_t
+        c2_stage_idx = next(
+            (i for i, (hw_i, _, _) in enumerate(prog_stages_3d) if hw_i >= clip_h),
+            len(prog_stages_3d) - 1,
+        )
         final_stage_start_step: int | None = None
+        t16_stage_start_step: int | None = None
 
         step = 1
         while step <= total_steps:
@@ -4385,7 +4913,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             )
             cur_lr = set_lr_scale(optimizer, scale)
 
-            # Optional Blackwell FP8 -> BF16 cooldown transition (zero recompilation + OKLS refresh!)
+            is_stage_entry_step = step <= 2
+
+            # Optional Blackwell FP8 -> BF16 cooldown transition (zero recompilation + `#674` Rule #2 guard!)
             if (
                 fp8_active
                 and fp8_cooldown_frac > 0.0
@@ -4394,26 +4924,45 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             ):
                 _drain_deferred_trunk(zero_matrix_grads=True)
                 set_fp8_enabled(raw_model, False)
+                if getattr(args, "fp8_sdpa", False):
+                    for _mod_sdpa in raw_model.modules():
+                        if hasattr(_mod_sdpa, "use_fp8_sdpa"):
+                            try:
+                                setattr(_mod_sdpa, "use_fp8_sdpa", False)
+                            except Exception:
+                                pass
                 fp8_active = False
-                # Flush stale FP8-era Kronecker curvature factors cleanly on BF16 onset
-                _ps_visited: set[int] = set()
-                _ps_stack: list[Any] = [optimizer]
-                while _ps_stack:
-                    _cur = _ps_stack.pop()
-                    if _cur is None or id(_cur) in _ps_visited:
-                        continue
-                    _ps_visited.add(id(_cur))
-                    if hasattr(_cur, "on_precision_switch") and callable(_cur.on_precision_switch):
-                        _cur.on_precision_switch()
-                    elif hasattr(_cur, "request_refresh") and callable(_cur.request_refresh):
-                        _cur.request_refresh()
-                    for _attr in ("matrix_opt", "aux_opt", "attn_opt", "mlp_opt", "inner", "optimizer", "_optimizer"):
-                        _sub = getattr(_cur, _attr, None)
-                        if _sub is not None:
-                            _ps_stack.append(_sub)
-                    _subs = getattr(_cur, "optimizers", None) or getattr(_cur, "sub_optimizers", None)
-                    if isinstance(_subs, (list, tuple)):
-                        _ps_stack.extend(_subs)
+                # `#674` Rule #2: NEVER fire on_precision_switch() inside the final 10% of cosine decay (`progress >= 0.90`) or <100 steps left!
+                did_flush_fp8 = bool(progress < 0.895 and (total_steps - step) >= 100)
+                if did_flush_fp8:
+                    _flush_optimizer_curvature(optimizer)
+                if ctx.is_main:
+                    print(
+                        f"[fp8-cd] step={step}/{total_steps} ({progress:.3f}) FP8->BF16 "
+                        f"(curv_flush={did_flush_fp8})",
+                        flush=True,
+                    )
+
+            # Optional Gen 7 SPRINT-VOS -> 100% dense cooldown switch (`#668`, W3-4 & DDP safe!)
+            if (
+                has_sprint_vos
+                and sprint_active
+                and sprint_cd_frac > 0.0
+                and not is_short_calib_probe
+                and progress >= (1.0 - sprint_cd_frac)
+            ):
+                _drain_deferred_trunk(zero_matrix_grads=True)
+                if pending:
+                    if use_cuda:
+                        torch.cuda.synchronize()
+                    seg_elapsed = time.perf_counter() - seg_wall_start
+                    _flush_pending(seg_elapsed)
+                    seg_wall_start = time.perf_counter()
+                _set_sprint_active_safe(False)
+                sprint_active = False
+                is_stage_entry_step = True
+                if ctx.is_main:
+                    print(f"[sprint] step={step}/{total_steps} ({progress:.3f}) -> dense cooldown active", flush=True)
 
             # Optional cosine schedule for deep auxiliary supervision weight (e.g. 0.35 -> 0.10)
             if use_aux_sup and aux_loss_min >= 0.0:
@@ -4437,20 +4986,23 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 cur_ohem = ohem_anneal_start + (ohem_anneal_end - ohem_anneal_start) * min(1.0, max(0.0, progress))
                 criterion.set_ohem_top_frac(cur_ohem)
 
-            # Monotonic 1/2/3-stage ProgRes resolution schedule (pinned boundaries prevent Check-2 flicker!)
-            while cur_stage_idx < len(prog_stages) - 1:
+            # Monotonic 1/2/3/4-stage ProgRes + Stage-4 T=16 schedule (pinned boundaries prevent Check-2/3 flicker!)
+            while cur_stage_idx < len(prog_stages_3d) - 1:
                 if pinned_stage_ends is not None:
                     if step > pinned_stage_ends[cur_stage_idx]:
                         cur_stage_idx += 1
                     else:
                         break
-                elif progress >= prog_stages[cur_stage_idx][1]:
+                elif progress >= prog_stages_3d[cur_stage_idx][2]:
                     cur_stage_idx += 1
                 else:
                     break
-            cur_target_hw = prog_stages[cur_stage_idx][0]
-            if cur_stage_idx == len(prog_stages) - 1 and final_stage_start_step is None:
+            cur_target_hw = prog_stages_3d[cur_stage_idx][0]
+            cur_target_t = prog_stages_3d[cur_stage_idx][1]
+            if cur_stage_idx >= c2_stage_idx and final_stage_start_step is None:
                 final_stage_start_step = step
+            if cur_target_t > clip_t and t16_stage_start_step is None:
+                t16_stage_start_step = step
 
             in_low_res = cur_target_hw < clip_h
             is_256_stage = cur_target_hw <= 256
@@ -4461,25 +5013,43 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             eff_pj_radius = min(base_prompt_jitter_radius, 1) if is_256_stage else base_prompt_jitter_radius
             cur_prompt_jitter_prob = base_prompt_jitter
 
-            is_stage_entry_step = step <= 2
-            if cur_target_hw != prev_target_hw:
+            if (cur_target_hw, cur_target_t) != (prev_target_hw, prev_target_t):
                 _drain_deferred_trunk(zero_matrix_grads=True)
-                # Flush prior-stage steps before resolution switch so cold-compile spikes never smear across stages!
+                # Flush prior-stage steps before resolution/horizon switch so cold-compile spikes never smear!
                 if pending:
                     if use_cuda:
                         torch.cuda.synchronize()
                     seg_elapsed = time.perf_counter() - seg_wall_start
                     _flush_pending(seg_elapsed)
                     seg_wall_start = time.perf_counter()
-                _apply_stage_aug_guards(cur_target_hw)
+                if cur_target_t != prev_target_t:
+                    if prefetcher is not None and hasattr(prefetcher, "flush_gpu_queue"):
+                        prefetcher.flush_gpu_queue()
+                    # `#674` Rule #2: flush curvature on T=8->16 ONLY strictly before final 10% of cosine decay!
+                    if progress < 0.90:
+                        _flush_optimizer_curvature(optimizer)
+                    if ctx.is_main:
+                        print(
+                            f"[horizon] step={step}/{total_steps} ({progress:.3f}) "
+                            f"T={prev_target_t}->{cur_target_t} @ {cur_target_hw}^2 "
+                            f"(occ_aug={t16_occ_aug_prob if cur_target_t > clip_t else base_occ_aug:.2f}, "
+                            f"curv_flush={progress < 0.90})",
+                            flush=True,
+                        )
+                _apply_stage_aug_guards(cur_target_hw, cur_target_t)
                 prev_target_hw = cur_target_hw
+                prev_target_t = cur_target_t
                 is_stage_entry_step = True
 
             if aug_cooldown_frac > 0.0 and progress >= (1.0 - aug_cooldown_frac):
                 cd_u = min(1.0, max(0.0, (progress - (1.0 - aug_cooldown_frac)) / max(1e-6, aug_cooldown_frac)))
                 remain = 1.0 - cd_u
                 occ_floor = min(base_occ_aug, occ_cooldown_floor)
-                cur_occ_aug = occ_floor + (base_occ_aug - occ_floor) * remain
+                cur_occ_aug = (
+                    t16_occ_aug_prob
+                    if cur_target_t > clip_t
+                    else (occ_floor + (base_occ_aug - occ_floor) * remain)
+                )
                 cur_prompt_jitter_prob = base_prompt_jitter * remain
                 if prefetcher is not None and hasattr(prefetcher, "set_aug_probs"):
                     cd_kwargs: dict[str, Any] = {
@@ -4537,6 +5107,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     final_stage_start_step + self_calib.check2_offset_steps,
                 )
             )
+            is_self_calib_c3 = (
+                self_calib is not None
+                and has_t16_stage
+                and self_calib.check1_done
+                and (not self_calib.check3_done)
+                and t16_stage_start_step is not None
+                and step == (t16_stage_start_step + self_calib.check3_offset_steps)
+            )
             is_profile_allreduce = step in profile_steps
             is_log_step = step == 1 or step % int(args.log_every) == 0 or step == total_steps
             should_eval = (
@@ -4582,11 +5160,27 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     d0 = torch.cuda.Event(enable_timing=True)
                     d1 = torch.cuda.Event(enable_timing=True)
                     d0.record()
-                    batch = prefetcher.next_batch()
+                    if cur_target_t > clip_t and t16_adapter is not None:
+                        batch = t16_adapter.next_batch(
+                            prefetcher,
+                            target_hw=cur_target_hw,
+                            target_t=cur_target_t,
+                            resize_fn=resize_vos_batch_gpu,
+                        )
+                    else:
+                        batch = prefetcher.next_batch()
                     d1.record()
                     data_evs.append((d0, d1))
                 else:
-                    batch = prefetcher.next_batch()
+                    if cur_target_t > clip_t and t16_adapter is not None:
+                        batch = t16_adapter.next_batch(
+                            prefetcher,
+                            target_hw=cur_target_hw,
+                            target_t=cur_target_t,
+                            resize_fn=resize_vos_batch_gpu,
+                        )
+                    else:
+                        batch = prefetcher.next_batch()
                 cpu_data_ms += (time.perf_counter() - t_d0) * 1000.0
 
                 # Pre-aug resize already ran on `_copy_stream`; only resize on main stream as fallback (e.g. synthetic)
@@ -4631,6 +5225,15 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         if point_valid is not None and "point_valid" in criterion_fwd_sig:
                             crit_extra["point_valid"] = point_valid
                         crit_extra["pointrend_weight"] = pointrend_weight
+                    unc_logits = out.get("unc_logits")
+                    pass1_s4 = out.get("pass1_mask_logits_s4")
+                    if criterion_accepts_iter_corr and (unc_logits is not None or pass1_s4 is not None):
+                        if unc_logits is not None:
+                            crit_extra["unc_logits"] = unc_logits
+                            crit_extra["unc_weight"] = unc_weight
+                        if pass1_s4 is not None:
+                            crit_extra["pass1_mask_logits_s4"] = pass1_s4
+                            crit_extra["pass1_aux_weight"] = pass1_aux_weight
                     loss, _ = criterion(
                         out["mask_logits"],
                         batch.target_masks,
@@ -4661,6 +5264,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     elif point_logits is not None and not use_pr_step:
                         # Keep pointrend_head params attached to graph for DDP static_graph=True if pointrend_weight==0
                         loss = loss + 0.0 * point_logits.sum()
+                    if unc_logits is not None and (unc_weight <= 0.0 or not criterion_accepts_iter_corr):
+                        loss = loss + 0.0 * unc_logits.sum()
+                    if pass1_s4 is not None and (pass1_aux_weight <= 0.0 or not criterion_accepts_iter_corr):
+                        loss = loss + 0.0 * pass1_s4.sum()
                     scaled_loss = loss / float(args.grad_accum)
 
                 if use_cuda:
@@ -4716,7 +5323,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 or is_stage_entry_step
                 or is_self_calib_c1
                 or is_self_calib_c2
-                or (len(pending) + 1) >= 10
+                or is_self_calib_c3
+                or (len(pending) + 1) >= pending_max
                 or per_step_budget_poll
             )
             ddp_rebuilt = (not isinstance(model, DDP)) or bool(getattr(model, "_has_rebuilt_buckets", True))
@@ -4728,7 +5336,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 and ddp_rebuilt
             )
             if has_set_profile_timings:
-                optimizer.set_profile_timings(bool(is_log_step))  # type: ignore[attr-defined]
+                # F4 (`#670`): pre-capture W3-1a timed CG on step == 4 (inside entry_steps_per_stage=6) instead of step 10!
+                optimizer.set_profile_timings(bool(is_log_step or step == 4))  # type: ignore[attr-defined]
 
             opt_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
             cpu_opt_ms = 0.0
@@ -4833,6 +5442,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     update_rms_tensor=update_rms_t,
                     opt_resolver=opt_resolver,
                     target_hw=int(cur_target_hw),
+                    target_t=int(cur_target_t),
+                    sprint_active=bool(sprint_active),
                 )
             )
 
@@ -4848,14 +5459,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 # In-loop SelfCalibratingStepBudget Check 1 & Check 2 with rank-0 `dist.broadcast` (`#591` / `#612`)!
                 # Uses `active_s` (excluding one-time cold Inductor JIT spikes) so 30s/120s/600s budgets never starve!
                 if is_self_calib_c1 and self_calib is not None:
-                    n_st = len(prog_stages)
+                    n_st = len(prog_stages_3d)
                     bcast_vec = torch.zeros(n_st + 1, device=ctx.device, dtype=torch.int64)
                     active_s_c1 = 0.0
                     jit_s_c1 = 0.0
                     med_ms_s1 = 150.0
                     if ctx.is_main:
                         active_s_c1, jit_s_c1 = self_calib.compute_active_and_jit()
-                        med_ms_s1 = self_calib.steady_ms_for_hw(prog_stages[0][0], default_ms=150.0, window=15)
+                        med_ms_s1 = self_calib.steady_ms_for_key(
+                            prog_stages_3d[0][0], prog_stages_3d[0][1], default_ms=150.0, window=15
+                        )
                         est_tot, ends_list = self_calib.update_check1(
                             step=step, elapsed_wall_s=active_s_c1, ms_s1=med_ms_s1
                         )
@@ -4879,29 +5492,63 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         should_eval = True
 
                 if is_self_calib_c2 and self_calib is not None:
-                    bcast_tot = torch.zeros(1, device=ctx.device, dtype=torch.int64)
+                    n_st_c2 = len(prog_stages_3d)
+                    bcast_c2 = torch.zeros(n_st_c2 + 1, device=ctx.device, dtype=torch.int64)
                     active_s_c2 = 0.0
                     jit_s_c2 = 0.0
                     med_ms_f = 180.0
                     if ctx.is_main:
-                        f_hw = prog_stages[-1][0]
+                        f_hw, f_t, _ = prog_stages_3d[c2_stage_idx]
                         active_s_c2, jit_s_c2 = self_calib.compute_active_and_jit()
-                        med_ms_f = self_calib.steady_ms_for_hw(f_hw, default_ms=180.0, window=10)
+                        med_ms_f = self_calib.steady_ms_for_key(f_hw, f_t, default_ms=180.0, window=10)
                         locked_tot = self_calib.update_check2(
-                            step=step, elapsed_wall_s=active_s_c2, ms_final=med_ms_f
+                            step=step, elapsed_wall_s=active_s_c2, ms_final=med_ms_f, stage_idx=c2_stage_idx
                         )
-                        bcast_tot[0] = int(locked_tot)
+                        bcast_c2[0] = int(locked_tot)
+                        ends_c2 = self_calib.stage_end_steps or [int(locked_tot)] * n_st_c2
+                        for idx_e, ev_st in enumerate(ends_c2[:n_st_c2]):
+                            bcast_c2[1 + idx_e] = int(ev_st)
                     if ctx.is_distributed:
-                        dist.broadcast(bcast_tot, src=0)
-                    total_steps = int(bcast_tot[0].item())
-                    if pinned_stage_ends is not None:
-                        pinned_stage_ends[-1] = total_steps
+                        dist.broadcast(bcast_c2, src=0)
+                    total_steps = int(bcast_c2[0].item())
+                    pinned_stage_ends = [int(bcast_c2[1 + i].item()) for i in range(n_st_c2)]
+                    self_calib.stage_end_steps = list(pinned_stage_ends)
                     self_calib.final_total_steps = total_steps
                     self_calib.check2_done = True
                     if ctx.is_main:
                         print(
                             f"[self-calib C2] step={step} active={active_s_c2:.1f}s jit={jit_s_c2:.1f}s "
                             f"wall={cum_train_wall_s:.1f}s ms_final={med_ms_f:.1f}ms -> "
+                            f"locked final_total_steps={total_steps} stage_ends={pinned_stage_ends}",
+                            flush=True,
+                        )
+                    if step >= total_steps and not args.skip_final_eval:
+                        should_eval = True
+
+                if is_self_calib_c3 and self_calib is not None:
+                    bcast_c3 = torch.zeros(1, device=ctx.device, dtype=torch.int64)
+                    active_s_c3 = 0.0
+                    jit_s_c3 = 0.0
+                    med_ms_t16 = 280.0
+                    if ctx.is_main:
+                        f_hw3, f_t3, _ = prog_stages_3d[-1]
+                        active_s_c3, jit_s_c3 = self_calib.compute_active_and_jit()
+                        med_ms_t16 = self_calib.steady_ms_for_key(f_hw3, f_t3, default_ms=280.0, window=8)
+                        locked_c3 = self_calib.update_check3(
+                            step=step, elapsed_wall_s=active_s_c3, ms_t16=med_ms_t16
+                        )
+                        bcast_c3[0] = int(locked_c3)
+                    if ctx.is_distributed:
+                        dist.broadcast(bcast_c3, src=0)
+                    total_steps = int(bcast_c3[0].item())
+                    if pinned_stage_ends is not None:
+                        pinned_stage_ends[-1] = total_steps
+                    self_calib.final_total_steps = total_steps
+                    self_calib.check3_done = True
+                    if ctx.is_main:
+                        print(
+                            f"[self-calib C3] step={step} active={active_s_c3:.1f}s jit={jit_s_c3:.1f}s "
+                            f"wall={cum_train_wall_s:.1f}s ms_t16={med_ms_t16:.1f}ms -> "
                             f"locked final_total_steps={total_steps}",
                             flush=True,
                         )
@@ -5379,6 +6026,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "roi_zoom_area_thresh": roi_zoom_area_thresh,
                 "overlap_trunk_opt": req_overlap_trunk_opt,
                 "overlap_trunk_opt_active": can_overlap_trunk_opt,
+                "fp8_sdpa": req_fp8_sdpa,
+                "has_sprint_vos": has_sprint_vos,
+                "sprint_dense_cooldown_frac": sprint_cd_frac,
+                "has_t16_stage": has_t16_stage,
+                "t16_manifest": t16_manifest_arg or None,
+                "t16_real_mix_prob": t16_real_mix_prob if has_t16_stage else None,
+                "synthetic_t16_mode": synth_t16_mode if has_t16_stage else None,
                 "occ_aug_v2": bool(getattr(args, "occ_aug_v2", False)),
                 "occ_max_frames": int(getattr(args, "occ_max_frames", 3)),
                 "hard_distractor_prob": base_hard_distractor,
@@ -5424,6 +6078,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     "joint_empty": float(getattr(criterion, "joint_empty_weight", joint_empty_weight)),
                     "empty_max_logit": float(base_empty_max_logit_weight),
                     "pointrend": float(pointrend_weight),
+                    "unc": float(unc_weight),
+                    "pass1_aux": float(pass1_aux_weight),
                     "prompt_recon": float(args.prompt_recon_weight),
                     "aux": float(args.aux_loss_weight),
                     "aux_min": float(aux_loss_min),
@@ -5467,6 +6123,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     pass
         if prefetcher is not None:
             prefetcher.close()
+        if real_t16_prefetcher is not None:
+            real_t16_prefetcher.close()
         if optimizer is not None and hasattr(optimizer, "close"):
             optimizer.close()
         if not had_exception:

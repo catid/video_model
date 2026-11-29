@@ -385,6 +385,7 @@ def test_finite_diff_gradient_checks_and_guards() -> None:
 
     # AsymKV disables shared QKV fusion (since wk/wv use pooled x_kv!) while keeping norm2+MLP fused!
     blk.mixer.asym_kv_pool = True
+    blk.mixer.asym_kv_min_hw = 0
     assert not can_use_fused_rmsnorm_qkv(blk.norm1, blk.mixer, xb)
     assert can_use_fused_add_rmsnorm_mlp(blk.norm2, blk.mlp, xb) == (True, True)
 
@@ -482,6 +483,7 @@ def test_asymkv_fa3d_centered_rope_v0_resid_and_grad(
         rope_ref_hw=(32, 32),
         asym_kv_pool=True,
         asym_kv_stride=2,
+        asym_kv_min_hw=0,
     ).to(device)
 
     # Verify exact centered 2j+0.5 RoPE positions for even grid & FOV scaling
@@ -707,7 +709,7 @@ def test_s5a_fa3d_qkv_prep_fused_wo_parity_compile_and_cooldown(
     # 3. Full FlashAttention3D (dense & AsymKV) + MXFP8 + fullgraph compile + BF16 cooldown toggle
     fa_tri = FlashAttention3D(
         D, head_dim=HD, rope_mode="2d_spatial", default_grid_thw=grid_thw,
-        asym_kv_pool=asym_kv_pool, asym_kv_stride=2, backend="triton",
+        asym_kv_pool=asym_kv_pool, asym_kv_stride=2, asym_kv_min_hw=0, backend="triton",
     ).to(device)
     for role in ("wq", "wk", "wv", "wo"):
         setattr(fa_tri, role, FP8Linear.from_linear(getattr(fa_tri, role), copy.deepcopy(cfg)))
@@ -999,7 +1001,7 @@ def test_fused_rmsnorm_asym_kv_qkv_mxfp8_block_cooldown_and_faketensor() -> None
 
     blk = VOSHybridBlock(
         d_model=D, d_ff=1024, kind="A", l_cache=(T, H, W), mlp_type="relu2",
-        head_dim=128, rope_mode="2d_spatial", use_value_resid=True, asym_kv_pool=True,
+        head_dim=128, rope_mode="2d_spatial", use_value_resid=True, asym_kv_pool=True, asym_kv_min_hw=0,
     ).to(device)
     replace_linear_with_fp8(blk, FP8Config(recipe="mxfp8", min_in_features=256, min_dim=256, min_m=128, fp8_eval=False))
     blk_ref = copy.deepcopy(blk)
@@ -1111,3 +1113,283 @@ def test_fused_rmsnorm_asym_kv_qkv_mxfp8_block_cooldown_and_faketensor() -> None
         assert fs_row.dtype == torch.float8_e8m0fnu and fs_col.dtype == torch.float8_e8m0fnu
         fdx, fdw = _rmsnorm_bwd_asym_kv_v1(fx, fw, frstd, fdhq, fdhk, fdhk, True, True, True, B, L_cat, R, T, H, W, 2)
         assert fdx.dtype == torch.bfloat16 and fdw.dtype == torch.float32
+
+
+# =============================================================================
+# 10. Gen 7: asym_kv_min_hw=24, cuDNN FP8 SDPA, and Stateless Hyena Wave 3
+# =============================================================================
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_asym_kv_min_hw_24_routing_and_dense_fallback() -> None:
+    """Verify default `asym_kv_min_hw=24` falls back to exact dense FA3D below 24x24 and activates AsymKV at >=24x24."""
+    from second_opt.vos.fp8_fused import can_use_fused_rmsnorm_asym_qkv, can_use_fused_rmsnorm_qkv
+    from second_opt.vos.fp8_linear import replace_linear_with_fp8
+
+    device = torch.device("cuda")
+    torch.manual_seed(701)
+    D, R = 512, 8
+
+    # Default asym_kv_min_hw MUST be 24
+    fa_asym = FlashAttention3D(
+        D, head_dim=128, rope_mode="2d_spatial", asym_kv_pool=True, asym_kv_stride=2, backend="triton"
+    ).to(device)
+    assert fa_asym.asym_kv_min_hw == 24
+    fa_dense = copy.deepcopy(fa_asym)
+    fa_dense.asym_kv_pool = False
+
+    # 1. 16x16 (256^2) & asymmetric 15x27 -> min(H, W) < 24 -> exact 0.0 diff vs dense FA3D!
+    for thw in ((4, 16, 16), (4, 15, 27)):
+        T, H, W = thw
+        L = R + T * H * W
+        x = torch.randn(2, L, D, device=device, dtype=torch.bfloat16) * 0.4
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            ya = fa_asym(x, grid_thw=thw, n_prefix_tokens=R)
+            yd = fa_dense(x, grid_thw=thw, n_prefix_tokens=R)
+        assert torch.equal(ya, yd), f"thw={thw}: expected exact dense fallback, max_diff={(ya - yd).abs().max().item()}"
+
+    # 2. 24x24 (384^2) & 32x32 (512^2) -> min(H, W) >= 24 -> AsymKV active (differs from dense)
+    for thw in ((2, 24, 24), (2, 32, 32)):
+        T, H, W = thw
+        L = R + T * H * W
+        x = torch.randn(1, L, D, device=device, dtype=torch.bfloat16) * 0.4
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            ya = fa_asym(x, grid_thw=thw, n_prefix_tokens=R)
+            yd = fa_dense(x, grid_thw=thw, n_prefix_tokens=R)
+        assert (ya.float() - yd.float()).abs().max().item() > 1e-4, f"thw={thw}: AsymKV did not activate!"
+
+    # 3. Fused QKV routing guards on VOSHybridBlock with MXFP8 (min_m=128)
+    blk = VOSHybridBlock(
+        d_model=D, d_ff=1024, kind="A", l_cache=(4, 32, 32), mlp_type="relu2",
+        head_dim=128, rope_mode="2d_spatial", use_value_resid=True, asym_kv_pool=True,
+    ).to(device)
+    assert blk.mixer.asym_kv_min_hw == 24
+    replace_linear_with_fp8(blk, FP8Config(recipe="mxfp8", min_in_features=256, min_dim=256, min_m=128, fp8_eval=False))
+
+    # 16x16: routes to dense fused QKV (`can_use_fused_rmsnorm_qkv(..., thw=(4,16,16)) == True`), NOT AsymKV!
+    x16 = torch.randn(2, R + 4 * 16 * 16, D, device=device, dtype=torch.bfloat16) * 0.4
+    assert can_use_fused_rmsnorm_qkv(blk.norm1, blk.mixer, x16, thw=(4, 16, 16))
+    assert not can_use_fused_rmsnorm_asym_qkv(blk.norm1, blk.mixer, x16, thw=(4, 16, 16), n_prefix_tokens=R)
+    # Legacy 3-arg call with x.ndim==3 & thw=None remains conservatively False when asym_kv_pool=True
+    assert not can_use_fused_rmsnorm_qkv(blk.norm1, blk.mixer, x16)
+
+    # 24x24: routes to AsymKV fused QKV, NOT dense fused QKV!
+    x24 = torch.randn(2, R + 2 * 24 * 24, D, device=device, dtype=torch.bfloat16) * 0.4
+    assert not can_use_fused_rmsnorm_qkv(blk.norm1, blk.mixer, x24, thw=(2, 24, 24))
+    assert can_use_fused_rmsnorm_asym_qkv(blk.norm1, blk.mixer, x24, thw=(2, 24, 24), n_prefix_tokens=R)
+
+    # Full forward+backward on 16x16 with ResFormer v0_resid shaped for dense L_q succeeds cleanly!
+    v0_16 = torch.randn(2, R + 4 * 16 * 16, blk.mixer.n_kv_heads, blk.mixer.head_dim, device=device, dtype=torch.bfloat16) * 0.4
+    x16_g = x16.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y16 = blk.forward_flat_registers(x16_g, grid_thw=(4, 16, 16), n_prefix_tokens=R, v0_resid=v0_16)
+    y16.float().square().mean().backward()
+    assert torch.isfinite(y16).all() and x16_g.grad is not None and torch.isfinite(x16_g.grad).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cudnn_fp8_sdpa_parity_asym_cooldown_eval_compile_and_faketensor() -> None:
+    """Verify native Blackwell cuDNN FP8 SDPA fwd+bwd parity, L_q!=L_kv, 0 B cache, eval/cooldown disable, compile, FakeTensor."""
+    from second_opt.vos.attention_3d import (
+        _cudnn_fp8_sdpa_bwd_v1,
+        _cudnn_fp8_sdpa_fwd_v1,
+        clear_cudnn_fp8_sdpa_cache,
+        cudnn_fp8_sdpa,
+        enable_cudnn_fp8_sdpa,
+        is_cudnn_fp8_sdpa_available,
+        set_fp8_sdpa_enabled,
+    )
+    from second_opt.vos.fp8_linear import replace_linear_with_fp8
+
+    device = torch.device("cuda")
+    if not is_cudnn_fp8_sdpa_available(device):
+        pytest.skip("cuDNN >= 9.25 FP8 SDPA not available on this GPU")
+
+    torch.manual_seed(702)
+    B, H, D = 2, 8, 128
+
+    # 1. Direct cudnn_fp8_sdpa parity vs PyTorch BF16 SDPA on BOTH square & AsymKV L_q != L_kv shapes
+    for L_q, L_kv in ((512, 512), (2048, 768)):
+        q0 = torch.randn(B, H, L_q, D, device=device, dtype=torch.bfloat16) * 0.5
+        k0 = torch.randn(B, H, L_kv, D, device=device, dtype=torch.bfloat16) * 0.5
+        v0 = torch.randn(B, H, L_kv, D, device=device, dtype=torch.bfloat16) * 0.5
+        go = torch.randn(B, H, L_q, D, device=device, dtype=torch.bfloat16) * 0.5
+
+        qf, kf, vf = [t.clone().requires_grad_(True) for t in (q0, k0, v0)]
+        qr, kr, vr = [t.clone().requires_grad_(True) for t in (q0, k0, v0)]
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            of = cudnn_fp8_sdpa(qf, kf, vf)
+            or_ = F.scaled_dot_product_attention(qr, kr, vr)
+
+        assert of.shape == (B, H, L_q, D) and of.dtype == torch.bfloat16 and torch.isfinite(of).all()
+        assert _cos_sim(of, or_) >= 0.995, f"({L_q},{L_kv}) fwd cos={_cos_sim(of, or_):.5f}"
+
+        (of.float() * go.float()).sum().backward()
+        (or_.float() * go.float()).sum().backward()
+        for name, a, b in (("dQ", qf.grad, qr.grad), ("dK", kf.grad, kr.grad), ("dV", vf.grad, vr.grad)):
+            assert a is not None and torch.isfinite(a).all()
+            assert _cos_sim(a, b) >= 0.985, f"({L_q},{L_kv}) {name} cos={_cos_sim(a, b):.5f}"
+
+    # 2. FlashAttention3D integration: static train shape hits FP8, eval() / odd aspect / set_fp8_enabled(False) fall back to BF16!
+    clear_cudnn_fp8_sdpa_cache()
+    torch.cuda.synchronize()
+    mem_before = torch.cuda.memory_allocated()
+
+    fa = FlashAttention3D(
+        H * D, n_heads=H, head_dim=D, rope_mode="2d_spatial", asym_kv_pool=False, use_fp8_sdpa=False, backend="triton"
+    ).to(device)
+    replace_linear_with_fp8(fa, FP8Config(recipe="mxfp8", min_in_features=256, min_dim=256, min_m=128, fp8_eval=False))
+    n_enabled = enable_cudnn_fp8_sdpa(fa, True, static_train_ls={8 + 2 * 16 * 16})
+    assert n_enabled == 1 and fa.use_fp8_sdpa is True
+
+    # Fullgraph compile on static shape (2, 16, 16) + R=8 -> L=520
+    torch._dynamo.reset()
+    fn = torch.compile(lambda inp: fa(inp, grid_thw=(2, 16, 16), n_prefix_tokens=8), fullgraph=True)
+    x_tr = (torch.randn(2, 520, H * D, device=device, dtype=torch.bfloat16) * 0.4).requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y_tr = fn(x_tr)
+    y_tr.float().square().mean().backward()
+    assert torch.isfinite(y_tr).all() and x_tr.grad is not None and torch.isfinite(x_tr.grad).all()
+
+    # BF16 cooldown via set_fp8_enabled(fa, False) auto-disables FP8 SDPA -> exact parity with BF16 clone!
+    fa_bf16 = copy.deepcopy(fa)
+    set_fp8_enabled(fa, False)
+    set_fp8_enabled(fa_bf16, False)
+    set_fp8_sdpa_enabled(fa_bf16, False)
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y_cd = fa(x_tr.detach(), grid_thw=(2, 16, 16), n_prefix_tokens=8)
+        y_ref = fa_bf16(x_tr.detach(), grid_thw=(2, 16, 16), n_prefix_tokens=8)
+    assert _cos_sim(y_cd, y_ref) >= 0.9999
+
+    # eval() auto-disables FP8 SDPA even when use_fp8_sdpa=True & wo.fp8_enabled=True, AND odd aspect (12x18) works!
+    set_fp8_enabled(fa, True)
+    fa.eval()
+    fa_bf16.eval()
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y_ev = fa(x_tr.detach(), grid_thw=(2, 16, 16), n_prefix_tokens=8)
+        y_ev_ref = fa_bf16(x_tr.detach(), grid_thw=(2, 16, 16), n_prefix_tokens=8)
+        x_odd = torch.randn(1, 8 + 2 * 12 * 18, H * D, device=device, dtype=torch.bfloat16) * 0.4
+        y_odd = fa(x_odd, grid_thw=(2, 12, 18), n_prefix_tokens=8)
+    assert _cos_sim(y_ev, y_ev_ref) >= 0.9999
+    assert y_odd.shape == x_odd.shape and torch.isfinite(y_odd).all()
+
+    # Verify zero persistent VRAM leaked by cuDNN graph cache after dropping tensors
+    del fa, fa_bf16, fn, x_tr, y_tr, y_cd, y_ref, y_ev, y_ev_ref, x_odd, y_odd
+    torch.cuda.synchronize()
+    mem_after = torch.cuda.memory_allocated()
+    assert mem_after - mem_before < 4 * 1024 * 1024, f"Unexpected persistent GPU allocation: {(mem_after - mem_before)/1e6:.2f} MB"
+
+    # 3. FakeTensorMode + autocast(bf16) non-aliasing check
+    with FakeTensorMode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        fq = torch.empty((2, 8, 512, 128), device="cuda", dtype=torch.bfloat16)
+        fk = torch.empty((2, 8, 256, 128), device="cuda", dtype=torch.bfloat16)
+        fo, flse, fq8, fk8, fv8, fqkv_s = _cudnn_fp8_sdpa_fwd_v1(fq, fk, fk, 128.0 ** -0.5, True)
+        assert fo.shape == (2, 8, 512, 128) and fo.dtype == torch.bfloat16
+        assert flse.shape == (2, 8, 512, 1) and flse.dtype == torch.float32
+        assert fq8.dtype == torch.float8_e4m3fn and fk8.dtype == torch.float8_e4m3fn and fv8.dtype == torch.float8_e4m3fn
+        assert fqkv_s.shape == (4,) and fqkv_s.dtype == torch.float32
+        fdq, fdk, fdv = _cudnn_fp8_sdpa_bwd_v1(fq8, fk8, fv8, fo, fo, flse, fqkv_s, 128.0 ** -0.5, 0.25)
+        assert fdq.shape == (2, 8, 512, 128) and fdk.shape == (2, 8, 256, 128) and fdv.shape == (2, 8, 256, 128)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("hw", [(16, 16), (24, 24), (32, 32), (27, 45)])
+def test_hyena_wave3_fftconv2d_and_dwconv2d_parity(hw: tuple[int, int]) -> None:
+    """Verify stateless Hyena Wave 3 (`HyenaFFTConv2D v3` nyq64/small/cufft-fallback + `HyenaDWConv2D v3` 3-stream) parity."""
+    from second_opt.vos.hyena_nd import (
+        _HAS_TRITON,
+        HyenaND3D,
+        _hyena_dwconv2d_qkv_fwd_op,
+        _hyena_fftconv2d_v1_fwd_op,
+    )
+
+    if not _HAS_TRITON:
+        pytest.skip("Triton required")
+
+    device = torch.device("cuda")
+    torch.manual_seed(703)
+    H, W = hw
+    B, T, C, G = 2, 4, 64, 8
+    N = B * T
+    KH, KW = 2 * H - 1, 2 * W - 1
+
+    # 1. Direct _hyena_fftconv2d_v1_fwd_op (Wave 3 nyq64 / small / cuFFT fallback) vs PyTorch 2D FFT conv reference
+    x = (torch.randn(B, C, T, H, W, device=device, dtype=torch.bfloat16) * 0.4).requires_grad_(True)
+    k = (torch.randn(1, G, KH, KW, device=device, dtype=torch.float32) * 0.15).requires_grad_(True)
+    shortcut = (torch.randn(C, device=device, dtype=torch.float32) * 0.2).requires_grad_(True)
+    y_tri = _hyena_fftconv2d_v1_fwd_op(x, k, shortcut, H - 1, W - 1, True)
+
+    xr = x.detach().float().requires_grad_(True)
+    kr = k.detach().float().requires_grad_(True)
+    sr = shortcut.detach().float().requires_grad_(True)
+    FH, FW = 2 * H, 2 * W
+    X_f = torch.fft.rfft2(xr.permute(0, 2, 1, 3, 4).reshape(N, C, H, W), s=(FH, FW), dim=(-2, -1))
+    K_f = torch.fft.rfft2(kr.squeeze(0), s=(FH, FW), dim=(-2, -1))
+    Y_f = (X_f.view(N, G, C // G, FH, FW // 2 + 1) * K_f.view(1, G, 1, FH, FW // 2 + 1)).reshape(N, C, FH, FW // 2 + 1)
+    y_conv = torch.fft.irfft2(Y_f, s=(FH, FW), dim=(-2, -1))[..., H - 1 : 2 * H - 1, W - 1 : 2 * W - 1]
+    y_ref = y_conv.view(B, T, C, H, W).permute(0, 2, 1, 3, 4) + xr * sr.view(1, C, 1, 1, 1)
+
+    assert y_tri.shape == (B, C, T, H, W) and y_tri.dtype == torch.bfloat16 and torch.isfinite(y_tri).all()
+    assert _cos_sim(y_tri, y_ref) >= 0.999, f"FFTConv2D {hw} fwd cos={_cos_sim(y_tri, y_ref):.5f}"
+
+    g = torch.randn(B, C, T, H, W, device=device, dtype=torch.bfloat16) * 0.4
+    (y_tri.float() * g.float()).sum().backward()
+    (y_ref * g.float()).sum().backward()
+    assert x.grad is not None and k.grad is not None and shortcut.grad is not None
+    assert _cos_sim(x.grad, xr.grad) >= 0.998, f"FFTConv2D {hw} dx cos={_cos_sim(x.grad, xr.grad):.5f}"
+    assert _cos_sim(k.grad, kr.grad) >= 0.999, f"FFTConv2D {hw} dk cos={_cos_sim(k.grad, kr.grad):.5f}"
+    assert _cos_sim(shortcut.grad, sr.grad) >= 0.999, f"FFTConv2D {hw} ds cos={_cos_sim(shortcut.grad, sr.grad):.5f}"
+
+    # 2. Full HyenaND3D Triton (Wave 3 FFTConv2D + Wave 3 3-stream DWConv2D + eval cache) vs PyTorch ref
+    m_tri = HyenaND3D(
+        d_model=C, l_cache=(T, max(H, 32), max(W, 45)),
+        spatial_temporal_mode="2d_plus_1d_bidir", kernel_groups=G,
+        short_conv_mode="separable", film_mode="none", backend="triton",
+    ).to(device)
+    m_ref = copy.deepcopy(m_tri)
+    m_ref.backend = "pytorch"
+    xm = torch.randn(B, T, H, W, C, device=device, dtype=torch.bfloat16) * 0.4
+    xmt = xm.clone().requires_grad_(True)
+    xmr = xm.float().detach().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        ymt = m_tri(xmt)
+    ymr = m_ref(xmr)
+    assert _cos_sim(ymt, ymr) >= 0.998, f"HyenaNDMixer {hw} train fwd cos={_cos_sim(ymt, ymr):.5f}"
+    gm = torch.randn_like(ymt) * 0.4
+    (ymt.float() * gm.float()).sum().backward()
+    (ymr * gm.float()).sum().backward()
+    assert _cos_sim(xmt.grad, xmr.grad) >= 0.995, f"HyenaNDMixer {hw} train dx cos={_cos_sim(xmt.grad, xmr.grad):.5f}"
+    m_tri.eval()
+    m_ref.eval()
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        yev_t = m_tri(xm)
+        yev_r = m_ref(xm.float())
+    assert _cos_sim(yev_t, yev_r) >= 0.998, f"HyenaNDMixer {hw} eval-cache cos={_cos_sim(yev_t, yev_r):.5f}"
+
+    # 3. Direct HyenaDWConv2D v3 (single-launch 3-stream fwd + 2-launch no-barrier bwd) vs exact F.conv2d
+    q0 = torch.randn(B, T, H, W, C, device=device, dtype=torch.bfloat16) * 0.4
+    k0 = torch.randn(B, T, H, W, C, device=device, dtype=torch.bfloat16) * 0.4
+    v0 = torch.randn(B, T, H, W, C, device=device, dtype=torch.bfloat16) * 0.4
+    w0 = torch.randn(3 * C, 1, 3, 3, device=device, dtype=torch.float32) * 0.3
+
+    qt, kt, vt = [t.clone().requires_grad_(True) for t in (q0, k0, v0)]
+    wt = w0.clone().requires_grad_(True)
+    oq, ok, ov = _hyena_dwconv2d_qkv_fwd_op(qt, kt, vt, wt)
+
+    qr, kr2, vr = [t.float().detach().requires_grad_(True) for t in (q0, k0, v0)]
+    wr = w0.clone().requires_grad_(True)
+    def _ref_dw(inp, w_in):
+        nchw = inp.reshape(N, H, W, C).permute(0, 3, 1, 2)
+        return F.conv2d(nchw, w_in, None, padding=1, groups=C).permute(0, 2, 3, 1).reshape(B, T, H, W, C)
+    oqr, okr, ovr = _ref_dw(qr, wr[:C]), _ref_dw(kr2, wr[C : 2 * C]), _ref_dw(vr, wr[2 * C :])
+
+    for nm, a, b in (("oq", oq, oqr), ("ok", ok, okr), ("ov", ov, ovr)):
+        assert _cos_sim(a, b) >= 0.999, f"DWConv2D {hw} {nm} cos={_cos_sim(a, b):.5f}"
+
+    gq, gk, gv = [torch.randn_like(oq) * 0.4 for _ in range(3)]
+    ((oq.float() * gq.float()).sum() + (ok.float() * gk.float()).sum() + (ov.float() * gv.float()).sum()).backward()
+    ((oqr * gq.float()).sum() + (okr * gk.float()).sum() + (ovr * gv.float()).sum()).backward()
+    for nm, a, b in (("dq", qt.grad, qr.grad), ("dk", kt.grad, kr2.grad), ("dv", vt.grad, vr.grad), ("dw", wt.grad, wr.grad)):
+        assert _cos_sim(a, b) >= 0.998, f"DWConv2D {hw} {nm} cos={_cos_sim(a, b):.5f}"
+

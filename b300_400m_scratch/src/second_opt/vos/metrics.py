@@ -2218,6 +2218,113 @@ def _compute_joint_empty_loss(
     return (frame_jemp * emp_fw).sum() / fw_sum * any_emp
 
 
+def compute_uncertainty_loss(
+    unc_logits: torch.Tensor,
+    pass1_logits_s4: torch.Tensor,
+    gt_masks_full: torch.Tensor,
+    *,
+    gt_vis: torch.Tensor | None = None,
+    valid_frame_mask: torch.Tensor | None = None,
+    ignore_pixel_mask: torch.Tensor | None = None,
+    sample_weights: torch.Tensor | None = None,
+    boundary_boost: float = 2.0,
+    focal_alpha: float = 0.25,
+    focal_gamma: float = 2.0,
+) -> torch.Tensor:
+    """Gen 7 boundary-weighted FocalBCE supervising Pass-1 binary error map strictly on `t >= 1` visible frames (`#667`).
+
+    Preserves `<8px` tiny objects via max-pool rescue (`gt_s4_area >= 0.25` with fallback to `gt_s4_max > 0.5`
+    whenever full-res `gt_vis == 1`) and strictly zeros absent/invalid/ignored pixels (zero D2H syncs!).
+    """
+    with torch.amp.autocast(device_type=unc_logits.device.type, enabled=False):
+        ul = unc_logits.float()
+        p1 = pass1_logits_s4.detach().float()
+        gt = gt_masks_full.float()
+        if ul.ndim == 4:
+            ul = ul.unsqueeze(2)
+        if p1.ndim == 4:
+            p1 = p1.unsqueeze(2)
+        if gt.ndim == 4:
+            gt = gt.unsqueeze(2)
+        bsz, t_len, _, h4, w4 = ul.shape
+        zero = ul.sum() * 0.0
+        if t_len <= 1:
+            return zero
+
+        t_sub = t_len - 1
+        n_fr = bsz * t_sub
+        ul_prop = ul[:, 1:].contiguous()
+        p1_prop = p1[:, 1:].contiguous()
+        gt_prop = gt[:, 1:].contiguous()
+        h_full, w_full = int(gt_prop.shape[-2]), int(gt_prop.shape[-1])
+
+        with torch.no_grad():
+            gt_2d = gt_prop.reshape(n_fr, 1, h_full, w_full)
+            gt_area = F.interpolate(gt_2d, size=(h4, w4), mode="area")
+            if h_full >= h4 and w_full >= w4 and h_full % h4 == 0 and w_full % w4 == 0:
+                gt_max = F.max_pool2d(
+                    gt_2d,
+                    kernel_size=(h_full // h4, w_full // w4),
+                    stride=(h_full // h4, w_full // w4),
+                )
+            else:
+                gt_max = F.adaptive_max_pool2d(gt_2d, output_size=(h4, w4))
+            gt_bin = (gt_area >= 0.25).float()
+            has_area = gt_bin.sum(dim=(-2, -1), keepdim=True) > 0.5
+            # Tiny-object (<8px) rescue: if full-res mask exists but area < 0.25, keep max-pooled cell!
+            gt_s4 = torch.where(has_area, gt_bin, (gt_max > 0.5).float())
+
+            if gt_vis is None:
+                gt_vis_f = (gt_2d.sum(dim=(-2, -1)) > 0.5).float().view(bsz, t_sub)
+            else:
+                gt_vis_f = gt_vis.to(device=ul.device, dtype=torch.float32)
+                if gt_vis_f.shape[1] == t_len:
+                    gt_vis_f = gt_vis_f[:, 1:]
+
+            if valid_frame_mask is None:
+                vf = torch.ones((bsz, t_sub), dtype=torch.float32, device=ul.device)
+            else:
+                vf_full = valid_frame_mask.to(device=ul.device, dtype=torch.float32)
+                vf = vf_full[:, 1:] if vf_full.shape[1] == t_len else vf_full
+            sw = (
+                torch.ones((bsz,), dtype=torch.float32, device=ul.device)
+                if sample_weights is None
+                else sample_weights.to(device=ul.device, dtype=torch.float32)
+            )
+            if ignore_pixel_mask is not None:
+                ign_2d = ignore_pixel_mask[:, 1:].float().reshape(n_fr, 1, h_full, w_full)
+                if h_full >= h4 and w_full >= w4 and h_full % h4 == 0 and w_full % w4 == 0:
+                    ign_s4 = F.max_pool2d(
+                        ign_2d,
+                        kernel_size=(h_full // h4, w_full // w4),
+                        stride=(h_full // h4, w_full // w4),
+                    )
+                else:
+                    ign_s4 = F.adaptive_max_pool2d(ign_2d, output_size=(h4, w4))
+                pv_s4: torch.Tensor | None = (1.0 - ign_s4.clamp(0.0, 1.0)).view(bsz, t_sub, 1, h4, w4)
+            else:
+                pv_s4 = None
+
+            err_target = ((p1_prop > 0.0) != (gt_s4.view(bsz, t_sub, 1, h4, w4) > 0.5)).float()
+            band = _morphological_boundary_band(gt_s4, radius=1).view(bsz, t_sub, 1, h4, w4)
+            pix_w = 1.0 + float(boundary_boost) * band
+            if pv_s4 is not None:
+                pix_w = pix_w * pv_s4
+
+        bce = F.binary_cross_entropy_with_logits(ul_prop, err_target, reduction="none")
+        probs = torch.sigmoid(ul_prop)
+        p_t = probs * err_target + (1.0 - probs) * (1.0 - err_target)
+        alpha_t = float(focal_alpha) * err_target + (1.0 - float(focal_alpha)) * (1.0 - err_target)
+        focal = alpha_t * ((1.0 - p_t).clamp(min=0.0).pow(float(focal_gamma))) * bce
+
+        pix_denom = pix_w.sum(dim=(2, 3, 4))
+        frame_unc = (focal * pix_w).sum(dim=(2, 3, 4)) / pix_denom.clamp(min=1.0)
+        vis_fw = (pix_denom > 0.0).float() * vf * gt_vis_f * sw.view(bsz, 1)
+        vis_sum = vis_fw.sum().clamp(min=1.0)
+        any_vis = (vis_fw.sum() > 0.0).float()
+        return (frame_unc * vis_fw).sum() / vis_sum * any_vis
+
+
 class VOSLoss(nn.Module):
     """Composite FP32 VOS supervision loss with strict ignore/gap masking & deep supervision.
 
@@ -2280,6 +2387,8 @@ class VOSLoss(nn.Module):
         occ_focal_gamma: float = 0.0,
         joint_empty_weight: float = 0.0,
         pointrend_weight: float = 0.0,
+        unc_weight: float = 0.0,
+        pass1_aux_weight: float = 0.0,
         aux_native_res: bool = True,
     ) -> None:
         super().__init__()
@@ -2329,6 +2438,8 @@ class VOSLoss(nn.Module):
         self.occ_focal_gamma = float(max(0.0, float(occ_focal_gamma)))
         self.joint_empty_weight = float(max(0.0, float(joint_empty_weight)))
         self.pointrend_weight = float(max(0.0, float(pointrend_weight)))
+        self.unc_weight = float(max(0.0, float(unc_weight)))
+        self.pass1_aux_weight = float(max(0.0, float(pass1_aux_weight)))
         self.aux_native_res = bool(aux_native_res)
         self._scalar_cache: dict[tuple[torch.device, float], torch.Tensor] = {}
 
@@ -2363,6 +2474,14 @@ class VOSLoss(nn.Module):
     def set_pointrend_weight(self, weight: float) -> None:
         """Dynamically update post-decoder `PointRendHead` sparse BCE loss weight (Gen 6)."""
         self.pointrend_weight = float(max(0.0, float(weight)))
+
+    def set_unc_weight(self, weight: float) -> None:
+        """Dynamically update Gen 7 `DecoderIterCorr2Pass` boundary-weighted FocalBCE uncertainty weight."""
+        self.unc_weight = float(max(0.0, float(weight)))
+
+    def set_pass1_aux_weight(self, weight: float) -> None:
+        """Dynamically update Gen 7 `DecoderIterCorr2Pass` Pass-1 `s=4` lightweight supervision weight."""
+        self.pass1_aux_weight = float(max(0.0, float(weight)))
 
     def set_lovasz_weight(self, weight: float) -> None:
         """Dynamically update sampled Lovász-Hinge loss weight (no-op on v1)."""
@@ -2750,6 +2869,10 @@ class VOSLoss(nn.Module):
         point_coords: torch.Tensor | None = None,
         point_valid: torch.Tensor | None = None,
         pointrend_weight: float | None = None,
+        unc_logits: torch.Tensor | None = None,
+        pass1_mask_logits_s4: torch.Tensor | None = None,
+        unc_weight: float | None = None,
+        pass1_aux_weight: float | None = None,
         return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Compute FP32 VOS loss (`v1` or `v2`) and detached diagnostic metrics."""
@@ -3074,6 +3197,66 @@ class VOSLoss(nn.Module):
             else:
                 pointrend_loss = zero
 
+            # Optional Gen 7 DecoderIterCorr2Pass Pass-1 s=4 lightweight supervision & uncertainty error loss (`#667`)
+            eff_p1_w = self.pass1_aux_weight if pass1_aux_weight is None else float(max(0.0, pass1_aux_weight))
+            if pass1_mask_logits_s4 is not None and eff_p1_w > 0.0 and t_len > 1:
+                p1_f = pass1_mask_logits_s4.float()
+                if p1_f.ndim == 4:
+                    p1_f = p1_f.unsqueeze(2)
+                p1_prop = p1_f[:, 1:].contiguous()
+                h4_p, w4_p = int(p1_prop.shape[-2]), int(p1_prop.shape[-1])
+                ign_prop_p1 = None if ign_full is None else ign_full[:, 1:].contiguous()
+                if self.loss_version == "v1":
+                    if (h4_p, w4_p) != (h, w):
+                        b_p, t_p, c_p = p1_prop.shape[:3]
+                        p1_up = F.interpolate(
+                            p1_prop.reshape(b_p * t_p, c_p, h4_p, w4_p),
+                            size=(h, w),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).reshape(b_p, t_p, c_p, h, w)
+                    else:
+                        p1_up = p1_prop
+                    _, _, pass1_s4_loss = self._mask_loss_single_scale(
+                        p1_up, targets_prop, pv_prop, vf[:, 1:], sw
+                    )
+                else:
+                    t_p1, ign_p1 = self._downsample_for_aux(targets_prop, ign_prop_p1, h4_p, w4_p)
+                    pv_p1 = (
+                        None
+                        if ign_p1 is None
+                        else (1.0 - ign_p1) * vf[:, 1:].view(bsz, t_len - 1, 1, 1, 1)
+                    )
+                    _, _, _, _, pass1_s4_loss = self._mask_loss_v2(
+                        p1_prop,
+                        t_p1,
+                        pv_p1,
+                        vf[:, 1:],
+                        sw,
+                        gt_vis_override=gt_vis_prop,
+                        scale_w_override=scale_w_prop,
+                        is_soft_targets=True,
+                        lightweight=True,
+                    )
+                total_loss = total_loss + eff_p1_w * pass1_s4_loss
+            else:
+                pass1_s4_loss = zero
+
+            eff_unc_w = self.unc_weight if unc_weight is None else float(max(0.0, unc_weight))
+            if unc_logits is not None and pass1_mask_logits_s4 is not None and eff_unc_w > 0.0 and t_len > 1:
+                unc_loss = compute_uncertainty_loss(
+                    unc_logits,
+                    pass1_mask_logits_s4,
+                    targets,
+                    gt_vis=gt_vis_prop,
+                    valid_frame_mask=vf[:, 1:],
+                    ignore_pixel_mask=ign_full,
+                    sample_weights=sw,
+                )
+                total_loss = total_loss + eff_unc_w * unc_loss
+            else:
+                unc_loss = zero
+
             if not return_metrics:
                 return total_loss, {}
 
@@ -3087,6 +3270,8 @@ class VOSLoss(nn.Module):
                 "loss_aux": float(aux_loss_total.detach().item()),
                 "loss_corr_aux": float(corr_aux_loss.detach().item()),
                 "loss_pointrend": float(pointrend_loss.detach().item()),
+                "loss_pass1_s4": float(pass1_s4_loss.detach().item()),
+                "loss_unc": float(unc_loss.detach().item()),
             }
             if self.loss_version == "v2":
                 metrics["loss_ohem_bce"] = metrics["loss_bce_focal"]

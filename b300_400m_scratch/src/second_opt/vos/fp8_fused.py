@@ -2629,21 +2629,37 @@ def can_use_fused_rmsnorm_qkv(
     mixer: nn.Module,
     x: torch.Tensor,
     M: int | None = None,
+    *,
+    thw: tuple[int, int, int] | None = None,
 ) -> bool:
     """True iff `norm1` + `mixer.{wq,wk,wv}` can execute fused RMSNorm + 1x shared MXFP8 QKV.
 
     Automatically returns False on:
       - `set_fp8_enabled(model, False)` BF16 cooldown (via `FP8Linear._can_use_fp8`),
       - `min_in_features` / `min_m` / `fp8_eval` threshold misses,
-      - `asym_kv_pool=True` (`wk`/`wv` operate on pooled `x_kv` rather than full-res `h`),
+      - active `asym_kv_pool=True` (`min(H, W) >= asym_kv_min_hw` where `wk`/`wv` operate on
+        pooled `x_kv` rather than full-res `h`; grids with `min(H, W) < asym_kv_min_hw`, e.g.
+        `256^2` `16x16` when `asym_kv_min_hw=24`, fall through seamlessly to this dense path!),
       - `_skip_fused_shared_qkv=True` or missing `_forward_from_qkv` hook,
       - attached forward/backward hooks (e.g. K-FAC).
     """
     D = x.shape[-1]
     if not x.is_cuda or D > 8192 or (D % 32 != 0):
         return False
-    if getattr(mixer, "_skip_fused_shared_qkv", False) or getattr(mixer, "asym_kv_pool", False):
+    if getattr(mixer, "_skip_fused_shared_qkv", False):
         return False
+    if getattr(mixer, "asym_kv_pool", False):
+        eff_thw = thw
+        if eff_thw is None and x.ndim == 5:
+            eff_thw = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))
+        stride = int(getattr(mixer, "asym_kv_stride", 2))
+        min_hw = int(getattr(mixer, "asym_kv_min_hw", 0))
+        asym_active = stride > 1 and (
+            eff_thw is None
+            or (int(eff_thw[0]) > 1 and min(int(eff_thw[1]), int(eff_thw[2])) >= min_hw)
+        )
+        if asym_active:
+            return False
     if not hasattr(mixer, "_forward_from_qkv"):
         return False
     if has_module_hooks(norm1) or has_module_hooks(mixer):
@@ -2686,6 +2702,9 @@ def can_use_fused_rmsnorm_asym_qkv(
         return False
     s = int(getattr(mixer, "asym_kv_stride", 2))
     if s not in (2, 3, 4) or thw is None or int(thw[0]) <= 1:
+        return False
+    min_hw = int(getattr(mixer, "asym_kv_min_hw", 0))
+    if min(int(thw[1]), int(thw[2])) < min_hw:
         return False
     if not hasattr(mixer, "_forward_from_qkv"):
         return False

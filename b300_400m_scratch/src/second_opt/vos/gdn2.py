@@ -4398,6 +4398,107 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         rstd = torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + self.rms_norm_eps)
         return (xf * rstd * self.o_norm_w.float()).to(dtype=x.dtype)
 
+    def _run_m3_temporal_scan(
+        self,
+        G1: torch.Tensor,
+        U1: torch.Tensor,
+        G2: torch.Tensor | None,
+        U2: torch.Tensor | None,
+        x_pool: torch.Tensor,
+        vis_f: torch.Tensor,
+        a_t: torch.Tensor,
+        sb_t: torch.Tensor,
+        w_t: torch.Tensor,
+        *,
+        eff_init: torch.Tensor | None = None,
+        use_triton: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Shared GDN2-M3 temporal scan (Rank-2 MIMO + Complex-RoPE + Exponential-Trapezoidal + WY scan).
+
+        Used identically by dense S4-fused `FrameChunkGatedDeltaNet2._forward_from_qkv` AND sparse
+        `SPRINT-VOS` (`sprint_vos.py`), guaranteeing exact mathematical & gradient parity.
+        Returns `(S_read, S_final)` where `S_read = R(theta_t)^T @ S_all` ready for `Q_spatial @ S_read`.
+        """
+        assert self.tau_proj is not None and self.theta_proj is not None
+        B, T, H, D, _ = G1.shape
+        gemm_dt = G1.dtype
+        use_mimo2 = (
+            (self.m3_mimo_rank >= 2)
+            and (G2 is not None)
+            and (U2 is not None)
+            and (self.mimo_mix_proj is not None)
+            and (self.mimo_v_scale is not None)
+        )
+        if use_mimo2:
+            assert G2 is not None and U2 is not None and self.mimo_mix_proj is not None and self.mimo_v_scale is not None
+            U2_sc = U2.float() * (1.0 + self.mimo_v_scale.float().view(1, 1, H, 1, D))
+            mix = (0.5 * torch.sigmoid(self.mimo_mix_proj(x_pool).float())).view(B, T, H, 1, 1)
+            G_raw = (1.0 - mix) * G1.float() + mix * G2.float()
+            U_raw = (1.0 - mix) * U1.float() + mix * U2_sc
+        else:
+            G_raw = G1.float()
+            U_raw = U1.float()
+
+        # Exact frame-level temporal complex RoPE directly on tiny [B, T, H, D, D] summaries!
+        dtheta = math.pi * torch.tanh(self.theta_proj(x_pool).float().view(B, T, H, D // 2))
+        dtheta = dtheta * vis_f.view(B, T, 1, 1)
+        if T > 1:
+            theta = torch.cat(
+                [torch.zeros((B, 1, H, D // 2), device=G1.device, dtype=torch.float32), dtheta[:, 1:].cumsum(dim=1)],
+                dim=1,
+            )
+        else:
+            theta = torch.zeros((B, 1, H, D // 2), device=G1.device, dtype=torch.float32)
+        c_th = torch.cos(theta)
+        s_th = torch.sin(theta)
+        G_rot = _rot_dd_bilin(G_raw, c_th, s_th).to(dtype=gemm_dt)
+        U_rot = _rot_dd_left(U_raw, c_th, s_th)
+
+        # Exact exponential-trapezoidal discretization on [B, T, H, D, D]
+        nf = self.n_fwd_heads if (self.bidirectional and T > 1) else H
+        lam = (0.1 + 0.8 * torch.sigmoid(self.tau_proj(x_pool).float())).view(B, T, H, 1, 1)
+        WU = U_rot * w_t.unsqueeze(-2)
+        if T > 1:
+            vis_5d = vis_f.view(B, T, 1, 1, 1)
+            u_fwd_0 = WU[:, :1, :nf]
+            u_fwd_rest = (
+                lam[:, 1:, :nf] * WU[:, 1:, :nf]
+                + (1.0 - lam[:, 1:, :nf]) * vis_5d[:, 1:] * a_t[:, 1:, :nf, :, None] * WU[:, :-1, :nf]
+            )
+            u_fwd = torch.cat((u_fwd_0, u_fwd_rest), dim=1)
+            if nf < H:
+                u_bwd_rest = (
+                    lam[:, :-1, nf:] * WU[:, :-1, nf:]
+                    + (1.0 - lam[:, :-1, nf:]) * vis_5d[:, :-1] * a_t[:, :-1, nf:, :, None] * WU[:, 1:, nf:]
+                )
+                u_bwd_last = WU[:, -1:, nf:]
+                u_bwd = torch.cat((u_bwd_rest, u_bwd_last), dim=1)
+                U_scan = torch.cat((u_fwd, u_bwd), dim=2).to(dtype=gemm_dt)
+            else:
+                U_scan = u_fwd.to(dtype=gemm_dt)
+        else:
+            U_scan = WU.to(dtype=gemm_dt)
+        w_scan = torch.ones_like(w_t)
+
+        if use_triton and _HAS_TRITON and G_rot.is_cuda:
+            S_all, S_final = triton_gdn2_state_scan(
+                G_rot, U_scan, a_t, sb_t, w_scan, init_state=eff_init, n_fwd_heads=nf
+            )
+        else:
+            if nf < H:
+                G_in = torch.cat([G_rot[:, :, :nf], G_rot[:, :, nf:].flip(1)], dim=2)
+                U_in = torch.cat([U_scan[:, :, :nf], U_scan[:, :, nf:].flip(1)], dim=2)
+                a_in = torch.cat([a_t[:, :, :nf], a_t[:, :, nf:].flip(1)], dim=2)
+                sb_in = torch.cat([sb_t[:, :, :nf], sb_t[:, :, nf:].flip(1)], dim=2)
+                w_in = torch.cat([w_scan[:, :, :nf], w_scan[:, :, nf:].flip(1)], dim=2)
+                S_scan, S_final = gdn2_state_scan_pytorch(G_in, U_in, a_in, sb_in, w_in, init_state=eff_init)
+                S_all = torch.cat([S_scan[:, :, :nf], S_scan[:, :, nf:].flip(1)], dim=2)
+            else:
+                S_all, S_final = gdn2_state_scan_pytorch(G_rot, U_scan, a_t, sb_t, w_scan, init_state=eff_init)
+
+        S_read = _rot_dd_left_t(S_all.float(), c_th, s_th).to(dtype=gemm_dt)
+        return S_read, S_final
+
     def _forward_from_qkv(
         self,
         x_flat: torch.Tensor,
@@ -4574,64 +4675,23 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
                     k_all, v_all, sqrt_pi, sqrt_pi2, cos, sin, use_mimo2, R, T, N, bool(self.use_2d_rope)
                 )
 
-            gemm_dt = G1.dtype
-            if use_mimo2:
-                assert self.mimo_mix_proj is not None and self.mimo_v_scale is not None
-                U2_sc = U2.float() * (1.0 + self.mimo_v_scale.float().view(1, 1, H, 1, D))
-                mix = (0.5 * torch.sigmoid(self.mimo_mix_proj(x_pool).float())).view(B, T, H, 1, 1)
-                G_raw = (1.0 - mix) * G1.float() + mix * G2.float()
-                U_raw = (1.0 - mix) * U1.float() + mix * U2_sc
-            else:
-                G_raw = G1.float()
-                U_raw = U1.float()
-
-            # Exact frame-level temporal complex RoPE directly on tiny [B, T, H, D, D] summaries!
-            dtheta = math.pi * torch.tanh(self.theta_proj(x_pool).float().view(B, T, H, D // 2))
-            dtheta = dtheta * vis_f.view(B, T, 1, 1)
-            if T > 1:
-                theta = torch.cat(
-                    [torch.zeros((B, 1, H, D // 2), device=x_flat.device, dtype=torch.float32), dtheta[:, 1:].cumsum(dim=1)],
-                    dim=1,
-                )
-            else:
-                theta = torch.zeros((B, 1, H, D // 2), device=x_flat.device, dtype=torch.float32)
-            c_th = torch.cos(theta)
-            s_th = torch.sin(theta)
-            G_rot = _rot_dd_bilin(G_raw, c_th, s_th).to(dtype=gemm_dt)
-            U_rot = _rot_dd_left(U_raw, c_th, s_th)
-
-            # Exact exponential-trapezoidal discretization on [B, T, H, D, D]
-            nf = self.n_fwd_heads if (self.bidirectional and T > 1) else H
-            lam = (0.1 + 0.8 * torch.sigmoid(self.tau_proj(x_pool).float())).view(B, T, H, 1, 1)
-            WU = U_rot * w_t.unsqueeze(-2)
-            if T > 1:
-                vis_5d = vis_f.view(B, T, 1, 1, 1)
-                u_fwd_0 = WU[:, :1, :nf]
-                u_fwd_rest = (
-                    lam[:, 1:, :nf] * WU[:, 1:, :nf]
-                    + (1.0 - lam[:, 1:, :nf]) * vis_5d[:, 1:] * a_t[:, 1:, :nf, :, None] * WU[:, :-1, :nf]
-                )
-                u_fwd = torch.cat((u_fwd_0, u_fwd_rest), dim=1)
-                if nf < H:
-                    u_bwd_rest = (
-                        lam[:, :-1, nf:] * WU[:, :-1, nf:]
-                        + (1.0 - lam[:, :-1, nf:]) * vis_5d[:, :-1] * a_t[:, :-1, nf:, :, None] * WU[:, 1:, nf:]
-                    )
-                    u_bwd_last = WU[:, -1:, nf:]
-                    u_bwd = torch.cat((u_bwd_rest, u_bwd_last), dim=1)
-                    U_scan = torch.cat((u_fwd, u_bwd), dim=2).to(dtype=gemm_dt)
-                else:
-                    U_scan = u_fwd.to(dtype=gemm_dt)
-            else:
-                U_scan = WU.to(dtype=gemm_dt)
-            w_scan = torch.ones_like(w_t)
-
             eff_init = init_state.float() if init_state is not None else None
             if R > 0:
                 eff_init = s_pre if eff_init is None else (eff_init + s_pre)
 
-            S_all, S_final = triton_gdn2_state_scan(G_rot, U_scan, a_t, sb_t, w_scan, init_state=eff_init, n_fwd_heads=nf)
-            S_read = _rot_dd_left_t(S_all.float(), c_th, s_th).to(dtype=gemm_dt)
+            S_read, S_final = self._run_m3_temporal_scan(
+                G1,
+                U1,
+                G2 if use_mimo2 else None,
+                U2 if use_mimo2 else None,
+                x_pool,
+                vis_f,
+                a_t,
+                sb_t,
+                w_t,
+                eff_init=eff_init,
+                use_triton=True,
+            )
 
             if compiling:
                 out_4d = _gdn2_m3_readout_fwd_op(

@@ -764,7 +764,7 @@ def test_shard_handle_concurrent_open_thread_safety_and_zero_d2h_sync(tmp_path: 
     _, manifest = _make_synthetic_shard_dataset(tmp_path, n_clips=16, t=4, size=32)
     # Repeat multiple cold handles to maximize thread contention on `_ensure_open()`
     for _ in range(5):
-        ds = VOSMemmapDataset(manifest)
+        ds = VOSMemmapDataset(manifest, eager_open_mmaps=False)
         shard = ds.shards[0]
         assert shard._opened is False
         n_threads = 16
@@ -2198,3 +2198,332 @@ def test_gen6_r6_metrics_occ_focal_joint_empty_pointrend_bayesian_and_viterbi() 
     vit_l = viterbi_smooth_occ(torch.logit(occ_seq).unsqueeze(-1), stay_prob=0.92, from_logits=True)
     assert vit_l.shape == (2, 8, 1)
     assert torch.equal(vit_l.squeeze(-1), vit)
+
+
+# ---------------------------------------------------------------------------
+# 10. Gen 7 (`#676`): L_unc Tiny-Rescue, F2 Zero-Ignore Recompile Fix, F3 Eager MMap & Synthetic-T16
+# ---------------------------------------------------------------------------
+
+
+def test_gen7_l_unc_tiny_rescue_compilable_zero_ignore_and_eager_mmap(tmp_path: Path) -> None:
+    """Verify #667 L_unc (tiny-object <8px rescue, 100% absent zero-grad), F2 0-recompile & F3 eager mmap."""
+    import inspect
+    from second_opt.vos.metrics import compute_uncertainty_loss
+    from second_opt.vos.regional_compile import CompilableVOSLoss
+
+    # 1. Zero D2H syncs on all new Gen 7 uncertainty & pass1 loss helpers
+    for fn_name, fn in [
+        ("compute_uncertainty_loss", compute_uncertainty_loss),
+        ("VOSLoss.set_unc_weight", VOSLoss.set_unc_weight),
+        ("VOSLoss.set_pass1_aux_weight", VOSLoss.set_pass1_aux_weight),
+    ]:
+        src = inspect.getsource(fn)
+        assert ".any()" not in src, f"D2H sync `.any()` in {fn_name}"
+        assert ".item()" not in src, f"D2H sync `.item()` in {fn_name}"
+
+    torch.manual_seed(77)
+    b, t, h, w = 2, 4, 64, 64
+    h4, w4 = h // 4, w // 4
+
+    # 2. 100% absent batch -> exact 0.0 loss and 0.0 finite grad
+    t_empty = torch.zeros((b, t, 1, h, w), dtype=torch.float32)
+    t_empty[:, 0, 0, 16:32, 16:32] = 1.0  # t=0 visible, all t>=1 absent!
+    unc_e = torch.randn((b, t, 1, h4, w4), dtype=torch.float32, requires_grad=True)
+    p1_e = torch.randn((b, t, 1, h4, w4), dtype=torch.float32, requires_grad=True)
+    l_emp = compute_uncertainty_loss(unc_e, p1_e, t_empty)
+    assert float(l_emp.item()) == pytest.approx(0.0, abs=1e-7)
+    l_emp.backward()
+    assert unc_e.grad is not None and torch.isfinite(unc_e.grad).all()
+    assert float(unc_e.grad.abs().max().item()) == 0.0
+    assert p1_e.grad is None  # pass1_mask_logits_s4 MUST be detached inside compute_uncertainty_loss!
+
+    # 3. <8px tiny-object rescue (6 px object -> avg_pool=6/16=0.375, 2 px -> avg_pool=2/16=0.125 < 0.25 BUT max_pool=1.0 > 0.5!)
+    t_tiny = torch.zeros((b, t, 1, h, w), dtype=torch.float32)
+    t_tiny[0, :, 0, 20:21, 20:22] = 1.0  # 2 px ultra-tiny object inside one 4x4 cell -> rescued via max_pool2d!
+    t_tiny[1, 0, 0, 10:26, 10:26] = 1.0
+    t_tiny[1, 1:3, 0, 10:26, 10:26] = 1.0
+    # clip 1 frame 3 is invalid; clip 1 frame 2 top-left quadrant is ignored
+    vf = torch.ones((b, t), dtype=torch.bool)
+    vf[1, 3] = False
+    ign = torch.zeros((b, t, 1, h, w), dtype=torch.bool)
+    ign[1, 2, 0, 0:32, 0:32] = True
+
+    unc_t = torch.zeros((b, t, 1, h4, w4), dtype=torch.float32, requires_grad=True)
+    p1_t = torch.full((b, t, 1, h4, w4), -3.0, dtype=torch.float32, requires_grad=True)  # misses tiny object -> error=1!
+    l_tiny = compute_uncertainty_loss(unc_t, p1_t, t_tiny, valid_frame_mask=vf, ignore_pixel_mask=ign)
+    assert torch.isfinite(l_tiny) and float(l_tiny.item()) > 0.0
+    l_tiny.backward()
+    assert unc_t.grad is not None and torch.isfinite(unc_t.grad).all()
+    assert p1_t.grad is None  # detached!
+    assert float(unc_t.grad[:, 0].abs().max().item()) == 0.0      # t=0 untouched
+    assert float(unc_t.grad[1, 3].abs().max().item()) == 0.0      # invalid frame untouched
+    assert float(unc_t.grad[1, 2, 0, 0:8, 0:8].abs().max().item()) == 0.0  # ignored pixels untouched
+    assert float(unc_t.grad[0, 1, 0, 5, 5].abs().item()) > 0.0    # 2px tiny object cell (20//4=5) rescued & supervised!
+
+    # 4. VOSLoss + CompilableVOSLoss parity & linear scaling for pass1_aux_weight + unc_weight + F2 0-recompiles
+    logits = torch.randn((b, t, 1, h, w), dtype=torch.float32) * 0.5
+    occ = torch.randn((b, t, 1), dtype=torch.float32) * 0.5
+    p1_det = torch.randn((b, t, 1, h4, w4), dtype=torch.float32)
+    unc_det = torch.randn((b, t, 1, h4, w4), dtype=torch.float32)
+
+    crit_base = VOSLoss(
+        loss_version="v2",
+        ohem_min_pixels=16,
+        lovasz_num_points=256,
+        pass1_aux_weight=0.0,
+        unc_weight=0.0,
+    )
+    crit_ic2 = VOSLoss(
+        loss_version="v2",
+        ohem_min_pixels=16,
+        lovasz_num_points=256,
+        pass1_aux_weight=0.25,
+        unc_weight=0.15,
+    )
+    torch.manual_seed(11)
+    l_b, m_b = crit_base(
+        logits, t_tiny, occ_logits=occ, valid_frame_mask=vf, ignore_pixel_mask=ign,
+        unc_logits=unc_det, pass1_mask_logits_s4=p1_det, return_metrics=True,
+    )
+    torch.manual_seed(11)
+    l_i, m_i = crit_ic2(
+        logits, t_tiny, occ_logits=occ, valid_frame_mask=vf, ignore_pixel_mask=ign,
+        unc_logits=unc_det, pass1_mask_logits_s4=p1_det, return_metrics=True,
+    )
+    assert m_b["loss_pass1_s4"] == pytest.approx(0.0) and m_b["loss_unc"] == pytest.approx(0.0)
+    assert m_i["loss_pass1_s4"] > 0.0 and m_i["loss_unc"] > 0.0
+    assert float((l_i - l_b).item()) == pytest.approx(
+        0.25 * m_i["loss_pass1_s4"] + 0.15 * m_i["loss_unc"], abs=1e-5
+    )
+
+    # Parity between VOSLoss and CompilableVOSLoss (both ignore=None and ignore=Tensor)
+    comp = CompilableVOSLoss(crit_ic2, compile_core=False)
+    for cur_ign in (None, ign):
+        torch.manual_seed(19)
+        l_ref, _ = crit_ic2(
+            logits, t_tiny, occ_logits=occ, valid_frame_mask=vf, ignore_pixel_mask=cur_ign,
+            unc_logits=unc_det, pass1_mask_logits_s4=p1_det, return_metrics=False,
+        )
+        torch.manual_seed(19)
+        l_cmp, _ = comp(
+            logits, t_tiny, occ_logits=occ, valid_frame_mask=vf, ignore_pixel_mask=cur_ign,
+            unc_logits=unc_det, pass1_mask_logits_s4=p1_det, return_metrics=False,
+        )
+        assert torch.allclose(l_cmp, l_ref, atol=1e-4, rtol=1e-4)
+
+    # F2 CUDA test: alternating ignore_pixel_mask=None and ignore_pixel_mask=Tensor causes ZERO Dynamo recompiles!
+    if torch.cuda.is_available():
+        import torch._dynamo as _dynamo
+
+        dev = torch.device("cuda:0")
+        crit_gpu = VOSLoss(
+            loss_version="v2",
+            ohem_min_pixels=16,
+            lovasz_num_points=256,
+            pass1_aux_weight=0.25,
+            unc_weight=0.15,
+        ).to(dev)
+        comp_gpu = CompilableVOSLoss(crit_gpu, compile_core=True)
+        lg = logits.to(dev)
+        tg = t_tiny.to(dev)
+        og = occ.to(dev)
+        vfg = vf.to(dev)
+        igng = ign.to(dev)
+        p1g = p1_det.to(dev)
+        uncg = unc_det.to(dev)
+
+        # Warmup once with None, then run Tensor, then alternate -> frame count must NOT grow after first call!
+        l1, _ = comp_gpu(lg, tg, occ_logits=og, valid_frame_mask=vfg, ignore_pixel_mask=None, unc_logits=uncg, pass1_mask_logits_s4=p1g, return_metrics=False)
+        assert torch.isfinite(l1)
+        frames_after_warmup = int(_dynamo.utils.counters["frames"]["total"])
+        for cur_ign_g in (igng, None, igng, None):
+            lx, _ = comp_gpu(lg, tg, occ_logits=og, valid_frame_mask=vfg, ignore_pixel_mask=cur_ign_g, unc_logits=uncg, pass1_mask_logits_s4=p1g, return_metrics=False)
+            assert torch.isfinite(lx)
+        assert int(_dynamo.utils.counters["frames"]["total"]) == frames_after_warmup
+
+    # 5. F3: Eager mmap open at VOSMemmapDataset init, lazy open in advise_willneed, and prefetcher prime + flush_gpu_queue
+    _, man_path = _make_synthetic_shard_dataset(tmp_path, n_clips=12, t=6, size=32)
+    ds_eager = VOSMemmapDataset(man_path, eager_open_mmaps=True)
+    assert all(h._opened for h in ds_eager.shards)
+    ds_cold = VOSMemmapDataset(man_path, eager_open_mmaps=False)
+    assert all(not h._opened for h in ds_cold.shards)
+    ds_cold.shards[0].advise_willneed(0)
+    assert ds_cold.shards[0]._opened
+
+    devs = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devs.append(torch.device("cuda:0"))
+    for dev in devs:
+        ld = DistributedVOSLoader(ds_eager, batch_size=4, seed=5, num_threads=2)
+        with AsyncVOSBatchPrefetcher(
+            ld,
+            device=dev,
+            dtype=torch.bfloat16 if dev.type == "cuda" else torch.float32,
+            training=True,
+            augment=True,
+            occ_aug_prob=0.5,
+            double_buffer=True,
+        ) as pref:
+            pref.prime()
+            b0 = pref.next_batch()
+            assert b0.frames.shape == (4, 6, 3, 32, 32)
+            pref.set_aug_probs(occ_aug_prob=0.0)
+            pref.flush_gpu_queue()
+            b1 = pref.next_batch()
+            assert b1.frames.shape == (4, 6, 3, 32, 32)
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+
+
+def test_gen7_synthetic_t16_rules_triton_parity_and_hybrid_adapter(tmp_path: Path) -> None:
+    """Verify #668/#674: Synthetic-T16 Rule #1 cap <=0.15, MXFP8 validator, Triton parity & real+synth hybrid adapter."""
+    from second_opt.vos.data import VOSBatch
+    from second_opt.vos.synthetic_t16 import (
+        MAX_REVERSED_CLEAN_LONG_PROB,
+        MODE_DOUBLE_OCC_REAPPEAR,
+        SYNTH_T16_PRESETS,
+        SyntheticT16BatchAdapter,
+        SyntheticT16Config,
+        cap_reversed_clean_long,
+        synthesize_long_horizon_clip_gpu,
+        validate_mxfp8_t16_geometry,
+        verify_zero_eval_leakage,
+    )
+
+    # 1. #674 Rule #1: reversed synthetic clean_long MUST be <= 0.15 everywhere!
+    assert MAX_REVERSED_CLEAN_LONG_PROB == pytest.approx(0.15)
+    for preset_name in ("gen7_safe", "balanced_eval_density", "default_r7", "hard_reappear", "t12_fast"):
+        cfg_p = SYNTH_T16_PRESETS[preset_name]
+        assert cfg_p.p_clean_long <= 0.15 + 1e-9
+    bad_cfg = SyntheticT16Config(
+        p_double_occ_reappear=0.25,
+        p_pingpong_crossing=0.20,
+        p_cut_reentry=0.10,
+        p_clean_long=0.45,
+    )
+    capped = cap_reversed_clean_long(bad_cfg)
+    assert capped.p_clean_long == pytest.approx(0.15)
+    assert (
+        capped.p_double_occ_reappear
+        + capped.p_pingpong_crossing
+        + capped.p_cut_reentry
+        + capped.p_clean_long
+    ) == pytest.approx(1.0, abs=1e-6)
+
+    # 2. MXFP8 32-row alignment validator for Stage-4 T=16
+    with pytest.raises(ValueError, match="MXFP8 alignment violation"):
+        validate_mxfp8_t16_geometry(micro_batch_size=2, img_size=512, t_len=16, fp8_enabled=True)
+    ok_geom = validate_mxfp8_t16_geometry(micro_batch_size=4, img_size=512, t_len=16, fp8_enabled=True)
+    assert ok_geom["M_total"] % 32 == 0 and ok_geom["L_tokens"] == 16 * 1024 + 8
+
+    # 3. Synthesize T=16 on CPU & CUDA (Triton vs PyTorch ref parity, bit-exact t=0, binary targets, 1->0->1 gaps)
+    def _make_t8_batch(dev: torch.device, seed: int = 12) -> VOSBatch:
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        b, t, h, w = 4, 8, 64, 64
+        fr = torch.rand((b, t, 3, h, w), generator=g, dtype=torch.float32).to(dev)
+        mk = torch.zeros((b, t, 1, h, w), dtype=torch.float32, device=dev)
+        for bi in range(b):
+            y0, x0 = 12 + bi * 4, 14 + bi * 3
+            mk[bi, :, 0, y0 : y0 + 20, x0 : x0 + 20] = 1.0
+        vf = torch.ones((b, t), dtype=torch.bool, device=dev)
+        pm = torch.ones((b, t), dtype=torch.bool, device=dev)
+        return VOSBatch(
+            frames=fr,
+            prompt_mask=mk[:, 0].clone(),
+            target_masks=mk,
+            valid_frame_mask=vf,
+            present_mask=pm,
+            ignore_pixel_mask=None,
+            sample_weights=torch.ones((b,), dtype=torch.float32, device=dev),
+            dataset_ids=torch.zeros((b,), dtype=torch.int64, device=dev),
+            is_pad=None,
+        )
+
+    b_cpu = _make_t8_batch(torch.device("cpu"))
+    out_cpu, meta_cpu = synthesize_long_horizon_clip_gpu(
+        b_cpu,
+        config=SyntheticT16Config(force_mode=MODE_DOUBLE_OCC_REAPPEAR),
+        target_t=16,
+        return_metadata=True,
+        generator=torch.Generator(device="cpu").manual_seed(101),
+    )
+    assert out_cpu.frames.shape == (4, 16, 3, 64, 64)
+    assert out_cpu.target_masks.shape == (4, 16, 1, 64, 64)
+    assert torch.equal(out_cpu.frames[:, 0], b_cpu.frames[:, 0])
+    assert torch.equal(out_cpu.prompt_mask, b_cpu.prompt_mask)
+    # Binary targets in {0, 1} and exact present_mask consistency
+    uniq = torch.unique(out_cpu.target_masks)
+    assert all(float(v.item()) in (0.0, 1.0) for v in uniq)
+    assert torch.equal(out_cpu.present_mask, out_cpu.target_masks.sum(dim=(2, 3, 4)) > 0.5)
+    # double_occ_reappear creates real 1 -> 0 -> 1 occlusion gaps with present_mask==False during gaps!
+    assert meta_cpu.mode_ids.tolist() == [0, 0, 0, 0]
+    assert int(meta_cpu.is_occluded_frame.sum().item()) > 0
+    assert torch.all(out_cpu.present_mask[meta_cpu.is_occluded_frame] == False)  # noqa: E712
+
+    if torch.cuda.is_available():
+        dev = torch.device("cuda:0")
+        b_gpu = _make_t8_batch(dev)
+        out_triton = synthesize_long_horizon_clip_gpu(
+            b_gpu,
+            config="gen7_safe",
+            target_t=16,
+            use_triton=True,
+            generator=torch.Generator(device=dev).manual_seed(202),
+        )
+        assert isinstance(out_triton, VOSBatch)
+        assert out_triton.frames.shape == (4, 16, 3, 64, 64)
+        assert torch.equal(out_triton.frames[:, 0], b_gpu.frames[:, 0])
+        assert torch.equal(out_triton.prompt_mask, b_gpu.prompt_mask)
+        assert torch.isfinite(out_triton.frames).all()
+        assert torch.equal(out_triton.present_mask, out_triton.target_masks.sum(dim=(2, 3, 4)) > 0.5)
+
+    # 4. SyntheticT16BatchAdapter: hybrid real (70%) + synthetic (30%) mixing + per-rank RNG
+    class _DummyPref:
+        def __init__(self, t_len: int, tag_val: float) -> None:
+            self.t_len = t_len
+            self.tag_val = tag_val
+            self.calls = 0
+
+        def next_batch(self) -> VOSBatch:
+            self.calls += 1
+            b = _make_t8_batch(torch.device("cpu"), seed=self.calls)
+            if self.t_len == 16:
+                fr = torch.full((4, 16, 3, 64, 64), self.tag_val, dtype=torch.float32)
+                mk = torch.cat([b.target_masks, b.target_masks], dim=1)
+                return VOSBatch(
+                    frames=fr,
+                    prompt_mask=mk[:, 0].clone(),
+                    target_masks=mk,
+                    valid_frame_mask=torch.ones((4, 16), dtype=torch.bool),
+                    present_mask=torch.ones((4, 16), dtype=torch.bool),
+                    ignore_pixel_mask=None,
+                    sample_weights=b.sample_weights,
+                    dataset_ids=b.dataset_ids,
+                    is_pad=None,
+                )
+            return b
+
+    t8_pref = _DummyPref(8, 0.2)
+    t16_real_pref = _DummyPref(16, 0.9)
+    adapter = SyntheticT16BatchAdapter(
+        config=bad_cfg,  # automatically capped <= 0.15 by enforce_clean_long_cap=True!
+        real_t16_prefetcher=t16_real_pref,
+        real_t16_mix_prob=0.70,
+        seed=42,
+        rank=3,
+    )
+    assert adapter.config.p_clean_long <= 0.15 + 1e-9
+    for _ in range(20):
+        bx = adapter.next_batch(t8_pref, target_hw=64, target_t=16)
+        assert bx.frames.shape == (4, 16, 3, 64, 64)
+    # Both real and synthetic sources were actively drawn!
+    assert t16_real_pref.calls > 0 and t8_pref.calls > 0
+
+    # 5. verify_zero_eval_leakage catches overlaps and passes on disjoint manifests
+    _, m_tr = _make_synthetic_shard_dataset(tmp_path / "tr", n_clips=4, t=4, size=32)
+    _, m_val_same = _make_synthetic_shard_dataset(tmp_path / "val_same", n_clips=4, t=4, size=32)
+    with pytest.raises(AssertionError, match="Eval leakage detected"):
+        verify_zero_eval_leakage(m_tr, [m_val_same], raise_on_leak=True)
+    rep_same = verify_zero_eval_leakage(m_tr, [m_val_same], raise_on_leak=False)
+    assert rep_same["zero_leakage_verified"] is False and rep_same["total_leaks"] > 0
+
