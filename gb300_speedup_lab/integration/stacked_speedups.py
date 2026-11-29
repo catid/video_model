@@ -208,6 +208,13 @@ def _apply_gdn2_fast(ctx: SpeedupContext) -> None:
     ctx.meta["gdn2_fast"] = {"patched": n_patched}
 
 
+def _apply_corr_hyena_fast(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.loss_corr.corr_hyena_fast import patch_corr_hyena_fast
+
+    info = patch_corr_hyena_fast(ctx.model)
+    ctx.meta["corr_hyena_fast"] = info
+
+
 def _apply_channels_last_1x1(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.compile_stem.regional_compile import patch_channels_last_1x1
 
@@ -389,6 +396,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
     },
     "post_fp8_pre_partition": {
         "gdn2_fast": _apply_gdn2_fast,
+        "corr_hyena_fast": _apply_corr_hyena_fast,
     },
     "post_partition_pre_opt": {
         "channels_last_1x1": _apply_channels_last_1x1,
