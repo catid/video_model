@@ -18,6 +18,15 @@ from gb300_speedup_lab.opt_ema.fused_zclip import (
     attach_clip_scale_to_optimizer,
     okls_stack_grads_scaled,
 )
+from gb300_speedup_lab.opt_ema.opt_wave2 import (
+    LateTailSWA,
+    build_late_tail_swa,
+    enable_dynamic_cg_aux_conv,
+    enable_fast_cadamw,
+    enable_fast_ns_muon,
+    enable_fast_okls_wave2,
+    optimize_hybrid_optimizer_wave2,
+)
 from gb300_speedup_lab.opt_ema.pipelined_bf16_allgather import (
     MockCollectiveAllGather,
     PipelinedAsyncSyncHandle,
@@ -56,4 +65,11 @@ __all__ = [
     "clear_schur_workspace_cache",
     "patch_okls_fast_refresh",
     "optimize_hybrid_optimizer_m3",
+    "enable_fast_ns_muon",
+    "enable_dynamic_cg_aux_conv",
+    "enable_fast_cadamw",
+    "enable_fast_okls_wave2",
+    "LateTailSWA",
+    "build_late_tail_swa",
+    "optimize_hybrid_optimizer_wave2",
 ]

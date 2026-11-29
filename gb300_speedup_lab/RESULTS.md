@@ -50,13 +50,14 @@
 | `opt_ema W6 (ema_k4)` | `opt-ema-worker` | Lossless* (W6, `<0.03%` EMA drift) | `163.38 ms` (`-11.08`) | `212.17 ms` (`-12.36`) | `-11.85 ms` | `61.70 GiB` (`-0.04`) | `26/26` pytest + `[audit-pass]` | `6f79d11` |
 | `fused_vos_loss_v2` | `loss-corr-kernels` | Lossless (P0-K1) | `167.43 ms` (`-7.03`) | `217.74 ms` (`-6.79`) | `-6.89 ms` | `61.75 GiB` (`+0.01`) | `56/56` pytest + `[audit-pass]` | `6f79d11` |
 | `gdn2_fast` | `loss-corr-kernels` | Lossless (P0-3/P1-K5c) | `164.89 ms` (`-9.57`) | `213.61 ms` (`-10.92`) | `-10.38 ms` | `60.75 GiB` (`-0.99`) | `20/20` pytest + `[audit-pass]` | `0ebe73e` |
-| `gaa_flat_concat` | `compile-stem-worker` | Lossless (P1-2) | `168.65 ms` (`-5.81`) | `217.14 ms` (`-7.39`) | `-6.75 ms` | `61.62 GiB` (`-0.12`) | `19/19` pytest + `[audit-pass]` | pending |
-| `fa3d_fused_prep` | `fp8-kernels` | Lossless (W3 M2a) | `163.80 ms` (`-10.66`) | `213.10 ms` (`-11.43`) | `-11.12 ms` | `60.62 GiB` (`-1.12`) | `114/114` pytest + `[audit-pass]` | pending |
-| `nvfp4_mlp` (`blocks[0..6]`, `min_m=20000`) | `fp8-kernels` | Quantized (Item #5 NVFP4) | `164.63 ms` (`-9.83`, MXFP8) | `217.67 ms` (`-6.86`, NVFP4) | `-8.05 ms` | `60.68 GiB` (`-1.06`) | `114/114` pytest + `[audit-pass]` | pending |
-| `rmsnorm2d_stem_decoder` | `compile-stem-worker` | Arch-Norm (Item #4b) | `162.64 ms` (`-11.82`) | `211.38 ms` (`-13.15`) | `-12.62 ms` | `54.52 GiB` (`-7.22`) | `10/10` pytest + `[audit-pass]` | pending |
-| `asymkv_fa3d` | `compile-stem-worker` | Arch (W4 M3) | `173.47 ms` (`-0.99`) | `211.71 ms` (`-12.82`) | `-8.09 ms` | `59.88 GiB` (`-1.86`) | `10/10` pytest + `[audit-pass]` | pending |
-| `pixelshuffle4x` | `compile-stem-worker` | Arch (W4 M3) | `161.33 ms` (`-13.13`) | `198.88 ms` (`-25.65`) | `-20.64 ms` | `50.09 GiB` (`-11.65`) | `10/10` pytest + `[audit-pass]` | pending |
-| `preset_2h4g2a` (`3:1` Linear:FA) | `compile-stem-worker` | Arch (W4 M3) | `176.43 ms` (`+1.97`) | `216.03 ms` (`-8.50`) | `-4.31 ms` | `61.38 GiB` (`-0.36`) | `10/10` pytest + `[audit-pass]` | pending |
+| `gaa_flat_concat` | `compile-stem-worker` | Lossless (P1-2) | `168.65 ms` (`-5.81`) | `217.14 ms` (`-7.39`) | `-6.75 ms` | `61.62 GiB` (`-0.12`) | `19/19` pytest + `[audit-pass]` | `2ed699a` |
+| `fa3d_fused_prep` | `fp8-kernels` | Lossless (W3 M2a) | `163.80 ms` (`-10.66`) | `213.10 ms` (`-11.43`) | `-11.12 ms` | `60.62 GiB` (`-1.12`) | `114/114` pytest + `[audit-pass]` | `2ed699a` |
+| `opt_wave2` (Dynamic-CG Aux + Fast NS/AOL + Fast OKLS) | `opt-ema-worker` | Lossless (W6 Wave-2) | `151.53 ms` (`-22.93`) | `199.63 ms` (`-24.90`, `opt=17.88`) | `-24.11 ms` | `61.74 GiB` (`+0.00`) | `40/40` pytest + `[audit-pass]` | pending |
+| `nvfp4_mlp` (`blocks[0..6]`, `min_m=20000`) | `fp8-kernels` | Quantized (Item #5 NVFP4) | `164.63 ms` (`-9.83`, MXFP8) | `217.67 ms` (`-6.86`, NVFP4) | `-8.05 ms` | `60.68 GiB` (`-1.06`) | `114/114` pytest + `[audit-pass]` | `2ed699a` |
+| `rmsnorm2d_stem_decoder` | `compile-stem-worker` | Arch-Norm (Item #4b) | `162.64 ms` (`-11.82`) | `211.38 ms` (`-13.15`) | `-12.62 ms` | `54.52 GiB` (`-7.22`) | `10/10` pytest + `[audit-pass]` | `2ed699a` |
+| `asymkv_fa3d` | `compile-stem-worker` | Arch (W4 M3) | `173.47 ms` (`-0.99`) | `211.71 ms` (`-12.82`) | `-8.09 ms` | `59.88 GiB` (`-1.86`) | `10/10` pytest + `[audit-pass]` | `2ed699a` |
+| `pixelshuffle4x` | `compile-stem-worker` | Arch (W4 M3) | `161.33 ms` (`-13.13`) | `198.88 ms` (`-25.65`) | `-20.64 ms` | `50.09 GiB` (`-11.65`) | `10/10` pytest + `[audit-pass]` | `2ed699a` |
+| `preset_2h4g2a` (`3:1` Linear:FA) | `compile-stem-worker` | Arch (W4 M3) | `176.43 ms` (`+1.97`) | `216.03 ms` (`-8.50`) | `-4.31 ms` | `61.38 GiB` (`-0.36`) | `10/10` pytest + `[audit-pass]` | `2ed699a` |
 
 ---
 
@@ -71,16 +72,18 @@
 | S2 | `S1 + channels_last_1x1,regional_compile` | `144.56 ms` (`-29.90`) | `200.37 ms` (`-24.16`) | `178.05 ms` (`-26.45`, `1.149×`) | `52.65 GiB` (`-9.09`) | `2.44076` (`Δ=0.00397`) | `8369686` |
 | S3 | `S2 + opt_ema W6 (ema_k4, fused_zclip, unified_aux_conv_normuon, dual_stream_cg_opt)` | `138.98 ms` (`-35.48`) | `194.01 ms` (`-30.52`, p90 `-38.69`) | `172.00 ms` (`-32.50`, `1.189×`) | `52.60 GiB` (`-9.14`) | `2.44063` (`Δ=0.00410`) | `6f79d11` |
 | S4 | `S3 + gdn2_fast` | `136.21 ms` (`-38.25`) | `189.27 ms` (`-35.26`) | `168.05 ms` (`-36.45`, `1.217×`) | `51.60 GiB` (`-10.14`) | `2.44191` (`Δ=0.00282`) | `0ebe73e` |
-| S5 | `S4 + gaa_flat_concat + fa3d_fused_prep` | `130.13 ms` (`-44.33`) | `183.23 ms` (`-41.30`, p90 `-49.17`) | `161.99 ms` (`-42.51`, `1.262×`) | `50.34 GiB` (`-11.40`) | `2.44132` (`Δ=0.00341`) | pending |
+| S5 | `S4 + gaa_flat_concat + fa3d_fused_prep` | `130.13 ms` (`-44.33`) | `183.23 ms` (`-41.30`, p90 `-49.17`) | `161.99 ms` (`-42.51`, `1.262×`) | `50.34 GiB` (`-11.40`) | `2.44132` (`Δ=0.00341`) | `2ed699a` |
+| S6 | `S5 + opt_wave2` | `107.65 ms` (`-66.81`, `1.621×`) | `171.48 ms` (`-53.05`, p90 `-60.94`) | `145.95 ms` (`-58.55`, `1.401×`) | `50.34 GiB` (`-11.40`) | `2.44130` (`Δ=0.00343`, `172.71 ms`) | pending |
 
-> **Stacking Note (`fused_vos_loss_v2` vs `regional_compile`):** Standalone against eager `VOSLoss`, `fused_vos_loss_v2` wins **`-6.89 ms` blended** (`-7.03 ms @ 384²`, `-6.79 ms @ 512²`, `bwd -5.08 ms @ 512²`). Under `regional_compile`, even compiled `FusedVOSLossV2` (`4.15/4.36 ms`) trails Inductor-compiled `CompilableVOSLoss` (`2.12/2.30 ms`) while using `4.3×` less loss VRAM (`71 MiB` vs `304 MiB`); S3–S5 keep `CompilableVOSLoss` for fastest steady-state latency and `fused_vos_loss_v2` remains the optimal eager / dynamic-shape drop-in.
+> **Stacking Note (`fused_vos_loss_v2` vs `regional_compile`):** Standalone against eager `VOSLoss`, `fused_vos_loss_v2` wins **`-6.89 ms` blended** (`-7.03 ms @ 384²`, `-6.79 ms @ 512²`, `bwd -5.08 ms @ 512²`). Under `regional_compile`, even compiled `FusedVOSLossV2` (`4.15/4.36 ms`) trails Inductor-compiled `CompilableVOSLoss` (`2.12/2.30 ms`) while using `4.3×` less loss VRAM (`71 MiB` vs `304 MiB`); S3–S6 keep `CompilableVOSLoss` for fastest steady-state latency and `fused_vos_loss_v2` remains the optimal eager / dynamic-shape drop-in.
 > **Stacking Note (`triton_fp8_fa` vs `cuDNN 9.26`):** Per M2b audit (`#54`), `cuDNN 9.26` native `sm_100` BF16 SDPA (`5.08 ms @ L=8200`) beats Triton 3.9 `tl.dot_scaled` MXFP8 FA due to Triton 3.9 warp-specialization limits; `triton_fp8_fa` is wired as an opt-in reference only.
 
-### 4B. Architecture-Accelerated Stack (`RMSNorm2D`, `NVFP4`, `AsymKV-FA3D`, `2H:4G:2A`, `PixelShuffle4x`)
+### 4B. Architecture-Accelerated Stack (`RMSNorm2D`, `NVFP4`, `AsymKV-FA3D`, `2H:4G:2A`, `PixelShuffle4x`, `LateTailSWA`)
 
 | Stack Stage | Enabled Features | `384²` Total (`Δ ms`) | `512²` Total (`Δ ms`) | Blended (`Δ ms`, Speedup) | `512²` Peak VRAM | Notes / Real-Data Convergence | Commit |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| A1 | `S5 + rmsnorm2d_stem_decoder` | `130.05 ms` (`-44.41`) | `180.82 ms` (`-43.71`) | `160.51 ms` (`-43.99`, `1.274×`) | `49.05 GiB` (`-12.69`) | Pure-BF16 stem/dec (`bwd=93.03 ms`, finite) | pending |
-| A2 | `A1 + nvfp4_mlp` (`blocks[0..6]`) | `128.55 ms` (`-45.91`) | `178.88 ms` (`-45.65`) | `158.74 ms` (`-45.76`, `1.288×`) | `47.98 GiB` (`-13.76`) | Real `train_v4`: `2.3753 -> 2.7036` (`181.11 ms`, finite) | pending |
-| A3 | `A2 + preset_2h4g2a + asymkv_fa3d` (Tier-1) | `131.97 ms` (`-42.49`) | `173.29 ms` (`-51.24`) | `156.76 ms` (`-47.74`, `1.305×`) | `47.20 GiB` (`-14.54`) | `3:1` Linear:FA + AsymKV (`bwd=80.45 ms`, finite) | pending |
-| A4 | `A3 + pixelshuffle4x` (Full Tier-2) | `128.76 ms` (`-45.70`) | `149.15 ms` (`-75.38`, `1.505×`) | `140.99 ms` (`-63.51`, `1.450×`) | `42.06 GiB` (`-19.68`) | Real `train_v4`: `2.6784 -> 2.6626` (`150.24 ms`, finite) | pending |
+| A1 | `S5 + rmsnorm2d_stem_decoder` | `130.05 ms` (`-44.41`) | `180.82 ms` (`-43.71`) | `160.51 ms` (`-43.99`, `1.274×`) | `49.05 GiB` (`-12.69`) | Pure-BF16 stem/dec (`bwd=93.03 ms`, finite) | `2ed699a` |
+| A2 | `A1 + nvfp4_mlp` (`blocks[0..6]`) | `128.55 ms` (`-45.91`) | `178.88 ms` (`-45.65`) | `158.74 ms` (`-45.76`, `1.288×`) | `47.98 GiB` (`-13.76`) | Real `train_v4`: `2.3753 -> 2.7036` (`181.11 ms`, finite) | `2ed699a` |
+| A3 | `A2 + preset_2h4g2a + asymkv_fa3d` (Tier-1) | `131.97 ms` (`-42.49`) | `173.29 ms` (`-51.24`) | `156.76 ms` (`-47.74`, `1.305×`) | `47.20 GiB` (`-14.54`) | `3:1` Linear:FA + AsymKV (`bwd=80.45 ms`, finite) | `2ed699a` |
+| A4 | `A3 + pixelshuffle4x` (Full Tier-2) | `128.76 ms` (`-45.70`) | `149.15 ms` (`-75.38`, `1.505×`) | `140.99 ms` (`-63.51`, `1.450×`) | `42.06 GiB` (`-19.68`) | Real `train_v4`: `2.6784 -> 2.6626` (`150.24 ms`, finite) | `2ed699a` |
+| A5 | `A4 + opt_wave2 + late_tail_swa` | `111.39 ms` (`-63.07`, `1.566×`) | `125.47 ms` (`-99.06`, `1.790×`) | `119.84 ms` (`-84.66`, `1.706×`) | `37.63 GiB` (`-24.11`) | Real `train_v4`: `2.7113 -> 2.6860` (`125.78 ms`, finite) | pending |

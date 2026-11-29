@@ -49,6 +49,8 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "fused_zclip",
     "unified_aux_conv_normuon",
     "dual_stream_cg_opt",
+    "opt_wave2",
+    "late_tail_swa",
 )
 
 
@@ -210,6 +212,46 @@ def _apply_dual_stream_cg_opt(ctx: SpeedupContext) -> None:
     }
 
 
+def _apply_opt_wave2(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.opt_ema.opt_wave2 import optimize_hybrid_optimizer_wave2
+
+    applied = optimize_hybrid_optimizer_wave2(
+        ctx.optimizer,
+        enable_fast_ns=True,
+        enable_aux_conv_cg=True,
+        enable_fast_aux_adamw=True,
+        enable_fast_okls=True,
+        fast_wy_tf32=True,
+        fast_syrk_cublas=True,
+        schur_min_block=256,
+        staggered_refresh=False,
+        exact_cov_every=1,
+    )
+    ctx.meta["opt_wave2"] = applied
+
+
+def _apply_late_tail_swa(ctx: SpeedupContext) -> None:
+    import torch
+
+    from gb300_speedup_lab.opt_ema.opt_wave2 import build_late_tail_swa
+
+    # Release baseline 3x FP32 EMA shadows before installing lazy BF16 Late-Tail SWA (-4.43 GiB!)
+    old = ctx.ema
+    ctx.ema = None
+    del old
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    ctx.ema = build_late_tail_swa(
+        ctx.model,
+        preset="swa_90",
+        total_steps=5000,
+        sharding=ctx.sharding,
+        shard_swa=True,
+    )
+    ctx.meta["late_tail_swa"] = {"preset": "swa_90", "total_steps": 5000}
+
+
 def _apply_fused_zclip(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.opt_ema.fused_zclip import (
         FusedGPUZClip,
@@ -318,12 +360,14 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "channels_last_1x1": _apply_channels_last_1x1,
     },
     "post_opt_pre_compile": {
-        # Canonical ordering: replace aux_opt -> enable dual-stream CG -> attach fused clip_scale -> EMA -> loss
+        # Canonical ordering: replace aux_opt -> M3 dual-stream CG -> Wave-2 opt -> attach fused clip_scale -> EMA/SWA -> loss
         "unified_aux_conv_normuon": _apply_unified_aux_conv_normuon,
         "dual_stream_cg_opt": _apply_dual_stream_cg_opt,
+        "opt_wave2": _apply_opt_wave2,
         "fused_zclip": _apply_fused_zclip,
         "ema_k4": _apply_ema_k4,
         "batched_sharded_ema": _apply_batched_sharded_ema,
+        "late_tail_swa": _apply_late_tail_swa,
         "fused_vos_loss_v2": _apply_fused_vos_loss_v2,
     },
     "compile": {

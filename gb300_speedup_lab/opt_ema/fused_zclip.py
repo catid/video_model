@@ -1312,6 +1312,8 @@ def _attach_clip_scale_to_cadamw(opt: Any, clip_scale: torch.Tensor) -> None:
     from second_opt.optimizers.common import same_flat_layout
 
     opt._fused_clip_scale = clip_scale
+    if getattr(opt, "_supports_native_clip_scale", False):
+        return
     opt._fast_group_cache.clear()
     opt._ptr_cache.clear()
 
