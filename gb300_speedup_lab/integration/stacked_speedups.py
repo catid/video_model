@@ -69,6 +69,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "opt_wave3_syrk_ns",
     "opt_wave3_syrk_ns_fp8",
     "opt_wave4_okls_tma_syrk",
+    "mfbank_corr_q2_wave7",
     "late_tail_swa",
 )
 
@@ -351,6 +352,42 @@ def _apply_hyena_q3_wave7(ctx: SpeedupContext) -> None:
     }
 
 
+def _apply_mfbank_corr_q2_wave7(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.gen7b_kernels.mfbank_corr_q2_wave7 import (
+        patch_mfbank_corr_q2_wave7,
+    )
+
+    rep = patch_mfbank_corr_q2_wave7(
+        ctx.model,
+        compile_corr_in=False,
+        compile_mid_corr=False,
+    )
+    ctx.meta["mfbank_corr_q2_wave7"] = {
+        "patched_mf_bank": rep.patched_mf_bank,
+        "patched_adj_corr": rep.patched_adj_corr,
+        "patched_anchor_cv": rep.patched_anchor_cv,
+        "patched_mid_corr_v3": rep.patched_mid_corr_v3,
+        "patched_mid_corr_v2": rep.patched_mid_corr_v2,
+    }
+
+
+def _apply_mfbank_corr_q2_wave7_compile(ctx: SpeedupContext) -> None:
+    if not ctx.has("regional_compile"):
+        return
+    from gb300_speedup_lab.gen7b_kernels.mfbank_corr_q2_wave7 import (
+        patch_mfbank_corr_q2_wave7,
+    )
+
+    rep = patch_mfbank_corr_q2_wave7(
+        ctx.model,
+        compile_corr_in=True,
+        compile_mid_corr=False,
+    )
+    ctx.meta.setdefault("mfbank_corr_q2_wave7", {})["compiled_corr_in_mods"] = (
+        rep.compiled_corr_in_mods
+    )
+
+
 def _apply_vos_loss_wave3(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import patch_vos_loss_v2_wave3
 
@@ -583,6 +620,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "gdn2_fast": _apply_gdn2_fast,
         "gdn2_core_wave6": _apply_gdn2_core_wave6,
         "corr_hyena_fast": _apply_corr_hyena_fast,
+        "mfbank_corr_q2_wave7": _apply_mfbank_corr_q2_wave7,
         "hyena_wave3": _apply_hyena_wave3,
         "hyena_q3_wave7": _apply_hyena_q3_wave7,
     },
@@ -605,6 +643,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
     },
     "compile": {
         "regional_compile": _apply_regional_compile,
+        "mfbank_corr_q2_wave7": _apply_mfbank_corr_q2_wave7_compile,
         "vos_loss_wave3": _apply_vos_loss_wave3,
         "trunk_cudagraph": _apply_trunk_cudagraph,
     },
