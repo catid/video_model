@@ -204,11 +204,22 @@ def _build_stack(
     torch.cuda.manual_seed_all(seed)
 
     ctx = SpeedupContext(enabled=list(features))
-    if ctx.has("preset_2h4g2a"):
+    if ctx.has("preset_sprint_2h4g2a") or ctx.has("preset_sprint_2h2g4a"):
+        from gb300_speedup_lab.compile_stem.sprint_vos import register_sprint_presets
+
+        register_sprint_presets()
+        eff_preset = (
+            "corrgdn2_sprint_2h4g2a_2048_l8"
+            if ctx.has("preset_sprint_2h4g2a")
+            else "corrgdn2_sprint_2048_l8"
+        )
+    elif ctx.has("preset_2h4g2a"):
         from gb300_speedup_lab.compile_stem.arch_speedups import register_arch_speedup_presets
 
         register_arch_speedup_presets()
-    eff_preset = "corrgdn2_2h4g2a_2048_l8" if ctx.has("preset_2h4g2a") else preset
+        eff_preset = "corrgdn2_2h4g2a_2048_l8"
+    else:
+        eff_preset = preset
 
     # 1. Build base model
     raw_model = build_vos_model(

@@ -43,6 +43,9 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "asymkv_fa3d",
     "pixelshuffle4x",
     "preset_2h4g2a",
+    "preset_sprint_2h2g4a",
+    "preset_sprint_2h4g2a",
+    "sprint_vos",
     # W6 (opt-ema-worker)
     "batched_sharded_ema",
     "ema_k4",
@@ -91,6 +94,21 @@ def parse_enable_features(enable_str: str | None) -> list[str]:
 def _apply_preset_2h4g2a(ctx: SpeedupContext) -> None:
     # Preset registration & build_vos_model("corrgdn2_2h4g2a_2048_l8") happens pre-build in bench_corrgdn2.py.
     ctx.meta["preset_2h4g2a"] = {"layer_pattern": list(getattr(ctx.model.config, "layer_pattern", []))}
+
+
+def _apply_preset_sprint_2h2g4a(ctx: SpeedupContext) -> None:
+    ctx.meta["preset_sprint_2h2g4a"] = {"layer_pattern": list(getattr(ctx.model.config, "layer_pattern", []))}
+
+
+def _apply_preset_sprint_2h4g2a(ctx: SpeedupContext) -> None:
+    ctx.meta["preset_sprint_2h4g2a"] = {"layer_pattern": list(getattr(ctx.model.config, "layer_pattern", []))}
+
+
+def _apply_sprint_vos(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.compile_stem.sprint_vos import patch_sprint_vos
+
+    info = patch_sprint_vos(ctx.model, keep_ratio=0.5, salient_frac=0.875)
+    ctx.meta["sprint_vos"] = info
 
 
 def _apply_rmsnorm2d_stem_decoder(ctx: SpeedupContext) -> None:
@@ -340,8 +358,11 @@ def _apply_regional_compile(ctx: SpeedupContext) -> None:
 _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
     "pre_fp8": {
         "preset_2h4g2a": _apply_preset_2h4g2a,
+        "preset_sprint_2h2g4a": _apply_preset_sprint_2h2g4a,
+        "preset_sprint_2h4g2a": _apply_preset_sprint_2h4g2a,
         "rmsnorm2d_stem_decoder": _apply_rmsnorm2d_stem_decoder,
         "gaa_flat_concat": _apply_gaa_flat_concat,
+        "sprint_vos": _apply_sprint_vos,
         "asymkv_fa3d": _apply_asymkv_fa3d,
         "pixelshuffle4x": _apply_pixelshuffle4x,
     },
