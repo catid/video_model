@@ -41,6 +41,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "hyena_wave3",
     "vos_loss_wave3",
     "fused_gn_gelu",
+    "stem_decoder_wave5",
     # W4 + W5 (compile-stem-worker)
     "channels_last_1x1",
     "regional_compile",
@@ -177,6 +178,24 @@ def _apply_fused_gn_gelu(ctx: SpeedupContext) -> None:
         "patched_dual_path_s4": rep.patched_dual_path_s4,
         "patched_sobel_ups": rep.patched_sobel_ups,
         "patched_decoders_interp": rep.patched_decoders_interp,
+    }
+
+
+def _apply_stem_decoder_wave5(ctx: SpeedupContext) -> None:
+    if ctx.has("rmsnorm2d_stem_decoder"):
+        raise ValueError("Cannot enable both 'stem_decoder_wave5' (lossless GroupNorm) and 'rmsnorm2d_stem_decoder'")
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import (
+        patch_stem_decoder_lossless_wave5,
+    )
+
+    rep = patch_stem_decoder_lossless_wave5(ctx.model, apply_fused_gn_gelu=False)
+    ctx.meta["stem_decoder_wave5"] = {
+        "patched_stems_p4": rep.patched_stems_p4,
+        "patched_dual_path_s4": rep.patched_dual_path_s4,
+        "patched_decoders_interp": rep.patched_decoders_interp,
+        "patched_sobel_edges_bf16": rep.patched_sobel_edges_bf16,
+        "patched_sobel_convex_fused": rep.patched_sobel_convex_fused,
+        "patched_hybrid_s2_convex": rep.patched_hybrid_s2_convex,
     }
 
 
@@ -467,6 +486,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "pixelshuffle4x": _apply_pixelshuffle4x,
         "two_tap_decoder": _apply_two_tap_decoder,
         "fused_gn_gelu": _apply_fused_gn_gelu,
+        "stem_decoder_wave5": _apply_stem_decoder_wave5,
     },
     "fp8": {
         # Canonical order: fused_relu2 -> nvfp4_mlp (sets _skip_fused_norm2_mxfp8) -> fused_rmsnorm_qkv -> nvfp4_fused_rmsnorm -> fa3d_fused_prep -> cudnn_fp8_sdpa -> triton_fp8_fa
