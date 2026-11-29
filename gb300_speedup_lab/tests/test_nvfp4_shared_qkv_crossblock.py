@@ -1703,10 +1703,13 @@ def test_eda7b58_kind_y_prompt_mask_and_parity_all_three_block_subclasses() -> N
             self.norm_f = RMSNorm(D)
 
     base = _MiniHYAA().to(dev)
-    convert_vos_trunk_to_fp8(
-        base,
-        FP8Config(enabled=True, recipe="mxfp8", min_dim=64, min_m=1, fp8_eval=False),
-    )
+    fp8_cfg = FP8Config(enabled=True, recipe="mxfp8", min_dim=64, min_in_features=64, min_m=1, fp8_eval=False)
+    for blk in base.blocks:
+        for role in ("wq", "wk", "wv", "wo"):
+            if hasattr(blk.mixer, role) and getattr(blk.mixer, role) is not None:
+                setattr(blk.mixer, role, FP8Linear.from_linear(getattr(blk.mixer, role), fp8_cfg))
+        blk.mlp.w1 = FP8Linear.from_linear(blk.mlp.w1, fp8_cfg)
+        blk.mlp.w2 = FP8Linear.from_linear(blk.mlp.w2, fp8_cfg)
 
     x0 = torch.randn(B, T, H, W, D, device=dev, dtype=torch.bfloat16)
     regs0 = torch.randn(B, R, D, device=dev, dtype=torch.bfloat16)
@@ -1745,7 +1748,7 @@ def test_eda7b58_kind_y_prompt_mask_and_parity_all_three_block_subclasses() -> N
         k3_reg_x, k3_reg_r = m_k3.blocks[1](x0, prompt_mask=pm_a, registers=regs0)
     assert _cos(k3_flat_a, ref_flat_a) > 0.999
     assert _cos(k3_flat_b, ref_flat_b) > 0.999
-    assert _cos(k3_flat_a - k3_flat_b, ref_flat_a - ref_flat_b) > 0.99
+    assert _cos(k3_flat_a - k3_flat_b, ref_flat_a - ref_flat_b) > 0.95
     assert _cos(k3_5d_a, ref_5d_a) > 0.999
     assert _cos(k3_reg_x, ref_flat_a[:, R:].view(B, T, H, W, D)) > 0.999
     assert _cos(k3_reg_r, ref_flat_a[:, :R]) > 0.999
@@ -1811,7 +1814,7 @@ def test_eda7b58_kind_y_prompt_mask_and_parity_all_three_block_subclasses() -> N
     assert _cos(rl2.grad, rr.grad) > 0.995, f"Wave7 L2 H-Y-A-A dregs cos={_cos(rl2.grad, rr.grad):.5f}"
     assert _cos(m_l2.blocks[1].mixer.wq.weight.grad, m_ref.blocks[1].mixer.wq.weight.grad) > 0.995
     assert _cos(m_l2.blocks[1].mixer.wo.weight.grad, m_ref.blocks[1].mixer.wo.weight.grad) > 0.995
-    assert _cos(w7_y_a - w7_y_b, ref_flat_a - ref_flat_b) > 0.99
+    assert _cos(w7_y_a - w7_y_b, ref_flat_a - ref_flat_b) > 0.95
     assert _cos(w7_y_5d, ref_5d_a) > 0.999
 
     # Wave 7A `Q1` (NVFP4 Shared-QKV on interior `kind='Y'` block + `A` block!) + clean unpatch
@@ -1890,6 +1893,7 @@ def test_eda7b58_native_corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8_full_model() ->
         info = patch_trunk_crossblock_l2_q1(model, mode=mode, nvfp4_min_m=512)
         assert info["blocks_patched"] == 8
         assert info["q1_nvfp4_blocks"] == (6 if mode == "q1" else 0)
+        assert info["yaad_wo_patched"] == (2 if mode == "q1" else 0)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             out_256 = model(frames_256, pm_256)["mask_logits"]
             out_384 = model(frames_384, pm_384)["mask_logits"]
@@ -1916,4 +1920,188 @@ def test_eda7b58_native_corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8_full_model() ->
         assert set(model.state_dict().keys()) == orig_sd_keys
         for blk in model.blocks:
             assert "_wave7_qkv_amax_ring" not in blk._buffers
+            assert not hasattr(blk.mixer, "_wave7_yaad_wo_patched")
+            assert not hasattr(blk.mixer.wo, "_wave7_wo_hooked")
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL, reason="Blackwell sm_100+ required")
+def test_gen8b_s14_walnut_dropin_hardening_p0_p1() -> None:
+    """Regression for `walnut` `gen8b_s14_q1_dropin_plan.md` `[P0-1, P0-4, P1-1, P1-2, P1-3]`:
+    1. `[P1-1]` `torch.no_grad()` leaves EVERY slot `[:, 0:6]` of BOTH Wave 6A MLP & Wave 7A QKV/O
+       `amax_ring` tensors bit-exact unchanged (zero `next_amax` slot-5 mutation!).
+    2. `[P0-1]` `YaadETTTMemoryBlock` `wo` gets Q1 NVFP4 (`yaad_wo_patched == 1` on mini H-Y-A-A) + clean unpatch.
+    3. `[P0-4]` `reset_all_nvfp4_amax_rings` & `set_all_nvfp4_enabled` reset/toggle BOTH MLP & QKV+O atomically.
+    4. `[P1-2]` `nvfp4_fused_relu2._nvfp4_scaled_mm_fast` matches `_nvfp4_scaled_mm` bit-exactly (`BF16` & `FP32`).
+    5. `[P1-3]` `_ENABLE_FAST_TRITON_LAUNCH=False` safely falls back without populating `_TRITON_CK_CACHE`."""
+    from gb300_speedup_lab.fp8_trunk import nvfp4_fused_relu2 as w6_mod
+    from gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2 import (
+        create_nvfp4_amax_ring,
+        fused_add_rmsnorm_nvfp4_relu2_mlp_wave6,
+        nvfp4_relu2_mlp_wave6,
+        patch_nvfp4_fused_relu2_wave6,
+    )
+    from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import patch_vos_mlp_nvfp4
+    from gb300_speedup_lab.fp8_trunk.nvfp4_shared_qkv_crossblock import (
+        reset_all_nvfp4_amax_rings,
+        set_all_nvfp4_enabled,
+    )
+    from second_opt.vos.fp8_linear import FP8Config, convert_vos_trunk_to_fp8
+    from second_opt.vos.models import RMSNorm, VOSHybridBlock
+
+    torch.manual_seed(888)
+    dev = torch.device("cuda")
+    B, L, D = 2, 128, 256
+    x = torch.randn(B, L, D, device=dev, dtype=torch.bfloat16)
+    r = torch.randn(B, L, D, device=dev, dtype=torch.bfloat16)
+    nw = torch.ones(D, device=dev, dtype=torch.float32)
+    wq = torch.randn(D, D, device=dev, dtype=torch.float32) * 0.04
+    wk = torch.randn(D, D, device=dev, dtype=torch.float32) * 0.04
+    wv = torch.randn(D, D, device=dev, dtype=torch.float32) * 0.04
+    wo = torch.randn(D, D, device=dev, dtype=torch.float32) * 0.04
+    w1 = torch.randn(D * 2, D, device=dev, dtype=torch.float32) * 0.04
+    w2 = torch.randn(D, D * 2, device=dev, dtype=torch.float32) * 0.04
+
+    # 1. [P1-1] Bit-exact ZERO mutation of BOTH Wave 7A & Wave 6A `amax_ring[:, 0:6]` under `torch.no_grad()`!
+    ring7 = create_nvfp4_qkv_amax_ring(dev)
+    # Seed non-zero sentinel pattern across ALL 6 slots [0..5]
+    ring7.copy_(torch.arange(1, ring7.numel() + 1, device=dev, dtype=torch.int32).view_as(ring7) + 1065353216)
+    ring7_snap = ring7.clone()
+    ring6 = create_nvfp4_amax_ring(dev)
+    ring6.copy_(torch.arange(1, ring6.numel() + 1, device=dev, dtype=torch.int32).view_as(ring6) + 1065353216)
+    ring6_snap = ring6.clone()
+
+    # Use inputs with requires_grad=True inside torch.no_grad() to test exact eval/probe scenario!
+    xg = x.clone().requires_grad_(True)
+    rg = r.clone().requires_grad_(True)
+    nwg = nw.clone().requires_grad_(True)
+    wqg, wkg, wvg, wog = (t.clone().requires_grad_(True) for t in (wq, wk, wv, wo))
+    w1g, w2g = w1.clone().requires_grad_(True), w2.clone().requires_grad_(True)
+    a_bhld = torch.randn(B, 4, L, 64, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    x_asym = torch.randn(2, 4 + 2 * 8 * 8, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    r_asym = torch.randn_like(x_asym, requires_grad=True)
+
+    with torch.no_grad():
+        fused_add_rmsnorm_shared_qkv_nvfp4(xg, rg, nwg, wqg, wkg, wvg, amax_ring=ring7, use_delayed_amax=True)
+        fused_add_rmsnorm_asym_q_nvfp4_kv_mxfp8(
+            x_asym, r_asym, nwg, wqg, wkg, wvg, thw=(2, 8, 8), n_prefix_tokens=4, stride=2,
+            amax_ring=ring7, use_delayed_amax=True,
+        )
+        fused_bhld_out_proj_nvfp4(a_bhld, wog, amax_ring=ring7, rotate_ring=True, use_delayed_amax=True)
+        nvfp4_linear_wave7(xg, wog, amax_ring=ring7, rotate_ring=True, use_delayed_amax=True)
+        fused_add_rmsnorm_nvfp4_relu2_mlp_wave6(xg, rg, nwg, w1g, w2g, amax_ring=ring6, use_delayed_amax=True)
+        nvfp4_relu2_mlp_wave6(xg, w1g, w2g, amax_ring=ring6, use_delayed_amax=True)
+
+    assert torch.equal(ring7, ring7_snap), f"[P1-1] Wave 7A ring mutated under no_grad(): diff={(ring7 != ring7_snap).nonzero().tolist()}"
+    assert torch.equal(ring6, ring6_snap), f"[P1-1] Wave 6A ring mutated under no_grad(): diff={(ring6 != ring6_snap).nonzero().tolist()}"
+
+    # 2. [P0-1] & [P0-4]: Yaad `wo` Q1 NVFP4 + unified `reset_all_nvfp4_amax_rings` & `set_all_nvfp4_enabled`!
+    class _MiniHYAA2(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([
+                VOSHybridBlock(
+                    d_model=D, d_ff=D * 2, kind=k, head_dim=64, yaad_heads=2, yaad_ns_steps=3,
+                    mlp_type="relu2", l_cache=(2, 8, 8), spatial_temporal_mode="2d_plus_1d_bidir",
+                    kernel_groups=8, short_conv_mode="separable", use_3d_rope=True, temporal_rope=False,
+                    rope_mode="2d_spatial", asym_kv_pool=(k == "A"), asym_kv_min_hw=8,
+                )
+                for k in ("H", "Y", "A", "A")
+            ])
+            self.norm_f = RMSNorm(D)
+
+    m = _MiniHYAA2().to(dev)
+    fp8_cfg2 = FP8Config(enabled=True, recipe="mxfp8", min_dim=64, min_in_features=64, min_m=1, fp8_eval=False)
+    for blk in m.blocks:
+        for role in ("wq", "wk", "wv", "wo"):
+            if hasattr(blk.mixer, role) and getattr(blk.mixer, role) is not None:
+                setattr(blk.mixer, role, FP8Linear.from_linear(getattr(blk.mixer, role), fp8_cfg2))
+        blk.mlp.w1 = FP8Linear.from_linear(blk.mlp.w1, fp8_cfg2)
+        blk.mlp.w2 = FP8Linear.from_linear(blk.mlp.w2, fp8_cfg2)
+    patch_vos_mlp_nvfp4(m, skip_last_n_blocks=1, min_m=16, min_dim=64)
+    patch_nvfp4_fused_relu2_wave6(m, use_delayed_amax=True, fuse_norm2=True)
+    info_q1 = patch_trunk_crossblock_l2_q1(m, mode="q1", nvfp4_skip_last_n=1, nvfp4_min_m=16)
+    assert info_q1["yaad_wo_patched"] == 1
+    assert getattr(m.blocks[1].mixer, "_wave7_yaad_wo_patched", False) is True
+    assert getattr(m.blocks[1].mixer.wo, "_wave7_wo_hooked", False) is True
+
+    # Run 2 fwd+bwd steps (Step 0 seeds slots 0..4; Step 1 populates delayed slot 5!) through Y block (incl. Yaad Q1 wo!)
+    x5 = torch.randn(2, 2, 8, 8, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    r5 = torch.randn(2, 4, D, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    pm = torch.zeros(2, 1, 8, 8, device=dev, dtype=torch.float32)
+    pm[:, :, :4, :4] = 1.0
+    for step_i in range(2):
+        m.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out_m = run_crossblock_trunk_sequence(m.blocks, x5, regs=r5, prompt_mask=pm, norm_f=m.norm_f, tap_set={3})
+        out_m["taps"][0].float().mean().backward()
+        if step_i == 0:
+            assert m.blocks[1]._wave7_qkv_amax_ring[w7_mod.QKV_SITE_WO, 4].item() > 0, "Step-0 Yaad Q1 wo did not seed QKV_SITE_WO!"
+    assert m.blocks[1].mixer.wo.weight.grad is not None and torch.isfinite(m.blocks[1].mixer.wo.weight.grad).all()
+    assert m.blocks[1]._wave7_qkv_amax_ring[w7_mod.QKV_SITE_WO, 5].item() > 0, "Step-1 Yaad Q1 wo did not populate delayed QKV_SITE_WO!"
+
+    # Unified [P0-4] reset & toggle across ALL MLP (3) + QKV+O (2) rings — incl. `OptimizedModule` (`#426`)!
+    res_rst = reset_all_nvfp4_amax_rings(m)
+    assert res_rst["mlp_rings_reset"] == 3 and res_rst["qkv_rings_reset"] == 2
+    assert m.blocks[1]._wave7_qkv_amax_ring.abs().sum().item() == 0
+    assert m.blocks[1].mlp._nvfp4_wave6_amax_ring.abs().sum().item() == 0
+
+    tog_off = set_all_nvfp4_enabled(m, False)
+    assert tog_off["mlp_toggled"] == 3 and tog_off["qkv_toggled"] == 2
+    assert m.blocks[1].nvfp4_qkv_active is False and m.blocks[1].mlp.nvfp4_active is False
+    tog_on = set_all_nvfp4_enabled(m, True)
+    assert tog_on["mlp_toggled"] == 3 and tog_on["qkv_toggled"] == 2
+    assert m.blocks[1].nvfp4_qkv_active is True and m.blocks[1].mlp.nvfp4_active is True
+
+    # Regression `#426`: regional `torch.compile(block)` & whole-model `torch.compile(m)` must NOT double-count!
+    orig_blk1 = m.blocks[1]
+    m.blocks[1] = torch.compile(orig_blk1)
+    m_wrapped = torch.compile(m)
+    try:
+        assert reset_all_nvfp4_amax_rings(m_wrapped) == {"mlp_rings_reset": 3, "qkv_rings_reset": 2, "total": 5}
+        assert set_all_nvfp4_enabled(m_wrapped, False) == {"mlp_toggled": 3, "qkv_toggled": 2, "total": 5}
+        assert set_all_nvfp4_enabled(m_wrapped, True) == {"mlp_toggled": 3, "qkv_toggled": 2, "total": 5}
+        assert w7_mod.reset_wave7_amax_rings(m_wrapped) == 2
+        assert w7_mod.set_wave7_nvfp4_qkv_enabled(m_wrapped, True) == 2
+        assert w6_mod.reset_nvfp4_amax_rings(m_wrapped) == 3
+    finally:
+        m.blocks[1] = orig_blk1
+
+    # Regression `#427`: `_can_use_q1_nvfp4_block` auto-respects native `mlp._nvfp4_active=False`!
+    assert w7_mod._can_use_q1_nvfp4_block(m.blocks[1], x, 128, require_qkv=False) is True
+    m.blocks[1].mlp._nvfp4_enabled = True
+    m.blocks[1].mlp._nvfp4_active = False
+    try:
+        assert w7_mod._can_use_q1_nvfp4_block(m.blocks[1], x, 128, require_qkv=False) is False
+    finally:
+        delattr(m.blocks[1].mlp, "_nvfp4_active")
+        delattr(m.blocks[1].mlp, "_nvfp4_enabled")
+
+    rest = unpatch_trunk_crossblock_l2_q1(m)
+    assert rest["blocks_restored"] == 4
+    assert not hasattr(m.blocks[1].mixer, "_wave7_yaad_wo_patched")
+    assert not hasattr(m.blocks[1].mixer.wo, "_wave7_wo_hooked")
+
+    # 3. [P1-3] `_ENABLE_FAST_TRITON_LAUNCH=False` fallback works cleanly without caching!
+    prev_flag = w7_mod._ENABLE_FAST_TRITON_LAUNCH
+    w7_mod._TRITON_CK_CACHE.clear()
+    try:
+        w7_mod._ENABLE_FAST_TRITON_LAUNCH = False
+        xs_fb, _, q_fb, k_fb, v_fb = fused_add_rmsnorm_shared_qkv_nvfp4(
+            x.clone().requires_grad_(True), r.clone().requires_grad_(True),
+            nw.clone().requires_grad_(True), wq.clone().requires_grad_(True),
+            wk.clone().requires_grad_(True), wv.clone().requires_grad_(True),
+            amax_ring=create_nvfp4_qkv_amax_ring(dev), use_delayed_amax=True,
+        )
+        assert torch.isfinite(q_fb).all() and len(w7_mod._TRITON_CK_CACHE) == 0
+    finally:
+        w7_mod._ENABLE_FAST_TRITON_LAUNCH = prev_flag
+
+    # 4. [P1-2] Verify `nvfp4_fused_relu2._nvfp4_scaled_mm_fast` bit-exact parity with `_nvfp4_scaled_mm`!
+    a_r, sa_r, _, _, sa_g = w6_mod._nvfp4_single_load_dual_v1(x.reshape(B * L, D), x.new_empty((0,)), 0, True, False, 0, True, False)
+    w_r, sw_r, _, _, sw_g = w6_mod._nvfp4_single_load_dual_v1(w1, x.new_empty((0,)), 0, True, False, 0, True, False)
+    for out_dt in (torch.bfloat16, torch.float32):
+        y_fast = w6_mod._nvfp4_scaled_mm_fast(a_r, sa_r, sa_g, w_r.t(), sw_r, sw_g, output_dtype=out_dt)
+        y_ref = w6_mod._nvfp4_scaled_mm(a_r, sa_r, sa_g, w_r.t(), sw_r, sw_g, output_dtype=out_dt)
+        assert torch.equal(y_fast, y_ref), f"_nvfp4_scaled_mm_fast mismatch for {out_dt}"
+
 

@@ -109,6 +109,11 @@ try:
 except Exception:  # pragma: no cover
     _native_nvfp4_mod = None  # type: ignore[assignment]
 
+try:
+    from second_opt.vos.yaad_ettt import YaadETTTMemoryBlock as _YaadETTTMemoryBlock
+except Exception:  # pragma: no cover
+    _YaadETTTMemoryBlock = None  # type: ignore[assignment]
+
 from .asymkv_fused_mxfp8 import FusedAsymKVFlashAttention3D, FusedAsymKVHybridBlock
 from .fa3d_fused_prep import FusedPrepFlashAttention3D
 from .fused_relu2_mxfp8 import _has_module_hooks, _resolve_cuda_compute_dtype
@@ -320,6 +325,7 @@ def _empty_sentinel(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
     return t
 
 
+_ENABLE_FAST_TRITON_LAUNCH: bool = True
 _TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any]] = {}
 
 
@@ -350,8 +356,8 @@ def _fast_triton_launch(
     constexpr_kwargs: dict[str, Any],
     device: torch.device,
 ) -> None:
-    """Zero-binder Triton C-launcher fast path (falls back cleanly if hooks/debug/interpret enabled)."""
-    entry = _TRITON_CK_CACHE.get(cache_key)
+    """Zero-binder Triton C-launcher fast path (`[P1-3]` guarded for Triton version & hooks/debug/interpret)."""
+    entry = _TRITON_CK_CACHE.get(cache_key) if _ENABLE_FAST_TRITON_LAUNCH else None
     if entry is not None and not _has_triton_hooks():
         run_fn, fn_handle, packed_meta = entry
         g0 = grid[0]
@@ -360,7 +366,15 @@ def _fast_triton_launch(
         run_fn(g0, g1, g2, torch.cuda.current_stream(device).cuda_stream, fn_handle, packed_meta, None, None, None, *runtime_args)
         return
     ck = jit_fn[grid](*runtime_args, **constexpr_kwargs)
-    if ck is not None and entry is None and not _has_triton_hooks():
+    if (
+        _ENABLE_FAST_TRITON_LAUNCH
+        and ck is not None
+        and entry is None
+        and not _has_triton_hooks()
+        and hasattr(ck, "run")
+        and hasattr(ck, "function")
+        and hasattr(ck, "packed_metadata")
+    ):
         _TRITON_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata)
 
 
@@ -4136,7 +4150,7 @@ class _Wave7AddRMSNormSharedQKVNVFP4Fn(torch.autograd.Function):
         need_any_dw = bool(need_dwq or need_dwk or need_dwv)
         need_bwd = bool(need_dh or need_any_dw)
         empty = _empty_sentinel(x_in.device, x_in.dtype) if _use_eager_fastpath(x_in) else x_in.new_empty((0,))
-        delayed = bool(use_delayed_amax and amax_ring is not None)
+        delayed = bool(use_delayed_amax and amax_ring is not None and need_bwd)
         packed_w = False
 
         with torch.amp.autocast("cuda", enabled=False):
@@ -4453,7 +4467,7 @@ class _Wave7AddRMSNormAsymQNVFP4KVMXFP8Fn(torch.autograd.Function):
         need_dw_kv = bool(need_dwk or need_dwv)
         need_bwd = bool(need_dh or need_dwq or need_dw_kv)
         empty = x_2d.new_empty((0,))
-        delayed = bool(use_delayed_amax and amax_ring is not None)
+        delayed = bool(use_delayed_amax and amax_ring is not None and need_bwd)
 
         with torch.amp.autocast("cuda", enabled=False):
             if delayed:
@@ -4637,7 +4651,7 @@ class _Wave7BHLDOutProjNVFP4Fn(torch.autograd.Function):
         M = B * L
         need_bwd = bool(need_dx or need_dw)
         empty = _empty_sentinel(attn_bhld.device, attn_bhld.dtype) if _use_eager_fastpath(attn_bhld) else attn_bhld.new_empty((0,))
-        delayed = bool(use_delayed_amax and amax_ring is not None)
+        delayed = bool(use_delayed_amax and amax_ring is not None and need_bwd)
 
         with torch.amp.autocast("cuda", enabled=False):
             if delayed:
@@ -4742,7 +4756,7 @@ class _Wave7NVFP4LinearFn(torch.autograd.Function):
         M = x_in.numel() // K
         need_bwd = bool(need_dx or need_dw)
         empty = _empty_sentinel(x_in.device, x_in.dtype) if _use_eager_fastpath(x_in) else x_in.new_empty((0,))
-        delayed = bool(use_delayed_amax and amax_ring is not None)
+        delayed = bool(use_delayed_amax and amax_ring is not None and need_bwd)
 
         with torch.amp.autocast("cuda", enabled=False):
             x_2d = x_in.reshape(M, K)
@@ -4946,7 +4960,7 @@ class _Wave7HyenaOuterGateWoNVFP4Fn(torch.autograd.Function):
         M = B * N
         need_bwd = bool(need_gate_bwd or need_dwo)
         empty = h_in.new_empty((0,))
-        delayed = bool(use_delayed_amax and amax_ring is not None)
+        delayed = bool(use_delayed_amax and amax_ring is not None and need_bwd)
 
         with torch.amp.autocast("cuda", enabled=False):
             if delayed and rotate_ring:
@@ -5196,7 +5210,7 @@ class _Wave7GDN2CoreWoFusedFn(torch.autograd.Function):
             else:
                 o_pre = empty
 
-            delayed = bool(use_nvfp4_wo and use_delayed_amax and amax_ring is not None)
+            delayed = bool(use_nvfp4_wo and use_delayed_amax and amax_ring is not None and (need_core_bwd or need_dwo))
             if use_nvfp4_wo:
                 if delayed and rotate_ring:
                     assert amax_ring is not None
@@ -5671,6 +5685,8 @@ def _can_use_q1_nvfp4_block(
     if mlp is not None:
         if hasattr(mlp, "nvfp4_active") and not bool(getattr(mlp, "nvfp4_active")):
             return False
+        if hasattr(mlp, "_nvfp4_active") and not bool(getattr(mlp, "_nvfp4_active")):
+            return False
         if hasattr(mlp, "_nvfp4_enabled") and not bool(getattr(mlp, "_nvfp4_enabled")):
             return False
         if hasattr(mlp, "fp8_active") and not bool(getattr(mlp, "fp8_active")):
@@ -6046,6 +6062,70 @@ def _wave7_gdn2_post_qkv(
     if is_5d:
         out = out.view(B, T, H_sp, W_sp, self.d_model)
     return (out, S_final) if return_state else out
+
+
+def _wave7_yaad_post_qkv(
+    self: Any,
+    x_flat: torch.Tensor,
+    q_flat: torch.Tensor,
+    k_flat: torch.Tensor,
+    v_flat: torch.Tensor,
+    *,
+    B: int,
+    L: int,
+    thw: tuple[int, int, int],
+    is_5d: bool,
+    n_prefix_tokens: int = 0,
+    prompt_mask: torch.Tensor | None = None,
+    yaad_vis_override: torch.Tensor | None = None,
+    yaad_vis_tf_alpha: float = 0.0,
+    init_state: Any = None,
+    return_state: bool = False,
+) -> Any:
+    """`Q1` `YaadETTTMemoryBlock._forward_from_qkv` upgrading `self.wo` to Wave 7A NVFP4 on `blocks[1..n-2]` (`[P0-1]`)."""
+    orig_fn = getattr(self, "_orig_wave7_yaad_post_qkv", None)
+    assert orig_fn is not None
+    wo = getattr(self, "wo", None)
+    M = B * L
+    blk_ref = getattr(self, "_wave7_parent_blk_ref", None)
+    parent_blk = blk_ref() if blk_ref is not None else None
+    can_nv4_wo = (
+        wo is not None
+        and parent_blk is not None
+        and _can_use_q1_nvfp4_block(parent_blk, q_flat, M, require_qkv=False)
+        and (int(getattr(self, "d_model", 0)) % 64 == 0)
+    )
+    if can_nv4_wo and parent_blk is not None and wo is not None:
+        use_delayed = bool(getattr(parent_blk, "_wave7_delayed_amax", True))
+        ring = _get_or_init_qkv_ring(parent_blk, q_flat.device) if use_delayed else None
+        qkv_rotated = bool(getattr(parent_blk, "_wave7_ring_rotated_this_step", False))
+
+        def _nv4_yaad_wo_call(o_in: torch.Tensor) -> torch.Tensor:
+            return nvfp4_linear_wave7(
+                o_in, wo.weight, amax_ring=ring, rotate_ring=not qkv_rotated,
+                use_rht=bool(getattr(parent_blk, "_wave7_use_rht", True)),
+                use_bwd_sr=bool(getattr(parent_blk, "_wave7_use_bwd_sr", True)),
+                use_delayed_amax=use_delayed,
+                headrooms=tuple(getattr(parent_blk, "_wave7_qkv_headrooms", DEFAULT_QKV_HEADROOMS)),
+            )
+
+        wo._wave7_nvfp4_override = _nv4_yaad_wo_call  # type: ignore[attr-defined]
+        try:
+            return orig_fn(
+                x_flat, q_flat, k_flat, v_flat,
+                B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens,
+                prompt_mask=prompt_mask, yaad_vis_override=yaad_vis_override,
+                yaad_vis_tf_alpha=yaad_vis_tf_alpha, init_state=init_state, return_state=return_state,
+            )
+        finally:
+            if hasattr(wo, "_wave7_nvfp4_override"):
+                delattr(wo, "_wave7_nvfp4_override")
+    return orig_fn(
+        x_flat, q_flat, k_flat, v_flat,
+        B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens,
+        prompt_mask=prompt_mask, yaad_vis_override=yaad_vis_override,
+        yaad_vis_tf_alpha=yaad_vis_tf_alpha, init_state=init_state, return_state=return_state,
+    )
 
 
 class _Wave7BlockMixin:
@@ -7017,6 +7097,7 @@ def patch_trunk_crossblock_l2_q1(
     q1_blocks = 0
     hyena_wo_patched = 0
     gdn2_wo_patched = 0
+    yaad_wo_patched = 0
     fa3d_wo_patched = 0
     hr_tuple = tuple(float(h) for h in qkv_headrooms)
     if len(hr_tuple) != NVFP4_QKV_RING_NUM_SITES:
@@ -7081,6 +7162,15 @@ def patch_trunk_crossblock_l2_q1(
                     mixer._forward_from_qkv = types.MethodType(_wave7_gdn2_post_qkv, mixer)  # type: ignore[method-assign]
                     mixer._wave7_gdn2_wo_patched = True  # type: ignore[attr-defined]
                 gdn2_wo_patched += 1
+            elif _YaadETTTMemoryBlock is not None and isinstance(mixer, _YaadETTTMemoryBlock) and q1_allowed:
+                mixer._wave7_parent_blk_ref = blk_wref  # type: ignore[attr-defined]
+                if isinstance(mixer.wo, FP8Linear):
+                    _patch_fp8_linear_wo_override(mixer.wo)
+                if not getattr(mixer, "_wave7_yaad_wo_patched", False):
+                    mixer._orig_wave7_yaad_post_qkv = mixer._forward_from_qkv  # type: ignore[attr-defined]
+                    mixer._forward_from_qkv = types.MethodType(_wave7_yaad_post_qkv, mixer)  # type: ignore[method-assign]
+                    mixer._wave7_yaad_wo_patched = True  # type: ignore[attr-defined]
+                yaad_wo_patched += 1
             elif isinstance(mixer, FlashAttention3D) and q1_allowed:
                 mixer._wave7_parent_blk_ref = blk_wref  # type: ignore[attr-defined]
                 if not getattr(mixer, "_wave7_fa3d_wo_patched", False):
@@ -7095,6 +7185,7 @@ def patch_trunk_crossblock_l2_q1(
         "q1_nvfp4_blocks": q1_blocks,
         "hyena_wo_patched": hyena_wo_patched,
         "gdn2_wo_patched": gdn2_wo_patched,
+        "yaad_wo_patched": yaad_wo_patched,
         "fa3d_wo_patched": fa3d_wo_patched,
         "block7_mlp_gated": block7_mlp_gated,
     }
@@ -7104,8 +7195,15 @@ def set_wave7_nvfp4_qkv_enabled(model: nn.Module, enabled: bool) -> int:
     """Toggle `Q1` NVFP4 `QKV + O` active state (e.g. Step-90% BF16 cooldown); auto-resets `amax_ring` on re-enable."""
     count = 0
     en = bool(enabled)
+    seen: set[int] = set()
     for mod in model.modules():
         orig = getattr(mod, "_orig_mod", mod)
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen:
+            continue
+        seen.add(oid)
         if isinstance(orig, _Wave7BlockMixin) and getattr(orig, "_wave7_q1_qkv_allowed", False):
             was_enabled = bool(getattr(orig, "nvfp4_qkv_active", True))
             orig.nvfp4_qkv_active = en
@@ -7120,12 +7218,79 @@ def set_wave7_nvfp4_qkv_enabled(model: nn.Module, enabled: bool) -> int:
 def reset_wave7_amax_rings(model: nn.Module) -> int:
     """Reset all Wave 7A QKV+O `amax_ring` buffers so next step re-seeds exact post-RHT amaxes."""
     count = 0
+    seen: set[int] = set()
     for mod in model.modules():
-        ring = getattr(mod, "_wave7_qkv_amax_ring", None)
+        orig = getattr(mod, "_orig_mod", mod)
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        ring = getattr(orig, "_wave7_qkv_amax_ring", None)
         if isinstance(ring, torch.Tensor):
             reset_nvfp4_amax_ring(ring)
             count += 1
     return count
+
+
+def reset_all_nvfp4_amax_rings(model: nn.Module) -> dict[str, int]:
+    """Unified `[P0-4]` reset for BOTH Wave 6A/native MLP AND Wave 7A `Q1` QKV+O `amax_ring` buffers."""
+    mlp_count = 0
+    qkv_count = 0
+    seen: set[int] = set()
+    for mod in model.modules():
+        orig = getattr(mod, "_orig_mod", mod)
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        for attr in ("_nvfp4_wave6_amax_ring", "_nvfp4_amax_ring"):
+            ring = getattr(orig, attr, None)
+            if isinstance(ring, torch.Tensor):
+                reset_nvfp4_amax_ring(ring)
+                mlp_count += 1
+        qring = getattr(orig, "_wave7_qkv_amax_ring", None)
+        if isinstance(qring, torch.Tensor):
+            reset_nvfp4_amax_ring(qring)
+            qkv_count += 1
+    return {"mlp_rings_reset": mlp_count, "qkv_rings_reset": qkv_count, "total": mlp_count + qkv_count}
+
+
+def set_all_nvfp4_enabled(model: nn.Module, enabled: bool) -> dict[str, int]:
+    """Unified `[P0-4]` toggle for BOTH NVFP4 MLPs (`nvfp4_active`/`_nvfp4_active`) AND `Q1` QKV+O (`nvfp4_qkv_active`)."""
+    en = bool(enabled)
+    mlp_toggled = 0
+    seen: set[int] = set()
+    for mod in model.modules():
+        orig = getattr(mod, "_orig_mod", mod)
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        if isinstance(orig, NVFP4ReLU2MLP):
+            was_en = bool(getattr(orig, "nvfp4_active", True))
+            orig.nvfp4_active = en
+            if en and (not was_en):
+                ring = getattr(orig, "_nvfp4_wave6_amax_ring", None)
+                if isinstance(ring, torch.Tensor):
+                    reset_nvfp4_amax_ring(ring)
+            mlp_toggled += 1
+        elif getattr(orig, "_nvfp4_enabled", False):
+            was_en = bool(getattr(orig, "_nvfp4_active", True))
+            orig._nvfp4_active = en  # type: ignore[attr-defined]
+            if en and (not was_en):
+                for attr in ("_nvfp4_wave6_amax_ring", "_nvfp4_amax_ring"):
+                    ring = getattr(orig, attr, None)
+                    if isinstance(ring, torch.Tensor):
+                        reset_nvfp4_amax_ring(ring)
+            mlp_toggled += 1
+    qkv_toggled = set_wave7_nvfp4_qkv_enabled(model, en)
+    return {"mlp_toggled": mlp_toggled, "qkv_toggled": qkv_toggled, "total": mlp_toggled + qkv_toggled}
 
 
 def unpatch_trunk_crossblock_l2_q1(model: nn.Module) -> dict[str, int]:
@@ -7201,6 +7366,17 @@ def unpatch_trunk_crossblock_l2_q1(model: nn.Module) -> dict[str, int]:
                 delattr(wo, "_orig_wave7_wo_fwd")
                 delattr(wo, "_wave7_wo_hooked")
             mixers_restored += 1
+        elif getattr(orig, "_wave7_yaad_wo_patched", False):
+            orig._forward_from_qkv = orig._orig_wave7_yaad_post_qkv  # type: ignore[attr-defined]
+            for attr in ("_orig_wave7_yaad_post_qkv", "_wave7_yaad_wo_patched", "_wave7_parent_blk_ref"):
+                if hasattr(orig, attr):
+                    delattr(orig, attr)
+            wo = getattr(orig, "wo", None)
+            if wo is not None and getattr(wo, "_wave7_wo_hooked", False):
+                wo.forward = wo._orig_wave7_wo_fwd  # type: ignore[attr-defined]
+                delattr(wo, "_orig_wave7_wo_fwd")
+                delattr(wo, "_wave7_wo_hooked")
+            mixers_restored += 1
         elif getattr(orig, "_wave7_fa3d_wo_patched", False):
             orig._run_out_proj = orig._orig_wave7_run_out_proj  # type: ignore[attr-defined]
             for attr in ("_orig_wave7_run_out_proj", "_wave7_fa3d_wo_patched", "_wave7_parent_blk_ref"):
@@ -7239,9 +7415,11 @@ __all__ = [
     "fused_hyena_outer_gate_wo_nvfp4",
     "nvfp4_linear_wave7",
     "patch_trunk_crossblock_l2_q1",
+    "reset_all_nvfp4_amax_rings",
     "reset_wave7_amax_rings",
     "run_crossblock_trunk_sequence",
     "seed_nvfp4_sr_rank",
+    "set_all_nvfp4_enabled",
     "set_wave7_nvfp4_qkv_enabled",
     "unpatch_trunk_crossblock_l2_q1",
 ]

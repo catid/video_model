@@ -264,6 +264,30 @@ def _next_wave6_sr_seed() -> int:
     return _WAVE6_SR_STEP_COUNTER
 
 
+_HAS_SCALED_MM_V2: bool = hasattr(torch, "_scaled_mm_v2")
+_NVFP4_RECIPE_INTS: list[int] = [F.ScalingType.BlockWise1x16.value, F.ScalingType.TensorWise.value]
+_NVFP4_SWIZ_INTS: list[int] = [F.SwizzleType.SWIZZLE_32_4_4.value, F.SwizzleType.NO_SWIZZLE.value]
+
+
+def _nvfp4_scaled_mm_fast(
+    a_fp4: torch.Tensor,
+    sa_blk: torch.Tensor,
+    sa_glob: torch.Tensor,
+    b_fp4_t: torch.Tensor,
+    sb_blk: torch.Tensor,
+    sb_glob: torch.Tensor,
+    *,
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Fast `torch._scaled_mm_v2` NVFP4 dispatch (`gen8b_s14_q1_dropin_plan.md` `[P1-2]`) w/ `F.scaled_mm` fallback."""
+    if _HAS_SCALED_MM_V2:
+        return torch._scaled_mm_v2(
+            a_fp4, b_fp4_t, [sa_blk, sa_glob], _NVFP4_RECIPE_INTS, _NVFP4_SWIZ_INTS,
+            [sb_blk, sb_glob], _NVFP4_RECIPE_INTS, _NVFP4_SWIZ_INTS, None, output_dtype, (), False,
+        )
+    return _nvfp4_scaled_mm(a_fp4, sa_blk, sa_glob, b_fp4_t, sb_blk, sb_glob, output_dtype=output_dtype)
+
+
 def _nvfp4_wgrad_scaled_mm(
     a_fp4: torch.Tensor,
     sa_blk: torch.Tensor,
@@ -283,23 +307,31 @@ def _nvfp4_wgrad_scaled_mm(
     global _NVFP4_FP32_WGRAD_MM_SUPPORTED
     if target_dtype == torch.float32:
         if _NVFP4_FP32_WGRAD_MM_SUPPORTED is True or torch.compiler.is_compiling():
-            return _nvfp4_scaled_mm(a_fp4, sa_blk, sa_glob, b_fp4_t, sb_blk, sb_glob, output_dtype=torch.float32)
+            return _nvfp4_scaled_mm_fast(a_fp4, sa_blk, sa_glob, b_fp4_t, sb_blk, sb_glob, output_dtype=torch.float32)
         if _NVFP4_FP32_WGRAD_MM_SUPPORTED is None:
             try:
-                out = _nvfp4_scaled_mm(a_fp4, sa_blk, sa_glob, b_fp4_t, sb_blk, sb_glob, output_dtype=torch.float32)
+                out = _nvfp4_scaled_mm_fast(a_fp4, sa_blk, sa_glob, b_fp4_t, sb_blk, sb_glob, output_dtype=torch.float32)
                 _NVFP4_FP32_WGRAD_MM_SUPPORTED = True
                 return out
             except (RuntimeError, NotImplementedError):
                 _NVFP4_FP32_WGRAD_MM_SUPPORTED = False
-    out_bf16 = _nvfp4_scaled_mm(a_fp4, sa_blk, sa_glob, b_fp4_t, sb_blk, sb_glob, output_dtype=torch.bfloat16)
+    out_bf16 = _nvfp4_scaled_mm_fast(a_fp4, sa_blk, sa_glob, b_fp4_t, sb_blk, sb_glob, output_dtype=torch.bfloat16)
     return out_bf16.to(dtype=target_dtype) if out_bf16.dtype != target_dtype else out_bf16
 
 
 def reset_nvfp4_amax_rings(model: nn.Module) -> int:
     """Reset all Wave 6A `amax_ring` buffers across `model` (e.g. on checkpoint load / cooldown exit)."""
     count = 0
+    seen: set[int] = set()
     for mod in model.modules():
-        ring = getattr(mod, "_nvfp4_wave6_amax_ring", None)
+        orig = getattr(mod, "_orig_mod", mod)
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        ring = getattr(orig, "_nvfp4_wave6_amax_ring", None)
         if isinstance(ring, torch.Tensor):
             reset_nvfp4_amax_ring(ring)
             count += 1
@@ -1565,10 +1597,10 @@ class _Wave6FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
         need_dh = bool(need_norm_bwd or need_dw1)
         need_bwd = bool(need_dh or need_dw2)
         empty = x_2d.new_empty((0,))
-        delayed = bool(use_delayed_amax and amax_ring is not None)
+        delayed = bool(use_delayed_amax and amax_ring is not None and need_bwd)
 
         with torch.amp.autocast("cuda", enabled=False):
-            if delayed and need_bwd and (not _is_checkpoint_recomputing()):
+            if delayed and (not _is_checkpoint_recomputing()):
                 assert amax_ring is not None
                 _nvfp4_rotate_amax_ring_v1(amax_ring)
 
@@ -1589,7 +1621,7 @@ class _Wave6FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
                 w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_single_load_dual_v1(
                     w1, empty, 0, bool(use_rht), False, 0, True, need_norm_bwd,
                 )
-            h_pre_pad = _nvfp4_scaled_mm(h2_row, sh2_row, sh2_g_row, w1_row.t(), sw1_row, sw1_g)
+            h_pre_pad = _nvfp4_scaled_mm_fast(h2_row, sh2_row, sh2_g_row, w1_row.t(), sw1_row, sw1_g)
             del h2_row, sh2_row, sh2_g_row, w1_row, sw1_row
             h_pre = h_pre_pad.narrow(0, 0, M) if h_pre_pad.shape[0] != M else h_pre_pad
 
@@ -1611,7 +1643,7 @@ class _Wave6FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
                 w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_single_load_dual_v1(
                     w2, empty, 0, bool(use_rht), False, 0, True, need_dh,
                 )
-            mlp_out = _nvfp4_scaled_mm(a_row, sa_row, sa_g, w2_row.t(), sw2_row, sw2_g)
+            mlp_out = _nvfp4_scaled_mm_fast(a_row, sa_row, sa_g, w2_row.t(), sw2_row, sw2_g)
             del a_row, sa_row, w2_row, sw2_row
             if mlp_out.shape[0] != M:
                 mlp_out = mlp_out.narrow(0, 0, M)
@@ -1690,7 +1722,7 @@ class _Wave6FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
             del dy_col_t, sdy_col
 
             if need_dh:
-                da_pad = _nvfp4_scaled_mm(dy_row, sdy_row, sdy_g, w2_col_t.t(), sw2_col, sw2_g)
+                da_pad = _nvfp4_scaled_mm_fast(dy_row, sdy_row, sdy_g, w2_col_t.t(), sw2_col, sw2_g)
                 del dy_row, sdy_row
                 da = da_pad.narrow(0, 0, M) if da_pad.shape[0] != M else da_pad
 
@@ -1712,7 +1744,7 @@ class _Wave6FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
                 del dh_col_t, sdh_col
 
                 if need_norm_bwd:
-                    dh2_pad = _nvfp4_scaled_mm(dh_row, sdh_row, sdh_g, w1_col_t.t(), sw1_col, sw1_g)
+                    dh2_pad = _nvfp4_scaled_mm_fast(dh_row, sdh_row, sdh_g, w1_col_t.t(), sw1_col, sw1_g)
                     del dh_row, sdh_row
                     dh2 = dh2_pad.narrow(0, 0, M) if dh2_pad.shape[0] != M else dh2_pad
                     has_gx = grad_x_sum is not None
@@ -1759,12 +1791,12 @@ class _Wave6NVFP4ReLU2MLPFn(torch.autograd.Function):
         need_dh = bool(need_dx or need_dw1)
         need_bwd = bool(need_dh or need_dw2)
         empty = x_2d.new_empty((0,))
-        delayed = bool(use_delayed_amax and amax_ring is not None)
+        delayed = bool(use_delayed_amax and amax_ring is not None and need_bwd)
 
         with torch.amp.autocast("cuda", enabled=False):
             if delayed:
                 assert amax_ring is not None
-                if need_bwd and (not _is_checkpoint_recomputing()):
+                if not _is_checkpoint_recomputing():
                     _nvfp4_rotate_amax_ring_v1(amax_ring)
                 x_row, sx_row, x_col_t, sx_col, sx_g = _nvfp4_single_load_delayed_v1(
                     x_2d, empty, amax_ring, SITE_X, float(headrooms[SITE_X]), 0,
@@ -1781,7 +1813,7 @@ class _Wave6NVFP4ReLU2MLPFn(torch.autograd.Function):
                 w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_single_load_dual_v1(
                     w1, empty, 0, bool(use_rht), False, 0, True, bool(need_dx),
                 )
-            h_pre_pad = _nvfp4_scaled_mm(x_row, sx_row, sx_g, w1_row.t(), sw1_row, sw1_g)
+            h_pre_pad = _nvfp4_scaled_mm_fast(x_row, sx_row, sx_g, w1_row.t(), sw1_row, sw1_g)
             del x_row, sx_row, w1_row, sw1_row
             h_pre = h_pre_pad.narrow(0, 0, M) if h_pre_pad.shape[0] != M else h_pre_pad
 
@@ -1802,7 +1834,7 @@ class _Wave6NVFP4ReLU2MLPFn(torch.autograd.Function):
                 w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_single_load_dual_v1(
                     w2, empty, 0, bool(use_rht), False, 0, True, need_dh,
                 )
-            y = _nvfp4_scaled_mm(a_row, sa_row, sa_g, w2_row.t(), sw2_row, sw2_g)
+            y = _nvfp4_scaled_mm_fast(a_row, sa_row, sa_g, w2_row.t(), sw2_row, sw2_g)
             del a_row, sa_row, w2_row, sw2_row
             if y.shape[0] != M:
                 y = y.narrow(0, 0, M)
@@ -1861,7 +1893,7 @@ class _Wave6NVFP4ReLU2MLPFn(torch.autograd.Function):
             del dy_col_t, sdy_col
 
             if need_dh:
-                da_pad = _nvfp4_scaled_mm(dy_row, sdy_row, sdy_g, w2_col_t.t(), sw2_col, sw2_g)
+                da_pad = _nvfp4_scaled_mm_fast(dy_row, sdy_row, sdy_g, w2_col_t.t(), sw2_col, sw2_g)
                 del dy_row, sdy_row
                 da = da_pad.narrow(0, 0, M) if da_pad.shape[0] != M else da_pad
 
@@ -1879,7 +1911,7 @@ class _Wave6NVFP4ReLU2MLPFn(torch.autograd.Function):
                 del da, da_pad
 
                 if need_dx:
-                    dx_pad = _nvfp4_scaled_mm(dh_row, sdh_row, sdh_g, w1_col_t.t(), sw1_col, sw1_g)
+                    dx_pad = _nvfp4_scaled_mm_fast(dh_row, sdh_row, sdh_g, w1_col_t.t(), sw1_col, sw1_g)
                     dx = dx_pad.narrow(0, 0, M) if dx_pad.shape[0] != M else dx_pad
                     if dx.dtype != x_dtype:
                         dx = dx.to(dtype=x_dtype)
