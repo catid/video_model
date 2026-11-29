@@ -62,6 +62,8 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "unified_aux_conv_normuon",
     "dual_stream_cg_opt",
     "opt_wave2",
+    "opt_wave3_syrk_ns",
+    "opt_wave3_syrk_ns_fp8",
     "late_tail_swa",
 )
 
@@ -360,6 +362,20 @@ def _apply_opt_wave2(ctx: SpeedupContext) -> None:
     ctx.meta["opt_wave2"] = applied
 
 
+def _apply_opt_wave3_syrk_ns(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.opt_ema.opt_wave3_syrk_ns import enable_syrk_ns_wave3
+
+    info = enable_syrk_ns_wave3(ctx.optimizer, mode="auto", include_aux_conv=True)
+    ctx.meta["opt_wave3_syrk_ns"] = info
+
+
+def _apply_opt_wave3_syrk_ns_fp8(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.opt_ema.opt_wave3_syrk_ns import enable_syrk_ns_wave3
+
+    info = enable_syrk_ns_wave3(ctx.optimizer, mode="fp8_hybrid", include_aux_conv=True)
+    ctx.meta["opt_wave3_syrk_ns_fp8"] = info
+
+
 def _apply_late_tail_swa(ctx: SpeedupContext) -> None:
     import torch
 
@@ -512,6 +528,8 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "unified_aux_conv_normuon": _apply_unified_aux_conv_normuon,
         "dual_stream_cg_opt": _apply_dual_stream_cg_opt,
         "opt_wave2": _apply_opt_wave2,
+        "opt_wave3_syrk_ns": _apply_opt_wave3_syrk_ns,
+        "opt_wave3_syrk_ns_fp8": _apply_opt_wave3_syrk_ns_fp8,
         "fused_zclip": _apply_fused_zclip,
         "ema_k4": _apply_ema_k4,
         "batched_sharded_ema": _apply_batched_sharded_ema,

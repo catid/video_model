@@ -1756,7 +1756,15 @@ def attach_clip_scale_to_optimizer(optimizer: Any, zclip_or_scale: FusedGPUZClip
         if isinstance(obj, OKLSOptimizer):
             _attach_clip_scale_to_okls(obj, clip_scale)
             return
-        for attr in ("matrix_opt", "aux_opt", "attn_opt", "mlp_opt", "aux_conv_opt"):
+        for attr in (
+            "matrix_opt",
+            "aux_opt",
+            "attn_opt",
+            "mlp_opt",
+            "aux_conv_opt",
+            "pre_aux_conv_opt",
+            "post_aux_conv_opt",
+        ):
             sub = getattr(obj, attr, None)
             if sub is not None:
                 _visit(sub)

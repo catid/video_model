@@ -896,12 +896,21 @@ def enable_dual_stream_composite(
         if not plans:
             return True
         prof = bool(getattr(attn_opt, "profile_timings", False))
+        need_graphs = 2 if int(getattr(attn_opt, "exact_cov_every", 1)) > 1 else 1
         for pl in plans.values():
             if prof:
-                if getattr(pl, "steady_graphs", None) is None:
+                phase_dict = getattr(pl, "steady_phase_graphs", None)
+                if isinstance(phase_dict, dict):
+                    if len(phase_dict) < need_graphs:
+                        return True
+                elif getattr(pl, "steady_graphs", None) is None:
                     return True
             else:
-                if (
+                mono_dict = getattr(pl, "steady_mono_graphs", None)
+                if isinstance(mono_dict, dict):
+                    if len(mono_dict) < need_graphs:
+                        return True
+                elif (
                     getattr(pl, "steady_mono_graph", None) is None
                     and getattr(pl, "steady_graphs", None) is None
                 ):
@@ -1344,6 +1353,8 @@ def patch_okls_fast_refresh(
         okls_opt.refresh_freq = int(refresh_freq)
 
     okls_opt._schur_min_block = int(min_block)
+    if hasattr(okls_opt, "schur_min_block"):
+        okls_opt.schur_min_block = int(min_block)
     okls_opt._staggered_refresh = bool(staggered_refresh)
     okls_opt._schur_persist_workspace = bool(persist_workspace)
 
@@ -1467,7 +1478,13 @@ def patch_okls_fast_refresh(
     # half-bucket refresh steps (`cur_step % ref == 0` -> first half, `cur_step % ref == ref // 2` -> second half),
     # while patching the 3 per-bucket scale lines in steady stats/decomp/apply to use `_eta_prev_scale_dev`!
     def _run_steady_fast_stats_stagger(
-        self: Any, plan: Any, beta2: float, eps: float, inv_sqrt_k: float
+        self: Any,
+        plan: Any,
+        beta2: float,
+        eps: float,
+        inv_sqrt_k: float,
+        *args: Any,
+        **kwargs: Any,
     ) -> None:
         # Temporarily modulate `s0_rsqrt`? No — `s0_rsqrt` is read in apply too!
         # Instead, store `s0_rsqrt_prev = s0_rsqrt * eta_prev_scale_dev` on `db` cleanly:
@@ -1486,7 +1503,7 @@ def patch_okls_fast_refresh(
         # BRILLIANT! 100% mathematically identical, 100% CUDAGraph-safe, ZERO code duplication of 300 lines of okls.py!
         for db in plan.dim_buckets:
             torch.mul(db._s0_rsqrt_raw, db._eta_prev_scale_dev, out=db.s0_rsqrt)
-        orig_steady_stats(plan, beta2, eps, inv_sqrt_k)
+        orig_steady_stats(plan, beta2, eps, inv_sqrt_k, *args, **kwargs)
 
     def _run_steady_fast_decomp_stagger(self: Any, plan: Any) -> None:
         for db in plan.dim_buckets:
@@ -1532,9 +1549,13 @@ def patch_okls_fast_refresh(
     for pl in getattr(okls_opt, "_group_plans", {}).values():
         pl.steady_graphs = None
         pl.steady_graph_meta = None
+        if hasattr(pl, "steady_phase_graphs") and isinstance(pl.steady_phase_graphs, dict):
+            pl.steady_phase_graphs.clear()
         if hasattr(pl, "steady_mono_graph"):
             pl.steady_mono_graph = None
             pl.steady_mono_meta = None
+        if hasattr(pl, "steady_mono_graphs") and isinstance(pl.steady_mono_graphs, dict):
+            pl.steady_mono_graphs.clear()
 
     okls_opt._refresh_it_cancels_buckets_ = types.MethodType(
         _refresh_it_cancels_buckets_stagger_, okls_opt

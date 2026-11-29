@@ -53,6 +53,7 @@ module-global scratch caches are pinned across steps.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import math
 import types
 from collections.abc import Callable, Sequence
@@ -1689,9 +1690,13 @@ def enable_fast_okls_wave2(
         for pl in getattr(opt_obj, "_group_plans", {}).values():
             pl.steady_graphs = None
             pl.steady_graph_meta = None
+            if hasattr(pl, "steady_phase_graphs") and isinstance(pl.steady_phase_graphs, dict):
+                pl.steady_phase_graphs.clear()
             if hasattr(pl, "steady_mono_graph"):
                 pl.steady_mono_graph = None
                 pl.steady_mono_meta = None
+            if hasattr(pl, "steady_mono_graphs") and isinstance(pl.steady_mono_graphs, dict):
+                pl.steady_mono_graphs.clear()
             if hasattr(pl, "steady_warmed_streams"):
                 pl.steady_warmed_streams.clear()
             pl.steady_warmup_done = False
@@ -1705,10 +1710,47 @@ def enable_fast_okls_wave2(
     okls_opt._wave2_fast_wy = bool(fast_wy_tf32)
     okls_opt._wave2_fast_syrk = bool(fast_syrk_cublas)
     okls_opt._wave2_exact_cov_every = int(exact_cov_every)
+    if hasattr(okls_opt, "fast_wy_tf32"):
+        okls_opt.fast_wy_tf32 = bool(fast_wy_tf32)
+    if hasattr(okls_opt, "fast_syrk_cublas"):
+        okls_opt.fast_syrk_cublas = bool(fast_syrk_cublas)
+    if hasattr(okls_opt, "schur_min_block"):
+        okls_opt.schur_min_block = int(schur_min_block)
+    has_native_cov_every = hasattr(okls_opt, "exact_cov_every")
+    if has_native_cov_every:
+        okls_opt.exact_cov_every = int(exact_cov_every)
 
     if not getattr(okls_opt, "_fast_okls_wave2_enabled", False):
         orig_steady_stats = okls_opt._run_steady_fast_stats
         orig_steady_decomp = okls_opt._run_steady_fast_decomp
+        try:
+            _sig_params = inspect.signature(orig_steady_stats).parameters
+            _orig_stats_accepts_syrk_kw = (
+                "do_exact_syrk" in _sig_params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig_params.values())
+            )
+        except Exception:
+            _orig_stats_accepts_syrk_kw = False
+
+        def _call_orig_steady_stats(
+            plan: Any,
+            beta2: float,
+            eps: float,
+            inv_sqrt_k: float,
+            do_exact_syrk: bool,
+            n_bf16_prepopulated: bool,
+        ) -> None:
+            if _orig_stats_accepts_syrk_kw:
+                orig_steady_stats(
+                    plan,
+                    beta2,
+                    eps,
+                    inv_sqrt_k,
+                    do_exact_syrk=do_exact_syrk,
+                    n_bf16_prepopulated=n_bf16_prepopulated,
+                )
+            else:
+                orig_steady_stats(plan, beta2, eps, inv_sqrt_k)
 
         def _run_steady_fast_decomp_wave2(self: Any, plan: Any) -> None:
             if not getattr(self, "_wave2_fast_wy", True) or not _HAS_TRITON:
@@ -1739,18 +1781,28 @@ def enable_fast_okls_wave2(
             inv_sqrt_k: float,
             *,
             skip_exact_cov: bool = False,
+            do_exact_syrk: bool = True,
+            n_bf16_prepopulated: bool = False,
         ) -> None:
-            eff_skip = bool(skip_exact_cov or getattr(plan, "_wave2_skip_cov_this_step", False))
+            eff_skip = bool(
+                skip_exact_cov
+                or (not do_exact_syrk)
+                or getattr(plan, "_wave2_skip_cov_this_step", False)
+            )
             if (
                 not getattr(self, "_wave2_fast_syrk", True)
                 and not eff_skip
             ) or not _HAS_TRITON:
-                orig_steady_stats(plan, beta2, eps, inv_sqrt_k)
+                _call_orig_steady_stats(
+                    plan, beta2, eps, inv_sqrt_k, not eff_skip, n_bf16_prepopulated
+                )
                 return
 
             # Upfront validation BEFORE mutating any db/mb (prevents partial double-updates on mixed plans!)
             if any(mb.one_sided_mode != "none" for mb in plan.matrix_buckets):
-                orig_steady_stats(plan, beta2, eps, inv_sqrt_k)
+                _call_orig_steady_stats(
+                    plan, beta2, eps, inv_sqrt_k, not eff_skip, n_bf16_prepopulated
+                )
                 return
 
             reuse_y_sketch = (
@@ -1770,13 +1822,17 @@ def enable_fast_okls_wave2(
                 )
             )
             if self.exact_cov_tracking and (not eff_skip) and (not reuse_y_sketch):
-                orig_steady_stats(plan, beta2, eps, inv_sqrt_k)
+                _call_orig_steady_stats(
+                    plan, beta2, eps, inv_sqrt_k, not eff_skip, n_bf16_prepopulated
+                )
                 return
             if (not reuse_y_sketch) and not all(
                 db.Q_bf16 is not None and db.omega_bf16 is not None and db.V_buf is not None
                 for db in plan.dim_buckets
             ):
-                orig_steady_stats(plan, beta2, eps, inv_sqrt_k)
+                _call_orig_steady_stats(
+                    plan, beta2, eps, inv_sqrt_k, not eff_skip, n_bf16_prepopulated
+                )
                 return
 
             assert plan.scalars_buf is not None and plan.device is not None
@@ -1854,7 +1910,8 @@ def enable_fast_okls_wave2(
                     om_a = mb.left_bucket.omega_bf16[mb.left_slice]
                     om_b = mb.right_bucket.omega_bf16[mb.right_slice]
 
-                    mb.N_bf16.copy_(G)
+                    if not (n_bf16_prepopulated and not mb.is_blocked):
+                        mb.N_bf16.copy_(G)
                     can_ubuf_syrk = (
                         getattr(self, "_wave2_fast_syrk", True)
                         and mb.m == mb.n
@@ -1954,63 +2011,160 @@ def enable_fast_okls_wave2(
     # Reset steady CUDAGraphs AND steady_warmup_done so next step warms up cleanly before capture!
     _reset_okls_steady_graphs(okls_opt)
 
-    # If exact_cov_every > 1 is requested (and not already wrapped), wrap step() once cleanly!
+    # If exact_cov_every > 1 is requested (and not already wrapped), wire cleanly for BOTH:
+    #   (a) Native `6c29c46+` OKLSOptimizer (`steady_mono_graphs`/`steady_phase_graphs` dual dicts), AND
+    #   (b) Legacy pre-`6c29c46` OKLSOptimizer (`steady_mono_graph`/`steady_graphs` swap).
     if int(exact_cov_every) > 1 and not getattr(okls_opt, "_wave2_cov_cadence_wrapped", False):
         orig_step = okls_opt.step
         stats_fn = okls_opt._wave2_stats_fn
 
-        @torch.no_grad()
-        def _step_cov_cadence(self: Any, closure: Callable[[], Any] | None = None) -> dict[str, float]:
-            cov_k = int(getattr(self, "_wave2_exact_cov_every", 1))
-            if cov_k <= 1 or self.decomp_mode != "it_cancels":
-                return orig_step(closure=closure)
+        if has_native_cov_every:
 
-            can_unify, non_empty_groups = self._can_use_unified_plan()
-            if not non_empty_groups:
-                return orig_step(closure=closure)
-            plan_specs = (
-                [(0, non_empty_groups)] if can_unify else [(g_idx, [g_idx]) for g_idx in non_empty_groups]
-            )
+            @torch.no_grad()
+            def _step_cov_cadence_native(self: Any, closure: Callable[[], Any] | None = None) -> dict[str, float]:
+                cov_k = int(getattr(self, "_wave2_exact_cov_every", 1))
+                self.exact_cov_every = cov_k
+                if cov_k <= 1 or self.decomp_mode != "it_cancels":
+                    return orig_step(closure=closure)
 
-            swapped: list[tuple[Any, Any, Any]] = []
-            swapped_mono: list[tuple[Any, Any, Any]] = []
-            touched_plans: list[Any] = []
-            try:
+                can_unify, non_empty_groups = self._can_use_unified_plan()
+                if not non_empty_groups:
+                    return orig_step(closure=closure)
+                plan_specs = (
+                    [(0, non_empty_groups)] if can_unify else [(g_idx, [g_idx]) for g_idx in non_empty_groups]
+                )
+                plans: list[Any] = []
                 for pk, grp_indices in plan_specs:
                     pl = self._get_or_build_plan(pk, grp_indices)
-                    pl._wave2_skip_cov_this_step = False
-                    touched_plans.append(pl)
-                    is_odd_skip = (
-                        pl.step > 0
-                        and not pl.force_refresh
-                        and (pl.step % cov_k != 0)
-                        # On Step-1 with use_cudagraph=True, run full warmup first so g_full_stats kernels compile
-                        and (not self.use_cudagraph or bool(pl.steady_warmup_done))
-                    )
-                    if not is_odd_skip:
-                        continue
+                    plans.append(pl)
+                    # Pre-allocate V_buf outside CUDAGraph capture so odd-step sketch-only uses cheap G @ V_b!
+                    v_keepalive = []
+                    for db in pl.dim_buckets:
+                        if db.V_buf is None or db.V_buf.shape != (db.count, db.dim, self.sketch_rank):
+                            db.V_buf = torch.empty(
+                                (db.count, db.dim, self.sketch_rank),
+                                device=db.device,
+                                dtype=torch.float32,
+                            )
+                        v_keepalive.append(db.V_buf)
+                    pl._wave2_v_keepalive = v_keepalive
 
-                    use_mono = (not self.profile_timings) and hasattr(pl, "steady_mono_graph")
-                    active_graph = pl.steady_mono_graph if use_mono else pl.steady_graphs
-                    if not self.use_cudagraph or active_graph is None:
-                        # Eager mode (or before steady capture): skip exact cov directly inside _run_steady_fast_stats!
-                        for db in pl.dim_buckets:
-                            if db.V_buf is None or db.V_buf.shape != (db.count, db.dim, self.sketch_rank):
-                                db.V_buf = torch.empty(
-                                    (db.count, db.dim, self.sketch_rank),
-                                    device=db.device,
-                                    dtype=torch.float32,
+                ret = orig_step(closure=closure)
+                for pl in plans:
+                    mono_d = getattr(pl, "steady_mono_graphs", None)
+                    if isinstance(mono_d, dict) and False in mono_d:
+                        pl._wave2_sketch_only_mono_graph = mono_d[False][0]
+                    phase_d = getattr(pl, "steady_phase_graphs", None)
+                    if isinstance(phase_d, dict) and False in phase_d:
+                        pl._wave2_sketch_only_g_stats = phase_d[False][0][0]
+                return ret
+
+            okls_opt.step = types.MethodType(_step_cov_cadence_native, okls_opt)
+            okls_opt._wave2_cov_cadence_wrapped = True
+        else:
+
+            @torch.no_grad()
+            def _step_cov_cadence(self: Any, closure: Callable[[], Any] | None = None) -> dict[str, float]:
+                cov_k = int(getattr(self, "_wave2_exact_cov_every", 1))
+                if cov_k <= 1 or self.decomp_mode != "it_cancels":
+                    return orig_step(closure=closure)
+
+                can_unify, non_empty_groups = self._can_use_unified_plan()
+                if not non_empty_groups:
+                    return orig_step(closure=closure)
+                plan_specs = (
+                    [(0, non_empty_groups)] if can_unify else [(g_idx, [g_idx]) for g_idx in non_empty_groups]
+                )
+
+                swapped: list[tuple[Any, Any, Any]] = []
+                swapped_mono: list[tuple[Any, Any, Any]] = []
+                touched_plans: list[Any] = []
+                try:
+                    for pk, grp_indices in plan_specs:
+                        pl = self._get_or_build_plan(pk, grp_indices)
+                        pl._wave2_skip_cov_this_step = False
+                        touched_plans.append(pl)
+                        is_odd_skip = (
+                            pl.step > 0
+                            and not pl.force_refresh
+                            and (pl.step % cov_k != 0)
+                            # On Step-1 with use_cudagraph=True, run full warmup first so g_full_stats kernels compile
+                            and (not self.use_cudagraph or bool(pl.steady_warmup_done))
+                        )
+                        if not is_odd_skip:
+                            continue
+
+                        use_mono = (not self.profile_timings) and hasattr(pl, "steady_mono_graph")
+                        active_graph = pl.steady_mono_graph if use_mono else pl.steady_graphs
+                        if not self.use_cudagraph or active_graph is None:
+                            for db in pl.dim_buckets:
+                                if db.V_buf is None or db.V_buf.shape != (db.count, db.dim, self.sketch_rank):
+                                    db.V_buf = torch.empty(
+                                        (db.count, db.dim, self.sketch_rank),
+                                        device=db.device,
+                                        dtype=torch.float32,
+                                    )
+                                db.V = db.V_buf
+                            pl._wave2_skip_cov_this_step = True
+                            continue
+
+                        if use_mono:
+                            g_sk_mono = getattr(pl, "_wave2_sketch_only_mono_graph", None)
+                            g_sk_mono_meta = getattr(pl, "_wave2_sketch_only_mono_meta", None)
+                            if g_sk_mono is None or g_sk_mono_meta != pl.steady_mono_meta:
+                                g0 = self.param_groups[grp_indices[0]]
+                                beta1 = float(g0["beta1"])
+                                beta2 = float(g0["beta2"])
+                                eps = float(g0["eps"])
+                                inv_sqrt_k = 1.0 / math.sqrt(float(self.sketch_rank))
+                                v_keepalive = []
+                                for db in pl.dim_buckets:
+                                    if db.V_buf is None or db.V_buf.shape != (db.count, db.dim, self.sketch_rank):
+                                        db.V_buf = torch.empty(
+                                            (db.count, db.dim, self.sketch_rank),
+                                            device=db.device,
+                                            dtype=torch.float32,
+                                        )
+                                    db.V = db.V_buf
+                                    v_keepalive.append(db.V_buf)
+                                pl._wave2_v_keepalive = v_keepalive
+                                if not getattr(pl, "_wave2_sk_warmed", False):
+                                    stats_fn(self, pl, beta2, eps, inv_sqrt_k, skip_exact_cov=True)
+                                    pl._wave2_sk_warmed = True
+                                cur_stream = torch.cuda.current_stream(device=pl.device)
+                                cap_stream = (
+                                    None
+                                    if cur_stream == torch.cuda.default_stream(device=pl.device)
+                                    else cur_stream
                                 )
-                            db.V = db.V_buf
-                        pl._wave2_skip_cov_this_step = True
-                        continue
+                                scaler = getattr(self, "_grad_scalers", {}).get(pk)
+                                in_graph_gather = (
+                                    scaler is not None
+                                    and getattr(scaler, "_g_ptrs_dev", None) is not None
+                                    and isinstance(pl.steady_mono_meta, tuple)
+                                    and len(pl.steady_mono_meta) >= 2
+                                    and bool(pl.steady_mono_meta[-2])
+                                )
+                                cs_cap = getattr(self, "_fused_clip_scale", None)
+                                g_sk_mono = torch.cuda.CUDAGraph()
+                                with torch.cuda.graph(g_sk_mono, stream=cap_stream):
+                                    if in_graph_gather:
+                                        scaler.launch(cs_cap)
+                                    stats_fn(self, pl, beta2, eps, inv_sqrt_k, skip_exact_cov=True)
+                                    self._run_steady_fast_decomp(pl)
+                                    self._run_steady_fast_apply(pl, beta1)
+                                pl._wave2_sketch_only_mono_graph = g_sk_mono
+                                pl._wave2_sketch_only_mono_meta = pl.steady_mono_meta
+                            orig_mono = pl.steady_mono_graph
+                            pl.steady_mono_graph = g_sk_mono
+                            swapped_mono.append((pl, g_sk_mono, orig_mono))
+                            continue
 
-                    if use_mono:
-                        g_sk_mono = getattr(pl, "_wave2_sketch_only_mono_graph", None)
-                        g_sk_mono_meta = getattr(pl, "_wave2_sketch_only_mono_meta", None)
-                        if g_sk_mono is None or g_sk_mono_meta != pl.steady_mono_meta:
+                        g_full_stats, g_dc, g_ap = pl.steady_graphs
+                        g_sk = getattr(pl, "_wave2_sketch_only_g_stats", None)
+                        g_sk_meta = getattr(pl, "_wave2_sketch_only_meta", None)
+                        if g_sk is None or g_sk_meta != pl.steady_graph_meta:
                             g0 = self.param_groups[grp_indices[0]]
-                            beta1 = float(g0["beta1"])
                             beta2 = float(g0["beta2"])
                             eps = float(g0["eps"])
                             inv_sqrt_k = 1.0 / math.sqrt(float(self.sketch_rank))
@@ -2038,88 +2192,35 @@ def enable_fast_okls_wave2(
                             in_graph_gather = (
                                 scaler is not None
                                 and getattr(scaler, "_g_ptrs_dev", None) is not None
-                                and isinstance(pl.steady_mono_meta, tuple)
-                                and len(pl.steady_mono_meta) >= 25
-                                and bool(pl.steady_mono_meta[23])
+                                and isinstance(pl.steady_graph_meta, tuple)
+                                and len(pl.steady_graph_meta) >= 2
+                                and bool(pl.steady_graph_meta[-2])
                             )
                             cs_cap = getattr(self, "_fused_clip_scale", None)
-                            g_sk_mono = torch.cuda.CUDAGraph()
-                            with torch.cuda.graph(g_sk_mono, stream=cap_stream):
+                            g_sk = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(g_sk, stream=cap_stream):
                                 if in_graph_gather:
                                     scaler.launch(cs_cap)
                                 stats_fn(self, pl, beta2, eps, inv_sqrt_k, skip_exact_cov=True)
-                                self._run_steady_fast_decomp(pl)
-                                self._run_steady_fast_apply(pl, beta1)
-                            pl._wave2_sketch_only_mono_graph = g_sk_mono
-                            pl._wave2_sketch_only_mono_meta = pl.steady_mono_meta
-                        orig_mono = pl.steady_mono_graph
-                        pl.steady_mono_graph = g_sk_mono
-                        swapped_mono.append((pl, g_sk_mono, orig_mono))
-                        continue
+                            pl._wave2_sketch_only_g_stats = g_sk
+                            pl._wave2_sketch_only_meta = pl.steady_graph_meta
+                        orig_gs = pl.steady_graphs
+                        swapped_gs = (g_sk, g_dc, g_ap)
+                        pl.steady_graphs = swapped_gs
+                        swapped.append((pl, swapped_gs, orig_gs))
+                    return orig_step(closure=closure)
+                finally:
+                    for pl in touched_plans:
+                        pl._wave2_skip_cov_this_step = False
+                    for pl, swapped_gs, orig_gs in swapped:
+                        if pl.steady_graphs is swapped_gs:
+                            pl.steady_graphs = orig_gs
+                    for pl, g_sk_m, orig_m in swapped_mono:
+                        if pl.steady_mono_graph is g_sk_m:
+                            pl.steady_mono_graph = orig_m
 
-                    # Steady phased CUDAGraph mode: swap steady_graphs[0] with dedicated sketch-only g_stats graph
-                    g_full_stats, g_dc, g_ap = pl.steady_graphs
-                    g_sk = getattr(pl, "_wave2_sketch_only_g_stats", None)
-                    g_sk_meta = getattr(pl, "_wave2_sketch_only_meta", None)
-                    if g_sk is None or g_sk_meta != pl.steady_graph_meta:
-                        g0 = self.param_groups[grp_indices[0]]
-                        beta2 = float(g0["beta2"])
-                        eps = float(g0["eps"])
-                        inv_sqrt_k = 1.0 / math.sqrt(float(self.sketch_rank))
-                        v_keepalive = []
-                        for db in pl.dim_buckets:
-                            if db.V_buf is None or db.V_buf.shape != (db.count, db.dim, self.sketch_rank):
-                                db.V_buf = torch.empty(
-                                    (db.count, db.dim, self.sketch_rank),
-                                    device=db.device,
-                                    dtype=torch.float32,
-                                )
-                            db.V = db.V_buf
-                            v_keepalive.append(db.V_buf)
-                        pl._wave2_v_keepalive = v_keepalive
-                        if not getattr(pl, "_wave2_sk_warmed", False):
-                            stats_fn(self, pl, beta2, eps, inv_sqrt_k, skip_exact_cov=True)
-                            pl._wave2_sk_warmed = True
-                        cur_stream = torch.cuda.current_stream(device=pl.device)
-                        cap_stream = (
-                            None
-                            if cur_stream == torch.cuda.default_stream(device=pl.device)
-                            else cur_stream
-                        )
-                        scaler = getattr(self, "_grad_scalers", {}).get(pk)
-                        in_graph_gather = (
-                            scaler is not None
-                            and getattr(scaler, "_g_ptrs_dev", None) is not None
-                            and isinstance(pl.steady_graph_meta, tuple)
-                            and len(pl.steady_graph_meta) >= 25
-                            and bool(pl.steady_graph_meta[23])
-                        )
-                        cs_cap = getattr(self, "_fused_clip_scale", None)
-                        g_sk = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(g_sk, stream=cap_stream):
-                            if in_graph_gather:
-                                scaler.launch(cs_cap)
-                            stats_fn(self, pl, beta2, eps, inv_sqrt_k, skip_exact_cov=True)
-                        pl._wave2_sketch_only_g_stats = g_sk
-                        pl._wave2_sketch_only_meta = pl.steady_graph_meta
-                    orig_gs = pl.steady_graphs
-                    swapped_gs = (g_sk, g_dc, g_ap)
-                    pl.steady_graphs = swapped_gs
-                    swapped.append((pl, swapped_gs, orig_gs))
-                return orig_step(closure=closure)
-            finally:
-                for pl in touched_plans:
-                    pl._wave2_skip_cov_this_step = False
-                # Only restore if orig_step did NOT invalidate/recapture pl.steady_graphs / steady_mono_graph!
-                for pl, swapped_gs, orig_gs in swapped:
-                    if pl.steady_graphs is swapped_gs:
-                        pl.steady_graphs = orig_gs
-                for pl, g_sk_m, orig_m in swapped_mono:
-                    if pl.steady_mono_graph is g_sk_m:
-                        pl.steady_mono_graph = orig_m
-
-        okls_opt.step = types.MethodType(_step_cov_cadence, okls_opt)
-        okls_opt._wave2_cov_cadence_wrapped = True
+            okls_opt.step = types.MethodType(_step_cov_cadence, okls_opt)
+            okls_opt._wave2_cov_cadence_wrapped = True
 
     return okls_opt
 

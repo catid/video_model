@@ -870,16 +870,19 @@ def patch_hybrid_optimizer_unified_aux_conv(
                     clip_scale=clip_scale,
                 )
                 aux_opt.sub_optimizers[idx] = unified_opt
-                if getattr(aux_opt, "aux_conv_opt", None) is sub:
-                    aux_opt.aux_conv_opt = unified_opt
+                for conv_attr in ("aux_conv_opt", "pre_aux_conv_opt", "post_aux_conv_opt"):
+                    if getattr(aux_opt, conv_attr, None) is sub:
+                        setattr(aux_opt, conv_attr, unified_opt)
                 if getattr(optimizer, "aux_conv_opt", None) is sub:
                     optimizer.aux_conv_opt = unified_opt
             elif isinstance(sub, UnifiedAuxConvNorMuonOptimizer):
-                # Idempotency guard: keep `aux_conv_opt` synchronized if already unified
-                cur_conv = getattr(aux_opt, "aux_conv_opt", None)
-                if cur_conv is not None and cur_conv is not sub and cur_conv not in aux_opt.sub_optimizers:
-                    aux_opt.aux_conv_opt = sub
-                if getattr(optimizer, "aux_conv_opt", None) is cur_conv and cur_conv is not sub:
+                # Idempotency guard: keep `aux_conv_opt` / `{pre,post}_aux_conv_opt` synchronized if already unified
+                for conv_attr in ("aux_conv_opt", "pre_aux_conv_opt", "post_aux_conv_opt"):
+                    cur_conv = getattr(aux_opt, conv_attr, None)
+                    if cur_conv is not None and cur_conv is not sub and cur_conv not in aux_opt.sub_optimizers:
+                        setattr(aux_opt, conv_attr, sub)
+                cur_opt_conv = getattr(optimizer, "aux_conv_opt", None)
+                if cur_opt_conv is not None and cur_opt_conv is not sub and cur_opt_conv not in aux_opt.sub_optimizers:
                     optimizer.aux_conv_opt = sub
         if unified_opt is not None:
             aux_opt.param_groups = []
