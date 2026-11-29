@@ -20,12 +20,12 @@ import math
 import os
 import random
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from PIL import Image
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 import torchvision.transforms.functional as TF
 
 from src.data.tar_vos_reader import PreadFilePool, load_tar_clip_rgb_and_masks
@@ -185,6 +185,183 @@ def vos_worker_init_fn(worker_id: int) -> None:
     worker_seed = torch.initial_seed() % (2**32)
     np.random.seed(worker_seed)
     random.seed(worker_seed)
+
+
+_SOURCE_FAMILY_PREFIXES: Tuple[str, ...] = ("davis", "mose", "ytvos", "autolabel")
+
+
+def parse_source_weights(
+    spec: Optional[Union[str, Mapping[str, Any]]],
+) -> Dict[str, float]:
+    """Parse ``--source-weights`` CLI string or YAML mapping into ``{source: float_multiplier}``.
+
+    Examples:
+      - ``""`` / ``None`` -> ``{}`` (disabled; exact legacy sampling with 0 extra RNG draws)
+      - ``"mose:2.5,davis:1.5,autolabel:1.5"`` -> ``{"mose": 2.5, "davis": 1.5, "autolabel": 1.5}``
+      - ``{"mose": 2.5, "davis17": 1.5}`` -> ``{"mose": 2.5, "davis17": 1.5}``
+    """
+    if spec is None:
+        return {}
+    out: Dict[str, float] = {}
+    if isinstance(spec, Mapping):
+        for raw_k, raw_v in spec.items():
+            k = str(raw_k).strip().lower()
+            if not k:
+                raise ValueError(f"Empty source name in source_weights mapping: {spec!r}")
+            if k in out:
+                raise ValueError(f"Duplicate source key {k!r} in source_weights: {spec!r}")
+            try:
+                val = float(raw_v)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid numeric weight for source {k!r} in source_weights: {raw_v!r}"
+                ) from exc
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(
+                    f"source_weights[{k!r}] must be finite and >= 0.0, got {val!r}"
+                )
+            out[k] = val
+        return out
+
+    raw = str(spec).strip()
+    if not raw or raw.lower() in ("none", "null", "off"):
+        return {}
+    for item in raw.split(","):
+        tok = item.strip()
+        if not tok:
+            raise ValueError(f"Empty entry in --source-weights={spec!r}")
+        if ":" not in tok:
+            raise ValueError(
+                f"Malformed --source-weights entry {tok!r}; expected 'source:multiplier' (e.g. 'mose:2.5')"
+            )
+        raw_k, raw_v = tok.split(":", 1)
+        k = raw_k.strip().lower()
+        if not k:
+            raise ValueError(f"Empty source key in --source-weights entry {tok!r}")
+        if k in out:
+            raise ValueError(f"Duplicate source key {k!r} in --source-weights={spec!r}")
+        try:
+            val = float(raw_v.strip())
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid float multiplier in --source-weights entry {tok!r}"
+            ) from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(
+                f"source_weights[{k!r}] must be finite and >= 0.0, got {val!r}"
+            )
+        out[k] = val
+    return out
+
+
+def resolve_source_weight_multiplier(
+    dataset_name: str,
+    source_weights: Mapping[str, float],
+) -> Tuple[float, Optional[str]]:
+    """Resolve floating-point sampling multiplier for ``dataset_name``.
+
+    Precedence:
+      1. Exact lowercase match (e.g. ``autolabel_4k`` overrides ``autolabel``).
+      2. Longest family/prefix match (e.g. ``davis`` matches ``davis17``, ``ytvos`` matches
+         ``ytvos19``, ``autolabel`` matches ``autolabel_v2``/``autolabel_4k``/``autolabel_video``/
+         ``autolabel_unified``, or generic ``<key>_*`` prefix).
+      3. Default ``(1.0, None)``.
+    """
+    if not source_weights:
+        return 1.0, None
+    ds_low = str(dataset_name).strip().lower()
+    if ds_low in source_weights:
+        return float(source_weights[ds_low]), ds_low
+
+    best_key: Optional[str] = None
+    best_len = -1
+    for k in source_weights:
+        k_low = str(k).strip().lower()
+        matched = ds_low.startswith(k_low + "_") or (
+            k_low in _SOURCE_FAMILY_PREFIXES and ds_low.startswith(k_low)
+        )
+        if matched and len(k_low) > best_len:
+            best_key = k_low
+            best_len = len(k_low)
+    if best_key is not None:
+        return float(source_weights[best_key]), best_key
+    return 1.0, None
+
+
+class DistributedWeightedSampler(Sampler[int]):
+    """Deterministic DDP-sharded weighted sampler strictly for training splits.
+
+    Draws a globally synchronized float64 inverse-CDF sequence seeded exclusively by
+    ``seed + epoch`` (never mutating global RNG) and shards indices identically to
+    ``DistributedSampler`` (`global_indices[rank : total_size : num_replicas]`).
+    Zero-weight items are excluded prior to CDF construction so they have mathematically
+    exact ``0.0`` sampling probability.
+    """
+
+    def __init__(
+        self,
+        weights: Union[Sequence[float], torch.Tensor],
+        num_samples: Optional[int] = None,
+        num_replicas: int = 1,
+        rank: int = 0,
+        seed: int = 42,
+        drop_last: bool = True,
+    ) -> None:
+        super().__init__()
+        self.num_replicas = int(num_replicas)
+        self.rank = int(rank)
+        self.seed = int(seed)
+        self.drop_last = bool(drop_last)
+        self.epoch = 0
+
+        if self.num_replicas < 1:
+            raise ValueError(f"num_replicas must be >= 1, got {num_replicas}")
+        if not (0 <= self.rank < self.num_replicas):
+            raise ValueError(f"Invalid rank {rank} for num_replicas={num_replicas}")
+
+        w = torch.as_tensor(weights, dtype=torch.float64, device="cpu")
+        if w.ndim != 1 or w.numel() == 0:
+            raise ValueError(f"weights must be a non-empty 1D sequence, got shape {tuple(w.shape)}")
+        if not bool(torch.isfinite(w).all().item()):
+            raise ValueError("weights must contain only finite values")
+        if bool((w < 0.0).any().item()):
+            raise ValueError("weights must be non-negative")
+
+        nz = torch.nonzero(w > 0.0, as_tuple=False).squeeze(1).to(dtype=torch.long)
+        if nz.numel() == 0:
+            raise ValueError("At least one sample weight must be strictly > 0.0")
+        nz_w = w[nz]
+        cdf = torch.cumsum(nz_w, dim=0) / nz_w.sum()
+        cdf[-1] = 1.0
+
+        self._nonzero_indices: torch.Tensor = nz
+        self._cdf: torch.Tensor = cdf
+        self.dataset_len: int = int(w.numel())
+
+        n_total = self.dataset_len if num_samples is None else int(num_samples)
+        if n_total < 1:
+            raise ValueError(f"num_samples must be >= 1, got {n_total}")
+
+        if self.drop_last and n_total % self.num_replicas != 0:
+            self.num_samples = max(1, n_total // self.num_replicas)
+        else:
+            self.num_samples = int(math.ceil(n_total / float(self.num_replicas)))
+        self.total_size = self.num_samples * self.num_replicas
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def __iter__(self) -> Iterator[int]:
+        g = torch.Generator(device="cpu")
+        g.manual_seed(self.seed + self.epoch)
+        u = torch.rand((self.total_size,), generator=g, dtype=torch.float64)
+        pos = torch.searchsorted(self._cdf, u, right=True).clamp_(max=self._nonzero_indices.numel() - 1)
+        global_indices = self._nonzero_indices[pos]
+        rank_indices = global_indices[self.rank : self.total_size : self.num_replicas]
+        return iter(rank_indices.tolist())
 
 
 class VOSTrainClipDataset(Dataset):
@@ -406,6 +583,72 @@ class VOSTrainClipDataset(Dataset):
             ds = str(self.videos[vid_idx].get("dataset", "unknown"))
             counts[ds] = counts.get(ds, 0) + 1
         return counts
+
+    def compute_sample_weights(
+        self,
+        source_weights: Optional[Union[str, Mapping[str, Any]]],
+        *,
+        allow_unmatched: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, float], Dict[str, float]]:
+        """Compute per-index float64 sampling weights for training-split source reweighting.
+
+        Multiplies each slot in ``self.index_pool`` (which already reflects manifest
+        ``recommended_dataset_weights``) by the resolved floating-point source multiplier so
+        fractional values (e.g. ``mose:2.5,davis:1.5,autolabel:1.5``) are realized exactly
+        without integer rounding and without modifying baseline relative ratios of untouched
+        datasets.
+
+        Returns:
+          - ``weights``: ``torch.float64`` tensor of shape ``[len(self)]``
+          - ``resolved_multipliers``: ``{dataset_name: multiplier}``
+          - ``effective_shares``: ``{dataset_name: analytical_sampling_probability}``
+        """
+        parsed = parse_source_weights(source_weights)
+        n_items = len(self)
+        pool_len = len(self.index_pool)
+
+        present_ds = sorted({str(self.videos[v_idx].get("dataset", "unknown")) for v_idx in self.index_pool})
+        matched_keys: set[str] = set()
+        resolved_mult: Dict[str, float] = {}
+        for ds_name in present_ds:
+            mult, mkey = resolve_source_weight_multiplier(ds_name, parsed)
+            resolved_mult[ds_name] = mult
+            if mkey is not None:
+                matched_keys.add(mkey)
+
+        if parsed and not allow_unmatched:
+            unmatched = sorted(k for k in parsed if k not in matched_keys)
+            if unmatched:
+                raise ValueError(
+                    f"source_weights key(s) {unmatched} matched no dataset in training manifest "
+                    f"(available datasets: {present_ds})"
+                )
+
+        # Build per-slot weights aligned 1:1 with __getitem__(idx) -> index_pool[idx % pool_len]
+        per_pool_w = [
+            resolved_mult[str(self.videos[v_idx].get("dataset", "unknown"))]
+            for v_idx in self.index_pool
+        ]
+        if n_items == pool_len:
+            weights = torch.tensor(per_pool_w, dtype=torch.float64)
+        else:
+            weights = torch.tensor(
+                [per_pool_w[i % pool_len] for i in range(n_items)],
+                dtype=torch.float64,
+            )
+
+        total_w = float(weights.sum().item())
+        if not math.isfinite(total_w) or total_w <= 0.0:
+            raise ValueError(
+                f"source_weights={parsed!r} produced zero total sampling weight across {present_ds}"
+            )
+
+        weight_by_ds: Dict[str, float] = {ds_name: 0.0 for ds_name in present_ds}
+        for i in range(n_items):
+            ds_name = str(self.videos[self.index_pool[i % pool_len]].get("dataset", "unknown"))
+            weight_by_ds[ds_name] += resolved_mult[ds_name]
+        effective_shares = {ds_name: weight_by_ds[ds_name] / total_w for ds_name in present_ds}
+        return weights, resolved_mult, effective_shares
 
     def _sample_frame_indices(self, video: Dict[str, Any], rng: random.Random) -> List[int]:
         n = int(video["_num_frames"])
@@ -1346,6 +1589,7 @@ def build_train_dataloader(
     max_stride: int = 5,
     reverse_prob: float = 0.25,
     dataset_weights: Optional[Mapping[str, int]] = None,
+    source_weights: Optional[Union[str, Mapping[str, Any]]] = None,
     batch_size: int = 4,
     num_workers: int = 4,
     shuffle: bool = True,
@@ -1365,6 +1609,28 @@ def build_train_dataloader(
         dataset_weights=dataset_weights,
         seed=seed,
     )
+    parsed_sw = parse_source_weights(source_weights)
+    if parsed_sw:
+        w, _, _ = ds.compute_sample_weights(parsed_sw)
+        samp = DistributedWeightedSampler(
+            w,
+            num_samples=len(ds),
+            num_replicas=1,
+            rank=0,
+            seed=int(seed),
+            drop_last=bool(drop_last),
+        )
+        return DataLoader(
+            ds,
+            batch_size=int(batch_size),
+            shuffle=False,
+            sampler=samp,
+            num_workers=int(num_workers),
+            pin_memory=bool(pin_memory),
+            drop_last=bool(drop_last),
+            persistent_workers=(int(num_workers) > 0),
+            worker_init_fn=vos_worker_init_fn,
+        )
     gen = torch.Generator()
     gen.manual_seed(int(seed))
     return DataLoader(

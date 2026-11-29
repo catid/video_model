@@ -19,6 +19,15 @@ from src.optim.eval_utils import (
     get_vos_dataset_classes,
     get_vos_metrics_funcs,
 )
+from src.optim.model_soup import (
+    average_state_dicts,
+    build_greedy_soup,
+    build_uniform_soup,
+    extract_checkpoint_state_dict,
+    reconcile_aliased_state_dict,
+    save_checkpoint_atomic,
+    verify_alias_parity,
+)
 from src.optim.muon import (
     MuonWithAuxAdamW,
     build_muon_optimizer,
@@ -43,6 +52,13 @@ __all__ = [
     "evaluate_multi_ema_manifest",
     "get_vos_dataset_classes",
     "get_vos_metrics_funcs",
+    "average_state_dicts",
+    "build_greedy_soup",
+    "build_uniform_soup",
+    "extract_checkpoint_state_dict",
+    "reconcile_aliased_state_dict",
+    "save_checkpoint_atomic",
+    "verify_alias_parity",
     "MuonWithAuxAdamW",
     "build_muon_optimizer",
     "build_muon_param_groups",

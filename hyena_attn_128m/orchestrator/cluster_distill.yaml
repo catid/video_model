@@ -291,6 +291,13 @@ architectures:
   vid_hgha_discmf_128m:
     family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + DiscMFBankCorr16 (Ridge-LDA/Yaad + s8 warp) + UncIterCorr2Pass"
     target_params_m: 128.0
+  # Wave-16 ~128M SAM-2.1 ObjPtrBank (M=16) + Masked K-Object ObjCrossAttn Architectures (#453/#456).
+  vid_vit5_s8_sprint_objptr_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A (AsymKV) + DiscMF + ObjPtrBank(M=16) + ObjCrossAttn + UncIter"
+    target_params_m: 128.0
+  vid_hgha_objptr_128m:
+    family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + DiscMF + ObjPtrBank(M=16) + ObjCrossAttn + UncIter"
+    target_params_m: 128.0
 
 # Optional built-in wave templates (external wave manifests can also be passed via --manifest).
 waves: {}

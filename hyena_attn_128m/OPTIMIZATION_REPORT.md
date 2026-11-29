@@ -421,5 +421,55 @@ All Wave-15 upgrades are **100% opt-in and backward-compatible** (`synth_occlusi
 
 - **Scientific Takeaway**: Zero-train-cost `--eval-tta-hflip` scales even stronger on high-resolution Stage-2 `448×768` models — improving **ALL 5/5 datasets** (`+0.39` DAVIS, `+0.80` MOSE, `+1.05` YTVOS, `+0.86` AL-v1, `+0.62` AL-v2) for **`+0.74 pp` 5-ds (`68.00% → 68.74%`) / `+0.75 pp` 3-std (`65.55% → 66.30%`)** while also lowering flicker on YTVOS (`-0.0026`), AL-v1 (`-0.0013`), and AL-v2 (`-0.0006`) at `31.4–36.3 fps` on 2 GPUs and `<= 29.04G` peak VRAM.
 
+---
+
+## 11. Wave 16 Training-Split Source-Weighted Sampling, Native `512×896` & `T=12`/`T=16` Scaling (`ref_hw`/`window_t` Warm-Start Fix) & Zero-Train-Cost Model Soup — Verified Benchmarks (`cashew` & `work`, Blackwell)
+
+All Wave-16 upgrades are **100% opt-in and backward-compatible** (`data.source_weights: ""`, `model.window_t: 8`, `model.ref_hw: null`), verified by **`94/94` Blackwell GPU pytest PASS** (`15/15` `test_wave16_distill.py` + `15/15` `test_wave15_distill.py` + `14/14` `test_wave14_distill.py` + `13/13` `test_wave13_distill.py` + `13/13` `test_wave12_distill.py` + `24/24` `test_distill_stack.py`, `0` failed, `0` skipped, `83.83s` on `work` GPU 0).
+
+### 11.1 Deterministic DDP-Sharded Training-Split Source-Weighted Sampling (`src/data/vos_dataset.py`, `src/train_distill.py`)
+- **Flag**: `--source-weights ""` (default `""`, e.g., `"mose:2.5"` or `"mose:2.5,davis:1.5,autolabel:1.5"`).
+- **Design**:
+  - `parse_source_weights` + `resolve_source_weight_multiplier` resolve exact dataset names (`autolabel_4k`) and family prefixes (`davis→davis17`, `ytvos→ytvos19`, `autolabel→autolabel_*`), rejecting typos/invalid weights cleanly while leaving `VOSValVideoDataset` 100% untouched (zero validation leakage).
+  - `DistributedWeightedSampler` builds an FP64 inverse-CDF strictly over nonzero slots (mathematically `0.0` probability on zero-weight sources), seeded via a private `torch.Generator(seed + epoch)` (zero global RNG mutation) with strided DDP sharding `global[rank::world_size]`. When `--source-weights ""`, `_build_loader` takes the exact Wave-15 `DistributedSampler` path (`0` extra RNG draws).
+- **2-GPU `cashew` DDP Verification on Real `train_distill_v2_clips.json`** (`38,378` pool slots, `19,189`/rank, `/home/catid/distill_vos_env/scratch_w16_eval/ddp_verify_w16.json`):
+  - `--source-weights "mose:2.5"`: `ranks_distinct_sequences=True`, analytical MOSE share **`0.291702` (`29.17%`)** vs empirical 2-rank share **`0.291078` (`29.11%`, `abs_err=0.000624`)**; resolved mix: `autolabel_v2=50.12%`, `mose=29.17%`, `ytvos19=14.06%`, `autolabel_4k=2.42%`, `davis17=1.55%`, `autolabel_unified=1.51%`, `autolabel_video=1.16%`.
+
+### 11.2 Native `512×896` Ultra-High-Res, `T=12`/`T=16` Long-Clip (`bs=1×4`) & Critical Warm-Start `ref_hw`/`window_t=8` Fix
+- **Flags**: `--num-frames T` (sets `clip_len` & `stage1_clip_len`), `--ref-hw H W` (optional explicit override; auto-preserved from `--init-from` checkpoint or sibling `resolved_config.json`/`summary.json`).
+- **Warm-Start `ref_hw` & `window_t=8` Bug Fix (`train_distill.py`)**:
+  - Previously, warm-starting a `384×640, T=8` checkpoint into `448×768`/`512×896` or `T=12`/`T=16` shifted non-persistent HyenaND SIREN `omega_0` (`ref_hw`) and `window_t` (`8 → 12/16`), causing **`1.09 / 1.67` logit Step-0 drift** on real trained `r14_champ_vit5_s8_mfcorr16_4g/best.ckpt` (`0.0708–0.1000` BF16 / `0.0066–0.0096` FP32 even at init `ls=0.25` across `vid_vit5_s8_sprint_discmf_128m` & `vid_hgha_discmf_128m` on `cashew` GPU).
+  - Auto-preserving `ref_hw` on `--init-from` and defaulting `model.window_t=8` (plus persisting `ref_hw`/`window_t` into `best.ckpt`) eliminates Step-0 warm-start drift to **exact `0.0` FP32 and `0.0` BF16 across all 6/6 GPU checks** (`448×768 T=8`, `512×896 T=8`, `512×896 T=12`).
+- **Compiled `SAM-2.1` `features_only` Microbenchmark @ `512×896` (`cashew`, `ddp_verify_w16.json`)**:
+  - Exact `(P4=128×224, P8=64×112, F16=32×56)` shapes, `all_finite=True`: **`bs=1×T=8` → `36.00 ms/clip` (`7.58G`)**, **`bs=1×T=12` → `55.86 ms/clip` (`8.02G`)**.
+- **2-GPU `cashew` DDP Regional-Compile Benchmarks (`eff_bs=8`, `Muon+conv1x1+mup+cautious`, `SAM-2.1` Teacher-Anchored, `ref_hw=384×640`, `window_t=8`, `aux_pass1=0.25`, `/home/catid/distill_vos_env/scratch_w16_eval/ddp_verify_w16.json`)**:
+
+| Model | Resolution & Clip | `bs × ga` | Mean `ms/step` | `clips/s` | Peak VRAM | Steady Recompiles | NaNs | DDP Param / State Diff | `loss_aux_pass1` |
+|---|---|---|---:|---:|---:|---:|---:|---|---:|
+| `vid_vit5_s8_sprint_discmf_128m` | `512×896, T=8` | `1×4` | `2798.10 ms` | `2.86 c/s` | `42.43G` | `0` | `0` | `0.00e+00 / 0.00e+00` | `0.8439` |
+| `vid_hgha_discmf_128m` | `512×896, T=8` | `1×4` | `3043.93 ms` | `2.63 c/s` | `45.09G` | `0` | `0` | `0.00e+00 / 0.00e+00` | `0.4570` |
+| `vid_vit5_s8_sprint_discmf_128m` | `384×640, T=12` | `2×2` | `1908.74 ms` | `4.19 c/s` | `58.63G` | `0` | `0` | `0.00e+00 / 0.00e+00` | `0.8486` |
+| `vid_vit5_s8_sprint_discmf_128m` | `448×768, T=12` | `1×4` | `3282.08 ms` | `2.44 c/s` | `46.18G` | `0` | `0` | `0.00e+00 / 0.00e+00` | `0.7701` |
+
+- **2-GPU `cashew` Real-Data (`train_distill_v2_clips.json`) `src.train_distill` E2E Smoke** (`vid_vit5_s8_sprint_discmf_128m`, `--img-size 512 896 --teacher-hw 512 896 --ref-hw 384 640 --num-frames 8 --batch-size 1 --grad-accum 4 --source-weights "mose:2.5" --teacher-stop-frac 0.50 --synth-occlusion-prob 0.25 --aux-pass1-weight 0.25 --aux-pass1-unc-boost 2.0`, `8` steps, Regional Compile, `/home/catid/distill_vos_env/scratch_w16_eval/smoke_w16_cashew_summary.json`):
+  - **`0` NaNs**, **`0` steady recompiles** (`46` dynamo frames), **`2.93 c/s` blended** (`S1 2.8 → S2 3.0 c/s`), **`38.32G` peak VRAM**, clean step-4 teacher drop (`stage=2`), and all Wave-16 fields (`crop_hw=[512, 896]`, `clip_len=8`, `ref_hw=[384, 640]`, `window_t=8`, `batch_size=1`, `grad_accum=4`, `source_weights={"mose": 2.5}`, `source_sampling_shares["mose"]=0.291702`) persisted in `summary.json`.
+
+### 11.3 Zero-Train-Cost, Zero-Inference-Cost Aliased-Safe Weight-Space Model Soup (`src/optim/model_soup.py`) — 5-Dataset Validation on R14 + R15 `448×768` Champions (`work` 2G)
+- **Design**: Standalone library + CLI (`python -m src.optim.model_soup`) supporting uniform, weighted, and Wortsman-2022 greedy soups with FP64 accumulation, exact dtype (`fp32/bf16/fp16`) & non-float buffer preservation, pre- & post-alias reconciliation (`0.0e+00` diff across `746` alias pairs, defending corrupted aliases & `_orig_mod.`/`module.` prefixes), arch/key/shape/NaN validation, and atomic PID-tagged serialization.
+- **Read-Only 50/50 Uniform Model Soup of `r14_stage2_448_polish_ws` (Pure-GT, `swa_85`, `67.98%`) + `r15_stage2_448_teacher_ws` (Teacher-Anchored `SAM-2.1`, `raw`, `68.19%`)** (`vid_vit5_s8_mfcorr16_128m`, `ref_hw=(448, 768)`, standard non-TTA eval on `work` 2G, `746` aliases `0.0e+00` diff, `/home/catid/distill_vos_env/scratch_w16_eval/soup_eval_r14_r15_448_ws.json`):
+
+| Dataset | Parent A (`r14` Pure-GT) | Parent B (`r15` Teacher-Anc) | **50/50 Uniform Soup** | **Delta vs Best Parent** | Soup Flk | Soup FPS | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `davis17` | `69.41%` | `69.37%` | **`69.74%`** | **`+0.33 pp`** | **`0.0857`** | `72.2` | `3.80G` |
+| `mose_dev` | `51.24%` | `51.84%` | **`52.66%`** | **`+0.82 pp`** | `0.1852` | `62.6` | `29.05G` |
+| `ytvos19_dev` | `75.82%` | `75.66%` | **`76.44%`** | **`+0.62 pp`** | `0.0850` | `70.3` | `2.91G` |
+| `autolabel` | `71.85%` | `72.40%` | **`72.82%`** | **`+0.42 pp`** | `0.1015` | `35.5` | `6.95G` |
+| `autolabel_v2` | `71.58%` | `71.68%` | **`72.17%`** | **`+0.49 pp`** | `0.1267` | `39.1` | `8.65G` |
+| **3-std Mean** (`D/M/Y`) | `65.49%` | `65.62%` | **`66.28%`** | **`+0.66 pp`** | — | — | — |
+| **5-ds Mean** | `67.98%` | `68.19%` | **`68.77%`** | **`+0.58 pp`** | — | — | — |
+
+- **Scientific Takeaway**: Combining Pure-GT Stage-2 (`67.98%`, `0.0988` flk) and Teacher-Anchored `SAM-2.1` Stage-2 (`68.19%`, `0.0889` flk) via an 8-second CPU **50/50 Uniform Model Soup** improves **ALL 5/5 datasets simultaneously** (`+0.33` D, **`+0.82` MOSE**, `+0.62` YTVOS, `+0.42` AL-v1, `+0.49` AL-v2) for **`+0.58 pp` 5-ds (`68.19% → 68.77%`) / `+0.66 pp` 3-std (`65.62% → 66.28%`)** AND cuts DAVIS flicker to **`0.0857`** (`-0.0032` below best parent) — at **zero extra training cost and zero extra inference cost (`72.2 fps` single-pass)**, even outperforming 2-pass H-Flip TTA (`68.74%` @ `36.3 fps`) at **2× the speed**!
+
+
 
 

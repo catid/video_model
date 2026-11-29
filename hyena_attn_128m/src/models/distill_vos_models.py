@@ -47,9 +47,13 @@ from .temporal_mem_attn import (
     MemoryBankAttentionPropagatorCorr16,
     MemoryBankAttentionPropagatorDiscMFCorr16,
     MemoryBankAttentionPropagatorMFCorr16,
+    MemoryBankAttentionPropagatorObjPtr,
     MemoryBankAttentionPropagatorV2,
     MFBankCorr16,
     MFBankCorr16State,
+    ObjPtrBankState,
+    ObjPtrCrossAttnModule,
+    ObjPtrMemAttnState,
 )
 from .video_backbones import (
     VideoHybridPyramidBackbone,
@@ -117,6 +121,12 @@ WAVE15_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_hgha_discmf_128m",
 )
 
+# Wave 16 SAM-2.1 Long-Horizon ObjPtrBank (M=16) + Masked K-Object ObjCrossAttn (~128M ± 2%, strictly causal)
+WAVE16_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_s8_sprint_objptr_128m",
+    "vid_hgha_objptr_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     DISTILL_ARCH_NAMES
@@ -127,6 +137,7 @@ SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     + WAVE13_DISTILL_ARCH_NAMES
     + WAVE14_DISTILL_ARCH_NAMES
     + WAVE15_DISTILL_ARCH_NAMES
+    + WAVE16_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -299,6 +310,22 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 max_corr_tokens=2048,
                 prev_vis_conf_thresh=0.35,
                 prev_vis_min_area=0.20,
+            )
+        elif self.propagator_version == "objptr16":
+            self.propagator = MemoryBankAttentionPropagatorObjPtr(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=max_recent_frames,
+                num_object_slots=16,
+                corr_dim=128,
+                disc_dim=64,
+                max_corr_tokens=2048,
+                prev_vis_conf_thresh=0.35,
+                prev_vis_min_area=0.20,
+                num_recent_ptrs=6,
+                num_long_ptrs=10,
+                long_ptr_stride=8,
             )
         elif self.propagator_version == "v1":
             self.propagator = MemoryBankAttentionPropagator(
@@ -804,9 +831,15 @@ def build_distill_vos_model(
         "vid_vit5_s8_sprint_mfcorr16_128m",
         "vid_vit5_s8_discmf_128m",
         "vid_vit5_s8_sprint_discmf_128m",
+        "vid_vit5_s8_sprint_objptr_128m",
     ):
         is_hgha = arch_name in ("vid_vit5_s8_hgha_corr16_128m", "vid_vit5_s8_hgha_itercorr_128m")
-        is_sprint = arch_name in ("vid_vit5_s8_sprint_mfcorr16_128m", "vid_vit5_s8_sprint_discmf_128m")
+        is_sprint = arch_name in (
+            "vid_vit5_s8_sprint_mfcorr16_128m",
+            "vid_vit5_s8_sprint_discmf_128m",
+            "vid_vit5_s8_sprint_objptr_128m",
+        )
+        is_objptr = arch_name == "vid_vit5_s8_sprint_objptr_128m"
         is_discmf = arch_name in ("vid_vit5_s8_discmf_128m", "vid_vit5_s8_sprint_discmf_128m")
         is_mfcorr = arch_name in ("vid_vit5_s8_mfcorr16_128m", "vid_vit5_s8_sprint_mfcorr16_128m")
         is_itercorr = arch_name in (
@@ -817,13 +850,15 @@ def build_distill_vos_model(
         )
         if arch_name == "vid_vit5_s8_hhha_128m":
             prop_ver = "v1"
+        elif is_objptr:
+            prop_ver = "objptr16"
         elif is_discmf:
             prop_ver = "discmf16"
         elif is_mfcorr:
             prop_ver = "mfcorr16"
         else:
             prop_ver = "corr16"
-        if is_discmf:
+        if is_objptr or is_discmf:
             dec_ver = "unc_itercorr2"
         elif is_itercorr:
             dec_ver = "itercorr2"
@@ -917,21 +952,29 @@ def build_distill_vos_model(
         "vid_hgha_corr16_128m",
         "vid_hgha_mfcorr16_128m",
         "vid_hgha_discmf_128m",
+        "vid_hgha_objptr_128m",
     ):
         spec_key = (
             "vid_hgha_trihybrid_128m"
-            if arch_name in ("vid_hgha_corr16_128m", "vid_hgha_mfcorr16_128m", "vid_hgha_discmf_128m")
+            if arch_name in (
+                "vid_hgha_corr16_128m",
+                "vid_hgha_mfcorr16_128m",
+                "vid_hgha_discmf_128m",
+                "vid_hgha_objptr_128m",
+            )
             else "vid_hhha_st_heavy_128m"
         )
         if arch_name == "vid_hhha_memv2_128m":
             prop_ver = "v2"
+        elif arch_name == "vid_hgha_objptr_128m":
+            prop_ver = "objptr16"
         elif arch_name == "vid_hgha_discmf_128m":
             prop_ver = "discmf16"
         elif arch_name == "vid_hgha_mfcorr16_128m":
             prop_ver = "mfcorr16"
         else:
             prop_ver = "corr16"
-        if arch_name == "vid_hgha_discmf_128m":
+        if arch_name in ("vid_hgha_discmf_128m", "vid_hgha_objptr_128m"):
             dec_ver = "unc_itercorr2"
         elif arch_name == "vid_hgha_mfcorr16_128m":
             dec_ver = "itercorr2"

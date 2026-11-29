@@ -46,6 +46,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 import yaml
 
+from src.data.vos_dataset import DistributedWeightedSampler, parse_source_weights
 from src.losses import DistillVOSLoss, FeatureProjectorBank, ScaleFeatureProjector
 from src.optim.ema import EMAConfig, MultiEMATracker, build_multi_ema_from_config
 from src.optim.eval_utils import (
@@ -184,11 +185,74 @@ def _reconcile_aliased_state_dict(
     return out
 
 
+def _extract_hw_from_cfg_dict(cfg_src: Any) -> Optional[Tuple[int, int]]:
+    if not isinstance(cfg_src, Mapping):
+        return None
+    m_src = cfg_src.get("model")
+    if isinstance(m_src, Mapping) and m_src.get("ref_hw") is not None:
+        raw = m_src["ref_hw"]
+        if isinstance(raw, (list, tuple)) and len(raw) == 2:
+            rh, rw = int(raw[0]), int(raw[1])
+            if rh >= 32 and rw >= 32:
+                return (rh, rw)
+    d_src = cfg_src.get("data")
+    if isinstance(d_src, Mapping) and d_src.get("crop_h") is not None and d_src.get("crop_w") is not None:
+        rh, rw = int(d_src["crop_h"]), int(d_src["crop_w"])
+        if rh >= 32 and rw >= 32:
+            return (rh, rw)
+    return None
+
+
+def _infer_warmstart_ref_hw(
+    init_ckpt: Any,
+    ckpt_path: Optional[Path] = None,
+) -> Optional[Tuple[int, int]]:
+    """Extract source training `ref_hw` from checkpoint metadata or sibling run config/summary.
+
+    Preserving `ref_hw` across resolution step-up warm-starts (e.g. `384x640 -> 448x768` or
+    `512x896`) keeps HyenaND SIREN `omega_0` exact (`0.00e+00` Step-0 drift vs `1.09-1.67` logit shift).
+    """
+    if isinstance(init_ckpt, Mapping):
+        raw_top = init_ckpt.get("ref_hw")
+        if isinstance(raw_top, (list, tuple)) and len(raw_top) == 2:
+            rh, rw = int(raw_top[0]), int(raw_top[1])
+            if rh >= 32 and rw >= 32:
+                return (rh, rw)
+        from_cfg = _extract_hw_from_cfg_dict(init_ckpt.get("config"))
+        if from_cfg is not None:
+            return from_cfg
+
+    if ckpt_path is not None:
+        rc_path = ckpt_path.parent / "resolved_config.json"
+        if rc_path.is_file():
+            try:
+                rc = json.loads(rc_path.read_text(encoding="utf-8"))
+                from_rc = _extract_hw_from_cfg_dict(rc)
+                if from_rc is not None:
+                    return from_rc
+            except Exception:
+                pass
+        sum_path = ckpt_path.parent / "summary.json"
+        if sum_path.is_file():
+            try:
+                sm = json.loads(sum_path.read_text(encoding="utf-8"))
+                for key in ("ref_hw", "crop_hw"):
+                    raw = sm.get(key)
+                    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+                        rh, rw = int(raw[0]), int(raw[1])
+                        if rh >= 32 and rw >= 32:
+                            return (rh, rw)
+            except Exception:
+                pass
+    return None
+
+
 def _load_warmstart_state_dict(
     model: nn.Module,
     ckpt_path: Path,
     *,
     strict: bool = True,
+    preloaded_ckpt: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Load warm-start weights into `model` with aliased-key reconciliation and optional `strict=False`.
 
@@ -196,9 +260,12 @@ def _load_warmstart_state_dict(
     and when `strict=False` cleanly filters shape-mismatched keys (e.g. cross-architecture warm-start
     such as `corr16 -> itercorr/mfcorr16`) while asserting `loaded_keys > 0`.
     """
-    if not ckpt_path.is_file():
-        raise FileNotFoundError(f"--init-from checkpoint not found: {ckpt_path}")
-    init_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    if preloaded_ckpt is not None:
+        init_ckpt = preloaded_ckpt
+    else:
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f"--init-from checkpoint not found: {ckpt_path}")
+        init_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if isinstance(init_ckpt, dict) and init_ckpt.get("ema_model") is not None:
         init_sd = init_ckpt["ema_model"]
         init_src = "ema_model"
@@ -564,15 +631,24 @@ def build_student_model(m_cfg: Mapping[str, Any], crop_hw: Tuple[int, int], clip
             "src.models must export build_distill_vos_model or build_vos_model"
         )
 
+    raw_ref_hw = m_cfg.get("ref_hw")
+    eff_ref_hw: Tuple[int, int] = (
+        (int(raw_ref_hw[0]), int(raw_ref_hw[1]))
+        if isinstance(raw_ref_hw, (list, tuple)) and len(raw_ref_hw) == 2
+        else crop_hw
+    )
+    raw_win_t = m_cfg.get("window_t")
+    eff_window_t: int = int(raw_win_t) if raw_win_t is not None else 8
+
     sig = inspect.signature(factory)
     candidate_kwargs: Dict[str, Any] = {
         "arch_name": arch,
         "drop_path_rate": float(m_cfg.get("drop_path_rate", 0.15)),
         "grad_checkpointing": bool(m_cfg.get("grad_checkpointing", False)),
         "fft_backend": str(m_cfg.get("fft_backend", "subq_ops_auto")),
-        "ref_hw": crop_hw,
+        "ref_hw": eff_ref_hw,
         "ref_t": clip_len,
-        "window_t": int(m_cfg.get("window_t", clip_len)),
+        "window_t": eff_window_t,
         "max_recent_frames": int(m_cfg.get("max_recent_frames", 5)),
         "pretrained": bool(m_cfg.get("pretrained", False)),
         "use_chunked_3d_fft": bool(m_cfg.get("use_chunked_3d_fft", True)),
@@ -1571,7 +1647,9 @@ def main() -> None:
     parser.add_argument("--teacher-features-only", type=int, default=None)
     parser.add_argument("--teacher-hw", nargs=2, type=int, default=None, metavar=("H", "W"), help="Override SAM-2.1 teacher input resolution H W (e.g. 448 768)")
     parser.add_argument("--teacher-s8-weight", type=float, default=None, help="Zero-extra-FLOP SAM-2.1 high-res s8 KD weight (default 0.0)")
-    parser.add_argument("--img-size", nargs=2, type=int, default=None, metavar=("H", "W"), help="Override training crop resolution H W (e.g. 448 768)")
+    parser.add_argument("--img-size", nargs=2, type=int, default=None, metavar=("H", "W"), help="Override training crop resolution H W (e.g. 448 768 or 512 896)")
+    parser.add_argument("--num-frames", type=int, default=None, help="Override training clip length T (e.g. 8, 12, 16; >= 4)")
+    parser.add_argument("--ref-hw", nargs=2, type=int, default=None, metavar=("H", "W"), help="Optional explicit model SIREN/RoPE ref_hw H W (auto-preserved from --init-from ckpt when omitted)")
     parser.add_argument("--stage2-img-size", nargs=2, type=int, default=None, metavar=("H", "W"), help="Post-teacher Stage-2 resolution H W (e.g. 448 768)")
     parser.add_argument("--stage2-num-frames", type=int, default=None, help="Post-teacher Stage-2 clip length T (e.g. 12; >= 4)")
     parser.add_argument("--stage2-batch-size", type=int, default=None, help="Optional post-teacher Stage-2 per-GPU microbatch size")
@@ -1585,6 +1663,7 @@ def main() -> None:
     parser.add_argument("--scale-jitter-prob", type=float, default=None, help="Opt-in Causal ROI-Zoom / wide scale-jitter prob (default 0.0)")
     parser.add_argument("--prompt-part-drop-prob", type=float, default=None, help="Opt-in tiny-guarded frame-0 prompt outer-slice drop prob (default 0.0)")
     parser.add_argument("--synth-occlusion-prob", type=float, default=None, help="Opt-in Wave-15 realistic mid-clip distractor-patch occlusion & re-entry prob (default 0.0)")
+    parser.add_argument("--source-weights", type=str, default=None, help="Opt-in Wave-16 training-split source multipliers (e.g. 'mose:2.5,davis:1.5,autolabel:1.5'; '' disables)")
     parser.add_argument("--random-occlude-prob", type=float, default=None, help="GPU non-prompt frame occlusion prob")
     parser.add_argument("--empty-max-logit-weight", type=float, default=None, help="Opt-in empty-frame max-logit calibration weight (default 0.0)")
     parser.add_argument("--empty-max-logit-margin", type=float, default=None, help="Empty-frame max-logit softplus margin (default 1.0)")
@@ -1703,6 +1782,11 @@ def main() -> None:
     if args.img_size is not None:
         cfg["data"]["crop_h"] = int(args.img_size[0])
         cfg["data"]["crop_w"] = int(args.img_size[1])
+    if args.num_frames is not None:
+        cfg["data"]["clip_len"] = int(args.num_frames)
+        cfg["data"]["stage1_clip_len"] = int(args.num_frames)
+    if args.ref_hw is not None:
+        cfg["model"]["ref_hw"] = [int(args.ref_hw[0]), int(args.ref_hw[1])]
     if args.stage2_img_size is not None:
         cfg["data"]["stage2_img_size"] = [int(args.stage2_img_size[0]), int(args.stage2_img_size[1])]
     if args.stage2_num_frames is not None:
@@ -1729,6 +1813,8 @@ def main() -> None:
         cfg["data"]["prompt_part_drop_prob"] = float(args.prompt_part_drop_prob)
     if args.synth_occlusion_prob is not None:
         cfg["data"]["synth_occlusion_prob"] = float(args.synth_occlusion_prob)
+    if args.source_weights is not None:
+        cfg["data"]["source_weights"] = str(args.source_weights)
     if args.random_occlude_prob is not None:
         cfg["data"]["random_occlude_prob"] = float(args.random_occlude_prob)
     if args.empty_max_logit_weight is not None:
@@ -1814,7 +1900,6 @@ def main() -> None:
     run_dir = Path(args.run_dir)
     if is_main:
         run_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(run_dir / "resolved_config.json", cfg)
 
     # Independent per-rank RNG seeding
     t_cfg = cfg["train"]
@@ -1839,6 +1924,51 @@ def main() -> None:
     use_bf16 = bool(t_cfg.get("bf16", True)) and (device.type == "cuda")
     amp_dtype = torch.bfloat16 if use_bf16 else None
 
+    # Optional warm-start (--init-from): preload once before model construction so `model.ref_hw`
+    # is auto-preserved from the source checkpoint (preventing SIREN `omega_0` frequency drift
+    # when warm-starting e.g. 384x640 -> 448x768 or 512x896!).
+    last_ckpt = run_dir / "last.ckpt"
+    will_resume = (not args.no_resume) and last_ckpt.exists()
+    init_from = t_cfg.get("init_from")
+    init_strict = bool(t_cfg.get("init_strict", True))
+    init_warmstart_info: Optional[Dict[str, Any]] = None
+    preloaded_init_ckpt: Optional[Any] = None
+
+    if will_resume and m_cfg.get("ref_hw") is None:
+        prev_cfg_path = run_dir / "resolved_config.json"
+        if prev_cfg_path.is_file():
+            try:
+                prev_cfg = json.loads(prev_cfg_path.read_text(encoding="utf-8"))
+                prev_ref = (prev_cfg.get("model") or {}).get("ref_hw")
+                if isinstance(prev_ref, (list, tuple)) and len(prev_ref) == 2:
+                    m_cfg["ref_hw"] = [int(prev_ref[0]), int(prev_ref[1])]
+            except Exception:
+                pass
+    elif init_from and not will_resume:
+        init_path = Path(str(init_from))
+        if not init_path.is_file():
+            raise FileNotFoundError(f"--init-from checkpoint not found: {init_path}")
+        preloaded_init_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
+        if m_cfg.get("ref_hw") is None:
+            inferred_ref_hw = _infer_warmstart_ref_hw(preloaded_init_ckpt, ckpt_path=init_path)
+            if inferred_ref_hw is not None:
+                m_cfg["ref_hw"] = [inferred_ref_hw[0], inferred_ref_hw[1]]
+                if is_main and inferred_ref_hw != crop_hw:
+                    print(
+                        f"[distill] Preserved warm-start model.ref_hw={inferred_ref_hw} "
+                        f"for exact SIREN omega_0 parity while training at crop_hw={crop_hw}"
+                    )
+
+    if is_main:
+        _atomic_write_json(run_dir / "resolved_config.json", cfg)
+
+    resolved_ref_hw: Tuple[int, int] = (
+        (int(m_cfg["ref_hw"][0]), int(m_cfg["ref_hw"][1]))
+        if isinstance(m_cfg.get("ref_hw"), (list, tuple)) and len(m_cfg["ref_hw"]) == 2
+        else crop_hw
+    )
+    resolved_window_t: int = int(m_cfg["window_t"]) if m_cfg.get("window_t") is not None else 8
+
     # 1. Build pure student model (~128M)
     raw_model = build_student_model(m_cfg, crop_hw=crop_hw, clip_len=clip_len).to(device)
     if bool(t_cfg.get("channels_last", False)):
@@ -1846,19 +1976,15 @@ def main() -> None:
 
     student_params = sum(p.numel() for p in raw_model.parameters())
 
-    # Optional warm-start (--init-from) before EMA / optimizer init (skipped on auto-resume)
-    last_ckpt = run_dir / "last.ckpt"
-    will_resume = (not args.no_resume) and last_ckpt.exists()
-    init_from = t_cfg.get("init_from")
-    init_strict = bool(t_cfg.get("init_strict", True))
-    init_warmstart_info: Optional[Dict[str, Any]] = None
     if init_from and not will_resume:
         init_path = Path(str(init_from))
         init_warmstart_info = _load_warmstart_state_dict(
             raw_model,
             init_path,
             strict=init_strict,
+            preloaded_ckpt=preloaded_init_ckpt,
         )
+        preloaded_init_ckpt = None
         if is_main:
             print(
                 f"[distill] Warm-started student from {init_path} "
@@ -2302,16 +2428,20 @@ def main() -> None:
         dynamo_min_accum=dynamo_min_accum,
     )
 
-    # 8. DataLoader(s) — supports optional faster Stage-1 clip length & Stage-2 post-teacher step-up (all >= 4!)
+    # 8. DataLoader(s) — supports optional faster Stage-1 clip length, Stage-2 post-teacher step-up
+    # (all >= 4!), and opt-in Wave-16 training-split source-weighted sampling (`--source-weights`).
     VOSTrainClipDataset, _ = get_vos_dataset_classes()
     num_workers = int(d_cfg.get("num_workers", 4))
+    parsed_source_weights: Dict[str, float] = parse_source_weights(d_cfg.get("source_weights"))
+    source_sampling_shares: Optional[Dict[str, float]] = None
 
     def _build_loader(
         c_len: int,
         bs: int,
         seed_offset: int = 0,
         loader_crop_hw: Optional[Tuple[int, int]] = None,
-    ) -> Tuple[DataLoader, Optional[DistributedSampler]]:
+    ) -> Tuple[DataLoader, Optional[Any]]:
+        nonlocal source_sampling_shares
         eff_hw = crop_hw if loader_crop_hw is None else loader_crop_hw
         ds_kwargs: Dict[str, Any] = dict(
             manifest_path=d_cfg["train_manifest"],
@@ -2377,18 +2507,42 @@ def main() -> None:
                 "data.synth_occlusion_prob > 0 requested, but VOSTrainClipDataset does not support synth_occlusion_prob"
             )
         ds = VOSTrainClipDataset(**ds_kwargs)
-        samp = (
-            DistributedSampler(
-                ds,
+        samp: Optional[Any]
+        if parsed_source_weights:
+            if not hasattr(ds, "compute_sample_weights"):
+                raise TypeError(
+                    "data.source_weights requested, but VOSTrainClipDataset does not implement compute_sample_weights"
+                )
+            sample_w, _, eff_shares = ds.compute_sample_weights(parsed_source_weights)
+            if source_sampling_shares is None:
+                source_sampling_shares = {k: round(float(v), 6) for k, v in eff_shares.items()}
+                if is_main:
+                    share_str = ", ".join(f"{k}={v * 100:.1f}%" for k, v in eff_shares.items())
+                    print(
+                        f"[distill] Training-split source-weighted sampling active "
+                        f"({parsed_source_weights}): {share_str}"
+                    )
+            samp = DistributedWeightedSampler(
+                sample_w,
+                num_samples=len(ds),
                 num_replicas=world_size,
                 rank=rank,
-                shuffle=True,
                 seed=base_seed + seed_offset,
                 drop_last=True,
             )
-            if distributed
-            else None
-        )
+        else:
+            samp = (
+                DistributedSampler(
+                    ds,
+                    num_replicas=world_size,
+                    rank=rank,
+                    shuffle=True,
+                    seed=base_seed + seed_offset,
+                    drop_last=True,
+                )
+                if distributed
+                else None
+            )
         dl = DataLoader(
             ds,
             batch_size=bs,
@@ -2403,14 +2557,14 @@ def main() -> None:
         return dl, samp
 
     loader_s2: Optional[DataLoader]
-    sampler_s2: Optional[DistributedSampler]
+    sampler_s2: Optional[Any]
     loader_s2, sampler_s2 = _build_loader(clip_len, batch_size, seed_offset=0, loader_crop_hw=crop_hw)
     need_separate_s1_loader = (stage1_frac > 0.0) and (
         stage1_clip_len != clip_len or stage1_batch_size != batch_size
     )
     if need_separate_s1_loader:
         loader_s1: Optional[DataLoader]
-        sampler_s1: Optional[DistributedSampler]
+        sampler_s1: Optional[Any]
         loader_s1, sampler_s1 = _build_loader(
             stage1_clip_len, stage1_batch_size, seed_offset=31337, loader_crop_hw=crop_hw
         )
@@ -2428,7 +2582,7 @@ def main() -> None:
     iter_s1: Optional[Any] = iter(loader_s1) if need_separate_s1_loader else iter_s2
 
     loader_post_drop: Optional[DataLoader] = None
-    sampler_post_drop: Optional[DistributedSampler] = None
+    sampler_post_drop: Optional[Any] = None
     iter_post_drop: Optional[Any] = None
 
     def _next_batch(in_stage1: bool, in_post_drop: bool = False) -> Dict[str, Any]:
@@ -3239,6 +3393,8 @@ def main() -> None:
                                 "step": global_step,
                                 "elapsed_train_sec": cur_elapsed,
                                 "arch": m_cfg["arch"],
+                                "ref_hw": list(resolved_ref_hw),
+                                "window_t": resolved_window_t,
                                 "best_jf": best_jf,
                                 "best_ema": best_ema_name,
                                 "model": _clean_state_dict(raw_model.state_dict()),
@@ -3394,6 +3550,8 @@ def main() -> None:
                         "step": global_step,
                         "elapsed_train_sec": train_elapsed_sec,
                         "arch": m_cfg["arch"],
+                        "ref_hw": list(resolved_ref_hw),
+                        "window_t": resolved_window_t,
                         "best_jf": best_jf,
                         "best_ema": best_ema_name,
                         "model": _clean_state_dict(raw_model.state_dict()),
@@ -3559,6 +3717,11 @@ def main() -> None:
                 else (list(teacher_cfg.get("teacher_hw")) if isinstance(teacher_cfg.get("teacher_hw"), (list, tuple)) else None)
             ),
             "crop_hw": list(crop_hw),
+            "clip_len": clip_len,
+            "ref_hw": list(resolved_ref_hw),
+            "window_t": resolved_window_t,
+            "source_weights": parsed_source_weights if parsed_source_weights else None,
+            "source_sampling_shares": source_sampling_shares,
             "teacher_stop_frac": round(teacher_stop_frac, 4),
             "stage_mem_start": None if stage_mem_start is None else round(stage_mem_start, 4),
             "logit_schedule": str(l_cfg.get("logit_schedule", "constant")),

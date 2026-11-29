@@ -36,12 +36,17 @@ data:
   # Leave null so VOSTrainClipDataset automatically uses each manifest's recommended_dataset_weights
   # (works seamlessly for both Wave 1 train_distill_clips.json and Wave 2 train_distill_v2_clips.json).
   dataset_weights: null
+  # Opt-in Wave-16 training-split source multipliers ("" -> disabled, exact Wave-15 legacy sampling;
+  # e.g. "mose:2.5,davis:1.5,autolabel:1.5" via deterministic DDP-sharded DistributedWeightedSampler).
+  source_weights: ""
 
 model:
   arch: vid_hhaa_2d1d_pyr_128m
   drop_path_rate: 0.15
   grad_checkpointing: false
   fft_backend: subq_ops_auto
+  window_t: 8
+  ref_hw: null
   max_recent_frames: 5
   use_chunked_3d_fft: true
   mem_update_stride: 1

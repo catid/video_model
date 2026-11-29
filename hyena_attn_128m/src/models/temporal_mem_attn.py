@@ -3163,3 +3163,870 @@ class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFC
             mem_seq = torch.stack(mem_list, dim=1)
             return logits_seq, obj_seq, aux_seq, state, mem_seq, coarse_seq
         return logits_seq, obj_seq, aux_seq, state, coarse_seq
+
+
+# ---------------------------------------------------------------------------
+# Wave-16 SAM-2.1 Long-Horizon Object-Pointer Bank (`ObjPtrBank`) +
+# Masked K-Object Cross-Instance Negotiation (`ObjCrossAttn`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ObjPtrBankState:
+    """Strictly causal bounded `O(1)` long-horizon SAM-2.1 Object-Pointer Bank state (`< 0.01 MB/obj` in bf16)."""
+
+    prompt_ptr: torch.Tensor         # [B, K, 1, D] permanent t=0 / re-prompt object pointer
+    hist_ptr: torch.Tensor           # [B, K, M, D] M=16 (6 recent stride-1 + 10 long stride-8)
+    prompt_centroid: torch.Tensor    # [B, K, 1, 2] normalized (y, x) centroid in [-1, 1]
+    hist_centroid: torch.Tensor      # [B, K, M, 2] normalized (y, x) centroids per historical slot
+    last_vis_centroid: torch.Tensor  # [B, K, 2] occlusion-frozen latest confident-visible centroid
+    hist_valid: torch.Tensor         # [B, K, M] bool
+    vis_write_count: torch.Tensor    # [B, K] int32 confident-visible write counter for long-horizon cadence
+
+
+@dataclass
+class ObjPtrMemAttnState:
+    """Combined Wave-16 streaming state: MemAttnState + DiscMFBankCorr16State + ObjPtrBankState."""
+
+    mem_state: MemAttnState
+    corr_state: DiscMFBankCorr16State
+    ptr_state: ObjPtrBankState
+
+
+class ObjPtrCrossAttnModule(nn.Module):
+    """SAM-2.1 Long-Horizon Temporal Object-Pointer Bank (`M=16`) + Masked `K`-Object Cross-Instance Attention.
+
+    Directly targets MOSE long occlusions (`100+` frames) and crowded lookalike multi-instance ID switches:
+      1. Hierarchical `M=16` (`6` recent stride-1 + `10` long stride-8) + permanent `t=0` `prompt_ptr` bank
+         (`8,796 B/obj = 0.0084 MB/obj << 0.02 MB/obj` in bf16, 100% resolution-independent, `0B` drift at `T=500`,
+         strictly occlusion-frozen when `~is_conf_vis`).
+      2. Spatial-to-Pointer cross-attention (`spatial_ptr_attn`) over `[no_obj_ptr, prompt_ptr, hist_ptr_0..15]`
+         with learned temporal embeddings + spatial centroid positional encoding (`ptr_spatial_gamma = 0.0`).
+      3. Masked `K`-object cross-instance self-attention + FFN (`ObjCrossAttn`) with exact zero-leakage
+         `(active_i & active_j) | eye_k` masking + spatially-competitive `O(NK)` leave-one-out prototype affinity
+         and FiLM/additive broadcast back into `readout` (`obj_cross_gamma = 0.0`).
+      4. Exact `0.00e+00` Step-0 warm-start from Wave-14 `mfcorr16` & Wave-15 `discmf`, `0` graph breaks,
+         strict Blackwell `.contiguous()` before every `bmm`/`matmul`/`>=4D linear`/`SDPA`, and `0` unused params.
+    """
+
+    def __init__(
+        self,
+        mem_dim: int = 256,
+        num_heads: int = 8,
+        num_recent_ptrs: int = 6,
+        num_long_ptrs: int = 10,
+        long_ptr_stride: int = 8,
+        ptr_bottleneck: int = 128,
+        ptr_attn_dim: int = 128,
+        cross_mlp_ratio: float = 1.0,
+        inst_sim_dim: int = 64,
+    ) -> None:
+        super().__init__()
+        self.mem_dim = int(mem_dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.mem_dim // self.num_heads
+        if self.head_dim * self.num_heads != self.mem_dim:
+            raise ValueError(f"mem_dim={mem_dim} must be divisible by num_heads={num_heads}")
+        self.ptr_attn_dim = int(ptr_attn_dim)
+        self.ptr_attn_heads = max(self.ptr_attn_dim // self.head_dim, 1)
+        if self.ptr_attn_heads * self.head_dim != self.ptr_attn_dim:
+            raise ValueError(f"ptr_attn_dim={ptr_attn_dim} must be divisible by head_dim={self.head_dim}")
+        self.num_recent_ptrs = max(int(num_recent_ptrs), 1)
+        self.num_long_ptrs = max(int(num_long_ptrs), 1)
+        self.max_ptr_history = self.num_recent_ptrs + self.num_long_ptrs
+        self.num_ptr_slots = 1 + self.max_ptr_history  # prompt + recent + long
+        self.long_ptr_stride = max(int(long_ptr_stride), 1)
+        self.inst_sim_dim = int(inst_sim_dim)
+
+        # Shared pointer extractor (used on BOTH stored 256d pointers AND current saliency-pooled queries!)
+        self.ptr_extract = nn.Sequential(
+            nn.LayerNorm(self.mem_dim),
+            nn.Linear(self.mem_dim, int(ptr_bottleneck)),
+            nn.GELU(),
+            nn.Linear(int(ptr_bottleneck), self.mem_dim),
+        )
+        self.ptr_pos_enc = nn.Linear(2, self.mem_dim)
+        self.ptr_pos_enc.weight._no_muon = True  # type: ignore[attr-defined]
+
+        self.ptr_time_emb = nn.Parameter(torch.randn(1, 1, self.num_ptr_slots, self.mem_dim) * 0.02)
+        self.no_obj_ptr = nn.Parameter(torch.randn(1, 1, 1, self.mem_dim) * 0.02)
+
+        # Compact Spatial-to-Pointer cross-attention ([BK, N, D] -> [BK, 1 + num_ptr_slots, D] in ptr_attn_dim=128)
+        self.ptr_q_norm = nn.LayerNorm(self.mem_dim)
+        self.ptr_kv_norm = nn.LayerNorm(self.mem_dim)
+        self.ptr_q_proj = nn.Linear(self.mem_dim, self.ptr_attn_dim, bias=False)
+        self.ptr_kv_proj = nn.Linear(self.mem_dim, self.ptr_attn_dim * 2, bias=False)
+        self.ptr_out_proj = nn.Linear(self.ptr_attn_dim, self.mem_dim, bias=False)
+
+        # Masked K-Object Cross-Instance Attention (`ObjCrossAttn`)
+        self.cur_sal_proj = nn.Linear(self.mem_dim, 1)
+        self.cur_sal_proj.weight._no_muon = True  # type: ignore[attr-defined]
+        self.cross_norm1 = nn.LayerNorm(self.mem_dim)
+        self.cross_qkv = nn.Linear(self.mem_dim, self.mem_dim * 3, bias=False)
+        self.cross_out = nn.Linear(self.mem_dim, self.mem_dim, bias=False)
+        self.cross_norm2 = nn.LayerNorm(self.mem_dim)
+        cross_hidden = max(int(round(self.mem_dim * float(cross_mlp_ratio))), 64)
+        self.cross_fc1 = nn.Linear(self.mem_dim, cross_hidden)
+        self.cross_fc2 = nn.Linear(cross_hidden, self.mem_dim)
+
+        # Spatially-competitive cross-instance affinity + compact bottleneck FiLM/additive broadcast
+        self.inst_q_proj = nn.Linear(self.mem_dim, self.inst_sim_dim, bias=False)
+        self.pix_k_proj = nn.Linear(self.mem_dim, self.inst_sim_dim, bias=False)
+        self.cross_film = nn.Linear(self.mem_dim, self.mem_dim)
+        self.cross_add = nn.Linear(self.mem_dim, self.mem_dim)
+        self.cross_margin_proj = nn.Linear(3, self.mem_dim)
+        self.cross_margin_proj.weight._no_muon = True  # type: ignore[attr-defined]
+
+        # Zero-init residual gates + logit scale (strictly AdamW, wd=0.0, _no_muon=True)
+        self.ptr_spatial_gamma = nn.Parameter(torch.tensor(0.0))
+        self.obj_cross_gamma = nn.Parameter(torch.tensor(0.0))
+        self.inst_logit_scale = nn.Parameter(torch.tensor(math.log(8.0)))
+
+        for p in (
+            self.ptr_time_emb,
+            self.no_obj_ptr,
+            self.ptr_spatial_gamma,
+            self.obj_cross_gamma,
+            self.inst_logit_scale,
+        ):
+            p._no_weight_decay = True  # type: ignore[attr-defined]
+            p._no_muon = True  # type: ignore[attr-defined]
+
+    def init_state(
+        self,
+        batch_size: int,
+        num_objects: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> ObjPtrBankState:
+        return ObjPtrBankState(
+            prompt_ptr=torch.zeros((batch_size, num_objects, 1, self.mem_dim), device=device, dtype=dtype),
+            hist_ptr=torch.zeros(
+                (batch_size, num_objects, self.max_ptr_history, self.mem_dim), device=device, dtype=dtype
+            ),
+            prompt_centroid=torch.zeros((batch_size, num_objects, 1, 2), device=device, dtype=dtype),
+            hist_centroid=torch.zeros((batch_size, num_objects, self.max_ptr_history, 2), device=device, dtype=dtype),
+            last_vis_centroid=torch.zeros((batch_size, num_objects, 2), device=device, dtype=dtype),
+            hist_valid=torch.zeros((batch_size, num_objects, self.max_ptr_history), device=device, dtype=torch.bool),
+            vis_write_count=torch.zeros((batch_size, num_objects), device=device, dtype=torch.int32),
+        )
+
+    @staticmethod
+    def _mask_centroid(mask_2d: torch.Tensor, st_dtype: torch.dtype) -> torch.Tensor:
+        """Compute normalized `[-1, 1]` `(y, x)` centroid `[B, K, 2]` from `[B, K, H, W]` mask (strictly contiguous)."""
+        b, k, hm, wm = mask_2d.shape
+        nm = hm * wm
+        w = mask_2d.float().clamp(0.0, 1.0).reshape(b, k, nm)
+        w_sum = w.sum(dim=-1, keepdim=True)
+        has_mass = (w_sum > 1e-4).to(dtype=torch.float32)
+        w_norm = (w / w_sum.clamp_min(1e-4)).contiguous()  # [B, K, Nm]
+        coords = _make_norm_coords(hm, wm, mask_2d.device).expand(b, nm, 2).contiguous()  # [B, Nm, 2]
+        cent = (torch.bmm(w_norm, coords) * has_mass).clamp(-1.0, 1.0)
+        return cent.to(dtype=st_dtype)
+
+    def extract_pointer_and_centroid(
+        self,
+        feat_2d: torch.Tensor,   # [B, K, D, H16, W16]
+        mask_s16: torch.Tensor,  # [B, K, H16, W16]
+        st_dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Mask-weighted foreground pooling -> `(ptr [B, K, D], centroid [B, K, 2])`."""
+        b, k, d, h16, w16 = feat_2d.shape
+        n = h16 * w16
+        w = mask_s16.float().clamp(0.0, 1.0).reshape(b, k, n)
+        w_sum = w.sum(dim=-1, keepdim=True)
+        has_mass = (w_sum > 1e-4).to(dtype=torch.float32)
+        w_norm = (w / w_sum.clamp_min(1e-4)).contiguous()  # [B, K, N]
+
+        # [B, K, N] -> [BK, 1, N] bmm [BK, N, D] -> [BK, 1, D] (strictly contiguous)
+        feat_tok = feat_2d.float().reshape(b * k, d, n).transpose(1, 2).contiguous()
+        fg_vec = (torch.bmm(w_norm.reshape(b * k, 1, n).contiguous(), feat_tok).squeeze(1)).reshape(b, k, d)
+        fg_vec = fg_vec * has_mass
+        ptr = self.ptr_extract(fg_vec.reshape(b * k, d).to(dtype=st_dtype)).reshape(b, k, d).to(dtype=st_dtype)
+
+        coords = _make_norm_coords(h16, w16, feat_2d.device).expand(b, n, 2).contiguous()
+        cent = (torch.bmm(w_norm, coords) * has_mass).clamp(-1.0, 1.0).to(dtype=st_dtype)
+        return ptr, cent
+
+    @staticmethod
+    def _leave_one_out_other_max(sim_all: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
+        """Exact `O(K)` max similarity among OTHER active objects (`j != k`); exact `0.0` when `<= 1` active."""
+        b, k, n = sim_all.shape
+        if k <= 1:
+            return torch.zeros_like(sim_all)
+        act_3d = active.unsqueeze(-1)  # [B, K, 1]
+        masked = sim_all.masked_fill(~act_3d, -1e4)
+        top2_vals, top2_idx = torch.topk(masked, k=2, dim=1)  # [B, 2, N]
+        k_ids = torch.arange(k, device=sim_all.device, dtype=top2_idx.dtype).view(1, k, 1)
+        is_top1 = k_ids == top2_idx[:, 0:1, :]
+        other_max = torch.where(is_top1, top2_vals[:, 1:2, :].expand(b, k, n), top2_vals[:, 0:1, :].expand(b, k, n))
+        has_other = (active.sum(dim=1, keepdim=True) > 1).unsqueeze(-1)  # [B, 1, 1]
+        return torch.where(has_other & act_3d, other_max, torch.zeros_like(sim_all))
+
+    def read_and_negotiate(
+        self,
+        readout: torch.Tensor,              # [B, K, D, H16, W16]
+        f16: torch.Tensor,                  # [B, D, H16, W16]
+        ptr_state: ObjPtrBankState,
+        has_seen_prev: torch.Tensor,        # [B, K] bool (strictly t <= cur-1)
+        active_objects: torch.Tensor,       # [B, K] bool (valid_objects & new_seen)
+        cur_prompt_centroid: torch.Tensor,  # [B, K, 2]
+        hp_mask: torch.Tensor,              # [B, K] bool
+        st_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Apply long-horizon spatial pointer cross-attn + masked `K`-object cross-instance negotiation."""
+        b, k, d, h16, w16 = readout.shape
+        bk = b * k
+        n = h16 * w16
+        h = self.num_heads
+        hd = self.head_dim
+        s_total = 1 + self.num_ptr_slots  # no_obj_ptr + prompt + M hist = 18
+
+        # 1. Assemble [BK, 18, D] pointer key/value bank (strictly causal t <= cur-1)
+        ptrs_raw = torch.cat(
+            [ptr_state.prompt_ptr.to(dtype=st_dtype), ptr_state.hist_ptr.to(dtype=st_dtype)], dim=2
+        )  # [B, K, 17, D]
+        cents_raw = torch.cat(
+            [ptr_state.prompt_centroid.to(dtype=st_dtype), ptr_state.hist_centroid.to(dtype=st_dtype)], dim=2
+        )  # [B, K, 17, 2]
+        cent_emb = self.ptr_pos_enc(
+            cents_raw.reshape(bk * self.num_ptr_slots, 2).contiguous()
+        ).reshape(b, k, self.num_ptr_slots, d).to(dtype=st_dtype)
+        ptrs_emb = ptrs_raw + self.ptr_time_emb.to(dtype=st_dtype) + cent_emb
+        no_obj = self.no_obj_ptr.to(dtype=st_dtype).expand(b, k, 1, d)
+        ptr_tokens = torch.cat([no_obj, ptrs_emb], dim=2).reshape(bk, s_total, d).contiguous()
+
+        ptr_valid = torch.cat(
+            [
+                torch.ones((b, k, 1), dtype=torch.bool, device=readout.device),
+                has_seen_prev.unsqueeze(2),
+                ptr_state.hist_valid,
+            ],
+            dim=2,
+        )  # [B, K, 18]
+        ptr_attn_mask = ptr_valid.reshape(bk, 1, 1, s_total).contiguous()
+
+        # 2. Spatial-to-Pointer Cross-Attention (`[BK, N, D]` attends to 18 compact temporal pointers)
+        hp_n = self.ptr_attn_heads
+        r_tok = readout.reshape(bk, d, n).transpose(1, 2).contiguous()  # [BK, N, D]
+        q_sp = (
+            self.ptr_q_proj(self.ptr_q_norm(r_tok).reshape(bk * n, d))
+            .reshape(bk, n, hp_n, hd)
+            .transpose(1, 2)
+            .contiguous()
+        )
+        kv_p = self.ptr_kv_proj(
+            self.ptr_kv_norm(ptr_tokens).reshape(bk * s_total, d)
+        ).reshape(bk, s_total, 2, hp_n, hd)
+        k_p = kv_p[:, :, 0].transpose(1, 2).contiguous()
+        v_p = kv_p[:, :, 1].transpose(1, 2).contiguous()
+
+        sp_attn = F.scaled_dot_product_attention(q_sp, k_p, v_p, attn_mask=ptr_attn_mask)
+        sp_flat = sp_attn.transpose(1, 2).contiguous().reshape(bk * n, self.ptr_attn_dim)
+        sp_out = (
+            self.ptr_out_proj(sp_flat)
+            .reshape(b, k, n, d)
+            .transpose(-2, -1)
+            .reshape(b, k, d, h16, w16)
+            .to(dtype=st_dtype)
+        )
+        sp_out = sp_out * has_seen_prev.to(dtype=st_dtype)[:, :, None, None, None]
+        readout_p = readout + self.ptr_spatial_gamma.to(dtype=st_dtype) * sp_out
+
+        # 3. Masked K-Object Cross-Instance Attention (`ObjCrossAttn`)
+        rp_tok = readout_p.reshape(bk, d, n).transpose(1, 2).contiguous()  # [BK, N, D]
+        sal_logits = self.cur_sal_proj(rp_tok.reshape(bk * n, d)).reshape(bk, n).float()
+        sal_w = torch.softmax(sal_logits, dim=-1).unsqueeze(1).contiguous()  # [BK, 1, N]
+        cur_pool = torch.bmm(sal_w, rp_tok.float().contiguous()).squeeze(1)  # [BK, D]
+        cur_tok = self.ptr_extract(cur_pool.to(dtype=st_dtype)).reshape(b, k, d).to(dtype=st_dtype)
+
+        last_c = torch.where(
+            hp_mask.unsqueeze(-1),
+            cur_prompt_centroid.to(dtype=st_dtype),
+            ptr_state.last_vis_centroid.to(dtype=st_dtype),
+        )  # [B, K, 2]
+        last_c_emb = self.ptr_pos_enc(last_c.reshape(bk, 2).contiguous()).reshape(b, k, d).to(dtype=st_dtype)
+        hist_w = torch.cat([has_seen_prev.unsqueeze(2), ptr_state.hist_valid], dim=2).float()  # [B, K, 17]
+        hist_mean = (
+            (ptrs_raw.float() * hist_w.unsqueeze(-1)).sum(dim=2) / hist_w.sum(dim=2, keepdim=True).clamp_min(1.0)
+        ).to(dtype=st_dtype)
+
+        act_f = active_objects.to(dtype=st_dtype).unsqueeze(-1)  # [B, K, 1]
+        inst_in = (cur_tok + hist_mean + last_c_emb) * act_f  # [B, K, D]
+
+        # Strict zero-leakage K-object mask: active i attends ONLY to active j; inactive i attends ONLY to self
+        eye_k = torch.eye(k, dtype=torch.bool, device=readout.device).unsqueeze(0)  # [1, K, K]
+        cross_mask = ((active_objects[:, :, None] & active_objects[:, None, :]) | eye_k).unsqueeze(1).contiguous()
+
+        qkv_c = self.cross_qkv(self.cross_norm1(inst_in).reshape(bk, d)).reshape(b, k, 3, h, hd)
+        qc = qkv_c[:, :, 0].transpose(1, 2).contiguous()
+        kc = qkv_c[:, :, 1].transpose(1, 2).contiguous()
+        vc = qkv_c[:, :, 2].transpose(1, 2).contiguous()
+        c_attn = F.scaled_dot_product_attention(qc, kc, vc, attn_mask=cross_mask)
+        inst_mid = inst_in + self.cross_out(c_attn.transpose(1, 2).contiguous().reshape(bk, d)).reshape(b, k, d)
+        ffn_h = F.gelu(self.cross_fc1(self.cross_norm2(inst_mid).reshape(bk, d)))
+        inst_out = (inst_mid + self.cross_fc2(ffn_h).reshape(b, k, d)).to(dtype=st_dtype) * act_f
+
+        # 4. Spatially-Competitive Leave-One-Out Affinity + FiLM/Additive Broadcast Back to Spatial Readout
+        f16_tok = f16.reshape(b, d, n).transpose(1, 2).contiguous()  # [B, N, D]
+        pix_k = _safe_l2_normalize(
+            self.pix_k_proj(f16_tok.reshape(b * n, d)).reshape(b, n, self.inst_sim_dim).float(), dim=-1
+        ).contiguous()  # [B, N, D_sim]
+        inst_q = _safe_l2_normalize(
+            self.inst_q_proj(inst_out.reshape(bk, d)).reshape(b, k, self.inst_sim_dim).float(), dim=-1
+        ).contiguous()  # [B, K, D_sim]
+
+        scale = self.inst_logit_scale.float().exp().clamp(1.0, 25.0)
+        sim_all = scale * torch.bmm(inst_q, pix_k.transpose(1, 2).contiguous())  # [B, K, N]
+        sim_other = self._leave_one_out_other_max(sim_all, active_objects)
+        sim_margin = sim_all - sim_other
+        margin_feats = torch.stack(
+            [
+                torch.tanh(sim_all * 0.25),
+                torch.tanh(sim_other * 0.25),
+                torch.tanh(sim_margin * 0.25),
+            ],
+            dim=-1,
+        ).to(dtype=st_dtype)  # [B, K, N, 3]
+        margin_res = (
+            self.cross_margin_proj(margin_feats.reshape(bk * n, 3).contiguous())
+            .reshape(b, k, n, d)
+            .transpose(-2, -1)
+            .reshape(b, k, d, h16, w16)
+            .to(dtype=st_dtype)
+        )
+
+        inst_flat = inst_out.reshape(bk, d).contiguous()
+        film = torch.tanh(self.cross_film(inst_flat)).reshape(b, k, d, 1, 1).to(dtype=st_dtype)
+        add = self.cross_add(inst_flat).reshape(b, k, d, 1, 1).to(dtype=st_dtype)
+        cross_res = (readout_p * film + add + margin_res) * active_objects.to(dtype=st_dtype)[:, :, None, None, None]
+
+        return (readout_p + self.obj_cross_gamma.to(dtype=st_dtype) * cross_res).to(dtype=st_dtype)
+
+    def update_ptr_state(
+        self,
+        ptr_state: ObjPtrBankState,
+        feat_2d_prompt: Optional[torch.Tensor],   # [B, K, D, H16, W16] or None
+        prompt_mask_s16: Optional[torch.Tensor],  # [B, K, H16, W16] or None
+        feat_2d_pred: torch.Tensor,               # [B, K, D, H16, W16]
+        pred_mask_s16: torch.Tensor,              # [B, K, H16, W16]
+        hp_mask: torch.Tensor,                    # [B, K] bool
+        is_conf_vis: torch.Tensor,                # [B, K] bool
+        st_dtype: torch.dtype,
+        run_online: bool = True,
+    ) -> ObjPtrBankState:
+        """Causal occlusion-frozen update of permanent `prompt_ptr` + `M=16` (`6` recent + `10` long-strided) bank."""
+        b, k = hp_mask.shape
+        device = hp_mask.device
+
+        # A. Permanent Prompt Pointer update (`hp_mask`)
+        if feat_2d_prompt is not None and prompt_mask_s16 is not None:
+            p_ptr, p_cent = self.extract_pointer_and_centroid(feat_2d_prompt, prompt_mask_s16, st_dtype)
+            hp_4d = hp_mask[:, :, None, None]
+            next_prompt_ptr = torch.where(hp_4d, p_ptr.unsqueeze(2), ptr_state.prompt_ptr.to(dtype=st_dtype))
+            next_prompt_cent = torch.where(hp_4d, p_cent.unsqueeze(2), ptr_state.prompt_centroid.to(dtype=st_dtype))
+            last_cent_after_p = torch.where(hp_mask.unsqueeze(-1), p_cent, ptr_state.last_vis_centroid.to(dtype=st_dtype))
+            count_after_p = torch.where(hp_mask, torch.zeros_like(ptr_state.vis_write_count), ptr_state.vis_write_count)
+        else:
+            next_prompt_ptr = ptr_state.prompt_ptr.to(dtype=st_dtype)
+            next_prompt_cent = ptr_state.prompt_centroid.to(dtype=st_dtype)
+            last_cent_after_p = ptr_state.last_vis_centroid.to(dtype=st_dtype)
+            count_after_p = ptr_state.vis_write_count
+
+        # B. Occlusion-Protected Hierarchical Historical Bank Update (`is_conf_vis`)
+        hist_ptr_cur = ptr_state.hist_ptr.to(dtype=st_dtype)
+        hist_cent_cur = ptr_state.hist_centroid.to(dtype=st_dtype)
+        hist_val_cur = ptr_state.hist_valid
+
+        if run_online:
+            o_ptr, o_cent = self.extract_pointer_and_centroid(feat_2d_pred, pred_mask_s16, st_dtype)
+            r_n = self.num_recent_ptrs
+            l_n = self.num_long_ptrs
+
+            rec_ptr = hist_ptr_cur[:, :, :r_n]
+            rec_cent = hist_cent_cur[:, :, :r_n]
+            rec_val = hist_val_cur[:, :, :r_n]
+            if r_n > 1:
+                push_r_ptr = torch.cat([rec_ptr[:, :, 1:], o_ptr.unsqueeze(2)], dim=2)
+                push_r_cent = torch.cat([rec_cent[:, :, 1:], o_cent.unsqueeze(2)], dim=2)
+                push_r_val = torch.cat(
+                    [rec_val[:, :, 1:], torch.ones((b, k, 1), dtype=torch.bool, device=device)], dim=2
+                )
+            else:
+                push_r_ptr = o_ptr.unsqueeze(2)
+                push_r_cent = o_cent.unsqueeze(2)
+                push_r_val = torch.ones((b, k, 1), dtype=torch.bool, device=device)
+
+            vis_4d = is_conf_vis[:, :, None, None]
+            vis_3d = is_conf_vis[:, :, None]
+            next_rec_ptr = torch.where(vis_4d, push_r_ptr, rec_ptr)
+            next_rec_cent = torch.where(vis_4d, push_r_cent, rec_cent)
+            next_rec_val = torch.where(vis_3d, push_r_val, rec_val)
+
+            # Long-horizon strided tier (`vis_write_count % long_ptr_stride == 0` -> fires on first visible frame too!)
+            do_long = is_conf_vis & ((count_after_p % self.long_ptr_stride) == 0)
+            lng_ptr = hist_ptr_cur[:, :, r_n:]
+            lng_cent = hist_cent_cur[:, :, r_n:]
+            lng_val = hist_val_cur[:, :, r_n:]
+            if l_n > 1:
+                push_l_ptr = torch.cat([lng_ptr[:, :, 1:], o_ptr.unsqueeze(2)], dim=2)
+                push_l_cent = torch.cat([lng_cent[:, :, 1:], o_cent.unsqueeze(2)], dim=2)
+                push_l_val = torch.cat(
+                    [lng_val[:, :, 1:], torch.ones((b, k, 1), dtype=torch.bool, device=device)], dim=2
+                )
+            else:
+                push_l_ptr = o_ptr.unsqueeze(2)
+                push_l_cent = o_cent.unsqueeze(2)
+                push_l_val = torch.ones((b, k, 1), dtype=torch.bool, device=device)
+
+            lng_4d = do_long[:, :, None, None]
+            lng_3d = do_long[:, :, None]
+            next_lng_ptr = torch.where(lng_4d, push_l_ptr, lng_ptr)
+            next_lng_cent = torch.where(lng_4d, push_l_cent, lng_cent)
+            next_lng_val = torch.where(lng_3d, push_l_val, lng_val)
+
+            next_hist_ptr = torch.cat([next_rec_ptr, next_lng_ptr], dim=2)
+            next_hist_cent = torch.cat([next_rec_cent, next_lng_cent], dim=2)
+            next_hist_val = torch.cat([next_rec_val, next_lng_val], dim=2)
+            next_last_cent = torch.where(is_conf_vis.unsqueeze(-1), o_cent, last_cent_after_p)
+            next_vis_count = torch.where(is_conf_vis, (count_after_p + 1).clamp_max(1_000_000), count_after_p)
+        else:
+            next_hist_ptr = hist_ptr_cur
+            next_hist_cent = hist_cent_cur
+            next_hist_val = hist_val_cur
+            next_last_cent = last_cent_after_p
+            next_vis_count = count_after_p
+
+        return ObjPtrBankState(
+            prompt_ptr=next_prompt_ptr.to(dtype=st_dtype),
+            hist_ptr=next_hist_ptr.to(dtype=st_dtype),
+            prompt_centroid=next_prompt_cent.to(dtype=st_dtype),
+            hist_centroid=next_hist_cent.to(dtype=st_dtype),
+            last_vis_centroid=next_last_cent.to(dtype=st_dtype),
+            hist_valid=next_hist_val,
+            vis_write_count=next_vis_count,
+        )
+
+
+class MemoryBankAttentionPropagatorObjPtr(MemoryBankAttentionPropagatorDiscMFCorr16):
+    """Wave-16 Propagator: Wave-15 `DiscMFBankCorr16` + SAM-2.1 `ObjPtrBank (M=16)` + Masked `ObjCrossAttn`."""
+
+    supports_coarse_logits: bool = True
+
+    def __init__(
+        self,
+        mem_dim: int = 256,
+        num_layers: int = 4,
+        num_heads: int = 8,
+        max_recent_frames: int = 5,
+        num_object_slots: int = 16,
+        corr_dim: int = 128,
+        disc_dim: int = 64,
+        max_corr_tokens: int = 2048,
+        prev_vis_conf_thresh: float = 0.35,
+        prev_vis_min_area: float = 0.20,
+        num_recent_ptrs: int = 6,
+        num_long_ptrs: int = 10,
+        long_ptr_stride: int = 8,
+    ) -> None:
+        super().__init__(
+            mem_dim=mem_dim,
+            num_layers=num_layers,
+            num_heads=num_heads,
+            max_recent_frames=max_recent_frames,
+            num_object_slots=num_object_slots,
+            corr_dim=corr_dim,
+            disc_dim=disc_dim,
+            max_corr_tokens=max_corr_tokens,
+            prev_vis_conf_thresh=prev_vis_conf_thresh,
+            prev_vis_min_area=prev_vis_min_area,
+        )
+        self.obj_ptr = ObjPtrCrossAttnModule(
+            mem_dim=mem_dim,
+            num_heads=num_heads,
+            num_recent_ptrs=num_recent_ptrs,
+            num_long_ptrs=num_long_ptrs,
+            long_ptr_stride=long_ptr_stride,
+            ptr_bottleneck=128,
+            ptr_attn_dim=max(mem_dim // 2, 64),
+            cross_mlp_ratio=1.0,
+            inst_sim_dim=64,
+        )
+
+    def init_state(
+        self,
+        batch_size: int,
+        num_objects: int,
+        h16: int,
+        w16: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> ObjPtrMemAttnState:
+        base = super().init_state(batch_size, num_objects, h16, w16, device, dtype)
+        assert isinstance(base.corr_state, DiscMFBankCorr16State)
+        return ObjPtrMemAttnState(
+            mem_state=base.mem_state,
+            corr_state=base.corr_state,
+            ptr_state=self.obj_ptr.init_state(batch_size, num_objects, device, dtype),
+        )
+
+    def step_from_features(
+        self,
+        f16: torch.Tensor,
+        p8: torch.Tensor,
+        p4: torch.Tensor,
+        out_hw: Tuple[int, int],
+        prompt_mask: Optional[torch.Tensor],
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor],
+        state: ObjPtrMemAttnState,
+        mask_encoder: SharedMaskValueEncoder,
+        mask_decoder: SharedHighResMaskDecoder,
+        return_aux: bool = False,
+        mem_update_stride: int = 1,
+        has_any_prompt_hint: Optional[bool] = None,
+        has_any_non_prompt_seen_hint: Optional[bool] = None,
+        return_readout: bool = False,
+        return_coarse: bool = False,
+    ) -> Tuple[Any, ...]:
+        b, d, h16, w16 = f16.shape
+        k = has_prompt.shape[1]
+        bk = b * k
+        n = h16 * w16
+
+        if valid_objects is None:
+            valid_objects = torch.ones((b, k), dtype=torch.bool, device=f16.device)
+        else:
+            valid_objects = valid_objects.to(dtype=torch.bool, device=f16.device)
+        hp_mask = has_prompt.to(dtype=torch.bool, device=f16.device) & valid_objects
+
+        if f16.is_cuda and torch.is_autocast_enabled("cuda"):
+            st_dtype = torch.get_autocast_dtype("cuda")
+        elif (not f16.is_cuda) and torch.is_autocast_enabled("cpu"):
+            st_dtype = torch.get_autocast_dtype("cpu")
+        else:
+            st_dtype = f16.dtype
+        f16 = f16.to(dtype=st_dtype)
+        m_st = state.mem_state
+        c_st = state.corr_state
+        p_st = state.ptr_state
+        assert isinstance(c_st, DiscMFBankCorr16State)
+        assert isinstance(p_st, ObjPtrBankState)
+
+        # 1. Wave-12 AnchorCorr + Wave-14 MFBankCorr16 + Wave-15 DiscMFBankCorr16
+        phi_cur, hc, wc = self.corr16.encode_phi(f16, st_dtype)
+        nc = hc * wc
+        corr_2d = self.corr16.compute_correspondence_maps(
+            phi_cur=phi_cur, state=c_st, has_seen=m_st.has_seen,
+            hc=hc, wc=wc, h16=h16, w16=w16, st_dtype=st_dtype,
+        )
+        extra_2d = self.corr16.compute_mf_extra_maps(
+            phi_cur=phi_cur, state=c_st,
+            hc=hc, wc=wc, h16=h16, w16=w16, st_dtype=st_dtype,
+        )
+        z_cur = self.corr16.encode_disc_z(f16, hc, wc, st_dtype)
+        disc_2d, p_disc_prev = self.corr16.compute_disc_maps(
+            z_cur=z_cur, state=c_st, hc=hc, wc=wc, h16=h16, w16=w16, st_dtype=st_dtype,
+        )
+        corr_q_tok, corr_out_2d = self.corr16.fuse_disc_query_and_readout(corr_2d, extra_2d, disc_2d)
+
+        # 2. MemAttn Readout + Sensory GRU
+        pos2d = build_2d_sincos_pos_emb(h16, w16, d, f16.device, st_dtype)
+        k_frame = self.key_enc(f16).to(dtype=st_dtype).reshape(b, d, n).transpose(1, 2) + pos2d
+        q_frame = self.query_enc(f16).to(dtype=st_dtype).reshape(b, d, n).transpose(1, 2) + pos2d
+
+        k_bk = k_frame.unsqueeze(1).expand(b, k, n, d)
+        q_bk = q_frame.unsqueeze(1).expand(b, k, n, d).reshape(bk, n, d) + corr_q_tok
+
+        prompt_k = m_st.prompt_k.to(dtype=st_dtype)
+        prompt_v = m_st.prompt_v.to(dtype=st_dtype)
+        fifo_k = m_st.fifo_k.to(dtype=st_dtype)
+        fifo_v = m_st.fifo_v.to(dtype=st_dtype)
+        sensory_cur = m_st.sensory.to(dtype=st_dtype)
+
+        mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k], dim=2)
+        mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v], dim=2)
+        mem_v = mem_v + self.slot_time_emb.to(dtype=st_dtype).unsqueeze(0)
+        slot_valid = torch.cat([m_st.has_seen.unsqueeze(2), m_st.fifo_valid], dim=2)
+
+        any_valid = slot_valid.any(dim=2, keepdim=True)
+        safe_valid = slot_valid.clone()
+        safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
+
+        m_slots = self.max_total_slots
+        mem_k_flat = mem_k.reshape(bk, m_slots * n, d)
+        mem_v_flat = mem_v.reshape(bk, m_slots * n, d)
+        attn_mask = (
+            safe_valid.reshape(bk, m_slots, 1).expand(bk, m_slots, n).reshape(bk, 1, 1, m_slots * n)
+        )
+
+        x = q_bk
+        for layer in self.layers:
+            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
+        x = self.obj_summary(x)
+        readout_2d = x.transpose(1, 2).reshape(bk, d, h16, w16).to(dtype=st_dtype) + corr_out_2d
+
+        sensory_prev = sensory_cur.reshape(bk, d, h16, w16)
+        sensory_cand = self.sensory_gru(readout_2d, sensory_prev).to(dtype=st_dtype)
+        readout_2d = self.sensory_fuse(torch.cat([readout_2d, sensory_cand], dim=1)).to(dtype=st_dtype)
+        readout = readout_2d.reshape(b, k, d, h16, w16)
+
+        # 3. Prompt Injection (0 graph breaks)
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
+            has_any_prompt = True
+        elif prompt_mask is None:
+            has_any_prompt = False
+        elif has_any_prompt_hint is not None:
+            has_any_prompt = has_any_prompt_hint
+        else:
+            has_any_prompt = bool(hp_mask.any().item())
+
+        if prompt_mask is not None and has_any_prompt:
+            p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
+            p_other = compute_other_masks(p_m, valid_objects)
+            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
+            v_prompt = mask_encoder(
+                f16_bk, p_m_bk, p_other.reshape(bk, 1, out_hw[0], out_hw[1])
+            ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
+            prompt_dual = (
+                _dual_area_max_mask(p_m_bk, hc, wc).reshape(b, k, 2, nc).transpose(-2, -1).to(dtype=st_dtype)
+            )
+            prompt_mask_s16 = F.interpolate(
+                p_m_bk.float(), size=(h16, w16), mode="area"
+            ).reshape(b, k, h16, w16)
+            cur_prompt_centroid = ObjPtrCrossAttnModule._mask_centroid(prompt_mask_s16, st_dtype)
+            hp_spatial = hp_mask[:, :, None, None, None]
+            readout = torch.where(hp_spatial, v_prompt, readout)
+            sensory_after_prompt = torch.where(hp_spatial, v_prompt, sensory_cand.reshape(b, k, d, h16, w16))
+        else:
+            v_prompt = None
+            prompt_dual = None
+            prompt_mask_s16 = None
+            cur_prompt_centroid = torch.zeros((b, k, 2), device=f16.device, dtype=st_dtype)
+            sensory_after_prompt = sensory_cand.reshape(b, k, d, h16, w16)
+
+        # 3b. Wave-16 Long-Horizon ObjPtrBank Spatial Cross-Attn + Masked K-Object Cross-Instance Negotiation
+        new_seen = m_st.has_seen | hp_mask
+        active_objects = valid_objects & new_seen
+        readout = self.obj_ptr.read_and_negotiate(
+            readout=readout,
+            f16=f16,
+            ptr_state=p_st,
+            has_seen_prev=m_st.has_seen & valid_objects,
+            active_objects=active_objects,
+            cur_prompt_centroid=cur_prompt_centroid,
+            hp_mask=hp_mask,
+            st_dtype=st_dtype,
+        )
+
+        # 4. O(HW) s16 -> s8 Flow-Warped Prior + High-Res Mask Decode
+        h8, w8 = p8.shape[-2], p8.shape[-1]
+        coarse_obj_4: Optional[torch.Tensor] = None
+        if getattr(mask_decoder, "accepts_flow_prior", False):
+            warped_prev_s8, prev_flow_conf_s8 = _warp_prev_mask_s8(
+                prev_prob_s8=c_st.prev_prob_s8,
+                corr_2d=corr_2d,
+                has_prev=c_st.has_prev,
+                h8=h8,
+                w8=w8,
+            )
+            dec_out = mask_decoder(
+                readout=readout, f16=f16, p8=p8, p4=p4, out_hw=out_hw,
+                return_aux=return_aux, valid_objects=valid_objects, seen_objects=new_seen,
+                warped_prev_s8=warped_prev_s8, prev_flow_conf_s8=prev_flow_conf_s8,
+                return_pass1=return_coarse,
+            )
+            if return_coarse:
+                obj_logits, aux_obj_8, coarse_obj_4 = dec_out
+            else:
+                obj_logits, aux_obj_8 = dec_out
+        elif getattr(mask_decoder, "accepts_competition_masks", False):
+            obj_logits, aux_obj_8 = mask_decoder(
+                readout=readout, f16=f16, p8=p8, p4=p4, out_hw=out_hw,
+                return_aux=return_aux, valid_objects=valid_objects, seen_objects=new_seen,
+            )
+        else:
+            obj_logits, aux_obj_8 = mask_decoder(
+                readout=readout, f16=f16, p8=p8, p4=p4, out_hw=out_hw, return_aux=return_aux,
+            )
+        logits = soft_aggregate_logits(obj_logits, valid_objects=valid_objects, seen_objects=new_seen)
+        aux_logits_8 = (
+            soft_aggregate_logits(aux_obj_8, valid_objects=valid_objects, seen_objects=new_seen)
+            if aux_obj_8 is not None
+            else None
+        )
+        coarse_logits_4 = (
+            soft_aggregate_logits(coarse_obj_4, valid_objects=valid_objects, seen_objects=new_seen)
+            if coarse_obj_4 is not None
+            else None
+        )
+
+        # 5. Update Permanent Anchor, FIFO, Occlusion-Frozen `t_prev_vis`, s8 prev_prob, Disc Fast Weights & ObjPtrBank
+        phi_cur_exp = phi_cur.unsqueeze(1).expand(b, k, nc, self.corr16.corr_dim)
+        if v_prompt is not None and prompt_dual is not None:
+            v_prompt_tok = v_prompt.reshape(b, k, d, n).transpose(-2, -1)
+            hp_tok = hp_mask[:, :, None, None]
+            next_prompt_k = torch.where(hp_tok, k_bk, prompt_k)
+            next_prompt_v = torch.where(hp_tok, v_prompt_tok, prompt_v)
+            next_anchor_phi = torch.where(hp_tok, phi_cur_exp, c_st.anchor_phi.to(dtype=st_dtype))
+            next_anchor_mask = torch.where(hp_tok, prompt_dual, c_st.anchor_mask.to(dtype=st_dtype))
+        else:
+            next_prompt_k = prompt_k
+            next_prompt_v = prompt_v
+            next_anchor_phi = c_st.anchor_phi.to(dtype=st_dtype)
+            next_anchor_mask = c_st.anchor_mask.to(dtype=st_dtype)
+
+        probs = torch.softmax(logits.float(), dim=1)[:, 1:].to(dtype=st_dtype)
+        probs_bk = probs.reshape(bk, 1, out_hw[0], out_hw[1])
+        pred_dual = (
+            _dual_area_max_mask(probs_bk, hc, wc).reshape(b, k, 2, nc).transpose(-2, -1).to(dtype=st_dtype)
+        )
+        cur_dual = (
+            torch.where(hp_mask[:, :, None, None], prompt_dual, pred_dual)
+            if prompt_dual is not None
+            else pred_dual
+        )
+        next_prev_mask = torch.where(new_seen[:, :, None, None], cur_dual, c_st.prev_mask.to(dtype=st_dtype))
+
+        h8_st, w8_st = c_st.prev_prob_s8.shape[-2], c_st.prev_prob_s8.shape[-1]
+        cur_full_mask = (
+            torch.where(hp_mask[:, :, None, None], prompt_mask.to(device=f16.device, dtype=torch.float32), probs.float())
+            if (prompt_mask is not None and has_any_prompt)
+            else probs.float()
+        )
+        cur_prob_s8 = F.interpolate(
+            cur_full_mask.reshape(bk, 1, out_hw[0], out_hw[1]),
+            size=(h8_st, w8_st),
+            mode="area",
+        ).reshape(b, k, h8_st, w8_st).to(dtype=st_dtype)
+        next_prev_prob_s8 = torch.where(new_seen[:, :, None, None], cur_prob_s8, c_st.prev_prob_s8.to(dtype=st_dtype))
+
+        max_p = pred_dual[..., 1].float().amax(dim=-1)
+        area_s16 = pred_dual[..., 0].float().sum(dim=-1)
+        is_conf_vis = (
+            new_seen
+            & (~hp_mask)
+            & (max_p >= self.prev_vis_conf_thresh)
+            & (area_s16 >= self.prev_vis_min_area)
+        )
+        do_vis_upd = hp_mask | is_conf_vis
+        vis_upd_tok = do_vis_upd[:, :, None, None]
+        next_prev_vis_phi = torch.where(vis_upd_tok, phi_cur_exp, c_st.prev_vis_phi.to(dtype=st_dtype))
+        next_prev_vis_mask = torch.where(vis_upd_tok, cur_dual, c_st.prev_vis_mask.to(dtype=st_dtype))
+        next_has_prev_vis = c_st.has_prev_vis | do_vis_upd
+        next_prev_vis_age = torch.where(
+            do_vis_upd,
+            torch.zeros_like(c_st.prev_vis_age),
+            (c_st.prev_vis_age + c_st.has_prev_vis.to(dtype=torch.int32)).clamp_max(1000),
+        )
+
+        do_fifo_write = (mem_update_stride <= 1) or (m_st.step_idx % mem_update_stride == 0)
+        non_prompt_seen = new_seen & (~hp_mask)
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
+            has_non_prompt = True
+        elif has_any_non_prompt_seen_hint is not None:
+            has_non_prompt = has_any_non_prompt_seen_hint
+        else:
+            has_non_prompt = bool(non_prompt_seen.any().item())
+
+        next_disc_w, next_disc_b, next_disc_w0, next_disc_b0, next_disc_cov = self.corr16.update_fast_weights(
+            z_cur=z_cur,
+            cur_dual=cur_dual,
+            p_disc_prev=p_disc_prev,
+            hp_mask=hp_mask,
+            is_conf_vis=is_conf_vis,
+            new_seen=new_seen,
+            hc=hc,
+            wc=wc,
+            state=c_st,
+            st_dtype=st_dtype,
+            run_imprint=(prompt_mask is not None and has_any_prompt),
+            run_online=has_non_prompt,
+        )
+
+        v_pred: Optional[torch.Tensor] = None
+        if do_fifo_write and has_non_prompt:
+            pred_other = compute_other_masks(probs, valid_objects)
+            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            v_pred = mask_encoder(
+                f16_bk, probs_bk, pred_other.reshape(bk, 1, out_hw[0], out_hw[1])
+            ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
+            v_pred_tok = v_pred.reshape(b, k, d, n).transpose(-2, -1)
+            if self.max_recent_frames > 1:
+                pushed_k = torch.cat([fifo_k[:, :, 1:], k_bk.unsqueeze(2)], dim=2)
+                pushed_v = torch.cat([fifo_v[:, :, 1:], v_pred_tok.unsqueeze(2)], dim=2)
+                pushed_valid = torch.cat(
+                    [m_st.fifo_valid[:, :, 1:], torch.ones((b, k, 1), dtype=torch.bool, device=f16.device)],
+                    dim=2,
+                )
+            else:
+                pushed_k = k_bk.unsqueeze(2)
+                pushed_v = v_pred_tok.unsqueeze(2)
+                pushed_valid = torch.ones((b, k, 1), dtype=torch.bool, device=f16.device)
+            upd_tok = non_prompt_seen[:, :, None, None, None]
+            upd_v = non_prompt_seen[:, :, None]
+            next_fifo_k = torch.where(upd_tok, pushed_k, fifo_k)
+            next_fifo_v = torch.where(upd_tok, pushed_v, fifo_v)
+            next_fifo_valid = torch.where(upd_v, pushed_valid, m_st.fifo_valid)
+        else:
+            next_fifo_k = fifo_k
+            next_fifo_v = fifo_v
+            next_fifo_valid = m_st.fifo_valid
+
+        # Update Wave-16 ObjPtrBank (reuse v_pred when computed, else readout; strictly occlusion-frozen!)
+        if (hc, wc) == (h16, w16):
+            pred_mask_s16 = pred_dual[..., 0].reshape(b, k, h16, w16)
+        else:
+            pred_mask_s16 = F.interpolate(probs_bk.float(), size=(h16, w16), mode="area").reshape(b, k, h16, w16)
+        next_ptr_state = self.obj_ptr.update_ptr_state(
+            ptr_state=p_st,
+            feat_2d_prompt=v_prompt,
+            prompt_mask_s16=prompt_mask_s16,
+            feat_2d_pred=v_pred if v_pred is not None else readout,
+            pred_mask_s16=pred_mask_s16,
+            hp_mask=hp_mask,
+            is_conf_vis=is_conf_vis,
+            st_dtype=st_dtype,
+            run_online=has_non_prompt,
+        )
+
+        next_sensory = torch.where(new_seen[:, :, None, None, None], sensory_after_prompt, sensory_cur)
+
+        next_state = ObjPtrMemAttnState(
+            mem_state=MemAttnState(
+                prompt_k=next_prompt_k.to(dtype=st_dtype),
+                prompt_v=next_prompt_v.to(dtype=st_dtype),
+                fifo_k=next_fifo_k.to(dtype=st_dtype),
+                fifo_v=next_fifo_v.to(dtype=st_dtype),
+                fifo_valid=next_fifo_valid,
+                has_seen=new_seen,
+                sensory=next_sensory.to(dtype=st_dtype),
+                step_idx=m_st.step_idx + 1,
+            ),
+            corr_state=DiscMFBankCorr16State(
+                anchor_phi=next_anchor_phi.to(dtype=st_dtype),
+                anchor_mask=next_anchor_mask.to(dtype=st_dtype),
+                prev_phi=phi_cur.to(dtype=st_dtype),
+                prev_mask=next_prev_mask.to(dtype=st_dtype),
+                has_prev=new_seen,
+                prev_vis_phi=next_prev_vis_phi.to(dtype=st_dtype),
+                prev_vis_mask=next_prev_vis_mask.to(dtype=st_dtype),
+                has_prev_vis=next_has_prev_vis,
+                prev_vis_age=next_prev_vis_age,
+                disc_w=next_disc_w,
+                disc_b=next_disc_b,
+                disc_w0=next_disc_w0,
+                disc_b0=next_disc_b0,
+                disc_cov_diag=next_disc_cov,
+                prev_prob_s8=next_prev_prob_s8,
+            ),
+            ptr_state=next_ptr_state,
+        )
+        if return_readout and return_coarse:
+            return logits, obj_logits, aux_logits_8, next_state, readout, coarse_logits_4
+        if return_readout:
+            return logits, obj_logits, aux_logits_8, next_state, readout
+        if return_coarse:
+            return logits, obj_logits, aux_logits_8, next_state, coarse_logits_4
+        return logits, obj_logits, aux_logits_8, next_state
