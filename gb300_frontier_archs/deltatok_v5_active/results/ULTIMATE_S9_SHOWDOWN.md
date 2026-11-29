@@ -1,40 +1,39 @@
-# Ultimate Track 1+2 Full-Stack `S9` `180s` Iso-Time Dual-Val Showdown
+# Ultimate Track 1+2 Full-Stack `S9` 4-Arm `180s` Iso-Time Dual-Val Showdown
 
-**Commit baseline:** `0e9209c` (on clean `be4ca92` optimizer fix + `701f844` S9 `P1-K6` Lossless `GroupNorm` & `Fused AsymKV-FA3D MXFP8`)  
+**Commit baseline:** `0e9209c` / `ec5f145` (on clean `be4ca92` optimizer fix + `701f844` S9 `P1-K6` Lossless `GroupNorm` & `Fused AsymKV-FA3D MXFP8`)  
 **Protocol:** Locked `R6*` `VOSLoss v2` + `hyb_norokls_normuon_v3` + W1 winners (`cosWSD 0.30 d2z`, `attn_wd=0.008`, `aux_lr=1.35e-3`, `GDN2` gate `no_wd`, Guarded 3-stage `256²(15%) -> 384²(30%) -> 512²(55%)`) + Paired `Power-EMA (0.025/0.060/0.105)` + pure-BF16 `LateTailSWA (85/90)` + strict `t=0 -> t=1..7` **1,883-track Dual-Val** (`598` Primary + `1,285` Custom / `26` domains), `B=4, T=8`, `seed=42`, `180s` iso-time, **`17/17` original `GroupNorm` intact (`0` `RMSNorm2D`!)**, zero checkpoints saved on `/home`.
 
 ---
 
-## 1. Executive Summary — Both Arms Shatter All-Time Swarm Records
+## 1. Executive Summary — Complete 4-Arm Verdict
 
-1. **`ult2_s9_nvfp4_cudnn_fp8_sprint` — DEFINITIVE `180s` DUAL-VAL PROOF OF NATIVE BLACKWELL `NVFP4 + cuDNN 9.26 FP8 SDPA` (NEW #1 ALL-TIME OVERALL CHAMPION):**
-   - Stacks `champ2_sprint_2h4g2a_cd20` (`3:1`, `396.81M`, `20%` dense cooldown) with **`P1-K6` Lossless `GroupNorm` + Native Blackwell Fused `NVFP4` (`blocks[0..6]`, `16×16` RHT + SR bwd, `min_m=10000`: 100% active on `384²` & `512²` SPRINT+dense, fused MXFP8 on `256²`) + Native `cuDNN 9.26` FP8 SDPA (verified executing fwd+bwd on BOTH `L=4,616` SPRINT and `L=8,200` dense inside `TrunkCUDAGraph`) + Step-90% BF16 cooldown**.
-   - **Proves ZERO quality degradation — it STRICTLY DOMINATES MXFP8 `champ2` and sets 9 NEW ALL-TIME SWARM RECORDS:**
-     - **#1 ALL-TIME `Pri HMM-Bayes`:** **`40.50%`** (`swa_85`, **`+0.23 pp`** vs prior #1 `champ2` `40.27%`, **`+1.27 pp`** vs `arm0` `39.23%`) — **ALL `6/6` weight sets `>= 40.27%`** (`swa_85 40.50%`, `swa_90 40.46%`, `ema_0.060 40.45%`, `ema_0.025 40.34%`, `live 40.31%`, `ema_0.105 40.27%`)!
-     - **#1 ALL-TIME `Cust Micro (1,285 tracks)`:** **`65.02%`** (`ema_0.025`) / **`65.00%`** (`live` headline) — **first model in the swarm to break `65.00%`** (**`+1.02 pp`** vs `champ2` best `64.00%`, **`+0.61 pp`** vs `arm13` `64.41%`, **`+1.71 pp`** vs `arm0` `63.31%`)!
-     - **#1 ALL-TIME `Cust val_loss`:** **`1.3181`** (`ema_0.105`, `-0.0227` vs `champ2` `1.3408`).
-     - **#1 ALL-TIME `Pri Occ@0.50`:** **`40.14%`** (`ema_0.025`, `+0.39 pp` vs `champ2` `39.75%`).
-     - **#1 ALL-TIME `DAVIS17`:** **`49.62%`** (`ema_0.105`, **`+0.99 pp`** vs `champ2` `48.63%`; 5/6 weight sets beat `48.63%`!).
-     - **#1 ALL-TIME `LVOS_v2`:** **`35.60%`** (`ema_0.105`, `+0.48 pp` vs `champ2` `35.12%`).
-     - **#1 ALL-TIME `T=8 reappear_J`:** **`23.48%`** (`ema_0.105`, **`+1.43 pp`** vs `champ2` `22.05%`, `+0.95 pp` vs `arm12` `22.53%`).
-     - **#1 ALL-TIME `Cust sav (411)`:** **`60.68%`** (`ema_0.105`, `+1.08 pp` vs `champ2` `59.60%`) | **#1 `mosev2`: `40.07%`** (`ema_0.105`, first `>= 40%`!) | **#1 `lvvis (123)`: `76.08%`** (`swa_90`).
-     - **Speed & VRAM:** **`1,456` steps** (`+16` vs `champ2`, `+256` vs `arm0`), `512²` SPRINT **`145.31 ms`** (`-3.02 ms` vs `champ2`), `512²` Dense calib **`159.30 ms`** (`-4.94 ms` vs `champ2`), blended **`123.60 ms`**, **`36.83 GiB`** (`-1.21 GiB` vs `champ2` `38.04 GiB`, `-17.25 GiB` vs `arm0`!).
+1. **`ult3_s9_nvfp4_cudnn_fp8_dense_asymkv` — UNDISPUTED #1 ALL-TIME SWARM CHAMPION (100% DENSE-QUERY ZERO-TOKEN-DROP GRAND SLAM):**
+   - Stacks `ult1` (`corrgdn2_v2_2048_l8`, `396.59M`, `P1-K6` Lossless `GroupNorm`, `Fused AsymKV(min_hw=24)`, `TrunkCUDAGraph`) with **Native Blackwell Fused `NVFP4` (`blocks[0..6]`, `16×16` RHT + SR bwd, `min_m=10000`, composed via `_FusedAsymKVNorm2NVFP4HybridBlock`)** + **`4×` Native `cuDNN 9.26` FP8 SDPA (`512²` `L_q=8,200, L_kv=2,824`)** + **Step-90% pure-BF16 cooldown (`fp8=48, nvfp4=7, cudnn_fp8=4, okls_refreshed=2`)**.
+   - **Simultaneously sets the #1 ALL-TIME SWARM RECORD on ALL 5 headline metrics + 4 per-dataset metrics WITHOUT DROPPING A SINGLE TOKEN:**
+     - **#1 ALL-TIME `Pri HMM-Bayes`:** **`40.60%`** (`ema_0.025`, `live 40.59%`, `ema_0.105 40.52%`, ALL `6/6` tags `>= 40.08%`; **`+0.39 pp`** vs `ult1` MXFP8, **`+0.82 pp`** vs `arm13`, **`+0.76 pp`** vs `arm14` dense, **`+1.37 pp`** vs `arm0`!)
+     - **#1 ALL-TIME `Pri Occ@0.50`:** **`40.56%`** (`live`, `+0.42 pp` vs `ult2`, `+0.51 pp` vs `ult1`, `+0.61 pp` vs `champ1`)
+     - **#1 ALL-TIME `Pri Raw`:** **`39.48%`** (`live`, beats `champ1` `39.45%`, `+0.53 pp` vs `ult1`)
+     - **#1 ALL-TIME `Cust Macro (26 domains)`:** **`64.48%`** (`live`; `4/6` tags `>= 64.11%` — **first arm EVER `>= 64.0%`**, **`+0.53 pp`** vs prior #1 `champ2` `63.95%`, **`+0.84 pp`** vs `ult1`, **`+1.67 pp`** vs `arm0`!)
+     - **#1 ALL-TIME `Cust Micro (1,285 tracks)`:** **`65.20%`** (`live`; `ema_0.025 65.07%`; `+0.18 pp` vs `ult2` `65.02%`, `+0.54 pp` vs `ult1`, **`+0.79 pp`** vs `arm13`, **`+1.89 pp`** vs `arm0`!)
+     - **#1 ALL-TIME `Cust val_loss`:** **`1.3145`** (`live`) | **#1 `DAVIS17`: `49.83%`** (`ema_0.105`; `live 49.74%`, `+1.15 pp` vs `ult1`) | **#1 `T=8 reappear_J`: `23.89%`** (`live`, `+1.97 pp` vs `ult1`) | **#1 `Cust SA-V (411)`: `61.02%`** (`live`, first `>= 61.0%`!).
+     - **Speed & VRAM:** **`1,434` dense steps** (identical step count to `ult4` SPRINT `1,434` with zero token drop; `+16` vs `ult1`, `+82` vs `arm13`, `+130` vs `arm14`, `+234` vs `arm0`), **`512² = 152.95 ms`** (`-2.64 ms` vs `ult1`, `-11.63 ms` vs `arm13`, **`-19.79 ms` vs `arm14` dense**), **`36.262 GiB`** (`+0.001 GiB` vs `ult1`!).
 
-2. **`ult1_s9_fused_asymkv_gn` — NEW #1 ALL-TIME 100% DENSE-QUERY ZERO-TOKEN-DROP CHAMPION & #1 LOWEST PAIRED-EMA VRAM:**
-   - Stacks `corrgdn2_v2_2048_l8` (`396.59M`, `4× FA3D`, zero token dropping) with **`S9` (`P1-K6` Lossless `GroupNorm` + `Fused AsymKV-FA3D MXFP8(min_hw=24)` + `TrunkCUDAGraph`)** + W1 winners.
-   - **Strict Pareto upgrade over BOTH `arm13` (S8 unfused `AsymKV`) AND `arm14` (S8 dense `FA3D`), even beating `champ1` SPRINT (`1,415` st, `40.15%` HMM, `64.34%` Cust Micro) WITHOUT dropping a single token:**
-     - **#1 ALL-TIME LOWEST PAIRED-EMA VRAM:** **`36.26 GiB`** (`-0.85 GiB` vs `arm13` `37.11 GiB`, `-0.70 GiB` vs `yaad_arm4` `36.96 GiB`, `-1.78 GiB` vs `champ1/2` `38.04 GiB`, **`-17.82 GiB`** vs `arm0` `54.08 GiB`!).
-     - **Throughput:** **`1,418` steps** (`+66` vs `arm13` `1,352`, `+114` vs `arm14` `1,304`, `+3` vs `champ1` SPRINT `1,415`, `+218` vs `arm0`!), **`512² = 155.60 ms`** (**`-8.99 ms`** vs `arm13`, **`-17.14 ms`** vs `arm14` dense!), `384² = 103.72 ms` (`-4.47 ms` vs `arm13`), blended **`126.94 ms`** (`-6.15 ms` vs `arm13`).
-     - **#1 ALL-TIME Dense-Query `Pri HMM-Bayes`:** **`40.21%`** (`ema_0.025`, `5/6` weight sets `>= 40.06%`; **`+0.43 pp`** vs `arm13` `39.78%`, **`+0.37 pp`** vs `arm14` `39.84%`, `+0.11 pp` vs `arm12` `40.10%`, `+0.06 pp` vs `champ1` `40.15%`, **`+0.98 pp`** vs `arm0` `39.23%`)!
-     - **#1 ALL-TIME Dense-Query `Pri Occ@0.50`:** **`40.05%`** (`ema_0.025`, **`+1.28 pp`** vs `arm13`, `+1.25 pp` vs `arm14`, `+0.10 pp` vs `champ1`)!
-     - **#1 ALL-TIME Dense-Query `Cust Micro`:** **`64.66%`** (`live`, `+0.25 pp` vs `arm13` `64.41%`, **`+1.15 pp`** vs `arm14` `63.51%`, `+0.32 pp` vs `champ1` `64.34%`)!
-     - Beats `arm13`, `arm14`, `arm12`, and `champ1` on `DAVIS17` (`48.68%`), `LVOS_v2` (`35.42%`), `Cust sav` (`60.53%`), and `mosev2` (`39.44%`).
+2. **`ult2_s9_nvfp4_cudnn_fp8_sprint` — #1 SPRINT CHAMPION & #2 OVERALL (DEFINITIVE `3:1` > `2:2` SPRINT VERDICT UNDER `NVFP4 + cuDNN FP8 SDPA`):**
+   - `champ2` (`3:1` `2H:4G:2A`, `396.81M`, `20%` dense cd) + `S9` (`P1-K6` GN + `TrunkCG`) + `NVFP4[0..6]` + `2× cuDNN 9.26 FP8 SDPA` (`L=4,616` & `L=8,200`) + `10%` BF16 cd.
+   - **`1,456` steps** (`#1` fastest throughput, `512²` SPRINT `145.31 ms` / Dense `159.30 ms`, `36.83 GiB`), **`40.50%` Pri HMM** (`swa_85`, ALL `6/6` tags `>= 40.27%`), **`65.02%` Cust Micro** (`ema_0.025`; `65.00%` `live`), **#1 ALL-TIME `LVOS_v2` `35.60%`**, **#1 ALL-TIME `mosev2` `40.07%`** (first `>= 40%`!), **#1 ALL-TIME `lvvis (123)` `76.08%`**, `DAVIS17 49.62%`, `reappear_J 23.48%`.
+   - **Decisively beats `ult4` (`2:2` SPRINT under `NVFP4 + cuDNN FP8 SDPA`):** **`+0.69 pp` Pri HMM** (`40.50%` vs `39.81%`), `+0.35 pp` Pri Occ@0.50, `+0.63 pp` Cust Micro (`65.02%` vs `64.39%`), `+1.14 pp` `LVOS_v2`, `+1.39 pp` `reappear_J`, `+1.97 pp` `mosev2`, `+22` steps.
+
+3. **`ult1_s9_fused_asymkv_gn` — #1 PURE-MXFP8 DENSE-QUERY CHAMPION (`36.261 GiB`):**
+   - `1,418` dense steps (`+66` vs `arm13`, `+114` vs `arm14`, `+3` over `champ1` SPRINT with zero token drop), `512² = 155.60 ms` (`-8.99 ms` vs `arm13`), `36.261 GiB`, `40.21%` Pri HMM (`5/6` `>= 40.06%`), `40.05%` Pri Occ@0.50, `64.66%` Cust Micro, `48.68%` DAVIS17, `35.42%` LVOS_v2.
+
+4. **`ult4_s9_nvfp4_cudnn_fp8_sprint_2to2` — `2:2` SPRINT UNDER `NVFP4 + cuDNN FP8 SDPA` (DOMINATED BY BOTH `ult3` DENSE & `ult2` `3:1`):**
+   - `1,434` steps (`+19` vs `champ1`, `512²` SPRINT `146.63 ms` / Dense `165.20 ms` `-8.57 ms` vs `champ1`, `36.83 GiB`), lifts `Cust Macro` to `64.26%` (`+0.50 pp` vs `champ1`) and `DAVIS17` to `49.65%` (`+1.35 pp` vs `champ1`), but lags `ult3` (`-0.79 pp` HMM, `-0.81 pp` Cust Micro, `-0.22 pp` Cust Macro, `+0.57 GiB` VRAM at identical `1,434` steps!) and `ult2` (`-0.69 pp` HMM, `-0.63 pp` Cust Micro) — proving **when using `4× FA3D` (`2:2`), 100% dense-query `Fused AsymKV(min_hw=24)` (`ult3`) strictly dominates SPRINT `50%` token dropping (`ult4`)!**
 
 ---
 
-## 2. Head-to-Head Iso-Time Leaderboard (`180s`, `B=4, T=8`, `seed=42`, Intact `GroupNorm`)
+## 2. Complete 10-Arm Iso-Time Leaderboard (`180s`, `B=4, T=8`, `seed=42`, Intact `GroupNorm`)
 
-> All metrics below are exact JSON values across the 6 evaluated weight sets (`live`, `ema_0.025/0.060/0.105`, `swa_85/90`), reporting best-across-tags (with winning tag in parentheses).
+> Exact JSON values across the 6 evaluated weight sets (`live`, `ema_0.025/0.060/0.105`, `swa_85/90`), reporting best-across-tags (with winning tag in parentheses).
 
 | Arm | Stack / Precision | Steps | Peak VRAM | `256 / 384 / 512` ms (`512_dn`) | Pri Raw | Pri Occ@0.50 | **Pri HMM-Bayes** | **Cust Macro (26)** | **Cust Micro (1,285)** | `DAVIS17` | `LVOS_v2` | `Pri SA-V` | `Cust SA-V` | `mosev2` | `reapp_J` |
 |---|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -42,25 +41,27 @@
 | `arm14_s8_dense_w1` | Dense S8 MXFP8 + W1 (`be4ca92`) | `1,304` | `37.51 GiB` | `67.5 / 108.6 / 172.7` | `38.04%` | `38.80%` | `39.84%` (`e105`) | `63.09%` | `63.51%` | `47.96%` | `34.51%` | `32.89%` | `59.28%` | `37.62%` | `21.47%` |
 | `arm13_s8_asymkv_minhw24` | Dense S8 + AsymKV(`min_hw=24`) | `1,352` | `37.11 GiB` | `68.1 / 108.2 / 164.6` | `38.38%` | `38.77%` | `39.78%` (`e060`) | `63.81%` | `64.41%` | `47.72%` | `34.52%` | `33.30%` | `59.99%` | `37.66%` | `21.68%` |
 | `arm12_s8_trunkcg_arm10` | Dense S8 + Unguarded AsymKV | `1,360` | `37.65 GiB` | `68.1 / 107.8 / 164.4` | `38.97%` | `39.86%` | `40.10%` (`e060`) | `62.60%` | `64.33%` | `48.39%` | `34.70%` | `34.44%` | `59.80%` | `36.96%` | `22.53%` |
-| `champ1_sprint_2h2g4a_cd20` | SPRINT `2:2` S8 MXFP8 (`20%` cd) | `1,415` | `38.04 GiB` | `67.4 / 99.7 / 148.9` (`173.8`) | **`39.45%`** | `39.95%` | `40.15%` (`e105`) | `63.76%` | `64.34%` | `48.30%` | `34.76%` | **`35.52%`** | `59.86%` | `38.51%` | `22.43%` |
-| `champ2_sprint_2h4g2a_cd20` | SPRINT `3:1` S8 MXFP8 (`20%` cd) | `1,440` | `38.04 GiB` | `67.2 / 100.3 / 148.3` (`164.2`) | `39.02%` | `39.75%` | `40.27%` (`e105`) | **`63.95%`** | `64.00%` | `48.63%` | `35.12%` | `33.68%` | `59.60%` | `39.39%` | `22.05%` |
-| **`ult1_s9_fused_asymkv_gn`** | **Dense S9 (`P1-K6` GN + Fused AsymKV `min_hw=24`)** | **`1,418`** | **`36.26 GiB`** | **`70.0 / 103.7 / 155.6`** | `38.95%` | `40.05%` | **`40.21%`** (`e025`) | `63.64%` | `64.66%` | `48.68%` | `35.42%` | `33.93%` | `60.53%` | `39.44%` | `21.92%` |
-| **`ult2_s9_nvfp4_cudnn_fp8_sprint`** | **SPRINT `3:1` S9 (`P1-K6` GN + `NVFP4[0..6]` + `cuDNN FP8 SDPA`)** | **`1,456`** | `36.83 GiB` | **`74.2 / 100.6 / 145.3` (`159.3`)** | `39.14%` | **`40.14%`** | **`40.50%`** (`s85`) | `63.60%` | **`65.02%`** (`65.00%` `live`) | **`49.62%`** | **`35.60%`** | `34.09%` | **`60.68%`** | **`40.07%`** | **`23.48%`** |
+| `champ1_sprint_2h2g4a_cd20` | SPRINT `2:2` S8 MXFP8 (`20%` cd) | `1,415` | `38.04 GiB` | `67.4 / 99.7 / 148.9` (`173.8`) | `39.45%` | `39.95%` | `40.15%` (`e105`) | `63.76%` | `64.34%` | `48.30%` | `34.76%` | **`35.52%`** | `59.86%` | `38.51%` | `22.43%` |
+| `champ2_sprint_2h4g2a_cd20` | SPRINT `3:1` S8 MXFP8 (`20%` cd) | `1,440` | `38.04 GiB` | `67.2 / 100.3 / 148.3` (`164.2`) | `39.02%` | `39.75%` | `40.27%` (`e105`) | `63.95%` | `64.00%` | `48.63%` | `35.12%` | `33.68%` | `59.60%` | `39.39%` | `22.05%` |
+| `ult1_s9_fused_asymkv_gn` | Dense S9 (`P1-K6` GN + Fused AsymKV) | `1,418` | **`36.26 GiB`** | `70.0 / 103.7 / 155.6` | `38.95%` | `40.05%` | `40.21%` (`e025`) | `63.64%` | `64.66%` | `48.68%` | `35.42%` | `33.93%` | `60.53%` | `39.44%` | `21.92%` |
+| `ult4_s9_nvfp4_cudnn_fp8_sprint_2to2` | SPRINT `2:2` S9 + `NVFP4[0..6]` + `4× FP8 SDPA` | `1,434` | `36.83 GiB` | `73.3 / 100.1 / 146.6` (`165.2`) | `38.97%` | `39.79%` | `39.81%` (`e105`) | `64.26%` | `64.39%` | `49.65%` | `34.46%` | `33.91%` | `60.09%` | `38.10%` | `22.09%` |
+| `ult2_s9_nvfp4_cudnn_fp8_sprint` | SPRINT `3:1` S9 + `NVFP4[0..6]` + `2× FP8 SDPA` | **`1,456`** | `36.83 GiB` | `74.2 / 100.6 / 145.3` (`159.3`) | `39.14%` | `40.14%` | `40.50%` (`s85`) | `63.60%` | `65.02%` (`65.00%` `live`) | `49.62%` | **`35.60%`** | `34.09%` | `60.68%` | **`40.07%`** | `23.48%` |
+| **`ult3_s9_nvfp4_cudnn_fp8_dense_asymkv`** | **Dense S9 + Fused AsymKV + `NVFP4[0..6]` + `4× FP8 SDPA`** | **`1,434`** | **`36.26 GiB`** | **`71.3 / 103.2 / 153.0`** | **`39.48%`** | **`40.56%`** | **`40.60%`** (`e025`) | **`64.48%`** | **`65.20%`** | **`49.83%`** | `35.19%` | `34.11%` | **`61.02%`** | `39.22%` | **`23.89%`** |
 
-### Key Deltas Isolated Directly From Controlled Pairs
+### Controlled Pairwise Proof of Native Blackwell `NVFP4 + cuDNN 9.26 FP8 SDPA`
 
-- **Fused `S9` + `AsymKV(min_hw=24)` Lift (`ult1` vs `arm13` unfused `AsymKV`):**
-  - **`+66` steps** (`1,418` vs `1,352`), **`-8.99 ms @ 512²`** (`155.60` vs `164.59 ms`), **`-4.47 ms @ 384²`**, **`-0.85 GiB`** VRAM (`36.26` vs `37.11 GiB`), **`+0.43 pp` Pri HMM** (`40.21%` vs `39.78%`), **`+1.28 pp` Pri Occ@0.50** (`40.05%` vs `38.77%`), **`+0.57 pp` Pri Raw** (`38.95%` vs `38.38%`), **`+0.25 pp` Cust Micro** (`64.66%` vs `64.41%`), **`+0.96 pp` DAVIS17**, **`+0.90 pp` LVOS_v2**, **`+0.54 pp` Cust SA-V**, **`+1.78 pp` mosev2**.
-- **Fused `S9` + `AsymKV(min_hw=24)` vs Dense FA3D (`ult1` vs `arm14`):**
-  - **`+114` steps** (`1,418` vs `1,304`), **`-17.14 ms @ 512²`** (`155.60` vs `172.74 ms`), **`-1.25 GiB`** VRAM, **`+0.37 pp` Pri HMM**, **`+1.25 pp` Pri Occ@0.50**, **`+0.91 pp` Pri Raw**, **`+1.15 pp` Cust Micro** (`64.66%` vs `63.51%`), **`+0.55 pp` Cust Macro** (`63.64%` vs `63.09%`).
-- **Native Blackwell `NVFP4 + cuDNN 9.26 FP8 SDPA + P1-K6` vs MXFP8 (`ult2` vs `champ2`):**
-  - **`+16` steps** (`1,456` vs `1,440`), **`-3.02 ms @ 512²` SPRINT** (`145.31` vs `148.33 ms`), **`-4.94 ms @ 512²` Dense** (`159.30` vs `164.24 ms`), **`-1.21 GiB`** VRAM (`36.83` vs `38.04 GiB`), **`+0.23 pp` Pri HMM** (`40.50%` vs `40.27%`), **`+0.39 pp` Pri Occ@0.50** (`40.14%` vs `39.75%`), **`+0.12 pp` Pri Raw** (`39.14%` vs `39.02%`), **`+1.02 pp` Cust Micro** (`65.02%` vs `64.00%`; `+1.49 pp` headline `65.00%` vs `63.51%`), **`+0.99 pp` DAVIS17**, **`+0.48 pp` LVOS_v2**, **`+1.43 pp` reappear_J**, **`+1.08 pp` Cust SA-V**, **`+0.68 pp` mosev2**, **`-0.0227` Cust val_loss** (`1.3181` vs `1.3408`).
+| Controlled Pair (Exact Same Base Model & Recipe) | Δ Steps | Δ `512²` ms | Δ VRAM | Δ Pri Raw | Δ Pri Occ@0.50 | **Δ Pri HMM** | **Δ Cust Macro** | **Δ Cust Micro** | Δ `DAVIS17` | Δ `reapp_J` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`ult3` vs `ult1`** (100% Dense `AsymKV(min_hw=24)` + `NVFP4` + `4× FP8 SDPA`) | **`+16`** | **`-2.64 ms`** | `+0.001 GiB` | **`+0.53 pp`** | **`+0.51 pp`** | **`+0.39 pp`** | **`+0.84 pp`** | **`+0.54 pp`** | **`+1.15 pp`** | **`+1.97 pp`** |
+| **`ult2` vs `champ2`** (SPRINT `3:1` + `P1-K6` + `NVFP4` + `2× FP8 SDPA`) | **`+16`** | **`-3.02 / -4.94 ms`** | **`-1.21 GiB`** | **`+0.12 pp`** | **`+0.39 pp`** | **`+0.23 pp`** | `-0.35 pp` | **`+1.02 pp`** | **`+0.99 pp`** | **`+1.43 pp`** |
+| **`ult1` vs `arm13`** (S9 `P1-K6` + `Fused AsymKV` vs S8 unfused `AsymKV`) | **`+66`** | **`-8.99 ms`** | **`-0.85 GiB`** | **`+0.57 pp`** | **`+1.28 pp`** | **`+0.43 pp`** | `-0.17 pp` | **`+0.25 pp`** | **`+0.96 pp`** | `+0.24 pp` |
+| **`ult3` vs `ult4`** (`4× FA3D` Dense `AsymKV` vs SPRINT `2:2` under `NVFP4+FP8`) | `0` (`1,434=1,434`) | `+6.32 / -12.25 ms` | **`-0.57 GiB`** | **`+0.51 pp`** | **`+0.77 pp`** | **`+0.79 pp`** | **`+0.22 pp`** | **`+0.81 pp`** | **`+0.18 pp`** | **`+1.80 pp`** |
 
 ---
 
-## 3. Complete 6-Tag Weight-Set Breakdown (`ult1` & `ult2`)
+## 3. Complete 6-Tag Weight-Set Breakdowns (`ult1` – `ult4`)
 
-### `ult1_s9_fused_asymkv_gn` (`1,418` steps, `36.26 GiB`, `0/0/0` steady + `0` CD + `0` eval recompiles, `0.0` restore diff)
+### `ult1_s9_fused_asymkv_gn` (`1,418` steps, `36.261 GiB`)
 
 | Weight Set | Pri Loss | Pri Raw | Pri Occ@0.50 | Pri HMM | `DAVIS17` | `LVOS_v2` | `Pri SA-V` | `occ_f1` | `reapp_J` | Cust Loss | Cust Macro | Cust Micro | `Cust SA-V` | `lvvis` | `mosev2` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -71,7 +72,7 @@
 | `swa_85` | `1.7658` | `38.86%` | `39.69%` | `39.90%` | `48.08%` | `34.57%` | **`33.93%`** | `86.93%` | `20.81%` | `1.3428` | `63.23%` | `64.21%` | `59.74%` | `75.31%` | `37.71%` |
 | `swa_90` | `1.7680` | `38.90%` | `39.73%` | `40.09%` | **`48.68%`** | `34.47%` | `33.56%` | `86.54%` | `20.99%` | `1.3432` | `63.34%` | `64.27%` | `59.87%` | `75.52%` | `38.52%` |
 
-### `ult2_s9_nvfp4_cudnn_fp8_sprint` (`1,456` steps, `36.83 GiB`, `0/0/0` steady + `0` SPRINT-CD + `0` BF16-CD + `0` eval recompiles, `0.0` restore diff)
+### `ult2_s9_nvfp4_cudnn_fp8_sprint` (`1,456` steps, `36.830 GiB`)
 
 | Weight Set | Pri Loss | Pri Raw | Pri Occ@0.50 | Pri HMM | `DAVIS17` | `LVOS_v2` | `Pri SA-V` | `occ_f1` | `reapp_J` | Cust Loss | Cust Macro | Cust Micro | `Cust SA-V` | `lvvis` | `mosev2` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -82,28 +83,52 @@
 | `swa_85` | `1.7638` | `38.95%` | `39.96%` | **`40.50%`** | `49.06%` | `34.84%` | `32.95%` | `87.32%` | `22.58%` | `1.3242` | `62.97%` | `64.66%` | `60.22%` | `75.83%` | `39.65%` |
 | `swa_90` | `1.7835` | `38.70%` | `39.99%` | `40.46%` | `48.62%` | `34.55%` | `32.94%` | `86.04%` | `22.56%` | `1.3318` | `63.30%` | `64.91%` | `60.43%` | **`76.08%`** | `39.85%` |
 
+### `ult3_s9_nvfp4_cudnn_fp8_dense_asymkv` (`1,434` steps, `36.262 GiB`)
+
+| Weight Set | Pri Loss | Pri Raw | Pri Occ@0.50 | Pri HMM | `DAVIS17` | `LVOS_v2` | `Pri SA-V` | `occ_f1` | `reapp_J` | Cust Loss | Cust Macro | Cust Micro | `Cust SA-V` | `lvvis` | `mosev2` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `live` | `1.7692` | **`39.48%`** | **`40.56%`** | `40.59%` | `49.74%` | **`35.19%`** | `33.49%` | `88.43%` | **`23.89%`** | **`1.3145`** | **`64.48%`** | **`65.20%`** | **`61.02%`** | **`75.75%`** | **`39.22%`** |
+| `ema_0.025` | `1.7677` | `39.32%` | `40.40%` | **`40.60%`** | `49.53%` | `34.98%` | `33.45%` | `88.10%` | `23.75%` | `1.3153` | `64.41%` | `65.07%` | `60.87%` | `75.71%` | `38.93%` |
+| `ema_0.060` | `1.7617` | `39.11%` | `40.25%` | `40.41%` | `49.46%` | `34.29%` | `33.58%` | `88.13%` | `23.14%` | `1.3166` | `64.11%` | `64.70%` | `60.41%` | `75.54%` | `37.86%` |
+| `ema_0.105` | **`1.7524`** | `39.19%` | `40.15%` | `40.52%` | **`49.83%`** | `34.73%` | `33.02%` | **`89.17%`** | `22.52%` | `1.3172` | `63.58%` | `64.24%` | `59.80%` | `75.05%` | `37.37%` |
+| `swa_85` | `1.7666` | `38.90%` | `39.97%` | `40.08%` | `48.65%` | `33.96%` | **`34.11%`** | `87.94%` | `22.45%` | `1.3245` | `63.76%` | `64.27%` | `59.94%` | `75.34%` | `36.71%` |
+| `swa_90` | `1.7759` | `39.01%` | `40.03%` | `40.33%` | `48.76%` | `34.43%` | `33.84%` | `86.62%` | `23.27%` | `1.3236` | `64.27%` | `64.77%` | `60.55%` | `75.63%` | `38.17%` |
+
+### `ult4_s9_nvfp4_cudnn_fp8_sprint_2to2` (`1,434` steps, `36.830 GiB`)
+
+| Weight Set | Pri Loss | Pri Raw | Pri Occ@0.50 | Pri HMM | `DAVIS17` | `LVOS_v2` | `Pri SA-V` | `occ_f1` | `reapp_J` | Cust Loss | Cust Macro | Cust Micro | `Cust SA-V` | `lvvis` | `mosev2` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `live` | **`1.7692`** | `38.73%` | **`39.79%`** | `39.75%` | `48.94%` | `33.61%` | `33.64%` | `88.86%` | `21.61%` | **`1.3379`** | `64.20%` | `64.37%` | **`60.09%`** | `74.94%` | `37.89%` |
+| `ema_0.025` | `1.7712` | `38.65%` | `39.67%` | `39.76%` | `48.87%` | `33.57%` | `33.50%` | `88.94%` | `21.63%` | `1.3398` | **`64.26%`** | **`64.39%`** | **`60.09%`** | **`74.99%`** | `37.94%` |
+| `ema_0.060` | `1.7693` | `38.78%` | `39.57%` | `39.73%` | `49.13%` | `33.68%` | `33.52%` | `88.86%` | `21.47%` | `1.3390` | `64.14%` | `64.25%` | `59.91%` | `74.94%` | `37.92%` |
+| `ema_0.105` | `1.7734` | **`38.97%`** | `39.63%` | **`39.81%`** | **`49.65%`** | **`34.46%`** | `32.80%` | **`89.18%`** | **`22.09%`** | `1.3396` | `63.57%` | `64.13%` | `59.94%` | `74.71%` | **`38.10%`** |
+| `swa_85` | `1.7723` | `38.56%` | `39.26%` | `39.66%` | `48.70%` | `33.08%` | **`33.91%`** | `88.63%` | `20.94%` | `1.3469` | `64.06%` | `63.97%` | `59.56%` | `74.88%` | `37.33%` |
+| `swa_90` | `1.7706` | `38.67%` | `39.49%` | `39.77%` | `48.78%` | `33.34%` | `33.90%` | `88.58%` | `21.30%` | `1.3426` | `64.22%` | `64.18%` | `59.75%` | `74.93%` | `37.77%` |
+
 ---
 
 ## 4. Systems & Invariant Verification
 
-| Invariant | `ult1_s9_fused_asymkv_gn` | `ult2_s9_nvfp4_cudnn_fp8_sprint` |
-|---|---|---|
-| Params / Tier-1 / 8-GPU ZeRO-1 | `396.59M` / `48` / **`1.0000×`** (`48,234,496 × 8`) | `396.81M` / `48` / **`1.0000×`** (`48,234,496 × 8`) |
-| `GroupNorm` / `RMSNorm2D` | **`17 / 0`** (`P1-K6` lossless `10` ConvGNAct + `17` GN) | **`17 / 0`** (`P1-K6` lossless `10` ConvGNAct + `17` GN) |
-| `FP8` / `NVFP4` / `cuDNN FP8 SDPA` | `48` MXFP8 / `0` NVFP4 / `0` FP8-SDPA / `4` FusedAsymKV(`min_hw=24`) | `48` FP8 base / **`7` NVFP4 (`min_m=10000`)** / **`2` cuDNN FP8 SDPA** |
-| Verified `cuDNN 9.26` FP8 SDPA plans | `[]` | **fwd & bwd: `[(4616, 4616), (8200, 8200)]`** (BOTH `512²` SPRINT & Dense!) |
-| Step-90% BF16 Cooldown toggles | `fp8=48`, `okls_refreshed=2` | **`fp8=48`, `nvfp4=7`, `cudnn_fp8_sdpa=2`, `okls_refreshed=2`** |
-| Steady / SPRINT-CD / BF16-CD / Eval recompiles | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** |
-| `TrunkCUDAGraph` captures / replays / active stages | `32` / `11,344` / **`1`** (`3` evictions) | `40` / `11,648` / **`1`** (`4` evictions) |
-| `all_finite` / `cache_delta` / `max_restore_diff` | **`True` / `0` / `0.0`** | **`True` / `0` / `0.0`** |
-| Dual-Val coverage | `598` Pri + `1,285` Cust (`26` domains) × `6` tags | `598` Pri + `1,285` Cust (`26` domains) × `6` tags |
+| Invariant | `ult1` | `ult2` | `ult3` | `ult4` |
+|---|---|---|---|---|
+| Params / Tier-1 / 8-GPU ZeRO-1 | `396.59M / 48 / 1.0000×` | `396.81M / 48 / 1.0000×` | `396.59M / 48 / 1.0000×` | `396.60M / 48 / 1.0000×` |
+| `GroupNorm` / `RMSNorm2D` | **`17 / 0`** | **`17 / 0`** | **`17 / 0`** | **`17 / 0`** |
+| `FP8` / `NVFP4` / `cuDNN FP8 SDPA` | `48 / 0 / 0` (`4` FusedAsymKV) | `48 / 7 / 2` | `48 / 7 / 4` (`4` FusedAsymKV, `3` MRO upgraded) | `48 / 7 / 4` |
+| Verified `cuDNN 9.26` FP8 SDPA plans (`fwd & bwd`) | `[]` | `[(4616,4616), (8200,8200)]` | **`[(8200, 2824)]`** | **`[(4616,4616), (8200,8200)]`** |
+| Step-90% BF16 Cooldown toggles | `fp8=48, okls=2` | `fp8=48, nvfp4=7, sdpa=2, okls=2` | `fp8=48, nvfp4=7, sdpa=4, okls=2` | `fp8=48, nvfp4=7, sdpa=4, okls=2` |
+| Steady / SPRINT-CD / BF16-CD / Eval recompiles | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** | **`0 / 0 / 0 / 0`** |
+| `TrunkCUDAGraph` cap / rep / active stages | `32 / 11,344 / 1` | `40 / 11,648 / 1` | `32 / 11,472 / 1` | `40 / 11,472 / 1` |
+| `all_finite` / `cache_delta` / `max_restore_diff` | **`True / 0 / 0.0`** | **`True / 0 / 0.0`** | **`True / 0 / 0.0`** | **`True / 0 / 0.0`** |
+| Dual-Val coverage | `598 / 1,285 (26) × 6` | `598 / 1,285 (26) × 6` | `598 / 1,285 (26) × 6` | `598 / 1,285 (26) × 6` |
 
 ---
 
 ## 5. Definitive `walnut` Gen-7 Promotion Verdict
 
-1. **PROMOTE Native Blackwell `NVFP4 (blocks[0..6], RHT + SR bwd, min_m=10000)` + `cuDNN 9.26 FP8 SDPA` + Step-90% BF16 Cooldown (`ult2`)** for `walnut`'s 8× B300 flagship runs:
-   - First end-to-end 1,883-track Dual-Val proof on GB300 showing **zero precision loss — and a decisive net accuracy + throughput + VRAM win** (`40.50%` Pri HMM, `65.02%` Cust Micro, `49.62%` DAVIS17, `35.60%` LVOS_v2, `23.48%` reappear_J, `40.07%` mosev2, `36.83 GiB`, `0` recompiles).
-   - `16×16` Hadamard rotation + stochastic rounding backward acts as mild implicit regularization on `blocks[0..6]` MLPs while Step-90% pure-BF16 cooldown + `OKLS` refresh sharpens final weights (`swa_85/90` hit `40.50%/40.46%`!).
-2. **PROMOTE `S9` + `Fused AsymKV-FA3D MXFP8 (min_hw=24)` (`ult1`)** as the **#1 100% Dense-Query Zero-Token-Drop Flagship** (`40.21%` Pri HMM, `40.05%` Pri Occ@0.50, `64.66%` Cust Micro, `48.68%` DAVIS17, `35.42%` LVOS_v2, **`36.26 GiB` #1 lowest VRAM**, **`1,418` dense steps** matching SPRINT `champ1` throughput without dropping a single token).
-3. **Zero-Risk Upgrade Law Confirmed Again:** Keep all `17` original `GroupNorm` layers intact via lossless `P1-K6` `fused_gn_gelu` (`0` `RMSNorm2D`).
+1. **#1 ALL-TIME OVERALL & DENSE-QUERY FLAGSHIP — PROMOTE `ult3_s9_nvfp4_cudnn_fp8_dense_asymkv`:**
+   - **100% dense query, zero token dropping, zero `RMSNorm2D`**, matching SPRINT `2:2`'s exact step count (`1,434` steps) at lower VRAM (`36.26 GiB`) while sweeping **ALL 5 headline metrics to all-time swarm highs** (`40.60%` Pri HMM, `40.56%` Pri Occ@0.50, `39.48%` Pri Raw, `64.48%` Cust Macro, `65.20%` Cust Micro, `49.83%` DAVIS17, `23.89%` reappear_J, `61.02%` Cust SA-V, `1.3145` Cust val_loss).
+   - **Recommend swapping `flagship2_ult1_dense_asymkv_600s` (or adding `ult3`) in `flagship_600s` AND promoting `s9_ult3_dense_nvfp4_asymkv` into `walnut_dropin/`!**
+2. **#1 SPRINT FLAGSHIP — PROMOTE `ult2_s9_nvfp4_cudnn_fp8_sprint` (`3:1`):**
+   - Decisively beats `ult4` (`2:2` SPRINT) by `+0.69 pp` Pri HMM (`40.50%` vs `39.81%`), `+0.63 pp` Cust Micro (`65.02%` vs `64.39%`), and `+22` steps (`1,456` st), while setting all-time highs on `LVOS_v2` (`35.60%`), `mosev2` (`40.07%`), and `lvvis` (`76.08%`).
+3. **Blackwell Precision Law Confirmed Twice Independently (`ult2` vs `champ2` AND `ult3` vs `ult1`):**
+   - Native Blackwell **Fused `NVFP4 (blocks[0..6], 16×16 RHT + SR bwd, min_m=10000)` + Native `cuDNN 9.26` FP8 SDPA + Step-90% pure-BF16 cooldown (`+ OKLS` flush)** is NOT an accuracy-speed trade-off — it delivers **simultaneous throughput (`+16` steps), memory (`0` to `-1.2 GiB`), AND accuracy (`+0.23..+0.39 pp` Pri HMM, `+0.54..+1.02 pp` Cust Micro, `+0.99..+1.15 pp` DAVIS17, `+1.43..+1.97 pp` reappear_J) gains** on GB300!

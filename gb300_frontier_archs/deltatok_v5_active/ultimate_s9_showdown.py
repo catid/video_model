@@ -68,6 +68,7 @@ from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import (
 from gb300_speedup_lab.compile_stem import sprint_vos as _sprint_vos_mod
 from gb300_speedup_lab.compile_stem.sprint_vos import (
     apply_batched_norm_and_rope,
+    build_corrgdn2_sprint_2048_l8,
     build_corrgdn2_sprint_2h4g2a_2048_l8,
     is_sprint_active,
     patch_sprint_vos,
@@ -79,7 +80,10 @@ from gb300_speedup_lab.compile_stem.trunk_cudagraph import (
     get_trunk_cudagraph_stats,
     patch_trunk_cudagraph,
 )
-from gb300_speedup_lab.fp8_trunk.asymkv_fused_mxfp8 import patch_asymkv_fused_mxfp8
+from gb300_speedup_lab.fp8_trunk.asymkv_fused_mxfp8 import (
+    FusedAsymKVHybridBlock,
+    patch_asymkv_fused_mxfp8,
+)
 from gb300_speedup_lab.fp8_trunk import cudnn_fp8_sdpa_probe as _cudnn_fp8_mod
 from gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe import (
     STATIC_ASYM_KV_LS,
@@ -92,7 +96,10 @@ from gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe import (
 from gb300_speedup_lab.fp8_trunk.fa3d_fused_prep import patch_fa3d_fused_prep
 from gb300_speedup_lab.fp8_trunk.fused_relu2_mxfp8 import patch_vos_mlp_fused_relu2
 from gb300_speedup_lab.fp8_trunk.fused_rmsnorm_qkv_mxfp8 import patch_trunk_fused_rmsnorm_mxfp8
-from gb300_speedup_lab.fp8_trunk.nvfp4_fused_rmsnorm import patch_trunk_fused_nvfp4_rmsnorm
+from gb300_speedup_lab.fp8_trunk.nvfp4_fused_rmsnorm import (
+    FusedNorm2NVFP4HybridBlock,
+    patch_trunk_fused_nvfp4_rmsnorm,
+)
 from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import NVFP4ReLU2MLP, patch_vos_mlp_nvfp4
 from gb300_speedup_lab.loss_corr.corr_hyena_fast import patch_corr_hyena_fast
 from gb300_speedup_lab.loss_corr.fused_gn_gelu import patch_fused_groupnorm_stem_decoder
@@ -262,6 +269,23 @@ def _scoped_sprint_sdpa_override(enabled: bool) -> Iterator[None]:
         _trunk_cg_mod._fa3d_sparse_post_qkv = orig_cg  # type: ignore[assignment]
 
 
+class _FusedAsymKVNorm2NVFP4HybridBlock(FusedAsymKVHybridBlock, FusedNorm2NVFP4HybridBlock):
+    """Composes `FusedAsymKVHybridBlock` (`norm1+AsymKV MXFP8`) with `FusedNorm2NVFP4HybridBlock` (`norm2->NVFP4`)."""
+
+    _run_norm2_mlp = FusedNorm2NVFP4HybridBlock._run_norm2_mlp
+
+
+def _upgrade_asymkv_nvfp4_blocks(model: nn.Module) -> int:
+    """Restore fused `norm2->NVFP4` on `FusedAsymKVHybridBlock` blocks carrying `NVFP4ReLU2MLP`."""
+    upgraded = 0
+    for mod in model.modules():
+        if isinstance(mod, FusedAsymKVHybridBlock) and isinstance(getattr(mod, "mlp", None), NVFP4ReLU2MLP):
+            if not isinstance(mod, _FusedAsymKVNorm2NVFP4HybridBlock):
+                mod.__class__ = _FusedAsymKVNorm2NVFP4HybridBlock
+            upgraded += 1
+    return upgraded
+
+
 # =============================================================================
 # 2. Ultimate S9 Arm Specs & Stack Builder
 # =============================================================================
@@ -271,7 +295,7 @@ def _scoped_sprint_sdpa_override(enabled: bool) -> Iterator[None]:
 class UltimateS9Spec:
     name: str
     description: str
-    arch_kind: str  # "dense_2h2g4a_asymkv" | "sprint_2h4g2a_nvfp4_fp8sdpa"
+    arch_kind: str  # "dense_2h2g4a_asymkv" | "sprint_2h4g2a_nvfp4_fp8sdpa" | "sprint_2h2g4a_nvfp4_fp8sdpa"
     schedule_name: str = "cos_wsd_30_d2z"
     progres_name: str = "three_stage_safe"
     # Architecture & kernel knobs
@@ -286,6 +310,7 @@ class UltimateS9Spec:
     nvfp4_skip_last_n: int = 1
     nvfp4_min_m: int = 4096
     use_cudnn_fp8_sdpa: bool = False
+    cudnn_fp8_extra_kv_ls: tuple[int, ...] = ()
     # FP8 & W1 optimizer recipe
     fp8_min_in_features: int = 1024
     fp8_min_m: int = 4096
@@ -337,6 +362,46 @@ ULTIMATE_S9_SPECS: dict[str, UltimateS9Spec] = {
             "+ Native cuDNN 9.26 FP8 SDPA + last-10% BF16 cooldown"
         ),
         arch_kind="sprint_2h4g2a_nvfp4_fp8sdpa",
+        use_fused_gn_gelu=True,
+        use_fused_asymkv=False,
+        use_sprint=True,
+        sprint_keep_ratio=0.50,
+        sprint_salient_frac=0.875,
+        sprint_dense_cooldown_frac=0.20,
+        use_nvfp4_mlp=True,
+        nvfp4_skip_last_n=1,
+        nvfp4_min_m=10000,
+        use_cudnn_fp8_sdpa=True,
+    ),
+    "ult3_s9_nvfp4_cudnn_fp8_dense_asymkv": UltimateS9Spec(
+        name="ult3_s9_nvfp4_cudnn_fp8_dense_asymkv",
+        description=(
+            "Ultimate #3 (100% Dense-Query Zero-Token-Drop + Native Blackwell NVFP4 + cuDNN 9.26 FP8 SDPA): "
+            "ult1 (corrgdn2_v2_2048_l8 + S9 P1-K6 GN + Fused AsymKV(min_hw=24) + TrunkCUDAGraph) "
+            "+ Fused NVFP4 MLPs (blocks[0..6], RHT+SR, min_m=10000, composed with FusedAsymKVHybridBlock) "
+            "+ Native cuDNN 9.26 FP8 SDPA (4x A blocks @ 512^2 L_q=8200, L_kv=2824) + last-10% BF16 cooldown"
+        ),
+        arch_kind="dense_2h2g4a_asymkv",
+        use_fused_gn_gelu=True,
+        use_fused_asymkv=True,
+        asymkv_min_hw=24,
+        use_sprint=False,
+        sprint_dense_cooldown_frac=0.0,
+        use_nvfp4_mlp=True,
+        nvfp4_skip_last_n=1,
+        nvfp4_min_m=10000,
+        use_cudnn_fp8_sdpa=True,
+        cudnn_fp8_extra_kv_ls=(2824,),
+    ),
+    "ult4_s9_nvfp4_cudnn_fp8_sprint_2to2": UltimateS9Spec(
+        name="ult4_s9_nvfp4_cudnn_fp8_sprint_2to2",
+        description=(
+            "Ultimate #4 (SPRINT 2:2 4x FA3D Head-to-Head vs ult2 3:1 under Native Blackwell NVFP4 + cuDNN 9.26 FP8 SDPA): "
+            "champ1_sprint_2h2g4a_cd20 (2:2, 20% dense cd) + S9 (P1-K6 Lossless GroupNorm + TrunkCUDAGraph) "
+            "+ Fused NVFP4 MLPs (blocks[0..6], RHT+SR, min_m=10000) "
+            "+ 4x Native cuDNN 9.26 FP8 SDPA (512^2 SPRINT L=4616 & dense L=8200) + last-10% BF16 cooldown"
+        ),
+        arch_kind="sprint_2h2g4a_nvfp4_fp8sdpa",
         use_fused_gn_gelu=True,
         use_fused_asymkv=False,
         use_sprint=True,
@@ -400,6 +465,17 @@ def _instantiate_ultimate_model(
         )
     if spec.arch_kind == "sprint_2h4g2a_nvfp4_fp8sdpa":
         return build_corrgdn2_sprint_2h4g2a_2048_l8(
+            t_len=int(t_len),
+            img_size=int(img_size),
+            keep_ratio=float(spec.sprint_keep_ratio),
+            salient_frac=float(spec.sprint_salient_frac),
+            apply_sprint=False,
+            hyena_backend=hyena_backend,
+            grad_checkpoint=False,
+            fov_norm_rope=True,
+        )
+    if spec.arch_kind == "sprint_2h2g4a_nvfp4_fp8sdpa":
+        return build_corrgdn2_sprint_2048_l8(
             t_len=int(t_len),
             img_size=int(img_size),
             keep_ratio=float(spec.sprint_keep_ratio),
@@ -515,13 +591,16 @@ def build_ultimate_s9_stack(
                 convert_plain_fa3d=False,
                 fuse_norm2=True,
             )
+            if spec.use_nvfp4_mlp:
+                meta["asymkv_nvfp4_blocks_upgraded"] = int(_upgrade_asymkv_nvfp4_blocks(raw_model))
         else:
             meta["fa3d_fused_prep"] = patch_fa3d_fused_prep(raw_model, prefer_bhld=False)
         if spec.use_cudnn_fp8_sdpa:
+            eff_kv_ls = STATIC_ASYM_KV_LS | frozenset(int(x) for x in spec.cudnn_fp8_extra_kv_ls)
             meta["cudnn_fp8_sdpa"] = patch_fa3d_cudnn_fp8(
                 raw_model,
                 static_train_ls=STATIC_TRAIN_LS,
-                static_kv_ls=STATIC_ASYM_KV_LS,
+                static_kv_ls=eff_kv_ls,
             )
             meta["cudnn_fp8_available"] = bool(is_cudnn_fp8_sdpa_available(dev))
 
@@ -743,18 +822,27 @@ def run_ultimate_dry_run_audit(spec_names: Sequence[str] | None = None) -> dict[
             if spec.use_nvfp4_mlp:
                 patch_trunk_fused_nvfp4_rmsnorm(m, fuse_norm2=True)
             asym_info: dict[str, int] = {}
+            asym_nvfp4_upgraded = 0
             if spec.use_fused_asymkv:
                 asym_info = patch_asymkv_fused_mxfp8(m, min_hw=int(spec.asymkv_min_hw))
+                if spec.use_nvfp4_mlp:
+                    asym_nvfp4_upgraded = int(_upgrade_asymkv_nvfp4_blocks(m))
             else:
                 patch_fa3d_fused_prep(m, prefer_bhld=False)
             fp8_sdpa_info: dict[str, int] = {}
             if spec.use_cudnn_fp8_sdpa:
-                fp8_sdpa_info = patch_fa3d_cudnn_fp8(m)
+                eff_kv_ls = STATIC_ASYM_KV_LS | frozenset(int(x) for x in spec.cudnn_fp8_extra_kv_ls)
+                fp8_sdpa_info = patch_fa3d_cudnn_fp8(
+                    m,
+                    static_train_ls=STATIC_TRAIN_LS,
+                    static_kv_ls=eff_kv_ls,
+                )
             if spec.gdn2_gate_no_wd:
                 tag_gdn2_gates_no_wd(m)
             part = partition_vos_model(m)
             comp = audit_model_compliance(m, part)
             n_nvfp4 = sum(1 for mod in m.modules() if isinstance(mod, NVFP4ReLU2MLP))
+            n_fused_norm2_nvfp4 = sum(1 for mod in m.modules() if isinstance(mod, FusedNorm2NVFP4HybridBlock))
 
         geom = validate_progres_geometry(curr, batch_size=4, t_len=8, n_prefix=8)
         report[name] = {
@@ -776,9 +864,12 @@ def run_ultimate_dry_run_audit(spec_names: Sequence[str] | None = None) -> dict[
             "compliance": comp,
             "fp8_conversion": fp8_conv,
             "asymkv_fused_mxfp8": asym_info,
+            "asymkv_nvfp4_blocks_upgraded": asym_nvfp4_upgraded,
             "nvfp4_mlp": nvfp4_info,
             "nvfp4_block_count": n_nvfp4,
+            "fused_norm2_nvfp4_block_count": n_fused_norm2_nvfp4,
             "cudnn_fp8_sdpa": fp8_sdpa_info,
+            "cudnn_fp8_extra_kv_ls": list(spec.cudnn_fp8_extra_kv_ls),
             "sprint_dense_cooldown_frac": spec.sprint_dense_cooldown_frac,
             "geometry": geom,
         }
