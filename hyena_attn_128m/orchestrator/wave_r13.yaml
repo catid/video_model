@@ -1,0 +1,468 @@
+# Round 13 Wave Manifest — Wave-13 IterCorr2Pass + ViT5-s8-HGHA Fusion + Clean-Muon Super-WS + Wave-13 Loss/Stride/Optim Ablations (#378)
+# - All 8 canonical 2-GPU slots / 16 Blackwell GPUs launched simultaneously with strict hardware-tier matching.
+# - Dataset: train_distill_v2_clips.json (dataset-2026.11.27.71, 29,460 clips, dataset_weights: null -> recommended).
+# - Fixed pure-training budget: 2700s (45 min), val_every_sec=900, --final-full-eval, eval.hmm_bayes=false (apples-to-apples).
+# - Common base: 384x640 SAM-2.1 Large features_only=true, logit=0, stop=0.65, clean standard Muon
+#   (muon_precond=none, muon_nesterov_alpha=1.0, muon_include_conv1x1=true), cosWSD(0.35, min_lr_ratio=0.01),
+#   drop_path=0.05, bs=4x1, regional compile, --ema-mode fast_multi_swa85, HF_HUB_OFFLINE=1.
+
+waves:
+  round13:
+    # =========================================================================
+    # Group r13_arch_server (2x IDENTICAL server_2g slots, wd=0.05/0.05)
+    # 1-Var IterCorr2Pass vs Full Wave-13 Synthesis (s4/s8 + H-G-H-A + IterCorr2Pass)
+    # =========================================================================
+    - run_id: r13_vit5_s8_itercorr_srv
+      group: r13_arch_server
+      slot: acorn_a
+      arch: vid_vit5_s8_itercorr_128m
+      config: configs/vid_vit5_s8_itercorr_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.05
+          muon_weight_decay: 0.05
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+
+    - run_id: r13_vit5_s8_hgha_itercorr_srv
+      group: r13_arch_server
+      slot: cashew_a
+      arch: vid_vit5_s8_hgha_itercorr_128m
+      config: configs/vid_vit5_s8_hgha_itercorr_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.05
+          muon_weight_decay: 0.05
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+
+    # =========================================================================
+    # Group r13_clean_ws (1x ws_2g slot, wd=0.01/0.01)
+    # Exact 1-Var Removal of aol+mars Drag from R12 #1 All-Time 66.51%
+    # =========================================================================
+    - run_id: r13_vit5_s8_corr16_clean_ws
+      group: r13_clean_ws
+      slot: work_a
+      arch: vid_vit5_s8_corr16_128m
+      config: configs/vid_vit5_s8_corr16_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          tiny_zoom_prob: 0.20
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          empty_max_logit_weight: 0.30
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+
+    # =========================================================================
+    # Group r13_ablate_maxq (5x IDENTICAL maxq_2g slots, wd=0.01/0.01)
+    # Strictly Isolated 1-Var Wave-13 Arch / Loss / Stride / Optim Ablations
+    # =========================================================================
+    - run_id: r13_vit5_s8_hgha_corr16_maxq
+      group: r13_ablate_maxq
+      slot: foureyes_a
+      arch: vid_vit5_s8_hgha_corr16_128m
+      config: configs/vid_vit5_s8_hgha_corr16_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+
+    - run_id: r13_hhha_corr16_bnd_tiny_maxq
+      group: r13_ablate_maxq
+      slot: foureyes_b
+      arch: vid_hhha_corr16_128m
+      config: configs/vid_hhha_corr16_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          boundary_loss_weight: 0.30
+          tiny_obj_loss_boost: 2.0
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+
+    - run_id: r13_hhha_corr16_stridemix_maxq
+      group: r13_ablate_maxq
+      slot: ripper_a
+      arch: vid_hhha_corr16_128m
+      config: configs/vid_hhha_corr16_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          temporal_stride_mix: true
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+
+    - run_id: r13_hhha_corr16_cautious_maxq
+      group: r13_ablate_maxq
+      slot: ripper_b
+      arch: vid_hhha_corr16_128m
+      config: configs/vid_hhha_corr16_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          adamw_cautious: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false
+
+    - run_id: r13_hgha_corr16_mup_maxq
+      group: r13_ablate_maxq
+      slot: loki_a
+      arch: vid_hgha_corr16_128m
+      config: configs/vid_hgha_corr16_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          muon_precond: none
+          muon_nesterov_alpha: 1.0
+          muon_scale_mode: mup
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+        eval:
+          hmm_bayes: false

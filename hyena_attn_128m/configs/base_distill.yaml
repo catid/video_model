@@ -16,6 +16,8 @@ data:
   max_objects: 3
   max_stride: 5
   reverse_prob: 0.25
+  # Opt-in multi-stride temporal mixture {1,2,3,4} (false -> legacy stride sampling)
+  temporal_stride_mix: false
   # Opt-in tiny-target zoom-in augmentation (0.0 -> disabled, 100% backward compatible)
   tiny_zoom_prob: 0.0
   # Opt-in GPU non-prompt frame random occlusion augmentation (strictly never touches prompt frames!)
@@ -72,6 +74,11 @@ loss:
   empty_max_logit_weight: 0.0
   empty_max_logit_margin: 1.0
   empty_topk_pixels: 1024
+  # Opt-in Wave-13 Boundary-Band & Small-Object-Weighted GT Loss (0.0 / 1.0 -> disabled)
+  boundary_loss_weight: 0.0
+  boundary_kernel: 5
+  tiny_obj_loss_boost: 1.0
+  tiny_obj_area_thresh: 0.025
   # Multi-scale video Feature KD (1x1 Conv + LayerNorm projectors kept outside student weights)
   feat_weight: 1.5
   feat_schedule: cosine
@@ -174,8 +181,11 @@ train:
   muon_ns_steps: 5
   muon_precond: none
   muon_rms_scale: 0.2
+  muon_scale_mode: spectral
+  muon_mup_d_ref: 768
   muon_include_conv1x1: false
   muon_include_siren_kernels: false
+  adamw_cautious: false
   lr_schedule: cosine
   wsd_decay_frac: 0.35
   wsd_decay_type: cosine

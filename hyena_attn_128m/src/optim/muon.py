@@ -48,6 +48,242 @@ _NS_PRECOND_ALIASES: Dict[str, str] = {
     "turbo_aol": "aol",
 }
 
+_MUON_SCALE_MODE_ALIASES: Dict[str, str] = {
+    "spectral": "spectral",
+    "moonlight": "spectral",
+    "rms": "spectral",
+    "mup": "mup",
+    "mup_anchored": "mup",
+    "mup_okls_anchored": "mup",
+    "spectral_mup": "mup",
+}
+
+
+def normalize_muon_scale_mode(scale_mode: Optional[str] = "spectral") -> str:
+    """Normalize Muon update scaling mode to `'spectral'` (legacy Moonlight) or `'mup'` (Dual-Width Spectral-muP)."""
+    key = "spectral" if scale_mode is None else str(scale_mode).strip().lower()
+    if key not in _MUON_SCALE_MODE_ALIASES:
+        raise ValueError(
+            f"Unsupported muon_scale_mode={scale_mode!r}; expected 'spectral' or 'mup'"
+        )
+    return _MUON_SCALE_MODE_ALIASES[key]
+
+
+def compute_muon_update_scale(
+    out_dim: int,
+    in_dim: int,
+    *,
+    rms_scale: float = 0.2,
+    scale_mode: str = "spectral",
+    mup_d_ref: int = 768,
+) -> float:
+    """Compute scalar Muon step-size multiplier for an `(out_dim, in_dim)` weight matrix.
+
+    - `'spectral'` (default): exact legacy Moonlight RMS-matched scaling `rms_scale * sqrt(max(out, in))`.
+    - `'mup'`: Dual-Width Spectral-muP scaling anchored at `mup_d_ref` (default `768`):
+        `rms_scale * sqrt(max(out, in)) * min(1, sqrt(out / in)) * min(2, sqrt(mup_d_ref / min(out, in)))`.
+      Compensates for multi-width pyramid stage scaling (`128 -> 256 -> 512 -> 768/896`), damps
+      wide fan-in FFN down-projections (`out < in`) by `sqrt(out / in)`, and preserves exact `1.0x`
+      LR transfer on square `mup_d_ref x mup_d_ref` core layers.
+    """
+    mode = normalize_muon_scale_mode(scale_mode)
+    o_dim = int(out_dim)
+    i_dim = int(in_dim)
+    if o_dim <= 0 or i_dim <= 0:
+        raise ValueError(f"out_dim and in_dim must be > 0, got ({out_dim}, {in_dim})")
+    base_max = float(rms_scale) * math.sqrt(float(max(o_dim, i_dim)))
+    if mode == "spectral":
+        return base_max
+    base = base_max * min(1.0, math.sqrt(float(o_dim) / float(i_dim)))
+    d_ref = int(mup_d_ref)
+    if d_ref > 0:
+        anchor = min(2.0, math.sqrt(float(d_ref) / float(min(o_dim, i_dim))))
+        return base * anchor
+    return base
+
+
+def _step_cautious_adamw_tensors(
+    p_list: List[torch.Tensor],
+    grads: List[torch.Tensor],
+    exp_avgs: List[torch.Tensor],
+    exp_avg_sqs: List[torch.Tensor],
+    state_steps: List[torch.Tensor],
+    *,
+    beta1: float,
+    beta2: float,
+    lr: float,
+    weight_decay: float,
+    eps: float,
+) -> None:
+    """Zero-extra-VRAM multi-tensor Cautious-AdamW step (Liang et al., arXiv:2411.16085).
+
+    Masks each coordinate update to where momentum aligns with the current gradient (`m * g > 0`)
+    and rescales by `1 / max(mean(mask), 1e-3)` on-device (zero D2H syncs, zero extra buffers),
+    preserving exact `{"step", "exp_avg", "exp_avg_sq"}` AdamW checkpoint compatibility.
+    """
+    if not p_list:
+        return
+
+    if weight_decay != 0.0 and lr != 0.0:
+        torch._foreach_mul_(p_list, 1.0 - lr * weight_decay)
+
+    step_vals: List[float] = []
+    for st in state_steps:
+        st.add_(1.0)
+        step_vals.append(float(st.item()))
+
+    torch._foreach_lerp_(exp_avgs, grads, 1.0 - beta1)
+    torch._foreach_mul_(exp_avg_sqs, beta2)
+    torch._foreach_addcmul_(exp_avg_sqs, grads, grads, value=1.0 - beta2)
+
+    uniform_step = all(sv == step_vals[0] for sv in step_vals)
+    dtype0 = p_list[0].dtype
+    use_foreach_mask = (
+        uniform_step
+        and (dtype0 in (torch.float32, torch.float64))
+        and all(p.numel() > 0 for p in p_list)
+    )
+    denoms = torch._foreach_sqrt(exp_avg_sqs)
+    if use_foreach_mask:
+        s0 = step_vals[0]
+        bc1 = 1.0 - (beta1 ** s0)
+        bc2_sqrt = math.sqrt(1.0 - (beta2 ** s0))
+        step_size = lr / bc1
+        torch._foreach_div_(denoms, bc2_sqrt)
+        torch._foreach_add_(denoms, eps)
+        updates = torch._foreach_div(exp_avgs, denoms)
+        # Fully vectorized multi-tensor cautious masking (zero per-tensor Python kernel loop,
+        # zero D2H syncs, exact bit-for-bit parity with `(m * g > 0)` + L1/numel mean scaling).
+        masks = torch._foreach_mul(exp_avgs, grads)
+        torch._foreach_sign_(masks)
+        torch._foreach_clamp_min_(masks, 0.0)
+        means = list(torch._foreach_norm(masks, ord=1))
+        inv_numels = [1.0 / float(p.numel()) for p in p_list]
+        torch._foreach_mul_(means, inv_numels)
+        torch._foreach_clamp_min_(means, 1e-3)
+        torch._foreach_reciprocal_(means)
+        torch._foreach_mul_(updates, masks)
+        torch._foreach_addcmul_(p_list, updates, means, value=-step_size)
+    elif uniform_step:
+        s0 = step_vals[0]
+        bc1 = 1.0 - (beta1 ** s0)
+        bc2_sqrt = math.sqrt(1.0 - (beta2 ** s0))
+        step_size = lr / bc1
+        torch._foreach_div_(denoms, bc2_sqrt)
+        torch._foreach_add_(denoms, eps)
+        updates = torch._foreach_div(exp_avgs, denoms)
+        for m, g, u in zip(exp_avgs, grads, updates):
+            if u.numel() == 0:
+                continue
+            if u.dtype in (torch.float16, torch.bfloat16):
+                mask = (((m > 0) & (g > 0)) | ((m < 0) & (g < 0))).to(dtype=u.dtype)
+            else:
+                mask = (m * g > 0).to(dtype=u.dtype)
+            scale = mask.mean(dtype=torch.float32).clamp_min(1e-3).reciprocal().to(dtype=u.dtype)
+            u.mul_(mask).mul_(scale)
+        torch._foreach_add_(p_list, updates, alpha=-step_size)
+    else:
+        for p, m, g, d, sv in zip(p_list, exp_avgs, grads, denoms, step_vals):
+            if p.numel() == 0:
+                continue
+            bc1 = 1.0 - (beta1 ** sv)
+            bc2_sqrt = math.sqrt(1.0 - (beta2 ** sv))
+            step_size = lr / bc1
+            u = m / (d / bc2_sqrt + eps)
+            if u.dtype in (torch.float16, torch.bfloat16):
+                mask = (((m > 0) & (g > 0)) | ((m < 0) & (g < 0))).to(dtype=u.dtype)
+            else:
+                mask = (m * g > 0).to(dtype=u.dtype)
+            scale = mask.mean(dtype=torch.float32).clamp_min(1e-3).reciprocal().to(dtype=u.dtype)
+            u.mul_(mask).mul_(scale)
+            p.add_(u, alpha=-step_size)
+
+
+class CautiousAdamW(Optimizer):
+    """Standalone zero-extra-VRAM Cautious-AdamW optimizer (Liang et al., arXiv:2411.16085).
+
+    Uses identical `{"step", "exp_avg", "exp_avg_sq"}` state tensors to `torch.optim.AdamW`.
+    """
+
+    def __init__(
+        self,
+        params: Iterable[Dict[str, Any]] | Iterable[nn.Parameter],
+        lr: float = 1e-3,
+        betas: Tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+    ) -> None:
+        if float(lr) < 0.0:
+            raise ValueError(f"Invalid learning rate: {lr}")
+        if float(eps) < 0.0:
+            raise ValueError(f"Invalid epsilon value: {eps}")
+        if not (0.0 <= float(betas[0]) < 1.0):
+            raise ValueError(f"Invalid beta parameter at index 0: {betas[0]}")
+        if not (0.0 <= float(betas[1]) < 1.0):
+            raise ValueError(f"Invalid beta parameter at index 1: {betas[1]}")
+        if float(weight_decay) < 0.0:
+            raise ValueError(f"Invalid weight_decay value: {weight_decay}")
+        defaults = dict(
+            lr=float(lr),
+            betas=(float(betas[0]), float(betas[1])),
+            eps=float(eps),
+            weight_decay=float(weight_decay),
+        )
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure: Optional[Callable[[], Any]] = None) -> Any:
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            wd = float(group["weight_decay"])
+            beta1, beta2 = group.get("betas", (0.9, 0.999))
+            eps = float(group.get("eps", 1e-8))
+
+            subgroups: Dict[Tuple[torch.device, torch.dtype], List[torch.Tensor]] = {}
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                if p.grad.is_sparse:
+                    raise RuntimeError("CautiousAdamW does not support sparse gradients")
+                subgroups.setdefault((p.device, p.dtype), []).append(p)
+
+            for (_dev, _dtype), p_list in subgroups.items():
+                grads: List[torch.Tensor] = []
+                exp_avgs: List[torch.Tensor] = []
+                exp_avg_sqs: List[torch.Tensor] = []
+                state_steps: List[torch.Tensor] = []
+                for p in p_list:
+                    grads.append(p.grad)
+                    state = self.state[p]
+                    if len(state) == 0:
+                        state["step"] = torch.zeros((), dtype=torch.float32, device="cpu")
+                        state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                        state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                    elif state["step"].device.type != "cpu":
+                        state["step"] = state["step"].cpu()
+                    exp_avgs.append(state["exp_avg"])
+                    exp_avg_sqs.append(state["exp_avg_sq"])
+                    state_steps.append(state["step"])
+
+                _step_cautious_adamw_tensors(
+                    p_list,
+                    grads,
+                    exp_avgs,
+                    exp_avg_sqs,
+                    state_steps,
+                    beta1=float(beta1),
+                    beta2=float(beta2),
+                    lr=lr,
+                    weight_decay=wd,
+                    eps=eps,
+                )
+        return loss
+
 
 def normalize_ns_precond(ns_precond: Optional[str] = "none") -> str:
     """Normalize Step-0 Newton-Schulz preconditioner mode to `'none'`, `'aol'`, or `'specnorm'`."""
@@ -269,8 +505,11 @@ def build_muon_param_groups(
     muon_ns_steps: int = 5,
     muon_precond: str = "none",
     muon_rms_scale: float = 0.2,
+    muon_scale_mode: str = "spectral",
+    muon_mup_d_ref: int = 768,
     adamw_betas: Tuple[float, float] = (0.9, 0.999),
     adamw_eps: float = 1e-8,
+    adamw_cautious: bool = False,
 ) -> List[Dict[str, Any]]:
     """Partition student + projector parameters cleanly into Muon and Aux-AdamW param groups.
 
@@ -285,6 +524,9 @@ def build_muon_param_groups(
             f"muon_nesterov_alpha must be finite and >= 0.0, got {muon_nesterov_alpha}"
         )
     eff_precond = normalize_ns_precond(muon_precond)
+    eff_scale_mode = normalize_muon_scale_mode(muon_scale_mode)
+    if int(muon_mup_d_ref) < 0:
+        raise ValueError(f"muon_mup_d_ref must be >= 0, got {muon_mup_d_ref}")
     eff_muon_lr = float(lr) if muon_lr is None else float(muon_lr)
     eff_muon_wd = float(weight_decay) if muon_weight_decay is None else float(muon_weight_decay)
 
@@ -341,6 +583,8 @@ def build_muon_param_groups(
                 "ns_steps": int(muon_ns_steps),
                 "ns_precond": eff_precond,
                 "rms_scale": float(muon_rms_scale),
+                "scale_mode": eff_scale_mode,
+                "mup_d_ref": int(muon_mup_d_ref),
                 "eps": 1e-7,
             }
         )
@@ -355,6 +599,7 @@ def build_muon_param_groups(
                 "is_projector": is_proj,
                 "betas": (float(adamw_betas[0]), float(adamw_betas[1])),
                 "eps": float(adamw_eps),
+                "cautious": bool(adamw_cautious),
             }
         )
     return param_groups
@@ -383,9 +628,12 @@ class MuonWithAuxAdamW(Optimizer):
         ns_steps: int = 5,
         ns_precond: str = "none",
         rms_scale: float = 0.2,
+        scale_mode: str = "spectral",
+        mup_d_ref: int = 768,
         betas: Tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
         fused_adamw: bool = True,
+        adamw_cautious: bool = False,
     ) -> None:
         eff_nesterov_alpha = float(nesterov_alpha)
         if not math.isfinite(eff_nesterov_alpha) or eff_nesterov_alpha < 0.0:
@@ -393,6 +641,9 @@ class MuonWithAuxAdamW(Optimizer):
                 f"nesterov_alpha must be finite and >= 0.0, got {nesterov_alpha}"
             )
         eff_precond = normalize_ns_precond(ns_precond)
+        eff_scale_mode = normalize_muon_scale_mode(scale_mode)
+        if int(mup_d_ref) < 0:
+            raise ValueError(f"mup_d_ref must be >= 0, got {mup_d_ref}")
         defaults: Dict[str, Any] = dict(
             lr=float(lr),
             base_lr=float(lr),
@@ -405,8 +656,11 @@ class MuonWithAuxAdamW(Optimizer):
             ns_steps=int(ns_steps),
             ns_precond=eff_precond,
             rms_scale=float(rms_scale),
+            scale_mode=eff_scale_mode,
+            mup_d_ref=int(mup_d_ref),
             betas=(float(betas[0]), float(betas[1])),
             eps=float(eps),
+            cautious=bool(adamw_cautious),
         )
         super().__init__(params, defaults)
         for group in self.param_groups:
@@ -416,6 +670,11 @@ class MuonWithAuxAdamW(Optimizer):
                     raise ValueError(f"nesterov_alpha must be finite and >= 0.0, got {ga}")
                 group["nesterov_alpha"] = ga
                 group["ns_precond"] = normalize_ns_precond(group.get("ns_precond", "none"))
+                group["scale_mode"] = normalize_muon_scale_mode(group.get("scale_mode", "spectral"))
+                if int(group.get("mup_d_ref", 768)) < 0:
+                    raise ValueError(f"mup_d_ref must be >= 0, got {group.get('mup_d_ref')}")
+            else:
+                group["cautious"] = bool(group.get("cautious", adamw_cautious))
         self.fused_adamw = bool(fused_adamw)
 
     def param_count_summary(self) -> Dict[str, int]:
@@ -449,6 +708,8 @@ class MuonWithAuxAdamW(Optimizer):
         ns_steps = int(group.get("ns_steps", 5))
         ns_precond = normalize_ns_precond(group.get("ns_precond", "none"))
         rms_scale = float(group.get("rms_scale", 0.2))
+        scale_mode = normalize_muon_scale_mode(group.get("scale_mode", "spectral"))
+        mup_d_ref = int(group.get("mup_d_ref", 768))
         eps = float(group.get("eps", 1e-7))
 
         # Collect active parameters grouped by device for fused _foreach_ momentum updates
@@ -531,7 +792,13 @@ class MuonWithAuxAdamW(Optimizer):
                     ns_precond=ns_precond,
                 )
 
-            eff_scale = rms_scale * math.sqrt(float(max(out_dim, in_dim)))
+            eff_scale = compute_muon_update_scale(
+                out_dim=out_dim,
+                in_dim=in_dim,
+                rms_scale=rms_scale,
+                scale_mode=scale_mode,
+                mup_d_ref=mup_d_ref,
+            )
             step_alpha = -lr * eff_scale
 
             # Cast stacked tensor once (1 kernel) instead of N individual casts, then unbind + fused add!
@@ -551,6 +818,7 @@ class MuonWithAuxAdamW(Optimizer):
         wd = float(group["weight_decay"])
         beta1, beta2 = group.get("betas", (0.9, 0.999))
         eps = float(group.get("eps", 1e-8))
+        cautious = bool(group.get("cautious", False))
 
         # Partition by (device, dtype) so fused AdamW always sees uniform CUDA device/dtype tensors
         subgroups: Dict[Tuple[torch.device, torch.dtype], List[torch.Tensor]] = {}
@@ -562,7 +830,7 @@ class MuonWithAuxAdamW(Optimizer):
             subgroups.setdefault((p.device, p.dtype), []).append(p)
 
         for (dev, _dtype), p_list in subgroups.items():
-            use_fused = bool(self.fused_adamw) and (dev.type == "cuda")
+            use_fused = (not cautious) and bool(self.fused_adamw) and (dev.type == "cuda")
             grads: List[torch.Tensor] = []
             exp_avgs: List[torch.Tensor] = []
             exp_avg_sqs: List[torch.Tensor] = []
@@ -587,28 +855,42 @@ class MuonWithAuxAdamW(Optimizer):
                 exp_avg_sqs.append(state["exp_avg_sq"])
                 state_steps.append(state["step"])
 
-            _adamw_functional.adamw(
-                p_list,
-                grads,
-                exp_avgs,
-                exp_avg_sqs,
-                max_exp_avg_sqs,
-                state_steps,
-                foreach=(not use_fused),
-                capturable=False,
-                differentiable=False,
-                fused=use_fused,
-                grad_scale=None,
-                found_inf=None,
-                has_complex=False,
-                amsgrad=False,
-                beta1=float(beta1),
-                beta2=float(beta2),
-                lr=lr,
-                weight_decay=wd,
-                eps=eps,
-                maximize=False,
-            )
+            if cautious:
+                _step_cautious_adamw_tensors(
+                    p_list,
+                    grads,
+                    exp_avgs,
+                    exp_avg_sqs,
+                    state_steps,
+                    beta1=float(beta1),
+                    beta2=float(beta2),
+                    lr=lr,
+                    weight_decay=wd,
+                    eps=eps,
+                )
+            else:
+                _adamw_functional.adamw(
+                    p_list,
+                    grads,
+                    exp_avgs,
+                    exp_avg_sqs,
+                    max_exp_avg_sqs,
+                    state_steps,
+                    foreach=(not use_fused),
+                    capturable=False,
+                    differentiable=False,
+                    fused=use_fused,
+                    grad_scale=None,
+                    found_inf=None,
+                    has_complex=False,
+                    amsgrad=False,
+                    beta1=float(beta1),
+                    beta2=float(beta2),
+                    lr=lr,
+                    weight_decay=wd,
+                    eps=eps,
+                    maximize=False,
+                )
 
     @torch.no_grad()
     def step(self, closure: Optional[Callable[[], Any]] = None) -> Any:
@@ -647,7 +929,10 @@ def build_muon_optimizer(
     muon_ns_steps: int = 5,
     muon_precond: str = "none",
     muon_rms_scale: float = 0.2,
+    muon_scale_mode: str = "spectral",
+    muon_mup_d_ref: int = 768,
     fused_adamw: bool = True,
+    adamw_cautious: bool = False,
 ) -> MuonWithAuxAdamW:
     """Build a ready-to-train `MuonWithAuxAdamW` optimizer for student + optional projectors."""
     groups = build_muon_param_groups(
@@ -670,6 +955,9 @@ def build_muon_optimizer(
         muon_ns_steps=muon_ns_steps,
         muon_precond=muon_precond,
         muon_rms_scale=muon_rms_scale,
+        muon_scale_mode=muon_scale_mode,
+        muon_mup_d_ref=muon_mup_d_ref,
+        adamw_cautious=adamw_cautious,
     )
     return MuonWithAuxAdamW(
         groups,
@@ -681,5 +969,8 @@ def build_muon_optimizer(
         ns_steps=muon_ns_steps,
         ns_precond=muon_precond,
         rms_scale=muon_rms_scale,
+        scale_mode=muon_scale_mode,
+        mup_d_ref=muon_mup_d_ref,
         fused_adamw=fused_adamw,
+        adamw_cautious=adamw_cautious,
     )

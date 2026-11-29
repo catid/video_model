@@ -267,3 +267,61 @@ All 4 Wave-12 upgrades are **100% opt-in and backward-compatible** (`tiny_zoom_p
 | **`r11_vit5_s8_hhha_srv`** + **`HMM-Bayes`** | HMM | `63.32%` (`-0.09`, flk `-0.0032`) | **`45.56%` (`+0.26`, flk `-0.0032`)** | `67.92%` (`+0.01`) | `63.26%` (`+0.12`) | **`63.85%` (`+0.37`)** | **`58.93%` (`+0.06`)** | **`60.78%` (`+0.13`)** | `0.19–1.18 ms/fr` |
 
 - **Takeaway**: Zero-shot `HMM-Bayes` is **net positive on 4/5 datasets and BOTH aggregates (`+0.04` to `+0.13 pp` 5-ds, up to `+0.26 pp` MOSE & `+0.37 pp` AutoLabel-v2, `-0.0032` flicker)** even on uncalibrated R10/R11 checkpoints, at `< 1.2 ms/frame` overhead. Pairing `--eval-hmm-bayes` with `--empty-max-logit-weight 0.30` in Round 12 directly calibrates absent-frame emission logits for even larger occlusion gains.
+
+---
+
+## 8. Wave 13 Distillation, Data & Optimizer Upgrades — Verified Benchmarks (`cashew` & `work`, Blackwell)
+
+All 3 Wave-13 upgrades are **100% opt-in and backward-compatible** (`boundary_loss_weight=0.0`, `boundary_kernel=5`, `tiny_obj_loss_boost=1.0`, `tiny_obj_area_thresh=0.025`, `temporal_stride_mix=false`, `muon_scale_mode=spectral`, `muon_mup_d_ref=768`, `adamw_cautious=false`), verified by **`50/50` Blackwell GPU pytest PASS** (`13/13` `test_wave13_distill.py` + `13/13` `test_wave12_distill.py` + `24/24` `test_distill_stack.py` in `62.02s` on `work` GPU 0, `0` skipped, `0` failed).
+
+### 8.1 Boundary-Band + Small-Object-Weighted GT Loss (`src/losses/distill_loss.py`)
+- **Flags**: `--boundary-loss-weight` (default `0.0`), `--boundary-kernel` (odd `>=3`, default `5`), `--tiny-obj-loss-boost` (default `1.0`), `--tiny-obj-area-thresh` (default `0.025`).
+- **Design**:
+  - **Morphological Contour Band**: Computes `band = clamp(max_pool2d(y, k) - (-max_pool2d(-y, k)), 0, 1)` under `no_grad()`, intersects strictly with non-void/non-prompt pixels (`band_valid = band * vp_f`), restricts strictly to visible objects with non-empty valid contour (`is_vis_obj & (band_pix_count >= 1.0)`), and computes `0.5 * (BCE_band + SoftDice_band)` normalized by `vm_w.sum().clamp_min(1.0)` (anti-Dirac scaling; exact `0.0` prompt/void/absent/full-frame gradient; exposed as `loss_boundary` in `metrics.jsonl` and logs).
+  - **Small-Object Inverse-Area Boost**: Bounded inverse-sqrt weight `w_obj = clamp(sqrt(thresh / area_frac), 1.0, tiny_obj_loss_boost)` strictly on visible supervised targets (`1.0` on absent/large targets), applied uniformly via `vm_w = vm * w_obj` across Soft-Dice, BCE, Aux-1/8 Dice, and Boundary-Band losses.
+- **Measured `HardVOSLoss` Overhead (`cashew` GPU 0, `bf16`, `B=4, T=8, K=3, 384×640`, 5 warmup + 25 timed)**: `10.458 ms` → `13.837 ms` (**`+3.38 ms/step`**, `+0.33%` of full step time).
+
+### 8.2 Multi-Stride Temporal Sampling (`src/data/vos_dataset.py`)
+- **Flag**: `--temporal-stride-mix` (`data.temporal_stride_mix`, default `false`).
+- **Design**: When `false`, consumes `0` extra RNG draws with bit-identical legacy indices. When `true`, uniformly selects eligible `(stride, valid_anchors)` over `{1, 2, 3, 4}` fitting inside video length `n` (auto-flipping direction on late-entry clips so `indices[0] in non_empty` holds 100% of the time with zero tail-clamping repeats whenever `n >= t`, plus monotonic max-coverage fallback for `n < t`). Covers `8–29` frames per `T=8` clip.
+
+### 8.3 Vectorized `_foreach_` `Cautious-AdamW` + Dual-Width Spectral-μP Muon (`src/optim/muon.py`, `src/train_distill.py`)
+- **Flags**: `--muon-scale-mode spectral|mup` (default `spectral`), `--muon-mup-d-ref` (default `768`), `--adamw-cautious` (default `false`, wired into BOTH Muon Aux-AdamW AND standalone `--optimizer adamw` via `CautiousAdamW`).
+- **Dual-Width Spectral-μP (`mup`, `d_ref=768`)**: `rms_scale * sqrt(max(out, in)) * min(1, sqrt(out / in)) * min(2, sqrt(d_ref / min(out, in)))` — exact `1.000×` LR transfer on `768×768` core layers, width-invariant across `256..896` pyramid stages, `2.0×`-capped Stage-0 `128×128` lift, and `0.5×` damping on `768×3072` FFN down-projections.
+- **Zero-Extra-VRAM Vectorized `_foreach_` `Cautious-AdamW` (`arXiv:2411.16085`)**:
+  - Replaces naive per-tensor Python loop (`+29.3 ms/step` across `797` Aux-AdamW tensors!) with pure multi-tensor `_foreach_` kernels (`_foreach_mul` → `_foreach_sign_` → `_foreach_clamp_min_` → `_foreach_norm(ord=1)` → `_foreach_addcmul_`) with **exact `0.000e+00` bit-for-bit parity**, **`0` D2H syncs** (CPU `step` scalar), **`0` extra state buffers** (`{"step", "exp_avg", "exp_avg_sq"}`, bidirectional `AdamW <-> CautiousAdamW` checkpoint interop), and underflow-proof sign masking for `fp16`/`bf16`.
+  - **Measured Optimizer Microbenchmark (`work` Blackwell GPU 0, `include_conv1x1=True`, 5 warmup + 30 timed)**:
+
+| Model | `scale_mode` | `adamw_cautious` | `opt_ms / step` | Delta vs Baseline | Extra State Keys |
+|---|---|---|---:|---:|---|
+| `vid_vit5_s8_corr16_128m` | `spectral` | `False` (`fused`) | `17.537 ms` | — | `[]` |
+| `vid_vit5_s8_corr16_128m` | `mup` | `False` (`fused`) | `17.765 ms` | **`+0.228 ms` (`+0.02%`/step)** | `[]` |
+| `vid_vit5_s8_corr16_128m` | `mup` | `True` (`_foreach_`) | **`17.884 ms`** | **`+0.347 ms` (`+0.03%`/step, `84×` less than naive loop!)** | `[]` |
+| `vid_hgha_corr16_128m` | `spectral` | `False` (`fused`) | `15.361 ms` | — | `[]` |
+| `vid_hgha_corr16_128m` | `mup` | `False` (`fused`) | `15.542 ms` | **`+0.181 ms` (`+0.02%`/step)** | `[]` |
+| `vid_hgha_corr16_128m` | `mup` | `True` (`_foreach_`) | **`15.877 ms`** | **`+0.516 ms` (`+0.05%`/step)** | `[]` |
+
+### 8.4 Full 2-GPU Blackwell DDP Regional-Compile Verification (`cashew` & `work`)
+- **2-GPU `cashew` DDP (`eff_bs=8`, `384×640`, `T=8`, `Muon+conv1x1`, Regional Compile, 4 warmup + 10 timed steps, Wave-13 = `mup + cautious + bnd=0.30(k=5) + tiny_boost=2.0`)**:
+
+| Model | Mode | Mean `ms/step` | Overhead | `clips/s` | Peak VRAM | Steady Recompiles | NaNs | DDP Param / State Diff | `loss_boundary` |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|
+| `vid_vit5_s8_corr16_128m` | Wave-12 Baseline | `1028.08 ms` | — | `7.78 c/s` | `65.91G` | `0` | `0` | `0.00e+00 / 0.00e+00` | `0.0000` |
+| `vid_vit5_s8_corr16_128m` | **Wave-13 Full** | **`1035.47 ms`** | **`+7.39 ms` (`+0.72%`)** | **`7.73 c/s`** | `66.55G` | **`0`** | **`0`** | **`0.00e+00 / 0.00e+00`** | `0.5456` |
+| `vid_hgha_corr16_128m` | Wave-12 Baseline | `1004.27 ms` | — | `7.97 c/s` | `65.30G` | `0` | `0` | `0.00e+00 / 0.00e+00` | `0.0000` |
+| `vid_hgha_corr16_128m` | **Wave-13 Full** | **`1016.23 ms`** | **`+11.96 ms` (`+1.19%`)** | **`7.87 c/s`** | **`64.98G`** | **`0`** | **`0`** | **`0.00e+00 / 0.00e+00`** | `0.5453` |
+
+- **2-GPU `work` Real-Data + Real-SAM-2.1 E2E Regional-Compile Smoke** (`vid_vit5_s8_corr16_128m`, `train_distill_v2_clips.json`, `384×640`, `bs=4×1`, `stop=0.65`, `--temporal-stride-mix --boundary-loss-weight 0.30 --tiny-obj-loss-boost 2.0 --muon-scale-mode mup --adamw-cautious`, `16` steps): **`0` NaNs**, **`0` steady recompiles** (`38` dynamo frames, exact match to R12), **`69.22G` peak VRAM** (vs R12 `69.08G`), `S1 6.7–6.8 → S2 8.6 c/s` (`7.27 c/s` blended), clean post-`0.65` teacher drop (`loss_feat=0.0000`, `loss_boundary=0.6105`), all Wave-13 fields persisted in `summary.json`/`metrics.jsonl`.
+
+### 8.5 Bonus Zero-Shot `--eval-hmm-bayes` (`stay=0.80, gamma=0.50`) Read-Only 5-Dataset A/B on Round-12 Champions
+- Single-pass paired raw vs zero-shot `HMM-Bayes` eval (`0` val tuning, strictly read-only to `/home/catid/distill_vos_env/scratch_w13_eval/`):
+
+| R12 Champion (Host, `emp` Training) | Mode | DAVIS-17 | MOSE-dev | YTVOS-19 | AutoLabel-v1 | AutoLabel-v2 | **3-std Mean** | **5-ds Mean** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`#1 r12_vit5_s8_corr16_super_ws`** (`work`, `swa_90`, **`emp=0.30`**) | Raw | `67.88%` | `49.86%` | `73.89%` | `70.42%` | `70.50%` | `63.87%` | `66.51%` |
+| **`#1 r12_vit5_s8_corr16_super_ws`** + `HMM-Bayes` | HMM | `67.55%` (`-0.33`) | `49.52%` (`-0.34`) | `73.67%` (`-0.22`) | `70.39%` (`-0.03`) | `70.51%` (`+0.01`) | `63.58%` (`-0.30`) | `66.33%` (`-0.18`) |
+| **`#2 r12_hgha_corr16_srv`** (`cashew`, `swa_85`, **`emp=0.0`**) | Raw | `66.47%` | `50.43%` | `73.40%` | `70.57%` | `69.55%` | `63.43%` | `66.08%` |
+| **`#2 r12_hgha_corr16_srv`** + **`HMM-Bayes`** | HMM | **`66.63%` (`+0.16`)** | `50.35%` (`-0.08`) | `73.31%` (`-0.09`) | `70.58%` (`+0.01`) | **`69.82%` (`+0.27`)** | `63.43%` (`-0.00`) | **`66.14%` (`+0.05`)** |
+
+- **Scientific Takeaway**: Zero-shot `HMM-Bayes` (`gamma=0.50`) consistently helps **uncalibrated (`emp=0.0`)** checkpoints (`+0.04` to `+0.13 pp` 5-ds across R10/R11/R12, including `+0.16 pp` DAVIS & `+0.27 pp` AL-v2 on `#2 r12_hgha_corr16_srv`), whereas stacking it on top of an **already-calibrated (`emp=0.30`)** checkpoint (`#1 r12_vit5_s8_corr16_super_ws`) double-suppresses borderline detections (`-0.18 pp` 5-ds / `-0.30 pp` 3-std). Treat `emp=0.30` and `HMM-Bayes (gamma=0.50)` as mutually exclusive alternatives, and keep `eval.hmm_bayes=false` for primary leaderboard continuity.
+

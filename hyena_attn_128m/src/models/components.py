@@ -18,6 +18,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .base_vos import compute_other_masks, soft_aggregate_logits
+
 
 def _gn_groups(channels: int, max_groups: int = 16) -> int:
     for g in (max_groups, 8, 4, 2, 1):
@@ -552,6 +554,180 @@ class SharedHighResMaskDecoder(nn.Module):
         x = F.interpolate(x, size=(h4, w4), mode="bilinear", align_corners=False)
         x = self.up4_conv(torch.cat([x, p4_exp], dim=1))
         logits_4 = self.out_head(x)
+
+        logits_full = F.interpolate(logits_4, size=out_hw, mode="bilinear", align_corners=False)
+        return logits_full.reshape(b, k, out_hw[0], out_hw[1]), aux8
+
+
+def _safe_l2_normalize(x: torch.Tensor, dim: int, eps_sq: float = 1e-12) -> torch.Tensor:
+    """Smooth, 100% NaN-proof L2 normalization (exact 0.0 backward gradient even at x == 0)."""
+    return x * torch.rsqrt(x.square().sum(dim=dim, keepdim=True) + eps_sq)
+
+
+def _masked_proto_cosine(
+    emb_b_c_hw: torch.Tensor,
+    w_bk_hw: torch.Tensor,
+    eps_mass: float = 1e-3,
+) -> torch.Tensor:
+    """Compute per-object `O(HW)` cosine similarity `[B*K, 1, H, W]` against weighted prototype.
+
+    Returns exact zeros for objects with negligible mass (`sum(w) <= eps_mass`, e.g. empty/unseen).
+    """
+    b, c, h, w = emb_b_c_hw.shape
+    k = w_bk_hw.shape[1]
+    hw = h * w
+    emb_flat = emb_b_c_hw.reshape(b, c, hw).contiguous()  # [B, C, HW]
+    w_flat = w_bk_hw.reshape(b, k, hw).contiguous()       # [B, K, HW]
+
+    mass = w_flat.sum(dim=-1, keepdim=True)               # [B, K, 1]
+    has_mass = mass > eps_mass
+    denom = mass.clamp_min(1e-4)
+
+    # [B, K, HW] @ [B, HW, C] -> [B, K, C]
+    proto = torch.bmm(w_flat, emb_flat.transpose(1, 2).contiguous()) / denom
+    proto = _safe_l2_normalize(proto, dim=-1)
+    proto = torch.where(has_mass, proto, torch.zeros_like(proto)).contiguous()
+
+    # [B, K, C] @ [B, C, HW] -> [B, K, HW]
+    sim = torch.bmm(proto, emb_flat).reshape(b * k, 1, h, w)
+    return sim
+
+
+class IterCorr2PassMaskDecoder(SharedHighResMaskDecoder):
+    """Wave-13 2-Pass Prototype & s4/s8 Edge-Competition Mask Decoder (subclass of SharedHighResMaskDecoder).
+
+    0 duplicate state_dict keys, automatic regional-compile fusion inside `student.mask_decoder`,
+    0B extra streaming state, +0.140M params, and exact 0.00e+00 Step-0 warm-start parity from
+    any `SharedHighResMaskDecoder` checkpoint thanks to zero-initialized `refine_gamma`.
+    """
+
+    accepts_competition_masks: bool = True
+    PROTO_EDGE_CHANNELS: int = 11
+
+    def __init__(
+        self,
+        mem_dim: int = 256,
+        p8_dim: int = 256,
+        p4_dim: int = 128,
+        proto8_dim: int = 64,
+        proto4_dim: int = 48,
+    ) -> None:
+        super().__init__(mem_dim=mem_dim, p8_dim=p8_dim, p4_dim=p4_dim)
+        self.proto8_dim = int(proto8_dim)
+        self.proto4_dim = int(proto4_dim)
+
+        self.proto_proj_8 = nn.Sequential(
+            nn.Conv2d(p8_dim, self.proto8_dim, kernel_size=1, bias=False),
+            LayerNorm2d(self.proto8_dim),
+        )
+        self.proto_proj_4 = nn.Sequential(
+            nn.Conv2d(p4_dim, self.proto4_dim, kernel_size=1, bias=False),
+            LayerNorm2d(self.proto4_dim),
+        )
+        self.refiner_4 = nn.Sequential(
+            nn.Conv2d(64 + self.PROTO_EDGE_CHANNELS, 64, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(64), 64),
+            nn.GELU(),
+            ResBlock2D(64),
+        )
+        self.refine_head = nn.Conv2d(64, 1, kernel_size=1)
+        self.refine_head.weight._no_muon = True  # type: ignore[attr-defined]
+        self.refine_gamma = nn.Parameter(torch.tensor(0.0))
+        self.refine_gamma._no_weight_decay = True  # type: ignore[attr-defined]
+        self.refine_gamma._no_muon = True  # type: ignore[attr-defined]
+
+    def forward(
+        self,
+        readout: torch.Tensor,
+        f16: torch.Tensor,
+        p8: torch.Tensor,
+        p4: torch.Tensor,
+        out_hw: Tuple[int, int],
+        return_aux: bool = False,
+        valid_objects: Optional[torch.Tensor] = None,
+        seen_objects: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        b, k, c16, h16, w16 = readout.shape
+        bk = b * k
+
+        # --- Pass 1: Standard High-Res Decode to s4 ---
+        r_flat = readout.reshape(bk, c16, h16, w16).contiguous()
+        f16_exp = f16.unsqueeze(1).expand(b, k, c16, h16, w16).reshape(bk, c16, h16, w16).contiguous()
+        x = self.in_fuse(torch.cat([r_flat, f16_exp], dim=1))
+
+        h8, w8 = p8.shape[-2:]
+        p8_exp = p8.unsqueeze(1).expand(b, k, p8.shape[1], h8, w8).reshape(bk, p8.shape[1], h8, w8).contiguous()
+        x = F.interpolate(x, size=(h8, w8), mode="bilinear", align_corners=False)
+        x = self.up8_conv(torch.cat([x, p8_exp], dim=1))
+        aux8 = self.aux_head_8(x).reshape(b, k, h8, w8) if return_aux else None
+
+        h4, w4 = p4.shape[-2:]
+        p4_exp = p4.unsqueeze(1).expand(b, k, p4.shape[1], h4, w4).reshape(bk, p4.shape[1], h4, w4).contiguous()
+        x = F.interpolate(x, size=(h4, w4), mode="bilinear", align_corners=False)
+        x4 = self.up4_conv(torch.cat([x, p4_exp], dim=1))
+        coarse_4 = self.out_head(x4)  # [BK, 1, H4, W4]
+
+        # --- Pass 2: Multi-Object Edge Competition + s8/s4 O(HW) Prototype Matching ---
+        coarse_bk4 = coarse_4.reshape(b, k, h4, w4)
+        if valid_objects is None:
+            valid_obj = torch.ones((b, k), dtype=torch.bool, device=readout.device)
+        else:
+            valid_obj = valid_objects.to(dtype=torch.bool, device=readout.device)
+        if seen_objects is None:
+            seen_obj = valid_obj
+        else:
+            seen_obj = seen_objects.to(dtype=torch.bool, device=readout.device) & valid_obj
+
+        agg_4 = soft_aggregate_logits(coarse_bk4.float(), valid_objects=valid_obj, seen_objects=seen_obj)
+        probs_4 = torch.softmax(agg_4, dim=1)[:, 1:]          # [B, K, H4, W4] FP32
+        other_4 = compute_other_masks(probs_4, seen_obj)      # [B, K, H4, W4] FP32
+
+        p_self_bk = probs_4.reshape(bk, 1, h4, w4)
+        p_other_bk = other_4.reshape(bk, 1, h4, w4)
+        ent_4 = 4.0 * p_self_bk * (1.0 - p_self_bk)
+        norm_coarse = coarse_4.float().clamp(-8.0, 8.0) / 8.0
+
+        # s4 L2-normalized appearance descriptors + FG / Global-BG / 5x5 Local-Ring-BG prototypes
+        e4 = _safe_l2_normalize(self.proto_proj_4(p4).float(), dim=1).contiguous()
+        bg_pure_4 = (1.0 - probs_4 - other_4).clamp(0.0, 1.0)
+        dilated_4 = F.max_pool2d(p_self_bk, kernel_size=5, stride=1, padding=2).reshape(b, k, h4, w4)
+        ring_bg_4 = (dilated_4 - probs_4).clamp(0.0, 1.0) * (1.0 - other_4).clamp(0.0, 1.0)
+
+        sim_fg_4 = _masked_proto_cosine(e4, probs_4)
+        sim_bg_4 = _masked_proto_cosine(e4, bg_pure_4)
+        sim_ring_4 = _masked_proto_cosine(e4, ring_bg_4)
+        margin_4 = sim_fg_4 - sim_ring_4
+
+        # s8 L2-normalized appearance descriptors + FG / Global-BG prototypes -> upsample to s4
+        e8 = _safe_l2_normalize(self.proto_proj_8(p8).float(), dim=1).contiguous()
+        probs_8 = F.interpolate(p_self_bk, size=(h8, w8), mode="area").reshape(b, k, h8, w8)
+        other_8 = F.interpolate(p_other_bk, size=(h8, w8), mode="area").reshape(b, k, h8, w8)
+        bg_pure_8 = (1.0 - probs_8 - other_8).clamp(0.0, 1.0)
+
+        sim_fg_8 = F.interpolate(_masked_proto_cosine(e8, probs_8), size=(h4, w4), mode="bilinear", align_corners=False)
+        sim_bg_8 = F.interpolate(_masked_proto_cosine(e8, bg_pure_8), size=(h4, w4), mode="bilinear", align_corners=False)
+        margin_8 = sim_fg_8 - sim_bg_8
+
+        proto_edge = torch.cat(
+            [
+                sim_fg_8,
+                sim_bg_8,
+                margin_8,
+                sim_fg_4,
+                sim_bg_4,
+                sim_ring_4,
+                margin_4,
+                p_self_bk,
+                p_other_bk,
+                ent_4,
+                norm_coarse,
+            ],
+            dim=1,
+        ).to(dtype=x4.dtype)  # [BK, 11, H4, W4]
+
+        ref_feat = self.refiner_4(torch.cat([x4, proto_edge], dim=1))
+        delta_4 = self.refine_head(ref_feat)
+        logits_4 = coarse_4 + self.refine_gamma.to(dtype=coarse_4.dtype) * delta_4
 
         logits_full = F.interpolate(logits_4, size=out_hw, mode="bilinear", align_corners=False)
         return logits_full.reshape(b, k, out_hw[0], out_hw[1]), aux8

@@ -53,7 +53,7 @@ from src.optim.eval_utils import (
     evaluate_multi_ema_manifest,
     get_vos_dataset_classes,
 )
-from src.optim.muon import build_muon_optimizer
+from src.optim.muon import CautiousAdamW, build_muon_optimizer
 
 _FORBIDDEN_PREFIXES = ("/tmp", "/var/tmp", "/scratch")
 
@@ -847,10 +847,13 @@ def _build_optimizer(
     muon_ns_steps: int = 5,
     muon_precond: str = "none",
     muon_rms_scale: float = 0.2,
+    muon_scale_mode: str = "spectral",
+    muon_mup_d_ref: int = 768,
     muon_include_conv1x1: bool = False,
     muon_include_siren_kernels: bool = False,
+    adamw_cautious: bool = False,
 ) -> torch.optim.Optimizer:
-    """Create Fused AdamW or Muon+AuxAdamW with strict no-WD grouping and optional LR scales."""
+    """Create Fused/Cautious AdamW or Muon+AuxAdamW with strict no-WD grouping and optional LR scales."""
     opt_kind = str(optimizer_name or "adamw").lower().strip()
     if opt_kind == "muon":
         return build_muon_optimizer(
@@ -872,7 +875,10 @@ def _build_optimizer(
             muon_ns_steps=muon_ns_steps,
             muon_precond=muon_precond,
             muon_rms_scale=muon_rms_scale,
+            muon_scale_mode=muon_scale_mode,
+            muon_mup_d_ref=muon_mup_d_ref,
             fused_adamw=bool(fused) and (device.type == "cuda"),
+            adamw_cautious=bool(adamw_cautious),
         )
     if opt_kind != "adamw":
         raise ValueError(f"Unsupported train.optimizer={optimizer_name!r}; expected 'adamw' or 'muon'")
@@ -928,6 +934,8 @@ def _build_optimizer(
         {"params": params, "lr": g_lr, "weight_decay": g_wd, "base_lr": g_lr, "is_projector": is_proj}
         for (g_lr, g_wd, is_proj), params in groups.items()
     ]
+    if adamw_cautious:
+        return CautiousAdamW(param_groups, betas=(0.9, 0.999), eps=1e-8)
     use_fused = bool(fused) and (device.type == "cuda")
     try:
         return torch.optim.AdamW(param_groups, betas=(0.9, 0.999), eps=1e-8, fused=use_fused)
@@ -1444,6 +1452,9 @@ def main() -> None:
     parser.add_argument("--muon-momentum", type=float, default=None, help="Muon Nesterov momentum beta (default 0.95)")
     parser.add_argument("--muon-precond", type=str, default=None, help="Muon Step-0 NS preconditioner: none | aol | specnorm")
     parser.add_argument("--muon-nesterov-alpha", type=float, default=None, help="Zero-buffer MARS-alpha lookahead (default 1.0; 0.50 for MARS-alpha)")
+    parser.add_argument("--muon-scale-mode", type=str, default=None, help="Muon aspect/width scaling: spectral | mup (default spectral)")
+    parser.add_argument("--muon-mup-d-ref", type=int, default=None, help="Dual-width Spectral-muP anchor dim (default 768)")
+    parser.add_argument("--adamw-cautious", action="store_true", help="Enable zero-extra-VRAM Cautious-AdamW masking (Liang et al. 2024)")
     parser.add_argument("--muon-include-conv1x1", type=int, default=None, help="Include hidden 1x1 Conv2d in Muon (0|1)")
     parser.add_argument("--lr-schedule", type=str, default=None, help="LR schedule: cosine | wsd")
     parser.add_argument("--wsd-decay-frac", type=float, default=None, help="WSD trailing decay fraction (e.g. 0.35)")
@@ -1462,10 +1473,15 @@ def main() -> None:
     parser.add_argument("--logit-min-ratio", type=float, default=None)
     parser.add_argument("--drop-path-rate", type=float, default=None)
     parser.add_argument("--max-stride", type=int, default=None, help="Max temporal frame sampling stride")
+    parser.add_argument("--temporal-stride-mix", action="store_true", help="Enable opt-in multi-stride mixture {1,2,3,4} preserving frame-0 visibility")
     parser.add_argument("--tiny-zoom-prob", type=float, default=None, help="Opt-in tiny-target 1.35-1.80x zoom-in prob (default 0.0)")
     parser.add_argument("--random-occlude-prob", type=float, default=None, help="GPU non-prompt frame occlusion prob")
     parser.add_argument("--empty-max-logit-weight", type=float, default=None, help="Opt-in empty-frame max-logit calibration weight (default 0.0)")
     parser.add_argument("--empty-max-logit-margin", type=float, default=None, help="Empty-frame max-logit softplus margin (default 1.0)")
+    parser.add_argument("--boundary-loss-weight", type=float, default=None, help="Opt-in morphological boundary-band GT loss weight (default 0.0)")
+    parser.add_argument("--boundary-kernel", type=int, default=None, help="Morphological boundary-band odd kernel size (default 5)")
+    parser.add_argument("--tiny-obj-loss-boost", type=float, default=None, help="Opt-in small-object (<2.5%% area) GT loss boost cap (default 1.0)")
+    parser.add_argument("--tiny-obj-area-thresh", type=float, default=None, help="Small-object area threshold for loss boost (default 0.025)")
     parser.add_argument("--eval-hmm-bayes", action="store_true", help="Enable zero-train-cost HMM-Bayes temporal gating at evaluation")
     parser.add_argument("--hmm-stay-prob", type=float, default=None, help="HMM-Bayes self-transition stay_prob (default 0.80)")
     parser.add_argument("--hmm-gamma", type=float, default=None, help="HMM-Bayes probability-product exponent gamma (default 0.50)")
@@ -1541,6 +1557,12 @@ def main() -> None:
         cfg["train"]["muon_precond"] = str(args.muon_precond)
     if args.muon_nesterov_alpha is not None:
         cfg["train"]["muon_nesterov_alpha"] = float(args.muon_nesterov_alpha)
+    if args.muon_scale_mode is not None:
+        cfg["train"]["muon_scale_mode"] = str(args.muon_scale_mode)
+    if args.muon_mup_d_ref is not None:
+        cfg["train"]["muon_mup_d_ref"] = int(args.muon_mup_d_ref)
+    if args.adamw_cautious:
+        cfg["train"]["adamw_cautious"] = True
     if args.muon_include_conv1x1 is not None:
         cfg["train"]["muon_include_conv1x1"] = bool(args.muon_include_conv1x1)
     if args.lr_schedule is not None:
@@ -1577,6 +1599,8 @@ def main() -> None:
         cfg["model"]["drop_path_rate"] = float(args.drop_path_rate)
     if args.max_stride is not None:
         cfg["data"]["max_stride"] = int(args.max_stride)
+    if args.temporal_stride_mix:
+        cfg["data"]["temporal_stride_mix"] = True
     if args.tiny_zoom_prob is not None:
         cfg["data"]["tiny_zoom_prob"] = float(args.tiny_zoom_prob)
     if args.random_occlude_prob is not None:
@@ -1585,6 +1609,14 @@ def main() -> None:
         cfg["loss"]["empty_max_logit_weight"] = float(args.empty_max_logit_weight)
     if args.empty_max_logit_margin is not None:
         cfg["loss"]["empty_max_logit_margin"] = float(args.empty_max_logit_margin)
+    if args.boundary_loss_weight is not None:
+        cfg["loss"]["boundary_loss_weight"] = float(args.boundary_loss_weight)
+    if args.boundary_kernel is not None:
+        cfg["loss"]["boundary_kernel"] = int(args.boundary_kernel)
+    if args.tiny_obj_loss_boost is not None:
+        cfg["loss"]["tiny_obj_loss_boost"] = float(args.tiny_obj_loss_boost)
+    if args.tiny_obj_area_thresh is not None:
+        cfg["loss"]["tiny_obj_area_thresh"] = float(args.tiny_obj_area_thresh)
     if args.eval_hmm_bayes:
         cfg["eval"]["hmm_bayes"] = True
     if args.hmm_stay_prob is not None:
@@ -1835,10 +1867,18 @@ def main() -> None:
     eff_muon_momentum = float(t_cfg.get("muon_momentum", 0.95))
     eff_muon_precond = str(t_cfg.get("muon_precond", "none")).lower().strip()
     eff_muon_nesterov_alpha = float(t_cfg.get("muon_nesterov_alpha", 1.0))
+    eff_muon_scale_mode = str(t_cfg.get("muon_scale_mode", "spectral")).lower().strip()
+    eff_muon_mup_d_ref = int(t_cfg.get("muon_mup_d_ref", 768))
+    eff_adamw_cautious = bool(t_cfg.get("adamw_cautious", False))
+    temporal_stride_mix = bool(d_cfg.get("temporal_stride_mix", False))
     tiny_zoom_prob = float(d_cfg.get("tiny_zoom_prob", 0.0))
     empty_max_logit_weight = float(l_cfg.get("empty_max_logit_weight", 0.0))
     empty_max_logit_margin = float(l_cfg.get("empty_max_logit_margin", 1.0))
     empty_topk_pixels = int(l_cfg.get("empty_topk_pixels", 1024))
+    boundary_loss_weight = float(l_cfg.get("boundary_loss_weight", 0.0))
+    boundary_kernel = int(l_cfg.get("boundary_kernel", 5))
+    tiny_obj_loss_boost = float(l_cfg.get("tiny_obj_loss_boost", 1.0))
+    tiny_obj_area_thresh = float(l_cfg.get("tiny_obj_area_thresh", 0.025))
     eval_hmm_bayes = bool(e_cfg.get("hmm_bayes", False))
     hmm_stay_prob = float(e_cfg.get("hmm_stay_prob", 0.80))
     hmm_gamma = float(e_cfg.get("hmm_gamma", 0.50))
@@ -1899,8 +1939,16 @@ def main() -> None:
         w12_parts: List[str] = []
         if tiny_zoom_prob > 0.0:
             w12_parts.append(f"tiny_zoom={tiny_zoom_prob:g}")
+        if temporal_stride_mix:
+            w12_parts.append("stride_mix=1")
         if empty_max_logit_weight > 0.0:
             w12_parts.append(f"empty_w={empty_max_logit_weight:g}(m={empty_max_logit_margin:g})")
+        if boundary_loss_weight > 0.0:
+            w12_parts.append(f"bnd_w={boundary_loss_weight:g}(k={boundary_kernel})")
+        if tiny_obj_loss_boost > 1.0:
+            w12_parts.append(f"tiny_boost={tiny_obj_loss_boost:g}")
+        if eff_adamw_cautious:
+            w12_parts.append("cautious_adamw=1")
         if eval_hmm_bayes:
             w12_parts.append(f"hmm_bayes(s={hmm_stay_prob:g},g={hmm_gamma:g})")
         w12_str = (" " + " ".join(w12_parts)) if w12_parts else ""
@@ -1940,17 +1988,20 @@ def main() -> None:
         muon_ns_steps=int(t_cfg.get("muon_ns_steps", 5)),
         muon_precond=eff_muon_precond,
         muon_rms_scale=float(t_cfg.get("muon_rms_scale", 0.2)),
+        muon_scale_mode=eff_muon_scale_mode,
+        muon_mup_d_ref=eff_muon_mup_d_ref,
         muon_include_conv1x1=bool(t_cfg.get("muon_include_conv1x1", False)),
         muon_include_siren_kernels=bool(t_cfg.get("muon_include_siren_kernels", False)),
+        adamw_cautious=eff_adamw_cautious,
     )
     if is_main and optimizer_name == "muon" and hasattr(optimizer, "param_count_summary"):
         msum = optimizer.param_count_summary()
         print(
             f"[distill] Muon partition: muon={msum['muon_params']/1e6:.2f}M ({msum['muon_tensors']} tensors, "
             f"muon_lr={eff_muon_lr:.2e}, muon_wd={eff_muon_wd:g}, mom={eff_muon_momentum:g}, "
-            f"precond={eff_muon_precond}, alpha={eff_muon_nesterov_alpha:g}), "
+            f"precond={eff_muon_precond}, alpha={eff_muon_nesterov_alpha:g}, scale={eff_muon_scale_mode}), "
             f"aux_adamw={msum['adamw_params']/1e6:.2f}M ({msum['adamw_tensors']} tensors, "
-            f"adamw_lr={eff_adamw_lr:.2e}, adamw_wd={eff_adamw_wd:g})"
+            f"adamw_lr={eff_adamw_lr:.2e}, adamw_wd={eff_adamw_wd:g}, cautious={eff_adamw_cautious})"
         )
 
     # 5. Modular Distillation Loss Suite
@@ -1966,6 +2017,10 @@ def main() -> None:
         empty_max_logit_weight=empty_max_logit_weight,
         empty_max_logit_margin=empty_max_logit_margin,
         empty_topk_pixels=empty_topk_pixels,
+        boundary_loss_weight=boundary_loss_weight,
+        boundary_kernel=boundary_kernel,
+        tiny_obj_loss_boost=tiny_obj_loss_boost,
+        tiny_obj_area_thresh=tiny_obj_area_thresh,
         feat_weight=float(l_cfg.get("feat_weight", 1.0)),
         feat_schedule=str(l_cfg.get("feat_schedule", "cosine")),
         feat_min_ratio=float(l_cfg.get("feat_min_ratio", 0.2)),
@@ -2123,6 +2178,12 @@ def main() -> None:
         elif tiny_zoom_prob > 0.0:
             raise TypeError(
                 "data.tiny_zoom_prob > 0 requested, but VOSTrainClipDataset does not support tiny_zoom_prob"
+            )
+        if "temporal_stride_mix" in ds_sig:
+            ds_kwargs["temporal_stride_mix"] = temporal_stride_mix
+        elif temporal_stride_mix:
+            raise TypeError(
+                "data.temporal_stride_mix=True requested, but VOSTrainClipDataset does not support temporal_stride_mix"
             )
         ds = VOSTrainClipDataset(**ds_kwargs)
         samp = (
@@ -2328,6 +2389,7 @@ def main() -> None:
     running_dice_t = torch.zeros((), device=device, dtype=torch.float64)
     running_bce_t = torch.zeros((), device=device, dtype=torch.float64)
     running_empty_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_boundary_t = torch.zeros((), device=device, dtype=torch.float64)
     running_feat_t = torch.zeros((), device=device, dtype=torch.float64)
     running_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
     running_s8_feat_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -2553,6 +2615,7 @@ def main() -> None:
         step_dice_t = torch.zeros((), device=device, dtype=torch.float64)
         step_bce_t = torch.zeros((), device=device, dtype=torch.float64)
         step_empty_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_boundary_t = torch.zeros((), device=device, dtype=torch.float64)
         step_feat_t = torch.zeros((), device=device, dtype=torch.float64)
         step_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
         step_s8_feat_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -2660,6 +2723,7 @@ def main() -> None:
             step_dice_t.add_(loss_dict["loss_dice"].detach().double(), alpha=inv_ga)
             step_bce_t.add_(loss_dict["loss_bce"].detach().double(), alpha=inv_ga)
             step_empty_t.add_(loss_dict["loss_empty"].detach().double(), alpha=inv_ga)
+            step_boundary_t.add_(loss_dict["loss_boundary"].detach().double(), alpha=inv_ga)
             step_feat_t.add_(loss_dict["loss_feat"].detach().double(), alpha=inv_ga)
             step_aux_feat_t.add_(loss_dict["loss_aux_feat"].detach().double(), alpha=inv_ga)
             step_s8_feat_t.add_(loss_dict["loss_s8_feat"].detach().double(), alpha=inv_ga)
@@ -2687,6 +2751,7 @@ def main() -> None:
             running_dice_t.add_(step_dice_t)
             running_bce_t.add_(step_bce_t)
             running_empty_t.add_(step_empty_t)
+            running_boundary_t.add_(step_boundary_t)
             running_feat_t.add_(step_feat_t)
             running_aux_feat_t.add_(step_aux_feat_t)
             running_s8_feat_t.add_(step_s8_feat_t)
@@ -2831,6 +2896,7 @@ def main() -> None:
                 "loss_dice": round(float(running_dice_t.item()) / denom, 5),
                 "loss_bce": round(float(running_bce_t.item()) / denom, 5),
                 "loss_empty": round(float(running_empty_t.item()) / denom, 5),
+                "loss_boundary": round(float(running_boundary_t.item()) / denom, 5),
                 "loss_feat": round(float(running_feat_t.item()) / denom, 5),
                 "loss_aux_feat": round(float(running_aux_feat_t.item()) / denom, 5),
                 "loss_s8_feat": round(float(running_s8_feat_t.item()) / denom, 5),
@@ -2852,9 +2918,10 @@ def main() -> None:
                 aux_log = f" auxf={rec['loss_aux_feat']:.4f}" if had_aux_teacher else ""
                 s8_log = f" s8f={rec['loss_s8_feat']:.4f}" if s8_projector is not None else ""
                 emp_log = f" emp={rec['loss_empty']:.4f}" if empty_max_logit_weight > 0.0 else ""
+                bnd_log = f" bnd={rec['loss_boundary']:.4f}" if boundary_loss_weight > 0.0 else ""
                 print(
                     f"[step {global_step:6d} | {budget_str} | S{cur_stage}] "
-                    f"loss={rec['loss']:.4f} (gt={rec['loss_gt']:.4f}{emp_log} feat={rec['loss_feat']:.4f}{aux_log}{s8_log} "
+                    f"loss={rec['loss']:.4f} (gt={rec['loss_gt']:.4f}{emp_log}{bnd_log} feat={rec['loss_feat']:.4f}{aux_log}{s8_log} "
                     f"lkd={rec['loss_logit_kd']:.4f} aff={rec['loss_affinity']:.4f}) "
                     f"lr={cur_lr:.2e} gn={last_grad_norm:.2f} {it_s:.2f} it/s ({clips_s:.1f} clips/s) "
                     f"vram={peak_gb:.1f}G"
@@ -2865,6 +2932,7 @@ def main() -> None:
             running_dice_t.zero_()
             running_bce_t.zero_()
             running_empty_t.zero_()
+            running_boundary_t.zero_()
             running_feat_t.zero_()
             running_aux_feat_t.zero_()
             running_s8_feat_t.zero_()
@@ -2881,6 +2949,7 @@ def main() -> None:
             running_dice_t.zero_()
             running_bce_t.zero_()
             running_empty_t.zero_()
+            running_boundary_t.zero_()
             running_feat_t.zero_()
             running_aux_feat_t.zero_()
             running_s8_feat_t.zero_()
@@ -3215,7 +3284,10 @@ def main() -> None:
             "muon_momentum": None if optimizer_name != "muon" else eff_muon_momentum,
             "muon_precond": None if optimizer_name != "muon" else eff_muon_precond,
             "muon_nesterov_alpha": None if optimizer_name != "muon" else eff_muon_nesterov_alpha,
+            "muon_scale_mode": None if optimizer_name != "muon" else eff_muon_scale_mode,
+            "muon_mup_d_ref": None if optimizer_name != "muon" else eff_muon_mup_d_ref,
             "muon_include_conv1x1": None if optimizer_name != "muon" else bool(t_cfg.get("muon_include_conv1x1", False)),
+            "adamw_cautious": eff_adamw_cautious,
             "lr_schedule": lr_schedule,
             "wsd_decay_frac": round(wsd_decay_frac, 4),
             "wsd_decay_type": wsd_decay_type,
@@ -3253,10 +3325,15 @@ def main() -> None:
             "logit_schedule": str(l_cfg.get("logit_schedule", "constant")),
             "logit_min_ratio": float(l_cfg.get("logit_min_ratio", 0.0)),
             "max_stride": int(d_cfg.get("max_stride", 5)),
+            "temporal_stride_mix": temporal_stride_mix,
             "tiny_zoom_prob": round(tiny_zoom_prob, 4),
             "random_occlude_prob": round(random_occlude_prob, 4),
             "empty_max_logit_weight": round(empty_max_logit_weight, 4),
             "empty_max_logit_margin": round(empty_max_logit_margin, 4),
+            "boundary_loss_weight": round(boundary_loss_weight, 4),
+            "boundary_kernel": boundary_kernel,
+            "tiny_obj_loss_boost": round(tiny_obj_loss_boost, 4),
+            "tiny_obj_area_thresh": round(tiny_obj_area_thresh, 4),
             "eval_hmm_bayes": eval_hmm_bayes,
             "hmm_stay_prob": round(hmm_stay_prob, 4),
             "hmm_gamma": round(hmm_gamma, 4),

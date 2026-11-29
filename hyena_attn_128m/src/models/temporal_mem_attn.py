@@ -1586,15 +1586,27 @@ class MemoryBankAttentionPropagatorCorr16(MemoryBankAttentionPropagator):
             sensory_after_prompt = sensory_cand.reshape(b, k, d, h16, w16)
 
         # 4. High-Res Mask Decoding + Multi-Object Bayes Soft-Aggregation
-        obj_logits, aux_obj_8 = mask_decoder(
-            readout=readout,
-            f16=f16,
-            p8=p8,
-            p4=p4,
-            out_hw=out_hw,
-            return_aux=return_aux,
-        )
         new_seen = m_st.has_seen | hp_mask
+        if getattr(mask_decoder, "accepts_competition_masks", False):
+            obj_logits, aux_obj_8 = mask_decoder(
+                readout=readout,
+                f16=f16,
+                p8=p8,
+                p4=p4,
+                out_hw=out_hw,
+                return_aux=return_aux,
+                valid_objects=valid_objects,
+                seen_objects=new_seen,
+            )
+        else:
+            obj_logits, aux_obj_8 = mask_decoder(
+                readout=readout,
+                f16=f16,
+                p8=p8,
+                p4=p4,
+                out_hw=out_hw,
+                return_aux=return_aux,
+            )
         logits = soft_aggregate_logits(obj_logits, valid_objects=valid_objects, seen_objects=new_seen)
         aux_logits_8 = (
             soft_aggregate_logits(aux_obj_8, valid_objects=valid_objects, seen_objects=new_seen)

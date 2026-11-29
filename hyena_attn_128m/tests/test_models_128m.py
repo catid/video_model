@@ -24,7 +24,11 @@ from src.models import (
     WAVE7_DISTILL_ARCH_NAMES,
     WAVE11_DISTILL_ARCH_NAMES,
     WAVE12_DISTILL_ARCH_NAMES,
+    WAVE13_DISTILL_ARCH_NAMES,
+    CausalSTGatedDeltaNetBlock,
     DistillProjectorHead,
+    IterCorr2PassMaskDecoder,
+    SharedHighResMaskDecoder,
     build_distill_vos_model,
     tensor_tree_nbytes,
 )
@@ -36,6 +40,7 @@ NEXTGEN_ARCHS = (
     + WAVE7_DISTILL_ARCH_NAMES
     + WAVE11_DISTILL_ARCH_NAMES
     + WAVE12_DISTILL_ARCH_NAMES
+    + WAVE13_DISTILL_ARCH_NAMES
 )
 
 
@@ -54,12 +59,13 @@ def _iter_state_tensors(obj):
 
 
 def test_all_6_models_parameter_matched_128m():
-    """Verify backward-compatible 6-arch baseline + Wave-6/7/11/12 registries and 128M ± 2% (125.5M–130.5M) param matching."""
+    """Verify backward-compatible 6-arch baseline + Wave-6/7/11/12/13 registries and 128M ± 2% (125.5M–130.5M) param matching."""
     assert len(DISTILL_ARCH_NAMES) == 6
     assert len(WAVE6_DISTILL_ARCH_NAMES) == 4
     assert len(WAVE7_DISTILL_ARCH_NAMES) == 2
     assert len(WAVE11_DISTILL_ARCH_NAMES) == 3
     assert len(WAVE12_DISTILL_ARCH_NAMES) == 4
+    assert len(WAVE13_DISTILL_ARCH_NAMES) == 3
     assert (
         SUPPORTED_DISTILL_ARCH_NAMES
         == DISTILL_ARCH_NAMES
@@ -67,6 +73,7 @@ def test_all_6_models_parameter_matched_128m():
         + WAVE7_DISTILL_ARCH_NAMES
         + WAVE11_DISTILL_ARCH_NAMES
         + WAVE12_DISTILL_ARCH_NAMES
+        + WAVE13_DISTILL_ARCH_NAMES
     )
     counts = {}
     for arch in SUPPORTED_DISTILL_ARCH_NAMES:
@@ -666,7 +673,8 @@ def test_mose_worst_case_k20_zero_oom(arch: str):
         "vid_vit5_hhha_memv2_128m",
         "vid_vit5_hhha_multitap_memv2_128m",
     )
-    + WAVE12_DISTILL_ARCH_NAMES,
+    + WAVE12_DISTILL_ARCH_NAMES
+    + WAVE13_DISTILL_ARCH_NAMES,
 )
 def test_mose_long_video_t500_k10_constant_vram_zero_oom(arch: str):
     """Verify MOSE ultra-long T=500, K=10 @ 480x854 runs with O(1) constant VRAM (zero leak) and finite logits."""
@@ -891,8 +899,8 @@ def test_wave7_muon_partitioning_zero_leaks(arch: str):
     assert 0.85 <= frac <= 0.93, f"{arch} Muon fraction {frac*100:.2f}% outside expected [85%, 93%]"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Wave-11/12 multi-resolution shape test")
-@pytest.mark.parametrize("arch", WAVE11_DISTILL_ARCH_NAMES + WAVE12_DISTILL_ARCH_NAMES)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Wave-11/12/13 multi-resolution shape test")
+@pytest.mark.parametrize("arch", WAVE11_DISTILL_ARCH_NAMES + WAVE12_DISTILL_ARCH_NAMES + WAVE13_DISTILL_ARCH_NAMES)
 def test_wave11_stage2_highres_448x768_t12_and_1080p_shapes(arch: str):
     """Wave-11 Gate: verify 384x640, Stage-2 448x768 (fwd+bwd), T=12 (>window_t=8), and 1080p streaming 0-OOM & finite."""
     model = None
@@ -1268,6 +1276,412 @@ def test_wave12_gdn2_multi_model_bf16_streaming_t50_regression():
                     del model
                 gc.collect()
                 torch.cuda.empty_cache()
+
+
+# ---------------------------------------------------------------------------
+# Wave-13 Tests: ViT5-S8 Tri-Hybrid (H-G-H-A w/ Reg Readout) + IterCorr2Pass
+# ---------------------------------------------------------------------------
+
+
+def test_wave13_gdn2_reg_readout_parity_recall_contiguity_and_zero_graph_breaks(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Wave-13 G_st register query-only readout: spatial write isolation, T=14 recall, <1e-5 parity, contiguity & 0 GB."""
+    import torch.nn.functional as F
+
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.manual_seed(1301)
+        blk = CausalSTGatedDeltaNetBlock(dim=64, num_heads=4, ref_hw=(8, 10), gate_rank=8, mlp_ratio=2.0).to(DEVICE).eval()
+        with torch.no_grad():
+            blk.ls1.fill_(0.25)
+            blk.ls2.fill_(0.25)
+
+        b, t, h, w, c, r_cnt = 2, 10, 9, 11, 64, 4  # non-ref non-divisible spatial shape
+        x = torch.randn(b, t, h, w, c, device=DEVICE)
+        regs = torch.randn(b, t, r_cnt, c, device=DEVICE)
+
+        # (a) Register perturbations MUST NOT alter spatial S_t or spatial output (exact 0.0)
+        regs_pert = regs + torch.randn_like(regs) * 3.0
+        with torch.no_grad():
+            ox_none, rr_none = blk.forward_clip(x, regs=None)
+            ox1, or1 = blk.forward_clip(x, regs=regs)
+            ox2, or2 = blk.forward_clip(x, regs=regs_pert)
+            assert rr_none is None and or1 is not None and or2 is not None
+            assert (ox_none - ox1).abs().max().item() == 0.0
+            assert (ox1 - ox2).abs().max().item() == 0.0
+            assert (or1 - or2).abs().max().item() > 1e-3
+
+        # (b) Strict causality + infinite-horizon T=14 recall (> W_t=8) for BOTH spatial tokens and registers
+        x14 = torch.randn(1, 14, 7, 9, c, device=DEVICE)
+        r14 = torch.randn(1, 14, r_cnt, c, device=DEVICE)
+        x14_t0 = x14.clone()
+        x14_t0[:, 0] += 2.0
+        x14_t6 = x14.clone()
+        x14_t6[:, 6] += 2.0
+        with torch.no_grad():
+            ox_a, or_a = blk.forward_clip(x14, regs=r14)
+            ox_t0, or_t0 = blk.forward_clip(x14_t0, regs=r14)
+            ox_t6, or_t6 = blk.forward_clip(x14_t6, regs=r14)
+            assert or_a is not None and or_t0 is not None and or_t6 is not None
+            assert (ox_a[:, :6] - ox_t6[:, :6]).abs().max().item() == 0.0
+            assert (or_a[:, :6] - or_t6[:, :6]).abs().max().item() == 0.0
+            assert (ox_a[:, 13] - ox_t0[:, 13]).abs().max().item() > 1e-6
+            assert (or_a[:, 13] - or_t0[:, 13]).abs().max().item() > 1e-6
+
+        # (c) IEEE FP32 clip==streaming parity (<1e-5) + runtime Blackwell contiguity assertion on EVERY matmul/4D linear
+        orig_matmul = torch.matmul
+        orig_linear = F.linear
+        mm_calls = 0
+
+        def _chk_mm(a_t, b_t, *args, **kwargs):
+            nonlocal mm_calls
+            mm_calls += 1
+            assert a_t.is_contiguous(), f"Non-contiguous LHS to matmul: {a_t.shape} {a_t.stride()}"
+            assert b_t.is_contiguous(), f"Non-contiguous RHS to matmul: {b_t.shape} {b_t.stride()}"
+            return orig_matmul(a_t, b_t, *args, **kwargs)
+
+        def _chk_lin(inp, weight, bias=None):
+            if inp.ndim >= 4:
+                assert inp.is_contiguous(), f"Non-contiguous >=4D F.linear: {inp.shape} {inp.stride()}"
+            return orig_linear(inp, weight, bias)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch, "matmul", _chk_mm)
+            mp.setattr(F, "linear", _chk_lin)
+            with torch.no_grad():
+                ox_c, or_c = blk.forward_clip(x, regs=regs)
+                st = blk.init_state(b, h, w, DEVICE, torch.float32)
+                sx_list, sr_list = [], []
+                for ti in range(t):
+                    sx_i, sr_i, st = blk.forward_step(x[:, ti], st, regs_frame=regs[:, ti])
+                    sx_list.append(sx_i)
+                    sr_list.append(sr_i)
+                ox_s = torch.stack(sx_list, dim=1)
+                or_s = torch.stack(sr_list, dim=1)
+        assert mm_calls > 0
+        assert (ox_c - ox_s).abs().max().item() < 1e-5
+        assert or_c is not None and (or_c - or_s).abs().max().item() < 1e-5
+
+        # (d) 0 graph breaks with active registers
+        torch._dynamo.reset()
+        expl = torch._dynamo.explain(blk.forward_clip)(x[:1, :4], regs[:1, :4])
+        assert expl.graph_break_count == 0, f"G_st RegBlock graph breaks: {expl.break_reasons}"
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
+
+
+def test_wave13_itercorr_decoder_invariance_edge_cases_contiguity_and_zero_graph_breaks(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Wave-13 IterCorr2PassMaskDecoder: 0.0 zero-gamma identity, padded/unseen invariance, edge cases, contiguity & 0 GB."""
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.manual_seed(1302)
+        base_dec = SharedHighResMaskDecoder(mem_dim=256, p8_dim=256, p4_dim=128).to(DEVICE).eval()
+        iter_dec = IterCorr2PassMaskDecoder(mem_dim=256, p8_dim=256, p4_dim=128).to(DEVICE).eval()
+        miss, unexp = iter_dec.load_state_dict(base_dec.state_dict(), strict=False)
+        assert unexp == []
+        assert all(
+            k.startswith(("proto_proj_8.", "proto_proj_4.", "refiner_4.", "refine_head.", "refine_gamma"))
+            for k in miss
+        ), f"Unexpected missing keys: {miss}"
+
+        # Non-divisible 66x102 -> s16=5x7, s8=9x13, s4=17x26
+        b, k, h, w = 2, 3, 66, 102
+        readout = torch.randn(b, k, 256, 5, 7, device=DEVICE)
+        f16 = torch.randn(b, 256, 5, 7, device=DEVICE)
+        p8 = torch.randn(b, 256, 9, 13, device=DEVICE)
+        p4 = torch.randn(b, 128, 17, 26, device=DEVICE)
+        valid = torch.tensor([[True, True, False], [True, False, False]], device=DEVICE)
+        seen = torch.tensor([[True, True, False], [True, False, False]], device=DEVICE)
+
+        # (a) Exact 0.00e+00 zero-gamma identity
+        with torch.no_grad():
+            b_out, b_aux = base_dec(readout, f16, p8, p4, (h, w), return_aux=True)
+            i_out, i_aux = iter_dec(
+                readout, f16, p8, p4, (h, w), return_aux=True, valid_objects=valid, seen_objects=seen
+            )
+            assert (b_out - i_out).abs().max().item() == 0.0
+            assert b_aux is not None and i_aux is not None and (b_aux - i_aux).abs().max().item() == 0.0
+
+        with torch.no_grad():
+            iter_dec.refine_gamma.fill_(0.25)
+
+        # (b) Exact padded-invalid and unseen-object invariance under +50 adversarial logits
+        with torch.no_grad():
+            out_k2, _ = iter_dec(
+                readout[:1, :2], f16[:1], p8[:1], p4[:1], (h, w),
+                valid_objects=torch.tensor([[True, True]], device=DEVICE),
+                seen_objects=torch.tensor([[True, True]], device=DEVICE),
+            )
+            r_adv = readout[:1].clone()
+            r_adv[:, 2] = 50.0
+            out_k3_inv, _ = iter_dec(
+                r_adv, f16[:1], p8[:1], p4[:1], (h, w),
+                valid_objects=torch.tensor([[True, True, False]], device=DEVICE),
+                seen_objects=torch.tensor([[True, True, False]], device=DEVICE),
+            )
+            out_k3_unseen, _ = iter_dec(
+                r_adv, f16[:1], p8[:1], p4[:1], (h, w),
+                valid_objects=torch.tensor([[True, True, True]], device=DEVICE),
+                seen_objects=torch.tensor([[True, True, False]], device=DEVICE),
+            )
+            assert (out_k2 - out_k3_inv[:, :2]).abs().max().item() < 1e-5
+            assert (out_k2 - out_k3_unseen[:, :2]).abs().max().item() < 1e-5
+
+        # (c) Adversarial edge cases (fwd + bwd finite, 0 NaNs even on all-unseen zero prototypes!)
+        iter_dec.train()
+        r_tiny = torch.full_like(readout, -6.0)
+        r_tiny[:, 0, :, 2, 3] = 10.0
+        cases = [
+            ("all_unseen", torch.zeros_like(readout), torch.zeros_like(p4), torch.ones((b, k), dtype=torch.bool, device=DEVICE), torch.zeros((b, k), dtype=torch.bool, device=DEVICE)),
+            ("all_one_full", torch.full_like(readout, 6.0), p4, torch.ones((b, k), dtype=torch.bool, device=DEVICE), torch.ones((b, k), dtype=torch.bool, device=DEVICE)),
+            ("tiny_1px", r_tiny, p4, valid, seen),
+            ("competing_k3", readout, p4, torch.ones((b, k), dtype=torch.bool, device=DEVICE), torch.ones((b, k), dtype=torch.bool, device=DEVICE)),
+        ]
+        for label, r_in, p4_in, v_in, s_in in cases:
+            iter_dec.zero_grad(set_to_none=True)
+            r_req = r_in.clone().detach().requires_grad_(True)
+            p4_req = p4_in.clone().detach().requires_grad_(True)
+            p8_req = p8.clone().detach().requires_grad_(True)
+            out, aux = iter_dec(r_req, f16, p8_req, p4_req, (h, w), return_aux=True, valid_objects=v_in, seen_objects=s_in)
+            assert torch.isfinite(out).all() and aux is not None and torch.isfinite(aux).all(), f"Non-finite fwd {label}"
+            (out.square().mean() + 0.1 * aux.square().mean()).backward()
+            assert torch.isfinite(r_req.grad).all() and torch.isfinite(p4_req.grad).all() and torch.isfinite(p8_req.grad).all()
+            for pname, p in iter_dec.named_parameters():
+                assert p.grad is not None and torch.isfinite(p.grad).all(), f"Bad grad {pname} on {label}"
+
+        # (d) Runtime Blackwell contiguity assertion on EVERY torch.bmm
+        iter_dec.eval()
+        orig_bmm = torch.bmm
+        bmm_calls = 0
+
+        def _chk_bmm(a_t, b_t, *args, **kwargs):
+            nonlocal bmm_calls
+            bmm_calls += 1
+            assert a_t.is_contiguous(), f"Non-contiguous LHS to bmm: {a_t.shape} {a_t.stride()}"
+            assert b_t.is_contiguous(), f"Non-contiguous RHS to bmm: {b_t.shape} {b_t.stride()}"
+            return orig_bmm(a_t, b_t, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch, "bmm", _chk_bmm)
+            with torch.no_grad():
+                iter_dec(readout, f16, p8, p4, (h, w), valid_objects=valid, seen_objects=seen)
+        assert bmm_calls >= 10
+
+        # (e) 0 graph breaks under torch._dynamo.explain
+        torch._dynamo.reset()
+        expl = torch._dynamo.explain(iter_dec.forward)(
+            readout[:1], f16[:1], p8[:1], p4[:1], (h, w), True, valid[:1], seen[:1]
+        )
+        assert expl.graph_break_count == 0, f"IterCorr2PassMaskDecoder graph breaks: {expl.break_reasons}"
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
+
+
+def test_wave13_warm_start_exact_zero_diff():
+    """Wave-13 warm-start parity: exact 0.00e+00 Step-0 diff from corr16 -> itercorr (both HHHA and HGHA)."""
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.manual_seed(1303)
+        b, t, k, h, w = 1, 3, 3, 66, 102
+        frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+        pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+        pmasks[0, 0, 0, 10:34, 14:44] = 1.0
+        pmasks[0, 1, 1, 24:54, 48:84] = 1.0
+        hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+        hp[0, 0, 0] = True
+        hp[0, 1, 1] = True
+        valid = torch.tensor([[True, True, False]], device=DEVICE, dtype=torch.bool)
+
+        for src_arch, dst_arch in (
+            ("vid_vit5_s8_corr16_128m", "vid_vit5_s8_itercorr_128m"),
+            ("vid_vit5_s8_hgha_corr16_128m", "vid_vit5_s8_hgha_itercorr_128m"),
+        ):
+            m_src = build_distill_vos_model(
+                src_arch, drop_path_rate=0.0, ref_hw=(64, 96), ref_t=4, window_t=4, max_recent_frames=2, mem_num_layers=2
+            ).to(DEVICE).eval()
+            m_dst = build_distill_vos_model(
+                dst_arch, drop_path_rate=0.0, ref_hw=(64, 96), ref_t=4, window_t=4, max_recent_frames=2, mem_num_layers=2
+            ).to(DEVICE).eval()
+            miss, unexp = m_dst.load_state_dict(m_src.state_dict(), strict=False)
+            assert unexp == [], f"{src_arch}->{dst_arch} unexpected keys: {unexp}"
+            assert len(miss) > 0 and all(
+                mk.startswith((
+                    "mask_decoder.proto_proj_8.",
+                    "mask_decoder.proto_proj_4.",
+                    "mask_decoder.refiner_4.",
+                    "mask_decoder.refine_head.",
+                    "mask_decoder.refine_gamma",
+                ))
+                for mk in miss
+            ), f"{src_arch}->{dst_arch} bad missing keys: {miss}"
+
+            with torch.no_grad():
+                o_src = m_src.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True, return_features=True)
+                o_dst = m_dst.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True, return_features=True)
+                for key in ("logits", "obj_logits", "aux_logits_8", "feat_4", "feat_8", "feat_16"):
+                    assert (o_src[key] - o_dst[key]).abs().max().item() == 0.0, f"{src_arch}->{dst_arch} diff on {key}"
+            del m_src, m_dst
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
+
+
+@pytest.mark.parametrize("arch", WAVE13_DISTILL_ARCH_NAMES)
+def test_wave13_two_step_grad_audit_and_muon_partitioning(arch: str):
+    """Wave-13 Gate: 0 Muon leaks (c1x1=F/T), 0 Step-1/2 None grads, active Step-1 refine_gamma & 100% Step-2 Wave-13 grads."""
+    from src.optim.muon import build_muon_param_groups, is_muon_parameter
+
+    torch.manual_seed(1304)
+    m = build_distill_vos_model(
+        arch, drop_path_rate=0.0, grad_checkpointing=True, ref_hw=(64, 96), ref_t=4, window_t=4, max_recent_frames=2, mem_num_layers=2
+    ).to(DEVICE).train()
+    proj = DistillProjectorHead(student_dims=STUDENT_FEATURE_DIMS, teacher_dims=(128, 256, 256)).to(DEVICE).train()
+
+    total_p = sum(p.numel() for p in m.parameters())
+    suspect = (
+        "refine_gamma", "refine_head", "refiner_4", "corr16.logit_scale", "corr16.dustbin",
+        "corr16.corr_q_gamma", "corr16.corr_out_gamma", "gate_down", "gate_up",
+        "salience_proj", "vis_proj", "d_skip", "reg_tokens", "stem_conv", "global_conv.kernel", "kernel_gen",
+    )
+    for inc_1x1 in (False, True):
+        muon_n = 0
+        leaks = []
+        for n, p in m.named_parameters():
+            if is_muon_parameter(n, p, include_conv1x1=inc_1x1):
+                muon_n += p.numel()
+                if any(tok in n for tok in suspect):
+                    leaks.append(n)
+        assert leaks == [], f"{arch} c1x1={inc_1x1} Muon leaks: {leaks}"
+        assert 0.88 <= (muon_n / total_p) <= 0.94
+
+    if isinstance(m.mask_decoder, IterCorr2PassMaskDecoder):
+        groups = build_muon_param_groups(m, include_conv1x1=True, weight_decay=0.05)
+        gp = m.mask_decoder.refine_gamma
+        found = [g for g in groups if any(p is gp for p in g["params"])]
+        assert len(found) == 1 and found[0]["use_muon"] is False and found[0]["weight_decay"] == 0.0
+
+    opt = torch.optim.AdamW(list(m.parameters()) + list(proj.parameters()), lr=1e-2)
+    b, t, k, h, w = 2, 4, 3, 66, 102
+    frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+    pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+    pmasks[0, 0, 0, 10:34, 14:44] = 1.0
+    pmasks[0, 2, 1, 24:54, 48:84] = 1.0
+    pmasks[1, 0, 0, 18:46, 30:72] = 1.0
+    hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+    hp[0, 0, 0] = True
+    hp[0, 2, 1] = True
+    hp[0, 0, 2] = True
+    hp[1, 0, 0] = True
+    valid = torch.tensor([[True, True, False], [True, False, False]], device=DEVICE, dtype=torch.bool)
+
+    def _step():
+        opt.zero_grad(set_to_none=True)
+        out = m.forward_clip(
+            frames, pmasks, hp, valid_objects=valid,
+            return_aux=True, return_features=True, return_mem_features=True,
+        )
+        p_out = proj({
+            "feat_4": out["feat_4"].flatten(0, 1),
+            "feat_8": out["feat_8"].flatten(0, 1),
+            "feat_16": out["feat_16"].flatten(0, 1),
+            "mem_feat_16": out["mem_feat_16"],
+        })
+        loss = (
+            out["logits"].float().square().mean()
+            + 0.2 * out["aux_logits_8"].float().square().mean()
+            + 0.1 * sum(v.float().square().mean() for v in p_out.values())
+        )
+        assert torch.isfinite(loss)
+        loss.backward()
+
+    _step()
+    assert [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None] == []
+    assert [n for n, p in m.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()] == []
+    if isinstance(m.mask_decoder, IterCorr2PassMaskDecoder):
+        assert m.mask_decoder.refine_gamma.grad.abs().item() > 0.0
+
+    opt.step()
+    _step()
+    assert [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None] == []
+    assert [n for n, p in m.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()] == []
+    active_prefixes = (
+        "mask_decoder.proto_proj_8.",
+        "mask_decoder.proto_proj_4.",
+        "mask_decoder.refiner_4.",
+        "mask_decoder.refine_head.",
+        "mask_decoder.refine_gamma",
+        "propagator.corr16.",
+        "backbone.reg_tokens",
+        "backbone.reg_to_patch.",
+    )
+    if "hgha" in arch:
+        active_prefixes = active_prefixes + ("backbone.blocks.1.", "backbone.blocks.5.", "backbone.blocks.9.", "backbone.blocks.13.")
+    zero_s2 = [
+        n for n, p in m.named_parameters()
+        if n.startswith(active_prefixes) and (p.grad is None or p.grad.abs().max().item() == 0.0)
+    ]
+    assert zero_s2 == [], f"{arch} Step-2 zero grads on active Wave-13 params: {zero_s2}"
+    del m, proj, opt
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for multi-model Blackwell bf16 streaming regression")
+def test_wave13_multi_model_bf16_streaming_t50_cublas_regression():
+    """Wave-13 Blackwell cuBLAS regression: consecutive T=50 bf16 128x128 streaming across all 3 Wave-13 models (active refine_gamma) has 0 cuBLAS faults & 0B drift."""
+    h, w, k = 128, 128, 2
+    for repeat in range(2):
+        for arch in WAVE13_DISTILL_ARCH_NAMES:
+            model = None
+            try:
+                torch.manual_seed(1350 + repeat)
+                model = build_distill_vos_model(arch, ref_hw=(384, 640), ref_t=8, window_t=8).to(DEVICE).eval()
+                if isinstance(model.mask_decoder, IterCorr2PassMaskDecoder):
+                    with torch.no_grad():
+                        model.mask_decoder.refine_gamma.fill_(0.25)
+                model.enable_static_filter_cache()
+                pm0 = torch.zeros(1, k, h, w, device=DEVICE, dtype=torch.bfloat16)
+                pm0[:, 0, 20:60, 20:60] = 1.0
+                pm0[:, 1, 64:108, 64:108] = 1.0
+                hp0 = torch.ones(1, k, device=DEVICE, dtype=torch.bool)
+                hp1 = torch.zeros(1, k, device=DEVICE, dtype=torch.bool)
+                valid = torch.ones(1, k, device=DEVICE, dtype=torch.bool)
+
+                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    st = model.init_streaming_state(1, k, h, w, DEVICE, torch.bfloat16)
+                    b0 = tensor_tree_nbytes(st)
+                    for step_t in range(50):
+                        frame = torch.randn(1, 3, h, w, device=DEVICE, dtype=torch.bfloat16)
+                        logits, _, st = model.streaming_step(
+                            frame, pm0 if step_t == 0 else None, hp0 if step_t == 0 else hp1, st, valid_objects=valid
+                        )
+                        assert torch.isfinite(logits).all(), f"{arch} rep={repeat} step={step_t} non-finite"
+                    torch.cuda.synchronize(DEVICE)
+                    assert tensor_tree_nbytes(st) == b0
+            finally:
+                if model is not None:
+                    del model
+                gc.collect()
+                torch.cuda.empty_cache()
+
 
 
 

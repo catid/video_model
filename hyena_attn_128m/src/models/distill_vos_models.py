@@ -27,6 +27,7 @@ import torch.nn as nn
 from .base_vos import BaseDistillVOS
 from .components import (
     HybridStemFPNNeck,
+    IterCorr2PassMaskDecoder,
     MultiTapSimpleFPNNeck,
     SharedFPNNeck,
     SharedHighResMaskDecoder,
@@ -88,6 +89,13 @@ WAVE12_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_hgha_corr16_128m",
 )
 
+# Wave 13 ViT5-S8 Tri-Hybrid (H-G-H-A w/ Reg Readout) + IterCorr2Pass Decoder (~128M ± 2%, strictly causal)
+WAVE13_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_s8_hgha_corr16_128m",
+    "vid_vit5_s8_itercorr_128m",
+    "vid_vit5_s8_hgha_itercorr_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     DISTILL_ARCH_NAMES
@@ -95,6 +103,7 @@ SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     + WAVE7_DISTILL_ARCH_NAMES
     + WAVE11_DISTILL_ARCH_NAMES
     + WAVE12_DISTILL_ARCH_NAMES
+    + WAVE13_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -185,16 +194,29 @@ class CausalVideoDistillVOS(BaseDistillVOS):
         max_recent_frames: int = 5,
         mem_num_layers: int = 4,
         propagator_version: str = "v1",
+        decoder_version: str = "v1",
     ) -> None:
         super().__init__()
         self.arch_name = arch_name
         self.is_isotropic = is_isotropic
         self.propagator_version = str(propagator_version)
+        self.decoder_version = str(decoder_version)
         self.backbone = backbone
         self.neck = neck
         self.feature_encoder = _VideoFeatureEncoder(backbone=backbone, neck=neck, is_isotropic=is_isotropic)
         self.mask_encoder = SharedMaskValueEncoder(mem_dim=mem_dim)
-        self.mask_decoder = SharedHighResMaskDecoder(mem_dim=mem_dim, p8_dim=p8_dim, p4_dim=p4_dim)
+        if self.decoder_version == "itercorr2":
+            self.mask_decoder: SharedHighResMaskDecoder = IterCorr2PassMaskDecoder(
+                mem_dim=mem_dim,
+                p8_dim=p8_dim,
+                p4_dim=p4_dim,
+                proto8_dim=64,
+                proto4_dim=48,
+            )
+        elif self.decoder_version == "v1":
+            self.mask_decoder = SharedHighResMaskDecoder(mem_dim=mem_dim, p8_dim=p8_dim, p4_dim=p4_dim)
+        else:
+            raise ValueError(f"Unknown decoder_version={decoder_version!r}")
         if self.propagator_version == "v2":
             # Multi-horizon split: 1 permanent prompt + 3 recent FIFO + 3 strided occlusion-protected long-term
             # (= 7 spatial slots, ~7.0 MB/obj bf16 @ 384x640) + 16 SAM-2 object pointers spanning 30+ frames!
@@ -655,16 +677,27 @@ def build_distill_vos_model(
             mem_num_layers=mem_num_layers,
         )
 
-    if arch_name in ("vid_vit5_s8_hhha_128m", "vid_vit5_s8_corr16_128m"):
-        prop_ver = "corr16" if arch_name == "vid_vit5_s8_corr16_128m" else "v1"
+    if arch_name in (
+        "vid_vit5_s8_hhha_128m",
+        "vid_vit5_s8_corr16_128m",
+        "vid_vit5_s8_itercorr_128m",
+        "vid_vit5_s8_hgha_corr16_128m",
+        "vid_vit5_s8_hgha_itercorr_128m",
+    ):
+        is_hgha = arch_name in ("vid_vit5_s8_hgha_corr16_128m", "vid_vit5_s8_hgha_itercorr_128m")
+        is_itercorr = arch_name in ("vid_vit5_s8_itercorr_128m", "vid_vit5_s8_hgha_itercorr_128m")
+        prop_ver = "v1" if arch_name == "vid_vit5_s8_hhha_128m" else "corr16"
+        dec_ver = "itercorr2" if is_itercorr else "v1"
         backbone = VideoViT5ConvStemBackbone(
             stem_dims=(128, 256),
             dim=768,
             depth=16,
             num_heads=12,
             num_registers=4,
-            block_pattern=("H_st", "H_st", "H_st", "A_st"),
-            mlp_ratio=3.0,  # hidden=2304 (9x256 Tensor-Core aligned) -> ~128.14M / ~128.25M exact!
+            block_pattern=("H_st", "G_st", "H_st", "A_st") if is_hgha else ("H_st", "H_st", "H_st", "A_st"),
+            # HHHA: hidden=2304 (9x256) -> 128.14M / 128.25M / 128.39M
+            # HGHA: hidden=2496 (39x64) -> 128.11M / 128.25M exact!
+            mlp_ratio=3.25 if is_hgha else 3.0,
             stem_mlp_ratio=4.0,
             window_t=window_t,
             fft_backend=fft_backend,
@@ -674,19 +707,21 @@ def build_distill_vos_model(
             ref_t=ref_t,
             stem_type="hyena",
             stage_depths=(2, 2),
+            gdn_gate_rank=8,
         )
         neck = HybridStemFPNNeck(in_channels=(128, 256, 768), mem_dim=256, p8_dim=256, p4_dim=128)
         return CausalVideoDistillVOS(
             arch_name=arch_name,
             backbone=backbone,
             neck=neck,
-            is_isotropic=False,  # native s4/s8 HyenaND skips + s16 ViT-5 HHHA -> HybridStemFPNNeck
+            is_isotropic=False,  # native s4/s8 HyenaND skips + s16 ViT-5 HHHA/HGHA -> HybridStemFPNNeck
             mem_dim=256,
             p8_dim=256,
             p4_dim=128,
             max_recent_frames=max_recent_frames,
             mem_num_layers=mem_num_layers,
             propagator_version=prop_ver,
+            decoder_version=dec_ver,
         )
 
     if arch_name in ("vid_vit5_convstem_hhha_128m", "vid_vit5_resformer_hhha_128m"):

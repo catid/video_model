@@ -1,0 +1,35 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_vit5_s8_hgha_corr16_128m (128.11M params)
+# Wave-13 Native s4/s8 HyenaND + 768ch 4-reg ViT-5 Tri-Hybrid (H-G-H-A x4 w/ zero-param register
+# query-only readout from infinite-horizon GDN2 state S_t, mlp=3.25 hidden=2496) + AnchorCorrS16.
+# Measured on acorn (2x RTX PRO 6000 Server Ed, 384x640, T=8, K=3, Muon+conv1x1, Regional Compile):
+#   2G DDP 384x640 (B=4x2=8, ckpt=0): 948.4 ms/step (8.44 clips/s, 63.18 GB VRAM, 0 recompiles, ddp_diff=0.00e+00)
+#   2G DDP 448x768 (B=2x2=4, ckpt=0): 778.6 ms/step (5.14 clips/s, 46.41 GB VRAM, 0 recompiles, ddp_diff=0.00e+00)
+#   1080p streaming: 6.94 FPS (6.13 GB, -0.84G vs vit5_s8_corr16), MOSE K=20 480p: 12.94 FPS (3.51 GB)
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_vit5_s8_hgha_corr16_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

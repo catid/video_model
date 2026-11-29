@@ -227,6 +227,10 @@ class HardVOSLoss(nn.Module):
         empty_max_logit_weight: float = 0.0,
         empty_max_logit_margin: float = 1.0,
         empty_topk_pixels: int = 1024,
+        boundary_loss_weight: float = 0.0,
+        boundary_kernel: int = 5,
+        tiny_obj_loss_boost: float = 1.0,
+        tiny_obj_area_thresh: float = 0.025,
     ) -> None:
         super().__init__()
         if float(empty_max_logit_weight) < 0.0:
@@ -235,6 +239,22 @@ class HardVOSLoss(nn.Module):
             )
         if int(empty_topk_pixels) < 1:
             raise ValueError(f"empty_topk_pixels must be >= 1, got {empty_topk_pixels}")
+        if float(boundary_loss_weight) < 0.0:
+            raise ValueError(
+                f"boundary_loss_weight must be >= 0.0, got {boundary_loss_weight}"
+            )
+        if int(boundary_kernel) < 3 or int(boundary_kernel) % 2 == 0:
+            raise ValueError(
+                f"boundary_kernel must be an odd integer >= 3, got {boundary_kernel}"
+            )
+        if float(tiny_obj_loss_boost) < 1.0:
+            raise ValueError(
+                f"tiny_obj_loss_boost must be >= 1.0, got {tiny_obj_loss_boost}"
+            )
+        if not (0.0 < float(tiny_obj_area_thresh) <= 1.0):
+            raise ValueError(
+                f"tiny_obj_area_thresh must be in (0, 1], got {tiny_obj_area_thresh}"
+            )
         self.ce_weight = float(ce_weight)
         self.dice_weight = float(dice_weight)
         self.bce_weight = float(bce_weight)
@@ -245,6 +265,10 @@ class HardVOSLoss(nn.Module):
         self.empty_max_logit_weight = float(empty_max_logit_weight)
         self.empty_max_logit_margin = float(empty_max_logit_margin)
         self.empty_topk_pixels = int(empty_topk_pixels)
+        self.boundary_loss_weight = float(boundary_loss_weight)
+        self.boundary_kernel = int(boundary_kernel)
+        self.tiny_obj_loss_boost = float(tiny_obj_loss_boost)
+        self.tiny_obj_area_thresh = float(tiny_obj_area_thresh)
 
         self.ce_loss = BootstrappedCrossEntropyLoss(top_p=bootstrapped_top_p)
         self.dice_loss = SoftDiceLoss(smooth=1.0)
@@ -307,6 +331,7 @@ class HardVOSLoss(nn.Module):
                 "loss_bce": zero.detach(),
                 "loss_aux": zero.detach(),
                 "loss_empty": zero.detach(),
+                "loss_boundary": zero.detach(),
                 "top_p": torch.tensor(top_p, device=device),
             }
 
@@ -328,7 +353,30 @@ class HardVOSLoss(nn.Module):
         # 1. Bootstrapped Multi-Object CE
         loss_ce = self.ce_loss(logits_sup, target_ce, top_p=top_p)
 
-        # 2. Per-Object Soft Dice
+        # Shared valid-pixel / per-object visibility statistics & optional small-object boost
+        vp_f = valid_pix_4d.float()
+        vm = active_obj_flat.float()
+        need_area_stats = (
+            self.tiny_obj_loss_boost > 1.0
+            or self.empty_max_logit_weight > 0.0
+            or self.boundary_loss_weight > 0.0
+        )
+        if need_area_stats:
+            valid_pix_count = vp_f.sum(dim=(-2, -1))  # [N_sup, 1]
+            fg_pix_count = (target_bin * vp_f).sum(dim=(-2, -1))  # [N_sup, K]
+            is_vis_obj = active_obj_flat & (fg_pix_count >= 0.5) & (valid_pix_count >= 1.0)
+        if self.tiny_obj_loss_boost > 1.0:
+            area_frac = fg_pix_count / valid_pix_count.clamp_min(1.0)
+            raw_boost = torch.sqrt(self.tiny_obj_area_thresh / area_frac.clamp_min(1e-6))
+            boost = raw_boost.clamp(min=1.0, max=self.tiny_obj_loss_boost)
+            obj_w = torch.where(is_vis_obj, boost, torch.ones_like(boost))
+            vm_w = vm * obj_w
+            dice_valid_mask: torch.Tensor = vm_w
+        else:
+            vm_w = vm
+            dice_valid_mask = active_obj_flat
+
+        # 2. Per-Object Soft Dice (optionally small-object weighted)
         logits_safe = torch.where(
             torch.isfinite(logits_sup),
             logits_sup,
@@ -336,16 +384,14 @@ class HardVOSLoss(nn.Module):
         )
         probs_fg = F.softmax(logits_safe, dim=1)[:, 1:]
         loss_dice = self.dice_loss(
-            probs_fg, target_bin, valid_mask=active_obj_flat, valid_pixels=valid_pix_4d
+            probs_fg, target_bin, valid_mask=dice_valid_mask, valid_pixels=valid_pix_4d
         )
 
-        # 3. Per-Object Binary Cross-Entropy on raw obj_logits
+        # 3. Per-Object Binary Cross-Entropy on raw obj_logits (optionally small-object weighted)
         obj_logits_safe = obj_logits_flat.clamp(-30.0, 30.0)
         bce_pix = F.binary_cross_entropy_with_logits(obj_logits_safe, target_bin, reduction="none")
-        vp_f = valid_pix_4d.float()
         bce_map = (bce_pix * vp_f).sum(dim=(-2, -1)) / vp_f.sum(dim=(-2, -1)).clamp_min(1.0)
-        vm = active_obj_flat.float()
-        loss_bce = (bce_map * vm).sum() / vm.sum().clamp_min(1.0)
+        loss_bce = (bce_map * vm_w).sum() / vm_w.sum().clamp_min(1.0)
 
         # 3b. Opt-in Empty-Frame Max-Logit Calibration (suppresses absent-frame false-positive peaks)
         # Strictly targets active supervised absent object-frames, excludes void/prompt pixels,
@@ -353,8 +399,6 @@ class HardVOSLoss(nn.Module):
         # to eliminate single-frame Dirac gradient spikes.
         loss_empty = obj_logits.sum() * 0.0
         if self.empty_max_logit_weight > 0.0:
-            valid_pix_count = vp_f.sum(dim=(-2, -1))  # [N_sup, 1]
-            fg_pix_count = (target_bin * vp_f).sum(dim=(-2, -1))  # [N_sup, K]
             is_empty_obj = active_obj_flat & (fg_pix_count < 0.5) & (valid_pix_count >= 1.0)
             k_emp = min(self.empty_topk_pixels, h * w)
             emp_logits = torch.where(
@@ -368,6 +412,31 @@ class HardVOSLoss(nn.Module):
             frame_empty = top_pen.sum(dim=-1) / k_eff  # [N_sup, K]
             emp_w = is_empty_obj.float()
             loss_empty = (frame_empty * emp_w).sum() / vm.sum().clamp_min(1.0)
+
+        # 3c. Opt-in Morphological Boundary-Band GT Loss (BCE + Soft-Dice on narrow contour band)
+        # Strictly restricted to visible supervised objects (`gt_vis == 1`) & non-void/non-prompt
+        # pixels (`vp_f == 1`), directly optimizing DAVIS/MOSE contour F-measure.
+        loss_boundary = obj_logits.sum() * 0.0
+        if self.boundary_loss_weight > 0.0:
+            n_sup_cur = target_bin.shape[0]
+            pad_b = self.boundary_kernel // 2
+            tb_flat = target_bin.reshape(n_sup_cur * k, 1, h, w)
+            with torch.no_grad():
+                dil = F.max_pool2d(tb_flat, kernel_size=self.boundary_kernel, stride=1, padding=pad_b)
+                ero = -F.max_pool2d(-tb_flat, kernel_size=self.boundary_kernel, stride=1, padding=pad_b)
+                band = (dil - ero).clamp(0.0, 1.0).reshape(n_sup_cur, k, h, w)
+                band_valid = band * vp_f
+                band_pix_count = band_valid.sum(dim=(-2, -1))  # [N_sup, K]
+                is_vis_bnd = is_vis_obj & (band_pix_count >= 1.0)
+
+            bce_band = (bce_pix * band_valid).sum(dim=(-2, -1)) / band_pix_count.clamp_min(1.0)
+            p_sig = torch.sigmoid(obj_logits_safe)
+            inter_b = (p_sig * target_bin * band_valid).sum(dim=(-2, -1))
+            denom_b = (p_sig * band_valid).sum(dim=(-2, -1)) + (target_bin * band_valid).sum(dim=(-2, -1))
+            dice_band = 1.0 - (2.0 * inter_b + 1.0) / (denom_b + 1.0)
+            obj_bnd_loss = 0.5 * (bce_band + dice_band)  # [N_sup, K]
+            bnd_w = is_vis_bnd.float() * (obj_w if self.tiny_obj_loss_boost > 1.0 else 1.0)
+            loss_boundary = (obj_bnd_loss * bnd_w).sum() / vm_w.sum().clamp_min(1.0)
 
         # 4. Auxiliary 1/8 supervision
         loss_aux = obj_logits.sum() * 0.0
@@ -399,7 +468,7 @@ class HardVOSLoss(nn.Module):
             aux_dice = self.dice_loss(
                 F.softmax(aux_safe, dim=1)[:, 1:],
                 target_bin_8,
-                valid_mask=active_obj_flat,
+                valid_mask=dice_valid_mask,
                 valid_pixels=valid_pix_8,
             )
             loss_aux = 0.5 * (aux_ce + aux_dice)
@@ -410,6 +479,7 @@ class HardVOSLoss(nn.Module):
             + self.bce_weight * loss_bce
             + self.aux_weight * loss_aux
             + self.empty_max_logit_weight * loss_empty
+            + self.boundary_loss_weight * loss_boundary
         )
         return {
             "loss": total,
@@ -418,6 +488,7 @@ class HardVOSLoss(nn.Module):
             "loss_bce": loss_bce.detach(),
             "loss_aux": loss_aux.detach(),
             "loss_empty": loss_empty.detach(),
+            "loss_boundary": loss_boundary.detach(),
             "top_p": torch.tensor(top_p, device=device),
         }
 
@@ -1010,6 +1081,10 @@ class DistillVOSLoss(nn.Module):
         empty_max_logit_weight: float = 0.0,
         empty_max_logit_margin: float = 1.0,
         empty_topk_pixels: int = 1024,
+        boundary_loss_weight: float = 0.0,
+        boundary_kernel: int = 5,
+        tiny_obj_loss_boost: float = 1.0,
+        tiny_obj_area_thresh: float = 0.025,
         # Feature KD weights & schedule
         feat_weight: float = 1.0,
         feat_schedule: str = "cosine",
@@ -1160,6 +1235,10 @@ class DistillVOSLoss(nn.Module):
             empty_max_logit_weight=empty_max_logit_weight,
             empty_max_logit_margin=empty_max_logit_margin,
             empty_topk_pixels=empty_topk_pixels,
+            boundary_loss_weight=boundary_loss_weight,
+            boundary_kernel=boundary_kernel,
+            tiny_obj_loss_boost=tiny_obj_loss_boost,
+            tiny_obj_area_thresh=tiny_obj_area_thresh,
         )
         self.feature_kd = MultiScaleFeatureKDLoss(
             scale_weights=feat_scale_weights,
@@ -1411,6 +1490,7 @@ class DistillVOSLoss(nn.Module):
             "loss_bce": zero.detach(),
             "loss_aux": zero.detach(),
             "loss_empty": zero.detach(),
+            "loss_boundary": zero.detach(),
             "loss_feat": zero.detach(),
             "loss_aux_feat": zero.detach(),
             "loss_s8_feat": zero.detach(),
@@ -1447,6 +1527,7 @@ class DistillVOSLoss(nn.Module):
             out["loss_bce"] = gt_res["loss_bce"]
             out["loss_aux"] = gt_res["loss_aux"]
             out["loss_empty"] = gt_res["loss_empty"]
+            out["loss_boundary"] = gt_res["loss_boundary"]
             out["top_p"] = gt_res["top_p"]
 
         # Normalize teacher feature mapping (supports distilling `scene_mem_feat_16` as `feat_16`)

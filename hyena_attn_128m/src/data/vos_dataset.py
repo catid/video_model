@@ -218,6 +218,8 @@ class VOSTrainClipDataset(Dataset):
         tiny_zoom_prob: float = 0.0,
         tiny_zoom_scale_range: Tuple[float, float] = (1.35, 1.80),
         tiny_zoom_area_range: Tuple[float, float] = (2.0e-4, 2.5e-2),
+        temporal_stride_mix: bool = False,
+        temporal_stride_choices: Tuple[int, ...] = (1, 2, 3, 4),
         autolabel_data_root: Optional[str | Path] = None,
         dataset_roots: Optional[Mapping[str, str | Path]] = None,
         verify_roots: bool = True,
@@ -250,6 +252,13 @@ class VOSTrainClipDataset(Dataset):
                 f"tiny_zoom_area_range must satisfy 0 < lo <= hi <= 1, got {tiny_zoom_area_range}"
             )
         self.tiny_zoom_area_range = (tz_a_lo, tz_a_hi)
+        self.temporal_stride_mix = bool(temporal_stride_mix)
+        parsed_strides = tuple(sorted({int(s) for s in temporal_stride_choices}))
+        if not parsed_strides or parsed_strides[0] < 1:
+            raise ValueError(
+                f"temporal_stride_choices must contain positive ints, got {temporal_stride_choices}"
+            )
+        self.temporal_stride_choices: Tuple[int, ...] = parsed_strides
         self.base_seed = int(seed)
         self._pread_pool = PreadFilePool(max_open_fds=64)
 
@@ -351,6 +360,53 @@ class VOSTrainClipDataset(Dataset):
 
         if n <= 1:
             return [0] * t
+
+        if self.temporal_stride_mix:
+            # Multi-stride mixture strictly over `temporal_stride_choices` (default {1, 2, 3, 4}),
+            # capped to video length `n`, preserving monotonic ordering & strict frame-0 visibility
+            # (indices[0] is ALWAYS in `non_empty` and avoids tail-clamping duplicates when n >= t).
+            if not non_empty:
+                non_empty = list(range(n))
+            reverse = rng.random() < self.reverse_prob
+            span_steps = max(t - 1, 0)
+
+            def _anchors_for(s: int, rev: bool) -> List[int]:
+                req = s * span_steps
+                if not rev:
+                    return [i for i in non_empty if i + req <= n - 1]
+                return [i for i in non_empty if i - req >= 0]
+
+            eligible: List[Tuple[int, List[int]]] = []
+            for s in self.temporal_stride_choices:
+                anc = _anchors_for(s, reverse)
+                if anc:
+                    eligible.append((s, anc))
+            if not eligible:
+                rev_alt = not reverse
+                for s in self.temporal_stride_choices:
+                    anc = _anchors_for(s, rev_alt)
+                    if anc:
+                        eligible.append((s, anc))
+                if eligible:
+                    reverse = rev_alt
+
+            if eligible:
+                stride, valid_anchors = rng.choice(eligible)
+                start = rng.choice(valid_anchors)
+                if not reverse:
+                    return [start + i * stride for i in range(t)]
+                return [start - i * stride for i in range(t)]
+
+            # Short-video fallback (n < t or all visible frames mid-clip): preserve frame-0 visibility
+            # and monotonic ordering while choosing the direction with maximum real frame coverage.
+            anchor = rng.choice(non_empty)
+            fwd_avail = (n - 1) - anchor
+            rev_avail = anchor
+            if (not reverse and rev_avail > fwd_avail) or (reverse and fwd_avail > rev_avail):
+                reverse = not reverse
+            if not reverse:
+                return [min(anchor + i, n - 1) for i in range(t)]
+            return [max(anchor - i, 0) for i in range(t)]
 
         max_useful_stride = max(1, (n - 1) // max(t - 1, 1) + 1)
         stride = rng.randint(1, min(self.max_stride, max_useful_stride))

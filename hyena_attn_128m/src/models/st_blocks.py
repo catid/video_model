@@ -1737,6 +1737,16 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         h = self.grn(h)
         return self.fc2(h)
 
+    def _mlp_regs(self, r_n_r_c: torch.Tensor) -> torch.Tensor:
+        r_in = self.norm2(r_n_r_c).contiguous()
+        if self.use_swiglu:
+            g, v = self.fc1(r_in).chunk(2, dim=-1)
+            h = self.grn(F.silu(g) * v)
+            return self.fc2(h)
+        h = self.act(self.fc1(r_in))
+        h = self.grn(h)
+        return self.fc2(h)
+
     def init_state(
         self,
         batch_size: int,
@@ -1759,19 +1769,19 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         x: torch.Tensor,
         regs: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """Strictly causal video clip forward `x: [B, T, H, W, C]` -> `(out_x, regs)`."""
+        """Strictly causal video clip forward `x: [B, T, H, W, C]`, optional `regs: [B, T, R, C]`."""
         b, t, h, w, c = x.shape
         n = h * w
         nh, hd = self.num_heads, self.head_dim
         orig_dtype = x.dtype
 
-        x_norm = self.norm1(x).reshape(b, t, n, c)  # [B, T, N, C]
+        x_norm = self.norm1(x).reshape(b, t, n, c).contiguous()  # [B, T, N, C]
         q_raw = self.wq(x_norm).reshape(b, t, n, nh, hd)
         k_raw = self.wk(x_norm).reshape(b, t, n, nh, hd)
         v_raw = self.wv(x_norm).reshape(b, t, n, nh, hd)
 
         # Frame-level decoupled gates + occlusion-freezing visibility (strictly per-frame)
-        x_pool = x_norm.float().mean(dim=2).to(dtype=x_norm.dtype)  # [B, T, C]
+        x_pool = x_norm.float().mean(dim=2).to(dtype=x_norm.dtype).contiguous()  # [B, T, C]
         raw_g = self.gate_up(F.silu(self.gate_down(x_pool))).reshape(b, t, nh, 3, hd).float()
         a_t = torch.sigmoid(raw_g[:, :, :, 0, :])
         sb_base = torch.sqrt(2.0 * torch.sigmoid(raw_g[:, :, :, 1, :]))
@@ -1820,8 +1830,32 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         g_out = self.wo(o_flat).to(dtype=orig_dtype)
         x = x + self._drop_path(g_out * self.ls1)
 
-        m_out = self._mlp_per_frame(x.reshape(b * t, h, w, c)).reshape(b, t, h, w, c)
+        m_out = self._mlp_per_frame(x.reshape(b * t, h, w, c)).reshape(b, t, h, w, c).to(dtype=orig_dtype)
         x = x + self._drop_path(m_out * self.ls2)
+
+        # Optional register query-only readout from infinite-horizon S_all (0 extra params/state!)
+        if regs is not None:
+            r_cnt = regs.shape[2]
+            r_orig_dtype = regs.dtype
+            r_norm = self.norm1(regs).contiguous()  # [B, T, R, C]
+            rq_raw = self.wq(r_norm).reshape(b, t, r_cnt, nh, hd)
+            rv_raw = self.wv(r_norm).reshape(b, t, r_cnt, nh, hd)
+            rq = (
+                F.normalize(F.silu(rq_raw.float()), p=2.0, dim=-1, eps=1e-6)
+                .to(dtype=rv_raw.dtype)
+                .permute(0, 1, 3, 2, 4)
+                .contiguous()
+            )  # [B, T, H, R, D]
+            rv = rv_raw.permute(0, 1, 3, 2, 4).contiguous()
+            S_all_r = S_all.to(dtype=rq.dtype).contiguous()
+            ro_mem = torch.matmul(rq, S_all_r)
+            ro_sp = self.head_norm(ro_mem + skip_s.to(dtype=ro_mem.dtype) * rv)
+            ro_flat = ro_sp.permute(0, 1, 3, 2, 4).reshape(b, t, r_cnt, c).contiguous()
+            rg_out = self.wo(ro_flat).to(dtype=r_orig_dtype)
+            regs = regs + self._drop_path(rg_out * self.ls1)
+            rm_out = self._mlp_regs(regs.reshape(b * t, r_cnt, c)).reshape(b, t, r_cnt, c).to(dtype=r_orig_dtype)
+            regs = regs + self._drop_path(rm_out * self.ls2)
+
         return x, regs
 
     def forward_step(
@@ -1830,23 +1864,24 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         state: CausalGDN2State,
         regs_frame: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], CausalGDN2State]:
-        """Causal single-frame step `[B, H, W, C]` with `O(1)` matrix state `S`."""
+        """Causal single-frame step `[B, H, W, C]` + optional `regs_frame: [B, R, C]` with `O(1)` state `S`."""
         b, h, w, c = x_frame.shape
         n = h * w
         nh, hd = self.num_heads, self.head_dim
         orig_dtype = x_frame.dtype
-        st_dtype = (
-            torch.get_autocast_dtype("cuda")
-            if (x_frame.is_cuda and torch.is_autocast_enabled("cuda"))
-            else x_frame.dtype
-        )
+        if x_frame.is_cuda and torch.is_autocast_enabled("cuda"):
+            st_dtype = torch.get_autocast_dtype("cuda")
+        elif (not x_frame.is_cuda) and torch.is_autocast_enabled("cpu"):
+            st_dtype = torch.get_autocast_dtype("cpu")
+        else:
+            st_dtype = x_frame.dtype
 
-        x_norm = self.norm1(x_frame).reshape(b, n, c)
+        x_norm = self.norm1(x_frame).reshape(b, n, c).contiguous()
         q_raw = self.wq(x_norm).reshape(b, n, nh, hd)
         k_raw = self.wk(x_norm).reshape(b, n, nh, hd)
         v_raw = self.wv(x_norm).reshape(b, n, nh, hd)
 
-        x_pool = x_norm.float().mean(dim=1).to(dtype=x_norm.dtype)  # [B, C]
+        x_pool = x_norm.float().mean(dim=1).to(dtype=x_norm.dtype).contiguous()  # [B, C]
         raw_g = self.gate_up(F.silu(self.gate_down(x_pool))).reshape(b, nh, 3, hd).float()
         a_t = torch.sigmoid(raw_g[:, :, 0, :])
         sb_base = torch.sqrt(2.0 * torch.sigmoid(raw_g[:, :, 1, :]))
@@ -1886,6 +1921,25 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         o_flat = o_sp.permute(0, 2, 1, 3).reshape(b, h, w, c).contiguous()
         x = x_frame + self.wo(o_flat).to(dtype=orig_dtype) * self.ls1
         x = x + self._mlp_per_frame(x).to(dtype=orig_dtype) * self.ls2
+
+        if regs_frame is not None:
+            r_cnt = regs_frame.shape[1]
+            r_orig_dtype = regs_frame.dtype
+            r_norm = self.norm1(regs_frame).contiguous()  # [B, R, C]
+            rq_raw = self.wq(r_norm).reshape(b, r_cnt, nh, hd)
+            rv_raw = self.wv(r_norm).reshape(b, r_cnt, nh, hd)
+            rq = (
+                F.normalize(F.silu(rq_raw.float()), p=2.0, dim=-1, eps=1e-6)
+                .to(dtype=st_dtype)
+                .permute(0, 2, 1, 3)
+                .contiguous()
+            )  # [B, H, R, D]
+            rv = rv_raw.to(dtype=st_dtype).permute(0, 2, 1, 3).contiguous()
+            ro_mem = torch.matmul(rq, S_st)
+            ro_sp = self.head_norm(ro_mem + skip_s * rv)
+            ro_flat = ro_sp.permute(0, 2, 1, 3).reshape(b, r_cnt, c).contiguous()
+            regs_frame = regs_frame + self.wo(ro_flat).to(dtype=r_orig_dtype) * self.ls1
+            regs_frame = regs_frame + self._mlp_regs(regs_frame).to(dtype=r_orig_dtype) * self.ls2
 
         return x, regs_frame, CausalGDN2State(S=S_st)
 
