@@ -64,6 +64,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "opt_wave2",
     "opt_wave3_syrk_ns",
     "opt_wave3_syrk_ns_fp8",
+    "opt_wave4_okls_tma_syrk",
     "late_tail_swa",
 )
 
@@ -376,6 +377,13 @@ def _apply_opt_wave3_syrk_ns_fp8(ctx: SpeedupContext) -> None:
     ctx.meta["opt_wave3_syrk_ns_fp8"] = info
 
 
+def _apply_opt_wave4_okls_tma_syrk(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.opt_ema.opt_wave4_okls_tma_syrk import enable_okls_tma_syrk_wave4
+
+    info = enable_okls_tma_syrk_wave4(ctx.optimizer)
+    ctx.meta["opt_wave4_okls_tma_syrk"] = info
+
+
 def _apply_late_tail_swa(ctx: SpeedupContext) -> None:
     import torch
 
@@ -530,6 +538,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "opt_wave2": _apply_opt_wave2,
         "opt_wave3_syrk_ns": _apply_opt_wave3_syrk_ns,
         "opt_wave3_syrk_ns_fp8": _apply_opt_wave3_syrk_ns_fp8,
+        "opt_wave4_okls_tma_syrk": _apply_opt_wave4_okls_tma_syrk,
         "fused_zclip": _apply_fused_zclip,
         "ema_k4": _apply_ema_k4,
         "batched_sharded_ema": _apply_batched_sharded_ema,
