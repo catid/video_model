@@ -36,6 +36,8 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "nvfp4_mlp_m10k",
     "nvfp4_fused_rmsnorm",
     "nvfp4_fused_relu2_wave6",
+    "wave7_l2_crossblock",
+    "wave7_q1_nvfp4_qkv",
     # W2 + P0-3 (loss-corr-kernels)
     "fused_vos_loss_v2",
     "gdn2_fast",
@@ -292,6 +294,37 @@ def _apply_nvfp4_fused_relu2_wave6(ctx: SpeedupContext) -> None:
         fuse_norm2=True,
     )
     ctx.meta["nvfp4_fused_relu2_wave6"] = info
+
+
+def _apply_wave7_l2_crossblock(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.nvfp4_shared_qkv_crossblock import (
+        patch_trunk_crossblock_l2_q1,
+    )
+
+    info = patch_trunk_crossblock_l2_q1(
+        ctx.model,
+        mode="l2",
+        fuse_mixer_wo=True,
+    )
+    ctx.meta["wave7_l2_crossblock"] = info
+
+
+def _apply_wave7_q1_nvfp4_qkv(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.fp8_trunk.nvfp4_shared_qkv_crossblock import (
+        patch_trunk_crossblock_l2_q1,
+    )
+
+    info = patch_trunk_crossblock_l2_q1(
+        ctx.model,
+        mode="q1",
+        nvfp4_skip_last_n=1,
+        nvfp4_min_m=10000,
+        use_rht=True,
+        use_bwd_sr=True,
+        use_delayed_amax=True,
+        fuse_mixer_wo=True,
+    )
+    ctx.meta["wave7_q1_nvfp4_qkv"] = info
 
 
 def _apply_cudnn_fp8_sdpa(ctx: SpeedupContext) -> None:
@@ -623,6 +656,8 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "mfbank_corr_q2_wave7": _apply_mfbank_corr_q2_wave7,
         "hyena_wave3": _apply_hyena_wave3,
         "hyena_q3_wave7": _apply_hyena_q3_wave7,
+        "wave7_l2_crossblock": _apply_wave7_l2_crossblock,
+        "wave7_q1_nvfp4_qkv": _apply_wave7_q1_nvfp4_qkv,
     },
     "post_partition_pre_opt": {
         "channels_last_1x1": _apply_channels_last_1x1,

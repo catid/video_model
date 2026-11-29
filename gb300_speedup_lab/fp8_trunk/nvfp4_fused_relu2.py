@@ -105,12 +105,13 @@ SITE_DH: int = 4
 SITE_X: int = 5
 
 # Post-RHT sliding-window safety headrooms (applied directly to exact post-RHT amax, NO 2.5x fudge!)
+# 2.50x on backward grads (SITE_DY, SITE_DH) eliminates scale clipping across `T=16 <-> T=8` interleave (`g7b_8`).
 DEFAULT_SITE_HEADROOMS: tuple[float, ...] = (
     1.25,  # SITE_W1: weights change slowly step-to-step
     1.25,  # SITE_W2: weights change slowly step-to-step
     1.50,  # SITE_A:  forward ReLU^2 activation
-    2.00,  # SITE_DY: backward output gradient
-    2.00,  # SITE_DH: backward d(ReLU^2) gradient
+    2.50,  # SITE_DY: backward output gradient (T=16 -> T=8 interleave-safe!)
+    2.50,  # SITE_DH: backward d(ReLU^2) gradient (T=16 -> T=8 interleave-safe!)
     1.50,  # SITE_X:  standalone MLP input x
     1.50,  # reserved
     1.50,  # reserved
@@ -184,15 +185,46 @@ def reset_nvfp4_amax_ring(amax_ring: torch.Tensor) -> None:
     _RING_SEEDED_MASK.pop(_ring_key(amax_ring), None)
 
 
-# Per-rank independent backward SR PRNG state (Gen 7B `8x B300` DDP: cuts SR grad variance 8x!)
+# Per-rank independent backward SR PRNG state (unified with `second_opt.vos.nvfp4_mlp` when available!)
 _WAVE6_SR_STEP_COUNTER: int = 1337
 _WAVE6_SR_RANK_SEEDED: bool = False
 _NVFP4_FP32_WGRAD_MM_SUPPORTED: bool | None = None
 
 
+def _is_checkpoint_recomputing() -> bool:
+    """True iff executing inside non-reentrant `torch.utils.checkpoint` backward recomputation.
+
+    Paired with `need_bwd` this guarantees `amax_ring` rotates **EXACTLY ONCE** per step across:
+    - normal training (`need_bwd=True`, recomputing=`False` -> 1x),
+    - `torch.no_grad()` / `eval()` (`need_bwd=False` -> 0x),
+    - `checkpoint(..., use_reentrant=False)` (pass 1 -> 1x, pass 2 recompute -> 0x),
+    - `checkpoint(..., use_reentrant=True)` (pass 1 `no_grad` -> 0x, pass 2 -> 1x)!
+    """
+    if torch.compiler.is_compiling():
+        return False
+    tid_fn = getattr(torch._C, "_current_graph_task_id", None)
+    if tid_fn is None or int(tid_fn()) < 0:
+        return False
+    top_fn = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", None)
+    if callable(top_fn):
+        try:
+            top = top_fn(True)
+            if top is not None and len(top) >= 1 and getattr(top[0], "_checkpoint_internal", False):
+                return True
+        except Exception:
+            pass
+    fn = getattr(torch.utils.checkpoint, "_is_recomputing", None)
+    return bool(fn()) if callable(fn) else False
+
+
 def seed_nvfp4_sr_rank(rank: int, base_seed: int = 42) -> int:
-    """Seed Wave 6A backward stochastic-rounding PRNG independently per distributed rank (`8x` DDP variance cut)."""
+    """Seed backward stochastic-rounding PRNG independently per rank (unified with `second_opt.vos.nvfp4_mlp`)."""
     global _WAVE6_SR_STEP_COUNTER, _WAVE6_SR_RANK_SEEDED
+    if _native_nvfp4_mod is not None and hasattr(_native_nvfp4_mod, "seed_nvfp4_sr_rank"):
+        val = int(_native_nvfp4_mod.seed_nvfp4_sr_rank(int(rank), int(base_seed)))
+        _WAVE6_SR_STEP_COUNTER = val
+        _WAVE6_SR_RANK_SEEDED = True
+        return val
     h = (
         1337
         ^ ((int(base_seed) * 2654435761) & 0x7FFFFFFF)
@@ -205,6 +237,22 @@ def seed_nvfp4_sr_rank(rank: int, base_seed: int = 42) -> int:
 
 def _next_wave6_sr_seed() -> int:
     global _WAVE6_SR_STEP_COUNTER, _WAVE6_SR_RANK_SEEDED
+    if _native_nvfp4_mod is not None and hasattr(_native_nvfp4_mod, "_next_sr_seed"):
+        if not _WAVE6_SR_RANK_SEEDED:
+            _WAVE6_SR_RANK_SEEDED = True
+            # Respect any prior `second_opt.vos.nvfp4_mlp.seed_nvfp4_sr_rank(rank, args.seed)` call!
+            if (
+                int(getattr(_native_nvfp4_mod, "_SR_STEP_COUNTER", 1337)) == 1337
+                and torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+            ):
+                try:
+                    _native_nvfp4_mod.seed_nvfp4_sr_rank(torch.distributed.get_rank(), 42)
+                except Exception:
+                    pass
+        val = int(_native_nvfp4_mod._next_sr_seed())
+        _WAVE6_SR_STEP_COUNTER = val
+        return val
     if not _WAVE6_SR_RANK_SEEDED:
         _WAVE6_SR_RANK_SEEDED = True
         if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -982,8 +1030,10 @@ def _(
     return q_row, s_row, q_col, s_col, s_global
 
 
+_GB300_LAB_W6_AUTOCAST_LIB = torch.library.Library("gb300_lab", "IMPL")
+
+
 def _nvfp4_single_load_dual_autocast_cuda(
-    _keyset,
     x: torch.Tensor,
     da: torch.Tensor,
     fuse_mode: int,
@@ -994,23 +1044,22 @@ def _nvfp4_single_load_dual_autocast_cuda(
     need_col: bool,
 ):
     dt = torch.get_autocast_dtype("cuda")
-    with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-        x_c = x.to(dtype=dt) if (x.is_cuda and x.is_floating_point() and x.dtype != dt) else x
-        da_c = (
-            da.to(dtype=dt)
-            if (int(fuse_mode) == 2 and da.is_cuda and da.is_floating_point() and da.dtype != dt)
-            else da
-        )
-        return _nvfp4_single_load_dual_v1._opoverload(
+    x_c = x.to(dtype=dt) if (x.is_cuda and x.is_floating_point() and x.dtype != dt) else x
+    da_c = (
+        da.to(dtype=dt)
+        if (int(fuse_mode) == 2 and da.is_cuda and da.is_floating_point() and da.dtype != dt)
+        else da
+    )
+    with torch.amp.autocast("cuda", enabled=False):
+        return _nvfp4_single_load_dual_v1(
             x_c, da_c, fuse_mode, use_rht, use_sr, sr_seed, need_row, need_col
         )
 
 
-_nvfp4_single_load_dual_v1._lib.impl(
-    _nvfp4_single_load_dual_v1._name,
+_GB300_LAB_W6_AUTOCAST_LIB.impl(
+    "nvfp4_single_load_dual_v1",
     _nvfp4_single_load_dual_autocast_cuda,
     "AutocastCUDA",
-    with_keyset=True,
 )
 
 
@@ -1212,7 +1261,6 @@ def _(
 
 
 def _nvfp4_single_load_delayed_autocast_cuda(
-    _keyset,
     x: torch.Tensor,
     da: torch.Tensor,
     amax_ring: torch.Tensor,
@@ -1228,24 +1276,23 @@ def _nvfp4_single_load_delayed_autocast_cuda(
     force_exact_amax: bool,
 ):
     dt = torch.get_autocast_dtype("cuda")
-    with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-        x_c = x.to(dtype=dt) if (x.is_cuda and x.is_floating_point() and x.dtype != dt) else x
-        da_c = (
-            da.to(dtype=dt)
-            if (int(fuse_mode) == 2 and da.is_cuda and da.is_floating_point() and da.dtype != dt)
-            else da
-        )
-        return _nvfp4_single_load_delayed_v1._opoverload(
+    x_c = x.to(dtype=dt) if (x.is_cuda and x.is_floating_point() and x.dtype != dt) else x
+    da_c = (
+        da.to(dtype=dt)
+        if (int(fuse_mode) == 2 and da.is_cuda and da.is_floating_point() and da.dtype != dt)
+        else da
+    )
+    with torch.amp.autocast("cuda", enabled=False):
+        return _nvfp4_single_load_delayed_v1(
             x_c, da_c, amax_ring, site_idx, headroom, fuse_mode,
             use_rht, use_sr, auto_sr, sr_seed, need_row, need_col, force_exact_amax,
         )
 
 
-_nvfp4_single_load_delayed_v1._lib.impl(
-    _nvfp4_single_load_delayed_v1._name,
+_GB300_LAB_W6_AUTOCAST_LIB.impl(
+    "nvfp4_single_load_delayed_v1",
     _nvfp4_single_load_delayed_autocast_cuda,
     "AutocastCUDA",
-    with_keyset=True,
 )
 
 
@@ -1431,7 +1478,6 @@ def _(
 
 
 def _wave6_fused_rmsnorm_nvfp4_autocast_cuda(
-    _keyset,
     x: torch.Tensor,
     residual: torch.Tensor,
     weight: torch.Tensor,
@@ -1444,24 +1490,23 @@ def _wave6_fused_rmsnorm_nvfp4_autocast_cuda(
     need_col: bool,
 ):
     dt = torch.get_autocast_dtype("cuda")
-    with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-        x_c = x.to(dtype=dt) if (x.is_cuda and x.is_floating_point() and x.dtype != dt) else x
-        r_c = (
-            residual.to(dtype=dt)
-            if (has_residual and residual.is_cuda and residual.is_floating_point() and residual.dtype != dt)
-            else residual
-        )
-        # Keep RMSNorm `weight` in original precision (FP32)!
-        return _wave6_fused_rmsnorm_nvfp4_quant_v1._opoverload(
+    x_c = x.to(dtype=dt) if (x.is_cuda and x.is_floating_point() and x.dtype != dt) else x
+    r_c = (
+        residual.to(dtype=dt)
+        if (has_residual and residual.is_cuda and residual.is_floating_point() and residual.dtype != dt)
+        else residual
+    )
+    # Keep RMSNorm `weight` in original precision (FP32)!
+    with torch.amp.autocast("cuda", enabled=False):
+        return _wave6_fused_rmsnorm_nvfp4_quant_v1(
             x_c, r_c, weight, eps, has_residual, store_x_sum, store_rstd, use_rht, need_row, need_col
         )
 
 
-_wave6_fused_rmsnorm_nvfp4_quant_v1._lib.impl(
-    _wave6_fused_rmsnorm_nvfp4_quant_v1._name,
+_GB300_LAB_W6_AUTOCAST_LIB.impl(
+    "wave6_fused_rmsnorm_nvfp4_quant_v1",
     _wave6_fused_rmsnorm_nvfp4_autocast_cuda,
     "AutocastCUDA",
-    with_keyset=True,
 )
 
 
@@ -1523,7 +1568,7 @@ class _Wave6FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
         delayed = bool(use_delayed_amax and amax_ring is not None)
 
         with torch.amp.autocast("cuda", enabled=False):
-            if delayed:
+            if delayed and need_bwd and (not _is_checkpoint_recomputing()):
                 assert amax_ring is not None
                 _nvfp4_rotate_amax_ring_v1(amax_ring)
 
@@ -1719,7 +1764,8 @@ class _Wave6NVFP4ReLU2MLPFn(torch.autograd.Function):
         with torch.amp.autocast("cuda", enabled=False):
             if delayed:
                 assert amax_ring is not None
-                _nvfp4_rotate_amax_ring_v1(amax_ring)
+                if need_bwd and (not _is_checkpoint_recomputing()):
+                    _nvfp4_rotate_amax_ring_v1(amax_ring)
                 x_row, sx_row, x_col_t, sx_col, sx_g = _nvfp4_single_load_delayed_v1(
                     x_2d, empty, amax_ring, SITE_X, float(headrooms[SITE_X]), 0,
                     bool(use_rht), False, False, 0, True, bool(need_dw1), False,
