@@ -325,3 +325,55 @@ All 3 Wave-13 upgrades are **100% opt-in and backward-compatible** (`boundary_lo
 
 - **Scientific Takeaway**: Zero-shot `HMM-Bayes` (`gamma=0.50`) consistently helps **uncalibrated (`emp=0.0`)** checkpoints (`+0.04` to `+0.13 pp` 5-ds across R10/R11/R12, including `+0.16 pp` DAVIS & `+0.27 pp` AL-v2 on `#2 r12_hgha_corr16_srv`), whereas stacking it on top of an **already-calibrated (`emp=0.30`)** checkpoint (`#1 r12_vit5_s8_corr16_super_ws`) double-suppresses borderline detections (`-0.18 pp` 5-ds / `-0.30 pp` 3-std). Treat `emp=0.30` and `HMM-Bayes (gamma=0.50)` as mutually exclusive alternatives, and keep `eval.hmm_bayes=false` for primary leaderboard continuity.
 
+---
+
+## 9. Wave 14 Stage-2 High-Res Warm-Start, Anti-Drift Augmentations, `channels_last` A/B & Zero-Train-Cost H-Flip TTA — Verified Benchmarks (`cashew` & `work`, Blackwell)
+
+All Wave-14 upgrades are **100% opt-in and backward-compatible** (`init_strict: true`, `freeze_backbone_frac: 0.0`, `channels_last: false`, `scale_jitter_prob: 0.0`, `prompt_part_drop_prob: 0.0`, `eval.tta_hflip: false`), verified by **`64/64` Blackwell GPU pytest PASS** (`14/14` `test_wave14_distill.py` + `13/13` `test_wave13_distill.py` + `13/13` `test_wave12_distill.py` + `24/24` `test_distill_stack.py` in `69.75s` on `work` GPU 0, `0` failed, `0` skipped).
+
+### 9.1 Cross-Architecture Stage-2 Warm-Start & Backbone-Freeze (`src/optim/muon.py`, `src/train_distill.py`)
+- **Flags**: `--init-strict true|false` (default `true`), `--freeze-backbone-frac` (default `0.0`, e.g., `0.15–0.35`).
+- **Design**:
+  - `_load_warmstart_state_dict(..., strict=False)` loads all matching-shape keys (reconciling `backbone.*` / `feature_encoder.backbone.*` alias pairs via `_reconcile_aliased_state_dict` so stale alias keys never overwrite canonical weights), skips missing/shape-mismatched heads cleanly, starts a fresh optimizer & fresh EMA shadow tracker, and records full `init_warmstart` stats in `summary.json`.
+  - When `freeze_backbone_frac > 0.0`, `build_muon_param_groups(..., separate_backbone_groups=True)` and standalone AdamW/Cautious-AdamW tag backbone groups `is_backbone=True` (never toggling `requires_grad`, preserving `DDP(static_graph=True)` & zero recompiles). During `progress < freeze_backbone_frac`, `_set_lr_by_progress` sets backbone `lr=0.0` AND the train loop clears `p.grad = None` on `is_backbone` params so `opt.step()` allocates **`0` backbone optimizer state entries** and applies **`0.00e+00` optimizer updates**; upon unfreezing, backbone LR ramps smoothly over `min(0.05, 0.25 * (1 - freeze_frac))`.
+- **2-GPU `cashew` DDP Regional-Compile Stage-2 Verification** (`vid_vit5_s8_corr16_128m -> vid_vit5_s8_itercorr_128m`, `448×768`, `T=8`, `bs=2×2`, `eff_bs=8`, `freeze_backbone_frac=0.35`, `Muon+conv1x1+Spectral-μP+Cautious-AdamW`, `/home/catid/distill_vos_env/scratch_w14_eval/ddp_verify_w14.json`):
+  - Warm-start load: **`1722` loaded, `18` missing (`IterCorr2Pass` head), `0` unexpected, `0` shape-mismatched, `max_alias_diff=0.00e+00`** (verified even with intentionally corrupted `777.0` alias keys in source ckpt).
+  - Freeze/unfreeze integrity: **`0` backbone optimizer state entries** during freeze, **`0.00e+00` optimizer drift** across all backbone parameters (isolated pre-step vs post-step check confirms `pre == post` bit-for-bit; only `nvSubquadratic` `CKConvND.mask.std_param` performs a 1-ULP `4.66e-10` forward-time clamp on step 0), unfrozen `mask_decoder` trains immediately (`refine_gamma_abs=0.000986`), post-unfreeze backbone updates cleanly, **`0` NaNs**, **`0` steady recompiles**, **`max_ddp_param_diff=0.00e+00`**, **`max_ddp_state_diff=0.00e+00`**, **`1649.37 ms/step` (`4.85 c/s`)**, **`48.32G` peak VRAM**.
+
+### 9.2 Causal ROI-Zoom / Scale-Jitter & Tiny-Guarded Prompt-Part Drop (`src/data/vos_dataset.py`) + Real-Data E2E Smoke
+- **Flags**: `--scale-jitter-prob` (default `0.0`, `range=[0.75, 1.30]`), `--prompt-part-drop-prob` (default `0.0`, `cut_range=[0.20, 0.40]`).
+- **Design**:
+  - **Clip-Consistent Causal ROI-Zoom / Scale-Jitter**: Samples one uniform scale factor per clip, protects tiny targets (`area_frac < 0.015`) from zoom-out collapse, clamps zoom-in crops around the prompt target bbox, and pads zoom-out borders with void label `255` (ignored by GT loss) + zero prompt masks; consumes `0` extra RNG draws when disabled.
+  - **Tiny-Guarded Prompt-Part Drop**: Corrupts strictly the frame-0 prompt mask (cutting a random `20–40%` box strictly on targets `>= 400 px` while guaranteeing `>= 30%` and `>= 64 px` survival) while keeping GT masks 100% untouched; consumes `0` extra RNG draws when disabled.
+- **2-GPU `cashew` Real-Data (`train_distill_v2_clips.json`) `src.train_distill` E2E Smoke** (`vid_vit5_s8_corr16_128m -> vid_vit5_s8_itercorr_128m`, `448×768 bs=2×2`, `--init-strict false --freeze-backbone-frac 0.35 --scale-jitter-prob 0.25 --prompt-part-drop-prob 0.10 --temporal-stride-mix --tiny-zoom-prob 0.20 --boundary-loss-weight 0.25 --tiny-obj-loss-boost 2.0 --adamw-cautious --muon-scale-mode mup --muon-include-conv1x1 1 --eval-tta-hflip`, `12` steps, Regional Compile, `/home/catid/distill_vos_env/scratch_w14_eval/smoke_s2_cashew_summary.json`):
+  - **`0` NaNs**, **`0` steady recompiles** (`36` dynamo frames), exact `1722` loaded / `18` missing warm-start, clean unfreeze at `step=5 (progress=0.417 >= 0.35)`, **`4.84 c/s`**, **`48.44G` peak VRAM**, all Wave-14 metadata persisted in `summary.json`, and final `--eval-tta-hflip` DAVIS-17 evaluation passed cleanly (`19.7–20.7 fps`).
+
+### 9.3 `--channels-last 0` vs `1` 2-GPU Blackwell DDP Benchmark (`cashew`)
+- Measured on `cashew` 2G DDP (`384×640`, `T=8`, `bs=4×1`, `eff_bs=8`, `Muon+conv1x1+Spectral-μP+Cautious-AdamW`, Regional Compile, 4 warmup + 10 timed steps):
+
+| Model | `channels_last` | Mean `ms/step` | Delta | `clips/s` | Peak VRAM | Steady Recompiles | NaNs | DDP Param Diff |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `vid_vit5_s8_corr16_128m` | `False` | **`1031.06 ms`** | — | **`7.76 c/s`** | **`65.86G`** | `0` | `0` | `0.00e+00` |
+| `vid_vit5_s8_corr16_128m` | `True` | `1034.55 ms` | `+3.49 ms (+0.34%)` | `7.73 c/s` | `66.35G (+0.49G)` | `0` | `0` | `0.00e+00` |
+| `vid_hgha_corr16_128m` | `False` | **`1013.10 ms`** | — | **`7.90 c/s`** | **`64.80G`** | `0` | `0` | `0.00e+00` |
+| `vid_hgha_corr16_128m` | `True` | `1014.77 ms` | `+1.67 ms (+0.16%)` | `7.88 c/s` | `64.81G (+0.01G)` | `0` | `0` | `0.00e+00` |
+
+- **Verdict**: Zero cuBLAS faults and exact DDP parity under `--channels-last 1`, but **no speedup** (`+1.7` to `+3.5 ms` slower, `0` to `+0.49G` VRAM) because our 128M HyenaND + ViT-5/GDN backbones are dominated by `Linear`/FFT/SDPA rather than 2D Conv stems. **Keep `channels_last: false` for Round 14.**
+
+### 9.4 Zero-Train-Cost OOM-Proof `--eval-tta-hflip` (`src/optim/eval_utils.py`) — Instant 5-Dataset A/B on `#1 r13_vit5_s8_corr16_clean_ws` (`work` 2G)
+- **Streaming OOM-Proof Implementation (`decode_hflip_tta_streaming`)**: Immediately offloads Pass-1 and Pass-2 logits to CPU in native dtype (before launching Pass 2) and combines/upsamples in 8-frame chunks on GPU (`combine_hflip_tta_probs`, or background-anchored log-odds `z_c = log(p_c) - log(p_0)` via `combine_hflip_tta_logits` when paired with `--eval-hmm-bayes`), with bit-exact `np.array_equal` parity verified in `test_wave14_distill.py` across `fp32`/`bf16`, same/upsampled resolutions, and `eval_hmm_bayes=False/True`. Eliminates the `>85.7G` long-MOSE OOM completely, capping MOSE peak VRAM at **`29.03G`** (`2.84G–8.63G` on the other 4 datasets).
+- **Read-Only Paired 5-Dataset A/B on All-Time `#1` Champion `r13_vit5_s8_corr16_clean_ws` (`swa_90`, `work` 2G, `/home/catid/distill_vos_env/scratch_w14_eval/tta_eval_r13_clean_ws.json`)**:
+
+| Dataset | Raw J&F | **`--eval-tta-hflip` J&F** | **Delta (pp)** | Raw Flk → TTA Flk | Raw FPS → TTA FPS | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| `davis17` | `69.37%` | `69.27%` | `-0.10 pp` | `0.0875 → 0.0908` | `77.7 → 39.0` | `3.73G` |
+| `mose_dev` | `49.98%` | **`50.85%`** | **`+0.87 pp`** | `0.1978 → 0.2010` | `67.7 → 34.0` | `29.03G` |
+| `ytvos19_dev` | `74.12%` | **`75.17%`** | **`+1.06 pp`** | `0.0990 → 0.0982` | `76.2 → 38.2` | `2.84G` |
+| `autolabel` | `70.26%` | **`71.15%`** | **`+0.89 pp`** | `0.1159 → 0.1163` | `39.7 → 19.9` | `6.78G` |
+| `autolabel_v2` | `70.67%` | **`71.23%`** | **`+0.56 pp`** | `0.1361 → 0.1371` | `43.5 → 21.8` | `8.63G` |
+| **3-std Mean** (`D/M/Y`) | `64.49%` | **`65.10%`** | **`+0.61 pp`** | — | — | — |
+| **5-ds Mean** | `66.88%` | **`67.54%`** | **`+0.66 pp`** | — | — | — |
+
+- **Scientific Takeaway**: Zero-train-cost `--eval-tta-hflip` delivers a massive **`+0.66 pp` 5-ds (`66.88% → 67.54%`) / `+0.61 pp` 3-std (`64.49% → 65.10%`)** jump on our already-strongest R13 champion — breaking **`67.5%+` 5-ds** and **`75.1%+` YTVOS-19 (`+1.06 pp`)** with **`+0.87 pp` MOSE** and **`+0.89 pp` AutoLabel-v1** at `34–39 fps` on 2 GPUs and `<= 29.0G` VRAM! Keep `eval.tta_hflip: false` for fast apples-to-apples primary training leaderboard runs, and apply `--eval-tta-hflip` as a zero-train-cost finalist/deployment boost.
+
+

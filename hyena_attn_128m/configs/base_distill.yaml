@@ -20,6 +20,9 @@ data:
   temporal_stride_mix: false
   # Opt-in tiny-target zoom-in augmentation (0.0 -> disabled, 100% backward compatible)
   tiny_zoom_prob: 0.0
+  # Opt-in Wave-14 Causal ROI-Zoom / Scale-Jitter & Tiny-Guarded Prompt-Part Drop (0.0 -> disabled)
+  scale_jitter_prob: 0.0
+  prompt_part_drop_prob: 0.0
   # Opt-in GPU non-prompt frame random occlusion augmentation (strictly never touches prompt frames!)
   random_occlude_prob: 0.0
   random_occlude_min_area: 0.04
@@ -191,6 +194,9 @@ train:
   wsd_decay_type: cosine
   backbone_lr_scale: 1.0
   projector_lr_scale: 1.5
+  # Opt-in Wave-14 Stage-2 warm-start fine-tune controls (init_strict: true, freeze_backbone_frac: 0.0 -> legacy)
+  init_strict: true
+  freeze_backbone_frac: 0.0
   weight_decay: 0.05
   min_lr_ratio: 0.01
   clip_grad: 1.0
@@ -233,3 +239,5 @@ eval:
   hmm_gamma: 0.50
   hmm_presence_topk: 16
   hmm_thresh: 0.50
+  # Opt-in zero-train-cost streaming horizontal-flip TTA probability averaging (false -> disabled)
+  tta_hflip: false

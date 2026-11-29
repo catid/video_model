@@ -747,8 +747,8 @@ def _axis_angles(pos: torch.Tensor, dim: int, base: float) -> torch.Tensor:
     return angles.repeat_interleave(2, dim=-1)  # [L, dim]
 
 
-_BLOCK_CAUSAL_MASK_CACHE: Dict[Tuple[int, int, int, int, torch.device], torch.Tensor] = {}
-_MAX_MASK_CACHE_ENTRIES = 32
+_BLOCK_CAUSAL_MASK_CACHE: Dict[Tuple[Any, ...], torch.Tensor] = {}
+_MAX_MASK_CACHE_ENTRIES = 64
 
 
 def get_shared_block_causal_window_mask(
@@ -1942,6 +1942,441 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
             regs_frame = regs_frame + self._mlp_regs(regs_frame).to(dtype=r_orig_dtype) * self.ls2
 
         return x, regs_frame, CausalGDN2State(S=S_st)
+
+
+# ---------------------------------------------------------------------------
+# 6c. Prompt-Pinned Asymmetric-KV 3D-RoPE Causal ST Attention Block (A_asym)
+# ---------------------------------------------------------------------------
+
+
+def get_shared_asym_kv_causal_mask(
+    t: int,
+    n_q_f: int,
+    n_k_0: int,
+    n_k_pool: int,
+    window_t: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return shared boolean causal mask `[1, 1, T*n_q_f, n_k_0 + (T-1)*n_k_pool]` for Prompt-Pinned AsymKV.
+
+    Stored inside `_BLOCK_CAUSAL_MASK_CACHE` so `_prewarm_stage2_caches` & `_preserve_training_caches`
+    automatically manage it with zero extra hooks.
+    """
+    key = ("asym", int(t), int(n_q_f), int(n_k_0), int(n_k_pool), int(window_t), device)
+    cached = _BLOCK_CAUSAL_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    l_q = t * n_q_f
+    l_kv = n_k_0 + max(t - 1, 0) * n_k_pool
+    mask = torch.zeros((l_q, l_kv), dtype=torch.bool, device=device)
+    mask[:, :n_k_0] = True  # Permanent Frame-0 anchor always visible
+    for qt in range(1, t):
+        q0 = qt * n_q_f
+        q1 = q0 + n_q_f
+        ks_start = max(1, qt - window_t + 2)
+        k0 = n_k_0 + (ks_start - 1) * n_k_pool
+        k1 = n_k_0 + qt * n_k_pool
+        mask[q0:q1, k0:k1] = True
+
+    mask = mask.view(1, 1, l_q, l_kv).contiguous()
+    if len(_BLOCK_CAUSAL_MASK_CACHE) >= _MAX_MASK_CACHE_ENTRIES:
+        _BLOCK_CAUSAL_MASK_CACHE.clear()
+    _BLOCK_CAUSAL_MASK_CACHE[key] = mask
+    return mask
+
+
+@dataclass
+class CausalAsymKVState:
+    """Permanent full-res Frame-0 anchor + compact 2x2-pooled rolling KV cache."""
+
+    k_anchor: torch.Tensor  # [B, H, N_f, D]
+    v_anchor: torch.Tensor  # [B, H, N_f, D]
+    k_buf: torch.Tensor     # [B, H, cap, N_k, D]  (cap = max(window_t - 2, 0))
+    v_buf: torch.Tensor     # [B, H, cap, N_k, D]
+    valid_pool: int = 0
+    step_idx: int = 0
+
+
+class CausalSTAsymKVAttentionBlock(nn.Module):
+    """Strictly causal Prompt-Pinned AsymKV 3D-RoPE Full Attention block (`A_asym`).
+
+    Frame `t = 0` keeps full `1x` spatial resolution and stays permanently pinned in K/V;
+    frames `t >= 1` pool K/V spatially by `2x2` average pooling (`ceil_mode=True, count_include_pad=False`,
+    0 extra params) with aligned 3D RoPE, cutting SDPA FLOPs ~2.89x and KV state ~2.78x.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        ref_thw: Tuple[int, int, int] = (8, 24, 40),
+        window_t: int = 8,
+        kv_stride: int = 2,
+        num_registers: int = 4,
+        rope_base: float = 10000.0,
+        reg_rope_base: float = 100.0,
+        mlp_ratio: float = 3.5,
+        layer_scale_init: float = 1e-4,
+        drop_path: float = 0.0,
+        use_swiglu: bool = False,
+    ) -> None:
+        super().__init__()
+        if dim % num_heads != 0:
+            raise ValueError(f"dim={dim} must be divisible by num_heads={num_heads}")
+        if kv_stride < 2:
+            raise ValueError(f"CausalSTAsymKVAttentionBlock requires kv_stride >= 2, got {kv_stride}")
+        if window_t < 2:
+            raise ValueError(f"window_t must be >= 2, got {window_t}")
+
+        self.dim = int(dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.dim // self.num_heads
+        if self.head_dim % 4 != 0 or self.head_dim < 8:
+            raise ValueError(f"head_dim must be divisible by 4 >= 8, got {self.head_dim}")
+
+        d_t = max(2, (self.head_dim // 4 // 2) * 2)
+        rem = self.head_dim - d_t
+        d_y = (rem // 2 // 2) * 2
+        d_x = rem - d_y
+        self.d_t, self.d_y, self.d_x = d_t, d_y, d_x
+
+        self.ref_thw = (int(ref_thw[0]), int(ref_thw[1]), int(ref_thw[2]))
+        self.window_t = int(window_t)
+        self.kv_stride = int(kv_stride)
+        self.num_registers = int(num_registers)
+        self.rope_base = float(rope_base)
+        self.reg_rope_base = float(reg_rope_base)
+        self.drop_path_prob = float(drop_path)
+        self.use_swiglu = bool(use_swiglu)
+
+        self.norm1 = RMSNorm(dim=self.dim, eps=1e-6, use_quack=False)
+        self.wq = nn.Linear(self.dim, self.dim, bias=False)
+        self.wk = nn.Linear(self.dim, self.dim, bias=False)
+        self.wv = nn.Linear(self.dim, self.dim, bias=False)
+        self.proj = nn.Linear(self.dim, self.dim, bias=False)
+        self.q_norm = RMSNorm(dim=self.head_dim, eps=1e-6, use_quack=False)
+        self.k_norm = RMSNorm(dim=self.head_dim, eps=1e-6, use_quack=False)
+        self.ls1 = nn.Parameter(torch.full((self.dim,), layer_scale_init))
+
+        self.norm2 = RMSNorm(dim=self.dim, eps=1e-6, use_quack=False)
+        hidden = int(round(self.dim * mlp_ratio))
+        if self.use_swiglu:
+            self.fc1 = nn.Linear(self.dim, 2 * hidden, bias=False)
+            self.act: nn.Module = nn.Identity()
+        else:
+            self.fc1 = nn.Linear(self.dim, hidden, bias=False)
+            self.act = nn.GELU()
+        self.grn = GlobalResponseNorm(dim=hidden)
+        self.fc2 = nn.Linear(hidden, self.dim, bias=False)
+        self.ls2 = nn.Parameter(torch.full((self.dim,), layer_scale_init))
+
+        for lin in (self.wq, self.wk, self.wv, self.proj, self.fc1, self.fc2):
+            nn.init.trunc_normal_(lin.weight, std=0.02)
+
+        rt, rh, rw = self.ref_thw
+        q_cos, q_sin, k_cos, k_sin = self._build_clip_rope(
+            rt, rh, rw, torch.device("cpu"), torch.float32, num_registers=self.num_registers
+        )
+        self.register_buffer("_ref_q_cos", q_cos, persistent=False)
+        self.register_buffer("_ref_q_sin", q_sin, persistent=False)
+        self.register_buffer("_ref_k_cos", k_cos, persistent=False)
+        self.register_buffer("_ref_k_sin", k_sin, persistent=False)
+
+    def _drop_path(self, x: torch.Tensor) -> torch.Tensor:
+        if self.drop_path_prob == 0.0 or not self.training:
+            return x
+        keep = 1.0 - self.drop_path_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        mask = x.new_empty(shape).bernoulli_(keep)
+        return x * (mask / keep)
+
+    def _apply_rope(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        c = cos[None, :, None, :].to(dtype=x.dtype)
+        s = sin[None, :, None, :].to(dtype=x.dtype)
+        return x * c + _rotate_half_3axis(x, self.d_t, self.d_y, self.d_x) * s
+
+    def _build_clip_rope(
+        self,
+        t: int,
+        h: int,
+        w: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        num_registers: Optional[int] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        r_cnt = self.num_registers if num_registers is None else int(num_registers)
+        t_all = torch.arange(t, device=device, dtype=torch.float32)
+        q_cos, q_sin = build_3d_rope_cos_sin(
+            t_all, h, w, self.head_dim, device, dtype,
+            rope_base=self.rope_base, num_registers=r_cnt, reg_rope_base=self.reg_rope_base,
+        )
+        n_q_f = h * w + r_cnt
+        k0_cos = q_cos[:n_q_f]
+        k0_sin = q_sin[:n_q_f]
+        if t <= 1:
+            return q_cos, q_sin, k0_cos, k0_sin
+
+        hk = math.ceil(h / self.kv_stride)
+        wk = math.ceil(w / self.kv_stride)
+        t_tail = torch.arange(1, t, device=device, dtype=torch.float32)
+        kt_cos, kt_sin = build_3d_rope_cos_sin(
+            t_tail, hk, wk, self.head_dim, device, dtype,
+            spatial_stride=float(self.kv_stride),
+            spatial_offset=0.5 * (self.kv_stride - 1),
+            rope_base=self.rope_base,
+            num_registers=r_cnt,
+            reg_rope_base=self.reg_rope_base,
+        )
+        k_cos = torch.cat([k0_cos, kt_cos], dim=0).contiguous()
+        k_sin = torch.cat([k0_sin, kt_sin], dim=0).contiguous()
+        return q_cos, q_sin, k_cos, k_sin
+
+    def _pool_spatial_kv(self, x_n_h_w_c: torch.Tensor) -> Tuple[torch.Tensor, int, int]:
+        n_bt, h, w, c = x_n_h_w_c.shape
+        x_cf = x_n_h_w_c.permute(0, 3, 1, 2).contiguous()
+        pooled = F.avg_pool2d(
+            x_cf,
+            kernel_size=self.kv_stride,
+            stride=self.kv_stride,
+            ceil_mode=True,
+            count_include_pad=False,
+        )
+        hk, wk = pooled.shape[-2], pooled.shape[-1]
+        out = pooled.permute(0, 2, 3, 1).reshape(n_bt, hk * wk, c).contiguous()
+        return out, hk, wk
+
+    def _mlp_per_frame(self, x_n_sp_c: torch.Tensor) -> torch.Tensor:
+        x_in = self.norm2(x_n_sp_c).contiguous()
+        if self.use_swiglu:
+            g, v = self.fc1(x_in).chunk(2, dim=-1)
+            h = self.grn(F.silu(g) * v)
+            return self.fc2(h)
+        h = self.act(self.fc1(x_in))
+        h = self.grn(h)
+        return self.fc2(h)
+
+    def init_state(
+        self,
+        batch_size: int,
+        h: int,
+        w: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> CausalAsymKVState:
+        n_f = h * w + self.num_registers
+        hk = math.ceil(h / self.kv_stride)
+        wk = math.ceil(w / self.kv_stride)
+        n_k = hk * wk + self.num_registers
+        cap = max(self.window_t - 2, 0)
+        return CausalAsymKVState(
+            k_anchor=torch.zeros((batch_size, self.num_heads, n_f, self.head_dim), device=device, dtype=dtype),
+            v_anchor=torch.zeros((batch_size, self.num_heads, n_f, self.head_dim), device=device, dtype=dtype),
+            k_buf=torch.zeros((batch_size, self.num_heads, cap, n_k, self.head_dim), device=device, dtype=dtype),
+            v_buf=torch.zeros((batch_size, self.num_heads, cap, n_k, self.head_dim), device=device, dtype=dtype),
+            valid_pool=0,
+            step_idx=0,
+        )
+
+    def forward_clip(
+        self,
+        x: torch.Tensor,
+        regs: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        b, t, h, w, c = x.shape
+        n_hw = h * w
+        r_cnt = regs.shape[2] if regs is not None else 0
+        n_f = n_hw + r_cnt
+        orig_dtype = x.dtype
+
+        x_norm = self.norm1(x)
+        r_norm = self.norm1(regs) if regs is not None else None
+
+        if r_norm is not None:
+            q_in = torch.cat([x_norm.reshape(b, t, n_hw, c), r_norm], dim=2).reshape(b, t * n_f, c).contiguous()
+            kv_0 = torch.cat([x_norm[:, 0].reshape(b, n_hw, c), r_norm[:, 0]], dim=1)
+        else:
+            q_in = x_norm.reshape(b, t * n_hw, c).contiguous()
+            kv_0 = x_norm[:, 0].reshape(b, n_hw, c)
+
+        if t > 1:
+            kv_tail_sp, hk, wk = self._pool_spatial_kv(x_norm[:, 1:].reshape(b * (t - 1), h, w, c))
+            kv_tail_sp = kv_tail_sp.reshape(b, t - 1, hk * wk, c)
+            if r_norm is not None:
+                kv_tail = torch.cat([kv_tail_sp, r_norm[:, 1:]], dim=2).reshape(b, (t - 1) * (hk * wk + r_cnt), c)
+            else:
+                kv_tail = kv_tail_sp.reshape(b, (t - 1) * hk * wk, c)
+            kv_in = torch.cat([kv_0, kv_tail], dim=1).contiguous()
+            n_k_pool = hk * wk + r_cnt
+        else:
+            kv_in = kv_0.contiguous()
+            n_k_pool = 0
+
+        q = self.q_norm(self.wq(q_in).reshape(b, t * n_f, self.num_heads, self.head_dim))
+        k = self.k_norm(self.wk(kv_in).reshape(b, kv_in.shape[1], self.num_heads, self.head_dim))
+        v = self.wv(kv_in).reshape(b, kv_in.shape[1], self.num_heads, self.head_dim)
+
+        if (t, h, w) == self.ref_thw and r_cnt == self.num_registers:
+            q_cos, q_sin, k_cos, k_sin = self._ref_q_cos, self._ref_q_sin, self._ref_k_cos, self._ref_k_sin
+        else:
+            q_cos, q_sin, k_cos, k_sin = self._build_clip_rope(t, h, w, x.device, q.dtype, num_registers=r_cnt)
+
+        q = self._apply_rope(q, q_cos, q_sin).transpose(1, 2).contiguous()
+        k = self._apply_rope(k, k_cos, k_sin).transpose(1, 2).contiguous()
+        v = v.transpose(1, 2).contiguous()
+
+        mask = (
+            None
+            if t <= 1
+            else get_shared_asym_kv_causal_mask(t, n_f, n_f, n_k_pool, self.window_t, x.device)
+        )
+        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        attn_out = attn_out.transpose(1, 2).reshape(b, t, n_f, c).contiguous()
+        attn_out = self.proj(attn_out).to(dtype=orig_dtype)
+
+        if regs is not None:
+            r_orig_dtype = regs.dtype
+            attn_x = attn_out[:, :, :n_hw].reshape(b, t, h, w, c)
+            attn_r = attn_out[:, :, n_hw:].to(dtype=r_orig_dtype)
+            x = x + self._drop_path(attn_x * self.ls1)
+            regs = regs + self._drop_path(attn_r * self.ls1)
+        else:
+            x = x + self._drop_path(attn_out.reshape(b, t, h, w, c) * self.ls1)
+
+        m_out = self._mlp_per_frame(x.reshape(b * t, h, w, c)).reshape(b, t, h, w, c).to(dtype=orig_dtype)
+        x = x + self._drop_path(m_out * self.ls2)
+
+        if regs is not None:
+            rm_out = self._mlp_per_frame(regs.reshape(b * t, r_cnt, c)).reshape(b, t, r_cnt, c).to(dtype=regs.dtype)
+            regs = regs + self._drop_path(rm_out * self.ls2)
+
+        return x, regs
+
+    def forward_step(
+        self,
+        x_frame: torch.Tensor,
+        state: CausalAsymKVState,
+        regs_frame: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], CausalAsymKVState]:
+        b, h, w, c = x_frame.shape
+        n_hw = h * w
+        r_cnt = regs_frame.shape[1] if regs_frame is not None else 0
+        n_f = n_hw + r_cnt
+        orig_dtype = x_frame.dtype
+        if x_frame.is_cuda and torch.is_autocast_enabled("cuda"):
+            st_dtype = torch.get_autocast_dtype("cuda")
+        elif (not x_frame.is_cuda) and torch.is_autocast_enabled("cpu"):
+            st_dtype = torch.get_autocast_dtype("cpu")
+        else:
+            st_dtype = x_frame.dtype
+
+        x_norm = self.norm1(x_frame)
+        r_norm = self.norm1(regs_frame) if regs_frame is not None else None
+        q_in = (
+            torch.cat([x_norm.reshape(b, n_hw, c), r_norm], dim=1).contiguous()
+            if r_norm is not None
+            else x_norm.reshape(b, n_hw, c).contiguous()
+        )
+
+        q = self.q_norm(self.wq(q_in).reshape(b, n_f, self.num_heads, self.head_dim))
+        t_pos = torch.tensor([state.step_idx], device=x_frame.device, dtype=torch.float32)
+        q_cos, q_sin = build_3d_rope_cos_sin(
+            t_pos, h, w, self.head_dim, x_frame.device, q.dtype,
+            rope_base=self.rope_base, num_registers=r_cnt, reg_rope_base=self.reg_rope_base,
+        )
+        q = self._apply_rope(q, q_cos, q_sin).transpose(1, 2).to(dtype=st_dtype).contiguous()
+
+        if state.step_idx == 0:
+            k0 = self.k_norm(self.wk(q_in).reshape(b, n_f, self.num_heads, self.head_dim))
+            v0 = self.wv(q_in).reshape(b, n_f, self.num_heads, self.head_dim)
+            k_anc = self._apply_rope(k0, q_cos, q_sin).transpose(1, 2).to(dtype=st_dtype).contiguous()
+            v_anc = v0.transpose(1, 2).to(dtype=st_dtype).contiguous()
+            k_all, v_all = k_anc, v_anc
+            next_state = CausalAsymKVState(
+                k_anchor=k_anc,
+                v_anchor=v_anc,
+                k_buf=state.k_buf.to(dtype=st_dtype),
+                v_buf=state.v_buf.to(dtype=st_dtype),
+                valid_pool=0,
+                step_idx=1,
+            )
+        else:
+            kv_sp, hk, wk = self._pool_spatial_kv(x_norm)
+            n_k = hk * wk + r_cnt
+            kv_in = torch.cat([kv_sp, r_norm], dim=1).contiguous() if r_norm is not None else kv_sp.contiguous()
+            kt = self.k_norm(self.wk(kv_in).reshape(b, n_k, self.num_heads, self.head_dim))
+            vt = self.wv(kv_in).reshape(b, n_k, self.num_heads, self.head_dim)
+            k_cos, k_sin = build_3d_rope_cos_sin(
+                t_pos, hk, wk, self.head_dim, x_frame.device, kt.dtype,
+                spatial_stride=float(self.kv_stride),
+                spatial_offset=0.5 * (self.kv_stride - 1),
+                rope_base=self.rope_base,
+                num_registers=r_cnt,
+                reg_rope_base=self.reg_rope_base,
+            )
+            k_cur = self._apply_rope(kt, k_cos, k_sin).transpose(1, 2).to(dtype=st_dtype).contiguous()
+            v_cur = vt.transpose(1, 2).to(dtype=st_dtype).contiguous()
+
+            k_anc = state.k_anchor.to(dtype=st_dtype)
+            v_anc = state.v_anchor.to(dtype=st_dtype)
+            cap = state.k_buf.shape[2]
+            vp = min(state.valid_pool, cap)
+
+            if vp > 0:
+                k_hist = state.k_buf[:, :, :vp].to(dtype=st_dtype).reshape(b, self.num_heads, vp * n_k, self.head_dim)
+                v_hist = state.v_buf[:, :, :vp].to(dtype=st_dtype).reshape(b, self.num_heads, vp * n_k, self.head_dim)
+                k_all = torch.cat([k_anc, k_hist, k_cur], dim=2).contiguous()
+                v_all = torch.cat([v_anc, v_hist, v_cur], dim=2).contiguous()
+            else:
+                k_all = torch.cat([k_anc, k_cur], dim=2).contiguous()
+                v_all = torch.cat([v_anc, v_cur], dim=2).contiguous()
+
+            if cap > 0:
+                if vp < cap:
+                    next_k_buf = state.k_buf.to(dtype=st_dtype).clone()
+                    next_v_buf = state.v_buf.to(dtype=st_dtype).clone()
+                    next_k_buf[:, :, vp] = k_cur
+                    next_v_buf[:, :, vp] = v_cur
+                    next_vp = vp + 1
+                elif cap == 1:
+                    next_k_buf = k_cur.unsqueeze(2)
+                    next_v_buf = v_cur.unsqueeze(2)
+                    next_vp = 1
+                else:
+                    next_k_buf = torch.cat([state.k_buf[:, :, 1:].to(dtype=st_dtype), k_cur.unsqueeze(2)], dim=2)
+                    next_v_buf = torch.cat([state.v_buf[:, :, 1:].to(dtype=st_dtype), v_cur.unsqueeze(2)], dim=2)
+                    next_vp = cap
+            else:
+                next_k_buf = state.k_buf.to(dtype=st_dtype)
+                next_v_buf = state.v_buf.to(dtype=st_dtype)
+                next_vp = 0
+
+            next_state = CausalAsymKVState(
+                k_anchor=k_anc,
+                v_anchor=v_anc,
+                k_buf=next_k_buf,
+                v_buf=next_v_buf,
+                valid_pool=next_vp,
+                step_idx=state.step_idx + 1,
+            )
+
+        attn_out = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=None)
+        attn_out = attn_out.transpose(1, 2).reshape(b, n_f, c).contiguous()
+        attn_out = self.proj(attn_out).to(dtype=orig_dtype)
+
+        if regs_frame is not None:
+            r_orig_dtype = regs_frame.dtype
+            x = x_frame + attn_out[:, :n_hw].reshape(b, h, w, c) * self.ls1
+            regs_out = regs_frame + attn_out[:, n_hw:].to(dtype=r_orig_dtype) * self.ls1
+        else:
+            x = x_frame + attn_out.reshape(b, h, w, c) * self.ls1
+            regs_out = None
+
+        x = x + self._mlp_per_frame(x).to(dtype=orig_dtype) * self.ls2
+        if regs_out is not None:
+            regs_out = regs_out + self._mlp_per_frame(regs_out).to(dtype=regs_out.dtype) * self.ls2
+
+        return x, regs_out, next_state
 
 
 # ---------------------------------------------------------------------------

@@ -42,7 +42,10 @@ from .temporal_mem_attn import (
     MemAttnStateV2,
     MemoryBankAttentionPropagator,
     MemoryBankAttentionPropagatorCorr16,
+    MemoryBankAttentionPropagatorMFCorr16,
     MemoryBankAttentionPropagatorV2,
+    MFBankCorr16,
+    MFBankCorr16State,
 )
 from .video_backbones import (
     VideoHybridPyramidBackbone,
@@ -96,6 +99,13 @@ WAVE13_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_vit5_s8_hgha_itercorr_128m",
 )
 
+# Wave 14 Occlusion-Protected MFBankCorr16 + Prompt-Pinned SPRINT AsymKV (~128M ± 2%, strictly causal)
+WAVE14_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_s8_mfcorr16_128m",
+    "vid_vit5_s8_sprint_mfcorr16_128m",
+    "vid_hgha_mfcorr16_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     DISTILL_ARCH_NAMES
@@ -104,6 +114,7 @@ SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     + WAVE11_DISTILL_ARCH_NAMES
     + WAVE12_DISTILL_ARCH_NAMES
     + WAVE13_DISTILL_ARCH_NAMES
+    + WAVE14_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -242,6 +253,18 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 num_object_slots=16,
                 corr_dim=128,
                 max_corr_tokens=2048,
+            )
+        elif self.propagator_version == "mfcorr16":
+            self.propagator = MemoryBankAttentionPropagatorMFCorr16(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=max_recent_frames,
+                num_object_slots=16,
+                corr_dim=128,
+                max_corr_tokens=2048,
+                prev_vis_conf_thresh=0.35,
+                prev_vis_min_area=0.20,
             )
         elif self.propagator_version == "v1":
             self.propagator = MemoryBankAttentionPropagator(
@@ -683,21 +706,45 @@ def build_distill_vos_model(
         "vid_vit5_s8_itercorr_128m",
         "vid_vit5_s8_hgha_corr16_128m",
         "vid_vit5_s8_hgha_itercorr_128m",
+        "vid_vit5_s8_mfcorr16_128m",
+        "vid_vit5_s8_sprint_mfcorr16_128m",
     ):
         is_hgha = arch_name in ("vid_vit5_s8_hgha_corr16_128m", "vid_vit5_s8_hgha_itercorr_128m")
-        is_itercorr = arch_name in ("vid_vit5_s8_itercorr_128m", "vid_vit5_s8_hgha_itercorr_128m")
-        prop_ver = "v1" if arch_name == "vid_vit5_s8_hhha_128m" else "corr16"
+        is_sprint = arch_name == "vid_vit5_s8_sprint_mfcorr16_128m"
+        is_mfcorr = arch_name in ("vid_vit5_s8_mfcorr16_128m", "vid_vit5_s8_sprint_mfcorr16_128m")
+        is_itercorr = arch_name in (
+            "vid_vit5_s8_itercorr_128m",
+            "vid_vit5_s8_hgha_itercorr_128m",
+            "vid_vit5_s8_mfcorr16_128m",
+            "vid_vit5_s8_sprint_mfcorr16_128m",
+        )
+        if arch_name == "vid_vit5_s8_hhha_128m":
+            prop_ver = "v1"
+        elif is_mfcorr:
+            prop_ver = "mfcorr16"
+        else:
+            prop_ver = "corr16"
         dec_ver = "itercorr2" if is_itercorr else "v1"
+        if is_sprint:
+            # Wave-14 SPRINT 2H:2G:4A (Prompt-Pinned AsymKV stride=2): hidden=2688 (42x64) -> ~128.02M exact!
+            block_pattern: Tuple[str, ...] = ("H_st", "G_st", "A_asym", "A_asym")
+            mlp_ratio = 3.5
+        elif is_hgha:
+            # HGHA: hidden=2496 (39x64) -> 128.11M / 128.25M exact!
+            block_pattern = ("H_st", "G_st", "H_st", "A_st")
+            mlp_ratio = 3.25
+        else:
+            # HHHA: hidden=2304 (9x256) -> 128.14M / 128.25M / 128.39M / 128.45M exact!
+            block_pattern = ("H_st", "H_st", "H_st", "A_st")
+            mlp_ratio = 3.0
         backbone = VideoViT5ConvStemBackbone(
             stem_dims=(128, 256),
             dim=768,
             depth=16,
             num_heads=12,
             num_registers=4,
-            block_pattern=("H_st", "G_st", "H_st", "A_st") if is_hgha else ("H_st", "H_st", "H_st", "A_st"),
-            # HHHA: hidden=2304 (9x256) -> 128.14M / 128.25M / 128.39M
-            # HGHA: hidden=2496 (39x64) -> 128.11M / 128.25M exact!
-            mlp_ratio=3.25 if is_hgha else 3.0,
+            block_pattern=block_pattern,
+            mlp_ratio=mlp_ratio,
             stem_mlp_ratio=4.0,
             window_t=window_t,
             fft_backend=fft_backend,
@@ -708,13 +755,14 @@ def build_distill_vos_model(
             stem_type="hyena",
             stage_depths=(2, 2),
             gdn_gate_rank=8,
+            asym_kv_stride=2,
         )
         neck = HybridStemFPNNeck(in_channels=(128, 256, 768), mem_dim=256, p8_dim=256, p4_dim=128)
         return CausalVideoDistillVOS(
             arch_name=arch_name,
             backbone=backbone,
             neck=neck,
-            is_isotropic=False,  # native s4/s8 HyenaND skips + s16 ViT-5 HHHA/HGHA -> HybridStemFPNNeck
+            is_isotropic=False,  # native s4/s8 HyenaND skips + s16 ViT-5 HHHA/HGHA/SPRINT -> HybridStemFPNNeck
             mem_dim=256,
             p8_dim=256,
             p4_dim=128,
@@ -759,9 +807,19 @@ def build_distill_vos_model(
             mem_num_layers=mem_num_layers,
         )
 
-    if arch_name in ("vid_hhha_memv2_128m", "vid_hhha_corr16_128m", "vid_hgha_corr16_128m"):
-        spec_key = "vid_hgha_trihybrid_128m" if arch_name == "vid_hgha_corr16_128m" else "vid_hhha_st_heavy_128m"
-        prop_ver = "v2" if arch_name == "vid_hhha_memv2_128m" else "corr16"
+    if arch_name in ("vid_hhha_memv2_128m", "vid_hhha_corr16_128m", "vid_hgha_corr16_128m", "vid_hgha_mfcorr16_128m"):
+        spec_key = (
+            "vid_hgha_trihybrid_128m"
+            if arch_name in ("vid_hgha_corr16_128m", "vid_hgha_mfcorr16_128m")
+            else "vid_hhha_st_heavy_128m"
+        )
+        if arch_name == "vid_hhha_memv2_128m":
+            prop_ver = "v2"
+        elif arch_name == "vid_hgha_mfcorr16_128m":
+            prop_ver = "mfcorr16"
+        else:
+            prop_ver = "corr16"
+        dec_ver = "itercorr2" if arch_name == "vid_hgha_mfcorr16_128m" else "v1"
         spec = _PYRAMID_SPECS[spec_key]
         backbone = VideoHybridPyramidBackbone(
             dims=spec["dims"],
@@ -790,6 +848,7 @@ def build_distill_vos_model(
             max_recent_frames=max_recent_frames,
             mem_num_layers=mem_num_layers,
             propagator_version=prop_ver,
+            decoder_version=dec_ver,
         )
 
     spec = _PYRAMID_SPECS[arch_name]

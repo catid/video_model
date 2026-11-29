@@ -16,6 +16,7 @@ Key guarantees:
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 from pathlib import Path
@@ -218,6 +219,12 @@ class VOSTrainClipDataset(Dataset):
         tiny_zoom_prob: float = 0.0,
         tiny_zoom_scale_range: Tuple[float, float] = (1.35, 1.80),
         tiny_zoom_area_range: Tuple[float, float] = (2.0e-4, 2.5e-2),
+        scale_jitter_prob: float = 0.0,
+        scale_jitter_range: Tuple[float, float] = (0.70, 1.65),
+        prompt_part_drop_prob: float = 0.0,
+        prompt_part_drop_min_area_px: int = 512,
+        prompt_part_drop_min_out_pixels: int = 64,
+        prompt_part_drop_cut_range: Tuple[float, float] = (0.72, 0.88),
         temporal_stride_mix: bool = False,
         temporal_stride_choices: Tuple[int, ...] = (1, 2, 3, 4),
         autolabel_data_root: Optional[str | Path] = None,
@@ -252,6 +259,28 @@ class VOSTrainClipDataset(Dataset):
                 f"tiny_zoom_area_range must satisfy 0 < lo <= hi <= 1, got {tiny_zoom_area_range}"
             )
         self.tiny_zoom_area_range = (tz_a_lo, tz_a_hi)
+        self.scale_jitter_prob = float(scale_jitter_prob)
+        if not (0.0 <= self.scale_jitter_prob <= 1.0):
+            raise ValueError(f"scale_jitter_prob must be in [0, 1], got {scale_jitter_prob}")
+        sj_lo, sj_hi = float(scale_jitter_range[0]), float(scale_jitter_range[1])
+        if sj_lo <= 0.1 or sj_hi < sj_lo:
+            raise ValueError(
+                f"scale_jitter_range must satisfy 0.1 < lo <= hi, got {scale_jitter_range}"
+            )
+        self.scale_jitter_range = (sj_lo, sj_hi)
+        self.prompt_part_drop_prob = float(prompt_part_drop_prob)
+        if not (0.0 <= self.prompt_part_drop_prob <= 1.0):
+            raise ValueError(
+                f"prompt_part_drop_prob must be in [0, 1], got {prompt_part_drop_prob}"
+            )
+        self.prompt_part_drop_min_area_px = max(int(prompt_part_drop_min_area_px), 1)
+        self.prompt_part_drop_min_out_pixels = max(int(prompt_part_drop_min_out_pixels), 1)
+        pp_lo, pp_hi = float(prompt_part_drop_cut_range[0]), float(prompt_part_drop_cut_range[1])
+        if not (0.0 < pp_lo <= pp_hi < 1.0):
+            raise ValueError(
+                f"prompt_part_drop_cut_range must satisfy 0 < lo <= hi < 1, got {prompt_part_drop_cut_range}"
+            )
+        self.prompt_part_drop_cut_range = (pp_lo, pp_hi)
         self.temporal_stride_mix = bool(temporal_stride_mix)
         parsed_strides = tuple(sorted({int(s) for s in temporal_stride_choices}))
         if not parsed_strides or parsed_strides[0] < 1:
@@ -470,13 +499,39 @@ class VOSTrainClipDataset(Dataset):
 
         min_scale = max(self.crop_h / max(orig_h, 1), self.crop_w / max(orig_w, 1))
         tiny_oid = self._select_tiny_zoom_target(mask_list[0], rng)
+        roi_oid: Optional[int] = None
+        do_zoom_out = False
         if tiny_oid is not None:
             tz_lo, tz_hi = self.tiny_zoom_scale_range
             scale = min_scale * rng.uniform(tz_lo, tz_hi)
+            roi_oid = tiny_oid
+        elif self.scale_jitter_prob > 0.0 and rng.random() < self.scale_jitter_prob:
+            # Causal ROI-Zoom / Scale-Jitter: strictly frame-0 conditioned (zero future leakage!).
+            # Guards tiny frame-0 targets from zoom-out disappearance (`eff_lo >= 1.0`).
+            m0 = mask_list[0]
+            f0_oids = [int(x) for x in np.unique(m0) if 0 < int(x) < 255]
+            sj_lo, sj_hi = self.scale_jitter_range
+            eff_lo = sj_lo
+            if f0_oids:
+                tot0 = float(max(int(m0.shape[0]) * int(m0.shape[1]), 1))
+                min_px = min(int(np.count_nonzero(m0 == oid)) for oid in f0_oids)
+                if min_px < 256 or (float(min_px) / tot0) < 0.005:
+                    eff_lo = max(1.0, sj_lo)
+            sj_factor = rng.uniform(eff_lo, max(eff_lo, sj_hi))
+            scale = min_scale * sj_factor
+            if sj_factor < 1.0:
+                do_zoom_out = True
+            elif f0_oids:
+                roi_oid = int(rng.choice(f0_oids))
         else:
             scale = min_scale * rng.uniform(1.0, 1.35)
-        new_h = max(int(round(orig_h * scale)), self.crop_h)
-        new_w = max(int(round(orig_w * scale)), self.crop_w)
+
+        if do_zoom_out:
+            new_h = max(int(round(orig_h * scale)), 16)
+            new_w = max(int(round(orig_w * scale)), 16)
+        else:
+            new_h = max(int(round(orig_h * scale)), self.crop_h)
+            new_w = max(int(round(orig_w * scale)), self.crop_w)
 
         do_hflip = rng.random() < 0.5
 
@@ -497,23 +552,61 @@ class VOSTrainClipDataset(Dataset):
             resized_rgbs.append(img_r)
             resized_masks.append(np.asarray(m_pil, dtype=np.uint8))
 
+        if do_zoom_out and (new_h < self.crop_h or new_w < self.crop_w):
+            # Guard: if zoom-out eliminated all frame-0 foreground, re-resize at min_scale safely.
+            fg0_chk = (resized_masks[0] > 0) & (resized_masks[0] < 255)
+            if not fg0_chk.any() and ((mask_list[0] > 0) & (mask_list[0] < 255)).any():
+                new_h = max(int(round(orig_h * min_scale)), self.crop_h)
+                new_w = max(int(round(orig_w * min_scale)), self.crop_w)
+                resized_rgbs = []
+                resized_masks = []
+                for img, m in zip(rgb_list, mask_list):
+                    img_r = img.resize((new_w, new_h), Image.BILINEAR) if img.size != (new_w, new_h) else img
+                    m_pil = Image.fromarray(m, mode="L")
+                    if m.shape != (new_h, new_w):
+                        m_pil = m_pil.resize((new_w, new_h), Image.NEAREST)
+                    if do_hflip:
+                        img_r = TF.hflip(img_r)
+                        m_pil = TF.hflip(m_pil)
+                    resized_rgbs.append(img_r)
+                    resized_masks.append(np.asarray(m_pil, dtype=np.uint8))
+            else:
+                canv_h = max(new_h, self.crop_h)
+                canv_w = max(new_w, self.crop_w)
+                pad_y = rng.randint(0, canv_h - new_h) if canv_h > new_h else 0
+                pad_x = rng.randint(0, canv_w - new_w) if canv_w > new_w else 0
+                mean_rgb = (124, 116, 104)
+                padded_rgbs: List[Image.Image] = []
+                padded_masks: List[np.ndarray] = []
+                for img_r, m_r in zip(resized_rgbs, resized_masks):
+                    rgb_c = Image.new("RGB", (canv_w, canv_h), mean_rgb)
+                    rgb_c.paste(img_r, (pad_x, pad_y))
+                    m_c = np.full((canv_h, canv_w), 255, dtype=np.uint8)
+                    m_c[pad_y : pad_y + new_h, pad_x : pad_x + new_w] = m_r
+                    padded_rgbs.append(rgb_c)
+                    padded_masks.append(m_c)
+                resized_rgbs = padded_rgbs
+                resized_masks = padded_masks
+                new_h, new_w = canv_h, canv_w
+
         max_y = new_h - self.crop_h
         max_x = new_w - self.crop_w
         best_y = rng.randint(0, max_y) if max_y > 0 else 0
         best_x = rng.randint(0, max_x) if max_x > 0 else 0
 
-        placed_tiny = False
-        if tiny_oid is not None:
-            t_mask0 = resized_masks[0] == tiny_oid
+        placed_roi = False
+        if roi_oid is not None:
+            t_mask0 = resized_masks[0] == roi_oid
             if t_mask0.any():
                 ys, xs = np.nonzero(t_mask0)
                 y_min, y_max = int(ys.min()), int(ys.max())
                 x_min, x_max = int(xs.min()), int(xs.max())
                 cy = float(ys.mean())
                 cx = float(xs.mean())
-                cand_y = int(round(cy + rng.uniform(-0.10, 0.10) * self.crop_h)) - self.crop_h // 2
-                cand_x = int(round(cx + rng.uniform(-0.10, 0.10) * self.crop_w)) - self.crop_w // 2
-                # Clamp crop so the entire tiny target bounding box stays strictly inside the crop
+                jitter = 0.10 if tiny_oid is not None else 0.15
+                cand_y = int(round(cy + rng.uniform(-jitter, jitter) * self.crop_h)) - self.crop_h // 2
+                cand_x = int(round(cx + rng.uniform(-jitter, jitter) * self.crop_w)) - self.crop_w // 2
+                # Clamp crop so the entire ROI target bounding box stays strictly inside the crop
                 # whenever it fits (zero target clipping / zero dropping); fall back to centroid guard.
                 lo_y = max(0, y_max - self.crop_h + 1)
                 hi_y = min(max_y, y_min)
@@ -531,9 +624,9 @@ class VOSTrainClipDataset(Dataset):
                     pick = len(ys) // 2
                     best_y = int(np.clip(int(ys[pick]) - self.crop_h // 2, 0, max_y))
                     best_x = int(np.clip(int(xs[pick]) - self.crop_w // 2, 0, max_x))
-                placed_tiny = True
+                placed_roi = True
 
-        if not placed_tiny:
+        if not placed_roi:
             fg0 = (resized_masks[0] > 0) & (resized_masks[0] < 255)
             if fg0.any() and (max_y > 0 or max_x > 0):
                 for _ in range(6):
@@ -569,7 +662,46 @@ class VOSTrainClipDataset(Dataset):
 
         frames_tensor = _normalize_rgb_clip(np.stack(cropped_rgbs_np, axis=0))  # [T, 3, H, W]
         raw_masks = np.stack(cropped_masks_np, axis=0)                          # [T, H, W]
-        return frames_tensor, raw_masks, (tiny_oid if placed_tiny else None)
+        return frames_tensor, raw_masks, (roi_oid if placed_roi else None)
+
+    @staticmethod
+    def _apply_prompt_part_drop(
+        mask_2d: np.ndarray,
+        *,
+        prob: float,
+        min_area_px: int,
+        min_out_pixels: int,
+        cut_frac_range: Tuple[float, float],
+        rng: random.Random,
+    ) -> np.ndarray:
+        """Tiny-guarded outer-slice part-drop applied strictly to the prompt mask (never GT targets).
+
+        Guarantees 0% mutation when `prob <= 0.0` or `area < min_area_px` (default 512 px), always
+        retains `>= min_out_pixels` (default 64 px), and outputs a strict subset of `mask_2d`.
+        """
+        if prob <= 0.0:
+            return mask_2d
+        ys, xs = np.nonzero(mask_2d)
+        src_area = int(ys.size)
+        if src_area < min_area_px:
+            return mask_2d
+        if rng.random() >= prob:
+            return mask_2d
+        ang = rng.uniform(0.0, 2.0 * math.pi)
+        proj = xs.astype(np.float32) * math.cos(ang) + ys.astype(np.float32) * math.sin(ang)
+        p_min = float(proj.min())
+        p_max = float(proj.max())
+        if p_max <= p_min + 1e-6:
+            return mask_2d
+        cut_frac = rng.uniform(float(cut_frac_range[0]), float(cut_frac_range[1]))
+        p_cut = p_min + cut_frac * (p_max - p_min)
+        keep = proj <= p_cut
+        n_keep = int(keep.sum())
+        if n_keep < min_out_pixels or n_keep >= src_area:
+            return mask_2d
+        out = np.zeros_like(mask_2d, dtype=bool)
+        out[ys[keep], xs[keep]] = True
+        return out
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         rng = random
@@ -635,7 +767,17 @@ class VOSTrainClipDataset(Dataset):
                 continue
             valid_objects[slot_idx] = True
             has_prompt[first_t, slot_idx] = True
-            prompt_masks[first_t, slot_idx] = torch.from_numpy(obj_bin[first_t].astype(np.float32))
+            prompt_bin = obj_bin[first_t]
+            if self.prompt_part_drop_prob > 0.0:
+                prompt_bin = self._apply_prompt_part_drop(
+                    prompt_bin,
+                    prob=self.prompt_part_drop_prob,
+                    min_area_px=self.prompt_part_drop_min_area_px,
+                    min_out_pixels=self.prompt_part_drop_min_out_pixels,
+                    cut_frac_range=self.prompt_part_drop_cut_range,
+                    rng=rng,
+                )
+            prompt_masks[first_t, slot_idx] = torch.from_numpy(prompt_bin.astype(np.float32))
             target_masks[torch.from_numpy(obj_bin)] = slot_idx + 1
             slot_idx += 1
 

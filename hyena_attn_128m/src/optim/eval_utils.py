@@ -305,6 +305,178 @@ def apply_hmm_bayes_to_multiobj_logits(
     return out, p_hmm_tk
 
 
+def combine_hflip_tta_probs(
+    logits_orig: torch.Tensor,
+    logits_flip_unflipped: torch.Tensor,
+) -> torch.Tensor:
+    """Average multi-object softmax probabilities from original and unflipped H-flip passes.
+
+    Args:
+        logits_orig: `[T, K+1, H, W]` multi-object logits from original orientation.
+        logits_flip_unflipped: `[T, K+1, H, W]` logits from H-flipped pass, unflipped back along W.
+
+    Returns:
+        `[T, K+1, H, W]` FP32 probability tensor `0.5 * (softmax(orig) + softmax(flip_unflipped))`.
+    """
+    p_orig = F.softmax(logits_orig.float(), dim=1)
+    p_flip = F.softmax(logits_flip_unflipped.float(), dim=1)
+    return 0.5 * (p_orig + p_flip)
+
+
+def combine_hflip_tta_logits(
+    logits_orig: torch.Tensor,
+    logits_flip_unflipped: torch.Tensor,
+    *,
+    eps: float = 1e-7,
+) -> torch.Tensor:
+    """Convert H-flip TTA averaged probabilities into background-anchored FP32 log-odds `[T, K+1, H, W]`.
+
+    Uses `z_c = log(p_c) - log(p_0)` so channel `0` (background) is identically `0.0`,
+    `softmax(z, dim=1) == p_avg`, and foreground channels `z[:, 1:]` carry exact FG-vs-BG
+    log-odds compatible with both `argmax` decoding and `apply_hmm_bayes_to_multiobj_logits`.
+    """
+    p_avg = combine_hflip_tta_probs(logits_orig, logits_flip_unflipped).clamp_min(float(eps))
+    log_p = torch.log(p_avg)
+    return log_p - log_p[:, :1]
+
+
+def _decode_tensor_to_slots(
+    tensor_t: torch.Tensor,
+    orig_hw: Tuple[int, int],
+) -> np.ndarray:
+    """Decode `[T, K+1, Hin, Win]` logits or probabilities to `uint8` slot indices `[T, H, W]`."""
+    orig_h, orig_w = int(orig_hw[0]), int(orig_hw[1])
+    t_len = int(tensor_t.shape[0])
+    if t_len == 0:
+        return np.zeros((0, orig_h, orig_w), dtype=np.uint8)
+    if (tensor_t.shape[-2], tensor_t.shape[-1]) != (orig_h, orig_w):
+        # Upsample frame-by-frame in FP32 to cap peak VRAM on long high-res MOSE clips
+        pred_slots_list = []
+        for t_i in range(t_len):
+            up = F.interpolate(
+                tensor_t[t_i : t_i + 1].float(),
+                size=(orig_h, orig_w),
+                mode="bilinear",
+                align_corners=False,
+            )
+            pred_slots_list.append(up.argmax(dim=1)[0].to(dtype=torch.uint8).cpu().numpy())
+        return np.stack(pred_slots_list, axis=0)
+    return tensor_t.float().argmax(dim=1).to(dtype=torch.uint8).cpu().numpy()
+
+
+def decode_hflip_tta_streaming(
+    logits_orig_cpu: torch.Tensor,
+    logits_flip_raw_cpu: torch.Tensor,
+    orig_hw: Tuple[int, int],
+    device: torch.device,
+    *,
+    eval_hmm_bayes: bool = False,
+    object_first_frames: Optional[Sequence[int]] = None,
+    hmm_stay_prob: float = 0.80,
+    hmm_gamma: float = 0.50,
+    hmm_thresh: float = 0.50,
+    hmm_presence_topk: int = 16,
+    chunk_t: int = 8,
+    already_unflipped: bool = False,
+) -> np.ndarray:
+    """Memory-bounded streaming H-flip TTA combiner & decoder (`<= 0.5 GiB` peak GPU VRAM).
+
+    Expects Pass-1 and Pass-2 logits already offloaded off GPU (native dtype, e.g. BF16/FP32)
+    so peak GPU VRAM during H-flip TTA never exceeds single-pass inference even on long
+    multi-object MOSE clips (`T=400+, K=15+`). Numerically bit-exact with full-tensor
+    `combine_hflip_tta_probs` / `apply_hmm_bayes_to_multiobj_logits(combine_hflip_tta_logits)`.
+    """
+    if logits_orig_cpu.ndim != 4 or logits_flip_raw_cpu.shape != logits_orig_cpu.shape:
+        raise ValueError(
+            f"Expected matching 4D [T, K+1, H, W] tensors, got {tuple(logits_orig_cpu.shape)} "
+            f"and {tuple(logits_flip_raw_cpu.shape)}"
+        )
+    orig_h, orig_w = int(orig_hw[0]), int(orig_hw[1])
+    t_len, kp1, _hin, _win = logits_orig_cpu.shape
+    k = kp1 - 1
+    if t_len == 0:
+        return np.zeros((0, orig_h, orig_w), dtype=np.uint8)
+    step_t = max(int(chunk_t), 1)
+
+    p_hmm_tk: Optional[torch.Tensor] = None
+    gate_starts: List[int] = []
+    g_val = float(hmm_gamma)
+    logit_thresh = 0.0
+    if eval_hmm_bayes:
+        if not math.isfinite(g_val) or g_val < 0.0:
+            raise ValueError(f"hmm_gamma must be finite and >= 0.0, got {hmm_gamma}")
+        th_val = float(hmm_thresh)
+        if not (0.0 < th_val < 1.0):
+            raise ValueError(f"hmm_thresh must be in (0, 1), got {hmm_thresh}")
+        sp_val = float(hmm_stay_prob)
+        if not (0.0 < sp_val < 1.0):
+            raise ValueError(f"hmm_stay_prob must be in (0, 1), got {hmm_stay_prob}")
+        if object_first_frames is not None and len(object_first_frames) != k:
+            raise ValueError(
+                f"object_first_frames length ({len(object_first_frames)}) != num_objects ({k})"
+            )
+        logit_thresh = math.log(th_val / (1.0 - th_val))
+        occ_chunks: List[torch.Tensor] = []
+        for t0 in range(0, t_len, step_t):
+            t1 = min(t0 + step_t, t_len)
+            a = logits_orig_cpu[t0:t1].to(device=device)
+            b = logits_flip_raw_cpu[t0:t1].to(device=device)
+            if not already_unflipped:
+                b = torch.flip(b, dims=(-1,))
+            z_chunk = combine_hflip_tta_logits(a, b)
+            occ_chunks.append(
+                extract_frame_presence_logits(z_chunk[:, 1:], presence_topk=hmm_presence_topk)
+            )
+        occ_tk = torch.cat(occ_chunks, dim=0)  # [T, K]
+        p_hmm_tk = torch.zeros((t_len, k), dtype=torch.float32, device=device)
+        for slot_idx in range(k):
+            t0_s = (
+                0
+                if object_first_frames is None
+                else max(0, min(int(object_first_frames[slot_idx]), t_len))
+            )
+            gate_starts.append(t0_s + 1)  # preserve_first_frame=True
+            if t0_s >= t_len:
+                continue
+            p_k = hmm_smooth_occ_posterior(
+                occ_tk[t0_s:, slot_idx],
+                stay_prob=sp_val,
+                from_logits=True,
+                pin_t0_visible=True,
+            )
+            p_hmm_tk[t0_s:, slot_idx] = p_k
+
+    slot_chunks: List[np.ndarray] = []
+    for t0 in range(0, t_len, step_t):
+        t1 = min(t0 + step_t, t_len)
+        a = logits_orig_cpu[t0:t1].to(device=device)
+        b = logits_flip_raw_cpu[t0:t1].to(device=device)
+        if not already_unflipped:
+            b = torch.flip(b, dims=(-1,))
+        if eval_hmm_bayes and p_hmm_tk is not None:
+            z_chunk = combine_hflip_tta_logits(a, b)
+            for slot_idx in range(k):
+                gs = gate_starts[slot_idx]
+                rel_start = max(0, gs - t0)
+                if rel_start >= (t1 - t0):
+                    continue
+                z_sub = z_chunk[rel_start:, slot_idx + 1].clamp(-30.0, 30.0)
+                p_sub = p_hmm_tk[t0 + rel_start : t1, slot_idx].view(-1, 1, 1)
+                log_p_gated = g_val * torch.log(p_sub.clamp_min(1e-7)) + F.logsigmoid(z_sub)
+                z_gated = (
+                    log_p_gated
+                    - torch.log((-torch.expm1(log_p_gated)).clamp_min(1e-30))
+                    - logit_thresh
+                )
+                z_chunk[rel_start:, slot_idx + 1] = z_gated
+            slot_chunks.append(_decode_tensor_to_slots(z_chunk, (orig_h, orig_w)))
+        else:
+            p_chunk = combine_hflip_tta_probs(a, b)
+            slot_chunks.append(_decode_tensor_to_slots(p_chunk, (orig_h, orig_w)))
+
+    return np.concatenate(slot_chunks, axis=0)
+
+
 def _infer_video_items(
     model: nn.Module,
     items: Sequence[Dict[str, Any]],
@@ -318,6 +490,7 @@ def _infer_video_items(
     hmm_gamma: float = 0.50,
     hmm_presence_topk: int = 16,
     hmm_thresh: float = 0.50,
+    eval_tta_hflip: bool = False,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Run uncompiled `model.predict_video` over a sequence of preloaded or loaded video items."""
     local_obj_results: List[Dict[str, Any]] = []
@@ -331,8 +504,8 @@ def _infer_video_items(
 
     with eager_ctx:
         for item in items:
-            frames = item["frames"].unsqueeze(0).to(device=device, non_blocking=True)
-            prompt_masks = item["prompt_masks"].unsqueeze(0).to(device=device, non_blocking=True)
+            frames = item["frames"].unsqueeze(0).to(device=device, non_blocking=True).contiguous()
+            prompt_masks = item["prompt_masks"].unsqueeze(0).to(device=device, non_blocking=True).contiguous()
             has_prompt = item["has_prompt"].unsqueeze(0).to(device=device, non_blocking=True)
             object_ids: List[int] = item["object_ids"]
             k = len(object_ids)
@@ -349,39 +522,78 @@ def _infer_video_items(
                     valid_objects=valid_objects,
                     window_size=window_size,
                 )  # [1, T, K+1, Hin, Win]
-            clear_fn = getattr(model, "clear_static_filter_cache", None)
-            if callable(clear_fn):
-                # Free per-resolution cached FFT filters after each video so 200-vid YTVOS eval bounds VRAM
-                clear_fn()
 
-            logits_t = logits[0].float()
-            if eval_hmm_bayes:
-                first_frame_map = item.get("object_first_frame_idx", {})
-                obj_first_frames = [int(first_frame_map.get(oid, 0)) for oid in object_ids]
-                logits_t, _ = apply_hmm_bayes_to_multiobj_logits(
-                    logits_t,
-                    object_first_frames=obj_first_frames,
-                    stay_prob=hmm_stay_prob,
-                    gamma=hmm_gamma,
-                    thresh=hmm_thresh,
-                    presence_topk=hmm_presence_topk,
-                    preserve_first_frame=True,
-                )
-            t_len = int(logits_t.shape[0])
-            if (logits_t.shape[-2], logits_t.shape[-1]) != (orig_h, orig_w):
-                # Upsample frame-by-frame to cap peak VRAM on long high-res MOSE clips
-                pred_slots_list = []
-                for t_i in range(t_len):
-                    up = F.interpolate(
-                        logits_t[t_i : t_i + 1],
-                        size=(orig_h, orig_w),
-                        mode="bilinear",
-                        align_corners=False,
+            clear_fn = getattr(model, "clear_static_filter_cache", None)
+            if eval_tta_hflip:
+                # Offload Pass-1 logits off GPU BEFORE Pass-2 so peak VRAM never exceeds
+                # single-pass inference on long multi-object MOSE clips (0 OOM!).
+                logits_orig_cpu = logits[0].detach().cpu()
+                del logits
+                frames_flip = torch.flip(frames, dims=(-1,)).contiguous()
+                prompts_flip = torch.flip(prompt_masks, dims=(-1,)).contiguous()
+                del frames, prompt_masks
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    logits_flip_raw = model.predict_video(
+                        frames=frames_flip,
+                        prompt_masks=prompts_flip,
+                        has_prompt=has_prompt,
+                        valid_objects=valid_objects,
+                        window_size=window_size,
                     )
-                    pred_slots_list.append(up.argmax(dim=1)[0].to(dtype=torch.uint8).cpu().numpy())
-                pred_slots = np.stack(pred_slots_list, axis=0)
+                logits_flip_cpu = logits_flip_raw[0].detach().cpu()
+                del logits_flip_raw, frames_flip, prompts_flip
+                if callable(clear_fn):
+                    # Free per-resolution cached FFT filters after both passes so 200-vid YTVOS eval bounds VRAM
+                    clear_fn()
+
+                first_frame_map = item.get("object_first_frame_idx", {})
+                obj_first_frames = (
+                    [int(first_frame_map.get(oid, 0)) for oid in object_ids]
+                    if eval_hmm_bayes
+                    else None
+                )
+                t_len = int(logits_orig_cpu.shape[0])
+                pred_slots = decode_hflip_tta_streaming(
+                    logits_orig_cpu=logits_orig_cpu,
+                    logits_flip_raw_cpu=logits_flip_cpu,
+                    orig_hw=(orig_h, orig_w),
+                    device=device,
+                    eval_hmm_bayes=eval_hmm_bayes,
+                    object_first_frames=obj_first_frames,
+                    hmm_stay_prob=hmm_stay_prob,
+                    hmm_gamma=hmm_gamma,
+                    hmm_thresh=hmm_thresh,
+                    hmm_presence_topk=hmm_presence_topk,
+                    already_unflipped=False,
+                )
+                del logits_orig_cpu, logits_flip_cpu
             else:
-                pred_slots = logits_t.argmax(dim=1).to(dtype=torch.uint8).cpu().numpy()
+                del frames, prompt_masks
+                if callable(clear_fn):
+                    # Free per-resolution cached FFT filters after each video so 200-vid YTVOS eval bounds VRAM
+                    clear_fn()
+                logits_t = logits[0]
+                del logits
+                t_len = int(logits_t.shape[0])
+                if eval_hmm_bayes:
+                    logits_f32 = logits_t.float()
+                    del logits_t
+                    first_frame_map = item.get("object_first_frame_idx", {})
+                    obj_first_frames = [int(first_frame_map.get(oid, 0)) for oid in object_ids]
+                    logits_f32, _ = apply_hmm_bayes_to_multiobj_logits(
+                        logits_f32,
+                        object_first_frames=obj_first_frames,
+                        stay_prob=hmm_stay_prob,
+                        gamma=hmm_gamma,
+                        thresh=hmm_thresh,
+                        presence_topk=hmm_presence_topk,
+                        preserve_first_frame=True,
+                    )
+                    pred_slots = _decode_tensor_to_slots(logits_f32, (orig_h, orig_w))
+                    del logits_f32
+                else:
+                    pred_slots = _decode_tensor_to_slots(logits_t, (orig_h, orig_w))
+                    del logits_t
 
             pred_masks = np.zeros_like(pred_slots, dtype=np.uint8)
             for slot_idx, oid in enumerate(object_ids):
@@ -497,6 +709,7 @@ def evaluate_manifest_distill(
     hmm_gamma: float = 0.50,
     hmm_presence_topk: int = 16,
     hmm_thresh: float = 0.50,
+    eval_tta_hflip: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate an UNCOMPILED VOS model across a manifest JSON with LPT DDP sharding."""
     evaluate_video_predictions, aggregate_dataset_metrics = get_vos_metrics_funcs()
@@ -544,6 +757,7 @@ def evaluate_manifest_distill(
                     hmm_gamma=hmm_gamma,
                     hmm_presence_topk=hmm_presence_topk,
                     hmm_thresh=hmm_thresh,
+                    eval_tta_hflip=eval_tta_hflip,
                 )
                 local_obj_results.extend(r_obj)
                 local_frames += r_fr
@@ -590,6 +804,7 @@ def evaluate_multi_ema_manifest(
     hmm_gamma: float = 0.50,
     hmm_presence_topk: int = 16,
     hmm_thresh: float = 0.50,
+    eval_tta_hflip: bool = False,
 ) -> Dict[str, Any]:
     """Score `raw` + all parallel EMA shadows on one manifest (preloading small sets like DAVIS-17 once)."""
     evaluate_video_predictions, aggregate_dataset_metrics = get_vos_metrics_funcs()
@@ -643,6 +858,7 @@ def evaluate_multi_ema_manifest(
                 hmm_gamma=hmm_gamma,
                 hmm_presence_topk=hmm_presence_topk,
                 hmm_thresh=hmm_thresh,
+                eval_tta_hflip=eval_tta_hflip,
             )
 
             for vname in variants:

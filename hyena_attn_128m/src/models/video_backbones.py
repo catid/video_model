@@ -30,6 +30,7 @@ from nvSubquadratic.nvsubquadratic.modules.rms_norm import RMSNorm
 
 from .components import LayerNorm2d
 from .st_blocks import (
+    CausalSTAsymKVAttentionBlock,
     CausalSTAttentionBlock,
     CausalSTConvBlock,
     CausalSTGatedDeltaNetBlock,
@@ -528,6 +529,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
         stage_depths: Tuple[int, int] = (1, 1),
         use_swiglu: bool = False,
         gdn_gate_rank: int = 8,
+        asym_kv_stride: int = 2,
     ) -> None:
         super().__init__()
         pattern = tuple(str(tok) for tok in block_pattern)
@@ -684,6 +686,20 @@ class VideoViT5ConvStemBackbone(nn.Module):
                         use_swiglu=use_swiglu,
                     )
                 )
+            elif tok == "A_asym":
+                blocks.append(
+                    CausalSTAsymKVAttentionBlock(
+                        dim=self.dim,
+                        num_heads=self.num_heads,
+                        ref_thw=(ref_t, h16, w16),
+                        window_t=self.window_t,
+                        kv_stride=int(asym_kv_stride),
+                        num_registers=self.num_registers,
+                        mlp_ratio=mlp_ratio,
+                        drop_path=dp,
+                        use_swiglu=use_swiglu,
+                    )
+                )
             elif tok == "A_st":
                 if self._first_attn_idx < 0:
                     self._first_attn_idx = i
@@ -809,6 +825,8 @@ class VideoViT5ConvStemBackbone(nn.Module):
                     blk.init_state(batch_size, h16, w16, device, dtype, num_registers=self.num_registers)
                 )
             elif isinstance(blk, CausalSTGatedDeltaNetBlock):
+                block_states.append(blk.init_state(batch_size, h16, w16, device, dtype))
+            elif isinstance(blk, CausalSTAsymKVAttentionBlock):
                 block_states.append(blk.init_state(batch_size, h16, w16, device, dtype))
             elif isinstance(blk, CausalSTAttentionBlock):
                 block_states.append(blk.init_state(batch_size, h16, w16, device, dtype))

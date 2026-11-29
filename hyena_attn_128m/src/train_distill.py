@@ -155,6 +155,16 @@ def _clean_state_dict(sd: Mapping[str, torch.Tensor]) -> Dict[str, torch.Tensor]
     }
 
 
+def _parse_bool_arg(val: str) -> bool:
+    """Parse flexible CLI boolean flag values (`true|false|1|0|yes|no`)."""
+    s = str(val).strip().lower()
+    if s in ("1", "true", "t", "yes", "y", "on"):
+        return True
+    if s in ("0", "false", "f", "no", "n", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"Expected boolean value (true/false/1/0), got {val!r}")
+
+
 def _reconcile_aliased_state_dict(
     model: nn.Module,
     cleaned_sd: Mapping[str, torch.Tensor],
@@ -172,6 +182,76 @@ def _reconcile_aliased_state_dict(
         if canon_n is not None and canon_n != clean_a and canon_n in out:
             out[clean_a] = out[canon_n]
     return out
+
+
+def _load_warmstart_state_dict(
+    model: nn.Module,
+    ckpt_path: Path,
+    *,
+    strict: bool = True,
+) -> Dict[str, Any]:
+    """Load warm-start weights into `model` with aliased-key reconciliation and optional `strict=False`.
+
+    Prefers `ema_model` -> `model` -> raw `state_dict`, clears stale static filter caches after load,
+    and when `strict=False` cleanly filters shape-mismatched keys (e.g. cross-architecture warm-start
+    such as `corr16 -> itercorr/mfcorr16`) while asserting `loaded_keys > 0`.
+    """
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"--init-from checkpoint not found: {ckpt_path}")
+    init_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    if isinstance(init_ckpt, dict) and init_ckpt.get("ema_model") is not None:
+        init_sd = init_ckpt["ema_model"]
+        init_src = "ema_model"
+    elif isinstance(init_ckpt, dict) and init_ckpt.get("model") is not None:
+        init_sd = init_ckpt["model"]
+        init_src = "model"
+    else:
+        init_sd = init_ckpt
+        init_src = "state_dict"
+
+    cleaned_sd = _reconcile_aliased_state_dict(
+        model,
+        {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in init_sd.items()},
+    )
+
+    if strict:
+        model.load_state_dict(cleaned_sd, strict=True)
+        missing_keys: List[str] = []
+        unexpected_keys: List[str] = []
+        shape_mismatched: List[str] = []
+        loaded_keys = len(cleaned_sd)
+    else:
+        target_sd = model.state_dict()
+        shape_mismatched = []
+        filtered_sd: Dict[str, torch.Tensor] = {}
+        for k, v in cleaned_sd.items():
+            if k in target_sd and tuple(v.shape) != tuple(target_sd[k].shape):
+                shape_mismatched.append(k)
+            else:
+                filtered_sd[k] = v
+        incomp = model.load_state_dict(filtered_sd, strict=False)
+        missing_keys = list(incomp.missing_keys)
+        unexpected_keys = list(incomp.unexpected_keys)
+        loaded_keys = sum(1 for k in filtered_sd if k in target_sd)
+        if loaded_keys == 0:
+            raise RuntimeError(
+                f"--init-from {ckpt_path} with strict=False matched 0 keys in target model "
+                f"(shape_mismatched={len(shape_mismatched)}, unexpected={len(unexpected_keys)})"
+            )
+
+    clear_fn = getattr(model, "clear_static_filter_cache", None)
+    if callable(clear_fn):
+        clear_fn()
+
+    return {
+        "path": str(ckpt_path),
+        "source": init_src,
+        "strict": bool(strict),
+        "loaded_keys": int(loaded_keys),
+        "missing_keys": missing_keys,
+        "unexpected_keys": unexpected_keys,
+        "shape_mismatched_keys": shape_mismatched,
+    }
 
 
 def _apply_channels_last_conv2d(module: nn.Module) -> None:
@@ -852,6 +932,7 @@ def _build_optimizer(
     muon_include_conv1x1: bool = False,
     muon_include_siren_kernels: bool = False,
     adamw_cautious: bool = False,
+    separate_backbone_groups: bool = False,
 ) -> torch.optim.Optimizer:
     """Create Fused/Cautious AdamW or Muon+AuxAdamW with strict no-WD grouping and optional LR scales."""
     opt_kind = str(optimizer_name or "adamw").lower().strip()
@@ -879,11 +960,13 @@ def _build_optimizer(
             muon_mup_d_ref=muon_mup_d_ref,
             fused_adamw=bool(fused) and (device.type == "cuda"),
             adamw_cautious=bool(adamw_cautious),
+            separate_backbone_groups=bool(separate_backbone_groups),
         )
     if opt_kind != "adamw":
         raise ValueError(f"Unsupported train.optimizer={optimizer_name!r}; expected 'adamw' or 'muon'")
 
-    groups: Dict[Tuple[float, float, bool], List[nn.Parameter]] = {}
+    groups: Dict[Tuple[float, float, bool, bool], List[nn.Parameter]] = {}
+    split_bb = bool(separate_backbone_groups)
 
     def _add_module(mod: nn.Module, prefix: str, scale_override: Optional[float] = None, is_proj: bool = False) -> None:
         for name, param in mod.named_parameters():
@@ -915,12 +998,13 @@ def _build_optimizer(
                 )
             )
             wd = 0.0 if no_wd else weight_decay
+            is_backbone = (not is_proj) and name.startswith(("backbone.", "feature_encoder.backbone."))
+            bb_key = is_backbone if split_bb else False
             if scale_override is not None:
                 eff_lr = lr * scale_override
             else:
-                is_backbone = name.startswith("backbone.")
                 eff_lr = lr * (backbone_lr_scale if is_backbone else 1.0)
-            groups.setdefault((eff_lr, wd, is_proj), []).append(param)
+            groups.setdefault((eff_lr, wd, is_proj, bb_key), []).append(param)
 
     _add_module(student, "", is_proj=False)
     if projectors is not None:
@@ -931,8 +1015,15 @@ def _build_optimizer(
         _add_module(s8_projector, "s8_projector.", scale_override=projector_lr_scale, is_proj=True)
 
     param_groups = [
-        {"params": params, "lr": g_lr, "weight_decay": g_wd, "base_lr": g_lr, "is_projector": is_proj}
-        for (g_lr, g_wd, is_proj), params in groups.items()
+        {
+            "params": params,
+            "lr": g_lr,
+            "weight_decay": g_wd,
+            "base_lr": g_lr,
+            "is_projector": is_proj,
+            "is_backbone": bool(is_bb),
+        }
+        for (g_lr, g_wd, is_proj, is_bb), params in groups.items()
     ]
     if adamw_cautious:
         return CautiousAdamW(param_groups, betas=(0.9, 0.999), eps=1e-8)
@@ -953,6 +1044,7 @@ def _set_lr_by_progress(
     lr_schedule: str = "cosine",
     wsd_decay_frac: float = 0.35,
     wsd_decay_type: str = "cosine",
+    freeze_backbone_frac: float = 0.0,
 ) -> float:
     """Wall-clock LR schedule supporting both standard `cosine` and `wsd` (Warmup-Stable-Decay).
 
@@ -998,10 +1090,23 @@ def _set_lr_by_progress(
             else:
                 mult = min_lr_ratio + (1.0 - min_lr_ratio) * (1.0 - decay_p)
 
+    bb_freeze = float(freeze_backbone_frac)
+    if not (0.0 <= bb_freeze <= 1.0):
+        raise ValueError(f"train.freeze_backbone_frac must be in [0, 1], got {freeze_backbone_frac}")
+    bb_mult = mult
+    if bb_freeze > 0.0:
+        if p < bb_freeze:
+            bb_mult = 0.0
+        else:
+            unfreeze_span = min(max(float(warmup_frac), 0.02), max(1.0 - bb_freeze, 1e-6))
+            ramp = min(1.0, max(float(min_lr_ratio), (p - bb_freeze) / max(unfreeze_span, 1e-6)))
+            bb_mult = mult * ramp
+
     student_lr = 0.0
     max_lr = 0.0
     for pg in optimizer.param_groups:
-        pg["lr"] = pg["base_lr"] * mult
+        g_mult = bb_mult if (bb_freeze > 0.0 and pg.get("is_backbone", False)) else mult
+        pg["lr"] = pg["base_lr"] * g_mult
         max_lr = max(max_lr, pg["lr"])
         if not pg.get("is_projector", False):
             student_lr = max(student_lr, pg["lr"])
@@ -1475,6 +1580,8 @@ def main() -> None:
     parser.add_argument("--max-stride", type=int, default=None, help="Max temporal frame sampling stride")
     parser.add_argument("--temporal-stride-mix", action="store_true", help="Enable opt-in multi-stride mixture {1,2,3,4} preserving frame-0 visibility")
     parser.add_argument("--tiny-zoom-prob", type=float, default=None, help="Opt-in tiny-target 1.35-1.80x zoom-in prob (default 0.0)")
+    parser.add_argument("--scale-jitter-prob", type=float, default=None, help="Opt-in Causal ROI-Zoom / wide scale-jitter prob (default 0.0)")
+    parser.add_argument("--prompt-part-drop-prob", type=float, default=None, help="Opt-in tiny-guarded frame-0 prompt outer-slice drop prob (default 0.0)")
     parser.add_argument("--random-occlude-prob", type=float, default=None, help="GPU non-prompt frame occlusion prob")
     parser.add_argument("--empty-max-logit-weight", type=float, default=None, help="Opt-in empty-frame max-logit calibration weight (default 0.0)")
     parser.add_argument("--empty-max-logit-margin", type=float, default=None, help="Empty-frame max-logit softplus margin (default 1.0)")
@@ -1487,6 +1594,7 @@ def main() -> None:
     parser.add_argument("--hmm-gamma", type=float, default=None, help="HMM-Bayes probability-product exponent gamma (default 0.50)")
     parser.add_argument("--hmm-presence-topk", type=int, default=None, help="HMM-Bayes top-k spatial pixels for presence logit (default 16)")
     parser.add_argument("--hmm-thresh", type=float, default=None, help="HMM-Bayes Bayesian gating threshold (default 0.50)")
+    parser.add_argument("--eval-tta-hflip", action="store_true", help="Enable zero-train-cost streaming horizontal-flip probability TTA at eval")
     parser.add_argument("--val-every-sec", type=float, default=None)
     parser.add_argument("--val-every", type=int, default=None)
     parser.add_argument("--log-every", type=int, default=None)
@@ -1503,6 +1611,8 @@ def main() -> None:
     parser.add_argument("--data-root", type=str, default=None)
     parser.add_argument("--val-autolabel-manifest", type=str, default=None)
     parser.add_argument("--init-from", type=str, default=None)
+    parser.add_argument("--init-strict", type=_parse_bool_arg, default=None, help="Strict state_dict loading for --init-from (true|false, default true)")
+    parser.add_argument("--freeze-backbone-frac", type=float, default=None, help="Fraction [0,1] of run to keep backbone frozen while warming up decoder/propagator (default 0.0)")
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--final-full-eval", action="store_true")
     parser.add_argument("--eval-raw-all", action="store_true", help="Also run all 4 final evals on raw weights")
@@ -1603,6 +1713,10 @@ def main() -> None:
         cfg["data"]["temporal_stride_mix"] = True
     if args.tiny_zoom_prob is not None:
         cfg["data"]["tiny_zoom_prob"] = float(args.tiny_zoom_prob)
+    if args.scale_jitter_prob is not None:
+        cfg["data"]["scale_jitter_prob"] = float(args.scale_jitter_prob)
+    if args.prompt_part_drop_prob is not None:
+        cfg["data"]["prompt_part_drop_prob"] = float(args.prompt_part_drop_prob)
     if args.random_occlude_prob is not None:
         cfg["data"]["random_occlude_prob"] = float(args.random_occlude_prob)
     if args.empty_max_logit_weight is not None:
@@ -1627,6 +1741,8 @@ def main() -> None:
         cfg["eval"]["hmm_presence_topk"] = int(args.hmm_presence_topk)
     if args.hmm_thresh is not None:
         cfg["eval"]["hmm_thresh"] = float(args.hmm_thresh)
+    if args.eval_tta_hflip:
+        cfg["eval"]["tta_hflip"] = True
     if args.val_every_sec is not None:
         cfg["train"]["val_every_sec"] = float(args.val_every_sec)
     if args.val_every is not None:
@@ -1659,6 +1775,10 @@ def main() -> None:
         cfg["eval"]["val_autolabel_manifest"] = args.val_autolabel_manifest
     if args.init_from is not None:
         cfg["train"]["init_from"] = args.init_from
+    if args.init_strict is not None:
+        cfg["train"]["init_strict"] = bool(args.init_strict)
+    if args.freeze_backbone_frac is not None:
+        cfg["train"]["freeze_backbone_frac"] = float(args.freeze_backbone_frac)
 
     # Enforce video-native clip requirement (NO still-image T=1 stage!)
     d_cfg = cfg["data"]
@@ -1714,27 +1834,24 @@ def main() -> None:
     last_ckpt = run_dir / "last.ckpt"
     will_resume = (not args.no_resume) and last_ckpt.exists()
     init_from = t_cfg.get("init_from")
+    init_strict = bool(t_cfg.get("init_strict", True))
+    init_warmstart_info: Optional[Dict[str, Any]] = None
     if init_from and not will_resume:
         init_path = Path(str(init_from))
-        if not init_path.is_file():
-            raise FileNotFoundError(f"--init-from checkpoint not found: {init_path}")
-        init_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
-        if isinstance(init_ckpt, dict) and init_ckpt.get("ema_model") is not None:
-            init_sd = init_ckpt["ema_model"]
-            init_src = "ema_model"
-        elif isinstance(init_ckpt, dict) and init_ckpt.get("model") is not None:
-            init_sd = init_ckpt["model"]
-            init_src = "model"
-        else:
-            init_sd = init_ckpt
-            init_src = "state_dict"
-        cleaned_sd = _reconcile_aliased_state_dict(
+        init_warmstart_info = _load_warmstart_state_dict(
             raw_model,
-            {k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in init_sd.items()},
+            init_path,
+            strict=init_strict,
         )
-        raw_model.load_state_dict(cleaned_sd, strict=True)
         if is_main:
-            print(f"[distill] Warm-started student from {init_path} (source={init_src})")
+            print(
+                f"[distill] Warm-started student from {init_path} "
+                f"(source={init_warmstart_info['source']}, strict={init_strict}, "
+                f"loaded={init_warmstart_info['loaded_keys']}, "
+                f"missing={len(init_warmstart_info['missing_keys'])}, "
+                f"unexpected={len(init_warmstart_info['unexpected_keys'])}, "
+                f"shape_mismatched={len(init_warmstart_info['shape_mismatched_keys'])})"
+            )
 
     # 2. Build frozen video teacher(s) + learnable multi-scale FeatureProjectorBank(s)
     teacher_stop_frac = float(l_cfg.get("teacher_stop_frac", 1.0))
@@ -1870,8 +1987,13 @@ def main() -> None:
     eff_muon_scale_mode = str(t_cfg.get("muon_scale_mode", "spectral")).lower().strip()
     eff_muon_mup_d_ref = int(t_cfg.get("muon_mup_d_ref", 768))
     eff_adamw_cautious = bool(t_cfg.get("adamw_cautious", False))
+    freeze_backbone_frac = float(t_cfg.get("freeze_backbone_frac", 0.0))
+    if not (0.0 <= freeze_backbone_frac <= 1.0):
+        raise ValueError(f"train.freeze_backbone_frac must be in [0, 1], got {freeze_backbone_frac}")
     temporal_stride_mix = bool(d_cfg.get("temporal_stride_mix", False))
     tiny_zoom_prob = float(d_cfg.get("tiny_zoom_prob", 0.0))
+    scale_jitter_prob = float(d_cfg.get("scale_jitter_prob", 0.0))
+    prompt_part_drop_prob = float(d_cfg.get("prompt_part_drop_prob", 0.0))
     empty_max_logit_weight = float(l_cfg.get("empty_max_logit_weight", 0.0))
     empty_max_logit_margin = float(l_cfg.get("empty_max_logit_margin", 1.0))
     empty_topk_pixels = int(l_cfg.get("empty_topk_pixels", 1024))
@@ -1884,12 +2006,14 @@ def main() -> None:
     hmm_gamma = float(e_cfg.get("hmm_gamma", 0.50))
     hmm_presence_topk = int(e_cfg.get("hmm_presence_topk", 16))
     hmm_thresh = float(e_cfg.get("hmm_thresh", 0.50))
+    eval_tta_hflip = bool(e_cfg.get("tta_hflip", False))
     eval_hmm_kwargs = dict(
         eval_hmm_bayes=eval_hmm_bayes,
         hmm_stay_prob=hmm_stay_prob,
         hmm_gamma=hmm_gamma,
         hmm_presence_topk=hmm_presence_topk,
         hmm_thresh=hmm_thresh,
+        eval_tta_hflip=eval_tta_hflip,
     )
 
     batch_size = int(t_cfg.get("batch_size", 4))
@@ -1939,8 +2063,14 @@ def main() -> None:
         w12_parts: List[str] = []
         if tiny_zoom_prob > 0.0:
             w12_parts.append(f"tiny_zoom={tiny_zoom_prob:g}")
+        if scale_jitter_prob > 0.0:
+            w12_parts.append(f"scale_jitter={scale_jitter_prob:g}")
+        if prompt_part_drop_prob > 0.0:
+            w12_parts.append(f"prompt_drop={prompt_part_drop_prob:g}")
         if temporal_stride_mix:
             w12_parts.append("stride_mix=1")
+        if freeze_backbone_frac > 0.0:
+            w12_parts.append(f"freeze_bb={freeze_backbone_frac:g}")
         if empty_max_logit_weight > 0.0:
             w12_parts.append(f"empty_w={empty_max_logit_weight:g}(m={empty_max_logit_margin:g})")
         if boundary_loss_weight > 0.0:
@@ -1951,6 +2081,8 @@ def main() -> None:
             w12_parts.append("cautious_adamw=1")
         if eval_hmm_bayes:
             w12_parts.append(f"hmm_bayes(s={hmm_stay_prob:g},g={hmm_gamma:g})")
+        if eval_tta_hflip:
+            w12_parts.append("tta_hflip=1")
         w12_str = (" " + " ".join(w12_parts)) if w12_parts else ""
         print(
             f"[distill] arch={m_cfg['arch']} student_params={student_params/1e6:.2f}M "
@@ -1993,6 +2125,7 @@ def main() -> None:
         muon_include_conv1x1=bool(t_cfg.get("muon_include_conv1x1", False)),
         muon_include_siren_kernels=bool(t_cfg.get("muon_include_siren_kernels", False)),
         adamw_cautious=eff_adamw_cautious,
+        separate_backbone_groups=(freeze_backbone_frac > 0.0),
     )
     if is_main and optimizer_name == "muon" and hasattr(optimizer, "param_count_summary"):
         msum = optimizer.param_count_summary()
@@ -2184,6 +2317,21 @@ def main() -> None:
         elif temporal_stride_mix:
             raise TypeError(
                 "data.temporal_stride_mix=True requested, but VOSTrainClipDataset does not support temporal_stride_mix"
+            )
+        if "scale_jitter_prob" in ds_sig:
+            ds_kwargs["scale_jitter_prob"] = scale_jitter_prob
+            if d_cfg.get("scale_jitter_range") is not None and "scale_jitter_range" in ds_sig:
+                r = d_cfg["scale_jitter_range"]
+                ds_kwargs["scale_jitter_range"] = (float(r[0]), float(r[1]))
+        elif scale_jitter_prob > 0.0:
+            raise TypeError(
+                "data.scale_jitter_prob > 0 requested, but VOSTrainClipDataset does not support scale_jitter_prob"
+            )
+        if "prompt_part_drop_prob" in ds_sig:
+            ds_kwargs["prompt_part_drop_prob"] = prompt_part_drop_prob
+        elif prompt_part_drop_prob > 0.0:
+            raise TypeError(
+                "data.prompt_part_drop_prob > 0 requested, but VOSTrainClipDataset does not support prompt_part_drop_prob"
             )
         ds = VOSTrainClipDataset(**ds_kwargs)
         samp = (
@@ -2382,6 +2530,7 @@ def main() -> None:
     t_seg_start = time.perf_counter()
     last_val_elapsed_sec = train_elapsed_sec
     last_save_elapsed_sec = train_elapsed_sec
+    backbone_unfrozen_logged = (freeze_backbone_frac <= 0.0)
 
     running_loss_t = torch.zeros((), device=device, dtype=torch.float64)
     running_gt_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -2586,6 +2735,15 @@ def main() -> None:
             if is_main:
                 print(f"[distill] Transitioned Stage 1 (video backbone) -> Stage 2 (full clip) at step={global_step} elapsed={cur_elapsed:.1f}s")
 
+        freeze_backbone_active = (freeze_backbone_frac > 0.0) and (progress < freeze_backbone_frac)
+        if (not freeze_backbone_active) and (not backbone_unfrozen_logged):
+            backbone_unfrozen_logged = True
+            if is_main:
+                print(
+                    f"[distill] Backbone unfrozen at step={global_step} elapsed={cur_elapsed:.1f}s "
+                    f"(progress={progress:.3f} >= freeze_backbone_frac={freeze_backbone_frac:.2f})"
+                )
+
         cur_lr = _set_lr_by_progress(
             optimizer,
             progress=progress,
@@ -2596,6 +2754,7 @@ def main() -> None:
             lr_schedule=lr_schedule,
             wsd_decay_frac=wsd_decay_frac,
             wsd_decay_type=wsd_decay_type,
+            freeze_backbone_frac=freeze_backbone_frac,
         )
         optimizer.zero_grad(set_to_none=True)
 
@@ -2729,6 +2888,14 @@ def main() -> None:
             step_s8_feat_t.add_(loss_dict["loss_s8_feat"].detach().double(), alpha=inv_ga)
             step_logit_t.add_(loss_dict["loss_logit_kd"].detach().double(), alpha=inv_ga)
             step_aff_t.add_(loss_dict["loss_affinity"].detach().double(), alpha=inv_ga)
+
+        # When `--freeze-backbone-frac` is active, clear backbone grads after DDP backward so
+        # `DDP(static_graph=True)` & `torch.compile` stay 100% intact with exact 0.0 backbone updates.
+        if freeze_backbone_active:
+            for pg in optimizer.param_groups:
+                if pg.get("is_backbone", False):
+                    for p in pg["params"]:
+                        p.grad = None
 
         # Single symmetric DDP finite guard per optimizer step (catches non-finite loss AND grads!)
         grad_norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=clip_grad)
@@ -3288,6 +3455,21 @@ def main() -> None:
             "muon_mup_d_ref": None if optimizer_name != "muon" else eff_muon_mup_d_ref,
             "muon_include_conv1x1": None if optimizer_name != "muon" else bool(t_cfg.get("muon_include_conv1x1", False)),
             "adamw_cautious": eff_adamw_cautious,
+            "init_from": str(init_from) if init_from else None,
+            "init_strict": init_strict,
+            "init_warmstart": (
+                {
+                    "source": init_warmstart_info["source"],
+                    "strict": init_warmstart_info["strict"],
+                    "loaded_keys": init_warmstart_info["loaded_keys"],
+                    "missing_keys": len(init_warmstart_info["missing_keys"]),
+                    "unexpected_keys": len(init_warmstart_info["unexpected_keys"]),
+                    "shape_mismatched_keys": len(init_warmstart_info["shape_mismatched_keys"]),
+                }
+                if init_warmstart_info is not None
+                else None
+            ),
+            "freeze_backbone_frac": round(freeze_backbone_frac, 4),
             "lr_schedule": lr_schedule,
             "wsd_decay_frac": round(wsd_decay_frac, 4),
             "wsd_decay_type": wsd_decay_type,
@@ -3327,6 +3509,8 @@ def main() -> None:
             "max_stride": int(d_cfg.get("max_stride", 5)),
             "temporal_stride_mix": temporal_stride_mix,
             "tiny_zoom_prob": round(tiny_zoom_prob, 4),
+            "scale_jitter_prob": round(scale_jitter_prob, 4),
+            "prompt_part_drop_prob": round(prompt_part_drop_prob, 4),
             "random_occlude_prob": round(random_occlude_prob, 4),
             "empty_max_logit_weight": round(empty_max_logit_weight, 4),
             "empty_max_logit_margin": round(empty_max_logit_margin, 4),
@@ -3337,6 +3521,7 @@ def main() -> None:
             "eval_hmm_bayes": eval_hmm_bayes,
             "hmm_stay_prob": round(hmm_stay_prob, 4),
             "hmm_gamma": round(hmm_gamma, 4),
+            "eval_tta_hflip": eval_tta_hflip,
             "batch_size": batch_size,
             "grad_accum": grad_accum,
             "dynamo_compile_count": dynamo_compiles_end,

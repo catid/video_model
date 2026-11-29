@@ -26,12 +26,18 @@ from .distill_vos_models import (
     WAVE11_DISTILL_ARCH_NAMES,
     WAVE12_DISTILL_ARCH_NAMES,
     WAVE13_DISTILL_ARCH_NAMES,
+    WAVE14_DISTILL_ARCH_NAMES,
     CausalVideoDistillVOS,
     CausalVideoVOSState,
     Windowed3DVideoDistillVOS,
     build_distill_vos_model,
 )
-from .st_blocks import CausalGDN2State, CausalSTGatedDeltaNetBlock
+from .st_blocks import (
+    CausalAsymKVState,
+    CausalGDN2State,
+    CausalSTAsymKVAttentionBlock,
+    CausalSTGatedDeltaNetBlock,
+)
 from .temporal_mem_attn import (
     AnchorCorrS16,
     AnchorCorrS16State,
@@ -40,7 +46,10 @@ from .temporal_mem_attn import (
     MemAttnStateV2,
     MemoryBankAttentionPropagator,
     MemoryBankAttentionPropagatorCorr16,
+    MemoryBankAttentionPropagatorMFCorr16,
     MemoryBankAttentionPropagatorV2,
+    MFBankCorr16,
+    MFBankCorr16State,
 )
 
 __all__ = [
@@ -50,6 +59,7 @@ __all__ = [
     "WAVE11_DISTILL_ARCH_NAMES",
     "WAVE12_DISTILL_ARCH_NAMES",
     "WAVE13_DISTILL_ARCH_NAMES",
+    "WAVE14_DISTILL_ARCH_NAMES",
     "SUPPORTED_DISTILL_ARCH_NAMES",
     "STUDENT_FEATURE_DIMS",
     "NEG_INF_LOGIT",
@@ -57,7 +67,9 @@ __all__ = [
     "CausalVideoDistillVOS",
     "CausalVideoVOSState",
     "Windowed3DVideoDistillVOS",
+    "CausalAsymKVState",
     "CausalGDN2State",
+    "CausalSTAsymKVAttentionBlock",
     "CausalSTGatedDeltaNetBlock",
     "DistillProjectorHead",
     "HybridStemFPNNeck",
@@ -70,8 +82,11 @@ __all__ = [
     "AnchorCorrS16",
     "AnchorCorrS16State",
     "Corr16MemAttnState",
+    "MFBankCorr16",
+    "MFBankCorr16State",
     "MemoryBankAttentionPropagator",
     "MemoryBankAttentionPropagatorCorr16",
+    "MemoryBankAttentionPropagatorMFCorr16",
     "MemoryBankAttentionPropagatorV2",
     "MemAttnState",
     "MemAttnStateV2",

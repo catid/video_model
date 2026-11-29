@@ -271,6 +271,16 @@ architectures:
   vid_vit5_s8_hgha_itercorr_128m:
     family: "Native s4+s8 HyenaND + ViT-5 Tri-Hybrid (H-G-H-A x4) + AnchorCorrS16 + IterCorr2PassMaskDecoder"
     target_params_m: 128.0
+  # Wave-14 ~128M MFBankCorr16 (t_prev_vis + 7x7 Local4DCorr) & SPRINT AsymKV Architectures (#393/#399).
+  vid_vit5_s8_mfcorr16_128m:
+    family: "Native s4+s8 HyenaND + ViT-5 (HHHAx4) + MFBankCorr16 (t_prev_vis + 7x7 Local4DCorr) + IterCorr2Pass"
+    target_params_m: 128.0
+  vid_vit5_s8_sprint_mfcorr16_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A (Prompt-Pinned AsymKV) + MFBankCorr16 + IterCorr2Pass"
+    target_params_m: 128.0
+  vid_hgha_mfcorr16_128m:
+    family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + MFBankCorr16 (t_prev_vis + 7x7 Local4DCorr) + IterCorr2Pass"
+    target_params_m: 128.0
 
 # Optional built-in wave templates (external wave manifests can also be passed via --manifest).
 waves: {}
