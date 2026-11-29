@@ -88,7 +88,7 @@ All 8 runs share these exact verified settings unless explicitly overridden in S
 | **3** | 🏆 **`g6e_full_3_flagship_2tap_v6b`** *(W1)* | `corrgdn2_3to1_asym_mfbank_2tap_2048_l8` (`395.91M`) | **`train_manifest_v6b_lvos.json`** (`~70k`) + **`v6b_lvos_balanced`** (`lvos ~7.0%`) | `256:0.15, 384:0.35, 512:0.50` | **Tier B:** `0.0080 / 0.028 / 0.020 / 0.022`, `1.20e-3` | `64 / 89 / 142` → **`112 ms`** | **`~4,950`** (`~2,475`) | `1.00` (`37%`) | **Flagship Challenger #1 (`58–62%` Pri / `80–82%` Cust):** Maximum step throughput (`~4,950` st!) + all 4 `#650` winners + `v6b_lvos`! **Anchor hub for Runs 2, 4, 5, 8!** |
 | **4** | **`g6e_full_4_flagship_2tap_oldwd`** *(W1)* | `corrgdn2_3to1_asym_mfbank_2tap_2048_l8` (`395.91M`) | `train_manifest_v6b_lvos.json` + **`v6b_lvos_balanced`** | `256:0.15, 384:0.35, 512:0.50` | **Legacy Gen 6C:** `0.015 / 0.043 / 0.030 / 0.020`, `9.0e-4` | `64 / 89 / 142` → **`112 ms`** | **`~4,950`** (`~2,475`) | **`1.87` (`15%`!)** | **Definitive `600 s` Horizon-Law Gate vs `#3`:** Resolves `g6e_2`'s `120 s` mild dip vs `#645`'s `600 s` `NorOKLS` collapse prediction! |
 | **5** | **`g6e_full_5_4tap_asym_mfbank_v6b`** *(W2)* | `corrgdn2_3to1_asym_mfbank_gn_2048_l8` (`397.09M`, `3:1 + AsymKV + MFBank(t_prev_vis) + 4-Tap + GN`) | `train_manifest_v6b_lvos.json` + **`v6b_lvos_balanced`** | `256:0.15, 384:0.35, 512:0.50` | **Tier B:** `0.0080 / 0.028 / 0.020 / 0.022`, `1.20e-3` | `72 / 101 / 149` → **`121 ms`** | **`~4,650`** (`~2,325`) | `0.94` (`39%`) | **4-Tap vs 2-Tap Decoder Gate vs `#3`:** Tests whether full 4-tap (`[1,3,5,7]`) holds a `600 s` `F`-boundary / `DAVIS` edge despite `-300` fewer steps! |
-| **6** | 🏆 **`g6e_full_6_m3_asym_2tap_v6b`** *(W2)* | `corrgdn2_m3_3to1_asym_2tap_2048_l8` (`396.41M`, `4× GDN2-M3 + AsymKV + 2-Tap + GN`, no MFBank) | `train_manifest_v6b_lvos.json` + **`v6b_lvos_balanced`** | `256:0.15, 384:0.35, 512:0.50` | **Tier A (`M3`):** `0.0085 / 0.030 / 0.022 / 0.020`, `1.20e-3` | `74 / 106 / 155` → **`126 ms`** | **`~4,480`** (`~2,240`) | `0.96` (`38%`) | **Flagship Challenger #2 (`M3` Speed Beast):** Pairs `#650`'s `#1 SA-V` (`43.06%`) `GDN2-M3` with `AsymKV + 2-Tap` speed recovery (`~4,480` st!), zero MFBank overhead! |
+| **6** | 🏆 **`g6e_full_6_m3_asym_2tap_v6b`** *(W2)* | `corrgdn2_m3_3to1_asym_2tap_2048_l8` (`396.13M`, `4× GDN2-M3 + AsymKV + 2-Tap + GN`, no MFBank) | `train_manifest_v6b_lvos.json` + **`v6b_lvos_balanced`** | `256:0.15, 384:0.35, 512:0.50` | **Tier A (`M3`):** `0.0085 / 0.030 / 0.022 / 0.020`, `1.20e-3` | `74 / 106 / 152` → **`125 ms`** | **`~4,500`** (`~2,250`) | `0.96` (`38%`) | **Flagship Challenger #2 (`M3` Speed Beast):** Pairs `#650`'s `#1 SA-V` (`43.06%`) `GDN2-M3` with `AsymKV + 2-Tap` (`151.8 ms @ 512²`, `#656`), zero MFBank overhead! |
 | **7** | 🏆 **`g6e_full_7_m3_asym_mfbank_v6b`** *(W2)* | `corrgdn2_m3_3to1_asym_mfbank_gn_2048_l8` (`397.59M`, `4× GDN2-M3 + AsymKV + MFBank(t_prev_vis) + 4-Tap + GN`) | `train_manifest_v6b_lvos.json` + **`v6b_lvos_balanced`** | `256:0.15, 384:0.35, 512:0.50` | **Tier A (`M3`):** `0.0085 / 0.030 / 0.022 / 0.020`, `1.20e-3` | `82 / 118 / 162` → **`134 ms`** | **`~4,220`** (`~2,110`) | `0.90` (`41%`) | **Flagship Challenger #3 (Max Capacity Chimera):** Full `M3` (`SA-V`) + `MFBank(t_prev_vis)` (`reapJ`/`dancetrack`) + `4-Tap` (`DAVIS`) + `AsymKV` + `v6b_lvos`! |
 | **8** | **`g6e_full_8_2stage_vs_3stage_v6b`** *(W2)* | `corrgdn2_3to1_asym_mfbank_2tap_2048_l8` (`395.91M`) | `train_manifest_v6b_lvos.json` + **`v6b_lvos_balanced`** | **`384:0.40, 512:0.60`** (`prog_res_frac=0.40`) | **Tier B:** `0.0080 / 0.028 / 0.020 / 0.022`, `1.20e-3` | `— / 89 / 142` → **`121 ms`** | **`~4,680`** (`~2,810`) | `0.94` (`39%`) | **`600 s` 2-Stage vs 3-Stage ProgRes Gate vs `#3`:** Tests `+335` more `512²` steps & zero `256²` tiny-object downsampling (fixes `g6e_8`'s `-0.66 pp` Custom dip vs `g6e_3` AND saves `~55 s` JIT)! |
 
@@ -163,6 +163,7 @@ Before launching `scripts/run_vos_study.py --phase custom --spec-file results_vo
     "compile": false,
     "channels_last_2d": true,
     "compile_conv_heads": true,
+    "overlap_trunk_opt": true,
     "loss_version": "v2",
     "lovasz_weight": 0.45,
     "ohem_anneal_start": 0.35,
@@ -224,6 +225,9 @@ Before launching `scripts/run_vos_study.py --phase custom --spec-file results_vo
     "eval_viterbi": true,
     "eval_sam2long": true,
     "eval_sam2long_best_only": true,
+    "eval_roi_zoom": true,
+    "roi_zoom_mode": "causal_chunked",
+    "roi_zoom_area_thresh": 0.005,
     "prog_res_stages": "256:0.15,384:0.35,512:0.50",
     "prog_res_frac": 0.0,
     "prog_res_size": 384,
@@ -243,12 +247,7 @@ Before launching `scripts/run_vos_study.py --phase custom --spec-file results_vo
       "aux_conv_ns_precond": "aol",
       "aux_corr_lr_scale": 1.5,
       "nesterov_alpha": 0.5
-    },
-    "extra_args": [
-      "--overlap-trunk-opt",
-      "--eval-roi-zoom",
-      "--embed-weight-decay", "0.022"
-    ]
+    }
   },
   "runs": [
     {
@@ -276,13 +275,15 @@ Before launching `scripts/run_vos_study.py --phase custom --spec-file results_vo
       "optimizer": "hyb_norokls_normuon_v3",
       "lr": 0.03,
       "train_manifest": "/home/catid/second/data/manifests/train_manifest_v6_natocc.json",
-      "dataset_weights": "v6_natocc_balanced"
+      "dataset_weights": "v6_natocc_balanced",
+      "extra_args": ["--embed-weight-decay", "0.022"]
     },
     {
       "run_name": "g6e_full_3_flagship_2tap_v6b",
       "model_preset": "corrgdn2_3to1_asym_mfbank_2tap_2048_l8",
       "optimizer": "hyb_norokls_normuon_v3",
-      "lr": 0.03
+      "lr": 0.03,
+      "extra_args": ["--embed-weight-decay", "0.022"]
     },
     {
       "run_name": "g6e_full_4_flagship_2tap_oldwd",
@@ -298,7 +299,8 @@ Before launching `scripts/run_vos_study.py --phase custom --spec-file results_vo
       "run_name": "g6e_full_5_4tap_asym_mfbank_v6b",
       "model_preset": "corrgdn2_3to1_asym_mfbank_gn_2048_l8",
       "optimizer": "hyb_norokls_normuon_v3",
-      "lr": 0.03
+      "lr": 0.03,
+      "extra_args": ["--embed-weight-decay", "0.022"]
     },
     {
       "run_name": "g6e_full_6_m3_asym_2tap_v6b",
@@ -327,7 +329,8 @@ Before launching `scripts/run_vos_study.py --phase custom --spec-file results_vo
       "lr": 0.03,
       "prog_res_stages": "",
       "prog_res_frac": 0.40,
-      "prog_res_size": 384
+      "prog_res_size": 384,
+      "extra_args": ["--embed-weight-decay", "0.022"]
     }
   ]
 }

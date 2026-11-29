@@ -120,6 +120,27 @@ if _HAS_TRITON:
         tl.store(dst_ptr + offs, g_scaled, mask=mask)
 
     @triton.jit
+    def _okls_stack_copy_kernel(
+        G_ptrs_ptr,
+        Dst_ptrs_ptr,
+        Sizes_ptr,
+        BlkTIdx_ptr,
+        BlkOff_ptr,
+        BLOCK: tl.constexpr,
+    ):
+        """1-launch CUDAGraph-safe OKLS grad stack (no `clip_scale`)."""
+        pid = tl.program_id(0)
+        t_idx = tl.load(BlkTIdx_ptr + pid)
+        start = tl.load(BlkOff_ptr + pid)
+        n_el = tl.load(Sizes_ptr + t_idx)
+        offs = start + tl.arange(0, BLOCK)
+        mask = offs < n_el
+        src_ptr = tl.load(G_ptrs_ptr + t_idx).to(tl.pointer_type(tl.float32))
+        dst_ptr = tl.load(Dst_ptrs_ptr + t_idx).to(tl.pointer_type(tl.float32))
+        g = tl.load(src_ptr + offs, mask=mask, other=0.0)
+        tl.store(dst_ptr + offs, g, mask=mask)
+
+    @triton.jit
     def _okls_syrk_ema_epilogue_kernel(
         S_ptr,      # (M, R, R) FP32 in-place
         T_ptr,      # (M, R, R) FP32 from cuBLAS bmm(Y, Y.mT)
@@ -166,32 +187,35 @@ class _CachedOKLSGradStackScaler:
         self._g_ptr_ring: _EventGuardedPinnedRing | None = None
 
     @torch.no_grad()
-    def stack_and_scale(
+    def prepare_ptrs(
         self,
         dst_list: list[torch.Tensor],
         src_list: list[torch.Tensor],
-        clip_scale: torch.Tensor,
-    ) -> None:
+        clip_scale: torch.Tensor | None,
+    ) -> bool:
+        """Prepare static block schedule & async-copy changed grad pointers via 64-slot pinned ring.
+
+        Must run OUTSIDE CUDAGraph capture/replay; returns True iff `launch(clip_scale)` can
+        then run inside the captured CUDAGraph.
+        """
         if not dst_list:
-            return
+            return False
         can_triton = (
             _HAS_TRITON
             and self.device.type == "cuda"
-            and clip_scale.device == self.device
+            and (clip_scale is None or clip_scale.device == self.device)
             and all(
                 d.device == self.device
                 and s.device == self.device
                 and d.dtype == torch.float32
                 and s.dtype == torch.float32
                 and d.is_contiguous()
-                and is_flat_contiguous(s)
+                and s.is_contiguous()
                 for d, s in zip(dst_list, src_list)
             )
         )
         if not can_triton:
-            for dst, src in zip(dst_list, src_list):
-                dst.copy_(_safe_scale_tensor(src.to(torch.float32), clip_scale))
-            return
+            return False
 
         sizes = tuple(int(d.numel()) for d in dst_list)
         dst_ptrs = tuple(int(d.data_ptr()) for d in dst_list)
@@ -221,7 +245,11 @@ class _CachedOKLSGradStackScaler:
             assert self._g_ptrs_dev is not None and self._g_ptr_ring is not None
             self._g_ptr_ring.copy_to_device(g_ptrs, self._g_ptrs_dev)
             self._cached_g_ptrs = g_ptrs
+        return self._total_blocks > 0
 
+    @torch.no_grad()
+    def launch(self, clip_scale: torch.Tensor | None) -> None:
+        """100% CUDAGraph-capturable 1-launch grad stack (+ optional `clip_scale` multiply)."""
         assert (
             self._g_ptrs_dev is not None
             and self._dst_ptrs_dev is not None
@@ -229,16 +257,45 @@ class _CachedOKLSGradStackScaler:
             and self._blk_tidx_dev is not None
             and self._blk_off_dev is not None
         )
-        _okls_stack_scale_kernel[(self._total_blocks,)](
-            self._g_ptrs_dev,
-            self._dst_ptrs_dev,
-            self._sizes_dev,
-            self._blk_tidx_dev,
-            self._blk_off_dev,
-            clip_scale,
-            BLOCK=self.block_size,
-            num_warps=8,
-        )
+        if clip_scale is not None:
+            _okls_stack_scale_kernel[(self._total_blocks,)](
+                self._g_ptrs_dev,
+                self._dst_ptrs_dev,
+                self._sizes_dev,
+                self._blk_tidx_dev,
+                self._blk_off_dev,
+                clip_scale,
+                BLOCK=self.block_size,
+                num_warps=8,
+            )
+        else:
+            _okls_stack_copy_kernel[(self._total_blocks,)](
+                self._g_ptrs_dev,
+                self._dst_ptrs_dev,
+                self._sizes_dev,
+                self._blk_tidx_dev,
+                self._blk_off_dev,
+                BLOCK=self.block_size,
+                num_warps=8,
+            )
+
+    @torch.no_grad()
+    def stack_and_scale(
+        self,
+        dst_list: list[torch.Tensor],
+        src_list: list[torch.Tensor],
+        clip_scale: torch.Tensor | None,
+    ) -> None:
+        if not dst_list:
+            return
+        if self.prepare_ptrs(dst_list, src_list, clip_scale):
+            self.launch(clip_scale)
+            return
+        if clip_scale is not None:
+            for dst, src in zip(dst_list, src_list):
+                dst.copy_(_safe_scale_tensor(src.to(torch.float32), clip_scale))
+        else:
+            torch._foreach_copy_(dst_list, src_list)
 
 # =============================================================================
 # Official Scaled-CANS Coupled Newton-Schulz Constants (Appendix A.2, arXiv:2506.10935)
@@ -709,10 +766,17 @@ class _GroupPlan:
     h2d_slot: int = 0
     rng_slot: int = 0
     steady_warmup_done: bool = False
+    steady_warmed_streams: set[int] = field(default_factory=set)
+    steady_mono_graph: torch.cuda.CUDAGraph | None = None
+    steady_mono_meta: tuple[Any, ...] | None = None
+    steady_mono_capture_count: int = 0
+    steady_mono_packed_sendbuf: bool = False
     steady_graphs: tuple[torch.cuda.CUDAGraph, torch.cuda.CUDAGraph, torch.cuda.CUDAGraph] | None = (
         None
     )
     steady_graph_meta: tuple[Any, ...] | None = None
+    steady_phase_capture_count: int = 0
+    steady_phase_packed_sendbuf: bool = False
     steady_packed_sendbuf: bool = False
 
 
@@ -986,8 +1050,18 @@ class OKLSOptimizer(torch.optim.Optimizer):
 
     def _invalidate_steady_graphs(self) -> None:
         for plan in self._group_plans.values():
+            plan.steady_mono_graph = None
+            plan.steady_mono_meta = None
+            plan.steady_mono_capture_count = 0
             plan.steady_graphs = None
             plan.steady_graph_meta = None
+            plan.steady_phase_capture_count = 0
+
+    def set_profile_timings(self, enabled: bool) -> None:
+        """Toggle per-phase CUDA timing without invalidating cached dual-slot CUDAGraphs."""
+        en = bool(enabled)
+        self.profile_timings = en
+        self._recorder.configure(enabled=en)
 
     def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
         """Bind or clear a static 0-D GPU `clip_scale` buffer for Pass-1 fused grad staging."""
@@ -2614,10 +2688,13 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     plan.all_param_ptrs_tuple = cur_ptrs
                     for mb in plan.matrix_buckets:
                         self._refresh_param_ptrs_if_needed(mb)
+                    plan.steady_mono_graph = None
+                    plan.steady_mono_meta = None
                     plan.steady_graphs = None
                     plan.steady_graph_meta = None
 
-                cs_ptr = int(self._fused_clip_scale.data_ptr()) if self._fused_clip_scale is not None else 0
+                cs = self._fused_clip_scale
+                cs_ptr = int(cs.data_ptr()) if cs is not None else 0
                 sb_id = id(self._sendbuf_sharding) if self._sendbuf_sharding is not None else 0
                 sb_phase = self._sendbuf_phase if self._sendbuf_sharding is not None else ""
                 cur_stream = torch.cuda.current_stream(device=plan.device)
@@ -2625,6 +2702,22 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 cap_stream = (
                     None if cur_stream == torch.cuda.default_stream(device=plan.device) else cur_stream
                 )
+                inv_sqrt_k = 1.0 / math.sqrt(float(self.sketch_rank))
+                g_detached = [
+                    param_as_2d(g.detach(), allow_conv2d=True) for g in all_grads if g is not None
+                ]
+
+                scaler = self._grad_scalers.get(plan_key)
+                if scaler is None or scaler.device != plan.device:
+                    scaler = _CachedOKLSGradStackScaler(plan.device)
+                    self._grad_scalers[plan_key] = scaler
+                can_in_graph_gather = scaler.prepare_ptrs(plan.all_G_views, g_detached, cs)
+                scaler_ptr = (
+                    int(scaler._g_ptrs_dev.data_ptr())
+                    if (can_in_graph_gather and scaler._g_ptrs_dev is not None)
+                    else 0
+                )
+
                 graph_meta = (
                     self.decomp_mode,
                     beta1,
@@ -2649,46 +2742,82 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     sb_id,
                     sb_phase,
                     cur_stream_id,
+                    can_in_graph_gather,
+                    scaler_ptr,
                 )
-                inv_sqrt_k = 1.0 / math.sqrt(float(self.sketch_rank))
-                g_detached = [
-                    param_as_2d(g.detach(), allow_conv2d=True) for g in all_grads if g is not None
-                ]
 
-                if self.use_cudagraph and plan.steady_warmup_done:
-                    if plan.steady_graphs is None or plan.steady_graph_meta != graph_meta:
-                        g_stats = torch.cuda.CUDAGraph()
-                        g_decomp = torch.cuda.CUDAGraph()
-                        g_apply = torch.cuda.CUDAGraph()
-                        if is_fast_steady:
-                            with torch.cuda.graph(g_stats, stream=cap_stream):
-                                self._run_steady_fast_stats(plan, beta2, eps, inv_sqrt_k)
-                            with torch.cuda.graph(g_decomp, stream=cap_stream):
-                                self._run_steady_fast_decomp(plan)
-                            with torch.cuda.graph(g_apply, stream=cap_stream):
-                                self._run_steady_fast_apply(plan, beta1)
-                        else:
-                            with torch.cuda.graph(g_stats, stream=cap_stream):
-                                self._run_steady_cans_stats(plan, beta2, eps)
-                            with torch.cuda.graph(g_decomp, stream=cap_stream):
-                                self._run_steady_cans_decomp(plan)
-                            with torch.cuda.graph(g_apply, stream=cap_stream):
-                                self._run_steady_dense_apply(plan, beta1)
-                        plan.steady_graphs = (g_stats, g_decomp, g_apply)
-                        plan.steady_graph_meta = graph_meta
+                if (
+                    self.use_cudagraph
+                    and plan.steady_warmup_done
+                    and cur_stream_id in plan.steady_warmed_streams
+                ):
+                    if not self.profile_timings:
+                        if plan.steady_mono_graph is None or plan.steady_mono_meta != graph_meta:
+                            g_all = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(g_all, stream=cap_stream):
+                                if can_in_graph_gather:
+                                    scaler.launch(cs)
+                                if is_fast_steady:
+                                    self._run_steady_fast_stats(plan, beta2, eps, inv_sqrt_k)
+                                    self._run_steady_fast_decomp(plan)
+                                    self._run_steady_fast_apply(plan, beta1)
+                                else:
+                                    self._run_steady_cans_stats(plan, beta2, eps)
+                                    self._run_steady_cans_decomp(plan)
+                                    self._run_steady_dense_apply(plan, beta1)
+                            plan.steady_mono_graph = g_all
+                            plan.steady_mono_meta = graph_meta
+                            plan.steady_mono_packed_sendbuf = bool(plan.steady_packed_sendbuf)
+                            plan.steady_mono_capture_count += 1
+                        if not can_in_graph_gather:
+                            self._stack_plan_grads_(plan_key, plan, g_detached)
+                        plan.steady_mono_graph.replay()
+                        plan.steady_packed_sendbuf = bool(plan.steady_mono_packed_sendbuf)
+                    else:
+                        if plan.steady_graphs is None or plan.steady_graph_meta != graph_meta:
+                            g_stats = torch.cuda.CUDAGraph()
+                            g_decomp = torch.cuda.CUDAGraph()
+                            g_apply = torch.cuda.CUDAGraph()
+                            if is_fast_steady:
+                                with torch.cuda.graph(g_stats, stream=cap_stream):
+                                    if can_in_graph_gather:
+                                        scaler.launch(cs)
+                                    self._run_steady_fast_stats(plan, beta2, eps, inv_sqrt_k)
+                                with torch.cuda.graph(g_decomp, stream=cap_stream):
+                                    self._run_steady_fast_decomp(plan)
+                                with torch.cuda.graph(g_apply, stream=cap_stream):
+                                    self._run_steady_fast_apply(plan, beta1)
+                            else:
+                                with torch.cuda.graph(g_stats, stream=cap_stream):
+                                    if can_in_graph_gather:
+                                        scaler.launch(cs)
+                                    self._run_steady_cans_stats(plan, beta2, eps)
+                                with torch.cuda.graph(g_decomp, stream=cap_stream):
+                                    self._run_steady_cans_decomp(plan)
+                                with torch.cuda.graph(g_apply, stream=cap_stream):
+                                    self._run_steady_dense_apply(plan, beta1)
+                            plan.steady_graphs = (g_stats, g_decomp, g_apply)
+                            plan.steady_graph_meta = graph_meta
+                            plan.steady_phase_packed_sendbuf = bool(plan.steady_packed_sendbuf)
+                            plan.steady_phase_capture_count += 1
 
-                    g_stats, g_decomp, g_apply = plan.steady_graphs
-                    with recorder.record("stats_ms"):
-                        self._stack_plan_grads_(plan_key, plan, g_detached)
-                        g_stats.replay()
-                    with recorder.record("decomp_ms"):
-                        g_decomp.replay()
-                    with recorder.record("apply_ms"):
-                        g_apply.replay()
+                        g_stats, g_decomp, g_apply = plan.steady_graphs
+                        with recorder.record("stats_ms"):
+                            if not can_in_graph_gather:
+                                self._stack_plan_grads_(plan_key, plan, g_detached)
+                            g_stats.replay()
+                        with recorder.record("decomp_ms"):
+                            g_decomp.replay()
+                        with recorder.record("apply_ms"):
+                            g_apply.replay()
+                        plan.steady_packed_sendbuf = bool(plan.steady_phase_packed_sendbuf)
                 else:
                     if is_fast_steady:
                         with recorder.record("stats_ms"):
-                            self._stack_plan_grads_(plan_key, plan, g_detached)
+                            if can_in_graph_gather:
+                                scaler.launch(cs)
+                            else:
+                                self._stack_plan_grads_(plan_key, plan, g_detached)
                             self._run_steady_fast_stats(plan, beta2, eps, inv_sqrt_k)
                         with recorder.record("decomp_ms"):
                             self._run_steady_fast_decomp(plan)
@@ -2696,13 +2825,17 @@ class OKLSOptimizer(torch.optim.Optimizer):
                             self._run_steady_fast_apply(plan, beta1)
                     else:
                         with recorder.record("stats_ms"):
-                            self._stack_plan_grads_(plan_key, plan, g_detached)
+                            if can_in_graph_gather:
+                                scaler.launch(cs)
+                            else:
+                                self._stack_plan_grads_(plan_key, plan, g_detached)
                             self._run_steady_cans_stats(plan, beta2, eps)
                         with recorder.record("decomp_ms"):
                             self._run_steady_cans_decomp(plan)
                         with recorder.record("apply_ms"):
                             self._run_steady_dense_apply(plan, beta1)
                     plan.steady_warmup_done = True
+                    plan.steady_warmed_streams.add(cur_stream_id)
 
                 if not plan.steady_packed_sendbuf:
                     all_plans_packed = False

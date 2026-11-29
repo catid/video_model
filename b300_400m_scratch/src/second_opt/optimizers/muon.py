@@ -1435,11 +1435,15 @@ class _GroupPlan:
     cg_graph: Any = None
     cg_phase_graphs: tuple[Any, Any, Any] | None = None
     cg_key: tuple[Any, ...] | None = None
+    cg_phase_key: tuple[Any, ...] | None = None
     cg_last_key: tuple[Any, ...] | None = None
     cg_capture_count: int = 0
+    cg_mono_capture_count: int = 0
+    cg_phase_capture_count: int = 0
     cg_scalar_ring: _EventGuardedPinnedRing | None = None
     cg_warmed_streams: set[int] = field(default_factory=set)
     canon_cg_packed_sendbuf: bool = False
+    canon_cg_phase_packed_sendbuf: bool = False
     is_unified_multigroup: bool = False
 
 
@@ -1586,8 +1590,17 @@ class MuonOptimizer(torch.optim.Optimizer):
             plan.cg_graph = None
             plan.cg_phase_graphs = None
             plan.cg_key = None
+            plan.cg_phase_key = None
             plan.cg_last_key = None
             plan.cg_capture_count = 0
+            plan.cg_mono_capture_count = 0
+            plan.cg_phase_capture_count = 0
+
+    def set_profile_timings(self, enabled: bool) -> None:
+        """Toggle per-phase CUDA timing without invalidating cached dual-slot CUDAGraphs."""
+        en = bool(enabled)
+        self.profile_timings = en
+        self._recorder.configure(enabled=en)
 
     def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
         """Bind or clear a static 0-D GPU `clip_scale` buffer for Pass-1 register fusion."""
@@ -3094,7 +3107,6 @@ class MuonOptimizer(torch.optim.Optimizer):
             self.ns_steps,
             self.ns_precond,
             self.cautious_wd,
-            self.profile_timings,
             self.fast_ns,
             bool(torch.backends.cuda.matmul.allow_tf32),
         )
@@ -3104,20 +3116,20 @@ class MuonOptimizer(torch.optim.Optimizer):
                 if plan.cg_graph is not None and plan.cg_key == cur_key:
                     plan.cg_graph.replay()
                     return
-                if plan.cg_last_key == cur_key and plan.cg_capture_count < 4:
+                if plan.cg_last_key == cur_key and plan.cg_mono_capture_count < 4:
                     g_all = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g_all, stream=cap_stream):
                         self._launch_sb_stats(plan, momentum, nesterov, nesterov_alpha)
                         self._launch_sb_decomp(plan)
                         self._launch_sb_apply(plan)
                     plan.cg_graph = g_all
-                    plan.cg_phase_graphs = None
                     plan.cg_key = cur_key
-                    plan.cg_capture_count += 1
+                    plan.cg_mono_capture_count += 1
+                    plan.cg_capture_count = plan.cg_mono_capture_count + plan.cg_phase_capture_count
                     g_all.replay()
                     return
             else:
-                if plan.cg_phase_graphs is not None and plan.cg_key == cur_key:
+                if plan.cg_phase_graphs is not None and plan.cg_phase_key == cur_key:
                     g_st, g_dc, g_ap = plan.cg_phase_graphs
                     with recorder.record("stats_ms"):
                         g_st.replay()
@@ -3126,7 +3138,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                     with recorder.record("apply_ms"):
                         g_ap.replay()
                     return
-                if plan.cg_last_key == cur_key and plan.cg_capture_count < 4:
+                if plan.cg_last_key == cur_key and plan.cg_phase_capture_count < 4:
                     g_st = torch.cuda.CUDAGraph()
                     g_dc = torch.cuda.CUDAGraph()
                     g_ap = torch.cuda.CUDAGraph()
@@ -3136,10 +3148,10 @@ class MuonOptimizer(torch.optim.Optimizer):
                         self._launch_sb_decomp(plan)
                     with torch.cuda.graph(g_ap, stream=cap_stream):
                         self._launch_sb_apply(plan)
-                    plan.cg_graph = None
                     plan.cg_phase_graphs = (g_st, g_dc, g_ap)
-                    plan.cg_key = cur_key
-                    plan.cg_capture_count += 1
+                    plan.cg_phase_key = cur_key
+                    plan.cg_phase_capture_count += 1
+                    plan.cg_capture_count = plan.cg_mono_capture_count + plan.cg_phase_capture_count
                     with recorder.record("stats_ms"):
                         g_st.replay()
                     with recorder.record("decomp_ms"):
@@ -3418,7 +3430,6 @@ class MuonOptimizer(torch.optim.Optimizer):
             self.ns_steps,
             self.ns_precond,
             self.cautious_wd,
-            self.profile_timings,
             self.fast_ns,
             bool(torch.backends.cuda.matmul.allow_tf32),
         )
@@ -3428,20 +3439,20 @@ class MuonOptimizer(torch.optim.Optimizer):
                 if plan.cg_graph is not None and plan.cg_key == cur_key:
                     plan.cg_graph.replay()
                     return True, bool(plan.canon_cg_packed_sendbuf)
-                if plan.cg_last_key == cur_key and plan.cg_capture_count < 4:
+                if plan.cg_last_key == cur_key and plan.cg_mono_capture_count < 4:
                     g_all = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g_all, stream=cap_stream):
                         self._launch_canon_stats(plan, momentum, nesterov, nesterov_alpha)
                         self._launch_canon_decomp(plan)
                         self._launch_canon_apply(plan)
                     plan.cg_graph = g_all
-                    plan.cg_phase_graphs = None
                     plan.cg_key = cur_key
-                    plan.cg_capture_count += 1
+                    plan.cg_mono_capture_count += 1
+                    plan.cg_capture_count = plan.cg_mono_capture_count + plan.cg_phase_capture_count
                     g_all.replay()
                     return True, bool(plan.canon_cg_packed_sendbuf)
             else:
-                if plan.cg_phase_graphs is not None and plan.cg_key == cur_key:
+                if plan.cg_phase_graphs is not None and plan.cg_phase_key == cur_key:
                     g_st, g_dc, g_ap = plan.cg_phase_graphs
                     with recorder.record("stats_ms"):
                         g_st.replay()
@@ -3449,8 +3460,8 @@ class MuonOptimizer(torch.optim.Optimizer):
                         g_dc.replay()
                     with recorder.record("apply_ms"):
                         g_ap.replay()
-                    return True, bool(plan.canon_cg_packed_sendbuf)
-                if plan.cg_last_key == cur_key and plan.cg_capture_count < 4:
+                    return True, bool(plan.canon_cg_phase_packed_sendbuf)
+                if plan.cg_last_key == cur_key and plan.cg_phase_capture_count < 4:
                     g_st = torch.cuda.CUDAGraph()
                     g_dc = torch.cuda.CUDAGraph()
                     g_ap = torch.cuda.CUDAGraph()
@@ -3460,17 +3471,18 @@ class MuonOptimizer(torch.optim.Optimizer):
                         self._launch_canon_decomp(plan)
                     with torch.cuda.graph(g_ap, stream=cap_stream):
                         self._launch_canon_apply(plan)
-                    plan.cg_graph = None
                     plan.cg_phase_graphs = (g_st, g_dc, g_ap)
-                    plan.cg_key = cur_key
-                    plan.cg_capture_count += 1
+                    plan.cg_phase_key = cur_key
+                    plan.canon_cg_phase_packed_sendbuf = bool(plan.canon_cg_packed_sendbuf)
+                    plan.cg_phase_capture_count += 1
+                    plan.cg_capture_count = plan.cg_mono_capture_count + plan.cg_phase_capture_count
                     with recorder.record("stats_ms"):
                         g_st.replay()
                     with recorder.record("decomp_ms"):
                         g_dc.replay()
                     with recorder.record("apply_ms"):
                         g_ap.replay()
-                    return True, bool(plan.canon_cg_packed_sendbuf)
+                    return True, bool(plan.canon_cg_phase_packed_sendbuf)
 
         plan.cg_warmup_done = True
         plan.cg_warmed_streams.add(cur_stream_id)

@@ -133,6 +133,13 @@ class CompositeMatrixOptimizer:
             if callable(fn):
                 fn(clip_scale)
 
+    def set_profile_timings(self, enabled: bool) -> None:
+        """Toggle per-phase CUDA timing across sub-optimizers without invalidating CUDAGraphs."""
+        for opt in self.sub_optimizers:
+            fn = getattr(opt, "set_profile_timings", None)
+            if callable(fn):
+                fn(enabled)
+
     def zero_grad(self, set_to_none: bool = True) -> None:
         for opt in self.sub_optimizers:
             opt.zero_grad(set_to_none=set_to_none)

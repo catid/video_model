@@ -188,7 +188,7 @@ GEN5_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrdelta_v3_2048_l8_1to3", "family": "corr_delta_v3", "tag": "corrdelta_v3_2048_l8", "default_bs": 4},
 ]
 
-# 13 Gen 6/6E ~400M presets (`#481`..`#623`: CorrHyena-4D v3, CorrGDN2 v2/v3, 3:1 GDN2:FA, GDN2-M3, 2-Tap, CorrDeltaGrid v4)
+# 17 Gen 6/6E ~400M presets (`#481`..`#651`: CorrHyena-4D v3, CorrGDN2 v2/v3, 3:1 GDN2:FA, AsymKV+MFBank, GDN2-M3, 2-Tap, CorrDeltaGrid v4)
 GEN6_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corr4d_v3_2048_l8_1to3", "family": "corr_4d_v3", "tag": "corr4d_v3_2048_1to3", "default_bs": 4},
     {"preset": "corr4d_v3_2048_l8_roi", "family": "corr_4d_v3", "tag": "corr4d_v3_2048_roi", "default_bs": 4},
@@ -203,9 +203,14 @@ GEN6_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrgdn2_m3_3to1_v2_2048_l8", "family": "corr_4d_v2", "tag": "corrgdn2_m3_3to1_v2", "default_bs": 4},
     {"preset": "corrgdn2_m3_3to1_mfbank_gn_2048_l8", "family": "corr_gdn2_v3", "tag": "corrgdn2_m3_3to1_mfbank", "default_bs": 4},
     {"preset": "corrgdn2_3to1_mfbank_2tap_2048_l8", "family": "corr_gdn2_v3", "tag": "corrgdn2_3to1_mfbank_2tap", "default_bs": 4},
+    # Gen 6E 600s Mega-Showdown Super-Presets (`#651`)
+    {"preset": "corrgdn2_3to1_asym_mfbank_gn_2048_l8", "family": "corr_gdn2_v3", "tag": "corrgdn2_3to1_asym_mfbank", "default_bs": 4},
+    {"preset": "corrgdn2_m3_3to1_asym_mfbank_gn_2048_l8", "family": "corr_gdn2_v3", "tag": "corrgdn2_m3_3to1_asym_mfb", "default_bs": 4},
+    {"preset": "corrgdn2_3to1_asym_mfbank_2tap_2048_l8", "family": "corr_gdn2_v3", "tag": "corrgdn2_3to1_asym_mfb_2t", "default_bs": 4},
+    {"preset": "corrgdn2_m3_3to1_asym_2tap_2048_l8", "family": "corr_4d_v2", "tag": "corrgdn2_m3_3to1_asym_2t", "default_bs": 4},
 ]
 
-# All 72 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+# All 76 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
 ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     GEN1_ARCH_PRESETS
     + GEN1B_COMPOSE_PRESETS
@@ -659,6 +664,10 @@ class VOSRunSpec:
     hmm_bayes_gamma_sweep: str | None = None
     eval_sam2long: bool = False
     eval_sam2long_best_only: bool = False
+    eval_roi_zoom: bool = False
+    roi_zoom_mode: str | None = None
+    roi_zoom_area_thresh: float | None = None
+    overlap_trunk_opt: bool = False
     ema_prox_gamma: float = 0.0
     bucket_cap_mb: int | None = None
     val_batch_size: int | None = None
@@ -733,6 +742,27 @@ def compute_calibrated_steps(
 
 def compute_warmup_steps(total_steps: int, warmup_frac: float = 0.08) -> int:
     return max(5, min(int(total_steps // 4), int(round(total_steps * warmup_frac))))
+
+
+def _resolve_best_swa_frac(res: dict[str, Any]) -> float | None:
+    """Resolve `best_swa_frac` from `results` (with backward-compatible fallback from `best_swa_key`, e.g. 'swa_90' -> 0.90)."""
+    direct = res.get("best_swa_frac")
+    if direct is not None:
+        try:
+            return float(direct)
+        except (TypeError, ValueError):
+            pass
+    key = res.get("best_swa_key")
+    if isinstance(key, str) and key.startswith("swa_"):
+        suffix = key[4:].strip()
+        try:
+            val = float(suffix)
+            if val > 1.0:
+                val = val / 100.0
+            return round(val, 6)
+        except ValueError:
+            return None
+    return None
 
 
 def extract_run_metrics(summary: dict[str, Any]) -> dict[str, Any]:
@@ -867,9 +897,16 @@ def extract_run_metrics(summary: dict[str, Any]) -> dict[str, Any]:
             else None
         ),
         "best_swa_jf": float(res["best_swa_jf"]) if res.get("best_swa_jf") is not None else None,
-        "best_swa_frac": res.get("best_swa_frac"),
+        "best_swa_key": res.get("best_swa_key"),
+        "best_swa_frac": _resolve_best_swa_frac(res),
         "sam2long_hmm_bayes_jf": float(best_dict["sam2long_hmm_bayes_jf"])
         if isinstance(best_dict, dict) and best_dict.get("sam2long_hmm_bayes_jf") is not None
+        else None,
+        "roi_zoom_jf": float(best_dict["roi_zoom_jf"])
+        if isinstance(best_dict, dict) and best_dict.get("roi_zoom_jf") is not None
+        else None,
+        "roi_zoom_hmm_bayes_jf": float(best_dict["roi_zoom_hmm_bayes_jf"])
+        if isinstance(best_dict, dict) and best_dict.get("roi_zoom_hmm_bayes_jf") is not None
         else None,
     }
 
@@ -1141,6 +1178,14 @@ def build_torchrun_command(
         cmd.append("--eval-sam2long")
     if spec.eval_sam2long_best_only:
         cmd.append("--eval-sam2long-best-only")
+    if spec.eval_roi_zoom:
+        cmd.append("--eval-roi-zoom")
+    if spec.roi_zoom_mode:
+        cmd.extend(["--roi-zoom-mode", str(spec.roi_zoom_mode)])
+    if spec.roi_zoom_area_thresh is not None:
+        cmd.extend(["--roi-zoom-area-thresh", f"{spec.roi_zoom_area_thresh:.6g}"])
+    if spec.overlap_trunk_opt:
+        cmd.append("--overlap-trunk-opt")
     if spec.ema_prox_gamma > 0.0:
         cmd.extend(["--ema-prox-gamma", f"{spec.ema_prox_gamma:.6g}"])
     if spec.bucket_cap_mb is not None:
@@ -1306,6 +1351,7 @@ def _calib_cache_key(spec: VOSRunSpec, nproc: int, *, stage1_size: int | None = 
         ),
         "fp8_grad_dtype": str(spec.fp8_grad_dtype) if (spec.fp8_linear and spec.fp8_grad_dtype is not None) else None,
         "bucket_cap_mb": spec.bucket_cap_mb,
+        "overlap_trunk_opt": True if spec.overlap_trunk_opt else None,
     }
     for gk, gv in gen3_extras.items():
         if gv is not None:
@@ -1461,6 +1507,9 @@ class VOSStudyRunner:
                 "hmm_bayes_gamma_sweep": None,
                 "eval_sam2long": False,
                 "eval_sam2long_best_only": False,
+                "eval_roi_zoom": False,
+                "roi_zoom_mode": None,
+                "roi_zoom_area_thresh": None,
                 "ema_prox_gamma": 0.0,
                 "swa_tail_fracs": None,
                 "self_calibrate_budget": 0.0,
@@ -2487,6 +2536,10 @@ def load_custom_spec_file(
         hb_gamma_val = _get(item, "hmm_bayes_gamma_sweep", _get(item, "hmm_gamma_sweep", None))
         eval_s2l_val = bool(_get(item, "eval_sam2long", False))
         eval_s2l_bo_val = bool(_get(item, "eval_sam2long_best_only", False))
+        eval_rz_val = bool(_get(item, "eval_roi_zoom", False))
+        rz_mode_val = _get(item, "roi_zoom_mode", None)
+        rz_ath_val = _get(item, "roi_zoom_area_thresh", None)
+        ovl_trunk_val = bool(_get(item, "overlap_trunk_opt", _get(item, "stem_opt_overlap", False)))
         ema_prox_val = float(_get(item, "ema_prox_gamma", 0.0))
         bcap_val = _get(item, "bucket_cap_mb", None)
         vbs_val = _get(item, "val_batch_size", None)
@@ -2601,6 +2654,10 @@ def load_custom_spec_file(
                 hmm_bayes_gamma_sweep=str(hb_gamma_val) if hb_gamma_val else None,
                 eval_sam2long=eval_s2l_val,
                 eval_sam2long_best_only=eval_s2l_bo_val,
+                eval_roi_zoom=eval_rz_val,
+                roi_zoom_mode=str(rz_mode_val) if rz_mode_val else None,
+                roi_zoom_area_thresh=float(rz_ath_val) if rz_ath_val is not None else None,
+                overlap_trunk_opt=ovl_trunk_val,
                 ema_prox_gamma=ema_prox_val,
                 bucket_cap_mb=int(bcap_val) if bcap_val is not None else None,
                 val_batch_size=int(vbs_val) if vbs_val is not None else None,

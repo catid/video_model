@@ -750,3 +750,364 @@ def test_s5a_fa3d_qkv_prep_fused_wo_parity_compile_and_cooldown(
         fb = torch.empty((B, H_Q, L, HD), device="cuda", dtype=torch.float32)
         fqm = _mxfp8_quant_bhld_to_blc_v1(fb, True)
         assert fqm[0].dtype == torch.float8_e4m3fn and fqm[2].dtype == torch.float8_e4m3fn
+
+
+# =============================================================================
+# 9. Gen 6E 600s: Fused AsymKV Q/KV Prep (`fp8_fused.py` + `attention_3d.py`)
+# =============================================================================
+
+
+def _dequant_mxfp8_row_ref(q_fp8: torch.Tensor, s_swiz: torch.Tensor) -> torch.Tensor:
+    """Unswizzle SWIZZLE_32_4_4 E8M0 scales and dequantize `[R_pad, C]` MXFP8 back to FP32."""
+    R_pad, C = q_fp8.shape
+    nr = (R_pad + 127) // 128
+    nc = (C + 127) // 128
+    u8 = s_swiz.view(torch.uint8).reshape(nr, nc, 32, 4, 4)
+    # Inverse of (outer % 32) * 16 + (outer // 32) * 4 + s_idx
+    s_grid = u8.permute(0, 3, 2, 1, 4).reshape(nr * 128, nc * 4)
+    s_valid = s_grid[:R_pad, : C // 32].to(torch.int32)
+    assert (s_valid != 255).all(), "Found NaN/255 E8M0 scale byte"
+    scale_f32 = torch.where(
+        s_valid > 0,
+        (s_valid.clamp_min(1) << 23).view(torch.float32),
+        torch.zeros_like(s_valid, dtype=torch.float32),
+    )
+    q_f32 = q_fp8.to(torch.float32).reshape(R_pad, C // 32, 32)
+    return (q_f32 * scale_f32.unsqueeze(-1)).reshape(R_pad, C)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "grid_thw,n_prefix,dual_axis,D",
+    [
+        ((8, 32, 32), 8, True, 256),
+        ((8, 24, 24), 8, True, 256),
+        ((4, 15, 21), 0, True, 256),
+        ((4, 15, 21), 8, False, 256),
+        ((16, 32, 32), 8, True, 256),
+        ((4, 16, 16), 8, True, 2048),
+    ],
+)
+def test_asym_kv_pool_mxfp8_quant_and_rmsnorm_bwd_exact_parity(
+    grid_thw: tuple[int, int, int], n_prefix: int, dual_axis: bool, D: int
+) -> None:
+    """Verify `_asym_kv_pool_mxfp8_quant_v1` & `_rmsnorm_bwd_asym_kv_v1` bit/math parity incl. odd (15,21) & T=16."""
+    from second_opt.vos.fp8_fused import (
+        _asym_kv_pool_mxfp8_quant_v1,
+        _rmsnorm_bwd_asym_kv_v1,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(651)
+    T, H, W = grid_thw
+    B = 2
+    R = n_prefix
+    L = R + T * H * W
+    M = B * L
+    s = 2
+    H_k = (H + s - 1) // s
+    W_k = (W + s - 1) // s
+    L_kv = R + H * W + (T - 1) * H_k * W_k
+    M_kv = B * L_kv
+    M_kv_pad = _pad_up(M_kv, 32)
+
+    x_bf16 = torch.randn(M, D, device=device, dtype=torch.bfloat16) * 0.7
+    w = 1.0 + 0.2 * torch.randn(D, device=device, dtype=torch.float32)
+    eps = 1e-6
+
+    # 1. Forward quant parity: _asym_kv_pool_mxfp8_quant_v1 vs PyTorch RMSNorm -> _pool_asym_kv_tokens -> _quantize_mxfp8_axis_pytorch
+    _, _, rstd, _, _, _, _ = _fused_rmsnorm_mxfp8_quant_v1(
+        x_bf16, x_bf16.new_empty((0,)), w, eps, False, False, False
+    )
+    q_row, s_row, q_col_t, s_col = _asym_kv_pool_mxfp8_quant_v1(
+        x_bf16, rstd, w, B, L, R, T, H, W, s, dual_axis
+    )
+    assert q_row.shape == (M_kv_pad, D) and q_row.dtype == torch.float8_e4m3fn
+    assert (s_row.view(torch.uint8) != 255).all()
+
+    xf = x_bf16.float()
+    rstd_ref = torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
+    h_ref = (xf * rstd_ref * w).view(B, L, D)
+    x_kv_ref = FlashAttention3D._pool_asym_kv_tokens(h_ref, B, grid_thw, R, s).reshape(M_kv, D)
+    x_kv_pad = F.pad(x_kv_ref, (0, 0, 0, M_kv_pad - M_kv)) if M_kv_pad != M_kv else x_kv_ref
+    q_row_ref, s_row_ref = _quantize_mxfp8_axis_pytorch(x_kv_pad, out_is_e5m2=False)
+
+    deq_tri = _dequant_mxfp8_row_ref(q_row, s_row)
+    deq_ref = _dequant_mxfp8_row_ref(q_row_ref, s_row_ref)
+    assert _rel_l2(deq_tri[:M_kv], deq_ref[:M_kv]) < 2e-3
+    if M_kv_pad > M_kv:
+        assert (deq_tri[M_kv:] == 0).all(), "Trailing pad rows must be exact zeros"
+        assert (q_row[M_kv:].to(torch.float32) == 0).all()
+
+    if dual_axis:
+        assert q_col_t.shape == (D, M_kv_pad) and q_col_t.dtype == torch.float8_e4m3fn
+        assert (s_col.view(torch.uint8) != 255).all()
+        q_col_ref, s_col_ref = _quantize_mxfp8_axis_pytorch(x_kv_pad.t().contiguous(), out_is_e5m2=False)
+        deq_col_tri = _dequant_mxfp8_row_ref(q_col_t, s_col)
+        deq_col_ref = _dequant_mxfp8_row_ref(q_col_ref, s_col_ref)
+        assert _rel_l2(deq_col_tri[:, :M_kv], deq_col_ref[:, :M_kv]) < 2e-3
+        if M_kv_pad > M_kv:
+            assert (deq_col_tri[:, M_kv:] == 0).all()
+    else:
+        assert q_col_t.numel() == 0 and s_col.numel() == 0
+
+    # 2. Backward parity: _rmsnorm_bwd_asym_kv_v1 vs exact PyTorch autograd (zero atomics!)
+    dh_q = torch.randn(M, D, device=device, dtype=torch.bfloat16) * 0.5
+    dh_k = torch.randn(M_kv, D, device=device, dtype=torch.bfloat16) * 0.5
+    dh_v = torch.randn(M_kv, D, device=device, dtype=torch.bfloat16) * 0.5
+    for has_q, has_k, has_v in ((True, True, True), (False, True, True), (True, False, True)):
+        dx_tri, dw_tri = _rmsnorm_bwd_asym_kv_v1(
+            x_bf16, w, rstd,
+            dh_q if has_q else x_bf16.new_empty((0,)),
+            dh_k if has_k else x_bf16.new_empty((0,)),
+            dh_v if has_v else x_bf16.new_empty((0,)),
+            has_q, has_k, has_v, B, L, R, T, H, W, s,
+        )
+        xr = x_bf16.float().detach().requires_grad_(True)
+        wr = w.float().detach().requires_grad_(True)
+        hr = (xr * torch.rsqrt(xr.square().mean(dim=-1, keepdim=True) + eps) * wr).view(B, L, D)
+        xkv = FlashAttention3D._pool_asym_kv_tokens(hr, B, grid_thw, R, s).reshape(M_kv, D)
+        loss = torch.zeros((), device=device, dtype=torch.float32)
+        if has_q:
+            loss = loss + (hr.reshape(M, D) * dh_q.float()).sum()
+        if has_k:
+            loss = loss + (xkv * dh_k.float()).sum()
+        if has_v:
+            loss = loss + (xkv * dh_v.float()).sum()
+        dx_ref, dw_ref = torch.autograd.grad(loss, (xr, wr))
+        torch.testing.assert_close(dx_tri.float(), dx_ref.to(torch.bfloat16).float(), rtol=2e-2, atol=2e-2)
+        assert _rel_l2(dx_tri.float(), dx_ref) < 5e-3
+        torch.testing.assert_close(dw_tri.float(), dw_ref, rtol=1e-3, atol=1e-2)
+        assert _rel_l2(dw_tri.float(), dw_ref) < 2e-4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("out_bhld", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_s5a_asym_fa3d_qkv_prep_v1_exact_parity(out_bhld: bool, dtype: torch.dtype) -> None:
+    """Direct parity & FakeTensor test for asymmetric `L_q != L_kv` `vos_fa3d_qkv_prep_v1`."""
+    from second_opt.vos.attention_3d import (
+        _vos_fa3d_asym_qkv_prep_v1_bwd,
+        _vos_fa3d_asym_qkv_prep_v1_fwd,
+        apply_3d_rope_pytorch,
+        vos_fa3d_qkv_prep_v1,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(652)
+    B, T, H, W, R = 2, 4, 15, 21, 8
+    H_Q, H_KV, HD = 8, 4, 128
+    L_q = R + T * H * W
+    H_k, W_k = (H + 1) // 2, (W + 1) // 2
+    L_kv = R + H * W + (T - 1) * H_k * W_k
+
+    fa_tmp = FlashAttention3D(H_Q * HD, n_heads=H_Q, n_kv_heads=H_KV, head_dim=HD, rope_mode="2d_spatial", asym_kv_pool=True).to(device)
+    q_cos, q_sin = fa_tmp._get_rope((T, H, W), device)
+    k_cos, k_sin = fa_tmp._get_asym_kv_rope((T, H, W), device, stride=2)
+
+    q0 = torch.randn(B, L_q, H_Q, HD, device=device, dtype=dtype) * 0.5
+    k0 = torch.randn(B, L_kv, H_KV, HD, device=device, dtype=dtype) * 0.5
+    v0_in = torch.randn(B, L_kv, H_KV, HD, device=device, dtype=dtype) * 0.5
+    v0_res = torch.randn(B, L_kv, H_KV, HD, device=device, dtype=dtype) * 0.5
+    qn = (1.0 + 0.1 * torch.randn(HD, device=device, dtype=torch.float32)).requires_grad_(True)
+    kn = (1.0 + 0.1 * torch.randn(HD, device=device, dtype=torch.float32)).requires_grad_(True)
+    vl = torch.tensor([-0.4, 0.2, 0.7, -0.5], device=device, dtype=torch.float32, requires_grad=True)
+
+    qf, kf, vf, v0f = [t.clone().requires_grad_(True) for t in (q0, k0, v0_in, v0_res)]
+    q_o, k_o, v_o = vos_fa3d_qkv_prep_v1(
+        qf, kf, vf,
+        q_norm_w=qn, k_norm_w=kn,
+        cos=q_cos, sin=q_sin, k_cos=k_cos, k_sin=k_sin,
+        v0_resid=v0f, v_resid_lambda=vl,
+        eps=1e-6, n_prefix_tokens=R, out_bhld=out_bhld,
+    )
+    assert q_o.shape == ((B, H_Q, L_q, HD) if out_bhld else (B, L_q, H_Q, HD))
+    assert k_o.shape == ((B, H_KV, L_kv, HD) if out_bhld else (B, L_kv, H_KV, HD))
+    assert v_o.shape == k_o.shape
+
+    qr, kr, vr, v0r = [t.float().detach().requires_grad_(True) for t in (q0, k0, v0_in, v0_res)]
+    qnr, knr, vlr = qn.detach().clone().requires_grad_(True), kn.detach().clone().requires_grad_(True), vl.detach().clone().requires_grad_(True)
+    q_rn = qr * torch.rsqrt(qr.square().mean(-1, keepdim=True) + 1e-6) * qnr
+    k_rn = kr * torch.rsqrt(kr.square().mean(-1, keepdim=True) + 1e-6) * knr
+    q_rp = torch.cat([q_rn[:, :R], apply_3d_rope_pytorch(q_rn[:, R:], q_cos, q_sin)], dim=1)
+    k_rp = torch.cat([k_rn[:, :R], apply_3d_rope_pytorch(k_rn[:, R:], k_cos, k_sin)], dim=1)
+    lam_r = torch.sigmoid(vlr).view(1, 1, H_KV, 1)
+    v_rp = (1.0 - lam_r) * vr + lam_r * v0r
+    if out_bhld:
+        q_rp, k_rp, v_rp = q_rp.transpose(1, 2), k_rp.transpose(1, 2), v_rp.transpose(1, 2)
+
+    fwd_tol = 2e-5 if dtype == torch.float32 else 2e-2
+    bwd_tol = 5e-5 if dtype == torch.float32 else 2e-2
+    assert _rel_l2(q_o, q_rp) < fwd_tol
+    assert _rel_l2(k_o, k_rp) < fwd_tol
+    assert _rel_l2(v_o, v_rp) < fwd_tol
+
+    gq = torch.randn_like(q_o)
+    gk = torch.randn_like(k_o)
+    gv = torch.randn_like(v_o)
+    ((q_o.float() * gq.float()).sum() + (k_o.float() * gk.float()).sum() + (v_o.float() * gv.float()).sum()).backward()
+    ((q_rp * gq.float()).sum() + (k_rp * gk.float()).sum() + (v_rp * gv.float()).sum()).backward()
+    for a, b in (
+        (qf.grad, qr.grad),
+        (kf.grad, kr.grad),
+        (vf.grad, vr.grad),
+        (v0f.grad, v0r.grad),
+        (qn.grad, qnr.grad),
+        (kn.grad, knr.grad),
+        (vl.grad, vlr.grad),
+    ):
+        assert _rel_l2(a, b) < bwd_tol
+
+    if out_bhld and dtype == torch.bfloat16:
+        with FakeTensorMode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            fq = torch.empty((B, L_q, H_Q, HD), device="cuda", dtype=torch.float32)
+            fk = torch.empty((B, L_kv, H_KV, HD), device="cuda", dtype=torch.float32)
+            fw = torch.empty((HD,), device="cuda", dtype=torch.float32)
+            fvl = torch.empty((H_KV,), device="cuda", dtype=torch.float32)
+            fqcs = torch.empty((T * H * W, HD // 2), device="cuda", dtype=torch.float32)
+            fkcs = torch.empty((L_kv - R, HD // 2), device="cuda", dtype=torch.float32)
+            fo = _vos_fa3d_asym_qkv_prep_v1_fwd(
+                fq, fk, fk, fk, fw, fw, fvl, fqcs, fqcs, fkcs, fkcs,
+                1e-6, R, True, True, True, True, True, True, True,
+            )
+            assert fo[0].shape == (B, H_Q, L_q, HD) and fo[0].dtype == torch.bfloat16
+            assert fo[1].shape == (B, H_KV, L_kv, HD) and fo[3].dtype == torch.float32 and fo[4].dtype == torch.float32
+            fb = _vos_fa3d_asym_qkv_prep_v1_bwd(
+                fq, fk, fk, fk, fw, fw, fvl, fo[3], fo[4], fqcs, fqcs, fkcs, fkcs,
+                fo[0], fo[1], fo[2], R, True, True, True, True, True, True, True,
+            )
+            assert fb[0].shape == (B, L_q, H_Q, HD) and fb[0].dtype == torch.bfloat16
+            assert fb[1].shape == (B, L_kv, H_KV, HD) and fb[4].dtype == torch.float32 and fb[6].dtype == torch.float32
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_rmsnorm_asym_kv_qkv_mxfp8_block_cooldown_and_faketensor() -> None:
+    """Full VOSHybridBlock AsymKV fused Q/KV parity (flat S5b + 5D, v0_resid), cooldown, hooks, SPRINT, min_m, compile, FakeTensor."""
+    import second_opt.vos.models as vos_models
+    from second_opt.vos.fp8_fused import (
+        _asym_kv_pool_mxfp8_quant_v1,
+        _rmsnorm_bwd_asym_kv_v1,
+        can_use_fused_rmsnorm_asym_qkv,
+    )
+    from second_opt.vos.fp8_linear import replace_linear_with_fp8
+
+    device = torch.device("cuda")
+    torch.manual_seed(653)
+    B, T, H, W, R, D = 2, 4, 16, 16, 8, 512
+    L_cat = R + T * H * W
+    L_kv = R + H * W + (T - 1) * (H // 2) * (W // 2)
+
+    blk = VOSHybridBlock(
+        d_model=D, d_ff=1024, kind="A", l_cache=(T, H, W), mlp_type="relu2",
+        head_dim=128, rope_mode="2d_spatial", use_value_resid=True, asym_kv_pool=True,
+    ).to(device)
+    replace_linear_with_fp8(blk, FP8Config(recipe="mxfp8", min_in_features=256, min_dim=256, min_m=128, fp8_eval=False))
+    blk_ref = copy.deepcopy(blk)
+
+    # 1. Flat register path (S5b) with v0_resid + learnable v_resid_logit
+    x_cat = torch.randn(B, L_cat, D, device=device, dtype=torch.bfloat16) * 0.4
+    v0 = torch.randn(B, L_kv, blk.mixer.n_kv_heads, blk.mixer.head_dim, device=device, dtype=torch.bfloat16) * 0.4
+    assert not can_use_fused_rmsnorm_qkv(blk.norm1, blk.mixer, x_cat)
+    assert can_use_fused_rmsnorm_asym_qkv(blk.norm1, blk.mixer, x_cat, thw=(T, H, W), n_prefix_tokens=R)
+
+    xf = x_cat.clone().requires_grad_(True)
+    v0f = v0.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        yf = blk.forward_flat_registers(xf, grid_thw=(T, H, W), n_prefix_tokens=R, v0_resid=v0f)
+
+    xu = x_cat.clone().requires_grad_(True)
+    v0u = v0.clone().requires_grad_(True)
+    orig_get = vos_models._get_fp8_fused
+    vos_models._get_fp8_fused = lambda: None
+    try:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            yu = blk_ref.forward_flat_registers(xu, grid_thw=(T, H, W), n_prefix_tokens=R, v0_resid=v0u)
+    finally:
+        vos_models._get_fp8_fused = orig_get
+
+    assert _cos_sim(yf, yu) >= 0.999
+    g = torch.randn_like(yf)
+    (yf.float() * g.float()).sum().backward()
+    (yu.float() * g.float()).sum().backward()
+    assert _cos_sim(xf.grad, xu.grad) >= 0.998
+    assert _cos_sim(v0f.grad, v0u.grad) >= 0.998
+    for name in ("norm1.weight", "mixer.wq.weight", "mixer.wk.weight", "mixer.wv.weight", "mixer.wo.weight", "v_resid_logit"):
+        pf = dict(blk.named_parameters())[name]
+        pu = dict(blk_ref.named_parameters())[name]
+        assert pf.grad is not None and pu.grad is not None
+        assert _cos_sim(pf.grad, pu.grad) >= 0.998, f"{name} grad cos={_cos_sim(pf.grad, pu.grad):.5f}"
+
+    # 2. 5D path (`registers is None`) parity
+    blk.zero_grad(set_to_none=True)
+    blk_ref.zero_grad(set_to_none=True)
+    x5 = torch.randn(B, T, H, W, D, device=device, dtype=torch.bfloat16) * 0.4
+    assert can_use_fused_rmsnorm_asym_qkv(blk.norm1, blk.mixer, x5, thw=(T, H, W), n_prefix_tokens=0)
+    x5f = x5.clone().requires_grad_(True)
+    x5u = x5.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y5f = blk(x5f)
+    vos_models._get_fp8_fused = lambda: None
+    try:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y5u = blk_ref(x5u)
+    finally:
+        vos_models._get_fp8_fused = orig_get
+    assert _cos_sim(y5f, y5u) >= 0.999
+    g5 = torch.randn_like(y5f)
+    (y5f.float() * g5.float()).sum().backward()
+    (y5u.float() * g5.float()).sum().backward()
+    assert _cos_sim(x5f.grad, x5u.grad) >= 0.998
+
+    # 3. Guard checks: K-FAC hook, SPRINT `_skip_fused_shared_qkv`, `min_m` on M_kv, BF16 cooldown
+    h_hook = blk.mixer.wk.register_forward_hook(lambda _m, _i, o: o)
+    assert not can_use_fused_rmsnorm_asym_qkv(blk.norm1, blk.mixer, x_cat, thw=(T, H, W), n_prefix_tokens=R)
+    h_hook.remove()
+    assert can_use_fused_rmsnorm_asym_qkv(blk.norm1, blk.mixer, x_cat, thw=(T, H, W), n_prefix_tokens=R)
+
+    blk.mixer._skip_fused_shared_qkv = True
+    assert not can_use_fused_rmsnorm_asym_qkv(blk.norm1, blk.mixer, x_cat, thw=(T, H, W), n_prefix_tokens=R)
+    blk.mixer._skip_fused_shared_qkv = False
+
+    # min_m between M_kv and M_q MUST opt out cleanly!
+    import dataclasses
+    orig_cfg = blk.mixer.wk.fp8_cfg
+    blk.mixer.wk.fp8_cfg = dataclasses.replace(orig_cfg, min_m=B * L_kv + 32)
+    assert not can_use_fused_rmsnorm_asym_qkv(blk.norm1, blk.mixer, x_cat, thw=(T, H, W), n_prefix_tokens=R)
+    blk.mixer.wk.fp8_cfg = orig_cfg
+
+    # 4. torch.compile(fullgraph=True) + BF16 cooldown toggle (`set_fp8_enabled(False)`)
+    torch._dynamo.reset()
+    fn = torch.compile(
+        lambda inp, v0_in: blk.forward_flat_registers(inp, grid_thw=(T, H, W), n_prefix_tokens=R, v0_resid=v0_in),
+        fullgraph=True,
+    )
+    xc1 = x_cat.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        yc1 = fn(xc1, v0)
+    yc1.float().square().mean().backward()
+    assert torch.isfinite(yc1).all() and xc1.grad is not None and torch.isfinite(xc1.grad).all()
+
+    set_fp8_enabled(blk, False)
+    set_fp8_enabled(blk_ref, False)
+    assert not can_use_fused_rmsnorm_asym_qkv(blk.norm1, blk.mixer, x_cat, thw=(T, H, W), n_prefix_tokens=R)
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        yc_cd = fn(x_cat, v0)
+        vos_models._get_fp8_fused = lambda: None
+        try:
+            yu_cd = blk_ref.forward_flat_registers(x_cat, grid_thw=(T, H, W), n_prefix_tokens=R, v0_resid=v0)
+        finally:
+            vos_models._get_fp8_fused = orig_get
+    assert _cos_sim(yc_cd, yu_cd) >= 0.9999
+
+    # 5. FakeTensorMode + autocast(bf16)
+    with FakeTensorMode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        fx = torch.empty((B * L_cat, D), device="cuda", dtype=torch.float32)
+        frstd = torch.empty((B * L_cat,), device="cuda", dtype=torch.float32)
+        fw = torch.empty((D,), device="cuda", dtype=torch.float32)
+        fdhq = torch.empty((B * L_cat, D), device="cuda", dtype=torch.bfloat16)
+        fdhk = torch.empty((B * L_kv, D), device="cuda", dtype=torch.bfloat16)
+        fq_row, fs_row, fq_col_t, fs_col = _asym_kv_pool_mxfp8_quant_v1(fx, frstd, fw, B, L_cat, R, T, H, W, 2, True)
+        assert fq_row.dtype == torch.float8_e4m3fn and fq_col_t.dtype == torch.float8_e4m3fn
+        assert fs_row.dtype == torch.float8_e8m0fnu and fs_col.dtype == torch.float8_e8m0fnu
+        fdx, fdw = _rmsnorm_bwd_asym_kv_v1(fx, fw, frstd, fdhq, fdhk, fdhk, True, True, True, B, L_cat, R, T, H, W, 2)
+        assert fdx.dtype == torch.bfloat16 and fdw.dtype == torch.float32

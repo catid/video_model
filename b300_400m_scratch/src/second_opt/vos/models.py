@@ -1839,6 +1839,185 @@ VOS_PRESETS: dict[str, dict[str, Any]] = {
         use_m3=False,
         two_tap_decoder=True,
     ),
+    # Gen 6E 600s Mega-Showdown Clean-GN Super-Presets (~396-398M, 48/48 MXFP8, 1.0000x sharded, ZERO RMSNorm2D)
+    "corrgdn2_3to1_asym_mfbank_gn_2048_l8": dict(
+        family="corr_gdn2_v3",
+        d_model=2048,
+        n_layers=8,
+        d_ff=7680,
+        mlp_type="relu2",
+        head_dim=128,
+        layer_pattern=("H", "G", "G", "A", "H", "G", "G", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=256,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=192,
+        corr_out_dim=256,
+        corr_mid_dim=192,
+        corr_mid_out_dim=256,
+        corr_radius=3,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=True,
+        use_sobel_boundary=True,
+        use_s8_aux=False,
+        use_mhc2=False,
+        use_mf_bank=True,
+        mf_bank_dim=128,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        use_m3=False,
+        two_tap_decoder=False,
+    ),
+    "corrgdn2_m3_3to1_asym_mfbank_gn_2048_l8": dict(
+        family="corr_gdn2_v3",
+        d_model=2048,
+        n_layers=8,
+        d_ff=7680,
+        mlp_type="relu2",
+        head_dim=128,
+        layer_pattern=("H", "G", "G", "A", "H", "G", "G", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=256,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=192,
+        corr_out_dim=256,
+        corr_mid_dim=192,
+        corr_mid_out_dim=256,
+        corr_radius=3,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=True,
+        use_sobel_boundary=True,
+        use_s8_aux=False,
+        use_mhc2=False,
+        use_mf_bank=True,
+        mf_bank_dim=128,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        use_m3=True,
+        two_tap_decoder=False,
+    ),
+    "corrgdn2_3to1_asym_mfbank_2tap_2048_l8": dict(
+        family="corr_gdn2_v3",
+        d_model=2048,
+        n_layers=8,
+        d_ff=7680,
+        mlp_type="relu2",
+        head_dim=128,
+        layer_pattern=("H", "G", "G", "A", "H", "G", "G", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=256,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=192,
+        corr_out_dim=256,
+        corr_mid_dim=192,
+        corr_mid_out_dim=256,
+        corr_radius=3,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=True,
+        use_sobel_boundary=True,
+        use_s8_aux=False,
+        use_mhc2=False,
+        use_mf_bank=True,
+        mf_bank_dim=128,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        use_m3=False,
+        two_tap_decoder=True,
+    ),
+    "corrgdn2_m3_3to1_asym_2tap_2048_l8": dict(
+        family="corr_4d_v2",
+        d_model=2048,
+        n_layers=8,
+        d_ff=7680,
+        mlp_type="relu2",
+        head_dim=128,
+        layer_pattern=("H", "G", "G", "A", "H", "G", "G", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=256,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=192,
+        corr_out_dim=256,
+        corr_mid_dim=192,
+        corr_mid_out_dim=256,
+        corr_radius=3,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=True,
+        use_sobel_boundary=True,
+        use_s8_aux=False,
+        use_mhc2=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        use_m3=True,
+        two_tap_decoder=True,
+    ),
     "corrgdn2_v3_2048_l8": dict(
         family="corr_gdn2_v3",
         d_model=2048,
@@ -2659,6 +2838,213 @@ DEBUG_VOS_PRESETS: dict[str, dict[str, Any]] = {
         is_debug=True,
         min_matrix_dim=32,
     ),
+    "debug_corrgdn2_3to1_asym_mfbank_gn": dict(
+        family="corr_gdn2_v3",
+        d_model=64,
+        n_layers=4,
+        d_ff=128,
+        mlp_type="relu2",
+        head_dim=32,
+        layer_pattern=("H", "G", "G", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=8,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=32,
+        corr_out_dim=32,
+        corr_mid_dim=32,
+        corr_mid_out_dim=32,
+        corr_radius=2,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=True,
+        use_sobel_boundary=True,
+        use_s8_aux=False,
+        use_mf_bank=True,
+        mf_bank_dim=32,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        use_m3=False,
+        two_tap_decoder=False,
+        dec_dim=32,
+        stem_c2=16,
+        stem_c4=32,
+        kernel_hidden_dim=16,
+        num_blocks=4,
+        film_hidden_dim=16,
+        is_debug=True,
+        min_matrix_dim=32,
+    ),
+    "debug_corrgdn2_m3_3to1_asym_mfbank_gn": dict(
+        family="corr_gdn2_v3",
+        d_model=64,
+        n_layers=4,
+        d_ff=128,
+        mlp_type="relu2",
+        head_dim=32,
+        layer_pattern=("H", "G", "G", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=8,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=32,
+        corr_out_dim=32,
+        corr_mid_dim=32,
+        corr_mid_out_dim=32,
+        corr_radius=2,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=True,
+        use_sobel_boundary=True,
+        use_s8_aux=False,
+        use_mf_bank=True,
+        mf_bank_dim=32,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        use_m3=True,
+        two_tap_decoder=False,
+        dec_dim=32,
+        stem_c2=16,
+        stem_c4=32,
+        kernel_hidden_dim=16,
+        num_blocks=4,
+        film_hidden_dim=16,
+        is_debug=True,
+        min_matrix_dim=32,
+    ),
+    "debug_corrgdn2_3to1_asym_mfbank_2tap": dict(
+        family="corr_gdn2_v3",
+        d_model=64,
+        n_layers=4,
+        d_ff=128,
+        mlp_type="relu2",
+        head_dim=32,
+        layer_pattern=("H", "G", "G", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=8,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=32,
+        corr_out_dim=32,
+        corr_mid_dim=32,
+        corr_mid_out_dim=32,
+        corr_radius=2,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=True,
+        use_sobel_boundary=True,
+        use_s8_aux=False,
+        use_mf_bank=True,
+        mf_bank_dim=32,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        use_m3=False,
+        two_tap_decoder=True,
+        dec_dim=32,
+        stem_c2=16,
+        stem_c4=32,
+        kernel_hidden_dim=16,
+        num_blocks=4,
+        film_hidden_dim=16,
+        is_debug=True,
+        min_matrix_dim=32,
+    ),
+    "debug_corrgdn2_m3_3to1_asym_2tap": dict(
+        family="corr_4d_v2",
+        d_model=64,
+        n_layers=4,
+        d_ff=128,
+        mlp_type="relu2",
+        head_dim=32,
+        layer_pattern=("H", "G", "G", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=8,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=32,
+        corr_out_dim=32,
+        corr_mid_dim=32,
+        corr_mid_out_dim=32,
+        corr_radius=2,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=True,
+        use_sobel_boundary=True,
+        use_s8_aux=False,
+        use_mhc2=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        use_m3=True,
+        two_tap_decoder=True,
+        dec_dim=32,
+        stem_c2=16,
+        stem_c4=32,
+        kernel_hidden_dim=16,
+        num_blocks=4,
+        film_hidden_dim=16,
+        is_debug=True,
+        min_matrix_dim=32,
+    ),
     "debug_corrgdn2_v3": dict(
         family="corr_gdn2_v3",
         d_model=64,
@@ -3287,6 +3673,45 @@ class VOSHybridBlock(nn.Module):
                     mix_cat_raw, kv_out = fa_res_r
                 else:
                     mix_cat_raw = fa_res_r
+            elif fp8f is not None and fp8f.can_use_fused_rmsnorm_asym_qkv(
+                self.norm1, self.mixer, x_cat, thw=(T, H, W), n_prefix_tokens=R
+            ):
+                q_flat, k_flat, v_flat = fp8f.fused_rmsnorm_asym_kv_qkv_mxfp8(
+                    x_cat,
+                    self.norm1.weight,
+                    self.mixer.wq.weight,
+                    self.mixer.wk.weight,
+                    self.mixer.wv.weight,
+                    thw=(T, H, W),
+                    n_prefix_tokens=R,
+                    stride=self.mixer.asym_kv_stride,
+                    eps=float(self.norm1.eps),
+                )
+                kv_cs = (
+                    self.mixer._get_asym_kv_rope((T, H, W), x_cat.device, stride=self.mixer.asym_kv_stride, t_offset=0)
+                    if self.mixer.use_3d_rope
+                    else None
+                )
+                fa_res_r = self.mixer._forward_from_qkv(
+                    q_flat,
+                    k_flat,
+                    v_flat,
+                    B=B,
+                    L=L_cat,
+                    thw=(T, H, W),
+                    is_5d=False,
+                    is_causal=None,
+                    attn_mask=None,
+                    n_prefix_tokens=R,
+                    return_kv=return_kv,
+                    v0_resid=fa_kw_r.get("v0_resid"),
+                    v_resid_lambda=fa_kw_r.get("v_resid_lambda"),
+                    kv_cos_sin=kv_cs,
+                )
+                if return_kv:
+                    mix_cat_raw, kv_out = fa_res_r
+                else:
+                    mix_cat_raw = fa_res_r
             else:
                 h_cat = self.norm1(x_cat)
                 if return_kv:
@@ -3398,6 +3823,53 @@ class VOSHybridBlock(nn.Module):
                         return_kv=return_kv,
                         v0_resid=fa_kw.get("v0_resid"),
                         v_resid_lambda=fa_kw.get("v_resid_lambda"),
+                    )
+                    if return_kv:
+                        mix_out, kv_out = fa_res
+                    else:
+                        mix_out = fa_res
+                elif fp8f is not None and fp8f.can_use_fused_rmsnorm_asym_qkv(
+                    self.norm1,
+                    self.mixer,
+                    x,
+                    thw=(x.shape[1], x.shape[2], x.shape[3]),
+                    n_prefix_tokens=0,
+                    attn_mask=fa_kw.get("attn_mask"),
+                ):
+                    B, T, H, W, C = x.shape
+                    L = T * H * W
+                    x_flat = x.reshape(B, L, C)
+                    q_flat, k_flat, v_flat = fp8f.fused_rmsnorm_asym_kv_qkv_mxfp8(
+                        x_flat,
+                        self.norm1.weight,
+                        self.mixer.wq.weight,
+                        self.mixer.wk.weight,
+                        self.mixer.wv.weight,
+                        thw=(T, H, W),
+                        n_prefix_tokens=0,
+                        stride=self.mixer.asym_kv_stride,
+                        eps=float(self.norm1.eps),
+                    )
+                    kv_cs = (
+                        self.mixer._get_asym_kv_rope((T, H, W), x_flat.device, stride=self.mixer.asym_kv_stride, t_offset=0)
+                        if self.mixer.use_3d_rope
+                        else None
+                    )
+                    fa_res = self.mixer._forward_from_qkv(
+                        q_flat,
+                        k_flat,
+                        v_flat,
+                        B=B,
+                        L=L,
+                        thw=(T, H, W),
+                        is_5d=True,
+                        is_causal=None,
+                        attn_mask=fa_kw.get("attn_mask"),
+                        n_prefix_tokens=0,
+                        return_kv=return_kv,
+                        v0_resid=fa_kw.get("v0_resid"),
+                        v_resid_lambda=fa_kw.get("v_resid_lambda"),
+                        kv_cos_sin=kv_cs,
                     )
                     if return_kv:
                         mix_out, kv_out = fa_res
@@ -9030,6 +9502,7 @@ class CorrHyena4DV2(BaseVOSModel):
                 }
             )
         self._use_flat_reg_concat: bool = True
+        self._pre_trunk_wait_fn: Any = None
         occ_stats_dim = 16 if self.corr_mid_requery else 8
         self.decoder = SimpleFPNSkipDecoderV2(
             d_model=config.d_model,
@@ -9252,6 +9725,9 @@ class CorrHyena4DV2(BaseVOSModel):
         taps: list[torch.Tensor] = []
         tap_set = set(self.tap_indices)
         v0: torch.Tensor | None = None
+
+        if self._pre_trunk_wait_fn is not None:
+            self._pre_trunk_wait_fn()
 
         if self.use_mhc2 and self.mhc2_mixers is not None:
             s0, s1 = x, x
@@ -10376,10 +10852,18 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
         else:
             conf = torch.ones_like(conf_raw)
 
-        # Select `[t_prev, t*_best]` bank indices per frame `t` (branchless, zero D2H sync!)
+        # Select `[t_prev_vis, t*_best]` bank indices per frame `t` (strictly causal s < t, zero D2H sync!)
         t_idx = torch.arange(T, device=x_mid.device)
-        t_prev_idx = (t_idx - 1).clamp_min(0).view(1, T).expand(B, T)  # (B, T)
         if T > 1:
+            lag = (t_idx[:, None] - 1 - t_idx[None, :]).clamp_min(0).to(dtype=torch.float32)  # (T, T)
+            prev_pen = 0.08 * lag.clamp_max(6.0) + 1e-4 * lag
+            prev_mask = t_idx[None, :] < t_idx[:, None]  # strictly causal s < t
+            prev_mask[0, 0] = True  # t=0 anchors cleanly to s=0
+            prev_scores = conf.detach().unsqueeze(1) - prev_pen.unsqueeze(0)  # (B, T, T)
+            prev_scores = prev_scores.clone()
+            prev_scores[:, :, 0] = prev_scores[:, :, 0] - 0.10  # avoid pinned conf_0=1.0 hijacking visible t=1
+            prev_scores = prev_scores.masked_fill(~prev_mask.unsqueeze(0), -1e4)
+            t_prev_idx = prev_scores.argmax(dim=-1)  # (B, T)
             # Prefer clean non-t=0 frame whenever conf_s > conf_0 - 0.05; exclude self s == t
             scores = conf.detach().unsqueeze(1).expand(B, T, T).clone()
             scores[:, :, 0] = scores[:, :, 0] - 0.05
@@ -10387,6 +10871,7 @@ class SelfBootstrappedMultiFrameBank(nn.Module):
             scores = scores.masked_fill(eye_mask, -1e4)
             t_best_idx = scores.argmax(dim=-1)  # (B, T)
         else:
+            t_prev_idx = torch.zeros((B, 1), device=x_mid.device, dtype=torch.long)
             t_best_idx = torch.zeros((B, 1), device=x_mid.device, dtype=torch.long)
 
         # Detached memory masks weighted by `conf^2` (suppresses occluded refs, keeps grads into `mid_occ_head`!)
@@ -11467,6 +11952,7 @@ class CorrHyena4DV3(BaseVOSModel):
                 }
             )
         self._use_flat_reg_concat: bool = True
+        self._pre_trunk_wait_fn: Any = None
         occ_stats_dim = 16 if self.corr_mid_requery else 8
         skip_aux0 = bool(self.mid_corr_block is not None and self.mid_corr_block.mf_bank is not None)
         self.decoder = SimpleFPNSkipDecoderV2(
@@ -11723,6 +12209,9 @@ class CorrHyena4DV3(BaseVOSModel):
         taps: list[torch.Tensor] = []
         tap_set = set(self.tap_indices)
         v0: torch.Tensor | None = None
+
+        if self._pre_trunk_wait_fn is not None:
+            self._pre_trunk_wait_fn()
 
         # S5b flat register-concat path: pack `[regs, x]` ONCE per consecutive non-'H' run!
         use_flat = bool(getattr(self, "_use_flat_reg_concat", True)) and regs is not None

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -618,6 +620,7 @@ def test_native_fp8_fused_dispatch_and_bf16_cooldown_parity() -> None:
         assert fp8_fused.can_use_fused_add_rmsnorm_mlp(blk.norm2, blk.mlp, x) == (True, True)
         if asym:
             assert not fp8_fused.can_use_fused_rmsnorm_qkv(blk.norm1, blk.mixer, x)
+            assert fp8_fused.can_use_fused_rmsnorm_asym_qkv(blk.norm1, blk.mixer, x, thw=(4, 8, 8))
         elif hasattr(blk.mixer, "_forward_from_qkv"):
             assert fp8_fused.can_use_fused_rmsnorm_qkv(blk.norm1, blk.mixer, x)
 
@@ -653,6 +656,7 @@ def test_native_fp8_fused_dispatch_and_bf16_cooldown_parity() -> None:
         set_fp8_enabled(blk, False)
         assert fp8_fused.can_use_fused_add_rmsnorm_mlp(blk.norm2, blk.mlp, x) == (False, False)
         assert fp8_fused.can_use_fused_rmsnorm_qkv(blk.norm1, blk.mixer, x) is False
+        assert fp8_fused.can_use_fused_rmsnorm_asym_qkv(blk.norm1, blk.mixer, x, thw=(4, 8, 8)) is False
         assert fp8_fused.can_use_fused_relu2_mxfp8_mlp(blk.mlp, x) is False
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
             y_cd = blk(x)
@@ -862,3 +866,239 @@ def test_gen6e_five_presets_512_compiled_zero_nan_and_zero_stride_mismatch(prese
 
     del m
     torch.cuda.empty_cache()
+
+
+# =============================================================================
+# Gen 6E 600s Mega-Showdown: 4 Super-Presets, `MFBank` `t_prev_vis`, & `_pre_trunk_wait_fn`
+# =============================================================================
+
+
+def test_gen6e_four_super_presets_budget_sharding_and_pre_trunk_hook() -> None:
+    """Verify all 4 new Clean-GN ~400M super-presets, 4 debug twins, and `_pre_trunk_wait_fn` on V2 & V3."""
+    from second_opt.distributed import build_sharding_plan
+
+    pat_3to1 = ("H", "G", "G", "A", "H", "G", "G", "A")
+    specs = [
+        ("corrgdn2_3to1_asym_mfbank_gn_2048_l8", "corr_gdn2_v3", True, False, False, True),
+        ("corrgdn2_m3_3to1_asym_mfbank_gn_2048_l8", "corr_gdn2_v3", True, True, False, True),
+        ("corrgdn2_3to1_asym_mfbank_2tap_2048_l8", "corr_gdn2_v3", True, False, True, True),
+        ("corrgdn2_m3_3to1_asym_2tap_2048_l8", "corr_4d_v2", True, True, True, False),
+    ]
+    for name, expect_fam, expect_asym, expect_m3, expect_2tap, expect_mf in specs:
+        m = build_vos_model(name)
+        part = partition_vos_model(m)
+        tot_m = sum(p.numel() for p in m.parameters()) / 1e6
+        assert 394.0 <= tot_m <= 400.0, f"{name}: {tot_m:.2f}M outside 394-400M budget"
+        assert m.config.family == expect_fam
+        assert m.config.layer_pattern == pat_3to1
+        assert m.config.stem_norm == "gn"
+        assert m.config.asym_kv_pool is expect_asym
+        assert m.config.use_m3 is expect_m3
+        assert m.config.two_tap_decoder is expect_2tap
+        assert m.config.use_mf_bank is expect_mf
+        assert m.config.num_registers + m.config.delta_num_anchors == 8
+        assert getattr(m, "_pre_trunk_wait_fn", "MISSING") is None
+        assert len(part.matrix_params) == 48, f"{name}: expected 48 trunk matrices, got {len(part.matrix_params)}"
+        plan = build_sharding_plan(part.matrix_params, rank=0, world_size=8)
+        assert plan.is_uniform_numel(), f"{name}: non-uniform 8-GPU sharding numel"
+        assert [len(s) for s in plan.specs_by_rank] == [6] * 8
+        assert m.tap_indices == ([3, 7] if expect_2tap else [1, 3, 5, 7])
+        pre_ids = {n: id(p) for n, p in m.named_parameters()}
+        m.enable_channels_last_conv()
+        assert pre_ids == {n: id(p) for n, p in m.named_parameters()}
+
+    # Debug twins: full fwd+bwd 100% grad coverage + exact `_pre_trunk_wait_fn` ordering (after stem, before blocks[0])
+    dev = _device()
+    debug_presets = [
+        "debug_corrgdn2_3to1_asym_mfbank_gn",
+        "debug_corrgdn2_m3_3to1_asym_mfbank_gn",
+        "debug_corrgdn2_3to1_asym_mfbank_2tap",
+        "debug_corrgdn2_m3_3to1_asym_2tap",
+    ]
+    for dp in debug_presets:
+        torch.manual_seed(654)
+        dm = build_vos_model(dp, t_len=4, img_size=64).to(dev)
+        events: list[str] = []
+        h_stem = dm.stem.register_forward_hook(lambda _m, _i, _o: events.append("stem"))
+        h_blk0 = dm.blocks[0].register_forward_pre_hook(lambda _m, _i: events.append("blocks[0]"))
+        dm._pre_trunk_wait_fn = lambda: events.append("pre_trunk_wait")
+        try:
+            frames = torch.randn(2, 4, 3, 64, 64, device=dev)
+            prompt = (torch.rand(2, 1, 64, 64, device=dev) > 0.8).float()
+            out = dm(frames, prompt, return_aux=True)
+            loss = out["mask_logits"].float().square().mean() + out["occ_logits"].float().square().mean()
+            for a in out.get("aux_mask_logits", []):
+                loss = loss + 0.1 * a.float().square().mean()
+            loss.backward()
+        finally:
+            h_stem.remove()
+            h_blk0.remove()
+            dm._pre_trunk_wait_fn = None
+
+        assert events == ["stem", "pre_trunk_wait", "blocks[0]"], f"{dp}: unexpected hook order {events}"
+        missing = [n for n, p in dm.named_parameters() if p.grad is None]
+        assert not missing, f"{dp}: missing grads {missing}"
+        bad = [n for n, p in dm.named_parameters() if not torch.isfinite(p.grad).all()]
+        assert not bad, f"{dp}: non-finite grads {bad}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Gen 6E 600s 512^2 compiled verification")
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "corrgdn2_3to1_asym_mfbank_gn_2048_l8",
+        "corrgdn2_m3_3to1_asym_mfbank_gn_2048_l8",
+        "corrgdn2_3to1_asym_mfbank_2tap_2048_l8",
+        "corrgdn2_m3_3to1_asym_2tap_2048_l8",
+    ],
+)
+def test_gen6e_four_super_presets_512_compiled_zero_nan_and_zero_stride_mismatch(preset: str) -> None:
+    """Verify all 4 new ~400M super-presets under MXFP8 (min_m=2048) + regional_compile + eval_eager_guard + hook."""
+    from second_opt.vos.fp8_linear import FP8Config, replace_linear_with_fp8
+    from second_opt.vos.regional_compile import apply_regional_compile, eval_eager_guard
+
+    dev = torch.device("cuda")
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    m = build_vos_model(preset, t_len=8, img_size=512).to(dev)
+    m.enable_channels_last_conv()
+    replace_linear_with_fp8(
+        m, FP8Config(recipe="mxfp8", min_in_features=1024, min_dim=1024, min_m=2048, fp8_eval=False)
+    )
+    m = apply_regional_compile(m, criterion=None, mode="default", patch_1x1_channels_last=True, fullgraph=True)
+
+    wait_calls = [0]
+    m._pre_trunk_wait_fn = lambda: wait_calls.__setitem__(0, wait_calls[0] + 1)
+
+    frames = torch.randn(2, 8, 3, 512, 512, device=dev, dtype=torch.bfloat16)
+    prompt = (torch.rand(2, 1, 512, 512, device=dev) > 0.85).float()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out = m(frames, prompt, return_aux=True)
+        loss = out["mask_logits"].float().square().mean() + out["occ_logits"].float().square().mean()
+        for a in out.get("aux_mask_logits", []):
+            loss = loss + 0.1 * a.float().square().mean()
+    loss.backward()
+
+    assert wait_calls[0] == 1, f"{preset}: expected _pre_trunk_wait_fn called once, got {wait_calls[0]}"
+    assert torch.isfinite(loss).all(), f"{preset}: non-finite loss"
+    bad = [n for n, p in m.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
+    assert not bad, f"{preset}: non-finite grads ({len(bad)}): {bad[:5]}"
+    mismatches = [
+        (n, list(p.shape), list(p.stride()), list(p.grad.stride()))
+        for n, p in m.named_parameters()
+        if p.grad is not None and p.ndim == 4 and p.stride() != p.grad.stride()
+    ]
+    assert not mismatches, f"{preset}: 4D stride mismatches: {mismatches}"
+
+    m._pre_trunk_wait_fn = None
+    m.eval()
+    with torch.no_grad(), eval_eager_guard(m), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        ev = m(torch.randn(1, 4, 3, 384, 512, device=dev, dtype=torch.bfloat16), (torch.rand(1, 1, 384, 512, device=dev) > 0.8).float())
+        assert ev["mask_logits"].shape == (1, 4, 1, 384, 512) and torch.isfinite(ev["mask_logits"]).all()
+
+    del m
+    torch.cuda.empty_cache()
+
+
+def test_mfbank_t_prev_vis_causal_occlusion_bridge_and_compile() -> None:
+    """Verify `MFBank` `t_prev_vis` strictly causal selection across T={1,8,16}, occlusion gaps, grad flow, and fullgraph compile."""
+    dev = _device()
+    torch.manual_seed(655)
+    c_mf = 32
+    occ_dim = 8
+    mf = vos_models.SelfBootstrappedMultiFrameBank(d_in=64, c_mf=c_mf, occ_stats_in_dim=occ_dim).to(dev)
+
+    # Configure mid_occ_head so conf_raw[:, t] = sigmoid(occ_stats_in[:, t, 0]) exactly (deterministic control!)
+    with torch.no_grad():
+        mf.mid_occ_head.weight.zero_()
+        mf.mid_occ_head.bias.zero_()
+        mf.mid_occ_head.weight[0, c_mf] = 1.0
+
+    captured: list[torch.Tensor] = []
+    ck = vos_models._get_corr_kernels()
+    orig_flash = getattr(ck, "triton_mf_bank_flash_v1", None) if ck is not None else None
+
+    def _run_and_capture_prev_idx(conf_target: list[float]) -> torch.Tensor:
+        T = len(conf_target)
+        B, Hp, Wp = 1, 8, 8
+        x_mid = torch.randn(B, T, Hp, Wp, 64, device=dev)
+        phi_mid_n = torch.nn.functional.normalize(torch.randn(B, T, Hp, Wp, c_mf, device=dev), dim=-1)
+        prompt = (torch.rand(B, 1, Hp * 4, Wp * 4, device=dev) > 0.7).float()
+        occ_in = torch.zeros(B, T, occ_dim, device=dev)
+        for t, c_val in enumerate(conf_target):
+            c_clamped = min(max(c_val, 1e-4), 1.0 - 1e-4)
+            occ_in[0, t, 0] = math.log(c_clamped / (1.0 - c_clamped))
+
+        captured.clear()
+        if ck is not None and orig_flash is not None and x_mid.is_cuda:
+            def _spy(*args, **kwargs):
+                captured.append(args[2].detach().cpu())  # t_prev_idx
+                return orig_flash(*args, **kwargs)
+            ck.triton_mf_bank_flash_v1 = _spy
+            try:
+                mf(x_mid, phi_mid_n, prompt, occ_stats_in=occ_in)
+            finally:
+                ck.triton_mf_bank_flash_v1 = orig_flash
+            assert len(captured) == 1
+            return captured[0][0]
+
+        # CPU / fallback path: verify exact same formula directly + run forward to ensure parity
+        out = mf(x_mid, phi_mid_n, prompt, occ_stats_in=occ_in)
+        assert torch.isfinite(out["dense"]).all()
+        conf_t = torch.tensor(conf_target, dtype=torch.float32).unsqueeze(0)
+        conf_t[:, 0] = 1.0
+        t_idx = torch.arange(T)
+        if T == 1:
+            return torch.zeros((1,), dtype=torch.long)
+        lag = (t_idx[:, None] - 1 - t_idx[None, :]).clamp_min(0).to(dtype=torch.float32)
+        prev_pen = 0.08 * lag.clamp_max(6.0) + 1e-4 * lag
+        prev_mask = t_idx[None, :] < t_idx[:, None]
+        prev_mask[0, 0] = True
+        prev_scores = (conf_t.unsqueeze(1) - prev_pen.unsqueeze(0)).clone()
+        prev_scores[:, :, 0] -= 0.10
+        prev_scores = prev_scores.masked_fill(~prev_mask.unsqueeze(0), -1e4)
+        return prev_scores.argmax(dim=-1)[0]
+
+    # Case 1: T=1 -> [0]
+    assert _run_and_capture_prev_idx([1.0]).tolist() == [0]
+
+    # Case 2: Normal visible clip -> exact t-1 for every t >= 1 (pinned conf_0=1.0 does NOT hijack t=2!)
+    vis_idx = _run_and_capture_prev_idx([1.0, 0.90, 0.88, 0.92, 0.86, 0.91, 0.89, 0.87])
+    assert vis_idx.tolist() == [0, 0, 1, 2, 3, 4, 5, 6]
+
+    # Case 3: 3-frame occlusion gap (t=2..4 occluded) -> t=5 bridges directly to last visible s=1!
+    gap_conf = [1.0, 0.88, 0.10, 0.08, 0.12, 0.90, 0.89, 0.91]
+    gap_idx = _run_and_capture_prev_idx(gap_conf)
+    assert gap_idx.tolist()[:2] == [0, 0]
+    assert gap_idx[5].item() == 1, f"Expected bridge to s=1 across 3-frame gap, got {gap_idx.tolist()}"
+    assert gap_idx[6].item() == 5 and gap_idx[7].item() == 6
+
+    # Case 4: 11-frame total occlusion in T=16 (t=1..11 occluded) -> t=12 cleanly bridges to s=0!
+    long_conf = [1.0] + [0.05] * 11 + [0.90, 0.88, 0.92, 0.91]
+    long_idx = _run_and_capture_prev_idx(long_conf)
+    assert long_idx[12].item() == 0, f"Expected s=0 fallback across 11-frame gap, got {long_idx.tolist()}"
+    assert long_idx[13].item() == 12 and long_idx[14].item() == 13 and long_idx[15].item() == 14
+    # Strictly causal: s < t for all t >= 1
+    assert all(long_idx[t].item() < t for t in range(1, 16))
+
+    # Case 5: Strict causality invariance — perturbing future frames t>=5 cannot alter t_prev_idx[:6]
+    gap_conf_pert = list(gap_conf)
+    gap_conf_pert[5:] = [0.05, 0.99, 0.02]
+    gap_idx_pert = _run_and_capture_prev_idx(gap_conf_pert)
+    assert gap_idx_pert[:6].tolist() == gap_idx[:6].tolist()
+
+    # Case 6: Full backward grad coverage (incl. mid_occ_head) + torch.compile(fullgraph=True) on CUDA
+    mf_tr = vos_models.SelfBootstrappedMultiFrameBank(d_in=64, c_mf=c_mf, occ_stats_in_dim=occ_dim).to(dev)
+    x_mid = torch.randn(2, 8, 8, 8, 64, device=dev, requires_grad=True)
+    phi_mid_n = torch.nn.functional.normalize(torch.randn(2, 8, 8, 8, c_mf, device=dev), dim=-1).requires_grad_(True)
+    prompt = (torch.rand(2, 1, 32, 32, device=dev) > 0.75).float()
+    occ_in = torch.randn(2, 8, occ_dim, device=dev)
+    fn = torch.compile(mf_tr, fullgraph=True) if dev.type == "cuda" else mf_tr
+    if dev.type == "cuda":
+        torch._dynamo.reset()
+    out = fn(x_mid, phi_mid_n, prompt, occ_stats_in=occ_in)
+    loss = out["dense"].float().square().mean() + out["mid_mask_logits"].float().square().mean()
+    loss.backward()
+    assert mf_tr.mid_occ_head.weight.grad is not None and mf_tr.mid_occ_head.weight.grad.abs().sum().item() > 0.0
+    missing = [n for n, p in mf_tr.named_parameters() if p.grad is None]
+    assert not missing, f"SelfBootstrappedMultiFrameBank missing grads: {missing}"

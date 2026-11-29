@@ -327,9 +327,9 @@ def test_presets_and_optimizers_match_live_registry() -> None:
     assert len(rvs.GEN3_ARCH_PRESETS) == 22
     assert len(rvs.GEN4_ARCH_PRESETS) == 8
     assert len(rvs.GEN5_ARCH_PRESETS) == 6
-    assert len(rvs.GEN6_ARCH_PRESETS) == 13
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 72
-    assert len(script_official) == 72
+    assert len(rvs.GEN6_ARCH_PRESETS) == 17
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 76
+    assert len(script_official) == 76
 
     assert len(rvs.ALL_OPTIMIZERS) == 7
     assert len(rvs.GEN3_OPTIMIZERS) == 6
@@ -2273,9 +2273,13 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
         "corrgdn2_m3_3to1_v2_2048_l8": "corr_4d_v2",
         "corrgdn2_m3_3to1_mfbank_gn_2048_l8": "corr_gdn2_v3",
         "corrgdn2_3to1_mfbank_2tap_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_3to1_asym_mfbank_gn_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_m3_3to1_asym_mfbank_gn_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_3to1_asym_mfbank_2tap_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_m3_3to1_asym_2tap_2048_l8": "corr_4d_v2",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN6_ARCH_PRESETS} == expected_gen6_presets
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 72
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 76
     expected_gen6_opts = ("hyb_norokls_normuon_v3", "hyb_norokls_v3_1s", "normuon_v3")
     assert rvs.GEN6_OPTIMIZERS == expected_gen6_opts
     for opt in expected_gen6_opts:
@@ -2453,6 +2457,10 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
         ("gen6_11_m3_v2", "corrgdn2_m3_3to1_v2_2048_l8", "corr_4d_v2", "hyb_norokls_normuon_v3", 0.5605),
         ("gen6_12_m3_mfbank", "corrgdn2_m3_3to1_mfbank_gn_2048_l8", "corr_gdn2_v3", "hyb_norokls_normuon_v3", 0.5615),
         ("gen6_13_2tap", "corrgdn2_3to1_mfbank_2tap_2048_l8", "corr_gdn2_v3", "hyb_norokls_normuon_v3", 0.5595),
+        ("gen6_14_asym_mfb", "corrgdn2_3to1_asym_mfbank_gn_2048_l8", "corr_gdn2_v3", "hyb_norokls_normuon_v3", 0.5618),
+        ("gen6_15_m3_asym_mfb", "corrgdn2_m3_3to1_asym_mfbank_gn_2048_l8", "corr_gdn2_v3", "hyb_norokls_normuon_v3", 0.5619),
+        ("gen6_16_asym_mfb_2t", "corrgdn2_3to1_asym_mfbank_2tap_2048_l8", "corr_gdn2_v3", "hyb_norokls_normuon_v3", 0.5617),
+        ("gen6_17_m3_asym_2t", "corrgdn2_m3_3to1_asym_2tap_2048_l8", "corr_4d_v2", "hyb_norokls_normuon_v3", 0.5616),
     ]:
         _make_synthetic_summary(
             lb_dir / rn,
@@ -2471,3 +2479,345 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
     assert "**Overall Leader:** `gen6_1_v3`" in md
     for pr in expected_gen6_presets:
         assert pr in md
+
+
+def test_v6b_lvos_balanced_weights_and_prefetcher_defaults() -> None:
+    """Verify #651/#643/#653: v6b_lvos_balanced KKT shares, prefetcher defaults, entry_steps=6, schur_min_block=256."""
+    import inspect
+    import math
+    from second_opt.vos.data import (
+        AsyncVOSBatchPrefetcher,
+        compute_v6_natocc_balanced_weights,
+        compute_v6b_lvos_balanced_weights,
+    )
+    from second_opt.vos.train_vos import (
+        SelfCalibratingStepBudget,
+        build_vos_arg_parser,
+        resolve_dataset_sampling_weights,
+    )
+
+    # 1. Exact KKT properties on synthetic v6b counts AND real train_manifest_v6b_lvos.json (when present)
+    base_v6_counts = {
+        "animaltrack": 17, "aot": 21, "argoverse_hd": 122, "bdd100k_mot": 4562, "bop_industrial": 150,
+        "burst": 2065, "dancetrack": 260, "davis2017": 257, "droid": 236, "fred": 18,
+        "imageomics_4k_drones": 52, "lvos_v2": 572, "lvvis": 7874, "mosev2": 6505, "nps_drones": 9,
+        "objectron": 693, "openvid_hd": 1423, "personpath22": 375, "photoreal_flight_24": 18,
+        "photoreal_tabletop_24": 36, "physicalai_manip": 162, "pvsg": 945, "sav": 25074,
+        "smartspaces": 247, "songdo_traffic": 8, "sportsmot": 104, "synth_prototype_100": 262,
+        "trackingnet": 4002, "trackingnet_b2": 997, "ua_detrac": 76, "uavdt": 316, "uco3d": 1490,
+        "vidor": 8031, "xsvid_v2": 911, "youtube_ugc_4k": 95,
+    }
+    w_v6 = compute_v6_natocc_balanced_weights(base_v6_counts)
+    assert math.isclose(sum(w_v6.values()), 1.0, abs_tol=1e-9)
+    assert math.isclose(w_v6["sav"], 0.28, abs_tol=1e-9)
+    assert math.isclose(w_v6["lvos_v2"], 5.0 * 572 / 100_000.0, abs_tol=1e-9)
+
+    v6b_counts = dict(base_v6_counts)
+    v6b_counts["lvos_v2"] = 3012
+    w_v6b = compute_v6b_lvos_balanced_weights(v6b_counts)
+    assert math.isclose(sum(w_v6b.values()), 1.0, abs_tol=1e-9)
+    assert math.isclose(w_v6b["lvos_v2"], 0.070, abs_tol=1e-9)
+    assert math.isclose(w_v6b["sav"], 0.275, abs_tol=1e-9)
+    # All small hard custom domains stay bit-exact at their 6.5x cap
+    for k_hard in ("aot", "fred", "animaltrack", "imageomics_4k_drones", "ua_detrac", "youtube_ugc_4k"):
+        assert math.isclose(w_v6b[k_hard], w_v6[k_hard], abs_tol=1e-9), f"{k_hard} drifted!"
+    # Resolver routes cleanly
+    w_res = resolve_dataset_sampling_weights("v6b_lvos_balanced", dataset_counts=v6b_counts)
+    assert isinstance(w_res, dict) and math.isclose(w_res["lvos_v2"], 0.070, abs_tol=1e-9)
+    assert resolve_dataset_sampling_weights("v6b_lvos_balanced", dataset_counts=None) == "v6b_lvos_balanced"
+
+    real_v6b = Path("/home/catid/second/data/manifests/train_manifest_v6b_lvos.json")
+    if real_v6b.is_file():
+        m_v6b = json.loads(real_v6b.read_text())
+        real_counts = m_v6b.get("dataset_counts") or {}
+        if real_counts:
+            w_real = compute_v6b_lvos_balanced_weights(real_counts)
+            assert math.isclose(sum(w_real.values()), 1.0, abs_tol=1e-9)
+            assert math.isclose(w_real["lvos_v2"], 0.070, abs_tol=1e-9)
+            other28 = 1.0 - sum(w_real[k] for k in ("sav", "mosev2", "lvvis", "lvos_v2", "burst", "davis2017", "pvsg"))
+            assert 0.45 <= other28 <= 0.49
+
+    # 2. #643 prefetcher & self-calib entry_steps + live schur_min_block=256 fix
+    pf_sig = inspect.signature(AsyncVOSBatchPrefetcher.__init__).parameters
+    assert pf_sig["n_slots"].default == 12
+    assert pf_sig["gpu_queue_depth"].default == 3
+    assert SelfCalibratingStepBudget().entry_steps_per_stage == 6
+    parser = build_vos_arg_parser()
+    assert parser.get_default("prefetch_slots") == 12
+    train_src = Path("/home/catid/second/src/second_opt/vos/train_vos.py").read_text()
+    assert "schur_min_block=256" in train_src
+    assert "schur_min_block=512" not in train_src
+
+
+def test_overlap_trunk_opt_and_roi_zoom_cli_and_best_swa_frac(tmp_path: Path) -> None:
+    """Verify #651 CLI flags, calib-key isolation, and best_swa_frac reporting fix."""
+    import math
+    from second_opt.vos.train_vos import build_vos_arg_parser
+
+    latest_train, val_m = _make_fake_manifests(tmp_path)
+    out_dir = tmp_path / "results_g6e_full"
+    spec_path = tmp_path / "g6e_full_spec.json"
+    spec_path.write_text(
+        json.dumps(
+            {
+                "generation": "gen6e_full",
+                "budget_seconds": 600.0,
+                "defaults": {
+                    "dataset_weights": "v6b_lvos_balanced",
+                    "overlap_trunk_opt": True,
+                    "eval_sam2long": True,
+                    "eval_sam2long_best_only": True,
+                    "eval_roi_zoom": True,
+                    "roi_zoom_mode": "causal_chunked",
+                    "roi_zoom_area_thresh": 0.005,
+                },
+                "runs": [
+                    {
+                        "run_name": "g6e_full_smoke",
+                        "model_preset": "corrgdn2_v2_2048_l8",
+                        "optimizer": "hyb_norokls_normuon_v3",
+                        "lr": 0.030,
+                    },
+                ],
+            }
+        )
+    )
+    res = rvs.main(
+        [
+            "--phase",
+            "custom",
+            "--spec-file",
+            str(spec_path),
+            "--output-dir",
+            str(out_dir),
+            "--dataset-manifest",
+            str(latest_train),
+            "--val-manifest",
+            str(val_m),
+            "--dry-run",
+        ]
+    )
+    cmd = res["runs"][0]["cmd"]
+    assert "--overlap-trunk-opt" in cmd
+    assert "--eval-roi-zoom" in cmd
+    assert "--roi-zoom-mode" in cmd and cmd[cmd.index("--roi-zoom-mode") + 1] == "causal_chunked"
+    assert "--roi-zoom-area-thresh" in cmd and cmd[cmd.index("--roi-zoom-area-thresh") + 1] == "0.005"
+
+    parser = build_vos_arg_parser()
+    parsed = parser.parse_args(cmd[cmd.index("second_opt.vos.train_vos") + 1 :])
+    assert parsed.overlap_trunk_opt is True
+    assert parsed.eval_roi_zoom is True
+    assert parsed.roi_zoom_mode == "causal_chunked"
+    assert math.isclose(parsed.roi_zoom_area_thresh, 0.005, abs_tol=1e-9)
+    # Alias --stem-opt-overlap also works
+    parsed_alias = parser.parse_args(["--run-name", "x", "--stem-opt-overlap"])
+    assert parsed_alias.overlap_trunk_opt is True
+
+    # Calib cache key: eval_roi_zoom MUST NOT fragment key; overlap_trunk_opt MUST change key!
+    s_base = rvs.VOSRunSpec(
+        run_name="b", phase="g6e", model_preset="corrgdn2_v2_2048_l8", optimizer="hyb_norokls_normuon_v3", lr=0.03
+    )
+    s_rz = rvs.VOSRunSpec(
+        run_name="rz",
+        phase="g6e",
+        model_preset="corrgdn2_v2_2048_l8",
+        optimizer="hyb_norokls_normuon_v3",
+        lr=0.03,
+        eval_roi_zoom=True,
+        roi_zoom_mode="causal_chunked",
+        roi_zoom_area_thresh=0.005,
+    )
+    s_ovl = rvs.VOSRunSpec(
+        run_name="ovl",
+        phase="g6e",
+        model_preset="corrgdn2_v2_2048_l8",
+        optimizer="hyb_norokls_normuon_v3",
+        lr=0.03,
+        overlap_trunk_opt=True,
+    )
+    assert rvs._calib_cache_key(s_rz, 8) == rvs._calib_cache_key(s_base, 8)
+    assert rvs._calib_cache_key(s_ovl, 8) != rvs._calib_cache_key(s_base, 8)
+
+    # best_swa_frac reporting fix: both explicit and legacy best_swa_key fallback!
+    for key_s, exp_f in [("swa_85", 0.85), ("swa_90", 0.90), ("swa_95", 0.95)]:
+        legacy_sum = {
+            "run_name": "leg",
+            "results": {"best_swa_jf": 0.461, "best_swa_key": key_s},
+            "training_config": {"clips_per_step": 32, "frames_per_step": 256},
+            "timing_summary": {"step_total_ms": {"mean": 150.0}},
+        }
+        m_leg = rvs.extract_run_metrics(legacy_sum)
+        assert m_leg["best_swa_key"] == key_s
+        assert m_leg["best_swa_frac"] == exp_f
+    explicit_sum = {
+        "run_name": "exp",
+        "results": {
+            "best_swa_jf": 0.471,
+            "best_swa_key": "swa_95",
+            "best_swa_frac": 0.95,
+            "final_val_ema": {"J_and_F": 0.472, "roi_zoom_jf": 0.476, "roi_zoom_hmm_bayes_jf": 0.480},
+        },
+        "training_config": {"clips_per_step": 32, "frames_per_step": 256},
+        "timing_summary": {"step_total_ms": {"mean": 150.0}},
+    }
+    m_exp = rvs.extract_run_metrics(explicit_sum)
+    assert m_exp["best_swa_frac"] == 0.95
+    assert m_exp["roi_zoom_jf"] == 0.476
+    assert m_exp["roi_zoom_hmm_bayes_jf"] == 0.480
+
+
+def test_eval_roi_zoom_causality_guard_and_zero_baseline_mutation() -> None:
+    """Verify #644 ROI-Zoom: strict causality (0.0 diff on t<=3 when t>=4 perturbed), edge prompts, ROI-Guard, and zero baseline drift."""
+    import contextlib
+    import torch
+    import torch.nn as nn
+    from second_opt.distributed import DistContext
+    from second_opt.vos.data import VOSBatch
+    from second_opt.vos.metrics import VOSLoss
+    from second_opt.vos.train_vos import _eval_roi_zoom_batch, evaluate_vos_validation
+
+    class _CausalStubModel(nn.Module):
+        """Deterministic per-frame stub: predicts foreground where red channel > 0.5."""
+
+        def forward(self, frames: torch.Tensor, prompt: torch.Tensor, return_aux: bool = False) -> dict[str, torch.Tensor]:
+            # Strictly frame-local (no temporal mixing) -> guarantees clean causality check
+            B, T, _, H, W = frames.shape
+            red = frames[:, :, 0:1]
+            mask_logits = (red - 0.5) * 12.0
+            occ_logits = torch.full((B, T, 1), 3.0, device=frames.device, dtype=frames.dtype)
+            return {"mask_logits": mask_logits, "occ_logits": occ_logits}
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda:0"))
+
+    for dev in devices:
+        model = _CausalStubModel().to(dev).eval()
+        B, T, H, W = 4, 8, 128, 128
+        frames = torch.zeros((B, T, 3, H, W), device=dev, dtype=torch.float32)
+        prompt = torch.zeros((B, 1, H, W), device=dev, dtype=torch.float32)
+
+        # Clip 0: 0px empty prompt -> must bypass untouched
+        # Clip 1: 1px ultra-tiny prompt at corner (0, 0)
+        prompt[1, 0, 0, 0] = 1.0
+        frames[1, :, 0, 0:4, 0:4] = 1.0
+        # Clip 2: 6px tiny prompt near interior (60..62, 60..63), moving slightly on t>=1
+        prompt[2, 0, 60:62, 60:63] = 1.0
+        for t in range(T):
+            frames[2, t, 0, 60 + t : 63 + t, 60 + t : 64 + t] = 1.0
+        # Clip 3: all-1 prompt (100% area) -> must bypass untouched
+        prompt[3, 0, :, :] = 1.0
+        frames[3, :, 0, :, :] = 1.0
+
+        base_logits = torch.full((B, T, 1, H, W), -4.0, device=dev, dtype=torch.float32)
+        base_occ = torch.full((B, T, 1), 2.0, device=dev, dtype=torch.float32)
+
+        # 1. Strict Causality Check: perturb frames[:, 4:] & base_logits[:, 4:] drastically -> 0.0 diff on t<=3 AND boxes!
+        out_a, occ_a, dbg_a = _eval_roi_zoom_batch(
+            model,
+            frames,
+            prompt,
+            base_logits,
+            base_occ,
+            contextlib.nullcontext,
+            mode="causal_chunked",
+            area_thresh=0.005,
+            crop_size_tiny=64,
+            crop_size_ultra=48,
+            return_occ=True,
+            return_debug=True,
+        )
+        frames_pert = frames.clone()
+        frames_pert[:, 4:] = 1.0 - frames_pert[:, 4:]
+        base_pert = base_logits.clone()
+        base_pert[:, 4:] = 5.0
+        out_b, occ_b, dbg_b = _eval_roi_zoom_batch(
+            model,
+            frames_pert,
+            prompt,
+            base_pert,
+            base_occ,
+            contextlib.nullcontext,
+            mode="causal_chunked",
+            area_thresh=0.005,
+            crop_size_tiny=64,
+            crop_size_ultra=48,
+            return_occ=True,
+            return_debug=True,
+        )
+        assert dbg_a["chunk1_boxes"] == dbg_b["chunk1_boxes"]
+        assert dbg_a["chunk2_boxes"] == dbg_b["chunk2_boxes"]
+        assert set(dbg_a["chunk1_boxes"].keys()) == {1, 2}  # 0px and all-1 bypassed!
+        assert torch.max(torch.abs(out_a[:, :4] - out_b[:, :4])).item() == 0.0
+        assert occ_a is not None and occ_b is not None
+        assert torch.max(torch.abs(occ_a[:, :4] - occ_b[:, :4])).item() == 0.0
+        # Bypassed clips (0 and 3) are bit-exact equal to base_logits!
+        assert torch.equal(out_a[0], base_logits[0])
+        assert torch.equal(out_a[3], base_logits[3])
+        # Original base_logits was NEVER mutated in place!
+        assert torch.all(base_logits == -4.0)
+
+        # 2. ROI-Guard Rejection Checks:
+        # (a) Out-of-box Pass-1 jump: Pass-1 confidently predicts object far away at (100:110, 100:110)
+        base_jump = base_logits.clone()
+        base_jump[2, 1, 0, 100:110, 100:110] = 6.0
+        # (b) False-occlusion guard: Pass-1 sees object inside box (base_occ>=0.65, inside>=4), ROI predicts empty
+        frames_empty_t2 = frames.clone()
+        frames_empty_t2[2, 2] = 0.0
+        base_jump[2, 2, 0, 60:64, 60:64] = 6.0
+        # (c) Border-touch >35% guard: ROI predicts only on the top interior crop border of clip 2 at t=3
+        y0_2, y1_2, x0_2, x1_2 = dbg_a["chunk1_boxes"][2]
+        frames_empty_t2[2, 3] = 0.0
+        frames_empty_t2[2, 3, 0, y0_2 : y0_2 + 2, x0_2 + 4 : x0_2 + 24] = 1.0
+
+        out_g, _, dbg_g = _eval_roi_zoom_batch(
+            model,
+            frames_empty_t2,
+            prompt,
+            base_jump,
+            base_occ,
+            contextlib.nullcontext,
+            mode="causal_chunked",
+            area_thresh=0.005,
+            crop_size_tiny=64,
+            crop_size_ultra=48,
+            return_occ=True,
+            return_debug=True,
+        )
+        assert 1 not in dbg_g["accepted"][2]  # out-of-box jump rejected
+        assert 2 not in dbg_g["accepted"][2]  # false-occlusion rejected
+        assert 3 not in dbg_g["accepted"][2]  # >35% interior border-touch rejected
+        assert torch.equal(out_g[2, 1], base_jump[2, 1])
+        assert torch.equal(out_g[2, 2], base_jump[2, 2])
+        assert torch.equal(out_g[2, 3], base_jump[2, 3])
+
+        # 3. Zero Baseline Mutation inside full evaluate_vos_validation (both CPU & GPU packed paths!)
+        targets = (frames[:, :, 0:1] > 0.5).to(torch.float32)
+        batch = VOSBatch(
+            frames=frames,
+            prompt_mask=prompt,
+            target_masks=targets,
+            valid_frame_mask=torch.ones((B, T), device=dev, dtype=torch.bool),
+            present_mask=(targets.sum(dim=(2, 3, 4)) > 0.5),
+            ignore_pixel_mask=None,
+            sample_weights=torch.ones((B,), device=dev, dtype=torch.float32),
+            dataset_ids=torch.zeros((B,), device=dev, dtype=torch.int64),
+            is_pad=None,
+        )
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, device=dev, is_distributed=False)
+        crit = VOSLoss()
+        res_off = evaluate_vos_validation(
+            model, [batch], crit, ctx, None, dataset_names=["lvos_v2"], eval_hmm_bayes=True, eval_roi_zoom=False  # type: ignore[arg-type]
+        )
+        res_on = evaluate_vos_validation(
+            model, [batch], crit, ctx, None, dataset_names=["lvos_v2"], eval_hmm_bayes=True, eval_roi_zoom=True  # type: ignore[arg-type]
+        )
+        assert res_on["J_and_F"] == res_off["J_and_F"]
+        assert res_on["J"] == res_off["J"]
+        assert res_on["F"] == res_off["F"]
+        assert res_on["val_loss"] == res_off["val_loss"]
+        assert res_on["hmm_bayes_best_jf"] == res_off["hmm_bayes_best_jf"]
+        assert "roi_zoom_jf" not in res_off
+        assert "roi_zoom_jf" in res_on and "roi_zoom_hmm_bayes_jf" in res_on
+        assert res_on["roi_zoom_mode"] == "causal_chunked"
+

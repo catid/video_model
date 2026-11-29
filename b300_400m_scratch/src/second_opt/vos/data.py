@@ -1476,6 +1476,52 @@ def compute_v6_natocc_balanced_weights(
     return locked
 
 
+V6B_LVOS_DOMAIN_CAPS: dict[str, float] = {
+    "sav": 0.275,
+    "mosev2": 0.075,
+    "lvvis": 0.072,
+    "lvos_v2": 0.070,
+    "burst": 0.026,
+    "davis2017": 0.006,
+    "pvsg": 0.010,
+}
+
+
+def compute_v6b_lvos_balanced_weights(
+    dataset_counts: dict[str, int],
+    *,
+    alpha: float = 0.75,
+    hard_boost: float = 2.0,
+    hard_domains: frozenset[str] | set[str] = V6_NATOCC_HARD_DOMAINS,
+    domain_caps: dict[str, float] = V6B_LVOS_DOMAIN_CAPS,
+    sav_floor: float = 0.275,
+    max_repeats: float = 5.0,
+    small_hard_max_repeats: float = 6.5,
+    small_domain_thresh: int = 100,
+    ref_budget_clips: float = 100_000.0,
+) -> dict[str, float]:
+    """Compute Gen 6E-v6b `v6b_lvos_balanced` per-domain sampling probabilities (`sum == 1.0`, `#651`/`#653`).
+
+    Preserves `v6_natocc_balanced`'s exact Custom / small-hard domain shares (`aot`, `fred`,
+    `animaltrack`, `imageomics_4k_drones`, `ua_detrac`, `youtube_ugc_4k` at `6.5x` cap) while
+    capping expanded `lvos_v2` (`3,012` clips in `train_manifest_v6b_lvos.json`) cleanly at `7.0%`
+    (`2.45x` `v6_natocc`, `<= 5.0x` repeats) and mildly trimming `sav/mosev2/lvvis/burst/pvsg` so
+    Other-28 Custom stays at `~46.6%` (`0.96x` `v6_natocc_balanced` parity).
+    """
+    return compute_v6_natocc_balanced_weights(
+        dataset_counts,
+        alpha=alpha,
+        hard_boost=hard_boost,
+        hard_domains=hard_domains,
+        domain_caps=domain_caps,
+        sav_floor=sav_floor,
+        max_repeats=max_repeats,
+        small_hard_max_repeats=small_hard_max_repeats,
+        small_domain_thresh=small_domain_thresh,
+        ref_budget_clips=ref_budget_clips,
+    )
+
+
 class DistributedVOSLoader:
     """Rank-sharded deterministic index generator + parallel CPU memmap batch assembler."""
 
@@ -1515,12 +1561,13 @@ class DistributedVOSLoader:
             spec = dataset_sampling_weights.strip().lower()
             if spec in ("", "none", "natural"):
                 self._probs = None
-            elif spec in ("v4_balanced_hard", "v6_natocc_balanced"):
-                domain_p = (
-                    compute_v6_natocc_balanced_weights(counts)
-                    if spec == "v6_natocc_balanced"
-                    else compute_v4_balanced_hard_weights(counts)
-                )
+            elif spec in ("v4_balanced_hard", "v6_natocc_balanced", "v6b_lvos_balanced"):
+                if spec == "v6b_lvos_balanced":
+                    domain_p = compute_v6b_lvos_balanced_weights(counts)
+                elif spec == "v6_natocc_balanced":
+                    domain_p = compute_v6_natocc_balanced_weights(counts)
+                else:
+                    domain_p = compute_v4_balanced_hard_weights(counts)
                 raw_p = np.zeros(len(dataset), dtype=np.float64)
                 for ds_i, name in enumerate(dataset.dataset_names):
                     cnt = counts.get(name, 0)
@@ -1549,7 +1596,8 @@ class DistributedVOSLoader:
             else:
                 raise ValueError(
                     f"Unsupported dataset_sampling_weights string {dataset_sampling_weights!r}; "
-                    "expected 'natural', 'none', 'temp:<alpha>', 'v4_balanced_hard', or a dict[str, float]."
+                    "expected 'natural', 'none', 'temp:<alpha>', 'v4_balanced_hard', 'v6_natocc_balanced', "
+                    "'v6b_lvos_balanced', or a dict[str, float]."
                 )
         elif isinstance(dataset_sampling_weights, dict) and dataset_sampling_weights:
             raw_p = np.zeros(len(dataset), dtype=np.float64)
@@ -1683,10 +1731,10 @@ class _HostSlot:
 
 
 class AsyncVOSBatchPrefetcher:
-    """Multi-buffered pinned-memory + 2-deep GPU-stream VOS batch prefetcher (`n_slots=8`).
+    """Multi-buffered pinned-memory + 3-deep GPU-stream VOS batch prefetcher (`n_slots=12`, `#643`).
 
     Overlaps H2D transfer, bitmask unpack, pre-aug ProgRes resize, and GPU augmentations
-    for up to 2 upcoming batches on a dedicated CUDA stream while the default stream executes
+    for up to 3 upcoming batches on a dedicated CUDA stream while the default stream executes
     step `t` forward/backward/optimizer, eliminating exposed `data_ms` p95/max stalls on B300.
     Also skips `ignore_pixel_mask` H2D copy, unpack, and warp completely on zero-ignore batches.
     """
@@ -1699,8 +1747,8 @@ class AsyncVOSBatchPrefetcher:
         dtype: torch.dtype = torch.bfloat16,
         training: bool = True,
         augment: bool = True,
-        n_slots: int = 8,
-        gpu_queue_depth: int = 2,
+        n_slots: int = 12,
+        gpu_queue_depth: int = 3,
         target_hw: int | None = None,
         prompt_jitter_prob: float = 0.0,
         prompt_jitter_radius: int = 2,
@@ -1847,8 +1895,8 @@ class AsyncVOSBatchPrefetcher:
                     slot.copy_done_event.synchronize()
                     slot.copy_done_event = None
                 indices = self.loader.next_indices()
-                # Non-blocking MADV_WILLNEED hint 2 batches ahead so Linux pipelines page-cache reads
-                upcoming = self.loader.peek_upcoming_indices(2)
+                # Non-blocking MADV_WILLNEED hint 4 batches ahead so Linux pipelines page-cache reads (`#643`)
+                upcoming = self.loader.peek_upcoming_indices(4)
                 for u_idx in upcoming:
                     self.loader.dataset.advise_clip(int(u_idx))
                 slot.has_ignore = self.loader.fill_host_buffers(
@@ -2056,7 +2104,7 @@ class AsyncVOSBatchPrefetcher:
                 cur_stream.wait_event(ready_ev)
                 self._record_batch_stream(batch, cur_stream)
                 if not self._stop.is_set():
-                    # Top up 2-deep GPU queue non-blockingly so OS page-cache hiccups never stall compute!
+                    # Top up 3-deep GPU queue non-blockingly so OS page-cache hiccups never stall compute!
                     while len(self._gpu_ready_q) < self._gpu_queue_depth:
                         nxt = self._build_gpu_batch_async(block=False)
                         if nxt is None:

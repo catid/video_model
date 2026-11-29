@@ -72,6 +72,26 @@ if _HAS_TRITON:
         tl.store(p_ptr + offs, val, mask=mask)
 
 
+def _is_flat_contig(t: torch.Tensor) -> bool:
+    """True iff `t`'s elements occupy `[0, t.numel())` contiguously (supports `channels_last` 4D/5D)."""
+    if t.is_contiguous():
+        return True
+    if t.ndim == 4 and t.is_contiguous(memory_format=torch.channels_last):
+        return True
+    if t.ndim == 5 and t.is_contiguous(memory_format=torch.channels_last_3d):
+        return True
+    return False
+
+
+def _flat_storage_view(t: torch.Tensor) -> torch.Tensor:
+    """Return a zero-copy 1D view of flat-contiguous storage (handles `channels_last` 4D/5D)."""
+    if t.is_contiguous():
+        return t.view(-1)
+    if _is_flat_contig(t):
+        return t.as_strided((t.numel(),), (1,), t.storage_offset())
+    return t.reshape(-1)
+
+
 @dataclass(frozen=True)
 class DistContext:
     rank: int
@@ -181,8 +201,12 @@ class AsyncSyncHandle:
             if work is not None:
                 work.wait()
             if plan.remote_params:
-                remote_views = [p.data.view(-1) for p in plan.remote_params]
-                torch._foreach_copy_(remote_views, plan.recv_views)
+                if all(_is_flat_contig(p.data) for p in plan.remote_params):
+                    remote_views = [_flat_storage_view(p.data) for p in plan.remote_params]
+                    torch._foreach_copy_(remote_views, plan.recv_views)
+                else:
+                    for p, rv in zip(plan.remote_params, plan.recv_views):
+                        p.data.copy_(rv.view_as(p.data))
 
 
 @dataclass
@@ -300,7 +324,7 @@ class ShardingPlan:
         pending: list[tuple[Any, _SyncBucketPlan]] = []
         for plan in self._get_or_build_sync_plans():
             if plan.local_params:
-                local_views = [p.data.view(-1) for p in plan.local_params]
+                local_views = [_flat_storage_view(p.data) for p in plan.local_params]
                 torch._foreach_copy_(plan.send_views, local_views)
             work = dist.all_gather_into_tensor(
                 plan.recv_buf, plan.send_buf, group=group, async_op=True
@@ -413,7 +437,7 @@ def _build_typed_phase_plan(
 
     if _HAS_TRITON and device.type == "cuda" and comm_dtype == torch.bfloat16:
         if local_params and all(
-            p.device == device and p.dtype == torch.float32 and p.is_contiguous()
+            p.device == device and p.dtype == torch.float32 and _is_flat_contig(p)
             for p in local_params
         ):
             p_ptrs = [p.data_ptr() for p in local_params]
@@ -434,7 +458,7 @@ def _build_typed_phase_plan(
             plan.pack_blk_off_dev = torch.tensor(bo, device=device, dtype=torch.int32)
 
         if remote_params and all(
-            p.device == device and p.dtype == torch.float32 and p.is_contiguous()
+            p.device == device and p.dtype == torch.float32 and _is_flat_contig(p)
             for p in remote_params
         ):
             r_ptrs = [p.data_ptr() for p in remote_params]
@@ -491,12 +515,18 @@ class PipelinedAsyncSyncHandle:
                     BLOCK=plan.block_size,
                     num_warps=8,
                 )
-            elif all(p.dtype == plan.comm_dtype for p in plan.remote_params):
-                remote_views = [p.data.view(-1) for p in plan.remote_params]
+            elif all(
+                p.dtype == plan.comm_dtype and _is_flat_contig(p.data)
+                for p in plan.remote_params
+            ):
+                remote_views = [_flat_storage_view(p.data) for p in plan.remote_params]
                 torch._foreach_copy_(remote_views, plan.recv_views)
             else:
                 for p, rv in zip(plan.remote_params, plan.recv_views):
-                    p.data.view(-1).copy_(rv)
+                    if _is_flat_contig(p.data):
+                        _flat_storage_view(p.data).copy_(rv)
+                    else:
+                        p.data.copy_(rv.view_as(p.data))
 
 
 class SplitPhaseShardingPlan(ShardingPlan):
@@ -519,6 +549,7 @@ class SplitPhaseShardingPlan(ShardingPlan):
         *,
         route_fn: Callable[[MatrixParamSpec], bool] | None = None,
         mlp_param_ids: set[int] | None = None,
+        aux_conv_sharding: ShardingPlan | None = None,
         default_comm_dtype: torch.dtype = torch.bfloat16,
         all_gather_op: Callable[[torch.Tensor, torch.Tensor, Any, bool], Any] | None = None,
     ) -> None:
@@ -559,6 +590,24 @@ class SplitPhaseShardingPlan(ShardingPlan):
             "attn": attn_by_rank,
             "full": self.specs_by_rank,
         }
+        self.aux_conv_sharding: ShardingPlan | None = None
+        self.has_aux_conv: bool = False
+        self.aux_conv_owner_of: dict[int, int] = {}
+        self.aux_conv_all_param_ids: set[int] = set()
+        self.aux_conv_owned_param_ids: set[int] = set()
+        if (
+            aux_conv_sharding is not None
+            and int(aux_conv_sharding.world_size) == self.world_size
+            and any(bool(s) for s in aux_conv_sharding.specs_by_rank)
+        ):
+            self.aux_conv_sharding = aux_conv_sharding
+            self.has_aux_conv = True
+            self._phase_specs["aux_conv"] = aux_conv_sharding.specs_by_rank
+            self.aux_conv_owner_of = dict(aux_conv_sharding.owner_of)
+            self.aux_conv_all_param_ids = set(self.aux_conv_owner_of.keys())
+            self.aux_conv_owned_param_ids = {
+                id(s.param) for s in aux_conv_sharding.owned_specs
+            }
 
     @classmethod
     def from_optimizer(
@@ -569,19 +618,27 @@ class SplitPhaseShardingPlan(ShardingPlan):
         default_comm_dtype: torch.dtype = torch.bfloat16,
         all_gather_op: Callable[[torch.Tensor, torch.Tensor, Any, bool], Any] | None = None,
     ) -> "SplitPhaseShardingPlan":
-        """Build a `SplitPhaseShardingPlan` using the exact routing of `optimizer.matrix_opt`."""
+        """Build a `SplitPhaseShardingPlan` using the exact routing of `optimizer.matrix_opt` & `aux_opt`."""
         mat_opt = getattr(optimizer, "matrix_opt", optimizer)
         route_fn = getattr(mat_opt, "route_fn", None)
+        aux_opt = getattr(optimizer, "aux_opt", None)
+        aux_conv_sharding = (
+            getattr(aux_opt, "aux_conv_sharding", None)
+            or getattr(aux_opt, "_aux_conv_sharding", None)
+        )
         return cls(
             base_plan,
             route_fn=route_fn if callable(route_fn) else None,
+            aux_conv_sharding=aux_conv_sharding,
             default_comm_dtype=default_comm_dtype,
             all_gather_op=all_gather_op,
         )
 
     def _get_bf16_phase_plan(self, phase: str) -> _TypedPhasePlan | None:
         if phase not in self._phase_specs:
-            raise ValueError(f"Unknown phase {phase!r}; expected 'mlp', 'attn', or 'full'")
+            raise ValueError(
+                f"Unknown phase {phase!r}; expected one of {tuple(self._phase_specs.keys())}"
+            )
         if phase not in self._bf16_phase_plans:
             self._bf16_phase_plans[phase] = _build_typed_phase_plan(
                 self._phase_specs[phase], self.rank, self.world_size, torch.bfloat16
@@ -647,12 +704,15 @@ class SplitPhaseShardingPlan(ShardingPlan):
                     BLOCK=plan.block_size,
                     num_warps=8,
                 )
-            elif all(p.dtype == plan.comm_dtype for p in plan.local_params):
-                local_views = [p.data.view(-1) for p in plan.local_params]
+            elif all(
+                p.dtype == plan.comm_dtype and _is_flat_contig(p.data)
+                for p in plan.local_params
+            ):
+                local_views = [_flat_storage_view(p.data) for p in plan.local_params]
                 torch._foreach_copy_(plan.send_views, local_views)
             else:
                 for sv, p in zip(plan.send_views, plan.local_params):
-                    sv.copy_(p.data.view(-1))
+                    sv.copy_(_flat_storage_view(p.data))
 
         if self._all_gather_op is not None:
             return self._all_gather_op(plan.recv_buf, plan.send_buf, group, async_op)
@@ -718,13 +778,17 @@ class SplitPhaseShardingPlan(ShardingPlan):
             return
         if eff_dtype == torch.float32:
             # Transient sequential FP32 phases keep peak temporary VRAM ~0.9 GiB and retain 0 B!
-            phases = ("mlp", "attn") if self.has_split else ("full",)
+            phases: list[str] = ["mlp", "attn"] if self.has_split else ["full"]
+            if self.has_aux_conv:
+                phases.append("aux_conv")
             for ph in phases:
                 h = self.sync_phase_async(ph, skip_pack=False, comm_dtype=torch.float32, group=group)
                 h.wait()
                 del h
             return
         self.sync_parameters_async(group=group, comm_dtype=eff_dtype).wait()
+        if self.has_aux_conv:
+            self.sync_phase_async("aux_conv", skip_pack=False, comm_dtype=eff_dtype, group=group).wait()
 
 
 class MockCollectiveAllGather:
@@ -819,6 +883,8 @@ def build_sharding_plan(
     matrix_specs: list[MatrixParamSpec],
     rank: int,
     world_size: int,
+    *,
+    cost_mode: str = "eigh",
 ) -> ShardingPlan:
     """Assign 2D weight matrices evenly across `world_size` ranks.
 
@@ -850,14 +916,33 @@ def build_sharding_plan(
                     specs_by_rank[r].append(spec)
                     owner_of[id(spec.param)] = r
     else:
-        # Greedy LPT balancing by approximate eigh cost (m^3 + n^3), breaking ties by numel,
-        # followed by cubic-guarded L2 local swap refinement to simultaneously tighten cubic
-        # (eigh/CANS), quadratic ("It Cancels"), and numel (all_gather/AdamW) load balance.
+        # Greedy LPT balancing by approximate eigh/NS cost (m^3 + n^3 using flattened 2D shape
+        # so 4D/5D conv weights balance accurately), breaking ties by numel, followed by
+        # cubic-guarded L2 local swap refinement.
+        def _eff_2d_shape(s: MatrixParamSpec) -> tuple[int, int]:
+            m = int(s.param.shape[0])
+            n = int(s.numel // max(1, m)) if s.param.ndim > 2 else int(s.shape[1])
+            return (m, n)
+
+        def _cubic_cost(s: MatrixParamSpec) -> float:
+            m, n = _eff_2d_shape(s)
+            if cost_mode == "muon":
+                r, c = (m, n) if m <= n else (n, m)
+                return float(r * r * (r + 2 * c))
+            return float(m**3 + n**3)
+
+        def _quad_cost(s: MatrixParamSpec) -> float:
+            m, n = _eff_2d_shape(s)
+            if cost_mode == "muon":
+                r = m if m <= n else n
+                return float(r * r)
+            return float(m**2 + n**2)
+
         c_loads = [0.0 for _ in range(world_size)]
         n_loads = [0 for _ in range(world_size)]
         ordered = sorted(
             matrix_specs,
-            key=lambda s: (s.shape[0] ** 3 + s.shape[1] ** 3, s.numel),
+            key=lambda s: (_cubic_cost(s), s.numel),
             reverse=True,
         )
         for spec in ordered:
@@ -866,20 +951,20 @@ def build_sharding_plan(
                 key=lambda i: (c_loads[i], n_loads[i], len(specs_by_rank[i]), i),
             )
             specs_by_rank[r].append(spec)
-            c_loads[r] += float(spec.shape[0] ** 3 + spec.shape[1] ** 3)
+            c_loads[r] += _cubic_cost(spec)
             n_loads[r] += spec.numel
 
         if world_size > 1 and len(matrix_specs) >= world_size:
-            tot_c = sum(float(s.shape[0] ** 3 + s.shape[1] ** 3) for s in matrix_specs)
-            tot_q = sum(float(s.shape[0] ** 2 + s.shape[1] ** 2) for s in matrix_specs)
+            tot_c = sum(_cubic_cost(s) for s in matrix_specs)
+            tot_q = sum(_quad_cost(s) for s in matrix_specs)
             tot_n = sum(float(s.numel) for s in matrix_specs)
             avg_c = max(tot_c / world_size, 1.0)
             avg_q = max(tot_q / world_size, 1.0)
             avg_n = max(tot_n / world_size, 1.0)
 
             def _bin_loads(bins: list[list[MatrixParamSpec]]) -> tuple[list[float], list[float], list[float]]:
-                cl = [sum(float(s.shape[0] ** 3 + s.shape[1] ** 3) for s in b) for b in bins]
-                ql = [sum(float(s.shape[0] ** 2 + s.shape[1] ** 2) for s in b) for b in bins]
+                cl = [sum(_cubic_cost(s) for s in b) for b in bins]
+                ql = [sum(_quad_cost(s) for s in b) for b in bins]
                 nl = [sum(float(s.numel) for s in b) for b in bins]
                 return cl, ql, nl
 

@@ -2545,19 +2545,47 @@ class CautiousAdamW(torch.optim.Optimizer):
 
 
 class _CompositeAuxOptimizer:
-    """Combines primary aux optimizer (AdamW / CautiousAdamW) + optional replicated 4D-Conv NorMuon."""
+    """Combines primary aux optimizer (AdamW / CautiousAdamW) + optional 4D-Conv NorMuon.
 
-    def __init__(self, sub_optimizers: list[torch.optim.Optimizer]) -> None:
+    When both sub-optimizers run on CUDA, `step_with_sync()` launches `CautiousAdamW` on a
+    dedicated `aux_side_stream` concurrently with `aux_conv_opt` + optional sharded `"aux_conv"`
+    BF16 `all_gather` on `main_stream` (finishing Phase 1 in `max(t_cadamw, t_conv + t_ag)`).
+    """
+
+    def __init__(
+        self,
+        sub_optimizers: list[torch.optim.Optimizer],
+        *,
+        aux_conv_opt: torch.optim.Optimizer | None = None,
+        aux_conv_sharding: ShardingPlan | None = None,
+    ) -> None:
         self.sub_optimizers = list(sub_optimizers)
+        self.aux_conv_opt = aux_conv_opt
+        self.aux_conv_sharding = aux_conv_sharding
+        self._aux_side_stream: torch.cuda.Stream | None = None
+        self._ev_aux_start: torch.cuda.Event | None = None
+        self._ev_cadamw_done: torch.cuda.Event | None = None
         self.param_groups: list[dict[str, Any]] = []
         for opt in self.sub_optimizers:
             for g in opt.param_groups:
                 g.setdefault("base_lr", float(g["lr"]))
                 self.param_groups.append(g)
 
+    def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
+        for opt in self.sub_optimizers:
+            fn = getattr(opt, "set_fused_clip_scale", None)
+            if callable(fn):
+                fn(clip_scale)
+
     def zero_grad(self, set_to_none: bool = True) -> None:
         for opt in self.sub_optimizers:
             opt.zero_grad(set_to_none=set_to_none)
+        if self.aux_conv_sharding is not None and self.aux_conv_sharding.world_size > 1:
+            for spec in self.aux_conv_sharding.all_specs:
+                if set_to_none:
+                    spec.param.grad = None
+                elif spec.param.grad is not None:
+                    spec.param.grad.zero_()
 
     def close(self) -> None:
         for opt in self.sub_optimizers:
@@ -2577,12 +2605,76 @@ class _CompositeAuxOptimizer:
     request_refresh = on_precision_switch
 
     @torch.no_grad()
+    def step_with_sync(
+        self,
+        *,
+        sharding: Any | None = None,
+        do_sync: bool = True,
+    ) -> None:
+        """Run CautiousAdamW || sharded aux_conv_opt + `"aux_conv"` all_gather concurrently."""
+        from second_opt.distributed import SplitPhaseShardingPlan
+
+        want_aux_sync = bool(
+            do_sync
+            and self.aux_conv_sharding is not None
+            and self.aux_conv_sharding.world_size > 1
+        )
+
+        def _sync_aux_conv() -> None:
+            if not want_aux_sync:
+                return
+            if isinstance(sharding, SplitPhaseShardingPlan) and sharding.has_aux_conv:
+                aux_packed = bool(getattr(self.aux_conv_opt, "_sendbuf_packed_this_step", False))
+                sharding.sync_phase_async(
+                    "aux_conv",
+                    skip_pack=aux_packed,
+                    comm_dtype=sharding.default_comm_dtype,
+                ).wait()
+            elif self.aux_conv_sharding is not None:
+                self.aux_conv_sharding.sync_parameters()
+
+        if (
+            len(self.sub_optimizers) == 2
+            and self.aux_conv_opt is not None
+            and torch.cuda.is_available()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            other_opt = (
+                self.sub_optimizers[0]
+                if self.sub_optimizers[1] is self.aux_conv_opt
+                else self.sub_optimizers[1]
+            )
+            dev = next(
+                (p.device for g in self.param_groups for p in g["params"] if p.is_cuda),
+                None,
+            )
+            if dev is not None:
+                main_stream = torch.cuda.current_stream(device=dev)
+                if self._aux_side_stream is None or self._aux_side_stream.device != dev:
+                    self._aux_side_stream = torch.cuda.Stream(device=dev)
+                    self._ev_aux_start = torch.cuda.Event()
+                    self._ev_cadamw_done = torch.cuda.Event()
+                assert self._ev_aux_start is not None and self._ev_cadamw_done is not None
+                self._ev_aux_start.record(main_stream)
+                self._aux_side_stream.wait_event(self._ev_aux_start)
+                with torch.cuda.stream(self._aux_side_stream):
+                    other_opt.step()
+                    self._ev_cadamw_done.record(self._aux_side_stream)
+                self.aux_conv_opt.step()
+                _sync_aux_conv()
+                main_stream.wait_event(self._ev_cadamw_done)
+                return
+
+        for opt in self.sub_optimizers:
+            opt.step()
+        _sync_aux_conv()
+
+    @torch.no_grad()
     def step(self, closure: Callable[[], Any] | None = None) -> None:
         if closure is not None:
             with torch.enable_grad():
                 closure()
-        for opt in self.sub_optimizers:
-            opt.step()
+        self.step_with_sync(sharding=None, do_sync=True)
 
     def state_dict(self) -> dict[str, Any]:
         return {"sub_optimizers": [opt.state_dict() for opt in self.sub_optimizers]}
@@ -2602,16 +2694,7 @@ class _RefreshableHybridOptimizer(HybridOptimizer):
     """HybridOptimizer subclass forwarding `on_precision_switch()` / `request_refresh()`."""
 
     def on_precision_switch(self, *args: Any, **kwargs: Any) -> int:
-        refreshed = 0
-        for sub in (self.matrix_opt, self.aux_opt):
-            if sub is None:
-                continue
-            fn = getattr(sub, "on_precision_switch", None) or getattr(sub, "request_refresh", None)
-            if callable(fn):
-                res = fn(*args, **kwargs)
-                if isinstance(res, int):
-                    refreshed += res
-        return refreshed
+        return super().on_precision_switch(*args, **kwargs)
 
     request_refresh = on_precision_switch
 
@@ -2677,6 +2760,7 @@ def resolve_aux_opt_kwargs(
         "aux_use_cudagraph": bool(
             kwargs.get("aux_use_cudagraph", kwargs.get("use_cudagraph", True))
         ),
+        "shard_aux_conv": bool(kwargs.get("shard_aux_conv", True)),
     }
 
 
@@ -2705,6 +2789,7 @@ def build_hybrid_matrix_optimizer(
     aux_conv_max_padded_buckets: int = 4,
     aux_conv_use_cudagraph: bool = True,
     aux_use_cudagraph: bool = True,
+    shard_aux_conv: bool = True,
 ) -> HybridOptimizer:
     """Wrap a custom 2D-matrix optimizer with auxiliary AdamW / C-AdamW+CWD (+ optional 4D-Conv NorMuon)."""
     conv_normuon_named: list[tuple[str, nn.Parameter]] = []
@@ -2767,6 +2852,7 @@ def build_hybrid_matrix_optimizer(
 
     aux_opt: Any = aux_adam_opt
     if conv_normuon_named:
+        from second_opt.distributed import build_sharding_plan
         from second_opt.optimizers.muon import NorMuonOptimizer
 
         eff_conv_lr = float(1.0e-3 if aux_conv_lr is None else aux_conv_lr)
@@ -2774,10 +2860,37 @@ def build_hybrid_matrix_optimizer(
         if corr_scale <= 0.0:
             raise ValueError(f"aux_corr_lr_scale must be > 0, got {corr_scale}")
 
+        aux_conv_sharding: ShardingPlan | None = None
+        active_conv_named = conv_normuon_named
+        if (
+            shard_aux_conv
+            and shard_optimizer
+            and not handles_own_sync
+            and sharding is not None
+            and int(sharding.world_size) > 1
+            and len(conv_normuon_named) >= int(sharding.world_size)
+        ):
+            aux_conv_specs = [
+                MatrixParamSpec(
+                    name=pname,
+                    param=p,
+                    layer_idx=0,
+                    role="aux_conv",
+                )
+                for pname, p in conv_normuon_named
+            ]
+            aux_conv_sharding = build_sharding_plan(
+                aux_conv_specs,
+                rank=int(sharding.rank),
+                world_size=int(sharding.world_size),
+                cost_mode="muon",
+            )
+            active_conv_named = [(s.name, s.param) for s in aux_conv_sharding.owned_specs]
+
         conv_groups: list[dict[str, Any]] = []
         if not math.isclose(corr_scale, 1.0, rel_tol=0.0, abs_tol=1e-12):
-            base_params = [p for n, p in conv_normuon_named if not _is_aux_corr_lr_scaled(n)]
-            corr_params = [p for n, p in conv_normuon_named if _is_aux_corr_lr_scaled(n)]
+            base_params = [p for n, p in active_conv_named if not _is_aux_corr_lr_scaled(n)]
+            corr_params = [p for n, p in active_conv_named if _is_aux_corr_lr_scaled(n)]
             if base_params:
                 conv_groups.append(
                     {
@@ -2802,16 +2915,17 @@ def build_hybrid_matrix_optimizer(
                     }
                 )
         else:
-            conv_groups.append(
-                {
-                    "params": [p for _, p in conv_normuon_named],
-                    "lr": eff_conv_lr,
-                    "base_lr": eff_conv_lr,
-                    "weight_decay": float(aux_conv_wd),
-                    "group_name": "aux_conv_normuon",
-                    "is_aux": True,
-                }
-            )
+            if active_conv_named:
+                conv_groups.append(
+                    {
+                        "params": [p for _, p in active_conv_named],
+                        "lr": eff_conv_lr,
+                        "base_lr": eff_conv_lr,
+                        "weight_decay": float(aux_conv_wd),
+                        "group_name": "aux_conv_normuon",
+                        "is_aux": True,
+                    }
+                )
 
         aux_conv_opt = NorMuonOptimizer(
             conv_groups,
@@ -2832,8 +2946,19 @@ def build_hybrid_matrix_optimizer(
             use_cudagraph=bool(aux_conv_use_cudagraph),
             profile_timings=False,
         )
+        aux_conv_opt._aux_conv_sharding = aux_conv_sharding  # type: ignore[attr-defined]
         if aux_adam_opt is not None:
-            aux_opt = _CompositeAuxOptimizer([aux_adam_opt, aux_conv_opt])
+            aux_opt = _CompositeAuxOptimizer(
+                [aux_adam_opt, aux_conv_opt],
+                aux_conv_opt=aux_conv_opt,
+                aux_conv_sharding=aux_conv_sharding,
+            )
+        elif aux_conv_sharding is not None:
+            aux_opt = _CompositeAuxOptimizer(
+                [aux_conv_opt],
+                aux_conv_opt=aux_conv_opt,
+                aux_conv_sharding=aux_conv_sharding,
+            )
         else:
             aux_opt = aux_conv_opt
 

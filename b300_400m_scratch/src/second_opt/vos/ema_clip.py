@@ -546,9 +546,12 @@ class ShardedPowerModelEMA:
                 self._all_param_objs.append(p)
                 self._all_params.append(p.data)
 
-        # Select local shadowed subset (owned matrices + aux params when ZeRO-1 sharded)
+        # Select local shadowed subset (owned matrices + owned sharded aux_conv + replicated aux)
         if self.shard_ema and sharding is not None:
-            owner_of = sharding.owner_of
+            owner_of: dict[int, int] = dict(sharding.owner_of)
+            aux_owner_of = getattr(sharding, "aux_conv_owner_of", None)
+            if isinstance(aux_owner_of, dict):
+                owner_of.update(aux_owner_of)
             rank = int(sharding.rank)
             self._local_indices: list[int] = [
                 idx
@@ -625,7 +628,9 @@ class ShardedPowerModelEMA:
         self._blk_tidx_dev: torch.Tensor | None = None
         self._blk_off_dev: torch.Tensor | None = None
         self._cached_p_ptrs: tuple[int, ...] = ()
+        self._cached_local_ptrs: tuple[int, ...] | None = None
         self._build_triton_plan()
+        self._cached_local_ptrs = tuple(p.data_ptr() for p in self._local_param_objs)
 
     @property
     def is_sharded(self) -> bool:
@@ -725,7 +730,13 @@ class ShardedPowerModelEMA:
                 dtype=torch.int64,
             )
 
-    def _refresh_plan_ptrs_if_needed(self) -> None:
+    def _refresh_plan_ptrs_if_needed(self, *, check_all: bool = False) -> None:
+        # Fast O(N_local) pointer check on hot update() avoiding per-step `.data` allocations
+        if not check_all:
+            cached = self._cached_local_ptrs
+            if cached is not None and len(cached) == len(self._local_param_objs):
+                if all(p.data_ptr() == ptr for p, ptr in zip(self._local_param_objs, cached)):
+                    return
         cur_all = [p.data for p in self._all_param_objs]
         rebound = any(
             a.data_ptr() != b.data_ptr() or a.stride() != b.stride()
@@ -736,7 +747,7 @@ class ShardedPowerModelEMA:
             self._local_params = [self._all_params[i] for i in self._local_indices]
             self._params = self._local_params
             self._build_triton_plan()
-            return
+        self._cached_local_ptrs = tuple(p.data_ptr() for p in self._local_param_objs)
         if self._triton_indices and self._p_ptrs_dev is not None:
             cur_p_ptrs = tuple(self._local_params[i].data_ptr() for i in self._triton_indices)
             if cur_p_ptrs != self._cached_p_ptrs:
@@ -998,7 +1009,7 @@ class ShardedPowerModelEMA:
         invalidate_cache_fn: Callable[[], None] | None = None,
     ) -> Iterator[None]:
         """Swap an EDM2 sigma or Late-Tail SWA shadow into the model with exact FP32 sync."""
-        self._refresh_plan_ptrs_if_needed()
+        self._refresh_plan_ptrs_if_needed(check_all=True)
         if isinstance(sigma, str):
             key_s = sigma.strip()
             if key_s in self.swa_shadows:
@@ -1068,6 +1079,14 @@ def mock_all_gather_models_fp32(
                 )
             for src_spec, dst_spec in zip(owner_specs, dst_specs):
                 dst_spec.param.data.copy_(src_spec.param.data)
+            owner_aux = getattr(owner_plan, "aux_conv_sharding", None)
+            dst_aux = getattr(dst_plan, "aux_conv_sharding", None)
+            if owner_aux is not None and dst_aux is not None:
+                for src_spec, dst_spec in zip(
+                    owner_aux.specs_by_rank[owner_rank],
+                    dst_aux.specs_by_rank[owner_rank],
+                ):
+                    dst_spec.param.data.copy_(src_spec.param.data)
 
 
 # =============================================================================

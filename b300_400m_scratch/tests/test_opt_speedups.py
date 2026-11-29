@@ -956,16 +956,19 @@ def test_dual_stream_split_phase_triple_cudagraph_end_to_end() -> None:
         assert opt.matrix_opt.attn_opt._sendbuf_packed_this_step is True
         opt.zero_grad(set_to_none=True)
 
-    # Confirm all 4 CUDAGraphs captured cleanly on their respective streams!
+    # Confirm all 4 CUDAGraphs captured cleanly on their respective streams + W3-1b 3-phase sync!
+    assert split_sh.has_aux_conv is True
     assert opt.matrix_opt.mlp_opt._group_plans[0].cg_capture_count == 1
     assert opt.matrix_opt.attn_opt._group_plans[0].steady_graphs is not None
     aux_cadamw = opt.aux_opt.sub_optimizers[0]
     aux_conv = opt.aux_opt.sub_optimizers[1]
     assert aux_cadamw._fast_plan is not None
     assert aux_cadamw._fast_plan.cg_capture_count == 1
-    assert aux_conv._group_plans[-1].cg_graph is not None
-    assert aux_conv._group_plans[-1].cg_capture_count == 1
-    assert ag_calls[0] == 14
+    aux_conv_plan = next(iter(aux_conv._group_plans.values()))
+    assert aux_conv_plan.cg_graph is not None
+    assert aux_conv_plan.cg_capture_count == 1
+    # 7 steps * 3 phases (#1 aux_conv -> #2 mlp -> #3 attn) = 21 collectives!
+    assert ag_calls[0] == 21
     for p in model.parameters():
         assert torch.isfinite(p).all()
 
@@ -1414,3 +1417,729 @@ def test_gdn2_m3_no_wd_and_lr_scale_aux_routing() -> None:
         assert c_map[id(prm)]["weight_decay"] == 0.0
         assert c_map[id(prm)]["cautious"] is False
         assert c_map[id(prm)]["cautious_wd"] is False
+
+
+# =============================================================================
+# 7. Gen 6E Wave-3 (`W3-1a` Dual-Slot 1-CG, `W3-1b` Concurrent Sharded Aux, `W3-4` Overlap)
+# =============================================================================
+
+
+class _ToyRichAuxVOSModel(nn.Module):
+    """VOS-like model with >=8 eligible 4D convs (incl. channels_last + corr_enc) + runnable stem->trunk."""
+
+    def __init__(self, d: int = 128, d_ff: int = 256, n_layers: int = 4) -> None:
+        super().__init__()
+        self.stem_in = nn.Conv2d(3, 64, kernel_size=3, padding=1, bias=True)
+        self.stem_c1 = nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False)
+        self.stem_c2 = nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False)
+        self.stem_c3 = nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False)
+        self.corr_enc1 = nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False)
+        self.corr_enc2 = nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False)
+        self.corr_to_trunk = nn.Linear(64, d, bias=False)
+        self.dec_c1 = nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False)
+        self.dec_c2 = nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False)
+        self.dec_c3 = nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False)
+        self.norm1 = nn.LayerNorm(d)
+        self.blocks = nn.ModuleList()
+        for _ in range(n_layers):
+            blk = nn.ModuleDict(
+                {
+                    "wq": nn.Linear(d, d, bias=False),
+                    "wk": nn.Linear(d, d, bias=False),
+                    "wv": nn.Linear(d, d, bias=False),
+                    "wo": nn.Linear(d, d, bias=False),
+                    "w1": nn.Linear(d, d_ff, bias=False),
+                    "w2": nn.Linear(d_ff, d, bias=False),
+                }
+            )
+            self.blocks.append(blk)
+        self.head = nn.Linear(d, 4, bias=True)
+        self._pre_trunk_wait_fn: Any = None
+        self.pre_trunk_wait_calls: int = 0
+
+    def set_pre_trunk_wait_fn(self, fn: Any) -> None:
+        self._pre_trunk_wait_fn = fn
+
+    def forward(self, x: torch.Tensor, *, extra_stem_iters: int = 1) -> torch.Tensor:
+        # Phase A: aux-only stem + corr_enc (touches ZERO trunk matrix weights!)
+        h = torch.relu(self.stem_in(x))
+        for _ in range(extra_stem_iters):
+            h = h + 0.1 * torch.relu(self.stem_c1(h))
+            h = h + 0.1 * torch.relu(self.stem_c2(h))
+            h = h + 0.1 * torch.relu(self.stem_c3(h))
+        c = torch.relu(self.corr_enc2(torch.relu(self.corr_enc1(h))))
+        d_feat = torch.relu(self.dec_c3(torch.relu(self.dec_c2(torch.relu(self.dec_c1(c))))))
+        tokens = d_feat.flatten(2).transpose(1, 2)  # (B, H*W, 64)
+        z = self.norm1(self.corr_to_trunk(tokens))
+
+        # Exact pre-trunk boundary (mirrors CorrHyena4DV2/V3 before blocks[0]!)
+        if self._pre_trunk_wait_fn is not None:
+            self.pre_trunk_wait_calls += 1
+            self._pre_trunk_wait_fn()
+
+        # Phase B: trunk blocks (touches Tier-1 attn/MLP matrices!)
+        for blk in self.blocks:
+            q = blk["wq"](z)
+            k = blk["wk"](z)
+            v = blk["wv"](z)
+            z = z + 0.1 * blk["wo"](torch.tanh(q + k) * v)
+            z = z + 0.1 * blk["w2"](torch.relu(blk["w1"](z)))
+        return self.head(z)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w3_1a_dual_slot_1cg_no_thrash_and_okls_ingraph_grad_gather() -> None:
+    torch.manual_seed(301)
+    device = torch.device("cuda")
+    m_ref = _ToyVOSModel(d=128, d_ff=256, n_layers=4).to(device)
+    m_tog = copy.deepcopy(m_ref)
+
+    opt_kw = dict(
+        aux_opt_mode="cautious_adamw",
+        aux_conv_normuon=True,
+        aux_corr_lr_scale=1.5,
+        mlp_ns_mode="polar_express",
+        mlp_ns_steps=6,
+        mlp_ns_precond="aol",
+        nesterov_alpha=0.5,
+        use_cudagraph=True,
+        mlp_use_cudagraph=True,
+        aux_conv_use_cudagraph=True,
+        aux_use_cudagraph=True,
+        profile_timings=True,
+    )
+    opt_ref = create_optimizer(
+        "hyb_norokls_normuon_v3",
+        _partition_toy_model(m_ref),
+        sharding=None,
+        lr=1e-3,
+        aux_lr=1e-3,
+        weight_decay=0.04,
+        embed_weight_decay=0.02,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        shard_optimizer=False,
+        kwargs=opt_kw,
+    )
+    opt_tog = create_optimizer(
+        "hyb_norokls_normuon_v3",
+        _partition_toy_model(m_tog),
+        sharding=None,
+        lr=1e-3,
+        aux_lr=1e-3,
+        weight_decay=0.04,
+        embed_weight_decay=0.02,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        shard_optimizer=False,
+        kwargs=opt_kw,
+    )
+    enable_optimizer_speedups(opt_ref, None, enable_dual_stream=True, enable_bf16_pipelined_sync=False)
+    enable_optimizer_speedups(opt_tog, None, enable_dual_stream=True, enable_bf16_pipelined_sync=False)
+
+    zc_ref = FusedGPUZClip(device, warmup_steps=2, apply_scale=False)
+    zc_tog = FusedGPUZClip(device, warmup_steps=2, apply_scale=False)
+    assert attach_clip_scale_to_optimizer(opt_ref, zc_ref) is True
+    assert attach_clip_scale_to_optimizer(opt_tog, zc_tog) is True
+
+    # Toggle set_profile_timings(step % 3 == 0) across 15 steps with fresh grad allocations!
+    for step in range(1, 16):
+        is_log = (step % 3 == 0)
+        opt_tog.set_profile_timings(is_log)
+        lr_sc = 1.0 - 0.03 * (step - 1)
+        set_lr_scale(opt_ref, lr_sc)
+        set_lr_scale(opt_tog, lr_sc)
+
+        for pr, pt in zip(m_ref.parameters(), m_tog.parameters()):
+            g = torch.randn_like(pr) * (0.2 if step % 4 else 0.9)
+            pr.grad = g.clone()
+            pt.grad = g.clone()
+
+        zc_ref.clip(m_ref.parameters())
+        # Copy exact clip_scale bits so FusedGPUZClip atomic_add ULP doesn't mask dual-slot 0.0 exactness!
+        zc_tog._clip_scale_buf.copy_(zc_ref.clip_scale)
+        res_r = opt_ref.step_async()
+        res_t = opt_tog.step_async()
+        torch.cuda.synchronize()
+        _ = res_r()
+        t_tog = res_t()
+        if is_log and step >= 3:
+            assert t_tog["stats_ms"] > 0.0 and t_tog["decomp_ms"] > 0.0 and t_tog["apply_ms"] > 0.0
+        elif not is_log and step >= 3:
+            assert t_tog["stats_ms"] == 0.0 and t_tog["decomp_ms"] == 0.0 and t_tog["apply_ms"] == 0.0
+
+        opt_ref.zero_grad(set_to_none=True)
+        opt_tog.zero_grad(set_to_none=True)
+
+    # Zero graph thrashing: each slot captured EXACTLY ONCE across 15 toggled steps!
+    mlp_plan = opt_tog.matrix_opt.mlp_opt._group_plans[0]
+    attn_plan = opt_tog.matrix_opt.attn_opt._group_plans[0]
+    assert mlp_plan.cg_graph is not None and mlp_plan.cg_phase_graphs is not None
+    assert mlp_plan.cg_mono_capture_count == 1
+    assert mlp_plan.cg_phase_capture_count == 1
+    assert mlp_plan.cg_capture_count == 2
+    assert attn_plan.steady_mono_graph is not None and attn_plan.steady_graphs is not None
+    assert attn_plan.steady_mono_capture_count == 1
+    assert attn_plan.steady_phase_capture_count == 1
+
+    # Bit-exact parity on trunk (mlp + attn) toggled dual-slot 1-CG vs always-profiled 3-phase CG!
+    # (aux_conv super-bucket uses FP32 atomic_add NormSq + BF16 NS -> ~1e-5 ULP; trunk is 0.0 exact!)
+    for (name, pr), (_, pt) in zip(m_ref.named_parameters(), m_tog.named_parameters()):
+        diff = float(torch.max(torch.abs(pr - pt)).item())
+        if name.startswith("blocks."):
+            assert diff < 1e-6, f"W3-1a trunk dual-slot mismatch on {name}: {diff}"
+        else:
+            assert diff < 5e-5, f"W3-1a aux mismatch on {name}: {diff}"
+
+    # Also verify OKLS in-graph grad gather WITHOUT clip_scale (_okls_stack_copy_kernel)
+    ps_a = [nn.Parameter(torch.randn(128, 128, device=device)) for _ in range(3)]
+    ps_b = [nn.Parameter(p.detach().clone()) for p in ps_a]
+    ok_a = OKLSOptimizer(
+        ps_a,
+        lr=1e-2,
+        decomp_mode="it_cancels",
+        q_poles=4,
+        sketch_rank=8,
+        refresh_freq=25,
+        exact_cov_tracking=True,
+        sketch_mode="ortho",
+        use_cudagraph=True,
+        profile_timings=True,
+    )
+    ok_b = OKLSOptimizer(
+        ps_b,
+        lr=1e-2,
+        decomp_mode="it_cancels",
+        q_poles=4,
+        sketch_rank=8,
+        refresh_freq=25,
+        exact_cov_tracking=True,
+        sketch_mode="ortho",
+        use_cudagraph=True,
+        profile_timings=False,
+    )
+    for step in range(1, 8):
+        ok_b.set_profile_timings(step % 3 == 0)
+        for pa, pb in zip(ps_a, ps_b):
+            g = torch.randn_like(pa) * 0.1
+            pa.grad = g.clone()
+            pb.grad = g.clone()
+        ok_a.step()
+        ok_b.step()
+        ok_a.zero_grad(set_to_none=True)
+        ok_b.zero_grad(set_to_none=True)
+
+    pb_plan = ok_b._group_plans[0]
+    assert pb_plan.steady_mono_capture_count == 1 and pb_plan.steady_phase_capture_count == 1
+    for idx, (pa, pb) in enumerate(zip(ps_a, ps_b)):
+        assert float(torch.max(torch.abs(pa - pb)).item()) < 1e-6, f"No-clip OKLS mismatch p{idx}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w3_1b_concurrent_cadamw_and_sharded_aux_conv_4rank_parity() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    torch.manual_seed(302)
+    device = torch.device("cuda")
+    world_size = 4
+    base_model = _ToyRichAuxVOSModel(d=128, d_ff=256, n_layers=4).to(device)
+    # Put 4D convs into channels_last to verify channels_last-safe Triton BF16 & FP32 sync!
+    for mod in (base_model.stem_c1, base_model.corr_enc1, base_model.dec_c1, base_model.dec_c2):
+        mod.weight.data = mod.weight.data.to(memory_format=torch.channels_last)
+
+    models = [copy.deepcopy(base_model) for _ in range(world_size)]
+    ref_model = copy.deepcopy(base_model)
+    mock_ag = MockCollectiveAllGather(world_size)
+
+    opt_kw = dict(
+        aux_opt_mode="cautious_adamw",
+        aux_conv_normuon=True,
+        aux_corr_lr_scale=1.5,
+        mlp_ns_mode="polar_express",
+        mlp_ns_steps=6,
+        mlp_ns_precond="aol",
+        nesterov_alpha=0.5,
+        # Single-context 4-thread mock forbids concurrent global graph capture across threads
+        use_cudagraph=False,
+        mlp_use_cudagraph=False,
+        aux_conv_use_cudagraph=False,
+        aux_use_cudagraph=False,
+        shard_aux_conv=True,
+    )
+
+    ref_opt = create_optimizer(
+        "hyb_norokls_normuon_v3",
+        _partition_toy_model(ref_model),
+        sharding=None,
+        lr=1e-3,
+        aux_lr=1e-3,
+        weight_decay=0.04,
+        embed_weight_decay=0.02,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        shard_optimizer=False,
+        kwargs=opt_kw,
+    )
+    ref_ema = ShardedPowerModelEMA(
+        ref_model, [0.025, 0.060], update_every=2, shard_ema=False, swa_tail_fracs=(0.15,)
+    )
+    ref_zc = FusedGPUZClip(device, warmup_steps=2, apply_scale=False)
+    assert attach_clip_scale_to_optimizer(ref_opt, ref_zc) is True
+
+    opts = []
+    shardings: list[SplitPhaseShardingPlan] = []
+    emas = []
+    zclips = []
+    for r, m in enumerate(models):
+        part = _partition_toy_model(m)
+        base_sh = build_sharding_plan(part.matrix_params, rank=r, world_size=world_size)
+        opt = create_optimizer(
+            "hyb_norokls_normuon_v3",
+            part,
+            sharding=base_sh,
+            lr=1e-3,
+            aux_lr=1e-3,
+            weight_decay=0.04,
+            embed_weight_decay=0.02,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            shard_optimizer=True,
+            kwargs=opt_kw,
+        )
+        split_sh = enable_optimizer_speedups(
+            opt,
+            base_sh,
+            enable_mlp_cudagraph=False,
+            enable_dual_stream=True,
+            enable_bf16_pipelined_sync=True,
+            schur_min_block=256,
+            all_gather_op=mock_ag.make_rank_op(r),
+        )
+        assert isinstance(split_sh, SplitPhaseShardingPlan)
+        assert split_sh.has_split is True
+        assert split_sh.has_aux_conv is True
+        assert len(split_sh.aux_conv_owned_param_ids) < len(split_sh.aux_conv_all_param_ids)
+
+        ema = ShardedPowerModelEMA(
+            m,
+            [0.025, 0.060],
+            update_every=2,
+            sharding=split_sh,
+            shard_ema=True,
+            swa_tail_fracs=(0.15,),
+            swa_update_every=1,
+        )
+        zc = FusedGPUZClip(device, warmup_steps=2, apply_scale=False)
+        assert attach_clip_scale_to_optimizer(opt, zc) is True
+        opts.append(opt)
+        shardings.append(split_sh)
+        emas.append(ema)
+        zclips.append(zc)
+
+    # Confirm ShardedPowerModelEMA sharded aux_conv shadows too!
+    sharded_ema_elems = sum(t.numel() for t in emas[0].shadows[0.025])
+    ref_ema_elems = sum(t.numel() for t in ref_ema.shadows[0.025])
+    assert sharded_ema_elems < ref_ema_elems * 0.45
+
+    with ThreadPoolExecutor(max_workers=world_size) as pool:
+        for step in range(1, 7):
+            progress = 0.70 + 0.05 * step
+            if step == 4:
+                ref_opt.on_precision_switch()
+                for opt in opts:
+                    opt.on_precision_switch()
+
+            shared_grads = [torch.randn_like(p) * 0.08 for p in ref_model.parameters()]
+            for p, g in zip(ref_model.parameters(), shared_grads):
+                p.grad = g.clone()
+            ref_zc.clip(ref_model.parameters())
+            ref_res = ref_opt.step_async(ema=ref_ema, ema_step=step, ema_progress=progress)
+            torch.cuda.synchronize()
+            _ = ref_res()
+            ref_opt.zero_grad(set_to_none=True)
+
+            for m, zc in zip(models, zclips):
+                for p, g in zip(m.parameters(), shared_grads):
+                    p.grad = g.clone()
+                zc.clip(m.parameters())
+
+            def _run_rank(r_idx: int) -> dict[str, float]:
+                res = opts[r_idx].step_async(
+                    ema=emas[r_idx], ema_step=step, ema_progress=progress, ema_prox_gamma=0.0
+                )
+                torch.cuda.synchronize()
+                return res()
+
+            list(pool.map(_run_rank, range(world_size)))
+            for opt in opts:
+                opt.zero_grad(set_to_none=True)
+            # Confirm non-owned aux_conv grads were cleared cleanly!
+            for m in models:
+                for p in m.parameters():
+                    assert p.grad is None
+
+        # 6 steps * 3 phases (#1 aux_conv -> #2 mlp -> #3 attn) = 18 collectives!
+        assert mock_ag.call_count == 18
+
+        # Verify all 4 ranks match bit-exact on BF16-synced aux_conv (incl. channels_last!) & parity vs ref
+        for r_owner in range(world_size):
+            aux_sh = shardings[r_owner].aux_conv_sharding
+            assert aux_sh is not None
+            for spec in aux_sh.owned_specs:
+                owner_bf16 = spec.param.data.to(torch.bfloat16).to(torch.float32)
+                for r_other in range(world_size):
+                    other_p = dict(models[r_other].named_parameters())[spec.name]
+                    assert other_p.stride() == spec.param.stride()
+                    if r_other != r_owner:
+                        assert torch.equal(other_p.data, owner_bf16), (
+                            f"Rank {r_other} aux_conv {spec.name} != owner {r_owner} BF16!"
+                        )
+        for (name, p_ref), (_, p0) in zip(ref_model.named_parameters(), models[0].named_parameters()):
+            diff = float(torch.max(torch.abs(p_ref - p0)).item())
+            assert diff < 1.5e-3, f"4-rank W3-1b parity mismatch on {name}: {diff}"
+
+        # Verify ShardedPowerModelEMA.swap_in() FP32 syncs ALL 3 phases (mlp, attn, aux_conv)!
+        prev_calls = mock_ag.call_count
+
+        def _run_fp32_sync(r_idx: int) -> None:
+            shardings[r_idx].sync_parameters(comm_dtype=torch.float32)
+
+        list(pool.map(_run_fp32_sync, range(world_size)))
+        torch.cuda.synchronize()
+        assert mock_ag.call_count == prev_calls + 3
+
+        # Exact FP32 equality across all 4 ranks on ALL sharded params (mlp, attn, AND aux_conv!),
+        # and <1e-6 on replicated CautiousAdamW params (FusedGPUZClip atomic_add ULP); 0 cached FP32 plans!
+        sharded_names = {s.name for s in shardings[0].all_specs}
+        assert shardings[0].aux_conv_sharding is not None
+        sharded_names.update(s.name for s in shardings[0].aux_conv_sharding.all_specs)
+        for name, p0 in models[0].named_parameters():
+            for r in range(1, world_size):
+                pr = dict(models[r].named_parameters())[name]
+                if name in sharded_names:
+                    assert torch.equal(pr.data, p0.data), f"FP32 sync mismatch on sharded {name} rank {r}"
+                else:
+                    assert float(torch.max(torch.abs(pr.data - p0.data)).item()) < 1e-6, (
+                        f"Replicated aux mismatch on {name} rank {r}"
+                    )
+        for sh in shardings:
+            assert set(sh._bf16_phase_plans.keys()).issubset({"mlp", "attn", "aux_conv", "full"})
+            for pl in sh._bf16_phase_plans.values():
+                if pl is not None:
+                    assert pl.comm_dtype == torch.bfloat16
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w3_4_stem_overlap_bit_exact_parity_all_boundaries() -> None:
+    prev_det = torch.backends.cudnn.deterministic
+    prev_bench = torch.backends.cudnn.benchmark
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    try:
+        torch.manual_seed(303)
+        device = torch.device("cuda")
+        m_sync = _ToyRichAuxVOSModel(d=512, d_ff=1024, n_layers=4).to(device)
+        m_ovl = copy.deepcopy(m_sync)
+
+        # Deterministic canonical aux_conv proves true 0.0 bit-exactness across all 12 steps & boundaries!
+        opt_kw = dict(
+            aux_opt_mode="cautious_adamw",
+            aux_conv_normuon=True,
+            aux_conv_max_padded_buckets=0,
+            aux_corr_lr_scale=1.5,
+            mlp_ns_mode="polar_express",
+            mlp_ns_steps=6,
+            mlp_ns_precond="aol",
+            nesterov_alpha=0.5,
+            use_cudagraph=True,
+            mlp_use_cudagraph=True,
+            aux_conv_use_cudagraph=True,
+            aux_use_cudagraph=True,
+        )
+        opt_sync = create_optimizer(
+            "hyb_norokls_normuon_v3",
+            _partition_toy_model(m_sync),
+            sharding=None,
+            lr=1e-3,
+            aux_lr=1e-3,
+            weight_decay=0.04,
+            embed_weight_decay=0.02,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            shard_optimizer=False,
+            kwargs=opt_kw,
+        )
+        opt_ovl = create_optimizer(
+            "hyb_norokls_normuon_v3",
+            _partition_toy_model(m_ovl),
+            sharding=None,
+            lr=1e-3,
+            aux_lr=1e-3,
+            weight_decay=0.04,
+            embed_weight_decay=0.02,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            shard_optimizer=False,
+            kwargs=opt_kw,
+        )
+        enable_optimizer_speedups(opt_sync, None, enable_dual_stream=True, enable_bf16_pipelined_sync=False)
+        enable_optimizer_speedups(opt_ovl, None, enable_dual_stream=True, enable_bf16_pipelined_sync=False)
+
+        ema_sync = ShardedPowerModelEMA(
+            m_sync, [0.025, 0.060], update_every=2, shard_ema=False, swa_tail_fracs=(0.25,)
+        )
+        ema_ovl = ShardedPowerModelEMA(
+            m_ovl, [0.025, 0.060], update_every=2, shard_ema=False, swa_tail_fracs=(0.25,)
+        )
+        # Shared deterministic static clip_scale buffer removes atomic_add ULP so we verify exact 0.0 parity!
+        cs_sync = torch.ones((), device=device, dtype=torch.float32)
+        cs_ovl = torch.ones((), device=device, dtype=torch.float32)
+        assert attach_clip_scale_to_optimizer(opt_sync, cs_sync) is True
+        assert attach_clip_scale_to_optimizer(opt_ovl, cs_ovl) is True
+
+        pre_trunk_wait_evs: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+
+        def _pre_trunk_hook() -> None:
+            w0 = torch.cuda.Event(enable_timing=True)
+            w1 = torch.cuda.Event(enable_timing=True)
+            w0.record()
+            opt_ovl.wait_trunk_ready(zero_matrix_grads=True)
+            # Idempotent second call must be a zero-cost no-op!
+            opt_ovl.wait_trunk_ready(zero_matrix_grads=True)
+            w1.record()
+            pre_trunk_wait_evs.append((w0, w1))
+
+        m_ovl.set_pre_trunk_wait_fn(_pre_trunk_hook)
+
+        exposed_sync_ms: list[float] = []
+        exposed_ovl_ms: list[float] = []
+        pending_ovl: list[Any] = []
+
+        for step in range(1, 13):
+            progress = float(step) / 12.0
+            # Exercise ALL runtime boundaries: warmup (1-2), deferred overlap (3-5,7,9,11),
+            # is_log_step flush (6), on_precision_switch flush (8), ProgRes resolution switch (10), final eval (12)
+            is_log = step in (6, 12)
+            do_prec_switch = (step == 8)
+            do_res_switch = (step == 10)
+            should_flush = is_log or do_prec_switch or do_res_switch
+            defer_ok = (step >= 3) and (not should_flush)
+
+            if do_prec_switch:
+                opt_ovl.wait_trunk_ready(zero_matrix_grads=True)
+                assert opt_sync.on_precision_switch() > 0
+                assert opt_ovl.on_precision_switch() > 0
+            if do_res_switch:
+                opt_ovl.wait_trunk_ready(zero_matrix_grads=True)
+
+            hw = 16 if step < 10 else 20
+            x = torch.randn(2, 3, hw, hw, device=device)
+            sc_v = 0.75 if step % 3 == 0 else 1.0
+
+            # --- Sync baseline step ---
+            opt_sync.zero_grad(set_to_none=True)
+            opt_sync.set_profile_timings(is_log)
+            loss_s = m_sync(x, extra_stem_iters=4).square().mean()
+            loss_s.backward()
+            cs_sync.fill_(sc_v)
+            s0 = torch.cuda.Event(enable_timing=True)
+            s1 = torch.cuda.Event(enable_timing=True)
+            s0.record()
+            res_s = opt_sync.step_async(
+                ema=ema_sync, ema_step=step, ema_progress=progress, defer_trunk_wait=False
+            )
+            s1.record()
+            torch.cuda.synchronize()
+            _ = res_s()
+            if defer_ok:
+                exposed_sync_ms.append(float(s0.elapsed_time(s1)))
+
+            # --- W3-4 overlapped step ---
+            if opt_ovl._trunk_pending:
+                opt_ovl.zero_grad_aux_only(set_to_none=True)
+            else:
+                opt_ovl.zero_grad(set_to_none=True)
+            opt_ovl.set_profile_timings(is_log)
+            loss_o = m_ovl(x, extra_stem_iters=4).square().mean()
+            loss_o.backward()
+            cs_ovl.fill_(sc_v)
+            o0 = torch.cuda.Event(enable_timing=True)
+            o1 = torch.cuda.Event(enable_timing=True)
+            o0.record()
+            res_o = opt_ovl.step_async(
+                ema=ema_ovl, ema_step=step, ema_progress=progress, defer_trunk_wait=defer_ok
+            )
+            o1.record()
+            assert opt_ovl._trunk_pending is defer_ok
+            pending_ovl.append((step, defer_ok, res_o, o0, o1))
+
+            if should_flush:
+                torch.cuda.synchronize()
+                for _, was_def, fn_r, ev0, ev1 in pending_ovl:
+                    td = fn_r()
+                    if was_def:
+                        assert "trunk_bg_ms" in td
+                        exposed_ovl_ms.append(float(ev0.elapsed_time(ev1)))
+                pending_ovl.clear()
+
+        opt_ovl.wait_trunk_ready(zero_matrix_grads=True)
+        m_ovl.set_pre_trunk_wait_fn(None)
+        assert opt_ovl._trunk_pending is False
+        assert m_ovl.pre_trunk_wait_calls == 12
+
+        # 1. Exact 0.0 bit-exact trajectory parity across ALL params and ALL EMA/SWA shadows!
+        for (name, ps), (_, po) in zip(m_sync.named_parameters(), m_ovl.named_parameters()):
+            diff = float(torch.max(torch.abs(ps - po)).item())
+            assert diff == 0.0, f"W3-4 overlap mismatch on {name}: {diff}"
+        for key in ema_sync.eval_keys:
+            with ema_sync.swap_in(key), ema_ovl.swap_in(key):
+                for (name, ps), (_, po) in zip(m_sync.named_parameters(), m_ovl.named_parameters()):
+                    diff = float(torch.max(torch.abs(ps - po)).item())
+                    assert diff == 0.0, f"W3-4 EMA[{key}] mismatch on {name}: {diff}"
+
+        # 2. Verify production super-bucket 1-CG W3-4 cuts exposed opt_ms dramatically (> 50%)!
+        m_prod = _ToyRichAuxVOSModel(d=1024, d_ff=2048, n_layers=4).to(device)
+        prod_kw = dict(opt_kw)
+        prod_kw["aux_conv_max_padded_buckets"] = 4
+        opt_prod = create_optimizer(
+            "hyb_norokls_normuon_v3",
+            _partition_toy_model(m_prod),
+            sharding=None,
+            lr=1e-3,
+            aux_lr=1e-3,
+            weight_decay=0.04,
+            embed_weight_decay=0.02,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            shard_optimizer=False,
+            kwargs=prod_kw,
+        )
+        enable_optimizer_speedups(opt_prod, None, enable_dual_stream=True, enable_bf16_pipelined_sync=False)
+        opt_prod.set_profile_timings(False)
+        for p in m_prod.parameters():
+            p.grad = torch.randn_like(p) * 0.05
+        # Warmup + capture all 4 CUDAGraphs
+        for _ in range(4):
+            res = opt_prod.step_async(defer_trunk_wait=False)
+            torch.cuda.synchronize()
+            _ = res()
+        prod_sync_ms: list[float] = []
+        prod_ovl_ms: list[float] = []
+        for _ in range(5):
+            e0 = torch.cuda.Event(enable_timing=True)
+            e1 = torch.cuda.Event(enable_timing=True)
+            e0.record()
+            r = opt_prod.step_async(defer_trunk_wait=False)
+            e1.record()
+            torch.cuda.synchronize()
+            _ = r()
+            prod_sync_ms.append(float(e0.elapsed_time(e1)))
+        for _ in range(5):
+            e0 = torch.cuda.Event(enable_timing=True)
+            e1 = torch.cuda.Event(enable_timing=True)
+            e0.record()
+            r = opt_prod.step_async(defer_trunk_wait=True)
+            e1.record()
+            opt_prod.wait_trunk_ready(zero_matrix_grads=False)
+            torch.cuda.synchronize()
+            _ = r()
+            prod_ovl_ms.append(float(e0.elapsed_time(e1)))
+        med_sync = sorted(prod_sync_ms)[len(prod_sync_ms) // 2]
+        med_ovl = sorted(prod_ovl_ms)[len(prod_ovl_ms) // 2]
+        assert med_ovl < med_sync * 0.55, (
+            f"Expected W3-4 exposed opt_ms ({med_ovl:.3f} ms) << sync ({med_sync:.3f} ms)"
+        )
+    finally:
+        torch.backends.cudnn.deterministic = prev_det
+        torch.backends.cudnn.benchmark = prev_bench
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_w3_4_solo_gpu_grad_memory_safety_under_zero_grad() -> None:
+    """Adversarial 1-GPU caching-allocator stress test verifying exact 0.0 grad use-after-free safety."""
+    prev_det = torch.backends.cudnn.deterministic
+    prev_bench = torch.backends.cudnn.benchmark
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    try:
+        torch.manual_seed(304)
+        device = torch.device("cuda")
+        m_ref = _ToyRichAuxVOSModel(d=128, d_ff=256, n_layers=4).to(device)
+        m_tst = copy.deepcopy(m_ref)
+
+        opt_kw = dict(
+            aux_opt_mode="cautious_adamw",
+            aux_conv_normuon=True,
+            aux_conv_max_padded_buckets=0,
+            mlp_ns_mode="polar_express",
+            mlp_ns_steps=6,
+            mlp_ns_precond="aol",
+            use_cudagraph=True,
+            mlp_use_cudagraph=True,
+        )
+        opt_ref = create_optimizer(
+            "hyb_norokls_normuon_v3",
+            _partition_toy_model(m_ref),
+            sharding=None,
+            lr=1e-3,
+            aux_lr=1e-3,
+            weight_decay=0.04,
+            embed_weight_decay=0.02,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            shard_optimizer=False,
+            kwargs=opt_kw,
+        )
+        opt_tst = create_optimizer(
+            "hyb_norokls_normuon_v3",
+            _partition_toy_model(m_tst),
+            sharding=None,
+            lr=1e-3,
+            aux_lr=1e-3,
+            weight_decay=0.04,
+            embed_weight_decay=0.02,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+            shard_optimizer=False,
+            kwargs=opt_kw,
+        )
+        enable_optimizer_speedups(opt_ref, None, enable_dual_stream=True, enable_bf16_pipelined_sync=False)
+        enable_optimizer_speedups(opt_tst, None, enable_dual_stream=True, enable_bf16_pipelined_sync=False)
+
+        m_tst.set_pre_trunk_wait_fn(lambda: opt_tst.wait_trunk_ready(zero_matrix_grads=True))
+
+        for step in range(1, 9):
+            x = torch.randn(2, 3, 16, 16, device=device)
+
+            # Reference (non-deferred)
+            opt_ref.zero_grad(set_to_none=True)
+            m_ref(x, extra_stem_iters=2).square().mean().backward()
+            res_r = opt_ref.step_async(defer_trunk_wait=False)
+            torch.cuda.synchronize()
+            _ = res_r()
+
+            # Test: on step 5 deliberately call full zero_grad() while _trunk_pending=True (must auto-join safely!)
+            if step == 5 and opt_tst._trunk_pending:
+                opt_tst.zero_grad(set_to_none=True)
+                assert opt_tst._trunk_pending is False
+            elif opt_tst._trunk_pending:
+                opt_tst.zero_grad_aux_only(set_to_none=True)
+                # Adversarial memory churn on main_stream right while opt_stream is reading trunk grads!
+                junk = [torch.full((256, 256), 999.0, device=device) for _ in range(12)]
+                del junk
+            else:
+                opt_tst.zero_grad(set_to_none=True)
+
+            m_tst(x, extra_stem_iters=2).square().mean().backward()
+            defer = step >= 2 and step < 8
+            _ = opt_tst.step_async(defer_trunk_wait=defer)
+
+        opt_tst.wait_trunk_ready(zero_matrix_grads=True)
+        torch.cuda.synchronize()
+
+        for (name, pr), (_, pt) in zip(m_ref.named_parameters(), m_tst.named_parameters()):
+            diff = float(torch.max(torch.abs(pr - pt)).item())
+            assert diff == 0.0, f"Solo-GPU W3-4 memory-safety drift on {name}: {diff}"
+    finally:
+        torch.backends.cudnn.deterministic = prev_det
+        torch.backends.cudnn.benchmark = prev_bench
