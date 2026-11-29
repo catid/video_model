@@ -152,7 +152,8 @@ Comparing compiled `768×768` (`88.44%` DAVIS-17 teacher ceiling) vs compiled `5
   - Regional compilation with `_ensure_regional_dynamo_limits(min_limit=64, min_accum=512)` so all 6 architectures (up to 22 blocks/class with distinct `drop_path_prob` scalars at `drop_path_rate=0.15`, including 2-stage `T=4 -> T=8`) compile 100% of blocks with `0` steady-state recompiles and zero silent eager fallback.
   - Synchronized rank-0 `dist.broadcast` pure-training wall-clock budget timer (paused during validation & checkpointing), separate `compile_sec`, `pure_train_sec`, `total_wall_sec`, and `total_wall_incl_eval_sec` reporting, time-based cosine LR decay, 60-min NCCL timeout, single-sync symmetric DDP NaN guard, atomic `summary.json`/`metrics.jsonl`/`best.ckpt`/`last.ckpt`, completed-run resume guard, and 100% CLI & schema parity with `orchestrator/launch_distill.py`.
 - **Automated Tests Verified**:
-  - `pytest -v src/optim/test_distill_stack.py`: **17/17 PASSED** (all 12 original tests preserved + 5 Wave 6 tests for Muon NS5/RMS-scaling/partition/zero-grad/resume, WSD cosine/sqrt/linear + `swa_stage2` uniform averaging, dual-teacher DINOv2 aux projector + `_ddp_zero` static-graph safety, 3-stage progressive memory KD routing, and GPU random occlusion strict prompt-frame protection).
+  - `pytest -v src/optim/test_distill_stack.py`: **24/24 PASSED** (all 12 original tests + Wave 6/7 tests + 4 Wave-11 tests covering SAM-2.1 high-res `s8` KD + exact `0.0` post-drop grad, decoupled `muon_wd`/`adamw_wd`/`muon_momentum`, Stage-2 step-up config/cache prewarm/CLI flags, and all 3 Wave-11 architecture configs).
+  - `pytest -v src/teacher/test_teacher.py` (`work` GPU 0, `HF_HUB_OFFLINE=1`): **12/12 PASSED** (including opt-in `return_high_res_s8=True` backward compatibility & `cos > 0.9999` parity between `extract_features()` and `forward()`).
   - `pytest -v src/teacher/test_dinov2_teacher.py` (`work` GPU 0, `HF_HUB_OFFLINE=1`): **4/4 PASSED** (frozen hygiene/autograd, `0.0` bit-exact future-frame & batch leakage, 4-quadrant spatial coordinate alignment + odd `371×513` shape, `392×644` `torch.compile(default)` parity `cos > 0.999` & `0` recompiles).
   - Live 2-GPU DDP `cashew` & `work` tests: synchronized `--time-budget-sec`, auto-resume, 2-stage `T=4 -> T=8` transition, asymmetric rank-0 NaN DDP recovery, plus Wave 6 end-to-end production smoke runs (Muon + WSD `sqrt` + `swa_stage2` + GPU random occlusion `0.30` + `max_stride=10` on `vid_hhha_st_heavy_128m`, AND Dual-Teacher SAM-2.1 `384×640` + DINOv2-L `336×560` + 3-stage `features_only -> full_video scene_mem_feat_16/logit_kd -> teacher_off` + Muon + WSD `cosine` + `swa_stage2` on `vid_vit5_ha_3d_iso_128m` under `DDP(static_graph=True)` + Regional `torch.compile(default)` -> `0` NaNs, `0` steady-state recompiles, clean auto-resume, pure student CPU checkpoint verified).
 
@@ -185,3 +186,36 @@ All 4 Wave 6 features are **100% opt-in** via YAML/CLI flags (all Rounds 1–5 c
   - Pre-warms `Sam2VideoTeacher`'s full-video `_vision_fpn_runner` ONCE during `compile_warmup_steps` so `Stage 1 (features_only) -> Stage 2 (full_video scene_mem_feat_16 + boundary-weighted MaskLogitKD) -> Stage 3 (teacher_off)` transitions with **exact `0` steady-state recompiles** and `0 ms` stall!
   - Measured end-to-end on `cashew` 2-GPU DDP (`vid_vit5_ha_3d_iso_128m`, `bs=4×1`, Dual-Teacher SAM-2.1 `384×640` + DINOv2-L `336×560` + Muon + WSD + `swa_stage2` + GPU occlusion `0.25`): **Stage 1 `7.8–7.9 c/s` (`48.8 GB`) → Stage 2 `7.1–7.4 c/s` (`50.0 GB`) → Stage 3 `10.1 c/s` (`50.0 GB`)**, **`8.38 c/s` blended**, **`0` NaNs**, **`0` steady-state recompiles**!
 - **GPU Random Occlusion (`data.random_occlude_prob`, `data.max_stride=10`)**: Pure-GPU zero-sync vectorized cutout (`0.462 ms/batch` at `B=4, T=8, 384×640, max_boxes=2`), strictly protecting frame `0` and all valid mid-video prompt frames (`0.0` bit-exact diff), keeping teacher inputs clean by default for amodal temporal memory distillation.
+
+---
+
+## 6. Wave 11 Training-Recipe Upgrades — Verified Benchmarks (`cashew` & `work`, Blackwell)
+
+All 3 Wave-11 upgrades are **100% opt-in and backward-compatible** (all Rounds 1–10 configs resolve identically with default `teacher_s8_weight=0.0`, `stage2_*=null`, `muon_weight_decay=null`).
+
+### 6.1 Zero-Extra-Teacher-FLOP SAM-2.1 High-Res `s8` Feature KD (`--teacher-s8-weight`, default `0.0`)
+- **Teacher (`src/teacher/teacher_wrapper.py`)**: Opt-in `return_high_res_s8=True` exposes SAM-2.1's `mask_decoder.conv_s1(fpn_8)` (`64ch`, `48×80` at `384×640`) via `_VisionFeaturesWithS8Runner` in `extract_features()` and zero-cost reuse of `s1_bt` in `forward()`, while default `return_high_res_s8=False` preserves exact legacy dict keys `{"feat_4", "feat_8", "feat_16"}`.
+- **Measured Compiled Latency Overhead (`work` GPU 0, `bf16`, `torch.compile(default)`, `B=4, T=8, 384×640`, 5 warmup + 20 timed)**:
+  - **`512×512` teacher**: `90.17 ms` (`22.54 ms/clip`) → `90.33 ms` (`22.58 ms/clip`), delta **`+0.16 ms` (`+0.18%`)**.
+  - **`768×768` teacher**: `212.40 ms` (`53.10 ms/clip`) → `213.22 ms` (`53.31 ms/clip`), delta **`+0.83 ms` (`+0.39%`)**.
+- **Student Projector (`DistillTrainWrapper.s8_projector`)**: Lightweight `1×1 Conv + ChannelLN` (`256 → 64`, `0.0165M` params) compiled regionally, assigned strictly to Aux-AdamW (`is_projector=True`), excluded from `raw_model`/EMA/`best.ckpt["model"]` (saved in `last.ckpt`), and zero-touched via `_ddp_zero` post-`teacher_stop_frac` (`0.0` exact post-drop grad, `DDP(static_graph=True)` safe).
+
+### 6.2 Stage-2 Post-Teacher High-Res / Longer-Clip Step-Up (`--stage2-img-size H W`, `--stage2-num-frames T`, `--stage2-batch-size`, `--stage2-grad-accum`)
+- **Design (`src/train_distill.py`)**: At the exact rank-0-broadcast step crossing `teacher_stop_frac` (e.g. `0.65`), tears down Stage-1 DataLoader workers, frees dropped teacher GPU weights, calls `_prewarm_stage2_caches()` (clears stale Stage-1 static/mask/RoPE caches and eagerly pre-extends all 2D/3D `SIRENPositionalEmbeddingND.grid_cache` + `L_cache_per_axis` buffers to Stage-2 shape under `force_eager`), builds `loader_post_drop` (`DistributedSampler` with distinct `seed_offset=62674`), raises regional Dynamo limits (`min_limit=128, min_accum=1024`), auto-disables `static_graph` if `stage2_grad_accum > 1` (`no_sync()` safety), and pauses `time_budget_sec` across the single Stage-2 shape compile step so WSD cosine decay stays smooth with zero progress jump (`pure_train_sec` fair; `stage2_compile_sec` & `total_wall_sec` logged honestly).
+- **Verified 2-GPU Blackwell DDP Measurements (`eff_bs=8`, `Muon+conv1x1`, `WSD`, `fast_multi_swa85`, `s8=0.5`, `stop=0.65`, `features_only=1`, real `train_distill_v2_clips.json`, mid-Stage-2 DAVIS-17 val)**:
+
+| Model | Host (2G) | Stage-2 Step-Up | S1 VRAM / `c/s` (`768` teacher) | **S2 Peak VRAM** | **S2 Steady `c/s`** | S2 Compile (Cold / Warm) | S2 Ongoing Recompiles | NaNs |
+|---|---|---|---|---|---|---|---|---|
+| `vid_hhha_st_heavy_128m` | `cashew` | `448×768`, `T=8`, `bs=4×1` | `65.1G` / `6.69 c/s` | `84.14G` (`12G` free) | **`5.49 c/s`** | `312.4s` / **`48.9s`** | **`0`** (incl. post-val!) | **`0`** |
+| `vid_hhha_st_heavy_128m` | `cashew` | `448×768`, `T=8`, **`bs=2×2`** | `64.9G` / `6.75 c/s` | **`64.87G`** (`31G` free) | **`5.34 c/s`** | `301.2s` | **`0`** | **`0`** |
+| `vid_hhha_st_heavy_128m` | `cashew` | `384×640`, **`T=12`**, **`bs=2×2`** | `64.9G` / `6.67 c/s` | **`64.87G`** (`31G` free) | **`5.03 c/s`** (`60.4 fps`) | `290.5s` | **`0`** | **`0`** |
+| `vid_vit5_hhha_3d_iso_128m` | `work` | `448×768`, `T=8`, **`bs=4×1`** | `52.0G` / `8.00 c/s` | **`65.55G`** (`30G` free) | **`6.75 c/s`** | `234.7s` | **`0`** (incl. post-val!) | **`0`** |
+| `vid_vit5_hhha_3d_iso_128m` | `work` | `384×640`, **`T=12`**, **`bs=4×1`** | `52.0G` / `7.94 c/s` | **`69.75G`** (`26G` free) | **`6.68 c/s`** (`80.2 fps`) | `216.1s` | **`0`** (incl. post-val!) | **`0`** |
+
+- **Round-11 Launch Recommendation**:
+  - For **`vid_hhha_st_heavy_128m`** (and `vid_hhha_v2_rope_128m` / `vid_vit5_s8_hhha_128m`): use `--stage2-batch-size 2 --stage2-grad-accum 2` (or `bs=4×1` on `96G` for `448×768` at `84.1G`) — `bs=2×2` keeps peak VRAM flat at **`64.9G`** (`-19.3G` vs `bs=4×1`) with only `-2.7%` throughput delta (`5.34` vs `5.49 c/s`) and safely supports `T=12` (`5.03 c/s`, `64.9G`)!
+  - For **`vid_vit5_hhha_3d_iso_128m`** (and `vid_vit5_hhha_wide_iso_128m`): run full **`bs=4×1`** directly for BOTH `448×768` (`65.55G`, `6.75 c/s`) and `T=12` (`69.75G`, `6.68 c/s`) with `DDP(static_graph=True)` and `26–30G` VRAM headroom!
+
+### 6.3 Decoupled `--muon-wd` vs `--adamw-wd` + `--muon-momentum` + `--muon-include-conv1x1`
+- Exposed cleanly via CLI and YAML in `src/train_distill.py` & `src/optim/muon.py`, logged explicitly in the startup Muon partition banner and `summary.json` (`adamw_wd`, `muon_wd`, `muon_momentum`, `muon_include_conv1x1`), and unit-tested for exact per-group weight decay & momentum separation (including `muon_wd=0.0` vs `adamw_wd>0`, `no_wd=0.0`, and `0.0` momentum bleed into Aux-AdamW).
+- Added Wave-11 per-architecture configs: `configs/{vid_hhha_v2_rope_128m,vid_vit5_s8_hhha_128m,vid_vit5_hhha_wide_iso_128m}.yaml` (all verified in `test_distill_stack.py`, `24/24` PASS).

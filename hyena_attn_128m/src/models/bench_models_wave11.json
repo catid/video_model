@@ -1,0 +1,276 @@
+{
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "torch_version": "2.14.0+cu132",
+  "models": {
+    "vid_hhha_v2_rope_128m": {
+      "supports_streaming": true,
+      "params": {
+        "total_m": 127.941,
+        "backbone_m": 113.336,
+        "neck_m": 2.076,
+        "propagator_m": 8.975,
+        "mask_enc_dec_m": 3.554
+      },
+      "train_384x640_b2_t8_k3": {
+        "status": "ok",
+        "batch_size": 2,
+        "clip_T": 8,
+        "num_objects": 3,
+        "step_ms": 748.61,
+        "clips_per_sec": 2.67,
+        "peak_vram_gb": 52.83
+      },
+      "resolutions": {
+        "384x640": {
+          "hw": "384x640",
+          "clip_T": 8,
+          "clip_ms_per_frame": 12.36,
+          "clip_fps": 80.93,
+          "clip_peak_vram_mb": 2200.5,
+          "stream_ms_per_frame": 32.96,
+          "stream_fps": 30.34,
+          "stream_peak_vram_mb": 1630.3,
+          "backbone_state_mb_bf16": 260.68,
+          "mem_state_mb_per_obj_bf16": 6.09,
+          "total_state_mb_k1_bf16": 266.78,
+          "stream_uncached_ms_per_frame": 42.69,
+          "stream_uncached_fps": 23.43,
+          "static_cache_speedup": 1.3
+        },
+        "480x854": {
+          "hw": "480x854",
+          "clip_T": 8,
+          "clip_ms_per_frame": 19.6,
+          "clip_fps": 51.01,
+          "clip_peak_vram_mb": 3502.6,
+          "stream_ms_per_frame": 34.2,
+          "stream_fps": 29.24,
+          "stream_peak_vram_mb": 2173.7,
+          "backbone_state_mb_bf16": 438.57,
+          "mem_state_mb_per_obj_bf16": 10.28,
+          "total_state_mb_k1_bf16": 448.85
+        },
+        "1080x1920": {
+          "hw": "1080x1920",
+          "stream_ms_per_frame": 145.67,
+          "stream_fps": 6.86,
+          "stream_peak_vram_mb": 7236.3,
+          "backbone_state_mb_bf16": 2210.48,
+          "mem_state_mb_per_obj_bf16": 51.8,
+          "total_state_mb_k1_bf16": 2262.28
+        }
+      },
+      "train_448x768_b2_t8_k3": {
+        "status": "ok",
+        "batch_size": 2,
+        "clip_T": 8,
+        "num_objects": 3,
+        "step_ms": 1134.99,
+        "clips_per_sec": 1.76,
+        "peak_vram_gb": 74.08
+      },
+      "train_regional_384x640_b4_t8_k3": {
+        "status": "ok",
+        "batch_size": 4,
+        "clip_T": 8,
+        "num_objects": 3,
+        "compiled_regions": 36,
+        "warmup_sec": 308.1,
+        "steady_recompiles": 0,
+        "step_ms": 922.06,
+        "clips_per_sec_1gpu": 4.34,
+        "est_clips_per_sec_4gpu": 17.35,
+        "peak_vram_gb": 58.89
+      },
+      "mose_k20_480x854": {
+        "status": "ok",
+        "hw": "480x854",
+        "K": 20,
+        "stream_ms_per_frame": 72.58,
+        "stream_fps": 13.78,
+        "peak_vram_gb": 3.55,
+        "mem_state_mb_total": 205.66
+      }
+    },
+    "vid_vit5_s8_hhha_128m": {
+      "supports_streaming": true,
+      "params": {
+        "total_m": 128.135,
+        "backbone_m": 113.442,
+        "neck_m": 2.163,
+        "propagator_m": 8.975,
+        "mask_enc_dec_m": 3.554
+      },
+      "train_384x640_b2_t8_k3": {
+        "status": "ok",
+        "batch_size": 2,
+        "clip_T": 8,
+        "num_objects": 3,
+        "step_ms": 732.64,
+        "clips_per_sec": 2.73,
+        "peak_vram_gb": 51.48
+      },
+      "resolutions": {
+        "384x640": {
+          "hw": "384x640",
+          "clip_T": 8,
+          "clip_ms_per_frame": 12.38,
+          "clip_fps": 80.77,
+          "clip_peak_vram_mb": 1960.5,
+          "stream_ms_per_frame": 33.0,
+          "stream_fps": 30.3,
+          "stream_peak_vram_mb": 1644.5,
+          "backbone_state_mb_bf16": 262.35,
+          "mem_state_mb_per_obj_bf16": 6.09,
+          "total_state_mb_k1_bf16": 268.44,
+          "stream_uncached_ms_per_frame": 43.39,
+          "stream_uncached_fps": 23.05,
+          "static_cache_speedup": 1.31
+        },
+        "480x854": {
+          "hw": "480x854",
+          "clip_T": 8,
+          "clip_ms_per_frame": 19.65,
+          "clip_fps": 50.88,
+          "clip_peak_vram_mb": 2751.8,
+          "stream_ms_per_frame": 33.71,
+          "stream_fps": 29.66,
+          "stream_peak_vram_mb": 2184.8,
+          "backbone_state_mb_bf16": 441.03,
+          "mem_state_mb_per_obj_bf16": 10.28,
+          "total_state_mb_k1_bf16": 451.31
+        },
+        "1080x1920": {
+          "hw": "1080x1920",
+          "stream_ms_per_frame": 148.01,
+          "stream_fps": 6.76,
+          "stream_peak_vram_mb": 7307.4,
+          "backbone_state_mb_bf16": 2219.5,
+          "mem_state_mb_per_obj_bf16": 51.8,
+          "total_state_mb_k1_bf16": 2271.29
+        }
+      },
+      "train_448x768_b2_t8_k3": {
+        "status": "ok",
+        "batch_size": 2,
+        "clip_T": 8,
+        "num_objects": 3,
+        "step_ms": 1114.6,
+        "clips_per_sec": 1.79,
+        "peak_vram_gb": 71.82
+      },
+      "train_regional_384x640_b4_t8_k3": {
+        "status": "ok",
+        "batch_size": 4,
+        "clip_T": 8,
+        "num_objects": 3,
+        "compiled_regions": 29,
+        "warmup_sec": 298.2,
+        "steady_recompiles": 0,
+        "step_ms": 876.95,
+        "clips_per_sec_1gpu": 4.56,
+        "est_clips_per_sec_4gpu": 18.24,
+        "peak_vram_gb": 57.16
+      },
+      "mose_k20_480x854": {
+        "status": "ok",
+        "hw": "480x854",
+        "K": 20,
+        "stream_ms_per_frame": 71.95,
+        "stream_fps": 13.9,
+        "peak_vram_gb": 3.54,
+        "mem_state_mb_total": 205.66
+      }
+    },
+    "vid_vit5_hhha_wide_iso_128m": {
+      "supports_streaming": true,
+      "params": {
+        "total_m": 128.521,
+        "backbone_m": 110.403,
+        "neck_m": 5.588,
+        "propagator_m": 8.975,
+        "mask_enc_dec_m": 3.554
+      },
+      "train_384x640_b2_t8_k3": {
+        "status": "ok",
+        "batch_size": 2,
+        "clip_T": 8,
+        "num_objects": 3,
+        "step_ms": 526.03,
+        "clips_per_sec": 3.8,
+        "peak_vram_gb": 34.91
+      },
+      "resolutions": {
+        "384x640": {
+          "hw": "384x640",
+          "clip_T": 8,
+          "clip_ms_per_frame": 10.07,
+          "clip_fps": 99.35,
+          "clip_peak_vram_mb": 1373.9,
+          "stream_ms_per_frame": 23.54,
+          "stream_fps": 42.48,
+          "stream_peak_vram_mb": 1356.3,
+          "backbone_state_mb_bf16": 165.57,
+          "mem_state_mb_per_obj_bf16": 6.09,
+          "total_state_mb_k1_bf16": 171.66,
+          "stream_uncached_ms_per_frame": 30.1,
+          "stream_uncached_fps": 33.23,
+          "static_cache_speedup": 1.28
+        },
+        "480x854": {
+          "hw": "480x854",
+          "clip_T": 8,
+          "clip_ms_per_frame": 14.16,
+          "clip_fps": 70.62,
+          "clip_peak_vram_mb": 1788.2,
+          "stream_ms_per_frame": 24.81,
+          "stream_fps": 40.31,
+          "stream_peak_vram_mb": 1712.0,
+          "backbone_state_mb_bf16": 278.93,
+          "mem_state_mb_per_obj_bf16": 10.28,
+          "total_state_mb_k1_bf16": 289.21
+        },
+        "1080x1920": {
+          "hw": "1080x1920",
+          "stream_ms_per_frame": 106.67,
+          "stream_fps": 9.37,
+          "stream_peak_vram_mb": 4926.4,
+          "backbone_state_mb_bf16": 1402.19,
+          "mem_state_mb_per_obj_bf16": 51.8,
+          "total_state_mb_k1_bf16": 1453.99
+        }
+      },
+      "train_448x768_b2_t8_k3": {
+        "status": "ok",
+        "batch_size": 2,
+        "clip_T": 8,
+        "num_objects": 3,
+        "step_ms": 818.59,
+        "clips_per_sec": 2.44,
+        "peak_vram_gb": 48.7
+      },
+      "train_regional_384x640_b4_t8_k3": {
+        "status": "ok",
+        "batch_size": 4,
+        "clip_T": 8,
+        "num_objects": 3,
+        "compiled_regions": 19,
+        "warmup_sec": 208.1,
+        "steady_recompiles": 0,
+        "step_ms": 691.59,
+        "clips_per_sec_1gpu": 5.78,
+        "est_clips_per_sec_4gpu": 23.14,
+        "peak_vram_gb": 40.6
+      },
+      "mose_k20_480x854": {
+        "status": "ok",
+        "hw": "480x854",
+        "K": 20,
+        "stream_ms_per_frame": 62.47,
+        "stream_fps": 16.01,
+        "peak_vram_gb": 3.13,
+        "mem_state_mb_total": 205.66
+      }
+    }
+  }
+}

@@ -181,6 +181,29 @@ class _VisionFeaturesOnlyRunner(nn.Module):
         return self.neck_no_pe(backbone_out.intermediate_hidden_states)
 
 
+class _VisionFeaturesWithS8Runner(nn.Module):
+    """Compilable thin wrapper returning `(fpn_4, fpn_8, fpn_16, s1)` with zero extra backbone FLOPs.
+
+    `s1 = conv_s1(fpn_8)` is SAM 2.1's 64-channel 1/8 high-res mask-decoder projection (`1x1` conv).
+    """
+
+    def __init__(self, sam2_model: Sam2VideoModel) -> None:
+        super().__init__()
+        self.backbone = sam2_model.vision_encoder.backbone
+        self.neck_no_pe = _VisionNeckNoPE(
+            sam2_model.vision_encoder.neck, sam2_model.vision_encoder.num_feature_levels
+        )
+        self.conv_s1 = sam2_model.mask_decoder.conv_s1
+
+    def forward(
+        self, pixel_values: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        backbone_out = self.backbone(pixel_values)
+        fpn_4, fpn_8, fpn_16 = self.neck_no_pe(backbone_out.intermediate_hidden_states)
+        s1 = self.conv_s1(fpn_8)
+        return fpn_4, fpn_8, fpn_16, s1
+
+
 class _MemoryEncoderNoPE(nn.Module):
     """Compilable SAM 2.1 MemoryEncoder without inline BF16 sine-PE generation."""
 
@@ -225,6 +248,7 @@ class Sam2VideoTeacher(nn.Module):
 
     feature_dims: Tuple[int, int, int] = TEACHER_FEATURE_DIMS
     mem_feature_dim: int = 256
+    s8_feature_dim: int = 64
 
     def __init__(
         self,
@@ -241,6 +265,7 @@ class Sam2VideoTeacher(nn.Module):
         local_files_only: bool = False,
         cache_dir: Optional[str] = None,
         use_streaming_ptr_scale: bool = False,
+        return_high_res_s8: bool = False,
     ) -> None:
         super().__init__()
         self.model_id = str(model_id)
@@ -253,6 +278,7 @@ class Sam2VideoTeacher(nn.Module):
         self.compile_mode = compile_mode
         self.compile_full_video_modules = bool(compile_full_video_modules)
         self.use_streaming_ptr_scale = bool(use_streaming_ptr_scale)
+        self.return_high_res_s8 = bool(return_high_res_s8)
 
         load_kwargs: Dict[str, Any] = {
             "dtype": dtype,
@@ -280,6 +306,7 @@ class Sam2VideoTeacher(nn.Module):
 
         self.hidden_dim: int = int(self.model.hidden_dim)
         self.mem_dim: int = int(self.model.mem_dim)
+        self.s8_feature_dim: int = int(self.model.mask_decoder.conv_s1.out_channels)
         self.num_maskmem: int = int(self.model.num_maskmem)
         self.max_object_pointers: int = int(self.model.config.max_object_pointers_in_encoder)
         self._multimask_for_tracking: bool = bool(
@@ -297,6 +324,7 @@ class Sam2VideoTeacher(nn.Module):
         # Vision & memory runners (eager by default; optionally compiled via torch.compile)
         self._vision_fpn_runner: nn.Module = _VisionFPNRunner(self.model)
         self._vision_feat_only_runner: nn.Module = _VisionFeaturesOnlyRunner(self.model)
+        self._vision_feat_with_s8_runner: nn.Module = _VisionFeaturesWithS8Runner(self.model)
         self._memory_encoder_fn: Any = _MemoryEncoderNoPE(self.model.memory_encoder)
 
         if compile_mode is not None:
@@ -334,6 +362,9 @@ class Sam2VideoTeacher(nn.Module):
         )
         self._vision_feat_only_runner = torch.compile(
             _VisionFeaturesOnlyRunner(self.model), mode=mode, dynamic=dynamic
+        )
+        self._vision_feat_with_s8_runner = torch.compile(
+            _VisionFeaturesWithS8Runner(self.model), mode=mode, dynamic=dynamic
         )
         if compile_video_modules:
             self._memory_encoder_fn = torch.compile(
@@ -625,16 +656,21 @@ class Sam2VideoTeacher(nn.Module):
         images: torch.Tensor,
         *,
         target_feat_sizes: Optional[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]] = None,
+        return_high_res_s8: Optional[bool] = None,
     ) -> Dict[str, torch.Tensor]:
         """Batched image-encoder multi-scale feature extraction (`[B*T]` frames in one shot).
 
         Args:
             images: `[B, T, 3, H, W]` (or `[N, 3, H, W]`) ImageNet-normalized tensor.
             target_feat_sizes: Optional exact `((H4, W4), (H8, W8), (H16, W16))` sizes.
+            return_high_res_s8: If True (or `self.return_high_res_s8` is True), also emit
+                `"high_res_s8"` (`conv_s1(fpn_8)`, `[B, T, 64, H8, W8]`) with zero extra
+                vision backbone FLOPs. Defaults to `None` (uses `self.return_high_res_s8`,
+                which defaults to `False` for 100% backward-compatible dict keys).
 
         Returns:
-            Dict `{feat_4, feat_8, feat_16}` with shapes `[B, T, 256, Hs, Ws]`
-            (or `[N, 256, Hs, Ws]` if 4D input was given).
+            Dict `{feat_4, feat_8, feat_16}` (plus optional `high_res_s8`) with shapes
+            `[B, T, C, Hs, Ws]` (or `[N, C, Hs, Ws]` if 4D input was given).
         """
         is_4d = images.ndim == 4
         if is_4d:
@@ -649,11 +685,13 @@ class Sam2VideoTeacher(nn.Module):
             raise ValueError(f"Expected 3 RGB channels, got {c}")
         ht, wt = self._resolve_teacher_hw(h, w)
         sz4, sz8, sz16 = target_feat_sizes or _resolve_default_feat_sizes(h, w)
+        emit_s8 = self.return_high_res_s8 if return_high_res_s8 is None else bool(return_high_res_s8)
 
         x_all = images_5d.reshape(b * t, 3, h, w)
         f4_chunks: List[torch.Tensor] = []
         f8_chunks: List[torch.Tensor] = []
         f16_chunks: List[torch.Tensor] = []
+        s8_chunks: List[torch.Tensor] = []
         chunk_sz = self._effective_vision_chunk_size(ht, wt)
 
         for start in range(0, b * t, chunk_sz):
@@ -662,7 +700,11 @@ class Sam2VideoTeacher(nn.Module):
             )
             if (h, w) != (ht, wt):
                 x_c = _resize_4d(x_c, (ht, wt), antialias=False)
-            fpn_4, fpn_8, fpn_16 = self._vision_feat_only_runner(x_c)
+            if emit_s8:
+                fpn_4, fpn_8, fpn_16, s1 = self._vision_feat_with_s8_runner(x_c)
+                s8_chunks.append(_resize_4d(s1, sz8))
+            else:
+                fpn_4, fpn_8, fpn_16 = self._vision_feat_only_runner(x_c)
             f4_chunks.append(_resize_4d(fpn_4, sz4))
             f8_chunks.append(_resize_4d(fpn_8, sz8))
             f16_chunks.append(_resize_4d(fpn_16, sz16))
@@ -676,7 +718,13 @@ class Sam2VideoTeacher(nn.Module):
             feat_8 = feat_8.view(b, t, self.hidden_dim, sz8[0], sz8[1])
             feat_16 = feat_16.view(b, t, self.hidden_dim, sz16[0], sz16[1])
 
-        return {"feat_4": feat_4, "feat_8": feat_8, "feat_16": feat_16}
+        out: Dict[str, torch.Tensor] = {"feat_4": feat_4, "feat_8": feat_8, "feat_16": feat_16}
+        if emit_s8:
+            high_res_s8 = torch.cat(s8_chunks, dim=0)
+            if not is_4d:
+                high_res_s8 = high_res_s8.view(b, t, self.s8_feature_dim, sz8[0], sz8[1])
+            out["high_res_s8"] = high_res_s8
+        return out
 
     forward_features_only = extract_features
 
@@ -693,6 +741,7 @@ class Sam2VideoTeacher(nn.Module):
         return_mem_features: bool = True,
         target_feat_sizes: Optional[Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]] = None,
         valid_objects: Optional[torch.Tensor] = None,
+        return_high_res_s8: Optional[bool] = None,
     ) -> Dict[str, torch.Tensor]:
         """Run full open-world video segmentation propagation + multi-scale feature extraction.
 
@@ -1037,6 +1086,12 @@ class Sam2VideoTeacher(nn.Module):
             result["feat_4"] = feat_4
             result["feat_8"] = feat_8
             result["feat_16"] = feat_16
+            emit_s8 = self.return_high_res_s8 if return_high_res_s8 is None else bool(return_high_res_s8)
+            if emit_s8:
+                s8_aligned = _resize_4d(
+                    s1_bt.reshape(b * t, self.s8_feature_dim, ht // 8, wt // 8), sz8
+                ).view(b, t, self.s8_feature_dim, sz8[0], sz8[1])
+                result["high_res_s8"] = s8_aligned
 
         if out_mem_feat_16 is not None:
             mem_feat_aligned = _resize_4d(
@@ -1098,6 +1153,7 @@ def build_teacher(
     compile_full_video_modules: bool = False,
     local_files_only: Optional[bool] = None,
     cache_dir: Optional[str] = None,
+    return_high_res_s8: bool = False,
 ) -> Sam2VideoTeacher:
     """Factory helper for constructing a frozen `Sam2VideoTeacher`."""
     if local_files_only is None:
@@ -1114,4 +1170,5 @@ def build_teacher(
         compile_full_video_modules=compile_full_video_modules,
         local_files_only=local_files_only,
         cache_dir=cache_dir,
+        return_high_res_s8=return_high_res_s8,
     )

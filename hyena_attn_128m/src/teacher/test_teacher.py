@@ -469,3 +469,38 @@ def test_cache_dir_hf_home_normalization() -> None:
     )
     assert t.feature_dims == (256, 256, 256)
     assert t.teacher_device == torch.device("cpu")
+
+
+def test_high_res_s8_opt_in_and_exact_parity(teacher_512: Sam2VideoTeacher) -> None:
+    """Verify opt-in SAM-2.1 high-res `s8` (`conv_s1(fpn_8)`, 64ch @ 1/8) is backward-compatible & exact."""
+    b, t, k, h, w = 2, 4, 2, 384, 640
+    images, pm, hp, vo = _make_synthetic_clip(b=b, t=t, k=k, h=h, w=w, seed=777)
+
+    # 1. Default extract_features() & forward() MUST preserve exact legacy keys (no high_res_s8)
+    out_def = teacher_512.extract_features(images)
+    assert set(out_def.keys()) == {"feat_4", "feat_8", "feat_16"}
+    out_fwd_def = teacher_512(images, pm, hp, vo)
+    assert "high_res_s8" not in out_fwd_def
+
+    # 2. Opt-in return_high_res_s8=True emits exact [B, T, 64, H/8, W/8] finite tensor
+    assert teacher_512.s8_feature_dim == 64
+    out_s8 = teacher_512.extract_features(images, return_high_res_s8=True)
+    assert set(out_s8.keys()) == {"feat_4", "feat_8", "feat_16", "high_res_s8"}
+    assert out_s8["high_res_s8"].shape == (b, t, 64, h // 8, w // 8)
+    assert torch.isfinite(out_s8["high_res_s8"]).all()
+    assert not out_s8["high_res_s8"].is_inference()
+    assert not out_s8["high_res_s8"].requires_grad
+
+    # 3. Exact parity between extract_features(return_high_res_s8=True) and forward(return_high_res_s8=True)
+    out_fwd_s8 = teacher_512(images, pm, hp, vo, return_high_res_s8=True)
+    assert "high_res_s8" in out_fwd_s8
+    assert out_fwd_s8["high_res_s8"].shape == (b, t, 64, h // 8, w // 8)
+    cos = F.cosine_similarity(
+        out_s8["high_res_s8"].float().flatten(),
+        out_fwd_s8["high_res_s8"].float().flatten(),
+        dim=0,
+    ).item()
+    assert cos > 0.9999, f"extract_features vs forward high_res_s8 cosine mismatch: {cos:.6f}"
+    # 4D input also returns [N, 64, H/8, W/8]
+    out_4d = teacher_512.extract_features(images[:, 0], return_high_res_s8=True)
+    assert out_4d["high_res_s8"].shape == (b, 64, h // 8, w // 8)

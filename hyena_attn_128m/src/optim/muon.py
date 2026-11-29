@@ -61,6 +61,7 @@ _DEFAULT_MUON_EXCLUDE_TOKENS: Tuple[str, ...] = (
     "freq",
     "omega",
     "projectors.",
+    "s8_projector.",
 )
 
 # Default name tokens excluded from AdamW weight decay (100% parity with train_distill.py)
@@ -136,7 +137,7 @@ def is_muon_parameter(
     if any(tok in full_name for tok in exclude_tokens):
         return False
     # Exclude top-level `head.` / `stem.` prefixes too
-    if full_name.startswith(("head.", "stem.", "out_head.", "aux_head.", "projectors.", "aux_projectors.")):
+    if full_name.startswith(("head.", "stem.", "out_head.", "aux_head.", "projectors.", "aux_projectors.", "s8_projector.")):
         return False
     # SIREN implicit filter generator MLPs (`32x32`, `sin(omega * Wx + b)`) are sensitive to
     # frequency initialization; keep them on AdamW by default unless explicitly opted in.
@@ -165,6 +166,7 @@ def build_muon_param_groups(
     student: nn.Module,
     projectors: Optional[nn.Module] = None,
     aux_projectors: Optional[nn.Module] = None,
+    s8_projector: Optional[nn.Module] = None,
     *,
     lr: float = 5.0e-4,
     muon_lr: Optional[float] = None,
@@ -187,6 +189,8 @@ def build_muon_param_groups(
     Every group stores `base_lr`, `use_muon`, and `is_projector` so wall-clock LR schedulers
     (Cosine & WSD) scale Muon and AdamW learning rates synchronously.
     """
+    if not (0.0 <= float(muon_momentum) < 1.0):
+        raise ValueError(f"muon_momentum must be in [0, 1), got {muon_momentum}")
     eff_muon_lr = float(lr) if muon_lr is None else float(muon_lr)
     eff_muon_wd = float(weight_decay) if muon_weight_decay is None else float(muon_weight_decay)
 
@@ -212,7 +216,11 @@ def build_muon_param_groups(
             g_wd = 0.0 if _is_no_weight_decay_param(name, param) else float(weight_decay)
             adamw_buckets.setdefault((g_lr, g_wd, False), []).append(param)
 
-    for proj_mod, prefix in ((projectors, "projectors."), (aux_projectors, "aux_projectors.")):
+    for proj_mod, prefix in (
+        (projectors, "projectors."),
+        (aux_projectors, "aux_projectors."),
+        (s8_projector, "s8_projector."),
+    ):
         if proj_mod is None:
             continue
         for name, param in proj_mod.named_parameters():
@@ -487,6 +495,7 @@ def build_muon_optimizer(
     student: nn.Module,
     projectors: Optional[nn.Module] = None,
     aux_projectors: Optional[nn.Module] = None,
+    s8_projector: Optional[nn.Module] = None,
     *,
     lr: float = 5.0e-4,
     muon_lr: Optional[float] = None,
@@ -508,6 +517,7 @@ def build_muon_optimizer(
         student=student,
         projectors=projectors,
         aux_projectors=aux_projectors,
+        s8_projector=s8_projector,
         lr=lr,
         muon_lr=muon_lr,
         weight_decay=weight_decay,

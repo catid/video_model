@@ -1,0 +1,33 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_vit5_hhha_wide_iso_128m (128.52M params)
+# Wave-11 Wide Isotropic Video ViT-5: D=896, depth=12, heads=14, 4 regs, 3x HHHA (hidden=2560).
+# Measured on acorn (2x RTX PRO 6000 Server Ed, 384x640, T=8, K=3, Muon+conv1x1, Regional Compile):
+#   2G DDP (B=4x2=8, ckpt=0):  724.9 ms/step (11.04 clips/s, 42.04 GB VRAM, 0 recompiles)
+#   1080p streaming: 9.37 FPS (4.93 GB), MOSE K=20 480p: 16.01 FPS (3.13 GB)
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_vit5_hhha_wide_iso_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

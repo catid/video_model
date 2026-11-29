@@ -1,0 +1,439 @@
+# Round 11 Wave Manifest — Wave-11 Structural Architectures + Zero-FLOP s8 KD + Stage-2 448x768/T=12 Step-Up + Decoupled WD (#330)
+# - All 8 canonical 2-GPU slots / 16 Blackwell GPUs launched simultaneously with strict hardware-tier matching.
+# - Dataset: train_distill_v2_clips.json (dataset-2026.11.27.71, 29,460 clips, dataset_weights: null -> recommended).
+# - Fixed pure-training budget: 2700s (45 min, Stage-2 runs pause budget clock for their 1-time S2 compile), val_every_sec=900, --final-full-eval.
+# - Common base: 384x640 SAM-2.1 Large features_only=true, logit=0, stop=0.65, optimizer=muon, muon_include_conv1x1=true,
+#   cosWSD(0.35, min_lr_ratio=0.01), drop_path=0.05, regional compile, --ema-mode fast_multi_swa85, HF_HUB_OFFLINE=1.
+
+waves:
+  round11:
+    # =========================================================================
+    # Group r11_arch_server (2x IDENTICAL server_2g slots)
+    # 1-Var Wave-11 Architecture Showdown vs R9 acorn_a (61.13%) & cashew_a (59.67%)
+    # =========================================================================
+    - run_id: r11_hhha_v2_rope_srv
+      group: r11_arch_server
+      slot: acorn_a
+      arch: vid_hhha_v2_rope_128m
+      config: configs/vid_hhha_v2_rope_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.05
+          muon_weight_decay: 0.05
+          muon_include_conv1x1: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+
+    - run_id: r11_vit5_s8_hhha_srv
+      group: r11_arch_server
+      slot: cashew_a
+      arch: vid_vit5_s8_hhha_128m
+      config: configs/vid_vit5_s8_hhha_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.05
+          muon_weight_decay: 0.05
+          muon_include_conv1x1: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+
+    # =========================================================================
+    # Group r11_arch_ws (1x ws_2g slot)
+    # Ultra-Fast Wide Isotropic ViT-5 (D=896, L=12, 11.04 c/s) vs R8/R9/R10 work_a
+    # =========================================================================
+    - run_id: r11_vit5_wide_iso_ws
+      group: r11_arch_ws
+      slot: work_a
+      arch: vid_vit5_hhha_wide_iso_128m
+      config: configs/vid_vit5_hhha_wide_iso_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.05
+          muon_weight_decay: 0.05
+          muon_include_conv1x1: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+
+    # =========================================================================
+    # Group r11_recipe_maxq (5x IDENTICAL maxq_2g slots)
+    # 1-Var s8 KD, Stage-2 448x768, Stage-2 T=12, Decoupled WD, and Full Wave-11 Synergy!
+    # =========================================================================
+    - run_id: r11_hhha_s8kd_maxq
+      group: r11_recipe_maxq
+      slot: foureyes_a
+      arch: vid_hhha_st_heavy_128m
+      config: configs/vid_hhha_st_heavy_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_s8_weight: 0.5
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+
+    - run_id: r11_hhha_s2res448_maxq
+      group: r11_recipe_maxq
+      slot: foureyes_b
+      arch: vid_hhha_st_heavy_128m
+      config: configs/vid_hhha_st_heavy_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          stage2_img_size: [448, 768]
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          stage2_batch_size: 2
+          stage2_grad_accum: 2
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+
+    - run_id: r11_hhha_s2t12_maxq
+      group: r11_recipe_maxq
+      slot: ripper_a
+      arch: vid_hhha_st_heavy_128m
+      config: configs/vid_hhha_st_heavy_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          stage2_num_frames: 12
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          stage2_batch_size: 2
+          stage2_grad_accum: 2
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+
+    - run_id: r11_hhha_decoupled_wd_maxq
+      group: r11_recipe_maxq
+      slot: ripper_b
+      arch: vid_hhha_st_heavy_128m
+      config: configs/vid_hhha_st_heavy_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 7.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.05
+          muon_weight_decay: 0.005
+          muon_include_conv1x1: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true
+
+    - run_id: r11_vit5_s8_combo_maxq
+      group: r11_recipe_maxq
+      slot: loki_a
+      arch: vid_vit5_s8_hhha_128m
+      config: configs/vid_vit5_s8_hhha_128m.yaml
+      train_manifest: /home/catid/distill_vos_env/data/manifests/train_distill_v2_clips.json
+      time_budget_sec: 2700
+      val_every_sec: 900
+      ema_mode: fast_multi_swa85
+      final_full_eval: true
+      overrides:
+        data:
+          dataset_weights: null
+          stage2_img_size: [448, 768]
+        model:
+          drop_path_rate: 0.05
+        teacher:
+          enabled: true
+          model_id: facebook/sam2.1-hiera-large
+          teacher_hw: [384, 640]
+          features_only: true
+          compile_mode: default
+        loss:
+          gt_weight: 1.5
+          feat_weight: 2.5
+          feat_schedule: cosine
+          feat_min_ratio: 0.20
+          logit_weight: 0.0
+          affinity_weight: 0.25
+          teacher_s8_weight: 0.5
+          teacher_stop_frac: 0.65
+        train:
+          optimizer: muon
+          lr: 4.5e-4
+          muon_lr: 1.8e-3
+          weight_decay: 0.01
+          muon_weight_decay: 0.01
+          muon_include_conv1x1: true
+          lr_schedule: wsd
+          wsd_decay_frac: 0.35
+          wsd_decay_type: cosine
+          min_lr_ratio: 0.01
+          batch_size: 4
+          grad_accum: 1
+          stage1_batch_size: 4
+          stage1_grad_accum: 1
+          stage2_batch_size: 2
+          stage2_grad_accum: 2
+          compile_mode: default
+          compile_scope: regional
+        ddp:
+          static_graph: true
+        ema:
+          enabled: true

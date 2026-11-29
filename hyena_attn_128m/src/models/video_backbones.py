@@ -97,6 +97,9 @@ class VideoHybridPyramidBackbone(nn.Module):
         grad_checkpointing: bool = False,
         ref_hw: Tuple[int, int] = (384, 640),
         ref_t: int = 8,
+        mlp_ratio: float = 4.0,
+        use_swiglu: bool = False,
+        use_hyena_qk_norm: bool = False,
     ) -> None:
         super().__init__()
         if len(dims) != 4 or len(num_heads) != 4 or len(stage_patterns) != 4:
@@ -144,10 +147,12 @@ class VideoHybridPyramidBackbone(nn.Module):
                             omega_hw=omega_hw,
                             window_t=self.window_t,
                             omega_t=4.0,
-                            mlp_ratio=4.0,
+                            mlp_ratio=mlp_ratio,
                             fft_backend=fft_backend,
                             drop_path=dp,
                             allow_fused_small=True,
+                            use_qk_norm=use_hyena_qk_norm,
+                            use_swiglu=use_swiglu,
                         )
                     )
                 elif tok == "A_st":
@@ -159,8 +164,9 @@ class VideoHybridPyramidBackbone(nn.Module):
                             window_t=self.window_t,
                             kv_stride=kv_stride,
                             num_registers=0,
-                            mlp_ratio=4.0,
+                            mlp_ratio=mlp_ratio,
                             drop_path=dp,
+                            use_swiglu=use_swiglu,
                         )
                     )
                 elif tok == "H_3d":
@@ -503,6 +509,9 @@ class VideoViT5ConvStemBackbone(nn.Module):
         film_pattern_indices: Sequence[int] = (),
         film_hidden_dim: int = 64,
         use_hyena_qk_norm: bool = False,
+        stem_type: str = "conv",
+        stage_depths: Tuple[int, int] = (1, 1),
+        use_swiglu: bool = False,
     ) -> None:
         super().__init__()
         pattern = tuple(str(tok) for tok in block_pattern)
@@ -513,9 +522,16 @@ class VideoViT5ConvStemBackbone(nn.Module):
         reg_side = int(round(num_registers**0.5))
         if num_registers > 0 and reg_side * reg_side != num_registers:
             raise ValueError(f"num_registers must be a perfect square (e.g. 4), got {num_registers}")
+        if stem_type not in ("conv", "hyena"):
+            raise ValueError(f"Unsupported stem_type={stem_type!r}; expected 'conv' or 'hyena'")
+        d4, d8 = int(stage_depths[0]), int(stage_depths[1])
+        if d4 < 1 or d8 < 1:
+            raise ValueError(f"stage_depths must be >= 1, got {stage_depths}")
 
         c4, c8 = int(stem_dims[0]), int(stem_dims[1])
         self.stem_dims = (c4, c8)
+        self.stem_type = stem_type
+        self.stage_depths = (d4, d8)
         self.dim = int(dim)
         self.out_channels = (c4, c8, self.dim)
         self.depth = int(depth)
@@ -526,53 +542,78 @@ class VideoViT5ConvStemBackbone(nn.Module):
         self.use_resformer = bool(use_resformer)
         self.film_pattern_indices = tuple(int(i) for i in film_pattern_indices)
 
-        # Overlapping 3x3 s=2 -> 3x3 s=2 fine-edge ConvStem (1 -> 1/2 -> 1/4)
-        c2 = max(c4 // 2, 32)
-        self.stem_conv = nn.Sequential(
-            nn.Conv2d(3, c2, kernel_size=3, stride=2, padding=1, bias=False),
-            LayerNorm2d(c2),
-            nn.GELU(),
-            nn.Conv2d(c2, c4, kernel_size=3, stride=2, padding=1, bias=False),
-        )
+        if stem_type == "hyena":
+            # Clean 4x4 spatial patchify stem feeding native s4/s8 spatio-temporal HyenaND stages
+            self.stem_conv: nn.Module = nn.Conv2d(3, c4, kernel_size=4, stride=4)
+        else:
+            # Overlapping 3x3 s=2 -> 3x3 s=2 fine-edge ConvStem (1 -> 1/2 -> 1/4)
+            c2 = max(c4 // 2, 32)
+            self.stem_conv = nn.Sequential(
+                nn.Conv2d(3, c2, kernel_size=3, stride=2, padding=1, bias=False),
+                LayerNorm2d(c2),
+                nn.GELU(),
+                nn.Conv2d(c2, c4, kernel_size=3, stride=2, padding=1, bias=False),
+            )
         self.stem_norm = RMSNorm(dim=c4, eps=1e-6, use_quack=False)
 
-        total_blocks = 2 + self.depth
+        total_blocks = d4 + d8 + self.depth
         dpr = [drop_path_rate * i / max(total_blocks - 1, 1) for i in range(total_blocks)]
 
         rh0, rw0 = ref_hw
+        h4, w4 = _stage_hw(rh0, rw0, 0)
         h8, w8 = _stage_hw(rh0, rw0, 1)
         h16, w16 = _stage_hw(rh0, rw0, 2)
+        omega_4 = max(float(max(h4, w4)) / 2.0, 4.0)
         omega_8 = max(float(max(h8, w8)) / 2.0, 4.0)
         omega_16 = max(float(max(h16, w16)) / 2.0, 4.0)
 
         # Early multi-scale spatio-temporal stages (`self.stages` + `self.downsamples` auto-compiled regionally!)
-        stage4_blocks = nn.ModuleList(
-            [
-                CausalSTConvBlock(
-                    dim=c4,
-                    spatial_kernel_size=7,
-                    temporal_kernel_size=3,
-                    mlp_ratio=stem_mlp_ratio,
-                    drop_path=dpr[0],
+        stage4_list: List[nn.Module] = []
+        for idx4 in range(d4):
+            if stem_type == "hyena":
+                stage4_list.append(
+                    CausalSTHyena2D1DBlock(
+                        dim=c4,
+                        l_cache_hw=(h4, w4),
+                        omega_hw=omega_4,
+                        window_t=self.window_t,
+                        omega_t=4.0,
+                        mlp_ratio=stem_mlp_ratio,
+                        fft_backend=fft_backend,
+                        drop_path=dpr[idx4],
+                        allow_fused_small=True,
+                        use_qk_norm=use_hyena_qk_norm,
+                        use_swiglu=use_swiglu,
+                    )
                 )
-            ]
-        )
-        stage8_blocks = nn.ModuleList(
-            [
-                CausalSTHyena2D1DBlock(
-                    dim=c8,
-                    l_cache_hw=(h8, w8),
-                    omega_hw=omega_8,
-                    window_t=self.window_t,
-                    omega_t=4.0,
-                    mlp_ratio=stem_mlp_ratio,
-                    fft_backend=fft_backend,
-                    drop_path=dpr[1],
-                    allow_fused_small=True,
-                    use_qk_norm=use_hyena_qk_norm,
+            else:
+                stage4_list.append(
+                    CausalSTConvBlock(
+                        dim=c4,
+                        spatial_kernel_size=7,
+                        temporal_kernel_size=3,
+                        mlp_ratio=stem_mlp_ratio,
+                        drop_path=dpr[idx4],
+                    )
                 )
-            ]
-        )
+        stage8_list: List[nn.Module] = [
+            CausalSTHyena2D1DBlock(
+                dim=c8,
+                l_cache_hw=(h8, w8),
+                omega_hw=omega_8,
+                window_t=self.window_t,
+                omega_t=4.0,
+                mlp_ratio=stem_mlp_ratio,
+                fft_backend=fft_backend,
+                drop_path=dpr[d4 + idx8],
+                allow_fused_small=True,
+                use_qk_norm=use_hyena_qk_norm,
+                use_swiglu=use_swiglu,
+            )
+            for idx8 in range(d8)
+        ]
+        stage4_blocks = nn.ModuleList(stage4_list)
+        stage8_blocks = nn.ModuleList(stage8_list)
         self.stages = nn.ModuleList([stage4_blocks, stage8_blocks])
         self.stage_norms = nn.ModuleList(
             [
@@ -594,7 +635,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
         for i in range(self.depth):
             pat_pos = i % len(pattern)
             tok = pattern[pat_pos]
-            dp = dpr[2 + i]
+            dp = dpr[d4 + d8 + i]
             if tok == "H_st":
                 use_film_blk = pat_pos in self.film_pattern_indices
                 blocks.append(
@@ -612,6 +653,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
                         film_hidden_dim=film_hidden_dim,
                         use_qk_norm=use_hyena_qk_norm,
                         num_registers_for_film=self.num_registers if use_film_blk else 0,
+                        use_swiglu=use_swiglu,
                     )
                 )
             elif tok == "A_st":
@@ -629,6 +671,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
                         mlp_ratio=mlp_ratio,
                         drop_path=dp,
                         use_value_residual=use_vres_blk,
+                        use_swiglu=use_swiglu,
                     )
                 )
             else:

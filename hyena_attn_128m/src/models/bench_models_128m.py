@@ -32,6 +32,7 @@ from src.models import (
     SUPPORTED_DISTILL_ARCH_NAMES,
     WAVE6_DISTILL_ARCH_NAMES,
     WAVE7_DISTILL_ARCH_NAMES,
+    WAVE11_DISTILL_ARCH_NAMES,
     BaseDistillVOS,
     build_distill_vos_model,
     tensor_tree_nbytes,
@@ -404,12 +405,17 @@ def main() -> None:
         "--arches",
         type=str,
         default="baseline",
-        help="Preset ('baseline', 'wave6', 'wave6_plus_champs', 'wave7', 'wave7_plus_champs', 'all') or comma-separated arch names",
+        help="Preset ('baseline', 'wave6', 'wave6_plus_champs', 'wave7', 'wave7_plus_champs', 'wave11', 'wave11_plus_champs', 'all') or comma-separated arch names",
     )
     parser.add_argument(
         "--bench-regional",
         action="store_true",
         help="Also benchmark regional-compiled bs=4, T=8, K=3 training step & MOSE K=20 streaming",
+    )
+    parser.add_argument(
+        "--bench-stage2-448",
+        action="store_true",
+        help="Also benchmark eager bf16 Stage-2 high-res 448x768 (B=2, T=8, K=3) training step",
     )
     parser.add_argument(
         "--merge-json",
@@ -433,6 +439,14 @@ def main() -> None:
             "vid_hhha_memv2_128m",
             "vid_hhha_st_heavy_128m",
             *WAVE7_DISTILL_ARCH_NAMES,
+        ]
+    elif preset == "wave11":
+        arches = list(WAVE11_DISTILL_ARCH_NAMES)
+    elif preset == "wave11_plus_champs":
+        arches = [
+            "vid_hhha_st_heavy_128m",
+            "vid_vit5_hhha_3d_iso_128m",
+            *WAVE11_DISTILL_ARCH_NAMES,
         ]
     elif preset == "all":
         arches = list(SUPPORTED_DISTILL_ARCH_NAMES)
@@ -465,6 +479,11 @@ def main() -> None:
         del m_cpu
 
         train_384 = _bench_train_step(arch, hw=(384, 640), batch_size=2, clip_t=8, num_objects=3, device=device)
+        train_448 = (
+            _bench_train_step(arch, hw=(448, 768), batch_size=2, clip_t=8, num_objects=3, device=device)
+            if args.bench_stage2_448
+            else None
+        )
         train_reg = (
             _bench_regional_train_step(arch, hw=(384, 640), batch_size=4, clip_t=8, num_objects=3, device=device)
             if args.bench_regional
@@ -485,6 +504,8 @@ def main() -> None:
                 "1080x1920": res_1080,
             },
         }
+        if train_448 is not None:
+            entry["train_448x768_b2_t8_k3"] = train_448
         if train_reg is not None:
             entry["train_regional_384x640_b4_t8_k3"] = train_reg
         if mose_k20 is not None:
@@ -496,6 +517,11 @@ def main() -> None:
             f"eager(B2,T8)={train_384.get('step_ms')}ms ({train_384.get('clips_per_sec')} c/s, {train_384.get('peak_vram_gb')}G)",
             flush=True,
         )
+        if train_448 is not None:
+            print(
+                f"  eager_448x768(B2,T8): {train_448.get('step_ms')}ms ({train_448.get('clips_per_sec')} c/s, {train_448.get('peak_vram_gb')}G)",
+                flush=True,
+            )
         if train_reg is not None:
             print(
                 f"  regional(B4,T8): {train_reg.get('step_ms')}ms ({train_reg.get('clips_per_sec_1gpu')} c/s 1G, "

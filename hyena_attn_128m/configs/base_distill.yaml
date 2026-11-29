@@ -10,6 +10,9 @@ data:
   stage1_clip_len: 8
   crop_h: 384
   crop_w: 640
+  # Opt-in Stage-2 post-teacher high-res / longer-clip step-up (null -> disabled, 100% backward compatible)
+  stage2_img_size: null
+  stage2_num_frames: null
   max_objects: 3
   max_stride: 5
   reverse_prob: 0.25
@@ -102,6 +105,10 @@ loss:
   aux_feat_scale_key: feat_16
   aux_temporal_delta_weight: 0.0
   aux_affinity_weight: 0.0
+  # Optional Zero-Extra-Teacher-FLOP SAM-2.1 High-Res s8 (`conv_s1(fpn_8)`, 64ch @ 1/8) Feature KD (0.0 -> disabled)
+  teacher_s8_weight: 0.0
+  teacher_s8_schedule: cosine
+  teacher_s8_min_ratio: 0.20
   # Optional 2-stage video-native split & teacher-drop pure-GT sharpening (teacher_stop_frac=1.0 -> always on)
   stage1_frac: 0.0
   stage1_backbone_only: false
@@ -149,6 +156,8 @@ train:
   grad_accum: 2
   stage1_batch_size: 4
   stage1_grad_accum: 2
+  stage2_batch_size: null
+  stage2_grad_accum: null
   lr: 3.0e-4
   optimizer: adamw
   muon_lr: null

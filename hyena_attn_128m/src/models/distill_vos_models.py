@@ -69,9 +69,16 @@ WAVE7_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_vit5_hhha_multitap_memv2_128m",
 )
 
+# Wave 11 high-leverage structural upgrades (~128M ± 2%, strictly causal video-native)
+WAVE11_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_hhha_v2_rope_128m",
+    "vid_vit5_s8_hhha_128m",
+    "vid_vit5_hhha_wide_iso_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
-    DISTILL_ARCH_NAMES + WAVE6_DISTILL_ARCH_NAMES + WAVE7_DISTILL_ARCH_NAMES
+    DISTILL_ARCH_NAMES + WAVE6_DISTILL_ARCH_NAMES + WAVE7_DISTILL_ARCH_NAMES + WAVE11_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -483,6 +490,20 @@ _PYRAMID_SPECS: Dict[str, Dict[str, Any]] = {
             ("A_st",) * 3,
         ),
     },
+    # 6. Wave-11 Upgraded #1 Champion: s16-shifted 3:1 HHHA pyramid + 3D RoPE + QK-Norm (Attn & Hyena) + SwiGLU
+    "vid_hhha_v2_rope_128m": {
+        "dims": (128, 256, 640, 768),
+        "num_heads": (4, 8, 10, 12),
+        "stage_patterns": (
+            ("H_st", "H_st"),
+            ("H_st", "H_st", "H_st", "A_st"),
+            ("H_st", "H_st", "H_st", "A_st") * 4,
+            ("H_st", "H_st", "H_st", "A_st"),
+        ),
+        "mlp_ratio": 2.125,  # SwiGLU hidden = (272, 544, 1360, 1632), fused fc1 32/64-aligned -> ~127.9M exact!
+        "use_swiglu": True,
+        "use_hyena_qk_norm": True,
+    },
 }
 
 
@@ -568,6 +589,66 @@ def build_distill_vos_model(
             propagator_version=prop_ver,
         )
 
+    if arch_name == "vid_vit5_hhha_wide_iso_128m":
+        backbone = VideoViT5IsotropicBackbone(
+            dim=896,
+            depth=12,
+            num_heads=14,  # head_dim=64 -> exact (16, 24, 24) 3D RoPE split!
+            num_registers=4,
+            window_t=window_t,
+            fft_backend=fft_backend,
+            drop_path_rate=drop_path_rate,
+            grad_checkpointing=grad_checkpointing,
+            ref_hw=ref_hw,
+            ref_t=ref_t,
+            block_pattern=("H_st", "H_st", "H_st", "A_st"),
+            mlp_ratio=2.857143,  # hidden=2560 (10x256 Tensor-Core aligned) -> ~127.7M exact!
+        )
+        neck = SimpleFPNNeck(in_dim=896, mem_dim=256, p8_dim=256, p4_dim=128)
+        return CausalVideoDistillVOS(
+            arch_name=arch_name,
+            backbone=backbone,
+            neck=neck,
+            is_isotropic=True,
+            mem_dim=256,
+            p8_dim=256,
+            p4_dim=128,
+            max_recent_frames=max_recent_frames,
+            mem_num_layers=mem_num_layers,
+        )
+
+    if arch_name == "vid_vit5_s8_hhha_128m":
+        backbone = VideoViT5ConvStemBackbone(
+            stem_dims=(128, 256),
+            dim=768,
+            depth=16,
+            num_heads=12,
+            num_registers=4,
+            block_pattern=("H_st", "H_st", "H_st", "A_st"),
+            mlp_ratio=3.0,  # hidden=2304 (9x256 Tensor-Core aligned) -> ~128.6M exact!
+            stem_mlp_ratio=4.0,
+            window_t=window_t,
+            fft_backend=fft_backend,
+            drop_path_rate=drop_path_rate,
+            grad_checkpointing=grad_checkpointing,
+            ref_hw=ref_hw,
+            ref_t=ref_t,
+            stem_type="hyena",
+            stage_depths=(2, 2),
+        )
+        neck = HybridStemFPNNeck(in_channels=(128, 256, 768), mem_dim=256, p8_dim=256, p4_dim=128)
+        return CausalVideoDistillVOS(
+            arch_name=arch_name,
+            backbone=backbone,
+            neck=neck,
+            is_isotropic=False,  # native s4/s8 HyenaND skips + s16 ViT-5 HHHA -> HybridStemFPNNeck
+            mem_dim=256,
+            p8_dim=256,
+            p4_dim=128,
+            max_recent_frames=max_recent_frames,
+            mem_num_layers=mem_num_layers,
+        )
+
     if arch_name in ("vid_vit5_convstem_hhha_128m", "vid_vit5_resformer_hhha_128m"):
         is_resformer = arch_name == "vid_vit5_resformer_hhha_128m"
         backbone = VideoViT5ConvStemBackbone(
@@ -643,6 +724,9 @@ def build_distill_vos_model(
         grad_checkpointing=grad_checkpointing,
         ref_hw=ref_hw,
         ref_t=ref_t,
+        mlp_ratio=float(spec.get("mlp_ratio", 4.0)),
+        use_swiglu=bool(spec.get("use_swiglu", False)),
+        use_hyena_qk_norm=bool(spec.get("use_hyena_qk_norm", False)),
     )
     neck = SharedFPNNeck(in_channels=spec["dims"], mem_dim=256, p8_dim=256, p4_dim=128)
     if arch_name == "vid_hhaa_3d_native_128m":

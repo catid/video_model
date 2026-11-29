@@ -503,12 +503,14 @@ class CausalSTHyena2D1DBlock(nn.Module):
         film_hidden_dim: int = 64,
         use_qk_norm: bool = False,
         num_registers_for_film: int = 0,
+        use_swiglu: bool = False,
     ) -> None:
         super().__init__()
         self.dim = dim
         self.window_t = window_t
         self.drop_path_prob = float(drop_path)
         self.use_film = bool(use_film)
+        self.use_swiglu = bool(use_swiglu)
 
         # 1. Spatial 2D HyenaND
         self.norm_s = RMSNorm(dim=dim, eps=1e-6, use_quack=False)
@@ -545,11 +547,15 @@ class CausalSTHyena2D1DBlock(nn.Module):
         )
         self.ls_t = nn.Parameter(torch.full((dim,), layer_scale_init))
 
-        # 3. Per-frame MLP + GRN
+        # 3. Per-frame MLP + GRN (standard GELU or fused SwiGLU)
         self.norm_mlp = RMSNorm(dim=dim, eps=1e-6, use_quack=False)
         hidden = int(round(dim * mlp_ratio))
-        self.fc1 = nn.Linear(dim, hidden, bias=False)
-        self.act = nn.GELU()
+        if self.use_swiglu:
+            self.fc1 = nn.Linear(dim, 2 * hidden, bias=False)
+            self.act: nn.Module = nn.Identity()
+        else:
+            self.fc1 = nn.Linear(dim, hidden, bias=False)
+            self.act = nn.GELU()
         self.grn = GlobalResponseNorm(dim=hidden)
         self.fc2 = nn.Linear(hidden, dim, bias=False)
         self.ls_mlp = nn.Parameter(torch.full((dim,), layer_scale_init))
@@ -583,11 +589,19 @@ class CausalSTHyena2D1DBlock(nn.Module):
         return STHyenaBlockState(grid_t_state=grid_st, reg_t_state=reg_st)
 
     def _mlp_frame_2d(self, x_bt_hw_c: torch.Tensor) -> torch.Tensor:
+        if self.use_swiglu:
+            g, v = self.fc1(self.norm_mlp(x_bt_hw_c)).chunk(2, dim=-1)
+            h = self.grn(F.silu(g) * v)
+            return self.fc2(h)
         h = self.act(self.fc1(self.norm_mlp(x_bt_hw_c)))
         h = self.grn(h)  # strictly per-frame [B*T, H, W, 4C] -> 100% causal!
         return self.fc2(h)
 
     def _mlp_regs(self, r_bt_r_c: torch.Tensor) -> torch.Tensor:
+        if self.use_swiglu:
+            g, v = self.fc1(self.norm_mlp(r_bt_r_c)).chunk(2, dim=-1)
+            h = self.grn(F.silu(g) * v)
+            return self.fc2(h)
         h = self.act(self.fc1(self.norm_mlp(r_bt_r_c)))
         h = self.grn(h)  # strictly per-frame [B*T, R, 4C]
         return self.fc2(h)
@@ -627,14 +641,20 @@ class CausalSTHyena2D1DBlock(nn.Module):
             s_out = self.spatial_hyena(self.norm_s(x_2d)).reshape(b, t, h, w, c)
         x = x + self._drop_path(s_out * self.ls_s)
 
-        # 2. Causal 1D-T Temporal Hyena
+        # 2. Causal 1D-T Temporal Hyena (single fused call for spatial + register tokens:
+        # 100% token-independent along N, halves SIREN/mask evals, and prevents AOTAutograd
+        # version conflicts from GaussianModulationND's in-place clamp pre-hook under DDP!)
         t_in = self.norm_t(x).reshape(b, t, h * w, c)
-        t_out = self.temporal_hyena.forward_clip(t_in).reshape(b, t, h, w, c)
-        x = x + self._drop_path(t_out * self.ls_t)
-
         if regs is not None:
-            rt_out = self.temporal_hyena.forward_clip(self.norm_t(regs))
+            tr_in = torch.cat([t_in, self.norm_t(regs)], dim=2)
+            tr_out = self.temporal_hyena.forward_clip(tr_in)
+            t_out = tr_out[:, :, : h * w].reshape(b, t, h, w, c)
+            rt_out = tr_out[:, :, h * w :]
+            x = x + self._drop_path(t_out * self.ls_t)
             regs = regs + self._drop_path(rt_out * self.ls_t)
+        else:
+            t_out = self.temporal_hyena.forward_clip(t_in).reshape(b, t, h, w, c)
+            x = x + self._drop_path(t_out * self.ls_t)
 
         # 3. Per-frame MLP + GRN
         m_out = self._mlp_frame_2d(x.reshape(b * t, h, w, c)).reshape(b, t, h, w, c)
@@ -900,6 +920,7 @@ class CausalSTAttentionBlock(nn.Module):
         layer_scale_init: float = 1e-4,
         drop_path: float = 0.0,
         use_value_residual: bool = False,
+        use_swiglu: bool = False,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -916,6 +937,7 @@ class CausalSTAttentionBlock(nn.Module):
         self.drop_path_prob = float(drop_path)
         self.ref_thw = (int(ref_thw[0]), int(ref_thw[1]), int(ref_thw[2]))
         self.use_value_residual = bool(use_value_residual)
+        self.use_swiglu = bool(use_swiglu)
         if self.use_value_residual:
             # Per-head ResFormer value-residual gate: alpha = sigmoid(-1.0) ~= 0.27 at init
             self.v_res_logit = nn.Parameter(torch.full((self.num_heads,), -1.0))
@@ -948,8 +970,12 @@ class CausalSTAttentionBlock(nn.Module):
 
         self.norm2 = RMSNorm(dim=dim, eps=1e-6, use_quack=False)
         hidden = int(round(dim * mlp_ratio))
-        self.fc1 = nn.Linear(dim, hidden, bias=False)
-        self.act = nn.GELU()
+        if self.use_swiglu:
+            self.fc1 = nn.Linear(dim, 2 * hidden, bias=False)
+            self.act: nn.Module = nn.Identity()
+        else:
+            self.fc1 = nn.Linear(dim, hidden, bias=False)
+            self.act = nn.GELU()
         self.grn = GlobalResponseNorm(dim=hidden)
         self.fc2 = nn.Linear(hidden, dim, bias=False)
         self.ls2 = nn.Parameter(torch.full((dim,), layer_scale_init))
@@ -1070,6 +1096,10 @@ class CausalSTAttentionBlock(nn.Module):
         )
 
     def _mlp_per_frame(self, x_bt_hw_c: torch.Tensor) -> torch.Tensor:
+        if self.use_swiglu:
+            g, v = self.fc1(self.norm2(x_bt_hw_c)).chunk(2, dim=-1)
+            h = self.grn(F.silu(g) * v)
+            return self.fc2(h)
         h = self.act(self.fc1(self.norm2(x_bt_hw_c)))
         h = self.grn(h)  # strictly per-frame -> 100% causal!
         return self.fc2(h)

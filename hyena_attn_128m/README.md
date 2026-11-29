@@ -1,6 +1,6 @@
 # ~128M Video-Native HyenaND + Full Attention VOS Distillation (`hyena_attn_128m`)
 
-> **Campaign Status**: **76/76 clean from-scratch runs** across **10 completed rounds** (`380/380` 5-dataset evaluations, `0` NaNs, `0` steady-state recompiles; **Wave-11 structural/distillation sprint currently in progress**).  
+> **Campaign Status**: **84/84 clean from-scratch runs** across **11 completed rounds** (`420/420` 5-dataset evaluations, `0` NaNs, `0` steady-state & Stage-2 recompiles; **Wave-12 `AnchorCorrS16` + `H-G-H-A` + `Tiny-Zoom` + `Turbo-AOL`/`MARS-α` + `HMM-Bayes` staged and entering GPU gating**).  
 > **Hardware**: 6-host / 16× NVIDIA RTX PRO 6000 Blackwell (96 GB, `sm_120`) cluster.  
 > **Teacher Ceiling (`facebook/sam2.1-hiera-large`, `1024×1024`)**: DAVIS-17 **91.06%** | MOSE-dev **78.38%** | YTVOS-19 **86.90%** | AutoLabel-v1 **87.52%**.
 
@@ -8,19 +8,19 @@ This subfolder shares our full codebase, configs, orchestrator, test suites, and
 
 ---
 
-## 1. 60-Second Executive Takeaways (76 Verified Runs)
+## 1. 60-Second Executive Takeaways (84 Verified Runs)
 
-From **Round 1 (`37.49%` 5-ds)** to **Round 9 (`61.13%` 5-ds, 45m 2G)** and **Round 10 (`61.32%` 5-ds / `46.57%` MOSE / `68.53%` YTVOS / `64.57%` AL-v1 / `65.23%` AL-v2, 75m 4G)** — beating our R5 75-min 4-GPU AdamW champion by `+2.63` pts on all 5/5 datasets (and hitting `60.13%` DAVIS in just 25 minutes on 4G!):
+From **Round 1 (`37.49%` 5-ds)** to **Round 10 (`61.32%` 5-ds / `46.57%` MOSE / `68.53%` YTVOS / `64.57%` AL-v1 / `65.23%` AL-v2, 75m 4G)** and **Round 11 (`63.41%` DAVIS-17 ALL-TIME #1 in just 45m 2G via `vid_vit5_s8_hhha_128m`, `+3.10` DAVIS / `+0.97` 5-ds over isotropic `vid_vit5_hhha`!)**:
 
 | Rank / Category | Run ID | Arch | Budget / Tier | **5-ds Mean** | DAVIS-17 | MOSE-dev | YTVOS-19 | AL-v1 | AL-v2 | Flicker | Peak VRAM | Throughput |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **All-Time #1 Overall (75m 4G)** | `r10_champ_hhha_4g` | `vid_hhha_st_heavy_128m` | 75m `4G` (`maxq_4g`) | **61.32%** | 61.71% | **46.57%** | **68.53%** | **64.57%** | **65.23%** | 0.0865 | 65.3G | `12.09 c/s` |
-| **#1 45m 2G & All-Time DAVIS** | `r9_hhha_super18_srv` | `vid_hhha_st_heavy_128m` | 45m `2G` (`server_2g`) | **61.13%** | **62.54%** | 45.80% | 68.44% | 64.25% | 64.62% | 0.0874 | 65.5G | `7.78 c/s` |
+| **#1 45m 2G Overall** | `r9_hhha_super18_srv` | `vid_hhha_st_heavy_128m` | 45m `2G` (`server_2g`) | **61.13%** | 62.54% | 45.80% | 68.44% | 64.25% | 64.62% | 0.0874 | 65.5G | `7.78 c/s` |
+| **ALL-TIME #1 DAVIS-17 & ViT-5!** | `r11_vit5_s8_hhha_srv` | `vid_vit5_s8_hhha_128m` | 45m `2G` (`server_2g`) | **60.64%** | **63.41%** | 45.29% | 67.91% | 63.14% | 63.48% | 0.0904 | 66.2G | `7.72 c/s` |
+| **#4 All-Time (`hhha_v2_rope`)** | `r11_hhha_v2_rope_srv` | `vid_hhha_v2_rope_128m` | 45m `2G` (`server_2g`) | 60.54% | 62.44% | 45.43% | 67.74% | 63.10% | 64.01% | 0.1082 | 68.7G | `7.41 c/s` |
 | **#1 Flicker (45m 2G)** | `r8_muon_conv1x1_coswsd_srv` | `vid_hhha_st_heavy_128m` | 45m `2G` (`server_2g`) | 60.34% | 61.85% | 46.29% | 67.64% | 62.42% | 63.51% | **0.0853** | 65.5G | `7.78 c/s` |
-| **#1 `ws_2g` (`wd=0.002`)** | `r10_hhha_wd002_alr10_ws` | `vid_hhha_st_heavy_128m` | 45m `2G` (`ws_2g`) | **60.22%** | 61.70% | 45.94% | 67.59% | 62.04% | 63.84% | 0.0996 | 65.5G | `7.90 c/s` |
-| **#1 Isotropic ViT-5 Pareto** | `r9_vit5_hhha_super18_srv` | `vid_vit5_hhha_3d_iso_128m` | 45m `2G` (`server_2g`) | **59.67%** | 60.31% | 45.23% | 67.11% | 62.15% | 63.56% | 0.0905 | **52.5G** | **`9.25 c/s`** |
-| **#1 `maxq_2g` (`wd=0.01`)** | `r9_hhha_mlr18_c1x1_wd01` | `vid_hhha_st_heavy_128m` | 45m `2G` (`maxq_2g`) | **59.66%** | 60.99% | 44.82% | 67.08% | 62.16% | 63.24% | 0.0893 | 65.5G | `6.48 c/s` |
-| **R5 75m 4G AdamW Baseline** | `r5_champ_hhha_4g` | `vid_hhha_st_heavy_128m` | 75m `4G` (`maxq_4g`) | 58.69% | 57.90% | 45.49% | 66.39% | 61.24% | 62.44% | 0.1200 | 65.8G | `12.44 c/s` |
+| **#1 `ws_2g` (`wd=0.002`)** | `r10_hhha_wd002_alr10_ws` | `vid_hhha_st_heavy_128m` | 45m `2G` (`ws_2g`) | 60.22% | 61.70% | 45.94% | 67.59% | 62.04% | 63.84% | 0.0996 | 65.5G | `7.90 c/s` |
+| **Fastest/Leanest (`9.37 FPS` 1080p)** | `r11_vit5_wide_iso_ws` | `vid_vit5_hhha_wide_iso_128m` | 45m `2G` (`ws_2g`) | 58.84% | 57.73% | 44.81% | 65.88% | 62.01% | 63.75% | 0.1115 | **49.9G** | **`9.49 c/s`** |
 
 ---
 

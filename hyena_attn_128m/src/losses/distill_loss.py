@@ -1006,6 +1006,12 @@ class DistillVOSLoss(nn.Module):
         aux_temporal_delta_weight: float = 0.0,
         aux_affinity_weight: float = 0.0,
         stage1_aux_feat_weight: Optional[float] = None,
+        # Optional Zero-Extra-Teacher-FLOP SAM-2.1 High-Res s8 (`conv_s1(fpn_8)`, 64ch @ 1/8) Feature KD
+        teacher_s8_weight: float = 0.0,
+        teacher_s8_schedule: str = "cosine",
+        teacher_s8_min_ratio: float = 0.2,
+        stage1_teacher_s8_weight: Optional[float] = None,
+        mem_stage_teacher_s8_weight: Optional[float] = None,
         # 2-Stage fixed-budget video-native split & optional teacher-drop sharpening stage
         stage1_frac: float = 0.0,
         stage1_gt_weight: float = 0.25,
@@ -1062,10 +1068,21 @@ class DistillVOSLoss(nn.Module):
             float(aux_feat_weight) if stage1_aux_feat_weight is None else float(stage1_aux_feat_weight)
         )
 
+        self.teacher_s8_weight = float(teacher_s8_weight)
+        self.teacher_s8_schedule = str(teacher_s8_schedule).lower()
+        self.teacher_s8_min_ratio = float(teacher_s8_min_ratio)
+        self.stage1_teacher_s8_weight = (
+            float(teacher_s8_weight) if stage1_teacher_s8_weight is None else float(stage1_teacher_s8_weight)
+        )
+        self.mem_stage_teacher_s8_weight = (
+            None if mem_stage_teacher_s8_weight is None else float(mem_stage_teacher_s8_weight)
+        )
+
         for sched_name, sched_val in (
             ("feat_schedule", self.feat_schedule),
             ("logit_schedule", self.logit_schedule),
             ("aux_feat_schedule", self.aux_feat_schedule),
+            ("teacher_s8_schedule", self.teacher_s8_schedule),
         ):
             if sched_val not in ("cosine", "linear", "constant"):
                 raise ValueError(f"Unsupported {sched_name}={sched_val!r}; expected 'cosine', 'linear', or 'constant'")
@@ -1122,6 +1139,17 @@ class DistillVOSLoss(nn.Module):
             temporal_delta_weight=aux_temporal_delta_weight,
             temporal_delta_scales=(self.aux_feat_scale_key,),
         )
+        self.s8_feature_kd = MultiScaleFeatureKDLoss(
+            scale_weights={"high_res_s8": 1.0},
+            cosine_weight=feat_cosine_weight,
+            l1_weight=feat_l1_weight,
+            l2_weight=feat_l2_weight,
+            smooth_l1_beta=feat_smooth_l1_beta,
+            normalize_teacher=feat_normalize_teacher,
+            normalize_student_for_reg=feat_normalize_student_for_reg,
+            temporal_delta_weight=0.0,
+            temporal_delta_scales=(),
+        )
         self.logit_kd = MaskLogitKDLoss(
             temperature=logit_temperature,
             binary_weight=logit_binary_weight,
@@ -1174,6 +1202,7 @@ class DistillVOSLoss(nn.Module):
                 "w_affinity": 0.0,
                 "w_aux_feat": 0.0,
                 "w_aux_affinity": 0.0,
+                "w_s8_feat": 0.0,
                 "use_scene_mem_feat": False,
                 "teacher_features_only": True,
                 "teacher_active": False,
@@ -1185,6 +1214,7 @@ class DistillVOSLoss(nn.Module):
             kd_prog = max(0.0, min(1.0, p / kd_span))
             feat_mult = self._schedule_mult(kd_prog, self.feat_schedule, self.feat_min_ratio)
             aux_feat_mult = self._schedule_mult(kd_prog, self.aux_feat_schedule, self.aux_feat_min_ratio)
+            s8_mult = self._schedule_mult(kd_prog, self.teacher_s8_schedule, self.teacher_s8_min_ratio)
 
             if p < self.stage_mem_start:
                 return {
@@ -1195,6 +1225,7 @@ class DistillVOSLoss(nn.Module):
                     "w_affinity": self.affinity_weight,
                     "w_aux_feat": self.aux_feat_weight * aux_feat_mult,
                     "w_aux_affinity": self.aux_affinity_weight,
+                    "w_s8_feat": self.teacher_s8_weight * s8_mult,
                     "use_scene_mem_feat": False,
                     "teacher_features_only": True,
                     "teacher_active": True,
@@ -1208,6 +1239,11 @@ class DistillVOSLoss(nn.Module):
             base_mem_aux = (
                 self.aux_feat_weight if self.mem_stage_aux_feat_weight is None else self.mem_stage_aux_feat_weight
             )
+            base_mem_s8 = (
+                self.teacher_s8_weight
+                if self.mem_stage_teacher_s8_weight is None
+                else self.mem_stage_teacher_s8_weight
+            )
             return {
                 "stage": 2,
                 "w_gt": self.gt_weight,
@@ -1216,6 +1252,7 @@ class DistillVOSLoss(nn.Module):
                 "w_affinity": base_mem_aff,
                 "w_aux_feat": base_mem_aux * aux_feat_mult,
                 "w_aux_affinity": self.aux_affinity_weight,
+                "w_s8_feat": base_mem_s8 * s8_mult,
                 "use_scene_mem_feat": self.mem_stage_use_scene_mem_feat,
                 "teacher_features_only": False,
                 "teacher_active": True,
@@ -1231,6 +1268,7 @@ class DistillVOSLoss(nn.Module):
                 "w_affinity": self.stage1_affinity_weight,
                 "w_aux_feat": self.stage1_aux_feat_weight,
                 "w_aux_affinity": self.aux_affinity_weight,
+                "w_s8_feat": self.stage1_teacher_s8_weight,
                 "use_scene_mem_feat": (self.teacher_feat16_key == "scene_mem_feat_16"),
                 "teacher_features_only": (
                     self.stage1_logit_weight <= 0.0 and self.teacher_feat16_key == "feat_16"
@@ -1244,6 +1282,7 @@ class DistillVOSLoss(nn.Module):
         feat_mult = self._schedule_mult(kd_prog, self.feat_schedule, self.feat_min_ratio)
         logit_mult = self._schedule_mult(kd_prog, self.logit_schedule, self.logit_min_ratio)
         aux_feat_mult = self._schedule_mult(kd_prog, self.aux_feat_schedule, self.aux_feat_min_ratio)
+        s8_mult = self._schedule_mult(kd_prog, self.teacher_s8_schedule, self.teacher_s8_min_ratio)
 
         if self.stage1_frac > 0.0:
             active_stage = 2
@@ -1261,6 +1300,7 @@ class DistillVOSLoss(nn.Module):
             "w_affinity": self.affinity_weight,
             "w_aux_feat": self.aux_feat_weight * aux_feat_mult,
             "w_aux_affinity": self.aux_affinity_weight,
+            "w_s8_feat": self.teacher_s8_weight * s8_mult,
             "use_scene_mem_feat": (self.teacher_feat16_key == "scene_mem_feat_16"),
             "teacher_features_only": (w_logit_now <= 0.0 and self.teacher_feat16_key == "feat_16"),
             "teacher_active": True,
@@ -1290,6 +1330,7 @@ class DistillVOSLoss(nn.Module):
         backbone_only_mode: bool = False,
         aux_teacher_outputs: Optional[Mapping[str, torch.Tensor]] = None,
         projected_aux_feats: Optional[Mapping[str, torch.Tensor]] = None,
+        projected_s8_feats: Optional[Mapping[str, torch.Tensor]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Compute total video distillation loss and full metric breakdown."""
         st = self.current_stage_state(progress)
@@ -1300,6 +1341,7 @@ class DistillVOSLoss(nn.Module):
         w_aff = float(st["w_affinity"])
         w_aux_feat = float(st["w_aux_feat"])
         w_aux_aff = float(st["w_aux_affinity"])
+        w_s8_feat = float(st.get("w_s8_feat", 0.0))
         use_scene_mem_feat = bool(st["use_scene_mem_feat"])
 
         # Pick a live tensor for zero initialization & device
@@ -1327,6 +1369,7 @@ class DistillVOSLoss(nn.Module):
             "loss_aux": zero.detach(),
             "loss_feat": zero.detach(),
             "loss_aux_feat": zero.detach(),
+            "loss_s8_feat": zero.detach(),
             "loss_temp_delta": zero.detach(),
             "loss_logit_kd": zero.detach(),
             "loss_logit_bin": zero.detach(),
@@ -1335,6 +1378,7 @@ class DistillVOSLoss(nn.Module):
             "w_gt": torch.tensor(w_gt, device=device),
             "w_feat": torch.tensor(w_feat, device=device),
             "w_aux_feat": torch.tensor(w_aux_feat, device=device),
+            "w_s8_feat": torch.tensor(w_s8_feat, device=device),
             "w_logit": torch.tensor(w_logit, device=device),
             "w_affinity": torch.tensor(w_aff, device=device),
             "stage": torch.tensor(stage, device=device, dtype=torch.int64),
@@ -1402,7 +1446,12 @@ class DistillVOSLoss(nn.Module):
             used_primary_proj = True
         if (not used_primary_proj) and projected_student_feats is not None:
             for k_p, v_p in projected_student_feats.items():
-                if k_p != "_ddp_zero" and not k_p.startswith("aux_") and v_p is not None and v_p.requires_grad:
+                if (
+                    k_p not in ("_ddp_zero", "high_res_s8")
+                    and not k_p.startswith("aux_")
+                    and v_p is not None
+                    and v_p.requires_grad
+                ):
                     total = total + v_p.float().sum() * 0.0
 
         # 2b. Optional Dual-Teacher Auxiliary Feature KD (e.g. DINOv2-Large F16 semantic correspondence)
@@ -1421,6 +1470,31 @@ class DistillVOSLoss(nn.Module):
             for v_a in resolved_aux_proj.values():
                 if v_a is not None and v_a.requires_grad:
                     total = total + v_a.float().sum() * 0.0
+
+        # 2c. Optional Zero-Extra-Teacher-FLOP SAM-2.1 High-Res s8 (`conv_s1(fpn_8)`, 64ch @ 1/8) Feature KD
+        s8_proj_tensor: Optional[torch.Tensor] = None
+        if projected_s8_feats is not None and projected_s8_feats.get("high_res_s8") is not None:
+            s8_proj_tensor = projected_s8_feats["high_res_s8"]
+        elif projected_student_feats is not None and projected_student_feats.get("high_res_s8") is not None:
+            s8_proj_tensor = projected_student_feats["high_res_s8"]
+
+        used_s8_proj = False
+        if (
+            teacher_outputs is not None
+            and teacher_outputs.get("high_res_s8") is not None
+            and w_s8_feat > 0.0
+            and s8_proj_tensor is not None
+        ):
+            s8_res = self.s8_feature_kd(
+                projected_student_feats={"high_res_s8": s8_proj_tensor},
+                teacher_feats=teacher_outputs,
+                batch_size=batch_size,
+            )
+            total = total + w_s8_feat * s8_res["loss_feat"]
+            out["loss_s8_feat"] = s8_res["loss_feat"].detach()
+            used_s8_proj = True
+        if (not used_s8_proj) and s8_proj_tensor is not None and s8_proj_tensor.requires_grad:
+            total = total + s8_proj_tensor.float().sum() * 0.0
 
         # 3. Mask Logit KD (strictly non-prompt, valid objects, non-void pixels)
         teacher_mask_logits: Optional[torch.Tensor] = None

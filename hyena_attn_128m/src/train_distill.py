@@ -23,13 +23,16 @@ Features:
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import copy
 import datetime
+import gc
 import inspect
 import json
 import math
 import os
 import random
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -43,7 +46,7 @@ from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 import yaml
 
-from src.losses import DistillVOSLoss, FeatureProjectorBank
+from src.losses import DistillVOSLoss, FeatureProjectorBank, ScaleFeatureProjector
 from src.optim.ema import EMAConfig, MultiEMATracker, build_multi_ema_from_config
 from src.optim.eval_utils import (
     evaluate_manifest_distill,
@@ -172,11 +175,13 @@ class DistillTrainWrapper(nn.Module):
         projectors: Optional[FeatureProjectorBank] = None,
         mem_update_stride: int = 1,
         aux_projectors: Optional[FeatureProjectorBank] = None,
+        s8_projector: Optional[nn.Module] = None,
     ) -> None:
         super().__init__()
         self.student = student
         self.projectors = projectors
         self.aux_projectors = aux_projectors
+        self.s8_projector = s8_projector
         self.mem_update_stride = max(int(mem_update_stride), 1)
         self._has_mem_stride = "mem_update_stride" in inspect.signature(student.forward).parameters
         self._has_return_features = "return_features" in inspect.signature(student.forward).parameters
@@ -208,7 +213,11 @@ class DistillTrainWrapper(nn.Module):
             student_out = self.student(**kwargs)
 
         projected: Optional[Dict[str, torch.Tensor]] = None
-        if self.projectors is not None or self.aux_projectors is not None:
+        if (
+            self.projectors is not None
+            or self.aux_projectors is not None
+            or self.s8_projector is not None
+        ):
             if return_features:
                 projected = {}
                 if self.projectors is not None:
@@ -216,6 +225,8 @@ class DistillTrainWrapper(nn.Module):
                 if self.aux_projectors is not None:
                     for k_aux, v_aux in self.aux_projectors(student_out).items():
                         projected[f"aux_{k_aux}"] = v_aux
+                if self.s8_projector is not None and student_out.get("feat_8") is not None:
+                    projected["high_res_s8"] = self.s8_projector(student_out["feat_8"])
             else:
                 # Zero-cost autograd touch keeps DDP(static_graph=True) bucket hooks
                 # satisfied after `teacher_stop_frac` without running projector ops.
@@ -224,6 +235,8 @@ class DistillTrainWrapper(nn.Module):
                     proj_params.extend(p for p in self.projectors.parameters() if p.requires_grad)
                 if self.aux_projectors is not None:
                     proj_params.extend(p for p in self.aux_projectors.parameters() if p.requires_grad)
+                if self.s8_projector is not None:
+                    proj_params.extend(p for p in self.s8_projector.parameters() if p.requires_grad)
                 if proj_params:
                     projected = {"_ddp_zero": sum(p.float().sum() for p in proj_params) * 0.0}
         return student_out, projected
@@ -337,29 +350,48 @@ class _ToyVideoVOSForTests(nn.Module):
 class _MockVideoTeacher(nn.Module):
     """Deterministic frozen mock video teacher for fast unit/smoke/CI tests without HF weights."""
 
-    def __init__(self, feature_dims: Tuple[int, int, int] = (256, 256, 256)) -> None:
+    def __init__(
+        self,
+        feature_dims: Tuple[int, int, int] = (256, 256, 256),
+        *,
+        return_high_res_s8: bool = False,
+        s8_feature_dim: int = 64,
+    ) -> None:
         super().__init__()
         c4, c8, c16 = feature_dims
         self.feature_dims = {"feat_4": c4, "feat_8": c8, "feat_16": c16}
+        self.return_high_res_s8 = bool(return_high_res_s8)
+        self.s8_feature_dim = int(s8_feature_dim)
         self.p4 = nn.Conv2d(3, c4, kernel_size=4, stride=4)
         self.p8 = nn.Conv2d(c4, c8, kernel_size=2, stride=2)
         self.p16 = nn.Conv2d(c8, c16, kernel_size=2, stride=2)
+        self.conv_s1 = nn.Conv2d(c8, self.s8_feature_dim, kernel_size=1)
         self.eval()
         for p in self.parameters():
             p.requires_grad_(False)
 
     @torch.no_grad()
-    def forward_features_only(self, frames: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def forward_features_only(
+        self,
+        frames: torch.Tensor,
+        *,
+        return_high_res_s8: Optional[bool] = None,
+    ) -> Dict[str, torch.Tensor]:
         b, t, c, h, w = frames.shape
         x = frames.reshape(b * t, c, h, w)
         f4 = self.p4(x)
         f8 = self.p8(f4)
         f16 = self.p16(f8)
-        return {
+        out: Dict[str, torch.Tensor] = {
             "feat_4": f4.reshape(b, t, f4.shape[1], f4.shape[-2], f4.shape[-1]),
             "feat_8": f8.reshape(b, t, f8.shape[1], f8.shape[-2], f8.shape[-1]),
             "feat_16": f16.reshape(b, t, f16.shape[1], f16.shape[-2], f16.shape[-1]),
         }
+        emit_s8 = self.return_high_res_s8 if return_high_res_s8 is None else bool(return_high_res_s8)
+        if emit_s8:
+            s1 = self.conv_s1(f8)
+            out["high_res_s8"] = s1.reshape(b, t, self.s8_feature_dim, f8.shape[-2], f8.shape[-1])
+        return out
 
     extract_features = forward_features_only
 
@@ -492,6 +524,8 @@ def build_teacher_module(
     teacher_cfg: Mapping[str, Any],
     device: torch.device,
     use_bf16: bool,
+    *,
+    return_high_res_s8: bool = False,
 ) -> Tuple[Optional[nn.Module], Optional[Dict[str, int]]]:
     """Instantiate frozen video teacher (or None for GT-only / Mock for unit tests)."""
     if not teacher_cfg or not bool(teacher_cfg.get("enabled", True)):
@@ -502,7 +536,10 @@ def build_teacher_module(
 
     if model_id.lower() == "mock":
         mock_dims = teacher_cfg.get("mock_dims", [256, 256, 256])
-        teacher = _MockVideoTeacher(tuple(int(x) for x in mock_dims)).to(device)
+        teacher = _MockVideoTeacher(
+            tuple(int(x) for x in mock_dims),
+            return_high_res_s8=bool(return_high_res_s8),
+        ).to(device)
         return teacher, dict(teacher.feature_dims)
 
     import src.teacher as teacher_pkg  # type: ignore
@@ -535,6 +572,7 @@ def build_teacher_module(
         "compile_mode": resolved_cmode,
         "compile_full_video_modules": bool(teacher_cfg.get("compile_full_video_modules", False)),
         "cache_dir": os.environ.get("HF_HOME"),
+        "return_high_res_s8": bool(return_high_res_s8),
     }
     if raw_thw != "__default__":
         cand_kwargs["teacher_hw"] = None if raw_thw is None else (int(raw_thw[0]), int(raw_thw[1]))
@@ -780,6 +818,7 @@ def _build_optimizer(
     fused: bool = True,
     device: torch.device = torch.device("cuda"),
     aux_projectors: Optional[nn.Module] = None,
+    s8_projector: Optional[nn.Module] = None,
     optimizer_name: str = "adamw",
     muon_lr: Optional[float] = None,
     muon_weight_decay: Optional[float] = None,
@@ -797,6 +836,7 @@ def _build_optimizer(
             student=student,
             projectors=projectors,
             aux_projectors=aux_projectors,
+            s8_projector=s8_projector,
             lr=lr,
             muon_lr=muon_lr,
             weight_decay=weight_decay,
@@ -858,6 +898,8 @@ def _build_optimizer(
         _add_module(projectors, "projectors.", scale_override=projector_lr_scale, is_proj=True)
     if aux_projectors is not None:
         _add_module(aux_projectors, "aux_projectors.", scale_override=projector_lr_scale, is_proj=True)
+    if s8_projector is not None:
+        _add_module(s8_projector, "s8_projector.", scale_override=projector_lr_scale, is_proj=True)
 
     param_groups = [
         {"params": params, "lr": g_lr, "weight_decay": g_wd, "base_lr": g_lr, "is_projector": is_proj}
@@ -1005,6 +1047,8 @@ def _apply_regional_compile(
     wrapper: DistillTrainWrapper,
     mode: str,
     fullgraph: bool = False,
+    dynamo_min_limit: int = 64,
+    dynamo_min_accum: int = 512,
 ) -> int:
     """Apply PyTorch Regional Compilation in-place to repeated student & projector submodules.
 
@@ -1015,7 +1059,7 @@ def _apply_regional_compile(
     under `torch.compiler.set_stance("force_eager")` with training cache preservation so it
     triggers 0 steady-state recompiles.
     """
-    _ensure_regional_dynamo_limits()
+    _ensure_regional_dynamo_limits(min_limit=dynamo_min_limit, min_accum=dynamo_min_accum)
     compiled_count = 0
     student = wrapper.student
 
@@ -1067,6 +1111,8 @@ def _apply_regional_compile(
         _compile_sub(wrapper.projectors)
     if wrapper.aux_projectors is not None:
         _compile_sub(wrapper.aux_projectors)
+    if wrapper.s8_projector is not None:
+        _compile_sub(wrapper.s8_projector)
 
     return compiled_count
 
@@ -1076,6 +1122,8 @@ def _compile_module(
     compile_mode: str,
     fullgraph: bool = False,
     compile_scope: str = "regional",
+    dynamo_min_limit: int = 64,
+    dynamo_min_accum: int = 512,
 ) -> nn.Module:
     mode = str(compile_mode or "none").lower().strip()
     if mode in ("none", "off", "eager", "false", "0", ""):
@@ -1084,7 +1132,13 @@ def _compile_module(
         mode = "default"
     scope = str(compile_scope or "regional").lower().strip()
     if scope == "regional" and isinstance(mod, DistillTrainWrapper):
-        n_comp = _apply_regional_compile(mod, mode=mode, fullgraph=fullgraph)
+        n_comp = _apply_regional_compile(
+            mod,
+            mode=mode,
+            fullgraph=fullgraph,
+            dynamo_min_limit=dynamo_min_limit,
+            dynamo_min_accum=dynamo_min_accum,
+        )
         if n_comp > 0:
             return mod
     return torch.compile(mod, mode=mode, fullgraph=fullgraph)
@@ -1100,6 +1154,8 @@ def _wrap_ddp_and_compile(
     force_find_unused: bool = False,
     will_use_no_sync: bool = False,
     compile_scope: str = "regional",
+    dynamo_min_limit: int = 64,
+    dynamo_min_accum: int = 512,
 ) -> nn.Module:
     """Wrap `DistillTrainWrapper` with optional `torch.compile` (regional or full) and tuned `DDP`.
 
@@ -1112,6 +1168,8 @@ def _wrap_ddp_and_compile(
         compile_mode=compile_mode,
         fullgraph=compile_fullgraph,
         compile_scope=compile_scope,
+        dynamo_min_limit=dynamo_min_limit,
+        dynamo_min_accum=dynamo_min_accum,
     )
     if not distributed:
         return mod
@@ -1130,6 +1188,126 @@ def _wrap_ddp_and_compile(
         find_unused_parameters=find_unused,
         static_graph=static_graph,
     )
+
+
+def _resolve_stage2_stepup_config(
+    d_cfg: Mapping[str, Any],
+    t_cfg: Mapping[str, Any],
+    *,
+    crop_hw: Tuple[int, int],
+    clip_len: int,
+    batch_size: int,
+    grad_accum: int,
+    teacher_stop_frac: float,
+) -> Dict[str, Any]:
+    """Validate and resolve optional Stage-2 post-teacher resolution / clip-length step-up."""
+    raw_s2_hw = d_cfg.get("stage2_img_size")
+    if raw_s2_hw is not None:
+        if not isinstance(raw_s2_hw, (list, tuple)) or len(raw_s2_hw) != 2:
+            raise ValueError(f"data.stage2_img_size must be a 2-element [H, W] sequence, got {raw_s2_hw!r}")
+        s2_h, s2_w = int(raw_s2_hw[0]), int(raw_s2_hw[1])
+        if s2_h < 32 or s2_w < 32:
+            raise ValueError(f"data.stage2_img_size dims must be >= 32, got {(s2_h, s2_w)}")
+        s2_crop_hw = (s2_h, s2_w)
+    else:
+        s2_crop_hw = crop_hw
+
+    raw_s2_t = d_cfg.get("stage2_num_frames")
+    if raw_s2_t is not None:
+        s2_clip_len = int(raw_s2_t)
+        if s2_clip_len < 4:
+            raise ValueError(
+                f"Video-native requirement violated: data.stage2_num_frames must be >= 4, got {s2_clip_len}"
+            )
+    else:
+        s2_clip_len = clip_len
+
+    raw_s2_bs = t_cfg.get("stage2_batch_size")
+    if raw_s2_bs is not None:
+        s2_bs = int(raw_s2_bs)
+        if s2_bs < 1:
+            raise ValueError(f"train.stage2_batch_size must be >= 1, got {s2_bs}")
+    else:
+        s2_bs = batch_size
+
+    raw_s2_ga = t_cfg.get("stage2_grad_accum")
+    if raw_s2_ga is not None:
+        s2_ga = int(raw_s2_ga)
+        if s2_ga < 1:
+            raise ValueError(f"train.stage2_grad_accum must be >= 1, got {s2_ga}")
+    else:
+        s2_ga = grad_accum
+
+    requested = (
+        s2_crop_hw != crop_hw
+        or s2_clip_len != clip_len
+        or s2_bs != batch_size
+        or s2_ga != grad_accum
+    )
+    enabled = requested and (float(teacher_stop_frac) < 1.0)
+    shape_changed = enabled and (
+        s2_crop_hw != crop_hw or s2_clip_len != clip_len or s2_bs != batch_size
+    )
+    return {
+        "requested": requested,
+        "enabled": enabled,
+        "shape_changed": shape_changed,
+        "crop_hw": s2_crop_hw,
+        "clip_len": s2_clip_len,
+        "batch_size": s2_bs,
+        "grad_accum": s2_ga,
+    }
+
+
+@torch.no_grad()
+def _prewarm_stage2_caches(
+    raw_model: nn.Module,
+    stage2_clip_len: int,
+    stage2_crop_hw: Tuple[int, int],
+    device: torch.device,
+    use_bf16: bool,
+) -> None:
+    """Eagerly pre-extend SIREN grid_cache & RoPE/mask caches to Stage-2 shape before compiled forward.
+
+    Prevents in-graph `grid_cache` / `L_cache_per_axis` mutation during the first compiled Stage-2
+    step (eliminating double-recompiles) and frees stale Stage-1 cached mask/filter buffers so
+    `_preserve_training_caches` automatically protects the Stage-2 shape during subsequent evals.
+    """
+    clear_fn = getattr(raw_model, "clear_static_filter_cache", None)
+    if callable(clear_fn):
+        clear_fn()
+
+    st_blocks_mod = sys.modules.get("src.models.st_blocks")
+    if st_blocks_mod is not None:
+        mc = getattr(st_blocks_mod, "_BLOCK_CAUSAL_MASK_CACHE", None)
+        if isinstance(mc, dict):
+            mc.clear()
+        rc = getattr(st_blocks_mod, "_SPATIAL_ROPE_ANGLES_CACHE", None)
+        if isinstance(rc, dict):
+            rc.clear()
+
+    eager_ctx = (
+        torch.compiler.set_stance("force_eager")
+        if hasattr(torch, "compiler") and hasattr(torch.compiler, "set_stance")
+        else nullcontext()
+    )
+    was_training = raw_model.training
+    raw_model.eval()
+    try:
+        dummy = torch.zeros(
+            (1, int(stage2_clip_len), 3, int(stage2_crop_hw[0]), int(stage2_crop_hw[1])),
+            device=device,
+            dtype=torch.float32,
+        )
+        with eager_ctx, torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            _ = raw_model.forward_features_only(dummy)
+        del dummy
+    finally:
+        if callable(clear_fn):
+            clear_fn()
+        raw_model.train(was_training)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
 
 def _resolve_eval_manifests(e_cfg: Mapping[str, Any], default_data_root: str) -> List[Tuple[str, str, str]]:
@@ -1237,6 +1415,11 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--optimizer", type=str, default=None, help="Optimizer: adamw | muon")
     parser.add_argument("--muon-lr", type=float, default=None, help="Optional Muon LR override (defaults to train.lr)")
+    parser.add_argument("--muon-wd", type=float, default=None, help="Decoupled Muon weight decay override (defaults to train.weight_decay)")
+    parser.add_argument("--adamw-wd", type=float, default=None, help="Aux-AdamW (and AdamW) weight decay override")
+    parser.add_argument("--weight-decay", type=float, default=None, help="Alias for --adamw-wd (sets train.weight_decay)")
+    parser.add_argument("--muon-momentum", type=float, default=None, help="Muon Nesterov momentum beta (default 0.95)")
+    parser.add_argument("--muon-include-conv1x1", type=int, default=None, help="Include hidden 1x1 Conv2d in Muon (0|1)")
     parser.add_argument("--lr-schedule", type=str, default=None, help="LR schedule: cosine | wsd")
     parser.add_argument("--wsd-decay-frac", type=float, default=None, help="WSD trailing decay fraction (e.g. 0.35)")
     parser.add_argument("--wsd-decay-type", type=str, default=None, help="WSD decay curve: cosine | sqrt | linear")
@@ -1245,6 +1428,11 @@ def main() -> None:
     parser.add_argument("--stage-mem-start", type=float, default=None, help="3-stage progressive mem KD transition frac")
     parser.add_argument("--teacher-stop-frac", type=float, default=None)
     parser.add_argument("--teacher-features-only", type=int, default=None)
+    parser.add_argument("--teacher-s8-weight", type=float, default=None, help="Zero-extra-FLOP SAM-2.1 high-res s8 KD weight (default 0.0)")
+    parser.add_argument("--stage2-img-size", nargs=2, type=int, default=None, metavar=("H", "W"), help="Post-teacher Stage-2 resolution H W (e.g. 448 768)")
+    parser.add_argument("--stage2-num-frames", type=int, default=None, help="Post-teacher Stage-2 clip length T (e.g. 12; >= 4)")
+    parser.add_argument("--stage2-batch-size", type=int, default=None, help="Optional post-teacher Stage-2 per-GPU microbatch size")
+    parser.add_argument("--stage2-grad-accum", type=int, default=None, help="Optional post-teacher Stage-2 grad accum steps")
     parser.add_argument("--logit-schedule", type=str, default=None)
     parser.add_argument("--logit-min-ratio", type=float, default=None)
     parser.add_argument("--drop-path-rate", type=float, default=None)
@@ -1304,6 +1492,20 @@ def main() -> None:
         cfg["train"]["optimizer"] = str(args.optimizer)
     if args.muon_lr is not None:
         cfg["train"]["muon_lr"] = float(args.muon_lr)
+    if args.muon_wd is not None:
+        cfg["train"]["muon_weight_decay"] = float(args.muon_wd)
+    if args.adamw_wd is not None and args.weight_decay is not None and float(args.adamw_wd) != float(args.weight_decay):
+        raise ValueError(
+            f"Conflicting --adamw-wd ({args.adamw_wd}) and --weight-decay ({args.weight_decay}); pass only one."
+        )
+    if args.adamw_wd is not None:
+        cfg["train"]["weight_decay"] = float(args.adamw_wd)
+    elif args.weight_decay is not None:
+        cfg["train"]["weight_decay"] = float(args.weight_decay)
+    if args.muon_momentum is not None:
+        cfg["train"]["muon_momentum"] = float(args.muon_momentum)
+    if args.muon_include_conv1x1 is not None:
+        cfg["train"]["muon_include_conv1x1"] = bool(args.muon_include_conv1x1)
     if args.lr_schedule is not None:
         cfg["train"]["lr_schedule"] = str(args.lr_schedule)
     if args.wsd_decay_frac is not None:
@@ -1320,6 +1522,16 @@ def main() -> None:
         cfg["loss"]["teacher_stop_frac"] = float(args.teacher_stop_frac)
     if args.teacher_features_only is not None:
         cfg["teacher"]["features_only"] = bool(args.teacher_features_only)
+    if args.teacher_s8_weight is not None:
+        cfg["loss"]["teacher_s8_weight"] = float(args.teacher_s8_weight)
+    if args.stage2_img_size is not None:
+        cfg["data"]["stage2_img_size"] = [int(args.stage2_img_size[0]), int(args.stage2_img_size[1])]
+    if args.stage2_num_frames is not None:
+        cfg["data"]["stage2_num_frames"] = int(args.stage2_num_frames)
+    if args.stage2_batch_size is not None:
+        cfg["train"]["stage2_batch_size"] = int(args.stage2_batch_size)
+    if args.stage2_grad_accum is not None:
+        cfg["train"]["stage2_grad_accum"] = int(args.stage2_grad_accum)
     if args.logit_schedule is not None:
         cfg["loss"]["logit_schedule"] = str(args.logit_schedule)
     if args.logit_min_ratio is not None:
@@ -1438,12 +1650,27 @@ def main() -> None:
 
     # 2. Build frozen video teacher(s) + learnable multi-scale FeatureProjectorBank(s)
     teacher_stop_frac = float(l_cfg.get("teacher_stop_frac", 1.0))
+    teacher_s8_weight = float(l_cfg.get("teacher_s8_weight", 0.0))
+    want_teacher_s8 = (
+        teacher_s8_weight > 0.0
+        or (l_cfg.get("stage1_teacher_s8_weight") is not None and float(l_cfg["stage1_teacher_s8_weight"]) > 0.0)
+        or (l_cfg.get("mem_stage_teacher_s8_weight") is not None and float(l_cfg["mem_stage_teacher_s8_weight"]) > 0.0)
+    )
     if teacher_stop_frac <= 0.0:
         teacher, teacher_dims = None, None
         aux_teacher, aux_teacher_dims = None, None
     else:
-        teacher, teacher_dims = build_teacher_module(teacher_cfg, device=device, use_bf16=use_bf16)
+        teacher, teacher_dims = build_teacher_module(
+            teacher_cfg,
+            device=device,
+            use_bf16=use_bf16,
+            return_high_res_s8=want_teacher_s8,
+        )
         aux_teacher, aux_teacher_dims = build_aux_teacher_module(aux_teacher_cfg, device=device, use_bf16=use_bf16)
+    had_teacher = teacher is not None
+    had_aux_teacher = aux_teacher is not None
+    teacher_model_id_str = str(teacher_cfg.get("model_id", "none")) if had_teacher else "none"
+    aux_teacher_model_id_str = str(aux_teacher_cfg.get("model_id", "none")) if had_aux_teacher else "none"
     teacher_compile_mode = str(teacher_cfg.get("compile_mode", "none"))
     if (
         teacher is not None
@@ -1521,13 +1748,55 @@ def main() -> None:
         if bool(t_cfg.get("channels_last", False)):
             _apply_channels_last_conv2d(aux_projectors)
 
+    s8_projector: Optional[ScaleFeatureProjector] = None
+    if teacher is not None and want_teacher_s8:
+        if student_dims is None:
+            student_dims = infer_student_feature_dims(raw_model, crop_hw=crop_hw, clip_len=clip_len, device=device)
+        orig_teacher_ref = getattr(teacher, "_orig_mod", teacher)
+        teacher_s8_dim = int(getattr(orig_teacher_ref, "s8_feature_dim", 64))
+        s8_projector = ScaleFeatureProjector(
+            in_channels=int(student_dims["feat_8"]),
+            out_channels=teacher_s8_dim,
+            proj_norm=str(l_cfg.get("proj_norm", "ln")),
+            proj_type="conv1x1",
+        ).to(device)
+        if bool(t_cfg.get("channels_last", False)):
+            _apply_channels_last_conv2d(s8_projector)
+
     projector_params = sum(p.numel() for p in projectors.parameters()) if projectors is not None else 0
     aux_projector_params = sum(p.numel() for p in aux_projectors.parameters()) if aux_projectors is not None else 0
+    s8_projector_params = sum(p.numel() for p in s8_projector.parameters()) if s8_projector is not None else 0
 
     optimizer_name = str(t_cfg.get("optimizer", "adamw")).lower().strip()
     lr_schedule = str(t_cfg.get("lr_schedule", "cosine")).lower().strip()
     wsd_decay_frac = float(t_cfg.get("wsd_decay_frac", 0.35))
     wsd_decay_type = str(t_cfg.get("wsd_decay_type", "cosine")).lower().strip()
+
+    eff_adamw_lr = float(t_cfg.get("lr", 3.0e-4))
+    eff_muon_lr = eff_adamw_lr if t_cfg.get("muon_lr") is None else float(t_cfg["muon_lr"])
+    eff_adamw_wd = float(t_cfg.get("weight_decay", 0.05))
+    eff_muon_wd = eff_adamw_wd if t_cfg.get("muon_weight_decay") is None else float(t_cfg["muon_weight_decay"])
+    eff_muon_momentum = float(t_cfg.get("muon_momentum", 0.95))
+
+    batch_size = int(t_cfg.get("batch_size", 4))
+    grad_accum = max(int(t_cfg.get("grad_accum", 1)), 1)
+    stage1_batch_size = int(t_cfg.get("stage1_batch_size", batch_size))
+    stage1_grad_accum = max(int(t_cfg.get("stage1_grad_accum", grad_accum)), 1)
+
+    s2_stepup = _resolve_stage2_stepup_config(
+        d_cfg,
+        t_cfg,
+        crop_hw=crop_hw,
+        clip_len=clip_len,
+        batch_size=batch_size,
+        grad_accum=grad_accum,
+        teacher_stop_frac=teacher_stop_frac,
+    )
+    need_post_drop_stepup = bool(s2_stepup["enabled"])
+    stage2_crop_hw: Tuple[int, int] = s2_stepup["crop_hw"]
+    stage2_clip_len: int = int(s2_stepup["clip_len"])
+    stage2_batch_size: int = int(s2_stepup["batch_size"])
+    stage2_grad_accum: int = int(s2_stepup["grad_accum"])
 
     if is_main:
         if teacher is None:
@@ -1539,16 +1808,31 @@ def main() -> None:
         else:
             t_mode_str = "full_video"
         aux_str = (
-            f" aux_teacher={aux_teacher_cfg.get('model_id', 'none')}(proj={aux_projector_params/1e6:.2f}M)"
-            if aux_teacher is not None
+            f" aux_teacher={aux_teacher_model_id_str}(proj={aux_projector_params/1e6:.2f}M)"
+            if had_aux_teacher
+            else ""
+        )
+        s8_str = (
+            f" teacher_s8_w={teacher_s8_weight:g}(proj={s8_projector_params/1e6:.3f}M)"
+            if s8_projector is not None
+            else ""
+        )
+        s2_str = (
+            f" stage2_stepup=({stage2_clip_len}x{stage2_crop_hw[0]}x{stage2_crop_hw[1]},bs={stage2_batch_size}xga={stage2_grad_accum})"
+            if need_post_drop_stepup
             else ""
         )
         print(
             f"[distill] arch={m_cfg['arch']} student_params={student_params/1e6:.2f}M "
-            f"proj_params={projector_params/1e6:.2f}M teacher={teacher_cfg.get('model_id', 'none') if teacher is not None else 'none'} "
-            f"teacher_mode={t_mode_str}{aux_str} teacher_stop_frac={teacher_stop_frac:.2f} "
+            f"proj_params={projector_params/1e6:.2f}M teacher={teacher_model_id_str} "
+            f"teacher_mode={t_mode_str}{aux_str}{s8_str}{s2_str} teacher_stop_frac={teacher_stop_frac:.2f} "
             f"opt={optimizer_name} sched={lr_schedule} world_size={world_size} device={device}"
         )
+        if s2_stepup["requested"] and not need_post_drop_stepup:
+            print(
+                "[distill] WARNING: Stage-2 step-up requested, but teacher_stop_frac>=1.0 "
+                "(teacher never drops); Stage-2 step-up will remain inactive."
+            )
 
     # 3. Parallel Multi-EMA Shadow Tracker (tracks pure student weights ONLY)
     ema_tracker = build_multi_ema_from_config(raw_model, cfg.get("ema"))
@@ -1558,8 +1842,9 @@ def main() -> None:
         student=raw_model,
         projectors=projectors,
         aux_projectors=aux_projectors,
-        lr=float(t_cfg.get("lr", 3.0e-4)),
-        weight_decay=float(t_cfg.get("weight_decay", 0.05)),
+        s8_projector=s8_projector,
+        lr=eff_adamw_lr,
+        weight_decay=eff_adamw_wd,
         backbone_lr_scale=float(t_cfg.get("backbone_lr_scale", 1.0)),
         projector_lr_scale=float(t_cfg.get("projector_lr_scale", 1.0)),
         fused=bool(t_cfg.get("adamw_fused", True)),
@@ -1567,7 +1852,7 @@ def main() -> None:
         optimizer_name=optimizer_name,
         muon_lr=None if t_cfg.get("muon_lr") is None else float(t_cfg["muon_lr"]),
         muon_weight_decay=None if t_cfg.get("muon_weight_decay") is None else float(t_cfg["muon_weight_decay"]),
-        muon_momentum=float(t_cfg.get("muon_momentum", 0.95)),
+        muon_momentum=eff_muon_momentum,
         muon_nesterov=bool(t_cfg.get("muon_nesterov", True)),
         muon_ns_steps=int(t_cfg.get("muon_ns_steps", 5)),
         muon_rms_scale=float(t_cfg.get("muon_rms_scale", 0.2)),
@@ -1576,12 +1861,11 @@ def main() -> None:
     )
     if is_main and optimizer_name == "muon" and hasattr(optimizer, "param_count_summary"):
         msum = optimizer.param_count_summary()
-        eff_adamw_lr = float(t_cfg.get("lr", 3.0e-4))
-        eff_muon_lr = eff_adamw_lr if t_cfg.get("muon_lr") is None else float(t_cfg["muon_lr"])
         print(
             f"[distill] Muon partition: muon={msum['muon_params']/1e6:.2f}M ({msum['muon_tensors']} tensors, "
-            f"muon_lr={eff_muon_lr:.2e}), aux_adamw={msum['adamw_params']/1e6:.2f}M "
-            f"({msum['adamw_tensors']} tensors, adamw_lr={eff_adamw_lr:.2e})"
+            f"muon_lr={eff_muon_lr:.2e}, muon_wd={eff_muon_wd:g}, mom={eff_muon_momentum:g}), "
+            f"aux_adamw={msum['adamw_params']/1e6:.2f}M ({msum['adamw_tensors']} tensors, "
+            f"adamw_lr={eff_adamw_lr:.2e}, adamw_wd={eff_adamw_wd:g})"
         )
 
     # 5. Modular Distillation Loss Suite
@@ -1625,6 +1909,11 @@ def main() -> None:
         aux_temporal_delta_weight=float(l_cfg.get("aux_temporal_delta_weight", 0.0)),
         aux_affinity_weight=float(l_cfg.get("aux_affinity_weight", 0.0)),
         stage1_aux_feat_weight=l_cfg.get("stage1_aux_feat_weight"),
+        teacher_s8_weight=teacher_s8_weight,
+        teacher_s8_schedule=str(l_cfg.get("teacher_s8_schedule", "cosine")),
+        teacher_s8_min_ratio=float(l_cfg.get("teacher_s8_min_ratio", 0.2)),
+        stage1_teacher_s8_weight=l_cfg.get("stage1_teacher_s8_weight"),
+        mem_stage_teacher_s8_weight=l_cfg.get("mem_stage_teacher_s8_weight"),
         stage1_frac=float(l_cfg.get("stage1_frac", 0.0)),
         stage1_gt_weight=float(l_cfg.get("stage1_gt_weight", 0.25)),
         stage1_feat_weight=float(l_cfg.get("stage1_feat_weight", 2.0)),
@@ -1644,6 +1933,7 @@ def main() -> None:
     best_jf = -1.0
     best_ema_name = "raw"
     resume_epoch = 0
+    resume_epoch_post_drop = 0
     nan_skips = 0
     prior_train_elapsed_sec = 0.0
     prior_total_wall_sec = 0.0
@@ -1655,6 +1945,8 @@ def main() -> None:
             projectors.load_state_dict(ckpt["projectors"], strict=True)
         if aux_projectors is not None and ckpt.get("aux_projectors") is not None:
             aux_projectors.load_state_dict(ckpt["aux_projectors"], strict=True)
+        if s8_projector is not None and ckpt.get("s8_projector") is not None:
+            s8_projector.load_state_dict(ckpt["s8_projector"], strict=True)
         optimizer.load_state_dict(ckpt["optimizer"])
         if ema_tracker is not None and ckpt.get("ema_tracker") is not None:
             ema_tracker.load_state_dict(ckpt["ema_tracker"])
@@ -1662,6 +1954,7 @@ def main() -> None:
         best_jf = float(ckpt.get("best_jf", -1.0))
         best_ema_name = str(ckpt.get("best_ema", "raw"))
         resume_epoch = int(ckpt.get("epoch", 0)) + 1
+        resume_epoch_post_drop = int(ckpt.get("epoch_post_drop", resume_epoch))
         nan_skips = int(ckpt.get("nan_skips", 0))
         prior_train_elapsed_sec = float(ckpt.get("train_elapsed_sec", 0.0))
         prior_total_wall_sec = float(ckpt.get("total_wall_sec", prior_train_elapsed_sec))
@@ -1679,19 +1972,20 @@ def main() -> None:
     compile_scope = str(t_cfg.get("compile_scope", "regional"))
     compile_fullgraph = bool(t_cfg.get("compile_fullgraph", False))
     use_no_sync = bool(ddp_cfg.get("use_no_sync", True))
-    batch_size = int(t_cfg.get("batch_size", 4))
-    grad_accum = max(int(t_cfg.get("grad_accum", 1)), 1)
-    stage1_batch_size = int(t_cfg.get("stage1_batch_size", batch_size))
-    stage1_grad_accum = max(int(t_cfg.get("stage1_grad_accum", grad_accum)), 1)
     will_use_no_sync_now = use_no_sync and (
-        grad_accum > 1 or (stage1_frac > 0.0 and stage1_grad_accum > 1)
+        grad_accum > 1
+        or (stage1_frac > 0.0 and stage1_grad_accum > 1)
+        or (need_post_drop_stepup and stage2_grad_accum > 1)
     )
+    dynamo_min_limit = 128 if bool(s2_stepup["shape_changed"]) else 64
+    dynamo_min_accum = 1024 if bool(s2_stepup["shape_changed"]) else 512
 
     train_wrapper = DistillTrainWrapper(
         student=raw_model,
         projectors=projectors,
         mem_update_stride=int(m_cfg.get("mem_update_stride", 1)),
         aux_projectors=aux_projectors,
+        s8_projector=s8_projector,
     )
     train_model = _wrap_ddp_and_compile(
         wrapper=train_wrapper,
@@ -1703,18 +1997,26 @@ def main() -> None:
         force_find_unused=stage1_backbone_only,
         will_use_no_sync=will_use_no_sync_now,
         compile_scope=compile_scope,
+        dynamo_min_limit=dynamo_min_limit,
+        dynamo_min_accum=dynamo_min_accum,
     )
 
-    # 8. DataLoader(s) — supports optional faster Stage-1 clip length (strictly >= 4!)
+    # 8. DataLoader(s) — supports optional faster Stage-1 clip length & Stage-2 post-teacher step-up (all >= 4!)
     VOSTrainClipDataset, _ = get_vos_dataset_classes()
     num_workers = int(d_cfg.get("num_workers", 4))
 
-    def _build_loader(c_len: int, bs: int, seed_offset: int = 0) -> Tuple[DataLoader, Optional[DistributedSampler]]:
+    def _build_loader(
+        c_len: int,
+        bs: int,
+        seed_offset: int = 0,
+        loader_crop_hw: Optional[Tuple[int, int]] = None,
+    ) -> Tuple[DataLoader, Optional[DistributedSampler]]:
+        eff_hw = crop_hw if loader_crop_hw is None else loader_crop_hw
         ds = VOSTrainClipDataset(
             manifest_path=d_cfg["train_manifest"],
             data_root=d_cfg["data_root"],
             clip_len=c_len,
-            crop_hw=crop_hw,
+            crop_hw=eff_hw,
             max_objects=int(d_cfg.get("max_objects", 3)),
             max_stride=int(d_cfg.get("max_stride", 5)),
             reverse_prob=float(d_cfg.get("reverse_prob", 0.25)),
@@ -1746,27 +2048,49 @@ def main() -> None:
         )
         return dl, samp
 
-    loader_s2, sampler_s2 = _build_loader(clip_len, batch_size, seed_offset=0)
+    loader_s2: Optional[DataLoader]
+    sampler_s2: Optional[DistributedSampler]
+    loader_s2, sampler_s2 = _build_loader(clip_len, batch_size, seed_offset=0, loader_crop_hw=crop_hw)
     need_separate_s1_loader = (stage1_frac > 0.0) and (
         stage1_clip_len != clip_len or stage1_batch_size != batch_size
     )
     if need_separate_s1_loader:
-        loader_s1, sampler_s1 = _build_loader(stage1_clip_len, stage1_batch_size, seed_offset=31337)
+        loader_s1: Optional[DataLoader]
+        sampler_s1: Optional[DistributedSampler]
+        loader_s1, sampler_s1 = _build_loader(
+            stage1_clip_len, stage1_batch_size, seed_offset=31337, loader_crop_hw=crop_hw
+        )
     else:
         loader_s1, sampler_s1 = loader_s2, sampler_s2
 
     epoch_s2 = resume_epoch
     epoch_s1 = resume_epoch
+    epoch_post_drop = resume_epoch_post_drop
     if sampler_s2 is not None:
         sampler_s2.set_epoch(epoch_s2)
     if sampler_s1 is not None and sampler_s1 is not sampler_s2:
         sampler_s1.set_epoch(epoch_s1)
-    iter_s2 = iter(loader_s2)
-    iter_s1 = iter(loader_s1) if need_separate_s1_loader else iter_s2
+    iter_s2: Optional[Any] = iter(loader_s2)
+    iter_s1: Optional[Any] = iter(loader_s1) if need_separate_s1_loader else iter_s2
 
-    def _next_batch(in_stage1: bool) -> Dict[str, Any]:
-        nonlocal epoch_s1, epoch_s2, iter_s1, iter_s2
+    loader_post_drop: Optional[DataLoader] = None
+    sampler_post_drop: Optional[DistributedSampler] = None
+    iter_post_drop: Optional[Any] = None
+
+    def _next_batch(in_stage1: bool, in_post_drop: bool = False) -> Dict[str, Any]:
+        nonlocal epoch_s1, epoch_s2, epoch_post_drop, iter_s1, iter_s2, iter_post_drop
+        if in_post_drop and loader_post_drop is not None:
+            assert iter_post_drop is not None
+            try:
+                return next(iter_post_drop)
+            except StopIteration:
+                epoch_post_drop += 1
+                if sampler_post_drop is not None:
+                    sampler_post_drop.set_epoch(epoch_post_drop)
+                iter_post_drop = iter(loader_post_drop)
+                return next(iter_post_drop)
         if in_stage1 and need_separate_s1_loader:
+            assert loader_s1 is not None and iter_s1 is not None
             try:
                 return next(iter_s1)
             except StopIteration:
@@ -1775,6 +2099,7 @@ def main() -> None:
                     sampler_s1.set_epoch(epoch_s1)
                 iter_s1 = iter(loader_s1)
                 return next(iter_s1)
+        assert loader_s2 is not None and iter_s2 is not None
         try:
             return next(iter_s2)
         except StopIteration:
@@ -1815,6 +2140,7 @@ def main() -> None:
         list(raw_model.parameters())
         + (list(projectors.parameters()) if projectors is not None else [])
         + (list(aux_projectors.parameters()) if aux_projectors is not None else [])
+        + (list(s8_projector.parameters()) if s8_projector is not None else [])
     )
     metrics_jsonl = run_dir / "metrics.jsonl"
 
@@ -1861,6 +2187,7 @@ def main() -> None:
             {
                 "step": step_num,
                 "epoch": epoch_s2,
+                "epoch_post_drop": epoch_post_drop,
                 "nan_skips": nan_skips,
                 "arch": m_cfg["arch"],
                 "best_jf": best_jf,
@@ -1871,6 +2198,7 @@ def main() -> None:
                 "model": _clean_state_dict(raw_model.state_dict()),
                 "projectors": _clean_state_dict(projectors.state_dict()) if projectors is not None else None,
                 "aux_projectors": _clean_state_dict(aux_projectors.state_dict()) if aux_projectors is not None else None,
+                "s8_projector": _clean_state_dict(s8_projector.state_dict()) if s8_projector is not None else None,
                 "optimizer": optimizer.state_dict(),
                 "ema_tracker": ema_tracker.state_dict() if ema_tracker is not None else None,
             },
@@ -1899,6 +2227,7 @@ def main() -> None:
     running_bce_t = torch.zeros((), device=device, dtype=torch.float64)
     running_feat_t = torch.zeros((), device=device, dtype=torch.float64)
     running_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_s8_feat_t = torch.zeros((), device=device, dtype=torch.float64)
     running_logit_t = torch.zeros((), device=device, dtype=torch.float64)
     running_aff_t = torch.zeros((), device=device, dtype=torch.float64)
     running_steps = 0
@@ -1912,10 +2241,23 @@ def main() -> None:
     steady_clips_seen = 0
     last_stage_logged = 1 if (stage1_frac > 0.0 or teacher_stop_frac < 1.0 or use_3stage_mem_kd) else 0
     transitioned_from_s1_backbone = False
+    transitioned_to_post_drop = False
+    stage2_transition_step: Optional[int] = None
+    stage2_steps_since_transition = 0
+    stage2_dynamo_frames_before: Optional[int] = None
+    stage2_dynamo_frames_after_settle: Optional[int] = None
+    stage2_compile_sec = 0.0
+    stage2_first_step_t0: Optional[float] = None
+    stage1_steady_clips_snapshot = 0
+    stage1_steady_sec_snapshot = 0.0
+    stage1_peak_vram_gb = 0.0
+    stage2_steady_clips_seen = 0
+    stage2_steady_steps_run = 0
+    stage2_steady_elapsed_start: Optional[float] = None
     logged_teacher_drop = False
     logged_mem_stage_start = False
     prewarmed_full_video_teacher = False
-    any_teacher_present = (teacher is not None) or (aux_teacher is not None)
+    any_teacher_present = had_teacher or had_aux_teacher
 
     def _compute_progress(elapsed_s: float, step_idx: int) -> float:
         if time_budget_sec > 0.0:
@@ -1950,6 +2292,77 @@ def main() -> None:
                     f"switching to fast pure-GT VOS sharpening."
                 )
 
+        # Optional Stage-2 post-teacher high-res / longer-clip step-up on the EXACT synchronized step!
+        in_post_drop_stage = need_post_drop_stepup and (
+            teacher_stop_frac <= 0.0 or progress >= teacher_stop_frac
+        )
+        if in_post_drop_stage and not transitioned_to_post_drop:
+            t_trans_start = time.perf_counter()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+                stage1_peak_vram_gb = torch.cuda.max_memory_allocated(device) / (1024**3)
+            if distributed:
+                dist.barrier()
+            if warmup_done:
+                train_elapsed_sec = cur_elapsed
+                stage1_steady_clips_snapshot = steady_clips_seen
+                stage1_steady_sec_snapshot = max(cur_elapsed - prior_train_elapsed_sec, 1e-6)
+            stage2_transition_step = global_step
+            stage2_dynamo_frames_before = _get_dynamo_frame_count()
+
+            # Shut down Stage-1 persistent DataLoader workers & release dropped GPU teacher weights
+            iter_s1 = None
+            iter_s2 = None
+            loader_s1 = None
+            loader_s2 = None
+            sampler_s1 = None
+            sampler_s2 = None
+            if teacher_stop_frac < 1.0:
+                teacher = None
+                aux_teacher = None
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+            # Pre-extend SIREN grid_cache & RoPE/mask caches eagerly for Stage-2 shape before compile!
+            if bool(s2_stepup["shape_changed"]):
+                _prewarm_stage2_caches(
+                    raw_model=raw_model,
+                    stage2_clip_len=stage2_clip_len,
+                    stage2_crop_hw=stage2_crop_hw,
+                    device=device,
+                    use_bf16=use_bf16,
+                )
+
+            loader_post_drop, sampler_post_drop = _build_loader(
+                stage2_clip_len,
+                stage2_batch_size,
+                seed_offset=62674,
+                loader_crop_hw=stage2_crop_hw,
+            )
+            if sampler_post_drop is not None:
+                sampler_post_drop.set_epoch(epoch_post_drop)
+            iter_post_drop = iter(loader_post_drop)
+            train_model.train()
+            if distributed:
+                dist.barrier()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_seg_start = time.perf_counter()
+            t_log += t_seg_start - t_trans_start
+            transitioned_to_post_drop = True
+            stage2_steps_since_transition = 0
+            stage2_first_step_t0 = t_seg_start
+            if is_main:
+                print(
+                    f"[distill] Stage-2 Post-Teacher Step-Up activated at step={global_step} "
+                    f"elapsed={cur_elapsed:.1f}s: T={clip_len}->{stage2_clip_len}, "
+                    f"HW={crop_hw[0]}x{crop_hw[1]}->{stage2_crop_hw[0]}x{stage2_crop_hw[1]}, "
+                    f"bs={batch_size}->{stage2_batch_size}, ga={grad_accum}->{stage2_grad_accum} "
+                    f"(prep={t_seg_start - t_trans_start:.2f}s, s1_peak_vram={stage1_peak_vram_gb:.1f}G, "
+                    f"dynamo_frames={stage2_dynamo_frames_before})."
+                )
+
         in_stage1 = (stage1_frac > 0.0) and (progress < stage1_frac)
         backbone_only_step = in_stage1 and stage1_backbone_only
         if use_3stage_mem_kd:
@@ -1975,6 +2388,9 @@ def main() -> None:
         if stage1_backbone_only and (not in_stage1) and (not transitioned_from_s1_backbone):
             if distributed:
                 dist.barrier()
+            s2_no_sync = use_no_sync and (
+                grad_accum > 1 or (need_post_drop_stepup and stage2_grad_accum > 1)
+            )
             train_model = _wrap_ddp_and_compile(
                 wrapper=train_wrapper,
                 compile_mode="none",  # Regional submodules are already compiled in-place on train_wrapper
@@ -1983,8 +2399,10 @@ def main() -> None:
                 local_rank=local_rank,
                 ddp_cfg=ddp_cfg,
                 force_find_unused=False,
-                will_use_no_sync=(use_no_sync and grad_accum > 1),
+                will_use_no_sync=s2_no_sync,
                 compile_scope=compile_scope,
+                dynamo_min_limit=dynamo_min_limit,
+                dynamo_min_accum=dynamo_min_accum,
             ) if compile_scope == "regional" else _wrap_ddp_and_compile(
                 wrapper=train_wrapper,
                 compile_mode=compile_mode,
@@ -1993,8 +2411,10 @@ def main() -> None:
                 local_rank=local_rank,
                 ddp_cfg=ddp_cfg,
                 force_find_unused=False,
-                will_use_no_sync=(use_no_sync and grad_accum > 1),
+                will_use_no_sync=s2_no_sync,
                 compile_scope=compile_scope,
+                dynamo_min_limit=dynamo_min_limit,
+                dynamo_min_accum=dynamo_min_accum,
             )
             train_model.train()
             transitioned_from_s1_backbone = True
@@ -2014,8 +2434,15 @@ def main() -> None:
         )
         optimizer.zero_grad(set_to_none=True)
 
-        active_grad_accum = stage1_grad_accum if in_stage1 else grad_accum
-        active_bs = stage1_batch_size if (in_stage1 and need_separate_s1_loader) else batch_size
+        if in_post_drop_stage and transitioned_to_post_drop:
+            active_grad_accum = stage2_grad_accum
+            active_bs = stage2_batch_size
+        elif in_stage1:
+            active_grad_accum = stage1_grad_accum
+            active_bs = stage1_batch_size if need_separate_s1_loader else batch_size
+        else:
+            active_grad_accum = grad_accum
+            active_bs = batch_size
 
         step_loss_t = torch.zeros((), device=device, dtype=torch.float64)
         step_gt_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -2024,11 +2451,12 @@ def main() -> None:
         step_bce_t = torch.zeros((), device=device, dtype=torch.float64)
         step_feat_t = torch.zeros((), device=device, dtype=torch.float64)
         step_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_s8_feat_t = torch.zeros((), device=device, dtype=torch.float64)
         step_logit_t = torch.zeros((), device=device, dtype=torch.float64)
         step_aff_t = torch.zeros((), device=device, dtype=torch.float64)
 
         for micro in range(active_grad_accum):
-            batch = _next_batch(in_stage1)
+            batch = _next_batch(in_stage1, in_post_drop=transitioned_to_post_drop)
             frames = batch["frames"].to(device, non_blocking=True)
             masks = batch["masks"].to(device, non_blocking=True)
             prompt_masks = batch["prompt_masks"].to(device, non_blocking=True)
@@ -2129,6 +2557,7 @@ def main() -> None:
             step_bce_t.add_(loss_dict["loss_bce"].detach().double(), alpha=inv_ga)
             step_feat_t.add_(loss_dict["loss_feat"].detach().double(), alpha=inv_ga)
             step_aux_feat_t.add_(loss_dict["loss_aux_feat"].detach().double(), alpha=inv_ga)
+            step_s8_feat_t.add_(loss_dict["loss_s8_feat"].detach().double(), alpha=inv_ga)
             step_logit_t.add_(loss_dict["loss_logit_kd"].detach().double(), alpha=inv_ga)
             step_aff_t.add_(loss_dict["loss_affinity"].detach().double(), alpha=inv_ga)
 
@@ -2154,6 +2583,7 @@ def main() -> None:
             running_bce_t.add_(step_bce_t)
             running_feat_t.add_(step_feat_t)
             running_aux_feat_t.add_(step_aux_feat_t)
+            running_s8_feat_t.add_(step_s8_feat_t)
             running_logit_t.add_(step_logit_t)
             running_aff_t.add_(step_aff_t)
             running_steps += 1
@@ -2167,6 +2597,13 @@ def main() -> None:
 
         # Separate compile/warmup timing cleanly from pure steady-state budget clock
         just_finished_warmup = False
+        just_settled_stage2 = False
+        is_stage2_compile_step = (
+            transitioned_to_post_drop
+            and (stage2_steps_since_transition == 0)
+            and bool(s2_stepup["shape_changed"])
+            and (compile_mode.lower() not in _EAGER_MODES)
+        )
         if not warmup_done:
             if local_steps_run >= compile_warmup_steps:
                 if device.type == "cuda":
@@ -2189,10 +2626,49 @@ def main() -> None:
                         f"starting pure training budget timer ({time_budget_sec:.0f}s)."
                     )
             elapsed_candidate = train_elapsed_sec
+        elif is_stage2_compile_step:
+            # Pause pure training-budget clock across the single Stage-2 shape compile step so
+            # WSD LR decay stays smooth (no progress jump at stop_frac) & pure_train_sec stays fair.
+            elapsed_candidate = train_elapsed_sec
         else:
             steady_steps_run += 1
             steady_clips_seen += step_clips
             elapsed_candidate = train_elapsed_sec + (time.perf_counter() - t_seg_start)
+
+        # Record single clean Stage-2 compile transition settle point after the first Stage-2 step
+        if transitioned_to_post_drop:
+            stage2_steps_since_transition += 1
+            if stage2_steps_since_transition == 1:
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                if distributed:
+                    dist.barrier()
+                stage2_dynamo_frames_after_settle = _get_dynamo_frame_count()
+                s2_c_local = (
+                    max(time.perf_counter() - stage2_first_step_t0, 0.0)
+                    if stage2_first_step_t0 is not None
+                    else 0.0
+                )
+                s2_c_buf = torch.tensor([s2_c_local], device=device, dtype=torch.float64)
+                if distributed:
+                    dist.broadcast(s2_c_buf, src=0)
+                stage2_compile_sec = float(s2_c_buf.item())
+                if is_stage2_compile_step:
+                    compile_sec += stage2_compile_sec
+                    t_seg_start = time.perf_counter()
+                just_settled_stage2 = True
+                if is_main:
+                    s2_trans_frames = max(
+                        0,
+                        stage2_dynamo_frames_after_settle - (stage2_dynamo_frames_before or 0),
+                    )
+                    print(
+                        f"[distill] Stage-2 transition settled after 1st step in {stage2_compile_sec:.2f}s "
+                        f"(transition_dynamo_frames=+{s2_trans_frames}, total={stage2_dynamo_frames_after_settle})."
+                    )
+            else:
+                stage2_steady_steps_run += 1
+                stage2_steady_clips_seen += step_clips
 
         # Rank 0 computes synchronized stop/val/save decisions and broadcasts to ALL ranks
         stop_cand = False
@@ -2218,6 +2694,8 @@ def main() -> None:
         cur_elapsed, stop_now, need_val, need_save = _broadcast_sync_state(
             elapsed_candidate, stop_cand, val_cand, save_cand
         )
+        if just_settled_stage2:
+            stage2_steady_elapsed_start = cur_elapsed
 
         if global_step % log_every == 0 or stop_now:
             if device.type == "cuda":
@@ -2248,6 +2726,7 @@ def main() -> None:
                 "loss_bce": round(float(running_bce_t.item()) / denom, 5),
                 "loss_feat": round(float(running_feat_t.item()) / denom, 5),
                 "loss_aux_feat": round(float(running_aux_feat_t.item()) / denom, 5),
+                "loss_s8_feat": round(float(running_s8_feat_t.item()) / denom, 5),
                 "loss_logit_kd": round(float(running_logit_t.item()) / denom, 5),
                 "loss_affinity": round(float(running_aff_t.item()) / denom, 5),
                 "grad_norm": round(last_grad_norm, 4),
@@ -2263,10 +2742,11 @@ def main() -> None:
                     if time_budget_sec > 0
                     else f"step {global_step}/{total_steps_cap}"
                 )
-                aux_log = f" auxf={rec['loss_aux_feat']:.4f}" if aux_teacher is not None else ""
+                aux_log = f" auxf={rec['loss_aux_feat']:.4f}" if had_aux_teacher else ""
+                s8_log = f" s8f={rec['loss_s8_feat']:.4f}" if s8_projector is not None else ""
                 print(
                     f"[step {global_step:6d} | {budget_str} | S{cur_stage}] "
-                    f"loss={rec['loss']:.4f} (gt={rec['loss_gt']:.4f} feat={rec['loss_feat']:.4f}{aux_log} "
+                    f"loss={rec['loss']:.4f} (gt={rec['loss_gt']:.4f} feat={rec['loss_feat']:.4f}{aux_log}{s8_log} "
                     f"lkd={rec['loss_logit_kd']:.4f} aff={rec['loss_affinity']:.4f}) "
                     f"lr={cur_lr:.2e} gn={last_grad_norm:.2f} {it_s:.2f} it/s ({clips_s:.1f} clips/s) "
                     f"vram={peak_gb:.1f}G"
@@ -2278,13 +2758,14 @@ def main() -> None:
             running_bce_t.zero_()
             running_feat_t.zero_()
             running_aux_feat_t.zero_()
+            running_s8_feat_t.zero_()
             running_logit_t.zero_()
             running_aff_t.zero_()
             running_steps = 0
             t_log = time.perf_counter()
-        elif just_finished_warmup:
-            # Start steady-state throughput window cleanly at warmup exit so the first steady-state
-            # log interval is neither diluted by compile time nor spiked by an empty dt window.
+        elif just_finished_warmup or just_settled_stage2:
+            # Start steady-state throughput window cleanly at warmup / Stage-2 compile exit so the
+            # first steady-state log interval is neither diluted by compile time nor spiked by an empty dt.
             running_loss_t.zero_()
             running_gt_t.zero_()
             running_ce_t.zero_()
@@ -2292,10 +2773,11 @@ def main() -> None:
             running_bce_t.zero_()
             running_feat_t.zero_()
             running_aux_feat_t.zero_()
+            running_s8_feat_t.zero_()
             running_logit_t.zero_()
             running_aff_t.zero_()
             running_steps = 0
-            t_log = t_seg_start
+            t_log = time.perf_counter() if just_settled_stage2 else t_seg_start
 
         # Pause pure training-budget timer during periodic validation & checkpointing
         if need_val or need_save:
@@ -2442,11 +2924,24 @@ def main() -> None:
 
     total_wall_excl_final_eval_sec = prior_total_wall_sec + (time.perf_counter() - t_wall_script_start)
     dynamo_compiles_end = _get_dynamo_frame_count()
-    steady_recompiles = max(0, dynamo_compiles_end - dynamo_compiles_after_warmup)
+    if transitioned_to_post_drop and stage2_dynamo_frames_before is not None:
+        stage1_steady_recompiles = max(0, stage2_dynamo_frames_before - dynamo_compiles_after_warmup)
+        if stage2_dynamo_frames_after_settle is not None:
+            stage2_transition_compiles = max(0, stage2_dynamo_frames_after_settle - stage2_dynamo_frames_before)
+            stage2_ongoing_recompiles = max(0, dynamo_compiles_end - stage2_dynamo_frames_after_settle)
+        else:
+            stage2_transition_compiles = max(0, dynamo_compiles_end - stage2_dynamo_frames_before)
+            stage2_ongoing_recompiles = 0
+        steady_recompiles = stage1_steady_recompiles + stage2_ongoing_recompiles
+    else:
+        stage2_transition_compiles = 0
+        stage2_ongoing_recompiles = 0
+        steady_recompiles = max(0, dynamo_compiles_end - dynamo_compiles_after_warmup)
     if is_main and compile_mode.lower() not in _EAGER_MODES and steady_recompiles > 0:
         print(
-            f"[distill] WARNING: detected {steady_recompiles} steady-state torch.compile recompiles "
-            f"(after_warmup={dynamo_compiles_after_warmup} -> end={dynamo_compiles_end})"
+            f"[distill] WARNING: detected {steady_recompiles} ongoing steady-state torch.compile recompiles "
+            f"(after_warmup={dynamo_compiles_after_warmup}, s2_trans=+{stage2_transition_compiles}, "
+            f"s2_ongoing={stage2_ongoing_recompiles}, end={dynamo_compiles_end})"
         )
 
     _save_last_checkpoint(global_step, train_elapsed_sec, total_clips_seen)
@@ -2568,23 +3063,40 @@ def main() -> None:
     pure_steady_sec = max(train_elapsed_sec - prior_train_elapsed_sec, 1e-6)
     steady_it_s = float(steady_steps_run) / pure_steady_sec if steady_steps_run > 0 else 0.0
     steady_clips_s = float(steady_clips_seen) / pure_steady_sec if steady_clips_seen > 0 else 0.0
+    stage1_steady_clips_s = (
+        float(stage1_steady_clips_snapshot) / max(stage1_steady_sec_snapshot, 1e-6)
+        if transitioned_to_post_drop and stage1_steady_clips_snapshot > 0
+        else steady_clips_s
+    )
+    stage2_steady_sec = (
+        max(train_elapsed_sec - stage2_steady_elapsed_start, 1e-6)
+        if (transitioned_to_post_drop and stage2_steady_elapsed_start is not None)
+        else 0.0
+    )
+    stage2_steady_clips_s = (
+        float(stage2_steady_clips_seen) / stage2_steady_sec
+        if stage2_steady_clips_seen > 0 and stage2_steady_sec > 0.0
+        else None
+    )
     peak_vram_gb = torch.cuda.max_memory_allocated(device) / (1024**3) if device.type == "cuda" else 0.0
 
     if is_main:
         summary_payload = {
             "arch": m_cfg["arch"],
-            "teacher": teacher_cfg.get("model_id", "none") if teacher is not None else "none",
-            "aux_teacher": aux_teacher_cfg.get("model_id", "none") if aux_teacher is not None else "none",
+            "teacher": teacher_model_id_str,
+            "aux_teacher": aux_teacher_model_id_str,
             "params_m": round(student_params / 1e6, 3),
             "projector_params_m": round(projector_params / 1e6, 3),
             "aux_projector_params_m": round(aux_projector_params / 1e6, 3),
+            "s8_projector_params_m": round(s8_projector_params / 1e6, 4),
+            "teacher_s8_weight": round(teacher_s8_weight, 4),
             "optimizer": optimizer_name,
-            "adamw_lr": float(t_cfg.get("lr", 3.0e-4)),
-            "muon_lr": (
-                None
-                if optimizer_name != "muon"
-                else (float(t_cfg.get("lr", 3.0e-4)) if t_cfg.get("muon_lr") is None else float(t_cfg["muon_lr"]))
-            ),
+            "adamw_lr": eff_adamw_lr,
+            "muon_lr": None if optimizer_name != "muon" else eff_muon_lr,
+            "adamw_wd": eff_adamw_wd,
+            "muon_wd": None if optimizer_name != "muon" else eff_muon_wd,
+            "muon_momentum": None if optimizer_name != "muon" else eff_muon_momentum,
+            "muon_include_conv1x1": None if optimizer_name != "muon" else bool(t_cfg.get("muon_include_conv1x1", False)),
             "lr_schedule": lr_schedule,
             "wsd_decay_frac": round(wsd_decay_frac, 4),
             "wsd_decay_type": wsd_decay_type,
@@ -2599,11 +3111,23 @@ def main() -> None:
             "total_wall_incl_eval_sec": round(total_wall_incl_eval_sec, 2),
             "steady_state_it_s": round(steady_it_s, 4),
             "steady_state_clips_s": round(steady_clips_s, 2),
+            "stage1_steady_clips_s": round(stage1_steady_clips_s, 2),
+            "stage2_steady_clips_s": None if stage2_steady_clips_s is None else round(stage2_steady_clips_s, 2),
+            "stage2_stepup_enabled": need_post_drop_stepup,
+            "stage2_img_size": list(stage2_crop_hw) if need_post_drop_stepup else None,
+            "stage2_num_frames": stage2_clip_len if need_post_drop_stepup else None,
+            "stage2_batch_size": stage2_batch_size if need_post_drop_stepup else None,
+            "stage2_grad_accum": stage2_grad_accum if need_post_drop_stepup else None,
+            "stage2_transition_step": stage2_transition_step,
+            "stage2_compile_sec": round(stage2_compile_sec, 2) if transitioned_to_post_drop else 0.0,
+            "stage2_transition_compiles": stage2_transition_compiles,
+            "stage2_ongoing_recompiles": stage2_ongoing_recompiles,
+            "stage1_peak_vram_gb": round(stage1_peak_vram_gb, 2) if transitioned_to_post_drop else round(peak_vram_gb, 2),
             "total_clips_seen": total_clips_seen,
             "peak_vram_gb": round(peak_vram_gb, 2),
             "compile_mode": compile_mode,
             "teacher_compile_mode": teacher_compile_mode,
-            "aux_teacher_compile_mode": aux_teacher_compile_mode if aux_teacher is not None else "none",
+            "aux_teacher_compile_mode": aux_teacher_compile_mode if had_aux_teacher else "none",
             "teacher_features_only": effective_teacher_features_only,
             "teacher_stop_frac": round(teacher_stop_frac, 4),
             "stage_mem_start": None if stage_mem_start is None else round(stage_mem_start, 4),

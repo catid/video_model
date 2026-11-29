@@ -22,6 +22,7 @@ from src.models import (
     SUPPORTED_DISTILL_ARCH_NAMES,
     WAVE6_DISTILL_ARCH_NAMES,
     WAVE7_DISTILL_ARCH_NAMES,
+    WAVE11_DISTILL_ARCH_NAMES,
     DistillProjectorHead,
     build_distill_vos_model,
     tensor_tree_nbytes,
@@ -29,7 +30,7 @@ from src.models import (
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 CAUSAL_ARCHS = tuple(a for a in SUPPORTED_DISTILL_ARCH_NAMES if a != "vid_hhaa_3d_native_128m")
-NEXTGEN_ARCHS = WAVE6_DISTILL_ARCH_NAMES + WAVE7_DISTILL_ARCH_NAMES
+NEXTGEN_ARCHS = WAVE6_DISTILL_ARCH_NAMES + WAVE7_DISTILL_ARCH_NAMES + WAVE11_DISTILL_ARCH_NAMES
 
 
 def _iter_state_tensors(obj):
@@ -47,11 +48,15 @@ def _iter_state_tensors(obj):
 
 
 def test_all_6_models_parameter_matched_128m():
-    """Verify backward-compatible 6-arch baseline + Wave-6 + Wave-7 registries and 128M ± 2% (125.5M–130.5M) param matching."""
+    """Verify backward-compatible 6-arch baseline + Wave-6/7/11 registries and 128M ± 2% (125.5M–130.5M) param matching."""
     assert len(DISTILL_ARCH_NAMES) == 6
     assert len(WAVE6_DISTILL_ARCH_NAMES) == 4
     assert len(WAVE7_DISTILL_ARCH_NAMES) == 2
-    assert SUPPORTED_DISTILL_ARCH_NAMES == DISTILL_ARCH_NAMES + WAVE6_DISTILL_ARCH_NAMES + WAVE7_DISTILL_ARCH_NAMES
+    assert len(WAVE11_DISTILL_ARCH_NAMES) == 3
+    assert (
+        SUPPORTED_DISTILL_ARCH_NAMES
+        == DISTILL_ARCH_NAMES + WAVE6_DISTILL_ARCH_NAMES + WAVE7_DISTILL_ARCH_NAMES + WAVE11_DISTILL_ARCH_NAMES
+    )
     counts = {}
     for arch in SUPPORTED_DISTILL_ARCH_NAMES:
         m = build_distill_vos_model(arch)
@@ -840,9 +845,9 @@ def test_multitap_deep_supervision_all_four_taps_and_stage2_zero_unused_params()
         )
 
 
-@pytest.mark.parametrize("arch", WAVE7_DISTILL_ARCH_NAMES)
+@pytest.mark.parametrize("arch", WAVE7_DISTILL_ARCH_NAMES + WAVE11_DISTILL_ARCH_NAMES)
 def test_wave7_muon_partitioning_zero_leaks(arch: str):
-    """Verify Muon+AuxAdamW partitioning on Wave-7 architectures routes 85–92% to Muon with 0 suspect leaks."""
+    """Verify Muon+AuxAdamW partitioning on Wave-7/11 architectures routes 85–93% to Muon with 0 suspect leaks."""
     from src.optim.muon import is_muon_parameter
 
     model = build_distill_vos_model(arch)
@@ -872,6 +877,90 @@ def test_wave7_muon_partitioning_zero_leaks(arch: str):
     frac = muon_params / max(total_params, 1)
     assert not leaks, f"{arch} leaked non-hidden params into Muon: {leaks}"
     assert 0.85 <= frac <= 0.93, f"{arch} Muon fraction {frac*100:.2f}% outside expected [85%, 93%]"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Wave-11 multi-resolution shape test")
+@pytest.mark.parametrize("arch", WAVE11_DISTILL_ARCH_NAMES)
+def test_wave11_stage2_highres_448x768_t12_and_1080p_shapes(arch: str):
+    """Wave-11 Gate: verify 384x640, Stage-2 448x768 (fwd+bwd), T=12 (>window_t=8), and 1080p streaming 0-OOM & finite."""
+    model = None
+    try:
+        model = build_distill_vos_model(arch, ref_hw=(384, 640), ref_t=8, window_t=8).to(DEVICE).train()
+        # 1. Stage-2 448x768 bf16 fwd+bwd (with 0 unused params!)
+        b, t, k, h, w = 1, 3, 2, 448, 768
+        frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+        pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+        pmasks[:, 0, 0, 80:220, 120:320] = 1.0
+        pmasks[:, 1, 1, 160:340, 300:560] = 1.0
+        hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+        hp[:, 0, 0] = True
+        hp[:, 1, 1] = True
+        valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = model.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True, return_features=True)
+        assert out["logits"].shape == (b, t, k + 1, h, w)
+        assert out["feat_4"].shape == (b, t, 128, h // 4, w // 4)
+        assert out["feat_8"].shape == (b, t, 256, h // 8, w // 8)
+        assert out["feat_16"].shape == (b, t, 256, h // 16, w // 16)
+        loss = out["logits"].float().pow(2).mean() + out["aux_logits_8"].float().pow(2).mean()
+        assert torch.isfinite(loss)
+        loss.backward()
+        unused = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+        assert not unused, f"{arch} 448x768 unused params: {unused[:8]}"
+        model.zero_grad(set_to_none=True)
+
+        # 2. T=12 (> window_t=8) clip forward + native 1080x1920 streaming step
+        model.eval()
+        model.enable_static_filter_cache()
+        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            f12 = torch.randn(1, 12, 3, 128, 192, device=DEVICE, dtype=torch.bfloat16)
+            pm12 = torch.zeros(1, 12, 1, 128, 192, device=DEVICE, dtype=torch.bfloat16)
+            pm12[:, 0, 0, 20:80, 30:120] = 1.0
+            hp12 = torch.zeros(1, 12, 1, device=DEVICE, dtype=torch.bool)
+            hp12[:, 0, 0] = True
+            out12 = model.forward_clip(
+                f12, pm12, hp12, valid_objects=torch.ones(1, 1, dtype=torch.bool, device=DEVICE), return_aux=False, return_features=False
+            )
+            assert out12["logits"].shape == (1, 12, 2, 128, 192)
+            assert torch.isfinite(out12["logits"]).all()
+
+            f1080 = torch.randn(1, 3, 1080, 1920, device=DEVICE, dtype=torch.bfloat16)
+            pm1080 = torch.zeros(1, 1, 1080, 1920, device=DEVICE, dtype=torch.bfloat16)
+            pm1080[:, 0, 200:500, 400:900] = 1.0
+            st = model.init_streaming_state(1, 1, 1080, 1920, DEVICE, torch.bfloat16)
+            l0, _, st = model.streaming_step(f1080, pm1080, torch.ones(1, 1, dtype=torch.bool, device=DEVICE), st)
+            l1, _, st = model.streaming_step(f1080, None, torch.zeros(1, 1, dtype=torch.bool, device=DEVICE), st)
+            assert l0.shape == (1, 2, 1080, 1920) and l1.shape == (1, 2, 1080, 1920)
+            assert torch.isfinite(l0).all() and torch.isfinite(l1).all()
+    finally:
+        if model is not None:
+            del model
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def test_wave11_swiglu_qknorm_and_s8_hyena_invariants():
+    """Verify Wave-11 structural invariants: SwiGLU + Hyena/Attn QK-Norm on v2_rope, native s4/s8 HyenaND on s8_hhha, D=896/d=12/4regs on wide_iso."""
+    m_v2 = build_distill_vos_model("vid_hhha_v2_rope_128m")
+    assert m_v2.backbone.dims == (128, 256, 640, 768)
+    assert any("spatial_hyena.mixer.q_norm" in n for n, _ in m_v2.named_parameters())
+    assert any("q_norm" in n and "k_norm" in n for n, _ in [(n, None) for n, _ in m_v2.named_parameters()] if "stages.2.3." in n) or any(
+        n.startswith("backbone.stages.2.3.q_norm") for n, _ in m_v2.named_parameters()
+    )
+    assert all(getattr(blk, "use_swiglu", False) for stg in m_v2.backbone.stages for blk in stg)
+
+    m_s8 = build_distill_vos_model("vid_vit5_s8_hhha_128m")
+    assert m_s8.backbone.stem_type == "hyena"
+    assert m_s8.backbone.stage_depths == (2, 2)
+    assert m_s8.backbone.num_registers == 4
+    assert len(m_s8.backbone.stages[0]) == 2 and len(m_s8.backbone.stages[1]) == 2
+    assert len(m_s8.backbone.blocks) == 16
+
+    m_wide = build_distill_vos_model("vid_vit5_hhha_wide_iso_128m")
+    assert m_wide.backbone.dim == 896 and m_wide.backbone.depth == 12
+    assert m_wide.backbone.num_heads == 14 and m_wide.backbone.num_registers == 4
+
 
 
 

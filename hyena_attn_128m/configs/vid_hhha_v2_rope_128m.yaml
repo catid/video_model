@@ -1,0 +1,34 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_hhha_v2_rope_128m (127.94M params)
+# Wave-11 V2 Pyramid: dims=(128,256,640,768), heads=(4,8,10,12), 3:1 (H_st,H_st,H_st,A_st),
+# SwiGLU (mlp_ratio=2.125), 3D RoPE + QK-RMSNorm on both A_st & H_st (+45% s16 capacity).
+# Measured on acorn (2x RTX PRO 6000 Server Ed, 384x640, T=8, K=3, Muon+conv1x1, Regional Compile):
+#   2G DDP (B=4x2=8, ckpt=0):  975.2 ms/step (8.20 clips/s, 60.76 GB VRAM, 0 recompiles)
+#   1080p streaming: 6.86 FPS (7.24 GB), MOSE K=20 480p: 13.78 FPS (3.55 GB)
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_hhha_v2_rope_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

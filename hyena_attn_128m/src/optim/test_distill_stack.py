@@ -1210,6 +1210,315 @@ def test_all_wave7_arch_configs_resolve_and_partition_cleanly() -> None:
                 assert not is_muon_parameter(name, p), f"{name} leaked into Muon on {arch}"
 
 
+def test_wave11_teacher_s8_projector_grad_flow_and_post_drop_zero() -> None:
+    """Verify opt-in SAM-2.1 high-res s8 feature KD: backward compat, grad flow, Aux-AdamW isolation, exact 0.0 post-drop grad."""
+    from src.losses import ScaleFeatureProjector
+    from src.optim.muon import build_muon_optimizer
+    from src.train_distill import DistillTrainWrapper, _MockVideoTeacher, _ToyVideoVOSForTests
+
+    frames = torch.randn(2, 4, 3, 64, 96)
+    masks = torch.zeros(2, 4, 64, 96, dtype=torch.long)
+    masks[:, :, 16:40, 20:60] = 1
+    pm = torch.zeros(2, 4, 2, 64, 96)
+    pm[:, 0, 0] = (masks[:, 0] == 1).float()
+    hp = torch.zeros(2, 4, 2, dtype=torch.bool)
+    hp[:, 0, 0] = True
+    vo = torch.tensor([[True, False], [True, False]])
+
+    # 1. Default teacher (return_high_res_s8=False) keeps exact legacy keys
+    t_default = _MockVideoTeacher((64, 64, 64))
+    out_def = t_default.extract_features(frames)
+    assert set(out_def.keys()) == {"feat_4", "feat_8", "feat_16"}
+
+    # 2. Opt-in return_high_res_s8=True emits high_res_s8 [B, T, 64, H/8, W/8]
+    t_s8 = _MockVideoTeacher((64, 64, 64), return_high_res_s8=True)
+    out_s8 = t_s8.extract_features(frames)
+    assert set(out_s8.keys()) == {"feat_4", "feat_8", "feat_16", "high_res_s8"}
+    assert out_s8["high_res_s8"].shape == (2, 4, 64, 8, 12)
+    assert torch.isfinite(out_s8["high_res_s8"]).all()
+
+    # 3. Student + s8_projector inside DistillTrainWrapper: pure student param count untouched!
+    student = _ToyVideoVOSForTests()
+    n_student = sum(p.numel() for p in student.parameters())
+    proj = FeatureProjectorBank({"feat_4": 32, "feat_8": 64, "feat_16": 96}, t_s8.feature_dims)
+    s8_proj = ScaleFeatureProjector(in_channels=64, out_channels=t_s8.s8_feature_dim, proj_norm="ln", proj_type="conv1x1")
+    wrapper = DistillTrainWrapper(student, projectors=proj, s8_projector=s8_proj)
+    assert sum(p.numel() for p in wrapper.student.parameters()) == n_student
+
+    # Verify s8_projector stays strictly in Aux-AdamW even with include_conv1x1=True
+    opt = build_muon_optimizer(
+        student, projectors=proj, s8_projector=s8_proj,
+        lr=4.5e-4, muon_lr=9.0e-4, include_conv1x1=True, fused_adamw=False,
+    )
+    s8_ids = {id(p) for p in s8_proj.parameters()}
+    for pg in opt.param_groups:
+        pg_ids = {id(p) for p in pg["params"]}
+        if pg_ids & s8_ids:
+            assert pg["use_muon"] is False and pg["is_projector"] is True
+
+    crit = DistillVOSLoss(
+        gt_weight=1.0,
+        feat_weight=1.5,
+        logit_weight=0.0,
+        teacher_s8_weight=0.5,
+        teacher_s8_schedule="cosine",
+        teacher_s8_min_ratio=0.2,
+        teacher_stop_frac=0.65,
+    )
+
+    # Active teacher stage (progress=0.20 < 0.65): non-zero loss_s8_feat & grads on s8_projector + student s8
+    s_out, p_out = wrapper(frames, pm, hp, vo, return_aux=True, return_features=True)
+    assert p_out is not None and "high_res_s8" in p_out
+    assert p_out["high_res_s8"].shape == (2, 4, 64, 8, 12)
+    res_on = crit(s_out, masks, hp, vo, teacher_outputs=out_s8, projected_student_feats=p_out, progress=0.20)
+    assert torch.isfinite(res_on["loss"])
+    assert res_on["loss_s8_feat"].item() > 0.0
+    assert res_on["w_s8_feat"].item() > 0.0
+    res_on["loss"].backward()
+    for pname, p in s8_proj.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all()
+        assert p.grad.abs().max().item() > 0.0, f"Expected non-zero grad on s8_projector.{pname}"
+    assert student.s8[0].weight.grad is not None and student.s8[0].weight.grad.abs().max().item() > 0.0
+
+    # Post-teacher-drop stage (progress=0.70 >= 0.65): exact 0.0 grad on s8_projector (DDP static_graph safe!)
+    wrapper.zero_grad(set_to_none=True)
+    s_out2, p_out2 = wrapper(frames, pm, hp, vo, return_aux=True, return_features=False)
+    assert p_out2 is not None and "_ddp_zero" in p_out2 and float(p_out2["_ddp_zero"].item()) == 0.0
+    res_off = crit(s_out2, masks, hp, vo, teacher_outputs=None, projected_student_feats=None, progress=0.70)
+    assert res_off["loss_s8_feat"].item() == 0.0 and res_off["w_s8_feat"].item() == 0.0
+    (res_off["loss"] + p_out2["_ddp_zero"]).backward()
+    for pname, p in list(proj.named_parameters()) + list(s8_proj.named_parameters()):
+        assert p.grad is not None, f"Missing DDP static-graph grad on {pname}"
+        assert float(p.grad.abs().max().item()) == 0.0, f"Expected exact 0.0 post-drop grad on {pname}"
+
+
+def test_wave11_decoupled_muon_wd_adamw_wd_and_momentum() -> None:
+    """Verify exact decoupled `muon_wd` vs `adamw_wd` vs `no_wd=0.0` and `muon_momentum` separation."""
+    from src.optim.muon import build_muon_optimizer
+
+    class _WDProbeNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hidden = nn.Linear(32, 32, bias=True)          # weight -> Muon, bias -> AdamW no_wd
+            self.stem = nn.Conv2d(3, 32, kernel_size=4, stride=4, bias=False)  # -> AdamW decay
+            self.norm = nn.LayerNorm(32)                        # -> AdamW no_wd
+
+    # 1. Param-group separation across (muon_wd=0.02, adamw_wd=0.003, muon_momentum=0.92)
+    net = _WDProbeNet()
+    opt = build_muon_optimizer(
+        net,
+        lr=1.0e-3,
+        muon_lr=2.0e-3,
+        weight_decay=0.003,
+        muon_weight_decay=0.02,
+        muon_momentum=0.92,
+        fused_adamw=False,
+    )
+    seen = {}
+    for pg in opt.param_groups:
+        for p in pg["params"]:
+            seen[id(p)] = (pg["use_muon"], pg["weight_decay"], pg["momentum"], pg["betas"])
+    assert seen[id(net.hidden.weight)][:3] == (True, 0.02, 0.92)
+    assert seen[id(net.stem.weight)][0] is False
+    assert seen[id(net.stem.weight)][1] == 0.003
+    assert seen[id(net.stem.weight)][3] == (0.9, 0.999)
+    assert seen[id(net.hidden.bias)][:2] == (False, 0.0)
+    assert seen[id(net.norm.weight)][:2] == (False, 0.0)
+
+    # 2. Functional WD decoupling: zero grads with muon_wd=0.10, adamw_wd=0.0 -> ONLY Muon weight decays!
+    torch.manual_seed(11)
+    net2 = _WDProbeNet()
+    with torch.no_grad():
+        net2.hidden.weight.fill_(1.0)
+        net2.stem.weight.fill_(1.0)
+        net2.norm.weight.fill_(1.0)
+    opt2 = build_muon_optimizer(
+        net2, lr=1.0e-2, muon_lr=1.0e-2, weight_decay=0.0, muon_weight_decay=0.10, fused_adamw=False
+    )
+    for p in net2.parameters():
+        p.grad = torch.zeros_like(p)
+    opt2.step()
+    assert torch.allclose(net2.hidden.weight, torch.full_like(net2.hidden.weight, 1.0 - 1.0e-2 * 0.10), atol=1e-6)
+    assert torch.allclose(net2.stem.weight, torch.ones_like(net2.stem.weight), atol=1e-6)
+    assert torch.allclose(net2.norm.weight, torch.ones_like(net2.norm.weight), atol=1e-6)
+
+    # Reverse: muon_wd=0.0, adamw_wd=0.10 -> ONLY Aux-AdamW decay weight shrinks!
+    net3 = _WDProbeNet()
+    with torch.no_grad():
+        net3.hidden.weight.fill_(1.0)
+        net3.stem.weight.fill_(1.0)
+        net3.norm.weight.fill_(1.0)
+    opt3 = build_muon_optimizer(
+        net3, lr=1.0e-2, muon_lr=1.0e-2, weight_decay=0.10, muon_weight_decay=0.0, fused_adamw=False
+    )
+    for p in net3.parameters():
+        p.grad = torch.zeros_like(p)
+    opt3.step()
+    assert torch.allclose(net3.hidden.weight, torch.ones_like(net3.hidden.weight), atol=1e-6)
+    assert torch.allclose(net3.stem.weight, torch.full_like(net3.stem.weight, 1.0 - 1.0e-2 * 0.10), atol=1e-6)
+    assert torch.allclose(net3.norm.weight, torch.ones_like(net3.norm.weight), atol=1e-6)
+
+    # 3. Momentum sensitivity & invalid momentum rejection
+    with pytest.raises(ValueError, match="muon_momentum"):
+        build_muon_optimizer(_WDProbeNet(), muon_momentum=1.0, fused_adamw=False)
+    with pytest.raises(ValueError, match="muon_momentum"):
+        build_muon_optimizer(_WDProbeNet(), muon_momentum=-0.1, fused_adamw=False)
+
+    torch.manual_seed(17)
+    n_lo, n_hi = _WDProbeNet(), _WDProbeNet()
+    n_hi.load_state_dict(n_lo.state_dict())
+    o_lo = build_muon_optimizer(n_lo, lr=1e-3, muon_lr=1e-2, muon_momentum=0.80, muon_weight_decay=0.0, fused_adamw=False)
+    o_hi = build_muon_optimizer(n_hi, lr=1e-3, muon_lr=1e-2, muon_momentum=0.98, muon_weight_decay=0.0, fused_adamw=False)
+    g1 = torch.randn_like(n_lo.hidden.weight)
+    g2 = torch.randn_like(n_lo.hidden.weight)
+    gs1 = torch.randn_like(n_lo.stem.weight)
+    gs2 = torch.randn_like(n_lo.stem.weight)
+    for g, gs in ((g1, gs1), (g2, gs2)):
+        n_lo.hidden.weight.grad = g.clone()
+        n_hi.hidden.weight.grad = g.clone()
+        n_lo.stem.weight.grad = gs.clone()
+        n_hi.stem.weight.grad = gs.clone()
+        o_lo.step()
+        o_hi.step()
+    assert float((n_lo.hidden.weight - n_hi.hidden.weight).abs().max().item()) > 1e-4
+    # Aux-AdamW stem weights must be 100% unaffected by muon_momentum!
+    assert float((n_lo.stem.weight - n_hi.stem.weight).abs().max().item()) == 0.0
+
+
+def test_wave11_stage2_stepup_config_cache_prewarm_and_cli_flags() -> None:
+    """Verify Stage-2 post-teacher step-up resolution, SIREN grid_cache pre-extension, and Wave-11 CLI flags."""
+    import subprocess
+    from src.train_distill import (
+        _load_yaml_with_base,
+        _prewarm_stage2_caches,
+        _resolve_stage2_stepup_config,
+        build_student_model,
+    )
+
+    # 1. Backward-compatible defaults in base_distill.yaml
+    base_cfg = _load_yaml_with_base(_ROOT / "configs" / "base_distill.yaml")
+    assert base_cfg["data"]["stage2_img_size"] is None
+    assert base_cfg["data"]["stage2_num_frames"] is None
+    assert base_cfg["train"]["stage2_batch_size"] is None
+    assert base_cfg["train"]["stage2_grad_accum"] is None
+    assert base_cfg["loss"]["teacher_s8_weight"] == 0.0
+
+    # Disabled by default
+    r_def = _resolve_stage2_stepup_config(
+        base_cfg["data"], base_cfg["train"],
+        crop_hw=(384, 640), clip_len=8, batch_size=4, grad_accum=1, teacher_stop_frac=0.65,
+    )
+    assert r_def["enabled"] is False and r_def["requested"] is False
+
+    # Inactive when teacher_stop_frac == 1.0
+    r_nodrop = _resolve_stage2_stepup_config(
+        {"stage2_img_size": [448, 768]}, {},
+        crop_hw=(384, 640), clip_len=8, batch_size=4, grad_accum=1, teacher_stop_frac=1.0,
+    )
+    assert r_nodrop["requested"] is True and r_nodrop["enabled"] is False
+
+    # Active when teacher_stop_frac == 0.65
+    r_on = _resolve_stage2_stepup_config(
+        {"stage2_img_size": [448, 768], "stage2_num_frames": 12},
+        {"stage2_batch_size": 2, "stage2_grad_accum": 2},
+        crop_hw=(384, 640), clip_len=8, batch_size=4, grad_accum=1, teacher_stop_frac=0.65,
+    )
+    assert r_on["enabled"] is True and r_on["shape_changed"] is True
+    assert r_on["crop_hw"] == (448, 768) and r_on["clip_len"] == 12
+    assert r_on["batch_size"] == 2 and r_on["grad_accum"] == 2
+
+    # Video-native T >= 4 & resolution guards
+    with pytest.raises(ValueError, match="stage2_num_frames must be >= 4"):
+        _resolve_stage2_stepup_config(
+            {"stage2_num_frames": 2}, {},
+            crop_hw=(384, 640), clip_len=8, batch_size=4, grad_accum=1, teacher_stop_frac=0.65,
+        )
+    with pytest.raises(ValueError, match="stage2_img_size"):
+        _resolve_stage2_stepup_config(
+            {"stage2_img_size": [16, 16]}, {},
+            crop_hw=(384, 640), clip_len=8, batch_size=4, grad_accum=1, teacher_stop_frac=0.65,
+        )
+
+    # 2. _prewarm_stage2_caches extends SIREN grid_cache cleanly on a real model & restores train() mode
+    model = build_student_model(
+        {"arch": "vid_hhha_st_heavy_128m", "drop_path_rate": 0.0, "fft_backend": "torch_fft"},
+        crop_hw=(64, 64),
+        clip_len=4,
+    )
+    model.train()
+    orig_l_caches = [
+        tuple(mod.L_cache_per_axis)
+        for mod in model.modules()
+        if hasattr(mod, "L_cache_per_axis") and len(mod.L_cache_per_axis) == 2
+    ]
+    assert orig_l_caches and max(x[1] for x in orig_l_caches) <= 16  # 64 // 4 = 16
+    _prewarm_stage2_caches(model, stage2_clip_len=6, stage2_crop_hw=(96, 128), device=torch.device("cpu"), use_bf16=False)
+    assert model.training is True
+    new_l_caches = [
+        tuple(mod.L_cache_per_axis)
+        for mod in model.modules()
+        if hasattr(mod, "L_cache_per_axis") and len(mod.L_cache_per_axis) == 2
+    ]
+    assert max(x[0] for x in new_l_caches) >= 24 and max(x[1] for x in new_l_caches) >= 32  # 96//4, 128//4
+
+    # 3. Verify ALL Wave-11 CLI flags are exposed on src.train_distill --help
+    proc = subprocess.run(
+        [sys.executable, "-m", "src.train_distill", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=str(_ROOT),
+    )
+    for flag in (
+        "--teacher-s8-weight",
+        "--stage2-img-size",
+        "--stage2-num-frames",
+        "--stage2-batch-size",
+        "--stage2-grad-accum",
+        "--muon-wd",
+        "--adamw-wd",
+        "--weight-decay",
+        "--muon-momentum",
+        "--muon-include-conv1x1",
+    ):
+        assert flag in proc.stdout, f"Missing Wave-11 CLI flag {flag}"
+
+
+def test_all_wave11_arch_configs_resolve_and_partition_cleanly() -> None:
+    """Verify all 3 Wave-11 architectures have valid configs, clean dims, and leak-free Muon partitioning."""
+    from src.models import WAVE11_DISTILL_ARCH_NAMES
+    from src.optim.muon import build_muon_optimizer, is_muon_parameter
+    from src.train_distill import _load_yaml_with_base, build_student_model, infer_student_feature_dims
+
+    cfg_dir = _ROOT / "configs"
+    for arch in WAVE11_DISTILL_ARCH_NAMES:
+        cfg_path = cfg_dir / f"{arch}.yaml"
+        assert cfg_path.is_file(), f"Missing Wave-11 config for {arch}: {cfg_path}"
+        cfg = _load_yaml_with_base(cfg_path)
+        assert cfg["model"]["arch"] == arch
+        assert cfg["data"]["clip_len"] >= 4
+        assert cfg["data"]["dataset_weights"] is None
+        assert cfg["train"]["compile_mode"] == "default"
+        assert cfg["train"]["compile_scope"] == "regional"
+        assert cfg["train"]["batch_size"] * cfg["train"]["grad_accum"] * 2 == 16
+
+        model = build_student_model(cfg["model"], crop_hw=(64, 64), clip_len=4)
+        dims = infer_student_feature_dims(model, crop_hw=(64, 64), clip_len=4, device=torch.device("cpu"))
+        assert dims == {"feat_4": 128, "feat_8": 256, "feat_16": 256}, f"Unexpected dims for {arch}: {dims}"
+
+        opt = build_muon_optimizer(
+            model, lr=4.5e-4, muon_lr=1.0e-3, weight_decay=0.002, muon_weight_decay=0.01,
+            include_conv1x1=True, fused_adamw=False,
+        )
+        msum = opt.param_count_summary()
+        tot = msum["muon_params"] + msum["adamw_params"]
+        assert 125.0e6 <= tot <= 131.0e6, f"Unexpected param count {tot/1e6:.2f}M for {arch}"
+        assert msum["muon_params"] / tot > 0.85, f"Low Muon coverage for {arch}: {msum}"
+        for name, p in model.named_parameters():
+            if any(tok in name for tok in ("std_param", "out_head", "aux_head", "stem_conv", ".bias", "norm", "slot_time", "obj_queries")):
+                assert not is_muon_parameter(name, p), f"{name} leaked into Muon on {arch}"
+
+
 
 
 
