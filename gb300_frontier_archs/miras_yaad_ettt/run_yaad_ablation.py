@@ -54,6 +54,15 @@ from gb300_frontier_archs.miras_yaad_ettt import (
     audit_yaad_param_routing,
     build_corryaad_training_stack,
 )
+from gb300_frontier_archs.miras_yaad_ettt.yaad_cudagraph import (
+    clear_corryaad_graphs,
+    get_corryaad_cudagraph_stats,
+    patch_corryaad_cudagraph,
+)
+from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import (
+    patch_hyena_wave3,
+    patch_vos_loss_v2_wave3,
+)
 from gb300_frontier_archs.synthetic_t16.curriculum import (
     HORIZON_PRESETS,
     HorizonCurriculum,
@@ -119,6 +128,7 @@ class YaadAblationArm:
     averager_mode: str = "paired"
     use_asymkv_fa3d: bool = False
     use_rmsnorm2d_stem_decoder: bool = False  # LOCKED False per #143 bisect (keep GroupNorm!)
+    use_s8_yaad_cg: bool = False
     attn_lr: float = 0.030
     attn_wd: float = 0.015
     aux_lr: float = 0.0009
@@ -174,6 +184,38 @@ YAAD_ABLATION_ARMS: dict[str, YaadAblationArm] = {
         schedule_name="cos_wsd_30_d2z",
         averager_mode="paired",
         use_asymkv_fa3d=True,
+        attn_wd=0.008,
+        aux_lr=0.00135,
+    ),
+    "yaad_arm4_cg_w1_asymkv": YaadAblationArm(
+        name="yaad_arm4_cg_w1_asymkv",
+        description=(
+            "S8 + YaadCUDAGraph apples-to-apples T=8 champion on corryaad_ettt_2048_l8 (GroupNorm intact): "
+            "S8 (hyena_wave3 + vos_loss_wave3 + YaadCUDAGraph 8/8 blocks) + AsymKV(min_hw=24) + "
+            "cosWSD(0.30, min=0.00) + attn_wd=0.008 / aux_lr=1.35e-3 + 256^2->384^2->512^2 T=8 + "
+            "R7-3A vis TF + paired EMA/SWA"
+        ),
+        curriculum=_THREE_STAGE_SAFE_T8,
+        schedule_name="cos_wsd_30_d2z",
+        averager_mode="paired",
+        use_asymkv_fa3d=True,
+        use_s8_yaad_cg=True,
+        attn_wd=0.008,
+        aux_lr=0.00135,
+    ),
+    "yaad_arm5_cg_fwd_interleave_t16": YaadAblationArm(
+        name="yaad_arm5_cg_fwd_interleave_t16",
+        description=(
+            "S8 + YaadCUDAGraph + Forward-Interleaved Stage-3 Synthetic-T16 (#178/#198) on corryaad_ettt_2048_l8 "
+            "(GroupNorm intact): S8 + YaadCUDAGraph (max_cached_stages=2 in Stage 3) + AsymKV(min_hw=24) + "
+            "cosWSD(0.30, min=0.00) + r7_4stage_15_25_45_15_fwd_interleave50 (50% native forward T=8 / "
+            "50% Synthetic-T16 p_clean_long=0.15, zero late 0.95 OKLS flush) + R7-3A vis TF + paired EMA/SWA"
+        ),
+        curriculum=HORIZON_PRESETS["r7_4stage_15_25_45_15_fwd_interleave50"],
+        schedule_name="cos_wsd_30_d2z",
+        averager_mode="paired",
+        use_asymkv_fa3d=True,
+        use_s8_yaad_cg=True,
         attn_wd=0.008,
         aux_lr=0.00135,
     ),
@@ -318,6 +360,24 @@ def _build_yaad_arm_stack(
         stack["asymkv_min24_guarded"] = _guard_asymkv_min_grid_hw(stack["raw_model"], min_hw=24)
     else:
         stack["asymkv_min24_guarded"] = 0
+    if arm.use_s8_yaad_cg:
+        stack["hyena_wave3_patched"] = patch_hyena_wave3(stack["raw_model"])
+        stack["criterion"] = patch_vos_loss_v2_wave3(
+            stack["criterion"],
+            lovasz_mode="hist_exact",
+            use_cudagraph=True,
+            max_graph_entries=2,
+            device=device,
+        )
+        stack["yaad_cg_info"] = patch_corryaad_cudagraph(
+            stack["raw_model"],
+            num_warmup_iters=2,
+            max_cached_stages=1,
+            checkpoint_yaad_blocks=False,
+        )
+    else:
+        stack["hyena_wave3_patched"] = 0
+        stack["yaad_cg_info"] = None
     stack["curriculum"] = arm.curriculum
     stack["horizon_geometry"] = geom
     # Extra defense-in-depth post-compile routing verification
@@ -386,7 +446,11 @@ def run_yaad_arm(
                 seen_keys.add(key)
                 times: list[float] = []
                 for it in range(9):  # 4 warmup (incl. compile) + 5 timed steady steps
-                    batch, meta = adapter.next_stage_batch(st, return_metadata=True)
+                    batch, meta = adapter.next_stage_batch(
+                        st,
+                        return_metadata=True,
+                        force_synth=(True if st.use_synth_t16 else None),
+                    )
                     ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
                     if it >= 4:
                         ev0.record()
@@ -434,6 +498,8 @@ def run_yaad_arm(
                 calib_ms[key] = round(statistics.median(times), 3) if times else 200.0
         finally:
             pref.close()
+            if arm.use_s8_yaad_cg:
+                clear_corryaad_graphs(probe["raw_model"])
             del probe
             torch.cuda.empty_cache()
             gc.collect()
@@ -465,7 +531,10 @@ def run_yaad_arm(
         else total_steps + 1
     )
     in_bf16_cooldown = False
+    cd_steps_done = 0
     horizon_switches = 0
+    stage3_t8_steps = 0
+    stage3_t16_steps = 0
     prev_progress: float | None = None
     losses: list[float] = []
     stage_ms: dict[str, list[float]] = {}
@@ -481,6 +550,16 @@ def run_yaad_arm(
             set_lr_scale(optimizer, compute_lr_scale(sched, step, total_steps))
             sc = apply_annealed_loss_scalars(criterion, progress)
             _, cur_st = curriculum.stage_for_progress(progress)
+            # In interleaved Stage 3 (50% forward T=8 / 50% Synthetic-T16), hold BOTH T=8 & T=16
+            # CUDA graph stages simultaneously (max_cached_stages=2 -> 0 graph thrashing!)
+            if (
+                arm.use_s8_yaad_cg
+                and cur_st.use_synth_t16
+                and 0.0 < float(cur_st.synth_interleave_prob) < 1.0
+                and hasattr(raw_model, "_yaad_cg_mgr")
+                and raw_model._yaad_cg_mgr.max_cached_stages < 2
+            ):
+                raw_model._yaad_cg_mgr.max_cached_stages = 2
             aug_p = curriculum.stage_aug_params(
                 progress, R6_STAR_BASE_AUG, aug_cooldown_frac=sched.aug_cooldown_frac
             )
@@ -508,10 +587,19 @@ def run_yaad_arm(
             if (not in_bf16_cooldown) and step >= cooldown_start:
                 compiles_before_cd = dynamo_compile_count()
                 set_cooldown_bf16(raw_model, enabled=False, optimizer=optimizer, flush_okls=True)
+                if arm.use_s8_yaad_cg:
+                    # Free all FP8 stage graphs immediately before capturing BF16 cooldown graphs!
+                    clear_corryaad_graphs(raw_model)
                 in_bf16_cooldown = True
             prev_progress = progress
 
             batch, meta = adapter.next_stage_batch(cur_st, return_metadata=True)
+            batch_t = int(batch.frames.shape[1])
+            if cur_st.use_synth_t16:
+                if batch_t == 8:
+                    stage3_t8_steps += 1
+                else:
+                    stage3_t16_steps += 1
             ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
             ev0.record()
             optimizer.zero_grad(set_to_none=True)
@@ -554,10 +642,13 @@ def run_yaad_arm(
             ev1.record()
             ev1.synchronize()
 
-            if in_bf16_cooldown and compiles_after_cd is None:
-                compiles_after_cd = dynamo_compile_count()
+            if in_bf16_cooldown:
+                cd_steps_done += 1
+                # Snapshot after 2 cooldown steps (covers BOTH T=8 & T=16 in interleaved Stage 3!)
+                if cd_steps_done <= 2:
+                    compiles_after_cd = dynamo_compile_count()
 
-            skey = f"{cur_st.img_size}_T{cur_st.t_len}"
+            skey = f"{cur_st.img_size}_T{batch_t}"
             stage_ms.setdefault(skey, []).append(float(ev0.elapsed_time(ev1)))
             losses.append(float(loss.detach().item()))
     finally:
@@ -569,6 +660,15 @@ def run_yaad_arm(
         int(compiles_after_cd - compiles_before_cd)
         if (compiles_before_cd is not None and compiles_after_cd is not None)
         else 0
+    )
+    cg_stats_train = (
+        {
+            k: v
+            for k, v in get_corryaad_cudagraph_stats(raw_model).items()
+            if k != "stage_keys"
+        }
+        if arm.use_s8_yaad_cg
+        else None
     )
 
     # ---- Phase 3: Full Dual-Val (`Primary 598` + `Custom 1,285`) + Long-Horizon `T=16` Eval ----
@@ -621,6 +721,27 @@ def run_yaad_arm(
                         device=device,
                     )
 
+    cg_stats_after_val = (
+        {
+            k: v
+            for k, v in get_corryaad_cudagraph_stats(raw_model).items()
+            if k != "stage_keys"
+        }
+        if arm.use_s8_yaad_cg
+        else None
+    )
+    if cg_stats_train is not None and cg_stats_after_val is not None:
+        assert cg_stats_after_val["total_captures"] == cg_stats_train["total_captures"], (
+            f"Eval triggered unexpected YaadCUDAGraph captures: {cg_stats_train} -> {cg_stats_after_val}"
+        )
+        assert cg_stats_after_val["total_replays"] == cg_stats_train["total_replays"], (
+            f"Eval triggered unexpected YaadCUDAGraph replays: {cg_stats_train} -> {cg_stats_after_val}"
+        )
+        assert cg_stats_after_val["total_stage_evictions"] == cg_stats_train["total_stage_evictions"], (
+            f"Eval triggered unexpected YaadCUDAGraph evictions: {cg_stats_train} -> {cg_stats_after_val}"
+        )
+        clear_corryaad_graphs(raw_model)
+
     return {
         "arm": arm.name,
         "description": arm.description,
@@ -629,12 +750,16 @@ def run_yaad_arm(
         "schedule": arm.schedule_name,
         "use_asymkv_fa3d": arm.use_asymkv_fa3d,
         "use_rmsnorm2d_stem_decoder": arm.use_rmsnorm2d_stem_decoder,
+        "use_s8_yaad_cg": arm.use_s8_yaad_cg,
         "total_steps": total_steps,
         "train_s": round(train_s, 3),
         "wall_s": round(time.perf_counter() - t_wall0, 3),
         "peak_vram_gib": round(peak_gib, 3),
         "horizon_switches": horizon_switches,
+        "stage3_t8_steps": stage3_t8_steps,
+        "stage3_t16_steps": stage3_t16_steps,
         "cooldown_recompiles": cooldown_recompiles,
+        "yaad_cg_stats": cg_stats_train,
         "fp8_info": stack["fp8_info"],
         "compliance": stack["compliance"],
         "yaad_routing": stack["yaad_routing"],
@@ -642,6 +767,7 @@ def run_yaad_arm(
         "zero_leakage": leak_report["zero_leakage_verified"],
         "calib_ms": {f"{k[0]}_T{k[1]}": v for k, v in calib_ms.items()} if calib_ms else None,
         "blended_calib_ms": blended_calib_ms,
+        "stage_steps": {k: len(v) for k, v in stage_ms.items() if v},
         "stage_median_ms": {k: round(statistics.median(v), 3) for k, v in stage_ms.items() if v},
         "loss_first": round(losses[0], 5) if losses else None,
         "loss_last10_mean": round(sum(losses[-10:]) / max(1, len(losses[-10:])), 5) if losses else None,
@@ -671,8 +797,8 @@ def _dry_run() -> None:
             for r in geom
         )
         print(
-            f"  [Arm] {name:28s} | asymkv={str(arm.use_asymkv_fa3d):5s} | {arm.schedule_name:15s} | "
-            f"wd={arm.attn_wd:.3f} aux_lr={arm.aux_lr:.5f} | {stages_s} [MXFP8 OK]"
+            f"  [Arm] {name:32s} | s8_cg={str(arm.use_s8_yaad_cg):5s} | asymkv={str(arm.use_asymkv_fa3d):5s} | "
+            f"{arm.schedule_name:15s} | wd={arm.attn_wd:.3f} aux_lr={arm.aux_lr:.5f} | {stages_s} [MXFP8 OK]"
         )
 
 
