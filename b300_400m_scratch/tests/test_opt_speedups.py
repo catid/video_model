@@ -2870,3 +2870,445 @@ def test_w3_3_polar_express_aol5_and_widened_vmean_parity() -> None:
     assert opt_b._group_plans[0].cg_capture_count == 1
     for pa, pb in zip(ps_a, ps_b):
         assert float(torch.max(torch.abs(pa - pb)).item()) < 1e-6
+
+
+# =============================================================================
+# 8. Gen 8 Wave 6C-2 (OKLS 2D-TMA SYRK+EMA) & Wave 5B (Muon Pure-BF16 SYRK+Poly)
+# =============================================================================
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gen8_okls_2dtma_syrk_ema_parity_smem_and_no_bleed() -> None:
+    from second_opt.optimizers.common import (
+        _okls_syrk_ema_bf16_2dtma_kernel,
+        _supports_host_tma,
+        fused_bf16_syrk_ema_,
+    )
+
+    device = torch.device("cuda")
+    # 1. Parity, 0.0 bitwise symmetry, & cross-batch bleed traps (incl. K=80 w/ transpose_a=True!)
+    cases = [
+        (4, 2048, 2048, False, True, True, True, None),
+        (4, 2048, 2048, True, True, True, True, None),
+        (2, 512, 1024, False, False, True, True, 128),
+        (2, 512, 1024, True, False, True, True, 128),
+        (4, 256, 80, False, False, True, True, 128),   # K%8==0, K%64!=0: TMA safe for !T
+        (4, 256, 80, True, False, True, True, 128),    # K%64!=0: ptr fallback prevents bleed for T
+        (3, 192, 137, False, False, False, True, 128),
+        (3, 192, 137, True, False, False, True, 128),
+        (2, 48, 40, False, False, True, True, None),
+        (2, 16, 32, True, False, True, True, None),
+    ]
+    for B, R, K, ta, asym, use_av, use_tma, bm in cases:
+        g = torch.Generator(device=device).manual_seed(8000 + B * 31 + R + K + int(ta))
+        scales = torch.arange(1, B + 1, device=device, dtype=torch.float32).view(B, 1, 1) / math.sqrt(K)
+        A_shape = (B, K, R) if ta else (B, R, K)
+        A = (torch.randn(A_shape, device=device, dtype=torch.float32, generator=g) * scales).to(
+            torch.bfloat16
+        ).contiguous()
+        S0 = torch.randn((B, R, R), device=device, dtype=torch.float32, generator=g) * 0.1
+        if asym:
+            S0 = 0.5 * (S0 + S0.mT)
+        av = torch.linspace(0.02, 0.08, B, device=device, dtype=torch.float32) if use_av else None
+
+        A_w = A.float()
+        dS = torch.bmm(A_w.mT, A_w) if ta else torch.bmm(A_w, A_w.mT)
+        S_sym = 0.5 * (S0 + S0.mT)
+        expected = 0.95 * S_sym + (dS * av.view(B, 1, 1) if av is not None else 0.05 * dS)
+        expected = 0.5 * (expected + expected.mT)
+        expected.diagonal(dim1=-2, dim2=-1).add_(1e-5)
+
+        S_out = S0.clone()
+        fused_bf16_syrk_ema_(
+            S_out,
+            A,
+            beta=0.95,
+            alpha=0.05,
+            alpha_vec=av,
+            diag_add=1e-5,
+            transpose_a=ta,
+            assume_symmetric_s=asym,
+            use_tma=use_tma,
+            block_m=bm,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.isfinite(S_out).all()
+        assert float((S_out - S_out.mT).abs().max().item()) == 0.0
+        scale_ref = float(expected.abs().max().item()) + 1.0
+        max_abs = float((S_out - expected).abs().max().item())
+        assert max_abs < 5e-4 * scale_ref, f"SYRK+EMA drift {max_abs:.4e} on {(B, R, K, ta)}"
+
+    # 2. SMEM <= 99 KB & 0 B temporary allocation check on Blackwell/Hopper 2D-TMA
+    if _supports_host_tma(device):
+        A_big = torch.randn((4, 2048, 2048), device=device, dtype=torch.bfloat16).contiguous()
+        S_big = torch.zeros((4, 2048, 2048), device=device, dtype=torch.float32).contiguous()
+        av_big = torch.full((4,), 0.05, device=device, dtype=torch.float32)
+        for ta in (False, True):
+            fused_bf16_syrk_ema_(
+                S_big, A_big, beta=0.95, alpha_vec=av_big, diag_add=1e-6,
+                transpose_a=ta, assume_symmetric_s=True, use_tma=True,
+            )
+        torch.cuda.synchronize(device)
+        checked = 0
+        for entry in getattr(_okls_syrk_ema_bf16_2dtma_kernel, "device_caches", {}).values():
+            kcache = entry[0] if isinstance(entry, tuple) and entry else entry
+            if isinstance(kcache, dict):
+                for compiled in kcache.values():
+                    md = getattr(compiled, "metadata", None)
+                    if md is not None and hasattr(md, "shared"):
+                        assert int(md.shared) <= 99 * 1024, f"SMEM {md.shared} B > 99 KB"
+                        checked += 1
+        assert checked >= 2
+
+        torch.cuda.reset_peak_memory_stats(device)
+        before = torch.cuda.memory_allocated(device)
+        fused_bf16_syrk_ema_(
+            S_big, A_big, beta=0.95, alpha_vec=av_big, diag_add=1e-6,
+            transpose_a=False, assume_symmetric_s=True, use_tma=True,
+        )
+        fused_bf16_syrk_ema_(
+            S_big, A_big, beta=0.95, alpha_vec=av_big, diag_add=1e-6,
+            transpose_a=True, assume_symmetric_s=True, use_tma=True,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.cuda.max_memory_allocated(device) == before
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gen8_muon_bf16_syrk_poly_parity_zero_pad_and_1cg() -> None:
+    from second_opt.optimizers.muon import (
+        VALID_SYRK_NS_MODES,
+        resolve_syrk_ns_dispatch,
+        triton_batched_ns_poly_from_A,
+        triton_batched_syrk_bf16,
+    )
+
+    device = torch.device("cuda")
+    assert VALID_SYRK_NS_MODES == {"auto", "bf16_tma", "bf16_triton", "cublas"}
+    with pytest.raises(ValueError, match="Unknown syrk_ns_mode"):
+        resolve_syrk_ns_dispatch(2, 2048, 7680, mode="fp8_hybrid")
+    cfg_small = resolve_syrk_ns_dispatch(4, 256, 512, mode="auto", device=device)
+    assert not cfg_small.use_syrk and not cfg_small.use_poly
+
+    # 1. Kernel parity, 0.0 symmetry, & zero-padded invariance across aligned, odd, and padded shapes
+    for shape in ((2, 2048, 7680), (4, 512, 2048), (3, 300, 500), (2, 512, 1024)):
+        K, R, C = shape
+        g = torch.Generator(device=device).manual_seed(8100 + R + C)
+        X_f = torch.randn((K, R, C), device=device, dtype=torch.float32, generator=g)
+        X_f = X_f / (torch.linalg.vector_norm(X_f, dim=(1, 2), keepdim=True) + 1e-7)
+        is_zpad = shape == (2, 512, 1024)
+        if is_zpad:
+            X_f[:, 317:, :] = 0.0
+        X = X_f.to(torch.bfloat16).contiguous()
+
+        A_ref = torch.bmm(X, X.mT)
+        A_out = triton_batched_syrk_bf16(X, use_tma=True)
+        B_ref = torch.baddbmm(A_out, A_out, A_out, beta=-4.7750, alpha=2.0315)
+        torch.diagonal(B_ref, dim1=-2, dim2=-1).add_(3.4445)
+        B_out = triton_batched_ns_poly_from_A(A_out, 3.4445, -4.7750, 2.0315, use_tma=True)
+        torch.cuda.synchronize(device)
+
+        assert torch.equal(A_out, A_out.mT) and torch.equal(B_out, B_out.mT)
+        cos_a = float(torch.nn.functional.cosine_similarity(A_out.float().flatten()[None], A_ref.float().flatten()[None]).item())
+        cos_b = float(torch.nn.functional.cosine_similarity(B_out.float().flatten()[None], B_ref.float().flatten()[None]).item())
+        assert cos_a > 0.99999 and cos_b > 0.99999
+        if is_zpad:
+            assert torch.all(A_out[:, 317:, :] == 0.0) and torch.all(A_out[:, :, 317:] == 0.0)
+            X_next = torch.bmm(B_out, X)
+            assert torch.all(X_next[:, 317:, :] == 0.0)
+
+    # 2. End-to-end NorMuonOptimizer auto (TMA SYRK+Poly) vs cublas: 1-CG + tight 12-step weight parity
+    torch.manual_seed(8150)
+    ps_ref = [
+        nn.Parameter(torch.randn(1024, 2048, device=device) * 0.02),
+        nn.Parameter(torch.randn(2048, 1024, device=device) * 0.02),
+    ]
+    ps_auto = [nn.Parameter(p.detach().clone()) for p in ps_ref]
+    opt_kw = dict(
+        lr=1.05e-3,
+        weight_decay=0.025,
+        ns_steps=6,
+        ns_mode="polar_express",
+        ns_precond="aol",
+        nesterov_alpha=0.5,
+        scale_mode="mup_okls",
+        mup_gamma=0.5,
+        cautious_wd=True,
+        adamc_wd=True,
+        use_cudagraph=True,
+        profile_timings=False,
+    )
+    opt_ref = NorMuonOptimizer(ps_ref, syrk_ns_mode="cublas", **opt_kw)
+    opt_auto = NorMuonOptimizer(ps_auto, syrk_ns_mode="auto", **opt_kw)
+    for step in range(1, 13):
+        for o in (opt_ref, opt_auto):
+            o.param_groups[0]["lr"] = 1.05e-3 * (1.0 - 0.03 * step)
+        for pr, pa in zip(ps_ref, ps_auto):
+            g = torch.randn_like(pr) * 0.015
+            pr.grad = g.clone()
+            pa.grad = g.clone()
+        opt_ref.step()
+        opt_auto.step()
+        opt_ref.zero_grad(set_to_none=True)
+        opt_auto.zero_grad(set_to_none=True)
+    torch.cuda.synchronize(device)
+    assert opt_auto._group_plans[0].cg_capture_count == 1
+    for pr, pa in zip(ps_ref, ps_auto):
+        assert float((pr - pa).abs().max().item()) < 5e-4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("profile_timings", [False, True])
+def test_gen8_okls_tma_staggered_ev1_refresh_and_precision_switch_1cg(profile_timings: bool) -> None:
+    torch.manual_seed(8200)
+    device = torch.device("cuda")
+    # 4 square matrices -> 8 factors in 1 dim bucket -> n_chunks=4 staggered slices of 2 every 6 steps!
+    ps_ref = [nn.Parameter(torch.randn(512, 512, device=device) * 0.02) for _ in range(4)]
+    ps_g8 = [nn.Parameter(p.detach().clone()) for p in ps_ref]
+
+    base_kw = dict(
+        lr=0.02,
+        weight_decay=0.015,
+        beta1=0.9,
+        beta2=0.95,
+        eps=1e-8,
+        decomp_mode="it_cancels",
+        q_poles=4,
+        sketch_rank=8,
+        refresh_freq=24,
+        exact_cov_tracking=True,
+        exact_cov_every=1,
+        sketch_mode="ortho",
+        use_bf16_apply=True,
+        normuon_norm=True,
+        cautious_wd=True,
+        nesterov_alpha=0.5,
+        use_cudagraph=True,
+        profile_timings=profile_timings,
+        sketch_seed=8200,
+    )
+    opt_ref = OKLSOptimizer(ps_ref, use_tma_syrk=False, staggered_refresh=False, **base_kw)
+    opt_g8 = OKLSOptimizer(ps_g8, use_tma_syrk=True, staggered_refresh=True, **base_kw)
+
+    for step in range(1, 29):
+        lr_now = 0.02 * (1.0 - 0.015 * step)
+        for o in (opt_ref, opt_g8):
+            o.param_groups[0]["lr"] = lr_now
+        if step == 21:
+            assert opt_ref.on_precision_switch() > 0
+            assert opt_g8.on_precision_switch() > 0
+        for pr, pg in zip(ps_ref, ps_g8):
+            g = torch.randn_like(pr) * 0.02
+            pr.grad = g.clone()
+            pg.grad = g.clone()
+        opt_ref.step()
+        opt_g8.step()
+        opt_ref.zero_grad(set_to_none=True)
+        opt_g8.zero_grad(set_to_none=True)
+    torch.cuda.synchronize(device)
+
+    pl = opt_g8._group_plans[0]
+    # exact_cov_every=1 + staggered_refresh=True -> SINGLE CG slot (NOT 2!) even across refreshes + BF16 CD!
+    if profile_timings:
+        assert pl.steady_phase_capture_count == 1
+        assert len(pl.steady_phase_graphs) == 1
+    else:
+        assert pl.steady_mono_capture_count == 1
+        assert len(pl.steady_mono_graphs) == 1
+    assert pl.staggered_refresh_count >= 4
+    assert pl.refresh_count == 2  # Step 0 warm-start + Step 21 precision-switch flush ONLY
+    for db in pl.dim_buckets:
+        assert float((db.S - db.S.mT).abs().max().item()) == 0.0
+
+    # High trajectory parity vs non-staggered cuBLAS reference (cos > 0.999)
+    for pr, pg in zip(ps_ref, ps_g8):
+        cos = float(torch.nn.functional.cosine_similarity(pr.flatten()[None], pg.flatten()[None]).item())
+        assert cos >= 0.999, f"Gen8 OKLS TMA+staggered(ev=1) param cos={cos:.6f}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gen8_hybrid_w31c_w34_wave4_wave5b_4rank_20step_parity() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    torch.manual_seed(8300)
+    device = torch.device("cuda")
+    world_size = 4
+
+    base_model = _ToySplitPrePostVOSModel(d=512, d_ff=1024, n_layers=4).to(device)
+    for p in base_model.parameters():
+        if p.ndim == 4:
+            p.data = p.data.to(memory_format=torch.channels_last)
+
+    models_ref = [copy.deepcopy(base_model) for _ in range(world_size)]
+    models_g8 = [copy.deepcopy(base_model) for _ in range(world_size)]
+    for ms in (models_ref, models_g8):
+        for m in ms:
+            for p_src, p_dst in zip(base_model.parameters(), m.parameters()):
+                if p_src.ndim == 4:
+                    p_dst.data = p_dst.data.to(memory_format=torch.channels_last)
+
+    def _build_rank_opts(models: list[nn.Module], *, use_g8: bool) -> list[Any]:
+        coll = MockCollectiveAllGather(world_size)
+        opts = []
+        for rank, m in enumerate(models):
+            part = _partition_toy_model(m)
+            sh = build_sharding_plan(part.matrix_params, rank=rank, world_size=world_size)
+            opt = create_optimizer(
+                "hyb_norokls_normuon_v3",
+                part,
+                sharding=sh,
+                lr=0.02,
+                aux_lr=1e-3,
+                weight_decay=0.015,
+                embed_weight_decay=0.01,
+                betas=(0.9, 0.95),
+                eps=1e-8,
+                shard_optimizer=True,
+                kwargs={
+                    "mlp_lr": 1.05e-3,
+                    "mlp_wd": 0.025,
+                    "mlp_ns_precond": "aol",
+                    "aux_conv_lr": 1e-3,
+                    "aux_conv_wd": 0.02,
+                    "aux_conv_ns_precond": "aol",
+                    "aux_corr_lr_scale": 1.5,
+                    "nesterov_alpha": 0.5,
+                    "sketch_seed": 8300 + rank,
+                    "refresh_freq": 16,
+                    "exact_cov_every": 1,
+                    "staggered_refresh": False,
+                    "use_tma_syrk": use_g8,
+                    "mlp_syrk_ns_mode": "auto" if use_g8 else "cublas",
+                    "split_aux_conv_pre_post": True,
+                    "use_cudagraph": False,
+                    "mlp_use_cudagraph": False,
+                    "aux_conv_use_cudagraph": False,
+                    "aux_use_cudagraph": False,
+                    "profile_timings": False,
+                },
+            )
+            sp = enable_optimizer_speedups(
+                opt,
+                sh,
+                enable_mlp_cudagraph=False,
+                enable_dual_stream=True,
+                enable_bf16_pipelined_sync=True,
+                default_comm_dtype=torch.bfloat16,
+                all_gather_op=coll.make_rank_op(rank),
+            )
+            opt.sharding = sp
+            opts.append(opt)
+        return opts
+
+    opts_ref = _build_rank_opts(models_ref, use_g8=False)
+    opts_g8 = _build_rank_opts(models_g8, use_g8=True)
+
+    def _run_rank_step(opt: Any, model: nn.Module, grads: list[torch.Tensor]) -> None:
+        for p, g in zip(model.parameters(), grads):
+            p.grad = g.clone()
+        resolve = opt.step_async(defer_trunk_wait=True)
+        opt.wait_trunk_ready(zero_matrix_grads=True)
+        opt.zero_grad_aux_only()
+        resolve()
+
+    with ThreadPoolExecutor(max_workers=world_size) as pool:
+        for _step in range(1, 21):
+            grads = [torch.randn_like(p) * 0.015 for p in base_model.parameters()]
+            for opts, ms in ((opts_ref, models_ref), (opts_g8, models_g8)):
+                futs = [pool.submit(_run_rank_step, o, m, grads) for o, m in zip(opts, ms)]
+                for f in futs:
+                    f.result()
+    torch.cuda.synchronize(device)
+
+    # All 4 ranks stay tightly synced (< 5e-4; exact BF16 match on all sharded trunk + post-trunk params),
+    # AND Gen 8 matches cuBLAS baseline to < 5e-4!
+    sharded_names = {s.name for s in opts_g8[0].sharding.all_specs}
+    if opts_g8[0].sharding.aux_conv_sharding is not None:
+        sharded_names |= {s.name for s in opts_g8[0].sharding.aux_conv_sharding.all_specs}
+    for r in range(1, world_size):
+        for (n0, p0), (_, pr) in zip(models_g8[0].named_parameters(), models_g8[r].named_parameters()):
+            if n0 in sharded_names:
+                assert torch.equal(p0.data.bfloat16(), pr.data.bfloat16()), (
+                    f"Sharded param {n0} rank 0 vs rank {r} BF16 mismatch after BF16 all_gather"
+                )
+            assert float((p0.data - pr.data).abs().max().item()) < 5e-4, (
+                f"Param {n0} rank 0 vs rank {r} drifted > 5e-4"
+            )
+    max_diff = max(
+        float((pr.data - pg.data).abs().max().item())
+        for pr, pg in zip(models_ref[0].parameters(), models_g8[0].parameters())
+    )
+    assert max_diff < 5e-4, f"4-rank Hybrid Gen8 Wave4+Wave5B drift too high: {max_diff:.6g}"
+    for o in opts_g8:
+        for pl in o.matrix_opt.attn_opt._group_plans.values():
+            for db in pl.dim_buckets:
+                assert float((db.S - db.S.mT).abs().max().item()) == 0.0
+
+    # Also verify full HybridOptimizer W3-1c + W3-4 + Wave4 + Wave5B + staggered(ev=1) single-CG capture!
+    class _NoOpHandle:
+        def wait(self) -> None:
+            return None
+
+    m_cg = copy.deepcopy(base_model)
+    for p_src, p_dst in zip(base_model.parameters(), m_cg.parameters()):
+        if p_src.ndim == 4:
+            p_dst.data = p_dst.data.to(memory_format=torch.channels_last)
+    part_cg = _partition_toy_model(m_cg)
+    sh_cg = build_sharding_plan(part_cg.matrix_params, rank=0, world_size=world_size)
+    opt_cg = create_optimizer(
+        "hyb_norokls_normuon_v3",
+        part_cg,
+        sharding=sh_cg,
+        lr=0.02,
+        aux_lr=1e-3,
+        weight_decay=0.015,
+        embed_weight_decay=0.01,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        shard_optimizer=True,
+        kwargs={
+            "mlp_lr": 1.05e-3,
+            "mlp_wd": 0.025,
+            "mlp_ns_precond": "aol",
+            "aux_conv_lr": 1e-3,
+            "aux_conv_wd": 0.02,
+            "aux_conv_ns_precond": "aol",
+            "aux_corr_lr_scale": 1.5,
+            "nesterov_alpha": 0.5,
+            "sketch_seed": 8300,
+            "refresh_freq": 16,
+            "exact_cov_every": 1,
+            "staggered_refresh": True,
+            "use_tma_syrk": True,
+            "mlp_syrk_ns_mode": "auto",
+            "split_aux_conv_pre_post": True,
+            "use_cudagraph": True,
+            "profile_timings": False,
+        },
+    )
+    sp_cg = enable_optimizer_speedups(
+        opt_cg,
+        sh_cg,
+        enable_mlp_cudagraph=True,
+        enable_dual_stream=True,
+        enable_bf16_pipelined_sync=True,
+        default_comm_dtype=torch.bfloat16,
+    )
+    sp_cg.sync_phase_async = lambda *a, **k: _NoOpHandle()  # type: ignore[method-assign]
+    sp_cg.sync_parameters_async = lambda *a, **k: _NoOpHandle()  # type: ignore[method-assign]
+    opt_cg.sharding = sp_cg
+    for _step in range(1, 15):
+        for p in m_cg.parameters():
+            p.grad = torch.randn_like(p) * 0.015
+        res = opt_cg.step_async(defer_trunk_wait=True)
+        opt_cg.wait_trunk_ready(zero_matrix_grads=True)
+        opt_cg.zero_grad_aux_only()
+        res()
+    torch.cuda.synchronize(device)
+    for pl in opt_cg.matrix_opt.attn_opt._group_plans.values():
+        assert pl.steady_mono_capture_count == 1
+        assert pl.staggered_refresh_count >= 2
+        for db in pl.dim_buckets:
+            assert float((db.S - db.S.mT).abs().max().item()) == 0.0
+    for pl in opt_cg.matrix_opt.mlp_opt._group_plans.values():
+        assert pl.cg_capture_count == 1

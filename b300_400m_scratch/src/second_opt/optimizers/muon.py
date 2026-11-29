@@ -44,7 +44,10 @@ from second_opt.model import ParameterPartition
 from second_opt.optimizers.common import (
     StepTimingRecorder,
     _EventGuardedPinnedRing,
+    _HAS_HOST_TMA,
+    _TritonTensorDescriptor,
     _safe_scale_tensor,
+    _supports_host_tma,
     build_hybrid_matrix_optimizer,
     is_flat_contiguous,
     matrix_shape_2d,
@@ -65,6 +68,9 @@ except Exception:  # pragma: no cover - CPU-only / no-triton fallback
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
     _HAS_TRITON = False
+
+if _HAS_TRITON:
+    from second_opt.optimizers.common import _tri_pid_to_mn
 
 _MATRIX_TIMING_KEYS = ("stats_ms", "decomp_ms", "apply_ms")
 
@@ -1007,6 +1013,426 @@ if _HAS_TRITON:
                 eff_wd = wd_factor
             tl.store(p_ptrs, pv * eff_wd + neg_eff_lr * u_tile, mask=in_mask)
 
+    @triton.jit
+    def _batched_syrk_bf16_2dtma_kernel(
+        x_desc,         # 2D TensorDescriptor [K * R, C], block_shape=[BLOCK, BLOCK_K]
+        a_desc,         # 2D TensorDescriptor [K * R, R], block_shape=[BLOCK, BLOCK]
+        R,
+        C,
+        BLOCK: tl.constexpr,        # 128
+        BLOCK_K: tl.constexpr,      # 64 -> 3 * 32 KB = 96 KB SMEM <= 99 KB (2 CTAs/SM)
+        NUM_STAGES: tl.constexpr,   # 3
+    ):
+        """Blackwell 2D-TMA upper-triangle batched BF16 `A = X @ X^T` (`R % BLOCK == 0`, `C % BLOCK_K == 0`)."""
+        pid_tri = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        tm, tn = _tri_pid_to_mn(pid_tri)
+
+        row_base = pid_k * R
+        m_off = row_base + tm * BLOCK
+        n_off = row_base + tn * BLOCK
+
+        acc = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
+        for k0 in tl.range(0, C, BLOCK_K, num_stages=NUM_STAGES, warp_specialize=False):
+            xm = x_desc.load([m_off, k0])
+            xn = x_desc.load([n_off, k0])
+            acc = tl.dot(xm, tl.trans(xn), acc)
+
+        if tm == tn:
+            c_bf = (0.5 * (acc + tl.trans(acc))).to(tl.bfloat16)
+            a_desc.store([m_off, tn * BLOCK], c_bf)
+        else:
+            c_bf = acc.to(tl.bfloat16)
+            a_desc.store([m_off, tn * BLOCK], c_bf)
+            a_desc.store([n_off, tm * BLOCK], tl.trans(c_bf))
+
+    @triton.jit
+    def _batched_syrk_bf16_ptr_kernel(
+        X_ptr,          # (K, R, C) contiguous BF16
+        A_ptr,          # (K, R, R) contiguous BF16 output
+        R,
+        C,
+        BLOCK: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        NUM_STAGES: tl.constexpr,
+    ):
+        """Universal BF16 upper-triangle batched `A = X @ X^T` for arbitrary `(K, R, C)`."""
+        pid_tri = tl.program_id(0)
+        pid_k = tl.program_id(1).to(tl.int64)
+        tm, tn = _tri_pid_to_mn(pid_tri)
+
+        R64 = tl.full((), R, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        x_base = X_ptr + pid_k * (R64 * C64)
+        a_base = A_ptr + pid_k * (R64 * R64)
+
+        rm = tm.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        rn = tn.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        rm_mask = rm < R64
+        rn_mask = rn < R64
+        rk_offs = tl.arange(0, BLOCK_K).to(tl.int64)
+
+        acc = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
+
+        if tm == tn:
+            for k0 in tl.range(0, C, BLOCK_K, num_stages=NUM_STAGES, warp_specialize=False):
+                kc = k0.to(tl.int64) + rk_offs
+                km = kc < C64
+                xm = tl.load(
+                    x_base + rm[:, None] * C64 + kc[None, :],
+                    mask=rm_mask[:, None] & km[None, :],
+                    other=0.0,
+                )
+                acc = tl.dot(xm, tl.trans(xm), acc)
+            acc_sym = 0.5 * (acc + tl.trans(acc))
+            out_mask = rm_mask[:, None] & rm_mask[None, :]
+            tl.store(a_base + rm[:, None] * R64 + rm[None, :], acc_sym.to(tl.bfloat16), mask=out_mask)
+        else:
+            for k0 in tl.range(0, C, BLOCK_K, num_stages=NUM_STAGES, warp_specialize=False):
+                kc = k0.to(tl.int64) + rk_offs
+                km = kc < C64
+                xm = tl.load(
+                    x_base + rm[:, None] * C64 + kc[None, :],
+                    mask=rm_mask[:, None] & km[None, :],
+                    other=0.0,
+                )
+                xn = tl.load(
+                    x_base + rn[:, None] * C64 + kc[None, :],
+                    mask=rn_mask[:, None] & km[None, :],
+                    other=0.0,
+                )
+                acc = tl.dot(xm, tl.trans(xn), acc)
+            c_bf = acc.to(tl.bfloat16)
+            upper_mask = rm_mask[:, None] & rn_mask[None, :]
+            tl.store(a_base + rm[:, None] * R64 + rn[None, :], c_bf, mask=upper_mask)
+            lower_mask = rn_mask[:, None] & rm_mask[None, :]
+            tl.store(a_base + rn[:, None] * R64 + rm[None, :], tl.trans(c_bf), mask=lower_mask)
+
+    @triton.jit
+    def _batched_ns_poly_bf16_2dtma_kernel(
+        a_desc,         # 2D TensorDescriptor [K * R, R], block_shape=[BLOCK, BLOCK_K]
+        a_sq_desc,      # 2D TensorDescriptor [K * R, R], block_shape=[BLOCK, BLOCK]
+        b_desc,         # 2D TensorDescriptor [K * R, R], block_shape=[BLOCK, BLOCK]
+        R,
+        a_coeff,
+        b_coeff,
+        c_coeff,
+        BLOCK: tl.constexpr,        # 128
+        BLOCK_K: tl.constexpr,      # 64 -> 96 KB SMEM <= 99 KB (2 CTAs/SM)
+        NUM_STAGES: tl.constexpr,   # 3
+    ):
+        """Blackwell 2D-TMA 1-launch upper-triangle `B = a*I + b*A + c*(A @ A)` (`R % BLOCK == 0`)."""
+        pid_tri = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        tm, tn = _tri_pid_to_mn(pid_tri)
+
+        row_base = pid_k * R
+        m_off = row_base + tm * BLOCK
+        n_off = row_base + tn * BLOCK
+
+        acc = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
+        for k0 in tl.range(0, R, BLOCK_K, num_stages=NUM_STAGES, warp_specialize=False):
+            am = a_desc.load([m_off, k0])
+            an = a_desc.load([n_off, k0])
+            acc = tl.dot(am, tl.trans(an), acc)
+
+        a_tile = a_sq_desc.load([m_off, tn * BLOCK]).to(tl.float32)
+        if tm == tn:
+            a_sym = 0.5 * (a_tile + tl.trans(a_tile))
+            acc_sym = 0.5 * (acc + tl.trans(acc))
+            idx = tl.arange(0, BLOCK)
+            res = b_coeff * a_sym + c_coeff * acc_sym + tl.where(idx[:, None] == idx[None, :], a_coeff, 0.0)
+            b_desc.store([m_off, tn * BLOCK], res.to(tl.bfloat16))
+        else:
+            res_bf = (b_coeff * a_tile + c_coeff * acc).to(tl.bfloat16)
+            b_desc.store([m_off, tn * BLOCK], res_bf)
+            b_desc.store([n_off, tm * BLOCK], tl.trans(res_bf))
+
+    @triton.jit
+    def _batched_ns_poly_bf16_ptr_kernel(
+        A_ptr,          # (K, R, R) symmetric contiguous BF16
+        B_ptr,          # (K, R, R) contiguous BF16 output
+        R,
+        a_coeff,
+        b_coeff,
+        c_coeff,
+        BLOCK: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        NUM_STAGES: tl.constexpr,
+    ):
+        """Universal 1-launch upper-triangle `B = a*I + b*A + c*(A @ A)` for arbitrary `(K, R, R)`."""
+        pid_tri = tl.program_id(0)
+        pid_k = tl.program_id(1).to(tl.int64)
+        tm, tn = _tri_pid_to_mn(pid_tri)
+
+        R64 = tl.full((), R, tl.int64)
+        mat_off = pid_k * (R64 * R64)
+        a_base = A_ptr + mat_off
+        b_base = B_ptr + mat_off
+
+        rm = tm.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        rn = tn.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+        rm_mask = rm < R64
+        rn_mask = rn < R64
+        rk_offs = tl.arange(0, BLOCK_K).to(tl.int64)
+
+        acc = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
+
+        if tm == tn:
+            for k0 in tl.range(0, R, BLOCK_K, num_stages=NUM_STAGES, warp_specialize=False):
+                kc = k0.to(tl.int64) + rk_offs
+                km = kc < R64
+                am = tl.load(
+                    a_base + rm[:, None] * R64 + kc[None, :],
+                    mask=rm_mask[:, None] & km[None, :],
+                    other=0.0,
+                )
+                acc = tl.dot(am, tl.trans(am), acc)
+            out_mask = rm_mask[:, None] & rm_mask[None, :]
+            a_tile = tl.load(a_base + rm[:, None] * R64 + rm[None, :], mask=out_mask, other=0.0).to(tl.float32)
+            a_sym = 0.5 * (a_tile + tl.trans(a_tile))
+            acc_sym = 0.5 * (acc + tl.trans(acc))
+            idx = tl.arange(0, BLOCK)
+            diag_mask = idx[:, None] == idx[None, :]
+            res = b_coeff * a_sym + c_coeff * acc_sym + tl.where(diag_mask, a_coeff, 0.0)
+            tl.store(b_base + rm[:, None] * R64 + rm[None, :], res.to(tl.bfloat16), mask=out_mask)
+        else:
+            for k0 in tl.range(0, R, BLOCK_K, num_stages=NUM_STAGES, warp_specialize=False):
+                kc = k0.to(tl.int64) + rk_offs
+                km = kc < R64
+                am = tl.load(
+                    a_base + rm[:, None] * R64 + kc[None, :],
+                    mask=rm_mask[:, None] & km[None, :],
+                    other=0.0,
+                )
+                an = tl.load(
+                    a_base + rn[:, None] * R64 + kc[None, :],
+                    mask=rn_mask[:, None] & km[None, :],
+                    other=0.0,
+                )
+                acc = tl.dot(am, tl.trans(an), acc)
+            upper_mask = rm_mask[:, None] & rn_mask[None, :]
+            a_tile = tl.load(a_base + rm[:, None] * R64 + rn[None, :], mask=upper_mask, other=0.0).to(tl.float32)
+            res_bf = (b_coeff * a_tile + c_coeff * acc).to(tl.bfloat16)
+            tl.store(b_base + rm[:, None] * R64 + rn[None, :], res_bf, mask=upper_mask)
+            lower_mask = rn_mask[:, None] & rm_mask[None, :]
+            tl.store(b_base + rn[:, None] * R64 + rm[None, :], tl.trans(res_bf), mask=lower_mask)
+
+
+# =============================================================================
+# Wave-5B Pure-BF16 Upper-Triangle SYRK & Fused A^2+Poly Dispatch Helpers
+# =============================================================================
+
+VALID_SYRK_NS_MODES: frozenset[str] = frozenset({"auto", "bf16_tma", "bf16_triton", "cublas"})
+
+
+@dataclass(frozen=True)
+class SyrkNSDispatchConfig:
+    """Resolved per-bucket Pure-BF16 SYRK + Fused `A^2+Poly` dispatch configuration."""
+
+    use_syrk: bool
+    use_poly: bool
+    syrk_precision: str  # "cublas" | "bf16_tma" | "bf16_ptr"
+    poly_precision: str  # "cublas" | "bf16_tma" | "bf16_ptr"
+    min_r: int = 512
+
+
+def _select_bf16_syrk_tile(R: int, C: int, K: int) -> tuple[int, int, int, int]:
+    """Return `(BLOCK, BLOCK_K, num_stages, num_warps)` tuned for Blackwell 2-CTA/SM (`SMEM <= 96 KB`)."""
+    if R >= 256 and K * ((R + 127) // 128) * (((R + 127) // 128) + 1) // 2 >= 64:
+        return (128, 64, 3, 4)
+    if R >= 128:
+        return (64, 64, 4, 4)
+    return (32, 32, 3, 4)
+
+
+def resolve_syrk_ns_dispatch(
+    K: int,
+    R: int,
+    C: int,
+    *,
+    mode: str = "auto",
+    min_r: int = 512,
+    device: torch.device | None = None,
+) -> SyrkNSDispatchConfig:
+    """Resolve Pure-BF16 upper-triangle SYRK + fused `A^2+Poly` dispatch for a `(K, R, C)` bucket."""
+    m = str(mode).strip().lower()
+    if m not in VALID_SYRK_NS_MODES:
+        raise ValueError(f"Unknown syrk_ns_mode={mode!r}. Expected one of: {sorted(VALID_SYRK_NS_MODES)}")
+    if m == "cublas" or R < int(min_r):
+        return SyrkNSDispatchConfig(False, False, "cublas", "cublas", min_r=int(min_r))
+    if m == "bf16_tma":
+        return SyrkNSDispatchConfig(True, True, "bf16_tma", "bf16_tma", min_r=int(min_r))
+    if m == "bf16_triton":
+        return SyrkNSDispatchConfig(True, True, "bf16_ptr", "bf16_ptr", min_r=int(min_r))
+
+    # mode == "auto": empirical Blackwell/Hopper (sm >= 90) Pure-BF16 dispatch:
+    # - Wide large MLP buckets (R >= 1024, C > R, e.g. 2x2048x7680): 2D-TMA SYRK + 2D-TMA Poly.
+    # - Large square / medium buckets (R >= 512): cuBLAS SYRK + fused upper-tri Poly (deletes _add_diag).
+    if _supports_host_tma(device):
+        if R >= 1024 and C > R:
+            poly_prec = "bf16_tma" if (R % 128 == 0) else "bf16_ptr"
+            return SyrkNSDispatchConfig(True, True, "bf16_tma", poly_prec, min_r=int(min_r))
+        if R >= 512:
+            poly_prec = "bf16_tma" if (R >= 1024 and R % 128 == 0) else "bf16_ptr"
+            return SyrkNSDispatchConfig(False, True, "cublas", poly_prec, min_r=int(min_r))
+    return SyrkNSDispatchConfig(False, False, "cublas", "cublas", min_r=int(min_r))
+
+
+def triton_batched_syrk_bf16(
+    X: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    use_tma: bool = True,
+    block_size: int | None = None,
+    block_k: int | None = None,
+    num_stages: int | None = None,
+    num_warps: int | None = None,
+) -> torch.Tensor:
+    """Compute symmetric batched `out[k] = X[k] @ X[k]^T` over strictly upper-triangle tiles (`0.0` sym)."""
+    if X.ndim != 3:
+        raise ValueError(f"Expected 3D tensor (K, R, C), got shape {tuple(X.shape)}")
+    K, R, C = int(X.shape[0]), int(X.shape[1]), int(X.shape[2])
+    if out is None:
+        out = torch.empty((K, R, R), device=X.device, dtype=X.dtype)
+    elif tuple(out.shape) != (K, R, R) or out.dtype != X.dtype or out.device != X.device:
+        raise ValueError(
+            f"out must have shape {(K, R, R)}, dtype {X.dtype}, device {X.device}; "
+            f"got {tuple(out.shape)}, {out.dtype}, {out.device}"
+        )
+
+    if not (_HAS_TRITON and X.is_cuda and X.dtype == torch.bfloat16):
+        torch.bmm(X, X.mT, out=out)
+        out.copy_((0.5 * (out.float() + out.mT.float())).to(out.dtype))
+        return out
+
+    Xc = X if X.is_contiguous() else X.contiguous()
+    if not out.is_contiguous():
+        raise ValueError("out tensor must be contiguous for triton_batched_syrk_bf16")
+
+    d_blk, d_bk, d_st, d_nw = _select_bf16_syrk_tile(R, C, K)
+    blk = int(block_size or d_blk)
+    bk = int(block_k or d_bk)
+    st = int(num_stages or d_st)
+    nw = int(num_warps or d_nw)
+
+    while 2 * blk * bk * 2 * st > 98304 and st > 1:
+        st -= 1
+
+    nt = triton.cdiv(R, blk)
+    grid = (nt * (nt + 1) // 2, K)
+    can_2d_tma = (
+        bool(use_tma)
+        and _supports_host_tma(Xc.device)
+        and (R % blk == 0)
+        and (C % bk == 0)
+        and (R >= blk)
+        and (C >= bk)
+        and (Xc.data_ptr() % 16 == 0)
+        and (out.data_ptr() % 16 == 0)
+    )
+    if can_2d_tma:
+        x_desc = _TritonTensorDescriptor.from_tensor(Xc.view(K * R, C), block_shape=[blk, bk])
+        a_desc = _TritonTensorDescriptor.from_tensor(out.view(K * R, R), block_shape=[blk, blk])
+        _batched_syrk_bf16_2dtma_kernel[grid](
+            x_desc, a_desc, R, C, BLOCK=blk, BLOCK_K=bk, NUM_STAGES=st, num_warps=nw
+        )
+    else:
+        _batched_syrk_bf16_ptr_kernel[grid](
+            Xc, out, R, C, BLOCK=blk, BLOCK_K=bk, NUM_STAGES=st, num_warps=nw
+        )
+    return out
+
+
+def triton_batched_ns_poly_from_A(
+    A: torch.Tensor,
+    a: float,
+    b: float,
+    c: float,
+    *,
+    out: torch.Tensor | None = None,
+    use_tma: bool = True,
+    block_size: int | None = None,
+    block_k: int | None = None,
+    num_stages: int | None = None,
+    num_warps: int | None = None,
+) -> torch.Tensor:
+    """Compute symmetric `out[k] = a*I + b*A[k] + c*(A[k] @ A[k])` in 1 launch over upper-tri tiles."""
+    if A.ndim != 3 or int(A.shape[1]) != int(A.shape[2]):
+        raise ValueError(f"Expected square batched tensor (K, R, R), got shape {tuple(A.shape)}")
+    K, R = int(A.shape[0]), int(A.shape[1])
+    if out is None:
+        out = torch.empty((K, R, R), device=A.device, dtype=A.dtype)
+    elif tuple(out.shape) != (K, R, R) or out.dtype != A.dtype or out.device != A.device:
+        raise ValueError(
+            f"out must have shape {(K, R, R)}, dtype {A.dtype}, device {A.device}; "
+            f"got {tuple(out.shape)}, {out.dtype}, {out.device}"
+        )
+
+    if not (_HAS_TRITON and A.is_cuda and A.dtype == torch.bfloat16):
+        torch.baddbmm(A, A, A, beta=float(b), alpha=float(c), out=out)
+        torch.diagonal(out, dim1=-2, dim2=-1).add_(float(a))
+        out.copy_((0.5 * (out.float() + out.mT.float())).to(out.dtype))
+        return out
+
+    Ac = A if A.is_contiguous() else A.contiguous()
+    if not out.is_contiguous():
+        raise ValueError("out tensor must be contiguous for triton_batched_ns_poly_from_A")
+
+    d_blk, d_bk, d_st, d_nw = _select_bf16_syrk_tile(R, R, K)
+    blk = int(block_size or d_blk)
+    bk = int(block_k or d_bk)
+    st = int(num_stages or d_st)
+    nw = int(num_warps or d_nw)
+
+    while 2 * blk * bk * 2 * st > 98304 and st > 1:
+        st -= 1
+
+    nt = triton.cdiv(R, blk)
+    grid = (nt * (nt + 1) // 2, K)
+    can_2d_tma = (
+        bool(use_tma)
+        and _supports_host_tma(Ac.device)
+        and (R % blk == 0)
+        and (R % bk == 0)
+        and (R >= blk)
+        and (R >= bk)
+        and (Ac.data_ptr() % 16 == 0)
+        and (out.data_ptr() % 16 == 0)
+    )
+    if can_2d_tma:
+        a2d = Ac.view(K * R, R)
+        a_desc = _TritonTensorDescriptor.from_tensor(a2d, block_shape=[blk, bk])
+        a_sq_desc = _TritonTensorDescriptor.from_tensor(a2d, block_shape=[blk, blk])
+        b_desc = _TritonTensorDescriptor.from_tensor(out.view(K * R, R), block_shape=[blk, blk])
+        _batched_ns_poly_bf16_2dtma_kernel[grid](
+            a_desc,
+            a_sq_desc,
+            b_desc,
+            R,
+            float(a),
+            float(b),
+            float(c),
+            BLOCK=blk,
+            BLOCK_K=bk,
+            NUM_STAGES=st,
+            num_warps=nw,
+        )
+    else:
+        _batched_ns_poly_bf16_ptr_kernel[grid](
+            Ac,
+            out,
+            R,
+            float(a),
+            float(b),
+            float(c),
+            BLOCK=blk,
+            BLOCK_K=bk,
+            NUM_STAGES=st,
+            num_warps=nw,
+        )
+    return out
+
 
 # =============================================================================
 # Coefficient / Scaling Helpers & Standalone Newton-Schulz Utility
@@ -1517,6 +1943,7 @@ class MuonOptimizer(torch.optim.Optimizer):
         use_bf16_ns: bool | None = None,
         use_triton: bool = True,
         fast_ns: bool = True,
+        syrk_ns_mode: str = "auto",
         profile_timings: bool = True,
     ) -> None:
         if lr < 0.0:
@@ -1595,6 +2022,12 @@ class MuonOptimizer(torch.optim.Optimizer):
         self.use_bf16_ns = use_bf16_ns
         self.use_triton = bool(use_triton)
         self.fast_ns = bool(fast_ns)
+        norm_syrk_mode = str(syrk_ns_mode).strip().lower()
+        if norm_syrk_mode not in VALID_SYRK_NS_MODES:
+            raise ValueError(
+                f"Invalid syrk_ns_mode={syrk_ns_mode!r}. Expected one of: {sorted(VALID_SYRK_NS_MODES)}"
+            )
+        self.syrk_ns_mode = norm_syrk_mode
         self.profile_timings = bool(profile_timings)
         self._supports_native_clip_scale: bool = True
 
@@ -2327,9 +2760,17 @@ class MuonOptimizer(torch.optim.Optimizer):
             grid_a = (triton.cdiv(R * R, 2048), K)
             use_fast_bmm = R >= 128
             grid_diag = (triton.cdiv(R, 256), K)
+            syrk_cfg = resolve_syrk_ns_dispatch(
+                K, R, C, mode=self.syrk_ns_mode, min_r=512, device=x.device
+            )
 
             for step_idx, (a, b, c) in enumerate(self.step_coeffs):
-                torch.bmm(x, x.mT, out=A)
+                if syrk_cfg.use_syrk:
+                    triton_batched_syrk_bf16(
+                        x, out=A, use_tma=(syrk_cfg.syrk_precision == "bf16_tma")
+                    )
+                else:
+                    torch.bmm(x, x.mT, out=A)
                 if step_idx == 0 and precond != "none":
                     if precond == "aol":
                         assert d_buf is not None
@@ -2346,12 +2787,23 @@ class MuonOptimizer(torch.optim.Optimizer):
                         _apply_step0_ns_precond_(
                             x, A, ns_precond=precond, safety_factor=sf, eps=eps
                         )
-                torch.baddbmm(A, A, A, beta=b, alpha=c, out=B)
-                if use_fast_bmm:
-                    _add_diag_bf16_kernel[grid_diag](B, R, float(a), BLOCK=256, num_warps=4)
+                if syrk_cfg.use_poly:
+                    triton_batched_ns_poly_from_A(
+                        A,
+                        float(a),
+                        float(b),
+                        float(c),
+                        out=B,
+                        use_tma=(syrk_cfg.poly_precision == "bf16_tma"),
+                    )
                     torch.bmm(B, x, out=x_next)
                 else:
-                    torch.baddbmm(x, B, x, beta=a, alpha=1.0, out=x_next)
+                    torch.baddbmm(A, A, A, beta=b, alpha=c, out=B)
+                    if use_fast_bmm:
+                        _add_diag_bf16_kernel[grid_diag](B, R, float(a), BLOCK=256, num_warps=4)
+                        torch.bmm(B, x, out=x_next)
+                    else:
+                        torch.baddbmm(x, B, x, beta=a, alpha=1.0, out=x_next)
                 x, x_next = x_next, x
 
             bucket.out_buf = x
@@ -3130,6 +3582,7 @@ class MuonOptimizer(torch.optim.Optimizer):
             self.ns_precond,
             self.cautious_wd,
             self.fast_ns,
+            self.syrk_ns_mode,
             bool(torch.backends.cuda.matmul.allow_tf32),
         )
 
@@ -3453,6 +3906,7 @@ class MuonOptimizer(torch.optim.Optimizer):
             self.ns_precond,
             self.cautious_wd,
             self.fast_ns,
+            self.syrk_ns_mode,
             bool(torch.backends.cuda.matmul.allow_tf32),
         )
 
@@ -3708,6 +4162,7 @@ class NorMuonOptimizer(MuonOptimizer):
         use_bf16_ns: bool | None = None,
         use_triton: bool = True,
         fast_ns: bool = True,
+        syrk_ns_mode: str = "auto",
         profile_timings: bool = True,
     ) -> None:
         super().__init__(
@@ -3739,6 +4194,7 @@ class NorMuonOptimizer(MuonOptimizer):
             use_bf16_ns=use_bf16_ns,
             use_triton=use_triton,
             fast_ns=fast_ns,
+            syrk_ns_mode=syrk_ns_mode,
             profile_timings=profile_timings,
         )
 
@@ -3815,6 +4271,7 @@ def _build_muon_hybrid(
         use_bf16_ns = bool(use_bf16_ns)
     use_triton = bool(kwargs.get("use_triton", True))
     fast_ns = bool(kwargs.get("fast_ns", True))
+    syrk_ns_mode = str(kwargs.get("syrk_ns_mode", "auto"))
     profile_timings = bool(kwargs.get("profile_timings", True))
 
     matrix_opt: MuonOptimizer | None = None
@@ -3844,6 +4301,7 @@ def _build_muon_hybrid(
             use_bf16_ns=use_bf16_ns,
             use_triton=use_triton,
             fast_ns=fast_ns,
+            syrk_ns_mode=syrk_ns_mode,
             profile_timings=profile_timings,
         )
         if opt_cls is MuonOptimizer:
@@ -4060,6 +4518,8 @@ __all__ = [
     "JORDAN_NS_COEFFICIENTS",
     "POLAR_EXPRESS_COEFFICIENTS",
     "POLAR_EXPRESS_SAFETY_FACTOR",
+    "VALID_SYRK_NS_MODES",
+    "SyrkNSDispatchConfig",
     "MuonOptimizer",
     "NorMuonOptimizer",
     "build_muon_optimizer",
@@ -4070,4 +4530,7 @@ __all__ = [
     "muon_scale_factor",
     "newton_schulz_orthogonalize",
     "resolve_ns_coefficients",
+    "resolve_syrk_ns_dispatch",
+    "triton_batched_ns_poly_from_A",
+    "triton_batched_syrk_bf16",
 ]

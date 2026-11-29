@@ -1419,12 +1419,563 @@ def devos_deform_sample(
     return out
 
 
+# =============================================================================
+# 5. Gen 8 S11 Wave-6C 1-Pass Coalesced NHWC K-Point Deformable Attention (`DeVOS`)
+# =============================================================================
+# Fuses `tanh`, `softmax`, border-clamped bilinear gather, and weighted sum directly from
+# raw `[N, H, W, 3*K]` NHWC logits (eliminating FP32 `raw`/`dy_px`/`dx_px`/`attn_w` HBM
+# allocations, skipping zero-weight corner atomics in backward, and supporting arbitrary C!).
+
+
+def devos_deform_attn_pytorch(
+    v: torch.Tensor,
+    raw: torch.Tensor,
+    *,
+    max_offset_px: float = 8.0,
+    n_points: int = 4,
+) -> torch.Tensor:
+    """Exact FP64-safe reference for fused K-point deformable bilinear attention (`NCHW` inputs)."""
+    N, C, H, W = v.shape
+    K = int(n_points)
+    compute_dtype = torch.float64 if (v.dtype == torch.float64 or raw.dtype == torch.float64) else torch.float32
+    raw_f = raw.to(dtype=compute_dtype)
+    v_f = v.to(dtype=compute_dtype)
+
+    dy_px = float(max_offset_px) * torch.tanh(raw_f[:, 0:K])
+    dx_px = float(max_offset_px) * torch.tanh(raw_f[:, K : 2 * K])
+    attn_w = torch.softmax(raw_f[:, 2 * K : 3 * K], dim=1)
+
+    xs = (2.0 * (torch.arange(W, device=v.device, dtype=compute_dtype) + 0.5) / float(W)) - 1.0
+    ys = (2.0 * (torch.arange(H, device=v.device, dtype=compute_dtype) + 0.5) / float(H)) - 1.0
+    yy, xx = torch.meshgrid(ys, xs, indexing="ij")
+    base_x = xx.unsqueeze(0)
+    base_y = yy.unsqueeze(0)
+
+    dx_norm = dx_px * (2.0 / float(max(W, 1)))
+    dy_norm = dy_px * (2.0 / float(max(H, 1)))
+
+    agg = torch.zeros_like(v_f)
+    for k in range(K):
+        gk = torch.stack([base_x + dx_norm[:, k], base_y + dy_norm[:, k]], dim=-1)
+        vk = F.grid_sample(v_f, gk, mode="bilinear", padding_mode="border", align_corners=False)
+        agg = agg + attn_w[:, k : k + 1] * vk
+    return agg.to(dtype=v.dtype)
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _devos_deform_attn_fwd_kernel(
+        v_ptr,          # [N, H, W, C] contiguous
+        raw_ptr,        # [N, H, W, 3*K] contiguous
+        out_ptr,        # [N, H, W, C] contiguous
+        H, W, C,
+        max_offset_px,
+        K: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """1-pass multi-pixel coalesced NHWC K-point deformable bilinear gather (0 atomics, SMEM <= 2 KB)."""
+        pid_p = tl.program_id(0).to(tl.int64)
+        n_idx = tl.program_id(1).to(tl.int64)
+        pid_c = tl.program_id(2).to(tl.int64)
+
+        H64 = tl.full((), H, tl.int64)
+        W64 = tl.full((), W, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        hw64 = H64 * W64
+
+        p_offs = pid_p * BLOCK_P + tl.arange(0, BLOCK_P).to(tl.int64)
+        p_mask = p_offs < hw64
+        y_idx = p_offs // W64
+        x_idx = p_offs % W64
+
+        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        c_mask = c_offs < C64
+        mask2d = p_mask[:, None] & c_mask[None, :]
+
+        raw_base = (n_idx * hw64 + p_offs) * (3 * K)
+        a_max = tl.full((BLOCK_P,), -1.0e38, dtype=tl.float32)
+        for k in tl.static_range(K):
+            ak = tl.load(raw_ptr + raw_base + (2 * K + k), mask=p_mask, other=-1.0e38).to(tl.float32)
+            a_max = tl.maximum(a_max, ak)
+
+        sum_exp = tl.zeros((BLOCK_P,), dtype=tl.float32)
+        for k in tl.static_range(K):
+            ak = tl.load(raw_ptr + raw_base + (2 * K + k), mask=p_mask, other=-1.0e38).to(tl.float32)
+            sum_exp += tl.math.exp2((ak - a_max) * 1.4426950408889634)
+        inv_sum = 1.0 / sum_exp
+
+        h_lim = (H64 - 1).to(tl.float32)
+        w_lim = (W64 - 1).to(tl.float32)
+        y_f = y_idx.to(tl.float32)
+        x_f = x_idx.to(tl.float32)
+        v_n_ptr = v_ptr + n_idx * hw64 * C64
+        out_n_ptr = out_ptr + n_idx * hw64 * C64
+
+        acc = tl.zeros((BLOCK_P, BLOCK_C), dtype=tl.float32)
+        for k in tl.static_range(K):
+            r_dy = tl.load(raw_ptr + raw_base + k, mask=p_mask, other=0.0).to(tl.float32)
+            r_dx = tl.load(raw_ptr + raw_base + (K + k), mask=p_mask, other=0.0).to(tl.float32)
+            r_a = tl.load(raw_ptr + raw_base + (2 * K + k), mask=p_mask, other=-1.0e38).to(tl.float32)
+
+            wk = tl.math.exp2((r_a - a_max) * 1.4426950408889634) * inv_sum
+            ty = 2.0 * tl.sigmoid(2.0 * r_dy) - 1.0
+            tx = 2.0 * tl.sigmoid(2.0 * r_dx) - 1.0
+
+            iy = y_f + max_offset_px * ty
+            ix = x_f + max_offset_px * tx
+            iy_c = tl.minimum(tl.maximum(iy, 0.0), h_lim)
+            ix_c = tl.minimum(tl.maximum(ix, 0.0), w_lim)
+
+            y0 = tl.floor(iy_c).to(tl.int64)
+            x0 = tl.floor(ix_c).to(tl.int64)
+            y1 = tl.minimum(y0 + 1, H64 - 1)
+            x1 = tl.minimum(x0 + 1, W64 - 1)
+            fy = iy_c - y0.to(tl.float32)
+            fx = ix_c - x0.to(tl.float32)
+
+            om_fy = 1.0 - fy
+            om_fx = 1.0 - fx
+            w00 = om_fy * om_fx
+            w01 = om_fy * fx
+            w10 = fy * om_fx
+            w11 = fy * fx
+
+            v00 = tl.load(v_n_ptr + (y0 * W64 + x0)[:, None] * C64 + c_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            v01 = tl.load(v_n_ptr + (y0 * W64 + x1)[:, None] * C64 + c_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            v10 = tl.load(v_n_ptr + (y1 * W64 + x0)[:, None] * C64 + c_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            v11 = tl.load(v_n_ptr + (y1 * W64 + x1)[:, None] * C64 + c_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+
+            vk = w00[:, None] * v00 + w01[:, None] * v01 + w10[:, None] * v10 + w11[:, None] * v11
+            acc += wk[:, None] * vk
+
+        tl.store(out_n_ptr + p_offs[:, None] * C64 + c_offs[None, :], acc, mask=mask2d)
+
+    @triton.jit
+    def _devos_deform_attn_bwd_kernel(
+        go_ptr,         # [N, H, W, C] contiguous grad_out
+        v_ptr,          # [N, H, W, C] contiguous
+        raw_ptr,        # [N, H, W, 3*K] contiguous
+        dv_f32_ptr,     # [N, H, W, C] FP32 zero-init accumulator
+        draw_f32_ptr,   # [N, H, W, 3*K] FP32 output (zero atomics!)
+        H, W, C,
+        max_offset_px,
+        K: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        SINGLE_C_TILE: tl.constexpr,
+    ):
+        """1-launch multi-pixel coalesced NHWC backward (0 atomics on d_raw, zero-weight-skipping d_v)."""
+        pid_p = tl.program_id(0).to(tl.int64)
+        n_idx = tl.program_id(1).to(tl.int64)
+
+        H64 = tl.full((), H, tl.int64)
+        W64 = tl.full((), W, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        hw64 = H64 * W64
+
+        p_offs = pid_p * BLOCK_P + tl.arange(0, BLOCK_P).to(tl.int64)
+        p_mask = p_offs < hw64
+        y_idx = p_offs // W64
+        x_idx = p_offs % W64
+
+        raw_base = (n_idx * hw64 + p_offs) * (3 * K)
+        a_max = tl.full((BLOCK_P,), -1.0e38, dtype=tl.float32)
+        for k in tl.static_range(K):
+            ak = tl.load(raw_ptr + raw_base + (2 * K + k), mask=p_mask, other=-1.0e38).to(tl.float32)
+            a_max = tl.maximum(a_max, ak)
+
+        sum_exp = tl.zeros((BLOCK_P,), dtype=tl.float32)
+        for k in tl.static_range(K):
+            ak = tl.load(raw_ptr + raw_base + (2 * K + k), mask=p_mask, other=-1.0e38).to(tl.float32)
+            sum_exp += tl.math.exp2((ak - a_max) * 1.4426950408889634)
+        inv_sum = 1.0 / sum_exp
+
+        h_lim = (H64 - 1).to(tl.float32)
+        w_lim = (W64 - 1).to(tl.float32)
+        y_f = y_idx.to(tl.float32)
+        x_f = x_idx.to(tl.float32)
+        v_n_ptr = v_ptr + n_idx * hw64 * C64
+        dv_n_ptr = dv_f32_ptr + n_idx * hw64 * C64
+        go_n_ptr = go_ptr + n_idx * hw64 * C64
+
+        if SINGLE_C_TILE:
+            c_offs_s = tl.arange(0, BLOCK_C).to(tl.int64)
+            c_mask_s = c_offs_s < C64
+            mask2d_s = p_mask[:, None] & c_mask_s[None, :]
+            go_cached = tl.load(
+                go_n_ptr + p_offs[:, None] * C64 + c_offs_s[None, :], mask=mask2d_s, other=0.0
+            ).to(tl.float32)
+
+        weighted_dot_sum = tl.zeros((BLOCK_P,), dtype=tl.float32)
+
+        for k in tl.static_range(K):
+            r_dy = tl.load(raw_ptr + raw_base + k, mask=p_mask, other=0.0).to(tl.float32)
+            r_dx = tl.load(raw_ptr + raw_base + (K + k), mask=p_mask, other=0.0).to(tl.float32)
+            r_a = tl.load(raw_ptr + raw_base + (2 * K + k), mask=p_mask, other=-1.0e38).to(tl.float32)
+
+            wk = tl.math.exp2((r_a - a_max) * 1.4426950408889634) * inv_sum
+            ty = 2.0 * tl.sigmoid(2.0 * r_dy) - 1.0
+            tx = 2.0 * tl.sigmoid(2.0 * r_dx) - 1.0
+
+            iy = y_f + max_offset_px * ty
+            ix = x_f + max_offset_px * tx
+            iy_c = tl.minimum(tl.maximum(iy, 0.0), h_lim)
+            ix_c = tl.minimum(tl.maximum(ix, 0.0), w_lim)
+
+            diy_ok = (iy > 0.0) & (iy < h_lim)
+            dix_ok = (ix > 0.0) & (ix < w_lim)
+
+            y0 = tl.floor(iy_c).to(tl.int64)
+            x0 = tl.floor(ix_c).to(tl.int64)
+            y1 = tl.minimum(y0 + 1, H64 - 1)
+            x1 = tl.minimum(x0 + 1, W64 - 1)
+            fy = iy_c - y0.to(tl.float32)
+            fx = ix_c - x0.to(tl.float32)
+
+            om_fy = 1.0 - fy
+            om_fx = 1.0 - fx
+            w00 = om_fy * om_fx
+            w01 = om_fy * fx
+            w10 = fy * om_fx
+            w11 = fy * fx
+
+            p00 = (y0 * W64 + x0)[:, None] * C64
+            p01 = (y0 * W64 + x1)[:, None] * C64
+            p10 = (y1 * W64 + x0)[:, None] * C64
+            p11 = (y1 * W64 + x1)[:, None] * C64
+
+            if SINGLE_C_TILE:
+                v00 = tl.load(v_n_ptr + p00 + c_offs_s[None, :], mask=mask2d_s, other=0.0).to(tl.float32)
+                v01 = tl.load(v_n_ptr + p01 + c_offs_s[None, :], mask=mask2d_s, other=0.0).to(tl.float32)
+                v10 = tl.load(v_n_ptr + p10 + c_offs_s[None, :], mask=mask2d_s, other=0.0).to(tl.float32)
+                v11 = tl.load(v_n_ptr + p11 + c_offs_s[None, :], mask=mask2d_s, other=0.0).to(tl.float32)
+
+                vk = w00[:, None] * v00 + w01[:, None] * v01 + w10[:, None] * v10 + w11[:, None] * v11
+                dv_dy = om_fx[:, None] * (v10 - v00) + fx[:, None] * (v11 - v01)
+                dv_dx = om_fy[:, None] * (v01 - v00) + fy[:, None] * (v11 - v10)
+
+                dot_vk = tl.sum(go_cached * vk, axis=1)
+                dot_iy = tl.sum(go_cached * dv_dy, axis=1)
+                dot_ix = tl.sum(go_cached * dv_dx, axis=1)
+
+                go_w = go_cached * wk[:, None]
+                tl.atomic_add(dv_n_ptr + p00 + c_offs_s[None, :], go_w * w00[:, None], mask=mask2d_s & (w00[:, None] != 0.0))
+                tl.atomic_add(dv_n_ptr + p01 + c_offs_s[None, :], go_w * w01[:, None], mask=mask2d_s & (w01[:, None] != 0.0))
+                tl.atomic_add(dv_n_ptr + p10 + c_offs_s[None, :], go_w * w10[:, None], mask=mask2d_s & (w10[:, None] != 0.0))
+                tl.atomic_add(dv_n_ptr + p11 + c_offs_s[None, :], go_w * w11[:, None], mask=mask2d_s & (w11[:, None] != 0.0))
+            else:
+                dot_vk = tl.zeros((BLOCK_P,), dtype=tl.float32)
+                dot_iy = tl.zeros((BLOCK_P,), dtype=tl.float32)
+                dot_ix = tl.zeros((BLOCK_P,), dtype=tl.float32)
+
+                for c_start in range(0, C, BLOCK_C):
+                    c_offs = c_start + tl.arange(0, BLOCK_C).to(tl.int64)
+                    c_mask = c_offs < C64
+                    mask2d = p_mask[:, None] & c_mask[None, :]
+                    go = tl.load(go_n_ptr + p_offs[:, None] * C64 + c_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+                    v00 = tl.load(v_n_ptr + p00 + c_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+                    v01 = tl.load(v_n_ptr + p01 + c_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+                    v10 = tl.load(v_n_ptr + p10 + c_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+                    v11 = tl.load(v_n_ptr + p11 + c_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+
+                    vk = w00[:, None] * v00 + w01[:, None] * v01 + w10[:, None] * v10 + w11[:, None] * v11
+                    dv_dy = om_fx[:, None] * (v10 - v00) + fx[:, None] * (v11 - v01)
+                    dv_dx = om_fy[:, None] * (v01 - v00) + fy[:, None] * (v11 - v10)
+
+                    dot_vk += tl.sum(go * vk, axis=1)
+                    dot_iy += tl.sum(go * dv_dy, axis=1)
+                    dot_ix += tl.sum(go * dv_dx, axis=1)
+
+                    go_w = go * wk[:, None]
+                    tl.atomic_add(dv_n_ptr + p00 + c_offs[None, :], go_w * w00[:, None], mask=mask2d & (w00[:, None] != 0.0))
+                    tl.atomic_add(dv_n_ptr + p01 + c_offs[None, :], go_w * w01[:, None], mask=mask2d & (w01[:, None] != 0.0))
+                    tl.atomic_add(dv_n_ptr + p10 + c_offs[None, :], go_w * w10[:, None], mask=mask2d & (w10[:, None] != 0.0))
+                    tl.atomic_add(dv_n_ptr + p11 + c_offs[None, :], go_w * w11[:, None], mask=mask2d & (w11[:, None] != 0.0))
+
+            d_iy = tl.where(diy_ok, wk * dot_iy, 0.0)
+            d_ix = tl.where(dix_ok, wk * dot_ix, 0.0)
+            d_r_dy = d_iy * max_offset_px * (1.0 - ty * ty)
+            d_r_dx = d_ix * max_offset_px * (1.0 - tx * tx)
+            tl.store(draw_f32_ptr + raw_base + k, d_r_dy, mask=p_mask)
+            tl.store(draw_f32_ptr + raw_base + (K + k), d_r_dx, mask=p_mask)
+            tl.store(draw_f32_ptr + raw_base + (2 * K + k), dot_vk, mask=p_mask)
+            weighted_dot_sum += wk * dot_vk
+
+        for k in tl.static_range(K):
+            r_a = tl.load(raw_ptr + raw_base + (2 * K + k), mask=p_mask, other=-1.0e38).to(tl.float32)
+            wk = tl.math.exp2((r_a - a_max) * 1.4426950408889634) * inv_sum
+            dot_vk = tl.load(draw_f32_ptr + raw_base + (2 * K + k), mask=p_mask, other=0.0)
+            tl.store(draw_f32_ptr + raw_base + (2 * K + k), wk * (dot_vk - weighted_dot_sum), mask=p_mask)
+
+
+@torch.library.custom_op("second_opt::devos_deform_attn_fwd_v2", mutates_args=())
+def _devos_deform_attn_fwd_op(
+    v_nhwc: torch.Tensor,
+    raw_nhwc: torch.Tensor,
+    max_offset_px: float,
+    n_points: int,
+) -> torch.Tensor:
+    N, H, W, C = v_nhwc.shape
+    K = int(n_points)
+    if (
+        _HAS_TRITON
+        and v_nhwc.is_cuda
+        and raw_nhwc.is_cuda
+        and v_nhwc.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and raw_nhwc.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and 1 <= K <= 8
+        and N > 0
+        and H > 0
+        and W > 0
+        and C > 0
+    ):
+        vc = v_nhwc.contiguous()
+        rc = raw_nhwc.contiguous()
+        out = torch.empty(vc.shape, device=vc.device, dtype=vc.dtype, memory_format=torch.contiguous_format)
+        block_c = min(128, max(16, triton.next_power_of_2(C)))
+        block_p = 16 if block_c <= 64 else 8
+        grid = (triton.cdiv(H * W, block_p), N, triton.cdiv(C, block_c))
+        _devos_deform_attn_fwd_kernel[grid](
+            vc, rc, out, H, W, C, float(max_offset_px),
+            K=K, BLOCK_P=block_p, BLOCK_C=block_c,
+            num_warps=4, num_stages=2,
+        )
+        return out
+
+    v_nchw = v_nhwc.permute(0, 3, 1, 2).contiguous()
+    raw_nchw = raw_nhwc.permute(0, 3, 1, 2).contiguous()
+    out_nchw = devos_deform_attn_pytorch(v_nchw, raw_nchw, max_offset_px=float(max_offset_px), n_points=K)
+    return out_nchw.permute(0, 2, 3, 1).contiguous()
+
+
+@_devos_deform_attn_fwd_op.register_fake
+def _(v_nhwc: torch.Tensor, raw_nhwc: torch.Tensor, max_offset_px: float, n_points: int) -> torch.Tensor:
+    return torch.empty(v_nhwc.shape, device=v_nhwc.device, dtype=v_nhwc.dtype, memory_format=torch.contiguous_format)
+
+
+@torch.library.custom_op("second_opt::devos_deform_attn_bwd_v2", mutates_args=())
+def _devos_deform_attn_bwd_op(
+    grad_out_nhwc: torch.Tensor,
+    v_nhwc: torch.Tensor,
+    raw_nhwc: torch.Tensor,
+    max_offset_px: float,
+    n_points: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    N, H, W, C = v_nhwc.shape
+    K = int(n_points)
+    if (
+        _HAS_TRITON
+        and v_nhwc.is_cuda
+        and raw_nhwc.is_cuda
+        and v_nhwc.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and raw_nhwc.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and 1 <= K <= 8
+        and N > 0
+        and H > 0
+        and W > 0
+        and C > 0
+    ):
+        goc = grad_out_nhwc.contiguous()
+        vc = v_nhwc.contiguous()
+        rc = raw_nhwc.contiguous()
+        dv_f32 = torch.zeros((N, H, W, C), device=vc.device, dtype=torch.float32)
+        draw_f32 = torch.empty((N, H, W, 3 * K), device=rc.device, dtype=torch.float32)
+        block_c = min(128, max(16, triton.next_power_of_2(C)))
+        block_p = 8 if block_c <= 64 else 4
+        grid = (triton.cdiv(H * W, block_p), N)
+        _devos_deform_attn_bwd_kernel[grid](
+            goc, vc, rc, dv_f32, draw_f32, H, W, C, float(max_offset_px),
+            K=K, BLOCK_P=block_p, BLOCK_C=block_c, SINGLE_C_TILE=(C <= block_c),
+            num_warps=4, num_stages=2,
+        )
+        return dv_f32.to(dtype=v_nhwc.dtype).contiguous(), draw_f32.to(dtype=raw_nhwc.dtype).contiguous()
+
+    calc_dt = torch.float64 if (v_nhwc.dtype == torch.float64 or raw_nhwc.dtype == torch.float64) else torch.float32
+    v_f = v_nhwc.to(dtype=calc_dt)
+    r_f = raw_nhwc.to(dtype=calc_dt)
+    go_f = grad_out_nhwc.to(dtype=calc_dt)
+
+    raw_dy = r_f[..., :K]
+    raw_dx = r_f[..., K : 2 * K]
+    raw_a = r_f[..., 2 * K : 3 * K]
+    ty = torch.tanh(raw_dy)
+    tx = torch.tanh(raw_dx)
+    scale = float(max_offset_px)
+    dy_px = ty * scale
+    dx_px = tx * scale
+    attn_w = torch.softmax(raw_a, dim=-1)
+
+    yy = torch.arange(H, device=v_nhwc.device, dtype=calc_dt).view(1, H, 1, 1)
+    xx = torch.arange(W, device=v_nhwc.device, dtype=calc_dt).view(1, 1, W, 1)
+    iy = yy + dy_px
+    ix = xx + dx_px
+    h_lim = float(H - 1)
+    w_lim = float(W - 1)
+    diy_ok = (iy > 0.0) & (iy < h_lim)
+    dix_ok = (ix > 0.0) & (ix < w_lim)
+    iy_c = iy.clamp(0.0, h_lim)
+    ix_c = ix.clamp(0.0, w_lim)
+
+    y0 = torch.floor(iy_c).to(torch.long)
+    x0 = torch.floor(ix_c).to(torch.long)
+    fy = iy_c - y0.to(dtype=calc_dt)
+    fx = ix_c - x0.to(dtype=calc_dt)
+    y1 = (y0 + 1).clamp(max=H - 1)
+    x1 = (x0 + 1).clamp(max=W - 1)
+
+    w00 = (1.0 - fy) * (1.0 - fx)
+    w01 = (1.0 - fy) * fx
+    w10 = fy * (1.0 - fx)
+    w11 = fy * fx
+
+    v_flat = v_f.reshape(N * H * W, C)
+    go_flat = go_f.reshape(N * H * W, C)
+    dv_flat = torch.zeros_like(v_flat)
+    n_base = (torch.arange(N, device=v_nhwc.device, dtype=torch.long) * (H * W)).view(N, 1, 1)
+
+    draw_dy = torch.empty((N, H, W, K), device=v_nhwc.device, dtype=calc_dt)
+    draw_dx = torch.empty((N, H, W, K), device=v_nhwc.device, dtype=calc_dt)
+    dot_vk_all = torch.empty((N, H, W, K), device=v_nhwc.device, dtype=calc_dt)
+    zeros_hw = torch.zeros((N, H, W), device=v_nhwc.device, dtype=calc_dt)
+
+    for k in range(K):
+        p00 = (n_base + y0[..., k] * W + x0[..., k]).reshape(-1)
+        p01 = (n_base + y0[..., k] * W + x1[..., k]).reshape(-1)
+        p10 = (n_base + y1[..., k] * W + x0[..., k]).reshape(-1)
+        p11 = (n_base + y1[..., k] * W + x1[..., k]).reshape(-1)
+
+        v00, v01, v10, v11 = v_flat[p00], v_flat[p01], v_flat[p10], v_flat[p11]
+        fyk = fy[..., k].reshape(-1, 1)
+        fxk = fx[..., k].reshape(-1, 1)
+        w00k, w01k = w00[..., k].reshape(-1, 1), w01[..., k].reshape(-1, 1)
+        w10k, w11k = w10[..., k].reshape(-1, 1), w11[..., k].reshape(-1, 1)
+        wk_flat = attn_w[..., k].reshape(-1, 1)
+
+        vk = w00k * v00 + w01k * v01 + w10k * v10 + w11k * v11
+        dv_dy = (v10 - v00) * (1.0 - fxk) + (v11 - v01) * fxk
+        dv_dx = (v01 - v00) * (1.0 - fyk) + (v11 - v10) * fyk
+
+        dot_vk_all[..., k] = (go_flat * vk).sum(dim=-1).view(N, H, W)
+        dot_iy = (go_flat * dv_dy).sum(dim=-1).view(N, H, W)
+        dot_ix = (go_flat * dv_dx).sum(dim=-1).view(N, H, W)
+
+        d_iy = torch.where(diy_ok[..., k], attn_w[..., k] * dot_iy, zeros_hw)
+        d_ix = torch.where(dix_ok[..., k], attn_w[..., k] * dot_ix, zeros_hw)
+        draw_dy[..., k] = d_iy * scale * (1.0 - ty[..., k] * ty[..., k])
+        draw_dx[..., k] = d_ix * scale * (1.0 - tx[..., k] * tx[..., k])
+
+        go_w = go_flat * wk_flat
+        dv_flat.index_add_(0, p00, go_w * w00k)
+        dv_flat.index_add_(0, p01, go_w * w01k)
+        dv_flat.index_add_(0, p10, go_w * w10k)
+        dv_flat.index_add_(0, p11, go_w * w11k)
+
+    weighted_dot_sum = (attn_w * dot_vk_all).sum(dim=-1, keepdim=True)
+    draw_a = attn_w * (dot_vk_all - weighted_dot_sum)
+    draw_f = torch.cat([draw_dy, draw_dx, draw_a], dim=-1)
+    return (
+        dv_flat.view(N, H, W, C).to(dtype=v_nhwc.dtype).contiguous(),
+        draw_f.to(dtype=raw_nhwc.dtype).contiguous(),
+    )
+
+
+@_devos_deform_attn_bwd_op.register_fake
+def _(
+    grad_out_nhwc: torch.Tensor,
+    v_nhwc: torch.Tensor,
+    raw_nhwc: torch.Tensor,
+    max_offset_px: float,
+    n_points: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty(v_nhwc.shape, device=v_nhwc.device, dtype=v_nhwc.dtype, memory_format=torch.contiguous_format),
+        torch.empty(raw_nhwc.shape, device=raw_nhwc.device, dtype=raw_nhwc.dtype, memory_format=torch.contiguous_format),
+    )
+
+
+def _devos_deform_attn_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
+    v_nhwc, raw_nhwc, max_offset_px, n_points = inputs
+    ctx.save_for_backward(v_nhwc, raw_nhwc)
+    ctx.max_offset_px = float(max_offset_px)
+    ctx.n_points = int(n_points)
+
+
+def _devos_deform_attn_bwd(ctx: Any, grad_out_nhwc: torch.Tensor) -> tuple[Any, ...]:
+    v_nhwc, raw_nhwc = ctx.saved_tensors
+    dv, draw = _devos_deform_attn_bwd_op(
+        grad_out_nhwc.contiguous(), v_nhwc, raw_nhwc, ctx.max_offset_px, ctx.n_points
+    )
+    return dv, draw, None, None
+
+
+_devos_deform_attn_fwd_op.register_autograd(
+    _devos_deform_attn_bwd, setup_context=_devos_deform_attn_setup_ctx
+)
+
+
+def _devos_deform_attn_fwd_autocast_cuda(
+    v_nhwc: torch.Tensor,
+    raw_nhwc: torch.Tensor,
+    max_offset_px: float,
+    n_points: int,
+) -> torch.Tensor:
+    dt = torch.get_autocast_dtype("cuda")
+    _castable = (torch.float32, torch.float16, torch.bfloat16)
+    vc = v_nhwc.to(dtype=dt) if (v_nhwc.is_cuda and v_nhwc.dtype in _castable and v_nhwc.dtype != dt) else v_nhwc
+    rc = raw_nhwc.to(dtype=dt) if (raw_nhwc.is_cuda and raw_nhwc.dtype in _castable and raw_nhwc.dtype != dt) else raw_nhwc
+    with torch.amp.autocast("cuda", enabled=False):
+        return _devos_deform_attn_fwd_op(vc, rc, max_offset_px, n_points)
+
+
+def _devos_deform_attn_bwd_autocast_cuda(
+    grad_out_nhwc: torch.Tensor,
+    v_nhwc: torch.Tensor,
+    raw_nhwc: torch.Tensor,
+    max_offset_px: float,
+    n_points: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    goc = grad_out_nhwc.to(dtype=v_nhwc.dtype) if grad_out_nhwc.dtype != v_nhwc.dtype else grad_out_nhwc
+    with torch.amp.autocast("cuda", enabled=False):
+        return _devos_deform_attn_bwd_op(goc, v_nhwc, raw_nhwc, max_offset_px, n_points)
+
+
+_SECOND_OPT_FUSED_GN_AUTOCAST_LIB.impl("devos_deform_attn_fwd_v2", _devos_deform_attn_fwd_autocast_cuda, "AutocastCUDA")
+_SECOND_OPT_FUSED_GN_AUTOCAST_LIB.impl("devos_deform_attn_bwd_v2", _devos_deform_attn_bwd_autocast_cuda, "AutocastCUDA")
+
+
+def devos_deform_attn(
+    v: torch.Tensor,
+    raw: torch.Tensor,
+    *,
+    max_offset_px: float = 8.0,
+    n_points: int = 4,
+) -> torch.Tensor:
+    """Drop-in 1-pass fused deformable bilinear attention on 4D `(N, C, H, W)` inputs (zero-copy when `channels_last`!)."""
+    if v.ndim != 4 or raw.ndim != 4:
+        raise ValueError(f"Expected 4D (N, C, H, W) v and raw, got {tuple(v.shape)} and {tuple(raw.shape)}")
+    K = int(n_points)
+    if raw.shape[1] != 3 * K:
+        raise ValueError(f"Expected raw.shape[1] == 3 * n_points ({3 * K}), got {raw.shape[1]}")
+    want_cl = bool(v.is_contiguous(memory_format=torch.channels_last))
+    v_nhwc = v.permute(0, 2, 3, 1).contiguous()
+    raw_nhwc = raw.permute(0, 2, 3, 1).contiguous()
+    out_nhwc = _devos_deform_attn_fwd_op(v_nhwc, raw_nhwc, float(max_offset_px), K)
+    out = out_nhwc.permute(0, 3, 1, 2)
+    return out if want_cl else out.contiguous()
+
+
 __all__ = [
     "_HAS_TRITON",
+    "_devos_deform_attn_bwd_op",
+    "_devos_deform_attn_fwd_op",
     "_devos_deform_sample_bwd_op",
     "_devos_deform_sample_fwd_op",
     "_fused_gn_gelu_bwd_op",
     "_fused_gn_gelu_fwd_op",
+    "devos_deform_attn",
+    "devos_deform_attn_pytorch",
     "devos_deform_sample",
     "fused_groupnorm",
     "fused_groupnorm_gelu",

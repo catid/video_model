@@ -43,6 +43,7 @@ from second_opt.vos.metrics import (
     _morphological_boundary_band,
     _sampled_lovasz_hinge_visible,
     compute_corr_aux_loss,
+    compute_distractor_loss,
     compute_pointrend_loss,
     compute_uncertainty_loss,
 )
@@ -54,6 +55,8 @@ REGIONAL_COMPILE_MODULE_ATTRS: tuple[str, ...] = (
     "enc2d",
     "compressor",
     "corr_enc",
+    "anchor_cv_in",
+    "adj_corr_in",
     "mid_corr_block",
     "decoder",
 )
@@ -122,6 +125,9 @@ _VOS_LOSS_SCALAR_FIELDS: tuple[str, ...] = (
     "pointrend_weight",
     "unc_weight",
     "pass1_aux_weight",
+    "distractor_loss_weight",
+    "distractor_margin",
+    "distractor_gamma",
 )
 
 
@@ -191,13 +197,34 @@ def configure_dynamo_for_regional_compile(
             _vos_models._get_fused_gn()
         except Exception:
             pass
+    if hasattr(_vos_models, "_get_nvfp4_mlp"):
+        try:
+            _vos_models._get_nvfp4_mlp()
+        except Exception:
+            pass
 
 
 def patch_channels_last_1x1(model: nn.Module) -> int:
     """Convert ALL 4D `nn.Conv2d` weights (including `1x1` convs!) in stem/decoder/corr subtrees
     to `torch.channels_last`, preserving exact `nn.Parameter` object identities.
+
+    Skips `SobelS4PixelShuffle4x.weight_net[0].conv` (`1x1` sliced weight stays contiguous so
+    Wave-6C stride-2 `2x2` `SliceBackward0` matches `w.stride() == w.grad.stride()` with 0 DDP
+    `reducer.cpp:337` warnings per `#731` P0-3!).
     """
     raw = _unwrap_module(model)
+    skip_conv_ids: set[int] = set()
+    ps4x_cls = getattr(_vos_models, "SobelS4PixelShuffle4x", None)
+    if ps4x_cls is not None:
+        for sub in raw.modules():
+            orig_sub = getattr(sub, "_orig_mod", sub)
+            if isinstance(orig_sub, ps4x_cls):
+                wn = getattr(orig_sub, "weight_net", None)
+                cga0 = wn[0] if isinstance(wn, (nn.Sequential, nn.ModuleList)) and len(wn) > 0 else wn
+                conv0 = getattr(cga0, "conv", None)
+                if isinstance(conv0, nn.Conv2d) and conv0.kernel_size == (1, 1):
+                    skip_conv_ids.add(id(conv0.weight))
+
     converted = 0
     seen_ids: set[int] = set()
     for attr in CHANNELS_LAST_CONV_ATTRS:
@@ -208,7 +235,7 @@ def patch_channels_last_1x1(model: nn.Module) -> int:
             orig = getattr(sub, "_orig_mod", sub)
             if isinstance(orig, nn.Conv2d) and orig.weight.ndim == 4:
                 wid = id(orig.weight)
-                if wid in seen_ids:
+                if wid in seen_ids or wid in skip_conv_ids:
                     continue
                 seen_ids.add(wid)
                 orig.weight.data = orig.weight.data.to(memory_format=torch.channels_last)
@@ -438,6 +465,7 @@ class CompilableVOSLoss(nn.Module):
         self.lovasz_error_ordered: bool = bool(base.lovasz_error_ordered)
         self.empty_topk_pixels: int = int(base.empty_topk_pixels)
         self.aux_native_res: bool = bool(base.aux_native_res)
+        self.distractor_guard_radius: int = int(getattr(base, "distractor_guard_radius", 2))
 
         init_ohem = float(base.ohem_top_frac)
         if ohem_max_frac is None:
@@ -474,6 +502,11 @@ class CompilableVOSLoss(nn.Module):
             torch.tensor(float(getattr(base, "pass1_aux_weight", 0.0)), dtype=torch.float32, device=dev),
             persistent=False,
         )
+        self.register_buffer(
+            "_buf_call_distractor_loss_weight",
+            torch.tensor(float(getattr(base, "distractor_loss_weight", 0.0)), dtype=torch.float32, device=dev),
+            persistent=False,
+        )
 
         # Sticky static branch-enable flags (avoid Python-float guards on annealed values!)
         self._enable_focal: bool = float(base.focal_weight) > 0.0
@@ -496,8 +529,10 @@ class CompilableVOSLoss(nn.Module):
         self._enable_pointrend: bool = float(base.pointrend_weight) > 0.0
         self._enable_unc: bool = float(getattr(base, "unc_weight", 0.0)) > 0.0
         self._enable_pass1_aux: bool = float(getattr(base, "pass1_aux_weight", 0.0)) > 0.0
-        # F2 (`#670`): Cached all-False bool ignore mask per `(B, T, H, W, device)` -> 0 mid-run Dynamo recompiles!
+        self._enable_distractor: bool = float(getattr(base, "distractor_loss_weight", 0.0)) > 0.0
+        # F2 (`#670`) + Gen 8 (`#724`): Cached all-False bool masks per `(B, T, H, W, device)` -> 0 Dynamo recompiles!
         self._zero_ignore_cache: dict[tuple[int, int, int, int, str, int | None], torch.Tensor] = {}
+        self._zero_distractor_cache: dict[tuple[int, int, int, int, str, int | None], torch.Tensor] = {}
 
         object.__setattr__(self, "_buffers_ready", True)
 
@@ -562,6 +597,8 @@ class CompilableVOSLoss(nn.Module):
                 self._enable_unc = True
             elif name == "pass1_aux_weight":
                 self._enable_pass1_aux = True
+            elif name == "distractor_loss_weight":
+                self._enable_distractor = True
         if name == "ohem_pos_weight" and v != 1.0:
             self._enable_ohem_pw = True
         elif name == "occ_pos_weight" and v != 1.0:
@@ -612,6 +649,9 @@ class CompilableVOSLoss(nn.Module):
     def set_pass1_aux_weight(self, weight: float) -> None:
         self._update_scalar("pass1_aux_weight", max(0.0, float(weight)))
 
+    def set_distractor_loss_weight(self, weight: float) -> None:
+        self._update_scalar("distractor_loss_weight", max(0.0, float(weight)))
+
     def _get_zero_ignore_mask(
         self, bsz: int, t_len: int, h: int, w: int, device: torch.device
     ) -> torch.Tensor:
@@ -620,6 +660,16 @@ class CompilableVOSLoss(nn.Module):
         if buf is None:
             buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
             self._zero_ignore_cache[key] = buf
+        return buf
+
+    def _get_zero_distractor_mask(
+        self, bsz: int, t_len: int, h: int, w: int, device: torch.device
+    ) -> torch.Tensor:
+        key = (bsz, t_len, h, w, device.type, device.index)
+        buf = self._zero_distractor_cache.get(key)
+        if buf is None:
+            buf = torch.zeros((bsz, t_len, 1, h, w), dtype=torch.bool, device=device)
+            self._zero_distractor_cache[key] = buf
         return buf
 
     def _mask_loss_v1_core(
@@ -957,6 +1007,8 @@ class CompilableVOSLoss(nn.Module):
         pass1_mask_logits_s4: torch.Tensor | None,
         eff_unc_w_buf: torch.Tensor,
         eff_p1_w_buf: torch.Tensor,
+        distractor_mask: torch.Tensor | None,
+        eff_dist_w_buf: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         """Pure-tensor FP32 VOSLoss core (ZERO `.item()`, ZERO Python-float guards -> 0 graph breaks!)."""
         with torch.amp.autocast(device_type=mask_logits.device.type, enabled=False):
@@ -1312,6 +1364,23 @@ class CompilableVOSLoss(nn.Module):
             else:
                 unc_loss = zero
 
+            if distractor_mask is not None and self._enable_distractor and t_len > 1:
+                distractor_loss = compute_distractor_loss(
+                    logits,
+                    targets,
+                    distractor_mask,
+                    valid_frame_mask=vf,
+                    ignore_pixel_mask=ign_full,
+                    sample_weights=sw,
+                    margin=self._buf_distractor_margin,
+                    gamma=self._buf_distractor_gamma,
+                    guard_radius=self.distractor_guard_radius,
+                    slice_prop=True,
+                )
+                total_loss = total_loss + eff_dist_w_buf * distractor_loss
+            else:
+                distractor_loss = zero
+
             return (
                 total_loss,
                 prop_bf,
@@ -1327,6 +1396,7 @@ class CompilableVOSLoss(nn.Module):
                 prop_empty,
                 pass1_s4_loss,
                 unc_loss,
+                distractor_loss,
             )
 
     def forward(
@@ -1349,6 +1419,8 @@ class CompilableVOSLoss(nn.Module):
         pass1_mask_logits_s4: torch.Tensor | None = None,
         unc_weight: float | None = None,
         pass1_aux_weight: float | None = None,
+        distractor_mask: torch.Tensor | None = None,
+        distractor_loss_weight: float | None = None,
         return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         if self._buf_aux_weight.device != mask_logits.device:
@@ -1390,6 +1462,15 @@ class CompilableVOSLoss(nn.Module):
             self._buf_call_pass1_aux_weight.fill_(p1w)
             eff_p1_buf = self._buf_call_pass1_aux_weight
 
+        if distractor_loss_weight is None:
+            eff_dist_buf = self._buf_distractor_loss_weight
+        else:
+            dw = max(0.0, float(distractor_loss_weight))
+            if dw > 0.0:
+                self._enable_distractor = True
+            self._buf_call_distractor_loss_weight.fill_(dw)
+            eff_dist_buf = self._buf_call_distractor_loss_weight
+
         # F2 (`#670`): Always pass a uniform bool ignore mask tensor into `_compiled_core` so
         # `None` vs `Tensor` batches across ranks NEVER trigger 8-rank staggered Inductor recompiles!
         t_shape = target_masks.shape
@@ -1406,6 +1487,23 @@ class CompilableVOSLoss(nn.Module):
             if eff_ignore_mask.ndim == 4:
                 eff_ignore_mask = eff_ignore_mask.unsqueeze(2)
 
+        # Gen 8 (`#724` §2.3): When distractor loss is active, pass a uniform bool tensor (cached all-False
+        # on zero-sibling batches) -> 0 mid-run Dynamo recompiles! When inactive, keep None -> 0.00 ms overhead!
+        eff_dist_mask: torch.Tensor | None
+        if self._enable_distractor:
+            if distractor_mask is None:
+                eff_dist_mask = self._get_zero_distractor_mask(t_bsz, t_t, t_h, t_w, mask_logits.device)
+            elif distractor_mask.dtype == torch.bool:
+                eff_dist_mask = (
+                    distractor_mask.unsqueeze(2) if distractor_mask.ndim == 4 else distractor_mask
+                )
+            else:
+                eff_dist_mask = distractor_mask > 0.5
+                if eff_dist_mask.ndim == 4:
+                    eff_dist_mask = eff_dist_mask.unsqueeze(2)
+        else:
+            eff_dist_mask = None
+
         (
             total_loss,
             prop_bf,
@@ -1421,6 +1519,7 @@ class CompilableVOSLoss(nn.Module):
             prop_empty,
             pass1_s4_loss,
             unc_loss,
+            distractor_loss,
         ) = self._compiled_core(
             mask_logits,
             target_masks,
@@ -1439,6 +1538,8 @@ class CompilableVOSLoss(nn.Module):
             pass1_mask_logits_s4,
             eff_unc_buf,
             eff_p1_buf,
+            eff_dist_mask,
+            eff_dist_buf,
         )
 
         if not return_metrics:
@@ -1456,6 +1557,7 @@ class CompilableVOSLoss(nn.Module):
             "loss_pointrend": float(pointrend_loss.detach().item()),
             "loss_pass1_s4": float(pass1_s4_loss.detach().item()),
             "loss_unc": float(unc_loss.detach().item()),
+            "loss_distractor": float(distractor_loss.detach().item()),
         }
         if self.loss_version == "v2":
             metrics["loss_ohem_bce"] = metrics["loss_bce_focal"]

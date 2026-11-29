@@ -311,14 +311,15 @@ def test_presets_and_optimizers_match_live_registry() -> None:
     gen5_names = {item["preset"] for item in rvs.GEN5_ARCH_PRESETS}
     gen6_names = {item["preset"] for item in rvs.GEN6_ARCH_PRESETS}
     gen7_names = {item["preset"] for item in rvs.GEN7_ARCH_PRESETS}
-    pending_names = gen4_names | gen5_names | gen6_names | gen7_names
+    gen8_names = {item["preset"] for item in rvs.GEN8_ARCH_PRESETS}
+    pending_names = gen4_names | gen5_names | gen6_names | gen7_names | gen8_names
     for item in rvs.ALL_OFFICIAL_PRESETS:
         preset = item["preset"]
         if preset in VOS_PRESETS:
             assert VOS_PRESETS[preset]["family"] == item["family"]
         else:
-            # During parallel Gen 7 build sprints, only GEN7_ARCH_PRESETS may temporarily await models.py landing
-            assert preset in pending_names, f"Non-Gen4/5/6/7 preset {preset!r} missing from VOS_PRESETS"
+            # During parallel Gen 8 build sprints, only GEN8_ARCH_PRESETS may temporarily await models.py landing
+            assert preset in pending_names, f"Non-Gen4/5/6/7/8 preset {preset!r} missing from VOS_PRESETS"
     live_official = {k for k in VOS_PRESETS if not k.startswith("debug_")}
     script_official = {item["preset"] for item in rvs.ALL_OFFICIAL_PRESETS}
     assert live_official <= script_official, f"Live VOS_PRESETS missing from run_vos_study: {live_official - script_official}"
@@ -330,8 +331,9 @@ def test_presets_and_optimizers_match_live_registry() -> None:
     assert len(rvs.GEN5_ARCH_PRESETS) == 6
     assert len(rvs.GEN6_ARCH_PRESETS) == 17
     assert len(rvs.GEN7_ARCH_PRESETS) == 7
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 83
-    assert len(script_official) == 83
+    assert len(rvs.GEN8_ARCH_PRESETS) == 6
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 89
+    assert len(script_official) == 89
 
     assert len(rvs.ALL_OPTIMIZERS) == 7
     assert len(rvs.GEN3_OPTIMIZERS) == 6
@@ -2281,7 +2283,7 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
         "corrgdn2_m3_3to1_asym_2tap_2048_l8": "corr_4d_v2",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN6_ARCH_PRESETS} == expected_gen6_presets
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 83
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 89
     expected_gen6_opts = ("hyb_norokls_normuon_v3", "hyb_norokls_v3_1s", "normuon_v3")
     assert rvs.GEN6_OPTIMIZERS == expected_gen6_opts
     for opt in expected_gen6_opts:
@@ -2847,7 +2849,7 @@ def test_gen7_f1_f5_sprint_t16_cli_self_calib_and_screen_blueprint(tmp_path: Pat
         "corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8": "corr_gdn2_v3",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN7_ARCH_PRESETS} == expected_gen7
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 83
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 89
 
     # 2. F1: NUMA cpulist parsing, disjoint rank CPU partitioning, and _make_ddp_env thread hygiene
     assert _parse_cpulist("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
@@ -3186,5 +3188,299 @@ def test_gen7_f1_f5_sprint_t16_cli_self_calib_and_screen_blueprint(tmp_path: Pat
                 cli_tail[idx_p] = "corrgdn2_3to1_asym_mfbank_ps4x_2048_l8"
             p_bp = parser.parse_args(cli_tail)
             assert p_bp.run_name == sp.run_name
+
+
+def test_gen8_composed_s2l_rz_causality_c1_cache_c3_interleave_regional_fixes_and_screen_matrix(
+    tmp_path: Path,
+) -> None:
+    """Verify Gen 8 (#722/#724/#731/#732/#733): Composed S2L+RZ-v2+HMM, c1_cache, C3 interleave fix, regional fixes & Gen 8A blueprint."""
+    import contextlib
+    import math
+    import re
+    import torch
+    import torch.nn as nn
+    from second_opt.distributed import DistContext
+    from second_opt.vos.data import VOSBatch
+    from second_opt.vos.metrics import VOSLoss
+    from second_opt.vos.models import VOS_PRESETS
+    from second_opt.vos.regional_compile import (
+        REGIONAL_COMPILE_MODULE_ATTRS,
+        patch_channels_last_1x1,
+    )
+    from second_opt.vos.train_vos import (
+        SelfCalibratingStepBudget,
+        _eval_roi_zoom_batch,
+        build_vos_arg_parser,
+        evaluate_vos_validation,
+        parse_prog_res_horizon_stages,
+        resolve_dataset_sampling_weights,
+    )
+
+    # 1. All 6 Gen 8 presets registered (83 -> 89) & present in live VOS_PRESETS
+    expected_gen8 = {
+        "corrgdn2_2h2g4a_asym_mfbank_ps4x_ic2_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_2h0g6a_asym_mfbank_ps4x_2048_l8": "corr_gdn2_v3",
+        "corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_l12_1536_asym_mfbank_ps4x_2048": "corr_gdn2_v3",
+        "corrgdn2_2h2g4a_asym_mfbank_2tap_2048_l8": "corr_gdn2_v3",
+    }
+    assert {p["preset"]: p["family"] for p in rvs.GEN8_ARCH_PRESETS} == expected_gen8
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 89
+    for pname, pfam in expected_gen8.items():
+        assert pname in VOS_PRESETS and VOS_PRESETS[pname]["family"] == pfam
+
+    # 2. Gen 8 Systems Fixes: REGIONAL_COMPILE_MODULE_ATTRS & patch_channels_last_1x1 skipping PS4x.weight_net[0].conv
+    assert "anchor_cv_in" in REGIONAL_COMPILE_MODULE_ATTRS
+    assert "adj_corr_in" in REGIONAL_COMPILE_MODULE_ATTRS
+
+    from second_opt.vos.models import SobelS4PixelShuffle4x as _RealPS4x
+
+    class _DummyModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.decoder = nn.Module()
+            self.decoder.ps4x = _RealPS4x(64, 64)
+            self.decoder.other_1x1 = nn.Conv2d(8, 8, kernel_size=1)
+
+    dm = _DummyModel()
+    dm.decoder.ps4x.weight_net[0].conv.weight.data = dm.decoder.ps4x.weight_net[0].conv.weight.data.contiguous()
+    dm.decoder.other_1x1.weight.data = dm.decoder.other_1x1.weight.data.contiguous()
+    n_patched = patch_channels_last_1x1(dm)
+    # Real SobelS4PixelShuffle4x.weight_net[0].conv MUST stay contiguous (skipped -> 0 reducer.cpp:337 warnings!),
+    # while other_1x1 and all other convs in ps4x get patched!
+    assert n_patched >= 2
+    assert dm.decoder.ps4x.weight_net[0].conv.weight.is_contiguous(memory_format=torch.contiguous_format)
+    assert dm.decoder.other_1x1.weight.is_contiguous(memory_format=torch.channels_last)
+    assert dm.decoder.ps4x.weight_net[1].conv.weight.is_contiguous(memory_format=torch.channels_last)
+
+    # 3. #732 [self-calib C3] T=8/T=16 interleave formula (p_inter * ms_t8 + (1-p_inter) * ms_t16)
+    st_t16 = parse_prog_res_horizon_stages("256:8:0.15,384:8:0.25,512:8:0.40,512:16:0.20", 0.0, 384, 512)
+    sc_pure = SelfCalibratingStepBudget(
+        target_budget_s=598.0, stages=st_t16, fp8_cooldown_frac=0.10, is_asym_kv=True, t16_t8_interleave_prob=0.0
+    )
+    sc_inter = SelfCalibratingStepBudget(
+        target_budget_s=598.0, stages=st_t16, fp8_cooldown_frac=0.10, is_asym_kv=True, t16_t8_interleave_prob=0.50
+    )
+    # Prior ratio blends 50/50 -> 0.5*1.0 + 0.5*1.74 = 1.37 vs 1.74 pure
+    assert sc_pure._stage_prior_ratio((512, 8), (512, 16)) == pytest.approx(1.74)
+    assert sc_inter._stage_prior_ratio((512, 8), (512, 16)) == pytest.approx(1.37)
+    # C3 with 120s remaining, ms_t16=204ms, ms_t8=120ms -> blended 162ms gives ~+150 more steps than pure 204ms!
+    tot_pure = sc_pure.update_check3(step=3800, elapsed_wall_s=478.0, ms_t16=204.0)
+    tot_inter = sc_inter.update_check3(step=3800, elapsed_wall_s=478.0, ms_t16=204.0, ms_t8=120.0)
+    assert tot_inter - tot_pure >= 130
+    # Verify exact analytical value: rem=120s, eff_base=162ms, cd_share=0.5, eff_s=0.162*(0.5+0.5*1.045)=0.165645s -> 724 steps!
+    assert tot_inter == 3800 + int(math.floor(120.0 / (0.162 * (0.5 + 0.5 * 1.045))))
+
+    # 4. Training-Free Composed SAM2Long-v2 + 3-Tier ROI-Zoom-v2 + Knee-HMM: causality, 3-tiers, c1_cache, Chunk-2 fallback & zero mutation!
+    class _CountingStubModel(nn.Module):
+        def __init__(self, occ_val: float = 3.0) -> None:
+            super().__init__()
+            self.occ_val = float(occ_val)
+            self.call_shapes: list[tuple[int, int]] = []
+
+        def forward(self, frames: torch.Tensor, prompt: torch.Tensor, return_aux: bool = False) -> dict[str, torch.Tensor]:
+            B, T, _, H, W = frames.shape
+            self.call_shapes.append((B, T))
+            red = frames[:, :, 0:1]
+            mask_logits = (red - 0.5) * 12.0
+            occ_logits = torch.full((B, T, 1), self.occ_val, device=frames.device, dtype=frames.dtype)
+            return {"mask_logits": mask_logits, "occ_logits": occ_logits}
+
+    devs = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devs.append(torch.device("cuda:0"))
+
+    for dev in devs:
+        H, W = 512, 512
+        B, T = 4, 8
+        frames = torch.zeros((B, T, 3, H, W), device=dev, dtype=torch.float32)
+        prompt = torch.zeros((B, 1, H, W), device=dev, dtype=torch.float32)
+        # Clip 0: 100 px (0.038% < 0.20%) -> Tier 1 (crop=192) & < 256 px S2L guard!
+        prompt[0, 0, 200:210, 200:210] = 1.0
+        frames[0, :, 0, 200:210, 200:210] = 1.0
+        # Clip 1: 900 px (0.343% in [0.20%, 0.50%)) -> Tier 2 (crop=256)
+        prompt[1, 0, 200:230, 200:230] = 1.0
+        frames[1, :, 0, 200:230, 200:230] = 1.0
+        # Clip 2: 1936 px (0.739% in [0.50%, 1.00%)) -> Tier 3a (crop=320)
+        prompt[2, 0, 200:244, 200:244] = 1.0
+        frames[2, :, 0, 200:244, 200:244] = 1.0
+        # Clip 3: 3136 px (1.196% in [1.00%, 1.50%)) -> Tier 3b (crop=352)
+        prompt[3, 0, 200:256, 200:256] = 1.0
+        frames[3, :, 0, 200:256, 200:256] = 1.0
+
+        base_logits = torch.full((B, T, 1, H, W), -4.0, device=dev, dtype=torch.float32)
+        base_occ = torch.full((B, T, 1), 2.5, device=dev, dtype=torch.float32)
+        m_stub = _CountingStubModel(occ_val=3.0).to(dev).eval()
+
+        # (a) 3-Tier box sizes & c1_cache sharing (2nd call has 4/4 cache hits -> ZERO Chunk-1 forward calls!)
+        shared_c1: dict[tuple[int, tuple[int, int, int, int]], tuple[torch.Tensor, torch.Tensor | None]] = {}
+        out_v2, occ_v2, dbg1 = _eval_roi_zoom_batch(
+            m_stub, frames, prompt, base_logits, base_occ, contextlib.nullcontext,
+            area_thresh=0.015, ultra_area_thresh=0.0020, use_v2_tiers=True, use_v2_chunk2_anchor=True,
+            c1_cache=shared_c1, return_occ=True, return_debug=True,
+        )
+        assert (dbg1["chunk1_boxes"][0][1] - dbg1["chunk1_boxes"][0][0]) == 192
+        assert (dbg1["chunk1_boxes"][1][1] - dbg1["chunk1_boxes"][1][0]) == 256
+        assert (dbg1["chunk1_boxes"][2][1] - dbg1["chunk1_boxes"][2][0]) == 320
+        assert (dbg1["chunk1_boxes"][3][1] - dbg1["chunk1_boxes"][3][0]) == 352
+        assert dbg1["c1_cache_hits"] == 0 and len(shared_c1) == 4
+        m_stub.call_shapes.clear()
+
+        # Re-run with same c1_cache and perturbed t>=4 -> 4/4 Chunk-1 cache hits (only Chunk-2 T=5 runs!) & 0.0 diff on t<=3!
+        frames_p = frames.clone()
+        frames_p[:, 4:] = 1.0 - frames_p[:, 4:]
+        out_v2b, _, dbg2 = _eval_roi_zoom_batch(
+            m_stub, frames_p, prompt, base_logits, base_occ, contextlib.nullcontext,
+            area_thresh=0.015, ultra_area_thresh=0.0020, use_v2_tiers=True, use_v2_chunk2_anchor=True,
+            c1_cache=shared_c1, return_occ=True, return_debug=True,
+        )
+        assert dbg2["c1_cache_hits"] == 4
+        assert all(t_c == 5 for _, t_c in m_stub.call_shapes)  # ONLY Chunk-2 (1+4=5 frames) ran; 0 Chunk-1 calls!
+        assert dbg1["chunk1_boxes"] == dbg2["chunk1_boxes"]
+        assert dbg1["chunk2_boxes"] == dbg2["chunk2_boxes"]
+        assert torch.max(torch.abs(out_v2[:, :4] - out_v2b[:, :4])).item() == 0.0
+
+        # (b) Chunk-2 occlusion fallback: when Chunk 1 is occluded (occ_p < 0.70), anchor_t=0 & box2 expands 1.25x!
+        m_occ = _CountingStubModel(occ_val=-2.0).to(dev).eval()
+        low_occ = torch.full((B, T, 1), -2.0, device=dev, dtype=torch.float32)
+        _, _, dbg_occ = _eval_roi_zoom_batch(
+            m_occ, frames[:2], prompt[:2], base_logits[:2], low_occ[:2], contextlib.nullcontext,
+            area_thresh=0.005, ultra_area_thresh=0.0020, use_v2_tiers=True, use_v2_chunk2_anchor=True,
+            return_occ=True, return_debug=True,
+        )
+        assert dbg_occ["c2_anchor_t"][0] == 0 and dbg_occ["c2_anchor_t"][1] == 0
+        c1_s0 = dbg_occ["chunk1_boxes"][0][1] - dbg_occ["chunk1_boxes"][0][0]
+        c2_s0 = dbg_occ["chunk2_boxes"][0][1] - dbg_occ["chunk2_boxes"][0][0]
+        assert c2_s0 == int(math.ceil((1.25 * c1_s0) / 16.0) * 16)  # 192 * 1.25 = 240!
+
+        # (c) Full evaluate_vos_validation: zero mutation to legacy keys + separate composed_s2l_rz* keys!
+        targets = (frames[:, :, 0:1] > 0.5).to(torch.float32)
+        batch = VOSBatch(
+            frames=frames,
+            prompt_mask=prompt,
+            target_masks=targets,
+            valid_frame_mask=torch.ones((B, T), device=dev, dtype=torch.bool),
+            present_mask=(targets.sum(dim=(2, 3, 4)) > 0.5),
+            ignore_pixel_mask=None,
+            sample_weights=torch.ones((B,), device=dev, dtype=torch.float32),
+            dataset_ids=torch.zeros((B,), device=dev, dtype=torch.int64),
+            is_pad=None,
+        )
+        ctx = DistContext(rank=0, local_rank=0, world_size=1, device=dev, is_distributed=False)
+        crit = VOSLoss()
+        res_leg = evaluate_vos_validation(
+            m_stub, [batch], crit, ctx, None, dataset_names=["lvos_v2"],
+            eval_hmm_bayes=True, eval_sam2long=True, eval_roi_zoom=True, eval_composed_s2l_rz=False,  # type: ignore[arg-type]
+        )
+        res_comp = evaluate_vos_validation(
+            m_stub, [batch], crit, ctx, None, dataset_names=["lvos_v2"],
+            eval_hmm_bayes=True, eval_sam2long=True, eval_roi_zoom=True, eval_composed_s2l_rz=True,  # type: ignore[arg-type]
+            composed_rz_area_thresh=0.010, composed_s2l_min_area=256.0,
+        )
+        for k_eq in ("J_and_F", "J", "F", "val_loss", "sam2long_jf", "sam2long_hmm_bayes_jf", "roi_zoom_jf", "roi_zoom_hmm_bayes_jf"):
+            assert res_comp[k_eq] == res_leg[k_eq], f"Composed eval mutated legacy key {k_eq}!"
+        assert "composed_s2l_rz_jf" not in res_leg
+        assert "composed_s2l_rz_jf" in res_comp and "composed_s2l_rz_hmm_bayes_jf" in res_comp
+        assert res_comp["composed_s2l_rz_area_thresh"] == pytest.approx(0.010)
+        assert res_comp["composed_s2l_rz_s2l_min_area"] == pytest.approx(256.0)
+
+    # 5. CLI flags, --help, --temporal-stride-prob 0.0, --bucket-cap-mb 32, extract_run_metrics, and v8_clean_balanced
+    parser = build_vos_arg_parser()
+    htxt = parser.format_help()
+    for flag in ("--eval-composed-s2l-rz", "--distractor-loss-weight", "--composed-s2l-min-area", "--bucket-cap-mb"):
+        assert flag in htxt
+
+    assert resolve_dataset_sampling_weights("v8_clean_balanced", dataset_counts=None) == "v8_clean_balanced"
+    notel_spec = tmp_path / "notel_spec.json"
+    notel_spec.write_text(
+        json.dumps(
+            {
+                "generation": "gen8a",
+                "budget_seconds": 120.0,
+                "defaults": {
+                    "temporal_stride_prob": 0.25,
+                    "temporal_stride_v2": True,
+                    "bucket_cap_mb": 32,
+                    "eval_composed_s2l_rz": True,
+                },
+                "runs": [
+                    {
+                        "run_name": "notel",
+                        "model_preset": "corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8",
+                        "optimizer": "hyb_norokls_normuon_v3",
+                        "lr": 0.03,
+                        "temporal_stride_prob": 0.0,
+                        "distractor_loss_weight": 0.20,
+                    }
+                ],
+            }
+        )
+    )
+    _, nt_specs = rvs.load_custom_spec_file(notel_spec, default_budget_s=120.0)
+    s_notel = nt_specs[0]
+    assert s_notel.temporal_stride_prob == 0.0 and s_notel.temporal_stride_v2 is False
+    latest_train, val_m = _make_fake_manifests(tmp_path)
+    cmd_nt = rvs.build_torchrun_command(
+        s_notel, output_dir=tmp_path / "nt_out", train_manifest=str(latest_train), val_manifest=str(val_m)
+    )
+    assert "--temporal-stride-v2" not in cmd_nt
+    assert "--temporal-stride-prob" not in cmd_nt
+    assert "--bucket-cap-mb" in cmd_nt and cmd_nt[cmd_nt.index("--bucket-cap-mb") + 1] == "32"
+    assert "--distractor-loss-weight" in cmd_nt and cmd_nt[cmd_nt.index("--distractor-loss-weight") + 1] == "0.2"
+    assert "--eval-composed-s2l-rz" in cmd_nt
+    p_nt = parser.parse_args(cmd_nt[cmd_nt.index("second_opt.vos.train_vos") + 1 :])
+    assert p_nt.temporal_stride_prob == 0.0 and p_nt.temporal_stride_v2 is False
+    assert p_nt.bucket_cap_mb == 32 and p_nt.distractor_loss_weight == pytest.approx(0.20)
+    assert p_nt.eval_composed_s2l_rz is True
+
+    m_ext = rvs.extract_run_metrics(
+        {
+            "run_name": "g8_ext",
+            "results": {
+                "final_val_ema": {
+                    "J_and_F": 0.58,
+                    "composed_s2l_rz_jf": 0.594,
+                    "composed_s2l_rz_hmm_bayes_jf": 0.598,
+                }
+            },
+            "training_config": {"clips_per_step": 32, "frames_per_step": 256},
+            "timing_summary": {"step_total_ms": {"mean": 105.0}},
+        }
+    )
+    assert m_ext["composed_s2l_rz_jf"] == pytest.approx(0.594)
+    assert m_ext["composed_s2l_rz_hmm_bayes_jf"] == pytest.approx(0.598)
+
+    # 6. Validate @arch-critic's embedded 10 x 120.0 s Gen 8A blueprint in docs/gen8a_screen_matrix.md!
+    bp8a_doc = REPO_ROOT / "docs" / "gen8a_screen_matrix.md"
+    if bp8a_doc.is_file():
+        m8a = re.search(r"```json\s*(\{.*?\})\s*```", bp8a_doc.read_text(), flags=re.S)
+        assert m8a is not None
+        bp8a_json = tmp_path / "gen8a_blueprint.json"
+        bp8a_json.write_text(m8a.group(1))
+        gen8a_name, bp8a_specs = rvs.load_custom_spec_file(bp8a_json, default_budget_s=120.0)
+        assert gen8a_name == "gen8a_screen"
+        assert len(bp8a_specs) == 10
+        by_name = {sp.run_name: sp for sp in bp8a_specs}
+        assert by_name["g8a_1_no_teleport_stride"].temporal_stride_prob == 0.0
+        assert by_name["g8a_2_ldist_020"].distractor_loss_weight == pytest.approx(0.20)
+        assert by_name["g8a_9_chimera_v8_clean"].dataset_weights == "v8_clean_balanced"
+        for sp in bp8a_specs:
+            assert sp.eval_composed_s2l_rz is True
+            assert sp.bucket_cap_mb == 32
+            assert sp.model_preset in VOS_PRESETS
+            cmd = rvs.build_torchrun_command(
+                sp,
+                output_dir=tmp_path / "bp8a_out",
+                train_manifest=str(latest_train.resolve()),
+                val_manifest=str(val_m.resolve()),
+            )
+            cli_tail = cmd[cmd.index("second_opt.vos.train_vos") + 1 :]
+            p_bp = parser.parse_args(cli_tail)
+            assert p_bp.run_name == sp.run_name
+            assert p_bp.eval_composed_s2l_rz is True
+            if sp.run_name in ("g8a_1_no_teleport_stride", "g8a_9_chimera_v8_clean"):
+                assert p_bp.temporal_stride_prob == 0.0 and p_bp.temporal_stride_v2 is False
+
 
 

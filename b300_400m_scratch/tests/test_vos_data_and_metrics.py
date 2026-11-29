@@ -2527,3 +2527,242 @@ def test_gen7_synthetic_t16_rules_triton_parity_and_hybrid_adapter(tmp_path: Pat
     rep_same = verify_zero_eval_leakage(m_tr, [m_val_same], raise_on_leak=False)
     assert rep_same["zero_leakage_verified"] is False and rep_same["total_leaks"] > 0
 
+
+# ---------------------------------------------------------------------------
+# 11. Gen 8 (`#724` / `#733`): Zero-Rebuild Sibling Distractor L_dist & v8_clean_balanced
+# ---------------------------------------------------------------------------
+
+
+def test_gen8_zero_rebuild_sibling_distractor_data_loss_and_zero_recompile(tmp_path: Path) -> None:
+    """Verify #724/#733: safe sibling CSR grouping, prefetcher distractor_mask, r=2 boundary guard, W_tot norm & 0 recompiles."""
+    import inspect
+    from second_opt.vos.data import compute_v8_clean_balanced_weights
+    from second_opt.vos.metrics import compute_distractor_loss
+    from second_opt.vos.regional_compile import CompilableVOSLoss
+
+    # 1. Strict zero-D2H-sync invariant on all Gen 8 data/loss hot-path functions
+    for fn_name, fn in [
+        ("compute_distractor_loss", compute_distractor_loss),
+        ("VOSLoss.set_distractor_loss_weight", VOSLoss.set_distractor_loss_weight),
+        ("gpu_vos_augment", gpu_vos_augment),
+        ("AsyncVOSBatchPrefetcher._build_gpu_batch_async", AsyncVOSBatchPrefetcher._build_gpu_batch_async),
+        ("AsyncVOSBatchPrefetcher.next_batch", AsyncVOSBatchPrefetcher.next_batch),
+    ]:
+        src = inspect.getsource(fn)
+        assert ".any()" not in src, f"D2H sync `.any()` found in {fn_name}"
+        assert ".item()" not in src, f"D2H sync `.item()` found in {fn_name}"
+
+    # 2. Build synthetic shard testing ALL 4 safe-grouping invariants from #724 §2.1:
+    #    - clips 0 & 1: exact same window, different track_ids (:tr1 vs :tr2) -> MUST pair!
+    #    - clip 2: same video & relative frame_indices [0,8,...,55], DIFFERENT sub-clip (f001120 vs f000896) -> MUST NOT pair!
+    #    - clips 3 & 4: :trackingnet prefix with DIFFERENT videos -> MUST NOT split on ':tr' of ':trackingnet'!
+    #    - clip 5: duplicate track_id as clip 0 -> MUST NOT pair with clip 0!
+    t_len, h, w = 4, 32, 32
+    pw = w // 8
+    n_clips = 6
+    shard_dir = tmp_path / "train_v2" / "shard_0000"
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    rgb_arr = np.full((n_clips, t_len, h, w, 3), 120, dtype=np.uint8)
+    masks_raw = np.zeros((n_clips, t_len, h, w), dtype=np.uint8)
+    # Clip 0: left box [4:12, 4:12]; Clip 1 (sibling of 0): right box [4:12, 20:28]
+    masks_raw[0, :, 4:12, 4:12] = 1
+    masks_raw[1, :, 4:12, 20:28] = 1
+    # Clip 2: different sub-clip -> bottom box [20:28, 20:28]
+    masks_raw[2, :, 20:28, 20:28] = 1
+    # Clips 3 & 4: distinct trackingnet videos
+    masks_raw[3, :, 8:16, 8:16] = 1
+    masks_raw[4, :, 16:24, 16:24] = 1
+    # Clip 5: same track_id as clip 0
+    masks_raw[5, :, 12:20, 12:20] = 1
+
+    masks_p = np.packbits(masks_raw, axis=-1, bitorder="little")
+    assert masks_p.shape == (n_clips, t_len, h, pw)
+    rgb_arr.tofile(shard_dir / "rgb.bin")
+    masks_p.tofile(shard_dir / "masks.bin")
+    np.ones((n_clips, t_len), dtype=np.uint8).tofile(shard_dir / "valid.bin")
+    np.ones((n_clips, t_len), dtype=np.uint8).tofile(shard_dir / "present.bin")
+    np.full((n_clips,), -1, dtype=np.int32).tofile(shard_dir / "ignore_idx.bin")
+    np.zeros((0, t_len, h, pw), dtype=np.uint8).tofile(shard_dir / "ignore_masks.bin")
+
+    meta_clips = [
+        {"clip_id": "train_v2:dancetrack__f000896_n56:tr1", "dataset": "dancetrack", "video": "dancetrack0006", "track_id": "tr1", "frame_indices": [0, 8, 16, 24]},
+        {"clip_id": "train_v2:dancetrack__f000896_n56:tr2", "dataset": "dancetrack", "video": "dancetrack0006", "track_id": "tr2", "frame_indices": [0, 8, 16, 24]},
+        {"clip_id": "train_v2:dancetrack__f001120_n56:tr3", "dataset": "dancetrack", "video": "dancetrack0006", "track_id": "tr3", "frame_indices": [0, 8, 16, 24]},
+        {"clip_id": "train_v2:trackingnet__vidA:tr1", "dataset": "trackingnet", "video": "vidA", "track_id": "tr1", "frame_indices": [0, 4, 8, 12]},
+        {"clip_id": "train_v2:trackingnet__vidB:tr2", "dataset": "trackingnet", "video": "vidB", "track_id": "tr2", "frame_indices": [0, 4, 8, 12]},
+        {"clip_id": "train_v2:dancetrack__f000896_n56:tr1:dup", "dataset": "dancetrack", "video": "dancetrack0006", "track_id": "tr1", "frame_indices": [0, 8, 16, 24]},
+    ]
+    (shard_dir / "meta.json").write_text(
+        json.dumps({"num_clips": n_clips, "t_len": t_len, "height": h, "width": w, "clips": meta_clips})
+    )
+    man_path = tmp_path / "train_sib_test.json"
+    man_path.write_text(
+        json.dumps({
+            "version": "test_sib",
+            "split": "train",
+            "T": t_len,
+            "H": h,
+            "W": w,
+            "num_clips": n_clips,
+            "shards": [{"path": str(shard_dir), "num_clips": n_clips}],
+        })
+    )
+
+    ds_no_sib = VOSMemmapDataset(man_path, load_siblings=False)
+    assert ds_no_sib.sibling_coverage_stats()["clips_with_siblings"] == 0
+
+    ds_sib = VOSMemmapDataset(man_path, load_siblings=True)
+    cov = ds_sib.sibling_coverage_stats()
+    # Clips 0, 1, and 5 have cross-track siblings ({0->[1]}, {1->[0,5]}, {5->[1]}); clips 2, 3, 4 have ZERO siblings!
+    assert cov["clips_with_siblings"] == 3
+    for i_none in (2, 3, 4):
+        buf = np.zeros((t_len, h, pw), dtype=np.uint8)
+        assert ds_sib.read_distractor_into(i_none, buf) is False
+        assert int(buf.sum()) == 0
+    buf0 = np.zeros((t_len, h, pw), dtype=np.uint8)
+    assert ds_sib.read_distractor_into(0, buf0) is True
+    unp0 = np.unpackbits(buf0, axis=-1, bitorder="little")[..., :w]
+    assert np.array_equal(unp0, masks_raw[1])  # clip 0 gets clip 1's exact mask (NOT clip 2 or clip 5!)
+
+    # AsyncVOSBatchPrefetcher automatically loads distractor_mask when load_siblings=True (and omits when False)
+    ld_off = DistributedVOSLoader(ds_no_sib, batch_size=2, shuffle=False, num_threads=1)
+    with AsyncVOSBatchPrefetcher(ld_off, device="cpu", dtype=torch.float32, training=False, augment=False) as pf_off:
+        b_off = pf_off.next_batch()
+        assert b_off.distractor_mask is None
+
+    ld_on = DistributedVOSLoader(ds_sib, batch_size=2, shuffle=False, num_threads=1)
+    with AsyncVOSBatchPrefetcher(ld_on, device="cpu", dtype=torch.float32, training=False, augment=False) as pf_on:
+        b_on = pf_on.next_batch()
+        assert b_on.distractor_mask is not None
+        assert b_on.distractor_mask.dtype == torch.bool
+        assert b_on.distractor_mask.shape == (2, t_len, 1, h, w)
+        # Batch indices [0, 1]: clip 0 distractor == clip 1 target; clip 1 distractor == clip 0 | clip 5 target
+        assert torch.equal(b_on.distractor_mask[0, :, 0], torch.from_numpy(masks_raw[1] > 0))
+
+    # 3. gpu_vos_augment distractor alignment (hflip + target_hw resize + backward-compatible 4-tuple default)
+    rgb_t = torch.from_numpy(rgb_arr[:2])
+    m_t = torch.from_numpy(masks_raw[:2].astype(np.float32))
+    v_t = torch.ones((2, t_len), dtype=torch.bool)
+    d_t = torch.stack([torch.from_numpy(masks_raw[1] > 0), torch.from_numpy(masks_raw[0] > 0)], dim=0)
+    out4 = gpu_vos_augment(rgb_t, m_t, v_t, None, training=False, dtype=torch.float32)
+    assert len(out4) == 4
+    _, m_fl, _, _, d_fl = gpu_vos_augment(
+        rgb_t,
+        m_t,
+        v_t,
+        None,
+        training=True,
+        dtype=torch.float32,
+        hflip_prob=1.0,
+        affine_prob=0.0,
+        color_jitter_prob=0.0,
+        temporal_reverse_prob=0.0,
+        target_hw=16,
+        distractor_bool=d_t,
+        return_distractor=True,
+    )
+    assert d_fl is not None and d_fl.shape == (2, t_len, 1, 16, 16) and d_fl.dtype == torch.bool
+    # Clip 0 target [4:12,4:12] flipped -> right side [2:6, 10:14]; clip 0 distractor [4:12,20:28] flipped -> left side [2:6, 2:6]!
+    assert bool(m_fl[0, 0, 0, 3, 12].item() > 0.5) and bool(d_fl[0, 0, 0, 3, 3].item())
+    assert not bool(d_fl[0, 0, 0, 3, 12].item())
+
+    # 4. compute_distractor_loss: r=2 boundary guard, t=0/ignore/invalid exclusion, and W_tot spike-free normalization
+    b_l, t_l, hl, wl = 4, 4, 32, 32
+    tgt_l = torch.zeros((b_l, t_l, 1, hl, wl), dtype=torch.float32)
+    tgt_l[:, :, 0, 10:16, 10:16] = 1.0  # target rows 10..15, cols 10..15 (r=2 halo covers 8..17, 8..17!)
+    dist_l = torch.zeros((b_l, t_l, 1, hl, wl), dtype=torch.bool)
+    # Clip 0: sibling touching within r=2 halo at (10:16, 16:18) AND safe exterior at (10:16, 20:24)
+    dist_l[0, :, 0, 10:16, 16:18] = True  # within 2 px of target -> MUST get exact 0 grad!
+    dist_l[0, :, 0, 10:16, 20:24] = True  # >= 5 px away -> MUST get positive grad!
+    vf_l = torch.ones((b_l, t_l), dtype=torch.bool)
+    vf_l[0, 3] = False  # invalid frame -> MUST get 0 grad
+    ign_l = torch.zeros((b_l, t_l, 1, hl, wl), dtype=torch.bool)
+    ign_l[0, 2, 0, 10:13, 20:24] = True  # ignored half of sibling on t=2 -> MUST get 0 grad
+
+    z_l = torch.full((b_l, t_l, 1, hl, wl), 1.5, dtype=torch.float32, requires_grad=True)
+    ld_val = compute_distractor_loss(
+        z_l, tgt_l, dist_l, valid_frame_mask=vf_l, ignore_pixel_mask=ign_l, margin=0.5, gamma=1.0, guard_radius=2
+    )
+    assert torch.isfinite(ld_val) and float(ld_val.item()) > 0.0
+    ld_val.backward()
+    assert z_l.grad is not None and torch.isfinite(z_l.grad).all()
+    assert float(z_l.grad[:, 0].abs().max().item()) == 0.0                  # t=0 untouched
+    assert float(z_l.grad[0, 3].abs().max().item()) == 0.0                  # invalid frame untouched
+    assert float(z_l.grad[0, 1, 0, 10:16, 16:18].abs().max().item()) == 0.0 # r=2 halo strictly zero-grad!
+    assert float(z_l.grad[0, 2, 0, 10:13, 20:24].abs().max().item()) == 0.0 # ignored sibling pixels zero-grad!
+    assert float(z_l.grad[0, 1, 0, 10:16, 20:24].min().item()) > 0.0        # clean sibling pushed down!
+    assert float(z_l.grad[1:].abs().max().item()) == 0.0                    # clips 1..3 have no siblings
+
+    # W_tot spike-free normalization: 1-clip batch vs 4-clip batch (3 zero-sibling clips) -> exact 4x ratio!
+    l_1clip = compute_distractor_loss(z_l[:1].detach(), tgt_l[:1], dist_l[:1], guard_radius=2)
+    l_4clip = compute_distractor_loss(z_l.detach(), tgt_l, dist_l, guard_radius=2)
+    assert float(l_4clip.item()) == pytest.approx(float(l_1clip.item()) / 4.0, rel=1e-5)
+
+    # 5. VOSLoss + CompilableVOSLoss parity & ZERO Dynamo recompiles on CUDA when alternating distractor=None/Tensor!
+    crit_d = VOSLoss(
+        loss_version="v2",
+        ohem_min_pixels=16,
+        lovasz_num_points=256,
+        distractor_loss_weight=0.20,
+        distractor_margin=0.5,
+        distractor_gamma=1.0,
+        distractor_guard_radius=2,
+    )
+    comp_d = CompilableVOSLoss(crit_d, compile_core=False)
+    occ_l = torch.randn((b_l, t_l, 1), dtype=torch.float32)
+    for cur_d in (None, dist_l):
+        torch.manual_seed(31)
+        lr, mr = crit_d(z_l.detach(), tgt_l, occ_logits=occ_l, valid_frame_mask=vf_l, ignore_pixel_mask=ign_l, distractor_mask=cur_d, return_metrics=True)
+        torch.manual_seed(31)
+        lc, mc = comp_d(z_l.detach(), tgt_l, occ_logits=occ_l, valid_frame_mask=vf_l, ignore_pixel_mask=ign_l, distractor_mask=cur_d, return_metrics=True)
+        assert torch.allclose(lc, lr, atol=1e-4, rtol=1e-4)
+        if cur_d is None:
+            assert mr["loss_distractor"] == pytest.approx(0.0) and mc["loss_distractor"] == pytest.approx(0.0)
+        else:
+            assert mr["loss_distractor"] > 0.0 and mc["loss_distractor"] == pytest.approx(mr["loss_distractor"], rel=1e-4)
+
+    if torch.cuda.is_available():
+        import torch._dynamo as _dynamo
+
+        dev = torch.device("cuda:0")
+        crit_gpu = VOSLoss(
+            loss_version="v2", ohem_min_pixels=16, lovasz_num_points=256, distractor_loss_weight=0.20
+        ).to(dev)
+        comp_gpu = CompilableVOSLoss(crit_gpu, compile_core=True)
+        zg, tg, og, vfg, igng, dg = (
+            z_l.detach().to(dev),
+            tgt_l.to(dev),
+            occ_l.to(dev),
+            vf_l.to(dev),
+            ign_l.to(dev),
+            dist_l.to(dev),
+        )
+        l0, _ = comp_gpu(zg, tg, occ_logits=og, valid_frame_mask=vfg, ignore_pixel_mask=None, distractor_mask=None, return_metrics=False)
+        assert torch.isfinite(l0)
+        frames_warm = int(_dynamo.utils.counters["frames"]["total"])
+        for step_d, cur_dg in enumerate((dg, None, dg, None)):
+            if step_d == 2:
+                comp_gpu.set_distractor_loss_weight(0.12)
+            lx, _ = comp_gpu(zg, tg, occ_logits=og, valid_frame_mask=vfg, ignore_pixel_mask=igng, distractor_mask=cur_dg, return_metrics=False)
+            assert torch.isfinite(lx)
+        assert int(_dynamo.utils.counters["frames"]["total"]) == frames_warm
+
+    # 6. v8_clean_balanced weights & live train_manifest_v8_clean.json sibling verification
+    w_v8 = compute_v8_clean_balanced_weights(
+        {"sav": 25074, "mosev2": 6505, "lvvis": 7874, "lvos_v2": 3012, "mots20": 959, "vkitti2": 1172, "pvsg": 945, "dancetrack": 260}
+    )
+    assert "pvsg" not in w_v8
+    assert sum(w_v8.values()) == pytest.approx(1.0, abs=1e-9)
+    assert w_v8["sav"] == pytest.approx(0.270, abs=1e-9)
+    assert w_v8["mots20"] <= 0.018 + 1e-9 and w_v8["vkitti2"] <= 0.015 + 1e-9
+
+    live_v8 = Path("/home/catid/second/data/manifests/train_manifest_v8_clean.json")
+    if live_v8.is_file():
+        ds_v8 = VOSMemmapDataset(live_v8, eager_open_mmaps=False, load_siblings=True)
+        st_v8 = ds_v8.sibling_coverage_stats()
+        assert st_v8["total_clips"] >= 70_000
+        assert st_v8["coverage_pct"] >= 55.0
+        assert "pvsg" not in ds_v8.dataset_counts()
+        assert ds_v8.dataset_counts().get("mots20", 0) > 0 and ds_v8.dataset_counts().get("vkitti2", 0) > 0
+
+

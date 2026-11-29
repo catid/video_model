@@ -48,6 +48,7 @@ from second_opt.optimizers.common import (
     StepTimingRecorder,
     _EventGuardedPinnedRing,
     _safe_scale_tensor,
+    _supports_host_tma,
     build_hybrid_matrix_optimizer,
     exact_eigh_power,
     fill_ortho_rademacher_philox_,
@@ -998,6 +999,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
         schur_min_block: int = 256,
         fast_wy_tf32: bool = True,
         fast_syrk_cublas: bool = True,
+        use_tma_syrk: bool = True,
         exact_cov_every: int = 1,
         staggered_refresh: bool = False,
     ) -> None:
@@ -1101,6 +1103,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
         self.schur_min_block: int = int(schur_min_block)
         self.fast_wy_tf32: bool = bool(fast_wy_tf32)
         self.fast_syrk_cublas: bool = bool(fast_syrk_cublas)
+        self.use_tma_syrk: bool = bool(use_tma_syrk)
         self.exact_cov_every: int = int(exact_cov_every)
         self.staggered_refresh: bool = bool(staggered_refresh)
         self._supports_native_clip_scale: bool = True
@@ -1804,6 +1807,9 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 eps0 = float(self.param_groups[group_indices_t[0]]["eps"])
                 self._refresh_it_cancels_buckets_(plan, plan.dim_buckets, eps0, materialize_q=True)
                 plan.force_refresh = False
+            else:
+                for db in plan.dim_buckets:
+                    symmetrize_inplace_(db.S)
         self._group_plans[plan_key] = plan
         return plan
 
@@ -2241,6 +2247,18 @@ class OKLSOptimizer(torch.optim.Optimizer):
             )
         )
 
+        # When exact_cov_every > 1 skips SYRK on odd steps and V_buf is ready, skip the two
+        # full (K, R, R) Y_a/Y_b GEMMs and compute Z directly via lightweight Q @ omega -> V_buf.
+        if (
+            (not do_exact_syrk)
+            and reuse_y_sketch
+            and all(db.V_buf is not None for db in plan.dim_buckets)
+            and all(mb.one_sided_mode == "none" for mb in plan.matrix_buckets)
+        ):
+            reuse_y_sketch = False
+
+        prefer_tma_syrk = bool(self.use_tma_syrk and _supports_host_tma(plan.device))
+
         for db_idx, db in enumerate(plan.dim_buckets):
             assert db.omega_buf is not None and db.s0_rsqrt is not None and db.eta_prev_buf is not None
             if db.stag_scalars_buf is not None:
@@ -2314,6 +2332,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
                             alpha_vec=mb.exact_alpha_b_buf,
                             diag_add=eps_syrk,
                             transpose_a=True,
+                            assume_symmetric_s=True,
+                            use_tma=self.use_tma_syrk,
                         )
                 else:
                     torch.bmm(G.mT, mb.one_sided_omega_buf, out=z_b)
@@ -2353,6 +2373,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
                             alpha_vec=mb.exact_alpha_a_buf,
                             diag_add=eps_syrk,
                             transpose_a=False,
+                            assume_symmetric_s=True,
+                            use_tma=self.use_tma_syrk,
                         )
                 else:
                     torch.bmm(G, mb.one_sided_omega_buf, out=z_a)
@@ -2398,8 +2420,11 @@ class OKLSOptimizer(torch.optim.Optimizer):
 
                 if need_n_bf16_copy:
                     mb.N_bf16.copy_(G)
+                # On Blackwell/Hopper (sm >= 90) with use_tma_syrk=True, bypass cuBLAS+U_buf
+                # directly to the 1-launch 2D-TMA upper-tri SYRK+EMA (deletes U_buf HBM traffic!).
                 can_ubuf_syrk = (
                     do_exact_syrk
+                    and (not prefer_tma_syrk)
                     and self.fast_syrk_cublas
                     and _HAS_TRITON
                     and mb.m == mb.n
@@ -2441,6 +2466,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
                             alpha_vec=mb.exact_alpha_a_buf,
                             diag_add=eps_syrk,
                             transpose_a=False,
+                            assume_symmetric_s=True,
+                            use_tma=self.use_tma_syrk,
                         )
 
                 # Right side: Y_b = Q_a @ G -> Z_b = (Y_b^T @ omega_a) * (eta_a / sqrt(m)) & optional exact SYRK S_b
@@ -2471,6 +2498,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
                             alpha_vec=mb.exact_alpha_b_buf,
                             diag_add=eps_syrk,
                             transpose_a=True,
+                            assume_symmetric_s=True,
+                            use_tma=self.use_tma_syrk,
                         )
                 continue
 
@@ -3024,6 +3053,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
                     self.normuon_axis,
                     self.fast_wy_tf32,
                     self.fast_syrk_cublas,
+                    self.use_tma_syrk,
                     self.exact_cov_every,
                     self.staggered_refresh,
                     syrk_key,
@@ -3395,6 +3425,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
                                         alpha_vec=mb.exact_alpha_b_buf,
                                         diag_add=eps,
                                         transpose_a=True,
+                                        assume_symmetric_s=True,
+                                        use_tma=self.use_tma_syrk,
                                     )
                             else:
                                 torch.bmm(G.mT, mb.one_sided_omega_buf, out=z_b)
@@ -3433,6 +3465,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
                                         alpha_vec=mb.exact_alpha_a_buf,
                                         diag_add=eps,
                                         transpose_a=False,
+                                        assume_symmetric_s=True,
+                                        use_tma=self.use_tma_syrk,
                                     )
                             else:
                                 torch.bmm(G, mb.one_sided_omega_buf, out=z_a)
@@ -3494,6 +3528,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
                                     alpha_vec=mb.exact_alpha_a_buf,
                                     diag_add=eps,
                                     transpose_a=False,
+                                    assume_symmetric_s=True,
+                                    use_tma=self.use_tma_syrk,
                                 )
                                 torch.bmm(q_a, mb.N_bf16, out=mb.Y_bf16)
                                 torch.square(eta_a, out=mb.exact_alpha_b_buf)
@@ -3505,6 +3541,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
                                     alpha_vec=mb.exact_alpha_b_buf,
                                     diag_add=eps,
                                     transpose_a=True,
+                                    assume_symmetric_s=True,
+                                    use_tma=self.use_tma_syrk,
                                 )
                             else:
                                 _, w_mb, c0_mb = self._get_poles(mb.device)
@@ -4028,6 +4066,7 @@ def _build_okls_hybrid(
             sketch_seed=sketch_seed,
             profile_timings=bool(kwargs.get("profile_timings", True)),
             use_cudagraph=bool(kwargs.get("use_cudagraph", True)),
+            use_tma_syrk=bool(kwargs.get("use_tma_syrk", True)),
             exact_cov_every=int(kwargs.get("exact_cov_every", 1)),
             staggered_refresh=bool(kwargs.get("staggered_refresh", False)),
         )

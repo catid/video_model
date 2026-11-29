@@ -878,9 +878,11 @@ def convert_vos_trunk_to_fp8(
         blocks = [vos]
 
     for blk in blocks:
-        # 1. All HyenaND3D / FlashAttention3D / MemoryCrossAttention3D / FrameChunkGatedDeltaNet2 children inside trunk block
+        # 1. All HyenaND3D / FlashAttention3D / MemoryCrossAttention3D / FrameChunkGatedDeltaNet2 / YaadETTTMemoryBlock children
         for child in blk.children():
-            if isinstance(child, (HyenaND3D, FlashAttention3D, MemoryCrossAttention3D, FrameChunkGatedDeltaNet2)):
+            if isinstance(child, (HyenaND3D, FlashAttention3D, MemoryCrossAttention3D, FrameChunkGatedDeltaNet2)) or (
+                hasattr(child, "yaad_param_group_tags") and all(hasattr(child, r) for r in ("wq", "wk", "wv", "wo"))
+            ):
                 for role in ("wq", "wk", "wv", "wo"):
                     _swap_attr(child, role)
             elif type(child).__name__ == "VOSMLP" or (

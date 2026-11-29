@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import copy
+import gc
+import inspect
 import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.utils.checkpoint import checkpoint as grad_ckpt
 
+from second_opt.vos import nvfp4_mlp as nvfp4_mod
 from second_opt.vos.attention_3d import enable_cudnn_fp8_sdpa, is_cudnn_fp8_sdpa_available
 from second_opt.vos.fp8_linear import FP8Config, replace_linear_with_fp8, set_fp8_enabled
 from second_opt.vos.fused_gn_gelu import (
@@ -30,11 +34,24 @@ from second_opt.vos.models import (
     partition_vos_model,
 )
 from second_opt.vos.nvfp4_mlp import (
+    DEFAULT_SITE_HEADROOMS,
+    NVFP4_RING_NUM_SITES,
+    NVFP4_RING_SLOTS,
+    SITE_A,
+    SITE_DH,
+    SITE_DY,
+    SITE_W1,
+    SITE_W2,
+    SITE_X,
     _fused_rmsnorm_nvfp4_quant_v1,
+    _fused_rmsnorm_nvfp4_w6_v1,
     _nvfp4_quant_dual_auto_sr_v1,
     _nvfp4_quant_dual_v1,
+    _nvfp4_rotate_amax_ring_v1,
+    _nvfp4_single_load_delayed_v1,
     can_use_fused_add_rmsnorm_nvfp4_mlp,
     can_use_nvfp4_relu2_mlp,
+    create_nvfp4_amax_ring,
     dequantize_nvfp4_reference,
     enable_nvfp4_mlp,
     fused_add_rmsnorm_nvfp4_quant,
@@ -42,7 +59,11 @@ from second_opt.vos.nvfp4_mlp import (
     get_rht16_matrix,
     get_rht64_block_diag_bf16,
     is_nvfp4_available,
+    mark_nvfp4_amax_ring_seeded,
     nvfp4_relu2_mlp,
+    nvfp4_single_load_quant_delayed,
+    reset_nvfp4_amax_ring,
+    reset_nvfp4_amax_rings,
     seed_nvfp4_sr_rank,
     set_nvfp4_enabled,
 )
@@ -423,9 +444,451 @@ def test_nvfp4_zero_subclass_routing_min_m_10k_cooldown_eval_and_fp8_sdpa_asym_t
         assert 4872 in blocks[3].mixer._fp8_sdpa_static_kv_ls
         assert 8200 in blocks[3].mixer._fp8_sdpa_static_ls
 
-    # Verify parameter count and state_dict round-trip exact 0.0 diff!
+    # Verify parameter count and state_dict round-trip exact 0.0 diff (non-persistent _nvfp4_amax_ring!)
+    for i, blk in enumerate(blocks):
+        if i < 7:
+            ring = blk.mlp._buffers.get("_nvfp4_amax_ring")
+            assert isinstance(ring, torch.Tensor)
+            assert ring.shape == (NVFP4_RING_NUM_SITES, NVFP4_RING_SLOTS) and ring.dtype == torch.int32
+            assert ring.device == blk.mlp.w1.weight.device
+        else:
+            assert "_nvfp4_amax_ring" not in blk.mlp._buffers
+
     sd_orig = {k: v.clone() for k, v in model.state_dict().items()}
     assert len(sd_orig) == len(pre_ids)
+    assert not any("_nvfp4_amax_ring" in k for k in sd_orig)
     model.load_state_dict(sd_orig)
     for k, v in model.state_dict().items():
         assert torch.equal(v, sd_orig[k])
+
+
+def _unswizzle_e4m3_scales(s_swiz: torch.Tensor, R: int, C_blk: int) -> torch.Tensor:
+    num_r_tiles = (R + 127) // 128
+    num_c_tiles = (C_blk + 3) // 4
+    su8 = s_swiz.view(torch.uint8).view(num_r_tiles, num_c_tiles, 32, 4, 4)
+    unswiz = su8.permute(0, 3, 2, 1, 4).contiguous().view(num_r_tiles * 128, num_c_tiles * 4)
+    return unswiz[:R, :C_blk].view(torch.float8_e4m3fn).float()
+
+
+def _f32_to_i32(v: float) -> int:
+    return int(torch.tensor(v, dtype=torch.float32).view(torch.int32).item())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_nvfp4_wave6a_single_load_delayed_parity_fp32_dw_cold_ring_and_gc() -> None:
+    """Verify Wave-6A single-load 128x128 delayed-amax fwd/bwd + FP32 dw parity, cold-ring 1/6 guard, & GC cleanup."""
+    device = torch.device("cuda")
+    if not is_nvfp4_available(device):
+        pytest.skip("Blackwell sm_100+ NVFP4 required")
+
+    torch.manual_seed(801)
+    # 1. Verify _fused_rmsnorm_nvfp4_w6_v1 matches legacy _fused_rmsnorm_nvfp4_quant_v1 (non-128-multiple R=320!)
+    R, D = 320, 512
+    x0 = torch.randn(R, D, device=device, dtype=torch.bfloat16) * 0.5
+    r0 = torch.randn(R, D, device=device, dtype=torch.bfloat16) * 0.5
+    nw = 1.0 + 0.15 * torch.randn(D, device=device, dtype=torch.float32)
+    o_w6 = _fused_rmsnorm_nvfp4_w6_v1(x0, r0, nw, 1e-6, True, True, True, True, True, True)
+    o_v1 = _fused_rmsnorm_nvfp4_quant_v1(x0, r0, nw, 1e-6, True, True, True, True, True, True)
+    assert _cos_sim(o_w6[0], o_v1[0]) >= 0.99999
+    assert _cos_sim(o_w6[1], o_v1[1]) >= 0.99999
+    assert torch.allclose(o_w6[6], o_v1[6], rtol=0, atol=0)
+    assert torch.allclose(o_w6[7], o_v1[7], rtol=0, atol=0)
+    deq_w6_r = dequantize_nvfp4_reference(o_w6[2], o_w6[3], o_w6[6], use_rht=True)[:R]
+    deq_v1_r = dequantize_nvfp4_reference(o_v1[2], o_v1[3], o_v1[6], use_rht=True)[:R]
+    deq_w6_c = dequantize_nvfp4_reference(o_w6[4], o_w6[5], o_w6[7], use_rht=True)[:, :R].t()
+    deq_v1_c = dequantize_nvfp4_reference(o_v1[4], o_v1[5], o_v1[7], use_rht=True)[:, :R].t()
+    assert _cos_sim(deq_w6_r, deq_v1_r) >= 0.9999
+    assert _cos_sim(deq_w6_c, deq_v1_c) >= 0.9999
+
+    # 2. Multi-step (Step 0 cold seed -> Steps 1..3 warm 1-pass delayed-amax) fused + standalone parity & FP32 dw
+    for M in (320, 512):
+        K, H = 512, 1024
+        ring_fused = create_nvfp4_amax_ring(device)
+        ring_mlp = create_nvfp4_amax_ring(device)
+        nw_p = 1.0 + 0.1 * torch.randn(K, device=device, dtype=torch.float32)
+        w1_p = torch.randn(H, K, device=device, dtype=torch.float32) * (K ** -0.5)
+        w2_p = torch.randn(K, H, device=device, dtype=torch.float32) * (H ** -0.5)
+
+        for step in range(4):
+            scale = 0.5 + 0.08 * step
+            xa = torch.randn(M, K, device=device, dtype=torch.bfloat16) * scale
+            ra = torch.randn(M, K, device=device, dtype=torch.bfloat16) * scale
+            g_out = torch.randn(M, K, device=device, dtype=torch.bfloat16) * 0.5
+            g_sum = torch.randn(M, K, device=device, dtype=torch.bfloat16) * 0.5
+
+            # Fused Add+RMSNorm+NVFP4 MLP with amax_ring
+            x_f, r_f, nw_f, w1_f, w2_f = [t.clone().requires_grad_(True) for t in (xa, ra, nw_p, w1_p, w2_p)]
+            x_r, r_r, nw_r, w1_r, w2_r = [t.float().detach().requires_grad_(True) for t in (xa, ra, nw_p, w1_p, w2_p)]
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                xs_f, y_f = fused_add_rmsnorm_nvfp4_relu2_mlp(
+                    x_f, r_f, nw_f, w1_f, w2_f,
+                    eps=1e-6, use_rht=True, use_bwd_sr=True, amax_ring=ring_fused,
+                )
+            xs_r = x_r + r_r
+            h2_r = xs_r * torch.rsqrt(xs_r.square().mean(dim=-1, keepdim=True) + 1e-6) * nw_r
+            y_r = F.linear(F.relu(F.linear(h2_r, w1_r)).square(), w2_r)
+            assert _cos_sim(xs_f, xs_r) >= 0.9999
+            assert _cos_sim(y_f, y_r) >= 0.970, f"M={M} step={step} fused fwd cos={_cos_sim(y_f, y_r):.5f}"
+
+            ((y_f.float() * g_out.float()).sum() + (xs_f.float() * g_sum.float()).sum()).backward()
+            ((y_r * g_out.float()).sum() + (xs_r * g_sum.float()).sum()).backward()
+            assert w1_f.grad is not None and w1_f.grad.dtype == torch.float32
+            assert w2_f.grad is not None and w2_f.grad.dtype == torch.float32
+            for nm, a, b in (
+                ("dx", x_f.grad, x_r.grad),
+                ("dres", r_f.grad, r_r.grad),
+                ("dnw", nw_f.grad, nw_r.grad),
+                ("dw1", w1_f.grad, w1_r.grad),
+                ("dw2", w2_f.grad, w2_r.grad),
+            ):
+                assert a is not None and torch.isfinite(a).all()
+                assert _cos_sim(a, b) >= 0.950, f"M={M} step={step} fused {nm} cos={_cos_sim(a, b):.5f}"
+
+            # Standalone NVFP4 MLP with amax_ring
+            x_s, w1_s, w2_s = [t.clone().requires_grad_(True) for t in (xa, w1_p, w2_p)]
+            x_sr, w1_sr, w2_sr = [t.float().detach().requires_grad_(True) for t in (xa, w1_p, w2_p)]
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                y_s = nvfp4_relu2_mlp(x_s, w1_s, w2_s, use_rht=True, use_bwd_sr=True, amax_ring=ring_mlp)
+            y_sr = F.linear(F.relu(F.linear(x_sr, w1_sr)).square(), w2_sr)
+            assert _cos_sim(y_s, y_sr) >= 0.970, f"M={M} step={step} standalone fwd cos={_cos_sim(y_s, y_sr):.5f}"
+            (y_s.float() * g_out.float()).sum().backward()
+            (y_sr * g_out.float()).sum().backward()
+            assert w1_s.grad is not None and w1_s.grad.dtype == torch.float32
+            assert w2_s.grad is not None and w2_s.grad.dtype == torch.float32
+            for nm, a, b in (("dx", x_s.grad, x_sr.grad), ("dw1", w1_s.grad, w1_sr.grad), ("dw2", w2_s.grad, w2_sr.grad)):
+                assert a is not None and torch.isfinite(a).all()
+                assert _cos_sim(a, b) >= 0.950, f"M={M} step={step} standalone {nm} cos={_cos_sim(a, b):.5f}"
+
+    # 3. IS_DELAYED cold-ring 1/6 fallback (seeded ring whose active slot 4 is 0 must NOT NaN and must record slot 5!)
+    cold_ring = create_nvfp4_amax_ring(device)
+    mark_nvfp4_amax_ring_seeded(cold_ring, 0xFF)
+    xc = torch.randn(256, 256, device=device, dtype=torch.bfloat16) * 0.6
+    qr, sr, qc, sc, sg = nvfp4_single_load_quant_delayed(
+        xc, cold_ring, SITE_A, headroom=1.5, fuse_mode=0, use_rht=True, need_row=True, need_col=True,
+    )
+    assert abs(float(sg.item()) - (1.0 / 6.0)) < 1e-6
+    assert torch.isfinite(dequantize_nvfp4_reference(qr, sr, sg, use_rht=True)).all()
+    assert _cos_sim(dequantize_nvfp4_reference(qr, sr, sg, use_rht=True), xc) >= 0.980
+    assert float(cold_ring[SITE_A, 5].view(torch.float32).item()) > 0.0
+
+    # 4. GC-safe weakref.finalize cleanup of _RING_SEEDED_MASK
+    tmp_ring = create_nvfp4_amax_ring(device)
+    tmp_key = nvfp4_mod._ring_key(tmp_ring)
+    mark_nvfp4_amax_ring_seeded(tmp_ring, 0xFF)
+    assert tmp_key in nvfp4_mod._RING_SEEDED_MASK
+    assert tmp_key in nvfp4_mod._RING_FINALIZERS
+    del tmp_ring
+    gc.collect()
+    assert tmp_key not in nvfp4_mod._RING_SEEDED_MASK
+    assert tmp_key not in nvfp4_mod._RING_FINALIZERS
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_nvfp4_wave6a_grad_checkpoint_single_rotation_and_no_grad_immutability(use_reentrant: bool) -> None:
+    """P0-4: grad_checkpoint=True MUST advance amax_ring by 1 slot (NOT 2!), & no_grad MUST NOT mutate amax_ring."""
+    device = torch.device("cuda")
+    if not is_nvfp4_available(device):
+        pytest.skip("Blackwell sm_100+ NVFP4 required")
+
+    torch.manual_seed(802)
+    M, K, H = 256, 256, 512
+
+    # Helper to pre-seed a ring with distinct history [h0=1, h1=2, h2=3, h3=4, cur=4, nxt=5]
+    def _make_marker_ring() -> torch.Tensor:
+        ring = create_nvfp4_amax_ring(device)
+        vals = torch.tensor([1.0, 2.0, 3.0, 4.0, 4.0, 5.0], device=device, dtype=torch.float32).view(torch.int32)
+        ring.copy_(vals.unsqueeze(0).expand(NVFP4_RING_NUM_SITES, NVFP4_RING_SLOTS))
+        mark_nvfp4_amax_ring_seeded(ring, 0xFF)
+        return ring
+
+    # 1. Fused Add+RMSNorm+NVFP4 under grad_checkpoint
+    ring_f = _make_marker_ring()
+    x = (torch.randn(M, K, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    r = (torch.randn(M, K, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    nw = (1.0 + 0.1 * torch.randn(K, device=device, dtype=torch.float32)).requires_grad_(True)
+    w1 = (torch.randn(H, K, device=device, dtype=torch.float32) * (K ** -0.5)).requires_grad_(True)
+    w2 = (torch.randn(K, H, device=device, dtype=torch.float32) * (H ** -0.5)).requires_grad_(True)
+
+    def _run_fused(xi, ri, nwi, w1i, w2i):
+        xs, yo = fused_add_rmsnorm_nvfp4_relu2_mlp(
+            xi, ri, nwi, w1i, w2i, eps=1e-6, use_rht=True, use_bwd_sr=True, amax_ring=ring_f
+        )
+        return xs + yo
+
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_f = grad_ckpt(_run_fused, x, r, nw, w1, w2, use_reentrant=use_reentrant)
+    out_f.float().square().mean().backward()
+
+    # Exact 1-slot shift: [5.0, 1.0, 2.0, 3.0], cur=5.0, nxt > 0 (if double-rotated, h1 would be 5.0 and h3 would be 2.0!)
+    hist_f = ring_f.view(torch.float32).cpu()
+    for site in (SITE_W1, SITE_W2, SITE_A, SITE_DY, SITE_DH):
+        assert hist_f[site, 0].item() == pytest.approx(5.0), f"reentrant={use_reentrant} site={site} h={hist_f[site].tolist()}"
+        assert hist_f[site, 1].item() == pytest.approx(1.0)
+        assert hist_f[site, 2].item() == pytest.approx(2.0)
+        assert hist_f[site, 3].item() == pytest.approx(3.0)
+        assert hist_f[site, 4].item() == pytest.approx(5.0)
+        assert hist_f[site, 5].item() > 0.0
+
+    # 2. Standalone NVFP4 MLP under grad_checkpoint
+    ring_s = _make_marker_ring()
+    xs2 = (torch.randn(M, K, device=device, dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+    w1_s = (torch.randn(H, K, device=device, dtype=torch.float32) * (K ** -0.5)).requires_grad_(True)
+    w2_s = (torch.randn(K, H, device=device, dtype=torch.float32) * (H ** -0.5)).requires_grad_(True)
+
+    def _run_standalone(xi, w1i, w2i):
+        return nvfp4_relu2_mlp(xi, w1i, w2i, use_rht=True, use_bwd_sr=True, amax_ring=ring_s)
+
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_s = grad_ckpt(_run_standalone, xs2, w1_s, w2_s, use_reentrant=use_reentrant)
+    out_s.float().square().mean().backward()
+
+    hist_s = ring_s.view(torch.float32).cpu()
+    for site in (SITE_X, SITE_W1, SITE_W2, SITE_A, SITE_DY, SITE_DH):
+        assert hist_s[site, 0].item() == pytest.approx(5.0), f"reentrant={use_reentrant} site={site} h={hist_s[site].tolist()}"
+        assert hist_s[site, 1].item() == pytest.approx(1.0)
+        assert hist_s[site, 2].item() == pytest.approx(2.0)
+        assert hist_s[site, 3].item() == pytest.approx(3.0)
+        assert hist_s[site, 4].item() == pytest.approx(5.0)
+        assert hist_s[site, 5].item() > 0.0
+
+    # 3. torch.no_grad() MUST NEVER mutate amax_ring or _RING_SEEDED_MASK (neither seeded nor cold rings!)
+    if not use_reentrant:
+        snap_f = ring_f.clone()
+        snap_s = ring_s.clone()
+        cold_ng = create_nvfp4_amax_ring(device)
+        cold_snap = cold_ng.clone()
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            fused_add_rmsnorm_nvfp4_relu2_mlp(x, r, nw, w1, w2, eps=1e-6, amax_ring=ring_f)
+            nvfp4_relu2_mlp(xs2, w1_s, w2_s, amax_ring=ring_s)
+            fused_add_rmsnorm_nvfp4_relu2_mlp(x, r, nw, w1, w2, eps=1e-6, amax_ring=cold_ng)
+            nvfp4_relu2_mlp(xs2, w1_s, w2_s, amax_ring=cold_ng)
+        assert torch.equal(ring_f, snap_f)
+        assert torch.equal(ring_s, snap_s)
+        assert torch.equal(cold_ng, cold_snap)
+        assert nvfp4_mod._RING_SEEDED_MASK.get(nvfp4_mod._ring_key(cold_ng), 0) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_nvfp4_wave6a_t16_to_t8_headroom_250_no_scale_clipping() -> None:
+    """P1-1: SITE_DY / SITE_DH 2.50x headroom handles 4x T=16 -> T=8 (~2.15x dy jump) with ZERO FP8 448.0 scale clipping."""
+    device = torch.device("cuda")
+    if not is_nvfp4_available(device):
+        pytest.skip("Blackwell sm_100+ NVFP4 required")
+
+    assert DEFAULT_SITE_HEADROOMS[SITE_DY] == 2.50
+    assert DEFAULT_SITE_HEADROOMS[SITE_DH] == 2.50
+
+    torch.manual_seed(803)
+    M, K = 512, 512
+    # Fixed base tensor so T=8 = 2.15 * T=16 has an exact 2.15x post-RHT amax jump (exceeds old 2.00x, inside 2.50x!)
+    dy_base = torch.randn(M, K, device=device, dtype=torch.bfloat16) * 0.5
+    h_pre = torch.randn(M, K, device=device, dtype=torch.bfloat16) * 0.5
+    da_base = torch.randn(M, K, device=device, dtype=torch.bfloat16) * 0.5
+
+    ring_250 = create_nvfp4_amax_ring(device)
+    ring_200 = create_nvfp4_amax_ring(device)
+
+    # 4 consecutive T=16 steps saturate the 4-slot history window with T=16 scale
+    for _ in range(4):
+        _nvfp4_rotate_amax_ring_v1(ring_250)
+        _nvfp4_rotate_amax_ring_v1(ring_200)
+        nvfp4_single_load_quant_delayed(dy_base, ring_250, SITE_DY, headroom=DEFAULT_SITE_HEADROOMS[SITE_DY], fuse_mode=0, use_rht=True)
+        nvfp4_single_load_quant_delayed(dy_base, ring_200, SITE_DY, headroom=2.00, fuse_mode=0, use_rht=True)
+        nvfp4_single_load_quant_delayed(h_pre, ring_250, SITE_DH, da=da_base, headroom=DEFAULT_SITE_HEADROOMS[SITE_DH], fuse_mode=2, use_rht=True)
+        nvfp4_single_load_quant_delayed(h_pre, ring_200, SITE_DH, da=da_base, headroom=2.00, fuse_mode=2, use_rht=True)
+
+    # Now switch T=16 -> T=8: per-token gradient jumps 2.15x!
+    _nvfp4_rotate_amax_ring_v1(ring_250)
+    _nvfp4_rotate_amax_ring_v1(ring_200)
+    dy_t8 = (dy_base.float() * 2.15).to(torch.bfloat16)
+    da_t8 = (da_base.float() * 2.15).to(torch.bfloat16)
+
+    _, sdy_r_250, _, sdy_c_250, _ = nvfp4_single_load_quant_delayed(
+        dy_t8, ring_250, SITE_DY, headroom=DEFAULT_SITE_HEADROOMS[SITE_DY], fuse_mode=0, use_rht=True,
+    )
+    _, sdy_r_200, _, sdy_c_200, _ = nvfp4_single_load_quant_delayed(
+        dy_t8, ring_200, SITE_DY, headroom=2.00, fuse_mode=0, use_rht=True,
+    )
+    assert (_unswizzle_e4m3_scales(sdy_r_250, M, K // 16) >= 448.0).sum().item() == 0
+    assert (_unswizzle_e4m3_scales(sdy_c_250, K, M // 16) >= 448.0).sum().item() == 0
+    # Confirm old 2.00x headroom WOULD clip on the exact same 2.15x T=16 -> T=8 jump!
+    clipped_200_dy = (
+        (_unswizzle_e4m3_scales(sdy_r_200, M, K // 16) >= 448.0).sum().item()
+        + (_unswizzle_e4m3_scales(sdy_c_200, K, M // 16) >= 448.0).sum().item()
+    )
+    assert clipped_200_dy > 0
+
+    _, sdh_r_250, _, sdh_c_250, _ = nvfp4_single_load_quant_delayed(
+        h_pre, ring_250, SITE_DH, da=da_t8, headroom=DEFAULT_SITE_HEADROOMS[SITE_DH], fuse_mode=2, use_rht=True,
+    )
+    _, sdh_r_200, _, sdh_c_200, _ = nvfp4_single_load_quant_delayed(
+        h_pre, ring_200, SITE_DH, da=da_t8, headroom=2.00, fuse_mode=2, use_rht=True,
+    )
+    assert (_unswizzle_e4m3_scales(sdh_r_250, M, K // 16) >= 448.0).sum().item() == 0
+    assert (_unswizzle_e4m3_scales(sdh_c_250, K, M // 16) >= 448.0).sum().item() == 0
+    clipped_200_dh = (
+        (_unswizzle_e4m3_scales(sdh_r_200, M, K // 16) >= 448.0).sum().item()
+        + (_unswizzle_e4m3_scales(sdh_c_200, K, M // 16) >= 448.0).sum().item()
+    )
+    assert clipped_200_dh > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_nvfp4_wave6a_unified_sr_seed_divergence_faketensor_autocast_and_cooldown() -> None:
+    """Verify P0-1 public AutocastCUDA/FakeTensor, P0-3 unified SR counter, reset_nvfp4_amax_rings, & 0-recompile CD."""
+    device = torch.device("cuda")
+    if not is_nvfp4_available(device):
+        pytest.skip("Blackwell sm_100+ NVFP4 required")
+
+    # P0-1 static audit: ZERO private Autocast internals or Wave6* monkey-patch subclasses in nvfp4_mlp.py!
+    src_code = "\n".join(ln for ln in inspect.getsource(nvfp4_mod).splitlines() if not ln.lstrip().startswith("#"))
+    assert "_lib.impl" not in src_code
+    assert "_ExcludeDispatchKeyGuard" not in src_code
+    assert "_opoverload" not in src_code
+    assert "__class__ =" not in src_code
+    assert "_WAVE6_SR_STEP_COUNTER" not in src_code
+
+    # P0-1: All 3 new custom ops live under `second_opt::` and support FakeTensorMode + AutocastCUDA!
+    assert hasattr(torch.ops.second_opt, "nvfp4_single_load_delayed_v1")
+    assert hasattr(torch.ops.second_opt, "nvfp4_rotate_amax_ring_v1")
+    assert hasattr(torch.ops.second_opt, "fused_rmsnorm_nvfp4_w6_v1")
+
+    M, K = 320, 512
+    with FakeTensorMode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        fx = torch.empty((M, K), device="cuda", dtype=torch.float32)
+        fe = torch.empty((0,), device="cuda", dtype=torch.float32)
+        fnw = torch.empty((K,), device="cuda", dtype=torch.float32)
+        fring = torch.empty((NVFP4_RING_NUM_SITES, NVFP4_RING_SLOTS), device="cuda", dtype=torch.int32)
+
+        assert _nvfp4_rotate_amax_ring_v1(fring) is None
+        fq_r, fs_r, fq_c, fs_c, fsg = _nvfp4_single_load_delayed_v1(
+            fx, fe, fring, SITE_W1, 1.25, 0, True, False, False, 0, True, True, False
+        )
+        assert fq_r.shape == (320, K // 2) and fq_r.dtype == torch.float4_e2m1fn_x2 and fq_r.is_contiguous()
+        assert fs_r.shape == (384, (K // 64) * 4) and fs_r.dtype == torch.float8_e4m3fn and fs_r.is_contiguous()
+        assert fq_c.shape == (K, 160) and fq_c.dtype == torch.float4_e2m1fn_x2 and fq_c.is_contiguous()
+        assert fs_c.shape == (512, 5 * 4) and fs_c.dtype == torch.float8_e4m3fn and fs_c.is_contiguous()
+        assert fsg.shape == (1,) and fsg.dtype == torch.float32
+
+        fxs, frs, w6_qr, w6_sr, w6_qc, w6_sc, w6_sgr, w6_sgc = _fused_rmsnorm_nvfp4_w6_v1(
+            fx, fx, fnw, 1e-6, True, True, True, True, True, True
+        )
+        assert fxs.shape == (M, K) and fxs.dtype == torch.bfloat16 and fxs.is_contiguous()
+        assert frs.shape == (M,) and frs.dtype == torch.float32 and frs.is_contiguous()
+        assert w6_qr.dtype == torch.float4_e2m1fn_x2 and w6_sr.dtype == torch.float8_e4m3fn
+        assert w6_qc.dtype == torch.float4_e2m1fn_x2 and w6_sc.dtype == torch.float8_e4m3fn
+        assert w6_sgr.dtype == torch.float32 and w6_sgc.dtype == torch.float32
+
+    # Eager AutocastCUDA parity check: FP32 inputs cast to BF16 while RMSNorm weight stays strictly FP32!
+    torch.manual_seed(804)
+    x_fp32 = torch.randn(256, 512, device=device, dtype=torch.float32) * 0.5
+    r_fp32 = torch.randn(256, 512, device=device, dtype=torch.float32) * 0.5
+    # Fine FP32 weight (1.0 + 1e-3 cannot be represented exactly in BF16) to verify weight stays FP32 in autocast
+    w_fp32 = torch.full((512,), 1.0 + 1e-3, device=device, dtype=torch.float32)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        xs_ac, rstd_ac, qr_ac, sr_ac, qc_ac, sc_ac, sgr_ac, sgc_ac = _fused_rmsnorm_nvfp4_w6_v1(
+            x_fp32, r_fp32, w_fp32, 1e-6, True, True, True, True, True, True
+        )
+    assert xs_ac.dtype == torch.bfloat16 and rstd_ac.dtype == torch.float32
+    expected_sgr = (1.0 + 1e-3) * (512.0 ** 0.5) / nvfp4_mod.NVFP4_MAX_PRODUCT
+    assert abs(float(sgr_ac.item()) - expected_sgr) < 1e-7
+
+    # P0-3: Unified single SR counter across _nvfp4_single_load_delayed_v1(..., auto_sr=True) & _nvfp4_quant_dual_auto_sr_v1
+    x_sr = torch.randn(256, 256, device=device, dtype=torch.bfloat16) * 0.7
+    empty = x_sr.new_empty((0,))
+    ring_sr = create_nvfp4_amax_ring(device)
+    # Seed ring once cleanly
+    nvfp4_single_load_quant_delayed(x_sr, ring_sr, SITE_DY, headroom=2.50, use_rht=True, use_sr=False)
+
+    seed_nvfp4_sr_rank(rank=0, base_seed=123)
+    c0_before = nvfp4_mod._SR_STEP_COUNTER
+    q_r0_s123_a, *_ = _nvfp4_single_load_delayed_v1(
+        x_sr, empty, ring_sr, SITE_DY, 2.50, 0, True, True, True, 0, True, False, False
+    )
+    c0_after_delayed = nvfp4_mod._SR_STEP_COUNTER
+    assert c0_after_delayed != c0_before
+    # Auto-SR op must advance the exact same unified counter!
+    _nvfp4_quant_dual_auto_sr_v1(x_sr, empty, 0, True, True, True, False)
+    assert nvfp4_mod._SR_STEP_COUNTER != c0_after_delayed
+
+    # Re-seeding identical (rank=0, base_seed=123) reproduces bit-exact identical output
+    seed_nvfp4_sr_rank(rank=0, base_seed=123)
+    q_r0_s123_b, *_ = _nvfp4_single_load_delayed_v1(
+        x_sr, empty, ring_sr, SITE_DY, 2.50, 0, True, True, True, 0, True, False, False
+    )
+    assert torch.equal(q_r0_s123_a.view(torch.uint8), q_r0_s123_b.view(torch.uint8))
+
+    # Different rank diverges; different base_seed diverges
+    seed_nvfp4_sr_rank(rank=1, base_seed=123)
+    q_r1_s123, *_ = _nvfp4_single_load_delayed_v1(
+        x_sr, empty, ring_sr, SITE_DY, 2.50, 0, True, True, True, 0, True, False, False
+    )
+    seed_nvfp4_sr_rank(rank=0, base_seed=456)
+    q_r0_s456, *_ = _nvfp4_single_load_delayed_v1(
+        x_sr, empty, ring_sr, SITE_DY, 2.50, 0, True, True, True, 0, True, False, False
+    )
+    assert not torch.equal(q_r0_s123_a.view(torch.uint8), q_r1_s123.view(torch.uint8))
+    assert not torch.equal(q_r0_s123_a.view(torch.uint8), q_r0_s456.view(torch.uint8))
+
+    # reset_nvfp4_amax_rings + automatic reset inside set_nvfp4_enabled(model, True) + 0-recompile cooldown
+    blocks = nn.ModuleList([
+        VOSHybridBlock(
+            d_model=512, d_ff=1024, kind="G", l_cache=(4, 16, 16),
+            mlp_type="relu2", head_dim=128, rope_mode="2d_spatial",
+        )
+        for _ in range(4)
+    ]).to(device)
+    model = nn.Module()
+    model.blocks = blocks  # type: ignore[assignment]
+    fp8_cfg = FP8Config(recipe="mxfp8", min_in_features=256, min_dim=256, min_m=128, fp8_eval=False)
+    for blk in blocks:
+        replace_linear_with_fp8(blk, fp8_cfg)
+    enable_nvfp4_mlp(model, skip_last_n_blocks=1, min_m=256, min_dim=512, use_rht=True, use_bwd_sr=True)
+
+    # Populate rings and mark seeded on enabled blocks[0..2]
+    for i in range(3):
+        ring = blocks[i].mlp._nvfp4_amax_ring
+        ring.fill_(_f32_to_i32(2.0))
+        mark_nvfp4_amax_ring_seeded(ring, 0xFF)
+    assert reset_nvfp4_amax_rings(model) == 3
+    for i in range(3):
+        ring = blocks[i].mlp._nvfp4_amax_ring
+        assert int(ring.abs().sum().item()) == 0
+        assert nvfp4_mod._RING_SEEDED_MASK.get(nvfp4_mod._ring_key(ring), 0) == 0
+
+    # Re-populate, then disable -> re-enable via set_nvfp4_enabled: True MUST auto-reset rings!
+    for i in range(3):
+        ring = blocks[i].mlp._nvfp4_amax_ring
+        ring.fill_(_f32_to_i32(3.0))
+        mark_nvfp4_amax_ring_seeded(ring, 0xFF)
+    assert set_nvfp4_enabled(model, False) == 3
+    assert set_nvfp4_enabled(model, True) == 3
+    for i in range(3):
+        ring = blocks[i].mlp._nvfp4_amax_ring
+        assert int(ring.abs().sum().item()) == 0
+        assert nvfp4_mod._RING_SEEDED_MASK.get(nvfp4_mod._ring_key(ring), 0) == 0
+
+    # Zero-recompile cooldown verification: compiled helper surrounding eager VOSHybridBlock toggles NVFP4 with 0 recompiles!
+    torch._dynamo.reset()
+    compiled_tail = torch.compile(lambda t: F.gelu(t) + 0.1 * t, fullgraph=True)
+    x_cd = torch.randn(1, 512, 512, device=device, dtype=torch.bfloat16)
+    r_cd = torch.randn(1, 512, 512, device=device, dtype=torch.bfloat16)
+
+    def _run_step() -> torch.Tensor:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y = blocks[0]._apply_norm2_mlp(x_cd, r_cd, 0.0)
+            return compiled_tail(y)
+
+    # Warm up compiled_tail with NVFP4 active
+    _run_step().float().square().mean().backward()
+    frames_after_warmup = int(torch._dynamo.utils.counters["frames"]["total"])
+
+    # Cooldown: disable NVFP4 -> run -> re-enable NVFP4 -> run: MUST incur 0 Dynamo recompiles!
+    set_nvfp4_enabled(model, False)
+    assert not can_use_fused_add_rmsnorm_nvfp4_mlp(blocks[0].norm2, blocks[0].mlp, x_cd)
+    _run_step().float().square().mean().backward()
+    set_nvfp4_enabled(model, True)
+    assert can_use_fused_add_rmsnorm_nvfp4_mlp(blocks[0].norm2, blocks[0].mlp, x_cd)
+    _run_step().float().square().mean().backward()
+    assert int(torch._dynamo.utils.counters["frames"]["total"]) == frames_after_warmup

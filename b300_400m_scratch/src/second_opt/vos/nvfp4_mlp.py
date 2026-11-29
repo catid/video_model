@@ -1,31 +1,43 @@
 """Native Zero-Subclass Blackwell `NVFP4[0..6]` MLPs (`float4_e2m1fn_x2` + `BlockWise1x16`) with
-`16x16` Tensor-Core RHT, Per-Rank Unbiased Backward SR, & Zero-Pass Fused `Add+RMSNorm+NVFP4`.
+Wave-6A Single-Load `128x128` Dual-Axis Quantizer, `uint32` `SWIZZLE_32_4_4` Scale Packing,
+Zero-`amax` 4-Step Sliding-Window GPU `amax_ring`, `16x16` Tensor-Core RHT, & Per-Rank Unbiased SR.
 
 Zero-dependency PyTorch 2.15 + Triton 3.9 implementation of NVIDIA's NVFP4 training recipe
-(`arXiv:2509.25149`) + Quartet (`arXiv:2505.14669`) integrated natively into `VOSHybridBlock._apply_norm2_mlp`
-and `VOSMLP.forward` with ZERO class mutation / subclassing:
+(`arXiv:2509.25149`) + Quartet (`arXiv:2505.14669`) + Gen-8A Wave-6A single-load delayed-amax
+architecture integrated natively into `VOSHybridBlock._apply_norm2_mlp` and `VOSMLP.forward`
+with ZERO class mutation / subclassing:
   1. **2-Level Microscaling (`[BlockWise1x16, TensorWise]`):** `float8_e4m3fn` per-16 scales in
-     `SWIZZLE_32_4_4` layout + scalar FP32 global scale `amax / 2688.0`.
-  2. **Zero-Pass Exact RMSNorm Global Scale Theorem (`_fused_rmsnorm_nvfp4_dual_kernel`):**
-     After RMSNorm (`||x_sum * rstd||_2 == sqrt(D)`), `s_glob_row = sqrt(D)*max|w|/2688`,
-     `s_glob_col = 4*sqrt(D)*max|w|/2688` (if RHT else 1x) eliminates BOTH the `amax` kernel launch
-     AND the `134 MB` BF16 `h2` HBM write (`-0.94 GiB` saved across `blocks[0..6]`!).
-  3. **16x16 Orthogonal RHT + Per-Rank Unbiased Backward SR (`seed_nvfp4_sr_rank`):**
-     `Q64 = block_diag(Q16 x 4)` Tensor-Core rotation spreads heavy-tailed `ReLU^2` activations;
-     native Blackwell `sm_103` PTX `cvt.rs.satfinite.e2m1x4.f32` backward SR seeded independently
-     per DDP rank reduces averaged gradient quantization variance `8x` at `0.00 ms`!
-  4. **Exact FP32 `dw1`/`dw2` Accumulation (`#697`):** Passes `output_dtype=w1.dtype / w2.dtype`
-     directly to Blackwell `F.scaled_mm` so `M=32.8k..65.6k` Tensor-Core FP32 accumulators are
-     never truncated to 7-bit BF16 before writing master grads.
-  5. **Surgical Scope & Automatic Cooldown (`min_m=10000`, `skip_last_n_blocks=1`):**
+     `SWIZZLE_32_4_4` layout packed via coalesced `uint32` vector stores (`_pack128x4_fp8_to_u32`)
+     + scalar FP32 global scale.
+  2. **Wave-6A Single-Load `128x128` Dual-Axis Quantizer (`_nvfp4_single_load_128x128_kernel`):**
+     Reads `[128, 128]` (`2x 128x64` slabs) from HBM ONCE, computes `ReLU^2` / `d(ReLU^2)` ONCE,
+     applies `tcgen05` `Q64` RHT on both Row and Col axes via in-register transpose, and records
+     exact post-RHT block amaxes into a 4-step sliding-window GPU `amax_ring` (`[8, 6]` `int32`
+     non-persistent buffer, `192 B/block`) via zero-contention check-before-atomic!
+  3. **2-Stage Coalesced `(Add+)RMSNorm + NVFP4` (`_add_rmsnorm_stats_kernel` +
+     `_rmsnorm_nvfp4_single_load_128x128_kernel`):** Exact zero-pass global scale theorem
+     (`s_glob_row = sqrt(D)*max|w|/2688`, `s_glob_col = 4*sqrt(D)*max|w|/2688` if RHT else 1x)
+     eliminates both the `amax` pass and the `134 MB` BF16 `h2` HBM write (`-0.94 GiB` across
+     `blocks[0..6]`).
+  4. **16x16 Orthogonal RHT + Unified Per-Rank Unbiased Backward SR (`seed_nvfp4_sr_rank`):**
+     Single `_SR_STEP_COUNTER` shared across all NVFP4 paths so `--seed` + `ctx.rank` cleanly
+     diverge backward SR streams across 8 DDP ranks (`8x` lower averaged SR variance at `0.00 ms`).
+  5. **Exact FP32 `dw1`/`dw2` Accumulation (`#697` §3.1) & `T=16 -> T=8` Headroom (`2.50x`):**
+     Direct `output_dtype=w.dtype` on Blackwell `F.scaled_mm`, `2.50x` headroom on `SITE_DY`/`SITE_DH`
+     for `50/50` `T=16 -> T=8` interleave without scale clipping, and checkpoint-recompute-guarded
+     single rotation (`grad_checkpoint=True` rotates `amax_ring` once per step, `no_grad`/eval never
+     mutates `amax_ring`).
+  6. **Surgical Scope & Automatic Cooldown (`min_m=10000`, `skip_last_n_blocks=1`):**
      Stage-1 `256^2` (`M < 10k`) stays fused MXFP8; `384^2`, `512^2 T=8`, and `512^2 T=16` run
-     NVFP4 on `blocks[0..6]` while `block 7` stays MXFP8; `set_fp8_enabled(model, False)` or
-     `set_nvfp4_enabled(model, False)` and `model.eval()` fall back cleanly to pure BF16!
+     NVFP4 on `blocks[0..6]` while `block 7` stays MXFP8; `set_fp8_enabled(model, False)`,
+     `set_nvfp4_enabled(model, False)`, and `model.eval()` fall back cleanly to pure BF16 with
+     zero Dynamo recompiles, and `set_nvfp4_enabled(model, True)` automatically resets rings.
 """
 
 from __future__ import annotations
 
 import math
+import weakref
 from typing import Any
 
 import torch
@@ -54,6 +66,30 @@ NVFP4_E2M1_MAX: float = 6.0
 NVFP4_SCALE_E4M3_MAX: float = 448.0
 NVFP4_MAX_PRODUCT: float = NVFP4_E2M1_MAX * NVFP4_SCALE_E4M3_MAX  # 2688.0
 
+# 4-Step Sliding-Window GPU `amax_ring` Constants
+NVFP4_RING_NUM_SITES: int = 8  # Power-of-2 for 1-CTA vectorized rotate (8x6 int32 = 192 B/blk)
+NVFP4_RING_SLOTS: int = 6      # [0..3]=4-step history, 4=active max(h0..h3), 5=next_accum
+
+SITE_W1: int = 0
+SITE_W2: int = 1
+SITE_A: int = 2
+SITE_DY: int = 3
+SITE_DH: int = 4
+SITE_X: int = 5
+
+# Post-RHT sliding-window safety headrooms (applied directly to exact post-RHT amax, NO 2.5x pre-RHT fudge!).
+# P1-1: SITE_DY / SITE_DH raised to 2.50x so 50/50 T=16 -> T=8 interleave (~2.0x per-token dy jump) never clips!
+DEFAULT_SITE_HEADROOMS: tuple[float, ...] = (
+    1.25,  # SITE_W1: weights change slowly step-to-step
+    1.25,  # SITE_W2: weights change slowly step-to-step
+    1.50,  # SITE_A:  forward ReLU^2 activation
+    2.50,  # SITE_DY: backward output gradient (T=16 -> T=8 interleave safe)
+    2.50,  # SITE_DH: backward d(ReLU^2) gradient (T=16 -> T=8 interleave safe)
+    1.50,  # SITE_X:  standalone MLP input x
+    1.50,  # reserved
+    1.50,  # reserved
+)
+
 _RHT16_SIGNS_PY: tuple[float, ...] = (
     1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0,
     1.0, 1.0, -1.0, 1.0, -1.0, -1.0, -1.0, 1.0,
@@ -62,25 +98,137 @@ _RHT16_MAT_CACHE: dict[tuple[str, int | None], torch.Tensor] = {}
 _RHT64_BF16_CACHE: dict[tuple[str, int | None], torch.Tensor] = {}
 _BLACKWELL_PTX_CACHE: dict[int | None, bool] = {}
 
+# Unified single per-rank backward SR PRNG state (P0-3: zero duplicate counters!)
 _SR_STEP_COUNTER: int = 1337
+_SR_RANK_SEEDED: bool = False
+
+# GC-safe per-ring-storage bitmask tracking which sites have completed Step-0 exact seeding.
+# Keyed by `(device.type, device.index, data_ptr)` with `weakref.finalize` attached to the owning
+# ring tensor (never transient AOTAutograd views), so:
+#   - 0 GPU->CPU syncs, 0 Dynamo guards/recompiles (lives inside opaque custom_op),
+#   - 100% consistent across eager, CUDAGraph, AND AOTAutograd/torch.compile views,
+#   - 0 `data_ptr` reuse collisions (cleared immediately when the owning tensor is GC'd)!
+_RingKey = tuple[str, int | None, int]
+_RING_SEEDED_MASK: dict[_RingKey, int] = {}
+_RING_FINALIZERS: dict[_RingKey, weakref.finalize] = {}
+_RING_TOKENS: dict[_RingKey, object] = {}
+
+
+def _ring_key(amax_ring: torch.Tensor) -> _RingKey:
+    return (amax_ring.device.type, amax_ring.device.index, int(amax_ring.data_ptr()))
+
+
+def _cleanup_ring_key(key: _RingKey, token: object) -> None:
+    if _RING_TOKENS.get(key) is token:
+        _RING_TOKENS.pop(key, None)
+        _RING_SEEDED_MASK.pop(key, None)
+        _RING_FINALIZERS.pop(key, None)
+
+
+def _attach_ring_finalizer(amax_ring: torch.Tensor, key: _RingKey) -> None:
+    if key not in _RING_FINALIZERS:
+        owner = amax_ring._base if amax_ring._base is not None else amax_ring
+        token = object()
+        _RING_TOKENS[key] = token
+        _RING_FINALIZERS[key] = weakref.finalize(owner, _cleanup_ring_key, key, token)
+
+
+def _is_ring_site_seeded(amax_ring: torch.Tensor, site_idx: int) -> bool:
+    return bool(_RING_SEEDED_MASK.get(_ring_key(amax_ring), 0) & (1 << int(site_idx)))
+
+
+def _mark_ring_site_seeded(amax_ring: torch.Tensor, site_idx: int) -> None:
+    key = _ring_key(amax_ring)
+    _attach_ring_finalizer(amax_ring, key)
+    _RING_SEEDED_MASK[key] = _RING_SEEDED_MASK.get(key, 0) | (1 << int(site_idx))
+
+
+def mark_nvfp4_amax_ring_seeded(amax_ring: torch.Tensor, site_mask: int = 0xFF) -> None:
+    """Explicitly mark bitmask of sites on `amax_ring` as already seeded (e.g. after manual init)."""
+    key = _ring_key(amax_ring)
+    _attach_ring_finalizer(amax_ring, key)
+    _RING_SEEDED_MASK[key] = int(site_mask)
+
+
+def create_nvfp4_amax_ring(device: torch.device | str) -> torch.Tensor:
+    """Allocate a fresh zeroed `[8, 6]` `int32` GPU `amax_ring` buffer (`192` bytes) with GC-safe tracking."""
+    ring = torch.zeros((NVFP4_RING_NUM_SITES, NVFP4_RING_SLOTS), device=device, dtype=torch.int32)
+    key = _ring_key(ring)
+    old_fin = _RING_FINALIZERS.pop(key, None)
+    if old_fin is not None:
+        old_fin.detach()
+    _RING_SEEDED_MASK.pop(key, None)
+    token = object()
+    _RING_TOKENS[key] = token
+    _RING_FINALIZERS[key] = weakref.finalize(ring, _cleanup_ring_key, key, token)
+    return ring
+
+
+def reset_nvfp4_amax_ring(amax_ring: torch.Tensor) -> None:
+    """Zero a single `amax_ring` buffer and clear its seeded bitmask so next call re-seeds exact."""
+    amax_ring.zero_()
+    _RING_SEEDED_MASK.pop(_ring_key(amax_ring), None)
+
+
+def reset_nvfp4_amax_rings(model: nn.Module) -> int:
+    """Reset all NVFP4 `amax_ring` buffers across `model` (e.g. on ProgRes stage change / cooldown exit)."""
+    count = 0
+    seen: set[int] = set()
+    for mod in model.modules():
+        orig = getattr(mod, "_orig_mod", mod)
+        ring = getattr(orig, "_nvfp4_amax_ring", None)
+        if isinstance(ring, torch.Tensor) and id(ring) not in seen:
+            seen.add(id(ring))
+            reset_nvfp4_amax_ring(ring)
+            count += 1
+    return count
 
 
 def seed_nvfp4_sr_rank(rank: int, base_seed: int = 42) -> int:
     """Seed backward SR PRNG independently per DDP rank (`8x` lower averaged SR variance across 8 GPUs!)."""
-    global _SR_STEP_COUNTER
+    global _SR_STEP_COUNTER, _SR_RANK_SEEDED
     h = (
         1337
         ^ ((int(base_seed) * 2654435761) & 0x7FFFFFFF)
         ^ (((int(rank) + 1) * 0x9E3779B9) & 0x7FFFFFFF)
     ) & 0x7FFFFFFF
     _SR_STEP_COUNTER = h if h != 0 else 1337
+    _SR_RANK_SEEDED = True
     return _SR_STEP_COUNTER
 
 
 def _next_sr_seed() -> int:
-    global _SR_STEP_COUNTER
+    global _SR_STEP_COUNTER, _SR_RANK_SEEDED
+    if not _SR_RANK_SEEDED:
+        _SR_RANK_SEEDED = True
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            try:
+                seed_nvfp4_sr_rank(torch.distributed.get_rank(), 42)
+            except Exception:
+                pass
     _SR_STEP_COUNTER = (_SR_STEP_COUNTER * 1664525 + 1013904223) & 0x7FFFFFFF
     return _SR_STEP_COUNTER
+
+
+def _is_checkpoint_recomputing() -> bool:
+    """Return True iff inside activation-checkpoint backward recomputation (P0-4 single-rotation guard).
+
+    Checks `torch.utils.checkpoint._is_recomputing()` when present, and falls back to PyTorch 2.15's
+    autograd graph-task + `_checkpoint_internal` saved-tensor hook stack so BOTH `use_reentrant=False`
+    and `use_reentrant=True` rotate `amax_ring` exactly once per training step!
+    """
+    fn = getattr(torch.utils.checkpoint, "_is_recomputing", None)
+    if callable(fn):
+        return bool(fn())
+    get_tid = getattr(torch._C, "_current_graph_task_id", None)
+    if not callable(get_tid) or int(get_tid()) < 0:
+        return False
+    top_hooks_fn = getattr(getattr(torch._C, "_autograd", None), "_top_saved_tensors_default_hooks", None)
+    if callable(top_hooks_fn):
+        hooks = top_hooks_fn(False)
+        if hooks is not None and getattr(hooks[0], "_checkpoint_internal", False):
+            return True
+    return False
 
 
 def _is_blackwell_cuda(device: torch.device) -> bool:
@@ -226,8 +374,103 @@ def dequantize_nvfp4_reference(
     return x_rot
 
 
+def _float_to_pos_i32(val: float) -> int:
+    f = float(val)
+    if not math.isfinite(f) or f <= 0.0:
+        return 0
+    t = torch.tensor(min(f, 3.4e38), dtype=torch.float32)
+    return int(t.view(torch.int32).item())
+
+
+def _safe_finite_max_scalar(t: torch.Tensor) -> float:
+    if t.numel() == 0:
+        return 0.0
+    fin = torch.where(torch.isfinite(t), t, torch.zeros_like(t))
+    return float(fin.max().item())
+
+
+def _nvfp4_single_load_pytorch_impl(
+    xc: torch.Tensor,
+    dac: torch.Tensor,
+    fuse_mode: int,
+    use_rht: bool,
+    use_sr: bool,
+    sr_seed: int,
+    need_row: bool,
+    need_col: bool,
+    *,
+    s_global_override: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    """Pure PyTorch reference returning `(q_row, s_row, q_col, s_col, s_global, post_rht_amax)`."""
+    R, C = xc.shape
+    R_pad = _pad_up(R, 64) if need_col else _pad_up(R, 16)
+
+    xf = xc.float()
+    if fuse_mode == 1:
+        xf = F.relu(xf).square()
+    elif fuse_mode == 2:
+        xf = torch.where(xf > 0.0, dac.float() * (2.0 * xf), torch.zeros_like(xf))
+
+    if s_global_override is not None:
+        s_global = s_global_override.reshape(1).to(device=xc.device, dtype=torch.float32)
+    else:
+        pre_amax = xf.abs().max() if xf.numel() > 0 else torch.zeros((), device=xc.device, dtype=torch.float32)
+        if use_rht:
+            pre_amax = pre_amax * 2.5
+        s_global = torch.clamp(pre_amax / NVFP4_MAX_PRODUCT, min=1e-12).reshape(1).to(dtype=torch.float32)
+
+    x_pad = F.pad(xf, (0, 0, 0, R_pad - R)) if R_pad != R else xf
+    post_rht_max = 0.0
+
+    if need_row:
+        x_blk = x_pad.view(R_pad, C // 16, 16)
+        if use_rht:
+            x_blk = x_blk @ get_rht16_matrix(xc.device)
+        blk_amax = x_blk.abs().max(dim=-1).values
+        post_rht_max = max(post_rht_max, _safe_finite_max_scalar(blk_amax))
+        s_blk_fp8 = torch.clamp(blk_amax / (6.0 * s_global), 0.0, 448.0).to(torch.float8_e4m3fn)
+        s_eff = s_blk_fp8.float() * s_global
+        inv_eff = torch.where(s_eff > 0.0, 1.0 / s_eff, torch.zeros_like(s_eff))
+        u = x_blk * inv_eff.unsqueeze(-1)
+        if use_sr:
+            gen = torch.Generator(device=xc.device).manual_seed(int(sr_seed) & 0x7FFFFFFF)
+            nib = _quantize_e2m1_sr_pytorch(u, torch.rand(u.shape, device=xc.device, generator=gen))
+        else:
+            nib = _quantize_e2m1_rtn_pytorch(u)
+        nib_2 = nib.view(R_pad, C // 2, 2)
+        q_row = ((nib_2[..., 0] & 0x0F) | ((nib_2[..., 1] & 0x0F) << 4)).contiguous().view(torch.float4_e2m1fn_x2)
+        s_row = _to_blocked_e4m3_reference(s_blk_fp8)
+    else:
+        q_row = torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2)
+        s_row = torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn)
+
+    if need_col:
+        xt_blk = x_pad.t().contiguous().view(C, R_pad // 16, 16)
+        if use_rht:
+            xt_blk = xt_blk @ get_rht16_matrix(xc.device)
+        blk_amax = xt_blk.abs().max(dim=-1).values
+        post_rht_max = max(post_rht_max, _safe_finite_max_scalar(blk_amax))
+        s_blk_fp8 = torch.clamp(blk_amax / (6.0 * s_global), 0.0, 448.0).to(torch.float8_e4m3fn)
+        s_eff = s_blk_fp8.float() * s_global
+        inv_eff = torch.where(s_eff > 0.0, 1.0 / s_eff, torch.zeros_like(s_eff))
+        u = xt_blk * inv_eff.unsqueeze(-1)
+        if use_sr:
+            gen = torch.Generator(device=xc.device).manual_seed((int(sr_seed) ^ 0x5A5A5A5A) & 0x7FFFFFFF)
+            nib = _quantize_e2m1_sr_pytorch(u, torch.rand(u.shape, device=xc.device, generator=gen))
+        else:
+            nib = _quantize_e2m1_rtn_pytorch(u)
+        nib_2 = nib.view(C, R_pad // 2, 2)
+        q_col = ((nib_2[..., 0] & 0x0F) | ((nib_2[..., 1] & 0x0F) << 4)).contiguous().view(torch.float4_e2m1fn_x2)
+        s_col = _to_blocked_e4m3_reference(s_blk_fp8)
+    else:
+        q_col = torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2)
+        s_col = torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn)
+
+    return q_row, s_row, q_col, s_col, s_global, post_rht_max
+
+
 # =============================================================================
-# 2. Triton 3.9 NVFP4 Quantizers (Dual-Axis RHT+SR & Zero-Pass Add+RMSNorm+NVFP4)
+# 2. Triton 3.9 Wave-6A Single-Load 128x128 Dual-Axis NVFP4 + RMSNorm + Ring
 # =============================================================================
 
 if _HAS_TRITON:
@@ -319,6 +562,15 @@ if _HAS_TRITON:
         return b_lo | (b_hi << 8)
 
     @triton.jit
+    def _pack128x4_fp8_to_u32(s_blk_fp8):
+        """Pack `[128, 4]` `float8_e4m3fn` scales into `[128]` `uint32` for coalesced `SWIZZLE_32_4_4` store."""
+        su = tl.cast(s_blk_fp8, tl.uint8, bitcast=True).to(tl.uint32)
+        ev, od = tl.split(tl.reshape(su, (128, 2, 2)))
+        b0, b2 = tl.split(ev)
+        b1, b3 = tl.split(od)
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+    @triton.jit
     def _nvfp4_fused_amax_kernel(
         x_ptr,
         da_ptr,
@@ -358,147 +610,439 @@ if _HAS_TRITON:
         safe_max = tl.where(local_max == local_max, tl.minimum(local_max, 3.4e38), 0.0)
         tl.atomic_max(amax_i32_ptr, tl.cast(safe_max, tl.int32, bitcast=True))
 
-    @triton.jit(do_not_specialize=("sr_seed",))
-    def _nvfp4_quant_dual_kernel(
+    @triton.jit(do_not_specialize=("sr_seed", "scale_mult"))
+    def _nvfp4_single_load_128x128_kernel(
         x_ptr,                  # [R, C] bf16/fp32 contiguous
-        da_ptr,                 # [R, C] (only used when FUSE_MODE == 2)
-        q64_ptr,                # [64, 64] bf16 block_diag(Q16 x 4)
-        amax_i32_ptr,           # [1] int32 bitcast of positive fp32 global amax
+        da_ptr,                 # [R, C] bf16/fp32 contiguous (only used when FUSE_MODE == 2)
+        q64_ptr,                # [64, 64] bf16 block_diag(Q16, Q16, Q16, Q16) (unused if not USE_RHT)
+        amax_i32_ptr,           # [1] int32 bitcast of positive fp32 amax
+        next_amax_i32_ptr,      # [1] int32 accumulator for next step's post-RHT amax (unused if not TRACK_NEXT_AMAX)
         s_global_ptr,           # [1] fp32 output global decoding scale
-        q_row_ptr,              # [R_pad, C // 2] uint8
-        s_row_u8_ptr,           # flat uint8 view of [num_r_tiles*128, num_c_atoms*4]
-        q_col_t_ptr,            # [C, R_pad // 2] uint8
-        s_col_u8_ptr,           # flat uint8 view of [num_c_tiles*128, num_r_atoms*4]
+        q_row_u16_ptr,          # [R_pad, C // 4] uint16 (unused if not NEED_ROW)
+        s_row_u32_ptr,          # flat uint32 view of [num_r_tiles*128, num_c_atoms*4] uint8 (unused if not NEED_ROW)
+        q_col_u16_ptr,          # [C, R_pad // 4] uint16 (unused if not NEED_COL)
+        s_col_u32_ptr,          # flat uint32 view of [num_c_tiles*128, num_r_atoms*4] uint8 (unused if not NEED_COL)
         R, R_pad, C,
-        num_c_atoms,
-        num_r_atoms,
+        nc_atoms,               # ceil(C / 64)
+        nr_atoms,               # R_pad // 64 (when NEED_COL)
         sr_seed,
-        FUSE_MODE: tl.constexpr,
+        scale_mult,             # float: (2.5/2688 or 1/2688) for pre-RHT exact, (headroom/2688) for post-RHT delayed
+        FUSE_MODE: tl.constexpr,        # 0=plain, 1=relu2_fwd, 2=relu2_bwd
         USE_RHT: tl.constexpr,
         USE_SR: tl.constexpr,
         USE_PTX: tl.constexpr,
         NEED_ROW: tl.constexpr,
         NEED_COL: tl.constexpr,
+        TRACK_NEXT_AMAX: tl.constexpr,
+        IS_DELAYED: tl.constexpr = False,
     ):
-        """Coalesced 128x64 Dual-Axis NVFP4 quantizer: Tensor-Core Q64 RHT + sm_103 PTX e2m1x4 SR."""
+        """Single-load `128x128` Dual-Axis NVFP4 quantizer (`sm_103` `tcgen05` Q64 RHT + `uint32` scale stores).
+
+        Reads `[128, 128]` from HBM **EXACTLY ONCE**, computes `ReLU^2` / `d(ReLU^2)` **ONCE**,
+        quantizes both Row-axis (`[128, 64]` x2) and Col-axis (`[128, 64]` x2 via in-register transpose),
+        writes `SWIZZLE_32_4_4` scales via 1-instruction `uint32` coalesced stores, and optionally updates
+        `next_amax_i32_ptr` via 1 final block reduction + zero-contention predicated check-before-atomic!
+        """
         tile_r = tl.program_id(0).to(tl.int64)
         tile_c = tl.program_id(1).to(tl.int64)
+
         R64 = tl.full((), R, tl.int64)
         R_pad64 = tl.full((), R_pad, tl.int64)
-        R_half64 = R_pad64 // 2
         C64 = tl.full((), C, tl.int64)
-        C_half64 = C64 // 2
-        nc_atoms64 = tl.full((), num_c_atoms, tl.int64)
-        nr_atoms64 = tl.full((), num_r_atoms, tl.int64)
-        sr_seed_u32 = tl.full((), sr_seed, tl.uint32)
+        nc64 = tl.full((), nc_atoms, tl.int64)
+        nr64 = tl.full((), nr_atoms, tl.int64)
+        sr_u32 = tl.full((), sr_seed, tl.uint32)
+        sr_col_u32 = sr_u32 ^ tl.full((), 0x5A5A5A5A, tl.uint32)
 
         amax_raw = tl.cast(tl.load(amax_i32_ptr), tl.float32, bitcast=True)
-        rht_mult = 2.5 if USE_RHT else 1.0
-        s_glob = tl.maximum(amax_raw * (rht_mult / 2688.0), 1e-12)
+        if IS_DELAYED:
+            # Cold-recovery guard: if a delayed ring slot is 0 (e.g. Step-0 was all-zero or
+            # reset_nvfp4_amax_rings() ran before CUDAGraph replay), use s_glob = 1/6 (inv_6_sglob = 1.0)
+            # so E4M3 block scales span [~2e-3, 448.0] cleanly while slot 5 captures the true post-RHT amax!
+            s_glob = tl.where(amax_raw > 0.0, tl.maximum(amax_raw * scale_mult, 1e-12), 1.0 / 6.0)
+        else:
+            s_glob = tl.maximum(amax_raw * scale_mult, 1e-12)
         if tile_r == 0 and tile_c == 0:
             tl.store(s_global_ptr, s_glob)
         inv_6_sglob = 1.0 / (6.0 * s_glob)
 
+        idx64 = tl.arange(0, 64).to(tl.int64)
         if USE_RHT:
-            idx64 = tl.arange(0, 64).to(tl.int64)
             Q64 = tl.load(q64_ptr + idx64[:, None] * 64 + idx64[None, :]).to(tl.bfloat16)
 
-        outer = tl.arange(0, 128).to(tl.int64)
-        swiz_2d = ((outer % 32) * 16 + (outer // 32) * 4)[:, None] + tl.arange(0, 4).to(tl.int64)[None, :]
+        outer128 = tl.arange(0, 128).to(tl.int64)
+        swiz_u32 = (outer128 % 32) * 4 + (outer128 // 32)
+        c_u16_stride = C64 // 4
+        r_u16_stride = R_pad64 // 4
+
+        r128 = tile_r * 128 + outer128
+        c128 = tile_c * 128 + outer128
+        r_mask = r128 < R64
+        r_out_mask = r128 < R_pad64
+        c_mask = c128 < C64
+
+        ca0 = tile_c * 2
+        ca1 = tile_c * 2 + 1
+        c64_0 = ca0 * 64 + idx64
+        c64_1 = ca1 * 64 + idx64
+        m0 = r_mask[:, None] & (c64_0[None, :] < C64)
+        m1 = r_mask[:, None] & (c64_1[None, :] < C64)
+        off0 = r128[:, None] * C64 + c64_0[None, :]
+        off1 = r128[:, None] * C64 + c64_1[None, :]
+
+        # --- SINGLE HBM LOAD of [128, 128] (`2x 128x64` coalesced slabs) ---
+        val0 = tl.load(x_ptr + off0, mask=m0, other=0.0)
+        val1 = tl.load(x_ptr + off1, mask=m1, other=0.0)
+        if FUSE_MODE == 1:
+            r0 = tl.maximum(val0.to(tl.float32), 0.0)
+            r1 = tl.maximum(val1.to(tl.float32), 0.0)
+            v0_f = r0 * r0
+            v1_f = r1 * r1
+            v0_src = v0_f.to(tl.bfloat16) if USE_RHT else v0_f
+            v1_src = v1_f.to(tl.bfloat16) if USE_RHT else v1_f
+        elif FUSE_MODE == 2:
+            f0 = val0.to(tl.float32)
+            f1 = val1.to(tl.float32)
+            d0 = tl.load(da_ptr + off0, mask=m0, other=0.0).to(tl.float32)
+            d1 = tl.load(da_ptr + off1, mask=m1, other=0.0).to(tl.float32)
+            v0_f = tl.where(f0 > 0.0, d0 * (2.0 * f0), 0.0)
+            v1_f = tl.where(f1 > 0.0, d1 * (2.0 * f1), 0.0)
+            v0_src = v0_f.to(tl.bfloat16) if USE_RHT else v0_f
+            v1_src = v1_f.to(tl.bfloat16) if USE_RHT else v1_f
+        else:
+            v0_src = val0.to(tl.bfloat16) if USE_RHT else val0.to(tl.float32)
+            v1_src = val1.to(tl.bfloat16) if USE_RHT else val1.to(tl.float32)
+
+        bm_acc = tl.zeros((128, 4), dtype=tl.float32)
+
+        # --- Row-axis 1x16 NVFP4 (two 128x64 atoms) ---
+        if NEED_ROW:
+            vr0 = tl.dot(v0_src, Q64, out_dtype=tl.float32) if USE_RHT else v0_src
+            v3d0 = tl.reshape(vr0, (128, 4, 16))
+            bm0 = tl.max(tl.abs(v3d0), axis=2)
+            if TRACK_NEXT_AMAX:
+                bm_acc = tl.maximum(bm_acc, tl.where((bm0 == bm0) & (bm0 < 3.4e38), bm0, 0.0))
+            sb0 = tl.clamp(bm0 * inv_6_sglob, 0.0, 448.0).to(tl.float8e4nv)
+            se0 = sb0.to(tl.float32) * s_glob
+            ie0 = tl.where(se0 > 0.0, 1.0 / se0, 0.0)
+            c16_0 = ca0 * 16 + tl.arange(0, 16).to(tl.int64)
+            offs_r0 = (r128[:, None] * c_u16_stride + c16_0[None, :]).to(tl.uint32)
+            tl.store(
+                q_row_u16_ptr + r128[:, None] * c_u16_stride + c16_0[None, :],
+                _quant_e2m1_pack64_u16(
+                    tl.reshape(v3d0 * ie0[:, :, None], (128, 64)),
+                    sr_u32, offs_r0, USE_SR=USE_SR, USE_PTX=USE_PTX,
+                ),
+                mask=r_out_mask[:, None] & (c16_0[None, :] < c_u16_stride),
+            )
+            tl.store(s_row_u32_ptr + (tile_r * nc64 + ca0) * 128 + swiz_u32, _pack128x4_fp8_to_u32(sb0))
+
+            if ca1 < nc64:
+                vr1 = tl.dot(v1_src, Q64, out_dtype=tl.float32) if USE_RHT else v1_src
+                v3d1 = tl.reshape(vr1, (128, 4, 16))
+                bm1 = tl.max(tl.abs(v3d1), axis=2)
+                if TRACK_NEXT_AMAX:
+                    bm_acc = tl.maximum(bm_acc, tl.where((bm1 == bm1) & (bm1 < 3.4e38), bm1, 0.0))
+                sb1 = tl.clamp(bm1 * inv_6_sglob, 0.0, 448.0).to(tl.float8e4nv)
+                se1 = sb1.to(tl.float32) * s_glob
+                ie1 = tl.where(se1 > 0.0, 1.0 / se1, 0.0)
+                c16_1 = ca1 * 16 + tl.arange(0, 16).to(tl.int64)
+                offs_r1 = (r128[:, None] * c_u16_stride + c16_1[None, :]).to(tl.uint32)
+                tl.store(
+                    q_row_u16_ptr + r128[:, None] * c_u16_stride + c16_1[None, :],
+                    _quant_e2m1_pack64_u16(
+                        tl.reshape(v3d1 * ie1[:, :, None], (128, 64)),
+                        sr_u32, offs_r1, USE_SR=USE_SR, USE_PTX=USE_PTX,
+                    ),
+                    mask=r_out_mask[:, None] & (c16_1[None, :] < c_u16_stride),
+                )
+                tl.store(s_row_u32_ptr + (tile_r * nc64 + ca1) * 128 + swiz_u32, _pack128x4_fp8_to_u32(sb1))
+
+        # --- Col-axis 16x1 NVFP4 via in-register transpose (ZERO second HBM read!) ---
+        if NEED_COL:
+            v0_top, v0_bot = tl.split(tl.permute(tl.reshape(v0_src, (2, 64, 64)), (1, 2, 0)))
+            v1_top, v1_bot = tl.split(tl.permute(tl.reshape(v1_src, (2, 64, 64)), (1, 2, 0)))
+            vt_top = tl.reshape(tl.permute(tl.join(tl.trans(v0_top), tl.trans(v1_top)), (2, 0, 1)), (128, 64))
+            vt_bot = tl.reshape(tl.permute(tl.join(tl.trans(v0_bot), tl.trans(v1_bot)), (2, 0, 1)), (128, 64))
+
+            ra0 = tile_r * 2
+            if ra0 < nr64:
+                vc0 = tl.dot(vt_top, Q64, out_dtype=tl.float32) if USE_RHT else vt_top
+                c3d0 = tl.reshape(vc0, (128, 4, 16))
+                bmc0 = tl.max(tl.abs(c3d0), axis=2)
+                if TRACK_NEXT_AMAX:
+                    bm_acc = tl.maximum(bm_acc, tl.where((bmc0 == bmc0) & (bmc0 < 3.4e38), bmc0, 0.0))
+                sbc0 = tl.clamp(bmc0 * inv_6_sglob, 0.0, 448.0).to(tl.float8e4nv)
+                sec0 = sbc0.to(tl.float32) * s_glob
+                iec0 = tl.where(sec0 > 0.0, 1.0 / sec0, 0.0)
+                r16_0 = ra0 * 16 + tl.arange(0, 16).to(tl.int64)
+                offs_c0 = (c128[:, None] * r_u16_stride + r16_0[None, :]).to(tl.uint32)
+                tl.store(
+                    q_col_u16_ptr + c128[:, None] * r_u16_stride + r16_0[None, :],
+                    _quant_e2m1_pack64_u16(
+                        tl.reshape(c3d0 * iec0[:, :, None], (128, 64)),
+                        sr_col_u32, offs_c0, USE_SR=USE_SR, USE_PTX=USE_PTX,
+                    ),
+                    mask=c_mask[:, None] & (r16_0[None, :] < r_u16_stride),
+                )
+                tl.store(s_col_u32_ptr + (tile_c * nr64 + ra0) * 128 + swiz_u32, _pack128x4_fp8_to_u32(sbc0))
+
+            ra1 = tile_r * 2 + 1
+            if ra1 < nr64:
+                vc1 = tl.dot(vt_bot, Q64, out_dtype=tl.float32) if USE_RHT else vt_bot
+                c3d1 = tl.reshape(vc1, (128, 4, 16))
+                bmc1 = tl.max(tl.abs(c3d1), axis=2)
+                if TRACK_NEXT_AMAX:
+                    bm_acc = tl.maximum(bm_acc, tl.where((bmc1 == bmc1) & (bmc1 < 3.4e38), bmc1, 0.0))
+                sbc1 = tl.clamp(bmc1 * inv_6_sglob, 0.0, 448.0).to(tl.float8e4nv)
+                sec1 = sbc1.to(tl.float32) * s_glob
+                iec1 = tl.where(sec1 > 0.0, 1.0 / sec1, 0.0)
+                r16_1 = ra1 * 16 + tl.arange(0, 16).to(tl.int64)
+                offs_c1 = (c128[:, None] * r_u16_stride + r16_1[None, :]).to(tl.uint32)
+                tl.store(
+                    q_col_u16_ptr + c128[:, None] * r_u16_stride + r16_1[None, :],
+                    _quant_e2m1_pack64_u16(
+                        tl.reshape(c3d1 * iec1[:, :, None], (128, 64)),
+                        sr_col_u32, offs_c1, USE_SR=USE_SR, USE_PTX=USE_PTX,
+                    ),
+                    mask=c_mask[:, None] & (r16_1[None, :] < r_u16_stride),
+                )
+                tl.store(s_col_u32_ptr + (tile_c * nr64 + ra1) * 128 + swiz_u32, _pack128x4_fp8_to_u32(sbc1))
+
+        # --- Single final post-RHT amax reduction + zero-contention predicated atomic_max ---
+        if TRACK_NEXT_AMAX:
+            tmax = tl.max(tl.max(bm_acc, axis=1), axis=0)
+            safe_max = tl.where((tmax == tmax) & (tmax < 3.4e38), tmax, 0.0)
+            max_i32 = tl.cast(safe_max, tl.int32, bitcast=True)
+            cur_i32 = tl.load(next_amax_i32_ptr)
+            tl.atomic_max(next_amax_i32_ptr, max_i32, mask=max_i32 > cur_i32)
+
+    @triton.jit
+    def _rotate_amax_ring_kernel(ring_ptr, N_SITES: tl.constexpr):
+        """1-CTA CUDAGraph-safe 4-step sliding-window GPU `amax_ring` rotator (`~2 us`).
+
+        Layout of `ring_ptr` `[N_SITES, 6]` `int32`:
+          - `slots 0..3`: 4-step history of positive FP32 post-RHT amaxes (IEEE-754 order-preserving `int32`)
+          - `slot 4`: active sliding max `max(h0, h1, h2, h3)`
+          - `slot 5`: next-step accumulator (reset to `0` after rotation)
+        Sites with `nxt == 0` cleanly retain their previous valid `h0..h3` history!
+        """
+        s = tl.arange(0, N_SITES)
+        base = s * 6
+        h0 = tl.load(ring_ptr + base + 0)
+        h1 = tl.load(ring_ptr + base + 1)
+        h2 = tl.load(ring_ptr + base + 2)
+        h3 = tl.load(ring_ptr + base + 3)
+        nxt = tl.load(ring_ptr + base + 5)
+
+        has_nxt = nxt > 0
+        is_init = h0 == 0
+        nh0 = tl.where(has_nxt, nxt, h0)
+        nh1 = tl.where(has_nxt, tl.where(is_init, nxt, h0), h1)
+        nh2 = tl.where(has_nxt, tl.where(is_init, nxt, h1), h2)
+        nh3 = tl.where(has_nxt, tl.where(is_init, nxt, h2), h3)
+        cur = tl.maximum(tl.maximum(nh0, nh1), tl.maximum(nh2, nh3))
+
+        tl.store(ring_ptr + base + 0, nh0)
+        tl.store(ring_ptr + base + 1, nh1)
+        tl.store(ring_ptr + base + 2, nh2)
+        tl.store(ring_ptr + base + 3, nh3)
+        tl.store(ring_ptr + base + 4, cur)
+        tl.store(ring_ptr + base + 5, tl.zeros([N_SITES], dtype=tl.int32))
+
+    @triton.jit
+    def _add_rmsnorm_stats_kernel(
+        x_ptr,                  # [R, D] bf16/fp32 contiguous
+        res_ptr,                # [R, D] (unused if not HAS_RESIDUAL)
+        w_ptr,                  # [D] fp32/bf16 RMSNorm weight
+        x_sum_out_ptr,          # [R, D] bf16/fp32
+        rstd_out_ptr,           # [R] fp32
+        s_global_row_ptr,       # [1] fp32
+        s_global_col_ptr,       # [1] fp32
+        R,
+        eps: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        SQRT_D_OVER_MAX: tl.constexpr,
+        HAS_RESIDUAL: tl.constexpr,
+        USE_RHT: tl.constexpr,
+    ):
+        """Stage 1 of Wave 6A Fused `(Add+)RMSNorm + NVFP4`: 100%-coalesced `x_sum` + `rstd` + zero-pass `s_global`."""
+        pid = tl.program_id(0).to(tl.int64)
+        R64 = tl.full((), R, tl.int64)
+        D64 = tl.full((), D, tl.int64)
+        r_offs = pid * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
+        d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
+        r_mask = r_offs < R64
+        d_mask = d_offs < D64
+        m = r_mask[:, None] & d_mask[None, :]
+        offs = r_offs[:, None] * D64 + d_offs[None, :]
+
+        xv = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
+        if HAS_RESIDUAL:
+            xv = xv + tl.load(res_ptr + offs, mask=m, other=0.0).to(tl.float32)
+        tl.store(x_sum_out_ptr + offs, xv, mask=m)
+        sum_sq = tl.sum(xv * xv, axis=1)
+        rstd = tl.where(r_mask, tl.math.rsqrt(sum_sq * (1.0 / D) + eps), 0.0)
+        tl.store(rstd_out_ptr + r_offs, rstd, mask=r_mask)
+
+        if pid == 0:
+            wv = tl.load(w_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            w_amax = tl.max(tl.abs(wv), axis=0)
+            s_glob_row = tl.maximum(w_amax * SQRT_D_OVER_MAX, 1e-12)
+            s_glob_col = tl.maximum(w_amax * ((4.0 * SQRT_D_OVER_MAX) if USE_RHT else SQRT_D_OVER_MAX), 1e-12)
+            tl.store(s_global_row_ptr, s_glob_row)
+            tl.store(s_global_col_ptr, s_glob_col)
+
+    @triton.jit
+    def _rmsnorm_nvfp4_single_load_128x128_kernel(
+        x_sum_ptr,              # [R, D] bf16/fp32 contiguous (L2-hot from Stage 1!)
+        rstd_ptr,               # [R] fp32
+        w_ptr,                  # [D] fp32/bf16
+        q64_ptr,                # [64, 64] bf16 block_diag(Q16 x4)
+        s_global_row_ptr,       # [1] fp32
+        s_global_col_ptr,       # [1] fp32
+        q_row_u16_ptr,          # [R_pad, D // 4] uint16
+        s_row_u32_ptr,          # flat uint32 view of [num_r_tiles*128, num_c_atoms*4] uint8
+        q_col_u16_ptr,          # [D, R_pad // 4] uint16
+        s_col_u32_ptr,          # flat uint32 view of [num_c_tiles*128, num_r_atoms*4] uint8
+        R, R_pad, D,
+        nc_atoms,               # D // 64
+        nr_atoms,               # R_pad // 64
+        USE_RHT: tl.constexpr,
+        USE_PTX: tl.constexpr,
+        NEED_ROW: tl.constexpr,
+        NEED_COL: tl.constexpr,
+    ):
+        """Stage 2 of Wave 6A Fused `(Add+)RMSNorm + NVFP4`: `128x128` single-load `tcgen05` `Q64` + `uint32` scale stores!"""
+        tile_r = tl.program_id(0).to(tl.int64)
+        tile_c = tl.program_id(1).to(tl.int64)
+
+        R64 = tl.full((), R, tl.int64)
+        R_pad64 = tl.full((), R_pad, tl.int64)
+        D64 = tl.full((), D, tl.int64)
+        nc64 = tl.full((), nc_atoms, tl.int64)
+        nr64 = tl.full((), nr_atoms, tl.int64)
+
+        s_glob_row = tl.load(s_global_row_ptr)
+        s_glob_col = tl.load(s_global_col_ptr)
+        inv_6s_row = 1.0 / (6.0 * s_glob_row)
+        inv_6s_col = 1.0 / (6.0 * s_glob_col)
+
+        idx64 = tl.arange(0, 64).to(tl.int64)
+        if USE_RHT:
+            Q64 = tl.load(q64_ptr + idx64[:, None] * 64 + idx64[None, :]).to(tl.bfloat16)
+
+        outer128 = tl.arange(0, 128).to(tl.int64)
+        swiz_u32 = (outer128 % 32) * 4 + (outer128 // 32)
+        c_u16_stride = D64 // 4
+        r_u16_stride = R_pad64 // 4
+
+        r128 = tile_r * 128 + outer128
+        c128 = tile_c * 128 + outer128
+        r_mask = r128 < R64
+        r_out_mask = r128 < R_pad64
+        c_mask = c128 < D64
+
+        ca0 = tile_c * 2
+        ca1 = tile_c * 2 + 1
+        c64_0 = ca0 * 64 + idx64
+        c64_1 = ca1 * 64 + idx64
+        m0 = r_mask[:, None] & (c64_0[None, :] < D64)
+        m1 = r_mask[:, None] & (c64_1[None, :] < D64)
+
+        rstd128 = tl.load(rstd_ptr + r128, mask=r_mask, other=0.0)
+        w0 = tl.load(w_ptr + c64_0, mask=c64_0 < D64, other=0.0).to(tl.float32)
+        w1 = tl.load(w_ptr + c64_1, mask=c64_1 < D64, other=0.0).to(tl.float32)
+
+        val0 = tl.load(x_sum_ptr + r128[:, None] * D64 + c64_0[None, :], mask=m0, other=0.0).to(tl.float32)
+        val1 = tl.load(x_sum_ptr + r128[:, None] * D64 + c64_1[None, :], mask=m1, other=0.0).to(tl.float32)
+        y0_f = (val0 * rstd128[:, None]) * w0[None, :]
+        y1_f = (val1 * rstd128[:, None]) * w1[None, :]
+        v0_src = y0_f.to(tl.bfloat16) if USE_RHT else y0_f
+        v1_src = y1_f.to(tl.bfloat16) if USE_RHT else y1_f
+        z_u32 = tl.full((), 0, tl.uint32)
 
         if NEED_ROW:
-            r_offs = tile_r * 128 + tl.arange(0, 128).to(tl.int64)
-            r_mask = r_offs < R64
-            r_out_mask = r_offs < R_pad64
-            q_row_u16 = q_row_ptr.to(tl.pointer_type(tl.uint16))
-            c_u16_stride = C_half64 // 2
-            for half_c in tl.static_range(2):
-                c_atom = tile_c * 2 + half_c
-                if c_atom < nc_atoms64:
-                    c64 = c_atom * 64 + tl.arange(0, 64).to(tl.int64)
-                    m_in = r_mask[:, None] & (c64[None, :] < C64)
-                    off_in = r_offs[:, None] * C64 + c64[None, :]
-                    val = tl.load(x_ptr + off_in, mask=m_in, other=0.0)
+            vr0 = tl.dot(v0_src, Q64, out_dtype=tl.float32) if USE_RHT else v0_src
+            v3d0 = tl.reshape(vr0, (128, 4, 16))
+            bm0 = tl.max(tl.abs(v3d0), axis=2)
+            sb0 = tl.clamp(bm0 * inv_6s_row, 0.0, 448.0).to(tl.float8e4nv)
+            se0 = sb0.to(tl.float32) * s_glob_row
+            ie0 = tl.where(se0 > 0.0, 1.0 / se0, 0.0)
+            c16_0 = ca0 * 16 + tl.arange(0, 16).to(tl.int64)
+            tl.store(
+                q_row_u16_ptr + r128[:, None] * c_u16_stride + c16_0[None, :],
+                _quant_e2m1_pack64_u16(
+                    tl.reshape(v3d0 * ie0[:, :, None], (128, 64)),
+                    z_u32, z_u32, USE_SR=False, USE_PTX=USE_PTX,
+                ),
+                mask=r_out_mask[:, None] & (c16_0[None, :] < c_u16_stride),
+            )
+            tl.store(s_row_u32_ptr + (tile_r * nc64 + ca0) * 128 + swiz_u32, _pack128x4_fp8_to_u32(sb0))
 
-                    if FUSE_MODE == 1:
-                        vf = val.to(tl.float32)
-                        rv = tl.maximum(vf, 0.0)
-                        v_f32 = rv * rv
-                        v_bf16 = v_f32.to(tl.bfloat16)
-                    elif FUSE_MODE == 2:
-                        vf = val.to(tl.float32)
-                        dv = tl.load(da_ptr + off_in, mask=m_in, other=0.0).to(tl.float32)
-                        v_f32 = tl.where(vf > 0.0, dv * (2.0 * vf), 0.0)
-                        v_bf16 = v_f32.to(tl.bfloat16)
-                    else:
-                        v_bf16 = val.to(tl.bfloat16)
-                        v_f32 = val.to(tl.float32)
-
-                    v_rot = tl.dot(v_bf16, Q64, out_dtype=tl.float32) if USE_RHT else v_f32
-                    v_3d = tl.reshape(v_rot, (128, 4, 16))
-                    blk_amax = tl.max(tl.abs(v_3d), axis=2)
-                    s_blk_fp8 = tl.clamp(blk_amax * inv_6_sglob, 0.0, 448.0).to(tl.float8e4nv)
-                    s_eff = s_blk_fp8.to(tl.float32) * s_glob
-                    inv_eff = tl.where(s_eff > 0.0, 1.0 / s_eff, 0.0)
-                    u = tl.reshape(v_3d * inv_eff[:, :, None], (128, 64))
-
-                    c16 = c_atom * 16 + tl.arange(0, 16).to(tl.int64)
-                    offs_u32 = (r_offs[:, None] * c_u16_stride + c16[None, :]).to(tl.uint32)
-                    packed16 = _quant_e2m1_pack64_u16(u, sr_seed_u32, offs_u32, USE_SR=USE_SR, USE_PTX=USE_PTX)
-                    tl.store(
-                        q_row_u16 + r_offs[:, None] * c_u16_stride + c16[None, :],
-                        packed16,
-                        mask=r_out_mask[:, None] & (c16[None, :] < c_u16_stride),
-                    )
-                    row_atom_base = (tile_r * nc_atoms64 + c_atom) * 512
-                    tl.store(s_row_u8_ptr + row_atom_base + swiz_2d, tl.cast(s_blk_fp8, tl.uint8, bitcast=True))
+            if ca1 < nc64:
+                vr1 = tl.dot(v1_src, Q64, out_dtype=tl.float32) if USE_RHT else v1_src
+                v3d1 = tl.reshape(vr1, (128, 4, 16))
+                bm1 = tl.max(tl.abs(v3d1), axis=2)
+                sb1 = tl.clamp(bm1 * inv_6s_row, 0.0, 448.0).to(tl.float8e4nv)
+                se1 = sb1.to(tl.float32) * s_glob_row
+                ie1 = tl.where(se1 > 0.0, 1.0 / se1, 0.0)
+                c16_1 = ca1 * 16 + tl.arange(0, 16).to(tl.int64)
+                tl.store(
+                    q_row_u16_ptr + r128[:, None] * c_u16_stride + c16_1[None, :],
+                    _quant_e2m1_pack64_u16(
+                        tl.reshape(v3d1 * ie1[:, :, None], (128, 64)),
+                        z_u32, z_u32, USE_SR=False, USE_PTX=USE_PTX,
+                    ),
+                    mask=r_out_mask[:, None] & (c16_1[None, :] < c_u16_stride),
+                )
+                tl.store(s_row_u32_ptr + (tile_r * nc64 + ca1) * 128 + swiz_u32, _pack128x4_fp8_to_u32(sb1))
 
         if NEED_COL:
-            c_offs = tile_c * 128 + tl.arange(0, 128).to(tl.int64)
-            c_mask = c_offs < C64
-            sr_seed_col_u32 = sr_seed_u32 ^ tl.full((), 0x5A5A5A5A, tl.uint32)
-            q_col_u16 = q_col_t_ptr.to(tl.pointer_type(tl.uint16))
-            r_u16_stride = R_half64 // 2
-            for half_r in tl.static_range(2):
-                r_atom = tile_r * 2 + half_r
-                if r_atom < nr_atoms64:
-                    r64 = r_atom * 64 + tl.arange(0, 64).to(tl.int64)
-                    m_in = (r64[:, None] < R64) & c_mask[None, :]
-                    off_in = r64[:, None] * C64 + c_offs[None, :]
-                    val = tl.load(x_ptr + off_in, mask=m_in, other=0.0)
+            v0_top, v0_bot = tl.split(tl.permute(tl.reshape(v0_src, (2, 64, 64)), (1, 2, 0)))
+            v1_top, v1_bot = tl.split(tl.permute(tl.reshape(v1_src, (2, 64, 64)), (1, 2, 0)))
+            vt_top = tl.reshape(tl.permute(tl.join(tl.trans(v0_top), tl.trans(v1_top)), (2, 0, 1)), (128, 64))
+            vt_bot = tl.reshape(tl.permute(tl.join(tl.trans(v0_bot), tl.trans(v1_bot)), (2, 0, 1)), (128, 64))
 
-                    if FUSE_MODE == 1:
-                        vf = val.to(tl.float32)
-                        rv = tl.maximum(vf, 0.0)
-                        vt_f32 = tl.trans(rv * rv)
-                        vt_bf16 = vt_f32.to(tl.bfloat16)
-                    elif FUSE_MODE == 2:
-                        vf = val.to(tl.float32)
-                        dv = tl.load(da_ptr + off_in, mask=m_in, other=0.0).to(tl.float32)
-                        vt_f32 = tl.trans(tl.where(vf > 0.0, dv * (2.0 * vf), 0.0))
-                        vt_bf16 = vt_f32.to(tl.bfloat16)
-                    else:
-                        vt_bf16 = tl.trans(val.to(tl.bfloat16))
-                        vt_f32 = tl.trans(val.to(tl.float32))
+            ra0 = tile_r * 2
+            if ra0 < nr64:
+                vc0 = tl.dot(vt_top, Q64, out_dtype=tl.float32) if USE_RHT else vt_top
+                c3d0 = tl.reshape(vc0, (128, 4, 16))
+                bmc0 = tl.max(tl.abs(c3d0), axis=2)
+                sbc0 = tl.clamp(bmc0 * inv_6s_col, 0.0, 448.0).to(tl.float8e4nv)
+                sec0 = sbc0.to(tl.float32) * s_glob_col
+                iec0 = tl.where(sec0 > 0.0, 1.0 / sec0, 0.0)
+                r16_0 = ra0 * 16 + tl.arange(0, 16).to(tl.int64)
+                tl.store(
+                    q_col_u16_ptr + c128[:, None] * r_u16_stride + r16_0[None, :],
+                    _quant_e2m1_pack64_u16(
+                        tl.reshape(c3d0 * iec0[:, :, None], (128, 64)),
+                        z_u32, z_u32, USE_SR=False, USE_PTX=USE_PTX,
+                    ),
+                    mask=c_mask[:, None] & (r16_0[None, :] < r_u16_stride),
+                )
+                tl.store(s_col_u32_ptr + (tile_c * nr64 + ra0) * 128 + swiz_u32, _pack128x4_fp8_to_u32(sbc0))
 
-                    vt_rot = tl.dot(vt_bf16, Q64, out_dtype=tl.float32) if USE_RHT else vt_f32
-                    v_3d = tl.reshape(vt_rot, (128, 4, 16))
-                    blk_amax = tl.max(tl.abs(v_3d), axis=2)
-                    s_blk_fp8 = tl.clamp(blk_amax * inv_6_sglob, 0.0, 448.0).to(tl.float8e4nv)
-                    s_eff = s_blk_fp8.to(tl.float32) * s_glob
-                    inv_eff = tl.where(s_eff > 0.0, 1.0 / s_eff, 0.0)
-                    u = tl.reshape(v_3d * inv_eff[:, :, None], (128, 64))
-
-                    r16 = r_atom * 16 + tl.arange(0, 16).to(tl.int64)
-                    offs_u32 = (c_offs[:, None] * r_u16_stride + r16[None, :]).to(tl.uint32)
-                    packed16 = _quant_e2m1_pack64_u16(u, sr_seed_col_u32, offs_u32, USE_SR=USE_SR, USE_PTX=USE_PTX)
-                    tl.store(
-                        q_col_u16 + c_offs[:, None] * r_u16_stride + r16[None, :],
-                        packed16,
-                        mask=c_mask[:, None] & (r16[None, :] < r_u16_stride),
-                    )
-                    col_atom_base = (tile_c * nr_atoms64 + r_atom) * 512
-                    tl.store(s_col_u8_ptr + col_atom_base + swiz_2d, tl.cast(s_blk_fp8, tl.uint8, bitcast=True))
+            ra1 = tile_r * 2 + 1
+            if ra1 < nr64:
+                vc1 = tl.dot(vt_bot, Q64, out_dtype=tl.float32) if USE_RHT else vt_bot
+                c3d1 = tl.reshape(vc1, (128, 4, 16))
+                bmc1 = tl.max(tl.abs(c3d1), axis=2)
+                sbc1 = tl.clamp(bmc1 * inv_6s_col, 0.0, 448.0).to(tl.float8e4nv)
+                sec1 = sbc1.to(tl.float32) * s_glob_col
+                iec1 = tl.where(sec1 > 0.0, 1.0 / sec1, 0.0)
+                r16_1 = ra1 * 16 + tl.arange(0, 16).to(tl.int64)
+                tl.store(
+                    q_col_u16_ptr + c128[:, None] * r_u16_stride + r16_1[None, :],
+                    _quant_e2m1_pack64_u16(
+                        tl.reshape(c3d1 * iec1[:, :, None], (128, 64)),
+                        z_u32, z_u32, USE_SR=False, USE_PTX=USE_PTX,
+                    ),
+                    mask=c_mask[:, None] & (r16_1[None, :] < r_u16_stride),
+                )
+                tl.store(s_col_u32_ptr + (tile_c * nr64 + ra1) * 128 + swiz_u32, _pack128x4_fp8_to_u32(sbc1))
 
     @triton.jit
     def _fused_rmsnorm_nvfp4_dual_kernel(
@@ -528,7 +1072,7 @@ if _HAS_TRITON:
         NEED_ROW: tl.constexpr,
         NEED_COL: tl.constexpr,
     ):
-        """64-row streaming CTA: `(Add+)RMSNorm + Q64 TC-RHT + Dual-Axis SWIZZLE_32_4_4 NVFP4`."""
+        """Legacy 64-row streaming CTA `(Add+)RMSNorm + NVFP4` (retained for `fused_rmsnorm_nvfp4_quant_v1`)."""
         pid_r64 = tl.program_id(0).to(tl.int64)
         tile_r = pid_r64 // 2
         half_r = pid_r64 % 2
@@ -664,27 +1208,93 @@ if _HAS_TRITON:
             )
 
 
+def _launch_single_load_cuda(
+    xc: torch.Tensor,
+    dac: torch.Tensor,
+    amax_i32_ptr: torch.Tensor,
+    next_amax_i32_ptr: torch.Tensor,
+    scale_mult: float,
+    fuse_mode: int,
+    use_rht: bool,
+    use_sr: bool,
+    sr_seed: int,
+    need_row: bool,
+    need_col: bool,
+    track_next_amax: bool,
+    is_delayed: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    R, C = xc.shape
+    R_pad = _pad_up(R, 64) if need_col else _pad_up(R, 16)
+    num_r_tiles = _ceil_div(R_pad, 128)
+    num_c_tiles = _ceil_div(C, 128)
+    num_c_atoms = _ceil_div(C, 64)
+    num_r_atoms = R_pad // 64 if need_col else 1
+
+    s_global = torch.empty((1,), device=xc.device, dtype=torch.float32)
+    if need_row:
+        q_row_u8 = torch.empty((R_pad, C // 2), device=xc.device, dtype=torch.uint8)
+        s_row_u8 = torch.empty((num_r_tiles * 128, num_c_atoms * 4), device=xc.device, dtype=torch.uint8)
+    else:
+        q_row_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
+        s_row_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
+
+    if need_col:
+        q_col_u8 = torch.empty((C, R_pad // 2), device=xc.device, dtype=torch.uint8)
+        s_col_u8 = torch.empty((num_c_tiles * 128, num_r_atoms * 4), device=xc.device, dtype=torch.uint8)
+    else:
+        q_col_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
+        s_col_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
+
+    q64_mat = get_rht64_block_diag_bf16(xc.device) if use_rht else xc
+    use_ptx = _is_blackwell_cuda(xc.device)
+    # Asymmetric warp count on sm_103: nw=4 for plain/relu2_fwd (0 spills), nw=8 for relu2_bwd (0 spills)
+    nw = 8 if int(fuse_mode) == 2 else 4
+
+    q_row_u16 = q_row_u8.view(torch.uint16) if need_row else q_col_u8.view(torch.uint16)
+    s_row_u32 = s_row_u8.view(-1).view(torch.uint32) if need_row else s_col_u8.view(-1).view(torch.uint32)
+    q_col_u16 = q_col_u8.view(torch.uint16) if need_col else q_row_u8.view(torch.uint16)
+    s_col_u32 = s_col_u8.view(-1).view(torch.uint32) if need_col else s_row_u8.view(-1).view(torch.uint32)
+
+    _nvfp4_single_load_128x128_kernel[(num_r_tiles, num_c_tiles)](
+        xc,
+        dac,
+        q64_mat,
+        amax_i32_ptr,
+        next_amax_i32_ptr,
+        s_global,
+        q_row_u16,
+        s_row_u32,
+        q_col_u16,
+        s_col_u32,
+        R,
+        R_pad,
+        C,
+        num_c_atoms,
+        num_r_atoms,
+        int(sr_seed) & 0x7FFFFFFF,
+        float(scale_mult),
+        FUSE_MODE=int(fuse_mode),
+        USE_RHT=bool(use_rht),
+        USE_SR=bool(use_sr),
+        USE_PTX=use_ptx,
+        NEED_ROW=bool(need_row),
+        NEED_COL=bool(need_col),
+        TRACK_NEXT_AMAX=bool(track_next_amax),
+        IS_DELAYED=bool(is_delayed),
+        num_warps=nw,
+    )
+    return (
+        q_row_u8.view(torch.float4_e2m1fn_x2) if need_row else torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
+        s_row_u8.view(torch.float8_e4m3fn) if need_row else torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
+        q_col_u8.view(torch.float4_e2m1fn_x2) if need_col else torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
+        s_col_u8.view(torch.float8_e4m3fn) if need_col else torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
+        s_global,
+    )
+
+
 # =============================================================================
 # 3. torch.library.custom_op Registrations (second_opt:: + AutocastCUDA + FakeTensor)
 # =============================================================================
-
-
-def _compute_global_scale_nvfp4_pytorch(
-    x: torch.Tensor,
-    da: torch.Tensor | None,
-    fuse_mode: int,
-    use_rht: bool,
-) -> torch.Tensor:
-    if fuse_mode == 1:
-        amax = F.relu(x.float()).amax().square()
-    elif fuse_mode == 2:
-        assert da is not None
-        amax = (F.relu(x.float()) * da.float().abs()).amax() * 2.0
-    else:
-        amax = x.float().abs().amax()
-    if use_rht:
-        amax = amax * 2.5
-    return torch.clamp(amax / NVFP4_MAX_PRODUCT, min=1e-12).reshape(1).to(dtype=torch.float32)
 
 
 @torch.library.custom_op("second_opt::nvfp4_quant_dual_v1", mutates_args=())
@@ -698,14 +1308,14 @@ def _nvfp4_quant_dual_v1(
     need_row: bool,
     need_col: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Single-pass Dual-Axis NVFP4 quantizer returning `(q_row, s_row, q_col_t, s_col, s_global)`."""
+    """Exact-amax single-load `128x128` Dual-Axis NVFP4 quantizer returning `(q_row, s_row, q_col_t, s_col, s_global)`."""
     if x.ndim != 2:
         raise ValueError(f"Expected 2D [R, C] tensor, got {tuple(x.shape)}")
     target_dtype = _resolve_cuda_compute_dtype(x)
     xc = (x.to(dtype=target_dtype) if x.dtype != target_dtype else x).contiguous()
     dac = (
-        (da.to(dtype=target_dtype) if (fuse_mode == 2 and da.dtype != target_dtype) else da).contiguous()
-        if fuse_mode == 2
+        (da.to(dtype=target_dtype) if (int(fuse_mode) == 2 and da.dtype != target_dtype) else da).contiguous()
+        if int(fuse_mode) == 2
         else xc
     )
     R, C = xc.shape
@@ -713,14 +1323,16 @@ def _nvfp4_quant_dual_v1(
         raise ValueError(f"NVFP4 row quantization requires C % 64 == 0, got C={C}")
     if need_col and (C % 16 != 0):
         raise ValueError(f"NVFP4 col quantization requires C % 16 == 0, got C={C}")
+    if not need_row and not need_col:
+        return (
+            torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
+            torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
+            torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
+            torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
+            torch.full((1,), 1e-12, device=xc.device, dtype=torch.float32),
+        )
 
-    R_pad = _pad_up(R, 64) if need_col else _pad_up(R, 16)
-    num_r_tiles = _ceil_div(R_pad, 128)
-    num_c_tiles = _ceil_div(C, 128)
-    num_c_atoms = _ceil_div(C, 64)
-    num_r_atoms = R_pad // 64 if need_col else 1
-
-    if _HAS_TRITON and xc.is_cuda:
+    if _HAS_TRITON and xc.is_cuda and R > 0 and C > 0:
         N = R * C
         amax_i32 = torch.zeros((1,), device=xc.device, dtype=torch.int32)
         n_amax_progs = min(max(1, _ceil_div(N, 8192)), 592)
@@ -730,98 +1342,16 @@ def _nvfp4_quant_dual_v1(
             BLOCK=8192,
             num_warps=8,
         )
-
-        s_global = torch.empty((1,), device=xc.device, dtype=torch.float32)
-        if need_row:
-            q_row_u8 = torch.empty((R_pad, C // 2), device=xc.device, dtype=torch.uint8)
-            s_row_u8 = torch.empty((num_r_tiles * 128, num_c_atoms * 4), device=xc.device, dtype=torch.uint8)
-        else:
-            q_row_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
-            s_row_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
-
-        if need_col:
-            q_col_u8 = torch.empty((C, R_pad // 2), device=xc.device, dtype=torch.uint8)
-            s_col_u8 = torch.empty((num_c_tiles * 128, num_r_atoms * 4), device=xc.device, dtype=torch.uint8)
-        else:
-            q_col_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
-            s_col_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
-
-        q64_mat = get_rht64_block_diag_bf16(xc.device) if use_rht else xc
-        use_ptx = _is_blackwell_cuda(xc.device)
-        _nvfp4_quant_dual_kernel[(num_r_tiles, num_c_tiles)](
-            xc, dac, q64_mat, amax_i32, s_global,
-            q_row_u8 if need_row else q_col_u8,
-            s_row_u8.view(-1) if need_row else s_col_u8.view(-1),
-            q_col_u8 if need_col else q_row_u8,
-            s_col_u8.view(-1) if need_col else s_row_u8.view(-1),
-            R, R_pad, C, num_c_atoms, num_r_atoms, int(sr_seed) & 0x7FFFFFFF,
-            FUSE_MODE=int(fuse_mode),
-            USE_RHT=bool(use_rht),
-            USE_SR=bool(use_sr),
-            USE_PTX=use_ptx,
-            NEED_ROW=bool(need_row),
-            NEED_COL=bool(need_col),
-            num_warps=4,
-        )
-        return (
-            q_row_u8.view(torch.float4_e2m1fn_x2) if need_row else torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
-            s_row_u8.view(torch.float8_e4m3fn) if need_row else torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
-            q_col_u8.view(torch.float4_e2m1fn_x2) if need_col else torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
-            s_col_u8.view(torch.float8_e4m3fn) if need_col else torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
-            s_global,
+        scale_mult = (2.5 if use_rht else 1.0) / NVFP4_MAX_PRODUCT
+        return _launch_single_load_cuda(
+            xc, dac, amax_i32, amax_i32, scale_mult,
+            int(fuse_mode), bool(use_rht), bool(use_sr), int(sr_seed),
+            bool(need_row), bool(need_col), False, is_delayed=False,
         )
 
-    # Pure PyTorch reference fallback
-    s_global = _compute_global_scale_nvfp4_pytorch(xc, dac if fuse_mode == 2 else None, fuse_mode, use_rht)
-    xf = xc.float()
-    if fuse_mode == 1:
-        xf = F.relu(xf).square()
-    elif fuse_mode == 2:
-        xf = torch.where(xf > 0.0, dac.float() * (2.0 * xf), torch.zeros_like(xf))
-    x_pad = F.pad(xf, (0, 0, 0, R_pad - R)) if R_pad != R else xf
-
-    if need_row:
-        x_blk = x_pad.view(R_pad, C // 16, 16)
-        if use_rht:
-            x_blk = x_blk @ get_rht16_matrix(xc.device)
-        blk_amax = x_blk.abs().amax(dim=-1)
-        s_blk_fp8 = torch.clamp(blk_amax / (6.0 * s_global), 0.0, 448.0).to(torch.float8_e4m3fn)
-        s_eff = s_blk_fp8.float() * s_global
-        inv_eff = torch.where(s_eff > 0.0, 1.0 / s_eff, torch.zeros_like(s_eff))
-        u = x_blk * inv_eff.unsqueeze(-1)
-        if use_sr:
-            gen = torch.Generator(device=xc.device).manual_seed(int(sr_seed) & 0x7FFFFFFF)
-            nib = _quantize_e2m1_sr_pytorch(u, torch.rand(u.shape, device=xc.device, generator=gen))
-        else:
-            nib = _quantize_e2m1_rtn_pytorch(u)
-        nib_2 = nib.view(R_pad, C // 2, 2)
-        q_row = ((nib_2[..., 0] & 0x0F) | ((nib_2[..., 1] & 0x0F) << 4)).contiguous().view(torch.float4_e2m1fn_x2)
-        s_row = _to_blocked_e4m3_reference(s_blk_fp8)
-    else:
-        q_row = torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2)
-        s_row = torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn)
-
-    if need_col:
-        xt_blk = x_pad.t().contiguous().view(C, R_pad // 16, 16)
-        if use_rht:
-            xt_blk = xt_blk @ get_rht16_matrix(xc.device)
-        blk_amax = xt_blk.abs().amax(dim=-1)
-        s_blk_fp8 = torch.clamp(blk_amax / (6.0 * s_global), 0.0, 448.0).to(torch.float8_e4m3fn)
-        s_eff = s_blk_fp8.float() * s_global
-        inv_eff = torch.where(s_eff > 0.0, 1.0 / s_eff, torch.zeros_like(s_eff))
-        u = xt_blk * inv_eff.unsqueeze(-1)
-        if use_sr:
-            gen = torch.Generator(device=xc.device).manual_seed((int(sr_seed) ^ 0x5A5A5A5A) & 0x7FFFFFFF)
-            nib = _quantize_e2m1_sr_pytorch(u, torch.rand(u.shape, device=xc.device, generator=gen))
-        else:
-            nib = _quantize_e2m1_rtn_pytorch(u)
-        nib_2 = nib.view(C, R_pad // 2, 2)
-        q_col = ((nib_2[..., 0] & 0x0F) | ((nib_2[..., 1] & 0x0F) << 4)).contiguous().view(torch.float4_e2m1fn_x2)
-        s_col = _to_blocked_e4m3_reference(s_blk_fp8)
-    else:
-        q_col = torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2)
-        s_col = torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn)
-
+    q_row, s_row, q_col, s_col, s_global, _ = _nvfp4_single_load_pytorch_impl(
+        xc, dac, int(fuse_mode), bool(use_rht), bool(use_sr), int(sr_seed), bool(need_row), bool(need_col),
+    )
     return q_row, s_row, q_col, s_col, s_global
 
 
@@ -878,6 +1408,199 @@ def _(
     return _nvfp4_quant_dual_v1(x, aux, act_mode, use_rht, use_sr, 0, need_row, need_col)
 
 
+@torch.library.custom_op("second_opt::nvfp4_rotate_amax_ring_v1", mutates_args=("amax_ring",))
+def _nvfp4_rotate_amax_ring_v1(amax_ring: torch.Tensor) -> None:
+    """In-place 1-CTA rotation of `[N_SITES, 6]` `int32` 4-step sliding-window GPU `amax_ring`."""
+    if amax_ring.ndim != 2 or amax_ring.shape[1] != NVFP4_RING_SLOTS or amax_ring.dtype != torch.int32:
+        raise ValueError(
+            f"Expected amax_ring [N_SITES, {NVFP4_RING_SLOTS}] int32, got {tuple(amax_ring.shape)} {amax_ring.dtype}"
+        )
+    if not amax_ring.is_contiguous():
+        raise ValueError("amax_ring must be contiguous")
+    n_sites = int(amax_ring.shape[0])
+    if _HAS_TRITON and amax_ring.is_cuda and (n_sites & (n_sites - 1) == 0) and n_sites > 0:
+        _rotate_amax_ring_kernel[(1,)](amax_ring, N_SITES=n_sites, num_warps=1)
+        return
+
+    # Pure PyTorch fallback (CPU or non-power-of-2 N_SITES)
+    nxt = amax_ring[:, 5].clone()
+    has_nxt = nxt > 0
+    h0 = amax_ring[:, 0].clone()
+    h1 = amax_ring[:, 1].clone()
+    h2 = amax_ring[:, 2].clone()
+    h3 = amax_ring[:, 3].clone()
+    is_init = h0 == 0
+    nh0 = torch.where(has_nxt, nxt, h0)
+    nh1 = torch.where(has_nxt, torch.where(is_init, nxt, h0), h1)
+    nh2 = torch.where(has_nxt, torch.where(is_init, nxt, h1), h2)
+    nh3 = torch.where(has_nxt, torch.where(is_init, nxt, h2), h3)
+    cur = torch.maximum(torch.maximum(nh0, nh1), torch.maximum(nh2, nh3))
+    amax_ring[:, 0] = nh0
+    amax_ring[:, 1] = nh1
+    amax_ring[:, 2] = nh2
+    amax_ring[:, 3] = nh3
+    amax_ring[:, 4] = cur
+    amax_ring[:, 5].zero_()
+
+
+@_nvfp4_rotate_amax_ring_v1.register_fake
+def _(amax_ring: torch.Tensor) -> None:
+    return None
+
+
+@torch.library.custom_op("second_opt::nvfp4_single_load_delayed_v1", mutates_args=("amax_ring",))
+def _nvfp4_single_load_delayed_v1(
+    x: torch.Tensor,
+    da: torch.Tensor,
+    amax_ring: torch.Tensor,
+    site_idx: int,
+    headroom: float,
+    fuse_mode: int,
+    use_rht: bool,
+    use_sr: bool,
+    auto_sr: bool,
+    sr_seed: int,
+    need_row: bool,
+    need_col: bool,
+    force_exact_amax: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """1-pass zero-`amax` single-load `128x128` Dual-Axis NVFP4 quantizer backed by 4-step GPU `amax_ring`.
+
+    - First call for `(amax_ring, site_idx)` (or `force_exact_amax=True`) runs exact 2-pass seeding
+      and broadcasts the exact post-RHT amax into `amax_ring[site_idx, :5]` on GPU (0 CPU-GPU syncs).
+    - Subsequent calls run in 1 single HBM pass reading `amax_ring[site_idx, 4]` with `IS_DELAYED=True`
+      (`1/6` cold-ring fallback) and updating `amax_ring[site_idx, 5]` via predicated check-before-atomic.
+    """
+    if x.ndim != 2:
+        raise ValueError(f"Expected 2D [R, C] tensor, got {tuple(x.shape)}")
+    if amax_ring.ndim != 2 or amax_ring.shape[1] != NVFP4_RING_SLOTS or amax_ring.dtype != torch.int32:
+        raise ValueError(
+            f"Expected amax_ring [N_SITES, {NVFP4_RING_SLOTS}] int32, got {tuple(amax_ring.shape)} {amax_ring.dtype}"
+        )
+    s_idx = int(site_idx)
+    if s_idx < 0 or s_idx >= int(amax_ring.shape[0]):
+        raise ValueError(f"site_idx={s_idx} out of range for amax_ring.shape[0]={amax_ring.shape[0]}")
+
+    target_dtype = _resolve_cuda_compute_dtype(x)
+    xc = (x.to(dtype=target_dtype) if x.dtype != target_dtype else x).contiguous()
+    dac = (
+        (da.to(dtype=target_dtype) if da.dtype != target_dtype else da).contiguous()
+        if int(fuse_mode) == 2
+        else xc
+    )
+    R, C = xc.shape
+    if need_row and (C % 64 != 0):
+        raise ValueError(f"NVFP4 row quantization requires C % 64 == 0, got C={C}")
+    if need_col and (C % 16 != 0):
+        raise ValueError(f"NVFP4 col quantization requires C % 16 == 0, got C={C}")
+    if not need_row and not need_col:
+        return (
+            torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
+            torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
+            torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
+            torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
+            torch.full((1,), 1e-12, device=xc.device, dtype=torch.float32),
+        )
+
+    eff_seed = _next_sr_seed() if (use_sr and auto_sr) else int(sr_seed)
+    seeded = _is_ring_site_seeded(amax_ring, s_idx)
+    use_exact_path = bool(force_exact_amax) or (not seeded)
+
+    if _HAS_TRITON and xc.is_cuda and R > 0 and C > 0:
+        if use_exact_path:
+            N = R * C
+            amax_i32 = torch.zeros((1,), device=xc.device, dtype=torch.int32)
+            n_amax_progs = min(max(1, _ceil_div(N, 8192)), 592)
+            _nvfp4_fused_amax_kernel[(n_amax_progs,)](
+                xc, dac, amax_i32, N,
+                FUSE_MODE=int(fuse_mode),
+                BLOCK=8192,
+                num_warps=8,
+            )
+            scale_mult = (2.5 if use_rht else 1.0) / NVFP4_MAX_PRODUCT
+            if not force_exact_amax:
+                amax_ring[s_idx, 5:6].zero_()
+            res = _launch_single_load_cuda(
+                xc, dac, amax_i32, amax_ring[s_idx, 5:6], scale_mult,
+                int(fuse_mode), bool(use_rht), bool(use_sr), eff_seed,
+                bool(need_row), bool(need_col), not bool(force_exact_amax),
+                is_delayed=False,
+            )
+            if not force_exact_amax:
+                amax_ring[s_idx, :5].copy_(amax_ring[s_idx, 5:6].expand(5))
+                amax_ring[s_idx, 5:6].zero_()
+                if not torch.cuda.is_current_stream_capturing():
+                    _mark_ring_site_seeded(amax_ring, s_idx)
+            return res
+
+        # 1-PASS ZERO-`amax` FAST PATH (with IS_DELAYED=True cold-ring 1/6 guard)
+        scale_mult = float(headroom) / NVFP4_MAX_PRODUCT
+        return _launch_single_load_cuda(
+            xc, dac, amax_ring[s_idx, 4:5], amax_ring[s_idx, 5:6], scale_mult,
+            int(fuse_mode), bool(use_rht), bool(use_sr), eff_seed,
+            bool(need_row), bool(need_col), True, is_delayed=True,
+        )
+
+    # Pure PyTorch reference fallback (CPU or R == 0)
+    if use_exact_path:
+        q_row, s_row, q_col, s_col, s_global, post_max = _nvfp4_single_load_pytorch_impl(
+            xc, dac, int(fuse_mode), bool(use_rht), bool(use_sr), eff_seed, bool(need_row), bool(need_col),
+            s_global_override=None,
+        )
+        if not force_exact_amax:
+            amax_ring[s_idx, :5] = _float_to_pos_i32(post_max)
+            amax_ring[s_idx, 5] = 0
+            if post_max > 0.0:
+                _mark_ring_site_seeded(amax_ring, s_idx)
+        return q_row, s_row, q_col, s_col, s_global
+
+    active_f32 = amax_ring[s_idx, 4:5].view(torch.float32).to(device=xc.device)
+    s_glob_override = torch.where(
+        active_f32 > 0.0,
+        torch.clamp(active_f32 * (float(headroom) / NVFP4_MAX_PRODUCT), min=1e-12),
+        torch.full_like(active_f32, 1.0 / 6.0),
+    )
+    q_row, s_row, q_col, s_col, s_global, post_max = _nvfp4_single_load_pytorch_impl(
+        xc, dac, int(fuse_mode), bool(use_rht), bool(use_sr), eff_seed, bool(need_row), bool(need_col),
+        s_global_override=s_glob_override,
+    )
+    post_i32 = _float_to_pos_i32(post_max)
+    cur_nxt = int(amax_ring[s_idx, 5].item())
+    if post_i32 > cur_nxt:
+        amax_ring[s_idx, 5] = post_i32
+    return q_row, s_row, q_col, s_col, s_global
+
+
+@_nvfp4_single_load_delayed_v1.register_fake
+def _(
+    x: torch.Tensor,
+    da: torch.Tensor,
+    amax_ring: torch.Tensor,
+    site_idx: int,
+    headroom: float,
+    fuse_mode: int,
+    use_rht: bool,
+    use_sr: bool,
+    auto_sr: bool,
+    sr_seed: int,
+    need_row: bool,
+    need_col: bool,
+    force_exact_amax: bool,
+):
+    R, C = x.shape
+    R_pad = _pad_up(R, 64) if need_col else _pad_up(R, 16)
+    num_r_tiles = _ceil_div(R_pad, 128)
+    num_c_tiles = _ceil_div(C, 128)
+    num_c_atoms = _ceil_div(C, 64)
+    num_r_atoms = R_pad // 64 if need_col else 1
+    q_row = torch.empty((R_pad, C // 2), device=x.device, dtype=torch.float4_e2m1fn_x2) if need_row else torch.empty((0,), device=x.device, dtype=torch.float4_e2m1fn_x2)
+    s_row = torch.empty((num_r_tiles * 128, num_c_atoms * 4), device=x.device, dtype=torch.float8_e4m3fn) if need_row else torch.empty((0,), device=x.device, dtype=torch.float8_e4m3fn)
+    q_col = torch.empty((C, R_pad // 2), device=x.device, dtype=torch.float4_e2m1fn_x2) if need_col else torch.empty((0,), device=x.device, dtype=torch.float4_e2m1fn_x2)
+    s_col = torch.empty((num_c_tiles * 128, num_r_atoms * 4), device=x.device, dtype=torch.float8_e4m3fn) if need_col else torch.empty((0,), device=x.device, dtype=torch.float8_e4m3fn)
+    s_global = torch.empty((1,), device=x.device, dtype=torch.float32)
+    return q_row, s_row, q_col, s_col, s_global
+
+
 @torch.library.custom_op("second_opt::fused_rmsnorm_nvfp4_quant_v1", mutates_args=())
 def _fused_rmsnorm_nvfp4_quant_v1(
     x: torch.Tensor,
@@ -912,7 +1635,7 @@ def _fused_rmsnorm_nvfp4_quant_v1(
     num_c_atoms = D // 64
     num_r_atoms = R_pad // 64 if need_col else 1
 
-    if _HAS_TRITON and xc.is_cuda and D <= 4096 and R > 0:
+    if _HAS_TRITON and xc.is_cuda and D <= 4096 and R > 0 and (need_row or need_col):
         x_sum_out = torch.empty((R, D), device=xc.device, dtype=target_dtype) if store_x_sum else torch.empty((0,), device=xc.device, dtype=target_dtype)
         rstd_out = torch.empty((R,), device=xc.device, dtype=torch.float32) if store_rstd else torch.empty((0,), device=xc.device, dtype=torch.float32)
         s_global_row = torch.empty((1,), device=xc.device, dtype=torch.float32)
@@ -1035,7 +1758,8 @@ def _(
     num_c_tiles = _ceil_div(D, 128)
     num_c_atoms = D // 64
     num_r_atoms = R_pad // 64 if need_col else 1
-    x_sum = torch.empty((R, D), device=x.device, dtype=x.dtype) if store_x_sum else torch.empty((0,), device=x.device, dtype=x.dtype)
+    out_dt = _resolve_cuda_compute_dtype(x)
+    x_sum = torch.empty((R, D), device=x.device, dtype=out_dt) if store_x_sum else torch.empty((0,), device=x.device, dtype=out_dt)
     rstd = torch.empty((R,), device=x.device, dtype=torch.float32) if store_rstd else torch.empty((0,), device=x.device, dtype=torch.float32)
     q_row = torch.empty((R_pad, D // 2), device=x.device, dtype=torch.float4_e2m1fn_x2) if need_row else torch.empty((0,), device=x.device, dtype=torch.float4_e2m1fn_x2)
     s_row = torch.empty((num_r_tiles * 128, num_c_atoms * 4), device=x.device, dtype=torch.float8_e4m3fn) if need_row else torch.empty((0,), device=x.device, dtype=torch.float8_e4m3fn)
@@ -1046,6 +1770,145 @@ def _(
     return x_sum, rstd, q_row, s_row, q_col, s_col, s_global_row, s_global_col
 
 
+@torch.library.custom_op("second_opt::fused_rmsnorm_nvfp4_w6_v1", mutates_args=())
+def _fused_rmsnorm_nvfp4_w6_v1(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    has_residual: bool,
+    store_x_sum: bool,
+    store_rstd: bool,
+    use_rht: bool,
+    need_row: bool,
+    need_col: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Wave 6A 2-stage coalesced `128x128` `tcgen05` + `uint32` `(Add+)RMSNorm + Q64 RHT + Dual-Axis NVFP4`."""
+    if x.ndim != 2:
+        raise ValueError(f"Expected 2D [R, D] tensor, got {tuple(x.shape)}")
+    target_dtype = _resolve_cuda_compute_dtype(x)
+    xc = (x.to(dtype=target_dtype) if x.dtype != target_dtype else x).contiguous()
+    rc = (
+        (residual.to(dtype=target_dtype) if residual.dtype != target_dtype else residual).contiguous()
+        if has_residual
+        else xc
+    )
+    wc = weight.contiguous()
+    R, D = xc.shape
+    if D % 64 != 0:
+        raise ValueError(f"Wave 6A Fused RMSNorm+NVFP4 requires D % 64 == 0, got D={D}")
+
+    if not (_HAS_TRITON and xc.is_cuda and D <= 4096 and R > 0 and (need_row or need_col)):
+        return _fused_rmsnorm_nvfp4_quant_v1(
+            xc, rc, wc, float(eps),
+            bool(has_residual), bool(store_x_sum), bool(store_rstd),
+            bool(use_rht), bool(need_row), bool(need_col),
+        )
+
+    R_pad = _pad_up(R, 64) if need_col else _pad_up(R, 16)
+    num_r_tiles = _ceil_div(R_pad, 128)
+    num_c_tiles = _ceil_div(D, 128)
+    num_c_atoms = D // 64
+    num_r_atoms = R_pad // 64 if need_col else 1
+
+    # Stage 1: 100%-coalesced Add+RMSNorm stats -> x_sum, rstd, s_global_row, s_global_col (ZERO atomics!)
+    x_sum_buf = torch.empty((R, D), device=xc.device, dtype=target_dtype)
+    rstd_buf = torch.empty((R,), device=xc.device, dtype=torch.float32)
+    s_global_row = torch.empty((1,), device=xc.device, dtype=torch.float32)
+    s_global_col = torch.empty((1,), device=xc.device, dtype=torch.float32)
+
+    block_d = triton.next_power_of_2(D)
+    block_r = 2 if block_d >= 4096 else 4
+    nw_s1 = 8 if block_d >= 2048 else 4
+    _add_rmsnorm_stats_kernel[(_ceil_div(R, block_r),)](
+        xc, rc, wc, x_sum_buf, rstd_buf, s_global_row, s_global_col,
+        R,
+        eps=float(eps),
+        D=D,
+        BLOCK_R=block_r,
+        BLOCK_D=block_d,
+        SQRT_D_OVER_MAX=math.sqrt(float(D)) / NVFP4_MAX_PRODUCT,
+        HAS_RESIDUAL=bool(has_residual),
+        USE_RHT=bool(use_rht),
+        num_warps=nw_s1,
+    )
+
+    # Stage 2: L2-hot 128x128 single-load tcgen05 Q64 RHT + coalesced uint32 SWIZZLE_32_4_4 scale stores!
+    if need_row:
+        q_row_u8 = torch.empty((R_pad, D // 2), device=xc.device, dtype=torch.uint8)
+        s_row_u8 = torch.empty((num_r_tiles * 128, num_c_atoms * 4), device=xc.device, dtype=torch.uint8)
+    else:
+        q_row_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
+        s_row_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
+
+    if need_col:
+        q_col_u8 = torch.empty((D, R_pad // 2), device=xc.device, dtype=torch.uint8)
+        s_col_u8 = torch.empty((num_c_tiles * 128, num_r_atoms * 4), device=xc.device, dtype=torch.uint8)
+    else:
+        q_col_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
+        s_col_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
+
+    q64_mat = get_rht64_block_diag_bf16(xc.device) if use_rht else xc
+    use_ptx = _is_blackwell_cuda(xc.device)
+    q_row_u16 = q_row_u8.view(torch.uint16) if need_row else q_col_u8.view(torch.uint16)
+    s_row_u32 = s_row_u8.view(-1).view(torch.uint32) if need_row else s_col_u8.view(-1).view(torch.uint32)
+    q_col_u16 = q_col_u8.view(torch.uint16) if need_col else q_row_u8.view(torch.uint16)
+    s_col_u32 = s_col_u8.view(-1).view(torch.uint32) if need_col else s_row_u8.view(-1).view(torch.uint32)
+
+    _rmsnorm_nvfp4_single_load_128x128_kernel[(num_r_tiles, num_c_tiles)](
+        x_sum_buf, rstd_buf, wc, q64_mat, s_global_row, s_global_col,
+        q_row_u16, s_row_u32, q_col_u16, s_col_u32,
+        R, R_pad, D, num_c_atoms, num_r_atoms,
+        USE_RHT=bool(use_rht),
+        USE_PTX=use_ptx,
+        NEED_ROW=bool(need_row),
+        NEED_COL=bool(need_col),
+        num_warps=4,
+    )
+    return (
+        x_sum_buf if store_x_sum else torch.empty((0,), device=xc.device, dtype=target_dtype),
+        rstd_buf if store_rstd else torch.empty((0,), device=xc.device, dtype=torch.float32),
+        q_row_u8.view(torch.float4_e2m1fn_x2) if need_row else torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
+        s_row_u8.view(torch.float8_e4m3fn) if need_row else torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
+        q_col_u8.view(torch.float4_e2m1fn_x2) if need_col else torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
+        s_col_u8.view(torch.float8_e4m3fn) if need_col else torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
+        s_global_row,
+        s_global_col,
+    )
+
+
+@_fused_rmsnorm_nvfp4_w6_v1.register_fake
+def _(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    has_residual: bool,
+    store_x_sum: bool,
+    store_rstd: bool,
+    use_rht: bool,
+    need_row: bool,
+    need_col: bool,
+):
+    R, D = x.shape
+    R_pad = _pad_up(R, 64) if need_col else _pad_up(R, 16)
+    num_r_tiles = _ceil_div(R_pad, 128)
+    num_c_tiles = _ceil_div(D, 128)
+    num_c_atoms = D // 64
+    num_r_atoms = R_pad // 64 if need_col else 1
+    out_dt = _resolve_cuda_compute_dtype(x)
+    x_sum = torch.empty((R, D), device=x.device, dtype=out_dt) if store_x_sum else torch.empty((0,), device=x.device, dtype=out_dt)
+    rstd = torch.empty((R,), device=x.device, dtype=torch.float32) if store_rstd else torch.empty((0,), device=x.device, dtype=torch.float32)
+    q_row = torch.empty((R_pad, D // 2), device=x.device, dtype=torch.float4_e2m1fn_x2) if need_row else torch.empty((0,), device=x.device, dtype=torch.float4_e2m1fn_x2)
+    s_row = torch.empty((num_r_tiles * 128, num_c_atoms * 4), device=x.device, dtype=torch.float8_e4m3fn) if need_row else torch.empty((0,), device=x.device, dtype=torch.float8_e4m3fn)
+    q_col = torch.empty((D, R_pad // 2), device=x.device, dtype=torch.float4_e2m1fn_x2) if need_col else torch.empty((0,), device=x.device, dtype=torch.float4_e2m1fn_x2)
+    s_col = torch.empty((num_c_tiles * 128, num_r_atoms * 4), device=x.device, dtype=torch.float8_e4m3fn) if need_col else torch.empty((0,), device=x.device, dtype=torch.float8_e4m3fn)
+    s_global_row = torch.empty((1,), device=x.device, dtype=torch.float32)
+    s_global_col = torch.empty((1,), device=x.device, dtype=torch.float32)
+    return x_sum, rstd, q_row, s_row, q_col, s_col, s_global_row, s_global_col
+
+
+# Public AutocastCUDA registrations (P0-1: strictly via torch.library.Library + torch.amp.autocast)
 _SECOND_OPT_NVFP4_AUTOCAST_LIB = torch.library.Library("second_opt", "IMPL")
 
 
@@ -1061,7 +1924,7 @@ def _nvfp4_quant_dual_autocast_cuda(
 ):
     dt = torch.get_autocast_dtype("cuda")
     x_c = x.to(dtype=dt) if (x.is_cuda and x.dtype == torch.float32) else x
-    da_c = da.to(dtype=dt) if (fuse_mode == 2 and da.is_cuda and da.dtype == torch.float32) else da
+    da_c = da.to(dtype=dt) if (int(fuse_mode) == 2 and da.is_cuda and da.dtype == torch.float32) else da
     with torch.amp.autocast("cuda", enabled=False):
         return _nvfp4_quant_dual_v1(x_c, da_c, fuse_mode, use_rht, use_sr, sr_seed, need_row, need_col)
 
@@ -1080,6 +1943,36 @@ def _nvfp4_quant_dual_auto_sr_autocast_cuda(
     a_c = aux.to(dtype=dt) if (aux.numel() > 0 and aux.is_cuda and aux.dtype == torch.float32) else aux
     with torch.amp.autocast("cuda", enabled=False):
         return _nvfp4_quant_dual_auto_sr_v1(x_c, a_c, act_mode, use_rht, use_sr, need_row, need_col)
+
+
+def _nvfp4_rotate_amax_ring_autocast_cuda(amax_ring: torch.Tensor) -> None:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _nvfp4_rotate_amax_ring_v1(amax_ring)
+
+
+def _nvfp4_single_load_delayed_autocast_cuda(
+    x: torch.Tensor,
+    da: torch.Tensor,
+    amax_ring: torch.Tensor,
+    site_idx: int,
+    headroom: float,
+    fuse_mode: int,
+    use_rht: bool,
+    use_sr: bool,
+    auto_sr: bool,
+    sr_seed: int,
+    need_row: bool,
+    need_col: bool,
+    force_exact_amax: bool,
+):
+    dt = torch.get_autocast_dtype("cuda")
+    x_c = x.to(dtype=dt) if (x.is_cuda and x.dtype == torch.float32) else x
+    da_c = da.to(dtype=dt) if (int(fuse_mode) == 2 and da.is_cuda and da.dtype == torch.float32) else da
+    with torch.amp.autocast("cuda", enabled=False):
+        return _nvfp4_single_load_delayed_v1(
+            x_c, da_c, amax_ring, site_idx, headroom, fuse_mode,
+            use_rht, use_sr, auto_sr, sr_seed, need_row, need_col, force_exact_amax,
+        )
 
 
 def _fused_rmsnorm_nvfp4_autocast_cuda(
@@ -1104,9 +1997,34 @@ def _fused_rmsnorm_nvfp4_autocast_cuda(
         )
 
 
+def _fused_rmsnorm_nvfp4_w6_autocast_cuda(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    has_residual: bool,
+    store_x_sum: bool,
+    store_rstd: bool,
+    use_rht: bool,
+    need_row: bool,
+    need_col: bool,
+):
+    dt = torch.get_autocast_dtype("cuda")
+    x_c = x.to(dtype=dt) if (x.is_cuda and x.dtype == torch.float32) else x
+    r_c = residual.to(dtype=dt) if (has_residual and residual.is_cuda and residual.dtype == torch.float32) else residual
+    # Keep `weight` strictly FP32 (exact RMSNorm autocast contract)
+    with torch.amp.autocast("cuda", enabled=False):
+        return _fused_rmsnorm_nvfp4_w6_v1(
+            x_c, r_c, weight, eps, has_residual, store_x_sum, store_rstd, use_rht, need_row, need_col
+        )
+
+
 _SECOND_OPT_NVFP4_AUTOCAST_LIB.impl("nvfp4_quant_dual_v1", _nvfp4_quant_dual_autocast_cuda, "AutocastCUDA")
 _SECOND_OPT_NVFP4_AUTOCAST_LIB.impl("nvfp4_quant_dual_auto_sr_v1", _nvfp4_quant_dual_auto_sr_autocast_cuda, "AutocastCUDA")
+_SECOND_OPT_NVFP4_AUTOCAST_LIB.impl("nvfp4_rotate_amax_ring_v1", _nvfp4_rotate_amax_ring_autocast_cuda, "AutocastCUDA")
+_SECOND_OPT_NVFP4_AUTOCAST_LIB.impl("nvfp4_single_load_delayed_v1", _nvfp4_single_load_delayed_autocast_cuda, "AutocastCUDA")
 _SECOND_OPT_NVFP4_AUTOCAST_LIB.impl("fused_rmsnorm_nvfp4_quant_v1", _fused_rmsnorm_nvfp4_autocast_cuda, "AutocastCUDA")
+_SECOND_OPT_NVFP4_AUTOCAST_LIB.impl("fused_rmsnorm_nvfp4_w6_v1", _fused_rmsnorm_nvfp4_w6_autocast_cuda, "AutocastCUDA")
 
 
 def _nvfp4_scaled_mm(
@@ -1133,6 +2051,31 @@ def _nvfp4_scaled_mm(
     )
 
 
+def nvfp4_single_load_quant_delayed(
+    x: torch.Tensor,
+    amax_ring: torch.Tensor,
+    site_idx: int,
+    *,
+    da: torch.Tensor | None = None,
+    headroom: float = 1.5,
+    fuse_mode: int = 0,
+    use_rht: bool = True,
+    use_sr: bool = False,
+    auto_sr: bool = False,
+    sr_seed: int = 0,
+    need_row: bool = True,
+    need_col: bool = True,
+    force_exact_amax: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Public 1-pass zero-`amax` single-load `128x128` Dual-Axis NVFP4 quantizer backed by GPU `amax_ring`."""
+    da_arg = da if (da is not None and int(fuse_mode) == 2) else x.new_empty((0,))
+    return _nvfp4_single_load_delayed_v1(
+        x, da_arg, amax_ring, int(site_idx), float(headroom), int(fuse_mode),
+        bool(use_rht), bool(use_sr), bool(auto_sr), int(sr_seed),
+        bool(need_row), bool(need_col), bool(force_exact_amax),
+    )
+
+
 def fused_add_rmsnorm_nvfp4_quant(
     x: torch.Tensor,
     residual: torch.Tensor | None,
@@ -1145,10 +2088,10 @@ def fused_add_rmsnorm_nvfp4_quant(
     need_row: bool = True,
     need_col: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Public entrypoint for single-pass `(Add+)RMSNorm + Q64 RHT + Dual-Axis NVFP4` quantization."""
+    """Public entrypoint for Wave-6A 2-stage coalesced `(Add+)RMSNorm + Q64 RHT + Dual-Axis NVFP4` quantization."""
     has_res = residual is not None
     res_arg = residual if has_res else x.new_empty((0,))
-    return _fused_rmsnorm_nvfp4_quant_v1(
+    return _fused_rmsnorm_nvfp4_w6_v1(
         x, res_arg, weight, float(eps), has_res,
         bool(store_x_sum), bool(store_rstd), bool(use_rht), bool(need_row), bool(need_col),
     )
@@ -1160,7 +2103,8 @@ def fused_add_rmsnorm_nvfp4_quant(
 
 
 class _NVFP4ReLU2MLPFn(torch.autograd.Function):
-    """Native Blackwell `NVFP4` `w2(relu^2(w1(x)))` with RHT, unbiased backward SR, & FP32 `dw`."""
+    """Native Blackwell `NVFP4` `w2(relu^2(w1(x)))` with Wave-6A single-load `128x128`,
+    optional 4-step GPU `amax_ring` delayed scaling, RHT, per-rank SR, & FP32 `dw`."""
 
     @staticmethod
     def forward(
@@ -1168,34 +2112,65 @@ class _NVFP4ReLU2MLPFn(torch.autograd.Function):
         x_2d: torch.Tensor,
         w1: torch.Tensor,
         w2: torch.Tensor,
+        amax_ring: torch.Tensor | None,
         use_rht: bool,
         use_bwd_sr: bool,
+        headrooms: tuple[float, ...],
         need_dx: bool,
         need_dw1: bool,
         need_dw2: bool,
     ) -> torch.Tensor:
+        ctx.set_materialize_grads(False)
         M = x_2d.shape[0]
         need_dh = bool(need_dx or need_dw1)
         need_bwd = bool(need_dh or need_dw2)
         empty = x_2d.new_empty((0,))
+        # P0-4: never mutate `amax_ring` in no_grad/eval (`need_bwd=False`), and rotate at most once
+        # per training step even under `grad_checkpoint=True`!
+        delayed = bool(amax_ring is not None and need_bwd)
 
         with torch.amp.autocast("cuda", enabled=False):
-            x_row, sx_row, x_col_t, sx_col, sx_g = _nvfp4_quant_dual_v1(
-                x_2d, empty, 0, use_rht, False, 0, True, need_dw1
-            )
-            w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_quant_dual_v1(
-                w1, empty, 0, use_rht, False, 0, True, need_dx
-            )
+            if amax_ring is not None and need_bwd and (not _is_checkpoint_recomputing()):
+                _nvfp4_rotate_amax_ring_v1(amax_ring)
+
+            if delayed:
+                assert amax_ring is not None
+                x_row, sx_row, x_col_t, sx_col, sx_g = _nvfp4_single_load_delayed_v1(
+                    x_2d, empty, amax_ring, SITE_X, float(headrooms[SITE_X]), 0,
+                    bool(use_rht), False, False, 0, True, bool(need_dw1), False,
+                )
+                w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_single_load_delayed_v1(
+                    w1, empty, amax_ring, SITE_W1, float(headrooms[SITE_W1]), 0,
+                    bool(use_rht), False, False, 0, True, bool(need_dx), False,
+                )
+            else:
+                x_row, sx_row, x_col_t, sx_col, sx_g = _nvfp4_quant_dual_v1(
+                    x_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_dw1)
+                )
+                w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_quant_dual_v1(
+                    w1, empty, 0, bool(use_rht), False, 0, True, bool(need_dx)
+                )
             h_pre_pad = _nvfp4_scaled_mm(x_row, sx_row, sx_g, w1_row.t(), sw1_row, sw1_g)
             del x_row, sx_row, w1_row, sw1_row
             h_pre = h_pre_pad.narrow(0, 0, M) if h_pre_pad.shape[0] != M else h_pre_pad
 
-            a_row, sa_row, a_col_t, sa_col, sa_g = _nvfp4_quant_dual_v1(
-                h_pre, empty, 1, use_rht, False, 0, True, need_dw2
-            )
-            w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_quant_dual_v1(
-                w2, empty, 0, use_rht, False, 0, True, need_dh
-            )
+            if delayed:
+                assert amax_ring is not None
+                a_row, sa_row, a_col_t, sa_col, sa_g = _nvfp4_single_load_delayed_v1(
+                    h_pre, empty, amax_ring, SITE_A, float(headrooms[SITE_A]), 1,
+                    bool(use_rht), False, False, 0, True, bool(need_dw2), False,
+                )
+                w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_single_load_delayed_v1(
+                    w2, empty, amax_ring, SITE_W2, float(headrooms[SITE_W2]), 0,
+                    bool(use_rht), False, False, 0, True, need_dh, False,
+                )
+            else:
+                a_row, sa_row, a_col_t, sa_col, sa_g = _nvfp4_quant_dual_v1(
+                    h_pre, empty, 1, bool(use_rht), False, 0, True, bool(need_dw2)
+                )
+                w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_quant_dual_v1(
+                    w2, empty, 0, bool(use_rht), False, 0, True, need_dh
+                )
             y = _nvfp4_scaled_mm(a_row, sa_row, sa_g, w2_row.t(), sw2_row, sw2_g)
             del a_row, sa_row, w2_row, sw2_row
             if y.shape[0] != M:
@@ -1209,17 +2184,19 @@ class _NVFP4ReLU2MLPFn(torch.autograd.Function):
                 a_col_t, sa_col, sa_g,
                 w2_col_t, sw2_col, sw2_g,
             )
-            ctx.meta = (M, bool(use_rht), bool(use_bwd_sr), x_2d.dtype, w1.dtype, w2.dtype)
+            # Keep non-differentiable mutated `amax_ring` off `save_for_backward` (avoids version counter errors!)
+            ctx.amax_ring = amax_ring
+            ctx.meta = (M, bool(use_rht), bool(use_bwd_sr), delayed, headrooms, x_2d.dtype, w1.dtype, w2.dtype)
         return y
 
     @staticmethod
-    def backward(ctx: Any, grad_out: torch.Tensor):
+    def backward(ctx: Any, grad_out: torch.Tensor | None):
         need_dx = bool(ctx.needs_input_grad[0])
         need_dw1 = bool(ctx.needs_input_grad[1])
         need_dw2 = bool(ctx.needs_input_grad[2])
         need_dh = need_dx or need_dw1
-        if not (need_dh or need_dw2):
-            return (None,) * 8
+        if grad_out is None or not (need_dh or need_dw2):
+            return (None,) * 10
 
         (
             h_pre,
@@ -1228,7 +2205,8 @@ class _NVFP4ReLU2MLPFn(torch.autograd.Function):
             a_col_t, sa_col, sa_g,
             w2_col_t, sw2_col, sw2_g,
         ) = ctx.saved_tensors
-        M, use_rht, use_bwd_sr, x_dtype, w1_dtype, w2_dtype = ctx.meta
+        amax_ring = ctx.amax_ring
+        M, use_rht, use_bwd_sr, delayed, headrooms, x_dtype, w1_dtype, w2_dtype = ctx.meta
         dy = grad_out.contiguous()
         empty = dy.new_empty((0,))
 
@@ -1236,11 +2214,18 @@ class _NVFP4ReLU2MLPFn(torch.autograd.Function):
         dw1 = None
         dw2 = None
         with torch.amp.autocast("cuda", enabled=False):
-            dy_row, sdy_row, dy_col_t, sdy_col, sdy_g = _nvfp4_quant_dual_auto_sr_v1(
-                dy, empty, 0, use_rht, use_bwd_sr, need_dh, need_dw2
-            )
+            if delayed:
+                assert amax_ring is not None
+                dy_row, sdy_row, dy_col_t, sdy_col, sdy_g = _nvfp4_single_load_delayed_v1(
+                    dy, empty, amax_ring, SITE_DY, float(headrooms[SITE_DY]), 0,
+                    use_rht, use_bwd_sr, True, 0, need_dh, need_dw2, False,
+                )
+            else:
+                dy_row, sdy_row, dy_col_t, sdy_col, sdy_g = _nvfp4_quant_dual_auto_sr_v1(
+                    dy, empty, 0, use_rht, use_bwd_sr, need_dh, need_dw2
+                )
             if need_dw2:
-                # `#697` FP32 dw fix: keep TC FP32 accumulators intact when w2 is FP32 master!
+                # `#697` §3.1 FP32 dw fix: keep TC FP32 accumulators intact when w2 is FP32 master!
                 dw2_dt = w2_dtype if w2_dtype in (torch.float32, torch.bfloat16) else torch.bfloat16
                 dw2_raw = _nvfp4_scaled_mm(dy_col_t, sdy_col, sdy_g, a_col_t.t(), sa_col, sa_g, output_dtype=dw2_dt)
                 dw2 = dw2_raw.to(dtype=w2_dtype) if dw2_raw.dtype != w2_dtype else dw2_raw
@@ -1251,9 +2236,16 @@ class _NVFP4ReLU2MLPFn(torch.autograd.Function):
                 del dy_row, sdy_row
                 da = da_pad.narrow(0, 0, M) if da_pad.shape[0] != M else da_pad
 
-                dh_row, sdh_row, dh_col_t, sdh_col, sdh_g = _nvfp4_quant_dual_auto_sr_v1(
-                    h_pre, da, 2, use_rht, use_bwd_sr, need_dx, need_dw1
-                )
+                if delayed:
+                    assert amax_ring is not None
+                    dh_row, sdh_row, dh_col_t, sdh_col, sdh_g = _nvfp4_single_load_delayed_v1(
+                        h_pre, da, amax_ring, SITE_DH, float(headrooms[SITE_DH]), 2,
+                        use_rht, use_bwd_sr, True, 0, need_dx, need_dw1, False,
+                    )
+                else:
+                    dh_row, sdh_row, dh_col_t, sdh_col, sdh_g = _nvfp4_quant_dual_auto_sr_v1(
+                        h_pre, da, 2, use_rht, use_bwd_sr, need_dx, need_dw1
+                    )
                 del da, da_pad
                 if need_dx:
                     dx_pad = _nvfp4_scaled_mm(dh_row, sdh_row, sdh_g, w1_col_t.t(), sw1_col, sw1_g)
@@ -1267,11 +2259,12 @@ class _NVFP4ReLU2MLPFn(torch.autograd.Function):
                     dw1_raw = _nvfp4_scaled_mm(dh_col_t, sdh_col, sdh_g, x_col_t.t(), sx_col, sx_g, output_dtype=dw1_dt)
                     dw1 = dw1_raw.to(dtype=w1_dtype) if dw1_raw.dtype != w1_dtype else dw1_raw
 
-        return dx, dw1, dw2, None, None, None, None, None
+        return (dx, dw1, dw2) + (None,) * 7
 
 
 class _FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
-    """Fuses `x_sum, h2 = norm2.add_norm(x, res); mlp_out = NVFP4_MLP(h2)` with ZERO BF16 `h2` HBM write."""
+    """Fuses `x_sum, h2 = norm2.add_norm(x, res); mlp_out = NVFP4_MLP(h2)` with Wave-6A 2-stage
+    coalesced `128x128` RMSNorm+NVFP4, optional 4-step GPU `amax_ring`, & ZERO BF16 `h2` HBM write."""
 
     @staticmethod
     def forward(
@@ -1281,9 +2274,11 @@ class _FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
         nw: torch.Tensor,
         w1: torch.Tensor,
         w2: torch.Tensor,
+        amax_ring: torch.Tensor | None,
         eps: float,
         use_rht: bool,
         use_bwd_sr: bool,
+        headrooms: tuple[float, ...],
         need_dx: bool,
         need_dres: bool,
         need_dnw: bool,
@@ -1296,25 +2291,49 @@ class _FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
         need_dh = bool(need_norm_bwd or need_dw1)
         need_bwd = bool(need_dh or need_dw2)
         empty = x_2d.new_empty((0,))
+        # P0-4: never mutate `amax_ring` in no_grad/eval (`need_bwd=False`), and rotate at most once
+        # per training step even under `grad_checkpoint=True`!
+        delayed = bool(amax_ring is not None and need_bwd)
 
         with torch.amp.autocast("cuda", enabled=False):
-            x_sum, rstd, h2_row, sh2_row, h2_col_t, sh2_col, sh2_g_row, sh2_g_col = _fused_rmsnorm_nvfp4_quant_v1(
+            if amax_ring is not None and need_bwd and (not _is_checkpoint_recomputing()):
+                _nvfp4_rotate_amax_ring_v1(amax_ring)
+
+            x_sum, rstd, h2_row, sh2_row, h2_col_t, sh2_col, sh2_g_row, sh2_g_col = _fused_rmsnorm_nvfp4_w6_v1(
                 x_2d, res_2d, nw, float(eps),
                 True, True, need_norm_bwd, bool(use_rht), True, bool(need_dw1),
             )
-            w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_quant_dual_v1(
-                w1, empty, 0, bool(use_rht), False, 0, True, need_norm_bwd
-            )
+            if delayed:
+                assert amax_ring is not None
+                w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_single_load_delayed_v1(
+                    w1, empty, amax_ring, SITE_W1, float(headrooms[SITE_W1]), 0,
+                    bool(use_rht), False, False, 0, True, need_norm_bwd, False,
+                )
+            else:
+                w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_quant_dual_v1(
+                    w1, empty, 0, bool(use_rht), False, 0, True, need_norm_bwd
+                )
             h_pre_pad = _nvfp4_scaled_mm(h2_row, sh2_row, sh2_g_row, w1_row.t(), sw1_row, sw1_g)
             del h2_row, sh2_row, sh2_g_row, w1_row, sw1_row
             h_pre = h_pre_pad.narrow(0, 0, M) if h_pre_pad.shape[0] != M else h_pre_pad
 
-            a_row, sa_row, a_col_t, sa_col, sa_g = _nvfp4_quant_dual_v1(
-                h_pre, empty, 1, bool(use_rht), False, 0, True, bool(need_dw2)
-            )
-            w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_quant_dual_v1(
-                w2, empty, 0, bool(use_rht), False, 0, True, need_dh
-            )
+            if delayed:
+                assert amax_ring is not None
+                a_row, sa_row, a_col_t, sa_col, sa_g = _nvfp4_single_load_delayed_v1(
+                    h_pre, empty, amax_ring, SITE_A, float(headrooms[SITE_A]), 1,
+                    bool(use_rht), False, False, 0, True, bool(need_dw2), False,
+                )
+                w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_single_load_delayed_v1(
+                    w2, empty, amax_ring, SITE_W2, float(headrooms[SITE_W2]), 0,
+                    bool(use_rht), False, False, 0, True, need_dh, False,
+                )
+            else:
+                a_row, sa_row, a_col_t, sa_col, sa_g = _nvfp4_quant_dual_v1(
+                    h_pre, empty, 1, bool(use_rht), False, 0, True, bool(need_dw2)
+                )
+                w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_quant_dual_v1(
+                    w2, empty, 0, bool(use_rht), False, 0, True, need_dh
+                )
             mlp_out = _nvfp4_scaled_mm(a_row, sa_row, sa_g, w2_row.t(), sw2_row, sw2_g)
             del a_row, sa_row, w2_row, sw2_row
             if mlp_out.shape[0] != M:
@@ -1331,7 +2350,12 @@ class _FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
                 a_col_t, sa_col, sa_g,
                 w2_col_t, sw2_col, sw2_g,
             )
-            ctx.meta = (M, bool(use_rht), bool(use_bwd_sr), x_2d.dtype, res_2d.dtype, nw.dtype, w1.dtype, w2.dtype)
+            # Keep non-differentiable mutated `amax_ring` off `save_for_backward` (avoids version counter errors!)
+            ctx.amax_ring = amax_ring
+            ctx.meta = (
+                M, bool(use_rht), bool(use_bwd_sr), delayed, headrooms,
+                x_2d.dtype, res_2d.dtype, nw.dtype, w1.dtype, w2.dtype,
+            )
         return x_sum, mlp_out
 
     @staticmethod
@@ -1344,7 +2368,7 @@ class _FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
         need_norm_bwd = need_dx or need_dres or need_dnw
         need_dh = need_norm_bwd or need_dw1
         if not (need_dh or need_dw2):
-            return (None,) * 13
+            return (None,) * 15
 
         (
             x_sum, rstd, nw, h_pre,
@@ -1353,13 +2377,14 @@ class _FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
             a_col_t, sa_col, sa_g,
             w2_col_t, sw2_col, sw2_g,
         ) = ctx.saved_tensors
-        M, use_rht, use_bwd_sr, x_dtype, res_dtype, nw_dtype, w1_dtype, w2_dtype = ctx.meta
+        amax_ring = ctx.amax_ring
+        M, use_rht, use_bwd_sr, delayed, headrooms, x_dtype, res_dtype, nw_dtype, w1_dtype, w2_dtype = ctx.meta
 
         if grad_mlp_out is None:
             dx_in = grad_x_sum.to(dtype=x_dtype) if (need_dx and grad_x_sum is not None) else None
             dr_in = grad_x_sum.to(dtype=res_dtype) if (need_dres and grad_x_sum is not None) else None
             dnw = torch.zeros_like(nw, dtype=nw_dtype) if need_dnw else None
-            return (dx_in, dr_in, dnw, None, None) + (None,) * 8
+            return (dx_in, dr_in, dnw, None, None) + (None,) * 10
 
         dy = grad_mlp_out.contiguous()
         empty = dy.new_empty((0,))
@@ -1371,11 +2396,18 @@ class _FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
         dw2_out = None
 
         with torch.amp.autocast("cuda", enabled=False):
-            dy_row, sdy_row, dy_col_t, sdy_col, sdy_g = _nvfp4_quant_dual_auto_sr_v1(
-                dy, empty, 0, use_rht, use_bwd_sr, need_dh, need_dw2
-            )
+            if delayed:
+                assert amax_ring is not None
+                dy_row, sdy_row, dy_col_t, sdy_col, sdy_g = _nvfp4_single_load_delayed_v1(
+                    dy, empty, amax_ring, SITE_DY, float(headrooms[SITE_DY]), 0,
+                    use_rht, use_bwd_sr, True, 0, need_dh, need_dw2, False,
+                )
+            else:
+                dy_row, sdy_row, dy_col_t, sdy_col, sdy_g = _nvfp4_quant_dual_auto_sr_v1(
+                    dy, empty, 0, use_rht, use_bwd_sr, need_dh, need_dw2
+                )
             if need_dw2:
-                # `#697` FP32 dw fix
+                # `#697` §3.1 FP32 dw fix
                 dw2_dt = w2_dtype if w2_dtype in (torch.float32, torch.bfloat16) else torch.bfloat16
                 dw2_raw = _nvfp4_scaled_mm(dy_col_t, sdy_col, sdy_g, a_col_t.t(), sa_col, sa_g, output_dtype=dw2_dt)
                 dw2_out = dw2_raw.to(dtype=w2_dtype) if dw2_raw.dtype != w2_dtype else dw2_raw
@@ -1386,9 +2418,16 @@ class _FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
                 del dy_row, sdy_row
                 da = da_pad.narrow(0, 0, M) if da_pad.shape[0] != M else da_pad
 
-                dh_row, sdh_row, dh_col_t, sdh_col, sdh_g = _nvfp4_quant_dual_auto_sr_v1(
-                    h_pre, da, 2, use_rht, use_bwd_sr, need_norm_bwd, need_dw1
-                )
+                if delayed:
+                    assert amax_ring is not None
+                    dh_row, sdh_row, dh_col_t, sdh_col, sdh_g = _nvfp4_single_load_delayed_v1(
+                        h_pre, da, amax_ring, SITE_DH, float(headrooms[SITE_DH]), 2,
+                        use_rht, use_bwd_sr, True, 0, need_norm_bwd, need_dw1, False,
+                    )
+                else:
+                    dh_row, sdh_row, dh_col_t, sdh_col, sdh_g = _nvfp4_quant_dual_auto_sr_v1(
+                        h_pre, da, 2, use_rht, use_bwd_sr, need_norm_bwd, need_dw1
+                    )
                 del da, da_pad
                 if need_dw1:
                     dw1_dt = w1_dtype if w1_dtype in (torch.float32, torch.bfloat16) else torch.bfloat16
@@ -1418,7 +2457,7 @@ class _FusedAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
                     if need_dnw:
                         dnw_out = dnw_raw.to(dtype=nw_dtype) if dnw_raw.dtype != nw_dtype else dnw_raw
 
-        return (dx_out, dres_out, dnw_out, dw1_out, dw2_out) + (None,) * 8
+        return (dx_out, dres_out, dnw_out, dw1_out, dw2_out) + (None,) * 10
 
 
 def nvfp4_relu2_mlp(
@@ -1428,8 +2467,12 @@ def nvfp4_relu2_mlp(
     *,
     use_rht: bool = True,
     use_bwd_sr: bool = True,
+    amax_ring: torch.Tensor | None = None,
+    headrooms: tuple[float, ...] = DEFAULT_SITE_HEADROOMS,
 ) -> torch.Tensor:
-    """Functional Blackwell `NVFP4` `w2(relu^2(w1(x)))` supporting arbitrary leading dims."""
+    """Functional Blackwell `NVFP4` `w2(relu^2(w1(x)))` supporting arbitrary leading dims & optional `amax_ring`."""
+    if len(headrooms) < NVFP4_RING_NUM_SITES:
+        raise ValueError(f"Expected at least {NVFP4_RING_NUM_SITES} headrooms, got {len(headrooms)}")
     orig_shape = x.shape
     K = orig_shape[-1]
     M = x.numel() // K
@@ -1440,7 +2483,11 @@ def nvfp4_relu2_mlp(
     w2c = w2 if w2.is_contiguous() else w2.contiguous()
     grad_en = torch.is_grad_enabled()
     y_2d = _NVFP4ReLU2MLPFn.apply(
-        x_2d, w1c, w2c, bool(use_rht), bool(use_bwd_sr),
+        x_2d, w1c, w2c,
+        amax_ring,
+        bool(use_rht),
+        bool(use_bwd_sr),
+        tuple(float(h) for h in headrooms),
         bool(grad_en and x_2d.requires_grad),
         bool(grad_en and w1c.requires_grad),
         bool(grad_en and w2c.requires_grad),
@@ -1458,8 +2505,12 @@ def fused_add_rmsnorm_nvfp4_relu2_mlp(
     eps: float = 1e-6,
     use_rht: bool = True,
     use_bwd_sr: bool = True,
+    amax_ring: torch.Tensor | None = None,
+    headrooms: tuple[float, ...] = DEFAULT_SITE_HEADROOMS,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Functional fused `(Add+RMSNorm) + NVFP4 ReLU^2 MLP` returning `(x_sum, mlp_out)`."""
+    if len(headrooms) < NVFP4_RING_NUM_SITES:
+        raise ValueError(f"Expected at least {NVFP4_RING_NUM_SITES} headrooms, got {len(headrooms)}")
     orig_shape = x.shape
     D = orig_shape[-1]
     M = x.numel() // D
@@ -1474,7 +2525,11 @@ def fused_add_rmsnorm_nvfp4_relu2_mlp(
     grad_en = torch.is_grad_enabled()
     x_sum_2d, mlp_2d = _FusedAddRMSNormNVFP4ReLU2MLPFn.apply(
         x_2d, r_2d, nwc, w1c, w2c,
-        float(eps), bool(use_rht), bool(use_bwd_sr),
+        amax_ring,
+        float(eps),
+        bool(use_rht),
+        bool(use_bwd_sr),
+        tuple(float(h) for h in headrooms),
         bool(grad_en and x_2d.requires_grad),
         bool(grad_en and r_2d.requires_grad),
         bool(grad_en and nwc.requires_grad),
@@ -1557,8 +2612,9 @@ def enable_nvfp4_mlp(
     """Enable native zero-subclass Blackwell `NVFP4` MLPs on `blocks[0 .. n_layers - skip_last_n_blocks - 1]`.
 
     Keeps `block[n_layers - 1]` (last block), all mixers (`wq/wk/wv/wo`), and `M < min_m` (`256^2`)
-    in MXFP8, preserves 100% of `nn.Parameter` IDs / `FP8Linear` classes / `state_dict` keys, and
-    pre-warms constant 2-entry RHT caches on the model device so eval has zero dynamic cache growth.
+    in MXFP8, preserves 100% of `nn.Parameter` IDs / `FP8Linear` classes / `state_dict` keys
+    (attaching `_nvfp4_amax_ring` as a non-persistent `[8, 6]` `int32` buffer), and pre-warms
+    constant 2-entry RHT caches on the model device so eval has zero dynamic cache growth.
     """
     raw = getattr(model, "_orig_mod", model)
     if hasattr(raw, "module") and isinstance(raw.module, nn.Module):
@@ -1583,30 +2639,38 @@ def enable_nvfp4_mlp(
             if dev is None and w1 is not None and hasattr(w1, "weight"):
                 dev = w1.weight.device
             if idx < cutoff and isinstance(w1, FP8Linear) and isinstance(w2, FP8Linear):
+                mlp_dev = w1.weight.device
                 mlp._nvfp4_enabled = True
                 mlp._nvfp4_active = True
                 mlp._nvfp4_min_m = int(min_m)
                 mlp._nvfp4_min_dim = int(min_dim)
                 mlp._nvfp4_use_rht = bool(use_rht)
                 mlp._nvfp4_use_bwd_sr = bool(use_bwd_sr)
+                mlp.register_buffer("_nvfp4_amax_ring", create_nvfp4_amax_ring(mlp_dev), persistent=False)
                 enabled_indices.append(idx)
             else:
                 mlp._nvfp4_enabled = False
                 mlp._nvfp4_active = False
                 skipped_indices.append(idx)
     else:
+        seen: set[int] = set()
         for mod in raw.modules():
             orig = getattr(mod, "_orig_mod", mod)
+            if id(orig) in seen:
+                continue
             if hasattr(orig, "w1") and hasattr(orig, "w2") and getattr(orig, "w3", None) is None:
                 if isinstance(orig.w1, FP8Linear) and isinstance(orig.w2, FP8Linear):
+                    seen.add(id(orig))
+                    mlp_dev = orig.w1.weight.device
                     if dev is None:
-                        dev = orig.w1.weight.device
+                        dev = mlp_dev
                     orig._nvfp4_enabled = True
                     orig._nvfp4_active = True
                     orig._nvfp4_min_m = int(min_m)
                     orig._nvfp4_min_dim = int(min_dim)
                     orig._nvfp4_use_rht = bool(use_rht)
                     orig._nvfp4_use_bwd_sr = bool(use_bwd_sr)
+                    orig.register_buffer("_nvfp4_amax_ring", create_nvfp4_amax_ring(mlp_dev), persistent=False)
                     enabled_indices.append(len(enabled_indices))
 
     if dev is not None and dev.type == "cuda" and use_rht:
@@ -1624,27 +2688,50 @@ def enable_nvfp4_mlp(
 
 
 def set_nvfp4_enabled(model: nn.Module, enabled: bool) -> int:
-    """Toggle `_nvfp4_active` across all NVFP4-enabled MLPs in `model` (`0` class mutations, `0` recompiles)."""
+    """Toggle `_nvfp4_active` across all NVFP4-enabled MLPs in `model` (`0` class mutations, `0` recompiles).
+
+    When re-enabling (`enabled=True`), automatically resets all `_nvfp4_amax_ring` buffers so the next
+    training step re-seeds exact post-RHT amaxes cleanly (e.g. after BF16 cooldown or stage switch).
+    """
     flag = bool(enabled)
     count = 0
+    seen: set[int] = set()
     for mod in model.modules():
         orig = getattr(mod, "_orig_mod", mod)
+        if id(orig) in seen:
+            continue
         if getattr(orig, "_nvfp4_enabled", False):
+            seen.add(id(orig))
             orig._nvfp4_active = flag
             count += 1
+    if flag:
+        reset_nvfp4_amax_rings(model)
     return count
 
 
 __all__ = [
+    "DEFAULT_SITE_HEADROOMS",
     "NVFP4_E2M1_MAX",
     "NVFP4_MAX_PRODUCT",
+    "NVFP4_RING_NUM_SITES",
+    "NVFP4_RING_SLOTS",
     "NVFP4_SCALE_E4M3_MAX",
+    "SITE_A",
+    "SITE_DH",
+    "SITE_DY",
+    "SITE_W1",
+    "SITE_W2",
+    "SITE_X",
     "_HAS_TRITON",
     "_fused_rmsnorm_nvfp4_quant_v1",
+    "_fused_rmsnorm_nvfp4_w6_v1",
     "_nvfp4_quant_dual_auto_sr_v1",
     "_nvfp4_quant_dual_v1",
+    "_nvfp4_rotate_amax_ring_v1",
+    "_nvfp4_single_load_delayed_v1",
     "can_use_fused_add_rmsnorm_nvfp4_mlp",
     "can_use_nvfp4_relu2_mlp",
+    "create_nvfp4_amax_ring",
     "dequantize_nvfp4_reference",
     "enable_nvfp4_mlp",
     "fused_add_rmsnorm_nvfp4_quant",
@@ -1652,7 +2739,11 @@ __all__ = [
     "get_rht16_matrix",
     "get_rht64_block_diag_bf16",
     "is_nvfp4_available",
+    "mark_nvfp4_amax_ring_seeded",
     "nvfp4_relu2_mlp",
+    "nvfp4_single_load_quant_delayed",
+    "reset_nvfp4_amax_ring",
+    "reset_nvfp4_amax_rings",
     "seed_nvfp4_sr_rank",
     "set_nvfp4_enabled",
 ]

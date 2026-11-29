@@ -1444,7 +1444,9 @@ if _HAS_TRITON:
                 else:
                     in_rng = (v_raw >= 0.0) & (v_raw <= 1.0)
                     dv_raw = tl.where(in_rng, dv_h, 0.0)
-                tl.atomic_add(dvis_out_ptr + bt, dv_raw)
+            else:
+                dv_raw = tl.full((), 0.0, tl.float32)
+            tl.store(dvis_out_ptr + bt * H + h, dv_raw)
 
     @triton.jit
     def _gdn2_sal_sqrt_pi_fwd_kernel(
@@ -2690,18 +2692,20 @@ if _HAS_TRITON:
         rgc = raw_g.contiguous()
         vic = vis_in.reshape(B * T).contiguous()
         dg = torch.empty_like(rgc)
-        dvis = (
-            torch.zeros((B * T,), device=rgc.device, dtype=torch.float32)
+        dvis_part = (
+            torch.empty((B * T, H), device=rgc.device, dtype=torch.float32)
             if compute_dvis
             else torch.empty((1,), device=rgc.device, dtype=torch.float32)
         )
         _gdn2_gate_vis_bwd_kernel[(B * T, H)](
-            rgc, vic, da.contiguous(), dsb.contiguous(), dw.contiguous(), dg, dvis,
+            rgc, vic, da.contiguous(), dsb.contiguous(), dw.contiguous(), dg, dvis_part,
             T, H=H, D=D, PIN_T0_VIS=pin_t0_vis, VIS_IS_LOGIT=vis_is_logit,
             COMPUTE_DVIS=compute_dvis, BLOCK_D=triton.next_power_of_2(D), num_warps=4,
         )
         if compute_dvis:
-            dvis = dvis.reshape(vis_in.shape).to(dtype=vis_in.dtype)
+            dvis = dvis_part.sum(dim=-1).reshape(vis_in.shape).to(dtype=vis_in.dtype)
+        else:
+            dvis = dvis_part
         return dg, dvis
 
     class _GDN2GateVisFn(torch.autograd.Function):
@@ -3490,6 +3494,1415 @@ if _HAS_TRITON:
 
     _SECOND_OPT_GDN2_AUTOCAST_LIB = torch.library.Library("second_opt", "IMPL")
     _SECOND_OPT_GDN2_AUTOCAST_LIB.impl("gdn2_core_fwd", _gdn2_core_fwd_autocast_cuda, "AutocastCUDA")
+
+    # ---- Wave-6B (S11) Zero-Intermediate Register-Fused D=128 GDN2 Core ----
+
+    def _w6_select_n_splits(bth: int, n_tiles: int, target_ctas: int = 1024, max_splits: int = 4) -> int:
+        """Choose deterministic split-N count saturating B300 SMs while keeping partial buffers compact."""
+        if n_tiles <= 1:
+            return 1
+        if bth >= target_ctas:
+            return 1
+        want = (target_ctas + bth - 1) // bth
+        return max(1, min(n_tiles, max_splits, want))
+
+    def _w6_select_n_groups(bth: int, n_tiles: int, target_ctas: int = 2048) -> int:
+        """Choose number of token-tile groups per (b, t, h) for zero-reduction readout/KV-bwd kernels."""
+        if n_tiles <= 1:
+            return 1
+        want = max(1, (target_ctas + bth - 1) // bth)
+        return min(n_tiles, want)
+
+    @triton.jit
+    def _gdn2_kv_prep_gu_d128_fwd_kernel(
+        k_ptr,                  # [B, R + T*N, H, 128]
+        v_ptr,                  # [B, R + T*N, H, 128]
+        spi_ptr,                # [B, T, N, H] fp32
+        cos_ptr, sin_ptr,       # [T*N, 64] fp32
+        rstd_k_ptr,             # [B*T*N, H] fp32
+        G_out_ptr,              # [N_SPLITS, B*T*H, 128, 128] (fp32 if N_SPLITS>1 else GEMM_DT)
+        U_out_ptr,              # [N_SPLITS, B*T*H, 128, 128] (fp32 if N_SPLITS>1 else GEMM_DT)
+        sk_b, sk_l, sv_b, sv_l,
+        R, T, N, BTH, n_tiles, n_splits,
+        H: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        USE_ROPE: tl.constexpr,
+        PREC: tl.constexpr,
+        GEMM_DT: tl.constexpr,
+    ):
+        """1-pass fused k_prep + v_prep -> symmetric G, U (D=128), ZERO k_w/v_w HBM."""
+        pid_s = tl.program_id(0).to(tl.int64)
+        bth = tl.program_id(1).to(tl.int64)
+
+        R64 = tl.full((), R, tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        N64 = tl.full((), N, tl.int64)
+        H64 = tl.full((), H, tl.int64)
+        BTH64 = tl.full((), BTH, tl.int64)
+        nt64 = tl.full((), n_tiles, tl.int64)
+        ns64 = tl.full((), n_splits, tl.int64)
+
+        bt = bth // H64
+        h = bth % H64
+        b = bt // T64
+        t = bt % T64
+
+        tiles_per_split = (nt64 + ns64 - 1) // ns64
+        t_start = pid_s * tiles_per_split
+        t_end = tl.minimum(t_start + tiles_per_split, nt64)
+
+        hd = tl.arange(0, 64).to(tl.int64)
+        k_bh_base = b * sk_b + h * 128
+        v_bh_base = b * sv_b + h * 128
+
+        # Symmetric G needs only 3 [64, 64] accumulators (G10 == G01^T).
+        G00 = tl.zeros((64, 64), dtype=tl.float32)
+        G01 = tl.zeros((64, 64), dtype=tl.float32)
+        G11 = tl.zeros((64, 64), dtype=tl.float32)
+        U00 = tl.zeros((64, 64), dtype=tl.float32)
+        U01 = tl.zeros((64, 64), dtype=tl.float32)
+        U10 = tl.zeros((64, 64), dtype=tl.float32)
+        U11 = tl.zeros((64, 64), dtype=tl.float32)
+
+        for tile_idx in range(t_start, t_end):
+            n_offs = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            n_mask = n_offs < N64
+            m2 = n_mask[:, None]
+            tn_offs = t * N64 + n_offs
+            l_offs = R64 + tn_offs
+            btn_offs = bt * N64 + n_offs
+
+            k_base = k_bh_base + l_offs[:, None] * sk_l
+            k1 = tl.load(k_ptr + k_base + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            k2 = tl.load(k_ptr + k_base + 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            spi = tl.load(spi_ptr + btn_offs * H64 + h, mask=n_mask, other=0.0).to(tl.float32)
+
+            sk1 = k1 * tl.sigmoid(k1)
+            sk2 = k2 * tl.sigmoid(k2)
+            rstd_k = 1.0 / tl.maximum(tl.sqrt(tl.sum(sk1 * sk1 + sk2 * sk2, axis=1)), 1e-6)
+            tl.store(rstd_k_ptr + btn_offs * H64 + h, rstd_k, mask=n_mask)
+
+            uk1 = sk1 * rstd_k[:, None]
+            uk2 = sk2 * rstd_k[:, None]
+            if USE_ROPE:
+                cos = tl.load(cos_ptr + tn_offs[:, None] * 64 + hd[None, :], mask=m2, other=1.0).to(tl.float32)
+                sin = tl.load(sin_ptr + tn_offs[:, None] * 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+                rk1 = uk1 * cos - uk2 * sin
+                rk2 = uk1 * sin + uk2 * cos
+            else:
+                rk1, rk2 = uk1, uk2
+
+            kw1 = tl.where(m2, rk1 * spi[:, None], 0.0).to(GEMM_DT)
+            kw2 = tl.where(m2, rk2 * spi[:, None], 0.0).to(GEMM_DT)
+
+            kw1_t = tl.trans(kw1)
+            kw2_t = tl.trans(kw2)
+            G00 = tl.dot(kw1_t, kw1, acc=G00, input_precision=PREC)
+            G01 = tl.dot(kw1_t, kw2, acc=G01, input_precision=PREC)
+            G11 = tl.dot(kw2_t, kw2, acc=G11, input_precision=PREC)
+
+            v_base = v_bh_base + l_offs[:, None] * sv_l
+            v1 = tl.load(v_ptr + v_base + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            v2 = tl.load(v_ptr + v_base + 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            vw1 = tl.where(m2, v1 * spi[:, None], 0.0).to(GEMM_DT)
+            vw2 = tl.where(m2, v2 * spi[:, None], 0.0).to(GEMM_DT)
+
+            U00 = tl.dot(kw1_t, vw1, acc=U00, input_precision=PREC)
+            U01 = tl.dot(kw1_t, vw2, acc=U01, input_precision=PREC)
+            U10 = tl.dot(kw2_t, vw1, acc=U10, input_precision=PREC)
+            U11 = tl.dot(kw2_t, vw2, acc=U11, input_precision=PREC)
+
+        mat_base = (pid_s * BTH64 + bth) * (128 * 128)
+        r0 = hd[:, None] * 128
+        r1 = (hd + 64)[:, None] * 128
+        c0 = hd[None, :]
+        c1 = (hd + 64)[None, :]
+
+        tl.store(G_out_ptr + mat_base + r0 + c0, G00)
+        tl.store(G_out_ptr + mat_base + r0 + c1, G01)
+        tl.store(G_out_ptr + mat_base + r1 + c0, tl.trans(G01))
+        tl.store(G_out_ptr + mat_base + r1 + c1, G11)
+
+        tl.store(U_out_ptr + mat_base + r0 + c0, U00)
+        tl.store(U_out_ptr + mat_base + r0 + c1, U01)
+        tl.store(U_out_ptr + mat_base + r1 + c0, U10)
+        tl.store(U_out_ptr + mat_base + r1 + c1, U11)
+
+    @triton.jit
+    def _gdn2_q_readout_out_norm_skip_d128_fwd_kernel(
+        q_ptr,                  # [B, R + T*N, H, 128]
+        v_ptr,                  # [B, R + T*N, H, 128]
+        S_all_ptr,              # [B, T, H, 128, 128] GEMM_DT
+        w_ptr,                  # [128] fp32
+        ds_ptr,                 # [H] fp32
+        cos_ptr, sin_ptr,       # [T*N, 64] fp32
+        out_ptr,                # [B, R + T*N, H, 128] contiguous (writes spatial at offset R)
+        rstd_q_ptr,             # [B*T*N, H] fp32
+        rstd_o_ptr,             # [B*T*N, H] fp32
+        sq_b, sq_l, sv_b, sv_l, so_b,
+        R, T, N, n_tiles, n_groups,
+        H: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        eps: tl.constexpr,
+        USE_ROPE: tl.constexpr,
+        PREC: tl.constexpr,
+        GEMM_DT: tl.constexpr,
+    ):
+        """1-pass fused q_prep + o_mem=q_f@S_all + out_norm_skip (D=128), ZERO q_f/o_mem HBM."""
+        pid_g = tl.program_id(0).to(tl.int64)
+        bth = tl.program_id(1).to(tl.int64)
+
+        R64 = tl.full((), R, tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        N64 = tl.full((), N, tl.int64)
+        H64 = tl.full((), H, tl.int64)
+        nt64 = tl.full((), n_tiles, tl.int64)
+        ng64 = tl.full((), n_groups, tl.int64)
+
+        bt = bth // H64
+        h = bth % H64
+        b = bt // T64
+        t = bt % T64
+
+        tiles_per_g = (nt64 + ng64 - 1) // ng64
+        t_start = pid_g * tiles_per_g
+        t_end = tl.minimum(t_start + tiles_per_g, nt64)
+
+        hd = tl.arange(0, 64).to(tl.int64)
+        s_base = bth * (128 * 128)
+        r0 = hd[:, None] * 128
+        r1 = (hd + 64)[:, None] * 128
+        c0 = hd[None, :]
+        c1 = (hd + 64)[None, :]
+
+        # Load S_all[b, t, h] (32 KB BF16) ONCE and reuse across all tiles in this CTA.
+        S00 = tl.load(S_all_ptr + s_base + r0 + c0).to(GEMM_DT)
+        S01 = tl.load(S_all_ptr + s_base + r0 + c1).to(GEMM_DT)
+        S10 = tl.load(S_all_ptr + s_base + r1 + c0).to(GEMM_DT)
+        S11 = tl.load(S_all_ptr + s_base + r1 + c1).to(GEMM_DT)
+
+        wn1 = tl.load(w_ptr + hd).to(tl.float32)
+        wn2 = tl.load(w_ptr + 64 + hd).to(tl.float32)
+        ds = tl.load(ds_ptr + h).to(tl.float32)
+
+        q_bh_base = b * sq_b + h * 128
+        v_bh_base = b * sv_b + h * 128
+        o_bh_base = b * so_b + h * 128
+        so_l = H64 * 128
+
+        for tile_idx in range(t_start, t_end):
+            n_offs = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            n_mask = n_offs < N64
+            m2 = n_mask[:, None]
+            tn_offs = t * N64 + n_offs
+            l_offs = R64 + tn_offs
+            btn_offs = bt * N64 + n_offs
+
+            q_base = q_bh_base + l_offs[:, None] * sq_l
+            q1 = tl.load(q_ptr + q_base + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            q2 = tl.load(q_ptr + q_base + 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            sq1 = q1 * tl.sigmoid(q1)
+            sq2 = q2 * tl.sigmoid(q2)
+            rstd_q = 1.0 / tl.maximum(tl.sqrt(tl.sum(sq1 * sq1 + sq2 * sq2, axis=1)), 1e-6)
+            tl.store(rstd_q_ptr + btn_offs * H64 + h, rstd_q, mask=n_mask)
+
+            uq1 = sq1 * rstd_q[:, None]
+            uq2 = sq2 * rstd_q[:, None]
+            if USE_ROPE:
+                cos = tl.load(cos_ptr + tn_offs[:, None] * 64 + hd[None, :], mask=m2, other=1.0).to(tl.float32)
+                sin = tl.load(sin_ptr + tn_offs[:, None] * 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+                rq1 = uq1 * cos - uq2 * sin
+                rq2 = uq1 * sin + uq2 * cos
+            else:
+                rq1, rq2 = uq1, uq2
+
+            rq1_g = tl.where(m2, rq1, 0.0).to(GEMM_DT)
+            rq2_g = tl.where(m2, rq2, 0.0).to(GEMM_DT)
+
+            om1 = tl.dot(rq1_g, S00, input_precision=PREC)
+            om1 = tl.dot(rq2_g, S10, acc=om1, input_precision=PREC).to(GEMM_DT).to(tl.float32)
+            om2 = tl.dot(rq1_g, S01, input_precision=PREC)
+            om2 = tl.dot(rq2_g, S11, acc=om2, input_precision=PREC).to(GEMM_DT).to(tl.float32)
+
+            v_base = v_bh_base + l_offs[:, None] * sv_l
+            v1 = tl.load(v_ptr + v_base + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            v2 = tl.load(v_ptr + v_base + 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+
+            z1 = om1 + ds * v1
+            z2 = om2 + ds * v2
+            rstd_o = tl.math.rsqrt((tl.sum(z1 * z1 + z2 * z2, axis=1)) / 128.0 + eps)
+            tl.store(rstd_o_ptr + btn_offs * H64 + h, rstd_o, mask=n_mask)
+
+            o_base = o_bh_base + l_offs[:, None] * so_l
+            tl.store(out_ptr + o_base + hd[None, :], z1 * rstd_o[:, None] * wn1[None, :], mask=m2)
+            tl.store(out_ptr + o_base + 64 + hd[None, :], z2 * rstd_o[:, None] * wn2[None, :], mask=m2)
+
+    @triton.jit
+    def _gdn2_rope_fwd_128(u, cos, sin, BLOCK_N: tl.constexpr):
+        u1, u2 = tl.split(tl.permute(tl.reshape(u, (BLOCK_N, 2, 64)), (0, 2, 1)))
+        return tl.cat(u1 * cos - u2 * sin, u1 * sin + u2 * cos, can_reorder=False, dim=1)
+
+    @triton.jit
+    def _gdn2_q_readout_out_norm_skip_d128_bwd_bf16_kernel(
+        q_ptr,                  # [B, R + T*N, H, 128]
+        v_ptr,                  # [B, R + T*N, H, 128]
+        S_all_ptr,              # [B, T, H, 128, 128] GEMM_DT
+        w_ptr,                  # [128] fp32
+        ds_ptr,                 # [H] fp32
+        dy_ptr,                 # [B, R + T*N, H, 128]
+        rstd_q_ptr,             # [B*T*N, H] fp32
+        rstd_o_ptr,             # [B*T*N, H] fp32
+        cos_ptr, sin_ptr,       # [T*N, 64] fp32
+        dq_all_ptr,             # [B, R + T*N, H, 128] contiguous (writes spatial at offset R)
+        dv_all_ptr,             # [B, R + T*N, H, 128] contiguous (writes dv_skip at offset R)
+        dS_out_ptr,             # [N_SPLITS, B*T*H, 128, 128]
+        dw_part_ptr,            # [N_SPLITS * B*T*H, 128] fp32
+        dds_part_ptr,           # [N_SPLITS * B*T, H] fp32
+        sq_b, sq_l, sv_b, sv_l, sdy_b, sdy_l, sdq_b, sdv_b,
+        R, T, N, BT, BTH, n_tiles, n_splits,
+        H: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        USE_ROPE: tl.constexpr,
+        PREC: tl.constexpr,
+        GEMM_DT: tl.constexpr,
+    ):
+        """1-pass 0-spill 128-wide TCGen05 Q/readout/out_norm_skip bwd (BF16/FP16, SMEM=80 KiB)."""
+        pid_s = tl.program_id(0).to(tl.int64)
+        bth = tl.program_id(1).to(tl.int64)
+
+        R64 = tl.full((), R, tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        N64 = tl.full((), N, tl.int64)
+        H64 = tl.full((), H, tl.int64)
+        BT64 = tl.full((), BT, tl.int64)
+        BTH64 = tl.full((), BTH, tl.int64)
+        nt64 = tl.full((), n_tiles, tl.int64)
+        ns64 = tl.full((), n_splits, tl.int64)
+
+        bt = bth // H64
+        h = bth % H64
+        b = bt // T64
+        t = bt % T64
+
+        tiles_per_split = (nt64 + ns64 - 1) // ns64
+        t_start = pid_s * tiles_per_split
+        t_end = tl.minimum(t_start + tiles_per_split, nt64)
+
+        d128 = tl.arange(0, 128).to(tl.int64)
+        d64 = tl.arange(0, 64).to(tl.int64)
+        mat_offs = bth * (128 * 128) + d128[:, None] * 128 + d128[None, :]
+        S = tl.load(S_all_ptr + mat_offs).to(GEMM_DT)
+        wn = tl.load(w_ptr + d128).to(tl.float32)
+        ds = tl.load(ds_ptr + h).to(tl.float32)
+
+        dS = tl.zeros((128, 128), dtype=tl.float32)
+        dw_acc = tl.zeros((128,), dtype=tl.float32)
+        dds_acc = tl.zeros((), dtype=tl.float32)
+
+        q_bh_base = b * sq_b + h * 128
+        v_bh_base = b * sv_b + h * 128
+        dy_bh_base = b * sdy_b + h * 128
+        dq_bh_base = b * sdq_b + h * 128
+        dv_bh_base = b * sdv_b + h * 128
+        sd_l = H64 * 128
+
+        for tile_idx in range(t_start, t_end):
+            n_offs = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            n_mask = n_offs < N64
+            m2 = n_mask[:, None]
+            tn_offs = t * N64 + n_offs
+            l_offs = R64 + tn_offs
+            btn_offs = bt * N64 + n_offs
+
+            q_base = q_bh_base + l_offs[:, None] * sq_l
+            q = tl.load(q_ptr + q_base + d128[None, :], mask=m2, other=0.0).to(tl.float32)
+            rstd_q = tl.load(rstd_q_ptr + btn_offs * H64 + h, mask=n_mask, other=0.0).to(tl.float32)
+            uq = (q * tl.sigmoid(q)) * rstd_q[:, None]
+            if USE_ROPE:
+                cos = tl.load(cos_ptr + tn_offs[:, None] * 64 + d64[None, :], mask=m2, other=1.0).to(tl.float32)
+                sin = tl.load(sin_ptr + tn_offs[:, None] * 64 + d64[None, :], mask=m2, other=0.0).to(tl.float32)
+                rq = _gdn2_rope_fwd_128(uq, cos, sin, BLOCK_N=BLOCK_N)
+            else:
+                rq = uq
+            rq_g = tl.where(m2, rq, 0.0).to(GEMM_DT)
+
+            om = tl.dot(rq_g, S, input_precision=PREC).to(GEMM_DT).to(tl.float32)
+
+            v = tl.load(v_ptr + v_bh_base + l_offs[:, None] * sv_l + d128[None, :], mask=m2, other=0.0).to(tl.float32)
+            rstd_o = tl.load(rstd_o_ptr + btn_offs * H64 + h, mask=n_mask, other=0.0).to(tl.float32)
+            zh = (om + ds * v) * rstd_o[:, None]
+            dy = tl.load(dy_ptr + dy_bh_base + l_offs[:, None] * sdy_l + d128[None, :], mask=m2, other=0.0).to(tl.float32)
+            dw_acc += tl.sum(tl.where(m2, dy * zh, 0.0), axis=0)
+            dy_w = dy * wn[None, :]
+            dz = (dy_w - zh * (tl.sum(dy_w * zh, axis=1) / 128.0)[:, None]) * rstd_o[:, None]
+            dds_acc += tl.sum(tl.where(m2, dz * v, 0.0))
+            tl.store(dv_all_ptr + dv_bh_base + l_offs[:, None] * sd_l + d128[None, :], dz * ds, mask=m2)
+
+            dz_g = tl.where(m2, dz, 0.0).to(GEMM_DT)
+            dS = tl.dot(tl.trans(rq_g), dz_g, acc=dS, input_precision=PREC)
+            drq_g = tl.dot(dz_g, tl.trans(S), input_precision=PREC).to(GEMM_DT)
+
+            drq1, drq2 = tl.split(tl.permute(tl.reshape(drq_g.to(tl.float32), (BLOCK_N, 2, 64)), (0, 2, 1)))
+            if USE_ROPE:
+                cos_b = tl.load(cos_ptr + tn_offs[:, None] * 64 + d64[None, :], mask=m2, other=1.0).to(tl.float32)
+                sin_b = tl.load(sin_ptr + tn_offs[:, None] * 64 + d64[None, :], mask=m2, other=0.0).to(tl.float32)
+                duq1 = drq1 * cos_b + drq2 * sin_b
+                duq2 = -drq1 * sin_b + drq2 * cos_b
+            else:
+                duq1, duq2 = drq1, drq2
+
+            q1_b = tl.load(q_ptr + q_base + d64[None, :], mask=m2, other=0.0).to(tl.float32)
+            q2_b = tl.load(q_ptr + q_base + 64 + d64[None, :], mask=m2, other=0.0).to(tl.float32)
+            sig1 = tl.sigmoid(q1_b)
+            sig2 = tl.sigmoid(q2_b)
+            uq1_b = (q1_b * sig1) * rstd_q[:, None]
+            uq2_b = (q2_b * sig2) * rstd_q[:, None]
+            dot_q = tl.where(rstd_q < 999999.0, tl.sum(duq1 * uq1_b + duq2 * uq2_b, axis=1), 0.0)
+            dq_base = dq_bh_base + l_offs[:, None] * sd_l
+            tl.store(
+                dq_all_ptr + dq_base + d64[None, :],
+                ((duq1 - uq1_b * dot_q[:, None]) * rstd_q[:, None]) * (sig1 * (1.0 + q1_b * (1.0 - sig1))),
+                mask=m2,
+            )
+            tl.store(
+                dq_all_ptr + dq_base + 64 + d64[None, :],
+                ((duq2 - uq2_b * dot_q[:, None]) * rstd_q[:, None]) * (sig2 * (1.0 + q2_b * (1.0 - sig2))),
+                mask=m2,
+            )
+
+        out_mat = (pid_s * BTH64 + bth) * (128 * 128) + d128[:, None] * 128 + d128[None, :]
+        tl.store(dS_out_ptr + out_mat, dS)
+        tl.store(dw_part_ptr + (pid_s * BTH64 + bth) * 128 + d128, dw_acc)
+        tl.store(dds_part_ptr + (pid_s * BT64 + bt) * H64 + h, dds_acc)
+
+    @triton.jit
+    def _gdn2_kv_prep_bwd_d128_ortho_bf16_kernel(
+        k_ptr,                  # [B, R + T*N, H, 128]
+        v_ptr,                  # [B, R + T*N, H, 128]
+        spi_ptr,                # [B, T, N, H] fp32
+        rstd_k_ptr,             # [B*T*N, H] fp32
+        cos_ptr, sin_ptr,       # [T*N, 64] fp32
+        dU_ptr,                 # [B, T, H, 128, 128] GEMM_DT
+        dG_sym_ptr,             # [B, T, H, 128, 128] GEMM_DT (symmetric)
+        dv_all_ptr,             # [B, R + T*N, H, 128] contiguous (accumulates in-place at offset R)
+        dk_all_ptr,             # [B, R + T*N, H, 128] contiguous (writes spatial at offset R)
+        dspi_ptr,               # [B, T, N, H] fp32 (written ONCE, zero RMW)
+        sk_b, sk_l, sv_b, sv_l, sdv_b, sdk_b,
+        R, T, N, n_tiles, n_groups,
+        H: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        USE_ROPE: tl.constexpr,
+        PREC: tl.constexpr,
+        GEMM_DT: tl.constexpr,
+    ):
+        """1-pass 128-wide TCGen05 KV/spi bwd using RoPE Orthogonality <dkw, R uk> == <R^T dkw, uk> (SMEM=68 KiB)."""
+        pid_g = tl.program_id(0).to(tl.int64)
+        bth = tl.program_id(1).to(tl.int64)
+
+        R64 = tl.full((), R, tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        N64 = tl.full((), N, tl.int64)
+        H64 = tl.full((), H, tl.int64)
+        nt64 = tl.full((), n_tiles, tl.int64)
+        ng64 = tl.full((), n_groups, tl.int64)
+
+        bt = bth // H64
+        h = bth % H64
+        b = bt // T64
+        t = bt % T64
+
+        tiles_per_g = (nt64 + ng64 - 1) // ng64
+        t_start = pid_g * tiles_per_g
+        t_end = tl.minimum(t_start + tiles_per_g, nt64)
+
+        d128 = tl.arange(0, 128).to(tl.int64)
+        d64 = tl.arange(0, 64).to(tl.int64)
+        mat_offs = bth * (128 * 128) + d128[:, None] * 128 + d128[None, :]
+        dU = tl.load(dU_ptr + mat_offs).to(GEMM_DT)
+        dG = tl.load(dG_sym_ptr + mat_offs).to(GEMM_DT)
+
+        k_bh_base = b * sk_b + h * 128
+        v_bh_base = b * sv_b + h * 128
+        dv_bh_base = b * sdv_b + h * 128
+        dk_bh_base = b * sdk_b + h * 128
+        sd_l = H64 * 128
+
+        for tile_idx in range(t_start, t_end):
+            n_offs = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            n_mask = n_offs < N64
+            m2 = n_mask[:, None]
+            tn_offs = t * N64 + n_offs
+            l_offs = R64 + tn_offs
+            btn_offs = bt * N64 + n_offs
+
+            k_base = k_bh_base + l_offs[:, None] * sk_l
+            k = tl.load(k_ptr + k_base + d128[None, :], mask=m2, other=0.0).to(tl.float32)
+            spi = tl.load(spi_ptr + btn_offs * H64 + h, mask=n_mask, other=0.0).to(tl.float32)
+            rstd_k = tl.load(rstd_k_ptr + btn_offs * H64 + h, mask=n_mask, other=0.0).to(tl.float32)
+            uk = (k * tl.sigmoid(k)) * rstd_k[:, None]
+            if USE_ROPE:
+                cos = tl.load(cos_ptr + tn_offs[:, None] * 64 + d64[None, :], mask=m2, other=1.0).to(tl.float32)
+                sin = tl.load(sin_ptr + tn_offs[:, None] * 64 + d64[None, :], mask=m2, other=0.0).to(tl.float32)
+                rk = _gdn2_rope_fwd_128(uk, cos, sin, BLOCK_N=BLOCK_N)
+            else:
+                rk = uk
+            kw_g = tl.where(m2, rk * spi[:, None], 0.0).to(GEMM_DT)
+
+            dvw_g = tl.dot(kw_g, dU, input_precision=PREC).to(GEMM_DT)
+            v = tl.load(v_ptr + v_bh_base + l_offs[:, None] * sv_l + d128[None, :], mask=m2, other=0.0).to(tl.float32)
+            dspi_v = tl.sum(dvw_g.to(tl.float32) * v, axis=1)
+            vw_g = tl.where(m2, v * spi[:, None], 0.0).to(GEMM_DT)
+            dv_base = dv_bh_base + l_offs[:, None] * sd_l
+            dv_p = tl.load(dv_all_ptr + dv_base + d128[None, :], mask=m2, other=0.0).to(tl.float32)
+            tl.store(dv_all_ptr + dv_base + d128[None, :], dv_p + dvw_g.to(tl.float32) * spi[:, None], mask=m2)
+
+            dkw = tl.dot(kw_g, dG, input_precision=PREC)
+            dkw_g = tl.dot(vw_g, tl.trans(dU), acc=dkw, input_precision=PREC).to(GEMM_DT)
+
+            dkw1, dkw2 = tl.split(tl.permute(tl.reshape(dkw_g.to(tl.float32), (BLOCK_N, 2, 64)), (0, 2, 1)))
+            if USE_ROPE:
+                cos_b = tl.load(cos_ptr + tn_offs[:, None] * 64 + d64[None, :], mask=m2, other=1.0).to(tl.float32)
+                sin_b = tl.load(sin_ptr + tn_offs[:, None] * 64 + d64[None, :], mask=m2, other=0.0).to(tl.float32)
+                dukr1 = dkw1 * cos_b + dkw2 * sin_b
+                dukr2 = -dkw1 * sin_b + dkw2 * cos_b
+            else:
+                dukr1, dukr2 = dkw1, dkw2
+
+            k1_b = tl.load(k_ptr + k_base + d64[None, :], mask=m2, other=0.0).to(tl.float32)
+            k2_b = tl.load(k_ptr + k_base + 64 + d64[None, :], mask=m2, other=0.0).to(tl.float32)
+            sig1 = tl.sigmoid(k1_b)
+            sig2 = tl.sigmoid(k2_b)
+            uk1_b = (k1_b * sig1) * rstd_k[:, None]
+            uk2_b = (k2_b * sig2) * rstd_k[:, None]
+            dspi_k = tl.sum(dukr1 * uk1_b + dukr2 * uk2_b, axis=1)
+            tl.store(dspi_ptr + btn_offs * H64 + h, dspi_v + dspi_k, mask=n_mask)
+
+            dot_k = tl.where(rstd_k < 999999.0, dspi_k * spi, 0.0)
+            dk_base = dk_bh_base + l_offs[:, None] * sd_l
+            tl.store(
+                dk_all_ptr + dk_base + d64[None, :],
+                ((dukr1 * spi[:, None] - uk1_b * dot_k[:, None]) * rstd_k[:, None]) * (sig1 * (1.0 + k1_b * (1.0 - sig1))),
+                mask=m2,
+            )
+            tl.store(
+                dk_all_ptr + dk_base + 64 + d64[None, :],
+                ((dukr2 * spi[:, None] - uk2_b * dot_k[:, None]) * rstd_k[:, None]) * (sig2 * (1.0 + k2_b * (1.0 - sig2))),
+                mask=m2,
+            )
+
+    @triton.jit
+    def _gdn2_q_readout_out_norm_skip_d128_bwd_fp32_kernel(
+        q_ptr,                  # [B, R + T*N, H, 128]
+        v_ptr,                  # [B, R + T*N, H, 128]
+        S_all_ptr,              # [B, T, H, 128, 128] GEMM_DT
+        w_ptr,                  # [128] fp32
+        ds_ptr,                 # [H] fp32
+        dy_ptr,                 # [B, R + T*N, H, 128]
+        rstd_q_ptr,             # [B*T*N, H] fp32
+        rstd_o_ptr,             # [B*T*N, H] fp32
+        cos_ptr, sin_ptr,       # [T*N, 64] fp32
+        dq_all_ptr,             # [B, R + T*N, H, 128] contiguous (writes spatial at offset R)
+        dv_all_ptr,             # [B, R + T*N, H, 128] contiguous (writes dv_skip at offset R)
+        dS_out_ptr,             # [N_SPLITS, B*T*H, 128, 128] (fp32 if N_SPLITS>1 else GEMM_DT)
+        dw_part_ptr,            # [N_SPLITS * B*T*H, 128] fp32
+        dds_part_ptr,           # [N_SPLITS * B*T, H] fp32
+        sq_b, sq_l, sv_b, sv_l, sdy_b, sdy_l, sdq_b, sdv_b,
+        R, T, N, BT, BTH, n_tiles, n_splits,
+        H: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        USE_ROPE: tl.constexpr,
+        PREC: tl.constexpr,
+        GEMM_DT: tl.constexpr,
+    ):
+        """1-pass zero-atomic fused Q/readout/out_norm_skip backward (D=128 FP32, SMEM <= 48 KiB)."""
+        pid_s = tl.program_id(0).to(tl.int64)
+        bth = tl.program_id(1).to(tl.int64)
+
+        R64 = tl.full((), R, tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        N64 = tl.full((), N, tl.int64)
+        H64 = tl.full((), H, tl.int64)
+        BT64 = tl.full((), BT, tl.int64)
+        BTH64 = tl.full((), BTH, tl.int64)
+        nt64 = tl.full((), n_tiles, tl.int64)
+        ns64 = tl.full((), n_splits, tl.int64)
+
+        bt = bth // H64
+        h = bth % H64
+        b = bt // T64
+        t = bt % T64
+
+        tiles_per_split = (nt64 + ns64 - 1) // ns64
+        t_start = pid_s * tiles_per_split
+        t_end = tl.minimum(t_start + tiles_per_split, nt64)
+
+        hd = tl.arange(0, 64).to(tl.int64)
+        s_base = bth * (128 * 128)
+        r0 = hd[:, None] * 128
+        r1 = (hd + 64)[:, None] * 128
+        c0 = hd[None, :]
+        c1 = (hd + 64)[None, :]
+
+        wn1 = tl.load(w_ptr + hd).to(tl.float32)
+        wn2 = tl.load(w_ptr + 64 + hd).to(tl.float32)
+        ds = tl.load(ds_ptr + h).to(tl.float32)
+
+        dS00 = tl.zeros((64, 64), dtype=tl.float32)
+        dS01 = tl.zeros((64, 64), dtype=tl.float32)
+        dS10 = tl.zeros((64, 64), dtype=tl.float32)
+        dS11 = tl.zeros((64, 64), dtype=tl.float32)
+        dw1_acc = tl.zeros((64,), dtype=tl.float32)
+        dw2_acc = tl.zeros((64,), dtype=tl.float32)
+        dds_acc = tl.zeros((), dtype=tl.float32)
+
+        q_bh_base = b * sq_b + h * 128
+        v_bh_base = b * sv_b + h * 128
+        dy_bh_base = b * sdy_b + h * 128
+        dq_bh_base = b * sdq_b + h * 128
+        dv_bh_base = b * sdv_b + h * 128
+        sd_l = H64 * 128
+
+        for tile_idx in range(t_start, t_end):
+            n_offs = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            n_mask = n_offs < N64
+            m2 = n_mask[:, None]
+            tn_offs = t * N64 + n_offs
+            l_offs = R64 + tn_offs
+            btn_offs = bt * N64 + n_offs
+
+            q_base = q_bh_base + l_offs[:, None] * sq_l
+            q1 = tl.load(q_ptr + q_base + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            q2 = tl.load(q_ptr + q_base + 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            rstd_q = tl.load(rstd_q_ptr + btn_offs * H64 + h, mask=n_mask, other=0.0).to(tl.float32)
+            uq1 = (q1 * tl.sigmoid(q1)) * rstd_q[:, None]
+            uq2 = (q2 * tl.sigmoid(q2)) * rstd_q[:, None]
+            if USE_ROPE:
+                cos = tl.load(cos_ptr + tn_offs[:, None] * 64 + hd[None, :], mask=m2, other=1.0).to(tl.float32)
+                sin = tl.load(sin_ptr + tn_offs[:, None] * 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+                rq1 = uq1 * cos - uq2 * sin
+                rq2 = uq1 * sin + uq2 * cos
+            else:
+                rq1, rq2 = uq1, uq2
+
+            rq1_g = tl.where(m2, rq1, 0.0).to(GEMM_DT)
+            rq2_g = tl.where(m2, rq2, 0.0).to(GEMM_DT)
+
+            om1 = tl.dot(rq1_g, tl.load(S_all_ptr + s_base + r0 + c0).to(GEMM_DT), input_precision=PREC)
+            om1 = tl.dot(rq2_g, tl.load(S_all_ptr + s_base + r1 + c0).to(GEMM_DT), acc=om1, input_precision=PREC).to(GEMM_DT).to(tl.float32)
+            om2 = tl.dot(rq1_g, tl.load(S_all_ptr + s_base + r0 + c1).to(GEMM_DT), input_precision=PREC)
+            om2 = tl.dot(rq2_g, tl.load(S_all_ptr + s_base + r1 + c1).to(GEMM_DT), acc=om2, input_precision=PREC).to(GEMM_DT).to(tl.float32)
+
+            v_base = v_bh_base + l_offs[:, None] * sv_l
+            dy_base = dy_bh_base + l_offs[:, None] * sdy_l
+            v1 = tl.load(v_ptr + v_base + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            v2 = tl.load(v_ptr + v_base + 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            dy1 = tl.load(dy_ptr + dy_base + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            dy2 = tl.load(dy_ptr + dy_base + 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            rstd_o = tl.load(rstd_o_ptr + btn_offs * H64 + h, mask=n_mask, other=0.0).to(tl.float32)
+
+            z1 = om1 + ds * v1
+            z2 = om2 + ds * v2
+            zh1 = z1 * rstd_o[:, None]
+            zh2 = z2 * rstd_o[:, None]
+            dw1_acc += tl.sum(tl.where(m2, dy1 * zh1, 0.0), axis=0)
+            dw2_acc += tl.sum(tl.where(m2, dy2 * zh2, 0.0), axis=0)
+
+            wdy1 = dy1 * wn1[None, :]
+            wdy2 = dy2 * wn2[None, :]
+            c_norm = tl.sum(wdy1 * zh1 + wdy2 * zh2, axis=1) / 128.0
+            dz1 = (wdy1 - zh1 * c_norm[:, None]) * rstd_o[:, None]
+            dz2 = (wdy2 - zh2 * c_norm[:, None]) * rstd_o[:, None]
+            dds_acc += tl.sum(tl.where(m2, dz1 * v1 + dz2 * v2, 0.0))
+
+            dv_base = dv_bh_base + l_offs[:, None] * sd_l
+            tl.store(dv_all_ptr + dv_base + hd[None, :], dz1 * ds, mask=m2)
+            tl.store(dv_all_ptr + dv_base + 64 + hd[None, :], dz2 * ds, mask=m2)
+
+            dz1_g = tl.where(m2, dz1, 0.0).to(GEMM_DT)
+            dz2_g = tl.where(m2, dz2, 0.0).to(GEMM_DT)
+            dS00 = tl.dot(tl.trans(rq1_g), dz1_g, acc=dS00, input_precision=PREC)
+            dS01 = tl.dot(tl.trans(rq1_g), dz2_g, acc=dS01, input_precision=PREC)
+            dS10 = tl.dot(tl.trans(rq2_g), dz1_g, acc=dS10, input_precision=PREC)
+            dS11 = tl.dot(tl.trans(rq2_g), dz2_g, acc=dS11, input_precision=PREC)
+
+            drq1 = tl.dot(dz1_g, tl.trans(tl.load(S_all_ptr + s_base + r0 + c0).to(GEMM_DT)), input_precision=PREC)
+            drq1 = tl.dot(dz2_g, tl.trans(tl.load(S_all_ptr + s_base + r0 + c1).to(GEMM_DT)), acc=drq1, input_precision=PREC).to(GEMM_DT).to(tl.float32)
+            drq2 = tl.dot(dz1_g, tl.trans(tl.load(S_all_ptr + s_base + r1 + c0).to(GEMM_DT)), input_precision=PREC)
+            drq2 = tl.dot(dz2_g, tl.trans(tl.load(S_all_ptr + s_base + r1 + c1).to(GEMM_DT)), acc=drq2, input_precision=PREC).to(GEMM_DT).to(tl.float32)
+
+            q1_b = tl.load(q_ptr + q_base + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            q2_b = tl.load(q_ptr + q_base + 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            sig_q1 = tl.sigmoid(q1_b)
+            sig_q2 = tl.sigmoid(q2_b)
+            uq1_b = (q1_b * sig_q1) * rstd_q[:, None]
+            uq2_b = (q2_b * sig_q2) * rstd_q[:, None]
+            if USE_ROPE:
+                cos_b = tl.load(cos_ptr + tn_offs[:, None] * 64 + hd[None, :], mask=m2, other=1.0).to(tl.float32)
+                sin_b = tl.load(sin_ptr + tn_offs[:, None] * 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+                duq1 = drq1 * cos_b + drq2 * sin_b
+                duq2 = -drq1 * sin_b + drq2 * cos_b
+            else:
+                duq1, duq2 = drq1, drq2
+
+            dot_q = tl.where(rstd_q < 999999.0, tl.sum(duq1 * uq1_b + duq2 * uq2_b, axis=1), 0.0)
+            dsq1 = (duq1 - uq1_b * dot_q[:, None]) * rstd_q[:, None]
+            dsq2 = (duq2 - uq2_b * dot_q[:, None]) * rstd_q[:, None]
+            dq1 = dsq1 * (sig_q1 * (1.0 + q1_b * (1.0 - sig_q1)))
+            dq2 = dsq2 * (sig_q2 * (1.0 + q2_b * (1.0 - sig_q2)))
+
+            dq_base = dq_bh_base + l_offs[:, None] * sd_l
+            tl.store(dq_all_ptr + dq_base + hd[None, :], dq1, mask=m2)
+            tl.store(dq_all_ptr + dq_base + 64 + hd[None, :], dq2, mask=m2)
+
+        mat_base = (pid_s * BTH64 + bth) * (128 * 128)
+        tl.store(dS_out_ptr + mat_base + r0 + c0, dS00)
+        tl.store(dS_out_ptr + mat_base + r0 + c1, dS01)
+        tl.store(dS_out_ptr + mat_base + r1 + c0, dS10)
+        tl.store(dS_out_ptr + mat_base + r1 + c1, dS11)
+
+        dw_base = (pid_s * BTH64 + bth) * 128
+        tl.store(dw_part_ptr + dw_base + hd, dw1_acc)
+        tl.store(dw_part_ptr + dw_base + 64 + hd, dw2_acc)
+        tl.store(dds_part_ptr + (pid_s * BT64 + bt) * H64 + h, dds_acc)
+
+    @triton.jit
+    def _gdn2_kv_prep_bwd_d128_ortho_fp32_kernel(
+        k_ptr,                  # [B, R + T*N, H, 128]
+        v_ptr,                  # [B, R + T*N, H, 128]
+        spi_ptr,                # [B, T, N, H] fp32
+        rstd_k_ptr,             # [B*T*N, H] fp32
+        cos_ptr, sin_ptr,       # [T*N, 64] fp32
+        dU_ptr,                 # [B, T, H, 128, 128] GEMM_DT
+        dG_sym_ptr,             # [B, T, H, 128, 128] GEMM_DT (symmetric: dG10 == dG01^T)
+        dv_all_ptr,             # [B, R + T*N, H, 128] contiguous (accumulates in-place at offset R)
+        dk_all_ptr,             # [B, R + T*N, H, 128] contiguous (writes spatial at offset R)
+        dspi_ptr,               # [B, T, N, H] fp32 (written ONCE, zero RMW)
+        sk_b, sk_l, sv_b, sv_l, sdv_b, sdk_b,
+        R, T, N, n_tiles, n_groups,
+        H: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        USE_ROPE: tl.constexpr,
+        PREC: tl.constexpr,
+        GEMM_DT: tl.constexpr,
+    ):
+        """1-pass zero-atomic fused K/V/spi backward (D=128 FP32, SMEM <= 48 KiB)."""
+        pid_g = tl.program_id(0).to(tl.int64)
+        bth = tl.program_id(1).to(tl.int64)
+
+        R64 = tl.full((), R, tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        N64 = tl.full((), N, tl.int64)
+        H64 = tl.full((), H, tl.int64)
+        nt64 = tl.full((), n_tiles, tl.int64)
+        ng64 = tl.full((), n_groups, tl.int64)
+
+        bt = bth // H64
+        h = bth % H64
+        b = bt // T64
+        t = bt % T64
+
+        tiles_per_g = (nt64 + ng64 - 1) // ng64
+        t_start = pid_g * tiles_per_g
+        t_end = tl.minimum(t_start + tiles_per_g, nt64)
+
+        hd = tl.arange(0, 64).to(tl.int64)
+        mat_base = bth * (128 * 128)
+        r0 = hd[:, None] * 128
+        r1 = (hd + 64)[:, None] * 128
+        c0 = hd[None, :]
+        c1 = (hd + 64)[None, :]
+
+        k_bh_base = b * sk_b + h * 128
+        v_bh_base = b * sv_b + h * 128
+        dv_bh_base = b * sdv_b + h * 128
+        dk_bh_base = b * sdk_b + h * 128
+        sd_l = H64 * 128
+
+        for tile_idx in range(t_start, t_end):
+            n_offs = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+            n_mask = n_offs < N64
+            m2 = n_mask[:, None]
+            tn_offs = t * N64 + n_offs
+            l_offs = R64 + tn_offs
+            btn_offs = bt * N64 + n_offs
+
+            k_base = k_bh_base + l_offs[:, None] * sk_l
+            k1 = tl.load(k_ptr + k_base + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            k2 = tl.load(k_ptr + k_base + 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            spi = tl.load(spi_ptr + btn_offs * H64 + h, mask=n_mask, other=0.0).to(tl.float32)
+            rstd_k = tl.load(rstd_k_ptr + btn_offs * H64 + h, mask=n_mask, other=0.0).to(tl.float32)
+
+            sig_k1 = tl.sigmoid(k1)
+            sig_k2 = tl.sigmoid(k2)
+            uk1 = (k1 * sig_k1) * rstd_k[:, None]
+            uk2 = (k2 * sig_k2) * rstd_k[:, None]
+            if USE_ROPE:
+                cos = tl.load(cos_ptr + tn_offs[:, None] * 64 + hd[None, :], mask=m2, other=1.0).to(tl.float32)
+                sin = tl.load(sin_ptr + tn_offs[:, None] * 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+                rk1 = uk1 * cos - uk2 * sin
+                rk2 = uk1 * sin + uk2 * cos
+            else:
+                rk1, rk2 = uk1, uk2
+
+            kw1_g = tl.where(m2, rk1 * spi[:, None], 0.0).to(GEMM_DT)
+            kw2_g = tl.where(m2, rk2 * spi[:, None], 0.0).to(GEMM_DT)
+
+            dvw1 = tl.dot(kw1_g, tl.load(dU_ptr + mat_base + r0 + c0).to(GEMM_DT), input_precision=PREC)
+            dvw1 = tl.dot(kw2_g, tl.load(dU_ptr + mat_base + r1 + c0).to(GEMM_DT), acc=dvw1, input_precision=PREC).to(GEMM_DT).to(tl.float32)
+            dvw2 = tl.dot(kw1_g, tl.load(dU_ptr + mat_base + r0 + c1).to(GEMM_DT), input_precision=PREC)
+            dvw2 = tl.dot(kw2_g, tl.load(dU_ptr + mat_base + r1 + c1).to(GEMM_DT), acc=dvw2, input_precision=PREC).to(GEMM_DT).to(tl.float32)
+
+            v_base = v_bh_base + l_offs[:, None] * sv_l
+            v1 = tl.load(v_ptr + v_base + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            v2 = tl.load(v_ptr + v_base + 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            dspi_v = tl.sum(dvw1 * v1 + dvw2 * v2, axis=1)
+            vw1_g = tl.where(m2, v1 * spi[:, None], 0.0).to(GEMM_DT)
+            vw2_g = tl.where(m2, v2 * spi[:, None], 0.0).to(GEMM_DT)
+
+            dv_base = dv_bh_base + l_offs[:, None] * sd_l
+            dv1_p = tl.load(dv_all_ptr + dv_base + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            dv2_p = tl.load(dv_all_ptr + dv_base + 64 + hd[None, :], mask=m2, other=0.0).to(tl.float32)
+            tl.store(dv_all_ptr + dv_base + hd[None, :], dv1_p + dvw1 * spi[:, None], mask=m2)
+            tl.store(dv_all_ptr + dv_base + 64 + hd[None, :], dv2_p + dvw2 * spi[:, None], mask=m2)
+
+            dkw1 = tl.dot(kw1_g, tl.load(dG_sym_ptr + mat_base + r0 + c0).to(GEMM_DT), input_precision=PREC)
+            dkw1 = tl.dot(kw2_g, tl.load(dG_sym_ptr + mat_base + r1 + c0).to(GEMM_DT), acc=dkw1, input_precision=PREC)
+            dkw1 = tl.dot(vw1_g, tl.trans(tl.load(dU_ptr + mat_base + r0 + c0).to(GEMM_DT)), acc=dkw1, input_precision=PREC)
+            dkw1 = tl.dot(vw2_g, tl.trans(tl.load(dU_ptr + mat_base + r0 + c1).to(GEMM_DT)), acc=dkw1, input_precision=PREC)
+
+            dkw2 = tl.dot(kw1_g, tl.load(dG_sym_ptr + mat_base + r0 + c1).to(GEMM_DT), input_precision=PREC)
+            dkw2 = tl.dot(kw2_g, tl.load(dG_sym_ptr + mat_base + r1 + c1).to(GEMM_DT), acc=dkw2, input_precision=PREC)
+            dkw2 = tl.dot(vw1_g, tl.trans(tl.load(dU_ptr + mat_base + r1 + c0).to(GEMM_DT)), acc=dkw2, input_precision=PREC)
+            dkw2 = tl.dot(vw2_g, tl.trans(tl.load(dU_ptr + mat_base + r1 + c1).to(GEMM_DT)), acc=dkw2, input_precision=PREC)
+
+            dspi_tot = dspi_v + tl.sum(dkw1 * rk1 + dkw2 * rk2, axis=1)
+            tl.store(dspi_ptr + btn_offs * H64 + h, dspi_tot, mask=n_mask)
+
+            drk1 = dkw1 * spi[:, None]
+            drk2 = dkw2 * spi[:, None]
+            if USE_ROPE:
+                duk1 = drk1 * cos + drk2 * sin
+                duk2 = -drk1 * sin + drk2 * cos
+            else:
+                duk1, duk2 = drk1, drk2
+
+            dot_k = tl.where(rstd_k < 999999.0, tl.sum(duk1 * uk1 + duk2 * uk2, axis=1), 0.0)
+            dsk1 = (duk1 - uk1 * dot_k[:, None]) * rstd_k[:, None]
+            dsk2 = (duk2 - uk2 * dot_k[:, None]) * rstd_k[:, None]
+            dk1 = dsk1 * (sig_k1 * (1.0 + k1 * (1.0 - sig_k1)))
+            dk2 = dsk2 * (sig_k2 * (1.0 + k2 * (1.0 - sig_k2)))
+
+            dk_base = dk_bh_base + l_offs[:, None] * sd_l
+            tl.store(dk_all_ptr + dk_base + hd[None, :], dk1, mask=m2)
+            tl.store(dk_all_ptr + dk_base + 64 + hd[None, :], dk2, mask=m2)
+
+    def _gdn2_core_w6_fwd_impl(
+        q_all: torch.Tensor,
+        k_all: torch.Tensor,
+        v_all: torch.Tensor,
+        sqrt_pi: torch.Tensor,
+        a_t: torch.Tensor,
+        sb_t: torch.Tensor,
+        w_t: torch.Tensor,
+        o_norm_w: torch.Tensor,
+        d_skip: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        init_state: torch.Tensor,
+        has_init: bool,
+        R: int,
+        T: int,
+        N: int,
+        n_fwd_heads: int,
+        use_rope: bool,
+        rms_norm_eps: float,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+    ]:
+        B, L, H, D = q_all.shape
+        if (not _HAS_TRITON) or (not q_all.is_cuda) or (D != 128) or (N == 0) or (T == 0) or (B == 0):
+            return _gdn2_core_fwd_impl(
+                q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
+                has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+            )
+
+        dev = q_all.device
+        if q_all.is_cuda and torch.is_autocast_enabled("cuda"):
+            gemm_dtype = torch.get_autocast_dtype("cuda")
+        else:
+            gemm_dtype = q_all.dtype
+
+        inner_ok = lambda t: (t.stride(3) == 1 and t.stride(2) == 128)
+        qc = q_all if inner_ok(q_all) else q_all.contiguous()
+        kc = k_all if inner_ok(k_all) else k_all.contiguous()
+        vc = v_all if inner_ok(v_all) else v_all.contiguous()
+        spic = sqrt_pi.float().contiguous()
+        cosc = cos.float().contiguous()
+        sinc = sin.float().contiguous()
+        ac = a_t.float().contiguous()
+        sbc = sb_t.float().contiguous()
+        wc = w_t.float().contiguous()
+        onw_f = o_norm_w.float().contiguous()
+        ds_f = d_skip.float().contiguous()
+
+        prec = _dot_prec(gemm_dtype)
+        g_dt = _triton_dtype(gemm_dtype)
+        BTH = B * T * H
+        is_low_prec = gemm_dtype != torch.float32
+        bn_kv_fwd = 64 if is_low_prec else 32
+        stg_kv_fwd = 2 if is_low_prec else 1
+        n_tiles_kv = triton.cdiv(N, bn_kv_fwd)
+
+        # 1. Zero-intermediate KV prep -> symmetric G, U + rstd_k (ZERO k_w / v_w HBM)
+        rstd_k = torch.empty((B * T * N, H), device=dev, dtype=torch.float32)
+        n_splits_gu = _w6_select_n_splits(BTH, n_tiles_kv, target_ctas=256, max_splits=4)
+        if n_splits_gu == 1:
+            G = torch.empty((B, T, H, 128, 128), device=dev, dtype=gemm_dtype)
+            U = torch.empty((B, T, H, 128, 128), device=dev, dtype=gemm_dtype)
+            _gdn2_kv_prep_gu_d128_fwd_kernel[(1, BTH)](
+                kc, vc, spic, cosc, sinc, rstd_k, G, U,
+                kc.stride(0), kc.stride(1), vc.stride(0), vc.stride(1),
+                R, T, N, BTH, n_tiles_kv, 1,
+                H=H, BLOCK_N=bn_kv_fwd, USE_ROPE=use_rope, PREC=prec, GEMM_DT=g_dt,
+                num_warps=8, num_stages=stg_kv_fwd,
+            )
+        else:
+            G_part = torch.empty((n_splits_gu, B, T, H, 128, 128), device=dev, dtype=torch.float32)
+            U_part = torch.empty((n_splits_gu, B, T, H, 128, 128), device=dev, dtype=torch.float32)
+            _gdn2_kv_prep_gu_d128_fwd_kernel[(n_splits_gu, BTH)](
+                kc, vc, spic, cosc, sinc, rstd_k, G_part, U_part,
+                kc.stride(0), kc.stride(1), vc.stride(0), vc.stride(1),
+                R, T, N, BTH, n_tiles_kv, n_splits_gu,
+                H=H, BLOCK_N=bn_kv_fwd, USE_ROPE=use_rope, PREC=prec, GEMM_DT=g_dt,
+                num_warps=8, num_stages=stg_kv_fwd,
+            )
+            G = G_part.sum(dim=0).to(dtype=gemm_dtype)
+            U = U_part.sum(dim=0).to(dtype=gemm_dtype)
+            del G_part, U_part
+
+        # 2. Prefix init_state seeding (reuses native _gdn2_prefix_s_pre_fwd_kernel)
+        eff_has_init = has_init or (R > 0)
+        if R > 0:
+            if R <= 32:
+                eff_init = torch.empty((B, H, 128, 128), device=dev, dtype=torch.float32)
+                R_PAD = 16 if R <= 16 else 32
+                BLOCK_C = 32
+                init_arg_k = init_state.float().contiguous() if has_init else eff_init
+                _gdn2_prefix_s_pre_fwd_kernel[(128 // BLOCK_C, B * H)](
+                    kc, vc, init_arg_k, eff_init,
+                    kc.stride(0), kc.stride(1), vc.stride(0), vc.stride(1), R,
+                    H=H, D=128, R_PAD=R_PAD, BLOCK_C=BLOCK_C,
+                    HAS_INIT=has_init, GEMM_DT=g_dt, num_warps=4,
+                )
+            else:
+                with torch.no_grad():
+                    kp_raw = kc[:, :R].float()
+                    kp_norm = F.normalize(F.silu(kp_raw), p=2.0, dim=-1, eps=1e-6).to(dtype=gemm_dtype)
+                    kp = kp_norm.permute(0, 2, 1, 3)
+                    vp_f = vc[:, :R].to(dtype=gemm_dtype).permute(0, 2, 1, 3).float()
+                    s_pre = torch.matmul(kp.float().transpose(-1, -2), vp_f) / float(R)
+                    eff_init = (init_state.float() + s_pre) if has_init else s_pre
+        elif has_init:
+            eff_init = init_state.float().contiguous()
+        else:
+            eff_init = torch.empty((1,), device=dev, dtype=torch.float32)
+
+        # 3. Native bidirectional WY state scan (D=128)
+        S_all = torch.empty((B, T, H, 128, 128), device=dev, dtype=gemm_dtype)
+        S_final = torch.empty((B, H, 128, 128), device=dev, dtype=torch.float32)
+        BLOCK_N_SCAN = 32
+        _gdn2_state_scan_fwd_d128_kernel[(4, B * H)](
+            G, U, ac, sbc, wc, eff_init, S_all, S_final,
+            T, H, int(n_fwd_heads), HAS_INIT=eff_has_init, BLOCK_N=BLOCK_N_SCAN, PREC=prec, num_warps=4,
+        )
+
+        # 4. Zero-intermediate Q prep + readout + out_norm_skip (ZERO q_f / o_mem HBM)
+        out_4d = torch.empty((B, L, H, 128), device=dev, dtype=gemm_dtype)
+        if R > 0:
+            if R <= 32:
+                R_PAD = 16 if R <= 16 else 32
+                _gdn2_prefix_readout_fwd_kernel[(B * H,)](
+                    qc, vc, S_final, onw_f, ds_f, out_4d,
+                    qc.stride(0), qc.stride(1), vc.stride(0), vc.stride(1), out_4d.stride(0), R,
+                    H=H, HALF_D=64, R_PAD=R_PAD, eps=rms_norm_eps,
+                    PREC=prec, GEMM_DT=g_dt, num_warps=4,
+                )
+            else:
+                with torch.no_grad():
+                    qp_raw = qc[:, :R].float()
+                    qp_norm = F.normalize(F.silu(qp_raw), p=2.0, dim=-1, eps=1e-6).to(dtype=gemm_dtype)
+                    qp = qp_norm.permute(0, 2, 1, 3)
+                    vp = vc[:, :R].to(dtype=gemm_dtype).permute(0, 2, 1, 3)
+                    o_pre_mem = torch.matmul(qp, S_final.to(dtype=gemm_dtype))
+                    z_pre = o_pre_mem.float() + ds_f.view(1, H, 1, 1) * vp.float()
+                    rstd_pre = torch.rsqrt(z_pre.square().mean(dim=-1, keepdim=True) + rms_norm_eps)
+                    o_pre_4d = (z_pre * rstd_pre * onw_f).to(dtype=gemm_dtype).permute(0, 2, 1, 3)
+                    out_4d[:, :R].copy_(o_pre_4d)
+
+        rstd_q = torch.empty((B * T * N, H), device=dev, dtype=torch.float32)
+        rstd_o = torch.empty((B * T * N, H), device=dev, dtype=torch.float32)
+        bn_q_fwd = 64 if gemm_dtype != torch.float32 else 32
+        n_tiles_qf = triton.cdiv(N, bn_q_fwd)
+        n_groups_q = _w6_select_n_groups(BTH, n_tiles_qf, target_ctas=2048)
+        _gdn2_q_readout_out_norm_skip_d128_fwd_kernel[(n_groups_q, BTH)](
+            qc, vc, S_all, onw_f, ds_f, cosc, sinc, out_4d, rstd_q, rstd_o,
+            qc.stride(0), qc.stride(1), vc.stride(0), vc.stride(1), out_4d.stride(0),
+            R, T, N, n_tiles_qf, n_groups_q,
+            H=H, BLOCK_N=bn_q_fwd, eps=rms_norm_eps, USE_ROPE=use_rope, PREC=prec, GEMM_DT=g_dt,
+            num_warps=8, num_stages=1,
+        )
+        return out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init
+
+    def _gdn2_core_w6_bwd_impl(
+        dy_4d: torch.Tensor,
+        dS_fin_ext: torch.Tensor,
+        has_dS_fin_ext: bool,
+        q_all: torch.Tensor,
+        k_all: torch.Tensor,
+        v_all: torch.Tensor,
+        sqrt_pi: torch.Tensor,
+        a_t: torch.Tensor,
+        sb_t: torch.Tensor,
+        w_t: torch.Tensor,
+        o_norm_w: torch.Tensor,
+        d_skip: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        rstd_q: torch.Tensor,
+        rstd_k: torch.Tensor,
+        G: torch.Tensor,
+        U: torch.Tensor,
+        S_all: torch.Tensor,
+        S_final: torch.Tensor,
+        rstd_o: torch.Tensor,
+        eff_init: torch.Tensor,
+        has_init: bool,
+        R: int,
+        T: int,
+        N: int,
+        n_fwd_heads: int,
+        use_rope: bool,
+        rms_norm_eps: float,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+    ]:
+        B, L, H, D = q_all.shape
+        if (not _HAS_TRITON) or (not q_all.is_cuda) or (D != 128) or (N == 0) or (T == 0) or (B == 0):
+            return _gdn2_core_bwd_impl(
+                dy_4d, dS_fin_ext, has_dS_fin_ext,
+                q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+                rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+                has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+            )
+
+        BT = B * T
+        BTH = BT * H
+        dev = q_all.device
+        gemm_dtype = G.dtype
+        prec = _dot_prec(gemm_dtype)
+        g_dt = _triton_dtype(gemm_dtype)
+        is_low_prec = gemm_dtype != torch.float32
+        bn_q_bwd = 64 if (is_low_prec and BTH >= 1024) else 32
+        n_tiles_qb = triton.cdiv(N, bn_q_bwd)
+
+        inner_ok = lambda t: (t.stride(3) == 1 and t.stride(2) == 128)
+        qc = q_all if inner_ok(q_all) else q_all.contiguous()
+        kc = k_all if inner_ok(k_all) else k_all.contiguous()
+        vc = v_all if inner_ok(v_all) else v_all.contiguous()
+        dyc = dy_4d if inner_ok(dy_4d) else dy_4d.contiguous()
+        spic = sqrt_pi.float().contiguous()
+        cosc = cos.float().contiguous()
+        sinc = sin.float().contiguous()
+        ac = a_t.float().contiguous()
+        sbc = sb_t.float().contiguous()
+        wc = w_t.float().contiguous()
+        onw_f = o_norm_w.float().contiguous()
+        ds_f = d_skip.float().contiguous()
+        Gc = G.contiguous()
+        Uc = U.contiguous()
+        Sc = S_all.contiguous()
+        Sf_c = S_final.contiguous()
+
+        # 1. Single-pass fused Q + Readout + out_norm_skip backward (ZERO q_f / o_mem / dom / dq_f HBM)
+        q_bwd_kernel = (
+            _gdn2_q_readout_out_norm_skip_d128_bwd_bf16_kernel
+            if is_low_prec
+            else _gdn2_q_readout_out_norm_skip_d128_bwd_fp32_kernel
+        )
+        q_bwd_nw = (8 if BTH >= 1024 else 4) if is_low_prec else 8
+        dq_all = torch.empty((B, L, H, 128), device=dev, dtype=q_all.dtype)
+        dv_all = torch.empty((B, L, H, 128), device=dev, dtype=v_all.dtype)
+        n_splits_q = _w6_select_n_splits(BTH, n_tiles_qb, target_ctas=256, max_splits=4)
+        dw_part = torch.empty((n_splits_q * BTH, 128), device=dev, dtype=torch.float32)
+        dds_part = torch.empty((n_splits_q * BT, H), device=dev, dtype=torch.float32)
+
+        if n_splits_q == 1:
+            dS_all = torch.empty((B, T, H, 128, 128), device=dev, dtype=gemm_dtype)
+            q_bwd_kernel[(1, BTH)](
+                qc, vc, Sc, onw_f, ds_f, dyc, rstd_q, rstd_o, cosc, sinc,
+                dq_all, dv_all, dS_all, dw_part, dds_part,
+                qc.stride(0), qc.stride(1), vc.stride(0), vc.stride(1),
+                dyc.stride(0), dyc.stride(1), dq_all.stride(0), dv_all.stride(0),
+                R, T, N, BT, BTH, n_tiles_qb, 1,
+                H=H, BLOCK_N=bn_q_bwd, USE_ROPE=use_rope, PREC=prec, GEMM_DT=g_dt,
+                num_warps=q_bwd_nw, num_stages=1,
+            )
+        else:
+            dS_part = torch.empty((n_splits_q, B, T, H, 128, 128), device=dev, dtype=torch.float32)
+            q_bwd_kernel[(n_splits_q, BTH)](
+                qc, vc, Sc, onw_f, ds_f, dyc, rstd_q, rstd_o, cosc, sinc,
+                dq_all, dv_all, dS_part, dw_part, dds_part,
+                qc.stride(0), qc.stride(1), vc.stride(0), vc.stride(1),
+                dyc.stride(0), dyc.stride(1), dq_all.stride(0), dv_all.stride(0),
+                R, T, N, BT, BTH, n_tiles_qb, n_splits_q,
+                H=H, BLOCK_N=bn_q_bwd, USE_ROPE=use_rope, PREC=prec, GEMM_DT=g_dt,
+                num_warps=q_bwd_nw, num_stages=1,
+            )
+            dS_all = dS_part.sum(dim=0).to(dtype=gemm_dtype)
+            del dS_part
+
+        d_o_norm_w = dw_part.sum(dim=0)
+        d_d_skip = dds_part.sum(dim=0)
+        del dw_part, dds_part
+
+        # 2. Prefix readout backward (writes dq_all[:, :R] and dS_fin_tot directly)
+        if R > 0:
+            if R <= 32:
+                R_PAD = 16 if R <= 16 else 32
+                dv_pre_skip = torch.empty((B, R, H, 128), device=dev, dtype=torch.float32)
+                dS_fin_tot = torch.empty((B, H, 128, 128), device=dev, dtype=torch.float32)
+                dw_pre_part = torch.empty((B * H, 128), device=dev, dtype=torch.float32)
+                dds_pre_part = torch.empty((B, H), device=dev, dtype=torch.float32)
+                dsf_ext_arg = dS_fin_ext.float().contiguous() if has_dS_fin_ext else dS_fin_tot
+                _gdn2_prefix_readout_bwd_kernel[(B * H,)](
+                    qc, vc, Sf_c, onw_f, ds_f, dyc, dsf_ext_arg,
+                    dq_all, dv_pre_skip, dS_fin_tot, dw_pre_part, dds_pre_part,
+                    qc.stride(0), qc.stride(1), vc.stride(0), vc.stride(1),
+                    dyc.stride(0), dyc.stride(1), dq_all.stride(0), R,
+                    H=H, HALF_D=64, R_PAD=R_PAD, eps=rms_norm_eps,
+                    HAS_DSF_EXT=has_dS_fin_ext, PREC=prec, GEMM_DT=g_dt, num_warps=4,
+                )
+                d_o_norm_w = d_o_norm_w + dw_pre_part.sum(dim=0)
+                d_d_skip = d_d_skip + dds_pre_part.sum(dim=0)
+                del dw_pre_part, dds_pre_part
+            else:
+                qp_raw = qc[:, :R].float()
+                vp_raw = vc[:, :R].to(dtype=gemm_dtype)
+                qp_norm = F.normalize(F.silu(qp_raw), p=2.0, dim=-1, eps=1e-6).to(dtype=gemm_dtype)
+                qp = qp_norm.permute(0, 2, 1, 3)
+                vp = vp_raw.permute(0, 2, 1, 3)
+                sf_g = Sf_c.to(dtype=gemm_dtype)
+                o_pre_mem = torch.matmul(qp, sf_g)
+                z_pre = o_pre_mem.float() + ds_f.view(1, H, 1, 1) * vp.float()
+                rstd_pre = torch.rsqrt(z_pre.square().mean(dim=-1, keepdim=True) + rms_norm_eps)
+                zh_pre = z_pre * rstd_pre
+
+                dy_pre = dyc[:, :R].permute(0, 2, 1, 3).float()
+                dw_pre = (dy_pre * zh_pre).sum(dim=(0, 1, 2))
+                wdy_pre = dy_pre * onw_f
+                dz_pre = (wdy_pre - zh_pre * (wdy_pre * zh_pre).mean(dim=-1, keepdim=True)) * rstd_pre
+                dds_pre = (dz_pre * vp.float()).sum(dim=(0, 2, 3))
+                dv_pre_skip = (dz_pre * ds_f.view(1, H, 1, 1)).permute(0, 2, 1, 3)
+
+                dz_pre_g = dz_pre.to(dtype=gemm_dtype)
+                dqp_perm = torch.matmul(dz_pre_g, sf_g.transpose(-1, -2)).float()
+                dS_fin_pre = torch.matmul(qp.transpose(-1, -2), dz_pre_g).float()
+                dq_pre = _silu_l2norm_bwd_fp32(qp_raw, dqp_perm.permute(0, 2, 1, 3))
+
+                dq_all[:, :R].copy_(dq_pre.to(dtype=q_all.dtype))
+                d_o_norm_w = d_o_norm_w + dw_pre
+                d_d_skip = d_d_skip + dds_pre
+                dS_fin_tot = (dS_fin_pre + dS_fin_ext.float()) if has_dS_fin_ext else dS_fin_pre
+            has_ds_fin_scan = True
+        else:
+            dv_pre_skip = None
+            dS_fin_tot = dS_fin_ext.float().contiguous() if has_dS_fin_ext else torch.empty((1,), device=dev, dtype=torch.float32)
+            has_ds_fin_scan = has_dS_fin_ext
+
+        # 3. Native bidirectional WY state scan backward (D=128)
+        eff_has_init = has_init or (R > 0)
+        BLOCK_N_SCAN = 32
+        n_col_tiles = 4
+
+        dU = torch.empty_like(Uc)
+        P = torch.empty((B, T, H, 128, 128), device=dev, dtype=gemm_dtype)
+        X = torch.empty((B, T, H, 128, 128), device=dev, dtype=gemm_dtype)
+        da_part = torch.empty((B, T, H, n_col_tiles, 128), device=dev, dtype=torch.float32)
+        dsb_part = torch.empty((B, T, H, n_col_tiles, 128), device=dev, dtype=torch.float32)
+        dw = torch.empty((B, T, H, 128), device=dev, dtype=torch.float32)
+        d_eff_init = (
+            torch.empty((B, H, 128, 128), device=dev, dtype=torch.float32)
+            if eff_has_init
+            else torch.empty((1,), device=dev, dtype=torch.float32)
+        )
+
+        _gdn2_state_scan_bwd_d128_kernel[(n_col_tiles, B * H)](
+            Gc, Uc, ac, sbc, wc, eff_init, Sc, dS_all, dS_fin_tot,
+            dU, P, X, da_part, dsb_part, dw, d_eff_init,
+            T, H, int(n_fwd_heads), HAS_INIT=eff_has_init, HAS_DS_FIN=has_ds_fin_scan,
+            N_COL_TILES=n_col_tiles, BLOCK_N=BLOCK_N_SCAN, PREC=prec, num_warps=4,
+        )
+        del dS_all, dS_fin_tot
+
+        dG_3d = torch.bmm(P.reshape(BTH, 128, 128), X.reshape(BTH, 128, 128).transpose(-1, -2)).to(dtype=gemm_dtype)
+        del P, X
+        dG_sym = -(dG_3d + dG_3d.transpose(-1, -2)).contiguous()
+        del dG_3d
+        da = da_part.sum(dim=-2)
+        dsb = dsb_part.sum(dim=-2)
+        del da_part, dsb_part
+
+        # 4. Single-pass fused K + V + spi backward (ZERO k_w / buf_3d / dk_w HBM, ZERO dspi RMW)
+        dk_all = torch.empty((B, L, H, 128), device=dev, dtype=k_all.dtype)
+        dspi = torch.empty((B, T, N, H), device=dev, dtype=torch.float32)
+        kv_bwd_kernel = (
+            _gdn2_kv_prep_bwd_d128_ortho_bf16_kernel
+            if is_low_prec
+            else _gdn2_kv_prep_bwd_d128_ortho_fp32_kernel
+        )
+        bn_kv_bwd = 64 if is_low_prec else 32
+        kv_bwd_nw = 4 if is_low_prec else 8
+        n_tiles_kvb = triton.cdiv(N, bn_kv_bwd)
+        n_groups_kv = _w6_select_n_groups(BTH, n_tiles_kvb, target_ctas=2048)
+        kv_bwd_kernel[(n_groups_kv, BTH)](
+            kc, vc, spic, rstd_k, cosc, sinc, dU, dG_sym,
+            dv_all, dk_all, dspi,
+            kc.stride(0), kc.stride(1), vc.stride(0), vc.stride(1), dv_all.stride(0), dk_all.stride(0),
+            R, T, N, n_tiles_kvb, n_groups_kv,
+            H=H, BLOCK_N=bn_kv_bwd, USE_ROPE=use_rope, PREC=prec, GEMM_DT=g_dt,
+            num_warps=kv_bwd_nw, num_stages=1,
+        )
+        del dU, dG_sym
+
+        # 5. Prefix s_pre backward (writes dk_all[:, :R] and dv_all[:, :R] directly)
+        if R > 0:
+            assert dv_pre_skip is not None
+            if R <= 32:
+                R_PAD = 16 if R <= 16 else 32
+                _gdn2_prefix_s_pre_bwd_kernel[(B * H,)](
+                    kc, vc, d_eff_init, dv_pre_skip, dk_all, dv_all,
+                    kc.stride(0), kc.stride(1), vc.stride(0), vc.stride(1),
+                    dk_all.stride(0), dv_all.stride(0), R,
+                    H=H, HALF_D=64, R_PAD=R_PAD, GEMM_DT=g_dt, num_warps=4,
+                )
+            else:
+                kp_raw = kc[:, :R].float()
+                kp_norm = F.normalize(F.silu(kp_raw), p=2.0, dim=-1, eps=1e-6).to(dtype=gemm_dtype)
+                kp_f = kp_norm.permute(0, 2, 1, 3).float()
+                vp_f = vc[:, :R].to(dtype=gemm_dtype).permute(0, 2, 1, 3).float()
+                d_s_pre = d_eff_init * (1.0 / float(R))
+                dkp_perm = torch.matmul(vp_f, d_s_pre.transpose(-1, -2))
+                dvp_init = torch.matmul(kp_f, d_s_pre).permute(0, 2, 1, 3)
+                dk_pre = _silu_l2norm_bwd_fp32(kp_raw, dkp_perm.permute(0, 2, 1, 3))
+                dk_all[:, :R].copy_(dk_pre.to(dtype=k_all.dtype))
+                dv_all[:, :R].copy_((dv_pre_skip + dvp_init).to(dtype=v_all.dtype))
+
+        d_init_out = d_eff_init if has_init else torch.empty((1,), device=dev, dtype=torch.float32)
+        return (
+            dq_all,
+            dk_all,
+            dv_all,
+            dspi,
+            da,
+            dsb,
+            dw,
+            d_o_norm_w.to(dtype=o_norm_w.dtype),
+            d_d_skip.to(dtype=d_skip.dtype),
+            d_init_out,
+        )
+
+    class _GDN2CoreWave6Fn(torch.autograd.Function):
+        @staticmethod
+        def forward(
+            ctx: Any,
+            q_all: torch.Tensor, k_all: torch.Tensor, v_all: torch.Tensor,
+            sqrt_pi: torch.Tensor, a_t: torch.Tensor, sb_t: torch.Tensor, w_t: torch.Tensor,
+            o_norm_w: torch.Tensor, d_skip: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+            init_state: torch.Tensor, has_init: bool,
+            R: int, T: int, N: int, n_fwd_heads: int, use_rope: bool, rms_norm_eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init = _gdn2_core_w6_fwd_impl(
+                q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
+                has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+            )
+            ctx.save_for_backward(
+                q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+                rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+            )
+            ctx.meta = (has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps)
+            return out_4d, S_final
+
+        @staticmethod
+        def backward(ctx: Any, dy_4d: torch.Tensor | None, dS_fin: torch.Tensor | None):
+            (
+                q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+                rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+            ) = ctx.saved_tensors
+            has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps = ctx.meta
+            dy_arg = dy_4d if dy_4d is not None else torch.zeros(q_all.shape, device=q_all.device, dtype=G.dtype)
+            has_dsf = dS_fin is not None
+            dsf_arg = dS_fin if has_dsf else torch.empty((1,), device=q_all.device, dtype=torch.float32)
+            dq, dk, dv, dspi, da, dsb, dw, donw, dds, d_init = _gdn2_core_w6_bwd_impl(
+                dy_arg, dsf_arg, has_dsf,
+                q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+                rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+                has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+            )
+            return (
+                dq, dk, dv, dspi, da, dsb, dw, donw, dds, None, None,
+                (d_init if has_init else None),
+                None, None, None, None, None, None, None,
+            )
+
+    @torch.library.custom_op("second_opt::gdn2_core_w6_fwd", mutates_args=())
+    def _gdn2_core_w6_fwd_op(
+        q_all: torch.Tensor, k_all: torch.Tensor, v_all: torch.Tensor,
+        sqrt_pi: torch.Tensor, a_t: torch.Tensor, sb_t: torch.Tensor, w_t: torch.Tensor,
+        o_norm_w: torch.Tensor, d_skip: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+        init_state: torch.Tensor, has_init: bool,
+        R: int, T: int, N: int, n_fwd_heads: int, use_rope: bool, rms_norm_eps: float,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+    ]:
+        return _gdn2_core_w6_fwd_impl(
+            q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
+            has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+        )
+
+    @_gdn2_core_w6_fwd_op.register_fake
+    def _(
+        q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
+        has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+    ):
+        B, L, H, D = q_all.shape
+        dev = q_all.device
+        dt = torch.get_autocast_dtype("cuda") if (q_all.is_cuda and torch.is_autocast_enabled("cuda")) else q_all.dtype
+        eff_has_init = has_init or (R > 0)
+        return (
+            torch.empty((B, L, H, D), device=dev, dtype=dt),
+            torch.empty((B, H, D, D), device=dev, dtype=torch.float32),
+            torch.empty((B * T * N, H), device=dev, dtype=torch.float32),
+            torch.empty((B * T * N, H), device=dev, dtype=torch.float32),
+            torch.empty((B, T, H, D, D), device=dev, dtype=dt),
+            torch.empty((B, T, H, D, D), device=dev, dtype=dt),
+            torch.empty((B, T, H, D, D), device=dev, dtype=dt),
+            torch.empty((B * T * N, H), device=dev, dtype=torch.float32),
+            torch.empty((B, H, D, D), device=dev, dtype=torch.float32) if eff_has_init else torch.empty((1,), device=dev, dtype=torch.float32),
+        )
+
+    @torch.library.custom_op("second_opt::gdn2_core_w6_bwd", mutates_args=())
+    def _gdn2_core_w6_bwd_op(
+        dy_4d: torch.Tensor, dS_fin_ext: torch.Tensor, has_dS_fin_ext: bool,
+        q_all: torch.Tensor, k_all: torch.Tensor, v_all: torch.Tensor,
+        sqrt_pi: torch.Tensor, a_t: torch.Tensor, sb_t: torch.Tensor, w_t: torch.Tensor,
+        o_norm_w: torch.Tensor, d_skip: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+        rstd_q: torch.Tensor, rstd_k: torch.Tensor, G: torch.Tensor, U: torch.Tensor,
+        S_all: torch.Tensor, S_final: torch.Tensor, rstd_o: torch.Tensor, eff_init: torch.Tensor,
+        has_init: bool, R: int, T: int, N: int, n_fwd_heads: int, use_rope: bool, rms_norm_eps: float,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+    ]:
+        return _gdn2_core_w6_bwd_impl(
+            dy_4d, dS_fin_ext, has_dS_fin_ext,
+            q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+            rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+            has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+        )
+
+    @_gdn2_core_w6_bwd_op.register_fake
+    def _(
+        dy_4d, dS_fin_ext, has_dS_fin_ext, q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t,
+        o_norm_w, d_skip, cos, sin, rstd_q, rstd_k, G, U, S_all, S_final,
+        rstd_o, eff_init, has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+    ):
+        B, _L, H, D = q_all.shape
+        dev = q_all.device
+        return (
+            torch.empty(q_all.shape, device=dev, dtype=q_all.dtype),
+            torch.empty(k_all.shape, device=dev, dtype=k_all.dtype),
+            torch.empty(v_all.shape, device=dev, dtype=v_all.dtype),
+            torch.empty((B, T, N, H), device=dev, dtype=torch.float32),
+            torch.empty((B, T, H, D), device=dev, dtype=torch.float32),
+            torch.empty((B, T, H, D), device=dev, dtype=torch.float32),
+            torch.empty((B, T, H, D), device=dev, dtype=torch.float32),
+            torch.empty(o_norm_w.shape, device=dev, dtype=o_norm_w.dtype),
+            torch.empty(d_skip.shape, device=dev, dtype=d_skip.dtype),
+            torch.empty((B, H, D, D), device=dev, dtype=torch.float32) if has_init else torch.empty((1,), device=dev, dtype=torch.float32),
+        )
+
+    def _core_w6_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: tuple[Any, ...]) -> None:
+        q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, _init, has_init, R, T, N, nf, ur, eps = inputs
+        _out, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init = output
+        ctx.save_for_backward(
+            q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+            rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+        )
+        ctx.meta = (has_init, R, T, N, nf, ur, eps)
+
+    def _core_w6_bwd(ctx: Any, dy_4d: torch.Tensor | None, dS_fin: torch.Tensor | None, *_unused: Any):
+        (
+            q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+            rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+        ) = ctx.saved_tensors
+        has_init, R, T, N, nf, ur, eps = ctx.meta
+        dy_arg = dy_4d if dy_4d is not None else torch.zeros(q_all.shape, device=q_all.device, dtype=G.dtype)
+        has_dsf = dS_fin is not None
+        dsf_arg = dS_fin if has_dsf else torch.empty((1,), device=q_all.device, dtype=torch.float32)
+        dq, dk, dv, dspi, da, dsb, dw, donw, dds, d_init = _gdn2_core_w6_bwd_op(
+            dy_arg, dsf_arg, has_dsf,
+            q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+            rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+            has_init, R, T, N, nf, ur, eps,
+        )
+        return (
+            dq, dk, dv, dspi, da, dsb, dw, donw, dds, None, None,
+            (d_init if has_init else None),
+            None, None, None, None, None, None, None,
+        )
+
+    _gdn2_core_w6_fwd_op.register_autograd(_core_w6_bwd, setup_context=_core_w6_setup_ctx)
+
+    def _gdn2_core_w6_fwd_autocast_cuda(
+        q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
+        has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+    ):
+        dt = torch.get_autocast_dtype("cuda")
+        q_c = q_all.to(dtype=dt) if (q_all.is_cuda and q_all.dtype == torch.float32) else q_all
+        k_c = k_all.to(dtype=dt) if (k_all.is_cuda and k_all.dtype == torch.float32) else k_all
+        v_c = v_all.to(dtype=dt) if (v_all.is_cuda and v_all.dtype == torch.float32) else v_all
+        with torch.amp.autocast("cuda", enabled=False):
+            return _gdn2_core_w6_fwd_op(
+                q_c, k_c, v_c, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
+                has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+            )
+
+    def _gdn2_core_w6_bwd_autocast_cuda(
+        dy_4d, dS_fin_ext, has_dS_fin_ext,
+        q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+        rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+        has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+    ):
+        dy_c = dy_4d.to(dtype=G.dtype) if (dy_4d.is_cuda and dy_4d.dtype != G.dtype) else dy_4d
+        with torch.amp.autocast("cuda", enabled=False):
+            dq, dk, dv, dspi, da, dsb, dw, donw, dds, d_init = _gdn2_core_w6_bwd_op(
+                dy_c, dS_fin_ext, has_dS_fin_ext,
+                q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+                rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+                has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+            )
+        return (
+            dq if dq.dtype == q_all.dtype else dq.to(dtype=q_all.dtype),
+            dk if dk.dtype == k_all.dtype else dk.to(dtype=k_all.dtype),
+            dv if dv.dtype == v_all.dtype else dv.to(dtype=v_all.dtype),
+            dspi, da, dsb, dw, donw, dds, d_init,
+        )
+
+    _SECOND_OPT_GDN2_AUTOCAST_LIB.impl("gdn2_core_w6_fwd", _gdn2_core_w6_fwd_autocast_cuda, "AutocastCUDA")
+    _SECOND_OPT_GDN2_AUTOCAST_LIB.impl("gdn2_core_w6_bwd", _gdn2_core_w6_bwd_autocast_cuda, "AutocastCUDA")
 
     # ---- S4-Fused GDN2-M3 Ops (Zero Saved [B,T,H,N,D] Activations, Zero slice_backward!) ----
 
@@ -4550,6 +5963,8 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
             pin_t0 = bool(self.pin_t0_vis and T > 0)
             if pin_t0 and T == 1:
                 vis_in = torch.ones((B, 1), device=x_flat.device, dtype=torch.float32)
+                if frame_vis is None and torch.is_grad_enabled():
+                    vis_in = vis_in + 0.0 * self.vis_proj(x_pool).reshape(B, 1).float()
                 vis_is_logit = False
             elif frame_vis is not None:
                 vis_in = frame_vis.reshape(B, T)
@@ -4578,16 +5993,29 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
             has_init = init_state is not None
             init_arg = init_state.float() if has_init else torch.empty((1,), device=x_flat.device, dtype=torch.float32)
 
-            if compiling:
-                out_4d, S_final = _gdn2_core_fwd_op(
-                    q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, self.o_norm_w, self.d_skip,
-                    cos, sin, init_arg, has_init, R, T, N, nf, bool(self.use_2d_rope), float(self.rms_norm_eps),
-                )[:2]
+            use_w6_d128 = (D == 128) and q_all.is_cuda and _HAS_TRITON
+            if use_w6_d128:
+                if compiling:
+                    out_4d, S_final = _gdn2_core_w6_fwd_op(
+                        q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, self.o_norm_w, self.d_skip,
+                        cos, sin, init_arg, has_init, R, T, N, nf, bool(self.use_2d_rope), float(self.rms_norm_eps),
+                    )[:2]
+                else:
+                    out_4d, S_final = _GDN2CoreWave6Fn.apply(
+                        q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, self.o_norm_w, self.d_skip,
+                        cos, sin, init_arg, has_init, R, T, N, nf, bool(self.use_2d_rope), float(self.rms_norm_eps),
+                    )
             else:
-                out_4d, S_final = _GDN2CoreFn.apply(
-                    q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, self.o_norm_w, self.d_skip,
-                    cos, sin, init_arg, has_init, R, T, N, nf, bool(self.use_2d_rope), float(self.rms_norm_eps),
-                )
+                if compiling:
+                    out_4d, S_final = _gdn2_core_fwd_op(
+                        q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, self.o_norm_w, self.d_skip,
+                        cos, sin, init_arg, has_init, R, T, N, nf, bool(self.use_2d_rope), float(self.rms_norm_eps),
+                    )[:2]
+                else:
+                    out_4d, S_final = _GDN2CoreFn.apply(
+                        q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, self.o_norm_w, self.d_skip,
+                        cos, sin, init_arg, has_init, R, T, N, nf, bool(self.use_2d_rope), float(self.rms_norm_eps),
+                    )
 
             o_flat = out_4d.reshape(B, L, self.d_attn)
             out = self.wo(o_flat) if self.wo is not None else o_flat

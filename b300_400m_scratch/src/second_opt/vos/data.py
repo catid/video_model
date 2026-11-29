@@ -27,6 +27,7 @@ import math
 import mmap
 import os
 import queue
+import re
 import resource
 import threading
 from collections import deque
@@ -40,6 +41,7 @@ import torch
 import torch.nn.functional as F
 
 SHARD_FORMAT_VERSION = 1
+_SIBLING_TR_SUFFIX_RE = re.compile(r":tr\d+(?::.*)?$")
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -165,6 +167,10 @@ class VOSShardHandle:
         self._ignore_idx: np.ndarray | None = None
         self._ignore_masks: np.ndarray | None = None
         self._n_ignore: int = 0
+        self._distractor_idx: np.ndarray | None = None
+        self._distractor_masks: np.ndarray | None = None
+        self._n_distractor: int = 0
+        self._masks_mmap_idx: int = 1
 
     def _ensure_open(self) -> None:
         if self._opened:
@@ -196,6 +202,25 @@ class VOSShardHandle:
                 else:
                     n_ignore = 0
                     ignore_masks = None
+                dist_idx_path = self.shard_dir / "distractor_idx.bin"
+                dist_masks_path = self.shard_dir / "distractor_masks.bin"
+                if (
+                    dist_idx_path.is_file()
+                    and dist_masks_path.is_file()
+                    and dist_masks_path.stat().st_size > 0
+                ):
+                    row_bytes = t * h * pw
+                    n_dist = dist_masks_path.stat().st_size // row_bytes
+                    dist_idx, m_d_idx = _mmap_readonly_array(dist_idx_path, np.int32, (n,))
+                    mmaps.append(m_d_idx)
+                    dist_masks, m_d_m = _mmap_readonly_array(
+                        dist_masks_path, np.uint8, (n_dist, t, h, pw)
+                    )
+                    mmaps.append(m_d_m)
+                else:
+                    n_dist = 0
+                    dist_idx = None
+                    dist_masks = None
             except BaseException:
                 for mm in mmaps:
                     try:
@@ -212,8 +237,51 @@ class VOSShardHandle:
             self._ignore_idx = ignore_idx
             self._n_ignore = n_ignore
             self._ignore_masks = ignore_masks
+            self._distractor_idx = dist_idx
+            self._n_distractor = n_dist
+            self._distractor_masks = dist_masks
             # Publish strictly LAST after every mmap field is initialized.
             self._opened = True
+
+    def read_masks_row(self, local_idx: int) -> np.ndarray:
+        """Return zero-copy read-only `(T, H, W // 8)` bitpacked mask row for sibling lookup."""
+        self._ensure_open()
+        assert self._masks is not None
+        return self._masks[local_idx]
+
+    def read_native_distractor_into(self, local_idx: int, distractor_out: np.ndarray) -> bool | None:
+        """Read sparse `distractor_masks.bin` if present on shard; returns None if shard has no sidecar."""
+        self._ensure_open()
+        if self._distractor_idx is None or self._distractor_masks is None:
+            return None
+        di = int(self._distractor_idx[local_idx])
+        if di >= 0:
+            np.copyto(distractor_out, self._distractor_masks[di])
+            return True
+        distractor_out.fill(0)
+        return False
+
+    def advise_masks_willneed(self, local_idx: int) -> None:
+        """Issue non-blocking `MADV_WILLNEED` hint ONLY for a sibling clip's bitpacked mask pages."""
+        if not hasattr(mmap, "MADV_WILLNEED"):
+            return
+        if not self._opened:
+            try:
+                self._ensure_open()
+            except Exception:
+                return
+        if local_idx < 0 or local_idx >= self.n_clips or len(self._mmaps) <= self._masks_mmap_idx:
+            return
+        try:
+            ps = mmap.PAGESIZE
+            m_row = self.t_len * self.height * self.packed_w
+            off_m = local_idx * m_row
+            aligned_m = (off_m // ps) * ps
+            self._mmaps[self._masks_mmap_idx].madvise(
+                mmap.MADV_WILLNEED, aligned_m, m_row + (off_m - aligned_m)
+            )
+        except Exception:
+            pass
 
     def read_into(
         self,
@@ -278,6 +346,8 @@ class VOSMemmapDataset:
         verify_sha256: bool = False,
         cache_root: str | Path | None = None,
         eager_open_mmaps: bool = True,
+        load_siblings: bool = False,
+        max_siblings: int = 4,
     ) -> None:
         _raise_nofile_limit(65536)
         self.manifest_path = Path(manifest_path).resolve()
@@ -293,6 +363,8 @@ class VOSMemmapDataset:
         self.height: int = int(data["H"])
         self.width: int = int(data["W"])
         self.packed_w: int = self.width // 8
+        self.load_siblings: bool = bool(load_siblings)
+        self.max_siblings: int = max(1, int(max_siblings))
 
         base_root = Path(cache_root).resolve() if cache_root is not None else Path(data.get("cache_root", self.manifest_path.parent)).resolve()
         self.shards: list[VOSShardHandle] = []
@@ -306,6 +378,10 @@ class VOSMemmapDataset:
         self.dataset_names: list[str] = []
         self.clip_ids: list[str] = []
         self.recording_keys: list[str] = []
+
+        sib_groups: dict[tuple[str, str, str, str, tuple[int, ...]], list[tuple[int, str]]] | None = (
+            {} if self.load_siblings else None
+        )
 
         for s_entry in data["shards"]:
             rel = Path(s_entry["path"])
@@ -321,22 +397,69 @@ class VOSMemmapDataset:
                 meta_clips = meta["clips"]
             if len(meta_clips) != n_c:
                 raise ValueError(f"Shard {s_dir} meta clip count {len(meta_clips)} != {n_c}")
+            shard_bucket = s_dir.parent.name
             for loc_i, cinfo in enumerate(meta_clips):
                 ds_name = str(cinfo["dataset"])
                 if ds_name not in ds_to_id:
                     ds_to_id[ds_name] = len(self.dataset_names)
                     self.dataset_names.append(ds_name)
+                g_idx = len(shard_ids)
                 shard_ids.append(s_idx)
                 local_ids.append(loc_i)
                 dataset_ids.append(ds_to_id[ds_name])
                 weights.append(float(cinfo.get("weight", 1.0)))
-                self.clip_ids.append(str(cinfo["clip_id"]))
+                cid = str(cinfo["clip_id"])
+                self.clip_ids.append(cid)
                 self.recording_keys.append(str(cinfo.get("recording_key", f"{ds_name}:{cinfo.get('video', '')}")))
+                if sib_groups is not None:
+                    fidx_raw = cinfo.get("frame_indices")
+                    if fidx_raw:
+                        fidx_t = tuple(int(x) for x in fidx_raw)
+                        vid_s = str(cinfo.get("video", ""))
+                        tid_s = str(cinfo.get("track_id", ""))
+                        # Exact safe sibling grouping key (`#724` §2.1): avoids sub-clip relative-index
+                        # collisions AND prevents naive `.split(':tr')` matching ':trackingnet'!
+                        clip_base = _SIBLING_TR_SUFFIX_RE.sub("", cid)
+                        sib_groups.setdefault((shard_bucket, ds_name, vid_s, clip_base, fidx_t), []).append(
+                            (g_idx, tid_s)
+                        )
 
         self.shard_ids = np.asarray(shard_ids, dtype=np.int32)
         self.local_ids = np.asarray(local_ids, dtype=np.int32)
         self.dataset_ids = np.asarray(dataset_ids, dtype=np.int32)
         self.sample_weights = np.asarray(weights, dtype=np.float32)
+
+        # Gen 8 (`#724` §2.2 Path A): Build compact flat CSR sibling lookup table (<0.15 s CPU, 0 GB disk!)
+        n_total = len(shard_ids)
+        self._sib_offsets = np.zeros((n_total + 1,), dtype=np.int32)
+        self._sib_indices = np.empty((0,), dtype=np.int32)
+        self._num_clips_with_siblings = 0
+        if sib_groups is not None and n_total > 0:
+            per_clip_sibs: list[list[int]] = [[] for _ in range(n_total)]
+            k_cap = self.max_siblings
+            for members in sib_groups.values():
+                if len(members) <= 1:
+                    continue
+                for g_i, t_i in members:
+                    sibs_i = per_clip_sibs[g_i]
+                    for g_j, t_j in members:
+                        if g_j != g_i and t_j != t_i:
+                            sibs_i.append(g_j)
+                            if len(sibs_i) >= k_cap:
+                                break
+            flat_sibs: list[int] = []
+            cur_off = 0
+            n_with = 0
+            for i in range(n_total):
+                self._sib_offsets[i] = cur_off
+                s_list = per_clip_sibs[i]
+                if s_list:
+                    n_with += 1
+                    flat_sibs.extend(s_list)
+                    cur_off += len(s_list)
+            self._sib_offsets[n_total] = cur_off
+            self._sib_indices = np.asarray(flat_sibs, dtype=np.int32)
+            self._num_clips_with_siblings = n_with
 
         # F3 (`#670`): Eagerly open read-only shard mmaps once at init (holds 0 persistent FDs, <50 ms)
         # so 4-batch MADV_WILLNEED lookahead is live from Step 1 instead of silently no-oping!
@@ -350,11 +473,46 @@ class VOSMemmapDataset:
     def __len__(self) -> int:
         return int(len(self.shard_ids))
 
+    def sibling_coverage_stats(self) -> dict[str, Any]:
+        """Return zero-rebuild exact-window sibling coverage statistics."""
+        n = len(self)
+        cov_frac = (float(self._num_clips_with_siblings) / float(n)) if n > 0 else 0.0
+        return {
+            "load_siblings": self.load_siblings,
+            "clips_with_siblings": int(self._num_clips_with_siblings),
+            "total_clips": int(n),
+            "coverage_frac": cov_frac,
+            "coverage_pct": round(100.0 * cov_frac, 4),
+        }
+
     def dataset_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
         for ds_i, name in enumerate(self.dataset_names):
             counts[name] = int(np.count_nonzero(self.dataset_ids == ds_i))
         return counts
+
+    def read_distractor_into(self, index: int, distractor_out: np.ndarray) -> bool:
+        """Assemble bitpacked `(T, H, W // 8)` same-video sibling union mask into `distractor_out` (0 extra RGB reads!)."""
+        s_idx = int(self.shard_ids[index])
+        loc_idx = int(self.local_ids[index])
+        native = self.shards[s_idx].read_native_distractor_into(loc_idx, distractor_out)
+        if native is not None:
+            return native
+        lo = int(self._sib_offsets[index])
+        hi = int(self._sib_offsets[index + 1])
+        if hi <= lo:
+            distractor_out.fill(0)
+            return False
+        first_sib = int(self._sib_indices[lo])
+        np.copyto(
+            distractor_out,
+            self.shards[int(self.shard_ids[first_sib])].read_masks_row(int(self.local_ids[first_sib])),
+        )
+        for pos in range(lo + 1, hi):
+            sib_i = int(self._sib_indices[pos])
+            sib_row = self.shards[int(self.shard_ids[sib_i])].read_masks_row(int(self.local_ids[sib_i]))
+            np.bitwise_or(distractor_out, sib_row, out=distractor_out)
+        return True
 
     def read_clip_into(
         self,
@@ -371,10 +529,16 @@ class VOSMemmapDataset:
         return has_ign, float(self.sample_weights[index]), int(self.dataset_ids[index])
 
     def advise_clip(self, index: int) -> None:
-        """Non-blocking `MADV_WILLNEED` page-cache prefetch hint for clip `index`."""
+        """Non-blocking `MADV_WILLNEED` page-cache prefetch hint for clip `index` (and sibling masks if enabled)."""
         s_idx = int(self.shard_ids[index])
         loc_idx = int(self.local_ids[index])
         self.shards[s_idx].advise_willneed(loc_idx)
+        if self.load_siblings:
+            lo = int(self._sib_offsets[index])
+            hi = int(self._sib_offsets[index + 1])
+            for pos in range(lo, hi):
+                sib_i = int(self._sib_indices[pos])
+                self.shards[int(self.shard_ids[sib_i])].advise_masks_willneed(int(self.local_ids[sib_i]))
 
     def __getitem__(self, index: int) -> dict[str, Any]:
         rgb = np.empty((self.t_len, self.height, self.width, 3), dtype=np.uint8)
@@ -414,6 +578,7 @@ class VOSBatch:
     sample_weights: torch.Tensor          # (B,) float32
     dataset_ids: torch.Tensor             # (B,) int64
     is_pad: torch.Tensor | None = None    # (B,) bool for sharded validation
+    distractor_mask: torch.Tensor | None = None  # (B, T, 1, H, W) bool same-video sibling distractor union (`#724`)
 
 
 def _apply_prompt_morph_jitter(
@@ -561,24 +726,29 @@ def gpu_vos_augment(
     min_prompt_pixels: int = 8,
     target_hw: int | None = None,
     generator: torch.Generator | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    distractor_bool: torch.Tensor | None = None,
+    return_distractor: bool = False,
+) -> tuple[Any, ...]:
     """Consistent batched RGB+mask augmentations & ImageNet normalization on GPU (or CPU).
 
     100% branchless with zero CUDA D2H synchronizations. Supports a zero-ignore fast path
     (`ignore_bool=None` skips all ignore allocations & warps and returns `None`), plus
-    optional pre-augmentation downsampling (`target_hw`) directly on `_copy_stream`.
+    optional pre-augmentation downsampling (`target_hw`) directly on `_copy_stream` and
+    exact geometric/temporal tracking for optional same-video sibling `distractor_bool`.
 
     Inputs:
       - `rgb_u8`:      `(B, T, H, W, 3)` uint8 in `[0, 255]`
       - `masks_f32`:   `(B, T, H, W)` float32 in `{0, 1}`
       - `valid_bool`:  `(B, T)` bool
       - `ignore_bool`: `(B, T, H, W)` bool, or `None`
+      - `distractor_bool`: optional `(B, T, H, W)` bool sibling distractor union, or `None`
 
     Returns:
       - `frames`:      `(B, T, 3, H_out, W_out)` normalized in `dtype`
       - `masks_out`:   `(B, T, 1, H_out, W_out)` float32 `{0, 1}` (guaranteed non-empty at `t = 0` when input is non-empty)
       - `valid_out`:   `(B, T)` bool
       - `ignore_out`:  `(B, T, 1, H_out, W_out)` bool, or `None` when `ignore_bool is None`
+      - `distractor_out` (only when `return_distractor=True`): `(B, T, 1, H_out, W_out)` bool, or `None`
     """
     bsz, t_len, h, w, _ = rgb_u8.shape
     device = rgb_u8.device
@@ -588,6 +758,9 @@ def gpu_vos_augment(
     masks = masks_f32.unsqueeze(2)  # (B, T, 1, H, W)
     ignore: torch.Tensor | None = (
         ignore_bool.unsqueeze(2).to(dtype=torch.float32) if ignore_bool is not None else None
+    )
+    distractor: torch.Tensor | None = (
+        distractor_bool.unsqueeze(2).to(dtype=torch.float32) if distractor_bool is not None else None
     )
     valid = valid_bool
 
@@ -629,6 +802,17 @@ def gpu_vos_augment(
                     ignore = (F.adaptive_max_pool2d(i4, (th, th)) > 0.5).to(dtype=torch.float32).reshape(
                         bsz, t_len, 1, th, th
                     )
+            if distractor is not None:
+                d4 = distractor.reshape(bsz * t_len, 1, h, w)
+                if h % th == 0 and w % th == 0:
+                    k = h // th
+                    distractor = (F.max_pool2d(d4, kernel_size=k, stride=k) > 0.5).to(dtype=torch.float32).reshape(
+                        bsz, t_len, 1, th, th
+                    )
+                else:
+                    distractor = (F.adaptive_max_pool2d(d4, (th, th)) > 0.5).to(dtype=torch.float32).reshape(
+                        bsz, t_len, 1, th, th
+                    )
             h, w = th, th
             min_prompt_pixels = max(2, int(round(float(min_prompt_pixels) * (float(th) / max(1.0, float(orig_h))) ** 2)))
 
@@ -645,6 +829,8 @@ def gpu_vos_augment(
             valid = torch.where(m2, valid.flip(dims=(1,)), valid)
             if ignore is not None:
                 ignore = torch.where(m5, ignore.flip(dims=(1,)), ignore)
+            if distractor is not None:
+                distractor = torch.where(m5, distractor.flip(dims=(1,)), distractor)
 
         # 1b. Optional Random-Anchor Swap (promote a valid visible t>=1 frame to t=0, order by |t - anchor|)
         if anchor_swap_prob > 0.0 and t_len > 2:
@@ -676,6 +862,8 @@ def gpu_vos_augment(
             valid = valid.gather(1, perm)
             if ignore is not None:
                 ignore = ignore.gather(1, p5_m)
+            if distractor is not None:
+                distractor = distractor.gather(1, p5_m)
 
         # 1c. Optional Temporal Stride: legacy 2x ping-pong OR Gen 6 (`R6-2`) 3-way jump mixture (preserving t=0)
         if temporal_stride_prob > 0.0 and t_len >= 4:
@@ -724,6 +912,8 @@ def gpu_vos_augment(
             valid = valid.gather(1, perm)
             if ignore is not None:
                 ignore = ignore.gather(1, p5_m)
+            if distractor is not None:
+                distractor = distractor.gather(1, p5_m)
 
         # 2 & 3. Fused Horizontal Flip + Random Affine + Small-Object Zoom-Out + Gen 6 (`R6-3`) Tiny Zoom-In & Aniso AR
         if affine_prob > 0.0 or tiny_zoom_prob > 0.0 or tiny_zoom_in_prob > 0.0 or aniso_ar_prob > 0.0:
@@ -878,6 +1068,15 @@ def gpu_vos_augment(
                     align_corners=False,
                 ).reshape(bsz, t_len, 1, h, w)
                 ignore = torch.where(k5, i_warped, ignore)
+            if distractor is not None:
+                d_warped = F.grid_sample(
+                    distractor.reshape(bsz * t_len, 1, h, w),
+                    grid_bt,
+                    mode="nearest",
+                    padding_mode="zeros",
+                    align_corners=False,
+                ).reshape(bsz, t_len, 1, h, w)
+                distractor = torch.where(k5, d_warped, distractor)
         elif hflip_prob > 0.0:
             do_flip = torch.rand((bsz,), device=device, generator=generator) < hflip_prob
             m5 = do_flip.view(bsz, 1, 1, 1, 1)
@@ -885,6 +1084,8 @@ def gpu_vos_augment(
             masks = torch.where(m5, masks.flip(dims=(-1,)), masks)
             if ignore is not None:
                 ignore = torch.where(m5, ignore.flip(dims=(-1,)), ignore)
+            if distractor is not None:
+                distractor = torch.where(m5, distractor.flip(dims=(-1,)), distractor)
 
         # 4. Optional Same-Batch Dynamic Copy-Paste Distractors (donor (b+1)%B; t=0 prompt strictly untouched!)
         if copy_paste_prob > 0.0 and bsz > 1:
@@ -941,6 +1142,8 @@ def gpu_vos_augment(
             masks = torch.where(cp5, m_cp, masks)
             if ignore is not None:
                 ignore = torch.where(cp5, ignore * (1.0 - d_m_clean), ignore)
+            if distractor is not None:
+                distractor = torch.where(cp5, distractor * (1.0 - d_m_clean), distractor)
 
         # 4b. Gen 5 (`R5-2`) Self-Clone ("Evil Twin") Hard Distractor Copy-Paste (t=0 mask strictly invariant!)
         if hard_distractor_prob > 0.0:
@@ -1014,6 +1217,8 @@ def gpu_vos_augment(
             masks = torch.where(tw5, m_tw, masks)
             if ignore is not None:
                 ignore = torch.where(tw5, ignore * (1.0 - twin_m_clean), ignore)
+            if distractor is not None:
+                distractor = torch.where(tw5, distractor * (1.0 - twin_m_clean), distractor)
 
         # 5. Optional Synthetic Occlusion & Reappearance (legacy box mode OR Gen 5 `R5-1` 3-way realistic occlusion)
         use_occ_v2 = bool(occ_aug_v2) or (
@@ -1089,6 +1294,8 @@ def gpu_vos_augment(
                 masks = torch.where(occ5, torch.zeros_like(masks), masks)
                 if ignore is not None:
                     ignore = torch.where(occ5, torch.zeros_like(ignore), ignore)
+                if distractor is not None:
+                    distractor = torch.where(occ5, torch.zeros_like(distractor), distractor)
             else:
                 # Gen 5 (`R5-1`) 3-Way Branchless Realistic Occlusion:
                 #   Mode 1 (40%): Real-shape sweeping donor occluder (partial -> full -> partial reappearance)
@@ -1238,6 +1445,18 @@ def gpu_vos_augment(
                     ign_m2 = torch.where(is_pan, ign_pan, torch.zeros_like(ignore))
                     ign_v2 = torch.where(is_m1, ign_m1, torch.where(is_m2, ign_m2, torch.zeros_like(ignore)))
                     ignore = torch.where(occ5, ign_v2, ignore)
+                if distractor is not None:
+                    dist_m1 = distractor * (1.0 - dm_m1)
+                    dist_pan = F.grid_sample(
+                        distractor.reshape(bsz * t_len, 1, h, w),
+                        grid_pan,
+                        mode="nearest",
+                        padding_mode="zeros",
+                        align_corners=False,
+                    ).reshape(bsz, t_len, 1, h, w)
+                    dist_m2 = torch.where(is_pan, dist_pan, torch.zeros_like(distractor))
+                    dist_v2 = torch.where(is_m1, dist_m1, torch.where(is_m2, dist_m2, torch.zeros_like(distractor)))
+                    distractor = torch.where(occ5, dist_v2, distractor)
 
         # 6. RGB-only photometric color jitter (branchless, clip-consistent brightness/contrast/sat + mild drift)
         if color_jitter_prob > 0.0:
@@ -1292,6 +1511,9 @@ def gpu_vos_augment(
     mean, std = norm
     frames = ((frames - mean) / std).to(dtype=dtype)
     ignore_out = (ignore > 0.5) if ignore is not None else None
+    if return_distractor:
+        distractor_out = (distractor > 0.5) if distractor is not None else None
+        return frames, masks, valid, ignore_out, distractor_out
     return frames, masks, valid, ignore_out
 
 
@@ -1549,6 +1771,51 @@ def compute_v6b_lvos_balanced_weights(
     )
 
 
+V8_CLEAN_HARD_DOMAINS: frozenset[str] = V6_NATOCC_HARD_DOMAINS | frozenset({"mots20", "vkitti2", "mevisv2"})
+V8_CLEAN_DOMAIN_CAPS: dict[str, float] = {
+    "sav": 0.270,
+    "mosev2": 0.075,
+    "lvvis": 0.068,
+    "lvos_v2": 0.070,
+    "mevisv2": 0.055,
+    "burst": 0.026,
+    "davis2017": 0.008,
+    "mots20": 0.018,
+    "vkitti2": 0.015,
+}
+
+
+def compute_v8_clean_balanced_weights(
+    dataset_counts: dict[str, int],
+    *,
+    alpha: float = 0.75,
+    hard_boost: float = 2.0,
+    hard_domains: frozenset[str] | set[str] = V8_CLEAN_HARD_DOMAINS,
+    domain_caps: dict[str, float] = V8_CLEAN_DOMAIN_CAPS,
+    sav_floor: float = 0.270,
+    max_repeats: float = 5.0,
+    small_hard_max_repeats: float = 6.5,
+    small_domain_thresh: int = 100,
+    ref_budget_clips: float = 100_000.0,
+) -> dict[str, float]:
+    """Compute Gen 8 `v8_clean_balanced` per-domain sampling probabilities (`sum == 1.0`, `0% pvsg`)."""
+    clean_counts = {str(k): int(v) for k, v in dataset_counts.items() if int(v) > 0}
+    if "pvsg" in clean_counts and len(clean_counts) > 1:
+        clean_counts.pop("pvsg", None)
+    return compute_v6_natocc_balanced_weights(
+        clean_counts,
+        alpha=alpha,
+        hard_boost=hard_boost,
+        hard_domains=hard_domains,
+        domain_caps=domain_caps,
+        sav_floor=sav_floor,
+        max_repeats=max_repeats,
+        small_hard_max_repeats=small_hard_max_repeats,
+        small_domain_thresh=small_domain_thresh,
+        ref_budget_clips=ref_budget_clips,
+    )
+
+
 class DistributedVOSLoader:
     """Rank-sharded deterministic index generator + parallel CPU memmap batch assembler."""
 
@@ -1589,8 +1856,10 @@ class DistributedVOSLoader:
             spec = dataset_sampling_weights.strip().lower()
             if spec in ("", "none", "natural"):
                 self._probs = None
-            elif spec in ("v4_balanced_hard", "v6_natocc_balanced", "v6b_lvos_balanced"):
-                if spec == "v6b_lvos_balanced":
+            elif spec in ("v4_balanced_hard", "v6_natocc_balanced", "v6b_lvos_balanced", "v8_clean_balanced"):
+                if spec == "v8_clean_balanced":
+                    domain_p = compute_v8_clean_balanced_weights(counts)
+                elif spec == "v6b_lvos_balanced":
                     domain_p = compute_v6b_lvos_balanced_weights(counts)
                 elif spec == "v6_natocc_balanced":
                     domain_p = compute_v6_natocc_balanced_weights(counts)
@@ -1730,17 +1999,24 @@ class DistributedVOSLoader:
         ignore_buf: np.ndarray,
         weight_buf: np.ndarray,
         ds_id_buf: np.ndarray,
+        *,
+        distractor_buf: np.ndarray | None = None,
+        has_distractor_out: list[bool] | None = None,
     ) -> bool:
         """Assemble a batch directly into caller-owned pinned host buffers via memmap copies.
 
         Returns `True` iff at least one clip in `indices` contains non-empty ignore pixels.
+        When `distractor_buf` is provided, populates bitpacked same-video sibling distractor
+        unions via `read_distractor_into` and writes `[any_distractor]` into `has_distractor_out`.
         """
         bsz = len(indices)
         has_ign_flags = [False] * bsz
+        has_dist_flags = [False] * bsz
 
         def _copy_one(b: int) -> None:
+            c_idx = int(indices[b])
             has_ign, w, ds_id = self.dataset.read_clip_into(
-                int(indices[b]),
+                c_idx,
                 rgb_buf[b],
                 mask_buf[b],
                 valid_buf[b],
@@ -1750,28 +2026,46 @@ class DistributedVOSLoader:
             has_ign_flags[b] = has_ign
             weight_buf[b] = w
             ds_id_buf[b] = ds_id
+            if distractor_buf is not None:
+                has_dist_flags[b] = self.dataset.read_distractor_into(c_idx, distractor_buf[b])
 
         if self._pool is not None and bsz > 1:
             list(self._pool.map(_copy_one, range(bsz)))
         else:
             for b in range(bsz):
                 _copy_one(b)
+        if has_distractor_out is not None:
+            has_distractor_out.clear()
+            has_distractor_out.append(any(has_dist_flags))
         return any(has_ign_flags)
 
 
 class _HostSlot:
     """Pre-allocated (optionally pinned) host tensors for one double-buffer slot."""
 
-    def __init__(self, bsz: int, t_len: int, h: int, w: int, pin: bool) -> None:
+    def __init__(
+        self,
+        bsz: int,
+        t_len: int,
+        h: int,
+        w: int,
+        pin: bool,
+        *,
+        load_distractors: bool = False,
+    ) -> None:
         pw = w // 8
         self.rgb = torch.empty((bsz, t_len, h, w, 3), dtype=torch.uint8, pin_memory=pin)
         self.masks_p = torch.empty((bsz, t_len, h, pw), dtype=torch.uint8, pin_memory=pin)
         self.valid = torch.empty((bsz, t_len), dtype=torch.uint8, pin_memory=pin)
         self.present = torch.empty((bsz, t_len), dtype=torch.uint8, pin_memory=pin)
         self.ignore_p = torch.empty((bsz, t_len, h, pw), dtype=torch.uint8, pin_memory=pin)
+        self.distractor_p: torch.Tensor | None = (
+            torch.empty((bsz, t_len, h, pw), dtype=torch.uint8, pin_memory=pin) if load_distractors else None
+        )
         self.weights = torch.empty((bsz,), dtype=torch.float32, pin_memory=pin)
         self.ds_ids = torch.empty((bsz,), dtype=torch.int64, pin_memory=pin)
         self.has_ignore: bool = False
+        self.has_distractor: bool = False
         self.copy_done_event: torch.cuda.Event | None = None
 
 
@@ -1815,6 +2109,7 @@ class AsyncVOSBatchPrefetcher:
         double_buffer: bool = True,
         aug_kwargs: dict[str, Any] | None = None,
         worker_cpus: Sequence[int] | set[int] | None = None,
+        load_distractors: bool | None = None,
     ) -> None:
         self.loader = loader
         self.device = torch.device(device)
@@ -1861,8 +2156,20 @@ class AsyncVOSBatchPrefetcher:
 
         ds = loader.dataset
         bsz = loader.batch_size
+        self.load_distractors = (
+            bool(load_distractors)
+            if load_distractors is not None
+            else bool(getattr(ds, "load_siblings", False))
+        )
         self._slots = [
-            _HostSlot(bsz, ds.t_len, ds.height, ds.width, pin=self.is_cuda)
+            _HostSlot(
+                bsz,
+                ds.t_len,
+                ds.height,
+                ds.width,
+                pin=self.is_cuda,
+                load_distractors=self.load_distractors,
+            )
             for _ in range(max(2, n_slots))
         ]
         self._free_q: queue.Queue[int] = queue.Queue()
@@ -1965,6 +2272,7 @@ class AsyncVOSBatchPrefetcher:
                 upcoming = self.loader.peek_upcoming_indices(4)
                 for u_idx in upcoming:
                     self.loader.dataset.advise_clip(int(u_idx))
+                dist_flag: list[bool] = []
                 slot.has_ignore = self.loader.fill_host_buffers(
                     indices,
                     slot.rgb.numpy(),
@@ -1974,7 +2282,10 @@ class AsyncVOSBatchPrefetcher:
                     slot.ignore_p.numpy(),
                     slot.weights.numpy(),
                     slot.ds_ids.numpy(),
+                    distractor_buf=(slot.distractor_p.numpy() if slot.distractor_p is not None else None),
+                    has_distractor_out=dist_flag if slot.distractor_p is not None else None,
                 )
+                slot.has_distractor = bool(dist_flag[0]) if dist_flag else False
                 self._ready_q.put(slot_idx)
         except BaseException as exc:  # pragma: no cover
             self._ready_q.put(exc)
@@ -1988,6 +2299,8 @@ class AsyncVOSBatchPrefetcher:
         batch.present_mask.record_stream(stream)
         if batch.ignore_pixel_mask is not None:
             batch.ignore_pixel_mask.record_stream(stream)
+        if batch.distractor_mask is not None:
+            batch.distractor_mask.record_stream(stream)
         batch.sample_weights.record_stream(stream)
         batch.dataset_ids.record_stream(stream)
 
@@ -2100,6 +2413,7 @@ class AsyncVOSBatchPrefetcher:
         slot = self._slots[item]
         w = self.loader.dataset.width
         has_ignore = bool(slot.has_ignore)
+        has_distractor = bool(slot.has_distractor and slot.distractor_p is not None)
         aug_kw, pj_prob, pj_rad, ppd_prob, target_hw = self._snapshot_aug_state()
 
         with torch.cuda.stream(self._copy_stream):
@@ -2107,6 +2421,11 @@ class AsyncVOSBatchPrefetcher:
             masks_p_g = slot.masks_p.to(self.device, non_blocking=True)
             valid_g = slot.valid.to(self.device, non_blocking=True) > 0
             ignore_p_g = slot.ignore_p.to(self.device, non_blocking=True) if has_ignore else None
+            distractor_p_g = (
+                slot.distractor_p.to(self.device, non_blocking=True)
+                if (has_distractor and slot.distractor_p is not None)
+                else None
+            )
             weights_g = slot.weights.to(self.device, non_blocking=True)
             ds_ids_g = slot.ds_ids.to(self.device, non_blocking=True)
             # Host slot is safe to recycle as soon as H2D completes (no need to wait for GPU aug!)
@@ -2118,7 +2437,10 @@ class AsyncVOSBatchPrefetcher:
             ignore_bool = (
                 unpack_bitmasks_torch(ignore_p_g, width=w) > 0.5 if ignore_p_g is not None else None
             )
-            frames, masks_out, valid_out, ignore_out = gpu_vos_augment(
+            distractor_bool = (
+                unpack_bitmasks_torch(distractor_p_g, width=w) > 0.5 if distractor_p_g is not None else None
+            )
+            frames, masks_out, valid_out, ignore_out, distractor_out = gpu_vos_augment(
                 rgb_g,
                 masks_f32,
                 valid_g,
@@ -2126,6 +2448,8 @@ class AsyncVOSBatchPrefetcher:
                 training=self.training and self.augment,
                 dtype=self.dtype,
                 target_hw=target_hw,
+                distractor_bool=distractor_bool,
+                return_distractor=True,
                 **aug_kw,
             )
             prompt_mask = masks_out[:, 0]
@@ -2154,6 +2478,7 @@ class AsyncVOSBatchPrefetcher:
             sample_weights=weights_g,
             dataset_ids=ds_ids_g,
             is_pad=None,
+            distractor_mask=distractor_out,
         )
         return batch, ready_ev
 
@@ -2191,12 +2516,16 @@ class AsyncVOSBatchPrefetcher:
         slot = self._slots[item]
         w = self.loader.dataset.width
         has_ignore = bool(slot.has_ignore)
+        has_distractor = bool(slot.has_distractor and slot.distractor_p is not None)
         aug_kw, pj_prob, pj_rad, ppd_prob, target_hw = self._snapshot_aug_state()
 
         rgb_g = slot.rgb.clone()
         masks_p_g = slot.masks_p.clone()
         valid_g = slot.valid.clone() > 0
         ignore_p_g = slot.ignore_p.clone() if has_ignore else None
+        distractor_p_g = (
+            slot.distractor_p.clone() if (has_distractor and slot.distractor_p is not None) else None
+        )
         weights_g = slot.weights.clone()
         ds_ids_g = slot.ds_ids.clone()
         self._free_q.put(item)
@@ -2205,7 +2534,10 @@ class AsyncVOSBatchPrefetcher:
         ignore_bool = (
             unpack_bitmasks_torch(ignore_p_g, width=w) > 0.5 if ignore_p_g is not None else None
         )
-        frames, masks_out, valid_out, ignore_out = gpu_vos_augment(
+        distractor_bool = (
+            unpack_bitmasks_torch(distractor_p_g, width=w) > 0.5 if distractor_p_g is not None else None
+        )
+        frames, masks_out, valid_out, ignore_out, distractor_out = gpu_vos_augment(
             rgb_g,
             masks_f32,
             valid_g,
@@ -2213,6 +2545,8 @@ class AsyncVOSBatchPrefetcher:
             training=self.training and self.augment,
             dtype=self.dtype,
             target_hw=target_hw,
+            distractor_bool=distractor_bool,
+            return_distractor=True,
             **aug_kw,
         )
         prompt_mask = masks_out[:, 0]
@@ -2240,6 +2574,7 @@ class AsyncVOSBatchPrefetcher:
             sample_weights=weights_g,
             dataset_ids=ds_ids_g,
             is_pad=None,
+            distractor_mask=distractor_out,
         )
 
     def close(self) -> None:

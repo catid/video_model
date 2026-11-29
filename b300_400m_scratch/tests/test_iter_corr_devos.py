@@ -265,3 +265,229 @@ def test_iter_corr_devos_512_compiled_mxfp8_parity() -> None:
 
     del m
     torch.cuda.empty_cache()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Gen 8 Wave-6C/S10 Triton tests")
+def test_wave6c_devos_deform_attn_ic2_stats_and_sobel_up2x_parity() -> None:
+    """Verify Wave-6C `devos_deform_attn`, `triton_ic2_c2d_stats_warp`, & S10 `triton_sobel_convex_upsample_2x` parity + compile."""
+    from second_opt.vos import corr_kernels as ck
+    from second_opt.vos import fused_gn_gelu as fgn
+
+    dev = torch.device("cuda")
+    torch.manual_seed(801)
+
+    # 1. Wave-6C 1-pass coalesced NHWC devos_deform_attn vs PyTorch ref (FP32 & BF16 + fullgraph compile)
+    N, C, H, W, K = 4, 64, 16, 20, 4
+    for dt, tol in ((torch.float32, 1e-4), (torch.bfloat16, 2e-2)):
+        v_tri = torch.randn(N, C, H, W, device=dev, dtype=dt).to(memory_format=torch.channels_last).requires_grad_(True)
+        r_tri = torch.randn(N, 3 * K, H, W, device=dev, dtype=dt).to(memory_format=torch.channels_last).requires_grad_(True)
+        v_ref = v_tri.detach().clone().requires_grad_(True)
+        r_ref = r_tri.detach().clone().requires_grad_(True)
+        go = torch.randn(N, C, H, W, device=dev, dtype=dt)
+
+        y_tri = fgn.devos_deform_attn(v_tri, r_tri, max_offset_px=8.0, n_points=K)
+        y_ref = fgn.devos_deform_attn_pytorch(v_ref, r_ref, max_offset_px=8.0, n_points=K)
+        assert (y_tri.float() - y_ref.float()).abs().max().item() < tol
+        (y_tri * go).sum().backward()
+        (y_ref * go).sum().backward()
+        cos_dv = float(F.cosine_similarity(v_tri.grad.float().reshape(1, -1), v_ref.grad.float().reshape(1, -1)).item())
+        cos_dr = float(F.cosine_similarity(r_tri.grad.float().reshape(1, -1), r_ref.grad.float().reshape(1, -1)).item())
+        assert cos_dv >= 0.9995, f"devos_deform_attn ({dt}) dv cos={cos_dv:.6f}"
+        assert cos_dr >= 0.9995, f"devos_deform_attn ({dt}) draw cos={cos_dr:.6f}"
+
+    # 2. Wave-6C zero-atomic triton_ic2_c2d_stats_warp vs PyTorch ref (need_dp1=False & need_dp1=True)
+    B, T, H8, W8, r = 2, 4, 16, 20, 2
+    k2 = (2 * r + 1) ** 2
+    for need_dp1 in (False, True):
+        c2d_tri = torch.randn(B, T, H8, W8, k2, device=dev, dtype=torch.float32, requires_grad=True)
+        p1_tri = torch.rand(B, T, 1, H8, W8, device=dev, dtype=torch.float32, requires_grad=need_dp1)
+        c2d_ref = c2d_tri.detach().clone().requires_grad_(True)
+        p1_ref = p1_tri.detach().clone().requires_grad_(need_dp1)
+        go = torch.randn(B * T, 3, H8, W8, device=dev, dtype=torch.float32)
+
+        s_tri = ck.triton_ic2_c2d_stats_warp(c2d_tri, p1_tri, radius=r, temp=10.0)
+        # Reference
+        c2d_nchw = c2d_ref.reshape(B * T, H8, W8, k2).permute(0, 3, 1, 2)
+        top2 = torch.topk(c2d_nchw, k=2, dim=1).values
+        c2d_max = top2[:, 0:1]
+        c2d_margin = top2[:, 0:1] - top2[:, 1:2]
+        p1_prev = torch.cat([p1_ref[:, :1], p1_ref[:, :-1]], dim=1).reshape(B * T, 1, H8, W8)
+        p1_u = F.pad(p1_prev, (r, r, r, r)).unfold(2, H8, 1).unfold(3, W8, 1).reshape(B * T, k2, H8, W8)
+        p1_warp = (torch.softmax(10.0 * c2d_nchw, dim=1) * p1_u).sum(dim=1, keepdim=True)
+        s_ref = torch.cat([p1_warp, c2d_max, c2d_margin], dim=1)
+
+        assert (s_tri - s_ref).abs().max().item() < 1e-4
+        (s_tri * go).sum().backward()
+        (s_ref * go).sum().backward()
+        assert (c2d_tri.grad - c2d_ref.grad).abs().max().item() < 2e-4
+        if need_dp1:
+            assert p1_tri.grad is not None and (p1_tri.grad - p1_ref.grad).abs().max().item() < 2e-4
+
+    # 3. S10 coalesced triton_sobel_convex_upsample_2x (K=36 & K=40) vs PyTorch unfold+softmax+pixel_shuffle
+    for with_edge in (False, True):
+        K_ch = 40 if with_edge else 36
+        x_tri = torch.randn(4, 1, 24, 28, device=dev, dtype=torch.float32, requires_grad=True)
+        we_tri = torch.randn(4, K_ch, 24, 28, device=dev, dtype=torch.float32).to(
+            memory_format=torch.channels_last
+        ).requires_grad_(True)
+        g_tri = torch.tensor([0.15], device=dev, dtype=torch.float32, requires_grad=True) if with_edge else None
+        x_ref = x_tri.detach().clone().requires_grad_(True)
+        we_ref = we_tri.detach().clone().requires_grad_(True)
+        g_ref = g_tri.detach().clone().requires_grad_(True) if g_tri is not None else None
+        go = torch.randn(4, 1, 48, 56, device=dev, dtype=torch.float32)
+
+        y_tri = ck.triton_sobel_convex_upsample_2x(x_tri, we_tri, gamma_edge=g_tri)
+        w = torch.softmax(we_ref[:, :36].view(4, 9, 2, 2, 24, 28), dim=1)
+        unf = F.unfold(x_ref, kernel_size=3, padding=1).view(4, 9, 1, 1, 24, 28)
+        y_ref = (w * unf).sum(dim=1).permute(0, 3, 1, 4, 2).reshape(4, 1, 48, 56)
+        if with_edge:
+            assert g_ref is not None
+            y_ref = y_ref + torch.tanh(g_ref) * F.pixel_shuffle(we_ref[:, 36:], 2)
+
+        assert (y_tri - y_ref).abs().max().item() < 1e-4
+        (y_tri * go).sum().backward()
+        (y_ref * go).sum().backward()
+        assert (x_tri.grad - x_ref.grad).abs().max().item() < 2e-4
+        assert (we_tri.grad - we_ref.grad).abs().max().item() < 2e-4
+        if with_edge:
+            assert g_tri is not None and g_ref is not None
+            assert (g_tri.grad - g_ref.grad).abs().max().item() < 2e-4
+
+    # 4. torch.compile(fullgraph=True) verification for all 3 custom ops
+    def _compiled_fn(v_in: torch.Tensor, r_in: torch.Tensor, c2d_in: torch.Tensor, p1_in: torch.Tensor, x_in: torch.Tensor, we_in: torch.Tensor, ge: torch.Tensor):
+        a = fgn.devos_deform_attn(v_in, r_in, max_offset_px=8.0, n_points=4)
+        b = ck.triton_ic2_c2d_stats_warp(c2d_in, p1_in, radius=2, temp=10.0)
+        c = ck.triton_sobel_convex_upsample_2x(x_in, we_in, gamma_edge=ge)
+        return a.sum() + b.sum() + c.sum()
+
+    torch._dynamo.reset()
+    fn_c = torch.compile(_compiled_fn, fullgraph=True)
+    v_c = torch.randn(2, 32, 8, 8, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    r_c = torch.randn(2, 12, 8, 8, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    c2d_c = torch.randn(1, 2, 8, 8, 25, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    p1_c = torch.rand(1, 2, 1, 8, 8, device=dev, dtype=torch.float32)
+    x_c = torch.randn(2, 1, 8, 8, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    we_c = torch.randn(2, 40, 8, 8, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    ge_c = torch.tensor([0.1], device=dev, dtype=torch.float32, requires_grad=True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_c = fn_c(v_c, r_c, c2d_c, p1_c, x_c, we_c, ge_c)
+    out_c.backward()
+    assert torch.isfinite(out_c).all() and v_c.grad is not None and c2d_c.grad is not None and ge_c.grad is not None
+
+
+def test_wave6c_zero_cat_conv_gn_act_and_ps4x_stride2_contracts() -> None:
+    """Verify `ConvGNAct.forward_zero_cat` under autocast=True/False (BF16 in + FP32 w) & PS4x 0.0 stride-2 parity."""
+    dev = _device()
+    torch.manual_seed(802)
+
+    # 1. ConvGNAct.forward_zero_cat exact parity (FP32, and BF16 inputs + FP32 weights under autocast=False!)
+    cga = vos_models.ConvGNAct(48, 32, k=3, stride=1, padding=1, norm_type="gn").to(dev)
+    x1 = torch.randn(2, 32, 12, 16, device=dev, requires_grad=True)
+    x2 = torch.randn(2, 16, 12, 16, device=dev, requires_grad=True)
+    orig_tf32 = torch.backends.cudnn.allow_tf32 if dev.type == "cuda" else True
+    if dev.type == "cuda":
+        torch.backends.cudnn.allow_tf32 = False
+    try:
+        y_zc = cga.forward_zero_cat(x1, x2)
+        y_cat = cga(torch.cat([x1, x2], dim=1))
+        assert (y_zc - y_cat).abs().max().item() < 5e-5
+    finally:
+        if dev.type == "cuda":
+            torch.backends.cudnn.allow_tf32 = orig_tf32
+
+    if dev.type == "cuda":
+        # P0-4 regression test: BF16 inputs + FP32 conv weights with autocast DISABLED must NOT crash!
+        x1_bf = x1.detach().to(dtype=torch.bfloat16).requires_grad_(True)
+        x2_bf = x2.detach().to(dtype=torch.bfloat16).requires_grad_(True)
+        with torch.amp.autocast("cuda", enabled=False):
+            y_bf = cga.forward_zero_cat(x1_bf, x2_bf)
+        y_bf.float().sum().backward()
+        assert torch.isfinite(y_bf).all() and cga.conv.weight.grad is not None
+
+    # 2. SobelS4PixelShuffle4x stride-2 2x2 conv exact parity & zero 4D grad-stride mismatch (#731 P0-3)
+    ps = vos_models.SobelS4PixelShuffle4x(d4=64, c2=32, scale=4, norm_type="gn").to(dev)
+    with torch.no_grad():
+        ps.ps_head.weight.normal_(0.0, 0.05)
+    f4 = torch.randn(4, 64, 16, 16, device=dev, requires_grad=True)
+    f_s2 = torch.randn(4, 32, 32, 32, device=dev, requires_grad=True)
+    rgb = torch.randn(2, 2, 3, 64, 64, device=dev)
+
+    y_fast = ps(f4, f_s2, (64, 64), frames_rgb=rgb)
+    # Reference using explicit pixel_unshuffle + torch.cat
+    s2_un = F.pixel_unshuffle(f_s2, 2)
+    edges_s4, _ = ps._compute_edges_s4(rgb, 4, 16, 16, f4, return_mag=False)
+    fused_ref = ps.weight_net(torch.cat([f4, s2_un, edges_s4], dim=1))
+    y_ref = F.interpolate(ps.mask_head_s4(f4), size=(64, 64), mode="bilinear", align_corners=False) + (
+        torch.tanh(ps.gamma_ps) * F.pixel_shuffle(ps.ps_head(fused_ref), 4)
+    )
+    assert (y_fast - y_ref).abs().max().item() < 1e-4
+    y_fast.sum().backward()
+    w0 = ps.weight_net[0].conv.weight
+    assert w0.grad is not None and w0.stride() == w0.grad.stride(), (
+        f"PS4x weight_net[0].conv stride mismatch: w={w0.stride()} grad={w0.grad.stride()}"
+    )
+
+
+def test_object_pointer_distractor_mfbank_causality_edge_masks_and_compile() -> None:
+    """Verify Gen 8 `ObjectPointerDistractorMFBank`: exact +26ch, strict causality, edge masks, & fullgraph compile."""
+    dev = _device()
+    torch.manual_seed(803)
+
+    bank = vos_models.SelfBootstrappedMultiFrameBank(
+        d_in=64, c_mf=32, occ_stats_in_dim=8, use_ptr_dist_bank=True, ptr_k_fg=4, ptr_k_neg=4
+    ).to(dev)
+    assert bank.out_dim == 32 + 6 + 26
+
+    B, T, Hp, Wp = 4, 8, 8, 8
+    x_mid = torch.randn(B, T, Hp, Wp, 64, device=dev, requires_grad=True)
+    phi_mid = torch.randn(B, T, Hp, Wp, 32, device=dev, requires_grad=True)
+    # Edge prompts: empty, 1px tiny, normal box, full all-1 (strict_bg empty!)
+    prompt = torch.zeros(B, 1, Hp * 4, Wp * 4, device=dev)
+    prompt[1, 0, 16, 16] = 1.0
+    prompt[2, 0, 8:16, 8:16] = 1.0
+    prompt[3, 0, :, :] = 1.0
+
+    out = bank(x_mid, phi_mid, prompt)
+    assert out["dense"].shape == (B, T, Hp, Wp, bank.out_dim)
+    assert torch.isfinite(out["dense"]).all()
+    (out["dense"].float().square().mean() + out["mid_mask_logits"].float().square().mean()).backward()
+    missing = [n for n, p in bank.named_parameters() if p.grad is None]
+    assert not missing, f"ObjectPointerDistractorMFBank missing grads: {missing}"
+    bad = [n for n, p in bank.named_parameters() if not torch.isfinite(p.grad).all()]
+    assert not bad, f"ObjectPointerDistractorMFBank non-finite grads: {bad}"
+
+    # Strict causality check on _compute_ptr_dist_features: perturbing frames 4..7 MUST NOT change frames 0..3!
+    with torch.no_grad():
+        phi_a = F.normalize(torch.randn(2, 8, 64, 32, device=dev), dim=-1)
+        phi_b = phi_a.clone()
+        phi_b[:, 4:] = F.normalize(torch.randn(2, 4, 64, 32, device=dev), dim=-1)
+        p_a = torch.rand(2, 8, 8, 8, device=dev)
+        p_b = p_a.clone()
+        p_b[:, 4:] = torch.rand(2, 4, 8, 8, device=dev)
+        conf_a = torch.rand(2, 8, device=dev)
+        conf_a[:, 0] = 1.0
+        conf_b = conf_a.clone()
+        conf_b[:, 4:] = torch.rand(2, 4, device=dev)
+        # Build strictly causal t_prev_idx
+        t_idx = torch.arange(8, device=dev)
+        lag = (t_idx[:, None] - 1 - t_idx[None, :]).clamp_min(0).float()
+        prev_mask = t_idx[None, :] < t_idx[:, None]
+        prev_mask[0, 0] = True
+        sc_a = (conf_a.unsqueeze(1) - (0.08 * lag.clamp_max(6.0) + 1e-4 * lag).unsqueeze(0)).masked_fill(~prev_mask.unsqueeze(0), -1e4)
+        sc_b = (conf_b.unsqueeze(1) - (0.08 * lag.clamp_max(6.0) + 1e-4 * lag).unsqueeze(0)).masked_fill(~prev_mask.unsqueeze(0), -1e4)
+        tp_a = sc_a.argmax(dim=-1)
+        tp_b = sc_b.argmax(dim=-1)
+
+        pf_a = bank._compute_ptr_dist_features(phi_a, phi_a, p_a, p_a, conf_a, tp_a, Hp=8, Wp=8, dtype=torch.float32)
+        pf_b = bank._compute_ptr_dist_features(phi_b, phi_b, p_b, p_b, conf_b, tp_b, Hp=8, Wp=8, dtype=torch.float32)
+        assert torch.equal(pf_a[:, :4], pf_b[:, :4]), (
+            f"PtrDistMFBank causality leak: max diff={(pf_a[:, :4] - pf_b[:, :4]).abs().max().item()}"
+        )
+
+    # Fullgraph compile verification (zero D2H syncs / zero graph breaks!)
+    if dev.type == "cuda":
+        torch._dynamo.reset()
+        bank_c = torch.compile(bank, fullgraph=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out_c = bank_c(x_mid.detach(), phi_mid.detach(), prompt)
+        assert torch.isfinite(out_c["dense"]).all()

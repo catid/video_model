@@ -2325,6 +2325,123 @@ def compute_uncertainty_loss(
         return (frame_unc * vis_fw).sum() / vis_sum * any_vis
 
 
+def compute_distractor_loss(
+    mask_logits: torch.Tensor,
+    target_masks: torch.Tensor,
+    distractor_mask: torch.Tensor,
+    *,
+    valid_frame_mask: torch.Tensor | None = None,
+    ignore_pixel_mask: torch.Tensor | None = None,
+    sample_weights: torch.Tensor | None = None,
+    margin: float | torch.Tensor = 0.5,
+    gamma: float | torch.Tensor = 1.0,
+    guard_radius: int = 2,
+    min_pixels: float = 4.0,
+    slice_prop: bool = True,
+) -> torch.Tensor:
+    """Gen 8 (`#724` §2.3) boundary-guarded hard-negative same-video sibling distractor loss (`L_dist_logit`).
+
+    Applies an `r`-pixel target dilation guard (`5x5` max-pool for `r=2`) so pixels within `r` px of the
+    target contour are never repelled, computes focal softplus margin `p^gamma * softplus(z + margin)`
+    strictly on `t >= 1` valid non-ignored sibling pixels, and normalizes by `W_tot` (total valid frames)
+    for spike-free gradients (`#329` v2.1 law). 100% zero D2H syncs & `torch.compile(fullgraph=True)` clean!
+    """
+    with torch.amp.autocast(device_type=mask_logits.device.type, enabled=False):
+        z = mask_logits.float()
+        y = target_masks.float()
+        s = distractor_mask.float()
+        if z.ndim == 4:
+            z = z.unsqueeze(2)
+        if y.ndim == 4:
+            y = y.unsqueeze(2)
+        if s.ndim == 4:
+            s = s.unsqueeze(2)
+
+        bsz, t_full, _, h, w = z.shape
+        if slice_prop:
+            if t_full <= 1:
+                return z.sum() * 0.0
+            z = z[:, 1:].contiguous()
+            y = y[:, 1:].contiguous()
+            s = s[:, 1:].contiguous()
+        t_sub = int(z.shape[1])
+        if t_sub == 0:
+            return z.sum() * 0.0
+
+        dev = z.device
+        if y.shape[-2:] != (h, w):
+            y = F.interpolate(
+                y.reshape(bsz * t_sub, 1, y.shape[-2], y.shape[-1]),
+                size=(h, w),
+                mode="nearest",
+            ).reshape(bsz, t_sub, 1, h, w)
+        if s.shape[-2:] != (h, w):
+            s = F.interpolate(
+                s.reshape(bsz * t_sub, 1, s.shape[-2], s.shape[-1]),
+                size=(h, w),
+                mode="nearest",
+            ).reshape(bsz, t_sub, 1, h, w)
+
+        if valid_frame_mask is None:
+            vf = torch.ones((bsz, t_sub), dtype=torch.float32, device=dev)
+        else:
+            vf_in = valid_frame_mask.to(device=dev, dtype=torch.float32)
+            vf = vf_in[:, 1:] if (slice_prop and vf_in.shape[1] == t_full) else vf_in[:, :t_sub]
+
+        sw = (
+            torch.ones((bsz,), dtype=torch.float32, device=dev)
+            if sample_weights is None
+            else sample_weights.to(device=dev, dtype=torch.float32)
+        )
+
+        with torch.no_grad():
+            r = max(0, int(guard_radius))
+            if r > 0:
+                k = 2 * r + 1
+                y_guard = F.max_pool2d(
+                    (y > 0.5).float().reshape(bsz * t_sub, 1, h, w),
+                    kernel_size=k,
+                    stride=1,
+                    padding=r,
+                ).reshape(bsz, t_sub, 1, h, w)
+            else:
+                y_guard = (y > 0.5).float()
+
+            d_clean = (s > 0.5).float() * (1.0 - y_guard)
+            if ignore_pixel_mask is not None:
+                ign = ignore_pixel_mask.to(device=dev, dtype=torch.float32)
+                if ign.ndim == 4:
+                    ign = ign.unsqueeze(2)
+                if slice_prop and ign.shape[1] == t_full:
+                    ign = ign[:, 1:]
+                elif ign.shape[1] > t_sub:
+                    ign = ign[:, :t_sub]
+                if ign.shape[-2:] != (h, w):
+                    ign = F.interpolate(
+                        ign.reshape(bsz * t_sub, 1, ign.shape[-2], ign.shape[-1]),
+                        size=(h, w),
+                        mode="nearest",
+                    ).reshape(bsz, t_sub, 1, h, w)
+                v_pix = (1.0 - ign.clamp(0.0, 1.0))
+                d_clean = d_clean * v_pix
+                has_valid_pix = (v_pix.sum(dim=(2, 3, 4)) > 0.0).float() * vf
+            else:
+                has_valid_pix = vf
+
+            d_area = d_clean.sum(dim=(2, 3, 4))  # (B, t_sub)
+            min_px = max(1.0, float(min_pixels))
+            has_dist = (d_area >= min_px).float()
+
+        probs = torch.sigmoid(z)
+        ell_pix = probs.pow(gamma) * F.softplus(z + margin)
+        frame_dist = (d_clean * ell_pix).sum(dim=(2, 3, 4)) / d_area.clamp(min=min_px)
+
+        fw = has_valid_pix * sw.view(bsz, 1)
+        w_tot = fw.sum().clamp(min=1.0)
+        any_valid = (fw.sum() > 0.0).float()
+        return ((frame_dist * has_dist * fw).sum() / w_tot) * any_valid
+
+
 class VOSLoss(nn.Module):
     """Composite FP32 VOS supervision loss with strict ignore/gap masking & deep supervision.
 
@@ -2389,6 +2506,10 @@ class VOSLoss(nn.Module):
         pointrend_weight: float = 0.0,
         unc_weight: float = 0.0,
         pass1_aux_weight: float = 0.0,
+        distractor_loss_weight: float = 0.0,
+        distractor_margin: float = 0.5,
+        distractor_gamma: float = 1.0,
+        distractor_guard_radius: int = 2,
         aux_native_res: bool = True,
     ) -> None:
         super().__init__()
@@ -2440,6 +2561,10 @@ class VOSLoss(nn.Module):
         self.pointrend_weight = float(max(0.0, float(pointrend_weight)))
         self.unc_weight = float(max(0.0, float(unc_weight)))
         self.pass1_aux_weight = float(max(0.0, float(pass1_aux_weight)))
+        self.distractor_loss_weight = float(max(0.0, float(distractor_loss_weight)))
+        self.distractor_margin = float(distractor_margin)
+        self.distractor_gamma = float(max(0.0, float(distractor_gamma)))
+        self.distractor_guard_radius = max(0, int(distractor_guard_radius))
         self.aux_native_res = bool(aux_native_res)
         self._scalar_cache: dict[tuple[torch.device, float], torch.Tensor] = {}
 
@@ -2482,6 +2607,10 @@ class VOSLoss(nn.Module):
     def set_pass1_aux_weight(self, weight: float) -> None:
         """Dynamically update Gen 7 `DecoderIterCorr2Pass` Pass-1 `s=4` lightweight supervision weight."""
         self.pass1_aux_weight = float(max(0.0, float(weight)))
+
+    def set_distractor_loss_weight(self, weight: float) -> None:
+        """Dynamically update Gen 8 same-video sibling distractor loss weight (`L_dist_logit`)."""
+        self.distractor_loss_weight = float(max(0.0, float(weight)))
 
     def set_lovasz_weight(self, weight: float) -> None:
         """Dynamically update sampled Lovász-Hinge loss weight (no-op on v1)."""
@@ -2873,6 +3002,8 @@ class VOSLoss(nn.Module):
         pass1_mask_logits_s4: torch.Tensor | None = None,
         unc_weight: float | None = None,
         pass1_aux_weight: float | None = None,
+        distractor_mask: torch.Tensor | None = None,
+        distractor_loss_weight: float | None = None,
         return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Compute FP32 VOS loss (`v1` or `v2`) and detached diagnostic metrics."""
@@ -3257,6 +3388,29 @@ class VOSLoss(nn.Module):
             else:
                 unc_loss = zero
 
+            # Optional Gen 8 (`#724` §2.3) zero-rebuild same-video sibling distractor suppression loss (`L_dist_logit`)
+            eff_dist_w = (
+                self.distractor_loss_weight
+                if distractor_loss_weight is None
+                else float(max(0.0, distractor_loss_weight))
+            )
+            if distractor_mask is not None and eff_dist_w > 0.0 and t_len > 1:
+                distractor_loss = compute_distractor_loss(
+                    logits,
+                    targets,
+                    distractor_mask,
+                    valid_frame_mask=vf,
+                    ignore_pixel_mask=ign_full,
+                    sample_weights=sw,
+                    margin=self.distractor_margin,
+                    gamma=self.distractor_gamma,
+                    guard_radius=self.distractor_guard_radius,
+                    slice_prop=True,
+                )
+                total_loss = total_loss + eff_dist_w * distractor_loss
+            else:
+                distractor_loss = zero
+
             if not return_metrics:
                 return total_loss, {}
 
@@ -3272,6 +3426,7 @@ class VOSLoss(nn.Module):
                 "loss_pointrend": float(pointrend_loss.detach().item()),
                 "loss_pass1_s4": float(pass1_s4_loss.detach().item()),
                 "loss_unc": float(unc_loss.detach().item()),
+                "loss_distractor": float(distractor_loss.detach().item()),
             }
             if self.loss_version == "v2":
                 metrics["loss_ohem_bce"] = metrics["loss_bce_focal"]

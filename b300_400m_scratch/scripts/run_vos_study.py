@@ -221,7 +221,17 @@ GEN7_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8", "family": "corr_gdn2_v3", "tag": "g7b_2h2g4a_ps4x", "default_bs": 4},
 ]
 
-# All 83 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+# 6 Gen 8 ~400M presets (`#733`: 2H:2G:4A PS4x+IC2, PtrBank, 2H:0G:6A, Y-128 CorrYaad-ETTT, L=12 D=1536, 2H:2G:4A 2-Tap)
+GEN8_ARCH_PRESETS: list[dict[str, Any]] = [
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_ps4x_ic2_2048_l8", "family": "corr_gdn2_v3", "tag": "g8_2h2g4a_ps4x_ic2", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8", "family": "corr_gdn2_v3", "tag": "g8_2h2g4a_ptrbank_ps4x", "default_bs": 4},
+    {"preset": "corrgdn2_2h0g6a_asym_mfbank_ps4x_2048_l8", "family": "corr_gdn2_v3", "tag": "g8_2h0g6a_ps4x", "default_bs": 4},
+    {"preset": "corryaad_2h2y4a_asym_mfbank_ps4x_2048_l8", "family": "corr_gdn2_v3", "tag": "g8_yaad_2h2y4a_ps4x", "default_bs": 4},
+    {"preset": "corrgdn2_l12_1536_asym_mfbank_ps4x_2048", "family": "corr_gdn2_v3", "tag": "g8_l12_1536_ps4x", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_2tap_2048_l8", "family": "corr_gdn2_v3", "tag": "g8_2h2g4a_2tap", "default_bs": 4},
+]
+
+# All 89 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
 ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     GEN1_ARCH_PRESETS
     + GEN1B_COMPOSE_PRESETS
@@ -230,6 +240,7 @@ ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     + GEN5_ARCH_PRESETS
     + GEN6_ARCH_PRESETS
     + GEN7_ARCH_PRESETS
+    + GEN8_ARCH_PRESETS
 )
 
 # Default B300-optimized VOS optimizer kwargs (`#250` + `#314`/`#319` Gen 3 optimizers)
@@ -679,6 +690,16 @@ class VOSRunSpec:
     eval_roi_zoom: bool = False
     roi_zoom_mode: str | None = None
     roi_zoom_area_thresh: float | None = None
+    # Gen 8 (`#722`/`#724`/`#733`) Composed S2L+RZ-v2+HMM & Same-Video Sibling Distractor Loss flags (all off/None default!)
+    eval_composed_s2l_rz: bool = False
+    composed_rz_area_thresh: float | None = None
+    composed_rz_ultra_thresh: float | None = None
+    composed_s2l_min_area: float | None = None
+    distractor_loss_weight: float = 0.0
+    distractor_margin: float | None = None
+    distractor_gamma: float | None = None
+    distractor_guard_radius: int | None = None
+    distractor_cooldown_floor: float | None = None
     overlap_trunk_opt: bool = False
     # Gen 7/7B (`#676`/`#700`) IterCorr+L_unc, SPRINT-VOS, S9/NVFP4/FP8-SDPA, & Stage-4 T=16 flags (all off/None default!)
     unc_weight: float | None = None
@@ -936,6 +957,12 @@ def extract_run_metrics(summary: dict[str, Any]) -> dict[str, Any]:
         else None,
         "roi_zoom_hmm_bayes_jf": float(best_dict["roi_zoom_hmm_bayes_jf"])
         if isinstance(best_dict, dict) and best_dict.get("roi_zoom_hmm_bayes_jf") is not None
+        else None,
+        "composed_s2l_rz_jf": float(best_dict["composed_s2l_rz_jf"])
+        if isinstance(best_dict, dict) and best_dict.get("composed_s2l_rz_jf") is not None
+        else None,
+        "composed_s2l_rz_hmm_bayes_jf": float(best_dict["composed_s2l_rz_hmm_bayes_jf"])
+        if isinstance(best_dict, dict) and best_dict.get("composed_s2l_rz_hmm_bayes_jf") is not None
         else None,
     }
 
@@ -1213,6 +1240,24 @@ def build_torchrun_command(
         cmd.extend(["--roi-zoom-mode", str(spec.roi_zoom_mode)])
     if spec.roi_zoom_area_thresh is not None:
         cmd.extend(["--roi-zoom-area-thresh", f"{spec.roi_zoom_area_thresh:.6g}"])
+    if spec.eval_composed_s2l_rz:
+        cmd.append("--eval-composed-s2l-rz")
+    if spec.composed_rz_area_thresh is not None:
+        cmd.extend(["--composed-rz-area-thresh", f"{spec.composed_rz_area_thresh:.6g}"])
+    if spec.composed_rz_ultra_thresh is not None:
+        cmd.extend(["--composed-rz-ultra-thresh", f"{spec.composed_rz_ultra_thresh:.6g}"])
+    if spec.composed_s2l_min_area is not None:
+        cmd.extend(["--composed-s2l-min-area", f"{spec.composed_s2l_min_area:.6g}"])
+    if spec.distractor_loss_weight > 0.0:
+        cmd.extend(["--distractor-loss-weight", f"{spec.distractor_loss_weight:.6g}"])
+    if spec.distractor_margin is not None:
+        cmd.extend(["--distractor-margin", f"{spec.distractor_margin:.6g}"])
+    if spec.distractor_gamma is not None:
+        cmd.extend(["--distractor-gamma", f"{spec.distractor_gamma:.6g}"])
+    if spec.distractor_guard_radius is not None:
+        cmd.extend(["--distractor-guard-radius", str(int(spec.distractor_guard_radius))])
+    if spec.distractor_cooldown_floor is not None:
+        cmd.extend(["--distractor-cooldown-floor", f"{spec.distractor_cooldown_floor:.6g}"])
     if spec.overlap_trunk_opt:
         cmd.append("--overlap-trunk-opt")
     if spec.unc_weight is not None:
@@ -1583,6 +1628,10 @@ class VOSStudyRunner:
                 "eval_roi_zoom": False,
                 "roi_zoom_mode": None,
                 "roi_zoom_area_thresh": None,
+                "eval_composed_s2l_rz": False,
+                "composed_rz_area_thresh": None,
+                "composed_rz_ultra_thresh": None,
+                "composed_s2l_min_area": None,
                 "t16_manifest": None,
                 "t16_real_mix_prob": None,
                 "t16_t8_interleave_prob": None,
@@ -2604,7 +2653,11 @@ def load_custom_spec_file(
         tiny_zi_val = float(_get(item, "tiny_zoom_in_prob", 0.0))
         aniso_ar_val = float(_get(item, "aniso_ar_prob", 0.0))
         anc_mono_raw = _get(item, "anchor_swap_monotonic", None)
-        tstride_v2_val = bool(_get(item, "temporal_stride_v2", False))
+        tstride_prob_val = float(_get(item, "temporal_stride_prob", 0.0))
+        if "temporal_stride_prob" in item and tstride_prob_val <= 0.0 and "temporal_stride_v2" not in item:
+            tstride_v2_val = False
+        else:
+            tstride_v2_val = bool(_get(item, "temporal_stride_v2", False))
         pr_w_val = _get(item, "pointrend_weight", None)
         eval_vit_val = bool(_get(item, "eval_viterbi", False))
         eval_hb_raw = _get(item, "eval_hmm_bayes", None)
@@ -2615,6 +2668,15 @@ def load_custom_spec_file(
         eval_rz_val = bool(_get(item, "eval_roi_zoom", False))
         rz_mode_val = _get(item, "roi_zoom_mode", None)
         rz_ath_val = _get(item, "roi_zoom_area_thresh", None)
+        eval_comp_val = bool(_get(item, "eval_composed_s2l_rz", _get(item, "composed_s2l_rz", False)))
+        comp_rz_ath_val = _get(item, "composed_rz_area_thresh", None)
+        comp_rz_uth_val = _get(item, "composed_rz_ultra_thresh", None)
+        comp_s2l_ma_val = _get(item, "composed_s2l_min_area", None)
+        dist_w_val = float(_get(item, "distractor_loss_weight", 0.0))
+        dist_m_val = _get(item, "distractor_margin", None)
+        dist_g_val = _get(item, "distractor_gamma", None)
+        dist_r_val = _get(item, "distractor_guard_radius", None)
+        dist_cd_val = _get(item, "distractor_cooldown_floor", None)
         ovl_trunk_val = bool(_get(item, "overlap_trunk_opt", _get(item, "stem_opt_overlap", False)))
         unc_w_val = _get(item, "unc_weight", _get(item, "unc_loss_weight", None))
         p1_aux_w_val = _get(item, "pass1_aux_weight", None)
@@ -2749,6 +2811,15 @@ def load_custom_spec_file(
                 eval_roi_zoom=eval_rz_val,
                 roi_zoom_mode=str(rz_mode_val) if rz_mode_val else None,
                 roi_zoom_area_thresh=float(rz_ath_val) if rz_ath_val is not None else None,
+                eval_composed_s2l_rz=eval_comp_val,
+                composed_rz_area_thresh=float(comp_rz_ath_val) if comp_rz_ath_val is not None else None,
+                composed_rz_ultra_thresh=float(comp_rz_uth_val) if comp_rz_uth_val is not None else None,
+                composed_s2l_min_area=float(comp_s2l_ma_val) if comp_s2l_ma_val is not None else None,
+                distractor_loss_weight=dist_w_val,
+                distractor_margin=float(dist_m_val) if dist_m_val is not None else None,
+                distractor_gamma=float(dist_g_val) if dist_g_val is not None else None,
+                distractor_guard_radius=int(dist_r_val) if dist_r_val is not None else None,
+                distractor_cooldown_floor=float(dist_cd_val) if dist_cd_val is not None else None,
                 overlap_trunk_opt=ovl_trunk_val,
                 unc_weight=float(unc_w_val) if unc_w_val is not None else None,
                 pass1_aux_weight=float(p1_aux_w_val) if p1_aux_w_val is not None else None,

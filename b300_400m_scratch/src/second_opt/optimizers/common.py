@@ -26,6 +26,22 @@ except ImportError:  # pragma: no cover
     tl = None  # type: ignore[assignment]
     _HAS_TRITON = False
 
+try:
+    from triton.tools.tensor_descriptor import TensorDescriptor as _TritonTensorDescriptor
+
+    _HAS_HOST_TMA = True
+except Exception:  # pragma: no cover
+    _TritonTensorDescriptor = None  # type: ignore[assignment]
+    _HAS_HOST_TMA = False
+
+
+def _supports_host_tma(device: torch.device | None) -> bool:
+    """Return True when Blackwell/Hopper (`sm >= 90`) 2D Host TMA (`TensorDescriptor`) is available."""
+    if not (_HAS_TRITON and _HAS_HOST_TMA and device is not None and device.type == "cuda"):
+        return False
+    major, _minor = torch.cuda.get_device_capability(device)
+    return major >= 9
+
 
 # =============================================================================
 # StepTimingRecorder (Event-Pooled, Stream-Local Sync, Deferred Resolution)
@@ -3500,6 +3516,114 @@ if _HAS_TRITON:
             tl.store(S_ptr + off_ji, new_ji, mask=m_ji)
 
     @triton.jit
+    def _tri_pid_to_mn(pid_tri):
+        """Exact branch-free O(1) mapping `pid_tri in [0, nt*(nt+1)//2)` -> `(tm, tn)` with `0 <= tm <= tn`."""
+        p64 = pid_tri.to(tl.int64)
+        tn = tl.floor((tl.sqrt(8.0 * p64.to(tl.float64) + 1.0) - 1.0) * 0.5).to(tl.int64)
+        tri = tn * (tn + 1) // 2
+        tn = tl.where(tri + tn + 1 <= p64, tn + 1, tn)
+        tri = tn * (tn + 1) // 2
+        tn = tl.where(tri > p64, tn - 1, tn)
+        tri = tn * (tn + 1) // 2
+        tm = p64 - tri
+        return tm.to(tl.int32), tn.to(tl.int32)
+
+    @triton.jit
+    def _okls_syrk_ema_bf16_2dtma_kernel(
+        a_desc,         # 2D TensorDescriptor: [B*R, K] (block=[BLOCK, BLOCK_K]) if !TRANSPOSE_A
+                        #                   or [B*K, R] (block=[BLOCK_K, BLOCK]) if TRANSPOSE_A
+        s_desc_mn,      # 2D TensorDescriptor: [B*R, R] FP32, block_shape=[BLOCK, HALF]
+        s_desc_nm,      # 2D TensorDescriptor: [B*R, R] FP32, block_shape=[HALF, BLOCK]
+        alpha_ptr,      # (B,) FP32 when HAS_ALPHA_VEC else dummy
+        R,
+        K,
+        beta,
+        diag_add,
+        ALPHA_SCALAR,
+        HAS_DIAG_ADD: tl.constexpr,
+        HAS_ALPHA_VEC: tl.constexpr,
+        TRANSPOSE_A: tl.constexpr,
+        SYMMETRIZE_S: tl.constexpr,
+        BLOCK: tl.constexpr,        # 128 or 64
+        HALF: tl.constexpr,         # BLOCK // 2 (64 or 32)
+        BLOCK_K: tl.constexpr,      # 64 -> 3 * 2 * 128 * 64 * 2B = 96 KB SMEM <= 99 KB
+        NUM_STAGES: tl.constexpr,   # 3
+    ):
+        """1-launch Blackwell 2D-TMA upper-triangle SYRK + split-half 2D-TMA FP32 EMA + Symmetrize + Diag-Add.
+
+        Preconditions enforced by host dispatcher:
+          - `R % BLOCK == 0` (no cross-batch row bleed in `A` or boundary masking in `S`)
+          - `K % 8 == 0` if `not TRANSPOSE_A` (16B TMA inner-stride; OOB K zero-padded)
+          - `K % BLOCK_K == 0` if `TRANSPOSE_A` (no cross-batch row bleed along `B*K`)
+        """
+        pid_tri = tl.program_id(0)
+        pid_b = tl.program_id(1)
+        tm, tn = _tri_pid_to_mn(pid_tri)
+
+        acc = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
+
+        if TRANSPOSE_A:
+            k_base = pid_b * K
+            m_col = tm * BLOCK
+            n_col = tn * BLOCK
+            for k0 in tl.range(0, K, BLOCK_K, num_stages=NUM_STAGES, warp_specialize=False):
+                am = a_desc.load([k_base + k0, m_col])
+                an = a_desc.load([k_base + k0, n_col])
+                acc = tl.dot(tl.trans(am), an, acc)
+        else:
+            row_base = pid_b * R
+            m_off = row_base + tm * BLOCK
+            n_off = row_base + tn * BLOCK
+            for k0 in tl.range(0, K, BLOCK_K, num_stages=NUM_STAGES, warp_specialize=False):
+                am = a_desc.load([m_off, k0])
+                an = a_desc.load([n_off, k0])
+                acc = tl.dot(am, tl.trans(an), acc)
+
+        alpha_val = tl.load(alpha_ptr + pid_b.to(tl.int64)).to(tl.float32) if HAS_ALPHA_VEC else ALPHA_SCALAR
+        s_row_base = pid_b * R
+        sm_off = s_row_base + tm * BLOCK
+        sn_off = s_row_base + tn * BLOCK
+        m_c = tm * BLOCK
+        n_c = tn * BLOCK
+
+        if tm == tn:
+            acc_sym = 0.5 * (acc + tl.trans(acc))
+            a_l, a_r = tl.split(acc_sym.reshape(BLOCK, 2, HALF).permute(0, 2, 1))
+            s_l = s_desc_mn.load([sm_off, n_c])
+            s_r = s_desc_mn.load([sm_off, n_c + HALF])
+            if SYMMETRIZE_S:
+                s_l_t = s_desc_nm.load([sm_off, m_c])
+                s_r_t = s_desc_nm.load([sm_off + HALF, m_c])
+                s_l = 0.5 * (s_l + tl.trans(s_l_t))
+                s_r = 0.5 * (s_r + tl.trans(s_r_t))
+            o_l = beta * s_l + alpha_val * a_l
+            o_r = beta * s_r + alpha_val * a_r
+            if HAS_DIAG_ADD:
+                r_idx = tl.arange(0, BLOCK)[:, None]
+                c_l = tl.arange(0, HALF)[None, :]
+                o_l = tl.where(r_idx == c_l, o_l + diag_add, o_l)
+                o_r = tl.where(r_idx == (c_l + HALF), o_r + diag_add, o_r)
+            s_desc_mn.store([sm_off, n_c], o_l)
+            s_desc_mn.store([sm_off, n_c + HALF], o_r)
+        else:
+            a_l, a_r = tl.split(acc.reshape(BLOCK, 2, HALF).permute(0, 2, 1))
+            s_l = s_desc_mn.load([sm_off, n_c])
+            if SYMMETRIZE_S:
+                s_l_t = s_desc_nm.load([sn_off, m_c])
+                s_l = 0.5 * (s_l + tl.trans(s_l_t))
+            o_l = beta * s_l + alpha_val * a_l
+            s_desc_mn.store([sm_off, n_c], o_l)
+            s_desc_nm.store([sn_off, m_c], tl.trans(o_l))
+
+            s_r = s_desc_mn.load([sm_off, n_c + HALF])
+            if SYMMETRIZE_S:
+                s_r_t = s_desc_nm.load([sn_off + HALF, m_c])
+                s_r = 0.5 * (s_r + tl.trans(s_r_t))
+            o_r = beta * s_r + alpha_val * a_r
+            s_desc_mn.store([sm_off, n_c + HALF], o_r)
+            s_desc_nm.store([sn_off + HALF, m_c], tl.trans(o_r))
+
+    @triton.jit
     def _bf16_syrk_ema_kernel(
         S_ptr,
         A_ptr,
@@ -3512,30 +3636,21 @@ if _HAS_TRITON:
         HAS_ALPHA_VEC: tl.constexpr,
         ALPHA_SCALAR,
         TRANSPOSE_A: tl.constexpr,
+        SYMMETRIZE_S: tl.constexpr,
         BM: tl.constexpr,
         BK: tl.constexpr,
         NUM_STAGES: tl.constexpr,
     ):
-        """Fused symmetric BF16-input Tensor Core SYRK EMA into FP32 S (zero extra VRAM!).
+        """Universal pointer-based upper-triangle BF16 Tensor Core SYRK EMA into FP32 S (zero extra VRAM!).
 
         Computes in-place:
           S[b] <- beta * sym(S[b]) + alpha[b] * (A[b] @ A[b]^T) + diag_add * I   (TRANSPOSE_A=False)
           S[b] <- beta * sym(S[b]) + alpha[b] * (A[b]^T @ A[b]) + diag_add * I   (TRANSPOSE_A=True)
-        Only computes the lower triangle of tiles (half the FLOPs) and mirrors symmetrically.
+        Only computes the upper triangle of tiles (half the FLOPs) and mirrors symmetrically.
         """
         pid_t = tl.program_id(0)
         pid_b = tl.program_id(1).to(tl.int64)
-
-        # Invert tri_start = pid_i * (pid_i + 1) // 2 <= pid_t
-        pid_i = tl.floor((tl.sqrt(8.0 * pid_t.to(tl.float64) + 1.0) - 1.0) * 0.5).to(tl.int32)
-        tri_start = (pid_i * (pid_i + 1)) // 2
-        if tri_start > pid_t:
-            pid_i -= 1
-            tri_start = (pid_i * (pid_i + 1)) // 2
-        elif tri_start + pid_i + 1 <= pid_t:
-            pid_i += 1
-            tri_start = (pid_i * (pid_i + 1)) // 2
-        pid_j = pid_t - tri_start
+        pid_i, pid_j = _tri_pid_to_mn(pid_t)
 
         r64 = tl.full((), r, tl.int64)
         k64 = tl.full((), k_dim, tl.int64)
@@ -3550,7 +3665,7 @@ if _HAS_TRITON:
 
         if TRANSPOSE_A:
             # A has shape (B, k_dim, r); compute A^T @ A
-            for k0 in tl.range(0, k_dim, BK, num_stages=NUM_STAGES):
+            for k0 in tl.range(0, k_dim, BK, num_stages=NUM_STAGES, warp_specialize=False):
                 rk = k0.to(tl.int64) + lk
                 mk = rk < k64
                 ai = tl.load(
@@ -3566,7 +3681,7 @@ if _HAS_TRITON:
                 acc = tl.dot(tl.trans(ai), aj, acc)
         else:
             # A has shape (B, r, k_dim); compute A @ A^T
-            for k0 in tl.range(0, k_dim, BK, num_stages=NUM_STAGES):
+            for k0 in tl.range(0, k_dim, BK, num_stages=NUM_STAGES, warp_specialize=False):
                 rk = k0.to(tl.int64) + lk
                 mk = rk < k64
                 ai = tl.load(
@@ -3596,8 +3711,11 @@ if _HAS_TRITON:
         else:
             m_ji = mj[:, None] & mi[None, :]
             off_ji = s_base + rj[:, None] * r64 + ri[None, :]
-            s_ji = tl.load(S_ptr + off_ji, mask=m_ji, other=0.0).to(tl.float32)
-            s_sym = 0.5 * (s_ij + tl.trans(s_ji))
+            if SYMMETRIZE_S:
+                s_ji = tl.load(S_ptr + off_ji, mask=m_ji, other=0.0).to(tl.float32)
+                s_sym = 0.5 * (s_ij + tl.trans(s_ji))
+            else:
+                s_sym = s_ij
             out = beta * s_sym + alpha_val * acc
             tl.store(S_ptr + off_ij, out, mask=m_ij)
             tl.store(S_ptr + off_ji, tl.trans(out), mask=m_ji)
@@ -4558,6 +4676,42 @@ def fused_sym_rankk_ema_(
 fused_sym_rank4_ema_ = fused_sym_rankk_ema_
 
 
+def _select_okls_syrk_tile(
+    B: int,
+    R: int,
+    K: int,
+    *,
+    block_m: int | None = None,
+    num_warps: int | None = None,
+    num_stages: int | None = None,
+) -> tuple[int, int, int, int]:
+    """Select `(BLOCK, BLOCK_K, num_warps, num_stages)` with guaranteed `SMEM <= 96 KB`."""
+    if block_m is not None:
+        bm = int(block_m)
+        if bm not in (32, 64, 128):
+            raise ValueError(f"Unsupported block_m={bm}; expected 32, 64, or 128")
+    elif R >= 128:
+        bm = 64 if (B <= 1 and R <= 1024) else 128
+    elif R >= 64:
+        bm = 64
+    else:
+        bm = 32
+
+    if bm == 128:
+        bk = 64
+        nw = 4 if num_warps is None else int(num_warps)
+        ns = 3 if num_stages is None else int(num_stages)
+    elif bm == 64:
+        bk = 64 if K >= 64 else 32
+        nw = 4 if num_warps is None else int(num_warps)
+        ns = 3 if num_stages is None else int(num_stages)
+    else:
+        bk = 32
+        nw = 4 if num_warps is None else int(num_warps)
+        ns = 2 if num_stages is None else int(num_stages)
+    return bm, bk, nw, ns
+
+
 @torch.no_grad()
 def fused_bf16_syrk_ema_(
     S: torch.Tensor,
@@ -4568,6 +4722,11 @@ def fused_bf16_syrk_ema_(
     alpha_vec: torch.Tensor | None = None,
     diag_add: float = 0.0,
     transpose_a: bool = False,
+    assume_symmetric_s: bool = False,
+    use_tma: bool = True,
+    block_m: int | None = None,
+    num_warps: int | None = None,
+    num_stages: int | None = None,
 ) -> None:
     """In-place zero-extra-VRAM symmetric BF16 Tensor Core SYRK EMA into FP32 `S`.
 
@@ -4575,41 +4734,111 @@ def fused_bf16_syrk_ema_(
       S[b] <- beta * sym(S[b]) + scale[b] * (A[b] @ A[b]^T) + diag_add * I   (transpose_a=False)
       S[b] <- beta * sym(S[b]) + scale[b] * (A[b]^T @ A[b]) + diag_add * I   (transpose_a=True)
     where `scale[b]` is `alpha_vec[b]` if provided else scalar `alpha`.
-    100% CUDA-graph safe with zero temporary `(B, r, r)` allocation!
+
+    Uses a 1-launch Blackwell/Hopper 2D-TMA upper-triangle kernel with split-half FP32 EMA
+    epilogue (`SMEM <= 96 KB`, 2 CTAs/SM, exact `0.0` bitwise symmetry, `0 B` temp VRAM) when
+    `use_tma=True` and divisibility/alignment preconditions hold, falling back seamlessly to
+    the universal upper-triangle pointer kernel or exact PyTorch path (CPU/FP64/tiny `r < 32`).
+    Set `assume_symmetric_s=True` ONLY when `S` is already guaranteed bitwise symmetric (`S == S.mT`)
+    to cut off-diagonal `S` HBM reads in half.
     """
+    if S.ndim != 3:
+        raise ValueError(f"Expected 3D (B, r, r) tensor S, got {tuple(S.shape)}")
     B, r, r2 = S.shape
     if r != r2:
         raise ValueError(f"Expected square (B, r, r) tensor S, got {tuple(S.shape)}")
     if B == 0 or r == 0:
         return
+    if A_bf16.ndim != 3:
+        raise ValueError(f"Expected 3D A_bf16 tensor, got {tuple(A_bf16.shape)}")
     k_dim = int(A_bf16.shape[1]) if transpose_a else int(A_bf16.shape[2])
     r_a = int(A_bf16.shape[2]) if transpose_a else int(A_bf16.shape[1])
     if A_bf16.shape[0] != B or r_a != r:
         raise ValueError(
             f"Incompatible A_bf16 shape {tuple(A_bf16.shape)} for S {tuple(S.shape)} (transpose_a={transpose_a})"
         )
+    if alpha_vec is not None:
+        if alpha_vec.ndim != 1 or int(alpha_vec.shape[0]) != B:
+            raise ValueError(f"Expected 1D alpha_vec of length {B}, got {tuple(alpha_vec.shape)}")
+        if alpha_vec.device != S.device:
+            raise ValueError(f"alpha_vec device {alpha_vec.device} != S device {S.device}")
+
+    if k_dim == 0:
+        S.copy_(0.5 * (S + S.mT))
+        S.mul_(float(beta))
+        if diag_add != 0.0:
+            S.diagonal(dim1=-2, dim2=-1).add_(float(diag_add))
+        return
 
     if (
         _HAS_TRITON
         and S.is_cuda
         and A_bf16.is_cuda
+        and S.device == A_bf16.device
         and S.dtype == torch.float32
         and A_bf16.dtype == torch.bfloat16
         and S.is_contiguous()
         and A_bf16.is_contiguous()
         and r >= 32
         and k_dim >= 16
-        and (alpha_vec is None or (alpha_vec.is_cuda and alpha_vec.dtype == torch.float32 and alpha_vec.is_contiguous()))
+        and (
+            alpha_vec is None
+            or (alpha_vec.is_cuda and alpha_vec.dtype == torch.float32 and alpha_vec.is_contiguous())
+        )
     ):
-        if r >= 128:
-            bm, bk, nw, ns = 128, 64, 4, 3
-        elif r >= 64:
-            bm, bk, nw, ns = 64, 64, 4, 3
-        else:
-            bm, bk, nw, ns = 32, 32, 4, 2
+        bm, bk, nw, ns = _select_okls_syrk_tile(
+            B, r, k_dim, block_m=block_m, num_warps=num_warps, num_stages=num_stages
+        )
         nb = triton.cdiv(r, bm)
+        grid = (nb * (nb + 1) // 2, B)
         a_arg = alpha_vec if alpha_vec is not None else S
-        _bf16_syrk_ema_kernel[(nb * (nb + 1) // 2, B)](
+        sym_s = not bool(assume_symmetric_s)
+
+        can_tma = bool(
+            use_tma
+            and _supports_host_tma(S.device)
+            and (A_bf16.data_ptr() % 16 == 0)
+            and (S.data_ptr() % 16 == 0)
+            and (bm >= 64)
+            and (r >= bm)
+            and (r % bm == 0)
+            and (k_dim >= bk)
+            and ((k_dim % bk == 0) if transpose_a else (k_dim % 8 == 0))
+        )
+        if can_tma:
+            if transpose_a:
+                a_2d = A_bf16.view(B * k_dim, r)
+                a_desc = _TritonTensorDescriptor.from_tensor(a_2d, [bk, bm])
+            else:
+                a_2d = A_bf16.view(B * r, k_dim)
+                a_desc = _TritonTensorDescriptor.from_tensor(a_2d, [bm, bk])
+            half = bm // 2
+            s_2d = S.view(B * r, r)
+            s_desc_mn = _TritonTensorDescriptor.from_tensor(s_2d, [bm, half])
+            s_desc_nm = _TritonTensorDescriptor.from_tensor(s_2d, [half, bm])
+            _okls_syrk_ema_bf16_2dtma_kernel[grid](
+                a_desc,
+                s_desc_mn,
+                s_desc_nm,
+                a_arg,
+                r,
+                k_dim,
+                float(beta),
+                float(diag_add),
+                float(alpha),
+                HAS_DIAG_ADD=bool(diag_add != 0.0),
+                HAS_ALPHA_VEC=bool(alpha_vec is not None),
+                TRANSPOSE_A=bool(transpose_a),
+                SYMMETRIZE_S=sym_s,
+                BLOCK=bm,
+                HALF=half,
+                BLOCK_K=bk,
+                NUM_STAGES=ns,
+                num_warps=nw,
+            )
+            return
+
+        _bf16_syrk_ema_kernel[grid](
             S,
             A_bf16,
             a_arg,
@@ -4621,6 +4850,7 @@ def fused_bf16_syrk_ema_(
             HAS_ALPHA_VEC=bool(alpha_vec is not None),
             ALPHA_SCALAR=float(alpha),
             TRANSPOSE_A=bool(transpose_a),
+            SYMMETRIZE_S=sym_s,
             BM=bm,
             BK=bk,
             NUM_STAGES=ns,
@@ -4628,14 +4858,19 @@ def fused_bf16_syrk_ema_(
         )
         return
 
-    # Fallback (small r, CPU, FP64, or non-contiguous)
-    A_w = A_bf16.to(dtype=S.dtype)
+    # Exact PyTorch fallback (small r, CPU, FP64, or non-contiguous)
+    calc_dt = torch.float64 if S.dtype == torch.float64 else torch.float32
+    A_w = A_bf16.to(dtype=calc_dt)
     dS = torch.bmm(A_w.mT, A_w) if transpose_a else torch.bmm(A_w, A_w.mT)
+    S_sym = 0.5 * (S.to(dtype=calc_dt) + S.to(dtype=calc_dt).mT)
     if alpha_vec is not None:
-        S.mul_(float(beta)).add_(dS * alpha_vec.to(dtype=S.dtype).view(B, 1, 1))
+        out = float(beta) * S_sym + dS * alpha_vec.to(dtype=calc_dt).view(B, 1, 1)
     else:
-        S.mul_(float(beta)).add_(dS, alpha=float(alpha))
-    symmetrize_inplace_(S, diag_add=diag_add)
+        out = float(beta) * S_sym + float(alpha) * dS
+    out = 0.5 * (out + out.mT)
+    if diag_add != 0.0:
+        out.diagonal(dim1=-2, dim2=-1).add_(float(diag_add))
+    S.copy_(out.to(dtype=S.dtype))
 
 
 @torch.no_grad()

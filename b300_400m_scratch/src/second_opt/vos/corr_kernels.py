@@ -5381,19 +5381,1052 @@ def triton_drm_s4_competition_v1(
     return (torch.tanh(gamma_slot.float()) * diff).to(dtype=compute_dtype).view(BT, 1, H4, W4)
 
 
+# =============================================================================
+# 7. Gen 8 S11 Wave-6C Zero-Atomic `DecoderIterCorr2Pass` s8 Top2 + Softmax-Warp
+# =============================================================================
+
+
+_SECOND_OPT_CORR_AUTOCAST_LIB = torch.library.Library("second_opt", "IMPL")
+
+
+def ic2_c2d_stats_warp_pytorch(
+    c2d: torch.Tensor,
+    p1_s8: torch.Tensor,
+    *,
+    radius: int = 2,
+    temp: float = 10.0,
+) -> torch.Tensor:
+    """Exact FP64-safe reference for `DecoderIterCorr2Pass` `s8` top2 + softmax warp (`[N, 3, H8, W8]`)."""
+    B, T, H8, W8, k2 = c2d.shape
+    N = B * T
+    r = int(radius)
+    compute_dtype = torch.float64 if (c2d.dtype == torch.float64 or p1_s8.dtype == torch.float64) else torch.float32
+
+    c2d_nchw = c2d.reshape(N, H8, W8, k2).permute(0, 3, 1, 2).to(dtype=compute_dtype)
+    top2 = torch.topk(c2d_nchw, k=2, dim=1).values
+    c2d_max = top2[:, 0:1]
+    c2d_margin = top2[:, 0:1] - top2[:, 1:2]
+
+    p1_f = p1_s8.to(dtype=compute_dtype)
+    p1_prev_s8 = (
+        torch.cat([p1_f[:, :1], p1_f[:, :-1]], dim=1).reshape(N, 1, H8, W8)
+        if T > 1
+        else p1_f.reshape(N, 1, H8, W8)
+    )
+    p1_prev_u = F.pad(p1_prev_s8, (r, r, r, r)).unfold(2, H8, 1).unfold(3, W8, 1).reshape(N, k2, H8, W8)
+    w_adj = torch.softmax(float(temp) * c2d_nchw, dim=1)
+    p1_warp_adj = (w_adj * p1_prev_u).sum(dim=1, keepdim=True)
+    return torch.cat([p1_warp_adj, c2d_max, c2d_margin], dim=1)
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _ic2_c2d_stats_warp_fwd_kernel(
+        c2d_ptr,        # [B*T*H8*W8, K2] contiguous
+        p1_ptr,         # [B*T, H8, W8] contiguous
+        out3_ptr,       # [B*T, 3, H8, W8] FP32 contiguous
+        idx1_ptr,       # [B*T*H8*W8] int32
+        idx2_ptr,       # [B*T*H8*W8] int32
+        B, T, H8, W8,
+        temp,
+        RADIUS: tl.constexpr,
+        K_SZ: tl.constexpr,
+        K2: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """1-pass zero-atomic top2 + softmax-warp directly from `[B, T, H8, W8, K2]` (SMEM <= 4 KB)."""
+        pid = tl.program_id(0).to(tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        H64 = tl.full((), H8, tl.int64)
+        W64 = tl.full((), W8, tl.int64)
+        hw64 = H64 * W64
+        tot_p = tl.full((), B, tl.int64) * T64 * hw64
+
+        p_offs = pid * BLOCK_P + tl.arange(0, BLOCK_P).to(tl.int64)
+        p_mask = p_offs < tot_p
+        k_offs = tl.arange(0, BLOCK_K).to(tl.int64)
+        k_mask = k_offs < K2
+        m2d = p_mask[:, None] & k_mask[None, :]
+
+        c_vals = tl.load(c2d_ptr + p_offs[:, None] * K2 + k_offs[None, :], mask=m2d, other=0.0).to(tl.float32)
+        c_masked = tl.where(k_mask[None, :], c_vals, -float("inf"))
+        top1, idx1 = tl.max(c_masked, axis=1, return_indices=True, return_indices_tie_break_left=True)
+        c_no1 = tl.where(k_mask[None, :] & (k_offs[None, :] != idx1[:, None]), c_vals, -float("inf"))
+        top2, idx2 = tl.max(c_no1, axis=1, return_indices=True, return_indices_tie_break_left=True)
+        margin = top1 - top2
+
+        ex = tl.where(k_mask[None, :], tl.math.exp2((c_vals - top1[:, None]) * (temp * 1.4426950408889634)), 0.0)
+        w = ex / tl.sum(ex, axis=1)[:, None]
+
+        n_idx = p_offs // hw64
+        rem = p_offs % hw64
+        y_idx = rem // W64
+        x_idx = rem % W64
+        b_idx = n_idx // T64
+        t_idx = n_idx % T64
+        n_prev = b_idx * T64 + tl.maximum(t_idx - 1, 0)
+
+        u_offs = k_offs // K_SZ
+        v_offs = k_offs % K_SZ
+        yp = y_idx[:, None] + u_offs[None, :] - RADIUS
+        xp = x_idx[:, None] + v_offs[None, :] - RADIUS
+        in_b = m2d & (yp >= 0) & (yp < H64) & (xp >= 0) & (xp < W64)
+        yp_s = tl.maximum(tl.minimum(yp, H64 - 1), 0)
+        xp_s = tl.maximum(tl.minimum(xp, W64 - 1), 0)
+
+        p_vals = tl.load(p1_ptr + (n_prev[:, None] * H64 + yp_s) * W64 + xp_s, mask=in_b, other=0.0).to(tl.float32)
+        warp = tl.sum(w * p_vals, axis=1)
+
+        out_base = n_idx * (3 * hw64) + rem
+        tl.store(out3_ptr + out_base, warp, mask=p_mask)
+        tl.store(out3_ptr + out_base + hw64, top1, mask=p_mask)
+        tl.store(out3_ptr + out_base + 2 * hw64, margin, mask=p_mask)
+        tl.store(idx1_ptr + p_offs, idx1.to(tl.int32), mask=p_mask)
+        tl.store(idx2_ptr + p_offs, idx2.to(tl.int32), mask=p_mask)
+
+    @triton.jit
+    def _ic2_c2d_stats_warp_bwd_kernel(
+        go3_ptr,        # [B*T, 3, H8, W8] FP32 contiguous
+        c2d_ptr,        # [B*T*H8*W8, K2] contiguous
+        p1_ptr,         # [B*T, H8, W8] contiguous
+        idx1_ptr,       # [B*T*H8*W8] int32
+        idx2_ptr,       # [B*T*H8*W8] int32
+        warp_ptr,       # [B*T, 3, H8, W8] FP32 (plane 0 = warp)
+        dc2d_ptr,       # [B*T*H8*W8, K2] contiguous
+        dp1_f32_ptr,    # [B*T, H8, W8] FP32 (only used when NEED_DP1=True)
+        B, T, H8, W8,
+        temp,
+        RADIUS: tl.constexpr,
+        K_SZ: tl.constexpr,
+        K2: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        NEED_DP1: tl.constexpr,
+    ):
+        """1-pass backward for `ic2_c2d_stats_warp` (ZERO atomics when `NEED_DP1=False`, SMEM <= 4 KB)."""
+        pid = tl.program_id(0).to(tl.int64)
+        T64 = tl.full((), T, tl.int64)
+        H64 = tl.full((), H8, tl.int64)
+        W64 = tl.full((), W8, tl.int64)
+        hw64 = H64 * W64
+        tot_p = tl.full((), B, tl.int64) * T64 * hw64
+
+        p_offs = pid * BLOCK_P + tl.arange(0, BLOCK_P).to(tl.int64)
+        p_mask = p_offs < tot_p
+        k_offs = tl.arange(0, BLOCK_K).to(tl.int64)
+        k_mask = k_offs < K2
+        m2d = p_mask[:, None] & k_mask[None, :]
+
+        n_idx = p_offs // hw64
+        rem = p_offs % hw64
+        y_idx = rem // W64
+        x_idx = rem % W64
+        b_idx = n_idx // T64
+        t_idx = n_idx % T64
+        n_prev = b_idx * T64 + tl.maximum(t_idx - 1, 0)
+
+        out_base = n_idx * (3 * hw64) + rem
+        g_warp = tl.load(go3_ptr + out_base, mask=p_mask, other=0.0).to(tl.float32)
+        g_max = tl.load(go3_ptr + out_base + hw64, mask=p_mask, other=0.0).to(tl.float32)
+        g_margin = tl.load(go3_ptr + out_base + 2 * hw64, mask=p_mask, other=0.0).to(tl.float32)
+        warp = tl.load(warp_ptr + out_base, mask=p_mask, other=0.0).to(tl.float32)
+        idx1 = tl.load(idx1_ptr + p_offs, mask=p_mask, other=0).to(tl.int64)
+        idx2 = tl.load(idx2_ptr + p_offs, mask=p_mask, other=0).to(tl.int64)
+
+        c_vals = tl.load(c2d_ptr + p_offs[:, None] * K2 + k_offs[None, :], mask=m2d, other=0.0).to(tl.float32)
+        c_masked = tl.where(k_mask[None, :], c_vals, -float("inf"))
+        top1 = tl.max(c_masked, axis=1)
+        ex = tl.where(k_mask[None, :], tl.math.exp2((c_vals - top1[:, None]) * (temp * 1.4426950408889634)), 0.0)
+        w = ex / tl.sum(ex, axis=1)[:, None]
+
+        u_offs = k_offs // K_SZ
+        v_offs = k_offs % K_SZ
+        yp = y_idx[:, None] + u_offs[None, :] - RADIUS
+        xp = x_idx[:, None] + v_offs[None, :] - RADIUS
+        in_b = m2d & (yp >= 0) & (yp < H64) & (xp >= 0) & (xp < W64)
+        yp_s = tl.maximum(tl.minimum(yp, H64 - 1), 0)
+        xp_s = tl.maximum(tl.minimum(xp, W64 - 1), 0)
+        p_addr = (n_prev[:, None] * H64 + yp_s) * W64 + xp_s
+        p_vals = tl.load(p1_ptr + p_addr, mask=in_b, other=0.0).to(tl.float32)
+
+        dc = (temp * g_warp[:, None]) * w * (p_vals - warp[:, None])
+        dc = dc + tl.where(k_offs[None, :] == idx1[:, None], (g_max + g_margin)[:, None], 0.0)
+        dc = dc + tl.where(k_offs[None, :] == idx2[:, None], (-g_margin)[:, None], 0.0)
+        tl.store(dc2d_ptr + p_offs[:, None] * K2 + k_offs[None, :], dc, mask=m2d)
+
+        if NEED_DP1:
+            tl.atomic_add(dp1_f32_ptr + p_addr, g_warp[:, None] * w, mask=in_b)
+
+
+@torch.library.custom_op("second_opt::ic2_c2d_stats_warp_v1_fwd", mutates_args=())
+def _ic2_c2d_stats_warp_v1_fwd_op(
+    c2d: torch.Tensor,
+    p1_s8: torch.Tensor,
+    radius: int,
+    temp: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, H8, W8, k2 = c2d.shape
+    N = B * T
+    r = int(radius)
+    k_sz = 2 * r + 1
+    if (
+        _HAS_TRITON
+        and c2d.is_cuda
+        and p1_s8.is_cuda
+        and c2d.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and p1_s8.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and k2 == k_sz * k_sz
+        and 2 <= k2 <= 128
+        and N > 0
+        and H8 > 0
+        and W8 > 0
+    ):
+        cc = c2d.contiguous()
+        pc = p1_s8.reshape(N, H8, W8).contiguous()
+        out3 = torch.empty((N, 3, H8, W8), device=cc.device, dtype=torch.float32, memory_format=torch.contiguous_format)
+        idx1 = torch.empty((N * H8 * W8,), device=cc.device, dtype=torch.int32)
+        idx2 = torch.empty((N * H8 * W8,), device=cc.device, dtype=torch.int32)
+        block_k = max(16, triton.next_power_of_2(k2))
+        block_p = 32
+        grid = (triton.cdiv(N * H8 * W8, block_p),)
+        _ic2_c2d_stats_warp_fwd_kernel[grid](
+            cc, pc, out3, idx1, idx2, B, T, H8, W8, float(temp),
+            RADIUS=r, K_SZ=k_sz, K2=k2, BLOCK_P=block_p, BLOCK_K=block_k,
+            num_warps=4, num_stages=2,
+        )
+        return out3, idx1, idx2
+
+    out3 = ic2_c2d_stats_warp_pytorch(c2d, p1_s8, radius=r, temp=float(temp)).contiguous()
+    idx1 = torch.zeros((N * H8 * W8,), device=c2d.device, dtype=torch.int32)
+    idx2 = torch.zeros((N * H8 * W8,), device=c2d.device, dtype=torch.int32)
+    return out3, idx1, idx2
+
+
+@_ic2_c2d_stats_warp_v1_fwd_op.register_fake
+def _(c2d: torch.Tensor, p1_s8: torch.Tensor, radius: int, temp: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, H8, W8, _ = c2d.shape
+    N = B * T
+    out_dt = torch.float64 if (c2d.dtype == torch.float64 or p1_s8.dtype == torch.float64) else torch.float32
+    return (
+        torch.empty((N, 3, H8, W8), device=c2d.device, dtype=out_dt, memory_format=torch.contiguous_format),
+        torch.empty((N * H8 * W8,), device=c2d.device, dtype=torch.int32),
+        torch.empty((N * H8 * W8,), device=c2d.device, dtype=torch.int32),
+    )
+
+
+@torch.library.custom_op("second_opt::ic2_c2d_stats_warp_v1_bwd", mutates_args=())
+def _ic2_c2d_stats_warp_v1_bwd_op(
+    grad_out3: torch.Tensor,
+    c2d: torch.Tensor,
+    p1_s8: torch.Tensor,
+    idx1: torch.Tensor,
+    idx2: torch.Tensor,
+    out3: torch.Tensor,
+    radius: int,
+    temp: float,
+    need_dp1: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B, T, H8, W8, k2 = c2d.shape
+    N = B * T
+    r = int(radius)
+    k_sz = 2 * r + 1
+    if (
+        _HAS_TRITON
+        and c2d.is_cuda
+        and p1_s8.is_cuda
+        and c2d.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and p1_s8.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and k2 == k_sz * k_sz
+        and 2 <= k2 <= 128
+        and N > 0
+        and H8 > 0
+        and W8 > 0
+    ):
+        goc = grad_out3.contiguous()
+        cc = c2d.contiguous()
+        pc = p1_s8.reshape(N, H8, W8).contiguous()
+        oc = out3.contiguous()
+        dc2d = torch.empty(cc.shape, device=cc.device, dtype=cc.dtype, memory_format=torch.contiguous_format)
+        dp1_f32 = (
+            torch.zeros((N, H8, W8), device=pc.device, dtype=torch.float32)
+            if need_dp1
+            else torch.empty((1,), device=pc.device, dtype=torch.float32)
+        )
+        block_k = max(16, triton.next_power_of_2(k2))
+        block_p = 32
+        grid = (triton.cdiv(N * H8 * W8, block_p),)
+        _ic2_c2d_stats_warp_bwd_kernel[grid](
+            goc, cc, pc, idx1.contiguous(), idx2.contiguous(), oc, dc2d, dp1_f32,
+            B, T, H8, W8, float(temp),
+            RADIUS=r, K_SZ=k_sz, K2=k2, BLOCK_P=block_p, BLOCK_K=block_k, NEED_DP1=bool(need_dp1),
+            num_warps=4, num_stages=2,
+        )
+        dp1_out = (
+            dp1_f32.view(p1_s8.shape).to(dtype=p1_s8.dtype).contiguous()
+            if need_dp1
+            else torch.empty((0,), device=p1_s8.device, dtype=p1_s8.dtype)
+        )
+        return dc2d, dp1_out
+
+    calc_dt = torch.float64 if (c2d.dtype == torch.float64 or p1_s8.dtype == torch.float64) else torch.float32
+    c2d_nchw = c2d.permute(0, 1, 4, 2, 3).reshape(N, k2, H8, W8).to(dtype=calc_dt)
+    _, top2_idx = torch.topk(c2d_nchw, k=2, dim=1)
+    w_adj = torch.softmax(c2d_nchw * float(temp), dim=1)
+    p1_bt = p1_s8.reshape(B, T, 1, H8, W8).to(dtype=calc_dt)
+    p1_prev = torch.cat([p1_bt[:, :1], p1_bt[:, :-1]], dim=1).reshape(N, 1, H8, W8)
+    p1_prev_u = F.unfold(p1_prev, kernel_size=k_sz, padding=r).view(N, k2, H8, W8)
+    warp = (w_adj * p1_prev_u).sum(dim=1, keepdim=True)
+
+    go = grad_out3.to(dtype=calc_dt)
+    g_warp, g_max, g_margin = go[:, 0:1], go[:, 1:2], go[:, 2:3]
+
+    dc_nchw = (float(temp) * g_warp) * w_adj * (p1_prev_u - warp)
+    dc_nchw.scatter_add_(1, top2_idx[:, 0:1], g_max + g_margin)
+    dc_nchw.scatter_add_(1, top2_idx[:, 1:2], -g_margin)
+    dc2d = dc_nchw.view(B, T, k2, H8, W8).permute(0, 1, 3, 4, 2).contiguous().to(dtype=c2d.dtype)
+
+    if need_dp1:
+        gw_w = (g_warp * w_adj).reshape(N, k2, H8 * W8)
+        dp1_prev = F.fold(gw_w, output_size=(H8, W8), kernel_size=k_sz, padding=r).view(B, T, 1, H8, W8)
+        if T == 1:
+            dp1_bt = dp1_prev
+        else:
+            dp1_bt = torch.zeros_like(dp1_prev)
+            dp1_bt[:, 0] = dp1_prev[:, 0] + dp1_prev[:, 1]
+            if T > 2:
+                dp1_bt[:, 1:-1] = dp1_prev[:, 2:]
+        return dc2d, dp1_bt.reshape_as(p1_s8).to(dtype=p1_s8.dtype).contiguous()
+    return dc2d, torch.empty((0,), device=p1_s8.device, dtype=p1_s8.dtype)
+
+
+@_ic2_c2d_stats_warp_v1_bwd_op.register_fake
+def _(
+    grad_out3: torch.Tensor,
+    c2d: torch.Tensor,
+    p1_s8: torch.Tensor,
+    idx1: torch.Tensor,
+    idx2: torch.Tensor,
+    out3: torch.Tensor,
+    radius: int,
+    temp: float,
+    need_dp1: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    dp1 = (
+        torch.empty(p1_s8.shape, device=p1_s8.device, dtype=p1_s8.dtype, memory_format=torch.contiguous_format)
+        if need_dp1
+        else torch.empty((0,), device=p1_s8.device, dtype=p1_s8.dtype)
+    )
+    return torch.empty(c2d.shape, device=c2d.device, dtype=c2d.dtype, memory_format=torch.contiguous_format), dp1
+
+
+def _ic2_c2d_stats_warp_setup_ctx(
+    ctx: Any, inputs: tuple[Any, ...], output: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+) -> None:
+    c2d, p1_s8, radius, temp = inputs
+    out3, idx1, idx2 = output
+    ctx.save_for_backward(c2d, p1_s8, idx1, idx2, out3)
+    ctx.radius = int(radius)
+    ctx.temp = float(temp)
+
+
+def _ic2_c2d_stats_warp_bwd(
+    ctx: Any,
+    grad_out3: torch.Tensor,
+    _grad_idx1: torch.Tensor | None,
+    _grad_idx2: torch.Tensor | None,
+) -> tuple[Any, ...]:
+    c2d, p1_s8, idx1, idx2, out3 = ctx.saved_tensors
+    need_dp1 = bool(ctx.needs_input_grad[1])
+    dc2d, dp1 = _ic2_c2d_stats_warp_v1_bwd_op(
+        grad_out3.contiguous(), c2d, p1_s8, idx1, idx2, out3, ctx.radius, ctx.temp, need_dp1
+    )
+    return dc2d, (dp1 if need_dp1 else None), None, None
+
+
+_ic2_c2d_stats_warp_v1_fwd_op.register_autograd(
+    _ic2_c2d_stats_warp_bwd, setup_context=_ic2_c2d_stats_warp_setup_ctx
+)
+
+
+def _ic2_c2d_stats_warp_fwd_autocast_cuda(
+    c2d: torch.Tensor,
+    p1_s8: torch.Tensor,
+    radius: int,
+    temp: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _ic2_c2d_stats_warp_v1_fwd_op(c2d, p1_s8, radius, temp)
+
+
+def _ic2_c2d_stats_warp_bwd_autocast_cuda(
+    grad_out3: torch.Tensor,
+    c2d: torch.Tensor,
+    p1_s8: torch.Tensor,
+    idx1: torch.Tensor,
+    idx2: torch.Tensor,
+    out3: torch.Tensor,
+    radius: int,
+    temp: float,
+    need_dp1: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _ic2_c2d_stats_warp_v1_bwd_op(
+            grad_out3, c2d, p1_s8, idx1, idx2, out3, radius, temp, need_dp1
+        )
+
+
+_SECOND_OPT_CORR_AUTOCAST_LIB.impl("ic2_c2d_stats_warp_v1_fwd", _ic2_c2d_stats_warp_fwd_autocast_cuda, "AutocastCUDA")
+_SECOND_OPT_CORR_AUTOCAST_LIB.impl("ic2_c2d_stats_warp_v1_bwd", _ic2_c2d_stats_warp_bwd_autocast_cuda, "AutocastCUDA")
+
+
+def triton_ic2_c2d_stats_warp(
+    c2d: torch.Tensor,
+    p1_s8: torch.Tensor,
+    *,
+    radius: int = 2,
+    temp: float = 10.0,
+) -> torch.Tensor:
+    """Drop-in 1-launch `[p1_warp_adj, c2d_max, c2d_margin]` directly from `triton_local_4d_corr`'s `[B, T, H8, W8, K2]`."""
+    out3, _idx1, _idx2 = _ic2_c2d_stats_warp_v1_fwd_op(c2d, p1_s8, int(radius), float(temp))
+    return out3
+
+
+# =============================================================================
+# 8. Gen 8 S10 Coalesced Fused `SobelBoundaryConvexUpsample2x` (`K=36` & `K=40`)
+# =============================================================================
+
+
+def sobel_convex_upsample_2x_pytorch(
+    x: torch.Tensor,
+    we_logits: torch.Tensor,
+    gamma_edge: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact FP64-safe reference for 2x `3x3` convex upsampling + optional `tanh(gamma_edge) * pixel_shuffle(edge, 2)`."""
+    N, C, H2, W2 = x.shape
+    K = int(we_logits.shape[1])
+    has_edge = gamma_edge is not None
+    if has_edge:
+        if K != 40 or C != 1:
+            raise ValueError(
+                f"Fused edge mode requires C==1 and K==40, got x={tuple(x.shape)}, we={tuple(we_logits.shape)}"
+            )
+        w_logits = we_logits[:, :36]
+        e_logits = we_logits[:, 36:40]
+    else:
+        if K != 36:
+            raise ValueError(f"Pure convex mode requires K==36, got we={tuple(we_logits.shape)}")
+        w_logits = we_logits
+        e_logits = None
+
+    acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    w = torch.softmax(w_logits.reshape(N, 9, 2, 2, H2, W2).to(dtype=acc_dtype), dim=1)
+    unfolded = F.unfold(x.to(dtype=acc_dtype), kernel_size=3, padding=1).view(N, C, 9, 1, 1, H2, W2)
+    up = (w.unsqueeze(1) * unfolded).sum(dim=2)
+    up = up.permute(0, 1, 4, 2, 5, 3).reshape(N, C, H2 * 2, W2 * 2)
+    if has_edge:
+        assert e_logits is not None and gamma_edge is not None
+        edge_delta = F.pixel_shuffle(e_logits.to(dtype=acc_dtype), 2)
+        up = up + torch.tanh(gamma_edge.to(dtype=acc_dtype).reshape(1, 1, 1, 1)) * edge_delta
+    return up.to(dtype=x.dtype)
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _sobel_stable_tanh_f32(x):
+        ax = tl.abs(x)
+        em2 = tl.exp(-2.0 * ax)
+        res = (1.0 - em2) / (1.0 + em2)
+        return tl.where(x >= 0.0, res, -res)
+
+    @triton.jit
+    def _sobel_convex_up2x_v2_fwd_kernel(
+        x_ptr,          # [N, C, H2, W2]
+        we_ptr,         # [N, K, H2, W2] (K=36 or K=40, NHWC or NCHW)
+        gamma_ptr,      # [1] (used iff HAS_EDGE)
+        out_ptr,        # [N, C, 2*H2, 2*W2] contiguous NCHW
+        sx_n, sx_c, sx_h, sx_w,
+        swe_n, swe_k, swe_h, swe_w,
+        C, H2, W2,
+        HAS_EDGE: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+    ):
+        pid_w = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pid_nc = tl.program_id(2).to(tl.int64)
+
+        C64 = tl.full((), C, tl.int64)
+        n = pid_nc // C64
+        c = pid_nc % C64
+
+        H2_32 = tl.full((), H2, tl.int32)
+        W2_32 = tl.full((), W2, tl.int32)
+        H2_64 = H2_32.to(tl.int64)
+        W2_64 = W2_32.to(tl.int64)
+        W_out64 = 2 * W2_64
+
+        h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+        w_offs = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
+        hm = h_offs < H2_32
+        wm = w_offs < W2_32
+        base_m = hm[:, None] & wm[None, :]
+
+        h_m1 = h_offs - 1
+        h_p1 = h_offs + 1
+        w_m1 = w_offs - 1
+        w_p1 = w_offs + 1
+        hm_m1 = (h_m1 >= 0) & (h_m1 < H2_32)
+        hm_p1 = (h_p1 >= 0) & (h_p1 < H2_32)
+        wm_m1 = (w_m1 >= 0) & (w_m1 < W2_32)
+        wm_p1 = (w_p1 >= 0) & (w_p1 < W2_32)
+
+        x_nc = n * sx_n + c * sx_c
+        h_m1_o = h_m1.to(tl.int64) * sx_h
+        h_0_o = h_offs.to(tl.int64) * sx_h
+        h_p1_o = h_p1.to(tl.int64) * sx_h
+        w_m1_o = w_m1.to(tl.int64) * sx_w
+        w_0_o = w_offs.to(tl.int64) * sx_w
+        w_p1_o = w_p1.to(tl.int64) * sx_w
+
+        x0 = tl.load(x_ptr + x_nc + h_m1_o[:, None] + w_m1_o[None, :], mask=hm_m1[:, None] & wm_m1[None, :], other=0.0).to(tl.float32)
+        x1 = tl.load(x_ptr + x_nc + h_m1_o[:, None] + w_0_o[None, :], mask=hm_m1[:, None] & wm[None, :], other=0.0).to(tl.float32)
+        x2 = tl.load(x_ptr + x_nc + h_m1_o[:, None] + w_p1_o[None, :], mask=hm_m1[:, None] & wm_p1[None, :], other=0.0).to(tl.float32)
+        x3 = tl.load(x_ptr + x_nc + h_0_o[:, None] + w_m1_o[None, :], mask=hm[:, None] & wm_m1[None, :], other=0.0).to(tl.float32)
+        x4 = tl.load(x_ptr + x_nc + h_0_o[:, None] + w_0_o[None, :], mask=base_m, other=0.0).to(tl.float32)
+        x5 = tl.load(x_ptr + x_nc + h_0_o[:, None] + w_p1_o[None, :], mask=hm[:, None] & wm_p1[None, :], other=0.0).to(tl.float32)
+        x6 = tl.load(x_ptr + x_nc + h_p1_o[:, None] + w_m1_o[None, :], mask=hm_p1[:, None] & wm_m1[None, :], other=0.0).to(tl.float32)
+        x7 = tl.load(x_ptr + x_nc + h_p1_o[:, None] + w_0_o[None, :], mask=hm_p1[:, None] & wm[None, :], other=0.0).to(tl.float32)
+        x8 = tl.load(x_ptr + x_nc + h_p1_o[:, None] + w_p1_o[None, :], mask=hm_p1[:, None] & wm_p1[None, :], other=0.0).to(tl.float32)
+
+        we_base = n * swe_n + h_offs[:, None].to(tl.int64) * swe_h + w_offs[None, :].to(tl.int64) * swe_w
+        out_nc = pid_nc * (4 * H2_64 * W2_64)
+        g_tanh = _sobel_stable_tanh_f32(tl.load(gamma_ptr).to(tl.float32)) if HAS_EDGE else 0.0
+
+        for sp in tl.static_range(4):
+            sy = sp // 2
+            sx = sp % 2
+            w0 = tl.load(we_ptr + we_base + (0 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+            w1 = tl.load(we_ptr + we_base + (1 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+            w2 = tl.load(we_ptr + we_base + (2 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+            w3 = tl.load(we_ptr + we_base + (3 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+            w4 = tl.load(we_ptr + we_base + (4 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+            w5 = tl.load(we_ptr + we_base + (5 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+            w6 = tl.load(we_ptr + we_base + (6 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+            w7 = tl.load(we_ptr + we_base + (7 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+            w8 = tl.load(we_ptr + we_base + (8 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+
+            mx = tl.maximum(
+                tl.maximum(tl.maximum(w0, w1), tl.maximum(w2, w3)),
+                tl.maximum(tl.maximum(w4, w5), tl.maximum(tl.maximum(w6, w7), w8)),
+            )
+            e0 = tl.math.exp2((w0 - mx) * 1.4426950408889634)
+            e1 = tl.math.exp2((w1 - mx) * 1.4426950408889634)
+            e2 = tl.math.exp2((w2 - mx) * 1.4426950408889634)
+            e3 = tl.math.exp2((w3 - mx) * 1.4426950408889634)
+            e4 = tl.math.exp2((w4 - mx) * 1.4426950408889634)
+            e5 = tl.math.exp2((w5 - mx) * 1.4426950408889634)
+            e6 = tl.math.exp2((w6 - mx) * 1.4426950408889634)
+            e7 = tl.math.exp2((w7 - mx) * 1.4426950408889634)
+            e8 = tl.math.exp2((w8 - mx) * 1.4426950408889634)
+            inv_s = 1.0 / (e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7 + e8)
+            val = (e0 * x0 + e1 * x1 + e2 * x2 + e3 * x3 + e4 * x4 + e5 * x5 + e6 * x6 + e7 * x7 + e8 * x8) * inv_s
+
+            if HAS_EDGE:
+                e_sp = tl.load(we_ptr + we_base + (36 + sp) * swe_k, mask=base_m, other=0.0).to(tl.float32)
+                val = val + g_tanh * e_sp
+
+            tl.store(
+                out_ptr + out_nc + (2 * h_offs[:, None].to(tl.int64) + sy) * W_out64 + (2 * w_offs[None, :].to(tl.int64) + sx),
+                val,
+                mask=base_m,
+            )
+
+    @triton.jit
+    def _sobel_convex_up2x_v2_bwd_dm_kernel(
+        x_ptr, we_ptr, gamma_ptr, dy_ptr, dwe_ptr, pdy_ptr, gpart_ptr,
+        sx_n, sx_c, sx_h, sx_w,
+        swe_n, swe_k, swe_h, swe_w,
+        sdwe_n, sdwe_k, sdwe_h, sdwe_w,
+        C, H2, W2, n_tiles_h, n_tiles_w,
+        HAS_EDGE: tl.constexpr,
+        C_IS_1: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+    ):
+        pid_w = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        n = tl.program_id(2).to(tl.int64)
+
+        C64 = tl.full((), C, tl.int64)
+        H2_32 = tl.full((), H2, tl.int32)
+        W2_32 = tl.full((), W2, tl.int32)
+        H2_64 = H2_32.to(tl.int64)
+        W2_64 = W2_32.to(tl.int64)
+        hw_plane = H2_64 * W2_64
+        W_out64 = 2 * W2_64
+
+        h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+        w_offs = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
+        hm = h_offs < H2_32
+        wm = w_offs < W2_32
+        base_m = hm[:, None] & wm[None, :]
+
+        h_m1, h_p1 = h_offs - 1, h_offs + 1
+        w_m1, w_p1 = w_offs - 1, w_offs + 1
+        hm_m1 = (h_m1 >= 0) & (h_m1 < H2_32)
+        hm_p1 = (h_p1 >= 0) & (h_p1 < H2_32)
+        wm_m1 = (w_m1 >= 0) & (w_m1 < W2_32)
+        wm_p1 = (w_p1 >= 0) & (w_p1 < W2_32)
+
+        h_m1_o = h_m1.to(tl.int64) * sx_h
+        h_0_o = h_offs.to(tl.int64) * sx_h
+        h_p1_o = h_p1.to(tl.int64) * sx_h
+        w_m1_o = w_m1.to(tl.int64) * sx_w
+        w_0_o = w_offs.to(tl.int64) * sx_w
+        w_p1_o = w_p1.to(tl.int64) * sx_w
+
+        we_base = n * swe_n + h_offs[:, None].to(tl.int64) * swe_h + w_offs[None, :].to(tl.int64) * swe_w
+        dwe_base = n * sdwe_n + h_offs[:, None].to(tl.int64) * sdwe_h + w_offs[None, :].to(tl.int64) * sdwe_w
+        pdy_hw = h_offs[:, None].to(tl.int64) * W2_64 + w_offs[None, :].to(tl.int64)
+
+        if C_IS_1:
+            x_nc = n * sx_n
+            x0 = tl.load(x_ptr + x_nc + h_m1_o[:, None] + w_m1_o[None, :], mask=hm_m1[:, None] & wm_m1[None, :], other=0.0).to(tl.float32)
+            x1 = tl.load(x_ptr + x_nc + h_m1_o[:, None] + w_0_o[None, :], mask=hm_m1[:, None] & wm[None, :], other=0.0).to(tl.float32)
+            x2 = tl.load(x_ptr + x_nc + h_m1_o[:, None] + w_p1_o[None, :], mask=hm_m1[:, None] & wm_p1[None, :], other=0.0).to(tl.float32)
+            x3 = tl.load(x_ptr + x_nc + h_0_o[:, None] + w_m1_o[None, :], mask=hm[:, None] & wm_m1[None, :], other=0.0).to(tl.float32)
+            x4 = tl.load(x_ptr + x_nc + h_0_o[:, None] + w_0_o[None, :], mask=base_m, other=0.0).to(tl.float32)
+            x5 = tl.load(x_ptr + x_nc + h_0_o[:, None] + w_p1_o[None, :], mask=hm[:, None] & wm_p1[None, :], other=0.0).to(tl.float32)
+            x6 = tl.load(x_ptr + x_nc + h_p1_o[:, None] + w_m1_o[None, :], mask=hm_p1[:, None] & wm_m1[None, :], other=0.0).to(tl.float32)
+            x7 = tl.load(x_ptr + x_nc + h_p1_o[:, None] + w_0_o[None, :], mask=hm_p1[:, None] & wm[None, :], other=0.0).to(tl.float32)
+            x8 = tl.load(x_ptr + x_nc + h_p1_o[:, None] + w_p1_o[None, :], mask=hm_p1[:, None] & wm_p1[None, :], other=0.0).to(tl.float32)
+
+            pdy0 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+            pdy1 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+            pdy2 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+            pdy3 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+            pdy4 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+            pdy5 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+            pdy6 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+            pdy7 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+            pdy8 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+
+            g_tanh = _sobel_stable_tanh_f32(tl.load(gamma_ptr).to(tl.float32)) if HAS_EDGE else 0.0
+            dg_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+            dy_nc = n * (4 * hw_plane)
+
+            for sp in tl.static_range(4):
+                sy = sp // 2
+                sx = sp % 2
+                dy = tl.load(
+                    dy_ptr + dy_nc + (2 * h_offs[:, None].to(tl.int64) + sy) * W_out64 + (2 * w_offs[None, :].to(tl.int64) + sx),
+                    mask=base_m, other=0.0,
+                ).to(tl.float32)
+
+                w0 = tl.load(we_ptr + we_base + (0 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w1 = tl.load(we_ptr + we_base + (1 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w2 = tl.load(we_ptr + we_base + (2 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w3 = tl.load(we_ptr + we_base + (3 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w4 = tl.load(we_ptr + we_base + (4 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w5 = tl.load(we_ptr + we_base + (5 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w6 = tl.load(we_ptr + we_base + (6 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w7 = tl.load(we_ptr + we_base + (7 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w8 = tl.load(we_ptr + we_base + (8 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+
+                mx = tl.maximum(
+                    tl.maximum(tl.maximum(w0, w1), tl.maximum(w2, w3)),
+                    tl.maximum(tl.maximum(w4, w5), tl.maximum(tl.maximum(w6, w7), w8)),
+                )
+                e0 = tl.math.exp2((w0 - mx) * 1.4426950408889634)
+                e1 = tl.math.exp2((w1 - mx) * 1.4426950408889634)
+                e2 = tl.math.exp2((w2 - mx) * 1.4426950408889634)
+                e3 = tl.math.exp2((w3 - mx) * 1.4426950408889634)
+                e4 = tl.math.exp2((w4 - mx) * 1.4426950408889634)
+                e5 = tl.math.exp2((w5 - mx) * 1.4426950408889634)
+                e6 = tl.math.exp2((w6 - mx) * 1.4426950408889634)
+                e7 = tl.math.exp2((w7 - mx) * 1.4426950408889634)
+                e8 = tl.math.exp2((w8 - mx) * 1.4426950408889634)
+                inv_s = 1.0 / (e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7 + e8)
+                p0, p1, p2 = e0 * inv_s, e1 * inv_s, e2 * inv_s
+                p3, p4, p5 = e3 * inv_s, e4 * inv_s, e5 * inv_s
+                p6, p7, p8 = e6 * inv_s, e7 * inv_s, e8 * inv_s
+
+                dot_px = p0 * x0 + p1 * x1 + p2 * x2 + p3 * x3 + p4 * x4 + p5 * x5 + p6 * x6 + p7 * x7 + p8 * x8
+                tl.store(dwe_ptr + dwe_base + (0 * 4 + sp) * sdwe_k, dy * p0 * (x0 - dot_px), mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (1 * 4 + sp) * sdwe_k, dy * p1 * (x1 - dot_px), mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (2 * 4 + sp) * sdwe_k, dy * p2 * (x2 - dot_px), mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (3 * 4 + sp) * sdwe_k, dy * p3 * (x3 - dot_px), mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (4 * 4 + sp) * sdwe_k, dy * p4 * (x4 - dot_px), mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (5 * 4 + sp) * sdwe_k, dy * p5 * (x5 - dot_px), mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (6 * 4 + sp) * sdwe_k, dy * p6 * (x6 - dot_px), mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (7 * 4 + sp) * sdwe_k, dy * p7 * (x7 - dot_px), mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (8 * 4 + sp) * sdwe_k, dy * p8 * (x8 - dot_px), mask=base_m)
+
+                pdy0 += dy * p0
+                pdy1 += dy * p1
+                pdy2 += dy * p2
+                pdy3 += dy * p3
+                pdy4 += dy * p4
+                pdy5 += dy * p5
+                pdy6 += dy * p6
+                pdy7 += dy * p7
+                pdy8 += dy * p8
+
+                if HAS_EDGE:
+                    e_sp = tl.load(we_ptr + we_base + (36 + sp) * swe_k, mask=base_m, other=0.0).to(tl.float32)
+                    tl.store(dwe_ptr + dwe_base + (36 + sp) * sdwe_k, dy * g_tanh, mask=base_m)
+                    dg_acc += tl.where(base_m, dy * e_sp, 0.0)
+
+            pdy_nc = n * (9 * hw_plane) + pdy_hw
+            tl.store(pdy_ptr + pdy_nc + 0 * hw_plane, pdy0, mask=base_m)
+            tl.store(pdy_ptr + pdy_nc + 1 * hw_plane, pdy1, mask=base_m)
+            tl.store(pdy_ptr + pdy_nc + 2 * hw_plane, pdy2, mask=base_m)
+            tl.store(pdy_ptr + pdy_nc + 3 * hw_plane, pdy3, mask=base_m)
+            tl.store(pdy_ptr + pdy_nc + 4 * hw_plane, pdy4, mask=base_m)
+            tl.store(pdy_ptr + pdy_nc + 5 * hw_plane, pdy5, mask=base_m)
+            tl.store(pdy_ptr + pdy_nc + 6 * hw_plane, pdy6, mask=base_m)
+            tl.store(pdy_ptr + pdy_nc + 7 * hw_plane, pdy7, mask=base_m)
+            tl.store(pdy_ptr + pdy_nc + 8 * hw_plane, pdy8, mask=base_m)
+
+            if HAS_EDGE:
+                part_idx = (
+                    (n * tl.full((), n_tiles_h, tl.int64) + tl.full((), pid_h, tl.int64))
+                    * tl.full((), n_tiles_w, tl.int64)
+                    + tl.full((), pid_w, tl.int64)
+                )
+                tl.store(gpart_ptr + part_idx, tl.sum(dg_acc))
+        else:
+            for sp in tl.static_range(4):
+                sy = sp // 2
+                sx = sp % 2
+                w0 = tl.load(we_ptr + we_base + (0 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w1 = tl.load(we_ptr + we_base + (1 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w2 = tl.load(we_ptr + we_base + (2 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w3 = tl.load(we_ptr + we_base + (3 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w4 = tl.load(we_ptr + we_base + (4 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w5 = tl.load(we_ptr + we_base + (5 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w6 = tl.load(we_ptr + we_base + (6 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w7 = tl.load(we_ptr + we_base + (7 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+                w8 = tl.load(we_ptr + we_base + (8 * 4 + sp) * swe_k, mask=base_m, other=-1e20).to(tl.float32)
+
+                mx = tl.maximum(
+                    tl.maximum(tl.maximum(w0, w1), tl.maximum(w2, w3)),
+                    tl.maximum(tl.maximum(w4, w5), tl.maximum(tl.maximum(w6, w7), w8)),
+                )
+                e0 = tl.math.exp2((w0 - mx) * 1.4426950408889634)
+                e1 = tl.math.exp2((w1 - mx) * 1.4426950408889634)
+                e2 = tl.math.exp2((w2 - mx) * 1.4426950408889634)
+                e3 = tl.math.exp2((w3 - mx) * 1.4426950408889634)
+                e4 = tl.math.exp2((w4 - mx) * 1.4426950408889634)
+                e5 = tl.math.exp2((w5 - mx) * 1.4426950408889634)
+                e6 = tl.math.exp2((w6 - mx) * 1.4426950408889634)
+                e7 = tl.math.exp2((w7 - mx) * 1.4426950408889634)
+                e8 = tl.math.exp2((w8 - mx) * 1.4426950408889634)
+                inv_s = 1.0 / (e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7 + e8)
+                p0, p1, p2 = e0 * inv_s, e1 * inv_s, e2 * inv_s
+                p3, p4, p5 = e3 * inv_s, e4 * inv_s, e5 * inv_s
+                p6, p7, p8 = e6 * inv_s, e7 * inv_s, e8 * inv_s
+
+                dm0 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+                dm1 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+                dm2 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+                dm3 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+                dm4 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+                dm5 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+                dm6 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+                dm7 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+                dm8 = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+
+                for c_i in range(0, C):
+                    c64 = tl.full((), 1, tl.int64) * c_i
+                    nc64 = n * C64 + c64
+                    x_nc = n * sx_n + c64 * sx_c
+                    dy_nc = nc64 * (4 * hw_plane)
+                    dy = tl.load(
+                        dy_ptr + dy_nc + (2 * h_offs[:, None].to(tl.int64) + sy) * W_out64 + (2 * w_offs[None, :].to(tl.int64) + sx),
+                        mask=base_m, other=0.0,
+                    ).to(tl.float32)
+                    x0 = tl.load(x_ptr + x_nc + h_m1_o[:, None] + w_m1_o[None, :], mask=hm_m1[:, None] & wm_m1[None, :], other=0.0).to(tl.float32)
+                    x1 = tl.load(x_ptr + x_nc + h_m1_o[:, None] + w_0_o[None, :], mask=hm_m1[:, None] & wm[None, :], other=0.0).to(tl.float32)
+                    x2 = tl.load(x_ptr + x_nc + h_m1_o[:, None] + w_p1_o[None, :], mask=hm_m1[:, None] & wm_p1[None, :], other=0.0).to(tl.float32)
+                    x3 = tl.load(x_ptr + x_nc + h_0_o[:, None] + w_m1_o[None, :], mask=hm[:, None] & wm_m1[None, :], other=0.0).to(tl.float32)
+                    x4 = tl.load(x_ptr + x_nc + h_0_o[:, None] + w_0_o[None, :], mask=base_m, other=0.0).to(tl.float32)
+                    x5 = tl.load(x_ptr + x_nc + h_0_o[:, None] + w_p1_o[None, :], mask=hm[:, None] & wm_p1[None, :], other=0.0).to(tl.float32)
+                    x6 = tl.load(x_ptr + x_nc + h_p1_o[:, None] + w_m1_o[None, :], mask=hm_p1[:, None] & wm_m1[None, :], other=0.0).to(tl.float32)
+                    x7 = tl.load(x_ptr + x_nc + h_p1_o[:, None] + w_0_o[None, :], mask=hm_p1[:, None] & wm[None, :], other=0.0).to(tl.float32)
+                    x8 = tl.load(x_ptr + x_nc + h_p1_o[:, None] + w_p1_o[None, :], mask=hm_p1[:, None] & wm_p1[None, :], other=0.0).to(tl.float32)
+
+                    dot_px = p0 * x0 + p1 * x1 + p2 * x2 + p3 * x3 + p4 * x4 + p5 * x5 + p6 * x6 + p7 * x7 + p8 * x8
+                    dm0 += dy * p0 * (x0 - dot_px)
+                    dm1 += dy * p1 * (x1 - dot_px)
+                    dm2 += dy * p2 * (x2 - dot_px)
+                    dm3 += dy * p3 * (x3 - dot_px)
+                    dm4 += dy * p4 * (x4 - dot_px)
+                    dm5 += dy * p5 * (x5 - dot_px)
+                    dm6 += dy * p6 * (x6 - dot_px)
+                    dm7 += dy * p7 * (x7 - dot_px)
+                    dm8 += dy * p8 * (x8 - dot_px)
+
+                    pdy_nc = nc64 * (9 * hw_plane) + pdy_hw
+                    if sp == 0:
+                        tl.store(pdy_ptr + pdy_nc + 0 * hw_plane, dy * p0, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 1 * hw_plane, dy * p1, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 2 * hw_plane, dy * p2, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 3 * hw_plane, dy * p3, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 4 * hw_plane, dy * p4, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 5 * hw_plane, dy * p5, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 6 * hw_plane, dy * p6, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 7 * hw_plane, dy * p7, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 8 * hw_plane, dy * p8, mask=base_m)
+                    else:
+                        tl.store(pdy_ptr + pdy_nc + 0 * hw_plane, tl.load(pdy_ptr + pdy_nc + 0 * hw_plane, mask=base_m, other=0.0) + dy * p0, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 1 * hw_plane, tl.load(pdy_ptr + pdy_nc + 1 * hw_plane, mask=base_m, other=0.0) + dy * p1, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 2 * hw_plane, tl.load(pdy_ptr + pdy_nc + 2 * hw_plane, mask=base_m, other=0.0) + dy * p2, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 3 * hw_plane, tl.load(pdy_ptr + pdy_nc + 3 * hw_plane, mask=base_m, other=0.0) + dy * p3, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 4 * hw_plane, tl.load(pdy_ptr + pdy_nc + 4 * hw_plane, mask=base_m, other=0.0) + dy * p4, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 5 * hw_plane, tl.load(pdy_ptr + pdy_nc + 5 * hw_plane, mask=base_m, other=0.0) + dy * p5, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 6 * hw_plane, tl.load(pdy_ptr + pdy_nc + 6 * hw_plane, mask=base_m, other=0.0) + dy * p6, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 7 * hw_plane, tl.load(pdy_ptr + pdy_nc + 7 * hw_plane, mask=base_m, other=0.0) + dy * p7, mask=base_m)
+                        tl.store(pdy_ptr + pdy_nc + 8 * hw_plane, tl.load(pdy_ptr + pdy_nc + 8 * hw_plane, mask=base_m, other=0.0) + dy * p8, mask=base_m)
+
+                tl.store(dwe_ptr + dwe_base + (0 * 4 + sp) * sdwe_k, dm0, mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (1 * 4 + sp) * sdwe_k, dm1, mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (2 * 4 + sp) * sdwe_k, dm2, mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (3 * 4 + sp) * sdwe_k, dm3, mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (4 * 4 + sp) * sdwe_k, dm4, mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (5 * 4 + sp) * sdwe_k, dm5, mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (6 * 4 + sp) * sdwe_k, dm6, mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (7 * 4 + sp) * sdwe_k, dm7, mask=base_m)
+                tl.store(dwe_ptr + dwe_base + (8 * 4 + sp) * sdwe_k, dm8, mask=base_m)
+
+    @triton.jit
+    def _sobel_convex_up2x_v2_bwd_dx_kernel(
+        pdy_ptr, dx_ptr,
+        sdx_n, sdx_c, sdx_h, sdx_w,
+        C, H2, W2,
+        BLOCK_H: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+    ):
+        pid_w = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        pid_nc = tl.program_id(2).to(tl.int64)
+
+        C64 = tl.full((), C, tl.int64)
+        n = pid_nc // C64
+        c = pid_nc % C64
+
+        H2_32 = tl.full((), H2, tl.int32)
+        W2_32 = tl.full((), W2, tl.int32)
+        H2_64 = H2_32.to(tl.int64)
+        W2_64 = W2_32.to(tl.int64)
+        hw_plane = H2_64 * W2_64
+
+        h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+        w_offs = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
+        base_m = (h_offs[:, None] < H2_32) & (w_offs[None, :] < W2_32)
+        pdy_nc = pid_nc * (9 * hw_plane)
+
+        acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+        for kh in tl.static_range(3):
+            dh = kh - 1
+            ho = h_offs - dh
+            h_ok = (ho >= 0) & (ho < H2_32)
+            ho64 = ho.to(tl.int64) * W2_64
+            for kw in tl.static_range(3):
+                dw = kw - 1
+                wo = w_offs - dw
+                ok = h_ok[:, None] & ((wo >= 0) & (wo < W2_32))[None, :]
+                k_idx = kh * 3 + kw
+                val = tl.load(
+                    pdy_ptr + pdy_nc + k_idx * hw_plane + ho64[:, None] + wo[None, :].to(tl.int64),
+                    mask=ok, other=0.0,
+                )
+                acc += val
+
+        dx_ptrs = (
+            dx_ptr + n * sdx_n + c * sdx_c
+            + h_offs[:, None].to(tl.int64) * sdx_h
+            + w_offs[None, :].to(tl.int64) * sdx_w
+        )
+        tl.store(dx_ptrs, acc, mask=base_m)
+
+    @torch.library.custom_op("second_opt::sobel_convex_up2x_v2_fwd", mutates_args=())
+    def _sobel_convex_up2x_v2_fwd_op(
+        x: torch.Tensor,
+        we_logits: torch.Tensor,
+        gamma_edge: torch.Tensor,
+        has_edge: bool,
+    ) -> torch.Tensor:
+        N, C, H2, W2 = x.shape
+        out = torch.empty((N, C, H2 * 2, W2 * 2), device=x.device, dtype=x.dtype, memory_format=torch.contiguous_format)
+        if N == 0 or C == 0 or H2 == 0 or W2 == 0:
+            return out
+        g_in = gamma_edge.contiguous() if has_edge else x.new_empty(1)
+        BLOCK_H, BLOCK_W = 8, 32
+        grid = (triton.cdiv(W2, BLOCK_W), triton.cdiv(H2, BLOCK_H), N * C)
+        _sobel_convex_up2x_v2_fwd_kernel[grid](
+            x, we_logits, g_in, out,
+            x.stride(0), x.stride(1), x.stride(2), x.stride(3),
+            we_logits.stride(0), we_logits.stride(1), we_logits.stride(2), we_logits.stride(3),
+            C, H2, W2, HAS_EDGE=bool(has_edge), BLOCK_H=BLOCK_H, BLOCK_W=BLOCK_W, num_warps=4,
+        )
+        return out
+
+    @_sobel_convex_up2x_v2_fwd_op.register_fake
+    def _(x: torch.Tensor, we_logits: torch.Tensor, gamma_edge: torch.Tensor, has_edge: bool) -> torch.Tensor:
+        N, C, H2, W2 = x.shape
+        return torch.empty((N, C, H2 * 2, W2 * 2), device=x.device, dtype=x.dtype, memory_format=torch.contiguous_format)
+
+    @torch.library.custom_op("second_opt::sobel_convex_up2x_v2_bwd", mutates_args=())
+    def _sobel_convex_up2x_v2_bwd_op(
+        x: torch.Tensor,
+        we_logits: torch.Tensor,
+        gamma_edge: torch.Tensor,
+        dy: torch.Tensor,
+        has_edge: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        N, C, H2, W2 = x.shape
+        dyc = dy.contiguous()
+        dx_fmt = torch.channels_last if x.is_contiguous(memory_format=torch.channels_last) else torch.contiguous_format
+        dwe_fmt = torch.channels_last if we_logits.is_contiguous(memory_format=torch.channels_last) else torch.contiguous_format
+        dx = torch.empty(x.shape, device=x.device, dtype=x.dtype, memory_format=dx_fmt)
+        dwe = torch.empty(we_logits.shape, device=we_logits.device, dtype=we_logits.dtype, memory_format=dwe_fmt)
+        if N == 0 or C == 0 or H2 == 0 or W2 == 0:
+            dg = torch.zeros_like(gamma_edge) if has_edge else x.new_empty(0)
+            return dx, dwe, dg
+
+        pdy = torch.empty((N * C, 9, H2, W2), device=x.device, dtype=torch.float32)
+        g_in = gamma_edge.contiguous() if has_edge else x.new_empty(1)
+        BLOCK_H, BLOCK_W = 8, 32
+        n_tiles_w = triton.cdiv(W2, BLOCK_W)
+        n_tiles_h = triton.cdiv(H2, BLOCK_H)
+        gpart = (
+            torch.empty((N * n_tiles_h * n_tiles_w,), device=x.device, dtype=torch.float32)
+            if has_edge
+            else x.new_empty(1, dtype=torch.float32)
+        )
+        _sobel_convex_up2x_v2_bwd_dm_kernel[(n_tiles_w, n_tiles_h, N)](
+            x, we_logits, g_in, dyc, dwe, pdy, gpart,
+            x.stride(0), x.stride(1), x.stride(2), x.stride(3),
+            we_logits.stride(0), we_logits.stride(1), we_logits.stride(2), we_logits.stride(3),
+            dwe.stride(0), dwe.stride(1), dwe.stride(2), dwe.stride(3),
+            C, H2, W2, n_tiles_h, n_tiles_w,
+            HAS_EDGE=bool(has_edge), C_IS_1=(C == 1), BLOCK_H=BLOCK_H, BLOCK_W=BLOCK_W, num_warps=4,
+        )
+        _sobel_convex_up2x_v2_bwd_dx_kernel[(n_tiles_w, n_tiles_h, N * C)](
+            pdy, dx, dx.stride(0), dx.stride(1), dx.stride(2), dx.stride(3),
+            C, H2, W2, BLOCK_H=BLOCK_H, BLOCK_W=BLOCK_W, num_warps=4,
+        )
+        if has_edge:
+            gt = torch.tanh(gamma_edge.float())
+            dg = (gpart.sum() * (1.0 - gt * gt)).reshape(gamma_edge.shape).to(dtype=gamma_edge.dtype)
+        else:
+            dg = x.new_empty(0)
+        return dx, dwe, dg
+
+    @_sobel_convex_up2x_v2_bwd_op.register_fake
+    def _(x: torch.Tensor, we_logits: torch.Tensor, gamma_edge: torch.Tensor, dy: torch.Tensor, has_edge: bool):
+        dx_fmt = torch.channels_last if x.is_contiguous(memory_format=torch.channels_last) else torch.contiguous_format
+        dwe_fmt = torch.channels_last if we_logits.is_contiguous(memory_format=torch.channels_last) else torch.contiguous_format
+        dg = torch.empty_like(gamma_edge) if has_edge else x.new_empty(0)
+        return (
+            torch.empty(x.shape, device=x.device, dtype=x.dtype, memory_format=dx_fmt),
+            torch.empty(we_logits.shape, device=we_logits.device, dtype=we_logits.dtype, memory_format=dwe_fmt),
+            dg,
+        )
+
+    def _sobel_convex_up2x_v2_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        x, we_logits, gamma_edge, has_edge = inputs
+        ctx.has_edge = bool(has_edge)
+        ctx.save_for_backward(x, we_logits, gamma_edge)
+
+    def _sobel_convex_up2x_v2_autograd_bwd(ctx: Any, dy: torch.Tensor):
+        x, we_logits, gamma_edge = ctx.saved_tensors
+        dx, dwe, dg = _sobel_convex_up2x_v2_bwd_op(x, we_logits, gamma_edge, dy, ctx.has_edge)
+        return dx, dwe, (dg if ctx.has_edge else None), None
+
+    _sobel_convex_up2x_v2_fwd_op.register_autograd(
+        _sobel_convex_up2x_v2_autograd_bwd, setup_context=_sobel_convex_up2x_v2_setup_ctx
+    )
+
+    def _sobel_convex_up2x_v2_fwd_autocast_cuda(
+        x: torch.Tensor, we_logits: torch.Tensor, gamma_edge: torch.Tensor, has_edge: bool
+    ) -> torch.Tensor:
+        dt = torch.get_autocast_dtype("cuda")
+        x_c = x.to(dtype=dt) if (x.is_cuda and x.dtype != dt) else x
+        we_c = we_logits.to(dtype=dt) if (we_logits.is_cuda and we_logits.dtype != dt) else we_logits
+        with torch.amp.autocast("cuda", enabled=False):
+            return _sobel_convex_up2x_v2_fwd_op(x_c, we_c, gamma_edge, has_edge)
+
+    def _sobel_convex_up2x_v2_bwd_autocast_cuda(
+        x: torch.Tensor, we_logits: torch.Tensor, gamma_edge: torch.Tensor, dy: torch.Tensor, has_edge: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        dt = torch.get_autocast_dtype("cuda")
+        x_c = x.to(dtype=dt) if (x.is_cuda and x.dtype != dt) else x
+        we_c = we_logits.to(dtype=dt) if (we_logits.is_cuda and we_logits.dtype != dt) else we_logits
+        dy_c = dy.to(dtype=dt) if (dy.is_cuda and dy.dtype != dt) else dy
+        with torch.amp.autocast("cuda", enabled=False):
+            dx, dwe, dg = _sobel_convex_up2x_v2_bwd_op(x_c, we_c, gamma_edge, dy_c, has_edge)
+        return (
+            dx if dx.dtype == x.dtype else dx.to(dtype=x.dtype),
+            dwe if dwe.dtype == we_logits.dtype else dwe.to(dtype=we_logits.dtype),
+            dg if (not has_edge or dg.dtype == gamma_edge.dtype) else dg.to(dtype=gamma_edge.dtype),
+        )
+
+    _SECOND_OPT_CORR_AUTOCAST_LIB.impl("sobel_convex_up2x_v2_fwd", _sobel_convex_up2x_v2_fwd_autocast_cuda, "AutocastCUDA")
+    _SECOND_OPT_CORR_AUTOCAST_LIB.impl("sobel_convex_up2x_v2_bwd", _sobel_convex_up2x_v2_bwd_autocast_cuda, "AutocastCUDA")
+
+
+def triton_sobel_convex_upsample_2x(
+    x: torch.Tensor,
+    we_logits: torch.Tensor,
+    gamma_edge: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Coalesced Pure-Triton 3.9 2x convex upsampling (+ optional fused `tanh(gamma)*pixel_shuffle(edge,2)`)."""
+    has_edge = gamma_edge is not None
+    K = int(we_logits.shape[1])
+    if has_edge:
+        if K != 40 or x.shape[1] != 1:
+            raise ValueError(
+                f"Expected x [N,1,H2,W2] and we_logits [N,40,H2,W2] when gamma_edge is set, "
+                f"got x={tuple(x.shape)}, we={tuple(we_logits.shape)}"
+            )
+    elif K != 36:
+        raise ValueError(f"Expected we_logits [N,36,H2,W2], got {tuple(we_logits.shape)}")
+
+    if (
+        not _HAS_TRITON
+        or not x.is_cuda
+        or not we_logits.is_cuda
+        or x.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or we_logits.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        return sobel_convex_upsample_2x_pytorch(x, we_logits, gamma_edge)
+
+    g_tensor = gamma_edge if gamma_edge is not None else x.new_empty(0)
+    return _sobel_convex_up2x_v2_fwd_op(x, we_logits, g_tensor, has_edge)
+
+
 __all__ = [
     "anchor_bwd_warp_pytorch",
     "anchor_cost_volume_v2_pytorch",
     "convex_upsample_2x_pytorch",
     "drm_s4_competition_pytorch",
+    "ic2_c2d_stats_warp_pytorch",
     "local_4d_corr_pytorch",
     "mf_bank_flash_pytorch",
+    "sobel_convex_upsample_2x_pytorch",
     "sobel_edges_s2_pytorch",
     "triton_anchor_bwd_warp",
     "triton_anchor_cost_volume_v2",
     "triton_convex_upsample_2x",
     "triton_drm_s4_competition_v1",
+    "triton_ic2_c2d_stats_warp",
     "triton_local_4d_corr",
     "triton_mf_bank_flash_v1",
+    "triton_sobel_convex_upsample_2x",
     "triton_sobel_edges_s2",
 ]
