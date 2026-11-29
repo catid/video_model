@@ -58,7 +58,8 @@
 | `asymkv_fa3d` | `compile-stem-worker` | Arch (W4 M3) | `173.47 ms` (`-0.99`) | `211.71 ms` (`-12.82`) | `-8.09 ms` | `59.88 GiB` (`-1.86`) | `10/10` pytest + `[audit-pass]` | `2ed699a` |
 | `pixelshuffle4x` | `compile-stem-worker` | Arch (W4 M3) | `161.33 ms` (`-13.13`) | `198.88 ms` (`-25.65`) | `-20.64 ms` | `50.09 GiB` (`-11.65`) | `10/10` pytest + `[audit-pass]` | `2ed699a` |
 | `preset_2h4g2a` (`3:1` Linear:FA) | `compile-stem-worker` | Arch (W4 M3) | `176.43 ms` (`+1.97`) | `216.03 ms` (`-8.50`) | `-4.31 ms` | `61.38 GiB` (`-0.36`) | `10/10` pytest + `[audit-pass]` | `2ed699a` |
-| `preset_sprint_2h2g4a,sprint_vos` (50% token drop `blocks[1..6]`) | `compile-stem-worker` | Arch (Frontier #1 SPRINT) | `165.83 ms` (`-8.63`) | `195.09 ms` (`-29.44`, `bwd=89.21`) | `-21.11 ms` | `56.11 GiB` (`-5.63`) | `10/10` pytest + `[audit-pass]` | pending |
+| `preset_sprint_2h2g4a,sprint_vos` (50% token drop `blocks[1..6]`) | `compile-stem-worker` | Arch (Frontier #1 SPRINT) | `165.83 ms` (`-8.63`) | `195.09 ms` (`-29.44`, `bwd=89.21`) | `-21.11 ms` | `56.11 GiB` (`-5.63`) | `10/10` pytest + `[audit-pass]` | `997ee74` |
+| `two_tap_decoder` (`4 -> 2` taps `[3, 7]`, pure-BF16 `tap_fuse`) | `compile-stem-worker` | Arch (Arch #5 Wave 2B) | `165.93 ms` (`-8.53`) | `215.93 ms` (`-8.60`, `bwd=109.19`) | `-8.57 ms` | `60.91 GiB` (`-0.83`) | `6/6` pytest + `[audit-pass]` | pending |
 
 ---
 
@@ -88,7 +89,20 @@
 | A3 | `A2 + preset_2h4g2a + asymkv_fa3d` (Tier-1) | `131.97 ms` (`-42.49`) | `173.29 ms` (`-51.24`) | `156.76 ms` (`-47.74`, `1.305×`) | `47.20 GiB` (`-14.54`) | `3:1` Linear:FA + AsymKV (`bwd=80.45 ms`, finite) | `2ed699a` |
 | A4 | `A3 + pixelshuffle4x` (Full Tier-2) | `128.76 ms` (`-45.70`) | `149.15 ms` (`-75.38`, `1.505×`) | `140.99 ms` (`-63.51`, `1.450×`) | `42.06 GiB` (`-19.68`) | Real `train_v4`: `2.6784 -> 2.6626` (`150.24 ms`, finite) | `2ed699a` |
 | A5 | `A4 + opt_wave2 + late_tail_swa` | `111.39 ms` (`-63.07`, `1.566×`) | `125.47 ms` (`-99.06`, `1.790×`) | `119.84 ms` (`-84.66`, `1.706×`) | `37.63 GiB` (`-24.11`) | Real `train_v4`: `2.7113 -> 2.6860` (`125.78 ms`, finite) | `f488fab` |
-| A6 | `S6 + rmsnorm2d + preset_sprint_2h2g4a + sprint_vos + late_tail_swa` | `119.11 ms` (`-55.35`) | `142.26 ms` (`-82.27`, `1.578×`) | `133.00 ms` (`-71.50`, `1.538×`) | `41.38 GiB` (`-20.36`) | SPRINT 50% drop, full 4×FA3D + full s=2 dec (`bwd=76.70 ms`) | pending |
-| A7 | `A6 + pixelshuffle4x` (SPRINT `2H:2G:4A` + PS4x Frontier) | `111.32 ms` (`-63.14`, `1.567×`) | **`118.03 ms` (`-106.50`, `1.902×`)** | **`115.35 ms` (`-89.15`, `1.773×`)** | **`36.30 GiB` (`-25.44`)** | Real `train_v4`: `2.4509 -> 2.5409` (`118.42 ms`, finite; all 4×FA3D intact!) | pending |
+| A6 | `S6 + rmsnorm2d + preset_sprint_2h2g4a + sprint_vos + late_tail_swa` | `119.11 ms` (`-55.35`) | `142.26 ms` (`-82.27`, `1.578×`) | `133.00 ms` (`-71.50`, `1.538×`) | `41.38 GiB` (`-20.36`) | SPRINT 50% drop, full 4×FA3D + full s=2 dec (`bwd=76.70 ms`) | `997ee74` |
+| A7 | `A6 + pixelshuffle4x` (SPRINT `2H:2G:4A` + PS4x Frontier) | `111.32 ms` (`-63.14`, `1.567×`) | **`118.03 ms` (`-106.50`, `1.902×`)** | **`115.35 ms` (`-89.15`, `1.773×`)** | `36.30 GiB` (`-25.44`) | Real `train_v4`: `2.4509 -> 2.5409` (`118.42 ms`, finite; all 4×FA3D intact!) | `997ee74` |
+| A8 | `A7 + two_tap_decoder` (SPRINT `2H:2G:4A` + PS4x + 2-Tap) | `112.66 ms` (`-61.80`, `1.549×`) | `118.15 ms` (`-106.38`, `1.900×`) | `115.95 ms` (`-88.55`, `1.764×`) | **`35.98 GiB` (`-25.76`)** | `bwd` `-0.61 ms` (`62.72 ms`), `-0.32 GiB` VRAM (`< 36 GiB`!) | pending |
 
 > **Stacking Note (`SPRINT-VOS` `2H:2G:4A` vs `2H:4G:2A + NVFP4`):** On `T=8, 512²`, `A7` (`preset_sprint_2h2g4a + pixelshuffle4x`, `118.03 ms`, `36.30 GiB`) outperforms `preset_sprint_2h4g2a + nvfp4_mlp` (`131.46 ms`, `36.02 GiB`, `bench_a7_frontier_sprint.json`) by **`-13.43 ms`** while keeping all 4 `FA3D` blocks and zero NVFP4 quantization: (1) eager `_gdn2_sparse_post_qkv` adds `~5.5 ms/block` Grace ARM64 Python dispatch overhead in `trunk_fwd` (`20.91 ms` @ 2 GDN2 vs `32.57 ms` @ 4 GDN2), and (2) under SPRINT `50%` token drop `M_sub = 4×4616 = 18,464 < nvfp4_mlp min_m=20000`, so middle blocks skip NVFP4 while disabling `fused_norm2_mxfp8`. Using `2H:2G:4A` MXFP8 under SPRINT gives the fastest frontier!
+
+---
+
+## 5. `T=16` Long-Horizon Scaling Proof (`compile_stem/decoder_2tap_and_t16.py`)
+
+Verified independently on real `396M` `corrgdn2_sprint_2048_l8` (`512×512, B=2, T=16`, MXFP8 + P0-K2/K3 + 2-Tap + PixelShuffle4x, fwd+bwd CUDA events, `0` graph breaks / `0` Dynamo recompiles across sparse `T=16` -> dense `T=16` cooldown -> BF16 cooldown -> variable-`T` (`T=8/16`) odd-aspect eval):
+
+| `T=16, B=2, 512²` Mode | Sequence Length | Fwd+Bwd Median | Speedup vs Dense `T=16` | Peak VRAM |
+| :--- | :---: | :---: | :---: | :---: |
+| Dense `T=16` | `L=16,392` | `194.89 ms` | `1.000×` | `14.31 GiB` |
+| `AsymKV-FA3D` (`avg`) | `L_kv=4,872` | `168.09 ms` (`-26.80 ms`) | `1.159×` | `16.86 GiB` |
+| **`SPRINT-VOS` (`50%`)** | `L_sub=8,712` | **`156.50 ms` (`-38.39 ms`)** | **`1.245×`** | **`14.17 GiB`** |

@@ -42,6 +42,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "gaa_flat_concat",
     "asymkv_fa3d",
     "pixelshuffle4x",
+    "two_tap_decoder",
     "preset_2h4g2a",
     "preset_sprint_2h2g4a",
     "preset_sprint_2h4g2a",
@@ -143,6 +144,17 @@ def _apply_pixelshuffle4x(ctx: SpeedupContext) -> None:
 
     info = patch_sobel_s4_pixelshuffle4x(ctx.model)
     ctx.meta["pixelshuffle4x"] = info
+
+
+def _apply_two_tap_decoder(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.compile_stem.decoder_2tap_and_t16 import patch_two_tap_decoder
+
+    rep = patch_two_tap_decoder(ctx.model)
+    ctx.meta["two_tap_decoder"] = {
+        "old_tap_indices": list(rep.old_tap_indices),
+        "new_tap_indices": list(rep.new_tap_indices),
+        "params_removed": rep.params_removed,
+    }
 
 
 def _apply_fused_relu2_mxfp8(ctx: SpeedupContext) -> None:
@@ -365,6 +377,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "sprint_vos": _apply_sprint_vos,
         "asymkv_fa3d": _apply_asymkv_fa3d,
         "pixelshuffle4x": _apply_pixelshuffle4x,
+        "two_tap_decoder": _apply_two_tap_decoder,
     },
     "fp8": {
         # Canonical order: fused_relu2 -> nvfp4_mlp (sets _skip_fused_norm2_mxfp8) -> fused_rmsnorm_qkv -> fa3d_fused_prep -> triton_fp8_fa
