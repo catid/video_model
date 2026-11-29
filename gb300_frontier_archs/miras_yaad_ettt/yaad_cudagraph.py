@@ -79,6 +79,9 @@ from gb300_frontier_archs.miras_yaad_ettt.yaad_ettt_memory import (
 _FUSED_NORM2_MLP_FN: Any = None
 _FUSED_NORM2_MLP_CLS: Any = None
 _FUSED_NORM2_MLP_CHECKED: bool = False
+_FUSED_NORM2_NVFP4_FN: Any = None
+_NVFP4_MLP_CLS: Any = None
+_FUSED_NORM2_NVFP4_CHECKED: bool = False
 
 
 def _get_fused_add_rmsnorm_relu2_mxfp8_mlp() -> tuple[Any, Any]:
@@ -98,6 +101,25 @@ def _get_fused_add_rmsnorm_relu2_mxfp8_mlp() -> tuple[Any, Any]:
             _FUSED_NORM2_MLP_FN = None
             _FUSED_NORM2_MLP_CLS = None
     return _FUSED_NORM2_MLP_FN, _FUSED_NORM2_MLP_CLS
+
+
+def _get_fused_add_rmsnorm_nvfp4_mlp() -> tuple[Any, Any]:
+    """Lazily fetch Track 1 zero-pass fused `Add+RMSNorm+ReLU2-NVFP4-MLP` fn & class."""
+    global _FUSED_NORM2_NVFP4_FN, _NVFP4_MLP_CLS, _FUSED_NORM2_NVFP4_CHECKED
+    if not _FUSED_NORM2_NVFP4_CHECKED:
+        _FUSED_NORM2_NVFP4_CHECKED = True
+        try:
+            from gb300_speedup_lab.fp8_trunk.nvfp4_fused_rmsnorm import (
+                fused_add_rmsnorm_nvfp4_relu2_mlp,
+            )
+            from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import NVFP4ReLU2MLP
+
+            _FUSED_NORM2_NVFP4_FN = fused_add_rmsnorm_nvfp4_relu2_mlp
+            _NVFP4_MLP_CLS = NVFP4ReLU2MLP
+        except Exception:
+            _FUSED_NORM2_NVFP4_FN = None
+            _NVFP4_MLP_CLS = None
+    return _FUSED_NORM2_NVFP4_FN, _NVFP4_MLP_CLS
 
 
 def _yaad_qkv_prep_rope(
@@ -537,28 +559,69 @@ def _run_yaad_norm2_mlp(
     mix_cat: torch.Tensor,
     dp: float,
 ) -> torch.Tensor:
-    """Fused `Add+RMSNorm+ReLU2-MXFP8-MLP` on `VOSYaadBlock` when active (pure-lossless fallback!)."""
+    """Fused `Add+RMSNorm+ReLU2` (`NVFP4` zero-pass or `MXFP8` P0-K3) on `VOSYaadBlock` with exact fallback."""
+    fused_nvfp4_fn, nvfp4_mlp_cls = _get_fused_add_rmsnorm_nvfp4_mlp()
     fused_fn, fused_mlp_cls = _get_fused_add_rmsnorm_relu2_mxfp8_mlp()
     D = x_res.shape[-1]
     M = x_res.numel() // D
-    can_fuse = (
-        fused_fn is not None
-        and fused_mlp_cls is not None
-        and bool(getattr(blk, "_fp8_fused_qkv", True))
+    base_ok = (
+        bool(getattr(blk, "_fp8_fused_qkv", True))
         and bool(getattr(blk, "_fuse_norm2", True))
+        and bool(getattr(blk, "fp8_active", True))
         and x_res.is_cuda
+        and x_res.dtype in (torch.bfloat16, torch.float32)
+        and isinstance(blk.mlp, VOSMLP)
+        and blk.mlp.w3 is None
+        and not _has_hooks(blk.norm2)
+        and not _has_hooks(blk.mlp)
+    )
+    # 1. Zero-pass Fused Add+RMSNorm+NVFP4 ReLU^2 MLP on VOSYaadBlock (`blocks[1, 5]`, M >= min_m)
+    if (
+        base_ok
+        and fused_nvfp4_fn is not None
+        and nvfp4_mlp_cls is not None
+        and D <= 4096
+        and (D % 64 == 0)
+        and isinstance(blk.mlp, nvfp4_mlp_cls)
+        and blk.mlp._can_use_nvfp4(x_res, M)
+    ):
+        x_sum, mlp_out = fused_nvfp4_fn(
+            x_res,
+            mix_cat,
+            blk.norm2.weight,
+            blk.mlp.w1.weight,
+            blk.mlp.w2.weight,
+            eps=float(blk.norm2.eps),
+            use_rht=bool(getattr(blk.mlp, "nvfp4_use_rht", True)),
+            use_bwd_sr=bool(getattr(blk.mlp, "nvfp4_use_bwd_sr", True)),
+        )
+        return x_sum + _drop_path(mlp_out, dp, blk.training)
+
+    # 2. Fused Add+RMSNorm+MXFP8 ReLU^2 MLP (native MXFP8 OR NVFP4 M < min_m fallback @ 256^2!)
+    is_nvfp4_mxfp8_fallback = (
+        nvfp4_mlp_cls is not None
+        and isinstance(blk.mlp, nvfp4_mlp_cls)
+        and bool(getattr(blk.mlp, "nvfp4_active", True))
+    )
+    can_fuse_mxfp8 = (
+        base_ok
+        and fused_fn is not None
         and x_res.dtype == torch.bfloat16
         and D <= 8192
         and (D % 32 == 0)
-        and isinstance(blk.mlp, VOSMLP)
-        and isinstance(blk.mlp, fused_mlp_cls)
-        and blk.mlp.w3 is None
         and bool(getattr(blk.mlp, "fp8_active", True))
-        and not bool(getattr(blk.mlp, "_skip_fused_norm2_mxfp8", False))
-        and not _has_hooks(blk.norm2)
-        and not _has_hooks(blk.mlp)
+        and (
+            is_nvfp4_mxfp8_fallback
+            or (
+                fused_mlp_cls is not None
+                and isinstance(blk.mlp, fused_mlp_cls)
+                and not bool(getattr(blk.mlp, "_skip_fused_norm2_mxfp8", False))
+            )
+        )
         and isinstance(blk.mlp.w1, FP8Linear)
         and isinstance(blk.mlp.w2, FP8Linear)
+        and blk.mlp.w1.bias is None
+        and blk.mlp.w2.bias is None
         and not _has_hooks(blk.mlp.w1)
         and not _has_hooks(blk.mlp.w2)
         and blk.mlp.w1.fp8_cfg.recipe == "mxfp8"
@@ -566,7 +629,7 @@ def _run_yaad_norm2_mlp(
         and blk.mlp.w1._can_use_fp8(x_res, M)
         and blk.mlp.w2._can_use_fp8(x_res, M)
     )
-    if can_fuse:
+    if can_fuse_mxfp8:
         orig_shape = x_res.shape
         r_in = mix_cat.to(dtype=x_res.dtype) if mix_cat.dtype != x_res.dtype else mix_cat
         x_2d = x_res.reshape(M, D).contiguous()
