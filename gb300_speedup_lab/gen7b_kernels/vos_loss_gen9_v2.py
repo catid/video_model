@@ -2918,7 +2918,14 @@ def triton_sibling_proto_loss(
     bsz, t_full, n_tok, c_dim = q.shape
     if t_full <= 1:
         return q.sum().float() * 0.0 + k.sum().float() * 0.0
-    if (not _HAS_TRITON) or (not q.is_cuda) or (not k.is_cuda) or q.dtype == torch.float64 or c_dim > 512:
+    if (
+        (not _HAS_TRITON)
+        or (not q.is_cuda)
+        or (not k.is_cuda)
+        or q.dtype == torch.float64
+        or k.dtype == torch.float64
+        or c_dim > 512
+    ):
         return sibling_proto_loss_pytorch(
             q,
             k,
@@ -3079,6 +3086,11 @@ class VOSLossGen9V2(nn.Module):
         self._dist_active = v > 0.0
         with torch.no_grad():
             self._buf_dist_w.fill_(v)
+        if not self.use_dist_v2:
+            if hasattr(self.base_criterion, "set_distractor_loss_weight"):
+                self.base_criterion.set_distractor_loss_weight(v)
+            elif hasattr(self.base_criterion, "distractor_loss_weight"):
+                self.base_criterion.distractor_loss_weight = v
 
     def set_proto_loss_weight(self, val: float) -> None:
         v = float(val)

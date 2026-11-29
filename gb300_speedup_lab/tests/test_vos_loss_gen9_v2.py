@@ -294,6 +294,18 @@ def test_vos_loss_gen9_v2_wrapper_single_count_and_grad_accum_cpu() -> None:
     assert restored is base
     assert float(base.distractor_loss_weight) == pytest.approx(0.15, rel=0, abs=1e-12)
 
+    # Verify `#490` non-blocking polishes: (a) use_dist_v2=False forwards set_distractor_loss_weight to base_criterion
+    crit_v1 = patch_vos_loss_gen9_v2(base, device=cpu, wrap_q4_base=False, use_dist_v2=False)
+    crit_v1.set_distractor_loss_weight(0.08)
+    assert float(base.distractor_loss_weight) == pytest.approx(0.08, rel=0, abs=1e-12)
+    unpatch_vos_loss_gen9_v2(crit_v1)
+
+    # (b) Mixed q=fp32 / k=fp64 safely routes through FP64-preserving fallback without error
+    l_mix = triton_sibling_proto_loss(
+        q.detach().float(), k.detach().double(), y, d, hw=(2, 2)
+    )
+    assert l_mix.dtype == torch.float64 and torch.isfinite(l_mix)
+
 
 def test_static_hygiene_vos_loss_gen9() -> None:
     root = Path(__file__).resolve().parents[1]

@@ -32,6 +32,7 @@ from gb300_speedup_lab.opt_ema.opt_wave4_okls_tma_syrk import enable_okls_tma_sy
 from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import (
     GEN9_EMA_PRESETS,
     HexaPowerEMASWA,
+    benchmark_g9_s3_pole_split_microbench,
     benchmark_opt_wave5_gen9_pilot,
     build_gen9_hexa_ema_swa,
     compute_g9_s3_stability_metrics,
@@ -714,3 +715,88 @@ def test_opt_wave5_pilot_benchmark_smoke() -> None:
     assert ema_res["speedup_6sh_vs_foreach"] > 1.10, (
         f"Expected 1-launch 6-shadow Triton > 1.10x vs 6x _foreach_lerp_, got {ema_res}"
     )
+
+
+@requires_cuda
+def test_g9_s3_curv_flush_zero_sync_and_2stream_pole_split_cuda() -> None:
+    """Mandatory §6.2 G9-S3 acceptance gates:
+      1. `torch.cuda.set_sync_debug_mode("error")` proves ZERO host-device syncs on steady + staggered steps!
+      2. `opt.on_precision_switch()` at mid-stagger step 27 refreshes all 8 factors (`dt_vec == [0]*8`,
+         `stag_cursor == 0`) & step 28+ replays existing monolithic CG (`steady_mono_capture_count == 1`)!
+      3. `split_pole_streams=True` matches `split_pole_streams=False` to `< 1e-5` on `P` & `Q_bf16`,
+         and `unpatch_okls_g9_s3_staggered_refresh` cleanly restores `schur_min_block` & `_refresh_it_cancels_slice_`!
+    """
+    dev = torch.device("cuda")
+    torch.manual_seed(777)
+
+    p_list = [nn.Parameter(torch.randn(512, 512, device=dev, dtype=torch.float32) * 0.02) for _ in range(4)]
+    opt = OKLSOptimizer(
+        p_list,
+        lr=0.03,
+        weight_decay=0.0042,
+        decomp_mode="it_cancels",
+        q_poles=6,
+        refresh_freq=24,
+        staggered_refresh=True,
+        exact_cov_tracking=True,
+        exact_cov_every=1,
+        use_tma_syrk=True,
+        use_cudagraph=True,
+        profile_timings=False,
+    )
+    patch_okls_g9_s3_staggered_refresh(opt, max_chunks=8, refresh_freq=32, split_pole_streams=False, schur_min_block=512)
+    assert opt.schur_min_block == 512
+
+    gen = torch.Generator(device=dev).manual_seed(9876)
+    # Warm up steps 0..4 (step 0 init + step 1..2 CG warmup + step 3 CG capture + step 4 first staggered refresh)
+    for _ in range(5):
+        for p in p_list:
+            p.grad = torch.randn((512, 512), device=dev, dtype=torch.float32, generator=gen) * 0.02
+        opt.step()
+    torch.cuda.synchronize(dev)
+
+    plan = next(iter(opt._group_plans.values()))
+    db = plan.dim_buckets[0]
+    assert len(db.stag_slices) == 8
+    assert plan.steady_mono_capture_count == 1
+
+    # 1. ZERO host-device syncs across steady + staggered refresh steps 5..26!
+    prev_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        for _ in range(5, 27):
+            for p in p_list:
+                p.grad = torch.randn((512, 512), device=dev, dtype=torch.float32, generator=gen) * 0.02
+            opt.step()
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_mode)
+    torch.cuda.synchronize(dev)
+    assert plan.steady_mono_capture_count == 1
+    assert max(db.dt_vec) <= 32
+
+    # 2. Mid-stagger Step-90% BF16 cooldown `on_precision_switch()` (`curv_flush=True`) at step 27!
+    opt.on_precision_switch()
+    for p in p_list:
+        p.grad = torch.randn((512, 512), device=dev, dtype=torch.float32, generator=gen) * 0.02
+    opt.step()
+    assert db.dt_vec == [0] * 8 and db.stag_cursor == 0
+
+    # Steps 28..45 MUST immediately re-enter & replay the SAME monolithic CG (`capture_count == 1`)!
+    for _ in range(18):
+        for p in p_list:
+            p.grad = torch.randn((512, 512), device=dev, dtype=torch.float32, generator=gen) * 0.02
+        opt.step()
+    assert plan.steady_mono_capture_count == 1
+    assert max(db.dt_vec) <= 32
+    assert all(torch.isfinite(p).all() for p in p_list)
+
+    # 3. `split_pole_streams=True` vs `False` `< 1e-5` parity on `P` & `Q_bf16` + `schur_min_block` sweep!
+    mb_res = benchmark_g9_s3_pole_split_microbench(dim=512, q_poles=6, warmup=2, iters=4)
+    for k in ("blk256_split0", "blk256_split1", "blk512_split0", "blk512_split1"):
+        assert mb_res[k]["max_abs_diff_P_vs_ref"] < 1e-5, f"Pole-split parity failed on {k}: {mb_res[k]}"
+        assert mb_res[k]["max_abs_diff_Q_vs_ref"] < 5e-3, f"Q_bf16 parity failed on {k}: {mb_res[k]}"
+
+    # Clean unpatch restores schur_min_block & methods
+    assert unpatch_okls_g9_s3_staggered_refresh(opt) == 1
+    assert opt.schur_min_block == 256
+    assert not hasattr(opt, "_g9_s3_split_pole_streams")

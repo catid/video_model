@@ -45,7 +45,12 @@ import torch.nn as nn
 
 from second_opt.distributed import ShardingPlan
 from second_opt.optimizers import CompositeMatrixOptimizer
-from second_opt.optimizers.common import is_flat_contiguous
+from second_opt.optimizers.common import is_flat_contiguous, symmetrize_inplace_
+from second_opt.optimizers.it_cancels import (
+    batched_cholesky_inv_refresh,
+    estimate_max_eigenvalue,
+    materialize_poles,
+)
 from second_opt.optimizers.okls import OKLSOptimizer, _EventGuardedPinnedRing
 from second_opt.vos.ema_clip import (
     edm2_sigma_to_gamma,
@@ -468,12 +473,17 @@ def patch_okls_g9_s3_staggered_refresh(
     *,
     max_chunks: int = 8,
     refresh_freq: int | None = 32,
+    split_pole_streams: bool = False,
+    schur_min_block: int | None = None,
 ) -> OKLSG9S3PatchReport:
     """Apply Gen 9 `G9-S3` fine-grained 8-chunk staggered refresh to every `OKLSOptimizer` in `optimizer`.
 
     - Replaces live `okls.py:1400`'s `min(4, count // 2)` (`2` factors = `~13.5 ms` burst on 8x B300)
       with **`n_chunks = min(max_chunks, count)` (`1` factor = `~6.7 ms` burst -> `0.00 ms` overlap spill!)**.
-    - Works identically whether called BEFORE Step 0 (lazy `_ensure_group_plan` hook) OR mid-training
+    - Optional `split_pole_streams=True` (`gen9_okls_g9s3_and_comm_hook_spec.md` §2.2 #4) splits `M=1, q>=4`
+      Cholesky pole refreshes across `plan.refresh_streams[:2]` (100% race-free per `it_cancels.py:2329`).
+    - Optional `schur_min_block` override (e.g. `512` 2-level recursion vs `256` 3-level recursion for `r=2048`).
+    - Works identically whether called BEFORE Step 0 (lazy `_get_or_build_plan` hook) OR mid-training
       (updates all existing `_group_plans` in-place), preserving **`cg_capture_count == 1`**!
     - Idempotent and fully reversible via `unpatch_okls_g9_s3_staggered_refresh(optimizer)`.
     - Composes cleanly in either call order with `enable_okls_tma_syrk_wave4` (`opt_wave4_okls_tma_syrk`)
@@ -484,6 +494,8 @@ def patch_okls_g9_s3_staggered_refresh(
         raise ValueError(f"max_chunks must be >= 1, got {max_chunks}")
     if refresh_freq is not None and int(refresh_freq) < 1:
         raise ValueError(f"refresh_freq must be >= 1, got {refresh_freq}")
+    if schur_min_block is not None and int(schur_min_block) < 32:
+        raise ValueError(f"schur_min_block must be >= 32, got {schur_min_block}")
 
     targets = _discover_okls_optimizers(optimizer)
     report = OKLSG9S3PatchReport(
@@ -506,16 +518,22 @@ def patch_okls_g9_s3_staggered_refresh(
             okls_opt._g9_s3_orig_state = {  # type: ignore[attr-defined]
                 "staggered_refresh": prev_staggered,
                 "refresh_freq": int(okls_opt.refresh_freq),
+                "schur_min_block": int(getattr(okls_opt, "schur_min_block", 256)),
                 "orig_get_or_build_plan": okls_opt._get_or_build_plan,
+                "orig_refresh_slice": okls_opt._refresh_it_cancels_slice_,
             }
 
         okls_opt.staggered_refresh = True
         if refresh_freq is not None:
             okls_opt.refresh_freq = int(refresh_freq)
+        if schur_min_block is not None:
+            okls_opt.schur_min_block = int(schur_min_block)
         eff_rf = int(okls_opt.refresh_freq)
         okls_opt._g9_s3_max_chunks = mc  # type: ignore[attr-defined]
+        okls_opt._g9_s3_split_pole_streams = bool(split_pole_streams)  # type: ignore[attr-defined]
 
         orig_get_plan = okls_opt._g9_s3_orig_state["orig_get_or_build_plan"]  # type: ignore[attr-defined]
+        orig_refresh_slice = okls_opt._g9_s3_orig_state["orig_refresh_slice"]  # type: ignore[attr-defined]
 
         def _g9_s3_get_or_build_plan(
             self_opt: OKLSOptimizer,
@@ -530,7 +548,92 @@ def patch_okls_g9_s3_staggered_refresh(
                 plan._g9_s3_chunks_applied = want_mc
             return plan
 
+        @torch.no_grad()
+        def _g9_s3_refresh_it_cancels_slice(
+            self_opt: OKLSOptimizer,
+            plan: Any,
+            db: Any,
+            sl: slice,
+            eps: float,
+            *,
+            materialize_q: bool = True,
+            _orig_slice=orig_refresh_slice,
+        ) -> None:
+            if not bool(getattr(self_opt, "_g9_s3_split_pole_streams", False)):
+                _orig_slice(plan, db, sl, eps, materialize_q=materialize_q)
+                return
+            assert db.s0 is not None and db.s0_rsqrt is not None and db.degenerate_mask is not None
+            S_sl = db.S[sl]
+            M_sl = int(S_sl.shape[0])
+            sigmas, weights, c0 = self_opt._get_poles(db.device)
+            q_cnt = int(sigmas.shape[0])
+            can_split = bool(
+                M_sl == 1
+                and q_cnt >= 4
+                and plan.is_single_cuda_device
+                and db.device.type == "cuda"
+                and not torch.cuda.is_current_stream_capturing()
+            )
+            if not can_split:
+                _orig_slice(plan, db, sl, eps, materialize_q=materialize_q)
+                return
+
+            plan.staggered_refresh_count += 1
+            safe_eps = eps if eps > 0.0 else 1e-12
+            P_sl = db.P[sl]
+            P_bf16_sl = db.P_bf16[sl] if db.P_bf16 is not None else None
+            Q_bf16_sl = db.Q_bf16[sl] if db.Q_bf16 is not None else None
+
+            symmetrize_inplace_(S_sl)
+            raw_s0 = estimate_max_eigenvalue(S_sl)
+            s0 = raw_s0.clamp_min(max(safe_eps, 1e-12))
+            db.s0[sl].copy_(s0)
+            db.s0_rsqrt[sl].copy_(s0.rsqrt())
+            s_norm = S_sl / s0[:, None, None]
+            do_check_info = bool(db.has_degenerate_anchor or self_opt.pole_lmin < 1e-5)
+
+            while len(plan.refresh_streams) < 2:
+                plan.refresh_streams.append(torch.cuda.Stream(device=plan.device))
+            mid = q_cnt // 2
+            main_stream = torch.cuda.current_stream(device=plan.device)
+            ev_start = torch.cuda.Event()
+            ev_start.record(main_stream)
+            done_events: list[torch.cuda.Event] = []
+            for st, p_slice in zip(plan.refresh_streams[:2], (slice(0, mid), slice(mid, q_cnt))):
+                st.wait_event(ev_start)
+                s_norm.record_stream(st)
+                with torch.cuda.stream(st):
+                    batched_cholesky_inv_refresh(
+                        s_norm,
+                        shifts=sigmas[p_slice],
+                        out=P_sl[:, p_slice],
+                        out_bf16=P_bf16_sl[:, p_slice] if P_bf16_sl is not None else None,
+                        already_sym=True,
+                        min_block=self_opt.schur_min_block,
+                        check_info=do_check_info,
+                    )
+                    ev = torch.cuda.Event()
+                    ev.record(st)
+                    done_events.append(ev)
+            for ev in done_events:
+                main_stream.wait_event(ev)
+
+            if materialize_q and Q_bf16_sl is not None and P_bf16_sl is not None:
+                materialize_poles(
+                    P_sl,
+                    weights,
+                    c0,
+                    use_bf16_bmm=True,
+                    P_bf16=P_bf16_sl,
+                    out_dtype=torch.bfloat16,
+                    out=Q_bf16_sl,
+                )
+            start, stop, _ = sl.indices(db.count)
+            for idx in range(start, stop):
+                db.dt_vec[idx] = 0
+
         okls_opt._get_or_build_plan = types.MethodType(_g9_s3_get_or_build_plan, okls_opt)  # type: ignore[method-assign]
+        okls_opt._refresh_it_cancels_slice_ = types.MethodType(_g9_s3_refresh_it_cancels_slice, okls_opt)  # type: ignore[method-assign]
         okls_opt._g9_s3_patched = True  # type: ignore[attr-defined]
 
         # Also update any already-built `_group_plans` in-place
@@ -576,7 +679,11 @@ def unpatch_okls_g9_s3_staggered_refresh(optimizer: Any) -> int:
             prev_stag = bool(st["staggered_refresh"])
             okls_opt.staggered_refresh = prev_stag
             okls_opt.refresh_freq = int(st["refresh_freq"])
+            if "schur_min_block" in st:
+                okls_opt.schur_min_block = int(st["schur_min_block"])
             okls_opt._get_or_build_plan = st["orig_get_or_build_plan"]  # type: ignore[method-assign]
+            if "orig_refresh_slice" in st:
+                okls_opt._refresh_it_cancels_slice_ = st["orig_refresh_slice"]  # type: ignore[method-assign]
             plans = getattr(okls_opt, "_group_plans", None)
             if isinstance(plans, dict) and plans:
                 for plan in plans.values():
@@ -598,7 +705,7 @@ def unpatch_okls_g9_s3_staggered_refresh(optimizer: Any) -> int:
                             db.stag_ring = None
                 if not prev_stag:
                     _invalidate_okls_cudagraphs(okls_opt)
-        for attr in ("_g9_s3_patched", "_g9_s3_orig_state", "_g9_s3_max_chunks"):
+        for attr in ("_g9_s3_patched", "_g9_s3_orig_state", "_g9_s3_max_chunks", "_g9_s3_split_pole_streams"):
             if hasattr(okls_opt, attr):
                 delattr(okls_opt, attr)
         restored += 1
@@ -1750,12 +1857,106 @@ def benchmark_opt_wave5_gen9_pilot(
     return results
 
 
+def benchmark_g9_s3_pole_split_microbench(
+    *,
+    dim: int = 2048,
+    q_poles: int = 6,
+    warmup: int = 3,
+    iters: int = 12,
+) -> dict[str, Any]:
+    """Exact §6.3 10-second 1-GPU microbench: `schur_min_block in {256, 512}` x `split_pole_streams in {False, True}`
+    on a single `G9-S3` staggered factor (`M=1, q=6, r=2048`)!"""
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA required for benchmark_g9_s3_pole_split_microbench")
+    import statistics
+
+    dev = torch.device("cuda")
+    torch.manual_seed(42)
+    a = torch.randn(1, dim, dim, device=dev, dtype=torch.float32) * 0.02
+    s_spd = (a @ a.transpose(-1, -2)) + 0.1 * torch.eye(dim, device=dev, dtype=torch.float32).unsqueeze(0)
+
+    out: dict[str, Any] = {"dim": dim, "q_poles": q_poles}
+    ref_p: torch.Tensor | None = None
+    ref_q: torch.Tensor | None = None
+
+    for min_blk in (256, 512):
+        for split in (False, True):
+            p_dummy = [nn.Parameter(torch.randn(dim, dim, device=dev, dtype=torch.float32) * 0.02)]
+            opt = OKLSOptimizer(
+                p_dummy,
+                lr=0.03,
+                decomp_mode="it_cancels",
+                q_poles=q_poles,
+                refresh_freq=32,
+                staggered_refresh=True,
+                exact_cov_tracking=True,
+                schur_min_block=min_blk,
+                use_cudagraph=False,
+                profile_timings=False,
+            )
+            patch_okls_g9_s3_staggered_refresh(
+                opt,
+                max_chunks=8,
+                refresh_freq=32,
+                split_pole_streams=split,
+                schur_min_block=min_blk,
+            )
+            # Trigger Step 0 plan creation
+            p_dummy[0].grad = torch.randn_like(p_dummy[0]) * 0.01
+            opt.step()
+            plan = next(iter(opt._group_plans.values()))
+            db = plan.dim_buckets[0]
+            db.S[0:1].copy_(s_spd)
+            sl0 = slice(0, 1)
+
+            for _ in range(warmup):
+                opt._refresh_it_cancels_slice_(plan, db, sl0, 1e-8, materialize_q=True)
+            torch.cuda.synchronize(dev)
+
+            times_ms: list[float] = []
+            for _ in range(iters):
+                ev0 = torch.cuda.Event(enable_timing=True)
+                ev1 = torch.cuda.Event(enable_timing=True)
+                ev0.record()
+                opt._refresh_it_cancels_slice_(plan, db, sl0, 1e-8, materialize_q=True)
+                ev1.record()
+                torch.cuda.synchronize(dev)
+                times_ms.append(float(ev0.elapsed_time(ev1)))
+
+            key = f"blk{min_blk}_split{int(split)}"
+            entry: dict[str, Any] = {
+                "schur_min_block": min_blk,
+                "split_pole_streams": split,
+                "median_ms": round(statistics.median(times_ms), 3),
+                "mean_ms": round(statistics.mean(times_ms), 3),
+                "min_ms": round(min(times_ms), 3),
+            }
+            if ref_p is None:
+                ref_p = db.P[0:1].detach().clone()
+                ref_q = db.Q_bf16[0:1].detach().clone() if db.Q_bf16 is not None else None
+                entry["max_abs_diff_P_vs_ref"] = 0.0
+                entry["max_abs_diff_Q_vs_ref"] = 0.0
+            else:
+                entry["max_abs_diff_P_vs_ref"] = round(float((db.P[0:1] - ref_p).abs().max().item()), 8)
+                entry["max_abs_diff_Q_vs_ref"] = (
+                    round(float((db.Q_bf16[0:1].float() - ref_q.float()).abs().max().item()), 8)
+                    if (db.Q_bf16 is not None and ref_q is not None)
+                    else 0.0
+                )
+            out[key] = entry
+            del opt, p_dummy
+            torch.cuda.empty_cache()
+
+    return out
+
+
 __all__ = [
     "GEN9_EMA_PRESETS",
     "Gen9HorizonLawHParams",
     "HexaPowerEMASWA",
     "OKLSG9S3PatchReport",
     "OKLSG9S3StabilityMetrics",
+    "benchmark_g9_s3_pole_split_microbench",
     "benchmark_opt_wave5_gen9_pilot",
     "build_gen9_hexa_ema_swa",
     "compute_g9_s3_stability_metrics",
