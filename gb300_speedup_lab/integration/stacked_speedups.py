@@ -42,6 +42,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "gdn2_core_wave6",
     "corr_hyena_fast",
     "hyena_wave3",
+    "hyena_q3_wave7",
     "vos_loss_wave3",
     "fused_gn_gelu",
     "stem_decoder_wave5",
@@ -338,6 +339,18 @@ def _apply_hyena_wave3(ctx: SpeedupContext) -> None:
     ctx.meta["hyena_wave3"] = {"patched": n_patched}
 
 
+def _apply_hyena_q3_wave7(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.loss_corr.hyena_q3_wave7 import patch_hyena_q3_wave7
+
+    rep = patch_hyena_q3_wave7(ctx.model)
+    ctx.meta["hyena_q3_wave7"] = {
+        "patched": rep.patched_modules,
+        "total": rep.total_hyena_modules,
+        "seam1_eligible": rep.seam1_eligible,
+        "seam2_eligible": rep.seam2_eligible,
+    }
+
+
 def _apply_vos_loss_wave3(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import patch_vos_loss_v2_wave3
 
@@ -571,6 +584,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "gdn2_core_wave6": _apply_gdn2_core_wave6,
         "corr_hyena_fast": _apply_corr_hyena_fast,
         "hyena_wave3": _apply_hyena_wave3,
+        "hyena_q3_wave7": _apply_hyena_q3_wave7,
     },
     "post_partition_pre_opt": {
         "channels_last_1x1": _apply_channels_last_1x1,
