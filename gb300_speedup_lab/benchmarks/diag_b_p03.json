@@ -1,0 +1,319 @@
+{
+  "diag_b": {
+    "models": {
+      "corrgdn2_v2_384": {
+        "preset": "corrgdn2_v2_2048_l8",
+        "img_size": 384,
+        "params_m": 396.59,
+        "fwd_p10_p50_p90": [
+          69.83,
+          70.75,
+          71.15
+        ],
+        "bwd_p10_p50_p90": [
+          71.61,
+          71.96,
+          72.3
+        ],
+        "tot_p50": 142.72,
+        "peak_vram_gib": 25.5,
+        "per_block": {
+          "blk0_H": {
+            "fwd_med": 5.34,
+            "bwd_med": 6.826,
+            "bwd_p90": 6.862
+          },
+          "blk1_G": {
+            "fwd_med": 5.766,
+            "bwd_med": 4.003,
+            "bwd_p90": 4.344
+          },
+          "blk2_A": {
+            "fwd_med": 3.422,
+            "bwd_med": 3.526,
+            "bwd_p90": 3.533
+          },
+          "blk3_A": {
+            "fwd_med": 3.878,
+            "bwd_med": 4.126,
+            "bwd_p90": 4.129
+          },
+          "blk4_H": {
+            "fwd_med": 5.606,
+            "bwd_med": 6.139,
+            "bwd_p90": 6.145
+          },
+          "blk5_G": {
+            "fwd_med": 5.759,
+            "bwd_med": 3.756,
+            "bwd_p90": 3.767
+          },
+          "blk6_A": {
+            "fwd_med": 3.918,
+            "bwd_med": 4.133,
+            "bwd_p90": 4.138
+          },
+          "blk7_A": {
+            "fwd_med": 3.873,
+            "bwd_med": 4.039,
+            "bwd_p90": 4.048
+          }
+        }
+      },
+      "corr4d_nos8_384": {
+        "preset": "corr4d_v2_2048_l8_1to3",
+        "img_size": 384,
+        "params_m": 396.38,
+        "fwd_p10_p50_p90": [
+          63.66,
+          64.17,
+          65.1
+        ],
+        "bwd_p10_p50_p90": [
+          69.68,
+          69.9,
+          70.11
+        ],
+        "tot_p50": 134.22,
+        "peak_vram_gib": 25.67,
+        "per_block": {
+          "blk0_H": {
+            "fwd_med": 3.219,
+            "bwd_med": 6.162,
+            "bwd_p90": 6.167
+          },
+          "blk1_A": {
+            "fwd_med": 2.553,
+            "bwd_med": 3.58,
+            "bwd_p90": 3.59
+          },
+          "blk2_A": {
+            "fwd_med": 3.911,
+            "bwd_med": 4.132,
+            "bwd_p90": 4.139
+          },
+          "blk3_A": {
+            "fwd_med": 3.861,
+            "bwd_med": 4.127,
+            "bwd_p90": 4.137
+          },
+          "blk4_H": {
+            "fwd_med": 5.504,
+            "bwd_med": 6.157,
+            "bwd_p90": 6.162
+          },
+          "blk5_A": {
+            "fwd_med": 3.928,
+            "bwd_med": 4.182,
+            "bwd_p90": 4.188
+          },
+          "blk6_A": {
+            "fwd_med": 3.94,
+            "bwd_med": 4.133,
+            "bwd_p90": 4.14
+          },
+          "blk7_A": {
+            "fwd_med": 3.85,
+            "bwd_med": 4.04,
+            "bwd_p90": 4.047
+          }
+        }
+      },
+      "corrgdn2_v2_512": {
+        "preset": "corrgdn2_v2_2048_l8",
+        "img_size": 512,
+        "params_m": 396.59,
+        "fwd_p10_p50_p90": [
+          68.45,
+          68.67,
+          68.9
+        ],
+        "bwd_p10_p50_p90": [
+          109.07,
+          109.37,
+          109.74
+        ],
+        "tot_p50": 177.99,
+        "peak_vram_gib": 43.71,
+        "per_block": {
+          "blk0_H": {
+            "fwd_med": 4.344,
+            "bwd_med": 8.682,
+            "bwd_p90": 8.752
+          },
+          "blk1_G": {
+            "fwd_med": 2.633,
+            "bwd_med": 6.176,
+            "bwd_p90": 6.186
+          },
+          "blk2_A": {
+            "fwd_med": 3.554,
+            "bwd_med": 7.645,
+            "bwd_p90": 7.665
+          },
+          "blk3_A": {
+            "fwd_med": 4.266,
+            "bwd_med": 8.436,
+            "bwd_p90": 8.52
+          },
+          "blk4_H": {
+            "fwd_med": 4.312,
+            "bwd_med": 8.654,
+            "bwd_p90": 8.72
+          },
+          "blk5_G": {
+            "fwd_med": 2.949,
+            "bwd_med": 6.146,
+            "bwd_p90": 6.153
+          },
+          "blk6_A": {
+            "fwd_med": 4.214,
+            "bwd_med": 8.701,
+            "bwd_p90": 8.713
+          },
+          "blk7_A": {
+            "fwd_med": 4.238,
+            "bwd_med": 8.314,
+            "bwd_p90": 8.324
+          }
+        }
+      },
+      "corr4d_nos8_512": {
+        "preset": "corr4d_v2_2048_l8_1to3",
+        "img_size": 512,
+        "params_m": 396.38,
+        "fwd_p10_p50_p90": [
+          71.35,
+          71.54,
+          71.86
+        ],
+        "bwd_p10_p50_p90": [
+          114.55,
+          114.88,
+          115.2
+        ],
+        "tot_p50": 186.54,
+        "peak_vram_gib": 44.09,
+        "per_block": {
+          "blk0_H": {
+            "fwd_med": 4.367,
+            "bwd_med": 8.841,
+            "bwd_p90": 8.971
+          },
+          "blk1_A": {
+            "fwd_med": 3.242,
+            "bwd_med": 7.597,
+            "bwd_p90": 7.622
+          },
+          "blk2_A": {
+            "fwd_med": 4.261,
+            "bwd_med": 8.691,
+            "bwd_p90": 8.719
+          },
+          "blk3_A": {
+            "fwd_med": 4.284,
+            "bwd_med": 8.495,
+            "bwd_p90": 8.67
+          },
+          "blk4_H": {
+            "fwd_med": 4.337,
+            "bwd_med": 8.734,
+            "bwd_p90": 8.851
+          },
+          "blk5_A": {
+            "fwd_med": 4.228,
+            "bwd_med": 8.62,
+            "bwd_p90": 8.629
+          },
+          "blk6_A": {
+            "fwd_med": 4.238,
+            "bwd_med": 8.695,
+            "bwd_p90": 8.708
+          },
+          "blk7_A": {
+            "fwd_med": 4.266,
+            "bwd_med": 8.313,
+            "bwd_p90": 8.331
+          }
+        }
+      }
+    },
+    "gdn2_isolated": {
+      "384_N576": {
+        "grid_thw": [
+          8,
+          24,
+          24
+        ],
+        "N": 576,
+        "L": 4616,
+        "fwd_med_ms": 3.738,
+        "bwd_p10_p50_p90_ms": [
+          4.919,
+          5.016,
+          5.173
+        ],
+        "bwd_top_kernels": [
+          "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_imp: 0.347ms",
+          "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunc: 0.319ms",
+          "_mxfp8_quant_swizzled_kernel: 0.203ms",
+          "nvjet_sm103_qqsss_128x256_128x6_2x2_2cta_h_bz_Avec32UE8M0_Bvec32UE8M0_: 0.192ms",
+          "nvjet_sm103_qqtst_128x256_128x6_2x1_2cta_v_bz_Avec32UE8M0_Bvec32UE8M0_: 0.179ms",
+          "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_imp: 0.158ms",
+          "_gdn2_qkv_prep_bwd_kernel: 0.140ms",
+          "Memset (Device): 0.103ms"
+        ]
+      },
+      "pad_N640": {
+        "grid_thw": [
+          8,
+          20,
+          32
+        ],
+        "N": 640,
+        "L": 5128,
+        "fwd_med_ms": 4.656,
+        "bwd_p10_p50_p90_ms": [
+          5.943,
+          6.01,
+          6.186
+        ],
+        "bwd_top_kernels": [
+          "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_imp: 0.383ms",
+          "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunc: 0.358ms",
+          "_mxfp8_quant_swizzled_kernel: 0.222ms",
+          "nvjet_sm103_qqtst_256x128_128x5_2x2f_2cta_h_bz_Avec32UE8M0_Bvec32UE8M0: 0.215ms",
+          "nvjet_sm103_qqsss_128x256_128x6_2x2_2cta_h_bz_Avec32UE8M0_Bvec32UE8M0_: 0.210ms",
+          "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_imp: 0.170ms",
+          "_gdn2_qkv_prep_bwd_kernel: 0.157ms",
+          "Memset (Device): 0.112ms"
+        ]
+      },
+      "512_N1024": {
+        "grid_thw": [
+          8,
+          32,
+          32
+        ],
+        "N": 1024,
+        "L": 8200,
+        "fwd_med_ms": 4.244,
+        "bwd_p10_p50_p90_ms": [
+          6.624,
+          6.66,
+          6.751
+        ],
+        "bwd_top_kernels": [
+          "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_imp: 0.594ms",
+          "void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunc: 0.568ms",
+          "_mxfp8_quant_swizzled_kernel: 0.334ms",
+          "nvjet_sm103_qqsss_128x256_128x6_2x2_2cta_h_bz_Avec32UE8M0_Bvec32UE8M0_: 0.317ms",
+          "nvjet_sm103_qqtst_128x256_128x6_2x1_2cta_v_bz_Avec32UE8M0_Bvec32UE8M0_: 0.298ms",
+          "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_imp: 0.267ms",
+          "_gdn2_qkv_prep_bwd_kernel: 0.249ms",
+          "Memset (Device): 0.165ms"
+        ]
+      }
+    }
+  }
+}

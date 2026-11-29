@@ -1,0 +1,342 @@
+{
+  "diag_a": {
+    "torch": "2.15.0+cu132",
+    "cuda": "13.2",
+    "cudnn": 92600,
+    "gpu": "NVIDIA GB300",
+    "cases": {
+      "L8200_BHLD_contig": {
+        "caps": {
+          "can_use_cudnn_attention": true,
+          "can_use_flash_attention": true,
+          "can_use_efficient_attention": true
+        },
+        "default_kernels": {
+          "fwd_kernels": [
+            "cudnn_generated_fort_native_sdpa_sm100_flash_fprop_f16_knob_2_128x128x128_1x4x1_cga2x1x1_kernel0_0 (1.093ms)"
+          ],
+          "bwd_kernels": [
+            "void cudnn::fusion::compute_dot_do_o_specialized<true, 128>(void const*, void const*, void*, void*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, float, void const*, void const*, void const*, void const*, void const*, bool, void const*, void*, void const*, void const*, int, int, int, int, int, int, int, int, int, float*, float*, float*) (0.086ms)",
+            "cudnn_generated_fort_native_sdpa_sm100_flash_bprop_f16_knob_2_128x128x128_1x4x1_cga1x1x1_kernel0_0 (3.468ms)",
+            "void cudnn::fusion::convert_dq_to_16bits<true>(void const*, void*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, float const*, float const*, float const*, float*, void const*, void*, void*, bool, bool) (0.065ms)"
+          ]
+        },
+        "timings": {
+          "default": {
+            "supported": true,
+            "q_stride": [
+              16793600,
+              1049600,
+              128,
+              1
+            ],
+            "q_contig": true,
+            "fwd_ms_med": 1.3086,
+            "bwd_ms_med": 4.3159,
+            "tot_ms_med": 5.6245,
+            "tot_ms_p90": 5.6709,
+            "fwd_tflops": 1683.7,
+            "bwd_tflops": 1276.3
+          },
+          "cudnn": {
+            "supported": true,
+            "q_stride": [
+              16793600,
+              1049600,
+              128,
+              1
+            ],
+            "q_contig": true,
+            "fwd_ms_med": 1.3007,
+            "bwd_ms_med": 4.3003,
+            "tot_ms_med": 5.601,
+            "tot_ms_p90": 5.6527,
+            "fwd_tflops": 1694.0,
+            "bwd_tflops": 1280.9
+          },
+          "flash": {
+            "supported": true,
+            "q_stride": [
+              16793600,
+              1049600,
+              128,
+              1
+            ],
+            "q_contig": true,
+            "fwd_ms_med": 5.2232,
+            "bwd_ms_med": 15.2847,
+            "tot_ms_med": 20.5071,
+            "tot_ms_p90": 20.5131,
+            "fwd_tflops": 421.8,
+            "bwd_tflops": 360.4
+          },
+          "efficient": {
+            "supported": true,
+            "q_stride": [
+              16793600,
+              1049600,
+              128,
+              1
+            ],
+            "q_contig": true,
+            "fwd_ms_med": 12.4415,
+            "bwd_ms_med": 44.3057,
+            "tot_ms_med": 56.7483,
+            "tot_ms_p90": 56.7581,
+            "fwd_tflops": 177.1,
+            "bwd_tflops": 124.3
+          }
+        }
+      },
+      "L8200_BLHD_transposed": {
+        "caps": {
+          "can_use_cudnn_attention": true,
+          "can_use_flash_attention": true,
+          "can_use_efficient_attention": true
+        },
+        "default_kernels": {
+          "fwd_kernels": [
+            "cudnn_generated_fort_native_sdpa_sm100_flash_fprop_f16_knob_2_128x128x128_1x4x1_cga2x1x1_kernel0_0 (1.098ms)"
+          ],
+          "bwd_kernels": [
+            "void cudnn::fusion::compute_dot_do_o_specialized<true, 128>(void const*, void const*, void*, void*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, float, void const*, void const*, void const*, void const*, void const*, bool, void const*, void*, void const*, void const*, int, int, int, int, int, int, int, int, int, float*, float*, float*) (0.087ms)",
+            "cudnn_generated_fort_native_sdpa_sm100_flash_bprop_f16_knob_2_128x128x128_1x4x1_cga1x1x1_kernel0_0 (3.570ms)",
+            "void cudnn::fusion::convert_dq_to_16bits<true>(void const*, void*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, float const*, float const*, float const*, float*, void const*, void*, void*, bool, bool) (0.065ms)"
+          ]
+        },
+        "timings": {
+          "default": {
+            "supported": true,
+            "q_stride": [
+              16793600,
+              128,
+              2048,
+              1
+            ],
+            "q_contig": false,
+            "fwd_ms_med": 1.2877,
+            "bwd_ms_med": 4.2757,
+            "tot_ms_med": 5.5585,
+            "tot_ms_p90": 5.6845,
+            "fwd_tflops": 1711.0,
+            "bwd_tflops": 1288.3
+          },
+          "cudnn": {
+            "supported": true,
+            "q_stride": [
+              16793600,
+              128,
+              2048,
+              1
+            ],
+            "q_contig": false,
+            "fwd_ms_med": 1.306,
+            "bwd_ms_med": 4.3172,
+            "tot_ms_med": 5.6247,
+            "tot_ms_p90": 5.6583,
+            "fwd_tflops": 1687.1,
+            "bwd_tflops": 1275.9
+          },
+          "flash": {
+            "supported": true,
+            "q_stride": [
+              16793600,
+              128,
+              2048,
+              1
+            ],
+            "q_contig": false,
+            "fwd_ms_med": 5.2232,
+            "bwd_ms_med": 15.1239,
+            "tot_ms_med": 20.347,
+            "tot_ms_p90": 20.3558,
+            "fwd_tflops": 421.8,
+            "bwd_tflops": 364.2
+          },
+          "efficient": {
+            "supported": true,
+            "q_stride": [
+              16793600,
+              128,
+              2048,
+              1
+            ],
+            "q_contig": false,
+            "fwd_ms_med": 12.441,
+            "bwd_ms_med": 43.861,
+            "tot_ms_med": 56.3033,
+            "tot_ms_p90": 56.3149,
+            "fwd_tflops": 177.1,
+            "bwd_tflops": 125.6
+          }
+        }
+      },
+      "L4616_BHLD_contig": {
+        "caps": {
+          "can_use_cudnn_attention": true,
+          "can_use_flash_attention": true,
+          "can_use_efficient_attention": true
+        },
+        "default_kernels": {
+          "fwd_kernels": [
+            "cudnn_generated_fort_native_sdpa_sm100_flash_fprop_f16_knob_2_128x128x128_1x4x1_cga2x1x1_kernel0_0 (0.383ms)"
+          ],
+          "bwd_kernels": [
+            "void cudnn::fusion::compute_dot_do_o_specialized<true, 128>(void const*, void const*, void*, void*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, float, void const*, void const*, void const*, void const*, void const*, bool, void const*, void*, void const*, void const*, int, int, int, int, int, int, int, int, int, float*, float*, float*) (0.048ms)",
+            "cudnn_generated_fort_native_sdpa_sm100_flash_bprop_f16_knob_2_128x128x128_1x4x1_cga1x1x1_kernel0_0 (1.165ms)",
+            "void cudnn::fusion::convert_dq_to_16bits<true>(void const*, void*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, float const*, float const*, float const*, float*, void const*, void*, void*, bool, bool) (0.039ms)"
+          ]
+        },
+        "timings": {
+          "default": {
+            "supported": true,
+            "q_stride": [
+              9453568,
+              590848,
+              128,
+              1
+            ],
+            "q_contig": true,
+            "fwd_ms_med": 0.4238,
+            "bwd_ms_med": 1.3255,
+            "tot_ms_med": 1.7485,
+            "tot_ms_p90": 1.7773,
+            "fwd_tflops": 1647.6,
+            "bwd_tflops": 1316.8
+          },
+          "cudnn": {
+            "supported": true,
+            "q_stride": [
+              9453568,
+              590848,
+              128,
+              1
+            ],
+            "q_contig": true,
+            "fwd_ms_med": 0.4258,
+            "bwd_ms_med": 1.3818,
+            "tot_ms_med": 1.8073,
+            "tot_ms_p90": 1.8536,
+            "fwd_tflops": 1639.7,
+            "bwd_tflops": 1263.2
+          },
+          "flash": {
+            "supported": true,
+            "q_stride": [
+              9453568,
+              590848,
+              128,
+              1
+            ],
+            "q_contig": true,
+            "fwd_ms_med": 1.7169,
+            "bwd_ms_med": 5.1174,
+            "tot_ms_med": 6.8335,
+            "tot_ms_p90": 7.203,
+            "fwd_tflops": 406.7,
+            "bwd_tflops": 341.1
+          },
+          "efficient": {
+            "supported": true,
+            "q_stride": [
+              9453568,
+              590848,
+              128,
+              1
+            ],
+            "q_contig": true,
+            "fwd_ms_med": 4.0304,
+            "bwd_ms_med": 14.6863,
+            "tot_ms_med": 18.7165,
+            "tot_ms_p90": 18.728,
+            "fwd_tflops": 173.2,
+            "bwd_tflops": 118.9
+          }
+        }
+      },
+      "L4616_BLHD_transposed": {
+        "caps": {
+          "can_use_cudnn_attention": true,
+          "can_use_flash_attention": true,
+          "can_use_efficient_attention": true
+        },
+        "default_kernels": {
+          "fwd_kernels": [
+            "cudnn_generated_fort_native_sdpa_sm100_flash_fprop_f16_knob_2_128x128x128_1x4x1_cga2x1x1_kernel0_0 (0.384ms)"
+          ],
+          "bwd_kernels": [
+            "void cudnn::fusion::compute_dot_do_o_specialized<true, 128>(void const*, void const*, void*, void*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, float, void const*, void const*, void const*, void const*, void const*, bool, void const*, void*, void const*, void const*, int, int, int, int, int, int, int, int, int, float*, float*, float*) (0.049ms)",
+            "cudnn_generated_fort_native_sdpa_sm100_flash_bprop_f16_knob_2_128x128x128_1x4x1_cga1x1x1_kernel0_0 (1.171ms)",
+            "void cudnn::fusion::convert_dq_to_16bits<true>(void const*, void*, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, float const*, float const*, float const*, float*, void const*, void*, void*, bool, bool) (0.038ms)"
+          ]
+        },
+        "timings": {
+          "default": {
+            "supported": true,
+            "q_stride": [
+              9453568,
+              128,
+              2048,
+              1
+            ],
+            "q_contig": false,
+            "fwd_ms_med": 0.424,
+            "bwd_ms_med": 1.3322,
+            "tot_ms_med": 1.7555,
+            "tot_ms_p90": 1.793,
+            "fwd_tflops": 1646.6,
+            "bwd_tflops": 1310.3
+          },
+          "cudnn": {
+            "supported": true,
+            "q_stride": [
+              9453568,
+              128,
+              2048,
+              1
+            ],
+            "q_contig": false,
+            "fwd_ms_med": 0.4428,
+            "bwd_ms_med": 1.4172,
+            "tot_ms_med": 1.8601,
+            "tot_ms_p90": 1.9069,
+            "fwd_tflops": 1576.9,
+            "bwd_tflops": 1231.7
+          },
+          "flash": {
+            "supported": true,
+            "q_stride": [
+              9453568,
+              128,
+              2048,
+              1
+            ],
+            "q_contig": false,
+            "fwd_ms_med": 1.7285,
+            "bwd_ms_med": 5.0411,
+            "tot_ms_med": 6.7692,
+            "tot_ms_p90": 7.1848,
+            "fwd_tflops": 403.9,
+            "bwd_tflops": 346.3
+          },
+          "efficient": {
+            "supported": true,
+            "q_stride": [
+              9453568,
+              128,
+              2048,
+              1
+            ],
+            "q_contig": false,
+            "fwd_ms_med": 4.0326,
+            "bwd_ms_med": 14.4232,
+            "tot_ms_med": 18.4553,
+            "tot_ms_p90": 18.4622,
+            "fwd_tflops": 173.1,
+            "bwd_tflops": 121.0
+          }
+        }
+      }
+    }
+  }
+}

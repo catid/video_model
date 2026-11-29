@@ -1,0 +1,61 @@
+# Track 1 (`gb300_speedup_lab`) — 1× NVIDIA GB300 Benchmark & Verification Ledger
+
+**Host:** `gemini1` (`1× NVIDIA GB300 256GB`, `sm_103`, `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1`)  
+**Software Stack:** `Python 3.13.15` · `PyTorch 2.15.0+cu132` · `CUDA 13.2` · `cuDNN 92600` · `Triton 3.9.0` (exact parity with `walnut`)  
+**Anchor Config:** `corrgdn2_v2_2048_l8` (`396.59M` params, `H-G-A-A-H-G-A-A`, `d=2048, L=8, d_ff=7680`, `48/48` MXFP8, `--channels-last-2d`, `B=4, T=8`, `VOSLoss v2`, `hyb_norokls_normuon_v3` AOL+MARS `nesterov_alpha=0.5`, `GPUZClip`, `PowerModelEMA(0.025,0.060,0.105, k=1)`)  
+**Harness:** [`benchmarks/bench_corrgdn2.py`](benchmarks/bench_corrgdn2.py) (`8` warmup + `20` CUDA-event timed steady-state steps under exclusive `infra/gpu_lock.sh`)
+
+> **Note on 1× GB300 vs 8× B300 `walnut` timings:** On 1× GB300 (`world_size=1`), `opt` (`~27.0 ms`) runs unsharded across 100% of matrix parameters (vs `~7–8 ms` 8-way ZeRO-1 sharded on `walnut`), and `384²` eager `trunk_fwd` exposes Grace ARM64 Python dispatch overhead. All speedup deltas (`Δ ms/step`, `Δ VRAM`) are measured strictly apples-to-apples against the unpatched 1× GB300 golden baseline below.
+
+---
+
+## 1. Golden Unpatched Baseline (`benchmarks/baseline_gb300.json`)
+
+| Resolution | Median Total | p90 Total | `stem` | `trunk_fwd` | `decoder` | `loss_fwd` | `bwd` | `zclip` | `opt` | `ema` | Peak VRAM | Clips/s |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`384×384`** (`L=4616`) | **`174.46 ms`** | `175.98 ms` | `9.48` | `39.59` | `11.68` | `7.88` | `71.22` | `0.84` | `26.68` | `6.05` | `43.45 GiB` | `22.93` |
+| **`512×512`** (`L=8200`) | **`224.53 ms`** | `235.10 ms` | `14.79` | `39.74` | `17.26` | `3.96` | `113.50` | `0.85` | `26.97` | `6.08` | `61.74 GiB` | `17.82` |
+| **Blended (`40/60`)** | **`204.50 ms`** | — | `12.66` | `39.68` | `15.03` | `5.53` | `96.59` | `0.85` | `26.85` | `6.07` | `61.74 GiB` | `19.56` |
+
+---
+
+## 2. Phase-1 Blackwell Diagnostics (`benchmarks/diag_blackwell_baselines.py`)
+
+### Diag A — `FA3D` cuDNN SDPA Audit (`benchmarks/diag_a_fa3d.json`)
+- **Finding:** `can_use_cudnn_attention=True` on **BOTH** contiguous `BHLD` and transposed `BLHD` at `L=8200` (`512²`) and `L=4616` (`384²`). Default SDPA dispatches directly to Blackwell native `cudnn_generated_fort_native_sdpa_sm100_flash_{fprop,bprop}_f16` (no FA-2 fallback!).
+- `L=8200 BLHD_transposed` (current `FlashAttention3D`): **`1.288 ms` fwd (`1,711 TF`) / `4.276 ms` bwd (`1,288 TF`) / `5.559 ms` tot** (`BHLD_contig`: `5.625 ms`; FA-2: `20.35 ms`).
+- `L=4616 BLHD_transposed`: **`0.424 ms` fwd (`1,647 TF`) / `1.332 ms` bwd (`1,310 TF`) / `1.756 ms` tot** (`BHLD_contig`: `1.749 ms`; FA-2: `6.77 ms`).
+- **Implication:** No layout-forced `BHLD` transpose is needed for cuDNN. W3 speedups come from fusing Q/K Norm + 2D-RoPE + `v0_resid`, fusing SDPA output transpose directly into `wo`'s MXFP8 quantizer, and FP8 `tcgen05` FlashAttention targeting the `4 × 4.28 ms = 17.1 ms` bwd budget.
+
+### Diag B — P0-3 `384²` `bwd` Anomaly Bisect (`benchmarks/diag_b_p03.json`)
+- **Finding:** On solo 1× GB300 (`world_size=1`, no DDP), there is **zero `+24 ms` `bwd` anomaly and zero `20–30 ms` jitter** on `corrgdn2_v2` at `384²`:
+  - `corrgdn2_v2_384`: `bwd p10/p50/p90 = [71.61, 71.96, 72.30] ms` (`0.69 ms` spread) vs `corr4d_nos8_384` `[69.68, 69.90, 70.11] ms`.
+  - Per-block `384²` bwd: `blk1_G (4.003 ms) + blk5_G (3.756 ms) = 7.759 ms` vs `blk1_A (3.580 ms) + blk5_A (4.182 ms) = 7.762 ms` (identical to `0.003 ms`!).
+  - Isolated `GDN2` mixer scales smoothly across `N=576 / 640 / 1024` (`bwd p50 = 5.02 / 6.01 / 6.66 ms`), proving `walnut`'s 8× B300 Stage-1 jitter is **8-rank DDP/NCCL straggler skew / prefetcher stream contention** (Candidate B).
+- **Secondary Discovery:** `GDN2` launches many small PyTorch elementwise ops (`elementwise_kernel` is #1 in `GDN2` bwd at `1.43 ms @ 512²`) and exposes `~3 ms/block` CPU launch bubbles at `384²` (`trunk_fwd = 39.59 ms @ 384²` vs `39.74 ms @ 512²`), directly guiding `gdn2_fast.py` fusion.
+
+---
+
+## 3. Standalone Feature Verification & Benchmark Table
+
+*(Each entry added only after independent code audit, 100% pytest parity/gradcheck pass, and exclusive-GPU measurement.)*
+
+| Feature (`--enable`) | Owner | Category | `384²` Total (`Δ ms`) | `512²` Total (`Δ ms`) | Blended `Δ ms` | `512²` VRAM (`Δ GiB`) | Parity / Gate Status | Commit |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `baseline` | `bench-verifier` | Anchor | `174.46 ms` (`—`) | `224.53 ms` (`—`) | `204.50 ms` (`—`) | `61.74 GiB` (`—`) | Golden reference | pending |
+
+---
+
+## 4. Cumulative Stacked Progression
+
+### 4A. Lossless / Exact-Math Speedup Stack (Zero Architecture Change)
+
+| Stack Stage | Enabled Features | `384²` Total (`Δ ms`) | `512²` Total (`Δ ms`) | Blended (`Δ ms`, Speedup) | `512²` Peak VRAM | Real `train_v4` Loss Parity | Commit |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| S0 | `baseline` | `174.46 ms` | `224.53 ms` | `204.50 ms` (`1.00×`) | `61.74 GiB` | Reference | pending |
+
+### 4B. Architecture-Accelerated Stack (`RMSNorm2D`, `AsymKV-FA3D`, `PixelShuffle4x`, `2H:4G:2A`, `NVFP4`)
+
+| Stack Stage | Enabled Features | `384²` Total (`Δ ms`) | `512²` Total (`Δ ms`) | Blended (`Δ ms`, Speedup) | `512²` Peak VRAM | Notes / Real-Data Convergence | Commit |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| *(populated as W4 / NVFP4 milestones pass verification)* | | | | | | | |
