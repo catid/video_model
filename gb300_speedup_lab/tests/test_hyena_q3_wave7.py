@@ -66,10 +66,22 @@ def test_hygiene_no_forbidden_symbols_and_isolated_namespace() -> None:
     assert ".amax(" not in src, "Forbidden .amax( symbol found"
     assert "QuACK" not in src and "quack" not in src.lower(), "Forbidden QuACK symbol found"
     assert "/home/catid/second" not in src, "Forbidden external path found"
+    assert "_ExcludeDispatchKeyGuard" not in src, "Forbidden private _ExcludeDispatchKeyGuard found"
+    assert "_lib.impl" not in src, "Forbidden private _lib.impl found"
+    assert "_opoverload" not in src, "Forbidden private _opoverload found"
     assert not re.search(r'custom_op\("second_opt::', src), "Must not register under second_opt::"
 
     for op_name in ("pre_fft_fwd", "pre_fft_bwd", "post_fft_fwd", "post_fft_bwd"):
         assert hasattr(torch.ops.gb300_hyena_q3, op_name), f"Missing gb300_hyena_q3::{op_name}"
+
+    # Verify cross-module Library("...", "IMPL") coexistence across all 3 walnut Gen 8A modules!
+    import gb300_speedup_lab.loss_corr.gdn2_core_wave6 as _gdn2_w6  # noqa: F401
+    import gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 as _stem_w5  # noqa: F401
+    for mod_check in (_gdn2_w6, _stem_w5):
+        msrc = Path(mod_check.__file__).read_text(encoding="utf-8")
+        assert "_ExcludeDispatchKeyGuard" not in msrc
+        assert "_lib.impl" not in msrc
+        assert "_opoverload" not in msrc
 
 
 def test_cpu_patch_idempotency_order_invariance_and_param_ids() -> None:

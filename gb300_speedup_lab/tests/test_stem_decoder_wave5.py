@@ -77,6 +77,9 @@ def test_wave5_zero_rmsnorm2d_standalone_and_order_invariance_meta() -> None:
     assert "rmsnorm2d_stem_decoder" not in src
     assert "RMSNorm2D" not in src.replace("Zero-`RMSNorm2D`", "").replace("ZERO `RMSNorm2D`", "").replace("zero `RMSNorm2D`", "")
     assert ".amax(" not in src
+    assert "_ExcludeDispatchKeyGuard" not in src
+    assert "_lib.impl" not in src
+    assert "_opoverload" not in src
 
     def _make_meta() -> nn.Module:
         with torch.device("meta"):
@@ -689,3 +692,110 @@ def test_wave5_060f16e_gen7ab_decoder_hooks_preserved(use_pixelshuffle_4x: bool)
         assert ps is not None
         grads = [p.grad for p in ps.parameters() if p.requires_grad]
         assert len(grads) > 0 and all(g is not None and torch.isfinite(g).all() for g in grads)
+
+
+def test_wave5_walnut_gen8a_native_fused_gn_autocast_fake_strides_and_ddp_grads() -> None:
+    """Walnut Gen 8A porting-polish regressions: P0-1 native _use_fused_gn_gelu, P0-2 public Autocast/Fake strides, P0-4 autocast=False, DDP grad strides."""
+    _needs_cuda()
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from second_opt.vos.models import ConvGNAct, SobelBoundaryConvexUpsample2x
+    from second_opt.vos.fused_gn_gelu import set_fused_gn_gelu_enabled
+    import gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 as w5_mod
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import (
+        _conv_gn_act_zero_cat_2,
+        _sobel_convex_up2x_wave5_bwd_op,
+        _sobel_convex_up2x_wave5_fwd_op,
+    )
+
+    torch.manual_seed(505)
+
+    # 1. P0-1: Native 060f16e ConvGNAct (WITHOUT _fused_gn_gelu_patched!) MUST dispatch to native fused_groupnorm_gelu,
+    #    and MUST respect set_fused_gn_gelu_enabled(cga, False)!
+    cga = ConvGNAct(48, 32, k=3, padding=1).cuda()
+    assert not getattr(cga, "_fused_gn_gelu_patched", False)
+    w5_mod._get_native_fused_gn_gelu_fn()
+    orig_native_fn = w5_mod._NATIVE_FUSED_GN_GELU_FN
+    assert orig_native_fn is not None, "Expected native second_opt.vos.fused_gn_gelu on live 060f16e"
+
+    native_calls = [0]
+
+    def _wrapped_native(*args, **kwargs):
+        native_calls[0] += 1
+        return orig_native_fn(*args, **kwargs)
+
+    w5_mod._NATIVE_FUSED_GN_GELU_FN = _wrapped_native
+    try:
+        a = torch.randn((2, 32, 16, 16), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        b = torch.randn((2, 16, 16, 16), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_fused = _conv_gn_act_zero_cat_2(cga, a, b)
+        assert native_calls[0] == 1, f"P0-1 regression: expected native fused_gn_gelu call, got {native_calls[0]}"
+        y_fused.float().pow(2).mean().backward()
+        assert a.grad is not None and b.grad is not None and torch.isfinite(cga.conv.weight.grad).all()
+
+        # P0-4: BF16 inputs + FP32 weights under autocast=False MUST succeed without RuntimeError (fused AND unfused!)
+        cga.zero_grad(set_to_none=True)
+        a_noac = a.detach().clone().requires_grad_(True)
+        b_noac = b.detach().clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", enabled=False):
+            y_noac = _conv_gn_act_zero_cat_2(cga, a_noac, b_noac)
+        assert native_calls[0] == 2
+        assert y_noac.dtype == torch.bfloat16
+        y_noac.float().pow(2).mean().backward()
+        assert cga.conv.weight.grad is not None and cga.conv.weight.grad.dtype == torch.float32 and torch.isfinite(cga.conv.weight.grad).all()
+
+        # Explicit disable via set_fused_gn_gelu_enabled(cga, False) -> must NOT call native fused_gn_gelu
+        set_fused_gn_gelu_enabled(cga, False)
+        cga.zero_grad(set_to_none=True)
+        a_off = a.detach().clone().requires_grad_(True)
+        b_off = b.detach().clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", enabled=False):
+            y_off = _conv_gn_act_zero_cat_2(cga, a_off, b_off)
+        assert native_calls[0] == 2, "set_fused_gn_gelu_enabled(False) was ignored!"
+        assert y_off.dtype == torch.bfloat16
+        y_off.float().pow(2).mean().backward()
+        assert cga.conv.weight.grad is not None and torch.isfinite(cga.conv.weight.grad).all()
+    finally:
+        w5_mod._NATIVE_FUSED_GN_GELU_FN = orig_native_fn
+
+    # 2. P0-2: FakeTensorMode EXACT (shape, stride, dtype) parity vs real CUDA outputs across NHWC/NCHW & FP32/FP16/BF16 autocast!
+    for mem_fmt in (torch.contiguous_format, torch.channels_last):
+        for in_dt, ac_on in ((torch.bfloat16, False), (torch.float32, True), (torch.float16, True)):
+            x_r = torch.randn((2, 1, 7, 9), device="cuda", dtype=in_dt).to(memory_format=mem_fmt)
+            we_r = torch.randn((2, 40, 7, 9), device="cuda", dtype=in_dt).to(memory_format=mem_fmt)
+            g_r = torch.tensor([0.2], device="cuda", dtype=torch.float32)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=ac_on):
+                y_r = _sobel_convex_up2x_wave5_fwd_op(x_r, we_r, g_r, True)
+                dy_r = torch.randn_like(y_r)
+                dx_r, dwe_r, dg_r = _sobel_convex_up2x_wave5_bwd_op(x_r, we_r, g_r, dy_r, True)
+
+            with FakeTensorMode():
+                fx = torch.empty(x_r.shape, device="cuda", dtype=in_dt, memory_format=mem_fmt)
+                fwe = torch.empty(we_r.shape, device="cuda", dtype=in_dt, memory_format=mem_fmt)
+                fg = torch.empty(g_r.shape, device="cuda", dtype=torch.float32)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=ac_on):
+                    fy = _sobel_convex_up2x_wave5_fwd_op(fx, fwe, fg, True)
+                    fdy = torch.empty_like(fy)
+                    fdx, fdwe, fdg = _sobel_convex_up2x_wave5_bwd_op(fx, fwe, fg, fdy, True)
+                assert (fy.shape, fy.stride(), fy.dtype) == (y_r.shape, y_r.stride(), y_r.dtype)
+                assert (fdx.shape, fdx.stride(), fdx.dtype) == (dx_r.shape, dx_r.stride(), dx_r.dtype)
+                assert (fdwe.shape, fdwe.stride(), fdwe.dtype) == (dwe_r.shape, dwe_r.stride(), dwe_r.dtype)
+                assert (fdg.shape, fdg.stride(), fdg.dtype) == (dg_r.shape, dg_r.stride(), dg_r.dtype)
+
+    # 3. DDP reducer.cpp:337 channels_last grad-stride exact match on SobelBoundaryConvexUpsample2x!
+    sobel = SobelBoundaryConvexUpsample2x(d2=32, scale=2).cuda()
+    for sub in sobel.modules():
+        if isinstance(sub, nn.Conv2d) and sub.weight.ndim == 4:
+            sub.weight.data = sub.weight.data.to(memory_format=torch.channels_last)
+    patch_stem_decoder_lossless_wave5(sobel)
+    f2_cl = torch.randn((2, 32, 16, 16), device="cuda", dtype=torch.bfloat16).to(memory_format=torch.channels_last).requires_grad_(True)
+    rgb = torch.randn((1, 2, 3, 32, 32), device="cuda", dtype=torch.bfloat16)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        up = sobel(f2_cl, (32, 32), frames_rgb=rgb)
+    up.float().pow(2).mean().backward()
+    for p_name in ("weight_head.weight", "edge_head.weight", "weight_net.conv.weight"):
+        param = dict(sobel.named_parameters())[p_name]
+        assert param.grad is not None
+        assert param.grad.stride() == param.stride(), (
+            f"DDP grad-stride mismatch on {p_name}: grad={param.grad.stride()} != param={param.stride()}"
+        )

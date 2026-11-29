@@ -57,6 +57,8 @@ except Exception:  # pragma: no cover
 
 _LOG2E: float = 1.4426950408889634
 _FUSED_GN_GELU_FN: Any = None
+_NATIVE_FUSED_GN_GELU_FN: Any = None
+_NATIVE_FUSED_GN_GELU_CHECKED: bool = False
 _CONV_GN_ACT_CLS: Any = None
 
 
@@ -67,6 +69,19 @@ def _get_fused_gn_gelu_fn() -> Any:
 
         _FUSED_GN_GELU_FN = fused_groupnorm_gelu
     return _FUSED_GN_GELU_FN
+
+
+def _get_native_fused_gn_gelu_fn() -> Any:
+    global _NATIVE_FUSED_GN_GELU_FN, _NATIVE_FUSED_GN_GELU_CHECKED
+    if not _NATIVE_FUSED_GN_GELU_CHECKED:
+        _NATIVE_FUSED_GN_GELU_CHECKED = True
+        try:
+            from second_opt.vos.fused_gn_gelu import fused_groupnorm_gelu
+
+            _NATIVE_FUSED_GN_GELU_FN = fused_groupnorm_gelu
+        except Exception:
+            _NATIVE_FUSED_GN_GELU_FN = None
+    return _NATIVE_FUSED_GN_GELU_FN
 
 
 def _get_conv_gn_act_cls() -> Any:
@@ -665,26 +680,42 @@ if _HAS_TRITON:
         has_edge: bool,
     ) -> torch.Tensor:
         N, C, H2, W2 = x.shape
-        return torch.empty((N, C, H2 * 2, W2 * 2), device=x.device, dtype=x.dtype)
+        out_dt = (
+            torch.get_autocast_dtype("cuda")
+            if (x.is_cuda and torch.is_autocast_enabled("cuda"))
+            else x.dtype
+        )
+        return torch.empty(
+            (N, C, H2 * 2, W2 * 2),
+            device=x.device,
+            dtype=out_dt,
+            memory_format=torch.contiguous_format,
+        )
+
+    _SOBEL_W5_AUTOCAST_LIB = torch.library.Library("gb300_lab", "IMPL")
+
+    def _cast_sobel_w5_ac(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+        return t.to(dtype=dt) if (t.is_cuda and t.is_floating_point() and t.dtype != dt) else t
 
     def _sobel_convex_up2x_wave5_fwd_autocast(
-        _keyset: Any,
         x: torch.Tensor,
         we_logits: torch.Tensor,
         gamma_edge: torch.Tensor,
         has_edge: bool,
     ) -> torch.Tensor:
         dt = torch.get_autocast_dtype("cuda")
-        with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-            x_c = x.to(dtype=dt) if (x.is_cuda and x.dtype != dt) else x
-            we_c = we_logits.to(dtype=dt) if (we_logits.is_cuda and we_logits.dtype != dt) else we_logits
-            return _sobel_convex_up2x_wave5_fwd_op._opoverload(x_c, we_c, gamma_edge, has_edge)
+        with torch.amp.autocast("cuda", enabled=False):
+            return _sobel_convex_up2x_wave5_fwd_op(
+                _cast_sobel_w5_ac(x, dt),
+                _cast_sobel_w5_ac(we_logits, dt),
+                gamma_edge,
+                has_edge,
+            )
 
-    _sobel_convex_up2x_wave5_fwd_op._lib.impl(
-        _sobel_convex_up2x_wave5_fwd_op._name,
+    _SOBEL_W5_AUTOCAST_LIB.impl(
+        "sobel_convex_up2x_wave5_fwd",
         _sobel_convex_up2x_wave5_fwd_autocast,
         "AutocastCUDA",
-        with_keyset=True,
     )
 
     @torch.library.custom_op("gb300_lab::sobel_convex_up2x_wave5_bwd", mutates_args=())
@@ -700,7 +731,16 @@ if _HAS_TRITON:
         dx = torch.empty_like(x)
         dwe = torch.empty_like(we_logits)
         if N == 0 or C == 0 or H2 == 0 or W2 == 0:
-            dg = torch.zeros_like(gamma_edge) if has_edge else x.new_empty(0)
+            dg = (
+                torch.zeros(
+                    gamma_edge.shape,
+                    device=gamma_edge.device,
+                    dtype=gamma_edge.dtype,
+                    memory_format=torch.contiguous_format,
+                )
+                if has_edge
+                else x.new_empty(0)
+            )
             return dx, dwe, dg
 
         pdy = torch.empty((N * C, 9, H2, W2), device=x.device, dtype=torch.float32)
@@ -747,7 +787,7 @@ if _HAS_TRITON:
         if has_edge:
             g_f32 = gamma_edge.float()
             gt = torch.tanh(g_f32)
-            dg = (gpart.sum() * (1.0 - gt * gt)).reshape(gamma_edge.shape).to(dtype=gamma_edge.dtype)
+            dg = (gpart.sum() * (1.0 - gt * gt)).reshape(gamma_edge.shape).to(dtype=gamma_edge.dtype).contiguous()
         else:
             dg = x.new_empty(0)
         return dx, dwe, dg
@@ -760,11 +800,19 @@ if _HAS_TRITON:
         dy: torch.Tensor,
         has_edge: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        dg = torch.empty_like(gamma_edge) if has_edge else x.new_empty(0)
+        dg = (
+            torch.empty(
+                gamma_edge.shape,
+                device=gamma_edge.device,
+                dtype=gamma_edge.dtype,
+                memory_format=torch.contiguous_format,
+            )
+            if has_edge
+            else x.new_empty(0)
+        )
         return torch.empty_like(x), torch.empty_like(we_logits), dg
 
     def _sobel_convex_up2x_wave5_bwd_autocast(
-        _keyset: Any,
         x: torch.Tensor,
         we_logits: torch.Tensor,
         gamma_edge: torch.Tensor,
@@ -772,22 +820,24 @@ if _HAS_TRITON:
         has_edge: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         dt = torch.get_autocast_dtype("cuda")
-        with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-            x_c = x.to(dtype=dt) if (x.is_cuda and x.dtype != dt) else x
-            we_c = we_logits.to(dtype=dt) if (we_logits.is_cuda and we_logits.dtype != dt) else we_logits
-            dy_c = dy.to(dtype=dt) if (dy.is_cuda and dy.dtype != dt) else dy
-            dx, dwe, dg = _sobel_convex_up2x_wave5_bwd_op._opoverload(x_c, we_c, gamma_edge, dy_c, has_edge)
+        with torch.amp.autocast("cuda", enabled=False):
+            dx, dwe, dg = _sobel_convex_up2x_wave5_bwd_op(
+                _cast_sobel_w5_ac(x, dt),
+                _cast_sobel_w5_ac(we_logits, dt),
+                gamma_edge,
+                _cast_sobel_w5_ac(dy, dt),
+                has_edge,
+            )
             return (
                 dx if dx.dtype == x.dtype else dx.to(dtype=x.dtype),
                 dwe if dwe.dtype == we_logits.dtype else dwe.to(dtype=we_logits.dtype),
                 dg if (not has_edge or dg.dtype == gamma_edge.dtype) else dg.to(dtype=gamma_edge.dtype),
             )
 
-    _sobel_convex_up2x_wave5_bwd_op._lib.impl(
-        _sobel_convex_up2x_wave5_bwd_op._name,
+    _SOBEL_W5_AUTOCAST_LIB.impl(
+        "sobel_convex_up2x_wave5_bwd",
         _sobel_convex_up2x_wave5_bwd_autocast,
         "AutocastCUDA",
-        with_keyset=True,
     )
 
     def _sobel_convex_up2x_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
@@ -999,7 +1049,8 @@ def _conv_gn_act_zero_cat_2(cga: nn.Module, a: torch.Tensor, b: torch.Tensor) ->
 
     Mathematically identical (`conv(cat([a, b])) == conv(a, w[:, :ca]) + conv(b, w[:, ca:])`),
     preserves 100% exact `nn.Parameter` identities, skips `d_b` backward when `b.requires_grad == False`
-    (e.g. `edges_s2`), and automatically dispatches to `P1-K6` `fused_groupnorm_gelu` when patched!
+    (e.g. `edges_s2`), safely handles BF16 inputs + FP32 weights under `autocast=False`, and dispatches
+    seamlessly to BOTH lab `P1-K6` (`_fused_gn_gelu_patched`) AND native `060f16e` (`_use_fused_gn_gelu`)!
     """
     conv_gn_act_cls = _CONV_GN_ACT_CLS or _get_conv_gn_act_cls()
     if (
@@ -1009,25 +1060,63 @@ def _conv_gn_act_zero_cat_2(cga: nn.Module, a: torch.Tensor, b: torch.Tensor) ->
         and cga.conv.padding_mode == "zeros"
         and a.shape[1] + b.shape[1] == cga.conv.in_channels
     ):
-        b_in = b if b.dtype == a.dtype else b.to(dtype=a.dtype)
+        comp_dt = _resolve_cuda_compute_dtype(a)
+        a_in = a if a.dtype == comp_dt else a.to(dtype=comp_dt)
+        b_in = b if b.dtype == comp_dt else b.to(dtype=comp_dt)
         w = cga.conv.weight
-        ca = int(a.shape[1])
+        bias = cga.conv.bias
+        if not (a_in.is_cuda and torch.is_autocast_enabled("cuda")):
+            if w.dtype != comp_dt:
+                w = w.to(dtype=comp_dt)
+            if bias is not None and bias.dtype != comp_dt:
+                bias = bias.to(dtype=comp_dt)
+        ca = int(a_in.shape[1])
         stride = cga.conv.stride
         padding = cga.conv.padding
         dilation = cga.conv.dilation
-        h = F.conv2d(a, w[:, :ca], cga.conv.bias, stride, padding, dilation, 1) + F.conv2d(
+        h = F.conv2d(a_in, w[:, :ca], bias, stride, padding, dilation, 1) + F.conv2d(
             b_in, w[:, ca:], None, stride, padding, dilation, 1
         )
-        if getattr(cga, "_fused_gn_gelu_patched", False) and isinstance(cga.norm, nn.GroupNorm):
-            gn_fn = _FUSED_GN_GELU_FN or _get_fused_gn_gelu_fn()
-            return gn_fn(
-                h,
-                cga.norm.weight,
-                cga.norm.bias,
-                num_groups=int(cga.norm.num_groups),
-                eps=float(cga.norm.eps),
-                gelu_approximate=str(getattr(cga.act, "approximate", "none")),
+        if isinstance(cga.norm, nn.GroupNorm) and isinstance(cga.act, nn.GELU):
+            if getattr(cga, "_fused_gn_gelu_patched", False):
+                gn_fn = _FUSED_GN_GELU_FN or _get_fused_gn_gelu_fn()
+                return gn_fn(
+                    h,
+                    cga.norm.weight,
+                    cga.norm.bias,
+                    num_groups=int(cga.norm.num_groups),
+                    eps=float(cga.norm.eps),
+                    gelu_approximate=str(getattr(cga.act, "approximate", "none")),
+                )
+            native_gn_fn = (
+                _NATIVE_FUSED_GN_GELU_FN
+                if _NATIVE_FUSED_GN_GELU_CHECKED
+                else _get_native_fused_gn_gelu_fn()
             )
+            use_native = getattr(cga, "_use_fused_gn_gelu", native_gn_fn is not None)
+            if use_native:
+                gn_fn = (
+                    native_gn_fn
+                    if native_gn_fn is not None
+                    else (_FUSED_GN_GELU_FN or _get_fused_gn_gelu_fn())
+                )
+                return gn_fn(
+                    h,
+                    cga.norm.weight,
+                    cga.norm.bias,
+                    num_groups=int(cga.norm.num_groups),
+                    eps=float(cga.norm.eps),
+                    gelu_approximate=str(getattr(cga.act, "approximate", "none")),
+                )
+        if (
+            isinstance(cga.norm, nn.GroupNorm)
+            and not (h.is_cuda and torch.is_autocast_enabled("cuda"))
+            and cga.norm.weight is not None
+            and cga.norm.weight.dtype != h.dtype
+        ):
+            nw = cga.norm.weight.to(dtype=h.dtype)
+            nb = cga.norm.bias.to(dtype=h.dtype) if cga.norm.bias is not None else None
+            return cga.act(F.group_norm(h, int(cga.norm.num_groups), nw, nb, float(cga.norm.eps)))
         return cga.act(cga.norm(h))
     return cga(torch.cat([a, b], dim=1))
 
@@ -1076,6 +1165,11 @@ def _wave5_sobel_convex_upsample_forward(
             wb = self.weight_head.bias if self.weight_head.bias is not None else w_cat.new_zeros(36)
             eb = self.edge_head.bias if self.edge_head.bias is not None else w_cat.new_zeros(4)
             b_cat = torch.cat([wb, eb], dim=0)
+        if not (shared_feat.is_cuda and torch.is_autocast_enabled("cuda")):
+            if w_cat.dtype != shared_feat.dtype:
+                w_cat = w_cat.to(dtype=shared_feat.dtype)
+            if b_cat is not None and b_cat.dtype != shared_feat.dtype:
+                b_cat = b_cat.to(dtype=shared_feat.dtype)
         we_logits = F.conv2d(shared_feat, w_cat, b_cat)
         up = triton_sobel_convex_upsample_2x(logits_s2, we_logits, self.gamma_edge)
     else:
@@ -1321,6 +1415,7 @@ def patch_stem_decoder_lossless_wave5(
     # Prime module-level refs once at patch time so torch.compile(fullgraph=True) hits zero lazy imports!
     _get_conv_gn_act_cls()
     _get_fused_gn_gelu_fn()
+    _get_native_fused_gn_gelu_fn()
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):

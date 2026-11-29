@@ -54,6 +54,9 @@ def test_gdn2_wave6_meta_composition_order_invariance_and_m3_skip() -> None:
     assert ".amax(" not in src
     assert "QuACK" not in src
     assert "/home/catid/second" not in src
+    assert "_ExcludeDispatchKeyGuard" not in src
+    assert "_lib.impl" not in src
+    assert "_opoverload" not in src
 
     def _make_meta() -> nn.Module:
         with torch.device("meta"):
@@ -590,3 +593,120 @@ def test_gdn2_wave6_gb300_512_t8_t16_pilot_benchmark() -> None:
         assert mod_results[tag]["gdn2_wave6"][1] < mod_results[tag]["gdn2_fast"][1], f"Module VRAM regression on {tag}: {mod_results[tag]}"
     assert mod_results["384_T8"]["gdn2_wave6"][0] < mod_results["384_T8"]["gdn2_fast"][0]
     assert mod_results["512_T8"]["gdn2_wave6"][0] < mod_results["512_T8"]["gdn2_fast"][0]
+
+
+def test_gdn2_wave6_walnut_gen8a_autocast_t1_ddp_and_grad_checkpoint() -> None:
+    """Walnut Gen 8A hardening regression tests (P0-1 public AutocastCUDA, P1-1 T=1 vis_proj, P1-2 dtypes/GC)."""
+    _needs_cuda()
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.utils.checkpoint import checkpoint
+    from gb300_speedup_lab.loss_corr.gdn2_core_wave6 import _GDN2CoreWave6Fn
+
+    torch.manual_seed(404)
+
+    # 1. P1-1: pin_t0=True, T=1, frame_vis=None -> vis_proj MUST receive finite grad (0 DDP hang!) in eager & compile
+    for use_compile in (False, True):
+        mod_t1 = FrameChunkGatedDeltaNet2(
+            d_model=256, n_heads=2, head_dim=128, backend="triton", bidirectional=True, pin_t0_vis=True,
+        ).cuda()
+        patch_gdn2_core_wave6(mod_t1)
+        if use_compile:
+            mod_t1.compile(mode="default", dynamic=False, fullgraph=True)
+        x_t1 = torch.randn((2, 4 + 16, 256), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_t1 = mod_t1(x_t1, grid_thw=(1, 4, 4), n_prefix_tokens=4)
+        y_t1.float().pow(2).mean().backward()
+        assert mod_t1.vis_proj.weight.grad is not None, f"vis_proj.weight.grad None at T=1 (compile={use_compile})"
+        assert torch.isfinite(mod_t1.vis_proj.weight.grad).all()
+        assert mod_t1.vis_proj.weight.grad.abs().max().item() == 0.0
+        if mod_t1.vis_proj.bias is not None:
+            assert mod_t1.vis_proj.bias.grad is not None and mod_t1.vis_proj.bias.grad.abs().max().item() == 0.0
+
+    # 2. P1-2: All (input_dtype x autocast) combos across eager _GDN2CoreWave6Fn & custom_op _gdn2_core_w6_fwd_op,
+    #    covering T=8 & T=16, R=8 & R=0, use_2d_rope=True & False!
+    combos = [
+        (torch.bfloat16, True, 8, 8, True),
+        (torch.float32, True, 8, 8, True),
+        (torch.float16, True, 8, 0, False),
+        (torch.bfloat16, False, 16, 8, True),
+        (torch.float32, False, 8, 0, False),
+    ]
+    for in_dtype, ac_on, T_c, R_c, use_rope_c in combos:
+        B_c, H_c, N_c, D_c = 1, 2, 16, 128
+        L_c = R_c + T_c * N_c
+        q0 = torch.randn((B_c, L_c, H_c, D_c), device="cuda", dtype=in_dtype)
+        k0 = torch.randn((B_c, L_c, H_c, D_c), device="cuda", dtype=in_dtype)
+        v0 = torch.randn((B_c, L_c, H_c, D_c), device="cuda", dtype=in_dtype)
+        spi0 = torch.softmax(torch.randn((B_c, T_c, N_c, H_c), device="cuda"), dim=2).sqrt()
+        a0 = torch.sigmoid(torch.randn((B_c, T_c, H_c, D_c), device="cuda"))
+        sb0 = torch.sigmoid(torch.randn((B_c, T_c, H_c, D_c), device="cuda"))
+        w0 = torch.sigmoid(torch.randn((B_c, T_c, H_c, D_c), device="cuda"))
+        onw0 = torch.randn((D_c,), device="cuda") * 0.2 + 1.0
+        dsk0 = torch.randn((H_c,), device="cuda") * 0.2
+        ang = torch.randn((T_c * N_c, D_c // 2), device="cuda")
+        cos0, sin0 = (torch.cos(ang), torch.sin(ang)) if use_rope_c else (torch.empty((1,), device="cuda"), torch.empty((1,), device="cuda"))
+        init0 = torch.empty((1,), device="cuda")
+        exp_out_dt = torch.bfloat16 if ac_on else in_dtype
+
+        for use_op in (False, True):
+            q = q0.detach().clone().requires_grad_(True)
+            k = k0.detach().clone().requires_grad_(True)
+            v = v0.detach().clone().requires_grad_(True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=ac_on):
+                if use_op:
+                    out, sf = _gdn2_core_w6_fwd_op(
+                        q, k, v, spi0, a0, sb0, w0, onw0, dsk0, cos0, sin0, init0,
+                        False, R_c, T_c, N_c, 1, use_rope_c, 1e-6,
+                    )[:2]
+                else:
+                    out, sf = _GDN2CoreWave6Fn.apply(
+                        q, k, v, spi0, a0, sb0, w0, onw0, dsk0, cos0, sin0, init0,
+                        False, R_c, T_c, N_c, 1, use_rope_c, 1e-6,
+                    )
+            assert out.dtype == exp_out_dt, f"out.dtype={out.dtype} != {exp_out_dt} ({in_dtype}, ac={ac_on}, op={use_op})"
+            assert sf.dtype == torch.float32
+            (out.float().pow(2).mean() + sf.pow(2).mean() * 0.01).backward()
+            for name_g, g_t in (("dq", q.grad), ("dk", k.grad), ("dv", v.grad)):
+                assert g_t is not None and g_t.dtype == in_dtype and torch.isfinite(g_t).all(), (
+                    f"{name_g} dtype/finite failure for ({in_dtype}, ac={ac_on}, op={use_op})"
+                )
+
+        # Verify FakeTensorMode exact (shape, stride, dtype) match vs real custom_op under autocast!
+        with FakeTensorMode():
+            fq = torch.empty((B_c, L_c, H_c, D_c), device="cuda", dtype=in_dtype)
+            fk = torch.empty((B_c, L_c, H_c, D_c), device="cuda", dtype=in_dtype)
+            fv = torch.empty((B_c, L_c, H_c, D_c), device="cuda", dtype=in_dtype)
+            fspi = torch.empty((B_c, T_c, N_c, H_c), device="cuda", dtype=torch.float32)
+            fa = torch.empty((B_c, T_c, H_c, D_c), device="cuda", dtype=torch.float32)
+            fsb = torch.empty((B_c, T_c, H_c, D_c), device="cuda", dtype=torch.float32)
+            fw = torch.empty((B_c, T_c, H_c, D_c), device="cuda", dtype=torch.float32)
+            fonw = torch.empty((D_c,), device="cuda", dtype=torch.float32)
+            fds = torch.empty((H_c,), device="cuda", dtype=torch.float32)
+            fcos = torch.empty(cos0.shape, device="cuda", dtype=torch.float32)
+            fsin = torch.empty(sin0.shape, device="cuda", dtype=torch.float32)
+            finit = torch.empty((1,), device="cuda", dtype=torch.float32)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=ac_on):
+                fout = _gdn2_core_w6_fwd_op(
+                    fq, fk, fv, fspi, fa, fsb, fw, fonw, fds, fcos, fsin, finit,
+                    False, R_c, T_c, N_c, 1, use_rope_c, 1e-6,
+                )
+            assert fout[0].dtype == exp_out_dt and fout[0].shape == (B_c, L_c, H_c, D_c)
+
+    # 3. grad_checkpoint=True (use_reentrant=False) exact parity vs un-checkpointed!
+    mod_base = FrameChunkGatedDeltaNet2(
+        d_model=256, n_heads=2, head_dim=128, backend="triton", bidirectional=True, use_2d_rope=True,
+    ).cuda()
+    patch_gdn2_core_wave6(mod_base)
+    mod_gc = copy.deepcopy(mod_base)
+    x_gc0 = torch.randn((2, 8 + 4 * 16, 256), device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x_gc1 = x_gc0.detach().clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y0 = mod_base(x_gc0, grid_thw=(4, 4, 4), n_prefix_tokens=8)
+        y1 = checkpoint(lambda t: mod_gc(t, grid_thw=(4, 4, 4), n_prefix_tokens=8), x_gc1, use_reentrant=False)
+    y0.float().pow(2).mean().backward()
+    y1.float().pow(2).mean().backward()
+    assert (y0 - y1).abs().max().item() == 0.0
+    assert (x_gc0.grad - x_gc1.grad).abs().max().item() == 0.0
+    for (n0, p0), (_, p1) in zip(mod_base.named_parameters(), mod_gc.named_parameters()):
+        if p0.grad is not None:
+            assert p1.grad is not None and (p0.grad - p1.grad).abs().max().item() == 0.0, f"GC grad mismatch on {n0}"

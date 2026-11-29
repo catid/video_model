@@ -405,9 +405,9 @@ if _HAS_TRITON:
             wm = w_offs < W64
             iw_m1 = w_offs - 1
             iw_p1 = w_offs + 1
-            m_m1 = ((iw_m1 >= 0) & (iw_m1 < W64))[:, None] & cm[None, :]
+            m_m1 = (wm & (iw_m1 >= 0))[:, None] & cm[None, :]
             m_0 = wm[:, None] & cm[None, :]
-            m_p1 = ((iw_p1 >= 0) & (iw_p1 < W64))[:, None] & cm[None, :]
+            m_p1 = (wm & (iw_p1 < W64))[:, None] & cm[None, :]
             off_m1 = iw_m1[:, None] * C64 + c_offs[None, :]
             off_0 = w_offs[:, None] * C64 + c_offs[None, :]
             off_p1 = iw_p1[:, None] * C64 + c_offs[None, :]
@@ -1826,8 +1826,51 @@ def _post_fft_fwd_autocast(
         )
 
 
+def _pre_fft_bwd_autocast(
+    q_proj: torch.Tensor,
+    k_proj: torch.Tensor,
+    v_proj: torch.Tensor,
+    w_2d: torch.Tensor,
+    w_t: torch.Tensor,
+    in_norm_w: torch.Tensor,
+    z_bhl: torch.Tensor,
+    inv_ql2: torch.Tensor,
+    rstd: torch.Tensor,
+    dz_bhl: torch.Tensor,
+    dv_blh: torch.Tensor,
+    eps: float,
+    causal_temporal: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _hyena_q3_pre_fft_bwd_op(
+            q_proj, k_proj, v_proj, w_2d, w_t, in_norm_w,
+            z_bhl, inv_ql2, rstd, dz_bhl, dv_blh, eps, causal_temporal,
+        )
+
+
+def _post_fft_bwd_autocast(
+    h_hw: torch.Tensor,
+    kern_t: torch.Tensor,
+    shortcut_t: torch.Tensor,
+    v_blh: torch.Tensor,
+    out_norm_w: torch.Tensor,
+    y_blh: torch.Tensor,
+    rstd_out: torch.Tensor,
+    dy_blh: torch.Tensor,
+    eps: float,
+    causal_temporal: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _hyena_q3_post_fft_bwd_op(
+            h_hw, kern_t, shortcut_t, v_blh, out_norm_w,
+            y_blh, rstd_out, dy_blh, eps, causal_temporal,
+        )
+
+
 _Q3_AUTOCAST_LIB.impl("pre_fft_fwd", _pre_fft_fwd_autocast, "AutocastCUDA")
+_Q3_AUTOCAST_LIB.impl("pre_fft_bwd", _pre_fft_bwd_autocast, "AutocastCUDA")
 _Q3_AUTOCAST_LIB.impl("post_fft_fwd", _post_fft_fwd_autocast, "AutocastCUDA")
+_Q3_AUTOCAST_LIB.impl("post_fft_bwd", _post_fft_bwd_autocast, "AutocastCUDA")
 
 
 class _HyenaQ3PreFFTFn(torch.autograd.Function):

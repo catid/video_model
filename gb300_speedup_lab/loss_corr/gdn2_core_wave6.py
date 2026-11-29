@@ -1472,8 +1472,14 @@ def _gdn2_core_w6_fwd_fake(
     )
 
 
+_GDN2_W6_AUTOCAST_LIB = torch.library.Library("gb300_gdn2_w6", "IMPL")
+
+
+def _cast_gdn2_w6_ac(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+    return t.to(dtype=dt) if (t.is_cuda and t.is_floating_point() and t.dtype != dt) else t
+
+
 def _gdn2_core_w6_fwd_autocast(
-    _keyset: Any,
     q_all: torch.Tensor,
     k_all: torch.Tensor,
     v_all: torch.Tensor,
@@ -1498,22 +1504,17 @@ def _gdn2_core_w6_fwd_autocast(
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
 ]:
     dt = torch.get_autocast_dtype("cuda")
-    with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-        q_c = q_all.to(dtype=dt) if (q_all.is_cuda and q_all.dtype != dt) else q_all
-        k_c = k_all.to(dtype=dt) if (k_all.is_cuda and k_all.dtype != dt) else k_all
-        v_c = v_all.to(dtype=dt) if (v_all.is_cuda and v_all.dtype != dt) else v_all
-        return _gdn2_core_w6_fwd_op._opoverload(
-            q_c, k_c, v_c, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
+    with torch.amp.autocast("cuda", enabled=False):
+        return _gdn2_core_w6_fwd_op(
+            _cast_gdn2_w6_ac(q_all, dt),
+            _cast_gdn2_w6_ac(k_all, dt),
+            _cast_gdn2_w6_ac(v_all, dt),
+            sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
             has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
         )
 
 
-_gdn2_core_w6_fwd_op._lib.impl(
-    _gdn2_core_w6_fwd_op._name,
-    _gdn2_core_w6_fwd_autocast,
-    "AutocastCUDA",
-    with_keyset=True,
-)
+_GDN2_W6_AUTOCAST_LIB.impl("core_fwd", _gdn2_core_w6_fwd_autocast, "AutocastCUDA")
 
 
 @torch.library.custom_op("gb300_gdn2_w6::core_bwd", mutates_args=())
@@ -1611,7 +1612,6 @@ def _gdn2_core_w6_bwd_fake(
 
 
 def _gdn2_core_w6_bwd_autocast(
-    _keyset: Any,
     dy_4d: torch.Tensor,
     dS_fin_ext: torch.Tensor,
     has_dS_fin_ext: bool,
@@ -1645,9 +1645,9 @@ def _gdn2_core_w6_bwd_autocast(
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
 ]:
-    with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-        dy_c = dy_4d.to(dtype=G.dtype) if (dy_4d.is_cuda and dy_4d.dtype != G.dtype) else dy_4d
-        dq, dk, dv, dspi, da, dsb, dw, donw, dds, d_init = _gdn2_core_w6_bwd_op._opoverload(
+    with torch.amp.autocast("cuda", enabled=False):
+        dy_c = _cast_gdn2_w6_ac(dy_4d, G.dtype)
+        dq, dk, dv, dspi, da, dsb, dw, donw, dds, d_init = _gdn2_core_w6_bwd_op(
             dy_c, dS_fin_ext, has_dS_fin_ext,
             q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
             rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
@@ -1661,12 +1661,7 @@ def _gdn2_core_w6_bwd_autocast(
         )
 
 
-_gdn2_core_w6_bwd_op._lib.impl(
-    _gdn2_core_w6_bwd_op._name,
-    _gdn2_core_w6_bwd_autocast,
-    "AutocastCUDA",
-    with_keyset=True,
-)
+_GDN2_W6_AUTOCAST_LIB.impl("core_bwd", _gdn2_core_w6_bwd_autocast, "AutocastCUDA")
 
 
 def _core_w6_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: tuple[Any, ...]) -> None:
@@ -1778,6 +1773,9 @@ def _gdn2_wave6_post_qkv(
     pin_t0 = bool(mixer.pin_t0_vis and T > 0)
     if pin_t0 and T == 1:
         vis_in = torch.ones((B, 1), device=x_flat.device, dtype=torch.float32)
+        if frame_vis is None and torch.is_grad_enabled():
+            # Touch vis_proj with zero weight so DDP(find_unused_parameters=False) never hangs at T=1.
+            vis_in = vis_in + 0.0 * mixer.vis_proj(x_pool).reshape(B, 1).float()
         vis_is_logit = False
     elif frame_vis is not None:
         vis_in = frame_vis.reshape(B, T)
