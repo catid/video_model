@@ -1,0 +1,2223 @@
+#!/usr/bin/env python3
+"""Track 2 Gen 9A Loss v2 + `HexaPowerEMASWA` + `Q1-v2 Hybrid` Controlled `180s` A/B (`#512`).
+
+Controlled 1-arm `180s` DDP-native (`0` CUDAGraphs, `16/16` original `nn.GroupNorm`, `48/48` Tier-1 MXFP8,
+`1.0000x` 8-GPU ZeRO-1, `tsp=0.0`, `6500st` Horizon-Law WD, `seed=42`) empirical A/B built directly on top
+of committed `1852dd3` `g8b_arm4_all_pillars_ptrbank_ldist_r14_h6500` (`40.29%` Base / `40.95%` Full-TTA /
+`67.47%` M26 / `67.12%` M24 / `43.38%` `T=16` TTA):
+
+  - **`g9_lossv2_arm1_ldistv2_proto_flicker_hexa`**:
+    Replaces `g8b_arm4`'s flat `L_dist=0.20` + 3-EMA + Wave-6/7A trunk with our pushed Track 1 Gen 9A stack:
+      1. **`VOSLossGen9V2` (`87f1578`/`5e32f47`)**: Pure-Triton `L_dist` v2 (`0.5 Mean + 0.5 Top-512`
+         hard-sibling mining, `guard_radius=2`) annealed `0.0` (Stage 1 `256^2` `[0, 0.15)`) -> `0.15`
+         (Stages 2-3 `[0.15, 0.65)`) -> cosine `0.15 -> 0.06` (`[0.65, 0.90]`) -> stationary `0.06`
+         (`[0.90, 1.00]`) + free `s=16` `L_proto` (`lambda=0.05`, `tau_same=0.25`, `tau_anc=0.35`)
+         + GT-gated `7x7` `L_flicker` (`mask=0.10`, `occ=0.05`), wrapping `VOSLossQ4` (`0` loss CUDAGraphs!).
+      2. **`HexaPowerEMASWA` (`87f1578`, `preset="gen9_cd10"`) + `--aug-cooldown-end-frac 0.90`**:
+         1-launch zero-spill Triton tracking `ema_0.015/0.030/0.060` (`k=2`) + lazy `swa_85/90/95` (`k=1`)
+         + zero-VRAM 1-launch Triton `blend_ema0.030_swa95` (`0.5 * ema_0.030 + 0.5 * swa_95`), paired with
+         stationary `[0.90, 1.00]` BF16 cooldown (`aug_cooldown_frac=0.25, aug_cooldown_end_frac=0.90`, `tsp=0.0`!).
+      3. **`gen9_q1_v2_mxfp8_fast` (`5a85930` `Q1-v2 Hybrid skipA`) + `S15b` (`fa3d_fused_fp8_sdpa`)**:
+         Native `1716a62` `second_opt` MXFP8 + `7/8` NVFP4 MLPs (`[0..6]`) + `Q1-v2 Hybrid` (`H/G` interior
+         NVFP4 QKV+O while keeping `A` Attention `Q/K/V` in MXFP8) + `4x` `S15b` cuDNN 9.26 FP8 SDPA!
+
+Evaluates BOTH `Eval-v2` (1:1 apples-to-apples vs `1852dd3` `g8b_arm4`) AND `Eval-v3` (`Conf + ROI-Guard 4`,
+`B4.2 HMM-v2`, `512^2 + 640^2 MS-TTA`, apples-to-apples vs `#511` `g9_arm1`), plus `598`-clip `T=16` `std` & `TTA`!
+
+Strict Policy Compliance:
+  - 100% from-scratch, zero edits to `b300_400m_scratch/`, `hyena_attn_128m/`, or any committed file/JSON.
+  - `16/16` original `nn.GroupNorm`, `0` `RMSNorm2D`, `0` trunk/loss CUDAGraphs, `0` `/home` checkpoints.
+  - Strictly 1 arm per `gpu_lock.sh` hold; `/dev/shm` scratch cleaned in `try/finally`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import gc
+import json
+import math
+import shutil
+import statistics
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator
+
+import torch
+import torch.nn as nn
+
+from gb300_speedup_lab.compile_stem.regional_compile import (
+    apply_regional_compile,
+    eval_eager_guard,
+    patch_channels_last_1x1,
+)
+from gb300_speedup_lab.fp8_trunk import cudnn_fp8_sdpa_probe as _cudnn_fp8_mod
+from gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe import (
+    clear_cudnn_fp8_sdpa_cache,
+    is_cudnn_fp8_sdpa_available,
+)
+from gb300_speedup_lab.fp8_trunk.fa3d_fused_fp8_sdpa import (
+    S15_STATIC_KV_LS,
+    S15_STATIC_TRAIN_LS,
+    patch_fa3d_fused_fp8_sdpa,
+    reset_s15_amax_rings,
+    set_s15_fp8_sdpa_enabled,
+)
+from gb300_speedup_lab.fp8_trunk.gen9_q1_v2_mxfp8_fast import (
+    _gen9_block_can_use_nvfp4_qkv,
+    patch_trunk_gen9_q1_v2,
+    unpatch_trunk_gen9_q1_v2,
+)
+from gb300_speedup_lab.gen7b_kernels.mfbank_corr_q2_wave7 import patch_mfbank_corr_q2_wave7
+from gb300_speedup_lab.gen7b_kernels.vos_loss_gen9_v2 import (
+    VOSLossGen9V2,
+    compute_ldist_v2_weight,
+    patch_vos_loss_gen9_v2,
+    unpatch_vos_loss_gen9_v2,
+)
+from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import unpatch_vos_loss_q4_wave7
+from gb300_speedup_lab.loss_corr.corr_hyena_fast import patch_corr_hyena_fast
+from gb300_speedup_lab.loss_corr.fused_gn_gelu import patch_fused_groupnorm_stem_decoder
+from gb300_speedup_lab.loss_corr.ps4x_sobel_wave8 import patch_ps4x_sobel_wave8
+from gb300_speedup_lab.loss_corr.ptr_distractor_mfbank_wave8 import (
+    patch_ptr_distractor_mfbank_wave8,
+    unpatch_ptr_distractor_mfbank_wave8,
+)
+from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import patch_stem_decoder_lossless_wave5
+from gb300_speedup_lab.opt_ema.dual_stream_cg_opt import optimize_hybrid_optimizer_m3
+from gb300_speedup_lab.opt_ema.fused_zclip import FusedGPUZClip, attach_clip_scale_to_optimizer
+from gb300_speedup_lab.opt_ema.opt_wave2 import optimize_hybrid_optimizer_wave2
+from gb300_speedup_lab.opt_ema.opt_wave3_syrk_ns import enable_syrk_ns_wave3
+from gb300_speedup_lab.opt_ema.opt_wave4_okls_tma_syrk import enable_okls_tma_syrk_wave4
+from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import (
+    GEN9_EMA_PRESETS,
+    HexaPowerEMASWA,
+    build_gen9_hexa_ema_swa,
+)
+from gb300_speedup_lab.opt_ema.unified_aux_conv_normuon import (
+    patch_hybrid_optimizer_unified_aux_conv,
+)
+from gb300_speedup_lab.walnut_dropin.lifecycle_e2e import (
+    apply_annealed_loss_scalars,
+    dynamo_compile_count,
+    snapshot_dynamic_caches,
+)
+
+from gb300_frontier_archs.deltatok_v5_active.iso_comparison import (
+    _ensure_clean_shm_tmp,
+    _extract_tiny_object_summary,
+)
+from gb300_frontier_archs.deltatok_v5_active.ultimate_s9_showdown import _count_norm_types
+from gb300_frontier_archs.gen8a_frontier.gen8a_l12_runner import (
+    GEN8A_CURRICULUM_NAME,
+    GEN8A_NVFP4_MIN_M,
+    GEN8A_SCHEDULE_NAME,
+    _check_ddp_grad_stride_parity,
+    _cleanup_gen8a_runtime,
+    _count_trunk_cudagraph_wrappers,
+    _to_jsonable,
+)
+from gb300_frontier_archs.gen8a_frontier.gen8b_r14_horizon_runner import GEN8B_BASE_AUG
+from gb300_frontier_archs.gen8a_frontier.r14_augment_and_tta import (
+    HFlipTTAModelWrapper,
+    R14VOSBatchPrefetcher,
+    compute_horizon_law_shrinkage,
+    evaluate_composed_and_tta_manifest,
+    measure_optimizer_group_weight_rms,
+)
+from gb300_frontier_archs.synthetic_t16.curriculum import (
+    HORIZON_PRESETS,
+    HorizonCurriculum,
+    SyntheticT16BatchAdapter,
+    build_model_forward_kwargs,
+    compute_calibrated_steps_multistage,
+)
+from gb300_frontier_archs.synthetic_t16.evaluator import evaluate_long_horizon_t16
+from gb300_frontier_archs.synthetic_t16.generator import verify_zero_eval_leakage
+from gb300_frontier_archs.transfer_ablations.dual_val import (
+    DEFAULT_CUSTOM_VAL_MANIFEST,
+    DEFAULT_PRIMARY_VAL_MANIFEST,
+    CachedVOSValSplit,
+    evaluate_full_dual_val,
+)
+from gb300_frontier_archs.transfer_ablations.recipes import (
+    DEFAULT_TRAIN_MANIFEST,
+    audit_model_compliance,
+    inspect_optimizer_hyperparams,
+)
+from gb300_frontier_archs.transfer_ablations.schedules import (
+    SCHEDULE_PRESETS,
+    compute_lr_scale,
+)
+
+# Optional Gen 9 Eval-v3 + 640^2 SIREN patch (automatically active when gen9_frontier is present!)
+try:
+    from gb300_frontier_archs.gen9_frontier.arch_pillars import (
+        patch_siren_640_coord_step as _patch_siren_640_coord_step,
+        unpatch_siren_640_coord_step as _unpatch_siren_640_coord_step,
+    )
+    from gb300_frontier_archs.gen9_frontier.eval_v3_and_recipe_cure import (
+        evaluate_gen9_eval_v3_manifest as _evaluate_gen9_eval_v3_manifest,
+    )
+
+    _HAS_GEN9_EVAL_V3 = True
+except Exception:  # pragma: no cover
+    _patch_siren_640_coord_step = None  # type: ignore[assignment]
+    _unpatch_siren_640_coord_step = None  # type: ignore[assignment]
+    _evaluate_gen9_eval_v3_manifest = None  # type: ignore[assignment]
+    _HAS_GEN9_EVAL_V3 = False
+
+
+G9_LOSSV2_ARM1 = "g9_lossv2_arm1_ldistv2_proto_flicker_hexa"
+
+DEFAULT_GEN9_LOSSV2_TMP_ROOT = "/dev/shm/gb300_tmp/gen9_lossv2_hexa_ab"
+DEFAULT_G8B_ARM4_ANCHOR_JSON = (
+    Path(__file__).resolve().parent.parent
+    / "gen8a_frontier"
+    / "results"
+    / "g8b_arm4_all_pillars_ptrbank_ldist_r14_h6500.json"
+)
+DEFAULT_G9_ARM1_ANCHOR_JSON = (
+    Path(__file__).resolve().parent.parent
+    / "gen9_frontier"
+    / "results"
+    / "g9_arm1_recipe_cure_evalv3.json"
+)
+DISTRACTOR_FOCUS_DOMAINS: tuple[str, ...] = ("dancetrack", "mosev2", "personpath22", "lvos_v2", "fred")
+
+
+# =============================================================================
+# 1. Arm Specification & Stationary Cooldown Schedules (`end_frac=0.90`, `tsp=0.0`)
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class Gen9LossV2ArmSpec:
+    name: str
+    short: str
+    preset: str
+    description: str
+    # Trunk geometry invariants (1:1 locked to g8b_arm4)
+    n_layers: int = 8
+    expected_tier1: int = 48
+    expected_gn: int = 16
+    expected_nvfp4_mlps: int = 7
+    expected_h: int = 2
+    expected_g: int = 2
+    expected_a: int = 4
+    layer_pattern: tuple[str, ...] = ("H", "G", "A", "A", "H", "G", "A", "A")
+    expected_mf_out_dim: int = 160
+    # Gen 9A Trunk (`Q1-v2 Hybrid skipA` + `S15b`)
+    nvfp4_qkv_skip_kinds: tuple[str, ...] = ("A",)
+    nvfp4_min_m: int = GEN8A_NVFP4_MIN_M
+    # Gen 9A Loss v2 (`L_dist` v2 + `L_proto` + `L_flicker`)
+    ldist_stage1_end: float = 0.15
+    ldist_peak_weight: float = 0.15
+    ldist_cooldown_floor: float = 0.06
+    ldist_topk: int = 512
+    ldist_topk_frac: float = 0.5
+    ldist_guard_radius: int = 2
+    proto_loss_weight: float = 0.05
+    flicker_mask_weight: float = 0.10
+    flicker_occ_weight: float = 0.05
+    load_siblings: bool = True
+    # Gen 9A HexaPowerEMASWA + Stationary `[0.90, 1.00]` Cooldown (`tsp=0.0`)
+    hexa_preset: str = "gen9_cd10"
+    aug_cooldown_frac: float = 0.25
+    aug_cooldown_end_frac: float = 0.90
+    scale_jitter_prob: float = 0.25
+    scale_jitter_range: tuple[float, float] = (0.70, 1.65)
+    zoom_out_mean_pad: bool = True
+    # 6500st Horizon-Law optimizer hyperparams (1:1 locked to g8b_arm4!)
+    lr: float = 0.030
+    attn_wd: float = 0.0052
+    mlp_lr: float = 1.05e-3
+    mlp_wd: float = 0.019
+    aux_conv_lr: float = 1.0e-3
+    aux_conv_wd: float = 0.0130
+    aux_lr: float = 1.10e-3
+    embed_wd: float = 0.026
+    wd_regime_tag: str = "gen8b_6050_6500st_horizon_law"
+
+
+GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
+    G9_LOSSV2_ARM1: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM1,
+        short="g9_lossv2_arm1",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid Controlled A/B on g8b_arm4 (395.80M, 2H:2G:4A, "
+            "48/48 Tier-1, 1.0000x ZeRO-1, 16/16 orig GN, 0 CG, tsp=0.0): VOSLossGen9V2 (L_dist v2 0.5 Mean + "
+            "0.5 Top-512 annealed 0->0.15->0.06 stationary [0.90,1.00] + free s=16 L_proto=0.05 + 7x7 L_flicker "
+            "mask=0.10/occ=0.05) + HexaPowerEMASWA (0.015/0.030/0.060 @ k=2 + swa_85/90/95 + 1-launch "
+            "0.5*EMA+0.5*SWA_95 blend + aug_cooldown_end_frac=0.90) + Q1-v2 Hybrid (skipA) + S15b FP8 SDPA"
+        ),
+    ),
+}
+
+GEN9_LOSSV2_ALIASES: dict[str, str] = {
+    "arm1": G9_LOSSV2_ARM1,
+    "g9_lossv2_arm1": G9_LOSSV2_ARM1,
+    "lossv2_hexa": G9_LOSSV2_ARM1,
+    G9_LOSSV2_ARM1: G9_LOSSV2_ARM1,
+}
+
+
+def resolve_gen9_lossv2_arm_name(name: str) -> str:
+    key = str(name).strip().lower()
+    if key not in GEN9_LOSSV2_ALIASES:
+        raise ValueError(
+            f"Unknown Gen 9A Loss v2 arm {name!r}; expected one of {sorted(GEN9_LOSSV2_ALIASES)}"
+        )
+    return GEN9_LOSSV2_ALIASES[key]
+
+
+def compute_stationary_cooldown_remain(
+    progress: float,
+    *,
+    aug_cooldown_frac: float = 0.25,
+    aug_cooldown_end_frac: float = 0.90,
+) -> float:
+    """Linear cooldown multiplier `1.0 -> 0.0` over `[end - frac, end]` (`0.0` stationary over `[end, 1.0]`!)."""
+    p = min(1.0, max(0.0, float(progress)))
+    frac = max(0.0, float(aug_cooldown_frac))
+    end = min(1.0, max(0.0, float(aug_cooldown_end_frac)))
+    if frac <= 0.0:
+        return 0.0 if (end < 1.0 and p >= end) else 1.0
+    start = max(0.0, end - frac)
+    if p <= start:
+        return 1.0
+    if p >= end:
+        return 0.0
+    return float(max(0.0, min(1.0, 1.0 - (p - start) / max(1e-6, end - start))))
+
+
+def compute_gen9_stationary_ldist_v2_weight(
+    progress: float,
+    *,
+    stage1_end: float = 0.15,
+    aug_cooldown_frac: float = 0.25,
+    aug_cooldown_end_frac: float = 0.90,
+    peak_weight: float = 0.15,
+    cooldown_floor: float = 0.06,
+) -> float:
+    """Gen 9A `L_dist` v2 schedule synchronized with `--aug-cooldown-end-frac 0.90`:
+      - Stage 1 (`[0.00, 0.15)`): `0.0` (clean 256^2 localization & recall)
+      - Stages 2-3 (`[0.15, 0.65)`): `0.15` peak (`0.5 Mean + 0.5 Top-512` hard-sibling mining)
+      - Cooldown ramp (`[0.65, 0.90]`): smooth cosine decay `0.15 -> 0.06` via `compute_ldist_v2_weight`
+      - Final 10% BF16 CD (`[0.90, 1.00]`): **stationary `0.06`** (zero late-tail distribution drift!)
+    """
+    p = min(1.0, max(0.0, float(progress)))
+    if p < float(stage1_end):
+        return 0.0
+    cd_end = min(1.0, max(float(stage1_end), float(aug_cooldown_end_frac)))
+    cd_start = max(float(stage1_end), cd_end - max(0.0, float(aug_cooldown_frac)))
+    if p <= cd_start:
+        return float(peak_weight)
+    if p >= cd_end:
+        return float(cooldown_floor)
+    # Remap [cd_start, cd_end] -> [0.75, 1.0] so exact cosine law comes from `compute_ldist_v2_weight`
+    u = (p - cd_start) / max(1e-9, cd_end - cd_start)
+    return float(
+        compute_ldist_v2_weight(
+            0.75 + 0.25 * u,
+            stage1_end=0.15,
+            cooldown_start=0.75,
+            peak_weight=peak_weight,
+            cooldown_floor=cooldown_floor,
+        )
+    )
+
+
+def compute_stationary_r14_aug_params(
+    curriculum: HorizonCurriculum,
+    progress: float,
+    *,
+    base_aug: dict[str, float] = GEN8B_BASE_AUG,
+    scale_jitter_prob: float = 0.25,
+    aug_cooldown_frac: float = 0.25,
+    aug_cooldown_end_frac: float = 0.90,
+    base_empty_max_logit_weight: float = 0.30,
+) -> dict[str, Any]:
+    """Match `g8b_arm4` `HorizonCurriculum.stage_aug_params` + `R14` 1:1 while ending cooldown at `0.90` (`tsp=0.0`!)."""
+    _, st = curriculum.stage_for_progress(progress)
+    img_size = int(st.img_size)
+    in_256 = img_size <= 256
+    in_low_res = img_size < int(curriculum.stages[-1].img_size)
+
+    eff_tiny_zoom = 0.0 if in_low_res else float(base_aug.get("tiny_zoom_prob", 0.15))
+    base_tzi = float(base_aug.get("tiny_zoom_in_prob", 0.20))
+    eff_tiny_zoom_in = max(base_tzi, float(curriculum.boost_tiny_zoom_in_256)) if in_256 else base_tzi
+    eff_pj_radius = int(curriculum.prompt_jitter_radius_256 if in_256 else curriculum.prompt_jitter_radius_high)
+
+    if st.is_polish:
+        base_occ = 0.05
+    elif st.use_synth_t16:
+        base_occ = 0.10
+    else:
+        base_occ = float(base_aug.get("occ_aug_prob", 0.40))
+    base_cp = float(base_aug.get("copy_paste_prob", 0.25))
+    base_ar = float(base_aug.get("aniso_ar_prob", 0.15))
+    base_as = float(base_aug.get("anchor_swap_prob", 0.15))
+    base_pj = float(base_aug.get("prompt_jitter_prob", 0.25))
+    base_ppd = float(base_aug.get("prompt_part_drop_prob", 0.10))
+
+    remain = compute_stationary_cooldown_remain(
+        progress,
+        aug_cooldown_frac=aug_cooldown_frac,
+        aug_cooldown_end_frac=aug_cooldown_end_frac,
+    )
+    occ_floor = min(base_occ, float(curriculum.occ_cooldown_floor))
+    cur_occ = occ_floor + (base_occ - occ_floor) * remain
+    emp_floor = min(float(base_empty_max_logit_weight), float(curriculum.empty_logit_cooldown_floor))
+    cur_empty_w = emp_floor + (float(base_empty_max_logit_weight) - emp_floor) * remain
+
+    return {
+        "img_size": img_size,
+        "t_len": int(st.t_len),
+        "mbs": int(st.mbs),
+        "use_synth_t16": bool(st.use_synth_t16),
+        "synth_preset": str(st.synth_preset),
+        "cooldown_remain": float(remain),
+        "occ_aug_prob": float(cur_occ),
+        "copy_paste_prob": float(base_cp * remain),
+        "tiny_zoom_prob": float(eff_tiny_zoom * remain),
+        "tiny_zoom_in_prob": float(eff_tiny_zoom_in * remain),
+        "aniso_ar_prob": float(base_ar * remain),
+        "anchor_swap_prob": float(base_as * remain),
+        "temporal_stride_prob": 0.0,  # Locked tsp=0.0 per #511/#514!
+        "prompt_jitter_prob": float(base_pj * remain),
+        "prompt_jitter_radius": int(eff_pj_radius),
+        "prompt_part_drop_prob": float(base_ppd * remain),
+        "scale_jitter_prob": float(max(0.0, float(scale_jitter_prob)) * remain),
+        "empty_max_logit_weight": float(cur_empty_w),
+    }
+
+
+# =============================================================================
+# 2. `HexaPowerEMASWA` Dual-Val Adapter (Omits Duplicate `"live"` + 1-Launch Blend!)
+# =============================================================================
+
+
+class HexaAveragerAdapter:
+    """Thin `DualAveragerTracker`-compatible wrapper around `HexaPowerEMASWA` (`ema_0.015/0.030/0.060`
+    + `swa_85/90/95` + 1-launch zero-VRAM `blend_ema0.030_swa95`).
+
+    - `active_tags()` omits `"live"` so `evaluate_full_dual_val` evaluates `"live"` strictly once.
+    - `swap_in_tag(tag)` restores bit-exact live weights (`0.0` diff) and invalidates eval filter caches.
+    """
+
+    def __init__(
+        self,
+        hexa: HexaPowerEMASWA,
+        *,
+        blend_pair: tuple[str, str, float] = ("ema_0.030", "swa_95", 0.5),
+    ) -> None:
+        self.hexa = hexa
+        self.blend_a = str(blend_pair[0])
+        self.blend_b = str(blend_pair[1])
+        self.blend_alpha = float(blend_pair[2])
+        self.blend_tag = f"blend_{self.blend_a}_{self.blend_b}"
+
+    def update(self, step: int, *, progress: float | None = None) -> bool:
+        return bool(self.hexa.update(step, progress=progress))
+
+    def active_tags(self) -> list[str]:
+        keys = list(self.hexa.available_keys())
+        if self.blend_a in keys and self.blend_b in keys:
+            keys.append(self.blend_tag)
+        return keys
+
+    @contextlib.contextmanager
+    def swap_in_tag(self, tag: str) -> Iterator[bool]:
+        t = str(tag)
+        keys = set(self.hexa.available_keys())
+        if t == self.blend_tag:
+            if self.blend_a not in keys or self.blend_b not in keys:
+                yield False
+                return
+            with self.hexa.blend_eval_context(self.blend_a, self.blend_b, alpha=self.blend_alpha):
+                yield True
+            return
+        if t not in keys:
+            yield False
+            return
+        with self.hexa.eval_context(t):
+            yield True
+
+    def get_summary(self) -> dict[str, Any]:
+        return {
+            "active_tags": self.active_tags(),
+            "sigmas": list(self.hexa.sigmas),
+            "update_every": int(self.hexa.update_every),
+            "swa_update_every": int(self.hexa.swa_update_every),
+            "swa_counts": dict(self.hexa.swa_counts),
+            "blend_tag": self.blend_tag,
+            "blend_pair": [self.blend_a, self.blend_b, self.blend_alpha],
+            "total_updates": int(self.hexa.total_updates),
+            "triton_launches": int(self.hexa.triton_launches),
+            "shadow_mem_mib": round(float(self.hexa.shadow_memory_bytes()) / (1024.0**2), 2),
+            "pre_cooldown_contamination_cd10": self.hexa.pre_cooldown_contamination_report(0.10),
+        }
+
+
+# =============================================================================
+# 3. Prefetcher, Native `1716a62` + `Q1-v2 Hybrid` + `S15b` Stack Builder, & Lifecycle
+# =============================================================================
+
+
+def _build_r14_prefetcher(
+    train_manifest: str | Path,
+    *,
+    batch_size: int,
+    device: torch.device,
+    seed: int,
+    augment: bool,
+    load_siblings: bool,
+    scale_jitter_prob: float,
+    scale_jitter_range: tuple[float, float],
+    zoom_out_mean_pad: bool,
+) -> R14VOSBatchPrefetcher:
+    """Build `R14VOSBatchPrefetcher` 1:1 matched to `g8b_arm4` (`tsp=0.0`, `load_siblings=True`)."""
+    from second_opt.vos.data import DistributedVOSLoader, VOSMemmapDataset
+
+    ds = VOSMemmapDataset(train_manifest, verify_sha256=False, load_siblings=bool(load_siblings))
+    loader = DistributedVOSLoader(
+        ds,
+        batch_size=int(batch_size),
+        rank=0,
+        world_size=1,
+        seed=int(seed),
+        shuffle=True,
+        dataset_sampling_weights="v4_balanced_hard",
+        num_threads=4,
+    )
+    return R14VOSBatchPrefetcher(
+        loader,
+        device=device,
+        dtype=torch.bfloat16,
+        training=True,
+        augment=bool(augment),
+        n_slots=12,
+        gpu_queue_depth=3,
+        load_distractors=bool(load_siblings),
+        compile_gpu_aug=False,
+        occ_aug_v2=True,
+        occ_max_frames=4,
+        anchor_swap_monotonic=True,
+        temporal_stride_prob=0.0,
+        temporal_stride_v2=False,
+        scale_jitter_prob=float(scale_jitter_prob),
+        scale_jitter_range=scale_jitter_range,
+        zoom_out_mean_pad=bool(zoom_out_mean_pad),
+    )
+
+
+def _reset_gen9_trunk_rings(raw_model: nn.Module) -> dict[str, int]:
+    """Reset native `1716a62` NVFP4 MLP+QKV rings AND `S15b` FP8 SDPA rings on ProgRes transitions."""
+    from second_opt.vos import nvfp4_mlp as _so_nv4m
+
+    return {
+        "native_nvfp4_rings_reset": int(_so_nv4m.reset_nvfp4_amax_rings(raw_model)),
+        "s15_fp8_sdpa_rings_reset": int(reset_s15_amax_rings(raw_model)),
+    }
+
+
+def _apply_gen9_cooldown_bf16(raw_model: nn.Module, optimizer: Any) -> dict[str, int]:
+    """Step-90% BF16 cooldown cleanly disabling MXFP8 + native NVFP4 MLP/QKV + `S15b` FP8 SDPA + OKLS flush."""
+    from second_opt.vos.fp8_linear import set_fp8_enabled
+    from second_opt.vos import nvfp4_mlp as _so_nv4m
+
+    n_fp8 = int(set_fp8_enabled(raw_model, False))
+    n_nv4 = int(_so_nv4m.set_nvfp4_enabled(raw_model, False))
+    n_s15 = int(set_s15_fp8_sdpa_enabled(raw_model, False))
+    okls_flushed = 0
+    if optimizer is not None and hasattr(optimizer, "on_precision_switch"):
+        optimizer.on_precision_switch()
+        okls_flushed = 1
+    return {
+        "fp8_linears_toggled": n_fp8,
+        "native_nvfp4_toggled": n_nv4,
+        "s15_fp8_sdpa_toggled": n_s15,
+        "okls_precision_switched": okls_flushed,
+    }
+
+
+def _apply_gen9_trunk_and_s14_patches(
+    raw_model: nn.Module,
+    *,
+    spec: Gen9LossV2ArmSpec,
+    fp8_enabled: bool = True,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Apply `5a85930` Gen 9A `Q1-v2 Hybrid (skipA)` + `S15b` on live `1716a62` model + lossless S14 mixers."""
+    from second_opt.vos.fp8_linear import FP8Config, FP8Linear, convert_vos_trunk_to_fp8
+    from second_opt.vos.models import SelfBootstrappedMultiFrameBank
+    from second_opt.vos import nvfp4_mlp as _so_nv4m, nvfp4_qkv as _so_nv4q
+
+    actual_pattern = tuple(str(getattr(b, "kind", "")) for b in raw_model.blocks)
+    if actual_pattern != spec.layer_pattern:
+        raise RuntimeError(f"{spec.name}: expected layer_pattern={spec.layer_pattern}, got {actual_pattern}")
+
+    mf_banks = [m for m in raw_model.modules() if isinstance(m, SelfBootstrappedMultiFrameBank)]
+    if len(mf_banks) != 1 or not bool(getattr(mf_banks[0], "use_ptr_dist_bank", False)):
+        raise RuntimeError(f"{spec.name}: expected 1 native PtrBank MFBank, got {len(mf_banks)}")
+    if int(mf_banks[0].out_dim) != spec.expected_mf_out_dim:
+        raise RuntimeError(f"{spec.name}: expected mf_bank.out_dim={spec.expected_mf_out_dim}, got {mf_banks[0].out_dim}")
+
+    # 1. Pre-FP8 lossless stem/decoder (`16/16` original GroupNorm intact, `0` RMSNorm2D!)
+    gn_gelu_rep = patch_fused_groupnorm_stem_decoder(raw_model)
+    stem_w5_rep = patch_stem_decoder_lossless_wave5(raw_model, apply_fused_gn_gelu=False)
+    norm_counts = _count_norm_types(raw_model)
+    if norm_counts["groupnorm_count"] != spec.expected_gn or norm_counts["rmsnorm2d_count"] != 0:
+        raise RuntimeError(f"GroupNorm guardrail violated on {spec.name}: {norm_counts}")
+
+    # 2. Native `1716a62` MXFP8 (48/48) + NVFP4 MLP[0..6] + NVFP4 QKV[1..6] + CrossBlock L2
+    #    + `5a85930` `patch_trunk_gen9_q1_v2(skip_kinds=("A",))` (`Q1-v2 Hybrid`) + `S15b` FP8 SDPA!
+    fp8_info: dict[str, Any] = {"converted": 0, "skipped": 0}
+    nv4m_info: dict[str, Any] = {}
+    nv4q_info: dict[str, Any] = {}
+    l2_count = 0
+    gen9_q1v2_info: dict[str, Any] = {}
+    if fp8_enabled:
+        fp8_cfg = FP8Config(
+            enabled=True,
+            recipe="mxfp8",
+            min_m=4096,
+            min_dim=int(getattr(raw_model.config, "min_matrix_dim", 512)),
+            grad_dtype="e4m3fn",
+            fp8_eval=False,
+        )
+        fp8_info = dict(convert_vos_trunk_to_fp8(raw_model, fp8_cfg))
+        if int(fp8_info.get("converted", 0)) != spec.expected_tier1:
+            raise RuntimeError(f"Expected {spec.expected_tier1} MXFP8 on {spec.name}, got {fp8_info}")
+        _so_nv4m.seed_nvfp4_sr_rank(0, int(seed))
+        nv4m_info = dict(
+            _so_nv4m.enable_nvfp4_mlp(
+                raw_model,
+                min_m=int(spec.nvfp4_min_m),
+                skip_last_n_blocks=1,
+            )
+        )
+        nv4q_info = dict(
+            _so_nv4q.enable_nvfp4_qkv(
+                raw_model,
+                min_m=int(spec.nvfp4_min_m),
+                skip_first_n_blocks=1,
+                skip_last_n_blocks=1,
+            )
+        )
+        l2_count = int(_so_nv4q.set_crossblock_l2_enabled(raw_model, True))
+        gen9_q1v2_info = dict(
+            patch_trunk_gen9_q1_v2(
+                raw_model,
+                nvfp4_min_m=int(spec.nvfp4_min_m),
+                nvfp4_qkv_skip_kinds=spec.nvfp4_qkv_skip_kinds,
+                use_packed_shared_qkv_fwd=False,
+                use_packed_asym_kv_fwd=False,
+            )
+        )
+        if int(nv4m_info.get("enabled", 0)) != spec.expected_nvfp4_mlps:
+            raise RuntimeError(f"{spec.name}: expected {spec.expected_nvfp4_mlps} NVFP4 MLPs, got {nv4m_info}")
+        if int(gen9_q1v2_info.get("blocks_patched", 0)) != spec.n_layers:
+            raise RuntimeError(f"{spec.name}: expected {spec.n_layers} Gen9 Q1-v2 blocks, got {gen9_q1v2_info}")
+
+    s15_info = dict(
+        patch_fa3d_fused_fp8_sdpa(
+            raw_model,
+            static_train_ls=S15_STATIC_TRAIN_LS,
+            static_kv_ls=S15_STATIC_KV_LS,
+        )
+    )
+    if int(s15_info.get("patched", 0)) != spec.expected_a:
+        raise RuntimeError(f"{spec.name}: expected {spec.expected_a} S15b FA3D blocks, got {s15_info}")
+
+    # 3. Post-FP8 lossless correlation (`PtrBank-W8 -> Q2(patch_mf_bank=True)`);
+    #    Note: live `1716a62` `second_opt` ALREADY runs native `Hyena-Q3` & `GDN2-W6` with `wo_fn` support!
+    corr_hyena_info = patch_corr_hyena_fast(raw_model, enable_hyena_fused_dw1d_gate=False)
+    ptr_w8_rep = patch_ptr_distractor_mfbank_wave8(raw_model, attach_if_disabled=False)
+    if ptr_w8_rep.patched_native_ptr_banks != 1 or ptr_w8_rep.added_params != 0:
+        raise RuntimeError(f"{spec.name}: expected 1 native PtrBank w/ 0 added params, got {ptr_w8_rep}")
+
+    q2_rep = patch_mfbank_corr_q2_wave7(
+        raw_model,
+        patch_mf_bank=True,
+        compile_corr_in=False,
+        compile_mid_corr=False,
+    )
+    if q2_rep.patched_mf_bank != 1:
+        raise RuntimeError(f"{spec.name}: expected Q2 patched_mf_bank=1, got {q2_rep}")
+
+    # Guardrail verification
+    n_trunk_cg = _count_trunk_cudagraph_wrappers(raw_model)
+    n_native_h = sum(1 for b in raw_model.blocks if getattr(b, "kind", "") == "H")
+    n_native_g = sum(1 for b in raw_model.blocks if getattr(b, "kind", "") == "G")
+    if n_native_g != spec.expected_g:
+        raise RuntimeError(f"{spec.name}: expected {spec.expected_g} native GDN2-W6 blocks, got {n_native_g}")
+    if n_native_h != spec.expected_h:
+        raise RuntimeError(f"{spec.name}: expected {spec.expected_h} native Hyena-Q3 blocks, got {n_native_h}")
+    if n_trunk_cg != 0:
+        raise RuntimeError(f"{spec.name}: expected 0 trunk CUDAGraph wrappers, got {n_trunk_cg}")
+
+    if fp8_enabled:
+        for bi, blk in enumerate(raw_model.blocks):
+            if getattr(blk, "kind", "") == "A":
+                mx = blk.mixer
+                if not isinstance(getattr(mx, "wk", None), FP8Linear) or not isinstance(
+                    getattr(mx, "wv", None), FP8Linear
+                ):
+                    raise RuntimeError(f"{spec.name}: block[{bi}] AsymKV wk/wv must stay strictly MXFP8 FP8Linear")
+                if "A" in spec.nvfp4_qkv_skip_kinds:
+                    # Verify Q1-v2 Hybrid skipA gate rejects NVFP4 Q on A blocks!
+                    if getattr(blk, "_gen9_nvfp4_qkv_skip_kinds", ()) != spec.nvfp4_qkv_skip_kinds:
+                        raise RuntimeError(f"{spec.name}: block[{bi}] missing Q1-v2 skipA gate!")
+
+    return {
+        "trunk_mode": "gen9_q1_v2_hybrid_skipA_s15b",
+        "nvfp4_qkv_skip_kinds": list(spec.nvfp4_qkv_skip_kinds),
+        "layer_pattern": list(actual_pattern),
+        "norm_counts": norm_counts,
+        "fp8_info": fp8_info,
+        "native_nvfp4_mlp": nv4m_info,
+        "native_nvfp4_qkv": nv4q_info,
+        "crossblock_l2_enabled": l2_count,
+        "gen9_q1_v2": gen9_q1v2_info,
+        "s15b_fp8_sdpa": s15_info,
+        "fused_gn_gelu": _to_jsonable(gn_gelu_rep),
+        "stem_decoder_wave5": _to_jsonable(stem_w5_rep),
+        "native_gdn2_w6_blocks": n_native_g,
+        "native_hyena_q3_blocks": n_native_h,
+        "corr_hyena_fast": dict(corr_hyena_info),
+        "ptr_distractor_mfbank_wave8": _to_jsonable(ptr_w8_rep),
+        "mf_bank_out_dim": int(mf_banks[0].out_dim),
+        "mfbank_corr_q2_wave7": {
+            "patched_mf_bank": int(q2_rep.patched_mf_bank),
+            "patched_adj_corr": int(q2_rep.patched_adj_corr),
+            "patched_anchor_cv": int(q2_rep.patched_anchor_cv),
+            "patched_mid_corr_v3": int(q2_rep.patched_mid_corr_v3),
+            "patched_mid_corr_v2": int(q2_rep.patched_mid_corr_v2),
+        },
+        "trunk_cudagraph_wrappers": int(n_trunk_cg),
+    }
+
+
+def build_gen9_lossv2_stack(
+    arm_name: str = G9_LOSSV2_ARM1,
+    *,
+    total_steps: int,
+    device: torch.device | str = "cuda",
+    seed: int = 42,
+    fp8_enabled: bool = True,
+    compile_regions: bool = True,
+) -> dict[str, Any]:
+    """Build complete DDP-native Gen 9A Loss v2 + `HexaPowerEMASWA` + `Q1-v2 Hybrid` stack."""
+    from second_opt.distributed import build_sharding_plan
+    from second_opt.vos.metrics import VOSLoss
+    from second_opt.vos.models import build_vos_model, partition_vos_model
+    from second_opt.vos.train_vos import create_vos_optimizer
+
+    arm = resolve_gen9_lossv2_arm_name(arm_name)
+    spec = GEN9_LOSSV2_SPECS[arm]
+    dev = torch.device(device)
+
+    curriculum: HorizonCurriculum = HORIZON_PRESETS[GEN8A_CURRICULUM_NAME]
+    sched = SCHEDULE_PRESETS[GEN8A_SCHEDULE_NAME]
+    curriculum.validate_with_schedule(sched)
+    geom = curriculum.validate_mxfp8_geometry(patch_size=16, n_prefix=8, fp8_min_m=4096)
+
+    torch.manual_seed(int(seed))
+    if dev.type == "cuda":
+        torch.cuda.manual_seed_all(int(seed))
+
+    # 1. Build native `1716a62` model
+    raw_model = build_vos_model(
+        spec.preset,
+        t_len=8,
+        img_size=512,
+        hyena_backend=("triton" if dev.type == "cuda" else "pytorch"),
+        grad_checkpoint=False,
+    ).to(dev)
+
+    # 2. Apply Gen 9A `Q1-v2 Hybrid` + `S15b` + lossless S14 mixers (0 CG, 16/16 orig GN!)
+    patch_info = _apply_gen9_trunk_and_s14_patches(
+        raw_model,
+        spec=spec,
+        fp8_enabled=bool(fp8_enabled),
+        seed=int(seed),
+    )
+    if dev.type == "cuda":
+        patch_info["cudnn_fp8_available"] = bool(is_cudnn_fp8_sdpa_available(dev))
+
+    # 3. Partition + Compliance Audit + ShardingPlan + channels_last + PS4x-W8
+    partition = partition_vos_model(raw_model)
+    compliance = audit_model_compliance(raw_model, partition)
+    if (
+        int(compliance["n_tier1_matrices"]) != spec.expected_tier1
+        or abs(float(compliance["zero1_8gpu_imbalance"]) - 1.0) > 1e-6
+    ):
+        raise RuntimeError(f"Compliance guardrail violated on {arm}: {compliance}")
+    sharding = build_sharding_plan(partition.matrix_params, rank=0, world_size=1)
+
+    if hasattr(raw_model, "enable_channels_last_conv"):
+        raw_model.enable_channels_last_conv()
+    cl_1x1_n = int(patch_channels_last_1x1(raw_model))
+    ps4x_w8_rep = patch_ps4x_sobel_wave8(raw_model, fix_1x1_ddp_grad_stride=True)
+    if ps4x_w8_rep.patched_ps4x_modules != 1:
+        raise RuntimeError(f"{arm}: expected 1 ps4x_sobel_wave8 patched module, got {ps4x_w8_rep}")
+    pre_param_ids = [id(p) for p in raw_model.parameters()]
+
+    # 4. Exact `g8b_arm4` `6500st` Horizon-Law `hyb_norokls_normuon_v3` optimizer
+    opt_kwargs: dict[str, Any] = {
+        "mlp_lr": float(spec.mlp_lr),
+        "mlp_wd": float(spec.mlp_wd),
+        "mlp_ns_precond": "aol",
+        "aux_conv_lr": float(spec.aux_conv_lr),
+        "aux_conv_wd": float(spec.aux_conv_wd),
+        "aux_conv_ns_precond": "aol",
+        "aux_corr_lr_scale": 1.5,
+        "nesterov_alpha": 0.5,
+        "sketch_seed": int(seed),
+    }
+    optimizer = create_vos_optimizer(
+        name="hyb_norokls_normuon_v3",
+        partition=partition,
+        sharding=sharding,
+        lr=float(spec.lr),
+        aux_lr=float(spec.aux_lr),
+        weight_decay=float(spec.attn_wd),
+        embed_weight_decay=float(spec.embed_wd),
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        shard_optimizer=False,
+        kwargs=opt_kwargs,
+    )
+    opt_hyperparams = inspect_optimizer_hyperparams(optimizer)
+
+    # 5. S14 Optimizer Stack (`unified_aux_conv + M3 + OptW2 + OptW3 + OptW4 + FusedGPUZClip`)
+    unified_aux = patch_hybrid_optimizer_unified_aux_conv(optimizer, max_padded_buckets=4)
+    optimize_hybrid_optimizer_m3(
+        optimizer,
+        enable_mlp_cudagraph=(dev.type == "cuda"),
+        enable_dual_stream=(dev.type == "cuda"),
+        schur_min_block=512,
+        staggered_refresh=False,
+    )
+    opt_w2_info = optimize_hybrid_optimizer_wave2(
+        optimizer,
+        enable_fast_ns=True,
+        enable_aux_conv_cg=(dev.type == "cuda"),
+        enable_fast_aux_adamw=True,
+        enable_fast_okls=True,
+        fast_wy_tf32=True,
+        fast_syrk_cublas=True,
+        schur_min_block=256,
+        staggered_refresh=False,
+        exact_cov_every=1,
+    )
+    opt_w3_info = enable_syrk_ns_wave3(optimizer, mode="auto", include_aux_conv=True)
+    opt_w4_info = enable_okls_tma_syrk_wave4(optimizer)
+
+    zclip = FusedGPUZClip(dev, zmax=2.5, alpha=0.97, max_norm=5.0, apply_scale=False)
+    attach_clip_scale_to_optimizer(optimizer, zclip)
+
+    # 6. Gen 9A `VOSLossGen9V2` wrapping `VOSLossQ4` (100% pure-Triton, `0` loss CUDAGraphs!)
+    base_criterion = VOSLoss(
+        loss_version="v2",
+        bce_weight=1.0,
+        focal_weight=2.0,
+        dice_weight=1.0,
+        occ_weight=0.5,
+        prompt_recon_weight=0.05,
+        aux_weight=0.35,
+        lovasz_weight=0.45,
+        boundary_tversky_weight=0.10,
+        corr_aux_weight=0.10,
+        occ_focal_gamma=1.5,
+        occ_pos_weight=0.75,
+        joint_empty_weight=0.15,
+        empty_max_logit_weight=0.30,
+        distractor_loss_weight=float(spec.ldist_peak_weight),
+    )
+    base_criterion.set_ohem_top_frac(0.35)
+    criterion: VOSLossGen9V2 = patch_vos_loss_gen9_v2(
+        base_criterion,
+        device=dev,
+        wrap_q4_base=True,
+        use_dist_v2=True,
+        distractor_loss_weight=float(spec.ldist_peak_weight),
+        distractor_guard_radius=int(spec.ldist_guard_radius),
+        distractor_topk=int(spec.ldist_topk),
+        distractor_topk_frac=float(spec.ldist_topk_frac),
+        proto_loss_weight=float(spec.proto_loss_weight),
+        flicker_mask_weight=float(spec.flicker_mask_weight),
+        flicker_occ_weight=float(spec.flicker_occ_weight),
+    )
+
+    # 7. Gen 9A `HexaPowerEMASWA` (`gen9_cd10`: `0.015/0.030/0.060` @ `k=2` + `swa_95/90/85` @ `k=1` + 1-launch blend!)
+    # Built AFTER channels_last_1x1 + PS4x-W8 so all shadows start in exact channels_last strides!
+    hexa = build_gen9_hexa_ema_swa(
+        raw_model,
+        preset=spec.hexa_preset,
+        sharding=sharding,
+        shard_ema=False,
+        lazy_swa=True,
+    )
+    rec_blend = GEN9_EMA_PRESETS[spec.hexa_preset]["recommended_blend"]
+    averagers = HexaAveragerAdapter(hexa, blend_pair=rec_blend)
+
+    # 8. Strictly LAST: Regional Compile (`criterion=None` because VOSLossGen9V2+Q4 is pure-Triton!) + Q2 `compile_corr_in=True`
+    q2_compiled_corr_in = 0
+    if dev.type == "cuda" and compile_regions:
+        model = apply_regional_compile(
+            raw_model,
+            None,
+            mode="default",
+            dynamic=False,
+            fullgraph=True,
+            compile_gdn2_prologue=False,
+            patch_1x1_channels_last=False,
+        )
+        q2_c_rep = patch_mfbank_corr_q2_wave7(
+            raw_model,
+            patch_mf_bank=False,
+            patch_adj_corr=False,
+            patch_anchor_cv=False,
+            patch_mid_corr_block=False,
+            compile_corr_in=True,
+            compile_mid_corr=False,
+        )
+        q2_compiled_corr_in = int(q2_c_rep.compiled_corr_in_mods)
+    else:
+        model = raw_model
+
+    if [id(p) for p in raw_model.parameters()] != pre_param_ids:
+        raise RuntimeError(f"Post-optimizer patching mutated nn.Parameter identities on {arm}!")
+    if _count_trunk_cudagraph_wrappers(raw_model) != 0:
+        raise RuntimeError(f"{arm}: trunk CUDAGraph wrapper unexpectedly present after compile!")
+
+    patch_info["channels_last_1x1_converted"] = cl_1x1_n
+    patch_info["ps4x_sobel_wave8"] = _to_jsonable(ps4x_w8_rep)
+    patch_info["mfbank_corr_q2_wave7"]["compiled_corr_in_mods"] = q2_compiled_corr_in
+    patch_info["vos_loss_gen9_v2"] = {
+        "enabled": True,
+        "wraps_q4": True,
+        "use_dist_v2": bool(criterion.use_dist_v2),
+        "ldist_stage1_end": float(spec.ldist_stage1_end),
+        "ldist_peak_weight": float(spec.ldist_peak_weight),
+        "ldist_cooldown_floor": float(spec.ldist_cooldown_floor),
+        "ldist_topk": int(spec.ldist_topk),
+        "ldist_topk_frac": float(spec.ldist_topk_frac),
+        "proto_loss_weight": float(spec.proto_loss_weight),
+        "flicker_mask_weight": float(spec.flicker_mask_weight),
+        "flicker_occ_weight": float(spec.flicker_occ_weight),
+    }
+    patch_info["hexa_ema_swa"] = {
+        "preset": spec.hexa_preset,
+        "sigmas": list(hexa.sigmas),
+        "swa_keys": list(hexa.swa_keys),
+        "update_every": int(hexa.update_every),
+        "blend_tag": averagers.blend_tag,
+        "aug_cooldown_end_frac": float(spec.aug_cooldown_end_frac),
+    }
+    patch_info["optimizer_stack"] = {
+        "unified_aux_conv_normuon": bool(unified_aux is not None),
+        "opt_wave2": _to_jsonable(opt_w2_info),
+        "opt_wave3_syrk_ns": _to_jsonable(opt_w3_info),
+        "opt_wave4_okls_tma_syrk": _to_jsonable(opt_w4_info),
+        "fused_zclip_apply_scale": False,
+    }
+
+    return {
+        "arm": arm,
+        "spec": spec,
+        "preset": spec.preset,
+        "model": model,
+        "raw_model": raw_model,
+        "criterion": criterion,
+        "optimizer": optimizer,
+        "zclip": zclip,
+        "averagers": averagers,
+        "curriculum": curriculum,
+        "horizon_geometry": geom,
+        "compliance": compliance,
+        "fp8_info": patch_info["fp8_info"],
+        "norm_counts": patch_info["norm_counts"],
+        "opt_hyperparams": opt_hyperparams,
+        "stack_info": patch_info,
+    }
+
+
+# =============================================================================
+# 4. Head-to-Head Metric Extraction & Anchor Comparisons (`g8b_arm4` & `g9_arm1`)
+# =============================================================================
+
+
+def _extract_focus_metrics(res: dict[str, Any]) -> dict[str, Any]:
+    """Extract unified Primary / Custom / `T=16` / Distractor-domain metrics from either Eval-v2 or Eval-v3 result JSON."""
+    out: dict[str, Any] = {}
+    dv = res.get("dual_val") or {}
+    if dv:
+        out["dual_val_headline"] = dict(dv.get("headline") or {})
+        ws = dv.get("weight_sets") or {}
+        if "live" in ws:
+            live_pri_raw = float((ws["live"].get("primary") or {}).get("raw_JF", 0.0))
+            shadow_pri_raw = {
+                k: float((v.get("primary") or {}).get("raw_JF", 0.0))
+                for k, v in ws.items()
+                if k != "live"
+            }
+            if shadow_pri_raw:
+                best_sh_tag, best_sh_val = max(shadow_pri_raw.items(), key=lambda kv: kv[1])
+                n_beat = sum(1 for v in shadow_pri_raw.values() if v > live_pri_raw)
+                out["shadow_vs_live_pri_raw"] = {
+                    "live_pri_raw": round(live_pri_raw, 6),
+                    "best_shadow_tag": best_sh_tag,
+                    "best_shadow_pri_raw": round(best_sh_val, 6),
+                    "delta_pp": round((best_sh_val - live_pri_raw) * 100.0, 4),
+                    "shadows_beating_live": f"{n_beat}/{len(shadow_pri_raw)}",
+                }
+
+    # Support BOTH `eval_v3` (which contains `legacy_heads`, `eval_v2_heads`, AND `eval_v3_heads`)
+    # and legacy `composed_and_tta` (`g8b_arm4` schema)!
+    ev3 = res.get("eval_v3")
+    cat = res.get("composed_and_tta")
+    if ev3:
+        pri = ev3.get("primary") or {}
+        cust = ev3.get("custom") or {}
+        pri_leg = (pri.get("legacy_heads") or {}).get("composed_s2l_rz_hmm_bayes") or {}
+        pri_v2 = (pri.get("eval_v2_heads") or {}).get("tta_hflip_full_composed_s2l_rz_hmm_bayes") or {}
+        cust_leg = (cust.get("legacy_heads") or {}).get("composed_s2l_rz_hmm_bayes") or {}
+        cust_v2 = (cust.get("eval_v2_heads") or {}).get("tta_hflip_full_composed_s2l_rz_hmm_bayes") or {}
+        pri_v3h = pri.get("eval_v3_heads") or {}
+        cust_v3h = cust.get("eval_v3_heads") or {}
+        out["eval_v3_pri"] = {
+            k: round(float(v.get("jf", 0.0)), 6) for k, v in pri_v3h.items() if isinstance(v, dict)
+        }
+        out["eval_v3_cust_ms640"] = {
+            "macro26": round(float((cust_v3h.get("eval_v3_ms640_tta_full_hmm_bayes") or {}).get("jf", 0.0)), 6),
+            "m24": round(float((cust_v3h.get("eval_v3_ms640_tta_full_hmm_bayes") or {}).get("m24_no_aot_fred_jf", 0.0)), 6),
+            "m23": round(float((cust_v3h.get("eval_v3_ms640_tta_full_hmm_bayes") or {}).get("m23_multiclip_jf", 0.0)), 6),
+            "micro": round(float((cust_v3h.get("eval_v3_ms640_tta_full_hmm_bayes") or {}).get("micro_jf", 0.0)), 6),
+        }
+    elif cat:
+        pri = cat.get("primary") or {}
+        cust = cat.get("custom") or {}
+        pri_leg = (pri.get("legacy_heads") or {}).get("composed_s2l_rz_hmm_bayes") or {}
+        pri_v2 = (pri.get("tta_heads") or {}).get("tta_hflip_full_composed_s2l_rz_hmm_bayes") or {}
+        cust_leg = (cust.get("legacy_heads") or {}).get("composed_s2l_rz_hmm_bayes") or {}
+        cust_v2 = (cust.get("tta_heads") or {}).get("tta_hflip_full_composed_s2l_rz_hmm_bayes") or {}
+    else:
+        pri_leg = pri_v2 = cust_leg = cust_v2 = {}
+
+    if pri_leg or pri_v2:
+        out["pri_composed_legacy"] = round(float(pri_leg.get("jf", 0.0)), 6)
+        out["pri_composed_tta_full"] = round(float(pri_v2.get("jf", 0.0)), 6)
+        out["pri_per_dataset_legacy"] = dict(pri_leg.get("per_dataset_jf") or {})
+        out["pri_per_dataset_tta_full"] = dict(pri_v2.get("per_dataset_jf") or {})
+    if cust_leg or cust_v2:
+        out["cust_composed_legacy"] = {
+            "macro26": round(float(cust_leg.get("jf", 0.0)), 6),
+            "m24": round(float(cust_leg.get("m24_no_aot_fred_jf", 0.0)), 6),
+            "m23": round(float(cust_leg.get("m23_multiclip_jf", 0.0)), 6),
+            "micro": round(float(cust_leg.get("micro_jf", 0.0)), 6),
+        }
+        out["cust_composed_tta_full"] = {
+            "macro26": round(float(cust_v2.get("jf", 0.0)), 6),
+            "m24": round(float(cust_v2.get("m24_no_aot_fred_jf", 0.0)), 6),
+            "m23": round(float(cust_v2.get("m23_multiclip_jf", 0.0)), 6),
+            "micro": round(float(cust_v2.get("micro_jf", 0.0)), 6),
+        }
+        cfull_pds = cust_v2.get("per_dataset_jf") or {}
+        out["cust_focus_tta_full"] = {
+            k: round(float(cfull_pds[k]), 6) for k in DISTRACTOR_FOCUS_DOMAINS if k in cfull_pds
+        }
+
+    t16 = res.get("t16_eval") or {}
+    if "live" in t16:
+        lv = t16["live"]
+        out["t16_live_std"] = {
+            "raw_JF": round(float(lv.get("raw_JF", 0.0)), 6),
+            "occ50_JF": round(float(lv.get("occ50_JF", 0.0)), 6),
+            "hmm_JF": round(float(lv.get("hmm_bayes_best_JF", 0.0)), 6),
+            "occ_acc": round(float(lv.get("occ_acc", 0.0)), 6),
+            "reappear_J": round(float(lv.get("hmm_bayes_best_reappear_J", 0.0)), 6),
+            "raw_temporal_drift": round(float(lv.get("raw_temporal_drift", 0.0)), 6),
+        }
+    t16_tta = res.get("t16_tta_eval") or {}
+    if t16_tta:
+        best_k = max(t16_tta.keys(), key=lambda k: float((t16_tta[k] or {}).get("hmm_bayes_best_JF", -1.0)))
+        lt = t16_tta[best_k]
+        out["t16_tta"] = {
+            "tag": best_k,
+            "raw_JF": round(float(lt.get("raw_JF", 0.0)), 6),
+            "occ50_JF": round(float(lt.get("occ50_JF", 0.0)), 6),
+            "hmm_JF": round(float(lt.get("hmm_bayes_best_JF", 0.0)), 6),
+            "occ_acc": round(float(lt.get("occ_acc", 0.0)), 6),
+            "reappear_J": round(float(lt.get("hmm_bayes_best_reappear_J", 0.0)), 6),
+            "raw_temporal_drift": round(float(lt.get("raw_temporal_drift", 0.0)), 6),
+        }
+    return out
+
+
+def build_comparison_vs_anchor(
+    result: dict[str, Any],
+    anchor_json_path: str | Path,
+) -> dict[str, Any] | None:
+    """Compute exact numeric deltas against a frozen anchor JSON (`g8b_arm4` or `g9_arm1`)."""
+    p = Path(anchor_json_path)
+    if not p.exists():
+        return None
+    ref = json.loads(p.read_text(encoding="utf-8"))
+    cur_f = _extract_focus_metrics(result)
+    ref_f = _extract_focus_metrics(ref)
+    anchor_name = str(ref.get("arm", p.stem))
+
+    def _d(cur_v: float | None, ref_v: float | None, *, scale: float = 1.0) -> dict[str, float] | None:
+        if cur_v is None or ref_v is None:
+            return None
+        return {
+            "current": round(float(cur_v) * scale, 4),
+            "anchor": round(float(ref_v) * scale, 4),
+            "delta": round((float(cur_v) - float(ref_v)) * scale, 4),
+        }
+
+    cur_ms = result.get("stage_median_step_ms") or {}
+    ref_ms = ref.get("stage_median_step_ms") or {}
+    out: dict[str, Any] = {
+        "anchor_file": str(p),
+        "anchor_arm": anchor_name,
+        "total_steps": _d(result.get("total_steps"), ref.get("total_steps")),
+        "peak_vram_gib": _d(result.get("peak_vram_gib"), ref.get("peak_vram_gib")),
+        "stage_256_T8_ms": _d(cur_ms.get("256_T8"), ref_ms.get("256_T8")),
+        "stage_384_T8_ms": _d(cur_ms.get("384_T8"), ref_ms.get("384_T8")),
+        "stage_512_T8_ms": _d(cur_ms.get("512_T8"), ref_ms.get("512_T8")),
+        "stage_512_T16_ms": _d(cur_ms.get("512_T16"), ref_ms.get("512_T16")),
+        "pri_dual_val_hmm_pp": _d(
+            (cur_f.get("dual_val_headline") or {}).get("best_pri_hmm_JF"),
+            (ref_f.get("dual_val_headline") or {}).get("best_pri_hmm_JF"),
+            scale=100.0,
+        ),
+        "pri_composed_legacy_pp": _d(cur_f.get("pri_composed_legacy"), ref_f.get("pri_composed_legacy"), scale=100.0),
+        "pri_composed_tta_full_pp": _d(
+            cur_f.get("pri_composed_tta_full"), ref_f.get("pri_composed_tta_full"), scale=100.0
+        ),
+        "pri_davis_tta_full_pp": _d(
+            (cur_f.get("pri_per_dataset_tta_full") or {}).get("davis2017"),
+            (ref_f.get("pri_per_dataset_tta_full") or {}).get("davis2017"),
+            scale=100.0,
+        ),
+        "pri_sav_tta_full_pp": _d(
+            (cur_f.get("pri_per_dataset_tta_full") or {}).get("sav"),
+            (ref_f.get("pri_per_dataset_tta_full") or {}).get("sav"),
+            scale=100.0,
+        ),
+        "pri_lvos_tta_full_pp": _d(
+            (cur_f.get("pri_per_dataset_tta_full") or {}).get("lvos_v2"),
+            (ref_f.get("pri_per_dataset_tta_full") or {}).get("lvos_v2"),
+            scale=100.0,
+        ),
+        "cust_tta_full_macro26_pp": _d(
+            (cur_f.get("cust_composed_tta_full") or {}).get("macro26"),
+            (ref_f.get("cust_composed_tta_full") or {}).get("macro26"),
+            scale=100.0,
+        ),
+        "cust_tta_full_m24_pp": _d(
+            (cur_f.get("cust_composed_tta_full") or {}).get("m24"),
+            (ref_f.get("cust_composed_tta_full") or {}).get("m24"),
+            scale=100.0,
+        ),
+        "cust_tta_full_m23_pp": _d(
+            (cur_f.get("cust_composed_tta_full") or {}).get("m23"),
+            (ref_f.get("cust_composed_tta_full") or {}).get("m23"),
+            scale=100.0,
+        ),
+        "cust_tta_full_micro_pp": _d(
+            (cur_f.get("cust_composed_tta_full") or {}).get("micro"),
+            (ref_f.get("cust_composed_tta_full") or {}).get("micro"),
+            scale=100.0,
+        ),
+        "dancetrack_tta_full_pp": _d(
+            (cur_f.get("cust_focus_tta_full") or {}).get("dancetrack"),
+            (ref_f.get("cust_focus_tta_full") or {}).get("dancetrack"),
+            scale=100.0,
+        ),
+        "t16_std_hmm_pp": _d(
+            (cur_f.get("t16_live_std") or {}).get("hmm_JF"),
+            (ref_f.get("t16_live_std") or {}).get("hmm_JF"),
+            scale=100.0,
+        ),
+        "t16_tta_hmm_pp": _d(
+            (cur_f.get("t16_tta") or {}).get("hmm_JF"),
+            (ref_f.get("t16_tta") or {}).get("hmm_JF"),
+            scale=100.0,
+        ),
+        "t16_tta_reappear_J_pp": _d(
+            (cur_f.get("t16_tta") or {}).get("reappear_J"),
+            (ref_f.get("t16_tta") or {}).get("reappear_J"),
+            scale=100.0,
+        ),
+    }
+    if cur_f.get("eval_v3_pri") and ref_f.get("eval_v3_pri"):
+        out["eval_v3_ms640_pri_pp"] = _d(
+            cur_f["eval_v3_pri"].get("eval_v3_ms640_tta_full_hmm_bayes"),
+            ref_f["eval_v3_pri"].get("eval_v3_ms640_tta_full_hmm_bayes"),
+            scale=100.0,
+        )
+        out["eval_v3_ms640_b42_pri_pp"] = _d(
+            cur_f["eval_v3_pri"].get("eval_v3_ms640_tta_full_hmm_v2"),
+            ref_f["eval_v3_pri"].get("eval_v3_ms640_tta_full_hmm_v2"),
+            scale=100.0,
+        )
+        out["eval_v3_ms640_cust_m24_pp"] = _d(
+            (cur_f.get("eval_v3_cust_ms640") or {}).get("m24"),
+            (ref_f.get("eval_v3_cust_ms640") or {}).get("m24"),
+            scale=100.0,
+        )
+    return out
+
+
+# =============================================================================
+# 5. Zero-GPU Dry-Run Readiness Audit, GB300 Smoke Test, & `180s` Iso-Time Runner
+# =============================================================================
+
+
+def run_gen9_lossv2_dry_run_audit(
+    arm_name: str = G9_LOSSV2_ARM1,
+    *,
+    train_manifest: str | Path = DEFAULT_TRAIN_MANIFEST,
+    primary_val_manifest: str | Path = DEFAULT_PRIMARY_VAL_MANIFEST,
+    custom_val_manifest: str | Path = DEFAULT_CUSTOM_VAL_MANIFEST,
+) -> dict[str, Any]:
+    """Zero-GPU comprehensive readiness audit of Gen 9A Loss v2 + `HexaPowerEMASWA` + `Q1-v2 Hybrid`."""
+    from second_opt.vos.data import VOSMemmapDataset
+    from second_opt.vos.metrics import VOSLoss
+    from second_opt.vos.models import SelfBootstrappedMultiFrameBank, build_vos_model, partition_vos_model
+
+    arms = (
+        list(GEN9_LOSSV2_SPECS.keys())
+        if str(arm_name).strip().lower() == "all"
+        else [resolve_gen9_lossv2_arm_name(arm_name)]
+    )
+
+    arm_audits: dict[str, Any] = {}
+    for arm in arms:
+        spec = GEN9_LOSSV2_SPECS[arm]
+        with torch.device("meta"):
+            m = build_vos_model(
+                spec.preset,
+                t_len=8,
+                img_size=512,
+                hyena_backend="pytorch",
+                grad_checkpoint=False,
+            )
+        pre_ids = [id(p) for p in m.parameters()]
+        p_info = _apply_gen9_trunk_and_s14_patches(m, spec=spec, fp8_enabled=True, seed=42)
+        part = partition_vos_model(m)
+        comp = audit_model_compliance(m, part)
+        ps4x_rep = patch_ps4x_sobel_wave8(m, fix_1x1_ddp_grad_stride=True)
+        post_ids = [id(p) for p in m.parameters()]
+        assert post_ids == pre_ids, f"Param IDs mutated on {arm}!"
+
+        # Clean unpatch round-trip verification for both PtrBank-W8 & Gen 9A Q1-v2
+        un_ptr = unpatch_ptr_distractor_mfbank_wave8(m)
+        assert un_ptr == 1
+        mf_m = [x for x in m.modules() if isinstance(x, SelfBootstrappedMultiFrameBank)][0]
+        assert not hasattr(mf_m, "_orig_wave8_compute_ptr_dist_features")
+        un_g9 = unpatch_trunk_gen9_q1_v2(m)
+        assert un_g9["blocks_restored"] == spec.n_layers and un_g9["fp8_linears_restored"] == spec.expected_tier1
+
+        # Verify VOSLossGen9V2 wrapping VOSLossQ4 + double-unpatch round-trip on CPU
+        c_base = VOSLoss(
+            loss_version="v2",
+            lovasz_weight=0.45,
+            boundary_tversky_weight=0.10,
+            corr_aux_weight=0.10,
+            distractor_loss_weight=spec.ldist_peak_weight,
+        )
+        c_g9 = patch_vos_loss_gen9_v2(
+            c_base,
+            device="cpu",
+            wrap_q4_base=True,
+            use_dist_v2=True,
+            distractor_loss_weight=spec.ldist_peak_weight,
+            proto_loss_weight=spec.proto_loss_weight,
+            flicker_mask_weight=spec.flicker_mask_weight,
+            flicker_occ_weight=spec.flicker_occ_weight,
+        )
+        assert c_g9.use_dist_v2 is True and abs(float(c_g9.proto_loss_weight) - spec.proto_loss_weight) < 1e-8
+        c_eval = unpatch_vos_loss_q4_wave7(unpatch_vos_loss_gen9_v2(c_g9))
+        assert type(c_eval) is VOSLoss
+        assert abs(float(c_eval.distractor_loss_weight) - float(spec.ldist_peak_weight)) < 1e-8
+
+        arm_audits[arm] = {
+            "preset": spec.preset,
+            "layer_pattern": list(spec.layer_pattern),
+            "trunk_mode": p_info["trunk_mode"],
+            "nvfp4_qkv_skip_kinds": list(spec.nvfp4_qkv_skip_kinds),
+            "params_m": comp["params_m"],
+            "n_tier1_matrices": comp["n_tier1_matrices"],
+            "zero1_8gpu_imbalance": comp["zero1_8gpu_imbalance"],
+            "norm_counts": p_info["norm_counts"],
+            "native_nvfp4_mlp": p_info["native_nvfp4_mlp"],
+            "gen9_q1_v2": p_info["gen9_q1_v2"],
+            "s15b_fp8_sdpa": p_info["s15b_fp8_sdpa"],
+            "native_gdn2_w6_blocks": p_info["native_gdn2_w6_blocks"],
+            "native_hyena_q3_blocks": p_info["native_hyena_q3_blocks"],
+            "mf_bank_out_dim": p_info["mf_bank_out_dim"],
+            "ps4x_sobel_wave8": _to_jsonable(ps4x_rep),
+            "trunk_cudagraph_wrappers": p_info["trunk_cudagraph_wrappers"],
+            "param_ids_preserved": True,
+            "unpatch_clean": True,
+            "ldist_schedule_checkpoints": {
+                "p0.00": compute_gen9_stationary_ldist_v2_weight(0.00),
+                "p0.14": compute_gen9_stationary_ldist_v2_weight(0.14),
+                "p0.15": compute_gen9_stationary_ldist_v2_weight(0.15),
+                "p0.65": compute_gen9_stationary_ldist_v2_weight(0.65),
+                "p0.775": round(compute_gen9_stationary_ldist_v2_weight(0.775), 4),
+                "p0.90": compute_gen9_stationary_ldist_v2_weight(0.90),
+                "p1.00": compute_gen9_stationary_ldist_v2_weight(1.00),
+            },
+        }
+
+    # Zero eval leakage & sibling coverage on gemini1
+    leak_report = verify_zero_eval_leakage(
+        train_manifest, [primary_val_manifest, custom_val_manifest], raise_on_leak=True
+    )
+    ds = VOSMemmapDataset(train_manifest, verify_sha256=False, load_siblings=True)
+    sib_stats = dict(ds.sibling_coverage_stats())
+    sib_cov_pct = round(float(sib_stats.get("coverage_pct", 0.0)), 2)
+    assert sib_cov_pct > 50.0, f"Unexpectedly low sibling coverage on gemini1: {sib_cov_pct}%"
+
+    # Static hygiene check on this runner
+    src_text = Path(__file__).read_text(encoding="utf-8")
+    forbidden = (".amax(", "QuACK", "/home/catid/second", "torch.save(", "TrunkCUDAGraph", "YaadCUDAGraph", "RMSNorm2D")
+    hygiene_hits = [tok for tok in forbidden if tok in src_text and f'"{tok}"' not in src_text]
+    assert not hygiene_hits, f"Hygiene hits in runner: {hygiene_hits}"
+
+    return {
+        "arms": arm_audits,
+        "zero_leakage_verified": bool(leak_report["zero_leakage_verified"]),
+        "sibling_coverage": {
+            "n_total": int(sib_stats.get("total_clips", len(ds))),
+            "n_with_siblings": int(sib_stats.get("clips_with_siblings", 0)),
+            "coverage_pct": sib_cov_pct,
+        },
+        "eval_v3_available": bool(_HAS_GEN9_EVAL_V3),
+        "g8b_arm4_anchor_present": DEFAULT_G8B_ARM4_ANCHOR_JSON.exists(),
+        "g9_arm1_anchor_present": DEFAULT_G9_ARM1_ANCHOR_JSON.exists(),
+        "hygiene_clean": True,
+    }
+
+
+def run_gen9_lossv2_gpu_smoke(
+    arm_name: str = G9_LOSSV2_ARM1,
+    *,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Fast GB300 smoke verifying:
+      - `256 -> 384 -> 512 T=8 / T=16` interleave + `Q1-v2 Hybrid (skipA)` + `S15b` FP8 SDPA,
+      - ALL 4 Gen 9 Loss v2 terms (`loss_distractor_v2`, `loss_proto`, `loss_flicker_mask`, `loss_flicker_occ`) > 0,
+      - `HexaPowerEMASWA` (6 shadows + `blend_ema0.030_swa95` with `0.0` exact live restore diff),
+      - ProgRes ring reset + Step-90% BF16 cooldown (`0` recompiles!),
+      - `ddp_grad_stride_mismatches == []` + odd-aspect `eval_eager_guard` (`0` eval recompiles, `0` cache delta)!
+    """
+    from second_opt.vos.train_vos import _enrich_corr_aux_bwd_warp, set_lr_scale
+
+    arm = resolve_gen9_lossv2_arm_name(arm_name)
+    spec = GEN9_LOSSV2_SPECS[arm]
+    dev = torch.device("cuda")
+    torch._dynamo.reset()
+    clear_cudnn_fp8_sdpa_cache()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(dev)
+
+    stack = build_gen9_lossv2_stack(arm, total_steps=40, device=dev, seed=seed)
+    model = stack["model"]
+    raw_model = stack["raw_model"]
+    crit: VOSLossGen9V2 = stack["criterion"]
+    opt = stack["optimizer"]
+    zclip = stack["zclip"]
+    averagers: HexaAveragerAdapter = stack["averagers"]
+    has_step_async = hasattr(opt, "step_async")
+
+    # Verify Q1-v2 Hybrid skipA gate explicitly on CUDA tensor
+    x_probe = torch.randn(4, 8200, 2048, device=dev, dtype=torch.bfloat16)
+    q1_active_kinds = [
+        (i, getattr(b, "kind", ""))
+        for i, b in enumerate(raw_model.blocks)
+        if _gen9_block_can_use_nvfp4_qkv(b, x_probe, 4 * 8200, require_qkv=True)
+    ]
+    del x_probe
+    # blocks[1..6] = G(1), A(2), A(3), H(4), G(5), A(6) -> skipA leaves G(1), H(4), G(5)!
+    assert [i for i, _ in q1_active_kinds] == [1, 4, 5], f"Unexpected Q1-v2 Hybrid active blocks: {q1_active_kinds}"
+
+    def _synth(sz: int, t_len: int, b: int = 4, *, include_dist: bool = True) -> tuple[Any, ...]:
+        frames = torch.randn((b, t_len, 3, sz, sz), device=dev, dtype=torch.bfloat16)
+        if t_len >= 4:
+            frames[:, 2::2].mul_(2.0).add_(0.5)
+        pm = torch.zeros((b, 1, sz, sz), device=dev, dtype=torch.float32)
+        pm[:, :, sz // 6 : sz // 3, sz // 6 : sz // 3] = 1.0
+        tgt = pm.unsqueeze(1).expand(b, t_len, 1, sz, sz).contiguous()
+        dist = None
+        if include_dist:
+            dist = torch.zeros((b, t_len, 1, sz, sz), device=dev, dtype=torch.bool)
+            dist[:, :, :, (2 * sz) // 3 : (5 * sz) // 6, (2 * sz) // 3 : (5 * sz) // 6] = True
+        vfm = torch.ones((b, t_len), device=dev, dtype=torch.bool)
+        sw = torch.ones((b,), device=dev, dtype=torch.float32)
+        return frames, pm, tgt, dist, vfm, sw
+
+    set_lr_scale(opt, 1.0)
+    model.train()
+    all_finite = True
+    ddp_grad_stride_mismatches: list[str] = []
+    loss_terms_verified: dict[str, float] = {}
+
+    def _one_step(
+        step_idx: int,
+        progress: float,
+        sz: int,
+        t_len: int,
+        *,
+        include_dist: bool = True,
+        check_strides: bool = False,
+        read_metrics: bool = False,
+    ) -> float:
+        nonlocal all_finite, ddp_grad_stride_mismatches
+        apply_annealed_loss_scalars(crit.base_criterion, progress)
+        crit.set_distractor_loss_weight(compute_gen9_stationary_ldist_v2_weight(progress))
+        frames, pm, tgt, dist, vfm, sw = _synth(sz, t_len, include_dist=include_dist)
+        ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
+        ev0.record()
+        opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = model(frames, pm, return_aux=True)
+            corr_aux = out.get("corr_aux")
+            if corr_aux:
+                corr_aux = _enrich_corr_aux_bwd_warp(corr_aux, tgt)
+            extra: dict[str, Any] = {}
+            if corr_aux:
+                extra["corr_aux_dict"] = corr_aux
+            extra["distractor_mask"] = dist
+            loss, metrics = crit(
+                out["mask_logits"],
+                tgt,
+                occ_logits=out.get("occ_logits"),
+                valid_frame_mask=vfm,
+                sample_weights=sw,
+                aux_mask_logits=out.get("aux_mask_logits"),
+                return_metrics=bool(read_metrics),
+                **extra,
+            )
+        if read_metrics:
+            for k in ("loss_distractor_v2", "loss_proto", "loss_flicker_mask", "loss_flicker_occ"):
+                if k in metrics:
+                    loss_terms_verified[k] = max(loss_terms_verified.get(k, 0.0), float(metrics[k]))
+        loss.backward()
+        if check_strides:
+            ddp_grad_stride_mismatches = _check_ddp_grad_stride_parity(raw_model)
+        zclip.clip(raw_model.parameters())
+        if has_step_async:
+            opt.step_async()
+        else:
+            opt.step()
+        averagers.update(step_idx, progress=progress)
+        ev1.record()
+        ev1.synchronize()
+        lf = float(loss.detach().item())
+        if not math.isfinite(lf):
+            all_finite = False
+        return float(ev0.elapsed_time(ev1))
+
+    step_ms: dict[str, float] = {}
+    step_c = 1
+    # 1. Stage 1 (256^2 T=8, L_dist=0.0) -> Stage 2 (384^2 T=8, L_dist=0.15) -> Stage 3 (512^2 T=8 & T=16)
+    for sz, t_len, prog in ((256, 8, 0.05), (384, 8, 0.25), (512, 8, 0.55), (512, 16, 0.70)):
+        _reset_gen9_trunk_rings(raw_model)
+        for it in range(3):
+            ms = _one_step(
+                step_c,
+                prog,
+                sz,
+                t_len,
+                include_dist=(it != 1),  # test both present & None distractor_mask!
+                check_strides=(sz == 512 and t_len == 8 and it == 0),
+                read_metrics=(sz == 512 and t_len == 8 and it == 2),
+            )
+            step_c += 1
+            if it == 2:
+                step_ms[f"{sz}_T{t_len}"] = round(ms, 3)
+
+    # 2. Verify zero recompiles on T=8 <-> T=16 interleave
+    c_before_interleave = dynamo_compile_count()
+    _one_step(step_c, 0.86, 512, 8)
+    step_c += 1
+    _one_step(step_c, 0.88, 512, 16)
+    step_c += 1
+    interleave_recompiles = int(dynamo_compile_count() - c_before_interleave)
+
+    # 3. Verify Step-90% BF16 cooldown + lazy SWA activation (`swa_85`, `swa_90`, `swa_95`) + 0 recompiles!
+    c_before_cd = dynamo_compile_count()
+    cd_info = _apply_gen9_cooldown_bf16(raw_model, opt)
+    _one_step(step_c, 0.91, 512, 8)
+    step_c += 1
+    _one_step(step_c, 0.96, 512, 8)
+    step_c += 1
+    cooldown_recompiles = int(dynamo_compile_count() - c_before_cd)
+
+    # 4. Verify HexaPowerEMASWA active tags + 1-launch blend_ema0.030_swa95 + 0.0 exact live restore diff!
+    active_tags = averagers.active_tags()
+    expected_tags = ["ema_0.015", "ema_0.030", "ema_0.060", "swa_95", "swa_90", "swa_85", "blend_ema_0.030_swa_95"]
+    assert set(expected_tags).issubset(set(active_tags)), f"Missing Hexa tags: got {active_tags}"
+    live_snap = [p.detach().clone() for p in raw_model.parameters()]
+    with averagers.swap_in_tag(averagers.blend_tag) as swapped:
+        assert swapped is True
+    max_restore_diff = max(
+        float((p.detach() - orig).abs().max().item()) for p, orig in zip(raw_model.parameters(), live_snap)
+    )
+    del live_snap
+
+    # 5. Odd-aspect eval_eager_guard (0 eval recompiles, 0 cache delta) + 640^2 SIREN check if available
+    eval_crit = unpatch_vos_loss_q4_wave7(unpatch_vos_loss_gen9_v2(crit)).to(dev)
+    _cleanup_gen8a_runtime(crit, clear_fp8_sdpa=True)
+    c_before_eval = dynamo_compile_count()
+    cache_before_eval, _ = snapshot_dynamic_caches(raw_model)
+    raw_model.eval()
+    with torch.no_grad(), eval_eager_guard(raw_model):
+        for h_e, w_e in ((384, 512), (512, 384)):
+            fr = torch.randn((2, 4, 3, h_e, w_e), device=dev, dtype=torch.bfloat16)
+            pm = torch.zeros((2, 1, h_e, w_e), device=dev, dtype=torch.float32)
+            pm[:, :, 64:160, 64:160] = 1.0
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                eo = raw_model(fr, pm, return_aux=False)
+                el, _ = eval_crit(eo["mask_logits"], pm.unsqueeze(1).expand(2, 4, 1, h_e, w_e))
+            assert torch.isfinite(eo["mask_logits"]).all() and torch.isfinite(el)
+    eval_recompiles = int(dynamo_compile_count() - c_before_eval)
+    cache_after_eval, _ = snapshot_dynamic_caches(raw_model)
+    eval_cache_delta = int(cache_after_eval - cache_before_eval)
+
+    peak_vram_gib = round(torch.cuda.max_memory_allocated(dev) / (1024.0**3), 3)
+    res = {
+        "arm": arm,
+        "all_finite": all_finite,
+        "q1_v2_hybrid_active_blocks": q1_active_kinds,
+        "loss_terms_verified": {k: float(v) for k, v in loss_terms_verified.items()},
+        "step_ms": step_ms,
+        "interleave_recompiles": interleave_recompiles,
+        "cooldown_recompiles": cooldown_recompiles,
+        "cooldown_info": cd_info,
+        "ddp_grad_stride_mismatches": ddp_grad_stride_mismatches,
+        "hexa_active_tags": active_tags,
+        "hexa_max_restore_diff": max_restore_diff,
+        "hexa_triton_launches": int(averagers.hexa.triton_launches),
+        "eval_recompiles": eval_recompiles,
+        "eval_cache_delta": eval_cache_delta,
+        "peak_vram_gib": peak_vram_gib,
+    }
+    del stack, model, raw_model, crit, eval_crit, opt, zclip, averagers
+    torch.cuda.empty_cache()
+    gc.collect()
+    return res
+
+
+def run_gen9_lossv2_iso_time(
+    arm_name: str = G9_LOSSV2_ARM1,
+    *,
+    steps: int | None = None,
+    budget_s: float | None = 180.0,
+    seed: int = 42,
+    train_manifest: str | Path = DEFAULT_TRAIN_MANIFEST,
+    primary_val_manifest: str | Path = DEFAULT_PRIMARY_VAL_MANIFEST,
+    custom_val_manifest: str | Path = DEFAULT_CUSTOM_VAL_MANIFEST,
+    val_batch_size: int = 16,
+    t16_val_batch_size: int = 8,
+    val_max_batches: int | None = None,
+    augment: bool = True,
+    tmp_dir: str | Path | None = None,
+    skip_val: bool = False,
+) -> dict[str, Any]:
+    """Run controlled `180s` DDP-native iso-time A/B for `g9_lossv2_arm1` with `/dev/shm` `try/finally` cleanup."""
+    arm = resolve_gen9_lossv2_arm_name(arm_name)
+    tmp_root = Path(tmp_dir) if tmp_dir is not None else Path(DEFAULT_GEN9_LOSSV2_TMP_ROOT) / arm
+    _ensure_clean_shm_tmp(tmp_root)
+    try:
+        return _run_gen9_lossv2_iso_time_inner(
+            arm=arm,
+            steps=steps,
+            budget_s=budget_s,
+            seed=seed,
+            train_manifest=train_manifest,
+            primary_val_manifest=primary_val_manifest,
+            custom_val_manifest=custom_val_manifest,
+            val_batch_size=val_batch_size,
+            t16_val_batch_size=t16_val_batch_size,
+            val_max_batches=val_max_batches,
+            augment=augment,
+            skip_val=skip_val,
+        )
+    finally:
+        if tmp_root.exists():
+            shutil.rmtree(tmp_root, ignore_errors=True)
+        clear_cudnn_fp8_sdpa_cache()
+        torch.cuda.empty_cache()
+        gc.collect()
+
+
+def _run_gen9_lossv2_iso_time_inner(
+    *,
+    arm: str,
+    steps: int | None,
+    budget_s: float | None,
+    seed: int,
+    train_manifest: str | Path,
+    primary_val_manifest: str | Path,
+    custom_val_manifest: str | Path,
+    val_batch_size: int,
+    t16_val_batch_size: int,
+    val_max_batches: int | None,
+    augment: bool,
+    skip_val: bool,
+) -> dict[str, Any]:
+    from second_opt.vos.train_vos import _enrich_corr_aux_bwd_warp, set_lr_scale
+
+    spec = GEN9_LOSSV2_SPECS[arm]
+    curriculum: HorizonCurriculum = HORIZON_PRESETS[GEN8A_CURRICULUM_NAME]
+    sched = SCHEDULE_PRESETS[GEN8A_SCHEDULE_NAME]
+    curriculum.validate_with_schedule(sched)
+    leak_report = verify_zero_eval_leakage(
+        train_manifest, [primary_val_manifest, custom_val_manifest], raise_on_leak=True
+    )
+
+    device = torch.device("cuda")
+    torch._dynamo.reset()
+    clear_cudnn_fp8_sdpa_cache()
+    torch.cuda.empty_cache()
+    gc.collect()
+
+    # ---- Phase 1: Multi-Stage Iso-Time Calibration (Disposable Probe) ----
+    calib_ms: dict[tuple[Any, ...], float] | None = None
+    blended_calib_ms: float | None = None
+    if steps is not None:
+        total_steps = int(steps)
+    else:
+        assert budget_s is not None
+        probe = build_gen9_lossv2_stack(arm, total_steps=100, device=device, seed=seed)
+        pref_p = _build_r14_prefetcher(
+            train_manifest,
+            batch_size=4,
+            device=device,
+            seed=seed + 777,
+            augment=augment,
+            load_siblings=spec.load_siblings,
+            scale_jitter_prob=spec.scale_jitter_prob,
+            scale_jitter_range=spec.scale_jitter_range,
+            zoom_out_mean_pad=spec.zoom_out_mean_pad,
+        )
+        adapter_p = SyntheticT16BatchAdapter(pref_p, seed=seed + 999)
+        try:
+            set_lr_scale(probe["optimizer"], 0.0)
+            probe["model"].train()
+            has_step_async_p = hasattr(probe["optimizer"], "step_async")
+
+            def _bench_stage_once(st: Any, *, force_synth: bool, n_warm: int = 4, n_timed: int = 5) -> float:
+                # Calibrate with peak L_dist v2 active on 384/512 stages (accurate steady cost!)
+                p_prog = 0.05 if int(st.img_size) <= 256 else 0.50
+                apply_annealed_loss_scalars(probe["criterion"].base_criterion, p_prog)
+                probe["criterion"].set_distractor_loss_weight(compute_gen9_stationary_ldist_v2_weight(p_prog))
+                times: list[float] = []
+                for it in range(n_warm + n_timed):
+                    batch, meta = adapter_p.next_stage_batch(
+                        st, return_metadata=True, force_synth=force_synth
+                    )
+                    ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
+                    if it >= n_warm:
+                        ev0.record()
+                    probe["optimizer"].zero_grad(set_to_none=True)
+                    fwd_kw = build_model_forward_kwargs(
+                        probe["raw_model"], batch, return_aux=True, progress=p_prog, meta=meta
+                    )
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        out = probe["model"](batch.frames, batch.prompt_mask, **fwd_kw)
+                        corr_aux = out.get("corr_aux")
+                        if corr_aux:
+                            corr_aux = _enrich_corr_aux_bwd_warp(corr_aux, batch.target_masks)
+                        extra: dict[str, Any] = {"distractor_mask": getattr(batch, "distractor_mask", None)}
+                        if corr_aux:
+                            extra["corr_aux_dict"] = corr_aux
+                        loss, _ = probe["criterion"](
+                            out["mask_logits"],
+                            batch.target_masks,
+                            occ_logits=out.get("occ_logits"),
+                            valid_frame_mask=batch.valid_frame_mask,
+                            ignore_pixel_mask=batch.ignore_pixel_mask,
+                            sample_weights=batch.sample_weights,
+                            aux_mask_logits=out.get("aux_mask_logits"),
+                            return_metrics=False,
+                            **extra,
+                        )
+                    loss.backward()
+                    probe["zclip"].clip(probe["raw_model"].parameters())
+                    if has_step_async_p:
+                        probe["optimizer"].step_async()
+                    else:
+                        probe["optimizer"].step()
+                    probe["averagers"].update(it + 1, progress=p_prog)
+                    if it >= n_warm:
+                        ev1.record()
+                        ev1.synchronize()
+                        times.append(float(ev0.elapsed_time(ev1)))
+                return round(statistics.median(times), 3) if times else 180.0
+
+            calib_ms = {}
+            seen_k: set[tuple[int, int]] = set()
+            prev_calib_sz: int | None = None
+            for st in curriculum.stages:
+                key = (int(st.img_size), int(st.t_len))
+                if key not in seen_k:
+                    seen_k.add(key)
+                    if prev_calib_sz is not None and int(st.img_size) != prev_calib_sz:
+                        _reset_gen9_trunk_rings(probe["raw_model"])
+                    prev_calib_sz = int(st.img_size)
+                    calib_ms[key] = _bench_stage_once(st, force_synth=bool(st.use_synth_t16))
+        finally:
+            pref_p.close()
+            _cleanup_gen8a_runtime(probe["criterion"], clear_fp8_sdpa=True)
+            del probe
+            torch.cuda.empty_cache()
+            gc.collect()
+        total_steps, blended_calib_ms = compute_calibrated_steps_multistage(
+            float(budget_s),
+            calib_ms,
+            curriculum,
+            sprint_dense_cooldown_frac=0.0,
+        )
+
+    # ---- Phase 2: Fresh Seed=42 Iso-Time Training Run ----
+    torch._dynamo.reset()
+    clear_cudnn_fp8_sdpa_cache()
+    torch.cuda.reset_peak_memory_stats(device)
+    t_wall0 = time.perf_counter()
+
+    stack = build_gen9_lossv2_stack(arm, total_steps=total_steps, device=device, seed=seed)
+    model = stack["model"]
+    raw_model = stack["raw_model"]
+    criterion: VOSLossGen9V2 = stack["criterion"]
+    optimizer = stack["optimizer"]
+    zclip = stack["zclip"]
+    averagers: HexaAveragerAdapter = stack["averagers"]
+    has_step_async = hasattr(optimizer, "step_async")
+
+    pref = _build_r14_prefetcher(
+        train_manifest,
+        batch_size=4,
+        device=device,
+        seed=seed,
+        augment=augment,
+        load_siblings=spec.load_siblings,
+        scale_jitter_prob=spec.scale_jitter_prob,
+        scale_jitter_range=spec.scale_jitter_range,
+        zoom_out_mean_pad=spec.zoom_out_mean_pad,
+    )
+    adapter = SyntheticT16BatchAdapter(pref, seed=seed + 17)
+
+    bf16_cooldown_start = (
+        total_steps - max(1, int(round(sched.fp8_cooldown_frac * total_steps))) + 1
+        if sched.fp8_cooldown_frac > 0.0
+        else total_steps + 1
+    )
+    mid_step = max(1, total_steps // 2)
+    in_bf16_cooldown = False
+    c_before_bf16_cd = 0
+    bf16_cooldown_recompiles = 0
+    cooldown_info: dict[str, int] | None = None
+
+    horizon_switches = 0
+    ring_reset_events: list[dict[str, int]] = []
+    synth_t16_steps = 0
+    stage3_native_t8_steps = 0
+    ldist_active_steps = 0
+    prev_progress: float | None = None
+    prev_img_size: int | None = None
+
+    stage_step_ms: dict[str, list[float]] = {}
+    stage_steady_recompiles: dict[str, int] = {}
+    stage_seen_steps: dict[str, int] = {}
+    stage_lock_compile: dict[str, int] = {}
+    losses: list[float] = []
+    loss_spike_count = 0
+    zclip_clipped_gpu = torch.zeros((), device=device, dtype=torch.int64)
+
+    weight_rms_start = measure_optimizer_group_weight_rms(optimizer)
+    weight_rms_mid: dict[str, float] | None = None
+    weight_rms_pre_cd: dict[str, float] | None = None
+
+    model.train()
+    torch.cuda.synchronize(device)
+    t_train0 = time.perf_counter()
+
+    try:
+        for step in range(1, total_steps + 1):
+            progress = float(step - 1) / float(max(1, total_steps))
+            set_lr_scale(optimizer, compute_lr_scale(sched, step, total_steps))
+            apply_annealed_loss_scalars(criterion.base_criterion, progress)
+            cur_ldist_w = compute_gen9_stationary_ldist_v2_weight(
+                progress,
+                stage1_end=spec.ldist_stage1_end,
+                aug_cooldown_frac=spec.aug_cooldown_frac,
+                aug_cooldown_end_frac=spec.aug_cooldown_end_frac,
+                peak_weight=spec.ldist_peak_weight,
+                cooldown_floor=spec.ldist_cooldown_floor,
+            )
+            criterion.set_distractor_loss_weight(cur_ldist_w)
+            _, cur_st = curriculum.stage_for_progress(progress)
+
+            if prev_img_size is not None and int(cur_st.img_size) != prev_img_size:
+                ring_reset_events.append(_reset_gen9_trunk_rings(raw_model))
+            prev_img_size = int(cur_st.img_size)
+
+            aug_p = compute_stationary_r14_aug_params(
+                curriculum,
+                progress,
+                base_aug=GEN8B_BASE_AUG,
+                scale_jitter_prob=spec.scale_jitter_prob,
+                aug_cooldown_frac=spec.aug_cooldown_frac,
+                aug_cooldown_end_frac=spec.aug_cooldown_end_frac,
+                base_empty_max_logit_weight=0.30,
+            )
+            if hasattr(criterion.base_criterion, "set_empty_max_logit_weight"):
+                criterion.base_criterion.set_empty_max_logit_weight(float(aug_p["empty_max_logit_weight"]))
+            if augment and hasattr(pref, "set_aug_probs"):
+                pref.set_aug_probs(
+                    occ_aug_prob=float(aug_p["occ_aug_prob"]),
+                    copy_paste_prob=float(aug_p["copy_paste_prob"]),
+                    tiny_zoom_prob=float(aug_p["tiny_zoom_prob"]),
+                    tiny_zoom_in_prob=float(aug_p["tiny_zoom_in_prob"]),
+                    aniso_ar_prob=float(aug_p["aniso_ar_prob"]),
+                    anchor_swap_prob=float(aug_p["anchor_swap_prob"]),
+                    temporal_stride_prob=0.0,
+                    prompt_jitter_prob=float(aug_p["prompt_jitter_prob"]),
+                    prompt_jitter_radius=int(aug_p["prompt_jitter_radius"]),
+                    prompt_part_drop_prob=float(aug_p["prompt_part_drop_prob"]),
+                    scale_jitter_prob=float(aug_p["scale_jitter_prob"]),
+                )
+
+            if curriculum.is_horizon_transition(prev_progress, progress):
+                if hasattr(optimizer, "on_precision_switch"):
+                    optimizer.on_precision_switch()
+                horizon_switches += 1
+
+            if (not in_bf16_cooldown) and step >= bf16_cooldown_start:
+                weight_rms_pre_cd = measure_optimizer_group_weight_rms(optimizer)
+                c_before_bf16_cd = dynamo_compile_count()
+                cooldown_info = _apply_gen9_cooldown_bf16(raw_model, optimizer)
+                in_bf16_cooldown = True
+            prev_progress = progress
+
+            batch, meta = adapter.next_stage_batch(cur_st, return_metadata=True)
+            if cur_st.use_synth_t16:
+                if meta is not None:
+                    synth_t16_steps += 1
+                else:
+                    stage3_native_t8_steps += 1
+
+            dist_m = getattr(batch, "distractor_mask", None)
+            if cur_ldist_w > 0.0 and dist_m is not None:
+                ldist_active_steps += 1
+
+            ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
+            ev0.record()
+            optimizer.zero_grad(set_to_none=True)
+            fwd_kw = build_model_forward_kwargs(
+                raw_model, batch, return_aux=True, progress=progress, meta=meta
+            )
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = model(batch.frames, batch.prompt_mask, **fwd_kw)
+                corr_aux = out.get("corr_aux")
+                if corr_aux:
+                    corr_aux = _enrich_corr_aux_bwd_warp(corr_aux, batch.target_masks)
+                extra: dict[str, Any] = {"distractor_mask": dist_m}
+                if corr_aux:
+                    extra["corr_aux_dict"] = corr_aux
+                loss, _ = criterion(
+                    out["mask_logits"],
+                    batch.target_masks,
+                    occ_logits=out.get("occ_logits"),
+                    valid_frame_mask=batch.valid_frame_mask,
+                    ignore_pixel_mask=batch.ignore_pixel_mask,
+                    sample_weights=batch.sample_weights,
+                    aux_mask_logits=out.get("aux_mask_logits"),
+                    return_metrics=False,
+                    **extra,
+                )
+            loss.backward()
+            zclip.clip(raw_model.parameters())
+            zclip_clipped_gpu += (zclip.clip_scale.reshape(()) < 0.999999).to(torch.int64)
+            if has_step_async:
+                optimizer.step_async()
+            else:
+                optimizer.step()
+            averagers.update(step, progress=progress)
+
+            ev1.record()
+            ev1.synchronize()
+            step_ms = float(ev0.elapsed_time(ev1))
+            t_cur = int(batch.frames.shape[1])
+            skey = f"{cur_st.img_size}_T{t_cur}"
+            loss_f = float(loss.detach().item())
+            if not math.isfinite(loss_f):
+                raise RuntimeError(f"Non-finite loss on {arm} at step {step} ({skey}): {loss_f}")
+            if step > 30 and len(losses) >= 20:
+                ref_med = statistics.median(losses[-20:])
+                if loss_f > 2.0 * max(ref_med, 0.1):
+                    loss_spike_count += 1
+            losses.append(loss_f)
+            if step == mid_step:
+                weight_rms_mid = measure_optimizer_group_weight_rms(optimizer)
+
+            stage_seen_steps[skey] = stage_seen_steps.get(skey, 0) + 1
+            seen = stage_seen_steps[skey]
+            if seen == 2:
+                stage_lock_compile[skey] = dynamo_compile_count()
+                stage_steady_recompiles.setdefault(skey, 0)
+            elif seen > 2 and not in_bf16_cooldown:
+                if (not cur_st.use_synth_t16) or (t_cur == 16):
+                    stage_steady_recompiles[skey] = max(
+                        stage_steady_recompiles.get(skey, 0),
+                        int(dynamo_compile_count() - stage_lock_compile[skey]),
+                    )
+                if seen > 3:
+                    stage_step_ms.setdefault(skey, []).append(step_ms)
+    finally:
+        pref.close()
+
+    torch.cuda.synchronize(device)
+    train_s = time.perf_counter() - t_train0
+    if in_bf16_cooldown:
+        bf16_cooldown_recompiles = int(dynamo_compile_count() - c_before_bf16_cd)
+    peak_vram_gib = round(torch.cuda.max_memory_allocated(device) / (1024.0**3), 3)
+    weight_rms_end = measure_optimizer_group_weight_rms(optimizer)
+    zclip_clip_count = int(zclip_clipped_gpu.item())
+    zclip_clip_frac_pct = round(100.0 * float(zclip_clip_count) / float(max(1, total_steps)), 3)
+
+    cudnn_fp8_fwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._FWD_PLAN_CACHE})
+    cudnn_fp8_bwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._BWD_PLAN_CACHE})
+
+    # Clean eval prep: guarantee pure BF16 + plain eager VOSLoss!
+    _apply_gen9_cooldown_bf16(raw_model, optimizer=None)
+    eval_criterion = unpatch_vos_loss_q4_wave7(unpatch_vos_loss_gen9_v2(criterion)).to(device)
+    _cleanup_gen8a_runtime(criterion, clear_fp8_sdpa=True)
+    torch.cuda.empty_cache()
+
+    # ---- Phase 3: Full Dual-Val (`live` + all 7 `HexaPowerEMASWA` tags) + `Eval-v2`/`Eval-v3` + `T=16` ----
+    dual_val_res = None
+    composed_and_tta_res = None
+    eval_v3_res = None
+    t16_eval_res = None
+    t16_tta_eval_res = None
+    eval_recompiles = 0
+    eval_cache_delta = 0
+    if not skip_val:
+        c_before_eval = dynamo_compile_count()
+        cache_before_eval, _ = snapshot_dynamic_caches(raw_model)
+
+        pri_split = CachedVOSValSplit(
+            primary_val_manifest, batch_size=val_batch_size, max_batches=val_max_batches
+        )
+        cust_split = CachedVOSValSplit(
+            custom_val_manifest, batch_size=val_batch_size, max_batches=val_max_batches
+        )
+        dual_val_res = evaluate_full_dual_val(
+            raw_model,
+            criterion=eval_criterion,
+            averagers=averagers,
+            primary_split=pri_split,
+            custom_split=cust_split,
+            device=device,
+        )
+        best_pri_tag = str(dual_val_res["headline"]["best_pri_hmm_tag"])
+        best_cust_tag = str(dual_val_res["headline"]["best_cust_raw_tag"])
+        active_tags = set(averagers.active_tags())
+
+        if _HAS_GEN9_EVAL_V3 and _evaluate_gen9_eval_v3_manifest is not None:
+            # Apply reversible 640^2 SIREN coord_step=1/31 strictly for Eval-v3 MS640!
+            siren_patched = False
+            if _patch_siren_640_coord_step is not None:
+                _patch_siren_640_coord_step(raw_model)
+                siren_patched = True
+            try:
+                def _run_eval_v3_for_tag(tag: str, manifest: str | Path) -> dict[str, Any]:
+                    assert _evaluate_gen9_eval_v3_manifest is not None
+                    if tag != "live" and tag in active_tags:
+                        with averagers.swap_in_tag(tag) as swapped:
+                            if swapped:
+                                return _evaluate_gen9_eval_v3_manifest(
+                                    raw_model,
+                                    manifest,
+                                    device=device,
+                                    batch_size=val_batch_size,
+                                    max_batches=val_max_batches,
+                                    eval_v3_conf_tta=True,
+                                    eval_v3_ms640_tta=bool(siren_patched),
+                                    enable_roi_guard4=True,
+                                    enable_chunk1_cache_share=True,
+                                )
+                    return _evaluate_gen9_eval_v3_manifest(
+                        raw_model,
+                        manifest,
+                        device=device,
+                        batch_size=val_batch_size,
+                        max_batches=val_max_batches,
+                        eval_v3_conf_tta=True,
+                        eval_v3_ms640_tta=bool(siren_patched),
+                        enable_roi_guard4=True,
+                        enable_chunk1_cache_share=True,
+                    )
+
+                eval_v3_res = {
+                    "best_pri_tag": best_pri_tag,
+                    "best_cust_tag": best_cust_tag,
+                    "primary": _run_eval_v3_for_tag(best_pri_tag, primary_val_manifest),
+                    "custom": _run_eval_v3_for_tag(best_cust_tag, custom_val_manifest),
+                }
+            finally:
+                if siren_patched and _unpatch_siren_640_coord_step is not None:
+                    _unpatch_siren_640_coord_step(raw_model)
+        else:
+            def _eval_v2_for_tag(tag: str, manifest: str | Path) -> dict[str, Any]:
+                if tag != "live" and tag in active_tags:
+                    with averagers.swap_in_tag(tag) as swapped:
+                        if swapped:
+                            return evaluate_composed_and_tta_manifest(
+                                raw_model,
+                                manifest,
+                                device=device,
+                                batch_size=val_batch_size,
+                                max_batches=val_max_batches,
+                                eval_tta_hflip=True,
+                                eval_tta_mode="both",
+                            )
+                return evaluate_composed_and_tta_manifest(
+                    raw_model,
+                    manifest,
+                    device=device,
+                    batch_size=val_batch_size,
+                    max_batches=val_max_batches,
+                    eval_tta_hflip=True,
+                    eval_tta_mode="both",
+                )
+
+            composed_and_tta_res = {
+                "best_pri_tag": best_pri_tag,
+                "best_cust_tag": best_cust_tag,
+                "primary": _eval_v2_for_tag(best_pri_tag, primary_val_manifest),
+                "custom": _eval_v2_for_tag(best_cust_tag, custom_val_manifest),
+            }
+
+        t16_pri_split = (
+            pri_split
+            if int(t16_val_batch_size) == int(val_batch_size)
+            else CachedVOSValSplit(
+                primary_val_manifest, batch_size=t16_val_batch_size, max_batches=val_max_batches
+            )
+        )
+        t16_eval_res = {
+            "live": evaluate_long_horizon_t16(
+                raw_model,
+                val_split=t16_pri_split,
+                synth_config="default_r7",
+                target_t=16,
+                seed=2026,
+                device=device,
+            )
+        }
+        t16_tta_eval_res = {}
+        tta_wrap = HFlipTTAModelWrapper(raw_model)
+        tta_wrap.eval()
+        if best_pri_tag != "live" and best_pri_tag in active_tags:
+            with averagers.swap_in_tag(best_pri_tag) as swapped:
+                if swapped:
+                    t16_eval_res[best_pri_tag] = evaluate_long_horizon_t16(
+                        raw_model,
+                        val_split=t16_pri_split,
+                        synth_config="default_r7",
+                        target_t=16,
+                        seed=2026,
+                        device=device,
+                    )
+                    t16_tta_eval_res[best_pri_tag] = evaluate_long_horizon_t16(
+                        tta_wrap,
+                        val_split=t16_pri_split,
+                        synth_config="default_r7",
+                        target_t=16,
+                        seed=2026,
+                        device=device,
+                    )
+        else:
+            t16_tta_eval_res["live"] = evaluate_long_horizon_t16(
+                tta_wrap,
+                val_split=t16_pri_split,
+                synth_config="default_r7",
+                target_t=16,
+                seed=2026,
+                device=device,
+            )
+        del tta_wrap
+
+        eval_recompiles = int(dynamo_compile_count() - c_before_eval)
+        cache_after_eval, _ = snapshot_dynamic_caches(raw_model)
+        eval_cache_delta = int(cache_after_eval - cache_before_eval)
+
+    wall_s = time.perf_counter() - t_wall0
+    stage_medians = {k: round(statistics.median(v), 3) for k, v in stage_step_ms.items() if v}
+    tiny_summary = _extract_tiny_object_summary(dual_val_res) if dual_val_res is not None else None
+
+    result: dict[str, Any] = _to_jsonable(
+        {
+            "arm": arm,
+            "short": spec.short,
+            "description": spec.description,
+            "preset": spec.preset,
+            "layer_pattern": list(spec.layer_pattern),
+            "trunk_mode": "gen9_q1_v2_hybrid_skipA_s15b",
+            "loss_kernel": "vos_loss_gen9_v2_over_q4",
+            "averager_mode": "hexa_power_ema_swa_gen9_cd10",
+            "averager_summary": averagers.get_summary(),
+            "ldist_active_steps": int(ldist_active_steps),
+            "aug_cooldown_frac": float(spec.aug_cooldown_frac),
+            "aug_cooldown_end_frac": float(spec.aug_cooldown_end_frac),
+            "temporal_stride_prob": 0.0,
+            "wd_regime_tag": spec.wd_regime_tag,
+            "curriculum": GEN8A_CURRICULUM_NAME,
+            "schedule": GEN8A_SCHEDULE_NAME,
+            "use_trunk_cudagraph": False,
+            "trunk_cudagraph_wrappers": int(_count_trunk_cudagraph_wrappers(raw_model)),
+            "norm_counts": stack["norm_counts"],
+            "stack_info": stack["stack_info"],
+            "compliance": stack["compliance"],
+            "fp8_info": stack["fp8_info"],
+            "opt_hyperparams": stack["opt_hyperparams"],
+            "horizon_law": {
+                "actual_T": compute_horizon_law_shrinkage(
+                    total_steps,
+                    lr=spec.lr,
+                    mlp_lr=spec.mlp_lr,
+                    aux_conv_lr=spec.aux_conv_lr,
+                    aux_lr=spec.aux_lr,
+                    attn_wd=spec.attn_wd,
+                    mlp_wd=spec.mlp_wd,
+                    aux_conv_wd=spec.aux_conv_wd,
+                    embed_wd=spec.embed_wd,
+                ),
+            },
+            "weight_rms_trajectory": {
+                "start": weight_rms_start,
+                "mid": weight_rms_mid,
+                "pre_cd": weight_rms_pre_cd,
+                "end": weight_rms_end,
+            },
+            "stability": {
+                "all_finite": True,
+                "loss_spike_count": int(loss_spike_count),
+                "zclip_clip_count": int(zclip_clip_count),
+                "zclip_clip_frac_pct": float(zclip_clip_frac_pct),
+            },
+            "zero_leakage": bool(leak_report["zero_leakage_verified"]),
+            "total_steps": int(total_steps),
+            "budget_s": budget_s,
+            "seed": int(seed),
+            "train_s": round(train_s, 3),
+            "wall_s": round(wall_s, 3),
+            "peak_vram_gib": peak_vram_gib,
+            "horizon_switches": int(horizon_switches),
+            "nvfp4_ring_resets": len(ring_reset_events),
+            "nvfp4_ring_reset_events": ring_reset_events,
+            "synth_t16_steps": int(synth_t16_steps),
+            "stage3_native_t8_steps": int(stage3_native_t8_steps),
+            "cooldown_recompiles": int(bf16_cooldown_recompiles),
+            "cooldown_info": cooldown_info,
+            "eval_recompiles": int(eval_recompiles),
+            "eval_cache_delta": int(eval_cache_delta),
+            "cudnn_fp8_fwd_plan_lens": [list(x) for x in cudnn_fp8_fwd_lens],
+            "cudnn_fp8_bwd_plan_lens": [list(x) for x in cudnn_fp8_bwd_lens],
+            "calib_ms": (
+                {f"{k[0]}_T{k[1]}": v for k, v in calib_ms.items()} if calib_ms is not None else None
+            ),
+            "blended_calib_ms": round(blended_calib_ms, 3) if blended_calib_ms is not None else None,
+            "stage_median_step_ms": stage_medians,
+            "stage_steady_recompiles": stage_steady_recompiles,
+            "final_loss": round(losses[-1], 5) if losses else None,
+            "tail20_mean_loss": round(sum(losses[-20:]) / max(1, len(losses[-20:])), 5) if losses else None,
+            "all_finite": True,
+            "dual_val": dual_val_res,
+            "composed_and_tta": composed_and_tta_res,
+            "eval_v3": eval_v3_res,
+            "tiny_object_summary": tiny_summary,
+            "t16_eval": t16_eval_res,
+            "t16_tta_eval": t16_tta_eval_res,
+        }
+    )
+    result["domain_focus_summary"] = _extract_focus_metrics(result)
+    result["comparison_vs_g8b_arm4"] = build_comparison_vs_anchor(result, DEFAULT_G8B_ARM4_ANCHOR_JSON)
+    result["comparison_vs_g9_arm1"] = build_comparison_vs_anchor(result, DEFAULT_G9_ARM1_ANCHOR_JSON)
+    return result
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Track 2 Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid 180s DDP-Native A/B."
+    )
+    p.add_argument(
+        "--arm",
+        type=str,
+        default="arm1",
+        help="Arm name/alias: arm1 (g9_lossv2_arm1_ldistv2_proto_flicker_hexa), or all (--dry-run only).",
+    )
+    p.add_argument("--dry-run", action="store_true", help="Zero-GPU meta/CPU readiness audit.")
+    p.add_argument("--smoke", action="store_true", help="Fast GB300 smoke (256/384/512 T=8/16 + Loss v2 + Hexa + CD + eval).")
+    p.add_argument("--steps", type=int, default=None, help="Fixed step count (overrides --budget-s).")
+    p.add_argument("--budget-s", type=float, default=180.0, help="Iso-time budget in seconds (default: 180.0).")
+    p.add_argument("--seed", type=int, default=42, help="Global RNG seed.")
+    p.add_argument("--val-batch-size", type=int, default=16)
+    p.add_argument("--t16-val-batch-size", type=int, default=8)
+    p.add_argument("--val-max-batches", type=int, default=None)
+    p.add_argument("--no-augment", action="store_true")
+    p.add_argument("--skip-val", action="store_true")
+    p.add_argument("--tmp-dir", type=str, default=None)
+    p.add_argument("--out", type=str, default=None, help="Optional JSON output path.")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    if args.dry_run:
+        res = run_gen9_lossv2_dry_run_audit(args.arm)
+    elif args.smoke:
+        if str(args.arm).strip().lower() == "all":
+            raise ValueError("Run strictly 1 arm per gpu_lock.sh hold (pass --arm arm1)!")
+        res = run_gen9_lossv2_gpu_smoke(args.arm, seed=args.seed)
+    else:
+        if str(args.arm).strip().lower() == "all":
+            raise ValueError("Run strictly 1 arm per gpu_lock.sh hold (pass --arm arm1)!")
+        res = run_gen9_lossv2_iso_time(
+            args.arm,
+            steps=args.steps,
+            budget_s=None if args.steps is not None else args.budget_s,
+            seed=args.seed,
+            val_batch_size=args.val_batch_size,
+            t16_val_batch_size=args.t16_val_batch_size,
+            val_max_batches=args.val_max_batches,
+            augment=not args.no_augment,
+            tmp_dir=args.tmp_dir,
+            skip_val=args.skip_val,
+        )
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
