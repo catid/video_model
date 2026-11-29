@@ -1278,3 +1278,139 @@ def test_sobel_s4_pixelshuffle4x_gn_step0_identity_and_odd_aspect() -> None:
     assert not missing, f"SobelS4PixelShuffle4x missing grads: {missing}"
     assert f4.grad is not None and f_s2.grad is not None
 
+
+def test_gen7b_two_monster_presets_budget_sharding_gn_and_debug_twins() -> None:
+    """Verify both new Gen 7B ~396M presets (PS4x+IC2-DeVOS & ult3 2H2G4A+PS4x), strictly orig GN, 48/48 [6]*8."""
+    from second_opt.distributed import build_sharding_plan
+    from second_opt.vos.fused_gn_gelu import set_fused_gn_gelu_enabled
+
+    specs = [
+        ("corrgdn2_3to1_asym_mfbank_ps4x_ic2_2048_l8", ("H", "G", "G", "A", "H", "G", "G", "A"), True, True),
+        ("corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8", ("H", "G", "A", "A", "H", "G", "A", "A"), False, False),
+    ]
+    for name, exp_pat, exp_devos, exp_ic2 in specs:
+        m = build_vos_model(name)
+        part = partition_vos_model(m)
+        tot_m = sum(p.numel() for p in m.parameters()) / 1e6
+        assert 394.0 <= tot_m <= 400.0, f"{name}: {tot_m:.2f}M outside 394-400M budget"
+        assert m.config.family == "corr_gdn2_v3"
+        assert m.config.layer_pattern == exp_pat
+        assert m.config.stem_norm == "gn"
+        assert m.config.asym_kv_pool is True and m.config.asym_kv_min_hw == 24
+        assert m.config.two_tap_decoder is True and m.config.use_pixelshuffle_4x is True
+        assert m.config.use_devos_skip is exp_devos and m.config.use_iter_corr_2pass is exp_ic2
+        assert m.config.num_registers + m.config.delta_num_anchors == 8
+        assert not [mn for mn, mod in m.named_modules() if isinstance(mod, vos_models.RMSNorm2D)]
+        assert sum(1 for mod in m.modules() if isinstance(mod, torch.nn.GroupNorm)) >= 16
+        assert len(part.matrix_params) == 48
+        plan = build_sharding_plan(part.matrix_params, rank=0, world_size=8)
+        assert plan.is_uniform_numel() and [len(s) for s in plan.specs_by_rank] == [6] * 8
+        assert m.tap_indices == [3, 7]
+        pre_ids = {n: id(p) for n, p in m.named_parameters()}
+        m.enable_channels_last_conv()
+        assert set_fused_gn_gelu_enabled(m, True) >= 10
+        assert pre_ids == {n: id(p) for n, p in m.named_parameters()}
+
+    dev = _device()
+    for dp in ("debug_corrgdn2_3to1_asym_mfbank_ps4x_ic2", "debug_corrgdn2_2h2g4a_asym_mfbank_ps4x"):
+        torch.manual_seed(735)
+        dm = build_vos_model(dp, t_len=4, img_size=64).to(dev)
+        assert not [mn for mn, mod in dm.named_modules() if isinstance(mod, vos_models.RMSNorm2D)]
+        frames = torch.randn(2, 4, 3, 64, 64, device=dev)
+        prompt = (torch.rand(2, 1, 64, 64, device=dev) > 0.8).float()
+        out = dm(frames, prompt, return_aux=True)
+        loss = out["mask_logits"].float().square().mean() + out["occ_logits"].float().square().mean()
+        for a in out.get("aux_mask_logits", []):
+            loss = loss + 0.1 * a.float().square().mean()
+        if "pass1_mask_logits_s4" in out:
+            loss = loss + 0.1 * out["pass1_mask_logits_s4"].float().square().mean()
+        if "unc_logits" in out:
+            loss = loss + 0.1 * out["unc_logits"].float().square().mean()
+        loss.backward()
+        missing = [n for n, p in dm.named_parameters() if p.grad is None]
+        assert not missing, f"{dp}: missing grads {missing}"
+        bad = [n for n, p in dm.named_parameters() if not torch.isfinite(p.grad).all()]
+        assert not bad, f"{dp}: non-finite grads {bad}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Gen 7B 512^2 NVFP4+S9 verification")
+@pytest.mark.parametrize(
+    "preset",
+    [
+        "corrgdn2_3to1_asym_mfbank_ps4x_ic2_2048_l8",
+        "corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8",
+    ],
+)
+def test_gen7b_two_monster_presets_512_compiled_nvfp4_s9_fp8_sdpa_and_cooldown(preset: str) -> None:
+    """Verify both Gen 7B ~396M presets with S9 fused_gn_gelu + NVFP4[0..6] + FP8 SDPA(allow_asym_t8) + BF16 CD + eval."""
+    from second_opt.vos.attention_3d import enable_cudnn_fp8_sdpa, is_cudnn_fp8_sdpa_available
+    from second_opt.vos.fp8_linear import FP8Config, replace_linear_with_fp8, set_fp8_enabled
+    from second_opt.vos.nvfp4_mlp import enable_nvfp4_mlp, is_nvfp4_available, seed_nvfp4_sr_rank
+    from second_opt.vos.regional_compile import apply_regional_compile, eval_eager_guard
+
+    dev = torch.device("cuda")
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    m = build_vos_model(preset, t_len=8, img_size=512).to(dev)
+    m.enable_channels_last_conv()
+    replace_linear_with_fp8(
+        m, FP8Config(recipe="mxfp8", min_in_features=1024, min_dim=1024, min_m=2048, fp8_eval=False)
+    )
+    if is_nvfp4_available(dev):
+        seed_nvfp4_sr_rank(0, 42)
+        st = enable_nvfp4_mlp(m, skip_last_n_blocks=1, min_m=10000)
+        assert st["enabled"] == 7 and st["skipped_blocks"] == [7]
+    if is_cudnn_fp8_sdpa_available(dev):
+        enable_cudnn_fp8_sdpa(m, True, allow_asym_t8=True)
+    # Pre-warm fused_gn_gelu & nvfp4_mlp lazy globals before fullgraph regional_compile
+    vos_models._get_fused_gn()
+    vos_models._get_nvfp4_mlp()
+    m = apply_regional_compile(m, criterion=None, mode="default", patch_1x1_channels_last=True, fullgraph=True)
+
+    # B=2 T=8 @ 512^2 -> M=16,400 >= 10,000 -> exercises NVFP4[0..6] + MXFP8 blk7 + S9 fused_gn_gelu + FP8 SDPA!
+    frames = torch.randn(2, 8, 3, 512, 512, device=dev, dtype=torch.bfloat16)
+    prompt = (torch.rand(2, 1, 512, 512, device=dev) > 0.85).float()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out = m(frames, prompt, return_aux=True)
+        loss = out["mask_logits"].float().square().mean() + out["occ_logits"].float().square().mean()
+        for a in out.get("aux_mask_logits", []):
+            loss = loss + 0.1 * a.float().square().mean()
+        if "pass1_mask_logits_s4" in out:
+            loss = loss + 0.1 * out["pass1_mask_logits_s4"].float().square().mean()
+        if "unc_logits" in out:
+            loss = loss + 0.1 * out["unc_logits"].float().square().mean()
+    loss.backward()
+    assert torch.isfinite(loss).all()
+    missing = [n for n, p in m.named_parameters() if p.grad is None]
+    assert not missing, f"{preset}: missing grads {missing}"
+    bad = [n for n, p in m.named_parameters() if not torch.isfinite(p.grad).all()]
+    assert not bad, f"{preset}: non-finite grads {bad[:5]}"
+    mismatches = [
+        (n, list(p.stride()), list(p.grad.stride()))
+        for n, p in m.named_parameters()
+        if p.ndim == 4 and p.stride() != p.grad.stride()
+    ]
+    assert not mismatches, f"{preset}: 4D stride mismatches {mismatches}"
+
+    # Step-90% BF16 cooldown via set_fp8_enabled(m, False)
+    m.zero_grad(set_to_none=True)
+    set_fp8_enabled(m, False)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_cd = m(frames, prompt, return_aux=True)
+        loss_cd = out_cd["mask_logits"].float().square().mean() + out_cd["occ_logits"].float().square().mean()
+    loss_cd.backward()
+    assert torch.isfinite(loss_cd).all()
+
+    # Variable aspect eval (384x512) under eval_eager_guard
+    m.eval()
+    with torch.no_grad(), eval_eager_guard(m), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        ev = m(
+            torch.randn(1, 4, 3, 384, 512, device=dev, dtype=torch.bfloat16),
+            (torch.rand(1, 1, 384, 512, device=dev) > 0.8).float(),
+        )
+        assert ev["mask_logits"].shape == (1, 4, 1, 384, 512) and torch.isfinite(ev["mask_logits"]).all()
+
+    del m
+    torch.cuda.empty_cache()
+
+

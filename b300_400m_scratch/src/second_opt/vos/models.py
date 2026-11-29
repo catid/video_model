@@ -97,6 +97,42 @@ def _get_fp8_fused() -> Any:
     return _FP8_FUSED_MOD
 
 
+# Optional Gen 7B P1-K6 lossless fused GroupNorm(+GELU) & DeVOS deformable sampler (`fused_gn_gelu.py`).
+_FUSED_GN_MOD: Any = None
+_FUSED_GN_CHECKED: bool = False
+
+
+def _get_fused_gn() -> Any:
+    global _FUSED_GN_MOD, _FUSED_GN_CHECKED
+    if not _FUSED_GN_CHECKED:
+        try:
+            from second_opt.vos import fused_gn_gelu as _fgn  # type: ignore[import-not-found]
+
+            _FUSED_GN_MOD = _fgn
+        except Exception:
+            _FUSED_GN_MOD = None
+        _FUSED_GN_CHECKED = True
+    return _FUSED_GN_MOD
+
+
+# Optional Gen 7B zero-subclass Blackwell NVFP4[0..6] MLPs (`nvfp4_mlp.py`).
+_NVFP4_MLP_MOD: Any = None
+_NVFP4_MLP_CHECKED: bool = False
+
+
+def _get_nvfp4_mlp() -> Any:
+    global _NVFP4_MLP_MOD, _NVFP4_MLP_CHECKED
+    if not _NVFP4_MLP_CHECKED:
+        try:
+            from second_opt.vos import nvfp4_mlp as _nv4  # type: ignore[import-not-found]
+
+            _NVFP4_MLP_MOD = _nv4
+        except Exception:
+            _NVFP4_MLP_MOD = None
+        _NVFP4_MLP_CHECKED = True
+    return _NVFP4_MLP_MOD
+
+
 def _autocast_compute_dtype(x: torch.Tensor) -> torch.dtype:
     """Return active CUDA autocast dtype (e.g. bf16) so custom Triton kernels never fall back to slow IEEE FP32
     when upstream GroupNorm (`ConvGNAct`) promotes activations to FP32!
@@ -2288,6 +2324,109 @@ VOS_PRESETS: dict[str, dict[str, Any]] = {
         two_tap_decoder=True,
         use_pixelshuffle_4x=True,
     ),
+    # Gen 7B Monster ~396M Presets (strictly orig GN, 48/48 Tier-1, 1.0000x [6]*8 ZeRO-1)
+    "corrgdn2_3to1_asym_mfbank_ps4x_ic2_2048_l8": dict(
+        family="corr_gdn2_v3",
+        d_model=2048,
+        n_layers=8,
+        d_ff=7680,
+        mlp_type="relu2",
+        head_dim=128,
+        layer_pattern=("H", "G", "G", "A", "H", "G", "G", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=256,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=192,
+        corr_out_dim=256,
+        corr_mid_dim=192,
+        corr_mid_out_dim=256,
+        corr_radius=3,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=False,
+        use_sobel_boundary=False,
+        use_s8_aux=False,
+        use_mhc2=False,
+        use_mf_bank=True,
+        mf_bank_dim=128,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        asym_kv_min_hw=24,
+        use_m3=False,
+        two_tap_decoder=True,
+        use_pixelshuffle_4x=True,
+        use_devos_skip=True,
+        devos_n_points=4,
+        devos_max_offset_px=8.0,
+        use_iter_corr_2pass=True,
+        iter_corr_dim=64,
+        iter_corr_radius=2,
+    ),
+    "corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8": dict(
+        family="corr_gdn2_v3",
+        d_model=2048,
+        n_layers=8,
+        d_ff=7680,
+        mlp_type="relu2",
+        head_dim=128,
+        layer_pattern=("H", "G", "A", "A", "H", "G", "A", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=256,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=192,
+        corr_out_dim=256,
+        corr_mid_dim=192,
+        corr_mid_out_dim=256,
+        corr_radius=3,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=False,
+        use_sobel_boundary=False,
+        use_s8_aux=False,
+        use_mhc2=False,
+        use_mf_bank=True,
+        mf_bank_dim=128,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        asym_kv_min_hw=24,
+        use_m3=False,
+        two_tap_decoder=True,
+        use_pixelshuffle_4x=True,
+    ),
     "corrgdn2_v3_2048_l8": dict(
         family="corr_gdn2_v3",
         d_model=2048,
@@ -3604,6 +3743,122 @@ DEBUG_VOS_PRESETS: dict[str, dict[str, Any]] = {
         is_debug=True,
         min_matrix_dim=32,
     ),
+    "debug_corrgdn2_3to1_asym_mfbank_ps4x_ic2": dict(
+        family="corr_gdn2_v3",
+        d_model=64,
+        n_layers=4,
+        d_ff=128,
+        mlp_type="relu2",
+        head_dim=32,
+        layer_pattern=("H", "G", "G", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=8,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=32,
+        corr_out_dim=32,
+        corr_mid_dim=32,
+        corr_mid_out_dim=32,
+        corr_radius=2,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=False,
+        use_sobel_boundary=False,
+        use_s8_aux=False,
+        use_mf_bank=True,
+        mf_bank_dim=32,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        asym_kv_min_hw=0,
+        use_m3=False,
+        two_tap_decoder=True,
+        use_pixelshuffle_4x=True,
+        use_devos_skip=True,
+        devos_n_points=4,
+        devos_max_offset_px=8.0,
+        use_iter_corr_2pass=True,
+        iter_corr_dim=32,
+        iter_corr_radius=2,
+        dec_dim=32,
+        stem_c2=16,
+        stem_c4=32,
+        kernel_hidden_dim=16,
+        num_blocks=4,
+        film_hidden_dim=16,
+        is_debug=True,
+        min_matrix_dim=32,
+    ),
+    "debug_corrgdn2_2h2g4a_asym_mfbank_ps4x": dict(
+        family="corr_gdn2_v3",
+        d_model=64,
+        n_layers=4,
+        d_ff=128,
+        mlp_type="relu2",
+        head_dim=32,
+        layer_pattern=("H", "G", "A", "A"),
+        film_mode="none",
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        kernel_groups=8,
+        short_conv_mode="separable",
+        use_3d_rope=True,
+        temporal_rope=False,
+        rope_mode="2d_spatial",
+        fov_norm_rope=True,
+        num_registers=4,
+        delta_num_anchors=4,
+        corr_feat_dim=32,
+        corr_out_dim=32,
+        corr_mid_dim=32,
+        corr_mid_out_dim=32,
+        corr_radius=2,
+        corr_mid_requery=True,
+        corr_mid_adj=True,
+        corr_bidir_adj=False,
+        corr_dustbin=True,
+        corr_dual_softmax_cycle=True,
+        use_value_resid=True,
+        use_s8_anchor_corr=False,
+        use_dual_path_s4=True,
+        use_s2_convex_up=False,
+        use_sobel_boundary=False,
+        use_s8_aux=False,
+        use_mf_bank=True,
+        mf_bank_dim=32,
+        use_motion_gate=True,
+        use_cutie_drm=False,
+        use_pointrend=False,
+        use_roi_refiner=False,
+        stem_norm="gn",
+        asym_kv_pool=True,
+        asym_kv_min_hw=0,
+        use_m3=False,
+        two_tap_decoder=True,
+        use_pixelshuffle_4x=True,
+        dec_dim=32,
+        stem_c2=16,
+        stem_c4=32,
+        kernel_hidden_dim=16,
+        num_blocks=4,
+        film_hidden_dim=16,
+        is_debug=True,
+        min_matrix_dim=32,
+    ),
     "debug_corrgdn2_v3": dict(
         family="corr_gdn2_v3",
         d_model=64,
@@ -3808,7 +4063,19 @@ class ConvGNAct(nn.Module):
         self.act = nn.GELU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.act(self.norm(self.conv(x)))
+        h = self.conv(x)
+        if getattr(self, "_use_fused_gn_gelu", True) and isinstance(self.norm, nn.GroupNorm) and isinstance(self.act, nn.GELU):
+            fgn = _get_fused_gn()
+            if fgn is not None:
+                return fgn.fused_groupnorm_gelu(
+                    h,
+                    self.norm.weight,
+                    self.norm.bias,
+                    num_groups=self.norm.num_groups,
+                    eps=self.norm.eps,
+                    gelu_approximate=getattr(self.act, "approximate", "none"),
+                )
+        return self.act(self.norm(h))
 
 
 class ConvNeXtBlock2D(nn.Module):
@@ -3827,7 +4094,16 @@ class ConvNeXtBlock2D(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.dwconv(x)
-        h = self.norm(h)
+        if getattr(self, "_use_fused_gn_gelu", True) and isinstance(self.norm, nn.GroupNorm):
+            fgn = _get_fused_gn()
+            if fgn is not None:
+                h = fgn.fused_groupnorm(
+                    h, self.norm.weight, self.norm.bias, num_groups=self.norm.num_groups, eps=self.norm.eps
+                )
+            else:
+                h = self.norm(h)
+        else:
+            h = self.norm(h)
         h = self.pw2(self.act(self.pw1(h)))
         return x + h
 
@@ -3850,6 +4126,15 @@ class VOSMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.w3 is not None:
             return self.w2(_swiglu(self.w1(x), self.w3(x)))
+        nv4 = _get_nvfp4_mlp()
+        if nv4 is not None and nv4.can_use_nvfp4_relu2_mlp(self, x):
+            return nv4.nvfp4_relu2_mlp(
+                x,
+                self.w1.weight,
+                self.w2.weight,
+                use_rht=bool(getattr(self, "_nvfp4_use_rht", True)),
+                use_bwd_sr=bool(getattr(self, "_nvfp4_use_bwd_sr", True)),
+            )
         fp8f = _get_fp8_fused()
         if fp8f is not None and fp8f.can_use_fused_relu2_mxfp8_mlp(self, x):
             return fp8f.fused_relu2_mxfp8_mlp(x, self.w1.weight, self.w2.weight)
@@ -4134,6 +4419,19 @@ class VOSHybridBlock(nn.Module):
         mix_delta: torch.Tensor,
         dp: float,
     ) -> torch.Tensor:
+        nv4 = _get_nvfp4_mlp()
+        if nv4 is not None and nv4.can_use_fused_add_rmsnorm_nvfp4_mlp(self.norm2, self.mlp, x_base):
+            x_sum, mlp_out = nv4.fused_add_rmsnorm_nvfp4_relu2_mlp(
+                x_base,
+                mix_delta,
+                self.norm2.weight,
+                self.mlp.w1.weight,
+                self.mlp.w2.weight,
+                eps=float(self.norm2.eps),
+                use_rht=bool(getattr(self.mlp, "_nvfp4_use_rht", True)),
+                use_bwd_sr=bool(getattr(self.mlp, "_nvfp4_use_bwd_sr", True)),
+            )
+            return x_sum + _drop_path(mlp_out, dp, self.training)
         fp8f = _get_fp8_fused()
         if fp8f is not None:
             can_w1, can_full = fp8f.can_use_fused_add_rmsnorm_mlp(self.norm2, self.mlp, x_base)
@@ -4563,23 +4861,41 @@ class DualPathS4PromptSkip(nn.Module):
         """f_s4: `(B*T, c4, H4, W4)`, prompt_mask: `(B, 1, H, W)` -> enriched `(B*T, c4, H4, W4)`."""
         H4, W4 = f_s4.shape[-2], f_s4.shape[-1]
         out_dtype = _autocast_compute_dtype(f_s4)
-        m_fg, m_bg = _extract_s4_fg_bg_masks(prompt_mask, H4, W4)  # (B, 1, H4, W4)
+        is_cl = f_s4.is_contiguous(memory_format=torch.channels_last)
+        m_fg, m_bg = _extract_s4_fg_bg_masks(prompt_mask, H4, W4)  # (B, 1, H4, W4) FP32
 
-        emb_raw = self.sim_proj(f_s4)  # (B*T, sim_dim, H4, W4) in compute dtype (BF16)
-        inv_n = torch.rsqrt(emb_raw.float().pow(2).sum(dim=1, keepdim=True) + 1e-12)
-        emb = (emb_raw.float() * inv_n).to(dtype=out_dtype).view(B, T, -1, H4, W4)
+        emb_raw = self.sim_proj(f_s4).to(dtype=out_dtype)  # (B*T, sim_dim, H4, W4)
+        sim_dim = emb_raw.shape[1]
+        emb_nhwc = emb_raw.permute(0, 2, 3, 1)
+        if not emb_nhwc.is_contiguous():
+            emb_nhwc = emb_nhwc.contiguous()
 
-        e0 = emb[:, 0].float()  # (B, sim_dim, H4, W4)
-        fg_proto = (e0 * m_fg).sum(dim=(-2, -1)) / m_fg.sum(dim=(-2, -1)).clamp_min(1e-4)
-        bg_proto = (e0 * m_bg).sum(dim=(-2, -1)) / m_bg.sum(dim=(-2, -1)).clamp_min(1e-4)
+        # Exact lossless L2 normalization via fused ATen F.rms_norm (FP32 internal reduction, ZERO 134 MB FP32 HBM tensor!)
+        inv_sqrt_d = 1.0 / math.sqrt(float(sim_dim))
+        with torch.amp.autocast(device_type=emb_nhwc.device.type, enabled=False):
+            emb_norm = F.rms_norm(emb_nhwc, (sim_dim,), None, 1e-12 / float(sim_dim)) * inv_sqrt_d
+        emb_5d = emb_norm.view(B, T, H4, W4, sim_dim)
+
+        e0_f = emb_5d[:, 0].float()  # (B, H4, W4, sim_dim)
+        m_fg_hw = m_fg[:, 0].unsqueeze(-1)
+        m_bg_hw = m_bg[:, 0].unsqueeze(-1)
+        fg_proto = (e0_f * m_fg_hw).sum(dim=(1, 2)) / m_fg_hw.sum(dim=(1, 2)).clamp_min(1e-4)
+        bg_proto = (e0_f * m_bg_hw).sum(dim=(1, 2)) / m_bg_hw.sum(dim=(1, 2)).clamp_min(1e-4)
         fg_proto = F.normalize(fg_proto, p=2.0, dim=-1, eps=1e-6).to(dtype=out_dtype)
         bg_proto = F.normalize(bg_proto, p=2.0, dim=-1, eps=1e-6).to(dtype=out_dtype)
 
-        sim_fg = torch.einsum("btchw,bc->bthw", emb, fg_proto)
-        sim_bg = torch.einsum("btchw,bc->bthw", emb, bg_proto)
+        sim_fg = torch.einsum("bthwc,bc->bthw", emb_5d, fg_proto)
+        sim_bg = torch.einsum("bthwc,bc->bthw", emb_5d, bg_proto)
         sim_diff = sim_fg - sim_bg
-        aff = torch.stack([sim_fg, sim_bg, sim_diff], dim=2).reshape(B * T, 3, H4, W4).to(dtype=out_dtype)
-        return f_s4 + self.aff_fuse(aff).to(dtype=f_s4.dtype)
+        if is_cl:
+            aff = (
+                torch.stack([sim_fg, sim_bg, sim_diff], dim=-1)
+                .reshape(B * T, H4, W4, 3)
+                .permute(0, 3, 1, 2)
+            )
+        else:
+            aff = torch.stack([sim_fg, sim_bg, sim_diff], dim=2).reshape(B * T, 3, H4, W4)
+        return f_s4 + self.aff_fuse(aff.to(dtype=out_dtype)).to(dtype=f_s4.dtype)
 
 
 class LearnedConvexUpsample4x(nn.Module):
@@ -5004,18 +5320,23 @@ class DeVOSDeformableSkip(nn.Module):
         dx_px = self.max_offset_px * torch.tanh(raw[:, K : 2 * K])
         attn_w = torch.softmax(raw[:, 2 * K : 3 * K], dim=1)
 
-        base_x, base_y = self._get_base_xy(H4, W4, f_s4.device)
-        dx_norm = dx_px * (2.0 / float(max(W4, 1)))
-        dy_norm = dy_px * (2.0 / float(max(H4, 1)))
+        v_proj = self.val_proj(f_s4)
+        fgn = _get_fused_gn()
+        if fgn is not None and v_proj.is_cuda and v_proj.shape[1] <= 256:
+            agg = fgn.devos_deform_sample(v_proj.to(dtype=comp_dtype), dy_px, dx_px, attn_w)
+            delta = self.out_fuse(agg)
+        else:
+            base_x, base_y = self._get_base_xy(H4, W4, f_s4.device)
+            dx_norm = dx_px * (2.0 / float(max(W4, 1)))
+            dy_norm = dy_px * (2.0 / float(max(H4, 1)))
 
-        v_f = self.val_proj(f_s4).float()
-        agg = torch.zeros_like(v_f)
-        for k in range(K):
-            gk = torch.stack([base_x + dx_norm[:, k], base_y + dy_norm[:, k]], dim=-1)
-            vk = F.grid_sample(v_f, gk, mode="bilinear", padding_mode="border", align_corners=False)
-            agg = agg + attn_w[:, k : k + 1] * vk
-
-        delta = self.out_fuse(agg.to(dtype=comp_dtype))
+            v_f = v_proj.float()
+            agg_f = torch.zeros_like(v_f)
+            for k in range(K):
+                gk = torch.stack([base_x + dx_norm[:, k], base_y + dy_norm[:, k]], dim=-1)
+                vk = F.grid_sample(v_f, gk, mode="bilinear", padding_mode="border", align_corners=False)
+                agg_f = agg_f + attn_w[:, k : k + 1] * vk
+            delta = self.out_fuse(agg_f.to(dtype=comp_dtype))
         return f_s4 + delta.to(dtype=f_s4.dtype)
 
 
@@ -5211,8 +5532,17 @@ class DecoderIterCorr2Pass(nn.Module):
         w_adj = torch.softmax(10.0 * c2d_nchw, dim=1)
         p1_warp_adj = (w_adj * p1_prev_u).sum(dim=1, keepdim=True)
 
-        corr_s8 = torch.cat([e_adj.float(), proto_aff_6, p1_warp_adj, c2d_max, c2d_margin], dim=1)
-        corr_s4 = F.interpolate(corr_s8, size=(H4, W4), mode="bilinear", align_corners=False)
+        corr_s8 = torch.cat(
+            [
+                e_adj.to(dtype=comp_dtype),
+                proto_aff_6.to(dtype=comp_dtype),
+                p1_warp_adj.to(dtype=comp_dtype),
+                c2d_max.to(dtype=comp_dtype),
+                c2d_margin.to(dtype=comp_dtype),
+            ],
+            dim=1,
+        )
+        corr_s4 = _bilinear_keep_dtype(corr_s8, size=(H4, W4))
 
         p1_eff_flat = p1_eff.reshape(N, 1, H4, W4)
         u1_eff_flat = u1_eff.reshape(N, 1, H4, W4)
@@ -5220,14 +5550,16 @@ class DecoderIterCorr2Pass(nn.Module):
         cat_46 = torch.cat(
             [
                 corr_s4,
-                p1_eff_flat,
-                p1_eff_flat * (1.0 - p1_eff_flat),
-                u1_eff_flat,
-                _spatial_grad_mag(p1_eff_flat),
-                occ_map,
+                p1_eff_flat.to(dtype=comp_dtype),
+                (p1_eff_flat * (1.0 - p1_eff_flat)).to(dtype=comp_dtype),
+                u1_eff_flat.to(dtype=comp_dtype),
+                _spatial_grad_mag(p1_eff_flat).to(dtype=comp_dtype),
+                occ_map.to(dtype=comp_dtype),
             ],
             dim=1,
-        ).to(dtype=comp_dtype)
+        )
+        if f4_1.is_contiguous(memory_format=torch.channels_last):
+            cat_46 = cat_46.to(memory_format=torch.channels_last)
 
         delta_f4 = self.iter_fb_s4(cat_46)
         gate_map = (0.25 + 0.75 * u1_eff_flat) * self._pass2_gate
@@ -5408,7 +5740,8 @@ class SimpleFPNSkipDecoder(nn.Module):
         self.use_s8_aux = bool(use_s8_aux)
         self.occ_detach_trunk = bool(occ_detach_trunk)
         self.skip_aux0 = bool(skip_aux0)
-        self._pure_bf16_interp = str(norm_type).lower() == "rmsnorm2d"
+        # Keep bilinear upsampling in active compute dtype (BF16 NHWC with fused_gn_gelu!)
+        self._pure_bf16_interp = True
         self.tap_projs = nn.ModuleList(
             [nn.Linear(d_model, dec_dim, bias=False) for _ in range(n_taps)]
         )

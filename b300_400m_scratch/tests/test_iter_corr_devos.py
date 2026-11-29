@@ -43,6 +43,30 @@ def test_devos_and_iter_corr_step0_identity_and_backward_corr_direction() -> Non
     sampled = F.grid_sample(f_s4.float(), grid0, mode="bilinear", padding_mode="border", align_corners=False)
     assert (sampled - f_s4.float()).abs().max().item() < 1e-5
 
+    # Non-zero DeVOSDeformableSkip Triton path vs PyTorch grid_sample fallback exact parity
+    if dev.type == "cuda":
+        with torch.no_grad():
+            devos.offset_conv.weight.normal_(0.0, 0.05)
+            devos.out_fuse.weight.normal_(0.0, 0.05)
+        devos_ref = DeVOSDeformableSkip(d_up=64, c4=32, n_points=4, max_offset_px=8.0, norm_type="gn").to(dev)
+        devos_ref.load_state_dict(devos.state_dict())
+        a1, b1, c1 = f8.clone().requires_grad_(True), f4_up.clone().requires_grad_(True), f_s4.clone().requires_grad_(True)
+        a2, b2, c2 = f8.clone().requires_grad_(True), f4_up.clone().requires_grad_(True), f_s4.clone().requires_grad_(True)
+        y1 = devos(a1, b1, c1)
+        orig_fgn = vos_models._get_fused_gn
+        vos_models._get_fused_gn = lambda: None
+        try:
+            y2 = devos_ref(a2, b2, c2)
+        finally:
+            vos_models._get_fused_gn = orig_fgn
+        cos_fwd = float(F.cosine_similarity(y1.float().reshape(1, -1), y2.float().reshape(1, -1)).item())
+        assert cos_fwd >= 0.9999, f"DeVOS Triton vs grid_sample fwd cos={cos_fwd:.6f}"
+        g_d = torch.randn_like(y1)
+        (y1 * g_d).sum().backward()
+        (y2 * g_d).sum().backward()
+        cos_dc = float(F.cosine_similarity(c1.grad.float().reshape(1, -1), c2.grad.float().reshape(1, -1)).item())
+        assert cos_dc >= 0.9995, f"DeVOS Triton vs grid_sample df_s4 cos={cos_dc:.6f}"
+
     # 2. DecoderIterCorr2Pass exact step-0 identity (`f4_2 == f4_1`)
     ic2 = DecoderIterCorr2Pass(d4=32, c_corr=32, radius=2, norm_type="gn").to(dev)
     f4_1 = torch.randn(N, 32, H4, W4, device=dev)

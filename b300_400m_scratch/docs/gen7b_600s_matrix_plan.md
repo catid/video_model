@@ -129,6 +129,7 @@ Once Lanes 1–2 (`#700` Items 1–2) post `[done]`, run a 3-check 8-GPU DDP smo
     "compile": false,
     "channels_last_2d": true,
     "compile_conv_heads": true,
+    "fused_gn_gelu": true,
     "overlap_trunk_opt": true,
     "loss_version": "v2",
     "lovasz_weight": 0.45,

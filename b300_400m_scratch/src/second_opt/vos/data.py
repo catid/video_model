@@ -1438,18 +1438,30 @@ def compute_v6_natocc_balanced_weights(
         k: (float(n) ** float(alpha)) * (float(hard_boost) if k in hard_domains else 1.0)
         for k, n in pos.items()
     }
-    caps: dict[str, float] = {}
+    caps_rep: dict[str, float] = {}
+    caps_dom: dict[str, float] = {}
     for k, n in pos.items():
         rep_lim = (
             float(small_hard_max_repeats)
             if (n < int(small_domain_thresh) and k in hard_domains)
             else float(max_repeats)
         )
-        c_val = (rep_lim * float(n) / float(ref_budget_clips)) if (rep_lim > 0.0 and ref_budget_clips > 0.0) else 1.0
-        if k in domain_caps and float(domain_caps[k]) > 0.0:
-            c_val = min(c_val, float(domain_caps[k]))
-        caps[k] = min(1.0, c_val)
-    apply_cap = sum(caps.values()) > 1.0 + 1e-9
+        c_rep = (rep_lim * float(n) / float(ref_budget_clips)) if (rep_lim > 0.0 and ref_budget_clips > 0.0) else 1.0
+        c_dom = float(domain_caps[k]) if (k in domain_caps and float(domain_caps[k]) > 0.0) else 1.0
+        caps_rep[k] = min(1.0, min(c_rep, c_dom))
+        caps_dom[k] = min(1.0, c_dom)
+    # Use full repeat+domain caps when feasible (exact v6/v6b behavior on ~47k-70k manifests);
+    # on smaller manifests (e.g. 12k-clip v7_t16_real), STILL enforce explicit domain_caps so
+    # sav/lvos_v2/mosev2/davis2017 shares stay locked to v6b_lvos_balanced!
+    if sum(caps_rep.values()) > 1.0 + 1e-9:
+        caps = caps_rep
+        apply_cap = True
+    elif sum(caps_dom.values()) > 1.0 + 1e-9:
+        caps = caps_dom
+        apply_cap = True
+    else:
+        caps = caps_dom
+        apply_cap = False
 
     floors: dict[str, float] = {}
     if "sav" in pos and sav_floor > 0.0 and len(pos) > 1:
@@ -1551,6 +1563,7 @@ class DistributedVOSLoader:
         shuffle: bool = True,
         dataset_sampling_weights: dict[str, float] | str | None = None,
         num_threads: int = 4,
+        worker_cpus: Sequence[int] | set[int] | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError(f"batch_size must be positive, got {batch_size}")
@@ -1628,7 +1641,24 @@ class DistributedVOSLoader:
             if s > 0.0:
                 self._probs = raw_p / s
 
-        self._pool = ThreadPoolExecutor(max_workers=self.num_threads) if self.num_threads > 1 else None
+        self._worker_cpus: set[int] | None = (
+            {int(c) for c in worker_cpus} if worker_cpus else None
+        )
+        if self.num_threads > 1:
+            if self._worker_cpus and hasattr(os, "sched_setaffinity"):
+                _wcpus = set(self._worker_cpus)
+
+                def _init_loader_thread() -> None:
+                    try:
+                        os.sched_setaffinity(0, _wcpus)
+                    except Exception:
+                        pass
+
+                self._pool = ThreadPoolExecutor(max_workers=self.num_threads, initializer=_init_loader_thread)
+            else:
+                self._pool = ThreadPoolExecutor(max_workers=self.num_threads)
+        else:
+            self._pool = None
         self._next_epoch_future: Any = None
         self._next_epoch_num: int = -1
         self._reset_epoch()
@@ -1784,6 +1814,7 @@ class AsyncVOSBatchPrefetcher:
         frame_blur_prob: float | None = None,
         double_buffer: bool = True,
         aug_kwargs: dict[str, Any] | None = None,
+        worker_cpus: Sequence[int] | set[int] | None = None,
     ) -> None:
         self.loader = loader
         self.device = torch.device(device)
@@ -1839,6 +1870,9 @@ class AsyncVOSBatchPrefetcher:
         for i in range(len(self._slots)):
             self._free_q.put(i)
 
+        self._worker_cpus: set[int] | None = (
+            {int(c) for c in worker_cpus} if worker_cpus else None
+        )
         self._stop = threading.Event()
         self._copy_stream = torch.cuda.Stream(device=self.device) if self.is_cuda else None
         self._gpu_ready_q: deque[tuple[VOSBatch, torch.cuda.Event]] = deque()
@@ -1909,6 +1943,11 @@ class AsyncVOSBatchPrefetcher:
         return staged
 
     def _worker_loop(self) -> None:
+        if self._worker_cpus and hasattr(os, "sched_setaffinity"):
+            try:
+                os.sched_setaffinity(0, self._worker_cpus)
+            except Exception:
+                pass
         try:
             while not self._stop.is_set():
                 try:

@@ -3874,6 +3874,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         asym_kv_stride: int = 2,
         asym_kv_min_hw: int = 24,
         use_fp8_sdpa: bool = False,
+        fp8_sdpa_allow_asym_t8: bool = False,
         fp8_sdpa_ds_scale_coef: float = 0.25,
     ) -> None:
         super().__init__()
@@ -3924,7 +3925,9 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         self.asym_kv_min_hw = max(0, int(asym_kv_min_hw))
         self.use_fp8_sdpa = bool(use_fp8_sdpa)
         self._fp8_sdpa_static_ls: frozenset[int] = STATIC_FP8_SDPA_TRAIN_LS
-        self._fp8_sdpa_static_kv_ls: frozenset[int] = STATIC_FP8_SDPA_ASYM_KV_LS
+        self._fp8_sdpa_static_kv_ls: frozenset[int] = STATIC_FP8_SDPA_ASYM_KV_LS | (
+            {2824} if bool(fp8_sdpa_allow_asym_t8) else set()
+        )
         self._fp8_sdpa_ds_scale_coef: float = float(fp8_sdpa_ds_scale_coef)
 
         # Separate 2D nn.Linear modules for MatrixParamSpec & K-FAC hook parity

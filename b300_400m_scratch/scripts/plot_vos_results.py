@@ -334,7 +334,11 @@ def parse_vos_summary(run_dir: Path) -> VOSRunRecord | None:
         lvos_v2_jf=_get_ds("LVOS_v2", "lvos_v2"),
         occ_f1=float(bdict["occ_f1"]) if bdict.get("occ_f1") is not None else None,
         occ_acc=float(bdict["occ_acc"]) if bdict.get("occ_acc") is not None else None,
-        best_ema_decay=float(res["best_ema_decay"]) if res.get("best_ema_decay") is not None else None,
+        best_ema_decay=(
+            float(res["best_ema_decay"])
+            if (res.get("best_ema_decay") is not None and not isinstance(res.get("best_ema_decay"), str))
+            else None
+        ),
         custom_val_raw_jf=float(custom_raw_jf) if custom_raw_jf is not None else None,
         custom_val_ema_jf=float(custom_ema_jf) if custom_ema_jf is not None else None,
         timing_ms=tmap,
@@ -349,12 +353,24 @@ def discover_vos_runs(results_dir: Path) -> list[VOSRunRecord]:
     if not results_dir.is_dir():
         return []
     recs: list[VOSRunRecord] = []
+    seen: set[Path] = set()
+    skip_names = {"figures", "specs", "calib", "_calib"}
     for sub in sorted(results_dir.iterdir()):
-        if not sub.is_dir() or sub.name == "figures":
+        if not sub.is_dir() or sub.name in skip_names or sub.name.startswith("_"):
             continue
         r = parse_vos_summary(sub)
         if r is not None:
             recs.append(r)
+            seen.add(sub.resolve())
+            continue
+        # Also scan one level deeper for campaign subdirectories (e.g. gen6e_full/, gen7a_screen/)
+        for child in sorted(sub.iterdir()):
+            if not child.is_dir() or child.name in skip_names or child.name.startswith("_"):
+                continue
+            rc = parse_vos_summary(child)
+            if rc is not None and child.resolve() not in seen:
+                recs.append(rc)
+                seen.add(child.resolve())
     return recs
 
 
@@ -367,12 +383,12 @@ def _fmt_num(v: float | None, dec: int = 1) -> str:
 
 
 def _is_full_budget_record(r: VOSRunRecord) -> bool:
-    """Return True for full-horizon (~600s) showdown runs, including `phase='custom'` 600s runs (e.g. gen3c_full)."""
+    """Return True for full-horizon (~600s) showdown runs across Gen 2..7 (incl. custom/gen6/gen7 full runs)."""
     if r.best_jf is None:
         return False
-    if r.phase in ("gen2_full", "gen3", "gen4") or r.phase.endswith("_full"):
+    if r.phase in ("gen2_full", "gen3", "gen4", "gen5", "gen6", "gen7") or r.phase.endswith("_full"):
         return True
-    if r.phase == "custom" and r.train_wall_s >= 300.0:
+    if r.train_wall_s >= 300.0:
         return True
     return False
 
@@ -800,13 +816,19 @@ def plot_breakdown_and_timing(records: list[VOSRunRecord], out_path: Path) -> bo
     return True
 
 
-def generate_all_outputs(results_dir: Path, *, budget_s: float = 600.0) -> dict[str, Any]:
+def generate_all_outputs(
+    results_dir: Path,
+    *,
+    budget_s: float = 600.0,
+    figures_only: bool = False,
+) -> dict[str, Any]:
     records = discover_vos_runs(results_dir)
     md_path = results_dir / "vos_leaderboard.md"
     fig_dir = results_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
 
-    generate_markdown_leaderboard(records, md_path)
+    if not figures_only:
+        generate_markdown_leaderboard(records, md_path)
     written_figs: list[str] = []
     for fn, fname in (
         (lambda p: plot_gen1_pareto(records, p), "vos_gen1_pareto.png"),
@@ -821,7 +843,7 @@ def generate_all_outputs(results_dir: Path, *, budget_s: float = 600.0) -> dict[
     return {
         "results_dir": str(results_dir),
         "num_runs": len(records),
-        "leaderboard_md": str(md_path),
+        "leaderboard_md": None if figures_only else str(md_path),
         "figures": written_figs,
     }
 
@@ -830,8 +852,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS_DIR)
     p.add_argument("--budget-seconds", type=float, default=600.0)
+    p.add_argument("--figures-only", action="store_true", default=False)
     args = p.parse_args(argv)
-    out = generate_all_outputs(args.results_dir, budget_s=args.budget_seconds)
+    out = generate_all_outputs(
+        args.results_dir, budget_s=args.budget_seconds, figures_only=bool(args.figures_only)
+    )
     print(json.dumps(out, indent=2))
 
 

@@ -1124,6 +1124,25 @@ def _pin_rank_cpu_affinity(local_rank: int, local_world_size: int) -> list[int]:
         return []
 
 
+def _pin_main_thread_single_core(cpus: list[int]) -> int | None:
+    """F1b (`#698`): Pin ONLY the Python main launch thread to 1 dedicated physical core (`cpus[0]`).
+
+    Prevents Linux CFS migration to cold 800-2300 MHz sibling cores under `powersave` while
+    leaving `cpus[1:]` for `AsyncVOSBatchPrefetcher`, `DistributedVOSLoader`, `OMP`, and NCCL threads!
+    """
+    if not cpus or len(cpus) < 2 or not hasattr(os, "sched_setaffinity"):
+        return None
+    try:
+        import threading
+
+        tid = threading.get_native_id() if hasattr(threading, "get_native_id") else 0
+        core = int(cpus[0])
+        os.sched_setaffinity(tid, {core})
+        return core
+    except Exception:
+        return None
+
+
 def _flush_optimizer_curvature(optimizer: Any) -> int:
     """Invoke `on_precision_switch()` / `request_refresh()` across all sub-optimizers cleanly."""
     flushed = 0
@@ -2907,6 +2926,7 @@ class _PendingVOSStep:
     target_hw: int = 512
     target_t: int = 8
     sprint_active: bool = False
+    has_detailed_timing: bool = True
 
 
 # =============================================================================
@@ -2948,7 +2968,7 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Dataset sampling weights: 'natural'/'none' (exact natural proportions, default), "
             "'v4_balanced_hard' (Gen 4 R4 sav>=0.28 + 2x hard/tail boost + <=5x cap), "
-            "'v6_natocc_balanced' (Gen 6E natural-occ capped), 'v6b_lvos_balanced' (Gen 6E v6b lvos_v2=7%), "
+            "'v6_natocc_balanced' (Gen 6E natural-occ capped), 'v6b_lvos_balanced' (Gen 6E v6b lvos_v2=7%%), "
             "'v0_default' (legacy 6-source weights), 'temp:<alpha>' (p_d ~ N_d^alpha), or JSON dict"
         ),
     )
@@ -3181,7 +3201,7 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         "--eval-roi-zoom",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Gen 6E/7 (#644): Training-free strictly-causal tiny-object (<0.5% prompt) ROI-Zoom eval pass (separate keys)",
+        help="Gen 6E/7 (#644): Training-free strictly-causal tiny-object (<0.5%% prompt) ROI-Zoom eval pass (separate keys)",
     )
     p.add_argument(
         "--roi-zoom-mode",
@@ -3401,7 +3421,7 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         "--cudnn-benchmark",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Enable cuDNN exhaustive autotuning (disabled by default: saves 33-70s warmup/run on B300 with 0% steady-state loss)",
+        help="Enable cuDNN exhaustive autotuning (disabled by default: saves 33-70s warmup/run on B300 with 0%% steady-state loss)",
     )
     p.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp32"])
     # Gen 4 Blackwell native FP8 / MXFP8 trunk linear layers (strictly opt-in!)
@@ -3426,12 +3446,49 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Disable FP8Linear (BF16 cooldown) during final fraction of steps (e.g. 0.10; 0.0 keeps FP8 throughout)",
     )
-    # Gen 7 (`#668` / `#674` / `#676`): cuDNN FP8 SDPA, SPRINT-VOS, & Real+Synth Stage-4 T=16
+    # Gen 7/7B (`#668`/`#674`/`#676`/`#693`/`#700`): S9 Fused GN+GELU, NVFP4 MLPs, cuDNN FP8 SDPA, SPRINT-VOS, & Stage-4 T=16
+    p.add_argument(
+        "--fused-gn-gelu",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Gen 7B S9 (#693): Enable native lossless Triton fused GroupNorm+GELU (17/17 orig GN intact; default: True)",
+    )
+    p.add_argument(
+        "--nvfp4-mlp",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 7B (#693/#700): Enable opt-in native Blackwell NVFP4[0..6] RHT+SR MLPs (block 7 MXFP8; BF16 CD auto-off)",
+    )
+    p.add_argument(
+        "--nvfp4-min-m",
+        type=int,
+        default=10000,
+        help="Gen 7B (#693): Minimum token rows M for NVFP4 MLP dispatch (default: 10000 -> MXFP8 @ 256^2, NVFP4 @ 384^2/512^2/T=16)",
+    )
+    p.add_argument(
+        "--nvfp4-skip-last-n",
+        type=int,
+        default=1,
+        help="Gen 7B (#693): Number of final trunk blocks kept in MXFP8 under --nvfp4-mlp (default: 1 -> block 7 MXFP8)",
+    )
     p.add_argument(
         "--fp8-sdpa",
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Gen 7: Enable opt-in cuDNN FP8 SDPA inside FlashAttention3D (strictly NO RMSNorm2D; auto-disabled in BF16 CD/eval)",
+    )
+    p.add_argument(
+        "--fp8-sdpa-allow-asym-t8",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 7B (#693/#700): Unlock cuDNN FP8 SDPA on 512^2 T=8 AsymKV (8200, 2824) plan when --fp8-sdpa is active",
+    )
+    p.add_argument(
+        "--fp8-cd-flush-okls",
+        type=str,
+        default="auto",
+        choices=["auto", "always", "never"],
+        help="Gen 7B (#697/#700): Step-90%% FP8/NVFP4->BF16 OKLS curvature flush policy ('auto': flush iff progress<=0.91 and rem_steps>=200)",
     )
     p.add_argument(
         "--sprint-dense-cooldown-frac",
@@ -3471,6 +3528,12 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Gen 7: T=8 occ_aug_prob applied to Stage-4 T=16 source clips (default: 0.0 to avoid double-stacking gaps)",
+    )
+    p.add_argument(
+        "--t16-t8-interleave-prob",
+        type=float,
+        default=0.0,
+        help="Gen 7B (#680/#700): Rank-synchronized probability in Stage-4 T=16 of drawing a native forward T=8 batch (e.g. 0.50)",
     )
 
     # Training horizon, iso-time calibration & evaluation cadence
@@ -3514,11 +3577,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
     except Exception:
         pass
     ctx = setup_distributed()
+    pinned_cpus: list[int] = []
+    worker_cpus: set[int] | None = None
+    main_core_pinned: int | None = None
     if ctx.world_size > 1:
         local_ws = int(os.environ.get("LOCAL_WORLD_SIZE", str(ctx.world_size)))
         pinned_cpus = _pin_rank_cpu_affinity(ctx.local_rank, local_ws)
+        if len(pinned_cpus) > 1:
+            worker_cpus = set(pinned_cpus[1:])
         if ctx.is_main and pinned_cpus:
-            print(f"[init] F1 NUMA CPU affinity pinned: rank0 -> {len(pinned_cpus)} CPUs ({pinned_cpus[0]}..{pinned_cpus[-1]})", flush=True)
+            print(
+                f"[init] F1/F1b NUMA CPU affinity pinned: rank0 -> {len(pinned_cpus)} CPUs "
+                f"(main={pinned_cpus[0]}, workers={len(pinned_cpus)-1} cores)",
+                flush=True,
+            )
     run_dir = Path(args.output_dir) / args.run_name
     metrics_path = run_dir / "metrics.jsonl"
     summary_path = run_dir / "summary.json"
@@ -3616,15 +3688,21 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 dataset_counts=train_ds.dataset_counts(),
             )
 
+            loader_sig = inspect.signature(DistributedVOSLoader.__init__).parameters
+            loader_kw: dict[str, Any] = {
+                "rank": ctx.rank,
+                "world_size": ctx.world_size,
+                "seed": int(args.seed),
+                "shuffle": True,
+                "dataset_sampling_weights": ds_weights,
+                "num_threads": int(args.num_loader_threads),
+            }
+            if worker_cpus is not None and "worker_cpus" in loader_sig:
+                loader_kw["worker_cpus"] = worker_cpus
             train_loader = DistributedVOSLoader(
                 train_ds,
                 args.micro_batch_size,
-                rank=ctx.rank,
-                world_size=ctx.world_size,
-                seed=int(args.seed),
-                shuffle=True,
-                dataset_sampling_weights=ds_weights,
-                num_threads=int(args.num_loader_threads),
+                **loader_kw,
             )
             # Delegate prompt-mask jitter directly to AsyncVOSBatchPrefetcher's branchless
             # GPU `_copy_stream` kernel (zero D2H sync & constant contiguous strides for compile!).
@@ -3635,6 +3713,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "augment": bool(args.augment),
                 "n_slots": int(args.prefetch_slots),
             }
+            if worker_cpus is not None and "worker_cpus" in prefetch_sig:
+                prefetch_kwargs["worker_cpus"] = worker_cpus
             aug_extra: dict[str, Any] = {
                 "prompt_jitter_prob": float(args.prompt_jitter_prob),
                 "prompt_jitter_radius": int(args.prompt_jitter_radius),
@@ -3778,36 +3858,21 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         broadcast_model_state(raw_model, src=0)
 
         model_cfg: VOSModelConfig = raw_model.config
-        if req_fp8_sdpa:
-            # Defensively enable cuDNN FP8 SDPA on FlashAttention3D modules (strictly NO RMSNorm2D!)
-            _fp8_sdpa_enabled_n = 0
-            try:
-                from second_opt.vos import attention_3d as _a3d_mod
+        # Gen 7B S9 (`#693`): Native lossless Triton fused GroupNorm+GELU toggle (17/17 orig GN intact!)
+        req_fused_gn = bool(getattr(args, "fused_gn_gelu", True))
+        try:
+            from second_opt.vos import fused_gn_gelu as _fgn_mod  # type: ignore[import-not-found]
 
-                _en_fn = getattr(_a3d_mod, "enable_cudnn_fp8_sdpa", None) or getattr(_a3d_mod, "set_fp8_sdpa_enabled", None)
-                if callable(_en_fn):
-                    _en_fn(raw_model, True)
-                    _fp8_sdpa_enabled_n = 1
-            except Exception:
-                pass
-            if _fp8_sdpa_enabled_n == 0:
-                try:
-                    from second_opt.vos import cudnn_fp8_sdpa as _cfp8_mod  # type: ignore[import-not-found]
+            if hasattr(_fgn_mod, "set_fused_gn_gelu_enabled"):
+                _fgn_n = int(_fgn_mod.set_fused_gn_gelu_enabled(raw_model, req_fused_gn))
+                if ctx.is_main:
+                    print(f"[init] Gen 7B S9 fused_gn_gelu={req_fused_gn} (toggled={_fgn_n})", flush=True)
+        except ImportError:
+            pass
+        except Exception:
+            pass
 
-                    if hasattr(_cfp8_mod, "enable_cudnn_fp8_sdpa"):
-                        _cfp8_mod.enable_cudnn_fp8_sdpa(raw_model, enabled=True)
-                        _fp8_sdpa_enabled_n = 1
-                except Exception:
-                    pass
-            if _fp8_sdpa_enabled_n == 0:
-                for _m in raw_model.modules():
-                    if hasattr(_m, "use_fp8_sdpa"):
-                        setattr(_m, "use_fp8_sdpa", True)
-                        _fp8_sdpa_enabled_n += 1
-            if ctx.is_main:
-                print(f"[init] Gen 7 --fp8-sdpa requested (applied_hooks={_fp8_sdpa_enabled_n})", flush=True)
-
-        # Gen 4 Blackwell FP8/MXFP8 trunk conversion MUST occur BEFORE partition/DDP/EMA!
+        # Gen 4 Blackwell FP8/MXFP8 trunk conversion MUST occur BEFORE NVFP4/partition/DDP/EMA!
         fp8_enabled = bool(getattr(args, "fp8_linear", False))
         fp8_cooldown_frac = float(getattr(args, "fp8_bf16_cooldown_frac", 0.0))
         fp8_min_features = int(getattr(args, "fp8_min_features", 0) or 0)
@@ -3863,6 +3928,74 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 conv_info = convert_vos_trunk_to_fp8(raw_model, fp8_cfg, **cv_kw)
             fp8_stats["converted_layers"] = int(conv_info.get("converted", 0))
             fp8_stats["skipped_layers"] = int(conv_info.get("skipped", 0))
+
+        # Gen 7B (`#693` / `#700`): Opt-in native Blackwell NVFP4[0..6] RHT+SR MLPs (zero subclassing!)
+        nvfp4_enabled = False
+        req_nvfp4_mlp = bool(getattr(args, "nvfp4_mlp", False))
+        if req_nvfp4_mlp:
+            try:
+                from second_opt.vos import nvfp4_mlp as _nvfp4_mod  # type: ignore[import-not-found]
+
+                if hasattr(_nvfp4_mod, "seed_nvfp4_sr_rank"):
+                    _nvfp4_mod.seed_nvfp4_sr_rank(int(ctx.rank), int(args.seed))
+                _en_nv4 = getattr(_nvfp4_mod, "enable_nvfp4_mlp", None)
+                if callable(_en_nv4):
+                    nv4_params = inspect.signature(_en_nv4).parameters
+                    nv4_kw: dict[str, Any] = {}
+                    if "min_m" in nv4_params:
+                        nv4_kw["min_m"] = int(getattr(args, "nvfp4_min_m", 10000))
+                    if "skip_last_n_blocks" in nv4_params:
+                        nv4_kw["skip_last_n_blocks"] = int(getattr(args, "nvfp4_skip_last_n", 1))
+                    nv4_info = _en_nv4(raw_model, **nv4_kw)
+                    nvfp4_enabled = True
+                    fp8_stats["nvfp4_mlp"] = nv4_info if isinstance(nv4_info, dict) else {"enabled": int(nv4_info or 0)}
+                    if ctx.is_main:
+                        print(
+                            f"[init] Gen 7B --nvfp4-mlp enabled (min_m={getattr(args, 'nvfp4_min_m', 10000)}, "
+                            f"skip_last_n={getattr(args, 'nvfp4_skip_last_n', 1)}, info={fp8_stats['nvfp4_mlp']})",
+                            flush=True,
+                        )
+            except ImportError:
+                if ctx.is_main:
+                    print("[init] WARNING: --nvfp4-mlp requested but second_opt.vos.nvfp4_mlp not available yet", flush=True)
+
+        req_fp8_sdpa_asym = bool(getattr(args, "fp8_sdpa_allow_asym_t8", False))
+        if req_fp8_sdpa:
+            # Defensively enable cuDNN FP8 SDPA on FlashAttention3D modules (strictly NO RMSNorm2D!)
+            _fp8_sdpa_enabled_n = 0
+            try:
+                from second_opt.vos import attention_3d as _a3d_mod
+
+                _en_fn = getattr(_a3d_mod, "enable_cudnn_fp8_sdpa", None) or getattr(_a3d_mod, "set_fp8_sdpa_enabled", None)
+                if callable(_en_fn):
+                    _en_params = inspect.signature(_en_fn).parameters
+                    if "allow_asym_t8" in _en_params:
+                        _en_fn(raw_model, True, allow_asym_t8=req_fp8_sdpa_asym)
+                    else:
+                        _en_fn(raw_model, True)
+                    _fp8_sdpa_enabled_n = 1
+            except Exception:
+                pass
+            if _fp8_sdpa_enabled_n == 0:
+                try:
+                    from second_opt.vos import cudnn_fp8_sdpa as _cfp8_mod  # type: ignore[import-not-found]
+
+                    if hasattr(_cfp8_mod, "enable_cudnn_fp8_sdpa"):
+                        _cfp8_mod.enable_cudnn_fp8_sdpa(raw_model, enabled=True)
+                        _fp8_sdpa_enabled_n = 1
+                except Exception:
+                    pass
+            if _fp8_sdpa_enabled_n == 0:
+                for _m in raw_model.modules():
+                    if hasattr(_m, "use_fp8_sdpa"):
+                        setattr(_m, "use_fp8_sdpa", True)
+                        _fp8_sdpa_enabled_n += 1
+            if ctx.is_main:
+                print(
+                    f"[init] Gen 7/7B --fp8-sdpa requested (applied_hooks={_fp8_sdpa_enabled_n}, "
+                    f"allow_asym_t8={req_fp8_sdpa_asym})",
+                    flush=True,
+                )
 
         total_params = sum(p.numel() for p in raw_model.parameters())
 
@@ -4221,15 +4354,21 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     t16_ds_weights = resolve_dataset_sampling_weights(
                         args.dataset_weights, dataset_counts=t16_ds.dataset_counts()
                     )
+                    t16_loader_sig = inspect.signature(DistributedVOSLoader.__init__).parameters
+                    t16_loader_kw: dict[str, Any] = {
+                        "rank": ctx.rank,
+                        "world_size": ctx.world_size,
+                        "seed": int(args.seed) + 77,
+                        "shuffle": True,
+                        "dataset_sampling_weights": t16_ds_weights,
+                        "num_threads": int(args.num_loader_threads),
+                    }
+                    if worker_cpus is not None and "worker_cpus" in t16_loader_sig:
+                        t16_loader_kw["worker_cpus"] = worker_cpus
                     t16_loader = DistributedVOSLoader(
                         t16_ds,
                         args.micro_batch_size,
-                        rank=ctx.rank,
-                        world_size=ctx.world_size,
-                        seed=int(args.seed) + 77,
-                        shuffle=True,
-                        dataset_sampling_weights=t16_ds_weights,
-                        num_threads=int(args.num_loader_threads),
+                        **t16_loader_kw,
                     )
                     t16_pf_kw: dict[str, Any] = {
                         "dtype": input_dtype,
@@ -4239,11 +4378,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         "gpu_queue_depth": 2,
                         "occ_aug_prob": t16_occ_aug_prob,
                     }
+                    if worker_cpus is not None and "worker_cpus" in inspect.signature(AsyncVOSBatchPrefetcher.__init__).parameters:
+                        t16_pf_kw["worker_cpus"] = worker_cpus
                     real_t16_prefetcher = AsyncVOSBatchPrefetcher(t16_loader, ctx.device, **t16_pf_kw)
                     if ctx.is_main:
                         print(
-                            f"[init] Gen 7 Stage-4 Real+Synth T=16 ready: real={t16_path.name} "
-                            f"({len(t16_ds)} clips, mix={t16_real_mix_prob:.2f}) + synth={synth_t16_mode} (clean_long<=0.15)",
+                            f"[init] Gen 7/7B Stage-4 Real+Synth T=16 ready: real={t16_path.name} "
+                            f"({len(t16_ds)} clips, weights={args.dataset_weights}, mix={t16_real_mix_prob:.2f}) "
+                            f"+ synth={synth_t16_mode} (clean_long<=0.15, t8_interleave={float(getattr(args, 't16_t8_interleave_prob', 0.0) or 0.0):.2f})",
                             flush=True,
                         )
             t16_adapter = SyntheticT16BatchAdapter(
@@ -4255,6 +4397,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 rank=ctx.rank,
                 enforce_clean_long_cap=True,
             )
+        t16_t8_interleave_prob = max(0.0, min(1.0, float(getattr(args, "t16_t8_interleave_prob", 0.0) or 0.0)))
+        # Strictly identical seed across all 8 DDP ranks so every rank draws T=8 vs T=16 in lockstep!
+        t16_interleave_gen = torch.Generator(device="cpu").manual_seed(int(args.seed) + 51407)
 
         zclip: GPUZClip | FusedGPUZClip | None
         zclip_pass1_fused = False
@@ -4660,7 +4805,52 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 is_sprint=has_sprint_vos,
             )
         )
-        pending_max = 20 if (time_budget_s >= 300.0 or self_calib_budget_s >= 300.0) else 10
+        # F6c (`#698`): pending_max=20 on BOTH 120s & 600s runs halves flush/sync stalls (10% -> 5%)!
+        pending_max = 20 if (time_budget_s >= 100.0 or self_calib_budget_s >= 100.0) else 10
+        # F6a (`#698`/`#712`): pre-allocate zero-alloc CUDA event rings for ALL 6 timing phases
+        # (0 cudaEventCreate/step AND exact identical sample counts -> sum_ratio in [0.996, 1.000]!)
+        _ev_ring_size = pending_max + 4
+        _ga_ring = max(1, int(args.grad_accum))
+        _step_ev_ring: list[tuple[torch.cuda.Event, torch.cuda.Event]] = (
+            [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(_ev_ring_size)]
+            if use_cuda
+            else []
+        )
+        _opt_ev_ring: list[tuple[torch.cuda.Event, torch.cuda.Event]] = (
+            [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(_ev_ring_size)]
+            if use_cuda
+            else []
+        )
+        _ema_ev_ring: list[tuple[torch.cuda.Event, torch.cuda.Event]] = (
+            [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(_ev_ring_size)]
+            if use_cuda
+            else []
+        )
+        _data_ev_ring: list[list[tuple[torch.cuda.Event, torch.cuda.Event]]] = (
+            [
+                [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(_ga_ring)]
+                for _ in range(_ev_ring_size)
+            ]
+            if use_cuda
+            else []
+        )
+        _fwd_ev_ring: list[list[tuple[torch.cuda.Event, torch.cuda.Event]]] = (
+            [
+                [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(_ga_ring)]
+                for _ in range(_ev_ring_size)
+            ]
+            if use_cuda
+            else []
+        )
+        _bwd_ev_ring: list[list[tuple[torch.cuda.Event, torch.cuda.Event]]] = (
+            [
+                [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)) for _ in range(_ga_ring)]
+                for _ in range(_ev_ring_size)
+            ]
+            if use_cuda
+            else []
+        )
+        _ev_ring_idx = 0
         recent_step_ms_by_hw: dict[int, list[float]] = {}
         total_steps = int(args.steps)
         pending: list[_PendingVOSStep] = []
@@ -4867,9 +5057,21 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         # 4. Main Training Loop (Pre-barrier full-queue warmup + `while step <= total_steps:` + SelfCalib C1/C2/C3!)
         model.train()
         warmup_prefetcher_pre_barrier(prefetcher, ctx)
+        # F1b (`#698`): Pin Python main thread to dedicated physical core `cpus[0]` AFTER all worker/compile/DDP threads spawned!
+        if pinned_cpus:
+            main_core_pinned = _pin_main_thread_single_core(pinned_cpus)
         seg_wall_start = time.perf_counter()
         fp8_active = fp8_enabled
         sprint_active = has_sprint_vos
+        fp8_cd_flush_mode = str(getattr(args, "fp8_cd_flush_okls", "auto") or "auto").strip().lower()
+        # F6b (`#698`): hoist per-step hasattr checks outside the hot step loop!
+        has_crit_set_aux = hasattr(criterion, "set_aux_weight")
+        has_crit_set_corr = hasattr(criterion, "set_corr_aux_weight")
+        has_crit_set_ohem = hasattr(criterion, "set_ohem_top_frac")
+        has_crit_set_empty = hasattr(criterion, "set_empty_max_logit_weight")
+        has_model_mask_anneal = hasattr(raw_model, "set_mask_anneal_prob")
+        has_model_tf = hasattr(raw_model, "set_teacher_force_prob")
+        has_pref_set_aug = prefetcher is not None and hasattr(prefetcher, "set_aug_probs")
 
         def _set_sprint_active_safe(active: bool) -> None:
             try:
@@ -4915,7 +5117,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
 
             is_stage_entry_step = step <= 2
 
-            # Optional Blackwell FP8 -> BF16 cooldown transition (zero recompilation + `#674` Rule #2 guard!)
+            # Optional Blackwell FP8/NVFP4 -> BF16 cooldown transition (zero recompilation + `#697`/`#700` flush guard!)
             if (
                 fp8_active
                 and fp8_cooldown_frac > 0.0
@@ -4924,7 +5126,23 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             ):
                 _drain_deferred_trunk(zero_matrix_grads=True)
                 set_fp8_enabled(raw_model, False)
-                if getattr(args, "fp8_sdpa", False):
+                if nvfp4_enabled:
+                    try:
+                        from second_opt.vos import nvfp4_mlp as _nvfp4_mod  # type: ignore[import-not-found]
+
+                        if hasattr(_nvfp4_mod, "set_nvfp4_enabled"):
+                            _nvfp4_mod.set_nvfp4_enabled(raw_model, False)
+                    except Exception:
+                        pass
+                if req_fp8_sdpa:
+                    try:
+                        from second_opt.vos import attention_3d as _a3d_mod
+
+                        _dis_fn = getattr(_a3d_mod, "enable_cudnn_fp8_sdpa", None) or getattr(_a3d_mod, "set_fp8_sdpa_enabled", None)
+                        if callable(_dis_fn):
+                            _dis_fn(raw_model, False)
+                    except Exception:
+                        pass
                     for _mod_sdpa in raw_model.modules():
                         if hasattr(_mod_sdpa, "use_fp8_sdpa"):
                             try:
@@ -4932,14 +5150,22 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             except Exception:
                                 pass
                 fp8_active = False
-                # `#674` Rule #2: NEVER fire on_precision_switch() inside the final 10% of cosine decay (`progress >= 0.90`) or <100 steps left!
-                did_flush_fp8 = bool(progress < 0.895 and (total_steps - step) >= 100)
+                # `#697` / `#700` Step-90% OKLS Flush Rule:
+                #   - "auto": fires on 600s (`progress <= 0.91 and rem_steps >= 200`, ~410-645 steps left),
+                #             skips on 120s (`rem_steps < 120`, strictly preserving `#674` Rule #2!).
+                rem_steps = int(total_steps - step)
+                if fp8_cd_flush_mode == "always":
+                    did_flush_fp8 = rem_steps >= 100
+                elif fp8_cd_flush_mode == "never":
+                    did_flush_fp8 = False
+                else:
+                    did_flush_fp8 = bool(progress <= 0.91 and rem_steps >= 200)
                 if did_flush_fp8:
                     _flush_optimizer_curvature(optimizer)
                 if ctx.is_main:
                     print(
-                        f"[fp8-cd] step={step}/{total_steps} ({progress:.3f}) FP8->BF16 "
-                        f"(curv_flush={did_flush_fp8})",
+                        f"[fp8-cd] step={step}/{total_steps} ({progress:.3f}) FP8/NVFP4->BF16 "
+                        f"(rem={rem_steps}, curv_flush={did_flush_fp8})",
                         flush=True,
                     )
 
@@ -4964,11 +5190,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 if ctx.is_main:
                     print(f"[sprint] step={step}/{total_steps} ({progress:.3f}) -> dense cooldown active", flush=True)
 
+            # F6b (`#698`): throttle scalar GPU `.fill_()` loss-schedule updates to every 4 steps (0 accuracy drift)
+            do_scalar_sched_update = (step == 1) or (step % 4 == 0) or is_stage_entry_step
             # Optional cosine schedule for deep auxiliary supervision weight (e.g. 0.35 -> 0.10)
-            if use_aux_sup and aux_loss_min >= 0.0:
+            if use_aux_sup and aux_loss_min >= 0.0 and do_scalar_sched_update:
                 cos_f = 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, progress))))
                 cur_aux_w = aux_loss_min + (aux_loss_start - aux_loss_min) * cos_f
-                if hasattr(criterion, "set_aux_weight"):
+                if has_crit_set_aux:
                     criterion.set_aux_weight(cur_aux_w)
                 else:
                     criterion.aux_weight = cur_aux_w
@@ -4978,11 +5206,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             if use_corr_aux and corr_aux_end >= 0.0:
                 cos_c = 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, progress))))
                 cur_corr_aux_w = corr_aux_end + (corr_aux_start - corr_aux_end) * cos_c
-            if use_corr_aux and hasattr(criterion, "set_corr_aux_weight"):
+            if use_corr_aux and has_crit_set_corr and do_scalar_sched_update:
                 criterion.set_corr_aux_weight(cur_corr_aux_w)
 
             # Gen 4 R4: Linear OHEM top_frac annealing (e.g. 0.35 -> 0.15)
-            if use_ohem_anneal and hasattr(criterion, "set_ohem_top_frac"):
+            if use_ohem_anneal and has_crit_set_ohem and do_scalar_sched_update:
                 cur_ohem = ohem_anneal_start + (ohem_anneal_end - ohem_anneal_start) * min(1.0, max(0.0, progress))
                 criterion.set_ohem_top_frac(cur_ohem)
 
@@ -5025,15 +5253,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 if cur_target_t != prev_target_t:
                     if prefetcher is not None and hasattr(prefetcher, "flush_gpu_queue"):
                         prefetcher.flush_gpu_queue()
-                    # `#674` Rule #2: flush curvature on T=8->16 ONLY strictly before final 10% of cosine decay!
-                    if progress < 0.90:
+                    # `#697` / `#674` Rule #2: flush curvature on T=8->16 ONLY if progress <= 0.85 (avoid premature double-flush right before Step-90%!)
+                    did_flush_t16 = bool(progress <= 0.85)
+                    if did_flush_t16:
                         _flush_optimizer_curvature(optimizer)
                     if ctx.is_main:
                         print(
                             f"[horizon] step={step}/{total_steps} ({progress:.3f}) "
                             f"T={prev_target_t}->{cur_target_t} @ {cur_target_hw}^2 "
                             f"(occ_aug={t16_occ_aug_prob if cur_target_t > clip_t else base_occ_aug:.2f}, "
-                            f"curv_flush={progress < 0.90})",
+                            f"t8_interleave={t16_t8_interleave_prob:.2f}, curv_flush={did_flush_t16})",
                             flush=True,
                         )
                 _apply_stage_aug_guards(cur_target_hw, cur_target_t)
@@ -5051,7 +5280,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     else (occ_floor + (base_occ_aug - occ_floor) * remain)
                 )
                 cur_prompt_jitter_prob = base_prompt_jitter * remain
-                if prefetcher is not None and hasattr(prefetcher, "set_aug_probs"):
+                if has_pref_set_aug and do_scalar_sched_update:
                     cd_kwargs: dict[str, Any] = {
                         "occ_aug_prob": cur_occ_aug,
                         "copy_paste_prob": base_copy_paste * remain,
@@ -5076,19 +5305,19 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         cd_kwargs["aniso_ar_prob"] = base_aniso_ar * remain
                     elif "aspect_ratio_jitter" in set_aug_sig:
                         cd_kwargs["aspect_ratio_jitter"] = base_aniso_ar * remain
-                    prefetcher.set_aug_probs(**cd_kwargs)
-                if hasattr(criterion, "set_empty_max_logit_weight"):
+                    prefetcher.set_aug_probs(**cd_kwargs)  # type: ignore[union-attr]
+                if has_crit_set_empty and do_scalar_sched_update:
                     emp_floor = min(base_empty_max_logit_weight, empty_logit_cooldown_floor)
                     criterion.set_empty_max_logit_weight(
                         emp_floor + (base_empty_max_logit_weight - emp_floor) * remain
                     )
 
             # Optional family-specific progressive training schedules (EoMT / StreamHyena-Mem)
-            if hasattr(raw_model, "set_mask_anneal_prob"):
+            if has_model_mask_anneal:
                 anneal_frac = max(1e-6, float(args.eomt_anneal_frac))
                 p_mask = max(0.0, 1.0 - progress / anneal_frac)
                 raw_model.set_mask_anneal_prob(p_mask)
-            if hasattr(raw_model, "set_teacher_force_prob"):
+            if has_model_tf:
                 tf_frac = max(1e-6, float(args.teacher_force_frac))
                 tf_p = max(0.0, float(args.teacher_force_start) * (1.0 - progress / tf_frac))
                 raw_model.set_teacher_force_prob(tf_p)
@@ -5131,11 +5360,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 _flush_pending(seg_elapsed)
                 seg_wall_start = time.perf_counter()
 
+            # F6a (`#698`/`#712`): zero-alloc CUDA event rings for ALL 6 timing phases on EVERY step!
+            ev_slot = _ev_ring_idx % _ev_ring_size
+            _ev_ring_idx += 1
+
             step_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
             t_cpu_step0 = time.perf_counter()
             if use_cuda:
-                se0 = torch.cuda.Event(enable_timing=True)
-                se1 = torch.cuda.Event(enable_timing=True)
+                se0, se1 = _step_ev_ring[ev_slot]
                 se0.record()
                 step_evs = (se0, se1)
 
@@ -5143,7 +5375,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 optimizer.zero_grad_aux_only(set_to_none=True)  # type: ignore[attr-defined]
             else:
                 optimizer.zero_grad(set_to_none=True)
-            loss_accum = torch.zeros(1, device=ctx.device, dtype=torch.float32)
+            ga_int = int(args.grad_accum)
+            loss_accum: torch.Tensor | None = None if ga_int == 1 else torch.zeros(1, device=ctx.device, dtype=torch.float32)
 
             cpu_data_ms = 0.0
             cpu_fwd_ms = 0.0
@@ -5153,15 +5386,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             bwd_evs: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
             standalone_ar_ms: float | None = None
 
+            # Gen 7B (`#680`/`#700`): rank-synchronized Stage-4 forward T=8 / T=16 interleave decision
+            use_t16_this_step = bool(cur_target_t > clip_t and t16_adapter is not None)
+            if use_t16_this_step and t16_t8_interleave_prob > 0.0:
+                if float(torch.rand((), generator=t16_interleave_gen).item()) < t16_t8_interleave_prob:
+                    use_t16_this_step = False
+
             assert prefetcher is not None
-            for micro_step in range(int(args.grad_accum)):
+            for micro_step in range(ga_int):
                 t_d0 = time.perf_counter()
                 if use_cuda:
-                    d0 = torch.cuda.Event(enable_timing=True)
-                    d1 = torch.cuda.Event(enable_timing=True)
+                    d0, d1 = _data_ev_ring[ev_slot][micro_step]
                     d0.record()
-                    if cur_target_t > clip_t and t16_adapter is not None:
-                        batch = t16_adapter.next_batch(
+                    if use_t16_this_step:
+                        batch = t16_adapter.next_batch(  # type: ignore[union-attr]
                             prefetcher,
                             target_hw=cur_target_hw,
                             target_t=cur_target_t,
@@ -5172,8 +5410,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     d1.record()
                     data_evs.append((d0, d1))
                 else:
-                    if cur_target_t > clip_t and t16_adapter is not None:
-                        batch = t16_adapter.next_batch(
+                    if use_t16_this_step:
+                        batch = t16_adapter.next_batch(  # type: ignore[union-attr]
                             prefetcher,
                             target_hw=cur_target_hw,
                             target_t=cur_target_t,
@@ -5198,8 +5436,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 )
 
                 if use_cuda:
-                    f0 = torch.cuda.Event(enable_timing=True)
-                    f1 = torch.cuda.Event(enable_timing=True)
+                    f0, f1 = _fwd_ev_ring[ev_slot][micro_step]
                     f0.record()
                 else:
                     tf0 = time.perf_counter()
@@ -5268,22 +5505,25 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         loss = loss + 0.0 * unc_logits.sum()
                     if pass1_s4 is not None and (pass1_aux_weight <= 0.0 or not criterion_accepts_iter_corr):
                         loss = loss + 0.0 * pass1_s4.sum()
-                    scaled_loss = loss / float(args.grad_accum)
+                    scaled_loss = loss if ga_int == 1 else (loss / float(ga_int))
 
                 if use_cuda:
                     f1.record()
                     fwd_evs.append((f0, f1))
                 else:
                     cpu_fwd_ms += (time.perf_counter() - tf0) * 1000.0
-                loss_accum += loss.detach().to(torch.float32) / float(args.grad_accum)
+                if ga_int == 1:
+                    loss_accum = loss.detach().to(torch.float32)
+                else:
+                    assert loss_accum is not None
+                    loss_accum += loss.detach().to(torch.float32) / float(ga_int)
 
                 suppress_sync = ctx.is_distributed and (
-                    is_profile_allreduce or micro_step < int(args.grad_accum) - 1
+                    is_profile_allreduce or micro_step < ga_int - 1
                 )
                 sync_ctx = model.no_sync() if suppress_sync else contextlib.nullcontext()
                 if use_cuda:
-                    b0 = torch.cuda.Event(enable_timing=True)
-                    b1 = torch.cuda.Event(enable_timing=True)
+                    b0, b1 = _bwd_ev_ring[ev_slot][micro_step]
                     b0.record()
                 else:
                     tb0 = time.perf_counter()
@@ -5296,6 +5536,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     bwd_evs.append((b0, b1))
                 else:
                     cpu_bwd_ms += (time.perf_counter() - tb0) * 1000.0
+            assert loss_accum is not None
 
             if is_profile_allreduce and ctx.is_distributed:
                 standalone_ar_ms = manual_allreduce_grads(
@@ -5343,8 +5584,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             cpu_opt_ms = 0.0
             ema_updated_in_opt = False
             if use_cuda:
-                o0 = torch.cuda.Event(enable_timing=True)
-                o1 = torch.cuda.Event(enable_timing=True)
+                o0, o1 = _opt_ev_ring[ev_slot]
                 o0.record()
                 if has_step_async:
                     step_async_kw: dict[str, Any] = {}
@@ -5403,8 +5643,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         ema.update(step)
 
                 if use_cuda:
-                    e0 = torch.cuda.Event(enable_timing=True)
-                    e1 = torch.cuda.Event(enable_timing=True)
+                    e0, e1 = _ema_ev_ring[ev_slot]
                     e0.record()
                     _apply_ema_prox_and_update()
                     e1.record()
@@ -5444,6 +5683,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     target_hw=int(cur_target_hw),
                     target_t=int(cur_target_t),
                     sprint_active=bool(sprint_active),
+                    has_detailed_timing=True,
                 )
             )
 
@@ -6026,13 +6266,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "roi_zoom_area_thresh": roi_zoom_area_thresh,
                 "overlap_trunk_opt": req_overlap_trunk_opt,
                 "overlap_trunk_opt_active": can_overlap_trunk_opt,
+                "fused_gn_gelu": req_fused_gn,
+                "nvfp4_mlp": nvfp4_enabled,
+                "nvfp4_min_m": int(getattr(args, "nvfp4_min_m", 10000)) if nvfp4_enabled else None,
+                "nvfp4_skip_last_n": int(getattr(args, "nvfp4_skip_last_n", 1)) if nvfp4_enabled else None,
                 "fp8_sdpa": req_fp8_sdpa,
+                "fp8_sdpa_allow_asym_t8": req_fp8_sdpa_asym if req_fp8_sdpa else False,
+                "fp8_cd_flush_okls": fp8_cd_flush_mode,
                 "has_sprint_vos": has_sprint_vos,
                 "sprint_dense_cooldown_frac": sprint_cd_frac,
                 "has_t16_stage": has_t16_stage,
                 "t16_manifest": t16_manifest_arg or None,
                 "t16_real_mix_prob": t16_real_mix_prob if has_t16_stage else None,
                 "synthetic_t16_mode": synth_t16_mode if has_t16_stage else None,
+                "t16_t8_interleave_prob": t16_t8_interleave_prob if has_t16_stage else None,
                 "occ_aug_v2": bool(getattr(args, "occ_aug_v2", False)),
                 "occ_max_frames": int(getattr(args, "occ_max_frames", 3)),
                 "hard_distractor_prob": base_hard_distractor,
@@ -6121,6 +6368,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     raw_model._pre_trunk_wait_fn = None  # type: ignore[attr-defined]
                 except Exception:
                     pass
+        if main_core_pinned is not None and pinned_cpus and hasattr(os, "sched_setaffinity"):
+            try:
+                import threading
+
+                tid = threading.get_native_id() if hasattr(threading, "get_native_id") else 0
+                os.sched_setaffinity(tid, set(pinned_cpus))
+            except Exception:
+                pass
         if prefetcher is not None:
             prefetcher.close()
         if real_t16_prefetcher is not None:

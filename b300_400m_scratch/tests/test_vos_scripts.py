@@ -329,9 +329,9 @@ def test_presets_and_optimizers_match_live_registry() -> None:
     assert len(rvs.GEN4_ARCH_PRESETS) == 8
     assert len(rvs.GEN5_ARCH_PRESETS) == 6
     assert len(rvs.GEN6_ARCH_PRESETS) == 17
-    assert len(rvs.GEN7_ARCH_PRESETS) == 5
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 81
-    assert len(script_official) == 81
+    assert len(rvs.GEN7_ARCH_PRESETS) == 7
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 83
+    assert len(script_official) == 83
 
     assert len(rvs.ALL_OPTIMIZERS) == 7
     assert len(rvs.GEN3_OPTIMIZERS) == 6
@@ -2281,7 +2281,7 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
         "corrgdn2_m3_3to1_asym_2tap_2048_l8": "corr_4d_v2",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN6_ARCH_PRESETS} == expected_gen6_presets
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 81
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 83
     expected_gen6_opts = ("hyb_norokls_normuon_v3", "hyb_norokls_v3_1s", "normuon_v3")
     assert rvs.GEN6_OPTIMIZERS == expected_gen6_opts
     for opt in expected_gen6_opts:
@@ -2836,16 +2836,18 @@ def test_gen7_f1_f5_sprint_t16_cli_self_calib_and_screen_blueprint(tmp_path: Pat
         parse_prog_res_horizon_stages,
     )
 
-    # 1. Exact 5 Gen 7 presets registered cleanly (76 -> 81 total)
+    # 1. Exact 7 Gen 7/7B presets registered cleanly (76 -> 81 -> 83 total)
     expected_gen7 = {
         "corrgdn2_sprint_3to1_mfbank_2tap_2048_l8": "corr_gdn2_v3",
         "corrgdn2_sprint_2h2g4a_mfbank_2tap_2048_l8": "corr_gdn2_v3",
         "corrgdn2_3to1_asym_mfbank_2tap_ic2_2048_l8": "corr_gdn2_v3",
         "corrgdn2_sprint_3to1_mfbank_2tap_ic2_2048_l8": "corr_gdn2_v3",
         "corrgdn2_3to1_asym_mfbank_ps4x_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_3to1_asym_mfbank_ps4x_ic2_2048_l8": "corr_gdn2_v3",
+        "corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8": "corr_gdn2_v3",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN7_ARCH_PRESETS} == expected_gen7
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 81
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 83
 
     # 2. F1: NUMA cpulist parsing, disjoint rank CPU partitioning, and _make_ddp_env thread hygiene
     assert _parse_cpulist("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
@@ -2999,13 +3001,140 @@ def test_gen7_f1_f5_sprint_t16_cli_self_calib_and_screen_blueprint(tmp_path: Pat
     assert k0 != k_no_sdpa
     assert k0 == k_diff_unc
 
-    # 5. Validate `#674` Rule #2 guard in train_vos.py source (never flush OKLS curvature at progress >= 0.90!)
+    # 5. Validate `#697` / `#700` Step-90% OKLS flush rule + F1b/F6 + Gen 7B CLI flags, weights & plotting!
     import inspect
     import second_opt.vos.train_vos as _tv_mod
+    from second_opt.vos.data import compute_v6b_lvos_balanced_weights
 
     tv_src = inspect.getsource(_tv_mod.train_vos)
-    assert "progress < 0.895" in tv_src and "progress <= 0.905" not in tv_src
-    assert "progress < 0.90" in tv_src
+    assert "progress <= 0.91 and rem_steps >= 200" in tv_src
+    assert "progress <= 0.85" in tv_src
+    assert "_pin_main_thread_single_core" in tv_src
+    assert "pending_max = 20 if (time_budget_s >= 100.0 or self_calib_budget_s >= 100.0) else 10" in tv_src
+
+    # Verify --help renders cleanly without percent-formatting crash (train_vos.py:2951 fix!)
+    help_text = parser.format_help()
+    assert "--nvfp4-mlp" in help_text and "--t16-t8-interleave-prob" in help_text
+
+    # Gen 7B CLI flags round-trip & calib cache key invalidation
+    g7b_spec_path = tmp_path / "gen7b_custom_test.json"
+    g7b_spec_path.write_text(
+        json.dumps(
+            {
+                "generation": "gen7b_full",
+                "budget_seconds": 600.0,
+                "defaults": {
+                    "fp8_linear": True,
+                    "fp8_recipe": "mxfp8",
+                    "fused_gn_gelu": True,
+                    "nvfp4_mlp": True,
+                    "nvfp4_min_m": 10000,
+                    "nvfp4_skip_last_n": 1,
+                    "fp8_sdpa": True,
+                    "fp8_sdpa_allow_asym_t8": True,
+                    "fp8_cd_flush_okls": "auto",
+                    "t16_manifest": str(t16_man),
+                    "t16_real_mix_prob": 0.70,
+                    "t16_t8_interleave_prob": 0.50,
+                },
+                "runs": [
+                    {
+                        "run_name": "g7b_base",
+                        "model_preset": "corrgdn2_3to1_asym_mfbank_ps4x_2048_l8",
+                        "optimizer": "hyb_norokls_normuon_v3",
+                        "lr": 0.03,
+                    },
+                    {
+                        "run_name": "g7b_no_nvfp4",
+                        "model_preset": "corrgdn2_3to1_asym_mfbank_ps4x_2048_l8",
+                        "optimizer": "hyb_norokls_normuon_v3",
+                        "lr": 0.03,
+                        "nvfp4_mlp": False,
+                    },
+                    {
+                        "run_name": "g7b_diff_interleave",
+                        "model_preset": "corrgdn2_3to1_asym_mfbank_ps4x_2048_l8",
+                        "optimizer": "hyb_norokls_normuon_v3",
+                        "lr": 0.03,
+                        "t16_t8_interleave_prob": 0.0,
+                        "fp8_cd_flush_okls": "never",
+                    },
+                ],
+            }
+        )
+    )
+    _, g7b_specs = rvs.load_custom_spec_file(g7b_spec_path, default_budget_s=600.0)
+    cmd_7b = rvs.build_torchrun_command(
+        g7b_specs[0],
+        output_dir=tmp_path / "g7b_out",
+        train_manifest=str(latest_train.resolve()),
+        val_manifest=str(val_m.resolve()),
+    )
+    p7b = parser.parse_args(cmd_7b[cmd_7b.index("second_opt.vos.train_vos") + 1 :])
+    assert p7b.fused_gn_gelu is True
+    assert p7b.nvfp4_mlp is True
+    assert p7b.nvfp4_min_m == 10000
+    assert p7b.nvfp4_skip_last_n == 1
+    assert p7b.fp8_sdpa is True
+    assert p7b.fp8_sdpa_allow_asym_t8 is True
+    assert p7b.fp8_cd_flush_okls == "auto"
+    assert p7b.t16_t8_interleave_prob == pytest.approx(0.50)
+    # Calib cache key: nvfp4_mlp invalidates; t16_t8_interleave_prob & fp8_cd_flush_okls do NOT!
+    assert rvs._calib_cache_key(g7b_specs[0], 8) != rvs._calib_cache_key(g7b_specs[1], 8)
+    assert rvs._calib_cache_key(g7b_specs[0], 8) == rvs._calib_cache_key(g7b_specs[2], 8)
+
+    # Verify v6b_lvos_balanced preserves domain caps on smaller 12k-clip v7_t16_real manifest!
+    t16_real_man = REPO_ROOT / "data" / "manifests" / "train_manifest_v7_t16_real.json"
+    if t16_real_man.is_file():
+        c16 = json.loads(t16_real_man.read_text())["dataset_counts"]
+        w16 = compute_v6b_lvos_balanced_weights(c16)
+        assert w16["sav"] == pytest.approx(0.275, abs=1e-6)
+        assert w16["lvos_v2"] <= 0.070 + 1e-6
+        assert w16["mosev2"] <= 0.075 + 1e-6
+        assert w16["davis2017"] <= 0.006 + 1e-6
+
+    # Verify plot_vos_results._is_full_budget_record recognizes gen6 / gen7 / _full!
+    for ph in ("gen6", "gen7", "gen6e_full", "gen7b_full"):
+        rec = pvr.VOSRunRecord(
+            run_name=f"r_{ph}",
+            phase=ph,
+            dataset_version="v6b",
+            model_preset="corrgdn2_3to1_asym_mfbank_ps4x_2048_l8",
+            model_family="corr_gdn2_v3",
+            optimizer="hyb_norokls_normuon_v3",
+            film_mode="auto",
+            params_m=395.5,
+            train_wall_s=600.0,
+            completed_steps=5000,
+            total_clips_seen=160000,
+            step_ms=116.5,
+            harmonic_clips_s=274.7,
+            harmonic_frames_s=2197.0,
+            peak_vram_gb=33.4,
+            loss_spikes=0,
+            raw_jf=0.58,
+            ema_jf=0.59,
+            occ_gated_raw_jf=None,
+            occ_gated_ema_jf=None,
+            best_jf=0.59,
+            max_jf=0.59,
+            best_j=0.56,
+            best_f=0.62,
+            davis17_jf=0.70,
+            sav_jf=0.52,
+            lvos_v2_jf=0.55,
+            occ_f1=0.90,
+            occ_acc=0.90,
+            best_ema_decay=0.105,
+            custom_val_raw_jf=0.79,
+            custom_val_ema_jf=0.80,
+            timing_ms={},
+            sum_ratio=1.0,
+            val_history=[],
+            train_sha=None,
+            val_sha=None,
+        )
+        assert pvr._is_full_budget_record(rec) is True
 
     # 6. Validate @arch-critic's embedded 10 x 120s Gen 7A screen blueprint in docs/gen7a_screen_matrix.md!
     bp_doc = REPO_ROOT / "docs" / "gen7a_screen_matrix.md"
@@ -3030,6 +3159,31 @@ def test_gen7_f1_f5_sprint_t16_cli_self_calib_and_screen_blueprint(tmp_path: Pat
                 idx_p = cli_tail.index("--model-preset") + 1
                 cli_tail = list(cli_tail)
                 cli_tail[idx_p] = "corrgdn2_3to1_asym_mfbank_2tap_2048_l8"
+            p_bp = parser.parse_args(cli_tail)
+            assert p_bp.run_name == sp.run_name
+
+    # 7. Validate @arch-critic's embedded 8 x 600s Gen 7B Mega-Showdown blueprint in docs/gen7b_600s_matrix_plan.md!
+    bp7b_doc = REPO_ROOT / "docs" / "gen7b_600s_matrix_plan.md"
+    if bp7b_doc.is_file():
+        m7b = re.search(r"```json\s*(\{.*?\})\s*```", bp7b_doc.read_text(), flags=re.S)
+        assert m7b is not None
+        bp7b_json = tmp_path / "gen7b_blueprint.json"
+        bp7b_json.write_text(m7b.group(1))
+        gen7b_name, bp7b_specs = rvs.load_custom_spec_file(bp7b_json, default_budget_s=600.0)
+        assert gen7b_name == "gen7b_full"
+        assert len(bp7b_specs) == 8
+        for sp in bp7b_specs:
+            cmd = rvs.build_torchrun_command(
+                sp,
+                output_dir=tmp_path / "bp7b_out",
+                train_manifest=str(latest_train.resolve()),
+                val_manifest=str(val_m.resolve()),
+            )
+            cli_tail = cmd[cmd.index("second_opt.vos.train_vos") + 1 :]
+            if sp.model_preset not in VOS_PRESETS:
+                idx_p = cli_tail.index("--model-preset") + 1
+                cli_tail = list(cli_tail)
+                cli_tail[idx_p] = "corrgdn2_3to1_asym_mfbank_ps4x_2048_l8"
             p_bp = parser.parse_args(cli_tail)
             assert p_bp.run_name == sp.run_name
 

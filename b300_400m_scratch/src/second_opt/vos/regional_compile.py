@@ -66,6 +66,7 @@ CHANNELS_LAST_CONV_ATTRS: tuple[str, ...] = (
     "enc2d",
     "decoder",
     "corr_enc",
+    "mid_corr_block",
     "hi_in",
     "lo_s16",
     "lo_s32",
@@ -185,6 +186,11 @@ def configure_dynamo_for_regional_compile(
     # Pre-warm lazy kernel module globals before Dynamo traces any region
     _vos_models._get_corr_kernels()
     _vos_models._get_fp8_fused()
+    if hasattr(_vos_models, "_get_fused_gn"):
+        try:
+            _vos_models._get_fused_gn()
+        except Exception:
+            pass
 
 
 def patch_channels_last_1x1(model: nn.Module) -> int:
