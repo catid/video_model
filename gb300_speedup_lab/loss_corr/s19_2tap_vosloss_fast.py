@@ -48,11 +48,13 @@ import torch.nn.functional as F
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
 
     _HAS_TRITON = True
 except Exception:  # pragma: no cover
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
+    libdevice = None  # type: ignore[assignment]
     _HAS_TRITON = False
 
 
@@ -2483,9 +2485,10 @@ if _HAS_TRITON:
                     u = k0 * (z + k1 * z * z2)
                     t = _s19_stable_tanh(u)
                     dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
+                # Round to storage dtype BEFORE reducing so Pass 2 is self-consistent (#933-7) and `dW/dB`
+                # do not depend on whether `dx` is requested (#1054).
+                dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
                 if STORE_DZ:
-                    # Round to storage dtype BEFORE reducing so Pass 2 is self-consistent (#933-7).
-                    dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
                     tl.store(dz_n + offs, dz)
             else:
                 dz = dyf
@@ -2513,8 +2516,8 @@ if _HAS_TRITON:
                     u = k0 * (z + k1 * z * z2)
                     t = _s19_stable_tanh(u)
                     dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
+                dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
                 if STORE_DZ:
-                    dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
                     tl.store(dz_n + offs, dz, mask=hm[:, None])
             else:
                 dz = dyf
@@ -2573,7 +2576,7 @@ if _HAS_TRITON:
             # Subtract mean_c BEFORE scaling to avoid catastrophic cancellation at high DC offsets!
             # `(dz * w - c2)` first: with `c2` the exact group mean this cancels to an exact 0 on constant
             # groups regardless of FMA contraction (#933-7).
-            dx = (dzf * w_c[None, :] - c2_c[None, :]) * rstd_c[None, :] + (xf - mean_c[None, :]) * b_c[None, :]
+            dx = (libdevice.mul_rn(dzf, w_c[None, :]) - c2_c[None, :]) * rstd_c[None, :] + (xf - mean_c[None, :]) * b_c[None, :]
             tl.store(dx_n + offs, dx, mask=hm[:, None])
 
 
@@ -2680,6 +2683,8 @@ def _s19_gn_bwd_pytorch(
             z2 = z * z
             t = torch.tanh(k0 * (z + k1 * z * z2))
             dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
+        # Match the Triton path: round `dz` to the activation dtype before any reduction (#933-7, #1148).
+        dz = dz.to(dtype=x.dtype).to(dtype=acc_dt)
     else:
         dz = dyf
     if need_dx:
@@ -2845,7 +2850,8 @@ def _s19_gn_bwd_core(
     part_ds = torch.empty((N, split_hw, C), device=dev, dtype=torch.float32)
     part_db = torch.empty((N, split_hw, C), device=dev, dtype=torch.float32)
 
-    nw_bp1 = 8 if (gelu_mode == _GELU_TANH and block_hw * C >= 4096) else nw
+    # 8 warps for tanh at `BLOCK_HW*C >= 2048` (FP16 tanh `C=128` spilled 4 B at 4 warps, #1148).
+    nw_bp1 = 8 if (gelu_mode == _GELU_TANH and block_hw * C >= 2048) else nw
     k_bp1 = ("gn_bp1", C, G, has_w, has_b, gelu_mode, store_dz, split_hw, block_hw, nw_bp1, x.dtype, w_t.dtype, b_t.dtype)
     a_bp1 = (dy_nhwc, x_nhwc, w_t, b_t, mean, rstd, part_ds, part_db, dx_nhwc, HW)
     if not _try_fast_run(k_bp1, split_hw, N, 1, stream_h, a_bp1):

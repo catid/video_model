@@ -1038,16 +1038,22 @@ def ema_or_swa_eval_context(
 
 
 class NativeTrainVOSEMAAdapter:
-    """`train_vos.py`-compatible view of walnut's `HexaPowerEMASWA` / `LateTailSWA` averagers (#933-1).
+    """`train_vos.py`-compatible view of walnut's EMA/SWA averagers (#933-1, #1054, #1148).
 
     Native `train_vos.py` reads `ema.decays` / `ema.eval_keys`, calls `with ema.swap_in(key[, invalidate_cache_fn=])`,
-    `ema.update(step, progress=...)`, and `ema.apply_ema_prox_(w)`. Hexa's `swap_in` returns `None` (not a context
-    manager) and LateTail's takes no key, so passing `handle.ema` to the native trainer crashes at the first eval /
-    checkpoint. This adapter exposes exactly that contract; every other attribute is forwarded to the wrapped object.
+    `ema.update(step, progress=...)`, and `ema.apply_ema_prox_(w)`:
+      - `HexaPowerEMASWA`: `swap_in` returns `None` (not a context manager) -> wrapped.
+      - `LateTailSWA`: `swap_in` takes no key -> wrapped.
+      - `ShardedPowerModelEMA`: already native-compatible except `apply_ema_prox_`, whose native fallback lerps
+        owner shards only (no re-broadcast, stale Hyena eval caches) -> adds a synced `apply_ema_prox_`.
+    Every other attribute is forwarded to the wrapped object.
     """
 
-    def __init__(self, ema: Any) -> None:
+    def __init__(self, ema: Any, model: nn.Module | None = None) -> None:
         object.__setattr__(self, "_ema", ema)
+        object.__setattr__(self, "_kind", _native_ema_kind(ema))
+        # Only used for Hyena eval-cache invalidation with pre-#1153 sharded averagers lacking `_model`.
+        object.__setattr__(self, "_model_ref", model if model is not None else getattr(ema, "_model", None))
 
     def __getattr__(self, name: str) -> Any:
         return getattr(object.__getattribute__(self, "_ema"), name)
@@ -1056,32 +1062,80 @@ class NativeTrainVOSEMAAdapter:
     def wrapped(self) -> Any:
         return self._ema
 
-    def _is_hexa(self) -> bool:
-        return hasattr(self._ema, "sigmas") and hasattr(self._ema, "swa_keys")
-
     @property
     def decays(self) -> list[Any]:
         # Float EMA keys only (native uses `min(ema.decays)` as the fast shadow for prox pulls).
-        return [float(s) for s in self._ema.sigmas] if self._is_hexa() else []
+        if self._kind == "hexa":
+            return [float(s) for s in self._ema.sigmas]
+        if self._kind == "sharded":
+            return list(self._ema.decays)
+        return []
 
     @property
     def eval_keys(self) -> list[Any]:
-        if self._is_hexa():
+        if self._kind == "hexa":
             keys: list[Any] = [float(s) for s in self._ema.sigmas]
             counts = getattr(self._ema, "swa_counts", {})
             shadows = getattr(self._ema, "swa_shadows", {})
             keys.extend(k for k in self._ema.swa_keys if counts.get(k, 0) > 0 and shadows.get(k) is not None)
             return keys
+        if self._kind == "sharded":
+            ema = self._ema
+            if hasattr(ema, "eval_keys"):
+                return list(ema.eval_keys)
+            # Pre-#1153 `ShardedPowerModelEMA` (no `eval_keys`): sigmas + the single SWA slot once it has samples.
+            keys = [float(s) for s in ema.decays]
+            if getattr(ema, "swa_shadow", None) is not None and int(getattr(ema, "_swa_count", 0)) > 0:
+                keys.append("swa")
+            return keys
         return ["swa"] if bool(getattr(self._ema, "is_active", False)) else []
+
+    def _is_swapped(self) -> bool:
+        ema = self._ema
+        # `ShardedPowerModelEMA.swap_in` keeps its backup in generator locals (no `_swapped_in`/`_backup`), so the
+        # adapter records the sharded swap depth ON THE AVERAGER (shared by every adapter wrapping it) (#1177).
+        if int(getattr(ema, _SHARDED_SWAP_DEPTH_ATTR, 0)) > 0:
+            return True
+        return bool(getattr(ema, "_swapped_in", False)) or getattr(ema, "_backup", None) is not None
 
     @contextlib.contextmanager
     def swap_in(self, key: Any = None, invalidate_cache_fn: Callable[[], Any] | None = None) -> Iterator[bool]:
         ema = self._ema
-        if self._is_hexa():
-            ema.swap_in(key)
-            swapped = True
-        else:
-            swapped = bool(ema.swap_in())
+        if self._kind == "sharded":
+            native_invalidate = _accepts_kwarg(ema.swap_in, "invalidate_cache_fn")
+            # Pre-#1153 `swap_in(sigma)` has no `invalidate_cache_fn=`: invalidate around the swap ourselves.
+            own_invalidate = invalidate_cache_fn is not None and not native_invalidate
+            try:
+                cm = ema.swap_in(key, invalidate_cache_fn=invalidate_cache_fn) if native_invalidate else ema.swap_in(key)
+                with cm:
+                    depth = int(getattr(ema, _SHARDED_SWAP_DEPTH_ATTR, 0))
+                    setattr(ema, _SHARDED_SWAP_DEPTH_ATTR, depth + 1)
+                    try:
+                        if own_invalidate:
+                            invalidate_cache_fn()
+                        yield True
+                    finally:
+                        setattr(ema, _SHARDED_SWAP_DEPTH_ATTR, depth)
+            finally:
+                if own_invalidate:
+                    invalidate_cache_fn()
+            return
+        was_swapped = self._is_swapped()
+        try:
+            if self._kind == "hexa":
+                ema.swap_in(key)
+                swapped = True
+            else:
+                swapped = bool(ema.swap_in())
+        except BaseException:
+            # Roll back ONLY a partial swap this call installed: a rejected nested swap must never undo the
+            # active outer swap (#1148), and a rollback error must not mask the primary failure.
+            if not was_swapped and self._is_swapped():
+                try:
+                    ema.swap_out()
+                except BaseException:
+                    pass
+            raise
         try:
             if invalidate_cache_fn is not None:
                 invalidate_cache_fn()
@@ -1093,30 +1147,101 @@ class NativeTrainVOSEMAAdapter:
                 invalidate_cache_fn()
 
     def update(self, step: int, progress: float | None = None) -> Any:
-        if self._is_hexa():
+        if self._kind == "hexa" or (self._kind == "sharded" and _accepts_kwarg(self._ema.update, "progress")):
             return self._ema.update(int(step), progress=progress)
+        # LateTailSWA and pre-#1153 `ShardedPowerModelEMA.update(step)` take no `progress`.
         return self._ema.update(int(step))
 
     @torch.no_grad()
     def apply_ema_prox_(self, w_pull: float) -> None:
-        """Pull live weights toward the fastest EMA shadow: `p <- p + w * (shadow_fast - p)` (Hexa only)."""
-        if not self._is_hexa() or not self.decays or float(w_pull) <= 0.0:
+        """Pull live weights toward the fastest EMA shadow `p <- p + w * (shadow_fast - p)` on EVERY rank.
+
+        Each rank lerps only the params it owns toward its local shadow, then the averager's own sharded
+        reconstruction re-broadcasts owner values and Hyena eval caches are invalidated. Owned params are backed
+        up first and restored if reconstruction fails, so a comm/validation failure never leaves ranks diverged.
+        """
+        if self._kind not in ("hexa", "sharded") or not self.decays or float(w_pull) <= 0.0:
             return
         ema = self._ema
-        ema.swap_in(min(self.decays))  # live weights are now the (ZeRO-gathered) shadow; `_backup` holds the live copy
-        live = ema._backup
-        for p, p_live in zip(ema._all_param_objs, live):
-            p_live.lerp_(p.data.to(dtype=p_live.dtype), float(w_pull))
-        ema.swap_out()  # restores the (now pulled) backup bit-exactly
+        if self._is_swapped():
+            raise RuntimeError("apply_ema_prox_ called while an EMA shadow is swapped in")
+        ema._refresh_plan_ptrs_if_needed()
+        fast = min(self.decays)
+        if self._kind == "hexa":
+            sh_list = ema._resolve_shadow_list(fast)
+        else:
+            # Present only in opt_ema bundles newer than #1153; older HEADs
+            # lack it and their sharding is always reconstructible.
+            validate = getattr(ema, "_validate_reconstructible_sharding", None)
+            if callable(validate):
+                validate()
+            sh_list = ema.shadows[float(fast)]
+        local = list(ema._local_params)
+        backup = [lp.detach().clone() for lp in local]
+        try:
+            for lp, sh_t in zip(local, sh_list):
+                lp.lerp_(sh_t.to(dtype=lp.dtype), float(w_pull))
+            if self._kind == "hexa":
+                ema._reconstruct_sharded_matrices_()
+                ema._invalidate_model_eval_caches()
+            else:
+                if getattr(ema, "shard_ema", False):
+                    ema._sync_sharded_params_fp32()
+                inval = getattr(ema, "_invalidate_model_eval_cache", None)
+                if callable(inval):
+                    inval(None)
+                else:
+                    # Pre-#1153 averager has no model handle: invalidate via the tracked params' owner modules.
+                    _invalidate_hyena_eval_caches(self.__dict__.get("_model_ref"))
+        except BaseException:
+            for lp, b in zip(local, backup):
+                lp.copy_(b)
+            raise
 
 
-def wrap_ema_for_native_train_vos(ema: Any) -> Any:
+_SHARDED_SWAP_DEPTH_ATTR = "_walnut_native_swap_depth"
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _invalidate_hyena_eval_caches(model: Any) -> None:
+    """Mirror of `ShardedPowerModelEMA._invalidate_model_eval_cache(None)` for averagers without a model handle."""
+    if model is None:
+        return
+    try:
+        from second_opt.vos.hyena_nd import invalidate_eval_filter_cache
+    except ImportError:
+        invalidate_eval_filter_cache = None  # type: ignore[assignment]
+    if invalidate_eval_filter_cache is not None:
+        invalidate_eval_filter_cache(model)
+    for mod in model.modules():
+        for attr in ("invalidate_eval_filter_cache", "clear_eval_filter_cache"):
+            m_fn = getattr(mod, attr, None)
+            if callable(m_fn):
+                m_fn()
+
+
+def _native_ema_kind(ema: Any) -> str:
+    if hasattr(ema, "sigmas") and hasattr(ema, "swa_keys") and hasattr(ema, "swap_out"):
+        return "hexa"
+    if hasattr(ema, "swap_out") and not hasattr(ema, "decays"):
+        return "late_tail"
+    if hasattr(ema, "shadows") and hasattr(ema, "decays") and hasattr(ema, "_sync_sharded_params_fp32"):
+        return "sharded"
+    return "native"
+
+
+def wrap_ema_for_native_train_vos(ema: Any, model: nn.Module | None = None) -> Any:
     """Return an object honoring native `train_vos.py`'s EMA contract (pass-through for native-compatible EMAs)."""
     if ema is None or isinstance(ema, NativeTrainVOSEMAAdapter):
         return ema
-    is_hexa = hasattr(ema, "sigmas") and hasattr(ema, "swa_keys") and hasattr(ema, "swap_out")
-    is_late_tail = hasattr(ema, "swap_out") and not hasattr(ema, "decays") and not is_hexa
-    return NativeTrainVOSEMAAdapter(ema) if (is_hexa or is_late_tail) else ema
+    return NativeTrainVOSEMAAdapter(ema, model=model) if _native_ema_kind(ema) != "native" else ema
 
 
 @dataclass
@@ -1139,7 +1264,7 @@ class WalnutStackHandle:
     @property
     def native_train_vos_ema(self) -> Any:
         """`self.ema` wrapped for native `train_vos.py` (`.decays`, `.eval_keys`, `with swap_in(key)`, `update`)."""
-        return wrap_ema_for_native_train_vos(self.ema)
+        return wrap_ema_for_native_train_vos(self.ema, model=self.raw_model)
 
     def attach_ddp_bf16_zclip_hook(
         self,

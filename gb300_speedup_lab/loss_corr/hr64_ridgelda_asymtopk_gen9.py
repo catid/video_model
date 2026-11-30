@@ -2251,13 +2251,7 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
     """
     c = cfg if cfg is not None else HR64AsymTopKConfig()
     c.validate()
-    if getattr(model, "_gen9_hr64_asymtopk_patched", False):
-        prev_saved = model._gen9_hr64_asymtopk_saved
-        if prev_saved.get("cfg") == c and "report" in prev_saved:
-            # #933-11: identical re-apply is a no-op (keeps trained matcher weights + optimizer references).
-            return dict(prev_saved["report"])
-        unpatch_model_hr64_ridgelda_asymtopk_gen9(model)
-
+    # Validate BEFORE touching an existing install, so a rejected re-config leaves the working patch intact (#1054).
     dec_chk = getattr(model, "decoder", None)
     if c.enable_hr64_ridgelda and dec_chk is not None:
         if getattr(getattr(dec_chk, "_orig_mod", dec_chk), "hr64_ridgelda", None) is not None:
@@ -2266,6 +2260,12 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
                 "decoder already has a native `hr64_ridgelda` matcher; use "
                 "HR64AsymTopKConfig(enable_hr64_ridgelda=False) to add only AsymKV-TopK"
             )
+    if getattr(model, "_gen9_hr64_asymtopk_patched", False):
+        prev_saved = model._gen9_hr64_asymtopk_saved
+        if prev_saved.get("cfg") == c and "report" in prev_saved:
+            # #933-11: identical re-apply is a no-op (keeps trained matcher weights + optimizer references).
+            return dict(prev_saved["report"])
+        unpatch_model_hr64_ridgelda_asymtopk_gen9(model)
 
     # Determine device & param dtype cleanly
     first_p = next(model.parameters(), None)

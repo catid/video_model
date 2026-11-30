@@ -3494,3 +3494,183 @@ def test_native_train_vos_ema_adapter_hexa_and_late_tail_cpu() -> None:
     for p, q, s in zip(m2.parameters(), live, shadow):
         assert torch.allclose(p, q + 0.25 * (s - q), atol=1e-6, rtol=0.0)
     assert hexa._backup is None  # not left swapped in
+
+
+def test_native_train_vos_ema_adapter_failed_swap_restores_live_weights_cpu() -> None:
+    """#1054: a swap that fails part-way must call `swap_out()` before re-raising."""
+    from gb300_speedup_lab.walnut_dropin import NativeTrainVOSEMAAdapter
+
+    class _FailingSWA:
+        is_active = True
+
+        def __init__(self, partial: bool) -> None:
+            self.partial = partial
+            self.swapped_out = 0
+            self._swapped_in = False
+
+        def swap_in(self) -> bool:
+            if self.partial:
+                self._swapped_in = True  # shadow weights partially installed before the failure
+            raise RuntimeError("simulated all_gather failure")
+
+        def swap_out(self) -> None:
+            self.swapped_out += 1
+            self._swapped_in = False
+
+        def update(self, step: int) -> bool:  # noqa: ARG002
+            return True
+
+    for partial, expected in ((True, 1), (False, 0)):
+        swa = _FailingSWA(partial)
+        ad = NativeTrainVOSEMAAdapter(swa)
+        with pytest.raises(RuntimeError, match="simulated"):
+            with ad.swap_in("swa"):
+                pass
+        assert swa.swapped_out == expected and swa._swapped_in is False
+
+
+def test_native_train_vos_ema_adapter_nested_swap_prox_rollback_and_sharded_power_cpu() -> None:
+    """#1148: nested rejected swap keeps the outer swap; failed prox restores owners; ShardedPowerModelEMA prox."""
+    from gb300_speedup_lab.opt_ema.batched_sharded_ema import ShardedPowerModelEMA
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import HexaPowerEMASWA
+    from gb300_speedup_lab.walnut_dropin import NativeTrainVOSEMAAdapter, wrap_ema_for_native_train_vos
+
+    def _train(m: nn.Module, ad: Any, steps: int = 5) -> None:
+        for step in range(1, steps + 1):
+            with torch.no_grad():
+                for p in m.parameters():
+                    p.add_(0.1)
+            ad.update(step, progress=step / 10.0)
+
+    # --- Hexa: nested rejected swap must not undo the outer swap ---
+    torch.manual_seed(0)
+    m = nn.Linear(8, 4, bias=True)
+    ad = wrap_ema_for_native_train_vos(
+        HexaPowerEMASWA(m, sigmas=(0.05, 0.10), swa_tail_fracs=None, update_every=1, shard_ema=False)
+    )
+    _train(m, ad)
+    live = [p.detach().clone() for p in m.parameters()]
+    with ad.swap_in(0.05):
+        shadow = [p.detach().clone() for p in m.parameters()]
+        with pytest.raises(RuntimeError):
+            with ad.swap_in(0.05):
+                pass
+        assert all(torch.equal(p, s) for p, s in zip(m.parameters(), shadow))  # outer swap still active
+    assert all(torch.equal(p, q) for p, q in zip(m.parameters(), live))
+
+    # --- Hexa: failed reconstruction rolls owned params back ---
+    hexa = ad.wrapped
+
+    def _boom() -> None:
+        raise RuntimeError("simulated all_gather failure")
+
+    orig_rec = hexa._reconstruct_sharded_matrices_
+    hexa._reconstruct_sharded_matrices_ = _boom  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="simulated"):
+            ad.apply_ema_prox_(0.5)
+    finally:
+        hexa._reconstruct_sharded_matrices_ = orig_rec  # type: ignore[method-assign]
+    assert all(torch.equal(p, q) for p, q in zip(m.parameters(), live))
+
+    # --- ShardedPowerModelEMA: adapter adds a synced `apply_ema_prox_` ---
+    torch.manual_seed(1)
+    m2 = nn.Linear(8, 4, bias=True)
+    spe = ShardedPowerModelEMA(m2, sigmas=(0.05, 0.10), update_every=1, shard_ema=False, use_triton=False)
+    ad2 = wrap_ema_for_native_train_vos(spe)
+    assert isinstance(ad2, NativeTrainVOSEMAAdapter) and ad2.decays == list(spe.decays)
+    _train(m2, ad2)
+    live2 = [p.detach().clone() for p in m2.parameters()]
+    with ad2.swap_in(min(ad2.decays)):
+        shadow2 = [p.detach().clone() for p in m2.parameters()]
+    ad2.apply_ema_prox_(0.25)
+    for p, q, s in zip(m2.parameters(), live2, shadow2):
+        assert torch.allclose(p, q + 0.25 * (s - q), atol=1e-6, rtol=0.0)
+
+
+def test_native_train_vos_ema_adapter_sharded_swap_guard_and_legacy_head_api_cpu() -> None:
+    """#1177: prox pull inside a sharded swap must raise (even via a 2nd adapter); pre-#1153 API must work."""
+    import contextlib as _ctx
+
+    from gb300_speedup_lab.opt_ema.batched_sharded_ema import ShardedPowerModelEMA
+    from gb300_speedup_lab.walnut_dropin import NativeTrainVOSEMAAdapter, wrap_ema_for_native_train_vos
+
+    torch.manual_seed(2)
+    m = nn.Linear(8, 4, bias=True)
+    spe = ShardedPowerModelEMA(m, sigmas=(0.05, 0.10), update_every=1, shard_ema=False, use_triton=False)
+    ad = wrap_ema_for_native_train_vos(spe)
+    for step in range(1, 6):
+        with torch.no_grad():
+            for p in m.parameters():
+                p.add_(0.1)
+        ad.update(step, progress=step / 10.0)
+    live = [p.detach().clone() for p in m.parameters()]
+    with ad.swap_in(0.05):
+        assert ad._is_swapped()
+        with pytest.raises(RuntimeError, match="swapped in"):
+            ad.apply_ema_prox_(0.5)
+        with pytest.raises(RuntimeError, match="swapped in"):
+            wrap_ema_for_native_train_vos(spe).apply_ema_prox_(0.5)  # fresh adapter shares the depth
+    assert not ad._is_swapped()
+    assert all(torch.equal(p, q) for p, q in zip(m.parameters(), live))
+    # Depth is restored when the swap body raises.
+    with pytest.raises(ValueError):
+        with ad.swap_in(0.05):
+            raise ValueError("body")
+    assert not ad._is_swapped()
+    assert all(torch.equal(p, q) for p, q in zip(m.parameters(), live))
+
+    # --- Legacy (pre-#1153 HEAD) API: swap_in(sigma), update(step), no eval_keys/_validate/_invalidate ---
+    class _LegacySharded:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.decays = list(inner.decays)
+            self.sigmas = list(inner.decays)
+            self.shadows = inner.shadows
+            self.shard_ema = False
+            self.swa_shadow = None
+            self._swa_count = 0
+            self._local_params = inner._local_params
+            self.updates: list[int] = []
+
+        def _refresh_plan_ptrs_if_needed(self) -> bool:
+            return False
+
+        def _sync_sharded_params_fp32(self) -> None:
+            return None
+
+        def update(self, step: int) -> bool:
+            self.updates.append(int(step))
+            return True
+
+        @_ctx.contextmanager
+        def swap_in(self, sigma: Any):
+            with self._inner.swap_in(sigma):
+                yield
+
+    torch.manual_seed(3)
+    m3 = nn.Linear(8, 4, bias=True)
+    inner = ShardedPowerModelEMA(m3, sigmas=(0.05, 0.10), update_every=1, shard_ema=False, use_triton=False)
+    for step in range(1, 6):
+        with torch.no_grad():
+            for p in m3.parameters():
+                p.add_(0.1)
+        inner.update(step)
+    calls: list[str] = []
+    m3.invalidate_eval_filter_cache = lambda: calls.append("mod")  # type: ignore[attr-defined]
+    leg = _LegacySharded(inner)
+    ad3 = NativeTrainVOSEMAAdapter(leg, model=m3)
+    assert ad3._kind == "sharded" and ad3.eval_keys == [0.05, 0.10]
+    assert ad3.update(6, progress=0.6) is True and leg.updates == [6]
+    live3 = [p.detach().clone() for p in m3.parameters()]
+    with ad3.swap_in(0.05, invalidate_cache_fn=lambda: calls.append("fn")):
+        shadow3 = [p.detach().clone() for p in m3.parameters()]
+        with pytest.raises(RuntimeError, match="swapped in"):
+            ad3.apply_ema_prox_(0.5)
+    assert [c for c in calls if c == "fn"] == ["fn", "fn"]  # adapter invalidates before + after the legacy swap
+    assert all(torch.equal(p, q) for p, q in zip(m3.parameters(), live3))
+    calls.clear()
+    ad3.apply_ema_prox_(0.25)
+    assert "mod" in calls
+    for p, q, s in zip(m3.parameters(), live3, shadow3):
+        assert torch.allclose(p, q + 0.25 * (s - q), atol=1e-6, rtol=0.0)

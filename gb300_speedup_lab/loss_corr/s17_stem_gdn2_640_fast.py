@@ -65,11 +65,13 @@ import torch.nn.functional as F
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
 
     _HAS_TRITON = True
 except Exception:  # pragma: no cover
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
+    libdevice = None  # type: ignore[assignment]
     _HAS_TRITON = False
 
 from gb300_speedup_lab.loss_corr.hyena_640_gridz_and_fft_wave10 import (
@@ -507,6 +509,8 @@ def _s17_groupnorm_gelu_bwd_pytorch(
             u = _SQRT_2_OVER_PI * (z + _GELU_TANH_C * z * z2)
             t = torch.tanh(u)
             dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * _SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_C * z2))
+        # Match the Triton path: round `dz` to the activation dtype before any reduction (#933-7, #1148).
+        dz = dz.to(dtype=x.dtype).to(dtype=dyf.dtype)
     else:
         dz = dyf
 
@@ -829,10 +833,11 @@ if _HAS_TRITON:
                     u = k0 * (z + k1 * z * z2)
                     t = _s17_stable_tanh(u)
                     dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
+                # Round `dz` to its storage dtype BEFORE the reductions so Pass 2's direct term and the
+                # `c1/c2` group corrections see identical values (exact `dx = 0` on constant groups, #933-7),
+                # and so `dW/dB` do not depend on whether `dx` is requested (#1054).
+                dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
                 if STORE_DZ:
-                    # Round `dz` to its storage dtype BEFORE the reductions so Pass 2's direct term and the
-                    # `c1/c2` group corrections see identical values (exact `dx = 0` on constant groups, #933-7).
-                    dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
                     tl.store(dz_n_ptr + offs, dz, mask=mask2d)
             else:
                 dz = dyf
@@ -950,7 +955,8 @@ if _HAS_TRITON:
             xf = tl.load(x_n_ptr + offs, mask=mask2d, other=0.0).to(tl.float32)
             dzf = tl.load(dz_n_ptr + offs, mask=mask2d, other=0.0).to(tl.float32)
             x_hat = (xf - mean_c[None, :]) * rstd_c[None, :]
-            dx_hat = dzf * w_c[None, :] if HAS_WEIGHT else dzf
+            # `mul_rn` keeps `dz*w` rounded (no FMA contraction into the subtraction below, #1054).
+            dx_hat = libdevice.mul_rn(dzf, w_c[None, :]) if HAS_WEIGHT else dzf
             dx = (dx_hat - x_hat * c1_c[None, :] - c2_c[None, :]) * rstd_c[None, :]
             tl.store(dx_n_ptr + offs, dx, mask=mask2d)
 
@@ -1732,7 +1738,7 @@ def _s17_gn_gelu_bwd_op(
             k_br,
             (N, G),
             rt_br,
-            {"C_PER_G": C_per_G, "HAS_WEIGHT": has_w, "SPLIT_HW": SPLIT_BWD, "CPG_TILE": CPG_TILE, "num_warps": 2},
+            {"C_PER_G": C_per_G, "HAS_WEIGHT": has_w, "SPLIT_HW": SPLIT_BWD, "CPG_TILE": CPG_TILE, "num_warps": 4},
             dev,
             sh,
         )

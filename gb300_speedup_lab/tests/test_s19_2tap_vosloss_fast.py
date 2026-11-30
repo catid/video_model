@@ -872,3 +872,43 @@ def test_s19_gn_gelu_bwd_exact_zero_dx_on_constant_groups(dtype: torch.dtype, ap
         (gx,) = torch.autograd.grad(y, x, torch.ones_like(y))
         assert torch.isfinite(gx).all()
         assert gx.abs().max().item() == 0.0, f"{shape} {dtype} {approx}: max|dx|={gx.abs().max().item()}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_s19_gn_gelu_dw_db_independent_of_dx_request(dtype: torch.dtype) -> None:
+    """#1054: `dW/dB` must be bit-identical whether or not `dx` is requested (same `dz` rounding)."""
+    from gb300_speedup_lab.loss_corr.s19_2tap_vosloss_fast import s19_fused_groupnorm_gelu
+
+    torch.manual_seed(0)
+    x0 = torch.randn(2, 64, 8, 8, device="cuda", dtype=dtype).to(memory_format=torch.channels_last)
+    w0 = torch.randn(64, device="cuda", dtype=dtype)
+    b0 = torch.randn(64, device="cuda", dtype=dtype)
+    dy = torch.randn_like(x0)
+    grads = []
+    for need_dx in (True, False):
+        x = x0.clone().requires_grad_(need_dx)
+        w = w0.clone().requires_grad_(True)
+        b = b0.clone().requires_grad_(True)
+        y = s19_fused_groupnorm_gelu(x, w, b, num_groups=8, eps=1e-5, gelu_approximate="none")
+        gw, gb = torch.autograd.grad(y, (w, b), dy)
+        grads.append((gw, gb))
+    assert torch.equal(grads[0][0], grads[1][0]) and torch.equal(grads[0][1], grads[1][1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_s19_gn_bwd_tanh_fp16_c128_large_hw_zero_spills() -> None:
+    """#1148: FP16 tanh-GELU Pass 1 at `C=128` (`HW=65536`) must compile with 0 spills (8-warp schedule)."""
+    from gb300_speedup_lab.loss_corr import s19_2tap_vosloss_fast as s19
+
+    x = torch.randn(1, 128, 256, 256, device="cuda", dtype=torch.float16).to(memory_format=torch.channels_last)
+    x.requires_grad_(True)
+    w = torch.randn(128, device="cuda", dtype=torch.float16, requires_grad=True)
+    b = torch.randn(128, device="cuda", dtype=torch.float16, requires_grad=True)
+    y = s19.s19_fused_groupnorm_gelu(x, w, b, num_groups=8, eps=1e-5, gelu_approximate="tanh")
+    torch.autograd.grad(y, (x, w, b), torch.randn_like(y))
+    torch.cuda.synchronize()
+    cks = s19.get_s19_compiled_kernels()
+    assert cks
+    for name, ck in cks.items():
+        assert int(getattr(ck, "n_spills", 0)) == 0, f"{name}: spills={ck.n_spills}"

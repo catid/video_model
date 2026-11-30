@@ -487,3 +487,22 @@ def test_hr64_asymkv_compressed_kv_rejects_is_causal() -> None:
         hr.forward_fa3d_asymkv_topk(
             attn, x, thw=(2, 4, 4), n_prefix_tokens=4, topk_idx=tk, is_causal=True, stride_override=2
         )
+
+
+def test_hr64_rejected_native_reconfig_keeps_existing_install() -> None:
+    """#1054: a rejected native-matcher re-config must not tear down a working AsymKV-TopK install."""
+    from second_opt.vos.models import build_vos_model
+
+    m = build_vos_model(
+        "debug_corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_hr64_asymtopk",
+        t_len=4, img_size=64, hyena_backend="pytorch", grad_checkpoint=False,
+    )
+    rep = hr.patch_model_hr64_ridgelda_asymtopk_gen9(
+        m, hr.HR64AsymTopKConfig(enable_hr64_ridgelda=False, enable_asymkv_topk=True)
+    )
+    assert getattr(m, "_gen9_hr64_asymtopk_patched", False) is True
+    with pytest.raises(ValueError, match="native `hr64_ridgelda`"):
+        hr.patch_model_hr64_ridgelda_asymtopk_gen9(m, hr.HR64AsymTopKConfig(enable_hr64_ridgelda=True))
+    assert getattr(m, "_gen9_hr64_asymtopk_patched", False) is True
+    assert m._gen9_hr64_asymtopk_saved["report"] == rep
+    assert hr.unpatch_model_hr64_ridgelda_asymtopk_gen9(m) is True
