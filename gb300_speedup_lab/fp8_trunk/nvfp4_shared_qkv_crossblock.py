@@ -6496,6 +6496,8 @@ class _Wave7BlockMixin:
         n_prefix_tokens: int,
         prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
+        occ_logit: torch.Tensor | None = None,
+        salience_map: torch.Tensor | None = None,
         return_kv: bool = False,
         defer_output_residual: bool = False,
         return_x_in_sum: bool = False,
@@ -6503,6 +6505,21 @@ class _Wave7BlockMixin:
         """Execute a `'G'`, `'Y'`, or `'A'` block with optional incoming AND outgoing deferred residuals (`L2 + Q1`)!"""
         if self.kind == "H":
             raise ValueError("forward_flat_registers_pending is only valid for kind in ('G', 'Y', 'A')")
+        if (
+            (self.kind == "G" and occ_logit is not None and getattr(self, "_gdn2_accepts_occ_freeze", False))
+            or (self.kind == "A" and salience_map is not None and getattr(self, "_fa_accepts_salience", False))
+        ):
+            extra_kw: dict[str, Any] = {}
+            if occ_logit is not None:
+                extra_kw["occ_logit"] = occ_logit
+            if salience_map is not None:
+                extra_kw["salience_map"] = salience_map
+            return super().forward_flat_registers_pending(  # type: ignore[misc]
+                x_cat, pending_res, grid_thw=grid_thw, n_prefix_tokens=n_prefix_tokens,
+                prompt_mask=prompt_mask, v0_resid=v0_resid, return_kv=return_kv,
+                defer_output_residual=defer_output_residual, return_x_in_sum=return_x_in_sum,
+                **extra_kw,
+            )
         B, L_cat, _ = x_cat.shape
         T, H, W = int(grid_thw[0]), int(grid_thw[1]), int(grid_thw[2])
         R = int(n_prefix_tokens)
@@ -6573,11 +6590,28 @@ class _Wave7BlockMixin:
         registers: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
         vis_gate: torch.Tensor | None = None,
+        occ_logit: torch.Tensor | None = None,
+        salience_map: torch.Tensor | None = None,
         return_kv: bool = False,
         defer_output_residual: bool = False,
         return_x_in_sum: bool = False,
     ) -> Any:
         """Execute a 5D `'H'`, `'G'`, `'Y'`, or `'A'` block with optional incoming AND outgoing deferred residuals!"""
+        if (
+            (self.kind == "G" and occ_logit is not None and getattr(self, "_gdn2_accepts_occ_freeze", False))
+            or (self.kind == "A" and salience_map is not None and getattr(self, "_fa_accepts_salience", False))
+        ):
+            extra_kw: dict[str, Any] = {}
+            if occ_logit is not None:
+                extra_kw["occ_logit"] = occ_logit
+            if salience_map is not None:
+                extra_kw["salience_map"] = salience_map
+            return super().forward_5d_pending(  # type: ignore[misc]
+                x, pending_res, prompt_mask=prompt_mask, conditioning=conditioning,
+                registers=registers, v0_resid=v0_resid, vis_gate=vis_gate,
+                return_kv=return_kv, defer_output_residual=defer_output_residual,
+                return_x_in_sum=return_x_in_sum, **extra_kw,
+            )
         dp = self.drop_path
         kv_out: tuple[torch.Tensor, torch.Tensor] | None = None
 
@@ -6733,11 +6767,14 @@ class _Wave7BlockMixin:
         n_prefix_tokens: int,
         prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
+        occ_logit: torch.Tensor | None = None,
+        salience_map: torch.Tensor | None = None,
         return_kv: bool = False,
     ) -> Any:
         return self.forward_flat_registers_pending(
             x_cat, None, grid_thw=grid_thw, n_prefix_tokens=n_prefix_tokens,
-            prompt_mask=prompt_mask, v0_resid=v0_resid, return_kv=return_kv, defer_output_residual=False,
+            prompt_mask=prompt_mask, v0_resid=v0_resid, occ_logit=occ_logit, salience_map=salience_map,
+            return_kv=return_kv, defer_output_residual=False,
         )
 
     def forward(
@@ -6749,11 +6786,14 @@ class _Wave7BlockMixin:
         registers: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
         vis_gate: torch.Tensor | None = None,
+        occ_logit: torch.Tensor | None = None,
+        salience_map: torch.Tensor | None = None,
         return_kv: bool = False,
     ) -> Any:
         return self.forward_5d_pending(
             x, None, prompt_mask=prompt_mask, conditioning=conditioning, registers=registers,
-            v0_resid=v0_resid, vis_gate=vis_gate, return_kv=return_kv, defer_output_residual=False,
+            v0_resid=v0_resid, vis_gate=vis_gate, occ_logit=occ_logit, salience_map=salience_map,
+            return_kv=return_kv, defer_output_residual=False,
         )
 
 

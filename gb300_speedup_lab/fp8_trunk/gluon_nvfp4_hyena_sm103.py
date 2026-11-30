@@ -3835,7 +3835,13 @@ def _gluon_run_norm1_qkv_pending(
     n_prefix_tokens: int,
     return_y: bool,
     attn_mask: torch.Tensor | None,
+    salience_map: torch.Tensor | None = None,
 ):
+    if self.kind == "A" and salience_map is not None and getattr(self, "_fa_accepts_salience", False):
+        return getattr(self, "_orig_gluon_run_norm1_qkv_pending")(
+            x_base, pending_res, thw=thw, n_prefix_tokens=n_prefix_tokens,
+            return_y=return_y, attn_mask=attn_mask, salience_map=salience_map,
+        )
     is_asym_attn = (
         self.kind == "A"
         and thw is not None
@@ -3867,8 +3873,10 @@ def _gluon_run_norm1_qkv_pending(
             )
             return x_sum, h_opt, q, k, v, False
 
+    extra_kw = {"salience_map": salience_map} if salience_map is not None else {}
     return getattr(self, "_orig_gluon_run_norm1_qkv_pending")(
-        x_base, pending_res, thw=thw, n_prefix_tokens=n_prefix_tokens, return_y=return_y, attn_mask=attn_mask
+        x_base, pending_res, thw=thw, n_prefix_tokens=n_prefix_tokens, return_y=return_y, attn_mask=attn_mask,
+        **extra_kw,
     )
 
 

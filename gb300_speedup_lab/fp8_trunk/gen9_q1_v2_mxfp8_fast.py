@@ -3427,8 +3427,15 @@ def _gen9_run_norm1_qkv_pending(
     n_prefix_tokens: int,
     return_y: bool,
     attn_mask: torch.Tensor | None,
+    salience_map: torch.Tensor | None = None,
 ):
     self._nvfp4_qkv_ring_rotated_this_step = False
+    if self.kind == "A" and salience_map is not None and getattr(self, "_fa_accepts_salience", False):
+        orig_fn = getattr(self, "_orig_gen9_run_norm1_qkv_pending")
+        return orig_fn(
+            x_base, pending_res, thw=thw, n_prefix_tokens=n_prefix_tokens,
+            return_y=return_y, attn_mask=attn_mask, salience_map=salience_map,
+        )
     M = int(x_base.numel() // max(int(x_base.shape[-1]), 1))
     use_packed_shared = bool(getattr(self, "_gen9_use_packed_shared_qkv_fwd", True))
     use_packed_asym = bool(getattr(self, "_gen9_use_packed_asym_kv_fwd", True))
@@ -3494,8 +3501,10 @@ def _gen9_run_norm1_qkv_pending(
             return x_sum, h_opt, q, k, v, False
 
     orig_fn = getattr(self, "_orig_gen9_run_norm1_qkv_pending")
+    extra_kw = {"salience_map": salience_map} if salience_map is not None else {}
     return orig_fn(
-        x_base, pending_res, thw=thw, n_prefix_tokens=n_prefix_tokens, return_y=return_y, attn_mask=attn_mask
+        x_base, pending_res, thw=thw, n_prefix_tokens=n_prefix_tokens, return_y=return_y, attn_mask=attn_mask,
+        **extra_kw,
     )
 
 

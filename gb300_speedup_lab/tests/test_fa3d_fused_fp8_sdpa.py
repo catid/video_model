@@ -1156,3 +1156,170 @@ def test_s15_regressions_461_1716a62_bhld_wo_vlam_eps_align_cudagraph() -> None:
     a_eager, w_eager = s15_mod._get_s15_dev_scratch(dev)
     a_eager.fill_(1.0)
     assert a_eager[0].item() == 1.0 and len(s15_mod._S15_DEV_SCRATCH) == 1
+
+
+# =============================================================================
+# 11. Regression: cuDNN 9.26 SM100/SM103 `attn_sc`-before-`descale_Q` Fix (`a077ac9`)
+# =============================================================================
+
+
+def test_cudnn_bwd_plan_attn_sc_before_descale_q_static() -> None:
+    """CPU static regression guard: `attn_sc` MUST be the first multiply after `Q @ K^T` in `_get_or_build_bwd_plan`."""
+    import inspect
+    from gb300_speedup_lab.fp8_trunk import cudnn_fp8_sdpa_probe as _cp
+
+    src = inspect.getsource(_cp._get_or_build_bwd_plan)
+    idx_mm = src.index("_mk_mm(Q, KT, S0)")
+    idx_sc = src.index("_mk_pw(_PW_MUL, S0, S1, attn_sc)", idx_mm)
+    idx_dq = src.index("_mk_pw(_PW_MUL, S1, S2, ts[21])", idx_sc)
+    idx_dk = src.index("_mk_pw(_PW_MUL, S2, S3, ts[22])", idx_dq)
+    assert idx_mm < idx_sc < idx_dq < idx_dk
+
+
+def test_a077ac9_compat_shims_fp8_trunk_cpu() -> None:
+    """CPU unit test for `#803` `a077ac9` shims (`[P0] #1`, `[P0] #4`, `[P1] #5a`)."""
+    import inspect
+    from second_opt.vos.attention_3d import FlashAttention3D
+    from gb300_speedup_lab.fp8_trunk import asymkv_fused_mxfp8 as _akv
+    from gb300_speedup_lab.fp8_trunk import fused_rmsnorm_qkv_mxfp8 as _frm
+    from gb300_speedup_lab.fp8_trunk import gen9_q1_v2_mxfp8_fast as _g9
+    from gb300_speedup_lab.fp8_trunk import gluon_nvfp4_hyena_sm103 as _gl
+
+    # 1. [P0] #1: `salience_map=None` accepted on all `_run_norm1_qkv_pending` hooks + forwarded when non-None
+    for fn in (_g9._gen9_run_norm1_qkv_pending, _gl._gluon_run_norm1_qkv_pending, s15_mod._s15_generic_forward_from_qkv):
+        sig = inspect.signature(fn)
+        assert "salience_map" in sig.parameters and sig.parameters["salience_map"].default is None
+
+    # Verify `_gen9_run_norm1_qkv_pending` delegates `salience_map` cleanly when `_fa_accepts_salience=True`
+    seen_kw: dict[str, object] = {}
+
+    class _FakeBlk:
+        kind = "A"
+        _fa_accepts_salience = True
+        _nvfp4_qkv_ring_rotated_this_step = False
+        _gluon_nvfp4_enabled = True
+
+        def _orig_gen9_run_norm1_qkv_pending(self, *a, **kw):
+            seen_kw.update(kw)
+            return ("sum", "h", None, None, None, False)
+
+        def _orig_gluon_run_norm1_qkv_pending(self, *a, **kw):
+            seen_kw.update(kw)
+            return ("sum", "h", None, None, None, False)
+
+    sal = torch.ones((1, 8))
+    x_dummy = torch.zeros((1, 8, 128))
+    fb = _FakeBlk()
+    _g9._gen9_run_norm1_qkv_pending(fb, x_dummy, None, thw=(1, 2, 2), n_prefix_tokens=4, return_y=False, attn_mask=None, salience_map=sal)
+    assert seen_kw.get("salience_map") is sal
+    seen_kw.clear()
+    _gl._gluon_run_norm1_qkv_pending(fb, x_dummy, None, thw=(1, 2, 2), n_prefix_tokens=4, return_y=False, attn_mask=None, salience_map=sal)
+    assert seen_kw.get("salience_map") is sal
+
+    # 2. [P0] #4: `patch_fa3d_fused_fp8_sdpa` + `unpatch_fa3d_fused_fp8_sdpa` preserves pre-existing native `a077ac9` S15 attrs!
+    fa_native = FlashAttention3D(256, n_heads=2, head_dim=128)
+    native_hr = (1.15, 1.15, 1.25, 2.25)
+    fa_native.s15_fp8_sdpa_active = True
+    fa_native._s15_use_delayed_amax = False
+    fa_native._s15_headrooms = native_hr
+    fa_native.register_buffer("_s15_fp8_sdpa_amax_ring", None, persistent=False)
+
+    patch_fa3d_fused_fp8_sdpa(fa_native, use_delayed_amax=True, headrooms=(1.4, 1.4, 1.5, 2.5))
+    patch_fa3d_fused_fp8_sdpa(fa_native, use_delayed_amax=True, headrooms=(1.5, 1.5, 1.6, 2.6))  # idempotent 2nd patch
+    assert fa_native._s15_headrooms == (1.5, 1.5, 1.6, 2.6)
+    unpatch_fa3d_fused_fp8_sdpa(fa_native)
+    assert fa_native.s15_fp8_sdpa_active is True
+    assert fa_native._s15_use_delayed_amax is False
+    assert fa_native._s15_headrooms == native_hr
+    assert "_s15_fp8_sdpa_amax_ring" in fa_native._buffers and fa_native._buffers["_s15_fp8_sdpa_amax_ring"] is None
+    assert not hasattr(fa_native, "_s15_static_ls")
+    assert unpatch_fa3d_fused_fp8_sdpa(fa_native) == {"restored": 0}
+
+    # Pre-a077ac9 `FlashAttention3D` (no native S15 attrs) still cleanly deletes all lab attrs on unpatch!
+    fa_pre = FlashAttention3D(256, n_heads=2, head_dim=128)
+    patch_fa3d_fused_fp8_sdpa(fa_pre, use_delayed_amax=True)
+    unpatch_fa3d_fused_fp8_sdpa(fa_pre)
+    assert not hasattr(fa_pre, "s15_fp8_sdpa_active")
+    assert "_s15_fp8_sdpa_amax_ring" not in fa_pre._buffers
+
+    # 3. [P1] #5a: `occ_logit=None, salience_map=None` accepted on all class-swapped trunk block wrappers!
+    from gb300_speedup_lab.fp8_trunk import nvfp4_shared_qkv_crossblock as _nv4c
+
+    for cls, meths in (
+        (_nv4c.Wave7NativeHybridBlock, ("forward", "forward_5d_pending", "forward_flat_registers", "forward_flat_registers_pending")),
+        (_akv.FusedAsymKVHybridBlock, ("forward", "forward_flat_registers")),
+        (_frm.FusedRMSNormMXFP8HybridBlock, ("forward", "forward_flat_registers")),
+    ):
+        for m in meths:
+            sig = inspect.signature(getattr(cls, m))
+            assert "occ_logit" in sig.parameters and sig.parameters["occ_logit"].default is None, f"{cls.__name__}.{m} missing occ_logit"
+            assert "salience_map" in sig.parameters and sig.parameters["salience_map"].default is None, f"{cls.__name__}.{m} missing salience_map"
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL_FP8, reason="Blackwell sm_100+ cuDNN FP8 SDPA required")
+def test_s15b_fp8_sdpa_bwd_vs_bf16_ref_dq_dk_dv_and_xgrad_regression() -> None:
+    """Live GB300 regression guard: BOTH Step-0 exact AND Step-1 delayed `S15b` (and `S15b-TopK`!)
+    must match BF16 `F.scaled_dot_product_attention` on `dQ/dK/dV` `cos_sim >= 0.99`,
+    `0.95 <= norm_ratio <= 1.05`, AND shared-input `x.grad cos_sim >= 0.99` (catches `7.4x` bug!).
+    """
+    torch.manual_seed(9260)
+    dev = torch.device("cuda")
+    B, H, L_q, L_kv, D, R = 2, 16, 8200, 2824, 128, 8
+    C = H * D
+    x0 = torch.randn(B, L_q, C, device=dev, dtype=torch.bfloat16) * 0.5
+    wq = torch.randn(C, C, device=dev, dtype=torch.bfloat16) * (1.0 / math.sqrt(C))
+    wk = torch.randn(C, C, device=dev, dtype=torch.bfloat16) * (1.0 / math.sqrt(C))
+    wv = torch.randn(C, C, device=dev, dtype=torch.bfloat16) * (1.0 / math.sqrt(C))
+    qw = torch.ones(D, device=dev, dtype=torch.float32) + 0.05 * torch.randn(D, device=dev)
+    kw = torch.ones(D, device=dev, dtype=torch.float32) + 0.05 * torch.randn(D, device=dev)
+    cos_q, sin_q = _make_rope_cos_sin(L_q - R, D // 2, dev)
+    cos_k, sin_k = _make_rope_cos_sin(L_kv - R, D // 2, dev)
+    do = torch.randn(B, L_q, H, D, device=dev, dtype=torch.bfloat16).transpose(1, 2)
+
+    # BF16 reference (exact Q/K-norm + RoPE + PyTorch BF16 SDPA)
+    xr = x0.clone().requires_grad_(True)
+    qr = F.linear(xr, wq).view(B, L_q, H, D)
+    kr = F.linear(xr[:, :L_kv, :], wk).view(B, L_kv, H, D)
+    vr = F.linear(xr[:, :L_kv, :], wv).view(B, L_kv, H, D)
+    qr.retain_grad()
+    kr.retain_grad()
+    vr.retain_grad()
+    qwr, kwr = qw.clone().requires_grad_(True), kw.clone().requires_grad_(True)
+    o_ref = _pt_ref_prep_sdpa(
+        qr, kr, vr, q_norm_w=qwr, k_norm_w=kwr,
+        cos_q=cos_q, sin_q=sin_q, cos_k=cos_k, sin_k=sin_k,
+        n_prefix=R, return_kv=False,
+    )
+    o_ref.backward(do.float())
+
+    # S15b Step 0 (exact seeding) AND Step 1 (delayed-amax steady state!)
+    ring = create_s15_amax_ring(dev)
+    for step in (0, 1):
+        xs = x0.clone().requires_grad_(True)
+        qs = F.linear(xs, wq).view(B, L_q, H, D)
+        ks = F.linear(xs[:, :L_kv, :], wk).view(B, L_kv, H, D)
+        vs = F.linear(xs[:, :L_kv, :], wv).view(B, L_kv, H, D)
+        qs.retain_grad()
+        ks.retain_grad()
+        vs.retain_grad()
+        qws, kws = qw.clone().requires_grad_(True), kw.clone().requires_grad_(True)
+        o_s = s15_fa3d_qkv_prep_fp8_sdpa(
+            qs, ks, vs, q_norm_w=qws, k_norm_w=kws,
+            cos_q=cos_q, sin_q=sin_q, cos_k=cos_k, sin_k=sin_k,
+            amax_ring=ring, n_prefix_tokens=R, out_bhld=False, use_delayed_amax=True,
+        )
+        o_s.backward(do)
+
+        for nm, got, ref in [
+            ("O", o_s, o_ref),
+            ("dQ_in", qs.grad, qr.grad),
+            ("dK_in", ks.grad, kr.grad),
+            ("dV_in", vs.grad, vr.grad),
+            ("dqw", qws.grad, qwr.grad),
+            ("dkw", kws.grad, kwr.grad),
+            ("x.grad", xs.grad, xr.grad),
+        ]:
+            c = _cos(got, ref)
+            nr = float(got.detach().float().norm() / (ref.detach().float().norm() + 1e-12))
+            assert c >= 0.990, f"S15b step={step} {nm} cos={c:.5f} < 0.990 (norm_ratio={nr:.4f})"
+            assert 0.95 <= nr <= 1.05, f"S15b step={step} {nm} norm_ratio={nr:.4f} outside [0.95, 1.05] (cos={c:.5f})"

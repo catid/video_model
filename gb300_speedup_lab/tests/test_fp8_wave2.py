@@ -41,6 +41,7 @@ Tests:
 from __future__ import annotations
 
 import copy
+import math
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -97,6 +98,16 @@ def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
             b.detach().float().flatten().unsqueeze(0),
         )
     )
+
+
+def _norm_ratio(got: torch.Tensor, ref: torch.Tensor) -> float:
+    return float(got.detach().float().norm() / (ref.detach().float().norm() + 1e-12))
+
+
+def _rel_l2(got: torch.Tensor, ref: torch.Tensor) -> float:
+    g = got.detach().float().flatten()
+    r = ref.detach().float().flatten()
+    return float((g - r).norm() / (r.norm() + 1e-12))
 
 
 def _make_hybrid_block(
@@ -484,6 +495,77 @@ def test_cudnn_fp8_sdpa_fwd_bwd_parity_bhld_and_blhd_and_asymkv(
     assert _cos(qf.grad, qr.grad) >= 0.995
     assert _cos(kf.grad, kr.grad) >= 0.995
     assert _cos(vf.grad, vr.grad) >= 0.997
+    # Guard against scale-invariant cosine masking `dQ/dK` norm shrinkage (`attn_sc`-before-`descale_Q` bug!)
+    assert 0.96 <= _norm_ratio(o_fp8, o_ref) <= 1.04
+    assert 0.95 <= _norm_ratio(qf.grad, qr.grad) <= 1.05
+    assert 0.95 <= _norm_ratio(kf.grad, kr.grad) <= 1.05
+    assert 0.96 <= _norm_ratio(vf.grad, vr.grad) <= 1.04
+
+
+@pytest.mark.skipif(not is_cudnn_fp8_sdpa_available(), reason="cuDNN >= 9.25 on Blackwell required")
+@pytest.mark.parametrize(
+    "B,H,Lq,Lkv,blhd,q_sc",
+    [
+        (2, 16, 8200, 2824, True, 1.0),   # live 512^2 T=8 AsymKV BLHD_transposed!
+        (2, 8, 512, 512, False, 0.25),    # small s_q -> s_q/sm_scale ~ 0.03x if buggy!
+        (2, 8, 512, 512, False, 4.0),     # large s_q -> s_q/sm_scale ~ 0.50x if buggy!
+    ],
+)
+def test_cudnn_fp8_sdpa_bwd_dq_dk_norm_and_xgrad_regression(
+    B: int, H: int, Lq: int, Lkv: int, blhd: bool, q_sc: float
+) -> None:
+    """Regression guard for cuDNN 9.26 SM100/SM103 FP8 SDPA backward `7.4x dQ/dK` bug (`a077ac9`).
+
+    Because cosine similarity on `dQ`/`dK` alone is scale-invariant, this test checks BOTH:
+      1. Individual `dQ, dK, dV` cosine (`>= 0.99`), norm ratio (`0.95..1.05`), and relative L2 (`<= 0.12`), AND
+      2. Shared-input `x -> (wq, wk, wv) -> SDPA -> x.grad` cosine (`>= 0.99`) and norm ratio (`0.95..1.05`),
+         which collapsed to `cos ~ 0.69` when `descale_Q` preceded `attn_sc` after `Q @ K^T`!
+    """
+    torch.manual_seed(926)
+    dev = torch.device("cuda")
+    D = 128
+    C = H * D
+    x0 = torch.randn(B, Lq, C, device=dev, dtype=torch.bfloat16) * 0.5
+    wq = torch.randn(C, C, device=dev, dtype=torch.bfloat16) * (q_sc / math.sqrt(C))
+    wk = torch.randn(C, C, device=dev, dtype=torch.bfloat16) * (q_sc / math.sqrt(C))
+    wv = torch.randn(C, C, device=dev, dtype=torch.bfloat16) * (1.0 / math.sqrt(C))
+    do = (
+        torch.randn(B, Lq, H, D, device=dev, dtype=torch.bfloat16).transpose(1, 2)
+        if blhd
+        else torch.randn(B, H, Lq, D, device=dev, dtype=torch.bfloat16)
+    )
+
+    def _run(use_fp8: bool):
+        x = x0.clone().requires_grad_(True)
+        q_blhd = F.linear(x, wq).view(B, Lq, H, D)
+        k_blhd = F.linear(x[:, :Lkv, :], wk).view(B, Lkv, H, D)
+        v_blhd = F.linear(x[:, :Lkv, :], wv).view(B, Lkv, H, D)
+        q = q_blhd.transpose(1, 2) if blhd else q_blhd.transpose(1, 2).contiguous()
+        k = k_blhd.transpose(1, 2) if blhd else k_blhd.transpose(1, 2).contiguous()
+        v = v_blhd.transpose(1, 2) if blhd else v_blhd.transpose(1, 2).contiguous()
+        q.retain_grad()
+        k.retain_grad()
+        v.retain_grad()
+        o = cudnn_fp8_sdpa(q, k, v) if use_fp8 else F.scaled_dot_product_attention(q, k, v)
+        o.backward(do)
+        return o, q.grad, k.grad, v.grad, x.grad
+
+    o_ref, dq_ref, dk_ref, dv_ref, dx_ref = _run(False)
+    o_fp8, dq_fp8, dk_fp8, dv_fp8, dx_fp8 = _run(True)
+
+    for nm, got, ref, min_cos, max_rel in [
+        ("O", o_fp8, o_ref, 0.995, 0.11),
+        ("dQ", dq_fp8, dq_ref, 0.990, 0.15),
+        ("dK", dk_fp8, dk_ref, 0.990, 0.15),
+        ("dV", dv_fp8, dv_ref, 0.995, 0.11),
+        ("x.grad", dx_fp8, dx_ref, 0.990, 0.15),
+    ]:
+        c = _cos(got, ref)
+        nr = _norm_ratio(got, ref)
+        rl2 = _rel_l2(got, ref)
+        assert c >= min_cos, f"{nm} cos={c:.5f} < {min_cos} (norm_ratio={nr:.4f}, rel_l2={rl2:.4f})"
+        assert 0.95 <= nr <= 1.05, f"{nm} norm_ratio={nr:.4f} outside [0.95, 1.05] (cos={c:.5f}, rel_l2={rl2:.4f})"
+        assert rl2 <= max_rel, f"{nm} rel_l2={rl2:.4f} > {max_rel} (cos={c:.5f}, norm_ratio={nr:.4f})"
 
 
 @pytest.mark.skipif(not is_cudnn_fp8_sdpa_available(), reason="cuDNN >= 9.25 on Blackwell required")
@@ -505,6 +587,9 @@ def test_cudnn_fp8_sdpa_scale_invariance_and_edge_cases() -> None:
         assert _cos(qf.grad, qr.grad) >= min_dq_cos
         assert _cos(kf.grad, kr.grad) >= min_dq_cos
         assert _cos(vf.grad, vr.grad) >= 0.992
+        assert 0.94 <= _norm_ratio(qf.grad, qr.grad) <= 1.06
+        assert 0.94 <= _norm_ratio(kf.grad, kr.grad) <= 1.06
+        assert 0.95 <= _norm_ratio(vf.grad, vr.grad) <= 1.05
 
     # 2. All-zero inputs -> finite zero outputs & grads
     qz = torch.zeros(B, H, L, D, device="cuda", dtype=torch.bfloat16, requires_grad=True)

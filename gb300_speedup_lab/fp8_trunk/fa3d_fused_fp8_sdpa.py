@@ -2533,6 +2533,7 @@ def _s15_generic_forward_from_qkv(
     v_resid_lambda: torch.Tensor | float | None = None,
     kv_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     bhld_wo_fn: Any = None,
+    salience_map: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
     """`S15` fused `FlashAttention3D._forward_from_qkv` supporting BOTH 3D `[B,L,C]` (native `1716a62`/`eda7b58`)
     and 4D `[B,L,H,D]` (`FusedPrepFlashAttention3D`) callers, dense AND native `asym_kv_pool=True` + `bhld_wo_fn`!"""
@@ -2593,7 +2594,9 @@ def _s15_generic_forward_from_qkv(
             return out, kv_ret
         return out
 
-    extra_kw = {"bhld_wo_fn": bhld_wo_fn} if bhld_wo_fn is not None else {}
+    extra_kw: dict[str, Any] = {"bhld_wo_fn": bhld_wo_fn} if bhld_wo_fn is not None else {}
+    if salience_map is not None:
+        extra_kw["salience_map"] = salience_map
     if not is_4d and isinstance(self, FusedPrepFlashAttention3D):
         return FlashAttention3D._forward_from_qkv(
             self, q_in, k_in, v_in,
@@ -2618,6 +2621,17 @@ def _s15_generic_forward_from_qkv(
         return_kv=return_kv, v0_resid=v0_resid, v_resid_lambda=v_resid_lambda,
         kv_cos_sin=kv_cos_sin, **extra_kw,
     )
+
+
+_S15_ATTR_MISSING = object()
+_S15_MANAGED_ATTRS: tuple[str, ...] = (
+    "_s15_static_ls",
+    "_s15_static_kv_ls",
+    "_s15_use_delayed_amax",
+    "_s15_headrooms",
+    "_s15_ds_scale_coef",
+    "s15_fp8_sdpa_active",
+)
 
 
 def patch_fa3d_fused_fp8_sdpa(
@@ -2663,6 +2677,13 @@ def patch_fa3d_fused_fp8_sdpa(
             continue
         if orig.head_dim != 128 or orig.n_heads != orig.n_kv_heads:
             continue
+        if not hasattr(orig, "_orig_s15_saved_attrs"):
+            orig._orig_s15_saved_attrs = {  # type: ignore[attr-defined]
+                a: (orig.__dict__[a] if a in orig.__dict__ else _S15_ATTR_MISSING)
+                for a in _S15_MANAGED_ATTRS
+            }
+            orig._orig_s15_had_ring = "_s15_fp8_sdpa_amax_ring" in orig._buffers  # type: ignore[attr-defined]
+            orig._orig_s15_prev_ring = orig._buffers.get("_s15_fp8_sdpa_amax_ring", None)  # type: ignore[attr-defined]
         orig._s15_static_ls = ls_frozen  # type: ignore[attr-defined]
         orig._s15_static_kv_ls = kv_frozen  # type: ignore[attr-defined]
         orig._s15_use_delayed_amax = bool(use_delayed_amax)  # type: ignore[attr-defined]
@@ -2768,15 +2789,24 @@ def unpatch_fa3d_fused_fp8_sdpa(model: nn.Module) -> dict[str, int]:
             if hasattr(orig, "_orig_s15_use_fp8_sdpa"):
                 orig.use_fp8_sdpa = orig._orig_s15_use_fp8_sdpa
                 delattr(orig, "_orig_s15_use_fp8_sdpa")
-            ring = orig._buffers.pop("_s15_fp8_sdpa_amax_ring", None)
+            ring = orig._buffers.get("_s15_fp8_sdpa_amax_ring", None)
             if isinstance(ring, torch.Tensor):
                 _S15_RING_SEEDED_MASK.pop(_s15_ring_key(ring), None)
-            for attr in (
-                "_s15_static_ls", "_s15_static_kv_ls", "_s15_use_delayed_amax",
-                "_s15_headrooms", "_s15_ds_scale_coef", "s15_fp8_sdpa_active",
-            ):
-                if hasattr(orig, attr):
-                    delattr(orig, attr)
+            if getattr(orig, "_orig_s15_had_ring", False):
+                orig._buffers["_s15_fp8_sdpa_amax_ring"] = getattr(orig, "_orig_s15_prev_ring", None)
+            else:
+                orig._buffers.pop("_s15_fp8_sdpa_amax_ring", None)
+            saved_attrs = getattr(orig, "_orig_s15_saved_attrs", None)
+            for attr in _S15_MANAGED_ATTRS:
+                prev_val = saved_attrs.get(attr, _S15_ATTR_MISSING) if isinstance(saved_attrs, dict) else _S15_ATTR_MISSING
+                if prev_val is _S15_ATTR_MISSING:
+                    if attr in orig.__dict__:
+                        delattr(orig, attr)
+                else:
+                    setattr(orig, attr, prev_val)
+            for meta_attr in ("_orig_s15_saved_attrs", "_orig_s15_had_ring", "_orig_s15_prev_ring"):
+                if meta_attr in orig.__dict__:
+                    delattr(orig, meta_attr)
             restored += 1
     return {"restored": restored}
 

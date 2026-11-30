@@ -554,15 +554,19 @@ def _get_or_build_bwd_plan(
         D_sum = v_t(_DT_FLOAT, (B, H, Lq, 1), s_stat)
         add(_mk_pw(_PW_MUL, D1, D_sum, ts[32]))  # descale_O (1.0 when O is BF16/FP16)
 
-        # 2. Recompute P = exp(Q @ K^T * descale_Q * descale_K * attn_scale - stats)
+        # 2. Recompute P = exp(Q @ K^T * attn_scale * descale_Q * descale_K - stats)
+        # CRITICAL (cuDNN 9.26 SM100/SM103 FP8 SDPA bwd pattern matcher): `attn_sc` MUST be the
+        # FIRST pointwise multiply after `Q @ K^T`! Putting `descale_Q` (`ts[21]`) before `attn_sc`
+        # causes cuDNN to bind `descale_Q` as `attn_scale` on `dS`, silently scaling `dQ` & `dK` by
+        # `(s_q / sm_scale)` (`~0.13x`, dragging `x.grad cos_sim` from `0.998 -> 0.69`)!
         S0 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
         add(_mk_mm(Q, KT, S0))
         S1 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, S0, S1, ts[21]))
+        add(_mk_pw(_PW_MUL, S0, S1, attn_sc))
         S2 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, S1, S2, ts[22]))
+        add(_mk_pw(_PW_MUL, S1, S2, ts[21]))
         S3 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, S2, S3, attn_sc))
+        add(_mk_pw(_PW_MUL, S2, S3, ts[22]))
         S4 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
         add(_mk_pw(_PW_SUB, S3, S4, stats))
         P = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)

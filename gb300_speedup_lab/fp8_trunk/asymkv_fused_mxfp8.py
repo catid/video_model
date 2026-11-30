@@ -2477,9 +2477,20 @@ class FusedAsymKVHybridBlock(FusedRMSNormMXFP8HybridBlock):
         n_prefix_tokens: int,
         prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
+        occ_logit: torch.Tensor | None = None,
+        salience_map: torch.Tensor | None = None,
         return_kv: bool = False,
     ) -> Any:
-        if self.kind != "A" or not isinstance(self.mixer, FusedAsymKVFlashAttention3D):
+        if (
+            self.kind != "A"
+            or not isinstance(self.mixer, FusedAsymKVFlashAttention3D)
+            or (salience_map is not None and getattr(self, "_fa_accepts_salience", False))
+        ):
+            extra_kw: dict[str, Any] = {}
+            if occ_logit is not None:
+                extra_kw["occ_logit"] = occ_logit
+            if salience_map is not None:
+                extra_kw["salience_map"] = salience_map
             return super().forward_flat_registers(
                 x_cat,
                 grid_thw=grid_thw,
@@ -2487,6 +2498,7 @@ class FusedAsymKVHybridBlock(FusedRMSNormMXFP8HybridBlock):
                 prompt_mask=prompt_mask,
                 v0_resid=v0_resid,
                 return_kv=return_kv,
+                **extra_kw,
             )
 
         mix_cat_raw, kv_out = self._run_asym_fa3d_mixer(
@@ -2511,9 +2523,20 @@ class FusedAsymKVHybridBlock(FusedRMSNormMXFP8HybridBlock):
         registers: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
         vis_gate: torch.Tensor | None = None,
+        occ_logit: torch.Tensor | None = None,
+        salience_map: torch.Tensor | None = None,
         return_kv: bool = False,
     ) -> Any:
-        if self.kind != "A" or not isinstance(self.mixer, FusedAsymKVFlashAttention3D):
+        if (
+            self.kind != "A"
+            or not isinstance(self.mixer, FusedAsymKVFlashAttention3D)
+            or (salience_map is not None and getattr(self, "_fa_accepts_salience", False))
+        ):
+            extra_kw: dict[str, Any] = {}
+            if occ_logit is not None:
+                extra_kw["occ_logit"] = occ_logit
+            if salience_map is not None:
+                extra_kw["salience_map"] = salience_map
             return super().forward(
                 x,
                 prompt_mask=prompt_mask,
@@ -2522,6 +2545,7 @@ class FusedAsymKVHybridBlock(FusedRMSNormMXFP8HybridBlock):
                 v0_resid=v0_resid,
                 vis_gate=vis_gate,
                 return_kv=return_kv,
+                **extra_kw,
             )
 
         if registers is not None:

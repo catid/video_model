@@ -1775,6 +1775,8 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
         n_prefix_tokens: int,
         prompt_mask: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
+        occ_logit: torch.Tensor | None = None,
+        salience_map: torch.Tensor | None = None,
         return_kv: bool = False,
     ) -> Any:
         """Execute `'G'`, `'Y'`, or `'A'` block directly on flat `[B, R + T*H*W, C]` tokens with P0-K3 fusion.
@@ -1784,6 +1786,24 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
         """
         if self.kind == "H":
             raise ValueError("forward_flat_registers is only valid for kind in ('G', 'Y', 'A')")
+        if (
+            (self.kind == "G" and occ_logit is not None and getattr(self, "_gdn2_accepts_occ_freeze", False))
+            or (self.kind == "A" and salience_map is not None and getattr(self, "_fa_accepts_salience", False))
+        ):
+            extra_kw: dict[str, Any] = {}
+            if occ_logit is not None:
+                extra_kw["occ_logit"] = occ_logit
+            if salience_map is not None:
+                extra_kw["salience_map"] = salience_map
+            return super().forward_flat_registers(
+                x_cat,
+                grid_thw=grid_thw,
+                n_prefix_tokens=n_prefix_tokens,
+                prompt_mask=prompt_mask,
+                v0_resid=v0_resid,
+                return_kv=return_kv,
+                **extra_kw,
+            )
         dp = self.drop_path
         kv_out: tuple[torch.Tensor, torch.Tensor] | None = None
         B, L, _C = x_cat.shape
@@ -1863,10 +1883,22 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
         registers: torch.Tensor | None = None,
         v0_resid: torch.Tensor | None = None,
         vis_gate: torch.Tensor | None = None,
+        occ_logit: torch.Tensor | None = None,
+        salience_map: torch.Tensor | None = None,
         return_kv: bool = False,
     ) -> Any:
-        # Fallback if vis_gate is active on GDN2 or fp8_active is disabled
-        if not getattr(self, "fp8_active", True) or (self.kind == "G" and self._gdn2_accepts_vis and vis_gate is not None):
+        # Fallback if vis_gate/occ_logit/salience_map is active or fp8_active is disabled
+        if (
+            not getattr(self, "fp8_active", True)
+            or (self.kind == "G" and self._gdn2_accepts_vis and vis_gate is not None)
+            or (self.kind == "G" and occ_logit is not None and getattr(self, "_gdn2_accepts_occ_freeze", False))
+            or (self.kind == "A" and salience_map is not None and getattr(self, "_fa_accepts_salience", False))
+        ):
+            extra_kw: dict[str, Any] = {}
+            if occ_logit is not None:
+                extra_kw["occ_logit"] = occ_logit
+            if salience_map is not None:
+                extra_kw["salience_map"] = salience_map
             return super().forward(
                 x,
                 prompt_mask=prompt_mask,
@@ -1875,6 +1907,7 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
                 v0_resid=v0_resid,
                 vis_gate=vis_gate,
                 return_kv=return_kv,
+                **extra_kw,
             )
 
         dp = self.drop_path
