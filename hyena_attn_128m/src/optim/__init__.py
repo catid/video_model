@@ -14,10 +14,13 @@ from src.optim.ema import (
 )
 from src.optim.eval_utils import (
     assign_videos_lpt,
+    decode_hflip_tta_streaming,
+    decode_multiscale_tta_streaming,
     evaluate_manifest_distill,
     evaluate_multi_ema_manifest,
     get_vos_dataset_classes,
     get_vos_metrics_funcs,
+    parse_eval_tta_scales,
 )
 from src.optim.model_soup import (
     average_state_dicts,
@@ -48,10 +51,13 @@ __all__ = [
     "fast_distill_ema_with_swa85_configs",
     "build_multi_ema_from_config",
     "assign_videos_lpt",
+    "decode_hflip_tta_streaming",
+    "decode_multiscale_tta_streaming",
     "evaluate_manifest_distill",
     "evaluate_multi_ema_manifest",
     "get_vos_dataset_classes",
     "get_vos_metrics_funcs",
+    "parse_eval_tta_scales",
     "average_state_dicts",
     "build_greedy_soup",
     "build_uniform_soup",

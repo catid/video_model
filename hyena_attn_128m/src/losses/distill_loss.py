@@ -213,7 +213,12 @@ _PASS1_LOGIT_KEYS: Tuple[str, ...] = (
     "pass1_logits",
     "pass1_mask_logits_s4",
 )
-_OPTIONAL_HEAD_KEYS: Tuple[str, ...] = _PASS1_LOGIT_KEYS + ("unc_logits",)
+_OPTIONAL_HEAD_KEYS: Tuple[str, ...] = _PASS1_LOGIT_KEYS + (
+    "unc_logits",
+    "pred_iou",
+    "pred_occ",
+    "disc_s16_feats",
+)
 
 
 def _extract_pass1_logits(
@@ -289,6 +294,13 @@ class HardVOSLoss(nn.Module):
         tiny_obj_area_thresh: float = 0.025,
         aux_pass1_weight: float = 0.0,
         aux_pass1_unc_boost: float = 2.0,
+        iou_head_weight: float = 0.0,
+        iou_head_beta: float = 0.1,
+        occ_head_weight: float = 0.0,
+        occ_head_focal_gamma: float = 2.0,
+        distractor_margin_weight: float = 0.0,
+        distractor_margin: float = 0.25,
+        distractor_topk: int = 32,
     ) -> None:
         super().__init__()
         if float(empty_max_logit_weight) < 0.0:
@@ -321,6 +333,22 @@ class HardVOSLoss(nn.Module):
             raise ValueError(
                 f"aux_pass1_unc_boost must be >= 0.0, got {aux_pass1_unc_boost}"
             )
+        if float(iou_head_weight) < 0.0:
+            raise ValueError(f"iou_head_weight must be >= 0.0, got {iou_head_weight}")
+        if float(iou_head_beta) <= 0.0:
+            raise ValueError(f"iou_head_beta must be > 0.0, got {iou_head_beta}")
+        if float(occ_head_weight) < 0.0:
+            raise ValueError(f"occ_head_weight must be >= 0.0, got {occ_head_weight}")
+        if float(occ_head_focal_gamma) < 0.0:
+            raise ValueError(f"occ_head_focal_gamma must be >= 0.0, got {occ_head_focal_gamma}")
+        if float(distractor_margin_weight) < 0.0:
+            raise ValueError(
+                f"distractor_margin_weight must be >= 0.0, got {distractor_margin_weight}"
+            )
+        if float(distractor_margin) <= 0.0:
+            raise ValueError(f"distractor_margin must be > 0.0, got {distractor_margin}")
+        if int(distractor_topk) < 1:
+            raise ValueError(f"distractor_topk must be >= 1, got {distractor_topk}")
         self.ce_weight = float(ce_weight)
         self.dice_weight = float(dice_weight)
         self.bce_weight = float(bce_weight)
@@ -337,6 +365,13 @@ class HardVOSLoss(nn.Module):
         self.tiny_obj_area_thresh = float(tiny_obj_area_thresh)
         self.aux_pass1_weight = float(aux_pass1_weight)
         self.aux_pass1_unc_boost = float(aux_pass1_unc_boost)
+        self.iou_head_weight = float(iou_head_weight)
+        self.iou_head_beta = float(iou_head_beta)
+        self.occ_head_weight = float(occ_head_weight)
+        self.occ_head_focal_gamma = float(occ_head_focal_gamma)
+        self.distractor_margin_weight = float(distractor_margin_weight)
+        self.distractor_margin = float(distractor_margin)
+        self.distractor_topk = int(distractor_topk)
 
         self.ce_loss = BootstrappedCrossEntropyLoss(top_p=bootstrapped_top_p)
         self.dice_loss = SoftDiceLoss(smooth=1.0)
@@ -406,6 +441,9 @@ class HardVOSLoss(nn.Module):
                 "loss_boundary": zero.detach(),
                 "loss_aux_pass1": zero.detach(),
                 "loss_unc": zero.detach(),
+                "loss_iou": zero.detach(),
+                "loss_occ": zero.detach(),
+                "loss_dist": zero.detach(),
                 "top_p": torch.tensor(top_p, device=device),
             }
 
@@ -435,6 +473,9 @@ class HardVOSLoss(nn.Module):
             or self.empty_max_logit_weight > 0.0
             or self.boundary_loss_weight > 0.0
             or self.aux_pass1_weight > 0.0
+            or self.iou_head_weight > 0.0
+            or self.occ_head_weight > 0.0
+            or self.distractor_margin_weight > 0.0
         )
         if need_area_stats:
             valid_pix_count = vp_f.sum(dim=(-2, -1))  # [N_sup, 1]
@@ -671,6 +712,109 @@ class HardVOSLoss(nn.Module):
                     loss_unc = (frame_u * vis_gate).sum() / u_denom
                     loss_aux_pass1 = loss_aux_pass1 + 0.25 * loss_unc
 
+        # 4c. Opt-in Wave-17 Mask-Quality IoU Head Supervision (`pred_iou` in [0, 1] vs exact detached frame IoU)
+        loss_iou = obj_logits.sum() * 0.0
+        if self.iou_head_weight > 0.0:
+            pred_iou_raw = outputs.get("pred_iou")
+            if pred_iou_raw is not None:
+                if tuple(pred_iou_raw.shape) != (b, t, k):
+                    raise ValueError(
+                        f"Expected pred_iou shape {(b, t, k)}, got {tuple(pred_iou_raw.shape)}"
+                    )
+                used_opt_keys.add("pred_iou")
+                pred_iou_flat = pred_iou_raw.float().reshape(b * t, k)[bt_mask].clamp(0.0, 1.0)
+                with torch.no_grad():
+                    logits_safe_iou = torch.where(
+                        torch.isfinite(logits_sup),
+                        logits_sup,
+                        torch.full_like(logits_sup, NEG_INF_LOGIT),
+                    )
+                    pred_cls = logits_safe_iou.detach().argmax(dim=1)  # [N_sup, H, W]
+                    obj_ids_1k = torch.arange(1, k + 1, device=device, dtype=pred_cls.dtype).view(1, k, 1, 1)
+                    pred_bin_k = ((pred_cls.unsqueeze(1) == obj_ids_1k) & valid_pix_4d).float()
+                    gt_bin_k = target_bin * vp_f
+                    inter_k = (pred_bin_k * gt_bin_k).sum(dim=(-2, -1))
+                    union_k = (pred_bin_k + gt_bin_k - pred_bin_k * gt_bin_k).sum(dim=(-2, -1)).clamp_min(1.0)
+                    gt_iou = (inter_k / union_k).clamp(0.0, 1.0)
+                iou_valid = vm * is_vis_obj.float()  # strictly non-prompt, valid, seen, gt_vis == 1
+                iou_err = F.smooth_l1_loss(
+                    pred_iou_flat, gt_iou, beta=self.iou_head_beta, reduction="none"
+                )
+                loss_iou = (iou_err * iou_valid).sum() / iou_valid.sum().clamp_min(1.0)
+
+        # 4d. Opt-in Wave-17 Occlusion-Presence Head Supervision (`pred_occ` visibility logits vs exact gt_vis)
+        loss_occ = obj_logits.sum() * 0.0
+        if self.occ_head_weight > 0.0:
+            pred_occ_raw = outputs.get("pred_occ")
+            if pred_occ_raw is not None:
+                if tuple(pred_occ_raw.shape) != (b, t, k):
+                    raise ValueError(
+                        f"Expected pred_occ shape {(b, t, k)}, got {tuple(pred_occ_raw.shape)}"
+                    )
+                used_opt_keys.add("pred_occ")
+                pred_occ_flat = pred_occ_raw.float().reshape(b * t, k)[bt_mask].clamp(-30.0, 30.0)
+                vis_tgt = is_vis_obj.float()  # [N_sup, K] in {0, 1} over non-void pixels
+                occ_valid = vm * (valid_pix_count >= 1.0).float()  # exclude all-void frames
+                bce_occ = F.binary_cross_entropy_with_logits(pred_occ_flat, vis_tgt, reduction="none")
+                if self.occ_head_focal_gamma > 0.0:
+                    pt_occ = torch.exp(-bce_occ)
+                    focal_occ = ((1.0 - pt_occ) ** self.occ_head_focal_gamma) * bce_occ
+                else:
+                    focal_occ = bce_occ
+                loss_occ = (focal_occ * occ_valid).sum() / occ_valid.sum().clamp_min(1.0)
+
+        # 4e. Opt-in Wave-17 Hard-Distractor Cosine Margin Loss (`L_dist` on `disc_s16_feats` or `feat_16`)
+        loss_dist = obj_logits.sum() * 0.0
+        if self.distractor_margin_weight > 0.0:
+            disc_raw = outputs.get("disc_s16_feats")
+            if disc_raw is not None:
+                used_opt_keys.add("disc_s16_feats")
+            else:
+                disc_raw = outputs.get("feat_16")
+            if disc_raw is not None:
+                if disc_raw.ndim != 5 or disc_raw.shape[:2] != (b, t):
+                    raise ValueError(
+                        f"Expected 5D [B, T, D, H16, W16] disc_s16_feats/feat_16 matching {(b, t)}, "
+                        f"got {tuple(disc_raw.shape)}"
+                    )
+                _, _, d_ch, h16, w16 = disc_raw.shape
+                f_raw_f = disc_raw.float()
+                f_norm = f_raw_f / (f_raw_f.pow(2).sum(dim=2, keepdim=True) + 1e-8).sqrt()
+                f_sup = f_norm.reshape(b * t, d_ch, h16, w16)[bt_mask]  # [N_sup, D, H16, W16]
+                n_sup = f_sup.shape[0]
+                l_pix = h16 * w16
+                with torch.no_grad():
+                    _, y_bin_16, vp_16 = _downsample_gt_tiny_safe(
+                        target_bin=target_bin,
+                        vp_f=vp_f,
+                        is_vis_obj=is_vis_obj,
+                        size_hw=(h16, w16),
+                    )
+                f_flat = f_sup.reshape(n_sup, d_ch, l_pix)  # [N_sup, D, L]
+                fg_m = y_bin_16.reshape(n_sup, k, l_pix)  # [N_sup, K, L]
+                vp_m = vp_16.reshape(n_sup, 1, l_pix).float()  # [N_sup, 1, L]
+                bg_m = ((1.0 - fg_m) * vp_m) > 0.5  # [N_sup, K, L] (non-void BG + other instances!)
+
+                fg_cnt = fg_m.sum(dim=-1, keepdim=True)  # [N_sup, K, 1]
+                proto_raw = torch.bmm(fg_m, f_flat.transpose(1, 2)) / fg_cnt.clamp_min(1.0)  # [N_sup, K, D]
+                proto_fg = proto_raw / (proto_raw.pow(2).sum(dim=-1, keepdim=True) + 1e-8).sqrt()
+                sim = torch.bmm(proto_fg, f_flat)  # [N_sup, K, L] in [-1, 1]
+
+                pos_sim = (sim * fg_m).sum(dim=-1) / fg_cnt.squeeze(-1).clamp_min(1.0)  # [N_sup, K]
+                q_neg = min(self.distractor_topk, l_pix)
+                neg_masked = torch.where(bg_m, sim, torch.full_like(sim, -2.0))
+                top_neg = torch.topk(neg_masked, k=q_neg, dim=-1, sorted=False).values  # [N_sup, K, q]
+                valid_neg = (top_neg > -1.5).float()
+                per_neg_viol = (
+                    F.relu(top_neg - pos_sim.unsqueeze(-1) + self.distractor_margin) * valid_neg
+                )
+                margin_viol = per_neg_viol.sum(dim=-1) / valid_neg.sum(dim=-1).clamp_min(1.0)
+
+                has_fg_16 = (fg_cnt.squeeze(-1) >= 0.5).float()
+                has_bg_16 = bg_m.any(dim=-1).float()
+                dist_valid = vm * is_vis_obj.float() * has_fg_16 * has_bg_16
+                loss_dist = (margin_viol * dist_valid).sum() / dist_valid.sum().clamp_min(1.0)
+
         total = (
             self.ce_weight * loss_ce
             + self.dice_weight * loss_dice
@@ -679,8 +823,11 @@ class HardVOSLoss(nn.Module):
             + self.empty_max_logit_weight * loss_empty
             + self.boundary_loss_weight * loss_boundary
             + self.aux_pass1_weight * loss_aux_pass1
+            + self.iou_head_weight * loss_iou
+            + self.occ_head_weight * loss_occ
+            + self.distractor_margin_weight * loss_dist
         )
-        # DDP(static_graph=True) safety: zero-touch any unused optional Wave-15 head outputs
+        # DDP(static_graph=True) safety: zero-touch any unused optional Wave-15/17 head outputs
         for opt_k in _OPTIONAL_HEAD_KEYS:
             if opt_k not in used_opt_keys:
                 opt_v = outputs.get(opt_k)
@@ -696,6 +843,9 @@ class HardVOSLoss(nn.Module):
             "loss_boundary": loss_boundary.detach(),
             "loss_aux_pass1": loss_aux_pass1.detach(),
             "loss_unc": loss_unc.detach(),
+            "loss_iou": loss_iou.detach(),
+            "loss_occ": loss_occ.detach(),
+            "loss_dist": loss_dist.detach(),
             "top_p": torch.tensor(top_p, device=device),
         }
 
@@ -1294,6 +1444,13 @@ class DistillVOSLoss(nn.Module):
         tiny_obj_area_thresh: float = 0.025,
         aux_pass1_weight: float = 0.0,
         aux_pass1_unc_boost: float = 2.0,
+        iou_head_weight: float = 0.0,
+        iou_head_beta: float = 0.1,
+        occ_head_weight: float = 0.0,
+        occ_head_focal_gamma: float = 2.0,
+        distractor_margin_weight: float = 0.0,
+        distractor_margin: float = 0.25,
+        distractor_topk: int = 32,
         # Feature KD weights & schedule
         feat_weight: float = 1.0,
         feat_schedule: str = "cosine",
@@ -1450,6 +1607,13 @@ class DistillVOSLoss(nn.Module):
             tiny_obj_area_thresh=tiny_obj_area_thresh,
             aux_pass1_weight=aux_pass1_weight,
             aux_pass1_unc_boost=aux_pass1_unc_boost,
+            iou_head_weight=iou_head_weight,
+            iou_head_beta=iou_head_beta,
+            occ_head_weight=occ_head_weight,
+            occ_head_focal_gamma=occ_head_focal_gamma,
+            distractor_margin_weight=distractor_margin_weight,
+            distractor_margin=distractor_margin,
+            distractor_topk=distractor_topk,
         )
         self.feature_kd = MultiScaleFeatureKDLoss(
             scale_weights=feat_scale_weights,
@@ -1704,6 +1868,9 @@ class DistillVOSLoss(nn.Module):
             "loss_boundary": zero.detach(),
             "loss_aux_pass1": zero.detach(),
             "loss_unc": zero.detach(),
+            "loss_iou": zero.detach(),
+            "loss_occ": zero.detach(),
+            "loss_dist": zero.detach(),
             "loss_feat": zero.detach(),
             "loss_aux_feat": zero.detach(),
             "loss_s8_feat": zero.detach(),
@@ -1743,7 +1910,16 @@ class DistillVOSLoss(nn.Module):
             out["loss_boundary"] = gt_res["loss_boundary"]
             out["loss_aux_pass1"] = gt_res["loss_aux_pass1"]
             out["loss_unc"] = gt_res["loss_unc"]
+            out["loss_iou"] = gt_res["loss_iou"]
+            out["loss_occ"] = gt_res["loss_occ"]
+            out["loss_dist"] = gt_res["loss_dist"]
             out["top_p"] = gt_res["top_p"]
+        else:
+            # DDP(static_graph=True) safety when HardVOSLoss is skipped (backbone_only_mode or w_gt == 0)
+            for opt_k in _OPTIONAL_HEAD_KEYS:
+                opt_v = student_outputs.get(opt_k)
+                if opt_v is not None and opt_v.requires_grad:
+                    total = total + opt_v.float().sum() * 0.0
 
         # Normalize teacher feature mapping (supports distilling `scene_mem_feat_16` as `feat_16`)
         eff_feat16_key = "scene_mem_feat_16" if use_scene_mem_feat else self.teacher_feat16_key

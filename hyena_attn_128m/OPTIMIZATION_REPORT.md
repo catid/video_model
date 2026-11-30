@@ -470,6 +470,53 @@ All Wave-16 upgrades are **100% opt-in and backward-compatible** (`data.source_w
 
 - **Scientific Takeaway**: Combining Pure-GT Stage-2 (`67.98%`, `0.0988` flk) and Teacher-Anchored `SAM-2.1` Stage-2 (`68.19%`, `0.0889` flk) via an 8-second CPU **50/50 Uniform Model Soup** improves **ALL 5/5 datasets simultaneously** (`+0.33` D, **`+0.82` MOSE**, `+0.62` YTVOS, `+0.42` AL-v1, `+0.49` AL-v2) for **`+0.58 pp` 5-ds (`68.19% → 68.77%`) / `+0.66 pp` 3-std (`65.62% → 66.28%`)** AND cuts DAVIS flicker to **`0.0857`** (`-0.0032` below best parent) — at **zero extra training cost and zero extra inference cost (`72.2 fps` single-pass)**, even outperforming 2-pass H-Flip TTA (`68.74%` @ `36.3 fps`) at **2× the speed**!
 
+---
+
+## 12. Wave 17 `MemQualityHead` Supervision (`loss_iou`, `loss_occ`, `loss_dist`), Learned `pred_occ` `HMM-Bayes`, Streaming Multi-Scale TTA, `last.ckpt` Metadata Fix & 3-Way Model Soup — Verified Benchmarks (`cashew` & `work`, Blackwell)
+
+All Wave-17 upgrades are **100% opt-in and backward-compatible** (`loss.iou_head_weight: 0.0`, `loss.occ_head_weight: 0.0`, `loss.distractor_margin_weight: 0.0`, `eval.hmm_use_learned_occ: true`, `eval.tta_scales: "1.0"`), verified by **`107/107` Blackwell GPU pytest PASS** (`13/13` `test_wave17_distill.py` + `15/15` `test_wave16_distill.py` + `15/15` `test_wave15_distill.py` + `14/14` `test_wave14_distill.py` + `13/13` `test_wave13_distill.py` + `13/13` `test_wave12_distill.py` + `24/24` `test_distill_stack.py`, `0` failed, `0` skipped, `90.23s` on `work` GPU 0).
+
+### 12.1 Wave-17 Losses (`src/losses/distill_loss.py`, `src/train_distill.py`, `configs/base_distill.yaml`)
+- **`--iou-head-weight` (`0.0`, `--iou-head-beta 0.1`)**: `SmoothL1` supervising `out["pred_iou"]` (`[B, T, K] ∈ [0, 1]`) against exact detached mutually-exclusive frame IoU strictly over non-prompt, valid, seen, `gt_vis == 1` object slots with DAVIS void-255 excluded.
+- **`--occ-head-weight` (`0.0`, `--occ-head-focal-gamma 2.0`)**: Unbiased symmetric Focal-BCE `((1 - pt) ** gamma) * BCE` supervising raw visibility logits `out["pred_occ"]` (`[B, T, K]`) against exact `gt_vis ∈ {0, 1}` over non-prompt, valid, seen, non-all-void frames (preserving exact `z=0 ⇔ P(vis)=0.5` calibration for both `MemQualityHead` gating and `HMM-Bayes`).
+- **`--distractor-margin-weight` (`0.0`, `--distractor-margin 0.25`, `--distractor-topk 32`)**: Vectorized `bmm` hard-distractor cosine margin loss on unit-L2 `out["disc_s16_feats"]` (clean fallback to `feat_16`) penalizing per-pixel violations `F.relu(top_neg - pos_sim + margin)` over the `q` hardest non-void BG / other-instance `s16` tokens (preventing non-violating negatives from canceling out compact MOSE lookalike distractors), with smooth `sqrt(||x||^2 + 1e-8)` normalization and `_downsample_gt_tiny_safe` tiny-object rescue.
+- **`DDP(static_graph=True)` & Checkpoint Fixes**: All optional Wave-15/17 head tensors (`pred_iou`, `pred_occ`, `disc_s16_feats`) are zero-touched whenever their loss weights are `0.0`, `n_sup == 0`, or `HardVOSLoss` is skipped. `_save_last_checkpoint` now persists top-level `"ref_hw"` and `"window_t"` into `last.ckpt` (closing `@auditor` `#454` nit, verified standalone recovery without sibling JSON + `will_resume` fallback).
+
+### 12.2 2-GPU `cashew` DDP Regional-Compile Joint Verification (Both Wave-17 128M Models, `384×640, T=8, bs=2`, Muon)
+Isolated fresh-process 2-GPU Blackwell DDP Regional-Compile benchmarks (`compile_mode=default`, `compile_scope=regional`, `static_graph=True`, `/home/catid/distill_vos_env/wave17_staging/distill/bench/{cashew_w17_ddp_verify,hgha_off,hgha_on}.json`) comparing Wave-15/17 losses **OFF** (`0.0`) vs **ON** (`aux_pass1=0.25, iou=0.50, occ=0.25, dist=0.20`):
+
+| Model (`~128M`) | Mode | Mean `ms/step` | Overhead | Peak VRAM | Steady Recompiles | NaNs | DDP Max Param Diff | `loss_iou` / `loss_occ` / `loss_dist` | GPU Eval Hook & `"1.0,1.15"` Pixel Diffs |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|
+| `vid_vit5_s8_sprint_memiou_128m` | OFF (`0.0`) | `645.88 ms` | — | `29.37G` | `0` | `0` | `0.00e+00` | `0.0 / 0.0 / 0.0` | — |
+| `vid_vit5_s8_sprint_memiou_128m` | **ON (`0.25/0.50/0.25/0.20`)** | **`648.95 ms`** | **`+0.48%`** | `30.61G` | **`0`** | **`0`** | **`0.00e+00`** | `0.2298 / 0.0706 / 0.2567` | `occ=[6,2]`, **`0` raw / `0` HMM+occ diffs** |
+| `vid_hgha_memiou_128m` | OFF (`0.0`) | `674.55 ms` | — | `30.92G` | `0` | `0` | `0.00e+00` | `0.0 / 0.0 / 0.0` | — |
+| `vid_hgha_memiou_128m` | **ON (`0.25/0.50/0.25/0.20`)** | **`677.01 ms`** | **`+0.36%`** | `30.68G` | **`0`** | **`0`** | **`0.00e+00`** | `0.2267 / 0.0734 / 0.2867` | `occ=[6,2]`, **`0` raw / `0` HMM+occ diffs** |
+
+- **2-GPU `cashew` Real-Data (`train_distill_v2_clips.json`) `src.train_distill` E2E Smoke** (`vid_vit5_s8_sprint_memiou_128m`, `384×640`, `--aux-pass1-weight 0.25 --iou-head-weight 0.50 --occ-head-weight 0.25 --distractor-margin-weight 0.20 --eval-hmm-bayes --hmm-use-learned-occ true --eval-tta-scales "1.0,1.15"`, Regional Compile, `4` steps): **`0` NaNs**, **`0` steady recompiles** (`36` dynamo frames), **`35.98G` peak VRAM**, `last.ckpt` persisted `ref_hw=[384, 640]` & `window_t=8`, and 5-variant Multi-EMA multi-scale + learned-`pred_occ` `HMM-Bayes` eval completed cleanly.
+
+### 12.3 3-Way Uniform Model Soup (`r14 + r15 + r16`, `0%` Train/Infer Cost) & Streaming Multi-Scale TTA Ablation (`work` 2G)
+- **Read-Only 3-Way Uniform Model Soup** of `r14_stage2_448_polish_ws` (`67.98%`) + `r15_stage2_448_teacher_ws` (`68.19%`) + `r16_stage2_448_refhw_mose_ws` (`68.44%`, `#1` 2G) (`vid_vit5_s8_mfcorr16_128m`, `746` aliases `0.0e+00` diff, `ref_hw=(448, 768)`, `/home/catid/distill_vos_env/wave17_staging/distill/bench/soup3_ref448_*.json`):
+
+| Dataset | `r14` (`67.98%`) | `r15` (`68.19%`) | `r16` (`68.44%`, `#1` 2G) | 2-Way Soup (`r14+r15`) | **3-Way Uniform Soup (`r14+r15+r16`)** | **Delta vs `#1` 2G (`r16`)** | **Delta vs 2-Way Soup** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `davis17` | `69.41%` | `69.37%` | `70.35%` | `69.74%` | **`71.07%`** (`flk=0.0860`) | **`+0.72 pp`** | **`+1.33 pp`** |
+| `mose_dev` | `51.24%` | `51.84%` | `52.55%` | `52.66%` | **`53.12%`** (`flk=0.1847`) | **`+0.57 pp`** | **`+0.46 pp`** |
+| `ytvos19_dev` | `75.82%` | `75.66%` | `75.88%` | `76.44%` | **`76.64%`** (`flk=0.0868`) | **`+0.76 pp`** | **`+0.20 pp`** |
+| `autolabel` | `71.85%` | `72.40%` | `71.86%` | `72.82%` | **`72.98%`** (`flk=0.1016`) | **`+1.12 pp`** | **`+0.16 pp`** |
+| `autolabel_v2` | `71.58%` | `71.68%` | `71.57%` | `72.17%` | **`72.41%`** (`flk=0.1256`) | **`+0.84 pp`** | **`+0.24 pp`** |
+| **3-std Mean** (`D/M/Y`) | `65.49%` | `65.62%` | `66.26%` | `66.28%` | **`66.94%`** | **`+0.68 pp`** | **`+0.66 pp`** |
+| **5-ds Mean** | `67.98%` | `68.19%` | `68.44%` | `68.77%` | **`69.24%`** | **`+0.80 pp`** | **`+0.47 pp`** |
+
+  *(Check at `ref_hw=(384, 640)`: `71.04%` D `flk=0.0858` / `53.21%` M `flk=0.1846` — ViT-5 `mfcorr16` has no SIREN kernel so all 3 checkpoints soup seamlessly.)*
+
+- **Streaming Multi-Scale vs H-Flip TTA Ablation on 3-Way Soup (`work` 2G, `davis17` / `mose_dev`)**:
+  - Single-scale raw (`"1.0"`): **`71.07%` D (`flk=0.0860`) / `53.12%` M**
+  - **`--eval-tta-hflip` (`"1.0"` + H-Flip)**: **`71.34%` D (`+0.27 pp`, `flk=0.0835`, `+0.99 pp` over `#1` 2G `r16`!)** — stacks cleanly on top of 3-way Model Soup!
+  - `--eval-tta-scales "1.0,1.15"`: `70.65%` D (`-0.42 pp`, `flk=0.0911`) / `52.31%` M (`-0.81 pp`) (`"1.0,1.15"` + H-Flip: `70.07%` D)
+  - `--eval-tta-scales "0.85,1.0"`: `70.56%` D (`-0.51 pp`, `flk=0.0963`)
+  - **Scientific Takeaway**: Resizing native `480×854` validation frames away from `1.0` (`560×992` OOD above `448×768` training crop, or `416×736` downscale + nearest prompt jitter) hurts both J&F and flicker; keep `--eval-tta-scales "1.0"` as default and stack **Model Soup (`+0.80 pp` at `0%` infer cost) + `--eval-tta-hflip` (`+0.27–0.93 pp` at exact native resolution)**!
+
+
 
 
 

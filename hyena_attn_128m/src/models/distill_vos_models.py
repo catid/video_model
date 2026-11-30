@@ -47,8 +47,10 @@ from .temporal_mem_attn import (
     MemoryBankAttentionPropagatorCorr16,
     MemoryBankAttentionPropagatorDiscMFCorr16,
     MemoryBankAttentionPropagatorMFCorr16,
+    MemoryBankAttentionPropagatorMemQuality,
     MemoryBankAttentionPropagatorObjPtr,
     MemoryBankAttentionPropagatorV2,
+    MemQualityHead,
     MFBankCorr16,
     MFBankCorr16State,
     ObjPtrBankState,
@@ -127,6 +129,12 @@ WAVE16_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_hgha_objptr_128m",
 )
 
+# Wave 17 SAM-2.1 Learned Mask-Quality & Presence Gating (`MemQualityHead`) (~128M ± 2%, strictly causal)
+WAVE17_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_s8_sprint_memiou_128m",
+    "vid_hgha_memiou_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     DISTILL_ARCH_NAMES
@@ -138,6 +146,7 @@ SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     + WAVE14_DISTILL_ARCH_NAMES
     + WAVE15_DISTILL_ARCH_NAMES
     + WAVE16_DISTILL_ARCH_NAMES
+    + WAVE17_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -235,6 +244,8 @@ class CausalVideoDistillVOS(BaseDistillVOS):
         self.is_isotropic = is_isotropic
         self.propagator_version = str(propagator_version)
         self.decoder_version = str(decoder_version)
+        self._last_predict_occ: Optional[torch.Tensor] = None
+        self._last_predict_iou: Optional[torch.Tensor] = None
         self.backbone = backbone
         self.neck = neck
         self.feature_encoder = _VideoFeatureEncoder(backbone=backbone, neck=neck, is_isotropic=is_isotropic)
@@ -327,6 +338,23 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 num_long_ptrs=10,
                 long_ptr_stride=8,
             )
+        elif self.propagator_version == "memiou16":
+            self.propagator = MemoryBankAttentionPropagatorMemQuality(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=max_recent_frames,
+                num_object_slots=16,
+                corr_dim=128,
+                disc_dim=64,
+                max_corr_tokens=2048,
+                prev_vis_conf_thresh=0.35,
+                prev_vis_min_area=0.20,
+                num_recent_ptrs=6,
+                num_long_ptrs=10,
+                long_ptr_stride=8,
+                qual_write_thresh=0.35,
+            )
         elif self.propagator_version == "v1":
             self.propagator = MemoryBankAttentionPropagator(
                 mem_dim=mem_dim,
@@ -390,6 +418,65 @@ class CausalVideoDistillVOS(BaseDistillVOS):
         )
         return logits, obj_logits, CausalVideoVOSState(backbone_state=next_bb_state, mem_state=next_mem_state)
 
+    @torch.no_grad()
+    def predict_video(
+        self,
+        frames: torch.Tensor,
+        prompt_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        window_size: int = 8,
+    ) -> torch.Tensor:
+        """Full-video streaming prediction; populates non-breaking `_last_predict_occ` & `_last_predict_iou` on Wave-17 models."""
+        if not getattr(self.propagator, "supports_quality_aux", False):
+            self._last_predict_occ = None
+            self._last_predict_iou = None
+            return super().predict_video(
+                frames=frames,
+                prompt_masks=prompt_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                window_size=window_size,
+            )
+        b, t, _, h, w = frames.shape
+        k = prompt_masks.shape[2]
+        out_hw = (h, w)
+        if frames.is_cuda and torch.is_autocast_enabled("cuda"):
+            state_dtype = torch.get_autocast_dtype("cuda")
+        elif (not frames.is_cuda) and torch.is_autocast_enabled("cpu"):
+            state_dtype = torch.get_autocast_dtype("cpu")
+        else:
+            state_dtype = frames.dtype
+        state = self.init_streaming_state(
+            batch_size=b, num_objects=k, height=h, width=w, device=frames.device, dtype=state_dtype
+        )
+        logits_list = []
+        iou_list = []
+        occ_list = []
+        for idx in range(t):
+            f16, p8, p4, next_bb_state = self.feature_encoder.forward_step(frames[:, idx], state.backbone_state)
+            logits_t, _, _, next_mem_state, qual_pack = self.propagator.step_from_features(
+                f16=f16,
+                p8=p8,
+                p4=p4,
+                out_hw=out_hw,
+                prompt_mask=prompt_masks[:, idx],
+                has_prompt=has_prompt[:, idx],
+                valid_objects=valid_objects,
+                state=state.mem_state,
+                mask_encoder=self.mask_encoder,
+                mask_decoder=self.mask_decoder,
+                return_aux=False,
+                return_quality=True,
+            )
+            state = CausalVideoVOSState(backbone_state=next_bb_state, mem_state=next_mem_state)
+            logits_list.append(logits_t)
+            iou_list.append(qual_pack[0].detach().float())
+            occ_list.append(qual_pack[1].detach().float())
+        self._last_predict_iou = torch.stack(iou_list, dim=1)
+        self._last_predict_occ = torch.stack(occ_list, dim=1)
+        return torch.stack(logits_list, dim=1)
+
     def forward_clip(
         self,
         frames: torch.Tensor,
@@ -408,7 +495,41 @@ class CausalVideoDistillVOS(BaseDistillVOS):
             and getattr(self.propagator, "supports_coarse_logits", False)
             and getattr(self.mask_decoder, "accepts_flow_prior", False)
         )
-        if want_coarse:
+        want_quality = bool(return_aux and getattr(self.propagator, "supports_quality_aux", False))
+        pred_iou: Optional[torch.Tensor] = None
+        pred_occ: Optional[torch.Tensor] = None
+        disc_s16_feats: Optional[torch.Tensor] = None
+        if want_quality:
+            prop_out = self.propagator.forward_clip_from_features(
+                f16_seq=f16_seq,
+                p8_seq=p8_seq,
+                p4_seq=p4_seq,
+                out_hw=out_hw,
+                prompt_masks=prompt_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                mask_encoder=self.mask_encoder,
+                mask_decoder=self.mask_decoder,
+                return_aux=return_aux,
+                mem_update_stride=mem_update_stride,
+                return_mem_features=return_mem_features,
+                return_coarse=want_coarse,
+                return_quality=True,
+            )
+            if return_mem_features and want_coarse:
+                logits, obj_logits, aux_logits_8, _, mem_feat_16, coarse_logits, qual_seq = prop_out
+            elif return_mem_features:
+                logits, obj_logits, aux_logits_8, _, mem_feat_16, qual_seq = prop_out
+                coarse_logits = None
+            elif want_coarse:
+                logits, obj_logits, aux_logits_8, _, coarse_logits, qual_seq = prop_out
+                mem_feat_16 = None
+            else:
+                logits, obj_logits, aux_logits_8, _, qual_seq = prop_out
+                mem_feat_16 = None
+                coarse_logits = None
+            pred_iou, pred_occ, disc_s16_feats = qual_seq
+        elif want_coarse:
             prop_out = self.propagator.forward_clip_from_features(
                 f16_seq=f16_seq,
                 p8_seq=p8_seq,
@@ -458,6 +579,12 @@ class CausalVideoDistillVOS(BaseDistillVOS):
             out["aux_logits_8"] = aux_logits_8
         if coarse_logits is not None:
             out["coarse_logits"] = coarse_logits
+        if pred_iou is not None:
+            out["pred_iou"] = pred_iou
+        if pred_occ is not None:
+            out["pred_occ"] = pred_occ
+        if disc_s16_feats is not None:
+            out["disc_s16_feats"] = disc_s16_feats
         if return_features:
             out["feat_4"] = p4_seq
             out["feat_8"] = p8_seq
@@ -832,13 +959,16 @@ def build_distill_vos_model(
         "vid_vit5_s8_discmf_128m",
         "vid_vit5_s8_sprint_discmf_128m",
         "vid_vit5_s8_sprint_objptr_128m",
+        "vid_vit5_s8_sprint_memiou_128m",
     ):
         is_hgha = arch_name in ("vid_vit5_s8_hgha_corr16_128m", "vid_vit5_s8_hgha_itercorr_128m")
         is_sprint = arch_name in (
             "vid_vit5_s8_sprint_mfcorr16_128m",
             "vid_vit5_s8_sprint_discmf_128m",
             "vid_vit5_s8_sprint_objptr_128m",
+            "vid_vit5_s8_sprint_memiou_128m",
         )
+        is_memiou = arch_name == "vid_vit5_s8_sprint_memiou_128m"
         is_objptr = arch_name == "vid_vit5_s8_sprint_objptr_128m"
         is_discmf = arch_name in ("vid_vit5_s8_discmf_128m", "vid_vit5_s8_sprint_discmf_128m")
         is_mfcorr = arch_name in ("vid_vit5_s8_mfcorr16_128m", "vid_vit5_s8_sprint_mfcorr16_128m")
@@ -850,6 +980,8 @@ def build_distill_vos_model(
         )
         if arch_name == "vid_vit5_s8_hhha_128m":
             prop_ver = "v1"
+        elif is_memiou:
+            prop_ver = "memiou16"
         elif is_objptr:
             prop_ver = "objptr16"
         elif is_discmf:
@@ -858,7 +990,7 @@ def build_distill_vos_model(
             prop_ver = "mfcorr16"
         else:
             prop_ver = "corr16"
-        if is_objptr or is_discmf:
+        if is_memiou or is_objptr or is_discmf:
             dec_ver = "unc_itercorr2"
         elif is_itercorr:
             dec_ver = "itercorr2"
@@ -953,6 +1085,7 @@ def build_distill_vos_model(
         "vid_hgha_mfcorr16_128m",
         "vid_hgha_discmf_128m",
         "vid_hgha_objptr_128m",
+        "vid_hgha_memiou_128m",
     ):
         spec_key = (
             "vid_hgha_trihybrid_128m"
@@ -961,11 +1094,14 @@ def build_distill_vos_model(
                 "vid_hgha_mfcorr16_128m",
                 "vid_hgha_discmf_128m",
                 "vid_hgha_objptr_128m",
+                "vid_hgha_memiou_128m",
             )
             else "vid_hhha_st_heavy_128m"
         )
         if arch_name == "vid_hhha_memv2_128m":
             prop_ver = "v2"
+        elif arch_name == "vid_hgha_memiou_128m":
+            prop_ver = "memiou16"
         elif arch_name == "vid_hgha_objptr_128m":
             prop_ver = "objptr16"
         elif arch_name == "vid_hgha_discmf_128m":
@@ -974,7 +1110,7 @@ def build_distill_vos_model(
             prop_ver = "mfcorr16"
         else:
             prop_ver = "corr16"
-        if arch_name in ("vid_hgha_discmf_128m", "vid_hgha_objptr_128m"):
+        if arch_name in ("vid_hgha_discmf_128m", "vid_hgha_objptr_128m", "vid_hgha_memiou_128m"):
             dec_ver = "unc_itercorr2"
         elif arch_name == "vid_hgha_mfcorr16_128m":
             dec_ver = "itercorr2"

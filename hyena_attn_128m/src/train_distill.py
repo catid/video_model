@@ -53,6 +53,7 @@ from src.optim.eval_utils import (
     evaluate_manifest_distill,
     evaluate_multi_ema_manifest,
     get_vos_dataset_classes,
+    parse_eval_tta_scales,
 )
 from src.optim.muon import CautiousAdamW, build_muon_optimizer
 
@@ -361,6 +362,7 @@ class DistillTrainWrapper(nn.Module):
         return_aux: bool = True,
         return_features: bool = True,
         backbone_only: bool = False,
+        run_projectors: Optional[bool] = None,
     ) -> Tuple[Dict[str, torch.Tensor], Optional[Dict[str, torch.Tensor]]]:
         if backbone_only:
             student_out = self.student.forward_features_only(frames)
@@ -378,13 +380,14 @@ class DistillTrainWrapper(nn.Module):
                 kwargs["mem_update_stride"] = self.mem_update_stride
             student_out = self.student(**kwargs)
 
+        do_projectors = return_features if run_projectors is None else bool(run_projectors)
         projected: Optional[Dict[str, torch.Tensor]] = None
         if (
             self.projectors is not None
             or self.aux_projectors is not None
             or self.s8_projector is not None
         ):
-            if return_features:
+            if do_projectors:
                 projected = {}
                 if self.projectors is not None:
                     projected.update(self.projectors(student_out))
@@ -513,6 +516,84 @@ class _ToyVideoVOSForTests(nn.Module):
         )["logits"]
 
 
+class _ToyWave17VideoVOSForTests(_ToyVideoVOSForTests):
+    """Toy video VOS model emitting Wave-17 `pred_iou`, `pred_occ`, `disc_s16_feats` + eval hooks."""
+
+    arch_name: str = "toy_video_vos_w17"
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.disc_proj = nn.Conv2d(96, 64, kernel_size=1)
+        self.iou_head = nn.Linear(96, 1)
+        self.occ_head = nn.Linear(96, 1)
+        self._last_predict_occ: Optional[torch.Tensor] = None
+        self._last_predict_iou: Optional[torch.Tensor] = None
+
+    def forward(
+        self,
+        frames: torch.Tensor,
+        prompt_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        return_aux: bool = True,
+        return_features: bool = True,
+    ) -> Dict[str, torch.Tensor]:
+        out = super().forward(
+            frames=frames,
+            prompt_masks=prompt_masks,
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            return_aux=return_aux,
+            return_features=True,
+        )
+        f16 = out["feat_16"]  # [B, T, 96, H16, W16]
+        b, t, c16, h16, w16 = f16.shape
+        k = prompt_masks.shape[2]
+        disc_raw = self.disc_proj(f16.reshape(b * t, c16, h16, w16)).reshape(b, t, 64, h16, w16)
+        disc_norm = torch.nn.functional.normalize(disc_raw, dim=2, eps=1e-6)
+        pooled = f16.mean(dim=(-2, -1))  # [B, T, 96]
+        obj_probs = torch.sigmoid(
+            torch.nn.functional.interpolate(
+                out["obj_logits"].reshape(b * t, k, out["obj_logits"].shape[-2], out["obj_logits"].shape[-1]),
+                size=(h16, w16),
+                mode="bilinear",
+                align_corners=False,
+            ).reshape(b, t, k, h16, w16)
+        )
+        obj_scale = obj_probs.mean(dim=(-2, -1)).unsqueeze(-1)  # [B, T, K, 1]
+        obj_feat = pooled.unsqueeze(2) * (0.5 + obj_scale)  # [B, T, K, 96]
+        pred_iou = torch.sigmoid(self.iou_head(obj_feat).squeeze(-1))  # [B, T, K] in (0, 1)
+        pred_occ = self.occ_head(obj_feat).squeeze(-1)  # [B, T, K] raw visibility logit
+        out["disc_s16_feats"] = disc_norm
+        out["pred_iou"] = pred_iou
+        out["pred_occ"] = pred_occ
+        if not return_features:
+            for fk in ("feat_4", "feat_8", "feat_16"):
+                out.pop(fk, None)
+        return out
+
+    @torch.no_grad()
+    def predict_video(
+        self,
+        frames: torch.Tensor,
+        prompt_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor] = None,
+        window_size: int = 8,
+    ) -> torch.Tensor:
+        out = self.forward(
+            frames=frames,
+            prompt_masks=prompt_masks,
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            return_aux=False,
+            return_features=False,
+        )
+        self._last_predict_occ = out["pred_occ"].detach().float()
+        self._last_predict_iou = out["pred_iou"].detach().float()
+        return out["logits"]
+
+
 class _MockVideoTeacher(nn.Module):
     """Deterministic frozen mock video teacher for fast unit/smoke/CI tests without HF weights."""
 
@@ -618,6 +699,8 @@ def build_student_model(m_cfg: Mapping[str, Any], crop_hw: Tuple[int, int], clip
     arch = str(m_cfg["arch"])
     if arch == "toy_video_vos":
         return _ToyVideoVOSForTests()
+    if arch == "toy_video_vos_w17":
+        return _ToyWave17VideoVOSForTests()
 
     import src.models as models_pkg  # type: ignore
 
@@ -1673,12 +1756,21 @@ def main() -> None:
     parser.add_argument("--tiny-obj-area-thresh", type=float, default=None, help="Small-object area threshold for loss boost (default 0.025)")
     parser.add_argument("--aux-pass1-weight", type=float, default=None, help="Opt-in Wave-15 Pass-1 coarse-mask & margin-uncertainty aux loss weight (default 0.0)")
     parser.add_argument("--aux-pass1-unc-boost", type=float, default=None, help="Wave-15 Pass-1 margin-uncertainty BCE focus boost (default 2.0)")
+    parser.add_argument("--iou-head-weight", type=float, default=None, help="Opt-in Wave-17 pred_iou SmoothL1 quality head weight (default 0.0)")
+    parser.add_argument("--iou-head-beta", type=float, default=None, help="Wave-17 pred_iou SmoothL1 beta (default 0.1)")
+    parser.add_argument("--occ-head-weight", type=float, default=None, help="Opt-in Wave-17 pred_occ symmetric Focal-BCE visibility head weight (default 0.0)")
+    parser.add_argument("--occ-head-focal-gamma", type=float, default=None, help="Wave-17 pred_occ symmetric focal gamma (default 2.0)")
+    parser.add_argument("--distractor-margin-weight", type=float, default=None, help="Opt-in Wave-17 hard-distractor cosine margin loss weight (default 0.0)")
+    parser.add_argument("--distractor-margin", type=float, default=None, help="Wave-17 hard-distractor cosine margin (default 0.25)")
+    parser.add_argument("--distractor-topk", type=int, default=None, help="Wave-17 hardest non-void negative pixels per object (default 32)")
     parser.add_argument("--eval-hmm-bayes", action="store_true", help="Enable zero-train-cost HMM-Bayes temporal gating at evaluation")
     parser.add_argument("--hmm-stay-prob", type=float, default=None, help="HMM-Bayes self-transition stay_prob (default 0.80)")
     parser.add_argument("--hmm-gamma", type=float, default=None, help="HMM-Bayes probability-product exponent gamma (default 0.50)")
     parser.add_argument("--hmm-presence-topk", type=int, default=None, help="HMM-Bayes top-k spatial pixels for presence logit (default 16)")
     parser.add_argument("--hmm-thresh", type=float, default=None, help="HMM-Bayes Bayesian gating threshold (default 0.50)")
+    parser.add_argument("--hmm-use-learned-occ", type=_parse_bool_arg, default=None, help="Use Wave-17 learned pred_occ visibility logits for HMM-Bayes when available (true|false, default true)")
     parser.add_argument("--eval-tta-hflip", action="store_true", help="Enable zero-train-cost streaming horizontal-flip probability TTA at eval")
+    parser.add_argument("--eval-tta-scales", type=str, default=None, help="Opt-in comma-separated streaming multi-scale TTA scales (default '1.0', e.g. '1.0,1.15')")
     parser.add_argument("--val-every-sec", type=float, default=None)
     parser.add_argument("--val-every", type=int, default=None)
     parser.add_argument("--log-every", type=int, default=None)
@@ -1833,6 +1925,20 @@ def main() -> None:
         cfg["loss"]["aux_pass1_weight"] = float(args.aux_pass1_weight)
     if args.aux_pass1_unc_boost is not None:
         cfg["loss"]["aux_pass1_unc_boost"] = float(args.aux_pass1_unc_boost)
+    if args.iou_head_weight is not None:
+        cfg["loss"]["iou_head_weight"] = float(args.iou_head_weight)
+    if args.iou_head_beta is not None:
+        cfg["loss"]["iou_head_beta"] = float(args.iou_head_beta)
+    if args.occ_head_weight is not None:
+        cfg["loss"]["occ_head_weight"] = float(args.occ_head_weight)
+    if args.occ_head_focal_gamma is not None:
+        cfg["loss"]["occ_head_focal_gamma"] = float(args.occ_head_focal_gamma)
+    if args.distractor_margin_weight is not None:
+        cfg["loss"]["distractor_margin_weight"] = float(args.distractor_margin_weight)
+    if args.distractor_margin is not None:
+        cfg["loss"]["distractor_margin"] = float(args.distractor_margin)
+    if args.distractor_topk is not None:
+        cfg["loss"]["distractor_topk"] = int(args.distractor_topk)
     if args.eval_hmm_bayes:
         cfg["eval"]["hmm_bayes"] = True
     if args.hmm_stay_prob is not None:
@@ -1843,8 +1949,12 @@ def main() -> None:
         cfg["eval"]["hmm_presence_topk"] = int(args.hmm_presence_topk)
     if args.hmm_thresh is not None:
         cfg["eval"]["hmm_thresh"] = float(args.hmm_thresh)
+    if args.hmm_use_learned_occ is not None:
+        cfg["eval"]["hmm_use_learned_occ"] = bool(args.hmm_use_learned_occ)
     if args.eval_tta_hflip:
         cfg["eval"]["tta_hflip"] = True
+    if args.eval_tta_scales is not None:
+        cfg["eval"]["tta_scales"] = str(args.eval_tta_scales)
     if args.val_every_sec is not None:
         cfg["train"]["val_every_sec"] = float(args.val_every_sec)
     if args.val_every is not None:
@@ -1942,6 +2052,14 @@ def main() -> None:
                 prev_ref = (prev_cfg.get("model") or {}).get("ref_hw")
                 if isinstance(prev_ref, (list, tuple)) and len(prev_ref) == 2:
                     m_cfg["ref_hw"] = [int(prev_ref[0]), int(prev_ref[1])]
+            except Exception:
+                pass
+        if m_cfg.get("ref_hw") is None:
+            try:
+                prev_ckpt = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+                inferred_resume_ref = _infer_warmstart_ref_hw(prev_ckpt, ckpt_path=last_ckpt)
+                if inferred_resume_ref is not None:
+                    m_cfg["ref_hw"] = [inferred_resume_ref[0], inferred_resume_ref[1]]
             except Exception:
                 pass
     elif init_from and not will_resume:
@@ -2146,19 +2264,30 @@ def main() -> None:
     tiny_obj_area_thresh = float(l_cfg.get("tiny_obj_area_thresh", 0.025))
     aux_pass1_weight = float(l_cfg.get("aux_pass1_weight", 0.0))
     aux_pass1_unc_boost = float(l_cfg.get("aux_pass1_unc_boost", 2.0))
+    iou_head_weight = float(l_cfg.get("iou_head_weight", 0.0))
+    iou_head_beta = float(l_cfg.get("iou_head_beta", 0.1))
+    occ_head_weight = float(l_cfg.get("occ_head_weight", 0.0))
+    occ_head_focal_gamma = float(l_cfg.get("occ_head_focal_gamma", 2.0))
+    distractor_margin_weight = float(l_cfg.get("distractor_margin_weight", 0.0))
+    distractor_margin = float(l_cfg.get("distractor_margin", 0.25))
+    distractor_topk = int(l_cfg.get("distractor_topk", 32))
     eval_hmm_bayes = bool(e_cfg.get("hmm_bayes", False))
     hmm_stay_prob = float(e_cfg.get("hmm_stay_prob", 0.80))
     hmm_gamma = float(e_cfg.get("hmm_gamma", 0.50))
     hmm_presence_topk = int(e_cfg.get("hmm_presence_topk", 16))
     hmm_thresh = float(e_cfg.get("hmm_thresh", 0.50))
+    hmm_use_learned_occ = bool(e_cfg.get("hmm_use_learned_occ", True))
     eval_tta_hflip = bool(e_cfg.get("tta_hflip", False))
+    eval_tta_scales = parse_eval_tta_scales(e_cfg.get("tta_scales", "1.0"))
     eval_hmm_kwargs = dict(
         eval_hmm_bayes=eval_hmm_bayes,
         hmm_stay_prob=hmm_stay_prob,
         hmm_gamma=hmm_gamma,
         hmm_presence_topk=hmm_presence_topk,
         hmm_thresh=hmm_thresh,
+        hmm_use_learned_occ=hmm_use_learned_occ,
         eval_tta_hflip=eval_tta_hflip,
+        eval_tta_scales=eval_tta_scales,
     )
 
     batch_size = int(t_cfg.get("batch_size", 4))
@@ -2226,12 +2355,20 @@ def main() -> None:
             w12_parts.append(f"tiny_boost={tiny_obj_loss_boost:g}")
         if aux_pass1_weight > 0.0:
             w12_parts.append(f"aux_p1={aux_pass1_weight:g}(u={aux_pass1_unc_boost:g})")
+        if iou_head_weight > 0.0:
+            w12_parts.append(f"iou_w={iou_head_weight:g}")
+        if occ_head_weight > 0.0:
+            w12_parts.append(f"occ_w={occ_head_weight:g}")
+        if distractor_margin_weight > 0.0:
+            w12_parts.append(f"dist_w={distractor_margin_weight:g}(m={distractor_margin:g},q={distractor_topk})")
         if eff_adamw_cautious:
             w12_parts.append("cautious_adamw=1")
         if eval_hmm_bayes:
-            w12_parts.append(f"hmm_bayes(s={hmm_stay_prob:g},g={hmm_gamma:g})")
+            w12_parts.append(f"hmm_bayes(s={hmm_stay_prob:g},g={hmm_gamma:g},occ={int(hmm_use_learned_occ)})")
         if eval_tta_hflip:
             w12_parts.append("tta_hflip=1")
+        if len(eval_tta_scales) > 1 or abs(eval_tta_scales[0] - 1.0) >= 1e-6:
+            w12_parts.append("tta_scales=" + ",".join(f"{s:g}" for s in eval_tta_scales))
         w12_str = (" " + " ".join(w12_parts)) if w12_parts else ""
         print(
             f"[distill] arch={m_cfg['arch']} student_params={student_params/1e6:.2f}M "
@@ -2305,6 +2442,13 @@ def main() -> None:
         tiny_obj_area_thresh=tiny_obj_area_thresh,
         aux_pass1_weight=aux_pass1_weight,
         aux_pass1_unc_boost=aux_pass1_unc_boost,
+        iou_head_weight=iou_head_weight,
+        iou_head_beta=iou_head_beta,
+        occ_head_weight=occ_head_weight,
+        occ_head_focal_gamma=occ_head_focal_gamma,
+        distractor_margin_weight=distractor_margin_weight,
+        distractor_margin=distractor_margin,
+        distractor_topk=distractor_topk,
         feat_weight=float(l_cfg.get("feat_weight", 1.0)),
         feat_schedule=str(l_cfg.get("feat_schedule", "cosine")),
         feat_min_ratio=float(l_cfg.get("feat_min_ratio", 0.2)),
@@ -2698,6 +2842,8 @@ def main() -> None:
                 "epoch_post_drop": epoch_post_drop,
                 "nan_skips": nan_skips,
                 "arch": m_cfg["arch"],
+                "ref_hw": list(resolved_ref_hw),
+                "window_t": resolved_window_t,
                 "best_jf": best_jf,
                 "best_ema": best_ema_name,
                 "train_elapsed_sec": elapsed_s,
@@ -2737,6 +2883,9 @@ def main() -> None:
     running_empty_t = torch.zeros((), device=device, dtype=torch.float64)
     running_boundary_t = torch.zeros((), device=device, dtype=torch.float64)
     running_aux_pass1_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_iou_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_occ_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_dist_t = torch.zeros((), device=device, dtype=torch.float64)
     running_feat_t = torch.zeros((), device=device, dtype=torch.float64)
     running_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
     running_s8_feat_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -2974,6 +3123,9 @@ def main() -> None:
         step_empty_t = torch.zeros((), device=device, dtype=torch.float64)
         step_boundary_t = torch.zeros((), device=device, dtype=torch.float64)
         step_aux_pass1_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_iou_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_occ_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_dist_t = torch.zeros((), device=device, dtype=torch.float64)
         step_feat_t = torch.zeros((), device=device, dtype=torch.float64)
         step_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
         step_s8_feat_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -3054,8 +3206,9 @@ def main() -> None:
                         has_prompt=has_prompt,
                         valid_objects=valid_objects,
                         return_aux=not backbone_only_step,
-                        return_features=teacher_active,
+                        return_features=teacher_active or (distractor_margin_weight > 0.0),
                         backbone_only=backbone_only_step,
+                        run_projectors=teacher_active,
                     )
                 loss_dict = criterion(
                     student_outputs=student_out,
@@ -3083,6 +3236,9 @@ def main() -> None:
             step_empty_t.add_(loss_dict["loss_empty"].detach().double(), alpha=inv_ga)
             step_boundary_t.add_(loss_dict["loss_boundary"].detach().double(), alpha=inv_ga)
             step_aux_pass1_t.add_(loss_dict["loss_aux_pass1"].detach().double(), alpha=inv_ga)
+            step_iou_t.add_(loss_dict["loss_iou"].detach().double(), alpha=inv_ga)
+            step_occ_t.add_(loss_dict["loss_occ"].detach().double(), alpha=inv_ga)
+            step_dist_t.add_(loss_dict["loss_dist"].detach().double(), alpha=inv_ga)
             step_feat_t.add_(loss_dict["loss_feat"].detach().double(), alpha=inv_ga)
             step_aux_feat_t.add_(loss_dict["loss_aux_feat"].detach().double(), alpha=inv_ga)
             step_s8_feat_t.add_(loss_dict["loss_s8_feat"].detach().double(), alpha=inv_ga)
@@ -3120,6 +3276,9 @@ def main() -> None:
             running_empty_t.add_(step_empty_t)
             running_boundary_t.add_(step_boundary_t)
             running_aux_pass1_t.add_(step_aux_pass1_t)
+            running_iou_t.add_(step_iou_t)
+            running_occ_t.add_(step_occ_t)
+            running_dist_t.add_(step_dist_t)
             running_feat_t.add_(step_feat_t)
             running_aux_feat_t.add_(step_aux_feat_t)
             running_s8_feat_t.add_(step_s8_feat_t)
@@ -3266,6 +3425,9 @@ def main() -> None:
                 "loss_empty": round(float(running_empty_t.item()) / denom, 5),
                 "loss_boundary": round(float(running_boundary_t.item()) / denom, 5),
                 "loss_aux_pass1": round(float(running_aux_pass1_t.item()) / denom, 5),
+                "loss_iou": round(float(running_iou_t.item()) / denom, 5),
+                "loss_occ": round(float(running_occ_t.item()) / denom, 5),
+                "loss_dist": round(float(running_dist_t.item()) / denom, 5),
                 "loss_feat": round(float(running_feat_t.item()) / denom, 5),
                 "loss_aux_feat": round(float(running_aux_feat_t.item()) / denom, 5),
                 "loss_s8_feat": round(float(running_s8_feat_t.item()) / denom, 5),
@@ -3289,9 +3451,12 @@ def main() -> None:
                 emp_log = f" emp={rec['loss_empty']:.4f}" if empty_max_logit_weight > 0.0 else ""
                 bnd_log = f" bnd={rec['loss_boundary']:.4f}" if boundary_loss_weight > 0.0 else ""
                 p1_log = f" p1={rec['loss_aux_pass1']:.4f}" if aux_pass1_weight > 0.0 else ""
+                iou_log = f" iou={rec['loss_iou']:.4f}" if iou_head_weight > 0.0 else ""
+                occ_log = f" occ={rec['loss_occ']:.4f}" if occ_head_weight > 0.0 else ""
+                dist_log = f" dist={rec['loss_dist']:.4f}" if distractor_margin_weight > 0.0 else ""
                 print(
                     f"[step {global_step:6d} | {budget_str} | S{cur_stage}] "
-                    f"loss={rec['loss']:.4f} (gt={rec['loss_gt']:.4f}{emp_log}{bnd_log}{p1_log} feat={rec['loss_feat']:.4f}{aux_log}{s8_log} "
+                    f"loss={rec['loss']:.4f} (gt={rec['loss_gt']:.4f}{emp_log}{bnd_log}{p1_log}{iou_log}{occ_log}{dist_log} feat={rec['loss_feat']:.4f}{aux_log}{s8_log} "
                     f"lkd={rec['loss_logit_kd']:.4f} aff={rec['loss_affinity']:.4f}) "
                     f"lr={cur_lr:.2e} gn={last_grad_norm:.2f} {it_s:.2f} it/s ({clips_s:.1f} clips/s) "
                     f"vram={peak_gb:.1f}G"
@@ -3304,6 +3469,9 @@ def main() -> None:
             running_empty_t.zero_()
             running_boundary_t.zero_()
             running_aux_pass1_t.zero_()
+            running_iou_t.zero_()
+            running_occ_t.zero_()
+            running_dist_t.zero_()
             running_feat_t.zero_()
             running_aux_feat_t.zero_()
             running_s8_feat_t.zero_()
@@ -3322,6 +3490,9 @@ def main() -> None:
             running_empty_t.zero_()
             running_boundary_t.zero_()
             running_aux_pass1_t.zero_()
+            running_iou_t.zero_()
+            running_occ_t.zero_()
+            running_dist_t.zero_()
             running_feat_t.zero_()
             running_aux_feat_t.zero_()
             running_s8_feat_t.zero_()
@@ -3741,10 +3912,19 @@ def main() -> None:
             "tiny_obj_area_thresh": round(tiny_obj_area_thresh, 4),
             "aux_pass1_weight": round(aux_pass1_weight, 4),
             "aux_pass1_unc_boost": round(aux_pass1_unc_boost, 4),
+            "iou_head_weight": round(iou_head_weight, 4),
+            "iou_head_beta": round(iou_head_beta, 4),
+            "occ_head_weight": round(occ_head_weight, 4),
+            "occ_head_focal_gamma": round(occ_head_focal_gamma, 4),
+            "distractor_margin_weight": round(distractor_margin_weight, 4),
+            "distractor_margin": round(distractor_margin, 4),
+            "distractor_topk": distractor_topk,
             "eval_hmm_bayes": eval_hmm_bayes,
             "hmm_stay_prob": round(hmm_stay_prob, 4),
             "hmm_gamma": round(hmm_gamma, 4),
+            "hmm_use_learned_occ": hmm_use_learned_occ,
             "eval_tta_hflip": eval_tta_hflip,
+            "eval_tta_scales": list(eval_tta_scales),
             "batch_size": batch_size,
             "grad_accum": grad_accum,
             "dynamo_compile_count": dynamo_compiles_end,

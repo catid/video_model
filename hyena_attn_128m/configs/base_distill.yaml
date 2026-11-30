@@ -92,6 +92,14 @@ loss:
   # Opt-in Wave-15 Pass-1 Coarse-Mask & Multi-Object Margin Uncertainty Aux Loss (0.0 -> disabled)
   aux_pass1_weight: 0.0
   aux_pass1_unc_boost: 2.0
+  # Opt-in Wave-17 IoU-Quality, Occlusion-Presence & Hard-Distractor Cosine Margin Supervision (0.0 -> disabled)
+  iou_head_weight: 0.0
+  iou_head_beta: 0.1
+  occ_head_weight: 0.0
+  occ_head_focal_gamma: 2.0
+  distractor_margin_weight: 0.0
+  distractor_margin: 0.25
+  distractor_topk: 32
   # Multi-scale video Feature KD (1x1 Conv + LayerNorm projectors kept outside student weights)
   feat_weight: 1.5
   feat_schedule: cosine
@@ -249,5 +257,9 @@ eval:
   hmm_gamma: 0.50
   hmm_presence_topk: 16
   hmm_thresh: 0.50
+  # When hmm_bayes=true, prefer Wave-17 learned pred_occ visibility logits when available (falls back cleanly to heuristic top-k)
+  hmm_use_learned_occ: true
   # Opt-in zero-train-cost streaming horizontal-flip TTA probability averaging (false -> disabled)
   tta_hflip: false
+  # Opt-in zero-train-cost streaming multi-scale TTA scales ("1.0" -> exact Wave-16 single-scale parity; e.g. "1.0,1.15")
+  tta_scales: "1.0"
