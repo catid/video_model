@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from gb300_frontier_archs.moe_video.corrgdn2_moe_ffn import (
+    DEFAULT_SOFTMAX_BIAS_U128,
     VIDEO_MOE_ARM_ALIASES,
     VIDEO_MOE_ARMS,
     ReLU2RoutedExperts,
@@ -11,6 +12,7 @@ from gb300_frontier_archs.moe_video.corrgdn2_moe_ffn import (
     VideoLatentMoE,
     VideoMoEArmSpec,
     build_moe_ffn_module,
+    clear_all_moe_pending_counts,
     collect_moe_aux_loss,
     collect_moe_routing_stats,
     compute_fg_vs_bg_zero_expert_stats,
@@ -19,10 +21,13 @@ from gb300_frontier_archs.moe_video.corrgdn2_moe_ffn import (
     expert_relu2_reference,
     iter_moe_ffn_modules,
     patch_corrgdn2_with_moe_ffn,
+    prepare_moe_for_bf16_inference,
     resolve_video_moe_arm,
     scatter_expert_counts,
     set_a3_eval_mode,
+    softmax_calibrated_bias_rate,
     update_all_moe_biases,
+    update_lossfree_bias_eligible,
 )
 from gb300_frontier_archs.moe_video.expert_normuon import (
     BatchedExpertNorMuon,
@@ -36,6 +41,7 @@ from gb300_frontier_archs.moe_video.expert_normuon import (
 )
 
 __all__ = [
+    "DEFAULT_SOFTMAX_BIAS_U128",
     "VIDEO_MOE_ARMS",
     "VIDEO_MOE_ARM_ALIASES",
     "BatchedExpertNorMuon",
@@ -49,6 +55,7 @@ __all__ = [
     "VideoMoEArmSpec",
     "benchmark_expert_optimizers",
     "build_moe_ffn_module",
+    "clear_all_moe_pending_counts",
     "collect_moe_aux_loss",
     "collect_moe_routing_stats",
     "compute_fg_vs_bg_zero_expert_stats",
@@ -60,8 +67,11 @@ __all__ = [
     "iter_moe_ffn_modules",
     "partition_moe_vos_model",
     "patch_corrgdn2_with_moe_ffn",
+    "prepare_moe_for_bf16_inference",
     "resolve_video_moe_arm",
     "scatter_expert_counts",
     "set_a3_eval_mode",
+    "softmax_calibrated_bias_rate",
     "update_all_moe_biases",
+    "update_lossfree_bias_eligible",
 ]

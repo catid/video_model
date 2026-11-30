@@ -33,14 +33,16 @@ Strict Policy Compliance:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import math
+import os
 import shutil
 import statistics
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import torch
 import torch.nn as nn
@@ -51,6 +53,7 @@ from gb300_frontier_archs.moe_video.corrgdn2_moe_ffn import (
     VIDEO_MOE_ARMS,
     VideoGroupedMoE,
     VideoMoEArmSpec,
+    clear_all_moe_pending_counts,
     collect_moe_aux_loss,
     collect_moe_routing_stats,
     compute_fg_vs_bg_zero_expert_stats,
@@ -100,10 +103,11 @@ def compute_single_frame_roofline(
     routed_p = float(param_info["routed_params"])
     non_routed_p = total_p - routed_p
 
+    # Exact CorrGDN2 patch-16 (stride=16, padding=0) spatial tokens + 8 prefix tokens (4 anchors + 4 registers)
     resolutions = {
-        "512x512": 32 * 32 + 4,       # 1,028 tokens/frame
-        "640x640": 40 * 40 + 4,       # 1,604 tokens/frame
-        "1080p": 68 * 120 + 4,        # 8,164 tokens/frame
+        "512x512": (512 // 16) * (512 // 16) + 8,      # 1,032 tokens/frame (32x32 + 8)
+        "640x640": (640 // 16) * (640 // 16) + 8,      # 1,608 tokens/frame (40x40 + 8)
+        "1080p": (1080 // 16) * (1920 // 16) + 8,      # 8,048 tokens/frame (67x120 + 8)
     }
 
     per_res: dict[str, Any] = {}
@@ -316,15 +320,30 @@ def audit_expert_normuon_triton_kernels() -> dict[str, Any]:
                     compiled_objs.append(sub)
 
         for compiled in compiled_objs:
+            init_ok = True
             init_fn = getattr(compiled, "_init_handles", None)
             if callable(init_fn):
                 try:
                     init_fn()
                 except Exception:
-                    pass
+                    init_ok = False
             meta = getattr(compiled, "metadata", None)
-            n_spills = int(getattr(compiled, "n_spills", getattr(meta, "n_spills", 0)) or 0)
-            smem = int(getattr(meta, "shared", 0) or 0)
+            raw_spills = getattr(compiled, "n_spills", getattr(meta, "n_spills", None))
+            raw_smem = getattr(meta, "shared", None) if meta is not None else None
+            if (not init_ok) or raw_spills is None or raw_smem is None:
+                entries.append(
+                    {
+                        "kernel": kname,
+                        "n_spills": None,
+                        "n_regs": getattr(compiled, "n_regs", None),
+                        "shared_bytes": None,
+                        "shared_kib": None,
+                        "measurement_error": True,
+                    }
+                )
+                continue
+            n_spills = int(raw_spills)
+            smem = int(raw_smem)
             n_regs = int(getattr(compiled, "n_regs", 0) or 0)
             max_spills = max(max_spills, n_spills)
             max_smem_bytes = max(max_smem_bytes, smem)
@@ -335,13 +354,15 @@ def audit_expert_normuon_triton_kernels() -> dict[str, Any]:
                     "n_regs": n_regs,
                     "shared_bytes": smem,
                     "shared_kib": round(smem / 1024.0, 2),
+                    "measurement_error": False,
                 }
             )
+    any_err = any(e.get("measurement_error", False) for e in entries)
     return {
         "compiled_entries": len(entries),
         "max_spills": max_spills,
         "max_smem_kib": round(max_smem_bytes / 1024.0, 2),
-        "passed_hw_gate": (len(entries) > 0) and (max_spills == 0) and (max_smem_bytes <= 99 * 1024),
+        "passed_hw_gate": (len(entries) > 0) and (not any_err) and (max_spills == 0) and (max_smem_bytes <= 99 * 1024),
         "entries": entries,
     }
 
@@ -401,6 +422,45 @@ def _set_optimizer_lr_scale(opt: HybridMoEVOSOptimizer, scale: float) -> None:
     s = float(scale)
     for g in opt.param_groups:
         g["lr"] = float(g.get("base_lr", g["lr"])) * s
+
+
+class MoEHexaAveragerAdapter:
+    """Self-contained `DualAveragerTracker`-compatible wrapper around `HexaPowerEMASWA` (`ema + swa + blend`)."""
+
+    def __init__(
+        self,
+        hexa: Any,
+        *,
+        blend_pair: tuple[str, str, float] = ("ema_0.030", "swa_95", 0.5),
+    ) -> None:
+        self.hexa = hexa
+        self.blend_a = str(blend_pair[0])
+        self.blend_b = str(blend_pair[1])
+        self.blend_alpha = float(blend_pair[2])
+        self.blend_tag = f"blend_{self.blend_a}_{self.blend_b}"
+
+    def active_tags(self) -> list[str]:
+        keys = list(self.hexa.available_keys())
+        if self.blend_a in keys and self.blend_b in keys:
+            keys.append(self.blend_tag)
+        return keys
+
+    @contextlib.contextmanager
+    def swap_in_tag(self, tag: str) -> Iterator[bool]:
+        t = str(tag)
+        keys = set(self.hexa.available_keys())
+        if t == self.blend_tag:
+            if self.blend_a not in keys or self.blend_b not in keys:
+                yield False
+                return
+            with self.hexa.blend_eval_context(self.blend_a, self.blend_b, alpha=self.blend_alpha):
+                yield True
+            return
+        if t not in keys:
+            yield False
+            return
+        with self.hexa.eval_context(t):
+            yield True
 
 
 def run_smoke_test(
@@ -536,20 +596,32 @@ def run_stage2_svos_train(
     arm_name: str,
     *,
     opt_mode: str = "expert_normuon",
+    device: str = "cuda",
     budget_s: float = 180.0,
     max_steps: int | None = None,
     seed: int = 42,
-    use_ptr_dist_bank: bool = True,
+    use_ptr_dist_bank: bool | None = None,
     expert_momentum_bf16: bool = True,
     expert_load_damping_power: float = 0.0,
     a3_eval_sticky_ks: tuple[int, ...] = (1, 4, 8),
     a3_eval_static_taus: tuple[float, ...] = (0.0,),
+    run_eval_v3: bool = True,
+    run_t16: bool = True,
     out_dir: Path = DEFAULT_SHM_DIR,
+    out_json: Path | None = None,
 ) -> dict[str, Any]:
-    """Full iso-time Stage-2 `CorrGDN2-128M` sVOS training & Dual-Val / Eval-v3 / A3 evaluation.
+    """Full iso-time Stage-2 `CorrGDN2-128M` sVOS training & Dual-Val / Eval-v3 / T=16 / A3 evaluation.
 
     All temporary state & outputs stay strictly under `/dev/shm/moe_2611_36205/` (`try/finally` cleanup).
     """
+    if int(os.environ.get("WORLD_SIZE", "1")) > 1:
+        raise RuntimeError(
+            "run_stage2_svos_train is currently single-GPU only (WORLD_SIZE > 1 rejected until full DDP "
+            "loader/all-reduce wiring is enabled)."
+        )
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise ValueError(f"run_stage2_svos_train requires a CUDA device, got device={device!r}.")
     from second_opt.vos.data import DistributedVOSLoader, VOSMemmapDataset
     from second_opt.vos.train_vos import VOSLoss
 
@@ -558,6 +630,16 @@ def run_stage2_svos_train(
     from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import build_gen9_hexa_ema_swa
     from gb300_frontier_archs.gen8a_frontier.gen8b_r14_horizon_runner import GEN8B_BASE_AUG
     from gb300_frontier_archs.gen8a_frontier.r14_augment_and_tta import R14VOSBatchPrefetcher
+    from gb300_frontier_archs.gen9_frontier.eval_v3_and_recipe_cure import evaluate_gen9_eval_v3_manifest
+    try:
+        from gb300_frontier_archs.gen9_frontier.arch_pillars import (
+            patch_siren_640_coord_step,
+            unpatch_siren_640_coord_step,
+        )
+    except Exception:
+        patch_siren_640_coord_step = None  # type: ignore[assignment]
+        unpatch_siren_640_coord_step = None  # type: ignore[assignment]
+    from gb300_frontier_archs.synthetic_t16.evaluator import evaluate_long_horizon_t16
     from gb300_frontier_archs.transfer_ablations.dual_val import (
         DEFAULT_CUSTOM_VAL_MANIFEST,
         DEFAULT_PRIMARY_VAL_MANIFEST,
@@ -568,11 +650,12 @@ def run_stage2_svos_train(
     from gb300_frontier_archs.transfer_ablations.schedules import SCHEDULE_PRESETS, compute_lr_scale
 
     spec = resolve_video_moe_arm(arm_name)
-    dev = torch.device("cuda")
+    ptr_flag = spec.use_ptr_dist_bank if use_ptr_dist_bank is None else bool(use_ptr_dist_bank)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
-    run_scratch = out_dir / f"tmp_{spec.short}_{opt_mode}_{int(time.time())}"
+    run_ts = int(time.time())
+    run_scratch = out_dir / f"tmp_{spec.short}_{opt_mode}_s{seed}_{run_ts}"
     run_scratch.mkdir(parents=True, exist_ok=True)
     prefetcher = None
 
@@ -581,10 +664,10 @@ def run_stage2_svos_train(
             spec,
             img_size=512,
             device=dev,
-            use_ptr_dist_bank=use_ptr_dist_bank,
+            use_ptr_dist_bank=ptr_flag,
             expert_backend="auto",
         )
-        audit = audit_moe_model_and_partition(model, spec, check_spec_budget=(not use_ptr_dist_bank))
+        audit = audit_moe_model_and_partition(model, spec, check_spec_budget=(not ptr_flag))
 
         est_total_steps = max_steps if max_steps is not None else max(100, int(round(budget_s / 0.145)))
         mlp_wd = _compute_horizon_mlp_wd(est_total_steps)
@@ -596,12 +679,21 @@ def run_stage2_svos_train(
             expert_load_damping_power=expert_load_damping_power,
             expert_use_cudagraph=True,
         )
+        opt.set_profile_timings(False)
         # Note: apply_scale=True on FusedGPUZClip when expert_opt is standard AdamW (doesn't read clip_scale_ptr);
         # zero-sync fused clip_scale_ptr when expert_opt is BatchedExpertNorMuon!
         use_fused_zclip_ptr = isinstance(opt.expert_opt, BatchedExpertNorMuon) or opt.expert_opt is None
-        zclip = FusedGPUZClip(dev, zmax=2.5, max_norm=1.0, apply_scale=(not use_fused_zclip_ptr))
+        zclip = FusedGPUZClip(
+            dev,
+            zmax=2.5,
+            max_norm=1.0,
+            apply_scale=(not use_fused_zclip_ptr),
+            guard_nonfinite=True,
+        )
         if use_fused_zclip_ptr:
-            attach_clip_scale_to_optimizer(opt, zclip)
+            # #903 [P1] #2: Bind clip_scale on BOTH base_opt (via helper) AND expert_opt (via hybrid setter)!
+            attach_clip_scale_to_optimizer(opt.base_opt, zclip)
+            opt.set_fused_clip_scale(zclip.clip_scale)
         ema = build_gen9_hexa_ema_swa(model, preset="gen9_cd10")
         base_criterion = VOSLoss(loss_version="v2")
         criterion = VOSLossGen9V2(base_criterion, device=dev).to(dev)
@@ -618,8 +710,11 @@ def run_stage2_svos_train(
         model.train()
         t_start = time.perf_counter()
         step = 0
+        skipped_nonfinite = 0
+        consec_nonfinite = 0
         step_times_ms: list[float] = []
         last_fg_bg: dict[str, float] | None = None
+        sched_grid = 1000
 
         while True:
             elapsed = time.perf_counter() - t_start
@@ -628,31 +723,52 @@ def run_stage2_svos_train(
             if max_steps is None and elapsed >= budget_s:
                 break
 
-            step += 1
-            eff_total = max(est_total_steps, step)
-            progress = min(1.0, (step / max(max_steps, 1)) if max_steps is not None else (elapsed / max(budget_s, 1.0)))
-            lr_sc = compute_lr_scale(sched_cfg, min(step, eff_total), eff_total)
+            next_step = step + 1
+            if max_steps is not None:
+                progress = min(1.0, next_step / max(max_steps, 1))
+                lr_sc = compute_lr_scale(sched_cfg, min(next_step, max_steps), max_steps)
+            else:
+                # #909 [P1] #6 & #988 [P2]: Continuous wall-clock progress schedule (no sub-second clamp to 1.0)!
+                progress = min(1.0, elapsed / max(float(budget_s), 1e-6))
+                sched_step = 1 + int(round(progress * (sched_grid - 1)))
+                lr_sc = compute_lr_scale(sched_cfg, sched_step, sched_grid)
             _set_optimizer_lr_scale(opt, lr_sc)
 
             batch = prefetcher.next_batch()
             t0 = time.perf_counter()
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                out = model(batch.frames, batch.prompt_mask)
+                # #909 [P1] #3: Pass return_aux=True + aux_mask_logits so VOSLoss v2 aux_weight=0.4 is active!
+                out = model(batch.frames, batch.prompt_mask, return_aux=True)
                 task_loss, _loss_metrics = criterion(
                     out["mask_logits"],
                     batch.target_masks,
                     occ_logits=out.get("occ_logits"),
+                    aux_mask_logits=out.get("aux_mask_logits"),
                     ignore_pixel_mask=batch.ignore_pixel_mask,
                     distractor_mask=batch.distractor_mask,
                     valid_frame_mask=batch.valid_frame_mask,
                     sample_weights=batch.sample_weights,
+                    return_metrics=False,
                 )
                 moe_aux = collect_moe_aux_loss(model, device=dev)
                 total_loss = task_loss + moe_aux
 
             total_loss.backward()
-            zclip.clip(model.parameters())
+            grad_norm = zclip.clip(model.parameters())
+            # #909 [P1] #4: Skip optimizer/EMA/bias completely on nonfinite grad norm!
+            if not torch.isfinite(grad_norm):
+                skipped_nonfinite += 1
+                consec_nonfinite += 1
+                clear_all_moe_pending_counts(model)
+                opt.zero_grad(set_to_none=True)
+                if consec_nonfinite > 5:
+                    raise FloatingPointError(
+                        f"Aborting after {consec_nonfinite} consecutive nonfinite global gradient norms"
+                    )
+                continue
+            consec_nonfinite = 0
+            step = next_step
             opt.update_expert_load_counts(model)
             resolve = opt.step_async(ema=ema, ema_step=step, ema_progress=progress)
             _ = resolve()
@@ -666,15 +782,76 @@ def run_stage2_svos_train(
         train_wall_s = time.perf_counter() - t_start
         routing_stats = collect_moe_routing_stats(model)
 
-        # Dual-Val evaluation on final weights & best EMA shadow
+        # Dual-Val evaluation on live weights + ALL Hexa EMA/SWA/blend shadows (#909 [P1] #7)
         pri_val = CachedVOSValSplit(DEFAULT_PRIMARY_VAL_MANIFEST, batch_size=16)
         cust_val = CachedVOSValSplit(DEFAULT_CUSTOM_VAL_MANIFEST, batch_size=16)
+        averagers = MoEHexaAveragerAdapter(ema)
         model.eval()
         eval_res = evaluate_full_dual_val(
-            model, criterion=criterion, primary_split=pri_val, custom_split=cust_val, device=dev
+            model,
+            criterion=criterion,
+            primary_split=pri_val,
+            custom_split=cust_val,
+            averagers=averagers,
+            device=dev,
         )
 
-        # Optional A3 eval-only sticky-subset & static-patch reuse sweep on A1 checkpoint
+        # #984 [P1]: Swap in best Hexa EMA/SWA/blend shadow (`best_pri_tag`/`best_cust_tag`) for Eval-v3 & T=16,
+        # and apply reversible 640^2 SIREN coord_step patch strictly around Eval-v3 MS640!
+        headline = eval_res.get("headline") or {}
+        best_pri_tag = str(headline.get("best_pri_hmm_tag", "live"))
+        best_cust_tag = str(headline.get("best_cust_raw_tag", "live"))
+        active_tags = set(averagers.active_tags())
+
+        def _run_with_tag(tag: str, fn: Any) -> Any:
+            if tag != "live" and tag in active_tags:
+                with averagers.swap_in_tag(tag) as swapped:
+                    if swapped:
+                        return fn()
+            return fn()
+
+        # Eval-v3 & Long-Horizon T=16 evaluation (#909 [P1] #7, #984 [P1])
+        eval_v3_res: dict[str, Any] | None = None
+        if run_eval_v3:
+            siren_patched = False
+            if patch_siren_640_coord_step is not None:
+                patch_siren_640_coord_step(model)
+                siren_patched = True
+            try:
+                eval_v3_res = {
+                    "best_pri_tag": best_pri_tag,
+                    "best_cust_tag": best_cust_tag,
+                    "primary": _run_with_tag(
+                        best_pri_tag,
+                        lambda: evaluate_gen9_eval_v3_manifest(
+                            model,
+                            DEFAULT_PRIMARY_VAL_MANIFEST,
+                            device=dev,
+                            eval_v3_ms640_tta=bool(siren_patched),
+                        ),
+                    ),
+                    "custom": _run_with_tag(
+                        best_cust_tag,
+                        lambda: evaluate_gen9_eval_v3_manifest(
+                            model,
+                            DEFAULT_CUSTOM_VAL_MANIFEST,
+                            device=dev,
+                            eval_v3_ms640_tta=bool(siren_patched),
+                        ),
+                    ),
+                }
+            finally:
+                if siren_patched and unpatch_siren_640_coord_step is not None:
+                    unpatch_siren_640_coord_step(model)
+
+        t16_res: dict[str, Any] | None = None
+        if run_t16:
+            t16_res = _run_with_tag(
+                best_pri_tag,
+                lambda: evaluate_long_horizon_t16(model, pri_val, device=dev),
+            )
+
+        # Optional A3 eval-only sticky-subset & static-patch reuse sweep on A1 checkpoint (passing averagers!)
         a3_results: dict[str, Any] = {}
         if spec.frame_subset_m is not None:
             for k_st in a3_eval_sticky_ks:
@@ -687,11 +864,16 @@ def run_stage2_svos_train(
                     )
                     tag = f"K{k_st}_tau{tau:g}"
                     a3_eval = evaluate_full_dual_val(
-                        model, criterion=criterion, primary_split=pri_val, custom_split=cust_val, device=dev
+                        model,
+                        criterion=criterion,
+                        primary_split=pri_val,
+                        custom_split=cust_val,
+                        averagers=averagers,
+                        device=dev,
                     )
                     a3_results[tag] = {
                         "dual_val": a3_eval,
-                        "routing": collect_moe_routing_stats(model),
+                        "last_custom_batch_routing": collect_moe_routing_stats(model),
                     }
             set_a3_eval_mode(model, sticky_subset_k=1, sticky_hysteresis=0.0, eval_static_patch_tau=0.0)
 
@@ -699,7 +881,10 @@ def run_stage2_svos_train(
             "arm": spec.name,
             "short": spec.short,
             "opt_mode": opt_mode,
+            "seed": seed,
+            "use_ptr_dist_bank": ptr_flag,
             "steps": step,
+            "skipped_nonfinite_steps": skipped_nonfinite,
             "train_wall_s": round(train_wall_s, 2),
             "median_step_ms": round(statistics.median(step_times_ms), 2) if step_times_ms else 0.0,
             "audit": audit,
@@ -707,11 +892,18 @@ def run_stage2_svos_train(
             "routing_stats": routing_stats,
             "fg_bg_zero_stats": last_fg_bg,
             "dual_val": eval_res,
+            "eval_v3": eval_v3_res,
+            "t16_eval": t16_res,
             "a3_eval": a3_results,
             "triton_hw_audit": audit_expert_normuon_triton_kernels(),
         }
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_file = out_dir / f"result_{spec.short}_{opt_mode}_{int(budget_s)}s.json"
+        if out_json is not None:
+            out_file = out_json
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            horizon_tag = f"{max_steps}st" if max_steps is not None else f"{budget_s:g}s"
+            out_file = out_dir / f"result_{spec.short}_{opt_mode}_{horizon_tag}_s{seed}_{run_ts}.json"
         out_file.write_text(json.dumps(result, indent=2, default=str))
         return result
     finally:
@@ -752,10 +944,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--smoke-steps", type=int, default=4)
     p.add_argument("--smoke-img-size", type=int, default=128)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--expert-momentum-bf16", action="store_true")
+    p.add_argument("--use-ptr-dist-bank", action="store_true", default=None, help="Enable PtrBank (+0.045M) on --train.")
+    p.add_argument(
+        "--expert-momentum-bf16",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Store BatchedExpertNorMuon momentum in BF16 (default True; pass --no-expert-momentum-bf16 for FP32).",
+    )
     p.add_argument("--expert-load-damping", type=float, default=0.0)
     p.add_argument("--a3-eval-sticky-k", type=str, default="1,4,8")
     p.add_argument("--a3-eval-static-tau", type=str, default="0.0")
+    p.add_argument("--skip-eval-v3", action="store_true")
+    p.add_argument("--skip-t16", action="store_true")
     p.add_argument("--out-json", type=str, default="")
     return p.parse_args(argv)
 
@@ -792,18 +992,25 @@ def main(argv: list[str] | None = None) -> None:
     if args.train:
         if args.arm.lower() == "all":
             raise ValueError("--train requires a single specific --arm (e.g. V0, V3, A1, A2).")
+        if torch.device(args.device).type != "cuda":
+            raise ValueError(f"--train currently requires a CUDA device, got --device {args.device!r}.")
         sticky_ks = tuple(int(x) for x in args.a3_eval_sticky_k.split(",") if x.strip())
         static_taus = tuple(float(x) for x in args.a3_eval_static_tau.split(",") if x.strip())
         res = run_stage2_svos_train(
             args.arm,
             opt_mode=args.opt_mode,
+            device=args.device,
             budget_s=args.budget_s,
             max_steps=args.max_steps,
             seed=args.seed,
+            use_ptr_dist_bank=args.use_ptr_dist_bank,
             expert_momentum_bf16=args.expert_momentum_bf16,
             expert_load_damping_power=args.expert_load_damping,
             a3_eval_sticky_ks=sticky_ks,
             a3_eval_static_taus=static_taus,
+            run_eval_v3=(not args.skip_eval_v3),
+            run_t16=(not args.skip_t16),
+            out_json=out_json,
         )
         print(json.dumps({k: v for k, v in res.items() if k != "dual_val"}, indent=2, default=str))
         return

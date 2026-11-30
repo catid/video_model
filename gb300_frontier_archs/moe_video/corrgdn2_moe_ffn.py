@@ -61,6 +61,16 @@ def scatter_expert_counts(idx: torch.Tensor, num_slots: int) -> torch.Tensor:
     return counts
 
 
+# #872/#874/#878: Softmax-calibrated loss-free bias step scale (`u = base_u_128 * (128 / N_slots)`).
+# Keep as ONE central constant so Stage-1 T128 u-sweep calibration propagates uniformly across all arms.
+DEFAULT_SOFTMAX_BIAS_U128: float = 1.0e-4
+
+
+def softmax_calibrated_bias_rate(n_slots: int, *, base_u_128: float = DEFAULT_SOFTMAX_BIAS_U128) -> float:
+    """Scale loss-free sign-step rate inversely with softmax router slots (`u0 * 128 / N_slots`)."""
+    return float(base_u_128) * (128.0 / max(float(n_slots), 1.0))
+
+
 @torch.no_grad()
 def update_lossfree_bias_uniform(bias: torch.Tensor, counts: torch.Tensor, rate: float) -> None:
     """Standard DeepSeek-V3 / GMoE aux-loss-free bias update: `b += rate * sign(mean(c) - c)`."""
@@ -69,6 +79,40 @@ def update_lossfree_bias_uniform(bias: torch.Tensor, counts: torch.Tensor, rate:
     c = counts.float()
     mean = c.mean(dim=-1, keepdim=True)
     bias.add_(float(rate) * torch.sign(mean - c))
+
+
+@torch.no_grad()
+def update_lossfree_bias_eligible(
+    bias: torch.Tensor,
+    counts: torch.Tensor,
+    eligible: torch.Tensor,
+    rate: float,
+    *,
+    target_rate: float | None = None,
+) -> None:
+    """Eligibility-normalized token-level bias update for `GMoE-FS` (`#878 [P1]`).
+
+    Let `E_i` be the number of tokens in frames whose subset `A` contained expert `i`.
+    Then `r_i = c_i / E_i` for `E_i > 0`, and `b_i += rate * sign(ref_r - r_i)`, where
+    `ref_r = mean_{E>0}(r)` (standard `A1`) or explicit `target_rate` (stacked `A1 + A2`).
+    Strictly SKIPS experts with `E_i == 0` so `b_i` NEVER drifts upward while excluded by `c_g`!
+    """
+    if rate <= 0.0:
+        return
+    elig_mask = eligible > 0
+    r = torch.where(
+        elig_mask,
+        counts.float() / eligible.float().clamp_min(1.0),
+        torch.zeros_like(counts, dtype=torch.float32),
+    )
+    if target_rate is None:
+        elig_f = elig_mask.float()
+        n_elig = elig_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        ref_r = (r * elig_f).sum(dim=-1, keepdim=True) / n_elig
+    else:
+        ref_r = float(target_rate)
+    delta = torch.where(elig_mask, float(rate) * torch.sign(ref_r - r), torch.zeros_like(r))
+    bias.add_(delta)
 
 
 @torch.no_grad()
@@ -160,6 +204,17 @@ def _try_get_moe_sm103_relu2() -> Callable[..., torch.Tensor] | None:
     return None
 
 
+def _zero_grad_hook(out: torch.Tensor, *inputs: torch.Tensor) -> torch.Tensor:
+    """Attach zero-read autograd dependencies so empty/all-sentinel paths stay differentiable without touching NaNs."""
+    if not any(t.requires_grad for t in inputs):
+        return out
+    zero = out.new_zeros(())
+    for t in inputs:
+        if t.requires_grad:
+            zero = zero + t.narrow(0, 0, 0).sum().to(out.dtype)
+    return out + zero
+
+
 def expert_relu2_reference(
     x: torch.Tensor,
     idx: torch.Tensor,
@@ -171,8 +226,9 @@ def expert_relu2_reference(
 ) -> torch.Tensor:
     """Exact differentiable ReLU^2 routed-expert reference (supports FP64/FP32/BF16 & 0-FLOP zero-experts).
 
-    Any entry with `idx[s, j] >= E_real` (or `< 0`) is treated as a paper-native zero-compute
-    identity expert contributing literally `0` with `0` FLOPs!
+    NOTE: Host-synchronizing fallback (uses `.tolist()` per unique active expert); use CUDA `grouped_mm`
+    or `moe_sm103` on hot GPU training paths. Any entry with `idx[s, j] >= E_real` (or `< 0`) is treated
+    as a paper-native zero-compute identity expert contributing literally `0` with `0` FLOPs!
     """
     s, _d_in = x.shape
     e_real = int(w1.shape[0]) if num_real_experts is None else int(num_real_experts)
@@ -180,7 +236,7 @@ def expert_relu2_reference(
     acc_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
     out = torch.zeros((s, d_out), device=x.device, dtype=acc_dtype)
     if s == 0 or idx.numel() == 0:
-        return out.to(x.dtype)
+        return _zero_grad_hook(out.to(x.dtype), x, gate, w1, w2)
 
     k = int(idx.shape[1])
     flat_idx = idx.reshape(-1).long()
@@ -190,7 +246,7 @@ def expert_relu2_reference(
     # Filter strictly to real experts (`0 <= e < e_real`): zero-expert picks execute 0 FLOPs!
     real_mask = (flat_idx >= 0) & (flat_idx < e_real)
     if not bool(real_mask.any()):
-        return out.to(x.dtype)
+        return _zero_grad_hook(out.to(x.dtype), x, gate, w1, w2)
 
     r_idx = flat_idx[real_mask]
     r_src = src_rows[real_mask]
@@ -238,7 +294,7 @@ def expert_relu2_grouped_mm_cuda(
     """
     s, k = int(idx.shape[0]), int(idx.shape[1])
     if s == 0:
-        return x.new_zeros((0, int(w2.shape[1])))
+        return _zero_grad_hook(x.new_zeros((0, int(w2.shape[1]))), x, gate, w1, w2)
     e_real = int(w1.shape[0])
     flat = idx.reshape(-1).long()
     if has_zero_experts:
@@ -316,7 +372,7 @@ def expert_relu2_dispatch(
         return expert_relu2_reference(x, idx, gate, w1_c, w2_c, num_real_experts=e_real)
 
     # Zero-expert path on CUDA: true zero-FLOP sentinel-tail dispatch (never dumps zero-picks on Expert 0!)
-    if backend in ("auto", "grouped_mm") and can_gmm:
+    if can_gmm:
         return expert_relu2_grouped_mm_cuda(x, idx, gate, w1_c, w2_c, has_zero_experts=True)
 
     return expert_relu2_reference(x, idx, gate, w1_c, w2_c, num_real_experts=e_real)
@@ -388,11 +444,14 @@ class ReLU2RoutedExperts(nn.Module):
         has_zero_experts: bool = False,
     ) -> torch.Tensor:
         w1, w2 = self.w1, self.w2
-        if x.is_cuda and torch.is_autocast_enabled("cuda"):
-            dt = torch.get_autocast_dtype("cuda")
-            x = x.to(dt)
-            w1 = w1.to(dt)
-            w2 = w2.to(dt)
+        if torch.is_autocast_enabled(x.device.type):
+            dt = torch.get_autocast_dtype(x.device.type)
+            if x.dtype != dt:
+                x = x.to(dt)
+            if w1.dtype != dt:
+                w1 = w1.to(dt)
+            if w2.dtype != dt:
+                w2 = w2.to(dt)
         elif w1.dtype != x.dtype:
             w1 = w1.to(x.dtype)
             w2 = w2.to(x.dtype)
@@ -424,7 +483,7 @@ class VideoLatentMoE(nn.Module):
         score: str = "softmax",
         norm_topk: bool = False,
         aux_coef: float = 1e-3,
-        bias_rate: float = 1e-3,
+        bias_rate: float = DEFAULT_SOFTMAX_BIAS_U128,
         init_std: float = 0.02,
         out_std: float | None = None,
         latent_norm: bool = False,
@@ -474,14 +533,33 @@ class VideoLatentMoE(nn.Module):
         self.aux_loss: torch.Tensor | None = None
         self.last_counts: torch.Tensor | None = None
         self.last_real_counts: torch.Tensor | None = None
+        self._pending_counts: torch.Tensor | None = None
+        self.last_mean_pmax: torch.Tensor | None = None
+        self.last_router_entropy: torch.Tensor | None = None
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        # #909 [P2]: Keep loss-free routing bias strictly FP32 across `.bfloat16()` / `.to(dtype=bf16)` calls!
+        super()._apply(fn, recurse=recurse)
+        if self.route_bias is not None and self.route_bias.dtype != torch.float32:
+            self.route_bias = self.route_bias.float()
+        return self
 
     def set_frame_context(self, *, num_frames: int | None = None, num_prefix: int = 0) -> None:
         # Unused by standard token-level LatentMoE; accepted for uniform runner hook interface.
         _ = (num_frames, num_prefix)
 
     @torch.no_grad()
+    def clear_pending_bias_counts(self) -> None:
+        self._pending_counts = None
+
+    @torch.no_grad()
     def update_bias(self, counts: torch.Tensor | None = None) -> None:
-        c = self.last_counts if counts is None else counts
+        if counts is None:
+            c = self._pending_counts
+            self._pending_counts = None
+        else:
+            c = counts
+            self._pending_counts = None
         if self.bias_rate > 0.0 and c is not None:
             update_lossfree_bias_uniform(self.route_bias, c, self.bias_rate)
 
@@ -518,6 +596,18 @@ class VideoLatentMoE(nn.Module):
         counts = scatter_expert_counts(idx, self.num_experts)
         self.last_counts = counts.detach()
         self.last_real_counts = self.last_counts
+        if self.training:
+            c_det = counts.detach()
+            if self._pending_counts is None or self._pending_counts.device != c_det.device:
+                self._pending_counts = c_det.clone()
+            else:
+                self._pending_counts.add_(c_det)
+        with torch.no_grad():
+            pf = probs.detach().float()
+            self.last_mean_pmax = pf.max(dim=-1).values.mean() if pf.numel() > 0 else pf.new_zeros(())
+            self.last_router_entropy = (
+                -(pf * pf.clamp_min(1e-20).log()).sum(dim=-1).mean() if pf.numel() > 0 else pf.new_zeros(())
+            )
         if self.training and self.aux_coef > 0.0:
             self.aux_loss = self.aux_coef * load_balance_aux_loss_fp32(probs, idx, self.num_experts)
         else:
@@ -565,7 +655,7 @@ class VideoGroupedMoE(nn.Module):
         score: str = "softmax",
         norm_topk: bool = False,
         aux_coef_base: float = 1e-3,
-        bias_rate: float = 1e-3,
+        bias_rate: float = DEFAULT_SOFTMAX_BIAS_U128,
         init_std: float = 0.02,
         out_std: float | None = None,
         forward_scale: bool = True,
@@ -574,7 +664,7 @@ class VideoGroupedMoE(nn.Module):
         recalibrate_aux: bool = True,
         # A1: GMoE-FS (Frame-Subset Routing, ZERO extra params!)
         frame_subset_m: int | None = None,
-        frame_bias_rate: float = 1e-3,
+        frame_bias_rate: float = DEFAULT_SOFTMAX_BIAS_U128 * 0.5,
         # A2: Paper-Native Zero-Experts
         num_zero_experts: int = 0,
         target_nonzero: float | None = None,
@@ -662,13 +752,30 @@ class VideoGroupedMoE(nn.Module):
 
         # Runtime diagnostics (all detached GPU tensors — ZERO D2H syncs during training!)
         self.aux_loss: torch.Tensor | None = None
-        self.last_counts: torch.Tensor | None = None          # [G, N'_total]
-        self.last_real_counts: torch.Tensor | None = None     # [G, N'_real]
-        self.last_frame_counts: torch.Tensor | None = None    # [G, N'_real] (when GMoE-FS active)
-        self.last_subset_miss_rate: torch.Tensor | None = None  # 0-D FP32
-        self.last_zero_frac: torch.Tensor | None = None         # 0-D FP32
-        self.last_token_zero_frac: torch.Tensor | None = None   # [B, L_spatial] or [B, T, Hp, Wp]
+        self.last_counts: torch.Tensor | None = None           # [G, N'_total]
+        self.last_real_counts: torch.Tensor | None = None      # [G, N'_real]
+        self.last_frame_counts: torch.Tensor | None = None     # [G, N'_real] (when GMoE-FS active)
+        self.last_eligible_counts: torch.Tensor | None = None  # [G, N'_total] (#878 [P1] token eligibility E_i)
+        # #909 [P1] #8: Separate train-only pending accumulators consumed once per optimizer step!
+        self._pending_counts: torch.Tensor | None = None
+        self._pending_frame_counts: torch.Tensor | None = None
+        self._pending_eligible_counts: torch.Tensor | None = None
+        self.last_subset_miss_rate: torch.Tensor | None = None # 0-D FP32
+        self.last_subset_churn: torch.Tensor | None = None     # 0-D FP32 (#878 [P2] frame-to-frame A churn)
+        self.last_mean_pmax: torch.Tensor | None = None        # 0-D FP32 (#878 [P2] router sharpness)
+        self.last_router_entropy: torch.Tensor | None = None   # 0-D FP32 (#878 [P2] router entropy)
+        self.last_zero_frac: torch.Tensor | None = None        # 0-D FP32
+        self.last_token_zero_frac: torch.Tensor | None = None  # [B, T, N_frame]
         self.last_static_reuse_frac: torch.Tensor | None = None  # 0-D FP32 (A3 eval)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        # #909 [P2]: Keep loss-free routing biases strictly FP32 across `.bfloat16()` / `.to(dtype=bf16)` calls!
+        super()._apply(fn, recurse=recurse)
+        if self.route_bias is not None and self.route_bias.dtype != torch.float32:
+            self.route_bias = self.route_bias.float()
+        if self.frame_route_bias is not None and self.frame_route_bias.dtype != torch.float32:
+            self.frame_route_bias = self.frame_route_bias.float()
+        return self
 
     def set_frame_context(self, *, num_frames: int | None = None, num_prefix: int = 0) -> None:
         self._ctx_num_frames = None if num_frames is None else int(num_frames)
@@ -686,29 +793,61 @@ class VideoGroupedMoE(nn.Module):
         self.eval_static_patch_tau = float(eval_static_patch_tau)
 
     @torch.no_grad()
+    def clear_pending_bias_counts(self) -> None:
+        self._pending_counts = None
+        self._pending_frame_counts = None
+        self._pending_eligible_counts = None
+
+    @torch.no_grad()
     def update_bias(
         self,
         counts: torch.Tensor | None = None,
         frame_counts: torch.Tensor | None = None,
+        eligible_counts: torch.Tensor | None = None,
     ) -> None:
-        """Update per-group token loss-free bias `b_g` (and frame-subset bias `c_g` for `GMoE-FS`)."""
-        c = self.last_counts if counts is None else counts
-        if self.bias_rate > 0.0 and c is not None:
-            if self.n_zero > 0 and self.target_nonzero is not None:
-                update_lossfree_bias_with_zero_target(
-                    self.route_bias,
-                    c,
-                    num_real=self.n_real,
-                    num_zero=self.n_zero,
-                    top_k=self.top_k,
-                    target_nonzero=self.target_nonzero,
-                    rate=self.bias_rate,
-                )
+        """Update per-group token loss-free bias `b_g` (and frame-subset bias `c_g` for `GMoE-FS`).
+
+        Under `GMoE-FS` (`#878 [P1]`), normalizes token-level load by frame eligibility `E_i` and
+        strictly SKIPS experts with `E_i == 0` so `b_g` and `c_g` never fight each other!
+        Consumes & clears `_pending_*` accumulators once per optimizer step (`#909 [P1] #8`).
+        """
+        c = self._pending_counts if counts is None else counts
+        elig = self._pending_eligible_counts if eligible_counts is None else eligible_counts
+        fc = self._pending_frame_counts if frame_counts is None else frame_counts
+        self.clear_pending_bias_counts()
+
+        if self.bias_rate > 0.0 and c is not None and bool((c > 0).any()):
+            if self.frame_subset_m is not None and elig is not None and self.n_zero == 0:
+                update_lossfree_bias_eligible(self.route_bias, c, elig, self.bias_rate)
+            elif self.n_zero > 0 and self.target_nonzero is not None:
+                if self.frame_subset_m is not None and elig is not None:
+                    # Eligibility-normalized real experts (targeting target_nonzero / M) + exact zero target
+                    update_lossfree_bias_eligible(
+                        self.route_bias[:, : self.n_real],
+                        c[:, : self.n_real],
+                        elig[:, : self.n_real],
+                        self.bias_rate,
+                        target_rate=float(self.target_nonzero) / max(float(self.frame_subset_m), 1.0),
+                    )
+                    num_tokens = c.float().sum(dim=-1, keepdim=True) / max(float(self.top_k), 1.0)
+                    t_zero = num_tokens * (max(float(self.top_k) - float(self.target_nonzero), 0.0) / max(float(self.n_zero), 1.0))
+                    self.route_bias[:, self.n_real :].add_(
+                        float(self.bias_rate) * torch.sign(t_zero - c[:, self.n_real :].float())
+                    )
+                else:
+                    update_lossfree_bias_with_zero_target(
+                        self.route_bias,
+                        c,
+                        num_real=self.n_real,
+                        num_zero=self.n_zero,
+                        top_k=self.top_k,
+                        target_nonzero=self.target_nonzero,
+                        rate=self.bias_rate,
+                    )
             else:
                 update_lossfree_bias_uniform(self.route_bias, c, self.bias_rate)
 
-        fc = self.last_frame_counts if frame_counts is None else frame_counts
-        if self.frame_route_bias is not None and self.frame_bias_rate > 0.0 and fc is not None:
+        if self.frame_route_bias is not None and self.frame_bias_rate > 0.0 and fc is not None and bool((fc > 0).any()):
             update_lossfree_bias_uniform(self.frame_route_bias, fc, self.frame_bias_rate)
 
     def _resolve_frame_geometry(
@@ -747,7 +886,7 @@ class VideoGroupedMoE(nn.Module):
         T: int,
         N_frame: int,
         R: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Exact `GMoE-FS` two-level frame-local causal routing (`SPEC_VIDEO_MOE.md §8.2`).
 
         Returns:
@@ -763,6 +902,16 @@ class VideoGroupedMoE(nn.Module):
         N_real = self.n_real
         N_tot = self.n_total
         dev = probs_all.device
+        L_tot = int(probs_all.shape[1])
+
+        # #909 [P2]: Handle empty sequence cleanly without fabricating frame_counts or NaN miss_rate!
+        if B == 0 or L_tot == 0 or N_frame == 0:
+            empty_idx = torch.empty((B, L_tot, G, self.top_k), device=dev, dtype=torch.long)
+            empty_gate = torch.empty((B, L_tot, G, self.top_k), device=dev, dtype=probs_all.dtype)
+            zero_fc = torch.zeros((G, N_real), device=dev, dtype=torch.int64)
+            zero_ec = torch.zeros((G, N_tot), device=dev, dtype=torch.int64)
+            zero_sc = probs_all.new_zeros((), dtype=torch.float32)
+            return empty_idx, empty_gate, zero_fc, zero_ec, zero_sc, zero_sc
 
         probs_sp = probs_all[:, R:, :, :].reshape(B, T, N_frame, G, N_tot)
         probs_sp_real = probs_sp[..., :N_real]  # [B, T, N_frame, G, N_real]
@@ -802,11 +951,28 @@ class VideoGroupedMoE(nn.Module):
         g_offs = (torch.arange(G, device=dev, dtype=torch.long) * N_real).view(1, 1, G, 1)
         frame_counts = scatter_expert_counts((A + g_offs).reshape(-1), G * N_real).view(G, N_real)
 
-        # Diagnostic: subset-miss rate (unrestricted real top-1 not in A_{b,f,g})
+        # #878 [P1]: Exact token-eligibility counts E_i = tokens in frames where expert i was in A!
+        # Frame 0 also serves the R prefix tokens (causal & streaming-exact).
+        eligible_real = frame_counts * int(N_frame)
+        if R > 0:
+            f0_counts = scatter_expert_counts((A[:, 0:1] + g_offs).reshape(-1), G * N_real).view(G, N_real)
+            eligible_real = eligible_real + f0_counts * int(R)
+        if self.n_zero > 0:
+            elig_zero = torch.full((G, self.n_zero), int(B * (R + T * N_frame)), device=dev, dtype=torch.int64)
+            eligible_counts = torch.cat([eligible_real, elig_zero], dim=-1)
+        else:
+            eligible_counts = eligible_real
+
+        # Diagnostics: subset-miss rate & frame-to-frame subset churn (#878 [P2], zero host sync!)
         with torch.no_grad():
             unrestricted_top1 = probs_sp_real.argmax(dim=-1, keepdim=True)  # [B, T, N_frame, G, 1]
             in_subset = (unrestricted_top1 == A.unsqueeze(2)).any(dim=-1)  # [B, T, N_frame, G]
             subset_miss_rate = (~in_subset).float().mean()
+            if T > 1:
+                kept = (A[:, 1:, :, :, None] == A[:, :-1, :, None, :]).any(dim=-1)  # [B, T-1, G, M]
+                subset_churn = 1.0 - kept.float().mean()
+            else:
+                subset_churn = probs_all.new_zeros((), dtype=torch.float32)
 
         # Restrict candidate pool per frame: M real experts (+ all N_zero slots if A2 stacked)
         if self.n_zero > 0:
@@ -848,7 +1014,7 @@ class VideoGroupedMoE(nn.Module):
         if self.norm_topk:
             gate = gate / gate.sum(dim=-1, keepdim=True).clamp_min(1e-20)
 
-        return local_idx, gate, frame_counts, subset_miss_rate
+        return local_idx, gate, frame_counts, eligible_counts, subset_miss_rate, subset_churn
 
     def forward(
         self,
@@ -878,15 +1044,24 @@ class VideoGroupedMoE(nn.Module):
             logits = torch.einsum("tgd,gnd->tgn", zg.float(), self.router_w.float())
             probs = torch.softmax(logits, dim=-1) if self.score == "softmax" else torch.sigmoid(logits)
 
+        with torch.no_grad():
+            pf = probs.detach().float()
+            self.last_mean_pmax = pf.max(dim=-1).values.mean() if pf.numel() > 0 else pf.new_zeros(())
+            self.last_router_entropy = (
+                -(pf * pf.clamp_min(1e-20).log()).sum(dim=-1).mean() if pf.numel() > 0 else pf.new_zeros(())
+            )
+
         if self.frame_subset_m is not None:
             probs_4d = probs.view(B, L_tot, self.groups, self.n_total)
-            local_idx_4d, gate_4d, frame_counts, miss_rate = self._route_frame_subset(
+            local_idx_4d, gate_4d, frame_counts, eligible_counts, miss_rate, churn = self._route_frame_subset(
                 probs_4d, B=B, T=T, N_frame=N_frame, R=R
             )
             local_idx = local_idx_4d.reshape(t_tot, self.groups, self.top_k)
             gate = gate_4d.reshape(t_tot, self.groups, self.top_k)
             self.last_frame_counts = frame_counts.detach()
+            self.last_eligible_counts = eligible_counts.detach()
             self.last_subset_miss_rate = miss_rate.detach()
+            self.last_subset_churn = churn.detach()
         else:
             b = None if self.bias_rate <= 0.0 else self.route_bias.detach().float().view(1, self.groups, self.n_total)
             sel = probs.detach() if b is None else (probs.detach() + b)
@@ -895,7 +1070,9 @@ class VideoGroupedMoE(nn.Module):
             if self.norm_topk:
                 gate = gate / gate.sum(dim=-1, keepdim=True).clamp_min(1e-20)
             self.last_frame_counts = None
+            self.last_eligible_counts = None
             self.last_subset_miss_rate = None
+            self.last_subset_churn = None
 
         # Map local slot IDs -> flat expert IDs in `[0, G * N'_real)` (zero-experts -> sentinel `G * N'_real`)
         g_real_offs = (
@@ -909,37 +1086,52 @@ class VideoGroupedMoE(nn.Module):
             ).to(torch.int32).reshape(t_tot * self.groups, self.top_k)
             with torch.no_grad():
                 tok_zero = (~is_real).float().mean(dim=(1, 2)).view(B, L_tot)
-                self.last_zero_frac = tok_zero[:, R:].mean() if L_tot > R else tok_zero.mean()
+                if tok_zero.numel() == 0:
+                    self.last_zero_frac = tok_zero.new_zeros(())
+                else:
+                    self.last_zero_frac = tok_zero[:, R:].mean() if L_tot > R else tok_zero.mean()
                 self.last_token_zero_frac = tok_zero[:, R:].reshape(B, T, N_frame)
         else:
             flat_expert_idx = (local_idx + g_real_offs).to(torch.int32).reshape(t_tot * self.groups, self.top_k)
             self.last_zero_frac = None
             self.last_token_zero_frac = None
 
-        # Routed experts forward (+ optional A3 eval-only causal static-patch output reuse)
-        zg_in = zg.reshape(t_tot * self.groups, self.d_sub).to(zdt)
-        gate_flat = gate.reshape(t_tot * self.groups, self.top_k)
-        y_routed = self.experts(zg_in, flat_expert_idx, gate_flat, has_zero_experts=(self.n_zero > 0))
-        y_routed = self.merge(y_routed.reshape(t_tot, self.d_model))
-
-        if (not self.training) and self.eval_static_patch_tau > 0.0 and T > 1:
-            # Causal motion-gated static-patch reuse across adjacent frames (A3 eval-only ablation)
+        # Routed experts forward (+ true A3 eval-only skip-compute static-patch output reuse!)
+        if (not self.training) and self.eval_static_patch_tau > 0.0 and T > 1 and N_frame > 0:
             x_sp = flat.view(B, L_tot, self.d_model)[:, R:].view(B, T, N_frame, self.d_model)
-            y_4d = y_routed.view(B, L_tot, self.d_model).clone()
-            y_sp = y_4d[:, R:].view(B, T, N_frame, self.d_model)
             tau = float(self.eval_static_patch_tau)
-            reused_cnt = torch.zeros((), device=x.device, dtype=torch.float32)
-            total_cnt = float(B * (T - 1) * N_frame)
+            is_static = torch.zeros((B, T, N_frame), device=x.device, dtype=torch.bool)
             for f in range(1, T):
                 diff = (x_sp[:, f].float() - x_sp[:, f - 1].float()).norm(dim=-1)
                 denom = x_sp[:, f - 1].float().norm(dim=-1).clamp_min(1e-6)
-                is_static = (diff / denom) < tau
-                reused_cnt = reused_cnt + is_static.float().sum()
-                y_sp[:, f] = torch.where(is_static.unsqueeze(-1), y_sp[:, f - 1], y_sp[:, f])
+                is_static[:, f] = (diff / denom) < tau
+            tok_active = torch.ones((B, L_tot), device=x.device, dtype=torch.bool)
+            tok_active[:, R:] = (~is_static).reshape(B, T * N_frame)
+            act_idx = tok_active.reshape(t_tot).nonzero(as_tuple=False).squeeze(-1)
+            t_act = int(act_idx.numel())
+            zg_act = zg[act_idx].reshape(t_act * self.groups, self.d_sub).to(zdt)
+            idx_act = flat_expert_idx.view(t_tot, self.groups, self.top_k)[act_idx].reshape(
+                t_act * self.groups, self.top_k
+            )
+            gate_act = gate.reshape(t_tot, self.groups, self.top_k)[act_idx].reshape(
+                t_act * self.groups, self.top_k
+            )
+            y_act = self.experts(zg_act, idx_act, gate_act, has_zero_experts=(self.n_zero > 0))
+            y_act = self.merge(y_act.reshape(t_act, self.d_model))
+            y_routed = torch.zeros((t_tot, self.d_model), device=x.device, dtype=y_act.dtype)
+            y_routed[act_idx] = y_act
+            y_4d = y_routed.view(B, L_tot, self.d_model)
+            y_sp = y_4d[:, R:].view(B, T, N_frame, self.d_model)
+            for f in range(1, T):
+                y_sp[:, f] = torch.where(is_static[:, f].unsqueeze(-1), y_sp[:, f - 1], y_sp[:, f])
             y_4d[:, R:] = y_sp.view(B, T * N_frame, self.d_model)
             y_routed = y_4d.view(t_tot, self.d_model)
-            self.last_static_reuse_frac = (reused_cnt / max(total_cnt, 1.0)).detach()
+            self.last_static_reuse_frac = is_static[:, 1:].float().mean().detach()
         else:
+            zg_in = zg.reshape(t_tot * self.groups, self.d_sub).to(zdt)
+            gate_flat = gate.reshape(t_tot * self.groups, self.top_k)
+            y_routed = self.experts(zg_in, flat_expert_idx, gate_flat, has_zero_experts=(self.n_zero > 0))
+            y_routed = self.merge(y_routed.reshape(t_tot, self.d_model))
             self.last_static_reuse_frac = None
 
         y = y_routed + self.shared(flat) if self.shared is not None else y_routed
@@ -953,13 +1145,35 @@ class VideoGroupedMoE(nn.Module):
         )
         self.last_counts = counts.detach()
         self.last_real_counts = counts[:, : self.n_real].detach()
+        if self.training:
+            c_det = counts.detach()
+            if self._pending_counts is None or self._pending_counts.device != c_det.device:
+                self._pending_counts = c_det.clone()
+            else:
+                self._pending_counts.add_(c_det)
+            if self.last_frame_counts is not None:
+                fc_det = self.last_frame_counts
+                if self._pending_frame_counts is None or self._pending_frame_counts.device != fc_det.device:
+                    self._pending_frame_counts = fc_det.clone()
+                else:
+                    self._pending_frame_counts.add_(fc_det)
+            if self.last_eligible_counts is not None:
+                ec_det = self.last_eligible_counts
+                if self._pending_eligible_counts is None or self._pending_eligible_counts.device != ec_det.device:
+                    self._pending_eligible_counts = ec_det.clone()
+                else:
+                    self._pending_eligible_counts.add_(ec_det)
 
         # Aux load-balance loss (GMoE eq.: sum_g N' * sum_i f_i^g * P_i^g, scaled by aux_coef = gamma / sqrt(G)).
-        # With zero experts (`A2`), balance strictly over real experts so aux loss never fights the 8/12 target!
+        # #909 [P1] #2: With zero experts (`A2`), renormalize `p_real` strictly over real logits so aux loss
+        # balances real experts WITHOUT rewarding probability leakage into zero slots!
         if self.training and self.aux_coef > 0.0 and t_tot > 0:
             if self.n_zero > 0:
                 f_real = counts[:, : self.n_real].float() / float(t_tot)
-                p_real = probs[:, :, : self.n_real].float().mean(dim=0)
+                if self.score == "softmax":
+                    p_real = logits[:, :, : self.n_real].float().softmax(dim=-1).mean(dim=0)
+                else:
+                    p_real = probs[:, :, : self.n_real].float().mean(dim=0)
                 aux_raw = float(self.n_real) * (f_real * p_real).sum()
             else:
                 f_all = counts.float() / float(t_tot)
@@ -1001,10 +1215,10 @@ class VideoMoEArmSpec:
     latent_norm: bool = False
     latent_scale: float = 1.0
     aux_coef_base: float = 1e-3
-    bias_rate: float = 1e-3
+    bias_rate: float = DEFAULT_SOFTMAX_BIAS_U128
     # A1: GMoE-FS
     frame_subset_m: int | None = None
-    frame_bias_rate: float = 1e-3
+    frame_bias_rate: float = softmax_calibrated_bias_rate(256)
     # A2: Zero-Experts
     num_zero_experts: int = 0
     target_nonzero: float | None = None
@@ -1033,6 +1247,7 @@ VIDEO_MOE_ARMS: dict[str, VideoMoEArmSpec] = {
         latent_dim=1024,
         expert_ffn=256,
         shared_ffn=2240,
+        bias_rate=1.0e-4,  # #872/#874: softmax-calibrated u = 1e-4 * (128 / N_slots)
         expected_total_m=553.95,
         expected_active_m=128.23,
     ),
@@ -1049,6 +1264,7 @@ VIDEO_MOE_ARMS: dict[str, VideoMoEArmSpec] = {
         shared_ffn=1792,
         latent_norm=False,
         latent_scale=1.0,
+        bias_rate=2.5e-5,  # #872/#874: u_FG / alpha = 1e-4 / 4 (N_slots=512)
         expected_total_m=553.95,
         expected_active_m=128.23,
     ),
@@ -1065,6 +1281,7 @@ VIDEO_MOE_ARMS: dict[str, VideoMoEArmSpec] = {
         shared_ffn=1792,
         latent_norm=True,
         latent_scale=2.0,
+        bias_rate=2.5e-5,  # #872/#874: u_FG / alpha = 1e-4 / 4 (N_slots=512)
         expected_total_m=553.96,
         expected_active_m=128.23,
     ),
@@ -1079,6 +1296,7 @@ VIDEO_MOE_ARMS: dict[str, VideoMoEArmSpec] = {
         latent_dim=256,
         expert_ffn=256,
         shared_ffn=1216,
+        bias_rate=1.0e-4,  # #872/#874: per-group N'=128 matches FG exactly!
         expected_total_m=553.96,
         expected_active_m=128.24,
     ),
@@ -1093,6 +1311,7 @@ VIDEO_MOE_ARMS: dict[str, VideoMoEArmSpec] = {
         latent_dim=256,
         expert_ffn=256,
         shared_ffn=1152,
+        bias_rate=5.0e-5,  # #872/#874: 1e-4 * (128 / 256)
         expected_total_m=1023.72,
         expected_active_m=128.24,
     ),
@@ -1107,8 +1326,9 @@ VIDEO_MOE_ARMS: dict[str, VideoMoEArmSpec] = {
         latent_dim=256,
         expert_ffn=256,
         shared_ffn=1152,
+        bias_rate=5.0e-5,        # #872/#874: 1e-4 * (128 / 256)
         frame_subset_m=32,
-        frame_bias_rate=1e-3,
+        frame_bias_rate=5.0e-5,  # #874: matches mean P_bar = 1/256!
         expected_total_m=1023.72,
         expected_active_m=128.24,
     ),
@@ -1123,6 +1343,7 @@ VIDEO_MOE_ARMS: dict[str, VideoMoEArmSpec] = {
         latent_dim=256,
         expert_ffn=256,
         shared_ffn=1216,
+        bias_rate=5.0e-5,  # #872/#874: 128 real + 128 zero = 256 softmax slots -> 1e-4 * (128 / 256)
         num_zero_experts=128,
         target_nonzero=8.0,
         expected_total_m=554.88,
@@ -1139,6 +1360,7 @@ VIDEO_MOE_ARMS: dict[str, VideoMoEArmSpec] = {
         latent_dim=128,
         expert_ffn=256,
         shared_ffn=1216,
+        bias_rate=1.0e-4,  # #872/#874: per-group N'=128 matches FG exactly!
         expected_total_m=553.96,
         expected_active_m=128.24,
     ),
@@ -1219,14 +1441,27 @@ def build_moe_ffn_module(
     raise ValueError(f"build_moe_ffn_module called for non-MoE arch_kind={spec.arch_kind!r}")
 
 
+def _unwrap_model(model: nn.Module) -> nn.Module:
+    """Unwrap nested DDP (`.module`) and `torch.compile` (`._orig_mod`) wrappers cleanly."""
+    cur: Any = model
+    for _ in range(8):
+        if hasattr(cur, "module") and isinstance(cur.module, nn.Module):
+            cur = cur.module
+        elif hasattr(cur, "_orig_mod") and isinstance(cur._orig_mod, nn.Module):
+            cur = cur._orig_mod
+        else:
+            break
+    return cur
+
+
 def iter_moe_ffn_modules(model: nn.Module) -> list[tuple[int, nn.Module]]:
-    """Return `(block_idx, moe_module)` for all MoE blocks installed in `model`."""
-    vos = getattr(model, "_orig_mod", model)
+    """Return `(block_idx, moe_module)` for all MoE blocks installed in `model` (DDP & compile safe)."""
+    vos = _unwrap_model(model)
     out: list[tuple[int, nn.Module]] = []
     for i, blk in enumerate(getattr(vos, "blocks", [])):
-        blk_u = getattr(blk, "_orig_mod", blk)
+        blk_u = _unwrap_model(blk)
         mlp = getattr(blk_u, "mlp", None)
-        mlp_u = getattr(mlp, "_orig_mod", mlp)
+        mlp_u = _unwrap_model(mlp) if isinstance(mlp, nn.Module) else mlp
         if isinstance(mlp_u, (VideoLatentMoE, VideoGroupedMoE)):
             out.append((i, mlp_u))
     return out
@@ -1242,7 +1477,7 @@ def patch_corrgdn2_with_moe_ffn(
 
     Leaves `blocks[0..first_k_dense-1].mlp` as dense `VOSMLP` and preserves all `nn.GroupNorm` layers.
     """
-    vos = getattr(model, "_orig_mod", model)
+    vos = _unwrap_model(model)
     if spec.arch_kind == "dense":
         return {"arm": spec.name, "moe_blocks": [], "first_k_dense": len(getattr(vos, "blocks", []))}
 
@@ -1284,8 +1519,11 @@ def patch_corrgdn2_with_moe_ffn(
         n_reg = int(getattr(mod, "num_registers", getattr(mod, "n_registers", 0)) or 0)
         if n_reg == 0 and hasattr(mod, "registers") and isinstance(mod.registers, torch.Tensor):
             n_reg = int(mod.registers.shape[1])
+        # #909 [P0] #1: CorrGDN2 prepends BOTH prompt anchor tokens (4) AND register tokens (4) -> n_prefix = 8!
+        n_anc = int(getattr(getattr(mod, "anchor_tok", None), "num_anchors", 0) or 0)
+        n_prefix = n_reg + n_anc
         for _bi, moe_m in iter_moe_ffn_modules(mod):
-            moe_m.set_frame_context(num_frames=t_frames, num_prefix=n_reg)
+            moe_m.set_frame_context(num_frames=t_frames, num_prefix=n_prefix)
 
     vos._moe_frame_ctx_hook_handle = vos.register_forward_pre_hook(_frame_ctx_pre_hook, with_kwargs=True)
     return {
@@ -1298,7 +1536,7 @@ def patch_corrgdn2_with_moe_ffn(
 
 def compute_moe_param_breakdown(model: nn.Module, spec: VideoMoEArmSpec) -> dict[str, Any]:
     """Compute exact total, active (average & max), routed, shared, and router parameter counts."""
-    vos = getattr(model, "_orig_mod", model)
+    vos = _unwrap_model(model)
     total_params = sum(p.numel() for p in vos.parameters())
     routed_total = 0
     routed_active_avg = 0.0
@@ -1359,12 +1597,34 @@ def collect_moe_aux_loss(model: nn.Module, *, device: torch.device | None = None
 
 
 @torch.no_grad()
+def clear_all_moe_pending_counts(model: nn.Module) -> int:
+    """Discard pending training routing counts across all MoE blocks (e.g. on skipped nonfinite step)."""
+    cleared = 0
+    for _bi, moe_m in iter_moe_ffn_modules(model):
+        fn = getattr(moe_m, "clear_pending_bias_counts", None)
+        if callable(fn):
+            fn()
+            cleared += 1
+    return cleared
+
+
+@torch.no_grad()
+def prepare_moe_for_bf16_inference(model: nn.Module) -> int:
+    """Cast routed expert weight banks to BF16 for inference (keeps FP32 routing biases & avoids full-bank autocast cast)."""
+    cnt = 0
+    for _bi, moe_m in iter_moe_ffn_modules(model):
+        moe_m.experts.to(torch.bfloat16)
+        cnt += 1
+    return cnt
+
+
+@torch.no_grad()
 def update_all_moe_biases(
     model: nn.Module,
     *,
     ddp_all_reduce: bool = False,
 ) -> int:
-    """Apply loss-free bias updates across all MoE blocks after `optimizer.step()` (with optional DDP reduce)."""
+    """Apply loss-free bias updates across all MoE blocks from pending train counts (with optional DDP reduce)."""
     updated = 0
     use_dist = (
         ddp_all_reduce
@@ -1373,18 +1633,22 @@ def update_all_moe_biases(
         and torch.distributed.get_world_size() > 1
     )
     for _bi, moe_m in iter_moe_ffn_modules(model):
-        counts = getattr(moe_m, "last_counts", None)
+        counts = getattr(moe_m, "_pending_counts", None)
         if counts is None:
             continue
         c_use = counts.clone() if use_dist else counts
         if use_dist:
             torch.distributed.all_reduce(c_use, op=torch.distributed.ReduceOp.SUM)
         if isinstance(moe_m, VideoGroupedMoE):
-            fc = getattr(moe_m, "last_frame_counts", None)
+            fc = getattr(moe_m, "_pending_frame_counts", None)
             fc_use = fc.clone() if (use_dist and fc is not None) else fc
             if use_dist and fc_use is not None:
                 torch.distributed.all_reduce(fc_use, op=torch.distributed.ReduceOp.SUM)
-            moe_m.update_bias(counts=c_use, frame_counts=fc_use)
+            ec = getattr(moe_m, "_pending_eligible_counts", None)
+            ec_use = ec.clone() if (use_dist and ec is not None) else ec
+            if use_dist and ec_use is not None:
+                torch.distributed.all_reduce(ec_use, op=torch.distributed.ReduceOp.SUM)
+            moe_m.update_bias(counts=c_use, frame_counts=fc_use, eligible_counts=ec_use)
         else:
             moe_m.update_bias(counts=c_use)
         updated += 1
@@ -1393,10 +1657,14 @@ def update_all_moe_biases(
 
 @torch.no_grad()
 def collect_moe_routing_stats(model: nn.Module) -> dict[str, Any]:
-    """Collect per-layer `MaxVio`, dead-expert fraction, `GMoE-FS` subset-miss rate, & `A2` zero frac."""
+    """Collect per-layer token & frame `MaxVio`, `pmax`, entropy, `GMoE-FS` miss/churn, & `A2` zero frac."""
     per_layer: list[dict[str, Any]] = []
     max_vios: list[float] = []
+    frame_max_vios: list[float] = []
+    pmax_vals: list[float] = []
+    ent_vals: list[float] = []
     miss_rates: list[float] = []
+    churn_vals: list[float] = []
     zero_fracs: list[float] = []
     static_reuses: list[float] = []
 
@@ -1405,9 +1673,16 @@ def collect_moe_routing_stats(model: nn.Module) -> dict[str, Any]:
         if rc is None:
             continue
         cf = rc.float()
+        if cf.ndim == 2:
+            # Per-group MaxVio averaged across groups (matches arXiv:2611.36205 & #872/#873)
+            g_mean = cf.mean(dim=-1)
+            g_max = cf.max(dim=-1).values
+            max_vio = float(torch.where(g_mean > 0.0, g_max / g_mean.clamp_min(1e-12) - 1.0, torch.zeros_like(g_mean)).mean().item())
+        else:
+            mean_c = float(cf.mean().item())
+            max_c = float(cf.max().item())
+            max_vio = (max_c / mean_c - 1.0) if mean_c > 0.0 else 0.0
         mean_c = float(cf.mean().item())
-        max_c = float(cf.max().item())
-        max_vio = (max_c / mean_c - 1.0) if mean_c > 0.0 else 0.0
         dead_frac = float((rc == 0).float().mean().item())
         entry: dict[str, Any] = {
             "block": bi,
@@ -1417,11 +1692,35 @@ def collect_moe_routing_stats(model: nn.Module) -> dict[str, Any]:
         }
         max_vios.append(max_vio)
 
+        fc = getattr(moe_m, "last_frame_counts", None)
+        if fc is not None:
+            fcf = fc.float()
+            fm = fcf.mean(dim=-1)
+            fx = fcf.max(dim=-1).values
+            f_mv = float(torch.where(fm > 0.0, fx / fm.clamp_min(1e-12) - 1.0, torch.zeros_like(fm)).mean().item())
+            entry["frame_max_vio"] = round(f_mv, 4)
+            frame_max_vios.append(f_mv)
+
+        pm = getattr(moe_m, "last_mean_pmax", None)
+        if pm is not None:
+            pmv = float(pm.item())
+            entry["mean_pmax"] = round(pmv, 4)
+            pmax_vals.append(pmv)
+        ent = getattr(moe_m, "last_router_entropy", None)
+        if ent is not None:
+            entv = float(ent.item())
+            entry["router_entropy"] = round(entv, 4)
+            ent_vals.append(entv)
         mr = getattr(moe_m, "last_subset_miss_rate", None)
         if mr is not None:
             mrv = float(mr.item())
             entry["subset_miss_rate"] = round(mrv, 4)
             miss_rates.append(mrv)
+        ch = getattr(moe_m, "last_subset_churn", None)
+        if ch is not None:
+            chv = float(ch.item())
+            entry["subset_churn"] = round(chv, 4)
+            churn_vals.append(chv)
         zf = getattr(moe_m, "last_zero_frac", None)
         if zf is not None:
             zfv = float(zf.item())
@@ -1438,7 +1737,11 @@ def collect_moe_routing_stats(model: nn.Module) -> dict[str, Any]:
         "num_moe_layers": len(per_layer),
         "mean_max_vio": round(sum(max_vios) / max(len(max_vios), 1), 4) if max_vios else 0.0,
         "worst_max_vio": round(max(max_vios), 4) if max_vios else 0.0,
+        "mean_frame_max_vio": round(sum(frame_max_vios) / max(len(frame_max_vios), 1), 4) if frame_max_vios else None,
+        "mean_pmax": round(sum(pmax_vals) / max(len(pmax_vals), 1), 4) if pmax_vals else None,
+        "mean_router_entropy": round(sum(ent_vals) / max(len(ent_vals), 1), 4) if ent_vals else None,
         "mean_subset_miss_rate": round(sum(miss_rates) / max(len(miss_rates), 1), 4) if miss_rates else None,
+        "mean_subset_churn": round(sum(churn_vals) / max(len(churn_vals), 1), 4) if churn_vals else None,
         "mean_zero_frac": round(sum(zero_fracs) / max(len(zero_fracs), 1), 4) if zero_fracs else None,
         "mean_static_reuse_frac": round(sum(static_reuses) / max(len(static_reuses), 1), 4) if static_reuses else None,
         "layers": per_layer,

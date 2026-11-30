@@ -50,7 +50,14 @@ from second_opt.optimizers.muon import (
     muon_scale_factor,
     resolve_ns_coefficients,
 )
-from second_opt.vos.models import RMSNorm, RMSNorm2D, VOSMLP, VOSParameterPartition, partition_vos_model
+from second_opt.vos.models import (
+    RMSNorm,
+    RMSNorm2D,
+    VOSMLP,
+    VOSParameterPartition,
+    partition_vos_model,
+    unwrap_vos_model,
+)
 
 try:
     import triton
@@ -176,7 +183,7 @@ def partition_moe_vos_model(
       3. 2D dense MoE weights (`proj`, `merge`, `down`, `up`, `shared.{w1,w2,fc1,fc2}`) -> `matrix_params`
       4. 1D MoE norms & biases (`inner_norm.weight`, `latent_norm.weight`, `.bias`) -> `norm_params`
     """
-    vos = getattr(model, "_orig_mod", model)
+    vos = unwrap_vos_model(model)
     base = partition_vos_model(vos)
 
     # Identify MoE MLP modules (any block whose `.mlp` is NOT a dense `VOSMLP`).
@@ -269,11 +276,12 @@ def partition_moe_vos_model(
                 moe_router_params.append((full_name, p))
             continue
 
-        # 3. 1D norms / biases / no-WD scalars -> norm_params (wd=0)
+        # 3. 1D norms / biases / embeddings / no-WD scalars -> norm_params (wd=0)
         if (
             is_bias
             or p.ndim <= 1
             or isinstance(owner, norm_types)
+            or isinstance(owner, nn.Embedding)
             or bool(getattr(p, "_no_weight_decay", False))
         ):
             p._no_weight_decay = True  # type: ignore[attr-defined]
@@ -281,8 +289,10 @@ def partition_moe_vos_model(
             moe_norm_names.append(full_name)
             continue
 
-        # 4. 2D dense MoE projections & shared expert weights -> matrix_params (NorMuon `mlp_lr`!)
-        if p.ndim == 2 and min(int(p.shape[0]), int(p.shape[1])) >= int(min_matrix_dim):
+        # 4. 2D dense MoE linear projections & shared expert weights -> matrix_params (NorMuon `mlp_lr`!)
+        if p.ndim == 2 and (
+            isinstance(owner, nn.Linear) or min(int(p.shape[0]), int(p.shape[1])) >= int(min_matrix_dim)
+        ):
             parts = full_name.split(".")
             role = parts[-2] if len(parts) >= 2 else parts[-1]
             mod_ref = owner if isinstance(owner, nn.Linear) else None
@@ -298,8 +308,8 @@ def partition_moe_vos_model(
             moe_dense_matrix_names.append(full_name)
             continue
 
-        # 5. Any tiny non-matrix MoE parameter (e.g. (1, D) gate) -> moe_router_params (never embedding_params!)
-        moe_router_params.append((full_name, p))
+        # 5. Any remaining non-matrix MoE parameter (e.g. non-2D auxiliary tensor) -> aux_decay (never router confound!)
+        new_aux_decay.append((full_name, p))
 
     new_embedding = new_aux_film + new_aux_decay
     new_norm = new_aux_siren + new_aux_no_wd
@@ -369,8 +379,15 @@ _COMPILED_EXPERT_NORMUON_KERNELS: dict[str, Any] = {}
 
 
 def get_expert_normuon_compiled_kernels() -> dict[str, Any]:
-    """Return compiled Triton kernels registered by `BatchedExpertNorMuon` for HW spill/SMEM audits."""
-    return dict(_COMPILED_EXPERT_NORMUON_KERNELS)
+    """Return compiled Triton kernels registered by `BatchedExpertNorMuon` (Wave-1 & Wave-2) for HW audits."""
+    out = dict(_COMPILED_EXPERT_NORMUON_KERNELS)
+    try:
+        from gb300_frontier_archs.moe_video.expert_normuon_wave2 import get_wave2_compiled_kernels
+
+        out.update(get_wave2_compiled_kernels())
+    except Exception:
+        pass
+    return out
 
 
 if _HAS_TRITON:
@@ -379,8 +396,8 @@ if _HAS_TRITON:
     def _expert_mom_normsq_kernel(
         G_ptr,          # (E_chunk, MN) FP32 or BF16 contiguous grad slice
         M_ptr,          # (E_chunk, MN) FP32 or BF16 contiguous momentum slice
-        U_ptr,          # (E_chunk, MN) FP32 Nesterov scratch (written iff NESTEROV)
-        NormSq_ptr,     # (E_chunk,) FP32 exact deterministic ||U_e||_F^2 output
+        U_ptr,          # (E_chunk, MN) FP32 scratch (written iff NESTEROV or M_BF16)
+        NormSq_ptr,     # (E_chunk,) FP64 exact deterministic ||U_e||_F^2 output
         ClipScale_ptr,  # (1,) FP32 static clip scale (read iff HAS_CLIP_SCALE)
         MN,
         momentum,
@@ -390,36 +407,43 @@ if _HAS_TRITON:
         M_BF16: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        """Pass 1a (1 CTA/expert, zero atomics, bitwise deterministic): momentum + Nesterov + ||U_e||_F^2."""
+        """Pass 1a (1 CTA/expert, zero atomics, bitwise deterministic): momentum + Nesterov + FP64 ||U_e||_F^2."""
         pid_e = tl.program_id(0).to(tl.int64)
         base = pid_e * tl.full((), MN, tl.int64)
         cs = tl.load(ClipScale_ptr).to(tl.float32) if HAS_CLIP_SCALE else 1.0
-        acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        USE_U: tl.constexpr = NESTEROV or M_BF16
+        BF16_MAX: tl.constexpr = 3.3895313892515355e38
+        FP32_MAX: tl.constexpr = 3.4028234663852886e38
+        acc = tl.zeros((BLOCK,), dtype=tl.float64)
         for off0 in range(0, MN, BLOCK):
             offs = off0 + tl.arange(0, BLOCK)
             mask = offs < MN
-            g = tl.load(G_ptr + base + offs.to(tl.int64), mask=mask, other=0.0).to(tl.float32)
+            o64 = base + offs.to(tl.int64)
+            g = tl.load(G_ptr + o64, mask=mask, other=0.0).to(tl.float32)
             if HAS_CLIP_SCALE:
                 g = tl.where(cs == 0.0, 0.0, g * cs)
-            m = tl.load(M_ptr + base + offs.to(tl.int64), mask=mask, other=0.0).to(tl.float32)
+            m = tl.load(M_ptr + o64, mask=mask, other=0.0).to(tl.float32)
             m_new = momentum * m + g
             if M_BF16:
-                tl.store(M_ptr + base + offs.to(tl.int64), m_new.to(tl.bfloat16), mask=mask)
+                m_st = tl.where(tl.abs(m_new) <= FP32_MAX, tl.minimum(tl.maximum(m_new, -BF16_MAX), BF16_MAX), m_new)
+                tl.store(M_ptr + o64, m_st.to(tl.bfloat16), mask=mask)
             else:
-                tl.store(M_ptr + base + offs.to(tl.int64), m_new, mask=mask)
+                tl.store(M_ptr + o64, m_new, mask=mask)
             if NESTEROV:
                 u = nesterov_alpha * g + momentum * m_new
-                tl.store(U_ptr + base + offs.to(tl.int64), u, mask=mask)
             else:
                 u = m_new
-            acc += tl.where(mask, u * u, 0.0)
+            if USE_U:
+                tl.store(U_ptr + o64, u, mask=mask)
+            u64 = u.to(tl.float64)
+            acc += tl.where(mask, u64 * u64, 0.0)
         tl.store(NormSq_ptr + pid_e, tl.sum(acc, axis=0))
 
     @triton.jit
     def _expert_norm_pack_contig_kernel(
         U_ptr,          # (E_chunk, MN) FP32 or BF16
         X0_ptr,         # (E_chunk, MN) BF16 or FP32 NS input
-        NormSq_ptr,     # (E_chunk,) FP32 ||U_e||_F^2
+        NormSq_ptr,     # (E_chunk,) FP64 ||U_e||_F^2
         MN,
         safety_factor,
         eps,
@@ -431,9 +455,11 @@ if _HAS_TRITON:
         pid_e = tl.program_id(1).to(tl.int64)
         offs = pid_b * BLOCK + tl.arange(0, BLOCK)
         mask = offs < MN
-        nsq = tl.load(NormSq_ptr + pid_e).to(tl.float32)
+        nsq = tl.load(NormSq_ptr + pid_e).to(tl.float64)
         norm = tl.sqrt(tl.maximum(nsq, 0.0))
-        inv_s = tl.where(nsq > 0.0, 1.0 / (norm * safety_factor + eps), 0.0)
+        sf64 = tl.full((), safety_factor, tl.float64)
+        eps64 = tl.full((), eps, tl.float64)
+        inv_s = tl.where(nsq > 0.0, 1.0 / (norm * sf64 + eps64), 0.0).to(tl.float32)
         base = pid_e * MN
         u = tl.load(U_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
         out = u * inv_s
@@ -446,7 +472,7 @@ if _HAS_TRITON:
     def _expert_norm_pack_trans_kernel(
         U_ptr,          # (E_chunk, m, n) FP32 or BF16
         X0_ptr,         # (E_chunk, n, m) BF16 or FP32 NS input (transposed)
-        NormSq_ptr,     # (E_chunk,) FP32 ||U_e||_F^2
+        NormSq_ptr,     # (E_chunk,) FP64 ||U_e||_F^2
         m,
         n,
         mn,
@@ -464,9 +490,11 @@ if _HAS_TRITON:
         rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         mask = (rm[:, None] < m) & (rn[None, :] < n)
 
-        nsq = tl.load(NormSq_ptr + pid_e).to(tl.float32)
+        nsq = tl.load(NormSq_ptr + pid_e).to(tl.float64)
         norm = tl.sqrt(tl.maximum(nsq, 0.0))
-        inv_s = tl.where(nsq > 0.0, 1.0 / (norm * safety_factor + eps), 0.0)
+        sf64 = tl.full((), safety_factor, tl.float64)
+        eps64 = tl.full((), eps, tl.float64)
+        inv_s = tl.where(nsq > 0.0, 1.0 / (norm * sf64 + eps64), 0.0).to(tl.float32)
 
         base = pid_e * mn
         u_tile = tl.load(
@@ -608,6 +636,8 @@ if _HAS_TRITON:
             eff_wd = tl.where((u * w) > 0.0, wd_factor, 1.0)
         else:
             eff_wd = wd_factor
+        if HAS_LOAD_SCALE:
+            eff_wd = tl.where(l_sc == 0.0, 1.0, eff_wd)
         w_new = w * eff_wd + neg_eff_lr * u
         tl.store(W_ptr + base + offs, w_new, mask=mask)
 
@@ -665,6 +695,8 @@ if _HAS_TRITON:
             eff_wd = tl.where((u_tile * w) > 0.0, wd_factor, 1.0)
         else:
             eff_wd = wd_factor
+        if HAS_LOAD_SCALE:
+            eff_wd = tl.where(l_sc == 0.0, 1.0, eff_wd)
         w_new = w * eff_wd + neg_eff_lr * u_tile
         tl.store(W_ptr + base + lin_offs, w_new, mask=mask)
 
@@ -704,17 +736,20 @@ class _ChunkScratch:
 
     device: torch.device
     chunk_size: int
+    u_chunk_size: int
     r: int
     c: int
     ns_dtype: torch.dtype
-    U_buf: torch.Tensor         # (chunk_size, r * c) FP32 (for Nesterov)
+    U_buf: torch.Tensor         # (u_chunk_size, r * c) FP32 (L2-resident Nesterov scratch)
     NormSq_buf: torch.Tensor    # (chunk_size,) FP32
     X0_buf: torch.Tensor        # (chunk_size, r, c) BF16/FP32
     X1_buf: torch.Tensor        # (chunk_size, r, c) BF16/FP32
     A_buf: torch.Tensor         # (chunk_size, r, r) BF16/FP32
     B_buf: torch.Tensor         # (chunk_size, r, r) BF16/FP32
+    D_buf: torch.Tensor         # (chunk_size, r) BF16/FP32 (Wave-2 AOL scale scratch)
     Vmean_buf: torch.Tensor     # (chunk_size, max(r, c)) FP32
     Scale_buf: torch.Tensor     # (chunk_size, max(r, c)) FP32
+    fp8_scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
 
 class BatchedExpertNorMuon(torch.optim.Optimizer):
@@ -757,9 +792,11 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
         safety_factor: float | None = None,
         use_bf16_ns: bool | None = None,
         momentum_dtype: torch.dtype = torch.float32,
-        chunk_size: int = 512,
+        chunk_size: int | None = None,
         use_triton: bool = True,
         use_cudagraph: bool = True,
+        wave2_mode: str = "auto",
+        syrk_block: int | None = None,
         load_damping_power: float = 0.0,
         load_damping_min: float = 0.25,
         zero_count_freeze: bool = False,
@@ -768,16 +805,35 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
     ) -> None:
         if momentum_dtype not in (torch.float32, torch.bfloat16):
             raise ValueError(f"momentum_dtype must be float32 or bfloat16, got {momentum_dtype}")
-        if chunk_size < 1:
+        if chunk_size is not None and chunk_size < 1:
             raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+        if syrk_block is not None and int(syrk_block) not in (32, 64, 128):
+            raise ValueError(
+                f"syrk_block must be one of (32, 64, 128) to guarantee SMEM <= 99 KiB, got {syrk_block}"
+            )
+        w2_norm = str(wave2_mode or "auto").strip().lower()
+        if w2_norm not in ("auto", "off", "bmm_poly", "bmm_w3poly", "bf16_syrk", "fp8_syrk", "bmm"):
+            raise ValueError(
+                f"wave2_mode must be 'auto', 'off', 'bmm_poly', 'bmm_w3poly', 'bf16_syrk', 'fp8_syrk', or 'bmm', got {wave2_mode!r}"
+            )
         if shard_world_size < 1 or not (0 <= shard_rank < shard_world_size):
             raise ValueError(f"Invalid ZeRO-1 expert shard ({shard_rank}/{shard_world_size})")
         if normuon_axis not in ("long", "row", "col"):
             raise ValueError(f"normuon_axis must be 'long', 'row', or 'col', got {normuon_axis!r}")
+        if normuon and (not math.isfinite(float(beta2)) or not (0.0 < float(beta2) < 1.0)):
+            raise ValueError(f"beta2 must be finite in (0, 1) when normuon=True, got {beta2}")
+        if not math.isfinite(float(normuon_eps)) or float(normuon_eps) <= 0.0:
+            raise ValueError(f"normuon_eps must be finite > 0, got {normuon_eps}")
+        if not math.isfinite(float(eps)) or float(eps) <= 0.0:
+            raise ValueError(f"eps must be finite > 0, got {eps}")
+
+        self.step_coeffs, default_sf = resolve_ns_coefficients(ns_mode, ns_steps, ns_coefficients)
+        resolved_sf = float(default_sf if safety_factor is None else safety_factor)
+        if not math.isfinite(resolved_sf) or resolved_sf <= 0.0:
+            raise ValueError(f"safety_factor must be finite > 0, got {resolved_sf}")
 
         defaults = dict(
             lr=float(lr),
-            base_lr=float(lr),
             weight_decay=float(weight_decay),
             momentum=float(momentum),
             nesterov=bool(nesterov),
@@ -786,13 +842,15 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
             is_aux=False,
         )
         super().__init__(params, defaults)
+        for group in self.param_groups:
+            group.setdefault("base_lr", float(group["lr"]))
 
-        self.step_coeffs, default_sf = resolve_ns_coefficients(ns_mode, ns_steps, ns_coefficients)
         self.ns_mode = str(ns_mode)
         self.ns_steps = len(self.step_coeffs)
         self.ns_precond = _normalize_ns_precond(ns_precond, False)
-        self.safety_factor = float(default_sf if safety_factor is None else safety_factor)
+        self.safety_factor = resolved_sf
         self._pack_safety_factor = 1.0 if self.ns_precond != "none" else self.safety_factor
+        self._has_high_gain_ns = any(max(abs(a), abs(b), abs(c)) > 5.0 for a, b, c in self.step_coeffs)
 
         self.scale_mode = str(scale_mode)
         self.mup_gamma = float(mup_gamma)
@@ -806,9 +864,13 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
         self.eps = float(eps)
         self.use_bf16_ns = use_bf16_ns
         self.momentum_dtype = momentum_dtype
-        self.chunk_size = int(chunk_size)
+        self._explicit_chunk_size = None if chunk_size is None else int(chunk_size)
+        # Default canonical super-batch size in Wave-2 (`<= 1 GiB` NS scratch, e.g. 2048 at 256x256) vs 512 in Wave-1
+        self.chunk_size = int(chunk_size) if chunk_size is not None else (512 if w2_norm == "off" else 2048)
         self.use_triton = bool(use_triton)
         self.use_cudagraph = bool(use_cudagraph)
+        self.wave2_mode = w2_norm
+        self.syrk_block = None if syrk_block is None else int(syrk_block)
         self.load_damping_power = float(load_damping_power)
         self.load_damping_min = float(load_damping_min)
         self.zero_count_freeze = bool(zero_count_freeze)
@@ -817,7 +879,7 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
 
         self._fused_clip_scale: torch.Tensor | None = None
         self._plans: dict[int, list[_ExpertBankPlan]] = {}
-        self._scratch: dict[tuple[torch.device, int, int, torch.dtype], _ChunkScratch] = {}
+        self._scratch: dict[tuple[torch.device, int, int, torch.dtype, int, bool], _ChunkScratch] = {}
         self._cg_scalars_dev: dict[int, torch.Tensor] = {}
         self._cg_scalar_rings: dict[int, _EventGuardedPinnedRing] = {}
         self._cg_graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -827,6 +889,10 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
         self._cg_capture_count: int = 0
         self._has_load_scales_active: bool = self.load_damping_power > 0.0 or self.zero_count_freeze
         self.last_step_timings: dict[str, float] = {}
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        super().add_param_group(param_group)
+        self.param_groups[-1].setdefault("base_lr", float(self.param_groups[-1]["lr"]))
 
     def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
         """Bind or clear a static 0-D GPU `clip_scale` buffer for zero-sync ZClip fusion."""
@@ -838,15 +904,137 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
         self._cg_last_keys.clear()
         self._cg_warmed.clear()
 
+    def state_dict(self) -> dict[str, Any]:
+        sd = super().state_dict()
+        sd["expert_shard"] = (self.shard_rank, self.shard_world_size)
+        sd["expert_cfg"] = {
+            "beta2": self.beta2,
+            "normuon": self.normuon,
+            "normuon_axis": self.normuon_axis,
+        }
+        return sd
+
+    def _expected_bank_shapes(self, p: nn.Parameter) -> tuple[int, int, int, int]:
+        if p.ndim != 3:
+            raise ValueError(
+                f"BatchedExpertNorMuon expects 3D [E, m, n] expert bank tensors, got shape {tuple(p.shape)}"
+            )
+        E, m, n = int(p.shape[0]), int(p.shape[1]), int(p.shape[2])
+        if E % self.shard_world_size != 0:
+            raise ValueError(
+                f"Expert count E={E} must be divisible by shard_world_size={self.shard_world_size}"
+            )
+        owned = E // self.shard_world_size
+        if self.normuon_axis == "row":
+            norm_row = True
+        elif self.normuon_axis == "col":
+            norm_row = False
+        else:
+            norm_row = m >= n
+        v_len = m if norm_row else n
+        return owned, m, n, v_len
+
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        super().load_state_dict(state_dict)
+        # #903 [P1] #7: Validate shard ownership, cfg, and saved tensor shapes BEFORE mutating state!
+        saved_shard = state_dict.get("expert_shard")
+        if saved_shard is not None:
+            if tuple(saved_shard) != (self.shard_rank, self.shard_world_size):
+                raise ValueError(
+                    f"Checkpoint expert_shard={tuple(saved_shard)} does not match "
+                    f"optimizer shard=({self.shard_rank}, {self.shard_world_size})"
+                )
+        elif self.shard_world_size > 1:
+            raise ValueError(
+                "Refusing to load legacy checkpoint without 'expert_shard' metadata into "
+                f"sharded BatchedExpertNorMuon (shard={self.shard_rank}/{self.shard_world_size})"
+            )
+
+        saved_cfg = state_dict.get("expert_cfg")
+        if isinstance(saved_cfg, dict):
+            if "normuon" in saved_cfg and bool(saved_cfg["normuon"]) != self.normuon:
+                raise ValueError(
+                    f"Checkpoint normuon={saved_cfg['normuon']} != optimizer normuon={self.normuon}"
+                )
+            if "normuon_axis" in saved_cfg and str(saved_cfg["normuon_axis"]) != self.normuon_axis:
+                raise ValueError(
+                    f"Checkpoint normuon_axis={saved_cfg['normuon_axis']!r} != optimizer {self.normuon_axis!r}"
+                )
+            if self.normuon and "beta2" in saved_cfg and abs(float(saved_cfg["beta2"]) - self.beta2) > 1e-9:
+                raise ValueError(
+                    f"Checkpoint beta2={saved_cfg['beta2']} != optimizer beta2={self.beta2}"
+                )
+
+        saved_groups = state_dict.get("param_groups", [])
+        saved_state = state_dict.get("state", {})
+        if len(saved_groups) != len(self.param_groups):
+            raise ValueError(
+                f"Checkpoint param_groups count {len(saved_groups)} != live {len(self.param_groups)}"
+            )
+        for sg, lg in zip(saved_groups, self.param_groups, strict=True):
+            if len(sg["params"]) != len(lg["params"]):
+                raise ValueError("Checkpoint param count mismatch within parameter group")
+            for key, p in zip(sg["params"], lg["params"], strict=True):
+                src = saved_state.get(key)
+                if not isinstance(src, dict):
+                    continue
+                owned, m, n, v_len = self._expected_bank_shapes(p)
+                if "momentum_buffer" in src and tuple(src["momentum_buffer"].shape) != (owned, m, n):
+                    raise ValueError(
+                        f"Checkpoint momentum_buffer shape {tuple(src['momentum_buffer'].shape)} "
+                        f"!= expected {(owned, m, n)}"
+                    )
+                if (
+                    self.normuon
+                    and "second_momentum_buffer" in src
+                    and tuple(src["second_momentum_buffer"].shape) != (owned, v_len)
+                ):
+                    raise ValueError(
+                        f"Checkpoint second_momentum_buffer shape {tuple(src['second_momentum_buffer'].shape)} "
+                        f"!= expected {(owned, v_len)}"
+                    )
+                if "load_scale_buf" in src and tuple(src["load_scale_buf"].shape) != (owned,):
+                    raise ValueError(
+                        f"Checkpoint load_scale_buf shape {tuple(src['load_scale_buf'].shape)} "
+                        f"!= expected {(owned,)}"
+                    )
+
+        # Preserve leaf param_group dict identities across super().load_state_dict()
+        old_groups = list(self.param_groups)
+        clean_sd = {"state": saved_state, "param_groups": saved_groups}
+        super().load_state_dict(clean_sd)
+        for original, restored in zip(old_groups, self.param_groups, strict=True):
+            if original is not restored:
+                original.clear()
+                original.update(restored)
+        self.param_groups[:] = old_groups
+        for group in self.param_groups:
+            group.setdefault("base_lr", float(group["lr"]))
+
+        # #903 [P1] #7: Restore typed moments directly from checkpoint with copy=True
+        # (prevents BF16 param downcast of FP32 moments & prevents storage aliasing!).
+        for sg, lg in zip(saved_groups, self.param_groups, strict=True):
+            for key, p in zip(sg["params"], lg["params"], strict=True):
+                src = saved_state.get(key)
+                if not isinstance(src, dict):
+                    continue
+                st = self.state[p]
+                for name, dt in (
+                    ("momentum_buffer", self.momentum_dtype),
+                    ("second_momentum_buffer", torch.float32),
+                    ("load_scale_buf", torch.float32),
+                ):
+                    if name in src and isinstance(src[name], torch.Tensor):
+                        st[name] = src[name].to(device=p.device, dtype=dt, copy=True).contiguous()
+
         self._plans.clear()
         self.invalidate_cudagraphs()
 
     def _get_or_build_plans(self, group_idx: int) -> list[_ExpertBankPlan]:
         existing = self._plans.get(group_idx)
         group = self.param_groups[group_idx]
-        params: list[nn.Parameter] = list(group["params"])
+        params: list[nn.Parameter] = [p for p in group["params"] if int(p.shape[0]) > 0] if all(
+            p.ndim == 3 for p in group["params"]
+        ) else list(group["params"])
         if existing is not None and len(existing) == len(params) and all(
             pl.param is p and pl.device == p.device for pl, p in zip(existing, params)
         ):
@@ -854,16 +1042,10 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
 
         plans: list[_ExpertBankPlan] = []
         for p in params:
-            if p.ndim != 3:
-                raise ValueError(
-                    f"BatchedExpertNorMuon expects 3D [E, m, n] expert bank tensors, got shape {tuple(p.shape)}"
-                )
-            E, m, n = int(p.shape[0]), int(p.shape[1]), int(p.shape[2])
-            if E % self.shard_world_size != 0:
-                raise ValueError(
-                    f"Expert count E={E} must be divisible by shard_world_size={self.shard_world_size}"
-                )
-            owned = E // self.shard_world_size
+            owned, m, n, v_len = self._expected_bank_shapes(p)
+            E = int(p.shape[0])
+            if E == 0:
+                continue
             start = self.shard_rank * owned
             end = start + owned
             transposed = m > n
@@ -874,11 +1056,14 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                 norm_row_wise = False
             else:
                 norm_row_wise = m >= n
-            v_len = m if norm_row_wise else n
 
             st = self.state[p]
             M_buf = st.get("momentum_buffer")
-            if M_buf is not None and M_buf.shape == (owned, m, n):
+            if M_buf is not None:
+                if tuple(M_buf.shape) != (owned, m, n):
+                    raise ValueError(
+                        f"Existing momentum_buffer shape {tuple(M_buf.shape)} != expected {(owned, m, n)}"
+                    )
                 if M_buf.device != p.device or M_buf.dtype != self.momentum_dtype or not M_buf.is_contiguous():
                     M_buf = M_buf.to(device=p.device, dtype=self.momentum_dtype).contiguous()
                     st["momentum_buffer"] = M_buf
@@ -889,7 +1074,11 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
             V_buf: torch.Tensor | None = None
             if self.normuon:
                 V_buf = st.get("second_momentum_buffer")
-                if V_buf is not None and V_buf.shape == (owned, v_len):
+                if V_buf is not None:
+                    if tuple(V_buf.shape) != (owned, v_len):
+                        raise ValueError(
+                            f"Existing second_momentum_buffer shape {tuple(V_buf.shape)} != expected {(owned, v_len)}"
+                        )
                     if V_buf.device != p.device or V_buf.dtype != torch.float32 or not V_buf.is_contiguous():
                         V_buf = V_buf.to(device=p.device, dtype=torch.float32).contiguous()
                         st["second_momentum_buffer"] = V_buf
@@ -899,7 +1088,19 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
             step_val = int(st.get("step", 0))
             st["step"] = step_val
 
-            load_scale_buf = torch.ones((owned,), device=p.device, dtype=torch.float32)
+            load_scale_buf = st.get("load_scale_buf")
+            if load_scale_buf is not None:
+                if tuple(load_scale_buf.shape) != (owned,):
+                    raise ValueError(
+                        f"Existing load_scale_buf shape {tuple(load_scale_buf.shape)} != expected {(owned,)}"
+                    )
+                if load_scale_buf.device != p.device or load_scale_buf.dtype != torch.float32 or not load_scale_buf.is_contiguous():
+                    load_scale_buf = load_scale_buf.to(device=p.device, dtype=torch.float32).contiguous()
+                    st["load_scale_buf"] = load_scale_buf
+            else:
+                load_scale_buf = torch.ones((owned,), device=p.device, dtype=torch.float32)
+                st["load_scale_buf"] = load_scale_buf
+
             sf = muon_scale_factor(
                 m, n, self.scale_mode, mup_gamma=self.mup_gamma, mup_d_ref=self.mup_d_ref
             )
@@ -932,26 +1133,66 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
     def _get_scratch(self, device: torch.device, r: int, c: int, owned_max: int) -> _ChunkScratch:
         run_bf16 = device.type == "cuda" if self.use_bf16_ns is None else (bool(self.use_bf16_ns) and device.type == "cuda")
         ns_dtype = torch.bfloat16 if run_bf16 else torch.float32
-        key = (device, r, c, ns_dtype)
-        want_chunk = min(self.chunk_size, owned_max)
+        # Auto-select canonical super-batch chunk size (`<= 1.0 GiB` NS scratch) unless caller overrode it
+        eff_chunk = self._explicit_chunk_size
+        if eff_chunk is None:
+            if self.wave2_mode == "off":
+                eff_chunk = 512
+            else:
+                elem_b = 2 if ns_dtype == torch.bfloat16 else 4
+                bytes_per_mat = max(1, 2 * elem_b * (r * c + r * r))  # X0 + X1 + A + B
+                max_scratch_bytes = 1024 * 1024 * 1024  # 1.0 GiB cap -> K=2048 for 256x256 BF16
+                raw_k = max(64, min(4096, max_scratch_bytes // bytes_per_mat))
+                eff_chunk = 1 << (raw_k.bit_length() - 1)
+        # Cap at 65535 so gridDim.y/z never overflows CUDA's 65535 limit (#903 [P2])
+        want_chunk = max(1, min(eff_chunk, owned_max, 65535))
+        need_fp8 = bool(
+            self.wave2_mode == "fp8_syrk"
+            and (not self._has_high_gain_ns)
+            and device.type == "cuda"
+            and ns_dtype == torch.bfloat16
+            and r >= 128
+            and (r % 128 == 0)
+            and (c % 128 == 0)
+        )
+        # #903 [P1] #4: Key includes `(want_chunk, need_fp8)` so a later group NEVER reallocates/frees
+        # scratch buffers still referenced by an earlier group's captured CUDAGraph!
+        key = (device, r, c, ns_dtype, want_chunk, need_fp8)
         sc = self._scratch.get(key)
-        if sc is not None and sc.chunk_size >= want_chunk:
+        if sc is not None:
             return sc
-        cs = max(want_chunk, sc.chunk_size if sc is not None else 0)
+        cs = want_chunk
+        if self.wave2_mode == "off":
+            u_cs = cs
+        else:
+            # Keep Nesterov U_buf <= 64 MiB so Pass-1 Loop1->Loop2 stays 100% L2-resident on GB300!
+            u_cap = max(1, (64 * 1024 * 1024) // max(1, 4 * r * c))
+            u_cs = min(cs, u_cap)
+        fp8_sc = None
+        if need_fp8:
+            fp8_sc = (
+                torch.empty((cs, r, c), device=device, dtype=torch.float8_e4m3fn),
+                torch.empty((cs, r), device=device, dtype=torch.float32),
+                torch.empty((cs, r, r), device=device, dtype=torch.float8_e4m3fn),
+                torch.empty((cs, r), device=device, dtype=torch.float32),
+            )
         sc = _ChunkScratch(
             device=device,
             chunk_size=cs,
+            u_chunk_size=u_cs,
             r=r,
             c=c,
             ns_dtype=ns_dtype,
-            U_buf=torch.empty((cs, r * c), device=device, dtype=torch.float32),
-            NormSq_buf=torch.empty((cs,), device=device, dtype=torch.float32),
+            U_buf=torch.empty((u_cs, r * c), device=device, dtype=torch.float32),
+            NormSq_buf=torch.empty((cs,), device=device, dtype=torch.float64),
             X0_buf=torch.empty((cs, r, c), device=device, dtype=ns_dtype),
             X1_buf=torch.empty((cs, r, c), device=device, dtype=ns_dtype),
             A_buf=torch.empty((cs, r, r), device=device, dtype=ns_dtype),
             B_buf=torch.empty((cs, r, r), device=device, dtype=ns_dtype),
+            D_buf=torch.empty((cs, r), device=device, dtype=ns_dtype),
             Vmean_buf=torch.empty((cs, max(r, c)), device=device, dtype=torch.float32),
             Scale_buf=torch.empty((cs, max(r, c)), device=device, dtype=torch.float32),
+            fp8_scratch=fp8_sc,
         )
         self._scratch[key] = sc
         return sc
@@ -1020,6 +1261,137 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                 x, x_next = x_next, x
         return x
 
+    def _apply_triton_item(
+        self,
+        *,
+        pl: _ExpertBankPlan,
+        e0: int,
+        e1: int,
+        u_orth: torch.Tensor,
+        sc: _ChunkScratch,
+        scalars_dev: torch.Tensor,
+        has_load: bool,
+        use_w2: bool,
+        w2_mod: Any | None,
+    ) -> None:
+        """Apply Pass 3+4 (NorMuon V-EMA + ratio + load damping + CWD + FP32 W update) to `pl[e0:e1]`."""
+        k = e1 - e0
+        mn = pl.m * pl.n
+        w_sl = pl.param.data[pl.shard_start + e0 : pl.shard_start + e1]
+        ls_sl = pl.load_scale_buf[e0:e1]
+
+        if (
+            use_w2
+            and w2_mod is not None
+            and pl.V_buf is not None
+            and w2_mod.can_use_w2_fused_apply(
+                m=pl.m,
+                n=pl.n,
+                transposed=pl.transposed,
+                normuon=self.normuon,
+                norm_row_wise=pl.norm_row_wise,
+            )
+        ):
+            w2_mod.launch_w2_fused_normuon_apply(
+                w_sl=w_sl,
+                u_orth=u_orth,
+                v_buf_sl=pl.V_buf[e0:e1],
+                ls_sl=ls_sl,
+                scalars_dev=scalars_dev,
+                m=pl.m,
+                n=pl.n,
+                transposed=pl.transposed,
+                norm_row_wise=pl.norm_row_wise,
+                scale_factor=pl.scale_factor,
+                beta2=self.beta2,
+                eps_v=self.normuon_eps,
+                has_load_scale=has_load,
+                cautious_wd=self.cautious_wd,
+            )
+            return
+
+        # Universal Wave-1 Pass 3 + Pass 4 (for m > 256, transposed+col, normuon=False, or Wave-1 baseline)
+        scale_arg = sc.Scale_buf.view(-1)[: k * pl.v_len].view(k, pl.v_len)
+        if self.normuon:
+            assert pl.V_buf is not None
+            v_buf_sl = pl.V_buf[e0:e1]
+            v_mean_sl = sc.Vmean_buf.view(-1)[: k * pl.v_len].view(k, pl.v_len)
+            red_dim1 = bool(pl.transposed == pl.norm_row_wise)
+            _expert_vmean_kernel[(triton.cdiv(pl.v_len, 32), k)](
+                u_orth,
+                v_mean_sl,
+                pl.r,
+                pl.c,
+                REDUCE_DIM1=red_dim1,
+                BLOCK_V=32,
+                BLOCK_J=256,
+                num_warps=8,
+            )
+            _COMPILED_EXPERT_NORMUON_KERNELS.setdefault(
+                "_expert_vmean_kernel", _expert_vmean_kernel
+            )
+            block_v = max(64, 1 << (max(1, pl.v_len) - 1).bit_length())
+            _expert_vema_scale_kernel[(k,)](
+                v_mean_sl,
+                v_buf_sl,
+                scale_arg,
+                scalars_dev,
+                pl.v_len,
+                float(self.beta2),
+                float(self.normuon_eps),
+                BLOCK_V=block_v,
+                num_warps=4 if block_v <= 1024 else 8,
+            )
+            _COMPILED_EXPERT_NORMUON_KERNELS.setdefault(
+                "_expert_vema_scale_kernel", _expert_vema_scale_kernel
+            )
+
+        if pl.transposed:
+            _expert_apply_trans_kernel[
+                (triton.cdiv(pl.m, 64), triton.cdiv(pl.n, 64), k)
+            ](
+                w_sl,
+                u_orth,
+                scale_arg,
+                ls_sl,
+                scalars_dev,
+                pl.m,
+                pl.n,
+                mn,
+                float(pl.scale_factor),
+                HAS_NORMUON=self.normuon,
+                NORM_ROW=pl.norm_row_wise,
+                HAS_LOAD_SCALE=has_load,
+                CAUTIOUS_WD=self.cautious_wd,
+                BLOCK_M=64,
+                BLOCK_N=64,
+                num_warps=8,
+            )
+            _COMPILED_EXPERT_NORMUON_KERNELS.setdefault(
+                "_expert_apply_trans_kernel", _expert_apply_trans_kernel
+            )
+        else:
+            _expert_apply_contig_kernel[(triton.cdiv(mn, 1024), k)](
+                w_sl,
+                u_orth,
+                scale_arg,
+                ls_sl,
+                scalars_dev,
+                pl.m,
+                pl.n,
+                mn,
+                float(pl.scale_factor),
+                HAS_NORMUON=self.normuon,
+                NORM_ROW=pl.norm_row_wise,
+                HAS_LOAD_SCALE=has_load,
+                CAUTIOUS_WD=self.cautious_wd,
+                BLOCK=1024,
+                num_warps=8,
+            )
+            _COMPILED_EXPERT_NORMUON_KERNELS.setdefault(
+                "_expert_apply_contig_kernel", _expert_apply_contig_kernel
+            )
+
     def _launch_triton_group(
         self,
         plans: list[_ExpertBankPlan],
@@ -1029,17 +1401,128 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
         nesterov_alpha: float,
     ) -> None:
         """Execute all expert banks in `plans` via 0-spill Triton kernels + chunked NS (100% CG-safe)."""
+        use_w2 = self.wave2_mode != "off"
+        w2_mod = None
+        if use_w2:
+            from gb300_frontier_archs.moe_video import expert_normuon_wave2 as w2_mod
+
         cs = self._fused_clip_scale
         has_cs = cs is not None and cs.device == scalars_dev.device
         cs_arg = cs if has_cs else scalars_dev
         has_load = self._has_load_scales_active
         m_bf16 = self.momentum_dtype == torch.bfloat16
 
+        if use_w2 and w2_mod is not None:
+            # Wave-2 Cross-Bank Canonical Super-Batching:
+            # Merge all banks sharing canonical `(device, r, c)` (including transposed w1 + non-transposed w2!)
+            # into big super-batches (`<= chunk_size`) so NS cuBLAS/Triton launches saturate GB300 SMs!
+            shape_buckets: dict[tuple[torch.device, int, int], list[_ExpertBankPlan]] = {}
+            for pl in plans:
+                shape_buckets.setdefault((pl.device, pl.r, pl.c), []).append(pl)
+
+            for (dev_b, r_b, c_b), b_plans in shape_buckets.items():
+                total_owned = sum(pl.owned_experts for pl in b_plans)
+                sc = self._get_scratch(dev_b, r_b, c_b, total_owned)
+                cap = sc.chunk_size
+                super_batches: list[list[tuple[_ExpertBankPlan, int, int]]] = []
+                cur_batch: list[tuple[_ExpertBankPlan, int, int]] = []
+                cur_k = 0
+                for pl in b_plans:
+                    e0 = 0
+                    owned = pl.owned_experts
+                    while e0 < owned:
+                        space = cap - cur_k
+                        if space <= 0:
+                            super_batches.append(cur_batch)
+                            cur_batch = []
+                            cur_k = 0
+                            space = cap
+                        take = min(owned - e0, space)
+                        cur_batch.append((pl, e0, e0 + take))
+                        cur_k += take
+                        e0 += take
+                        if cur_k == cap:
+                            super_batches.append(cur_batch)
+                            cur_batch = []
+                            cur_k = 0
+                if cur_batch:
+                    super_batches.append(cur_batch)
+
+                out_bf16 = sc.ns_dtype == torch.bfloat16
+                for batch_items in super_batches:
+                    k_tot = sum(e1 - e0 for _, e0, e1 in batch_items)
+                    # Phase 1: 1-launch fused deterministic mom + Nesterov (L2-hot U_buf) + pack X0
+                    off = 0
+                    for pl, e0, e1 in batch_items:
+                        g = pl.param.grad
+                        assert g is not None
+                        g_owned = g.detach()[pl.shard_start : pl.shard_end]
+                        sub0 = e0
+                        while sub0 < e1:
+                            sub1 = min(sub0 + sc.u_chunk_size, e1)
+                            sk = sub1 - sub0
+                            w2_mod.launch_w2_pass1(
+                                g_sl=g_owned[sub0:sub1],
+                                m_sl=pl.M_buf[sub0:sub1],
+                                u_sl=sc.U_buf[:sk],
+                                x0_sl=sc.X0_buf[off : off + sk],
+                                cs_arg=cs_arg,
+                                m=pl.m,
+                                n=pl.n,
+                                transposed=pl.transposed,
+                                momentum=momentum,
+                                nesterov=nesterov,
+                                nesterov_alpha=nesterov_alpha,
+                                pack_safety_factor=self._pack_safety_factor,
+                                eps=self.eps,
+                                has_cs=has_cs,
+                                m_bf16=m_bf16,
+                                out_bf16=out_bf16,
+                            )
+                            off += sk
+                            sub0 = sub1
+
+                    # Phase 2: ONE super-batched quintic NS over ALL k_tot canonical matrices!
+                    u_orth_all = w2_mod.run_w2_ns_chunk(
+                        x0=sc.X0_buf[:k_tot],
+                        x1=sc.X1_buf[:k_tot],
+                        A=sc.A_buf[:k_tot],
+                        B=sc.B_buf[:k_tot],
+                        d_scratch=sc.D_buf,
+                        step_coeffs=self.step_coeffs,
+                        ns_precond=self.ns_precond,
+                        safety_factor=self.safety_factor,
+                        eps=self.eps,
+                        syrk_mode=self.wave2_mode,
+                        syrk_block=self.syrk_block,
+                        add_diag_kernel=_expert_add_diag_bf16_kernel if _HAS_TRITON else None,
+                        fp8_scratch=sc.fp8_scratch,
+                    )
+
+                    # Phase 3+4: 1-launch fused NorMuon V-EMA + ratio + CWD + FP32 apply per item
+                    off = 0
+                    for pl, e0, e1 in batch_items:
+                        k_i = e1 - e0
+                        u_orth = u_orth_all[off : off + k_i]
+                        off += k_i
+                        self._apply_triton_item(
+                            pl=pl,
+                            e0=e0,
+                            e1=e1,
+                            u_orth=u_orth,
+                            sc=sc,
+                            scalars_dev=scalars_dev,
+                            has_load=has_load,
+                            use_w2=True,
+                            w2_mod=w2_mod,
+                        )
+            return
+
+        # Wave-1 baseline path (`wave2_mode == "off"`)
         for pl in plans:
             p = pl.param
             g = p.grad
             assert g is not None
-            w_owned = p.data[pl.shard_start : pl.shard_end]
             g_owned = g.detach()[pl.shard_start : pl.shard_end]
             owned = pl.owned_experts
             mn = pl.m * pl.n
@@ -1050,12 +1533,12 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                 k = e1 - e0
                 g_sl = g_owned[e0:e1]
                 m_sl = pl.M_buf[e0:e1]
-                w_sl = w_owned[e0:e1]
                 u_sl = sc.U_buf[:k]
                 nsq_sl = sc.NormSq_buf[:k]
                 x0_sl = sc.X0_buf[:k]
+                out_bf16 = sc.ns_dtype == torch.bfloat16
 
-                # Pass 1a: Deterministic 1-CTA-per-expert Momentum + Nesterov + NormSq (zero atomics!)
+                # Wave-1 Pass 1a: Deterministic 1-CTA-per-expert Momentum + Nesterov + NormSq
                 _expert_mom_normsq_kernel[(k,)](
                     g_sl,
                     m_sl,
@@ -1075,9 +1558,8 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                     "_expert_mom_normsq_kernel", _expert_mom_normsq_kernel
                 )
 
-                # Pass 1b: Normalize + Pack (+ Transpose if m > n)
-                src_u = u_sl if nesterov else m_sl
-                out_bf16 = sc.ns_dtype == torch.bfloat16
+                # Wave-1 Pass 1b: Normalize + Pack (+ Transpose if m > n)
+                src_u = u_sl if (nesterov or m_bf16) else m_sl
                 if pl.transposed:
                     _expert_norm_pack_trans_kernel[
                         (triton.cdiv(pl.m, 64), triton.cdiv(pl.n, 64), k)
@@ -1114,92 +1596,19 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                         "_expert_norm_pack_contig_kernel", _expert_norm_pack_contig_kernel
                     )
 
-                # Pass 2: Chunked Quintic Newton-Schulz
+                # Wave-1 Pass 2: Chunked Quintic Newton-Schulz (bmm)
                 u_orth = self._run_ns_chunk(sc, k)
-
-                # Pass 3: NorMuon V-EMA + Frobenius-preserving scale
-                scale_arg = sc.Scale_buf.view(-1)[: k * pl.v_len].view(k, pl.v_len)
-                if self.normuon:
-                    assert pl.V_buf is not None
-                    v_buf_sl = pl.V_buf[e0:e1]
-                    v_mean_sl = sc.Vmean_buf.view(-1)[: k * pl.v_len].view(k, pl.v_len)
-                    red_dim1 = bool(pl.transposed == pl.norm_row_wise)
-                    _expert_vmean_kernel[(triton.cdiv(pl.v_len, 32), k)](
-                        u_orth,
-                        v_mean_sl,
-                        pl.r,
-                        pl.c,
-                        REDUCE_DIM1=red_dim1,
-                        BLOCK_V=32,
-                        BLOCK_J=256,
-                        num_warps=8,
-                    )
-                    _COMPILED_EXPERT_NORMUON_KERNELS.setdefault(
-                        "_expert_vmean_kernel", _expert_vmean_kernel
-                    )
-                    block_v = max(64, 1 << (max(1, pl.v_len) - 1).bit_length())
-                    _expert_vema_scale_kernel[(k,)](
-                        v_mean_sl,
-                        v_buf_sl,
-                        scale_arg,
-                        scalars_dev,
-                        pl.v_len,
-                        float(self.beta2),
-                        float(self.normuon_eps),
-                        BLOCK_V=block_v,
-                        num_warps=4 if block_v <= 1024 else 8,
-                    )
-                    _COMPILED_EXPERT_NORMUON_KERNELS.setdefault(
-                        "_expert_vema_scale_kernel", _expert_vema_scale_kernel
-                    )
-
-                # Pass 4: Apply update + CWD + Load Damping
-                ls_sl = pl.load_scale_buf[e0:e1]
-                if pl.transposed:
-                    _expert_apply_trans_kernel[
-                        (triton.cdiv(pl.m, 64), triton.cdiv(pl.n, 64), k)
-                    ](
-                        w_sl,
-                        u_orth,
-                        scale_arg,
-                        ls_sl,
-                        scalars_dev,
-                        pl.m,
-                        pl.n,
-                        mn,
-                        float(pl.scale_factor),
-                        HAS_NORMUON=self.normuon,
-                        NORM_ROW=pl.norm_row_wise,
-                        HAS_LOAD_SCALE=has_load,
-                        CAUTIOUS_WD=self.cautious_wd,
-                        BLOCK_M=64,
-                        BLOCK_N=64,
-                        num_warps=8,
-                    )
-                    _COMPILED_EXPERT_NORMUON_KERNELS.setdefault(
-                        "_expert_apply_trans_kernel", _expert_apply_trans_kernel
-                    )
-                else:
-                    _expert_apply_contig_kernel[(triton.cdiv(mn, 1024), k)](
-                        w_sl,
-                        u_orth,
-                        scale_arg,
-                        ls_sl,
-                        scalars_dev,
-                        pl.m,
-                        pl.n,
-                        mn,
-                        float(pl.scale_factor),
-                        HAS_NORMUON=self.normuon,
-                        NORM_ROW=pl.norm_row_wise,
-                        HAS_LOAD_SCALE=has_load,
-                        CAUTIOUS_WD=self.cautious_wd,
-                        BLOCK=1024,
-                        num_warps=8,
-                    )
-                    _COMPILED_EXPERT_NORMUON_KERNELS.setdefault(
-                        "_expert_apply_contig_kernel", _expert_apply_contig_kernel
-                    )
+                self._apply_triton_item(
+                    pl=pl,
+                    e0=e0,
+                    e1=e1,
+                    u_orth=u_orth,
+                    sc=sc,
+                    scalars_dev=scalars_dev,
+                    has_load=has_load,
+                    use_w2=False,
+                    w2_mod=None,
+                )
 
     def _step_pytorch_group(
         self,
@@ -1219,7 +1628,7 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                 continue
             if p.grad.is_sparse:
                 raise RuntimeError("BatchedExpertNorMuon does not support sparse gradients")
-            pl.step_count += 1
+            pl.step_count = int(self.state[p].get("step", 0)) + 1
             self.state[p]["step"] = pl.step_count
 
             owned = pl.owned_experts
@@ -1228,6 +1637,7 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
             sc = self._get_scratch(pl.device, pl.r, pl.c, owned)
 
             inv_bc2 = 1.0 / (1.0 - (self.beta2 ** pl.step_count)) if self.normuon else 1.0
+            bf16_max = float(torch.finfo(torch.bfloat16).max)
 
             for e0 in range(0, owned, sc.chunk_size):
                 e1 = min(e0 + sc.chunk_size, owned)
@@ -1238,7 +1648,11 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
 
                 m_f = pl.M_buf[e0:e1].to(torch.float32)
                 m_f.mul_(momentum).add_(g_f)
-                pl.M_buf[e0:e1].copy_(m_f.to(pl.M_buf.dtype))
+                if pl.M_buf.dtype == torch.bfloat16:
+                    m_st = torch.where(torch.isfinite(m_f), m_f.clamp(-bf16_max, bf16_max), m_f)
+                    pl.M_buf[e0:e1].copy_(m_st.to(torch.bfloat16))
+                else:
+                    pl.M_buf[e0:e1].copy_(m_f)
 
                 if nesterov:
                     u_f = (
@@ -1254,12 +1668,12 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                 else:
                     u_c = u_f
 
-                norms = torch.linalg.vector_norm(u_c, dim=(1, 2), keepdim=True)
+                norms = torch.linalg.vector_norm(u_c, dim=(1, 2), keepdim=True, dtype=torch.float64)
                 inv_s = torch.where(
                     norms > 0.0,
-                    (norms * self._pack_safety_factor + self.eps).reciprocal(),
+                    (norms * float(self._pack_safety_factor) + float(self.eps)).reciprocal(),
                     torch.zeros_like(norms),
-                )
+                ).to(torch.float32)
                 sc.X0_buf[:k].copy_((u_c * inv_s).to(sc.ns_dtype))
                 u_orth = self._run_ns_chunk(sc, k)
                 u_orient = (u_orth.mT if pl.transposed else u_orth).to(torch.float32)
@@ -1285,15 +1699,19 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                     else:
                         u_orient = u_orient * scale_vec.unsqueeze(1)
 
-                eff_lr_vec = (lr * pl.scale_factor) * pl.load_scale_buf[e0:e1].view(k, 1, 1)
+                l_sc_3d = pl.load_scale_buf[e0:e1].view(k, 1, 1)
+                eff_lr_vec = (lr * pl.scale_factor) * l_sc_3d
                 w_sl = w_owned[e0:e1]
-                w_f = w_sl if w_sl.dtype == torch.float32 else w_sl.to(torch.float32)
+                w_orig = w_sl if w_sl.dtype == torch.float32 else w_sl.to(torch.float32)
+                w_f = w_orig
                 if wd_factor != 1.0:
                     if self.cautious_wd:
                         w_f = w_f * torch.where((u_orient * w_f) > 0.0, wd_factor, 1.0)
                     else:
                         w_f = w_f * wd_factor
                 w_new = w_f - eff_lr_vec * u_orient
+                if self._has_load_scales_active:
+                    w_new = torch.where(l_sc_3d > 0.0, w_new, w_orig)
                 if w_sl.dtype == torch.float32:
                     w_sl.copy_(w_new)
                 else:
@@ -1326,11 +1744,16 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                 wd_eff = lr * wd
             wd_factor = 1.0 - wd_eff
 
+            # Refresh cached step_count from public optimizer state so explicit state["step"] edits are honored!
+            for pl in plans:
+                pl.step_count = int(self.state[pl.param].get("step", 0))
+
             dev0 = plans[0].device
             can_triton = (
                 self.use_triton
                 and _HAS_TRITON
                 and dev0.type == "cuda"
+                and (self._fused_clip_scale is None or self._fused_clip_scale.device == dev0)
                 and all(
                     pl.device == dev0
                     and pl.param.grad is not None
@@ -1340,6 +1763,7 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                     and pl.param.grad.is_contiguous()
                     and pl.param.grad.dtype in (torch.float32, torch.bfloat16)
                     and pl.v_len <= 8192
+                    and (pl.m * pl.n) <= ((1 << 31) - 1024)
                     for pl in plans
                 )
             )
@@ -1400,6 +1824,8 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                     self.ns_steps,
                     self.ns_precond,
                     self.cautious_wd,
+                    self.wave2_mode,
+                    self.syrk_block,
                     bool(torch.backends.cuda.matmul.allow_tf32),
                 )
                 warm_key = (g_idx, stream_id)
@@ -1433,9 +1859,9 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
         self,
         *,
         all_gather_op: Callable[[torch.Tensor, torch.Tensor], Any] | None = None,
-        comm_dtype: torch.dtype = torch.bfloat16,
+        comm_dtype: torch.dtype | None = None,
     ) -> int:
-        """All-gather ZeRO-1 sharded `[E_owned, m, n]` slices across ranks in BF16 (or FP32).
+        """All-gather ZeRO-1 sharded `[E_owned, m, n]` slices across ranks (defaults to `p.dtype` per bank).
 
         Returns total elements communicated per rank. No-op when `shard_world_size == 1`.
         """
@@ -1445,11 +1871,12 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
         for g_idx in range(len(self.param_groups)):
             for pl in self._get_or_build_plans(g_idx):
                 p = pl.param
-                send = p.data[pl.shard_start : pl.shard_end].to(comm_dtype).contiguous()
+                dt = p.dtype if comm_dtype is None else comm_dtype
+                send = p.data[pl.shard_start : pl.shard_end].to(dt).contiguous()
                 recv = torch.empty(
                     (self.shard_world_size, pl.owned_experts, pl.m, pl.n),
                     device=p.device,
-                    dtype=comm_dtype,
+                    dtype=dt,
                 )
                 if all_gather_op is not None:
                     all_gather_op(recv, send)
@@ -1471,8 +1898,21 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                     total += pl.V_buf.numel() * pl.V_buf.element_size()
                 total += pl.load_scale_buf.numel() * pl.load_scale_buf.element_size()
         for sc in self._scratch.values():
-            for t in (sc.U_buf, sc.NormSq_buf, sc.X0_buf, sc.X1_buf, sc.A_buf, sc.B_buf, sc.Vmean_buf, sc.Scale_buf):
+            for t in (
+                sc.U_buf,
+                sc.NormSq_buf,
+                sc.X0_buf,
+                sc.X1_buf,
+                sc.A_buf,
+                sc.B_buf,
+                sc.D_buf,
+                sc.Vmean_buf,
+                sc.Scale_buf,
+            ):
                 total += t.numel() * t.element_size()
+            if sc.fp8_scratch is not None:
+                for t in sc.fp8_scratch:
+                    total += t.numel() * t.element_size()
         return total
 
 
@@ -1557,6 +1997,9 @@ class HybridMoEVOSOptimizer:
         fn = getattr(self.base_opt, "zero_grad_aux_only", None)
         if callable(fn):
             fn(set_to_none=set_to_none)
+        # #903 [P1] #8: `step_async` already consumed expert grads on calling stream; clear them here too!
+        if self.expert_opt is not None:
+            self.expert_opt.zero_grad(set_to_none=set_to_none)
 
     def close(self) -> None:
         fn = getattr(self.base_opt, "close", None)
@@ -1570,13 +2013,10 @@ class HybridMoEVOSOptimizer:
             return
         if self.expert_opt.load_damping_power <= 0.0 and not self.expert_opt.zero_count_freeze:
             return
-        vos = getattr(model, "_orig_mod", model)
-        for blk in getattr(vos, "blocks", []):
-            blk_u = getattr(blk, "_orig_mod", blk)
-            mlp = getattr(blk_u, "mlp", None)
-            mlp = getattr(mlp, "_orig_mod", mlp)
-            if mlp is None:
-                continue
+        # #988 [P1] #1 / #990: Use `iter_moe_ffn_modules` (never `unwrap_vos_model` on blocks/MLPs!).
+        from gb300_frontier_archs.moe_video.corrgdn2_moe_ffn import iter_moe_ffn_modules
+
+        for _, mlp in iter_moe_ffn_modules(model):
             counts = getattr(mlp, "last_real_counts", None)
             if counts is None:
                 counts = getattr(mlp, "last_counts", None)
@@ -1587,13 +2027,20 @@ class HybridMoEVOSOptimizer:
                     if isinstance(p, nn.Parameter):
                         self.expert_opt.set_expert_counts(p, counts)
 
-    def step(self) -> dict[str, float]:
+    def step(
+        self,
+        *,
+        expert_all_gather_op: Callable[[torch.Tensor, torch.Tensor], Any] | None = None,
+    ) -> dict[str, float]:
         t_base = self.base_opt.step()
         out = dict(t_base) if isinstance(t_base, dict) else {}
         if self.expert_opt is not None:
             t_exp = self.expert_opt.step()
             if isinstance(t_exp, dict):
                 out.update(t_exp)
+            # #903 [P0] #1: Immediately synchronize ZeRO-1 sharded expert slices across ranks in exact p.dtype!
+            if isinstance(self.expert_opt, BatchedExpertNorMuon) and self.expert_opt.shard_world_size > 1:
+                self.expert_opt.sync_sharded_experts(all_gather_op=expert_all_gather_op, comm_dtype=None)
         return out
 
     def step_async(
@@ -1604,13 +2051,16 @@ class HybridMoEVOSOptimizer:
         ema_progress: float | None = None,
         ema_prox_gamma: float = 0.0,
         defer_trunk_wait: bool = False,
+        expert_all_gather_op: Callable[[torch.Tensor, torch.Tensor], Any] | None = None,
     ) -> Callable[[], dict[str, float]]:
-        # Step experts before EMA update so EMA observes updated expert weights!
+        # Step & synchronize sharded experts BEFORE EMA update so every rank's EMA sees complete expert weights!
         exp_timings: dict[str, float] = {}
         if self.expert_opt is not None:
             t_exp = self.expert_opt.step()
             if isinstance(t_exp, dict):
                 exp_timings = dict(t_exp)
+            if isinstance(self.expert_opt, BatchedExpertNorMuon) and self.expert_opt.shard_world_size > 1:
+                self.expert_opt.sync_sharded_experts(all_gather_op=expert_all_gather_op, comm_dtype=None)
         if hasattr(self.base_opt, "step_async"):
             resolve_base = self.base_opt.step_async(
                 ema=ema,
@@ -1629,7 +2079,13 @@ class HybridMoEVOSOptimizer:
 
         t_base = self.base_opt.step()
         if ema is not None and ema_step is not None and float(ema_prox_gamma) <= 0.0:
-            ema.update(ema_step)
+            if ema_progress is not None:
+                try:
+                    ema.update(ema_step, progress=ema_progress)
+                except TypeError:
+                    ema.update(ema_step)
+            else:
+                ema.update(ema_step)
 
         def _resolve_sync() -> dict[str, float]:
             d = dict(t_base) if isinstance(t_base, dict) else {}
@@ -1637,6 +2093,41 @@ class HybridMoEVOSOptimizer:
             return d
 
         return _resolve_sync
+
+    def _collect_leaf_optimizers(self) -> list[torch.optim.Optimizer]:
+        leaves: list[torch.optim.Optimizer] = []
+        seen: set[int] = set()
+
+        def _walk(obj: Any) -> None:
+            if obj is None or id(obj) in seen:
+                return
+            seen.add(id(obj))
+            if isinstance(obj, torch.optim.Optimizer):
+                leaves.append(obj)
+            for attr in (
+                "base_opt",
+                "matrix_opt",
+                "aux_opt",
+                "expert_opt",
+                "attn_opt",
+                "mlp_opt",
+                "aux_adam_opt",
+                "adam_opt",
+                "aux_conv_opt",
+                "normuon_opt",
+                "okls_opt",
+            ):
+                child = getattr(obj, attr, None)
+                if child is not None:
+                    _walk(child)
+            for attr in ("sub_optimizers", "optimizers"):
+                seq = getattr(obj, attr, None)
+                if isinstance(seq, (list, tuple)):
+                    for item in seq:
+                        _walk(item)
+
+        _walk(self)
+        return leaves
 
     def state_dict(self) -> dict[str, Any]:
         if hasattr(self.base_opt, "state_dict") and callable(self.base_opt.state_dict):
@@ -1661,6 +2152,15 @@ class HybridMoEVOSOptimizer:
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        saved_mode = state.get("expert_opt_mode")
+        if saved_mode is not None and str(saved_mode) != self.expert_opt_mode:
+            raise ValueError(
+                f"Checkpoint expert_opt_mode={saved_mode!r} does not match optimizer {self.expert_opt_mode!r}"
+            )
+        # #903 [P1] #5: Snapshot leaf param_group dict objects before loading so wrapper/scheduler refs stay live!
+        leaves = self._collect_leaf_optimizers()
+        saved_leaf_groups = {id(leaf): list(leaf.param_groups) for leaf in leaves}
+
         base_sd = state["base_opt"]
         if hasattr(self.base_opt, "load_state_dict") and callable(self.base_opt.load_state_dict):
             self.base_opt.load_state_dict(base_sd)
@@ -1677,6 +2177,15 @@ class HybridMoEVOSOptimizer:
         if self.expert_opt is not None and state.get("expert_opt") is not None:
             self.expert_opt.load_state_dict(state["expert_opt"])
 
+        for leaf in leaves:
+            old_groups = saved_leaf_groups[id(leaf)]
+            if len(old_groups) == len(leaf.param_groups):
+                for original, restored in zip(old_groups, leaf.param_groups, strict=True):
+                    if original is not restored:
+                        original.clear()
+                        original.update(restored)
+                leaf.param_groups[:] = old_groups
+
 
 def create_moe_vos_optimizer(
     model: nn.Module,
@@ -1690,7 +2199,7 @@ def create_moe_vos_optimizer(
     aux_lr: float = 9.0e-4,
     embed_weight_decay: float = 0.020,
     router_lr: float | None = None,
-    router_wd: float | None = None,
+    router_wd: float = 0.0,
     expert_adamw_lr: float | None = None,
     expert_adamw_wd: float | None = None,
     aux_conv_lr: float = 1.0e-3,
@@ -1701,7 +2210,8 @@ def create_moe_vos_optimizer(
     mlp_ns_steps: int = 6,
     mlp_ns_precond: str = "specnorm",
     expert_momentum_dtype: torch.dtype = torch.float32,
-    expert_chunk_size: int = 512,
+    expert_chunk_size: int | None = None,
+    expert_wave2_mode: str = "auto",
     expert_use_cudagraph: bool = True,
     expert_load_damping_power: float = 0.0,
     expert_zero_count_freeze: bool = False,
@@ -1748,9 +2258,11 @@ def create_moe_vos_optimizer(
     )
 
     # Inject ALL MoE routers (GMoE 3D & LatentMoE 2D) into ONE identical AdamW group inside `aux_opt`!
+    # #967/#968: Default `router_wd=0.0` across ALL MoE variants (LatentMoE & GMoE alike) so low-SNR
+    # routers never collapse under weight decay!
     if moe_part.moe_router_params:
         r_lr = float(aux_lr if router_lr is None else router_lr)
-        r_wd = float(embed_weight_decay if router_wd is None else router_wd)
+        r_wd = float(0.0 if router_wd is None else router_wd)
         router_group = {
             "params": [p for _, p in moe_part.moe_router_params],
             "lr": r_lr,
@@ -1779,6 +2291,19 @@ def create_moe_vos_optimizer(
             raise RuntimeError("Could not attach aux_moe_router group to base_opt.aux_opt")
 
     # Build dedicated optimizer for 3D stacked expert banks (`expert_normuon` vs `expert_adamw`)
+    # #903 [P1] #9: Resolve effective MLP recipe from `opt_kw` (after `extra_kwargs`) so dense MLPs and experts match!
+    eff_mlp_lr = float(opt_kw["mlp_lr"])
+    eff_mlp_wd = float(opt_kw["mlp_wd"])
+    eff_ns_mode = str(opt_kw["mlp_ns_mode"])
+    eff_ns_steps = int(opt_kw["mlp_ns_steps"])
+    eff_ns_precond = str(opt_kw["mlp_ns_precond"])
+    eff_momentum = float(opt_kw.get("mlp_momentum", 0.95))
+    eff_beta2 = float(opt_kw.get("mlp_beta2", 0.95))
+    eff_nesterov = bool(opt_kw.get("mlp_nesterov", True))
+    eff_nesterov_alpha = float(opt_kw.get("mlp_nesterov_alpha", opt_kw["nesterov_alpha"]))
+    eff_cautious_wd = bool(opt_kw.get("mlp_cautious_wd", opt_kw.get("cautious_wd", True)))
+    eff_adamc_wd = bool(opt_kw.get("mlp_adamc_wd", opt_kw.get("adamc_wd", True)))
+
     mode = str(expert_opt_mode).strip().lower()
     expert_opt: torch.optim.Optimizer | None = None
     if moe_part.expert_bank_params:
@@ -1788,32 +2313,33 @@ def create_moe_vos_optimizer(
                 [
                     {
                         "params": exp_params,
-                        "lr": float(mlp_lr),
-                        "base_lr": float(mlp_lr),
-                        "weight_decay": float(mlp_wd),
+                        "lr": eff_mlp_lr,
+                        "base_lr": eff_mlp_lr,
+                        "weight_decay": eff_mlp_wd,
                         "group_name": "expert_bank_normuon",
                         "is_aux": False,
                     }
                 ],
-                lr=float(mlp_lr),
-                momentum=0.95,
-                beta2=0.95,
-                nesterov=True,
-                nesterov_alpha=float(nesterov_alpha),
-                weight_decay=float(mlp_wd),
-                ns_mode=str(mlp_ns_mode),
-                ns_steps=int(mlp_ns_steps),
-                ns_precond=str(mlp_ns_precond),
+                lr=eff_mlp_lr,
+                momentum=eff_momentum,
+                beta2=eff_beta2,
+                nesterov=eff_nesterov,
+                nesterov_alpha=eff_nesterov_alpha,
+                weight_decay=eff_mlp_wd,
+                ns_mode=eff_ns_mode,
+                ns_steps=eff_ns_steps,
+                ns_precond=eff_ns_precond,
                 scale_mode="mup_okls",
                 mup_gamma=0.5,
                 mup_d_ref=2048,
                 normuon=True,
                 normuon_eps=1e-10,
                 normuon_axis="long",
-                cautious_wd=True,
-                adamc_wd=True,
+                cautious_wd=eff_cautious_wd,
+                adamc_wd=eff_adamc_wd,
                 momentum_dtype=expert_momentum_dtype,
-                chunk_size=int(expert_chunk_size),
+                chunk_size=None if expert_chunk_size is None else int(expert_chunk_size),
+                wave2_mode=str(expert_wave2_mode),
                 use_cudagraph=bool(expert_use_cudagraph),
                 load_damping_power=float(expert_load_damping_power),
                 zero_count_freeze=bool(expert_zero_count_freeze),
@@ -1970,7 +2496,7 @@ def benchmark_expert_optimizers(
     )
     results.append(
         _time_opt(
-            f"expert_normuon_fp32mom_eager_ns{ns_steps}",
+            f"w1_normuon_fp32mom_eager_ns{ns_steps}",
             lambda ps: BatchedExpertNorMuon(
                 ps,
                 lr=1.05e-3,
@@ -1981,6 +2507,7 @@ def benchmark_expert_optimizers(
                 momentum_dtype=torch.float32,
                 chunk_size=chunk_size,
                 use_cudagraph=False,
+                wave2_mode="off",
                 shard_world_size=shard_world_size,
             ),
         )
@@ -1988,41 +2515,7 @@ def benchmark_expert_optimizers(
     if dev.type == "cuda":
         results.append(
             _time_opt(
-                f"expert_normuon_fp32mom_cg_ns{ns_steps}",
-                lambda ps: BatchedExpertNorMuon(
-                    ps,
-                    lr=1.05e-3,
-                    weight_decay=0.043,
-                    ns_mode=ns_mode,
-                    ns_steps=ns_steps,
-                    ns_precond=ns_precond,
-                    momentum_dtype=torch.float32,
-                    chunk_size=chunk_size,
-                    use_cudagraph=True,
-                    shard_world_size=shard_world_size,
-                ),
-            )
-        )
-        results.append(
-            _time_opt(
-                f"expert_normuon_bf16mom_cg_ns{ns_steps}",
-                lambda ps: BatchedExpertNorMuon(
-                    ps,
-                    lr=1.05e-3,
-                    weight_decay=0.043,
-                    ns_mode=ns_mode,
-                    ns_steps=ns_steps,
-                    ns_precond=ns_precond,
-                    momentum_dtype=torch.bfloat16,
-                    chunk_size=chunk_size,
-                    use_cudagraph=True,
-                    shard_world_size=shard_world_size,
-                ),
-            )
-        )
-        results.append(
-            _time_opt(
-                "expert_normuon_bf16mom_cg_aol5",
+                "w1_normuon_bf16mom_cg_aol5",
                 lambda ps: BatchedExpertNorMuon(
                     ps,
                     lr=1.05e-3,
@@ -2033,6 +2526,97 @@ def benchmark_expert_optimizers(
                     momentum_dtype=torch.bfloat16,
                     chunk_size=chunk_size,
                     use_cudagraph=True,
+                    wave2_mode="off",
+                    shard_world_size=shard_world_size,
+                ),
+            )
+        )
+        results.append(
+            _time_opt(
+                "w2_bmm_poly_bf16mom_cg_ns6_c2048",
+                lambda ps: BatchedExpertNorMuon(
+                    ps,
+                    lr=1.05e-3,
+                    weight_decay=0.043,
+                    ns_mode=ns_mode,
+                    ns_steps=ns_steps,
+                    ns_precond=ns_precond,
+                    momentum_dtype=torch.bfloat16,
+                    chunk_size=2048,
+                    use_cudagraph=True,
+                    wave2_mode="bmm_poly",
+                    shard_world_size=shard_world_size,
+                ),
+            )
+        )
+        results.append(
+            _time_opt(
+                "w2_bmm_poly_bf16mom_cg_aol5_c2048",
+                lambda ps: BatchedExpertNorMuon(
+                    ps,
+                    lr=1.05e-3,
+                    weight_decay=0.043,
+                    ns_mode="polar_express_aol5",
+                    ns_steps=5,
+                    ns_precond="aol",
+                    momentum_dtype=torch.bfloat16,
+                    chunk_size=2048,
+                    use_cudagraph=True,
+                    wave2_mode="bmm_poly",
+                    shard_world_size=shard_world_size,
+                ),
+            )
+        )
+        results.append(
+            _time_opt(
+                "w2_bmm_bf16mom_cg_aol5_c2048",
+                lambda ps: BatchedExpertNorMuon(
+                    ps,
+                    lr=1.05e-3,
+                    weight_decay=0.043,
+                    ns_mode="polar_express_aol5",
+                    ns_steps=5,
+                    ns_precond="aol",
+                    momentum_dtype=torch.bfloat16,
+                    chunk_size=2048,
+                    use_cudagraph=True,
+                    wave2_mode="bmm",
+                    shard_world_size=shard_world_size,
+                ),
+            )
+        )
+        results.append(
+            _time_opt(
+                "w2_bmm_w3poly_bf16mom_cg_aol5_c2048",
+                lambda ps: BatchedExpertNorMuon(
+                    ps,
+                    lr=1.05e-3,
+                    weight_decay=0.043,
+                    ns_mode="polar_express_aol5",
+                    ns_steps=5,
+                    ns_precond="aol",
+                    momentum_dtype=torch.bfloat16,
+                    chunk_size=2048,
+                    use_cudagraph=True,
+                    wave2_mode="bmm_w3poly",
+                    shard_world_size=shard_world_size,
+                ),
+            )
+        )
+        results.append(
+            _time_opt(
+                "w2_syrk_bf16mom_cg_aol5_c2048",
+                lambda ps: BatchedExpertNorMuon(
+                    ps,
+                    lr=1.05e-3,
+                    weight_decay=0.043,
+                    ns_mode="polar_express_aol5",
+                    ns_steps=5,
+                    ns_precond="aol",
+                    momentum_dtype=torch.bfloat16,
+                    chunk_size=2048,
+                    use_cudagraph=True,
+                    wave2_mode="bf16_syrk",
                     shard_world_size=shard_world_size,
                 ),
             )
