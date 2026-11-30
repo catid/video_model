@@ -79,6 +79,10 @@ from gb300_speedup_lab.gen7b_kernels.vos_loss_gen9_v2 import (
 from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import unpatch_vos_loss_q4_wave7
 from gb300_speedup_lab.loss_corr.corr_hyena_fast import patch_corr_hyena_fast
 from gb300_speedup_lab.loss_corr.fused_gn_gelu import patch_fused_groupnorm_stem_decoder
+from gb300_speedup_lab.loss_corr.gen9_decoder_2tap_ic2_fast import (
+    patch_gen9_decoder_2tap_ic2_fast,
+    unpatch_gen9_decoder_2tap_ic2_fast,
+)
 from gb300_speedup_lab.loss_corr.ps4x_sobel_wave8 import patch_ps4x_sobel_wave8
 from gb300_speedup_lab.loss_corr.ptr_distractor_mfbank_wave8 import (
     patch_ptr_distractor_mfbank_wave8,
@@ -94,6 +98,7 @@ from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import (
     GEN9_EMA_PRESETS,
     HexaPowerEMASWA,
     build_gen9_hexa_ema_swa,
+    patch_okls_g9_s3_staggered_refresh,
 )
 from gb300_speedup_lab.opt_ema.unified_aux_conv_normuon import (
     patch_hybrid_optimizer_unified_aux_conv,
@@ -172,6 +177,7 @@ except Exception:  # pragma: no cover
 G9_LOSSV2_ARM1 = "g9_lossv2_arm1_ldistv2_proto_flicker_hexa"
 G9_LOSSV2_ARM2 = "g9_lossv2_arm2_ldistv2_only_hexa_q1v2"
 G9_LOSSV2_ARM3 = "g9_lossv2_arm3_staged_proto_flicker_hexa_q1v2"
+G9_LOSSV2_ARM4 = "g9_lossv2_arm4_s16_g9s3_ldistv2"
 
 DEFAULT_GEN9_LOSSV2_TMP_ROOT = "/dev/shm/gb300_tmp/gen9_lossv2_hexa_ab"
 DEFAULT_G8B_ARM4_ANCHOR_JSON = (
@@ -190,6 +196,11 @@ DEFAULT_G9_LOSSV2_ARM1_ANCHOR_JSON = (
     Path(__file__).resolve().parent
     / "results"
     / f"{G9_LOSSV2_ARM1}.json"
+)
+DEFAULT_G9_LOSSV2_ARM2_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM2}.json"
 )
 DISTRACTOR_FOCUS_DOMAINS: tuple[str, ...] = ("dancetrack", "mosev2", "personpath22", "lvos_v2", "fred")
 
@@ -215,9 +226,11 @@ class Gen9LossV2ArmSpec:
     expected_a: int = 4
     layer_pattern: tuple[str, ...] = ("H", "G", "A", "A", "H", "G", "A", "A")
     expected_mf_out_dim: int = 160
-    # Gen 9A Trunk (`Q1-v2 Hybrid skipA` + `S15b`)
+    # Gen 9A Trunk (`Q1-v2 Hybrid skipA` + `S15b`) + optional `S16` decoder + `G9-S3` OKLS (`rf=32, c=8`)
     nvfp4_qkv_skip_kinds: tuple[str, ...] = ("A",)
     nvfp4_min_m: int = GEN8A_NVFP4_MIN_M
+    use_s16_decoder: bool = False
+    use_g9_s3_okls: bool = False
     # Gen 9A Loss v2 (`L_dist` v2 + optional ProgRes-staged `L_proto` + `L_flicker`)
     ldist_stage1_end: float = 0.15
     ldist_peak_weight: float = 0.15
@@ -293,6 +306,24 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
         flicker_occ_weight=0.03,
         flicker_min_img_size=512,
     ),
+    G9_LOSSV2_ARM4: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM4,
+        short="g9_lossv2_arm4_s16_g9s3",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9A S16 + G9-S3 Stacking Proof on Winning Arm 2 (`#536` Arm 4): exact Arm 2 clean core "
+            "(L_dist v2 ONLY 0->0.15->0.06 stationary [0.90,1.00], L_proto=0.0, L_flicker=0.0 + HexaPowerEMASWA "
+            "gen9_cd10 + Q1-v2 Hybrid skipA + S15b + tsp=0.0 + Eval-v3) + lossless S16 decoder "
+            "(`gen9_decoder_2tap_ic2_fast`) + G9-S3 8-chunk OKLS staggered refresh (`rf=32, c=8`, `0` CG!)"
+        ),
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+    ),
 }
 
 GEN9_LOSSV2_ALIASES: dict[str, str] = {
@@ -308,6 +339,10 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     "g9_lossv2_arm3": G9_LOSSV2_ARM3,
     "staged_proto_flicker": G9_LOSSV2_ARM3,
     G9_LOSSV2_ARM3: G9_LOSSV2_ARM3,
+    "arm4": G9_LOSSV2_ARM4,
+    "g9_lossv2_arm4": G9_LOSSV2_ARM4,
+    "s16_g9s3_ldistv2": G9_LOSSV2_ARM4,
+    G9_LOSSV2_ARM4: G9_LOSSV2_ARM4,
 }
 
 
@@ -639,8 +674,9 @@ def _apply_gen9_trunk_and_s14_patches(
     spec: Gen9LossV2ArmSpec,
     fp8_enabled: bool = True,
     seed: int = 42,
+    use_s16_decoder: bool | None = None,
 ) -> dict[str, Any]:
-    """Apply `5a85930` Gen 9A `Q1-v2 Hybrid (skipA)` + `S15b` on live `1716a62` model + lossless S14 mixers."""
+    """Apply `5a85930` Gen 9A `Q1-v2 Hybrid (skipA)` + `S15b` on live `1716a62` model + lossless S14/S16 mixers."""
     from second_opt.vos.fp8_linear import FP8Config, FP8Linear, convert_vos_trunk_to_fp8
     from second_opt.vos.models import SelfBootstrappedMultiFrameBank
     from second_opt.vos import nvfp4_mlp as _so_nv4m, nvfp4_qkv as _so_nv4q
@@ -656,8 +692,16 @@ def _apply_gen9_trunk_and_s14_patches(
         raise RuntimeError(f"{spec.name}: expected mf_bank.out_dim={spec.expected_mf_out_dim}, got {mf_banks[0].out_dim}")
 
     # 1. Pre-FP8 lossless stem/decoder (`16/16` original GroupNorm intact, `0` RMSNorm2D!)
+    eff_s16 = spec.use_s16_decoder if use_s16_decoder is None else bool(use_s16_decoder)
     gn_gelu_rep = patch_fused_groupnorm_stem_decoder(raw_model)
     stem_w5_rep = patch_stem_decoder_lossless_wave5(raw_model, apply_fused_gn_gelu=False)
+    s16_dec_rep = patch_gen9_decoder_2tap_ic2_fast(raw_model) if eff_s16 else None
+    if eff_s16 and (
+        s16_dec_rep is None
+        or int(s16_dec_rep.patched_fpn_decoder) != 1
+        or int(s16_dec_rep.patched_convnext_s2) < 1
+    ):
+        raise RuntimeError(f"{spec.name}: expected S16 decoder patch (fpn=1, convnext>=1), got {s16_dec_rep}")
     norm_counts = _count_norm_types(raw_model)
     if norm_counts["groupnorm_count"] != spec.expected_gn or norm_counts["rmsnorm2d_count"] != 0:
         raise RuntimeError(f"GroupNorm guardrail violated on {spec.name}: {norm_counts}")
@@ -775,6 +819,8 @@ def _apply_gen9_trunk_and_s14_patches(
         "s15b_fp8_sdpa": s15_info,
         "fused_gn_gelu": _to_jsonable(gn_gelu_rep),
         "stem_decoder_wave5": _to_jsonable(stem_w5_rep),
+        "use_s16_decoder": bool(eff_s16),
+        "gen9_decoder_2tap_ic2_fast": _to_jsonable(s16_dec_rep),
         "native_gdn2_w6_blocks": n_native_g,
         "native_hyena_q3_blocks": n_native_h,
         "corr_hyena_fast": dict(corr_hyena_info),
@@ -799,8 +845,10 @@ def build_gen9_lossv2_stack(
     seed: int = 42,
     fp8_enabled: bool = True,
     compile_regions: bool = True,
+    use_s16_decoder: bool | None = None,
+    use_g9_s3_okls: bool | None = None,
 ) -> dict[str, Any]:
-    """Build complete DDP-native Gen 9A Loss v2 + `HexaPowerEMASWA` + `Q1-v2 Hybrid` stack."""
+    """Build complete DDP-native Gen 9A Loss v2 + `HexaPowerEMASWA` + `Q1-v2 Hybrid` stack (+ optional `S16` + `G9-S3`)."""
     from second_opt.distributed import build_sharding_plan
     from second_opt.vos.metrics import VOSLoss
     from second_opt.vos.models import build_vos_model, partition_vos_model
@@ -808,6 +856,8 @@ def build_gen9_lossv2_stack(
 
     arm = resolve_gen9_lossv2_arm_name(arm_name)
     spec = GEN9_LOSSV2_SPECS[arm]
+    eff_s16 = spec.use_s16_decoder if use_s16_decoder is None else bool(use_s16_decoder)
+    eff_g9_s3 = spec.use_g9_s3_okls if use_g9_s3_okls is None else bool(use_g9_s3_okls)
     dev = torch.device(device)
 
     curriculum: HorizonCurriculum = HORIZON_PRESETS[GEN8A_CURRICULUM_NAME]
@@ -828,12 +878,13 @@ def build_gen9_lossv2_stack(
         grad_checkpoint=False,
     ).to(dev)
 
-    # 2. Apply Gen 9A `Q1-v2 Hybrid` + `S15b` + lossless S14 mixers (0 CG, 16/16 orig GN!)
+    # 2. Apply Gen 9A `Q1-v2 Hybrid` + `S15b` + lossless S14/S16 mixers (0 CG, 16/16 orig GN!)
     patch_info = _apply_gen9_trunk_and_s14_patches(
         raw_model,
         spec=spec,
         fp8_enabled=bool(fp8_enabled),
         seed=int(seed),
+        use_s16_decoder=eff_s16,
     )
     if dev.type == "cuda":
         patch_info["cudnn_fp8_available"] = bool(is_cudnn_fp8_sdpa_available(dev))
@@ -906,6 +957,19 @@ def build_gen9_lossv2_stack(
     )
     opt_w3_info = enable_syrk_ns_wave3(optimizer, mode="auto", include_aux_conv=True)
     opt_w4_info = enable_okls_tma_syrk_wave4(optimizer)
+    g9_s3_rep = (
+        patch_okls_g9_s3_staggered_refresh(
+            optimizer,
+            max_chunks=8,
+            refresh_freq=32,
+            split_pole_streams=False,
+            schur_min_block=256,
+        )
+        if eff_g9_s3
+        else None
+    )
+    if eff_g9_s3 and (g9_s3_rep is None or int(g9_s3_rep.patched_count) < 1):
+        raise RuntimeError(f"{arm}: expected >=1 G9-S3 OKLS optimizer patched, got {g9_s3_rep}")
 
     zclip = FusedGPUZClip(dev, zmax=2.5, alpha=0.97, max_norm=5.0, apply_scale=False)
     attach_clip_scale_to_optimizer(optimizer, zclip)
@@ -1016,6 +1080,8 @@ def build_gen9_lossv2_stack(
         "opt_wave2": _to_jsonable(opt_w2_info),
         "opt_wave3_syrk_ns": _to_jsonable(opt_w3_info),
         "opt_wave4_okls_tma_syrk": _to_jsonable(opt_w4_info),
+        "use_g9_s3_okls": bool(eff_g9_s3),
+        "opt_wave5_gen9_okls": _to_jsonable(g9_s3_rep),
         "fused_zclip_apply_scale": False,
     }
 
@@ -1279,8 +1345,10 @@ def run_gen9_lossv2_dry_run_audit(
     train_manifest: str | Path = DEFAULT_TRAIN_MANIFEST,
     primary_val_manifest: str | Path = DEFAULT_PRIMARY_VAL_MANIFEST,
     custom_val_manifest: str | Path = DEFAULT_CUSTOM_VAL_MANIFEST,
+    use_s16_decoder: bool | None = None,
+    use_g9_s3_okls: bool | None = None,
 ) -> dict[str, Any]:
-    """Zero-GPU comprehensive readiness audit of Gen 9A Loss v2 + `HexaPowerEMASWA` + `Q1-v2 Hybrid`."""
+    """Zero-GPU comprehensive readiness audit of Gen 9A Loss v2 + `HexaPowerEMASWA` + `Q1-v2 Hybrid` (+ optional `S16`/`G9-S3`)."""
     from second_opt.vos.data import VOSMemmapDataset
     from second_opt.vos.metrics import VOSLoss
     from second_opt.vos.models import SelfBootstrappedMultiFrameBank, build_vos_model, partition_vos_model
@@ -1294,6 +1362,8 @@ def run_gen9_lossv2_dry_run_audit(
     arm_audits: dict[str, Any] = {}
     for arm in arms:
         spec = GEN9_LOSSV2_SPECS[arm]
+        eff_s16 = spec.use_s16_decoder if use_s16_decoder is None else bool(use_s16_decoder)
+        eff_g9_s3 = spec.use_g9_s3_okls if use_g9_s3_okls is None else bool(use_g9_s3_okls)
         with torch.device("meta"):
             m = build_vos_model(
                 spec.preset,
@@ -1303,20 +1373,25 @@ def run_gen9_lossv2_dry_run_audit(
                 grad_checkpoint=False,
             )
         pre_ids = [id(p) for p in m.parameters()]
-        p_info = _apply_gen9_trunk_and_s14_patches(m, spec=spec, fp8_enabled=True, seed=42)
+        p_info = _apply_gen9_trunk_and_s14_patches(
+            m, spec=spec, fp8_enabled=True, seed=42, use_s16_decoder=eff_s16
+        )
         part = partition_vos_model(m)
         comp = audit_model_compliance(m, part)
         ps4x_rep = patch_ps4x_sobel_wave8(m, fix_1x1_ddp_grad_stride=True)
         post_ids = [id(p) for p in m.parameters()]
         assert post_ids == pre_ids, f"Param IDs mutated on {arm}!"
 
-        # Clean unpatch round-trip verification for both PtrBank-W8 & Gen 9A Q1-v2
+        # Clean unpatch round-trip verification for PtrBank-W8, Gen 9A Q1-v2, & optional S16 decoder
         un_ptr = unpatch_ptr_distractor_mfbank_wave8(m)
         assert un_ptr == 1
         mf_m = [x for x in m.modules() if isinstance(x, SelfBootstrappedMultiFrameBank)][0]
         assert not hasattr(mf_m, "_orig_wave8_compute_ptr_dist_features")
         un_g9 = unpatch_trunk_gen9_q1_v2(m)
         assert un_g9["blocks_restored"] == spec.n_layers and un_g9["fp8_linears_restored"] == spec.expected_tier1
+        if eff_s16:
+            un_s16 = unpatch_gen9_decoder_2tap_ic2_fast(m)
+            assert un_s16 >= 2, f"Expected >=2 S16 decoder hooks restored on {arm}, got {un_s16}"
 
         # Verify VOSLossGen9V2 wrapping VOSLossQ4 + double-unpatch round-trip on CPU
         c_base = VOSLoss(
@@ -1357,6 +1432,9 @@ def run_gen9_lossv2_dry_run_audit(
             "native_hyena_q3_blocks": p_info["native_hyena_q3_blocks"],
             "mf_bank_out_dim": p_info["mf_bank_out_dim"],
             "ps4x_sobel_wave8": _to_jsonable(ps4x_rep),
+            "use_s16_decoder": bool(eff_s16),
+            "use_g9_s3_okls": bool(eff_g9_s3),
+            "gen9_decoder_2tap_ic2_fast": p_info["gen9_decoder_2tap_ic2_fast"],
             "trunk_cudagraph_wrappers": p_info["trunk_cudagraph_wrappers"],
             "param_ids_preserved": True,
             "unpatch_clean": True,
@@ -1404,6 +1482,7 @@ def run_gen9_lossv2_dry_run_audit(
         "g8b_arm4_anchor_present": DEFAULT_G8B_ARM4_ANCHOR_JSON.exists(),
         "g9_arm1_anchor_present": DEFAULT_G9_ARM1_ANCHOR_JSON.exists(),
         "g9_lossv2_arm1_anchor_present": DEFAULT_G9_LOSSV2_ARM1_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm2_anchor_present": DEFAULT_G9_LOSSV2_ARM2_ANCHOR_JSON.exists(),
         "hygiene_clean": True,
     }
 
@@ -1412,9 +1491,11 @@ def run_gen9_lossv2_gpu_smoke(
     arm_name: str = G9_LOSSV2_ARM1,
     *,
     seed: int = 42,
+    use_s16_decoder: bool | None = None,
+    use_g9_s3_okls: bool | None = None,
 ) -> dict[str, Any]:
     """Fast GB300 smoke verifying:
-      - `256 -> 384 -> 512 T=8 / T=16` interleave + `Q1-v2 Hybrid (skipA)` + `S15b` FP8 SDPA,
+      - `256 -> 384 -> 512 T=8 / T=16` interleave + `Q1-v2 Hybrid (skipA)` + `S15b` FP8 SDPA (+ optional `S16` + `G9-S3`),
       - ALL 4 Gen 9 Loss v2 terms (`loss_distractor_v2`, `loss_proto`, `loss_flicker_mask`, `loss_flicker_occ`) > 0,
       - `HexaPowerEMASWA` (6 shadows + `blend_ema0.030_swa95` with `0.0` exact live restore diff),
       - ProgRes ring reset + Step-90% BF16 cooldown (`0` recompiles!),
@@ -1430,7 +1511,14 @@ def run_gen9_lossv2_gpu_smoke(
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(dev)
 
-    stack = build_gen9_lossv2_stack(arm, total_steps=40, device=dev, seed=seed)
+    stack = build_gen9_lossv2_stack(
+        arm,
+        total_steps=40,
+        device=dev,
+        seed=seed,
+        use_s16_decoder=use_s16_decoder,
+        use_g9_s3_okls=use_g9_s3_okls,
+    )
     model = stack["model"]
     raw_model = stack["raw_model"]
     crit: VOSLossGen9V2 = stack["criterion"]
@@ -1604,6 +1692,10 @@ def run_gen9_lossv2_gpu_smoke(
     res = {
         "arm": arm,
         "all_finite": all_finite,
+        "use_s16_decoder": bool(stack["stack_info"]["use_s16_decoder"]),
+        "use_g9_s3_okls": bool(stack["stack_info"]["optimizer_stack"]["use_g9_s3_okls"]),
+        "gen9_decoder_2tap_ic2_fast": stack["stack_info"]["gen9_decoder_2tap_ic2_fast"],
+        "opt_wave5_gen9_okls": stack["stack_info"]["optimizer_stack"]["opt_wave5_gen9_okls"],
         "q1_v2_hybrid_active_blocks": q1_active_kinds,
         "loss_terms_verified": {k: float(v) for k, v in loss_terms_verified.items()},
         "loss_terms_verified_by_res": loss_terms_verified_by_res,
@@ -1640,8 +1732,10 @@ def run_gen9_lossv2_iso_time(
     augment: bool = True,
     tmp_dir: str | Path | None = None,
     skip_val: bool = False,
+    use_s16_decoder: bool | None = None,
+    use_g9_s3_okls: bool | None = None,
 ) -> dict[str, Any]:
-    """Run controlled `180s` DDP-native iso-time A/B for `g9_lossv2_arm1` with `/dev/shm` `try/finally` cleanup."""
+    """Run controlled `180s` DDP-native iso-time A/B for Gen 9A Loss v2 arms with `/dev/shm` `try/finally` cleanup."""
     arm = resolve_gen9_lossv2_arm_name(arm_name)
     tmp_root = Path(tmp_dir) if tmp_dir is not None else Path(DEFAULT_GEN9_LOSSV2_TMP_ROOT) / arm
     _ensure_clean_shm_tmp(tmp_root)
@@ -1659,6 +1753,8 @@ def run_gen9_lossv2_iso_time(
             val_max_batches=val_max_batches,
             augment=augment,
             skip_val=skip_val,
+            use_s16_decoder=use_s16_decoder,
+            use_g9_s3_okls=use_g9_s3_okls,
         )
     finally:
         if tmp_root.exists():
@@ -1682,6 +1778,8 @@ def _run_gen9_lossv2_iso_time_inner(
     val_max_batches: int | None,
     augment: bool,
     skip_val: bool,
+    use_s16_decoder: bool | None = None,
+    use_g9_s3_okls: bool | None = None,
 ) -> dict[str, Any]:
     from second_opt.vos.train_vos import _enrich_corr_aux_bwd_warp, set_lr_scale
 
@@ -1706,7 +1804,14 @@ def _run_gen9_lossv2_iso_time_inner(
         total_steps = int(steps)
     else:
         assert budget_s is not None
-        probe = build_gen9_lossv2_stack(arm, total_steps=100, device=device, seed=seed)
+        probe = build_gen9_lossv2_stack(
+            arm,
+            total_steps=100,
+            device=device,
+            seed=seed,
+            use_s16_decoder=use_s16_decoder,
+            use_g9_s3_okls=use_g9_s3_okls,
+        )
         pref_p = _build_r14_prefetcher(
             train_manifest,
             batch_size=4,
@@ -1804,7 +1909,14 @@ def _run_gen9_lossv2_iso_time_inner(
     torch.cuda.reset_peak_memory_stats(device)
     t_wall0 = time.perf_counter()
 
-    stack = build_gen9_lossv2_stack(arm, total_steps=total_steps, device=device, seed=seed)
+    stack = build_gen9_lossv2_stack(
+        arm,
+        total_steps=total_steps,
+        device=device,
+        seed=seed,
+        use_s16_decoder=use_s16_decoder,
+        use_g9_s3_okls=use_g9_s3_okls,
+    )
     model = stack["model"]
     raw_model = stack["raw_model"]
     criterion: VOSLossGen9V2 = stack["criterion"]
@@ -2184,6 +2296,8 @@ def _run_gen9_lossv2_iso_time_inner(
             "preset": spec.preset,
             "layer_pattern": list(spec.layer_pattern),
             "trunk_mode": "gen9_q1_v2_hybrid_skipA_s15b",
+            "use_s16_decoder": bool(stack["stack_info"]["use_s16_decoder"]),
+            "use_g9_s3_okls": bool(stack["stack_info"]["optimizer_stack"]["use_g9_s3_okls"]),
             "loss_kernel": "vos_loss_gen9_v2_over_q4",
             "averager_mode": "hexa_power_ema_swa_gen9_cd10",
             "averager_summary": averagers.get_summary(),
@@ -2270,18 +2384,34 @@ def _run_gen9_lossv2_iso_time_inner(
         result["comparison_vs_g9_lossv2_arm1"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM1_ANCHOR_JSON
         )
+    if arm != G9_LOSSV2_ARM2:
+        result["comparison_vs_g9_lossv2_arm2"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM2_ANCHOR_JSON
+        )
     return result
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Track 2 Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid 180s DDP-Native A/B."
+        description="Track 2 Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid (+ S16/G9-S3) 180s DDP-Native A/B."
     )
     p.add_argument(
         "--arm",
         type=str,
-        default="arm2",
-        help="Arm name/alias: arm1 (bundled Loss v2), arm2 (L_dist v2 only), arm3 (ProgRes-staged proto/flicker), or all (--dry-run only).",
+        default="arm4",
+        help="Arm name/alias: arm1 (bundled), arm2 (L_dist v2 only), arm3 (staged proto/flicker), arm4 (S16+G9-S3 on Arm 2), or all (--dry-run only).",
+    )
+    p.add_argument(
+        "--use-s16-decoder",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override Gen 9 S16 decoder (`gen9_decoder_2tap_ic2_fast`); defaults to arm spec (True on arm4).",
+    )
+    p.add_argument(
+        "--use-g9-s3-okls",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override Gen 9 G9-S3 8-chunk OKLS staggered refresh (`rf=32, c=8`); defaults to arm spec (True on arm4).",
     )
     p.add_argument("--dry-run", action="store_true", help="Zero-GPU meta/CPU readiness audit.")
     p.add_argument("--smoke", action="store_true", help="Fast GB300 smoke (256/384/512 T=8/16 + Loss v2 + Hexa + CD + eval).")
@@ -2301,14 +2431,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     if args.dry_run:
-        res = run_gen9_lossv2_dry_run_audit(args.arm)
+        res = run_gen9_lossv2_dry_run_audit(
+            args.arm,
+            use_s16_decoder=args.use_s16_decoder,
+            use_g9_s3_okls=args.use_g9_s3_okls,
+        )
     elif args.smoke:
         if str(args.arm).strip().lower() == "all":
-            raise ValueError("Run strictly 1 arm per gpu_lock.sh hold (pass --arm arm1)!")
-        res = run_gen9_lossv2_gpu_smoke(args.arm, seed=args.seed)
+            raise ValueError("Run strictly 1 arm per gpu_lock.sh hold (pass --arm arm4)!")
+        res = run_gen9_lossv2_gpu_smoke(
+            args.arm,
+            seed=args.seed,
+            use_s16_decoder=args.use_s16_decoder,
+            use_g9_s3_okls=args.use_g9_s3_okls,
+        )
     else:
         if str(args.arm).strip().lower() == "all":
-            raise ValueError("Run strictly 1 arm per gpu_lock.sh hold (pass --arm arm1)!")
+            raise ValueError("Run strictly 1 arm per gpu_lock.sh hold (pass --arm arm4)!")
         res = run_gen9_lossv2_iso_time(
             args.arm,
             steps=args.steps,
@@ -2320,6 +2459,8 @@ def main(argv: list[str] | None = None) -> int:
             augment=not args.no_augment,
             tmp_dir=args.tmp_dir,
             skip_val=args.skip_val,
+            use_s16_decoder=args.use_s16_decoder,
+            use_g9_s3_okls=args.use_g9_s3_okls,
         )
 
     if args.out:

@@ -14,9 +14,11 @@ from gb300_frontier_archs.transfer_ablations.gen9_lossv2_hexa_ab_runner import (
     G9_LOSSV2_ARM1,
     G9_LOSSV2_ARM2,
     G9_LOSSV2_ARM3,
+    G9_LOSSV2_ARM4,
     GEN8A_CURRICULUM_NAME,
     GEN9_LOSSV2_SPECS,
     HexaAveragerAdapter,
+    _parse_args,
     build_comparison_vs_anchor,
     compute_gen9_staged_loss_weights,
     compute_gen9_stationary_ldist_v2_weight,
@@ -44,8 +46,23 @@ def test_gen9_lossv2_arm_spec_and_stationary_schedules_cpu() -> None:
     assert resolve_gen9_lossv2_arm_name("ldistv2_only") == G9_LOSSV2_ARM2
     assert resolve_gen9_lossv2_arm_name("arm3") == G9_LOSSV2_ARM3
     assert resolve_gen9_lossv2_arm_name("staged_proto_flicker") == G9_LOSSV2_ARM3
+    assert resolve_gen9_lossv2_arm_name("arm4") == G9_LOSSV2_ARM4
+    assert resolve_gen9_lossv2_arm_name("s16_g9s3_ldistv2") == G9_LOSSV2_ARM4
     with pytest.raises(ValueError, match="Unknown Gen 9A Loss v2 arm"):
         resolve_gen9_lossv2_arm_name("does_not_exist")
+
+    # Verify Arm 4 (`S16 + G9-S3` on Arm 2) spec & CLI flag parsing
+    s4 = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM4]
+    assert s4.use_s16_decoder is True and s4.use_g9_s3_okls is True
+    assert s4.proto_loss_weight == 0.0 and s4.flicker_mask_weight == 0.0 and s4.flicker_occ_weight == 0.0
+    assert GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM2].use_s16_decoder is False
+    assert GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM2].use_g9_s3_okls is False
+    pa_def = _parse_args(["--arm", "arm4"])
+    assert pa_def.use_s16_decoder is None and pa_def.use_g9_s3_okls is None
+    pa_on = _parse_args(["--arm", "arm2", "--use-s16-decoder", "--use-g9-s3-okls"])
+    assert pa_on.use_s16_decoder is True and pa_on.use_g9_s3_okls is True
+    pa_off = _parse_args(["--arm", "arm4", "--no-use-s16-decoder", "--no-use-g9-s3-okls"])
+    assert pa_off.use_s16_decoder is False and pa_off.use_g9_s3_okls is False
 
     spec = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM1]
     assert spec.expected_tier1 == 48
@@ -157,7 +174,7 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
     assert rep["zero_leakage_verified"] is True
     assert rep["hygiene_clean"] is True
     assert rep["sibling_coverage"]["coverage_pct"] > 50.0
-    for arm_id in (G9_LOSSV2_ARM1, G9_LOSSV2_ARM2, G9_LOSSV2_ARM3):
+    for arm_id in (G9_LOSSV2_ARM1, G9_LOSSV2_ARM2, G9_LOSSV2_ARM3, G9_LOSSV2_ARM4):
         a = rep["arms"][arm_id]
         assert a["n_tier1_matrices"] == 48
         assert abs(float(a["zero1_8gpu_imbalance"]) - 1.0) < 1e-6
@@ -169,6 +186,12 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
         assert a["gen9_q1_v2"]["fa3d_wo_patched"] == 4
         assert a["s15b_fp8_sdpa"]["patched"] == 4
         assert a["param_ids_preserved"] is True and a["unpatch_clean"] is True
+        if arm_id == G9_LOSSV2_ARM4:
+            assert a["use_s16_decoder"] is True and a["use_g9_s3_okls"] is True
+            assert a["gen9_decoder_2tap_ic2_fast"]["patched_fpn_decoder"] == 1
+            assert a["gen9_decoder_2tap_ic2_fast"]["patched_convnext_s2"] == 1
+        else:
+            assert a["use_s16_decoder"] is False and a["use_g9_s3_okls"] is False
 
     # File size & static hygiene check on BOTH runner & test
     runner_p = Path(__file__).resolve().parent / "gen9_lossv2_hexa_ab_runner.py"
@@ -231,26 +254,32 @@ def test_cli_guard_rejects_multi_arm_gpu_cpu() -> None:
 
 
 @requires_cuda
-@pytest.mark.parametrize("arm_id", [G9_LOSSV2_ARM2, G9_LOSSV2_ARM3])
+@pytest.mark.parametrize("arm_id", [G9_LOSSV2_ARM4])
 def test_gen9_lossv2_hexa_gpu_smoke_cuda(arm_id: str) -> None:
-    """Verify Arm 2 (`L_dist v2` only) & Arm 3 (ProgRes-staged `L_proto` @ 384+, `L_flicker` @ 512+) on GB300."""
+    """Verify Arm 4 (`S16 + G9-S3` stacked on Arm 2 `L_dist v2` only) on GB300 (`0` recompiles, `0` stride drift)."""
     import json
 
     res = run_gen9_lossv2_gpu_smoke(arm_id, seed=42)
     print(f"\n=== GPU SMOKE TELEMETRY ({arm_id}) ===\n" + json.dumps(res, indent=2))
     assert res["all_finite"] is True
+    assert res["use_s16_decoder"] is True
+    assert res["use_g9_s3_okls"] is True
+    assert res["gen9_decoder_2tap_ic2_fast"]["patched_fpn_decoder"] == 1
+    assert res["gen9_decoder_2tap_ic2_fast"]["patched_convnext_s2"] == 1
+    assert res["opt_wave5_gen9_okls"]["patched_count"] >= 1
+    assert res["opt_wave5_gen9_okls"]["refresh_freq"] == 32
+    assert res["opt_wave5_gen9_okls"]["max_chunks"] == 8
     assert res["q1_v2_hybrid_active_blocks"] == [(1, "G"), (4, "H"), (5, "G")]
     by_res = res["loss_terms_verified_by_res"]
     assert by_res["256_T8"]["loss_distractor_v2"] == 0.0
     assert by_res["384_T8"]["loss_distractor_v2"] > 0.0
     assert by_res["512_T8"]["loss_distractor_v2"] > 0.0
-    if arm_id == G9_LOSSV2_ARM2:
+    if arm_id in (G9_LOSSV2_ARM2, G9_LOSSV2_ARM4):
         for rk in ("256_T8", "384_T8", "512_T8"):
             assert by_res[rk]["loss_proto"] == 0.0
             assert by_res[rk]["loss_flicker_mask"] == 0.0
             assert by_res[rk]["loss_flicker_occ"] == 0.0
     elif arm_id == G9_LOSSV2_ARM3:
-        # 256^2: proto==0 & flicker==0; 384^2: proto>0 & flicker==0; 512^2: all 4 > 0!
         assert by_res["256_T8"]["loss_proto"] == 0.0
         assert by_res["256_T8"]["loss_flicker_mask"] == 0.0 and by_res["256_T8"]["loss_flicker_occ"] == 0.0
         assert by_res["384_T8"]["loss_proto"] > 0.0
