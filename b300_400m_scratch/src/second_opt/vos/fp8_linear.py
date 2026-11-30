@@ -230,7 +230,10 @@ if _HAS_TRITON:
             cm = cs < C64
             m_in = r_mask[:, None] & cm[None, :]
             m_out = r_out_mask[:, None] & cm[None, :]
-            x_s = tl.load(x_ptr + r_offs[:, None] * C64 + cs[None, :], mask=m_in, other=0.0).to(tl.float32)
+            # [ASTRA-P1-9] Round FP32 inputs (ZeRO-1 owner master weights) to BF16 in-register so owner & 7 peers
+            # (BF16 all-gather) emit bit-identical MXFP8 E8M0 scales & E4M3 codes (0 extra HBM/comm, no-op for BF16).
+            x_raw = tl.load(x_ptr + r_offs[:, None] * C64 + cs[None, :], mask=m_in, other=0.0)
+            x_s = (x_raw.to(tl.bfloat16) if x_raw.dtype == tl.float32 else x_raw).to(tl.float32)
             row_amax = tl.max(tl.abs(x_s), axis=1)  # [128]
             r_i32 = tl.cast(row_amax / FP8_MAX, tl.int32, bitcast=True)
             r_exp = (r_i32 >> 23) & 0xFF
@@ -249,7 +252,8 @@ if _HAS_TRITON:
                 rm_in = rs < R64
                 rm_out = rs < R_pad64
                 m_in = rm_in[:, None] & c_mask[None, :]
-                x_s = tl.load(x_ptr + rs[:, None] * C64 + c_offs[None, :], mask=m_in, other=0.0).to(tl.float32)
+                x_raw = tl.load(x_ptr + rs[:, None] * C64 + c_offs[None, :], mask=m_in, other=0.0)
+                x_s = (x_raw.to(tl.bfloat16) if x_raw.dtype == tl.float32 else x_raw).to(tl.float32)
                 col_amax = tl.max(tl.abs(x_s), axis=0)  # [128]
                 c_i32 = tl.cast(col_amax / FP8_MAX, tl.int32, bitcast=True)
                 c_exp = (c_i32 >> 23) & 0xFF
@@ -291,13 +295,17 @@ def _to_blocked_e8m0_reference(scales_u8: torch.Tensor) -> torch.Tensor:
 
 
 def _quantize_mxfp8_axis_pytorch(
-    x: torch.Tensor, *, out_is_e5m2: bool = False
+    x: torch.Tensor, *, out_is_e5m2: bool = False, round_fp32_to_bf16: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure PyTorch bit-exact RCEIL E8M0 + SWIZZLE_32_4_4 MXFP8 quantizer along last dim (`C % 32 == 0`)."""
     R, C = x.shape
     fp8_max = FP8_E5M2_MAX if out_is_e5m2 else FP8_E4M3_MAX
     out_dtype = torch.float8_e5m2 if out_is_e5m2 else torch.float8_e4m3fn
-    xf = x.float().view(R, C // 32, 32)
+    # [ASTRA-P1-9] Optional FP32->BF16 rounding matches `_mxfp8_quant_swizzled_kernel` (ZeRO-1 owner == peer parity),
+    # while default False preserves exact FP32 reference parity for fused activation quantizers (`fp8_fused.py`).
+    xf = (
+        x.to(torch.bfloat16).float() if (round_fp32_to_bf16 and x.dtype == torch.float32) else x.float()
+    ).view(R, C // 32, 32)
     amax = xf.abs().amax(dim=-1)  # [R, C // 32]
     ratio_i32 = (amax / fp8_max).view(torch.int32)
     exp_biased = (ratio_i32 >> 23) & 0xFF
@@ -473,9 +481,11 @@ def _mxfp8_quant_swizzled_v2(
         return q_row, s_row_u8.view(torch.float8_e8m0fnu), q_col_t, s_col_u8.view(torch.float8_e8m0fnu)
 
     x_pad = F.pad(xc, (0, 0, 0, R_pad - R)) if R_pad != R else xc
-    q_row, s_row = _quantize_mxfp8_axis_pytorch(x_pad, out_is_e5m2=out_is_e5m2)
+    q_row, s_row = _quantize_mxfp8_axis_pytorch(x_pad, out_is_e5m2=out_is_e5m2, round_fp32_to_bf16=True)
     if dual_axis:
-        q_col_t, s_col = _quantize_mxfp8_axis_pytorch(x_pad.t().contiguous(), out_is_e5m2=out_is_e5m2)
+        q_col_t, s_col = _quantize_mxfp8_axis_pytorch(
+            x_pad.t().contiguous(), out_is_e5m2=out_is_e5m2, round_fp32_to_bf16=True
+        )
     else:
         q_col_t = torch.empty((0,), device=xc.device, dtype=out_dtype)
         s_col = torch.empty((0,), device=xc.device, dtype=torch.float8_e8m0fnu)

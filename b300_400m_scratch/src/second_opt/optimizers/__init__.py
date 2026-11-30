@@ -20,7 +20,11 @@ from second_opt.optimizers.common import (
     resolve_aux_opt_kwargs,
     select_owned_specs,
 )
-from second_opt.train import HybridOptimizer, register_optimizer
+from second_opt.train import (
+    HybridOptimizer,
+    _load_state_dict_preserving_groups,
+    register_optimizer,
+)
 
 _SUBMODULES = ("shampoo", "okls", "kfac", "muon", "psgd_kron")
 
@@ -116,12 +120,25 @@ class CompositeMatrixOptimizer:
         self._side_stream: torch.cuda.Stream | None = None
         self._ev_start: torch.cuda.Event | None = None
         self._ev_done: torch.cuda.Event | None = None
-        self.param_groups: list[dict[str, Any]] = []
+        self._refresh_param_groups()
+        self.last_step_timings: dict[str, float] = {k: 0.0 for k in _COMPOSITE_TIMING_KEYS}
+
+    @property
+    def param_groups(self) -> list[dict[str, Any]]:
+        """Dynamically return live sub-optimizer `param_groups` dicts (never orphaned across `load_state_dict`)."""
+        groups: list[dict[str, Any]] = []
         for opt in self.sub_optimizers:
             for g in opt.param_groups:
                 g.setdefault("base_lr", float(g["lr"]))
-                self.param_groups.append(g)
-        self.last_step_timings: dict[str, float] = {k: 0.0 for k in _COMPOSITE_TIMING_KEYS}
+                groups.append(g)
+        return groups
+
+    def _refresh_param_groups(self) -> list[dict[str, Any]]:
+        for opt in self.sub_optimizers:
+            fn = getattr(opt, "_refresh_param_groups", None)
+            if callable(fn):
+                fn()
+        return self.param_groups
 
     def enable_dual_stream(self, enabled: bool = True) -> None:
         """Enable concurrent `mlp_opt` (side stream) || `attn_opt` (main stream) execution."""
@@ -160,6 +177,22 @@ class CompositeMatrixOptimizer:
         return refreshed
 
     request_refresh = on_precision_switch
+
+    def launch_pending_bg_refresh(
+        self, *, after_event: torch.cuda.Event | None = None
+    ) -> int:
+        total = 0
+        for opt in self.sub_optimizers:
+            fn = getattr(opt, "launch_pending_bg_refresh", None)
+            if callable(fn):
+                total += int(fn(after_event=after_event))
+        return total
+
+    def set_refresh_freq(self, refresh_freq: int) -> None:
+        for opt in self.sub_optimizers:
+            fn = getattr(opt, "set_refresh_freq", None)
+            if callable(fn):
+                fn(refresh_freq)
 
     @torch.no_grad()
     def step(self, closure: Callable[[], Any] | None = None) -> dict[str, float]:
@@ -216,7 +249,8 @@ class CompositeMatrixOptimizer:
                 f"got {len(sub_states)}"
             )
         for opt, st in zip(self.sub_optimizers, sub_states):
-            opt.load_state_dict(st)
+            _load_state_dict_preserving_groups(opt, st)
+        self._refresh_param_groups()
 
 
 def _is_mlp_matrix_spec(spec: MatrixParamSpec) -> bool:
@@ -382,7 +416,9 @@ def _build_hyb_norokls_normuon(
             exact_cov_every=int(kwargs.get("exact_cov_every", 1)),
             staggered_refresh=bool(kwargs.get("staggered_refresh", False)),
             stag_max_chunks=int(kwargs.get("stag_max_chunks", 8)),
-            split_pole_streams=bool(kwargs.get("split_pole_streams", False)),
+            split_pole_streams=bool(kwargs.get("split_pole_streams", True)),
+            max_refresh_streams=int(kwargs.get("max_refresh_streams", 2)),
+            bg_staggered_refresh=bool(kwargs.get("bg_staggered_refresh", False)),
         )
 
     mlp_ns_mode = str(kwargs.get("mlp_ns_mode", kwargs.get("ns_mode", default_mlp_ns_mode)))
@@ -702,7 +738,9 @@ def build_hyb_norokls_v3_1s_optimizer(
             exact_cov_every=int(kwargs.get("exact_cov_every", 1)),
             staggered_refresh=bool(kwargs.get("staggered_refresh", False)),
             stag_max_chunks=int(kwargs.get("stag_max_chunks", 8)),
-            split_pole_streams=bool(kwargs.get("split_pole_streams", False)),
+            split_pole_streams=bool(kwargs.get("split_pole_streams", True)),
+            max_refresh_streams=int(kwargs.get("max_refresh_streams", 2)),
+            bg_staggered_refresh=bool(kwargs.get("bg_staggered_refresh", False)),
         )
 
     aux_kw = resolve_aux_opt_kwargs(
@@ -797,6 +835,15 @@ def enable_optimizer_speedups(
                 mat_opt.attn_opt.set_fused_sendbuf(split_sharding, phase="attn")
         elif callable(getattr(mat_opt, "set_fused_sendbuf", None)):
             mat_opt.set_fused_sendbuf(split_sharding, phase="full")
+
+        aux_opt = getattr(optimizer, "aux_opt", None)
+        post_aux_opt = getattr(aux_opt, "post_aux_conv_opt", None) if aux_opt is not None else None
+        if (
+            split_sharding.has_aux_conv
+            and post_aux_opt is not None
+            and callable(getattr(post_aux_opt, "set_fused_sendbuf", None))
+        ):
+            post_aux_opt.set_fused_sendbuf(split_sharding, phase="aux_conv")
         return split_sharding
 
     return eff_sharding

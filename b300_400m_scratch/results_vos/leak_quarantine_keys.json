@@ -1,0 +1,3981 @@
+{
+  "schema_version": 2,
+  "generated_utc": "2026-11-30T15:24:54.117060+00:00",
+  "auditor": "data-leak-audit",
+  "audit_report": "/home/catid/second/docs/train_val_test_overlap_audit.md",
+  "active_manifests_audited": [
+    "train_manifest_v8_clean.json",
+    "train_manifest_v9_mevis_lvis_longsav.json",
+    "train_manifest_v10_t16_longsav.json"
+  ],
+  "eval_manifests_immutable": [
+    "data/manifests/val_videos.json",
+    "data/manifests/custom_val_videos.json",
+    "data/manifests/test_videos.json"
+  ],
+  "summary": {
+    "test_locked_train_leaks": 0,
+    "davis2017_train_leaks": 0,
+    "mevisv2_train_leaks": 0,
+    "lvis_coco_pseudo_train_leaks": 0,
+    "eval_vs_eval_val_custom_leaks": 0,
+    "eval_vs_eval_custom_test_leaks": 0,
+    "eval_vs_eval_val_test_upstream_sav_siblings": 1,
+    "tier_a_total_train_recording_keys": 111,
+    "tier_a_vs_val_train_keys": 48,
+    "tier_a_vs_val_eval_videos": 24,
+    "tier_a_vs_val_eval_clips_affected": 66,
+    "tier_a_vs_custom_val_train_keys": 63,
+    "tier_a_vs_custom_val_eval_videos": 36,
+    "tier_a_vs_custom_val_eval_clips_affected": 42,
+    "tier_a_clips_to_purge_per_manifest": {
+      "train_manifest_v8_clean.json": 318,
+      "train_manifest_v9_mevis_lvis_longsav.json": 329,
+      "train_manifest_v10_t16_longsav.json": 56
+    },
+    "tier_b_recommended_purge_keys": 130,
+    "tier_b_recommended_clips_per_manifest": {
+      "train_manifest_v8_clean.json": 489,
+      "train_manifest_v9_mevis_lvis_longsav.json": 489,
+      "train_manifest_v10_t16_longsav.json": 84
+    },
+    "tier_b_all_incl_physicalai_scene_keys": 179,
+    "tier_b_all_incl_physicalai_scene_clips_per_manifest": {
+      "train_manifest_v8_clean.json": 625,
+      "train_manifest_v9_mevis_lvis_longsav.json": 625,
+      "train_manifest_v10_t16_longsav.json": 103
+    },
+    "combined_tier_a_plus_rec_tier_b_keys": 241,
+    "combined_tier_a_plus_rec_tier_b_clips_per_manifest": {
+      "train_manifest_v8_clean.json": 807,
+      "train_manifest_v9_mevis_lvis_longsav.json": 818,
+      "train_manifest_v10_t16_longsav.json": 140
+    }
+  },
+  "tier_a_recording_keys": [
+    "burst:Charades/7P0JX",
+    "burst:Charades/9M48H",
+    "burst:Charades/U08M9",
+    "burst:Charades/WJ1GN",
+    "burst:Charades/YXQWH",
+    "dancetrack:dancetrack0016",
+    "dancetrack:dancetrack0039",
+    "dancetrack:dancetrack0072",
+    "lasot:basketball-11",
+    "lasot:bird-11",
+    "lasot:boat-9",
+    "lasot:cup-20",
+    "lasot:microphone-13",
+    "lasot:pool-17",
+    "lasot:zebra-14",
+    "lvos_v2:26Q5crVV",
+    "lvos_v2:AZCzuD65",
+    "lvos_v2:yWPaUTDz",
+    "lvvis:00021",
+    "lvvis:00456",
+    "lvvis:01122",
+    "lvvis:01175",
+    "lvvis:01205",
+    "mosev2:03692b14",
+    "mosev2:08ff419c",
+    "mosev2:08m3jj30",
+    "mosev2:0d4feda2",
+    "mosev2:16130bd3",
+    "mosev2:22b64500",
+    "mosev2:25gehhdf",
+    "mosev2:2697f864",
+    "mosev2:2bdb692f",
+    "mosev2:2f477d05",
+    "mosev2:359003f8",
+    "mosev2:37af9ac1",
+    "mosev2:46d140ea",
+    "mosev2:494dd91d",
+    "mosev2:526195de",
+    "mosev2:5r6uxga7",
+    "mosev2:6042d64a",
+    "mosev2:6728528d",
+    "mosev2:68d2b259",
+    "mosev2:6a428397",
+    "mosev2:6aa0b6f2",
+    "mosev2:6d094cd5",
+    "mosev2:6d533759",
+    "mosev2:730bc486",
+    "mosev2:75c34dc5",
+    "mosev2:780e7a99",
+    "mosev2:79af6097",
+    "mosev2:840l0cnz",
+    "mosev2:84j2j8fl",
+    "mosev2:85aa3b0e",
+    "mosev2:87fc565c",
+    "mosev2:8d0d641a",
+    "mosev2:99350a74",
+    "mosev2:b826d642",
+    "mosev2:bb7ee856",
+    "mosev2:bc74c8a2",
+    "mosev2:c0k0eajg",
+    "mosev2:c4f4b2e2",
+    "mosev2:ca619b7f",
+    "mosev2:cdhyb1sm",
+    "mosev2:ddbdfa32",
+    "mosev2:dkcfmv1a",
+    "mosev2:e6348d2c",
+    "mosev2:e7b34ab6",
+    "mosev2:ee059f99",
+    "mosev2:evecyhjz",
+    "mosev2:fac3378e",
+    "mosev2:fcilvpft",
+    "mosev2:i6lof9ef",
+    "mosev2:j6haxwft",
+    "mosev2:js2v1tla",
+    "mosev2:ldkjqdxo",
+    "mosev2:leu252hn",
+    "mosev2:o2p3gnhh",
+    "mosev2:ocw3fc39",
+    "mosev2:oo44ebei",
+    "mosev2:oua9yz53",
+    "mosev2:p8120d2b",
+    "mosev2:rur6zq0f",
+    "mosev2:sidx2gn3",
+    "mosev2:vgasx27o",
+    "mosev2:x4nyfg56",
+    "sav:sav_001/sav_001453",
+    "sav:sav_001/sav_001941",
+    "sav:sav_003/sav_003414",
+    "sav:sav_003/sav_003946",
+    "sav:sav_004/sav_004050",
+    "sav:sav_004/sav_004307",
+    "sav:sav_005/sav_005208",
+    "sav:sav_007/sav_007554",
+    "sav:sav_008/sav_008029",
+    "sav:sav_008/sav_008680",
+    "sav:sav_009/sav_009551",
+    "sav:sav_009/sav_009696",
+    "sav:sav_010/sav_010256",
+    "sav:sav_010/sav_010872",
+    "sav:sav_015/sav_015197",
+    "sav:sav_030/sav_030552",
+    "sav:sav_036/sav_036546",
+    "sav:sav_040/sav_040814",
+    "sav:sav_045/sav_045407",
+    "sav:sav_046/sav_046447",
+    "ua_detrac:MVI_40171",
+    "ua_detrac:MVI_40172",
+    "vidor:0029/5839594215",
+    "vidor:0032/11841873773",
+    "vidor:0048/5839619073",
+    "vidor:1105/8552604535"
+  ],
+  "tier_a_exact_or_same_video": [
+    {
+      "train_recording_key": "burst:Charades/9M48H",
+      "train_dataset": "burst",
+      "train_video": "Charades/9M48H",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:xQZlxhxV",
+      "eval_clips_affected": 2,
+      "severity": "exact_bit_identical_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 1,
+        "cos512": 1.0,
+        "cos512_in": 1.0,
+        "sobel64": 1.0,
+        "sobel64_in": 1.0,
+        "mae512": 0.0,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 5,
+        "train_manifest_v9_mevis_lvis_longsav.json": 5,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "Charades <-> LVOS v2 (512^2 bit-identical mae=0.0)"
+    },
+    {
+      "train_recording_key": "burst:Charades/7P0JX",
+      "train_dataset": "burst",
+      "train_video": "Charades/7P0JX",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:fPXVkKyC",
+      "eval_clips_affected": 1,
+      "severity": "exact_bit_identical_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 1,
+        "cos512": 1.0,
+        "cos512_in": 1.0,
+        "sobel64": 1.0,
+        "sobel64_in": 1.0,
+        "mae512": 0.0,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 7,
+        "train_manifest_v9_mevis_lvis_longsav.json": 7,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "Charades <-> LVOS v2 (512^2 bit-identical mae=0.0)"
+    },
+    {
+      "train_recording_key": "burst:Charades/U08M9",
+      "train_dataset": "burst",
+      "train_video": "Charades/U08M9",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:cdzAjcuN",
+      "eval_clips_affected": 2,
+      "severity": "exact_bit_identical_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 1,
+        "cos512": 1.0,
+        "cos512_in": 1.0,
+        "sobel64": 1.0,
+        "sobel64_in": 1.0,
+        "mae512": 0.0,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "Charades <-> LVOS v2 (512^2 bit-identical mae=0.0)"
+    },
+    {
+      "train_recording_key": "burst:Charades/WJ1GN",
+      "train_dataset": "burst",
+      "train_video": "Charades/WJ1GN",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:M1m4Da5P",
+      "eval_clips_affected": 1,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9779,
+        "cos512_in": 0.9577,
+        "sobel64": 0.954,
+        "sobel64_in": 0.8353,
+        "mae512": 7.23,
+        "min_dh": 2
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 7,
+        "train_manifest_v9_mevis_lvis_longsav.json": 7,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "Charades <-> LVOS v2 (cos512=0.978, sob=0.954)"
+    },
+    {
+      "train_recording_key": "burst:Charades/YXQWH",
+      "train_dataset": "burst",
+      "train_video": "Charades/YXQWH",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:oumJeR9i",
+      "eval_clips_affected": 1,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9388,
+        "cos512_in": 0.9227,
+        "sobel64": 0.9004,
+        "sobel64_in": 0.7964,
+        "mae512": 9.06,
+        "min_dh": 2
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 7,
+        "train_manifest_v9_mevis_lvis_longsav.json": 7,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "Charades <-> LVOS v2 (cos512=0.939, sob=0.900)"
+    },
+    {
+      "train_recording_key": "lasot:cup-20",
+      "train_dataset": "burst",
+      "train_video": "LaSOT/cup-20",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:aFytsETk",
+      "eval_clips_affected": 1,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 1.0,
+        "cos512_in": 1.0,
+        "sobel64": 1.0,
+        "sobel64_in": 1.0,
+        "mae512": 0.07,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "LaSOT/BURST <-> LVOS v2 (cos512=1.000, mae=0.1)"
+    },
+    {
+      "train_recording_key": "lasot:boat-9",
+      "train_dataset": "burst",
+      "train_video": "LaSOT/boat-9",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:rUaDdVmD",
+      "eval_clips_affected": 1,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 1.0,
+        "cos512_in": 1.0,
+        "sobel64": 1.0,
+        "sobel64_in": 0.9999,
+        "mae512": 0.06,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 9,
+        "train_manifest_v9_mevis_lvis_longsav.json": 9,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "LaSOT/BURST <-> LVOS v2 (cos512=1.000, mae=0.1)"
+    },
+    {
+      "train_recording_key": "lasot:pool-17",
+      "train_dataset": "burst",
+      "train_video": "LaSOT/pool-17",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:Q3kk9fuH",
+      "eval_clips_affected": 1,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 1.0,
+        "cos512_in": 1.0,
+        "sobel64": 1.0,
+        "sobel64_in": 0.9999,
+        "mae512": 0.13,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "LaSOT/BURST <-> LVOS v2 (cos512=1.000, mae=0.1)"
+    },
+    {
+      "train_recording_key": "lasot:basketball-11",
+      "train_dataset": "burst",
+      "train_video": "LaSOT/basketball-11",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:Gy1gwYZD",
+      "eval_clips_affected": 1,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9999,
+        "cos512_in": 0.9999,
+        "sobel64": 1.0,
+        "sobel64_in": 1.0,
+        "mae512": 0.41,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "LaSOT/BURST <-> LVOS v2 (cos512=1.000, mae=0.4)"
+    },
+    {
+      "train_recording_key": "lasot:zebra-14",
+      "train_dataset": "burst",
+      "train_video": "LaSOT/zebra-14",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:8lxxCA5h",
+      "eval_clips_affected": 1,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.995,
+        "cos512_in": 0.9901,
+        "sobel64": 0.9907,
+        "sobel64_in": 0.9753,
+        "mae512": 4.22,
+        "min_dh": 1
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "LaSOT/BURST <-> LVOS v2 (cos512=0.995, sob=0.991)"
+    },
+    {
+      "train_recording_key": "lasot:bird-11",
+      "train_dataset": "burst",
+      "train_video": "LaSOT/bird-11",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:Erx5Q6Vf",
+      "eval_clips_affected": 2,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.8865,
+        "cos512_in": 0.8875,
+        "sobel64": 0.7581,
+        "sobel64_in": 0.6657,
+        "mae512": 22.93,
+        "min_dh": 5
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 7,
+        "train_manifest_v9_mevis_lvis_longsav.json": 7,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "LaSOT/BURST <-> LVOS v2 (visually verified peacock/chickens path)"
+    },
+    {
+      "train_recording_key": "dancetrack:dancetrack0039",
+      "train_dataset": "dancetrack",
+      "train_video": "dancetrack0039",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:nfQY35A1",
+      "eval_clips_affected": 1,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9995,
+        "cos512_in": 0.9992,
+        "sobel64": 0.9996,
+        "sobel64_in": 0.9996,
+        "mae512": 0.85,
+        "min_dh": 2
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 12,
+        "train_manifest_v9_mevis_lvis_longsav.json": 12,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "DanceTrack <-> LVOS v2 (cos512=1.000, mae=0.8)"
+    },
+    {
+      "train_recording_key": "dancetrack:dancetrack0072",
+      "train_dataset": "dancetrack",
+      "train_video": "dancetrack0072",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:Q7jVRHO5",
+      "eval_clips_affected": 1,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9227,
+        "cos512_in": 0.9021,
+        "sobel64": 0.7966,
+        "sobel64_in": 0.5514,
+        "mae512": 13.15,
+        "min_dh": 5
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 12,
+        "train_manifest_v9_mevis_lvis_longsav.json": 12,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "DanceTrack <-> LVOS v2 (visually verified Cancun 2021 gymnastics)"
+    },
+    {
+      "train_recording_key": "mosev2:526195de",
+      "train_dataset": "mosev2",
+      "train_video": "526195de",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9998,
+        "cos512_in": 0.9998,
+        "sobel64": 1.0,
+        "sobel64_in": 0.9999,
+        "mae512": 0.92,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 <-> LVOS v2 (994x1920, cos512=1.000, mae=0.9)"
+    },
+    {
+      "train_recording_key": "mosev2:6d094cd5",
+      "train_dataset": "mosev2",
+      "train_video": "6d094cd5",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9998,
+        "cos512_in": 0.9998,
+        "sobel64": 1.0,
+        "sobel64_in": 0.9999,
+        "mae512": 0.92,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 <-> LVOS v2 (994x1920, cos512=1.000, mae=0.9)"
+    },
+    {
+      "train_recording_key": "mosev2:bc74c8a2",
+      "train_dataset": "mosev2",
+      "train_video": "bc74c8a2",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9998,
+        "cos512_in": 0.9998,
+        "sobel64": 1.0,
+        "sobel64_in": 0.9999,
+        "mae512": 0.92,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 (994x1920, cos512=1.000, mae=0.9)"
+    },
+    {
+      "train_recording_key": "mosev2:37af9ac1",
+      "train_dataset": "mosev2",
+      "train_video": "37af9ac1",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9982,
+        "cos512_in": 0.9982,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9999,
+        "mae512": 2.6,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 4,
+        "train_manifest_v9_mevis_lvis_longsav.json": 4,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 (994x1920, cos512=0.998, sob=1.000)"
+    },
+    {
+      "train_recording_key": "mosev2:e6348d2c",
+      "train_dataset": "mosev2",
+      "train_video": "e6348d2c",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9977,
+        "cos512_in": 0.9976,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9998,
+        "mae512": 2.82,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 4,
+        "train_manifest_v9_mevis_lvis_longsav.json": 4,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 (994x1920, cos512=0.998, sob=1.000)"
+    },
+    {
+      "train_recording_key": "mosev2:79af6097",
+      "train_dataset": "mosev2",
+      "train_video": "79af6097",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "same_source_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.819,
+        "cos512_in": 0.8102,
+        "sobel64": 0.8366,
+        "sobel64_in": 0.7341,
+        "mae512": 20.73,
+        "min_dh": 8
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 (994x1920, same ducks/geese pen, sob=0.837)"
+    },
+    {
+      "train_recording_key": "mosev2:99350a74",
+      "train_dataset": "mosev2",
+      "train_video": "99350a74",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "same_source_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.8133,
+        "cos512_in": 0.6703,
+        "sobel64": 0.7914,
+        "sobel64_in": 0.5414,
+        "mae512": 21.08,
+        "min_dh": 9
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 <-> LVOS v2 (994x1920, visually verified same ducks/geese pen)"
+    },
+    {
+      "train_recording_key": "mosev2:c4f4b2e2",
+      "train_dataset": "mosev2",
+      "train_video": "c4f4b2e2",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "same_source_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "cos512": 0.7284,
+        "cos512_in": 0.7169,
+        "sobel64": 0.7042,
+        "sobel64_in": 0.6853,
+        "min_dh": 5
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 (994x1920, visually verified same ducks/geese pen, ch=0.997)"
+    },
+    {
+      "train_recording_key": "mosev2:6d533759",
+      "train_dataset": "mosev2",
+      "train_video": "6d533759",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:bxjTooAn",
+      "eval_clips_affected": 5,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9998,
+        "cos512_in": 0.9998,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9999,
+        "mae512": 0.33,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 (1080x1652, cos512=1.000, mae=0.3)"
+    },
+    {
+      "train_recording_key": "mosev2:75c34dc5",
+      "train_dataset": "mosev2",
+      "train_video": "75c34dc5",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:bxjTooAn",
+      "eval_clips_affected": 5,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9998,
+        "cos512_in": 0.9997,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9998,
+        "mae512": 0.42,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 <-> LVOS v2 (1080x1652, cos512=1.000, mae=0.4)"
+    },
+    {
+      "train_recording_key": "mosev2:fac3378e",
+      "train_dataset": "mosev2",
+      "train_video": "fac3378e",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:bxjTooAn",
+      "eval_clips_affected": 5,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9992,
+        "cos512_in": 0.9992,
+        "sobel64": 0.9997,
+        "sobel64_in": 0.9996,
+        "mae512": 1.13,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 (1080x1652, cos512=0.999, mae=1.1)"
+    },
+    {
+      "train_recording_key": "mosev2:16130bd3",
+      "train_dataset": "mosev2",
+      "train_video": "16130bd3",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:9HEh93ef",
+      "eval_clips_affected": 5,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9996,
+        "cos512_in": 0.9999,
+        "sobel64": 0.9994,
+        "sobel64_in": 0.9999,
+        "mae512": 0.36,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 (1080x1920, cos512=1.000, mae=0.4)"
+    },
+    {
+      "train_recording_key": "mosev2:46d140ea",
+      "train_dataset": "mosev2",
+      "train_video": "46d140ea",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:9HEh93ef",
+      "eval_clips_affected": 5,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9998,
+        "cos512_in": 0.9998,
+        "sobel64": 0.9998,
+        "sobel64_in": 0.9999,
+        "mae512": 0.36,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 <-> LVOS v2 (1080x1920, cos512=1.000, mae=0.4)"
+    },
+    {
+      "train_recording_key": "mosev2:6728528d",
+      "train_dataset": "mosev2",
+      "train_video": "6728528d",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:9HEh93ef",
+      "eval_clips_affected": 5,
+      "severity": "same_source_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9416,
+        "cos512_in": 0.899,
+        "sobel64": 0.9051,
+        "sobel64_in": 0.7672,
+        "mae512": 8.64,
+        "min_dh": 2
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 (1080x1920, cos512=0.942, sob=0.905)"
+    },
+    {
+      "train_recording_key": "mosev2:359003f8",
+      "train_dataset": "mosev2",
+      "train_video": "359003f8",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:UZzAPST3",
+      "eval_clips_affected": 4,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9453,
+        "cos512_in": 0.9492,
+        "sobel64": 0.9899,
+        "sobel64_in": 0.9622,
+        "mae512": 10.56,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 (1080x2336, c64in=0.995, sob=0.990)"
+    },
+    {
+      "train_recording_key": "mosev2:x4nyfg56",
+      "train_dataset": "mosev2",
+      "train_video": "x4nyfg56",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:iq1d8sVh",
+      "eval_clips_affected": 6,
+      "severity": "exact_hflip_cross_dataset",
+      "hflip": true,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9744,
+        "cos512_in": 0.9372,
+        "sobel64": 0.9775,
+        "sobel64_in": 0.9224,
+        "mae512": 3.69,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 HFLIP (1080x1680, cos512=0.974, sob=0.978)"
+    },
+    {
+      "train_recording_key": "mosev2:vgasx27o",
+      "train_dataset": "mosev2",
+      "train_video": "vgasx27o",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:iq1d8sVh",
+      "eval_clips_affected": 6,
+      "severity": "exact_hflip_cross_dataset",
+      "hflip": true,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9464,
+        "cos512_in": 0.8844,
+        "sobel64": 0.9188,
+        "sobel64_in": 0.7969,
+        "mae512": 8.1,
+        "min_dh": 2
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 4,
+        "train_manifest_v9_mevis_lvis_longsav.json": 4,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 HFLIP (1080x1680, cos512=0.946, sob=0.919)"
+    },
+    {
+      "train_recording_key": "mosev2:o2p3gnhh",
+      "train_dataset": "mosev2",
+      "train_video": "o2p3gnhh",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:iq1d8sVh",
+      "eval_clips_affected": 6,
+      "severity": "exact_hflip_cross_dataset",
+      "hflip": true,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9464,
+        "cos512_in": 0.8844,
+        "sobel64": 0.9188,
+        "sobel64_in": 0.7969,
+        "mae512": 8.1,
+        "min_dh": 2
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 HFLIP (1080x1680, cos512=0.946, sob=0.919)"
+    },
+    {
+      "train_recording_key": "mosev2:oo44ebei",
+      "train_dataset": "mosev2",
+      "train_video": "oo44ebei",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:iq1d8sVh",
+      "eval_clips_affected": 6,
+      "severity": "exact_hflip_cross_dataset",
+      "hflip": true,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9118,
+        "cos512_in": 0.8422,
+        "sobel64": 0.9088,
+        "sobel64_in": 0.7839,
+        "mae512": 11.85,
+        "min_dh": 2
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 <-> LVOS v2 HFLIP (1080x1680, visually verified mirrored zoo enclosure)"
+    },
+    {
+      "train_recording_key": "mosev2:08m3jj30",
+      "train_dataset": "mosev2",
+      "train_video": "08m3jj30",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:KUiPgpxl",
+      "eval_clips_affected": 3,
+      "severity": "exact_hflip_cross_dataset",
+      "hflip": true,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9332,
+        "cos512_in": 0.9588,
+        "sobel64": 0.8133,
+        "sobel64_in": 0.8365,
+        "mae512": 11.11,
+        "min_dh": 1
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 <-> LVOS v2 HFLIP (945x1920, visually verified mirrored rabbits/corn bowl)"
+    },
+    {
+      "train_recording_key": "mosev2:6a428397",
+      "train_dataset": "mosev2",
+      "train_video": "6a428397",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e89b1501",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9998,
+        "cos512_in": 0.9998,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9999,
+        "mae512": 0.9,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (cos512=1.000, mae=0.9)"
+    },
+    {
+      "train_recording_key": "mosev2:0d4feda2",
+      "train_dataset": "mosev2",
+      "train_video": "0d4feda2",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:0e7001dd",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9991,
+        "cos512_in": 0.9995,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9999,
+        "mae512": 1.6,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (cos512=0.999, mae=1.6)"
+    },
+    {
+      "train_recording_key": "mosev2:ldkjqdxo",
+      "train_dataset": "mosev2",
+      "train_video": "ldkjqdxo",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:8p4phgwd",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9947,
+        "cos512_in": 0.9943,
+        "sobel64": 0.9998,
+        "sobel64_in": 0.9997,
+        "mae512": 4.15,
+        "min_dh": 2
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (cos512=0.995, sob=1.000)"
+    },
+    {
+      "train_recording_key": "mosev2:08ff419c",
+      "train_dataset": "mosev2",
+      "train_video": "08ff419c",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:db6533a5",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9286,
+        "cos512_in": 0.9015,
+        "sobel64": 0.9577,
+        "sobel64_in": 0.91,
+        "mae512": 10.0,
+        "min_dh": 1
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (544x960, c64in=0.970, sob=0.958)"
+    },
+    {
+      "train_recording_key": "mosev2:6042d64a",
+      "train_dataset": "mosev2",
+      "train_video": "6042d64a",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:a95f0aea",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9998,
+        "cos512_in": 0.9994,
+        "sobel64": 0.9995,
+        "sobel64_in": 0.9995,
+        "mae512": 0.89,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (cos512=1.000, mae=0.9)"
+    },
+    {
+      "train_recording_key": "mosev2:2bdb692f",
+      "train_dataset": "mosev2",
+      "train_video": "2bdb692f",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:a95f0aea",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9997,
+        "cos512_in": 0.9991,
+        "sobel64": 0.9996,
+        "sobel64_in": 0.9992,
+        "mae512": 0.91,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (cos512=1.000, mae=0.9)"
+    },
+    {
+      "train_recording_key": "mosev2:2697f864",
+      "train_dataset": "mosev2",
+      "train_video": "2697f864",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:7981f344",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9992,
+        "cos512_in": 0.9993,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9999,
+        "mae512": 1.11,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (cos512=0.999, mae=1.1)"
+    },
+    {
+      "train_recording_key": "mosev2:ca619b7f",
+      "train_dataset": "mosev2",
+      "train_video": "ca619b7f",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:7981f344",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9991,
+        "cos512_in": 0.9992,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9999,
+        "mae512": 1.16,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (cos512=0.999, mae=1.2)"
+    },
+    {
+      "train_recording_key": "mosev2:ddbdfa32",
+      "train_dataset": "mosev2",
+      "train_video": "ddbdfa32",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:7981f344",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9991,
+        "cos512_in": 0.9992,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9999,
+        "mae512": 1.16,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (cos512=0.999, mae=1.2)"
+    },
+    {
+      "train_recording_key": "mosev2:780e7a99",
+      "train_dataset": "mosev2",
+      "train_video": "780e7a99",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:7981f344",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9991,
+        "cos512_in": 0.9992,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9999,
+        "mae512": 1.17,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (cos512=0.999, mae=1.2)"
+    },
+    {
+      "train_recording_key": "mosev2:p8120d2b",
+      "train_dataset": "mosev2",
+      "train_video": "p8120d2b",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9995,
+        "cos512_in": 0.9996,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9999,
+        "mae512": 0.84,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (cos512=1.000, mae=0.8)"
+    },
+    {
+      "train_recording_key": "mosev2:840l0cnz",
+      "train_dataset": "mosev2",
+      "train_video": "840l0cnz",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "exact_reid_duplicate_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9995,
+        "cos512_in": 0.9996,
+        "sobel64": 0.9999,
+        "sobel64_in": 0.9999,
+        "mae512": 0.84,
+        "min_dh": 0
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 intra-dataset re-ID duplicate (cos512=1.000, mae=0.8)"
+    },
+    {
+      "train_recording_key": "mosev2:oua9yz53",
+      "train_dataset": "mosev2",
+      "train_video": "oua9yz53",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9337,
+        "cos512_in": 0.941,
+        "sobel64": 0.915,
+        "sobel64_in": 0.9285,
+        "mae512": 11.72,
+        "min_dh": 3
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 same fixed street camera slice (cos512=0.934, sob=0.915)"
+    },
+    {
+      "train_recording_key": "mosev2:84j2j8fl",
+      "train_dataset": "mosev2",
+      "train_video": "84j2j8fl",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9459,
+        "cos512_in": 0.9432,
+        "sobel64": 0.9142,
+        "sobel64_in": 0.8993,
+        "mae512": 9.99,
+        "min_dh": 3
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 same fixed street camera slice (cos512=0.946, sob=0.914)"
+    },
+    {
+      "train_recording_key": "mosev2:evecyhjz",
+      "train_dataset": "mosev2",
+      "train_video": "evecyhjz",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9259,
+        "cos512_in": 0.9287,
+        "sobel64": 0.9,
+        "sobel64_in": 0.9046,
+        "mae512": 12.42,
+        "min_dh": 4
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 same fixed street camera slice (cos512=0.926, sob=0.900)"
+    },
+    {
+      "train_recording_key": "mosev2:fcilvpft",
+      "train_dataset": "mosev2",
+      "train_video": "fcilvpft",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.8474,
+        "cos512_in": 0.8348,
+        "sobel64": 0.7333,
+        "sobel64_in": 0.7483,
+        "mae512": 20.41,
+        "min_dh": 5
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 same fixed street camera slice (visually verified)"
+    },
+    {
+      "train_recording_key": "mosev2:5r6uxga7",
+      "train_dataset": "mosev2",
+      "train_video": "5r6uxga7",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.8458,
+        "cos512_in": 0.8232,
+        "sobel64": 0.7206,
+        "sobel64_in": 0.6968,
+        "mae512": 20.66,
+        "min_dh": 5
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 same fixed street camera slice (sob=0.721)"
+    },
+    {
+      "train_recording_key": "mosev2:sidx2gn3",
+      "train_dataset": "mosev2",
+      "train_video": "sidx2gn3",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.8609,
+        "cos512_in": 0.7949,
+        "sobel64": 0.7192,
+        "sobel64_in": 0.6126,
+        "mae512": 19.81,
+        "min_dh": 6
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 same fixed street camera slice (sob=0.719)"
+    },
+    {
+      "train_recording_key": "mosev2:j6haxwft",
+      "train_dataset": "mosev2",
+      "train_video": "j6haxwft",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.84,
+        "cos512_in": 0.8186,
+        "sobel64": 0.7105,
+        "sobel64_in": 0.6883,
+        "mae512": 21.05,
+        "min_dh": 5
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 same fixed street camera slice (sob=0.711)"
+    },
+    {
+      "train_recording_key": "mosev2:js2v1tla",
+      "train_dataset": "mosev2",
+      "train_video": "js2v1tla",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.84,
+        "cos512_in": 0.8186,
+        "sobel64": 0.7105,
+        "sobel64_in": 0.6883,
+        "mae512": 21.05,
+        "min_dh": 5
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 same fixed street camera slice (sob=0.711)"
+    },
+    {
+      "train_recording_key": "mosev2:25gehhdf",
+      "train_dataset": "mosev2",
+      "train_video": "25gehhdf",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.8395,
+        "cos512_in": 0.8169,
+        "sobel64": 0.7091,
+        "sobel64_in": 0.7008,
+        "mae512": 21.13,
+        "min_dh": 5
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 same fixed street camera slice (sob=0.709)"
+    },
+    {
+      "train_recording_key": "mosev2:rur6zq0f",
+      "train_dataset": "mosev2",
+      "train_video": "rur6zq0f",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.8416,
+        "cos512_in": 0.8295,
+        "sobel64": 0.698,
+        "sobel64_in": 0.6936,
+        "mae512": 20.98,
+        "min_dh": 6
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "note": "MOSEv2 same fixed street camera slice (sob=0.698)"
+    },
+    {
+      "train_recording_key": "mosev2:i6lof9ef",
+      "train_dataset": "mosev2",
+      "train_video": "i6lof9ef",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.8402,
+        "cos512_in": 0.8245,
+        "sobel64": 0.6949,
+        "sobel64_in": 0.6725,
+        "mae512": 21.18,
+        "min_dh": 6
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 same fixed street camera slice (sob=0.695)"
+    },
+    {
+      "train_recording_key": "mosev2:dkcfmv1a",
+      "train_dataset": "mosev2",
+      "train_video": "dkcfmv1a",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e65ntk3s",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.8184,
+        "cos512_in": 0.677,
+        "sobel64": 0.6656,
+        "sobel64_in": 0.4983,
+        "mae512": 21.14,
+        "min_dh": 8
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "MOSEv2 same fixed street camera slice (visually verified)"
+    },
+    {
+      "train_recording_key": "lvos_v2:yWPaUTDz",
+      "train_dataset": "lvos_v2",
+      "train_video": "yWPaUTDz",
+      "eval_split": "custom_val",
+      "eval_recording_key": "lasot:skateboard-1",
+      "eval_clips_affected": 1,
+      "severity": "exact_same_video_cross_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9804,
+        "cos512_in": 0.9424,
+        "sobel64": 0.7822,
+        "sobel64_in": 0.6252,
+        "mae512": 5.36,
+        "min_dh": 4
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 6,
+        "train_manifest_v9_mevis_lvis_longsav.json": 6,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "LVOS v2 <-> LaSOT/BURST (cos512=0.980, visually verified skateboarder)"
+    },
+    {
+      "train_recording_key": "lvvis:01122",
+      "train_dataset": "lvvis",
+      "train_video": "01122",
+      "eval_split": "custom_val",
+      "eval_recording_key": "lvvis:02633",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "cos512": 0.7184,
+        "cos512_in": 0.6487,
+        "sobel64": 0.5835,
+        "sobel64_in": 0.4621,
+        "min_dh": 10
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "LVVIS intra-dataset duplicate (visually verified red Koenigsegg supercar)"
+    },
+    {
+      "train_recording_key": "sav:sav_036/sav_036546",
+      "train_dataset": "sav",
+      "train_video": "sav_036/sav_036546",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_012/sav_012758",
+      "eval_clips_affected": 1,
+      "severity": "exact_same_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "n_exact": 0,
+        "cos512": 0.9613,
+        "cos512_in": 0.9809,
+        "sobel64": 0.9888,
+        "sobel64_in": 0.9899,
+        "mae512": 3.98,
+        "min_dh": 1
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "note": "SA-V duplicate source video (visually verified night riverboat, c64in=0.995, sob=0.990)"
+    },
+    {
+      "train_recording_key": "sav:sav_009/sav_009696",
+      "train_dataset": "sav",
+      "train_video": "sav_009/sav_009696",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_003/sav_003653",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "cos512": 0.7805,
+        "cos512_in": 0.7448,
+        "sobel64": 0.7904,
+        "sobel64_in": 0.8449,
+        "min_dh": 7
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "SA-V sibling source video (visually verified mall orange motorcycle, sobin=0.845)"
+    },
+    {
+      "train_recording_key": "sav:sav_008/sav_008029",
+      "train_dataset": "sav",
+      "train_video": "sav_008/sav_008029",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_004/sav_004010",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "cos512": 0.6762,
+        "cos512_in": 0.6977,
+        "sobel64": 0.5115,
+        "sobel64_in": 0.5359,
+        "min_dh": 12
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "SA-V sibling source video (visually verified dance studio class, ch=0.993)"
+    },
+    {
+      "train_recording_key": "sav:sav_030/sav_030552",
+      "train_dataset": "sav",
+      "train_video": "sav_030/sav_030552",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_009/sav_009569",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "orb_inliers": 128,
+        "hsv_cos": 0.9602,
+        "min_dh": 16
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "SA-V sibling source video (visually verified food court pink balloon, ORB inl=128/128)"
+    },
+    {
+      "train_recording_key": "sav:sav_040/sav_040814",
+      "train_dataset": "sav_long",
+      "train_video": "sav_040/sav_040814",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_003/sav_003470",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "orb_inliers": 125,
+        "hsv_cos": 0.9651,
+        "min_dh": 19
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 0,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 3
+      },
+      "note": "SA-V sibling source video (visually verified APPEL FLASH red sign, ORB inl=125/132)"
+    },
+    {
+      "train_recording_key": "sav:sav_046/sav_046447",
+      "train_dataset": "sav_long",
+      "train_video": "sav_046/sav_046447",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_012/sav_012452",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "orb_inliers": 113,
+        "hsv_cos": 0.9645,
+        "min_dh": 12
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 0,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "SA-V sibling source video (visually verified cafe booth/red jacket, ORB inl=113/121)"
+    },
+    {
+      "train_recording_key": "sav:sav_003/sav_003414",
+      "train_dataset": "sav",
+      "train_video": "sav_003/sav_003414",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_004/sav_004268",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "orb_inliers": 82,
+        "hsv_cos": 0.9647,
+        "min_dh": 29
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "SA-V sibling source video (visually verified youth soccer match, ORB inl=82/83)"
+    },
+    {
+      "train_recording_key": "sav:sav_015/sav_015197",
+      "train_dataset": "sav_long",
+      "train_video": "sav_015/sav_015197",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_004/sav_004268",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "orb_inliers": 56,
+        "hsv_cos": 0.9677
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 0,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "SA-V sibling source video (visually verified youth soccer match, ORB inl=56/57)"
+    },
+    {
+      "train_recording_key": "sav:sav_045/sav_045407",
+      "train_dataset": "sav",
+      "train_video": "sav_045/sav_045407",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_011/sav_011916",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "orb_inliers": 51,
+        "hsv_cos": 0.9648,
+        "min_dh": 27
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "SA-V sibling source video (visually verified night intersection Tesla, ORB inl=51/52)"
+    },
+    {
+      "train_recording_key": "sav:sav_001/sav_001941",
+      "train_dataset": "sav",
+      "train_video": "sav_001/sav_001941",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_010/sav_010604",
+      "eval_clips_affected": 2,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "orb_inliers": 24,
+        "hsv_cos": 0.8738
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 5,
+        "train_manifest_v9_mevis_lvis_longsav.json": 5,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "SA-V sibling source video (visually verified same car A-pillar/vent, ORB inl=24/32)"
+    },
+    {
+      "train_recording_key": "sav:sav_010/sav_010256",
+      "train_dataset": "sav_long",
+      "train_video": "sav_010/sav_010256",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_005/sav_005649",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "orb_inliers": 23,
+        "hsv_cos": 0.987
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 0,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "SA-V sibling source video (visually verified border parade ceremony, ORB inl=23/25)"
+    },
+    {
+      "train_recording_key": "sav:sav_010/sav_010872",
+      "train_dataset": "sav",
+      "train_video": "sav_010/sav_010872",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_001/sav_001452",
+      "eval_clips_affected": 1,
+      "severity": "same_source_video_intra_dataset",
+      "hflip": false,
+      "metrics": {
+        "orb_inliers": 20,
+        "hsv_cos": 0.9529
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "note": "SA-V sibling source video (visually verified gym red-fan dance, ORB inl=20/22)"
+    },
+    {
+      "train_recording_key": "lasot:microphone-13",
+      "train_dataset": "burst",
+      "train_video": "LaSOT/microphone-13",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:K3OUeINk",
+      "eval_clips_affected": 1,
+      "severity": "exact_or_near_identical_cross_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "cos": 1.0,
+        "ham": 0,
+        "ncc128": 0.9999,
+        "hp_ncc128": 0.9997
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 9,
+        "train_manifest_v9_mevis_lvis_longsav.json": 9,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:phase2_pixel_hpncc+local_visual",
+      "note": "Confirmed via gb300_frontier_archs ffb06e3 (phase2_pixel_hpncc) + local memmap visual check"
+    },
+    {
+      "train_recording_key": "dancetrack:dancetrack0016",
+      "train_dataset": "dancetrack",
+      "train_video": "dancetrack0016",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:yIss9B20",
+      "eval_clips_affected": 1,
+      "severity": "same_video_cross_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9893
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 10,
+        "train_manifest_v9_mevis_lvis_longsav.json": 10,
+        "train_manifest_v10_t16_longsav.json": 2
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same BTS dance studio video w/ Big Hit logo & 7 dancers (viz_pri_hires.jpg)"
+    },
+    {
+      "train_recording_key": "lvos_v2:26Q5crVV",
+      "train_dataset": "lvos_v2",
+      "train_video": "26Q5crVV",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:raql9H7f",
+      "eval_clips_affected": 3,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9365
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 17,
+        "train_manifest_v9_mevis_lvis_longsav.json": 17,
+        "train_manifest_v10_t16_longsav.json": 3
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same beach gazebo & X-boardwalk drone video (viz_pri_hires.jpg)"
+    },
+    {
+      "train_recording_key": "lvos_v2:AZCzuD65",
+      "train_dataset": "lvos_v2",
+      "train_video": "AZCzuD65",
+      "eval_split": "custom_val",
+      "eval_recording_key": "lvos_v2:9fAADSRD",
+      "eval_clips_affected": 6,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9394
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 21,
+        "train_manifest_v9_mevis_lvis_longsav.json": 21,
+        "train_manifest_v10_t16_longsav.json": 3
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same overhead shot of man in black suit & white helmet on courtyard (grid_0 m03)"
+    },
+    {
+      "train_recording_key": "lvvis:00021",
+      "train_dataset": "lvvis",
+      "train_video": "00021",
+      "eval_split": "custom_val",
+      "eval_recording_key": "lvvis:02340",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9604
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same yellow excavator digging same gravel pit (cval_01 #14)"
+    },
+    {
+      "train_recording_key": "lvvis:00456",
+      "train_dataset": "lvvis",
+      "train_video": "00456",
+      "eval_split": "custom_val",
+      "eval_recording_key": "lvvis:02248",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9599
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same overhead chess tournament stream w/ identical logo (cval_01 #15)"
+    },
+    {
+      "train_recording_key": "lvvis:01175",
+      "train_dataset": "lvvis",
+      "train_video": "01175",
+      "eval_split": "custom_val",
+      "eval_recording_key": "lvvis:02248",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9591
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same overhead chess tournament stream w/ identical logo (cval_02 #16)"
+    },
+    {
+      "train_recording_key": "lvvis:01205",
+      "train_dataset": "lvvis",
+      "train_video": "01205",
+      "eval_split": "custom_val",
+      "eval_recording_key": "lvvis:00692",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.956
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same Goodyear N3A blimp over same green field & treeline (cval_02 #19)"
+    },
+    {
+      "train_recording_key": "mosev2:03692b14",
+      "train_dataset": "mosev2",
+      "train_video": "03692b14",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e53611da",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9654
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same flock of ducks + white car + Chinese doorway (siglip_02_mose_e536.jpg)"
+    },
+    {
+      "train_recording_key": "mosev2:2f477d05",
+      "train_dataset": "mosev2",
+      "train_video": "2f477d05",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "same_video_cross_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9352
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same geese/ducks feeding at round bowl & woven rim (pri_01 #15)"
+    },
+    {
+      "train_recording_key": "mosev2:494dd91d",
+      "train_dataset": "mosev2",
+      "train_video": "494dd91d",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:9HEh93ef",
+      "eval_clips_affected": 5,
+      "severity": "exact_or_near_identical_cross_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "cos": 0.9999,
+        "ham": 0,
+        "ncc128": 0.9999,
+        "hp_ncc128": 0.9987
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:phase2_pixel_hpncc+local_visual",
+      "note": "Confirmed via gb300_frontier_archs ffb06e3 (phase2_pixel_hpncc) + local memmap visual check"
+    },
+    {
+      "train_recording_key": "mosev2:85aa3b0e",
+      "train_dataset": "mosev2",
+      "train_video": "85aa3b0e",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:HYSm91eM",
+      "eval_clips_affected": 10,
+      "severity": "exact_or_near_identical_cross_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "cos": 0.9998,
+        "ham": 0,
+        "ncc128": 0.9998,
+        "hp_ncc128": 0.9989
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:phase2_pixel_hpncc+local_visual",
+      "note": "Confirmed via gb300_frontier_archs ffb06e3 (phase2_pixel_hpncc) + local memmap visual check"
+    },
+    {
+      "train_recording_key": "mosev2:8d0d641a",
+      "train_dataset": "mosev2",
+      "train_video": "8d0d641a",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "same_video_cross_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9488
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same geese/ducks feeding at round bowl & concrete curb (pri_00 #04)"
+    },
+    {
+      "train_recording_key": "mosev2:b826d642",
+      "train_dataset": "mosev2",
+      "train_video": "b826d642",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:e53611da",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.945
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 4,
+        "train_manifest_v9_mevis_lvis_longsav.json": 4,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "3rd MOSEv2 slice of same ducks + doorway recording (grid_0 m02)"
+    },
+    {
+      "train_recording_key": "mosev2:c0k0eajg",
+      "train_dataset": "mosev2",
+      "train_video": "c0k0eajg",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:7ogb2ntv",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9546
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same night street festival w/ blue-lit stairs & white booths (siglip_04_mose_7ogb.jpg)"
+    },
+    {
+      "train_recording_key": "mosev2:cdhyb1sm",
+      "train_dataset": "mosev2",
+      "train_video": "cdhyb1sm",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:ubklxxh0",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9607
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 4,
+        "train_manifest_v9_mevis_lvis_longsav.json": 4,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same lit pedestrian night boulevard & storefronts (viz_cval_hires.jpg)"
+    },
+    {
+      "train_recording_key": "mosev2:e7b34ab6",
+      "train_dataset": "mosev2",
+      "train_video": "e7b34ab6",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "exact_or_near_identical_cross_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "cos": 0.9995,
+        "ham": 0,
+        "ncc128": 0.9999,
+        "hp_ncc128": 0.9996
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:phase2_pixel_hpncc+local_visual",
+      "note": "Confirmed via gb300_frontier_archs ffb06e3 (phase2_pixel_hpncc) + local memmap visual check"
+    },
+    {
+      "train_recording_key": "mosev2:leu252hn",
+      "train_dataset": "mosev2",
+      "train_video": "leu252hn",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:enlil56y",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.97
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same university cafeteria/canteen w/ square columns & bench tables (viz_cval_hires.jpg)"
+    },
+    {
+      "train_recording_key": "mosev2:ocw3fc39",
+      "train_dataset": "mosev2",
+      "train_video": "ocw3fc39",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:enlil56y",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9542
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "3rd MOSEv2 slice of same university canteen (cval_02 #22)"
+    },
+    {
+      "train_recording_key": "sav:sav_001/sav_001453",
+      "train_dataset": "sav",
+      "train_video": "sav_001/sav_001453",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_008/sav_008993",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9655
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same indoor mall hallway w/ green floor arrows (cval_00 #07)"
+    },
+    {
+      "train_recording_key": "sav:sav_003/sav_003946",
+      "train_dataset": "sav",
+      "train_video": "sav_003/sav_003946",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_008/sav_008993",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.975
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same indoor mall hallway w/ green floor arrows & clothing stalls (viz_cval_hires.jpg)"
+    },
+    {
+      "train_recording_key": "sav:sav_004/sav_004050",
+      "train_dataset": "sav",
+      "train_video": "sav_004/sav_004050",
+      "eval_split": "val",
+      "eval_recording_key": "sav:sav_018487",
+      "eval_clips_affected": 2,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.955
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "FIRST SA-V Primary Val leak: exact same orange-white + black-white cats in same weed patch (viz_pri_hires.jpg)"
+    },
+    {
+      "train_recording_key": "sav:sav_004/sav_004307",
+      "train_dataset": "sav",
+      "train_video": "sav_004/sav_004307",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_004/sav_004268",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9613
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same youth soccer match & terracotta houses (viz_cval_hires.jpg)"
+    },
+    {
+      "train_recording_key": "sav:sav_005/sav_005208",
+      "train_dataset": "sav",
+      "train_video": "sav_005/sav_005208",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_000/sav_000742",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9645
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 3,
+        "train_manifest_v9_mevis_lvis_longsav.json": 3,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same roundabout, station wagon, skyline billboards & power lines (viz_cval_hires.jpg)"
+    },
+    {
+      "train_recording_key": "sav:sav_007/sav_007554",
+      "train_dataset": "sav",
+      "train_video": "sav_007/sav_007554",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_005/sav_005056",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.965
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same auditorium w/ maroon metal chairs & patterned ceiling (viz_cval_hires.jpg)"
+    },
+    {
+      "train_recording_key": "sav:sav_008/sav_008680",
+      "train_dataset": "sav",
+      "train_video": "sav_008/sav_008680",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_001/sav_001452",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9657
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same gym red-fan dance performance from balcony (cval_00 #06)"
+    },
+    {
+      "train_recording_key": "sav:sav_009/sav_009551",
+      "train_dataset": "sav",
+      "train_video": "sav_009/sav_009551",
+      "eval_split": "custom_val",
+      "eval_recording_key": "sav:sav_006/sav_006397",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9707
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same supermarket bollards entrance & red ceiling banners (cval_00 #01)"
+    },
+    {
+      "train_recording_key": "ua_detrac:MVI_40171",
+      "train_dataset": "ua_detrac",
+      "train_video": "MVI_40171",
+      "eval_split": "custom_val",
+      "eval_recording_key": "ua_detrac:MVI_40161",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9539
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same UA-DETRAC fixed overpass traffic camera (cval_03 #24)"
+    },
+    {
+      "train_recording_key": "ua_detrac:MVI_40172",
+      "train_dataset": "ua_detrac",
+      "train_video": "MVI_40172",
+      "eval_split": "custom_val",
+      "eval_recording_key": "ua_detrac:MVI_40161",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9572
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 4,
+        "train_manifest_v9_mevis_lvis_longsav.json": 4,
+        "train_manifest_v10_t16_longsav.json": 1
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "exact same UA-DETRAC fixed overpass traffic camera (cval_02 #18)"
+    },
+    {
+      "train_recording_key": "vidor:0029/5839594215",
+      "train_dataset": "vidor",
+      "train_video": "0029/5839594215",
+      "eval_split": "custom_val",
+      "eval_recording_key": "vidor:0009/5839525425",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.947
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "same mountain biker in B&W jersey on same trail, consecutive Flickr IDs (grid_1 m11)"
+    },
+    {
+      "train_recording_key": "vidor:1105/8552604535",
+      "train_dataset": "vidor",
+      "train_video": "1105/8552604535",
+      "eval_split": "custom_val",
+      "eval_recording_key": "vidor:1015/8552588607",
+      "eval_clips_affected": 1,
+      "severity": "same_video_intra_dataset_r2",
+      "hflip": false,
+      "metrics": {
+        "siglip2_cos": 0.9679
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "gb300_ffb06e3:siglip2_visual+local_visual",
+      "note": "same snow hill & girls in purple jacket sledding, consecutive Flickr IDs (siglip_03_vidor_8552.jpg)"
+    },
+    {
+      "train_recording_key": "mosev2:22b64500",
+      "train_dataset": "mosev2",
+      "train_video": "22b64500",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "same_video_mose_cluster_transitive",
+      "hflip": false,
+      "metrics": {
+        "mose_cluster_id": "mose_c0046"
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "hyena_0d45cfb_mose_clusters+local_visual",
+      "note": "MOSEv2 cluster mose_c0046 transitive link to 8d0d641a -> lvos_v2:P7Ql6wAB (same geese/ducks bowl, locally visually verified)"
+    },
+    {
+      "train_recording_key": "mosev2:6aa0b6f2",
+      "train_dataset": "mosev2",
+      "train_video": "6aa0b6f2",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "same_video_mose_cluster_transitive",
+      "hflip": false,
+      "metrics": {
+        "mose_cluster_id": "mose_c0046"
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "hyena_0d45cfb_mose_clusters+local_visual",
+      "note": "MOSEv2 cluster mose_c0046 transitive link to 8d0d641a -> lvos_v2:P7Ql6wAB (same geese/ducks bowl, locally visually verified)"
+    },
+    {
+      "train_recording_key": "mosev2:730bc486",
+      "train_dataset": "mosev2",
+      "train_video": "730bc486",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "same_video_mose_cluster_transitive",
+      "hflip": false,
+      "metrics": {
+        "mose_cluster_id": "mose_c0046"
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "hyena_0d45cfb_mose_clusters+local_visual",
+      "note": "MOSEv2 cluster mose_c0046 transitive link to 8d0d641a -> lvos_v2:P7Ql6wAB (same geese/ducks bowl, locally visually verified)"
+    },
+    {
+      "train_recording_key": "mosev2:87fc565c",
+      "train_dataset": "mosev2",
+      "train_video": "87fc565c",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "same_video_mose_cluster_transitive",
+      "hflip": false,
+      "metrics": {
+        "mose_cluster_id": "mose_c0046"
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "hyena_0d45cfb_mose_clusters+local_visual",
+      "note": "MOSEv2 cluster mose_c0046 transitive link to 8d0d641a -> lvos_v2:P7Ql6wAB (same geese/ducks bowl, locally visually verified)"
+    },
+    {
+      "train_recording_key": "mosev2:bb7ee856",
+      "train_dataset": "mosev2",
+      "train_video": "bb7ee856",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "same_video_mose_cluster_transitive",
+      "hflip": false,
+      "metrics": {
+        "mose_cluster_id": "mose_c0003"
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "hyena_0d45cfb_mose_clusters+local_visual",
+      "note": "MOSEv2 cluster mose_c0003 transitive link to e6348d2c/37af9ac1 -> lvos_v2:P7Ql6wAB (same geese/ducks bowl, locally visually verified)"
+    },
+    {
+      "train_recording_key": "mosev2:ee059f99",
+      "train_dataset": "mosev2",
+      "train_video": "ee059f99",
+      "eval_split": "val",
+      "eval_recording_key": "lvos_v2:P7Ql6wAB",
+      "eval_clips_affected": 10,
+      "severity": "same_video_mose_cluster_transitive",
+      "hflip": false,
+      "metrics": {
+        "mose_cluster_id": "mose_c0003"
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "hyena_0d45cfb_mose_clusters+local_visual",
+      "note": "MOSEv2 cluster mose_c0003 transitive link to e6348d2c/37af9ac1 -> lvos_v2:P7Ql6wAB (same geese/ducks bowl, locally visually verified)"
+    },
+    {
+      "train_recording_key": "mosev2:68d2b259",
+      "train_dataset": "mosev2",
+      "train_video": "68d2b259",
+      "eval_split": "custom_val",
+      "eval_recording_key": "mosev2:a95f0aea",
+      "eval_clips_affected": 1,
+      "severity": "same_video_mose_cluster_transitive",
+      "hflip": false,
+      "metrics": {
+        "mose_cluster_id": "mose_c0110"
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 1,
+        "train_manifest_v9_mevis_lvis_longsav.json": 1,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "hyena_0d45cfb_mose_clusters+local_visual",
+      "note": "MOSEv2 cluster mose_c0110 transitive link to custom_val mosev2:a95f0aea (same dirt mountain-bike ridge trail, locally visually verified)"
+    },
+    {
+      "train_recording_key": "vidor:0048/5839619073",
+      "train_dataset": "vidor",
+      "train_video": "0048/5839619073",
+      "eval_split": "custom_val",
+      "eval_recording_key": "vidor:0009/5839525425",
+      "eval_clips_affected": 1,
+      "severity": "same_session_vidor_flickr_sibling",
+      "hflip": false,
+      "metrics": {
+        "flickr_id_delta": 93648
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "local_vidor_flickr_sweep+local_visual",
+      "note": "VidOR consecutive Flickr upload (delta=93,648; 3rd sibling alongside 0029/5839594215: same mountain-biking group on same forest trail, locally visually verified)"
+    },
+    {
+      "train_recording_key": "vidor:0032/11841873773",
+      "train_dataset": "vidor",
+      "train_video": "0032/11841873773",
+      "eval_split": "custom_val",
+      "eval_recording_key": "vidor:0020/11841865713",
+      "eval_clips_affected": 1,
+      "severity": "same_session_vidor_flickr_sibling",
+      "hflip": false,
+      "metrics": {
+        "flickr_id_delta": 8060
+      },
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 2,
+        "train_manifest_v9_mevis_lvis_longsav.json": 2,
+        "train_manifest_v10_t16_longsav.json": 0
+      },
+      "source": "local_vidor_flickr_sweep+local_visual",
+      "note": "VidOR consecutive Flickr upload (delta=8,060: same newborn baby in identical striped hospital receiving blanket, locally visually verified)"
+    }
+  ],
+  "tier_b_recommended_recording_keys": [
+    "bdd100k_mot:002cd38e-ebe888e1",
+    "bdd100k_mot:002d290d-89d1aea8",
+    "bdd100k_mot:002d290d-89f4e5c0",
+    "bdd100k_mot:002d290d-90f2bab2",
+    "bdd100k_mot:002d290d-fa2a8964",
+    "bdd100k_mot:0035afff-3295dbd6",
+    "bdd100k_mot:004071a4-049b7b85",
+    "bdd100k_mot:004071a4-a45d905f",
+    "bdd100k_mot:004071a4-ef4bf541",
+    "bdd100k_mot:00423717-0ef3c8dc",
+    "bdd100k_mot:00618cec-ef92ac05",
+    "bdd100k_mot:006676e5-0a512e75",
+    "bdd100k_mot:0070bc56-29bcc943",
+    "bdd100k_mot:0070bc56-49cf077c",
+    "bdd100k_mot:0070bc56-7d01076a",
+    "bdd100k_mot:0090c713-683fc99a",
+    "bdd100k_mot:0096bcca-27a61cb3",
+    "bdd100k_mot:0096bcca-369281bd",
+    "bdd100k_mot:0096bcca-42d2702c",
+    "bdd100k_mot:0096bcca-81ffedfc",
+    "bdd100k_mot:0096bcca-a25719cb",
+    "bdd100k_mot:0096bcca-bfb5ea6c",
+    "bdd100k_mot:0096bcca-c2027ec4",
+    "bdd100k_mot:00a1176f-0652080e",
+    "bdd100k_mot:00ce8219-12c6d905",
+    "bdd100k_mot:00d9e313-038310a2",
+    "bdd100k_mot:00d9e313-7d75bb18",
+    "bdd100k_mot:0128cdde-ba330f54",
+    "bdd100k_mot:0128cdde-ea132b68",
+    "bdd100k_mot:012a9c41-69222e1b",
+    "bdd100k_mot:012a9c41-9423165c",
+    "bdd100k_mot:012a9c41-cef5b320",
+    "bdd100k_mot:012a9c41-edad898c",
+    "bdd100k_mot:01460ec4-0233fef9",
+    "bdd100k_mot:01460ec4-41af799a",
+    "bdd100k_mot:01460ec4-522da2d6",
+    "bdd100k_mot:01460ec4-a1d65b66",
+    "bdd100k_mot:01460ec4-ae03e419",
+    "bdd100k_mot:01460ec4-b50591be",
+    "bdd100k_mot:01c2e726-c3a655b2",
+    "bdd100k_mot:0204aad7-05dbee41",
+    "bdd100k_mot:0204aad7-8ad8ba92",
+    "bdd100k_mot:0204aad7-ce83492d",
+    "bdd100k_mot:0204aad7-eeb13c43",
+    "bdd100k_mot:0232c9f2-2ca912f6",
+    "bdd100k_mot:0232c9f2-6903da96",
+    "bdd100k_mot:025022b5-797676cf",
+    "bdd100k_mot:02522f64-aec09204",
+    "bdd100k_mot:0263b4e2-dcbc1fb8",
+    "bdd100k_mot:02b7b9ee-4cd88e31",
+    "bdd100k_mot:02b7b9ee-7d7a2e00",
+    "bdd100k_mot:02b7b9ee-a76d996e",
+    "bdd100k_mot:02cc2722-4d53046c",
+    "bdd100k_mot:02ef72c1-00a6439d",
+    "bdd100k_mot:02ef72c1-00ab3007",
+    "bdd100k_mot:02ef72c1-0baf95e4",
+    "bdd100k_mot:02ef72c1-4af36cad",
+    "bdd100k_mot:02ef72c1-8e54f4c6",
+    "bdd100k_mot:02ef72c1-950d6851",
+    "bdd100k_mot:02ef72c1-a35e37df",
+    "bdd100k_mot:02ef72c1-d2001149",
+    "bdd100k_mot:02ef72c1-e5409f23",
+    "bdd100k_mot:032164cf-22727d65",
+    "bdd100k_mot:032164cf-74b5fbda",
+    "bdd100k_mot:032164cf-79aca73b",
+    "bdd100k_mot:032164cf-fd9cc046",
+    "bdd100k_mot:03626025-35d58c07",
+    "bdd100k_mot:03626025-6e619fb2",
+    "bdd100k_mot:03626025-dbda4490",
+    "bdd100k_mot:03866c0e-2a861ef2",
+    "bdd100k_mot:03afe274-4135849f",
+    "bdd100k_mot:03afe274-e6c2f6f8",
+    "bdd100k_mot:03d0bae7-9627a648",
+    "bdd100k_mot:03d75135-70681f68",
+    "bdd100k_mot:03d75135-83a7f6a0",
+    "bdd100k_mot:03d75135-9aa0cdd3",
+    "bdd100k_mot:03d75135-9e03be91",
+    "bdd100k_mot:03d75135-d72b88f4",
+    "burst:Charades/3N1I2",
+    "burst:Charades/BI6Y4",
+    "burst:Charades/CYLQ0",
+    "burst:Charades/E8468",
+    "burst:Charades/GL2JW",
+    "burst:Charades/HSKVH",
+    "burst:Charades/JMPKP",
+    "burst:Charades/KPHP5",
+    "burst:Charades/LHTSI",
+    "burst:Charades/MZ9X7",
+    "burst:Charades/O8DER",
+    "burst:Charades/PJUM0",
+    "burst:Charades/Z6HEA",
+    "droid:CLVR/CLVR_236539bc_2023-05-09-01h-19m-51s",
+    "droid:CLVR/CLVR_236539bc_2023-05-09-01h-44m-22s",
+    "droid:CLVR/CLVR_236539bc_2023-05-09-01h-47m-54s",
+    "droid:CLVR/CLVR_236539bc_2023-05-09-01h-55m-07s",
+    "droid:CLVR/CLVR_236539bc_2023-05-09-02h-05m-09s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-17h-36m-20s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-06m-18s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-30m-55s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-48m-50s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-01m-18s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-29m-17s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-30m-39s",
+    "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-04m-08s",
+    "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-08m-29s",
+    "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-11m-01s",
+    "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-14m-01s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-14h-00m-49s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-14h-01m-25s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-16h-28m-44s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-17h-15m-48s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-01m-22s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-01m-57s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-10m-08s",
+    "droid:WEIRD/WEIRD_30c3da59_2023-11-13-18h-16m-02s",
+    "droid:WEIRD/WEIRD_30c3da59_2023-11-13-18h-18m-12s",
+    "droid:WEIRD/WEIRD_30c3da59_2023-11-13-19h-51m-04s",
+    "droid:WEIRD/WEIRD_30c3da59_2023-11-13-20h-02m-20s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-00m-40s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-03m-34s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-16m-30s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-24m-54s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-26m-04s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-27m-34s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-30m-18s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-34m-01s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-37m-15s",
+    "imageomics_4k_drones:KABR-raw-videos/20_01_2023_session_4/DJI_0150.MP4",
+    "imageomics_4k_drones:thewilds_drones/20250703_parrotanafi_2/video_files/VID_003.MP4",
+    "lasot:microphone-12"
+  ],
+  "tier_b_recording_keys": [
+    "bdd100k_mot:002cd38e-ebe888e1",
+    "bdd100k_mot:002d290d-89d1aea8",
+    "bdd100k_mot:002d290d-89f4e5c0",
+    "bdd100k_mot:002d290d-90f2bab2",
+    "bdd100k_mot:002d290d-fa2a8964",
+    "bdd100k_mot:0035afff-3295dbd6",
+    "bdd100k_mot:004071a4-049b7b85",
+    "bdd100k_mot:004071a4-a45d905f",
+    "bdd100k_mot:004071a4-ef4bf541",
+    "bdd100k_mot:00423717-0ef3c8dc",
+    "bdd100k_mot:00618cec-ef92ac05",
+    "bdd100k_mot:006676e5-0a512e75",
+    "bdd100k_mot:0070bc56-29bcc943",
+    "bdd100k_mot:0070bc56-49cf077c",
+    "bdd100k_mot:0070bc56-7d01076a",
+    "bdd100k_mot:0090c713-683fc99a",
+    "bdd100k_mot:0096bcca-27a61cb3",
+    "bdd100k_mot:0096bcca-369281bd",
+    "bdd100k_mot:0096bcca-42d2702c",
+    "bdd100k_mot:0096bcca-81ffedfc",
+    "bdd100k_mot:0096bcca-a25719cb",
+    "bdd100k_mot:0096bcca-bfb5ea6c",
+    "bdd100k_mot:0096bcca-c2027ec4",
+    "bdd100k_mot:00a1176f-0652080e",
+    "bdd100k_mot:00ce8219-12c6d905",
+    "bdd100k_mot:00d9e313-038310a2",
+    "bdd100k_mot:00d9e313-7d75bb18",
+    "bdd100k_mot:0128cdde-ba330f54",
+    "bdd100k_mot:0128cdde-ea132b68",
+    "bdd100k_mot:012a9c41-69222e1b",
+    "bdd100k_mot:012a9c41-9423165c",
+    "bdd100k_mot:012a9c41-cef5b320",
+    "bdd100k_mot:012a9c41-edad898c",
+    "bdd100k_mot:01460ec4-0233fef9",
+    "bdd100k_mot:01460ec4-41af799a",
+    "bdd100k_mot:01460ec4-522da2d6",
+    "bdd100k_mot:01460ec4-a1d65b66",
+    "bdd100k_mot:01460ec4-ae03e419",
+    "bdd100k_mot:01460ec4-b50591be",
+    "bdd100k_mot:01c2e726-c3a655b2",
+    "bdd100k_mot:0204aad7-05dbee41",
+    "bdd100k_mot:0204aad7-8ad8ba92",
+    "bdd100k_mot:0204aad7-ce83492d",
+    "bdd100k_mot:0204aad7-eeb13c43",
+    "bdd100k_mot:0232c9f2-2ca912f6",
+    "bdd100k_mot:0232c9f2-6903da96",
+    "bdd100k_mot:025022b5-797676cf",
+    "bdd100k_mot:02522f64-aec09204",
+    "bdd100k_mot:0263b4e2-dcbc1fb8",
+    "bdd100k_mot:02b7b9ee-4cd88e31",
+    "bdd100k_mot:02b7b9ee-7d7a2e00",
+    "bdd100k_mot:02b7b9ee-a76d996e",
+    "bdd100k_mot:02cc2722-4d53046c",
+    "bdd100k_mot:02ef72c1-00a6439d",
+    "bdd100k_mot:02ef72c1-00ab3007",
+    "bdd100k_mot:02ef72c1-0baf95e4",
+    "bdd100k_mot:02ef72c1-4af36cad",
+    "bdd100k_mot:02ef72c1-8e54f4c6",
+    "bdd100k_mot:02ef72c1-950d6851",
+    "bdd100k_mot:02ef72c1-a35e37df",
+    "bdd100k_mot:02ef72c1-d2001149",
+    "bdd100k_mot:02ef72c1-e5409f23",
+    "bdd100k_mot:032164cf-22727d65",
+    "bdd100k_mot:032164cf-74b5fbda",
+    "bdd100k_mot:032164cf-79aca73b",
+    "bdd100k_mot:032164cf-fd9cc046",
+    "bdd100k_mot:03626025-35d58c07",
+    "bdd100k_mot:03626025-6e619fb2",
+    "bdd100k_mot:03626025-dbda4490",
+    "bdd100k_mot:03866c0e-2a861ef2",
+    "bdd100k_mot:03afe274-4135849f",
+    "bdd100k_mot:03afe274-e6c2f6f8",
+    "bdd100k_mot:03d0bae7-9627a648",
+    "bdd100k_mot:03d75135-70681f68",
+    "bdd100k_mot:03d75135-83a7f6a0",
+    "bdd100k_mot:03d75135-9aa0cdd3",
+    "bdd100k_mot:03d75135-9e03be91",
+    "bdd100k_mot:03d75135-d72b88f4",
+    "burst:Charades/3N1I2",
+    "burst:Charades/BI6Y4",
+    "burst:Charades/CYLQ0",
+    "burst:Charades/E8468",
+    "burst:Charades/GL2JW",
+    "burst:Charades/HSKVH",
+    "burst:Charades/JMPKP",
+    "burst:Charades/KPHP5",
+    "burst:Charades/LHTSI",
+    "burst:Charades/MZ9X7",
+    "burst:Charades/O8DER",
+    "burst:Charades/PJUM0",
+    "burst:Charades/Z6HEA",
+    "droid:CLVR/CLVR_236539bc_2023-05-09-01h-19m-51s",
+    "droid:CLVR/CLVR_236539bc_2023-05-09-01h-44m-22s",
+    "droid:CLVR/CLVR_236539bc_2023-05-09-01h-47m-54s",
+    "droid:CLVR/CLVR_236539bc_2023-05-09-01h-55m-07s",
+    "droid:CLVR/CLVR_236539bc_2023-05-09-02h-05m-09s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-17h-36m-20s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-06m-18s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-30m-55s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-48m-50s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-01m-18s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-29m-17s",
+    "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-30m-39s",
+    "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-04m-08s",
+    "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-08m-29s",
+    "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-11m-01s",
+    "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-14m-01s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-14h-00m-49s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-14h-01m-25s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-16h-28m-44s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-17h-15m-48s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-01m-22s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-01m-57s",
+    "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-10m-08s",
+    "droid:WEIRD/WEIRD_30c3da59_2023-11-13-18h-16m-02s",
+    "droid:WEIRD/WEIRD_30c3da59_2023-11-13-18h-18m-12s",
+    "droid:WEIRD/WEIRD_30c3da59_2023-11-13-19h-51m-04s",
+    "droid:WEIRD/WEIRD_30c3da59_2023-11-13-20h-02m-20s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-00m-40s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-03m-34s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-16m-30s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-24m-54s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-26m-04s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-27m-34s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-30m-18s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-34m-01s",
+    "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-37m-15s",
+    "imageomics_4k_drones:KABR-raw-videos/20_01_2023_session_4/DJI_0150.MP4",
+    "imageomics_4k_drones:thewilds_drones/20250703_parrotanafi_2/video_files/VID_003.MP4",
+    "lasot:microphone-12",
+    "physicalai_manip:kitchen/close_cabinet_episode_000000",
+    "physicalai_manip:kitchen/close_cabinet_episode_000001",
+    "physicalai_manip:kitchen/close_cabinet_episode_000002",
+    "physicalai_manip:kitchen/close_cabinet_episode_000004",
+    "physicalai_manip:kitchen/close_cabinet_episode_000005",
+    "physicalai_manip:kitchen/close_cabinet_episode_000006",
+    "physicalai_manip:kitchen/close_cabinet_episode_000008",
+    "physicalai_manip:kitchen/close_dishwasher_episode_000000",
+    "physicalai_manip:kitchen/close_dishwasher_episode_000003",
+    "physicalai_manip:kitchen/close_dishwasher_episode_000006",
+    "physicalai_manip:kitchen/close_dishwasher_episode_000007",
+    "physicalai_manip:kitchen/close_dishwasher_episode_000009",
+    "physicalai_manip:kitchen/close_drawer_episode_000000",
+    "physicalai_manip:kitchen/close_drawer_episode_000001",
+    "physicalai_manip:kitchen/close_drawer_episode_000002",
+    "physicalai_manip:kitchen/close_drawer_episode_000003",
+    "physicalai_manip:kitchen/close_drawer_episode_000004",
+    "physicalai_manip:kitchen/close_drawer_episode_000005",
+    "physicalai_manip:kitchen/close_drawer_episode_000006",
+    "physicalai_manip:kitchen/close_drawer_episode_000008",
+    "physicalai_manip:kitchen/close_drawer_episode_000009",
+    "physicalai_manip:kitchen/close_fridge_episode_000001",
+    "physicalai_manip:kitchen/close_fridge_episode_000002",
+    "physicalai_manip:kitchen/close_fridge_episode_000003",
+    "physicalai_manip:kitchen/close_fridge_episode_000004",
+    "physicalai_manip:kitchen/close_fridge_episode_000005",
+    "physicalai_manip:kitchen/close_fridge_episode_000006",
+    "physicalai_manip:kitchen/close_fridge_episode_000007",
+    "physicalai_manip:kitchen/close_fridge_episode_000008",
+    "physicalai_manip:kitchen/close_fridge_episode_000009",
+    "physicalai_manip:kitchen/open_cabinet_episode_000001",
+    "physicalai_manip:kitchen/open_cabinet_episode_000002",
+    "physicalai_manip:kitchen/open_cabinet_episode_000005",
+    "physicalai_manip:kitchen/open_cabinet_episode_000006",
+    "physicalai_manip:kitchen/open_cabinet_episode_000009",
+    "physicalai_manip:kitchen/open_dishwasher_episode_000005",
+    "physicalai_manip:kitchen/open_dishwasher_episode_000007",
+    "physicalai_manip:kitchen/open_dishwasher_episode_000009",
+    "physicalai_manip:kitchen/open_drawer_episode_000000",
+    "physicalai_manip:kitchen/open_drawer_episode_000004",
+    "physicalai_manip:kitchen/open_drawer_episode_000005",
+    "physicalai_manip:kitchen/open_drawer_episode_000007",
+    "physicalai_manip:kitchen/open_fridge_episode_000000",
+    "physicalai_manip:kitchen/open_fridge_episode_000001",
+    "physicalai_manip:kitchen/open_fridge_episode_000002",
+    "physicalai_manip:kitchen/open_fridge_episode_000003",
+    "physicalai_manip:kitchen/open_fridge_episode_000004",
+    "physicalai_manip:kitchen/open_fridge_episode_000007",
+    "physicalai_manip:kitchen/open_fridge_episode_000008"
+  ],
+  "tier_b_same_rig_or_session": {
+    "drone_flight_folder": {
+      "eval_split": "custom_val",
+      "num_shared_groups": 2,
+      "num_train_recording_keys": 2,
+      "num_eval_recording_keys": 2,
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 5,
+        "train_manifest_v9_mevis_lvis_longsav.json": 5,
+        "train_manifest_v10_t16_longsav.json": 4
+      },
+      "train_recording_keys": [
+        "imageomics_4k_drones:KABR-raw-videos/20_01_2023_session_4/DJI_0150.MP4",
+        "imageomics_4k_drones:thewilds_drones/20250703_parrotanafi_2/video_files/VID_003.MP4"
+      ],
+      "eval_recording_keys": [
+        "imageomics_4k_drones:KABR-raw-videos/20_01_2023_session_4/DJI_0153.MP4",
+        "imageomics_4k_drones:thewilds_drones/20250703_parrotanafi_2/video_files/VID_002_trimmed.mp4"
+      ],
+      "groups": [
+        {
+          "group": "kabr-raw-videos/20_01_2023_session_4",
+          "train_keys": [
+            "imageomics_4k_drones:KABR-raw-videos/20_01_2023_session_4/DJI_0150.MP4"
+          ],
+          "eval_keys": [
+            "imageomics_4k_drones:KABR-raw-videos/20_01_2023_session_4/DJI_0153.MP4"
+          ]
+        },
+        {
+          "group": "thewilds_drones/20250703_parrotanafi_2/video_files",
+          "train_keys": [
+            "imageomics_4k_drones:thewilds_drones/20250703_parrotanafi_2/video_files/VID_003.MP4"
+          ],
+          "eval_keys": [
+            "imageomics_4k_drones:thewilds_drones/20250703_parrotanafi_2/video_files/VID_002_trimmed.mp4"
+          ]
+        }
+      ]
+    },
+    "droid_lab_rig_day": {
+      "eval_split": "custom_val",
+      "num_shared_groups": 6,
+      "num_train_recording_keys": 36,
+      "num_eval_recording_keys": 7,
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 84,
+        "train_manifest_v9_mevis_lvis_longsav.json": 84,
+        "train_manifest_v10_t16_longsav.json": 13
+      },
+      "train_recording_keys": [
+        "droid:CLVR/CLVR_236539bc_2023-05-09-01h-19m-51s",
+        "droid:CLVR/CLVR_236539bc_2023-05-09-01h-44m-22s",
+        "droid:CLVR/CLVR_236539bc_2023-05-09-01h-47m-54s",
+        "droid:CLVR/CLVR_236539bc_2023-05-09-01h-55m-07s",
+        "droid:CLVR/CLVR_236539bc_2023-05-09-02h-05m-09s",
+        "droid:IPRL/IPRL_7790ec0a_2023-04-19-17h-36m-20s",
+        "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-06m-18s",
+        "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-30m-55s",
+        "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-48m-50s",
+        "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-01m-18s",
+        "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-29m-17s",
+        "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-30m-39s",
+        "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-04m-08s",
+        "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-08m-29s",
+        "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-11m-01s",
+        "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-14m-01s",
+        "droid:RAD/RAD_c6cf6b42_2023-08-31-14h-00m-49s",
+        "droid:RAD/RAD_c6cf6b42_2023-08-31-14h-01m-25s",
+        "droid:RAD/RAD_c6cf6b42_2023-08-31-16h-28m-44s",
+        "droid:RAD/RAD_c6cf6b42_2023-08-31-17h-15m-48s",
+        "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-01m-22s",
+        "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-01m-57s",
+        "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-10m-08s",
+        "droid:WEIRD/WEIRD_30c3da59_2023-11-13-18h-16m-02s",
+        "droid:WEIRD/WEIRD_30c3da59_2023-11-13-18h-18m-12s",
+        "droid:WEIRD/WEIRD_30c3da59_2023-11-13-19h-51m-04s",
+        "droid:WEIRD/WEIRD_30c3da59_2023-11-13-20h-02m-20s",
+        "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-00m-40s",
+        "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-03m-34s",
+        "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-16m-30s",
+        "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-24m-54s",
+        "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-26m-04s",
+        "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-27m-34s",
+        "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-30m-18s",
+        "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-34m-01s",
+        "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-37m-15s"
+      ],
+      "eval_recording_keys": [
+        "droid:CLVR/CLVR_236539bc_2023-05-09-01h-35m-52s",
+        "droid:CLVR/CLVR_236539bc_2023-05-09-02h-06m-48s",
+        "droid:IPRL/IPRL_7790ec0a_2023-04-19-17h-53m-26s",
+        "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-21m-51s",
+        "droid:RAD/RAD_c6cf6b42_2023-08-31-17h-58m-57s",
+        "droid:WEIRD/WEIRD_30c3da59_2023-11-13-19h-53m-36s",
+        "droid:WEIRD/WEIRD_5a211037_2023-11-20-20h-50m-55s"
+      ],
+      "groups": [
+        {
+          "group": "clvr/clvr_236539bc_2023-05-09",
+          "train_keys": [
+            "droid:CLVR/CLVR_236539bc_2023-05-09-01h-19m-51s",
+            "droid:CLVR/CLVR_236539bc_2023-05-09-01h-44m-22s",
+            "droid:CLVR/CLVR_236539bc_2023-05-09-01h-47m-54s",
+            "droid:CLVR/CLVR_236539bc_2023-05-09-01h-55m-07s",
+            "droid:CLVR/CLVR_236539bc_2023-05-09-02h-05m-09s"
+          ],
+          "eval_keys": [
+            "droid:CLVR/CLVR_236539bc_2023-05-09-01h-35m-52s",
+            "droid:CLVR/CLVR_236539bc_2023-05-09-02h-06m-48s"
+          ]
+        },
+        {
+          "group": "iprl/iprl_7790ec0a_2023-04-19",
+          "train_keys": [
+            "droid:IPRL/IPRL_7790ec0a_2023-04-19-17h-36m-20s",
+            "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-06m-18s",
+            "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-30m-55s",
+            "droid:IPRL/IPRL_7790ec0a_2023-04-19-18h-48m-50s",
+            "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-01m-18s",
+            "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-29m-17s",
+            "droid:IPRL/IPRL_7790ec0a_2023-04-19-19h-30m-39s"
+          ],
+          "eval_keys": [
+            "droid:IPRL/IPRL_7790ec0a_2023-04-19-17h-53m-26s"
+          ]
+        },
+        {
+          "group": "iprl/iprl_w026bb9b_2023-04-20",
+          "train_keys": [
+            "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-04m-08s",
+            "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-08m-29s",
+            "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-11m-01s",
+            "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-14m-01s"
+          ],
+          "eval_keys": [
+            "droid:IPRL/IPRL_w026bb9b_2023-04-20-23h-21m-51s"
+          ]
+        },
+        {
+          "group": "rad/rad_c6cf6b42_2023-08-31",
+          "train_keys": [
+            "droid:RAD/RAD_c6cf6b42_2023-08-31-14h-00m-49s",
+            "droid:RAD/RAD_c6cf6b42_2023-08-31-14h-01m-25s",
+            "droid:RAD/RAD_c6cf6b42_2023-08-31-16h-28m-44s",
+            "droid:RAD/RAD_c6cf6b42_2023-08-31-17h-15m-48s",
+            "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-01m-22s",
+            "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-01m-57s",
+            "droid:RAD/RAD_c6cf6b42_2023-08-31-18h-10m-08s"
+          ],
+          "eval_keys": [
+            "droid:RAD/RAD_c6cf6b42_2023-08-31-17h-58m-57s"
+          ]
+        },
+        {
+          "group": "weird/weird_30c3da59_2023-11-13",
+          "train_keys": [
+            "droid:WEIRD/WEIRD_30c3da59_2023-11-13-18h-16m-02s",
+            "droid:WEIRD/WEIRD_30c3da59_2023-11-13-18h-18m-12s",
+            "droid:WEIRD/WEIRD_30c3da59_2023-11-13-19h-51m-04s",
+            "droid:WEIRD/WEIRD_30c3da59_2023-11-13-20h-02m-20s"
+          ],
+          "eval_keys": [
+            "droid:WEIRD/WEIRD_30c3da59_2023-11-13-19h-53m-36s"
+          ]
+        },
+        {
+          "group": "weird/weird_5a211037_2023-11-20",
+          "train_keys": [
+            "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-00m-40s",
+            "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-03m-34s",
+            "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-16m-30s",
+            "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-24m-54s",
+            "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-26m-04s",
+            "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-27m-34s",
+            "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-30m-18s",
+            "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-34m-01s",
+            "droid:WEIRD/WEIRD_5a211037_2023-11-20-21h-37m-15s"
+          ],
+          "eval_keys": [
+            "droid:WEIRD/WEIRD_5a211037_2023-11-20-20h-50m-55s"
+          ]
+        }
+      ]
+    },
+    "bdd100k_ride_prefix": {
+      "eval_split": "custom_val",
+      "num_shared_groups": 31,
+      "num_train_recording_keys": 78,
+      "num_eval_recording_keys": 36,
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 302,
+        "train_manifest_v9_mevis_lvis_longsav.json": 302,
+        "train_manifest_v10_t16_longsav.json": 45
+      },
+      "train_recording_keys": [
+        "bdd100k_mot:002cd38e-ebe888e1",
+        "bdd100k_mot:002d290d-89d1aea8",
+        "bdd100k_mot:002d290d-89f4e5c0",
+        "bdd100k_mot:002d290d-90f2bab2",
+        "bdd100k_mot:002d290d-fa2a8964",
+        "bdd100k_mot:0035afff-3295dbd6",
+        "bdd100k_mot:004071a4-049b7b85",
+        "bdd100k_mot:004071a4-a45d905f",
+        "bdd100k_mot:004071a4-ef4bf541",
+        "bdd100k_mot:00423717-0ef3c8dc",
+        "bdd100k_mot:00618cec-ef92ac05",
+        "bdd100k_mot:006676e5-0a512e75",
+        "bdd100k_mot:0070bc56-29bcc943",
+        "bdd100k_mot:0070bc56-49cf077c",
+        "bdd100k_mot:0070bc56-7d01076a",
+        "bdd100k_mot:0090c713-683fc99a",
+        "bdd100k_mot:0096bcca-27a61cb3",
+        "bdd100k_mot:0096bcca-369281bd",
+        "bdd100k_mot:0096bcca-42d2702c",
+        "bdd100k_mot:0096bcca-81ffedfc",
+        "bdd100k_mot:0096bcca-a25719cb",
+        "bdd100k_mot:0096bcca-bfb5ea6c",
+        "bdd100k_mot:0096bcca-c2027ec4",
+        "bdd100k_mot:00a1176f-0652080e",
+        "bdd100k_mot:00ce8219-12c6d905",
+        "bdd100k_mot:00d9e313-038310a2",
+        "bdd100k_mot:00d9e313-7d75bb18",
+        "bdd100k_mot:0128cdde-ba330f54",
+        "bdd100k_mot:0128cdde-ea132b68",
+        "bdd100k_mot:012a9c41-69222e1b",
+        "bdd100k_mot:012a9c41-9423165c",
+        "bdd100k_mot:012a9c41-cef5b320",
+        "bdd100k_mot:012a9c41-edad898c",
+        "bdd100k_mot:01460ec4-0233fef9",
+        "bdd100k_mot:01460ec4-41af799a",
+        "bdd100k_mot:01460ec4-522da2d6",
+        "bdd100k_mot:01460ec4-a1d65b66",
+        "bdd100k_mot:01460ec4-ae03e419",
+        "bdd100k_mot:01460ec4-b50591be",
+        "bdd100k_mot:01c2e726-c3a655b2",
+        "bdd100k_mot:0204aad7-05dbee41",
+        "bdd100k_mot:0204aad7-8ad8ba92",
+        "bdd100k_mot:0204aad7-ce83492d",
+        "bdd100k_mot:0204aad7-eeb13c43",
+        "bdd100k_mot:0232c9f2-2ca912f6",
+        "bdd100k_mot:0232c9f2-6903da96",
+        "bdd100k_mot:025022b5-797676cf",
+        "bdd100k_mot:02522f64-aec09204",
+        "bdd100k_mot:0263b4e2-dcbc1fb8",
+        "bdd100k_mot:02b7b9ee-4cd88e31",
+        "bdd100k_mot:02b7b9ee-7d7a2e00",
+        "bdd100k_mot:02b7b9ee-a76d996e",
+        "bdd100k_mot:02cc2722-4d53046c",
+        "bdd100k_mot:02ef72c1-00a6439d",
+        "bdd100k_mot:02ef72c1-00ab3007",
+        "bdd100k_mot:02ef72c1-0baf95e4",
+        "bdd100k_mot:02ef72c1-4af36cad",
+        "bdd100k_mot:02ef72c1-8e54f4c6",
+        "bdd100k_mot:02ef72c1-950d6851",
+        "bdd100k_mot:02ef72c1-a35e37df",
+        "bdd100k_mot:02ef72c1-d2001149",
+        "bdd100k_mot:02ef72c1-e5409f23",
+        "bdd100k_mot:032164cf-22727d65",
+        "bdd100k_mot:032164cf-74b5fbda",
+        "bdd100k_mot:032164cf-79aca73b",
+        "bdd100k_mot:032164cf-fd9cc046",
+        "bdd100k_mot:03626025-35d58c07",
+        "bdd100k_mot:03626025-6e619fb2",
+        "bdd100k_mot:03626025-dbda4490",
+        "bdd100k_mot:03866c0e-2a861ef2",
+        "bdd100k_mot:03afe274-4135849f",
+        "bdd100k_mot:03afe274-e6c2f6f8",
+        "bdd100k_mot:03d0bae7-9627a648",
+        "bdd100k_mot:03d75135-70681f68",
+        "bdd100k_mot:03d75135-83a7f6a0",
+        "bdd100k_mot:03d75135-9aa0cdd3",
+        "bdd100k_mot:03d75135-9e03be91",
+        "bdd100k_mot:03d75135-d72b88f4"
+      ],
+      "eval_recording_keys": [
+        "bdd100k_mot:002cd38e-c7defded",
+        "bdd100k_mot:002d290d-01969e7d",
+        "bdd100k_mot:002d290d-f9108a13",
+        "bdd100k_mot:0035afff-572b2d4e",
+        "bdd100k_mot:004071a4-4e8a363a",
+        "bdd100k_mot:00423717-eba4da41",
+        "bdd100k_mot:00618cec-a7f7e470",
+        "bdd100k_mot:006676e5-624162a7",
+        "bdd100k_mot:0070bc56-8d8cfd82",
+        "bdd100k_mot:0090c713-2854b392",
+        "bdd100k_mot:0096bcca-095d2c02",
+        "bdd100k_mot:0096bcca-fc7d6d3c",
+        "bdd100k_mot:00a1176f-5121b501",
+        "bdd100k_mot:00ce8219-d0b5582e",
+        "bdd100k_mot:00d9e313-926b6698",
+        "bdd100k_mot:0128cdde-289cd9e9",
+        "bdd100k_mot:012a9c41-692c9f06",
+        "bdd100k_mot:01460ec4-a12a1552",
+        "bdd100k_mot:01c2e726-414a03ea",
+        "bdd100k_mot:0204aad7-9e1e915e",
+        "bdd100k_mot:0232c9f2-5600d649",
+        "bdd100k_mot:025022b5-e92fb84b",
+        "bdd100k_mot:02522f64-cf006cd5",
+        "bdd100k_mot:0263b4e2-51a4b4ff",
+        "bdd100k_mot:02b7b9ee-066c81db",
+        "bdd100k_mot:02cc2722-171d6b7f",
+        "bdd100k_mot:02ef72c1-5ee7012d",
+        "bdd100k_mot:032164cf-4cfe9875",
+        "bdd100k_mot:032164cf-8ac0122d",
+        "bdd100k_mot:03626025-2af8b800",
+        "bdd100k_mot:03626025-86976117",
+        "bdd100k_mot:03626025-d90d48fc",
+        "bdd100k_mot:03866c0e-97976caa",
+        "bdd100k_mot:03afe274-da9441b2",
+        "bdd100k_mot:03d0bae7-be487572",
+        "bdd100k_mot:03d75135-7b1b9a45"
+      ],
+      "groups": [
+        {
+          "group": "002cd38e",
+          "train_keys": [
+            "bdd100k_mot:002cd38e-ebe888e1"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:002cd38e-c7defded"
+          ]
+        },
+        {
+          "group": "002d290d",
+          "train_keys": [
+            "bdd100k_mot:002d290d-89d1aea8",
+            "bdd100k_mot:002d290d-89f4e5c0",
+            "bdd100k_mot:002d290d-90f2bab2",
+            "bdd100k_mot:002d290d-fa2a8964"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:002d290d-01969e7d",
+            "bdd100k_mot:002d290d-f9108a13"
+          ]
+        },
+        {
+          "group": "0035afff",
+          "train_keys": [
+            "bdd100k_mot:0035afff-3295dbd6"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:0035afff-572b2d4e"
+          ]
+        },
+        {
+          "group": "004071a4",
+          "train_keys": [
+            "bdd100k_mot:004071a4-049b7b85",
+            "bdd100k_mot:004071a4-a45d905f",
+            "bdd100k_mot:004071a4-ef4bf541"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:004071a4-4e8a363a"
+          ]
+        },
+        {
+          "group": "00423717",
+          "train_keys": [
+            "bdd100k_mot:00423717-0ef3c8dc"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:00423717-eba4da41"
+          ]
+        },
+        {
+          "group": "00618cec",
+          "train_keys": [
+            "bdd100k_mot:00618cec-ef92ac05"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:00618cec-a7f7e470"
+          ]
+        },
+        {
+          "group": "006676e5",
+          "train_keys": [
+            "bdd100k_mot:006676e5-0a512e75"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:006676e5-624162a7"
+          ]
+        },
+        {
+          "group": "0070bc56",
+          "train_keys": [
+            "bdd100k_mot:0070bc56-29bcc943",
+            "bdd100k_mot:0070bc56-49cf077c",
+            "bdd100k_mot:0070bc56-7d01076a"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:0070bc56-8d8cfd82"
+          ]
+        },
+        {
+          "group": "0090c713",
+          "train_keys": [
+            "bdd100k_mot:0090c713-683fc99a"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:0090c713-2854b392"
+          ]
+        },
+        {
+          "group": "0096bcca",
+          "train_keys": [
+            "bdd100k_mot:0096bcca-27a61cb3",
+            "bdd100k_mot:0096bcca-369281bd",
+            "bdd100k_mot:0096bcca-42d2702c",
+            "bdd100k_mot:0096bcca-81ffedfc",
+            "bdd100k_mot:0096bcca-a25719cb",
+            "bdd100k_mot:0096bcca-bfb5ea6c",
+            "bdd100k_mot:0096bcca-c2027ec4"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:0096bcca-095d2c02",
+            "bdd100k_mot:0096bcca-fc7d6d3c"
+          ]
+        },
+        {
+          "group": "00a1176f",
+          "train_keys": [
+            "bdd100k_mot:00a1176f-0652080e"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:00a1176f-5121b501"
+          ]
+        },
+        {
+          "group": "00ce8219",
+          "train_keys": [
+            "bdd100k_mot:00ce8219-12c6d905"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:00ce8219-d0b5582e"
+          ]
+        },
+        {
+          "group": "00d9e313",
+          "train_keys": [
+            "bdd100k_mot:00d9e313-038310a2",
+            "bdd100k_mot:00d9e313-7d75bb18"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:00d9e313-926b6698"
+          ]
+        },
+        {
+          "group": "0128cdde",
+          "train_keys": [
+            "bdd100k_mot:0128cdde-ba330f54",
+            "bdd100k_mot:0128cdde-ea132b68"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:0128cdde-289cd9e9"
+          ]
+        },
+        {
+          "group": "012a9c41",
+          "train_keys": [
+            "bdd100k_mot:012a9c41-69222e1b",
+            "bdd100k_mot:012a9c41-9423165c",
+            "bdd100k_mot:012a9c41-cef5b320",
+            "bdd100k_mot:012a9c41-edad898c"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:012a9c41-692c9f06"
+          ]
+        },
+        {
+          "group": "01460ec4",
+          "train_keys": [
+            "bdd100k_mot:01460ec4-0233fef9",
+            "bdd100k_mot:01460ec4-41af799a",
+            "bdd100k_mot:01460ec4-522da2d6",
+            "bdd100k_mot:01460ec4-a1d65b66",
+            "bdd100k_mot:01460ec4-ae03e419",
+            "bdd100k_mot:01460ec4-b50591be"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:01460ec4-a12a1552"
+          ]
+        },
+        {
+          "group": "01c2e726",
+          "train_keys": [
+            "bdd100k_mot:01c2e726-c3a655b2"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:01c2e726-414a03ea"
+          ]
+        },
+        {
+          "group": "0204aad7",
+          "train_keys": [
+            "bdd100k_mot:0204aad7-05dbee41",
+            "bdd100k_mot:0204aad7-8ad8ba92",
+            "bdd100k_mot:0204aad7-ce83492d",
+            "bdd100k_mot:0204aad7-eeb13c43"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:0204aad7-9e1e915e"
+          ]
+        },
+        {
+          "group": "0232c9f2",
+          "train_keys": [
+            "bdd100k_mot:0232c9f2-2ca912f6",
+            "bdd100k_mot:0232c9f2-6903da96"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:0232c9f2-5600d649"
+          ]
+        },
+        {
+          "group": "025022b5",
+          "train_keys": [
+            "bdd100k_mot:025022b5-797676cf"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:025022b5-e92fb84b"
+          ]
+        },
+        {
+          "group": "02522f64",
+          "train_keys": [
+            "bdd100k_mot:02522f64-aec09204"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:02522f64-cf006cd5"
+          ]
+        },
+        {
+          "group": "0263b4e2",
+          "train_keys": [
+            "bdd100k_mot:0263b4e2-dcbc1fb8"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:0263b4e2-51a4b4ff"
+          ]
+        },
+        {
+          "group": "02b7b9ee",
+          "train_keys": [
+            "bdd100k_mot:02b7b9ee-4cd88e31",
+            "bdd100k_mot:02b7b9ee-7d7a2e00",
+            "bdd100k_mot:02b7b9ee-a76d996e"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:02b7b9ee-066c81db"
+          ]
+        },
+        {
+          "group": "02cc2722",
+          "train_keys": [
+            "bdd100k_mot:02cc2722-4d53046c"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:02cc2722-171d6b7f"
+          ]
+        },
+        {
+          "group": "02ef72c1",
+          "train_keys": [
+            "bdd100k_mot:02ef72c1-00a6439d",
+            "bdd100k_mot:02ef72c1-00ab3007",
+            "bdd100k_mot:02ef72c1-0baf95e4",
+            "bdd100k_mot:02ef72c1-4af36cad",
+            "bdd100k_mot:02ef72c1-8e54f4c6",
+            "bdd100k_mot:02ef72c1-950d6851",
+            "bdd100k_mot:02ef72c1-a35e37df",
+            "bdd100k_mot:02ef72c1-d2001149",
+            "bdd100k_mot:02ef72c1-e5409f23"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:02ef72c1-5ee7012d"
+          ]
+        },
+        {
+          "group": "032164cf",
+          "train_keys": [
+            "bdd100k_mot:032164cf-22727d65",
+            "bdd100k_mot:032164cf-74b5fbda",
+            "bdd100k_mot:032164cf-79aca73b",
+            "bdd100k_mot:032164cf-fd9cc046"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:032164cf-4cfe9875",
+            "bdd100k_mot:032164cf-8ac0122d"
+          ]
+        },
+        {
+          "group": "03626025",
+          "train_keys": [
+            "bdd100k_mot:03626025-35d58c07",
+            "bdd100k_mot:03626025-6e619fb2",
+            "bdd100k_mot:03626025-dbda4490"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:03626025-2af8b800",
+            "bdd100k_mot:03626025-86976117",
+            "bdd100k_mot:03626025-d90d48fc"
+          ]
+        },
+        {
+          "group": "03866c0e",
+          "train_keys": [
+            "bdd100k_mot:03866c0e-2a861ef2"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:03866c0e-97976caa"
+          ]
+        },
+        {
+          "group": "03afe274",
+          "train_keys": [
+            "bdd100k_mot:03afe274-4135849f",
+            "bdd100k_mot:03afe274-e6c2f6f8"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:03afe274-da9441b2"
+          ]
+        },
+        {
+          "group": "03d0bae7",
+          "train_keys": [
+            "bdd100k_mot:03d0bae7-9627a648"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:03d0bae7-be487572"
+          ]
+        },
+        {
+          "group": "03d75135",
+          "train_keys": [
+            "bdd100k_mot:03d75135-70681f68",
+            "bdd100k_mot:03d75135-83a7f6a0",
+            "bdd100k_mot:03d75135-9aa0cdd3",
+            "bdd100k_mot:03d75135-9e03be91",
+            "bdd100k_mot:03d75135-d72b88f4"
+          ],
+          "eval_keys": [
+            "bdd100k_mot:03d75135-7b1b9a45"
+          ]
+        }
+      ]
+    },
+    "physicalai_task": {
+      "eval_split": "custom_val",
+      "num_shared_groups": 3,
+      "num_train_recording_keys": 20,
+      "num_eval_recording_keys": 4,
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 54,
+        "train_manifest_v9_mevis_lvis_longsav.json": 54,
+        "train_manifest_v10_t16_longsav.json": 6
+      },
+      "train_recording_keys": [
+        "physicalai_manip:kitchen/close_fridge_episode_000001",
+        "physicalai_manip:kitchen/close_fridge_episode_000002",
+        "physicalai_manip:kitchen/close_fridge_episode_000003",
+        "physicalai_manip:kitchen/close_fridge_episode_000004",
+        "physicalai_manip:kitchen/close_fridge_episode_000005",
+        "physicalai_manip:kitchen/close_fridge_episode_000006",
+        "physicalai_manip:kitchen/close_fridge_episode_000007",
+        "physicalai_manip:kitchen/close_fridge_episode_000008",
+        "physicalai_manip:kitchen/close_fridge_episode_000009",
+        "physicalai_manip:kitchen/open_drawer_episode_000000",
+        "physicalai_manip:kitchen/open_drawer_episode_000004",
+        "physicalai_manip:kitchen/open_drawer_episode_000005",
+        "physicalai_manip:kitchen/open_drawer_episode_000007",
+        "physicalai_manip:kitchen/open_fridge_episode_000000",
+        "physicalai_manip:kitchen/open_fridge_episode_000001",
+        "physicalai_manip:kitchen/open_fridge_episode_000002",
+        "physicalai_manip:kitchen/open_fridge_episode_000003",
+        "physicalai_manip:kitchen/open_fridge_episode_000004",
+        "physicalai_manip:kitchen/open_fridge_episode_000007",
+        "physicalai_manip:kitchen/open_fridge_episode_000008"
+      ],
+      "eval_recording_keys": [
+        "physicalai_manip:kitchen/close_fridge_episode_000000",
+        "physicalai_manip:kitchen/open_drawer_episode_000001",
+        "physicalai_manip:kitchen/open_drawer_episode_000006",
+        "physicalai_manip:kitchen/open_fridge_episode_000005"
+      ],
+      "groups": [
+        {
+          "group": "kitchen/close_fridge",
+          "train_keys": [
+            "physicalai_manip:kitchen/close_fridge_episode_000001",
+            "physicalai_manip:kitchen/close_fridge_episode_000002",
+            "physicalai_manip:kitchen/close_fridge_episode_000003",
+            "physicalai_manip:kitchen/close_fridge_episode_000004",
+            "physicalai_manip:kitchen/close_fridge_episode_000005",
+            "physicalai_manip:kitchen/close_fridge_episode_000006",
+            "physicalai_manip:kitchen/close_fridge_episode_000007",
+            "physicalai_manip:kitchen/close_fridge_episode_000008",
+            "physicalai_manip:kitchen/close_fridge_episode_000009"
+          ],
+          "eval_keys": [
+            "physicalai_manip:kitchen/close_fridge_episode_000000"
+          ]
+        },
+        {
+          "group": "kitchen/open_drawer",
+          "train_keys": [
+            "physicalai_manip:kitchen/open_drawer_episode_000000",
+            "physicalai_manip:kitchen/open_drawer_episode_000004",
+            "physicalai_manip:kitchen/open_drawer_episode_000005",
+            "physicalai_manip:kitchen/open_drawer_episode_000007"
+          ],
+          "eval_keys": [
+            "physicalai_manip:kitchen/open_drawer_episode_000001",
+            "physicalai_manip:kitchen/open_drawer_episode_000006"
+          ]
+        },
+        {
+          "group": "kitchen/open_fridge",
+          "train_keys": [
+            "physicalai_manip:kitchen/open_fridge_episode_000000",
+            "physicalai_manip:kitchen/open_fridge_episode_000001",
+            "physicalai_manip:kitchen/open_fridge_episode_000002",
+            "physicalai_manip:kitchen/open_fridge_episode_000003",
+            "physicalai_manip:kitchen/open_fridge_episode_000004",
+            "physicalai_manip:kitchen/open_fridge_episode_000007",
+            "physicalai_manip:kitchen/open_fridge_episode_000008"
+          ],
+          "eval_keys": [
+            "physicalai_manip:kitchen/open_fridge_episode_000005"
+          ]
+        }
+      ]
+    },
+    "physicalai_scene": {
+      "eval_split": "custom_val",
+      "num_shared_groups": 1,
+      "num_train_recording_keys": 49,
+      "num_eval_recording_keys": 4,
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 136,
+        "train_manifest_v9_mevis_lvis_longsav.json": 136,
+        "train_manifest_v10_t16_longsav.json": 19
+      },
+      "train_recording_keys": [
+        "physicalai_manip:kitchen/close_cabinet_episode_000000",
+        "physicalai_manip:kitchen/close_cabinet_episode_000001",
+        "physicalai_manip:kitchen/close_cabinet_episode_000002",
+        "physicalai_manip:kitchen/close_cabinet_episode_000004",
+        "physicalai_manip:kitchen/close_cabinet_episode_000005",
+        "physicalai_manip:kitchen/close_cabinet_episode_000006",
+        "physicalai_manip:kitchen/close_cabinet_episode_000008",
+        "physicalai_manip:kitchen/close_dishwasher_episode_000000",
+        "physicalai_manip:kitchen/close_dishwasher_episode_000003",
+        "physicalai_manip:kitchen/close_dishwasher_episode_000006",
+        "physicalai_manip:kitchen/close_dishwasher_episode_000007",
+        "physicalai_manip:kitchen/close_dishwasher_episode_000009",
+        "physicalai_manip:kitchen/close_drawer_episode_000000",
+        "physicalai_manip:kitchen/close_drawer_episode_000001",
+        "physicalai_manip:kitchen/close_drawer_episode_000002",
+        "physicalai_manip:kitchen/close_drawer_episode_000003",
+        "physicalai_manip:kitchen/close_drawer_episode_000004",
+        "physicalai_manip:kitchen/close_drawer_episode_000005",
+        "physicalai_manip:kitchen/close_drawer_episode_000006",
+        "physicalai_manip:kitchen/close_drawer_episode_000008",
+        "physicalai_manip:kitchen/close_drawer_episode_000009",
+        "physicalai_manip:kitchen/close_fridge_episode_000001",
+        "physicalai_manip:kitchen/close_fridge_episode_000002",
+        "physicalai_manip:kitchen/close_fridge_episode_000003",
+        "physicalai_manip:kitchen/close_fridge_episode_000004",
+        "physicalai_manip:kitchen/close_fridge_episode_000005",
+        "physicalai_manip:kitchen/close_fridge_episode_000006",
+        "physicalai_manip:kitchen/close_fridge_episode_000007",
+        "physicalai_manip:kitchen/close_fridge_episode_000008",
+        "physicalai_manip:kitchen/close_fridge_episode_000009",
+        "physicalai_manip:kitchen/open_cabinet_episode_000001",
+        "physicalai_manip:kitchen/open_cabinet_episode_000002",
+        "physicalai_manip:kitchen/open_cabinet_episode_000005",
+        "physicalai_manip:kitchen/open_cabinet_episode_000006",
+        "physicalai_manip:kitchen/open_cabinet_episode_000009",
+        "physicalai_manip:kitchen/open_dishwasher_episode_000005",
+        "physicalai_manip:kitchen/open_dishwasher_episode_000007",
+        "physicalai_manip:kitchen/open_dishwasher_episode_000009",
+        "physicalai_manip:kitchen/open_drawer_episode_000000",
+        "physicalai_manip:kitchen/open_drawer_episode_000004",
+        "physicalai_manip:kitchen/open_drawer_episode_000005",
+        "physicalai_manip:kitchen/open_drawer_episode_000007",
+        "physicalai_manip:kitchen/open_fridge_episode_000000",
+        "physicalai_manip:kitchen/open_fridge_episode_000001",
+        "physicalai_manip:kitchen/open_fridge_episode_000002",
+        "physicalai_manip:kitchen/open_fridge_episode_000003",
+        "physicalai_manip:kitchen/open_fridge_episode_000004",
+        "physicalai_manip:kitchen/open_fridge_episode_000007",
+        "physicalai_manip:kitchen/open_fridge_episode_000008"
+      ],
+      "eval_recording_keys": [
+        "physicalai_manip:kitchen/close_fridge_episode_000000",
+        "physicalai_manip:kitchen/open_drawer_episode_000001",
+        "physicalai_manip:kitchen/open_drawer_episode_000006",
+        "physicalai_manip:kitchen/open_fridge_episode_000005"
+      ],
+      "groups": [
+        {
+          "group": "kitchen",
+          "train_keys": [
+            "physicalai_manip:kitchen/close_cabinet_episode_000000",
+            "physicalai_manip:kitchen/close_cabinet_episode_000001",
+            "physicalai_manip:kitchen/close_cabinet_episode_000002",
+            "physicalai_manip:kitchen/close_cabinet_episode_000004",
+            "physicalai_manip:kitchen/close_cabinet_episode_000005",
+            "physicalai_manip:kitchen/close_cabinet_episode_000006",
+            "physicalai_manip:kitchen/close_cabinet_episode_000008",
+            "physicalai_manip:kitchen/close_dishwasher_episode_000000",
+            "physicalai_manip:kitchen/close_dishwasher_episode_000003",
+            "physicalai_manip:kitchen/close_dishwasher_episode_000006",
+            "physicalai_manip:kitchen/close_dishwasher_episode_000007",
+            "physicalai_manip:kitchen/close_dishwasher_episode_000009",
+            "physicalai_manip:kitchen/close_drawer_episode_000000",
+            "physicalai_manip:kitchen/close_drawer_episode_000001",
+            "physicalai_manip:kitchen/close_drawer_episode_000002",
+            "physicalai_manip:kitchen/close_drawer_episode_000003",
+            "physicalai_manip:kitchen/close_drawer_episode_000004",
+            "physicalai_manip:kitchen/close_drawer_episode_000005",
+            "physicalai_manip:kitchen/close_drawer_episode_000006",
+            "physicalai_manip:kitchen/close_drawer_episode_000008",
+            "physicalai_manip:kitchen/close_drawer_episode_000009",
+            "physicalai_manip:kitchen/close_fridge_episode_000001",
+            "physicalai_manip:kitchen/close_fridge_episode_000002",
+            "physicalai_manip:kitchen/close_fridge_episode_000003",
+            "physicalai_manip:kitchen/close_fridge_episode_000004",
+            "physicalai_manip:kitchen/close_fridge_episode_000005",
+            "physicalai_manip:kitchen/close_fridge_episode_000006",
+            "physicalai_manip:kitchen/close_fridge_episode_000007",
+            "physicalai_manip:kitchen/close_fridge_episode_000008",
+            "physicalai_manip:kitchen/close_fridge_episode_000009",
+            "physicalai_manip:kitchen/open_cabinet_episode_000001",
+            "physicalai_manip:kitchen/open_cabinet_episode_000002",
+            "physicalai_manip:kitchen/open_cabinet_episode_000005",
+            "physicalai_manip:kitchen/open_cabinet_episode_000006",
+            "physicalai_manip:kitchen/open_cabinet_episode_000009",
+            "physicalai_manip:kitchen/open_dishwasher_episode_000005",
+            "physicalai_manip:kitchen/open_dishwasher_episode_000007",
+            "physicalai_manip:kitchen/open_dishwasher_episode_000009",
+            "physicalai_manip:kitchen/open_drawer_episode_000000",
+            "physicalai_manip:kitchen/open_drawer_episode_000004",
+            "physicalai_manip:kitchen/open_drawer_episode_000005",
+            "physicalai_manip:kitchen/open_drawer_episode_000007",
+            "physicalai_manip:kitchen/open_fridge_episode_000000",
+            "physicalai_manip:kitchen/open_fridge_episode_000001",
+            "physicalai_manip:kitchen/open_fridge_episode_000002",
+            "physicalai_manip:kitchen/open_fridge_episode_000003",
+            "physicalai_manip:kitchen/open_fridge_episode_000004",
+            "physicalai_manip:kitchen/open_fridge_episode_000007",
+            "physicalai_manip:kitchen/open_fridge_episode_000008"
+          ],
+          "eval_keys": [
+            "physicalai_manip:kitchen/close_fridge_episode_000000",
+            "physicalai_manip:kitchen/open_drawer_episode_000001",
+            "physicalai_manip:kitchen/open_drawer_episode_000006",
+            "physicalai_manip:kitchen/open_fridge_episode_000005"
+          ]
+        }
+      ]
+    },
+    "primary_val_same_actor_venue": {
+      "eval_split": "val",
+      "num_shared_groups": 4,
+      "num_train_recording_keys": 14,
+      "num_eval_recording_keys": 4,
+      "active_manifest_clip_counts": {
+        "train_manifest_v8_clean.json": 98,
+        "train_manifest_v9_mevis_lvis_longsav.json": 98,
+        "train_manifest_v10_t16_longsav.json": 22
+      },
+      "train_recording_keys": [
+        "burst:Charades/3N1I2",
+        "burst:Charades/BI6Y4",
+        "burst:Charades/CYLQ0",
+        "burst:Charades/E8468",
+        "burst:Charades/GL2JW",
+        "burst:Charades/HSKVH",
+        "burst:Charades/JMPKP",
+        "burst:Charades/KPHP5",
+        "burst:Charades/LHTSI",
+        "burst:Charades/MZ9X7",
+        "burst:Charades/O8DER",
+        "burst:Charades/PJUM0",
+        "burst:Charades/Z6HEA",
+        "lasot:microphone-12"
+      ],
+      "eval_recording_keys": [
+        "lvos_v2:K3OUeINk",
+        "lvos_v2:cdzAjcuN",
+        "lvos_v2:fPXVkKyC",
+        "lvos_v2:xQZlxhxV"
+      ],
+      "groups": [
+        {
+          "group": "lvos_v2:K3OUeINk",
+          "train_keys": [
+            "lasot:microphone-12"
+          ],
+          "eval_keys": [
+            "lvos_v2:K3OUeINk"
+          ]
+        },
+        {
+          "group": "lvos_v2:cdzAjcuN",
+          "train_keys": [
+            "burst:Charades/HSKVH",
+            "burst:Charades/JMPKP",
+            "burst:Charades/LHTSI"
+          ],
+          "eval_keys": [
+            "lvos_v2:cdzAjcuN"
+          ]
+        },
+        {
+          "group": "lvos_v2:fPXVkKyC",
+          "train_keys": [
+            "burst:Charades/CYLQ0",
+            "burst:Charades/E8468",
+            "burst:Charades/KPHP5",
+            "burst:Charades/MZ9X7",
+            "burst:Charades/O8DER",
+            "burst:Charades/Z6HEA"
+          ],
+          "eval_keys": [
+            "lvos_v2:fPXVkKyC"
+          ]
+        },
+        {
+          "group": "lvos_v2:xQZlxhxV",
+          "train_keys": [
+            "burst:Charades/3N1I2",
+            "burst:Charades/BI6Y4",
+            "burst:Charades/GL2JW",
+            "burst:Charades/PJUM0"
+          ],
+          "eval_keys": [
+            "lvos_v2:xQZlxhxV"
+          ]
+        }
+      ],
+      "source": "gb300_ffb06e3_siglip2+local_visual",
+      "note": "Same Charades actor/room/outfit (13 keys -> lvos_v2:{cdzAjcuN,xQZlxhxV,fPXVkKyC}) + same Tony Bennett & Lady Gaga concert/stage (lasot:microphone-12 -> lvos_v2:K3OUeINk) hitting Primary Val."
+    }
+  },
+  "upstream_eval_vs_eval_advisory": [
+    {
+      "split_a": "val",
+      "key_a": "sav:sav_005961",
+      "split_b": "test",
+      "key_b": "sav:sav_020515",
+      "orb_inliers": 30,
+      "hsv_cos": 0.961,
+      "train_overlap": 0,
+      "note": "Upstream Meta SA-V official val vs test sibling clips from the same youth wrestling match. Frozen manifests untouched; 0 training clips overlap."
+    }
+  ]
+}

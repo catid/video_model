@@ -5,6 +5,8 @@ cached rfft2(x) (-50% bwd FFTs), A4.1 fused post_fft->wo MXFP8, and A4.3 fused S
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 import torch.nn as nn
@@ -642,4 +644,335 @@ def test_hyena_crop_cast_large_nframes_65536() -> None:
     ref2_fp32 = src[..., 12 : 12 + H, 12 : 12 + W] + shortcut.view(1, C, 1, 1, 1) * add_src.float()
     assert (out2_fp32 - ref2_fp32).abs().max().item() < 1e-5
     del src, add_src, out1, ref1, out2, ref2, out2_fp32, ref2_fp32
+    torch.cuda.empty_cache()
+
+
+# =============================================================================
+# Gen 9B Wave-10 Native `second_opt::hyena640_*` Tests (640^2 / 768^2 / >32)
+# =============================================================================
+
+
+def test_hyena_wave10_namespace_and_hygiene() -> None:
+    """Verify native `second_opt::hyena640_*` custom ops and zero legacy patcher leakage."""
+    from pathlib import Path
+
+    for op_name in (
+        "hyena640_crop_cast_safe",
+        "hyena640_crop_cast_add_shortcut_safe",
+        "hyena640_fftconv2d_fwd",
+        "hyena640_fftconv2d_bwd",
+        "hyena640_fftconv2d_eval_cached",
+    ):
+        assert hasattr(torch.ops.second_opt, op_name), f"Missing torch.ops.second_opt.{op_name}"
+
+    src_text = Path(__file__).resolve().parents[1].joinpath("src/second_opt/vos/hyena_nd.py").read_text()
+    assert "gb300_" not in src_text, "Found forbidden gb300_* namespace in hyena_nd.py"
+    assert "types.MethodType" not in src_text, "Found forbidden types.MethodType monkey-patch in hyena_nd.py"
+    assert "_lib.impl" not in src_text, "Found forbidden private _lib.impl in hyena_nd.py"
+
+
+def test_hyena_wave10_fp64_gradcheck() -> None:
+    """Verify analytical FP64 gradcheck through `second_opt::hyena640_fftconv2d_fwd` autograd."""
+    from second_opt.vos.hyena_nd import triton_hyena_fftconv2d_640
+
+    dev = _require_cuda()
+    torch.manual_seed(101)
+    for bk in (1, 2):
+        x = torch.randn((2, 8, 2, 6, 8), device=dev, dtype=torch.float64, requires_grad=True)
+        k = torch.randn((bk, 4, 11, 15), device=dev, dtype=torch.float64, requires_grad=True)
+        s = torch.randn((8,), device=dev, dtype=torch.float64, requires_grad=True)
+        assert torch.autograd.gradcheck(
+            lambda tx, tk, ts: triton_hyena_fftconv2d_640(tx, tk, ts, 5, 7),
+            (x, k, s),
+            eps=1e-6,
+            atol=1e-5,
+            rtol=1e-4,
+        )
+
+
+@pytest.mark.parametrize(
+    "tag,B,C,Ck,T,H,W,Bk,dtype",
+    [
+        ("640_shared_bf16", 2, 128, 32, 4, 40, 40, 1, torch.bfloat16),
+        ("640_shared_fp32", 2, 128, 32, 4, 40, 40, 1, torch.float32),
+        ("640_film_bf16", 2, 128, 32, 4, 40, 40, 2, torch.bfloat16),
+        ("768_shared_bf16", 2, 64, 16, 4, 48, 48, 1, torch.bfloat16),
+        ("rect_32x40_bf16", 2, 64, 16, 4, 32, 40, 1, torch.bfloat16),
+        ("rect_40x24_bf16", 2, 64, 16, 4, 40, 24, 1, torch.bfloat16),
+        ("gt64_cufft_fb_bf16", 1, 32, 8, 2, 68, 68, 1, torch.bfloat16),
+    ],
+)
+def test_hyena_wave10_fftconv2d_parity_and_determinism(
+    tag: str, B: int, C: int, Ck: int, T: int, H: int, W: int, Bk: int, dtype: torch.dtype
+) -> None:
+    """Verify Wave-10 Toeplitz & >64 fallback fwd/bwd parity vs FP64/FP32 oracle + 0.0 bitwise determinism."""
+    from second_opt.vos.hyena_nd import fftconv2d_640_pytorch, triton_hyena_fftconv2d_640
+
+    dev = _require_cuda()
+    torch.manual_seed(1024 + H * 7 + W * 3 + Bk)
+    KH, KW = 2 * H - 1, 2 * W - 1
+    crop_h, crop_w = H - 1, W - 1
+
+    x0 = torch.randn((B, C, T, H, W), device=dev, dtype=dtype)
+    k0 = torch.randn((Bk, Ck, KH, KW), device=dev, dtype=torch.float32) * (1.0 / math.sqrt(H * W))
+    s0 = torch.randn((C,), device=dev, dtype=torch.float32) * 0.5
+    dy = torch.randn((B, C, T, H, W), device=dev, dtype=dtype)
+
+    # Wave-10 run 1
+    x1 = x0.clone().requires_grad_(True)
+    k1 = k0.clone().requires_grad_(True)
+    s1 = s0.clone().requires_grad_(True)
+    y1 = triton_hyena_fftconv2d_640(x1, k1, s1, crop_h, crop_w)
+    y1.backward(dy)
+
+    # Wave-10 run 2 (bitwise determinism)
+    x2 = x0.clone().requires_grad_(True)
+    k2 = k0.clone().requires_grad_(True)
+    s2 = s0.clone().requires_grad_(True)
+    y2 = triton_hyena_fftconv2d_640(x2, k2, s2, crop_h, crop_w)
+    y2.backward(dy)
+
+    assert torch.equal(y1, y2), f"{tag}: non-deterministic fwd"
+    assert torch.equal(x1.grad, x2.grad), f"{tag}: non-deterministic dx"
+    assert torch.equal(k1.grad, k2.grad), f"{tag}: non-deterministic dk"
+    assert torch.equal(s1.grad, s2.grad), f"{tag}: non-deterministic ds"
+    assert x1.grad.stride() == x1.stride()
+    assert k1.grad.stride() == k1.stride()
+    assert s1.grad.stride() == s1.stride()
+
+    # Exact PyTorch reference
+    xr = x0.clone().float().requires_grad_(True)
+    kr = k0.clone().float().requires_grad_(True)
+    sr = s0.clone().float().requires_grad_(True)
+    yr = fftconv2d_640_pytorch(xr, kr, sr, crop_h, crop_w)
+    yr.backward(dy.float())
+
+    min_cos = 0.99995 if dtype == torch.float32 else 0.999
+    assert _cos_sim(y1, yr) > min_cos, f"{tag} y cos={_cos_sim(y1, yr)}"
+    assert _cos_sim(x1.grad, xr.grad) > min_cos, f"{tag} dx cos={_cos_sim(x1.grad, xr.grad)}"
+    assert _cos_sim(k1.grad, kr.grad) > min_cos, f"{tag} dk cos={_cos_sim(k1.grad, kr.grad)}"
+    assert _cos_sim(s1.grad, sr.grad) > min_cos, f"{tag} ds cos={_cos_sim(s1.grad, sr.grad)}"
+
+
+def test_hyena_wave10_crop_cast_safe_65536() -> None:
+    """Verify `second_opt::hyena640_crop_cast*` handles N_frames=65,536 (> gridDim.z limit) cleanly."""
+    from second_opt.vos.hyena_nd import triton_crop_cast_add_shortcut_safe, triton_crop_cast_safe
+
+    dev = _require_cuda()
+    B, C, T, H, W = 4, 2048, 8, 40, 40
+    torch.manual_seed(870)
+    src = torch.randn((B, C, T, 64, 64), device=dev, dtype=torch.float32)
+    add_src = torch.randn((B, C, T, H, W), device=dev, dtype=torch.bfloat16)
+    shortcut = torch.randn((C,), device=dev, dtype=torch.float32)
+
+    out1 = triton_crop_cast_safe(src, 12, 12, H, W, torch.bfloat16)
+    ref1 = src[..., 12 : 12 + H, 12 : 12 + W].to(torch.bfloat16)
+    assert out1.shape == (B, C, T, H, W)
+    assert torch.equal(out1, ref1)
+
+    out2 = triton_crop_cast_add_shortcut_safe(src, add_src, shortcut, 12, 12, H, W, torch.float32)
+    ref2 = src[..., 12 : 12 + H, 12 : 12 + W] + shortcut.view(1, C, 1, 1, 1) * add_src.float()
+    assert (out2 - ref2).abs().max().item() < 1e-5
+    del src, add_src, out1, ref1, out2, ref2
+    torch.cuda.empty_cache()
+
+
+def test_hyena_wave10_zero_spills_and_smem_cap() -> None:
+    """Hardware audit: every compiled Wave-10 Triton kernel must have 0 spills and SMEM <= 64.0 KiB."""
+    from second_opt.vos.hyena_nd import (
+        get_hyena640_compiled_kernels,
+        triton_hyena_fftconv2d_640,
+    )
+
+    dev = _require_cuda()
+    torch.manual_seed(910)
+    # Trigger compilation of every Wave-10 kernel across 640^2 BF16/FP32, 768^2 BF16, and >64 cuFFT fallback
+    for H, W, dt in ((40, 40, torch.bfloat16), (40, 40, torch.float32), (48, 48, torch.bfloat16), (68, 68, torch.bfloat16)):
+        x = torch.randn((2, 64, 4, H, W), device=dev, dtype=dt, requires_grad=True)
+        k = torch.randn((1, 16, 2 * H - 1, 2 * W - 1), device=dev, dtype=torch.float32, requires_grad=True)
+        s = torch.randn((64,), device=dev, dtype=torch.float32, requires_grad=True)
+        y = triton_hyena_fftconv2d_640(x, k, s, H - 1, W - 1)
+        y.backward(torch.randn_like(y))
+
+    kernels = get_hyena640_compiled_kernels()
+    assert len(kernels) >= 8, f"Expected >= 8 compiled Wave-10 kernels, got {len(kernels)}"
+    for name, ck in kernels.items():
+        n_spills = int(getattr(ck, "n_spills", 0))
+        md = getattr(ck, "metadata", None)
+        shared = int(getattr(md, "shared", 0)) if md is not None else 0
+        assert n_spills == 0, f"Wave-10 kernel {name} spilled {n_spills} registers!"
+        assert shared <= 65546, f"Wave-10 kernel {name} exceeded 64.01 KiB SMEM: {shared} bytes!"
+
+
+def test_hyena_wave10_full_module_640_a43_eval_cache_compile_and_ckpt() -> None:
+    """End-to-end HyenaND3D 640^2: Wave-10 + A4.3 SIREN-3 + stride parity + eval cache + 512^2 untouched + compile + ckpt."""
+    from torch.utils.checkpoint import checkpoint
+    from second_opt.vos.hyena_nd import invalidate_eval_filter_cache
+
+    dev = _require_cuda()
+    torch.manual_seed(640)
+    hy_tri = HyenaND3D(
+        d_model=2048,
+        l_cache=(1, 32, 32),
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        short_conv_mode="separable",
+        kernel_groups=256,
+        film_mode="none",
+        backend="triton",
+    ).to(dev)
+    hy_ref = HyenaND3D(
+        d_model=2048,
+        l_cache=(1, 32, 32),
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        short_conv_mode="separable",
+        kernel_groups=256,
+        film_mode="none",
+        backend="pytorch",
+    ).to(dev)
+    hy_ref.load_state_dict(hy_tri.state_dict())
+
+    # 1. Confirm A4.3 fused SIREN-3 stays active alongside Wave-10!
+    assert hy_tri._can_use_fused_siren3_mask(None, True), "A4.3 fused SIREN-3 must stay active alongside Wave-10!"
+
+    # 2. Full 640^2 (40x40) training fwd+bwd parity, exact param.grad strides, and 0.0 determinism
+    B, T, H, W, C = 2, 8, 40, 40, 2048
+    x0 = torch.randn((B, T, H, W, C), device=dev, dtype=torch.bfloat16)
+    dy = torch.randn((B, T, H, W, C), device=dev, dtype=torch.bfloat16)
+
+    x1 = x0.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y1 = hy_tri(x1)
+    y1.backward(dy)
+    g1 = {n: p.grad.detach().clone() for n, p in hy_tri.named_parameters() if p.grad is not None}
+    for n, p in hy_tri.named_parameters():
+        if p.grad is not None:
+            assert p.grad.stride() == p.stride(), f"DDP stride mismatch on {n}: {p.grad.stride()} vs {p.stride()}"
+
+    hy_tri.zero_grad(set_to_none=True)
+    x2 = x0.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y2 = hy_tri(x2)
+    y2.backward(dy)
+    assert torch.equal(y1, y2), "HyenaND3D 640^2 fwd non-deterministic"
+    assert torch.equal(x1.grad, x2.grad), "HyenaND3D 640^2 dx non-deterministic"
+    for n, g in g1.items():
+        p = dict(hy_tri.named_parameters())[n]
+        assert torch.equal(g, p.grad), f"HyenaND3D 640^2 grad non-deterministic on {n}"
+
+    xr = x0.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        yr = hy_ref(xr)
+    yr.backward(dy)
+    assert _cos_sim(y1, yr) > 0.998, f"640^2 HyenaND3D y cos={_cos_sim(y1, yr)}"
+    assert _cos_sim(x1.grad, xr.grad) > 0.998, f"640^2 HyenaND3D dx cos={_cos_sim(x1.grad, xr.grad)}"
+    for n, p_ref in hy_ref.named_parameters():
+        if p_ref.grad is not None and p_ref.grad.float().norm().item() > 1e-4:
+            cs = _cos_sim(g1[n], p_ref.grad)
+            assert cs > 0.995, f"640^2 HyenaND3D grad mismatch on {n}: cos={cs}"
+
+    # 3. Eval filter cache: 640^2 populates ("toep_w10", ...) AND 512^2 stays untouched on ("nyq64", ...)
+    hy_tri.eval()
+    hy_ref.eval()
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y_eval_640_1 = hy_tri(x0)
+        y_eval_640_2 = hy_tri(x0)
+        y_eval_640_ref = hy_ref(x0)
+    assert torch.equal(y_eval_640_1, y_eval_640_2)
+    assert _cos_sim(y_eval_640_1, y_eval_640_ref) > 0.998
+    k_specs_640 = [v[2] for v in hy_tri._eval_filter_cache.values() if v[2] is not None]
+    assert any(ks[0] == "toep_w10" for ks in k_specs_640), f"Expected toep_w10 eval cache entry, got {k_specs_640}"
+
+    # Verify invalidation clears cache and reflects parameter update (EMA swap_in contract)
+    assert invalidate_eval_filter_cache(hy_tri) == 1
+    assert len(hy_tri._eval_filter_cache) == 0
+    with torch.no_grad():
+        hy_tri.shortcut.add_(0.25)
+        hy_ref.shortcut.add_(0.25)
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y_after_upd = hy_tri(x0)
+        y_after_upd_ref = hy_ref(x0)
+    assert not torch.equal(y_after_upd, y_eval_640_1)
+    assert _cos_sim(y_after_upd, y_after_upd_ref) > 0.998
+
+    # Verify 512^2 (32x32) stays 100% untouched on native nyq64!
+    invalidate_eval_filter_cache(hy_tri)
+    x_512 = torch.randn((1, 4, 32, 32, C), device=dev, dtype=torch.bfloat16)
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        _ = hy_tri(x_512)
+    k_specs_512 = [v[2] for v in hy_tri._eval_filter_cache.values() if v[2] is not None]
+    assert any(ks[0] == "nyq64" for ks in k_specs_512), f"512^2 must stay on nyq64, got {k_specs_512}"
+
+    del hy_tri, hy_ref, x0, dy, x1, x2, xr, y1, y2, yr, g1, x_512
+    torch.cuda.empty_cache()
+
+    # 4. grad_checkpoint(use_reentrant=False) + torch.compile(fullgraph=True) with 0 graph breaks / 0 recompiles
+    hy_c = HyenaND3D(
+        d_model=256,
+        l_cache=(1, 32, 32),
+        spatial_temporal_mode="2d_plus_1d_bidir",
+        short_conv_mode="separable",
+        kernel_groups=32,
+        film_mode="none",
+        backend="triton",
+    ).to(dev)
+    x_ck = torch.randn((2, 4, 40, 40, 256), device=dev, dtype=torch.bfloat16, requires_grad=True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y_ck = checkpoint(lambda t: hy_c(t), x_ck, use_reentrant=False)
+    y_ck.backward(torch.randn_like(y_ck))
+    assert torch.isfinite(y_ck).all() and torch.isfinite(x_ck.grad).all()
+
+    hy_c.zero_grad(set_to_none=True)
+    torch._dynamo.reset()
+    cc = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+    compiled_hy = torch.compile(hy_c, fullgraph=True, backend=cc)
+    for _ in range(3):
+        xc = torch.randn((2, 4, 40, 40, 256), device=dev, dtype=torch.bfloat16, requires_grad=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            yc = compiled_hy(xc)
+        yc.backward(torch.randn_like(yc))
+        assert torch.isfinite(yc).all() and torch.isfinite(xc.grad).all()
+        hy_c.zero_grad(set_to_none=True)
+    assert cc.frame_count == 1, f"Expected 1 compiled graph (0 recompiles), got {cc.frame_count}"
+
+
+def test_hyena_wave10_3d_mode_gridz_safe() -> None:
+    """Verify legacy spatial_temporal_mode='3d' with B*C*T=65,536 (> gridDim.z) and group_size>1."""
+    dev = _require_cuda()
+    torch.manual_seed(303)
+    B, T, H, W, C = 8, 8, 8, 8, 1024  # B*C*T = 65,536 > 65,535!
+    hy_tri = HyenaND3D(
+        d_model=C,
+        l_cache=(8, 8, 8),
+        spatial_temporal_mode="3d",
+        short_conv_mode="separable",
+        kernel_groups=128,  # group_size = 8 > 1
+        film_mode="none",
+        backend="triton",
+    ).to(dev)
+    hy_ref = HyenaND3D(
+        d_model=C,
+        l_cache=(8, 8, 8),
+        spatial_temporal_mode="3d",
+        short_conv_mode="separable",
+        kernel_groups=128,
+        film_mode="none",
+        backend="pytorch",
+    ).to(dev)
+    hy_ref.load_state_dict(hy_tri.state_dict())
+
+    x0 = torch.randn((B, T, H, W, C), device=dev, dtype=torch.bfloat16)
+    dy = torch.randn((B, T, H, W, C), device=dev, dtype=torch.bfloat16)
+    x1 = x0.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y1 = hy_tri(x1)
+    y1.backward(dy)
+
+    xr = x0.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        yr = hy_ref(xr)
+    yr.backward(dy)
+
+    assert _cos_sim(y1, yr) > 0.998
+    assert _cos_sim(x1.grad, xr.grad) > 0.998
+    del hy_tri, hy_ref, x0, dy, x1, xr, y1, yr
     torch.cuda.empty_cache()

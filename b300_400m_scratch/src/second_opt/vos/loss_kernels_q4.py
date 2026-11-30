@@ -11730,13 +11730,1404 @@ def unpatch_vos_loss_q4(criterion: VOSLossQ4) -> VOSLoss:
     )
 
 
+# ---------------------------------------------------------------------------
+# Gen 10A Pillar 1 (`G10-M1`): Multi-Object Soft-Aggregation, Zero-FP32-Copy
+# Fused `(K+1)`-Way CE + Sibling Competition Margin (`vos_q4_mo_ce_fwd/bwd`),
+# & `VOSMultiObjLossQ4(VOSLossQ4)` (`0` spills, `0.0` det, exact `K=1` compat)
+# ---------------------------------------------------------------------------
+
+NEG_INF_LOGIT: float = -1e4
+_MO_CE_COMPILED_KERNELS: dict[str, Any] = {}
+
+
+def get_vos_mo_ce_compiled_kernels() -> dict[str, dict[str, int]]:
+    """Return `{name: {n_spills, shared_bytes, n_regs}}` for all compiled multi-object CE/compete kernels."""
+    out: dict[str, dict[str, int]] = {}
+    for kname, ck in _MO_CE_COMPILED_KERNELS.items():
+        meta = getattr(ck, "metadata", None)
+        n_spills = int(getattr(ck, "n_spills", 0))
+        shared = int(
+            getattr(meta, "shared", getattr(ck, "shared", 0))
+            if meta is not None
+            else getattr(ck, "shared", 0)
+        )
+        n_regs = int(getattr(ck, "n_regs", 0))
+        out[kname] = {"n_spills": n_spills, "shared_bytes": shared, "n_regs": n_regs}
+    return out
+
+
+def soft_aggregate_logits(
+    obj_logits: torch.Tensor,
+    valid_objects: torch.Tensor | None = None,
+    neg_fill: float = NEG_INF_LOGIT,
+    *,
+    seen_objects: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact log-space Bayes soft-aggregation `[B, (T,) K, H, W] -> [B, (T,) K+1, H, W] = [BG=0, l_1..l_K]`."""
+    masked = obj_logits
+    active: torch.Tensor | None = None
+
+    if valid_objects is not None:
+        v = valid_objects.to(dtype=torch.bool, device=obj_logits.device)
+        while v.ndim < obj_logits.ndim - 2:
+            v = v.unsqueeze(1)
+        active = v
+
+    if seen_objects is not None:
+        s = seen_objects.to(dtype=torch.bool, device=obj_logits.device)
+        while s.ndim < obj_logits.ndim - 2:
+            s = s.unsqueeze(1)
+        active = s if active is None else (active & s)
+
+    if active is not None:
+        masked = torch.where(active.unsqueeze(-1).unsqueeze(-1), masked, masked.new_full((), float(neg_fill)))
+
+    bg_zeros = torch.zeros_like(masked[..., :1, :, :])
+    return torch.cat([bg_zeros, masked], dim=-3)
+
+
+def compute_other_masks(
+    masks: torch.Tensor,
+    valid_objects: torch.Tensor | None = None,
+    *,
+    k_dim: int = -3,
+) -> torch.Tensor:
+    """Compute clamped union/sum of all OTHER valid objects' masks per object slot."""
+    kd = k_dim if k_dim >= 0 else masks.ndim + k_dim
+    if valid_objects is not None:
+        v = valid_objects.to(dtype=masks.dtype, device=masks.device)
+        shape = [1] * masks.ndim
+        shape[0] = int(v.shape[0])
+        shape[kd] = int(v.shape[1])
+        m = masks * v.reshape(shape)
+    else:
+        m = masks
+
+    if int(m.shape[kd]) <= 1:
+        return torch.zeros_like(m)
+
+    total = m.sum(dim=kd, keepdim=True)
+    return (total - m).clamp(0.0, 1.0)
+
+
+def vos_q4_mo_ce_pytorch_ref(
+    obj_logits: torch.Tensor,            # [B, T, K, H, W]
+    target_masks: torch.Tensor,          # [B, T, K, H, W]
+    valid_objects: torch.Tensor,         # [B, K] bool
+    valid_frame_mask: torch.Tensor,      # [B, T] float32
+    sample_weights: torch.Tensor,        # [B] float32
+    ignore_pixel_mask: torch.Tensor,     # [B, T, H, W] or dummy
+    has_ign: bool,
+    margin: float = 2.0,
+    prompt_ce_scale: float = 0.25,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact pure-PyTorch FP32 reference for `second_opt::vos_q4_mo_ce_fwd` (CPU fallback & parity oracle)."""
+    B, T, K, H, W = obj_logits.shape
+    HW = H * W
+    dev = obj_logits.device
+    l_f = obj_logits.float().reshape(B, T, K, HW)
+    y_f = target_masks.float().reshape(B, T, K, HW)
+    val_bk = valid_objects.to(dtype=torch.bool, device=dev)  # [B, K]
+    vf = valid_frame_mask.float().reshape(B, T)
+    sw = sample_weights.float().reshape(B)
+
+    if has_ign:
+        ign = ignore_pixel_mask.float().reshape(B, T, HW)
+        is_valid_pix = ign <= 0.5  # [B, T, HW]
+    else:
+        is_valid_pix = torch.ones((B, T, HW), dtype=torch.bool, device=dev)
+
+    # First valid object with y > 0.5 owns the pixel; otherwise BG (-1)
+    fg_valid = (y_f > 0.5) & val_bk[:, None, :, None]  # [B, T, K, HW]
+    has_fg = fg_valid.any(dim=2)                       # [B, T, HW]
+    owner_k = fg_valid.to(dtype=torch.int64).argmax(dim=2)  # [B, T, HW]
+    owner = torch.where(has_fg, owner_k, torch.full_like(owner_k, -1))
+
+    # Online detached IoU & GT visibility per (B, T, K)
+    pred_pos = (l_f.detach() > 0.0) & is_valid_pix.unsqueeze(2)
+    gt_pos = (y_f > 0.5) & is_valid_pix.unsqueeze(2)
+    inter = (pred_pos & gt_pos).float().sum(dim=-1)
+    union = (pred_pos | gt_pos).float().sum(dim=-1)
+    gt_area = gt_pos.float().sum(dim=-1)
+    iou_gt = (inter / (union + 1e-4)) * val_bk[:, None, :].float()
+    gt_vis = (gt_area > 0.5) & val_bk[:, None, :]
+
+    # Term 1: (K+1)-way log-softmax CE (BG=0, inactive=-inf)
+    bg_zero = torch.zeros((B, T, 1, HW), dtype=torch.float32, device=dev)
+    l_masked = torch.where(val_bk[:, None, :, None], l_f, torch.full_like(l_f, -1e20))
+    all_logits = torch.cat([bg_zero, l_masked], dim=2)  # [B, T, K+1, HW]
+    lse = torch.logsumexp(all_logits, dim=2)            # [B, T, HW]
+    owner_cls = owner + 1                               # 0 = BG, k+1 = obj k
+    owner_l = torch.gather(all_logits, 2, owner_cls.unsqueeze(2)).squeeze(2)
+    ce_pix = torch.where(is_valid_pix, lse - owner_l, torch.zeros_like(lse))
+    ce_sum = ce_pix.sum(dim=-1)                                   # [B, T]
+    valid_cnt = is_valid_pix.float().sum(dim=-1)                  # [B, T]
+
+    # Frame weights (t=0 gets prompt_ce_scale when T > 1)
+    t_scale = torch.ones((T,), dtype=torch.float32, device=dev)
+    if T > 1:
+        t_scale[0] = float(prompt_ce_scale)
+    fw = vf * sw[:, None] * t_scale[None, :]                      # [B, T]
+    has_vp = (valid_cnt > 0.5).float()
+    ce_fw = fw * has_vp
+    ce_frame = ce_sum / valid_cnt.clamp_min(1.0)
+    loss_ce = (ce_fw * ce_frame).sum() / ce_fw.sum().clamp_min(1e-6)
+
+    # Term 3: Sibling competition margin softplus(margin - (l_owner - rival_max))
+    n_active = val_bk.to(dtype=torch.int32).sum(dim=1)            # [B]
+    multi_b = (n_active >= 2)[:, None, None]                      # [B, 1, 1]
+    if K >= 2:
+        k_ids = torch.arange(K, device=dev).view(1, 1, K, 1)
+        rival_mask = val_bk[:, None, :, None] & (k_ids != owner.unsqueeze(2))
+        rival_logits = torch.where(rival_mask, l_f, torch.full_like(l_f, -1e20))
+        rival_max = rival_logits.max(dim=2).values                # [B, T, HW]
+        comp_mask = is_valid_pix & has_fg & multi_b
+        comp_pix = torch.where(
+            comp_mask,
+            F.softplus(float(margin) - (owner_l - rival_max)),
+            torch.zeros_like(owner_l),
+        )
+        comp_sum = comp_pix.sum(dim=-1)                           # [B, T]
+        comp_cnt = comp_mask.float().sum(dim=-1)                  # [B, T]
+        comp_fw = fw * (comp_cnt > 0.5).float()
+        comp_frame = comp_sum / comp_cnt.clamp_min(1.0)
+        loss_comp = (comp_fw * comp_frame).sum() / comp_fw.sum().clamp_min(1e-6)
+    else:
+        loss_comp = l_f.reshape(-1)[:1].sum() * 0.0
+
+    return loss_ce, loss_comp, iou_gt, gt_vis
+
+
+@triton.jit
+def _vos_q4_mo_ce_tile_stats_kernel(
+    logits_ptr,      # [B, T, K, H, W] strided bf16/fp16/fp32
+    targets_ptr,     # [B, T, K, H, W] strided
+    ign_ptr,         # [B, T, H, W] strided (or dummy)
+    valid_obj_ptr,   # [B, K] uint8
+    tile_stats_ptr,  # [B*T, N_TILES, 4] fp32: [ce_sum, valid_cnt, comp_sum, comp_fg_cnt]
+    iou_tiles_ptr,   # [B*T, N_TILES, K, 3] fp32: [inter, union, gt_area]
+    T,
+    K,
+    H,
+    W,
+    HW,
+    N_TILES,
+    stride_lb,
+    stride_lt,
+    stride_lk,
+    stride_lh,
+    stride_lw,
+    stride_tb,
+    stride_tt,
+    stride_tk,
+    stride_th,
+    stride_tw,
+    stride_ib,
+    stride_it,
+    stride_ih,
+    stride_iw,
+    margin,
+    HAS_IGN: tl.constexpr,
+    K_STATIC: tl.constexpr,
+    BLOCK_HW: tl.constexpr,
+):
+    tile_id = tl.program_id(0).to(tl.int64)
+    bt = tl.program_id(1).to(tl.int64)
+    t_i64 = tl.full((), 0, tl.int64) + T
+    k_i64 = tl.full((), 0, tl.int64) + K
+    w_i64 = tl.full((), 0, tl.int64) + W
+    nt_i64 = tl.full((), 0, tl.int64) + N_TILES
+    b = bt // t_i64
+    t = bt - b * t_i64
+
+    offs = tile_id * BLOCK_HW + tl.arange(0, BLOCK_HW)
+    in_bounds = offs < HW
+    oh = offs // w_i64
+    ow = offs - oh * w_i64
+
+    if HAS_IGN:
+        ign_v = tl.load(
+            ign_ptr + b * stride_ib + t * stride_it + oh * stride_ih + ow * stride_iw,
+            mask=in_bounds,
+            other=1.0,
+        ).to(tl.float32)
+        is_valid = in_bounds & (ign_v <= 0.5)
+    else:
+        is_valid = in_bounds
+
+    l_bt_base = logits_ptr + b * stride_lb + t * stride_lt
+    t_bt_base = targets_ptr + b * stride_tb + t * stride_tt
+    pix_l_off = oh * stride_lh + ow * stride_lw
+    pix_t_off = oh * stride_th + ow * stride_tw
+
+    max_l = tl.zeros((BLOCK_HW,), dtype=tl.float32)
+    owner = tl.full((BLOCK_HW,), -1, dtype=tl.int32)
+    owner_l = tl.zeros((BLOCK_HW,), dtype=tl.float32)
+    top1_l = tl.full((BLOCK_HW,), -1.0e20, dtype=tl.float32)
+    top2_l = tl.full((BLOCK_HW,), -1.0e20, dtype=tl.float32)
+    top1_k = tl.full((BLOCK_HW,), -1, dtype=tl.int32)
+    n_active = tl.zeros((), dtype=tl.int32)
+
+    iou_tile_base = (bt * nt_i64 + tile_id) * k_i64 * 3
+
+    # Pass 1 over K: max_l, owner, top-2 active logits, & online detached IoU stats
+    for k_idx in tl.static_range(0, K_STATIC):
+        if k_idx < K:
+            vk = tl.load(valid_obj_ptr + b * k_i64 + k_idx).to(tl.int32)
+            if vk != 0:
+                n_active += 1
+                lk = tl.load(l_bt_base + k_idx * stride_lk + pix_l_off, mask=in_bounds, other=0.0).to(tl.float32)
+                yk = tl.load(t_bt_base + k_idx * stride_tk + pix_t_off, mask=in_bounds, other=0.0).to(tl.float32)
+
+                max_l = tl.maximum(max_l, lk)
+                is_fg = yk > 0.5
+                take_owner = is_fg & (owner < 0)
+                owner = tl.where(take_owner, k_idx, owner)
+                owner_l = tl.where(take_owner, lk, owner_l)
+
+                gt1 = lk > top1_l
+                top2_l = tl.where(gt1, top1_l, tl.maximum(top2_l, lk))
+                top1_k = tl.where(gt1, k_idx, top1_k)
+                top1_l = tl.where(gt1, lk, top1_l)
+
+                pred_pos = is_valid & (lk > 0.0)
+                gt_pos = is_valid & is_fg
+                inter_s = tl.sum(tl.where(pred_pos & gt_pos, 1.0, 0.0), axis=0)
+                union_s = tl.sum(tl.where(pred_pos | gt_pos, 1.0, 0.0), axis=0)
+                gt_s = tl.sum(tl.where(gt_pos, 1.0, 0.0), axis=0)
+                tl.store(iou_tiles_ptr + iou_tile_base + k_idx * 3 + 0, inter_s)
+                tl.store(iou_tiles_ptr + iou_tile_base + k_idx * 3 + 1, union_s)
+                tl.store(iou_tiles_ptr + iou_tile_base + k_idx * 3 + 2, gt_s)
+            else:
+                tl.store(iou_tiles_ptr + iou_tile_base + k_idx * 3 + 0, 0.0)
+                tl.store(iou_tiles_ptr + iou_tile_base + k_idx * 3 + 1, 0.0)
+                tl.store(iou_tiles_ptr + iou_tile_base + k_idx * 3 + 2, 0.0)
+
+    # Pass 2 over K: exact overflow-free LogSumExp
+    sum_exp = tl.exp(0.0 - max_l)
+    for k_idx in tl.static_range(0, K_STATIC):
+        if k_idx < K:
+            vk = tl.load(valid_obj_ptr + b * k_i64 + k_idx).to(tl.int32)
+            if vk != 0:
+                lk = tl.load(l_bt_base + k_idx * stride_lk + pix_l_off, mask=in_bounds, other=0.0).to(tl.float32)
+                sum_exp += tl.exp(lk - max_l)
+
+    lse = max_l + tl.log(sum_exp)
+    ce_pix = tl.where(is_valid, lse - owner_l, 0.0)
+    ce_sum = tl.sum(ce_pix, axis=0)
+    valid_cnt = tl.sum(tl.where(is_valid, 1.0, 0.0), axis=0)
+
+    comp_mask = is_valid & (owner >= 0) & (n_active >= 2)
+    rival_max = tl.where(owner == top1_k, top2_l, top1_l)
+    comp_pix = tl.where(comp_mask, _q4_softplus(margin - (owner_l - rival_max)), 0.0)
+    comp_sum = tl.sum(comp_pix, axis=0)
+    comp_cnt = tl.sum(tl.where(comp_mask, 1.0, 0.0), axis=0)
+
+    st_off = (bt * nt_i64 + tile_id) * 4
+    tl.store(tile_stats_ptr + st_off + 0, ce_sum)
+    tl.store(tile_stats_ptr + st_off + 1, valid_cnt)
+    tl.store(tile_stats_ptr + st_off + 2, comp_sum)
+    tl.store(tile_stats_ptr + st_off + 3, comp_cnt)
+
+
+@triton.jit
+def _vos_q4_mo_ce_frame_reduce_kernel(
+    tile_stats_ptr,   # [B*T, N_TILES, 4]
+    iou_tiles_ptr,    # [B*T, N_TILES, K, 3]
+    valid_obj_ptr,    # [B, K] uint8
+    frame_stats_ptr,  # [B*T, 4] fp32
+    iou_gt_ptr,       # [B*T, K] fp32
+    gt_vis_ptr,       # [B*T, K] uint8
+    T,
+    K,
+    N_TILES,
+    K_STATIC: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    bt = tl.program_id(0).to(tl.int64)
+    t_i64 = tl.full((), 0, tl.int64) + T
+    k_i64 = tl.full((), 0, tl.int64) + K
+    nt_i64 = tl.full((), 0, tl.int64) + N_TILES
+    b = bt // t_i64
+
+    ce_s = tl.zeros((), dtype=tl.float32)
+    vc_s = tl.zeros((), dtype=tl.float32)
+    cp_s = tl.zeros((), dtype=tl.float32)
+    cc_s = tl.zeros((), dtype=tl.float32)
+
+    base_st = bt * nt_i64 * 4
+    for t0 in range(0, N_TILES, BLOCK_T):
+        offs = t0 + tl.arange(0, BLOCK_T)
+        m = offs < N_TILES
+        o64 = offs.to(tl.int64) * 4
+        ce_s += tl.sum(tl.load(tile_stats_ptr + base_st + o64 + 0, mask=m, other=0.0), axis=0)
+        vc_s += tl.sum(tl.load(tile_stats_ptr + base_st + o64 + 1, mask=m, other=0.0), axis=0)
+        cp_s += tl.sum(tl.load(tile_stats_ptr + base_st + o64 + 2, mask=m, other=0.0), axis=0)
+        cc_s += tl.sum(tl.load(tile_stats_ptr + base_st + o64 + 3, mask=m, other=0.0), axis=0)
+
+    tl.store(frame_stats_ptr + bt * 4 + 0, ce_s)
+    tl.store(frame_stats_ptr + bt * 4 + 1, vc_s)
+    tl.store(frame_stats_ptr + bt * 4 + 2, cp_s)
+    tl.store(frame_stats_ptr + bt * 4 + 3, cc_s)
+
+    base_iou = bt * nt_i64 * k_i64 * 3
+    for k_idx in tl.static_range(0, K_STATIC):
+        if k_idx < K:
+            vk = tl.load(valid_obj_ptr + b * k_i64 + k_idx).to(tl.int32)
+            if vk != 0:
+                inter = tl.zeros((), dtype=tl.float32)
+                union = tl.zeros((), dtype=tl.float32)
+                gt_a = tl.zeros((), dtype=tl.float32)
+                for t0 in range(0, N_TILES, BLOCK_T):
+                    offs = t0 + tl.arange(0, BLOCK_T)
+                    m = offs < N_TILES
+                    o_i = offs.to(tl.int64) * (k_i64 * 3) + k_idx * 3
+                    inter += tl.sum(tl.load(iou_tiles_ptr + base_iou + o_i + 0, mask=m, other=0.0), axis=0)
+                    union += tl.sum(tl.load(iou_tiles_ptr + base_iou + o_i + 1, mask=m, other=0.0), axis=0)
+                    gt_a += tl.sum(tl.load(iou_tiles_ptr + base_iou + o_i + 2, mask=m, other=0.0), axis=0)
+                tl.store(iou_gt_ptr + bt * k_i64 + k_idx, inter / (union + 1e-4))
+                tl.store(gt_vis_ptr + bt * k_i64 + k_idx, tl.where(gt_a > 0.5, 1, 0).to(tl.uint8))
+            else:
+                tl.store(iou_gt_ptr + bt * k_i64 + k_idx, 0.0)
+                tl.store(gt_vis_ptr + bt * k_i64 + k_idx, tl.full((), 0, dtype=tl.uint8))
+
+
+@triton.jit
+def _vos_q4_mo_ce_bwd_kernel(
+    logits_ptr,      # [B, T, K, H, W] strided
+    targets_ptr,     # [B, T, K, H, W] strided
+    ign_ptr,         # [B, T, H, W] strided (or dummy)
+    valid_obj_ptr,   # [B, K] uint8
+    ce_scale_ptr,    # [B*T] fp32 (dL_ce * ce_fw / valid_cnt / ce_fw_sum)
+    comp_scale_ptr,  # [B*T] fp32 (dL_comp * comp_fw / comp_cnt / comp_fw_sum)
+    dlogits_ptr,     # [B, T, K, H, W] contiguous native dtype (out)
+    T,
+    K,
+    H,
+    W,
+    HW,
+    stride_lb,
+    stride_lt,
+    stride_lk,
+    stride_lh,
+    stride_lw,
+    stride_tb,
+    stride_tt,
+    stride_tk,
+    stride_th,
+    stride_tw,
+    stride_ib,
+    stride_it,
+    stride_ih,
+    stride_iw,
+    margin,
+    HAS_IGN: tl.constexpr,
+    K_STATIC: tl.constexpr,
+    BLOCK_HW: tl.constexpr,
+):
+    tile_id = tl.program_id(0).to(tl.int64)
+    bt = tl.program_id(1).to(tl.int64)
+    t_i64 = tl.full((), 0, tl.int64) + T
+    k_i64 = tl.full((), 0, tl.int64) + K
+    w_i64 = tl.full((), 0, tl.int64) + W
+    hw_i64 = tl.full((), 0, tl.int64) + HW
+    b = bt // t_i64
+    t = bt - b * t_i64
+
+    ce_sc = tl.load(ce_scale_ptr + bt)
+    cp_sc = tl.load(comp_scale_ptr + bt)
+
+    offs = tile_id * BLOCK_HW + tl.arange(0, BLOCK_HW)
+    in_bounds = offs < HW
+    oh = offs // w_i64
+    ow = offs - oh * w_i64
+
+    dl_bt_base = dlogits_ptr + bt * k_i64 * hw_i64
+    if (ce_sc == 0.0) & (cp_sc == 0.0):
+        zeros_v = tl.zeros((BLOCK_HW,), dtype=tl.float32)
+        for k_idx in tl.static_range(0, K_STATIC):
+            if k_idx < K:
+                tl.store(dl_bt_base + k_idx * hw_i64 + offs, zeros_v, mask=in_bounds)
+        return
+
+    if HAS_IGN:
+        ign_v = tl.load(
+            ign_ptr + b * stride_ib + t * stride_it + oh * stride_ih + ow * stride_iw,
+            mask=in_bounds,
+            other=1.0,
+        ).to(tl.float32)
+        is_valid = in_bounds & (ign_v <= 0.5)
+    else:
+        is_valid = in_bounds
+
+    l_bt_base = logits_ptr + b * stride_lb + t * stride_lt
+    t_bt_base = targets_ptr + b * stride_tb + t * stride_tt
+    pix_l_off = oh * stride_lh + ow * stride_lw
+    pix_t_off = oh * stride_th + ow * stride_tw
+
+    max_l = tl.zeros((BLOCK_HW,), dtype=tl.float32)
+    owner = tl.full((BLOCK_HW,), -1, dtype=tl.int32)
+    owner_l = tl.zeros((BLOCK_HW,), dtype=tl.float32)
+    top1_l = tl.full((BLOCK_HW,), -1.0e20, dtype=tl.float32)
+    top2_l = tl.full((BLOCK_HW,), -1.0e20, dtype=tl.float32)
+    top1_k = tl.full((BLOCK_HW,), -1, dtype=tl.int32)
+    top2_k = tl.full((BLOCK_HW,), -1, dtype=tl.int32)
+    n_active = tl.zeros((), dtype=tl.int32)
+
+    for k_idx in tl.static_range(0, K_STATIC):
+        if k_idx < K:
+            vk = tl.load(valid_obj_ptr + b * k_i64 + k_idx).to(tl.int32)
+            if vk != 0:
+                n_active += 1
+                lk = tl.load(l_bt_base + k_idx * stride_lk + pix_l_off, mask=in_bounds, other=0.0).to(tl.float32)
+                yk = tl.load(t_bt_base + k_idx * stride_tk + pix_t_off, mask=in_bounds, other=0.0).to(tl.float32)
+
+                max_l = tl.maximum(max_l, lk)
+                take_owner = (yk > 0.5) & (owner < 0)
+                owner = tl.where(take_owner, k_idx, owner)
+                owner_l = tl.where(take_owner, lk, owner_l)
+
+                gt1 = lk > top1_l
+                gt2 = (~gt1) & (lk > top2_l)
+                top2_k = tl.where(gt1, top1_k, tl.where(gt2, k_idx, top2_k))
+                top2_l = tl.where(gt1, top1_l, tl.where(gt2, lk, top2_l))
+                top1_k = tl.where(gt1, k_idx, top1_k)
+                top1_l = tl.where(gt1, lk, top1_l)
+
+    sum_exp = tl.exp(0.0 - max_l)
+    for k_idx in tl.static_range(0, K_STATIC):
+        if k_idx < K:
+            vk = tl.load(valid_obj_ptr + b * k_i64 + k_idx).to(tl.int32)
+            if vk != 0:
+                lk = tl.load(l_bt_base + k_idx * stride_lk + pix_l_off, mask=in_bounds, other=0.0).to(tl.float32)
+                sum_exp += tl.exp(lk - max_l)
+
+    lse = max_l + tl.log(sum_exp)
+    comp_mask = is_valid & (owner >= 0) & (n_active >= 2)
+    rival_l = tl.where(owner == top1_k, top2_l, top1_l)
+    rival_k = tl.where(owner == top1_k, top2_k, top1_k)
+    s_comp = tl.where(comp_mask, cp_sc * tl.sigmoid(margin - (owner_l - rival_l)), 0.0)
+
+    for k_idx in tl.static_range(0, K_STATIC):
+        if k_idx < K:
+            vk = tl.load(valid_obj_ptr + b * k_i64 + k_idx).to(tl.int32)
+            if vk != 0:
+                lk = tl.load(l_bt_base + k_idx * stride_lk + pix_l_off, mask=in_bounds, other=0.0).to(tl.float32)
+                pk = tl.exp(lk - lse)
+                g_ce = tl.where(is_valid, ce_sc * (pk - tl.where(owner == k_idx, 1.0, 0.0)), 0.0)
+                g_comp = tl.where(owner == k_idx, -s_comp, 0.0) + tl.where(rival_k == k_idx, s_comp, 0.0)
+                tl.store(dl_bt_base + k_idx * hw_i64 + offs, g_ce + g_comp, mask=in_bounds)
+            else:
+                tl.store(dl_bt_base + k_idx * hw_i64 + offs, tl.zeros((BLOCK_HW,), dtype=tl.float32), mask=in_bounds)
+
+
+def _mo_ce_k_static(k: int) -> int:
+    if k <= 4:
+        return k
+    if k <= 8:
+        return 8
+    return 16
+
+
+def _use_triton_mo_ce(obj_logits: torch.Tensor) -> bool:
+    if not obj_logits.is_cuda or obj_logits.numel() == 0:
+        return False
+    k = int(obj_logits.shape[2])
+    return 1 <= k <= 16
+
+
+@torch.library.custom_op("second_opt::vos_q4_mo_ce_fwd", mutates_args=())
+def _vos_q4_mo_ce_fwd_op(
+    obj_logits: torch.Tensor,
+    target_masks: torch.Tensor,
+    valid_objects: torch.Tensor,
+    valid_frame_mask: torch.Tensor,
+    sample_weights: torch.Tensor,
+    ignore_pixel_mask: torch.Tensor,
+    has_ign: bool,
+    margin: float,
+    prompt_ce_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, K, H, W = obj_logits.shape
+    dev = obj_logits.device
+    if not _use_triton_mo_ce(obj_logits):
+        l_ce, l_cp, iou_gt, gt_vis = vos_q4_mo_ce_pytorch_ref(
+            obj_logits,
+            target_masks,
+            valid_objects,
+            valid_frame_mask,
+            sample_weights,
+            ignore_pixel_mask,
+            has_ign,
+            margin,
+            prompt_ce_scale,
+        )
+        return (
+            l_ce,
+            l_cp,
+            iou_gt,
+            gt_vis.to(dtype=torch.uint8),
+            torch.zeros((B * T,), device=dev, dtype=torch.float32),
+            torch.zeros((B * T,), device=dev, dtype=torch.float32),
+        )
+
+    HW = H * W
+    BT = B * T
+    block_hw = 512
+    n_tiles = (HW + block_hw - 1) // block_hw
+    k_static = _mo_ce_k_static(K)
+
+    val_u8 = valid_objects.to(device=dev, dtype=torch.uint8).contiguous()
+    tile_stats = torch.empty((BT, n_tiles, 4), device=dev, dtype=torch.float32)
+    iou_tiles = torch.empty((BT, n_tiles, K, 3), device=dev, dtype=torch.float32)
+    frame_stats = torch.empty((BT, 4), device=dev, dtype=torch.float32)
+    iou_gt_flat = torch.empty((BT, K), device=dev, dtype=torch.float32)
+    gt_vis_flat = torch.empty((BT, K), device=dev, dtype=torch.uint8)
+
+    slb, slt, slk, slh, slw = obj_logits.stride()
+    stb, stt, stk, sth, stw = target_masks.stride()
+    if has_ign:
+        ign_4d = ignore_pixel_mask.squeeze(2) if ignore_pixel_mask.ndim == 5 else ignore_pixel_mask
+        sib, sit, sih, siw = ign_4d.stride()
+    else:
+        ign_4d = ignore_pixel_mask
+        sib = sit = sih = siw = 0
+
+    ck1 = _vos_q4_mo_ce_tile_stats_kernel[(n_tiles, BT)](
+        obj_logits,
+        target_masks,
+        ign_4d,
+        val_u8,
+        tile_stats,
+        iou_tiles,
+        T,
+        K,
+        H,
+        W,
+        HW,
+        n_tiles,
+        slb,
+        slt,
+        slk,
+        slh,
+        slw,
+        stb,
+        stt,
+        stk,
+        sth,
+        stw,
+        sib,
+        sit,
+        sih,
+        siw,
+        float(margin),
+        HAS_IGN=bool(has_ign),
+        K_STATIC=k_static,
+        BLOCK_HW=block_hw,
+        num_warps=4,
+    )
+    _MO_CE_COMPILED_KERNELS[f"vos_q4_mo_ce_fwd_k{k_static}_ign{int(has_ign)}"] = ck1
+
+    ck2 = _vos_q4_mo_ce_frame_reduce_kernel[(BT,)](
+        tile_stats,
+        iou_tiles,
+        val_u8,
+        frame_stats,
+        iou_gt_flat,
+        gt_vis_flat,
+        T,
+        K,
+        n_tiles,
+        K_STATIC=k_static,
+        BLOCK_T=256,
+        num_warps=4,
+    )
+    _MO_CE_COMPILED_KERNELS[f"vos_q4_mo_ce_reduce_k{k_static}"] = ck2
+
+    ce_sum = frame_stats[:, 0].reshape(B, T)
+    valid_cnt = frame_stats[:, 1].reshape(B, T)
+    comp_sum = frame_stats[:, 2].reshape(B, T)
+    comp_cnt = frame_stats[:, 3].reshape(B, T)
+
+    t_scale = torch.ones((T,), dtype=torch.float32, device=dev)
+    if T > 1:
+        t_scale[0] = float(prompt_ce_scale)
+    fw = valid_frame_mask.float().reshape(B, T) * sample_weights.float().reshape(B, 1) * t_scale[None, :]
+
+    ce_fw = fw * (valid_cnt > 0.5).float()
+    ce_fw_den = ce_fw.sum().clamp_min(1e-6)
+    loss_ce = (ce_fw * (ce_sum / valid_cnt.clamp_min(1.0))).sum() / ce_fw_den
+    ce_norm_bt = (ce_fw / (valid_cnt.clamp_min(1.0) * ce_fw_den)).reshape(BT).contiguous()
+
+    comp_fw = fw * (comp_cnt > 0.5).float()
+    comp_fw_den = comp_fw.sum().clamp_min(1e-6)
+    loss_comp = (comp_fw * (comp_sum / comp_cnt.clamp_min(1.0))).sum() / comp_fw_den
+    comp_norm_bt = (comp_fw / (comp_cnt.clamp_min(1.0) * comp_fw_den)).reshape(BT).contiguous()
+
+    return (
+        loss_ce,
+        loss_comp,
+        iou_gt_flat.reshape(B, T, K),
+        gt_vis_flat.reshape(B, T, K),
+        ce_norm_bt,
+        comp_norm_bt,
+    )
+
+
+@torch.library.custom_op("second_opt::vos_q4_mo_ce_bwd", mutates_args=())
+def _vos_q4_mo_ce_bwd_op(
+    d_loss_ce: torch.Tensor,
+    d_loss_comp: torch.Tensor,
+    obj_logits: torch.Tensor,
+    target_masks: torch.Tensor,
+    valid_objects: torch.Tensor,
+    valid_frame_mask: torch.Tensor,
+    sample_weights: torch.Tensor,
+    ignore_pixel_mask: torch.Tensor,
+    ce_norm_bt: torch.Tensor,
+    comp_norm_bt: torch.Tensor,
+    has_ign: bool,
+    margin: float,
+    prompt_ce_scale: float,
+) -> torch.Tensor:
+    if not _use_triton_mo_ce(obj_logits):
+        with torch.enable_grad():
+            l_ = obj_logits.detach().float().requires_grad_(True)
+            l_ce, l_cp, _, _ = vos_q4_mo_ce_pytorch_ref(
+                l_,
+                target_masks,
+                valid_objects,
+                valid_frame_mask,
+                sample_weights,
+                ignore_pixel_mask,
+                has_ign,
+                margin,
+                prompt_ce_scale,
+            )
+            g = torch.autograd.grad((l_ce, l_cp), (l_,), (d_loss_ce.float(), d_loss_comp.float()), allow_unused=True)[0]
+            return (g if g is not None else torch.zeros_like(l_)).to(dtype=obj_logits.dtype)
+
+    B, T, K, H, W = obj_logits.shape
+    HW = H * W
+    BT = B * T
+    dev = obj_logits.device
+    block_hw = 512
+    n_tiles = (HW + block_hw - 1) // block_hw
+    k_static = _mo_ce_k_static(K)
+
+    ce_scale = (ce_norm_bt.float() * d_loss_ce.float()).contiguous()
+    comp_scale = (comp_norm_bt.float() * d_loss_comp.float()).contiguous()
+    val_u8 = valid_objects.to(device=dev, dtype=torch.uint8).contiguous()
+    d_logits = torch.empty((B, T, K, H, W), device=dev, dtype=obj_logits.dtype)
+
+    slb, slt, slk, slh, slw = obj_logits.stride()
+    stb, stt, stk, sth, stw = target_masks.stride()
+    if has_ign:
+        ign_4d = ignore_pixel_mask.squeeze(2) if ignore_pixel_mask.ndim == 5 else ignore_pixel_mask
+        sib, sit, sih, siw = ign_4d.stride()
+    else:
+        ign_4d = ignore_pixel_mask
+        sib = sit = sih = siw = 0
+
+    ck = _vos_q4_mo_ce_bwd_kernel[(n_tiles, BT)](
+        obj_logits,
+        target_masks,
+        ign_4d,
+        val_u8,
+        ce_scale,
+        comp_scale,
+        d_logits,
+        T,
+        K,
+        H,
+        W,
+        HW,
+        slb,
+        slt,
+        slk,
+        slh,
+        slw,
+        stb,
+        stt,
+        stk,
+        sth,
+        stw,
+        sib,
+        sit,
+        sih,
+        siw,
+        float(margin),
+        HAS_IGN=bool(has_ign),
+        K_STATIC=k_static,
+        BLOCK_HW=block_hw,
+        num_warps=4,
+    )
+    _MO_CE_COMPILED_KERNELS[f"vos_q4_mo_ce_bwd_k{k_static}_ign{int(has_ign)}"] = ck
+    return d_logits
+
+
+def _vos_q4_mo_ce_fwd_fake(
+    obj_logits: torch.Tensor,
+    target_masks: torch.Tensor,
+    valid_objects: torch.Tensor,
+    valid_frame_mask: torch.Tensor,
+    sample_weights: torch.Tensor,
+    ignore_pixel_mask: torch.Tensor,
+    has_ign: bool,
+    margin: float,
+    prompt_ce_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, K = int(obj_logits.shape[0]), int(obj_logits.shape[1]), int(obj_logits.shape[2])
+    return (
+        obj_logits.new_empty((), dtype=torch.float32),
+        obj_logits.new_empty((), dtype=torch.float32),
+        obj_logits.new_empty((B, T, K), dtype=torch.float32),
+        obj_logits.new_empty((B, T, K), dtype=torch.uint8),
+        obj_logits.new_empty((B * T,), dtype=torch.float32),
+        obj_logits.new_empty((B * T,), dtype=torch.float32),
+    )
+
+
+def _vos_q4_mo_ce_bwd_fake(
+    d_loss_ce: torch.Tensor,
+    d_loss_comp: torch.Tensor,
+    obj_logits: torch.Tensor,
+    target_masks: torch.Tensor,
+    valid_objects: torch.Tensor,
+    valid_frame_mask: torch.Tensor,
+    sample_weights: torch.Tensor,
+    ignore_pixel_mask: torch.Tensor,
+    ce_norm_bt: torch.Tensor,
+    comp_norm_bt: torch.Tensor,
+    has_ign: bool,
+    margin: float,
+    prompt_ce_scale: float,
+) -> torch.Tensor:
+    return obj_logits.new_empty(obj_logits.shape)
+
+
+def _vos_q4_mo_ce_setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple[torch.Tensor, ...]) -> None:
+    (
+        obj_logits,
+        target_masks,
+        valid_objects,
+        valid_frame_mask,
+        sample_weights,
+        ignore_pixel_mask,
+        has_ign,
+        margin,
+        prompt_ce_scale,
+    ) = inputs
+    _l_ce, _l_cp, _iou_gt, _gt_vis, ce_norm_bt, comp_norm_bt = output
+    ctx.save_for_backward(
+        obj_logits,
+        target_masks,
+        valid_objects,
+        valid_frame_mask,
+        sample_weights,
+        ignore_pixel_mask,
+        ce_norm_bt,
+        comp_norm_bt,
+    )
+    ctx.has_ign = bool(has_ign)
+    ctx.margin = float(margin)
+    ctx.prompt_ce_scale = float(prompt_ce_scale)
+
+
+def _vos_q4_mo_ce_autograd_bwd(
+    ctx: Any,
+    d_loss_ce: torch.Tensor | None,
+    d_loss_comp: torch.Tensor | None,
+    _d_iou: torch.Tensor | None = None,
+    _d_vis: torch.Tensor | None = None,
+    _d_cn: torch.Tensor | None = None,
+    _d_pn: torch.Tensor | None = None,
+) -> tuple[Any, ...]:
+    if d_loss_ce is None and d_loss_comp is None:
+        return (None,) * 9
+    (
+        obj_logits,
+        target_masks,
+        valid_objects,
+        valid_frame_mask,
+        sample_weights,
+        ignore_pixel_mask,
+        ce_norm_bt,
+        comp_norm_bt,
+    ) = ctx.saved_tensors
+    if d_loss_ce is None:
+        d_loss_ce = torch.zeros((), device=obj_logits.device, dtype=torch.float32)
+    if d_loss_comp is None:
+        d_loss_comp = torch.zeros((), device=obj_logits.device, dtype=torch.float32)
+    if not _use_triton_mo_ce(obj_logits):
+        with torch.enable_grad():
+            l_ = obj_logits.detach().float().requires_grad_(True)
+            l_ce, l_cp, _, _ = vos_q4_mo_ce_pytorch_ref(
+                l_,
+                target_masks,
+                valid_objects,
+                valid_frame_mask,
+                sample_weights,
+                ignore_pixel_mask,
+                ctx.has_ign,
+                ctx.margin,
+                ctx.prompt_ce_scale,
+            )
+            g = torch.autograd.grad((l_ce, l_cp), (l_,), (d_loss_ce.float(), d_loss_comp.float()), allow_unused=True)[0]
+            d_logits = (g if g is not None else torch.zeros_like(l_)).to(dtype=obj_logits.dtype)
+        return d_logits, None, None, None, None, None, None, None, None
+    d_logits = torch.ops.second_opt.vos_q4_mo_ce_bwd(
+        d_loss_ce,
+        d_loss_comp,
+        obj_logits,
+        target_masks,
+        valid_objects,
+        valid_frame_mask,
+        sample_weights,
+        ignore_pixel_mask,
+        ce_norm_bt,
+        comp_norm_bt,
+        ctx.has_ign,
+        ctx.margin,
+        ctx.prompt_ce_scale,
+    )
+    return d_logits, None, None, None, None, None, None, None, None
+
+
+def _vos_q4_mo_ce_autocast(
+    obj_logits: torch.Tensor,
+    target_masks: torch.Tensor,
+    valid_objects: torch.Tensor,
+    valid_frame_mask: torch.Tensor,
+    sample_weights: torch.Tensor,
+    ignore_pixel_mask: torch.Tensor,
+    has_ign: bool,
+    margin: float,
+    prompt_ce_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cuda", enabled=False):
+        return torch.ops.second_opt.vos_q4_mo_ce_fwd(
+            obj_logits,
+            target_masks,
+            valid_objects,
+            valid_frame_mask,
+            sample_weights,
+            ignore_pixel_mask,
+            has_ign,
+            margin,
+            prompt_ce_scale,
+        )
+
+
+_vos_q4_mo_ce_fwd_op.register_fake(_vos_q4_mo_ce_fwd_fake)
+_vos_q4_mo_ce_fwd_op.register_autograd(_vos_q4_mo_ce_autograd_bwd, setup_context=_vos_q4_mo_ce_setup_context)
+_SECOND_OPT_Q4_AUTOCAST_LIB.impl("vos_q4_mo_ce_fwd", _vos_q4_mo_ce_autocast, "AutocastCUDA")
+_vos_q4_mo_ce_bwd_op.register_fake(_vos_q4_mo_ce_bwd_fake)
+
+
+def _align_btk_tensor(t: torch.Tensor, B: int, T: int, K: int) -> torch.Tensor:
+    """Align `[B, T, K]`, `[B, K, T]`, or `[B, T]` (when K==1) cleanly to `[B, T, K]`."""
+    if t.ndim == 2 and K == 1 and tuple(t.shape) == (B, T):
+        return t.unsqueeze(-1)
+    if t.ndim == 3:
+        if tuple(t.shape) == (B, T, K):
+            return t
+        if tuple(t.shape) == (B, K, T):
+            return t.transpose(1, 2)
+    raise ValueError(f"Expected tensor of shape ({B}, {T}, {K}) or ({B}, {K}, {T}), got {tuple(t.shape)}")
+
+
+_MO_CORR_AUX_BATCH_KEYS: tuple[str, ...] = ("p_fwd", "p_warp", "p_bwd", "sim", "q", "k", "lse_col")
+_MO_CORR_AUX_STAGE_KEYS: tuple[str, ...] = ("q", "k", "sim", "p_fwd", "p_warp", "p_bwd", "hw")
+
+
+def _prepare_mo_corr_aux(
+    corr_aux_dict: dict[str, Any] | Sequence[Any],
+    targets_bk: torch.Tensor,
+    valid_bk: torch.Tensor,
+    B: int,
+    K: int,
+    *,
+    keep_proto_feats: bool = False,
+) -> list[dict[str, Any]]:
+    """Align `K`-batched `corr_aux` stages to `(B*K, ...)` and attach per-object `p_bwd` (Tier-1, `#933`).
+
+    Producers (`anchor_cv_in` / `anchor_cv_mid`) already emit `B*K`-row stages in `[B, K]` row-major
+    order for `K > 1`; `B`-row stages are expanded the same way. Any other leading dimension raises
+    `ValueError` before a kernel launches (`#926` zero-OOB contract). The backward warp
+    `p_bwd = A_{0->t}^T y_t` uses each object's own target masks, with invalid (padded) slots
+    zeroed before the area downsample, so padded slots carry zero supervision and zero gradient.
+
+    Unless `keep_proto_feats=True`, `q`/`k`/`lse_col` are dropped from the returned stages after
+    enrichment so the prototype loss stays off for `K > 1` (it only reads `q`/`k`).
+    """
+    from second_opt.vos.corr_kernels import triton_anchor_bwd_warp
+
+    BK = int(B) * int(K)
+    if targets_bk.ndim != 5 or int(targets_bk.shape[0]) != BK:
+        raise ValueError(
+            f"_prepare_mo_corr_aux targets_bk shape mismatch: {tuple(targets_bk.shape)} "
+            f"vs expected (B*K={BK}, T, 1, H, W)"
+        )
+    if tuple(valid_bk.shape) != (int(B), int(K)):
+        raise ValueError(
+            f"_prepare_mo_corr_aux valid_bk shape mismatch: {tuple(valid_bk.shape)} vs expected ({B}, {K})"
+        )
+    t_len = int(targets_bk.shape[1])
+    h_in, w_in = int(targets_bk.shape[-2]), int(targets_bk.shape[-1])
+
+    raw_stages: list[dict[str, Any]] = []
+    if isinstance(corr_aux_dict, dict):
+        if any(key in corr_aux_dict for key in _MO_CORR_AUX_STAGE_KEYS):
+            raw_stages.append(corr_aux_dict)
+        else:
+            raw_stages.extend(v for v in corr_aux_dict.values() if isinstance(v, dict))
+    elif isinstance(corr_aux_dict, (list, tuple)):
+        raw_stages.extend(v for v in corr_aux_dict if isinstance(v, dict))
+    else:
+        raise TypeError(f"Unsupported corr_aux_dict type: {type(corr_aux_dict).__name__}")
+
+    valid_f = valid_bk.reshape(BK, 1, 1, 1, 1).to(device=targets_bk.device, dtype=torch.float32)
+    ds_cache: dict[tuple[int, int], torch.Tensor] = {}
+    out_stages: list[dict[str, Any]] = []
+    for st in raw_stages:
+        st_new = dict(st)
+        for key in _MO_CORR_AUX_BATCH_KEYS:
+            t = st_new.get(key)
+            if not isinstance(t, torch.Tensor):
+                continue
+            nb = int(t.shape[0])
+            if nb == BK:
+                continue
+            if nb == int(B) and K > 1:
+                st_new[key] = t.unsqueeze(1).expand(int(B), int(K), *t.shape[1:]).reshape(BK, *t.shape[1:])
+            else:
+                raise ValueError(
+                    f"VOSMultiObjLossQ4 corr_aux batch mismatch: stage[{key!r}].shape={tuple(t.shape)} "
+                    f"vs expected leading dim B*K={BK} (or B={B})"
+                )
+
+        q_t = st_new.get("q")
+        k_t = st_new.get("k")
+        ls_t = st_new.get("logit_scale")
+        hw = st_new.get("hw")
+        if (
+            "p_bwd" not in st_new
+            and "sim" not in st_new
+            and q_t is not None
+            and k_t is not None
+            and ls_t is not None
+            and hw is not None
+        ):
+            if q_t.ndim != 4 or int(q_t.shape[1]) != t_len:
+                raise ValueError(
+                    f"VOSMultiObjLossQ4 corr_aux time mismatch: stage['q'].shape={tuple(q_t.shape)} "
+                    f"vs expected (B*K={BK}, T={t_len}, N, C)"
+                )
+            hp, wp = int(hw[0]), int(hw[1])
+            yt_ds = ds_cache.get((hp, wp))
+            if yt_ds is None:
+                yt_ds = F.interpolate(
+                    (targets_bk.float() * valid_f).reshape(BK * t_len, 1, h_in, w_in),
+                    size=(hp, wp),
+                    mode="area",
+                ).view(BK, t_len, hp * wp)
+                ds_cache[(hp, wp)] = yt_ds
+            st_new["p_bwd"] = triton_anchor_bwd_warp(q_t, k_t, yt_ds, ls_t, lse_col=st_new.get("lse_col"))
+
+        if not keep_proto_feats:
+            for key in ("q", "k", "lse_col"):
+                st_new.pop(key, None)
+        out_stages.append(st_new)
+    return out_stages
+
+
+class VOSMultiObjLossQ4(VOSLossQ4):
+    """Gen 10A Multi-Object `VOSMultiObjLossQ4(VOSLossQ4)` with Zero-FP32-Copy Fused CE + Competition Margin.
+
+    Combines 4 terms with exact `K=1` == padded `K=3` (`valid=[[True, False, False]]`) invariance:
+      1. `(K+1)`-way soft-aggregated pixel CE (`mo_ce_weight=1.0`, fused zero-FP32-copy Triton kernel).
+      2. Per-valid-object binary `VOSLossQ4` (`mo_obj_weight=1.0`, `1 / sqrt(K_active)` clip normalization),
+         including the `R5-4` cost-volume `corr_aux` term for `K > 1` (Gen 10B Tier-1 `#933`).
+      3. Explicit sibling competition margin (`mo_compete_weight=0.25, mo_compete_margin=2.0`, fused in Term 1).
+      4. `MemQualityHead` Smooth-L1 `pred_iou` (`mo_iou_weight=0.20`) + Focal/Brier `pred_occ` (`mo_occ_weight=0.25`).
+    """
+
+    def __init__(
+        self,
+        base: VOSLoss | nn.Module,
+        *,
+        mo_ce_weight: float = 1.0,
+        mo_obj_weight: float = 1.0,
+        mo_compete_weight: float = 0.25,
+        mo_compete_margin: float = 2.0,
+        mo_iou_weight: float = 0.20,
+        mo_occ_weight: float = 0.25,
+        mo_prompt_ce_scale: float = 0.25,
+        mo_occ_focal_gamma: float = 1.5,
+        mo_occ_brier_weight: float = 0.25,
+        mo_corr_aux_proto: bool = False,
+        **q4_kwargs: Any,
+    ) -> None:
+        super().__init__(base, **q4_kwargs)
+        self.mo_ce_weight: float = max(0.0, float(mo_ce_weight))
+        self.mo_obj_weight: float = max(0.0, float(mo_obj_weight))
+        self.mo_compete_weight: float = max(0.0, float(mo_compete_weight))
+        self.mo_compete_margin: float = float(mo_compete_margin)
+        self.mo_iou_weight: float = max(0.0, float(mo_iou_weight))
+        self.mo_occ_weight: float = max(0.0, float(mo_occ_weight))
+        self.mo_prompt_ce_scale: float = max(0.0, float(mo_prompt_ce_scale))
+        self.mo_occ_focal_gamma: float = max(0.0, float(mo_occ_focal_gamma))
+        self.mo_occ_brier_weight: float = max(0.0, float(mo_occ_brier_weight))
+        self.mo_corr_aux_proto: bool = bool(mo_corr_aux_proto)
+
+    def forward(
+        self,
+        mask_logits: torch.Tensor,
+        target_masks: torch.Tensor,
+        *,
+        valid_objects: torch.Tensor | None = None,
+        pred_iou: torch.Tensor | None = None,
+        pred_occ: torch.Tensor | None = None,
+        present_masks_k: torch.Tensor | None = None,
+        occ_logits: torch.Tensor | None = None,
+        valid_frame_mask: torch.Tensor | None = None,
+        ignore_pixel_mask: torch.Tensor | None = None,
+        sample_weights: torch.Tensor | None = None,
+        aux_mask_logits: Sequence[torch.Tensor] | None = None,
+        corr_aux_dict: dict[str, Any] | Sequence[Any] | None = None,
+        corr_aux_weight: float | None = None,
+        point_logits: torch.Tensor | None = None,
+        point_coords: torch.Tensor | None = None,
+        point_valid: torch.Tensor | None = None,
+        pointrend_weight: float | None = None,
+        unc_logits: torch.Tensor | None = None,
+        pass1_mask_logits_s4: torch.Tensor | None = None,
+        unc_weight: float | None = None,
+        pass1_aux_weight: float | None = None,
+        distractor_mask: torch.Tensor | None = None,
+        distractor_loss_weight: float | None = None,
+        aux_f16: torch.Tensor | None = None,
+        proto_loss_weight: float | None = None,
+        flicker_loss_weight: float | None = None,
+        flicker_occ_weight: float | None = None,
+        occ_brier_weight: float | None = None,
+        return_metrics: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        logits_5d = mask_logits.unsqueeze(2) if mask_logits.ndim == 4 else mask_logits
+        targets_5d = target_masks.unsqueeze(2) if target_masks.ndim == 4 else target_masks
+        if logits_5d.shape[:3] != targets_5d.shape[:3]:
+            raise ValueError(
+                f"mask_logits shape {tuple(logits_5d.shape)} incompatible with target_masks {tuple(targets_5d.shape)}"
+            )
+        if logits_5d.shape[-2:] != targets_5d.shape[-2:]:
+            b_r, t_r, k_r = logits_5d.shape[:3]
+            logits_5d = F.interpolate(
+                logits_5d.float().reshape(b_r * t_r, k_r, logits_5d.shape[-2], logits_5d.shape[-1]),
+                size=(targets_5d.shape[-2], targets_5d.shape[-1]),
+                mode="bilinear",
+                align_corners=False,
+            ).reshape(targets_5d.shape)
+
+        B, T, K, H, W = logits_5d.shape
+        dev = logits_5d.device
+        zero = logits_5d.reshape(-1)[:1].sum().float() * 0.0
+
+        if valid_objects is None:
+            valid_bk = torch.ones((B, K), dtype=torch.bool, device=dev)
+        else:
+            valid_bk = valid_objects.to(dtype=torch.bool, device=dev)
+        k_active = valid_bk.float().sum(dim=1).clamp_min(1.0)  # [B]
+        inv_sqrt_k = torch.rsqrt(k_active)                     # [B]
+
+        vf_bt = (
+            torch.ones((B, T), dtype=torch.float32, device=dev)
+            if valid_frame_mask is None
+            else valid_frame_mask.to(device=dev, dtype=torch.float32).reshape(B, T)
+        )
+        sw_b = (
+            torch.ones((B,), dtype=torch.float32, device=dev)
+            if sample_weights is None
+            else sample_weights.to(device=dev, dtype=torch.float32).reshape(B)
+        )
+
+        has_ign = ignore_pixel_mask is not None
+        if has_ign:
+            assert ignore_pixel_mask is not None
+            ign_4d = ignore_pixel_mask.squeeze(2) if ignore_pixel_mask.ndim == 5 else ignore_pixel_mask
+            if ign_4d.shape[-2:] != (H, W):
+                ign_4d = F.interpolate(
+                    ign_4d.float().reshape(B * T, 1, ign_4d.shape[-2], ign_4d.shape[-1]),
+                    size=(H, W),
+                    mode="nearest",
+                ).reshape(B, T, H, W)
+            ign_4d = ign_4d.to(device=dev)
+        else:
+            ign_4d = _get_dummies(dev)[0]
+
+        total_loss = zero
+
+        # --- Term 1 (`(K+1)`-way CE) & Term 3 (`L_compete` margin) + online detached IoU/vis ---
+        need_mo_ce = (self.mo_ce_weight > 0.0) or (self.mo_compete_weight > 0.0) or (pred_iou is not None) or (pred_occ is not None)
+        if need_mo_ce:
+            loss_ce, loss_comp, iou_gt, gt_vis_u8, _, _ = torch.ops.second_opt.vos_q4_mo_ce_fwd(
+                logits_5d,
+                targets_5d,
+                valid_bk,
+                vf_bt,
+                sw_b,
+                ign_4d,
+                has_ign,
+                self.mo_compete_margin,
+                self.mo_prompt_ce_scale,
+            )
+            gt_vis_btk = gt_vis_u8.to(dtype=torch.bool)
+            if self.mo_ce_weight > 0.0:
+                total_loss = total_loss + self.mo_ce_weight * loss_ce
+            if self.mo_compete_weight > 0.0:
+                total_loss = total_loss + self.mo_compete_weight * loss_comp
+        else:
+            loss_ce = zero
+            loss_comp = zero
+            iou_gt = None
+            gt_vis_btk = None
+
+        # --- Term 2: Per-valid-object binary VOSLossQ4 (`1 / sqrt(K_active)` clip-normalized) ---
+        obj_metrics: dict[str, float] = {}
+        if self.mo_obj_weight > 0.0:
+            if K == 1:
+                logits_bk = logits_5d
+                targets_bk = targets_5d
+                ign_bk = ignore_pixel_mask
+                dist_bk = distractor_mask
+                occ_bk = occ_logits
+                aux_bk = aux_mask_logits
+                p1_bk = pass1_mask_logits_s4
+                unc_bk = unc_logits
+            else:
+                logits_bk = logits_5d.permute(0, 2, 1, 3, 4).reshape(B * K, T, 1, H, W)
+                targets_bk = targets_5d.permute(0, 2, 1, 3, 4).reshape(B * K, T, 1, H, W)
+                ign_bk = (
+                    ign_4d.unsqueeze(1).expand(B, K, T, H, W).reshape(B * K, T, 1, H, W)
+                    if has_ign
+                    else None
+                )
+                if distractor_mask is not None:
+                    dm = distractor_mask.unsqueeze(2) if distractor_mask.ndim == 4 else distractor_mask
+                    if dm.shape[2] == K:
+                        dist_bk = dm.permute(0, 2, 1, 3, 4).reshape(B * K, T, 1, dm.shape[-2], dm.shape[-1])
+                    else:
+                        dist_bk = dm.unsqueeze(1).expand(B, K, T, 1, dm.shape[-2], dm.shape[-1]).reshape(
+                            B * K, T, 1, dm.shape[-2], dm.shape[-1]
+                        )
+                else:
+                    dist_bk = None
+                if occ_logits is not None:
+                    ol = _align_btk_tensor(occ_logits, B, T, K) if occ_logits.ndim == 3 and occ_logits.shape[2] == K else None
+                    occ_bk = ol.permute(0, 2, 1).reshape(B * K, T, 1) if ol is not None else None
+                else:
+                    occ_bk = None
+                if aux_mask_logits is not None:
+                    aux_bk = [
+                        (
+                            a.permute(0, 2, 1, 3, 4).reshape(B * K, T, 1, a.shape[-2], a.shape[-1])
+                            if a.ndim == 5 and a.shape[2] == K
+                            else a.unsqueeze(1).expand(B, K, *a.shape[1:]).reshape(B * K, *a.shape[1:])
+                        )
+                        for a in aux_mask_logits
+                    ]
+                else:
+                    aux_bk = None
+                if pass1_mask_logits_s4 is not None:
+                    p1 = pass1_mask_logits_s4
+                    p1_bk = (
+                        p1.permute(0, 2, 1, 3, 4).reshape(B * K, T, 1, p1.shape[-2], p1.shape[-1])
+                        if p1.ndim == 5 and p1.shape[2] == K
+                        else p1.unsqueeze(1).expand(B, K, *p1.shape[1:]).reshape(B * K, *p1.shape[1:])
+                    )
+                else:
+                    p1_bk = None
+                if unc_logits is not None:
+                    ul = unc_logits
+                    unc_bk = (
+                        ul.permute(0, 2, 1, 3, 4).reshape(B * K, T, 1, ul.shape[-2], ul.shape[-1])
+                        if ul.ndim == 5 and ul.shape[2] == K
+                        else ul.unsqueeze(1).expand(B, K, *ul.shape[1:]).reshape(B * K, *ul.shape[1:])
+                    )
+                else:
+                    unc_bk = None
+
+            vf_bk = (vf_bt[:, None, :] * valid_bk[:, :, None].float()).reshape(B * K, T).contiguous()
+            sw_bk = (sw_b[:, None] * valid_bk.float() * inv_sqrt_k[:, None]).reshape(B * K).contiguous()
+
+            # Gen 10B Tier-1 (`#933`): K>1 `corr_aux` on (B*K)-aligned stages with per-object `p_bwd`.
+            corr_aux_k: dict[str, Any] | Sequence[Any] | None = corr_aux_dict if K == 1 else None
+            corr_w_k: float | None = corr_aux_weight if K == 1 else None
+            if K > 1 and corr_aux_dict and T > 1:
+                want_corr = (
+                    (float(corr_aux_weight) > 0.0)
+                    if corr_aux_weight is not None
+                    else bool(self._enable_corr_aux)
+                )
+                want_proto = bool(self.mo_corr_aux_proto and self._enable_proto)
+                if want_corr or want_proto:
+                    corr_aux_k = _prepare_mo_corr_aux(
+                        corr_aux_dict,
+                        targets_bk,
+                        valid_bk,
+                        B,
+                        K,
+                        keep_proto_feats=self.mo_corr_aux_proto,
+                    )
+                    corr_w_k = corr_aux_weight
+            proto_w_k = proto_loss_weight if (K == 1 or self.mo_corr_aux_proto) else None
+
+            loss_obj, obj_metrics = super().forward(
+                logits_bk,
+                targets_bk,
+                occ_logits=occ_bk,
+                valid_frame_mask=vf_bk,
+                ignore_pixel_mask=ign_bk,
+                sample_weights=sw_bk,
+                aux_mask_logits=aux_bk,
+                corr_aux_dict=corr_aux_k,
+                corr_aux_weight=corr_w_k,
+                point_logits=point_logits if K == 1 else None,
+                point_coords=point_coords if K == 1 else None,
+                point_valid=point_valid if K == 1 else None,
+                pointrend_weight=pointrend_weight if K == 1 else None,
+                unc_logits=unc_bk,
+                pass1_mask_logits_s4=p1_bk,
+                unc_weight=unc_weight,
+                pass1_aux_weight=pass1_aux_weight,
+                distractor_mask=dist_bk,
+                distractor_loss_weight=distractor_loss_weight,
+                aux_f16=aux_f16 if K == 1 else None,
+                proto_loss_weight=proto_w_k,
+                flicker_loss_weight=flicker_loss_weight,
+                flicker_occ_weight=flicker_occ_weight,
+                occ_brier_weight=occ_brier_weight,
+                return_metrics=return_metrics,
+            )
+            total_loss = total_loss + self.mo_obj_weight * loss_obj
+        else:
+            loss_obj = zero
+
+        # --- Term 4: MemQualityHead Supervision (`pred_iou` Smooth-L1 + `pred_occ` Focal/Brier) ---
+        want_iou = (pred_iou is not None) and (self.mo_iou_weight > 0.0)
+        want_occ = (pred_occ is not None) and (self.mo_occ_weight > 0.0)
+        if want_iou or want_occ:
+            t_start = 1 if T > 1 else 0
+            if present_masks_k is not None:
+                pres_btk = _align_btk_tensor(present_masks_k, B, T, K).to(dtype=torch.bool, device=dev)
+            else:
+                assert gt_vis_btk is not None
+                pres_btk = gt_vis_btk
+
+            base_w_btk = (
+                (vf_bt[:, t_start:, None] > 0.5).float()
+                * valid_bk[:, None, :].float()
+                * (sw_b * inv_sqrt_k)[:, None, None]
+            )  # [B, T_eval, K]
+
+            if want_iou:
+                assert pred_iou is not None and iou_gt is not None
+                piou_btk = _align_btk_tensor(pred_iou, B, T, K).float()[:, t_start:, :]
+                vis_w = base_w_btk * pres_btk[:, t_start:, :].float()
+                iou_elem = F.smooth_l1_loss(piou_btk, iou_gt[:, t_start:, :].detach(), beta=0.1, reduction="none")
+                loss_iou = (iou_elem * vis_w).sum() / vis_w.sum().clamp_min(1e-6)
+                total_loss = total_loss + self.mo_iou_weight * loss_iou
+            else:
+                loss_iou = zero
+
+            if want_occ:
+                assert pred_occ is not None
+                pocc_btk = _align_btk_tensor(pred_occ, B, T, K).float()[:, t_start:, :]
+                y_occ = pres_btk[:, t_start:, :].float()
+                bce_o = F.binary_cross_entropy_with_logits(pocc_btk, y_occ, reduction="none")
+                p_o = torch.sigmoid(pocc_btk)
+                pt_o = torch.where(y_occ > 0.5, p_o, 1.0 - p_o)
+                focal_o = ((1.0 - pt_o).clamp_min(0.0) ** self.mo_occ_focal_gamma) * bce_o
+                brier_o = (p_o - y_occ).square()
+                occ_elem = focal_o + self.mo_occ_brier_weight * brier_o
+                loss_occ_mo = (occ_elem * base_w_btk).sum() / base_w_btk.sum().clamp_min(1e-6)
+                total_loss = total_loss + self.mo_occ_weight * loss_occ_mo
+            else:
+                loss_occ_mo = zero
+        else:
+            loss_iou = zero
+            loss_occ_mo = zero
+
+        if not return_metrics:
+            return total_loss, {}
+
+        vals = torch.stack(
+            [
+                total_loss.detach(),
+                loss_ce.detach(),
+                loss_obj.detach(),
+                loss_comp.detach(),
+                loss_iou.detach(),
+                loss_occ_mo.detach(),
+            ],
+            dim=0,
+        ).tolist()
+        metrics = dict(obj_metrics)
+        metrics["loss_total"] = float(vals[0])
+        metrics["loss_mo_ce"] = float(vals[1])
+        metrics["loss_mo_obj"] = float(vals[2])
+        metrics["loss_mo_compete"] = float(vals[3])
+        metrics["loss_mo_iou"] = float(vals[4])
+        metrics["loss_mo_occ"] = float(vals[5])
+        return total_loss, metrics
+
+
+def make_vos_multi_obj_loss_q4(
+    base: VOSLoss | nn.Module,
+    *,
+    mo_ce_weight: float = 1.0,
+    mo_obj_weight: float = 1.0,
+    mo_compete_weight: float = 0.25,
+    mo_compete_margin: float = 2.0,
+    mo_iou_weight: float = 0.20,
+    mo_occ_weight: float = 0.25,
+    mo_prompt_ce_scale: float = 0.25,
+    mo_occ_focal_gamma: float = 1.5,
+    mo_occ_brier_weight: float = 0.25,
+    mo_corr_aux_proto: bool = False,
+    **q4_kwargs: Any,
+) -> VOSMultiObjLossQ4:
+    """Wrap any `VOSLoss` (or `CompilableVOSLoss`) into a Gen 10A `VOSMultiObjLossQ4`."""
+    return VOSMultiObjLossQ4(
+        base,
+        mo_ce_weight=mo_ce_weight,
+        mo_obj_weight=mo_obj_weight,
+        mo_compete_weight=mo_compete_weight,
+        mo_compete_margin=mo_compete_margin,
+        mo_iou_weight=mo_iou_weight,
+        mo_occ_weight=mo_occ_weight,
+        mo_prompt_ce_scale=mo_prompt_ce_scale,
+        mo_occ_focal_gamma=mo_occ_focal_gamma,
+        mo_occ_brier_weight=mo_occ_brier_weight,
+        mo_corr_aux_proto=mo_corr_aux_proto,
+        **q4_kwargs,
+    )
+
+
 __all__ = [
+    "NEG_INF_LOGIT",
     "VOSLossQ4",
+    "VOSMultiObjLossQ4",
     "clear_vos_q4_caches",
     "compute_distractor_v2_loss",
     "compute_flicker_loss",
     "compute_occ_brier_loss",
+    "compute_other_masks",
     "compute_proto_margin_loss",
+    "get_vos_mo_ce_compiled_kernels",
     "make_vos_loss_q4",
+    "make_vos_multi_obj_loss_q4",
+    "soft_aggregate_logits",
     "unpatch_vos_loss_q4",
+    "vos_q4_mo_ce_pytorch_ref",
 ]

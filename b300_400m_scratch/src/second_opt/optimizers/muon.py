@@ -938,14 +938,21 @@ if _HAS_TRITON:
         LrMult_ptr,    # (K,) float32 per-matrix LR multiplier (used iff HAS_MULT)
         WdMult_ptr,    # (K,) float32 per-matrix WD multiplier (used iff HAS_MULT)
         Scalars_ptr,   # (3,) FP32 dynamic GPU scalars: [ref_lr, wd_factor_or_ref_wd_eff, inv_bc2]
+        SendBuf_ptr,   # flat BF16 all_gather send_buf (written iff WRITE_SENDBUF)
+        SendOffs_ptr,  # (K,) int64 offsets into SendBuf_ptr (used iff WRITE_SENDBUF)
         R,
         C,
         HAS_NORMUON: tl.constexpr,
         CAUTIOUS_WD: tl.constexpr,
         HAS_MULT: tl.constexpr,
+        WRITE_SENDBUF: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        """Super-bucket Pass 3c: CUDA-Graph-safe unpack + NorMuon scale + per-matrix LR/WD + CWD."""
+        """Super-bucket Pass 3c: CUDA-Graph-safe unpack + NorMuon scale + per-matrix LR/WD + CWD.
+
+        With `WRITE_SENDBUF`, also writes the updated parameter as BF16 into the ZeRO-1 `send_buf`
+        at the same flat-storage offset the BF16 pack kernel would use (bit-identical to a separate pack).
+        """
         pid_r = tl.program_id(0)
         pid_c = tl.program_id(1)
         pid_k = tl.program_id(2).to(tl.int64)
@@ -997,21 +1004,31 @@ if _HAS_TRITON:
         if is_tr != 0:
             u_orig = tl.trans(u_tile)
             p_mask = (cc[:, None] < m_k) & (rr[None, :] < n_k)
-            p_ptrs = p_ptr + cc[:, None].to(tl.int64) * n_k + rr[None, :].to(tl.int64)
+            lin_offs = cc[:, None].to(tl.int64) * n_k + rr[None, :].to(tl.int64)
+            p_ptrs = p_ptr + lin_offs
             pv = tl.load(p_ptrs, mask=p_mask, other=0.0)
             if CAUTIOUS_WD:
                 eff_wd = tl.where((u_orig * pv) > 0.0, wd_factor, 1.0)
             else:
                 eff_wd = wd_factor
-            tl.store(p_ptrs, pv * eff_wd + neg_eff_lr * u_orig, mask=p_mask)
+            p_new = pv * eff_wd + neg_eff_lr * u_orig
+            tl.store(p_ptrs, p_new, mask=p_mask)
+            if WRITE_SENDBUF:
+                sb_off = tl.load(SendOffs_ptr + pid_k)
+                tl.store(SendBuf_ptr + sb_off + lin_offs, p_new.to(tl.bfloat16), mask=p_mask)
         else:
-            p_ptrs = p_ptr + rr[:, None].to(tl.int64) * n_k + cc[None, :].to(tl.int64)
+            lin_offs = rr[:, None].to(tl.int64) * n_k + cc[None, :].to(tl.int64)
+            p_ptrs = p_ptr + lin_offs
             pv = tl.load(p_ptrs, mask=in_mask, other=0.0)
             if CAUTIOUS_WD:
                 eff_wd = tl.where((u_tile * pv) > 0.0, wd_factor, 1.0)
             else:
                 eff_wd = wd_factor
-            tl.store(p_ptrs, pv * eff_wd + neg_eff_lr * u_tile, mask=in_mask)
+            p_new = pv * eff_wd + neg_eff_lr * u_tile
+            tl.store(p_ptrs, p_new, mask=in_mask)
+            if WRITE_SENDBUF:
+                sb_off = tl.load(SendOffs_ptr + pid_k)
+                tl.store(SendBuf_ptr + sb_off + lin_offs, p_new.to(tl.bfloat16), mask=in_mask)
 
     @triton.jit
     def _batched_syrk_bf16_2dtma_kernel(
@@ -1892,6 +1909,7 @@ class _GroupPlan:
     cg_warmed_streams: set[int] = field(default_factory=set)
     canon_cg_packed_sendbuf: bool = False
     canon_cg_phase_packed_sendbuf: bool = False
+    sb_cg_packed_sendbuf: bool = False
     is_unified_multigroup: bool = False
 
 
@@ -3224,9 +3242,14 @@ class MuonOptimizer(torch.optim.Optimizer):
             self._run_ns_bucket(sb)  # type: ignore[arg-type]
 
     def _launch_sb_apply(self, plan: _GroupPlan) -> None:
-        """Launch fused Triton NorMuon V-EMA scale + unpack + per-matrix LR/WD + CWD + update."""
+        """Launch fused Triton NorMuon V-EMA scale + unpack + per-matrix LR/WD + CWD + update.
+
+        When a ZeRO-1 `send_buf` is bound and covers every parameter of a super-bucket, the apply
+        kernel also writes BF16 weights into it (`plan.sb_cg_packed_sendbuf` records full coverage).
+        """
         assert plan.cg_scalars_dev is not None
         has_mult = bool(plan.is_unified_multigroup)
+        all_sent = self._sendbuf_sharding is not None
         for sb in plan.super_buckets:
             assert (
                 sb.p_ptrs_dev is not None
@@ -3271,6 +3294,12 @@ class MuonOptimizer(torch.optim.Optimizer):
 
             lr_m_arg = sb.lr_mult_dev if (has_mult and sb.lr_mult_dev is not None) else sb.scale_fac_dev
             wd_m_arg = sb.wd_mult_dev if (has_mult and sb.wd_mult_dev is not None) else sb.scale_fac_dev
+            sb_entry = self._resolve_sendbuf_entry(sb)  # type: ignore[arg-type]
+            write_sb = bool(sb_entry is not None and sb_entry[2])
+            if not write_sb:
+                all_sent = False
+            sb_buf_arg = sb_entry[0] if (write_sb and sb_entry is not None) else sb.M_flat
+            sb_offs_arg = sb_entry[1] if (write_sb and sb_entry is not None) else sb.p_ptrs_dev
             _sb_unpack_apply_kernel[(triton.cdiv(sb.R, 64), triton.cdiv(sb.C, 64), sb.count)](
                 sb.p_ptrs_dev,
                 sb.out_buf,
@@ -3284,14 +3313,18 @@ class MuonOptimizer(torch.optim.Optimizer):
                 lr_m_arg,
                 wd_m_arg,
                 plan.cg_scalars_dev,
+                sb_buf_arg,
+                sb_offs_arg,
                 sb.R,
                 sb.C,
                 HAS_NORMUON=self.normuon,
                 CAUTIOUS_WD=self.cautious_wd,
                 HAS_MULT=has_mult,
+                WRITE_SENDBUF=write_sb,
                 BLOCK=64,
                 num_warps=8,
             )
+        plan.sb_cg_packed_sendbuf = bool(all_sent)
 
     def _step_superbucket_fallback(
         self,
@@ -3435,11 +3468,14 @@ class MuonOptimizer(torch.optim.Optimizer):
         recorder: StepTimingRecorder,
         nesterov_alpha: float = 1.0,
         group_lr_wd_eff: dict[int, tuple[float, float]] | None = None,
-    ) -> None:
-        """Execute one zero-padded super-bucket step with pointer-ring CUDAGraph replay."""
+    ) -> bool:
+        """Execute one zero-padded super-bucket step with pointer-ring CUDAGraph replay.
+
+        Returns True iff every parameter was written directly into the bound BF16 `send_buf`.
+        """
         all_grads = [p.grad for p in plan.all_params]
         if all(g is None for g in all_grads):
-            return
+            return False
         all_present = all(g is not None for g in all_grads)
 
         cs = self._fused_clip_scale
@@ -3480,7 +3516,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                 nesterov_alpha=nesterov_alpha,
                 group_lr_wd=grp_lr_wdf,
             )
-            return
+            return False
 
         s0 = plan.super_buckets[0].step_counts[0]
         uniform_step = (not self.normuon) or all(
@@ -3502,7 +3538,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                 nesterov_alpha=nesterov_alpha,
                 group_lr_wd=grp_lr_wdf,
             )
-            return
+            return False
 
         next_step = s0 + 1
         if self.normuon:
@@ -3571,8 +3607,11 @@ class MuonOptimizer(torch.optim.Optimizer):
         cur_stream_id = int(cur_stream.cuda_stream)
         cap_stream = None if cur_stream == torch.cuda.default_stream(device=dev) else cur_stream
         cs_ptr = int(cs.data_ptr()) if cs is not None else 0
+        sb_id = id(self._sendbuf_sharding) if self._sendbuf_sharding is not None else 0
         cur_key: tuple[Any, ...] = (
             cs_ptr,
+            sb_id,
+            self._sendbuf_phase if self._sendbuf_sharding is not None else "",
             cur_stream_id,
             plan.is_unified_multigroup,
             momentum,
@@ -3590,7 +3629,7 @@ class MuonOptimizer(torch.optim.Optimizer):
             if not self.profile_timings:
                 if plan.cg_graph is not None and plan.cg_key == cur_key:
                     plan.cg_graph.replay()
-                    return
+                    return bool(plan.sb_cg_packed_sendbuf)
                 if plan.cg_last_key == cur_key and plan.cg_mono_capture_count < 4:
                     g_all = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g_all, stream=cap_stream):
@@ -3602,7 +3641,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                     plan.cg_mono_capture_count += 1
                     plan.cg_capture_count = plan.cg_mono_capture_count + plan.cg_phase_capture_count
                     g_all.replay()
-                    return
+                    return bool(plan.sb_cg_packed_sendbuf)
             else:
                 if plan.cg_phase_graphs is not None and plan.cg_phase_key == cur_key:
                     g_st, g_dc, g_ap = plan.cg_phase_graphs
@@ -3612,7 +3651,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                         g_dc.replay()
                     with recorder.record("apply_ms"):
                         g_ap.replay()
-                    return
+                    return bool(plan.sb_cg_packed_sendbuf)
                 if plan.cg_last_key == cur_key and plan.cg_phase_capture_count < 4:
                     g_st = torch.cuda.CUDAGraph()
                     g_dc = torch.cuda.CUDAGraph()
@@ -3633,7 +3672,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                         g_dc.replay()
                     with recorder.record("apply_ms"):
                         g_ap.replay()
-                    return
+                    return bool(plan.sb_cg_packed_sendbuf)
 
         plan.cg_warmup_done = True
         plan.cg_warmed_streams.add(cur_stream_id)
@@ -3644,6 +3683,7 @@ class MuonOptimizer(torch.optim.Optimizer):
             self._launch_sb_decomp(plan)
         with recorder.record("apply_ms"):
             self._launch_sb_apply(plan)
+        return bool(plan.sb_cg_packed_sendbuf)
 
     def _launch_canon_stats(
         self,
@@ -4014,7 +4054,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                 group_lr_wd_eff[g_idx] = (glr, gwde)
             uplan = self._get_or_build_unified_superbucket_plan(non_empty_groups)
             ref_lr0, ref_wde0 = group_lr_wd_eff[non_empty_groups[0]]
-            self._step_superbucket_group(
+            sb_packed = self._step_superbucket_group(
                 uplan,
                 ref_lr0,
                 1.0 - ref_wde0,
@@ -4024,6 +4064,7 @@ class MuonOptimizer(torch.optim.Optimizer):
                 nesterov_alpha=nesterov_alpha,
                 group_lr_wd_eff=group_lr_wd_eff,
             )
+            self._sendbuf_packed_this_step = bool(self._sendbuf_sharding is not None and sb_packed)
             timings = recorder.collect(keys=_MATRIX_TIMING_KEYS, lazy=True)
             self.last_step_timings = timings
             return timings
@@ -4050,7 +4091,7 @@ class MuonOptimizer(torch.optim.Optimizer):
             plan = self._get_or_build_plan(group_idx, group)
 
             if plan.super_buckets:
-                self._step_superbucket_group(
+                sb_packed = self._step_superbucket_group(
                     plan,
                     lr,
                     wd_factor,
@@ -4059,7 +4100,8 @@ class MuonOptimizer(torch.optim.Optimizer):
                     recorder,
                     nesterov_alpha=nesterov_alpha,
                 )
-                all_groups_packed = False
+                if not sb_packed:
+                    all_groups_packed = False
                 continue
 
             if self.use_cudagraph:

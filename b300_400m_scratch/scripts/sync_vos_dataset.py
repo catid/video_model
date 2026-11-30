@@ -82,6 +82,49 @@ except Exception:
 DEFAULT_DATASETS_REMOTE = "git@github.com:catid/autolabel_video.git"
 DEFAULT_LFS_DATASETS_DIR = REPO_ROOT / "data" / "autolabel_datasets"
 
+# Verified SHA256 allowlist for remote `datasets`-branch restore scripts before execution.
+# Audit any upstream diff to these files before updating these digests.
+ALLOWED_RESTORE_SCRIPTS_SHA256: dict[str, str] = {
+    "restore.py": "66c6f6a09d7bb9f9f26d943c534651fe6a5e24c8ec9b006c294db8999a64f81f",
+    "release_annotations.py": "e0f073297a7efab5a1e2acbea07decc47cb07bbb35122d2eba37f7f5c8d7a0c0",
+    "release_media.py": "0b85be432311e09cb544b9a3b8894a8216bed7306a50657a2d47f09d40c51989",
+}
+
+
+def _verify_restore_scripts(repo_dir: Path, *, allowlist: dict[str, str] | None = None) -> None:
+    """Verify remote `restore.py` and its core helper modules match pinned SHA256 digests."""
+    for bad_hook in ("sitecustomize.py", "usercustomize.py"):
+        if (repo_dir / bad_hook).exists():
+            raise RuntimeError(f"Refusing to execute restore.py: unexpected {bad_hook} in {repo_dir}")
+    expected_map = ALLOWED_RESTORE_SCRIPTS_SHA256 if allowlist is None else allowlist
+    for fname, expected_sha in expected_map.items():
+        fpath = repo_dir / fname
+        if fpath.is_symlink() or not fpath.is_file():
+            raise RuntimeError(f"Refusing to execute restore.py: {fpath} is missing or is a symlink")
+        actual_sha = compute_file_sha256(fpath)
+        if actual_sha != expected_sha:
+            raise RuntimeError(
+                f"Refusing to execute unverified {fname} in {repo_dir}: "
+                f"got sha256:{actual_sha}, expected sha256:{expected_sha}. "
+                "Audit upstream diff before updating ALLOWED_RESTORE_SCRIPTS_SHA256."
+            )
+
+
+def _make_restore_subprocess_env() -> dict[str, str]:
+    """Return hardened offline environment for executing verified restore.py."""
+    env = dict(os.environ)
+    env["PYTHONNOUSERSITE"] = "1"
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
+    env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    if env.get("LD_LIBRARY_PATH"):
+        clean_ld = ":".join(p for p in env["LD_LIBRARY_PATH"].split(":") if p and p.startswith("/"))
+        if clean_ld:
+            env["LD_LIBRARY_PATH"] = clean_ld
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    return env
+
 
 def _find_live_tmux_ssh_sock() -> str | None:
     for cmd in (["tmux", "show-environment", "SSH_AUTH_SOCK"], ["tmux", "show-environment", "-g", "SSH_AUTH_SOCK"]):
@@ -153,6 +196,7 @@ def sync_lfs_datasets_repo(
     *,
     remote_url: str = DEFAULT_DATASETS_REMOTE,
     branch: str = "datasets",
+    expected_commit: str | None = None,
     dry_run: bool = False,
     restore_workers: int = 16,
     lfs_transfers: int = 8,
@@ -220,6 +264,22 @@ def sync_lfs_datasets_repo(
         if proc2.returncode != 0:
             return {"status": "error", "step": "checkout", "stderr": proc2.stderr.strip()[:300]}
 
+    if expected_commit is not None:
+        exp_sha = expected_commit.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", exp_sha):
+            raise ValueError(f"expected_commit must be a 40-char git SHA, got {expected_commit!r}")
+        head_proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        actual_head = head_proc.stdout.strip().lower()
+        if head_proc.returncode != 0 or actual_head != exp_sha:
+            raise RuntimeError(
+                f"Refusing LFS sync: checked out HEAD {actual_head!r} != expected_commit {exp_sha!r}"
+            )
+
     ds_meta_path = repo_dir / "dataset.json"
     if not ds_meta_path.is_file():
         return {"status": "error", "step": "dataset.json_missing"}
@@ -273,7 +333,8 @@ def sync_lfs_datasets_repo(
     if proc_lfs.returncode != 0:
         return {"status": "error", "step": "lfs_pull", "tag": tag, "stderr": proc_lfs.stderr.strip()[:300]}
 
-    # 3. Restore & SHA-verify the release tree
+    # 3. Verify restore scripts against pinned SHA256 allowlist, then restore & SHA-verify release tree
+    _verify_restore_scripts(repo_dir)
     if restored_dir.exists():
         import shutil
 
@@ -287,6 +348,7 @@ def sync_lfs_datasets_repo(
             "--workers",
             str(max(1, min(16, int(restore_workers)))),
         ],
+        env=_make_restore_subprocess_env(),
         capture_output=True,
         text=True,
         timeout=1800,
@@ -1270,6 +1332,7 @@ def sync_dataset(
     sync_lfs_datasets: bool = False,
     lfs_datasets_dir: Path = DEFAULT_LFS_DATASETS_DIR,
     lfs_restored_dir: Path | None = None,
+    expected_lfs_commit: str | None = None,
     build_custom_val: bool = False,
     authoritative_lfs_manifest: bool = True,
     dry_run: bool = False,
@@ -1296,6 +1359,7 @@ def sync_dataset(
     if sync_lfs_datasets:
         lfs_info = sync_lfs_datasets_repo(
             lfs_datasets_dir,
+            expected_commit=expected_lfs_commit,
             dry_run=dry_run,
             restore_workers=min(16, max(1, workers)),
         )
@@ -1585,6 +1649,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--autolabel-repo-dir", type=Path, default=REPO_ROOT / "external" / "autolabel_video")
     parser.add_argument("--lfs-datasets-dir", type=Path, default=DEFAULT_LFS_DATASETS_DIR)
     parser.add_argument("--lfs-restored-dir", type=Path, default=None, help="Optional pre-restored release directory")
+    parser.add_argument("--expected-lfs-commit", type=str, default=None, help="Optional pinned 40-char git SHA for LFS datasets checkout")
     parser.add_argument("--git-pull", action="store_true", help="Pull latest metadata on external/autolabel_video")
     parser.add_argument("--sync-lfs-datasets", action="store_true", help="Pull & restore latest Git LFS datasets branch")
     parser.add_argument("--build-custom-val", action="store_true", help="Freeze custom_val_videos.json from release val splits")
@@ -1606,6 +1671,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         sync_lfs_datasets=args.sync_lfs_datasets,
         lfs_datasets_dir=args.lfs_datasets_dir,
         lfs_restored_dir=args.lfs_restored_dir,
+        expected_lfs_commit=args.expected_lfs_commit,
         build_custom_val=args.build_custom_val,
         authoritative_lfs_manifest=not args.union_parent,
         dry_run=args.dry_run,

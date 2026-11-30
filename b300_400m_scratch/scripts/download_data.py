@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import os
 import struct
 import time
@@ -23,6 +24,7 @@ import numpy as np
 from huggingface_hub import hf_hub_download
 
 REPO_ID = "kjj0/finewebedu10B-gpt2"
+REPO_REVISION = "440d9d739f970c5d80492e12e81d63d60622ca30"
 HEADER_BYTES = 1024
 EXPECTED_MAGIC = 20240520
 EXPECTED_VERSION = 1
@@ -99,15 +101,36 @@ def download_one(
             force_download = True
 
     t0 = time.perf_counter()
+    if repo_id != REPO_ID:
+        raise ValueError(
+            f"Refusing unpinned download from non-default repo_id={repo_id!r} "
+            f"(only {REPO_ID!r} @ {REPO_REVISION} is pinned)"
+        )
     hf_hub_download(
         repo_id=repo_id,
         filename=filename,
         repo_type="dataset",
+        revision=REPO_REVISION,
         local_dir=str(output_dir),
         force_download=force_download,
     )
     elapsed = time.perf_counter() - t0
     info = verify_shard(dest)
+    # Verify against HF Hub LFS SHA256 metadata if present in local_dir cache
+    meta_p = output_dir / ".cache" / "huggingface" / "download" / f"{filename}.metadata"
+    if meta_p.is_file():
+        meta_lines = [ln.strip() for ln in meta_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        if len(meta_lines) >= 2 and len(meta_lines[1]) == 64:
+            expected_sha = meta_lines[1].lower()
+            h = hashlib.sha256()
+            with dest.open("rb") as fh:
+                while chunk := fh.read(4 * 1024 * 1024):
+                    h.update(chunk)
+            actual_sha = h.hexdigest()
+            if actual_sha != expected_sha:
+                dest.unlink(missing_ok=True)
+                raise ValueError(f"{filename}: SHA256 mismatch {actual_sha} != {expected_sha}")
+            info["sha256"] = actual_sha
     info["status"] = f"downloaded ({elapsed:.1f}s, {info['size_bytes'] / elapsed / 1e6:.1f} MB/s)"
     return info
 

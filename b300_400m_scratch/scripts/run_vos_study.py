@@ -232,7 +232,7 @@ GEN8_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8", "family": "corr_gdn2_v3", "tag": "g8b_2h2g4a_2tap_ic2", "default_bs": 4},
 ]
 
-# Gen 9A official ~400M presets (Fast2Tap-v2, Fast2Tap-v2-SlimB, Fast2Tap-IC2, HR64+AsymTopK, GDN2-OccFreeze+Q8, S8Win2+RingProto, Super-Chimera)
+# Gen 9A/9B official ~400M presets (Fast2Tap-v2, SlimB, Fast2Tap-IC2, HR64+AsymTopK, GDN2-OccFreeze+TritonQ8, S8Win2+RingProto, Chimera, IC2+S8Win2, Gen9B Apex)
 GEN9_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_fast2tap_v2", "default_bs": 4},
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_fast2tap_v2_slimb", "default_bs": 4},
@@ -241,9 +241,32 @@ GEN9_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_gdnfreeze_q8_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_gdnfreeze_q8", "default_bs": 4},
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_s8win2_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_s8win2", "default_bs": 4},
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_chimera_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_chimera", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_ic2_s8win2_2048_l8", "family": "corr_gdn2_v3", "tag": "g9b_ic2_s8win2", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_ic2_q8_s8win2_2048_l8", "family": "corr_gdn2_v3", "tag": "g9b_apex_ic2_q8_s8win2", "default_bs": 4},
 ]
 
-# All 97 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+# 7 Gen 10A official ~400M presets (`#894`/`#901`: Multi-Obj K=3 Shared-Trunk, DiscMF+ObjPtr+MemQual, S8-RecMem, Closed-Loop+v0-Fixed AsymKV+Recycled-Top2, SlimB+Gluon-NVFP4+FP8 h_pre, & Gen 10A Apex K=3)
+GEN10_ARCH_PRESETS: list[dict[str, Any]] = [
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_mo_idbank_k3_2048_l8", "family": "corr_gdn2_v3", "tag": "g10a_mo_idbank_k3", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_ic2_mo_idbank_k3_2048_l8", "family": "corr_gdn2_v3", "tag": "g10a_ic2_mo_idbank_k3", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_discmf_ptr_mq_2048_l8", "family": "corr_gdn2_v3", "tag": "g10a_discmf_ptr_mq", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_s8recmem_2048_l8", "family": "corr_gdn2_v3", "tag": "g10a_s8recmem", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_closedloop_fgkv_2048_l8", "family": "corr_gdn2_v3", "tag": "g10a_closedloop_fgkv", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_2048_l8", "family": "corr_gdn2_v3", "tag": "g10a_slimb_hprefp8", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_g10_apex_k3_2048_l8", "family": "corr_gdn2_v3", "tag": "g10a_apex_k3", "default_bs": 4},
+]
+
+# 5 Gen 10B official ~400M presets (`#957` item 6 + `#1036` CARBON P2-1): Gen 10A SlimB winner (`g10a_7`) + 1 feature bundle each
+# (see `models.py::_GEN10B_SLIMB_ARMS` for the exact bundles; diffs vs SlimB are asserted in `tests/test_gen10b_presets.py`)
+GEN10B_ARCH_PRESETS: list[dict[str, Any]] = [
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_2048_l8", "family": "corr_gdn2_v3", "tag": "g10b_slimb_ic2", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_s8win2_2048_l8", "family": "corr_gdn2_v3", "tag": "g10b_slimb_s8win2_ring", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_closedloop_fgkv_2048_l8", "family": "corr_gdn2_v3", "tag": "g10b_slimb_closedloop", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_discmf_ptr_mq_2048_l8", "family": "corr_gdn2_v3", "tag": "g10b_slimb_discmf_ptr_mq", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_mo_idbank_k3_2048_l8", "family": "corr_gdn2_v3", "tag": "slimb_hprefp8_mo_idbank_k3", "default_bs": 4},
+]
+
+# All 111 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
 ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     GEN1_ARCH_PRESETS
     + GEN1B_COMPOSE_PRESETS
@@ -254,6 +277,8 @@ ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     + GEN7_ARCH_PRESETS
     + GEN8_ARCH_PRESETS
     + GEN9_ARCH_PRESETS
+    + GEN10_ARCH_PRESETS
+    + GEN10B_ARCH_PRESETS
 )
 
 # Default B300-optimized VOS optimizer kwargs (`#250` + `#314`/`#319` Gen 3 optimizers)
@@ -917,6 +942,15 @@ def extract_run_metrics(summary: dict[str, Any]) -> dict[str, Any]:
             return float(val) if val is not None else None
         return None
 
+    def _opt_float(primary_val: Any, fallback_dict: Any = None, fallback_key: str | None = None) -> float | None:
+        if primary_val is not None:
+            return float(primary_val)
+        if fallback_key is not None and isinstance(fallback_dict, dict) and fallback_dict.get(fallback_key) is not None:
+            return float(fallback_dict[fallback_key])
+        return None
+
+    extra_ema_dict = res.get("extra_val_ema") if isinstance(res.get("extra_val_ema"), dict) else {}
+
     cal = res.get("iso_time_calibration") or {}
     warmup_overhead_s = float(cal.get("warmup_overhead_s", 0.0))
     projected_budget_clips = int(cal.get("projected_clips", 0))
@@ -1061,6 +1095,36 @@ def extract_run_metrics(summary: dict[str, Any]) -> dict[str, Any]:
             and (res["extra_val_ema"].get("tta_hflip_composed_s2l_rz_hmm_bayes_jf") is not None)
             else None
         ),
+        # Gen 9/10 Eval-v3, MS-640 & Shadow-Soup headline keys (`[CARBON P3-2]`)
+        "final_ema_eval_v3_hmm_v2_jf": _opt_float(res.get("final_ema_eval_v3_hmm_v2_jf"), best_dict, "eval_v3_hmm_v2_jf"),
+        "final_ema_eval_v3_roi_v3_jf": _opt_float(res.get("final_ema_eval_v3_roi_v3_jf"), best_dict, "eval_v3_roi_v3_jf"),
+        "final_ema_eval_v3_composed_jf": _opt_float(res.get("final_ema_eval_v3_composed_jf"), best_dict, "eval_v3_composed_jf"),
+        "final_ema_eval_v3_tta_jf": _opt_float(res.get("final_ema_eval_v3_tta_jf"), best_dict, "eval_v3_tta_jf"),
+        "final_ema_eval_v3_tta_hmm_v2_jf": _opt_float(res.get("final_ema_eval_v3_tta_hmm_v2_jf"), best_dict, "eval_v3_tta_hmm_v2_jf"),
+        "final_ema_eval_v3_tta_composed_jf": _opt_float(res.get("final_ema_eval_v3_tta_composed_jf"), best_dict, "eval_v3_tta_composed_jf"),
+        "final_ema_eval_v3_ms640_hmm_v2_jf": _opt_float(res.get("final_ema_eval_v3_ms640_hmm_v2_jf"), best_dict, "eval_v3_ms640_hmm_v2_jf"),
+        "final_ema_eval_v3_ms640_std_hmm_jf": _opt_float(res.get("final_ema_eval_v3_ms640_std_hmm_jf"), best_dict, "eval_v3_ms640_std_hmm_jf"),
+        "final_ema_ms640_tta_jf": _opt_float(res.get("final_ema_ms640_tta_jf"), best_dict, "ms640_tta_jf"),
+        "final_ema_ms640_tta_composed_jf": _opt_float(res.get("final_ema_ms640_tta_composed_jf"), best_dict, "ms640_tta_composed_jf"),
+        "final_ema_ms640_tta_composed_s2l_rz_hmm_best": _opt_float(
+            res.get("final_ema_ms640_tta_composed_s2l_rz_hmm_best"),
+            best_dict,
+            "ms640_tta_composed_s2l_rz_hmm_best",
+        ),
+        "shadow_soup_best_jf": _opt_float(res.get("shadow_soup_best_jf")),
+        "shadow_soup_best_name": res.get("shadow_soup_best_name"),
+        "extra_val_ema_eval_v3_composed_jf": _opt_float(res.get("extra_val_ema_eval_v3_composed_jf"), extra_ema_dict, "eval_v3_composed_jf"),
+        "extra_val_ema_eval_v3_tta_composed_jf": _opt_float(res.get("extra_val_ema_eval_v3_tta_composed_jf"), extra_ema_dict, "eval_v3_tta_composed_jf"),
+        "extra_val_ema_eval_v3_ms640_hmm_v2_jf": _opt_float(res.get("extra_val_ema_eval_v3_ms640_hmm_v2_jf"), extra_ema_dict, "eval_v3_ms640_hmm_v2_jf"),
+        "extra_val_ema_eval_v3_ms640_std_hmm_jf": _opt_float(res.get("extra_val_ema_eval_v3_ms640_std_hmm_jf"), extra_ema_dict, "eval_v3_ms640_std_hmm_jf"),
+        "extra_val_ema_ms640_tta_jf": _opt_float(res.get("extra_val_ema_ms640_tta_jf"), extra_ema_dict, "ms640_tta_jf"),
+        "extra_val_ema_ms640_tta_composed_jf": _opt_float(res.get("extra_val_ema_ms640_tta_composed_jf"), extra_ema_dict, "ms640_tta_composed_jf"),
+        "extra_val_ema_ms640_tta_composed_s2l_rz_hmm_best": _opt_float(
+            res.get("extra_val_ema_ms640_tta_composed_s2l_rz_hmm_best"),
+            extra_ema_dict,
+            "ms640_tta_composed_s2l_rz_hmm_best",
+        ),
+        "extra_val_shadow_soup_best_jf": _opt_float(res.get("extra_val_shadow_soup_best_jf")),
     }
 
 
@@ -1645,6 +1709,18 @@ def _run_subprocess_guarded(cmd: list[str], *, log_path: Path, env: dict[str, st
 def _make_ddp_env() -> dict[str, str]:
     env = dict(os.environ)
     env["NCCL_NVLS_ENABLE"] = "0"
+    # Supply-chain hardening (#1016 Sec 6.5): enforce air-gapped runtime & strip empty/relative LD_LIBRARY_PATH segments
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
+    env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
+    env["UV_OFFLINE"] = "1"
+    if env.get("LD_LIBRARY_PATH"):
+        clean_ld = ":".join(p for p in env["LD_LIBRARY_PATH"].split(":") if p and p.startswith("/"))
+        if clean_ld:
+            env["LD_LIBRARY_PATH"] = clean_ld
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
     env.setdefault("OMP_NUM_THREADS", "4")
     env.setdefault("TORCH_INDUCTOR_COMPILE_THREADS", "4")
     env.setdefault("TRITON_DEFAULT_FP_FUSION", "1")

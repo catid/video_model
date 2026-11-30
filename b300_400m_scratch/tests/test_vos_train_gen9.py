@@ -38,6 +38,7 @@ from second_opt.vos.data import (
     VOSShardHandle,
     _pre_resize_vos_tensors,
     compute_v9_mevis_lvis_longsav_balanced_weights,
+    compute_v9_sav_long_balanced_v2_weights,
     gpu_vos_augment,
     pack_bitmasks,
     sample_monotonic_frame_indices,
@@ -142,6 +143,7 @@ def test_gen9_f1c_split_core_fadvise_zero_fd_and_cli_flags(tmp_path: Path) -> No
         "--nccl-nvls-enable",
         "--launch-depth-cap",
         "--gate-aug-on-bwd",
+        "--gate-aug-on-trunk-ready",
         "--gpu-queue-depth",
         "--fadvise-lookahead",
         "--aug-cooldown-end-frac",
@@ -149,6 +151,10 @@ def test_gen9_f1c_split_core_fadvise_zero_fd_and_cli_flags(tmp_path: Path) -> No
         "--temporal-stride-mode",
         "--b1-longstride-prob",
         "--vos-loss-backend",
+        "--q8-aux-weight",
+        "--q8-dist-weight",
+        "--gluon-gdn2",
+        "--gluon-nvfp4-mlp-bwd",
         "--proto-loss-weight",
         "--flicker-loss-weight",
         "--eval-v3",
@@ -167,6 +173,7 @@ def test_gen9_f1c_split_core_fadvise_zero_fd_and_cli_flags(tmp_path: Path) -> No
     assert parsed.fadvise_lookahead == 8
     assert parsed.launch_depth_cap == 0
     assert parsed.gate_aug_on_bwd is False
+    assert parsed.gate_aug_on_trunk_ready is False
     assert parsed.ema_update_every == 4
     assert parsed.temporal_stride_mode == "monotonic"
     assert parsed.aug_cooldown_end_frac == pytest.approx(1.0)
@@ -262,6 +269,37 @@ def test_gen9_a2_two_phase_bwd_aug_gate_and_640_upsample(tmp_path: Path) -> None
         assert torch.all((b_up2.target_masks == 0.0) | (b_up2.target_masks == 1.0))
     finally:
         pf.close()
+
+    # Gen 9B A2-v2 (`#866`/`#870`): `gate_aug_on_trunk_ready=True` + `trigger_post_trunk_ready_aug()`
+    loader2 = DistributedVOSLoader(ds, batch_size=2, seed=11, num_threads=2)
+    pf2 = AsyncVOSBatchPrefetcher(
+        loader2,
+        torch.device("cuda:0"),
+        dtype=torch.bfloat16,
+        n_slots=6,
+        gpu_queue_depth=3,
+        fadvise_lookahead=4,
+        gate_aug_on_trunk_ready=True,
+        compile_gpu_aug=False,
+    )
+    try:
+        assert pf2._gate_aug_on_trunk_ready is True and pf2._use_gated_aug is True
+        assert pf2.prime(2) == 2
+        b_tr = pf2.next_batch()
+        assert b_tr.frames.shape == (2, 8, 3, 64, 64)
+        assert len(pf2._h2d_staged) >= 1
+        ev_tr = torch.cuda.Event()
+        ev_tr.record()
+        pf2.set_trunk_ready_event(ev_tr)
+        launched_tr = pf2.trigger_post_trunk_ready_aug()
+        assert launched_tr == 1
+        assert len(pf2._gpu_ready_q) >= 2
+        # Zero-deadlock fallback without trigger_post_trunk_ready_aug
+        for _ in range(4):
+            bx2 = pf2.next_batch()
+            assert bx2.frames.shape == (2, 8, 3, 64, 64)
+    finally:
+        pf2.close()
 
 
 # ---------------------------------------------------------------------------
@@ -455,6 +493,25 @@ def test_gen9_b1_aug_invariants_zero_sync_and_v9_kkt_weights(tmp_path: Path) -> 
     counts_no_long = {k: v for k, v in counts_v9.items() if k != "sav_long"}
     w_fb = compute_v9_mevis_lvis_longsav_balanced_weights(counts_no_long)
     assert math.isclose(w_fb["sav"], 0.270, abs_tol=1e-9)
+
+    # 5. Gen 9B `v9_sav_long_balanced_v2` exact KKT weights (`#870` Lane 1)
+    w_v9_v2 = compute_v9_sav_long_balanced_v2_weights(counts_v9)
+    assert math.isclose(sum(w_v9_v2.values()), 1.0, abs_tol=1e-9)
+    assert "pvsg" not in w_v9_v2
+    assert math.isclose(w_v9_v2["sav"], 0.170, abs_tol=1e-9)
+    assert math.isclose(w_v9_v2["sav_long"], 0.080, abs_tol=1e-9)
+    assert w_v9_v2["lvos_v2"] <= 0.070 + 1e-9
+    assert w_v9_v2["mosev2"] <= 0.070 + 1e-9
+    assert w_v9_v2["lvvis"] <= 0.060 + 1e-9
+    assert w_v9_v2["mevisv2"] <= 0.035 + 1e-9
+    assert w_v9_v2["lvis_pseudo"] <= 0.020 + 1e-9
+    assert w_v9_v2["coco_pseudo"] <= 0.005 + 1e-9
+    # Other-28 Custom share strictly higher than v9 v1!
+    other_keys = [k for k in counts_v9 if k not in ("sav", "sav_long", "lvos_v2", "mosev2", "lvvis", "mevisv2", "lvis_pseudo", "coco_pseudo", "pvsg")]
+    assert sum(w_v9_v2[k] for k in other_keys) > sum(w_v9[k] for k in other_keys) + 0.03
+    w_res_v2 = resolve_dataset_sampling_weights("v9_sav_long_balanced_v2", dataset_counts=counts_v9)
+    assert isinstance(w_res_v2, dict) and math.isclose(w_res_v2["sav"], 0.170, abs_tol=1e-9)
+    assert math.isclose(w_res_v2["sav_long"], 0.080, abs_tol=1e-9)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for SymInt 0-recompile proof")
@@ -699,9 +756,9 @@ def test_gen9_eval_v3_causality_math_cache_and_zero_legacy_mutation() -> None:
     assert stub_rz.calls == calls_after_orig + 3
 
     # 4. ROI-Zoom-v3 strict causality + hysteresis snap + single unified T-frame pass + Guard 5
-    fr_mv = torch.zeros((1, 6, 3, 256, 256))
-    fr_mv[0, :3, 0, 16:28, 16:28] = 1.0    # t=0,1,2 top-left (area 144/65536 = 0.22%)
-    fr_mv[0, 3:, 0, 180:192, 180:192] = 1.0  # t=3,4,5 jumps far to bottom-right (>0.25*256!)
+    fr_mv = torch.zeros((1, 6, 3, 512, 512))
+    fr_mv[0, :3, 0, 16:28, 16:28] = 1.0      # t=0,1,2 top-left (area 144/262144 = 0.055% -> base_s=256)
+    fr_mv[0, 3:, 0, 400:412, 400:412] = 1.0  # t=3,4,5 jumps far to bottom-right (dist=393 >> 0.35*256!)
     pm_mv = (fr_mv[:, 0, 0:1] > 0.5).float()
     bl_mv = (fr_mv[:, :, 0:1] - 0.5) * 8.0
     bo_mv = torch.full((1, 6, 1), 3.0)
@@ -726,8 +783,8 @@ def test_gen9_eval_v3_causality_math_cache_and_zero_legacy_mutation() -> None:
         def forward(self, fr: torch.Tensor, pm: torch.Tensor, return_aux: bool = False) -> dict[str, torch.Tensor]:
             b, t, _, h, w = fr.shape
             ml = torch.full((b, t, 1, h, w), -4.0)
-            # Place FG near x=[8..24] (inside border strip >2px so passes Guard 1, outside central 70% so fails Guard 5!)
-            ml[:, :, :, 10:26, 10:26] = 4.0
+            # Place FG near x=[16..40] (inside border strip >2px so passes Guard 1, outside central 70% so fails Guard 5!)
+            ml[:, :, :, 16:40, 16:40] = 4.0
             ol = torch.full((b, t, 1), 3.0)
             return {"mask_logits": ml, "occ_logits": ol}
 
@@ -755,6 +812,40 @@ def test_gen9_eval_v3_causality_math_cache_and_zero_legacy_mutation() -> None:
         c_adj=torch.tensor([[1.0, 0.99, 0.50, 0.99]]), tta_hflip=False, return_debug=True,
     )
     assert stub_jump.calls == 1 and dbg_jp["accepted"][0] == [2], "0.74% clip must paste strictly on jump step t=2!"
+
+    # Gen 9B `#865` 5-line ROI-v3 cure checks:
+    # (a) ultra_area_thresh=0.0005 -> [0.05%, 0.50%) gets 256^2 crop (not 192^2!), and missed Pass-1 keeps constant scale!
+    fr_aot = torch.zeros((1, 6, 3, 512, 512))
+    fr_aot[0, :, 0, 100:115, 100:115] = 1.0  # 225 / 262144 = 0.086% in [0.05%, 0.50%) -> must use 256^2!
+    pm_aot = (fr_aot[:, 0, 0:1] > 0.5).float()
+    bl_aot = torch.full((1, 6, 1, 512, 512), -4.0)
+    bl_aot[0, 1, 0, 100:115, 100:115] = 2.0  # confident at t=1 (prevents blind fallback), missed at t=2..5!
+    bo_aot = torch.full((1, 6, 1), 3.0)
+    _, _, dbg_aot = _eval_roi_zoom_v3_batch(
+        _CountingStub(), fr_aot, pm_aot, bl_aot, bo_aot, contextlib.nullcontext,
+        c_adj=torch.ones((1, 6)), tta_hflip=False, return_debug=True,
+    )
+    box_sizes = [(b[1] - b[0], b[3] - b[2]) for b in dbg_aot["boxes"][0]]
+    assert all(sz == (256, 256) for sz in box_sizes), f"Expected constant 256^2 scale (no 192^2 over-crop or 1.25x jump), got {box_sizes}"
+
+    # (b) Strictly-causal blind-Pass-1 fallback (`max_{1..3} peak < 0.50`) routes to Legacy 2-chunk & stays causal!
+    bl_blind = torch.full((1, 6, 1, 512, 512), -4.0)  # completely blind Pass-1 across t=1..5!
+    stub_blind = _CountingStub()
+    out_blind, _, dbg_blind = _eval_roi_zoom_v3_batch(
+        stub_blind, fr_mv, pm_mv, bl_blind, bo_mv, contextlib.nullcontext,
+        c_adj=torch.ones((1, 6)), tta_hflip=False, return_debug=True,
+    )
+    assert stub_blind.calls == 2, f"Blind Pass-1 fallback must invoke Legacy 2-chunk (2 calls), got {stub_blind.calls}"
+    # Causality of blind fallback: perturbing frames t>=4 must NOT alter frames t<=3!
+    bl_blind_p = bl_blind.clone()
+    bl_blind_p[:, 4:] = 6.0
+    fr_mv_p = fr_mv.clone()
+    fr_mv_p[:, 4:] = 0.0
+    out_blind_p, _ = _eval_roi_zoom_v3_batch(
+        _CountingStub(), fr_mv_p, pm_mv, bl_blind_p, bo_mv, contextlib.nullcontext,
+        c_adj=torch.ones((1, 6)), tta_hflip=False, return_debug=False,
+    )
+    assert torch.equal(out_blind[:, :4], out_blind_p[:, :4]), "Blind-Pass-1 fallback leaked future frames t>=4!"
 
     # 5. End-to-end evaluate_vos_validation: 0.0 ULP legacy parity + all eval_v3_* & ms640_* keys present!
     tgt = (fr_t[:, :, 0:1] > 0.5).float()

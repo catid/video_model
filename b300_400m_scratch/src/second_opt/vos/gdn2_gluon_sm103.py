@@ -25,8 +25,10 @@ zero-spill Blackwell `tcgen05` / TMEM kernels:
      HBM read+write round-trip completely!
   7. **Drop-in Autograd `gdn2_gluon_core`:**
      Matches `second_opt.vos.gdn2._GDN2CoreFn` signature & parity, caches `(q_f, k_w, o_mem)` when
-     `cache_for_bwd=True`, and falls back cleanly whenever `D != 128`, `N % 128 != 0`, non-BF16,
-     CPU, or `torch.compiler.is_compiling()`.
+     `cache_for_bwd=True`, supports any `N >= 128` divisible by `16` (including `256²` `N=256`,
+     `384²` `N=576`, `512²` `N=1024`, `640²` `N=1600`, `768²` `N=2304` via TMA OOB zero-fill/drop),
+     and falls back cleanly to Wave-6B/legacy whenever `D != 128`, `N < 128`, `N % 16 != 0`,
+     non-BF16, CPU, or `torch.compiler.is_compiling()`.
 """
 
 from __future__ import annotations
@@ -40,6 +42,8 @@ from second_opt.vos.gdn2 import (
     _dot_prec,
     _gdn2_core_bwd_impl,
     _gdn2_core_fwd_impl,
+    _gdn2_core_w6_bwd_impl,
+    _gdn2_core_w6_fwd_impl,
     _gdn2_k_prep_bwd_accum_spi_kernel,
     _gdn2_out_norm_skip_full_bwd_kernel,
     _gdn2_prefix_readout_bwd_kernel,
@@ -564,8 +568,9 @@ if _HAS_GLUON_SM103:
             mbarriers=[bar_mma],
         )
 
-        # Coalesced 128-bit load of V while tcgen05_mma executes!
-        v_blk = gl.load(v_ptr + v_offs)
+        # Coalesced 128-bit load of V while tcgen05_mma executes (bounds-masked for non-128-multiple N)!
+        m_blk = (n_off_i64 + r_blk) < N_i64
+        v_blk = gl.load(v_ptr + v_offs, mask=m_blk[:, None], other=0.0)
 
         mbarrier.wait(bar_mma, 0)
         # Both Q_smem and S_smem are now 100% free! Stage V into S_smem for #linear 32-col slice reads!
@@ -594,7 +599,8 @@ if _HAS_GLUON_SM103:
 
         rstd = gl.rsqrt(msq * (1.0 / 128.0) + eps)
         btn_offs = (bt_i64 * N_i64 + n_off_i64 + r_sub) * H_i64 + h_i64
-        gl.store(rstd_ptr + btn_offs, rstd)
+        m_sub = (n_off_i64 + r_sub) < N_i64
+        gl.store(rstd_ptr + btn_offs, rstd, mask=m_sub)
 
         # Pass 2 (32-col slices -> 0 spills): y = z * rstd * onw -> S_smem -> coalesced 128-bit store!
         for c_sub in gl.static_range(0, 128, 32):
@@ -606,7 +612,7 @@ if _HAS_GLUON_SM103:
 
         y_blk = S_smem.reshape((128, 128)).load(blk_lay)
         out_offs = b_i64 * so_b + l_blk[:, None] * (H_i64 * 128) + h_i64 * 128 + c_blk[None, :]
-        gl.store(out_ptr + out_offs, y_blk)
+        gl.store(out_ptr + out_offs, y_blk, mask=m_blk[:, None])
 
         if SAVE_OMEM:
             tma.store_wait(0)
@@ -906,7 +912,7 @@ def gdn2_gluon_gu_summary_fwd(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-pass fused Blackwell Gluon `tcgen05_mma` `G = K_w^T K_w` & `U = K_w^T V_w`."""
     B, T, H, N, D = k_w.shape
-    assert D == 128 and N % 128 == 0 and k_w.dtype == torch.bfloat16 and v_w.dtype == torch.bfloat16
+    assert D == 128 and N % 16 == 0 and k_w.dtype == torch.bfloat16 and v_w.dtype == torch.bfloat16
     dev = k_w.device
     BTH = B * T * H
     kw_c = k_w.contiguous().view(BTH, N, 128)
@@ -920,7 +926,7 @@ def gdn2_gluon_gu_summary_fwd(
         TensorDescriptor.from_tensor(vw_c, [1, 128, 128], lay),
         TensorDescriptor.from_tensor(G.view(BTH, 128, 128), [1, 128, 128], lay),
         TensorDescriptor.from_tensor(U.view(BTH, 128, 128), [1, 128, 128], lay),
-        N_TILES=N // 128,
+        N_TILES=triton.cdiv(N, 128),
         num_warps=4,
     )
     return G, U
@@ -940,7 +946,7 @@ def gdn2_gluon_readout_norm_fwd(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Coalesced zero-spill Blackwell Gluon `Q_f @ S_t + d_skip * V + Per-Head RMSNorm`."""
     B, T, H, N, D = q_f.shape
-    assert D == 128 and N % 128 == 0 and q_f.dtype == torch.bfloat16
+    assert D == 128 and N % 16 == 0 and q_f.dtype == torch.bfloat16
     dev = q_f.device
     BTH = B * T * H
     qf_c = q_f.contiguous().view(BTH, N, 128)
@@ -956,7 +962,7 @@ def gdn2_gluon_readout_norm_fwd(
         om_view = torch.empty((1, 128, 128), device=dev, dtype=torch.bfloat16)
 
     lay = _GDN2_LAY_128
-    _gdn2_gluon_readout_norm_fwd_kernel[(N // 128, BTH)](
+    _gdn2_gluon_readout_norm_fwd_kernel[(triton.cdiv(N, 128), BTH)](
         TensorDescriptor.from_tensor(qf_c, [1, 128, 128], lay),
         TensorDescriptor.from_tensor(Sc, [1, 128, 128], lay),
         TensorDescriptor.from_tensor(om_view, [1, 128, 128], lay),
@@ -978,7 +984,7 @@ def gdn2_gluon_ds_dqf_bwd(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-pass fused Blackwell Gluon `dS_all = Q_f^T @ dom` & `dq_f = dom @ S_all^T`."""
     B, T, H, N, D = q_f.shape
-    assert D == 128 and N % 128 == 0 and q_f.dtype == torch.bfloat16
+    assert D == 128 and N % 16 == 0 and q_f.dtype == torch.bfloat16
     dev = q_f.device
     BTH = B * T * H
     qf_c = q_f.contiguous().view(BTH, N, 128)
@@ -994,7 +1000,7 @@ def gdn2_gluon_ds_dqf_bwd(
         TensorDescriptor.from_tensor(Sc, [1, 128, 128], lay),
         TensorDescriptor.from_tensor(dS_all.view(BTH, 128, 128), [1, 128, 128], lay),
         TensorDescriptor.from_tensor(dq_f.view(BTH, N, 128), [1, 128, 128], lay),
-        N_TILES=N // 128,
+        N_TILES=triton.cdiv(N, 128),
         num_warps=4,
     )
     return dS_all, dq_f
@@ -1008,7 +1014,7 @@ def gdn2_gluon_dkw_fused_bwd(
 ) -> torch.Tensor:
     """Single-pass fused Blackwell Gluon `dk_w = k_w @ dG_sym + v_w @ dU^T` (zero `baddbmm_`!)."""
     BTH, N, D = k_w_3d.shape
-    assert D == 128 and N % 128 == 0 and k_w_3d.dtype == torch.bfloat16
+    assert D == 128 and N % 16 == 0 and k_w_3d.dtype == torch.bfloat16
     dev = k_w_3d.device
     dk_w_3d = torch.empty((BTH, N, 128), device=dev, dtype=torch.bfloat16)
     lay = _GDN2_LAY_128
@@ -1018,7 +1024,7 @@ def gdn2_gluon_dkw_fused_bwd(
         TensorDescriptor.from_tensor(dG_sym_3d.contiguous(), [1, 128, 128], lay),
         TensorDescriptor.from_tensor(dU_3d.contiguous(), [1, 128, 128], lay),
         TensorDescriptor.from_tensor(dk_w_3d, [1, 128, 128], lay),
-        N_TILES=N // 128,
+        N_TILES=triton.cdiv(N, 128),
         num_warps=4,
     )
     return dk_w_3d
@@ -1027,7 +1033,7 @@ def gdn2_gluon_dkw_fused_bwd(
 def _can_use_gluon_gdn2_core(q_all: torch.Tensor, N: int, D: int) -> bool:
     if not _HAS_GLUON_SM103 or not q_all.is_cuda or torch.compiler.is_compiling():
         return False
-    if D != 128 or (N % 128 != 0):
+    if D != 128 or N < 128 or (N % 16 != 0):
         return False
     if q_all.dtype != torch.bfloat16 and not (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16):
         return False
@@ -1362,10 +1368,17 @@ class _GDN2GluonCoreFn(torch.autograd.Function):
                     q_f_c, k_w_c, o_mem_c,
                 )
         else:
-            out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init = _gdn2_core_fwd_impl(
-                q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
-                init_state, has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
-            )
+            use_w6_fallback = (int(q_all.shape[-1]) == 128) and q_all.is_cuda
+            if use_w6_fallback:
+                out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init = _gdn2_core_w6_fwd_impl(
+                    q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+                    init_state, has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+                )
+            else:
+                out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init = _gdn2_core_fwd_impl(
+                    q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+                    init_state, has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+                )
             if need_bwd:
                 empty = q_all.new_empty((0,))
                 ctx.save_for_backward(
@@ -1373,12 +1386,12 @@ class _GDN2GluonCoreFn(torch.autograd.Function):
                     rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
                     empty, empty, empty,
                 )
-        ctx.meta = (use_gluon, has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps)
+        ctx.meta = (use_gluon, (not use_gluon) and (int(q_all.shape[-1]) == 128) and q_all.is_cuda, has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps)
         return out_4d, S_final
 
     @staticmethod
     def backward(ctx: Any, dy_4d: torch.Tensor | None, dS_fin: torch.Tensor | None):
-        use_gluon, has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps = ctx.meta
+        use_gluon, use_w6_fallback, has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps = ctx.meta
         (
             q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
             rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
@@ -1393,6 +1406,13 @@ class _GDN2GluonCoreFn(torch.autograd.Function):
                 q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
                 rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
                 q_f_c, k_w_c, o_mem_c,
+                has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+            )
+        elif use_w6_fallback:
+            dq, dk, dv, dspi, da, dsb, dw, donw, dds, d_init = _gdn2_core_w6_bwd_impl(
+                dy_arg, dsf_arg, has_dsf,
+                q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+                rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
                 has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
             )
         else:

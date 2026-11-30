@@ -25,12 +25,16 @@ import inspect
 import json
 import math
 import os
+import random
 import resource
 import sys
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
+
+import numpy as np
 
 # Per-rank persistent Inductor/Triton caches (`#612`): prevents 8-rank lock contention on `/tmp/torchinductor`
 # and preserves warm Inductor caches across sequential runs (never overrides explicit user env vars).
@@ -95,6 +99,7 @@ from second_opt.vos.data import (
     compute_v6b_lvos_balanced_weights,
     compute_v8_clean_balanced_weights,
     compute_v9_mevis_lvis_longsav_balanced_weights,
+    compute_v9_sav_long_balanced_v2_weights,
 )
 from second_opt.vos.fp8_linear import (
     FP8Config,
@@ -116,6 +121,11 @@ try:
 except ImportError:  # pragma: no cover
     DDPBF16ZClipHookState = None  # type: ignore[assignment,misc]
     bf16_zclip_comm_hook = None  # type: ignore[assignment]
+try:
+    from second_opt.vos.ema_clip import register_bf16_zclip_comm_hook
+except ImportError:  # pragma: no cover
+    register_bf16_zclip_comm_hook = None  # type: ignore[assignment]
+from second_opt.vos import metrics as _vos_metrics
 from second_opt.vos.metrics import (
     GTBoundaryCache,
     VOSLoss,
@@ -190,6 +200,10 @@ def resolve_dataset_sampling_weights(
         if not dataset_counts:
             return "v9_mevis_lvis_longsav_balanced"
         return compute_v9_mevis_lvis_longsav_balanced_weights(dataset_counts)
+    if low == "v9_sav_long_balanced_v2":
+        if not dataset_counts:
+            return "v9_sav_long_balanced_v2"
+        return compute_v9_sav_long_balanced_v2_weights(dataset_counts)
     if low == "v0_default":
         base = dict(DEFAULT_DATASET_SAMPLING_WEIGHTS)
     elif low.startswith("temp:"):
@@ -681,6 +695,7 @@ class SyntheticVOSPrefetcher:
         dtype: torch.dtype = torch.bfloat16,
         seed: int = 42,
         dataset_names: tuple[str, ...] = ("davis2017", "sav", "lvos_v2"),
+        multi_obj_k: int = 1,
     ) -> None:
         self.batch_size = int(batch_size)
         self.t_len = int(t_len)
@@ -689,6 +704,8 @@ class SyntheticVOSPrefetcher:
         self.device = torch.device(device)
         self.dtype = dtype
         self.dataset_names = list(dataset_names)
+        # Gen 10B (`#979`): optional K-object synthetic clips (K == 1 keeps the exact legacy RNG stream).
+        self.multi_obj_k = max(1, int(multi_obj_k))
         self._batch_idx = 0
         self._gen = torch.Generator(device=self.device)
         self._gen.manual_seed(int(seed))
@@ -697,7 +714,60 @@ class SyntheticVOSPrefetcher:
         xx = torch.linspace(-1.0, 1.0, self.width, device=self.device, dtype=torch.float32)
         self._gy, self._gx = torch.meshgrid(yy, xx, indexing="ij")
 
+    def _next_batch_multi_obj(self) -> VOSBatch:
+        b, t, h, w, k = self.batch_size, self.t_len, self.height, self.width, self.multi_obj_k
+        dev = self.device
+        cx0 = torch.empty((b, 1, k, 1, 1), device=dev).uniform_(-0.55, 0.55, generator=self._gen)
+        cy0 = torch.empty((b, 1, k, 1, 1), device=dev).uniform_(-0.55, 0.55, generator=self._gen)
+        vx = torch.empty((b, 1, k, 1, 1), device=dev).uniform_(-0.05, 0.05, generator=self._gen)
+        vy = torch.empty((b, 1, k, 1, 1), device=dev).uniform_(-0.05, 0.05, generator=self._gen)
+        rad = torch.empty((b, 1, k, 1, 1), device=dev).uniform_(0.10, 0.20, generator=self._gen)
+        ts = torch.arange(t, device=dev, dtype=torch.float32).view(1, t, 1, 1, 1)
+        cx = (cx0 + vx * ts).clamp(-0.8, 0.8)
+        cy = (cy0 + vy * ts).clamp(-0.8, 0.8)
+        dist_sq = (self._gx.view(1, 1, 1, h, w) - cx).square() + (self._gy.view(1, 1, 1, h, w) - cy).square()
+        raw_k = (dist_sq <= rad.square()).to(torch.float32)  # (B, T, K, H, W)
+        # Exclusive ownership (earlier objects occlude later ones) so per-pixel labels are well defined.
+        excl = torch.cumsum(raw_k, dim=2) - raw_k
+        masks_k = raw_k * (excl < 0.5).to(torch.float32)
+        valid_obj = torch.ones((b, k), dtype=torch.bool, device=dev)
+        if b > 1 and k > 1:
+            valid_obj[1, k - 1] = False  # exercise padded-object path
+        masks_k = masks_k * valid_obj.view(b, 1, k, 1, 1).to(torch.float32)
+
+        bg = torch.randn((b, t, 3, h, w), device=dev, dtype=torch.float32, generator=self._gen) * 0.35
+        fg_col = torch.empty((b, 1, k, 3, 1, 1), device=dev).uniform_(0.6, 1.4, generator=self._gen)
+        fg = (fg_col * masks_k.unsqueeze(3)).sum(dim=2)  # (B, T, 3, H, W)
+        any_fg = masks_k.sum(dim=2, keepdim=True).clamp(max=1.0)  # (B, T, 1, H, W)
+        frames = (bg * (1.0 - any_fg) + fg).to(self.dtype)
+
+        valid = torch.ones((b, t), dtype=torch.bool, device=dev)
+        target0 = masks_k[:, :, 0:1]
+        present = (target0.sum(dim=(2, 3, 4)) > 0.5) & valid
+        present_k = (masks_k.sum(dim=(3, 4)) > 0.5) & valid.unsqueeze(-1) & valid_obj.unsqueeze(1)
+        ignore = torch.zeros((b, t, 1, h, w), dtype=torch.bool, device=dev)
+        weights = torch.ones((b,), dtype=torch.float32, device=dev)
+        ds_ids = (self._batch_idx * b + torch.arange(b, device=dev, dtype=torch.int64)) % len(self.dataset_names)
+        self._batch_idx += 1
+        return VOSBatch(
+            frames=frames,
+            prompt_mask=target0[:, 0],
+            target_masks=target0,
+            valid_frame_mask=valid,
+            present_mask=present,
+            ignore_pixel_mask=ignore,
+            sample_weights=weights,
+            dataset_ids=ds_ids,
+            is_pad=None,
+            prompt_masks_k=masks_k[:, 0].contiguous(),
+            target_masks_k=masks_k.contiguous(),
+            valid_objects=valid_obj,
+            present_masks_k=present_k,
+        )
+
     def next_batch(self) -> VOSBatch:
+        if self.multi_obj_k > 1:
+            return self._next_batch_multi_obj()
         b, t, h, w = self.batch_size, self.t_len, self.height, self.width
         dev = self.device
         # Random moving object center + radius per clip
@@ -827,6 +897,12 @@ def _enrich_corr_aux_bwd_warp(
         hw = st.get("hw")
         if hw is None:
             return st
+        q_t = st["q"]
+        if int(q_t.shape[0]) != B or int(q_t.shape[1]) != T:
+            raise ValueError(
+                f"_enrich_corr_aux_bwd_warp batch/time mismatch: st['q'].shape={tuple(q_t.shape)} "
+                f"vs target_masks.shape={tuple(target_masks.shape)} (expected B={B}, T={T})"
+            )
         hp, wp = int(hw[0]), int(hw[1])
         key = (hp, wp)
         yt_ds = ds_cache.get(key)
@@ -839,7 +915,7 @@ def _enrich_corr_aux_bwd_warp(
             ds_cache[key] = yt_ds
         enriched = dict(st)
         enriched["p_bwd"] = triton_anchor_bwd_warp(
-            st["q"], st["k"], yt_ds, st["logit_scale"], lse_col=st.get("lse_col")
+            q_t, st["k"], yt_ds, st["logit_scale"], lse_col=st.get("lse_col")
         )
         return enriched
 
@@ -1292,6 +1368,663 @@ def _flush_optimizer_curvature(optimizer: Any) -> int:
     return flushed
 
 
+def _scheduled_okls_rf(
+    schedule: Sequence[tuple[float, int]],
+    progress: float,
+    cur_rf: int | None,
+) -> int:
+    """Gen 10B (`#967`): phase-annealed OKLS `refresh_freq` that is monotone NON-DECREASING.
+
+    C2/C3 can raise `total_steps` mid-run, which moves `progress = (step-1)/total_steps` backwards;
+    clamping to `max(scheduled, cur_rf)` makes `24 -> 32 -> 24 -> 32` bounces impossible.
+    """
+    target = int(schedule[0][1])
+    for frac, val in schedule:
+        if float(progress) >= float(frac):
+            target = int(val)
+    if cur_rf is not None:
+        target = max(target, int(cur_rf))
+    return target
+
+
+# -----------------------------------------------------------------------------
+# Gen 10B Fork-After-Rewind (`#979` item 4): `--save-fork-frac` / `--resume-from-fork`
+# -----------------------------------------------------------------------------
+
+_FORK_FORMAT_VERSION = 1
+_FORK_CHILD_ATTRS: tuple[str, ...] = (
+    "matrix_opt",
+    "aux_opt",
+    "post_aux_conv_opt",
+    "attn_opt",
+    "mlp_opt",
+    "inner",
+    "optimizer",
+    "_optimizer",
+)
+
+
+def _iter_stateful_optimizer_leaves(optimizer: Any) -> list[tuple[str, Any]]:
+    """Deterministic DFS over the optimizer tree returning `(path, torch.optim.Optimizer)` nodes.
+
+    Composite wrappers (`HybridOptimizer`, `CompositeMatrixOptimizer`) are traversed but not saved
+    themselves; every `torch.optim.Optimizer` node (incl. `aux_opt` with a `post_aux_conv_opt` child)
+    is saved under a unique dotted path so per-rank ZeRO-1 shards round-trip exactly.
+    """
+    out: list[tuple[str, Any]] = []
+    visited: set[int] = set()
+
+    def _walk(node: Any, path: str) -> None:
+        if node is None or id(node) in visited:
+            return
+        visited.add(id(node))
+        if isinstance(node, torch.optim.Optimizer):
+            out.append((path or "root", node))
+        for attr in _FORK_CHILD_ATTRS:
+            child = getattr(node, attr, None)
+            if child is not None and child is not node:
+                _walk(child, f"{path}.{attr}" if path else attr)
+        subs = getattr(node, "sub_optimizers", None)
+        if not isinstance(subs, (list, tuple)):
+            subs = getattr(node, "optimizers", None)
+        if isinstance(subs, (list, tuple)):
+            for i, child in enumerate(subs):
+                _walk(child, f"{path}.sub{i}" if path else f"sub{i}")
+
+    _walk(optimizer, "")
+    return out
+
+
+def _to_cpu_tree(obj: Any) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to("cpu", copy=True)
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {k: _to_cpu_tree(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_to_cpu_tree(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_to_cpu_tree(v) for v in obj)
+    return obj
+
+
+def _ema_fork_state(ema: Any) -> dict[str, Any] | None:
+    """Capture this rank's (possibly ZeRO-sharded) EMA / SWA shadows + counters."""
+    if ema is None:
+        return None
+    st: dict[str, Any] = {"class": type(ema).__name__}
+    for name in ("shadows", "swa_shadows"):
+        val = getattr(ema, name, None)
+        if isinstance(val, dict):
+            st[name] = {k: _to_cpu_tree(v) for k, v in val.items()}
+    for name in ("swa_counts", "_swa_started"):
+        val = getattr(ema, name, None)
+        if isinstance(val, dict):
+            st[name] = dict(val)
+    for name in ("num_updates", "_num_updates", "_step", "step_count"):
+        val = getattr(ema, name, None)
+        if isinstance(val, (int, float)):
+            st[name] = val
+    return st
+
+
+def _copy_into_tree(dst: Any, src: Any, path: str) -> int:
+    """In-place copy `src` into existing `dst` tensors (preserving Triton pointer plans). Returns #tensors."""
+    if isinstance(dst, torch.Tensor):
+        if not isinstance(src, torch.Tensor) or tuple(src.shape) != tuple(dst.shape):
+            raise ValueError(f"fork EMA shape mismatch at {path}: {getattr(src, 'shape', None)} vs {tuple(dst.shape)}")
+        with torch.no_grad():
+            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+        return 1
+    if isinstance(dst, dict):
+        n = 0
+        for k, v in dst.items():
+            if k not in src:
+                raise ValueError(f"fork EMA missing key {path}.{k}")
+            n += _copy_into_tree(v, src[k], f"{path}.{k}")
+        return n
+    if isinstance(dst, (list, tuple)):
+        if len(dst) != len(src):
+            raise ValueError(f"fork EMA length mismatch at {path}: {len(src)} vs {len(dst)}")
+        return sum(_copy_into_tree(d, s, f"{path}[{i}]") for i, (d, s) in enumerate(zip(dst, src)))
+    return 0
+
+
+def _load_ema_fork_state(ema: Any, st: dict[str, Any] | None) -> int:
+    if ema is None or not st:
+        return 0
+    n = 0
+    for name in ("shadows", "swa_shadows"):
+        dst = getattr(ema, name, None)
+        if isinstance(dst, dict) and name in st:
+            n += _copy_into_tree(dst, st[name], name)
+    for name in ("swa_counts", "_swa_started"):
+        dst = getattr(ema, name, None)
+        if isinstance(dst, dict) and name in st:
+            dst.update(st[name])
+    for name in ("num_updates", "_num_updates", "_step", "step_count"):
+        if name in st and hasattr(ema, name):
+            setattr(ema, name, st[name])
+    return n
+
+
+_ZCLIP_FORK_ATTRS: tuple[str, ...] = ("_step", "_step_buf", "_mu", "_var")
+
+
+def _zclip_fork_state(zclip: Any) -> dict[str, Any] | None:
+    if zclip is None:
+        return None
+    st: dict[str, Any] = {}
+    for name in _ZCLIP_FORK_ATTRS:
+        val = getattr(zclip, name, None)
+        if isinstance(val, torch.Tensor):
+            st[name] = val.detach().to("cpu", copy=True)
+        elif isinstance(val, (int, float)):
+            st[name] = val
+    return st
+
+
+def _load_zclip_fork_state(zclip: Any, st: dict[str, Any] | None) -> None:
+    if zclip is None or not st:
+        return
+    for name, val in st.items():
+        cur = getattr(zclip, name, None)
+        if isinstance(cur, torch.Tensor) and isinstance(val, torch.Tensor):
+            with torch.no_grad():
+                cur.copy_(val.to(device=cur.device, dtype=cur.dtype))
+        elif isinstance(val, (int, float)) and hasattr(zclip, name):
+            setattr(zclip, name, type(cur)(val) if isinstance(cur, (int, float)) else val)
+
+
+def _optimizer_fork_state(optimizer: Any) -> dict[str, Any]:
+    leaves: dict[str, Any] = {}
+    for path, leaf in _iter_stateful_optimizer_leaves(optimizer):
+        try:
+            leaves[path] = _to_cpu_tree(leaf.state_dict())
+        except Exception as exc:  # pragma: no cover - defensive (e.g. exotic custom optimizers)
+            leaves[path] = {"__fork_error__": repr(exc)}
+    return leaves
+
+
+def _refresh_optimizer_param_groups(optimizer: Any) -> None:
+    """Bottom-up refresh of composite optimizer wrapper `param_groups` so `set_lr_scale` hits live leaf dicts (`CARBON P0-1`)."""
+    visited: set[int] = set()
+
+    def _walk(node: Any) -> None:
+        if node is None or id(node) in visited:
+            return
+        visited.add(id(node))
+        children: list[Any] = []
+        for attr in _FORK_CHILD_ATTRS:
+            child = getattr(node, attr, None)
+            if child is not None and child is not node:
+                children.append(child)
+        subs = getattr(node, "sub_optimizers", None)
+        if not isinstance(subs, (list, tuple)):
+            subs = getattr(node, "optimizers", None)
+        if isinstance(subs, (list, tuple)):
+            for child in subs:
+                if child is not None and child is not node:
+                    children.append(child)
+        for child in children:
+            _walk(child)
+        ref_fn = getattr(node, "_refresh_param_groups", None)
+        if callable(ref_fn):
+            ref_fn()
+            return
+        if (not isinstance(node, torch.optim.Optimizer)) and hasattr(node, "param_groups"):
+            rebuilt: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
+            if isinstance(subs, (list, tuple)) and subs:
+                sources: list[Any] = list(subs)
+            else:
+                sources = [
+                    getattr(node, a, None)
+                    for a in ("matrix_opt", "aux_opt", "attn_opt", "mlp_opt", "inner", "optimizer", "_optimizer")
+                ]
+            for src in sources:
+                if src is None:
+                    continue
+                for g in getattr(src, "param_groups", ()):
+                    if id(g) not in seen_ids:
+                        seen_ids.add(id(g))
+                        rebuilt.append(g)
+            if rebuilt:
+                node.param_groups[:] = rebuilt
+
+    _walk(optimizer)
+
+
+def _load_optimizer_fork_state(optimizer: Any, leaves: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Load per-leaf optimizer state; keeps the branch's CLI hyperparameters (`lr`, `base_lr`, `wd`, ...).
+
+    Preserves each leaf's `param_groups` dict identity in-place AND refreshes composite wrapper
+    `param_groups` so `set_lr_scale(optimizer, scale)` always mutates the exact dicts read by
+    every leaf `.step()` (`CARBON P0-1`).
+
+    Returns `(loaded_paths, fresh_paths)`; leaves that fail to load keep fresh state (a curvature flush),
+    which is always safe because OKLS/Muon rebuild plans from step 0.
+    """
+    loaded: list[str] = []
+    fresh: list[str] = []
+    for path, leaf in _iter_stateful_optimizer_leaves(optimizer):
+        sd = leaves.get(path)
+        if not isinstance(sd, dict) or "__fork_error__" in sd or "state" not in sd:
+            fresh.append(path)
+            continue
+        orig_groups = list(leaf.param_groups)
+        hp_before = [{k: v for k, v in g.items() if k != "params"} for g in orig_groups]
+        try:
+            leaf.load_state_dict(sd)
+        except Exception as exc:
+            warnings.warn(f"[fork] optimizer leaf {path!r} kept fresh state ({exc!r})", RuntimeWarning, stacklevel=2)
+            fresh.append(path)
+            continue
+        if len(orig_groups) == len(leaf.param_groups):
+            rebound: list[dict[str, Any]] = []
+            for orig_g, new_g, hp in zip(orig_groups, leaf.param_groups, hp_before):
+                if orig_g is not new_g:
+                    orig_g.clear()
+                    orig_g.update(new_g)
+                orig_g.update(hp)
+                rebound.append(orig_g)
+            leaf.param_groups[:] = rebound
+        loaded.append(path)
+    _refresh_optimizer_param_groups(optimizer)
+    return loaded, fresh
+
+
+def _rng_fork_state(
+    device: torch.device,
+    *,
+    extra_generators: dict[str, torch.Generator] | None = None,
+) -> dict[str, Any]:
+    """Capture `weights_only=True`-safe Python, NumPy, Torch CPU/CUDA, and extra Generator RNG states (`ASTRA P1-6`)."""
+    np_st = np.random.get_state()
+    st: dict[str, Any] = {
+        "py": random.getstate(),
+        "np": (
+            str(np_st[0]),
+            [int(x) for x in np_st[1].tolist()],
+            int(np_st[2]),
+            int(np_st[3]),
+            float(np_st[4]),
+        ),
+        "torch_cpu": torch.get_rng_state().to(device="cpu", dtype=torch.uint8, copy=True),
+    }
+    if device.type == "cuda" and torch.cuda.is_available():
+        st["torch_cuda"] = torch.cuda.get_rng_state(device).to(device="cpu", dtype=torch.uint8, copy=True)
+    if extra_generators:
+        st["generators"] = {
+            k: g.get_state().to(device="cpu", dtype=torch.uint8, copy=True)
+            for k, g in extra_generators.items()
+            if g is not None
+        }
+    return st
+
+
+def _load_rng_fork_state(
+    st: dict[str, Any] | None,
+    device: torch.device,
+    *,
+    extra_generators: dict[str, torch.Generator] | None = None,
+) -> bool:
+    """Restore rank-local Python, NumPy, Torch CPU/CUDA, and extra Generator RNG states (`ASTRA P1-6`)."""
+    if not isinstance(st, dict) or not st:
+        return False
+    py_st = st.get("py")
+    if py_st is not None:
+        if isinstance(py_st, list):
+            py_st = (int(py_st[0]), tuple(int(x) for x in py_st[1]), py_st[2])
+        random.setstate(py_st)
+    np_st = st.get("np")
+    if np_st is not None and len(np_st) == 5:
+        arr = np.asarray(np_st[1], dtype=np.uint32)
+        np.random.set_state((str(np_st[0]), arr, int(np_st[2]), int(np_st[3]), float(np_st[4])))
+    t_cpu = st.get("torch_cpu")
+    if isinstance(t_cpu, torch.Tensor):
+        torch.set_rng_state(t_cpu.to(device="cpu", dtype=torch.uint8))
+    t_cuda = st.get("torch_cuda")
+    if isinstance(t_cuda, torch.Tensor) and device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.set_rng_state(t_cuda.to(device="cpu", dtype=torch.uint8), device=device)
+    gens_st = st.get("generators")
+    if isinstance(gens_st, dict) and extra_generators:
+        for k, g_st in gens_st.items():
+            g_obj = extra_generators.get(k)
+            if g_obj is not None and isinstance(g_st, torch.Tensor):
+                g_obj.set_state(g_st.to(device="cpu", dtype=torch.uint8))
+    return True
+
+
+def _s15_fork_state(raw_model: nn.Module) -> Any | None:
+    """Export S15 FP8 SDPA delayed-amax scaling history via `getattr`-safe hook (`ASTRA P1-5/P1-6`)."""
+    try:
+        from second_opt.vos import attention_3d as _a3d_mod
+    except Exception:
+        return None
+    fn = getattr(_a3d_mod, "export_s15_state", None)
+    if not callable(fn):
+        return None
+    try:
+        try:
+            m_unwrapped: nn.Module = unwrap_vos_model(raw_model)
+        except TypeError:
+            m_unwrapped = raw_model
+        return _to_cpu_tree(fn(m_unwrapped))
+    except Exception as exc:
+        warnings.warn(f"[fork] export_s15_state failed ({exc!r})", RuntimeWarning, stacklevel=2)
+        return None
+
+
+def _load_s15_fork_state(raw_model: nn.Module, state: Any) -> bool:
+    """Restore S15 FP8 SDPA delayed-amax scaling history via `getattr`-safe hook (`ASTRA P1-5/P1-6`)."""
+    if state is None:
+        return False
+    try:
+        from second_opt.vos import attention_3d as _a3d_mod
+    except Exception:
+        return False
+    fn = getattr(_a3d_mod, "restore_s15_state", None)
+    if not callable(fn):
+        return False
+    try:
+        try:
+            m_unwrapped: nn.Module = unwrap_vos_model(raw_model)
+        except TypeError:
+            m_unwrapped = raw_model
+        fn(m_unwrapped, state)
+        return True
+    except Exception as exc:
+        warnings.warn(f"[fork] restore_s15_state failed ({exc!r})", RuntimeWarning, stacklevel=2)
+        return False
+
+
+def _resolve_fork_dir(path_str: str) -> Path:
+    p = Path(path_str).expanduser()
+    if p.is_file():
+        p = p.parent
+    if not (p / "model.pt").is_file():
+        raise FileNotFoundError(f"--resume-from-fork: no model.pt under {p}")
+    return p
+
+
+def _remap_fork_stage_ends(
+    saved_ends: Sequence[int] | None,
+    prog_stages_3d: Sequence[tuple[int, int, float]],
+    fork_step: int,
+    total_steps: int,
+    *,
+    saved_stages_3d: Sequence[Sequence[Any]] | None = None,
+) -> list[int]:
+    """Reuse saved pinned stage ends only when stage count & specs match, else re-derive from fracs (`ASTRA P2-9`)."""
+    n = len(prog_stages_3d)
+    specs_match = True
+    if saved_stages_3d is not None:
+        if len(saved_stages_3d) != n:
+            specs_match = False
+        else:
+            for s_old, (hw_n, t_n, cum_n) in zip(saved_stages_3d, prog_stages_3d):
+                if len(s_old) < 3:
+                    specs_match = False
+                    break
+                if (
+                    int(s_old[0]) != int(hw_n)
+                    or int(s_old[1]) != int(t_n)
+                    or abs(float(s_old[2]) - float(cum_n)) > 1e-4
+                ):
+                    specs_match = False
+                    break
+    if saved_ends is not None and len(saved_ends) == n and specs_match:
+        ends = [int(e) for e in saved_ends]
+    else:
+        ends = [int(round(float(total_steps) * float(cum))) for _, _, cum in prog_stages_3d]
+    ends[-1] = int(total_steps)
+    for i in range(n - 2, -1, -1):
+        ends[i] = min(ends[i], ends[i + 1] - 1)
+    for i in range(1, n):
+        ends[i] = max(ends[i], ends[i - 1] + 1)
+    _ = fork_step
+    return ends
+
+
+def _align_k1_bt1_tensor(t: torch.Tensor, bsz: int, t_len: int) -> torch.Tensor:
+    """Align `[B, T, 1]`, `[B, 1, T]`, or `[B, T]` cleanly to `[B, T, 1]`."""
+    if t.ndim == 2 and tuple(t.shape) == (bsz, t_len):
+        return t.unsqueeze(-1)
+    if t.ndim == 3:
+        if tuple(t.shape) == (bsz, t_len, 1):
+            return t
+        if tuple(t.shape) == (bsz, 1, t_len):
+            return t.transpose(1, 2)
+    raise ValueError(
+        f"Expected K=1 quality tensor of shape ({bsz}, {t_len}, 1), ({bsz}, 1, {t_len}), or ({bsz}, {t_len}), "
+        f"got {tuple(t.shape)}"
+    )
+
+
+def _compute_k1_mem_quality_loss(
+    mask_logits: torch.Tensor,
+    target_masks: torch.Tensor,
+    *,
+    pred_iou: torch.Tensor | None = None,
+    pred_occ: torch.Tensor | None = None,
+    valid_frame_mask: torch.Tensor | None = None,
+    ignore_pixel_mask: torch.Tensor | None = None,
+    sample_weights: torch.Tensor | None = None,
+    iou_weight: float = 0.20,
+    occ_weight: float = 0.25,
+    occ_focal_gamma: float = 1.5,
+    occ_brier_weight: float = 0.25,
+) -> torch.Tensor:
+    """Standalone K=1 Term-4 `MemQualityHead` loss matching `VOSMultiObjLossQ4` (`CARBON P1-1 / ASTRA P1-3`).
+
+    Computes with 0 host syncs:
+      - `iou_weight * SmoothL1(pred_iou, detached_iou_gt, beta=0.1)` on valid visible propagation frames
+        (respecting `ignore_pixel_mask` & `sample_weights`).
+      - `occ_weight * (FocalBCE(gamma=1.5) + occ_brier_weight * Brier)` on valid propagation frames.
+    """
+    logits_5d = mask_logits.unsqueeze(2) if mask_logits.ndim == 4 else mask_logits
+    targets_5d = target_masks.unsqueeze(2) if target_masks.ndim == 4 else target_masks
+    B, T, K, H, W = targets_5d.shape
+    if K != 1 or int(logits_5d.shape[2]) != 1:
+        raise ValueError(
+            f"_compute_k1_mem_quality_loss expects K=1 tensors, got logits={tuple(logits_5d.shape)}, "
+            f"targets={tuple(targets_5d.shape)}"
+        )
+    dev = logits_5d.device
+    total = logits_5d.reshape(-1)[:1].sum().float() * 0.0
+    want_iou = (pred_iou is not None) and (float(iou_weight) > 0.0)
+    want_occ = (pred_occ is not None) and (float(occ_weight) > 0.0)
+    if not (want_iou or want_occ):
+        if pred_iou is not None:
+            total = total + 0.0 * pred_iou.float().sum()
+        if pred_occ is not None:
+            total = total + 0.0 * pred_occ.float().sum()
+        return total
+
+    with torch.no_grad():
+        l_det = logits_5d.detach().float()
+        if l_det.shape[-2:] != (H, W):
+            l_det = F.interpolate(
+                l_det.reshape(B * T, 1, l_det.shape[-2], l_det.shape[-1]),
+                size=(H, W),
+                mode="bilinear",
+                align_corners=False,
+            ).reshape(B, T, 1, H, W)
+        y_f = targets_5d.detach().float()
+        if ignore_pixel_mask is not None:
+            ign_5d = ignore_pixel_mask.unsqueeze(2) if ignore_pixel_mask.ndim == 4 else ignore_pixel_mask
+            if ign_5d.shape[-2:] != (H, W):
+                ign_5d = F.interpolate(
+                    ign_5d.detach().float().reshape(B * T, 1, ign_5d.shape[-2], ign_5d.shape[-1]),
+                    size=(H, W),
+                    mode="nearest",
+                ).reshape(B, T, 1, H, W)
+            is_valid_pix = ign_5d.to(device=dev) <= 0.5
+        else:
+            is_valid_pix = None
+
+        pred_pos = l_det > 0.0
+        gt_pos = y_f > 0.5
+        if is_valid_pix is not None:
+            pred_pos = pred_pos & is_valid_pix
+            gt_pos = gt_pos & is_valid_pix
+        inter = (pred_pos & gt_pos).float().sum(dim=(-2, -1))  # [B, T, 1]
+        union = (pred_pos | gt_pos).float().sum(dim=(-2, -1))  # [B, T, 1]
+        gt_area = gt_pos.float().sum(dim=(-2, -1))             # [B, T, 1]
+        iou_gt = inter / (union + 1e-4)                        # [B, T, 1]
+        gt_vis = gt_area > 0.5                                 # [B, T, 1] bool
+
+        vf_bt = (
+            torch.ones((B, T), dtype=torch.float32, device=dev)
+            if valid_frame_mask is None
+            else valid_frame_mask.to(device=dev, dtype=torch.float32).reshape(B, T)
+        )
+        sw_b = (
+            torch.ones((B,), dtype=torch.float32, device=dev)
+            if sample_weights is None
+            else sample_weights.to(device=dev, dtype=torch.float32).reshape(B)
+        )
+        t_start = 1 if T > 1 else 0
+        base_w = (vf_bt[:, t_start:, None] > 0.5).float() * sw_b[:, None, None]  # [B, T_eval, 1]
+
+    if want_iou:
+        assert pred_iou is not None
+        piou = _align_k1_bt1_tensor(pred_iou, B, T).float()[:, t_start:, :]
+        vis_w = base_w * gt_vis[:, t_start:, :].float()
+        iou_elem = F.smooth_l1_loss(piou, iou_gt[:, t_start:, :], beta=0.1, reduction="none")
+        loss_iou = (iou_elem * vis_w).sum() / vis_w.sum().clamp_min(1e-6)
+        total = total + float(iou_weight) * loss_iou
+    elif pred_iou is not None:
+        total = total + 0.0 * pred_iou.float().sum()
+
+    if want_occ:
+        assert pred_occ is not None
+        pocc = _align_k1_bt1_tensor(pred_occ, B, T).float()[:, t_start:, :]
+        y_occ = gt_vis[:, t_start:, :].float()
+        bce_o = F.binary_cross_entropy_with_logits(pocc, y_occ, reduction="none")
+        p_o = torch.sigmoid(pocc)
+        pt_o = torch.where(y_occ > 0.5, p_o, 1.0 - p_o)
+        focal_o = ((1.0 - pt_o).clamp_min(0.0) ** float(occ_focal_gamma)) * bce_o
+        brier_o = (p_o - y_occ).square()
+        occ_elem = focal_o + float(occ_brier_weight) * brier_o
+        loss_occ = (occ_elem * base_w).sum() / base_w.sum().clamp_min(1e-6)
+        total = total + float(occ_weight) * loss_occ
+    elif pred_occ is not None:
+        total = total + 0.0 * pred_occ.float().sum()
+
+    return total
+
+
+def _build_t16_prefetcher_kwargs(
+    args: argparse.Namespace,
+    *,
+    t16_pf_sig: Any,
+    input_dtype: torch.dtype,
+    t16_occ_aug_prob: float,
+    worker_cpus: Any,
+    use_distractor_loss: bool,
+    b1_paste_to_distractor_eff: bool,
+    b1_skip_datasets_tuple: tuple[str, ...],
+    base_b1_longstride: float,
+    base_b1_occ: float,
+    base_b1_dist_paste: float,
+    base_b1_mo_paste: float,
+    base_zoom_out_mean_pad: bool,
+    base_scale_jitter_range: tuple[float, float],
+    temporal_stride_mode_arg: str,
+    gpu_aug_backend_eff: str,
+    multi_obj_k: int,
+    target_hw: int | None = None,
+) -> dict[str, Any]:
+    """Construct native `T=16` `AsyncVOSBatchPrefetcher` kwargs mirroring primary augs + explicit T=16 overrides (`ASTRA P2-5`)."""
+    t16_pf_kw: dict[str, Any] = {
+        "dtype": input_dtype,
+        "training": True,
+        "augment": bool(args.augment),
+        "n_slots": 8,
+        "gpu_queue_depth": 2,
+        "occ_aug_prob": float(t16_occ_aug_prob),
+    }
+    if target_hw is not None and "target_hw" in t16_pf_sig:
+        t16_pf_kw["target_hw"] = int(target_hw)
+    if worker_cpus is not None and "worker_cpus" in t16_pf_sig:
+        t16_pf_kw["worker_cpus"] = worker_cpus
+    if (use_distractor_loss or b1_paste_to_distractor_eff) and "load_distractors" in t16_pf_sig:
+        t16_pf_kw["load_distractors"] = True
+    if "gpu_aug_backend" in t16_pf_sig:
+        t16_pf_kw["gpu_aug_backend"] = gpu_aug_backend_eff
+    if "multi_obj_k" in t16_pf_sig:
+        t16_pf_kw["multi_obj_k"] = multi_obj_k
+    if getattr(args, "compile_gpu_aug", None) is not None and "compile_gpu_aug" in t16_pf_sig:
+        t16_pf_kw["compile_gpu_aug"] = bool(args.compile_gpu_aug)
+    if base_b1_mo_paste > 0.0 and "b1_mo_paste_prob" in t16_pf_sig:
+        t16_pf_kw["b1_mo_paste_prob"] = base_b1_mo_paste
+    if b1_skip_datasets_tuple and "b1_skip_datasets" in t16_pf_sig:
+        t16_pf_kw["b1_skip_datasets"] = b1_skip_datasets_tuple
+
+    aug_extra: dict[str, Any] = {
+        "prompt_jitter_prob": float(getattr(args, "prompt_jitter_prob", 0.0)),
+        "prompt_jitter_radius": int(getattr(args, "prompt_jitter_radius", 2)),
+        # ASTRA P2-16: native T=16 prefetcher is strictly forward-only (never default to temporal_reverse_prob=0.25!).
+        "temporal_reverse_prob": 0.0,
+    }
+    if bool(getattr(args, "occ_aug_v2", False)):
+        aug_extra["occ_aug_v2"] = True
+    occ_max_f = int(getattr(args, "occ_max_frames", 3))
+    if occ_max_f != 3 or bool(getattr(args, "occ_aug_v2", False)):
+        aug_extra["occ_max_frames"] = occ_max_f
+    for flag_name in (
+        "copy_paste_prob",
+        "hard_distractor_prob",
+        "frame_photo_drift_prob",
+        "frame_blur_prob",
+        "tiny_zoom_prob",
+        "anchor_swap_prob",
+        "temporal_stride_prob",
+        "prompt_part_drop_prob",
+        "tiny_zoom_in_prob",
+        "scale_jitter_prob",
+    ):
+        val = float(getattr(args, flag_name, 0.0))
+        if val > 0.0:
+            aug_extra[flag_name] = val
+    if float(getattr(args, "scale_jitter_prob", 0.0)) > 0.0:
+        aug_extra["scale_jitter_range"] = base_scale_jitter_range
+    if base_zoom_out_mean_pad:
+        aug_extra["zoom_out_mean_pad"] = True
+    if base_b1_longstride > 0.0:
+        aug_extra["b1_longstride_prob"] = base_b1_longstride
+        aug_extra["b1_occ_prob"] = base_b1_occ
+        aug_extra["b1_dist_paste_prob"] = base_b1_dist_paste
+    if b1_paste_to_distractor_eff:
+        aug_extra["b1_paste_to_distractor"] = True
+    aniso_ar_val = float(getattr(args, "aspect_ratio_jitter", 0.0))
+    if aniso_ar_val > 0.0:
+        if "aniso_ar_prob" in t16_pf_sig:
+            aug_extra["aniso_ar_prob"] = aniso_ar_val
+        else:
+            aug_extra["aspect_ratio_jitter"] = aniso_ar_val
+    anc_mono = getattr(args, "anchor_swap_monotonic", None)
+    if anc_mono is not None:
+        aug_extra["anchor_swap_monotonic"] = bool(anc_mono)
+    if float(getattr(args, "temporal_stride_prob", 0.0)) > 0.0:
+        aug_extra["temporal_stride_mode"] = temporal_stride_mode_arg
+        if bool(getattr(args, "temporal_stride_v2", False)) and temporal_stride_mode_arg == "legacy_v2":
+            aug_extra["temporal_stride_v2"] = True
+
+    rem_aug: dict[str, Any] = {}
+    for k, v in aug_extra.items():
+        if k in t16_pf_sig:
+            t16_pf_kw[k] = v
+        else:
+            rem_aug[k] = v
+    if rem_aug and "aug_kwargs" in t16_pf_sig:
+        t16_pf_kw["aug_kwargs"] = rem_aug
+    return t16_pf_kw
+
+
 def _reset_nvfp4_amax_rings_safe(raw_model: nn.Module) -> int:
     """Safely reset Wave-6A/S14 NVFP4 delayed-amax history rings on ProgRes/horizon switches (`#731` P1-1, `#769` P0-4)."""
     n_reset = 0
@@ -1438,7 +2171,10 @@ class SelfCalibratingStepBudget:
     is_sprint: bool = False
     t16_t8_interleave_prob: float = 0.0
     check1_step: int = 25
-    check2_offset_steps: int = 15
+    # Gen 10B (`#967`): C2 fires 30 steps into the final stage = 6 entry steps + >= 8 post-switch warm-up
+    # steps skipped + a clean 16-step (`16 % 4 == 0`, covering 1-in-4 cadences like Recycled-Top2) mean.
+    check2_offset_steps: int = 30
+    check2_window: int = 16
     check3_offset_steps: int = 10
     entry_steps_per_stage: int = 6
     jit_spike_mult: float = 2.5
@@ -1575,6 +2311,42 @@ class SelfCalibratingStepBudget:
             return self._robust_median(all_k)
         return float(default_ms)
 
+    def steady_ms_mean_for_key(
+        self,
+        target_hw: int,
+        target_t: int = 8,
+        *,
+        sprint_active: bool | None = None,
+        default_ms: float = 150.0,
+        window: int = 16,
+        outlier_mult: float = 1.75,
+    ) -> float:
+        """Outlier-trimmed MEAN of the last `window` steady samples for `(hw, T, sprint)` (Gen 10B C2, `#967`).
+
+        A median over a short window reads periodic costs (e.g. 1-in-4 `Recycled-Top2`) and post-switch
+        jitter wrong; a mean over a multiple-of-4 window prices periodic work exactly, while samples above
+        `outlier_mult * median` (CUDA-graph capture, JIT, GC spikes) are dropped before averaging.
+        """
+        hw, t_i = int(target_hw), int(target_t)
+        if sprint_active is not None:
+            keys = [(hw, t_i, 1 if sprint_active else 0)]
+        else:
+            keys = [k for k in self._steady_ms_by_key if k[0] == hw and k[1] == t_i]
+        samples: list[float] = []
+        for k in keys:
+            samples.extend(self._steady_ms_by_key.get(k, []))
+        if not samples:
+            return self.steady_ms_for_key(
+                hw, t_i, sprint_active=sprint_active, default_ms=default_ms, window=window
+            )
+        tail = samples[max(0, len(samples) - max(1, int(window))) :]
+        srt = sorted(tail)
+        med = float(srt[len(srt) // 2])
+        cap = max(1e-6, float(outlier_mult) * med)
+        clean = [x for x in tail if x <= cap]
+        use = clean if clean else tail
+        return float(sum(use) / len(use))
+
     def steady_ms_for_hw(self, target_hw: int, *, default_ms: float = 150.0, window: int = 15) -> float:
         """Backward-compatible wrapper returning robust steady step time (ms) for `target_hw`."""
         hw = int(target_hw)
@@ -1684,10 +2456,30 @@ class SelfCalibratingStepBudget:
         s2_s = max(1e-4, float(ms_final) / 1000.0)
 
         fracs = self.stage_fracs_3d()
-        rem_frac = sum(fr for _, _, fr in fracs[idx_c2:])
-        eff_rem_s = 0.0
+        # ASTRA P2-6: subtract current stage's already-consumed fraction before normalizing remaining
+        # stages so C2 never steals steps from subsequent stages (e.g. Run 5 Stage-4 T=16) when total_steps is unchanged.
+        prev_cum = 0.0 if idx_c2 == 0 else float(self._stages_3d[idx_c2 - 1][2])
+        if self.stage_end_steps and len(self.stage_end_steps) == len(fracs):
+            prev_end = 0 if idx_c2 == 0 else int(self.stage_end_steps[idx_c2 - 1])
+            est_prev_total = float(max(int(step), int(self.stage_end_steps[-1])))
+            consumed_c2 = max(0, int(step) - prev_end)
+            consumed_frac_c2 = min(float(fracs[idx_c2][2]), float(consumed_c2) / max(1.0, est_prev_total))
+        else:
+            consumed_frac_c2 = 0.0
+
+        rem_stage_fracs: list[tuple[int, int, float]] = []
         for j in range(idx_c2, len(fracs)):
             hw_j, t_j, fr_j = fracs[j]
+            rem_fr_j = max(0.0, float(fr_j) - consumed_frac_c2) if j == idx_c2 else float(fr_j)
+            rem_stage_fracs.append((hw_j, t_j, rem_fr_j))
+        rem_frac = sum(fr for _, _, fr in rem_stage_fracs)
+        if rem_frac <= 1e-6:
+            rem_stage_fracs = [(hw_j, t_j, float(fr_j)) for hw_j, t_j, fr_j in fracs[idx_c2:]]
+            rem_frac = max(1e-4, sum(fr for _, _, fr in rem_stage_fracs))
+
+        eff_rem_s = 0.0
+        for rel_idx, (hw_j, t_j, fr_j) in enumerate(rem_stage_fracs):
+            j = idx_c2 + rel_idx
             rel_f = fr_j / max(1e-4, rem_frac)
             st_s = s2_s * self._stage_prior_ratio((c2_hw, c2_t), (hw_j, t_j))
             if j == len(fracs) - 1:
@@ -1709,14 +2501,18 @@ class SelfCalibratingStepBudget:
         rem_steps = int(math.floor(t_rem / max(1e-4, eff_rem_s)))
         self.final_total_steps = max(step, step + rem_steps)
         if self.stage_end_steps:
-            # Update stage boundaries for remaining stages proportionally if a Stage-4 T=16 follows
+            # Update stage boundaries for remaining stages using consumed-adjusted remaining fractions.
             if idx_c2 < len(self._stages_3d) - 1:
-                prev_cum = 0.0 if idx_c2 == 0 else self._stages_3d[idx_c2 - 1][2]
-                rem_total_c = max(1e-4, 1.0 - prev_cum)
-                for j in range(idx_c2, len(self._stages_3d) - 1):
-                    rel_cum = (self._stages_3d[j][2] - prev_cum) / rem_total_c
-                    e_j = max(step + 1, int(round(step + rem_steps * rel_cum)))
-                    self.stage_end_steps[j] = min(self.final_total_steps - (len(self._stages_3d) - 1 - j), e_j)
+                cum_rem = 0.0
+                prev_e = step
+                for rel_idx in range(len(self._stages_3d) - 1 - idx_c2):
+                    j = idx_c2 + rel_idx
+                    cum_rem += rem_stage_fracs[rel_idx][2]
+                    rel_cum = cum_rem / max(1e-4, rem_frac)
+                    e_j = max(prev_e + 1, int(round(step + rem_steps * rel_cum)))
+                    e_j = min(self.final_total_steps - (len(self._stages_3d) - 1 - j), e_j)
+                    self.stage_end_steps[j] = e_j
+                    prev_e = e_j
             self.stage_end_steps[-1] = self.final_total_steps
         self.check2_done = True
         return self.final_total_steps
@@ -2175,22 +2971,39 @@ def _eval_model_forward_tta(
 
 @torch.inference_mode()
 def _compute_causal_adj_frame_corr(frames: torch.Tensor) -> torch.Tensor:
-    """Strictly-causal exposure-invariant adjacent-frame cosine similarity `c_adj(b, t)` (`#813` §2.1).
+    """Strictly-causal exposure-invariant adjacent-frame centered cosine similarity `c_adj(b, t)` (`#813` §2.1, `ASTRA P2-11`).
 
+    Subtracts per-frame spatial+RGB mean before L2 normalization so global brightness shifts cancel identically;
+    defines two constant adjacent frames as `1.0` (continuous) and constant<->textured as `0.0` (cut).
     `c_adj[:, 0] = 1.0`, and `c_adj[:, t]` depends strictly on `(frames[:, t-1], frames[:, t])` (0 future peeking!).
     """
     B, T, C, H, W = frames.shape
     if T <= 1:
         return torch.ones((B, T), device=frames.device, dtype=torch.float32)
-    f4 = frames.reshape(B * T, C, H, W).float()
+    f4 = frames.reshape(B * T, C, H, W)
     if H >= 32 and W >= 32:
-        pooled = F.avg_pool2d(f4, kernel_size=32, stride=32)
+        hp, wp = H // 32, W // 32
+        pooled = (
+            f4[:, :, : hp * 32, : wp * 32]
+            .reshape(B * T, C, hp, 32, wp, 32)
+            .mean(dim=(3, 5), dtype=torch.float64)
+        )
     else:
-        pooled = F.adaptive_avg_pool2d(f4, (min(H, 16), min(W, 16)))
+        pooled = F.adaptive_avg_pool2d(f4.to(dtype=torch.float64), (min(H, 16), min(W, 16)))
     vec = pooled.reshape(B, T, -1)
-    vec = vec / vec.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    vec = vec - vec.mean(dim=-1, keepdim=True)
+    norms = vec.norm(dim=-1, keepdim=True)
+    is_const = norms < 1e-6  # (B, T, 1)
+    vec_unit = vec / norms.clamp_min(1e-6)
     c_adj = torch.ones((B, T), device=frames.device, dtype=torch.float32)
-    c_adj[:, 1:] = (vec[:, 1:] * vec[:, :-1]).sum(dim=-1).clamp(-1.0, 1.0)
+    raw_cos = (vec_unit[:, 1:] * vec_unit[:, :-1]).sum(dim=-1).clamp(-1.0, 1.0).to(dtype=torch.float32)
+    both_const = is_const[:, 1:, 0] & is_const[:, :-1, 0]
+    one_const = is_const[:, 1:, 0] ^ is_const[:, :-1, 0]
+    c_adj[:, 1:] = torch.where(
+        both_const,
+        torch.ones_like(raw_cos),
+        torch.where(one_const, torch.zeros_like(raw_cos), raw_cos),
+    )
     return c_adj
 
 
@@ -2904,12 +3717,13 @@ def _eval_roi_zoom_v3_batch(
     base_occ_logits: torch.Tensor | None,
     amp_ctx_factory: Callable[[], Any],
     *,
+    mode: str = "causal_chunked",
     area_thresh: float | None = None,
     smooth_area_thresh: float = 0.005,
     jump_area_thresh: float = 0.010,
     smooth_u_thresh: float = 0.55,
     c_adj: torch.Tensor | None = None,
-    ultra_area_thresh: float = 0.0020,
+    ultra_area_thresh: float = 0.0005,
     mid_area_thresh: float = 0.0050,
     border_reject_frac: float = 0.35,
     feather_px: int = 8,
@@ -2923,11 +3737,13 @@ def _eval_roi_zoom_v3_batch(
     return_occ: bool = True,
     return_debug: bool = False,
 ) -> Any:
-    """Gen 9 Eval-v3 (`#813` §3 + `#853`): Strictly-Causal Pass-1-Tracked `ROI-Zoom-v3`.
+    """Gen 9 Eval-v3 (`#813` §3 + `#853` + `ASTRA P1-8`): Strictly-Causal Pass-1-Tracked `ROI-Zoom-v3`.
 
     Keeps `a0 < 0.005` on smooth steps (`u >= 0.55`), widening to `a0 < 0.010` strictly on
-    cut/jump steps (`u < 0.55`), preserving 100% strict causality (frame `t`'s crop box & paste
-    gate depend ONLY on `t=0` GT prompt, adjacent-frame `(t-1, t)` correlation, & Pass-1 at `<= t`).
+    cut/jump steps (`u < 0.55`), preserving 100% strict causality (frame `t`'s crop box, route
+    selection, & paste gate depend ONLY on `t=0` GT prompt, adjacent-frame `(t-1, t)` correlation,
+    & Pass-1 at `<= t`; under `mode="causal_chunked"`, blind fallback only activates for `t >= t_c1_end + 1`
+    and never retroactively overwrites `t = 1..t_c1_end`).
     """
     B, T, _, H, W = base_mask_logits.shape
     debug_info: dict[str, Any] = {
@@ -2971,12 +3787,14 @@ def _eval_roi_zoom_v3_batch(
         return float(torch.sigmoid(occ_t[b_idx, t_idx].float().reshape(())).item())
 
     valid_b: list[int] = []
+    blind_fallback_b: list[int] = []
     tube_frames_list: list[torch.Tensor] = []
     tube_prompts_list: list[torch.Tensor] = []
     boxes_by_b: dict[int, list[tuple[int, int, int, int]]] = {}
     snapped_by_b: dict[int, list[bool]] = {}
     alpha_by_b: dict[int, float] = {}
     af_by_b: dict[int, float] = {}
+    t_c1_end = min(3, T - 1)
 
     for b in active_indices:
         bb0 = _mask_bbox_and_center(p0_bool[b])
@@ -2995,20 +3813,23 @@ def _eval_roi_zoom_v3_batch(
         last_box = box0
         b_boxes: list[tuple[int, int, int, int]] = [box0]
         b_snapped: list[bool] = [False]
+        max_peak_c1 = 0.0
 
-        # Strictly-causal per-frame box tracking from Pass-1 outputs at <= t (0 future peeking!)
+        # Strictly-causal per-frame box tracking from Pass-1 outputs at <= t (`#865` 5-line cure: 0 scale-jump!)
         for t in range(1, T):
             occ_p = _occ_p_scalar(base_occ_logits, b, t)
             pm_t = torch.sigmoid(base_mask_logits[b, t, 0].float())
             peak_t = float(pm_t.amax().item())
-            if occ_p >= 0.35 and peak_t >= 0.30:
-                cand_bb = _mask_bbox_and_center(pm_t >= 0.30)
+            if t <= t_c1_end and peak_t > max_peak_c1:
+                max_peak_c1 = peak_t
+            if occ_p >= 0.65 and peak_t >= 0.55:
+                cand_bb = _mask_bbox_and_center(pm_t >= 0.50)
                 if cand_bb is not None:
                     ty0, ty1, tx0, tx1, tcy, tcx = cand_bb
                     lcy = 0.5 * float(last_box[0] + last_box[1])
                     lcx = 0.5 * float(last_box[2] + last_box[3])
                     dist = math.hypot(tcy - lcy, tcx - lcx)
-                    if dist > 0.25 * float(base_s):
+                    if dist > 0.35 * float(base_s):
                         new_box = _compute_roi_crop_box(tcy, tcx, ty1 - ty0 + 1, tx1 - tx0 + 1, base_s, H, W)
                         last_box = new_box
                         b_boxes.append(new_box)
@@ -3020,14 +3841,23 @@ def _eval_roi_zoom_v3_batch(
                     b_boxes.append(last_box)
                     b_snapped.append(False)
             else:
-                # Uncertain/occluded: widen search box 1.25x around last_box center (capped 384)
-                lcy = 0.5 * float(last_box[0] + last_box[1])
-                lcx = 0.5 * float(last_box[2] + last_box[3])
-                cur_s = last_box[1] - last_box[0]
-                exp_s = min(min(384, int(H), int(W)), int(math.ceil((1.25 * float(cur_s)) / 16.0) * 16))
-                exp_box = _compute_roi_crop_box(lcy, lcx, 1, 1, exp_s, H, W)
-                b_boxes.append(exp_box)
+                # Constant zoom scale inside T-frame tube (`#865` Bug #1 cure: zero 1.25x mid-tube scale-jump!)
+                b_boxes.append(last_box)
                 b_snapped.append(False)
+
+        # Strictly-causal blind-Pass-1 fallback (`#865` §3.3 + `ASTRA P1-8`):
+        # Evidence spans `t = 1..t_c1_end`, so under `mode="causal_chunked"` we NEVER retroactively
+        # switch or overwrite `t = 1..t_c1_end` — every active clip stays on the tracked-tube route
+        # through `t_c1_end`, and blind fallback only activates for `t >= t_c1_end + 1`!
+        is_causal_mode = str(mode or "causal_chunked").strip().lower() == "causal_chunked"
+        is_blind_fb = (not any(b_snapped[1 : t_c1_end + 1])) and max_peak_c1 < 0.50
+        if is_blind_fb and (not is_causal_mode):
+            blind_fallback_b.append(b)
+            debug_info["boxes"][b] = b_boxes
+            debug_info["snapped"][b] = b_snapped
+            continue
+        if is_blind_fb and is_causal_mode and (t_c1_end + 1 < T):
+            blind_fallback_b.append(b)
 
         # Build single T-frame zoomed tube for clip b
         fr_t_list: list[torch.Tensor] = []
@@ -3048,108 +3878,170 @@ def _eval_roi_zoom_v3_batch(
         debug_info["boxes"][b] = b_boxes
         debug_info["snapped"][b] = b_snapped
 
-    if not valid_b:
-        if return_debug:
-            return (base_mask_logits, base_occ_logits, debug_info)
-        return (base_mask_logits, base_occ_logits) if return_occ else base_mask_logits
+    is_causal_mode = str(mode or "causal_chunked").strip().lower() == "causal_chunked"
+    blind_fallback_set = set(blind_fallback_b)
 
-    fr_tube = torch.stack(tube_frames_list, dim=0).contiguous()  # (K, T, 3, H, W)
-    pm_tube = torch.stack(tube_prompts_list, dim=0).contiguous()  # (K, 1, H, W)
-    logits_tube, occ_tube, z1_tube, _, z2_unflip_tube = _eval_model_forward_tta(
-        eval_model,
-        fr_tube,
-        pm_tube,
-        amp_ctx_factory,
-        tta_hflip=tta_hflip,
-        batch_2x=tta_batch_2x,
-        max_batch=tta_max_batch,
-        fusion_mode=tta_fusion,
-        clamp_val=tta_clamp,
-        conf_beta=tta_conf_beta,
-        return_flip=True,
-    )
+    if valid_b:
+        fr_tube = torch.stack(tube_frames_list, dim=0).contiguous()  # (K, T, 3, H, W)
+        pm_tube = torch.stack(tube_prompts_list, dim=0).contiguous()  # (K, 1, H, W)
+        logits_tube, occ_tube, z1_tube, _, z2_unflip_tube = _eval_model_forward_tta(
+            eval_model,
+            fr_tube,
+            pm_tube,
+            amp_ctx_factory,
+            tta_hflip=tta_hflip,
+            batch_2x=tta_batch_2x,
+            max_batch=tta_max_batch,
+            fusion_mode=tta_fusion,
+            clamp_val=tta_clamp,
+            conf_beta=tta_conf_beta,
+            return_flip=True,
+        )
 
-    for k_idx, b in enumerate(valid_b):
-        acc_frames: list[int] = []
-        b_boxes = boxes_by_b[b]
-        b_snapped = snapped_by_b[b]
-        alpha_b = alpha_by_b[b]
-        af_b = af_by_b[b]
-        for t in range(1, T):
-            # Strictly-causal per-frame smooth vs jump area gate (`#853`: 0.005 smooth / 0.010 jump)
-            u_bt_val = float(u_bt_cpu[b, t].item())
-            frame_a0_thresh = eff_smooth_thresh if u_bt_val >= float(smooth_u_thresh) else eff_jump_thresh
-            if af_b >= frame_a0_thresh:
-                continue
-            y0, y1, x0, x1 = b_boxes[t]
-            sh, sw = y1 - y0, x1 - x0
-            roi_crop = F.interpolate(
-                logits_tube[k_idx : k_idx + 1, t].float(), size=(sh, sw), mode="bilinear", align_corners=False
-            )[0, 0]
-            roi_bin = roi_crop > 0.0
-            roi_area = float(roi_bin.sum().item())
+        for k_idx, b in enumerate(valid_b):
+            acc_frames: list[int] = []
+            b_boxes = boxes_by_b[b]
+            b_snapped = snapped_by_b[b]
+            alpha_b = alpha_by_b[b]
+            af_b = af_by_b[b]
+            t_tracked_end = (t_c1_end + 1) if (is_causal_mode and b in blind_fallback_set) else T
+            for t in range(1, t_tracked_end):
+                # Strictly-causal per-frame smooth vs jump area gate (`#853`: 0.005 smooth / 0.010 jump)
+                u_bt_val = float(u_bt_cpu[b, t].item())
+                frame_a0_thresh = eff_smooth_thresh if u_bt_val >= float(smooth_u_thresh) else eff_jump_thresh
+                if af_b >= frame_a0_thresh:
+                    continue
+                y0, y1, x0, x1 = b_boxes[t]
+                sh, sw = y1 - y0, x1 - x0
+                roi_crop = F.interpolate(
+                    logits_tube[k_idx : k_idx + 1, t].float(), size=(sh, sw), mode="bilinear", align_corners=False
+                )[0, 0]
+                roi_bin = roi_crop > 0.0
+                roi_area = float(roi_bin.sum().item())
 
-            # Guard 1: interior crop border-touch reject (>35%)
-            if roi_area > 0.0:
-                bw_strip = min(2, sh, sw)
-                bmask = torch.zeros((sh, sw), device=roi_bin.device, dtype=torch.bool)
-                if y0 > 0:
-                    bmask[:bw_strip, :] = True
-                if y1 < H:
-                    bmask[sh - bw_strip :, :] = True
-                if x0 > 0:
-                    bmask[:, :bw_strip] = True
-                if x1 < W:
-                    bmask[:, sw - bw_strip :] = True
-                if bool(bmask.any().item()):
-                    border_fg = float((roi_bin & bmask).sum().item())
-                    if (border_fg / roi_area) > float(border_reject_frac):
+                # Guard 1: interior crop border-touch reject (>35%)
+                if roi_area > 0.0:
+                    bw_strip = min(2, sh, sw)
+                    bmask = torch.zeros((sh, sw), device=roi_bin.device, dtype=torch.bool)
+                    if y0 > 0:
+                        bmask[:bw_strip, :] = True
+                    if y1 < H:
+                        bmask[sh - bw_strip :, :] = True
+                    if x0 > 0:
+                        bmask[:, :bw_strip] = True
+                    if x1 < W:
+                        bmask[:, sw - bw_strip :] = True
+                    if bool(bmask.any().item()):
+                        border_fg = float((roi_bin & bmask).sum().item())
+                        if (border_fg / roi_area) > float(border_reject_frac):
+                            continue
+
+                # Guard 2: Pass-1 full-frame confidently tracks target OUTSIDE box
+                base_bin = base_mask_logits[b, t, 0] > 0.0
+                base_total = float(base_bin.sum().item())
+                base_inside = float(base_bin[y0:y1, x0:x1].sum().item())
+                if base_total >= 16.0 and (base_inside / base_total) < 0.25:
+                    continue
+
+                # Guard 3: false-occlusion guard
+                base_occ_p = _occ_p_scalar(base_occ_logits, b, t)
+                if base_occ_p >= 0.65 and base_inside >= 4.0 and roi_area == 0.0:
+                    continue
+
+                # Guard 5: snapped-tube central-70% FG consistency (`#813` §3.4)
+                if b_snapped[t] and roi_area > 0.0:
+                    cy_lo, cy_hi = int(round(0.15 * sh)), int(round(0.85 * sh))
+                    cx_lo, cx_hi = int(round(0.15 * sw)), int(round(0.85 * sw))
+                    if cy_hi > cy_lo and cx_hi > cx_lo:
+                        center_fg = float(roi_bin[cy_lo:cy_hi, cx_lo:cx_hi].sum().item())
+                        if (center_fg / roi_area) < 0.50:
+                            debug_info["guard5_rejected"] = int(debug_info["guard5_rejected"]) + 1
+                            continue
+
+                eff_alpha = float(alpha_b)
+                # Guard 4: H-Flip crop agreement (`#808` §5.2 & `#813` §3.4)
+                if tta_hflip and float(guard4_iou_thresh) > 0.0:
+                    b1_c = z1_tube[k_idx, t, 0] > 0.0
+                    b2_c = z2_unflip_tube[k_idx, t, 0] > 0.0
+                    inter_c = float((b1_c & b2_c).sum().item())
+                    union_c = float((b1_c | b2_c).sum().item())
+                    if union_c > 0.0 and (inter_c / union_c) < float(guard4_iou_thresh):
+                        eff_alpha *= 0.5
+                        debug_info["guard4_halved"] = int(debug_info["guard4_halved"]) + 1
+
+                w2d = _make_cosine_feather_2d(y0, y1, x0, x1, H, W, feather_px, frames.device)
+                eff_w = eff_alpha * w2d
+                base_crop = base_mask_logits[b, t, 0, y0:y1, x0:x1].float()
+                out_logits[b, t, 0, y0:y1, x0:x1] = ((1.0 - eff_w) * base_crop + eff_w * roi_crop).to(
+                    dtype=out_logits.dtype
+                )
+                if out_occ is not None and occ_tube is not None and base_occ_logits is not None:
+                    w_occ = 0.5 * eff_alpha
+                    roi_occ_v = float(occ_tube[k_idx, t].float().reshape(()).item())
+                    b_occ_f = base_occ_logits[b, t].float()
+                    out_occ[b, t] = ((1.0 - w_occ) * b_occ_f + w_occ * roi_occ_v).to(dtype=out_occ.dtype)
+                acc_frames.append(t)
+            debug_info["accepted"][b] = acc_frames
+
+    if blind_fallback_b:
+        t_bf_start = (t_c1_end + 1) if is_causal_mode else 1
+        if t_bf_start < T:
+            bf_idx = torch.tensor(blind_fallback_b, device=frames.device, dtype=torch.long)
+            bf_occ_in = base_occ_logits.index_select(0, bf_idx) if base_occ_logits is not None else None
+            # Reuse Call-1 tracked-tube prefix [0..t_c1_end] via `c1_cache` (0 redundant Chunk-1 model calls;
+            # box[0..t_c1_end] == box0 because blind fallback requires 0 snaps in 1..t_c1_end -> exact 2 calls!).
+            bf_c1_cache: dict[Any, tuple[torch.Tensor, torch.Tensor | None]] | None = None
+            if is_causal_mode and valid_b:
+                bf_c1_cache = {}
+                valid_pos_by_b = {b_v: k_v for k_v, b_v in enumerate(valid_b)}
+                for k_bf, b in enumerate(blind_fallback_b):
+                    k_v = valid_pos_by_b[b]
+                    box0_b = boxes_by_b[b][0]
+                    ck: Any = (k_bf, box0_b, "tta_hflip") if tta_hflip else (k_bf, box0_b)
+                    bf_c1_cache[ck] = (
+                        logits_tube[k_v, : t_c1_end + 1].detach(),
+                        occ_tube[k_v, : t_c1_end + 1].detach() if occ_tube is not None else None,
+                    )
+            bf_out = _eval_roi_zoom_batch(
+                eval_model,
+                frames.index_select(0, bf_idx),
+                prompt_4d.index_select(0, bf_idx),
+                base_mask_logits.index_select(0, bf_idx),
+                bf_occ_in,
+                amp_ctx_factory,
+                mode="causal_chunked",
+                area_thresh=eff_jump_thresh,
+                ultra_area_thresh=float(ultra_area_thresh),
+                border_reject_frac=border_reject_frac,
+                feather_px=feather_px,
+                return_occ=True,
+                use_v2_tiers=True,
+                use_v2_chunk2_anchor=True,
+                tta_hflip=tta_hflip,
+                tta_batch_2x=tta_batch_2x,
+                tta_max_batch=tta_max_batch,
+                tta_fusion=tta_fusion,
+                tta_clamp=tta_clamp,
+                tta_conf_beta=tta_conf_beta,
+                c1_cache=bf_c1_cache,
+                return_debug=True,
+            )
+            bf_logits, bf_occ, bf_dbg = bf_out
+            for k_bf, b in enumerate(blind_fallback_b):
+                af_b = af_by_b[b]
+                acc_bf: list[int] = list(debug_info["accepted"].get(b, []))
+                bf_acc_set = set(bf_dbg.get("accepted", {}).get(k_bf, []))
+                for t in range(t_bf_start, T):
+                    u_bt_val = float(u_bt_cpu[b, t].item())
+                    frame_a0_thresh = eff_smooth_thresh if u_bt_val >= float(smooth_u_thresh) else eff_jump_thresh
+                    if af_b >= frame_a0_thresh:
                         continue
-
-            # Guard 2: Pass-1 full-frame confidently tracks target OUTSIDE box
-            base_bin = base_mask_logits[b, t, 0] > 0.0
-            base_total = float(base_bin.sum().item())
-            base_inside = float(base_bin[y0:y1, x0:x1].sum().item())
-            if base_total >= 16.0 and (base_inside / base_total) < 0.25:
-                continue
-
-            # Guard 3: false-occlusion guard
-            base_occ_p = _occ_p_scalar(base_occ_logits, b, t)
-            if base_occ_p >= 0.65 and base_inside >= 4.0 and roi_area == 0.0:
-                continue
-
-            # Guard 5: snapped-tube central-70% FG consistency (`#813` §3.4)
-            if b_snapped[t] and roi_area > 0.0:
-                cy_lo, cy_hi = int(round(0.15 * sh)), int(round(0.85 * sh))
-                cx_lo, cx_hi = int(round(0.15 * sw)), int(round(0.85 * sw))
-                if cy_hi > cy_lo and cx_hi > cx_lo:
-                    center_fg = float(roi_bin[cy_lo:cy_hi, cx_lo:cx_hi].sum().item())
-                    if (center_fg / roi_area) < 0.50:
-                        debug_info["guard5_rejected"] = int(debug_info["guard5_rejected"]) + 1
-                        continue
-
-            eff_alpha = float(alpha_b)
-            # Guard 4: H-Flip crop agreement (`#808` §5.2 & `#813` §3.4)
-            if tta_hflip and float(guard4_iou_thresh) > 0.0:
-                b1_c = z1_tube[k_idx, t, 0] > 0.0
-                b2_c = z2_unflip_tube[k_idx, t, 0] > 0.0
-                inter_c = float((b1_c & b2_c).sum().item())
-                union_c = float((b1_c | b2_c).sum().item())
-                if union_c > 0.0 and (inter_c / union_c) < float(guard4_iou_thresh):
-                    eff_alpha *= 0.5
-                    debug_info["guard4_halved"] = int(debug_info["guard4_halved"]) + 1
-
-            w2d = _make_cosine_feather_2d(y0, y1, x0, x1, H, W, feather_px, frames.device)
-            eff_w = eff_alpha * w2d
-            base_crop = base_mask_logits[b, t, 0, y0:y1, x0:x1].float()
-            out_logits[b, t, 0, y0:y1, x0:x1] = ((1.0 - eff_w) * base_crop + eff_w * roi_crop).to(dtype=out_logits.dtype)
-            if out_occ is not None and occ_tube is not None and base_occ_logits is not None:
-                w_occ = 0.5 * eff_alpha
-                roi_occ_v = float(occ_tube[k_idx, t].float().reshape(()).item())
-                b_occ_f = base_occ_logits[b, t].float()
-                out_occ[b, t] = ((1.0 - w_occ) * b_occ_f + w_occ * roi_occ_v).to(dtype=out_occ.dtype)
-            acc_frames.append(t)
-        debug_info["accepted"][b] = acc_frames
+                    out_logits[b, t] = bf_logits[k_bf, t]
+                    if out_occ is not None and bf_occ is not None:
+                        out_occ[b, t] = bf_occ[k_bf, t]
+                    if t in bf_acc_set:
+                        acc_bf.append(t)
+                debug_info["accepted"][b] = acc_bf
 
     if return_debug:
         return (out_logits, out_occ, debug_info)
@@ -5253,6 +6145,7 @@ class _PendingVOSStep:
     opt_resolver: Callable[[], dict[str, float]]
     target_hw: int = 512
     target_t: int = 8
+    step_frames: int = 0
     sprint_active: bool = False
     has_detailed_timing: bool = True
     is_profiled_opt: bool = True
@@ -5300,6 +6193,7 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
             "'v6_natocc_balanced' (Gen 6E natural-occ capped), 'v6b_lvos_balanced' (Gen 6E v6b lvos_v2=7%%), "
             "'v8_clean_balanced' (Gen 8 clean 0%% pvsg + mots20/vkitti2/mevisv2), "
             "'v9_mevis_lvis_longsav_balanced' (Gen 9 13.5%% sav + 13.5%% sav_long + capped pseudo-video), "
+            "'v9_sav_long_balanced_v2' (Gen 9B 17%% sav + 8%% sav_long + full DAVIS/Custom share), "
             "'v0_default' (legacy 6-source weights), 'temp:<alpha>' (p_d ~ N_d^alpha), or JSON dict"
         ),
     )
@@ -5324,10 +6218,16 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         help="Gen 9 A2 (#808/#853): Two-phase H2D -> post-bwd ev_bwd_done GPU aug gate (default: False; avoids opt contention)",
     )
     p.add_argument(
+        "--gate-aug-on-trunk-ready",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 9B A2-v2 (#866/#879): Gate _copy_stream GPU aug on ev_trunk_ready (default: False; avoids fwd SM contention)",
+    )
+    p.add_argument(
         "--launch-depth-cap",
         type=int,
         default=0,
-        help="Gen 9 A2 (#808/#853): Max steps host CPU may run ahead of GPU via 2-slot event ring (default: 0 disabled)",
+        help="Gen 9B (#879): Max steps host CPU may run ahead of GPU via CUDA event ring (default: 0 disabled)",
     )
     p.add_argument("--val-cache", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--augment", action=argparse.BooleanOptionalAction, default=True)
@@ -5494,6 +6394,26 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Gen 8B (#770 §4.1): Compile GPU augmentation pipeline in AsyncVOSBatchPrefetcher (default: None -> auto True on >=256^2 CUDA)",
+    )
+    p.add_argument(
+        "--gpu-aug-backend",
+        type=str,
+        default="triton",
+        choices=["triton", "compiled", "eager"],
+        help="Gen 10A (#893/#901): GPU augmentation backend ('triton' single-pass 0-compile default, 'compiled', or 'eager')",
+    )
+    p.add_argument(
+        "--multi-obj-k",
+        type=int,
+        default=1,
+        choices=[1, 3],
+        help="Gen 10A (#889/#894): Simultaneous multi-object tracks per clip via zero-rebuild 5-tuple CSR loader (1=legacy, 3=K3)",
+    )
+    p.add_argument(
+        "--b1-mo-paste-prob",
+        type=float,
+        default=0.0,
+        help="Gen 10A (#893): Probability of pasting (b+1)%%B donor object into empty k>=1 slot when --multi-obj-k 3 (default: 0.0)",
     )
     p.add_argument(
         "--aug-cooldown-frac",
@@ -5928,6 +6848,30 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         choices=["auto", "q4", "compilable", "eager"],
         help="Gen 9 (#808/#853): VOS loss execution backend (default: 'compilable' 1.95 ms Inductor-compiled path; 'q4' opt-in)",
     )
+    p.add_argument(
+        "--q8-aux-weight",
+        type=float,
+        default=0.15,
+        help="Gen 9B (#866): Auxiliary s=4 supervision weight for CausalObjDistQ8Triton q8_bias_s4 (default: 0.15)",
+    )
+    p.add_argument(
+        "--q8-dist-weight",
+        type=float,
+        default=0.10,
+        help="Gen 9B (#866): Competitive distractor s=4 weight for CausalObjDistQ8Triton q8_bg_lse_s4 (default: 0.10)",
+    )
+    p.add_argument(
+        "--gluon-gdn2",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Gen 9B (#866): Optional override for Blackwell sm_103 Gluon GDN2 core (None leaves preset default)",
+    )
+    p.add_argument(
+        "--gluon-nvfp4-mlp-bwd",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Gen 9B (#866): Optional override for Blackwell sm_103 Gluon NVFP4 MLP backward (None leaves module default)",
+    )
     p.add_argument("--prompt-recon-weight", type=float, default=0.05)
     p.add_argument("--aux-loss-weight", type=float, default=0.0)
     p.add_argument(
@@ -5997,6 +6941,12 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--zclip-alpha", type=float, default=0.97)
     p.add_argument("--zclip-max-norm", type=float, default=5.0)
     p.add_argument("--shard-optimizer", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--okls-rf-anneal",
+        type=str,
+        default="",
+        help="Gen 10A (#888/#895): Phase-annealed OKLS refresh_freq schedule (e.g. '0.0:24,0.40:32,0.70:48'; '' disables)",
+    )
 
     # Model Weight EMA (multi-decay fixed OR Karras EDM2 power-function EMA + Sharded Late-Tail SWA)
     p.add_argument("--ema-mode", type=str, default="fixed", choices=["fixed", "power"])
@@ -6024,6 +6974,12 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Gen 6: Final-15%% cooldown fast-weight pull strength toward fastest EMA shadow (0.0 disables; e.g. 0.003)",
     )
+    p.add_argument(
+        "--in-eval-shadow-soup",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 10A (#888 §1.4): Zero-disk in-eval co-basin PowerEMA+SWA soup & EDM2 synthesis under separate shadow_soup_* keys",
+    )
 
     # DDP & B300 performance flags
     p.add_argument("--bf16-allreduce", action=argparse.BooleanOptionalAction, default=None)
@@ -6032,6 +6988,12 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Gen 9 A5 (#808): Fuse DDP BF16 AllReduce unpack with FusedGPUZClip L2 norm^2 via DDPBF16ZClipHookState (default: True)",
+    )
+    p.add_argument(
+        "--cpp-ddp-zclip-hook",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Gen 10A A5-cpp (#895): Prefer zero-GIL C++ c10d::CppCommHookInterface BF16+ZClip hook with Triton fallback (default: True)",
     )
     p.add_argument(
         "--nccl-nvls-enable",
@@ -6247,6 +7209,24 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--warmup-timing-steps", type=int, default=10)
     p.add_argument("--profile-allreduce-every", type=int, default=0)
     p.add_argument("--save-checkpoint", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument(
+        "--save-fork-frac",
+        type=float,
+        default=0.0,
+        help=(
+            "Gen 10B Fork-After-Rewind (#979): save a resumable fork (model + EMA + per-rank optimizer + ZClip + "
+            "schedule state) under <run_dir>/fork_step<N>/ once progress >= this fraction (0 disables, e.g. 0.55)"
+        ),
+    )
+    p.add_argument(
+        "--resume-from-fork",
+        type=str,
+        default="",
+        help=(
+            "Gen 10B Fork-After-Rewind (#979): resume a branch from a fork dir saved by --save-fork-frac, continuing "
+            "at fork_step+1 on the SAME total_steps / LR schedule; data/aug/seed/prog-res CLI flags may differ"
+        ),
+    )
     p.add_argument("--seed", type=int, default=42)
     return p
 
@@ -6254,6 +7234,108 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
 # =============================================================================
 # Main Training & Evaluation Function
 # =============================================================================
+
+
+def _parse_okls_rf_anneal(spec: str) -> list[tuple[float, int]]:
+    """Parse `--okls-rf-anneal` (e.g. '0.0:24,0.40:32,0.70:48') into sorted `(progress, rf)` phases."""
+    raw = str(spec or "").strip()
+    if not raw or raw.lower() in ("none", "off", "0"):
+        return []
+    out: list[tuple[float, int]] = []
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if ":" not in tok:
+            raise ValueError(f"Expected '<frac>:<rf>' entry in --okls-rf-anneal, got {tok!r}")
+        f_s, rf_s = tok.split(":", 1)
+        frac = max(0.0, min(1.0, float(f_s.strip())))
+        rf = max(1, int(rf_s.strip()))
+        out.append((frac, rf))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def _resolve_ema_shadow_tensors(ema: Any, key: float | str) -> list[torch.Tensor] | None:
+    """Resolve parameter-aligned shadow list for an EMA sigma or SWA key (zero edits to `ema_clip.py`)."""
+    if isinstance(key, str):
+        ks = key.strip()
+        swa_map = getattr(ema, "swa_shadows", None)
+        if isinstance(swa_map, dict):
+            if ks in swa_map:
+                return swa_map[ks]
+            if ks.lower() in swa_map:
+                return swa_map[ks.lower()]
+        try:
+            key = float(ks)
+        except ValueError:
+            return None
+    sh_map = getattr(ema, "shadows", None)
+    if isinstance(sh_map, dict):
+        fk = float(key)
+        if fk in sh_map:
+            return sh_map[fk]
+        for k_exist, val in sh_map.items():
+            if isinstance(k_exist, (int, float)) and abs(float(k_exist) - fk) <= 1e-9:
+                return val
+    return None
+
+
+@contextlib.contextmanager
+def _swap_in_ema_linear_combination(
+    ema: Any,
+    weighted_keys: Sequence[tuple[float | str, float]],
+    *,
+    invalidate_cache_fn: Callable[[], None] | None = None,
+) -> Iterator[None]:
+    """Zero-disk exact FP32 linear combination of existing EMA/SWA shadows (`#888` §1.4).
+
+    Works natively with `ShardedPowerModelEMA` (reconstructing non-owned matrices across all
+    ranks in exact FP32 via `_sync_sharded_params_fp32()`), `PowerModelEMA`, and `ModelEMA`.
+    """
+    resolved: list[tuple[list[torch.Tensor], float]] = []
+    for k, w in weighted_keys:
+        if abs(float(w)) <= 1e-12:
+            continue
+        sh = _resolve_ema_shadow_tensors(ema, k)
+        if sh is None:
+            raise KeyError(f"Shadow key {k!r} not found in EMA instance {type(ema).__name__}")
+        resolved.append((sh, float(w)))
+    if not resolved:
+        raise ValueError("weighted_keys must contain at least one non-zero weight")
+
+    if hasattr(ema, "_refresh_plan_ptrs_if_needed"):
+        ema._refresh_plan_ptrs_if_needed(check_all=True)
+
+    all_params: list[torch.Tensor] = list(getattr(ema, "_all_params", getattr(ema, "_params", [])))
+    local_params: list[torch.Tensor] = list(getattr(ema, "_local_params", all_params))
+    is_sharded = bool(getattr(ema, "shard_ema", False))
+
+    backup = [p.detach().clone() for p in all_params]
+    try:
+        with torch.no_grad():
+            for idx, p in enumerate(local_params):
+                acc: torch.Tensor | None = None
+                for sh_list, w in resolved:
+                    term = sh_list[idx].to(device=p.device, dtype=torch.float32)
+                    acc = term * w if acc is None else (acc + term * w)
+                assert acc is not None
+                p.copy_(acc.to(dtype=p.dtype))
+            if is_sharded and hasattr(ema, "_sync_sharded_params_fp32"):
+                ema._sync_sharded_params_fp32()
+        if hasattr(ema, "_invalidate_model_eval_cache"):
+            ema._invalidate_model_eval_cache(invalidate_cache_fn)
+        elif invalidate_cache_fn is not None:
+            invalidate_cache_fn()
+        yield
+    finally:
+        with torch.no_grad():
+            if all_params:
+                torch._foreach_copy_(all_params, backup)
+        if hasattr(ema, "_invalidate_model_eval_cache"):
+            ema._invalidate_model_eval_cache(invalidate_cache_fn)
+        elif invalidate_cache_fn is not None:
+            invalidate_cache_fn()
 
 
 def train_vos(args: argparse.Namespace) -> TrainResult:
@@ -6276,12 +7358,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
     if ctx.world_size > 1:
         local_ws = int(os.environ.get("LOCAL_WORLD_SIZE", str(ctx.world_size)))
         pinned_cpus = _pin_rank_cpu_affinity(ctx.local_rank, local_ws)
-        if len(pinned_cpus) > 1:
+        if len(pinned_cpus) > 3:
+            worker_cpus = set(pinned_cpus[3:])
+        elif len(pinned_cpus) > 1:
             worker_cpus = set(pinned_cpus[1:])
         if ctx.is_main and pinned_cpus:
             print(
-                f"[init] F1/F1c NUMA CPU affinity pinned: rank0 -> {len(pinned_cpus)} CPUs "
-                f"(main={pinned_cpus[0]}, workers={len(pinned_cpus)-1} cores)",
+                f"[init] F1/F1c-v2 NUMA CPU affinity pinned: rank0 -> {len(pinned_cpus)} CPUs "
+                f"(main={pinned_cpus[0]}, autograd/prefetch={pinned_cpus[1:3]}, workers={len(worker_cpus or ())} cores)",
                 flush=True,
             )
     run_dir = Path(args.output_dir) / args.run_name
@@ -6294,6 +7378,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
     ddp_hook_state: Any = None
     optimizer: ManagedOptimizer | None = None
     raw_model: nn.Module | None = None
+    _fallback_trunk_hook_handle: Any = None
     trunk_opt_pending = False
     had_exception = False
 
@@ -6353,6 +7438,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         base_b1_longstride = float(getattr(args, "b1_longstride_prob", 0.0) or 0.0)
         base_b1_occ = float(getattr(args, "b1_occ_prob", 0.65))
         base_b1_dist_paste = float(getattr(args, "b1_dist_paste_prob", 0.55))
+        base_b1_mo_paste = float(getattr(args, "b1_mo_paste_prob", 0.0) or 0.0)
+        multi_obj_k = max(1, int(getattr(args, "multi_obj_k", 1) or 1))
+        gpu_aug_backend_req = str(getattr(args, "gpu_aug_backend", "triton") or "triton").strip().lower()
+        compile_gpu_aug_flag = getattr(args, "compile_gpu_aug", None)
+        if compile_gpu_aug_flag is False and gpu_aug_backend_req == "triton" and multi_obj_k == 1:
+            gpu_aug_backend_eff = "eager"
+        elif compile_gpu_aug_flag is True and gpu_aug_backend_req == "triton" and multi_obj_k == 1 and "--gpu-aug-backend" not in sys.argv:
+            gpu_aug_backend_eff = "compiled"
+        else:
+            gpu_aug_backend_eff = gpu_aug_backend_req
         b1_paste_to_distractor_eff = bool(
             getattr(args, "b1_paste_to_distractor", True) and (use_distractor_loss or base_b1_longstride > 0.0)
         )
@@ -6363,6 +7458,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         long_span_stride_prob_arg = float(getattr(args, "long_span_stride_prob", 0.0) or 0.0)
         mono_multistride_t16_prob = max(0.0, min(1.0, float(getattr(args, "mono_multistride_t16_prob", 0.0) or 0.0)))
         sibling_cov_stats: dict[str, Any] | None = None
+        need_siblings_ds = bool(use_distractor_loss or multi_obj_k > 1)
 
         if args.synthetic_smoke:
             clip_t = int(args.t_len or args.synthetic_t)
@@ -6376,6 +7472,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 ctx.device,
                 dtype=input_dtype,
                 seed=int(args.seed) + ctx.rank * 997,
+                multi_obj_k=max(1, int(getattr(args, "multi_obj_k", 1) or 1)),
             )
             val_loader = SyntheticVOSValLoader(
                 args.synthetic_val_batches,
@@ -6396,19 +7493,19 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "verify_sha256": False,
                 "cache_root": args.cache_root,
             }
-            if use_distractor_loss and "load_siblings" in ds_init_sig:
+            if need_siblings_ds and "load_siblings" in ds_init_sig:
                 train_ds_kw["load_siblings"] = True
             train_ds = VOSMemmapDataset(
                 args.train_manifest,
                 **train_ds_kw,
             )
-            if use_distractor_loss and hasattr(train_ds, "sibling_coverage_stats"):
+            if need_siblings_ds and hasattr(train_ds, "sibling_coverage_stats"):
                 sibling_cov_stats = train_ds.sibling_coverage_stats()
                 if ctx.is_main:
                     print(
-                        f"[init] Gen 8 zero-rebuild sibling distractor L_dist active "
-                        f"(w={distractor_loss_weight:g}, m={distractor_margin:g}, g={distractor_gamma:g}, "
-                        f"r={distractor_guard_radius}): coverage={sibling_cov_stats['clips_with_siblings']:,}/"
+                        f"[init] Zero-rebuild sibling CSR active (multi_obj_k={multi_obj_k}, "
+                        f"L_dist={use_distractor_loss}, w={distractor_loss_weight:g}): "
+                        f"coverage={sibling_cov_stats['clips_with_siblings']:,}/"
                         f"{sibling_cov_stats['total_clips']:,} ({sibling_cov_stats['coverage_pct']:.2f}%)",
                         flush=True,
                     )
@@ -6442,6 +7539,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             }
             if worker_cpus is not None and "worker_cpus" in loader_sig:
                 loader_kw["worker_cpus"] = worker_cpus
+            if multi_obj_k > 1 and "multi_obj_k" in loader_sig:
+                loader_kw["multi_obj_k"] = multi_obj_k
             train_loader = DistributedVOSLoader(
                 train_ds,
                 args.micro_batch_size,
@@ -6460,8 +7559,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 prefetch_kwargs["gpu_queue_depth"] = max(1, int(getattr(args, "gpu_queue_depth", 4)))
             if "fadvise_lookahead" in prefetch_sig:
                 prefetch_kwargs["fadvise_lookahead"] = max(1, int(getattr(args, "fadvise_lookahead", 8)))
+            req_gate_bwd = bool(getattr(args, "gate_aug_on_bwd", False))
+            req_gate_trunk_ready = bool(getattr(args, "gate_aug_on_trunk_ready", False)) and (not req_gate_bwd)
             if "gate_aug_on_bwd" in prefetch_sig:
-                prefetch_kwargs["gate_aug_on_bwd"] = bool(getattr(args, "gate_aug_on_bwd", False))
+                prefetch_kwargs["gate_aug_on_bwd"] = req_gate_bwd
+            if "gate_aug_on_trunk_ready" in prefetch_sig:
+                prefetch_kwargs["gate_aug_on_trunk_ready"] = req_gate_trunk_ready
             if long_span_stride_prob_arg > 0.0 and "long_span_stride_prob" in prefetch_sig:
                 prefetch_kwargs["long_span_stride_prob"] = long_span_stride_prob_arg
             if worker_cpus is not None and "worker_cpus" in prefetch_sig:
@@ -6503,6 +7606,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 aug_extra["b1_longstride_prob"] = base_b1_longstride
                 aug_extra["b1_occ_prob"] = base_b1_occ
                 aug_extra["b1_dist_paste_prob"] = base_b1_dist_paste
+            if base_b1_mo_paste > 0.0 and "b1_mo_paste_prob" in prefetch_sig:
+                prefetch_kwargs["b1_mo_paste_prob"] = base_b1_mo_paste
             if b1_paste_to_distractor_eff:
                 aug_extra["b1_paste_to_distractor"] = True
             if b1_skip_datasets_tuple and "b1_skip_datasets" in prefetch_sig:
@@ -6510,6 +7615,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             compile_gpu_aug_arg = getattr(args, "compile_gpu_aug", None)
             if compile_gpu_aug_arg is not None and "compile_gpu_aug" in prefetch_sig:
                 prefetch_kwargs["compile_gpu_aug"] = bool(compile_gpu_aug_arg)
+            if "gpu_aug_backend" in prefetch_sig:
+                prefetch_kwargs["gpu_aug_backend"] = gpu_aug_backend_eff
+            if "multi_obj_k" in prefetch_sig:
+                prefetch_kwargs["multi_obj_k"] = multi_obj_k
             aniso_ar_val = float(getattr(args, "aspect_ratio_jitter", 0.0))
             if aniso_ar_val > 0.0:
                 if "aniso_ar_prob" in prefetch_sig:
@@ -6618,6 +7727,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         sprint_kr_arg = getattr(args, "sprint_keep_ratio", None)
         if sprint_kr_arg is not None and "sprint_keep_ratio" in model_cfg_fields and "sprint_keep_ratio" not in extra_model_kwargs:
             extra_model_kwargs["sprint_keep_ratio"] = float(sprint_kr_arg)
+        gluon_gdn2_arg = getattr(args, "gluon_gdn2", None)
+        if gluon_gdn2_arg is not None and "use_gluon_gdn2" in model_cfg_fields and "use_gluon_gdn2" not in extra_model_kwargs:
+            extra_model_kwargs["use_gluon_gdn2"] = bool(gluon_gdn2_arg)
+        gluon_nvfp4_bwd_arg = getattr(args, "gluon_nvfp4_mlp_bwd", None)
+        if gluon_nvfp4_bwd_arg is not None and "use_gluon_nvfp4_bwd" in model_cfg_fields and "use_gluon_nvfp4_bwd" not in extra_model_kwargs:
+            extra_model_kwargs["use_gluon_nvfp4_bwd"] = bool(gluon_nvfp4_bwd_arg)
         hyena_backend = args.hyena_backend
         if hyena_backend == "auto":
             hyena_backend = "triton" if ctx.device.type == "cuda" else "pytorch"
@@ -6738,6 +7853,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         nv4_kw["min_m"] = int(getattr(args, "nvfp4_min_m", 10000))
                     if "skip_last_n_blocks" in nv4_params:
                         nv4_kw["skip_last_n_blocks"] = int(getattr(args, "nvfp4_skip_last_n", 1))
+                    if gluon_nvfp4_bwd_arg is not None:
+                        if "use_gluon_bwd" in nv4_params:
+                            nv4_kw["use_gluon_bwd"] = bool(gluon_nvfp4_bwd_arg)
+                        elif "use_gluon_nvfp4_bwd" in nv4_params:
+                            nv4_kw["use_gluon_nvfp4_bwd"] = bool(gluon_nvfp4_bwd_arg)
                     nv4_info = _en_nv4(raw_model, **nv4_kw)
                     nvfp4_enabled = True
                     nvfp4_mlp_enabled = True
@@ -6934,10 +8054,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 )
                 if use_fused_ddp_zclip:
                     exp_trainable_numel = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
-                    ddp_hook_state = DDPBF16ZClipHookState(
-                        expected_trainable_numel=exp_trainable_numel,
-                    )
-                    model.register_comm_hook(state=ddp_hook_state, hook=bf16_zclip_comm_hook)
+                    if register_bf16_zclip_comm_hook is not None:
+                        ddp_hook_state = register_bf16_zclip_comm_hook(
+                            model,
+                            expected_trainable_numel=exp_trainable_numel,
+                            prefer_cpp=bool(getattr(args, "cpp_ddp_zclip_hook", True)),
+                        )
+                    else:
+                        ddp_hook_state = DDPBF16ZClipHookState(
+                            expected_trainable_numel=exp_trainable_numel,
+                        )
+                        model.register_comm_hook(state=ddp_hook_state, hook=bf16_zclip_comm_hook)
                 else:
                     model.register_comm_hook(state=None, hook=ddp_default_hooks.bf16_compress_hook)
 
@@ -7138,7 +8265,29 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             (distractor_topk_pixels > 0) or use_proto_loss or use_flicker_loss or use_occ_brier_loss
         )
         if (
-            ctx.device.type == "cuda"
+            multi_obj_k > 1
+            and ctx.device.type == "cuda"
+            and loss_version == "v2"
+        ):
+            try:
+                from second_opt.vos.loss_kernels_q4 import make_vos_multi_obj_loss_q4  # type: ignore[import-not-found]
+
+                mo_q4_sig = inspect.signature(make_vos_multi_obj_loss_q4).parameters
+                mo_q4_kw: dict[str, Any] = {}
+                if "device" in mo_q4_sig:
+                    mo_q4_kw["device"] = ctx.device
+                if "ohem_max_frac" in mo_q4_sig and use_ohem_anneal:
+                    mo_q4_kw["ohem_max_frac"] = max(ohem_anneal_start, ohem_anneal_end)
+                for _qk, _qv in gen9_loss_extras:
+                    if _qk in mo_q4_sig:
+                        mo_q4_kw[_qk] = _qv
+                criterion = make_vos_multi_obj_loss_q4(base_criterion, **mo_q4_kw)
+                vos_loss_backend_active = "multi_obj_q4"
+            except Exception:
+                criterion = base_criterion
+        if (
+            vos_loss_backend_active == "eager"
+            and ctx.device.type == "cuda"
             and loss_version == "v2"
             and vos_loss_backend_req == "q4"
         ):
@@ -7198,12 +8347,18 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         if use_distractor_loss and distractor_stage1_weight >= 0.0 and hasattr(criterion, "set_distractor_loss_weight"):
             criterion.set_distractor_loss_weight(distractor_stage1_weight)
 
+        model_fwd_sig = inspect.signature(raw_model.forward).parameters
+        model_accepts_valid_objects = "valid_objects" in model_fwd_sig
         criterion_fwd_sig = inspect.signature(criterion.forward).parameters
         criterion_accepts_corr_aux = "corr_aux_dict" in criterion_fwd_sig
         criterion_accepts_pointrend = "point_logits" in criterion_fwd_sig and "point_coords" in criterion_fwd_sig
         criterion_accepts_iter_corr = ("unc_logits" in criterion_fwd_sig) and ("pass1_mask_logits_s4" in criterion_fwd_sig)
         criterion_accepts_distractor = "distractor_mask" in criterion_fwd_sig
         criterion_accepts_proto = ("aux_f16" in criterion_fwd_sig) or ("f16" in criterion_fwd_sig)
+        criterion_accepts_valid_objects = "valid_objects" in criterion_fwd_sig
+        criterion_accepts_pred_iou = "pred_iou" in criterion_fwd_sig
+        criterion_accepts_pred_occ = "pred_occ" in criterion_fwd_sig
+        criterion_accepts_present_k = "present_masks_k" in criterion_fwd_sig
         proto_f16_arg_name = "aux_f16" if "aux_f16" in criterion_fwd_sig else "f16"
         occ_gate_sweep = parse_occ_gate_sweep(str(getattr(args, "occ_gate_sweep", "") or ""))
         occ_joint_gamma_sweep = _parse_positive_float_list(str(getattr(args, "occ_joint_gamma_sweep", "") or ""))
@@ -7282,14 +8437,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 prefetcher.set_target_size(eff_target_hw)
             if mono_t16_to_t8_prefetcher is not None and hasattr(mono_t16_to_t8_prefetcher, "set_target_size"):
                 mono_t16_to_t8_prefetcher.set_target_size(eff_target_hw)
+            if real_t16_prefetcher is not None and hasattr(real_t16_prefetcher, "set_target_size"):
+                real_t16_prefetcher.set_target_size(eff_target_hw)
             if not hasattr(prefetcher, "set_aug_probs"):
                 return
             upd: dict[str, Any] = {}
             is_low_res = target_hw_val < clip_h
             is_256 = target_hw_val <= 256
+            t16_occ_val = float(getattr(args, "t16_occ_aug_prob", 0.0))
             if target_t_val > clip_t:
                 # Stage-4 T=16 (`#668`): disable T=8 occ_aug_v2 on source clips to prevent double-stacking gaps!
-                upd["occ_aug_prob"] = float(getattr(args, "t16_occ_aug_prob", 0.0))
+                upd["occ_aug_prob"] = t16_occ_val
             if base_tiny_zoom > 0.0:
                 upd["tiny_zoom_prob"] = 0.0 if is_low_res else base_tiny_zoom
             if base_tiny_zoom_in > 0.0 and "tiny_zoom_in_prob" in set_aug_sig:
@@ -7302,6 +8460,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 prefetcher.set_aug_probs(**upd)
                 if mono_t16_to_t8_prefetcher is not None and hasattr(mono_t16_to_t8_prefetcher, "set_aug_probs"):
                     mono_t16_to_t8_prefetcher.set_aug_probs(**upd)
+                if real_t16_prefetcher is not None and hasattr(real_t16_prefetcher, "set_aug_probs"):
+                    t16_upd = dict(upd)
+                    t16_upd["occ_aug_prob"] = t16_occ_val
+                    real_t16_prefetcher.set_aug_probs(**t16_upd)
 
         _apply_stage_aug_guards(prog_stages_3d[0][0], prog_stages_3d[0][1])
 
@@ -7312,12 +8474,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             m_t16_path = Path(t16_manifest_arg).expanduser()
             if m_t16_path.is_file():
                 m_ds_kw: dict[str, Any] = {"verify_sha256": False, "cache_root": args.cache_root}
-                if use_distractor_loss and "load_siblings" in inspect.signature(VOSMemmapDataset.__init__).parameters:
+                if need_siblings_ds and "load_siblings" in inspect.signature(VOSMemmapDataset.__init__).parameters:
                     m_ds_kw["load_siblings"] = True
                 m_t16_ds = VOSMemmapDataset(m_t16_path, **m_ds_kw)
                 m_t16_weights = resolve_dataset_sampling_weights(
                     args.dataset_weights, dataset_counts=m_t16_ds.dataset_counts()
                 )
+                m_loader_sig = inspect.signature(DistributedVOSLoader.__init__).parameters
                 m_loader_kw: dict[str, Any] = {
                     "rank": ctx.rank,
                     "world_size": ctx.world_size,
@@ -7326,9 +8489,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     "dataset_sampling_weights": m_t16_weights,
                     "num_threads": max(2, int(args.num_loader_threads) // 2),
                 }
-                if worker_cpus is not None and "worker_cpus" in inspect.signature(DistributedVOSLoader.__init__).parameters:
+                if worker_cpus is not None and "worker_cpus" in m_loader_sig:
                     m_loader_kw["worker_cpus"] = worker_cpus
+                if multi_obj_k > 1 and "multi_obj_k" in m_loader_sig:
+                    m_loader_kw["multi_obj_k"] = multi_obj_k
                 m_t16_loader = DistributedVOSLoader(m_t16_ds, args.micro_batch_size, **m_loader_kw)
+                m_pf_sig = inspect.signature(AsyncVOSBatchPrefetcher.__init__).parameters
                 m_pf_kw: dict[str, Any] = {
                     "dtype": input_dtype,
                     "training": True,
@@ -7353,6 +8519,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     m_pf_kw["load_distractors"] = True
                 if b1_paste_to_distractor_eff:
                     m_pf_kw["b1_paste_to_distractor"] = True
+                if "gpu_aug_backend" in m_pf_sig:
+                    m_pf_kw["gpu_aug_backend"] = gpu_aug_backend_eff
+                if "multi_obj_k" in m_pf_sig:
+                    m_pf_kw["multi_obj_k"] = multi_obj_k
+                if base_b1_mo_paste > 0.0 and "b1_mo_paste_prob" in m_pf_sig:
+                    m_pf_kw["b1_mo_paste_prob"] = base_b1_mo_paste
                 mono_t16_to_t8_prefetcher = AsyncVOSBatchPrefetcher(m_t16_loader, ctx.device, **m_pf_kw)
                 if ctx.is_main:
                     print(
@@ -7387,7 +8559,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 t16_path = Path(t16_manifest_arg).expanduser()
                 if t16_path.is_file():
                     t16_ds_kw: dict[str, Any] = {"verify_sha256": False, "cache_root": args.cache_root}
-                    if use_distractor_loss and "load_siblings" in inspect.signature(VOSMemmapDataset.__init__).parameters:
+                    if need_siblings_ds and "load_siblings" in inspect.signature(VOSMemmapDataset.__init__).parameters:
                         t16_ds_kw["load_siblings"] = True
                     t16_ds = VOSMemmapDataset(t16_path, **t16_ds_kw)
                     t16_ds_weights = resolve_dataset_sampling_weights(
@@ -7404,28 +8576,34 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     }
                     if worker_cpus is not None and "worker_cpus" in t16_loader_sig:
                         t16_loader_kw["worker_cpus"] = worker_cpus
+                    if multi_obj_k > 1 and "multi_obj_k" in t16_loader_sig:
+                        t16_loader_kw["multi_obj_k"] = multi_obj_k
                     t16_loader = DistributedVOSLoader(
                         t16_ds,
                         args.micro_batch_size,
                         **t16_loader_kw,
                     )
-                    t16_pf_kw: dict[str, Any] = {
-                        "dtype": input_dtype,
-                        "training": True,
-                        "augment": bool(args.augment),
-                        "n_slots": 8,
-                        "gpu_queue_depth": 2,
-                        "occ_aug_prob": t16_occ_aug_prob,
-                    }
                     t16_pf_sig = inspect.signature(AsyncVOSBatchPrefetcher.__init__).parameters
-                    if worker_cpus is not None and "worker_cpus" in t16_pf_sig:
-                        t16_pf_kw["worker_cpus"] = worker_cpus
-                    if use_distractor_loss and "load_distractors" in t16_pf_sig:
-                        t16_pf_kw["load_distractors"] = True
-                    if base_zoom_out_mean_pad and "zoom_out_mean_pad" in t16_pf_sig:
-                        t16_pf_kw["zoom_out_mean_pad"] = True
-                    if getattr(args, "compile_gpu_aug", None) is not None and "compile_gpu_aug" in t16_pf_sig:
-                        t16_pf_kw["compile_gpu_aug"] = bool(args.compile_gpu_aug)
+                    t16_pf_kw = _build_t16_prefetcher_kwargs(
+                        args,
+                        t16_pf_sig=t16_pf_sig,
+                        input_dtype=input_dtype,
+                        t16_occ_aug_prob=t16_occ_aug_prob,
+                        worker_cpus=worker_cpus,
+                        use_distractor_loss=use_distractor_loss,
+                        b1_paste_to_distractor_eff=b1_paste_to_distractor_eff,
+                        b1_skip_datasets_tuple=b1_skip_datasets_tuple,
+                        base_b1_longstride=base_b1_longstride,
+                        base_b1_occ=base_b1_occ,
+                        base_b1_dist_paste=base_b1_dist_paste,
+                        base_b1_mo_paste=base_b1_mo_paste,
+                        base_zoom_out_mean_pad=base_zoom_out_mean_pad,
+                        base_scale_jitter_range=base_scale_jitter_range,
+                        temporal_stride_mode_arg=temporal_stride_mode_arg,
+                        gpu_aug_backend_eff=gpu_aug_backend_eff,
+                        multi_obj_k=multi_obj_k,
+                        target_hw=prog_stages_3d[0][0] if prog_stages_3d[0][0] != clip_h else None,
+                    )
                     real_t16_prefetcher = AsyncVOSBatchPrefetcher(t16_loader, ctx.device, **t16_pf_kw)
                     if ctx.is_main:
                         print(
@@ -7524,6 +8702,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             clips_seen: int,
             wall_s: float,
             *,
+            frames_seen: int | None = None,
             loader: FixedVOSValidationLoader | SyntheticVOSValLoader | None = None,
             ds_names: list[str] | None = None,
             event_name: str = "eval",
@@ -7587,7 +8766,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "event": event_name,
                 "step": eval_step,
                 "clips_seen": clips_seen,
-                "frames_seen": clips_seen * clip_t,
+                "frames_seen": int(frames_seen) if frames_seen is not None else clips_seen * clip_t,
                 "wall_clock_s": round(wall_s, 4),
                 "raw": raw_metrics,
                 "val_jf": raw_metrics["J_and_F"],
@@ -7742,6 +8921,126 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     if best_swa_tail_frac is not None:
                         entry["best_swa_tail_frac"] = best_swa_tail_frac
 
+                # Gen 10A (`#888` §1.4): Zero-disk in-eval co-basin PowerEMA+SWA soup & EDM2 synthesis
+                # Strictly logged under separate `shadow_soup_*` keys (zero mutation of legacy EMA keys!)
+                if bool(getattr(args, "in_eval_shadow_soup", False)):
+                    power_keys_eval = sorted(
+                        [k for k in eval_keys if isinstance(k, (int, float))],
+                        key=lambda x: float(x),
+                    )
+                    best_power_key: float | None = None
+                    best_power_jf_val = -1.0
+                    for pk in power_keys_eval:
+                        pk_s = f"{float(pk):g}"
+                        if pk_s in ema_by_decay and float(ema_by_decay[pk_s]["J_and_F"]) > best_power_jf_val:
+                            best_power_jf_val = float(ema_by_decay[pk_s]["J_and_F"])
+                            best_power_key = float(pk)
+                    soup_recipes: list[tuple[str, list[tuple[float | str, float]]]] = []
+                    if best_power_key is not None and best_swa_key is not None:
+                        soup_recipes.append(
+                            ("soup_power_swa_50_50", [(best_power_key, 0.5), (best_swa_key, 0.5)])
+                        )
+                    if len(power_keys_eval) >= 2:
+                        soup_recipes.append(
+                            ("edm2_interp_55_45", [(float(power_keys_eval[0]), 0.55), (float(power_keys_eval[1]), 0.45)])
+                        )
+                        soup_recipes.append(
+                            ("edm2_sharpened_125_m25", [(float(power_keys_eval[0]), 1.25), (float(power_keys_eval[-1]), -0.25)])
+                        )
+                    if soup_recipes:
+                        soup_by_name: dict[str, dict[str, Any]] = {}
+                        best_soup_name: str | None = None
+                        best_soup_jf = -1.0
+                        best_soup_metrics: dict[str, Any] | None = None
+                        best_soup_recipe: list[tuple[float | str, float]] | None = None
+                        for s_name, s_weights in soup_recipes:
+                            with _swap_in_ema_linear_combination(
+                                ema, s_weights, invalidate_cache_fn=_invalidate_all_eval_caches
+                            ):
+                                sm = evaluate_vos_validation(
+                                    model,
+                                    eval_loader,
+                                    val_crit,
+                                    ctx,
+                                    amp_dtype,
+                                    dataset_names=eval_ds_names,
+                                    occ_gate_threshold=occ_gate_th,
+                                    occ_gate_sweep=occ_gate_sweep,
+                                    occ_joint_gamma_sweep=occ_joint_gamma_sweep,
+                                    eval_viterbi=eval_viterbi,
+                                    eval_hmm_bayes=eval_hmm_bayes,
+                                    hmm_bayes_stay=hmm_bayes_stay,
+                                    hmm_bayes_stay_vis=hmm_bayes_stay_vis,
+                                    hmm_bayes_stay_abs=hmm_bayes_stay_abs,
+                                    hmm_bayes_tau_vis=hmm_bayes_tau_vis,
+                                    hmm_bayes_gamma_sweep=hmm_bayes_gamma_sweep,
+                                    eval_sam2long=shadow_s2l,
+                                    eval_roi_zoom=shadow_rz,
+                                    roi_zoom_mode=roi_zoom_mode,
+                                    roi_zoom_area_thresh=roi_zoom_area_thresh,
+                                    eval_composed_s2l_rz=shadow_comp,
+                                    composed_rz_area_thresh=composed_rz_area_thresh,
+                                    composed_rz_ultra_thresh=composed_rz_ultra_thresh,
+                                    composed_s2l_min_area=composed_s2l_min_area,
+                                    eval_tta_hflip=shadow_tta,
+                                    eval_tta_hflip_mode=eval_tta_hflip_mode,
+                                )
+                            soup_by_name[s_name] = sm
+                            if float(sm["J_and_F"]) > best_soup_jf:
+                                best_soup_jf = float(sm["J_and_F"])
+                                best_soup_name = s_name
+                                best_soup_metrics = sm
+                                best_soup_recipe = s_weights
+                        if need_best_repass and best_soup_recipe is not None and best_soup_name is not None and best_soup_jf > best_jf:
+                            with _swap_in_ema_linear_combination(
+                                ema, best_soup_recipe, invalidate_cache_fn=_invalidate_all_eval_caches
+                            ):
+                                best_soup_metrics = evaluate_vos_validation(
+                                    model,
+                                    eval_loader,
+                                    val_crit,
+                                    ctx,
+                                    amp_dtype,
+                                    dataset_names=eval_ds_names,
+                                    occ_gate_threshold=occ_gate_th,
+                                    occ_gate_sweep=occ_gate_sweep,
+                                    occ_joint_gamma_sweep=occ_joint_gamma_sweep,
+                                    eval_viterbi=eval_viterbi,
+                                    eval_hmm_bayes=eval_hmm_bayes,
+                                    hmm_bayes_stay=hmm_bayes_stay,
+                                    hmm_bayes_stay_vis=hmm_bayes_stay_vis,
+                                    hmm_bayes_stay_abs=hmm_bayes_stay_abs,
+                                    hmm_bayes_tau_vis=hmm_bayes_tau_vis,
+                                    hmm_bayes_gamma_sweep=hmm_bayes_gamma_sweep,
+                                    eval_sam2long=eval_sam2long,
+                                    eval_roi_zoom=eval_roi_zoom,
+                                    roi_zoom_mode=roi_zoom_mode,
+                                    roi_zoom_area_thresh=roi_zoom_area_thresh,
+                                    eval_composed_s2l_rz=eval_composed_s2l_rz,
+                                    composed_rz_area_thresh=composed_rz_area_thresh,
+                                    composed_rz_ultra_thresh=composed_rz_ultra_thresh,
+                                    composed_s2l_min_area=composed_s2l_min_area,
+                                    eval_tta_hflip=eval_tta_hflip,
+                                    eval_tta_hflip_mode=eval_tta_hflip_mode,
+                                    eval_v3=eval_v3,
+                                    eval_tta_fusion=eval_tta_fusion,
+                                    eval_tta_clamp=eval_tta_clamp,
+                                    eval_tta_conf_beta=eval_tta_conf_beta,
+                                    eval_tta_batch_2x=eval_tta_batch_2x,
+                                    eval_tta_max_batch=eval_tta_max_batch,
+                                    eval_roi_guard4_iou_thresh=eval_roi_guard4_iou_thresh,
+                                    eval_multiscale_640=eval_multiscale_640,
+                                    eval_ms640_weight=eval_ms640_weight,
+                                    eval_ms640_max_batch=eval_ms640_max_batch,
+                                    eval_slim_best=eval_slim_best,
+                                )
+                            soup_by_name[best_soup_name] = best_soup_metrics
+                        if best_soup_name is not None and best_soup_metrics is not None:
+                            entry["shadow_soup_by_name"] = soup_by_name
+                            entry["shadow_soup_best_name"] = best_soup_name
+                            entry["shadow_soup_best_jf"] = float(best_soup_metrics["J_and_F"])
+                            entry["shadow_soup_best_metrics"] = best_soup_metrics
+
             if clear_cache_after and hasattr(eval_loader, "clear_cache"):
                 eval_loader.clear_cache()
 
@@ -7832,6 +9131,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         has_set_profile_timings = hasattr(optimizer, "set_profile_timings") and callable(
             getattr(optimizer, "set_profile_timings")
         )
+        okls_rf_schedule = _parse_okls_rf_anneal(str(getattr(args, "okls_rf_anneal", "") or ""))
+        set_okls_rf_fn = (
+            getattr(optimizer, "set_okls_refresh_freq", None)
+            or getattr(optimizer, "set_refresh_freq", None)
+        )
+        if not callable(set_okls_rf_fn):
+            set_okls_rf_fn = None
+        cur_okls_rf: int | None = None
         ema_update_accepts_progress = (
             ema is not None and ("progress" in inspect.signature(ema.update).parameters)
         )
@@ -7870,19 +9177,102 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             and (not ddp_broadcast_bufs)
             and (ema is None or can_overlap_ema)
         )
-        if can_overlap_trunk_opt:
-            _set_pre_trunk_hook(lambda: _drain_deferred_trunk(zero_matrix_grads=True))
-            if ctx.is_main:
-                print("[init] W3-4 stem-opt overlap enabled (--overlap-trunk-opt, defer_trunk_wait=True)", flush=True)
-        elif req_overlap_trunk_opt and ctx.is_main:
-            print(
-                f"[init] W3-4 stem-opt overlap requested but inactive "
-                f"(cuda={use_cuda}, defer_api={step_async_accepts_defer}, "
-                f"wait_api={hasattr(optimizer, 'wait_trunk_ready')}, "
-                f"hook_api={has_pre_trunk_hook}, "
-                f"grad_accum={args.grad_accum}, ema_prox={ema_prox_gamma}, can_ema={can_overlap_ema})",
-                flush=True,
-            )
+        req_gate_bwd_flag = bool(getattr(args, "gate_aug_on_bwd", False))
+        eff_gate_trunk_ready = bool(
+            use_cuda
+            and bool(getattr(args, "gate_aug_on_trunk_ready", False))
+            and (not req_gate_bwd_flag)
+            and prefetcher is not None
+            and hasattr(prefetcher, "trigger_post_trunk_ready_aug")
+            and bool(getattr(prefetcher, "_gate_aug_on_trunk_ready", False))
+        )
+        _trunk_ready_ring: list[torch.cuda.Event] = (
+            [torch.cuda.Event(enable_timing=False) for _ in range(4)] if (use_cuda and eff_gate_trunk_ready) else []
+        )
+        _trunk_ev_counter = [0]
+        has_launch_bg_refresh = bool(
+            use_cuda and callable(getattr(optimizer, "launch_pending_bg_refresh", None))
+        )
+        _bg_pre_trunk_ring: list[torch.cuda.Event] = (
+            [torch.cuda.Event(enable_timing=False) for _ in range(4)]
+            if (has_launch_bg_refresh and not _trunk_ready_ring)
+            else []
+        )
+        _bg_ev_counter = [0]
+        _fallback_trunk_hook_handle: Any = None
+
+        def _trigger_a2_v2_trunk_ready() -> torch.cuda.Event | None:
+            if (
+                eff_gate_trunk_ready
+                and raw_model is not None
+                and raw_model.training
+                and _trunk_ready_ring
+                and prefetcher is not None
+            ):
+                ev_tr = _trunk_ready_ring[_trunk_ev_counter[0] & 3]
+                _trunk_ev_counter[0] += 1
+                ev_tr.record()
+                prefetcher.set_trunk_ready_event(ev_tr)  # type: ignore[union-attr]
+                prefetcher.trigger_post_trunk_ready_aug()  # type: ignore[union-attr]
+                return ev_tr
+            return None
+
+        def _trigger_g9_s3c_bg_refresh(ev_tr: torch.cuda.Event | None) -> None:
+            if has_launch_bg_refresh and raw_model is not None and raw_model.training:
+                ev_bg_after = ev_tr
+                if ev_bg_after is None and _bg_pre_trunk_ring:
+                    ev_bg_after = _bg_pre_trunk_ring[_bg_ev_counter[0] & 3]
+                    _bg_ev_counter[0] += 1
+                    ev_bg_after.record()
+                optimizer.launch_pending_bg_refresh(after_event=ev_bg_after)  # type: ignore[union-attr]
+
+        def _on_pre_trunk() -> None:
+            if can_overlap_trunk_opt:
+                _drain_deferred_trunk(zero_matrix_grads=True)
+            ev_tr = _trigger_a2_v2_trunk_ready()
+            # Gen 10A G9-S3c (`#895` §1.5): Launch pending BG Cholesky refresh strictly AFTER deferred drain!
+            _trigger_g9_s3c_bg_refresh(ev_tr)
+
+        if can_overlap_trunk_opt or (eff_gate_trunk_ready and has_pre_trunk_hook) or (has_launch_bg_refresh and has_pre_trunk_hook):
+            _set_pre_trunk_hook(_on_pre_trunk)
+            if ctx.is_main and can_overlap_trunk_opt:
+                print(
+                    f"[init] W3-4 stem-opt overlap enabled (--overlap-trunk-opt, defer_trunk_wait=True"
+                    f"{', A2-v2 ev_trunk_ready aug gate=True' if eff_gate_trunk_ready else ''}"
+                    f"{', G9-S3c BG refresh=True' if has_launch_bg_refresh else ''})",
+                    flush=True,
+                )
+            elif ctx.is_main and (eff_gate_trunk_ready or has_launch_bg_refresh):
+                print(
+                    f"[init] Pre-trunk hook enabled (A2-v2={eff_gate_trunk_ready}, G9-S3c BG refresh={has_launch_bg_refresh})",
+                    flush=True,
+                )
+        else:
+            if req_overlap_trunk_opt and ctx.is_main:
+                print(
+                    f"[init] W3-4 stem-opt overlap requested but inactive "
+                    f"(cuda={use_cuda}, defer_api={step_async_accepts_defer}, "
+                    f"wait_api={hasattr(optimizer, 'wait_trunk_ready')}, "
+                    f"hook_api={has_pre_trunk_hook}, "
+                    f"grad_accum={args.grad_accum}, ema_prox={ema_prox_gamma}, can_ema={can_overlap_ema})",
+                    flush=True,
+                )
+            if eff_gate_trunk_ready or has_launch_bg_refresh:
+                blocks_attr = getattr(raw_model, "blocks", None)
+                if isinstance(blocks_attr, (nn.ModuleList, list, tuple)) and len(blocks_attr) > 0:
+                    _fallback_trunk_hook_handle = blocks_attr[0].register_forward_pre_hook(
+                        lambda _mod, _inp: _trigger_g9_s3c_bg_refresh(_trigger_a2_v2_trunk_ready())
+                    )
+                    if ctx.is_main:
+                        print(
+                            f"[init] Pre-trunk blocks[0] hook enabled (A2-v2={eff_gate_trunk_ready}, G9-S3c={has_launch_bg_refresh})",
+                            flush=True,
+                        )
+                else:
+                    eff_gate_trunk_ready = False
+                    if prefetcher is not None:
+                        setattr(prefetcher, "_gate_aug_on_trunk_ready", False)
+                        setattr(prefetcher, "_use_gated_aug", bool(getattr(prefetcher, "_gate_aug_on_bwd", False)))
         sprint_cd_frac = float(getattr(args, "sprint_dense_cooldown_frac", 0.20) or 0.0) if has_sprint_vos else 0.0
         self_calib_budget_s = float(getattr(args, "self_calibrate_budget", 0.0) or 0.0)
         # Gen 9 (`#808` §4.3): Realistic BF16 cooldown slowdown for NVFP4 (1.24x) & MXFP8 (1.12x)
@@ -7915,10 +9305,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 t16_t8_interleave_prob=t16_t8_interleave_prob,
             )
         )
-        # F6c (`#698`) + Gen 9 A4 (`#808` §2): pending_max=50 on >=300s runs!
-        pending_max = 20 if (time_budget_s >= 100.0 or self_calib_budget_s >= 100.0) else 10
-        if time_budget_s >= 300.0 or self_calib_budget_s >= 300.0:
-            pending_max = 50
+        # F6c (`#698`) + Gen 9B A4 (`#866`/`#870`): pending_max=50 on >=100s runs!
+        pending_max = 50 if (time_budget_s >= 100.0 or self_calib_budget_s >= 100.0) else 10
         launch_depth_cap = max(0, int(getattr(args, "launch_depth_cap", 0)))
         _step_done_ring: list[torch.cuda.Event] = (
             [torch.cuda.Event(enable_timing=False) for _ in range(max(2, launch_depth_cap + 1))]
@@ -7972,25 +9360,39 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             else []
         )
         _ev_ring_idx = 0
+        # ASTRA P1-2: pre-allocated per-pending-step grad_norm ring (0 allocs, 0 syncs) so
+        # `FusedGPUZClip._total_norm_buf` in-place updates never overwrite earlier deferred records.
+        _grad_norm_ring = torch.zeros((_ev_ring_size,), device=ctx.device, dtype=torch.float32)
+        cum_frames_seen = 0
         recent_step_ms_by_hw: dict[int, list[float]] = {}
         total_steps = int(args.steps)
         pending: list[_PendingVOSStep] = []
 
         def _flush_pending(seg_elapsed_s: float) -> None:
-            nonlocal cum_train_wall_s, warmup_wall_s, completed_steps, last_train_loss
+            nonlocal cum_train_wall_s, warmup_wall_s, completed_steps, last_train_loss, cum_frames_seen
             nonlocal grad_clip_hits, grad_clip_total, loss_spike_count, running_loss_ema
 
             if not pending:
                 return
 
             loss_vec = torch.stack([p.loss_tensor.reshape(()) for p in pending])
-            # Single-sync symmetric DDP finite guard (`#575` A6): detect any single-rank non-finite loss/grad symmetrically!
-            local_finite = bool(torch.isfinite(loss_vec).all().item())
-            if local_finite:
-                for p in pending:
-                    if p.grad_norm_tensor is not None and not bool(torch.isfinite(p.grad_norm_tensor).all().item()):
-                        local_finite = False
-                        break
+            # Single-sync symmetric DDP finite guard (`#575` A6 + `ASTRA P1-2`): stack per-slot
+            # snapshotted grad norms and check every deferred step in one batched D2H transfer!
+            has_any_gn = any(p.grad_norm_tensor is not None for p in pending)
+            if has_any_gn:
+                gn_zero = loss_vec.new_zeros(())
+                gn_vec = torch.stack(
+                    [
+                        (p.grad_norm_tensor.detach().to(device=loss_vec.device, dtype=torch.float32).reshape(()))
+                        if p.grad_norm_tensor is not None
+                        else gn_zero
+                        for p in pending
+                    ]
+                )
+                local_finite = bool((torch.isfinite(loss_vec).all() & torch.isfinite(gn_vec).all()).item())
+            else:
+                gn_vec = None
+                local_finite = bool(torch.isfinite(loss_vec).all().item())
             if ctx.is_distributed:
                 fin_flag = torch.tensor(1 if local_finite else 0, device=ctx.device, dtype=torch.int32)
                 dist.all_reduce(fin_flag, op=dist.ReduceOp.MIN)
@@ -8002,6 +9404,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             elif not local_finite:
                 raise RuntimeError(f"Non-finite VOS loss or grad_norm around step {pending[-1].step}")
             loss_vals = loss_vec.detach().cpu().tolist()
+            gn_vals = gn_vec.detach().cpu().tolist() if gn_vec is not None else [0.0] * len(pending)
 
             raw_step_ms: list[float] = []
             for p in pending:
@@ -8053,7 +9456,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         loss_spike_count += 1
                     running_loss_ema = 0.95 * running_loss_ema + 0.05 * train_loss
 
-                grad_norm = float(p.grad_norm_tensor.item()) if p.grad_norm_tensor is not None else 0.0
+                grad_norm = float(gn_vals[idx]) if p.grad_norm_tensor is not None else 0.0
                 eff_clip_thresh = (
                     float(getattr(args, "zclip_max_norm", 5.0))
                     if zclip is not None
@@ -8109,8 +9512,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     opt_sub["apply_ms"] = opt_total_ms
 
                 step_s = max(step_total_ms / 1000.0, 1e-9)
+                p_frames = int(p.step_frames) if int(p.step_frames) > 0 else (clips_per_step * int(p.target_t))
+                cum_frames_seen += p_frames
                 clips_per_s = clips_per_step / step_s
-                frames_per_s = frames_per_step / step_s
+                frames_per_s = p_frames / step_s
                 tflops_gpu = (flops_per_step_per_gpu / step_s) / 1e12
 
                 timing_record: dict[str, float] = {
@@ -8147,7 +9552,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         "event": "train",
                         "step": p.step,
                         "clips_seen": p.step * clips_per_step,
-                        "frames_seen": p.step * frames_per_step,
+                        "frames_seen": cum_frames_seen,
                         "wall_clock_s": round(cum_train_wall_s, 4),
                         "train_loss": train_loss,
                         "lr": p.cur_lr,
@@ -8179,19 +9584,250 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         eval_only_ckpt = str(getattr(args, "eval_only_checkpoint", "") or "").strip()
         if eval_only_ckpt:
             ckpt_p = Path(eval_only_ckpt).expanduser()
-            ckpt_obj = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+            ckpt_obj = torch.load(ckpt_p, map_location="cpu", weights_only=True)
             sd_load = ckpt_obj.get("ema_state_dict") or ckpt_obj.get("model_state_dict") or ckpt_obj
-            unwrap_vos_model(raw_model).load_state_dict(sd_load, strict=False)
+            unwrap_vos_model(raw_model).load_state_dict(sd_load, strict=True)
             broadcast_model_state(raw_model, src=0)
             ema = None  # Evaluate loaded weights directly via raw path (with Eval-v3 & MS-640 active!)
             last_eval_entry = _run_full_eval(
                 int(ckpt_obj.get("step", 0) or 0),
                 0,
                 0.0,
+                frames_seen=0,
                 clear_cache_after=True,
             )
             val_history.append({k: v for k, v in last_eval_entry.items() if k != "event"})
             total_steps = 0
+
+        # Monotonic stage index & pinned boundary steps (`#591` fix c + `#668` Stage-4 T=16 + `#808` Stage-4 640^2)
+        cur_stage_idx = 0
+        pinned_stage_ends: list[int] | None = None
+        cur_target_hw = prog_stages_3d[0][0]
+        prev_target_hw = cur_target_hw
+        cur_target_t = prog_stages_3d[0][1]
+        prev_target_t = cur_target_t
+        c2_stage_idx = next(
+            (i for i, (hw_i, _, _) in enumerate(prog_stages_3d) if hw_i >= clip_h),
+            len(prog_stages_3d) - 1,
+        )
+        final_stage_start_step: int | None = None
+        c3_stage_start_step: int | None = None
+        dist_ramp_start_step: int | None = None
+        fork_active_s_offset = 0.0
+        fork_jit_s_offset = 0.0
+        fork_step_r = 0
+
+        # Gen 10B Fork-After-Rewind (`#979` item 4 + `CARBON P0-1/P1-2` + `ASTRA P1-6` + `#1016`): `--save-fork-frac` + `--resume-from-fork`
+        save_fork_frac = float(getattr(args, "save_fork_frac", 0.0) or 0.0)
+        fork_saved = False
+        resume_fork_meta: dict[str, Any] | None = None
+
+        def _save_fork_now(fork_step: int, fork_total: int) -> Path:
+            """Collective: drain W3-4, exact-FP32 param sync, rank-0 model + per-rank opt/EMA/ZClip/RNG/S15 shards."""
+            _drain_deferred_trunk(zero_matrix_grads=False)
+            if use_cuda:
+                torch.cuda.synchronize()
+            if shard_opt and sharding is not None and hasattr(sharding, "sync_parameters"):
+                try:
+                    sharding.sync_parameters(comm_dtype=torch.float32)
+                except TypeError:
+                    sharding.sync_parameters()
+            if use_cuda:
+                torch.cuda.synchronize()
+            fork_dir = run_dir / f"fork_step{int(fork_step)}"
+            if ctx.is_main:
+                fork_dir.mkdir(parents=True, exist_ok=True)
+            if ctx.is_distributed:
+                dist.barrier()
+            active_s_cur, jit_s_cur = jit_tracker.compute_active_and_jit()
+            active_s_f = float(active_s_cur) + float(fork_active_s_offset)
+            jit_s_f = float(jit_s_cur) + float(fork_jit_s_offset)
+            meta: dict[str, Any] = {
+                "format_version": _FORK_FORMAT_VERSION,
+                "fork_step": int(fork_step),
+                "fork_total_steps": int(fork_total),
+                "fork_progress": float(fork_step) / float(max(1, fork_total)),
+                "fork_active_s": float(active_s_f),
+                "fork_jit_s": float(jit_s_f),
+                "fork_cum_train_wall_s": float(cum_train_wall_s),
+                "fork_cum_frames_seen": int(cum_frames_seen),
+                "pinned_stage_ends": list(pinned_stage_ends) if pinned_stage_ends is not None else None,
+                "prog_stages_3d": [list(s) for s in prog_stages_3d],
+                "final_stage_start_step": final_stage_start_step,
+                "c3_stage_start_step": c3_stage_start_step,
+                "dist_ramp_start_step": dist_ramp_start_step,
+                "cur_okls_rf": cur_okls_rf,
+                "world_size": int(ctx.world_size),
+                "model_preset": args.model_preset,
+                "multi_obj_k": int(multi_obj_k),
+                "seed": int(args.seed),
+                "lr": float(args.lr),
+                "lr_schedule": str(args.lr_schedule),
+                "warmup_steps": int(args.warmup_steps),
+                "self_calib_check_done": (
+                    [bool(self_calib.check1_done), bool(self_calib.check2_done), bool(self_calib.check3_done)]
+                    if self_calib is not None
+                    else None
+                ),
+            }
+            if ctx.is_main:
+                torch.save(
+                    {
+                        "meta": meta,
+                        "model_config": _to_cpu_tree(model_cfg.to_dict()),
+                        "model_state_dict": _to_cpu_tree(unwrap_vos_model(raw_model).state_dict()),
+                    },
+                    fork_dir / "model.pt",
+                )
+                with open(fork_dir / "fork_meta.json", "w") as f_meta:
+                    json.dump(meta, f_meta, indent=2, default=str)
+            rng_payload = _rng_fork_state(
+                ctx.device,
+                extra_generators={
+                    "t16_interleave": t16_interleave_gen,
+                    "mono_t16": mono_t16_gen,
+                },
+            )
+            s15_payload = _s15_fork_state(raw_model)
+            torch.save(
+                {
+                    "rank": int(ctx.rank),
+                    "world_size": int(ctx.world_size),
+                    "fork_step": int(fork_step),
+                    "optimizer": _optimizer_fork_state(optimizer),
+                    "ema": _ema_fork_state(ema),
+                    "zclip": _zclip_fork_state(zclip),
+                    "rng": rng_payload,
+                    "s15_state": s15_payload,
+                },
+                fork_dir / f"rank{int(ctx.rank)}.pt",
+            )
+            if ctx.is_distributed:
+                dist.barrier()
+            if ctx.is_main:
+                print(
+                    f"[fork] saved step={fork_step}/{fork_total} ({meta['fork_progress']:.3f}) "
+                    f"active={active_s_f:.1f}s -> {fork_dir}",
+                    flush=True,
+                )
+            return fork_dir
+
+        step = 1
+        resume_fork_path = str(getattr(args, "resume_from_fork", "") or "").strip()
+        if resume_fork_path and total_steps > 0:
+            fork_dir_r = _resolve_fork_dir(resume_fork_path)
+            model_blob = torch.load(fork_dir_r / "model.pt", map_location="cpu", weights_only=True)
+            resume_fork_meta = dict(model_blob["meta"])
+            if int(resume_fork_meta.get("world_size", ctx.world_size)) != int(ctx.world_size):
+                raise ValueError(
+                    f"--resume-from-fork world_size mismatch: fork={resume_fork_meta.get('world_size')} "
+                    f"vs current={ctx.world_size} (ZeRO-1 optimizer/EMA shards are per-rank)"
+                )
+            if str(resume_fork_meta.get("model_preset")) != str(args.model_preset):
+                raise ValueError(
+                    f"--resume-from-fork model_preset mismatch: fork={resume_fork_meta.get('model_preset')} "
+                    f"vs current={args.model_preset}"
+                )
+            unwrap_vos_model(raw_model).load_state_dict(model_blob["model_state_dict"], strict=True)
+            del model_blob
+            rank_blob = torch.load(
+                fork_dir_r / f"rank{int(ctx.rank)}.pt", map_location=ctx.device, weights_only=True
+            )
+            opt_loaded, opt_fresh = _load_optimizer_fork_state(optimizer, rank_blob.get("optimizer") or {})
+            n_ema = _load_ema_fork_state(ema, rank_blob.get("ema"))
+            _load_zclip_fork_state(zclip, rank_blob.get("zclip"))
+            s15_restored = _load_s15_fork_state(raw_model, rank_blob.get("s15_state"))
+            rng_restored = False
+            if int(args.seed) == int(resume_fork_meta.get("seed", -1)):
+                rng_restored = _load_rng_fork_state(
+                    rank_blob.get("rng"),
+                    ctx.device,
+                    extra_generators={
+                        "t16_interleave": t16_interleave_gen,
+                        "mono_t16": mono_t16_gen,
+                    },
+                )
+            del rank_blob
+            resume_fork_meta["opt_loaded"] = opt_loaded
+            resume_fork_meta["opt_fresh"] = opt_fresh
+            resume_fork_meta["ema_tensors_loaded"] = int(n_ema)
+            resume_fork_meta["rng_restored"] = bool(rng_restored)
+            resume_fork_meta["s15_restored"] = bool(s15_restored)
+
+            # Continue at fork_step+1 on the SAME total_steps / cosWSD LR schedule; self-calib is frozen.
+            # CARBON P1-2: advance stage, prefetcher target_hw/augs, and cur_okls_rf BEFORE warmup_prefetcher_pre_barrier!
+            fork_step_r = int(resume_fork_meta["fork_step"])
+            total_steps = int(resume_fork_meta["fork_total_steps"])
+            step = fork_step_r + 1
+            completed_steps = fork_step_r
+            cum_train_wall_s = float(resume_fork_meta.get("fork_cum_train_wall_s", 0.0) or 0.0)
+            fork_active_s_offset = float(resume_fork_meta.get("fork_active_s", 0.0) or 0.0)
+            fork_jit_s_offset = float(resume_fork_meta.get("fork_jit_s", 0.0) or 0.0)
+            saved_frames = resume_fork_meta.get("fork_cum_frames_seen")
+            cum_frames_seen = int(saved_frames) if saved_frames is not None else int(fork_step_r * frames_per_step)
+            pinned_stage_ends = _remap_fork_stage_ends(
+                resume_fork_meta.get("pinned_stage_ends"),
+                prog_stages_3d,
+                fork_step_r,
+                total_steps,
+                saved_stages_3d=resume_fork_meta.get("prog_stages_3d"),
+            )
+            final_stage_start_step = resume_fork_meta.get("final_stage_start_step")
+            c3_stage_start_step = resume_fork_meta.get("c3_stage_start_step")
+            dist_ramp_start_step = resume_fork_meta.get("dist_ramp_start_step")
+            if self_calib is not None:
+                self_calib.check1_done = True
+                self_calib.check2_done = True
+                self_calib.check3_done = True
+                self_calib.stage_end_steps = list(pinned_stage_ends)
+                self_calib.final_total_steps = total_steps
+            if save_fork_frac > 0.0 and save_fork_frac <= float(fork_step_r) / float(max(1, total_steps)):
+                fork_saved = True  # never re-save the fork we just resumed from
+
+            resume_progress = float(step - 1) / float(max(1, total_steps))
+            while cur_stage_idx < len(prog_stages_3d) - 1:
+                if pinned_stage_ends is not None:
+                    if step > pinned_stage_ends[cur_stage_idx]:
+                        cur_stage_idx += 1
+                    else:
+                        break
+                elif resume_progress >= prog_stages_3d[cur_stage_idx][2]:
+                    cur_stage_idx += 1
+                else:
+                    break
+            cur_target_hw = prog_stages_3d[cur_stage_idx][0]
+            prev_target_hw = cur_target_hw
+            cur_target_t = prog_stages_3d[cur_stage_idx][1]
+            prev_target_t = cur_target_t
+            _apply_stage_aug_guards(cur_target_hw, cur_target_t)
+            if prefetcher is not None and hasattr(prefetcher, "flush_gpu_queue"):
+                prefetcher.flush_gpu_queue()
+            if mono_t16_to_t8_prefetcher is not None and hasattr(mono_t16_to_t8_prefetcher, "flush_gpu_queue"):
+                mono_t16_to_t8_prefetcher.flush_gpu_queue()
+            if real_t16_prefetcher is not None and hasattr(real_t16_prefetcher, "flush_gpu_queue"):
+                real_t16_prefetcher.flush_gpu_queue()
+
+            saved_okls_rf = resume_fork_meta.get("cur_okls_rf")
+            if saved_okls_rf is not None:
+                cur_okls_rf = int(saved_okls_rf)
+                if set_okls_rf_fn is not None:
+                    set_okls_rf_fn(int(cur_okls_rf))
+            elif okls_rf_schedule and set_okls_rf_fn is not None:
+                cur_okls_rf = int(_scheduled_okls_rf(okls_rf_schedule, resume_progress, None))
+                set_okls_rf_fn(int(cur_okls_rf))
+
+            if use_cuda:
+                torch.cuda.synchronize()
+            if ctx.is_distributed:
+                dist.barrier()
+            if ctx.is_main:
+                print(
+                    f"[fork] resumed from {fork_dir_r} at step={fork_step_r + 1}/"
+                    f"{total_steps} stage={cur_stage_idx} ({cur_target_hw}x{cur_target_t}) "
+                    f"(opt loaded={opt_loaded}, fresh={opt_fresh}, ema_tensors={n_ema}, "
+                    f"okls_rf={cur_okls_rf}, rng={rng_restored}, s15={s15_restored})",
+                    flush=True,
+                )
 
         # 4. Main Training Loop (Pre-barrier full-queue warmup + `while step <= total_steps:` + SelfCalib C1/C2/C3!)
         model.train()
@@ -8229,24 +9865,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             if cfg_sp is not None and hasattr(cfg_sp, "active"):
                 cfg_sp.active = bool(active)
 
-        if self_calib is not None and total_steps > 0 and total_steps <= self_calib.check1_step:
+        if self_calib is not None and resume_fork_meta is None and total_steps > 0 and total_steps <= self_calib.check1_step:
             total_steps = max(total_steps, 200)
-        # Monotonic stage index & pinned boundary steps (`#591` fix c + `#668` Stage-4 T=16 + `#808` Stage-4 640^2)
-        cur_stage_idx = 0
-        pinned_stage_ends: list[int] | None = None
-        cur_target_hw = prog_stages_3d[0][0]
-        prev_target_hw = cur_target_hw
-        cur_target_t = prog_stages_3d[0][1]
-        prev_target_t = cur_target_t
-        c2_stage_idx = next(
-            (i for i, (hw_i, _, _) in enumerate(prog_stages_3d) if hw_i >= clip_h),
-            len(prog_stages_3d) - 1,
-        )
-        final_stage_start_step: int | None = None
-        c3_stage_start_step: int | None = None
-        dist_ramp_start_step: int | None = None
-
-        step = 1
         while step <= total_steps:
             # Gen 9 A2 (`#808` §2): Cap CPU launch queue depth via lightweight 2-slot CUDA event ring
             if _step_done_ring and step > launch_depth_cap:
@@ -8264,7 +9884,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             )
             cur_lr = set_lr_scale(optimizer, scale)
 
-            is_stage_entry_step = step <= 2
+            is_stage_entry_step = (step <= 2) or (
+                resume_fork_meta is not None and step == (fork_step_r + 1)
+            )
 
             # Optional Blackwell FP8/NVFP4 -> BF16 cooldown transition (zero recompilation + `#697`/`#700` flush guard!)
             if (
@@ -8407,8 +10029,6 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     _flush_pending(seg_elapsed)
                     seg_wall_start = time.perf_counter()
                 if cur_target_t != prev_target_t:
-                    if prefetcher is not None and hasattr(prefetcher, "flush_gpu_queue"):
-                        prefetcher.flush_gpu_queue()
                     # `#697` / `#674` Rule #2: flush curvature on T=8->16 ONLY if progress <= 0.85 (avoid premature double-flush right before Step-90%!)
                     did_flush_t16 = bool(progress <= 0.85)
                     if did_flush_t16:
@@ -8430,6 +10050,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             flush=True,
                         )
                 _apply_stage_aug_guards(cur_target_hw, cur_target_t)
+                # CARBON P1-2: flush staged GPU queue on ANY hw or T stage transition (never serve stale-size batches!)
+                if prefetcher is not None and hasattr(prefetcher, "flush_gpu_queue"):
+                    prefetcher.flush_gpu_queue()
+                if mono_t16_to_t8_prefetcher is not None and hasattr(mono_t16_to_t8_prefetcher, "flush_gpu_queue"):
+                    mono_t16_to_t8_prefetcher.flush_gpu_queue()
+                if real_t16_prefetcher is not None and hasattr(real_t16_prefetcher, "flush_gpu_queue"):
+                    real_t16_prefetcher.flush_gpu_queue()
                 prev_target_hw = cur_target_hw
                 prev_target_t = cur_target_t
                 is_stage_entry_step = True
@@ -8486,7 +10113,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         cd_kwargs["b1_longstride_prob"] = b1_fl + (base_b1_longstride - b1_fl) * remain
                         cd_kwargs["b1_occ_prob"] = b1_occ_fl + (base_b1_occ - b1_occ_fl) * remain
                         cd_kwargs["b1_dist_paste_prob"] = b1_dp_fl + (base_b1_dist_paste - b1_dp_fl) * remain
+                    if base_b1_mo_paste > 0.0 and "b1_mo_paste_prob" in set_aug_sig:
+                        cd_kwargs["b1_mo_paste_prob"] = base_b1_mo_paste * remain
                     prefetcher.set_aug_probs(**cd_kwargs)  # type: ignore[union-attr]
+                    if mono_t16_to_t8_prefetcher is not None and hasattr(mono_t16_to_t8_prefetcher, "set_aug_probs"):
+                        mono_t16_to_t8_prefetcher.set_aug_probs(**cd_kwargs)
+                    if real_t16_prefetcher is not None and hasattr(real_t16_prefetcher, "set_aug_probs"):
+                        # ASTRA P2-5: keep native T=16 prefetcher synced with aug cooldown while preserving T=16 occ override!
+                        t16_cd_kwargs = dict(cd_kwargs)
+                        t16_cd_kwargs["occ_aug_prob"] = t16_occ_aug_prob
+                        real_t16_prefetcher.set_aug_probs(**t16_cd_kwargs)
                 if has_crit_set_empty and do_scalar_sched_update:
                     emp_floor = min(base_empty_max_logit_weight, empty_logit_cooldown_floor)
                     criterion.set_empty_max_logit_weight(
@@ -8511,6 +10147,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     criterion.set_distractor_loss_weight(
                         d_floor + (distractor_loss_weight - d_floor) * cd_remain
                     )
+
+            # Gen 10A (`#888` / `#895`): Phase-annealed OKLS refresh_freq (`24 -> 32 -> 48`, 0 CG recapture!)
+            if okls_rf_schedule and set_okls_rf_fn is not None:
+                # Gen 10B (`#967`): monotone non-decreasing refresh_freq, so a C2/C3 `total_steps` increase
+                # (which moves `progress` backwards) can never bounce `24 -> 32 -> 24 -> 32`.
+                target_rf = _scheduled_okls_rf(okls_rf_schedule, progress, cur_okls_rf)
+                if target_rf != cur_okls_rf:
+                    set_okls_rf_fn(int(target_rf))
+                    cur_okls_rf = int(target_rf)
+                    if ctx.is_main:
+                        print(
+                            f"[sched] step={step} progress={progress:.3f} -> OKLS refresh_freq={cur_okls_rf}",
+                            flush=True,
+                        )
 
             # Optional family-specific progressive training schedules (EoMT / StreamHyena-Mem)
             if has_model_mask_anneal:
@@ -8606,6 +10256,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 ddp_hook_state.reset_step()
 
             assert prefetcher is not None
+            step_frames = 0
             for micro_step in range(ga_int):
                 t_d0 = time.perf_counter()
                 if use_cuda:
@@ -8641,16 +10292,28 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 # Pre-aug resize already ran on `_copy_stream`; only resize on main stream as fallback (e.g. synthetic)
                 if batch.frames.shape[-1] != cur_target_hw or batch.frames.shape[-2] != cur_target_hw:
                     batch = resize_vos_batch_gpu(batch, cur_target_hw)
+                step_frames += int(batch.frames.shape[0]) * int(batch.frames.shape[1]) * ctx.world_size
 
-                prompt_in = (
-                    apply_prompt_mask_jitter(
-                        batch.prompt_mask,
-                        prob=float(cur_prompt_jitter_prob),
-                        max_radius=eff_pj_radius,
-                    )
-                    if (args.synthetic_smoke and cur_prompt_jitter_prob > 0.0)
-                    else batch.prompt_mask.contiguous()
+                use_mo_step = bool(
+                    multi_obj_k > 1
+                    and batch.prompt_masks_k is not None
+                    and batch.target_masks_k is not None
                 )
+                if use_mo_step:
+                    assert batch.prompt_masks_k is not None
+                    prompt_in = batch.prompt_masks_k.contiguous()
+                    target_masks_in = batch.target_masks_k
+                else:
+                    prompt_in = (
+                        apply_prompt_mask_jitter(
+                            batch.prompt_mask,
+                            prob=float(cur_prompt_jitter_prob),
+                            max_radius=eff_pj_radius,
+                        )
+                        if (args.synthetic_smoke and cur_prompt_jitter_prob > 0.0)
+                        else batch.prompt_mask.contiguous()
+                    )
+                    target_masks_in = batch.target_masks
 
                 if use_cuda:
                     f0, f1 = _fwd_ev_ring[ev_slot][micro_step]
@@ -8659,14 +10322,33 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     tf0 = time.perf_counter()
 
                 with amp_ctx_factory():
+                    model_extra: dict[str, Any] = {}
+                    if use_mo_step and model_accepts_valid_objects and batch.valid_objects is not None:
+                        model_extra["valid_objects"] = batch.valid_objects
                     out = model(
                         batch.frames,
                         prompt_in,
                         return_aux=(use_aux_sup or use_corr_aux or use_proto_loss),
+                        **model_extra,
                     )
                     crit_extra: dict[str, Any] = {}
+                    if use_mo_step:
+                        # CARBON P0-2 / ASTRA P1-4: supervise only the model's post-drop `valid_objects`!
+                        eff_valid_loss = out.get("valid_objects")
+                        if eff_valid_loss is None:
+                            eff_valid_loss = batch.valid_objects
+                        if criterion_accepts_valid_objects and eff_valid_loss is not None:
+                            crit_extra["valid_objects"] = eff_valid_loss
+                        if criterion_accepts_present_k and batch.present_masks_k is not None:
+                            crit_extra["present_masks_k"] = batch.present_masks_k
+                        if criterion_accepts_pred_iou and out.get("pred_iou") is not None:
+                            crit_extra["pred_iou"] = out["pred_iou"]
+                        if criterion_accepts_pred_occ and out.get("pred_occ") is not None:
+                            crit_extra["pred_occ"] = out["pred_occ"]
+                    # Gen 10B (`#969`): K=3 `corr_aux` is (B*K)-aligned and enriched inside `VOSMultiObjLossQ4`
+                    # (`_prepare_mo_corr_aux`), so only the K=1 `p_bwd` enrichment below stays K=1-only.
                     corr_aux_payload = out.get("corr_aux") if (use_corr_aux or use_proto_loss) else None
-                    if corr_aux_payload and use_corr_aux:
+                    if corr_aux_payload and use_corr_aux and (not use_mo_step):
                         corr_aux_payload = _enrich_corr_aux_bwd_warp(corr_aux_payload, batch.target_masks)
                     if criterion_accepts_corr_aux and corr_aux_payload:
                         crit_extra["corr_aux_dict"] = corr_aux_payload
@@ -8675,7 +10357,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     point_coords = out.get("point_coords")
                     point_valid = out.get("point_valid")
                     use_pr_step = (
-                        point_logits is not None and point_coords is not None and pointrend_weight > 0.0
+                        point_logits is not None
+                        and point_coords is not None
+                        and pointrend_weight > 0.0
+                        and (not use_mo_step)
                     )
                     if use_pr_step and criterion_accepts_pointrend:
                         crit_extra["point_logits"] = point_logits
@@ -8702,7 +10387,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             crit_extra[proto_f16_arg_name] = f16_t
                     loss, _ = criterion(
                         out["mask_logits"],
-                        batch.target_masks,
+                        target_masks_in,
                         occ_logits=out.get("occ_logits"),
                         valid_frame_mask=batch.valid_frame_mask,
                         ignore_pixel_mask=batch.ignore_pixel_mask,
@@ -8711,7 +10396,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         return_metrics=False,
                         **crit_extra,
                     )
-                    if (not criterion_accepts_corr_aux) and corr_aux_payload and cur_corr_aux_w > 0.0:
+                    if (not criterion_accepts_corr_aux) and (not use_mo_step) and corr_aux_payload and cur_corr_aux_w > 0.0:
                         loss = loss + cur_corr_aux_w * _compute_corr_aux_loss_dispatch(
                             corr_aux_payload,
                             batch.target_masks,
@@ -8734,6 +10419,42 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         loss = loss + 0.0 * unc_logits.sum()
                     if pass1_s4 is not None and (pass1_aux_weight <= 0.0 or not criterion_accepts_iter_corr):
                         loss = loss + 0.0 * pass1_s4.sum()
+                    q8_bias_s4 = out.get("q8_bias_s4")
+                    q8_bg_lse_s4 = out.get("q8_bg_lse_s4")
+                    if q8_bias_s4 is not None and q8_bg_lse_s4 is not None:
+                        _q8_aux_w = float(getattr(args, "q8_aux_weight", 0.15) or 0.0)
+                        _q8_dist_w = float(getattr(args, "q8_dist_weight", 0.10) or 0.0)
+                        _q8_fn = getattr(_vos_metrics, "compute_causal_obj_dist_q8_loss", None)
+                        if callable(_q8_fn) and (not use_mo_step) and (_q8_aux_w > 0.0 or _q8_dist_w > 0.0):
+                            _q8_loss, _ = _q8_fn(
+                                q8_bias_s4,
+                                q8_bg_lse_s4,
+                                batch.target_masks,
+                                distractor_mask=batch.distractor_mask,
+                                valid_frame_mask=batch.valid_frame_mask,
+                                ignore_pixel_mask=batch.ignore_pixel_mask,
+                                aux_weight=_q8_aux_w,
+                                dist_weight=_q8_dist_w,
+                                return_metrics=False,
+                            )
+                            loss = loss + _q8_loss
+                        else:
+                            # Keep DDP(static_graph=True) happy when Q8 weights are 0.0!
+                            loss = loss + 0.0 * (q8_bias_s4.sum() + q8_bg_lse_s4.sum())
+                    # CARBON P1-1 / ASTRA P1-3: Standalone K=1 Term-4 `MemQualityHead` supervision (`pred_iou` + `pred_occ`).
+                    pred_iou_k1 = out.get("pred_iou")
+                    pred_occ_k1 = out.get("pred_occ")
+                    if (not use_mo_step) and (pred_iou_k1 is not None or pred_occ_k1 is not None):
+                        if (not criterion_accepts_pred_iou) or (not criterion_accepts_pred_occ):
+                            loss = loss + _compute_k1_mem_quality_loss(
+                                out["mask_logits"],
+                                batch.target_masks,
+                                pred_iou=pred_iou_k1 if (not criterion_accepts_pred_iou) else None,
+                                pred_occ=pred_occ_k1 if (not criterion_accepts_pred_occ) else None,
+                                valid_frame_mask=batch.valid_frame_mask,
+                                ignore_pixel_mask=batch.ignore_pixel_mask,
+                                sample_weights=batch.sample_weights,
+                            )
                     scaled_loss = loss if ga_int == 1 else (loss / float(ga_int))
 
                 if use_cuda:
@@ -8806,6 +10527,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 grad_norm_t = torch.nn.utils.clip_grad_norm_(
                     raw_model.parameters(), float(args.grad_clip)
                 )
+            # ASTRA P1-2: copy scalar grad norm into this step's dedicated ring slot (0 allocs, 0 host syncs)
+            # so later steps overwriting `FusedGPUZClip._total_norm_buf` never alias earlier pending entries.
+            grad_norm_slot: torch.Tensor | None = None
+            if grad_norm_t is not None:
+                grad_norm_slot = _grad_norm_ring[ev_slot]
+                grad_norm_slot.copy_(grad_norm_t.detach().reshape(()))
 
             w_before: torch.Tensor | None = None
             if is_log_step and sample_matrix_param is not None:
@@ -8815,6 +10542,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             # NEVER defers on a flush/log/eval/profile/stage-entry/final step (`#648` Trap #3)!
             # Gen 9 A4 (`#808` §2): decouple `is_log_step` from `should_flush` when `pending_max >= 50`!
             flush_on_log = is_log_step if pending_max < 50 else (step == 1 or step == total_steps)
+            # Gen 10B (`#979`): force a flush (and no W3-4 deferral) on the fork-save step.
+            is_fork_save_step = bool(
+                save_fork_frac > 0.0
+                and (not fork_saved)
+                and step < total_steps
+                and (float(step) / float(max(1, total_steps))) >= save_fork_frac
+            )
             should_flush = (
                 flush_on_log
                 or should_eval
@@ -8825,6 +10559,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 or is_self_calib_c3
                 or (len(pending) + 1) >= pending_max
                 or per_step_budget_poll
+                or is_fork_save_step
             )
             ddp_rebuilt = (not isinstance(model, DDP)) or bool(getattr(model, "_has_rebuilt_buckets", True))
             defer_this_step = bool(
@@ -8938,11 +10673,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     cpu_step_ms=cpu_step_ms,
                     standalone_ar_ms=standalone_ar_ms,
                     loss_tensor=loss_accum,
-                    grad_norm_tensor=grad_norm_t,
+                    grad_norm_tensor=grad_norm_slot,
                     update_rms_tensor=update_rms_t,
                     opt_resolver=opt_resolver,
                     target_hw=int(cur_target_hw),
                     target_t=int(cur_target_t if use_t16_this_step else clip_t),
+                    step_frames=int(step_frames),
                     sprint_active=bool(sprint_active),
                     has_detailed_timing=True,
                     is_profiled_opt=profile_opt_this_step,
@@ -9002,7 +10738,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     if ctx.is_main:
                         f_hw, f_t, _ = prog_stages_3d[c2_stage_idx]
                         active_s_c2, jit_s_c2 = self_calib.compute_active_and_jit()
-                        med_ms_f = self_calib.steady_ms_for_key(f_hw, f_t, default_ms=180.0, window=10)
+                        med_ms_f = self_calib.steady_ms_mean_for_key(
+                            f_hw, f_t, default_ms=180.0, window=self_calib.check2_window
+                        )
                         locked_tot = self_calib.update_check2(
                             step=step, elapsed_wall_s=active_s_c2, ms_final=med_ms_f, stage_idx=c2_stage_idx
                         )
@@ -9106,6 +10844,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         step,
                         step * clips_per_step,
                         cum_train_wall_s,
+                        frames_seen=cum_frames_seen,
                         clear_cache_after=is_final_eval_now,
                     )
                     val_history.append({k: v for k, v in last_eval_entry.items() if k != "event"})
@@ -9122,6 +10861,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             flush=True,
                         )
                     break
+
+                # Gen 10B Fork-After-Rewind (`#979`): save a resumable fork (excluded from train wall).
+                if (
+                    is_fork_save_step
+                    and (not fork_saved)
+                    and step < total_steps
+                    and (float(step) / float(max(1, total_steps))) >= save_fork_frac
+                ):
+                    _save_fork_now(step, total_steps)
+                    fork_saved = True
 
                 seg_wall_start = time.perf_counter()
 
@@ -9182,6 +10931,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 completed_steps,
                 completed_steps * clips_per_step,
                 cum_train_wall_s,
+                frames_seen=cum_frames_seen,
                 loader=extra_val_loader,
                 ds_names=extra_val_dataset_names,
                 event_name="extra_eval",
@@ -9216,7 +10966,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     if ctx.is_main and ckpt_payload is not None:
                         ckpt_payload["best_ema_decay"] = best_d
                         ckpt_payload["ema_state_dict"] = {
-                            k: v.detach().cpu() for k, v in unwrap_vos_model(raw_model).state_dict().items()
+                            k: v.detach().to("cpu", copy=True) for k, v in unwrap_vos_model(raw_model).state_dict().items()
                         }
             if ctx.is_main and ckpt_payload is not None:
                 torch.save(ckpt_payload, run_dir / "checkpoint.pt")
@@ -9227,6 +10977,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         )
 
         active_train_wall_s, compile_jit_s = jit_tracker.compute_active_and_jit()
+        active_train_wall_s = float(active_train_wall_s) + float(fork_active_s_offset)
+        compile_jit_s = float(compile_jit_s) + float(fork_jit_s_offset)
         results_dict: dict[str, Any] = {
             "final_train_loss": last_train_loss,
             "train_wall_clock_s": round(cum_train_wall_s, 4),
@@ -9390,6 +11142,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 ):
                     if _v3_k in last_eval_entry["ema"]:
                         results_dict[f"final_ema_{_v3_k}"] = last_eval_entry["ema"][_v3_k]
+                if "shadow_soup_best_jf" in last_eval_entry:
+                    results_dict["shadow_soup_best_name"] = last_eval_entry["shadow_soup_best_name"]
+                    results_dict["shadow_soup_best_jf"] = last_eval_entry["shadow_soup_best_jf"]
+                    results_dict["shadow_soup_best_metrics"] = last_eval_entry["shadow_soup_best_metrics"]
+                    results_dict["shadow_soup_by_name"] = {
+                        k: v["J_and_F"] for k, v in last_eval_entry["shadow_soup_by_name"].items()
+                    }
         if iso_calibration is not None:
             results_dict["iso_time_calibration"] = iso_calibration
         if extra_eval_entry is not None:
@@ -9616,6 +11375,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 ):
                     if _v3_k in extra_ema:
                         results_dict[f"extra_val_ema_{_v3_k}"] = extra_ema[_v3_k]
+                if "shadow_soup_best_jf" in extra_eval_entry:
+                    results_dict["extra_val_shadow_soup_best_name"] = extra_eval_entry["shadow_soup_best_name"]
+                    results_dict["extra_val_shadow_soup_best_jf"] = extra_eval_entry["shadow_soup_best_jf"]
+                    results_dict["extra_val_shadow_soup_best_metrics"] = extra_eval_entry["shadow_soup_best_metrics"]
+                    results_dict["extra_val_shadow_soup_by_name"] = {
+                        k: v["J_and_F"] for k, v in extra_eval_entry["shadow_soup_by_name"].items()
+                    }
                 if last_eval_entry is not None and "best_ema_decay" in last_eval_entry:
                     p_bd = last_eval_entry["best_ema_decay"]
                     pkey = f"{float(p_bd):g}" if isinstance(p_bd, (int, float)) else str(p_bd)
@@ -9685,7 +11451,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "clips_per_step": clips_per_step,
                 "frames_per_step": frames_per_step,
                 "total_clips_seen": completed_steps * clips_per_step,
-                "total_frames_seen": completed_steps * frames_per_step,
+                "total_frames_seen": cum_frames_seen,
                 "lr": float(args.lr),
                 "aux_lr": aux_lr,
                 "min_lr_ratio": float(args.min_lr_ratio),
@@ -9725,9 +11491,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "eval_tta_batch_2x": eval_tta_batch_2x,
                 "eval_multiscale_640": eval_multiscale_640,
                 "vos_loss_backend": vos_loss_backend_active,
+                "gpu_aug_backend": gpu_aug_backend_eff,
+                "multi_obj_k": multi_obj_k,
+                "b1_mo_paste_prob": base_b1_mo_paste,
+                "in_eval_shadow_soup": bool(getattr(args, "in_eval_shadow_soup", False)),
+                "okls_rf_anneal": str(getattr(args, "okls_rf_anneal", "") or "") or None,
                 "fused_ddp_zclip_hook_active": ddp_hook_state is not None,
+                "cpp_ddp_zclip_hook_active": bool(getattr(ddp_hook_state, "is_cpp_hook", False)),
+                "g9_s3c_bg_refresh_active": has_launch_bg_refresh,
                 "launch_depth_cap": launch_depth_cap,
                 "gate_aug_on_bwd": bool(getattr(args, "gate_aug_on_bwd", False)),
+                "gate_aug_on_trunk_ready": eff_gate_trunk_ready,
                 "aug_cooldown_end_frac": aug_cooldown_end_frac,
                 "temporal_stride_mode": temporal_stride_mode_arg,
                 "b1_longstride_prob": base_b1_longstride,
@@ -9851,6 +11625,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             except Exception:
                 pass
             trunk_opt_pending = False
+        if _fallback_trunk_hook_handle is not None:
+            try:
+                _fallback_trunk_hook_handle.remove()
+            except Exception:
+                pass
         if raw_model is not None:
             if hasattr(raw_model, "set_pre_trunk_wait_fn") and callable(raw_model.set_pre_trunk_wait_fn):
                 try:

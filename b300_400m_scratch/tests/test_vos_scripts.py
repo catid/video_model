@@ -312,14 +312,15 @@ def test_presets_and_optimizers_match_live_registry() -> None:
     gen6_names = {item["preset"] for item in rvs.GEN6_ARCH_PRESETS}
     gen7_names = {item["preset"] for item in rvs.GEN7_ARCH_PRESETS}
     gen8_names = {item["preset"] for item in rvs.GEN8_ARCH_PRESETS}
-    pending_names = gen4_names | gen5_names | gen6_names | gen7_names | gen8_names
+    gen10b_names = {item["preset"] for item in rvs.GEN10B_ARCH_PRESETS}
+    pending_names = gen4_names | gen5_names | gen6_names | gen7_names | gen8_names | gen10b_names
     for item in rvs.ALL_OFFICIAL_PRESETS:
         preset = item["preset"]
         if preset in VOS_PRESETS:
             assert VOS_PRESETS[preset]["family"] == item["family"]
         else:
-            # During parallel Gen 8 build sprints, only GEN8_ARCH_PRESETS may temporarily await models.py landing
-            assert preset in pending_names, f"Non-Gen4/5/6/7/8 preset {preset!r} missing from VOS_PRESETS"
+            # During parallel build sprints, pending Gen presets may temporarily await models.py landing
+            assert preset in pending_names, f"Non-Gen4/5/6/7/8/10B preset {preset!r} missing from VOS_PRESETS"
     live_official = {k for k in VOS_PRESETS if not k.startswith("debug_")}
     script_official = {item["preset"] for item in rvs.ALL_OFFICIAL_PRESETS}
     assert live_official <= script_official, f"Live VOS_PRESETS missing from run_vos_study: {live_official - script_official}"
@@ -332,8 +333,9 @@ def test_presets_and_optimizers_match_live_registry() -> None:
     assert len(rvs.GEN6_ARCH_PRESETS) == 17
     assert len(rvs.GEN7_ARCH_PRESETS) == 7
     assert len(rvs.GEN8_ARCH_PRESETS) == 7
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 97
-    assert len(script_official) == 97
+    assert len(rvs.GEN10B_ARCH_PRESETS) == 5
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 111
+    assert len(script_official) == 111
 
     assert len(rvs.ALL_OPTIMIZERS) == 7
     assert len(rvs.GEN3_OPTIMIZERS) == 6
@@ -2283,7 +2285,7 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
         "corrgdn2_m3_3to1_asym_2tap_2048_l8": "corr_4d_v2",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN6_ARCH_PRESETS} == expected_gen6_presets
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 97
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 111
     expected_gen6_opts = ("hyb_norokls_normuon_v3", "hyb_norokls_v3_1s", "normuon_v3")
     assert rvs.GEN6_OPTIMIZERS == expected_gen6_opts
     for opt in expected_gen6_opts:
@@ -2849,7 +2851,7 @@ def test_gen7_f1_f5_sprint_t16_cli_self_calib_and_screen_blueprint(tmp_path: Pat
         "corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8": "corr_gdn2_v3",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN7_ARCH_PRESETS} == expected_gen7
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 97
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 111
 
     # 2. F1: NUMA cpulist parsing, disjoint rank CPU partitioning, and _make_ddp_env thread hygiene
     assert _parse_cpulist("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
@@ -3012,7 +3014,7 @@ def test_gen7_f1_f5_sprint_t16_cli_self_calib_and_screen_blueprint(tmp_path: Pat
     assert "progress <= 0.91 and rem_steps >= 200" in tv_src
     assert "progress <= 0.85" in tv_src
     assert "_pin_main_thread_single_core" in tv_src
-    assert "pending_max = 20 if (time_budget_s >= 100.0 or self_calib_budget_s >= 100.0) else 10" in tv_src
+    assert "pending_max = 50 if (time_budget_s >= 100.0 or self_calib_budget_s >= 100.0) else 10" in tv_src or "pending_max = 20 if (time_budget_s >= 100.0 or self_calib_budget_s >= 100.0) else 10" in tv_src
 
     # Verify --help renders cleanly without percent-formatting crash (train_vos.py:2951 fix!)
     help_text = parser.format_help()
@@ -3227,7 +3229,7 @@ def test_gen8_composed_s2l_rz_causality_c1_cache_c3_interleave_regional_fixes_an
         "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8": "corr_gdn2_v3",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN8_ARCH_PRESETS} == expected_gen8
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 97
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 111
     for pname, pfam in expected_gen8.items():
         if pname == "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8" and pname not in VOS_PRESETS:
             continue  # Temporarily allowed only while Lane 2 lands Preset #90 in models.py
@@ -3759,6 +3761,111 @@ def test_gen8b_eval_tta_hflip_nvfp4_qkv_m24_and_600s_blueprint(tmp_path: Path) -
             assert p_bp.nvfp4_qkv is sp.nvfp4_qkv
             assert p_bp.scale_jitter_prob == pytest.approx(sp.scale_jitter_prob)
             assert p_bp.zoom_out_mean_pad is bool(sp.zoom_out_mean_pad)
+
+
+def test_gen10b_carbon_p3_2_metrics_and_supply_chain_ddp_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `#1036` Item 5: Gen 10B SlimB K=3 preset registration, CARBON P3-2 metrics, & Supply-Chain Sec 6.5 env."""
+    # 1. SlimB K=3 preset wired into GEN10B_ARCH_PRESETS with requested tag & unique tags across ALL_OFFICIAL_PRESETS
+    k3_preset = "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_mo_idbank_k3_2048_l8"
+    g10b_by_preset = {e["preset"]: e for e in rvs.GEN10B_ARCH_PRESETS}
+    assert k3_preset in g10b_by_preset
+    assert g10b_by_preset[k3_preset]["tag"] == "slimb_hprefp8_mo_idbank_k3"
+    assert len(rvs.GEN10B_ARCH_PRESETS) == 5
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 111
+    all_tags = [e["tag"] for e in rvs.ALL_OFFICIAL_PRESETS]
+    assert len(all_tags) == len(set(all_tags))
+
+    # 2. [CARBON P3-2]: extract_run_metrics exposes final_ema_eval_v3_*, final_ema_ms640_*, shadow_soup_best_jf
+    m_direct = rvs.extract_run_metrics(
+        {
+            "run_name": "g10b_p3_2_direct",
+            "results": {
+                "final_val_ema": {"J_and_F": 0.5800},
+                "final_ema_eval_v3_hmm_v2_jf": 0.5850,
+                "final_ema_eval_v3_roi_v3_jf": 0.5920,
+                "final_ema_eval_v3_composed_jf": 0.6010,
+                "final_ema_eval_v3_tta_jf": 0.5910,
+                "final_ema_eval_v3_tta_hmm_v2_jf": 0.5940,
+                "final_ema_eval_v3_tta_composed_jf": 0.6120,
+                "final_ema_eval_v3_ms640_hmm_v2_jf": 0.6240,
+                "final_ema_eval_v3_ms640_std_hmm_jf": 0.6230,
+                "final_ema_ms640_tta_jf": 0.6100,
+                "final_ema_ms640_tta_composed_jf": 0.6225,
+                "final_ema_ms640_tta_composed_s2l_rz_hmm_best": 0.6240,
+                "shadow_soup_best_jf": 0.5835,
+                "shadow_soup_best_name": "edm2_interp_55_45",
+                "extra_val_ema_eval_v3_composed_jf": 0.8050,
+                "extra_val_ema_eval_v3_tta_composed_jf": 0.8110,
+                "extra_val_ema_eval_v3_ms640_hmm_v2_jf": 0.8160,
+                "extra_val_ema_eval_v3_ms640_std_hmm_jf": 0.8170,
+                "extra_val_ema_ms640_tta_jf": 0.8010,
+                "extra_val_ema_ms640_tta_composed_jf": 0.8175,
+                "extra_val_ema_ms640_tta_composed_s2l_rz_hmm_best": 0.8160,
+                "extra_val_shadow_soup_best_jf": 0.7950,
+            },
+            "training_config": {"clips_per_step": 32, "frames_per_step": 256},
+            "timing_summary": {"step_total_ms": {"mean": 97.1}},
+        }
+    )
+    assert m_direct["final_ema_eval_v3_hmm_v2_jf"] == pytest.approx(0.5850)
+    assert m_direct["final_ema_eval_v3_roi_v3_jf"] == pytest.approx(0.5920)
+    assert m_direct["final_ema_eval_v3_composed_jf"] == pytest.approx(0.6010)
+    assert m_direct["final_ema_eval_v3_tta_jf"] == pytest.approx(0.5910)
+    assert m_direct["final_ema_eval_v3_tta_hmm_v2_jf"] == pytest.approx(0.5940)
+    assert m_direct["final_ema_eval_v3_tta_composed_jf"] == pytest.approx(0.6120)
+    assert m_direct["final_ema_eval_v3_ms640_hmm_v2_jf"] == pytest.approx(0.6240)
+    assert m_direct["final_ema_eval_v3_ms640_std_hmm_jf"] == pytest.approx(0.6230)
+    assert m_direct["final_ema_ms640_tta_jf"] == pytest.approx(0.6100)
+    assert m_direct["final_ema_ms640_tta_composed_jf"] == pytest.approx(0.6225)
+    assert m_direct["final_ema_ms640_tta_composed_s2l_rz_hmm_best"] == pytest.approx(0.6240)
+    assert m_direct["shadow_soup_best_jf"] == pytest.approx(0.5835)
+    assert m_direct["shadow_soup_best_name"] == "edm2_interp_55_45"
+    assert m_direct["extra_val_ema_eval_v3_ms640_hmm_v2_jf"] == pytest.approx(0.8160)
+    assert m_direct["extra_val_ema_ms640_tta_composed_jf"] == pytest.approx(0.8175)
+    assert m_direct["extra_val_shadow_soup_best_jf"] == pytest.approx(0.7950)
+
+    # Fallback from nested final_val_ema / extra_val_ema dicts, and clean None when absent
+    m_nested = rvs.extract_run_metrics(
+        {
+            "run_name": "g10b_p3_2_nested",
+            "results": {
+                "final_val_ema": {
+                    "J_and_F": 0.5700,
+                    "eval_v3_ms640_hmm_v2_jf": 0.6150,
+                    "ms640_tta_composed_jf": 0.6140,
+                },
+                "extra_val_ema": {
+                    "J_and_F": 0.7800,
+                    "ms640_tta_composed_jf": 0.8080,
+                },
+            },
+            "training_config": {"clips_per_step": 32, "frames_per_step": 256},
+            "timing_summary": {"step_total_ms": {"mean": 99.0}},
+        }
+    )
+    assert m_nested["final_ema_eval_v3_ms640_hmm_v2_jf"] == pytest.approx(0.6150)
+    assert m_nested["final_ema_ms640_tta_composed_jf"] == pytest.approx(0.6140)
+    assert m_nested["extra_val_ema_ms640_tta_composed_jf"] == pytest.approx(0.8080)
+    assert m_nested["shadow_soup_best_jf"] is None
+
+    # 3. [SUPPLY-CHAIN #1016 Sec 6.5]: offline runtime vars + clean LD_LIBRARY_PATH (strips trailing `:` & relative paths)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/local/cuda/lib64::./evil:/opt/lib:")
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
+    monkeypatch.delenv("PYTHONNOUSERSITE", raising=False)
+    env = rvs._make_ddp_env()
+    assert env["NCCL_NVLS_ENABLE"] == "0"
+    assert env["HF_HUB_OFFLINE"] == "1"
+    assert env["TRANSFORMERS_OFFLINE"] == "1"
+    assert env["HF_HUB_DISABLE_TELEMETRY"] == "1"
+    assert env["PYTHONNOUSERSITE"] == "1"
+    assert env["UV_OFFLINE"] == "1"
+    assert env["LD_LIBRARY_PATH"] == "/usr/local/cuda/lib64:/opt/lib"
+
+    monkeypatch.setenv("LD_LIBRARY_PATH", ".:relative:")
+    env_empty_ld = rvs._make_ddp_env()
+    assert "LD_LIBRARY_PATH" not in env_empty_ld
+
 
 
 

@@ -77,6 +77,7 @@ CHANNELS_LAST_CONV_ATTRS: tuple[str, ...] = (
     "anchor_tok",
     "roi_refiner",
     "cutie_drm",
+    "recycle_conv",
 )
 
 # Instance-level dynamic cache dict attribute names across `second_opt.vos`
@@ -2260,6 +2261,28 @@ def apply_regional_compile(
         mod = getattr(raw, attr, None)
         if not isinstance(mod, nn.Module):
             continue
+        # Gen 10A/10B (`#924`/`#934`/`#941`): compiling monolithic `MidTrunkDualCorrBlockV3` when
+        # `DiscMFTriton` or `ObjPtrCrossAttnMid` is mounted overflows Inductor `Scheduler.fuse_nodes`
+        # recursion depth (>1000). Use per-submodule `fullgraph=True` compile so every FX subgraph
+        # stays <120 nodes (0 RecursionError) while recovering ~12-14 ms (K=1) / ~22 ms (K=3)!
+        if attr == "mid_corr_block" and (
+            getattr(mod, "disc_mf", None) is not None or getattr(mod, "obj_ptr_cross", None) is not None
+        ):
+            for sub_attr in (
+                "anchor_cv_mid",
+                "adj_corr_mid",
+                "mf_bank",
+                "motion_gate",
+                "mem_quality",
+                "obj_ptr_cross",
+                "trunk_fb",
+                "disc_mf",
+            ):
+                sub = getattr(mod, sub_attr, None)
+                if isinstance(sub, nn.Module):
+                    sub.compile(mode=mode, dynamic=bool(dynamic), fullgraph=bool(fullgraph))
+                    report.compiled_regions.append(f"mid_corr_block.{sub_attr}")
+            continue
         mod.compile(mode=mode, dynamic=bool(dynamic), fullgraph=bool(fullgraph))
         report.compiled_regions.append(attr)
 
@@ -2274,6 +2297,14 @@ def apply_regional_compile(
                 )
                 anchor_tok._encode_compiled = True
             report.compiled_regions.append("anchor_tok.encode")
+        if hasattr(anchor_tok, "encode_multiobj") and callable(anchor_tok.encode_multiobj):
+            if not getattr(anchor_tok, "_encode_multiobj_compiled", False):
+                anchor_tok._orig_encode_multiobj = anchor_tok.encode_multiobj
+                anchor_tok.encode_multiobj = torch.compile(  # type: ignore[method-assign]
+                    anchor_tok.encode_multiobj, mode=mode, dynamic=bool(dynamic), fullgraph=bool(fullgraph)
+                )
+                anchor_tok._encode_multiobj_compiled = True
+            report.compiled_regions.append("anchor_tok.encode_multiobj")
         if (
             getattr(anchor_tok, "to_dec", None) is not None
             and hasattr(anchor_tok, "project_to_decoder")

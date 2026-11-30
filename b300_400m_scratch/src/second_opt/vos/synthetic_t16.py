@@ -65,7 +65,7 @@ MODE_NAMES: tuple[str, ...] = (
 _OP_COPY_A: int = 0       # Exact bit-for-bit copy of A[src_a] & M_A[src_a]
 _OP_DRIFT_A: int = 1      # Progressive affine drift + lum on A[src_a] & nearest M_A[src_a]
 _OP_CUTAWAY_B: int = 2    # Full cutaway B[src_b], M_out = 0
-_OP_PAN_OUT_A: int = 3    # Out-of-FOV translation pan of A[src_a], M_out = 0
+_OP_PAN_OUT_A: int = 3    # Out-of-FOV translation pan of A[src_a] with exact nearest-warped M_A/ignore/distractor
 _OP_PATCH_OCC: int = 4    # Target-centered feathered donor patch over A[src_a], M_out = 0
 _OP_CROSSING: int = 5     # Optional drift on A[src_a] + sweeping donor B[src_b] with mask subtraction
 
@@ -420,10 +420,6 @@ if _HAS_TRITON:
             t = tl.full((), 0, tl.int32) + t_idx
             bt = b64 * T_out64 + t.to(tl.int64)
 
-            # Zero area accumulators here (eliminates 2 separate memset launches!)
-            tl.store(pre_area_ptr + bt, zero_f32)
-            tl.store(post_area_ptr + bt, zero_f32)
-
             if IS_T16:
                 # --- Mode 0: [A0..3, GAP1(3), A4..7, GAP2(2), A'6+d, A'5+d, A'4+d] ---
                 sa0 = tl.where(
@@ -593,6 +589,12 @@ if _HAS_TRITON:
             tl.store(occ_forced_u8_ptr + bt, tl.where((t > 0) & (occ_f != 0), tl.full((), 1, tl.uint8), tl.full((), 0, tl.uint8)))
             tl.store(is_cross_u8_ptr + bt, tl.where((t > 0) & (cross_f != 0), tl.full((), 1, tl.uint8), tl.full((), 0, tl.uint8)))
 
+            # Initialize area accumulators here (eliminates 2 separate memset launches!).
+            # [ASTRA-P1-12] For pan-out (`op == 3`), pre-area is the unwarped source area `a_area`
+            # while `post_area` accumulates the remaining visible warped mask area.
+            tl.store(pre_area_ptr + bt, tl.where(is_pan, a_area, zero_f32))
+            tl.store(post_area_ptr + bt, zero_f32)
+
             tl.store(op_i32_ptr + bt * 4 + 0, op)
             tl.store(op_i32_ptr + bt * 4 + 1, sa)
             tl.store(op_i32_ptr + bt * 4 + 2, eff_sb)
@@ -614,15 +616,16 @@ if _HAS_TRITON:
 
     @triton.jit
     def _synth_t16_fused_pixel_kernel(
-        fa_ptr, ma_ptr, igna_ptr,          # [B, T_in, 3, H, W], [B, T_in, 1, H, W], [B, T_in, 1, H, W] uint8
-        fb_ptr, mb_ptr,                    # [B, T_b, 3, H, W], [B, T_b, 1, H, W]
-        fo_ptr, mo_ptr, igno_ptr,          # [B, T_out, 3, H, W], [B, T_out, 1, H, W], [B, T_out, 1, H, W] uint8
-        op_i32_ptr,                        # [B * T_out, 4] int32: [op_type, src_a_t, src_b_t, b_donor]
-        fp_ptr,                            # [B * T_out, 12] float32
-        pre_area_ptr,                      # [B * T_out] float32 zero-initialized
-        post_area_ptr,                     # [B * T_out] float32 zero-initialized
+        fa_ptr, ma_ptr, igna_ptr, dista_ptr,  # [B, T_in, 3/1/1/1, H, W]
+        fb_ptr, mb_ptr,                       # [B, T_b, 3, H, W], [B, T_b, 1, H, W]
+        fo_ptr, mo_ptr, igno_ptr, disto_ptr,  # [B, T_out, 3/1/1/1, H, W]
+        op_i32_ptr,                           # [B * T_out, 4] int32: [op_type, src_a_t, src_b_t, b_donor]
+        fp_ptr,                               # [B * T_out, 12] float32
+        pre_area_ptr,                         # [B * T_out] float32 initialized by build_recipe
+        post_area_ptr,                        # [B * T_out] float32 zero-initialized
         B, T_in, T_b, T_out, H, W,
         HAS_IGN: tl.constexpr,
+        HAS_DIST: tl.constexpr,
         BLOCK_P: tl.constexpr,
     ):
         """Single-launch fused Synthetic-T16 pixel synthesizer (int32 pixel math, 0 512^2 scratch, SMEM <= 4 KB)."""
@@ -678,6 +681,9 @@ if _HAS_TRITON:
             if HAS_IGN:
                 ig = tl.load(igna_ptr + a_fr_idx * HW64 + p_offs, mask=p_mask, other=0)
                 tl.store(igno_ptr + bt * HW64 + p_offs, ig, mask=p_mask)
+            if HAS_DIST:
+                ds = tl.load(dista_ptr + a_fr_idx * HW64 + p_offs, mask=p_mask, other=0)
+                tl.store(disto_ptr + bt * HW64 + p_offs, ds, mask=p_mask)
             cnt = tl.sum(tl.where((m > 0.5) & p_mask, 1.0, 0.0), axis=0)
             if cnt > 0.0:
                 tl.atomic_add(pre_area_ptr + bt, cnt)
@@ -694,9 +700,12 @@ if _HAS_TRITON:
             tl.store(mo_base + p_offs, tl.zeros((BLOCK_P,), dtype=tl.float32), mask=p_mask)
             if HAS_IGN:
                 tl.store(igno_ptr + bt * HW64 + p_offs, tl.zeros((BLOCK_P,), dtype=tl.uint8), mask=p_mask)
+            if HAS_DIST:
+                tl.store(disto_ptr + bt * HW64 + p_offs, tl.zeros((BLOCK_P,), dtype=tl.uint8), mask=p_mask)
 
         elif op == 4:
-            # Scene-consistent target-centered feathered donor patch over A[src_a], target_mask = 0
+            # Scene-consistent target-centered feathered donor patch over A[src_a], target_mask = 0.
+            # [ASTRA-P2-15] Preserve ignore_mask & distractor_mask outside the local patch (`alpha <= 0.5`).
             py_i = p_offs // W
             px_i = p_offs % W
             py_f = py_i.to(tl.float32)
@@ -722,11 +731,17 @@ if _HAS_TRITON:
             tl.store(fo_g + p_offs, ga * om + gb * alpha, mask=p_mask)
             tl.store(fo_b + p_offs, ba * om + bb * alpha, mask=p_mask)
             tl.store(mo_base + p_offs, tl.zeros((BLOCK_P,), dtype=tl.float32), mask=p_mask)
+            in_patch = alpha > 0.5
+            u8_zero = tl.zeros((BLOCK_P,), dtype=tl.uint8)
             if HAS_IGN:
-                tl.store(igno_ptr + bt * HW64 + p_offs, tl.zeros((BLOCK_P,), dtype=tl.uint8), mask=p_mask)
+                ig_a = tl.load(igna_ptr + a_fr_idx * HW64 + p_offs, mask=p_mask, other=0)
+                tl.store(igno_ptr + bt * HW64 + p_offs, tl.where(in_patch, u8_zero, ig_a), mask=p_mask)
+            if HAS_DIST:
+                ds_a = tl.load(dista_ptr + a_fr_idx * HW64 + p_offs, mask=p_mask, other=0)
+                tl.store(disto_ptr + bt * HW64 + p_offs, tl.where(in_patch, u8_zero, ds_a), mask=p_mask)
 
         else:
-            # op == 1 (affine drift), op == 3 (pan-out, mask=0), or op == 5 (drift + sweeping donor crossing)
+            # op == 1 (affine drift), op == 3 (pan-out with honest warped masks), or op == 5 (drift + sweeping donor crossing)
             py_f = (p_offs // W).to(tl.float32)
             px_f = (p_offs % W).to(tl.float32)
             H_f = tl.full((), H, tl.float32)
@@ -782,116 +797,126 @@ if _HAS_TRITON:
                 + w11_a * tl.load(fa_b + o11, mask=p_mask, other=0.0).to(tl.float32)
             ) * lum_a
 
-            if op == 3:
-                # Out-of-FOV pan: target_mask = 0
-                tl.store(fo_r + p_offs, r_a, mask=p_mask)
-                tl.store(fo_g + p_offs, g_a, mask=p_mask)
-                tl.store(fo_b + p_offs, b_a, mask=p_mask)
-                tl.store(mo_base + p_offs, tl.zeros((BLOCK_P,), dtype=tl.float32), mask=p_mask)
-                if HAS_IGN:
-                    tl.store(igno_ptr + bt * HW64 + p_offs, tl.zeros((BLOCK_P,), dtype=tl.uint8), mask=p_mask)
-            else:
-                # Exact nearest sampling of M_A (padding_mode="zeros")
-                xr_a = tl.floor(ix_a + 0.5).to(tl.int32)
-                yr_a = tl.floor(iy_a + 0.5).to(tl.int32)
-                in_a = p_mask & (xr_a >= 0) & (xr_a < W) & (yr_a >= 0) & (yr_a < H)
-                off_nr = tl.clamp(yr_a, 0, H - 1) * W + tl.clamp(xr_a, 0, W - 1)
-                m_pre = tl.where(
-                    tl.load(ma_base + off_nr, mask=in_a, other=0.0).to(tl.float32) > 0.5,
-                    1.0,
-                    0.0,
+            # [ASTRA-P1-12] Exact nearest sampling of M_A, ignore, and distractor (padding_mode="zeros")
+            # shared across op == 1, op == 3 (pan-out), and op == 5 so visible target pixels are never zeroed.
+            xr_a = tl.floor(ix_a + 0.5).to(tl.int32)
+            yr_a = tl.floor(iy_a + 0.5).to(tl.int32)
+            in_a = p_mask & (xr_a >= 0) & (xr_a < W) & (yr_a >= 0) & (yr_a < H)
+            off_nr = tl.clamp(yr_a, 0, H - 1) * W + tl.clamp(xr_a, 0, W - 1)
+            m_pre = tl.where(
+                tl.load(ma_base + off_nr, mask=in_a, other=0.0).to(tl.float32) > 0.5,
+                1.0,
+                0.0,
+            )
+
+            if op == 5:
+                # Sweeping donor crossing overlay in registers (skip donor RGB loads on empty tiles!)
+                sc_d = tl.load(fp_ptr + bt * 12 + 4)
+                tx_d = tl.load(fp_ptr + bt * 12 + 5)
+                ty_d = tl.load(fp_ptr + bt * 12 + 6)
+                nx_d = sc_d * gx + tx_d
+                ny_d = sc_d * gy + ty_d
+                ix_d = (nx_d + 1.0) * 0.5 * W_f - 0.5
+                iy_d = (ny_d + 1.0) * 0.5 * H_f - 0.5
+
+                x0_d = tl.floor(ix_d).to(tl.int32)
+                y0_d = tl.floor(iy_d).to(tl.int32)
+                fx_d = ix_d - x0_d.to(tl.float32)
+                fy_d = iy_d - y0_d.to(tl.float32)
+                w00_d = (1.0 - fy_d) * (1.0 - fx_d)
+                w01_d = (1.0 - fy_d) * fx_d
+                w10_d = fy_d * (1.0 - fx_d)
+                w11_d = fy_d * fx_d
+
+                in_x0 = (x0_d >= 0) & (x0_d < W)
+                in_x1 = (x0_d + 1 >= 0) & (x0_d + 1 < W)
+                in_y0 = (y0_d >= 0) & (y0_d < H)
+                in_y1 = (y0_d + 1 >= 0) & (y0_d + 1 < H)
+                dx0c = tl.clamp(x0_d, 0, W - 1)
+                dx1c = tl.clamp(x0_d + 1, 0, W - 1)
+                dy0c = tl.clamp(y0_d, 0, H - 1)
+                dy1c = tl.clamp(y0_d + 1, 0, H - 1)
+                do00 = dy0c * W + dx0c
+                do01 = dy0c * W + dx1c
+                do10 = dy1c * W + dx0c
+                do11 = dy1c * W + dx1c
+
+                dm_a = (
+                    w00_d * tl.load(mb_base + do00, mask=p_mask & in_y0 & in_x0, other=0.0).to(tl.float32)
+                    + w01_d * tl.load(mb_base + do01, mask=p_mask & in_y0 & in_x1, other=0.0).to(tl.float32)
+                    + w10_d * tl.load(mb_base + do10, mask=p_mask & in_y1 & in_x0, other=0.0).to(tl.float32)
+                    + w11_d * tl.load(mb_base + do11, mask=p_mask & in_y1 & in_x1, other=0.0).to(tl.float32)
                 )
-                if HAS_IGN:
-                    ig_val = tl.load(igna_ptr + a_fr_idx * HW64 + off_nr, mask=in_a, other=0)
-                    tl.store(igno_ptr + bt * HW64 + p_offs, ig_val, mask=p_mask)
+                dm_a = tl.clamp(dm_a, 0.0, 1.0)
+                has_donor_px = tl.sum(tl.where((dm_a > 0.0) & p_mask, 1, 0), axis=0) > 0
 
-                if op == 5:
-                    # Sweeping donor crossing overlay in registers (skip donor RGB loads on empty tiles!)
-                    sc_d = tl.load(fp_ptr + bt * 12 + 4)
-                    tx_d = tl.load(fp_ptr + bt * 12 + 5)
-                    ty_d = tl.load(fp_ptr + bt * 12 + 6)
-                    nx_d = sc_d * gx + tx_d
-                    ny_d = sc_d * gy + ty_d
-                    ix_d = (nx_d + 1.0) * 0.5 * W_f - 0.5
-                    iy_d = (ny_d + 1.0) * 0.5 * H_f - 0.5
-
-                    x0_d = tl.floor(ix_d).to(tl.int32)
-                    y0_d = tl.floor(iy_d).to(tl.int32)
-                    fx_d = ix_d - x0_d.to(tl.float32)
-                    fy_d = iy_d - y0_d.to(tl.float32)
-                    w00_d = (1.0 - fy_d) * (1.0 - fx_d)
-                    w01_d = (1.0 - fy_d) * fx_d
-                    w10_d = fy_d * (1.0 - fx_d)
-                    w11_d = fy_d * fx_d
-
-                    in_x0 = (x0_d >= 0) & (x0_d < W)
-                    in_x1 = (x0_d + 1 >= 0) & (x0_d + 1 < W)
-                    in_y0 = (y0_d >= 0) & (y0_d < H)
-                    in_y1 = (y0_d + 1 >= 0) & (y0_d + 1 < H)
-                    dx0c = tl.clamp(x0_d, 0, W - 1)
-                    dx1c = tl.clamp(x0_d + 1, 0, W - 1)
-                    dy0c = tl.clamp(y0_d, 0, H - 1)
-                    dy1c = tl.clamp(y0_d + 1, 0, H - 1)
-                    do00 = dy0c * W + dx0c
-                    do01 = dy0c * W + dx1c
-                    do10 = dy1c * W + dx0c
-                    do11 = dy1c * W + dx1c
-
-                    dm_a = (
-                        w00_d * tl.load(mb_base + do00, mask=p_mask & in_y0 & in_x0, other=0.0).to(tl.float32)
-                        + w01_d * tl.load(mb_base + do01, mask=p_mask & in_y0 & in_x1, other=0.0).to(tl.float32)
-                        + w10_d * tl.load(mb_base + do10, mask=p_mask & in_y1 & in_x0, other=0.0).to(tl.float32)
-                        + w11_d * tl.load(mb_base + do11, mask=p_mask & in_y1 & in_x1, other=0.0).to(tl.float32)
+                if has_donor_px:
+                    r_d = (
+                        w00_d * tl.load(fb_r + do00, mask=p_mask, other=0.0).to(tl.float32)
+                        + w01_d * tl.load(fb_r + do01, mask=p_mask, other=0.0).to(tl.float32)
+                        + w10_d * tl.load(fb_r + do10, mask=p_mask, other=0.0).to(tl.float32)
+                        + w11_d * tl.load(fb_r + do11, mask=p_mask, other=0.0).to(tl.float32)
                     )
-                    dm_a = tl.clamp(dm_a, 0.0, 1.0)
-                    has_donor_px = tl.sum(tl.where((dm_a > 0.0) & p_mask, 1, 0), axis=0) > 0
-
-                    if has_donor_px:
-                        r_d = (
-                            w00_d * tl.load(fb_r + do00, mask=p_mask, other=0.0).to(tl.float32)
-                            + w01_d * tl.load(fb_r + do01, mask=p_mask, other=0.0).to(tl.float32)
-                            + w10_d * tl.load(fb_r + do10, mask=p_mask, other=0.0).to(tl.float32)
-                            + w11_d * tl.load(fb_r + do11, mask=p_mask, other=0.0).to(tl.float32)
-                        )
-                        g_d = (
-                            w00_d * tl.load(fb_g + do00, mask=p_mask, other=0.0).to(tl.float32)
-                            + w01_d * tl.load(fb_g + do01, mask=p_mask, other=0.0).to(tl.float32)
-                            + w10_d * tl.load(fb_g + do10, mask=p_mask, other=0.0).to(tl.float32)
-                            + w11_d * tl.load(fb_g + do11, mask=p_mask, other=0.0).to(tl.float32)
-                        )
-                        b_d = (
-                            w00_d * tl.load(fb_b + do00, mask=p_mask, other=0.0).to(tl.float32)
-                            + w01_d * tl.load(fb_b + do01, mask=p_mask, other=0.0).to(tl.float32)
-                            + w10_d * tl.load(fb_b + do10, mask=p_mask, other=0.0).to(tl.float32)
-                            + w11_d * tl.load(fb_b + do11, mask=p_mask, other=0.0).to(tl.float32)
-                        )
-                        om_d = 1.0 - dm_a
-                        r_out = r_a * om_d + r_d * dm_a
-                        g_out = g_a * om_d + g_d * dm_a
-                        b_out = b_a * om_d + b_d * dm_a
-                        m_post = tl.where(dm_a > 0.5, 0.0, m_pre)
-                    else:
-                        r_out = r_a
-                        g_out = g_a
-                        b_out = b_a
-                        m_post = m_pre
+                    g_d = (
+                        w00_d * tl.load(fb_g + do00, mask=p_mask, other=0.0).to(tl.float32)
+                        + w01_d * tl.load(fb_g + do01, mask=p_mask, other=0.0).to(tl.float32)
+                        + w10_d * tl.load(fb_g + do10, mask=p_mask, other=0.0).to(tl.float32)
+                        + w11_d * tl.load(fb_g + do11, mask=p_mask, other=0.0).to(tl.float32)
+                    )
+                    b_d = (
+                        w00_d * tl.load(fb_b + do00, mask=p_mask, other=0.0).to(tl.float32)
+                        + w01_d * tl.load(fb_b + do01, mask=p_mask, other=0.0).to(tl.float32)
+                        + w10_d * tl.load(fb_b + do10, mask=p_mask, other=0.0).to(tl.float32)
+                        + w11_d * tl.load(fb_b + do11, mask=p_mask, other=0.0).to(tl.float32)
+                    )
+                    om_d = 1.0 - dm_a
+                    r_out = r_a * om_d + r_d * dm_a
+                    g_out = g_a * om_d + g_d * dm_a
+                    b_out = b_a * om_d + b_d * dm_a
+                    donor_cov = dm_a > 0.5
+                    m_post = tl.where(donor_cov, 0.0, m_pre)
+                    u8_zero = tl.zeros((BLOCK_P,), dtype=tl.uint8)
+                    if HAS_IGN:
+                        ig_val = tl.load(igna_ptr + a_fr_idx * HW64 + off_nr, mask=in_a, other=0)
+                        tl.store(igno_ptr + bt * HW64 + p_offs, tl.where(donor_cov, u8_zero, ig_val), mask=p_mask)
+                    if HAS_DIST:
+                        ds_val = tl.load(dista_ptr + a_fr_idx * HW64 + off_nr, mask=in_a, other=0)
+                        tl.store(disto_ptr + bt * HW64 + p_offs, tl.where(donor_cov, u8_zero, ds_val), mask=p_mask)
                 else:
                     r_out = r_a
                     g_out = g_a
                     b_out = b_a
                     m_post = m_pre
+                    if HAS_IGN:
+                        ig_val = tl.load(igna_ptr + a_fr_idx * HW64 + off_nr, mask=in_a, other=0)
+                        tl.store(igno_ptr + bt * HW64 + p_offs, ig_val, mask=p_mask)
+                    if HAS_DIST:
+                        ds_val = tl.load(dista_ptr + a_fr_idx * HW64 + off_nr, mask=in_a, other=0)
+                        tl.store(disto_ptr + bt * HW64 + p_offs, ds_val, mask=p_mask)
+            else:
+                r_out = r_a
+                g_out = g_a
+                b_out = b_a
+                m_post = m_pre
+                if HAS_IGN:
+                    ig_val = tl.load(igna_ptr + a_fr_idx * HW64 + off_nr, mask=in_a, other=0)
+                    tl.store(igno_ptr + bt * HW64 + p_offs, ig_val, mask=p_mask)
+                if HAS_DIST:
+                    ds_val = tl.load(dista_ptr + a_fr_idx * HW64 + off_nr, mask=in_a, other=0)
+                    tl.store(disto_ptr + bt * HW64 + p_offs, ds_val, mask=p_mask)
 
-                tl.store(fo_r + p_offs, r_out, mask=p_mask)
-                tl.store(fo_g + p_offs, g_out, mask=p_mask)
-                tl.store(fo_b + p_offs, b_out, mask=p_mask)
-                tl.store(mo_base + p_offs, m_post, mask=p_mask)
+            tl.store(fo_r + p_offs, r_out, mask=p_mask)
+            tl.store(fo_g + p_offs, g_out, mask=p_mask)
+            tl.store(fo_b + p_offs, b_out, mask=p_mask)
+            tl.store(mo_base + p_offs, m_post, mask=p_mask)
 
+            cnt_post = tl.sum(tl.where((m_post > 0.5) & p_mask, 1.0, 0.0), axis=0)
+            if op != 3:
                 cnt_pre = tl.sum(tl.where((m_pre > 0.5) & p_mask, 1.0, 0.0), axis=0)
-                cnt_post = tl.sum(tl.where((m_post > 0.5) & p_mask, 1.0, 0.0), axis=0)
                 if cnt_pre > 0.0:
                     tl.atomic_add(pre_area_ptr + bt, cnt_pre)
-                if cnt_post > 0.0:
-                    tl.atomic_add(post_area_ptr + bt, cnt_post)
+            if cnt_post > 0.0:
+                tl.atomic_add(post_area_ptr + bt, cnt_post)
 
     @triton.jit
     def _synth_t16_finalize_meta_kernel(
@@ -948,13 +973,13 @@ if _HAS_TRITON:
                     occ_f_b = tl.load(occ_forced_u8_ptr + bt) != 0
                     cr_b = tl.load(is_cross_u8_ptr + bt) != 0
 
-                    is_occ_b = occ_f_b | (cr_b & (pre_a > 0.5) & (~pres_b))
+                    is_occ_b = (occ_f_b & (~pres_b)) | (cr_b & (pre_a > 0.5) & (~pres_b))
                     cov_cross = tl.where(
                         pre_a > 0.5,
                         tl.clamp((pre_a - post_a) / tl.maximum(pre_a, 1.0), 0.0, 1.0),
                         f32_0,
                     )
-                    cov = tl.where(occ_f_b, f32_1, cov_cross)
+                    cov = tl.where(occ_f_b & (~pres_b), f32_1, cov_cross)
 
                     is_abs_b = (~pres_b) & val_b
                     gap_start_b = is_abs_b & (prev_abs == 0)
@@ -985,6 +1010,11 @@ def _build_donor_batch(batch_a: VOSBatch) -> VOSBatch:
             if batch_a.ignore_pixel_mask is not None
             else None
         )
+        dist_b = (
+            torch.roll(batch_a.distractor_mask, shifts=-1, dims=0)
+            if batch_a.distractor_mask is not None
+            else None
+        )
         sw_b = torch.roll(batch_a.sample_weights, shifts=-1, dims=0)
         ds_b = torch.roll(batch_a.dataset_ids, shifts=-1, dims=0)
     else:
@@ -995,6 +1025,11 @@ def _build_donor_batch(batch_a: VOSBatch) -> VOSBatch:
         ign_b = (
             batch_a.ignore_pixel_mask.flip(dims=(-2, -1))
             if batch_a.ignore_pixel_mask is not None
+            else None
+        )
+        dist_b = (
+            batch_a.distractor_mask.flip(dims=(-2, -1))
+            if batch_a.distractor_mask is not None
             else None
         )
         sw_b = batch_a.sample_weights
@@ -1009,6 +1044,7 @@ def _build_donor_batch(batch_a: VOSBatch) -> VOSBatch:
         sample_weights=sw_b,
         dataset_ids=ds_b,
         is_pad=batch_a.is_pad,
+        distractor_mask=dist_b,
     )
 
 
@@ -1106,6 +1142,18 @@ def _synthesize_triton_cuda(
     else:
         igna_u8 = torch.empty((1,), device=dev, dtype=torch.uint8)
 
+    # [ASTRA-P2-15] Carry distractor_mask through all synthetic T=16 ops when present.
+    has_dist = batch_a.distractor_mask is not None
+    if has_dist:
+        assert batch_a.distractor_mask is not None
+        dista_u8 = (
+            batch_a.distractor_mask.contiguous().view(torch.uint8)
+            if batch_a.distractor_mask.dtype == torch.bool
+            else (batch_a.distractor_mask != 0).contiguous().view(torch.uint8)
+        )
+    else:
+        dista_u8 = torch.empty((1,), device=dev, dtype=torch.uint8)
+
     valid_a_u8 = (
         batch_a.valid_frame_mask.contiguous().view(torch.uint8)
         if batch_a.valid_frame_mask.dtype == torch.bool
@@ -1199,16 +1247,24 @@ def _synthesize_triton_cuda(
         ign_out = None
         igno_u8 = torch.empty((1,), device=dev, dtype=torch.uint8)
 
+    if has_dist:
+        dist_out: torch.Tensor | None = torch.empty((B, eff_t, 1, H, W), device=dev, dtype=torch.bool)
+        disto_u8 = dist_out.view(torch.uint8)
+    else:
+        dist_out = None
+        disto_u8 = torch.empty((1,), device=dev, dtype=torch.uint8)
+
     BLOCK_P = 512
     grid = (triton.cdiv(H * W, BLOCK_P), B * eff_t)
     _synth_t16_fused_pixel_kernel[grid](
-        fa, ma, igna_u8,
+        fa, ma, igna_u8, dista_u8,
         fb, mb,
-        frames_out, masks_out, igno_u8,
+        frames_out, masks_out, igno_u8, disto_u8,
         op_i32, fp_tbl,
         pre_area, post_area,
         B, T_in, T_b, eff_t, H, W,
         HAS_IGN=has_ign,
+        HAS_DIST=has_dist,
         BLOCK_P=BLOCK_P,
         num_warps=4,
     )
@@ -1226,6 +1282,7 @@ def _synthesize_triton_cuda(
             sample_weights=batch_a.sample_weights,
             dataset_ids=batch_a.dataset_ids,
             is_pad=batch_a.is_pad,
+            distractor_mask=dist_out,
         )
 
     present_out = torch.empty((B, eff_t), device=dev, dtype=torch.bool)
@@ -1261,6 +1318,7 @@ def _synthesize_triton_cuda(
         sample_weights=batch_a.sample_weights,
         dataset_ids=batch_a.dataset_ids,
         is_pad=batch_a.is_pad,
+        distractor_mask=dist_out,
     )
     meta = SyntheticT16Metadata(
         mode_ids=mode_ids,
@@ -1284,12 +1342,13 @@ def _apply_progressive_affine_drift(
     frames: torch.Tensor,
     masks: torch.Tensor,
     ignore: torch.Tensor | None,
+    distractor: torch.Tensor | None = None,
     *,
     max_scale_delta: float = 0.06,
     max_shift: float = 0.04,
     max_lum_delta: float = 0.04,
     generator: torch.Generator | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     B, K, C, H, W = frames.shape
     dev = frames.device
     f_dtype = frames.dtype
@@ -1330,7 +1389,7 @@ def _apply_progressive_affine_drift(
     m_warp = (m_warp > 0.5).to(dtype=masks.dtype)
 
     if ignore is not None:
-        ign_warp = (
+        ign_warp: torch.Tensor | None = (
             F.grid_sample(
                 ignore.reshape(B * K, 1, H, W).float(),
                 grid_f32,
@@ -1343,7 +1402,21 @@ def _apply_progressive_affine_drift(
     else:
         ign_warp = None
 
-    return f_warp, m_warp, ign_warp
+    if distractor is not None:
+        dist_warp: torch.Tensor | None = (
+            F.grid_sample(
+                distractor.reshape(B * K, 1, H, W).float(),
+                grid_f32,
+                mode="nearest",
+                padding_mode="zeros",
+                align_corners=False,
+            ).reshape(B, K, 1, H, W)
+            > 0.5
+        )
+    else:
+        dist_warp = None
+
+    return f_warp, m_warp, ign_warp, dist_warp
 
 
 def _sweep_donor_crossing(
@@ -1352,12 +1425,14 @@ def _sweep_donor_crossing(
     donor_frames: torch.Tensor,
     donor_masks: torch.Tensor,
     *,
+    ignore: torch.Tensor | None = None,
+    distractor: torch.Tensor | None = None,
     max_shift: float = 0.45,
     scale_min: float = 0.85,
     scale_max: float = 1.25,
     center_on_target: bool = False,
     generator: torch.Generator | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     B, K, C, H, W = frames.shape
     dev = frames.device
     f_dtype = frames.dtype
@@ -1412,15 +1487,18 @@ def _sweep_donor_crossing(
     ).reshape(B, K, 1, H, W).clamp(0.0, 1.0)
     f_out = (frames.float() * (1.0 - dm_w) + df_w * dm_w).to(dtype=f_dtype)
 
+    donor_cov = dm_w > 0.5
     pre_area = masks.sum(dim=(2, 3, 4))
-    m_out = torch.where(dm_w > 0.5, torch.zeros_like(masks), masks)
+    m_out = torch.where(donor_cov, torch.zeros_like(masks), masks)
+    ign_out = torch.where(donor_cov, torch.zeros_like(ignore), ignore) if ignore is not None else None
+    dist_out = torch.where(donor_cov, torch.zeros_like(distractor), distractor) if distractor is not None else None
     post_area = m_out.sum(dim=(2, 3, 4))
     coverage = torch.where(
         pre_area > 0.5,
         ((pre_area - post_area) / pre_area.clamp_min(1.0)).clamp(0.0, 1.0),
         torch.zeros_like(pre_area),
     )
-    return f_out, m_out, coverage
+    return f_out, m_out, coverage, ign_out, dist_out
 
 
 def _build_3way_gap_frames(
@@ -1429,15 +1507,19 @@ def _build_3way_gap_frames(
     donor_frames: torch.Tensor,
     donor_masks: torch.Tensor,
     *,
+    src_ignore: torch.Tensor | None = None,
+    src_distractor: torch.Tensor | None = None,
     p_cutaway: float,
     p_pan_out: float,
     generator: torch.Generator | None = None,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor]:
     B, G, C, H, W = src_frames.shape
     dev = src_frames.device
     f_dtype = src_frames.dtype
 
     f_cut = donor_frames
+    m_cut = torch.zeros_like(src_masks)
+
     sgn_x = torch.where(
         torch.rand((B, 1), device=dev, generator=generator) < 0.5,
         torch.full((B, 1), 0.92, device=dev),
@@ -1461,6 +1543,17 @@ def _build_3way_gap_frames(
         padding_mode="border",
         align_corners=False,
     ).reshape(B, G, C, H, W).to(dtype=f_dtype)
+    # [ASTRA-P1-12] Warp M_A, ignore, and distractor with exact same affine pan grid as RGB!
+    m_pan = (
+        F.grid_sample(
+            src_masks.reshape(B * G, 1, H, W).float(),
+            grid_pan,
+            mode="nearest",
+            padding_mode="zeros",
+            align_corners=False,
+        ).reshape(B, G, 1, H, W)
+        > 0.5
+    ).to(dtype=src_masks.dtype)
 
     m_dil = F.max_pool2d(src_masks.reshape(B * G, 1, H, W).float(), kernel_size=15, stride=1, padding=7)
     alpha_occ = F.avg_pool2d(m_dil, kernel_size=5, stride=1, padding=2).reshape(B, G, 1, H, W)
@@ -1468,11 +1561,66 @@ def _build_3way_gap_frames(
         src_frames * (1.0 - alpha_occ.to(dtype=f_dtype))
         + donor_frames.flip(dims=(-1,)) * alpha_occ.to(dtype=f_dtype)
     )
+    m_patch = torch.zeros_like(src_masks)
 
     u_style = torch.rand((B,), device=dev, generator=generator)
     is_cut = (u_style < p_cutaway).view(B, 1, 1, 1, 1)
     is_pan = ((u_style >= p_cutaway) & (u_style < (p_cutaway + p_pan_out))).view(B, 1, 1, 1, 1)
-    return torch.where(is_cut, f_cut, torch.where(is_pan, f_pan, f_patch))
+
+    gap_f = torch.where(is_cut, f_cut, torch.where(is_pan, f_pan, f_patch))
+    gap_m = torch.where(is_cut, m_cut, torch.where(is_pan, m_pan, m_patch))
+
+    outside_patch = alpha_occ <= 0.5
+    if src_ignore is not None:
+        ign_cut = torch.zeros_like(src_ignore)
+        ign_pan = (
+            F.grid_sample(
+                src_ignore.reshape(B * G, 1, H, W).float(),
+                grid_pan,
+                mode="nearest",
+                padding_mode="zeros",
+                align_corners=False,
+            ).reshape(B, G, 1, H, W)
+            > 0.5
+        )
+        # [ASTRA-P2-15] Preserve ignore_mask everywhere outside the local patch occluder!
+        ign_patch = src_ignore & outside_patch
+        gap_ign: torch.Tensor | None = torch.where(is_cut, ign_cut, torch.where(is_pan, ign_pan, ign_patch))
+    else:
+        gap_ign = None
+
+    if src_distractor is not None:
+        dist_cut = torch.zeros_like(src_distractor)
+        dist_pan = (
+            F.grid_sample(
+                src_distractor.reshape(B * G, 1, H, W).float(),
+                grid_pan,
+                mode="nearest",
+                padding_mode="zeros",
+                align_corners=False,
+            ).reshape(B, G, 1, H, W)
+            > 0.5
+        )
+        dist_patch = src_distractor & outside_patch
+        gap_dist: torch.Tensor | None = torch.where(is_cut, dist_cut, torch.where(is_pan, dist_pan, dist_patch))
+    else:
+        gap_dist = None
+
+    src_area = src_masks.sum(dim=(2, 3, 4))
+    pan_area = m_pan.sum(dim=(2, 3, 4))
+    cov_pan = torch.where(
+        pan_area <= 0.5,
+        torch.ones_like(pan_area),
+        torch.where(
+            src_area > 0.5,
+            ((src_area - pan_area) / src_area.clamp_min(1.0)).clamp(0.0, 1.0),
+            torch.zeros_like(pan_area),
+        ),
+    )
+    ones_cov = torch.ones((B, G), device=dev, dtype=torch.float32)
+    is_pan_2d = is_pan.view(B, 1)
+    gap_cov = torch.where(is_pan_2d, cov_pan, ones_cov)
+    return gap_f, gap_m, gap_ign, gap_dist, gap_cov
 
 
 def _synthesize_pytorch_ref(
@@ -1495,10 +1643,12 @@ def _synthesize_pytorch_ref(
     f_a_rev = batch_a.frames.flip(1)
     m_a_rev = batch_a.target_masks.flip(1)
     ign_a_rev = batch_a.ignore_pixel_mask.flip(1) if batch_a.ignore_pixel_mask is not None else None
-    f_drift, m_drift, ign_drift = _apply_progressive_affine_drift(
+    dist_a_rev = batch_a.distractor_mask.flip(1) if batch_a.distractor_mask is not None else None
+    f_drift, m_drift, ign_drift, dist_drift = _apply_progressive_affine_drift(
         f_a_rev,
         m_a_rev,
         ign_a_rev,
+        dist_a_rev,
         max_scale_delta=cfg.max_scale_delta,
         max_shift=cfg.max_shift,
         max_lum_delta=cfg.max_lum_delta,
@@ -1521,6 +1671,11 @@ def _synthesize_pytorch_ref(
         if ign_drift is not None
         else (torch.zeros((B, T_in, 1, H, W), device=dev, dtype=torch.bool) if has_ign else None)
     )
+
+    has_dist = batch_a.distractor_mask is not None
+    dist_a = batch_a.distractor_mask if has_dist else None
+    dist_zero_1 = torch.zeros((B, 1, 1, H, W), device=dev, dtype=torch.bool) if has_dist else None
+    dist_d_eff = dist_drift if has_dist else None
 
     u_mode = torch.rand((B,), device=dev, generator=generator)
     if cfg.force_mode is not None:
@@ -1548,44 +1703,48 @@ def _synthesize_pytorch_ref(
 
         gap1_src_idx = _idx([3, 3, 4])
         gap2_src_idx = _idx([7, 6])
-        gap1_f = _build_3way_gap_frames(
+        gap1_f, gap1_m, gap1_ign, gap1_dist, gap1_cov = _build_3way_gap_frames(
             batch_a.frames.index_select(1, gap1_src_idx),
             batch_a.target_masks.index_select(1, gap1_src_idx),
             donor.frames.index_select(1, _idx([0, 1, 2])),
             donor.target_masks.index_select(1, _idx([0, 1, 2])),
+            src_ignore=ign_a.index_select(1, gap1_src_idx) if ign_a is not None else None,
+            src_distractor=dist_a.index_select(1, gap1_src_idx) if dist_a is not None else None,
             p_cutaway=p_cut,
             p_pan_out=p_pan,
             generator=generator,
         )
-        gap2_f = _build_3way_gap_frames(
+        gap2_f, gap2_m, gap2_ign, gap2_dist, gap2_cov = _build_3way_gap_frames(
             batch_a.frames.index_select(1, gap2_src_idx),
             batch_a.target_masks.index_select(1, gap2_src_idx),
             donor.frames.index_select(1, _idx([3, 4])),
             donor.target_masks.index_select(1, _idx([3, 4])),
+            src_ignore=ign_a.index_select(1, gap2_src_idx) if ign_a is not None else None,
+            src_distractor=dist_a.index_select(1, gap2_src_idx) if dist_a is not None else None,
             p_cutaway=p_cut,
             p_pan_out=p_pan,
             generator=generator,
         )
         idx_d654 = _drift_idx([6, 5, 4])
-        tail_f, tail_m, tail_cov = _sweep_donor_crossing(
+        tail_f, tail_m, tail_cov, tail_ign, tail_dist = _sweep_donor_crossing(
             f_drift.index_select(1, idx_d654),
             m_drift.index_select(1, idx_d654),
             donor.frames.index_select(1, _idx([5, 6, 7])),
             donor.target_masks.index_select(1, _idx([5, 6, 7])),
+            ignore=ign_d_eff.index_select(1, idx_d654) if ign_d_eff is not None else None,
+            distractor=dist_d_eff.index_select(1, idx_d654) if dist_d_eff is not None else None,
             max_shift=cfg.crossing_max_shift,
             scale_min=cfg.crossing_scale_min,
             scale_max=cfg.crossing_scale_max,
             center_on_target=False,
             generator=generator,
         )
-        z_m3 = torch.zeros((B, 3, 1, H, W), device=dev, dtype=batch_a.target_masks.dtype)
-        z_m2 = torch.zeros((B, 2, 1, H, W), device=dev, dtype=batch_a.target_masks.dtype)
         f_m0 = torch.cat(
             [batch_a.frames.index_select(1, idx_a03), gap1_f, batch_a.frames.index_select(1, idx_a47), gap2_f, tail_f],
             dim=1,
         )
         m_m0 = torch.cat(
-            [batch_a.target_masks.index_select(1, idx_a03), z_m3, batch_a.target_masks.index_select(1, idx_a47), z_m2, tail_m],
+            [batch_a.target_masks.index_select(1, idx_a03), gap1_m, batch_a.target_masks.index_select(1, idx_a47), gap2_m, tail_m],
             dim=1,
         )
         v_m0 = torch.cat(
@@ -1599,13 +1758,14 @@ def _synthesize_pytorch_ref(
             dim=1,
         )
         occ_m0 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
-        occ_m0[:, 4:7] = True
-        occ_m0[:, 11:13] = True
+        occ_m0[:, 4:7] = gap1_m.sum(dim=(2, 3, 4)) <= 0.5
+        occ_m0[:, 11:13] = gap2_m.sum(dim=(2, 3, 4)) <= 0.5
+        occ_m0[:, 13:16] = (tail_m.sum(dim=(2, 3, 4)) <= 0.5) & (m_drift.index_select(1, idx_d654).sum(dim=(2, 3, 4)) > 0.5)
         cross_m0 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
         cross_m0[:, 13:16] = True
         cov_m0 = torch.zeros((B, 16), device=dev, dtype=torch.float32)
-        cov_m0[:, 4:7] = 1.0
-        cov_m0[:, 11:13] = 1.0
+        cov_m0[:, 4:7] = gap1_cov
+        cov_m0[:, 11:13] = gap2_cov
         cov_m0[:, 13:16] = tail_cov
 
         f_m3 = torch.cat([batch_a.frames.index_select(1, idx_a_all), f_drift.index_select(1, idx_d_rev)], dim=1)
@@ -1621,11 +1781,28 @@ def _synthesize_pytorch_ref(
         cross_m3 = torch.zeros((B, 16), device=dev, dtype=torch.bool)
         cov_m3 = torch.zeros((B, 16), device=dev, dtype=torch.float32)
 
-        sw_f, sw_m, sw_cov = _sweep_donor_crossing(
+        if has_ign:
+            assert ign_a is not None and ign_zero_1 is not None and ign_d_eff is not None
+            ign_m3: torch.Tensor | None = torch.cat(
+                [ign_a.index_select(1, idx_a_all), ign_d_eff.index_select(1, idx_d_rev)], dim=1
+            )
+        else:
+            ign_m3 = None
+        if has_dist:
+            assert dist_a is not None and dist_zero_1 is not None and dist_d_eff is not None
+            dist_m3: torch.Tensor | None = torch.cat(
+                [dist_a.index_select(1, idx_a_all), dist_d_eff.index_select(1, idx_d_rev)], dim=1
+            )
+        else:
+            dist_m3 = None
+
+        sw_f, sw_m, sw_cov, sw_ign, sw_dist = _sweep_donor_crossing(
             f_m3[:, 6:12],
             m_m3[:, 6:12],
             donor.frames.index_select(1, _idx([0, 1, 2, 3, 4, 5])),
             donor.target_masks.index_select(1, _idx([0, 1, 2, 3, 4, 5])),
+            ignore=ign_m3[:, 6:12] if ign_m3 is not None else None,
+            distractor=dist_m3[:, 6:12] if dist_m3 is not None else None,
             max_shift=cfg.crossing_max_shift,
             scale_min=cfg.crossing_scale_min,
             scale_max=cfg.crossing_scale_max,
@@ -1664,15 +1841,35 @@ def _synthesize_pytorch_ref(
 
         if has_ign:
             assert ign_a is not None and ign_zero_1 is not None and ign_d_eff is not None
-            ign_m0 = torch.cat(
-                [ign_a.index_select(1, idx_a03), ign_zero_1.expand(B, 3, 1, H, W), ign_a.index_select(1, idx_a47), ign_zero_1.expand(B, 2, 1, H, W), ign_d_eff.index_select(1, idx_d654)],
+            assert gap1_ign is not None and gap2_ign is not None and tail_ign is not None
+            assert ign_m3 is not None and sw_ign is not None
+            ign_m0: torch.Tensor | None = torch.cat(
+                [ign_a.index_select(1, idx_a03), gap1_ign, ign_a.index_select(1, idx_a47), gap2_ign, tail_ign],
                 dim=1,
             )
-            ign_m3 = torch.cat([ign_a.index_select(1, idx_a_all), ign_d_eff.index_select(1, idx_d_rev)], dim=1)
-            ign_m1 = ign_m3
-            ign_m2 = torch.cat([ign_a.index_select(1, idx_a_all), ign_zero_1.expand(B, 4, 1, H, W), ign_d_eff.index_select(1, idx_d47)], dim=1)
+            ign_m1: torch.Tensor | None = torch.cat([ign_m3[:, :6], sw_ign, ign_m3[:, 12:]], dim=1)
+            ign_m2: torch.Tensor | None = torch.cat(
+                [ign_a.index_select(1, idx_a_all), ign_zero_1.expand(B, 4, 1, H, W), ign_d_eff.index_select(1, idx_d47)],
+                dim=1,
+            )
         else:
             ign_m0 = ign_m1 = ign_m2 = ign_m3 = None
+
+        if has_dist:
+            assert dist_a is not None and dist_zero_1 is not None and dist_d_eff is not None
+            assert gap1_dist is not None and gap2_dist is not None and tail_dist is not None
+            assert dist_m3 is not None and sw_dist is not None
+            dist_m0: torch.Tensor | None = torch.cat(
+                [dist_a.index_select(1, idx_a03), gap1_dist, dist_a.index_select(1, idx_a47), gap2_dist, tail_dist],
+                dim=1,
+            )
+            dist_m1: torch.Tensor | None = torch.cat([dist_m3[:, :6], sw_dist, dist_m3[:, 12:]], dim=1)
+            dist_m2: torch.Tensor | None = torch.cat(
+                [dist_a.index_select(1, idx_a_all), dist_zero_1.expand(B, 4, 1, H, W), dist_d_eff.index_select(1, idx_d47)],
+                dim=1,
+            )
+        else:
+            dist_m0 = dist_m1 = dist_m2 = dist_m3 = None
     else:
         gap1 = max(2, eff_t // 6)
         gap2 = max(1, eff_t // 8)
@@ -1712,11 +1909,40 @@ def _synthesize_pytorch_ref(
         cross_m3 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
         cov_m3 = torch.zeros((B, eff_t), device=dev, dtype=torch.float32)
 
+        if has_ign:
+            assert ign_a is not None and ign_zero_1 is not None and ign_d_eff is not None
+            ign_m3 = (
+                torch.cat([ign_a.index_select(1, idx_fwd), ign_d_eff.index_select(1, idx_bwd)], dim=1)
+                if n_bwd > 0
+                else ign_a.index_select(1, idx_fwd)
+            )[:, :eff_t]
+            ign_m0 = torch.cat(
+                [ign_a.index_select(1, idx_pre), ign_zero_1.expand(B, gap1, 1, H, W), ign_a.index_select(1, idx_mid), ign_zero_1.expand(B, gap2, 1, H, W), ign_d_eff.index_select(1, idx_tail)],
+                dim=1,
+            )[:, :eff_t]
+        else:
+            ign_m0 = ign_m3 = None
+        if has_dist:
+            assert dist_a is not None and dist_zero_1 is not None and dist_d_eff is not None
+            dist_m3 = (
+                torch.cat([dist_a.index_select(1, idx_fwd), dist_d_eff.index_select(1, idx_bwd)], dim=1)
+                if n_bwd > 0
+                else dist_a.index_select(1, idx_fwd)
+            )[:, :eff_t]
+            dist_m0 = torch.cat(
+                [dist_a.index_select(1, idx_pre), dist_zero_1.expand(B, gap1, 1, H, W), dist_a.index_select(1, idx_mid), dist_zero_1.expand(B, gap2, 1, H, W), dist_d_eff.index_select(1, idx_tail)],
+                dim=1,
+            )[:, :eff_t]
+        else:
+            dist_m0 = dist_m3 = None
+
         c_lo = max(1, eff_t // 3)
         c_hi = min(eff_t, c_lo + max(2, eff_t // 3))
         c_k = c_hi - c_lo
-        sw_f, sw_m, sw_cov = _sweep_donor_crossing(
+        sw_f, sw_m, sw_cov, sw_ign, sw_dist = _sweep_donor_crossing(
             f_m3[:, c_lo:c_hi], m_m3[:, c_lo:c_hi], donor.frames.index_select(1, _idx(list(range(c_k)))), donor.target_masks.index_select(1, _idx(list(range(c_k)))),
+            ignore=ign_m3[:, c_lo:c_hi] if ign_m3 is not None else None,
+            distractor=dist_m3[:, c_lo:c_hi] if dist_m3 is not None else None,
             max_shift=cfg.crossing_max_shift, center_on_target=True, generator=generator,
         )
         f_m1 = torch.cat([f_m3[:, :c_lo], sw_f, f_m3[:, c_hi:]], dim=1)
@@ -1741,7 +1967,21 @@ def _synthesize_pytorch_ref(
         occ_m2[:, cut_pre : min(eff_t, cut_pre + cut_len)] = True
         cross_m2 = torch.zeros((B, eff_t), device=dev, dtype=torch.bool)
         cov_m2 = occ_m2.to(torch.float32)
-        ign_m0 = ign_m1 = ign_m2 = ign_m3 = torch.zeros((B, eff_t, 1, H, W), device=dev, dtype=torch.bool) if has_ign else None
+
+        if has_ign:
+            assert ign_a is not None and ign_zero_1 is not None and ign_d_eff is not None
+            assert ign_m3 is not None and sw_ign is not None
+            ign_m1 = torch.cat([ign_m3[:, :c_lo], sw_ign, ign_m3[:, c_hi:]], dim=1)
+            ign_m2 = torch.cat([ign_a.index_select(1, idx_cp), ign_zero_1.expand(B, cut_len, 1, H, W), ign_d_eff.index_select(1, idx_cr)], dim=1)[:, :eff_t]
+        else:
+            ign_m1 = ign_m2 = None
+        if has_dist:
+            assert dist_a is not None and dist_zero_1 is not None and dist_d_eff is not None
+            assert dist_m3 is not None and sw_dist is not None
+            dist_m1 = torch.cat([dist_m3[:, :c_lo], sw_dist, dist_m3[:, c_hi:]], dim=1)
+            dist_m2 = torch.cat([dist_a.index_select(1, idx_cp), dist_zero_1.expand(B, cut_len, 1, H, W), dist_d_eff.index_select(1, idx_cr)], dim=1)[:, :eff_t]
+        else:
+            dist_m1 = dist_m2 = None
 
     def _sel5(t0: torch.Tensor, t1: torch.Tensor, t2: torch.Tensor, t3: torch.Tensor) -> torch.Tensor:
         m0 = (mode_ids == MODE_DOUBLE_OCC_REAPPEAR).view(B, 1, 1, 1, 1)
@@ -1760,6 +2000,7 @@ def _synthesize_pytorch_ref(
     valid_out = _sel2(v_m0, v_m1, v_m2, v_m3)
     valid_out[:, 0] = True
     ign_out = _sel5(ign_m0, ign_m1, ign_m2, ign_m3) if (has_ign and ign_m0 is not None and ign_m1 is not None and ign_m2 is not None and ign_m3 is not None) else None
+    dist_out = _sel5(dist_m0, dist_m1, dist_m2, dist_m3) if (has_dist and dist_m0 is not None and dist_m1 is not None and dist_m2 is not None and dist_m3 is not None) else None
     present_out = masks_out.sum(dim=(2, 3, 4)) > 0.5
 
     batch_out = VOSBatch(
@@ -1772,6 +2013,7 @@ def _synthesize_pytorch_ref(
         sample_weights=batch_a.sample_weights,
         dataset_ids=batch_a.dataset_ids,
         is_pad=batch_a.is_pad,
+        distractor_mask=dist_out.contiguous() if dist_out is not None else None,
     )
     if not return_metadata:
         return batch_out

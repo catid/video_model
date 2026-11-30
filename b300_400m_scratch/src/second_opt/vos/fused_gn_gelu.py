@@ -118,6 +118,50 @@ def _choose_split_hw(HW: int, BLOCK_HW: int, n_active: int = 32) -> int:
     return 32
 
 
+_D3_L2_CHUNK_GN_ENABLED: bool = False
+_D3_SM_COUNT_CACHE: dict[int, int] = {}
+
+
+def set_d3_l2_chunk_gn_enabled(enabled: bool) -> bool:
+    """Toggle D3 single-launch persistent L2-resident `N_WAVE=4` `fused_gn_gelu` dispatch."""
+    global _D3_L2_CHUNK_GN_ENABLED
+    _D3_L2_CHUNK_GN_ENABLED = bool(enabled)
+    return _D3_L2_CHUNK_GN_ENABLED
+
+
+def is_d3_l2_chunk_gn_enabled() -> bool:
+    """Return True iff D3 persistent L2-resident `fused_gn_gelu` dispatch is active."""
+    return bool(_D3_L2_CHUNK_GN_ENABLED)
+
+
+def _get_sm_count_d3(device: torch.device) -> int:
+    idx = 0 if device.index is None else int(device.index)
+    val = _D3_SM_COUNT_CACHE.get(idx)
+    if val is None:
+        val = int(torch.cuda.get_device_properties(device).multi_processor_count)
+        _D3_SM_COUNT_CACHE[idx] = val
+    return val
+
+
+def _can_use_d3_l2_gn(N: int, C: int, H: int, W: int) -> bool:
+    """Trigger D3 persistent L2-resident GN on large spatial frames (`HW >= 16384, N >= 8, C <= 128`)."""
+    return (H * W) >= 16384 and N >= 8 and 1 <= C <= 128
+
+
+def _choose_d3_l2_block_hw(BLOCK_C: int, gelu_mode: int = 1) -> int:
+    """Choose persistent L2 tile height guaranteeing `0` register spills across `C <= 128` & all GELU modes."""
+    return 16 if (BLOCK_C >= 128 or int(gelu_mode) == _GELU_TANH) else 32
+
+
+def _choose_d3_l2_split_hw(HW: int, BLOCK_HW: int, N_WAVE: int, sm_count: int) -> int:
+    """Choose SM-balanced deadlock-free `SPLIT_HW` keeping `N_WAVE` frames L2-resident."""
+    total_tiles = (HW + BLOCK_HW - 1) // BLOCK_HW
+    # Target 2 CTAs/SM (`2 * sm_count` total CTAs -> `SPLIT_HW = 74` on 148-SM B300 for `N_WAVE=4`,
+    # 100% co-resident with `regs <= 192, num_warps=4`, zero tail-SM imbalance!).
+    target = (sm_count * 2) // max(N_WAVE, 1)
+    return max(4, min(target, total_tiles, 128))
+
+
 def _choose_gn_n_chunk(N: int, HW: int, C: int, elem_bytes: int, *, is_bwd: bool, extra_tensors: int = 0) -> int:
     """Choose frame chunk size balancing B300 L2 locality against eager Triton dispatch overhead."""
     if N <= 16 or HW < 32768:
@@ -148,11 +192,59 @@ if _HAS_TRITON:
         return tl.where(neg, -t_pos, t_pos)
 
     @triton.jit
+    def _rcp_approx_f32(x):
+        """1-cycle Blackwell SFU reciprocal (`max_abs < 5e-7` in fast rational GELU, eliminates full IEEE div stall)."""
+        return tl.inline_asm_elementwise(
+            asm="rcp.approx.ftz.f32 $0, $1;",
+            constraints="=f,f",
+            args=[x],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+
+    @triton.jit
+    def _d3_ld_acquire_u32(ptr):
+        """Read-only GPU-scope acquire load (zero L2 atomic RMW contention during persistent wave spin-wait)."""
+        return tl.inline_asm_elementwise(
+            asm="ld.acquire.gpu.global.u32 $0, [$1];",
+            constraints="=r,l",
+            args=[ptr],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+    @triton.jit
+    def _d3_st_release_u32(ptr, val):
+        """GPU-scope release store publishing per-frame GroupNorm stats to waiting CTAs."""
+        tl.inline_asm_elementwise(
+            asm="st.release.gpu.global.u32 [$1], $2; mov.u32 $0, 0;",
+            constraints="=r,l,r",
+            args=[ptr, val],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+    @triton.jit
+    def _d3_nanosleep_64(dummy):
+        """Hardware 64ns warp sleep yielding SM issue slots to peer CTAs during spin-wait."""
+        return tl.inline_asm_elementwise(
+            asm="nanosleep.u32 64; mov.u32 $0, $1;",
+            constraints="=r,r",
+            args=[dummy],
+            dtype=tl.int32,
+            is_pure=False,
+            pack=1,
+        )
+
+    @triton.jit
     def _fast_gelu_exact_fwd_f32(z):
-        """Fast rational exact GELU (`max_abs < 1.5e-7` vs FP32 `erf`, 1 `ex2` + 5 FMAs, 0 SFU `erf` stall)."""
+        """Fast rational exact GELU (`max_abs < 5e-7` vs FP32 `erf`, 1 `ex2` + 1 `rcp` + 5 FMAs, 0 IEEE div stall)."""
         e = tl.math.exp2((-0.5 * 1.4426950408889634) * (z * z))
         au = tl.abs(z) * 0.7071067811865476
-        t = 1.0 / (1.0 + 0.3275911 * au)
+        t = _rcp_approx_f32(1.0 + 0.3275911 * au)
         poly = (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t)
         pe = 0.5 * poly * e
         cdf = tl.where(z >= 0.0, 1.0 - pe, pe)
@@ -160,10 +252,10 @@ if _HAS_TRITON:
 
     @triton.jit
     def _fast_gelu_exact_bwd_f32(z):
-        """Fast rational exact GELU' reusing single `exp(-0.5 * z^2)` for BOTH `cdf` and `pdf` (`max_abs < 2e-7`)."""
+        """Fast rational exact GELU' reusing single `exp(-0.5 * z^2)` + `rcp.approx` (`max_abs < 3e-7`)."""
         e = tl.math.exp2((-0.5 * 1.4426950408889634) * (z * z))
         au = tl.abs(z) * 0.7071067811865476
-        t = 1.0 / (1.0 + 0.3275911 * au)
+        t = _rcp_approx_f32(1.0 + 0.3275911 * au)
         poly = (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t)
         pe = 0.5 * poly * e
         cdf = tl.where(z >= 0.0, 1.0 - pe, pe)
@@ -172,10 +264,10 @@ if _HAS_TRITON:
 
     @triton.jit
     def _fast_gelu_exact_fwd_bwd_f32(z):
-        """Simultaneous fast rational exact `(gelu(z), gelu'(z))` sharing one `ex2` and `cdf`."""
+        """Simultaneous fast rational exact `(gelu(z), gelu'(z))` sharing one `ex2`, `rcp.approx`, and `cdf`."""
         e = tl.math.exp2((-0.5 * 1.4426950408889634) * (z * z))
         au = tl.abs(z) * 0.7071067811865476
-        t = 1.0 / (1.0 + 0.3275911 * au)
+        t = _rcp_approx_f32(1.0 + 0.3275911 * au)
         poly = (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t)
         pe = 0.5 * poly * e
         cdf = tl.where(z >= 0.0, 1.0 - pe, pe)
@@ -609,6 +701,386 @@ if _HAS_TRITON:
         else:
             tl.store(dx_n_ptr + offs, dx, mask=mask2d, eviction_policy="evict_last")
 
+    # =========================================================================
+    # 1b. Gen 10A D3: Single-Launch Persistent L2-Resident N_WAVE=4 GN (+ GELU)
+    # =========================================================================
+
+    @triton.jit
+    def _nhwc_gn_l2_persistent_fwd_kernel(
+        x_ptr,          # [N, HW, C] contiguous NHWC
+        w_ptr,          # [C]
+        b_ptr,          # [C]
+        y_ptr,          # [N, HW, C] contiguous NHWC (out_dtype)
+        mean_out_ptr,   # [N, G] float32
+        rstd_out_ptr,   # [N, G] float32
+        part_cnt_ptr,   # [N, SPLIT_HW] float32
+        part_mean_ptr,  # [N, SPLIT_HW, C] float32
+        part_m2_ptr,    # [N, SPLIT_HW, C] float32
+        done_cnt_ptr,   # [N] zero-init int32
+        ready_flag_ptr, # [N] zero-init int32
+        N, HW, C, G, C_PER_G, eps,
+        HAS_WEIGHT: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        GELU_MODE: tl.constexpr,
+        N_WAVE: tl.constexpr,
+        SPLIT_HW: tl.constexpr,
+        SPLIT_PAD: tl.constexpr,
+        D_PAD: tl.constexpr,
+        BLOCK_HW: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Single-launch persistent L2-resident exact Welford GroupNorm (+ GELU) keeping `N_WAVE` frames hot in L2."""
+        pid = tl.program_id(0).to(tl.int32)
+        slot_n = pid // SPLIT_HW
+        pid_s = pid % SPLIT_HW
+
+        N64 = tl.full((), N, tl.int64)
+        HW64 = tl.full((), HW, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        G64 = tl.full((), G, tl.int64)
+        cpg64 = tl.full((), C_PER_G, tl.int64)
+
+        c_offs = tl.arange(0, BLOCK_C)
+        c_mask = c_offs < C
+        c_offs64 = c_offs.to(tl.int64)
+        g_offs = tl.minimum(c_offs // C_PER_G, G - 1).to(tl.int64)
+
+        if HAS_WEIGHT:
+            w_c = tl.load(w_ptr + c_offs64, mask=c_mask, other=1.0).to(tl.float32)
+        if HAS_BIAS:
+            b_c = tl.load(b_ptr + c_offs64, mask=c_mask, other=0.0).to(tl.float32)
+
+        total_tiles = tl.cdiv(HW, BLOCK_HW)
+        tiles_per_s = tl.cdiv(total_tiles, SPLIT_HW)
+        t_start = pid_s * tiles_per_s
+        t_end = tl.minimum(t_start + tiles_per_s, total_tiles)
+
+        s_offs = tl.arange(0, SPLIT_PAD).to(tl.int64)
+        d_offs = tl.arange(0, D_PAD).to(tl.int64)
+        s_mask = s_offs < SPLIT_HW
+        d_mask = d_offs < C_PER_G
+
+        n_waves = tl.cdiv(N, N_WAVE)
+        for wave in range(0, n_waves):
+            n = (wave * N_WAVE + slot_n).to(tl.int64)
+            if n < N64:
+                x_base_ptr = x_ptr + n * HW64 * C64
+                y_base_ptr = y_ptr + n * HW64 * C64
+
+                # Pass 1: anchor-shifted Block-Welford over this CTA's HW slice (pin x[n] in 128 MB L2!)
+                cnt = tl.full((), 0.0, tl.float32)
+                sum_s = tl.zeros((BLOCK_C,), dtype=tl.float32)
+                sum_sq = tl.zeros((BLOCK_C,), dtype=tl.float32)
+                shift_c = tl.load(x_base_ptr + c_offs64, mask=c_mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+
+                for ti in range(t_start, t_end):
+                    hw_offs = ti * BLOCK_HW + tl.arange(0, BLOCK_HW)
+                    hw_mask = hw_offs < HW
+                    t_cnt = tl.sum(hw_mask.to(tl.float32), axis=0)
+                    if t_cnt > 0.0:
+                        offs = hw_offs[:, None] * C + c_offs[None, :]
+                        xf = tl.load(
+                            x_base_ptr + offs,
+                            mask=hw_mask[:, None] & c_mask[None, :],
+                            other=0.0,
+                            eviction_policy="evict_last",
+                        ).to(tl.float32)
+                        xf_s = tl.where(hw_mask[:, None], xf - shift_c[None, :], 0.0)
+                        sum_s += tl.sum(xf_s, axis=0)
+                        sum_sq += tl.sum(xf_s * xf_s, axis=0)
+                        cnt += t_cnt
+
+                mean_s = sum_s / tl.maximum(cnt, 1.0)
+                mean_c_p = shift_c + mean_s
+                m2_c_p = tl.maximum(sum_sq - sum_s * mean_s, 0.0)
+
+                ns_idx = n * SPLIT_HW + pid_s.to(tl.int64)
+                tl.store(part_cnt_ptr + ns_idx, cnt)
+                out_base = ns_idx * C64 + c_offs64
+                tl.store(part_mean_ptr + out_base, mean_c_p, mask=c_mask)
+                tl.store(part_m2_ptr + out_base, m2_c_p, mask=c_mask)
+
+                # CTA barrier -> release partials & acquire peer partials -> deterministic merge
+                tl.debug_barrier()
+                prev = tl.atomic_add(done_cnt_ptr + n, 1, sem="acq_rel", scope="gpu")
+                if prev == SPLIT_HW - 1:
+                    ns_offs = n * SPLIT_HW + s_offs
+                    cnt_s = tl.load(part_cnt_ptr + ns_offs, mask=s_mask, other=0.0, cache_modifier=".cg")
+                    valid_sd = (cnt_s[:, None] > 0.0) & d_mask[None, :]
+                    cnt_sd = tl.where(valid_sd, cnt_s[:, None], 0.0)
+                    tot_cnt = tl.sum(cnt_sd)
+                    inv_tot = 1.0 / tl.maximum(tot_cnt, 1.0)
+
+                    for g in range(0, G):
+                        g64 = tl.full((), g, tl.int64)
+                        c_start = g64 * cpg64
+                        ptrs = ns_offs[:, None] * C64 + (c_start + d_offs[None, :])
+                        m_sd = tl.load(part_mean_ptr + ptrs, mask=valid_sd, other=0.0, cache_modifier=".cg")
+                        v_sd = tl.load(part_m2_ptr + ptrs, mask=valid_sd, other=0.0, cache_modifier=".cg")
+                        anchor = tl.load(part_mean_ptr + (n * SPLIT_HW) * C64 + c_start, cache_modifier=".cg")
+                        m_shift = tl.where(valid_sd, m_sd - anchor, 0.0)
+                        tot_mean_s = tl.sum(cnt_sd * m_shift) * inv_tot
+                        tot_mean = anchor + tot_mean_s
+                        diff = tl.where(valid_sd, m_shift - tot_mean_s, 0.0)
+                        tot_m2 = tl.sum(v_sd + cnt_sd * diff * diff)
+                        var = tl.maximum(tot_m2 * inv_tot, 0.0)
+                        rstd = tl.math.rsqrt(var + eps)
+                        ng_idx = n * G64 + g64
+                        tl.store(mean_out_ptr + ng_idx, tot_mean)
+                        tl.store(rstd_out_ptr + ng_idx, rstd)
+
+                    tl.debug_barrier()
+                    _d3_st_release_u32(ready_flag_ptr + n, 1)
+                else:
+                    flag = _d3_ld_acquire_u32(ready_flag_ptr + n)
+                    while flag == 0:
+                        flag = _d3_nanosleep_64(flag)
+                        flag = _d3_ld_acquire_u32(ready_flag_ptr + n)
+
+                tl.debug_barrier()
+
+                # Pass 2: normalize + affine + GELU reading x[n] directly from L2 & streaming y[n] out!
+                ng_offs = n * G64 + g_offs
+                mean_c = tl.load(mean_out_ptr + ng_offs, mask=c_mask, other=0.0, cache_modifier=".cg")
+                rstd_c = tl.load(rstd_out_ptr + ng_offs, mask=c_mask, other=1.0, cache_modifier=".cg")
+
+                for ti in range(t_start, t_end):
+                    hw_offs = ti * BLOCK_HW + tl.arange(0, BLOCK_HW)
+                    hw_mask = hw_offs < HW
+                    mask2d = hw_mask[:, None] & c_mask[None, :]
+                    offs = hw_offs[:, None] * C + c_offs[None, :]
+                    xf = tl.load(x_base_ptr + offs, mask=mask2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                    z = (xf - mean_c[None, :]) * rstd_c[None, :]
+                    if HAS_WEIGHT:
+                        z = z * w_c[None, :]
+                    if HAS_BIAS:
+                        z = z + b_c[None, :]
+                    if GELU_MODE == 1:
+                        y = _fast_gelu_exact_fwd_f32(z)
+                    elif GELU_MODE == 2:
+                        u = 0.7978845608028654 * (z + 0.044715 * z * z * z)
+                        y = 0.5 * z * (1.0 + _stable_tanh(u))
+                    else:
+                        y = z
+                    tl.store(y_base_ptr + offs, y, mask=mask2d, eviction_policy="evict_first")
+
+    @triton.jit
+    def _nhwc_gn_l2_persistent_bwd_kernel(
+        dy_ptr,          # [N, HW, C] contiguous NHWC
+        x_ptr,           # [N, HW, C] contiguous NHWC
+        w_ptr,           # [C]
+        b_ptr,           # [C]
+        mean_ptr,        # [N, G] float32
+        rstd_ptr,        # [N, G] float32
+        dx_ptr,          # [N, HW, C] contiguous NHWC (x.dtype, used if NEEDS_DX)
+        dw_ptr,          # [C] weight.dtype (used if NEEDS_DW)
+        db_ptr,          # [C] bias.dtype (used if NEEDS_DB)
+        part_ds_ptr,     # [N, SPLIT_HW, C] float32
+        part_db_ptr,     # [N, SPLIT_HW, C] float32
+        ds_nc_ptr,       # [N, C] float32
+        db_nc_ptr,       # [N, C] float32
+        c1_ptr,          # [N, G] float32
+        c2_ptr,          # [N, G] float32
+        done_cnt_ptr,    # [N] zero-init int32
+        ready_flag_ptr,  # [N] zero-init int32
+        frames_done_ptr, # [1] zero-init int32
+        N, HW, C, G, C_PER_G,
+        HAS_WEIGHT: tl.constexpr,
+        HAS_BIAS: tl.constexpr,
+        GELU_MODE: tl.constexpr,
+        NEEDS_DX: tl.constexpr,
+        NEEDS_DW: tl.constexpr,
+        NEEDS_DB: tl.constexpr,
+        N_WAVE: tl.constexpr,
+        SPLIT_HW: tl.constexpr,
+        SPLIT_PAD: tl.constexpr,
+        D_PAD: tl.constexpr,
+        BLOCK_HW: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Single-launch persistent L2-resident GroupNorm (+ GELU) backward (`dx` + `dw` + `db`, 0 spills, 0.0 det!)."""
+        pid = tl.program_id(0).to(tl.int32)
+        slot_n = pid // SPLIT_HW
+        pid_s = pid % SPLIT_HW
+
+        N64 = tl.full((), N, tl.int64)
+        HW64 = tl.full((), HW, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        G64 = tl.full((), G, tl.int64)
+        cpg64 = tl.full((), C_PER_G, tl.int64)
+
+        c_offs = tl.arange(0, BLOCK_C)
+        c_mask = c_offs < C
+        c_offs64 = c_offs.to(tl.int64)
+        g_offs = tl.minimum(c_offs // C_PER_G, G - 1).to(tl.int64)
+
+        if HAS_WEIGHT:
+            w_c = tl.load(w_ptr + c_offs64, mask=c_mask, other=1.0).to(tl.float32)
+        if HAS_BIAS:
+            b_c = tl.load(b_ptr + c_offs64, mask=c_mask, other=0.0).to(tl.float32)
+
+        total_tiles = tl.cdiv(HW, BLOCK_HW)
+        tiles_per_s = tl.cdiv(total_tiles, SPLIT_HW)
+        t_start = pid_s * tiles_per_s
+        t_end = tl.minimum(t_start + tiles_per_s, total_tiles)
+
+        s_offs = tl.arange(0, SPLIT_PAD).to(tl.int64)
+        d_offs = tl.arange(0, D_PAD).to(tl.int64)
+        s_mask = s_offs < SPLIT_HW
+        d_mask = d_offs < C_PER_G
+        mask_sd = s_mask[:, None] & d_mask[None, :]
+        inv_m = 1.0 / tl.maximum(tl.full((), HW, tl.float32) * tl.full((), C_PER_G, tl.float32), 1.0)
+
+        n_waves = tl.cdiv(N, N_WAVE)
+        for wave in range(0, n_waves):
+            n = (wave * N_WAVE + slot_n).to(tl.int64)
+            if n < N64:
+                ng_offs = n * G64 + g_offs
+                mean_c = tl.load(mean_ptr + ng_offs, mask=c_mask, other=0.0)
+                rstd_c = tl.load(rstd_ptr + ng_offs, mask=c_mask, other=1.0)
+
+                x_n_ptr = x_ptr + n * HW64 * C64
+                dy_n_ptr = dy_ptr + n * HW64 * C64
+
+                # Pass 1: partial (ds, db) keeping x[n] & dy[n] HOT in 128 MB L2!
+                ds_acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+                db_acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+                for ti in range(t_start, t_end):
+                    hw_offs = ti * BLOCK_HW + tl.arange(0, BLOCK_HW)
+                    hw_mask = hw_offs < HW
+                    mask2d = hw_mask[:, None] & c_mask[None, :]
+                    offs = hw_offs[:, None] * C + c_offs[None, :]
+
+                    xf = tl.load(x_n_ptr + offs, mask=mask2d, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                    dyf = tl.load(dy_n_ptr + offs, mask=mask2d, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                    x_hat = (xf - mean_c[None, :]) * rstd_c[None, :]
+
+                    if GELU_MODE != 0:
+                        z = x_hat
+                        if HAS_WEIGHT:
+                            z = z * w_c[None, :]
+                        if HAS_BIAS:
+                            z = z + b_c[None, :]
+                        if GELU_MODE == 1:
+                            dz = dyf * _fast_gelu_exact_bwd_f32(z)
+                        else:
+                            k0 = 0.7978845608028654
+                            k1 = 0.044715
+                            z2 = z * z
+                            u = k0 * (z + k1 * z * z2)
+                            t = _stable_tanh(u)
+                            dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
+                    else:
+                        dz = dyf
+
+                    dz = tl.where(mask2d, dz, 0.0)
+                    ds_acc += tl.sum(dz * x_hat, axis=0)
+                    db_acc += tl.sum(dz, axis=0)
+
+                out_base = (n * SPLIT_HW + pid_s.to(tl.int64)) * C64 + c_offs64
+                tl.store(part_ds_ptr + out_base, ds_acc, mask=c_mask)
+                tl.store(part_db_ptr + out_base, db_acc, mask=c_mask)
+
+                # CTA barrier -> release partials & acquire peer partials -> deterministic merge
+                tl.debug_barrier()
+                prev = tl.atomic_add(done_cnt_ptr + n, 1, sem="acq_rel", scope="gpu")
+                is_last_s = prev == SPLIT_HW - 1
+                if is_last_s:
+                    for g in range(0, G):
+                        g64 = tl.full((), g, tl.int64)
+                        c_idx = g64 * cpg64 + d_offs
+                        ptrs = (n * SPLIT_HW + s_offs[:, None]) * C64 + c_idx[None, :]
+                        pds = tl.load(part_ds_ptr + ptrs, mask=mask_sd, other=0.0, cache_modifier=".cg")
+                        pdb = tl.load(part_db_ptr + ptrs, mask=mask_sd, other=0.0, cache_modifier=".cg")
+                        ds_g = tl.sum(pds, axis=0)
+                        db_g = tl.sum(pdb, axis=0)
+                        nc_ptrs = n * C64 + c_idx
+                        if NEEDS_DW:
+                            tl.store(ds_nc_ptr + nc_ptrs, ds_g, mask=d_mask)
+                        if NEEDS_DB:
+                            tl.store(db_nc_ptr + nc_ptrs, db_g, mask=d_mask)
+                        if NEEDS_DX:
+                            if HAS_WEIGHT:
+                                wg = tl.load(w_ptr + c_idx, mask=d_mask, other=0.0).to(tl.float32)
+                                c1_sum = tl.sum(wg * ds_g, axis=0)
+                                c2_sum = tl.sum(wg * db_g, axis=0)
+                            else:
+                                c1_sum = tl.sum(tl.where(d_mask, ds_g, 0.0), axis=0)
+                                c2_sum = tl.sum(tl.where(d_mask, db_g, 0.0), axis=0)
+                            ng = n * G64 + g64
+                            tl.store(c1_ptr + ng, c1_sum * inv_m)
+                            tl.store(c2_ptr + ng, c2_sum * inv_m)
+
+                    if NEEDS_DX:
+                        tl.debug_barrier()
+                        _d3_st_release_u32(ready_flag_ptr + n, 1)
+                else:
+                    if NEEDS_DX:
+                        flag = _d3_ld_acquire_u32(ready_flag_ptr + n)
+                        while flag == 0:
+                            flag = _d3_nanosleep_64(flag)
+                            flag = _d3_ld_acquire_u32(ready_flag_ptr + n)
+
+                if NEEDS_DX:
+                    tl.debug_barrier()
+                    c1_c = tl.load(c1_ptr + ng_offs, mask=c_mask, other=0.0, cache_modifier=".cg")
+                    c2_c = tl.load(c2_ptr + ng_offs, mask=c_mask, other=0.0, cache_modifier=".cg")
+                    dx_n_ptr = dx_ptr + n * HW64 * C64
+
+                    # Pass 2: dx reading x[n] & dy[n] directly from L2 & streaming dx[n] out!
+                    for ti in range(t_start, t_end):
+                        hw_offs = ti * BLOCK_HW + tl.arange(0, BLOCK_HW)
+                        hw_mask = hw_offs < HW
+                        mask2d = hw_mask[:, None] & c_mask[None, :]
+                        offs = hw_offs[:, None] * C + c_offs[None, :]
+
+                        xf = tl.load(x_n_ptr + offs, mask=mask2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                        dyf = tl.load(dy_n_ptr + offs, mask=mask2d, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                        x_hat = (xf - mean_c[None, :]) * rstd_c[None, :]
+
+                        if GELU_MODE != 0:
+                            z = x_hat
+                            if HAS_WEIGHT:
+                                z = z * w_c[None, :]
+                            if HAS_BIAS:
+                                z = z + b_c[None, :]
+                            if GELU_MODE == 1:
+                                dz = dyf * _fast_gelu_exact_bwd_f32(z)
+                            else:
+                                k0 = 0.7978845608028654
+                                k1 = 0.044715
+                                z2 = z * z
+                                u = k0 * (z + k1 * z * z2)
+                                t = _stable_tanh(u)
+                                dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
+                        else:
+                            dz = dyf
+
+                        if HAS_WEIGHT:
+                            dx = rstd_c[None, :] * (w_c[None, :] * dz - x_hat * c1_c[None, :] - c2_c[None, :])
+                        else:
+                            dx = rstd_c[None, :] * (dz - x_hat * c1_c[None, :] - c2_c[None, :])
+
+                        tl.store(dx_n_ptr + offs, dx, mask=mask2d, eviction_policy="evict_first")
+
+                # Single-launch exact deterministic dw/db reduction after final frame's merge completes!
+                if (NEEDS_DW or NEEDS_DB) and is_last_s:
+                    tl.debug_barrier()
+                    f_prev = tl.atomic_add(frames_done_ptr, 1, sem="acq_rel", scope="gpu")
+                    if f_prev == N - 1:
+                        dw_acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+                        db_acc_f = tl.zeros((BLOCK_C,), dtype=tl.float32)
+                        for ni in range(0, N):
+                            row = tl.full((), ni, tl.int64) * C64 + c_offs64
+                            if NEEDS_DW:
+                                dw_acc += tl.load(ds_nc_ptr + row, mask=c_mask, other=0.0, cache_modifier=".cg")
+                            if NEEDS_DB:
+                                db_acc_f += tl.load(db_nc_ptr + row, mask=c_mask, other=0.0, cache_modifier=".cg")
+                        if NEEDS_DW:
+                            tl.store(dw_ptr + c_offs64, dw_acc, mask=c_mask)
+                        if NEEDS_DB:
+                            tl.store(db_ptr + c_offs64, db_acc_f, mask=c_mask)
+
 
 # =============================================================================
 # 2. torch.library.custom_op Registration (Compile-Safe, AutocastCUDA, register_fake)
@@ -1014,6 +1486,343 @@ _SECOND_OPT_FUSED_GN_AUTOCAST_LIB.impl("fused_gn_gelu_bwd", _fused_gn_gelu_bwd_a
 
 
 # =============================================================================
+# 2b. D3 Single-Launch Persistent L2-Resident `second_opt::fused_gn_gelu_l2_*` Ops
+# =============================================================================
+
+
+@torch.library.custom_op("second_opt::fused_gn_gelu_l2_fwd", mutates_args=())
+def _fused_gn_gelu_l2_fwd_op(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    num_groups: int,
+    eps: float,
+    gelu_mode: int,
+    out_dtype_code: int,
+    out_channels_last: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    N, C, H, W = x.shape
+    G = int(num_groups)
+    HW = H * W
+    out_dtype = _CODE_TO_DTYPE[int(out_dtype_code)]
+    mem_fmt = torch.channels_last if out_channels_last else torch.contiguous_format
+
+    if N == 0 or HW == 0:
+        y_empty = torch.empty((N, C, H, W), device=x.device, dtype=out_dtype, memory_format=mem_fmt)
+        m_empty = torch.empty((N, G), device=x.device, dtype=torch.float32)
+        r_empty = torch.empty((N, G), device=x.device, dtype=torch.float32)
+        return y_empty, m_empty, r_empty
+
+    if C > 128 or N < 4:
+        return _fused_gn_gelu_fwd_op(
+            x, weight, bias, num_groups, eps, gelu_mode, out_dtype_code, out_channels_last
+        )
+
+    C_per_G = C // G
+    x_nhwc = _to_nhwc_contiguous_4d(x)
+    y_nhwc = torch.empty((N, H, W, C), device=x.device, dtype=out_dtype)
+    mean_out = torch.empty((N, G), device=x.device, dtype=torch.float32)
+    rstd_out = torch.empty((N, G), device=x.device, dtype=torch.float32)
+
+    BLOCK_C = _choose_block_c(C)
+    BLOCK_HW = _choose_d3_l2_block_hw(BLOCK_C, int(gelu_mode))
+    N_WAVE = 4
+    sm_count = _get_sm_count_d3(x.device)
+    SPLIT_HW = _choose_d3_l2_split_hw(HW, BLOCK_HW, N_WAVE, sm_count)
+    SPLIT_PAD = triton.next_power_of_2(SPLIT_HW)
+    D_PAD = triton.next_power_of_2(C_per_G)
+    n_warps = _choose_num_warps(BLOCK_C)
+
+    part_cnt = torch.empty((N, SPLIT_HW), device=x.device, dtype=torch.float32)
+    part_mean = torch.empty((N, SPLIT_HW, C), device=x.device, dtype=torch.float32)
+    part_m2 = torch.empty((N, SPLIT_HW, C), device=x.device, dtype=torch.float32)
+    sync_buf = torch.zeros((2 * N,), device=x.device, dtype=torch.int32)
+    done_cnt = sync_buf[:N]
+    ready_flag = sync_buf[N:]
+
+    has_w = weight is not None
+    has_b = bias is not None
+    w_arg = weight.contiguous() if has_w else mean_out
+    b_arg = bias.contiguous() if has_b else mean_out
+
+    _nhwc_gn_l2_persistent_fwd_kernel[(N_WAVE * SPLIT_HW,)](
+        x_nhwc, w_arg, b_arg, y_nhwc, mean_out, rstd_out,
+        part_cnt, part_mean, part_m2, done_cnt, ready_flag,
+        N, HW, C, G, C_per_G, float(eps),
+        HAS_WEIGHT=has_w,
+        HAS_BIAS=has_b,
+        GELU_MODE=int(gelu_mode),
+        N_WAVE=N_WAVE,
+        SPLIT_HW=SPLIT_HW,
+        SPLIT_PAD=SPLIT_PAD,
+        D_PAD=D_PAD,
+        BLOCK_HW=BLOCK_HW,
+        BLOCK_C=BLOCK_C,
+        num_warps=n_warps,
+    )
+
+    y_out = y_nhwc.permute(0, 3, 1, 2)
+    if not out_channels_last:
+        y_out = y_out.contiguous()
+    return y_out, mean_out, rstd_out
+
+
+@_fused_gn_gelu_l2_fwd_op.register_fake
+def _fused_gn_gelu_l2_fwd_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    num_groups: int,
+    eps: float,
+    gelu_mode: int,
+    out_dtype_code: int,
+    out_channels_last: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    N, C, H, W = x.shape
+    out_dtype = _CODE_TO_DTYPE[int(out_dtype_code)]
+    mem_fmt = torch.channels_last if out_channels_last else torch.contiguous_format
+    y = torch.empty((N, C, H, W), device=x.device, dtype=out_dtype, memory_format=mem_fmt)
+    mean = torch.empty((N, int(num_groups)), device=x.device, dtype=torch.float32)
+    rstd = torch.empty((N, int(num_groups)), device=x.device, dtype=torch.float32)
+    return y, mean, rstd
+
+
+@torch.library.custom_op("second_opt::fused_gn_gelu_l2_bwd", mutates_args=())
+def _fused_gn_gelu_l2_bwd_op(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    num_groups: int,
+    gelu_mode: int,
+    needs_dx: bool,
+    needs_dw: bool,
+    needs_db: bool,
+    dx_channels_last: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    N, C, H, W = x.shape
+    G = int(num_groups)
+    HW = H * W
+    dx_mem_fmt = torch.channels_last if dx_channels_last else torch.contiguous_format
+
+    if N == 0 or HW == 0:
+        dx = (
+            torch.zeros((N, C, H, W), device=x.device, dtype=x.dtype, memory_format=dx_mem_fmt)
+            if needs_dx
+            else torch.empty((0,), device=x.device, dtype=x.dtype)
+        )
+        dw = (
+            torch.zeros_like(weight)
+            if (needs_dw and weight is not None)
+            else torch.empty((0,), device=x.device, dtype=torch.float32)
+        )
+        db = (
+            torch.zeros_like(bias)
+            if (needs_db and bias is not None)
+            else torch.empty((0,), device=x.device, dtype=torch.float32)
+        )
+        return dx, dw, db
+
+    if C > 128 or N < 4:
+        return _fused_gn_gelu_bwd_op(
+            dy, x, weight, bias, mean, rstd, num_groups, gelu_mode,
+            needs_dx, needs_dw, needs_db, dx_channels_last,
+        )
+
+    C_per_G = C // G
+    x_nhwc = _to_nhwc_contiguous_4d(x)
+    dy_nhwc = _to_nhwc_contiguous_4d(dy)
+    has_w = weight is not None
+    has_b = bias is not None
+    eff_dx = bool(needs_dx)
+    eff_dw = bool(needs_dw and has_w)
+    eff_db = bool(needs_db and has_b)
+
+    w_arg = weight.contiguous() if has_w else mean
+    b_arg = bias.contiguous() if has_b else mean
+    mean_c = mean.contiguous()
+    rstd_c = rstd.contiguous()
+
+    BLOCK_C = _choose_block_c(C)
+    BLOCK_HW = _choose_d3_l2_block_hw(BLOCK_C, int(gelu_mode))
+    N_WAVE = 4
+    sm_count = _get_sm_count_d3(x.device)
+    SPLIT_HW = _choose_d3_l2_split_hw(HW, BLOCK_HW, N_WAVE, sm_count)
+    SPLIT_PAD = triton.next_power_of_2(SPLIT_HW)
+    D_PAD = triton.next_power_of_2(C_per_G)
+    n_warps = _choose_num_warps(BLOCK_C)
+
+    part_ds = torch.empty((N, SPLIT_HW, C), device=x.device, dtype=torch.float32)
+    part_db = torch.empty((N, SPLIT_HW, C), device=x.device, dtype=torch.float32)
+    ds_nc = torch.empty((N, C), device=x.device, dtype=torch.float32) if eff_dw else mean_c
+    db_nc = torch.empty((N, C), device=x.device, dtype=torch.float32) if eff_db else mean_c
+    c1 = torch.empty((N, G), device=x.device, dtype=torch.float32) if eff_dx else mean_c
+    c2 = torch.empty((N, G), device=x.device, dtype=torch.float32) if eff_dx else mean_c
+
+    dx_nhwc = torch.empty((N, H, W, C), device=x.device, dtype=x.dtype) if eff_dx else None
+    dw_out = torch.empty((C,), device=x.device, dtype=weight.dtype) if eff_dw else torch.empty((0,), device=x.device, dtype=torch.float32)
+    db_out = torch.empty((C,), device=x.device, dtype=bias.dtype) if eff_db else torch.empty((0,), device=x.device, dtype=torch.float32)
+
+    sync_buf = torch.zeros((2 * N + 1,), device=x.device, dtype=torch.int32)
+    done_cnt = sync_buf[:N]
+    ready_flag = sync_buf[N : 2 * N]
+    frames_done = sync_buf[2 * N :]
+
+    _nhwc_gn_l2_persistent_bwd_kernel[(N_WAVE * SPLIT_HW,)](
+        dy_nhwc, x_nhwc, w_arg, b_arg, mean_c, rstd_c,
+        dx_nhwc if dx_nhwc is not None else x_nhwc,
+        dw_out if eff_dw else mean_c,
+        db_out if eff_db else mean_c,
+        part_ds, part_db, ds_nc, db_nc, c1, c2,
+        done_cnt, ready_flag, frames_done,
+        N, HW, C, G, C_per_G,
+        HAS_WEIGHT=has_w,
+        HAS_BIAS=has_b,
+        GELU_MODE=int(gelu_mode),
+        NEEDS_DX=eff_dx,
+        NEEDS_DW=eff_dw,
+        NEEDS_DB=eff_db,
+        N_WAVE=N_WAVE,
+        SPLIT_HW=SPLIT_HW,
+        SPLIT_PAD=SPLIT_PAD,
+        D_PAD=D_PAD,
+        BLOCK_HW=BLOCK_HW,
+        BLOCK_C=BLOCK_C,
+        num_warps=n_warps,
+    )
+
+    if dx_nhwc is not None:
+        dx_out = dx_nhwc.permute(0, 3, 1, 2)
+        if not dx_channels_last:
+            dx_out = dx_out.contiguous()
+    else:
+        dx_out = torch.empty((0,), device=x.device, dtype=x.dtype)
+
+    return dx_out, dw_out, db_out
+
+
+@_fused_gn_gelu_l2_bwd_op.register_fake
+def _fused_gn_gelu_l2_bwd_fake(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    num_groups: int,
+    gelu_mode: int,
+    needs_dx: bool,
+    needs_dw: bool,
+    needs_db: bool,
+    dx_channels_last: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    N, C, H, W = x.shape
+    dx_mem_fmt = torch.channels_last if dx_channels_last else torch.contiguous_format
+    dx = (
+        torch.empty((N, C, H, W), device=x.device, dtype=x.dtype, memory_format=dx_mem_fmt)
+        if needs_dx
+        else torch.empty((0,), device=x.device, dtype=x.dtype)
+    )
+    dw = (
+        torch.empty_like(weight)
+        if (needs_dw and weight is not None)
+        else torch.empty((0,), device=x.device, dtype=torch.float32)
+    )
+    db = (
+        torch.empty_like(bias)
+        if (needs_db and bias is not None)
+        else torch.empty((0,), device=x.device, dtype=torch.float32)
+    )
+    return dx, dw, db
+
+
+def _fused_gn_gelu_l2_setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple[Any, ...]) -> None:
+    x, weight, bias, num_groups, _eps, gelu_mode, _out_dtype_code, _out_channels_last = inputs
+    _y, mean, rstd = output
+    ctx.save_for_backward(x, weight, bias, mean, rstd)
+    ctx.num_groups = int(num_groups)
+    ctx.gelu_mode = int(gelu_mode)
+    ctx.dx_channels_last = bool(x.is_contiguous(memory_format=torch.channels_last))
+
+
+def _fused_gn_gelu_l2_backward(
+    ctx: Any,
+    dy: torch.Tensor,
+    _dmean: torch.Tensor | None,
+    _drstd: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, ...]:
+    x, weight, bias, mean, rstd = ctx.saved_tensors
+    needs_dx = bool(ctx.needs_input_grad[0])
+    needs_dw = bool(ctx.needs_input_grad[1] and weight is not None)
+    needs_db = bool(ctx.needs_input_grad[2] and bias is not None)
+    dx, dw, db = _fused_gn_gelu_l2_bwd_op(
+        dy, x, weight, bias, mean, rstd,
+        ctx.num_groups, ctx.gelu_mode,
+        needs_dx, needs_dw, needs_db,
+        ctx.dx_channels_last,
+    )
+    return (
+        dx if needs_dx else None,
+        dw if needs_dw else None,
+        db if needs_db else None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+_fused_gn_gelu_l2_fwd_op.register_autograd(
+    _fused_gn_gelu_l2_backward,
+    setup_context=_fused_gn_gelu_l2_setup_context,
+)
+
+
+def _fused_gn_gelu_l2_fwd_autocast_cuda(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    num_groups: int,
+    eps: float,
+    gelu_mode: int,
+    out_dtype_code: int,
+    out_channels_last: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _fused_gn_gelu_l2_fwd_op(
+            x, weight, bias, num_groups, eps, gelu_mode, out_dtype_code, out_channels_last
+        )
+
+
+def _fused_gn_gelu_l2_bwd_autocast_cuda(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    num_groups: int,
+    gelu_mode: int,
+    needs_dx: bool,
+    needs_dw: bool,
+    needs_db: bool,
+    dx_channels_last: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _fused_gn_gelu_l2_bwd_op(
+            dy, x, weight, bias, mean, rstd, num_groups, gelu_mode,
+            needs_dx, needs_dw, needs_db, dx_channels_last,
+        )
+
+
+_SECOND_OPT_FUSED_GN_AUTOCAST_LIB.impl("fused_gn_gelu_l2_fwd", _fused_gn_gelu_l2_fwd_autocast_cuda, "AutocastCUDA")
+_SECOND_OPT_FUSED_GN_AUTOCAST_LIB.impl("fused_gn_gelu_l2_bwd", _fused_gn_gelu_l2_bwd_autocast_cuda, "AutocastCUDA")
+
+
+# =============================================================================
 # 3. Public Functional API & Runtime Toggle (`set_fused_gn_gelu_enabled`)
 # =============================================================================
 
@@ -1060,6 +1869,11 @@ def fused_groupnorm(
     if x.shape[1] % int(num_groups) != 0:
         raise ValueError(f"C={x.shape[1]} not divisible by num_groups={num_groups}")
     out_cl = bool(x.is_contiguous(memory_format=torch.channels_last))
+    if _D3_L2_CHUNK_GN_ENABLED and _can_use_d3_l2_gn(x.shape[0], x.shape[1], x.shape[2], x.shape[3]):
+        y, _m, _r = _fused_gn_gelu_l2_fwd_op(
+            x, weight, bias, int(num_groups), float(eps), _GELU_NONE, _DTYPE_TO_CODE[out_dtype], out_cl
+        )
+        return y
     y, _m, _r = _fused_gn_gelu_fwd_op(
         x, weight, bias, int(num_groups), float(eps), _GELU_NONE, _DTYPE_TO_CODE[out_dtype], out_cl
     )
@@ -1090,6 +1904,11 @@ def fused_groupnorm_gelu(
         raise ValueError(f"C={x.shape[1]} not divisible by num_groups={num_groups}")
     gmode = _gelu_mode_from_str(gelu_approximate)
     out_cl = bool(x.is_contiguous(memory_format=torch.channels_last))
+    if _D3_L2_CHUNK_GN_ENABLED and _can_use_d3_l2_gn(x.shape[0], x.shape[1], x.shape[2], x.shape[3]):
+        y, _m, _r = _fused_gn_gelu_l2_fwd_op(
+            x, weight, bias, int(num_groups), float(eps), gmode, _DTYPE_TO_CODE[out_dtype], out_cl
+        )
+        return y
     y, _m, _r = _fused_gn_gelu_fwd_op(
         x, weight, bias, int(num_groups), float(eps), gmode, _DTYPE_TO_CODE[out_dtype], out_cl
     )
@@ -6586,6 +7405,8 @@ __all__ = [
     "_fused_dw3x3_gn_fwd_op",
     "_fused_gn_gelu_bwd_op",
     "_fused_gn_gelu_fwd_op",
+    "_fused_gn_gelu_l2_bwd_op",
+    "_fused_gn_gelu_l2_fwd_op",
     "_fused_ps2_add_gn_gelu_bwd_op",
     "_fused_ps2_add_gn_gelu_fwd_op",
     "_local_2d_corr_only_bwd_op",
@@ -6603,6 +7424,8 @@ __all__ = [
     "fused_groupnorm_gelu",
     "fused_ps2_add_gn_gelu",
     "fused_ps2_gn_gelu",
+    "is_d3_l2_chunk_gn_enabled",
+    "set_d3_l2_chunk_gn_enabled",
     "set_fused_gn_gelu_enabled",
     "sobel_convex_upsample_2x_v3_pytorch",
     "triton_bilinear_2x",

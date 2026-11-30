@@ -4023,9 +4023,16 @@ def patch_vos_loss_v2(
 
 
 from second_opt.vos.loss_kernels_q4 import (
+    NEG_INF_LOGIT,
     VOSLossQ4,
+    VOSMultiObjLossQ4,
     clear_vos_q4_caches,
+    compute_other_masks,
+    get_vos_mo_ce_compiled_kernels,
     make_vos_loss_q4,
+    make_vos_multi_obj_loss_q4,
+    soft_aggregate_logits,
+    vos_q4_mo_ce_pytorch_ref,
 )
 from second_opt.vos.regional_compile import (
     CompilableVOSLoss,
@@ -4035,11 +4042,18 @@ from second_opt.vos.regional_compile import (
 __all__ = [
     "CompilableVOSLoss",
     "FusedVOSLossV2",
+    "NEG_INF_LOGIT",
     "VOSLossQ4",
+    "VOSMultiObjLossQ4",
     "clear_vos_q4_caches",
     "compute_joint_empty_from_top_z",
+    "compute_other_masks",
+    "get_vos_mo_ce_compiled_kernels",
     "lovasz_tile_stratified_sample",
     "make_compilable_vos_loss",
     "make_vos_loss_q4",
+    "make_vos_multi_obj_loss_q4",
     "patch_vos_loss_v2",
+    "soft_aggregate_logits",
+    "vos_q4_mo_ce_pytorch_ref",
 ]

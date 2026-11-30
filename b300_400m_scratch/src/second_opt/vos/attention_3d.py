@@ -1634,10 +1634,13 @@ STATIC_FP8_SDPA_TRAIN_LS: frozenset[int] = frozenset({
 STATIC_FP8_SDPA_ASYM_KV_LS: frozenset[int] = frozenset({
     3272,   # 512^2 T=8 AsymKV-TopK64 (`2824 + 7*64`)
     4408,   # 640^2 T=8 AsymKV (`8 + 1600 + 7*400`)
+    4856,   # 640^2 T=8 AsymKV-TopK64 (`4408 + 7*64`)
     4872,   # 512^2 T=16 AsymKV (`8 + 1024 + 15*256`)
     5080,   # 640^2 T=8 AsymKV-TopK96 (`4408 + 7*96`)
     5832,   # 512^2 T=16 AsymKV-TopK64 (`4872 + 15*64`)
     7608,   # 640^2 T=16 AsymKV (`8 + 1600 + 15*400`)
+    8568,   # 640^2 T=16 AsymKV-TopK64 (`7608 + 15*64`)
+    9048,   # 640^2 T=16 AsymKV-TopK96 (`7608 + 15*96`)
 })
 
 # cuDNN v9 backend enums (`cudnn_graph_v9.h`)
@@ -1732,7 +1735,27 @@ def _get_cudnn_const_scalars(device: torch.device) -> torch.Tensor:
     return t
 
 
+_CUDNN_SYSTEM_LIB_DIRS: tuple[str, ...] = (
+    "/usr/local/cuda/lib64",
+    "/usr/local/cuda/targets/x86_64-linux/lib",
+    "/usr/local/cuda/targets/sbsa-linux/lib",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/usr/lib64",
+)
+
+
+def _has_cudnn_pair(lib_dir: str) -> bool:
+    return (
+        bool(lib_dir)
+        and os.path.isabs(lib_dir)
+        and os.path.isfile(os.path.join(lib_dir, "libcudnn.so.9"))
+        and os.path.isfile(os.path.join(lib_dir, "libcudnn_graph.so.9"))
+    )
+
+
 def _find_cudnn_lib_dir() -> str | None:
+    """Return a verified absolute directory containing `libcudnn.so.9` and `libcudnn_graph.so.9`, or `None`."""
     try:
         import nvidia.cudnn as _nc  # type: ignore[import-not-found]
 
@@ -1742,14 +1765,32 @@ def _find_cudnn_lib_dir() -> str | None:
         if getattr(_nc, "__path__", None):
             roots.extend(list(_nc.__path__))
         for root in roots:
-            cand = os.path.join(root, "lib")
-            if os.path.isfile(os.path.join(cand, "libcudnn_graph.so.9")):
+            if not root or not os.path.isabs(root):
+                continue
+            cand = os.path.realpath(os.path.join(root, "lib"))
+            if _has_cudnn_pair(cand):
+                return cand
+    except Exception:
+        pass
+    try:
+        torch_file = getattr(torch, "__file__", None)
+        if torch_file and os.path.isabs(torch_file):
+            cand = os.path.realpath(os.path.join(os.path.dirname(torch_file), "lib"))
+            if _has_cudnn_pair(cand):
                 return cand
     except Exception:
         pass
     for sp in sys.path:
-        cand = os.path.join(sp, "nvidia", "cudnn", "lib")
-        if os.path.isfile(os.path.join(cand, "libcudnn_graph.so.9")):
+        if not sp or not os.path.isabs(sp):
+            continue
+        cand = os.path.realpath(os.path.join(sp, "nvidia", "cudnn", "lib"))
+        if _has_cudnn_pair(cand):
+            return cand
+    for sys_dir in _CUDNN_SYSTEM_LIB_DIRS:
+        if not os.path.isdir(sys_dir):
+            continue
+        cand = os.path.realpath(sys_dir)
+        if _has_cudnn_pair(cand):
             return cand
     return None
 
@@ -1764,8 +1805,19 @@ def _ensure_cudnn_loaded() -> bool:
         _CUDNN_LOADED = True
         try:
             lib_dir = _find_cudnn_lib_dir()
-            base_path = os.path.join(lib_dir, "libcudnn.so.9") if lib_dir else "libcudnn.so.9"
-            graph_path = os.path.join(lib_dir, "libcudnn_graph.so.9") if lib_dir else "libcudnn_graph.so.9"
+            if not lib_dir or not os.path.isabs(lib_dir):
+                _CUDNN_AVAILABLE = False
+                return False
+            base_path = os.path.realpath(os.path.join(lib_dir, "libcudnn.so.9"))
+            graph_path = os.path.realpath(os.path.join(lib_dir, "libcudnn_graph.so.9"))
+            if not (
+                os.path.isabs(base_path)
+                and os.path.isfile(base_path)
+                and os.path.isabs(graph_path)
+                and os.path.isfile(graph_path)
+            ):
+                _CUDNN_AVAILABLE = False
+                return False
 
             lb = ctypes.CDLL(base_path, mode=ctypes.RTLD_GLOBAL)
             lg = ctypes.CDLL(graph_path, mode=ctypes.RTLD_GLOBAL)
@@ -1865,11 +1917,12 @@ def _cudnn_mk_tensor(
     *,
     virtual: bool = False,
     by_val: bool = False,
+    alignment: int = 16,
 ) -> ctypes.c_void_p:
     c_vp, c_i, c_i64, c_b = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_bool
     d = c_vp()
     _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendCreateDescriptor(_CUDNN_D_TENSOR, ctypes.byref(d)), f"t{uid}")
-    _u, _dt, _al = c_i64(uid), c_i(dtype), c_i64(16)
+    _u, _dt, _al = c_i64(uid), c_i(dtype), c_i64(int(alignment))
     _dm = (c_i64 * len(dims))(*dims)
     _st = (c_i64 * len(strides))(*strides)
     _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(d, 906, _CUDNN_T_INT64, 1, ctypes.byref(_u)), "uid")
@@ -2054,8 +2107,8 @@ def _get_or_build_cudnn_fwd_plan(
             v_d = _cudnn_mk_tensor(3, _CUDNN_DT_FP8_E4M3, (B, H, Lkv, D), k_strides)
             o_d = _cudnn_mk_tensor(4, o_dt, (B, H, Lq, D), q_strides)
             st_d = _cudnn_mk_tensor(5, _CUDNN_DT_FLOAT, (B, H, Lq, 1), s_stat)
-            sc_d = _cudnn_mk_tensor(6, _CUDNN_DT_FLOAT, (1, 1, 1, 1), s_1, by_val=True)
-            scs = [_cudnn_mk_tensor(10 + i, _CUDNN_DT_FLOAT, (1, 1, 1, 1), s_1) for i in range(8)]
+            sc_d = _cudnn_mk_tensor(6, _CUDNN_DT_FLOAT, (1, 1, 1, 1), s_1, by_val=True, alignment=4)
+            scs = [_cudnn_mk_tensor(10 + i, _CUDNN_DT_FLOAT, (1, 1, 1, 1), s_1, alignment=4) for i in range(8)]
 
             op = ctypes.c_void_p()
             _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendCreateDescriptor(_CUDNN_D_OP_SDPA_FWD, ctypes.byref(op)), "op_sdpa_fwd")
@@ -2125,8 +2178,8 @@ def _get_or_build_cudnn_bwd_plan(
         dK = _cudnn_mk_tensor(9, o_dt, (B, H, Lkv, D), k_strides)
         dV = _cudnn_mk_tensor(10, o_dt, (B, H, Lkv, D), k_strides)
 
-        attn_sc = _cudnn_mk_tensor(20, _CUDNN_DT_FLOAT, (1, 1, 1, 1), s_1, by_val=True)
-        ts = {u: _cudnn_mk_tensor(u, _CUDNN_DT_FLOAT, (1, 1, 1, 1), s_1) for u in (*range(21, 33), 40, 41, 42, 43)}
+        attn_sc = _cudnn_mk_tensor(20, _CUDNN_DT_FLOAT, (1, 1, 1, 1), s_1, by_val=True, alignment=4)
+        ts = {u: _cudnn_mk_tensor(u, _CUDNN_DT_FLOAT, (1, 1, 1, 1), s_1, alignment=4) for u in (*range(21, 33), 40, 41, 42, 43)}
         keep.extend([Q, K, KT, VT, O, dO, stats, dQ, dK, dV, attn_sc, *ts.values()])
 
         p_od = v_t(_CUDNN_DT_FLOAT, (B, H, Lq, D), q_strides)
@@ -2964,6 +3017,36 @@ _S15_RING_SEEDED_MASK: dict[_S15RingKey, int] = {}
 _S15_RING_FINALIZERS: dict[_S15RingKey, weakref.finalize] = {}
 _S15_RING_TOKENS: dict[_S15RingKey, object] = {}
 
+# `#994` Gap A: per-ring delayed amax(dS) history `[hist0..hist3, cur_max, next_amax]` int32 (FP32 bits). It lives in a
+# side table keyed like the seeded mask (so the public `[4, 6]` ring layout is unchanged), is rotated at the start of
+# every delayed backward, is filled by the cuDNN bwd graph's own `RED_AMAX(dS)` output (uid 40, already computed), and
+# sets `est_ds = max(est_ds_heuristic, S15_DS_HIST_HEADROOM * cur_max)`. No extra passes, no host syncs.
+# Headroom 1.25 (matches the Q/K site headroom) makes this a pure safety net. In the live S15 path the heuristic already
+# carries `hr_do = 2.5`, so it sits 1.1-1.4x above amax(dS) for QK sharpness s = 2-4 and the floor does not bind:
+# outputs are unchanged. A 2.0 floor would bind there and only coarsen the dS grid (measured -3e-5 dQ cosine at
+# s <= 2.5). The floor binds only when the heuristic truly undershoots amax(dS), e.g. lower `hr_do` / `ds_scale_coef`.
+_S15_DS_RINGS: dict[_S15RingKey, torch.Tensor] = {}
+_S15_DS_DELAYED_SCALE: bool = True
+S15_DS_HIST_HEADROOM: float = 1.25
+
+
+def set_s15_ds_delayed_scale(enabled: bool) -> bool:
+    """Enable/disable the delayed amax(dS) floor on the S15 FP8 dS scale; returns the previous setting."""
+    global _S15_DS_DELAYED_SCALE
+    prev = _S15_DS_DELAYED_SCALE
+    _S15_DS_DELAYED_SCALE = bool(enabled)
+    return prev
+
+
+def _s15_get_ds_ring(ring: torch.Tensor) -> torch.Tensor:
+    key = _s15_ring_key(ring)
+    ds = _S15_DS_RINGS.get(key)
+    if ds is None or ds.device != ring.device:
+        ds = torch.zeros((S15_RING_SLOTS,), device=ring.device, dtype=torch.int32)
+        _S15_DS_RINGS[key] = ds
+        _s15_attach_ring_finalizer(ring, key)
+    return ds
+
 _ENABLE_S15_FAST_TRITON_LAUNCH: bool = True
 _S15_TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any]] = {}
 
@@ -2977,6 +3060,7 @@ def _s15_cleanup_ring_key(key: _S15RingKey, token: object) -> None:
         _S15_RING_SEEDED_MASK.pop(key, None)
         _S15_RING_FINALIZERS.pop(key, None)
         _S15_RING_TOKENS.pop(key, None)
+        _S15_DS_RINGS.pop(key, None)
 
 
 def _s15_attach_ring_finalizer(ring: torch.Tensor, key: _S15RingKey) -> None:
@@ -2997,6 +3081,7 @@ def create_s15_amax_ring(device: torch.device | str) -> torch.Tensor:
     old_fin = _S15_RING_FINALIZERS.pop(key, None)
     if old_fin is not None:
         old_fin.detach()
+    _S15_DS_RINGS.pop(key, None)
     _S15_RING_SEEDED_MASK[key] = 0
     _s15_attach_ring_finalizer(ring, key)
     return ring
@@ -3018,6 +3103,9 @@ def reset_s15_amax_ring(ring: torch.Tensor) -> None:
     key = _s15_ring_key(ring)
     _s15_attach_ring_finalizer(ring, key)
     _S15_RING_SEEDED_MASK[key] = 0
+    ds = _S15_DS_RINGS.get(key)
+    if ds is not None:
+        ds.zero_()
 
 
 def _s15_get_or_init_ring(mod: nn.Module, device: torch.device) -> torch.Tensor:
@@ -3552,8 +3640,11 @@ if _HAS_TRITON:
         N,
         hr_do,
         sm_ds_coef,
+        ds_ring_ptr,      # [6] int32 delayed amax(dS) ring (only read when HAS_DS_HIST)
+        ds_hist_mult,     # headroom on the dS amax history (2.0)
         UPDATE_NEXT: tl.constexpr,
         BLOCK: tl.constexpr,
+        HAS_DS_HIST: tl.constexpr = False,
     ):
         pid = tl.program_id(0).to(tl.int64)
         n_progs = tl.num_programs(0).to(tl.int64)
@@ -3568,6 +3659,11 @@ if _HAS_TRITON:
         if pid == 0:
             amax_v = tl.load(qkv_scales_ptr + 3)
             est_ds = tl.clamp(amax_do * amax_v * sm_ds_coef, 1e-20, 1e20)
+            if HAS_DS_HIST:
+                # `#994` Gap A: never scale dS below `ds_hist_mult x max(last 4 cuDNN amax(dS))`
+                raw_ds = tl.load(ds_ring_ptr + 4)
+                hist_ds = tl.where(raw_ds > 0, tl.cast(raw_ds, tl.float32, bitcast=True), 0.0)
+                est_ds = tl.clamp(tl.maximum(est_ds, hist_ds * ds_hist_mult), 1e-20, 1e20)
             tl.store(bwd_scales_ptr + 0, s_do)
             tl.store(bwd_scales_ptr + 1, 448.0 / est_ds)
             tl.store(bwd_scales_ptr + 2, est_ds * (1.0 / 448.0))
@@ -3605,9 +3701,12 @@ if _HAS_TRITON:
         n_tiles_l,
         hr_do,
         sm_ds_coef,
+        ds_ring_ptr,     # [6] int32 delayed amax(dS) ring (only read when HAS_DS_HIST)
+        ds_hist_mult,    # headroom on the dS amax history (2.0)
         D: tl.constexpr,
         BLOCK_L: tl.constexpr,
         UPDATE_NEXT: tl.constexpr,
+        HAS_DS_HIST: tl.constexpr = False,
     ):
         """`S15b` Persistent Zero-Copy Strided 1-Pass Delayed-Amax `dO (BLHD <-> BHLD) -> FP8 E4M3`."""
         pid = tl.program_id(0).to(tl.int64)
@@ -3634,6 +3733,11 @@ if _HAS_TRITON:
         if pid == 0:
             amax_v = tl.load(qkv_scales_ptr + 3)
             est_ds = tl.clamp(amax_do * amax_v * sm_ds_coef, 1e-20, 1e20)
+            if HAS_DS_HIST:
+                # `#994` Gap A: never scale dS below `ds_hist_mult x max(last 4 cuDNN amax(dS))`
+                raw_ds = tl.load(ds_ring_ptr + 4)
+                hist_ds = tl.where(raw_ds > 0, tl.cast(raw_ds, tl.float32, bitcast=True), 0.0)
+                est_ds = tl.clamp(tl.maximum(est_ds, hist_ds * ds_hist_mult), 1e-20, 1e20)
             tl.store(bwd_scales_ptr + 0, s_do)
             tl.store(bwd_scales_ptr + 1, 448.0 / est_ds)
             tl.store(bwd_scales_ptr + 2, est_ds * (1.0 / 448.0))
@@ -4073,6 +4177,110 @@ if _HAS_TRITON:
             gv = tl.load(dout_ptr + (b * Lout64 + nc64 + p_idx[:, None]) * C64 + c64[None, :], mask=m, other=0.0).to(tl.float32)
             tl.store(dx_ptr + (b * Lin64 + nc64 + r64[:, None]) * C64 + c64[None, :], gv * inv_cnt[:, None], mask=m)
 
+    @triton.jit
+    def _v0_asym_topk_parent_fwd_kernel(
+        v0_ptr,
+        topk_ptr,
+        out_ptr,
+        L_pool,
+        L_topk,
+        C,
+        n_copy,
+        N_p,
+        k_eff,
+        Tm1,
+        W,
+        S,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Single-kernel coalesced `v0_pool` copy + `parent_gather` append (`0` spills, `0` intermediate indices)."""
+        l = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1).to(tl.int64)
+        b = tl.program_id(2).to(tl.int64)
+        L_pool64 = tl.full((), L_pool, tl.int64)
+        L_topk64 = tl.full((), L_topk, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        c_mask = c_offs < C64
+        if l < L_pool64:
+            src_l = l
+        else:
+            k_flat = l - L_pool64
+            tp = k_flat // k_eff
+            j = k_flat % k_eff
+            tok = tl.load(topk_ptr + (b * Tm1 + tp) * k_eff + j).to(tl.int64)
+            hy = tok // W
+            hx = tok % W
+            wp_s = (W + S - 1) // S
+            src_l = n_copy + tp * N_p + (hy // S) * wp_s + (hx // S)
+        x = tl.load(v0_ptr + (b * L_pool64 + src_l) * C64 + c_offs, mask=c_mask, other=0.0)
+        tl.store(out_ptr + (b * L_topk64 + l) * C64 + c_offs, x, mask=c_mask)
+
+    @triton.jit
+    def _v0_asym_topk_inv_map_kernel(
+        topk_ptr,
+        inv_child_ptr,
+        B_K_tot,
+        K_tot,
+        Tm1_Np,
+        N_p,
+        k_eff,
+        W,
+        S,
+        S2: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Collision-free inverse scatter `(tp, hy//S, hx//S, (hy%S)*S + (hx%S)) -> k_flat` (`0` atomics)."""
+        pid = tl.program_id(0).to(tl.int64)
+        idx = pid * BLOCK_K + tl.arange(0, BLOCK_K).to(tl.int64)
+        m = idx < B_K_tot
+        b = idx // K_tot
+        k_flat = idx % K_tot
+        tp = k_flat // k_eff
+        tok = tl.load(topk_ptr + idx, mask=m, other=0).to(tl.int64)
+        hy = tok // W
+        hx = tok % W
+        wp_s = (W + S - 1) // S
+        p_flat = tp * N_p + (hy // S) * wp_s + (hx // S)
+        slot = (hy % S) * S + (hx % S)
+        tl.store(inv_child_ptr + (b * Tm1_Np + p_flat) * S2 + slot, k_flat.to(tl.int32), mask=m)
+
+    @triton.jit
+    def _v0_asym_topk_parent_bwd_kernel(
+        dout_ptr,
+        inv_child_ptr,
+        dv0_ptr,
+        L_pool,
+        L_topk,
+        C,
+        n_copy,
+        Tm1_Np,
+        S2: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Zero-atomic bitwise-deterministic coalesced backward for `v0_asym_topk_parent` (`0` spills)."""
+        l = tl.program_id(0).to(tl.int64)
+        pid_c = tl.program_id(1).to(tl.int64)
+        b = tl.program_id(2).to(tl.int64)
+        L_pool64 = tl.full((), L_pool, tl.int64)
+        L_topk64 = tl.full((), L_topk, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C).to(tl.int64)
+        c_mask = c_offs < C64
+        acc = tl.load(dout_ptr + (b * L_topk64 + l) * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+        if l >= n_copy:
+            p_flat = l - n_copy
+            inv_base = (b * Tm1_Np + p_flat) * S2
+            for slot in tl.static_range(S2):
+                k_flat = tl.load(inv_child_ptr + inv_base + slot).to(tl.int64)
+                if k_flat >= 0:
+                    acc += tl.load(
+                        dout_ptr + (b * L_topk64 + L_pool64 + k_flat) * C64 + c_offs,
+                        mask=c_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+        tl.store(dv0_ptr + (b * L_pool64 + l) * C64 + c_offs, acc.to(dv0_ptr.dtype.element_ty), mask=c_mask)
+
 
 def _s15_alloc_fp8_sdpa_tensor(
     B: int, H: int, L: int, D: int, device: torch.device, out_bhld: bool
@@ -4166,6 +4374,7 @@ def _s15_cudnn_fp8_exec_bwd(
     bwd_scales: torch.Tensor,
     sm_scale: float,
     out_dtype: torch.dtype,
+    ds_amax_ptr: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     B, H, Lq, D = q_fp8.shape
     Lkv = int(k_fp8.shape[2])
@@ -4224,7 +4433,8 @@ def _s15_cudnn_fp8_exec_bwd(
         base_c + 8,
         base_c + 8,
         base_c + 8,
-        base_a + 0,
+        # uid 40 = amax(dS): written straight into the caller's delayed dS ring slot when provided (`#994` Gap A)
+        int(ds_amax_ptr) if ds_amax_ptr else base_a + 0,
         base_a + 4,
         base_a + 8,
         base_a + 12,
@@ -4671,8 +4881,23 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
     use_delayed_do = bool(has_ring and do_seeded)
     seed_do_ring = bool(has_ring and (not do_seeded))
     update_next_do = bool(use_delayed_do)
+    # `#994` Gap A: delayed amax(dS) floor (history filled by cuDNN uid 40; first delayed step falls back to heuristic)
+    use_ds_hist = bool(has_ring and _S15_DS_DELAYED_SCALE and q_in.is_cuda)
+    ds_ring = _s15_get_ds_ring(amax_ring) if use_ds_hist else amax_ring
+    ds_mult = float(S15_DS_HIST_HEADROOM)
+    has_ds_hist = bool(use_ds_hist and use_delayed_do)
 
     if _HAS_TRITON and q_in.is_cuda and is_cudnn_fp8_sdpa_available(dev):
+        if has_ds_hist:
+            # Push last step's cuDNN amax(dS) (slot 5) into the 4-step history and refresh cur_max (slot 4)
+            _s15_fast_triton_launch(
+                _s15_rotate_amax_ring_kernel,
+                ("s15_rot_ds", dev.index),
+                (1,),
+                (ds_ring,),
+                {"NUM_SITES": 1, "num_warps": 1},
+                dev,
+            )
         if use_delayed_do:
             do_fp8 = _s15_alloc_fp8_sdpa_tensor(B, H, L_q, D, dev, out_bhld=(not q_is_blhd))
             bwd_scales = torch.empty((3,), device=dev, dtype=torch.float32)
@@ -4682,13 +4907,13 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
                 N_do = int(do_src.numel())
                 BLOCK_DO = 8192
                 n_b_do = min(triton.cdiv(N_do, BLOCK_DO), 320)
-                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), _s15_int_spec_tag(N_do))
+                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), _s15_int_spec_tag(N_do), has_ds_hist)
                 _s15_fast_triton_launch(
                     _s15_fp8_do_delayed_quant_kernel,
                     ck_do,
                     (n_b_do,),
-                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef),
-                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "num_warps": 8},
+                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef, ds_ring, ds_mult),
+                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "HAS_DS_HIST": has_ds_hist, "num_warps": 8},
                     dev,
                 )
             elif do_c.stride(-1) == 1 and D in (64, 128, 256):
@@ -4714,6 +4939,7 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
                     _s15_int_spec_tag(H),
                     _s15_int_spec_tag(L_q),
                     _s15_int_spec_tag(n_tiles_l),
+                    has_ds_hist,
                 )
                 _s15_fast_triton_launch(
                     _s15_fp8_do_delayed_quant_strided_kernel,
@@ -4722,9 +4948,9 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
                     (
                         do_c, amax_ring, qkv_sc, do_fp8, bwd_scales,
                         src_sb, src_sh, src_sl, dst_sb, dst_sh, dst_sl,
-                        B, H, L_q, n_tiles_l, float(hr_do), sm_ds_coef,
+                        B, H, L_q, n_tiles_l, float(hr_do), sm_ds_coef, ds_ring, ds_mult,
                     ),
-                    {"D": D, "BLOCK_L": BLOCK_L, "UPDATE_NEXT": bool(update_next_do), "num_warps": 4},
+                    {"D": D, "BLOCK_L": BLOCK_L, "UPDATE_NEXT": bool(update_next_do), "HAS_DS_HIST": has_ds_hist, "num_warps": 4},
                     dev,
                 )
             else:
@@ -4734,13 +4960,13 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
                 N_do = int(do_src.numel())
                 BLOCK_DO = 8192
                 n_b_do = min(triton.cdiv(N_do, BLOCK_DO), 320)
-                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), _s15_int_spec_tag(N_do))
+                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), _s15_int_spec_tag(N_do), has_ds_hist)
                 _s15_fast_triton_launch(
                     _s15_fp8_do_delayed_quant_kernel,
                     ck_do,
                     (n_b_do,),
-                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef),
-                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "num_warps": 8},
+                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef, ds_ring, ds_mult),
+                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "HAS_DS_HIST": has_ds_hist, "num_warps": 8},
                     dev,
                 )
         else:
@@ -4752,7 +4978,8 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
                 _mark_s15_ring_seeded(amax_ring, do_mask)
 
         dq_sdpa, dk_sdpa, dv_sdpa = _s15_cudnn_fp8_exec_bwd(
-            q_fp8, k_fp8, v_fp8, o_c, do_fp8, stats_c, qkv_sc, bwd_scales, float(sm_scale), out_dtype
+            q_fp8, k_fp8, v_fp8, o_c, do_fp8, stats_c, qkv_sc, bwd_scales, float(sm_scale), out_dtype,
+            ds_amax_ptr=(ds_ring.data_ptr() + 5 * 4) if use_ds_hist else 0,
         )
         del do_fp8, bwd_scales
 
@@ -5312,6 +5539,114 @@ def reset_s15_amax_rings(model: nn.Module) -> int:
     return count
 
 
+def _canonical_s15_module_name(name: str) -> str:
+    """Strip `_orig_mod` and leading DDP `module.` wrappers for stable fork save/restore keys."""
+    parts = [p for p in name.split(".") if p and p != "_orig_mod"]
+    if parts and parts[0] == "module":
+        parts = parts[1:]
+    return ".".join(parts)
+
+
+def _infer_s15_module_device(mod: nn.Module, fallback: torch.device) -> torch.device:
+    for p in mod.parameters():
+        return p.device
+    for b in mod.buffers():
+        return b.device
+    return fallback
+
+
+def export_s15_state(model: nn.Module) -> dict[str, Any]:
+    """Export S15 `amax_ring`, `seeded_mask`, and delayed `dS` side-table tensors as CPU copies.
+
+    Uses pure Python builtins and CPU `int32` tensors so the payload is `torch.load(..., weights_only=True)`
+    safe and leaves `model.state_dict()` keys completely unchanged.
+    """
+    modules_state: dict[str, dict[str, Any]] = {}
+    seen: set[int] = set()
+    for name, mod in model.named_modules():
+        orig = getattr(mod, "_orig_mod", mod)
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        ring = getattr(orig, "_s15_fp8_sdpa_amax_ring", None)
+        if not isinstance(ring, torch.Tensor):
+            continue
+        key = _s15_ring_key(ring)
+        ds = _S15_DS_RINGS.get(key)
+        canon = _canonical_s15_module_name(name)
+        modules_state[canon] = {
+            "amax_ring": ring.detach().to(device="cpu", dtype=torch.int32, copy=True),
+            "seeded_mask": int(_S15_RING_SEEDED_MASK.get(key, 0)),
+            "ds_ring": (
+                ds.detach().to(device="cpu", dtype=torch.int32, copy=True)
+                if isinstance(ds, torch.Tensor)
+                else None
+            ),
+        }
+    return {
+        "version": 1,
+        "ds_delayed_scale": bool(_S15_DS_DELAYED_SCALE),
+        "modules": modules_state,
+    }
+
+
+def restore_s15_state(model: nn.Module, state: dict[str, Any] | None) -> int:
+    """Restore S15 `amax_ring`, `seeded_mask`, and delayed `dS` side-table state onto `model`.
+
+    Call after moving `model` to its target execution device. Lazily registers the non-persistent
+    `_s15_fp8_sdpa_amax_ring` buffer on matching modules (leaving `model.state_dict()` keys unchanged)
+    and copies in-place when buffers already exist. Returns the number of restored modules.
+    """
+    if not state or not isinstance(state, dict):
+        return 0
+    entries = state.get("modules")
+    if not isinstance(entries, dict) or not entries:
+        return 0
+    restored = 0
+    seen: set[int] = set()
+    for name, mod in model.named_modules():
+        orig = getattr(mod, "_orig_mod", mod)
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        canon = _canonical_s15_module_name(name)
+        entry = entries.get(canon)
+        if not isinstance(entry, dict):
+            continue
+        saved_ring = entry.get("amax_ring")
+        if not isinstance(saved_ring, torch.Tensor):
+            continue
+        existing = getattr(orig, "_s15_fp8_sdpa_amax_ring", None)
+        if isinstance(existing, torch.Tensor):
+            ring = existing
+        else:
+            target_dev = _infer_s15_module_device(orig, saved_ring.device)
+            ring = _s15_get_or_init_ring(orig, target_dev)
+        if tuple(ring.shape) != tuple(saved_ring.shape):
+            continue
+        ring.copy_(saved_ring.to(device=ring.device, dtype=ring.dtype))
+        key = _s15_ring_key(ring)
+        _s15_attach_ring_finalizer(ring, key)
+        _S15_RING_SEEDED_MASK[key] = int(entry.get("seeded_mask", 0))
+        saved_ds = entry.get("ds_ring")
+        if isinstance(saved_ds, torch.Tensor):
+            ds = _s15_get_ds_ring(ring)
+            if tuple(ds.shape) == tuple(saved_ds.shape):
+                ds.copy_(saved_ds.to(device=ds.device, dtype=ds.dtype))
+        else:
+            old_ds = _S15_DS_RINGS.get(key)
+            if old_ds is not None:
+                old_ds.zero_()
+        restored += 1
+    return restored
+
+
 # ---- A3 Custom Op: Single-Kernel Channel-Last AsymKV 2x2 Pool (Exact ceil_mode=True, count_include_pad=False) ----
 
 @torch.library.custom_op("second_opt::asym_kv_pool2x2_blc_fwd_v1", mutates_args=())
@@ -5465,6 +5800,178 @@ def triton_asym_kv_pool2x2_blc_v1(
     """Single-kernel channel-last `AsymKV` 2x2 avg-pool (`[B, R + T*H*W, C]` -> `[B, R + H*W + (T-1)*Hk*Wk, C]`)."""
     T, H, W = (int(thw[0]), int(thw[1]), int(thw[2]))
     return _asym_kv_pool2x2_blc_fwd_v1(x_flat, T, H, W, int(n_prefix_tokens))
+
+
+# ---- Gen 10A AsymKV-v2 Custom Op: Zero-Atomic Coalesced `v0_resid` Parent-Gather Fwd/Bwd ----
+
+@torch.library.custom_op("second_opt::v0_asym_topk_parent_fwd_v1", mutates_args=())
+def _v0_asym_topk_parent_fwd_v1(
+    v0_pool: torch.Tensor,
+    topk_idx: torch.Tensor,
+    T: int,
+    H: int,
+    W: int,
+    n_prefix: int,
+    stride: int,
+) -> torch.Tensor:
+    B, L_pool, H_v, D_v = v0_pool.shape
+    Tm1 = int(T) - 1
+    k_eff = int(topk_idx.shape[2])
+    K_tot = Tm1 * k_eff
+    L_topk = L_pool + K_tot
+    C = H_v * D_v
+    s = max(1, int(stride))
+    hp_s = (int(H) + s - 1) // s
+    wp_s = (int(W) + s - 1) // s
+    N_p = hp_s * wp_s
+    n_copy = int(n_prefix) + int(H) * int(W)
+
+    vc = v0_pool.contiguous()
+    tc = topk_idx.to(device=vc.device, dtype=torch.long).contiguous()
+    if _HAS_TRITON and vc.is_cuda and B > 0 and C > 0 and 1 <= s <= 4:
+        out = torch.empty((B, L_topk, H_v, D_v), device=vc.device, dtype=vc.dtype)
+        BLOCK_C = 256 if C >= 256 else max(16, triton.next_power_of_2(C))
+        _v0_asym_topk_parent_fwd_kernel[(L_topk, _ceil_div(C, BLOCK_C), B)](
+            vc.view(B, L_pool, C),
+            tc,
+            out.view(B, L_topk, C),
+            L_pool, L_topk, C, n_copy, N_p, k_eff, Tm1, int(W), s,
+            BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        return out
+
+    h_tok = tc // int(W)
+    w_tok = tc % int(W)
+    t_pool_base = (torch.arange(Tm1, device=vc.device, dtype=torch.long) * N_p).view(1, Tm1, 1)
+    parent_idx = (n_copy + t_pool_base + (h_tok // s) * wp_s + (w_tok // s)).reshape(B, K_tot)
+    v0_topk = torch.gather(vc, 1, parent_idx[:, :, None, None].expand(-1, -1, H_v, D_v))
+    return torch.cat((vc, v0_topk), dim=1).contiguous()
+
+
+@_v0_asym_topk_parent_fwd_v1.register_fake
+def _(
+    v0_pool: torch.Tensor,
+    topk_idx: torch.Tensor,
+    T: int,
+    H: int,
+    W: int,
+    n_prefix: int,
+    stride: int,
+) -> torch.Tensor:
+    B, L_pool, H_v, D_v = v0_pool.shape
+    L_topk = L_pool + (int(T) - 1) * int(topk_idx.shape[2])
+    return torch.empty((B, L_topk, H_v, D_v), device=v0_pool.device, dtype=v0_pool.dtype)
+
+
+@torch.library.custom_op("second_opt::v0_asym_topk_parent_bwd_v1", mutates_args=())
+def _v0_asym_topk_parent_bwd_v1(
+    dout: torch.Tensor,
+    topk_idx: torch.Tensor,
+    T: int,
+    H: int,
+    W: int,
+    n_prefix: int,
+    stride: int,
+) -> torch.Tensor:
+    B, L_topk, H_v, D_v = dout.shape
+    Tm1 = int(T) - 1
+    k_eff = int(topk_idx.shape[2])
+    K_tot = Tm1 * k_eff
+    L_pool = L_topk - K_tot
+    C = H_v * D_v
+    s = max(1, int(stride))
+    hp_s = (int(H) + s - 1) // s
+    wp_s = (int(W) + s - 1) // s
+    N_p = hp_s * wp_s
+    Tm1_Np = Tm1 * N_p
+    n_copy = int(n_prefix) + int(H) * int(W)
+
+    doc = dout.contiguous()
+    tc = topk_idx.to(device=doc.device, dtype=torch.long).contiguous()
+    if _HAS_TRITON and doc.is_cuda and B > 0 and C > 0 and 1 <= s <= 4:
+        S2 = s * s
+        inv_child = torch.full((B, Tm1_Np, S2), -1, device=doc.device, dtype=torch.int32)
+        B_K_tot = B * K_tot
+        if B_K_tot > 0:
+            _v0_asym_topk_inv_map_kernel[(_ceil_div(B_K_tot, 128),)](
+                tc.view(-1),
+                inv_child.view(-1),
+                B_K_tot, K_tot, Tm1_Np, N_p, k_eff, int(W), s,
+                S2=S2, BLOCK_K=128, num_warps=2,
+            )
+        dv0 = torch.empty((B, L_pool, H_v, D_v), device=doc.device, dtype=doc.dtype)
+        BLOCK_C = 256 if C >= 256 else max(16, triton.next_power_of_2(C))
+        _v0_asym_topk_parent_bwd_kernel[(L_pool, _ceil_div(C, BLOCK_C), B)](
+            doc.view(B, L_topk, C),
+            inv_child.view(-1),
+            dv0.view(B, L_pool, C),
+            L_pool, L_topk, C, n_copy, Tm1_Np,
+            S2=S2, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        return dv0
+
+    dv0 = doc[:, :L_pool].float().clone()
+    h_tok = tc // int(W)
+    w_tok = tc % int(W)
+    t_pool_base = (torch.arange(Tm1, device=doc.device, dtype=torch.long) * N_p).view(1, Tm1, 1)
+    parent_idx = (n_copy + t_pool_base + (h_tok // s) * wp_s + (w_tok // s)).reshape(B, K_tot)
+    dv0.scatter_add_(1, parent_idx[:, :, None, None].expand(-1, -1, H_v, D_v), doc[:, L_pool:].float())
+    return dv0.to(dtype=doc.dtype).contiguous()
+
+
+@_v0_asym_topk_parent_bwd_v1.register_fake
+def _(
+    dout: torch.Tensor,
+    topk_idx: torch.Tensor,
+    T: int,
+    H: int,
+    W: int,
+    n_prefix: int,
+    stride: int,
+) -> torch.Tensor:
+    B, L_topk, H_v, D_v = dout.shape
+    L_pool = L_topk - (int(T) - 1) * int(topk_idx.shape[2])
+    return torch.empty((B, L_pool, H_v, D_v), device=dout.device, dtype=dout.dtype)
+
+
+def _v0_asym_topk_parent_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
+    _ = output
+    _v0_pool, topk_idx, T, H, W, n_prefix, stride = inputs
+    ctx.save_for_backward(topk_idx)
+    ctx.meta = (int(T), int(H), int(W), int(n_prefix), int(stride))
+
+
+def _v0_asym_topk_parent_bwd_dispatch(ctx: Any, grad_out: torch.Tensor | None):
+    if grad_out is None:
+        return None, None, None, None, None, None, None
+    (topk_idx,) = ctx.saved_tensors
+    T, H, W, n_prefix, stride = ctx.meta
+    dv0 = _v0_asym_topk_parent_bwd_v1(grad_out, topk_idx, T, H, W, n_prefix, stride)
+    return dv0, None, None, None, None, None, None
+
+
+_v0_asym_topk_parent_fwd_v1.register_autograd(
+    _v0_asym_topk_parent_bwd_dispatch,
+    setup_context=_v0_asym_topk_parent_setup_ctx,
+)
+
+
+def _v0_asym_topk_parent_fwd_autocast(
+    v0_pool: torch.Tensor, topk_idx: torch.Tensor, T: int, H: int, W: int, n_prefix: int, stride: int
+) -> torch.Tensor:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _v0_asym_topk_parent_fwd_v1(v0_pool, topk_idx, T, H, W, n_prefix, stride)
+
+
+def _v0_asym_topk_parent_bwd_autocast(
+    dout: torch.Tensor, topk_idx: torch.Tensor, T: int, H: int, W: int, n_prefix: int, stride: int
+) -> torch.Tensor:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _v0_asym_topk_parent_bwd_v1(dout, topk_idx, T, H, W, n_prefix, stride)
+
+
+_SECOND_OPT_FA3D_AUTOCAST_LIB.impl("v0_asym_topk_parent_fwd_v1", _v0_asym_topk_parent_fwd_autocast, "AutocastCUDA")
+_SECOND_OPT_FA3D_AUTOCAST_LIB.impl("v0_asym_topk_parent_bwd_v1", _v0_asym_topk_parent_bwd_autocast, "AutocastCUDA")
 
 
 class _FusedFA3DQKVPrepFn(torch.autograd.Function):
@@ -6500,6 +7007,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         asym_kv_stride: int = 2,
         asym_kv_min_hw: int = 24,
         asym_kv_topk_k: int = 0,
+        asym_kv_v0_resid_mode: str = "parent_gather",
         use_fp8_sdpa: bool = False,
         fp8_sdpa_allow_asym_t8: bool = False,
         fp8_sdpa_ds_scale_coef: float = 0.25,
@@ -6554,6 +7062,13 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         self.asym_kv_stride = max(1, int(asym_kv_stride))
         self.asym_kv_min_hw = max(0, int(asym_kv_min_hw))
         self.asym_kv_topk_k = max(0, int(asym_kv_topk_k))
+        v0_mode = str(asym_kv_v0_resid_mode or "parent_gather").strip().lower()
+        if v0_mode not in ("parent_gather", "exact_gather", "off"):
+            raise ValueError(
+                f"Unsupported asym_kv_v0_resid_mode={asym_kv_v0_resid_mode!r}; "
+                "choose 'parent_gather', 'exact_gather', or 'off'"
+            )
+        self.asym_kv_v0_resid_mode = v0_mode
         self.use_fp8_sdpa = bool(use_fp8_sdpa)
         self.s15_fp8_sdpa_active = bool(use_s15_fp8_sdpa)
         self._s15_use_delayed_amax = bool(s15_use_delayed_amax)
@@ -6658,13 +7173,19 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         *,
         k_per_frame: int | None = None,
         stride: int | None = None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        return_topk_idx: bool = False,
+    ) -> (
+        tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]
+        | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None]
+    ):
         """Build `AsymKV-TopK` tokens & exact per-batch 3D RoPE (`[B, L_kv - R, D//2]`).
 
         Pools frames `t=1..T-1` with `stride×stride` avg-pool and appends the top-`K` highest-salience
         full-resolution spatial tokens per frame `t=1..T-1` with their exact `(t, h, w)` RoPE coordinates.
         Accepts `salience_map` shaped `[B, T, H, W]`, `[B, T, H*W]`, `[B, T, 1, H, W]`,
         `[B, T-1, H, W]`, or `[B, T-1, H*W]`.
+        When `return_topk_idx=True`, also returns `topk_idx [B, T-1, k_eff]` (`int64` in `[0, H*W)`)
+        for `build_v0_asym_topk` `v0_resid` alignment.
         """
         T, H, W = (int(thw[0]), int(thw[1]), int(thw[2]))
         R = int(n_prefix_tokens)
@@ -6674,6 +7195,8 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         x_pool = self._pool_asym_kv_tokens(x_flat, B, thw, R, s)
         if T <= 1 or k_req <= 0 or HW == 0:
             kv_cs = self._get_asym_kv_rope(thw, x_flat.device, stride=s, t_offset=0) if self.use_3d_rope else None
+            if return_topk_idx:
+                return x_pool, kv_cs, None
             return x_pool, kv_cs
 
         sal = salience_map.detach().float()
@@ -6716,7 +7239,86 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             cos_k = torch.cat((cos_base.unsqueeze(0).expand(B, -1, -1), cos_topk), dim=1).contiguous()
             sin_k = torch.cat((sin_base.unsqueeze(0).expand(B, -1, -1), sin_topk), dim=1).contiguous()
             kv_cs = (cos_k, sin_k)
+        if return_topk_idx:
+            return x_kv, kv_cs, topk_idx
         return x_kv, kv_cs
+
+    def build_v0_asym_topk(
+        self,
+        v0_resid: torch.Tensor,
+        topk_idx: torch.Tensor | None,
+        B: int,
+        thw: tuple[int, int, int],
+        n_prefix_tokens: int = 0,
+        *,
+        stride: int | None = None,
+        mode: str = "parent_gather",
+    ) -> torch.Tensor | None:
+        """Align ResFormer `v0_resid` to `AsymKV-TopK` `v` shape `[B, L_pool + (T-1)*k_eff, H_v, D]`.
+
+        Handles both the live `2H:2G:4A` pooled-`v0` case (`v0_resid` from Block-2 `AsymKV` has
+        shape `[B, L_pool, H_v, D]`, NOT full-res `L_full`!) and unpooled full-res `v0_resid`:
+          - `mode="parent_gather"` (default, 0 extra matmul, 0 extra VRAM, `grad_checkpoint` & `S15` safe):
+            maps each salient full-res token `(h_tok, w_tok)` in frame `t' = 0..T-2` to its exact
+            `s×s` parent token in `v0_pool[:, R + HW + t'*hp_s*wp_s + (h_tok//s)*wp_s + (w_tok//s)]`.
+          - `mode="exact_gather"`: when `v0_resid` is full-res (`L_full`), gathers exact unpooled
+            salient tokens directly from `v0_resid`; falls back cleanly to `parent_gather` if
+            `v0_resid` is already pooled (`L_pool`).
+          - `mode="off"`: returns `None` (disables `v0_resid` on TopK blocks).
+        """
+        eff_mode = str(mode or "parent_gather").strip().lower()
+        if eff_mode == "off":
+            return None
+        if eff_mode not in ("parent_gather", "exact_gather"):
+            raise ValueError(f"Unsupported build_v0_asym_topk mode={mode!r}; choose 'parent_gather', 'exact_gather', or 'off'")
+
+        T, H, W = (int(thw[0]), int(thw[1]), int(thw[2]))
+        R = int(n_prefix_tokens)
+        HW = H * W
+        s = self.asym_kv_stride if stride is None else max(1, int(stride))
+        hp_s = (H + s - 1) // s
+        wp_s = (W + s - 1) // s
+        L_full = R + T * HW
+        L_pool = R + HW + max(0, T - 1) * hp_s * wp_s
+
+        B_v, L_v0, H_v, D_v = v0_resid.shape
+        if B_v != B:
+            raise ValueError(f"v0_resid batch {B_v} != expected B={B}")
+        if T <= 1 or topk_idx is None or topk_idx.numel() == 0:
+            if L_v0 == L_full and L_full != L_pool and s > 1:
+                v0_p = self._pool_asym_kv_tokens(v0_resid.reshape(B, L_full, H_v * D_v), B, thw, R, s)
+                return v0_p.view(B, L_pool, H_v, D_v)
+            return v0_resid
+
+        if topk_idx.ndim != 3 or topk_idx.shape[0] != B or topk_idx.shape[1] != (T - 1):
+            raise ValueError(f"topk_idx shape {tuple(topk_idx.shape)} != expected {(B, T - 1, 'k_eff')}")
+        k_eff = int(topk_idx.shape[2])
+        L_topk = L_pool + (T - 1) * k_eff
+        if L_v0 == L_topk:
+            return v0_resid
+
+        if L_v0 == L_pool:
+            v0_pool = v0_resid
+            v0_full: torch.Tensor | None = None
+        elif L_v0 == L_full:
+            v0_full = v0_resid
+            v0_pool = self._pool_asym_kv_tokens(v0_resid.reshape(B, L_full, H_v * D_v), B, thw, R, s).view(
+                B, L_pool, H_v, D_v
+            )
+        else:
+            raise ValueError(
+                f"v0_resid length L_v0={L_v0} does not match L_pool={L_pool}, L_full={L_full}, or L_topk={L_topk}"
+            )
+
+        if eff_mode == "exact_gather" and v0_full is not None:
+            t_full_base = (torch.arange(T - 1, device=v0_full.device, dtype=torch.long) * HW).view(1, T - 1, 1)
+            gather_idx = (R + HW + t_full_base + topk_idx.to(device=v0_full.device, dtype=torch.long)).reshape(
+                B, (T - 1) * k_eff
+            )
+            v0_topk = torch.gather(v0_full, 1, gather_idx[:, :, None, None].expand(-1, -1, H_v, D_v))
+            return torch.cat((v0_pool, v0_topk), dim=1).contiguous()
+
+        return _v0_asym_topk_parent_fwd_v1(v0_pool, topk_idx, T, H, W, R, s)
 
     def _can_use_s15(
         self,
@@ -7136,12 +7738,30 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             if attn_mask is not None and attn_mask.shape[-1] != L_kv_expected:
                 use_asym = False
 
+        eff_v0_resid = v0_resid
         if use_asym:
             assert thw is not None
             if self.asym_kv_topk_k > 0 and salience_map is not None:
-                x_kv, kv_cos_sin = self.build_asym_kv_topk(
-                    x_flat, salience_map, B, thw, n_prefix_tokens, k_per_frame=self.asym_kv_topk_k, stride=self.asym_kv_stride
+                x_kv, kv_cos_sin, topk_idx = self.build_asym_kv_topk(
+                    x_flat,
+                    salience_map,
+                    B,
+                    thw,
+                    n_prefix_tokens,
+                    k_per_frame=self.asym_kv_topk_k,
+                    stride=self.asym_kv_stride,
+                    return_topk_idx=True,
                 )
+                if eff_v0_resid is not None:
+                    eff_v0_resid = self.build_v0_asym_topk(
+                        eff_v0_resid,
+                        topk_idx,
+                        B,
+                        thw,
+                        n_prefix_tokens,
+                        stride=self.asym_kv_stride,
+                        mode=self.asym_kv_v0_resid_mode,
+                    )
             else:
                 x_kv = self._pool_asym_kv_tokens(x_flat, B, thw, n_prefix_tokens, self.asym_kv_stride)
                 if self.use_3d_rope:
@@ -7164,7 +7784,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             attn_mask=attn_mask,
             n_prefix_tokens=n_prefix_tokens,
             return_kv=return_kv,
-            v0_resid=v0_resid,
+            v0_resid=eff_v0_resid,
             v_resid_lambda=v_resid_lambda,
             kv_cos_sin=kv_cos_sin,
         )
@@ -7413,6 +8033,7 @@ __all__ = [
     "create_s15_amax_ring",
     "cudnn_fp8_sdpa",
     "enable_cudnn_fp8_sdpa",
+    "export_s15_state",
     "fused_bhld_out_proj_mxfp8",
     "get_cudnn_version",
     "is_cudnn_fp8_sdpa_available",
@@ -7420,9 +8041,11 @@ __all__ = [
     "reset_s15_amax_ring",
     "reset_s15_amax_rings",
     "resolve_3d_rope_dims",
+    "restore_s15_state",
     "s15_fa3d_qkv_prep_fp8_sdpa",
     "set_fov_norm_rope",
     "set_fp8_sdpa_enabled",
+    "set_s15_ds_delayed_scale",
     "set_s15_fp8_sdpa_enabled",
     "triton_asym_kv_pool2x2_blc_v1",
     "vos_fa3d_qkv_prep_v1",

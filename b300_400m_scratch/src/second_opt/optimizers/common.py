@@ -14,7 +14,7 @@ import torch.nn as nn
 from second_opt.distributed import ShardingPlan
 from second_opt.model import MatrixParamSpec, ParameterPartition
 from second_opt.optimizers.it_cancels import no_tf32
-from second_opt.train import TIMING_KEYS, HybridOptimizer
+from second_opt.train import TIMING_KEYS, HybridOptimizer, _load_state_dict_preserving_groups
 
 try:
     import triton
@@ -1661,7 +1661,20 @@ class CautiousAdamW(torch.optim.Optimizer):
         self._fast_group_cache.clear()
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        old_pg_list = self.param_groups
+        old_groups = list(old_pg_list)
         super().load_state_dict(state_dict)
+        if len(old_groups) == len(self.param_groups):
+            for old_g, new_g in zip(old_groups, self.param_groups):
+                if old_g is not new_g:
+                    old_g.clear()
+                    old_g.update(new_g)
+                old_g.setdefault("base_lr", float(old_g["lr"]))
+            old_pg_list[:] = old_groups
+            self.param_groups = old_pg_list
+        else:
+            for g in self.param_groups:
+                g.setdefault("base_lr", float(g["lr"]))
         self._ptr_cache.clear()
         self._fast_group_cache.clear()
         self._fast_plan = None
@@ -2701,11 +2714,24 @@ class _CompositeAuxOptimizer:
         self._aux_side_stream: torch.cuda.Stream | None = None
         self._ev_aux_start: torch.cuda.Event | None = None
         self._ev_cadamw_done: torch.cuda.Event | None = None
-        self.param_groups: list[dict[str, Any]] = []
+        self._refresh_param_groups()
+
+    @property
+    def param_groups(self) -> list[dict[str, Any]]:
+        """Dynamically return live sub-optimizer `param_groups` dicts (never orphaned across `load_state_dict`)."""
+        groups: list[dict[str, Any]] = []
         for opt in self.sub_optimizers:
             for g in opt.param_groups:
                 g.setdefault("base_lr", float(g["lr"]))
-                self.param_groups.append(g)
+                groups.append(g)
+        return groups
+
+    def _refresh_param_groups(self) -> list[dict[str, Any]]:
+        for opt in self.sub_optimizers:
+            fn = getattr(opt, "_refresh_param_groups", None)
+            if callable(fn):
+                fn()
+        return self.param_groups
 
     def set_fused_clip_scale(self, clip_scale: torch.Tensor | None) -> None:
         for opt in self.sub_optimizers:
@@ -2915,7 +2941,8 @@ class _CompositeAuxOptimizer:
                 f"got {len(sub_states)}"
             )
         for opt, st in zip(self.sub_optimizers, sub_states):
-            opt.load_state_dict(st)
+            _load_state_dict_preserving_groups(opt, st)
+        self._refresh_param_groups()
 
 
 class _RefreshableHybridOptimizer(HybridOptimizer):

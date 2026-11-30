@@ -5711,6 +5711,21 @@ def _rot_dd_bilin(G: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Te
 # =============================================================================
 
 
+_GDN2_GLUON_SM103_MOD: Any = False
+
+
+def _get_gdn2_gluon_sm103() -> Any:
+    global _GDN2_GLUON_SM103_MOD
+    if _GDN2_GLUON_SM103_MOD is False:
+        try:
+            from second_opt.vos import gdn2_gluon_sm103 as _ggm
+
+            _GDN2_GLUON_SM103_MOD = _ggm if _ggm.is_gdn2_gluon_sm103_available() else None
+        except Exception:
+            _GDN2_GLUON_SM103_MOD = None
+    return _GDN2_GLUON_SM103_MOD
+
+
 class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
     """Bidirectional Frame-Chunk Gated DeltaNet-2 (`arXiv:2605.22791`) 3D Video Mixer.
 
@@ -5746,6 +5761,7 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         m3_mimo_rank: int = 2,
         cache_fwd_intermediates: bool = True,
         use_occ_freeze: bool = False,
+        use_gluon_gdn2: bool = True,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -5781,6 +5797,7 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         self.m3_mimo_rank = max(1, int(m3_mimo_rank))
         self.cache_fwd_intermediates = bool(cache_fwd_intermediates)
         self.use_occ_freeze = bool(use_occ_freeze)
+        self.use_gluon_gdn2 = bool(use_gluon_gdn2)
         # Signal to regional_compile that S4 fused Triton prologue is natively built in
         self._gdn2_fast_patched = True
 
@@ -6147,11 +6164,25 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
                         cos, sin, init_arg, has_init, R, T, N, nf, bool(self.use_2d_rope), float(self.rms_norm_eps),
                     )[:2]
                 else:
-                    out_4d, S_final = _GDN2CoreWave6Fn.apply(
-                        q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, self.o_norm_w, self.d_skip,
-                        cos, sin, init_arg, has_init, R, T, N, nf, bool(self.use_2d_rope), float(self.rms_norm_eps),
-                        bool(self.cache_fwd_intermediates),
-                    )
+                    _gluon_mod = _get_gdn2_gluon_sm103() if bool(getattr(self, "use_gluon_gdn2", True)) else None
+                    if (
+                        _gluon_mod is not None
+                        and bool(self.cache_fwd_intermediates)
+                        and _gluon_mod._can_use_gluon_gdn2_core(q_all, N, D)
+                    ):
+                        out_4d, S_final = _gluon_mod.gdn2_gluon_core(
+                            q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, self.o_norm_w, self.d_skip,
+                            cos, sin, init_state,
+                            R=R, T=T, N=N, n_fwd_heads=nf,
+                            use_rope=bool(self.use_2d_rope), rms_norm_eps=float(self.rms_norm_eps),
+                            cache_fwd_intermediates=True,
+                        )
+                    else:
+                        out_4d, S_final = _GDN2CoreWave6Fn.apply(
+                            q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, self.o_norm_w, self.d_skip,
+                            cos, sin, init_arg, has_init, R, T, N, nf, bool(self.use_2d_rope), float(self.rms_norm_eps),
+                            bool(self.cache_fwd_intermediates),
+                        )
             else:
                 if compiling:
                     out_4d, S_final = _gdn2_core_fwd_op(

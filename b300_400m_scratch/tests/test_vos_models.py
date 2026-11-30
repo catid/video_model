@@ -1425,7 +1425,7 @@ def test_gen8a_six_monster_presets_budget_sharding_gn_mxfp8_and_debug_twins() ->
     from second_opt.vos.fp8_linear import FP8Config, replace_linear_with_fp8
     from second_opt.vos.fused_gn_gelu import set_fused_gn_gelu_enabled
 
-    assert len(vos_models.VOS_PRESETS) == 97, f"Expected 97 official VOS_PRESETS, got {len(vos_models.VOS_PRESETS)}"
+    assert len(vos_models.VOS_PRESETS) == 111, f"Expected 111 official VOS_PRESETS, got {len(vos_models.VOS_PRESETS)}"
 
     specs = [
         (

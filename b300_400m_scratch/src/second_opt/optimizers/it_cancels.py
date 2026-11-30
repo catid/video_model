@@ -52,15 +52,21 @@ except ImportError:  # pragma: no cover
 # Static Workspace & Identity Caches (Zero Steady-State Mallocs, CUDA-Graph Safe)
 # =============================================================================
 
-_MAX_WORKSPACE_ENTRIES = 64
-_WORKSPACE_CACHE: OrderedDict[tuple[str, int, torch.dtype, tuple[int, ...]], torch.Tensor] = OrderedDict()
-_EYE_CACHE: dict[tuple[int, int, str, torch.dtype], torch.Tensor] = {}
+_MAX_WORKSPACE_ENTRIES = 128
+_WORKSPACE_CACHE: OrderedDict[tuple[str, int, int, torch.dtype, tuple[int, ...]], torch.Tensor] = OrderedDict()
+_EYE_CACHE: dict[tuple[int, int, int, str, torch.dtype], torch.Tensor] = {}
 
 
 def clear_workspace_cache() -> None:
     """Release all cached static scratch buffers and cached identity matrices."""
     _WORKSPACE_CACHE.clear()
     _EYE_CACHE.clear()
+
+
+def _current_stream_id(device: torch.device) -> int:
+    if device.type != "cuda":
+        return 0
+    return int(torch.cuda.current_stream(device).cuda_stream)
 
 
 def _is_capturing(device: torch.device) -> bool:
@@ -80,14 +86,16 @@ def _get_workspace(
     *,
     zero_init: bool = False,
 ) -> torch.Tensor:
-    """Return a cached contiguous workspace tensor (CUDA-graph safe).
+    """Return a stream-scoped cached contiguous workspace tensor (CUDA-graph safe).
 
-    On a cache hit, returns the pre-allocated static buffer with zero allocations.
-    On a cache miss during CUDA graph capture, allocates directly inside the graph
-    memory pool without polluting the global cache.
+    Keyed by `(tag, dev_idx, stream_id, dtype, shape)` so concurrent CUDA streams
+    never alias mutable scratch buffers. On a cache hit, returns the pre-allocated
+    static buffer with zero allocations. On a cache miss during CUDA graph capture,
+    allocates directly inside the graph memory pool without polluting the global cache.
     """
     dev_idx = device.index if device.index is not None else (-1 if device.type == "cpu" else torch.cuda.current_device())
-    key = (tag, dev_idx, dtype, shape)
+    stream_id = _current_stream_id(device)
+    key = (tag, dev_idx, stream_id, dtype, shape)
     buf = _WORKSPACE_CACHE.get(key)
     if buf is not None:
         _WORKSPACE_CACHE.move_to_end(key)
@@ -101,9 +109,15 @@ def _get_workspace(
 
 
 def _get_eye(r: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    """Return a cached (r, r) identity matrix without allocating per refresh."""
+    """Return a stream-scoped cached (r, r) identity matrix without allocating per refresh.
+
+    Keyed by `(r, dev_idx, stream_id, device.type, dtype)` so concurrent CUDA streams
+    (e.g., multi-stream Block-Schur Cholesky refresh) never read an uninitialized `eye`
+    tensor still being filled asynchronously on another stream.
+    """
     dev_idx = device.index if device.index is not None else (-1 if device.type == "cpu" else torch.cuda.current_device())
-    key = (r, dev_idx, device.type, dtype)
+    stream_id = _current_stream_id(device)
+    key = (r, dev_idx, stream_id, device.type, dtype)
     eye = _EYE_CACHE.get(key)
     if eye is not None:
         return eye

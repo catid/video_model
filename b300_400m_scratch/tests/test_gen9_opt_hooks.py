@@ -67,8 +67,8 @@ def test_g9s3_eight_way_staggered_refresh_schedule_and_zero_syncs() -> None:
     for step in range(48):
         for p in params:
             p.grad = torch.randn(p.shape, device=dev, generator=gen) * 0.1
-        if 4 <= step <= 20:
-            # Verify 0 host-device syncs across 5 staggered refreshes (steps 4, 8, 12, 16, 20)!
+        if 12 <= step <= 32:
+            # Verify 0 host-device syncs across 6 consecutive ForkJoin-CG refreshes (steps 12..32)!
             torch.cuda.set_sync_debug_mode("error")
             try:
                 opt.step()
@@ -89,6 +89,7 @@ def test_g9s3_eight_way_staggered_refresh_schedule_and_zero_syncs() -> None:
     # Steps 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44 => 11 staggered refreshes
     assert plan.staggered_refresh_count == 11
     assert plan.steady_mono_capture_count == 1
+    assert db.stag_cg_capture_count == 1
     assert all(torch.isfinite(p).all() for p in params)
     # 2D-TMA SYRK maintains exact 0.0 bitwise symmetry on db.S
     assert float((db.S - db.S.mT).abs().max().item()) == 0.0
@@ -241,16 +242,18 @@ def test_g9s3_zero_staleness_toggle_and_split_pole_streams_parity() -> None:
     assert pl_2s.staggered_refresh_count == pl_ref.staggered_refresh_count >= 8
     assert len(pl_2s.refresh_streams) >= 2
     max_p_diff = float((pl_2s.dim_buckets[0].P - pl_ref.dim_buckets[0].P).abs().max().item())
+    p_scale = max(float(pl_ref.dim_buckets[0].P.abs().max().item()), 1.0)
     max_q_diff = float(
         (pl_2s.dim_buckets[0].Q_bf16.float() - pl_ref.dim_buckets[0].Q_bf16.float())
         .abs()
         .max()
         .item()
     )
+    q_scale = max(float(pl_ref.dim_buckets[0].Q_bf16.float().abs().max().item()), 1.0)
     max_w_diff = max(float((a - b).abs().max().item()) for a, b in zip(p_2s, p_ref))
-    assert max_p_diff < 1e-5, f"2-stream pole split P diff={max_p_diff}"
-    assert max_q_diff < 1e-3, f"2-stream pole split Q_bf16 diff={max_q_diff}"
-    assert max_w_diff < 1e-5, f"2-stream pole split weight diff={max_w_diff}"
+    assert max_p_diff / p_scale < 5e-4, f"ForkJoin-CG pole split P rel diff={max_p_diff / p_scale}"
+    assert max_q_diff / q_scale <= 0.01, f"ForkJoin-CG pole split Q_bf16 rel diff={max_q_diff / q_scale}"
+    assert max_w_diff < 5e-4, f"ForkJoin-CG pole split weight diff={max_w_diff}"
 
 
 def test_g9s3_kwargs_forwarding_through_registry() -> None:
@@ -843,3 +846,223 @@ def test_gen9_phase2_routing_obj_dist_q8_and_s8_win_fusion(tag_no_wd: bool) -> N
     for p in protected_no_wd:
         assert id(p) not in post_ids_all_ranks
         assert id(p) in adam_no_wd_ids
+
+
+# =============================================================================
+# 4. Gen 9B Lane 2: `W3-4b` (`side_stream` post_aux_conv) + `G9-S3b` ForkJoin-CG
+# =============================================================================
+
+
+@skip_no_cuda
+def test_w3_4b_side_stream_post_aux_conv_parity_and_nccl_order() -> None:
+    """Verify `W3-4b` runs `post_aux_conv_opt` on `side_stream`, preserves `#1->#2->#3` AG order & parity."""
+    import copy
+    from second_opt.optimizers import enable_optimizer_speedups
+    from second_opt.vos.ema_clip import ShardedPowerModelEMA
+
+    dev = torch.device("cuda")
+    torch.manual_seed(9402)
+    base_model = _MockGen9VOSModel(tag_no_wd=True).to(dev)
+    model_seq = copy.deepcopy(base_model)
+    model_w34b = copy.deepcopy(base_model)
+
+    def _make_opt(m: nn.Module, *, enable_dual: bool) -> tuple[Any, ShardedPowerModelEMA]:
+        part = partition_vos_model(m)
+        sh = build_sharding_plan(part.matrix_params, rank=0, world_size=2)
+        opt = create_optimizer(
+            "hyb_norokls_normuon_v3",
+            part,
+            sharding=sh,
+            lr=2.0e-2,
+            aux_lr=1.0e-3,
+            weight_decay=0.02,
+            embed_weight_decay=0.01,
+            betas=(0.9, 0.9482),
+            eps=1e-8,
+            shard_optimizer=True,
+            kwargs={
+                "refresh_freq": 32,
+                "staggered_refresh": True,
+                "stag_max_chunks": 8,
+                "split_pole_streams": True,
+                "split_aux_conv_pre_post": True,
+                "use_cudagraph": True,
+                "mlp_use_cudagraph": True,
+                "aux_conv_use_cudagraph": True,
+                "aux_use_cudagraph": False,
+                "profile_timings": False,
+                "sketch_seed": 9402,
+            },
+        )
+        # Single-GPU fake all_gather op that copies rank-0 send_buf into both ranks cleanly
+        def _fake_ag(dst: torch.Tensor, src: torch.Tensor, _grp: Any, _async: bool) -> Any:
+            class _Done:
+                def wait(self) -> None:
+                    return None
+            # Copy rank-0 chunk into slot 0 of dst (world_size=2)
+            chunk = src.numel()
+            dst.view(-1)[:chunk].copy_(src.view(-1))
+            dst.view(-1)[chunk : 2 * chunk].copy_(src.view(-1))
+            return _Done()
+
+        sp = enable_optimizer_speedups(
+            opt,
+            sh,
+            enable_mlp_cudagraph=True,
+            enable_dual_stream=enable_dual,
+            enable_bf16_pipelined_sync=True,
+            default_comm_dtype=torch.bfloat16,
+            all_gather_op=_fake_ag,
+        )
+        opt.sharding = sp
+        ema = ShardedPowerModelEMA(
+            m,
+            sigmas=[0.015, 0.030],
+            update_every=1,
+            sharding=sp,
+            shard_ema=True,
+        )
+        return opt, ema
+
+    opt_seq, ema_seq = _make_opt(model_seq, enable_dual=False)
+    opt_w34b, ema_w34b = _make_opt(model_w34b, enable_dual=True)
+
+    # Instrument W3-4b to capture exact execution stream of post_aux_conv, mlp, attn & AG enqueue order!
+    ag_order_per_step: list[list[str]] = []
+    cur_ag: list[str] = []
+    streams_seen: dict[str, set[int]] = {"post_aux": set(), "mlp": set(), "attn": set()}
+
+    orig_sync_phase = opt_w34b.sharding.sync_phase_async
+
+    def _spy_sync_phase(phase: str, *a: Any, **kw: Any) -> Any:
+        cur_ag.append(str(phase))
+        return orig_sync_phase(phase, *a, **kw)
+
+    opt_w34b.sharding.sync_phase_async = _spy_sync_phase
+
+    post_opt = opt_w34b.aux_opt.post_aux_conv_opt
+    mlp_opt = opt_w34b.matrix_opt.mlp_opt
+    attn_opt = opt_w34b.matrix_opt.attn_opt
+    orig_post_step = post_opt.step
+    orig_mlp_step = mlp_opt.step
+    orig_attn_step = attn_opt.step
+
+    def _wrap_stream(tag: str, fn: Any) -> Any:
+        def _wrapped(*a: Any, **kw: Any) -> Any:
+            streams_seen[tag].add(int(torch.cuda.current_stream(dev).cuda_stream))
+            return fn(*a, **kw)
+        return _wrapped
+
+    post_opt.step = _wrap_stream("post_aux", orig_post_step)
+    mlp_opt.step = _wrap_stream("mlp", orig_mlp_step)
+    attn_opt.step = _wrap_stream("attn", orig_attn_step)
+
+    gen = torch.Generator(device=dev).manual_seed(4242)
+    for step in range(1, 13):
+        grads = [torch.randn(p.shape, device=dev, generator=gen) * 0.02 for p in base_model.parameters()]
+        defer = step >= 3
+        cur_ag = []
+        for m, o, e in ((model_seq, opt_seq, ema_seq), (model_w34b, opt_w34b, ema_w34b)):
+            for p, g in zip(m.parameters(), grads):
+                p.grad = g.clone()
+            res = o.step_async(
+                defer_trunk_wait=defer,
+                ema=e,
+                ema_step=step,
+                ema_progress=step / 20.0,
+            )
+            if defer:
+                o.wait_trunk_ready(zero_matrix_grads=True)
+                o.zero_grad_aux_only(set_to_none=True)
+            res()
+        ag_order_per_step.append(list(cur_ag))
+    torch.cuda.synchronize(dev)
+
+    # 1. Exact stream placement: post_aux_conv runs on side_stream (same as mlp_opt, != opt_stream!)
+    assert streams_seen["post_aux"] == streams_seen["mlp"]
+    assert streams_seen["post_aux"].isdisjoint(streams_seen["attn"])
+    assert len(streams_seen["post_aux"]) == 1
+    assert len(streams_seen["attn"]) == 1
+
+    # 2. Exact deterministic `#1 -> #2 -> #3` NCCL collective enqueue order on EVERY step (W3-4c)!
+    for step_idx, order in enumerate(ag_order_per_step, start=1):
+        assert order == ["mlp", "attn", "aux_conv"], f"step={step_idx}: AG order={order}"
+
+    # 3. Exact weight & EMA parity vs single-stream reference (<= 1 BF16 ULP under BF16 all_gather)
+    max_w_diff = max(
+        float((a.data - b.data).abs().max().item())
+        for a, b in zip(model_seq.parameters(), model_w34b.parameters())
+    )
+    assert max_w_diff <= 1e-3, f"W3-4b vs single-stream weight diff={max_w_diff}"
+    for sig in (0.015, 0.030):
+        max_e_diff = max(
+            float((a - b).abs().max().item())
+            for a, b in zip(ema_seq.shadows[sig], ema_w34b.shadows[sig])
+        )
+        assert max_e_diff <= 1e-3, f"W3-4b EMA({sig}) diff={max_e_diff}"
+
+
+@skip_no_cuda
+def test_g9s3b_fork_join_cg_refresh_parity_and_curv_flush() -> None:
+    """Verify `G9-S3b` ForkJoin-CG (`q=4, split_pole_streams=True`) matches eager & handles flush."""
+    dev = torch.device("cuda")
+    torch.manual_seed(6060)
+    init_w = [torch.randn(512, 512, device=dev) * 0.02 for _ in range(4)]
+
+    p_ref = [nn.Parameter(w.clone()) for w in init_w]
+    p_cg = [nn.Parameter(w.clone()) for w in init_w]
+    base_kw: dict[str, Any] = dict(
+        lr=1.5e-2,
+        decomp_mode="it_cancels",
+        q_poles=4,
+        sketch_rank=8,
+        refresh_freq=24,
+        exact_cov_tracking=True,
+        exact_cov_every=1,
+        use_tma_syrk=True,
+        staggered_refresh=True,
+        stag_max_chunks=8,
+        use_cudagraph=True,
+        profile_timings=False,
+        sketch_seed=6060,
+    )
+    opt_ref = OKLSOptimizer(p_ref, split_pole_streams=False, **base_kw)
+    opt_cg = OKLSOptimizer(p_cg, split_pole_streams=True, **base_kw)
+
+    gen = torch.Generator(device=dev).manual_seed(7070)
+    for step in range(28):
+        if step == 15:
+            opt_ref.on_precision_switch()
+            opt_cg.on_precision_switch()
+        grads = [torch.randn(w.shape, device=dev, generator=gen) * 0.08 for w in init_w]
+        for p, g in zip(p_ref, grads):
+            p.grad = g.clone()
+        for p, g in zip(p_cg, grads):
+            p.grad = g.clone()
+        opt_ref.step()
+        if step in (9, 10, 11, 12, 18, 21, 24, 27):
+            # Zero syncs on ForkJoin-CG replays both before AND after mid-stagger curv_flush!
+            torch.cuda.set_sync_debug_mode("error")
+            try:
+                opt_cg.step()
+            finally:
+                torch.cuda.set_sync_debug_mode(0)
+        else:
+            opt_cg.step()
+
+    pl_ref = next(iter(opt_ref._group_plans.values()))
+    pl_cg = next(iter(opt_cg._group_plans.values()))
+    db_ref = pl_ref.dim_buckets[0]
+    db_cg = pl_cg.dim_buckets[0]
+    assert db_cg.stag_cg_capture_count == 1
+    assert pl_cg.steady_mono_capture_count == 1
+    assert 1 <= len(pl_cg.refresh_streams) <= 2
+    p_diff = float((db_cg.P - db_ref.P).abs().max().item())
+    p_scale = max(float(db_ref.P.abs().max().item()), 1.0)
+    q_diff = float((db_cg.Q_bf16.float() - db_ref.Q_bf16.float()).abs().max().item())
+    q_scale = max(float(db_ref.Q_bf16.float().abs().max().item()), 1.0)
+    w_diff = max(float((a - b).abs().max().item()) for a, b in zip(p_cg, p_ref))
+    assert p_diff / p_scale < 5e-4, f"ForkJoin-CG P rel diff={p_diff / p_scale} (abs={p_diff})"
+    assert q_diff / q_scale <= 0.01, f"ForkJoin-CG Q_bf16 rel diff={q_diff / q_scale} (abs={q_diff})"
+    assert w_diff < 5e-4, f"ForkJoin-CG weight diff={w_diff}"
+

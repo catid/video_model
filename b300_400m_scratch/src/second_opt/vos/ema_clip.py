@@ -25,6 +25,8 @@ from __future__ import annotations
 import contextlib
 import inspect
 import math
+import sys
+import warnings
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import torch
@@ -387,6 +389,86 @@ if _HAS_TRITON:
             tl.store(TotalSq_ptr, 0.0)
         if HAS_EXTRA:
             total_sq = total_sq + tl.load(ExtraSq_ptr)
+        total_norm = tl.sqrt(total_sq)
+        step = tl.load(Step_ptr) + 1
+        tl.store(Step_ptr, step)
+        mu = tl.load(Mu_ptr)
+        var = tl.load(Var_ptr)
+
+        is_nan = total_norm != total_norm
+        is_nonfinite = (total_norm - total_norm) != 0.0
+        one_m_alpha = 1.0 - alpha
+        warmup_clip = tl.minimum(max_norm, 2.5)
+
+        gn_clamped_log = tl.where(is_nan, total_norm, tl.maximum(total_norm, 1e-8))
+        log_gn = tl.log(gn_clamped_log)
+
+        diff_w = log_gn - mu
+        mu_sw = mu + one_m_alpha * diff_w
+        var_sw = alpha * var + one_m_alpha * diff_w * diff_w
+
+        var_c = tl.where(var == var, tl.maximum(var, 1e-6), var)
+        std = tl.sqrt(var_c)
+        raw_dc = tl.exp(mu + zmax * std)
+        dc_sp = tl.where(
+            raw_dc == raw_dc,
+            tl.minimum(tl.maximum(raw_dc, min_norm), max_norm),
+            raw_dc,
+        )
+        dc_sp_c = tl.where(dc_sp == dc_sp, tl.maximum(dc_sp, 1e-8), dc_sp)
+        log_dc = tl.log(dc_sp_c)
+        both_not_nan = (log_gn == log_gn) & (log_dc == log_dc)
+        capped_log = tl.where(both_not_nan, tl.minimum(log_gn, log_dc), log_gn + log_dc)
+        diff_p = capped_log - mu
+        mu_sp = mu + one_m_alpha * diff_p
+        var_sp = alpha * var + one_m_alpha * diff_p * diff_p
+
+        is_step1 = step == 1
+        is_warmup = (step > 1) & (step <= warmup_steps)
+        mu_new = tl.where(is_step1, log_gn, tl.where(is_warmup, mu_sw, mu_sp))
+        var_new = tl.where(is_step1, var, tl.where(is_warmup, var_sw, var_sp))
+        dyn_clip = tl.where(is_step1, warmup_clip, tl.where(is_warmup, warmup_clip, dc_sp))
+
+        gn_denom = tl.where(is_nan, total_norm, tl.maximum(total_norm, 1e-12))
+        raw_scale = dyn_clip / gn_denom
+        scale = tl.where(raw_scale == raw_scale, tl.minimum(raw_scale, 1.0), raw_scale)
+
+        if GUARD_NONFINITE:
+            mu_out = tl.where(is_nonfinite, mu, mu_new)
+            var_out = tl.where(is_nonfinite, var, var_new)
+            scale_out = tl.where(is_nonfinite, 0.0, scale)
+        else:
+            mu_out = mu_new
+            var_out = var_new
+            scale_out = scale
+
+        tl.store(Mu_ptr, mu_out)
+        tl.store(Var_ptr, var_out)
+        tl.store(TotalNorm_ptr, total_norm)
+        tl.store(ClipScale_ptr, scale_out)
+
+    @triton.jit
+    def _zclip_finalize_from_buckets_kernel(
+        BucketSq_ptr,
+        Step_ptr,
+        Mu_ptr,
+        Var_ptr,
+        TotalNorm_ptr,
+        ClipScale_ptr,
+        zmax,
+        alpha,
+        max_norm,
+        min_norm,
+        warmup_steps,
+        MAX_BUCKETS: tl.constexpr,
+        SLOT_STRIDE: tl.constexpr,
+        GUARD_NONFINITE: tl.constexpr,
+    ):
+        """1-CTA A5-cpp ZClip finalizer: sums 128B-padded per-bucket sq slots & zeroes them."""
+        offs = tl.arange(0, MAX_BUCKETS) * SLOT_STRIDE
+        vals = tl.load(BucketSq_ptr + offs)
+        tl.store(BucketSq_ptr + offs, 0.0)
+        total_sq = tl.sum(vals, axis=0)
         total_norm = tl.sqrt(total_sq)
         step = tl.load(Step_ptr) + 1
         tl.store(Step_ptr, step)
@@ -1264,6 +1346,8 @@ class FusedGPUZClip:
         self._clip_scale_buf = torch.ones((), device=self.device, dtype=torch.float32)
         self._extra_sq_buf = torch.zeros((), device=self.device, dtype=torch.float32)
         self._total_sq_buf = torch.zeros((), device=self.device, dtype=torch.float32)
+        # 128B-padded per-bucket norm^2 slots for A5-cpp (64 buckets x 32 floats = 8 KB)
+        self._bucket_sq_buf = torch.zeros((64, 32), device=self.device, dtype=torch.float32)
 
         # Cached block schedule & 64-slot event-guarded pinned pointer ring
         self._cached_sizes: tuple[int, ...] = ()
@@ -1600,38 +1684,67 @@ class FusedGPUZClip:
         if can_use_hook:
             assert hook_state is not None
             self._step += 1
-            _fast_launch_triton(
-                _zclip_finalize_only_kernel,
-                ("zclip_fin", self.device.index, False, True, self.guard_nonfinite),
-                (1,),
-                (
-                    self._total_sq_buf,
-                    self._extra_sq_buf,
-                    self._step_buf,
-                    self._mu,
-                    self._var,
-                    self._total_norm_buf,
-                    self._clip_scale_buf,
-                    self.zmax,
-                    self.alpha,
-                    self.max_norm,
-                    self.min_norm,
-                    self.warmup_steps,
-                ),
-                {
-                    "HAS_EXTRA": False,
-                    "RESET_TOTAL_SQ": True,
-                    "GUARD_NONFINITE": self.guard_nonfinite,
-                },
-                self.device,
-            )
+            if bool(getattr(hook_state, "uses_bucket_sq_buf", False)):
+                _fast_launch_triton(
+                    _zclip_finalize_from_buckets_kernel,
+                    ("zclip_fin_bkts", self.device.index, 64, 32, self.guard_nonfinite),
+                    (1,),
+                    (
+                        self._bucket_sq_buf,
+                        self._step_buf,
+                        self._mu,
+                        self._var,
+                        self._total_norm_buf,
+                        self._clip_scale_buf,
+                        self.zmax,
+                        self.alpha,
+                        self.max_norm,
+                        self.min_norm,
+                        self.warmup_steps,
+                    ),
+                    {
+                        "MAX_BUCKETS": 64,
+                        "SLOT_STRIDE": 32,
+                        "GUARD_NONFINITE": self.guard_nonfinite,
+                    },
+                    self.device,
+                )
+            else:
+                _fast_launch_triton(
+                    _zclip_finalize_only_kernel,
+                    ("zclip_fin", self.device.index, False, True, self.guard_nonfinite),
+                    (1,),
+                    (
+                        self._total_sq_buf,
+                        self._extra_sq_buf,
+                        self._step_buf,
+                        self._mu,
+                        self._var,
+                        self._total_norm_buf,
+                        self._clip_scale_buf,
+                        self.zmax,
+                        self.alpha,
+                        self.max_norm,
+                        self.min_norm,
+                        self.warmup_steps,
+                    ),
+                    {
+                        "HAS_EXTRA": False,
+                        "RESET_TOTAL_SQ": True,
+                        "GUARD_NONFINITE": self.guard_nonfinite,
+                    },
+                    self.device,
+                )
             hook_state._dirty_gpu_accum = False
             return self._total_norm_buf, self._clip_scale_buf
 
         if hook_state is not None and (
             hook_state._dirty_gpu_accum or hook_state.buckets_accumulated > 0
         ):
-            self._total_sq_buf.zero_()
+            if bool(getattr(hook_state, "uses_bucket_sq_buf", False)):
+                self._bucket_sq_buf.zero_()
+            else:
+                self._total_sq_buf.zero_()
             hook_state._dirty_gpu_accum = False
         return self.compute_clip_scale(parameters)
 
@@ -1642,8 +1755,14 @@ class FusedGPUZClip:
         *,
         hook_state: DDPBF16ZClipHookState | None = None,
         allow_hook: bool = True,
+        out_norm: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Compute total norm & `clip_scale`; scale in-place ONLY if `self.apply_scale=True`."""
+        """Compute total norm & `clip_scale`; scale in-place ONLY if `self.apply_scale=True`.
+
+        If `out_norm` is supplied (e.g. a pre-allocated slot in a deferred pending ring),
+        copies the step's norm into `out_norm` with 0 allocations and 0 host syncs and returns
+        `out_norm` so subsequent steps cannot overwrite earlier deferred records (`ASTRA P1-2`).
+        """
         params_list = list(parameters)
         if hook_state is not None:
             total_norm, _ = self.finalize_from_hook_accum(
@@ -1653,6 +1772,9 @@ class FusedGPUZClip:
             total_norm, _ = self.compute_clip_scale(params_list)
         if self.apply_scale:
             self.apply_scale_inplace(params_list)
+        if out_norm is not None:
+            out_norm.copy_(total_norm.reshape(out_norm.shape))
+            return out_norm
         return total_norm
 
 
@@ -1801,6 +1923,176 @@ bf16_zclip_comm_hook.__annotations__["bucket"] = dist.GradBucket
 bf16_zclip_comm_hook.__annotations__["return"] = torch.futures.Future[torch.Tensor]
 
 
+# =============================================================================
+# Gen 10A A5-cpp: Zero-GIL c10d::CppCommHookInterface BF16 + ZClip Extension
+# =============================================================================
+
+_DDP_BF16_ZCLIP_CPP_EXT: Any = None
+_DDP_BF16_ZCLIP_CPP_LOAD_TRIED: bool = False
+
+
+def _load_ddp_bf16_zclip_cpp_ext() -> Any | None:
+    """Rank-safe file-locked JIT loader for `csrc/ddp_bf16_zclip_hook.cu`."""
+    global _DDP_BF16_ZCLIP_CPP_EXT, _DDP_BF16_ZCLIP_CPP_LOAD_TRIED
+    if _DDP_BF16_ZCLIP_CPP_LOAD_TRIED:
+        return _DDP_BF16_ZCLIP_CPP_EXT
+    _DDP_BF16_ZCLIP_CPP_LOAD_TRIED = True
+    try:
+        import fcntl
+        import hashlib
+        from pathlib import Path
+        from torch.utils.cpp_extension import load as cpp_load
+
+        src_path = Path(__file__).resolve().parent / "csrc" / "ddp_bf16_zclip_hook.cu"
+        if not src_path.is_file():
+            return None
+        src_hash = hashlib.sha256(src_path.read_bytes()).hexdigest()[:12]
+        py_tag = f"py{sys.version_info.major}{sys.version_info.minor}_pt{torch.__version__.replace('+', '_')}_cpp20"
+        build_dir = (
+            Path.home()
+            / ".cache"
+            / "second_opt"
+            / "cpp_ext"
+            / f"ddp_bf16_zclip_{py_tag}_{src_hash}"
+        )
+        build_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = build_dir / ".build.lock"
+        with open(lock_path, "w") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                _DDP_BF16_ZCLIP_CPP_EXT = cpp_load(
+                    name=f"second_opt_ddp_bf16_zclip_{src_hash}",
+                    sources=[str(src_path)],
+                    build_directory=str(build_dir),
+                    extra_cflags=["-O3", "-std=c++20"],
+                    # CRITICAL: NEVER pass --use_fast_math so IEEE NaN/Inf detection stays exact!
+                    extra_cuda_cflags=["-O3", "-std=c++20"],
+                    verbose=False,
+                )
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except Exception as exc:
+        warnings.warn(
+            f"A5-cpp DDP comm hook extension unavailable ({exc!r}); "
+            "falling back to Python Triton bf16_zclip_comm_hook.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        _DDP_BF16_ZCLIP_CPP_EXT = None
+    return _DDP_BF16_ZCLIP_CPP_EXT
+
+
+class DDPBF16ZClipCppHookState:
+    """Drop-in facade around C++ `DDPBF16ZClipCppState` matching `DDPBF16ZClipHookState`."""
+
+    uses_bucket_sq_buf: bool = True
+    is_cpp_hook: bool = True
+
+    def __init__(
+        self,
+        cpp_ext: Any,
+        process_group: Any,
+        *,
+        expected_trainable_numel: int,
+        zclip: FusedGPUZClip | None = None,
+        world_size: int = 0,
+    ) -> None:
+        self._ext = cpp_ext
+        self.process_group = process_group
+        self._zclip: FusedGPUZClip | None = zclip
+        bucket_sq = (
+            zclip._bucket_sq_buf
+            if (zclip is not None and zclip.device.type == "cuda")
+            else None
+        )
+        self._cpp_state = cpp_ext.DDPBF16ZClipCppState(
+            process_group=process_group,
+            bucket_sq_buf=bucket_sq,
+            expected_trainable_numel=int(expected_trainable_numel),
+            world_size=int(world_size),
+        )
+
+    @property
+    def zclip(self) -> FusedGPUZClip | None:
+        return self._zclip
+
+    @zclip.setter
+    def zclip(self, value: FusedGPUZClip | None) -> None:
+        self._zclip = value
+        bucket_sq = (
+            value._bucket_sq_buf
+            if (value is not None and value.device.type == "cuda")
+            else None
+        )
+        self._cpp_state.set_bucket_sq_buf(bucket_sq)
+
+    @property
+    def expected_trainable_numel(self) -> int:
+        return int(self._cpp_state.expected_trainable_numel)
+
+    @property
+    def buckets_accumulated(self) -> int:
+        return int(self._cpp_state.buckets_accumulated)
+
+    @property
+    def accum_numel(self) -> int:
+        return int(self._cpp_state.accum_numel)
+
+    @property
+    def fallback_required(self) -> bool:
+        return bool(self._cpp_state.fallback_required)
+
+    @property
+    def _dirty_gpu_accum(self) -> bool:
+        return bool(self._cpp_state._dirty_gpu_accum)
+
+    @_dirty_gpu_accum.setter
+    def _dirty_gpu_accum(self, value: bool) -> None:
+        self._cpp_state._dirty_gpu_accum = bool(value)
+
+    def reset_step(self) -> None:
+        self._cpp_state.reset_step()
+
+
+def register_bf16_zclip_comm_hook(
+    ddp_model: Any,
+    *,
+    expected_trainable_numel: int,
+    zclip: FusedGPUZClip | None = None,
+    prefer_cpp: bool = True,
+) -> DDPBF16ZClipCppHookState | DDPBF16ZClipHookState:
+    """Register Zero-GIL `A5-cpp` C++ hook on `ddp_model`, auto-falling back to Triton hook."""
+    if prefer_cpp and hasattr(ddp_model, "reducer") and hasattr(ddp_model, "process_group"):
+        ext = _load_ddp_bf16_zclip_cpp_ext()
+        if ext is not None:
+            try:
+                state = DDPBF16ZClipCppHookState(
+                    ext,
+                    ddp_model.process_group,
+                    expected_trainable_numel=expected_trainable_numel,
+                    zclip=zclip,
+                )
+                ext.register_bf16_zclip_cpp_hook(ddp_model.reducer, state._cpp_state)
+                logger_obj = getattr(ddp_model, "logger", None)
+                if logger_obj is not None and hasattr(logger_obj, "_set_comm_hook_name"):
+                    logger_obj._set_comm_hook_name("bf16_zclip_cpp_hook")
+                return state
+            except Exception as exc:
+                warnings.warn(
+                    f"A5-cpp registration failed ({exc!r}); falling back to Python Triton hook.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
+    py_state = DDPBF16ZClipHookState(
+        process_group=getattr(ddp_model, "process_group", None),
+        zclip=zclip,
+        expected_trainable_numel=expected_trainable_numel,
+    )
+    ddp_model.register_comm_hook(state=py_state, hook=bf16_zclip_comm_hook)
+    return py_state
+
+
 def attach_clip_scale_to_optimizer(
     optimizer: Any,
     zclip_or_scale: FusedGPUZClip | torch.Tensor | None,
@@ -1878,7 +2170,9 @@ __all__ = [
     "ShardedPowerModelEMA",
     "FusedGPUZClip",
     "DDPBF16ZClipHookState",
+    "DDPBF16ZClipCppHookState",
     "bf16_zclip_comm_hook",
+    "register_bf16_zclip_comm_hook",
     "attach_clip_scale_to_optimizer",
     "mock_all_gather_models_fp32",
 ]

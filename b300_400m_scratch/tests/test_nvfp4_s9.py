@@ -342,6 +342,11 @@ def test_nvfp4_rht_sr_expectation_zero_pass_fused_rmsnorm_and_fp32_dw() -> None:
     # Verify `#697` FP32 dw retention + cosine parity on every single gradient!
     assert w1_f.grad is not None and w1_f.grad.dtype == torch.float32
     assert w2_f.grad is not None and w2_f.grad.dtype == torch.float32
+    # #990/#1000 CroissAttn Gap #1: forward-saved col operands use SR (default `SECOND_OPT_NVFP4_FWD_COL_SR=1`), which
+    # cuts the 64-draw E[grad] bias 1.42x (MLP) / 3.85x (linear) at ~2x per-draw variance -> single-draw dw1 cos 0.947.
+    # Bias never cancels across 8 GPUs x 5k steps while unbiased variance averages down, so the bar is 0.94 with
+    # col-SR on; the pre-CroissAttn RTN-col path (kill switch `=0`) is still held to 0.950 below.
+    cos_thr = 0.940 if nvfp4_mod._NVFP4_FWD_COL_SR else 0.950
     for nm, a, b in (
         ("dx", x_f.grad, x_r.grad),
         ("dres", r_f.grad, r_r.grad),
@@ -350,7 +355,26 @@ def test_nvfp4_rht_sr_expectation_zero_pass_fused_rmsnorm_and_fp32_dw() -> None:
         ("dw2", w2_f.grad, w2_r.grad),
     ):
         assert a is not None and torch.isfinite(a).all()
-        assert _cos_sim(a, b) >= 0.950, f"NVFP4 fused {nm} cos={_cos_sim(a, b):.5f}"
+        assert _cos_sim(a, b) >= cos_thr, f"NVFP4 fused {nm} cos={_cos_sim(a, b):.5f}"
+
+    # RTN-col regression coverage (`SECOND_OPT_NVFP4_FWD_COL_SR=0` path) at the original 0.950 bar.
+    prev_col_sr = nvfp4_mod.set_nvfp4_fwd_col_sr(False)
+    try:
+        x_g, r_g, nw_g, w1_g, w2_g = [t.clone().requires_grad_(True) for t in (xa, ra, nw_p, w1_p, w2_p)]
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            xs_g, y_g = fused_add_rmsnorm_nvfp4_relu2_mlp(x_g, r_g, nw_g, w1_g, w2_g, eps=1e-6, use_rht=True, use_bwd_sr=True)
+        ((y_g.float() * g_out.float()).sum() + (xs_g.float() * g_sum.float()).sum()).backward()
+    finally:
+        nvfp4_mod.set_nvfp4_fwd_col_sr(prev_col_sr)
+    for nm, a, b in (
+        ("dx", x_g.grad, x_r.grad),
+        ("dres", r_g.grad, r_r.grad),
+        ("dnw", nw_g.grad, nw_r.grad),
+        ("dw1", w1_g.grad, w1_r.grad),
+        ("dw2", w2_g.grad, w2_r.grad),
+    ):
+        assert a is not None and torch.isfinite(a).all()
+        assert _cos_sim(a, b) >= 0.950, f"NVFP4 fused RTN-col {nm} cos={_cos_sim(a, b):.5f}"
 
     # Standalone nvfp4_relu2_mlp check
     x_s, w1_s, w2_s = [t.clone().requires_grad_(True) for t in (xa, w1_p, w2_p)]
@@ -534,6 +558,8 @@ def test_nvfp4_wave6a_single_load_delayed_parity_fp32_dw_cold_ring_and_gc() -> N
             ((y_r * g_out.float()).sum() + (xs_r * g_sum.float()).sum()).backward()
             assert w1_f.grad is not None and w1_f.grad.dtype == torch.float32
             assert w2_f.grad is not None and w2_f.grad.dtype == torch.float32
+            # #990/#1000/#1001: col-SR cuts E[grad] bias 1.42x on MLP at ~2x per-draw relvar -> single-draw cos ~0.947.
+            cos_thr = 0.940 if nvfp4_mod._NVFP4_FWD_COL_SR else 0.950
             for nm, a, b in (
                 ("dx", x_f.grad, x_r.grad),
                 ("dres", r_f.grad, r_r.grad),
@@ -542,7 +568,7 @@ def test_nvfp4_wave6a_single_load_delayed_parity_fp32_dw_cold_ring_and_gc() -> N
                 ("dw2", w2_f.grad, w2_r.grad),
             ):
                 assert a is not None and torch.isfinite(a).all()
-                assert _cos_sim(a, b) >= 0.950, f"M={M} step={step} fused {nm} cos={_cos_sim(a, b):.5f}"
+                assert _cos_sim(a, b) >= cos_thr, f"M={M} step={step} fused {nm} cos={_cos_sim(a, b):.5f}"
 
             # Standalone NVFP4 MLP with amax_ring
             x_s, w1_s, w2_s = [t.clone().requires_grad_(True) for t in (xa, w1_p, w2_p)]
@@ -557,7 +583,7 @@ def test_nvfp4_wave6a_single_load_delayed_parity_fp32_dw_cold_ring_and_gc() -> N
             assert w2_s.grad is not None and w2_s.grad.dtype == torch.float32
             for nm, a, b in (("dx", x_s.grad, x_sr.grad), ("dw1", w1_s.grad, w1_sr.grad), ("dw2", w2_s.grad, w2_sr.grad)):
                 assert a is not None and torch.isfinite(a).all()
-                assert _cos_sim(a, b) >= 0.950, f"M={M} step={step} standalone {nm} cos={_cos_sim(a, b):.5f}"
+                assert _cos_sim(a, b) >= cos_thr, f"M={M} step={step} standalone {nm} cos={_cos_sim(a, b):.5f}"
 
     # 3. IS_DELAYED cold-ring 1/6 fallback (seeded ring whose active slot 4 is 0 must NOT NaN and must record slot 5!)
     cold_ring = create_nvfp4_amax_ring(device)

@@ -3435,3 +3435,94 @@ class VOSLoss(nn.Module):
                 metrics["loss_bd_tversky"] = float(prop_bd_tversky.detach().item())
                 metrics["loss_empty"] = float(prop_empty.detach().item())
             return total_loss, metrics
+
+
+def compute_causal_obj_dist_q8_loss(
+    q8_bias_s4: torch.Tensor,
+    q8_bg_lse_s4: torch.Tensor,
+    target_masks: torch.Tensor,
+    *,
+    distractor_mask: torch.Tensor | None = None,
+    valid_frame_mask: torch.Tensor | None = None,
+    ignore_pixel_mask: torch.Tensor | None = None,
+    aux_weight: float = 0.15,
+    dist_weight: float = 0.10,
+    return_metrics: bool = False,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Gen 9B FP32 `s=4` competitive supervision for `CausalObjDistQ8Triton` (`L_q_aux + L_q_dist`).
+
+    Zero `.item()` on the training hot path (`return_metrics=False`), 100% FP32 under autocast,
+    and `torch.compile(fullgraph=True)` clean.
+    """
+    B, T, _, H4, W4 = q8_bias_s4.shape
+    dev = q8_bias_s4.device
+    zero = q8_bias_s4.sum().float() * 0.0
+    if T <= 1:
+        return zero, ({"loss_q8_aux": 0.0, "loss_q8_dist": 0.0} if return_metrics else {})
+
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        t_in = target_masks.unsqueeze(2) if target_masks.ndim == 4 else target_masks
+        t_prop = t_in[:, 1:].float()  # [B, T-1, 1, H, W]
+        t_s4 = F.interpolate(
+            t_prop.reshape(B * (T - 1), 1, int(t_prop.shape[-2]), int(t_prop.shape[-1])),
+            size=(H4, W4),
+            mode="area",
+        )
+        t_s4 = (t_s4 >= 0.25).float()
+
+        b_prop = q8_bias_s4[:, 1:].float().reshape(B * (T - 1), 1, H4, W4)
+        bg_prop = q8_bg_lse_s4[:, 1:].float().reshape(B * (T - 1), 1, H4, W4)
+
+        if valid_frame_mask is not None:
+            vf = valid_frame_mask[:, 1:].reshape(B * (T - 1), 1, 1, 1).float()
+        else:
+            vf = torch.ones((B * (T - 1), 1, 1, 1), device=dev, dtype=torch.float32)
+
+        if ignore_pixel_mask is not None:
+            ign_in = ignore_pixel_mask.unsqueeze(2) if ignore_pixel_mask.ndim == 4 else ignore_pixel_mask
+            ign_p = ign_in[:, 1:].float().reshape(B * (T - 1), 1, int(ign_in.shape[-2]), int(ign_in.shape[-1]))
+            ign_s4 = (F.adaptive_max_pool2d(ign_p, (H4, W4)) > 0.5).float()
+            pix_ok = vf * (1.0 - ign_s4)
+        else:
+            pix_ok = vf.expand_as(t_s4)
+
+        pix_den = pix_ok.sum().clamp_min(1.0)
+        bce = (F.binary_cross_entropy_with_logits(b_prop, t_s4, reduction="none") * pix_ok).sum() / pix_den
+
+        probs = torch.sigmoid(b_prop) * pix_ok
+        tgt_m = t_s4 * pix_ok
+        inter = (probs * tgt_m).sum(dim=(1, 2, 3))
+        denom = probs.sum(dim=(1, 2, 3)) + tgt_m.sum(dim=(1, 2, 3)) + 1.0
+        vf_1d = vf.reshape(-1)
+        dice_per = 1.0 - (2.0 * inter + 1.0) / denom
+        dice = (dice_per * vf_1d).sum() / vf_1d.sum().clamp_min(1.0)
+        l_q_aux = 0.5 * bce + 0.5 * dice
+
+        if distractor_mask is not None and float(dist_weight) > 0.0:
+            d_in = distractor_mask.unsqueeze(2) if distractor_mask.ndim == 4 else distractor_mask
+            d_prop = d_in[:, 1:].float()
+            d_s4 = (
+                F.adaptive_max_pool2d(
+                    d_prop.reshape(B * (T - 1), 1, int(d_prop.shape[-2]), int(d_prop.shape[-1])),
+                    (H4, W4),
+                )
+                > 0.5
+            ).float()
+            t_dil = F.max_pool2d(t_s4, kernel_size=3, stride=1, padding=1)
+            d_clean = d_s4 * (1.0 - t_dil)
+            has_sib = (d_clean.flatten(-2).sum(dim=-1) > 0.5).float() * vf.reshape(-1, 1)
+            pos_w = d_clean * pix_ok
+            neg_w = t_s4 * pix_ok * has_sib.view(-1, 1, 1, 1)
+            pair_w = pos_w + neg_w
+            pair_tgt = pos_w.clamp(0.0, 1.0)
+            l_q_dist = (
+                F.binary_cross_entropy_with_logits(bg_prop, pair_tgt, reduction="none") * pair_w
+            ).sum() / pair_w.sum().clamp_min(1.0)
+        else:
+            l_q_dist = zero
+
+        total = float(aux_weight) * l_q_aux + float(dist_weight) * l_q_dist
+        if return_metrics and not torch.compiler.is_compiling():
+            vals = torch.stack([l_q_aux.detach(), l_q_dist.detach()], dim=0).tolist()
+            return total, {"loss_q8_aux": float(vals[0]), "loss_q8_dist": float(vals[1])}
+        return total, {}

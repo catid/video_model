@@ -965,7 +965,21 @@ def anchor_bwd_warp_pytorch(
     lse_col: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Exact PyTorch reference for `R5-4` backward warp `p_bwd = softmax(sim, dim=-2)^T @ y_t` (`[B, T, N]`)."""
+    if q.ndim != 4:
+        raise ValueError(f"anchor_bwd_warp_pytorch expects 4D q=(B,T,N,C), got {tuple(q.shape)}")
+    B, T, N, C = q.shape
     k3 = k.squeeze(1) if k.ndim == 4 else k
+    if k3.ndim != 3 or tuple(k3.shape) != (B, N, C):
+        raise ValueError(f"anchor_bwd_warp_pytorch k shape mismatch: k={tuple(k3.shape)} vs expected {(B, N, C)}")
+    if target_masks_ds.ndim != 3 or tuple(target_masks_ds.shape[:3]) != (B, T, N):
+        raise ValueError(
+            f"anchor_bwd_warp_pytorch target_masks_ds shape mismatch: "
+            f"y_t={tuple(target_masks_ds.shape)} vs expected {(B, T, N)}"
+        )
+    if lse_col is not None and (lse_col.ndim != 3 or tuple(lse_col.shape[:3]) != (B, T, N)):
+        raise ValueError(
+            f"anchor_bwd_warp_pytorch lse_col shape mismatch: lse_col={tuple(lse_col.shape)} vs expected {(B, T, N)}"
+        )
     scale = logit_scale.float() if isinstance(logit_scale, torch.Tensor) else float(logit_scale)
     sim = torch.matmul(q.float(), k3.unsqueeze(1).float().transpose(-1, -2)) * scale  # [B, T, N_q, N_k]
     if lse_col is not None:
@@ -2144,7 +2158,17 @@ if _HAS_TRITON:
         lse_col_in: torch.Tensor,
         has_lse_col: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if q.ndim != 4:
+            raise ValueError(f"_anchor_bwd_warp_v1_fwd_op expects 4D q=(B,T,N,C), got {tuple(q.shape)}")
         B, T, N, C = q.shape
+        if k.ndim != 3 or tuple(k.shape) != (B, N, C):
+            raise ValueError(f"_anchor_bwd_warp_v1_fwd_op k shape mismatch: {tuple(k.shape)} vs {(B, N, C)}")
+        if y_t.ndim != 3 or tuple(y_t.shape[:3]) != (B, T, N):
+            raise ValueError(f"_anchor_bwd_warp_v1_fwd_op y_t shape mismatch: {tuple(y_t.shape)} vs {(B, T, N)}")
+        if has_lse_col and (lse_col_in.ndim != 3 or tuple(lse_col_in.shape[:3]) != (B, T, N)):
+            raise ValueError(
+                f"_anchor_bwd_warp_v1_fwd_op lse_col shape mismatch: {tuple(lse_col_in.shape)} vs {(B, T, N)}"
+            )
         qc = q.contiguous()
         kc = k.to(dtype=qc.dtype).contiguous()
         yc = y_t.float().contiguous()
@@ -2188,7 +2212,20 @@ if _HAS_TRITON:
         pbwd: torch.Tensor,
         dpbwd: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if q.ndim != 4:
+            raise ValueError(f"_anchor_bwd_warp_v1_bwd_op expects 4D q=(B,T,N,C), got {tuple(q.shape)}")
         B, T, N, C = q.shape
+        if k.ndim != 3 or tuple(k.shape) != (B, N, C):
+            raise ValueError(f"_anchor_bwd_warp_v1_bwd_op k shape mismatch: {tuple(k.shape)} vs {(B, N, C)}")
+        if y_t.ndim != 3 or tuple(y_t.shape[:3]) != (B, T, N):
+            raise ValueError(f"_anchor_bwd_warp_v1_bwd_op y_t shape mismatch: {tuple(y_t.shape)} vs {(B, T, N)}")
+        if lse_col.ndim != 3 or tuple(lse_col.shape[:3]) != (B, T, N):
+            raise ValueError(f"_anchor_bwd_warp_v1_bwd_op lse_col shape mismatch: {tuple(lse_col.shape)} vs {(B, T, N)}")
+        if pbwd.ndim != 3 or tuple(pbwd.shape[:3]) != (B, T, N) or dpbwd.ndim != 3 or tuple(dpbwd.shape[:3]) != (B, T, N):
+            raise ValueError(
+                f"_anchor_bwd_warp_v1_bwd_op pbwd/dpbwd shape mismatch: "
+                f"pbwd={tuple(pbwd.shape)}, dpbwd={tuple(dpbwd.shape)} vs {(B, T, N)}"
+            )
         qc = q.contiguous()
         kc = k.to(dtype=qc.dtype).contiguous()
         yc = y_t.float().contiguous()
@@ -3321,7 +3358,17 @@ if _HAS_TRITON:
         q: torch.Tensor, k: torch.Tensor, y_t: torch.Tensor,
         scale: torch.Tensor, lse_col_in: torch.Tensor, has_lse_col: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if q.ndim != 4:
+            raise ValueError(f"_anchor_bwd_warp_fast_fwd_impl expects 4D q=(B,T,N,C), got {tuple(q.shape)}")
         B, T, N, C = q.shape
+        if k.ndim != 3 or tuple(k.shape) != (B, N, C):
+            raise ValueError(f"_anchor_bwd_warp_fast_fwd_impl k shape mismatch: {tuple(k.shape)} vs {(B, N, C)}")
+        if y_t.ndim != 3 or tuple(y_t.shape[:3]) != (B, T, N):
+            raise ValueError(f"_anchor_bwd_warp_fast_fwd_impl y_t shape mismatch: {tuple(y_t.shape)} vs {(B, T, N)}")
+        if has_lse_col and (lse_col_in.ndim != 3 or tuple(lse_col_in.shape[:3]) != (B, T, N)):
+            raise ValueError(
+                f"_anchor_bwd_warp_fast_fwd_impl lse_col shape mismatch: {tuple(lse_col_in.shape)} vs {(B, T, N)}"
+            )
         comp_dtype = torch.get_autocast_dtype("cuda") if (q.is_cuda and torch.is_autocast_enabled("cuda")) else q.dtype
         qc = q.to(dtype=comp_dtype).contiguous()
         kc = k.to(dtype=comp_dtype).contiguous()
@@ -3352,7 +3399,20 @@ if _HAS_TRITON:
         q: torch.Tensor, k: torch.Tensor, y_t: torch.Tensor,
         scale: torch.Tensor, lse_col: torch.Tensor, pbwd: torch.Tensor, dpbwd: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if q.ndim != 4:
+            raise ValueError(f"_anchor_bwd_warp_fast_bwd_impl expects 4D q=(B,T,N,C), got {tuple(q.shape)}")
         B, T, N, C = q.shape
+        if k.ndim != 3 or tuple(k.shape) != (B, N, C):
+            raise ValueError(f"_anchor_bwd_warp_fast_bwd_impl k shape mismatch: {tuple(k.shape)} vs {(B, N, C)}")
+        if y_t.ndim != 3 or tuple(y_t.shape[:3]) != (B, T, N):
+            raise ValueError(f"_anchor_bwd_warp_fast_bwd_impl y_t shape mismatch: {tuple(y_t.shape)} vs {(B, T, N)}")
+        if lse_col.ndim != 3 or tuple(lse_col.shape[:3]) != (B, T, N):
+            raise ValueError(f"_anchor_bwd_warp_fast_bwd_impl lse_col shape mismatch: {tuple(lse_col.shape)} vs {(B, T, N)}")
+        if pbwd.ndim != 3 or tuple(pbwd.shape[:3]) != (B, T, N) or dpbwd.ndim != 3 or tuple(dpbwd.shape[:3]) != (B, T, N):
+            raise ValueError(
+                f"_anchor_bwd_warp_fast_bwd_impl pbwd/dpbwd shape mismatch: "
+                f"pbwd={tuple(pbwd.shape)}, dpbwd={tuple(dpbwd.shape)} vs {(B, T, N)}"
+            )
         comp_dtype = torch.get_autocast_dtype("cuda") if (q.is_cuda and torch.is_autocast_enabled("cuda")) else q.dtype
         qc = q.to(dtype=comp_dtype).contiguous()
         kc = k.to(dtype=comp_dtype).contiguous()
@@ -3453,8 +3513,21 @@ def triton_anchor_bwd_warp(
     lse_col: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-HBM Flash kernel for `R5-4` backward warp (`T`-split `bwd_dk` + `exp2` + dual eager/compile)."""
+    if q.ndim != 4:
+        raise ValueError(f"triton_anchor_bwd_warp expects 4D q=(B,T,N,C), got {tuple(q.shape)}")
+    B, T, N, C = q.shape
     k3 = k.squeeze(1) if k.ndim == 4 else k
-    C = q.shape[-1]
+    if k3.ndim != 3 or tuple(k3.shape) != (B, N, C):
+        raise ValueError(f"triton_anchor_bwd_warp k shape mismatch: {tuple(k3.shape)} vs expected {(B, N, C)}")
+    if target_masks_ds.ndim != 3 or tuple(target_masks_ds.shape[:3]) != (B, T, N):
+        raise ValueError(
+            f"triton_anchor_bwd_warp target_masks_ds shape mismatch: "
+            f"{tuple(target_masks_ds.shape)} vs expected {(B, T, N)}"
+        )
+    if lse_col is not None and (lse_col.ndim != 3 or tuple(lse_col.shape[:3]) != (B, T, N)):
+        raise ValueError(
+            f"triton_anchor_bwd_warp lse_col shape mismatch: {tuple(lse_col.shape)} vs expected {(B, T, N)}"
+        )
     if (
         not _HAS_TRITON
         or not q.is_cuda

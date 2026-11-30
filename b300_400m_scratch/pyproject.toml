@@ -1,24 +1,30 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "second-opt"
 version = "0.1.0"
 description = "Accelerated second-order matrix optimizers (Shampoo, OKLS, and more) with 8-GPU LLM training benchmarks"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.14"
 dependencies = [
     "torch==2.15.0",
-    "numpy",
-    "scipy",
-    "huggingface_hub",
-    "matplotlib",
-    "einops",
+    "numpy==2.5.5",
+    "scipy==1.18.1",
+    "huggingface-hub==2.5.0",
+    "matplotlib==3.11.2",
+    "pillow==13.0.0",
+    "einops==0.8.2",
+    "av==19.0.2",
+    "opencv-python-headless==5.0.0.93",
+    "pyarrow==26.0.1",
+    "pycocotools==2.0.11",
+    "tokenizers==0.23.3",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest",
+    "pytest==9.2.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -27,3 +33,27 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-v"
+
+[tool.uv]
+required-version = ">=0.13.5"
+exclude-newer = "7 days"
+index-strategy = "first-index"
+no-build = true
+no-build-isolation = true
+python-downloads = "never"
+managed = true
+link-mode = "hardlink"
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+default = true
+
+[tool.uv.pip]
+require-hashes = true
+verify-hashes = true
+generate-hashes = true
+no-build = true
+no-build-isolation = true
+index-strategy = "first-index"
+exclude-newer = "7 days"

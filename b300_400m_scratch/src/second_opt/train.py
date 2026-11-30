@@ -148,6 +148,27 @@ def discover_external_optimizers() -> None:
             raise
 
 
+def _load_state_dict_preserving_groups(opt: Any, state_dict: dict[str, Any]) -> None:
+    """Load `state_dict` into `opt` while preserving `param_groups` dict identity on leaf optimizers."""
+    if isinstance(opt, torch.optim.Optimizer):
+        old_pg_list = opt.param_groups
+        old_groups = list(old_pg_list)
+        opt.load_state_dict(state_dict)
+        if len(old_groups) == len(opt.param_groups):
+            for old_g, new_g in zip(old_groups, opt.param_groups):
+                if old_g is not new_g:
+                    old_g.clear()
+                    old_g.update(new_g)
+                old_g.setdefault("base_lr", float(old_g["lr"]))
+            old_pg_list[:] = old_groups
+            opt.param_groups = old_pg_list
+        else:
+            for g in opt.param_groups:
+                g.setdefault("base_lr", float(g["lr"]))
+    else:
+        opt.load_state_dict(state_dict)
+
+
 class HybridOptimizer:
     """Pairs a 2D-matrix optimizer with an auxiliary AdamW optimizer and async sharded sync.
 
@@ -183,15 +204,43 @@ class HybridOptimizer:
         self._trunk_pending: bool = False
         self.profile_timings: bool = True
 
-        self.param_groups: list[dict[str, Any]] = []
+        self._refresh_param_groups()
+
+    @property
+    def param_groups(self) -> list[dict[str, Any]]:
+        """Dynamically return live child `param_groups` dicts (never orphaned across `load_state_dict`)."""
+        groups: list[dict[str, Any]] = []
         if self.matrix_opt is not None:
             for g in self.matrix_opt.param_groups:
                 g.setdefault("base_lr", float(g["lr"]))
-                self.param_groups.append(g)
+                groups.append(g)
         if self.aux_opt is not None:
             for g in self.aux_opt.param_groups:
                 g.setdefault("base_lr", float(g["lr"]))
-                self.param_groups.append(g)
+                groups.append(g)
+        return groups
+
+    def _refresh_param_groups(self) -> list[dict[str, Any]]:
+        """Refresh child wrappers and ensure `base_lr` is populated on every live group dict."""
+        for sub in (self.matrix_opt, self.aux_opt):
+            fn = getattr(sub, "_refresh_param_groups", None)
+            if callable(fn):
+                fn()
+        return self.param_groups
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "matrix_opt": self.matrix_opt.state_dict() if self.matrix_opt is not None else None,
+            "aux_opt": self.aux_opt.state_dict() if self.aux_opt is not None else None,
+        }
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        self.wait_trunk_ready(zero_matrix_grads=False)
+        if self.matrix_opt is not None and state_dict.get("matrix_opt") is not None:
+            _load_state_dict_preserving_groups(self.matrix_opt, state_dict["matrix_opt"])
+        if self.aux_opt is not None and state_dict.get("aux_opt") is not None:
+            _load_state_dict_preserving_groups(self.aux_opt, state_dict["aux_opt"])
+        self._refresh_param_groups()
 
     def set_profile_timings(self, enabled: bool) -> None:
         """Toggle per-phase CUDA timing on matrix sub-optimizers without invalidating CUDAGraphs."""
@@ -272,6 +321,21 @@ class HybridOptimizer:
             stream.wait_event(self._ev_trunk_ready)
         if zero_matrix_grads:
             self._zero_matrix_grads(set_to_none=True)
+
+    def launch_pending_bg_refresh(
+        self, *, after_event: torch.cuda.Event | None = None
+    ) -> int:
+        """Launch any queued G9-S3c low-priority background OKLS Cholesky refresh."""
+        fn = getattr(self.matrix_opt, "launch_pending_bg_refresh", None)
+        return int(fn(after_event=after_event)) if callable(fn) else 0
+
+    def set_refresh_freq(self, refresh_freq: int) -> None:
+        """Update OKLS `refresh_freq` dynamically without invalidating CUDAGraphs (`CG == 1`)."""
+        fn = getattr(self.matrix_opt, "set_refresh_freq", None)
+        if callable(fn):
+            fn(refresh_freq)
+
+    set_okls_refresh_freq = set_refresh_freq
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         if self._trunk_pending:
@@ -431,6 +495,7 @@ class HybridOptimizer:
         )
 
         want_ev = bool(self.profile_timings)
+        early_wait_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         has_post_aux = bool(
             self.aux_opt is not None and getattr(self.aux_opt, "has_post_trunk", False)
         )
@@ -515,10 +580,6 @@ class HybridOptimizer:
             # - Deterministic NCCL order across all ranks: #1 post_aux_conv AG -> #2 MLP AG -> #3 Attn AG.
             if self.matrix_opt is not None:
                 phase2_start_ev = self._ev_aux_done if can_defer else self._ev_zclip_done
-                if can_defer and has_post_aux and self.aux_opt is not None:
-                    rec_post = getattr(self.aux_opt, "record_post_trunk_grad_stream", None)
-                    if callable(rec_post):
-                        rec_post(opt_stream)
 
                 use_dual = bool(self._dual_stream_enabled and has_composite)
                 if use_dual:
@@ -531,8 +592,14 @@ class HybridOptimizer:
                     mlp_opt = self.matrix_opt.mlp_opt  # type: ignore[union-attr]
                     attn_opt = self.matrix_opt.attn_opt  # type: ignore[union-attr]
 
-                    # Trap #2 belt-and-suspenders: record stream ownership for deferred trunk grads
+                    # Trap #2 belt-and-suspenders: record stream ownership for deferred Phase-2 grads.
+                    # Under W3-4b, `post_aux_conv_opt` and `mlp_opt` execute on `side_stream`,
+                    # while `attn_opt` executes concurrently on `opt_stream`.
                     if can_defer:
+                        if has_post_aux and self.aux_opt is not None:
+                            rec_post = getattr(self.aux_opt, "record_post_trunk_grad_stream", None)
+                            if callable(rec_post):
+                                rec_post(side_stream)
                         for grp in mlp_opt.param_groups:
                             for p in grp["params"]:
                                 if p.grad is not None and p.grad.is_cuda:
@@ -546,26 +613,26 @@ class HybridOptimizer:
                     opt_stream.wait_event(phase2_start_ev)
                     side_stream.wait_event(phase2_start_ev)
 
-                    # Part A on opt_stream: post_aux_conv_opt + Collective #1 ("aux_conv" AG FIRST!)
                     bg0: torch.cuda.Event | None = None
                     bg1: torch.cuda.Event | None = None
-                    post_aux_handle = None
-                    with torch.cuda.stream(opt_stream):
-                        if want_ev:
-                            bg0 = torch.cuda.Event(enable_timing=True)
-                            bg1 = torch.cuda.Event(enable_timing=True)
-                            bg0.record(opt_stream)
-                        if has_post_aux and self.aux_opt is not None:
-                            post_aux_handle = self.aux_opt.step_post_trunk_async(  # type: ignore[union-attr]
-                                sharding=self.sharding if do_sync else None,
-                                do_sync=do_sync,
-                            )
+                    if want_ev:
+                        bg0 = torch.cuda.Event(enable_timing=True)
+                        bg1 = torch.cuda.Event(enable_timing=True)
+                        bg0.record(opt_stream)
 
-                    # Side stream: mlp_opt + Collective #2 ("mlp" AG SECOND!)
+                    # W3-4c (`#891` Lever 2B): Deterministic NCCL order across ALL 8 ranks:
+                    #   #1 "mlp" AG (side_stream, 0->1.7ms -> NVLink 1.7->2.7ms)
+                    #   #2 "attn" AG (opt_stream, 0->1.8ms -> NVLink 2.7->3.25ms, 0 bubble!)
+                    #   #3 "aux_conv" AG (side_stream post_aux 1.7->2.9ms -> NVLink 3.25->3.33ms)
+                    # Matches `SplitPhaseShardingPlan.sync_parameters()` order (`distributed.py:781-783`).
                     mlp_handle = None
+                    attn_handle = None
+                    post_aux_handle = None
+                    full_handle = None
+
+                    # 1. Side stream (first half): mlp_opt + Collective #1 ("mlp" AG FIRST!)
                     with torch.cuda.stream(side_stream):
                         mlp_ret = mlp_opt.step()
-                        self._ev_mlp_done.record(side_stream)
                         if is_split:
                             assert isinstance(self.sharding, SplitPhaseShardingPlan)
                             mlp_packed = bool(getattr(mlp_opt, "_sendbuf_packed_this_step", False))
@@ -577,7 +644,7 @@ class HybridOptimizer:
                     if isinstance(mlp_ret, dict):
                         sub_dicts.append(mlp_ret)
 
-                    # Part B on opt_stream: attn_opt + Collective #3 ("attn" AG THIRD!) + EMA + waits
+                    # 2. Opt stream (concurrent with side_stream): attn_opt + Collective #2 ("attn" AG SECOND!)
                     with torch.cuda.stream(opt_stream):
                         if want_ev:
                             m0 = torch.cuda.Event(enable_timing=True)
@@ -592,8 +659,6 @@ class HybridOptimizer:
                         if sub_dicts:
                             custom_breakdown_cuda = {"_sub_dicts": sub_dicts}  # type: ignore[dict-item]
 
-                        attn_handle = None
-                        full_handle = None
                         if is_split:
                             assert isinstance(self.sharding, SplitPhaseShardingPlan)
                             if want_ev:
@@ -610,7 +675,34 @@ class HybridOptimizer:
                                 p1.record(opt_stream)
                                 pack_evs = (p0, p1)
 
-                        # Join side_stream MLP local writes (& Phase-1 aux writes if not already gated)
+                    # 3. Side stream (second half, overlapped with AG #1+#2): post_aux_conv_opt + Collective #3 ("aux_conv" AG THIRD!)
+                    with torch.cuda.stream(side_stream):
+                        if has_post_aux and self.aux_opt is not None:
+                            post_aux_handle = self.aux_opt.step_post_trunk_async(  # type: ignore[union-attr]
+                                sharding=self.sharding if do_sync else None,
+                                do_sync=do_sync,
+                            )
+                        # Record AFTER BOTH mlp_opt AND post_aux_conv_opt local owned writes finish
+                        # so ShardedPowerModelEMA on opt_stream sees updated owned weights for both!
+                        self._ev_mlp_done.record(side_stream)
+
+                    # 4. Opt stream tail (W3-4d): overlap mlp+attn AG waits & BF16->FP32 unpacks
+                    #    concurrently with side_stream's post_aux_conv_opt BEFORE waiting _ev_mlp_done!
+                    #    (Remote mlp/attn params are strictly disjoint from post_aux_conv_opt & owned EMA.)
+                    with torch.cuda.stream(opt_stream):
+                        if mlp_handle is not None or attn_handle is not None:
+                            if want_ev:
+                                ew0 = torch.cuda.Event(enable_timing=True)
+                                ew1 = torch.cuda.Event(enable_timing=True)
+                                ew0.record(opt_stream)
+                            if mlp_handle is not None:
+                                mlp_handle.wait()
+                            if attn_handle is not None:
+                                attn_handle.wait()
+                            if want_ev:
+                                ew1.record(opt_stream)
+                                early_wait_evs = (ew0, ew1)
+
                         opt_stream.wait_event(self._ev_mlp_done)
                         if not can_defer:
                             opt_stream.wait_event(self._ev_aux_done)
@@ -635,22 +727,13 @@ class HybridOptimizer:
                                 e1.record(opt_stream)
                                 ema_evs = (e0, e1)
 
-                        if (
-                            post_aux_handle is not None
-                            or mlp_handle is not None
-                            or attn_handle is not None
-                            or full_handle is not None
-                        ):
+                        if post_aux_handle is not None or full_handle is not None:
                             if want_ev:
                                 w0 = torch.cuda.Event(enable_timing=True)
                                 w1 = torch.cuda.Event(enable_timing=True)
                                 w0.record(opt_stream)
                             if post_aux_handle is not None:
                                 post_aux_handle.wait()
-                            if mlp_handle is not None:
-                                mlp_handle.wait()
-                            if attn_handle is not None:
-                                attn_handle.wait()
                             if full_handle is not None:
                                 full_handle.wait()
                             if want_ev:
@@ -674,6 +757,10 @@ class HybridOptimizer:
                 else:
                     # Single-stream trunk (non-dual composite or standalone matrix_opt) on opt_stream
                     if can_defer:
+                        if has_post_aux and self.aux_opt is not None:
+                            rec_post = getattr(self.aux_opt, "record_post_trunk_grad_stream", None)
+                            if callable(rec_post):
+                                rec_post(opt_stream)
                         for grp in self.matrix_opt.param_groups:
                             for p in grp["params"]:
                                 if p.grad is not None and p.grad.is_cuda:
@@ -688,16 +775,10 @@ class HybridOptimizer:
                             bg1 = torch.cuda.Event(enable_timing=True)
                             bg0.record(opt_stream)
 
-                        post_aux_handle = None
-                        if has_post_aux and self.aux_opt is not None:
-                            post_aux_handle = self.aux_opt.step_post_trunk_async(  # type: ignore[union-attr]
-                                sharding=self.sharding if do_sync else None,
-                                do_sync=do_sync,
-                            )
-
                         mlp_handle = None
                         attn_handle = None
                         sync_handle = None
+                        post_aux_handle = None
                         if is_split:
                             assert isinstance(self.sharding, SplitPhaseShardingPlan)
                             mlp_opt = self.matrix_opt.mlp_opt  # type: ignore[union-attr]
@@ -768,6 +849,13 @@ class HybridOptimizer:
                                     p1.record(opt_stream)
                                     pack_evs = (p0, p1)
 
+                        # W3-4c: Consistent single-stream collective order (#1 mlp -> #2 attn -> #3 aux_conv)
+                        if has_post_aux and self.aux_opt is not None:
+                            post_aux_handle = self.aux_opt.step_post_trunk_async(  # type: ignore[union-attr]
+                                sharding=self.sharding if do_sync else None,
+                                do_sync=do_sync,
+                            )
+
                         if not can_defer:
                             opt_stream.wait_event(self._ev_aux_done)
                         if run_ema_here and (can_overlap_ema or not do_sync):
@@ -781,21 +869,21 @@ class HybridOptimizer:
                                 ema_evs = (e0, e1)
 
                         if (
-                            post_aux_handle is not None
-                            or mlp_handle is not None
+                            mlp_handle is not None
                             or attn_handle is not None
+                            or post_aux_handle is not None
                             or sync_handle is not None
                         ):
                             if want_ev:
                                 w0 = torch.cuda.Event(enable_timing=True)
                                 w1 = torch.cuda.Event(enable_timing=True)
                                 w0.record(opt_stream)
-                            if post_aux_handle is not None:
-                                post_aux_handle.wait()
                             if mlp_handle is not None:
                                 mlp_handle.wait()
                             if attn_handle is not None:
                                 attn_handle.wait()
+                            if post_aux_handle is not None:
+                                post_aux_handle.wait()
                             if sync_handle is not None:
                                 sync_handle.wait()
                             if want_ev:
@@ -866,6 +954,8 @@ class HybridOptimizer:
 
             if pack_evs is not None:
                 out["sync_ms"] += _elapsed_ms(pack_evs)
+            if early_wait_evs is not None:
+                out["sync_ms"] += _elapsed_ms(early_wait_evs)
             if wait_evs is not None:
                 out["sync_ms"] += _elapsed_ms(wait_evs)
             if aux_evs is not None:

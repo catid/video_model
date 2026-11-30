@@ -8,12 +8,12 @@ Implements Gen 9B Frontier Kernel (b) from `docs/gen9_gluon_and_q4_port_spec.md`
   2. **Warp-Specialized Persistent Pipeline (`8` Epilogue Warps + `1` TMA Producer + `1` MMA Consumer):**
      Double-buffered `[2, 128, 128]` FP32 TMEM accumulators (`128 KB` TMEM) + `BK=256` (`128B`
      TMA swizzle) pipelined K-loop overlap tile `i+1` `tcgen05_mma_scaled` 100% with tile `i`
-     fused epilogue, achieving **`0` register spills** on `plain`, `bwd_rtn_bf16`, and `bwd_sr_bf16`
-     (`168` static / `240` dynamic epilogue regs, `156 KB` SMEM; `4–16` spills on `fwd`/`fp8` modes).
+     `2 × 64`-col TMEM-sliced fused epilogue, achieving **`0` register spills** across ALL modes
+     (`plain`, `fwd_bf16`, `fwd_fp8`, `bwd_rtn_bf16`, `bwd_sr_bf16`, `bwd_sr_fp8`!).
   3. **Register-Local Packed `f32x2` `16×16` RHT + Native Blackwell Hardware `e2m1x4` SR/RTN Epilogue:**
-     With `8` epilogue warps (`64` cols/thread = `4` complete RHT-16 blocks = `1` full `SWIZZLE_32_4_4`
-     `uint32` scale atom per thread!), executes `ReLU²` / `d(ReLU²)`, 4-stage packed Blackwell
-     `add2`/`sub2`/`mul2` Walsh-Hadamard `Q16 = diag(s) @ H_16` butterfly (`0` TC contention,
+     With `8` epilogue warps processing `2 × [128, 64]` TMEM slices (`32` cols/thread = `2` complete
+     RHT-16 blocks = `1` `uint16` half-atom per thread!), executes `ReLU²` / `d(ReLU²)`, 4-stage packed
+     Blackwell `add2`/`sub2`/`mul2` Walsh-Hadamard `Q16 = diag(s) @ H_16` butterfly (`0` TC contention,
      `0` warp shuffles), native Blackwell PTX `cvt.rn.satfinite.e2m1x2.f32` (fwd) and hardware
      stochastic rounding `cvt.rs.satfinite.e2m1x4.f32` (bwd), coalesced `SWIZZLE_32_4_4` scale
      stores, and `tma.async_store` bulk HBM writes — PLUS optional `FP8 E4M3` `h_pre_pos`
@@ -40,6 +40,7 @@ from second_opt.vos.nvfp4_mlp import (
     SITE_W1,
     SITE_W2,
     SITE_X,
+    _fwd_col_sr,
     _is_blackwell_cuda,
     _is_checkpoint_recomputing,
     _is_ring_site_seeded,
@@ -98,43 +99,43 @@ if _HAS_GLUON_SM103:
         return gl.where(is_neg, -1.0, 1.0)
 
     @gluon.jit
-    def _rht16_butterfly_packed_128x128(x_3d):
-        """Exact in-register `x_3d @ Q16` (`Q16 = diag(s) @ H_16 * 0.25`) using Blackwell `f32x2` ALU!"""
+    def _rht16_butterfly_packed_128x64(x_3d):
+        """Exact in-register `x_3d @ Q16` (`[128, 4, 16]`, `Q16 = diag(s) @ H_16 * 0.25`) using Blackwell `f32x2` ALU!"""
         signs = _rht16_sign_vec(gl.SliceLayout(0, gl.SliceLayout(1, x_3d.type.layout)))
         x = blackwell.mul2(x_3d, signs[None, None, :])
 
         # Stage 1 (stride 1)
-        a, b = gl.split(gl.reshape(x, (128, 8, 8, 2)))
-        x = gl.reshape(gl.join(blackwell.add2(a, b), blackwell.sub2(a, b)), (128, 8, 16))
+        a, b = gl.split(gl.reshape(x, (128, 4, 8, 2)))
+        x = gl.reshape(gl.join(blackwell.add2(a, b), blackwell.sub2(a, b)), (128, 4, 16))
 
         # Stage 2 (stride 2)
-        a, b = gl.split(gl.permute(gl.reshape(x, (128, 8, 4, 2, 2)), (0, 1, 2, 4, 3)))
-        x = gl.reshape(gl.permute(gl.join(blackwell.add2(a, b), blackwell.sub2(a, b)), (0, 1, 2, 4, 3)), (128, 8, 16))
+        a, b = gl.split(gl.permute(gl.reshape(x, (128, 4, 4, 2, 2)), (0, 1, 2, 4, 3)))
+        x = gl.reshape(gl.permute(gl.join(blackwell.add2(a, b), blackwell.sub2(a, b)), (0, 1, 2, 4, 3)), (128, 4, 16))
 
         # Stage 3 (stride 4)
-        a, b = gl.split(gl.permute(gl.reshape(x, (128, 8, 2, 2, 4)), (0, 1, 2, 4, 3)))
-        x = gl.reshape(gl.permute(gl.join(blackwell.add2(a, b), blackwell.sub2(a, b)), (0, 1, 2, 4, 3)), (128, 8, 16))
+        a, b = gl.split(gl.permute(gl.reshape(x, (128, 4, 2, 2, 4)), (0, 1, 2, 4, 3)))
+        x = gl.reshape(gl.permute(gl.join(blackwell.add2(a, b), blackwell.sub2(a, b)), (0, 1, 2, 4, 3)), (128, 4, 16))
 
         # Stage 4 (stride 8) + 0.25 normalization
-        a, b = gl.split(gl.permute(gl.reshape(x, (128, 8, 2, 8)), (0, 1, 3, 2)))
+        a, b = gl.split(gl.permute(gl.reshape(x, (128, 4, 2, 8)), (0, 1, 3, 2)))
         x = gl.reshape(
             gl.permute(
                 gl.join(blackwell.mul2(blackwell.add2(a, b), 0.25), blackwell.mul2(blackwell.sub2(a, b), 0.25)),
                 (0, 1, 3, 2),
             ),
-            (128, 8, 16),
+            (128, 4, 16),
         )
         return x
 
     @gluon.jit
-    def _quant_e2m1_pack128_u16_hw(u_2d, sr_seed_u32, row_base, col_q4_base, stride_q4, USE_SR: gl.constexpr):
-        """Native Blackwell PTX `cvt.rs.satfinite.e2m1x4.f32` (SR) & `cvt.rn.satfinite.e2m1x2.f32` (RTN)."""
-        ev, od = gl.split(gl.reshape(u_2d, (128, 64, 2)))
-        a0, a2 = gl.split(gl.reshape(ev, (128, 32, 2)))
-        a1, a3 = gl.split(gl.reshape(od, (128, 32, 2)))
+    def _quant_e2m1_pack64_u16_hw(u_2d, sr_seed_u32, row_base, col_q4_base, stride_q4, USE_SR: gl.constexpr):
+        """Native Blackwell PTX `cvt.rs.satfinite.e2m1x4.f32` (SR) & `cvt.rn.satfinite.e2m1x2.f32` (RTN) for `[128, 64]`."""
+        ev, od = gl.split(gl.reshape(u_2d, (128, 32, 2)))
+        a0, a2 = gl.split(gl.reshape(ev, (128, 16, 2)))
+        a1, a3 = gl.split(gl.reshape(od, (128, 16, 2)))
         if USE_SR:
             r_idx = gl.arange(0, 128, layout=gl.SliceLayout(1, a0.type.layout)).to(gl.uint32)
-            c_idx = gl.arange(0, 32, layout=gl.SliceLayout(0, a0.type.layout)).to(gl.uint32)
+            c_idx = gl.arange(0, 16, layout=gl.SliceLayout(0, a0.type.layout)).to(gl.uint32)
             offs_u32 = (row_base + r_idx[:, None]) * stride_q4 + (col_q4_base + c_idx[None, :])
             h = (offs_u32 ^ sr_seed_u32) * 0x27D4EB2D
             h = (h ^ (h >> 15)) * 0x85EBCA6B
@@ -158,8 +159,17 @@ if _HAS_GLUON_SM103:
             )
 
     @gluon.jit
-    def _quant_and_store_128x128_nw8(
-        val_128,
+    def _e4m3_ceil_scale(t):
+        """Smallest finite E4M3 value `>= t` for `t` in `[0, 448]` (`0 -> 0`): RN cast, then bump the code by one step
+        when it decodes below `t`. E4M3 codes are monotone in value, and `0x7E` (448) is the max finite code."""
+        s_rn = t.to(gl.float8e4nv)
+        s_u8 = gl.cast(s_rn, gl.uint8, bitcast=True)
+        s_up = gl.where((s_rn.to(gl.float32) < t) & (s_u8 < 0x7E), s_u8 + 1, s_u8)
+        return gl.cast(s_up, gl.float8e4nv, bitcast=True)
+
+    @gluon.jit
+    def _quant_and_store_128x64_nw8(
+        val_64,
         s_glob,
         inv_6_sglob,
         sr_seed_u32,
@@ -168,40 +178,42 @@ if _HAS_GLUON_SM103:
         stride_q4_u32,
         s_u32_ptr,
         tile_outer_i64,
-        atom0_i64,
+        atom_idx_i64,
         n_inner_atoms,
         USE_RHT: gl.constexpr,
         USE_SR: gl.constexpr,
     ):
-        """Quantize `[128, 128]` across 8 warps (`64` cols/thread -> `0` spills) & store `SWIZZLE_32_4_4` scales."""
-        v3d = gl.reshape(val_128, (128, 8, 16))
+        """Quantize `[128, 64]` slice across 8 warps (`32` cols/thread -> `0` spills) & store 1 `SWIZZLE_32_4_4` atom."""
+        v3d = gl.reshape(val_64, (128, 4, 16))
         if USE_RHT:
-            v3d = _rht16_butterfly_packed_128x128(v3d)
-        bm = gl.max(gl.abs(v3d), axis=2)  # [128, 8]
+            v3d = _rht16_butterfly_packed_128x64(v3d)
+        bm = gl.max(gl.abs(v3d), axis=2)  # [128, 4]
         bm_clean = gl.where((bm == bm) & (bm < 3.4e38), bm, 0.0)
-        sb = gl.minimum(gl.maximum(bm * inv_6_sglob, 0.0), 448.0).to(gl.float8e4nv)  # [128, 8]
+        # E4M3 block scale rounded UP (`#990` Gap #2, CroissAttn `_ceil_e4m3`): RN can round the scale down by up to
+        # 6.25%, pushing block maxima to ~6.38 > FP4_MAX and clipping inside `satfinite` (which biases SR).
+        sb_tgt = gl.minimum(gl.maximum(bm * inv_6_sglob, 0.0), 448.0)  # [128, 4]
+        sb = _e4m3_ceil_scale(sb_tgt)
         se = sb.to(gl.float32) * s_glob
         ie = gl.where(se > 0.0, 1.0 / se, 0.0)
-        u_2d = gl.reshape(v3d * ie[:, :, None], (128, 128))
-        q_u16 = _quant_e2m1_pack128_u16_hw(
+        u_2d = gl.reshape(v3d * ie[:, :, None], (128, 64))
+        q_u16 = _quant_e2m1_pack64_u16_hw(
             u_2d, sr_seed_u32, row_base_u32, col_q4_base_u32, stride_q4_u32, USE_SR=USE_SR
         )
 
-        # Pack [128, 8] FP8 -> [128, 2] uint32 (each thread owns 1 full 4-byte SWIZZLE_32_4_4 atom!)
-        su = gl.cast(sb, gl.uint8, bitcast=True).to(gl.uint32)
-        s_atoms = gl.reshape(su, (128, 2, 4))
-        ev, od = gl.split(gl.reshape(s_atoms, (128, 2, 2, 2)))
-        b0, b2 = gl.split(ev)
-        b1, b3 = gl.split(od)
-        packed = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)  # [128, 2] uint32
+        # Pack [128, 4] FP8 -> [128, 2] uint16 (100% register-local: each thread owns 2 adjacent FP8 scales!)
+        su = gl.cast(sb, gl.uint8, bitcast=True).to(gl.uint16)
+        b0, b1 = gl.split(gl.reshape(su, (128, 2, 2)))
+        packed_u16 = b0 | (b1 << 8)  # [128, 2] uint16
 
-        r_p = gl.arange(0, 128, layout=gl.SliceLayout(1, packed.type.layout)).to(gl.int64)
-        a_p = gl.arange(0, 2, layout=gl.SliceLayout(0, packed.type.layout)).to(gl.int64)
+        r_p = gl.arange(0, 128, layout=gl.SliceLayout(1, packed_u16.type.layout)).to(gl.int64)
+        h_p = gl.arange(0, 2, layout=gl.SliceLayout(0, packed_u16.type.layout)).to(gl.int64)
         swiz_u32 = (r_p % 32) * 4 + (r_p // 32)
-        atom_idx = atom0_i64 + a_p[None, :]
-        offs = (tile_outer_i64 * n_inner_atoms + atom_idx) * 128 + swiz_u32[:, None]
-        gl.store(s_u32_ptr + offs, packed, mask=atom_idx < n_inner_atoms)
-        return q_u16, gl.max(gl.max(bm_clean, axis=1), axis=0)
+        u32_offs = (tile_outer_i64 * n_inner_atoms + atom_idx_i64) * 128 + swiz_u32
+        s_u16_ptr = gl.cast(s_u32_ptr, gl.pointer_type(gl.uint16), bitcast=True)
+        u16_offs = u32_offs[:, None] * 2 + h_p[None, :]
+        gl.store(s_u16_ptr + u16_offs, packed_u16, mask=atom_idx_i64 < n_inner_atoms)
+        bm_lo, bm_hi = gl.split(gl.reshape(bm_clean, (128, 2, 2)))
+        return q_u16, gl.maximum(bm_lo, bm_hi)
 
     @gluon.jit
     def _nvfp4_ws_tma_producer(
@@ -368,6 +380,7 @@ if _HAS_GLUON_SM103:
         HPRE_IS_FP8: gl.constexpr,
         USE_RHT: gl.constexpr,
         USE_SR: gl.constexpr,
+        USE_SR_COL: gl.constexpr,
         NEED_ROW: gl.constexpr,
         NEED_COL: gl.constexpr,
         TRACK_NEXT_AMAX: gl.constexpr,
@@ -385,14 +398,40 @@ if _HAS_GLUON_SM103:
             gl.store(s_out_g_ptr, s_glob)
 
         hpre_dtype: gl.constexpr = gl.float8e4nv if (SAVE_HPRE_FP8 or HPRE_IS_FP8) else gl.bfloat16
-        reg_lay: gl.constexpr = acc_tmem.index(0).get_reg_layout()
+        sub64_lay: gl.constexpr = acc_tmem.index(0).slice(0, 64).get_reg_layout()
 
-        cta_max = gl.full((), 0.0, gl.float32)
+        # Accumulate per-thread [128, 2] block max (ONLY 1 FP32 reg/thread!) across ALL tiles,
+        # doing ONE cross-warp reduction after the persistent loop instead of 4/tile!
+        bm_1reg_lay: gl.constexpr = gl.SliceLayout(
+            2,
+            gl.DistributedLinearLayout(
+                reg_bases=[[0, 0, 1]],
+                lane_bases=[[1, 0, 0], [2, 0, 0], [4, 0, 0], [8, 0, 0], [16, 0, 0]],
+                warp_bases=[[32, 0, 0], [64, 0, 0], [0, 1, 0]],
+                block_bases=[],
+                shape=[128, 2, 2],
+            ),
+        )
+        cta_bm_max = gl.full((128, 2), 0.0, gl.float32, layout=bm_1reg_lay)
         tile_id = pid
         tile_iter = 0
         hpre_phase = 0
+        num_in_grp = GROUP_M * n_n_tiles
+        # Prefetch first tile's h_pre into hpre_smem BEFORE loop (100% overlapped with MMA tile 0!)
+        if FUSE_MODE == 2 and tile_id < NUM_TILES:
+            g0 = tile_id // num_in_grp
+            fm0 = g0 * GROUP_M
+            gs0 = gl.minimum(n_m_tiles - fm0, GROUP_M)
+            r0 = tile_id - g0 * num_in_grp
+            mbarrier.expect(hpre_bar, hpre_desc.nbytes_per_cta)
+            tma.async_load(
+                hpre_desc,
+                [(fm0 + (r0 % gs0)) * 128, (r0 // gs0) * 128],
+                hpre_bar,
+                hpre_smem,
+            )
+
         while tile_id < NUM_TILES:
-            num_in_grp = GROUP_M * n_n_tiles
             grp_id = tile_id // num_in_grp
             first_m = grp_id * GROUP_M
             grp_m_sz = gl.minimum(n_m_tiles - first_m, GROUP_M)
@@ -402,10 +441,6 @@ if _HAS_GLUON_SM103:
             m_off = tile_m * 128
             n_off = tile_n * 128
 
-            if FUSE_MODE == 2:
-                mbarrier.expect(hpre_bar, hpre_desc.nbytes_per_cta)
-                tma.async_load(hpre_desc, [m_off, n_off], hpre_bar, hpre_smem)
-
             acc_idx = tile_iter % NUM_ACC
             mbarrier.wait(acc_full_bars.index(acc_idx), (tile_iter // NUM_ACC) & 1)
             cur_acc = acc_tmem.index(acc_idx)
@@ -414,58 +449,86 @@ if _HAS_GLUON_SM103:
                 mbarrier.wait(hpre_bar, hpre_phase)
                 hpre_phase ^= 1
 
-            # Load FULL [128, 128] across 8 warps (64 regs/thread) & release acc_tmem immediately!
-            v128 = cur_acc.load(reg_lay) * alpha
-            mbarrier.arrive(acc_empty_bars.index(acc_idx), count=1)
-
-            r_loc = gl.arange(0, 128, layout=gl.SliceLayout(1, reg_lay))
-            v128 = gl.where((m_off + r_loc)[:, None] < M, v128, 0.0)
+            r_loc = gl.arange(0, 128, layout=gl.SliceLayout(1, sub64_lay))
+            m_valid = (m_off + r_loc) < M
 
             if FUSE_MODE == 0:
-                hpre_smem.store(v128.to(hpre_dtype))
+                # 2 x 64-col TMEM slices -> 32 regs/thread (0 spills!)
+                for c_half in gl.static_range(0, 128, 64):
+                    v64 = cur_acc.slice(c_half, 64).load(sub64_lay) * alpha
+                    if c_half == 64:
+                        mbarrier.arrive(acc_empty_bars.index(acc_idx), count=1)
+                    v64 = gl.where(m_valid[:, None], v64, 0.0)
+                    hpre_smem.slice(c_half, 64, dim=1).store(v64.to(hpre_dtype))
                 gl.barrier()
                 fence_async_shared()
                 tma.async_store(hpre_desc, [m_off, n_off], hpre_smem)
             else:
-                if FUSE_MODE == 1:
-                    if SAVE_HPRE and (not SAVE_HPRE_FP8):
-                        hpre_smem.store(v128.to(gl.bfloat16))
-                    v128 = gl.maximum(v128, 0.0)
-                    if SAVE_HPRE and SAVE_HPRE_FP8:
-                        hpre_smem.store(gl.minimum(v128, 448.0).to(gl.float8e4nv))
-                    act128 = blackwell.mul2(v128, v128)
-                else:
-                    hs128 = hpre_smem.load(reg_lay).to(gl.float32)
-                    act128 = gl.where(
-                        hs128 > 0.0,
-                        blackwell.mul2(v128, blackwell.mul2(hs128, 2.0)),
-                        0.0,
-                    )
+                # 2 x 64-col TMEM slices -> 50% lower peak register pressure -> 0 spills on ALL modes!
+                for c_half in gl.static_range(0, 128, 64):
+                    v64 = cur_acc.slice(c_half, 64).load(sub64_lay) * alpha
+                    if c_half == 64:
+                        mbarrier.arrive(acc_empty_bars.index(acc_idx), count=1)
+                    v64 = gl.where(m_valid[:, None], v64, 0.0)
 
-                if NEED_COL:
-                    tr_smem.store(act128.to(gl.bfloat16))
-                if NEED_ROW:
-                    qr_u16, am_r = _quant_and_store_128x128_nw8(
-                        act128,
-                        s_glob,
-                        inv_6_sglob,
-                        gl.to_tensor(sr_seed).to(gl.uint32),
-                        m_off.to(gl.uint32),
-                        (n_off // 4).to(gl.uint32),
-                        gl.to_tensor(N // 4).to(gl.uint32),
-                        s_row_u32_ptr,
-                        tile_m.to(gl.int64),
-                        (tile_n * 2).to(gl.int64),
-                        gl.to_tensor(N // 64).to(gl.int64),
-                        USE_RHT=USE_RHT,
-                        USE_SR=USE_SR,
-                    )
-                    if TRACK_NEXT_AMAX:
-                        cta_max = gl.maximum(cta_max, am_r)
-                    q_row_smem.store(qr_u16)
+                    if FUSE_MODE == 1:
+                        if SAVE_HPRE and (not SAVE_HPRE_FP8):
+                            hpre_smem.slice(c_half, 64, dim=1).store(v64.to(gl.bfloat16))
+                        v64 = gl.maximum(v64, 0.0)
+                        if SAVE_HPRE and SAVE_HPRE_FP8:
+                            hpre_smem.slice(c_half, 64, dim=1).store(gl.minimum(v64, 448.0).to(gl.float8e4nv))
+                        act64 = blackwell.mul2(v64, v64)
+                    else:
+                        hs64 = hpre_smem.slice(c_half, 64, dim=1).load(sub64_lay).to(gl.float32)
+                        act64 = gl.where(
+                            hs64 > 0.0,
+                            blackwell.mul2(v64, blackwell.mul2(hs64, 2.0)),
+                            0.0,
+                        )
+
+                    if NEED_COL:
+                        tr_smem.slice(c_half, 64, dim=1).store(act64.to(gl.bfloat16))
+                    if NEED_ROW:
+                        qr64, bm_r = _quant_and_store_128x64_nw8(
+                            act64,
+                            s_glob,
+                            inv_6_sglob,
+                            gl.to_tensor(sr_seed).to(gl.uint32),
+                            m_off.to(gl.uint32),
+                            ((n_off + c_half) // 4).to(gl.uint32),
+                            gl.to_tensor(N // 4).to(gl.uint32),
+                            s_row_u32_ptr,
+                            tile_m.to(gl.int64),
+                            (tile_n * 2 + (c_half // 64)).to(gl.int64),
+                            gl.to_tensor(N // 64).to(gl.int64),
+                            USE_RHT=USE_RHT,
+                            USE_SR=USE_SR,
+                        )
+                        if TRACK_NEXT_AMAX:
+                            cta_bm_max = gl.maximum(cta_bm_max, bm_r)
+                        q_row_smem.slice(c_half // 4, 16, dim=1).store(qr64)
+                    # Prevent LLVM from overlapping c_half=0 and c_half=64 live ranges on fwd (0 spills!)
+                    if FUSE_MODE == 1 and c_half == 0:
+                        gl.barrier()
 
                 # Single unified barrier for hpre_smem + tr_smem + q_row_smem (2 barriers/tile total!)
                 gl.barrier()
+                if FUSE_MODE == 2:
+                    # hpre_smem reads are 100% done! Prefetch next tile's h_pre NOW so it overlaps
+                    # completely with q_row TMA store + NEED_COL RHT + quant + q_col TMA store!
+                    next_tile_id = tile_id + n_progs
+                    if next_tile_id < NUM_TILES:
+                        nxt_grp = next_tile_id // num_in_grp
+                        nxt_fm = nxt_grp * GROUP_M
+                        nxt_gs = gl.minimum(n_m_tiles - nxt_fm, GROUP_M)
+                        nxt_rem = next_tile_id - nxt_grp * num_in_grp
+                        mbarrier.expect(hpre_bar, hpre_desc.nbytes_per_cta)
+                        tma.async_load(
+                            hpre_desc,
+                            [(nxt_fm + (nxt_rem % nxt_gs)) * 128, (nxt_rem // nxt_gs) * 128],
+                            hpre_bar,
+                            hpre_smem,
+                        )
                 if FUSE_MODE == 1 and SAVE_HPRE:
                     fence_async_shared()
                     tma.async_store(hpre_desc, [m_off, n_off], hpre_smem)
@@ -474,25 +537,26 @@ if _HAS_GLUON_SM103:
                     tma.async_store(q_row_desc, [m_off, n_off // 4], q_row_smem)
 
                 if NEED_COL:
-                    act_t = tr_smem.permute((1, 0)).load(reg_lay).to(gl.float32)
-                    qc_u16, am_c = _quant_and_store_128x128_nw8(
-                        act_t,
-                        s_glob,
-                        inv_6_sglob,
-                        gl.to_tensor(sr_seed).to(gl.uint32) ^ gl.to_tensor(0x5A5A5A5A).to(gl.uint32),
-                        n_off.to(gl.uint32),
-                        (m_off // 4).to(gl.uint32),
-                        gl.to_tensor(M_pad // 4).to(gl.uint32),
-                        s_col_u32_ptr,
-                        tile_n.to(gl.int64),
-                        (tile_m * 2).to(gl.int64),
-                        gl.to_tensor(M_pad // 64).to(gl.int64),
-                        USE_RHT=USE_RHT,
-                        USE_SR=USE_SR,
-                    )
-                    if TRACK_NEXT_AMAX:
-                        cta_max = gl.maximum(cta_max, am_c)
-                    q_col_smem.store(qc_u16)
+                    for c_half in gl.static_range(0, 128, 64):
+                        act_t64 = tr_smem.permute((1, 0)).slice(c_half, 64, dim=1).load(sub64_lay).to(gl.float32)
+                        qc64, bm_c = _quant_and_store_128x64_nw8(
+                            act_t64,
+                            s_glob,
+                            inv_6_sglob,
+                            gl.to_tensor(sr_seed).to(gl.uint32) ^ gl.to_tensor(0x5A5A5A5A).to(gl.uint32),
+                            n_off.to(gl.uint32),
+                            ((m_off + c_half) // 4).to(gl.uint32),
+                            gl.to_tensor(M_pad // 4).to(gl.uint32),
+                            s_col_u32_ptr,
+                            tile_n.to(gl.int64),
+                            (tile_m * 2 + (c_half // 64)).to(gl.int64),
+                            gl.to_tensor(M_pad // 64).to(gl.int64),
+                            USE_RHT=USE_RHT,
+                            USE_SR=USE_SR_COL,
+                        )
+                        if TRACK_NEXT_AMAX:
+                            cta_bm_max = gl.maximum(cta_bm_max, bm_c)
+                        q_col_smem.slice(c_half // 4, 16, dim=1).store(qc64)
                     gl.barrier()
                     fence_async_shared()
                     tma.async_store(q_col_desc, [n_off, m_off // 4], q_col_smem)
@@ -502,6 +566,7 @@ if _HAS_GLUON_SM103:
 
         tma.store_wait(0)
         if TRACK_NEXT_AMAX and FUSE_MODE != 0:
+            cta_max = gl.max(gl.max(cta_bm_max, axis=1), axis=0)
             safe_max = gl.where((cta_max == cta_max) & (cta_max < 3.4e38), cta_max, 0.0)
             max_i32 = gl.cast(safe_max, gl.int32, bitcast=True)
             cur_i32 = gl.load(next_amax_i32_ptr)
@@ -543,6 +608,7 @@ if _HAS_GLUON_SM103:
         NEED_COL: gl.constexpr,
         TRACK_NEXT_AMAX: gl.constexpr,
         GROUP_M: gl.constexpr = 8,
+        USE_SR_COL: gl.constexpr = False,  # col-payload SR (independent of row `USE_SR`), `#990` Gap #1
     ):
         """Warp-specialized persistent Blackwell `mxf4nvf4.block_scale.block16` + fused epilogue (`0` spills)."""
         BK_HALF: gl.constexpr = BK // 2
@@ -622,6 +688,7 @@ if _HAS_GLUON_SM103:
                         HPRE_IS_FP8,
                         USE_RHT,
                         USE_SR,
+                        USE_SR_COL,
                         NEED_ROW,
                         NEED_COL,
                         TRACK_NEXT_AMAX,
@@ -748,11 +815,18 @@ def nvfp4_gluon_w1_relu2_quant_fwd(
     track_next_amax: bool = True,
     bk_override: int | None = None,
     num_stages_override: int | None = None,
+    use_sr_col: bool = False,
+    sr_seed: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused Blackwell Gluon `tcgen05_mma_scaled` `w1 + ReLU² + RHT + Dual-Axis NVFP4 Quant`.
 
     Returns `(h_pre [M, N], a_row, sa_row, a_col_t, sa_col, sa_g)` — 100% wire-compatible with
     `nvfp4_mlp._nvfp4_scaled_mm` + `_nvfp4_single_load_delayed_v1(..., fuse_mode=1)`.
+
+    The row payload (`a_row`, consumed by the forward `w2` GEMM) is always nearest-rounded. The col payload
+    (`a_col_t`, consumed only by the backward `dw2` GEMM) uses hardware stochastic rounding when `use_sr_col=True`
+    (`#990` Gap #1), with seed `sr_seed ^ 0x5A5A5A5A` (`sr_seed = _next_sr_seed()` when None), matching the col-seed
+    convention of `nvfp4_mlp._nvfp4_single_load_delayed_v1`.
     """
     dev = x_row.device
     M_pad, K_half = x_row.shape
@@ -806,6 +880,8 @@ def nvfp4_gluon_w1_relu2_quant_fwd(
     amax_active = amax_ring[SITE_A, 4:5]
     amax_next = amax_ring[SITE_A, 5:6]
     n_ctas = min(n_m_tiles * n_n_tiles, _get_sm_count(dev))
+    sr_col_on = bool(use_sr_col and need_col)
+    eff_seed = (_next_sr_seed() if sr_seed is None else int(sr_seed)) if sr_col_on else 0
 
     _nvfp4_fused_gemm_act_quant_gluon_kernel[(n_ctas,)](
         a_desc, b_desc, sa_desc, sb_desc, sx_g.view(-1), sw1_g.view(-1),
@@ -813,10 +889,10 @@ def nvfp4_gluon_w1_relu2_quant_fwd(
         q_col_desc, sa_col.view(torch.uint32).view(-1),
         amax_active, amax_next, sa_g,
         int(M), int(M_pad), int(N), int(n_m_tiles), int(n_n_tiles),
-        0, float(headroom / NVFP4_MAX_PRODUCT),
+        int(eff_seed), float(headroom / NVFP4_MAX_PRODUCT),
         K_ITERS=K_ITERS, BK=BK, NUM_STAGES=NUM_STAGES,
         FUSE_MODE=1, SAVE_HPRE=bool(save_hpre), SAVE_HPRE_FP8=bool(save_hpre_fp8), HPRE_IS_FP8=False,
-        USE_RHT=bool(use_rht), USE_SR=False, NEED_ROW=bool(need_row), NEED_COL=bool(need_col),
+        USE_RHT=bool(use_rht), USE_SR=False, USE_SR_COL=sr_col_on, NEED_ROW=bool(need_row), NEED_COL=bool(need_col),
         TRACK_NEXT_AMAX=bool(track_next_amax),
         num_warps=8,
     )
@@ -923,7 +999,7 @@ def nvfp4_gluon_da_drelu2_quant_bwd(
         int(eff_seed), float(headroom / NVFP4_MAX_PRODUCT),
         K_ITERS=K_ITERS, BK=BK, NUM_STAGES=NUM_STAGES,
         FUSE_MODE=2, SAVE_HPRE=False, SAVE_HPRE_FP8=False, HPRE_IS_FP8=bool(hpre_is_fp8),
-        USE_RHT=bool(use_rht), USE_SR=bool(use_sr), NEED_ROW=bool(need_row), NEED_COL=bool(need_col),
+        USE_RHT=bool(use_rht), USE_SR=bool(use_sr), USE_SR_COL=bool(use_sr), NEED_ROW=bool(need_row), NEED_COL=bool(need_col),
         TRACK_NEXT_AMAX=bool(track_next_amax),
         num_warps=8,
     )
@@ -982,7 +1058,7 @@ def nvfp4_gluon_gemm_plain(
         M_eff, M_pad, N, n_m_tiles, n_n_tiles, 0, 1.0,
         K_ITERS=K_ITERS, BK=BK, NUM_STAGES=NUM_STAGES,
         FUSE_MODE=0, SAVE_HPRE=True, SAVE_HPRE_FP8=False, HPRE_IS_FP8=False,
-        USE_RHT=False, USE_SR=False, NEED_ROW=False, NEED_COL=False, TRACK_NEXT_AMAX=False,
+        USE_RHT=False, USE_SR=False, USE_SR_COL=False, NEED_ROW=False, NEED_COL=False, TRACK_NEXT_AMAX=False,
         num_warps=8,
     )
     return out_pad.narrow(0, 0, M_eff) if M_eff != M_pad else out_pad
@@ -1025,6 +1101,7 @@ class _NVFP4GluonReLU2MLPFn(torch.autograd.Function):
         N_ff = w1.shape[0]
         need_dh = bool(need_dx or need_dw1)
         need_bwd = bool(need_dh or need_dw2)
+        col_sr = _fwd_col_sr(use_bwd_sr)
         empty = x_2d.new_empty((0,))
         delayed = bool(amax_ring is not None and need_bwd)
 
@@ -1036,25 +1113,31 @@ class _NVFP4GluonReLU2MLPFn(torch.autograd.Function):
                 assert amax_ring is not None
                 x_row, sx_row, x_col_t, sx_col, sx_g = _nvfp4_single_load_delayed_v1(
                     x_2d, empty, amax_ring, SITE_X, float(headrooms[SITE_X]), 0,
-                    bool(use_rht), False, False, 0, True, bool(need_dw1), False,
+                    bool(use_rht), False, True, 0, True, bool(need_dw1), False,
+                    use_sr_col=col_sr,
                 )
                 w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_single_load_delayed_v1(
                     w1, empty, amax_ring, SITE_W1, float(headrooms[SITE_W1]), 0,
-                    bool(use_rht), False, False, 0, True, bool(need_dx), False,
+                    bool(use_rht), False, True, 0, True, bool(need_dx), False,
+                    use_sr_col=col_sr,
                 )
                 w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_single_load_delayed_v1(
                     w2, empty, amax_ring, SITE_W2, float(headrooms[SITE_W2]), 0,
-                    bool(use_rht), False, False, 0, True, need_dh, False,
+                    bool(use_rht), False, True, 0, True, need_dh, False,
+                    use_sr_col=col_sr,
                 )
             else:
-                x_row, sx_row, x_col_t, sx_col, sx_g = _nvfp4_quant_dual_v1(
-                    x_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_dw1)
+                x_row, sx_row, x_col_t, sx_col, sx_g = _nvfp4_quant_dual_auto_sr_v1(
+                    x_2d, empty, 0, bool(use_rht), False, True, bool(need_dw1),
+                    use_sr_col=col_sr,
                 )
-                w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_quant_dual_v1(
-                    w1, empty, 0, bool(use_rht), False, 0, True, bool(need_dx)
+                w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _nvfp4_quant_dual_auto_sr_v1(
+                    w1, empty, 0, bool(use_rht), False, True, bool(need_dx),
+                    use_sr_col=col_sr,
                 )
-                w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_quant_dual_v1(
-                    w2, empty, 0, bool(use_rht), False, 0, True, need_dh
+                w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _nvfp4_quant_dual_auto_sr_v1(
+                    w2, empty, 0, bool(use_rht), False, True, need_dh,
+                    use_sr_col=col_sr,
                 )
 
             M_pad = x_row.shape[0]
@@ -1067,6 +1150,7 @@ class _NVFP4GluonReLU2MLPFn(torch.autograd.Function):
                     use_rht=bool(use_rht), need_row=True, need_col=bool(need_dw2),
                     save_hpre=need_dh, save_hpre_fp8=bool(save_hpre_fp8),
                     return_padded_hpre=True, track_next_amax=True,
+                    use_sr_col=col_sr,
                 )
                 h_pre_saved = h_pre_pad
             else:
@@ -1076,11 +1160,13 @@ class _NVFP4GluonReLU2MLPFn(torch.autograd.Function):
                     assert amax_ring is not None
                     a_row, sa_row, a_col_t, sa_col, sa_g = _nvfp4_single_load_delayed_v1(
                         h_pre, empty, amax_ring, SITE_A, float(headrooms[SITE_A]), 1,
-                        bool(use_rht), False, False, 0, True, bool(need_dw2), False,
+                        bool(use_rht), False, True, 0, True, bool(need_dw2), False,
+                        use_sr_col=col_sr,
                     )
                 else:
-                    a_row, sa_row, a_col_t, sa_col, sa_g = _nvfp4_quant_dual_v1(
-                        h_pre, empty, 1, bool(use_rht), False, 0, True, bool(need_dw2)
+                    a_row, sa_row, a_col_t, sa_col, sa_g = _nvfp4_quant_dual_auto_sr_v1(
+                        h_pre, empty, 1, bool(use_rht), False, True, bool(need_dw2),
+                        use_sr_col=col_sr,
                     )
                 # Save full padded [M_pad, N_ff] so Gluon bwd avoids pad copy!
                 h_pre_saved = h_pre_pad if need_dh else empty
