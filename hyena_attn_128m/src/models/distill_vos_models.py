@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
-from .base_vos import BaseDistillVOS
+from .base_vos import BaseDistillVOS, ChunkCarryState
 from .components import (
     CompAwareMaskValueEncoder,
     HybridStemFPNNeck,
@@ -277,6 +277,7 @@ class CausalVideoDistillVOS(BaseDistillVOS):
     """Unified wrapper for the 5 strictly causal streaming video-native ~128M VOS models."""
 
     supports_streaming: bool = True
+    supports_carry_state: bool = True
     student_feature_dims: Tuple[int, int, int] = STUDENT_FEATURE_DIMS
 
     def __init__(
@@ -699,8 +700,17 @@ class CausalVideoDistillVOS(BaseDistillVOS):
         return_features: bool = True,
         return_mem_features: bool = False,
         mem_update_stride: int = 1,
-    ) -> Dict[str, torch.Tensor]:
+        carry_state: Optional[ChunkCarryState] = None,
+        return_carry: bool = False,
+    ) -> Dict[str, Any]:
         out_hw = (frames.shape[-2], frames.shape[-1])
+        init_prop_state = (
+            self._validate_carry_state(
+                carry_state, frames.shape[0], has_prompt.shape[2], out_hw, device=frames.device
+            )
+            if carry_state is not None
+            else None
+        )
         f16_seq, p8_seq, p4_seq = self.feature_encoder.forward_clip(frames)
         want_coarse = bool(
             return_aux
@@ -727,12 +737,13 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 mask_decoder=self.mask_decoder,
                 return_aux=return_aux,
                 mem_update_stride=mem_update_stride,
+                state=init_prop_state,
                 return_mem_features=return_mem_features,
                 return_coarse=want_coarse,
                 return_quality=True,
                 return_multimask=True,
             )
-            logits, obj_logits, aux_logits_8 = prop_out[0], prop_out[1], prop_out[2]
+            logits, obj_logits, aux_logits_8, end_prop_state = prop_out[0], prop_out[1], prop_out[2], prop_out[3]
             pos = 4
             if return_mem_features:
                 mem_feat_16 = prop_out[pos]
@@ -760,20 +771,21 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 mask_decoder=self.mask_decoder,
                 return_aux=return_aux,
                 mem_update_stride=mem_update_stride,
+                state=init_prop_state,
                 return_mem_features=return_mem_features,
                 return_coarse=want_coarse,
                 return_quality=True,
             )
             if return_mem_features and want_coarse:
-                logits, obj_logits, aux_logits_8, _, mem_feat_16, coarse_logits, qual_seq = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state, mem_feat_16, coarse_logits, qual_seq = prop_out
             elif return_mem_features:
-                logits, obj_logits, aux_logits_8, _, mem_feat_16, qual_seq = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state, mem_feat_16, qual_seq = prop_out
                 coarse_logits = None
             elif want_coarse:
-                logits, obj_logits, aux_logits_8, _, coarse_logits, qual_seq = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state, coarse_logits, qual_seq = prop_out
                 mem_feat_16 = None
             else:
-                logits, obj_logits, aux_logits_8, _, qual_seq = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state, qual_seq = prop_out
                 mem_feat_16 = None
                 coarse_logits = None
             pred_iou, pred_occ, disc_s16_feats = qual_seq
@@ -790,13 +802,14 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 mask_decoder=self.mask_decoder,
                 return_aux=return_aux,
                 mem_update_stride=mem_update_stride,
+                state=init_prop_state,
                 return_mem_features=return_mem_features,
                 return_coarse=True,
             )
             if return_mem_features:
-                logits, obj_logits, aux_logits_8, _, mem_feat_16, coarse_logits = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state, mem_feat_16, coarse_logits = prop_out
             else:
-                logits, obj_logits, aux_logits_8, _, coarse_logits = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state, coarse_logits = prop_out
                 mem_feat_16 = None
         else:
             prop_out = self.propagator.forward_clip_from_features(
@@ -811,15 +824,16 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 mask_decoder=self.mask_decoder,
                 return_aux=return_aux,
                 mem_update_stride=mem_update_stride,
+                state=init_prop_state,
                 return_mem_features=return_mem_features,
             )
             coarse_logits = None
             if return_mem_features:
-                logits, obj_logits, aux_logits_8, _, mem_feat_16 = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state, mem_feat_16 = prop_out
             else:
-                logits, obj_logits, aux_logits_8, _ = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state = prop_out
                 mem_feat_16 = None
-        out: Dict[str, torch.Tensor] = {
+        out: Dict[str, Any] = {
             "logits": logits,
             "obj_logits": obj_logits,
         }
@@ -843,6 +857,12 @@ class CausalVideoDistillVOS(BaseDistillVOS):
             out["feat_16"] = f16_seq
         if mem_feat_16 is not None:
             out["mem_feat_16"] = mem_feat_16
+        if self.training and torch.is_grad_enabled() and (carry_state is not None or return_carry):
+            self._apply_tbptt_zero_anchor(out)
+        if return_carry:
+            out["carry_state"] = self._pack_carry_state(
+                end_prop_state, frames.shape[0], has_prompt.shape[2], out_hw, carry_state, frames.shape[1]
+            )
         return out
 
 
@@ -854,6 +874,7 @@ class Windowed3DVideoDistillVOS(BaseDistillVOS):
     """
 
     supports_streaming: bool = False
+    supports_carry_state: bool = True
     student_feature_dims: Tuple[int, int, int] = STUDENT_FEATURE_DIMS
 
     def __init__(
@@ -900,8 +921,17 @@ class Windowed3DVideoDistillVOS(BaseDistillVOS):
         return_features: bool = True,
         return_mem_features: bool = False,
         mem_update_stride: int = 1,
-    ) -> Dict[str, torch.Tensor]:
+        carry_state: Optional[ChunkCarryState] = None,
+        return_carry: bool = False,
+    ) -> Dict[str, Any]:
         out_hw = (frames.shape[-2], frames.shape[-1])
+        init_prop_state = (
+            self._validate_carry_state(
+                carry_state, frames.shape[0], has_prompt.shape[2], out_hw, device=frames.device
+            )
+            if carry_state is not None
+            else None
+        )
         f16_seq, p8_seq, p4_seq = self.feature_encoder.forward_clip(frames)
         want_coarse = bool(
             return_aux
@@ -921,13 +951,14 @@ class Windowed3DVideoDistillVOS(BaseDistillVOS):
                 mask_decoder=self.mask_decoder,
                 return_aux=return_aux,
                 mem_update_stride=mem_update_stride,
+                state=init_prop_state,
                 return_mem_features=return_mem_features,
                 return_coarse=True,
             )
             if return_mem_features:
-                logits, obj_logits, aux_logits_8, _, mem_feat_16, coarse_logits = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state, mem_feat_16, coarse_logits = prop_out
             else:
-                logits, obj_logits, aux_logits_8, _, coarse_logits = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state, coarse_logits = prop_out
                 mem_feat_16 = None
         else:
             prop_out = self.propagator.forward_clip_from_features(
@@ -942,15 +973,16 @@ class Windowed3DVideoDistillVOS(BaseDistillVOS):
                 mask_decoder=self.mask_decoder,
                 return_aux=return_aux,
                 mem_update_stride=mem_update_stride,
+                state=init_prop_state,
                 return_mem_features=return_mem_features,
             )
             coarse_logits = None
             if return_mem_features:
-                logits, obj_logits, aux_logits_8, _, mem_feat_16 = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state, mem_feat_16 = prop_out
             else:
-                logits, obj_logits, aux_logits_8, _ = prop_out
+                logits, obj_logits, aux_logits_8, end_prop_state = prop_out
                 mem_feat_16 = None
-        out: Dict[str, torch.Tensor] = {
+        out: Dict[str, Any] = {
             "logits": logits,
             "obj_logits": obj_logits,
         }
@@ -964,6 +996,12 @@ class Windowed3DVideoDistillVOS(BaseDistillVOS):
             out["feat_16"] = f16_seq
         if mem_feat_16 is not None:
             out["mem_feat_16"] = mem_feat_16
+        if self.training and torch.is_grad_enabled() and (carry_state is not None or return_carry):
+            self._apply_tbptt_zero_anchor(out)
+        if return_carry:
+            out["carry_state"] = self._pack_carry_state(
+                end_prop_state, frames.shape[0], has_prompt.shape[2], out_hw, carry_state, frames.shape[1]
+            )
         return out
 
     @torch.no_grad()

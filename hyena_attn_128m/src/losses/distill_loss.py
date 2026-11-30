@@ -82,6 +82,7 @@ def _compute_supervision_masks(
     h: int,
     w: int,
     device: torch.device,
+    seen_before: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute strictly leak-free per-object and per-pixel supervision masks.
 
@@ -90,6 +91,9 @@ def _compute_supervision_masks(
       from `sup_obj`, so it contributes exact 0.0 gradient.
     - Official DAVIS void pixels (`target == 255`) AND pixels belonging to an object prompted
       on the current frame `t` are excluded via `ignore_pix`.
+    - When `seen_before` (`[B, K]` bool, Wave-23 Chunk-Carry TBPTT) is supplied, objects
+      prompted in an earlier chunk are already marked seen from `t = 0` of this chunk
+      (still strictly excluded on any re-prompt frame via `~hp`).
     """
     if valid_objects is None:
         vo = torch.ones((b, k), dtype=torch.bool, device=device)
@@ -97,9 +101,16 @@ def _compute_supervision_masks(
         vo = valid_objects.to(dtype=torch.bool, device=device)
 
     hp = has_prompt.to(device=device, dtype=torch.bool) & vo[:, None, :]
-    seen_obj = (hp.to(dtype=torch.int64).cumsum(dim=1) > 0) & vo[:, None, :]
+    seen_local = hp.to(dtype=torch.int64).cumsum(dim=1) > 0
+    if seen_before is not None:
+        sb = seen_before.to(device=device, dtype=torch.bool)
+        if sb.shape != (b, k):
+            raise ValueError(f"seen_before must have shape {(b, k)}, got {tuple(sb.shape)}")
+        seen_obj = (seen_local | sb[:, None, :]) & vo[:, None, :]
+    else:
+        seen_obj = seen_local & vo[:, None, :]
     sup_obj = seen_obj & (~hp)  # [B, T, K] True iff object k was prompted on a strictly earlier frame
-    sup_frames = sup_obj.any(dim=-1)  # [B, T] (always False on t == 0)
+    sup_frames = sup_obj.any(dim=-1)  # [B, T] (False on t == 0 unless seen_before is active)
 
     bt_mask = sup_frames.reshape(-1)  # [B*T]
     active_obj_flat = sup_obj.reshape(b * t, k)[bt_mask]      # [N_sup, K]
@@ -493,6 +504,7 @@ class HardVOSLoss(nn.Module):
         valid_objects: Optional[torch.Tensor] = None,
         step: int = 0,
         progress: Optional[float] = None,
+        seen_before: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         obj_logits = outputs["obj_logits"].float()  # [B, T, K, H, W]
         b, t, k, h, w = obj_logits.shape
@@ -509,6 +521,7 @@ class HardVOSLoss(nn.Module):
                 h=h,
                 w=w,
                 device=device,
+                seen_before=seen_before,
             )
         )
 
@@ -525,6 +538,11 @@ class HardVOSLoss(nn.Module):
 
         if logits_flat.shape[0] == 0 or k == 0:
             zero = obj_logits.sum() * 0.0
+            if logits.requires_grad:
+                zero = zero + logits.sum() * 0.0
+            aux8 = outputs.get("aux_logits_8")
+            if aux8 is not None and aux8.requires_grad:
+                zero = zero + aux8.float().sum() * 0.0
             for opt_k in _OPTIONAL_HEAD_KEYS:
                 opt_v = outputs.get(opt_k)
                 if opt_v is not None and opt_v.requires_grad:
@@ -1366,6 +1384,7 @@ class MaskLogitKDLoss(nn.Module):
         target_masks: Optional[torch.Tensor] = None,
         teacher2_obj_logits: Optional[torch.Tensor] = None,
         ensemble_alpha: float = 0.5,
+        seen_before: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         s_obj = student_obj_logits.float()            # [B, T, K, H, W]
         t_obj = teacher_obj_logits.detach().float()   # [B, T, K, Ht, Wt]
@@ -1387,6 +1406,7 @@ class MaskLogitKDLoss(nn.Module):
             h=h,
             w=w,
             device=device,
+            seen_before=seen_before,
         )
 
         s_flat = s_obj.reshape(b * t, k, h, w)[bt_mask]
@@ -2152,6 +2172,9 @@ class DistillVOSLoss(nn.Module):
         projected_s8_feats: Optional[Mapping[str, torch.Tensor]] = None,
         self_kd_teacher_outputs: Optional[Mapping[str, torch.Tensor]] = None,
         self_kd_teacher2_outputs: Optional[Mapping[str, torch.Tensor]] = None,
+        seen_before: Optional[torch.Tensor] = None,
+        sup_loss_scale: Optional[torch.Tensor | float] = None,
+        all_frame_loss_scale: Optional[torch.Tensor | float] = None,
     ) -> Dict[str, torch.Tensor]:
         """Compute total video distillation loss and full metric breakdown."""
         st = self.current_stage_state(progress)
@@ -2228,8 +2251,12 @@ class DistillVOSLoss(nn.Module):
                 valid_objects=valid_objects,
                 step=step,
                 progress=progress,
+                seen_before=seen_before,
             )
-            total = total + w_gt * gt_res["loss"]
+            gt_term = w_gt * gt_res["loss"]
+            if sup_loss_scale is not None:
+                gt_term = gt_term * sup_loss_scale
+            total = total + gt_term
             out["loss_gt"] = gt_res["loss"].detach()
             out["loss_ce"] = gt_res["loss_ce"]
             out["loss_dice"] = gt_res["loss_dice"]
@@ -2285,7 +2312,10 @@ class DistillVOSLoss(nn.Module):
                 teacher_feats=teacher_feats_mapped,
                 batch_size=batch_size,
             )
-            total = total + w_feat * feat_res["loss_feat"]
+            feat_term = w_feat * feat_res["loss_feat"]
+            if all_frame_loss_scale is not None:
+                feat_term = feat_term * all_frame_loss_scale
+            total = total + feat_term
             out["loss_feat"] = feat_res["loss_feat"].detach()
             out["loss_temp_delta"] = feat_res["loss_temp_delta"]
             for k_log, v_log in feat_res.items():
@@ -2311,7 +2341,10 @@ class DistillVOSLoss(nn.Module):
                 teacher_feats=aux_teacher_outputs,
                 batch_size=batch_size,
             )
-            total = total + w_aux_feat * aux_feat_res["loss_feat"]
+            aux_feat_term = w_aux_feat * aux_feat_res["loss_feat"]
+            if all_frame_loss_scale is not None:
+                aux_feat_term = aux_feat_term * all_frame_loss_scale
+            total = total + aux_feat_term
             out["loss_aux_feat"] = aux_feat_res["loss_feat"].detach()
             used_aux_proj = True
         if (not used_aux_proj) and resolved_aux_proj is not None:
@@ -2338,7 +2371,10 @@ class DistillVOSLoss(nn.Module):
                 teacher_feats=teacher_outputs,
                 batch_size=batch_size,
             )
-            total = total + w_s8_feat * s8_res["loss_feat"]
+            s8_term = w_s8_feat * s8_res["loss_feat"]
+            if all_frame_loss_scale is not None:
+                s8_term = s8_term * all_frame_loss_scale
+            total = total + s8_term
             out["loss_s8_feat"] = s8_res["loss_feat"].detach()
             used_s8_proj = True
         if (not used_s8_proj) and s8_proj_tensor is not None and s8_proj_tensor.requires_grad:
@@ -2367,8 +2403,12 @@ class DistillVOSLoss(nn.Module):
                 has_prompt=has_prompt,
                 valid_objects=valid_objects,
                 target_masks=target_masks,
+                seen_before=seen_before,
             )
-            total = total + w_logit * lkd_res["loss_logit_kd"]
+            lkd_term = w_logit * lkd_res["loss_logit_kd"]
+            if sup_loss_scale is not None:
+                lkd_term = lkd_term * sup_loss_scale
+            total = total + lkd_term
             out["loss_logit_kd"] = lkd_res["loss_logit_kd"].detach()
             out["loss_logit_bin"] = lkd_res["loss_logit_bin"]
             out["loss_logit_mc"] = lkd_res["loss_logit_mc"]
@@ -2400,8 +2440,12 @@ class DistillVOSLoss(nn.Module):
                 target_masks=target_masks,
                 teacher2_obj_logits=self_kd_mask_logits2,
                 ensemble_alpha=self.self_kd_ens_alpha,
+                seen_before=seen_before,
             )
-            total = total + w_self_kd_logit * skd_res["loss_logit_kd"]
+            skd_term = w_self_kd_logit * skd_res["loss_logit_kd"]
+            if sup_loss_scale is not None:
+                skd_term = skd_term * sup_loss_scale
+            total = total + skd_term
             out["loss_self_kd"] = skd_res["loss_logit_kd"].detach()
 
         # 4. Spatial / Spatio-Temporal Affinity KD (native student features vs primary & optional aux teacher)
@@ -2413,7 +2457,10 @@ class DistillVOSLoss(nn.Module):
                 target_masks=target_masks,
                 batch_size=batch_size,
             )
-            total = total + w_aff * aff_loss
+            aff_term = w_aff * aff_loss
+            if all_frame_loss_scale is not None:
+                aff_term = aff_term * all_frame_loss_scale
+            total = total + aff_term
             aff_total_logged = aff_total_logged + aff_loss.detach()
         if aux_teacher_outputs is not None and w_aux_aff > 0.0:
             aux_aff_loss = self.aux_affinity_kd(
@@ -2422,7 +2469,10 @@ class DistillVOSLoss(nn.Module):
                 target_masks=target_masks,
                 batch_size=batch_size,
             )
-            total = total + w_aux_aff * aux_aff_loss
+            aux_aff_term = w_aux_aff * aux_aff_loss
+            if all_frame_loss_scale is not None:
+                aux_aff_term = aux_aff_term * all_frame_loss_scale
+            total = total + aux_aff_term
             aff_total_logged = aff_total_logged + aux_aff_loss.detach()
         out["loss_affinity"] = aff_total_logged
 

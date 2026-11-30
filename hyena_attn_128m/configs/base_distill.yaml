@@ -40,6 +40,15 @@ data:
   # Pillar 4: Non-Uniform Variable Temporal Jumps & Frame-0 Prompt-Mask Boundary Jitter
   var_stride_prob: 0.0
   prompt_mask_jitter_prob: 0.0
+  # Opt-in Wave-23 Next-Gen Video VOS Augmentation Suite (all defaults OFF -> bit-exact Wave-22 parity)
+  # Candidate 1: Moving Same-Clip Sweeping Partial-Occluder Strip (same-scene flow, cross-chunk on T=16)
+  occluder_sweep_prob: 0.0
+  # Candidate 2: Multi-Paste Crowd Synthesis (K=1->K=3) & Peer-Scale Crossing Trajectories (extends Pillar 2)
+  copy_paste_max_pastes: 1
+  copy_paste_peer_scale_prob: 0.0
+  # Candidate 3: Source-Adaptive Per-Dataset Aug Scaling & Long-Horizon Boomerang Turnaround Sampling
+  adaptive_source_aug: false
+  temporal_boomerang_prob: 0.0
   # Opt-in GPU non-prompt frame random occlusion augmentation (strictly never touches prompt frames!)
   random_occlude_prob: 0.0
   random_occlude_min_area: 0.04
@@ -260,6 +269,9 @@ train:
   stage1_grad_accum: 2
   stage2_batch_size: null
   stage2_grad_accum: null
+  # Opt-in Wave-23 Chunk-Carry Truncated-BPTT (0 -> OFF, bit-exact legacy single-clip forward;
+  # e.g. 8 with data.clip_len=16 runs 8+8 TBPTT with detached carry_state at T=8 activation VRAM)
+  tbptt_chunk_len: 0
   lr: 3.0e-4
   optimizer: adamw
   muon_lr: null
@@ -317,6 +329,8 @@ eval:
   val_autolabel_v2_data_root: /home/catid/distill_vos_env/data
   val_autolabel_periodic: false
   include_raw_in_val: true
+  # Opt-in Wave-23 periodic full multi-dataset eval for long convergence runs (0 -> off; e.g. 7200 = every 2h)
+  periodic_full_eval_every_sec: 0.0
   # Opt-in Wave-22 leak-free best.ckpt / final multi-EMA selection (davis -> exact legacy selection)
   select_metric: davis
   select_proxy_manifest: null

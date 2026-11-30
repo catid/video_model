@@ -130,6 +130,7 @@ class TemporalConsistencyLoss(nn.Module):
         target_masks: Optional[torch.Tensor] = None,
         teacher_flip_unflipped_logits: Optional[torch.Tensor] = None,
         sample_mask: Optional[torch.Tensor] = None,
+        seen_before: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         s_obj = student_obj_logits.float()  # [B, T, K, H, W]
         b, t, k, h, w = s_obj.shape
@@ -154,6 +155,7 @@ class TemporalConsistencyLoss(nn.Module):
             h=h,
             w=w,
             device=device,
+            seen_before=seen_before,
         )
         empty = {
             "loss_consistency": zero,

@@ -304,6 +304,38 @@ def resolve_source_weight_multiplier(
     return 1.0, None
 
 
+# Wave-23 Candidate 3a: Source-adaptive per-augmentation probability multipliers (clamped to [0, 1]).
+# Strictly multiplicative: a disabled knob (base_prob == 0.0) ALWAYS stays 0.0!
+DEFAULT_ADAPTIVE_SOURCE_AUG_SCALES: Dict[str, Dict[str, float]] = {
+    "davis": {
+        "camera_affine_prob": 1.25,
+        "copy_paste_prob": 1.15,
+        "occluder_sweep_prob": 1.15,
+        "video_photo_aug_prob": 1.25,
+        "grayscale_prob": 1.25,
+        "temporal_color_drift_prob": 1.25,
+        "video_degrade_prob": 1.25,
+    },
+    "mose": {
+        "copy_paste_prob": 1.25,
+        "occluder_sweep_prob": 1.25,
+        "lookalike_paste_prob": 1.25,
+        "temporal_boomerang_prob": 1.15,
+    },
+    "ytvos": {
+        "copy_paste_prob": 1.15,
+        "occluder_sweep_prob": 1.15,
+        "var_stride_prob": 1.15,
+    },
+    "autolabel": {
+        "video_degrade_prob": 0.65,
+        "prompt_mask_jitter_prob": 0.65,
+        "var_stride_prob": 1.25,
+        "temporal_boomerang_prob": 1.25,
+    },
+}
+
+
 class DistributedWeightedSampler(Sampler[int]):
     """Deterministic DDP-sharded weighted sampler strictly for training splits.
 
@@ -418,6 +450,16 @@ class VOSTrainClipDataset(Dataset):
     var_stride_max_jump: int = 8
     prompt_mask_jitter_prob: float = 0.0
     prompt_mask_jitter_max_radius: int = 3
+    # Wave-23 opt-in defaults on class so `object.__new__(VOSTrainClipDataset)` test stubs stay 100% compatible.
+    occluder_sweep_prob: float = 0.0
+    occluder_sweep_width_range: Tuple[float, float] = (0.45, 1.15)
+    occluder_sweep_max_tilt_deg: float = 18.0
+    occluder_sweep_feather_px: int = 1
+    copy_paste_max_pastes: int = 1
+    copy_paste_peer_scale_prob: float = 0.0
+    adaptive_source_aug: bool = False
+    adaptive_source_aug_scales: Optional[Dict[str, Dict[str, float]]] = None
+    temporal_boomerang_prob: float = 0.0
 
     def __init__(
         self,
@@ -458,6 +500,8 @@ class VOSTrainClipDataset(Dataset):
         copy_paste_occlude_prob: float = 0.55,
         copy_paste_scale_range: Tuple[float, float] = (0.65, 1.35),
         copy_paste_feather_px: int = 1,
+        copy_paste_max_pastes: int = 1,
+        copy_paste_peer_scale_prob: float = 0.0,
         video_photo_aug_prob: float = 0.0,
         grayscale_prob: float = 0.0,
         temporal_color_drift_prob: float = 0.0,
@@ -466,6 +510,13 @@ class VOSTrainClipDataset(Dataset):
         var_stride_max_jump: int = 8,
         prompt_mask_jitter_prob: float = 0.0,
         prompt_mask_jitter_max_radius: int = 3,
+        occluder_sweep_prob: float = 0.0,
+        occluder_sweep_width_range: Tuple[float, float] = (0.45, 1.15),
+        occluder_sweep_max_tilt_deg: float = 18.0,
+        occluder_sweep_feather_px: int = 1,
+        adaptive_source_aug: bool = False,
+        adaptive_source_aug_scales: Optional[Mapping[str, Mapping[str, float]]] = None,
+        temporal_boomerang_prob: float = 0.0,
         temporal_stride_mix: bool = False,
         temporal_stride_choices: Tuple[int, ...] = (1, 2, 3, 4),
         autolabel_data_root: Optional[str | Path] = None,
@@ -594,6 +645,15 @@ class VOSTrainClipDataset(Dataset):
             raise ValueError(
                 f"copy_paste_feather_px must be in [0, 3], got {copy_paste_feather_px}"
             )
+        # Wave-23 Candidate 2: Multi-Paste Crowd Boost & Peer-Scale Crossing Dynamics
+        self.copy_paste_max_pastes = int(copy_paste_max_pastes)
+        if not (1 <= self.copy_paste_max_pastes <= 4):
+            raise ValueError(
+                f"copy_paste_max_pastes must be in [1, 4], got {copy_paste_max_pastes}"
+            )
+        self.copy_paste_peer_scale_prob = _validate_prob(
+            "copy_paste_peer_scale_prob", copy_paste_peer_scale_prob
+        )
         # Wave-22 Pillar 3: Video Photometric Drift, Grayscale & Sensor/Motion Degradation
         self.video_photo_aug_prob = _validate_prob("video_photo_aug_prob", video_photo_aug_prob)
         self.grayscale_prob = _validate_prob("grayscale_prob", grayscale_prob)
@@ -616,6 +676,49 @@ class VOSTrainClipDataset(Dataset):
             raise ValueError(
                 f"prompt_mask_jitter_max_radius must be in [1, 4], got {prompt_mask_jitter_max_radius}"
             )
+        # Wave-23 Candidate 1: Moving Same-Clip Sweeping Partial-Occluder Strip
+        self.occluder_sweep_prob = _validate_prob("occluder_sweep_prob", occluder_sweep_prob)
+        osw_lo, osw_hi = float(occluder_sweep_width_range[0]), float(occluder_sweep_width_range[1])
+        if (not math.isfinite(osw_lo)) or (not math.isfinite(osw_hi)) or not (0.15 <= osw_lo <= osw_hi <= 2.5):
+            raise ValueError(
+                f"occluder_sweep_width_range must satisfy 0.15 <= lo <= hi <= 2.5, got {occluder_sweep_width_range}"
+            )
+        self.occluder_sweep_width_range = (osw_lo, osw_hi)
+        self.occluder_sweep_max_tilt_deg = float(occluder_sweep_max_tilt_deg)
+        if (not math.isfinite(self.occluder_sweep_max_tilt_deg)) or not (
+            0.0 <= self.occluder_sweep_max_tilt_deg <= 45.0
+        ):
+            raise ValueError(
+                f"occluder_sweep_max_tilt_deg must be finite and in [0, 45], got {occluder_sweep_max_tilt_deg}"
+            )
+        self.occluder_sweep_feather_px = int(occluder_sweep_feather_px)
+        if not (0 <= self.occluder_sweep_feather_px <= 3):
+            raise ValueError(
+                f"occluder_sweep_feather_px must be in [0, 3], got {occluder_sweep_feather_px}"
+            )
+        # Wave-23 Candidate 3: Adaptive Per-Source Augmentation Scaling & Long-Horizon Boomerang Sampling
+        self.adaptive_source_aug = bool(adaptive_source_aug)
+        if adaptive_source_aug_scales is not None:
+            parsed_scales: Dict[str, Dict[str, float]] = {
+                k: dict(v) for k, v in DEFAULT_ADAPTIVE_SOURCE_AUG_SCALES.items()
+            }
+            for src_k, knob_map in adaptive_source_aug_scales.items():
+                sk = str(src_k).strip().lower()
+                if not sk:
+                    raise ValueError(f"Empty source key in adaptive_source_aug_scales: {adaptive_source_aug_scales!r}")
+                entry = parsed_scales.get(sk, {})
+                for knob_k, mult_v in knob_map.items():
+                    mv = float(mult_v)
+                    if (not math.isfinite(mv)) or mv < 0.0:
+                        raise ValueError(
+                            f"adaptive_source_aug_scales[{sk!r}][{knob_k!r}] must be finite and >= 0.0, got {mult_v!r}"
+                        )
+                    entry[str(knob_k)] = mv
+                parsed_scales[sk] = entry
+            self.adaptive_source_aug_scales = parsed_scales
+        else:
+            self.adaptive_source_aug_scales = None
+        self.temporal_boomerang_prob = _validate_prob("temporal_boomerang_prob", temporal_boomerang_prob)
         self.temporal_stride_mix = bool(temporal_stride_mix)
         parsed_strides = tuple(sorted({int(s) for s in temporal_stride_choices}))
         if not parsed_strides or parsed_strides[0] < 1:
@@ -884,6 +987,128 @@ class VOSTrainClipDataset(Dataset):
             indices.append(cur)
         return indices
 
+    def _resolve_adaptive_source_scales(self, dataset_name: Optional[str]) -> Optional[Mapping[str, float]]:
+        """Resolve per-knob adaptive probability multipliers for ``dataset_name`` (exact -> family prefix)."""
+        if (not self.adaptive_source_aug) or (not dataset_name):
+            return None
+        table = (
+            self.adaptive_source_aug_scales
+            if self.adaptive_source_aug_scales is not None
+            else DEFAULT_ADAPTIVE_SOURCE_AUG_SCALES
+        )
+        ds_low = str(dataset_name).strip().lower()
+        if ds_low in table:
+            return table[ds_low]
+        best_key: Optional[str] = None
+        best_len = -1
+        for k in table:
+            k_low = str(k).strip().lower()
+            matched = ds_low.startswith(k_low + "_") or (
+                k_low in _SOURCE_FAMILY_PREFIXES and ds_low.startswith(k_low)
+            )
+            if matched and len(k_low) > best_len:
+                best_key = k_low
+                best_len = len(k_low)
+        return table[best_key] if best_key is not None else None
+
+    def _eff_aug_prob(
+        self,
+        knob_name: str,
+        base_prob: float,
+        dataset_name: Optional[str],
+        *,
+        fallback_knob: Optional[str] = None,
+    ) -> float:
+        """Compute effective augmentation probability with optional Wave-23 source-adaptive scaling.
+
+        Strictly multiplicative: a disabled knob (``base_prob <= 0.0``) ALWAYS stays ``0.0``.
+        When ``adaptive_source_aug`` is False, returns ``base_prob`` immediately (zero overhead).
+        """
+        if base_prob <= 0.0 or (not self.adaptive_source_aug) or (not dataset_name):
+            return float(base_prob)
+        scales = self._resolve_adaptive_source_scales(dataset_name)
+        if not scales:
+            return float(base_prob)
+        mult = scales.get(knob_name)
+        if mult is None and fallback_knob is not None:
+            mult = scales.get(fallback_knob)
+        if mult is None:
+            return float(base_prob)
+        return min(1.0, max(0.0, float(base_prob) * float(mult)))
+
+    def _sample_boomerang_indices(
+        self,
+        n: int,
+        t: int,
+        non_empty: List[int],
+        rng: random.Random,
+    ) -> List[int]:
+        """Wave-23 Candidate 3b: Smooth non-repeating boomerang turnaround sampling (forward<->reverse).
+
+        Eliminates frozen tail-clamping duplicates on short clips (e.g. median 19-frame ``autolabel_v2``
+        under ``T=16`` Chunk-Carry TBPTT) while creating natural long-horizon pose reversal & re-entry:
+          - ``len(indices) == t``
+          - ``indices[0] in non_empty`` (guaranteed visible frame-0 prompt)
+          - When ``n >= 2``: strictly ZERO consecutive duplicate frames (``indices[k] != indices[k-1]``)
+          - Smooth turnaround near ``t // 3 .. 2*t // 3`` with optional interleaved return stride
+        """
+        if n <= 1:
+            return [0] * t
+        if not non_empty:
+            non_empty = list(range(n))
+        start = int(rng.choice(non_empty))
+        if t <= 1:
+            return [start]
+        if t == 2:
+            nxt = start + 1 if start < n - 1 else start - 1
+            return [start, nxt]
+
+        dir_sign = -1 if (rng.random() < self.reverse_prob) else 1
+        if dir_sign > 0 and start >= n - 1:
+            dir_sign = -1
+        elif dir_sign < 0 and start <= 0:
+            dir_sign = 1
+
+        max_s = min(3, max(1, (n - 1) // 2))
+        stride_pool = tuple(d for d in (1, 1, 2, 2, 3) if d <= max_s)
+        stride = int(rng.choice(stride_pool)) if stride_pool else 1
+        pivot_k = rng.randint(max(2, t // 3), min(t - 2, (2 * t) // 3)) if t >= 6 else rng.randint(1, t - 2)
+
+        indices = [start]
+        cur = start
+        flipped_mid = False
+        just_flipped_pivot = False
+        for k in range(1, t):
+            if (not flipped_mid) and k == pivot_k + 1:
+                dir_sign = -dir_sign
+                flipped_mid = True
+                just_flipped_pivot = True
+            step = stride
+            if just_flipped_pivot:
+                just_flipped_pivot = False
+                if stride >= 2 and rng.random() < 0.5:
+                    step = stride - 1
+            nxt = cur + dir_sign * step
+            if nxt < 0 or nxt >= n:
+                boundary = (n - 1) if dir_sign > 0 else 0
+                if cur != boundary:
+                    nxt = boundary
+                    dir_sign = -dir_sign
+                    if k >= 2:
+                        flipped_mid = True
+                else:
+                    dir_sign = -dir_sign
+                    if k >= 2:
+                        flipped_mid = True
+                    nxt = cur + dir_sign * step
+                    if nxt < 0:
+                        nxt = 0
+                    elif nxt >= n:
+                        nxt = n - 1
+            indices.append(nxt)
+            cur = nxt
+        return indices
+
     def _sample_frame_indices(self, video: Dict[str, Any], rng: random.Random) -> List[int]:
         n = int(video["_num_frames"])
         t = self.clip_len
@@ -892,7 +1117,13 @@ class VOSTrainClipDataset(Dataset):
         if n <= 1:
             return [0] * t
 
-        if self.var_stride_prob > 0.0 and rng.random() < self.var_stride_prob:
+        ds_name = str(video.get("dataset", "")) if self.adaptive_source_aug else None
+        eff_boom = self._eff_aug_prob("temporal_boomerang_prob", self.temporal_boomerang_prob, ds_name)
+        if eff_boom > 0.0 and rng.random() < eff_boom:
+            return self._sample_boomerang_indices(n, t, non_empty, rng)
+
+        eff_var_stride = self._eff_aug_prob("var_stride_prob", self.var_stride_prob, ds_name)
+        if eff_var_stride > 0.0 and rng.random() < eff_var_stride:
             return self._sample_var_stride_indices(n, t, non_empty, rng)
 
         if self.temporal_stride_mix:
@@ -1247,14 +1478,20 @@ class VOSTrainClipDataset(Dataset):
         mask_list: List[np.ndarray],
         rng: random.Random,
         vid_idx: Optional[int] = None,
+        dataset_name: Optional[str] = None,
     ) -> Tuple[torch.Tensor, np.ndarray, Optional[int]]:
         """Clip-consistent geometric + photometric augmentations with strict NEAREST mask resizing.
 
         When `self.tiny_zoom_prob > 0` and a frame-0 small target (`area_frac in tiny_zoom_area_range`)
         is selected, zooms in (`1.35-1.80x`) centered on that target with jitter clamped so the
         target is strictly preserved inside the crop (zero border padding, zero target drop).
-        When all Wave-22 probabilities are `0.0`, executes zero extra RNG calls (100% bit-exact legacy parity).
+        When all Wave-22/23 probabilities are `0.0`, executes zero extra RNG calls (100% bit-exact legacy parity).
         """
+        if dataset_name is None and self.adaptive_source_aug and vid_idx is not None:
+            vids = getattr(self, "videos", None)
+            if vids is not None and 0 <= vid_idx < len(vids):
+                dataset_name = str(vids[vid_idx].get("dataset", ""))
+
         orig_w, orig_h = rgb_list[0].size
 
         min_scale = max(self.crop_h / max(orig_h, 1), self.crop_w / max(orig_w, 1))
@@ -1299,7 +1536,8 @@ class VOSTrainClipDataset(Dataset):
         cam_affine_rgbs: Optional[List[Image.Image]] = None
         cam_affine_masks: Optional[List[np.ndarray]] = None
         placed_roi = False
-        if self.camera_affine_prob > 0.0 and rng.random() < self.camera_affine_prob:
+        eff_cam_affine = self._eff_aug_prob("camera_affine_prob", self.camera_affine_prob, dataset_name)
+        if eff_cam_affine > 0.0 and rng.random() < eff_cam_affine:
             aff_res = self._apply_camera_trajectory_affine(
                 rgb_list=rgb_list,
                 mask_list=mask_list,
@@ -1451,13 +1689,15 @@ class VOSTrainClipDataset(Dataset):
 
         raw_masks = np.stack(cropped_masks_np, axis=0)                          # [T, H, W]
         eff_priority_oid = roi_oid if placed_roi else None
-        if self.copy_paste_prob > 0.0:
+        eff_copy_paste = self._eff_aug_prob("copy_paste_prob", self.copy_paste_prob, dataset_name)
+        if eff_copy_paste > 0.0:
             cropped_rgbs_np, raw_masks, eff_priority_oid = self._apply_cross_video_copy_paste(
                 cropped_rgbs_np=cropped_rgbs_np,
                 raw_masks=raw_masks,
                 priority_oid=eff_priority_oid,
                 vid_idx=vid_idx,
                 rng=rng,
+                eff_prob=eff_copy_paste,
             )
         if self.synth_occlusion_prob > 0.0:
             cropped_rgbs_np, raw_masks, eff_priority_oid = self._apply_synthetic_midclip_occlusion(
@@ -1468,18 +1708,30 @@ class VOSTrainClipDataset(Dataset):
                 clip_color=(clip_bright, clip_contrast, clip_sat, clip_hue),
                 rng=rng,
             )
-        if self.lookalike_paste_prob > 0.0:
+        eff_occ_sweep = self._eff_aug_prob("occluder_sweep_prob", self.occluder_sweep_prob, dataset_name)
+        if eff_occ_sweep > 0.0:
+            cropped_rgbs_np, raw_masks, eff_priority_oid = self._apply_moving_occluder_sweep(
+                cropped_rgbs_np=cropped_rgbs_np,
+                raw_masks=raw_masks,
+                priority_oid=eff_priority_oid,
+                rng=rng,
+                eff_prob=eff_occ_sweep,
+            )
+        eff_lookalike = self._eff_aug_prob("lookalike_paste_prob", self.lookalike_paste_prob, dataset_name)
+        if eff_lookalike > 0.0:
             cropped_rgbs_np, eff_priority_oid = self._apply_lookalike_distractor_paste(
                 cropped_rgbs_np=cropped_rgbs_np,
                 raw_masks=raw_masks,
                 priority_oid=eff_priority_oid,
                 rng=rng,
+                eff_prob=eff_lookalike,
             )
         if self._has_video_photo_aug:
             frames_tensor = self._apply_video_photometric_and_degradation(
                 cropped_rgbs_np=cropped_rgbs_np,
                 cam_pan_angle=cam_pan_angle,
                 rng=rng,
+                dataset_name=dataset_name,
             )
         else:
             frames_tensor = _normalize_rgb_clip(np.stack(cropped_rgbs_np, axis=0))  # [T, 3, H, W]
@@ -1791,6 +2043,255 @@ class VOSTrainClipDataset(Dataset):
         eff_prio = priority_oid if priority_oid is not None else target_oid
         return out_rgbs, out_masks, eff_prio
 
+    @staticmethod
+    def _tile_mirror_to_hw(patch: np.ndarray, h: int, w: int) -> np.ndarray:
+        """Seamlessly mirror-tile an ``[ph, pw, 3]`` uint8 patch to ``[h, w, 3]`` (zero hard tile edges)."""
+        ph, pw = int(patch.shape[0]), int(patch.shape[1])
+        if ph >= h and pw >= w:
+            return patch[:h, :w].copy()
+        row_2 = np.concatenate((patch, patch[:, ::-1, :]), axis=1)
+        tile_2x2 = np.concatenate((row_2, row_2[::-1, :, :]), axis=0)
+        rep_y = (h + tile_2x2.shape[0] - 1) // max(tile_2x2.shape[0], 1)
+        rep_x = (w + tile_2x2.shape[1] - 1) // max(tile_2x2.shape[1], 1)
+        return np.tile(tile_2x2, (rep_y, rep_x, 1))[:h, :w].copy()
+
+    def _apply_moving_occluder_sweep(
+        self,
+        *,
+        cropped_rgbs_np: List[np.ndarray],
+        raw_masks: np.ndarray,
+        priority_oid: Optional[int],
+        rng: random.Random,
+        eff_prob: Optional[float] = None,
+    ) -> Tuple[List[np.ndarray], np.ndarray, Optional[int]]:
+        """Wave-23 Candidate 1: Moving Same-Clip Sweeping Partial-Occluder Strip.
+
+        Synthesizes a physically realistic same-scene foreground bar/ribbon (textured strictly
+        from same-clip non-target pixels so there is zero color/focus domain shift) that sweeps
+        at exact constant velocity across a frame-0 target over ``t_s..t_e`` (``1 <= t_s < t_e <= T-2``).
+
+        Guarantees:
+          - Zero RNG draws when effective prob <= 0.0.
+          - Frame 0 (``t=0``) RGB and masks are 100% untouched.
+          - Strictly preserves all ``255`` void pixels (RGB and mask).
+          - Guarantees >= 1 clean post-sweep reappearance frame (``t > t_e``) for the swept target.
+          - On long ``T >= 12`` clips (e.g. ``T=16`` Chunk-Carry TBPTT), preferentially places
+            sweeps straddling the chunk boundary ``T // 2`` to train cross-chunk re-acquisition.
+          - Surface texture shifts rigidly with the bar for physically consistent local optical flow.
+        """
+        p = self.occluder_sweep_prob if eff_prob is None else float(eff_prob)
+        if p <= 0.0:
+            return cropped_rgbs_np, raw_masks, priority_oid
+        t_len, h, w = raw_masks.shape
+        if t_len < 4 or h < 16 or w < 16:
+            return cropped_rgbs_np, raw_masks, priority_oid
+        if rng.random() >= p:
+            return cropped_rgbs_np, raw_masks, priority_oid
+
+        m0_counts = np.bincount(raw_masks[0].ravel(), minlength=256)
+        max_tgt_px = int(0.55 * float(h * w))
+        cand_oids = [int(oid) for oid in range(1, 255) if 24 <= int(m0_counts[oid]) <= max_tgt_px]
+        if not cand_oids:
+            return cropped_rgbs_np, raw_masks, priority_oid
+        rng.shuffle(cand_oids)
+        if priority_oid is not None and priority_oid in cand_oids:
+            cand_oids = [int(priority_oid)] + [o for o in cand_oids if o != priority_oid]
+
+        win_lo = 2 if t_len < 12 else 3
+        win_hi = min(4, t_len - 2) if t_len < 12 else min(6, t_len - 3)
+        if win_hi < win_lo:
+            return cropped_rgbs_np, raw_masks, priority_oid
+
+        chosen: Optional[Tuple[int, int, int]] = None
+        half_t = t_len // 2
+        for oid in cand_oids:
+            obj_bin = raw_masks == oid
+            areas = obj_bin.reshape(t_len, -1).sum(axis=1)
+            if int(areas[0]) < 24:
+                continue
+            valid_wins: List[Tuple[int, int]] = []
+            cross_wins: List[Tuple[int, int]] = []
+            for L in range(win_lo, win_hi + 1):
+                for t_s in range(1, t_len - L):
+                    t_e = t_s + L - 1
+                    # Strict target presence during sweep AND post-sweep reappearance on t > t_e
+                    if int(areas[t_s : t_e + 1].max()) < 16:
+                        continue
+                    if int(areas[t_e + 1 :].max()) < 12:
+                        continue
+                    valid_wins.append((t_s, t_e))
+                    if t_len >= 12 and t_s < half_t <= t_e:
+                        cross_wins.append((t_s, t_e))
+            if valid_wins:
+                if cross_wins and rng.random() < 0.55:
+                    t_s, t_e = rng.choice(cross_wins)
+                else:
+                    t_s, t_e = rng.choice(valid_wins)
+                chosen = (oid, t_s, t_e)
+                break
+
+        if chosen is None:
+            return cropped_rgbs_np, raw_masks, priority_oid
+
+        target_oid, t_s, t_e = chosen
+        # Collect per-frame target centroid & bbox size across [t_s, t_e]
+        bboxes: Dict[int, Tuple[float, float, float, float]] = {}
+        for t in range(t_s, t_e + 1):
+            ys, xs = np.nonzero(raw_masks[t] == target_oid)
+            if ys.size >= 4:
+                cy_t = float(ys.mean())
+                cx_t = float(xs.mean())
+                bh_t = float(int(ys.max()) - int(ys.min()) + 1)
+                bw_t = float(int(xs.max()) - int(xs.min()) + 1)
+                bboxes[t] = (cy_t, cx_t, bh_t, bw_t)
+        if not bboxes:
+            return cropped_rgbs_np, raw_masks, priority_oid
+        vis_ts = sorted(bboxes.keys())
+        for t in range(t_s, t_e + 1):
+            if t not in bboxes:
+                nearest_t = min(vis_ts, key=lambda vt: abs(vt - t))
+                bboxes[t] = bboxes[nearest_t]
+
+        horiz_sweep = rng.random() < 0.75
+        tilt_rad = math.radians(rng.uniform(-self.occluder_sweep_max_tilt_deg, self.occluder_sweep_max_tilt_deg))
+        if horiz_sweep:
+            nx = math.cos(tilt_rad)
+            ny = math.sin(tilt_rad)
+            axis_len = float(w)
+            tgt_spans = [bboxes[t][3] for t in range(t_s, t_e + 1)]
+            ortho_spans = [bboxes[t][2] for t in range(t_s, t_e + 1)]
+        else:
+            nx = -math.sin(tilt_rad)
+            ny = math.cos(tilt_rad)
+            axis_len = float(h)
+            tgt_spans = [bboxes[t][2] for t in range(t_s, t_e + 1)]
+            ortho_spans = [bboxes[t][3] for t in range(t_s, t_e + 1)]
+
+        tgt_spans.sort()
+        ortho_spans.sort()
+        med_tgt_span = float(tgt_spans[len(tgt_spans) // 2])
+        med_ortho_span = float(ortho_spans[len(ortho_spans) // 2])
+
+        sw_lo, sw_hi = self.occluder_sweep_width_range
+        raw_strip_w = med_tgt_span * rng.uniform(sw_lo, sw_hi)
+        min_sw = max(8.0, 0.04 * axis_len)
+        max_sw = max(min_sw, min(0.38 * axis_len, max(16.0, 1.35 * med_tgt_span)))
+        strip_w = min(max(raw_strip_w, min_sw), max_sw)
+        half_w = 0.5 * strip_w
+
+        finite_len = rng.random() < 0.35
+        half_len = max(24.0, rng.uniform(0.75, 1.45) * med_ortho_span) if finite_len else 0.0
+
+        cy_s, cx_s = bboxes[t_s][0], bboxes[t_s][1]
+        cy_e, cx_e = bboxes[t_e][0], bboxes[t_e][1]
+        dir_sign = -1.0 if rng.random() < 0.5 else 1.0
+        sweep_amp = rng.uniform(0.38, 0.72) * (0.5 * med_tgt_span + half_w)
+        tgt_dn = (cx_e - cx_s) * nx + (cy_e - cy_s) * ny
+        if abs(tgt_dn + 2.0 * dir_sign * sweep_amp) < 1.1 * sweep_amp:
+            dir_sign = -dir_sign
+        s_start = -dir_sign * sweep_amp
+        s_end = dir_sign * sweep_amp
+
+        yy = np.arange(h, dtype=np.float32)[:, None]
+        xx = np.arange(w, dtype=np.float32)[None, :]
+        nx_f = np.float32(nx)
+        ny_f = np.float32(ny)
+        denom = float(max(t_e - t_s, 1))
+
+        occ_by_t: Dict[int, Tuple[np.ndarray, float, float]] = {}
+        total_tgt_occ = 0
+        for t in range(t_s, t_e + 1):
+            u = float(t - t_s) / denom
+            s_t = s_start + u * (s_end - s_start)
+            bcx = cx_s + u * (cx_e - cx_s) + s_t * nx
+            bcy = cy_s + u * (cy_e - cy_s) + s_t * ny
+            dx_g = xx - np.float32(bcx)
+            dy_g = yy - np.float32(bcy)
+            d_n = dx_g * nx_f + dy_g * ny_f
+            occ = np.abs(d_n) <= half_w
+            if finite_len:
+                d_t = -dx_g * ny_f + dy_g * nx_f
+                occ &= np.abs(d_t) <= half_len
+            # Strictly preserve void-255 pixels!
+            occ &= raw_masks[t] != 255
+            if occ.any():
+                occ_by_t[t] = (occ, bcy, bcx)
+                total_tgt_occ += int(np.count_nonzero(occ & (raw_masks[t] == target_oid)))
+
+        if total_tgt_occ < 8 or not occ_by_t:
+            return cropped_rgbs_np, raw_masks, priority_oid
+
+        # Sample same-clip non-target background texture (zero cross-video color/focus domain shift!)
+        t_tex = 0 if rng.random() < 0.5 else t_s
+        src_rgb = cropped_rgbs_np[t_tex]
+        src_fg = (raw_masks[t_tex] > 0) & (raw_masks[t_tex] < 255)
+        tex_h = min(h, max(32, h // 2))
+        tex_w = min(w, max(32, w // 2))
+        max_ty = max(h - tex_h, 0)
+        max_tx = max(w - tex_w, 0)
+        tex_cands: List[Tuple[int, int]] = [(0, 0), (0, max_tx), (max_ty, 0), (max_ty, max_tx)]
+        for _ in range(8):
+            tex_cands.append(
+                (rng.randint(0, max_ty) if max_ty > 0 else 0, rng.randint(0, max_tx) if max_tx > 0 else 0)
+            )
+        best_ty, best_tx = tex_cands[0]
+        best_ov = tex_h * tex_w + 1
+        for cy_c, cx_c in tex_cands:
+            ov = int(src_fg[cy_c : cy_c + tex_h, cx_c : cx_c + tex_w].sum())
+            if ov < best_ov:
+                best_ov = ov
+                best_ty, best_tx = cy_c, cx_c
+                if ov == 0:
+                    break
+        patch = src_rgb[best_ty : best_ty + tex_h, best_tx : best_tx + tex_w].copy()
+        if rng.random() < 0.5:
+            patch = patch[:, ::-1, :]
+        if rng.random() < 0.5:
+            patch = patch[::-1, :, :]
+        # Subtle tone offset via uint8 LUT so foreground occluder has natural depth separation
+        tone_gain = rng.uniform(0.84, 1.16)
+        tone_bias = rng.uniform(-12.0, 12.0)
+        tone_lut = np.clip(np.rint(np.arange(256, dtype=np.float32) * tone_gain + tone_bias), 0.0, 255.0).astype(
+            np.uint8
+        )
+        patch = tone_lut[patch]
+        bg_tex = self._tile_mirror_to_hw(patch, h, w)
+
+        first_occ_t = min(occ_by_t.keys())
+        _, ref_bcy, ref_bcx = occ_by_t[first_occ_t]
+        feather_px = self.occluder_sweep_feather_px
+        out_rgbs = list(cropped_rgbs_np)
+        out_masks = raw_masks.copy()
+
+        for t, (occ, bcy, bcx) in occ_by_t.items():
+            oys, oxs = np.nonzero(occ)
+            y0_o, y1_o = int(oys.min()), int(oys.max()) + 1
+            x0_o, x1_o = int(oxs.min()), int(oxs.max()) + 1
+            local_occ = occ[y0_o:y1_o, x0_o:x1_o]
+            shift_y = int(round(bcy - ref_bcy))
+            shift_x = int(round(bcx - ref_bcx))
+            tex_ys = (np.arange(y0_o, y1_o) - shift_y) % h
+            tex_xs = (np.arange(x0_o, x1_o) - shift_x) % w
+            tex_sub = bg_tex[tex_ys[:, None], tex_xs[None, :]]
+
+            rgb_t = out_rgbs[t].copy()
+            sub_rgb = rgb_t[y0_o:y1_o, x0_o:x1_o]
+            if feather_px <= 0:
+                sub_rgb[local_occ] = tex_sub[local_occ]
+            else:
+                inner = self._erode_bool_4n(local_occ, steps=feather_px)
+                rim = local_occ & (~inner)
+                if inner.any():
+                    sub_rgb[inner] = tex_sub[inner]
+                if rim.any():
+                    blended = 0.65 * tex_sub[rim].astype(np.float32) + 0.35 * sub_rgb[rim].astype(np.float32)
+                    sub_rgb[rim] = np.clip(np.rint(blended), 0.0, 255.0).astype(np.uint8)
+            out_rgbs[t] = rgb_t
+            out_masks[t, y0_o:y1_o, x0_o:x1_o][local_occ] = 0
+
+        eff_prio = priority_oid if priority_oid is not None else target_oid
+        return out_rgbs, out_masks, eff_prio
+
     def _apply_lookalike_distractor_paste(
         self,
         *,
@@ -1798,6 +2299,7 @@ class VOSTrainClipDataset(Dataset):
         raw_masks: np.ndarray,
         priority_oid: Optional[int],
         rng: random.Random,
+        eff_prob: Optional[float] = None,
     ) -> Tuple[List[np.ndarray], Optional[int]]:
         """Wave-20 Identical-Lookalike Distractor Copy-Paste Augmentation.
 
@@ -1812,12 +2314,13 @@ class VOSTrainClipDataset(Dataset):
         - Preserves/returns `eff_priority_oid` (matching `_apply_synthetic_midclip_occlusion`) so
           the cloned object is guaranteed to be tracked in `chosen[:max_objects]` on crowded MOSE clips.
         """
-        if self.lookalike_paste_prob <= 0.0:
+        p = self.lookalike_paste_prob if eff_prob is None else float(eff_prob)
+        if p <= 0.0:
             return cropped_rgbs_np, priority_oid
         t_len, h, w = raw_masks.shape
         if t_len < 1 or h < 8 or w < 8:
             return cropped_rgbs_np, priority_oid
-        if rng.random() >= self.lookalike_paste_prob:
+        if rng.random() >= p:
             return cropped_rgbs_np, priority_oid
 
         m0 = raw_masks[0]
@@ -1982,29 +2485,31 @@ class VOSTrainClipDataset(Dataset):
             return [min(anchor + i, n - 1) for i in range(t_len)]
         return [max(anchor - i, 0) for i in range(t_len)]
 
-    def _read_donor_object_track(
+    def _read_donor_object_track_with_idx(
         self,
         *,
         exclude_vid_idx: Optional[int],
         t_len: int,
         rng: random.Random,
-    ) -> Optional[Tuple[List[Optional[Tuple[np.ndarray, np.ndarray, Tuple[int, int, int, int]]]], Tuple[int, int]]]:
-        """Load ONE complete moving ``t_len``-frame foreground object track from a donor video.
-
-        Uses fast libjpeg ``Image.draft()`` + single-track selective RLE ROI decoding (TAR) or
-        frame-0 pre-filtering (file-based) so amortized CPU cost stays minimal.
-        Returns ``(per_frame_crops, (donor_h, donor_w))`` where each entry is ``None`` (absent on
-        frame ``t``) or ``(rgb_crop_u8, mask_crop_bool, (y0, x0, y1, x1))``.
-        """
+        exclude_vid_idxs: Optional[set[int]] = None,
+    ) -> Optional[
+        Tuple[List[Optional[Tuple[np.ndarray, np.ndarray, Tuple[int, int, int, int]]]], Tuple[int, int], int]
+    ]:
+        """Load ONE complete moving ``t_len``-frame foreground object track plus its donor ``vid_idx``."""
         n_vids = len(self.videos)
         if n_vids < 2:
             return None
         min_vis = min(2, t_len)
         draft_sz = (max(self.crop_w, 64), max(self.crop_h, 64))
+        use_extra_excl = bool(exclude_vid_idxs) and (
+            len(exclude_vid_idxs | ({exclude_vid_idx} if exclude_vid_idx is not None else set())) < n_vids
+        )
 
         for _ in range(4):
             cand_idx = rng.randrange(n_vids)
             if exclude_vid_idx is not None and cand_idx == exclude_vid_idx:
+                continue
+            if use_extra_excl and exclude_vid_idxs is not None and cand_idx in exclude_vid_idxs:
                 continue
             dvid = self.videos[cand_idx]
             droot: Path = dvid["_resolved_root"]
@@ -2142,7 +2647,7 @@ class VOSTrainClipDataset(Dataset):
                         crops.append((rgbt_np[bt[0] : bt[2], bt[1] : bt[3]].copy(), mt_crop, bt))
                         vis_ok += 1
                     if vis_ok >= min_vis:
-                        return crops, (dh0, dw0)
+                        return crops, (dh0, dw0), cand_idx
                     continue
 
                 # File-based donor video (DAVIS / MOSE / YTVOS / autolabel_video)
@@ -2219,10 +2724,29 @@ class VOSTrainClipDataset(Dataset):
                     )
                     vis_ok += 1
                 if vis_ok >= min_vis:
-                    return crops, (dh0, dw0)
+                    return crops, (dh0, dw0), cand_idx
             except Exception:
                 continue
         return None
+
+    def _read_donor_object_track(
+        self,
+        *,
+        exclude_vid_idx: Optional[int],
+        t_len: int,
+        rng: random.Random,
+    ) -> Optional[Tuple[List[Optional[Tuple[np.ndarray, np.ndarray, Tuple[int, int, int, int]]]], Tuple[int, int]]]:
+        """Load ONE complete moving ``t_len``-frame foreground object track from a donor video.
+
+        Uses fast libjpeg ``Image.draft()`` + single-track selective RLE ROI decoding (TAR) or
+        frame-0 pre-filtering (file-based) so amortized CPU cost stays minimal.
+        Returns ``(per_frame_crops, (donor_h, donor_w))`` where each entry is ``None`` (absent on
+        frame ``t``) or ``(rgb_crop_u8, mask_crop_bool, (y0, x0, y1, x1))``.
+        """
+        res = self._read_donor_object_track_with_idx(exclude_vid_idx=exclude_vid_idx, t_len=t_len, rng=rng)
+        if res is None:
+            return None
+        return res[0], res[1]
 
     def _apply_cross_video_copy_paste(
         self,
@@ -2232,252 +2756,353 @@ class VOSTrainClipDataset(Dataset):
         priority_oid: Optional[int],
         vid_idx: Optional[int],
         rng: random.Random,
+        eff_prob: Optional[float] = None,
     ) -> Tuple[List[np.ndarray], np.ndarray, Optional[int]]:
-        """Wave-22 Pillar 2: Temporally-Coherent Cross-Video Multi-Object Copy-Paste / Crowd Synthesis.
+        """Wave-22 Pillar 2 + Wave-23 Candidate 2: Temporally-Coherent Cross-Video Multi-Object Copy-Paste.
 
-        Pastes a complete moving ``T``-frame foreground object track from a donor video onto the clip
-        across all ``T`` frames with realistic Z-ordering (occluding existing targets with exact GT
-        updates OR placed behind existing targets), gentle clip-matched lighting adaptation, and
-        1px RGB boundary feathering (strictly binary GT mask).
+        Pastes 1..``copy_paste_max_pastes`` complete moving ``T``-frame foreground object tracks from
+        donor videos onto the clip across all ``T`` frames with realistic Z-ordering (occluding
+        existing targets with exact GT updates OR placed behind existing targets), gentle clip-matched
+        lighting adaptation, 1px RGB boundary feathering (strictly binary GT mask), and optional
+        Wave-23 peer-scale + crossing trajectory dynamics (``copy_paste_peer_scale_prob``).
 
         Guarantees:
-          - Zero RNG draws when ``copy_paste_prob <= 0.0``.
+          - Zero RNG draws when effective ``copy_paste_prob <= 0.0``.
+          - 100% bit-exact Wave-22 parity when ``copy_paste_max_pastes == 1`` and
+            ``copy_paste_peer_scale_prob == 0.0`` (zero extra RNG calls).
           - Strictly preserves all DAVIS/autolabel ``255`` void pixels (both RGB and mask).
-          - When ``K_f0 < max_objects`` (and not distractor mode), assigns a fresh unused ID in
-            ``1..254`` so ``__getitem__`` tracks the pasted donor (boosting MOSE crowd density ``K``).
+          - When ``K_f0 < max_objects`` (and not distractor mode), assigns fresh unused IDs in
+            ``1..254`` so ``__getitem__`` tracks pasted donors (boosting MOSE crowd density ``K``).
           - Strict frame-0 survival guard prevents occluding placements from wiping out any host
-            frame-0 target while allowing genuine dynamic mid-clip (``t >= 1``) occlusions!
+            (or earlier pasted) frame-0 target while allowing genuine dynamic mid-clip occlusions!
         """
-        if self.copy_paste_prob <= 0.0:
+        p = self.copy_paste_prob if eff_prob is None else float(eff_prob)
+        if p <= 0.0:
             return cropped_rgbs_np, raw_masks, priority_oid
         t_len, h, w = raw_masks.shape
         if t_len < 1 or h < 16 or w < 16 or len(self.videos) < 2:
             return cropped_rgbs_np, raw_masks, priority_oid
-        if rng.random() >= self.copy_paste_prob:
+        if rng.random() >= p:
             return cropped_rgbs_np, raw_masks, priority_oid
 
-        donor = self._read_donor_object_track(exclude_vid_idx=vid_idx, t_len=t_len, rng=rng)
-        if donor is None:
-            return cropped_rgbs_np, raw_masks, priority_oid
-        donor_crops, (dh, dw) = donor
-        if donor_crops[0] is None:
-            return cropped_rgbs_np, raw_masks, priority_oid
-
-        rgb0_d, m0_d, b0_d = donor_crops[0]
-        raw_area0 = int(np.count_nonzero(m0_d))
-        if raw_area0 < 16:
-            return cropped_rgbs_np, raw_masks, priority_oid
-
-        # Match donor scale to host crop with jitter and clamp frame-0 area to [0.5%, 28%] of frame
+        max_pastes = max(1, int(self.copy_paste_max_pastes))
         host_area = float(h * w)
-        base_s = min(float(h) / float(max(dh, 1)), float(w) / float(max(dw, 1)))
-        s_d = base_s * rng.uniform(self.copy_paste_scale_range[0], self.copy_paste_scale_range[1])
-        est_area0 = float(raw_area0) * s_d * s_d
         min_area_px = max(48.0, 0.005 * host_area)
         max_area_px = max(min_area_px * 2.0, 0.28 * host_area)
-        if est_area0 < min_area_px:
-            s_d *= math.sqrt(min_area_px / max(est_area0, 1.0))
-        elif est_area0 > max_area_px:
-            s_d *= math.sqrt(max_area_px / max(est_area0, 1.0))
-        # Also ensure scaled frame-0 bbox fits cleanly inside host crop
-        bh0_raw = max(b0_d[2] - b0_d[0], 1)
-        bw0_raw = max(b0_d[3] - b0_d[1], 1)
-        s_d = min(s_d, 0.85 * float(h) / float(bh0_raw), 0.85 * float(w) / float(bw0_raw))
-        if s_d <= 0.05:
-            return cropped_rgbs_np, raw_masks, priority_oid
+        feather_px = self.copy_paste_feather_px
+        base_vals = np.arange(256, dtype=np.float32)
 
-        do_dflip = rng.random() < 0.5
+        cur_rgbs = cropped_rgbs_np
+        cur_masks = raw_masks
+        cur_prio = priority_oid
+        used_donor_vids: Optional[set[int]] = set() if max_pastes > 1 else None
+        orig_m0_counts = np.bincount(raw_masks[0].ravel(), minlength=256)
+        orig_host_f0_oids = [int(oid) for oid in range(1, 255) if orig_m0_counts[oid] > 0]
 
-        def _scale_crop(
-            crop_tuple: Tuple[np.ndarray, np.ndarray, Tuple[int, int, int, int]],
-        ) -> Tuple[np.ndarray, np.ndarray, int, int]:
-            c_rgb, c_m, (cy0_d, cx0_d, cy1_d, cx1_d) = crop_tuple
-            if do_dflip:
-                c_rgb = c_rgb[:, ::-1, :]
-                c_m = c_m[:, ::-1]
-            nh_c = max(1, int(round((cy1_d - cy0_d) * s_d)))
-            nw_c = max(1, int(round((cx1_d - cx0_d) * s_d)))
-            if c_rgb.shape[0] != nh_c or c_rgb.shape[1] != nw_c:
-                s_rgb = np.asarray(
-                    Image.fromarray(c_rgb, mode="RGB").resize((nw_c, nh_c), Image.BILINEAR),
-                    dtype=np.uint8,
-                )
-                s_m = (
-                    np.asarray(
-                        Image.fromarray(c_m.astype(np.uint8) * 255, mode="L").resize((nw_c, nh_c), Image.NEAREST),
+        for paste_idx in range(max_pastes):
+            if paste_idx > 0:
+                cur_m0_c = np.bincount(cur_masks[0].ravel(), minlength=256)
+                cur_f0_n = sum(1 for oid in range(1, 255) if cur_m0_c[oid] > 0)
+                if cur_f0_n >= self.max_objects:
+                    break
+                if rng.random() >= max(0.65, p):
+                    break
+
+            donor_res = self._read_donor_object_track_with_idx(
+                exclude_vid_idx=vid_idx,
+                t_len=t_len,
+                rng=rng,
+                exclude_vid_idxs=used_donor_vids if paste_idx > 0 else None,
+            )
+            if donor_res is None:
+                break
+            donor_crops, (dh, dw), donor_vid_idx = donor_res
+            if used_donor_vids is not None:
+                used_donor_vids.add(donor_vid_idx)
+            if donor_crops[0] is None:
+                continue
+
+            rgb0_d, m0_d, b0_d = donor_crops[0]
+            raw_area0 = int(np.count_nonzero(m0_d))
+            if raw_area0 < 16:
+                continue
+
+            m0_host = cur_masks[0]
+            m0_counts = np.bincount(m0_host.ravel(), minlength=256)
+            host_f0_oids = [int(oid) for oid in range(1, 255) if m0_counts[oid] > 0]
+            host_f0_areas = {oid: int(m0_counts[oid]) for oid in host_f0_oids}
+
+            # Wave-23 Candidate 2b: Optional peer-scale matching & crossing trajectory synthesis
+            # Short-circuits with ZERO RNG draws when copy_paste_peer_scale_prob == 0.0!
+            peer_scale_active = (
+                self.copy_paste_peer_scale_prob > 0.0
+                and bool(host_f0_oids)
+                and rng.random() < self.copy_paste_peer_scale_prob
+            )
+            peer_oid: Optional[int] = None
+            bh0_raw = max(b0_d[2] - b0_d[0], 1)
+            bw0_raw = max(b0_d[3] - b0_d[1], 1)
+            if peer_scale_active:
+                peer_pool = [o for o in orig_host_f0_oids if o in host_f0_areas] or host_f0_oids
+                peer_oid = cur_prio if (cur_prio in peer_pool) else int(rng.choice(peer_pool))
+                peer_area0 = float(host_f0_areas[peer_oid])
+                target_area = min(max(peer_area0 * rng.uniform(0.75, 1.30), min_area_px), max_area_px)
+                s_d = math.sqrt(target_area / float(max(raw_area0, 1)))
+                s_d = min(s_d, 0.85 * float(h) / float(bh0_raw), 0.85 * float(w) / float(bw0_raw))
+            else:
+                # Exact Wave-22 Pillar 2 scaling
+                base_s = min(float(h) / float(max(dh, 1)), float(w) / float(max(dw, 1)))
+                s_d = base_s * rng.uniform(self.copy_paste_scale_range[0], self.copy_paste_scale_range[1])
+                est_area0 = float(raw_area0) * s_d * s_d
+                if est_area0 < min_area_px:
+                    s_d *= math.sqrt(min_area_px / max(est_area0, 1.0))
+                elif est_area0 > max_area_px:
+                    s_d *= math.sqrt(max_area_px / max(est_area0, 1.0))
+                s_d = min(s_d, 0.85 * float(h) / float(bh0_raw), 0.85 * float(w) / float(bw0_raw))
+            if s_d <= 0.05:
+                continue
+
+            do_dflip = rng.random() < 0.5
+
+            def _scale_crop(
+                crop_tuple: Tuple[np.ndarray, np.ndarray, Tuple[int, int, int, int]],
+            ) -> Tuple[np.ndarray, np.ndarray, int, int]:
+                c_rgb, c_m, (cy0_d, cx0_d, cy1_d, cx1_d) = crop_tuple
+                if do_dflip:
+                    c_rgb = c_rgb[:, ::-1, :]
+                    c_m = c_m[:, ::-1]
+                nh_c = max(1, int(round((cy1_d - cy0_d) * s_d)))
+                nw_c = max(1, int(round((cx1_d - cx0_d) * s_d)))
+                if c_rgb.shape[0] != nh_c or c_rgb.shape[1] != nw_c:
+                    s_rgb = np.asarray(
+                        Image.fromarray(c_rgb, mode="RGB").resize((nw_c, nh_c), Image.BILINEAR),
                         dtype=np.uint8,
                     )
-                    > 0
-                )
-            else:
-                s_rgb = c_rgb.copy()
-                s_m = c_m.copy()
-            ref_y = cy0_d
-            ref_x = (dw - cx1_d) if do_dflip else cx0_d
-            return s_rgb, s_m, ref_y, ref_x
-
-        scaled_0 = _scale_crop(donor_crops[0])
-        s_rgb0, s_m0, ref_y0_d, ref_x0_d = scaled_0
-        bh0, bw0 = int(s_m0.shape[0]), int(s_m0.shape[1])
-        if int(np.count_nonzero(s_m0)) < 24:
-            return cropped_rgbs_np, raw_masks, priority_oid
-
-        m0_host = raw_masks[0]
-        m0_counts = np.bincount(m0_host.ravel(), minlength=256)
-        host_f0_oids = [int(oid) for oid in range(1, 255) if m0_counts[oid] > 0]
-        host_f0_areas = {oid: int(m0_counts[oid]) for oid in host_f0_oids}
-
-        as_tracked = (len(host_f0_oids) < self.max_objects) and (rng.random() >= self.copy_paste_distractor_prob)
-        new_oid: Optional[int] = None
-        if as_tracked:
-            all_counts = np.bincount(raw_masks.ravel(), minlength=256)
-            new_oid = next((oid for oid in range(1, 255) if all_counts[oid] == 0), None)
-            if new_oid is None:
-                as_tracked = False
-
-        want_occlude = rng.random() < self.copy_paste_occlude_prob
-        min_donor_px0 = 48 if as_tracked else 24
-
-        # Generate candidate placements (mix of near-host interactive placements & full-frame random)
-        max_off_y = max(h - bh0, 0)
-        max_off_x = max(w - bw0, 0)
-        candidates: List[Tuple[int, int]] = []
-        if host_f0_oids:
-            anchor_oid = priority_oid if (priority_oid in host_f0_oids) else rng.choice(host_f0_oids)
-            hys, hxs = np.nonzero(m0_host == anchor_oid)
-            if hys.size > 0:
-                hcy, hcx = float(hys.mean()), float(hxs.mean())
-                for _ in range(4):
-                    jy = rng.uniform(-0.35, 0.35) * h
-                    jx = rng.uniform(-0.35, 0.35) * w
-                    oy = int(np.clip(round(hcy + jy - 0.5 * bh0), 0, max_off_y))
-                    ox = int(np.clip(round(hcx + jx - 0.5 * bw0), 0, max_off_x))
-                    candidates.append((oy, ox))
-        for _ in range(8):
-            oy = rng.randint(0, max_off_y) if max_off_y > 0 else 0
-            ox = rng.randint(0, max_off_x) if max_off_x > 0 else 0
-            candidates.append((oy, ox))
-
-        def _find_valid_placement(occlude_flag: bool) -> Optional[Tuple[int, int]]:
-            best_cand: Optional[Tuple[int, int]] = None
-            best_score = -1
-            for oy, ox in candidates:
-                cy1 = min(h, oy + bh0)
-                cx1 = min(w, ox + bw0)
-                dm = s_m0[: cy1 - oy, : cx1 - ox]
-                hm = m0_host[oy:cy1, ox:cx1]
-                if occlude_flag:
-                    paint0 = dm & (hm != 255)
-                else:
-                    paint0 = dm & (hm == 0)
-                vis_px = int(np.count_nonzero(paint0))
-                if vis_px < min_donor_px0:
-                    continue
-                if occlude_flag and host_f0_oids:
-                    # Strict frame-0 survival guard for EVERY existing host object!
-                    surv_ok = True
-                    for oid in host_f0_oids:
-                        orig_a = host_f0_areas[oid]
-                        cov_a = int(np.count_nonzero((hm == oid) & paint0))
-                        rem_a = orig_a - cov_a
-                        if orig_a >= 64:
-                            keep_frac = 0.50 if oid == priority_oid else 0.35
-                            req_a = max(32, int(keep_frac * orig_a))
-                        else:
-                            req_a = max(1, int(0.75 * orig_a))
-                        if rem_a < req_a:
-                            surv_ok = False
-                            break
-                    if not surv_ok:
-                        continue
-                if vis_px > best_score:
-                    best_score = vis_px
-                    best_cand = (oy, ox)
-            return best_cand
-
-        occlude_host = want_occlude
-        chosen_pos = _find_valid_placement(occlude_host)
-        if chosen_pos is None and occlude_host:
-            occlude_host = False
-            chosen_pos = _find_valid_placement(False)
-        if chosen_pos is None:
-            return cropped_rgbs_np, raw_masks, priority_oid
-        off_y, off_x = chosen_pos
-
-        # Gentle clip-level lighting adaptation computed once from frame 0 (clamped to +/-45 RGB, uint8 LUT)
-        host_mu = cropped_rgbs_np[0][::4, ::4].reshape(-1, 3).mean(axis=0).astype(np.float32)
-        donor_mu = s_rgb0[s_m0].mean(axis=0).astype(np.float32)
-        color_shift = np.clip(0.35 * (host_mu - donor_mu), -45.0, 45.0)
-        base_vals = np.arange(256, dtype=np.float32)
-        lut_r = np.clip(np.rint(base_vals + color_shift[0]), 0.0, 255.0).astype(np.uint8)
-        lut_g = np.clip(np.rint(base_vals + color_shift[1]), 0.0, 255.0).astype(np.uint8)
-        lut_b = np.clip(np.rint(base_vals + color_shift[2]), 0.0, 255.0).astype(np.uint8)
-
-        out_rgbs = list(cropped_rgbs_np)
-        out_masks = raw_masks.copy()
-        feather_px = self.copy_paste_feather_px
-
-        for t in range(t_len):
-            if t == 0:
-                s_rgbt, s_mt, ry_t, rx_t = scaled_0
-            else:
-                dc = donor_crops[t]
-                if dc is None:
-                    continue
-                s_rgbt, s_mt, ry_t, rx_t = _scale_crop(dc)
-
-            bh_t, bw_t = int(s_mt.shape[0]), int(s_mt.shape[1])
-            dst_y0 = off_y + int(round((ry_t - ref_y0_d) * s_d))
-            dst_x0 = off_x + int(round((rx_t - ref_x0_d) * s_d))
-            cy0 = max(0, dst_y0)
-            cx0 = max(0, dst_x0)
-            cy1 = min(h, dst_y0 + bh_t)
-            cx1 = min(w, dst_x0 + bw_t)
-            if cy1 <= cy0 or cx1 <= cx0:
-                continue
-
-            sy0 = cy0 - dst_y0
-            sx0 = cx0 - dst_x0
-            sy1 = sy0 + (cy1 - cy0)
-            sx1 = sx0 + (cx1 - cx0)
-
-            dm_sub = s_mt[sy0:sy1, sx0:sx1]
-            hm_sub = out_masks[t, cy0:cy1, cx0:cx1]
-            if occlude_host:
-                paint = dm_sub & (hm_sub != 255)
-            else:
-                paint = dm_sub & (hm_sub == 0)
-            if not paint.any():
-                continue
-
-            src_sub = s_rgbt[sy0:sy1, sx0:sx1]
-            rgb_t = out_rgbs[t].copy()
-            h_rgb_sub = rgb_t[cy0:cy1, cx0:cx1]
-            if feather_px <= 0:
-                sp = src_sub[paint]
-                h_rgb_sub[paint] = np.stack((lut_r[sp[:, 0]], lut_g[sp[:, 1]], lut_b[sp[:, 2]]), axis=-1)
-            else:
-                inner = self._erode_bool_4n(paint, steps=feather_px)
-                rim = paint & (~inner)
-                if inner.any():
-                    sp_in = src_sub[inner]
-                    h_rgb_sub[inner] = np.stack((lut_r[sp_in[:, 0]], lut_g[sp_in[:, 1]], lut_b[sp_in[:, 2]]), axis=-1)
-                if rim.any():
-                    sp_rm = src_sub[rim]
-                    d_rm = np.stack((lut_r[sp_rm[:, 0]], lut_g[sp_rm[:, 1]], lut_b[sp_rm[:, 2]]), axis=-1).astype(
-                        np.float32
+                    s_m = (
+                        np.asarray(
+                            Image.fromarray(c_m.astype(np.uint8) * 255, mode="L").resize((nw_c, nh_c), Image.NEAREST),
+                            dtype=np.uint8,
+                        )
+                        > 0
                     )
-                    blended = 0.65 * d_rm + 0.35 * h_rgb_sub[rim].astype(np.float32)
-                    h_rgb_sub[rim] = np.clip(np.rint(blended), 0.0, 255.0).astype(np.uint8)
-            out_rgbs[t] = rgb_t
+                else:
+                    s_rgb = c_rgb.copy()
+                    s_m = c_m.copy()
+                ref_y = cy0_d
+                ref_x = (dw - cx1_d) if do_dflip else cx0_d
+                return s_rgb, s_m, ref_y, ref_x
 
-            if as_tracked and new_oid is not None:
-                hm_sub[paint] = new_oid
-            elif occlude_host:
-                hm_sub[paint] = 0
+            scaled_0 = _scale_crop(donor_crops[0])
+            s_rgb0, s_m0, ref_y0_d, ref_x0_d = scaled_0
+            bh0, bw0 = int(s_m0.shape[0]), int(s_m0.shape[1])
+            if int(np.count_nonzero(s_m0)) < 24:
+                continue
 
-        eff_prio = priority_oid if priority_oid is not None else (new_oid if as_tracked else None)
-        return out_rgbs, out_masks, eff_prio
+            as_tracked = (len(host_f0_oids) < self.max_objects) and (rng.random() >= self.copy_paste_distractor_prob)
+            new_oid: Optional[int] = None
+            if as_tracked:
+                all_counts = np.bincount(cur_masks.ravel(), minlength=256)
+                new_oid = next((oid for oid in range(1, 255) if all_counts[oid] == 0), None)
+                if new_oid is None:
+                    as_tracked = False
+
+            want_occlude = rng.random() < self.copy_paste_occlude_prob
+            min_donor_px0 = 48 if as_tracked else 24
+
+            max_off_y = max(h - bh0, 0)
+            max_off_x = max(w - bw0, 0)
+            candidates: List[Tuple[int, int]] = []
+            peer_hcy0, peer_hcx0 = 0.5 * h, 0.5 * w
+            if peer_scale_active and peer_oid is not None:
+                hys, hxs = np.nonzero(m0_host == peer_oid)
+                if hys.size > 0:
+                    peer_hcy0, peer_hcx0 = float(hys.mean()), float(hxs.mean())
+                    # Start donor separated at t=0 so frame-0 prompt is clean, then glide across peer mid-clip!
+                    for _ in range(6):
+                        ang = rng.uniform(0.0, 2.0 * math.pi)
+                        dist_x = rng.uniform(0.18, 0.38) * w
+                        dist_y = rng.uniform(0.16, 0.34) * h
+                        oy = int(np.clip(round(peer_hcy0 + math.sin(ang) * dist_y - 0.5 * bh0), 0, max_off_y))
+                        ox = int(np.clip(round(peer_hcx0 + math.cos(ang) * dist_x - 0.5 * bw0), 0, max_off_x))
+                        candidates.append((oy, ox))
+                for _ in range(6):
+                    oy = rng.randint(0, max_off_y) if max_off_y > 0 else 0
+                    ox = rng.randint(0, max_off_x) if max_off_x > 0 else 0
+                    candidates.append((oy, ox))
+            else:
+                if host_f0_oids:
+                    anchor_oid = cur_prio if (cur_prio in host_f0_oids) else rng.choice(host_f0_oids)
+                    hys, hxs = np.nonzero(m0_host == anchor_oid)
+                    if hys.size > 0:
+                        hcy, hcx = float(hys.mean()), float(hxs.mean())
+                        for _ in range(4):
+                            jy = rng.uniform(-0.35, 0.35) * h
+                            jx = rng.uniform(-0.35, 0.35) * w
+                            oy = int(np.clip(round(hcy + jy - 0.5 * bh0), 0, max_off_y))
+                            ox = int(np.clip(round(hcx + jx - 0.5 * bw0), 0, max_off_x))
+                            candidates.append((oy, ox))
+                for _ in range(8):
+                    oy = rng.randint(0, max_off_y) if max_off_y > 0 else 0
+                    ox = rng.randint(0, max_off_x) if max_off_x > 0 else 0
+                    candidates.append((oy, ox))
+
+            def _find_valid_placement(occlude_flag: bool) -> Optional[Tuple[int, int]]:
+                best_cand: Optional[Tuple[int, int]] = None
+                best_score = -1
+                for oy, ox in candidates:
+                    cy1 = min(h, oy + bh0)
+                    cx1 = min(w, ox + bw0)
+                    dm = s_m0[: cy1 - oy, : cx1 - ox]
+                    hm = m0_host[oy:cy1, ox:cx1]
+                    if occlude_flag:
+                        paint0 = dm & (hm != 255)
+                    else:
+                        paint0 = dm & (hm == 0)
+                    vis_px = int(np.count_nonzero(paint0))
+                    if vis_px < min_donor_px0:
+                        continue
+                    if occlude_flag and host_f0_oids:
+                        # Strict frame-0 survival guard for EVERY existing host / previously pasted object!
+                        surv_ok = True
+                        for oid in host_f0_oids:
+                            orig_a = host_f0_areas[oid]
+                            cov_a = int(np.count_nonzero((hm == oid) & paint0))
+                            rem_a = orig_a - cov_a
+                            if orig_a >= 64:
+                                keep_frac = 0.50 if oid == cur_prio else 0.35
+                                req_a = max(32, int(keep_frac * orig_a))
+                            else:
+                                req_a = max(1, int(0.75 * orig_a))
+                            if rem_a < req_a:
+                                surv_ok = False
+                                break
+                        if not surv_ok:
+                            continue
+                    if vis_px > best_score:
+                        best_score = vis_px
+                        best_cand = (oy, ox)
+                return best_cand
+
+            occlude_host = want_occlude
+            chosen_pos = _find_valid_placement(occlude_host)
+            if chosen_pos is None and occlude_host:
+                occlude_host = False
+                chosen_pos = _find_valid_placement(False)
+            if chosen_pos is None:
+                continue
+            off_y, off_x = chosen_pos
+
+            # Compute smooth linear crossing drift velocity (vx_cross, vy_cross) ONLY when peer_scale_active
+            vy_cross = 0.0
+            vx_cross = 0.0
+            if peer_scale_active and peer_oid is not None and t_len >= 3:
+                tc_lo = max(1, t_len // 4)
+                tc_hi = max(tc_lo, (3 * t_len) // 4)
+                t_cross = rng.randint(tc_lo, min(tc_hi, t_len - 1))
+                # Locate peer target centroid near t_cross
+                hcy_mid, hcx_mid = peer_hcy0, peer_hcx0
+                search_order = sorted(range(1, t_len), key=lambda tt: abs(tt - t_cross))
+                for tt in search_order:
+                    py_t, px_t = np.nonzero(cur_masks[tt] == peer_oid)
+                    if py_t.size >= 8:
+                        hcy_mid, hcx_mid = float(py_t.mean()), float(px_t.mean())
+                        break
+                # Estimate donor's un-drifted center at t_cross
+                dc_tc = donor_crops[t_cross] if t_cross < len(donor_crops) else None
+                if dc_tc is not None:
+                    bt_y0, bt_x0, bt_y1, bt_x1 = dc_tc[2]
+                    ry_tc = bt_y0
+                    rx_tc = (dw - bt_x1) if do_dflip else bt_x0
+                    nat_cy_tc = float(off_y) + (ry_tc - ref_y0_d) * s_d + 0.5 * float(bt_y1 - bt_y0) * s_d
+                    nat_cx_tc = float(off_x) + (rx_tc - ref_x0_d) * s_d + 0.5 * float(bt_x1 - bt_x0) * s_d
+                else:
+                    nat_cy_tc = float(off_y) + 0.5 * float(bh0)
+                    nat_cx_tc = float(off_x) + 0.5 * float(bw0)
+                jy_c = rng.uniform(-0.04, 0.04) * float(h)
+                jx_c = rng.uniform(-0.04, 0.04) * float(w)
+                max_vy = 0.08 * float(h)
+                max_vx = 0.08 * float(w)
+                vy_cross = float(np.clip((hcy_mid + jy_c - nat_cy_tc) / float(t_cross), -max_vy, max_vy))
+                vx_cross = float(np.clip((hcx_mid + jx_c - nat_cx_tc) / float(t_cross), -max_vx, max_vx))
+
+            # Gentle clip-level lighting adaptation computed once from frame 0 (clamped to +/-45 RGB, uint8 LUT)
+            host_mu = cur_rgbs[0][::4, ::4].reshape(-1, 3).mean(axis=0).astype(np.float32)
+            donor_mu = s_rgb0[s_m0].mean(axis=0).astype(np.float32)
+            color_shift = np.clip(0.35 * (host_mu - donor_mu), -45.0, 45.0)
+            lut_r = np.clip(np.rint(base_vals + color_shift[0]), 0.0, 255.0).astype(np.uint8)
+            lut_g = np.clip(np.rint(base_vals + color_shift[1]), 0.0, 255.0).astype(np.uint8)
+            lut_b = np.clip(np.rint(base_vals + color_shift[2]), 0.0, 255.0).astype(np.uint8)
+
+            out_rgbs = list(cur_rgbs)
+            out_masks = cur_masks.copy()
+
+            for t in range(t_len):
+                if t == 0:
+                    s_rgbt, s_mt, ry_t, rx_t = scaled_0
+                else:
+                    dc = donor_crops[t]
+                    if dc is None:
+                        continue
+                    s_rgbt, s_mt, ry_t, rx_t = _scale_crop(dc)
+
+                bh_t, bw_t = int(s_mt.shape[0]), int(s_mt.shape[1])
+                dst_y0 = off_y + int(round((ry_t - ref_y0_d) * s_d + vy_cross * t))
+                dst_x0 = off_x + int(round((rx_t - ref_x0_d) * s_d + vx_cross * t))
+                cy0 = max(0, dst_y0)
+                cx0 = max(0, dst_x0)
+                cy1 = min(h, dst_y0 + bh_t)
+                cx1 = min(w, dst_x0 + bw_t)
+                if cy1 <= cy0 or cx1 <= cx0:
+                    continue
+
+                sy0 = cy0 - dst_y0
+                sx0 = cx0 - dst_x0
+                sy1 = sy0 + (cy1 - cy0)
+                sx1 = sx0 + (cx1 - cx0)
+
+                dm_sub = s_mt[sy0:sy1, sx0:sx1]
+                hm_sub = out_masks[t, cy0:cy1, cx0:cx1]
+                if occlude_host:
+                    paint = dm_sub & (hm_sub != 255)
+                else:
+                    paint = dm_sub & (hm_sub == 0)
+                if not paint.any():
+                    continue
+
+                src_sub = s_rgbt[sy0:sy1, sx0:sx1]
+                rgb_t = out_rgbs[t].copy()
+                h_rgb_sub = rgb_t[cy0:cy1, cx0:cx1]
+                if feather_px <= 0:
+                    sp = src_sub[paint]
+                    h_rgb_sub[paint] = np.stack((lut_r[sp[:, 0]], lut_g[sp[:, 1]], lut_b[sp[:, 2]]), axis=-1)
+                else:
+                    inner = self._erode_bool_4n(paint, steps=feather_px)
+                    rim = paint & (~inner)
+                    if inner.any():
+                        sp_in = src_sub[inner]
+                        h_rgb_sub[inner] = np.stack(
+                            (lut_r[sp_in[:, 0]], lut_g[sp_in[:, 1]], lut_b[sp_in[:, 2]]), axis=-1
+                        )
+                    if rim.any():
+                        sp_rm = src_sub[rim]
+                        d_rm = np.stack((lut_r[sp_rm[:, 0]], lut_g[sp_rm[:, 1]], lut_b[sp_rm[:, 2]]), axis=-1).astype(
+                            np.float32
+                        )
+                        blended = 0.65 * d_rm + 0.35 * h_rgb_sub[rim].astype(np.float32)
+                        h_rgb_sub[rim] = np.clip(np.rint(blended), 0.0, 255.0).astype(np.uint8)
+                out_rgbs[t] = rgb_t
+
+                if as_tracked and new_oid is not None:
+                    hm_sub[paint] = new_oid
+                elif occlude_host:
+                    hm_sub[paint] = 0
+
+            cur_rgbs = out_rgbs
+            cur_masks = out_masks
+            if cur_prio is None and as_tracked and new_oid is not None:
+                cur_prio = new_oid
+
+        return cur_rgbs, cur_masks, cur_prio
 
     @staticmethod
     def _build_directional_blur_kernel(length: int, angle_rad: float) -> torch.Tensor:
@@ -2517,17 +3142,25 @@ class VOSTrainClipDataset(Dataset):
         cropped_rgbs_np: List[np.ndarray],
         cam_pan_angle: Optional[float],
         rng: random.Random,
+        dataset_name: Optional[str] = None,
     ) -> torch.Tensor:
         """Wave-22 Pillar 3: Clip grayscale, smooth temporal lighting drift, and ``t>=1`` video degradation.
 
         Operates vectorized in float32 ``[T, 3, H, W]`` before ImageNet normalization (zero masks
         modified, ``t=0`` prompt frame NEVER blurred/compressed, strictly finite & deterministic).
         """
-        eff_gray = self.grayscale_prob if self.grayscale_prob > 0.0 else 0.15 * self.video_photo_aug_prob
-        eff_drift = (
+        base_gray = self.grayscale_prob if self.grayscale_prob > 0.0 else 0.15 * self.video_photo_aug_prob
+        base_drift = (
             self.temporal_color_drift_prob if self.temporal_color_drift_prob > 0.0 else 0.70 * self.video_photo_aug_prob
         )
-        eff_degrade = self.video_degrade_prob if self.video_degrade_prob > 0.0 else 0.50 * self.video_photo_aug_prob
+        base_degrade = self.video_degrade_prob if self.video_degrade_prob > 0.0 else 0.50 * self.video_photo_aug_prob
+        eff_gray = self._eff_aug_prob("grayscale_prob", base_gray, dataset_name, fallback_knob="video_photo_aug_prob")
+        eff_drift = self._eff_aug_prob(
+            "temporal_color_drift_prob", base_drift, dataset_name, fallback_knob="video_photo_aug_prob"
+        )
+        eff_degrade = self._eff_aug_prob(
+            "video_degrade_prob", base_degrade, dataset_name, fallback_knob="video_photo_aug_prob"
+        )
 
         do_gray = eff_gray > 0.0 and rng.random() < eff_gray
         do_drift = eff_drift > 0.0 and rng.random() < eff_drift
@@ -2795,8 +3428,9 @@ class VOSTrainClipDataset(Dataset):
                 rgb_list.append(_read_rgb(resolve_frame_file(vroot, f_meta["image_rel"])))
                 mask_list.append(_read_mask_uint8(resolve_frame_file(vroot, f_meta["mask_rel"])))
 
+        ds_name = str(video.get("dataset", "unknown"))
         frames_tensor, raw_masks, priority_oid = self._apply_paired_augmentations(
-            rgb_list, mask_list, rng, vid_idx=vid_idx
+            rgb_list, mask_list, rng, vid_idx=vid_idx, dataset_name=ds_name
         )
 
         # Select up to max_objects present in the cropped clip (strictly excluding void label 255!)
@@ -2846,13 +3480,14 @@ class VOSTrainClipDataset(Dataset):
                     cut_frac_range=self.prompt_part_drop_cut_range,
                     rng=rng,
                 )
-            if self.prompt_mask_jitter_prob > 0.0:
+            eff_pmj = self._eff_aug_prob("prompt_mask_jitter_prob", self.prompt_mask_jitter_prob, ds_name)
+            if eff_pmj > 0.0:
                 if claimed_prompt is None:
                     claimed_prompt = np.zeros((t_len, h, w), dtype=bool)
                 allowed = ((raw_masks[first_t] == 0) & (~claimed_prompt[first_t])) | obj_bin[first_t]
                 prompt_bin = self._apply_prompt_mask_jitter(
                     prompt_bin,
-                    prob=self.prompt_mask_jitter_prob,
+                    prob=eff_pmj,
                     max_radius=self.prompt_mask_jitter_max_radius,
                     rng=rng,
                     allowed_mask=allowed,

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 import copy
+import dataclasses
 import datetime
 import gc
 import inspect
@@ -95,6 +96,12 @@ WAVE22_AUG_FLOAT_KNOBS: Tuple[str, ...] = (
 )
 WAVE22_AUG_INT_KNOBS: Tuple[str, ...] = ("copy_paste_feather_px", "var_stride_max_jump", "prompt_mask_jitter_max_radius")
 WAVE22_AUG_PAIR_KNOBS: Tuple[str, ...] = ("camera_affine_aspect_range", "copy_paste_scale_range")
+# Opt-in Wave-23 `aug-lab` next-gen video augmentation suite (PLUMBING_SPEC_WAVE23.md; all defaults OFF)
+WAVE23_AUG_PROB_KEYS: Tuple[str, ...] = (
+    "occluder_sweep_prob",
+    "copy_paste_peer_scale_prob",
+    "temporal_boomerang_prob",
+)
 
 
 def _ensure_home_caches() -> None:
@@ -366,6 +373,66 @@ def _apply_channels_last_conv2d(module: nn.Module) -> None:
             mod.weight.data = mod.weight.data.to(memory_format=torch.channels_last)
 
 
+def _model_supports_carry(model: nn.Module) -> bool:
+    """Return True if a student-family VOS model supports Wave-23 Chunk-Carry TBPTT kwargs."""
+    base = getattr(model, "_orig_mod", model)
+    if bool(getattr(base, "supports_carry_state", False)):
+        return True
+    for fn_name in ("forward", "forward_clip"):
+        fn = getattr(base, fn_name, None)
+        if callable(fn):
+            try:
+                params = inspect.signature(fn).parameters
+                if "carry_state" in params and "return_carry" in params:
+                    return True
+            except (TypeError, ValueError):
+                pass
+    return False
+
+
+def _detach_carry_state(carry: Any) -> Any:
+    """Recursively detach every tensor inside an opaque Wave-23 carry_state object."""
+    if carry is None:
+        return None
+    detach_fn = getattr(carry, "detach", None)
+    if callable(detach_fn):
+        return detach_fn()
+    if isinstance(carry, torch.Tensor):
+        return carry.detach()
+    if isinstance(carry, dict):
+        return {k: _detach_carry_state(v) for k, v in carry.items()}
+    if isinstance(carry, tuple):
+        if hasattr(carry, "_fields"):
+            return type(carry)(*(_detach_carry_state(v) for v in carry))
+        return tuple(_detach_carry_state(v) for v in carry)
+    if isinstance(carry, list):
+        return [_detach_carry_state(v) for v in carry]
+    if dataclasses.is_dataclass(carry) and not isinstance(carry, type):
+        return dataclasses.replace(
+            carry,
+            **{f.name: _detach_carry_state(getattr(carry, f.name)) for f in dataclasses.fields(carry)},
+        )
+    return carry
+
+
+def _slice_time_dict(
+    out: Optional[Mapping[str, torch.Tensor]],
+    start: int,
+    end: int,
+    total_t: int,
+) -> Optional[Dict[str, torch.Tensor]]:
+    """Slice all `[B, T, ...]` tensors in a teacher output dict along dim=1 to `[start:end]`."""
+    if out is None:
+        return None
+    sliced: Dict[str, torch.Tensor] = {}
+    for k, v in out.items():
+        if isinstance(v, torch.Tensor) and v.ndim >= 2 and int(v.shape[1]) == total_t:
+            sliced[k] = v[:, start:end].contiguous()
+        else:
+            sliced[k] = v
+    return sliced
+
+
 class DistillTrainWrapper(nn.Module):
     """Wraps pure student model + training-only FeatureProjectorBank(s) into one compile/DDP unit.
 
@@ -389,6 +456,7 @@ class DistillTrainWrapper(nn.Module):
         self.mem_update_stride = max(int(mem_update_stride), 1)
         self._has_mem_stride = "mem_update_stride" in inspect.signature(student.forward).parameters
         self._has_return_features = "return_features" in inspect.signature(student.forward).parameters
+        self._has_carry_state = _model_supports_carry(student)
 
     def forward(
         self,
@@ -400,7 +468,9 @@ class DistillTrainWrapper(nn.Module):
         return_features: bool = True,
         backbone_only: bool = False,
         run_projectors: Optional[bool] = None,
-    ) -> Tuple[Dict[str, torch.Tensor], Optional[Dict[str, torch.Tensor]]]:
+        carry_state: Optional[Any] = None,
+        return_carry: bool = False,
+    ) -> Tuple[Dict[str, Any], Optional[Dict[str, torch.Tensor]]]:
         if backbone_only:
             student_out = self.student.forward_features_only(frames)
         else:
@@ -415,6 +485,13 @@ class DistillTrainWrapper(nn.Module):
                 kwargs["return_features"] = return_features
             if self._has_mem_stride and self.mem_update_stride > 1:
                 kwargs["mem_update_stride"] = self.mem_update_stride
+            if carry_state is not None or return_carry:
+                if not self._has_carry_state:
+                    raise TypeError(
+                        f"Model {type(self.student).__name__} does not support Wave-23 carry_state/return_carry"
+                    )
+                kwargs["carry_state"] = carry_state
+                kwargs["return_carry"] = bool(return_carry)
             student_out = self.student(**kwargs)
 
         do_projectors = return_features if run_projectors is None else bool(run_projectors)
@@ -452,6 +529,7 @@ class _ToyVideoVOSForTests(nn.Module):
     """Lightweight deterministic spatio-temporal video VOS model strictly for unit/smoke tests."""
 
     supports_streaming: bool = True
+    supports_carry_state: bool = True
     arch_name: str = "toy_video_vos"
     student_feature_dims: Tuple[int, int, int] = (32, 64, 96)
 
@@ -495,7 +573,9 @@ class _ToyVideoVOSForTests(nn.Module):
         valid_objects: Optional[torch.Tensor] = None,
         return_aux: bool = True,
         return_features: bool = True,
-    ) -> Dict[str, torch.Tensor]:
+        carry_state: Optional[Mapping[str, torch.Tensor]] = None,
+        return_carry: bool = False,
+    ) -> Dict[str, Any]:
         b, t, _, h, w = frames.shape
         k = prompt_masks.shape[2]
         feats = self.forward_features_only(frames)
@@ -504,7 +584,21 @@ class _ToyVideoVOSForTests(nn.Module):
 
         obj_logits_list = []
         aux_obj_list = []
-        mem = torch.zeros((b, k, 96, f16.shape[-2], f16.shape[-1]), device=frames.device, dtype=f16.dtype)
+        if carry_state is not None:
+            mem = carry_state["mem"].to(device=frames.device, dtype=f16.dtype)
+            if tuple(mem.shape) != (b, k, 96, f16.shape[-2], f16.shape[-1]):
+                raise ValueError(
+                    f"carry_state['mem'] shape mismatch: got {tuple(mem.shape)}, "
+                    f"expected {(b, k, 96, f16.shape[-2], f16.shape[-1])}"
+                )
+            seen_prev = carry_state["seen"].to(device=frames.device, dtype=torch.bool)
+            if tuple(seen_prev.shape) != (b, k):
+                raise ValueError(
+                    f"carry_state['seen'] shape mismatch: got {tuple(seen_prev.shape)}, expected {(b, k)}"
+                )
+        else:
+            mem = torch.zeros((b, k, 96, f16.shape[-2], f16.shape[-1]), device=frames.device, dtype=f16.dtype)
+            seen_prev = None
         for ti in range(t):
             pm = prompt_masks[:, ti].reshape(b * k, 1, h, w)
             pm_emb = self.mask_enc(pm).reshape(b, k, 96, f16.shape[-2], f16.shape[-1])
@@ -525,13 +619,19 @@ class _ToyVideoVOSForTests(nn.Module):
         if valid_objects is not None:
             hp_b = hp_b & valid_objects[:, None, :].bool()
         seen = hp_b.long().cumsum(dim=1) > 0
+        if seen_prev is not None:
+            seen = seen | seen_prev[:, None, :]
+            if valid_objects is not None:
+                seen = seen & valid_objects[:, None, :].bool()
         logits = soft_aggregate_logits(obj_logits, valid_objects=valid_objects, seen_objects=seen)
-        out: Dict[str, torch.Tensor] = {"logits": logits, "obj_logits": obj_logits}
+        out: Dict[str, Any] = {"logits": logits, "obj_logits": obj_logits}
         if return_aux:
             aux_obj = torch.stack(aux_obj_list, dim=1)
             out["aux_logits_8"] = soft_aggregate_logits(aux_obj, valid_objects=valid_objects, seen_objects=seen)
         if return_features:
             out.update(feats)
+        if return_carry:
+            out["carry_state"] = {"mem": mem.detach(), "seen": seen[:, -1].detach()}
         return out
 
     @torch.no_grad()
@@ -574,7 +674,9 @@ class _ToyWave17VideoVOSForTests(_ToyVideoVOSForTests):
         valid_objects: Optional[torch.Tensor] = None,
         return_aux: bool = True,
         return_features: bool = True,
-    ) -> Dict[str, torch.Tensor]:
+        carry_state: Optional[Mapping[str, torch.Tensor]] = None,
+        return_carry: bool = False,
+    ) -> Dict[str, Any]:
         out = super().forward(
             frames=frames,
             prompt_masks=prompt_masks,
@@ -582,6 +684,8 @@ class _ToyWave17VideoVOSForTests(_ToyVideoVOSForTests):
             valid_objects=valid_objects,
             return_aux=return_aux,
             return_features=True,
+            carry_state=carry_state,
+            return_carry=return_carry,
         )
         f16 = out["feat_16"]  # [B, T, 96, H16, W16]
         b, t, c16, h16, w16 = f16.shape
@@ -656,7 +760,9 @@ class _ToyWave18VideoVOSForTests(_ToyWave17VideoVOSForTests):
         valid_objects: Optional[torch.Tensor] = None,
         return_aux: bool = True,
         return_features: bool = True,
-    ) -> Dict[str, torch.Tensor]:
+        carry_state: Optional[Mapping[str, torch.Tensor]] = None,
+        return_carry: bool = False,
+    ) -> Dict[str, Any]:
         out = super().forward(
             frames=frames,
             prompt_masks=prompt_masks,
@@ -664,6 +770,8 @@ class _ToyWave18VideoVOSForTests(_ToyWave17VideoVOSForTests):
             valid_objects=valid_objects,
             return_aux=return_aux,
             return_features=True,
+            carry_state=carry_state,
+            return_carry=return_carry,
         )
         if return_aux:
             f16 = out["feat_16"]  # [B, T, 96, H16, W16]
@@ -1221,22 +1329,29 @@ def _call_self_kd_teacher(
     prompt_masks: torch.Tensor,
     has_prompt: torch.Tensor,
     valid_objects: torch.Tensor,
-) -> Dict[str, torch.Tensor]:
+    *,
+    carry_state: Optional[Any] = None,
+    return_carry: bool = False,
+) -> Dict[str, Any]:
     """Run frozen champion self-KD teacher eagerly under `no_grad` (0 Dynamo impact, 0 GT leakage)."""
     eager_ctx = (
         torch.compiler.set_stance("force_eager")
         if hasattr(torch, "compiler") and hasattr(torch.compiler, "set_stance")
         else nullcontext()
     )
+    kwargs: Dict[str, Any] = {
+        "frames": frames,
+        "prompt_masks": prompt_masks,
+        "has_prompt": has_prompt,
+        "valid_objects": valid_objects,
+        "return_aux": False,
+        "return_features": False,
+    }
+    if carry_state is not None or return_carry:
+        kwargs["carry_state"] = carry_state
+        kwargs["return_carry"] = bool(return_carry)
     with eager_ctx:
-        return self_kd_teacher(
-            frames=frames,
-            prompt_masks=prompt_masks,
-            has_prompt=has_prompt,
-            valid_objects=valid_objects,
-            return_aux=False,
-            return_features=False,
-        )
+        return self_kd_teacher(**kwargs)
 
 
 def _call_teacher_hflip_unflipped(
@@ -1253,17 +1368,45 @@ def _call_teacher_hflip_unflipped(
     `[B, T, K, H', W']` per-object logits are flipped back so they align pixel-for-pixel with the
     original orientation (identical convention to streaming eval H-flip TTA).
     """
+    z, _ = _call_teacher_hflip_unflipped_carry(
+        teacher_module=teacher_module,
+        frames=frames,
+        prompt_masks=prompt_masks,
+        has_prompt=has_prompt,
+        valid_objects=valid_objects,
+        logit_key=logit_key,
+        carry_state=None,
+        return_carry=False,
+    )
+    return z
+
+
+def _call_teacher_hflip_unflipped_carry(
+    teacher_module: nn.Module,
+    frames: torch.Tensor,
+    prompt_masks: torch.Tensor,
+    has_prompt: torch.Tensor,
+    valid_objects: torch.Tensor,
+    logit_key: str,
+    *,
+    carry_state: Optional[Any] = None,
+    return_carry: bool = False,
+) -> Tuple[Optional[torch.Tensor], Any]:
+    """Wave-23 carry-aware H-flip TTA teacher helper returning `(unflipped_logits, next_carry)`."""
     out = _call_self_kd_teacher(
         self_kd_teacher=teacher_module,
         frames=hflip_last_dim(frames).contiguous(),
         prompt_masks=hflip_last_dim(prompt_masks).contiguous(),
         has_prompt=has_prompt,
         valid_objects=valid_objects,
+        carry_state=carry_state,
+        return_carry=return_carry,
     )
+    next_carry = _detach_carry_state(out.pop("carry_state", None)) if return_carry else None
     z = out.get(logit_key)
     if z is None:
-        return None
-    return hflip_last_dim(z).contiguous()
+        return None, next_carry
+    return hflip_last_dim(z).contiguous(), next_carry
 
 
 def _extract_teacher_logits(out: Mapping[str, torch.Tensor]) -> Tuple[Optional[str], Optional[torch.Tensor]]:
@@ -2116,6 +2259,11 @@ def main() -> None:
     parser.add_argument("--video-degrade-prob", type=float, default=None, help="Opt-in Wave-22 aug-lab video augmentation prob data.video_degrade_prob (default 0.0)")
     parser.add_argument("--var-stride-prob", type=float, default=None, help="Opt-in Wave-22 aug-lab video augmentation prob data.var_stride_prob (default 0.0)")
     parser.add_argument("--prompt-mask-jitter-prob", type=float, default=None, help="Opt-in Wave-22 aug-lab video augmentation prob data.prompt_mask_jitter_prob (default 0.0)")
+    parser.add_argument("--occluder-sweep-prob", type=float, default=None, help="Opt-in Wave-23 aug-lab moving partial-occluder sweep prob data.occluder_sweep_prob (default 0.0)")
+    parser.add_argument("--copy-paste-max-pastes", type=int, default=None, help="Opt-in Wave-23 aug-lab multi-paste crowd max donor pastes data.copy_paste_max_pastes (default 1)")
+    parser.add_argument("--copy-paste-peer-scale-prob", type=float, default=None, help="Opt-in Wave-23 aug-lab peer-scale crossing copy-paste prob data.copy_paste_peer_scale_prob (default 0.0)")
+    parser.add_argument("--adaptive-source-aug", action="store_true", help="Opt-in Wave-23 aug-lab source-adaptive per-dataset aug scaling data.adaptive_source_aug (default false)")
+    parser.add_argument("--temporal-boomerang-prob", type=float, default=None, help="Opt-in Wave-23 aug-lab non-repeating boomerang turnaround sampling prob data.temporal_boomerang_prob (default 0.0)")
     parser.add_argument("--lookalike-paste-prob", type=float, default=None, help="Opt-in Wave-20 identical-lookalike distractor copy-paste prob onto pure BG pixels (default 0.0)")
     parser.add_argument("--source-weights", type=str, default=None, help="Opt-in Wave-16 training-split source multipliers (e.g. 'mose:2.5,davis:1.5,autolabel:1.5'; '' disables)")
     parser.add_argument("--random-occlude-prob", type=float, default=None, help="GPU non-prompt frame occlusion prob")
@@ -2168,6 +2316,8 @@ def main() -> None:
     parser.add_argument("--save-every-sec", type=float, default=None)
     parser.add_argument("--eval-max-videos", type=int, default=None)
     parser.add_argument("--ema-mode", type=str, default=None)
+    parser.add_argument("--periodic-full-eval-every-sec", type=float, default=None, help="Opt-in Wave-23: run the full multi-dataset (5-ds) eval on the current best variant at the first validation point after every N pure-train seconds (0 = off)")
+    parser.add_argument("--tbptt-chunk-len", type=int, default=None, help="Opt-in Wave-23 Chunk-Carry Truncated-BPTT chunk length (0 = off/legacy; e.g. 8 with clip_len=16 runs 8+8 TBPTT with detached carry_state)")
     parser.add_argument("--select-metric", type=str, default=None, choices=list(SELECT_METRICS), help="Opt-in Wave-22 best.ckpt / final multi-EMA selection metric: davis (legacy, default) | proxy (leak-free AL-v2 internal-val proxy) | mix (weighted davis17+proxy)")
     parser.add_argument("--select-proxy-manifest", type=str, default=None, help="Wave-22 leak-free selection proxy manifest (built by `python -m src.optim.selection_proxy build`)")
     parser.add_argument("--save-ema-soup-candidates", action="store_true", help="Opt-in Wave-21: save top-3 diverse in-run EMA/SWA shadow ckpts (swa_75, power_s015, swa_90) under ema_soup_candidates/ for free weight-space souping")
@@ -2336,6 +2486,20 @@ def main() -> None:
             if not math.isfinite(_aug_f) or not (0.0 <= _aug_f <= 1.0):
                 raise ValueError(f"--{_aug_k.replace('_', '-')} must be in [0, 1], got {_aug_cli}")
             cfg["data"][_aug_k] = _aug_f
+    for _aug_k in WAVE23_AUG_PROB_KEYS:
+        _aug_cli = getattr(args, _aug_k, None)
+        if _aug_cli is not None:
+            _aug_f = float(_aug_cli)
+            if not math.isfinite(_aug_f) or not (0.0 <= _aug_f <= 1.0):
+                raise ValueError(f"--{_aug_k.replace('_', '-')} must be in [0, 1], got {_aug_cli}")
+            cfg["data"][_aug_k] = _aug_f
+    if args.copy_paste_max_pastes is not None:
+        _cpmp = int(args.copy_paste_max_pastes)
+        if _cpmp < 1:
+            raise ValueError(f"--copy-paste-max-pastes must be >= 1, got {args.copy_paste_max_pastes}")
+        cfg["data"]["copy_paste_max_pastes"] = _cpmp
+    if args.adaptive_source_aug:
+        cfg["data"]["adaptive_source_aug"] = True
     if args.source_weights is not None:
         cfg["data"]["source_weights"] = str(args.source_weights)
     if args.random_occlude_prob is not None:
@@ -2437,6 +2601,16 @@ def main() -> None:
         cfg["eval"]["tta_scales"] = str(args.eval_tta_scales)
     if args.select_metric is not None:
         cfg["eval"]["select_metric"] = str(args.select_metric).lower()
+    if args.periodic_full_eval_every_sec is not None:
+        pfe = float(args.periodic_full_eval_every_sec)
+        if not math.isfinite(pfe) or pfe < 0.0:
+            raise ValueError(f"--periodic-full-eval-every-sec must be finite and >= 0, got {args.periodic_full_eval_every_sec}")
+        cfg["eval"]["periodic_full_eval_every_sec"] = pfe
+    if args.tbptt_chunk_len is not None:
+        tcl = int(args.tbptt_chunk_len)
+        if tcl < 0 or (tcl > 0 and tcl < 2):
+            raise ValueError(f"--tbptt-chunk-len must be 0 (off) or >= 2, got {args.tbptt_chunk_len}")
+        cfg["train"]["tbptt_chunk_len"] = tcl
     if args.select_proxy_manifest is not None:
         cfg["eval"]["select_proxy_manifest"] = str(args.select_proxy_manifest)
     if args.val_every_sec is not None:
@@ -2594,9 +2768,27 @@ def main() -> None:
         else crop_hw
     )
     resolved_window_t: int = int(m_cfg["window_t"]) if m_cfg.get("window_t") is not None else 8
+    tbptt_chunk_len = int(t_cfg.get("tbptt_chunk_len", 0) or 0)
+    if tbptt_chunk_len < 0 or (tbptt_chunk_len > 0 and tbptt_chunk_len < 2):
+        raise ValueError(f"train.tbptt_chunk_len must be 0 (off) or >= 2, got {tbptt_chunk_len}")
+    if tbptt_chunk_len > 0:
+        if clip_len > tbptt_chunk_len and (clip_len % tbptt_chunk_len != 0):
+            raise ValueError(
+                f"data.clip_len ({clip_len}) must be divisible by train.tbptt_chunk_len ({tbptt_chunk_len})"
+            )
+        if stage1_clip_len > tbptt_chunk_len and (stage1_clip_len % tbptt_chunk_len != 0):
+            raise ValueError(
+                f"data.stage1_clip_len ({stage1_clip_len}) must be divisible by train.tbptt_chunk_len ({tbptt_chunk_len})"
+            )
+    model_ref_t = tbptt_chunk_len if (tbptt_chunk_len > 0 and clip_len > tbptt_chunk_len) else clip_len
 
     # 1. Build pure student model (~128M)
-    raw_model = build_student_model(m_cfg, crop_hw=crop_hw, clip_len=clip_len).to(device)
+    raw_model = build_student_model(m_cfg, crop_hw=crop_hw, clip_len=model_ref_t).to(device)
+    if tbptt_chunk_len > 0 and not _model_supports_carry(raw_model):
+        raise ValueError(
+            f"train.tbptt_chunk_len={tbptt_chunk_len} requires a model supporting carry_state/return_carry, "
+            f"but {m_cfg['arch']!r} ({type(raw_model).__name__}) does not."
+        )
     if bool(t_cfg.get("channels_last", False)):
         _apply_channels_last_conv2d(raw_model)
 
@@ -2647,7 +2839,7 @@ def main() -> None:
             self_kd_cfg=self_kd_cfg,
             student_m_cfg=m_cfg,
             crop_hw=crop_hw,
-            clip_len=clip_len,
+            clip_len=model_ref_t,
             device=device,
         )
     had_teacher = teacher is not None
@@ -2655,6 +2847,23 @@ def main() -> None:
     had_self_kd_teacher = self_kd_teacher is not None
     had_self_kd_teacher2 = self_kd_teacher2 is not None
     teacher_model_id_str = str(teacher_cfg.get("model_id", "none")) if had_teacher else "none"
+    # Wave-23 `--teacher none` hygiene: flag teacher-only knobs that would silently do nothing (or change shapes)
+    teacher_none = not (had_teacher or had_aux_teacher or had_self_kd_teacher)
+    teacher_none_warnings: List[str] = []
+    if teacher_none:
+        if float(l_cfg.get("stage1_frac", 0.0)) > 0.0:
+            teacher_none_warnings.append(
+                f"loss.stage1_frac={float(l_cfg.get('stage1_frac', 0.0)):g} > 0 without a teacher: Stage-1 still switches "
+                f"batch size / clip_len / backbone-only mode (set --stage1-frac 0 for a single-stage pure-GT run)"
+            )
+        for _k in ("feat_weight", "stage1_feat_weight", "logit_weight", "stage1_logit_weight", "affinity_weight",
+                   "teacher_s8_weight", "mem_stage_feat_weight", "mem_stage_logit_weight"):
+            _v = l_cfg.get(_k)
+            if _v is not None and float(_v) > 0.0:
+                teacher_none_warnings.append(f"loss.{_k}={float(_v):g} has no effect without a teacher")
+        if is_main:
+            for _w in teacher_none_warnings:
+                print(f"[distill] WARNING (teacher none): {_w}")
     aux_teacher_model_id_str = str(aux_teacher_cfg.get("model_id", "none")) if had_aux_teacher else "none"
     teacher_compile_mode = str(teacher_cfg.get("compile_mode", "none"))
     if (
@@ -2791,6 +3000,14 @@ def main() -> None:
     for _aug_k, _aug_v in wave22_aug_probs.items():
         if not math.isfinite(_aug_v) or not (0.0 <= _aug_v <= 1.0):
             raise ValueError(f"data.{_aug_k} must be in [0, 1], got {_aug_v}")
+    wave23_aug_probs: Dict[str, float] = {k: float(d_cfg.get(k, 0.0) or 0.0) for k in WAVE23_AUG_PROB_KEYS}
+    for _aug_k, _aug_v in wave23_aug_probs.items():
+        if not math.isfinite(_aug_v) or not (0.0 <= _aug_v <= 1.0):
+            raise ValueError(f"data.{_aug_k} must be in [0, 1], got {_aug_v}")
+    copy_paste_max_pastes = int(d_cfg.get("copy_paste_max_pastes", 1) or 1)
+    if copy_paste_max_pastes < 1:
+        raise ValueError(f"data.copy_paste_max_pastes must be >= 1, got {copy_paste_max_pastes}")
+    adaptive_source_aug = bool(d_cfg.get("adaptive_source_aug", False))
     empty_max_logit_weight = float(l_cfg.get("empty_max_logit_weight", 0.0))
     empty_max_logit_margin = float(l_cfg.get("empty_max_logit_margin", 1.0))
     empty_topk_pixels = int(l_cfg.get("empty_topk_pixels", 1024))
@@ -2866,6 +3083,10 @@ def main() -> None:
         or d_cfg["data_root"]
     )
     use_select_proxy = "proxy" in select_weights
+    # Opt-in Wave-23 periodic full multi-dataset eval (long 12-16h convergence runs; 0 -> off)
+    periodic_full_eval_every_sec = float(e_cfg.get("periodic_full_eval_every_sec", 0.0) or 0.0)
+    if not math.isfinite(periodic_full_eval_every_sec) or periodic_full_eval_every_sec < 0.0:
+        raise ValueError(f"eval.periodic_full_eval_every_sec must be finite and >= 0, got {periodic_full_eval_every_sec}")
     if use_select_proxy and not (select_proxy_manifest and Path(select_proxy_manifest).is_file()):
         raise FileNotFoundError(
             f"eval.select_metric={select_metric!r} needs an existing eval.select_proxy_manifest "
@@ -2901,6 +3122,15 @@ def main() -> None:
     stage2_clip_len: int = int(s2_stepup["clip_len"])
     stage2_batch_size: int = int(s2_stepup["batch_size"])
     stage2_grad_accum: int = int(s2_stepup["grad_accum"])
+    if (
+        tbptt_chunk_len > 0
+        and need_post_drop_stepup
+        and stage2_clip_len > tbptt_chunk_len
+        and (stage2_clip_len % tbptt_chunk_len != 0)
+    ):
+        raise ValueError(
+            f"data.stage2_clip_len ({stage2_clip_len}) must be divisible by train.tbptt_chunk_len ({tbptt_chunk_len})"
+        )
 
     if is_main:
         if teacher is None:
@@ -2940,6 +3170,15 @@ def main() -> None:
         _aug_on = {k: v for k, v in wave22_aug_probs.items() if v > 0.0}
         if _aug_on:
             w12_parts.append("aug22=" + ",".join(f"{k.replace('_prob', '')}:{v:g}" for k, v in _aug_on.items()))
+        _aug23_parts: List[str] = [
+            f"{k.replace('_prob', '')}:{v:g}" for k, v in wave23_aug_probs.items() if v > 0.0
+        ]
+        if copy_paste_max_pastes > 1:
+            _aug23_parts.append(f"cp_max:{copy_paste_max_pastes}")
+        if adaptive_source_aug:
+            _aug23_parts.append("adapt_src:1")
+        if _aug23_parts:
+            w12_parts.append("aug23=" + ",".join(_aug23_parts))
         if temporal_stride_mix:
             w12_parts.append("stride_mix=1")
         if freeze_backbone_frac > 0.0:
@@ -2997,6 +3236,10 @@ def main() -> None:
             w12_parts.append(f"bb_lr_x={backbone_lr_scale:g}")
         if save_ema_soup_candidates:
             w12_parts.append("ema_soup_cands=on")
+        if periodic_full_eval_every_sec > 0.0:
+            w12_parts.append(f"periodic_full_eval={periodic_full_eval_every_sec:g}s")
+        if tbptt_chunk_len > 0:
+            w12_parts.append(f"tbptt_chunk={tbptt_chunk_len}")
         if select_metric != "davis":
             w12_parts.append(
                 "select=" + select_metric + "(" + ",".join(f"{k}:{v:.2f}" for k, v in select_weights.items()) + ")"
@@ -3160,6 +3403,7 @@ def main() -> None:
     prior_train_elapsed_sec = 0.0
     prior_total_wall_sec = 0.0
     prior_total_clips = 0
+    resume_last_full_eval_elapsed_sec = 0.0
     if will_resume:
         ckpt = preloaded_resume_ckpt if preloaded_resume_ckpt is not None else safe_torch_load(last_ckpt, map_location="cpu")
         preloaded_resume_ckpt = None
@@ -3193,6 +3437,7 @@ def main() -> None:
         prior_train_elapsed_sec = float(ckpt.get("train_elapsed_sec", 0.0))
         prior_total_wall_sec = float(ckpt.get("total_wall_sec", prior_train_elapsed_sec))
         prior_total_clips = int(ckpt.get("total_clips_seen", 0))
+        resume_last_full_eval_elapsed_sec = float(ckpt.get("last_full_eval_elapsed_sec", prior_train_elapsed_sec))
         if is_main:
             print(
                 f"[distill] Resumed {last_ckpt} step={start_step} elapsed={prior_train_elapsed_sec:.1f}s "
@@ -3220,7 +3465,7 @@ def main() -> None:
         cons_m_cfg = dict(m_cfg)
         cons_m_cfg["drop_path_rate"] = 0.0
         cons_m_cfg["grad_checkpointing"] = False
-        cons_teacher_model = build_student_model(cons_m_cfg, crop_hw=crop_hw, clip_len=clip_len).to(device)
+        cons_teacher_model = build_student_model(cons_m_cfg, crop_hw=crop_hw, clip_len=model_ref_t).to(device)
         consistency_refresher = EMATeacherRefresher(
             cons_teacher_model,
             shadow_name=consistency_shadow,
@@ -3241,17 +3486,32 @@ def main() -> None:
     # 7. Compile + DDP Wrap
     stage1_frac = float(l_cfg.get("stage1_frac", 0.0))
     stage1_backbone_only = bool(l_cfg.get("stage1_backbone_only", False)) and (stage1_frac > 0.0)
+    if teacher_none and stage1_backbone_only:
+        stage1_backbone_only = False
+        _w_s1b = (
+            "loss.stage1_backbone_only=true without a teacher would produce exact 0.0 loss/grads "
+            "during Stage 1 while weight_decay shrinks weights; auto-disabling stage1_backbone_only=false"
+        )
+        teacher_none_warnings.append(_w_s1b)
+        if is_main:
+            print(f"[distill] WARNING (teacher none): {_w_s1b}")
     compile_mode = str(t_cfg.get("compile_mode", "none"))
     compile_scope = str(t_cfg.get("compile_scope", "regional"))
     compile_fullgraph = bool(t_cfg.get("compile_fullgraph", False))
     use_no_sync = bool(ddp_cfg.get("use_no_sync", True))
+    tbptt_will_split = tbptt_chunk_len > 0 and (
+        clip_len > tbptt_chunk_len
+        or (stage1_frac > 0.0 and stage1_clip_len > tbptt_chunk_len)
+        or (need_post_drop_stepup and stage2_clip_len > tbptt_chunk_len)
+    )
     will_use_no_sync_now = use_no_sync and (
         grad_accum > 1
         or (stage1_frac > 0.0 and stage1_grad_accum > 1)
         or (need_post_drop_stepup and stage2_grad_accum > 1)
+        or tbptt_will_split
     )
-    dynamo_min_limit = 128 if bool(s2_stepup["shape_changed"]) else 64
-    dynamo_min_accum = 1024 if bool(s2_stepup["shape_changed"]) else 512
+    dynamo_min_limit = 128 if (bool(s2_stepup["shape_changed"]) or tbptt_will_split) else 64
+    dynamo_min_accum = 1024 if (bool(s2_stepup["shape_changed"]) or tbptt_will_split) else 512
 
     train_wrapper = DistillTrainWrapper(
         student=raw_model,
@@ -3373,6 +3633,33 @@ def main() -> None:
             if d_cfg.get(_opt_k) is not None and _opt_k in ds_sig:
                 _r = d_cfg[_opt_k]
                 ds_kwargs[_opt_k] = (float(_r[0]), float(_r[1]))
+        # Wave-23 aug-lab next-gen suite forwarding (PLUMBING_SPEC_WAVE23.md)
+        for _aug_k, _aug_v in wave23_aug_probs.items():
+            if _aug_k in ds_sig:
+                ds_kwargs[_aug_k] = _aug_v
+            elif _aug_v > 0.0:
+                raise TypeError(f"data.{_aug_k} > 0 requested, but VOSTrainClipDataset does not support {_aug_k}")
+        if "copy_paste_max_pastes" in ds_sig:
+            ds_kwargs["copy_paste_max_pastes"] = copy_paste_max_pastes
+        elif copy_paste_max_pastes > 1:
+            raise TypeError(
+                "data.copy_paste_max_pastes > 1 requested, but VOSTrainClipDataset does not support copy_paste_max_pastes"
+            )
+        if "adaptive_source_aug" in ds_sig:
+            ds_kwargs["adaptive_source_aug"] = adaptive_source_aug
+        elif adaptive_source_aug:
+            raise TypeError(
+                "data.adaptive_source_aug=True requested, but VOSTrainClipDataset does not support adaptive_source_aug"
+            )
+        if d_cfg.get("occluder_sweep_max_tilt_deg") is not None and "occluder_sweep_max_tilt_deg" in ds_sig:
+            ds_kwargs["occluder_sweep_max_tilt_deg"] = float(d_cfg["occluder_sweep_max_tilt_deg"])
+        if d_cfg.get("occluder_sweep_feather_px") is not None and "occluder_sweep_feather_px" in ds_sig:
+            ds_kwargs["occluder_sweep_feather_px"] = int(d_cfg["occluder_sweep_feather_px"])
+        if d_cfg.get("occluder_sweep_width_range") is not None and "occluder_sweep_width_range" in ds_sig:
+            _r = d_cfg["occluder_sweep_width_range"]
+            ds_kwargs["occluder_sweep_width_range"] = (float(_r[0]), float(_r[1]))
+        if d_cfg.get("adaptive_source_aug_scales") is not None and "adaptive_source_aug_scales" in ds_sig:
+            ds_kwargs["adaptive_source_aug_scales"] = d_cfg["adaptive_source_aug_scales"]
         ds = VOSTrainClipDataset(**ds_kwargs)
         samp: Optional[Any]
         if parsed_source_weights:
@@ -3571,6 +3858,7 @@ def main() -> None:
                 "best_ema": best_ema_name,
                 "select_metric": select_metric,
                 "best_select_score": best_select_score,
+                "last_full_eval_elapsed_sec": last_full_eval_elapsed_sec,
                 "train_elapsed_sec": elapsed_s,
                 "total_wall_sec": prior_total_wall_sec + (time.perf_counter() - t_wall_script_start),
                 "total_clips_seen": clips_seen,
@@ -3599,6 +3887,10 @@ def main() -> None:
     t_seg_start = time.perf_counter()
     last_val_elapsed_sec = train_elapsed_sec
     last_save_elapsed_sec = train_elapsed_sec
+    last_full_eval_elapsed_sec = float(resume_last_full_eval_elapsed_sec if will_resume else train_elapsed_sec)
+    latest_val_variant: Optional[str] = None
+    latest_val_davis_variants: Optional[Dict[str, Any]] = None
+    periodic_full_eval_records: List[Dict[str, Any]] = []
     backbone_unfrozen_logged = (freeze_backbone_frac <= 0.0)
 
     running_loss_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -3735,9 +4027,14 @@ def main() -> None:
 
             # Pre-extend SIREN grid_cache & RoPE/mask caches eagerly for Stage-2 shape before compile!
             if bool(s2_stepup["shape_changed"]):
+                s2_eff_t = (
+                    tbptt_chunk_len
+                    if (tbptt_chunk_len > 0 and stage2_clip_len > tbptt_chunk_len)
+                    else stage2_clip_len
+                )
                 _prewarm_stage2_caches(
                     raw_model=raw_model,
-                    stage2_clip_len=stage2_clip_len,
+                    stage2_clip_len=s2_eff_t,
                     stage2_crop_hw=stage2_crop_hw,
                     device=device,
                     use_bf16=use_bf16,
@@ -3797,8 +4094,14 @@ def main() -> None:
         if stage1_backbone_only and (not in_stage1) and (not transitioned_from_s1_backbone):
             if distributed:
                 dist.barrier()
+            s2_tbptt_split = tbptt_chunk_len > 0 and (
+                clip_len > tbptt_chunk_len
+                or (need_post_drop_stepup and stage2_clip_len > tbptt_chunk_len)
+            )
             s2_no_sync = use_no_sync and (
-                grad_accum > 1 or (need_post_drop_stepup and stage2_grad_accum > 1)
+                grad_accum > 1
+                or (need_post_drop_stepup and stage2_grad_accum > 1)
+                or s2_tbptt_split
             )
             train_model = _wrap_ddp_and_compile(
                 wrapper=train_wrapper,
@@ -3928,11 +4231,24 @@ def main() -> None:
             else:
                 teacher_prompt_masks = prompt_masks
 
-            # Frozen video teacher(s) forward (strictly no_grad, bf16; skipped cleanly after teacher_stop_frac)
-            teacher_out: Optional[Dict[str, torch.Tensor]] = None
-            aux_teacher_out: Optional[Dict[str, torch.Tensor]] = None
-            self_kd_out: Optional[Dict[str, torch.Tensor]] = None
-            self_kd_out2: Optional[Dict[str, torch.Tensor]] = None
+            # Wave-23 opt-in Chunk-Carry Truncated-BPTT (tbptt_chunk_len == 0 -> n_chunks == 1, exact legacy)
+            total_t = int(frames.shape[1])
+            n_chunks = (
+                (total_t // tbptt_chunk_len)
+                if (tbptt_chunk_len > 0 and total_t > tbptt_chunk_len and not backbone_only_step)
+                else 1
+            )
+            if n_chunks > 1 and (total_t % tbptt_chunk_len != 0):
+                raise ValueError(
+                    f"Micro-batch clip_len={total_t} is not divisible by train.tbptt_chunk_len={tbptt_chunk_len}"
+                )
+
+            # Pre-compute full-clip teachers ONLY when n_chunks > 1 and the teacher needs full-video context
+            teacher_full_out: Optional[Dict[str, torch.Tensor]] = None
+            skd1_full_out: Optional[Dict[str, torch.Tensor]] = None
+            skd2_full_out: Optional[Dict[str, torch.Tensor]] = None
+            skd1_uses_carry = (self_kd_teacher is not None) and _model_supports_carry(self_kd_teacher)
+            skd2_uses_carry = (self_kd_teacher2 is not None) and _model_supports_carry(self_kd_teacher2)
             if teacher_active:
                 with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                     if teacher is not None:
@@ -3953,63 +4269,61 @@ def main() -> None:
                                 features_only=False,
                             )
                             prewarmed_full_video_teacher = True
-                        teacher_out = _call_teacher(
-                            teacher=teacher,
-                            frames=teacher_frames,
-                            prompt_masks=teacher_prompt_masks,
-                            has_prompt=has_prompt,
-                            valid_objects=valid_objects,
-                            features_only=step_teacher_features_only,
-                            return_mem_features=uses_mem_feat,
-                        )
-                    if aux_teacher is not None:
-                        aux_teacher_out = _call_aux_teacher(aux_teacher, teacher_frames)
-                    if self_kd_teacher is not None and not backbone_only_step:
-                        _skd1_raw = _call_self_kd_teacher(
-                            self_kd_teacher=self_kd_teacher,
-                            frames=teacher_frames,
-                            prompt_masks=teacher_prompt_masks,
-                            has_prompt=has_prompt,
-                            valid_objects=valid_objects,
-                        )
-                        _skd1_key = "obj_logits" if "obj_logits" in _skd1_raw else "mask_logits"
-                        self_kd_out = (
-                            {_skd1_key: _skd1_raw[_skd1_key]}
-                            if _skd1_key in _skd1_raw
-                            else _skd1_raw
-                        )
-                        del _skd1_raw
-                        if self_kd_tta_hflip and _skd1_key in self_kd_out:
-                            # Wave-22: teacher2 slot <- unflipped H-flip pass => prob-averaged TTA target
-                            _skd_flip = _call_teacher_hflip_unflipped(
-                                teacher_module=self_kd_teacher,
+                        if n_chunks > 1 and not step_teacher_features_only:
+                            teacher_full_out = _call_teacher(
+                                teacher=teacher,
                                 frames=teacher_frames,
                                 prompt_masks=teacher_prompt_masks,
                                 has_prompt=has_prompt,
                                 valid_objects=valid_objects,
-                                logit_key=_skd1_key,
+                                features_only=False,
+                                return_mem_features=uses_mem_feat,
                             )
-                            if _skd_flip is not None:
-                                self_kd_out2 = {_skd1_key: _skd_flip}
-                    if self_kd_teacher2 is not None and not backbone_only_step:
-                        _skd2_raw = _call_self_kd_teacher(
-                            self_kd_teacher=self_kd_teacher2,
-                            frames=teacher_frames,
-                            prompt_masks=teacher_prompt_masks,
-                            has_prompt=has_prompt,
-                            valid_objects=valid_objects,
-                        )
-                        _skd2_key = "obj_logits" if "obj_logits" in _skd2_raw else "mask_logits"
-                        self_kd_out2 = (
-                            {_skd2_key: _skd2_raw[_skd2_key]}
-                            if _skd2_key in _skd2_raw
-                            else _skd2_raw
-                        )
-                        del _skd2_raw
+                    if n_chunks > 1 and not backbone_only_step:
+                        if self_kd_teacher is not None and not skd1_uses_carry:
+                            _skd1_raw = _call_self_kd_teacher(
+                                self_kd_teacher=self_kd_teacher,
+                                frames=teacher_frames,
+                                prompt_masks=teacher_prompt_masks,
+                                has_prompt=has_prompt,
+                                valid_objects=valid_objects,
+                            )
+                            _skd1_key = "obj_logits" if "obj_logits" in _skd1_raw else "mask_logits"
+                            skd1_full_out = (
+                                {_skd1_key: _skd1_raw[_skd1_key]}
+                                if _skd1_key in _skd1_raw
+                                else _skd1_raw
+                            )
+                            del _skd1_raw
+                            if self_kd_tta_hflip and _skd1_key in skd1_full_out:
+                                _skd_flip = _call_teacher_hflip_unflipped(
+                                    teacher_module=self_kd_teacher,
+                                    frames=teacher_frames,
+                                    prompt_masks=teacher_prompt_masks,
+                                    has_prompt=has_prompt,
+                                    valid_objects=valid_objects,
+                                    logit_key=_skd1_key,
+                                )
+                                if _skd_flip is not None:
+                                    skd2_full_out = {_skd1_key: _skd_flip}
+                        if self_kd_teacher2 is not None and not skd2_uses_carry:
+                            _skd2_raw = _call_self_kd_teacher(
+                                self_kd_teacher=self_kd_teacher2,
+                                frames=teacher_frames,
+                                prompt_masks=teacher_prompt_masks,
+                                has_prompt=has_prompt,
+                                valid_objects=valid_objects,
+                            )
+                            _skd2_key = "obj_logits" if "obj_logits" in _skd2_raw else "mask_logits"
+                            skd2_full_out = (
+                                {_skd2_key: _skd2_raw[_skd2_key]}
+                                if _skd2_key in _skd2_raw
+                                else _skd2_raw
+                            )
+                            del _skd2_raw
 
-            # Wave-22 persistent EMA-teacher consistency targets (clean frames & clean prompts, eager, no_grad; all stages)
-            cons_t1: Optional[torch.Tensor] = None
-            cons_t2: Optional[torch.Tensor] = None
+            # Wave-22 consistency dataset filter evaluated once per micro-batch on CPU (0 GPU-CPU sync)
+            cons_active_micro = False
             cons_sample_mask: Optional[torch.Tensor] = None
             if cons_mult > 0.0 and consistency_refresher is not None and not backbone_only_step:
                 _batch_ds = batch.get("dataset")
@@ -4022,98 +4336,297 @@ def main() -> None:
                     )
                 )
                 if _cons_has_match:
+                    cons_active_micro = True
                     cons_sample_mask = build_sample_mask(
                         _batch_ds, consistency_datasets, int(frames.shape[0]), device
                     )
+
+            student_carry: Any = None
+            skd1_carry: Any = None
+            skd1_flip_carry: Any = None
+            skd2_carry: Any = None
+            cons_carry: Any = None
+            cons_flip_carry: Any = None
+            seen_before: Optional[torch.Tensor] = (
+                torch.zeros((int(frames.shape[0]), int(has_prompt.shape[2])), dtype=torch.bool, device=device)
+                if n_chunks > 1
+                else None
+            )
+            inv_ga = 1.0 / float(active_grad_accum)
+            all_frac = 1.0 / float(n_chunks)
+            inv_all_ga = inv_ga * all_frac
+            _sup_frames_full: Optional[torch.Tensor] = None
+            _n_sup_clip_t: Optional[torch.Tensor] = None
+            _sup_frames_cons: Optional[torch.Tensor] = None
+            _n_sup_cons_t: Optional[torch.Tensor] = None
+            if n_chunks > 1:
+                _hp_v_full = has_prompt.to(dtype=torch.bool) & valid_objects[:, None, :].to(dtype=torch.bool)
+                _sup_frames_full = (
+                    (_hp_v_full.to(dtype=torch.int64).cumsum(dim=1) > 0) & (~_hp_v_full)
+                ).any(dim=-1).float()  # [B, total_t]
+                _n_sup_clip_t = _sup_frames_full.sum().clamp_min(1.0)
+                if cons_sample_mask is not None:
+                    _sup_frames_cons = _sup_frames_full * cons_sample_mask.to(dtype=torch.float32)[:, None]
+                    _n_sup_cons_t = _sup_frames_cons.sum().clamp_min(1.0)
+
+            for chunk_idx in range(n_chunks):
+                want_carry_next = (n_chunks > 1) and (chunk_idx < n_chunks - 1)
+                if n_chunks > 1:
+                    c0 = chunk_idx * tbptt_chunk_len
+                    c1 = c0 + tbptt_chunk_len
+                    frames_c = frames[:, c0:c1].contiguous()
+                    frames_student_c = frames_student[:, c0:c1].contiguous()
+                    teacher_frames_c = teacher_frames[:, c0:c1].contiguous()
+                    masks_c = masks[:, c0:c1].contiguous()
+                    prompt_masks_c = prompt_masks[:, c0:c1].contiguous()
+                    teacher_prompt_masks_c = teacher_prompt_masks[:, c0:c1].contiguous()
+                    has_prompt_c = has_prompt[:, c0:c1].contiguous()
+                else:
+                    c0, c1 = 0, total_t
+                    frames_c = frames
+                    frames_student_c = frames_student
+                    teacher_frames_c = teacher_frames
+                    masks_c = masks
+                    prompt_masks_c = prompt_masks
+                    teacher_prompt_masks_c = teacher_prompt_masks
+                    has_prompt_c = has_prompt
+
+                # Frozen video teacher(s) forward (strictly no_grad, bf16; skipped cleanly after teacher_stop_frac)
+                teacher_out: Optional[Dict[str, torch.Tensor]] = None
+                aux_teacher_out: Optional[Dict[str, torch.Tensor]] = None
+                self_kd_out: Optional[Dict[str, torch.Tensor]] = None
+                self_kd_out2: Optional[Dict[str, torch.Tensor]] = None
+                if teacher_active:
+                    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                        if teacher is not None:
+                            if teacher_full_out is not None:
+                                teacher_out = _slice_time_dict(teacher_full_out, c0, c1, total_t)
+                            else:
+                                teacher_out = _call_teacher(
+                                    teacher=teacher,
+                                    frames=teacher_frames_c,
+                                    prompt_masks=teacher_prompt_masks_c,
+                                    has_prompt=has_prompt_c,
+                                    valid_objects=valid_objects,
+                                    features_only=step_teacher_features_only,
+                                    return_mem_features=uses_mem_feat,
+                                )
+                        if aux_teacher is not None:
+                            aux_teacher_out = _call_aux_teacher(aux_teacher, teacher_frames_c)
+                        if self_kd_teacher is not None and not backbone_only_step:
+                            if skd1_full_out is not None:
+                                self_kd_out = _slice_time_dict(skd1_full_out, c0, c1, total_t)
+                                if self_kd_tta_hflip and skd2_full_out is not None:
+                                    self_kd_out2 = _slice_time_dict(skd2_full_out, c0, c1, total_t)
+                            else:
+                                _skd1_raw = _call_self_kd_teacher(
+                                    self_kd_teacher=self_kd_teacher,
+                                    frames=teacher_frames_c,
+                                    prompt_masks=teacher_prompt_masks_c,
+                                    has_prompt=has_prompt_c,
+                                    valid_objects=valid_objects,
+                                    carry_state=skd1_carry,
+                                    return_carry=want_carry_next and skd1_uses_carry,
+                                )
+                                if want_carry_next and skd1_uses_carry:
+                                    skd1_carry = _detach_carry_state(_skd1_raw.pop("carry_state", None))
+                                _skd1_key = "obj_logits" if "obj_logits" in _skd1_raw else "mask_logits"
+                                self_kd_out = (
+                                    {_skd1_key: _skd1_raw[_skd1_key]}
+                                    if _skd1_key in _skd1_raw
+                                    else _skd1_raw
+                                )
+                                del _skd1_raw
+                                if self_kd_tta_hflip and _skd1_key in self_kd_out:
+                                    _skd_flip, _skd_flip_next = _call_teacher_hflip_unflipped_carry(
+                                        teacher_module=self_kd_teacher,
+                                        frames=teacher_frames_c,
+                                        prompt_masks=teacher_prompt_masks_c,
+                                        has_prompt=has_prompt_c,
+                                        valid_objects=valid_objects,
+                                        logit_key=_skd1_key,
+                                        carry_state=skd1_flip_carry,
+                                        return_carry=want_carry_next and skd1_uses_carry,
+                                    )
+                                    if want_carry_next and skd1_uses_carry:
+                                        skd1_flip_carry = _skd_flip_next
+                                    if _skd_flip is not None:
+                                        self_kd_out2 = {_skd1_key: _skd_flip}
+                        if self_kd_teacher2 is not None and not backbone_only_step:
+                            if skd2_full_out is not None:
+                                self_kd_out2 = _slice_time_dict(skd2_full_out, c0, c1, total_t)
+                            else:
+                                _skd2_raw = _call_self_kd_teacher(
+                                    self_kd_teacher=self_kd_teacher2,
+                                    frames=teacher_frames_c,
+                                    prompt_masks=teacher_prompt_masks_c,
+                                    has_prompt=has_prompt_c,
+                                    valid_objects=valid_objects,
+                                    carry_state=skd2_carry,
+                                    return_carry=want_carry_next and skd2_uses_carry,
+                                )
+                                if want_carry_next and skd2_uses_carry:
+                                    skd2_carry = _detach_carry_state(_skd2_raw.pop("carry_state", None))
+                                _skd2_key = "obj_logits" if "obj_logits" in _skd2_raw else "mask_logits"
+                                self_kd_out2 = (
+                                    {_skd2_key: _skd2_raw[_skd2_key]}
+                                    if _skd2_key in _skd2_raw
+                                    else _skd2_raw
+                                )
+                                del _skd2_raw
+
+                # Wave-22 persistent EMA-teacher consistency targets (clean frames & clean prompts, eager, no_grad; all stages)
+                cons_t1: Optional[torch.Tensor] = None
+                cons_t2: Optional[torch.Tensor] = None
+                if cons_active_micro and consistency_refresher is not None:
                     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                         _c_out = _call_self_kd_teacher(
                             self_kd_teacher=consistency_refresher.teacher,
-                            frames=frames,
-                            prompt_masks=teacher_prompt_masks,
-                            has_prompt=has_prompt,
+                            frames=frames_c,
+                            prompt_masks=teacher_prompt_masks_c,
+                            has_prompt=has_prompt_c,
                             valid_objects=valid_objects,
+                            carry_state=cons_carry,
+                            return_carry=want_carry_next,
                         )
+                        if want_carry_next:
+                            cons_carry = _detach_carry_state(_c_out.pop("carry_state", None))
                         _c_key, cons_t1 = _extract_teacher_logits(_c_out)
                         del _c_out
                         if consistency_hflip and _c_key is not None:
-                            cons_t2 = _call_teacher_hflip_unflipped(
+                            cons_t2, _cons_flip_next = _call_teacher_hflip_unflipped_carry(
                                 teacher_module=consistency_refresher.teacher,
-                                frames=frames,
-                                prompt_masks=teacher_prompt_masks,
-                                has_prompt=has_prompt,
+                                frames=frames_c,
+                                prompt_masks=teacher_prompt_masks_c,
+                                has_prompt=has_prompt_c,
                                 valid_objects=valid_objects,
                                 logit_key=_c_key,
+                                carry_state=cons_flip_carry,
+                                return_carry=want_carry_next,
                             )
+                            if want_carry_next:
+                                cons_flip_carry = _cons_flip_next
 
-            sync_ctx = (
-                train_model.no_sync()
-                if (distributed and use_no_sync and micro < active_grad_accum - 1)
-                else torch.enable_grad()
-            )
-            with sync_ctx:
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                    student_out, projected_feats = train_model(
-                        frames=frames_student,
-                        prompt_masks=prompt_masks,
-                        has_prompt=has_prompt,
-                        valid_objects=valid_objects,
-                        return_aux=not backbone_only_step,
-                        return_features=teacher_active or (distractor_margin_weight > 0.0),
-                        backbone_only=backbone_only_step,
-                        run_projectors=teacher_active,
-                    )
-                loss_dict = criterion(
-                    student_outputs=student_out,
-                    target_masks=masks,
-                    has_prompt=has_prompt,
-                    valid_objects=valid_objects,
-                    teacher_outputs=teacher_out,
-                    projected_student_feats=(projected_feats if teacher_active else None),
-                    aux_teacher_outputs=aux_teacher_out,
-                    self_kd_teacher_outputs=self_kd_out,
-                    self_kd_teacher2_outputs=self_kd_out2,
-                    step=global_step,
-                    progress=progress,
-                    backbone_only_mode=backbone_only_step,
+                is_last_bwd = (micro == active_grad_accum - 1) and (chunk_idx == n_chunks - 1)
+                sync_ctx = (
+                    train_model.no_sync()
+                    if (distributed and use_no_sync and not is_last_bwd)
+                    else torch.enable_grad()
                 )
-                loss = loss_dict["loss"] / float(active_grad_accum)
-                if cons_t1 is not None and consistency_loss_fn is not None and "obj_logits" in student_out:
-                    c_res = consistency_loss_fn(
-                        student_obj_logits=student_out["obj_logits"],
-                        teacher_obj_logits=cons_t1,
-                        has_prompt=has_prompt,
-                        valid_objects=valid_objects,
-                        target_masks=masks,
-                        teacher_flip_unflipped_logits=cons_t2,
-                        sample_mask=cons_sample_mask,
+                with sync_ctx:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                        student_out, projected_feats = train_model(
+                            frames=frames_student_c,
+                            prompt_masks=prompt_masks_c,
+                            has_prompt=has_prompt_c,
+                            valid_objects=valid_objects,
+                            return_aux=not backbone_only_step,
+                            return_features=teacher_active or (distractor_margin_weight > 0.0),
+                            backbone_only=backbone_only_step,
+                            run_projectors=teacher_active,
+                            carry_state=student_carry,
+                            return_carry=want_carry_next,
+                        )
+                    next_student_carry = (
+                        _detach_carry_state(student_out.pop("carry_state", None))
+                        if want_carry_next
+                        else None
                     )
-                    c_term = (consistency_weight * cons_mult) * c_res["loss_consistency"]
-                    loss = loss + c_term / float(active_grad_accum)
-                    step_cons_t.add_(c_res["loss_consistency"].detach().double(), alpha=1.0 / float(active_grad_accum))
-                    step_loss_t.add_(c_term.detach().double(), alpha=1.0 / float(active_grad_accum))
-                if projected_feats is not None and "_ddp_zero" in projected_feats:
-                    loss = loss + projected_feats["_ddp_zero"]
-                loss.backward()
+                    sup_frac_t: Optional[torch.Tensor] = None
+                    cons_sup_frac_t: Optional[torch.Tensor] = None
+                    if n_chunks > 1:
+                        assert _sup_frames_full is not None and _n_sup_clip_t is not None
+                        sup_frac_t = _sup_frames_full[:, c0:c1].sum() / _n_sup_clip_t
+                        if _sup_frames_cons is not None and _n_sup_cons_t is not None:
+                            cons_sup_frac_t = _sup_frames_cons[:, c0:c1].sum() / _n_sup_cons_t
+                        else:
+                            cons_sup_frac_t = sup_frac_t
+                    loss_dict = criterion(
+                        student_outputs=student_out,
+                        target_masks=masks_c,
+                        has_prompt=has_prompt_c,
+                        valid_objects=valid_objects,
+                        teacher_outputs=teacher_out,
+                        projected_student_feats=(projected_feats if teacher_active else None),
+                        aux_teacher_outputs=aux_teacher_out,
+                        self_kd_teacher_outputs=self_kd_out,
+                        self_kd_teacher2_outputs=self_kd_out2,
+                        step=global_step,
+                        progress=progress,
+                        backbone_only_mode=backbone_only_step,
+                        seen_before=seen_before,
+                        sup_loss_scale=sup_frac_t,
+                        all_frame_loss_scale=(all_frac if n_chunks > 1 else None),
+                    )
+                    loss = loss_dict["loss"] * inv_ga
+                    if cons_t1 is not None and consistency_loss_fn is not None and "obj_logits" in student_out:
+                        c_res = consistency_loss_fn(
+                            student_obj_logits=student_out["obj_logits"],
+                            teacher_obj_logits=cons_t1,
+                            has_prompt=has_prompt_c,
+                            valid_objects=valid_objects,
+                            target_masks=masks_c,
+                            teacher_flip_unflipped_logits=cons_t2,
+                            sample_mask=cons_sample_mask,
+                            seen_before=seen_before,
+                        )
+                        c_term = (consistency_weight * cons_mult) * c_res["loss_consistency"]
+                        if cons_sup_frac_t is not None:
+                            c_term = c_term * cons_sup_frac_t
+                        loss = loss + c_term * inv_ga
+                        if cons_sup_frac_t is not None:
+                            step_cons_t.add_(
+                                c_res["loss_consistency"].detach().double() * cons_sup_frac_t.detach().double(),
+                                alpha=inv_ga,
+                            )
+                        else:
+                            step_cons_t.add_(c_res["loss_consistency"].detach().double(), alpha=inv_ga)
+                        step_loss_t.add_(c_term.detach().double(), alpha=inv_ga)
+                    if projected_feats is not None and "_ddp_zero" in projected_feats:
+                        loss = loss + projected_feats["_ddp_zero"]
+                    loss.backward()
 
-            inv_ga = 1.0 / float(active_grad_accum)
-            step_loss_t.add_(loss_dict["loss"].detach().double(), alpha=inv_ga)
-            step_gt_t.add_(loss_dict["loss_gt"].detach().double(), alpha=inv_ga)
-            step_ce_t.add_(loss_dict["loss_ce"].detach().double(), alpha=inv_ga)
-            step_dice_t.add_(loss_dict["loss_dice"].detach().double(), alpha=inv_ga)
-            step_bce_t.add_(loss_dict["loss_bce"].detach().double(), alpha=inv_ga)
-            step_empty_t.add_(loss_dict["loss_empty"].detach().double(), alpha=inv_ga)
-            step_boundary_t.add_(loss_dict["loss_boundary"].detach().double(), alpha=inv_ga)
-            step_aux_pass1_t.add_(loss_dict["loss_aux_pass1"].detach().double(), alpha=inv_ga)
-            step_iou_t.add_(loss_dict["loss_iou"].detach().double(), alpha=inv_ga)
-            step_occ_t.add_(loss_dict["loss_occ"].detach().double(), alpha=inv_ga)
-            step_dist_t.add_(loss_dict["loss_dist"].detach().double(), alpha=inv_ga)
-            step_mm_t.add_(loss_dict["loss_multimask"].detach().double(), alpha=inv_ga)
-            step_self_kd_t.add_(loss_dict["loss_self_kd"].detach().double(), alpha=inv_ga)
-            step_feat_t.add_(loss_dict["loss_feat"].detach().double(), alpha=inv_ga)
-            step_aux_feat_t.add_(loss_dict["loss_aux_feat"].detach().double(), alpha=inv_ga)
-            step_s8_feat_t.add_(loss_dict["loss_s8_feat"].detach().double(), alpha=inv_ga)
-            step_logit_t.add_(loss_dict["loss_logit_kd"].detach().double(), alpha=inv_ga)
-            step_aff_t.add_(loss_dict["loss_affinity"].detach().double(), alpha=inv_ga)
+                step_loss_t.add_(loss_dict["loss"].detach().double(), alpha=inv_ga)
+                if sup_frac_t is not None:
+                    sup_w_d = sup_frac_t.detach().double() * inv_ga
+                    step_gt_t.add_(loss_dict["loss_gt"].detach().double() * sup_w_d)
+                    step_ce_t.add_(loss_dict["loss_ce"].detach().double() * sup_w_d)
+                    step_dice_t.add_(loss_dict["loss_dice"].detach().double() * sup_w_d)
+                    step_bce_t.add_(loss_dict["loss_bce"].detach().double() * sup_w_d)
+                    step_empty_t.add_(loss_dict["loss_empty"].detach().double() * sup_w_d)
+                    step_boundary_t.add_(loss_dict["loss_boundary"].detach().double() * sup_w_d)
+                    step_aux_pass1_t.add_(loss_dict["loss_aux_pass1"].detach().double() * sup_w_d)
+                    step_iou_t.add_(loss_dict["loss_iou"].detach().double() * sup_w_d)
+                    step_occ_t.add_(loss_dict["loss_occ"].detach().double() * sup_w_d)
+                    step_dist_t.add_(loss_dict["loss_dist"].detach().double() * sup_w_d)
+                    step_mm_t.add_(loss_dict["loss_multimask"].detach().double() * sup_w_d)
+                    step_self_kd_t.add_(loss_dict["loss_self_kd"].detach().double() * sup_w_d)
+                    step_logit_t.add_(loss_dict["loss_logit_kd"].detach().double() * sup_w_d)
+                else:
+                    step_gt_t.add_(loss_dict["loss_gt"].detach().double(), alpha=inv_ga)
+                    step_ce_t.add_(loss_dict["loss_ce"].detach().double(), alpha=inv_ga)
+                    step_dice_t.add_(loss_dict["loss_dice"].detach().double(), alpha=inv_ga)
+                    step_bce_t.add_(loss_dict["loss_bce"].detach().double(), alpha=inv_ga)
+                    step_empty_t.add_(loss_dict["loss_empty"].detach().double(), alpha=inv_ga)
+                    step_boundary_t.add_(loss_dict["loss_boundary"].detach().double(), alpha=inv_ga)
+                    step_aux_pass1_t.add_(loss_dict["loss_aux_pass1"].detach().double(), alpha=inv_ga)
+                    step_iou_t.add_(loss_dict["loss_iou"].detach().double(), alpha=inv_ga)
+                    step_occ_t.add_(loss_dict["loss_occ"].detach().double(), alpha=inv_ga)
+                    step_dist_t.add_(loss_dict["loss_dist"].detach().double(), alpha=inv_ga)
+                    step_mm_t.add_(loss_dict["loss_multimask"].detach().double(), alpha=inv_ga)
+                    step_self_kd_t.add_(loss_dict["loss_self_kd"].detach().double(), alpha=inv_ga)
+                    step_logit_t.add_(loss_dict["loss_logit_kd"].detach().double(), alpha=inv_ga)
+                step_feat_t.add_(loss_dict["loss_feat"].detach().double(), alpha=inv_all_ga)
+                step_aux_feat_t.add_(loss_dict["loss_aux_feat"].detach().double(), alpha=inv_all_ga)
+                step_s8_feat_t.add_(loss_dict["loss_s8_feat"].detach().double(), alpha=inv_all_ga)
+                step_aff_t.add_(loss_dict["loss_affinity"].detach().double(), alpha=inv_all_ga)
+
+                student_carry = next_student_carry
+                if seen_before is not None:
+                    seen_before = seen_before | (
+                        has_prompt_c.to(dtype=torch.bool) & valid_objects[:, None, :].to(dtype=torch.bool)
+                    ).any(dim=1)
+                del student_out, projected_feats, loss_dict, loss
 
         # When `--freeze-backbone-frac` is active, clear backbone grads after DDP backward so
         # `DDP(static_graph=True)` & `torch.compile` stay 100% intact with exact 0.0 backbone updates.
@@ -4459,6 +4972,8 @@ def main() -> None:
                     v_best_jf = float(val_multi["best_jf"])
                     v_best_sum = val_multi["best_summary"]
                     v_best_score = v_best_jf
+                latest_val_variant = v_best_name
+                latest_val_davis_variants = (val_multi["variants"] if val_multi is not None else None)
                 is_best = v_best_score > best_select_score
                 if is_best:
                     best_select_score = v_best_score
@@ -4586,6 +5101,64 @@ def main() -> None:
                         )
 
                 last_val_elapsed_sec = cur_elapsed
+                train_model.train()
+
+            # Wave-23: periodic full multi-dataset eval (cur_elapsed is rank-0 broadcast -> identical on all ranks)
+            if (
+                need_val
+                and periodic_full_eval_every_sec > 0.0
+                and (cur_elapsed - last_full_eval_elapsed_sec) >= periodic_full_eval_every_sec
+            ):
+                pfe_variant = latest_val_variant or best_ema_name
+                pfe_results: Dict[str, Any] = {}
+                for key, mpath, droot in _resolve_eval_manifests(e_cfg, default_data_root=str(d_cfg["data_root"])):
+                    if key == "davis17" and latest_val_davis_variants is not None and pfe_variant in latest_val_davis_variants:
+                        pfe_results[key] = latest_val_davis_variants[pfe_variant]
+                        continue
+                    pfe_ctx = (
+                        ema_tracker.apply_shadow(pfe_variant, raw_model)
+                        if (ema_tracker is not None and pfe_variant != "raw")
+                        else nullcontext()
+                    )
+                    with pfe_ctx:
+                        pfe_res = evaluate_manifest_distill(
+                            model=raw_model,
+                            manifest_path=mpath,
+                            data_root=droot,
+                            device=device,
+                            amp_dtype=amp_dtype,
+                            max_short_side=int(e_cfg.get("max_short_side", 480)),
+                            max_long_side=int(e_cfg.get("max_long_side", 960)),
+                            window_size=int(e_cfg.get("window_size", 8)),
+                            max_videos=e_cfg.get("max_videos"),
+                            distributed=distributed,
+                            **eval_hmm_kwargs,
+                        )
+                    pfe_results[key] = pfe_res["summary"]
+                jf_by_key = {k: float(v["JF_mean"]) for k, v in pfe_results.items()}
+                std3 = [jf_by_key[k] for k in ("davis17", "mose_dev", "ytvos19_dev") if k in jf_by_key]
+                pfe_rec = {
+                    "type": "val_full",
+                    "step": global_step,
+                    "elapsed_train_sec": round(cur_elapsed, 2),
+                    "ema_name": pfe_variant,
+                    "jf": {k: round(v, 5) for k, v in jf_by_key.items()},
+                    "mean_all": round(float(np.mean(list(jf_by_key.values()))), 5) if jf_by_key else None,
+                    "mean_3std": round(float(np.mean(std3)), 5) if len(std3) == 3 else None,
+                    "num_datasets": len(jf_by_key),
+                }
+                periodic_full_eval_records.append(pfe_rec)
+                if is_main:
+                    _append_jsonl(metrics_jsonl, pfe_rec)
+                    _atomic_write_json(
+                        run_dir / "periodic_full_eval" / f"step{global_step:07d}.json",
+                        {**pfe_rec, "results": pfe_results},
+                    )
+                    print(
+                        f"[VAL FULL @ step {global_step} ({cur_elapsed:.0f}s)] ({pfe_variant}) mean={pfe_rec['mean_all']} "
+                        + " ".join(f"{k}={v*100:.2f}%" for k, v in jf_by_key.items())
+                    )
+                last_full_eval_elapsed_sec = cur_elapsed
                 train_model.train()
 
             if need_save:
@@ -4908,6 +5481,10 @@ def main() -> None:
             "arch": m_cfg["arch"],
             "teacher": teacher_model_id_str,
             "aux_teacher": aux_teacher_model_id_str,
+            "teacher_none": bool(teacher_none),
+            "teacher_none_warnings": teacher_none_warnings,
+            "periodic_full_eval_every_sec": periodic_full_eval_every_sec,
+            "periodic_full_evals": periodic_full_eval_records if periodic_full_eval_records else None,
             "params_m": round(student_params / 1e6, 3),
             "projector_params_m": round(projector_params / 1e6, 3),
             "aux_projector_params_m": round(aux_projector_params / 1e6, 3),
@@ -4984,6 +5561,7 @@ def main() -> None:
             ),
             "crop_hw": list(crop_hw),
             "clip_len": clip_len,
+            "tbptt_chunk_len": tbptt_chunk_len,
             "ref_hw": list(resolved_ref_hw),
             "window_t": resolved_window_t,
             "source_weights": parsed_source_weights if parsed_source_weights else None,
@@ -5002,6 +5580,11 @@ def main() -> None:
             "synth_occlusion_prob": round(synth_occlusion_prob, 4),
             "lookalike_paste_prob": round(lookalike_paste_prob, 4),
             "wave22_aug_probs": {k: round(v, 4) for k, v in wave22_aug_probs.items()},
+            "wave23_aug": {
+                **{k: round(v, 4) for k, v in wave23_aug_probs.items()},
+                "copy_paste_max_pastes": copy_paste_max_pastes,
+                "adaptive_source_aug": adaptive_source_aug,
+            },
             "random_occlude_prob": round(random_occlude_prob, 4),
             "empty_max_logit_weight": round(empty_max_logit_weight, 4),
             "empty_max_logit_margin": round(empty_max_logit_margin, 4),

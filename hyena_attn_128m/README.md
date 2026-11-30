@@ -76,6 +76,23 @@ This subfolder shares our full audited **Wave-22 + Round-22 (`156`-Run, First 10
 - Always train on a **frame-SHA-256 + perceptual deduplicated 0-leak manifest** (`src/data/leakage_audit.py` + `tests/test_zero_data_leakage.py`)!
 - **Proven Drop-In Stack**: `temporal_stride_mix=true`, `tiny_zoom_prob=0.20`, `scale_jitter_prob=0.25`, `prompt_part_drop_prob=0.10`, **`camera_affine_prob=0.35` (P1)**, **`var_stride_prob=0.35` + `prompt_mask_jitter_prob=0.25` (P4)** (`0%` Blackwell DDP overhead!).
 
+### D. Wave-23 Model-Agnostic Streaming VOS Evaluator & Chunk-Carry TBPTT (Drop-In for 400M+ / B300 / GB300)
+1. **Standalone Model-Agnostic Streaming Evaluator (`src/optim/streaming_vos_eval.py` — ZERO `distill_vos` imports!)**:
+   - Plug in any causal VOS model (DAVIS-17 / MOSE-dev / YTVOS-19 / SA-V / LVOS v2) by implementing the 2-method `StreamingVOSModel` protocol (`output_kind` in `{"logits_with_bg", "probs_with_bg", "obj_logits"}`, `init_state(num_objects, height, width)`, `step_frame(rgb, prompt_masks, prompt_slots, state)`) and yielding `NativeVideo` records to `evaluate_streaming_videos(model, videos, name=..., extended=True)` (resolves DAVIS-17 metrics via sibling `vos_metrics.py`, `$VOS_METRICS_PATH`, or custom `metric_fns=MetricFns(...)`).
+   - Wraps any logits-returning model with `HFlipTTAStreamingModel(base)` for streaming H-Flip TTA (`0.5 * (softmax(a) + softmax(b'))`), verified at **`0.00e+00` GPU parity** vs the training-time evaluator (`src/optim/test_wave23_distill.py`).
+   - Computes standard `J`, `F`, `J&F`, recall/decay, flicker PLUS long-horizon extended metrics: **`JF_reappear@{1,5,10}`** (first `N` frames after every GT absent→present transition), **`absent_fp_rate`**, **`JF_by_age`** (`1-25, 26-50, 51-100, 101-200, 201+`), and **`decay_slope_per_100f`**.
+   - **CLI Adapter (`src/optim/streaming_vos_adapters.py`)**:
+     ```bash
+     python -m src.optim.streaming_vos_adapters \
+       --ckpt best.ckpt --all-5ds \
+       --datasets mose_dev_unseen ytvos19_dev_unseen mose_unseen_long100 \
+       --out-json eval_streaming.json   # add --tta-hflip for H-Flip TTA
+     ```
+2. **Wave-23 Chunk-Carry TBPTT (`clip_len=16, tbptt_chunk_len=8`) & Long-Horizon Augmentations**:
+   - Carries detached recurrent memory across sequential `T=8` chunks (`ChunkCarryState` / `carry_state` / `return_carry` in `src/models/base_vos.py` & `src/models/distill_vos_models.py`, `--tbptt-chunk-len 8` in `src/train_distill.py`) — fits `T=16` (`8+8`) in **`74.6 GB` VRAM** on 96 GB Blackwell (`<82 GB`) with **`0` extra `torch.compile` graphs**!
+   - Adds Wave-23 next-gen augmentations (`src/data/vos_dataset.py`, `tests/test_wave23_aug.py`): `occluder_sweep_prob`, `copy_paste_peer_scale_prob`, and `temporal_boomerang_prob`.
+   - Adds `--periodic-full-eval-every-sec` (`7200s` in `orchestrator/wave_r23_scale12h.yaml`) for long-horizon 12h+ runs with `0` post-eval recompiles.
+
 ---
 
 ## 3. Dead-Ends & Trade-Offs to Skip at 400M+
@@ -98,16 +115,16 @@ See `OPTIMIZATION_REPORT.md`, `supply_chain/SUPPLY_CHAIN_AUDIT.md`, `src/securit
 
 ## 5. Directory Map
 
-- `src/models/` — All **41** ~128M video-native architectures (`distill_vos_models.py`, `video_backbones.py`, `st_blocks.py`, `temporal_mem_attn.py`, `components.py`, `base_vos.py`) + benchmarks (`bench_models*.json` incl. `bench_models_wave22.json`).
-- `src/optim/` — Hybrid GPU `Muon` (`muon.py`), `MultiEMA` + `hexa_swa` (`ema.py`), GPU `F.conv2d` evaluator + H-Flip/Multi-Scale TTA (`eval_utils.py`), Weight-Space `Model Soup` (`model_soup.py`), Cross-Arch Ensemble (`ensemble_eval.py`), leak-free selection proxy (`selection_proxy.py`), Wave-12–22 tests (`test_wave22_distill.py`).
+- `src/models/` — All **41** ~128M video-native architectures (`distill_vos_models.py`, `video_backbones.py`, `st_blocks.py`, `temporal_mem_attn.py`, `components.py`, `base_vos.py` with Wave-23 Chunk-Carry TBPTT) + benchmarks (`bench_models*.json` incl. `bench_models_wave22.json`).
+- `src/optim/` — Hybrid GPU `Muon` (`muon.py`), `MultiEMA` + `hexa_swa` (`ema.py`), **standalone model-agnostic streaming evaluator (`streaming_vos_eval.py`) & CLI adapters (`streaming_vos_adapters.py`)**, GPU `F.conv2d` evaluator + H-Flip/Multi-Scale TTA (`eval_utils.py`), Weight-Space `Model Soup` (`model_soup.py`), Cross-Arch Ensemble (`ensemble_eval.py`), leak-free selection proxy (`selection_proxy.py`), Wave-12–23 tests (`test_wave22_distill.py`, `test_wave23_distill.py`).
 - `src/losses/` — Multi-scale `s8+s16` Feature KD + Temporal-Delta + Affinity + Empty-Frame Calibration + `pred_iou`/`pred_occ`/`L_dist` + Multi-Mask WTA + Hard GT VOS (`distill_loss.py`) + persistent EMA-teacher H-Flip consistency (`consistency.py`).
 - `src/teacher/` — Hardened offline `SAM-2.1 Large` (`teacher_wrapper.py`) & `DINOv2-Large` (`dinov2_teacher.py`) wrappers (pinned 40-char SHA, `use_safetensors=True`, `trust_remote_code=False`).
-- `src/data/` — Video clip dataset with Wave-22 4-pillar augmentations (`vos_dataset.py`), zero-data-leakage forensic gate (`leakage_audit.py`), hardened manifest builders (`build_trainv2_manifests.py`, `check_autolabel_updates.py`), safe tar reader (`tar_vos_reader.py`).
+- `src/data/` — Video clip dataset with Wave-22/23 augmentations (`vos_dataset.py`), zero-data-leakage forensic gate (`leakage_audit.py`), hardened manifest builders (`build_trainv2_manifests.py`, `check_autolabel_updates.py`), safe tar reader (`tar_vos_reader.py`).
 - `src/security.py` — `safe_torch_load(weights_only=True)`, `resolve_pinned_hf_revision`, and offline-enforcement guards.
-- `src/train_distill.py` — Full wall-clock DDP distillation, `--teacher none` pure from-scratch, Differential LR, `--save-ema-soup-candidates`, persistent EMA consistency, & multi-dataset selection proxy trainer.
+- `src/train_distill.py` — Full wall-clock DDP distillation, `--teacher none` pure from-scratch, Wave-23 Chunk-Carry TBPTT (`--tbptt-chunk-len`), `--periodic-full-eval-every-sec`, Differential LR, `--save-ema-soup-candidates`, persistent EMA consistency, & multi-dataset selection proxy trainer.
 - `configs/` — `base_distill.yaml` + all **41** per-architecture configs.
-- `orchestrator/` — 6-host/16-GPU slot launcher (`launch_distill.py`), hardened env builder (`env_distill.py`), auto-reporter (`report_distill.py`), and all wave manifests (`wave_r1.yaml` – `wave_r22.yaml`).
+- `orchestrator/` — 6-host/16-GPU slot launcher (`launch_distill.py`), hardened env builder (`env_distill.py`), auto-reporter (`report_distill.py`), and all wave manifests (`wave_r1.yaml` – `wave_r22.yaml`, `wave_r23_scale12h.yaml`, `wave_r23_partb.yaml`).
 - `supply_chain/` — Full 6-host SBOM audit (`SUPPLY_CHAIN_AUDIT.md`), immutable lockfiles (`requirements-lock.txt`, `requirements-direct.txt`, `requirements-lock-foureyes-extras.txt`, `requirements-local-wheels-hashed.txt`, `hf_models_lock.json`, `pth_allowlist.json`), and offline wheelhouse builder (`scripts/build_wheelhouse_lock.sh`).
-- `tests/` — Full GPU architecture & stability suite (`test_models_128m.py`), Wave-22 augmentation suite (`test_wave22_aug.py`), zero-data-leakage gate suite (`test_zero_data_leakage.py`), and supply-chain hygiene suite (`test_supply_chain_hygiene.py`).
+- `tests/` — Full GPU architecture & stability suite (`test_models_128m.py`), Wave-22/23 augmentation suites (`test_wave22_aug.py`, `test_wave23_aug.py`), zero-data-leakage gate suite (`test_zero_data_leakage.py`), and supply-chain hygiene suite (`test_supply_chain_hygiene.py`).
 - `reports/` — **`AUGMENTATION_FINDINGS.md`** (audited 100% 0-leak 1-var augmentation guide), **`LEAKAGE_AUDIT_REPORT.md`** + **`mose_duplicate_clusters.json`** (`2,474`-clip MOSE/MOSEv2 cluster map), auto-generated **156-run** leaderboard (`DISTILL_REPORT.md`, 41/41 archs), cumulative R1–R22 research log (`RESEARCH_LOG.md`), and `bench_models_wave22.json`.
 - Top-level technical reports: `ARCHITECTURE_MATRIX.md`, `OPTIMIZATION_REPORT.md`, `TEACHER_REPORT.md`, `AUTOLABEL_DATA.md`.

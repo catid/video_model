@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+import dataclasses
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -78,12 +80,213 @@ def tensor_tree_nbytes(obj: Any) -> int:
     return 0
 
 
+def detach_state_tree(obj: Any) -> Any:
+    """Recursively detach every tensor leaf in a nested dataclass/tuple/list/dict state tree."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach()
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return obj.__class__(**{f.name: detach_state_tree(getattr(obj, f.name)) for f in dataclasses.fields(obj)})
+    if isinstance(obj, tuple):
+        return tuple(detach_state_tree(x) for x in obj)
+    if isinstance(obj, list):
+        return [detach_state_tree(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: detach_state_tree(v) for k, v in obj.items()}
+    return obj
+
+
+def move_state_tree_device(obj: Any, device: Union[torch.device, str]) -> Any:
+    """Recursively move every tensor leaf in a state tree to `device`, preserving exact per-tensor dtypes."""
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device=device)
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return obj.__class__(
+            **{f.name: move_state_tree_device(getattr(obj, f.name), device) for f in dataclasses.fields(obj)}
+        )
+    if isinstance(obj, tuple):
+        return tuple(move_state_tree_device(x, device) for x in obj)
+    if isinstance(obj, list):
+        return [move_state_tree_device(x, device) for x in obj]
+    if isinstance(obj, dict):
+        return {k: move_state_tree_device(v, device) for k, v in obj.items()}
+    return obj
+
+
+def _first_tensor_device(obj: Any) -> Optional[torch.device]:
+    if isinstance(obj, torch.Tensor):
+        return obj.device
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        for f in dataclasses.fields(obj):
+            dev = _first_tensor_device(getattr(obj, f.name))
+            if dev is not None:
+                return dev
+    elif isinstance(obj, (tuple, list)):
+        for x in obj:
+            dev = _first_tensor_device(x)
+            if dev is not None:
+                return dev
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            dev = _first_tensor_device(v)
+            if dev is not None:
+                return dev
+    return None
+
+
+@dataclass
+class ChunkCarryState:
+    """Fixed-shape, strictly detached propagator state carried across truncated-BPTT chunks (`T=8+8`, `8+8+8`).
+
+    Semantics (`carry_mode="memory_only"`):
+      - Carries the complete causal propagator state (`mem_state` [prompt + FIFO + `has_seen` + step], `corr_state`
+        [anchor/prev/prev_vis/`prev_prob_s8`/DiscMF fast weights], `ptr_state` [`ObjPtrBank`], `fifo_qual`
+        [`QualityRankedFIFO`], and `s8_state` [`LocalCorrS8State` / `MemS8BankState` `mems8` ring]).
+      - Backbone temporal mixers (`HyenaND`, `G_st`, `A_asym`) run per chunk on identical `(B, T_chunk, ...)` shapes
+        so all regionally-compiled backbone/neck/encoder/decoder modules keep exact single-signature graphs (`0` extra
+        compile breaks/recompiles).
+      - All carried tensor leaves are strictly detached (`requires_grad=False`, `grad_fn=None`) before returning from
+        `forward_clip(..., return_carry=True)` so DDP autograd hooks never retain cross-chunk graphs.
+    """
+
+    prop_state: Any
+    batch_size: int
+    num_objects: int
+    out_hw: Tuple[int, int]
+    arch_name: str
+    frame_offset: int
+    carry_mode: str = "memory_only"
+
+    def detach(self) -> "ChunkCarryState":
+        """Return a shallow-rebuilt `ChunkCarryState` with every carried tensor leaf strictly detached."""
+        return ChunkCarryState(
+            prop_state=detach_state_tree(self.prop_state),
+            batch_size=self.batch_size,
+            num_objects=self.num_objects,
+            out_hw=self.out_hw,
+            arch_name=self.arch_name,
+            frame_offset=self.frame_offset,
+            carry_mode=self.carry_mode,
+        )
+
+    def to(self, device: Union[torch.device, str]) -> "ChunkCarryState":
+        """Move every carried tensor leaf to `device` while preserving exact per-tensor dtypes."""
+        return ChunkCarryState(
+            prop_state=move_state_tree_device(self.prop_state, device),
+            batch_size=self.batch_size,
+            num_objects=self.num_objects,
+            out_hw=self.out_hw,
+            arch_name=self.arch_name,
+            frame_offset=self.frame_offset,
+            carry_mode=self.carry_mode,
+        )
+
+    def nbytes(self) -> int:
+        """Total byte footprint of all carried tensor leaves (for O(1) memory-drift checks)."""
+        return tensor_tree_nbytes(self.prop_state)
+
+
 class BaseDistillVOS(nn.Module):
-    """Uniform interface for all 6 ~128M video-native HyenaND + Full Attention VOS models."""
+    """Uniform interface for all ~128M video-native HyenaND + Full Attention VOS models."""
 
     supports_streaming: bool = True
+    supports_carry_state: bool = False
     arch_name: str = "base"
     student_feature_dims: Tuple[int, int, int] = (128, 256, 256)
+
+    def _validate_carry_state(
+        self,
+        carry_state: ChunkCarryState,
+        batch_size: int,
+        num_objects: int,
+        out_hw: Tuple[int, int],
+        device: Optional[torch.device] = None,
+    ) -> Any:
+        """Validate `ChunkCarryState` contract & return its strictly detached propagator state."""
+        if not isinstance(carry_state, ChunkCarryState):
+            raise TypeError(f"carry_state must be a ChunkCarryState or None, got {type(carry_state).__name__}")
+        if carry_state.carry_mode != "memory_only":
+            raise ValueError(f"Unsupported carry_mode={carry_state.carry_mode!r}; expected 'memory_only'")
+        if carry_state.arch_name != self.arch_name:
+            raise ValueError(
+                f"carry_state arch mismatch: carry has {carry_state.arch_name!r}, model is {self.arch_name!r}"
+            )
+        if (carry_state.batch_size, carry_state.num_objects, carry_state.out_hw) != (
+            batch_size,
+            num_objects,
+            out_hw,
+        ):
+            raise ValueError(
+                f"carry_state shape mismatch: carry has (B={carry_state.batch_size}, K={carry_state.num_objects}, "
+                f"HW={carry_state.out_hw}), got (B={batch_size}, K={num_objects}, HW={out_hw})"
+            )
+        if device is not None:
+            st_dev = _first_tensor_device(carry_state.prop_state)
+            if st_dev is not None and st_dev != device:
+                raise ValueError(f"carry_state device mismatch: carry is on {st_dev}, frames on {device}")
+        return detach_state_tree(carry_state.prop_state)
+
+    def _pack_carry_state(
+        self,
+        prop_state: Any,
+        batch_size: int,
+        num_objects: int,
+        out_hw: Tuple[int, int],
+        prev_carry: Optional[ChunkCarryState],
+        chunk_t: int,
+    ) -> ChunkCarryState:
+        """Wrap and strictly detach the end-of-chunk propagator state into a `ChunkCarryState`."""
+        prev_offset = prev_carry.frame_offset if prev_carry is not None else 0
+        return ChunkCarryState(
+            prop_state=detach_state_tree(prop_state),
+            batch_size=int(batch_size),
+            num_objects=int(num_objects),
+            out_hw=(int(out_hw[0]), int(out_hw[1])),
+            arch_name=self.arch_name,
+            frame_offset=int(prev_offset) + int(chunk_t),
+            carry_mode="memory_only",
+        )
+
+    def _apply_tbptt_zero_anchor(self, out: Dict[str, Any]) -> None:
+        """Fix W23-CARBON-2: O(1) `[0]`-element zero-anchor ensuring 0 unused DDP params on any TBPTT chunk.
+
+        On pre-entry chunks (`first_t >= tbptt_chunk_len`, no prompted/seen objects yet) or strided final chunks
+        (`mem_update_stride >= tbptt_chunk_len`), conditional memory-write/quality/aux branches may not connect to
+        `loss`. Attaching an exact `+0.0` scalar anchor over `out` aux tensors and conditional memory/encoder/decoder
+        parameters onto both `out["logits"]` and `out["obj_logits"]` guarantees `0` unused parameters for
+        `DDP(find_unused_parameters=False)` with exact `0.00e+00` numerical effect.
+        """
+        logits = out["logits"]
+        obj_logits = out["obj_logits"]
+        z = logits.new_zeros((), dtype=torch.float32)
+        for key in (
+            "logits",
+            "obj_logits",
+            "aux_logits_8",
+            "coarse_logits",
+            "pred_iou",
+            "pred_occ",
+            "disc_s16_feats",
+            "multimask_logits",
+            "multimask_iou",
+            "mem_feat_16",
+        ):
+            t = out.get(key)
+            if isinstance(t, torch.Tensor) and t.requires_grad and t.numel() > 0:
+                z = z + t.reshape(-1)[0].float() * 0.0
+        seen_ptrs = set()
+        for sub in (
+            getattr(self, "mask_encoder", None),
+            getattr(self, "propagator", None),
+            getattr(self, "mask_decoder", None),
+        ):
+            if sub is not None:
+                for p in sub.parameters():
+                    pid = id(p)
+                    if pid not in seen_ptrs and p.requires_grad and p.numel() > 0:
+                        seen_ptrs.add(pid)
+                        z = z + p.reshape(-1)[0].float() * 0.0
+        out["logits"] = logits + z.to(dtype=logits.dtype)
+        out["obj_logits"] = obj_logits + z.to(dtype=obj_logits.dtype)
 
     def forward_features_only(self, frames: torch.Tensor) -> Dict[str, torch.Tensor]:
         """Extract multi-scale spatio-temporal video features `{feat_4, feat_8, feat_16}`.
@@ -103,8 +306,10 @@ class BaseDistillVOS(nn.Module):
         return_features: bool = True,
         return_mem_features: bool = False,
         mem_update_stride: int = 1,
-    ) -> Dict[str, torch.Tensor]:
-        """Process a video clip [B, T, 3, H, W] and return logits, obj_logits, aux, and features."""
+        carry_state: Optional[ChunkCarryState] = None,
+        return_carry: bool = False,
+    ) -> Dict[str, Any]:
+        """Process a video clip [B, T, 3, H, W] and return logits, obj_logits, aux, features, and optional carry."""
         raise NotImplementedError
 
     def forward(
@@ -117,7 +322,9 @@ class BaseDistillVOS(nn.Module):
         return_features: bool = True,
         return_mem_features: bool = False,
         mem_update_stride: int = 1,
-    ) -> Dict[str, torch.Tensor]:
+        carry_state: Optional[ChunkCarryState] = None,
+        return_carry: bool = False,
+    ) -> Dict[str, Any]:
         return self.forward_clip(
             frames=frames,
             prompt_masks=prompt_masks,
@@ -127,6 +334,8 @@ class BaseDistillVOS(nn.Module):
             return_features=return_features,
             return_mem_features=return_mem_features,
             mem_update_stride=mem_update_stride,
+            carry_state=carry_state,
+            return_carry=return_carry,
         )
 
     def init_streaming_state(

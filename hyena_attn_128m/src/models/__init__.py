@@ -3,7 +3,10 @@
 from .base_vos import (
     NEG_INF_LOGIT,
     BaseDistillVOS,
+    ChunkCarryState,
     compute_other_masks,
+    detach_state_tree,
+    move_state_tree_device,
     soft_aggregate_logits,
     tensor_tree_nbytes,
 )
@@ -111,6 +114,7 @@ __all__ = [
     "STUDENT_FEATURE_DIMS",
     "NEG_INF_LOGIT",
     "BaseDistillVOS",
+    "ChunkCarryState",
     "CausalVideoDistillVOS",
     "CausalVideoVOSState",
     "Windowed3DVideoDistillVOS",
@@ -171,5 +175,7 @@ __all__ = [
     "build_distill_vos_model",
     "soft_aggregate_logits",
     "compute_other_masks",
+    "detach_state_tree",
+    "move_state_tree_device",
     "tensor_tree_nbytes",
 ]

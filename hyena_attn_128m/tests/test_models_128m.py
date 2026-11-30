@@ -7616,3 +7616,469 @@ def test_stability_m_qual1_pure_attenuation_opens_gate_positive():
         assert head.mem_qual_gate.grad is not None and head.mem_qual_gate.grad.item() < 0.0, (
             f"theta={init_theta}: expected negative grad to open mem_qual_gate > 0, got {head.mem_qual_gate.grad}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Wave-23 Chunk-Carry / Truncated-BPTT (`T=8+8`, `8+8+8`) model tests
+# ---------------------------------------------------------------------------
+
+
+def _iter_all_carry_tensors(obj):
+    import dataclasses as _dc
+
+    if isinstance(obj, torch.Tensor):
+        yield obj
+    elif _dc.is_dataclass(obj) and not isinstance(obj, type):
+        for f in _dc.fields(obj):
+            yield from _iter_all_carry_tensors(getattr(obj, f.name))
+    elif isinstance(obj, (tuple, list)):
+        for x in obj:
+            yield from _iter_all_carry_tensors(x)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _iter_all_carry_tensors(v)
+
+
+def _clone_state_tree(obj):
+    import dataclasses as _dc
+
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().clone()
+    if _dc.is_dataclass(obj) and not isinstance(obj, type):
+        return obj.__class__(**{f.name: _clone_state_tree(getattr(obj, f.name)) for f in _dc.fields(obj)})
+    if isinstance(obj, tuple):
+        return tuple(_clone_state_tree(x) for x in obj)
+    if isinstance(obj, list):
+        return [_clone_state_tree(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _clone_state_tree(v) for k, v in obj.items()}
+    return obj
+
+
+def _max_diff_state_tree(a, b) -> float:
+    import dataclasses as _dc
+
+    if isinstance(a, torch.Tensor):
+        if a.dtype == torch.bool:
+            return 0.0 if torch.equal(a, b) else 1.0
+        return float((a.float() - b.float()).abs().max().item()) if a.numel() > 0 else 0.0
+    if _dc.is_dataclass(a) and not isinstance(a, type):
+        return max((_max_diff_state_tree(getattr(a, f.name), getattr(b, f.name)) for f in _dc.fields(a)), default=0.0)
+    if isinstance(a, (tuple, list)):
+        return max((_max_diff_state_tree(x, y) for x, y in zip(a, b)), default=0.0)
+    if isinstance(a, dict):
+        return max((_max_diff_state_tree(a[k], b[k]) for k in a), default=0.0)
+    return 0.0 if a == b else 1.0
+
+
+def test_wave23_chunk_carry_capability_and_chunk0_bit_exact_parity():
+    """Wave-23 Gate: all 41 archs expose carry_state API; Chunk 0 (carry=None) is bit-identical to legacy forward_clip."""
+    import inspect
+    from src.models import (
+        BaseDistillVOS,
+        CausalVideoDistillVOS,
+        ChunkCarryState,
+        SUPPORTED_DISTILL_ARCH_NAMES,
+        Windowed3DVideoDistillVOS,
+    )
+
+    assert BaseDistillVOS.supports_carry_state is False
+    assert CausalVideoDistillVOS.supports_carry_state is True
+    assert Windowed3DVideoDistillVOS.supports_carry_state is True
+    for cls in (BaseDistillVOS, CausalVideoDistillVOS, Windowed3DVideoDistillVOS):
+        for fn in (cls.forward, cls.forward_clip):
+            params = inspect.signature(fn).parameters
+            assert "carry_state" in params and params["carry_state"].default is None
+            assert "return_carry" in params and params["return_carry"].default is False
+
+    # Verify representative architectures across EVERY propagator/wrapper family (incl. Windowed3D + Wave-22 mems8)
+    rep_archs = (
+        "vid_vit5_s8_sprint_mems8_128m",
+        "vid_vit5_s8_sprint_s8corr_128m",
+        "vid_vit5_s8_sprint_ms8film_128m",
+        "vid_vit5_s8heavy_sprint_128m",
+        "vid_hgha_s8corr_128m",
+        "vid_vit5_s8_sprint_ps4_memv3_128m",
+        "vid_vit5_s8_sprint_multimask_128m",
+        "vid_vit5_s8_sprint_memiou_128m",
+        "vid_vit5_s8_sprint_objptr_128m",
+        "vid_vit5_s8_sprint_discmf_128m",
+        "vid_hhha_corr16_128m",
+        "vid_hhha_memv2_128m",
+        "vid_hhaa_3d_native_128m",
+    )
+    assert len(SUPPORTED_DISTILL_ARCH_NAMES) == 41
+    b, t, k, h, w = 2, 3, 2, 64, 96
+    torch.manual_seed(2301)
+    frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+    pm = torch.zeros(b, t, k, h, w, device=DEVICE)
+    pm[:, 0, 0, 8:28, 12:40] = 1.0
+    pm[:, 0, 1, 30:56, 48:84] = 1.0
+    hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+    hp[:, 0, :] = True
+    valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+    for arch in rep_archs:
+        torch.manual_seed(2302)
+        m = build_distill_vos_model(arch, ref_hw=(h, w), ref_t=t, window_t=t).to(DEVICE).eval()
+        assert m.supports_carry_state is True
+        with torch.no_grad():
+            out_legacy = m(frames, pm, hp, valid_objects=valid, return_aux=True, return_features=True)
+            out_carry = m(
+                frames, pm, hp, valid_objects=valid, return_aux=True, return_features=True,
+                carry_state=None, return_carry=True,
+            )
+        assert "carry_state" not in out_legacy
+        assert isinstance(out_carry["carry_state"], ChunkCarryState)
+        assert out_carry["carry_state"].carry_mode == "memory_only"
+        assert out_carry["carry_state"].frame_offset == t
+        assert out_carry["carry_state"].nbytes() > 0
+        for key, v_leg in out_legacy.items():
+            assert (v_leg.float() - out_carry[key].float()).abs().max().item() == 0.0, f"{arch} key={key} chunk0 drift"
+        del m
+    gc.collect()
+
+
+def test_wave23_chunk_carry_fixed_feature_multichunk_parity_zero_mutation_and_validation():
+    """Wave-23 Gate: fixed-feature T=4+4+4 == unchunked T=12 (0.00e+00), 0B carry drift, 0 mutation, strict validation."""
+    from src.models import ChunkCarryState
+
+    rep_archs = (
+        "vid_vit5_s8_sprint_mems8_128m",
+        "vid_vit5_s8_sprint_s8corr_128m",
+        "vid_hgha_s8corr_128m",
+        "vid_vit5_s8_sprint_multimask_128m",
+        "vid_hhaa_3d_native_128m",
+    )
+    b, tc, n_chunks, k, h, w = 2, 4, 3, 2, 64, 96
+    t_tot = tc * n_chunks
+    torch.manual_seed(2303)
+    frames = torch.randn(b, t_tot, 3, h, w, device=DEVICE)
+    pm = torch.zeros(b, t_tot, k, h, w, device=DEVICE)
+    pm[:, 0, 0, 8:28, 12:40] = 1.0
+    pm[:, 5, 1, 30:56, 48:84] = 1.0  # Obj 1 enters mid-video inside Chunk 1!
+    hp = torch.zeros(b, t_tot, k, device=DEVICE, dtype=torch.bool)
+    hp[:, 0, 0] = True
+    hp[:, 5, 1] = True
+    valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+    for arch in rep_archs:
+        torch.manual_seed(2304)
+        m = build_distill_vos_model(arch, ref_hw=(h, w), ref_t=tc, window_t=tc).to(DEVICE).eval()
+        with torch.no_grad():
+            for name, p in m.named_parameters():
+                if "gamma" in name or "gate" in name:
+                    p.fill_(0.25)
+            f16, p8, p4 = m.feature_encoder.forward_clip(frames)
+            # Patch feature_encoder to slice precomputed features so backbone stays identical across T=12 vs T=4+4+4
+            for stride, ret_aux in ((1, True), (2, True), (1, False)):
+                orig_fe = m.feature_encoder.forward_clip
+                try:
+                    m.feature_encoder.forward_clip = lambda _fr, _f16=f16, _p8=p8, _p4=p4: (_f16, _p8, _p4)
+                    full = m(frames, pm, hp, valid_objects=valid, return_aux=ret_aux, return_features=False, mem_update_stride=stride)
+
+                    carry: Optional[ChunkCarryState] = None
+                    c_logits = []
+                    nbytes_seq = []
+                    for ci in range(n_chunks):
+                        s, e = ci * tc, (ci + 1) * tc
+                        m.feature_encoder.forward_clip = (
+                            lambda _fr, _s=s, _e=e, _f16=f16, _p8=p8, _p4=p4: (_f16[:, _s:_e], _p8[:, _s:_e], _p4[:, _s:_e])
+                        )
+                        carry_snap = _clone_state_tree(carry.prop_state) if carry is not None else None
+                        co = m(
+                            frames[:, s:e], pm[:, s:e], hp[:, s:e], valid_objects=valid,
+                            return_aux=ret_aux, return_features=False, mem_update_stride=stride,
+                            carry_state=carry, return_carry=True,
+                        )
+                        if carry is not None and carry_snap is not None:
+                            assert _max_diff_state_tree(carry.prop_state, carry_snap) == 0.0, f"{arch} mutated input carry!"
+                        carry = co["carry_state"]
+                        assert carry.frame_offset == e
+                        nbytes_seq.append(carry.nbytes())
+                        c_logits.append(co["logits"])
+                finally:
+                    m.feature_encoder.forward_clip = orig_fe
+
+                cat_logits = torch.cat(c_logits, dim=1)
+                assert (cat_logits.float() - full["logits"].float()).abs().max().item() == 0.0, (
+                    f"{arch} stride={stride} aux={ret_aux} T=4+4+4 != T=12"
+                )
+                assert len(set(nbytes_seq)) == 1, f"{arch} carry byte drift across chunks: {nbytes_seq}"
+
+        # Strict validation checks (type / arch / shape / carry_mode)
+        assert carry is not None
+        with pytest.raises(TypeError):
+            m(frames[:, :tc], pm[:, :tc], hp[:, :tc], carry_state={"bad": True})  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            bad_arch = ChunkCarryState(carry.prop_state, b, k, (h, w), "wrong_arch", tc)
+            m(frames[:, :tc], pm[:, :tc], hp[:, :tc], carry_state=bad_arch)
+        with pytest.raises(ValueError):
+            bad_k = ChunkCarryState(carry.prop_state, b, k + 1, (h, w), arch, tc)
+            m(frames[:, :tc], pm[:, :tc], hp[:, :tc], carry_state=bad_k)
+        with pytest.raises(ValueError):
+            bad_mode = ChunkCarryState(carry.prop_state, b, k, (h, w), arch, tc, carry_mode="bad")
+            m(frames[:, :tc], pm[:, :tc], hp[:, :tc], carry_state=bad_mode)
+        # `.to(device)` preserves exact dtypes
+        moved = carry.to(torch.device("cpu"))
+        for t_a, t_b in zip(_iter_all_carry_tensors(carry.prop_state), _iter_all_carry_tensors(moved.prop_state)):
+            assert t_a.dtype == t_b.dtype and t_b.device.type == "cpu"
+        del m
+    gc.collect()
+
+
+def test_wave23_chunk_carry_tbptt_autograd_isolation_zero_unused_grads_and_pad_invariance():
+    """Wave-23 Gate: TBPTT Chunk 0 -> detach -> Chunk 1 (has_prompt all False) has 0 cross-chunk grad leaks, 0 unused grads, exact pad invariance."""
+    b, tc, k, h, w = 2, 4, 3, 64, 96
+    torch.manual_seed(2305)
+    frames = torch.randn(b, 2 * tc, 3, h, w, device=DEVICE)
+    pm = torch.zeros(b, 2 * tc, k, h, w, device=DEVICE)
+    pm[:, 0, 0, 8:28, 12:40] = 1.0
+    pm[:, 0, 1, 30:56, 48:84] = 1.0
+    pm[:, 0, 2, 16:48, 24:64] = 1.0  # Slot 2 will be masked out via valid_objects[:, 2] = False
+    hp = torch.zeros(b, 2 * tc, k, device=DEVICE, dtype=torch.bool)
+    hp[:, 0, :] = True
+    valid = torch.tensor([[True, True, False], [True, True, False]], device=DEVICE)
+
+    for arch in ("vid_vit5_s8_sprint_mems8_128m", "vid_vit5_s8_sprint_s8corr_128m", "vid_hgha_s8corr_128m"):
+        torch.manual_seed(2306)
+        m = build_distill_vos_model(arch, ref_hw=(h, w), ref_t=tc, window_t=tc).to(DEVICE).train()
+        ac_dev = "cuda" if DEVICE.type == "cuda" else "cpu"
+
+        # Chunk 0 forward + backward (under bf16 autocast)
+        m.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=ac_dev, dtype=torch.bfloat16):
+            out0 = m(frames[:, :tc], pm[:, :tc], hp[:, :tc], valid_objects=valid, return_aux=True, return_carry=True)
+            loss0 = (
+                out0["logits"].float().square().mean()
+                + out0["aux_logits_8"].float().square().mean()
+                + out0["coarse_logits"].float().square().mean()
+                + out0["pred_iou"].float().square().mean()
+                + out0["pred_occ"].float().square().mean()
+            )
+        carry0 = out0["carry_state"]
+        # Verify EVERY tensor in carry0 is already strictly detached BEFORE backward
+        for t_leaf in _iter_all_carry_tensors(carry0.prop_state):
+            assert not t_leaf.requires_grad and t_leaf.grad_fn is None
+            assert torch.isfinite(t_leaf).all() if t_leaf.is_floating_point() else True
+        loss0.backward()
+        unused0 = [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None]
+        assert unused0 == [], f"{arch} Chunk 0 unused params: {unused0}"
+        del out0, loss0  # Free Chunk 0 autograd graph completely before Chunk 1!
+
+        # Chunk 1 ALONE (has_prompt == ALL FALSE) forward + backward -> must NOT touch Chunk 0 graph & must have 0 unused grads!
+        m.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type=ac_dev, dtype=torch.bfloat16):
+            out1 = m(
+                frames[:, tc:], pm[:, tc:], hp[:, tc:], valid_objects=valid,
+                return_aux=True, carry_state=carry0, return_carry=True,
+            )
+            loss1 = (
+                out1["logits"].float().square().mean()
+                + out1["aux_logits_8"].float().square().mean()
+                + out1["coarse_logits"].float().square().mean()
+                + out1["pred_iou"].float().square().mean()
+                + out1["pred_occ"].float().square().mean()
+            )
+        carry1 = out1["carry_state"]
+        assert carry1.frame_offset == 2 * tc and carry1.nbytes() == carry0.nbytes()
+        for t_leaf in _iter_all_carry_tensors(carry1.prop_state):
+            assert not t_leaf.requires_grad and t_leaf.grad_fn is None
+        loss1.backward()
+        unused1 = [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None]
+        assert unused1 == [], f"{arch} Chunk 1 (no-prompt) unused params: {unused1}"
+        nonfin1 = [n for n, p in m.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()]
+        assert nonfin1 == [], f"{arch} Chunk 1 non-finite grads: {nonfin1}"
+
+        # Padded-object invariance across Chunk 0 -> Chunk 1 in eval mode (disturbing slot 2 prompt must have 0.0 effect on slots 0,1)
+        m.eval()
+        pm_alt = pm.clone()
+        pm_alt[:, 0, 2] = 0.0
+        with torch.no_grad():
+            o0_a = m(frames[:, :tc], pm[:, :tc], hp[:, :tc], valid_objects=valid, return_aux=False, return_carry=True)
+            o1_a = m(frames[:, tc:], pm[:, tc:], hp[:, tc:], valid_objects=valid, return_aux=False, carry_state=o0_a["carry_state"])
+            o0_b = m(frames[:, :tc], pm_alt[:, :tc], hp[:, :tc], valid_objects=valid, return_aux=False, return_carry=True)
+            o1_b = m(frames[:, tc:], pm_alt[:, tc:], hp[:, tc:], valid_objects=valid, return_aux=False, carry_state=o0_b["carry_state"])
+        assert (o1_a["logits"][:, :, :3] - o1_b["logits"][:, :, :3]).abs().max().item() == 0.0
+        del m
+    gc.collect()
+
+
+def _w23_carbon2_ddp_worker(rank: int, world_size: int, port: int, err_queue) -> None:
+    import datetime
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel as DDP
+    from src.models.video_backbones import VideoViT5ConvStemBackbone
+    from src.models.components import HybridStemFPNNeck, CompAwareMaskValueEncoder, PS4xMemS8MaskDecoder
+    from src.models.temporal_mem_attn import MemoryBankAttentionPropagatorMemS8
+    from src.models.distill_vos_models import CausalVideoDistillVOS
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        torch.manual_seed(2310)
+        bb = VideoViT5ConvStemBackbone(
+            stem_dims=(16, 32), dim=64, depth=2, num_heads=2, num_registers=4,
+            block_pattern=("H_st", "A_asym"), mlp_ratio=2.0, stem_mlp_ratio=2.0,
+            window_t=4, fft_backend="torch_fft", ref_hw=(64, 96), ref_t=4,
+            use_swiglu=True, stage8_pattern=("H_st",), stage8_num_heads=2,
+        )
+        neck = HybridStemFPNNeck(in_channels=(16, 32, 64), mem_dim=64, p8_dim=64, p4_dim=32)
+        m = CausalVideoDistillVOS(
+            arch_name="vid_vit5_s8_sprint_mems8_128m", backbone=bb, neck=neck, mem_dim=64, p8_dim=64, p4_dim=32
+        )
+        m.mask_encoder = CompAwareMaskValueEncoder(mem_dim=64, comp_f16_dim=8, comp_hidden=16)
+        m.mask_decoder = PS4xMemS8MaskDecoder(
+            mem_dim=64, p8_dim=64, p4_dim=32, proto8_dim=16, proto4_dim=16, unc_dim=16, ps4_dim=16,
+            s8_corr_hidden=16, mems8_hidden=16,
+        )
+        m.propagator = MemoryBankAttentionPropagatorMemS8(
+            mem_dim=64, num_layers=1, num_heads=2, max_recent_frames=3, num_object_slots=4,
+            corr_dim=16, disc_dim=16, p8_dim=64, corr_s8_dim=16, num_s8_mem_frames=3,
+        )
+        m.train()
+        ddp_m = DDP(m, find_unused_parameters=False, static_graph=False)
+        b, t_tot, tc, k, h, w = 1, 8, 4, 2, 64, 96
+        torch.manual_seed(2311 + rank)
+        frames = torch.randn(b, t_tot, 3, h, w)
+        pm = torch.zeros(b, t_tot, k, h, w)
+        pm[:, 0, 0, 8:28, 12:40] = 1.0
+        hp = torch.zeros(b, t_tot, k, dtype=torch.bool)
+        hp[:, 0, 0] = True
+        vo = torch.tensor([[True, False]])
+        for _ in range(2):
+            m.zero_grad(set_to_none=True)
+            carry = None
+            for ci in range(2):
+                s, e = ci * tc, (ci + 1) * tc
+                is_last = ci == 1
+                ctx = ddp_m.no_sync() if not is_last else torch.enable_grad()
+                with ctx:
+                    out = ddp_m(
+                        frames[:, s:e], pm[:, s:e], hp[:, s:e], valid_objects=vo,
+                        return_aux=True, return_features=False, mem_update_stride=8,
+                        carry_state=carry, return_carry=not is_last,
+                    )
+                    carry = out.pop("carry_state", None)
+                    # Supervise only `logits` (or `obj_logits`) to verify anchor works regardless of loss term
+                    loss = out["logits"].square().mean() * 0.5
+                    loss.backward()
+        if rank == 0:
+            err_queue.put("OK")
+    except Exception as exc:
+        if rank == 0:
+            err_queue.put(f"{type(exc).__name__}: {exc}")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_wave23_chunk_carry_w23_carbon2_preentry_strided_zero_unused_and_ddp():
+    """W23-CARBON-2: pre-entry chunk (first_t>=tc) & strided final chunk have 0 unused params & pass 2-rank gloo DDP."""
+    import socket
+    import torch.multiprocessing as mp
+    from src.losses.distill_loss import HardVOSLoss
+
+    hard = HardVOSLoss(
+        ce_weight=1.0, dice_weight=1.0, bce_weight=0.5, aux_weight=0.25,
+        aux_pass1_weight=0.2, iou_head_weight=0.1, occ_head_weight=0.1, warmup_steps=0,
+    )
+    b, tc, k, h, w = 1, 4, 2, 64, 96
+    torch.manual_seed(2308)
+    frames = torch.randn(b, tc, 3, h, w, device=DEVICE)
+    pm = torch.zeros(b, tc, k, h, w, device=DEVICE)
+    hp = torch.zeros(b, tc, k, device=DEVICE, dtype=torch.bool)  # Pre-entry chunk: NO prompts & NO seen objects!
+    vo = torch.tensor([[True, False]], device=DEVICE)
+    masks = torch.zeros(b, tc, h, w, device=DEVICE, dtype=torch.long)
+
+    for arch in ("vid_vit5_s8_sprint_mems8_128m", "vid_vit5_s8_sprint_s8corr_128m", "vid_hhaa_3d_native_128m"):
+        torch.manual_seed(2309)
+        m = build_distill_vos_model(arch, ref_hw=(h, w), ref_t=tc, window_t=tc).to(DEVICE).train()
+        # 1. Pre-entry Chunk 0 with HardVOSLoss (bt_mask.any()==False -> uses obj_logits.sum()*0.0) -> 0 unused params!
+        m.zero_grad(set_to_none=True)
+        out = m(frames, pm, hp, valid_objects=vo, return_aux=True, return_features=False, return_carry=True)
+        hard(out, masks, hp, valid_objects=vo)["loss"].backward()
+        unused = [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None]
+        assert unused == [], f"{arch} pre-entry chunk unused params ({len(unused)}): {unused[:10]}"
+
+        # 2. Verify train()-mode (with grad enabled!) Chunk-0 bit-exact 0.00e+00 parity with legacy forward_clip
+        torch.manual_seed(2312)
+        o_leg = m(frames, pm, hp, valid_objects=vo, return_aux=True, return_features=False)
+        torch.manual_seed(2312)
+        o_car = m(frames, pm, hp, valid_objects=vo, return_aux=True, return_features=False, return_carry=True)
+        assert (o_leg["logits"].detach() - o_car["logits"].detach()).abs().max().item() == 0.0
+        assert (o_leg["obj_logits"].detach() - o_car["obj_logits"].detach()).abs().max().item() == 0.0
+        del m
+    gc.collect()
+
+    # 3. 2-rank CPU gloo DDP(find_unused_parameters=False) with use_no_sync=True and mem_update_stride=8
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    mp.spawn(_w23_carbon2_ddp_worker, args=(2, port, q), nprocs=2, join=True)
+    res = q.get(timeout=10)
+    assert res == "OK", f"2-rank DDP strided TBPTT failed: {res}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Wave-23 regional-compile 0-recompile chunk-carry check")
+def test_wave23_chunk_carry_regional_compile_zero_recompiles_cuda():
+    """Wave-23 Blackwell Gate: regional compile incurs 0 steady-state recompiles across Chunk 0 -> Chunk 1 -> Chunk 2."""
+    from src.train_distill import DistillTrainWrapper, _apply_regional_compile, _get_dynamo_frame_count
+
+    b, tc, k, h, w = 2, 4, 2, 128, 192
+    for arch in ("vid_vit5_s8_sprint_mems8_128m", "vid_vit5_s8_sprint_s8corr_128m"):
+        m = None
+        try:
+            torch.manual_seed(2307)
+            torch._dynamo.reset()
+            m = build_distill_vos_model(arch, ref_hw=(h, w), ref_t=tc, window_t=tc).to(DEVICE).train()
+            wrapper = DistillTrainWrapper(m, projectors=None).to(DEVICE)
+            n_comp = _apply_regional_compile(wrapper, mode="default", fullgraph=False)
+            assert n_comp > 0
+            frames = torch.randn(b, 3 * tc, 3, h, w, device=DEVICE, dtype=torch.bfloat16)
+            pm = torch.zeros(b, 3 * tc, k, h, w, device=DEVICE, dtype=torch.bfloat16)
+            pm[:, 0, 0, 16:56, 24:80] = 1.0
+            pm[:, 0, 1, 64:112, 96:168] = 1.0
+            hp = torch.zeros(b, 3 * tc, k, device=DEVICE, dtype=torch.bool)
+            hp[:, 0, :] = True
+            valid = torch.ones(b, k, device=DEVICE, dtype=torch.bool)
+
+            # Warm up Chunk 0 + Chunk 1 once
+            for step_i in range(2):
+                carry = None
+                for ci in range(3):
+                    s, e = ci * tc, (ci + 1) * tc
+                    m.zero_grad(set_to_none=True)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        out = m(
+                            frames[:, s:e], pm[:, s:e], hp[:, s:e], valid_objects=valid,
+                            return_aux=True, carry_state=carry, return_carry=True,
+                        )
+                        loss = (
+                            out["logits"].float().square().mean()
+                            + out["aux_logits_8"].float().square().mean()
+                            + out["coarse_logits"].float().square().mean()
+                            + out["pred_iou"].float().square().mean()
+                            + out["pred_occ"].float().square().mean()
+                        )
+                    carry = out["carry_state"]
+                    loss.backward()
+                    unused = [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None]
+                    assert unused == [], f"{arch} step={step_i} chunk={ci} unused={unused}"
+                if step_i == 0:
+                    torch.cuda.synchronize(DEVICE)
+                    fc0 = _get_dynamo_frame_count()
+            torch.cuda.synchronize(DEVICE)
+            assert _get_dynamo_frame_count() == fc0, f"{arch} recompiled during steady-state chunk-carry!"
+        finally:
+            if m is not None:
+                del m
+            torch._dynamo.reset()
+            gc.collect()
+            torch.cuda.empty_cache()
