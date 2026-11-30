@@ -230,7 +230,7 @@ G9_LOSSV2_ARM8_600S = "g9_lossv2_arm8_chimera_600s"
 G9_LOSSV2_ARM9 = "g9_lossv2_arm9_chimera_640_emptyfloor"
 G9_LOSSV2_ARM10 = "g9_lossv2_arm10_chimera_5stage_t16_640"
 G9_LOSSV2_ARM11A = "g9_lossv2_arm11_chimera_gluon_empty25"
-G9_LOSSV2_ARM11B = "g9_lossv2_arm11b_chimera_2tap_gluon_empty25"
+G9_LOSSV2_ARM11B = "g9_lossv2_arm11b_chimera_2tap_clean"
 
 GEN9_STAGE4_640_CURRICULUM_NAME = "g9a8_4stage_10_25_50_15_640"
 GEN9_STAGE4_640_CURRICULUM = HorizonCurriculum(
@@ -779,14 +779,15 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
     ),
     G9_LOSSV2_ARM11B: Gen9LossV2ArmSpec(
         name=G9_LOSSV2_ARM11B,
-        short="g9_lossv2_arm11b_chimera_2tap_gluon_empty25",
+        short="g9_lossv2_arm11b_chimera_2tap_clean",
         preset="corrgdn2_2h2g4a_asym_mfbank_2tap_2048_l8",
         description=(
-            "Gen 9B Arm 11b (`#678` — Apples-to-Apples `walnut` `60.19%` `2-Tap + PtrBank` Super-Chimera + "
-            "S16 + Gluon `4c32638` + `empty_floor=0.25` `180s` Proof): exact Arm 11a recipe (`S16` full `2-Tap` "
-            "`1.84-1.89x` decoder + `4c32638` Gluon `sm_103` + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaEMA + "
-            "pure L_dist v2 + g9a_1 B1 p=0.40 + g9a_6/Q8 + `empty_max_logit 0.35 -> 0.25`, `occ_pos=0.75`, "
-            "`occ_brier=0.0`, `17/17` orig `GroupNorm`, `48/48` Tier-1, `1.0000x` ZeRO-1) on `2-Tap + PtrBank`!"
+            "Gen 9B Arm 11b (`#687` — Unconfounded 1-Var `walnut` `60.19%` `2-Tap + PtrBank` vs `PS4x + PtrBank` "
+            "Super-Chimera Showdown): EXACT `44.20%` Chimera Arm 8 (`7e19b23`: `use_gluon_sm103=False`, "
+            "`base_empty_max_logit_weight=0.30`, `empty_logit_cooldown_floor=None`, `occ_pos_weight=0.75`, "
+            "`occ_brier=0.0`, 4-stage `r7_4stage_15_25_45_15_fwd_interleave50`, full `S16` `2-Tap` `1.84-1.89x` "
+            "decoder `convnext=2, sobel_up2x=1` + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaEMA + pure L_dist v2 + "
+            "g9a_1 B1 p=0.40 + g9a_6/Q8, `17/17` orig `GroupNorm`, `48/48` Tier-1, `1.0000x` ZeRO-1) on `2-Tap + PtrBank`!"
         ),
         expected_gn=17,
         use_s16_decoder=True,
@@ -813,9 +814,9 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
         q8_aux_weight=0.15,
         q8_dist_weight=0.10,
         occ_pos_weight=0.75,
-        base_empty_max_logit_weight=0.35,
-        empty_logit_cooldown_floor=0.25,
-        use_gluon_sm103=True,
+        base_empty_max_logit_weight=0.30,
+        empty_logit_cooldown_floor=None,
+        use_gluon_sm103=False,
         model_kwargs=(("use_ptr_dist_bank", True), ("ptr_dist_k_fg", 4), ("ptr_dist_k_neg", 4)),
         expect_ps4x=False,
     ),
@@ -880,7 +881,7 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     G9_LOSSV2_ARM11A: G9_LOSSV2_ARM11A,
     "arm11b": G9_LOSSV2_ARM11B,
     "g9_lossv2_arm11b": G9_LOSSV2_ARM11B,
-    "chimera_2tap_gluon_empty25": G9_LOSSV2_ARM11B,
+    "chimera_2tap_clean": G9_LOSSV2_ARM11B,
     "2tap_chimera": G9_LOSSV2_ARM11B,
     G9_LOSSV2_ARM11B: G9_LOSSV2_ARM11B,
 }
@@ -4062,8 +4063,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "arm8_600s (Crown-Jewel 600s walnut-Horizon Super-Chimera Flagship w/ #798 Dynamic Horizon-Law WDs), "
             "arm9 (Super-Chimera 640^2 Stage-4 Polish + empty_max_logit floor 0.25 + occ_pos_weight=0.60), "
             "arm10 (P0 Law #4 Cure: 5-Stage 512_T16 -> 640_T8+512_T16 Super-Chimera + empty_floor=0.25, occ_pos=0.75), "
-            "arm11a (Arm 8 Chimera + 4c32638 Blackwell sm_103 Gluon + empty_floor=0.25 on PS4x), "
-            "arm11b (Arm 11a on walnut 60.19% 2-Tap + PtrBank decoder w/ full S16 2-Tap + Gluon + empty_floor=0.25), "
+            "arm11a (Arm 8 Chimera + 4c32638 Blackwell sm_103 Gluon + empty_floor=0.25 on PS4x; HOLD per c894017), "
+            "arm11b (Unconfounded 1-var Arm 8 Chimera on walnut 60.19% 2-Tap + PtrBank w/ full S16, NO Gluon, empty_floor=None), "
             "or all (--dry-run only)."
         ),
     )
