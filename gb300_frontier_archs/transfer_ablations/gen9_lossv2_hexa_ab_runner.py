@@ -99,6 +99,16 @@ from gb300_speedup_lab.loss_corr.ptr_distractor_mfbank_wave8 import (
     patch_ptr_distractor_mfbank_wave8,
     unpatch_ptr_distractor_mfbank_wave8,
 )
+from gb300_speedup_lab.loss_corr.s17_stem_gdn2_640_fast import (
+    get_s17_compiled_kernels,
+    patch_s17_stem_gdn2_640_fast,
+    unpatch_s17_stem_gdn2_640_fast,
+)
+from gb300_speedup_lab.loss_corr.s18_corr_loss_640_fast import (
+    get_s18_compiled_kernels,
+    patch_s18_corr_loss_640_fast,
+    unpatch_s18_corr_loss_640_fast,
+)
 from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import patch_stem_decoder_lossless_wave5
 from gb300_speedup_lab.opt_ema.dual_stream_cg_opt import optimize_hybrid_optimizer_m3
 from gb300_speedup_lab.opt_ema.fused_zclip import FusedGPUZClip, attach_clip_scale_to_optimizer
@@ -111,6 +121,11 @@ from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import (
     build_gen9_hexa_ema_swa,
     compute_gen9_horizon_law_hparams,
     patch_okls_g9_s3_staggered_refresh,
+)
+from gb300_speedup_lab.opt_ema.opt_wave6_fused_step import (
+    get_opt_wave6_compiled_kernels,
+    patch_opt_wave6_fused_step,
+    unpatch_opt_wave6_fused_step,
 )
 from gb300_speedup_lab.opt_ema.unified_aux_conv_normuon import (
     patch_hybrid_optimizer_unified_aux_conv,
@@ -217,6 +232,25 @@ except Exception:  # pragma: no cover
     _unpatch_g9a6_runtime_hooks = None  # type: ignore[assignment]
     _HAS_GEN9_EVAL_V3 = False
 
+# Optional Phase-3 `aa34197` Eval-v3 B4.3 & `fe9cae3` Eval-v3.5 T=16 Causal Memory evaluators
+try:
+    from gb300_frontier_archs.gen9_frontier.eval_v3_b43_roizoom import (
+        EvalV3B43Config as _EvalV3B43Config,
+        evaluate_eval_v3_b43_manifest as _evaluate_eval_v3_b43_manifest,
+    )
+    from gb300_frontier_archs.gen9_frontier.eval_v35_t16_causal_memory import (
+        EvalV35T16Config as _EvalV35T16Config,
+        evaluate_eval_v35_t16_comparator as _evaluate_eval_v35_t16_comparator,
+    )
+
+    _HAS_GEN9_EVAL_V3_B43_AND_V35 = True
+except Exception:  # pragma: no cover
+    _EvalV3B43Config = None  # type: ignore[assignment]
+    _evaluate_eval_v3_b43_manifest = None  # type: ignore[assignment]
+    _EvalV35T16Config = None  # type: ignore[assignment]
+    _evaluate_eval_v35_t16_comparator = None  # type: ignore[assignment]
+    _HAS_GEN9_EVAL_V3_B43_AND_V35 = False
+
 
 G9_LOSSV2_ARM1 = "g9_lossv2_arm1_ldistv2_proto_flicker_hexa"
 G9_LOSSV2_ARM2 = "g9_lossv2_arm2_ldistv2_only_hexa_q1v2"
@@ -233,6 +267,7 @@ G9_LOSSV2_ARM11A = "g9_lossv2_arm11_chimera_gluon_empty25"
 G9_LOSSV2_ARM11B = "g9_lossv2_arm11b_chimera_2tap_clean"
 G9_LOSSV2_ARM11C = "g9_lossv2_arm11c_chimera_empty25_clean"
 G9_LOSSV2_ARM11D = "g9_lossv2_arm11d_chimera_2tap_600s"
+G9_LOSSV2_ARM12A = "g9_lossv2_arm12a_chimera_2tap_s18_optw6_cos35"
 
 GEN9_STAGE4_640_CURRICULUM_NAME = "g9a8_4stage_10_25_50_15_640"
 GEN9_STAGE4_640_CURRICULUM = HorizonCurriculum(
@@ -344,6 +379,22 @@ DEFAULT_G9_LOSSV2_ARM11B_ANCHOR_JSON = (
     / "results"
     / f"{G9_LOSSV2_ARM11B}.json"
 )
+DEFAULT_G9_LOSSV2_ARM11C_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM11C}.json"
+)
+DEFAULT_G9_LOSSV2_ARM11D_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM11D}.json"
+)
+DEFAULT_G9_ARM9_UNHOLD_ANCHOR_JSON = (
+    Path(__file__).resolve().parent.parent
+    / "gen9_frontier"
+    / "results"
+    / "g9_arm9_chimera_s18_gluon_v2_unhold.json"
+)
 DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON = (
     Path(__file__).resolve().parent.parent
     / "gen9_frontier"
@@ -448,6 +499,12 @@ class Gen9LossV2ArmSpec:
     use_gluon_sm103: bool = False
     model_kwargs: tuple[tuple[str, Any], ...] = ()
     expect_ps4x: bool = True
+    # Gen 9B Arm 12a (`#775`: Pure-Lossless `S17 + S18 + Opt Wave-6` `b43192b` + `aa34197` Eval-v3 B4.3 & `fe9cae3` Eval-v3.5 T=16!)
+    use_s17_pure_lossless: bool = False
+    use_s18_pure_lossless: bool = False
+    use_opt_wave6: bool = False
+    eval_v3_b43: bool = False
+    eval_v35_t16: bool = False
 
 
 GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
@@ -922,6 +979,55 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
         use_dynamic_horizon_law_wd=True,
         horizon_law_fallback_steps=3850,
     ),
+    G9_LOSSV2_ARM12A: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM12A,
+        short="g9_lossv2_arm12a_2tap_s18_optw6_cos35",
+        preset="corrgdn2_2h2g4a_asym_mfbank_2tap_2048_l8",
+        description=(
+            "Gen 9B Arm 12a (`#775` — Pure-Lossless `S17 + S18 + Opt Wave-6` `b43192b` + Clean Unconfounded "
+            "`cosWSD(0.35)` on `ad1f0a1` Champion `2-Tap + PtrBank`, `180.0s`, `0` HOLD Gluon, `17/17` orig "
+            "`GroupNorm`, `48/48` Tier-1, `1.0000x` ZeRO-1, `0` Trunk/Loss CG): exact `Arm 11b` / `ad1f0a1` "
+            "`2-Tap + PtrBank` Super-Chimera (`empty_floor=None`, `occ_brier=0.0`, `occ_pos_weight=0.75`, "
+            "`base_empty_max_logit_weight=0.30`, `B1 p=0.40`, `g9a_6/Q8`, `HexaPowerEMASWA`, `S16`, `G9-S3`, "
+            "`Q1-v2 Hybrid skipA`, `S15b`, pure `L_dist v2`) upgraded with `5f39943` `S17` + `2a665dc` `S18` + "
+            "`f05faa1` `Opt Wave-6` + clean `cos_wsd_35_d2z` + Phase-3 `aa34197` Eval-v3 B4.3 & `fe9cae3` Eval-v3.5 T=16!"
+        ),
+        expected_gn=17,
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=512,
+        use_hyena_640_wave10=False,
+        curriculum_name=GEN8A_CURRICULUM_NAME,
+        schedule_name=GEN9_COSWSD35_SCHEDULE_NAME,
+        occ_brier_weight=0.0,
+        eval_pure_640_primary=False,
+        use_b1_longstride_aug=True,
+        b1_mode="v8_clean",
+        b1_longstride_prob=0.40,
+        b1_compile_gpu_aug=True,
+        use_g9a6_pillar=True,
+        g9a6_enable_q8_triton=True,
+        g9a6_enable_gdn_freeze=True,
+        g9a6_enable_stride_motion=True,
+        q8_aux_weight=0.15,
+        q8_dist_weight=0.10,
+        occ_pos_weight=0.75,
+        base_empty_max_logit_weight=0.30,
+        empty_logit_cooldown_floor=None,
+        use_gluon_sm103=False,
+        model_kwargs=(("use_ptr_dist_bank", True), ("ptr_dist_k_fg", 4), ("ptr_dist_k_neg", 4)),
+        expect_ps4x=False,
+        use_s17_pure_lossless=True,
+        use_s18_pure_lossless=True,
+        use_opt_wave6=True,
+        eval_v3_b43=True,
+        eval_v35_t16=True,
+    ),
 }
 
 GEN9_LOSSV2_ALIASES: dict[str, str] = {
@@ -996,7 +1102,83 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     "chimera_2tap_600s": G9_LOSSV2_ARM11D,
     "2tap_600s": G9_LOSSV2_ARM11D,
     G9_LOSSV2_ARM11D: G9_LOSSV2_ARM11D,
+    "arm12": G9_LOSSV2_ARM12A,
+    "arm12a": G9_LOSSV2_ARM12A,
+    "g9_lossv2_arm12": G9_LOSSV2_ARM12A,
+    "g9_lossv2_arm12a": G9_LOSSV2_ARM12A,
+    "chimera_2tap_s18_optw6_cos35": G9_LOSSV2_ARM12A,
+    "2tap_s18_optw6_cos35": G9_LOSSV2_ARM12A,
+    G9_LOSSV2_ARM12A: G9_LOSSV2_ARM12A,
 }
+
+
+def _audit_compiled_kernel_registry(cks: Any) -> dict[str, Any]:
+    """Summarize register spills & SMEM bytes across a compiled-kernel registry (dict or iterable of `(key, ck)`)."""
+    items = list(cks.items()) if isinstance(cks, dict) else list(cks)
+    max_spills = 0
+    max_smem_bytes = 0
+    tags: set[str] = set()
+    for key, ck in items:
+        if isinstance(key, tuple) and key:
+            tag = str(key[0])
+        else:
+            tag = str(key).split(":", 1)[0].split("[", 1)[0]
+        tags.add(tag)
+        sp = int(getattr(ck, "n_spills", 0) or 0)
+        max_spills = max(max_spills, sp)
+        meta = getattr(ck, "metadata", None)
+        smem = int(getattr(meta, "shared", 0) or 0) if meta is not None else 0
+        max_smem_bytes = max(max_smem_bytes, smem)
+    return {
+        "n_kernels": len(items),
+        "kernel_tags": sorted(tags),
+        "max_spills": int(max_spills),
+        "max_smem_kib": round(float(max_smem_bytes) / 1024.0, 2),
+    }
+
+
+def _audit_speed_registries_for_spec(spec: Gen9LossV2ArmSpec) -> dict[str, dict[str, Any]]:
+    """Audit active `S17` / `S18` / `Opt Wave-6` kernel registries (`0` spills, `SMEM <= 99 KiB`)."""
+    out: dict[str, dict[str, Any]] = {}
+    if spec.use_s17_pure_lossless:
+        out["s17"] = _audit_compiled_kernel_registry(get_s17_compiled_kernels())
+    if spec.use_s18_pure_lossless:
+        out["s18"] = _audit_compiled_kernel_registry(get_s18_compiled_kernels())
+    if spec.use_opt_wave6:
+        out["opt_wave6"] = _audit_compiled_kernel_registry(get_opt_wave6_compiled_kernels())
+    return out
+
+
+def _inspect_opt_wave6_cg_counts(optimizer: Any) -> dict[str, int] | None:
+    """Return OKLS steady CUDAGraph capture count & CautiousAdamW CUDAGraph capture count."""
+    if optimizer is None:
+        return None
+    out: dict[str, int] = {}
+    try:
+        mat_opt = getattr(optimizer, "matrix_opt", None)
+        okls = getattr(mat_opt, "attn_opt", None) if mat_opt is not None else None
+        gplans = getattr(okls, "_group_plans", None) if okls is not None else None
+        if isinstance(gplans, dict) and gplans:
+            pl = next(iter(gplans.values()))
+            out["okls_steady_captures"] = int(getattr(pl, "steady_mono_capture_count", 0)) + int(
+                getattr(pl, "steady_phase_capture_count", 0)
+            )
+        aux_opt = getattr(optimizer, "aux_opt", None)
+        cadamw = getattr(aux_opt, "aux_adam_opt", aux_opt) if aux_opt is not None else None
+        fplan = getattr(cadamw, "_fast_plan", None) if cadamw is not None else None
+        if fplan is not None:
+            out["cadamw_cg_captures"] = int(getattr(fplan, "cg_capture_count", 0))
+    except Exception:
+        return None
+    return out or None
+
+
+def _teardown_s18_and_opt_wave6(spec: Gen9LossV2ArmSpec, raw_model: Any, optimizer: Any, zclip: Any) -> None:
+    """Exception-safe teardown restoring module-level `S18` hooks and `Opt Wave-6` optimizer/zclip hooks."""
+    if spec.use_s18_pure_lossless and raw_model is not None:
+        unpatch_s18_corr_loss_640_fast(raw_model, restore_module_hooks=True)
+    if spec.use_opt_wave6 and (optimizer is not None or zclip is not None):
+        unpatch_opt_wave6_fused_step(optimizer, zclip=zclip)
 
 
 def resolve_arm_budget_s(arm_name: str, budget_s: float | None) -> float:
@@ -1850,6 +2032,40 @@ def _apply_gen9_trunk_and_s14_patches(
     if q2_rep.patched_mf_bank != 1:
         raise RuntimeError(f"{spec.name}: expected Q2 patched_mf_bank=1, got {q2_rep}")
 
+    # Optional Gen 9B `S17` Pure-Lossless (`5f39943`) -> `S18` Pure-Lossless (`2a665dc`, strictly AFTER `corr_hyena_fast`, `Q2`, & `S17`!)
+    s17_rep = None
+    if spec.use_s17_pure_lossless:
+        s17_rep = patch_s17_stem_gdn2_640_fast(
+            raw_model,
+            enable_gn_gelu_s17=True,
+            enable_hyena_640_s17=True,
+        )
+        if (
+            int(s17_rep.patched_groupnorms) != int(spec.expected_gn)
+            or (int(s17_rep.patched_conv_gn_act) + int(s17_rep.patched_convnext_gn)) != int(spec.expected_gn)
+            or int(s17_rep.patched_hyena_640) != int(spec.expected_h)
+        ):
+            raise RuntimeError(f"{spec.name}: unexpected S17 patch counts: {s17_rep}")
+        norm_counts_post = _count_norm_types(raw_model)
+        if norm_counts_post["groupnorm_count"] != spec.expected_gn or norm_counts_post["rmsnorm2d_count"] != 0:
+            raise RuntimeError(f"GroupNorm guardrail violated after S17 on {spec.name}: {norm_counts_post}")
+
+    s18_rep = None
+    if spec.use_s18_pure_lossless:
+        s18_rep = patch_s18_corr_loss_640_fast(
+            raw_model,
+            patch_hyena_q3_pre_fft=True,
+            patch_anchor_bwd_warp=True,
+            patch_anchor_cv=True,
+        )
+        if (
+            int(s18_rep.patched_hyena_q3_pre_fft) != 1
+            or int(s18_rep.eligible_hyena_modules) != int(spec.expected_h)
+            or int(s18_rep.patched_anchor_bwd_warp) != 1
+            or int(s18_rep.patched_anchor_cv) != 2
+        ):
+            raise RuntimeError(f"{spec.name}: unexpected S18 patch counts: {s18_rep}")
+
     # Guardrail verification
     n_trunk_cg = _count_trunk_cudagraph_wrappers(raw_model)
     n_native_h = sum(1 for b in raw_model.blocks if getattr(b, "kind", "") == "H")
@@ -1889,6 +2105,10 @@ def _apply_gen9_trunk_and_s14_patches(
         "stem_decoder_wave5": _to_jsonable(stem_w5_rep),
         "use_s16_decoder": bool(eff_s16),
         "gen9_decoder_2tap_ic2_fast": _to_jsonable(s16_dec_rep),
+        "use_s17_pure_lossless": bool(spec.use_s17_pure_lossless),
+        "s17_stem_gdn2_640_fast": _to_jsonable(s17_rep),
+        "use_s18_pure_lossless": bool(spec.use_s18_pure_lossless),
+        "s18_corr_loss_640_fast": _to_jsonable(s18_rep),
         "use_hyena_640_wave10": bool(eff_hyena_640),
         "hyena_640_wave10": _to_jsonable(hyena_640_rep),
         "use_gluon_sm103": bool(spec.use_gluon_sm103),
@@ -2078,6 +2298,26 @@ def build_gen9_lossv2_stack(
     zclip = FusedGPUZClip(dev, zmax=2.5, alpha=0.97, max_norm=5.0, apply_scale=False)
     attach_clip_scale_to_optimizer(optimizer, zclip)
 
+    opt_w6_rep = None
+    if spec.use_opt_wave6:
+        try:
+            opt_w6_rep = patch_opt_wave6_fused_step(
+                optimizer,
+                zclip=zclip,
+                enable_fast_zclip=True,
+                enable_fast_rings_cadamw=True,
+                enable_tma_poles=(dev.type == "cuda"),
+                enable_trtri_refresh=(dev.type == "cuda"),
+                enable_hybrid_overlap=(dev.type == "cuda"),
+            )
+            if not bool(opt_w6_rep.zclip_patched) or len(opt_w6_rep.okls_targets) < 1:
+                raise RuntimeError(f"{arm}: unexpected Opt Wave-6 patch report: {opt_w6_rep}")
+            if dev.type == "cuda" and (int(opt_w6_rep.cadamw_upgraded) < 1 or not bool(opt_w6_rep.hybrid_overlap_patched)):
+                raise RuntimeError(f"{arm}: expected CUDA Opt Wave-6 CAdamW+HybridOverlap active, got {opt_w6_rep}")
+        except Exception:
+            _teardown_s18_and_opt_wave6(spec, raw_model, optimizer, zclip)
+            raise
+
     # 6. Gen 9A `VOSLossGen9V2` wrapping `VOSLossQ4` (100% pure-Triton, `0` loss CUDAGraphs!)
     base_criterion = VOSLoss(
         loss_version="v2",
@@ -2208,6 +2448,8 @@ def build_gen9_lossv2_stack(
         "opt_wave4_okls_tma_syrk": _to_jsonable(opt_w4_info),
         "use_g9_s3_okls": bool(eff_g9_s3),
         "opt_wave5_gen9_okls": _to_jsonable(g9_s3_rep),
+        "use_opt_wave6": bool(spec.use_opt_wave6),
+        "opt_wave6_fused_step": _to_jsonable(opt_w6_rep),
         "fused_zclip_apply_scale": False,
     }
 
@@ -2345,6 +2587,29 @@ def _extract_focus_metrics(res: dict[str, Any]) -> dict[str, Any]:
             "reappear_J": round(float(lt.get("hmm_bayes_best_reappear_J", 0.0)), 6),
             "raw_temporal_drift": round(float(lt.get("raw_temporal_drift", 0.0)), 6),
         }
+    b43 = res.get("eval_v3_b43") or {}
+    if b43:
+        p512 = b43.get("primary_512") or {}
+        p640 = b43.get("primary_ms640") or {}
+        c640 = b43.get("custom_ms640") or {}
+        c640_hmm = c640.get("eval_v3_b43_hmm_v2") or {}
+        out["eval_v3_b43"] = {
+            "primary_512_jf": round(float(p512.get("eval_v3_b43_hmm_v2_jf", 0.0)), 6),
+            "primary_ms640_jf": round(float(p640.get("eval_v3_b43_hmm_v2_jf", 0.0)), 6),
+            "custom_ms640_m26": round(float(c640.get("eval_v3_b43_hmm_v2_jf", 0.0)), 6),
+            "custom_ms640_m24": round(float(c640_hmm.get("m24_no_aot_fred_jf", 0.0)), 6),
+            "custom_ms640_m23": round(float(c640_hmm.get("m23_multiclip_jf", 0.0)), 6),
+        }
+    v35 = res.get("eval_v35_t16") or {}
+    v35_arms = ((v35.get("primary") or {}).get("arms")) or {}
+    if v35_arms:
+        out["eval_v35_t16"] = {
+            "arm1_jf": round(float((v35_arms.get("arm1_baseline_t16_tta_hmm") or {}).get("jf", 0.0)), 6),
+            "arm2_jf": round(float((v35_arms.get("arm2_t16_e2a_b42_b43") or {}).get("jf", 0.0)), 6),
+            "arm3_jf": round(float((v35_arms.get("arm3_t8win_e2a_b42_b43") or {}).get("jf", 0.0)), 6),
+            "arm2_reappear_J": round(float((v35_arms.get("arm2_t16_e2a_b42_b43") or {}).get("reappear_J", 0.0)), 6),
+            "arm3_reappear_J": round(float((v35_arms.get("arm3_t8win_e2a_b42_b43") or {}).get("reappear_J", 0.0)), 6),
+        }
     return out
 
 
@@ -2463,6 +2728,28 @@ def build_comparison_vs_anchor(
             (ref_f.get("eval_v3_cust_ms640") or {}).get("m24"),
             scale=100.0,
         )
+    if cur_f.get("eval_v3_b43") and ref_f.get("eval_v3_b43"):
+        out["eval_v3_b43_ms640_pri_pp"] = _d(
+            cur_f["eval_v3_b43"].get("primary_ms640_jf"),
+            ref_f["eval_v3_b43"].get("primary_ms640_jf"),
+            scale=100.0,
+        )
+        out["eval_v3_b43_ms640_cust_m23_pp"] = _d(
+            cur_f["eval_v3_b43"].get("custom_ms640_m23"),
+            ref_f["eval_v3_b43"].get("custom_ms640_m23"),
+            scale=100.0,
+        )
+    if cur_f.get("eval_v35_t16") and ref_f.get("eval_v35_t16"):
+        out["eval_v35_t16_arm2_pp"] = _d(
+            cur_f["eval_v35_t16"].get("arm2_jf"),
+            ref_f["eval_v35_t16"].get("arm2_jf"),
+            scale=100.0,
+        )
+        out["eval_v35_t16_arm3_reappear_J_pp"] = _d(
+            cur_f["eval_v35_t16"].get("arm3_reappear_J"),
+            ref_f["eval_v35_t16"].get("arm3_reappear_J"),
+            scale=100.0,
+        )
     return out
 
 
@@ -2536,47 +2823,58 @@ def run_gen9_lossv2_dry_run_audit(
             g9a6_routing_meta = _audit_g9a6_phase1_normuon_zero_leaks(m)
 
         pre_ids = [id(p) for p in m.parameters()]
-        p_info = _apply_gen9_trunk_and_s14_patches(
-            m,
-            spec=spec,
-            fp8_enabled=True,
-            seed=42,
-            use_s16_decoder=eff_s16,
-            use_hyena_640_wave10=bool(spec.use_hyena_640_wave10),
-        )
-        if spec.use_g9a6_pillar:
-            assert _reinstall_g9a6_s16_q8_decoder_forward is not None
-            assert _reinstall_g9a6_mid_corr_forward is not None
-            assert _reinstall_g9a6_s16_q8_decoder_forward(m) is True
-            assert _reinstall_g9a6_mid_corr_forward(m) is True
-        part = partition_vos_model(m)
-        comp = audit_model_compliance(m, part)
-        ps4x_rep = patch_ps4x_sobel_wave8(m, fix_1x1_ddp_grad_stride=True)
-        post_ids = [id(p) for p in m.parameters()]
-        assert post_ids == pre_ids, f"Param IDs mutated on {arm}!"
-
-        # Clean unpatch round-trip verification for PtrBank-W8, Stage-2 Gluon sm_103, Gen 9A Q1-v2, S16 decoder, Hyena-640 Wave-10, & g9a_6
-        un_ptr = unpatch_ptr_distractor_mfbank_wave8(m)
-        assert un_ptr == 1
-        mf_m = [x for x in m.modules() if isinstance(x, SelfBootstrappedMultiFrameBank)][0]
-        assert not hasattr(mf_m, "_orig_wave8_compute_ptr_dist_features")
-        if spec.use_gluon_sm103:
-            un_gl = unpatch_trunk_gluon_sm103(m)
-            assert un_gl["blocks_unpatched"] == spec.n_layers and un_gl["hyena_unpatched"] == spec.expected_h, (
-                f"Unexpected Gluon sm_103 unpatch counts on {arm}: {un_gl}"
+        try:
+            p_info = _apply_gen9_trunk_and_s14_patches(
+                m,
+                spec=spec,
+                fp8_enabled=True,
+                seed=42,
+                use_s16_decoder=eff_s16,
+                use_hyena_640_wave10=bool(spec.use_hyena_640_wave10),
             )
-        un_g9 = unpatch_trunk_gen9_q1_v2(m)
-        assert un_g9["blocks_restored"] == spec.n_layers and un_g9["fp8_linears_restored"] == spec.expected_tier1
-        if eff_s16:
-            un_s16 = unpatch_gen9_decoder_2tap_ic2_fast(m)
-            assert un_s16 >= 2, f"Expected >=2 S16 decoder hooks restored on {arm}, got {un_s16}"
-        if spec.use_hyena_640_wave10:
-            un_h640 = unpatch_hyena_640_wave10(m)
-            assert un_h640 == spec.expected_h, f"Expected {spec.expected_h} Hyena-640 hooks restored, got {un_h640}"
-        if spec.use_g9a6_pillar:
-            assert _unpatch_g9a6_runtime_hooks is not None
-            un_g9a6 = _unpatch_g9a6_runtime_hooks(m)
-            assert un_g9a6 >= 1, f"Expected >=1 g9a_6 runtime hook restored on {arm}, got {un_g9a6}"
+            if spec.use_g9a6_pillar:
+                assert _reinstall_g9a6_s16_q8_decoder_forward is not None
+                assert _reinstall_g9a6_mid_corr_forward is not None
+                assert _reinstall_g9a6_s16_q8_decoder_forward(m) is True
+                assert _reinstall_g9a6_mid_corr_forward(m) is True
+            part = partition_vos_model(m)
+            comp = audit_model_compliance(m, part)
+            ps4x_rep = patch_ps4x_sobel_wave8(m, fix_1x1_ddp_grad_stride=True)
+            post_ids = [id(p) for p in m.parameters()]
+            assert post_ids == pre_ids, f"Param IDs mutated on {arm}!"
+
+            # Clean unpatch round-trip verification for S18, S17, PtrBank-W8, Stage-2 Gluon sm_103, Gen 9A Q1-v2, S16 decoder, Hyena-640 Wave-10, & g9a_6
+            if spec.use_s18_pure_lossless:
+                un_s18 = unpatch_s18_corr_loss_640_fast(m, restore_module_hooks=True)
+                assert un_s18 == 4, f"Expected 4 S18 hooks restored on {arm}, got {un_s18}"
+            if spec.use_s17_pure_lossless:
+                un_s17 = unpatch_s17_stem_gdn2_640_fast(m)
+                exp_un_s17 = 2 * int(spec.expected_gn) + int(spec.expected_h)
+                assert un_s17 == exp_un_s17, f"Expected {exp_un_s17} S17 hooks restored on {arm}, got {un_s17}"
+            un_ptr = unpatch_ptr_distractor_mfbank_wave8(m)
+            assert un_ptr == 1
+            mf_m = [x for x in m.modules() if isinstance(x, SelfBootstrappedMultiFrameBank)][0]
+            assert not hasattr(mf_m, "_orig_wave8_compute_ptr_dist_features")
+            if spec.use_gluon_sm103:
+                un_gl = unpatch_trunk_gluon_sm103(m)
+                assert un_gl["blocks_unpatched"] == spec.n_layers and un_gl["hyena_unpatched"] == spec.expected_h, (
+                    f"Unexpected Gluon sm_103 unpatch counts on {arm}: {un_gl}"
+                )
+            un_g9 = unpatch_trunk_gen9_q1_v2(m)
+            assert un_g9["blocks_restored"] == spec.n_layers and un_g9["fp8_linears_restored"] == spec.expected_tier1
+            if eff_s16:
+                un_s16 = unpatch_gen9_decoder_2tap_ic2_fast(m)
+                assert un_s16 >= 2, f"Expected >=2 S16 decoder hooks restored on {arm}, got {un_s16}"
+            if spec.use_hyena_640_wave10:
+                un_h640 = unpatch_hyena_640_wave10(m)
+                assert un_h640 == spec.expected_h, f"Expected {spec.expected_h} Hyena-640 hooks restored, got {un_h640}"
+            if spec.use_g9a6_pillar:
+                assert _unpatch_g9a6_runtime_hooks is not None
+                un_g9a6 = _unpatch_g9a6_runtime_hooks(m)
+                assert un_g9a6 >= 1, f"Expected >=1 g9a_6 runtime hook restored on {arm}, got {un_g9a6}"
+        finally:
+            if spec.use_s18_pure_lossless:
+                unpatch_s18_corr_loss_640_fast(m, restore_module_hooks=True)
 
         # Verify VOSLossGen9V2 wrapping VOSLossQ4 + double-unpatch round-trip on CPU
         c_base = VOSLoss(
@@ -2720,6 +3018,13 @@ def run_gen9_lossv2_dry_run_audit(
             "ps4x_sobel_wave8": _to_jsonable(ps4x_rep),
             "use_s16_decoder": bool(eff_s16),
             "use_g9_s3_okls": bool(eff_g9_s3),
+            "use_s17_pure_lossless": bool(spec.use_s17_pure_lossless),
+            "s17_stem_gdn2_640_fast": p_info["s17_stem_gdn2_640_fast"],
+            "use_s18_pure_lossless": bool(spec.use_s18_pure_lossless),
+            "s18_corr_loss_640_fast": p_info["s18_corr_loss_640_fast"],
+            "use_opt_wave6": bool(spec.use_opt_wave6),
+            "eval_v3_b43": bool(spec.eval_v3_b43),
+            "eval_v35_t16": bool(spec.eval_v35_t16),
             "gen9_decoder_2tap_ic2_fast": p_info["gen9_decoder_2tap_ic2_fast"],
             "trunk_cudagraph_wrappers": p_info["trunk_cudagraph_wrappers"],
             "param_ids_preserved": True,
@@ -2767,6 +3072,7 @@ def run_gen9_lossv2_dry_run_audit(
             "coverage_pct": sib_cov_pct,
         },
         "eval_v3_available": bool(_HAS_GEN9_EVAL_V3),
+        "eval_v3_b43_and_v35_available": bool(_HAS_GEN9_EVAL_V3_B43_AND_V35),
         "g8b_arm4_anchor_present": DEFAULT_G8B_ARM4_ANCHOR_JSON.exists(),
         "g9_arm1_anchor_present": DEFAULT_G9_ARM1_ANCHOR_JSON.exists(),
         "g9_lossv2_arm1_anchor_present": DEFAULT_G9_LOSSV2_ARM1_ANCHOR_JSON.exists(),
@@ -2780,6 +3086,9 @@ def run_gen9_lossv2_dry_run_audit(
         "g9_lossv2_arm10_anchor_present": DEFAULT_G9_LOSSV2_ARM10_ANCHOR_JSON.exists(),
         "g9_lossv2_arm11a_anchor_present": DEFAULT_G9_LOSSV2_ARM11A_ANCHOR_JSON.exists(),
         "g9_lossv2_arm11b_anchor_present": DEFAULT_G9_LOSSV2_ARM11B_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm11c_anchor_present": DEFAULT_G9_LOSSV2_ARM11C_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm11d_anchor_present": DEFAULT_G9_LOSSV2_ARM11D_ANCHOR_JSON.exists(),
+        "g9_arm9_unhold_anchor_present": DEFAULT_G9_ARM9_UNHOLD_ANCHOR_JSON.exists(),
         "g9_arm4_nobrier_anchor_present": DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON.exists(),
         "q1_arm4_600s_anchor_present": DEFAULT_Q1_ARM4_600S_ANCHOR_JSON.exists(),
         "hygiene_clean": True,
@@ -2794,16 +3103,45 @@ def run_gen9_lossv2_gpu_smoke(
     use_g9_s3_okls: bool | None = None,
 ) -> dict[str, Any]:
     """Fast GB300 smoke verifying:
-      - `256 -> 384 -> 512 T=8 / T=16` interleave + `Q1-v2 Hybrid (skipA)` + `S15b` FP8 SDPA (+ optional `S16` + `G9-S3`),
+      - `256 -> 384 -> 512 T=8 / T=16` interleave + `Q1-v2 Hybrid (skipA)` + `S15b` FP8 SDPA (+ optional `S16`/`S17`/`S18`/`G9-S3`/`Opt Wave-6`),
       - ALL 4 Gen 9 Loss v2 terms (`loss_distractor_v2`, `loss_proto`, `loss_flicker_mask`, `loss_flicker_occ`) > 0,
       - `HexaPowerEMASWA` (6 shadows + `blend_ema0.030_swa95` with `0.0` exact live restore diff),
       - ProgRes ring reset + Step-90% BF16 cooldown (`0` recompiles!),
-      - `ddp_grad_stride_mismatches == []` + odd-aspect `eval_eager_guard` (`0` eval recompiles, `0` cache delta)!
+      - `ddp_grad_stride_mismatches == []` + odd-aspect `eval_eager_guard` (`0` eval recompiles, `0` cache delta) + optional `Eval-v3 B4.3` & `Eval-v3.5 T=16` 1-batch smoke!
     """
-    from second_opt.vos.train_vos import _enrich_corr_aux_bwd_warp, set_lr_scale
-
     arm = resolve_gen9_lossv2_arm_name(arm_name)
     spec = GEN9_LOSSV2_SPECS[arm]
+    teardown_refs: list[tuple[Any, Any, Any]] = []
+    try:
+        return _run_gen9_lossv2_gpu_smoke_inner(
+            arm=arm,
+            spec=spec,
+            seed=seed,
+            use_s16_decoder=use_s16_decoder,
+            use_g9_s3_okls=use_g9_s3_okls,
+            teardown_refs=teardown_refs,
+        )
+    finally:
+        for rm, op, zc in reversed(teardown_refs):
+            _teardown_s18_and_opt_wave6(spec, rm, op, zc)
+        teardown_refs.clear()
+        if spec.use_gluon_sm103:
+            clear_gluon_sm103_caches()
+        torch.cuda.empty_cache()
+        gc.collect()
+
+
+def _run_gen9_lossv2_gpu_smoke_inner(
+    *,
+    arm: str,
+    spec: Gen9LossV2ArmSpec,
+    seed: int,
+    use_s16_decoder: bool | None,
+    use_g9_s3_okls: bool | None,
+    teardown_refs: list[tuple[Any, Any, Any]],
+) -> dict[str, Any]:
+    from second_opt.vos.train_vos import _enrich_corr_aux_bwd_warp, set_lr_scale
+
     dev = torch.device("cuda")
     torch._dynamo.reset()
     clear_cudnn_fp8_sdpa_cache()
@@ -2824,6 +3162,7 @@ def run_gen9_lossv2_gpu_smoke(
     occ_brier_w_buf: torch.Tensor = stack["occ_brier_w_buf"]
     opt = stack["optimizer"]
     zclip = stack["zclip"]
+    teardown_refs.append((raw_model, opt, zclip))
     averagers: HexaAveragerAdapter = stack["averagers"]
     has_step_async = hasattr(opt, "step_async")
     is_stage4_640 = any(int(st.img_size) >= 640 for st in stack["curriculum"].stages)
@@ -3022,6 +3361,7 @@ def run_gen9_lossv2_gpu_smoke(
     interleave_recompiles = int(dynamo_compile_count() - c_before_interleave)
 
     # 3. Verify Step-90% BF16 cooldown + lazy SWA activation (`swa_85`, `swa_90`, `swa_95`) + 0 recompiles!
+    opt_wave6_cg_pre_cd = _inspect_opt_wave6_cg_counts(opt) if spec.use_opt_wave6 else None
     gluon_compiled_tags = (
         sorted({str(k[0]) for k in get_gluon_sm103_compiled_kernels() if isinstance(k, tuple) and k})
         if spec.use_gluon_sm103
@@ -3038,6 +3378,7 @@ def run_gen9_lossv2_gpu_smoke(
     _one_step(step_c, 0.96, cd_sz, 8)
     step_c += 1
     cooldown_recompiles = int(dynamo_compile_count() - c_before_cd)
+    opt_wave6_cg_post_cd = _inspect_opt_wave6_cg_counts(opt) if spec.use_opt_wave6 else None
 
     # Record active cuDNN FP8 SDPA plan lengths BEFORE cleanup (proves (12808, 4408) ran on Arm 5!)
     cudnn_fp8_fwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._FWD_PLAN_CACHE})
@@ -3055,25 +3396,88 @@ def run_gen9_lossv2_gpu_smoke(
     )
     del live_snap
 
-    # 5. Odd-aspect + 640^2 eval_eager_guard (0 eval recompiles, 0 cache delta)
+    # 5. Odd-aspect + 640^2 eval_eager_guard (+ optional 1-batch Eval-v3 B4.3 & Eval-v3.5 T=16 smoke, 0 eval recompiles, 0 cache delta)
     eval_crit = unpatch_vos_loss_q4_wave7(unpatch_vos_loss_gen9_v2(crit)).to(dev)
     _cleanup_gen8a_runtime(crit, clear_fp8_sdpa=True)
     c_before_eval = dynamo_compile_count()
     cache_before_eval, _ = snapshot_dynamic_caches(raw_model)
     raw_model.eval()
-    eval_shapes = ((384, 512), (512, 384), (640, 640)) if is_stage4_640 else ((384, 512), (512, 384))
-    with torch.no_grad(), eval_eager_guard(raw_model):
-        for h_e, w_e in eval_shapes:
-            fr = torch.randn((2, 4, 3, h_e, w_e), device=dev, dtype=torch.bfloat16)
-            pm = torch.zeros((2, 1, h_e, w_e), device=dev, dtype=torch.float32)
-            pm[:, :, 64:160, 64:160] = 1.0
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                eo = raw_model(fr, pm, return_aux=False)
-                el, _ = eval_crit(eo["mask_logits"], pm.unsqueeze(1).expand(2, 4, 1, h_e, w_e))
-            assert torch.isfinite(eo["mask_logits"]).all() and torch.isfinite(el)
+    eval_shapes = (
+        ((384, 512), (512, 384), (640, 640))
+        if (is_stage4_640 or spec.use_s17_pure_lossless or spec.eval_v3_b43)
+        else ((384, 512), (512, 384))
+    )
+    b43_1b_smoke: dict[str, Any] | None = None
+    v35_1b_smoke: dict[str, Any] | None = None
+    siren_smoke_patched = False
+    if (spec.eval_v3_b43 or spec.use_s17_pure_lossless) and _patch_siren_640_coord_step is not None:
+        _patch_siren_640_coord_step(raw_model)
+        siren_smoke_patched = True
+    try:
+        with torch.no_grad(), eval_eager_guard(raw_model):
+            for h_e, w_e in eval_shapes:
+                fr = torch.randn((2, 4, 3, h_e, w_e), device=dev, dtype=torch.bfloat16)
+                pm = torch.zeros((2, 1, h_e, w_e), device=dev, dtype=torch.float32)
+                pm[:, :, 64:160, 64:160] = 1.0
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    eo = raw_model(fr, pm, return_aux=False)
+                    el, _ = eval_crit(eo["mask_logits"], pm.unsqueeze(1).expand(2, 4, 1, h_e, w_e))
+                assert torch.isfinite(eo["mask_logits"]).all() and torch.isfinite(el)
+
+        if spec.eval_v3_b43:
+            if not _HAS_GEN9_EVAL_V3_B43_AND_V35 or _evaluate_eval_v3_b43_manifest is None:
+                raise RuntimeError(f"{arm}: Eval-v3 B4.3 requested but evaluator unavailable!")
+            b43_raw = _evaluate_eval_v3_b43_manifest(
+                raw_model,
+                DEFAULT_PRIMARY_VAL_MANIFEST,
+                mode="production",
+                device=dev,
+                batch_size=4,
+                max_batches=1,
+                use_ms640=True,
+                use_s2l=True,
+            )
+            assert math.isfinite(float(b43_raw["eval_v3_b43_hmm_v2_jf"]))
+            assert int(b43_raw["eval_recompiles"]) == 0 and int(b43_raw["cache_delta"]) == 0
+            b43_1b_smoke = {
+                "jf": round(float(b43_raw["eval_v3_b43_hmm_v2_jf"]), 6),
+                "eval_recompiles": int(b43_raw["eval_recompiles"]),
+                "cache_delta": int(b43_raw["cache_delta"]),
+            }
+    finally:
+        if siren_smoke_patched and _unpatch_siren_640_coord_step is not None:
+            _unpatch_siren_640_coord_step(raw_model)
+
+    if spec.eval_v35_t16:
+        if not _HAS_GEN9_EVAL_V3_B43_AND_V35 or _evaluate_eval_v35_t16_comparator is None:
+            raise RuntimeError(f"{arm}: Eval-v3.5 T=16 requested but evaluator unavailable!")
+        v35_raw = _evaluate_eval_v35_t16_comparator(
+            raw_model,
+            val_manifest=DEFAULT_PRIMARY_VAL_MANIFEST,
+            val_batch_size=4,
+            max_batches=1,
+            synth_config="default_r7",
+            target_t=16,
+            seed=2026,
+            device=dev,
+        )
+        assert math.isfinite(float(v35_raw["arms"]["arm2_t16_e2a_b42_b43"]["jf"]))
+        assert int(v35_raw["eval_recompiles"]) == 0 and int(v35_raw["cache_delta"]) == 0
+        v35_1b_smoke = {
+            "arm1_jf": round(float(v35_raw["arms"]["arm1_baseline_t16_tta_hmm"]["jf"]), 6),
+            "arm2_jf": round(float(v35_raw["arms"]["arm2_t16_e2a_b42_b43"]["jf"]), 6),
+            "arm3_jf": round(float(v35_raw["arms"]["arm3_t8win_e2a_b42_b43"]["jf"]), 6),
+            "eval_recompiles": int(v35_raw["eval_recompiles"]),
+            "cache_delta": int(v35_raw["cache_delta"]),
+        }
+
     eval_recompiles = int(dynamo_compile_count() - c_before_eval)
     cache_after_eval, _ = snapshot_dynamic_caches(raw_model)
     eval_cache_delta = int(cache_after_eval - cache_before_eval)
+    speed_hw_audits = _audit_speed_registries_for_spec(spec)
+    for rname, audit in speed_hw_audits.items():
+        if int(audit["max_spills"]) != 0 or float(audit["max_smem_kib"]) > 99.0:
+            raise RuntimeError(f"{arm}: hardware audit failed on {rname}: {audit}")
     g9a6_state_boxes_clean: bool | None = None
     if spec.use_g9a6_pillar:
         g9a6_state_boxes_clean = bool(
@@ -3214,6 +3618,17 @@ def run_gen9_lossv2_gpu_smoke(
         "schedule_name": str(spec.schedule_name),
         "use_s16_decoder": bool(stack["stack_info"]["use_s16_decoder"]),
         "use_g9_s3_okls": bool(stack["stack_info"]["optimizer_stack"]["use_g9_s3_okls"]),
+        "use_s17_pure_lossless": bool(spec.use_s17_pure_lossless),
+        "s17_stem_gdn2_640_fast": stack["stack_info"]["s17_stem_gdn2_640_fast"],
+        "use_s18_pure_lossless": bool(spec.use_s18_pure_lossless),
+        "s18_corr_loss_640_fast": stack["stack_info"]["s18_corr_loss_640_fast"],
+        "use_opt_wave6": bool(spec.use_opt_wave6),
+        "opt_wave6_fused_step": stack["stack_info"]["optimizer_stack"]["opt_wave6_fused_step"],
+        "opt_wave6_cg_pre_cd": opt_wave6_cg_pre_cd,
+        "opt_wave6_cg_post_cd": opt_wave6_cg_post_cd,
+        "speed_hw_audits": speed_hw_audits,
+        "eval_v3_b43_1b_smoke": b43_1b_smoke,
+        "eval_v35_t16_1b_smoke": v35_1b_smoke,
         "use_hyena_640_wave10": bool(stack["stack_info"]["use_hyena_640_wave10"]),
         "hyena_640_wave10": stack["stack_info"]["hyena_640_wave10"],
         "use_gluon_sm103": bool(spec.use_gluon_sm103),
@@ -3276,9 +3691,11 @@ def run_gen9_lossv2_iso_time(
 ) -> dict[str, Any]:
     """Run controlled iso-time DDP-native A/B (`180s` or `600s` flagship) with `/dev/shm` `try/finally` cleanup."""
     arm = resolve_gen9_lossv2_arm_name(arm_name)
+    spec = GEN9_LOSSV2_SPECS[arm]
     eff_budget_s = None if steps is not None else resolve_arm_budget_s(arm, budget_s)
     tmp_root = Path(tmp_dir) if tmp_dir is not None else Path(DEFAULT_GEN9_LOSSV2_TMP_ROOT) / arm
     _ensure_clean_shm_tmp(tmp_root)
+    teardown_refs: list[tuple[Any, Any, Any]] = []
     try:
         return _run_gen9_lossv2_iso_time_inner(
             arm=arm,
@@ -3295,8 +3712,12 @@ def run_gen9_lossv2_iso_time(
             skip_val=skip_val,
             use_s16_decoder=use_s16_decoder,
             use_g9_s3_okls=use_g9_s3_okls,
+            teardown_refs=teardown_refs,
         )
     finally:
+        for rm, op, zc in reversed(teardown_refs):
+            _teardown_s18_and_opt_wave6(spec, rm, op, zc)
+        teardown_refs.clear()
         if tmp_root.exists():
             shutil.rmtree(tmp_root, ignore_errors=True)
         clear_cudnn_fp8_sdpa_cache()
@@ -3321,6 +3742,7 @@ def _run_gen9_lossv2_iso_time_inner(
     skip_val: bool,
     use_s16_decoder: bool | None = None,
     use_g9_s3_okls: bool | None = None,
+    teardown_refs: list[tuple[Any, Any, Any]] | None = None,
 ) -> dict[str, Any]:
     from second_opt.vos.train_vos import _enrich_corr_aux_bwd_warp, set_lr_scale
 
@@ -3474,6 +3896,7 @@ def _run_gen9_lossv2_iso_time_inner(
                     calib_ms[key] = _bench_stage_once(st, force_synth=bool(st.use_synth_t16))
         finally:
             pref_p.close()
+            _teardown_s18_and_opt_wave6(spec, probe["raw_model"], probe["optimizer"], probe["zclip"])
             _cleanup_gen8a_runtime(probe["criterion"], clear_fp8_sdpa=True)
             del probe
             torch.cuda.empty_cache()
@@ -3518,6 +3941,8 @@ def _run_gen9_lossv2_iso_time_inner(
     occ_brier_w_buf: torch.Tensor = stack["occ_brier_w_buf"]
     optimizer = stack["optimizer"]
     zclip = stack["zclip"]
+    if teardown_refs is not None:
+        teardown_refs.append((raw_model, optimizer, zclip))
     averagers: HexaAveragerAdapter = stack["averagers"]
     has_step_async = hasattr(optimizer, "step_async")
 
@@ -3578,6 +4003,7 @@ def _run_gen9_lossv2_iso_time_inner(
     weight_rms_start = measure_optimizer_group_weight_rms(optimizer)
     weight_rms_mid: dict[str, float] | None = None
     weight_rms_pre_cd: dict[str, float] | None = None
+    opt_wave6_cg_pre_cd: dict[str, int] | None = None
 
     model.train()
     torch.cuda.synchronize(device)
@@ -3642,6 +4068,8 @@ def _run_gen9_lossv2_iso_time_inner(
 
             if (not in_bf16_cooldown) and step >= bf16_cooldown_start:
                 weight_rms_pre_cd = measure_optimizer_group_weight_rms(optimizer)
+                if spec.use_opt_wave6:
+                    opt_wave6_cg_pre_cd = _inspect_opt_wave6_cg_counts(optimizer)
                 c_before_bf16_cd = dynamo_compile_count()
                 cooldown_info = _apply_gen9_cooldown_bf16(raw_model, optimizer)
                 in_bf16_cooldown = True
@@ -3782,6 +4210,7 @@ def _run_gen9_lossv2_iso_time_inner(
         bf16_cooldown_recompiles = int(dynamo_compile_count() - c_before_bf16_cd)
     peak_vram_gib = round(torch.cuda.max_memory_allocated(device) / (1024.0**3), 3)
     weight_rms_end = measure_optimizer_group_weight_rms(optimizer)
+    opt_wave6_cg_post_cd = _inspect_opt_wave6_cg_counts(optimizer) if spec.use_opt_wave6 else None
     zclip_clip_count = int(zclip_clipped_gpu.item())
     zclip_clip_frac_pct = round(100.0 * float(zclip_clip_count) / float(max(1, total_steps)), 3)
     b1_distractor_nonempty_steps = int(b1_dist_nonempty_gpu.item())
@@ -3801,13 +4230,15 @@ def _run_gen9_lossv2_iso_time_inner(
     _cleanup_gen8a_runtime(criterion, clear_fp8_sdpa=True)
     torch.cuda.empty_cache()
 
-    # ---- Phase 3: Full Dual-Val (`live` + all 7 `HexaPowerEMASWA` tags) + `Eval-v2`/`Eval-v3` + `T=16` ----
+    # ---- Phase 3: Full Dual-Val (`live` + all 7 `HexaPowerEMASWA` tags) + `Eval-v2`/`Eval-v3`/`B4.3` + `T=16`/`Eval-v3.5` ----
     dual_val_res = None
     composed_and_tta_res = None
     eval_v3_res = None
+    eval_v3_b43_res = None
     eval_v3_pure_640_primary_res = None
     t16_eval_res = None
     t16_tta_eval_res = None
+    eval_v35_t16_res = None
     eval_recompiles = 0
     eval_cache_delta = 0
     if not skip_val:
@@ -3832,8 +4263,15 @@ def _run_gen9_lossv2_iso_time_inner(
         best_cust_tag = str(dual_val_res["headline"]["best_cust_raw_tag"])
         active_tags = set(averagers.active_tags())
 
+        def _run_with_tag(tag: str, fn: Any) -> Any:
+            if tag != "live" and tag in active_tags:
+                with averagers.swap_in_tag(tag) as swapped:
+                    if swapped:
+                        return fn()
+            return fn()
+
         if _HAS_GEN9_EVAL_V3 and _evaluate_gen9_eval_v3_manifest is not None:
-            # Apply reversible 640^2 SIREN coord_step=1/31 strictly for Eval-v3 MS640!
+            # Apply reversible 640^2 SIREN coord_step=1/31 strictly for Eval-v3 MS640 + B4.3!
             siren_patched = False
             if _patch_siren_640_coord_step is not None:
                 _patch_siren_640_coord_step(raw_model)
@@ -3847,34 +4285,21 @@ def _run_gen9_lossv2_iso_time_inner(
                     ms_w640: float = 0.65,
                 ) -> dict[str, Any]:
                     assert _evaluate_gen9_eval_v3_manifest is not None
-                    if tag != "live" and tag in active_tags:
-                        with averagers.swap_in_tag(tag) as swapped:
-                            if swapped:
-                                return _evaluate_gen9_eval_v3_manifest(
-                                    raw_model,
-                                    manifest,
-                                    device=device,
-                                    batch_size=val_batch_size,
-                                    max_batches=val_max_batches,
-                                    eval_v3_conf_tta=True,
-                                    eval_v3_ms640_tta=bool(siren_patched),
-                                    enable_roi_guard4=True,
-                                    enable_chunk1_cache_share=True,
-                                    ms_w512=float(ms_w512),
-                                    ms_w640=float(ms_w640),
-                                )
-                    return _evaluate_gen9_eval_v3_manifest(
-                        raw_model,
-                        manifest,
-                        device=device,
-                        batch_size=val_batch_size,
-                        max_batches=val_max_batches,
-                        eval_v3_conf_tta=True,
-                        eval_v3_ms640_tta=bool(siren_patched),
-                        enable_roi_guard4=True,
-                        enable_chunk1_cache_share=True,
-                        ms_w512=float(ms_w512),
-                        ms_w640=float(ms_w640),
+                    return _run_with_tag(
+                        tag,
+                        lambda: _evaluate_gen9_eval_v3_manifest(
+                            raw_model,
+                            manifest,
+                            device=device,
+                            batch_size=val_batch_size,
+                            max_batches=val_max_batches,
+                            eval_v3_conf_tta=True,
+                            eval_v3_ms640_tta=bool(siren_patched),
+                            enable_roi_guard4=True,
+                            enable_chunk1_cache_share=True,
+                            ms_w512=float(ms_w512),
+                            ms_w640=float(ms_w640),
+                        ),
                     )
 
                 eval_v3_res = {
@@ -3883,6 +4308,79 @@ def _run_gen9_lossv2_iso_time_inner(
                     "primary": _run_eval_v3_for_tag(best_pri_tag, primary_val_manifest),
                     "custom": _run_eval_v3_for_tag(best_cust_tag, custom_val_manifest),
                 }
+                if spec.eval_v3_b43:
+                    if not _HAS_GEN9_EVAL_V3_B43_AND_V35 or _evaluate_eval_v3_b43_manifest is None or _EvalV3B43Config is None:
+                        raise RuntimeError(f"{arm}: Eval-v3 B4.3 requested but evaluator unavailable!")
+                    b43_cfg = _EvalV3B43Config()
+                    pri_b43_512 = _run_with_tag(
+                        best_pri_tag,
+                        lambda: _evaluate_eval_v3_b43_manifest(
+                            raw_model,
+                            primary_val_manifest,
+                            mode="production",
+                            device=device,
+                            batch_size=val_batch_size,
+                            max_batches=val_max_batches,
+                            use_ms640=False,
+                            use_s2l=True,
+                            cfg=b43_cfg,
+                        ),
+                    )
+                    pri_b43_ms640 = _run_with_tag(
+                        best_pri_tag,
+                        lambda: _evaluate_eval_v3_b43_manifest(
+                            raw_model,
+                            primary_val_manifest,
+                            mode="production",
+                            device=device,
+                            batch_size=val_batch_size,
+                            max_batches=val_max_batches,
+                            use_ms640=bool(siren_patched),
+                            use_s2l=True,
+                            cfg=b43_cfg,
+                        ),
+                    )
+                    cust_b43_ms640 = _run_with_tag(
+                        best_cust_tag,
+                        lambda: _evaluate_eval_v3_b43_manifest(
+                            raw_model,
+                            custom_val_manifest,
+                            mode="production",
+                            device=device,
+                            batch_size=val_batch_size,
+                            max_batches=val_max_batches,
+                            use_ms640=bool(siren_patched),
+                            use_s2l=True,
+                            cfg=b43_cfg,
+                        ),
+                    )
+                    pri_v3_512_jf = float(
+                        eval_v3_res["primary"]["eval_v3_heads"]["eval_v3_conf_tta_full_hmm_v2"]["jf"]
+                    )
+                    pri_v3_ms640_jf = float(
+                        eval_v3_res["primary"]["eval_v3_heads"]["eval_v3_ms640_tta_full_hmm_v2"]["jf"]
+                    )
+                    cust_v3_ms640_jf = float(
+                        eval_v3_res["custom"]["eval_v3_heads"]["eval_v3_ms640_tta_full_hmm_v2"]["jf"]
+                    )
+                    eval_v3_b43_res = {
+                        "best_pri_tag": best_pri_tag,
+                        "best_cust_tag": best_cust_tag,
+                        "primary_512": pri_b43_512,
+                        "primary_ms640": pri_b43_ms640,
+                        "custom_ms640": cust_b43_ms640,
+                        "deltas_vs_eval_v3_b42_pp": {
+                            "primary_512_b43_vs_rz2": round(
+                                100.0 * (float(pri_b43_512["eval_v3_b43_hmm_v2_jf"]) - pri_v3_512_jf), 4
+                            ),
+                            "primary_ms640_b43_vs_rz2": round(
+                                100.0 * (float(pri_b43_ms640["eval_v3_b43_hmm_v2_jf"]) - pri_v3_ms640_jf), 4
+                            ),
+                            "custom_ms640_b43_vs_rz2": round(
+                                100.0 * (float(cust_b43_ms640["eval_v3_b43_hmm_v2_jf"]) - cust_v3_ms640_jf), 4
+                            ),
+                        },
+                    }
                 if spec.eval_pure_640_primary and siren_patched:
                     eval_v3_pure_640_primary_res = {
                         "best_pri_tag": best_pri_tag,
@@ -3979,6 +4477,25 @@ def _run_gen9_lossv2_iso_time_inner(
             )
         del tta_wrap
 
+        if spec.eval_v35_t16:
+            if not _HAS_GEN9_EVAL_V3_B43_AND_V35 or _evaluate_eval_v35_t16_comparator is None or _EvalV35T16Config is None:
+                raise RuntimeError(f"{arm}: Eval-v3.5 T=16 requested but evaluator unavailable!")
+            eval_v35_t16_res = {
+                "best_pri_tag": best_pri_tag,
+                "primary": _run_with_tag(
+                    best_pri_tag,
+                    lambda: _evaluate_eval_v35_t16_comparator(
+                        raw_model,
+                        val_split=t16_pri_split,
+                        synth_config="default_r7",
+                        target_t=16,
+                        seed=2026,
+                        device=device,
+                        cfg=_EvalV35T16Config(),
+                    ),
+                ),
+            }
+
         eval_recompiles = int(dynamo_compile_count() - c_before_eval)
         cache_after_eval, _ = snapshot_dynamic_caches(raw_model)
         eval_cache_delta = int(cache_after_eval - cache_before_eval)
@@ -3986,6 +4503,10 @@ def _run_gen9_lossv2_iso_time_inner(
     wall_s = time.perf_counter() - t_wall0
     stage_medians = {k: round(statistics.median(v), 3) for k, v in stage_step_ms.items() if v}
     tiny_summary = _extract_tiny_object_summary(dual_val_res) if dual_val_res is not None else None
+    speed_hw_audits = _audit_speed_registries_for_spec(spec)
+    for rname, audit in speed_hw_audits.items():
+        if int(audit["max_spills"]) != 0 or float(audit["max_smem_kib"]) > 99.0:
+            raise RuntimeError(f"{arm}: hardware audit failed on {rname}: {audit}")
 
     result: dict[str, Any] = _to_jsonable(
         {
@@ -3998,6 +4519,12 @@ def _run_gen9_lossv2_iso_time_inner(
             "init_img_size": int(spec.init_img_size),
             "use_s16_decoder": bool(stack["stack_info"]["use_s16_decoder"]),
             "use_g9_s3_okls": bool(stack["stack_info"]["optimizer_stack"]["use_g9_s3_okls"]),
+            "use_s17_pure_lossless": bool(spec.use_s17_pure_lossless),
+            "use_s18_pure_lossless": bool(spec.use_s18_pure_lossless),
+            "use_opt_wave6": bool(spec.use_opt_wave6),
+            "opt_wave6_cg_pre_cd": opt_wave6_cg_pre_cd,
+            "opt_wave6_cg_post_cd": opt_wave6_cg_post_cd,
+            "speed_hw_audits": speed_hw_audits,
             "use_hyena_640_wave10": bool(stack["stack_info"]["use_hyena_640_wave10"]),
             "use_gluon_sm103": bool(spec.use_gluon_sm103),
             "gluon_sm103": stack["stack_info"]["gluon_sm103"],
@@ -4106,10 +4633,12 @@ def _run_gen9_lossv2_iso_time_inner(
             "dual_val": dual_val_res,
             "composed_and_tta": composed_and_tta_res,
             "eval_v3": eval_v3_res,
+            "eval_v3_b43": eval_v3_b43_res,
             "eval_v3_pure_640_primary": eval_v3_pure_640_primary_res,
             "tiny_object_summary": tiny_summary,
             "t16_eval": t16_eval_res,
             "t16_tta_eval": t16_tta_eval_res,
+            "eval_v35_t16": eval_v35_t16_res,
         }
     )
     result["domain_focus_summary"] = _extract_focus_metrics(result)
@@ -4136,6 +4665,7 @@ def _run_gen9_lossv2_iso_time_inner(
         G9_LOSSV2_ARM11B,
         G9_LOSSV2_ARM11C,
         G9_LOSSV2_ARM11D,
+        G9_LOSSV2_ARM12A,
     ):
         result["comparison_vs_g9_lossv2_arm7"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON
@@ -4151,6 +4681,7 @@ def _run_gen9_lossv2_iso_time_inner(
         G9_LOSSV2_ARM11B,
         G9_LOSSV2_ARM11C,
         G9_LOSSV2_ARM11D,
+        G9_LOSSV2_ARM12A,
     ):
         result["comparison_vs_g9_lossv2_arm8"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON
@@ -4178,6 +4709,16 @@ def _run_gen9_lossv2_iso_time_inner(
         result["comparison_vs_g9_lossv2_arm11b"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM11B_ANCHOR_JSON
         )
+    if arm == G9_LOSSV2_ARM12A:
+        result["comparison_vs_g9_lossv2_arm11b"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM11B_ANCHOR_JSON
+        )
+        result["comparison_vs_g9_lossv2_arm11d"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM11D_ANCHOR_JSON
+        )
+        result["comparison_vs_g9_arm9_unhold"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_ARM9_UNHOLD_ANCHOR_JSON
+        )
     if arm in (G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM11D):
         result["comparison_vs_q1_arm4_600s"] = build_comparison_vs_anchor(
             result, DEFAULT_Q1_ARM4_600S_ANCHOR_JSON
@@ -4187,7 +4728,7 @@ def _run_gen9_lossv2_iso_time_inner(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Track 2 Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid (+ S16/G9-S3/640^2/Brier/B1/g9a_6/600s) DDP-Native A/B."
+        description="Track 2 Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid (+ S16/S17/S18/G9-S3/OptW6/640^2/Brier/B1/g9a_6/600s) DDP-Native A/B."
     )
     p.add_argument(
         "--arm",
@@ -4206,6 +4747,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "arm11b (Unconfounded 1-var Arm 8 Chimera on walnut 60.19% 2-Tap + PtrBank w/ full S16, NO Gluon, empty_floor=None), "
             "arm11c (Unconfounded 1-var empty_max_logit 0.35->0.25 on clean 44.20% Arm 8 PS4x, NO Gluon), "
             "arm11d (600.0s walnut-Horizon 2-Tap + PtrBank Super-Chimera Flagship w/ #798 Dynamic Horizon-Law WDs, NO Gluon), "
+            "arm12a (180.0s 2-Tap + PtrBank Super-Chimera + Pure-Lossless S17 + S18 + Opt Wave-6 + clean cosWSD(0.35) + Eval-v3 B4.3 & Eval-v3.5 T=16, NO Gluon), "
             "or all (--dry-run only)."
         ),
     )
