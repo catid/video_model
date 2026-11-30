@@ -98,9 +98,10 @@ NVFP4_MAX_PRODUCT: float = _so_nv4m.NVFP4_MAX_PRODUCT
 
 _GLUON_ENABLE_FAST_LAUNCH: bool = True
 # Silicon-proven `FUSE_MODE == 0` crossover on GB300 (`sm_103`):
-# - Weights (`<= 15.7M`) & small `B=2` activations (`33.6M`): fast-launched Triton `ck.run` wins (zero TMA desc overhead).
-# - Production `B=4 T=8` / `T=16` activations/grads (`32768x2048` = `67.1M` elems and up): Gluon `40 KiB` TMA `Q64` wins (`1.05x-1.16x`).
-_GLUON_TMA_FM0_MIN_ELEMS: int = 48 * 1024 * 1024
+# - Weights (`<= 15.7M`) & `512^2 B=4 T=8` / `B=2 T=16` (`32800x2048` = `67.2M` elems, only `-4.7 us` GPU vs `~40 us` TMA desc encode):
+#   fast-launched Triton `ck.run` wins wall-clock (zero `TensorDescriptor.from_tensor` / `cuTensorMapEncodeTiled` overhead).
+# - `640^2 B=4 T=8` (`104.9M` elems) & `512^2 B=4 T=16` (`134.3M` elems) and up (`>= 96M`): Gluon `40 KiB` TMA `Q64` wins (`1.09x-1.16x`).
+_GLUON_TMA_FM0_MIN_ELEMS: int = 96 * 1024 * 1024
 _GLUON_CK_CACHE: dict[Any, tuple[Any, Any, Any, Any]] = {}
 _GLUON_COMPILED_AUDIT: dict[Any, Any] = {}
 _GLUON_EMPTY_SENTINELS: dict[tuple[int | None, torch.dtype], torch.Tensor] = {}
@@ -144,6 +145,8 @@ def is_gluon_sm103_available(device: torch.device | None = None) -> bool:
 
 
 def _gluon_empty_sentinel(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    if torch.compiler.is_compiling():
+        return torch.empty((0,), device=device, dtype=dtype)
     key = (device.index, dtype)
     t = _GLUON_EMPTY_SENTINELS.get(key)
     if t is None:
@@ -163,11 +166,14 @@ def _gluon_num_sms(device: torch.device) -> int:
     return n
 
 
+_TRITON_RT_KNOBS: Any = triton.knobs.runtime if _HAS_TRITON else None
+
+
 def _gluon_has_triton_hooks() -> bool:
     """Live post-warmup check for Triton debug/interpret mode or active launch hooks."""
-    if not _HAS_TRITON:
+    rt = _TRITON_RT_KNOBS
+    if rt is None:
         return True
-    rt = triton.knobs.runtime
     if rt.debug or getattr(rt, "interpret", False):
         return True
     eh = rt.launch_enter_hook
@@ -204,36 +210,25 @@ def _gluon_fast_triton_launch(
     *,
     extra_aligned: bool = True,
     skip_align_indices: tuple[int, ...] = (),
+    skip_eq1_indices: tuple[int, ...] = (),
 ) -> None:
     """Zero-binder Triton C-launcher with live `_gluon_has_triton_hooks()` bypass BEFORE cache lookup."""
     if _gluon_has_triton_hooks():
         jit_fn[grid](*runtime_args, **constexpr_kwargs)
         return
-    has_eq1_int = any((type(a) is int) and (a == 1) for a in runtime_args)
-    aligned_16 = extra_aligned and all(
-        (idx in skip_align_indices)
-        or (not isinstance(a, torch.Tensor))
-        or (a.numel() == 0)
-        or ((a.data_ptr() & 15) == 0)
-        for idx, a in enumerate(runtime_args)
-    )
-    can_cache = _GLUON_ENABLE_FAST_LAUNCH and aligned_16 and (not has_eq1_int) and (not torch.compiler.is_compiling())
-    full_key = (
-        (
-            cache_key,
-            tuple(
-                a.dtype
-                if isinstance(a, torch.Tensor)
-                else ((a & 15) == 0, -2147483648 <= a <= 2147483647)
-                if (type(a) is int)
-                else type(a)
-                for a in runtime_args
-            ),
-        )
-        if can_cache
-        else None
-    )
-    entry = _GLUON_CK_CACHE.get(full_key) if full_key is not None else None
+    can_cache = _GLUON_ENABLE_FAST_LAUNCH and extra_aligned and (not torch.compiler.is_compiling())
+    if can_cache:
+        for idx, a in enumerate(runtime_args):
+            ta = type(a)
+            if ta is int:
+                if (a == 1 and idx not in skip_eq1_indices) or a < -2147483648 or a > 2147483647:
+                    can_cache = False
+                    break
+            elif isinstance(a, torch.Tensor):
+                if idx not in skip_align_indices and a.numel() > 0 and ((a.data_ptr() & 15) != 0):
+                    can_cache = False
+                    break
+    entry = _GLUON_CK_CACHE.get(cache_key) if can_cache else None
     if entry is not None:
         run_fn, fn_handle, packed_meta, _ck = entry
         g0 = grid[0]
@@ -251,14 +246,14 @@ def _gluon_fast_triton_launch(
     if ck is not None and not torch.cuda.is_current_stream_capturing():
         _GLUON_COMPILED_AUDIT[cache_key] = ck
     if (
-        full_key is not None
+        can_cache
         and ck is not None
         and (not torch.cuda.is_current_stream_capturing())
         and hasattr(ck, "run")
         and hasattr(ck, "function")
         and hasattr(ck, "packed_metadata")
     ):
-        _GLUON_CK_CACHE[full_key] = (ck.run, ck.function, ck.packed_metadata, ck)
+        _GLUON_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata, ck)
 
 
 def _gluon_fast_tma_launch(
@@ -273,6 +268,7 @@ def _gluon_fast_tma_launch(
     *,
     extra_aligned: bool = True,
     skip_align_indices: tuple[int, ...] = (),
+    skip_eq1_indices: tuple[int, ...] = (),
 ) -> None:
     """Zero-binder C++ `ck.run` launcher for Triton 3.9 Gluon TMA kernels (`~100 us -> ~12 us`!).
 
@@ -282,31 +278,19 @@ def _gluon_fast_tma_launch(
     if _gluon_has_triton_hooks():
         jit_fn[grid](*runtime_args, **constexpr_kwargs)
         return
-    has_eq1_int = any((type(a) is int) and (a == 1) for a in runtime_args)
-    aligned_16 = extra_aligned and all(
-        (idx in skip_align_indices)
-        or (not isinstance(a, torch.Tensor))
-        or (a.numel() == 0)
-        or ((a.data_ptr() & 15) == 0)
-        for idx, a in enumerate(runtime_args)
-    )
-    can_cache = _GLUON_ENABLE_FAST_LAUNCH and aligned_16 and (not has_eq1_int) and (not torch.compiler.is_compiling())
-    full_key = (
-        (
-            cache_key,
-            tuple(
-                a.dtype
-                if isinstance(a, torch.Tensor)
-                else ((a & 15) == 0, -2147483648 <= a <= 2147483647)
-                if (type(a) is int)
-                else type(a)
-                for a in runtime_args
-            ),
-        )
-        if can_cache
-        else None
-    )
-    entry = _GLUON_CK_CACHE.get(full_key) if full_key is not None else None
+    can_cache = _GLUON_ENABLE_FAST_LAUNCH and extra_aligned and (not torch.compiler.is_compiling())
+    if can_cache:
+        for idx, a in enumerate(runtime_args):
+            ta = type(a)
+            if ta is int:
+                if (a == 1 and idx not in skip_eq1_indices) or a < -2147483648 or a > 2147483647:
+                    can_cache = False
+                    break
+            elif isinstance(a, torch.Tensor):
+                if idx not in skip_align_indices and a.numel() > 0 and ((a.data_ptr() & 15) != 0):
+                    can_cache = False
+                    break
+    entry = _GLUON_CK_CACHE.get(cache_key) if can_cache else None
     if entry is not None:
         run_fn, fn_handle, packed_meta, _ck = entry
         g0 = grid[0]
@@ -325,7 +309,7 @@ def _gluon_fast_tma_launch(
     if ck is not None and not torch.cuda.is_current_stream_capturing():
         _GLUON_COMPILED_AUDIT[audit_key] = ck
     if (
-        full_key is not None
+        can_cache
         and ck is not None
         and (not torch.cuda.is_current_stream_capturing())
         and hasattr(ck, "run")
@@ -334,7 +318,7 @@ def _gluon_fast_tma_launch(
         and hasattr(ck, "src")
         and len(ck.src.signature) == len(runtime_args) + len(constexpr_vals)
     ):
-        _GLUON_CK_CACHE[full_key] = (ck.run, ck.function, ck.packed_metadata, ck)
+        _GLUON_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata, ck)
 
 
 def _gluon_record_compiled(key: Any, ck: Any) -> None:
@@ -468,7 +452,10 @@ if _HAS_GLUON:
         s_u32 = ttgl.convert_layout(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24), r1d_lay)
         return q_u16, s_u32, safe_bm
 
-    @gluon.jit
+    @gluon.jit(
+        do_not_specialize=("sr_seed_u32", "scale_mult"),
+        do_not_specialize_on_alignment=("amax_i32_ptr", "next_amax_i32_ptr"),
+    )
     def _gluon_nvfp4_q64_tma_40k_kernel(
         x_desc,                 # [R, C] bf16, block [128, 128]
         q64_desc,               # [64, 64] bf16, block [64, 64]
@@ -693,7 +680,10 @@ if _HAS_GLUON:
             ai32 = safe.to(ttgl.int32, bitcast=True)
             ttgl.atomic_max(next_amax_i32_ptr, ai32)
 
-    @gluon.jit
+    @gluon.jit(
+        do_not_specialize=("sr_seed_u32", "scale_mult"),
+        do_not_specialize_on_alignment=("amax_i32_ptr", "next_amax_i32_ptr"),
+    )
     def _gluon_nvfp4_q64_dualtma_72k_kernel(
         x_desc,                 # [R, C] bf16, block [128, 128]
         da_desc,                # [R, C] bf16, block [128, 128]
@@ -790,14 +780,16 @@ if _HAS_GLUON:
             mbarrier.wait(bar_tma, tma_phase)
             tma_phase ^= 1
 
+            # Sequential half-tile reduction drops peak regs from ~185 -> <=128, unlocking 3 CTAs/SM 1-wave persistence!
             x0 = a_smem.slice(0, 64, dim=1).load(lay64).to(ttgl.float32)
             d0 = da_smem.slice(0, 64, dim=1).load(lay64).to(ttgl.float32)
             v0 = ttgl.where(x0 > 0.0, d0 * (2.0 * x0), 0.0).to(ttgl.bfloat16)
+            ttgl.barrier()
+            a_smem.slice(0, 64, dim=1).store(v0)
             x1 = a_smem.slice(64, 64, dim=1).load(lay64).to(ttgl.float32)
             d1 = da_smem.slice(64, 64, dim=1).load(lay64).to(ttgl.float32)
             v1 = ttgl.where(x1 > 0.0, d1 * (2.0 * x1), 0.0).to(ttgl.bfloat16)
             ttgl.barrier()
-            a_smem.slice(0, 64, dim=1).store(v0)
             a_smem.slice(64, 64, dim=1).store(v1)
             fence_async_shared()
             ttgl.barrier()
@@ -933,7 +925,7 @@ if _HAS_GLUON:
             ai32 = safe.to(ttgl.int32, bitcast=True)
             ttgl.atomic_max(next_amax_i32_ptr, ai32)
 
-    @gluon.jit
+    @gluon.jit(do_not_specialize=("site_idx", "sr_seed_u32", "scale_mult"))
     def _gluon_nvfp4_batched3_tma_40k_kernel(
         x0_desc,
         x1_desc,
@@ -2009,21 +2001,20 @@ def _impl_gluon_nvfp4_quant_delayed(
                 "USE_SR": bool(use_sr),
                 "NEED_ROW": bool(need_row), "NEED_COL": bool(need_col),
                 "TRACK_NEXT_AMAX": True, "IS_DELAYED": True,
-                "num_warps": 4,
+                "num_warps": 4, "maxnreg": 128,
             }
             ck_key = (
                 "nv4_tma40k", dev.index, bool(use_sr), bool(need_row), bool(need_col),
-                slot_align_tag,
                 _gluon_int_spec_tag(R_pad), _gluon_int_spec_tag(C),
                 _gluon_int_spec_tag(num_r_tiles), _gluon_int_spec_tag(num_c_tiles),
                 _gluon_int_spec_tag(num_c_atoms), _gluon_int_spec_tag(num_r_atoms),
-                _gluon_int_spec_tag(eff_seed_i),
             )
             audit_key = ("nv4_tma40k", dev.index, bool(use_sr), bool(need_row), bool(need_col))
             _gluon_fast_tma_launch(
                 _gluon_nvfp4_q64_tma_40k_kernel, ck_key, audit_key,
                 (n_ctas,), r_args, ce_vals, kw, dev,
                 skip_align_indices=(6, 7),
+                skip_eq1_indices=(16,),
             )
         elif fm == 2 and _can_use_gluon_tma_nvfp4(xc, R, C, use_rht) and _can_use_gluon_tma_nvfp4(dac, R, C, use_rht):
             x_desc = TensorDescriptor.from_tensor(xc, [128, 128], _GLUON_LAY128_BF16)
@@ -2042,24 +2033,23 @@ def _impl_gluon_nvfp4_quant_delayed(
                 "USE_SR": bool(use_sr),
                 "NEED_ROW": bool(need_row), "NEED_COL": bool(need_col),
                 "TRACK_NEXT_AMAX": True, "IS_DELAYED": True,
-                "num_warps": 4,
+                "num_warps": 4, "maxnreg": 128,
             }
             ck_key = (
                 "nv4_dtma72k", dev.index, bool(use_sr), bool(need_row), bool(need_col),
-                slot_align_tag,
                 _gluon_int_spec_tag(R_pad), _gluon_int_spec_tag(C),
                 _gluon_int_spec_tag(num_r_tiles), _gluon_int_spec_tag(num_c_tiles),
                 _gluon_int_spec_tag(num_c_atoms), _gluon_int_spec_tag(num_r_atoms),
-                _gluon_int_spec_tag(eff_seed_i),
             )
             audit_key = ("nv4_dtma72k", dev.index, bool(use_sr), bool(need_row), bool(need_col))
             _gluon_fast_tma_launch(
                 _gluon_nvfp4_q64_dualtma_72k_kernel, ck_key, audit_key,
                 (n_ctas,), r_args, ce_vals, kw, dev,
                 skip_align_indices=(7, 8),
+                skip_eq1_indices=(17,),
             )
         else:
-            # Fast-launched Triton fallback for FUSE_MODE == 1 (a_relu2_fwd), small weights, and all non-TMA shapes/dtypes!
+            # Fast-launched Triton fallback for FUSE_MODE == 1 (a_relu2_fwd), small weights (incl. direct FP32 master weights!), and all non-TMA shapes/dtypes!
             q64_mat = _so_nv4m.get_rht64_block_diag_bf16(dev) if use_rht else xc
             use_ptx = is_gluon_sm103_available(dev)
             nw = 8 if fm == 2 else 4
@@ -2074,10 +2064,10 @@ def _impl_gluon_nvfp4_quant_delayed(
                 "TRACK_NEXT_AMAX": True, "IS_DELAYED": True, "num_warps": nw,
             }
             ck_key = (
-                "nv4_triton_fb", dev.index, xc.dtype, fm, bool(use_rht), bool(use_sr),
+                "nv4_triton_fb", dev.index, xc.dtype, dac.dtype, fm, bool(use_rht), bool(use_sr),
                 use_ptx, bool(need_row), bool(need_col), slot_align_tag,
                 _gluon_int_spec_tag(R), _gluon_int_spec_tag(R_pad), _gluon_int_spec_tag(C),
-                _gluon_int_spec_tag(num_c_atoms), _gluon_int_spec_tag(num_r_atoms), _gluon_int_spec_tag(eff_seed_i),
+                _gluon_int_spec_tag(num_c_atoms), _gluon_int_spec_tag(num_r_atoms),
             )
             _gluon_fast_triton_launch(
                 _so_nv4m._nvfp4_single_load_128x128_kernel,
@@ -2087,6 +2077,7 @@ def _impl_gluon_nvfp4_quant_delayed(
                 kw,
                 dev,
                 skip_align_indices=(3, 4),
+                skip_eq1_indices=(15,),
             )
 
         return (
@@ -2192,19 +2183,19 @@ def _impl_gluon_nvfp4_batched3_delayed(
                 "PACK_MODE": 1, "USE_SR": bool(use_sr),
                 "NEED_ROW": bool(need_row), "NEED_COL": bool(need_col),
                 "TRACK_NEXT_AMAX": True, "IS_DELAYED": True,
-                "num_warps": 4,
+                "num_warps": 4, "maxnreg": 128,
             }
             ck_key = (
                 "nv4_b3_tma40k", dev.index, bool(use_sr), bool(need_row), bool(need_col),
                 _gluon_int_spec_tag(R_pad), _gluon_int_spec_tag(C),
                 _gluon_int_spec_tag(nr), _gluon_int_spec_tag(nc),
                 _gluon_int_spec_tag(nc_a), _gluon_int_spec_tag(nr_a),
-                _gluon_int_spec_tag(s_idx), _gluon_int_spec_tag(eff_seed_i),
             )
             audit_key = ("nv4_b3_tma40k", dev.index, bool(use_sr), bool(need_row), bool(need_col))
             _gluon_fast_tma_launch(
                 _gluon_nvfp4_batched3_tma_40k_kernel, ck_key, audit_key,
                 (n_ctas,), r_args, ce_vals, kw, dev,
+                skip_eq1_indices=(16, 17),
             )
             return (
                 q_row_u8.view(torch.float4_e2m1fn_x2) if need_row else torch.empty((0,), device=dev, dtype=torch.float4_e2m1fn_x2),
@@ -2768,6 +2759,37 @@ _hyena_fftconv2d_64_sm103_fwd_v1.register_autograd(
 )
 
 
+class _GluonHyenaFFT64EagerFn(torch.autograd.Function):
+    """Zero-custom_op-overhead eager autograd wrapper for `gluon_hyena_fftconv2d_64`."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, k: torch.Tensor, shortcut: torch.Tensor, crop_h: int, crop_w: int) -> torch.Tensor:
+        target_dtype = _gluon_resolve_cuda_compute_dtype(x)
+        with torch.amp.autocast("cuda", enabled=False):
+            xc = x.to(dtype=target_dtype) if (x.is_cuda and x.dtype in (torch.float32, torch.bfloat16, torch.float16) and x.dtype != target_dtype) else x
+            kc = k.to(dtype=target_dtype) if (k.is_cuda and k.dtype in (torch.float32, torch.bfloat16, torch.float16) and k.dtype != target_dtype) else k
+            out, Kr, Ki, Knr, Kni = _impl_gluon_hyena_fft64_fwd(xc, kc, shortcut, int(crop_h), int(crop_w))
+        ctx.save_for_backward(xc, kc, shortcut, Kr, Ki, Knr, Kni)
+        ctx.crop_h = int(crop_h)
+        ctx.crop_w = int(crop_w)
+        ctx.x_dtype = x.dtype
+        ctx.k_dtype = k.dtype
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        xc, kc, shortcut, Kr, Ki, Knr, Kni = ctx.saved_tensors
+        with torch.amp.autocast("cuda", enabled=False):
+            dx, dk, ds = _impl_gluon_hyena_fft64_bwd(
+                xc, kc, shortcut, grad_out, Kr, Ki, Knr, Kni, ctx.crop_h, ctx.crop_w
+            )
+            if dx.dtype != ctx.x_dtype:
+                dx = dx.to(dtype=ctx.x_dtype)
+            if dk.dtype != ctx.k_dtype:
+                dk = dk.to(dtype=ctx.k_dtype)
+        return dx, dk, ds, None, None
+
+
 def gluon_hyena_fftconv2d_64(
     x: torch.Tensor,
     k: torch.Tensor,
@@ -2776,6 +2798,8 @@ def gluon_hyena_fftconv2d_64(
     crop_w: int,
 ) -> torch.Tensor:
     """Differentiable `sm_103` Gluon Block-Complex TF32 `tcgen05_mma` `64x64` 2D FFT-conv + shortcut."""
+    if _use_eager_fastpath(x):
+        return _GluonHyenaFFT64EagerFn.apply(x, k, shortcut, int(crop_h), int(crop_w))
     out, _, _, _, _ = _hyena_fftconv2d_64_sm103_fwd_v1(x, k, shortcut, int(crop_h), int(crop_w))
     return out
 
@@ -2935,7 +2959,7 @@ def _exec_add_rmsnorm_nvfp4_2stage(
             sg_c,
         )
 
-    return _so_nv4m._fused_rmsnorm_nvfp4_quant_2stage_v1(
+    return _so_nv4m._fused_rmsnorm_nvfp4_w6_v1(
         x_2d, res_2d, norm_w, float(eps), bool(has_residual), bool(store_x_sum), True, bool(use_rht), True, bool(need_col)
     )
 
@@ -2957,15 +2981,22 @@ class _GluonAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
         use_bwd_sr: bool,
         grad_enabled: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         orig_shape = x_base.shape
         D = orig_shape[-1]
         M = x_base.numel() // D
         target_dtype = _gluon_resolve_cuda_compute_dtype(x_base)
         x_2d = (x_base.to(dtype=target_dtype) if x_base.dtype != target_dtype else x_base).reshape(M, D).contiguous()
         res_2d = (mix_delta.to(dtype=target_dtype) if mix_delta.dtype != target_dtype else mix_delta).reshape(M, D).contiguous()
-        w1_2d = w1.to(dtype=target_dtype) if w1.dtype != target_dtype else w1
-        w2_2d = w2.to(dtype=target_dtype) if w2.dtype != target_dtype else w2
-        need_bwd = bool(grad_enabled) and any(t.requires_grad for t in (x_base, mix_delta, norm_w, w1, w2))
+        # Quantize FP32 master weights directly to NVFP4 (ZERO .to(bf16) copy or double-quantization!)
+        w1_2d = w1
+        w2_2d = w2
+        x_req = x_base.requires_grad or mix_delta.requires_grad or norm_w.requires_grad
+        w1_req = w1.requires_grad
+        w2_req = w2.requires_grad
+        need_norm_bwd = bool(grad_enabled) and x_req
+        need_dh = bool(grad_enabled) and (x_req or w1_req)
+        need_bwd = bool(grad_enabled) and (x_req or w1_req or w2_req)
         use_ring = amax_ring is not None and amax_ring.numel() >= _so_nv4m.NVFP4_RING_NUM_SITES * _so_nv4m.NVFP4_RING_SLOTS
         force_exact = not need_bwd
 
@@ -2974,18 +3005,18 @@ class _GluonAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
                 _exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
 
             x_sum_2d, rstd, x_row, sx_row, x_col_t, sx_col, sx_gr, sx_gc = _exec_add_rmsnorm_nvfp4_2stage(
-                x_2d, res_2d, norm_w, float(eps), True, True, bool(use_rht), bool(need_bwd and w1.requires_grad)
+                x_2d, res_2d, norm_w, float(eps), True, True, bool(use_rht), bool(need_bwd and w1_req)
             )
 
             empty = _gluon_empty_sentinel(x_2d.device, target_dtype)
             if use_ring:
                 w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _exec_gluon_nvfp4_quant_delayed(
                     w1_2d, empty, amax_ring, _so_nv4m.SITE_W1, _so_nv4m.DEFAULT_SITE_HEADROOMS[_so_nv4m.SITE_W1],
-                    0, bool(use_rht), False, False, 0, True, bool(need_bwd), force_exact,
+                    0, bool(use_rht), False, False, 0, True, need_norm_bwd, force_exact,
                 )
             else:
                 w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _so_nv4m._nvfp4_quant_dual_v1(
-                    w1_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd)
+                    w1_2d, empty, 0, bool(use_rht), False, 0, True, need_norm_bwd
                 )
 
             h_pad = _nvfp4_scaled_mm_fast(x_row, sx_row, sx_gr, w1_row.t(), sw1_row, sw1_g, output_dtype=target_dtype)
@@ -2995,18 +3026,18 @@ class _GluonAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
             if use_ring:
                 a_row, sa_row, a_col_t, sa_col, sa_g = _exec_gluon_nvfp4_quant_delayed(
                     h_2d, empty, amax_ring, _so_nv4m.SITE_A, _so_nv4m.DEFAULT_SITE_HEADROOMS[_so_nv4m.SITE_A],
-                    1, bool(use_rht), False, False, 0, True, bool(need_bwd and w2.requires_grad), force_exact,
+                    1, bool(use_rht), False, False, 0, True, bool(need_bwd and w2_req), force_exact,
                 )
                 w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _exec_gluon_nvfp4_quant_delayed(
                     w2_2d, empty, amax_ring, _so_nv4m.SITE_W2, _so_nv4m.DEFAULT_SITE_HEADROOMS[_so_nv4m.SITE_W2],
-                    0, bool(use_rht), False, False, 0, True, bool(need_bwd), force_exact,
+                    0, bool(use_rht), False, False, 0, True, need_dh, force_exact,
                 )
             else:
                 a_row, sa_row, a_col_t, sa_col, sa_g = _so_nv4m._nvfp4_quant_dual_v1(
-                    h_2d, empty, 1, bool(use_rht), False, 0, True, bool(need_bwd and w2.requires_grad)
+                    h_2d, empty, 1, bool(use_rht), False, 0, True, bool(need_bwd and w2_req)
                 )
                 w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _so_nv4m._nvfp4_quant_dual_v1(
-                    w2_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd)
+                    w2_2d, empty, 0, bool(use_rht), False, 0, True, need_dh
                 )
 
             y_pad = _nvfp4_scaled_mm_fast(a_row, sa_row, sa_g, w2_row.t(), sw2_row, sw2_g, output_dtype=target_dtype)
@@ -3141,7 +3172,7 @@ def _gluon_split3_2d(qkv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, tor
 
 
 class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
-    """Fused `(Add+)RMSNorm1 + Shared-QKV NVFP4` using 1-GEMM packed `[M, 3*D]` FWD + Gluon 3-TMA `dqkv` BWD."""
+    """Fused `(Add+)RMSNorm1 + Shared-QKV NVFP4` honoring `use_packed_fwd` (3x GEMMs vs 1-GEMM+split3) + Gluon 3-TMA `dqkv` BWD."""
 
     @staticmethod
     def forward(
@@ -3158,6 +3189,7 @@ class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
         use_rht: bool,
         use_bwd_sr: bool,
         use_delayed_amax: bool,
+        use_packed_fwd: bool,
         grad_enabled: bool,
     ):
         ctx.set_materialize_grads(False)
@@ -3172,10 +3204,13 @@ class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
             if has_res
             else x_2d
         )
-        wq_2d = wq.to(dtype=target_dtype) if wq.dtype != target_dtype else wq
-        wk_2d = wk.to(dtype=target_dtype) if wk.dtype != target_dtype else wk
-        wv_2d = wv.to(dtype=target_dtype) if wv.dtype != target_dtype else wv
-        need_bwd = bool(grad_enabled) and any(t is not None and t.requires_grad for t in (x_in, res_in, norm_w, wq, wk, wv))
+        # Quantize FP32 master weights directly to NVFP4 (ZERO .to(bf16) copy or double-quantization!)
+        wq_2d = wq
+        wk_2d = wk
+        wv_2d = wv
+        need_dh = bool(grad_enabled) and any(t is not None and t.requires_grad for t in (x_in, res_in, norm_w))
+        need_any_dw = bool(grad_enabled) and any(t.requires_grad for t in (wq, wk, wv))
+        need_bwd = need_dh or need_any_dw
         use_ring = (
             bool(use_delayed_amax)
             and amax_ring is not None
@@ -3183,87 +3218,97 @@ class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
         )
         force_exact = not need_bwd
 
-        if use_ring and (not force_exact) and (not _so_nv4m._is_checkpoint_recomputing()):
-            _exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
+        with torch.amp.autocast("cuda", enabled=False):
+            if use_ring and (not force_exact) and (not _so_nv4m._is_checkpoint_recomputing()):
+                _exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
 
-        x_sum_opt, y_2d, rstd, h_row, sh_row, h_col_t, sh_col, sh_gr, sh_gc = _so_nv4q._exec_rmsnorm_nvfp4_quant(
-            x_2d, res_2d, norm_w, float(eps), has_res, bool(return_y), bool(use_rht), True, bool(need_bwd)
-        )
-        x_sum_2d = x_sum_opt if has_res else x_2d
-
-        empty = _gluon_empty_sentinel(x_2d.device, target_dtype)
-        same_qkv = (
-            wq_2d.shape == wk_2d.shape == wv_2d.shape
-            and wq_2d.dtype == wk_2d.dtype == wv_2d.dtype
-            and (wq_2d.shape[0] % 128 == 0)
-            and (wq_2d.shape[1] % 64 == 0)
-        )
-        packed_w = bool(
-            use_ring
-            and (not force_exact)
-            and same_qkv
-            and _so_nv4m._is_ring_site_seeded(amax_ring, _so_nv4q.QKV_SITE_WQKV)  # type: ignore[arg-type]
-        )
-        seed_wqkv_on_bwd = False
-
-        if packed_w:
-            wqkv_r, swqkv_r, wqkv_c, swqkv_c, swqkv_g = _exec_gluon_nvfp4_batched3_delayed(
-                wq_2d, wk_2d, wv_2d, amax_ring, _so_nv4q.QKV_SITE_WQKV,  # type: ignore[arg-type]
-                _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_WQKV],
-                0, bool(use_rht), False, False, 0, True, bool(need_bwd), False,
+            x_sum_opt, y_2d, rstd, h_row, sh_row, h_col_t, sh_col, sh_gr, sh_gc = _so_nv4q._exec_rmsnorm_nvfp4_quant(
+                x_2d, res_2d, norm_w, float(eps), has_res, bool(return_y), bool(use_rht), True, need_any_dw
             )
-            N_out = wq_2d.shape[0]
-            w_cat = wqkv_r.view(3 * N_out, wqkv_r.shape[2])
-            sw_cat = swqkv_r.view(3 * swqkv_r.shape[1], swqkv_r.shape[2])
-            qkv_pad = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_gr, w_cat.t(), sw_cat, swqkv_g, output_dtype=target_dtype)
-            qkv_m = qkv_pad.narrow(0, 0, M) if qkv_pad.shape[0] != M else qkv_pad
-            q_2d, k_2d, v_2d = _gluon_split3_2d(qkv_m)
-            q_out = q_2d.view(*orig_shape[:-1], wq.shape[0])
-            k_out = k_2d.view(*orig_shape[:-1], wk.shape[0])
-            v_out = v_2d.view(*orig_shape[:-1], wv.shape[0])
-            if need_bwd:
-                ctx.save_for_backward(
-                    x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc,
-                    wqkv_c, swqkv_c, swqkv_g,
+            x_sum_2d = x_sum_opt if has_res else x_2d
+
+            empty = _gluon_empty_sentinel(x_2d.device, target_dtype)
+            same_qkv = (
+                wq_2d.shape == wk_2d.shape == wv_2d.shape
+                and wq_2d.dtype == wk_2d.dtype == wv_2d.dtype
+                and (wq_2d.shape[0] % 128 == 0)
+                and (wq_2d.shape[1] % 64 == 0)
+            )
+            packed_w = bool(
+                use_ring
+                and (not force_exact)
+                and same_qkv
+                and _so_nv4m._is_ring_site_seeded(amax_ring, _so_nv4q.QKV_SITE_WQKV)  # type: ignore[arg-type]
+            )
+            seed_wqkv_on_bwd = False
+
+            if packed_w:
+                wqkv_r, swqkv_r, wqkv_c, swqkv_c, swqkv_g = _exec_gluon_nvfp4_batched3_delayed(
+                    wq_2d, wk_2d, wv_2d, amax_ring, _so_nv4q.QKV_SITE_WQKV,  # type: ignore[arg-type]
+                    _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_WQKV],
+                    0, bool(use_rht), False, False, 0, True, need_dh, False,
                 )
-                ctx.amax_ring = amax_ring
-        else:
-            if use_ring:
-                wq_r, swq_r, wq_c, swq_c, swq_g = _exec_gluon_nvfp4_quant_delayed(
-                    wq_2d, empty, amax_ring, _so_nv4q.QKV_SITE_WQ, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_WQ],  # type: ignore[arg-type]
-                    0, bool(use_rht), False, False, 0, True, bool(need_bwd), force_exact,
-                )
-                wk_r, swk_r, wk_c, swk_c, swk_g = _exec_gluon_nvfp4_quant_delayed(
-                    wk_2d, empty, amax_ring, _so_nv4q.QKV_SITE_WK, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_WK],  # type: ignore[arg-type]
-                    0, bool(use_rht), False, False, 0, True, bool(need_bwd), force_exact,
-                )
-                wv_r, swv_r, wv_c, swv_c, swv_g = _exec_gluon_nvfp4_quant_delayed(
-                    wv_2d, empty, amax_ring, _so_nv4q.QKV_SITE_WV, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_WV],  # type: ignore[arg-type]
-                    0, bool(use_rht), False, False, 0, True, bool(need_bwd), force_exact,
-                )
-                if (
-                    (not force_exact)
-                    and same_qkv
-                    and (not torch.cuda.is_current_stream_capturing())
-                    and (not torch.compiler.is_compiling())
-                ):
-                    seed_wqkv_on_bwd = True
+                if use_packed_fwd:
+                    N_out = wq_2d.shape[0]
+                    w_cat = wqkv_r.view(3 * N_out, wqkv_r.shape[2])
+                    sw_cat = swqkv_r.view(3 * swqkv_r.shape[1], swqkv_r.shape[2])
+                    qkv_pad = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_gr, w_cat.t(), sw_cat, swqkv_g, output_dtype=target_dtype)
+                    qkv_m = qkv_pad.narrow(0, 0, M) if qkv_pad.shape[0] != M else qkv_pad
+                    q_2d, k_2d, v_2d = _gluon_split3_2d(qkv_m)
+                else:
+                    # Strictly honor `_gen9_use_packed_shared_qkv_fwd=False`: 3 separate GEMMs, ZERO split3 round-trip!
+                    q_pad = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_gr, wqkv_r[0].t(), swqkv_r[0], swqkv_g, output_dtype=target_dtype)
+                    k_pad = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_gr, wqkv_r[1].t(), swqkv_r[1], swqkv_g, output_dtype=target_dtype)
+                    v_pad = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_gr, wqkv_r[2].t(), swqkv_r[2], swqkv_g, output_dtype=target_dtype)
+                    q_2d = q_pad.narrow(0, 0, M) if q_pad.shape[0] != M else q_pad
+                    k_2d = k_pad.narrow(0, 0, M) if k_pad.shape[0] != M else k_pad
+                    v_2d = v_pad.narrow(0, 0, M) if v_pad.shape[0] != M else v_pad
+                q_out = q_2d.view(*orig_shape[:-1], wq.shape[0])
+                k_out = k_2d.view(*orig_shape[:-1], wk.shape[0])
+                v_out = v_2d.view(*orig_shape[:-1], wv.shape[0])
+                if need_bwd:
+                    ctx.save_for_backward(
+                        x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc,
+                        wqkv_c, swqkv_c, swqkv_g,
+                    )
+                    ctx.amax_ring = amax_ring
             else:
-                wq_r, swq_r, wq_c, swq_c, swq_g = _so_nv4m._nvfp4_quant_dual_v1(wq_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd))
-                wk_r, swk_r, wk_c, swk_c, swk_g = _so_nv4m._nvfp4_quant_dual_v1(wk_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd))
-                wv_r, swv_r, wv_c, swv_c, swv_g = _so_nv4m._nvfp4_quant_dual_v1(wv_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd))
-            q_pad = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_gr, wq_r.t(), swq_r, swq_g, output_dtype=target_dtype)
-            k_pad = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_gr, wk_r.t(), swk_r, swk_g, output_dtype=target_dtype)
-            v_pad = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_gr, wv_r.t(), swv_r, swv_g, output_dtype=target_dtype)
-            q_out = (q_pad[:M] if q_pad.shape[0] != M else q_pad).view(*orig_shape[:-1], wq.shape[0])
-            k_out = (k_pad[:M] if k_pad.shape[0] != M else k_pad).view(*orig_shape[:-1], wk.shape[0])
-            v_out = (v_pad[:M] if v_pad.shape[0] != M else v_pad).view(*orig_shape[:-1], wv.shape[0])
-            if need_bwd:
-                ctx.save_for_backward(
-                    x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc,
-                    wq_c, swq_c, swq_g, wk_c, swk_c, swk_g, wv_c, swv_c, swv_g,
-                )
-                ctx.amax_ring = amax_ring if use_ring else None
+                if use_ring:
+                    wq_r, swq_r, wq_c, swq_c, swq_g = _exec_gluon_nvfp4_quant_delayed(
+                        wq_2d, empty, amax_ring, _so_nv4q.QKV_SITE_WQ, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_WQ],  # type: ignore[arg-type]
+                        0, bool(use_rht), False, False, 0, True, need_dh, force_exact,
+                    )
+                    wk_r, swk_r, wk_c, swk_c, swk_g = _exec_gluon_nvfp4_quant_delayed(
+                        wk_2d, empty, amax_ring, _so_nv4q.QKV_SITE_WK, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_WK],  # type: ignore[arg-type]
+                        0, bool(use_rht), False, False, 0, True, need_dh, force_exact,
+                    )
+                    wv_r, swv_r, wv_c, swv_c, swv_g = _exec_gluon_nvfp4_quant_delayed(
+                        wv_2d, empty, amax_ring, _so_nv4q.QKV_SITE_WV, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_WV],  # type: ignore[arg-type]
+                        0, bool(use_rht), False, False, 0, True, need_dh, force_exact,
+                    )
+                    if (
+                        (not force_exact)
+                        and same_qkv
+                        and (not torch.cuda.is_current_stream_capturing())
+                        and (not torch.compiler.is_compiling())
+                    ):
+                        seed_wqkv_on_bwd = True
+                else:
+                    wq_r, swq_r, wq_c, swq_c, swq_g = _so_nv4m._nvfp4_quant_dual_v1(wq_2d, empty, 0, bool(use_rht), False, 0, True, need_dh)
+                    wk_r, swk_r, wk_c, swk_c, swk_g = _so_nv4m._nvfp4_quant_dual_v1(wk_2d, empty, 0, bool(use_rht), False, 0, True, need_dh)
+                    wv_r, swv_r, wv_c, swv_c, swv_g = _so_nv4m._nvfp4_quant_dual_v1(wv_2d, empty, 0, bool(use_rht), False, 0, True, need_dh)
+                q_pad = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_gr, wq_r.t(), swq_r, swq_g, output_dtype=target_dtype)
+                k_pad = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_gr, wk_r.t(), swk_r, swk_g, output_dtype=target_dtype)
+                v_pad = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_gr, wv_r.t(), swv_r, swv_g, output_dtype=target_dtype)
+                q_out = (q_pad[:M] if q_pad.shape[0] != M else q_pad).view(*orig_shape[:-1], wq.shape[0])
+                k_out = (k_pad[:M] if k_pad.shape[0] != M else k_pad).view(*orig_shape[:-1], wk.shape[0])
+                v_out = (v_pad[:M] if v_pad.shape[0] != M else v_pad).view(*orig_shape[:-1], wv.shape[0])
+                if need_bwd:
+                    ctx.save_for_backward(
+                        x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc,
+                        wq_c, swq_c, swq_g, wk_c, swk_c, swk_g, wv_c, swv_c, swv_g,
+                    )
+                    ctx.amax_ring = amax_ring if use_ring else None
 
         if need_bwd:
             ctx.orig_shape = orig_shape
@@ -3301,152 +3346,153 @@ class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
         ring = ctx.amax_ring
         Dq = ctx.D_q
 
-        use_packed3_dg = (
-            ctx.packed_w
-            and ctx.use_ring
-            and ring is not None
-            and gq is not None
-            and gk is not None
-            and gv is not None
-            and (Dq % 128 == 0)
-            and _so_nv4m._is_ring_site_seeded(ring, _so_nv4q.QKV_SITE_DQKV)
-        )
-
-        if use_packed3_dg:
-            x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc, wqkv_c, swqkv_c, swqkv_g = saved
-            dq_2d = (gq.to(dtype=tdt) if gq.dtype != tdt else gq).reshape(M, Dq).contiguous()
-            dk_2d = (gk.to(dtype=tdt) if gk.dtype != tdt else gk).reshape(M, Dq).contiguous()
-            dv_2d = (gv.to(dtype=tdt) if gv.dtype != tdt else gv).reshape(M, Dq).contiguous()
-            need_dw = any(ctx.needs_input_grad[3:6])
-            dqkv_r, sdqkv_r, dqkv_c, sdqkv_c, sdqkv_g = _exec_gluon_nvfp4_batched3_delayed(
-                dq_2d, dk_2d, dv_2d, ring, _so_nv4q.QKV_SITE_DQKV,
-                _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_DQKV],
-                1, ctx.use_rht, ctx.use_bwd_sr, True, 0, need_dx, need_dw, False,
-            )
-            dwq = dwk = dwv = None
-            if need_dw:
-                dwqkv = _nvfp4_wgrad_scaled_mm_fast(dqkv_c, sdqkv_c, sdqkv_g, h_col_t.t(), sh_col, sh_gc, ctx.wq_dtype)
-                dwq = dwqkv[:Dq].contiguous() if ctx.needs_input_grad[3] else None
-                dwk = dwqkv[Dq : 2 * Dq].contiguous().to(ctx.wk_dtype) if ctx.needs_input_grad[4] else None
-                dwv = dwqkv[2 * Dq :].contiguous().to(ctx.wv_dtype) if ctx.needs_input_grad[5] else None
-            dx_out = dnorm_w = None
-            if need_dx:
-                dh_pad = _nvfp4_scaled_mm_fast(dqkv_r, sdqkv_r, sdqkv_g, wqkv_c.t(), swqkv_c, swqkv_g, output_dtype=tdt)
-                dh = dh_pad[:M] if dh_pad.shape[0] != M else dh_pad
-                has_y = ctx.return_y and gy_opt is not None and gy_opt.numel() > 0
-                dy_opt_2d = (gy_opt.to(dtype=tdt) if gy_opt.dtype != tdt else gy_opt).reshape(M, D).contiguous() if has_y else empty
-                has_dsum = gx_sum is not None
-                dsum_2d = (gx_sum.to(dtype=tdt) if gx_sum.dtype != tdt else gx_sum).reshape(M, D).contiguous() if has_dsum else empty
-                dx_2d, dnorm_w = _so_nv4q._exec_rmsnorm_bwd_multi(
-                    x_sum_2d, norm_w, dh, dy_opt_2d if has_y else empty, empty, empty, dsum_2d, rstd, has_y, False, False, has_dsum
-                )
-                dx_out = dx_2d.view(ctx.orig_shape)
-        else:
-            if ctx.packed_w:
-                x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc, wqkv_c, swqkv_c, swqkv_g = saved
-                D_in, n3_half = wqkv_c.shape
-                n_half = n3_half // 3
-                num_c_t = _ceil_div(D_in, 128)
-                nr_a = swqkv_c.shape[1] // 12
-                sw_5d = swqkv_c.view(torch.uint8).view(num_c_t, 3, nr_a, 128, 4)
-                wq_c = wqkv_c[:, 0:n_half].contiguous()
-                wk_c = wqkv_c[:, n_half : 2 * n_half].contiguous()
-                wv_c = wqkv_c[:, 2 * n_half : 3 * n_half].contiguous()
-                swq_c = sw_5d[:, 0].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
-                swk_c = sw_5d[:, 1].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
-                swv_c = sw_5d[:, 2].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
-                swq_g = swk_g = swv_g = swqkv_g
-            else:
-                x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc, wq_c, swq_c, swq_g, wk_c, swk_c, swk_g, wv_c, swv_c, swv_g = saved
-            dhs = []
-            dws = []
-            for idx_w, (g_i, wc_i, swc_i, swg_i, site_d, w_dt) in enumerate((
-                (gq, wq_c, swq_c, swq_g, _so_nv4q.QKV_SITE_DQ, ctx.wq_dtype),
-                (gk, wk_c, swk_c, swk_g, _so_nv4q.QKV_SITE_DK, ctx.wk_dtype),
-                (gv, wv_c, swv_c, swv_g, _so_nv4q.QKV_SITE_DV, ctx.wv_dtype),
-            )):
-                need_w_i = bool(ctx.needs_input_grad[3 + idx_w])
-                if g_i is None:
-                    dws.append(None)
-                    continue
-                g_2d = (g_i.to(dtype=tdt) if g_i.dtype != tdt else g_i).reshape(M, g_i.shape[-1]).contiguous()
-                if ctx.use_ring:
-                    gr, sgr, gc, sgc, sgg = _exec_gluon_nvfp4_quant_delayed(
-                        g_2d, empty, ring, site_d, _so_nv4q.DEFAULT_QKV_HEADROOMS[site_d],
-                        0, ctx.use_rht, ctx.use_bwd_sr, True, 0, need_dx, need_w_i, False,
-                    )
-                else:
-                    gr, sgr, gc, sgc, sgg = _so_nv4m._nvfp4_quant_dual_auto_sr_v1(
-                        g_2d, empty, 0, ctx.use_rht, ctx.use_bwd_sr, need_dx, need_w_i
-                    )
-                dws.append(
-                    _nvfp4_wgrad_scaled_mm_fast(gc, sgc, sgg, h_col_t.t(), sh_col, sh_gc, w_dt) if need_w_i else None
-                )
-                if need_dx:
-                    dh_p = _nvfp4_scaled_mm_fast(gr, sgr, sgg, wc_i.t(), swc_i, swg_i, output_dtype=tdt)
-                    dhs.append(dh_p[:M] if dh_p.shape[0] != M else dh_p)
-            dwq, dwk, dwv = dws
-            if ctx.return_y and gy_opt is not None and gy_opt.numel() > 0:
-                dhs.append((gy_opt.to(dtype=tdt) if gy_opt.dtype != tdt else gy_opt).reshape(M, D).contiguous())
-            dx_out = dnorm_w = None
-            if need_dx:
-                has_dsum = gx_sum is not None
-                dsum_2d = (gx_sum.to(dtype=tdt) if gx_sum.dtype != tdt else gx_sum).reshape(M, D).contiguous() if has_dsum else empty
-                if len(dhs) == 0:
-                    dx_out = dsum_2d.view(ctx.orig_shape) if has_dsum else None
-                else:
-                    n_dy = min(len(dhs), 4)
-                    while len(dhs) < 4:
-                        dhs.append(empty)
-                    dx_2d, dnorm_w = _so_nv4q._exec_rmsnorm_bwd_multi(
-                        x_sum_2d, norm_w, dhs[0], dhs[1], dhs[2], dhs[3], dsum_2d, rstd,
-                        n_dy >= 2, n_dy >= 3, n_dy >= 4, has_dsum,
-                    )
-                    dx_out = dx_2d.view(ctx.orig_shape)
-
-            # Seed QKV_SITE_DQKV after Step-0 unpacked backward so Step 1+ uses 1-launch Gluon 3-TMA dqkv!
-            if (
-                ctx.use_ring
+        with torch.amp.autocast("cuda", enabled=False):
+            use_packed3_dg = (
+                ctx.packed_w
+                and ctx.use_ring
                 and ring is not None
                 and gq is not None
                 and gk is not None
                 and gv is not None
                 and (Dq % 128 == 0)
-                and (not _so_nv4m._is_ring_site_seeded(ring, _so_nv4q.QKV_SITE_DQKV))
+                and _so_nv4m._is_ring_site_seeded(ring, _so_nv4q.QKV_SITE_DQKV)
+            )
+
+            if use_packed3_dg:
+                x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc, wqkv_c, swqkv_c, swqkv_g = saved
+                dq_2d = (gq.to(dtype=tdt) if gq.dtype != tdt else gq).reshape(M, Dq).contiguous()
+                dk_2d = (gk.to(dtype=tdt) if gk.dtype != tdt else gk).reshape(M, Dq).contiguous()
+                dv_2d = (gv.to(dtype=tdt) if gv.dtype != tdt else gv).reshape(M, Dq).contiguous()
+                need_dw = any(ctx.needs_input_grad[3:6])
+                dqkv_r, sdqkv_r, dqkv_c, sdqkv_c, sdqkv_g = _exec_gluon_nvfp4_batched3_delayed(
+                    dq_2d, dk_2d, dv_2d, ring, _so_nv4q.QKV_SITE_DQKV,
+                    _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_DQKV],
+                    1, ctx.use_rht, ctx.use_bwd_sr, True, 0, need_dx, need_dw, False,
+                )
+                dwq = dwk = dwv = None
+                if need_dw:
+                    dwqkv = _nvfp4_wgrad_scaled_mm_fast(dqkv_c, sdqkv_c, sdqkv_g, h_col_t.t(), sh_col, sh_gc, ctx.wq_dtype)
+                    dwq = dwqkv[:Dq].contiguous() if ctx.needs_input_grad[3] else None
+                    dwk = dwqkv[Dq : 2 * Dq].contiguous().to(ctx.wk_dtype) if ctx.needs_input_grad[4] else None
+                    dwv = dwqkv[2 * Dq :].contiguous().to(ctx.wv_dtype) if ctx.needs_input_grad[5] else None
+                dx_out = dnorm_w = None
+                if need_dx:
+                    dh_pad = _nvfp4_scaled_mm_fast(dqkv_r, sdqkv_r, sdqkv_g, wqkv_c.t(), swqkv_c, swqkv_g, output_dtype=tdt)
+                    dh = dh_pad[:M] if dh_pad.shape[0] != M else dh_pad
+                    has_y = ctx.return_y and gy_opt is not None and gy_opt.numel() > 0
+                    dy_opt_2d = (gy_opt.to(dtype=tdt) if gy_opt.dtype != tdt else gy_opt).reshape(M, D).contiguous() if has_y else empty
+                    has_dsum = gx_sum is not None
+                    dsum_2d = (gx_sum.to(dtype=tdt) if gx_sum.dtype != tdt else gx_sum).reshape(M, D).contiguous() if has_dsum else empty
+                    dx_2d, dnorm_w = _so_nv4q._exec_rmsnorm_bwd_multi(
+                        x_sum_2d, norm_w, dh, dy_opt_2d if has_y else empty, empty, empty, dsum_2d, rstd, has_y, False, False, has_dsum
+                    )
+                    dx_out = dx_2d.view(ctx.orig_shape)
+            else:
+                if ctx.packed_w:
+                    x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc, wqkv_c, swqkv_c, swqkv_g = saved
+                    D_in, n3_half = wqkv_c.shape
+                    n_half = n3_half // 3
+                    num_c_t = _ceil_div(D_in, 128)
+                    nr_a = swqkv_c.shape[1] // 12
+                    sw_5d = swqkv_c.view(torch.uint8).view(num_c_t, 3, nr_a, 128, 4)
+                    wq_c = wqkv_c[:, 0:n_half].contiguous()
+                    wk_c = wqkv_c[:, n_half : 2 * n_half].contiguous()
+                    wv_c = wqkv_c[:, 2 * n_half : 3 * n_half].contiguous()
+                    swq_c = sw_5d[:, 0].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
+                    swk_c = sw_5d[:, 1].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
+                    swv_c = sw_5d[:, 2].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
+                    swq_g = swk_g = swv_g = swqkv_g
+                else:
+                    x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc, wq_c, swq_c, swq_g, wk_c, swk_c, swk_g, wv_c, swv_c, swv_g = saved
+                dhs = []
+                dws = []
+                for idx_w, (g_i, wc_i, swc_i, swg_i, site_d, w_dt) in enumerate((
+                    (gq, wq_c, swq_c, swq_g, _so_nv4q.QKV_SITE_DQ, ctx.wq_dtype),
+                    (gk, wk_c, swk_c, swk_g, _so_nv4q.QKV_SITE_DK, ctx.wk_dtype),
+                    (gv, wv_c, swv_c, swv_g, _so_nv4q.QKV_SITE_DV, ctx.wv_dtype),
+                )):
+                    need_w_i = bool(ctx.needs_input_grad[3 + idx_w])
+                    if g_i is None:
+                        dws.append(None)
+                        continue
+                    g_2d = (g_i.to(dtype=tdt) if g_i.dtype != tdt else g_i).reshape(M, g_i.shape[-1]).contiguous()
+                    if ctx.use_ring:
+                        gr, sgr, gc, sgc, sgg = _exec_gluon_nvfp4_quant_delayed(
+                            g_2d, empty, ring, site_d, _so_nv4q.DEFAULT_QKV_HEADROOMS[site_d],
+                            0, ctx.use_rht, ctx.use_bwd_sr, True, 0, need_dx, need_w_i, False,
+                        )
+                    else:
+                        gr, sgr, gc, sgc, sgg = _so_nv4m._nvfp4_quant_dual_auto_sr_v1(
+                            g_2d, empty, 0, ctx.use_rht, ctx.use_bwd_sr, need_dx, need_w_i
+                        )
+                    dws.append(
+                        _nvfp4_wgrad_scaled_mm_fast(gc, sgc, sgg, h_col_t.t(), sh_col, sh_gc, w_dt) if need_w_i else None
+                    )
+                    if need_dx:
+                        dh_p = _nvfp4_scaled_mm_fast(gr, sgr, sgg, wc_i.t(), swc_i, swg_i, output_dtype=tdt)
+                        dhs.append(dh_p[:M] if dh_p.shape[0] != M else dh_p)
+                dwq, dwk, dwv = dws
+                if ctx.return_y and gy_opt is not None and gy_opt.numel() > 0:
+                    dhs.append((gy_opt.to(dtype=tdt) if gy_opt.dtype != tdt else gy_opt).reshape(M, D).contiguous())
+                dx_out = dnorm_w = None
+                if need_dx:
+                    has_dsum = gx_sum is not None
+                    dsum_2d = (gx_sum.to(dtype=tdt) if gx_sum.dtype != tdt else gx_sum).reshape(M, D).contiguous() if has_dsum else empty
+                    if len(dhs) == 0:
+                        dx_out = dsum_2d.view(ctx.orig_shape) if has_dsum else None
+                    else:
+                        n_dy = min(len(dhs), 4)
+                        while len(dhs) < 4:
+                            dhs.append(empty)
+                        dx_2d, dnorm_w = _so_nv4q._exec_rmsnorm_bwd_multi(
+                            x_sum_2d, norm_w, dhs[0], dhs[1], dhs[2], dhs[3], dsum_2d, rstd,
+                            n_dy >= 2, n_dy >= 3, n_dy >= 4, has_dsum,
+                        )
+                        dx_out = dx_2d.view(ctx.orig_shape)
+
+                # Seed QKV_SITE_DQKV after Step-0 unpacked backward so Step 1+ uses 1-launch Gluon 3-TMA dqkv!
+                if (
+                    ctx.use_ring
+                    and ring is not None
+                    and gq is not None
+                    and gk is not None
+                    and gv is not None
+                    and (Dq % 128 == 0)
+                    and (not _so_nv4m._is_ring_site_seeded(ring, _so_nv4q.QKV_SITE_DQKV))
+                    and (not torch.cuda.is_current_stream_capturing())
+                    and (not torch.compiler.is_compiling())
+                ):
+                    ring[_so_nv4q.QKV_SITE_DQKV, :5].copy_(
+                        torch.maximum(
+                            ring[_so_nv4q.QKV_SITE_DQ, :5],
+                            torch.maximum(ring[_so_nv4q.QKV_SITE_DK, :5], ring[_so_nv4q.QKV_SITE_DV, :5]),
+                        )
+                    )
+                    ring[_so_nv4q.QKV_SITE_DQKV, 5:6].zero_()
+                    _so_nv4m._mark_ring_site_seeded(ring, _so_nv4q.QKV_SITE_DQKV)
+
+            # Deferred Step-0 seeding of QKV_SITE_WQKV (keeps grad_checkpoint recompute branch-consistent!)
+            if (
+                ctx.seed_wqkv_on_bwd
+                and ctx.use_ring
+                and ring is not None
+                and (not _so_nv4m._is_ring_site_seeded(ring, _so_nv4q.QKV_SITE_WQKV))
                 and (not torch.cuda.is_current_stream_capturing())
                 and (not torch.compiler.is_compiling())
             ):
-                ring[_so_nv4q.QKV_SITE_DQKV, :5].copy_(
+                ring[_so_nv4q.QKV_SITE_WQKV, :5].copy_(
                     torch.maximum(
-                        ring[_so_nv4q.QKV_SITE_DQ, :5],
-                        torch.maximum(ring[_so_nv4q.QKV_SITE_DK, :5], ring[_so_nv4q.QKV_SITE_DV, :5]),
+                        ring[_so_nv4q.QKV_SITE_WQ, :5],
+                        torch.maximum(ring[_so_nv4q.QKV_SITE_WK, :5], ring[_so_nv4q.QKV_SITE_WV, :5]),
                     )
                 )
-                ring[_so_nv4q.QKV_SITE_DQKV, 5:6].zero_()
-                _so_nv4m._mark_ring_site_seeded(ring, _so_nv4q.QKV_SITE_DQKV)
-
-        # Deferred Step-0 seeding of QKV_SITE_WQKV (keeps grad_checkpoint recompute branch-consistent!)
-        if (
-            ctx.seed_wqkv_on_bwd
-            and ctx.use_ring
-            and ring is not None
-            and (not _so_nv4m._is_ring_site_seeded(ring, _so_nv4q.QKV_SITE_WQKV))
-            and (not torch.cuda.is_current_stream_capturing())
-            and (not torch.compiler.is_compiling())
-        ):
-            ring[_so_nv4q.QKV_SITE_WQKV, :5].copy_(
-                torch.maximum(
-                    ring[_so_nv4q.QKV_SITE_WQ, :5],
-                    torch.maximum(ring[_so_nv4q.QKV_SITE_WK, :5], ring[_so_nv4q.QKV_SITE_WV, :5]),
-                )
-            )
-            ring[_so_nv4q.QKV_SITE_WQKV, 5:6].zero_()
-            _so_nv4m._mark_ring_site_seeded(ring, _so_nv4q.QKV_SITE_WQKV)
+                ring[_so_nv4q.QKV_SITE_WQKV, 5:6].zero_()
+                _so_nv4m._mark_ring_site_seeded(ring, _so_nv4q.QKV_SITE_WQKV)
 
         gx = dx_out.to(ctx.x_dtype) if (dx_out is not None and ctx.needs_input_grad[0]) else None
         gr = dx_out.to(ctx.res_dtype) if (dx_out is not None and ctx.has_res and ctx.needs_input_grad[1]) else None
         gw = dnorm_w if ctx.needs_input_grad[2] else None
-        return gx, gr, gw, dwq, dwk, dwv, None, None, None, None, None, None, None
+        return gx, gr, gw, dwq, dwk, dwv, None, None, None, None, None, None, None, None
 
 
 class _GluonNVFP4LinearFn(torch.autograd.Function):
@@ -3468,40 +3514,43 @@ class _GluonNVFP4LinearFn(torch.autograd.Function):
         rotate_ring: bool,
         grad_enabled: bool,
     ) -> torch.Tensor:
+        ctx.set_materialize_grads(False)
         orig_shape = x.shape
         K = orig_shape[-1]
         M = x.numel() // K
         N = weight.shape[0]
         target_dtype = _gluon_resolve_cuda_compute_dtype(x)
         x_2d = (x.to(dtype=target_dtype) if x.dtype != target_dtype else x).reshape(M, K).contiguous()
-        w_2d = weight.to(dtype=target_dtype) if weight.dtype != target_dtype else weight
+        # Quantize FP32 master weights directly to NVFP4 (ZERO .to(bf16) copy or double-quantization!)
+        w_2d = weight
         need_bwd = bool(grad_enabled) and (x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad))
         use_ring = bool(use_delayed_amax) and amax_ring is not None and amax_ring.numel() >= _so_nv4m.NVFP4_RING_SLOTS
         force_exact = not need_bwd
 
-        if use_ring and rotate_ring and (not force_exact) and (not _so_nv4m._is_checkpoint_recomputing()):
-            _exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
+        with torch.amp.autocast("cuda", enabled=False):
+            if use_ring and rotate_ring and (not force_exact) and (not _so_nv4m._is_checkpoint_recomputing()):
+                _exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
 
-        empty = _gluon_empty_sentinel(x_2d.device, target_dtype)
-        hr_x = _so_nv4q.DEFAULT_QKV_HEADROOMS[int(site_x)] if int(site_x) < len(_so_nv4q.DEFAULT_QKV_HEADROOMS) else 1.5
-        hr_w = _so_nv4q.DEFAULT_QKV_HEADROOMS[int(site_w)] if int(site_w) < len(_so_nv4q.DEFAULT_QKV_HEADROOMS) else 1.25
-        if use_ring:
-            xr, sxr, xc, sxc, sxg = _exec_gluon_nvfp4_quant_delayed(
-                x_2d, empty, amax_ring, int(site_x), hr_x, 0, bool(use_rht), False, False, 0,
-                True, bool(need_bwd and weight.requires_grad), force_exact,
-            )
-            wr, swr, wc, swc, swg = _exec_gluon_nvfp4_quant_delayed(
-                w_2d, empty, amax_ring, int(site_w), hr_w, 0, bool(use_rht), False, False, 0,
-                True, bool(need_bwd and x.requires_grad), force_exact,
-            )
-        else:
-            xr, sxr, xc, sxc, sxg = _so_nv4m._nvfp4_quant_dual_v1(x_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd and weight.requires_grad))
-            wr, swr, wc, swc, swg = _so_nv4m._nvfp4_quant_dual_v1(w_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd and x.requires_grad))
+            empty = _gluon_empty_sentinel(x_2d.device, target_dtype)
+            hr_x = _so_nv4q.DEFAULT_QKV_HEADROOMS[int(site_x)] if int(site_x) < len(_so_nv4q.DEFAULT_QKV_HEADROOMS) else 1.5
+            hr_w = _so_nv4q.DEFAULT_QKV_HEADROOMS[int(site_w)] if int(site_w) < len(_so_nv4q.DEFAULT_QKV_HEADROOMS) else 1.25
+            if use_ring:
+                xr, sxr, xc, sxc, sxg = _exec_gluon_nvfp4_quant_delayed(
+                    x_2d, empty, amax_ring, int(site_x), hr_x, 0, bool(use_rht), False, False, 0,
+                    True, bool(need_bwd and weight.requires_grad), force_exact,
+                )
+                wr, swr, wc, swc, swg = _exec_gluon_nvfp4_quant_delayed(
+                    w_2d, empty, amax_ring, int(site_w), hr_w, 0, bool(use_rht), False, False, 0,
+                    True, bool(need_bwd and x.requires_grad), force_exact,
+                )
+            else:
+                xr, sxr, xc, sxc, sxg = _so_nv4m._nvfp4_quant_dual_v1(x_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd and weight.requires_grad))
+                wr, swr, wc, swc, swg = _so_nv4m._nvfp4_quant_dual_v1(w_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd and x.requires_grad))
 
-        y_pad = _nvfp4_scaled_mm_fast(xr, sxr, sxg, wr.t(), swr, swg, output_dtype=target_dtype)
-        y_2d = y_pad[:M] if y_pad.shape[0] != M else y_pad
-        if bias is not None:
-            y_2d = y_2d + bias.to(dtype=target_dtype)
+            y_pad = _nvfp4_scaled_mm_fast(xr, sxr, sxg, wr.t(), swr, swg, output_dtype=target_dtype)
+            y_2d = y_pad[:M] if y_pad.shape[0] != M else y_pad
+            if bias is not None:
+                y_2d = y_2d + bias.to(dtype=target_dtype)
 
         if need_bwd:
             ctx.save_for_backward(xc, sxc, sxg, wc, swc, swg)
@@ -3521,7 +3570,9 @@ class _GluonNVFP4LinearFn(torch.autograd.Function):
         return y_2d.view(*orig_shape[:-1], N)
 
     @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
+    def backward(ctx, grad_out: torch.Tensor | None):
+        if grad_out is None:
+            return (None,) * 12
         xc, sxc, sxg, wc, swc, swg = ctx.saved_tensors
         ring = ctx.amax_ring
         M, N, tdt = ctx.M, ctx.N, ctx.target_dtype
@@ -3532,20 +3583,21 @@ class _GluonNVFP4LinearFn(torch.autograd.Function):
         need_db = bool(ctx.needs_input_grad[2]) and ctx.bias_dtype is not None
 
         hr_dy = _so_nv4q.DEFAULT_QKV_HEADROOMS[ctx.site_dy] if ctx.site_dy < len(_so_nv4q.DEFAULT_QKV_HEADROOMS) else 2.5
-        if ctx.use_ring:
-            dyr, sdyr, dyc, sdyc, sdyg = _exec_gluon_nvfp4_quant_delayed(
-                dy_2d, empty, ring, ctx.site_dy, hr_dy, 0, ctx.use_rht, ctx.use_bwd_sr, True, 0, need_dx, need_dw, False,
-            )
-        else:
-            dyr, sdyr, dyc, sdyc, sdyg = _so_nv4m._nvfp4_quant_dual_auto_sr_v1(
-                dy_2d, empty, 0, ctx.use_rht, ctx.use_bwd_sr, need_dx, need_dw
-            )
-        dx = None
-        if need_dx:
-            dx_pad = _nvfp4_scaled_mm_fast(dyr, sdyr, sdyg, wc.t(), swc, swg, output_dtype=tdt)
-            dx = (dx_pad[:M] if dx_pad.shape[0] != M else dx_pad).view(ctx.orig_shape).to(ctx.x_dtype)
-        dw = _nvfp4_wgrad_scaled_mm_fast(dyc, sdyc, sdyg, xc.t(), sxc, sxg, ctx.w_dtype) if need_dw else None
-        db = dy_2d.float().sum(dim=0).to(dtype=ctx.bias_dtype) if need_db else None
+        with torch.amp.autocast("cuda", enabled=False):
+            if ctx.use_ring:
+                dyr, sdyr, dyc, sdyc, sdyg = _exec_gluon_nvfp4_quant_delayed(
+                    dy_2d, empty, ring, ctx.site_dy, hr_dy, 0, ctx.use_rht, ctx.use_bwd_sr, True, 0, need_dx, need_dw, False,
+                )
+            else:
+                dyr, sdyr, dyc, sdyc, sdyg = _so_nv4m._nvfp4_quant_dual_auto_sr_v1(
+                    dy_2d, empty, 0, ctx.use_rht, ctx.use_bwd_sr, need_dx, need_dw
+                )
+            dx = None
+            if need_dx:
+                dx_pad = _nvfp4_scaled_mm_fast(dyr, sdyr, sdyg, wc.t(), swc, swg, output_dtype=tdt)
+                dx = (dx_pad[:M] if dx_pad.shape[0] != M else dx_pad).view(ctx.orig_shape).to(ctx.x_dtype)
+            dw = _nvfp4_wgrad_scaled_mm_fast(dyc, sdyc, sdyg, xc.t(), sxc, sxg, ctx.w_dtype) if need_dw else None
+            db = dy_2d.float().sum(dim=0).to(dtype=ctx.bias_dtype) if need_db else None
         return dx, dw, db, None, None, None, None, None, None, None, None, None
 
 
@@ -3564,52 +3616,55 @@ class _GluonBHLDOutProjNVFP4Fn(torch.autograd.Function):
         rotate_ring: bool,
         grad_enabled: bool,
     ) -> torch.Tensor:
+        ctx.set_materialize_grads(False)
         B, H, L, Dh = attn_out.shape
         D = H * Dh
         M = B * L
         target_dtype = _gluon_resolve_cuda_compute_dtype(attn_out)
         a_in = attn_out.to(dtype=target_dtype) if attn_out.dtype != target_dtype else attn_out
-        w_2d = wo_weight.to(dtype=target_dtype) if wo_weight.dtype != target_dtype else wo_weight
+        # Quantize FP32 master weights directly to NVFP4 (ZERO .to(bf16) copy or double-quantization!)
+        w_2d = wo_weight
         need_bwd = bool(grad_enabled) and (attn_out.requires_grad or wo_weight.requires_grad)
         use_ring = bool(use_delayed_amax) and amax_ring is not None and amax_ring.numel() >= _so_nv4q.NVFP4_QKV_RING_NUM_SITES * _so_nv4m.NVFP4_RING_SLOTS
         force_exact = not need_bwd
 
-        if use_ring and rotate_ring and (not force_exact) and (not _so_nv4m._is_checkpoint_recomputing()):
-            _exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
+        with torch.amp.autocast("cuda", enabled=False):
+            if use_ring and rotate_ring and (not force_exact) and (not _so_nv4m._is_checkpoint_recomputing()):
+                _exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
 
-        empty = _gluon_empty_sentinel(a_in.device, target_dtype)
-        # If attn_out is already contiguous BLHD_T (S15b output!), `.transpose(1, 2).reshape(M, D)` is ZERO-COPY -> use 40 KiB Gluon TMA!
-        a_blhd_view = a_in.transpose(1, 2)
-        if a_blhd_view.is_contiguous():
-            a_2d = a_blhd_view.reshape(M, D)
+            empty = _gluon_empty_sentinel(a_in.device, target_dtype)
+            # If attn_out is already contiguous BLHD_T (S15b output!), `.transpose(1, 2).reshape(M, D)` is ZERO-COPY -> use 40 KiB Gluon TMA!
+            a_blhd_view = a_in.transpose(1, 2)
+            if a_blhd_view.is_contiguous():
+                a_2d = a_blhd_view.reshape(M, D)
+                if use_ring:
+                    ar, sar, ac, sac, sag = _exec_gluon_nvfp4_quant_delayed(
+                        a_2d, empty, amax_ring, _so_nv4q.QKV_SITE_O_IN, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_O_IN],
+                        0, bool(use_rht), False, False, 0, True, bool(need_bwd and wo_weight.requires_grad), force_exact,
+                    )
+                else:
+                    ar, sar, ac, sac, sag = _so_nv4m._nvfp4_quant_dual_v1(
+                        a_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd and wo_weight.requires_grad)
+                    )
+            else:
+                ar, sar, ac, sac, sag = _so_nv4q._exec_nvfp4_bhld_quant_delayed(
+                    a_in, amax_ring if use_ring else _so_nv4q.create_nvfp4_qkv_amax_ring(a_in.device),
+                    _so_nv4q.QKV_SITE_O_IN, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_O_IN],
+                    bool(use_rht), True, bool(need_bwd and wo_weight.requires_grad), (not use_ring) or force_exact,
+                )
+
             if use_ring:
-                ar, sar, ac, sac, sag = _exec_gluon_nvfp4_quant_delayed(
-                    a_2d, empty, amax_ring, _so_nv4q.QKV_SITE_O_IN, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_O_IN],
-                    0, bool(use_rht), False, False, 0, True, bool(need_bwd and wo_weight.requires_grad), force_exact,
+                wr, swr, wc, swc, swg = _exec_gluon_nvfp4_quant_delayed(
+                    w_2d, empty, amax_ring, _so_nv4q.QKV_SITE_WO, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_WO],
+                    0, bool(use_rht), False, False, 0, True, bool(need_bwd and attn_out.requires_grad), force_exact,
                 )
             else:
-                ar, sar, ac, sac, sag = _so_nv4m._nvfp4_quant_dual_v1(
-                    a_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd and wo_weight.requires_grad)
+                wr, swr, wc, swc, swg = _so_nv4m._nvfp4_quant_dual_v1(
+                    w_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd and attn_out.requires_grad)
                 )
-        else:
-            ar, sar, ac, sac, sag = _so_nv4q._exec_nvfp4_bhld_quant_delayed(
-                a_in, amax_ring if use_ring else _so_nv4q.create_nvfp4_qkv_amax_ring(a_in.device),
-                _so_nv4q.QKV_SITE_O_IN, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_O_IN],
-                bool(use_rht), True, bool(need_bwd and wo_weight.requires_grad), (not use_ring) or force_exact,
-            )
 
-        if use_ring:
-            wr, swr, wc, swc, swg = _exec_gluon_nvfp4_quant_delayed(
-                w_2d, empty, amax_ring, _so_nv4q.QKV_SITE_WO, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_WO],
-                0, bool(use_rht), False, False, 0, True, bool(need_bwd and attn_out.requires_grad), force_exact,
-            )
-        else:
-            wr, swr, wc, swc, swg = _so_nv4m._nvfp4_quant_dual_v1(
-                w_2d, empty, 0, bool(use_rht), False, 0, True, bool(need_bwd and attn_out.requires_grad)
-            )
-
-        y_pad = _nvfp4_scaled_mm_fast(ar, sar, sag, wr.t(), swr, swg, output_dtype=target_dtype)
-        y_2d = y_pad[:M] if y_pad.shape[0] != M else y_pad
+            y_pad = _nvfp4_scaled_mm_fast(ar, sar, sag, wr.t(), swr, swg, output_dtype=target_dtype)
+            y_2d = y_pad[:M] if y_pad.shape[0] != M else y_pad
 
         if need_bwd:
             ctx.save_for_backward(ac, sac, sag, wc, swc, swg)
@@ -3626,7 +3681,9 @@ class _GluonBHLDOutProjNVFP4Fn(torch.autograd.Function):
         return y_2d.view(B, L, wo_weight.shape[0])
 
     @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
+    def backward(ctx, grad_out: torch.Tensor | None):
+        if grad_out is None:
+            return (None,) * 8
         ac, sac, sag, wc, swc, swg = ctx.saved_tensors
         ring = ctx.amax_ring
         M, N, tdt = ctx.M, ctx.N, ctx.target_dtype
@@ -3635,22 +3692,23 @@ class _GluonBHLDOutProjNVFP4Fn(torch.autograd.Function):
         need_da = bool(ctx.needs_input_grad[0])
         need_dw = bool(ctx.needs_input_grad[1])
 
-        if ctx.use_ring:
-            dyr, sdyr, dyc, sdyc, sdyg = _exec_gluon_nvfp4_quant_delayed(
-                dy_2d, empty, ring, _so_nv4q.QKV_SITE_DO, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_DO],
-                0, ctx.use_rht, ctx.use_bwd_sr, True, 0, need_da, need_dw, False,
-            )
-        else:
-            dyr, sdyr, dyc, sdyc, sdyg = _so_nv4m._nvfp4_quant_dual_auto_sr_v1(
-                dy_2d, empty, 0, ctx.use_rht, ctx.use_bwd_sr, need_da, need_dw
-            )
-        da = None
-        if need_da:
-            da_pad = _nvfp4_scaled_mm_fast(dyr, sdyr, sdyg, wc.t(), swc, swg, output_dtype=tdt)
-            da_2d = da_pad[:M] if da_pad.shape[0] != M else da_pad
-            # Return zero-copy BLHD_T strided view [B, H, L, Dh] (consumed directly by S15b strided dO quant!)
-            da = da_2d.view(ctx.B, ctx.L, ctx.H, ctx.Dh).transpose(1, 2).to(ctx.a_dtype)
-        dw = _nvfp4_wgrad_scaled_mm_fast(dyc, sdyc, sdyg, ac.t(), sac, sag, ctx.w_dtype) if need_dw else None
+        with torch.amp.autocast("cuda", enabled=False):
+            if ctx.use_ring:
+                dyr, sdyr, dyc, sdyc, sdyg = _exec_gluon_nvfp4_quant_delayed(
+                    dy_2d, empty, ring, _so_nv4q.QKV_SITE_DO, _so_nv4q.DEFAULT_QKV_HEADROOMS[_so_nv4q.QKV_SITE_DO],
+                    0, ctx.use_rht, ctx.use_bwd_sr, True, 0, need_da, need_dw, False,
+                )
+            else:
+                dyr, sdyr, dyc, sdyc, sdyg = _so_nv4m._nvfp4_quant_dual_auto_sr_v1(
+                    dy_2d, empty, 0, ctx.use_rht, ctx.use_bwd_sr, need_da, need_dw
+                )
+            da = None
+            if need_da:
+                da_pad = _nvfp4_scaled_mm_fast(dyr, sdyr, sdyg, wc.t(), swc, swg, output_dtype=tdt)
+                da_2d = da_pad[:M] if da_pad.shape[0] != M else da_pad
+                # Return zero-copy BLHD_T strided view [B, H, L, Dh] (consumed directly by S15b strided dO quant!)
+                da = da_2d.view(ctx.B, ctx.L, ctx.H, ctx.Dh).transpose(1, 2).to(ctx.a_dtype)
+            dw = _nvfp4_wgrad_scaled_mm_fast(dyc, sdyc, sdyg, ac.t(), sac, sag, ctx.w_dtype) if need_dw else None
         return da, dw, None, None, None, None, None, None
 
 
@@ -3686,10 +3744,12 @@ def gluon_add_rmsnorm_shared_qkv_nvfp4(
     use_rht: bool = True,
     use_bwd_sr: bool = True,
     use_delayed_amax: bool = True,
+    use_packed_fwd: bool = False,
 ):
     x_sum, y_ret, q, k, v = _GluonSharedQKVNVFP4Fn.apply(
         x_in, res_in, norm_w, wq, wk, wv, amax_ring, float(eps),
-        bool(return_y), bool(use_rht), bool(use_bwd_sr), bool(use_delayed_amax), bool(torch.is_grad_enabled()),
+        bool(return_y), bool(use_rht), bool(use_bwd_sr), bool(use_delayed_amax), bool(use_packed_fwd),
+        bool(torch.is_grad_enabled()),
     )
     return (x_sum if res_in is not None else x_in), (y_ret if return_y else None), q, k, v
 
@@ -3793,6 +3853,7 @@ def _gluon_run_norm1_qkv_pending(
             self, x_base, M, require_qkv=True
         ):
             use_delayed = bool(getattr(self, "_nvfp4_qkv_delayed_amax", True))
+            use_packed_fwd = bool(getattr(self, "_gen9_use_packed_shared_qkv_fwd", False))
             ring = getattr(self, "_nvfp4_qkv_amax_ring", None) if use_delayed else None
             self._nvfp4_qkv_ring_rotated_this_step = bool(use_delayed and ring is not None)
             x_sum, h_opt, q, k, v = gluon_add_rmsnorm_shared_qkv_nvfp4(
@@ -3802,6 +3863,7 @@ def _gluon_run_norm1_qkv_pending(
                 use_rht=bool(getattr(self, "_nvfp4_qkv_use_rht", True)),
                 use_bwd_sr=bool(getattr(self, "_nvfp4_qkv_use_bwd_sr", True)),
                 use_delayed_amax=use_delayed,
+                use_packed_fwd=use_packed_fwd,
             )
             return x_sum, h_opt, q, k, v, False
 

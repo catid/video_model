@@ -394,9 +394,12 @@ def test_gpu_nvfp4_quant_delayed_bit_exact(
 @pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
 def test_gpu_nvfp4_quant_delayed_large_b4_and_fallbacks() -> None:
     torch.manual_seed(77)
-    # Full B=4 512^2 dh_drelu2_bwd & dy_bwd shapes at production default threshold (_GLUON_TMA_FM0_MIN_ELEMS=48M)
+    # Production default threshold (_GLUON_TMA_FM0_MIN_ELEMS=96M):
+    # - 512^2 B=4 dh_drelu2_bwd (32800x7680, fm=2) -> nv4_dtma72k
+    # - 640^2 B=4 dy_bwd (51232x2048 = 104.9M >= 96M, fm=0) -> nv4_tma40k
+    # - 512^2 B=4 dy_bwd (32800x2048 = 67.2M < 96M) & weights (7680x2048) -> nv4_triton_fb (zero TMA desc overhead)
     g_sm103.clear_gluon_caches()
-    for R, C, fm in ((32800, 7680, 2), (32800, 2048, 0), (7680, 2048, 0)):
+    for R, C, fm in ((32800, 7680, 2), (51232, 2048, 0), (32800, 2048, 0), (7680, 2048, 0)):
         x = torch.randn((R, C), device="cuda", dtype=torch.bfloat16) * 0.5
         da = torch.randn((R, C), device="cuda", dtype=torch.bfloat16) * 0.5 if fm == 2 else torch.empty((0,), device="cuda", dtype=torch.bfloat16)
         r_ref = _seed_ring(torch.zeros((8, 6), device="cuda", dtype=torch.int32), 3.0)
@@ -407,9 +410,9 @@ def test_gpu_nvfp4_quant_delayed_large_b4_and_fallbacks() -> None:
             assert torch.equal(glu[i].view(torch.uint8), ref[i].view(torch.uint8))
         assert torch.equal(r_glu, r_ref)
     ck_keys = list(g_sm103.get_gluon_compiled_kernels().keys())
-    assert any(isinstance(k, tuple) and k[0] == "nv4_tma40k" for k in ck_keys), f"Production 32800x2048 fm=0 did not use nv4_tma40k: {ck_keys}"
+    assert any(isinstance(k, tuple) and k[0] == "nv4_tma40k" for k in ck_keys), f"Production 51232x2048 fm=0 did not use nv4_tma40k: {ck_keys}"
     assert any(isinstance(k, tuple) and k[0] == "nv4_dtma72k" for k in ck_keys), f"Production 32800x7680 fm=2 did not use nv4_dtma72k: {ck_keys}"
-    assert any(isinstance(k, tuple) and k[0] == "nv4_triton_fb" for k in ck_keys), f"Small weight 7680x2048 fm=0 did not use fast Triton ck.run: {ck_keys}"
+    assert any(isinstance(k, tuple) and k[0] == "nv4_triton_fb" for k in ck_keys), f"Small weight / 67M fm=0 did not use fast Triton ck.run: {ck_keys}"
 
     # Non-TMA fallbacks: R<128, C%128!=0, fp16, fp32, use_rht=False, misaligned pointer, force_exact_amax, unseeded ring
     e = torch.empty((0,), device="cuda", dtype=torch.bfloat16)
@@ -990,6 +993,211 @@ def test_gpu_torch_compile_fullgraph_and_cuda_graph(monkeypatch: pytest.MonkeyPa
     assert torch.equal(cg_dx, ref_dx)
     assert torch.equal(cg_dk, ref_dk)
     assert torch.equal(cg_ds, ref_ds)
+
+
+@pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
+def test_gpu_fp32_master_weights_zero_double_quant_and_bit_exact_vs_gen9() -> None:
+    """P0 Regression (#685/#686/#689): Real `FP32` master weights under `autocast(bf16)` must quantize
+    `FP32 -> NVFP4` directly (ZERO `.to(bf16)` copy/double-quant) and match `gen9_q1_v2` `0.000000` bit-exact!"""
+    torch.manual_seed(1010)
+    B, T, H, W, D = 2, 4, 32, 32, 512
+    base = _build_mini_trunk(
+        kinds=("H", "G", "H", "A", "A"), d_model=D, d_ff=1536, head_dim=128,
+        kernel_groups=64, l_cache=(T, H, W), device="cuda", dtype=torch.float32,
+    )
+    m_ref = copy.deepcopy(base)
+    m_glu = copy.deepcopy(base)
+    m_both = copy.deepcopy(base)
+
+    for m in (m_ref, m_glu, m_both):
+        convert_to_fp8_linear(m, "mxfp8", min_m=1024, min_dim=128)
+        so_nv4m.enable_nvfp4_mlp(m, skip_last_n_blocks=1, min_m=1024, min_dim=256, use_rht=True, use_bwd_sr=False)
+        so_nv4q.enable_nvfp4_qkv(
+            m, skip_first_n_blocks=1, skip_last_n_blocks=1, min_m=1024,
+            use_rht=True, use_bwd_sr=False, use_delayed_amax=True,
+        )
+        g9.patch_trunk_gen9_q1_v2(
+            m, nvfp4_qkv_skip_kinds=("A",),
+            use_packed_shared_qkv_fwd=False, use_packed_asym_kv_fwd=False,
+        )
+        s15_mod.patch_fa3d_fused_fp8_sdpa(m)
+
+    g_sm103.patch_trunk_gluon_sm103(m_glu, enable_nvfp4_gluon=True, enable_hyena_fft64_gluon=False)
+    g_sm103.patch_trunk_gluon_sm103(m_both, enable_nvfp4_gluon=True, enable_hyena_fft64_gluon=True)
+
+    # Confirm all master weights are genuinely torch.float32
+    assert m_glu[0].mlp.w1.weight.dtype == torch.float32
+    assert m_glu[1].mixer.wq.weight.dtype == torch.float32
+    assert m_glu[1].mixer.wo.weight.dtype == torch.float32
+
+    def _run_pending(m: _MiniTrunk, x_in: torch.Tensor, n_blocks: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        x_b, pend = x_in, None
+        blk0_out = None
+        blks = list(m) if n_blocks is None else list(m)[:n_blocks]
+        for idx, blk in enumerate(blks):
+            x_b, pend = blk.forward_5d_pending(x_b, pend, defer_output_residual=True)
+            if idx == 0:
+                blk0_out = x_b + pend if pend is not None else x_b
+        assert blk0_out is not None
+        return blk0_out, (x_b + pend if pend is not None else x_b)
+
+    # 1) Deterministic NVFP4 blocks (blk0_H -> blk1_G -> blk2_H): 0.000000 BIT-EXACT on BOTH FWD AND BWD across Steps 0, 1, 2!
+    for step in range(3):
+        torch.manual_seed(2020 + step)
+        x_base = torch.randn((B, T, H, W, D), device="cuda", dtype=torch.bfloat16) * 0.5
+        xr = x_base.clone().requires_grad_(True)
+        xg = x_base.clone().requires_grad_(True)
+        xb = x_base.clone().requires_grad_(True)
+        dy = torch.randn_like(x_base) * 0.25
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            b0_r, y_r = _run_pending(m_ref, xr, n_blocks=3)
+            b0_g, y_g = _run_pending(m_glu, xg, n_blocks=3)
+            b0_b, y_b = _run_pending(m_both, xb, n_blocks=3)
+
+        assert (b0_g.float() - b0_r.float()).abs().max().item() == 0.0, f"Step {step} blk0_H drifted!"
+        assert (y_g.float() - y_r.float()).abs().max().item() == 0.0, f"Step {step} 3-blk trunk out drifted!"
+
+        b0_diff = (b0_b.float() - b0_r.float()).abs()
+        b0_cos = torch.nn.functional.cosine_similarity(b0_b.float().flatten(), b0_r.float().flatten(), dim=0).item()
+        assert b0_diff.mean().item() < 5e-3 and b0_cos > 0.999, f"Step {step} BOTH blk0_H: mean={b0_diff.mean().item()}, cos={b0_cos}"
+
+        y_r.backward(dy)
+        y_g.backward(dy)
+        y_b.backward(dy)
+
+        assert (xg.grad.float() - xr.grad.float()).abs().max().item() == 0.0, f"Step {step} 3-blk dx drifted!"
+        for idx in range(3):
+            br, bg = m_ref[idx], m_glu[idx]
+            for pn, pr in br.named_parameters():
+                pg = bg.get_parameter(pn)
+                if pr.grad is not None:
+                    assert pg.grad is not None and pg.grad.dtype == torch.float32
+                    assert (pg.grad - pr.grad).abs().max().item() == 0.0, f"Step {step} blk{idx} {pn} grad drifted!"
+        for m in (m_ref, m_glu, m_both):
+            m.zero_grad(set_to_none=True)
+
+    # 2) Full 5-block trunk including FA3D + S15b (blk3_A, blk4_A): 0.000000 BIT-EXACT FWD + FP32 grad parity (cuDNN SDPA atomicAdd tol)!
+    torch.manual_seed(2099)
+    x_base = torch.randn((B, T, H, W, D), device="cuda", dtype=torch.bfloat16) * 0.5
+    xr = x_base.clone().requires_grad_(True)
+    xg = x_base.clone().requires_grad_(True)
+    dy = torch.randn_like(x_base) * 0.25
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        _, y_r = _run_pending(m_ref, xr)
+        _, y_g = _run_pending(m_glu, xg)
+    assert (y_g.float() - y_r.float()).abs().max().item() == 0.0, "Full 5-block FWD drifted!"
+    y_r.backward(dy)
+    y_g.backward(dy)
+    dx_cos = torch.nn.functional.cosine_similarity(xg.grad.float().flatten(), xr.grad.float().flatten(), dim=0).item()
+    assert dx_cos > 0.985, f"Full 5-block dx_cos={dx_cos}"
+    for idx, (br, bg) in enumerate(zip(m_ref, m_glu)):
+        for pname in ("mlp.w1.weight", "mlp.w2.weight"):
+            pr = br.get_parameter(pname)
+            pg = bg.get_parameter(pname)
+            assert pg.grad is not None and pg.grad.dtype == torch.float32
+            assert torch.isfinite(pg.grad).all()
+            cos_g = torch.nn.functional.cosine_similarity(pg.grad.flatten(), pr.grad.flatten(), dim=0).item()
+            assert cos_g > 0.95, f"Full 5-block blk{idx} {pname} grad cos={cos_g}"
+    for m in (m_ref, m_glu):
+        m.zero_grad(set_to_none=True)
+
+
+@pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
+def test_gpu_shared_qkv_honors_use_packed_fwd_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1 Regression (#685/#686/#689): `_GluonSharedQKVNVFP4Fn` must strictly honor `_gen9_use_packed_shared_qkv_fwd`!"""
+    torch.manual_seed(1111)
+    B, T, H, W, D = 2, 4, 16, 16, 256
+
+    split3_calls = [0]
+    orig_split3 = g_sm103._gluon_split3_2d
+
+    def _counting_split3(qkv: torch.Tensor):
+        split3_calls[0] += 1
+        return orig_split3(qkv)
+
+    monkeypatch.setattr(g_sm103, "_gluon_split3_2d", _counting_split3)
+
+    for use_packed in (False, True):
+        base = _build_mini_trunk(
+            kinds=("H", "G", "A"), d_model=D, d_ff=768, head_dim=128,
+            kernel_groups=32, l_cache=(T, H, W), device="cuda", dtype=torch.float32,
+        )
+        m_ref = copy.deepcopy(base)
+        m_glu = copy.deepcopy(base)
+        for m in (m_ref, m_glu):
+            convert_to_fp8_linear(m, "mxfp8", min_m=1024, min_dim=128)
+            so_nv4m.enable_nvfp4_mlp(m, skip_last_n_blocks=1, min_m=1024, min_dim=128, use_rht=True, use_bwd_sr=False)
+            so_nv4q.enable_nvfp4_qkv(
+                m, skip_first_n_blocks=1, skip_last_n_blocks=1, min_m=1024,
+                use_rht=True, use_bwd_sr=False, use_delayed_amax=True,
+            )
+            g9.patch_trunk_gen9_q1_v2(
+                m, nvfp4_qkv_skip_kinds=("A",),
+                use_packed_shared_qkv_fwd=use_packed, use_packed_asym_kv_fwd=False,
+            )
+        g_sm103.patch_trunk_gluon_sm103(m_glu, enable_nvfp4_gluon=True, enable_hyena_fft64_gluon=False)
+
+        split3_calls[0] = 0
+        for step in range(2):
+            x = (torch.randn((B, T, H, W, D), device="cuda", dtype=torch.bfloat16) * 0.5).requires_grad_(True)
+            xr = x.detach().clone().requires_grad_(True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                yr = m_ref[1](xr)
+                yg = m_glu[1](x)
+            assert (yg.float() - yr.float()).abs().max().item() == 0.0, (
+                f"use_packed={use_packed} step={step} mismatch vs gen9_q1_v2!"
+            )
+            yr.float().square().mean().backward()
+            yg.float().square().mean().backward()
+            m_ref.zero_grad(set_to_none=True)
+            m_glu.zero_grad(set_to_none=True)
+
+        if use_packed:
+            assert split3_calls[0] == 1, f"Expected 1 packed split3 call on Step 1 when use_packed=True, got {split3_calls[0]}"
+        else:
+            assert split3_calls[0] == 0, f"Expected 0 split3 calls when use_packed=False, got {split3_calls[0]}"
+
+
+@pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
+def test_gpu_sr_seed_no_midrun_recompile_and_rmsnorm_2stage_compile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `do_not_specialize` prevents mid-run JIT recompiles on `sr_seed == 1` or `% 16 == 0`,
+    and `_exec_add_rmsnorm_nvfp4_2stage` compiles cleanly via `_fused_rmsnorm_nvfp4_w6_v1`."""
+    torch.manual_seed(1212)
+    monkeypatch.setattr(g_sm103, "_GLUON_TMA_FM0_MIN_ELEMS", 0)
+
+    # Use a distinct (384, 256) shape without wiping global _GLUON_COMPILED_AUDIT
+    x = torch.randn((384, 256), device="cuda", dtype=torch.bfloat16)
+    da = torch.randn((384, 256), device="cuda", dtype=torch.bfloat16)
+    ring = _seed_ring(torch.zeros((16, 6), device="cuda", dtype=torch.int32), 2.0)
+
+    # Warm up once with seed=3 (distinct 384x256 shape must enter _GLUON_CK_CACHE for both TMA kernels!)
+    n_cached_before = len(g_sm103._GLUON_CK_CACHE)
+    g_sm103._exec_gluon_nvfp4_quant_delayed(x, da, ring, 0, 1.5, 0, True, True, False, 3, True, True, False)
+    g_sm103._exec_gluon_nvfp4_quant_delayed(x, da, ring, 1, 1.5, 2, True, True, False, 3, True, True, False)
+    n_cached_after_warm = len(g_sm103._GLUON_CK_CACHE)
+    assert n_cached_after_warm >= n_cached_before + 2, (
+        f"Expected both TMA kernels to enter _GLUON_CK_CACHE, got {n_cached_before} -> {n_cached_after_warm}"
+    )
+
+    # Seeds 1 (equal_to_1!), 16 (div16!), 17, 32, and different ring site_idx (different slot alignment!) MUST hit cache!
+    for s_idx, seed_val in ((2, 1), (3, 16), (4, 17), (5, 32), (1, 1)):
+        g_sm103._exec_gluon_nvfp4_quant_delayed(x, da, ring, s_idx, 1.5, 0, True, True, False, seed_val, True, True, False)
+        g_sm103._exec_gluon_nvfp4_quant_delayed(x, da, ring, s_idx, 1.5, 2, True, True, False, seed_val, True, True, False)
+    assert len(g_sm103._GLUON_CK_CACHE) == n_cached_after_warm, (
+        f"Mid-run cache miss / recompile on sr_seed or slot alignment: {n_cached_after_warm} -> {len(g_sm103._GLUON_CK_CACHE)}"
+    )
+
+    # Verify `_exec_add_rmsnorm_nvfp4_2stage` non-eager fallback under torch.compile(fullgraph=True)
+    @torch.compile(fullgraph=True)
+    def _compiled_rn2stage(a, b, w):
+        return g_sm103._exec_add_rmsnorm_nvfp4_2stage(a, b, w, 1e-6, True, True, True, True)
+
+    xa = torch.randn((256, 256), device="cuda", dtype=torch.bfloat16)
+    xb = torch.randn((256, 256), device="cuda", dtype=torch.bfloat16)
+    nw = torch.ones((256,), device="cuda", dtype=torch.float32)
+    out_rn = _compiled_rn2stage(xa, xb, nw)
+    assert out_rn[0].shape == (256, 256) and torch.isfinite(out_rn[0]).all()
 
 
 @pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
