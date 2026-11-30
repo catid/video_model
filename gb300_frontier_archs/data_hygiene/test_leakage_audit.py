@@ -246,7 +246,9 @@ def test_quarantine_manifest_scan_and_zero_weight(tmp_path):
 
 
 def test_shipped_blocklist_is_consistent_and_val_untouched():
-    bl_path = Path(__file__).resolve().parent / "cross_dataset_leak_blocklist.json"
+    import hashlib
+    here = Path(__file__).resolve().parent
+    bl_path = here / "cross_dataset_leak_blocklist.json"
     if not bl_path.exists():
         pytest.skip("blocklist not generated")
     bl = Q.load_blocklist(bl_path)
@@ -256,3 +258,25 @@ def test_shipped_blocklist_is_consistent_and_val_untouched():
     assert all(f'{v["dataset"]}:{v["video"]}' not in ev for v in bl["blocked_train_videos"])
     assert all(w.split(":", 1)[0] in ("train_v2", "exp_4k_v1") for w in bl["blocked_train_windows"])
     assert len(bl["blocked_train_windows"]) >= len(bl["blocked_train_videos"])
+    assert len(bl["blocked_train_window_video"]) == len(bl["blocked_train_windows"])
+    assert all(x["n_release_windows"] > 0 for x in bl.get("tier_b_same_actor_venue_advisory", []))
+
+    # Cross-check physical-exclusions.json & purge_dryrun_result.json bit-exact consistency
+    pe_path = here / "physical-exclusions.json"
+    dr_path = here / "purge_dryrun_result.json"
+    if pe_path.exists() and dr_path.exists():
+        pe_raw = pe_path.read_bytes()
+        pe = json.loads(pe_raw)
+        dr = json.loads(dr_path.read_text())
+        assert pe["version"] == "physical.train.exclusions.v1"
+        assert all(r["split"] == "train" and len(r["row_sha256"]) == 64 for r in pe["exclude"])
+        pe_ids = {f'{r["release"]}:{r["clip_id"]}' for r in pe["exclude"]}
+        assert pe_ids == set(bl["blocked_train_windows"])
+        assert hashlib.sha256(pe_raw).hexdigest() == dr["decision_sha256"]
+        assert dr["removed"]["train_v2"] + dr["removed"]["exp_4k_v1"] == len(pe["exclude"])
+        assert dr["partitions"]["train_v2/val_internal"] == 1223
+        assert dr["partitions"]["exp_4k_v1/val_internal"] == 53
+        # Every shipped evidence file (blocklist + contact_sheets/*.jpg) is pinned in evidence_sha256
+        want_ev = sorted({hashlib.sha256(f.read_bytes()).hexdigest()
+                          for f in [bl_path, *sorted((here / "contact_sheets").glob("*.jpg"))]})
+        assert pe["evidence_sha256"] == want_ev

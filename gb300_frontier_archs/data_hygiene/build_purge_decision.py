@@ -23,8 +23,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DATASET_QUALITY = Path("/home/catid/video/autolabel_video/hnet_video")
-REASON = ("Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 {val}); "
-          "train video {ds}:{video}")
+REASON = ("Visually confirmed same-source-video/sibling footage overlap with frozen validation split "
+          "({splits}: {val}); train video {ds}:{video}")
 
 
 def sha(b: bytes) -> str:
@@ -96,8 +96,12 @@ def main():
             _, vk = win2key[w]
             v = vid_info[vk]
             val = ",".join(v["matched_eval_videos"]) if v else "see evidence"
+            splits = ",".join(
+                "val_videos.json" if sp == "val" else "custom_val_videos.json"
+                for sp in v.get("eval_splits", ["val"])
+            )
             exclude.append({"release": rel, "split": "train", "clip_id": w, "row_sha256": info["row_sha256"],
-                            "reasons": [REASON.format(val=val, ds=info["dataset"], video=info["video"])]})
+                            "reasons": [REASON.format(splits=splits, val=val, ds=info["dataset"], video=info["video"])]})
     decision = {"version": "physical.train.exclusions.v1", "parent_manifest_sha256": parent_sha,
                 "evidence_sha256": evidence, "exclude": exclude}
     dpath = a.out_dir / "physical-exclusions.json"

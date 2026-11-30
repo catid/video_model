@@ -1246,16 +1246,109 @@ MANUAL_TIER1B = {
     ("lvos_v2:rUaDdVmD", "burst__LaSOT__boat-9__f000178_n19"),    # same LaSOT boat-9 video (also pixel-identical at f000660)
 }
 
+# Round-2 visually-verified Tier-1 leaks present in autolabel_video v72 / dataset-2026.11.26.27:
+# (eval_split, eval_ds, eval_video, train_ds, train_video, source_tag, siglip2_cos, visual_note)
+ROUND2_VISUALLY_CONFIRMED = [
+    # --- Primary val (val_videos.json): 2 from walnut fcb2eff + 5 brand-new SigLIP2-giant ---
+    ("val", "lvos_v2", "fPXVkKyC", "burst", "Charades/7P0JX", "walnut_fcb2eff+siglip2", 0.9499,
+     "exact same woman in brown vest w/ medicine bottle in same room (viz_walnut_5.jpg)"),
+    ("val", "lvos_v2", "Q7jVRHO5", "dancetrack", "dancetrack0072", "walnut_fcb2eff+siglip2", 0.9349,
+     "same 13th Aerobic Gymnastics Cancun 2014 fixed broadcast camera/arena (viz_walnut_5.jpg)"),
+    ("val", "lvos_v2", "yIss9B20", "dancetrack", "dancetrack0016", "siglip2_visual", 0.9893,
+     "exact same BTS dance studio video w/ Big Hit logo & 7 dancers (viz_pri_hires.jpg)"),
+    ("val", "lvos_v2", "raql9H7f", "lvos_v2", "26Q5crVV", "siglip2_visual", 0.9365,
+     "exact same beach gazebo & X-boardwalk drone video (viz_pri_hires.jpg)"),
+    ("val", "lvos_v2", "P7Ql6wAB", "mosev2", "8d0d641a", "siglip2_visual", 0.9488,
+     "exact same geese/ducks feeding at round bowl & concrete curb (pri_00 #04)"),
+    ("val", "lvos_v2", "P7Ql6wAB", "mosev2", "2f477d05", "siglip2_visual", 0.9352,
+     "exact same geese/ducks feeding at round bowl & woven rim (pri_01 #15)"),
+    ("val", "sav", "sav_018487", "sav", "sav_004/sav_004050", "siglip2_visual", 0.9550,
+     "FIRST SA-V Primary Val leak: exact same orange-white + black-white cats in same weed patch (viz_pri_hires.jpg)"),
+    # --- Custom val (custom_val_videos.json): 5 from walnut fcb2eff + 22 brand-new SigLIP2-giant ---
+    ("custom_val", "burst", "LaSOT/skateboard-1", "lvos_v2", "yWPaUTDz", "walnut_fcb2eff+siglip2", 0.9670,
+     "exact same skateboarder on sunset desert highway (siglip_01_skateboard_lvos.jpg)"),
+    ("custom_val", "mosev2", "e65ntk3s", "mosev2", "evecyhjz", "walnut_fcb2eff+pixel", 0.9966,
+     "exact same fixed street camera & black SUV (confirmed_19)"),
+    ("custom_val", "sav", "sav_003/sav_003653", "sav", "sav_009/sav_009696", "walnut_fcb2eff+siglip2", 0.9723,
+     "exact same mall arcade & orange motorcycle (viz_walnut_5.jpg)"),
+    ("custom_val", "sav", "sav_004/sav_004268", "sav", "sav_003/sav_003414", "walnut_fcb2eff+siglip2", 0.9718,
+     "exact same youth soccer match w/ magenta/blue bibs (viz_walnut_5.jpg)"),
+    ("custom_val", "sav", "sav_010/sav_010604", "sav", "sav_001/sav_001941", "walnut_fcb2eff", 0.9400,
+     "exact same car dashboard A-pillar/vent & drive (viz_walnut_5.jpg)"),
+    ("custom_val", "mosev2", "e53611da", "mosev2", "03692b14", "siglip2_visual", 0.9654,
+     "exact same flock of ducks + white car + Chinese doorway (siglip_02_mose_e536.jpg)"),
+    ("custom_val", "mosev2", "e53611da", "mosev2", "b826d642", "siglip2_visual", 0.9450,
+     "3rd MOSEv2 slice of same ducks + doorway recording (grid_0 m02)"),
+    ("custom_val", "mosev2", "7ogb2ntv", "mosev2", "c0k0eajg", "siglip2_visual", 0.9546,
+     "exact same night street festival w/ blue-lit stairs & white booths (siglip_04_mose_7ogb.jpg)"),
+    ("custom_val", "mosev2", "enlil56y", "mosev2", "leu252hn", "siglip2_visual", 0.9700,
+     "exact same university cafeteria/canteen w/ square columns & bench tables (viz_cval_hires.jpg)"),
+    ("custom_val", "mosev2", "enlil56y", "mosev2", "ocw3fc39", "siglip2_visual", 0.9542,
+     "3rd MOSEv2 slice of same university canteen (cval_02 #22)"),
+    ("custom_val", "mosev2", "ubklxxh0", "mosev2", "cdhyb1sm", "siglip2_visual", 0.9607,
+     "exact same lit pedestrian night boulevard & storefronts (viz_cval_hires.jpg)"),
+    ("custom_val", "lvos_v2", "9fAADSRD", "lvos_v2", "AZCzuD65", "siglip2_visual", 0.9394,
+     "exact same overhead shot of man in black suit & white helmet on courtyard (grid_0 m03)"),
+    ("custom_val", "lvvis", "02340", "lvvis", "00021", "siglip2_visual", 0.9604,
+     "exact same yellow excavator digging same gravel pit (cval_01 #14)"),
+    ("custom_val", "lvvis", "00692", "lvvis", "01205", "siglip2_visual", 0.9560,
+     "exact same Goodyear N3A blimp over same green field & treeline (cval_02 #19)"),
+    ("custom_val", "lvvis", "02248", "lvvis", "00456", "siglip2_visual", 0.9599,
+     "exact same overhead chess tournament stream w/ identical logo (cval_01 #15)"),
+    ("custom_val", "lvvis", "02248", "lvvis", "01175", "siglip2_visual", 0.9591,
+     "exact same overhead chess tournament stream w/ identical logo (cval_02 #16)"),
+    ("custom_val", "sav", "sav_004/sav_004268", "sav", "sav_004/sav_004307", "siglip2_visual", 0.9613,
+     "exact same youth soccer match & terracotta houses (viz_cval_hires.jpg)"),
+    ("custom_val", "sav", "sav_001/sav_001452", "sav", "sav_008/sav_008680", "siglip2_visual", 0.9657,
+     "exact same gym red-fan dance performance from balcony (cval_00 #06)"),
+    ("custom_val", "sav", "sav_006/sav_006397", "sav", "sav_009/sav_009551", "siglip2_visual", 0.9707,
+     "exact same supermarket bollards entrance & red ceiling banners (cval_00 #01)"),
+    ("custom_val", "sav", "sav_000/sav_000742", "sav", "sav_005/sav_005208", "siglip2_visual", 0.9645,
+     "exact same roundabout, station wagon, skyline billboards & power lines (viz_cval_hires.jpg)"),
+    ("custom_val", "sav", "sav_005/sav_005056", "sav", "sav_007/sav_007554", "siglip2_visual", 0.9650,
+     "exact same auditorium w/ maroon metal chairs & patterned ceiling (viz_cval_hires.jpg)"),
+    ("custom_val", "sav", "sav_008/sav_008993", "sav", "sav_003/sav_003946", "siglip2_visual", 0.9750,
+     "exact same indoor mall hallway w/ green floor arrows & clothing stalls (viz_cval_hires.jpg)"),
+    ("custom_val", "sav", "sav_008/sav_008993", "sav", "sav_001/sav_001453", "siglip2_visual", 0.9655,
+     "exact same indoor mall hallway w/ green floor arrows (cval_00 #07)"),
+    ("custom_val", "vidor", "1015/8552588607", "vidor", "1105/8552604535", "siglip2_visual", 0.9679,
+     "same snow hill & girls in purple jacket sledding, consecutive Flickr IDs (siglip_03_vidor_8552.jpg)"),
+    ("custom_val", "vidor", "0009/5839525425", "vidor", "0029/5839594215", "siglip2_visual", 0.9470,
+     "same mountain biker in B&W jersey on same trail, consecutive Flickr IDs (grid_1 m11)"),
+    ("custom_val", "ua_detrac", "MVI_40161", "ua_detrac", "MVI_40172", "siglip2_visual", 0.9572,
+     "exact same UA-DETRAC fixed overpass traffic camera (cval_02 #18)"),
+    ("custom_val", "ua_detrac", "MVI_40161", "ua_detrac", "MVI_40171", "siglip2_visual", 0.9539,
+     "exact same UA-DETRAC fixed overpass traffic camera (cval_03 #24)"),
+]
+
+# Tier-B advisory: same Charades actor/house or same concert venue in Primary val, distinct scripts/songs
+ROUND2_TIER_B_SAME_ACTOR_VENUE = [
+    ("val", "lvos_v2:cdzAjcuN", "burst", "Charades/HSKVH", 0.9539, "same woman in green hoodie & stairway"),
+    ("val", "lvos_v2:cdzAjcuN", "burst", "Charades/JMPKP", 0.9354, "same woman in green hoodie & stairway"),
+    ("val", "lvos_v2:cdzAjcuN", "burst", "Charades/LHTSI", 0.9220, "same woman in green hoodie & house"),
+    ("val", "lvos_v2:xQZlxhxV", "burst", "Charades/GL2JW", 0.9487, "same Charades kitchen & actor"),
+    ("val", "lvos_v2:xQZlxhxV", "burst", "Charades/BI6Y4", 0.9369, "same Charades kitchen & actor"),
+    ("val", "lvos_v2:xQZlxhxV", "burst", "Charades/PJUM0", 0.9321, "same Charades kitchen, actor & outfit"),
+    ("val", "lvos_v2:xQZlxhxV", "burst", "Charades/3N1I2", 0.9234, "same Charades kitchen"),
+    ("val", "lvos_v2:fPXVkKyC", "burst", "Charades/E8468", 0.9471, "same woman in brown vest & pink room"),
+    ("val", "lvos_v2:fPXVkKyC", "burst", "Charades/O8DER", 0.9358, "same woman & pink room"),
+    ("val", "lvos_v2:fPXVkKyC", "burst", "Charades/KPHP5", 0.9345, "same woman & room"),
+    ("val", "lvos_v2:fPXVkKyC", "burst", "Charades/CYLQ0", 0.9288, "same woman in brown vest & room"),
+    ("val", "lvos_v2:fPXVkKyC", "burst", "Charades/Z6HEA", 0.9270, "same woman & room"),
+    ("val", "lvos_v2:fPXVkKyC", "burst", "Charades/MZ9X7", 0.9248, "same woman & room"),
+    ("val", "lvos_v2:K3OUeINk", "burst", "LaSOT/microphone-12", 0.9382, "same Tony Bennett & Lady Gaga concert/stage"),
+]
+
 
 def cmd_blocklist(args):
-    """Build the machine-readable cross-dataset leak blocklist from the `tarcompare` report.
+    """Build the machine-readable leak blocklist uniting Phase-2 pixel/hp-NCC + Round-2 SigLIP2 & walnut fcb2eff.
 
-    Tier-1 = identical footage (hp-NCC >= 0.95 on decoded frames; |diff| ~ 0). Train side is expanded to EVERY
-    release window of the same (dataset, video) and of the same upstream recording family.
-    Tier-2 = same fixed-camera scene / sibling recording but different footage (informational, NOT blocked).
+    Tier-1 = pixel-identical footage (hp-NCC >= 0.95) OR visually-verified same-source-video/sibling recordings
+    (ROUND2_VISUALLY_CONFIRMED). Train side is expanded to EVERY release window of the same (dataset, video)
+    and of the same upstream recording family.
+    Tier-2 = same-actor/venue/rig sessions (advisory, NOT blocked in Tier-1).
     """
     recording = _recording_fn()
-    rep = json.loads((TX_DIR / "tarcompare_report.json").read_text())
     rel_dir = RELEASE_ROOT / "dataset-2026.11.26.27"
     win2rec = {}
     by_video = defaultdict(list)
@@ -1271,8 +1364,6 @@ def cmd_blocklist(args):
             by_family[f"{fam}:{cid}"].append((rel, r["clip_id"]))
     allrows = json.loads((TX_DIR / "tarcompare_all_rows.json").read_text())
     tier1 = [r for r in allrows if r["hp_ncc128"] >= args.tier1_hp and r["ncc128"] >= 0.99]
-    # Tier-1b: same video, temporally offset (frames not pixel-identical) -> confirmed by manual visual review
-    # of /dev/shm/leakage_audit/viz_conf/*.jpg (same scene, same person/pose, <0.2s apart). Pairs listed explicitly.
     t1b = [r for r in allrows if (f'{r["eval_ds"]}:{r["eval_video"]}', r["train_window"]) in MANUAL_TIER1B]
     for r in t1b:
         r["tier"] = "1b-manual-visual"
@@ -1280,27 +1371,75 @@ def cmd_blocklist(args):
     tier2 = [r for r in allrows if r not in tier1 and (r["cos"] >= 0.985 or r["hp_ncc128"] >= 0.8)]
     blocked_videos, blocked_windows, evidence = {}, {}, []
     eval_videos = defaultdict(set)
-    for r in tier1:
-        rel, ds, vid = win2rec[r["train_window"]]
+
+    def _add_blocked(eval_split, eval_ds, eval_video, ds, vid, ev_entry):
         try:
             fam, cid = recording(ds, vid)
         except Exception:
             fam, cid = ds, vid
         wins = set(by_video[(ds, vid)]) | set(by_family[f"{fam}:{cid}"])
+        if not wins:
+            raise RuntimeError(f"Blocked video {ds}:{vid} has 0 windows in release {rel_dir}")
         key = f"{ds}:{vid}"
-        blocked_videos.setdefault(key, {"dataset": ds, "video": vid, "recording_key": f"{fam}:{cid}", "matched_eval_videos": set()})
-        blocked_videos[key]["matched_eval_videos"].add(f'{r["eval_ds"]}:{r["eval_video"]}')
+        blocked_videos.setdefault(
+            key,
+            {"dataset": ds, "video": vid, "recording_key": f"{fam}:{cid}",
+             "matched_eval_videos": set(), "eval_splits": set()},
+        )
+        blocked_videos[key]["matched_eval_videos"].add(f"{eval_ds}:{eval_video}")
+        blocked_videos[key]["eval_splits"].add(eval_split)
         for rl, w in wins:
             blocked_windows[f"{rl}:{w}"] = key
-        eval_videos[r["eval_split"]].add(f'{r["eval_ds"]}:{r["eval_video"]}')
-        evidence.append({k: r[k] for k in ("eval_split", "eval_clip", "eval_ds", "eval_video", "train_window", "cos", "ham", "ncc128", "hp_ncc128", "flip")}
-                        | {"train_dataset": ds, "train_video": vid})
+        eval_videos[eval_split].add(f"{eval_ds}:{eval_video}")
+        evidence.append(ev_entry)
+
+    for r in tier1:
+        rel, ds, vid = win2rec[r["train_window"]]
+        _add_blocked(
+            r["eval_split"], r["eval_ds"], r["eval_video"], ds, vid,
+            {k: r[k] for k in ("eval_split", "eval_clip", "eval_ds", "eval_video", "train_window", "cos", "ham", "ncc128", "hp_ncc128", "flip")}
+            | {"train_dataset": ds, "train_video": vid, "source": r.get("tier", "phase2_pixel_hpncc")},
+        )
+
+    for eval_split, eds, evid, tds, tvid, src_tag, scos, note in ROUND2_VISUALLY_CONFIRMED:
+        wins = sorted(by_video[(tds, tvid)])
+        _add_blocked(
+            eval_split, eds, evid, tds, tvid,
+            {"eval_split": eval_split, "eval_ds": eds, "eval_video": evid,
+             "train_dataset": tds, "train_video": tvid,
+             "train_window": wins[0][1] if wins else "",
+             "siglip2_cos": scos, "source": src_tag, "visual_note": note},
+        )
+
     for v in blocked_videos.values():
         v["matched_eval_videos"] = sorted(v["matched_eval_videos"])
+        v["eval_splits"] = sorted(v["eval_splits"])
+
+    # Remove promoted Round-2 videos from informational tier2 list
+    tier2 = [r for r in tier2 if f'{win2rec[r["train_window"]][1]}:{win2rec[r["train_window"]][2]}' not in blocked_videos]
+
+    tier_b_advisory = []
+    for esp, ev, tds, tvid, scos, note in ROUND2_TIER_B_SAME_ACTOR_VENUE:
+        if not by_video[(tds, tvid)]:
+            raise RuntimeError(f"Tier-B video {tds}:{tvid} has 0 windows in release {rel_dir}")
+        try:
+            fam, cid = recording(tds, tvid)
+        except Exception:
+            fam, cid = tds, tvid
+        tier_b_advisory.append({
+            "eval_split": esp, "eval_video": ev, "train_dataset": tds, "train_video": tvid,
+            "recording_key": f"{fam}:{cid}", "siglip2_cos": scos, "note": note,
+            "n_release_windows": len(by_video[(tds, tvid)]),
+        })
+
     out = {
         "schema": "cross_dataset_leak_blocklist.v1",
         "release_tag": "dataset-2026.11.26.27",
-        "criteria": "tier1: decoded 128x128 gray NCC>=0.99 AND high-pass NCC>=%.2f (identical footage), all 8 val frames x all train-window frames, flip-invariant; tier1b: same video temporally offset, manual visual confirmation (MANUAL_TIER1B)" % args.tier1_hp,
+        "criteria": (
+            "tier1: (a) decoded 128x128 gray NCC>=0.99 AND high-pass NCC>=%.2f (identical footage, all 8 val x all train frames, "
+            "flip-invariant), (b) MANUAL_TIER1B temporally-offset identical video, and (c) ROUND2_VISUALLY_CONFIRMED "
+            "(SigLIP 2-giant 1536-d full-corpus sweep + walnut fcb2eff cross-diff, 100%% visually verified at high-res)" % args.tier1_hp
+        ),
         "eval_manifests": ["val_videos.json", "custom_val_videos.json"],
         "tier1_eval_videos": {k: sorted(v) for k, v in eval_videos.items()},
         "blocked_train_videos": sorted(blocked_videos.values(), key=lambda d: (d["dataset"], d["video"])),
@@ -1309,6 +1448,7 @@ def cmd_blocklist(args):
         "evidence": evidence,
         "tier2_informational_same_scene_not_blocked": [
             {k: r[k] for k in ("eval_split", "eval_ds", "eval_video", "train_window", "cos", "ncc128", "hp_ncc128")} for r in tier2],
+        "tier_b_same_actor_venue_advisory": tier_b_advisory,
     }
     outp = Path(args.out)
     outp.write_text(json.dumps(out, indent=1))

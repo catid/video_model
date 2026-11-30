@@ -1,7 +1,7 @@
 {
  "schema": "cross_dataset_leak_blocklist.v1",
  "release_tag": "dataset-2026.11.26.27",
- "criteria": "tier1: decoded 128x128 gray NCC>=0.99 AND high-pass NCC>=0.95 (identical footage), all 8 val frames x all train-window frames, flip-invariant; tier1b: same video temporally offset, manual visual confirmation (MANUAL_TIER1B)",
+ "criteria": "tier1: (a) decoded 128x128 gray NCC>=0.99 AND high-pass NCC>=0.95 (identical footage, all 8 val x all train frames, flip-invariant), (b) MANUAL_TIER1B temporally-offset identical video, and (c) ROUND2_VISUALLY_CONFIRMED (SigLIP 2-giant 1536-d full-corpus sweep + walnut fcb2eff cross-diff, 100% visually verified at high-res)",
  "eval_manifests": [
   "val_videos.json",
   "custom_val_videos.json"
@@ -14,22 +14,64 @@
    "lvos_v2:K3OUeINk",
    "lvos_v2:M1m4Da5P",
    "lvos_v2:P7Ql6wAB",
+   "lvos_v2:Q7jVRHO5",
    "lvos_v2:UZzAPST3",
    "lvos_v2:bxjTooAn",
+   "lvos_v2:fPXVkKyC",
    "lvos_v2:iq1d8sVh",
    "lvos_v2:nfQY35A1",
    "lvos_v2:oumJeR9i",
    "lvos_v2:rUaDdVmD",
-   "lvos_v2:xQZlxhxV"
+   "lvos_v2:raql9H7f",
+   "lvos_v2:xQZlxhxV",
+   "lvos_v2:yIss9B20",
+   "sav:sav_018487"
+  ],
+  "custom_val": [
+   "burst:LaSOT/skateboard-1",
+   "lvos_v2:9fAADSRD",
+   "lvvis:00692",
+   "lvvis:02248",
+   "lvvis:02340",
+   "mosev2:7ogb2ntv",
+   "mosev2:e53611da",
+   "mosev2:e65ntk3s",
+   "mosev2:enlil56y",
+   "mosev2:ubklxxh0",
+   "sav:sav_000/sav_000742",
+   "sav:sav_001/sav_001452",
+   "sav:sav_003/sav_003653",
+   "sav:sav_004/sav_004268",
+   "sav:sav_005/sav_005056",
+   "sav:sav_006/sav_006397",
+   "sav:sav_008/sav_008993",
+   "sav:sav_010/sav_010604",
+   "ua_detrac:MVI_40161",
+   "vidor:0009/5839525425",
+   "vidor:1015/8552588607"
   ]
  },
  "blocked_train_videos": [
+  {
+   "dataset": "burst",
+   "video": "Charades/7P0JX",
+   "recording_key": "burst:Charades/7P0JX",
+   "matched_eval_videos": [
+    "lvos_v2:fPXVkKyC"
+   ],
+   "eval_splits": [
+    "val"
+   ]
+  },
   {
    "dataset": "burst",
    "video": "Charades/9M48H",
    "recording_key": "burst:Charades/9M48H",
    "matched_eval_videos": [
     "lvos_v2:xQZlxhxV"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -38,6 +80,9 @@
    "recording_key": "burst:Charades/WJ1GN",
    "matched_eval_videos": [
     "lvos_v2:M1m4Da5P"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -46,6 +91,9 @@
    "recording_key": "burst:Charades/YXQWH",
    "matched_eval_videos": [
     "lvos_v2:oumJeR9i"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -54,6 +102,9 @@
    "recording_key": "lasot:bird-11",
    "matched_eval_videos": [
     "lvos_v2:Erx5Q6Vf"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -62,6 +113,9 @@
    "recording_key": "lasot:boat-9",
    "matched_eval_videos": [
     "lvos_v2:rUaDdVmD"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -70,6 +124,20 @@
    "recording_key": "lasot:microphone-13",
    "matched_eval_videos": [
     "lvos_v2:K3OUeINk"
+   ],
+   "eval_splits": [
+    "val"
+   ]
+  },
+  {
+   "dataset": "dancetrack",
+   "video": "dancetrack0016",
+   "recording_key": "dancetrack:dancetrack0016",
+   "matched_eval_videos": [
+    "lvos_v2:yIss9B20"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -78,6 +146,119 @@
    "recording_key": "dancetrack:dancetrack0039",
    "matched_eval_videos": [
     "lvos_v2:nfQY35A1"
+   ],
+   "eval_splits": [
+    "val"
+   ]
+  },
+  {
+   "dataset": "dancetrack",
+   "video": "dancetrack0072",
+   "recording_key": "dancetrack:dancetrack0072",
+   "matched_eval_videos": [
+    "lvos_v2:Q7jVRHO5"
+   ],
+   "eval_splits": [
+    "val"
+   ]
+  },
+  {
+   "dataset": "lvos_v2",
+   "video": "26Q5crVV",
+   "recording_key": "lvos_v2:26Q5crVV",
+   "matched_eval_videos": [
+    "lvos_v2:raql9H7f"
+   ],
+   "eval_splits": [
+    "val"
+   ]
+  },
+  {
+   "dataset": "lvos_v2",
+   "video": "AZCzuD65",
+   "recording_key": "lvos_v2:AZCzuD65",
+   "matched_eval_videos": [
+    "lvos_v2:9fAADSRD"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "lvos_v2",
+   "video": "yWPaUTDz",
+   "recording_key": "lvos_v2:yWPaUTDz",
+   "matched_eval_videos": [
+    "burst:LaSOT/skateboard-1"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "lvvis",
+   "video": "00021",
+   "recording_key": "lvvis:00021",
+   "matched_eval_videos": [
+    "lvvis:02340"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "lvvis",
+   "video": "00456",
+   "recording_key": "lvvis:00456",
+   "matched_eval_videos": [
+    "lvvis:02248"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "lvvis",
+   "video": "01175",
+   "recording_key": "lvvis:01175",
+   "matched_eval_videos": [
+    "lvvis:02248"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "lvvis",
+   "video": "01205",
+   "recording_key": "lvvis:01205",
+   "matched_eval_videos": [
+    "lvvis:00692"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "mosev2",
+   "video": "03692b14",
+   "recording_key": "mosev2:03692b14",
+   "matched_eval_videos": [
+    "mosev2:e53611da"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "mosev2",
+   "video": "2f477d05",
+   "recording_key": "mosev2:2f477d05",
+   "matched_eval_videos": [
+    "lvos_v2:P7Ql6wAB"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -86,6 +267,9 @@
    "recording_key": "mosev2:359003f8",
    "matched_eval_videos": [
     "lvos_v2:UZzAPST3"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -94,6 +278,9 @@
    "recording_key": "mosev2:37af9ac1",
    "matched_eval_videos": [
     "lvos_v2:P7Ql6wAB"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -102,6 +289,9 @@
    "recording_key": "mosev2:46d140ea",
    "matched_eval_videos": [
     "lvos_v2:9HEh93ef"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -110,6 +300,9 @@
    "recording_key": "mosev2:494dd91d",
    "matched_eval_videos": [
     "lvos_v2:9HEh93ef"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -118,6 +311,9 @@
    "recording_key": "mosev2:526195de",
    "matched_eval_videos": [
     "lvos_v2:P7Ql6wAB"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -126,6 +322,9 @@
    "recording_key": "mosev2:75c34dc5",
    "matched_eval_videos": [
     "lvos_v2:bxjTooAn"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -134,6 +333,53 @@
    "recording_key": "mosev2:85aa3b0e",
    "matched_eval_videos": [
     "lvos_v2:HYSm91eM"
+   ],
+   "eval_splits": [
+    "val"
+   ]
+  },
+  {
+   "dataset": "mosev2",
+   "video": "8d0d641a",
+   "recording_key": "mosev2:8d0d641a",
+   "matched_eval_videos": [
+    "lvos_v2:P7Ql6wAB"
+   ],
+   "eval_splits": [
+    "val"
+   ]
+  },
+  {
+   "dataset": "mosev2",
+   "video": "b826d642",
+   "recording_key": "mosev2:b826d642",
+   "matched_eval_videos": [
+    "mosev2:e53611da"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "mosev2",
+   "video": "c0k0eajg",
+   "recording_key": "mosev2:c0k0eajg",
+   "matched_eval_videos": [
+    "mosev2:7ogb2ntv"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "mosev2",
+   "video": "cdhyb1sm",
+   "recording_key": "mosev2:cdhyb1sm",
+   "matched_eval_videos": [
+    "mosev2:ubklxxh0"
+   ],
+   "eval_splits": [
+    "custom_val"
    ]
   },
   {
@@ -142,6 +388,9 @@
    "recording_key": "mosev2:e6348d2c",
    "matched_eval_videos": [
     "lvos_v2:P7Ql6wAB"
+   ],
+   "eval_splits": [
+    "val"
    ]
   },
   {
@@ -150,6 +399,20 @@
    "recording_key": "mosev2:e7b34ab6",
    "matched_eval_videos": [
     "lvos_v2:P7Ql6wAB"
+   ],
+   "eval_splits": [
+    "val"
+   ]
+  },
+  {
+   "dataset": "mosev2",
+   "video": "evecyhjz",
+   "recording_key": "mosev2:evecyhjz",
+   "matched_eval_videos": [
+    "mosev2:e65ntk3s"
+   ],
+   "eval_splits": [
+    "custom_val"
    ]
   },
   {
@@ -158,6 +421,31 @@
    "recording_key": "mosev2:fac3378e",
    "matched_eval_videos": [
     "lvos_v2:bxjTooAn"
+   ],
+   "eval_splits": [
+    "val"
+   ]
+  },
+  {
+   "dataset": "mosev2",
+   "video": "leu252hn",
+   "recording_key": "mosev2:leu252hn",
+   "matched_eval_videos": [
+    "mosev2:enlil56y"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "mosev2",
+   "video": "ocw3fc39",
+   "recording_key": "mosev2:ocw3fc39",
+   "matched_eval_videos": [
+    "mosev2:enlil56y"
+   ],
+   "eval_splits": [
+    "custom_val"
    ]
   },
   {
@@ -166,10 +454,180 @@
    "recording_key": "mosev2:vgasx27o",
    "matched_eval_videos": [
     "lvos_v2:iq1d8sVh"
+   ],
+   "eval_splits": [
+    "val"
+   ]
+  },
+  {
+   "dataset": "sav",
+   "video": "sav_001/sav_001453",
+   "recording_key": "sav:sav_001/sav_001453",
+   "matched_eval_videos": [
+    "sav:sav_008/sav_008993"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "sav",
+   "video": "sav_001/sav_001941",
+   "recording_key": "sav:sav_001/sav_001941",
+   "matched_eval_videos": [
+    "sav:sav_010/sav_010604"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "sav",
+   "video": "sav_003/sav_003414",
+   "recording_key": "sav:sav_003/sav_003414",
+   "matched_eval_videos": [
+    "sav:sav_004/sav_004268"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "sav",
+   "video": "sav_003/sav_003946",
+   "recording_key": "sav:sav_003/sav_003946",
+   "matched_eval_videos": [
+    "sav:sav_008/sav_008993"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "sav",
+   "video": "sav_004/sav_004050",
+   "recording_key": "sav:sav_004/sav_004050",
+   "matched_eval_videos": [
+    "sav:sav_018487"
+   ],
+   "eval_splits": [
+    "val"
+   ]
+  },
+  {
+   "dataset": "sav",
+   "video": "sav_004/sav_004307",
+   "recording_key": "sav:sav_004/sav_004307",
+   "matched_eval_videos": [
+    "sav:sav_004/sav_004268"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "sav",
+   "video": "sav_005/sav_005208",
+   "recording_key": "sav:sav_005/sav_005208",
+   "matched_eval_videos": [
+    "sav:sav_000/sav_000742"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "sav",
+   "video": "sav_007/sav_007554",
+   "recording_key": "sav:sav_007/sav_007554",
+   "matched_eval_videos": [
+    "sav:sav_005/sav_005056"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "sav",
+   "video": "sav_008/sav_008680",
+   "recording_key": "sav:sav_008/sav_008680",
+   "matched_eval_videos": [
+    "sav:sav_001/sav_001452"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "sav",
+   "video": "sav_009/sav_009551",
+   "recording_key": "sav:sav_009/sav_009551",
+   "matched_eval_videos": [
+    "sav:sav_006/sav_006397"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "sav",
+   "video": "sav_009/sav_009696",
+   "recording_key": "sav:sav_009/sav_009696",
+   "matched_eval_videos": [
+    "sav:sav_003/sav_003653"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "ua_detrac",
+   "video": "MVI_40171",
+   "recording_key": "ua_detrac:MVI_40171",
+   "matched_eval_videos": [
+    "ua_detrac:MVI_40161"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "ua_detrac",
+   "video": "MVI_40172",
+   "recording_key": "ua_detrac:MVI_40172",
+   "matched_eval_videos": [
+    "ua_detrac:MVI_40161"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "vidor",
+   "video": "0029/5839594215",
+   "recording_key": "vidor:0029/5839594215",
+   "matched_eval_videos": [
+    "vidor:0009/5839525425"
+   ],
+   "eval_splits": [
+    "custom_val"
+   ]
+  },
+  {
+   "dataset": "vidor",
+   "video": "1105/8552604535",
+   "recording_key": "vidor:1105/8552604535",
+   "matched_eval_videos": [
+    "vidor:1015/8552588607"
+   ],
+   "eval_splits": [
+    "custom_val"
    ]
   }
  ],
  "blocked_train_windows": [
+  "train_v2:burst__Charades__7P0JX__f000290_n19",
+  "train_v2:burst__Charades__7P0JX__f000725_n19",
   "train_v2:burst__Charades__9M48H__f000000_n19",
   "train_v2:burst__Charades__WJ1GN__f000125_n19",
   "train_v2:burst__Charades__WJ1GN__f000500_n19",
@@ -183,25 +641,84 @@
   "train_v2:burst__LaSOT__microphone-13__f000534_n19",
   "train_v2:burst__LaSOT__microphone-13__f000875_n19",
   "train_v2:dancetrack__dancetrack0039__f000754_n31",
+  "train_v2:dancetrack__dancetrack0072__f000456_n31",
+  "train_v2:free__lvvis__00021__f000000_n20",
+  "train_v2:free__lvvis__00456__f000000_n24",
+  "train_v2:free__lvvis__01175__f000000_n24",
+  "train_v2:free__lvvis__01205__f000000_n18",
+  "train_v2:hfps__dancetrack__dancetrack0016__f000112_n56",
+  "train_v2:hfps__dancetrack__dancetrack0016__f000952_n56",
+  "train_v2:hfps__dancetrack__dancetrack0016__f001120_n56",
+  "train_v2:hfps__dancetrack__dancetrack0016__f001344_n56",
+  "train_v2:hfps__dancetrack__dancetrack0016__f001904_n56",
   "train_v2:hfps__dancetrack__dancetrack0039__f000000_n56",
   "train_v2:hfps__dancetrack__dancetrack0039__f000056_n56",
   "train_v2:hfps__dancetrack__dancetrack0039__f000112_n56",
   "train_v2:hfps__dancetrack__dancetrack0039__f000280_n56",
   "train_v2:hfps__dancetrack__dancetrack0039__f000728_n56",
+  "train_v2:hfps__dancetrack__dancetrack0072__f000672_n56",
+  "train_v2:hfps__dancetrack__dancetrack0072__f000784_n56",
+  "train_v2:hfps__dancetrack__dancetrack0072__f000952_n56",
+  "train_v2:hfps__dancetrack__dancetrack0072__f001008_n56",
+  "train_v2:hfps__dancetrack__dancetrack0072__f001064_n56",
+  "train_v2:lvos_v2__26Q5crVV__f000070_n19",
+  "train_v2:lvos_v2__26Q5crVV__f000105_n19",
+  "train_v2:lvos_v2__26Q5crVV__f000210_n25",
+  "train_v2:lvos_v2__26Q5crVV__f000420_n19",
+  "train_v2:lvos_v2__26Q5crVV__f000455_n19",
+  "train_v2:lvos_v2__26Q5crVV__f000490_n25",
+  "train_v2:lvos_v2__AZCzuD65__f000000_n19",
+  "train_v2:lvos_v2__AZCzuD65__f000260_n19",
+  "train_v2:lvos_v2__AZCzuD65__f000312_n19",
+  "train_v2:lvos_v2__AZCzuD65__f000468_n25",
+  "train_v2:lvos_v2__AZCzuD65__f000728_n19",
+  "train_v2:lvos_v2__AZCzuD65__f000780_n25",
+  "train_v2:lvos_v2__yWPaUTDz__f000031_n19",
+  "train_v2:mosev2__03692b14__f000076_n19",
   "train_v2:mosev2__359003f8__f000000_n25",
   "train_v2:mosev2__46d140ea__f000000_n31",
   "train_v2:mosev2__494dd91d__f000076_n19",
   "train_v2:mosev2__526195de__f000076_n19",
   "train_v2:mosev2__75c34dc5__f000076_n19",
   "train_v2:mosev2__85aa3b0e__f000300_n31",
+  "train_v2:mosev2__8d0d641a__f000000_n31",
+  "train_v2:mosev2__b826d642__f000000_n19",
+  "train_v2:mosev2__c0k0eajg__f000000_n19",
+  "train_v2:mosev2__evecyhjz__f000000_n19",
   "train_v2:mosev2__vgasx27o__f000000_n31",
   "train_v2:reid__burst__LaSOT__boat-9__f000660_n72",
+  "train_v2:reid__lvos_v2__26Q5crVV__f000000_n72",
+  "train_v2:reid__lvos_v2__AZCzuD65__f000353_n72",
+  "train_v2:reid__lvos_v2__AZCzuD65__f000595_n72",
+  "train_v2:reid__mosev2__2f477d05__f000000_n40",
   "train_v2:reid__mosev2__37af9ac1__f000000_n75",
+  "train_v2:reid__mosev2__cdhyb1sm__f000000_n50",
   "train_v2:reid__mosev2__e6348d2c__f000000_n36",
   "train_v2:reid__mosev2__e7b34ab6__f000000_n69",
-  "train_v2:reid__mosev2__fac3378e__f000000_n75"
+  "train_v2:reid__mosev2__fac3378e__f000000_n75",
+  "train_v2:reid__mosev2__leu252hn__f000000_n49",
+  "train_v2:reid__mosev2__ocw3fc39__f000000_n40",
+  "train_v2:reid__sav__sav_001__sav_001453__f000000_n69",
+  "train_v2:reid__sav__sav_003__sav_003414__f000000_n91",
+  "train_v2:reid__sav__sav_003__sav_003946__f000000_n86",
+  "train_v2:reid__sav__sav_004__sav_004307__f000000_n91",
+  "train_v2:reid__sav__sav_007__sav_007554__f000000_n75",
+  "train_v2:reid__sav__sav_009__sav_009551__f000000_n70",
+  "train_v2:reid__sav__sav_009__sav_009696__f000000_n67",
+  "train_v2:sav__sav_001__sav_001941__f000000_n19",
+  "train_v2:sav__sav_001__sav_001941__f000152_n19",
+  "train_v2:sav__sav_004__sav_004050__f000000_n19",
+  "train_v2:sav__sav_005__sav_005208__f000152_n19",
+  "train_v2:sav__sav_008__sav_008680__f000000_n19",
+  "train_v2:ua_detrac__MVI_40171__f000228_n19",
+  "train_v2:ua_detrac__MVI_40172__f000378_n19",
+  "train_v2:ua_detrac__MVI_40172__f002142_n19",
+  "train_v2:vidor__0029__5839594215__f000285_n19",
+  "train_v2:vidor__1105__8552604535__f000000_n19"
  ],
  "blocked_train_window_video": {
+  "train_v2:burst__Charades__7P0JX__f000290_n19": "burst:Charades/7P0JX",
+  "train_v2:burst__Charades__7P0JX__f000725_n19": "burst:Charades/7P0JX",
   "train_v2:burst__Charades__9M48H__f000000_n19": "burst:Charades/9M48H",
   "train_v2:burst__Charades__WJ1GN__f000125_n19": "burst:Charades/WJ1GN",
   "train_v2:burst__Charades__WJ1GN__f000500_n19": "burst:Charades/WJ1GN",
@@ -215,23 +732,80 @@
   "train_v2:burst__LaSOT__microphone-13__f000534_n19": "burst:LaSOT/microphone-13",
   "train_v2:burst__LaSOT__microphone-13__f000875_n19": "burst:LaSOT/microphone-13",
   "train_v2:dancetrack__dancetrack0039__f000754_n31": "dancetrack:dancetrack0039",
+  "train_v2:dancetrack__dancetrack0072__f000456_n31": "dancetrack:dancetrack0072",
+  "train_v2:free__lvvis__00021__f000000_n20": "lvvis:00021",
+  "train_v2:free__lvvis__00456__f000000_n24": "lvvis:00456",
+  "train_v2:free__lvvis__01175__f000000_n24": "lvvis:01175",
+  "train_v2:free__lvvis__01205__f000000_n18": "lvvis:01205",
+  "train_v2:hfps__dancetrack__dancetrack0016__f000112_n56": "dancetrack:dancetrack0016",
+  "train_v2:hfps__dancetrack__dancetrack0016__f000952_n56": "dancetrack:dancetrack0016",
+  "train_v2:hfps__dancetrack__dancetrack0016__f001120_n56": "dancetrack:dancetrack0016",
+  "train_v2:hfps__dancetrack__dancetrack0016__f001344_n56": "dancetrack:dancetrack0016",
+  "train_v2:hfps__dancetrack__dancetrack0016__f001904_n56": "dancetrack:dancetrack0016",
   "train_v2:hfps__dancetrack__dancetrack0039__f000000_n56": "dancetrack:dancetrack0039",
   "train_v2:hfps__dancetrack__dancetrack0039__f000056_n56": "dancetrack:dancetrack0039",
   "train_v2:hfps__dancetrack__dancetrack0039__f000112_n56": "dancetrack:dancetrack0039",
   "train_v2:hfps__dancetrack__dancetrack0039__f000280_n56": "dancetrack:dancetrack0039",
   "train_v2:hfps__dancetrack__dancetrack0039__f000728_n56": "dancetrack:dancetrack0039",
+  "train_v2:hfps__dancetrack__dancetrack0072__f000672_n56": "dancetrack:dancetrack0072",
+  "train_v2:hfps__dancetrack__dancetrack0072__f000784_n56": "dancetrack:dancetrack0072",
+  "train_v2:hfps__dancetrack__dancetrack0072__f000952_n56": "dancetrack:dancetrack0072",
+  "train_v2:hfps__dancetrack__dancetrack0072__f001008_n56": "dancetrack:dancetrack0072",
+  "train_v2:hfps__dancetrack__dancetrack0072__f001064_n56": "dancetrack:dancetrack0072",
+  "train_v2:lvos_v2__26Q5crVV__f000070_n19": "lvos_v2:26Q5crVV",
+  "train_v2:lvos_v2__26Q5crVV__f000105_n19": "lvos_v2:26Q5crVV",
+  "train_v2:lvos_v2__26Q5crVV__f000210_n25": "lvos_v2:26Q5crVV",
+  "train_v2:lvos_v2__26Q5crVV__f000420_n19": "lvos_v2:26Q5crVV",
+  "train_v2:lvos_v2__26Q5crVV__f000455_n19": "lvos_v2:26Q5crVV",
+  "train_v2:lvos_v2__26Q5crVV__f000490_n25": "lvos_v2:26Q5crVV",
+  "train_v2:lvos_v2__AZCzuD65__f000000_n19": "lvos_v2:AZCzuD65",
+  "train_v2:lvos_v2__AZCzuD65__f000260_n19": "lvos_v2:AZCzuD65",
+  "train_v2:lvos_v2__AZCzuD65__f000312_n19": "lvos_v2:AZCzuD65",
+  "train_v2:lvos_v2__AZCzuD65__f000468_n25": "lvos_v2:AZCzuD65",
+  "train_v2:lvos_v2__AZCzuD65__f000728_n19": "lvos_v2:AZCzuD65",
+  "train_v2:lvos_v2__AZCzuD65__f000780_n25": "lvos_v2:AZCzuD65",
+  "train_v2:lvos_v2__yWPaUTDz__f000031_n19": "lvos_v2:yWPaUTDz",
+  "train_v2:mosev2__03692b14__f000076_n19": "mosev2:03692b14",
   "train_v2:mosev2__359003f8__f000000_n25": "mosev2:359003f8",
   "train_v2:mosev2__46d140ea__f000000_n31": "mosev2:46d140ea",
   "train_v2:mosev2__494dd91d__f000076_n19": "mosev2:494dd91d",
   "train_v2:mosev2__526195de__f000076_n19": "mosev2:526195de",
   "train_v2:mosev2__75c34dc5__f000076_n19": "mosev2:75c34dc5",
   "train_v2:mosev2__85aa3b0e__f000300_n31": "mosev2:85aa3b0e",
+  "train_v2:mosev2__8d0d641a__f000000_n31": "mosev2:8d0d641a",
+  "train_v2:mosev2__b826d642__f000000_n19": "mosev2:b826d642",
+  "train_v2:mosev2__c0k0eajg__f000000_n19": "mosev2:c0k0eajg",
+  "train_v2:mosev2__evecyhjz__f000000_n19": "mosev2:evecyhjz",
   "train_v2:mosev2__vgasx27o__f000000_n31": "mosev2:vgasx27o",
   "train_v2:reid__burst__LaSOT__boat-9__f000660_n72": "burst:LaSOT/boat-9",
+  "train_v2:reid__lvos_v2__26Q5crVV__f000000_n72": "lvos_v2:26Q5crVV",
+  "train_v2:reid__lvos_v2__AZCzuD65__f000353_n72": "lvos_v2:AZCzuD65",
+  "train_v2:reid__lvos_v2__AZCzuD65__f000595_n72": "lvos_v2:AZCzuD65",
+  "train_v2:reid__mosev2__2f477d05__f000000_n40": "mosev2:2f477d05",
   "train_v2:reid__mosev2__37af9ac1__f000000_n75": "mosev2:37af9ac1",
+  "train_v2:reid__mosev2__cdhyb1sm__f000000_n50": "mosev2:cdhyb1sm",
   "train_v2:reid__mosev2__e6348d2c__f000000_n36": "mosev2:e6348d2c",
   "train_v2:reid__mosev2__e7b34ab6__f000000_n69": "mosev2:e7b34ab6",
-  "train_v2:reid__mosev2__fac3378e__f000000_n75": "mosev2:fac3378e"
+  "train_v2:reid__mosev2__fac3378e__f000000_n75": "mosev2:fac3378e",
+  "train_v2:reid__mosev2__leu252hn__f000000_n49": "mosev2:leu252hn",
+  "train_v2:reid__mosev2__ocw3fc39__f000000_n40": "mosev2:ocw3fc39",
+  "train_v2:reid__sav__sav_001__sav_001453__f000000_n69": "sav:sav_001/sav_001453",
+  "train_v2:reid__sav__sav_003__sav_003414__f000000_n91": "sav:sav_003/sav_003414",
+  "train_v2:reid__sav__sav_003__sav_003946__f000000_n86": "sav:sav_003/sav_003946",
+  "train_v2:reid__sav__sav_004__sav_004307__f000000_n91": "sav:sav_004/sav_004307",
+  "train_v2:reid__sav__sav_007__sav_007554__f000000_n75": "sav:sav_007/sav_007554",
+  "train_v2:reid__sav__sav_009__sav_009551__f000000_n70": "sav:sav_009/sav_009551",
+  "train_v2:reid__sav__sav_009__sav_009696__f000000_n67": "sav:sav_009/sav_009696",
+  "train_v2:sav__sav_001__sav_001941__f000000_n19": "sav:sav_001/sav_001941",
+  "train_v2:sav__sav_001__sav_001941__f000152_n19": "sav:sav_001/sav_001941",
+  "train_v2:sav__sav_004__sav_004050__f000000_n19": "sav:sav_004/sav_004050",
+  "train_v2:sav__sav_005__sav_005208__f000152_n19": "sav:sav_005/sav_005208",
+  "train_v2:sav__sav_008__sav_008680__f000000_n19": "sav:sav_008/sav_008680",
+  "train_v2:ua_detrac__MVI_40171__f000228_n19": "ua_detrac:MVI_40171",
+  "train_v2:ua_detrac__MVI_40172__f000378_n19": "ua_detrac:MVI_40172",
+  "train_v2:ua_detrac__MVI_40172__f002142_n19": "ua_detrac:MVI_40172",
+  "train_v2:vidor__0029__5839594215__f000285_n19": "vidor:0029/5839594215",
+  "train_v2:vidor__1105__8552604535__f000000_n19": "vidor:1105/8552604535"
  },
  "evidence": [
   {
@@ -246,7 +820,8 @@
    "hp_ncc128": 0.9997,
    "flip": false,
    "train_dataset": "burst",
-   "train_video": "Charades/WJ1GN"
+   "train_video": "Charades/WJ1GN",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -260,7 +835,8 @@
    "hp_ncc128": 0.9997,
    "flip": false,
    "train_dataset": "burst",
-   "train_video": "LaSOT/microphone-13"
+   "train_video": "LaSOT/microphone-13",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -274,7 +850,8 @@
    "hp_ncc128": 0.9997,
    "flip": false,
    "train_dataset": "mosev2",
-   "train_video": "e6348d2c"
+   "train_video": "e6348d2c",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -288,7 +865,8 @@
    "hp_ncc128": 0.9997,
    "flip": false,
    "train_dataset": "mosev2",
-   "train_video": "526195de"
+   "train_video": "526195de",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -302,7 +880,8 @@
    "hp_ncc128": 0.9997,
    "flip": false,
    "train_dataset": "mosev2",
-   "train_video": "37af9ac1"
+   "train_video": "37af9ac1",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -316,7 +895,8 @@
    "hp_ncc128": 0.9996,
    "flip": false,
    "train_dataset": "burst",
-   "train_video": "Charades/9M48H"
+   "train_video": "Charades/9M48H",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -330,7 +910,8 @@
    "hp_ncc128": 0.9996,
    "flip": false,
    "train_dataset": "mosev2",
-   "train_video": "e7b34ab6"
+   "train_video": "e7b34ab6",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -344,7 +925,8 @@
    "hp_ncc128": 0.9995,
    "flip": false,
    "train_dataset": "burst",
-   "train_video": "LaSOT/bird-11"
+   "train_video": "LaSOT/bird-11",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -358,7 +940,8 @@
    "hp_ncc128": 0.9995,
    "flip": false,
    "train_dataset": "mosev2",
-   "train_video": "46d140ea"
+   "train_video": "46d140ea",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -372,7 +955,8 @@
    "hp_ncc128": 0.9994,
    "flip": false,
    "train_dataset": "burst",
-   "train_video": "LaSOT/boat-9"
+   "train_video": "LaSOT/boat-9",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -386,7 +970,8 @@
    "hp_ncc128": 0.9994,
    "flip": false,
    "train_dataset": "dancetrack",
-   "train_video": "dancetrack0039"
+   "train_video": "dancetrack0039",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -400,7 +985,8 @@
    "hp_ncc128": 0.9994,
    "flip": false,
    "train_dataset": "mosev2",
-   "train_video": "fac3378e"
+   "train_video": "fac3378e",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -414,7 +1000,8 @@
    "hp_ncc128": 0.9994,
    "flip": false,
    "train_dataset": "mosev2",
-   "train_video": "75c34dc5"
+   "train_video": "75c34dc5",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -428,7 +1015,8 @@
    "hp_ncc128": 0.9992,
    "flip": true,
    "train_dataset": "mosev2",
-   "train_video": "vgasx27o"
+   "train_video": "vgasx27o",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -442,7 +1030,8 @@
    "hp_ncc128": 0.9989,
    "flip": false,
    "train_dataset": "mosev2",
-   "train_video": "85aa3b0e"
+   "train_video": "85aa3b0e",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -456,7 +1045,8 @@
    "hp_ncc128": 0.9989,
    "flip": false,
    "train_dataset": "mosev2",
-   "train_video": "359003f8"
+   "train_video": "359003f8",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -470,7 +1060,8 @@
    "hp_ncc128": 0.9987,
    "flip": false,
    "train_dataset": "mosev2",
-   "train_video": "494dd91d"
+   "train_video": "494dd91d",
+   "source": "phase2_pixel_hpncc"
   },
   {
    "eval_split": "val",
@@ -484,7 +1075,8 @@
    "hp_ncc128": 0.7693,
    "flip": false,
    "train_dataset": "burst",
-   "train_video": "Charades/YXQWH"
+   "train_video": "Charades/YXQWH",
+   "source": "1b-manual-visual"
   },
   {
    "eval_split": "val",
@@ -498,7 +1090,382 @@
    "hp_ncc128": 0.7321,
    "flip": false,
    "train_dataset": "burst",
-   "train_video": "LaSOT/boat-9"
+   "train_video": "LaSOT/boat-9",
+   "source": "1b-manual-visual"
+  },
+  {
+   "eval_split": "val",
+   "eval_ds": "lvos_v2",
+   "eval_video": "fPXVkKyC",
+   "train_dataset": "burst",
+   "train_video": "Charades/7P0JX",
+   "train_window": "burst__Charades__7P0JX__f000290_n19",
+   "siglip2_cos": 0.9499,
+   "source": "walnut_fcb2eff+siglip2",
+   "visual_note": "exact same woman in brown vest w/ medicine bottle in same room (viz_walnut_5.jpg)"
+  },
+  {
+   "eval_split": "val",
+   "eval_ds": "lvos_v2",
+   "eval_video": "Q7jVRHO5",
+   "train_dataset": "dancetrack",
+   "train_video": "dancetrack0072",
+   "train_window": "dancetrack__dancetrack0072__f000456_n31",
+   "siglip2_cos": 0.9349,
+   "source": "walnut_fcb2eff+siglip2",
+   "visual_note": "same 13th Aerobic Gymnastics Cancun 2014 fixed broadcast camera/arena (viz_walnut_5.jpg)"
+  },
+  {
+   "eval_split": "val",
+   "eval_ds": "lvos_v2",
+   "eval_video": "yIss9B20",
+   "train_dataset": "dancetrack",
+   "train_video": "dancetrack0016",
+   "train_window": "hfps__dancetrack__dancetrack0016__f000112_n56",
+   "siglip2_cos": 0.9893,
+   "source": "siglip2_visual",
+   "visual_note": "exact same BTS dance studio video w/ Big Hit logo & 7 dancers (viz_pri_hires.jpg)"
+  },
+  {
+   "eval_split": "val",
+   "eval_ds": "lvos_v2",
+   "eval_video": "raql9H7f",
+   "train_dataset": "lvos_v2",
+   "train_video": "26Q5crVV",
+   "train_window": "lvos_v2__26Q5crVV__f000070_n19",
+   "siglip2_cos": 0.9365,
+   "source": "siglip2_visual",
+   "visual_note": "exact same beach gazebo & X-boardwalk drone video (viz_pri_hires.jpg)"
+  },
+  {
+   "eval_split": "val",
+   "eval_ds": "lvos_v2",
+   "eval_video": "P7Ql6wAB",
+   "train_dataset": "mosev2",
+   "train_video": "8d0d641a",
+   "train_window": "mosev2__8d0d641a__f000000_n31",
+   "siglip2_cos": 0.9488,
+   "source": "siglip2_visual",
+   "visual_note": "exact same geese/ducks feeding at round bowl & concrete curb (pri_00 #04)"
+  },
+  {
+   "eval_split": "val",
+   "eval_ds": "lvos_v2",
+   "eval_video": "P7Ql6wAB",
+   "train_dataset": "mosev2",
+   "train_video": "2f477d05",
+   "train_window": "reid__mosev2__2f477d05__f000000_n40",
+   "siglip2_cos": 0.9352,
+   "source": "siglip2_visual",
+   "visual_note": "exact same geese/ducks feeding at round bowl & woven rim (pri_01 #15)"
+  },
+  {
+   "eval_split": "val",
+   "eval_ds": "sav",
+   "eval_video": "sav_018487",
+   "train_dataset": "sav",
+   "train_video": "sav_004/sav_004050",
+   "train_window": "sav__sav_004__sav_004050__f000000_n19",
+   "siglip2_cos": 0.955,
+   "source": "siglip2_visual",
+   "visual_note": "FIRST SA-V Primary Val leak: exact same orange-white + black-white cats in same weed patch (viz_pri_hires.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "burst",
+   "eval_video": "LaSOT/skateboard-1",
+   "train_dataset": "lvos_v2",
+   "train_video": "yWPaUTDz",
+   "train_window": "lvos_v2__yWPaUTDz__f000031_n19",
+   "siglip2_cos": 0.967,
+   "source": "walnut_fcb2eff+siglip2",
+   "visual_note": "exact same skateboarder on sunset desert highway (siglip_01_skateboard_lvos.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "mosev2",
+   "eval_video": "e65ntk3s",
+   "train_dataset": "mosev2",
+   "train_video": "evecyhjz",
+   "train_window": "mosev2__evecyhjz__f000000_n19",
+   "siglip2_cos": 0.9966,
+   "source": "walnut_fcb2eff+pixel",
+   "visual_note": "exact same fixed street camera & black SUV (confirmed_19)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "sav",
+   "eval_video": "sav_003/sav_003653",
+   "train_dataset": "sav",
+   "train_video": "sav_009/sav_009696",
+   "train_window": "reid__sav__sav_009__sav_009696__f000000_n67",
+   "siglip2_cos": 0.9723,
+   "source": "walnut_fcb2eff+siglip2",
+   "visual_note": "exact same mall arcade & orange motorcycle (viz_walnut_5.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "sav",
+   "eval_video": "sav_004/sav_004268",
+   "train_dataset": "sav",
+   "train_video": "sav_003/sav_003414",
+   "train_window": "reid__sav__sav_003__sav_003414__f000000_n91",
+   "siglip2_cos": 0.9718,
+   "source": "walnut_fcb2eff+siglip2",
+   "visual_note": "exact same youth soccer match w/ magenta/blue bibs (viz_walnut_5.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "sav",
+   "eval_video": "sav_010/sav_010604",
+   "train_dataset": "sav",
+   "train_video": "sav_001/sav_001941",
+   "train_window": "sav__sav_001__sav_001941__f000000_n19",
+   "siglip2_cos": 0.94,
+   "source": "walnut_fcb2eff",
+   "visual_note": "exact same car dashboard A-pillar/vent & drive (viz_walnut_5.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "mosev2",
+   "eval_video": "e53611da",
+   "train_dataset": "mosev2",
+   "train_video": "03692b14",
+   "train_window": "mosev2__03692b14__f000076_n19",
+   "siglip2_cos": 0.9654,
+   "source": "siglip2_visual",
+   "visual_note": "exact same flock of ducks + white car + Chinese doorway (siglip_02_mose_e536.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "mosev2",
+   "eval_video": "e53611da",
+   "train_dataset": "mosev2",
+   "train_video": "b826d642",
+   "train_window": "mosev2__b826d642__f000000_n19",
+   "siglip2_cos": 0.945,
+   "source": "siglip2_visual",
+   "visual_note": "3rd MOSEv2 slice of same ducks + doorway recording (grid_0 m02)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "mosev2",
+   "eval_video": "7ogb2ntv",
+   "train_dataset": "mosev2",
+   "train_video": "c0k0eajg",
+   "train_window": "mosev2__c0k0eajg__f000000_n19",
+   "siglip2_cos": 0.9546,
+   "source": "siglip2_visual",
+   "visual_note": "exact same night street festival w/ blue-lit stairs & white booths (siglip_04_mose_7ogb.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "mosev2",
+   "eval_video": "enlil56y",
+   "train_dataset": "mosev2",
+   "train_video": "leu252hn",
+   "train_window": "reid__mosev2__leu252hn__f000000_n49",
+   "siglip2_cos": 0.97,
+   "source": "siglip2_visual",
+   "visual_note": "exact same university cafeteria/canteen w/ square columns & bench tables (viz_cval_hires.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "mosev2",
+   "eval_video": "enlil56y",
+   "train_dataset": "mosev2",
+   "train_video": "ocw3fc39",
+   "train_window": "reid__mosev2__ocw3fc39__f000000_n40",
+   "siglip2_cos": 0.9542,
+   "source": "siglip2_visual",
+   "visual_note": "3rd MOSEv2 slice of same university canteen (cval_02 #22)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "mosev2",
+   "eval_video": "ubklxxh0",
+   "train_dataset": "mosev2",
+   "train_video": "cdhyb1sm",
+   "train_window": "reid__mosev2__cdhyb1sm__f000000_n50",
+   "siglip2_cos": 0.9607,
+   "source": "siglip2_visual",
+   "visual_note": "exact same lit pedestrian night boulevard & storefronts (viz_cval_hires.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "lvos_v2",
+   "eval_video": "9fAADSRD",
+   "train_dataset": "lvos_v2",
+   "train_video": "AZCzuD65",
+   "train_window": "lvos_v2__AZCzuD65__f000000_n19",
+   "siglip2_cos": 0.9394,
+   "source": "siglip2_visual",
+   "visual_note": "exact same overhead shot of man in black suit & white helmet on courtyard (grid_0 m03)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "lvvis",
+   "eval_video": "02340",
+   "train_dataset": "lvvis",
+   "train_video": "00021",
+   "train_window": "free__lvvis__00021__f000000_n20",
+   "siglip2_cos": 0.9604,
+   "source": "siglip2_visual",
+   "visual_note": "exact same yellow excavator digging same gravel pit (cval_01 #14)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "lvvis",
+   "eval_video": "00692",
+   "train_dataset": "lvvis",
+   "train_video": "01205",
+   "train_window": "free__lvvis__01205__f000000_n18",
+   "siglip2_cos": 0.956,
+   "source": "siglip2_visual",
+   "visual_note": "exact same Goodyear N3A blimp over same green field & treeline (cval_02 #19)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "lvvis",
+   "eval_video": "02248",
+   "train_dataset": "lvvis",
+   "train_video": "00456",
+   "train_window": "free__lvvis__00456__f000000_n24",
+   "siglip2_cos": 0.9599,
+   "source": "siglip2_visual",
+   "visual_note": "exact same overhead chess tournament stream w/ identical logo (cval_01 #15)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "lvvis",
+   "eval_video": "02248",
+   "train_dataset": "lvvis",
+   "train_video": "01175",
+   "train_window": "free__lvvis__01175__f000000_n24",
+   "siglip2_cos": 0.9591,
+   "source": "siglip2_visual",
+   "visual_note": "exact same overhead chess tournament stream w/ identical logo (cval_02 #16)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "sav",
+   "eval_video": "sav_004/sav_004268",
+   "train_dataset": "sav",
+   "train_video": "sav_004/sav_004307",
+   "train_window": "reid__sav__sav_004__sav_004307__f000000_n91",
+   "siglip2_cos": 0.9613,
+   "source": "siglip2_visual",
+   "visual_note": "exact same youth soccer match & terracotta houses (viz_cval_hires.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "sav",
+   "eval_video": "sav_001/sav_001452",
+   "train_dataset": "sav",
+   "train_video": "sav_008/sav_008680",
+   "train_window": "sav__sav_008__sav_008680__f000000_n19",
+   "siglip2_cos": 0.9657,
+   "source": "siglip2_visual",
+   "visual_note": "exact same gym red-fan dance performance from balcony (cval_00 #06)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "sav",
+   "eval_video": "sav_006/sav_006397",
+   "train_dataset": "sav",
+   "train_video": "sav_009/sav_009551",
+   "train_window": "reid__sav__sav_009__sav_009551__f000000_n70",
+   "siglip2_cos": 0.9707,
+   "source": "siglip2_visual",
+   "visual_note": "exact same supermarket bollards entrance & red ceiling banners (cval_00 #01)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "sav",
+   "eval_video": "sav_000/sav_000742",
+   "train_dataset": "sav",
+   "train_video": "sav_005/sav_005208",
+   "train_window": "sav__sav_005__sav_005208__f000152_n19",
+   "siglip2_cos": 0.9645,
+   "source": "siglip2_visual",
+   "visual_note": "exact same roundabout, station wagon, skyline billboards & power lines (viz_cval_hires.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "sav",
+   "eval_video": "sav_005/sav_005056",
+   "train_dataset": "sav",
+   "train_video": "sav_007/sav_007554",
+   "train_window": "reid__sav__sav_007__sav_007554__f000000_n75",
+   "siglip2_cos": 0.965,
+   "source": "siglip2_visual",
+   "visual_note": "exact same auditorium w/ maroon metal chairs & patterned ceiling (viz_cval_hires.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "sav",
+   "eval_video": "sav_008/sav_008993",
+   "train_dataset": "sav",
+   "train_video": "sav_003/sav_003946",
+   "train_window": "reid__sav__sav_003__sav_003946__f000000_n86",
+   "siglip2_cos": 0.975,
+   "source": "siglip2_visual",
+   "visual_note": "exact same indoor mall hallway w/ green floor arrows & clothing stalls (viz_cval_hires.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "sav",
+   "eval_video": "sav_008/sav_008993",
+   "train_dataset": "sav",
+   "train_video": "sav_001/sav_001453",
+   "train_window": "reid__sav__sav_001__sav_001453__f000000_n69",
+   "siglip2_cos": 0.9655,
+   "source": "siglip2_visual",
+   "visual_note": "exact same indoor mall hallway w/ green floor arrows (cval_00 #07)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "vidor",
+   "eval_video": "1015/8552588607",
+   "train_dataset": "vidor",
+   "train_video": "1105/8552604535",
+   "train_window": "vidor__1105__8552604535__f000000_n19",
+   "siglip2_cos": 0.9679,
+   "source": "siglip2_visual",
+   "visual_note": "same snow hill & girls in purple jacket sledding, consecutive Flickr IDs (siglip_03_vidor_8552.jpg)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "vidor",
+   "eval_video": "0009/5839525425",
+   "train_dataset": "vidor",
+   "train_video": "0029/5839594215",
+   "train_window": "vidor__0029__5839594215__f000285_n19",
+   "siglip2_cos": 0.947,
+   "source": "siglip2_visual",
+   "visual_note": "same mountain biker in B&W jersey on same trail, consecutive Flickr IDs (grid_1 m11)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "ua_detrac",
+   "eval_video": "MVI_40161",
+   "train_dataset": "ua_detrac",
+   "train_video": "MVI_40172",
+   "train_window": "ua_detrac__MVI_40172__f000378_n19",
+   "siglip2_cos": 0.9572,
+   "source": "siglip2_visual",
+   "visual_note": "exact same UA-DETRAC fixed overpass traffic camera (cval_02 #18)"
+  },
+  {
+   "eval_split": "custom_val",
+   "eval_ds": "ua_detrac",
+   "eval_video": "MVI_40161",
+   "train_dataset": "ua_detrac",
+   "train_video": "MVI_40171",
+   "train_window": "ua_detrac__MVI_40171__f000228_n19",
+   "siglip2_cos": 0.9539,
+   "source": "siglip2_visual",
+   "visual_note": "exact same UA-DETRAC fixed overpass traffic camera (cval_03 #24)"
   }
  ],
  "tier2_informational_same_scene_not_blocked": [
@@ -519,15 +1486,6 @@
    "cos": 0.9962,
    "ncc128": 0.989,
    "hp_ncc128": 0.8519
-  },
-  {
-   "eval_split": "custom_val",
-   "eval_ds": "mosev2",
-   "eval_video": "e65ntk3s",
-   "train_window": "mosev2__evecyhjz__f000000_n19",
-   "cos": 0.9966,
-   "ncc128": 0.979,
-   "hp_ncc128": 0.8434
   },
   {
    "eval_split": "custom_val",
@@ -564,6 +1522,148 @@
    "cos": 0.9858,
    "ncc128": 0.3278,
    "hp_ncc128": 0.0523
+  }
+ ],
+ "tier_b_same_actor_venue_advisory": [
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:cdzAjcuN",
+   "train_dataset": "burst",
+   "train_video": "Charades/HSKVH",
+   "recording_key": "burst:Charades/HSKVH",
+   "siglip2_cos": 0.9539,
+   "note": "same woman in green hoodie & stairway",
+   "n_release_windows": 1
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:cdzAjcuN",
+   "train_dataset": "burst",
+   "train_video": "Charades/JMPKP",
+   "recording_key": "burst:Charades/JMPKP",
+   "siglip2_cos": 0.9354,
+   "note": "same woman in green hoodie & stairway",
+   "n_release_windows": 2
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:cdzAjcuN",
+   "train_dataset": "burst",
+   "train_video": "Charades/LHTSI",
+   "recording_key": "burst:Charades/LHTSI",
+   "siglip2_cos": 0.922,
+   "note": "same woman in green hoodie & house",
+   "n_release_windows": 2
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:xQZlxhxV",
+   "train_dataset": "burst",
+   "train_video": "Charades/GL2JW",
+   "recording_key": "burst:Charades/GL2JW",
+   "siglip2_cos": 0.9487,
+   "note": "same Charades kitchen & actor",
+   "n_release_windows": 2
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:xQZlxhxV",
+   "train_dataset": "burst",
+   "train_video": "Charades/BI6Y4",
+   "recording_key": "burst:Charades/BI6Y4",
+   "siglip2_cos": 0.9369,
+   "note": "same Charades kitchen & actor",
+   "n_release_windows": 2
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:xQZlxhxV",
+   "train_dataset": "burst",
+   "train_video": "Charades/PJUM0",
+   "recording_key": "burst:Charades/PJUM0",
+   "siglip2_cos": 0.9321,
+   "note": "same Charades kitchen, actor & outfit",
+   "n_release_windows": 2
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:xQZlxhxV",
+   "train_dataset": "burst",
+   "train_video": "Charades/3N1I2",
+   "recording_key": "burst:Charades/3N1I2",
+   "siglip2_cos": 0.9234,
+   "note": "same Charades kitchen",
+   "n_release_windows": 2
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:fPXVkKyC",
+   "train_dataset": "burst",
+   "train_video": "Charades/E8468",
+   "recording_key": "burst:Charades/E8468",
+   "siglip2_cos": 0.9471,
+   "note": "same woman in brown vest & pink room",
+   "n_release_windows": 1
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:fPXVkKyC",
+   "train_dataset": "burst",
+   "train_video": "Charades/O8DER",
+   "recording_key": "burst:Charades/O8DER",
+   "siglip2_cos": 0.9358,
+   "note": "same woman & pink room",
+   "n_release_windows": 2
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:fPXVkKyC",
+   "train_dataset": "burst",
+   "train_video": "Charades/KPHP5",
+   "recording_key": "burst:Charades/KPHP5",
+   "siglip2_cos": 0.9345,
+   "note": "same woman & room",
+   "n_release_windows": 3
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:fPXVkKyC",
+   "train_dataset": "burst",
+   "train_video": "Charades/CYLQ0",
+   "recording_key": "burst:Charades/CYLQ0",
+   "siglip2_cos": 0.9288,
+   "note": "same woman in brown vest & room",
+   "n_release_windows": 2
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:fPXVkKyC",
+   "train_dataset": "burst",
+   "train_video": "Charades/Z6HEA",
+   "recording_key": "burst:Charades/Z6HEA",
+   "siglip2_cos": 0.927,
+   "note": "same woman & room",
+   "n_release_windows": 2
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:fPXVkKyC",
+   "train_dataset": "burst",
+   "train_video": "Charades/MZ9X7",
+   "recording_key": "burst:Charades/MZ9X7",
+   "siglip2_cos": 0.9248,
+   "note": "same woman & room",
+   "n_release_windows": 3
+  },
+  {
+   "eval_split": "val",
+   "eval_video": "lvos_v2:K3OUeINk",
+   "train_dataset": "burst",
+   "train_video": "LaSOT/microphone-12",
+   "recording_key": "lasot:microphone-12",
+   "siglip2_cos": 0.9382,
+   "note": "same Tony Bennett & Lady Gaga concert/stage",
+   "n_release_windows": 2
   }
  ]
 }

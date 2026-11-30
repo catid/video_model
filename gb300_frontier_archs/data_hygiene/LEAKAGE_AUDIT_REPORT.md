@@ -10,12 +10,12 @@ Code: `audit_train_val_leakage.py` (sub-commands `meta | pixels | tarscan | tars
 |---|---|
 | sVOS metadata / IDs / recording keys / blocklists / forbidden sources | **CLEAN** — 0 overlaps |
 | sVOS dataloader / split plumbing | **CLEAN** — loaders are single-manifest, `verify_zero_eval_leakage` guard present |
-| sVOS decoded pixels, Primary val (`val_videos.json`) | **LEAK — 13 LVOS-v2 val videos are the same footage as 18 train videos (30 train windows)** |
-| sVOS decoded pixels, SA-V / DAVIS val, custom-val (1,285) | clean (0 identical-footage hits) |
+| sVOS decoded pixels + SigLIP 2-giant (Primary `val_videos.json`) | **LEAK — 18 Primary val videos (17 LVOS-v2 + 1 SA-V) ↔ 25 train videos in `autolabel_video` v72** (Phase-2 pixels caught 13/18; Round-2 SigLIP 2-giant + `fcb2eff` cross-diff caught +5 more, incl. the first SA-V Primary Val leak `sav_018487 ↔ sav_004050`!) |
+| sVOS decoded pixels + SigLIP 2-giant (Custom `custom_val_videos.json`) | **LEAK — 21 Custom val videos ↔ 27 train videos in `autolabel_video` v72** (temporally shifted / panned same-video MOSEv2, LVOS-v2, LV-VIS, SA-V, VidOR, UA-DETRAC, BURST/LaSOT overlaps caught by SigLIP 2-giant + `fcb2eff`) |
+| Combined `autolabel_video` v72 physical purge (`physical-exclusions.json`) | **52 visually verified train videos → 89 `train_v2/train` windows (`4,736` tracks, 0.38% of windows)** staged & byte-verified (`23,352 → 23,263`, `0` val rows touched) |
 | FineWeb-10B shards / loader | **CLEAN** (disjoint by construction; see §3 for natural-duplicate rate) |
 
-The only genuine leak is **cross-dataset**: ID-level checks (`recording_key`, `eval_blocklist.json`, `verify_zero_eval_leakage`) cannot see it
-because the same footage appears under different dataset names (MOSEv2 / BURST-LaSOT / BURST-Charades / DanceTrack in train vs LVOS-v2 in val).
+Every single confirmed leak bypassed ID-level checks (`recording_key`, `eval_blocklist.json`, `verify_zero_eval_leakage`) via **cross-dataset opaque IDs** (`LVOS-v2` ↔ `MOSEv2`/`BURST-LaSOT`/`BURST-Charades`/`DanceTrack`) or **intra-dataset multi-ID slicing** (`MOSEv2`, `SA-V`, `LVOS-v2`, `LV-VIS`, `VidOR`, `UA-DETRAC`). All 52 entries were **100% visually confirmed** on decoded contact sheets (`contact_sheets/`).
 
 ## 1. sVOS metadata audit (`audit_train_val_leakage.py meta`, 1.4 s)
 
@@ -92,23 +92,38 @@ SigLIP-2-giant was not needed: the confirmed pairs are pixel-identical (`|diff|`
 Limitations: thumbnails are not crop/zoom invariant beyond ~2 %; same-video matches only surface when a train window shares visible content with one of the 8 val frames
 (temporal-offset duplicates need tier 1b review: cos ≥ 0.985 / hp ≥ 0.8 review list is saved in `/dev/shm/leakage_audit/tx/tarcompare_all_rows.json` and was fully reviewed); full-47k pixel coverage is via the release JPEG tars, not the walnut memmaps.
 
-## 2b. Dataset-side fix (staged, not published) — per user directive “fix the dataset directly”
+## 2b. Round-2 Full SigLIP 2-giant Semantic-Perceptual Sweep & Cross-Diff vs `walnut` (`fcb2eff`)
+
+Exact-timestamp pixel matching (`16×16` / `dHash` / `ORB`) misses clips cut from the **same source recording at non-overlapping timestamps or panned angles** (e.g., MOSEv2 slicing one long video into multiple 8-hex IDs, as flagged in `hyena_attn_128m` commit `afdd8d2`). We therefore ran a **100% coverage `SigLIP 2-giant` (`google/siglip2-giant-opt-patch16-384`, rev `a713301b…cc40`, 1536-d, `local_files_only=True`) sweep** across **ALL 325 Primary val videos** (`4` frames + `2` h-flips), **ALL 1,059 Custom val videos** (`2` frames + cached 4-frame means), and **ALL 23,917 real train windows** (`19,295` precomputed in `/models/video_scaleup/emb/` + `4,622` newly embedded missing `train_v2`/`exp_4k_v1` windows = `13,392` images decoded in `4.4 s` CPU and embedded in `22.2 s` on GB300 under `gpu_lock.sh`; 20-window calibration parity vs cached `emb_gemini1.fp16.npy`: `mean_cos = 0.9767`), followed by **100% high-res visual verification** (rejecting false positives such as `sav_050687 ↔ sav_003731`).
+
+### Cross-Diff vs `b300_400m_scratch/docs/train_val_test_overlap_audit.md` (`fcb2eff`, 71 Tier-A keys)
+* **50 / 71** of `walnut`'s keys (`17` Primary + `33` Custom) live exclusively in `walnut`'s non-`autolabel_video` raw shards (`v0`/`v6`/`v8`/`v9`/`sav_long`) and do not exist in `autolabel_video` v72.
+* **21 / 71** of `walnut`'s keys ARE in `autolabel_video` v72 (`14` found by both + `7` found by `walnut` and visually verified here on `contact_sheets/viz_walnut_5.jpg`: Primary `burst:Charades/7P0JX → lvos_v2:fPXVkKyC`, `dancetrack:dancetrack0072 → lvos_v2:Q7jVRHO5`; Custom `lvos_v2:yWPaUTDz → burst:LaSOT/skateboard-1`, `mosev2:evecyhjz → mosev2:e65ntk3s`, `sav_009696 → sav_003653`, `sav_003414 → sav_004268`, `sav_001941 → sav_010604`).
+* **31 BRAND-NEW v72 leaks caught by us and MISSED by `walnut`'s 71-key audit (`fcb2eff`)** — ALL present in `v4`/`v8`/`v9` and should be forwarded to `walnut`'s `leak_quarantine_keys.json` immediately:
+  * **9 Primary Val (`val_videos.json`) train videos missed by `walnut`:**
+    * 4 pixel-identical (`Phase-2` full-window scan): `burst:LaSOT/microphone-13` (`K3OUeINk`), `mosev2:85aa3b0e` (`HYSm91eM`), `mosev2:e7b34ab6` (`P7Ql6wAB`), `mosev2:494dd91d` (`9HEh93ef`).
+    * 5 temporally shifted (`Round-2` SigLIP 2-giant, `contact_sheets/viz_pri_hires.jpg`): `dancetrack:dancetrack0016` (`lvos_v2:yIss9B20`, `cos=0.989`, exact BTS studio video), `lvos_v2:26Q5crVV` (`lvos_v2:raql9H7f`, `cos=0.937`, exact beach-gazebo drone video), `mosev2:{8d0d641a, 2f477d05}` (`lvos_v2:P7Ql6wAB`, `cos=0.949/0.935`, same geese bowl), and **`sav:sav_004/sav_004050` (`sav:sav_018487`, `cos=0.955` — FIRST SA-V Primary Val leak, exact same orange-white + black-white cats in same weed patch!)**.
+  * **22 Custom Val (`custom_val_videos.json`) train videos missed by `walnut`** (`Round-2` SigLIP 2-giant, `contact_sheets/viz_cval_hires.jpg`): `mosev2:{03692b14, b826d642}` (`e53611da`), `mosev2:c0k0eajg` (`7ogb2ntv`), `mosev2:{leu252hn, ocw3fc39}` (`enlil56y`), `mosev2:cdhyb1sm` (`ubklxxh0`), `lvos_v2:AZCzuD65` (`9fAADSRD`), `lvvis:00021` (`02340`), `lvvis:01205` (`00692`), `lvvis:{00456, 01175}` (`02248`), `sav:{sav_004/sav_004307 → sav_004268, sav_008/sav_008680 → sav_001452, sav_009/sav_009551 → sav_006397, sav_005/sav_005208 → sav_000742, sav_007/sav_007554 → sav_005056, sav_003/sav_003946 & sav_001/sav_001453 → sav_008993}`, `vidor:{1105/8552604535 → 1015/8552588607, 0029/5839594215 → 0009/5839525425}`, `ua_detrac:{MVI_40171, MVI_40172 → MVI_40161}`.
+* **Tier-B Primary Val same-actor/same-venue advisory (`14` train videos, NOT blocked in Tier-1):** `burst:Charades/{HSKVH,JMPKP,LHTSI}` (`cdzAjcuN`), `burst:Charades/{GL2JW,BI6Y4,PJUM0,3N1I2}` (`xQZlxhxV`), `burst:Charades/{E8468,O8DER,KPHP5,CYLQ0,Z6HEA,MZ9X7}` (`fPXVkKyC`), `burst:LaSOT/microphone-12` (`K3OUeINk`).
+* **Intra-eval upstream advisory (frozen val untouched):** Primary `val_videos.json` itself contains consecutive upstream sibling pairs (`sav_037937`/`sav_043156`/`sav_005574` pool slide; `lvos_v2:afoR2rH6`/`beR0WT11` Yakult desk; `sav_023216`/`sav_028375` skatepark), while `val ↔ custom_val` pixel overlap is **0** (`max hp-NCC = 0.578`).
+
+## 2c. Dataset-side fix (staged, not published) — per user directive “fix the dataset directly”
 
 The release pipeline already has a sanctioned train-row exclusion mechanism (`hnet_video/dataset_quality/filter_annotations.py`, decision `physical.train.exclusions.v1`,
-precedent: 117 LaSOT-test windows removed in `dataset-2026.11.26.25`, `evidence/lasot_test_overlap/`). `build_purge_decision.py` builds the decision for our 30 windows and dry-runs that tool.
+precedent: 117 LaSOT-test windows removed in `dataset-2026.11.26.25`, `evidence/lasot_test_overlap/`). `build_purge_decision.py` builds the unified decision for all **52 blocked train videos (`89` `train_v2/train` windows)** and dry-runs that tool.
 
 | | value |
 |---|---|
 | Parent (latest verified packed annotations, v72) | `release/v72-build/annotations`, manifest sha256 `423b58c2…4440` |
-| Decision | `physical-exclusions.json` (30 `train_v2/train` rows, each bound to its full row SHA-256; 14 evidence fingerprints), sha256 `28585e30…4210` |
-| Dry-run output (in `/dev/shm/leakage_audit/purge/annotations`, new manifest sha256 `31679654…7a65`) | `train_v2/train` **23,352 → 23,322**; `train_v2/val_internal` 1,223 = 1,223; `exp_4k_v1` 565/53 unchanged; 315 chunks reused byte-identical, 29 rewritten, 0 dropped; 824 tracks removed |
-| Independent verification (my own re-read of both packed releases) | exactly the 30 blocklist windows removed, 0 added, all 25,163 survivors byte-identical, val_internal identical, **0** rows of the 18 blocked videos remain in any train partition |
+| Unified Decision | `physical-exclusions.json` (**89 `train_v2/train` rows** across **52 videos**, each bound to full row SHA-256; **17** evidence fingerprints = blocklist + 16 `contact_sheets/*.jpg`), sha256 `17ca7bbc…2192` |
+| Dry-run output (`/dev/shm/leakage_audit/purge_v2/annotations`, new manifest sha256 `e82af239…67f7`) | `train_v2/train` **23,352 → 23,263** (`-89` windows = `0.38%`); `train_v2/val_internal` 1,223 = 1,223; `exp_4k_v1` 565/53 unchanged; 276 chunks reused byte-identical, 68 rewritten, 0 dropped; **4,736 tracks removed** |
+| Independent byte-level verification (full re-read of both packed releases) | exactly the 89 blocklist windows removed, 0 added, all **25,104** survivors byte-identical, `val_internal` identical, **0** rows of the 52 blocked videos remain in any train partition |
+| Local `gemini1`/`gemini2` subset quarantine (`cross_dataset_leak_quarantine.py`) | **`4` clips** in `train_manifest_v4_local_subset.json` (`2` `mosev2:359003f8` + `2` `vidor:0029/5839594215`); **`0`** in `val_videos.json` and `custom_val_videos.json` |
 
 Not done (needs a session with publish rights / outside this audit): (1) `release_companions_filter.py build|finalize` (companion packages keyed by these windows: mask-identity, BURST authorship, MOSE masks, …;
 two-builder candidate/peer protocol), (2) COCO/VIS exports + taxonomy/label-embedding counts, (3) publishing: from this shell `git ls-remote git@github.com:catid/autolabel_video.git` → `Permission denied (publickey)` (no sanctioned agent),
 HANDOFF_STATE.md says the GitHub LFS budget is exhausted (datasets branch still at v71; v72 ships as an offline update) and v73 (MOSE classes) is an isolated in-flight candidate → fold this decision into v73/v74.
 Media TARs keep the frames of the excluded windows (as in the LaSOT release); the exclusion is at annotation level.
-Re-scan newer releases (`data-update-2026.11.27.72(.1)`) with `tarscan/tarcompare` — frames are unchanged so the same 30 windows apply.
 
 ## 3. FineWeb-10B (`audit_train_val_leakage.py fineweb`)
 

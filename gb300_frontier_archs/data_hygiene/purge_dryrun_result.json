@@ -1,20 +1,20 @@
 {
  "parent_manifest_sha256": "423b58c2427e227d7727df73294b404371788941bc831191e37e25c001424440",
- "decision_sha256": "28585e3017f04d1f5d653adfff4da564817034a6924f388dc07c1159bfd24210",
- "manifest_sha256": "31679654aaa32eef48bc7c89b62785ceb428e11b499993d14b2c61d4306f7a65",
+ "decision_sha256": "17ca7bbcac39e0ad737b05c00f0bb068a47986e56bd4a9f2a3f6043b4b8e2192",
+ "manifest_sha256": "e82af239a24c6967335bceb96ed9db4ec722f0f869c19cd9e13054dfa01067f7",
  "removed": {
-  "train_v2": 30,
+  "train_v2": 89,
   "exp_4k_v1": 0
  },
- "reused_chunks": 315,
- "rewritten_chunks": 29,
+ "reused_chunks": 276,
+ "rewritten_chunks": 68,
  "dropped_chunks": 0,
  "removed_shards": {
   "train_v2": [],
   "exp_4k_v1": []
  },
  "partitions": {
-  "train_v2/train": 23322,
+  "train_v2/train": 23263,
   "train_v2/val_internal": 1223,
   "exp_4k_v1/train": 565,
   "exp_4k_v1/val_internal": 53
