@@ -135,6 +135,13 @@ from gb300_frontier_archs.gen8a_frontier.r14_augment_and_tta import (
     evaluate_composed_and_tta_manifest,
     measure_optimizer_group_weight_rms,
 )
+from gb300_frontier_archs.synthetic_t16.b1_longstride_aug import (
+    B1LongStrideConfig,
+    compute_b1_cooldown_probs,
+    gpu_vos_augment_b1,
+    patch_prefetcher_b1_aug,
+    unpatch_prefetcher_b1_aug,
+)
 from gb300_frontier_archs.synthetic_t16.curriculum import (
     HORIZON_PRESETS,
     HorizonCurriculum,
@@ -187,6 +194,7 @@ G9_LOSSV2_ARM3 = "g9_lossv2_arm3_staged_proto_flicker_hexa_q1v2"
 G9_LOSSV2_ARM4 = "g9_lossv2_arm4_s16_g9s3_ldistv2"
 G9_LOSSV2_ARM5 = "g9_lossv2_arm5_640_stage4_s16_hyena640"
 G9_LOSSV2_ARM6 = "g9_lossv2_arm6_brier_coswsd35_s16"
+G9_LOSSV2_ARM7 = "g9_lossv2_arm7_b1_longstride_s16"
 
 GEN9_STAGE4_640_CURRICULUM_NAME = "g9a8_4stage_10_25_50_15_640"
 GEN9_STAGE4_640_CURRICULUM = HorizonCurriculum(
@@ -297,6 +305,11 @@ class Gen9LossV2ArmSpec:
     schedule_name: str = GEN8A_SCHEDULE_NAME
     occ_brier_weight: float = 0.0
     eval_pure_640_primary: bool = False
+    # Gen 9A Follow-Up Arm 7 (`g9a_1` `B1` Online Long-Stride + Reappearance Occ + Hard-Distractor Aug)
+    use_b1_longstride_aug: bool = False
+    b1_mode: str = "v8_clean"
+    b1_longstride_prob: float = 0.50
+    b1_compile_gpu_aug: bool = True
 
 
 GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
@@ -410,6 +423,35 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
         occ_brier_weight=0.25,
         eval_pure_640_primary=False,
     ),
+    G9_LOSSV2_ARM7: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM7,
+        short="g9_lossv2_arm7_b1_longstride",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9A g9a_1 B1 Online Long-Stride Aug 1-Var Proof on Arm 4 (`#592` Arm 7): exact Arm 4 champion "
+            "(S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaPowerEMASWA gen9_cd10 + pure L_dist v2 ONLY, "
+            "L_proto=0, L_flicker=0, occ_brier=0, cosWSD 0.30, tsp=0.0) + b1_longstride_aug.py (`7a46b00`: "
+            "p_b1=0.50, b1_occ=0.65, b1_dist_paste=0.55, L_dist donor union, stationary [0.90,1.00] cooldown, "
+            "0 D2H syncs, 0 recompiles)!"
+        ),
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=512,
+        use_hyena_640_wave10=False,
+        curriculum_name=GEN8A_CURRICULUM_NAME,
+        schedule_name=GEN8A_SCHEDULE_NAME,
+        occ_brier_weight=0.0,
+        eval_pure_640_primary=False,
+        use_b1_longstride_aug=True,
+        b1_mode="v8_clean",
+        b1_longstride_prob=0.50,
+        b1_compile_gpu_aug=True,
+    ),
 }
 
 GEN9_LOSSV2_ALIASES: dict[str, str] = {
@@ -439,7 +481,24 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     "brier_coswsd35_s16": G9_LOSSV2_ARM6,
     "clean_g9a_3": G9_LOSSV2_ARM6,
     G9_LOSSV2_ARM6: G9_LOSSV2_ARM6,
+    "arm7": G9_LOSSV2_ARM7,
+    "g9_lossv2_arm7": G9_LOSSV2_ARM7,
+    "b1_longstride_s16": G9_LOSSV2_ARM7,
+    "g9a_1": G9_LOSSV2_ARM7,
+    G9_LOSSV2_ARM7: G9_LOSSV2_ARM7,
 }
+
+
+def build_b1_config_for_spec(spec: Gen9LossV2ArmSpec) -> B1LongStrideConfig | None:
+    """Build exact validated `B1LongStrideConfig` when `spec.use_b1_longstride_aug` is True."""
+    if not spec.use_b1_longstride_aug:
+        return None
+    return B1LongStrideConfig.for_mode(
+        spec.b1_mode,
+        b1_longstride_prob=float(spec.b1_longstride_prob),
+        enforce_zero_self_clone=True,
+        enforce_zero_temporal_stride=True,
+    )
 
 
 def resolve_arm_curriculum(curriculum_name: str) -> HorizonCurriculum:
@@ -905,8 +964,11 @@ def _build_r14_prefetcher(
     scale_jitter_prob: float,
     scale_jitter_range: tuple[float, float],
     zoom_out_mean_pad: bool,
+    use_b1_longstride_aug: bool = False,
+    b1_cfg: B1LongStrideConfig | None = None,
+    compile_gpu_aug: bool = False,
 ) -> R14VOSBatchPrefetcher:
-    """Build `R14VOSBatchPrefetcher` 1:1 matched to `g8b_arm4` (`tsp=0.0`, `load_siblings=True`)."""
+    """Build `R14VOSBatchPrefetcher` 1:1 matched to `g8b_arm4` (+ optional `B1` online long-stride aug on Arm 7)."""
     from second_opt.vos.data import DistributedVOSLoader, VOSMemmapDataset
 
     ds = VOSMemmapDataset(train_manifest, verify_sha256=False, load_siblings=bool(load_siblings))
@@ -920,7 +982,22 @@ def _build_r14_prefetcher(
         dataset_sampling_weights="v4_balanced_hard",
         num_threads=4,
     )
-    return R14VOSBatchPrefetcher(
+    extra_kw: dict[str, Any] = {}
+    if use_b1_longstride_aug and augment:
+        # Pre-seed ALL active aug keys on batch 0 so SymInt-compiled B1 aug compiles strictly once (0 recompiles!).
+        base_kw = {
+            k: float(v)
+            for k, v in GEN8B_BASE_AUG.items()
+            if k not in ("prompt_jitter_prob", "prompt_part_drop_prob")
+        }
+        base_kw["hard_distractor_prob"] = 0.0
+        base_kw["temporal_stride_prob"] = 0.0
+        extra_kw["aug_kwargs"] = base_kw
+        extra_kw["prompt_jitter_prob"] = float(GEN8B_BASE_AUG.get("prompt_jitter_prob", 0.25))
+        extra_kw["prompt_jitter_radius"] = 2
+        extra_kw["prompt_part_drop_prob"] = float(GEN8B_BASE_AUG.get("prompt_part_drop_prob", 0.10))
+
+    pref = R14VOSBatchPrefetcher(
         loader,
         device=device,
         dtype=torch.bfloat16,
@@ -929,7 +1006,7 @@ def _build_r14_prefetcher(
         n_slots=12,
         gpu_queue_depth=3,
         load_distractors=bool(load_siblings),
-        compile_gpu_aug=False,
+        compile_gpu_aug=bool(compile_gpu_aug and use_b1_longstride_aug and augment),
         occ_aug_v2=True,
         occ_max_frames=4,
         anchor_swap_monotonic=True,
@@ -938,7 +1015,14 @@ def _build_r14_prefetcher(
         scale_jitter_prob=float(scale_jitter_prob),
         scale_jitter_range=scale_jitter_range,
         zoom_out_mean_pad=bool(zoom_out_mean_pad),
+        **extra_kw,
     )
+    if use_b1_longstride_aug and augment:
+        eff_b1_cfg = b1_cfg if b1_cfg is not None else B1LongStrideConfig.for_mode("v8_clean")
+        pref._b1_patch_report = patch_prefetcher_b1_aug(pref, eff_b1_cfg)  # type: ignore[attr-defined]
+    else:
+        pref._b1_patch_report = None  # type: ignore[attr-defined]
+    return pref
 
 
 def _reset_gen9_trunk_rings(raw_model: nn.Module) -> dict[str, int]:
@@ -1387,6 +1471,8 @@ def build_gen9_lossv2_stack(
     patch_info["init_img_size"] = int(spec.init_img_size)
     patch_info["curriculum_name"] = str(spec.curriculum_name)
     patch_info["schedule_name"] = str(spec.schedule_name)
+    patch_info["use_b1_longstride_aug"] = bool(spec.use_b1_longstride_aug)
+    patch_info["b1_config"] = _to_jsonable(build_b1_config_for_spec(spec))
     patch_info["hexa_ema_swa"] = {
         "preset": spec.hexa_preset,
         "sigmas": list(hexa.sigmas),
@@ -1776,6 +1862,69 @@ def run_gen9_lossv2_dry_run_audit(
             assert float(occ_p.grad[:, 0].abs().max().item()) == 0.0
             brier_cpu_check = round(float(bl.item()), 6)
 
+        b1_cpu_check = None
+        if spec.use_b1_longstride_aug:
+            b1_cfg = build_b1_config_for_spec(spec)
+            assert b1_cfg is not None
+            # Verify B1 activates ~50% clips, keeps t=0 intact, unions pasted donor into distractor_mask, & blocks eval leak!
+            g_b1 = torch.Generator().manual_seed(123)
+            rgb_b = torch.randint(0, 255, (16, 6, 64, 64, 3), dtype=torch.uint8)
+            msk_b = torch.zeros((16, 6, 64, 64), dtype=torch.float32)
+            for bi in range(16):
+                y0 = 8 + (bi % 4) * 10
+                x0 = 8 + (bi // 4) * 10
+                msk_b[bi, :, y0 : y0 + 12, x0 : x0 + 12] = 1.0
+            val_b = torch.ones((16, 6), dtype=torch.bool)
+            _, m_o, _, _, d_o, dbg = gpu_vos_augment_b1(
+                rgb_b,
+                msk_b,
+                val_b,
+                training=True,
+                dtype=torch.float32,
+                hflip_prob=0.0,
+                affine_prob=0.0,
+                color_jitter_prob=0.0,
+                temporal_reverse_prob=0.0,
+                occ_aug_prob=0.20,
+                occ_aug_v2=True,
+                copy_paste_prob=0.35,
+                b1_longstride_prob=float(b1_cfg.b1_longstride_prob),
+                b1_occ_prob=float(b1_cfg.b1_occ_prob),
+                b1_dist_paste_prob=float(b1_cfg.b1_dist_paste_prob),
+                b1_paste_to_distractor=True,
+                distractor_bool=None,
+                return_distractor=True,
+                return_b1_debug=True,
+                generator=g_b1,
+            )
+            b1_frac = float(dbg["do_b1"].float().mean().item())
+            t0_intact = bool(torch.equal(m_o[:, 0, 0], msk_b[:, 0]))
+            dist_union_px = int((d_o > 0.5).sum().item()) if d_o is not None else 0
+            dist_overlap_px = int(((d_o > 0.5) & (m_o > 0.5)).sum().item()) if d_o is not None else -1
+            assert 0.20 <= b1_frac <= 0.80, f"Unexpected B1 active fraction: {b1_frac}"
+            assert t0_intact, "B1 corrupted t=0 prompt mask!"
+            assert dist_union_px > 0 and dist_overlap_px == 0, f"B1 L_dist union failed: px={dist_union_px} ov={dist_overlap_px}"
+            # Verify hard eval-leakage refusal
+            class _EvalStub:
+                training = False
+                augment = True
+
+            try:
+                patch_prefetcher_b1_aug(_EvalStub(), b1_cfg)
+                raise AssertionError("Expected patch_prefetcher_b1_aug to refuse training=False!")
+            except ValueError:
+                pass
+            b1_cpu_check = {
+                "b1_active_frac": round(b1_frac, 4),
+                "t0_intact": t0_intact,
+                "dist_union_px": dist_union_px,
+                "dist_fg_overlap_px": dist_overlap_px,
+                "eval_refusal_verified": True,
+                "cd_p0.00": compute_b1_cooldown_probs(0.00, aug_cooldown_frac=spec.aug_cooldown_frac, aug_cooldown_end_frac=spec.aug_cooldown_end_frac, mode=spec.b1_mode),
+                "cd_p0.90": compute_b1_cooldown_probs(0.90, aug_cooldown_frac=spec.aug_cooldown_frac, aug_cooldown_end_frac=spec.aug_cooldown_end_frac, mode=spec.b1_mode),
+                "cd_p1.00": compute_b1_cooldown_probs(1.00, aug_cooldown_frac=spec.aug_cooldown_frac, aug_cooldown_end_frac=spec.aug_cooldown_end_frac, mode=spec.b1_mode),
+            }
+
         arm_audits[arm] = {
             "preset": spec.preset,
             "init_img_size": int(spec.init_img_size),
@@ -1799,6 +1948,8 @@ def run_gen9_lossv2_dry_run_audit(
             "hyena_640_wave10": p_info["hyena_640_wave10"],
             "occ_brier_weight": float(spec.occ_brier_weight),
             "occ_brier_cpu_check": brier_cpu_check,
+            "use_b1_longstride_aug": bool(spec.use_b1_longstride_aug),
+            "b1_cpu_check": b1_cpu_check,
             "mf_bank_out_dim": p_info["mf_bank_out_dim"],
             "ps4x_sobel_wave8": _to_jsonable(ps4x_rep),
             "use_s16_decoder": bool(eff_s16),
@@ -2096,6 +2247,125 @@ def run_gen9_lossv2_gpu_smoke(
     cache_after_eval, _ = snapshot_dynamic_caches(raw_model)
     eval_cache_delta = int(cache_after_eval - cache_before_eval)
 
+    # 6. If Arm 7 (`use_b1_longstride_aug=True`), verify live B1-patched prefetcher on real manifest (0 recompiles, 50% active, t=0 intact, L_dist union!)
+    b1_gpu_smoke: dict[str, Any] | None = None
+    if spec.use_b1_longstride_aug:
+        b1_cfg = build_b1_config_for_spec(spec)
+        assert b1_cfg is not None
+        b1_pref = _build_r14_prefetcher(
+            DEFAULT_TRAIN_MANIFEST,
+            batch_size=4,
+            device=dev,
+            seed=seed,
+            augment=True,
+            load_siblings=spec.load_siblings,
+            scale_jitter_prob=spec.scale_jitter_prob,
+            scale_jitter_range=spec.scale_jitter_range,
+            zoom_out_mean_pad=spec.zoom_out_mean_pad,
+            use_b1_longstride_aug=True,
+            b1_cfg=b1_cfg,
+            compile_gpu_aug=bool(spec.b1_compile_gpu_aug),
+        )
+        try:
+            b1_patch_rep = dict(getattr(b1_pref, "_b1_patch_report", None) or {})
+            assert b1_patch_rep.get("patched") is True and b1_patch_rep.get("prob_slots") == 22
+            # Warmup batch 0 compiles SymInt B1 aug strictly once
+            b0 = b1_pref.next_batch()
+            assert b0.frames.shape[-2:] == (512, 512) and torch.isfinite(b0.frames).all()
+            c_b1_start = dynamo_compile_count()
+            b1_dist_nonempty = 0
+            b1_dist_overlap_max = 0
+            b1_t0_all_present = True
+            for prog_probe, pj_r in ((0.05, 1), (0.25, 2), (0.55, 2), (0.95, 2)):
+                ap = compute_stationary_r14_aug_params(
+                    stack["curriculum"],
+                    prog_probe,
+                    base_aug=GEN8B_BASE_AUG,
+                    scale_jitter_prob=spec.scale_jitter_prob,
+                    aug_cooldown_frac=spec.aug_cooldown_frac,
+                    aug_cooldown_end_frac=spec.aug_cooldown_end_frac,
+                )
+                bp = compute_b1_cooldown_probs(
+                    prog_probe,
+                    aug_cooldown_frac=spec.aug_cooldown_frac,
+                    aug_cooldown_end_frac=spec.aug_cooldown_end_frac,
+                    mode=spec.b1_mode,
+                    peaks={"b1_longstride_prob": float(spec.b1_longstride_prob)},
+                )
+                b1_pref.set_aug_probs(
+                    occ_aug_prob=float(ap["occ_aug_prob"]),
+                    copy_paste_prob=float(ap["copy_paste_prob"]),
+                    tiny_zoom_prob=float(ap["tiny_zoom_prob"]),
+                    tiny_zoom_in_prob=float(ap["tiny_zoom_in_prob"]),
+                    aniso_ar_prob=float(ap["aniso_ar_prob"]),
+                    anchor_swap_prob=float(ap["anchor_swap_prob"]),
+                    temporal_stride_prob=0.0,
+                    prompt_jitter_prob=float(ap["prompt_jitter_prob"]),
+                    prompt_jitter_radius=int(pj_r),
+                    prompt_part_drop_prob=float(ap["prompt_part_drop_prob"]),
+                    scale_jitter_prob=float(ap["scale_jitter_prob"]),
+                    b1_longstride_prob=float(bp["b1_longstride_prob"]),
+                    b1_occ_prob=float(bp["b1_occ_prob"]),
+                    b1_dist_paste_prob=float(bp["b1_dist_paste_prob"]),
+                )
+                bb = b1_pref.next_batch()
+                assert torch.isfinite(bb.frames).all() and torch.isfinite(bb.target_masks).all()
+                if not bool((bb.target_masks[:, 0].sum(dim=(1, 2, 3)) > 0.5).all().item()):
+                    b1_t0_all_present = False
+                if bb.distractor_mask is not None:
+                    if bool((bb.distractor_mask > 0.5).any().item()):
+                        b1_dist_nonempty += 1
+                    ov = int(((bb.distractor_mask > 0.5) & (bb.target_masks > 0.5)).sum().item())
+                    b1_dist_overlap_max = max(b1_dist_overlap_max, ov)
+            b1_pref_recompiles = int(dynamo_compile_count() - c_b1_start)
+            unpatched_ok = bool(unpatch_prefetcher_b1_aug(b1_pref))
+        finally:
+            b1_pref.close()
+
+        # Verify CUDA B1 50% split + t=0 intact + L_dist donor union (even when disk distractor_bool=None!)
+        rgb_c = torch.randint(0, 255, (16, 8, 128, 128, 3), device=dev, dtype=torch.uint8)
+        msk_c = torch.zeros((16, 8, 128, 128), device=dev, dtype=torch.float32)
+        for bi in range(16):
+            y0 = 16 + (bi % 4) * 20
+            x0 = 16 + (bi // 4) * 20
+            msk_c[bi, :, y0 : y0 + 24, x0 : x0 + 24] = 1.0
+        val_c = torch.ones((16, 8), device=dev, dtype=torch.bool)
+        g_cuda = torch.Generator(device=dev).manual_seed(42)
+        _, m_co, _, _, d_co, dbg_c = gpu_vos_augment_b1(
+            rgb_c,
+            msk_c,
+            val_c,
+            training=True,
+            dtype=torch.bfloat16,
+            hflip_prob=0.0,
+            affine_prob=0.0,
+            color_jitter_prob=0.0,
+            temporal_reverse_prob=0.0,
+            occ_aug_prob=0.20,
+            occ_aug_v2=True,
+            copy_paste_prob=0.35,
+            b1_longstride_prob=float(b1_cfg.b1_longstride_prob),
+            b1_occ_prob=float(b1_cfg.b1_occ_prob),
+            b1_dist_paste_prob=float(b1_cfg.b1_dist_paste_prob),
+            b1_paste_to_distractor=True,
+            distractor_bool=None,
+            return_distractor=True,
+            return_b1_debug=True,
+            generator=g_cuda,
+        )
+        b1_gpu_smoke = {
+            "patch_report": b1_patch_rep,
+            "pref_recompiles": b1_pref_recompiles,
+            "pref_dist_nonempty_batches": b1_dist_nonempty,
+            "pref_dist_fg_overlap_max": b1_dist_overlap_max,
+            "pref_t0_all_present": b1_t0_all_present,
+            "unpatched_ok": unpatched_ok,
+            "cuda_b1_active_frac": round(float(dbg_c["do_b1"].float().mean().item()), 4),
+            "cuda_t0_intact": bool(torch.equal(m_co[:, 0, 0], msk_c[:, 0])),
+            "cuda_dist_union_px": int((d_co > 0.5).sum().item()) if d_co is not None else 0,
+            "cuda_dist_fg_overlap_px": int(((d_co > 0.5) & (m_co > 0.5)).sum().item()) if d_co is not None else -1,
+        }
+
     peak_vram_gib = round(torch.cuda.max_memory_allocated(dev) / (1024.0**3), 3)
     res = {
         "arm": arm,
@@ -2108,6 +2378,8 @@ def run_gen9_lossv2_gpu_smoke(
         "use_hyena_640_wave10": bool(stack["stack_info"]["use_hyena_640_wave10"]),
         "hyena_640_wave10": stack["stack_info"]["hyena_640_wave10"],
         "occ_brier_weight": float(spec.occ_brier_weight),
+        "use_b1_longstride_aug": bool(spec.use_b1_longstride_aug),
+        "b1_gpu_smoke": b1_gpu_smoke,
         "gen9_decoder_2tap_ic2_fast": stack["stack_info"]["gen9_decoder_2tap_ic2_fast"],
         "opt_wave5_gen9_okls": stack["stack_info"]["optimizer_stack"]["opt_wave5_gen9_okls"],
         "q1_v2_hybrid_active_blocks": q1_active_kinds,
@@ -2200,6 +2472,7 @@ def _run_gen9_lossv2_iso_time_inner(
     from second_opt.vos.train_vos import _enrich_corr_aux_bwd_warp, set_lr_scale
 
     spec = GEN9_LOSSV2_SPECS[arm]
+    b1_cfg = build_b1_config_for_spec(spec)
     curriculum: HorizonCurriculum = resolve_arm_curriculum(spec.curriculum_name)
     sched = SCHEDULE_PRESETS[spec.schedule_name]
     validate_arm_curriculum_with_schedule(curriculum, sched)
@@ -2238,6 +2511,9 @@ def _run_gen9_lossv2_iso_time_inner(
             scale_jitter_prob=spec.scale_jitter_prob,
             scale_jitter_range=spec.scale_jitter_range,
             zoom_out_mean_pad=spec.zoom_out_mean_pad,
+            use_b1_longstride_aug=bool(spec.use_b1_longstride_aug),
+            b1_cfg=b1_cfg,
+            compile_gpu_aug=bool(spec.b1_compile_gpu_aug and spec.use_b1_longstride_aug),
         )
         adapter_p = SyntheticT16BatchAdapter(pref_p, seed=seed + 999)
         try:
@@ -2246,11 +2522,24 @@ def _run_gen9_lossv2_iso_time_inner(
             has_step_async_p = hasattr(probe["optimizer"], "step_async")
 
             def _bench_stage_once(st: Any, *, force_synth: bool, n_warm: int = 4, n_timed: int = 5) -> float:
-                # Calibrate with exact per-stage Loss v2 (+ optional OccHead-v2 Brier) active at each resolution!
+                # Calibrate with exact per-stage Loss v2 (+ optional OccHead-v2 Brier / B1 aug) active at each resolution!
                 st_sz = int(st.img_size)
                 p_prog = 0.05 if st_sz <= 256 else (0.25 if st_sz <= 384 else (0.50 if st_sz <= 512 else 0.87))
                 apply_annealed_loss_scalars(probe["criterion"].base_criterion, p_prog)
                 _apply_gen9_staged_loss_weights(probe["criterion"], spec, p_prog, st_sz)
+                if spec.use_b1_longstride_aug and augment and hasattr(pref_p, "set_aug_probs"):
+                    b1_p = compute_b1_cooldown_probs(
+                        p_prog,
+                        aug_cooldown_frac=spec.aug_cooldown_frac,
+                        aug_cooldown_end_frac=spec.aug_cooldown_end_frac,
+                        mode=spec.b1_mode,
+                        peaks={"b1_longstride_prob": float(spec.b1_longstride_prob)},
+                    )
+                    pref_p.set_aug_probs(
+                        b1_longstride_prob=float(b1_p["b1_longstride_prob"]),
+                        b1_occ_prob=float(b1_p["b1_occ_prob"]),
+                        b1_dist_paste_prob=float(b1_p["b1_dist_paste_prob"]),
+                    )
                 times: list[float] = []
                 for it in range(n_warm + n_timed):
                     batch, meta = _next_stage_batch_upsample_safe(
@@ -2361,7 +2650,11 @@ def _run_gen9_lossv2_iso_time_inner(
         scale_jitter_prob=spec.scale_jitter_prob,
         scale_jitter_range=spec.scale_jitter_range,
         zoom_out_mean_pad=spec.zoom_out_mean_pad,
+        use_b1_longstride_aug=bool(spec.use_b1_longstride_aug),
+        b1_cfg=b1_cfg,
+        compile_gpu_aug=bool(spec.b1_compile_gpu_aug and spec.use_b1_longstride_aug),
     )
+    b1_patch_report = getattr(pref, "_b1_patch_report", None)
     adapter = SyntheticT16BatchAdapter(pref, seed=seed + 17)
 
     bf16_cooldown_start = (
@@ -2394,6 +2687,7 @@ def _run_gen9_lossv2_iso_time_inner(
     losses: list[float] = []
     loss_spike_count = 0
     zclip_clipped_gpu = torch.zeros((), device=device, dtype=torch.int64)
+    b1_dist_nonempty_gpu = torch.zeros((), device=device, dtype=torch.int64)
 
     weight_rms_start = measure_optimizer_group_weight_rms(optimizer)
     weight_rms_mid: dict[str, float] | None = None
@@ -2428,7 +2722,7 @@ def _run_gen9_lossv2_iso_time_inner(
             if hasattr(criterion.base_criterion, "set_empty_max_logit_weight"):
                 criterion.base_criterion.set_empty_max_logit_weight(float(aug_p["empty_max_logit_weight"]))
             if augment and hasattr(pref, "set_aug_probs"):
-                pref.set_aug_probs(
+                set_kw: dict[str, Any] = dict(
                     occ_aug_prob=float(aug_p["occ_aug_prob"]),
                     copy_paste_prob=float(aug_p["copy_paste_prob"]),
                     tiny_zoom_prob=float(aug_p["tiny_zoom_prob"]),
@@ -2441,6 +2735,18 @@ def _run_gen9_lossv2_iso_time_inner(
                     prompt_part_drop_prob=float(aug_p["prompt_part_drop_prob"]),
                     scale_jitter_prob=float(aug_p["scale_jitter_prob"]),
                 )
+                if spec.use_b1_longstride_aug:
+                    b1_p = compute_b1_cooldown_probs(
+                        progress,
+                        aug_cooldown_frac=spec.aug_cooldown_frac,
+                        aug_cooldown_end_frac=spec.aug_cooldown_end_frac,
+                        mode=spec.b1_mode,
+                        peaks={"b1_longstride_prob": float(spec.b1_longstride_prob)},
+                    )
+                    set_kw["b1_longstride_prob"] = float(b1_p["b1_longstride_prob"])
+                    set_kw["b1_occ_prob"] = float(b1_p["b1_occ_prob"])
+                    set_kw["b1_dist_paste_prob"] = float(b1_p["b1_dist_paste_prob"])
+                pref.set_aug_probs(**set_kw)
 
             if curriculum.is_horizon_transition(prev_progress, progress):
                 if hasattr(optimizer, "on_precision_switch"):
@@ -2462,6 +2768,8 @@ def _run_gen9_lossv2_iso_time_inner(
                     stage3_native_t8_steps += 1
 
             dist_m = getattr(batch, "distractor_mask", None)
+            if dist_m is not None and spec.use_b1_longstride_aug:
+                b1_dist_nonempty_gpu += (dist_m > 0.5).any().to(torch.int64)
             if cur_ldist_w > 0.0 and dist_m is not None:
                 ldist_active_steps += 1
             if cur_lw["proto_w"] > 0.0 and dist_m is not None:
@@ -2556,6 +2864,7 @@ def _run_gen9_lossv2_iso_time_inner(
     weight_rms_end = measure_optimizer_group_weight_rms(optimizer)
     zclip_clip_count = int(zclip_clipped_gpu.item())
     zclip_clip_frac_pct = round(100.0 * float(zclip_clip_count) / float(max(1, total_steps)), 3)
+    b1_distractor_nonempty_steps = int(b1_dist_nonempty_gpu.item())
 
     cudnn_fp8_fwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._FWD_PLAN_CACHE})
     cudnn_fp8_bwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._BWD_PLAN_CACHE})
@@ -2764,6 +3073,10 @@ def _run_gen9_lossv2_iso_time_inner(
             "use_s16_decoder": bool(stack["stack_info"]["use_s16_decoder"]),
             "use_g9_s3_okls": bool(stack["stack_info"]["optimizer_stack"]["use_g9_s3_okls"]),
             "use_hyena_640_wave10": bool(stack["stack_info"]["use_hyena_640_wave10"]),
+            "use_b1_longstride_aug": bool(spec.use_b1_longstride_aug),
+            "b1_config": _to_jsonable(b1_cfg),
+            "b1_patch_report": _to_jsonable(b1_patch_report),
+            "b1_distractor_nonempty_steps": int(b1_distractor_nonempty_steps),
             "occ_brier_weight": float(spec.occ_brier_weight),
             "occ_brier_active_steps": int(occ_brier_active_steps),
             "tail20_mean_occ_brier": (
@@ -2885,7 +3198,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Arm name/alias: arm1 (bundled), arm2 (L_dist v2 only), arm3 (staged proto/flicker), "
             "arm4 (S16+G9-S3 on Arm 2), arm5 (640^2 Stage-4 polish + hyena_640_wave10 on Arm 4), "
-            "arm6 (clean g9a_3 cosWSD 0.35 + OccHead-v2 Brier 0.25 on Arm 4), or all (--dry-run only)."
+            "arm6 (clean g9a_3 cosWSD 0.35 + OccHead-v2 Brier 0.25 on Arm 4), "
+            "arm7 (g9a_1 B1 online long-stride aug p_b1=0.50 on Arm 4), or all (--dry-run only)."
         ),
     )
     p.add_argument(
