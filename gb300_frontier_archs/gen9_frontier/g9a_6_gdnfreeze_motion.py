@@ -549,10 +549,16 @@ def _gdn2_layer5_forward_from_qkv_with_freeze(
     init_state: torch.Tensor | None = None,
     return_state: bool = False,
     wo_fn: Any = None,
+    occ_logit: torch.Tensor | None = None,
+    occ_logit_mid: torch.Tensor | None = None,
 ) -> Any:
     """Layer-5 `FrameChunkGatedDeltaNet2._forward_from_qkv` preserving 100% of `Q1-v2 Hybrid` + `S14 L2` + `Wave-6`."""
     freeze_box = self.__dict__.get("_g9a6_freeze_state_box")
-    occ_logit_mid = freeze_box.pop("occ_logit_mid", None) if isinstance(freeze_box, dict) else None
+    box_occ = freeze_box.pop("occ_logit_mid", None) if isinstance(freeze_box, dict) else None
+    if box_occ is not None:
+        occ_logit_mid = box_occ
+    elif occ_logit_mid is None and occ_logit is not None:
+        occ_logit_mid = occ_logit
     freeze_gate = self.__dict__.get("_g9a6_freeze_gate_ref")
     if occ_logit_mid is None or freeze_gate is None:
         return self._orig_g9a6_forward_from_qkv(
@@ -1144,6 +1150,7 @@ def _g9a6_s16_q8_decoder_forward(
     frames_rgb: torch.Tensor | None = None,
     u_flow_s16: torch.Tensor | None = None,
     occ_stats: torch.Tensor | None = None,
+    mid_dist_margin: torch.Tensor | None = None,
     slot_bias_s4: torch.Tensor | None = None,
     slot_fn_s4: Any = None,
     aux0_override: torch.Tensor | None = None,

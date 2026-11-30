@@ -328,6 +328,7 @@ def gpu_vos_augment_b1(
     anchor_swap_monotonic: bool = True,
     temporal_stride_prob: float = 0.0,
     temporal_stride_v2: bool = False,
+    temporal_stride_mode: str = "legacy",
     frame_photo_drift_prob: float = 0.0,
     frame_blur_prob: float = 0.0,
     min_prompt_pixels: int = 8,
@@ -1731,6 +1732,7 @@ def patch_prefetcher_b1_aug(
         pj_cap: int,
         use_ignore: bool,
         use_distractor: bool,
+        use_b1_skip: bool = False,
     ) -> Any:
         sj_r = aug_kw.get("scale_jitter_range", (0.70, 1.65))
         sj_t = (float(sj_r[0]), float(sj_r[1]))
@@ -1747,6 +1749,7 @@ def patch_prefetcher_b1_aug(
             int(pj_cap),
             bool(use_ignore),
             bool(use_distractor),
+            bool(use_b1_skip),
             paste_dist,
             prefetcher.dtype,
         )

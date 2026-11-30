@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import inspect
 import json
 import math
 import shutil
@@ -263,6 +264,7 @@ def _g9a5_s16_hr64_decoder_forward(
     frames_rgb: torch.Tensor | None = None,
     u_flow_s16: torch.Tensor | None = None,
     occ_stats: torch.Tensor | None = None,
+    mid_dist_margin: torch.Tensor | None = None,
     slot_bias_s4: torch.Tensor | None = None,
     slot_fn_s4: Any | None = None,
     aux0_override: torch.Tensor | None = None,
@@ -680,6 +682,11 @@ def attach_g9a5_runtime_hooks(raw_model: nn.Module, spec: G9A5Spec) -> dict[str,
                 }
 
                 def _make_mixer_fwd(m: a3d.FlashAttention3D, orig_fn: Callable[..., Any]) -> Callable[..., Any]:
+                    _orig_mixer_params = inspect.signature(orig_fn).parameters
+                    _orig_accepts_salience = "salience_map" in _orig_mixer_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in _orig_mixer_params.values()
+                    )
+
                     def _patched_mixer_fwd(
                         x_in: torch.Tensor,
                         *,
@@ -691,6 +698,7 @@ def attach_g9a5_runtime_hooks(raw_model: nn.Module, spec: G9A5Spec) -> dict[str,
                         return_kv: bool = False,
                         v0_resid: torch.Tensor | None = None,
                         v_resid_lambda: torch.Tensor | float | None = None,
+                        salience_map: torch.Tensor | None = None,
                     ) -> Any:
                         tk = state_bus["topk_idx"]
                         tk_thw = state_bus["topk_thw"]
@@ -705,17 +713,19 @@ def attach_g9a5_runtime_hooks(raw_model: nn.Module, spec: G9A5Spec) -> dict[str,
                             or int(tk.shape[0]) != int(x_in.shape[0])
                             or (tk_thw is not None and tuple(int(v) for v in grid_thw) != tk_thw)
                         ):
-                            return orig_fn(
-                                x_in,
-                                grid_thw=grid_thw,
-                                is_causal=is_causal,
-                                attn_mask=attn_mask,
-                                n_prefix_tokens=n_prefix_tokens,
-                                external_kv=external_kv,
-                                return_kv=return_kv,
-                                v0_resid=v0_resid,
-                                v_resid_lambda=v_resid_lambda,
-                            )
+                            fb_kw: dict[str, Any] = {
+                                "grid_thw": grid_thw,
+                                "is_causal": is_causal,
+                                "attn_mask": attn_mask,
+                                "n_prefix_tokens": n_prefix_tokens,
+                                "external_kv": external_kv,
+                                "return_kv": return_kv,
+                                "v0_resid": v0_resid,
+                                "v_resid_lambda": v_resid_lambda,
+                            }
+                            if _orig_accepts_salience:
+                                fb_kw["salience_map"] = salience_map
+                            return orig_fn(x_in, **fb_kw)
                         is_5d = x_in.ndim == 5
                         x_fl = x_in.reshape(x_in.shape[0], -1, x_in.shape[-1]) if is_5d else x_in
                         state_bus["topk_calls"] = int(state_bus["topk_calls"]) + 1
@@ -745,6 +755,13 @@ def attach_g9a5_runtime_hooks(raw_model: nn.Module, spec: G9A5Spec) -> dict[str,
 
                 if orig_ffrp is not None:
                     def _make_ffrp(b_mod: nn.Module, m: a3d.FlashAttention3D, orig_fn: Callable[..., Any]) -> Callable[..., Any]:
+                        _orig_ffrp_params = inspect.signature(orig_fn).parameters
+                        _ffrp_var_kw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in _orig_ffrp_params.values()
+                        )
+                        _ffrp_accepts_occ = _ffrp_var_kw or ("occ_logit" in _orig_ffrp_params)
+                        _ffrp_accepts_sal = _ffrp_var_kw or ("salience_map" in _orig_ffrp_params)
+
                         def _patched_ffrp(
                             x_cat: torch.Tensor,
                             pending_res: torch.Tensor | None = None,
@@ -756,6 +773,8 @@ def attach_g9a5_runtime_hooks(raw_model: nn.Module, spec: G9A5Spec) -> dict[str,
                             return_kv: bool = False,
                             defer_output_residual: bool = False,
                             return_x_in_sum: bool = False,
+                            occ_logit: torch.Tensor | None = None,
+                            salience_map: torch.Tensor | None = None,
                         ) -> Any:
                             tk = state_bus["topk_idx"]
                             tk_thw = state_bus["topk_thw"]
@@ -768,17 +787,20 @@ def attach_g9a5_runtime_hooks(raw_model: nn.Module, spec: G9A5Spec) -> dict[str,
                                 or int(tk.shape[0]) != int(x_cat.shape[0])
                                 or (tk_thw is not None and tuple(int(v) for v in grid_thw) != tk_thw)
                             ):
-                                return orig_fn(
-                                    x_cat,
-                                    pending_res,
-                                    grid_thw=grid_thw,
-                                    n_prefix_tokens=n_prefix_tokens,
-                                    prompt_mask=prompt_mask,
-                                    v0_resid=v0_resid,
-                                    return_kv=return_kv,
-                                    defer_output_residual=defer_output_residual,
-                                    return_x_in_sum=return_x_in_sum,
-                                )
+                                fb_kw: dict[str, Any] = {
+                                    "grid_thw": grid_thw,
+                                    "n_prefix_tokens": n_prefix_tokens,
+                                    "prompt_mask": prompt_mask,
+                                    "v0_resid": v0_resid,
+                                    "return_kv": return_kv,
+                                    "defer_output_residual": defer_output_residual,
+                                    "return_x_in_sum": return_x_in_sum,
+                                }
+                                if _ffrp_accepts_occ:
+                                    fb_kw["occ_logit"] = occ_logit
+                                if _ffrp_accepts_sal:
+                                    fb_kw["salience_map"] = salience_map
+                                return orig_fn(x_cat, pending_res, **fb_kw)
                             B_c, L_cat, _ = x_cat.shape
                             M = B_c * L_cat
                             if pending_res is not None:
