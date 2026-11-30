@@ -16,6 +16,38 @@ This guide provides the exact **1-call drop-in** recipe to deploy the verified *
 
 ## 1. One-Call Drop-In for `train_vos.py`
 
+### Option A0 — Gen 9 `S16` Flagships (`s16_lossless_ddp`, `s16_gen9_full_ddp`, `s16_gen9_dense_cg`, `s16_gen9_q1v2_cg`) — Live `1716a62`-Native 1-Line Drop-Ins!
+
+Synced cleanly to live `1716a62` (`b300_400m_scratch/src/second_opt/vos/` — native `Hyena-Q3`, `GDN2-W6`, `CrossBlock L2`, `2-Tap+DeVOS+IC2+PtrBank`, `PS4x`) with **100% original `nn.GroupNorm` intact**, **`0` `RMSNorm2D`**, **`nvfp4_skip_last_n=1`**, and **zero `nn.Parameter` mutation**:
+
+| Preset | Target Hardware / Mode | Full Kernel Stack | Measured `1× GB300` (`dca44d8` / `82a56ea`) | `512²` Peak VRAM | CUDAGraphs |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| **`s16_gen9_full_ddp`** | **🏆 #1 `8× B300` DDP-Native Gen 9A Flagship** (`2-Tap+DeVOS+IC2+PtrBank`, `PtrBank+PS4x`, `v2`) | `S16 (Fast2Tap-v2/FastIC2-DeVOS) + Q1-v2 Hybrid (skipA, min_m=8000, skip_last_n=1) + S15b FP8 SDPA + G9-S3 (rf=32, c=8) + VOSLossGen9V2 (pure L_dist v2!) + HexaPowerEMASWA (gen9_cd10) + DDP BF16 ZClip` | **`115.51 ms` `512²` (`1.944×`!)** `v2`; **`131.43 ms` (`-13.85 ms`!)** Preset `#90`; `82a56ea` Arm 2 **ALL-TIME `180s` `41.30%` v2 / `42.89%` v3 B4.2** | `42.3–44.3 GiB` (`-3.65 GiB` `#90`!) | **0 Trunk / 0 Loss** |
+| **`s16_lossless_ddp`** | **#1 `8× B300` DDP-Native Pure Lossless Gen 9** | Live `1716a62` CrossBlock L2 + Gen 9 `MXFP8-v2` + `S16` + `Q2/PtrBank-W8` + `PS4x-W8` + `Q4` (`0` CG) + `G9-S3` + `DDP BF16 ZClip` + `ShardedPowerModelEMA(k=4)` (`0` NVFP4, `0` FP8 SDPA!) | Pure lossless `S16`: **`107.00 / 134.22 / 123.34 ms`** (`1.673×` @ `512²`, `0` CG!) | `45.06 GiB` (`-2.00` vs S14) | **0 Trunk / 0 Loss** |
+| **`s16_gen9_dense_cg`** | **🏆 #1 ALL-TIME Solo/CG Sub-`100 ms` Blended Dense-Query** (`CorrHyena4DV2`) | `S14-CG + ult3-W6 + Q1 + Q4 + S16 + G9-S3` (`17/17` orig `GroupNorm`, `0` token drop!) | **`76.74 / 113.02 / 98.51 ms`** (**`2.076×` FIRST SUB-`100 ms` BLENDED!**) | **`34.34 GiB`** | Trunk only (`0` Loss) |
+| **`s16_gen9_q1v2_cg`** | Live `1716a62` Solo/CG `Q1-v2 Hybrid skipA` (`CorrHyena4DV2`) | `native_asym_kv + Q1-v2 Hybrid (skipA) + S15b + S16 + Q4 + G9-S3 + TrunkCG` | **`78.99 / 114.73 / 100.44 ms`** (`26.59 GiB` @ `384²`!) | **`34.34 GiB`** | Trunk only (`0` Loss) |
+
+```python
+from gb300_speedup_lab.walnut_dropin import apply_walnut_speedup_stack
+
+# 1-line drop-in right after optimizer / zclip / ema creation (works pre-DDP or on DDP model!):
+stack = apply_walnut_speedup_stack(
+    raw_model,
+    criterion=criterion,
+    optimizer=optimizer,
+    zclip=zclip,
+    ema=ema,
+    partition=partition,
+    sharding=sharding,
+    preset="s16_gen9_full_ddp",            # Or "s16_lossless_ddp" / "s16_gen9_dense_cg" / "s16_gen9_q1v2_cg"
+    nvfp4_skip_last_n=1,                   # LOCKED: blocks[7] stays MXFP8 (Law #2)
+)
+# After wrapping in DDP(stack.model, ...), attach zero-read BF16 all_reduce + ZClip norm comm hook:
+# stack.attach_ddp_bf16_zclip_hook(ddp_model)
+```
+
+---
+
 ### Option A — Gen 8B Flagships (`s14_*` & `gen8b_ddp_*_nocg`) — ALL Literal 1-Line Post-Optimizer Drop-Ins!
 
 Every Gen 8B preset preserves **100% of `nn.Parameter` IDs, `state_dict()` keys, and `16/16` (`PS4x`) / `17/17` (`v2`) original `nn.GroupNorm` modules in-place** — ZERO pre-partition split required!

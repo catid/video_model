@@ -1,17 +1,27 @@
 """1-Call `walnut` Drop-In Speedup Integration & Full `train_vos.py` Lifecycle Verification.
 
-Provides production-ready drop-in integration for the verified GB300 / B300 Gen-7 & Gen-8B Track-1+2 stacks
-— including **Gen 8B 1-Line Presets (`1c1e3da` + `1716a62` + `2e2a2fc` + `38ca7f3` + `c7a7f8b`)**:
-  * `s14_lossless` (#1 ALL-TIME Blended Pure Lossless: `S10 + S11 + Q2/PtrBank-W8 + Q3 + S14 L2 + Q4 + PS4x-W8 + OptW3/W4 + TrunkCG` — `95.24 / 151.13 / 128.78 ms` [`1.588×`] @ `34.58 GiB`, `17/17` original `GroupNorm`!),
-  * `s14_q1_ult3` (#1 ALL-TIME Sub-`110 ms` 100% Dense-Query `T=8`: `S14-CG + AsymKV(min_hw=24) + NVFP4-W6 MLP[0..L-2] + Q1 QKV/O[1..L-2] + 4× cuDNN 9.26 FP8 SDPA + Q4`, `nvfp4_skip_last_n=1` locked — `84.88 / 126.60 / 109.91 ms` [`1.861×`] @ `34.34 GiB`, `42.24%` `180s` Pri HMM!),
-  * `s14_q1_ult5_t16` (#1 ALL-TIME `600s` Unified `T=8 + T=16` Flagship: `TrunkCUDAGraph(max_cached_stages=2)` + `Q4` zero-CG eager loss + `cuDNN 9.26 FP8 SDPA` on `(8200, 2824)` & `(16392, 4872)` — `50.80%` `T=16` HMM / `70.25%` Cust Macro / `71.03%` Cust Micro @ `52.05 GiB`!),
-  * `gen8b_ddp_l2_nocg` (#1 DDP-Native Pure Lossless — **ZERO Trunk/Loss CUDAGraphs**: full cross-block `S14 L2 + S11 + Q2/PtrBank-W8 + Q3 + Q4 + PS4x-W8 (post-CL1x1!) + OptW3/W4` — `147.62 ms` `512²` on `1× GB300`, `16/16` or `17/17` original `GroupNorm`!),
-  * `gen8b_ddp_q1_nocg` (#1 DDP-Native Gen 8B Flagship — **ZERO Trunk/Loss CUDAGraphs**: `gen8b_ddp_l2_nocg + AsymKV(min_hw=24) + NVFP4-W6 MLP[0..L-2] + Q1 QKV/O[1..L-2] + cuDNN 9.26 FP8 SDPA`, `nvfp4_skip_last_n=1` locked, full `reset_nvfp4_amax_rings` & Step-90% BF16 cooldown!),
-plus all Gen-7 Wave-4/5 (`s10_*`, `s9_*`, `a12*`) and legacy (`s6_*`, `a2_*`, `a5_*`) presets — with full
-compatibility for live `1716a62` / `eda7b58` / `6c29c46` (`pre/post_aux_conv_opt`, `steady_mono_graphs`,
-`PtrBank`, `PS4x`, `L=12 D=1536`, `kind="Y"`), progressive resolution (`256^2 -> 384^2 -> 512^2 -> 512^2 T=16`),
-zero-recompile BF16 & SPRINT cooldowns, variable-aspect `eval_eager_guard`, bit-exact EMA/SWA restore, and
-8-GPU `SplitPhaseShardingPlan` BF16 `all_gather`.
+Provides production-ready drop-in integration for the verified GB300 / B300 Gen-7, Gen-8B, & Gen-9 Track-1+2 stacks
+— including **Gen 9 `S16` 1-Line Presets (`dca44d8` + `5e32f47` + `82a56ea` + live `1716a62`)**:
+  * `s16_lossless_ddp` (**#1 `8× B300` DDP-Native Pure Lossless Gen 9**, `0` Trunk/Loss CG): live `1716a62`
+    native `CrossBlock L2 + Hyena-Q3 + GDN2-W6` + Gen 9 `MXFP8-v2` + `S16` (`gen9_decoder_2tap_ic2_fast`) +
+    `Q2/PtrBank-W8` + `PS4x-W8` + `Q4` (`0` Loss CG) + `OptW2/W3/W4` + `G9-S3` (`rf=32, c=8`) +
+    `DDP BF16 ZClip` + `ShardedPowerModelEMA(k=4)` (`100%` original `nn.GroupNorm`, `0` NVFP4, `0` FP8 SDPA!),
+  * `s16_gen9_full_ddp` (**#1 `8× B300` DDP-Native Gen 9A Flagship**, `0` Trunk/Loss CG — `115.51 ms` `512²` /
+    `-13.85 ms` Preset `#90` `g8b_6` / `82a56ea` Arm 2 ALL-TIME `180s` champion recipe!): `S16` +
+    `Q1-v2 Hybrid (skipA, nvfp4_min_m=8000, skip_last_n=1)` + `S15b` FP8 SDPA + `G9-S3` (`rf=32, c=8`) +
+    `VOSLossGen9V2` (`L_dist v2` ONLY, `L_proto=0, L_flicker=0`!) + `HexaPowerEMASWA` (`gen9_cd10`) +
+    `DDP BF16 ZClip` (`100%` original `nn.GroupNorm`, `0` CG!),
+  * `s16_gen9_dense_cg` (**#1 ALL-TIME Solo/CG Sub-`100 ms` Blended 100% Dense-Query Record**, `dca44d8`):
+    `S14-CG + ult3-W6 + Q1 + Q4 + S16 + G9-S3` -> **`76.74 / 113.02 / 98.51 ms` (`2.076×` blended, `34.34 GiB`,
+    `17/17` orig `GroupNorm`, `0` token drop!)** on `CorrHyena4DV2`,
+  * `s16_gen9_q1v2_cg` (Live `1716a62` Solo/CG `Q1-v2 Hybrid skipA + S15b + S16 + Q4 + G9-S3 + TrunkCG` ->
+    **`78.99 / 114.73 / 100.44 ms`**, `26.59 / 34.34 GiB`, full `skipA` accuracy protection!),
+plus all **Gen 8B 1-Line Presets (`s14_lossless`, `s14_q1_ult3`, `s14_q1_ult5_t16`, `gen8b_ddp_l2_nocg`, `gen8b_ddp_q1_nocg`)**,
+Gen-7 Wave-4/5 (`s10_*`, `s9_*`, `a12*`), and legacy (`s6_*`, `a2_*`, `a5_*`) presets — with full compatibility
+for live `1716a62` / `eda7b58` / `6c29c46` (`pre/post_aux_conv_opt`, `steady_mono_graphs`, `2-Tap+DeVOS+IC2+PtrBank`,
+`PS4x`, `L=12 D=1536`, `kind="Y"`), progressive resolution (`256^2 -> 384^2 -> 512^2 -> 512^2 T=16`),
+zero-recompile BF16 & SPRINT cooldowns, variable-aspect `eval_eager_guard`, bit-exact EMA/SWA/Hexa restore,
+DDP zero-read BF16 ZClip hook attachment, and 8-GPU `SplitPhaseShardingPlan` BF16 `all_gather`.
 
 Strictly read-only imports from `second_opt` and sibling `gb300_speedup_lab/` modules.
 """
@@ -135,13 +145,51 @@ _S10_CORE_NO_CG_NO_EMA: tuple[str, ...] = (
 )
 _S10_CORE_NO_EMA: tuple[str, ...] = _S10_CORE_NO_CG_NO_EMA + ("trunk_cudagraph",)
 
-# Wave-8 / Gen-7B kernel features orchestrated locally inside `walnut_dropin` (no edits to `stacked_speedups.py`)
+# Wave-8 / Gen-7B / Gen-9 kernel features orchestrated locally inside `walnut_dropin` (no edits to `stacked_speedups.py`)
 _WALNUT_LOCAL_FEATURES: frozenset[str] = frozenset(
     {
         "ps4x_sobel_wave8",
         "ptr_distractor_mfbank_wave8",
         "ic2_devos_fast_wave6",
+        "vos_loss_gen9_v2",
+        "hexa_power_ema_swa",
+        "ddp_bf16_zclip_hook",
     }
+)
+
+# Gen 9 Live-`1716a62`-Native Core (`S16 + Q2/PtrBank-W8 + PS4x-W8 + OptW2/W3/W4 + G9-S3`):
+# Synced cleanly to live `1716a62` (`second_opt/vos/` already runs native Hyena-Q3 + GDN2-W6 + CrossBlock L2!),
+# 100% original `nn.GroupNorm` intact, ZERO `RMSNorm2D`, ZERO Trunk/Loss CUDAGraphs.
+_S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA: tuple[str, ...] = (
+    "fused_gn_gelu",
+    "stem_decoder_wave5",
+    "gen9_decoder_2tap_ic2_fast",
+    "ptr_distractor_mfbank_wave8",
+    "mfbank_corr_q2_wave7",
+    "channels_last_1x1",
+    "ps4x_sobel_wave8",
+    "regional_compile",
+    "fused_zclip",
+    "unified_aux_conv_normuon",
+    "dual_stream_cg_opt",
+    "opt_wave2",
+    "opt_wave3_syrk_ns",
+    "opt_wave4_okls_tma_syrk",
+    "opt_wave5_gen9_okls",
+)
+
+_GEN9_LEGACY_TRUNK_CONFLICTS: tuple[str, ...] = (
+    "fused_relu2_mxfp8",
+    "nvfp4_mlp",
+    "nvfp4_mlp_m10k",
+    "fused_rmsnorm_qkv_mxfp8",
+    "nvfp4_fused_rmsnorm",
+    "fa3d_fused_prep",
+    "asymkv_fused_mxfp8",
+    "nvfp4_fused_relu2_wave6",
+    "wave7_l2_crossblock",
+    "wave7_q1_nvfp4_qkv",
+    "corr_hyena_fast",
 )
 
 # Gen 8B Full Kernel Core (`S10 + S11 + Q2/PtrBank-W8 + Q3 + Q4 + PS4x-W8 + OptW3/W4`):
@@ -365,6 +413,46 @@ WALNUT_PRESETS: dict[str, tuple[str, ...]] = {
     )
     + _S14_CORE_NO_CG_NO_EMA
     + ("batched_sharded_ema", "ema_k4"),
+    # --- Gen 9 `S16` Production Presets (`dca44d8` + `5e32f47` + `82a56ea`, live `1716a62`-native, ALL 1-Line!) ---
+    # 20. Pure Lossless `8x B300` DDP-Native Gen 9 (`0` CG, `0` NVFP4, `0` FP8 SDPA, `100%` orig GN):
+    #     Live `1716a62` CrossBlock L2 + Gen 9 `MXFP8-v2` + `S16` (`Fast2Tap-v2/FastIC2-DeVOS`) + `G9-S3` (`rf=32, c=8`) +
+    #     `Q4` (`0` Loss CG) + `DDP BF16 ZClip` + `ShardedPowerModelEMA(k=4)`!
+    "s16_lossless_ddp": (
+        "gen9_mxfp8_v2",
+    )
+    + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
+    + ("vos_loss_q4_wave7", "ddp_bf16_zclip_hook", "batched_sharded_ema", "ema_k4"),
+    # 21. #1 `8x B300` DDP-Native Gen 9A Flagship (`0` CG — `115.51 ms` `512^2` / `-13.85 ms` Preset `#90` / `82a56ea` Arm 2 `41.30%/42.89%`!):
+    #     `S16` + `Q1-v2 Hybrid (skipA, nvfp4_min_m=8000, skip_last_n=1)` + `S15b` FP8 SDPA + `G9-S3` (`rf=32, c=8`) +
+    #     `VOSLossGen9V2` (pure `L_dist v2`, `L_proto=0, L_flicker=0`!) + `HexaPowerEMASWA` (`gen9_cd10`) + `DDP BF16 ZClip`!
+    "s16_gen9_full_ddp": (
+        "native_asym_kv",
+        "gen9_q1_v2_hybrid",
+        "fa3d_fused_fp8_sdpa",
+    )
+    + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
+    + ("vos_loss_gen9_v2", "ddp_bf16_zclip_hook", "hexa_power_ema_swa"),
+    # 22. #1 ALL-TIME Solo/CG Sub-`100 ms` Blended 100% Dense-Query Record (`dca44d8`: `76.74 / 113.02 / 98.51 ms` `2.076x`, `34.34 GiB`, `17/17` GN!):
+    #     `S14-CG + ult3-W6 + Q1 + Q4 + S16 (gen9_decoder_2tap_ic2_fast) + G9-S3 (opt_wave5_gen9_okls)` on `CorrHyena4DV2`!
+    "s16_gen9_dense_cg": (
+        "asymkv_fused_mxfp8",
+        "nvfp4_mlp",
+        "nvfp4_fused_rmsnorm",
+        "nvfp4_fused_relu2_wave6",
+        "cudnn_fp8_sdpa",
+        "wave7_q1_nvfp4_qkv",
+        "gen9_decoder_2tap_ic2_fast",
+    )
+    + _S14_CORE_NO_CG_NO_EMA
+    + ("opt_wave5_gen9_okls", "trunk_cudagraph", "batched_sharded_ema", "ema_k4"),
+    # 23. Live `1716a62` Solo/CG Gen 9 `Q1-v2 Hybrid skipA + S15b + S16 + Q4 + G9-S3 + TrunkCG` (`78.99 / 114.73 / 100.44 ms`, `26.59 / 34.34 GiB`):
+    "s16_gen9_q1v2_cg": (
+        "native_asym_kv",
+        "gen9_q1_v2_hybrid",
+        "fa3d_fused_fp8_sdpa",
+    )
+    + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
+    + ("vos_loss_q4_wave7", "trunk_cudagraph", "batched_sharded_ema", "ema_k4"),
 }
 
 
@@ -413,17 +501,39 @@ def resolve_preset_features(
             "fused_gn_gelu" in out
             or "stem_decoder_wave5" in out
             or "ps4x_sobel_wave8" in out
+            or "gen9_decoder_2tap_ic2_fast" in out
         ) and "rmsnorm2d_stem_decoder" in out:
             raise ValueError(
-                "Cannot combine 'fused_gn_gelu'/'stem_decoder_wave5'/'ps4x_sobel_wave8' (lossless GroupNorm) and 'rmsnorm2d_stem_decoder'!"
+                "Cannot combine 'fused_gn_gelu'/'stem_decoder_wave5'/'ps4x_sobel_wave8'/'gen9_decoder_2tap_ic2_fast' "
+                "(lossless GroupNorm) and 'rmsnorm2d_stem_decoder'!"
             )
         if "wave7_l2_crossblock" in out and "wave7_q1_nvfp4_qkv" in out:
             raise ValueError(
                 "Cannot combine 'wave7_l2_crossblock' and 'wave7_q1_nvfp4_qkv' ('wave7_q1_nvfp4_qkv' already includes full L2)!"
             )
-        if "vos_loss_wave3" in out and "vos_loss_q4_wave7" in out:
+        if "gen9_mxfp8_v2" in out and "gen9_q1_v2_hybrid" in out:
             raise ValueError(
-                "Cannot combine 'vos_loss_wave3' and 'vos_loss_q4_wave7' (choose one VOSLoss kernel)!"
+                "Cannot combine 'gen9_mxfp8_v2' and 'gen9_q1_v2_hybrid' (choose one Gen 9 trunk precision mode)!"
+            )
+        if ("gen9_mxfp8_v2" in out or "gen9_q1_v2_hybrid" in out):
+            bad_legacy = [f for f in _GEN9_LEGACY_TRUNK_CONFLICTS if f in out]
+            if bad_legacy:
+                raise ValueError(
+                    f"Cannot mix Gen 9 native trunk ('gen9_mxfp8_v2'/'gen9_q1_v2_hybrid') with legacy trunk patches: {bad_legacy}"
+                )
+        loss_kernels = [
+            f for f in ("vos_loss_wave3", "vos_loss_q4_wave7", "vos_loss_gen9_v2") if f in out
+        ]
+        if len(loss_kernels) > 1:
+            raise ValueError(
+                f"Cannot combine mutually exclusive VOSLoss kernels: {loss_kernels} (choose one VOSLoss kernel)!"
+            )
+        ema_modes = [
+            f for f in ("batched_sharded_ema", "late_tail_swa", "hexa_power_ema_swa") if f in out
+        ]
+        if len(ema_modes) > 1:
+            raise ValueError(
+                f"Cannot combine mutually exclusive EMA/SWA averagers: {ema_modes}!"
             )
         model_presets = [
             f
@@ -558,7 +668,18 @@ def reset_nvfp4_amax_rings(model: nn.Module) -> dict[str, int]:
                 _do_reset(ring)
                 qkv_count += 1
 
-    return {"mlp_rings_reset": mlp_count, "qkv_rings_reset": qkv_count, "total": mlp_count + qkv_count}
+    s15_count = 0
+    try:
+        from gb300_speedup_lab.fp8_trunk.fa3d_fused_fp8_sdpa import reset_s15_amax_rings
+
+        s15_count = int(reset_s15_amax_rings(raw))
+    except Exception:
+        s15_count = 0
+
+    out = {"mlp_rings_reset": mlp_count, "qkv_rings_reset": qkv_count, "total": mlp_count + qkv_count + s15_count}
+    if s15_count > 0:
+        out["s15_rings_reset"] = s15_count
+    return out
 
 
 def set_cooldown_bf16(
@@ -671,6 +792,14 @@ def set_cooldown_bf16(
     except Exception:
         cudnn_fp8_toggled = 0
 
+    s15_fp8_sdpa_toggled = 0
+    try:
+        from gb300_speedup_lab.fp8_trunk.fa3d_fused_fp8_sdpa import set_s15_fp8_sdpa_enabled
+
+        s15_fp8_sdpa_toggled = int(set_s15_fp8_sdpa_enabled(raw, flag))
+    except Exception:
+        s15_fp8_sdpa_toggled = 0
+
     # Ensure `fp8_active` / `fp8_attn_active` flags on patched blocks/MLPs/mixers stay in sync too
     for mod in raw.modules():
         if hasattr(mod, "fp8_active"):
@@ -687,6 +816,7 @@ def set_cooldown_bf16(
         "nvfp4_toggled": nvfp4_toggled,
         "nvfp4_qkv_toggled": nvfp4_qkv_toggled,
         "cudnn_fp8_toggled": cudnn_fp8_toggled,
+        "s15_fp8_sdpa_toggled": s15_fp8_sdpa_toggled,
         "okls_refreshed": okls_refreshed,
     }
 
@@ -694,15 +824,51 @@ def set_cooldown_bf16(
 @contextlib.contextmanager
 def ema_or_swa_eval_context(
     ema: Any,
-    sigma: float | str | None = None,
+    sigma: float | str | tuple[str | float, str | float, float] | None = None,
 ) -> Iterator[bool]:
-    """Uniform `swap_in -> eval -> swap_out` context manager for `PowerModelEMA`, `ShardedPowerModelEMA`, and `LateTailSWA`.
+    """Uniform `swap_in -> eval -> swap_out` context manager across `PowerModelEMA`, `ShardedPowerModelEMA`,
+    `LateTailSWA`, and Gen 9 `HexaPowerEMASWA`.
 
     Yields `True` if shadow weights were swapped in, `False` if `ema is None` or SWA is not yet active.
     Always restores bit-exact live model weights on exit (including on exception).
     """
     if ema is None:
         yield False
+        return
+
+    # Gen 9 HexaPowerEMASWA exposes `eval_context(key)` + `blend_eval_context(a, b, alpha=...)`
+    if hasattr(ema, "eval_context") and callable(getattr(ema, "eval_context")):
+        swa_keys = set(getattr(ema, "swa_keys", ()))
+        swa_counts = getattr(ema, "swa_counts", {})
+
+        def _is_unstarted_swa(k: Any) -> bool:
+            return isinstance(k, str) and (k in swa_keys) and int(swa_counts.get(k, 0)) == 0
+
+        if isinstance(sigma, tuple) and len(sigma) == 3 and hasattr(ema, "blend_eval_context"):
+            if _is_unstarted_swa(sigma[0]) or _is_unstarted_swa(sigma[1]):
+                yield False
+                return
+            with ema.blend_eval_context(sigma[0], sigma[1], alpha=float(sigma[2])) as swapped:
+                yield bool(swapped)
+            return
+        eff_key: Any = sigma
+        if eff_key is None:
+            avail = list(ema.available_keys()) if hasattr(ema, "available_keys") else []
+            sigmas = list(getattr(ema, "sigmas", []))
+            if "ema_0.030" in avail:
+                eff_key = "ema_0.030"
+            elif sigmas:
+                eff_key = sigmas[len(sigmas) // 2]
+            elif avail:
+                eff_key = avail[0]
+            else:
+                yield False
+                return
+        if _is_unstarted_swa(eff_key):
+            yield False
+            return
+        with ema.eval_context(eff_key) as swapped:
+            yield bool(swapped)
         return
 
     # LateTailSWA exposes `swap_in() -> bool` + `swap_out()` (not a context manager)
@@ -743,9 +909,41 @@ class WalnutStackHandle:
     ema: Any = None
     partition: Any = None
     sharding: Any = None
+    ddp_zclip_hook: Any = None
     preset: str = "custom"
     features: list[str] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
+
+    def attach_ddp_bf16_zclip_hook(
+        self,
+        ddp_model: Any,
+        *,
+        process_group: Any | None = None,
+        deterministic_norm: bool = False,
+    ) -> Any:
+        """Register Gen 9A zero-read DDP BF16 `all_reduce` + ZClip norm comm hook on `ddp_model`."""
+        from gb300_speedup_lab.opt_ema.ddp_bf16_zclip_hook import (
+            patch_zclip_with_ddp_hook,
+            register_gen9_bf16_zclip_hook,
+        )
+
+        state = register_gen9_bf16_zclip_hook(
+            ddp_model,
+            self.raw_model,
+            zclip=self.zclip,
+            process_group=process_group,
+            deterministic_norm=bool(deterministic_norm),
+        )
+        if self.zclip is not None:
+            patch_zclip_with_ddp_hook(self.zclip, state)
+        self.ddp_zclip_hook = state
+        self.meta["ddp_bf16_zclip_hook"] = {
+            "armed": True,
+            "attached": True,
+            "expected_trainable_numel": int(state.expected_trainable_numel),
+            "deterministic_norm": bool(deterministic_norm),
+        }
+        return state
 
     def set_cooldown_bf16(
         self,
@@ -963,6 +1161,8 @@ def _upgrade_asymkv_nvfp4_blocks(model: nn.Module) -> int:
 def _resolve_nvfp4_min_m(feat_list: Sequence[str], nvfp4_min_m: int | None) -> int:
     if nvfp4_min_m is not None:
         return int(nvfp4_min_m)
+    if "gen9_q1_v2_hybrid" in feat_list:
+        return 8000
     if (
         ("nvfp4_mlp" in feat_list or "wave7_q1_nvfp4_qkv" in feat_list)
         and ("sprint_vos" in feat_list or "asymkv_fused_mxfp8" in feat_list or "wave7_q1_nvfp4_qkv" in feat_list)
@@ -1076,7 +1276,7 @@ def apply_walnut_pre_opt_stack(
         conv_info = convert_vos_trunk_to_fp8(raw, fp8_cfg)
         fp8_converted = int(conv_info.get("converted", 0))
 
-    # 3. fp8 stage (honor nvfp4_min_m, nvfp4_skip_last_n, Wave-6A NVFP4 ReLU2, AsymKV MRO, & (8200, 2824) FP8 SDPA!)
+    # 3. fp8 stage (honor nvfp4_min_m, nvfp4_skip_last_n, Gen 9 MXFP8-v2 / Q1-v2 Hybrid, Wave-6A NVFP4 ReLU2, AsymKV MRO, & FP8 SDPA!)
     applied_fp8: list[str] = []
     has_asymkv_any = ("asymkv_fused_mxfp8" in feat_list) or ("asymkv_fa3d" in feat_list)
     has_nvfp4_w6 = "nvfp4_fused_relu2_wave6" in feat_list
@@ -1089,6 +1289,8 @@ def apply_walnut_pre_opt_stack(
         "fa3d_fused_prep",
         "asymkv_fused_mxfp8",
         "nvfp4_fused_relu2_wave6",
+        "gen9_mxfp8_v2",
+        "gen9_q1_v2_hybrid",
         "cudnn_fp8_sdpa",
         "fa3d_fused_fp8_sdpa",
         "triton_fp8_fa",
@@ -1103,6 +1305,59 @@ def apply_walnut_pre_opt_stack(
             ctx.meta["nvfp4_mlp_m10k"] = _apply_nvfp4_with_min_m(
                 raw, min_m=10000, skip_last_n_blocks=eff_skip_last_n
             )
+        elif f == "gen9_mxfp8_v2":
+            from gb300_speedup_lab.fp8_trunk.gen9_q1_v2_mxfp8_fast import patch_trunk_gen9_q1_v2
+
+            ctx.meta["gen9_mxfp8_v2"] = patch_trunk_gen9_q1_v2(
+                raw,
+                patch_nvfp4_mlp_fast=False,
+                patch_mxfp8_v2=True,
+                patch_fp8_linears=True,
+            )
+        elif f == "gen9_q1_v2_hybrid":
+            from second_opt.vos import nvfp4_mlp as _nvfp4_mlp_mod
+            from second_opt.vos.nvfp4_mlp import enable_nvfp4_mlp, seed_nvfp4_sr_rank
+            from second_opt.vos.nvfp4_qkv import enable_nvfp4_qkv
+
+            from gb300_speedup_lab.fp8_trunk.gen9_q1_v2_mxfp8_fast import patch_trunk_gen9_q1_v2
+
+            # Never overwrite an already-seeded per-rank SR RNG, and honor distributed rank on 8-GPU DDP!
+            if not bool(getattr(_nvfp4_mlp_mod, "_SR_RANK_SEEDED", False)):
+                sr_rank = (
+                    int(torch.distributed.get_rank())
+                    if torch.distributed.is_available() and torch.distributed.is_initialized()
+                    else 0
+                )
+                seed_nvfp4_sr_rank(sr_rank, 42)
+            mlp_info = enable_nvfp4_mlp(
+                raw,
+                skip_last_n_blocks=eff_skip_last_n,
+                min_m=eff_nvfp4_min_m,
+                use_rht=True,
+                use_bwd_sr=True,
+            )
+            qkv_info = enable_nvfp4_qkv(
+                raw,
+                skip_first_n_blocks=1,
+                skip_last_n_blocks=eff_skip_last_n,
+                min_m=eff_nvfp4_min_m,
+                use_rht=True,
+                use_bwd_sr=True,
+                use_delayed_amax=True,
+            )
+            g9_info = patch_trunk_gen9_q1_v2(
+                raw,
+                nvfp4_min_m=eff_nvfp4_min_m,
+                nvfp4_qkv_skip_kinds=("A",),
+                patch_nvfp4_mlp_fast=True,
+                patch_mxfp8_v2=True,
+                patch_fp8_linears=True,
+            )
+            ctx.meta["gen9_q1_v2_hybrid"] = {
+                "nvfp4_mlp": mlp_info,
+                "nvfp4_qkv": qkv_info,
+                "gen9_q1_v2": g9_info,
+            }
         elif f == "cudnn_fp8_sdpa" and has_asymkv_any:
             from gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe import (
                 STATIC_ASYM_KV_LS,
@@ -1198,9 +1453,17 @@ def apply_walnut_pre_opt_stack(
         applied_post_fp8.append(f)
 
     # Sync live `1716a62` `CorrHyena4DV3._enable_crossblock_l2`:
-    # - ON when `wave7_l2_crossblock` / `wave7_q1_nvfp4_qkv` is active (Wave7 blocks implement `forward_*_pending`!)
+    # - ON when `wave7_l2_crossblock` / `wave7_q1_nvfp4_qkv` / `gen9_mxfp8_v2` / `gen9_q1_v2_hybrid` is active
     # - OFF for legacy non-S14 lab trunk subclasses (`s6_*`, `a2_*`, `s9_*`, `s10_*`) so `1716a62` doesn't bypass them!
-    has_s14_wave7 = ("wave7_l2_crossblock" in feat_list) or ("wave7_q1_nvfp4_qkv" in feat_list)
+    has_crossblock_l2 = any(
+        f in feat_list
+        for f in (
+            "wave7_l2_crossblock",
+            "wave7_q1_nvfp4_qkv",
+            "gen9_mxfp8_v2",
+            "gen9_q1_v2_hybrid",
+        )
+    )
     has_legacy_lab_trunk = any(
         f in feat_list
         for f in (
@@ -1212,7 +1475,7 @@ def apply_walnut_pre_opt_stack(
             "nvfp4_fused_relu2_wave6",
         )
     )
-    if has_s14_wave7:
+    if has_crossblock_l2:
         ctx.meta["native_crossblock_l2_enabled"] = True
         _set_native_crossblock_l2(raw, True)
     elif has_legacy_lab_trunk:
@@ -1237,14 +1500,17 @@ def _install_configured_ema_or_swa(
     swa_preset: str,
     swa_total_steps: int | None,
     swa_start_step: int | None,
+    hexa_preset: str = "gen9_cd10",
 ) -> None:
-    """Install/configure `ShardedPowerModelEMA` or `LateTailSWA` respecting caller step budget."""
+    """Install/configure `ShardedPowerModelEMA`, `LateTailSWA`, or Gen 9 `HexaPowerEMASWA` respecting caller step budget."""
     from gb300_speedup_lab.opt_ema.batched_sharded_ema import ShardedPowerModelEMA
     from gb300_speedup_lab.opt_ema.opt_wave2 import LateTailSWA, build_late_tail_swa
 
     eff_mode = ema_mode
     if eff_mode is None:
-        if ctx.has("late_tail_swa"):
+        if ctx.has("hexa_power_ema_swa"):
+            eff_mode = "hexa_power_ema_swa"
+        elif ctx.has("late_tail_swa"):
             eff_mode = "late_tail_swa"
         elif ctx.has("batched_sharded_ema"):
             eff_mode = "sharded_ema"
@@ -1263,6 +1529,36 @@ def _install_configured_ema_or_swa(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         ctx.meta["ema_mode"] = "none"
+        return
+
+    if eff_mode == "hexa_power_ema_swa":
+        from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import build_gen9_hexa_ema_swa
+
+        old = ctx.ema
+        ctx.ema = None
+        del old
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        ctx.ema = build_gen9_hexa_ema_swa(
+            raw_model,
+            preset=str(hexa_preset),
+            sharding=ctx.sharding,
+            shard_ema=True,
+            update_every=ema_update_every,
+            lazy_swa=True,
+        )
+        if swa_total_steps is not None and int(swa_total_steps) > 0:
+            tot_s = int(swa_total_steps)
+            for swa_k, start_frac in ctx.ema.swa_start_fracs.items():
+                ctx.ema.swa_start_steps[swa_k] = max(1, int(round(float(start_frac) * tot_s)))
+        ctx.meta["hexa_power_ema_swa"] = {
+            "preset": str(hexa_preset),
+            "sigmas": list(ctx.ema.sigmas),
+            "swa_keys": list(ctx.ema.swa_keys),
+            "swa_start_steps": dict(ctx.ema.swa_start_steps),
+            "update_every": int(ctx.ema.update_every),
+            "sharded": bool(ctx.ema.is_sharded),
+        }
         return
 
     if eff_mode == "late_tail_swa":
@@ -1334,7 +1630,7 @@ def _install_configured_ema_or_swa(
         return
 
     raise ValueError(
-        f"Unknown ema_mode={ema_mode!r}. Expected None, 'keep', 'none', 'sharded_ema', or 'late_tail_swa'."
+        f"Unknown ema_mode={ema_mode!r}. Expected None, 'keep', 'none', 'sharded_ema', 'late_tail_swa', or 'hexa_power_ema_swa'."
     )
 
 
@@ -1354,6 +1650,8 @@ def apply_walnut_speedup_stack(
     swa_preset: str = "swa_85",
     swa_total_steps: int | None = None,
     swa_start_step: int | None = None,
+    hexa_preset: str = "gen9_cd10",
+    gen9_loss_kwargs: dict[str, Any] | None = None,
     enable_pipelined_allgather: bool | None = None,
     comm_dtype: torch.dtype = torch.bfloat16,
     all_gather_op: Callable[[torch.Tensor, torch.Tensor, Any, bool], Any] | None = None,
@@ -1471,12 +1769,42 @@ def apply_walnut_speedup_stack(
                 "opt_wave3_syrk_ns",
                 "opt_wave3_syrk_ns_fp8",
                 "opt_wave4_okls_tma_syrk",
+                "opt_wave5_gen9_okls",
                 "fused_zclip",
             )
         ]
     if ctx.criterion is None:
         ctx.enabled = [f for f in ctx.enabled if f != "fused_vos_loss_v2"]
     apply_stage("post_opt_pre_compile", ctx)
+
+    # Gen 9A zero-read DDP BF16 `all_reduce` + ZClip comm hook (auto-attach if `model` is already DDP!)
+    ddp_zclip_hook: Any = None
+    if "ddp_bf16_zclip_hook" in feat_list:
+        if hasattr(model, "register_comm_hook") and callable(getattr(model, "register_comm_hook")):
+            from gb300_speedup_lab.opt_ema.ddp_bf16_zclip_hook import (
+                patch_zclip_with_ddp_hook,
+                register_gen9_bf16_zclip_hook,
+            )
+
+            ddp_zclip_hook = register_gen9_bf16_zclip_hook(
+                model,
+                raw,
+                zclip=ctx.zclip,
+            )
+            if ctx.zclip is not None:
+                patch_zclip_with_ddp_hook(ctx.zclip, ddp_zclip_hook)
+            ctx.meta["ddp_bf16_zclip_hook"] = {
+                "armed": True,
+                "attached": True,
+                "expected_trainable_numel": int(ddp_zclip_hook.expected_trainable_numel),
+                "deterministic_norm": False,
+            }
+        else:
+            ctx.meta["ddp_bf16_zclip_hook"] = {
+                "armed": True,
+                "attached": False,
+                "hint": "Call handle.attach_ddp_bf16_zclip_hook(ddp_model) after DDP(...) wrapping",
+            }
 
     # Optional 8-GPU Split-Phase Pipelined BF16 `all_gather` wrapper
     use_pipelined = (
@@ -1519,7 +1847,7 @@ def apply_walnut_speedup_stack(
                 "attn_sendbuf_fused": bool(ctx.optimizer._attn_sendbuf_fused),
             }
 
-    # Configure ShardedPowerModelEMA / LateTailSWA with exact sharding & caller step budget
+    # Configure ShardedPowerModelEMA / LateTailSWA / HexaPowerEMASWA with exact sharding & caller step budget
     ema_ctx = SpeedupContext(
         enabled=feat_list,
         model=ctx.model,
@@ -1539,12 +1867,14 @@ def apply_walnut_speedup_stack(
         swa_preset=swa_preset,
         swa_total_steps=swa_total_steps,
         swa_start_step=swa_start_step,
+        hexa_preset=hexa_preset,
     )
     ctx.ema = ema_ctx.ema
 
-    # Stage 5: compile (`regional_compile` -> `Q2 corr_in compile` -> `vos_loss_q4_wave7`/`vos_loss_wave3` -> optional `trunk_cudagraph`, strictly LAST!)
+    # Stage 5: compile (`regional_compile` -> `Q2 corr_in compile` -> `vos_loss_gen9_v2`/`vos_loss_q4_wave7`/`vos_loss_wave3` -> optional `trunk_cudagraph`, strictly LAST!)
     skip_loss_compile = (
-        ("vos_loss_q4_wave7" in feat_list)
+        ("vos_loss_gen9_v2" in feat_list)
+        or ("vos_loss_q4_wave7" in feat_list)
         or ("vos_loss_wave3" in feat_list)
         or (ctx.criterion is None)
     )
@@ -1591,7 +1921,35 @@ def apply_walnut_speedup_stack(
         ctx.meta.setdefault("mfbank_corr_q2_wave7", {})["compiled_corr_in_mods"] = int(
             rep_q2_c.compiled_corr_in_mods
         )
-    if "vos_loss_q4_wave7" in feat_list and ctx.criterion is not None:
+    if "vos_loss_gen9_v2" in feat_list and ctx.criterion is not None:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_gen9_v2 import patch_vos_loss_gen9_v2
+
+        dev = next(raw.parameters()).device
+        base_dw = float(getattr(ctx.criterion, "distractor_loss_weight", 0.0) or 0.0)
+        eff_g9_loss_kw: dict[str, Any] = {
+            "wrap_q4_base": True,
+            "use_dist_v2": True,
+            "distractor_loss_weight": (base_dw if base_dw > 0.0 else 0.15),
+            "distractor_guard_radius": 2,
+            "distractor_topk": 512,
+            "distractor_topk_frac": 0.5,
+            "proto_loss_weight": 0.0,
+            "flicker_mask_weight": 0.0,
+            "flicker_occ_weight": 0.0,
+        }
+        if gen9_loss_kwargs:
+            eff_g9_loss_kw.update(gen9_loss_kwargs)
+        ctx.criterion = patch_vos_loss_gen9_v2(ctx.criterion, device=dev, **eff_g9_loss_kw)
+        ctx.meta["vos_loss_gen9_v2"] = {
+            "wrap_q4_base": bool(eff_g9_loss_kw["wrap_q4_base"]),
+            "use_dist_v2": bool(eff_g9_loss_kw["use_dist_v2"]),
+            "distractor_loss_weight": float(eff_g9_loss_kw["distractor_loss_weight"]),
+            "proto_loss_weight": float(eff_g9_loss_kw["proto_loss_weight"]),
+            "flicker_mask_weight": float(eff_g9_loss_kw["flicker_mask_weight"]),
+            "flicker_occ_weight": float(eff_g9_loss_kw["flicker_occ_weight"]),
+            "use_cudagraph": False,
+        }
+    elif "vos_loss_q4_wave7" in feat_list and ctx.criterion is not None:
         from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import patch_vos_loss_q4_wave7
 
         dev = next(raw.parameters()).device
@@ -1635,6 +1993,7 @@ def apply_walnut_speedup_stack(
         ema=ctx.ema,
         partition=ctx.partition,
         sharding=ctx.sharding,
+        ddp_zclip_hook=ddp_zclip_hook,
         preset=str(preset or "custom"),
         features=feat_list,
         meta=ctx.meta,
@@ -1646,6 +2005,7 @@ def build_walnut_training_stack(
     preset: str = "s9_lossless",
     features: Sequence[str] | str | None = None,
     model_preset: str = "corrgdn2_v2_2048_l8",
+    model_kwargs: dict[str, Any] | None = None,
     img_size: int = 512,
     t_len: int = 8,
     device: torch.device | str = "cuda",
@@ -1661,6 +2021,8 @@ def build_walnut_training_stack(
     swa_preset: str = "swa_85",
     swa_total_steps: int | None = None,
     swa_start_step: int | None = None,
+    hexa_preset: str = "gen9_cd10",
+    gen9_loss_kwargs: dict[str, Any] | None = None,
     fp8_enabled: bool = True,
     channels_last_2d: bool = True,
     grad_checkpoint: bool = False,
@@ -1713,13 +2075,15 @@ def build_walnut_training_stack(
         eff_model_preset = "corrgdn2_2h4g2a_2048_l8"
 
     # 1. Build base model on target device
+    extra_model_kw: dict[str, Any] = dict(model_kwargs) if model_kwargs else {}
     raw_model = build_vos_model(
         eff_model_preset,
         t_len=int(t_len),
         img_size=int(img_size),
-        hyena_backend="triton",
+        hyena_backend=("triton" if dev.type == "cuda" else "pytorch"),
         grad_checkpoint=bool(grad_checkpoint),
         fov_norm_rope=True,
+        **extra_model_kw,
     ).to(dev)
 
     # 2. Pre-partition mutations + MXFP8 + FP8/NVFP4 + post-FP8 kernels
@@ -1794,7 +2158,12 @@ def build_walnut_training_stack(
     zclip = GPUZClip(dev, zmax=2.5, alpha=0.97, max_norm=5.0)
     base_ema_k = int(ema_update_every) if ema_update_every is not None else 1
     ema: Any = None
-    if ema_mode != "none" and "late_tail_swa" not in feat_list and "batched_sharded_ema" not in feat_list:
+    if (
+        ema_mode != "none"
+        and "late_tail_swa" not in feat_list
+        and "batched_sharded_ema" not in feat_list
+        and "hexa_power_ema_swa" not in feat_list
+    ):
         ema = PowerModelEMA(
             raw_model,
             parse_power_ema_sigmas("0.025,0.060,0.105"),
@@ -1816,6 +2185,8 @@ def build_walnut_training_stack(
         swa_preset=swa_preset,
         swa_total_steps=swa_total_steps,
         swa_start_step=swa_start_step,
+        hexa_preset=hexa_preset,
+        gen9_loss_kwargs=gen9_loss_kwargs,
         enable_pipelined_allgather=enable_pipelined_allgather,
         comm_dtype=comm_dtype,
         all_gather_op=all_gather_op,
@@ -2126,6 +2497,7 @@ def run_train_step(
     step: int,
     lr_scale: float = 1.0,
     corr_aux_weight: float = 0.10,
+    progress: float | None = None,
 ) -> float:
     """Execute one full `train_vos.py`-equivalent training step (fwd + loss + bwd + zclip + opt + ema)."""
     from second_opt.vos.train_vos import _enrich_corr_aux_bwd_warp, set_lr_scale
@@ -2177,18 +2549,25 @@ def run_train_step(
     if zclip is not None:
         zclip.clip(handle.raw_model.parameters())
 
+    def _call_ema_update() -> None:
+        if ema is None:
+            return
+        upd_sig = inspect.signature(ema.update).parameters
+        if progress is not None and "progress" in upd_sig:
+            ema.update(int(step), progress=float(progress))
+        else:
+            ema.update(int(step))
+
     if hasattr(optimizer, "step_async"):
         sig = inspect.signature(optimizer.step_async).parameters
-        if "ema" in sig and "ema_step" in sig:
+        if "ema" in sig and "ema_step" in sig and progress is None:
             optimizer.step_async(ema=ema, ema_step=int(step))
         else:
             optimizer.step_async()
-            if ema is not None:
-                ema.update(int(step))
+            _call_ema_update()
     else:
         optimizer.step()
-        if ema is not None:
-            ema.update(int(step))
+        _call_ema_update()
 
     return float(loss.detach().item())
 
@@ -2208,18 +2587,20 @@ def apply_annealed_loss_scalars(criterion: Any, progress: float) -> dict[str, fl
     else:
         cur_empty = 0.30
 
-    if hasattr(criterion, "set_ohem_top_frac"):
-        criterion.set_ohem_top_frac(cur_ohem)
-    if hasattr(criterion, "set_aux_weight"):
-        criterion.set_aux_weight(cur_aux)
+    # Unwrap VOSLossGen9V2 -> base_criterion (VOSLossQ4 / VOSLoss) so all 0-D base buffers update cleanly!
+    target = getattr(criterion, "base_criterion", criterion)
+    if hasattr(target, "set_ohem_top_frac"):
+        target.set_ohem_top_frac(cur_ohem)
+    if hasattr(target, "set_aux_weight"):
+        target.set_aux_weight(cur_aux)
     else:
-        criterion.aux_weight = cur_aux
-    if hasattr(criterion, "set_corr_aux_weight"):
-        criterion.set_corr_aux_weight(cur_corr_aux)
-    if hasattr(criterion, "set_empty_max_logit_weight"):
-        criterion.set_empty_max_logit_weight(cur_empty)
-    if hasattr(criterion, "set_boundary_tversky_weight"):
-        criterion.set_boundary_tversky_weight(cur_bd_tversky)
+        target.aux_weight = cur_aux
+    if hasattr(target, "set_corr_aux_weight"):
+        target.set_corr_aux_weight(cur_corr_aux)
+    if hasattr(target, "set_empty_max_logit_weight"):
+        target.set_empty_max_logit_weight(cur_empty)
+    if hasattr(target, "set_boundary_tversky_weight"):
+        target.set_boundary_tversky_weight(cur_bd_tversky)
 
     return {
         "ohem_top_frac": cur_ohem,
