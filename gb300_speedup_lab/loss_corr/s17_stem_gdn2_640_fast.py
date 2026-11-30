@@ -830,6 +830,9 @@ if _HAS_TRITON:
                     t = _s17_stable_tanh(u)
                     dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
                 if STORE_DZ:
+                    # Round `dz` to its storage dtype BEFORE the reductions so Pass 2's direct term and the
+                    # `c1/c2` group corrections see identical values (exact `dx = 0` on constant groups, #933-7).
+                    dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
                     tl.store(dz_n_ptr + offs, dz, mask=mask2d)
             else:
                 dz = dyf
@@ -889,10 +892,12 @@ if _HAS_TRITON:
                 c1_sum += tl.sum(tl.where(dm, ds_c, 0.0), axis=0)
                 c2_sum += tl.sum(tl.where(dm, db_c, 0.0), axis=0)
 
-        inv_m = 1.0 / tl.maximum(tl.full((), HW, tl.float32) * tl.full((), C_PER_G, tl.float32), 1.0)
+        m_f = tl.maximum(tl.full((), HW, tl.float32) * tl.full((), C_PER_G, tl.float32), 1.0)
         ng = n * G64 + g
-        tl.store(c1_ptr + ng, c1_sum * inv_m)
-        tl.store(c2_ptr + ng, c2_sum * inv_m)
+        # Correctly-rounded division (not `* (1/m)`): on a constant group `c2 == dz` exactly, so Pass 2's
+        # `dz - c2` cancels to an exact 0 (#933-7).
+        tl.store(c1_ptr + ng, tl.math.div_rn(c1_sum, m_f))
+        tl.store(c2_ptr + ng, tl.math.div_rn(c2_sum, m_f))
 
     @triton.jit
     def _s17_gn_bwd_pass2_dx_from_dz_kernel(

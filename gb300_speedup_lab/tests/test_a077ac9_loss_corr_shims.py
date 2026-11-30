@@ -389,3 +389,66 @@ def test_s19_add2_gn_gelu_broadcast_and_dtype_mismatch_take_reference_path() -> 
         ref = F.gelu(F.group_norm(h, 8, w.to(h.dtype), bias.to(h.dtype), 1e-5))
         assert y.dtype == ref.dtype and y.shape == ref.shape
         assert torch.allclose(y, ref, atol=0.0, rtol=0.0)
+
+
+# -----------------------------------------------------------------------------
+# 8. `#933-11`: HR64 re-apply / native-matcher guard / plain-callable S8 restore / fallback recursion.
+# -----------------------------------------------------------------------------
+
+
+def test_hr64_identical_reapply_keeps_trained_matcher_and_unpatch_restores_plain_callable() -> None:
+    model = _tiny_model()
+    dec = model.decoder
+    cfg = hr.HR64AsymTopKConfig(enable_hr64_ridgelda=True, enable_asymkv_topk=False, d_lda=16, fuse_hidden=32)
+
+    # A plain (non-Module) callable at `s8_anchor_corr`, as S8-window-fusion installs.
+    plain = lambda f8, f_s4, pm, uf, B, T: f8  # noqa: E731
+    dec._modules.pop("s8_anchor_corr", None)
+    object.__setattr__(dec, "s8_anchor_corr", plain)
+
+    rep1 = hr.patch_model_hr64_ridgelda_asymtopk_gen9(model, cfg)
+    assert rep1["hr64_installed"] is True
+    matcher = dec.s8_anchor_corr.hr64
+    with torch.no_grad():
+        next(matcher.parameters()).fill_(3.0)
+    ids = [id(p) for p in model.parameters()]
+    rep2 = hr.patch_model_hr64_ridgelda_asymtopk_gen9(model, cfg)  # identical config -> no-op
+    assert rep2 == rep1
+    assert dec.s8_anchor_corr.hr64 is matcher and float(next(matcher.parameters()).mean()) == 3.0
+    assert [id(p) for p in model.parameters()] == ids
+
+    assert hr.unpatch_model_hr64_ridgelda_asymtopk_gen9(model) is True
+    assert dec.s8_anchor_corr is plain and "s8_anchor_corr" not in dec._modules
+    assert getattr(model, "_gen9_hr64_asymtopk_patched", False) is False
+
+
+def test_hr64_refuses_second_matcher_on_native_hr64_decoder() -> None:
+    from second_opt.vos.models import build_vos_model
+
+    m = build_vos_model(
+        "debug_corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_hr64_asymtopk",
+        t_len=4, img_size=64, hyena_backend="pytorch", grad_checkpoint=False,
+    )
+    assert getattr(m.decoder, "hr64_ridgelda", None) is not None
+    with pytest.raises(ValueError, match="native `hr64_ridgelda`"):
+        hr.patch_model_hr64_ridgelda_asymtopk_gen9(m, hr.HR64AsymTopKConfig(enable_hr64_ridgelda=True, enable_asymkv_topk=False))
+
+
+def test_hr64_asymkv_fallback_calls_pre_patch_forward_not_itself() -> None:
+    model = _tiny_model()
+    blk = model.blocks[6]
+    rec = _Rec("orig")
+    blk.mixer.forward = rec  # type: ignore[method-assign]
+    hr.patch_model_hr64_ridgelda_asymtopk_gen9(
+        model,
+        hr.HR64AsymTopKConfig(enable_hr64_ridgelda=False, enable_asymkv_topk=True, topk_layers=(6,), asym_kv_min_hw=4),
+    )
+    bus = model._gen9_hr64_state_bus
+    bus["topk_idx"], bus["topk_thw"] = torch.zeros(2, 1, 4, dtype=torch.long), (2, 4, 4)
+    x = torch.zeros(2, 4 + 2 * 4 * 4, 128)
+    bad_mask = torch.ones(36, 7, dtype=torch.bool)  # KV length mismatch -> helper must fall back
+    assert blk.mixer(x, grid_thw=(2, 4, 4), n_prefix_tokens=4, attn_mask=bad_mask) == "orig"
+    assert rec.calls and rec.calls[-1][1]["attn_mask"] is bad_mask
+    bus["topk_idx"], bus["topk_thw"] = None, None
+    assert hr.unpatch_model_hr64_ridgelda_asymtopk_gen9(model) is True
+    assert "_hr64_orig_mixer_forward" not in blk.mixer.__dict__

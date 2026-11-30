@@ -2479,6 +2479,8 @@ if _HAS_TRITON:
                     t = _s19_stable_tanh(u)
                     dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
                 if STORE_DZ:
+                    # Round to storage dtype BEFORE reducing so Pass 2 is self-consistent (#933-7).
+                    dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
                     tl.store(dz_n + offs, dz)
             else:
                 dz = dyf
@@ -2507,6 +2509,7 @@ if _HAS_TRITON:
                     t = _s19_stable_tanh(u)
                     dz = dyf * (0.5 * (1.0 + t) + 0.5 * z * (1.0 - t * t) * k0 * (1.0 + 3.0 * k1 * z2))
                 if STORE_DZ:
+                    dz = dz.to(dz_out_ptr.dtype.element_ty).to(tl.float32)
                     tl.store(dz_n + offs, dz, mask=hm[:, None])
             else:
                 dz = dyf
@@ -2536,7 +2539,7 @@ if _HAS_TRITON:
         BLOCK_HW: tl.constexpr,
         TILES_PER_CTA: tl.constexpr,
     ):
-        """Pre-folded 2-FMA `dx = dz * a_c + x * b_c + d_c` with constexpr-C 128-bit vec (`0` spills, `0 B` SMEM!)."""
+        """`dx = (dz * w - c2) * rstd + (x - mean) * b_c` with constexpr-C 128-bit vec (`0` spills, `0 B` SMEM!)."""
         pid_blk = tl.program_id(0).to(tl.int32)
         n = tl.program_id(1).to(tl.int64)
         HW64 = tl.full((), HW, tl.int64)
@@ -2548,9 +2551,7 @@ if _HAS_TRITON:
         c1_c = tl.load(c1_ptr + n * G + g_offs)
         c2_c = tl.load(c2_ptr + n * G + g_offs)
         w_c = tl.load(w_ptr + c_offs).to(tl.float32) if HAS_WEIGHT else tl.full((C,), 1.0, tl.float32)
-        a_c = w_c * rstd_c
         b_c = -c1_c * rstd_c * rstd_c
-        c2_r_c = c2_c * rstd_c
 
         x_n = x_ptr + n * HW64 * C
         dz_n = dz_ptr + n * HW64 * C
@@ -2565,7 +2566,9 @@ if _HAS_TRITON:
             xf = tl.load(x_n + offs, mask=hm[:, None], other=0.0).to(tl.float32)
             dzf = tl.load(dz_n + offs, mask=hm[:, None], other=0.0).to(tl.float32)
             # Subtract mean_c BEFORE scaling to avoid catastrophic cancellation at high DC offsets!
-            dx = dzf * a_c[None, :] + (xf - mean_c[None, :]) * b_c[None, :] - c2_r_c[None, :]
+            # `(dz * w - c2)` first: with `c2` the exact group mean this cancels to an exact 0 on constant
+            # groups regardless of FMA contraction (#933-7).
+            dx = (dzf * w_c[None, :] - c2_c[None, :]) * rstd_c[None, :] + (xf - mean_c[None, :]) * b_c[None, :]
             tl.store(dx_n + offs, dx, mask=hm[:, None])
 
 

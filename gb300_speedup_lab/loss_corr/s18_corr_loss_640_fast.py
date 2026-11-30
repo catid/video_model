@@ -1263,6 +1263,16 @@ def s18_hyena_q3_pre_fft(
         v_in = _autocast_cast_tensor(v_proj, dt)
     else:
         q_in, k_in, v_in = q_proj, k_proj, v_proj
+    if q_in.numel() > 0 and not (
+        _HAS_TRITON and q_in.is_cuda and q_in.dtype in (torch.float32, torch.bfloat16, torch.float16)
+    ):
+        # #933-10: fallback inputs use the differentiable PyTorch reference directly. Routing them through the
+        # custom op made compiled backward call `_q3_pre_fft_ref_bwd`, which builds a nested autograd graph
+        # below autograd dispatch and fails under `torch.compile`.
+        z_bhl, v_blh, _, _ = _hnd._q3_pre_fft_ref_fwd(
+            q_in, k_in, v_in, w_2d, w_t, in_norm_w, float(eps), bool(causal_temporal)
+        )
+        return z_bhl, v_blh
     if torch.compiler.is_compiling():
         z_bhl, v_blh, _, _ = _s18_hyena_q3_pre_fft_fwd_op(
             q_in, k_in, v_in, w_2d, w_t, in_norm_w, float(eps), bool(causal_temporal)
@@ -3095,6 +3105,25 @@ def _s18_anchor_cv_forward(
     B, T, Hp, Wp, C = phi.shape
     N = Hp * Wp
     dtype = _resolve_cuda_compute_dtype(phi)
+    # #933-10: inputs the S18 kernels don't handle (CPU, `C > 256`, unsupported dtype, empty) go to the saved
+    # predecessor forward, which keeps its full `corr_aux` payload (incl. `sim` -> reverse corr supervision).
+    if (
+        (not _HAS_TRITON)
+        or (not phi.is_cuda)
+        or (dtype not in (torch.bfloat16, torch.float16, torch.float32))
+        or C > 256
+        or B == 0
+        or T == 0
+        or N == 0
+        or C == 0
+    ) and hasattr(self, "_orig_s18_anchor_cv_forward"):
+        return self._orig_s18_anchor_cv_forward(
+            phi,
+            prompt_mask,
+            compute_f_warp=compute_f_warp,
+            pre_normalized=pre_normalized,
+            return_corr_aux=return_corr_aux,
+        )
     phi_n = phi.to(dtype=dtype) if pre_normalized else _l2_normalize_last_fast(phi, dtype)
     phi_flat = phi_n.reshape(B, T, N, C)
     phi0 = phi_flat[:, :1]

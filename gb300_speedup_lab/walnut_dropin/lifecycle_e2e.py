@@ -1037,6 +1037,88 @@ def ema_or_swa_eval_context(
     yield False
 
 
+class NativeTrainVOSEMAAdapter:
+    """`train_vos.py`-compatible view of walnut's `HexaPowerEMASWA` / `LateTailSWA` averagers (#933-1).
+
+    Native `train_vos.py` reads `ema.decays` / `ema.eval_keys`, calls `with ema.swap_in(key[, invalidate_cache_fn=])`,
+    `ema.update(step, progress=...)`, and `ema.apply_ema_prox_(w)`. Hexa's `swap_in` returns `None` (not a context
+    manager) and LateTail's takes no key, so passing `handle.ema` to the native trainer crashes at the first eval /
+    checkpoint. This adapter exposes exactly that contract; every other attribute is forwarded to the wrapped object.
+    """
+
+    def __init__(self, ema: Any) -> None:
+        object.__setattr__(self, "_ema", ema)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_ema"), name)
+
+    @property
+    def wrapped(self) -> Any:
+        return self._ema
+
+    def _is_hexa(self) -> bool:
+        return hasattr(self._ema, "sigmas") and hasattr(self._ema, "swa_keys")
+
+    @property
+    def decays(self) -> list[Any]:
+        # Float EMA keys only (native uses `min(ema.decays)` as the fast shadow for prox pulls).
+        return [float(s) for s in self._ema.sigmas] if self._is_hexa() else []
+
+    @property
+    def eval_keys(self) -> list[Any]:
+        if self._is_hexa():
+            keys: list[Any] = [float(s) for s in self._ema.sigmas]
+            counts = getattr(self._ema, "swa_counts", {})
+            shadows = getattr(self._ema, "swa_shadows", {})
+            keys.extend(k for k in self._ema.swa_keys if counts.get(k, 0) > 0 and shadows.get(k) is not None)
+            return keys
+        return ["swa"] if bool(getattr(self._ema, "is_active", False)) else []
+
+    @contextlib.contextmanager
+    def swap_in(self, key: Any = None, invalidate_cache_fn: Callable[[], Any] | None = None) -> Iterator[bool]:
+        ema = self._ema
+        if self._is_hexa():
+            ema.swap_in(key)
+            swapped = True
+        else:
+            swapped = bool(ema.swap_in())
+        try:
+            if invalidate_cache_fn is not None:
+                invalidate_cache_fn()
+            yield swapped
+        finally:
+            if swapped:
+                ema.swap_out()
+            if invalidate_cache_fn is not None:
+                invalidate_cache_fn()
+
+    def update(self, step: int, progress: float | None = None) -> Any:
+        if self._is_hexa():
+            return self._ema.update(int(step), progress=progress)
+        return self._ema.update(int(step))
+
+    @torch.no_grad()
+    def apply_ema_prox_(self, w_pull: float) -> None:
+        """Pull live weights toward the fastest EMA shadow: `p <- p + w * (shadow_fast - p)` (Hexa only)."""
+        if not self._is_hexa() or not self.decays or float(w_pull) <= 0.0:
+            return
+        ema = self._ema
+        ema.swap_in(min(self.decays))  # live weights are now the (ZeRO-gathered) shadow; `_backup` holds the live copy
+        live = ema._backup
+        for p, p_live in zip(ema._all_param_objs, live):
+            p_live.lerp_(p.data.to(dtype=p_live.dtype), float(w_pull))
+        ema.swap_out()  # restores the (now pulled) backup bit-exactly
+
+
+def wrap_ema_for_native_train_vos(ema: Any) -> Any:
+    """Return an object honoring native `train_vos.py`'s EMA contract (pass-through for native-compatible EMAs)."""
+    if ema is None or isinstance(ema, NativeTrainVOSEMAAdapter):
+        return ema
+    is_hexa = hasattr(ema, "sigmas") and hasattr(ema, "swa_keys") and hasattr(ema, "swap_out")
+    is_late_tail = hasattr(ema, "swap_out") and not hasattr(ema, "decays") and not is_hexa
+    return NativeTrainVOSEMAAdapter(ema) if (is_hexa or is_late_tail) else ema
+
+
 @dataclass
 class WalnutStackHandle:
     """Unified handle returned by `apply_walnut_speedup_stack` and `build_walnut_training_stack`."""
@@ -1053,6 +1135,11 @@ class WalnutStackHandle:
     preset: str = "custom"
     features: list[str] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def native_train_vos_ema(self) -> Any:
+        """`self.ema` wrapped for native `train_vos.py` (`.decays`, `.eval_keys`, `with swap_in(key)`, `update`)."""
+        return wrap_ema_for_native_train_vos(self.ema)
 
     def attach_ddp_bf16_zclip_hook(
         self,
@@ -3033,6 +3120,8 @@ def run_full_lifecycle_verification(
 
 
 __all__ = [
+    "NativeTrainVOSEMAAdapter",
+    "wrap_ema_for_native_train_vos",
     "DEFAULT_TRAIN_MANIFEST",
     "DEFAULT_VAL_MANIFEST",
     "GEN6C_OPT_KWARGS",

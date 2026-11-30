@@ -1954,6 +1954,12 @@ def select_asymkv_topk_indices(
     return topk_idx, K
 
 
+def _hr64_unpatched_attn_call(attn: nn.Module) -> Callable[..., Any]:
+    """Pre-`AsymKV-TopK` bound forward of `attn` (falls back to a plain module call when unpatched)."""
+    orig = attn.__dict__.get("_hr64_orig_mixer_forward")
+    return orig if orig is not None else attn
+
+
 def forward_fa3d_asymkv_topk(
     attn: a3d.FlashAttention3D,
     x_flat: torch.Tensor,
@@ -1984,7 +1990,8 @@ def forward_fa3d_asymkv_topk(
     K = int(topk_idx.shape[-1]) if (topk_idx is not None and topk_idx.numel() > 0) else 0
 
     if T <= 1 or s <= 1 or K <= 0 or (L_q != R + T * HW) or min(H, W) < int(getattr(attn, "asym_kv_min_hw", 24)):
-        return attn(
+        # #933-11: call the pre-patch forward; `attn(...)` would re-enter the patched mixer (RecursionError).
+        return _hr64_unpatched_attn_call(attn)(
             x_flat,
             grid_thw=thw,
             n_prefix_tokens=R,
@@ -2000,7 +2007,8 @@ def forward_fa3d_asymkv_topk(
     L_base = R + HW + (T - 1) * H_k * W_k
     L_kv = L_base + (T - 1) * K
     if attn_mask is not None and int(attn_mask.shape[-1]) != L_kv:
-        return attn(
+        # #933-11: call the pre-patch forward; `attn(...)` would re-enter the patched mixer (RecursionError).
+        return _hr64_unpatched_attn_call(attn)(
             x_flat,
             grid_thw=thw,
             n_prefix_tokens=R,
@@ -2234,11 +2242,23 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
     - Compatible with `S14 L2` deferred residuals (`forward_flat_registers_pending`), `S14 Q1` `bhld_wo_fn`,
       `S15b` cuDNN FP8 SDPA (`(8200, 3272)` @ `512²` and `(12808, 5080)` @ `640²`), and `eval()` arbitrary shapes!
     """
-    if getattr(model, "_gen9_hr64_asymtopk_patched", False):
-        unpatch_model_hr64_ridgelda_asymtopk_gen9(model)
-
     c = cfg if cfg is not None else HR64AsymTopKConfig()
     c.validate()
+    if getattr(model, "_gen9_hr64_asymtopk_patched", False):
+        prev_saved = model._gen9_hr64_asymtopk_saved
+        if prev_saved.get("cfg") == c and "report" in prev_saved:
+            # #933-11: identical re-apply is a no-op (keeps trained matcher weights + optimizer references).
+            return dict(prev_saved["report"])
+        unpatch_model_hr64_ridgelda_asymtopk_gen9(model)
+
+    dec_chk = getattr(model, "decoder", None)
+    if c.enable_hr64_ridgelda and dec_chk is not None:
+        if getattr(getattr(dec_chk, "_orig_mod", dec_chk), "hr64_ridgelda", None) is not None:
+            # #933-11: post-`a077ac9` decoders can carry a native `HR64RidgeLDAMatcher`; adding ours would run two.
+            raise ValueError(
+                "decoder already has a native `hr64_ridgelda` matcher; use "
+                "HR64AsymTopKConfig(enable_hr64_ridgelda=False) to add only AsymKV-TopK"
+            )
 
     # Determine device & param dtype cleanly
     first_p = next(model.parameters(), None)
@@ -2467,6 +2487,7 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
 
                     return _patched_mixer_fwd
 
+                mixer._hr64_orig_mixer_forward = orig_mixer_fwd  # type: ignore[attr-defined]
                 mixer.forward = _make_mixer_fwd(mixer, orig_mixer_fwd)  # type: ignore[method-assign]
 
                 # 2b. Patch `forward_flat_registers_pending` (S14 L2 deferred-residual fast path!)
@@ -2563,7 +2584,7 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
     gn_count = sum(1 for m in model.modules() if isinstance(m, nn.GroupNorm))
     rmsnorm2d_count = sum(1 for m in model.modules() if type(m).__name__ == "RMSNorm2D")
 
-    return {
+    report = {
         "patched": True,
         "hr64_installed": saved["hr64_installed"],
         "hr64_added_params": hr64_added_params,
@@ -2573,6 +2594,8 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
         "groupnorm_count": gn_count,
         "rmsnorm2d_count": rmsnorm2d_count,
     }
+    saved["report"] = dict(report)
+    return report
 
 
 def unpatch_model_hr64_ridgelda_asymtopk_gen9(model: nn.Module) -> bool:
@@ -2584,7 +2607,13 @@ def unpatch_model_hr64_ridgelda_asymtopk_gen9(model: nn.Module) -> bool:
         saved["decoder_post_hook"].remove()
     if saved["hr64_installed"]:
         dec_orig = getattr(model.decoder, "_orig_mod", model.decoder)
-        dec_orig.s8_anchor_corr = saved["decoder_orig_s8_corr"]
+        prev = saved["decoder_orig_s8_corr"]
+        if prev is None or isinstance(prev, nn.Module):
+            dec_orig.s8_anchor_corr = prev
+        else:
+            # #933-11: a plain callable (e.g. S8-fusion lambda) cannot be assigned over a registered child module.
+            dec_orig._modules.pop("s8_anchor_corr", None)
+            object.__setattr__(dec_orig, "s8_anchor_corr", prev)
     if saved["anchor_cv_mid_hook"] is not None:
         saved["anchor_cv_mid_hook"].remove()
     if saved["mid_corr_orig_forward"] is not None:
@@ -2594,6 +2623,7 @@ def unpatch_model_hr64_ridgelda_asymtopk_gen9(model: nn.Module) -> bool:
         blk = entry["blk"]
         mixer = entry["mixer"]
         mixer.forward = entry["mixer_forward"]
+        mixer.__dict__.pop("_hr64_orig_mixer_forward", None)
         if entry["forward_flat_registers_pending"] is not None:
             blk.forward_flat_registers_pending = entry["forward_flat_registers_pending"]
         if idx in saved["fp8_ls_backup"]:

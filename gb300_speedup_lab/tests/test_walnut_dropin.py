@@ -3196,6 +3196,12 @@ def test_gen9_s19_gluon_opt2_meta_wiring_and_idempotency_cpu() -> None:
     assert "gluon_nvfp4_fp8_hpre_opt2" in meta2["applied_pre_opt"]
     _assert_opt2_on_gluon(model2)
 
+    # S18 installs process-global HyenaND hooks: restore them so later suites see a clean module.
+    from gb300_speedup_lab.loss_corr.s18_corr_loss_640_fast import unpatch_s18_corr_loss_640_fast
+
+    unpatch_s18_corr_loss_640_fast(model, restore_module_hooks=True)
+    unpatch_s18_corr_loss_640_fast(model2, restore_module_hooks=True)
+
     # 3. `S19` via `apply_walnut_speedup_stack` Stage 4a (applied once, idempotent metadata).
     with torch.device("meta"):
         model3 = build_vos_model(arch, **ptr_2tap_kwargs)
@@ -3365,6 +3371,17 @@ def test_a077ac9_chimera_walnut_preset_parity_and_grad_presence_cpu(preset: str)
             if p.abs().max().item() == 0.0:  # un-zero zero-init projections so disconnected params are visible
                 p.normal_(0.0, 0.02)
     h = build_walnut_training_stack(preset=preset, model_preset=arch, img_size=64, t_len=4, device="cpu", fp8_enabled=False)
+    try:
+        _check_chimera_parity(preset, h_base, h)
+    finally:
+        from gb300_speedup_lab.loss_corr.s18_corr_loss_640_fast import unpatch_s18_corr_loss_640_fast
+        from gb300_speedup_lab.loss_corr.s19_2tap_vosloss_fast import unpatch_s19_2tap_vosloss_fast
+
+        unpatch_s19_2tap_vosloss_fast(h.raw_model)
+        unpatch_s18_corr_loss_640_fast(h.raw_model, restore_module_hooks=True)
+
+
+def _check_chimera_parity(preset: str, h_base: "WalnutStackHandle", h: "WalnutStackHandle") -> None:
     h.raw_model.load_state_dict(h_base.raw_model.state_dict())
 
     frames = torch.randn(2, 4, 3, 64, 64)
@@ -3418,3 +3435,62 @@ def test_resize_vos_batch_keeps_distractor_mask_cpu() -> None:
     assert r.distractor_mask.shape == (B, T, 1, 16, 24) and r.distractor_mask.dtype == torch.bool
     assert torch.equal(r.distractor_mask, dist[..., ::2, ::2])
     assert resize_vos_batch_hw(batch, H, W) is batch
+
+
+def test_native_train_vos_ema_adapter_hexa_and_late_tail_cpu() -> None:
+    """`#933-1`: walnut averagers must satisfy native `train_vos.py`'s EMA contract via the adapter."""
+    import inspect as _inspect
+
+    from gb300_speedup_lab.opt_ema.opt_wave2 import LateTailSWA
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import HexaPowerEMASWA
+    from gb300_speedup_lab.walnut_dropin import NativeTrainVOSEMAAdapter, WalnutStackHandle, wrap_ema_for_native_train_vos
+
+    assert wrap_ema_for_native_train_vos(None) is None
+
+    # --- LateTailSWA: positional key accepted, context manager, empty decays (no prox) ---
+    m = nn.Linear(8, 8, bias=False)
+    with torch.no_grad():
+        m.weight.fill_(1.0)
+    swa = LateTailSWA(m, start_step=2, dtype=torch.float32, use_stochastic_rounding=False)
+    ad = wrap_ema_for_native_train_vos(swa)
+    assert isinstance(ad, NativeTrainVOSEMAAdapter) and ad.wrapped is swa
+    assert ad.decays == [] and ad.eval_keys == []
+    assert "progress" in _inspect.signature(ad.update).parameters
+    ad.update(1, progress=0.1)
+    ad.update(2, progress=0.2)
+    with torch.no_grad():
+        m.weight.fill_(3.0)
+    ad.update(3, progress=0.3)  # SWA mean = 2.0, live = 3.0
+    assert ad.eval_keys == ["swa"]
+    calls: list[int] = []
+    with ad.swap_in("swa", invalidate_cache_fn=lambda: calls.append(1)) as swapped:
+        assert swapped is True
+        assert torch.allclose(m.weight, torch.full_like(m.weight, 2.0))
+    assert torch.equal(m.weight, torch.full_like(m.weight, 3.0)) and len(calls) == 2
+    with ad.swap_in("swa"):  # positional-only, no invalidate fn (checkpoint path)
+        pass
+    assert torch.equal(m.weight, torch.full_like(m.weight, 3.0))
+
+    # --- HexaPowerEMASWA: float decays, eval keys, swap_in CM, prox pull, update(step, progress=) ---
+    torch.manual_seed(0)
+    m2 = nn.Linear(16, 8, bias=True)
+    hexa = HexaPowerEMASWA(m2, sigmas=(0.05, 0.10), swa_tail_fracs=None, update_every=1, shard_ema=False)
+    h = WalnutStackHandle(model=m2, raw_model=m2, ema=hexa)
+    ad2 = h.native_train_vos_ema
+    assert isinstance(ad2, NativeTrainVOSEMAAdapter) and h.ema is hexa
+    assert ad2.decays == [0.05, 0.10] and ad2.eval_keys == [0.05, 0.10]
+    for step in range(1, 6):
+        with torch.no_grad():
+            for p in m2.parameters():
+                p.add_(0.1)
+        ad2.update(step, progress=step / 10.0)
+    live = [p.detach().clone() for p in m2.parameters()]
+    with ad2.swap_in(0.05) as swapped:
+        assert swapped is True
+        shadow = [p.detach().clone() for p in m2.parameters()]
+    assert all(torch.equal(p, q) for p, q in zip(m2.parameters(), live))
+    assert any(not torch.equal(s, q) for s, q in zip(shadow, live))
+    ad2.apply_ema_prox_(0.25)
+    for p, q, s in zip(m2.parameters(), live, shadow):
+        assert torch.allclose(p, q + 0.25 * (s - q), atol=1e-6, rtol=0.0)
+    assert hexa._backup is None  # not left swapped in

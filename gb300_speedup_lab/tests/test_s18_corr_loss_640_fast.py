@@ -811,3 +811,49 @@ def test_gpu_e2e_s17_plus_s18_model_parity_and_ddp_strides() -> None:
         unpatch_s18_corr_loss_640_fast(m_s18)
         unpatch_s17_stem_gdn2_640_fast(m_s18)
         unpatch_s17_stem_gdn2_640_fast(m_s17)
+
+
+# -----------------------------------------------------------------------------
+# #933-10: CPU / fallback inputs keep live AnchorCV2 semantics; compiled Q3 fallback backward works.
+# -----------------------------------------------------------------------------
+
+
+def test_s18_anchor_cv_fallback_delegates_to_live_forward_cpu() -> None:
+    from second_opt.vos.models import AllPairsAnchorCostVolumeV2
+
+    torch.manual_seed(0)
+    mod = AllPairsAnchorCostVolumeV2(8)
+    phi = torch.randn(1, 3, 4, 4, 8)
+    prompt = (torch.rand(1, 1, 16, 16) > 0.6).float()
+    ref = mod(phi, prompt, compute_f_warp=True, pre_normalized=False, return_corr_aux=True)
+    try:
+        s18.patch_s18_corr_loss_640_fast(mod, patch_hyena_q3_pre_fft=False, patch_anchor_bwd_warp=False, patch_anchor_cv=True)
+        assert hasattr(mod, "_orig_s18_anchor_cv_forward")
+        out = mod(phi, prompt, compute_f_warp=True, pre_normalized=False, return_corr_aux=True)
+    finally:
+        s18.unpatch_s18_corr_loss_640_fast(mod, restore_module_hooks=True)
+    assert set(out) == set(ref)
+    assert set(out["corr_aux"]) == set(ref["corr_aux"])  # incl. `sim` -> reverse corr supervision kept
+    for k, v in ref.items():
+        if isinstance(v, torch.Tensor):
+            assert torch.equal(out[k], v), k
+
+
+def test_s18_q3_pre_fft_fallback_backward_under_compile_cpu() -> None:
+    torch.manual_seed(0)
+    B, T, H, W, C = 1, 3, 2, 2, 4
+    mk = lambda *s: torch.randn(*s, dtype=torch.float32, requires_grad=True)  # noqa: E731
+    q, k, v = mk(B, T, H, W, C), mk(B, T, H, W, C), mk(B, T, H, W, C)
+    w2, wt, inw = mk(3 * C, 1, 1, 3, 3), mk(3 * C, 1, 3, 1, 1), mk(C)
+    args = (q, k, v, w2, wt, inw)
+
+    def run(fn):  # noqa: ANN001, ANN202
+        z, vv = fn(*args, 1e-6, False)
+        return torch.autograd.grad((z.square().sum() + vv.square().sum()), args)
+
+    g_eager = run(s18.s18_hyena_q3_pre_fft)
+    torch._dynamo.reset()
+    compiled = torch.compile(s18.s18_hyena_q3_pre_fft, fullgraph=True, backend=lambda gm, _ex: gm.forward)
+    g_comp = run(compiled)
+    for a, b in zip(g_eager, g_comp):
+        assert torch.allclose(a, b, atol=1e-6, rtol=1e-6)

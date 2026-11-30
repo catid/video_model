@@ -790,3 +790,20 @@ def test_s17_full_400m_abccba_speedup_and_ddp_parity_gpu() -> None:
         assert spills == 0, f"400M S17 kernel {name} spilled: n_spills={spills}"
         assert smem <= 99 * 1024, f"400M S17 kernel {name} exceeded 99 KiB SMEM: {smem}"
     print(f"[S17 Hardware Audit] {len(s17_cks)} compiled kernels: 0 spills, max_smem={max_smem / 1024:.1f} KiB (<= 99 KiB)")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("approx", ["none", "tanh"])
+def test_s17_gn_gelu_bwd_exact_zero_dx_on_constant_groups(dtype: torch.dtype, approx: str) -> None:
+    """#933-7: stored low-precision `dz` and the `c1/c2` reductions must agree -> exact `dx == 0` on constant data."""
+    from gb300_speedup_lab.loss_corr.s17_stem_gdn2_640_fast import s17_fused_groupnorm_gelu
+
+    for shape in ((1, 32, 1, 3), (2, 64, 4, 4), (1, 128, 3, 5)):
+        x = torch.zeros(shape, device="cuda", dtype=dtype).to(memory_format=torch.channels_last).requires_grad_(True)
+        w = torch.ones(shape[1], device="cuda", dtype=dtype)
+        b = torch.full((shape[1],), 0.5, device="cuda", dtype=dtype)
+        y = s17_fused_groupnorm_gelu(x, w, b, num_groups=4, eps=1e-5, gelu_approximate=approx)
+        (gx,) = torch.autograd.grad(y, x, torch.ones_like(y))
+        assert torch.isfinite(gx).all()
+        assert gx.abs().max().item() == 0.0, f"{shape} {dtype} {approx}: max|dx|={gx.abs().max().item()}"

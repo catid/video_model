@@ -855,3 +855,20 @@ def test_s19_gpu_400m_e2e_2tap_ptr_parity_and_ddp_strides() -> None:
         unpatch_s18_corr_loss_640_fast(m_s18)
         unpatch_s17_stem_gdn2_640_fast(m_s18)
         unpatch_gen9_decoder_2tap_ic2_fast(m_s18)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("approx", ["none", "tanh"])
+def test_s19_gn_gelu_bwd_exact_zero_dx_on_constant_groups(dtype: torch.dtype, approx: str) -> None:
+    """#933-7: stored low-precision `dz` and the `c1/c2` reductions must agree -> exact `dx == 0` on constant data."""
+    from gb300_speedup_lab.loss_corr.s19_2tap_vosloss_fast import s19_fused_groupnorm_gelu
+
+    for shape in ((1, 32, 1, 3), (2, 64, 4, 4), (1, 128, 3, 5)):
+        x = torch.zeros(shape, device="cuda", dtype=dtype).to(memory_format=torch.channels_last).requires_grad_(True)
+        w = torch.ones(shape[1], device="cuda", dtype=dtype)
+        b = torch.full((shape[1],), 0.5, device="cuda", dtype=dtype)
+        y = s19_fused_groupnorm_gelu(x, w, b, num_groups=4, eps=1e-5, gelu_approximate=approx)
+        (gx,) = torch.autograd.grad(y, x, torch.ones_like(y))
+        assert torch.isfinite(gx).all()
+        assert gx.abs().max().item() == 0.0, f"{shape} {dtype} {approx}: max|dx|={gx.abs().max().item()}"
