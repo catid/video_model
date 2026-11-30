@@ -1652,4 +1652,593 @@ def test_coordinator_1009_norm_affine_default_false_locks_zrms_and_prevents_gain
     assert a_on.norm_affine is True
 
 
+def test_coordinator_1076_tf32_routers_fp64_gradcheck_and_precision_restore() -> None:
+    """#1076: Scoped TF32 router autograd Functions pass FP64 gradcheck, match FP32 ref, handle S=0, & restore precision."""
+    from gb300_frontier_archs.moe_video.corrgdn2_moe_ffn import (
+        _scoped_tf32_matmul,
+        tf32_grouped_router,
+        tf32_router_linear,
+    )
+
+    torch.manual_seed(1076)
+    # 1. FP64 gradcheck on tf32_router_linear & tf32_grouped_router (incl. non-contiguous input!)
+    x64 = torch.randn(5, 6, dtype=torch.float64, requires_grad=True)
+    w64 = torch.randn(4, 6, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(tf32_router_linear, (x64, w64), eps=1e-6, atol=1e-6, rtol=1e-5)
+
+    zg64 = torch.randn(5, 3, 4, dtype=torch.float64, requires_grad=True)
+    rw64 = torch.randn(3, 7, 4, dtype=torch.float64, requires_grad=True)
+    assert torch.autograd.gradcheck(tf32_grouped_router, (zg64, rw64), eps=1e-6, atol=1e-6, rtol=1e-5)
+
+    # 2. Exact FP32 fwd + bwd parity vs F.linear / einsum (plus non-contiguous strided inputs & S=0 empty)
+    x32 = torch.randn(12, 16, requires_grad=True)
+    w32 = torch.randn(8, 16, requires_grad=True)
+    x32_ref = x32.detach().clone().requires_grad_(True)
+    w32_ref = w32.detach().clone().requires_grad_(True)
+    go_l = torch.randn(12, 8)
+    y_l = tf32_router_linear(x32, w32)
+    y_l_ref = torch.nn.functional.linear(x32_ref, w32_ref)
+    assert float((y_l - y_l_ref).abs().max().item()) < 1e-6
+    (y_l * go_l).sum().backward()
+    (y_l_ref * go_l).sum().backward()
+    assert float((x32.grad - x32_ref.grad).abs().max().item()) < 1e-6
+    assert float((w32.grad - w32_ref.grad).abs().max().item()) < 1e-6
+
+    zg32 = torch.randn(10, 4, 8, requires_grad=True)
+    rw32 = torch.randn(4, 12, 8, requires_grad=True)
+    zg32_ref = zg32.detach().clone().requires_grad_(True)
+    rw32_ref = rw32.detach().clone().requires_grad_(True)
+    go_g = torch.randn(10, 4, 12)
+    y_g = tf32_grouped_router(zg32, rw32)
+    y_g_ref = torch.einsum("tgd,gnd->tgn", zg32_ref, rw32_ref)
+    assert float((y_g - y_g_ref).abs().max().item()) < 1e-6
+    (y_g * go_g).sum().backward()
+    (y_g_ref * go_g).sum().backward()
+    assert float((zg32.grad - zg32_ref.grad).abs().max().item()) < 1e-6
+    assert float((rw32.grad - rw32_ref.grad).abs().max().item()) < 1e-6
+
+    # Empty S=0 / T=0 fwd + bwd stays finite with zero dw
+    x0 = torch.empty(0, 16, requires_grad=True)
+    w0 = torch.randn(8, 16, requires_grad=True)
+    y0 = tf32_router_linear(x0, w0)
+    assert y0.shape == (0, 8)
+    y0.sum().backward()
+    assert w0.grad is not None and float(w0.grad.abs().max().item()) == 0.0
+
+    zg0 = torch.empty(0, 4, 8, requires_grad=True)
+    rw0 = torch.randn(4, 12, 8, requires_grad=True)
+    yg0 = tf32_grouped_router(zg0, rw0)
+    assert yg0.shape == (0, 4, 12)
+    yg0.sum().backward()
+    assert rw0.grad is not None and float(rw0.grad.abs().max().item()) == 0.0
+
+    # 3. _scoped_tf32_matmul restores global fp32_precision even on exception
+    if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
+        orig = torch.backends.cuda.matmul.fp32_precision
+        try:
+            with pytest.raises(RuntimeError, match="boom"):
+                with _scoped_tf32_matmul(True):
+                    raise RuntimeError("boom")
+            assert torch.backends.cuda.matmul.fp32_precision == orig
+        finally:
+            torch.backends.cuda.matmul.fp32_precision = orig
+
+
+def test_coordinator_1076_a2_aux_denominator_invariant_to_zero_frac() -> None:
+    """#988 [P2] / #1075 / #1076: A2 real-only aux loss stays invariant to zero-expert pick fraction & finite at 100% zero."""
+    torch.manual_seed(988)
+    mod = VideoGroupedMoE(
+        d_model=32,
+        groups=2,
+        experts_per_group=8,
+        num_zero_experts=8,
+        top_k=4,
+        target_nonzero=2.5,
+        expert_ffn=16,
+        shared_ffn=0,
+        aux_coef_base=1.0,
+        bias_rate=1e-3,
+        expert_backend="reference",
+    )
+    mod.train()
+    # Uniform real logits so p_real == 1/8 for every real expert; aux_raw == sum_g (8 * sum_i f_i * 1/8) == G * top_k
+    with torch.no_grad():
+        mod.router_w[:, :8, :].zero_()
+        mod.router_w[:, 8:, :].zero_()
+
+    x = torch.randn(2, 16, 32)
+
+    # Case 1: 0% zero-expert picks (all top_k=4 picks go to real experts)
+    with torch.no_grad():
+        mod.route_bias[:, :8] = +10.0
+        mod.route_bias[:, 8:] = -10.0
+    _ = mod(x)
+    aux_0_zero = float(mod.aux_loss.item())
+    expected_aux = mod.aux_coef * float(mod.groups * mod.top_k)
+    assert aux_0_zero == pytest.approx(expected_aux, rel=1e-5)
+
+    # Case 2: 50% zero-expert picks (2 real + 2 zero per token!) -> MUST match Case 1 scale identically!
+    with torch.no_grad():
+        mod.route_bias[:, :2] = +20.0
+        mod.route_bias[:, 2:8] = -20.0
+        mod.route_bias[:, 8:10] = +20.0
+        mod.route_bias[:, 10:] = -20.0
+    _ = mod(x)
+    aux_50_zero = float(mod.aux_loss.item())
+    assert float(mod.last_zero_frac.item()) == pytest.approx(0.5, abs=1e-5)
+    assert aux_50_zero == pytest.approx(expected_aux, rel=1e-5)
+
+    # Zero-expert rows still receive literally 0.0 gradient from aux_loss!
+    mod.zero_grad(set_to_none=True)
+    mod.aux_loss.backward()
+    assert mod.router_w.grad is not None
+    assert float(mod.router_w.grad[:, 8:, :].abs().max().item()) == 0.0
+
+    # Case 3: 100% zero-expert picks -> finite 0.0 aux_loss (no 0/0 NaN!)
+    with torch.no_grad():
+        mod.route_bias[:, :8] = -20.0
+        mod.route_bias[:, 8:] = +20.0
+    _ = mod(x)
+    assert torch.isfinite(mod.aux_loss) and float(mod.aux_loss.item()) == 0.0
+
+
+def test_coordinator_1076_branchless_bias_and_1054_p2_hygiene() -> None:
+    """#1076 + #1054 [P2]: branchless zero-sync update_bias, dataclass field order, --dry-run --norm-affine, legacy ckpt compat, channels_last."""
+    import dataclasses
+    import inspect
+    from gb300_frontier_archs.moe_video.corrgdn2_128m_moe_runner import run_stage2_svos_train
+
+    # 1. VideoMoEArmSpec preserves legacy positional fields (new affine + bias_mode fields appended at END!)
+    field_names = [f.name for f in dataclasses.fields(VideoMoEArmSpec)]
+    assert field_names[-3:] == ["latent_norm_affine", "norm_affine", "bias_mode"]
+
+    # 2. run_dry_run_audit forwards norm_affine cleanly & reports exact parameter delta
+    rep_off = {r["arm"]: r for r in run_dry_run_audit(["V3", "V2b"], norm_affine=False)}
+    rep_on = {r["arm"]: r for r in run_dry_run_audit(["V3", "V2b"], norm_affine=True)}
+    assert rep_on["V3"]["params"]["total_params"] - rep_off["V3"]["params"]["total_params"] == 7 * 1024
+    assert rep_on["V2b"]["params"]["total_params"] - rep_off["V2b"]["params"]["total_params"] == 7 * 256
+
+    # 3. Branchless update_bias leaves biases bit-identical on all-zero counts (even with nonzero eligible!) & has 0 host syncs
+    src_ub = inspect.getsource(VideoGroupedMoE.update_bias)
+    assert "bool(" not in src_ub and ".item(" not in src_ub
+    mod = VideoGroupedMoE(
+        d_model=32, groups=2, experts_per_group=4, num_zero_experts=2, top_k=2,
+        target_nonzero=1.5, expert_ffn=8, shared_ffn=0, frame_subset_m=2,
+        bias_rate=0.05, frame_bias_rate=0.05, expert_backend="reference",
+    )
+    with torch.no_grad():
+        mod.route_bias.fill_(0.125)
+        mod.frame_route_bias.fill_(-0.25)
+    b0 = mod.route_bias.clone()
+    fb0 = mod.frame_route_bias.clone()
+    mod.update_bias(
+        counts=torch.zeros(2, 6, dtype=torch.int64),
+        frame_counts=torch.zeros(2, 4, dtype=torch.int64),
+        eligible_counts=torch.ones(2, 6, dtype=torch.int64) * 10,
+    )
+    assert torch.equal(mod.route_bias, b0)
+    assert torch.equal(mod.frame_route_bias, fb0)
+
+    # 4. Legacy unit-valued inner_norm.weight / latent_norm.weight loads cleanly into norm_affine=False (nested prefix!),
+    #    while trained non-unit weights are cleanly rejected under strict=True!
+    class _Parent(nn.Module):
+        def __init__(self, m: nn.Module) -> None:
+            super().__init__()
+            self.mlp = m
+
+    g_legacy = _Parent(VideoGroupedMoE(d_model=32, groups=2, experts_per_group=4, top_k=2, expert_ffn=8, norm_affine=True, expert_backend="reference"))
+    g_new = _Parent(VideoGroupedMoE(d_model=32, groups=2, experts_per_group=4, top_k=2, expert_ffn=8, norm_affine=False, expert_backend="reference"))
+    sd_unit = g_legacy.state_dict()
+    assert "mlp.inner_norm.weight" in sd_unit
+    g_new.load_state_dict(sd_unit, strict=True)
+    assert "mlp.inner_norm.weight" in sd_unit  # caller's dict NOT mutated!
+    sd_trained = dict(sd_unit)
+    sd_trained["mlp.inner_norm.weight"] = torch.full_like(sd_unit["mlp.inner_norm.weight"], 0.5)
+    with pytest.raises(RuntimeError, match="Unexpected key"):
+        g_new.load_state_dict(sd_trained, strict=True)
+
+    l_legacy = _Parent(VideoLatentMoE(d_model=32, latent_dim=16, num_experts=4, top_k=2, expert_ffn=8, latent_norm=True, latent_norm_affine=True, expert_backend="reference"))
+    l_new = _Parent(VideoLatentMoE(d_model=32, latent_dim=16, num_experts=4, top_k=2, expert_ffn=8, latent_norm=True, latent_norm_affine=False, expert_backend="reference"))
+    sd_l_unit = l_legacy.state_dict()
+    assert "mlp.latent_norm.weight" in sd_l_unit
+    l_new.load_state_dict(sd_l_unit, strict=True)
+    assert "mlp.latent_norm.weight" in sd_l_unit
+    sd_l_trained = dict(sd_l_unit)
+    sd_l_trained["mlp.latent_norm.weight"] = torch.full_like(sd_l_unit["mlp.latent_norm.weight"], 0.5)
+    with pytest.raises(RuntimeError, match="Unexpected key"):
+        l_new.load_state_dict(sd_l_trained, strict=True)
+
+    # 5. Stage-2 training runner enables channels_last_conv
+    assert "enable_channels_last_conv()" in inspect.getsource(run_stage2_svos_train)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for #1076 TF32/topk/zero-sync/A2-sm103 test")
+def test_cuda_coordinator_1076_tf32_topk_zero_sync_and_a2_sm103_sentinel() -> None:
+    """#1076 + #1077 CUDA gate: 0 D2H host syncs across fwd+bwd+update_bias, Triton topk_select parity, TF32 restore, & A2 moe_sm103 sentinel parity."""
+    from gb300_frontier_archs.moe_video.corrgdn2_moe_ffn import (
+        _fast_topk_indices,
+        _try_get_moe_sm103_relu2,
+        _try_get_topk_select,
+        expert_relu2_dispatch,
+    )
+
+    torch.manual_seed(1076)
+    dev = torch.device("cuda")
+
+    # 1. Verify Triton topk_select EXACT index-ID parity (incl. ties, NaNs, & BF16+FP32 bias!) vs unified fallback
+    assert _try_get_topk_select() is not None, "Expected moe_bench.kernels.topk_select to be available"
+    for shape, groups, k in (
+        ((64, 512), 1, 48),          # V2b LatentMoE
+        ((32, 4, 128), 4, 12),       # V3 GMoE-G4
+        ((32, 4, 256), 4, 12),       # A2 GMoE-G4+Zero
+        ((2, 4, 16, 4, 32), 1, 12),  # A1 GMoE-FS inner M=32
+    ):
+        scores = torch.randn(shape, device=dev, dtype=torch.float32)
+        bias = torch.randn((groups, shape[-1]), device=dev, dtype=torch.float32) * 0.1 if groups > 1 else None
+        idx_fast = _fast_topk_indices(scores, k, bias=bias, groups=groups, as_long=True)
+        idx_cpu = _fast_topk_indices(scores.cpu(), k, bias=None if bias is None else bias.cpu(), groups=groups, as_long=True)
+        assert torch.equal(idx_fast.cpu(), idx_cpu)
+    # Adversarial tie / NaN / BF16+FP32-bias exact ID parity between CUDA Triton and CPU fallback
+    tie_s = torch.zeros((4, 8), device=dev, dtype=torch.float32)
+    assert torch.equal(_fast_topk_indices(tie_s, 3, as_long=True).cpu(), _fast_topk_indices(tie_s.cpu(), 3, as_long=True))
+    nan_s = torch.tensor([[float("nan"), 1.0, 2.0, 3.0]], device=dev, dtype=torch.float32)
+    assert torch.equal(_fast_topk_indices(nan_s, 2, as_long=True).cpu(), torch.tensor([[3, 2]]))
+    bf_s = torch.ones((1, 4), device=dev, dtype=torch.bfloat16)
+    bf_b = torch.tensor([0.002, 0.003, 0.0, 0.001], device=dev, dtype=torch.float32)
+    assert torch.equal(_fast_topk_indices(bf_s, 1, bias=bf_b, as_long=True).cpu(), torch.tensor([[1]]))
+
+    # 2. Verify A2 zero-expert sentinel dispatch routes via #1077/#1080 moe_sm103::expert_relu2 with exact parity & 0 dgate on sentinels!
+    assert _try_get_moe_sm103_relu2(require_zero_sentinel=True) is not None, (
+        "Expected #1077/#1080 sentinel-aware moe_sm103::expert_relu2"
+    )
+    S, Din, Fdim, Dout, E_real, k = 32, 64, 64, 64, 16, 4
+    x_b = torch.randn(S, Din, device=dev, dtype=torch.bfloat16) * 0.2
+    w1_b = torch.randn(E_real, Fdim, Din, device=dev, dtype=torch.bfloat16) * 0.1
+    w2_b = torch.randn(E_real, Dout, Fdim, device=dev, dtype=torch.bfloat16) * 0.1
+    g_b = torch.softmax(torch.randn(S, k, device=dev, dtype=torch.float32), dim=-1)
+    idx = torch.randint(0, E_real + 8, (S, k), device=dev, dtype=torch.int32)
+    idx[0].fill_(E_real + 5)  # out-of-range sentinel (> E_real) + all-sentinel row!
+    idx[1, 0] = -1            # negative sentinel (< 0) normalized cleanly to E_real!
+
+    x1, w1_1, w2_1, g1 = (
+        x_b.clone().requires_grad_(True),
+        w1_b.clone().requires_grad_(True),
+        w2_b.clone().requires_grad_(True),
+        g_b.clone().requires_grad_(True),
+    )
+    y_sm103 = expert_relu2_dispatch(x1, idx, g1, w1_1, w2_1, has_zero_experts=True, backend="moe_sm103")
+    assert float(y_sm103[0].abs().max().item()) == 0.0
+
+    x2, w1_2, w2_2, g2 = (
+        x_b.float().clone().requires_grad_(True),
+        w1_b.float().clone().requires_grad_(True),
+        w2_b.float().clone().requires_grad_(True),
+        g_b.clone().requires_grad_(True),
+    )
+    y_ref = expert_relu2_reference(x2, idx, g2, w1_2, w2_2, num_real_experts=E_real)
+    assert float((y_sm103.float() - y_ref).abs().max().item()) < 5e-2
+    dout = torch.randn_like(y_sm103)
+    (y_sm103 * dout).sum().backward()
+    (y_ref * dout.float()).sum().backward()
+    for tg, tr, nm in ((x1.grad, x2.grad, "dx"), (w1_1.grad, w1_2.grad, "dw1"), (w2_1.grad, w2_2.grad, "dw2"), (g1.grad, g2.grad, "dgate")):
+        assert tg is not None and torch.isfinite(tg).all(), f"Non-finite {nm}"
+        cos = float(torch.nn.functional.cosine_similarity(tg.float().reshape(-1), tr.float().reshape(-1), dim=0).item())
+        assert cos > 0.99, f"Low cos {cos:.4f} on {nm}"
+        rel_l2 = float((tg.float() - tr.float()).norm().item() / max(float(tr.float().norm().item()), 1e-6))
+        assert rel_l2 < 0.08, f"High elementwise rel_l2 {rel_l2:.4f} on {nm}"
+    sentinel_mask = (idx < 0) | (idx >= E_real)
+    assert float(g1.grad[sentinel_mask].abs().max().item()) == 0.0
+
+    # 3. ZERO D2H host syncs across fwd + bwd + update_bias on V2b, V3, A1, and A2 under sync_debug_mode="error"!
+    #    Also verify global fp32_precision is untouched across fwd + bwd!
+    mods = [
+        VideoLatentMoE(d_model=128, latent_dim=64, num_experts=32, top_k=4, expert_ffn=64, shared_ffn=64, latent_norm=True, latent_scale=2.0).to(dev),
+        VideoGroupedMoE(d_model=128, groups=4, experts_per_group=16, top_k=4, expert_ffn=64, shared_ffn=64).to(dev),
+        VideoGroupedMoE(d_model=128, groups=4, experts_per_group=32, top_k=4, expert_ffn=64, shared_ffn=64, frame_subset_m=8).to(dev),
+        VideoGroupedMoE(d_model=128, groups=4, experts_per_group=16, num_zero_experts=16, top_k=4, target_nonzero=2.5, expert_ffn=64, shared_ffn=64).to(dev),
+    ]
+    x_vid = torch.randn(2, 2, 4, 4, 128, device=dev, dtype=torch.bfloat16)
+    # Warm up Triton compilation outside strict sync-debug mode (JIT compile/load may sync on first launch!)
+    for m in mods:
+        m.train()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            y_w = m(x_vid)
+            (y_w.float().square().mean() + m.aux_loss).backward()
+        m.update_bias()
+        m.zero_grad(set_to_none=True)
+    torch.cuda.synchronize(dev)
+
+    prev_prec = getattr(torch.backends.cuda.matmul, "fp32_precision", None)
+    if prev_prec is not None:
+        torch.backends.cuda.matmul.fp32_precision = "ieee"
+    prev_sync_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        for m in mods:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                y = m(x_vid)
+                loss = y.float().square().mean() + m.aux_loss
+            loss.backward()
+            m.update_bias()
+            m.zero_grad(set_to_none=True)
+        if prev_prec is not None:
+            assert torch.backends.cuda.matmul.fp32_precision == "ieee"
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_sync_mode)
+        if prev_prec is not None:
+            torch.backends.cuda.matmul.fp32_precision = prev_prec
+    torch.cuda.synchronize(dev)
+
+
+def test_astra_1100_p0_p1_p2_quarantine_topk_clock_and_prop_bias() -> None:
+    """Astra #1100 [P0] + [P1] #1/#2 + all moe_video [P2]s + #1103 LongCat-Flash proportional bias controller."""
+    import inspect
+    import numpy as np
+    from gb300_frontier_archs.moe_video.corrgdn2_128m_moe_runner import (
+        _apply_arm_overrides,
+        parse_args,
+        quarantine_vos_train_dataset,
+        run_stage2_svos_train,
+    )
+    from gb300_frontier_archs.moe_video.corrgdn2_moe_ffn import (
+        DEFAULT_PROP_BIAS_RATE,
+        _fast_topk_indices,
+        tf32_grouped_router,
+        tf32_router_linear,
+        update_lossfree_bias_prop,
+        update_lossfree_bias_prop_with_zero_target,
+    )
+
+    # 1. #1100 [P0]: Hard cross-dataset leak quarantine drops blocked clips & sibling edges completely!
+    class _MockVOSDS:
+        def __init__(self) -> None:
+            self.manifest_path = None
+            self.dataset_names = ["vidor", "davis"]
+            self.shard_ids = np.array([0, 0, 0], dtype=np.int32)
+            self.local_ids = np.array([0, 1, 2], dtype=np.int32)
+            self.dataset_ids = np.array([0, 1, 1], dtype=np.int32)
+            self.sample_weights = np.array([1.0, 1.0, 0.8], dtype=np.float32)
+            self.clip_ids = [
+                "train_v2:vidor__0029__5839594215__f000285_n19:tr1:f0",
+                "train_v2:davis__clean_vid__f000000_n10:tr0:f0",
+                "train_v2:davis__clean_vid__f000000_n10:tr1:f0",
+            ]
+            self.recording_keys = ["vidor:0029/5839594215", "davis:clean_vid", "davis:clean_vid"]
+            # Clip 1 has siblings [0 (blocked!), 2 (clean)]; clip 2 has sibling [1]
+            self._sib_offsets = np.array([0, 0, 2, 3], dtype=np.int32)
+            self._sib_indices = np.array([0, 2, 1], dtype=np.int32)
+            self._num_clips_with_siblings = 2
+
+        def __len__(self) -> int:
+            return int(len(self.shard_ids))
+
+    ds_mock = _MockVOSDS()
+    q_info = quarantine_vos_train_dataset(ds_mock)
+    assert q_info["orig_clips"] == 3 and q_info["quarantined_clips"] == 1 and q_info["remaining_clips"] == 2
+    assert len(ds_mock) == 2 and all("5839594215" not in c for c in ds_mock.clip_ids)
+    # Sibling indices remapped cleanly: old 1->0 (sibling old 2->1; blocked 0 dropped!), old 2->1 (sibling old 1->0)
+    assert ds_mock._sib_offsets.tolist() == [0, 1, 2]
+    assert ds_mock._sib_indices.tolist() == [1, 0]
+
+    # Also verify live on DEFAULT_TRAIN_MANIFEST if staged on /dev/shm!
+    live_manifest = Path("/dev/shm/gb300_vos/manifests/train_manifest_v4_local_subset.json")
+    if live_manifest.exists():
+        from second_opt.vos.data import VOSMemmapDataset
+
+        ds_live = VOSMemmapDataset(live_manifest, load_siblings=True, eager_open_mmaps=False)
+        assert len(ds_live) == 2750
+        q_live = quarantine_vos_train_dataset(ds_live, manifest_path=live_manifest)
+        assert q_live["quarantined_clips"] == 4 and q_live["remaining_clips"] == 2746 and len(ds_live) == 2746
+        assert not any("359003f8" in rk or "5839594215" in rk for rk in ds_live.recording_keys)
+
+    # 2. #1100 [P1] #1: Iso-time training loop prewarms BEFORE t_start and runs A2 stats strictly AFTER loop!
+    src_tr = inspect.getsource(run_stage2_svos_train)
+    assert "quarantine_vos_train_dataset(" in src_tr
+    idx_prewarm = src_tr.index("if int(prewarm_steps) > 0:")
+    idx_tstart = src_tr.index("t_start = time.perf_counter()")
+    idx_wall = src_tr.index("train_wall_s = time.perf_counter() - t_start")
+    idx_fgbg = src_tr.index("compute_fg_vs_bg_zero_expert_stats(")
+    assert idx_prewarm < idx_tstart < idx_wall < idx_fgbg
+
+    # 3. #1100 [P1] #2: Unified _fast_topk_indices fallback contract (ties -> lowest id, NaN -> -inf, BF16+FP32 bias, FP64)
+    assert torch.equal(_fast_topk_indices(torch.zeros((1, 4)), 2), torch.tensor([[0, 1]]))
+    assert torch.equal(_fast_topk_indices(torch.tensor([[float("nan"), 1.0, 2.0, 3.0]]), 2), torch.tensor([[3, 2]]))
+    assert torch.equal(
+        _fast_topk_indices(
+            torch.ones((1, 4), dtype=torch.bfloat16),
+            1,
+            bias=torch.tensor([0.002, 0.003, 0.0, 0.001], dtype=torch.float32),
+        ),
+        torch.tensor([[1]]),
+    )
+    f64_s = torch.tensor([[1.0, 1.0 + 1e-12, 1.0 - 1e-12]], dtype=torch.float64)
+    assert torch.equal(_fast_topk_indices(f64_s, 2), torch.tensor([[1, 0]]))
+
+    # 4. #1100 [P2]s:
+    # (a) .bfloat16() preserves EXACT FP32 1.001 in route_bias & frame_route_bias (zero BF16 rounding!)
+    g_bf = VideoGroupedMoE(d_model=16, groups=2, experts_per_group=4, top_k=2, expert_ffn=8, frame_subset_m=2, expert_backend="reference")
+    g_bf.route_bias.fill_(1.001)
+    g_bf.frame_route_bias.fill_(1.001)
+    g_bf.bfloat16()
+    assert g_bf.route_bias.dtype == torch.float32 and abs(float(g_bf.route_bias[0, 0].item()) - 1.001) < 1e-7
+    assert g_bf.frame_route_bias.dtype == torch.float32 and abs(float(g_bf.frame_route_bias[0, 0].item()) - 1.001) < 1e-7
+
+    l_bf = VideoLatentMoE(d_model=16, latent_dim=8, num_experts=4, top_k=2, expert_ffn=8, expert_backend="reference")
+    l_bf.route_bias.fill_(1.001)
+    l_bf.bfloat16()
+    assert l_bf.route_bias.dtype == torch.float32 and abs(float(l_bf.route_bias[0].item()) - 1.001) < 1e-7
+
+    # (b) Balanced 7x (5/7) + 1 excluded eligible rates produce exact 0.0 bias drift!
+    b_bal = torch.zeros(1, 8, dtype=torch.float32)
+    c_bal = torch.tensor([[5, 5, 5, 5, 5, 5, 5, 0]], dtype=torch.int64)
+    e_bal = torch.tensor([[7, 7, 7, 7, 7, 7, 7, 0]], dtype=torch.int64)
+    update_lossfree_bias_eligible(b_bal, c_bal, e_bal, rate=0.01)
+    assert float(b_bal.abs().max().item()) == 0.0
+
+    # (c) Strict checkpoint migration rejects near-unit 1.00004995 trained gain under strict=True!
+    g_src = VideoGroupedMoE(d_model=16, groups=2, experts_per_group=4, top_k=2, expert_ffn=8, norm_affine=True, expert_backend="reference")
+    g_dst = VideoGroupedMoE(d_model=16, groups=2, experts_per_group=4, top_k=2, expert_ffn=8, norm_affine=False, expert_backend="reference")
+    sd_near = g_src.state_dict()
+    sd_near["inner_norm.weight"] = torch.full_like(sd_near["inner_norm.weight"], 1.00004995)
+    with pytest.raises(RuntimeError, match="Unexpected key"):
+        g_dst.load_state_dict(sd_near, strict=True)
+
+    # (d) Direct router helpers stay FP32 under CPU BF16 autocast + strided FP64 mixed 2nd derivative matches einsum!
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        yl_ac = tf32_router_linear(torch.tensor([[1.003]]), torch.tensor([[1.003]]))
+        yg_ac = tf32_grouped_router(torch.tensor([[[1.003]]]), torch.tensor([[[1.003]]]))
+    assert yl_ac.dtype == torch.float32 and abs(float(yl_ac.item()) - 1.003 * 1.003) < 1e-6
+    assert yg_ac.dtype == torch.float32 and abs(float(yg_ac.item()) - 1.003 * 1.003) < 1e-6
+
+    a_st = torch.ones((3, 1, 4), dtype=torch.float64, requires_grad=True)
+    b_st = torch.ones((1, 2, 2), dtype=torch.float64, requires_grad=True)
+    y_st = tf32_grouped_router(a_st[..., ::2], b_st)
+    db_st = torch.autograd.grad(y_st.sum(), b_st, create_graph=True)[0]
+    d2a = torch.autograd.grad(db_st.sum(), a_st)[0]
+    assert d2a is not None and torch.allclose(d2a[..., ::2], torch.full((3, 1, 2), 2.0, dtype=torch.float64))
+
+    # (e) All-zero-expert (E_real=0, E_zero=2) routing stats succeed cleanly retaining zero_frac==1.0!
+    g_z0 = VideoGroupedMoE(d_model=16, groups=1, experts_per_group=0, num_zero_experts=2, top_k=1, expert_ffn=8, shared_ffn=0, expert_backend="reference")
+    y_z0 = g_z0(torch.randn(1, 4, 16))
+    assert float(y_z0.abs().max().item()) == 0.0
+    wrap_z0 = nn.Module()
+    b_z0 = nn.Module()
+    b_z0.mlp = g_z0
+    wrap_z0.blocks = nn.ModuleList([b_z0])
+    rs_z0 = collect_moe_routing_stats(wrap_z0)
+    assert rs_z0["mean_zero_frac"] == pytest.approx(1.0, abs=1e-6)
+
+    # (f) Fixed-slot accumulation order in expert_relu2_reference genuinely rejects expert-order reducer!
+    # With w2=[+L, 1, -L] and slot order [0, 2, 1, 3]: slot order is (+L + (-L)) + 1 == 1.0, whereas old
+    # expert-id order (0 -> 1 -> 2) computes (+L + 1) - L == 0.0 in FP32!
+    L_val = float(2**24)
+    x_ord = torch.tensor([[1.0]], dtype=torch.float32)
+    w1_ord = torch.tensor([[[1.0]], [[1.0]], [[1.0]]], dtype=torch.float32)
+    w2_ord = torch.tensor([[[L_val]], [[1.0]], [[-L_val]]], dtype=torch.float32)  # exp0=+L, exp1=1, exp2=-L
+    idx_ord = torch.tensor([[0, 2, 1, 3]], dtype=torch.int32)  # slot order: (+L - L) + 1 == 1.0 in FP32!
+    gate_ord = torch.ones((1, 4), dtype=torch.float32)
+    y_ord = expert_relu2_reference(x_ord, idx_ord, gate_ord, w1_ord, w2_ord, num_real_experts=3)
+    assert float(y_ord.item()) == 1.0
+
+    # 5. #1103 LongCat-Flash (#1098) proportional bias controller: exact sum==0, A2 leaves zero-slots untouched, CLI + validation!
+    bp = torch.zeros(2, 4)
+    cp = torch.tensor([[10, 2, 4, 4], [0, 0, 0, 0]], dtype=torch.int64)
+    update_lossfree_bias_prop(bp, cp, rate=0.01)
+    assert abs(float(bp[0].sum().item())) < 1e-7 and float(bp[1].abs().max().item()) == 0.0
+    assert float(bp[0, 0].item()) == pytest.approx(0.01 * (0.25 - 0.5), abs=1e-7)
+
+    bp_z = torch.zeros(1, 6)
+    cp_z = torch.tensor([[6, 2, 0, 0, 8, 8]], dtype=torch.int64)  # K*T=24, K=4, K_e=2 -> target_real=(2/4)/4=0.125
+    update_lossfree_bias_prop_with_zero_target(bp_z, cp_z, num_real=4, top_k=4, target_nonzero=2.0, rate=0.01)
+    assert float(bp_z[0, 4:].abs().max().item()) == 0.0  # ZERO slots strictly untouched!
+    assert float(bp_z[0, 0].item()) == pytest.approx(0.01 * (0.125 - 6.0 / 24.0), abs=1e-7)
+
+    with pytest.raises(ValueError, match="bias_mode"):
+        VideoGroupedMoE(d_model=16, groups=2, experts_per_group=4, top_k=2, expert_ffn=8, bias_mode="proportional")
+    with pytest.raises(ValueError, match="bias_mode"):
+        VideoMoEArmSpec(name="BAD", short="bad", description="bad", arch_kind="gmoe", bias_mode="proportional")
+    sp_prop = _apply_arm_overrides(resolve_video_moe_arm("V3"), bias_mode="prop")
+    assert sp_prop.bias_mode == "prop" and sp_prop.bias_rate == pytest.approx(DEFAULT_PROP_BIAS_RATE)
+    a_prop = parse_args(["--train", "--arm", "V3", "--bias-mode", "prop"])
+    assert a_prop.bias_mode == "prop" and a_prop.bias_rate is None
+
+    # 6. #1147 [P1] #2/#3 + [P2] regressions:
+    # (a) A1 GMoE-FS breaks tied token scores by lowest expert ID (not frame-affinity order!) in spatial & prefix paths!
+    fs_tie = VideoGroupedMoE(
+        d_model=8, groups=1, experts_per_group=4, top_k=1, expert_ffn=4, shared_ffn=0,
+        frame_subset_m=2, bias_rate=0.0, frame_bias_rate=0.0, expert_backend="reference",
+    )
+    # Build probs_all [B=1, L=3 (R=1 prefix + T=1 * N_frame=2 spatial), G=1, N=4]:
+    # Spatial token 0 prefers exp 2 (0.8) so frame affinity is exp2 > exp0 -> unsorted cand_A=[2, 0]!
+    # Spatial token 1 and prefix token 0 BOTH tie exp0 == exp2 == 0.5 -> MUST choose lowest ID 0 (not 2)!
+    probs_tie = torch.tensor(
+        [[[[0.5, 0.0, 0.5, 0.0]], [[0.2, 0.0, 0.8, 0.0]], [[0.5, 0.0, 0.5, 0.0]]]],
+        dtype=torch.float32,
+    )
+    loc_tie, _, _, _, _, _ = fs_tie._route_frame_subset(probs_tie, B=1, T=1, N_frame=2, R=1)
+    assert int(loc_tie[0, 0, 0, 0].item()) == 0, f"Prefix tie chose {loc_tie[0, 0, 0, 0].item()} instead of 0!"
+    assert int(loc_tie[0, 1, 0, 0].item()) == 2, f"Un-tied spatial tok0 chose {loc_tie[0, 1, 0, 0].item()}!"
+    assert int(loc_tie[0, 2, 0, 0].item()) == 0, f"Spatial tie chose {loc_tie[0, 2, 0, 0].item()} instead of 0!"
+
+    # (b) Inline manifest quarantine with empty/renamed recording_key STILL drops blocked (dataset, video),
+    #     AND missing shard meta.json FAILS CLOSED (raises FileNotFoundError)!
+    import json as _json
+    import tempfile as _tf
+    with _tf.TemporaryDirectory(prefix="moe_q1147_") as td_q:
+        mp_inline = Path(td_q) / "inline_manifest.json"
+        mp_inline.write_text(
+            _json.dumps(
+                {
+                    "shards": [
+                        {
+                            "num_clips": 3,
+                            "clips": [
+                                {"clip_id": "safe_0", "dataset": "ytvis", "video": "safe_v", "recording_key": "ytvis:safe_v"},
+                                {"clip_id": "leak_empty_rk", "dataset": "mosev2", "video": "359003f8", "recording_key": ""},
+                                {"clip_id": "leak_renamed_rk", "dataset": "mosev2", "video": "359003f8", "recording_key": "archive:alternate"},
+                            ],
+                        }
+                    ]
+                }
+            )
+        )
+        class _InlineMockDS:
+            def __init__(self, cids: list[str], rks: list[str], dids: list[int], dnames: list[str]) -> None:
+                n = len(cids)
+                self.shard_ids = np.zeros(n, dtype=np.int32)
+                self.local_ids = np.arange(n, dtype=np.int32)
+                self.dataset_ids = np.asarray(dids, dtype=np.int32)
+                self.dataset_names = list(dnames)
+                self.sample_weights = np.ones(n, dtype=np.float32)
+                self.clip_ids = list(cids)
+                self.recording_keys = list(rks)
+
+            def __len__(self) -> int:
+                return int(len(self.shard_ids))
+
+        ds_inl = _InlineMockDS(
+            ["safe_0", "leak_empty_rk", "leak_renamed_rk"],
+            ["ytvis:safe_v", "", "archive:alternate"],
+            [0, 1, 1],
+            ["ytvis", "mosev2"],
+        )
+        q_inl = quarantine_vos_train_dataset(ds_inl, manifest_path=mp_inline)
+        assert q_inl["quarantined_clips"] == 2 and ds_inl.clip_ids == ["safe_0"]
+
+        mp_missing_meta = Path(td_q) / "missing_meta.json"
+        mp_missing_meta.write_text(_json.dumps({"shards": [{"path": "nonexistent_shard", "num_clips": 1}]}))
+        ds_miss = _InlineMockDS(["c0"], [""], [0], ["mosev2"])
+        with pytest.raises(FileNotFoundError):
+            quarantine_vos_train_dataset(ds_miss, manifest_path=mp_missing_meta)
+
+    # (c) `_fast_topk_indices` k-range validation & FP64 bias promotion; `update_lossfree_bias_eligible`
+    #     derives active_mask=None safely; `compute_fg_vs_bg_zero_expert_stats` respects snapshotted `token_zero_fracs`!
+    with pytest.raises(ValueError, match="out of range"):
+        _fast_topk_indices(torch.zeros(2, 4), 0)
+    with pytest.raises(ValueError, match="out of range"):
+        _fast_topk_indices(torch.zeros(2, 4), 5)
+    b_f64 = torch.tensor([0.0, 1e-12, 0.0, 0.0], dtype=torch.float64)
+    idx_f64 = _fast_topk_indices(torch.ones(1, 4, dtype=torch.float32), 1, bias=b_f64)
+    assert int(idx_f64[0, 0].item()) == 1, "FP64 bias lost sub-FP32 precision!"
+
+    be_zero = torch.zeros(1, 4)
+    update_lossfree_bias_eligible(
+        be_zero,
+        torch.zeros(1, 4, dtype=torch.int64),
+        torch.ones(1, 4, dtype=torch.int64),
+        rate=0.05,
+        active_mask=None,
+    )
+    assert float(be_zero.abs().max().item()) == 0.0
+
+    snap_tz = [torch.tensor([[[0.25, 0.75, 0.25, 0.75]]])]
+    tm_snap = torch.tensor([[[[[1.0, 0.0], [1.0, 0.0]]]]])  # left col FG (0.25), right col BG (0.75)
+    fg_bg_snap = compute_fg_vs_bg_zero_expert_stats(nn.Module(), tm_snap, token_zero_fracs=snap_tz)
+    assert fg_bg_snap["fg_zero_frac"] == pytest.approx(0.25, abs=1e-4)
+    assert fg_bg_snap["bg_zero_frac"] == pytest.approx(0.75, abs=1e-4)
+
+
+
+
+
 

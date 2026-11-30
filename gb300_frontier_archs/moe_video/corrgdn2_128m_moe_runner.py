@@ -45,15 +45,19 @@ import time
 from pathlib import Path
 from typing import Any, Iterator
 
+import numpy as np
 import torch
 import torch.nn as nn
 
 from second_opt.vos.models import RMSNorm2D, build_vos_model
 
 from gb300_frontier_archs.moe_video.corrgdn2_moe_ffn import (
+    DEFAULT_PROP_BIAS_RATE,
+    VALID_BIAS_MODES,
     VIDEO_MOE_ARMS,
     VideoGroupedMoE,
     VideoMoEArmSpec,
+    _validate_bias_mode,
     clear_all_moe_pending_counts,
     collect_moe_aux_loss,
     collect_moe_routing_stats,
@@ -251,11 +255,186 @@ def audit_moe_model_and_partition(
     }
 
 
-def run_dry_run_audit(arm_names: list[str], *, out_json: Path | None = None) -> list[dict[str, Any]]:
+def _apply_arm_overrides(
+    spec: VideoMoEArmSpec,
+    *,
+    norm_affine: bool | None = None,
+    bias_mode: str | None = None,
+    bias_rate: float | None = None,
+) -> VideoMoEArmSpec:
+    updates: dict[str, Any] = {}
+    if norm_affine is not None:
+        updates["norm_affine"] = bool(norm_affine)
+        updates["latent_norm_affine"] = bool(norm_affine)
+    if bias_mode is not None:
+        bm = _validate_bias_mode(bias_mode)
+        updates["bias_mode"] = bm
+        if bm == "prop" and bias_rate is None:
+            updates["bias_rate"] = DEFAULT_PROP_BIAS_RATE
+            updates["frame_bias_rate"] = DEFAULT_PROP_BIAS_RATE
+    if bias_rate is not None:
+        updates["bias_rate"] = float(bias_rate)
+        updates["frame_bias_rate"] = float(bias_rate)
+    return dataclasses.replace(spec, **updates) if updates else spec
+
+
+def quarantine_vos_train_dataset(
+    train_ds: Any,
+    *,
+    manifest_path: str | Path | None = None,
+    blocklist_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Hard cross-dataset eval-leakage quarantine (`#1100 [P0]`).
+
+    Completely DROPS every blocklisted clip (and any sibling-mask edges pointing to them!) from
+    `train_ds` BEFORE `DistributedVOSLoader` is constructed so blocked clips are NEVER sampled into
+    batches, MoE router counts, or aux loss. Re-scans and raises `RuntimeError` if ANY blocked clip
+    survives or if `len(train_ds) == 0`.
+    """
+    from gb300_frontier_archs.data_hygiene.cross_dataset_leak_quarantine import (
+        DEFAULT_BLOCKLIST,
+        is_blocked,
+        load_blocklist,
+    )
+
+    bl = load_blocklist(blocklist_path if blocklist_path is not None else DEFAULT_BLOCKLIST)
+    mp_raw = manifest_path if manifest_path is not None else getattr(train_ds, "manifest_path", None)
+    mp = Path(mp_raw) if mp_raw is not None else None
+
+    # #1147 [P1] #3: Mirror `VOSMemmapDataset` per shard (reading inline `clips` OR shard `meta.json`)
+    # and FAIL CLOSED if any manifest/shard metadata cannot be read — never fail open on empty/renamed `recording_key`!
+    manifest_blocked_cids: set[str] = set()
+    manifest_blocked_pos: set[int] = set()
+    manifest_total_clips = 0
+    if mp is not None:
+        if not mp.exists():
+            raise FileNotFoundError(f"Cross-dataset leak quarantine manifest not found: {mp}")
+        m_data = json.loads(mp.read_text())
+        if not isinstance(m_data, dict) or "shards" not in m_data:
+            raise ValueError(f"Cross-dataset leak quarantine malformed manifest (missing 'shards'): {mp}")
+        base_root = Path(m_data.get("cache_root", mp.parent))
+        for s_entry in m_data["shards"]:
+            n_c_raw = s_entry.get("num_clips")
+            if n_c_raw is not None and int(n_c_raw) <= 0:
+                continue
+            meta_clips = s_entry.get("clips")
+            if meta_clips is None:
+                if "path" not in s_entry:
+                    raise ValueError(f"Shard entry missing both inline 'clips' and 'path' in {mp}")
+                rel = Path(s_entry["path"])
+                s_dir = rel if rel.is_absolute() else (base_root / rel)
+                meta_path = s_dir / "meta.json"
+                if not meta_path.exists():
+                    raise FileNotFoundError(f"Cross-dataset leak quarantine missing shard meta.json: {meta_path}")
+                meta_clips = json.loads(meta_path.read_text())["clips"]
+            if n_c_raw is not None and len(meta_clips) != int(n_c_raw):
+                raise ValueError(
+                    f"Cross-dataset leak quarantine shard clip count mismatch: {len(meta_clips)} != {int(n_c_raw)}"
+                )
+            for cinfo in meta_clips:
+                g_pos = manifest_total_clips
+                manifest_total_clips += 1
+                c_ds = str(cinfo.get("dataset", ""))
+                c_vid = str(cinfo.get("video", ""))
+                c_rk = str(cinfo.get("recording_key", ""))
+                c_cid = str(cinfo.get("clip_id", ""))
+                if is_blocked(bl, c_ds, c_vid, c_rk, c_cid):
+                    manifest_blocked_pos.add(g_pos)
+                    if c_cid:
+                        manifest_blocked_cids.add(c_cid)
+
+    n_orig = int(len(train_ds))
+    use_pos_blocked = bool(mp is not None and manifest_total_clips == n_orig)
+
+    def _clip_is_blocked(idx: int, orig_pos: int | None = None) -> bool:
+        cid = str(train_ds.clip_ids[idx])
+        rk = str(train_ds.recording_keys[idx])
+        ds_id = int(train_ds.dataset_ids[idx])
+        ds_name = str(train_ds.dataset_names[ds_id]) if 0 <= ds_id < len(train_ds.dataset_names) else ""
+        vid = rk.split(":", 1)[1] if ":" in rk else ""
+        return (
+            (orig_pos is not None and orig_pos in manifest_blocked_pos)
+            or (cid in manifest_blocked_cids)
+            or is_blocked(bl, ds_name, vid, rk, cid)
+        )
+
+    dropped_indices: set[int] = set()
+    dropped_cids: list[str] = []
+    for i in range(n_orig):
+        if _clip_is_blocked(i, i if use_pos_blocked else None):
+            dropped_indices.add(i)
+            dropped_cids.append(str(train_ds.clip_ids[i]))
+
+    keep_idx = [i for i in range(n_orig) if i not in dropped_indices]
+    if dropped_indices:
+        if not keep_idx:
+            raise RuntimeError("Cross-dataset leak quarantine dropped 100% of training clips!")
+        keep_arr = np.asarray(keep_idx, dtype=np.int64)
+        train_ds.shard_ids = train_ds.shard_ids[keep_arr]
+        train_ds.local_ids = train_ds.local_ids[keep_arr]
+        train_ds.dataset_ids = train_ds.dataset_ids[keep_arr]
+        train_ds.sample_weights = train_ds.sample_weights[keep_arr]
+        train_ds.clip_ids = [train_ds.clip_ids[i] for i in keep_idx]
+        train_ds.recording_keys = [train_ds.recording_keys[i] for i in keep_idx]
+        if hasattr(train_ds, "_sib_offsets") and hasattr(train_ds, "_sib_indices"):
+            old_to_new = {old_i: new_i for new_i, old_i in enumerate(keep_idx)}
+            old_offs = train_ds._sib_offsets
+            old_sibs = train_ds._sib_indices
+            new_offs = np.zeros((len(keep_idx) + 1,), dtype=np.int32)
+            new_sibs: list[int] = []
+            n_with = 0
+            for new_i, old_i in enumerate(keep_idx):
+                new_offs[new_i] = len(new_sibs)
+                lo, hi = int(old_offs[old_i]), int(old_offs[old_i + 1])
+                kept_s = [
+                    old_to_new[int(old_sibs[pos])]
+                    for pos in range(lo, hi)
+                    if int(old_sibs[pos]) in old_to_new
+                ]
+                if kept_s:
+                    n_with += 1
+                    new_sibs.extend(kept_s)
+            new_offs[len(keep_idx)] = len(new_sibs)
+            train_ds._sib_offsets = new_offs
+            train_ds._sib_indices = np.asarray(new_sibs, dtype=np.int32)
+            train_ds._num_clips_with_siblings = n_with
+
+    # Hard post-condition verification: ZERO blocked clips may remain!
+    n_rem = int(len(train_ds))
+    if n_rem <= 0:
+        raise RuntimeError("Training dataset is empty after cross-dataset leak quarantine!")
+    for i in range(n_rem):
+        if _clip_is_blocked(i, keep_idx[i] if use_pos_blocked else None):
+            raise RuntimeError(
+                f"Quarantine invariant violation: blocked clip {train_ds.clip_ids[i]!r} survived filtering!"
+            )
+
+    return {
+        "manifest": str(mp) if mp is not None else None,
+        "orig_clips": n_orig,
+        "quarantined_clips": len(dropped_indices),
+        "remaining_clips": n_rem,
+        "dropped_clip_ids": dropped_cids,
+    }
+
+
+def run_dry_run_audit(
+    arm_names: list[str],
+    *,
+    norm_affine: bool | None = None,
+    bias_mode: str | None = None,
+    bias_rate: float | None = None,
+    out_json: Path | None = None,
+) -> list[dict[str, Any]]:
     """Run `$0` meta-device audit across requested arms and print summary table."""
     reports: list[dict[str, Any]] = []
     for raw_name in arm_names:
-        spec = resolve_video_moe_arm(raw_name)
+        spec = _apply_arm_overrides(
+            resolve_video_moe_arm(raw_name),
+            norm_affine=norm_affine,
+            bias_mode=bias_mode,
+            bias_rate=bias_rate,
+        )
         model, _ = build_corrgdn2_128m_moe_model(spec, img_size=512, device="meta", use_ptr_dist_bank=False)
         rep = audit_moe_model_and_partition(model, spec, check_spec_budget=True)
         reports.append(rep)
@@ -475,11 +654,16 @@ def run_smoke_test(
     batch_size: int = 1,
     expert_momentum_bf16: bool = False,
     norm_affine: bool | None = None,
+    bias_mode: str | None = None,
+    bias_rate: float | None = None,
 ) -> dict[str, Any]:
     """Run an end-to-end multi-step training smoke verifying loss, grads, routing, & bias updates."""
-    spec = resolve_video_moe_arm(arm_name)
-    if norm_affine is not None:
-        spec = dataclasses.replace(spec, norm_affine=bool(norm_affine), latent_norm_affine=bool(norm_affine))
+    spec = _apply_arm_overrides(
+        resolve_video_moe_arm(arm_name),
+        norm_affine=norm_affine,
+        bias_mode=bias_mode,
+        bias_rate=bias_rate,
+    )
     dev = torch.device(device)
     torch.manual_seed(42)
 
@@ -490,6 +674,8 @@ def run_smoke_test(
         use_ptr_dist_bank=False,
         expert_backend="reference" if dev.type == "cpu" else "auto",
     )
+    if dev.type == "cuda" and hasattr(model, "enable_channels_last_conv"):
+        model.enable_channels_last_conv()
     audit = audit_moe_model_and_partition(model, spec, check_spec_budget=True)
 
     opt = create_moe_vos_optimizer(
@@ -608,6 +794,9 @@ def run_stage2_svos_train(
     expert_momentum_bf16: bool = True,
     expert_load_damping_power: float = 0.0,
     norm_affine: bool | None = None,
+    bias_mode: str | None = None,
+    bias_rate: float | None = None,
+    prewarm_steps: int = 2,
     a3_eval_sticky_ks: tuple[int, ...] = (1, 4, 8),
     a3_eval_static_taus: tuple[float, ...] = (0.0,),
     run_eval_v3: bool = True,
@@ -654,12 +843,13 @@ def run_stage2_svos_train(
     from gb300_frontier_archs.transfer_ablations.recipes import DEFAULT_TRAIN_MANIFEST
     from gb300_frontier_archs.transfer_ablations.schedules import SCHEDULE_PRESETS, compute_lr_scale
 
-    spec = resolve_video_moe_arm(arm_name)
-    if norm_affine is not None:
-        spec = dataclasses.replace(spec, norm_affine=bool(norm_affine), latent_norm_affine=bool(norm_affine))
+    spec = _apply_arm_overrides(
+        resolve_video_moe_arm(arm_name),
+        norm_affine=norm_affine,
+        bias_mode=bias_mode,
+        bias_rate=bias_rate,
+    )
     ptr_flag = spec.use_ptr_dist_bank if use_ptr_dist_bank is None else bool(use_ptr_dist_bank)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
 
     run_ts = int(time.time())
     run_scratch = out_dir / f"tmp_{spec.short}_{opt_mode}_s{seed}_{run_ts}"
@@ -667,46 +857,97 @@ def run_stage2_svos_train(
     prefetcher = None
 
     try:
-        model, patch_info = build_corrgdn2_128m_moe_model(
-            spec,
-            img_size=512,
-            device=dev,
-            use_ptr_dist_bank=ptr_flag,
-            expert_backend="auto",
-        )
-        audit = audit_moe_model_and_partition(model, spec, check_spec_budget=(not ptr_flag))
+        # #1100 [P0]: Build & strictly quarantine train_ds BEFORE creating loader/prefetcher (drops all
+        # blocklisted eval-overlap clips & sibling edges so they can NEVER enter batches/routers/aux loss!).
+        train_ds = VOSMemmapDataset(DEFAULT_TRAIN_MANIFEST, load_siblings=True)
+        quarantine_info = quarantine_vos_train_dataset(train_ds, manifest_path=DEFAULT_TRAIN_MANIFEST)
 
         est_total_steps = max_steps if max_steps is not None else max(100, int(round(budget_s / 0.145)))
         mlp_wd = _compute_horizon_mlp_wd(est_total_steps)
-        opt = create_moe_vos_optimizer(
-            model,
-            expert_opt_mode=opt_mode,
-            mlp_wd=mlp_wd,
-            expert_momentum_dtype=torch.bfloat16 if expert_momentum_bf16 else torch.float32,
-            expert_load_damping_power=expert_load_damping_power,
-            expert_use_cudagraph=True,
-        )
-        opt.set_profile_timings(False)
-        # Note: apply_scale=True on FusedGPUZClip when expert_opt is standard AdamW (doesn't read clip_scale_ptr);
-        # zero-sync fused clip_scale_ptr when expert_opt is BatchedExpertNorMuon!
-        use_fused_zclip_ptr = isinstance(opt.expert_opt, BatchedExpertNorMuon) or opt.expert_opt is None
-        zclip = FusedGPUZClip(
-            dev,
-            zmax=2.5,
-            max_norm=1.0,
-            apply_scale=(not use_fused_zclip_ptr),
-            guard_nonfinite=True,
-        )
-        if use_fused_zclip_ptr:
-            # #903 [P1] #2: Bind clip_scale on BOTH base_opt (via helper) AND expert_opt (via hybrid setter)!
-            attach_clip_scale_to_optimizer(opt.base_opt, zclip)
-            opt.set_fused_clip_scale(zclip.clip_scale)
-        ema = build_gen9_hexa_ema_swa(model, preset="gen9_cd10")
         base_criterion = VOSLoss(loss_version="v2")
         criterion = VOSLossGen9V2(base_criterion, device=dev).to(dev)
         sched_cfg = SCHEDULE_PRESETS.get("cos_wsd_30_d2z", next(iter(SCHEDULE_PRESETS.values())))
 
-        train_ds = VOSMemmapDataset(DEFAULT_TRAIN_MANIFEST, load_siblings=True)
+        def _build_fresh_train_state() -> tuple[nn.Module, dict[str, Any], dict[str, Any], HybridMoEVOSOptimizer, FusedGPUZClip, Any]:
+            torch.manual_seed(seed)
+            torch.cuda.manual_seed_all(seed)
+            m, p_info = build_corrgdn2_128m_moe_model(
+                spec,
+                img_size=512,
+                device=dev,
+                use_ptr_dist_bank=ptr_flag,
+                expert_backend="auto",
+            )
+            # #1075/#1076: Eliminate ~5.1 ms/step NCHW<->NHWC conv transposes in stems/decoders/corr subtrees!
+            if hasattr(m, "enable_channels_last_conv"):
+                m.enable_channels_last_conv()
+            aud = audit_moe_model_and_partition(m, spec, check_spec_budget=(not ptr_flag))
+            o = create_moe_vos_optimizer(
+                m,
+                expert_opt_mode=opt_mode,
+                mlp_wd=mlp_wd,
+                expert_momentum_dtype=torch.bfloat16 if expert_momentum_bf16 else torch.float32,
+                expert_load_damping_power=expert_load_damping_power,
+                expert_use_cudagraph=True,
+            )
+            o.set_profile_timings(False)
+            # Note: apply_scale=True on FusedGPUZClip when expert_opt is standard AdamW (doesn't read clip_scale_ptr);
+            # zero-sync fused clip_scale_ptr when expert_opt is BatchedExpertNorMuon!
+            use_ptr = isinstance(o.expert_opt, BatchedExpertNorMuon) or o.expert_opt is None
+            zc = FusedGPUZClip(
+                dev,
+                zmax=2.5,
+                max_norm=1.0,
+                apply_scale=(not use_ptr),
+                guard_nonfinite=True,
+            )
+            if use_ptr:
+                # #903 [P1] #2: Bind clip_scale on BOTH base_opt (via helper) AND expert_opt (via hybrid setter)!
+                attach_clip_scale_to_optimizer(o.base_opt, zc)
+                o.set_fused_clip_scale(zc.clip_scale)
+            em = build_gen9_hexa_ema_swa(m, preset="gen9_cd10")
+            return m, p_info, aud, o, zc, em
+
+        # #1100 [P1] #1: Prewarm Triton JIT / autotune / cuDNN kernels on disposable state BEFORE starting
+        # the 180s iso-time clock, then rebuild clean identical-seed model/opt/zclip/ema/loader!
+        # #1100/#1147 [P1] #1: Disposable prewarm inside its own lexical scope so ZERO warmup locals
+        # (`w_out`, `w_tloss`, `w_loss`, autograd graph, or warmup params/grads) can leak into the 180s run!
+        if int(prewarm_steps) > 0:
+            def _run_disposable_prewarm() -> None:
+                w_model, _, _, w_opt, w_zclip, w_ema = _build_fresh_train_state()
+                w_model.train()
+                syn_frames = torch.randn(4, 8, 3, 512, 512, device=dev, dtype=torch.bfloat16)
+                syn_prompt = torch.zeros(4, 1, 512, 512, device=dev, dtype=torch.float32)
+                syn_prompt[:, :, 128:384, 128:384] = 1.0
+                syn_target = syn_prompt.unsqueeze(1).expand(4, 8, 1, 512, 512).contiguous()
+                syn_ignore = torch.zeros(4, 8, 1, 512, 512, device=dev, dtype=torch.bool)
+                for w_st in range(1, int(prewarm_steps) + 1):
+                    w_opt.zero_grad(set_to_none=True)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        w_out = w_model(syn_frames, syn_prompt, return_aux=True)
+                        w_tloss, _ = criterion(
+                            w_out["mask_logits"],
+                            syn_target,
+                            occ_logits=w_out.get("occ_logits"),
+                            aux_mask_logits=w_out.get("aux_mask_logits"),
+                            # #1147 [P2]: Exercise BOTH ignore_pixel_mask=bool (step 1) & None (step 2)
+                            # so `g9_flicker_fwd_r3_ig1` also prewarms before `t_start`!
+                            ignore_pixel_mask=(syn_ignore if w_st == 1 else None),
+                            return_metrics=False,
+                        )
+                        w_loss = w_tloss + collect_moe_aux_loss(w_model, device=dev)
+                    w_loss.backward()
+                    _ = w_zclip.clip(w_model.parameters())
+                    w_opt.update_expert_load_counts(w_model)
+                    _ = w_opt.step_async(ema=w_ema, ema_step=w_st, ema_progress=0.0)()
+                    update_all_moe_biases(w_model, ddp_all_reduce=False)
+                torch.cuda.synchronize(dev)
+
+            _run_disposable_prewarm()
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        model, patch_info, audit, opt, zclip, ema = _build_fresh_train_state()
         train_loader = DistributedVOSLoader(train_ds, batch_size=4, rank=0, world_size=1, seed=seed)
         prefetcher = R14VOSBatchPrefetcher(
             train_loader,
@@ -715,12 +956,15 @@ def run_stage2_svos_train(
         )
 
         model.train()
+        torch.cuda.synchronize(dev)
         t_start = time.perf_counter()
         step = 0
         skipped_nonfinite = 0
         consec_nonfinite = 0
         step_times_ms: list[float] = []
         last_fg_bg: dict[str, float] | None = None
+        last_target_masks: torch.Tensor | None = None
+        last_token_zero_fracs: list[torch.Tensor | None] | None = None
         sched_grid = 1000
 
         while True:
@@ -781,12 +1025,22 @@ def run_stage2_svos_train(
             _ = resolve()
             update_all_moe_biases(model, ddp_all_reduce=False)
             step_times_ms.append((time.perf_counter() - t0) * 1000.0)
-
-            if spec.num_zero_experts > 0 and (step % 100 == 0 or progress >= 0.99):
-                last_fg_bg = compute_fg_vs_bg_zero_expert_stats(model, batch.target_masks)
+            if spec.num_zero_experts > 0:
+                # Retain GPU tensor refs ONLY (0 D2H syncs inside the timed 180s loop, #1100 [P1] #1;
+                # snapshot detached `last_token_zero_frac` on finite steps ONLY, #1134/#1147 [P2]!)
+                last_target_masks = batch.target_masks
+                last_token_zero_fracs = [
+                    (tz.detach() if isinstance(tz, torch.Tensor) else None)
+                    for _bi, moe_m in iter_moe_ffn_modules(model)
+                    for tz in (getattr(moe_m, "last_token_zero_frac", None),)
+                ]
 
         torch.cuda.synchronize(dev)
         train_wall_s = time.perf_counter() - t_start
+        if spec.num_zero_experts > 0 and last_target_masks is not None:
+            last_fg_bg = compute_fg_vs_bg_zero_expert_stats(
+                model, last_target_masks, token_zero_fracs=last_token_zero_fracs
+            )
         routing_stats = collect_moe_routing_stats(model)
 
         # Dual-Val evaluation on live weights + ALL Hexa EMA/SWA/blend shadows (#909 [P1] #7)
@@ -888,8 +1142,11 @@ def run_stage2_svos_train(
             "arm": spec.name,
             "short": spec.short,
             "opt_mode": opt_mode,
+            "bias_mode": spec.bias_mode,
+            "bias_rate": spec.bias_rate,
             "seed": seed,
             "use_ptr_dist_bank": ptr_flag,
+            "leak_quarantine": quarantine_info,
             "steps": step,
             "skipped_nonfinite_steps": skipped_nonfinite,
             "train_wall_s": round(train_wall_s, 2),
@@ -964,6 +1221,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Enable learnable inner/latent RMSNorm gain (default False per #1009 to lock z̃_g RMS at sqrt(G)).",
     )
+    p.add_argument(
+        "--bias-mode",
+        type=str,
+        default="sign",
+        choices=VALID_BIAS_MODES,
+        help="Loss-free bias controller: 'sign' (DeepSeek-V3 default) or 'prop' (LongCat-Flash arXiv:2509.01322 #1098).",
+    )
+    p.add_argument(
+        "--bias-rate",
+        type=float,
+        default=None,
+        help="Override loss-free bias update rate (defaults to spec u for 'sign', 0.01 for 'prop').",
+    )
+    p.add_argument("--prewarm-steps", type=int, default=2, help="Disposable prewarm steps before iso-time clock.")
     p.add_argument("--expert-load-damping", type=float, default=0.0)
     p.add_argument("--a3-eval-sticky-k", type=str, default="1,4,8")
     p.add_argument("--a3-eval-static-tau", type=str, default="0.0")
@@ -979,7 +1250,13 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.dry_run:
         arms = list(VIDEO_MOE_ARMS.keys()) if args.arm.lower() == "all" else [a.strip() for a in args.arm.split(",")]
-        run_dry_run_audit(arms, out_json=out_json)
+        run_dry_run_audit(
+            arms,
+            norm_affine=args.norm_affine,
+            bias_mode=args.bias_mode,
+            bias_rate=args.bias_rate,
+            out_json=out_json,
+        )
         return
 
     if args.bench_opt:
@@ -996,6 +1273,8 @@ def main(argv: list[str] | None = None) -> None:
             img_size=args.smoke_img_size,
             expert_momentum_bf16=args.expert_momentum_bf16,
             norm_affine=args.norm_affine,
+            bias_mode=args.bias_mode,
+            bias_rate=args.bias_rate,
         )
         print(json.dumps(res, indent=2, default=str))
         if out_json is not None:
@@ -1021,6 +1300,9 @@ def main(argv: list[str] | None = None) -> None:
             expert_momentum_bf16=args.expert_momentum_bf16,
             expert_load_damping_power=args.expert_load_damping,
             norm_affine=args.norm_affine,
+            bias_mode=args.bias_mode,
+            bias_rate=args.bias_rate,
+            prewarm_steps=args.prewarm_steps,
             a3_eval_sticky_ks=sticky_ks,
             a3_eval_static_taus=static_taus,
             run_eval_v3=(not args.skip_eval_v3),
@@ -1032,7 +1314,13 @@ def main(argv: list[str] | None = None) -> None:
 
     # Default to dry-run if no mode flag was specified
     arms = list(VIDEO_MOE_ARMS.keys()) if args.arm.lower() == "all" else [a.strip() for a in args.arm.split(",")]
-    run_dry_run_audit(arms, out_json=out_json)
+    run_dry_run_audit(
+        arms,
+        norm_affine=args.norm_affine,
+        bias_mode=args.bias_mode,
+        bias_rate=args.bias_rate,
+        out_json=out_json,
+    )
 
 
 if __name__ == "__main__":
