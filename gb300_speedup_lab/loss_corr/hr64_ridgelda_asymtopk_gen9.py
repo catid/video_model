@@ -46,6 +46,15 @@ import torch.nn.functional as F
 
 from second_opt.vos import attention_3d as a3d
 from second_opt.vos.models import _drop_path, _dual_area_max_prompt
+from gb300_speedup_lab.fp8_trunk.fa3d_fused_fp8_sdpa import (
+    DEFAULT_S15_HEADROOMS,
+    _s15_get_or_init_ring,
+)
+from gb300_speedup_lab.loss_corr.s15b_asymkv_topk_sdpa import (
+    asymkv_topk_bf16_qkv_prep,
+    can_use_s15_asymkv_topk_on_fa3d,
+    s15_asymkv_topk_qkv_prep_fp8_sdpa,
+)
 
 try:
     import triton
@@ -63,7 +72,7 @@ except Exception:  # pragma: no cover
 # =============================================================================
 
 ASYMKV_TOPK_FP8_SDPA_QLS: frozenset[int] = frozenset({8200, 12808, 16392})
-ASYMKV_TOPK_FP8_SDPA_KVLS: frozenset[int] = frozenset({2824, 3272, 4408, 4872, 5080})
+ASYMKV_TOPK_FP8_SDPA_KVLS: frozenset[int] = frozenset({2824, 3272, 4408, 4872, 5080, 5832})
 
 _TRITON_CK_CACHE: dict[tuple[Any, ...], tuple[Any, Any, Any]] = {}
 
@@ -96,14 +105,26 @@ def _fast_triton_launch(
     **kwargs: Any,
 ) -> None:
     """Fast `CompiledKernel.run` launch bypassing Triton Python launcher overhead when no hooks are active."""
-    if _has_triton_hooks() or torch.compiler.is_compiling():
+    if (
+        _has_triton_hooks()
+        or torch.compiler.is_compiling()
+        or any(isinstance(a, int) and not isinstance(a, bool) and a == 1 for a in args)
+    ):
         kernel[grid](*args, **kwargs)
         return
-    # Guard Triton specialization invariants (tensor dtype + 16-byte pointer alignment + int == 1 / % 16 divisibility)!
+    # Guard Triton 3.9 specialization invariants (tensor dtype + 16B alignment + int == 1 / %16 / i32-range)!
     spec_sig = tuple(
-        (a.dtype, a.data_ptr() % 16 == 0)
+        (a.dtype, (a.data_ptr() & 15) == 0)
         if isinstance(a, torch.Tensor)
-        else ((a == 1, a % 16 == 0) if isinstance(a, int) and not isinstance(a, bool) else None)
+        else (
+            ("bool",)
+            if isinstance(a, bool)
+            else (
+                ("int", a == 1, (a & 15) == 0, -2147483648 <= a <= 2147483647)
+                if isinstance(a, int)
+                else type(a)
+            )
+        )
         for a in args
     )
     full_key = (ckey, spec_sig)
@@ -170,7 +191,7 @@ class HR64AsymTopKConfig:
     min_ridge_lambda: float = 1e-3
     init_tau: float = 12.0
     fuse_hidden: int = 32
-    inject_occ_residual: bool = True
+    inject_occ_residual: bool = False
     # AsymKV-TopK settings
     enable_asymkv_topk: bool = True
     topk_layers: tuple[int, ...] = (6, 7)
@@ -1594,6 +1615,7 @@ def hr64_ridgelda_match_core(
     tau: torch.Tensor | float,
     k_neg: int = 8,
     use_bf16_tc_bmm: bool = False,
+    compute_stats: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Differentiable closed-form `64×64` Ridge-LDA + `4-FG / 8-Neg` global matcher (FP32/FP64 safe!).
 
@@ -1751,6 +1773,15 @@ def hr64_ridgelda_match_core(
     log_p = F.log_softmax(s_lda * tau_t, dim=-1)  # (B, T, N8) — 0*log(0) NaN-proof!
     p_norm_64 = log_p.exp()  # (B, T, N8)
 
+    # Stack in channels-last `(B, T, H8, W8, 6)` and return zero-copy `(B, T, 6, H8, W8)` view!
+    maps_6 = (
+        torch.stack([s_lda, s_fg_max, s_fg_mean, s_neg_max, margin_64, p_norm_64], dim=-1)
+        .reshape(B, T, H8, W8, 6)
+        .permute(0, 1, 4, 2, 3)
+    )
+    if not compute_stats:
+        return maps_6, maps_6.new_zeros((B, T, 4))
+
     # 5. Four calibrated OccHead-v2 summary stats: [max(s_lda), p99(s_lda), max(margin_64), norm_entropy(p_norm_64)]
     max_s_lda = s_lda.amax(dim=-1)  # (B, T)
     k99 = max(1, min(N8, int(round(0.01 * float(N8)))))
@@ -1758,13 +1789,6 @@ def hr64_ridgelda_match_core(
     max_margin = margin_64.amax(dim=-1)  # (B, T)
     log_n = math.log(max(2, N8))
     norm_ent = (-(p_norm_64 * log_p).sum(dim=-1) / log_n).clamp(0.0, 1.0)  # (B, T)
-
-    # Stack in channels-last `(B, T, H8, W8, 6)` and return zero-copy `(B, T, 6, H8, W8)` view!
-    maps_6 = (
-        torch.stack([s_lda, s_fg_max, s_fg_mean, s_neg_max, margin_64, p_norm_64], dim=-1)
-        .reshape(B, T, H8, W8, 6)
-        .permute(0, 1, 4, 2, 3)
-    )
     stats_4 = torch.stack([max_s_lda, p99_s_lda, max_margin, norm_ent], dim=-1)  # (B, T, 4)
     return maps_6, stats_4
 
@@ -1799,7 +1823,7 @@ class HR64RidgeLDAMatcher(nn.Module):
         min_ridge_lambda: float = 1e-3,
         init_tau: float = 12.0,
         fuse_hidden: int = 32,
-        inject_occ_residual: bool = True,
+        inject_occ_residual: bool = False,
     ) -> None:
         super().__init__()
         self.c4 = int(c4)
@@ -1877,6 +1901,7 @@ class HR64RidgeLDAMatcher(nn.Module):
             tau=self.effective_tau(),
             k_neg=self.k_neg,
             use_bf16_tc_bmm=(f_64.is_cuda and out_dt == torch.bfloat16),
+            compute_stats=bool(self.inject_occ_residual),
         )
         # Zero-transpose channels-last pad 6 -> 8 channels so fuse runs 100% on Blackwell BF16 Tensor Cores!
         maps_bt_6_cl = maps_6.permute(0, 1, 3, 4, 2).reshape(B * T, H8, W8, 6).to(dtype=out_dt)
@@ -1997,7 +2022,7 @@ def forward_fa3d_asymkv_topk(
     k = k_flat.view(B, L_kv, attn.n_kv_heads, attn.head_dim)
     v = v_flat.view(B, L_kv, attn.n_kv_heads, attn.head_dim)
 
-    # 2. Fused QK-RMSNorm + exact 3D-RoPE -> direct BHLD layout for Q and K!
+    # 2. Fetch 3D-RoPE tables once + normalize `v0_resid` (partial `L_v0 == L_base` handled natively in-kernel!)
     q_cos: torch.Tensor | None = None
     q_sin: torch.Tensor | None = None
     k_base_cos: torch.Tensor | None = None
@@ -2006,6 +2031,92 @@ def forward_fa3d_asymkv_topk(
         q_cos, q_sin = attn._get_rope(thw, x_flat.device, t_offset=0)
         k_base_cos, k_base_sin = attn._get_asym_kv_rope(thw, x_flat.device, stride=s, t_offset=0)
 
+    v0_eff: torch.Tensor | None = None
+    if v0_resid is not None:
+        L_v0 = int(v0_resid.shape[1])
+        if L_v0 in (L_kv, L_base):
+            v0_eff = v0_resid
+        elif L_v0 == L_q:
+            v0_flat = v0_resid.reshape(B, L_q, attn.n_kv_heads * attn.head_dim)
+            v0_eff = asymkv_topk_pool_gather(
+                v0_flat, topk_idx, thw, n_prefix_tokens=R, stride=s, unique_indices=True
+            ).view(B, L_kv, attn.n_kv_heads, attn.head_dim)
+
+    causal_flag = (attn.is_causal if is_causal is None else bool(is_causal)) and (attn_mask is None) and (L_q == L_kv)
+
+    # 3a. Fast Path 1: `S15b` 1-Pass Delayed-Amax FP8 SDPA (ZERO BF16 Q/K/V round-trips, native partial-L_v0!)
+    if can_use_s15_asymkv_topk_on_fa3d(
+        attn, q, k, v, v0_resid=v0_eff, l_base=L_base, attn_mask=attn_mask, is_causal=causal_flag
+    ):
+        use_delayed = bool(getattr(attn, "_s15_use_delayed_amax", True))
+        ring = _s15_get_or_init_ring(attn, q.device) if use_delayed else None
+        s15_res = s15_asymkv_topk_qkv_prep_fp8_sdpa(
+            q,
+            k,
+            v,
+            q_norm_w=attn.q_norm_w if attn.use_qk_norm else None,
+            k_norm_w=attn.k_norm_w if attn.use_qk_norm else None,
+            cos_q=q_cos,
+            sin_q=q_sin,
+            cos_k_base=k_base_cos,
+            sin_k_base=k_base_sin,
+            topk_idx=topk_idx,
+            v0_resid=v0_eff,
+            v_resid_lambda=v_resid_lambda,
+            amax_ring=ring,
+            eps=float(attn.rms_norm_eps),
+            ds_scale_coef=float(getattr(attn, "_s15_ds_scale_coef", 0.25)),
+            n_prefix_tokens=R,
+            l_base=L_base,
+            hw=HW,
+            out_bhld=bool(getattr(attn, "_prefer_bhld_prep", False)),
+            return_kv=return_kv,
+            use_delayed_amax=use_delayed,
+            headrooms=tuple(getattr(attn, "_s15_headrooms", DEFAULT_S15_HEADROOMS)),
+        )
+        if return_kv:
+            attn_out, kv_ret = s15_res
+        else:
+            attn_out, kv_ret = s15_res, None
+        out = attn._run_out_proj(attn_out, B, L_q, bhld_wo_fn=bhld_wo_fn)
+        if return_kv:
+            assert kv_ret is not None
+            return out, kv_ret
+        return out
+
+    # 3b. Fast Path 2: 1-Pass Fused BF16/FP32 QKV-Prep -> `BHLD` (`384²`, Step-90% BF16 Cooldown, `eval()`, CPU!)
+    if attn.n_heads == attn.n_kv_heads and (attn.head_dim % 2 == 0) and (attn.head_dim <= 256):
+        q_bhld, k_bhld, v_bhld = asymkv_topk_bf16_qkv_prep(
+            q,
+            k,
+            v,
+            q_norm_w=attn.q_norm_w if attn.use_qk_norm else None,
+            k_norm_w=attn.k_norm_w if attn.use_qk_norm else None,
+            cos_q=q_cos,
+            sin_q=q_sin,
+            cos_k_base=k_base_cos,
+            sin_k_base=k_base_sin,
+            topk_idx=topk_idx,
+            v0_resid=v0_eff,
+            v_resid_lambda=v_resid_lambda,
+            eps=float(attn.rms_norm_eps),
+            n_prefix_tokens=R,
+            l_base=L_base,
+            hw=HW,
+        )
+        attn_out = attn._run_sdpa(
+            q_bhld,
+            k_bhld,
+            v_bhld,
+            attn_mask=attn_mask,
+            is_causal=causal_flag,
+        )
+        out = attn._run_out_proj(attn_out, B, L_q, bhld_wo_fn=bhld_wo_fn)
+        if return_kv:
+            return out, (k_bhld.transpose(1, 2), v_bhld.transpose(1, 2))
+        return out
+
+    # 3c. General GQA / D>256 fallback (separate Q/K norm+rope + eager v0_resid)
     q_bhld = asymkv_topk_k_norm_rope(
         q,
         k_norm_w=attn.q_norm_w if attn.use_qk_norm else None,
@@ -2033,28 +2144,20 @@ def forward_fa3d_asymkv_topk(
         eps=attn.rms_norm_eps,
     )
 
-    # 3. ResFormer v0_resid handling (supports v0_resid of length L_kv, L_base, OR L_q cleanly!)
-    if v0_resid is not None:
-        L_v0 = int(v0_resid.shape[1])
-        if L_v0 == L_kv:
-            v = attn._apply_v0_resid(v, v0_resid, v_resid_lambda)
-        elif L_v0 == L_q:
-            v0_flat = v0_resid.reshape(B, L_q, attn.n_kv_heads * attn.head_dim)
-            v0_kv = asymkv_topk_pool_gather(v0_flat, topk_idx, thw, n_prefix_tokens=R, stride=s, unique_indices=True)
-            v = attn._apply_v0_resid(v, v0_kv.view(B, L_kv, attn.n_kv_heads, attn.head_dim), v_resid_lambda)
-        elif L_v0 == L_base:
-            v_base = attn._apply_v0_resid(v[:, :L_base], v0_resid, v_resid_lambda)
+    if v0_eff is not None:
+        if int(v0_eff.shape[1]) == L_kv:
+            v = attn._apply_v0_resid(v, v0_eff, v_resid_lambda)
+        else:
+            v_base = attn._apply_v0_resid(v[:, :L_base], v0_eff, v_resid_lambda)
             v = torch.cat((v_base, v[:, L_base:]), dim=1)
     v_bhld = v.transpose(1, 2).contiguous()
 
-    # 4. SDPA (natively hits S15b cuDNN FP8 SDPA when enabled & whitelisted!) + zero-copy BHLD wo!
-    causal_flag = attn.is_causal if is_causal is None else bool(is_causal)
     attn_out = attn._run_sdpa(
         q_bhld,
         k_bhld,
         v_bhld,
         attn_mask=attn_mask,
-        is_causal=causal_flag and attn_mask is None and (L_q == L_kv),
+        is_causal=causal_flag,
     )
     out = attn._run_out_proj(attn_out, B, L_q, bhld_wo_fn=bhld_wo_fn)
     if return_kv:
@@ -2112,6 +2215,10 @@ def enable_asymkv_topk_fp8_sdpa_whitelist(
                 cur_kv = getattr(mixer, "_fp8_sdpa_static_kv_ls", a3d.STATIC_FP8_SDPA_ASYM_KV_LS)
                 mixer._fp8_sdpa_static_ls = frozenset(cur_q) | frozenset(extra_q_ls)
                 mixer._fp8_sdpa_static_kv_ls = frozenset(cur_kv) | frozenset(extra_kv_ls)
+                if hasattr(mixer, "_s15_static_ls"):
+                    mixer._s15_static_ls = frozenset(mixer._s15_static_ls) | frozenset(extra_q_ls)
+                if hasattr(mixer, "_s15_static_kv_ls"):
+                    mixer._s15_static_kv_ls = frozenset(mixer._s15_static_kv_ls) | frozenset(extra_kv_ls)
                 updated.append(int(idx))
     return updated
 
@@ -2249,11 +2356,14 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
                 state_bus["p_mid"] = None
                 state_bus["fg_bg_margin"] = None
                 if p_mid is not None and mrg is not None:
-                    tk_idx, _ = select_asymkv_topk_indices(
-                        p_mid, mrg, k_512=c.k_512, k_640=c.k_640, margin_weight=c.margin_weight
-                    )
-                    state_bus["topk_idx"] = tk_idx
-                    state_bus["topk_thw"] = (int(p_mid.shape[1]), int(p_mid.shape[-2]), int(p_mid.shape[-1]))
+                    t_cur = int(p_mid.shape[1])
+                    hp_cur, wp_cur = int(p_mid.shape[-2]), int(p_mid.shape[-1])
+                    if t_cur > 1 and min(hp_cur, wp_cur) >= int(c.asym_kv_min_hw):
+                        tk_idx, _ = select_asymkv_topk_indices(
+                            p_mid, mrg, k_512=c.k_512, k_640=c.k_640, margin_weight=c.margin_weight
+                        )
+                        state_bus["topk_idx"] = tk_idx
+                        state_bus["topk_thw"] = (t_cur, hp_cur, wp_cur)
                 return res
 
             mid_orig.forward = _wrapped_mid_fwd
@@ -2274,6 +2384,8 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
                 saved["fp8_ls_backup"][int(layer_i)] = (
                     getattr(mixer, "_fp8_sdpa_static_ls", a3d.STATIC_FP8_SDPA_TRAIN_LS),
                     getattr(mixer, "_fp8_sdpa_static_kv_ls", a3d.STATIC_FP8_SDPA_ASYM_KV_LS),
+                    getattr(mixer, "_s15_static_ls", None),
+                    getattr(mixer, "_s15_static_kv_ls", None),
                 )
                 if c.enable_fp8_sdpa_whitelist:
                     enable_asymkv_topk_fp8_sdpa_whitelist(model, layers=(int(layer_i),))
@@ -2466,9 +2578,13 @@ def unpatch_model_hr64_ridgelda_asymtopk_gen9(model: nn.Module) -> bool:
         if entry["forward_flat_registers_pending"] is not None:
             blk.forward_flat_registers_pending = entry["forward_flat_registers_pending"]
         if idx in saved["fp8_ls_backup"]:
-            q_ls, kv_ls = saved["fp8_ls_backup"][idx]
+            q_ls, kv_ls, s15_q, s15_kv = saved["fp8_ls_backup"][idx]
             mixer._fp8_sdpa_static_ls = q_ls
             mixer._fp8_sdpa_static_kv_ls = kv_ls
+            if s15_q is not None:
+                mixer._s15_static_ls = s15_q
+            if s15_kv is not None:
+                mixer._s15_static_kv_ls = s15_kv
     model._gen9_hr64_asymtopk_patched = False  # type: ignore[attr-defined]
     delattr(model, "_gen9_hr64_asymtopk_saved")
     delattr(model, "_gen9_hr64_state_bus")

@@ -13,7 +13,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from gb300_speedup_lab.fp8_trunk import cudnn_fp8_sdpa_probe as _cudnn_fp8_mod
+from gb300_speedup_lab.fp8_trunk import fa3d_fused_fp8_sdpa as _s15
 from gb300_speedup_lab.loss_corr import hr64_ridgelda_asymtopk_gen9 as mod
+from gb300_speedup_lab.loss_corr import s15b_asymkv_topk_sdpa as s15_tk_mod
 from gb300_speedup_lab.loss_corr.hr64_ridgelda_asymtopk_gen9 import (
     ASYMKV_TOPK_FP8_SDPA_KVLS,
     ASYMKV_TOPK_FP8_SDPA_QLS,
@@ -32,6 +35,12 @@ from gb300_speedup_lab.loss_corr.hr64_ridgelda_asymtopk_gen9 import (
     resolve_asymkv_topk_k,
     select_asymkv_topk_indices,
     unpatch_model_hr64_ridgelda_asymtopk_gen9,
+)
+from gb300_speedup_lab.loss_corr.s15b_asymkv_topk_sdpa import (
+    asymkv_topk_bf16_qkv_prep,
+    can_use_s15_asymkv_topk_on_fa3d,
+    get_s15_asymkv_topk_triton_kernels,
+    s15_asymkv_topk_qkv_prep_fp8_sdpa,
 )
 from second_opt.vos import attention_3d as a3d
 from second_opt.vos.models import CorrHyena4DV3, VOSModelConfig
@@ -64,11 +73,13 @@ def test_hr64_asymkv_static_hygiene_and_shapes() -> None:
                     f"Forbidden D2H sync `.{node.func.attr}()` in {fn.__qualname__}"
                 )
 
-    # 100% original nn.GroupNorm (0 RMSNorm2D!) & exact step-0 zero-init identity
+    # 100% original nn.GroupNorm (0 RMSNorm2D!) & exact step-0 zero-init identity (default inject_occ_residual=False!)
+    assert HR64AsymTopKConfig().inject_occ_residual is False
     matcher = HR64RidgeLDAMatcher(c4=128, dec_dim=256, d_lda=64, k_neg=8)
     gn_n = sum(1 for m in matcher.modules() if isinstance(m, nn.GroupNorm))
     rmsn2d_n = sum(1 for m in matcher.modules() if type(m).__name__ == "RMSNorm2D")
     assert gn_n == 2 and rmsn2d_n == 0
+    assert matcher.occ_proj is None, "Default HR64RidgeLDAMatcher must have inject_occ_residual=False (occ_proj=None)!"
 
     B, T = 2, 4
     f8 = torch.randn(B * T, 256, 16, 16)
@@ -78,15 +89,23 @@ def test_hr64_asymkv_static_hygiene_and_shapes() -> None:
     f8_out, stats_4, maps_6 = matcher(f8, f_s4, pm, B, T)
     assert torch.equal(f8_out, f8), "HR64RidgeLDAMatcher must be exact step-0 identity!"
     assert stats_4.shape == (B, T, 4) and torch.isfinite(stats_4).all()
+    assert stats_4.abs().max().item() == 0.0, "compute_stats=False should skip reductions & emit zeros!"
     assert maps_6.shape == (B, T, 6, 16, 16) and torch.isfinite(maps_6).all()
-    assert matcher.occ_proj is not None
-    assert matcher.occ_proj(stats_4).abs().max().item() == 0.0
+
+    # Opt-in inject_occ_residual=True preserves zero-init occ_proj!
+    matcher_occ = HR64RidgeLDAMatcher(c4=128, dec_dim=256, d_lda=64, k_neg=8, inject_occ_residual=True)
+    assert matcher_occ.occ_proj is not None
+    f8_occ, stats_occ, _ = matcher_occ(f8, f_s4, pm, B, T)
+    assert torch.equal(f8_occ, f8) and torch.isfinite(stats_occ).all()
+    assert matcher_occ.occ_proj(stats_occ).abs().max().item() == 0.0
 
     # Isolated custom op namespace + FakeTensorMode empty-batch (B==0) & non-aliasing verification!
     assert hasattr(torch.ops, "gen9_hr64_asymkv")
     assert hasattr(torch.ops.gen9_hr64_asymkv, "asymkv_topk_pool_gather_v1")
     assert hasattr(torch.ops.gen9_hr64_asymkv, "asymkv_topk_k_norm_rope_v1")
     assert hasattr(torch.ops.gen9_hr64_asymkv, "cholesky_solve_64_v1")
+    assert hasattr(torch.ops.gen9_hr64_asymkv, "s15_asymkv_topk_fp8_sdpa_fwd_v1")
+    assert hasattr(torch.ops.gen9_hr64_asymkv, "asymkv_topk_bf16_qkv_prep_fwd_v1")
     from torch._subclasses.fake_tensor import FakeTensorMode
     x0 = torch.empty((0, 8 + 4 * 64, 32))
     tk0 = torch.empty((0, 3, 8), dtype=torch.long)
@@ -100,6 +119,34 @@ def test_hr64_asymkv_static_hygiene_and_shapes() -> None:
         fw0 = torch.empty((16,))
         fk_out = asymkv_topk_k_norm_rope(fk0, k_norm_w=fw0, topk_idx=ftk0, n_prefix_tokens=8, l_base=8 + 64 + 3 * 16, hw=64)
         assert tuple(fk_out.shape) == (0, 4, y0_real.shape[1], 16)
+        # FakeTensorMode B==0 + partial-L_v0 parity on asymkv_topk_bf16_qkv_prep & s15_asymkv_topk_fp8_sdpa!
+        l_b0 = 8 + 64 + 3 * 16
+        l_kv0 = int(y0_real.shape[1])
+        fq_p = torch.empty((0, 8 + 4 * 64, 4, 128), dtype=torch.bfloat16)
+        fk_p = torch.empty((0, l_kv0, 4, 128), dtype=torch.bfloat16)
+        fv_p = torch.empty((0, l_kv0, 4, 128), dtype=torch.bfloat16)
+        fv0_p = torch.empty((0, l_b0, 4, 128), dtype=torch.bfloat16)
+        fw128 = torch.empty((128,), dtype=torch.bfloat16)
+        fvl = torch.empty((4,), dtype=torch.float32)
+        fcs_q = torch.empty((4 * 64, 64), dtype=torch.float32)
+        fcs_kb = torch.empty((l_b0 - 8, 64), dtype=torch.float32)
+        fq_o, fk_o, fv_o = asymkv_topk_bf16_qkv_prep(
+            fq_p, fk_p, fv_p,
+            q_norm_w=fw128, k_norm_w=fw128, cos_q=fcs_q, sin_q=fcs_q,
+            cos_k_base=fcs_kb, sin_k_base=fcs_kb, topk_idx=ftk0,
+            v0_resid=fv0_p, v_resid_lambda=fvl, n_prefix_tokens=8, l_base=l_b0, hw=64,
+        )
+        assert tuple(fq_o.shape) == (0, 4, 8 + 4 * 64, 128)
+        assert tuple(fk_o.shape) == (0, 4, l_kv0, 128) and tuple(fv_o.shape) == (0, 4, l_kv0, 128)
+        f_ring = torch.empty((4, 6), dtype=torch.int32)
+        f_s15_o = s15_asymkv_topk_qkv_prep_fp8_sdpa(
+            fq_p, fk_p, fv_p,
+            q_norm_w=fw128, k_norm_w=fw128, cos_q=fcs_q, sin_q=fcs_q,
+            cos_k_base=fcs_kb, sin_k_base=fcs_kb, topk_idx=ftk0,
+            v0_resid=fv0_p, v_resid_lambda=fvl, amax_ring=f_ring,
+            n_prefix_tokens=8, l_base=l_b0, hw=64, out_bhld=False,
+        )
+        assert tuple(f_s15_o.shape) == (0, 4, 8 + 4 * 64, 128)
         fa0 = torch.empty((0, 16, 16))
         fr0 = torch.empty((0, 16))
         fc_out = cholesky_solve_64_spd(fa0, fr0)
@@ -251,6 +298,30 @@ def test_asymkv_topk_custom_ops_fp64_gradcheck() -> None:
     rhs_v = torch.randn(2, 6, dtype=torch.float64, requires_grad=True)
     assert torch.autograd.gradcheck(cholesky_solve_64_spd, (A_spd, rhs_v), eps=1e-6, atol=1e-5, rtol=1e-4)
 
+    # 4. 1-Pass Fused `asymkv_topk_bf16_qkv_prep` FP64 gradcheck for BOTH partial `L_v0 == L_base < L_kv` AND full `L_v0 == L_kv`!
+    L_q_gc = R + T * HW
+    for l_v0_gc in (L_base, L_kv):
+        q_gc = torch.randn(B, L_q_gc, H_kv, D, dtype=torch.float64, requires_grad=True)
+        k_gc = torch.randn(B, L_kv, H_kv, D, dtype=torch.float64, requires_grad=True)
+        v_gc = torch.randn(B, L_kv, H_kv, D, dtype=torch.float64, requires_grad=True)
+        v0_gc = torch.randn(B, l_v0_gc, H_kv, D, dtype=torch.float64, requires_grad=True)
+        qw_gc = torch.randn(D, dtype=torch.float64, requires_grad=True)
+        kw_gc = torch.randn(D, dtype=torch.float64, requires_grad=True)
+        vl_gc = torch.randn(H_kv, dtype=torch.float64, requires_grad=True)
+
+        def _prep_fn(qt, kt, vt, v0t, qwt, kwt, vlt):
+            return asymkv_topk_bf16_qkv_prep(
+                qt, kt, vt,
+                q_norm_w=qwt, k_norm_w=kwt,
+                cos_q=q_cos, sin_q=q_sin, cos_k_base=k_base_cos, sin_k_base=k_base_sin,
+                topk_idx=tk, v0_resid=v0t, v_resid_lambda=vlt,
+                eps=1e-6, n_prefix_tokens=R, l_base=L_base, hw=HW,
+            )
+
+        assert torch.autograd.gradcheck(
+            _prep_fn, (q_gc, k_gc, v_gc, v0_gc, qw_gc, kw_gc, vl_gc), eps=1e-6, atol=1e-5, rtol=1e-4
+        )
+
 
 # ---------------------------------------------------------------------------
 # 4. Full `CorrHyena4DV3` (`2-Tap`, `2H:2G:4A` Topology) Patch/Unpatch Lifecycle (CPU)
@@ -338,8 +409,8 @@ def test_model_patch_unpatch_2tap_cpu_lifecycle() -> None:
 
     # Check gradients flow cleanly into HR64-RidgeLDA + layer 6/7 attention weights!
     s8_wrap = model.decoder.s8_anchor_corr
+    assert s8_wrap.hr64.occ_proj is None  # default inject_occ_residual=False!
     assert s8_wrap.hr64.fuse[1].weight.grad is not None and torch.isfinite(s8_wrap.hr64.fuse[1].weight.grad).all()
-    assert s8_wrap.hr64.occ_proj.weight.grad is not None and torch.isfinite(s8_wrap.hr64.occ_proj.weight.grad).all()
     for li in (6, 7):
         g_wk = model.blocks[li].mixer.wk.weight.grad
         assert g_wk is not None and torch.isfinite(g_wk).all() and g_wk.abs().max().item() > 0.0
@@ -520,12 +591,161 @@ def test_gb300_triton_parity_determinism_spills_and_compile() -> None:
     x_f64.sum().backward()
     assert A_f64.grad is not None and A_f64.grad.dtype == torch.float64
 
-    # 5c. Register spills == 0, SMEM <= 99 KiB, AND verify `bar.sync` exists in `_cholesky_solve_64_fwd_kernel` PTX!
+    # 5b4. 1-Pass Fused `asymkv_topk_bf16_qkv_prep` CUDA Triton parity & 0.0 bitwise det (partial L_v0==L_base & full L_v0==L_kv!)
+    for dt_p in (torch.float32, torch.bfloat16):
+        B_p, T_p, H_p, W_p, R_p, H_hd, D_p, K_p = 2, 4, 16, 16, 8, 8, 128, 16
+        HW_p = H_p * W_p
+        L_q_p = R_p + T_p * HW_p
+        L_b_p = R_p + HW_p + (T_p - 1) * 64
+        L_kv_p = L_b_p + (T_p - 1) * K_p
+        ang_qp = torch.randn(T_p * HW_p, D_p // 2, device=device, dtype=torch.float32) * 3.14159265
+        ang_kb = torch.randn(L_b_p - R_p, D_p // 2, device=device, dtype=torch.float32) * 3.14159265
+        cq_p, sq_p = ang_qp.cos(), ang_qp.sin()
+        ckb_p, skb_p = ang_kb.cos(), ang_kb.sin()
+        tk_p = torch.stack(
+            [torch.stack([torch.randperm(HW_p, device=device)[:K_p] for _ in range(T_p - 1)], dim=0) for _ in range(B_p)],
+            dim=0,
+        )
+        for l_v0_p in (L_b_p, L_kv_p):
+            q_src = torch.randn(B_p, L_q_p, H_hd, D_p, device=device, dtype=dt_p)
+            k_src = torch.randn(B_p, L_kv_p, H_hd, D_p, device=device, dtype=dt_p)
+            v_src = torch.randn(B_p, L_kv_p, H_hd, D_p, device=device, dtype=dt_p)
+            v0_src = torch.randn(B_p, l_v0_p, H_hd, D_p, device=device, dtype=dt_p)
+            qw_src = torch.randn(D_p, device=device, dtype=dt_p)
+            kw_src = torch.randn(D_p, device=device, dtype=dt_p)
+            vl_src = torch.randn(H_hd, device=device, dtype=torch.float32)
+
+            t1 = [x.clone().requires_grad_(True) for x in (q_src, k_src, v_src, v0_src, qw_src, kw_src, vl_src)]
+            t2 = [x.clone().requires_grad_(True) for x in (q_src, k_src, v_src, v0_src, qw_src, kw_src, vl_src)]
+            qo1, ko1, vo1 = asymkv_topk_bf16_qkv_prep(
+                t1[0], t1[1], t1[2],
+                q_norm_w=t1[4], k_norm_w=t1[5], cos_q=cq_p, sin_q=sq_p, cos_k_base=ckb_p, sin_k_base=skb_p,
+                topk_idx=tk_p, v0_resid=t1[3], v_resid_lambda=t1[6],
+                eps=1e-6, n_prefix_tokens=R_p, l_base=L_b_p, hw=HW_p,
+            )
+            # Exact PyTorch reference
+            qo2 = asymkv_topk_k_norm_rope_pytorch_ref(t2[0], t2[4], cq_p, sq_p, None, None, tk_p.new_empty((B_p, 0, 0)), R_p, L_q_p, HW_p, 1e-6)
+            ko2 = asymkv_topk_k_norm_rope_pytorch_ref(t2[1], t2[5], ckb_p, skb_p, cq_p, sq_p, tk_p, R_p, L_b_p, HW_p, 1e-6)
+            lam2 = torch.sigmoid(t2[6].float()).view(1, 1, H_hd, 1)
+            v2_f = t2[2].float()
+            v02_f = t2[3].float()
+            v_blend = (1.0 - lam2) * v2_f[:, :l_v0_p] + lam2 * v02_f
+            vo2_blhd = (v_blend if l_v0_p == L_kv_p else torch.cat([v_blend, v2_f[:, l_v0_p:]], dim=1)).to(dtype=dt_p)
+            vo2 = vo2_blhd.transpose(1, 2).contiguous()
+
+            gq, gk, gv = torch.randn_like(qo1), torch.randn_like(ko1), torch.randn_like(vo1)
+            torch.autograd.backward((qo1, ko1, vo1), (gq, gk, gv))
+            torch.autograd.backward((qo2, ko2, vo2), (gq, gk, gv))
+            if dt_p == torch.float32:
+                for a, b in ((qo1, qo2), (ko1, ko2), (vo1, vo2)):
+                    assert (a - b).abs().max().item() < 1e-4
+                for a, b in zip(t1, t2):
+                    rel = (a.grad - b.grad).abs().max().item() / max(1.0, b.grad.abs().max().item())
+                    assert rel < 1e-4, f"bf16_qkv_prep fp32 bwd rel={rel}"
+            else:
+                for a, b in ((qo1, qo2), (ko1, ko2), (vo1, vo2)):
+                    torch.testing.assert_close(a, b, atol=2.5e-2, rtol=1.5e-2)
+                for a, b in zip(t1, t2):
+                    rel = (a.grad.float() - b.grad.float()).abs().max().item() / max(1.0, b.grad.float().abs().max().item())
+                    assert rel < 2.5e-2, f"bf16_qkv_prep bf16 bwd rel={rel}"
+
+            # 0.0 bitwise determinism across ALL outputs and ALL 7 grads
+            t3 = [x.clone().requires_grad_(True) for x in (q_src, k_src, v_src, v0_src, qw_src, kw_src, vl_src)]
+            qo3, ko3, vo3 = asymkv_topk_bf16_qkv_prep(
+                t3[0], t3[1], t3[2],
+                q_norm_w=t3[4], k_norm_w=t3[5], cos_q=cq_p, sin_q=sq_p, cos_k_base=ckb_p, sin_k_base=skb_p,
+                topk_idx=tk_p, v0_resid=t3[3], v_resid_lambda=t3[6],
+                eps=1e-6, n_prefix_tokens=R_p, l_base=L_b_p, hw=HW_p,
+            )
+            torch.autograd.backward((qo3, ko3, vo3), (gq, gk, gv))
+            assert torch.equal(qo1, qo3) and torch.equal(ko1, ko3) and torch.equal(vo1, vo3)
+            for a, c in zip(t1, t3):
+                assert torch.equal(a.grad, c.grad)
+
+    # 5b4-eq1. Regression guard for Triton 3.9 `equal_to_1` (`a == 1`) `spec_sig` specialization (`K_tok=1 -> K_tok=5` without cache clear!)
+    for k_eq in (1, 5):
+        B_e, T_e, H_e, W_e, R_e, H_he, D_e = 1, 3, 8, 8, 1, 4, 64
+        HW_e = H_e * W_e
+        L_q_e = R_e + T_e * HW_e
+        L_b_e = R_e + HW_e + (T_e - 1) * 16
+        L_kv_e = L_b_e + (T_e - 1) * k_eq
+        ang_qe = torch.randn(T_e * HW_e, D_e // 2, device=device, dtype=torch.float32) * 3.14159265
+        ang_ke = torch.randn(L_b_e - R_e, D_e // 2, device=device, dtype=torch.float32) * 3.14159265
+        tk_e = torch.stack([torch.stack([torch.randperm(HW_e, device=device)[:k_eq] for _ in range(T_e - 1)], dim=0)], dim=0)
+        q_e = torch.randn(B_e, L_q_e, H_he, D_e, device=device, dtype=torch.float32)
+        k_e = torch.randn(B_e, L_kv_e, H_he, D_e, device=device, dtype=torch.float32)
+        v_e = torch.randn(B_e, L_kv_e, H_he, D_e, device=device, dtype=torch.float32)
+        qw_e = torch.randn(D_e, device=device, dtype=torch.float32)
+        kw_e = torch.randn(D_e, device=device, dtype=torch.float32)
+        _, ko_e, _ = asymkv_topk_bf16_qkv_prep(
+            q_e, k_e, v_e, q_norm_w=qw_e, k_norm_w=kw_e,
+            cos_q=ang_qe.cos(), sin_q=ang_qe.sin(), cos_k_base=ang_ke.cos(), sin_k_base=ang_ke.sin(),
+            topk_idx=tk_e, eps=1e-6, n_prefix_tokens=R_e, l_base=L_b_e, hw=HW_e,
+        )
+        ko_ref_e = asymkv_topk_k_norm_rope_pytorch_ref(
+            k_e, kw_e, ang_ke.cos(), ang_ke.sin(), ang_qe.cos(), ang_qe.sin(), tk_e, R_e, L_b_e, HW_e, 1e-6
+        )
+        assert (ko_e - ko_ref_e).abs().max().item() < 1e-4, f"equal_to_1 cache collision at K_tok={k_eq}"
+
+    # 5b5. `s15_asymkv_topk_qkv_prep_fp8_sdpa` Step-0 ring seed + Steps 1..2 delayed-amax FP8 SDPA parity (partial L_v0==L_base!)
+    if _cudnn_fp8_mod.is_cudnn_fp8_sdpa_available(device):
+        B_s, T_s, H_s, W_s, R_s, H_hd, D_s, K_s = 2, 4, 16, 16, 8, 8, 128, 16
+        HW_s = H_s * W_s
+        L_q_s = R_s + T_s * HW_s
+        L_b_s = R_s + HW_s + (T_s - 1) * 64
+        L_kv_s = L_b_s + (T_s - 1) * K_s
+        ang_qs = torch.randn(T_s * HW_s, D_s // 2, device=device, dtype=torch.float32) * 3.14159265
+        ang_ks = torch.randn(L_b_s - R_s, D_s // 2, device=device, dtype=torch.float32) * 3.14159265
+        cq_s, sq_s = ang_qs.cos(), ang_qs.sin()
+        ckb_s, skb_s = ang_ks.cos(), ang_ks.sin()
+        tk_s = torch.stack(
+            [torch.stack([torch.randperm(HW_s, device=device)[:K_s] for _ in range(T_s - 1)], dim=0) for _ in range(B_s)],
+            dim=0,
+        )
+        for out_bhld_flag in (False, True):
+            ring_s = _s15.create_s15_amax_ring(device)
+            for step_k in range(3):  # Step 0 seeds ring; Steps 1 & 2 exercise delayed-amax FP8 path!
+                q_s = torch.randn(B_s, L_q_s, H_hd, D_s, device=device, dtype=torch.bfloat16) * 0.5
+                k_s = torch.randn(B_s, L_kv_s, H_hd, D_s, device=device, dtype=torch.bfloat16) * 0.5
+                v_s = torch.randn(B_s, L_kv_s, H_hd, D_s, device=device, dtype=torch.bfloat16) * 0.5
+                v0_s = torch.randn(B_s, L_b_s, H_hd, D_s, device=device, dtype=torch.bfloat16) * 0.5
+                qw_s = torch.ones(D_s, device=device, dtype=torch.bfloat16)
+                kw_s = torch.ones(D_s, device=device, dtype=torch.bfloat16)
+                vl_s = torch.zeros(H_hd, device=device, dtype=torch.float32)
+
+                u1 = [x.clone().requires_grad_(True) for x in (q_s, k_s, v_s, v0_s, qw_s, kw_s, vl_s)]
+                u2 = [x.clone().requires_grad_(True) for x in (q_s, k_s, v_s, v0_s, qw_s, kw_s, vl_s)]
+                o_s15 = s15_asymkv_topk_qkv_prep_fp8_sdpa(
+                    u1[0], u1[1], u1[2],
+                    q_norm_w=u1[4], k_norm_w=u1[5], cos_q=cq_s, sin_q=sq_s, cos_k_base=ckb_s, sin_k_base=skb_s,
+                    topk_idx=tk_s, v0_resid=u1[3], v_resid_lambda=u1[6], amax_ring=ring_s,
+                    eps=1e-6, n_prefix_tokens=R_s, l_base=L_b_s, hw=HW_s,
+                    out_bhld=out_bhld_flag, return_kv=False, use_delayed_amax=True,
+                )
+                q_ref, k_ref, v_ref = asymkv_topk_bf16_qkv_prep(
+                    u2[0].float(), u2[1].float(), u2[2].float(),
+                    q_norm_w=u2[4].float(), k_norm_w=u2[5].float(),
+                    cos_q=cq_s, sin_q=sq_s, cos_k_base=ckb_s, sin_k_base=skb_s,
+                    topk_idx=tk_s, v0_resid=u2[3].float(), v_resid_lambda=u2[6].float(),
+                    eps=1e-6, n_prefix_tokens=R_s, l_base=L_b_s, hw=HW_s,
+                )
+                o_ref = F.scaled_dot_product_attention(q_ref, k_ref, v_ref)
+                go = torch.randn_like(o_s15)
+                o_s15.backward(go)
+                o_ref.backward(go.float())
+                cos_o = F.cosine_similarity(o_s15.float().reshape(-1), o_ref.float().reshape(-1), dim=0).item()
+                assert cos_o > 0.995, f"S15b AsymKV-TopK fwd cos={cos_o} (step={step_k}, bhld={out_bhld_flag})"
+                for idx_g, (a, b) in enumerate(zip(u1, u2)):
+                    assert a.grad is not None and torch.isfinite(a.grad).all()
+                    cos_g = F.cosine_similarity(a.grad.float().reshape(-1), b.grad.float().reshape(-1), dim=0).item()
+                    assert cos_g > 0.985, f"S15b AsymKV-TopK grad[{idx_g}] cos={cos_g} (step={step_k}, bhld={out_bhld_flag})"
+
+    # 5c. Register spills == 0, SMEM <= 99 KiB across ALL 10 Triton kernels, AND verify `bar.sync` in chol64_fwd PTX!
     spill_count = 0
     max_smem = 0
     checked_kernels = 0
     chol_fwd_bar_verified = False
-    for kobj in (
+    all_triton_kernels = (
         mod._asymkv_topk_pool_gather_fwd_kernel,
         mod._asymkv_pool_bwd_kernel,
         mod._asymkv_topk_scatter_bwd_unique_kernel,
@@ -533,7 +753,10 @@ def test_gb300_triton_parity_determinism_spills_and_compile() -> None:
         mod._asymkv_topk_k_norm_rope_bwd_kernel,
         mod._cholesky_solve_64_fwd_kernel,
         mod._cholesky_solve_64_bwd_kernel,
-    ):
+        *get_s15_asymkv_topk_triton_kernels(),
+    )
+    spill_details: list[str] = []
+    for kobj in all_triton_kernels:
         dev_caches = getattr(kobj, "device_caches", {})
         for entry in dev_caches.values():
             cache_dict = entry[0] if isinstance(entry, tuple) else entry
@@ -541,6 +764,8 @@ def test_gb300_triton_parity_determinism_spills_and_compile() -> None:
                 checked_kernels += 1
                 sp = int(getattr(compiled, "n_spills", getattr(compiled.metadata, "n_spills", 0)))
                 spill_count += sp
+                if sp > 0:
+                    spill_details.append(f"{getattr(kobj, '__name__', str(kobj))}:spills={sp}")
                 max_smem = max(max_smem, int(getattr(compiled.metadata, "shared", 0)))
                 if kobj is mod._cholesky_solve_64_fwd_kernel:
                     ptx_txt = compiled.asm.get("ptx", "") if hasattr(compiled, "asm") else ""
@@ -552,9 +777,9 @@ def test_gb300_triton_parity_determinism_spills_and_compile() -> None:
                         f"Missing bar.sync between st.global ({first_st}) and ld.global ({ld_after_st}) in chol64_fwd PTX!"
                     )
                     chol_fwd_bar_verified = True
-    assert checked_kernels >= 7, f"Expected all 7 Triton kernels compiled, got {checked_kernels}"
+    assert checked_kernels >= 10, f"Expected all 10 Triton kernels compiled, got {checked_kernels}"
     assert chol_fwd_bar_verified, "Failed to inspect _cholesky_solve_64_fwd_kernel PTX!"
-    assert spill_count == 0, f"Detected {spill_count} Blackwell register spills!"
+    assert spill_count == 0, f"Detected {spill_count} Blackwell register spills: {spill_details}"
     assert max_smem <= 99 * 1024, f"SMEM exceeded 99 KiB: {max_smem}"
 
     # 5d. `torch.compile(fullgraph=True)` zero graph breaks on HR64RidgeLDAMatcher AND AsymKV-TopK ops!
@@ -603,8 +828,11 @@ def test_gb300_s15b_fp8_sdpa_and_sub_1p8ms_microbench() -> None:
     B, T, R = 4, 8, 8
     D_model, H_heads, HD = 2048, 16, 128
 
-    # 6a. Verify S15b cuDNN FP8 SDPA works cleanly on BOTH (8200, 3272) @ 512^2 AND (12808, 5080) @ 640^2!
-    has_fp8_sdpa = a3d.is_cudnn_fp8_sdpa_available(device)
+    # 6a. Verify S15b delayed-amax cuDNN FP8 SDPA works cleanly on BOTH (8200, 3272) @ 512^2 AND (12808, 5080) @ 640^2
+    #     WITH partial `v0_resid (L_v0 == L_base)` AND `0` fallback to unfused `a3d` FP8 SDPA!
+    _cudnn_fp8_mod.clear_cudnn_fp8_sdpa_cache()
+    a3d.clear_cudnn_fp8_sdpa_cache()
+    has_fp8_sdpa = _cudnn_fp8_mod.is_cudnn_fp8_sdpa_available(device)
     attn_layer = a3d.FlashAttention3D(
         D_model,
         n_heads=H_heads,
@@ -617,11 +845,18 @@ def test_gb300_s15b_fp8_sdpa_and_sub_1p8ms_microbench() -> None:
         default_grid_thw=(T, 32, 32),
     ).to(device=device, dtype=torch.bfloat16)
     attn_layer.train()
-    attn_layer.use_fp8_sdpa = bool(has_fp8_sdpa)
+    if has_fp8_sdpa:
+        _s15.patch_fa3d_fused_fp8_sdpa(
+            attn_layer,
+            static_train_ls=ASYMKV_TOPK_FP8_SDPA_QLS,
+            static_kv_ls=ASYMKV_TOPK_FP8_SDPA_KVLS,
+            use_delayed_amax=True,
+        )
     attn_layer._fp8_sdpa_static_ls = ASYMKV_TOPK_FP8_SDPA_QLS
     attn_layer._fp8_sdpa_static_kv_ls = ASYMKV_TOPK_FP8_SDPA_KVLS
+    v_lam_param = torch.zeros(H_heads, device=device, dtype=torch.float32, requires_grad=True)
 
-    for H, W, exp_lq, exp_lkv in ((32, 32, 8200, 3272), (40, 40, 12808, 5080)):
+    for H, W, exp_lq, exp_lb, exp_lkv in ((32, 32, 8200, 2824, 3272), (40, 40, 12808, 4408, 5080)):
         HW = H * W
         assert R + T * HW == exp_lq
         assert compute_asymkv_topk_lkv((T, H, W), n_prefix_tokens=R, stride=2) == exp_lkv
@@ -630,14 +865,28 @@ def test_gb300_s15b_fp8_sdpa_and_sub_1p8ms_microbench() -> None:
         tk_idx, K_sel = select_asymkv_topk_indices(p_mid, mrg)
         assert K_sel == (64 if H == 32 else 96)
 
-        x_in = torch.randn(B, exp_lq, D_model, device=device, dtype=torch.bfloat16, requires_grad=True)
-        out = forward_fa3d_asymkv_topk(attn_layer, x_in, thw=(T, H, W), n_prefix_tokens=R, topk_idx=tk_idx)
-        assert out.shape == (B, exp_lq, D_model) and torch.isfinite(out).all()
-        out.float().mean().backward()
-        assert x_in.grad is not None and torch.isfinite(x_in.grad).all()
-        attn_layer.zero_grad(set_to_none=True)
+        for _step in range(2):  # Step 0 seeds ring, Step 1 hits delayed-amax!
+            x_in = torch.randn(B, exp_lq, D_model, device=device, dtype=torch.bfloat16, requires_grad=True)
+            v0_in = torch.randn(B, exp_lb, H_heads, HD, device=device, dtype=torch.bfloat16, requires_grad=True)
+            out = forward_fa3d_asymkv_topk(
+                attn_layer, x_in, thw=(T, H, W), n_prefix_tokens=R, topk_idx=tk_idx,
+                v0_resid=v0_in, v_resid_lambda=v_lam_param,
+            )
+            assert out.shape == (B, exp_lq, D_model) and torch.isfinite(out).all()
+            out.float().mean().backward()
+            assert x_in.grad is not None and torch.isfinite(x_in.grad).all()
+            assert v0_in.grad is not None and torch.isfinite(v0_in.grad).all()
+            assert v_lam_param.grad is not None and torch.isfinite(v_lam_param.grad).all()
+            attn_layer.zero_grad(set_to_none=True)
+            v_lam_param.grad = None
+    if has_fp8_sdpa:
+        s15_fwd = {(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._FWD_PLAN_CACHE}
+        s15_bwd = {(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._BWD_PLAN_CACHE}
+        assert (8200, 3272) in s15_fwd and (8200, 3272) in s15_bwd
+        assert (12808, 5080) in s15_fwd and (12808, 5080) in s15_bwd
+        assert len(a3d._CUDNN_FWD_PLAN_CACHE) == 0 and len(a3d._CUDNN_BWD_PLAN_CACHE) == 0
 
-    # 6b. Measure combined `HR64-RidgeLDA + 2x AsymKV-TopK delta` fwd+bwd latency at 512^2 (target < 1.8 ms/step!)
+    # 6b. Measure combined `HR64-RidgeLDA (no_occ) + 2x S15b AsymKV-TopK delta` fwd+bwd latency at 512^2!
     matcher = HR64RidgeLDAMatcher(c4=128, dec_dim=256, d_lda=64, k_neg=8).to(device=device, dtype=torch.bfloat16)
     matcher.log_lambda.data = matcher.log_lambda.data.float()
     matcher.log_tau.data = matcher.log_tau.data.float()
@@ -651,7 +900,6 @@ def test_gb300_s15b_fp8_sdpa_and_sub_1p8ms_microbench() -> None:
     pm_512 = torch.zeros(B, 1, 512, 512, device=device, dtype=torch.float32)
     pm_512[:, :, 200:264, 200:264] = 1.0
     g_f8 = torch.randn_like(f8_512)
-    g_st = torch.full((B, T, 4), 0.01, device=device, dtype=torch.bfloat16)
 
     def _time_ms(step_fn, n_warm: int = 8, n_it: int = 25) -> float:
         for _ in range(n_warm):
@@ -669,8 +917,8 @@ def test_gb300_s15b_fp8_sdpa_and_sub_1p8ms_microbench() -> None:
     def _hr64_step_eager():
         x8 = f8_512.detach().requires_grad_(True)
         x4 = f4_512.detach().requires_grad_(True)
-        y8, st, _ = matcher(x8, x4, pm_512, B, T)
-        torch.autograd.backward((y8, st), (g_f8, g_st))
+        y8, _, _ = matcher(x8, x4, pm_512, B, T)
+        y8.backward(g_f8)
         matcher.zero_grad(set_to_none=True)
 
     # Match train_vos.py S16 static per-resolution compile (`dynamic=False`) so test 5's 32x32 compile doesn't
@@ -680,8 +928,8 @@ def test_gb300_s15b_fp8_sdpa_and_sub_1p8ms_microbench() -> None:
     def _hr64_step_compiled():
         x8 = f8_512.detach().requires_grad_(True)
         x4 = f4_512.detach().requires_grad_(True)
-        y8, st, _ = compiled_matcher(x8, x4, pm_512, B, T)
-        torch.autograd.backward((y8, st), (g_f8, g_st))
+        y8, _, _ = compiled_matcher(x8, x4, pm_512, B, T)
+        y8.backward(g_f8)
         matcher.zero_grad(set_to_none=True)
 
     hr64_eager_ms = _time_ms(_hr64_step_eager)
@@ -693,22 +941,30 @@ def test_gb300_s15b_fp8_sdpa_and_sub_1p8ms_microbench() -> None:
         torch.cuda.synchronize()
     hr64_pure_gpu_ms = sum(ev.self_device_time_total for ev in prof_hr64.key_averages()) / 1000.0 / 5.0
 
-    # Compare 1 deep AsymKV-TopK layer (L_kv=3272) vs 1 baseline AsymKV layer (L_kv=2824) at 512^2!
+    # Compare 1 deep S15b AsymKV-TopK layer (L_kv=3272) vs 1 baseline S15b AsymKV layer (L_kv=2824) WITH v0_resid!
     x_512 = torch.randn(B, 8200, D_model, device=device, dtype=torch.bfloat16)
+    v0_512 = torch.randn(B, 2824, H_heads, HD, device=device, dtype=torch.bfloat16)
     g_512 = torch.randn_like(x_512)
     tk_512, _ = select_asymkv_topk_indices(torch.rand(B, T, 32, 32, device=device), torch.randn(B, T, 32, 32, device=device))
 
     def _fa_base_step():
         xi = x_512.detach().requires_grad_(True)
-        yo = attn_layer(xi, grid_thw=(T, 32, 32), n_prefix_tokens=R)
+        v0i = v0_512.detach().requires_grad_(True)
+        yo = attn_layer(xi, grid_thw=(T, 32, 32), n_prefix_tokens=R, v0_resid=v0i, v_resid_lambda=v_lam_param)
         yo.backward(g_512)
         attn_layer.zero_grad(set_to_none=True)
+        v_lam_param.grad = None
 
     def _fa_topk_step():
         xi = x_512.detach().requires_grad_(True)
-        yo = forward_fa3d_asymkv_topk(attn_layer, xi, thw=(T, 32, 32), n_prefix_tokens=R, topk_idx=tk_512)
+        v0i = v0_512.detach().requires_grad_(True)
+        yo = forward_fa3d_asymkv_topk(
+            attn_layer, xi, thw=(T, 32, 32), n_prefix_tokens=R, topk_idx=tk_512,
+            v0_resid=v0i, v_resid_lambda=v_lam_param,
+        )
         yo.backward(g_512)
         attn_layer.zero_grad(set_to_none=True)
+        v_lam_param.grad = None
 
     fa_base_ms = _time_ms(_fa_base_step)
     fa_topk_ms = _time_ms(_fa_topk_step)
@@ -716,12 +972,12 @@ def test_gb300_s15b_fp8_sdpa_and_sub_1p8ms_microbench() -> None:
     total_overhead_wall_ms = hr64_wall_ms + asym_delta_2layers_ms
     total_overhead_pure_gpu_ms = hr64_pure_gpu_ms + asym_delta_2layers_ms
     print(
-        f"\n[g9a_5 GB300 Microbench 512^2 B=4 T=8 fp8_sdpa={has_fp8_sdpa}] "
-        f"HR64-RidgeLDA(pure_gpu={hr64_pure_gpu_ms:.3f}ms, wall={hr64_wall_ms:.3f}ms, eager={hr64_eager_ms:.3f}ms) | "
-        f"FA3D AsymKV base={fa_base_ms:.3f}ms vs TopK(3272)={fa_topk_ms:.3f}ms "
+        f"\n[g9a_5 v2 GB300 Microbench 512^2 B=4 T=8 s15b_fp8={has_fp8_sdpa}] "
+        f"HR64-RidgeLDA(no_occ pure_gpu={hr64_pure_gpu_ms:.3f}ms, wall={hr64_wall_ms:.3f}ms, eager={hr64_eager_ms:.3f}ms) | "
+        f"S15b FA3D+v0 base(2824)={fa_base_ms:.3f}ms vs TopK(3272)={fa_topk_ms:.3f}ms "
         f"(2-layer delta={asym_delta_2layers_ms:+.3f}ms) | "
         f"COMBINED(pure_gpu={total_overhead_pure_gpu_ms:+.3f}ms, wall={total_overhead_wall_ms:+.3f}ms <1.80ms gate!)"
     )
     assert hr64_pure_gpu_ms < 1.30, f"HR64-RidgeLDA pure GPU time exceeded spec budget: {hr64_pure_gpu_ms:.3f} ms"
-    assert total_overhead_wall_ms < 1.80, f"Combined g9a_5 wall overhead exceeded <1.80 ms/step gate: {total_overhead_wall_ms:.3f} ms"
-    assert total_overhead_pure_gpu_ms < 1.80, f"Combined g9a_5 pure GPU overhead exceeded <1.80 ms/step gate: {total_overhead_pure_gpu_ms:.3f} ms"
+    assert total_overhead_wall_ms < 1.80, f"Combined g9a_5 v2 wall overhead exceeded <1.80 ms/step gate: {total_overhead_wall_ms:.3f} ms"
+    assert total_overhead_pure_gpu_ms < 1.80, f"Combined g9a_5 v2 pure GPU overhead exceeded <1.80 ms/step gate: {total_overhead_pure_gpu_ms:.3f} ms"
