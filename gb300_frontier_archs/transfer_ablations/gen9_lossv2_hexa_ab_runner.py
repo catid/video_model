@@ -102,6 +102,7 @@ from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import (
     GEN9_EMA_PRESETS,
     HexaPowerEMASWA,
     build_gen9_hexa_ema_swa,
+    compute_gen9_horizon_law_hparams,
     patch_okls_g9_s3_staggered_refresh,
 )
 from gb300_speedup_lab.opt_ema.unified_aux_conv_normuon import (
@@ -218,6 +219,7 @@ G9_LOSSV2_ARM5 = "g9_lossv2_arm5_640_stage4_s16_hyena640"
 G9_LOSSV2_ARM6 = "g9_lossv2_arm6_brier_coswsd35_s16"
 G9_LOSSV2_ARM7 = "g9_lossv2_arm7_b1_longstride_s16"
 G9_LOSSV2_ARM8 = "g9_lossv2_arm8_chimera_b1_g9a6_q8"
+G9_LOSSV2_ARM8_600S = "g9_lossv2_arm8_chimera_600s"
 
 GEN9_STAGE4_640_CURRICULUM_NAME = "g9a8_4stage_10_25_50_15_640"
 GEN9_STAGE4_640_CURRICULUM = HorizonCurriculum(
@@ -267,11 +269,22 @@ DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON = (
     / "results"
     / f"{G9_LOSSV2_ARM7}.json"
 )
+DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM8}.json"
+)
 DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON = (
     Path(__file__).resolve().parent.parent
     / "gen9_frontier"
     / "results"
     / "g9_arm4_triton_q8_gdnfreeze_nobrier.json"
+)
+DEFAULT_Q1_ARM4_600S_ANCHOR_JSON = (
+    Path(__file__).resolve().parent.parent
+    / "deltatok_v5_active"
+    / "results"
+    / "q1_arm4_600s_s14_ult5_q1_t16.json"
 )
 DISTRACTOR_FOCUS_DOMAINS: tuple[str, ...] = ("dancetrack", "mosev2", "personpath22", "lvos_v2", "fred")
 
@@ -351,6 +364,10 @@ class Gen9LossV2ArmSpec:
     g9a6_enable_stride_motion: bool = False
     q8_aux_weight: float = 0.0
     q8_dist_weight: float = 0.0
+    # Gen 9A Flagship 600s (`#628` Crown-Jewel `g9_lossv2_arm8_chimera_600s` w/ exact `#798` Dynamic Horizon-Law WDs!)
+    default_budget_s: float = 180.0
+    use_dynamic_horizon_law_wd: bool = False
+    horizon_law_fallback_steps: int = 4600
 
 
 GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
@@ -529,6 +546,45 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
         q8_aux_weight=0.15,
         q8_dist_weight=0.10,
     ),
+    G9_LOSSV2_ARM8_600S: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM8_600S,
+        short="g9_lossv2_arm8_chimera_600s",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Crown-Jewel 600.0s walnut-Horizon Gen 9 Super-Chimera Flagship Proof (`#628`): scales our 44.20% "
+            "180s Chimera Arm 8 (`7e19b23`: S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaPowerEMASWA gen9_cd10 "
+            "+ pure L_dist v2 ONLY + g9a_1 B1 p_b1=0.40 + g9a_6 GDN2-Freeze + SAMURAI + 1.23ms Triton Q8, "
+            "L_proto=0, L_flicker=0, occ_brier=0.0, 0/0/0/0 recompiles, 0 CUDAGraphs) cleanly to budget_s=600.0 "
+            "(~4,600 steps) with exact #798 Dynamic Horizon-Law WDs (`cosWSD 0.30`: wd=30.12/T, mwd=109.1/T, cwd=76.4/T)!"
+        ),
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=512,
+        use_hyena_640_wave10=False,
+        curriculum_name=GEN8A_CURRICULUM_NAME,
+        schedule_name=GEN8A_SCHEDULE_NAME,
+        occ_brier_weight=0.0,
+        eval_pure_640_primary=False,
+        use_b1_longstride_aug=True,
+        b1_mode="v8_clean",
+        b1_longstride_prob=0.40,
+        b1_compile_gpu_aug=True,
+        use_g9a6_pillar=True,
+        g9a6_enable_q8_triton=True,
+        g9a6_enable_gdn_freeze=True,
+        g9a6_enable_stride_motion=True,
+        q8_aux_weight=0.15,
+        q8_dist_weight=0.10,
+        wd_regime_tag="gen9_798_dynamic_horizon_law_coswsd30",
+        default_budget_s=600.0,
+        use_dynamic_horizon_law_wd=True,
+        horizon_law_fallback_steps=4600,
+    ),
 }
 
 GEN9_LOSSV2_ALIASES: dict[str, str] = {
@@ -568,7 +624,62 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     "chimera_b1_g9a6_q8": G9_LOSSV2_ARM8,
     "chimera": G9_LOSSV2_ARM8,
     G9_LOSSV2_ARM8: G9_LOSSV2_ARM8,
+    "arm8_600s": G9_LOSSV2_ARM8_600S,
+    "g9_lossv2_arm8_600s": G9_LOSSV2_ARM8_600S,
+    "chimera_600s": G9_LOSSV2_ARM8_600S,
+    G9_LOSSV2_ARM8_600S: G9_LOSSV2_ARM8_600S,
 }
+
+
+def resolve_arm_budget_s(arm_name: str, budget_s: float | None) -> float:
+    """Resolve effective iso-time budget (`600.0s` default on `arm8_600s`, `180.0s` on Arms 1-8)."""
+    if budget_s is not None:
+        return float(budget_s)
+    spec = GEN9_LOSSV2_SPECS[resolve_gen9_lossv2_arm_name(arm_name)]
+    return float(spec.default_budget_s)
+
+
+def resolve_arm_opt_hparams(spec: Gen9LossV2ArmSpec, total_steps: int) -> dict[str, Any]:
+    """Resolve effective optimizer LRs & WDs (static on Arms 1-8; exact `#798` Dynamic Horizon-Law on `arm8_600s`)."""
+    t_req = int(total_steps)
+    if not spec.use_dynamic_horizon_law_wd:
+        return {
+            "dynamic": False,
+            "requested_T": t_req,
+            "effective_T": t_req,
+            "used_fallback": False,
+            "lr": float(spec.lr),
+            "attn_wd": float(spec.attn_wd),
+            "mlp_lr": float(spec.mlp_lr),
+            "mlp_wd": float(spec.mlp_wd),
+            "aux_conv_lr": float(spec.aux_conv_lr),
+            "aux_conv_wd": float(spec.aux_conv_wd),
+            "aux_lr": float(spec.aux_lr),
+            "embed_wd": float(spec.embed_wd),
+        }
+    sched = SCHEDULE_PRESETS[spec.schedule_name]
+    used_fallback = t_req < 1000
+    eff_t = int(spec.horizon_law_fallback_steps) if used_fallback else t_req
+    hp = compute_gen9_horizon_law_hparams(
+        eff_t,
+        wsd_decay_frac=float(sched.wsd_decay_frac),
+        stage4_640=bool(spec.use_hyena_640_wave10),
+    )
+    return {
+        "dynamic": True,
+        "requested_T": t_req,
+        "effective_T": int(eff_t),
+        "used_fallback": bool(used_fallback),
+        "wsd_decay_frac": float(hp.wsd_decay_frac),
+        "lr": float(hp.lr),
+        "attn_wd": float(hp.wd),
+        "mlp_lr": float(hp.mlp_lr),
+        "mlp_wd": float(hp.mlp_wd),
+        "aux_conv_lr": float(hp.aux_conv_lr),
+        "aux_conv_wd": float(hp.aux_conv_wd),
+        "aux_lr": float(hp.aux_lr),
+        "embed_wd": float(hp.embed_weight_decay),
+    }
 
 
 def _audit_g9a6_phase1_normuon_zero_leaks(raw_model: nn.Module) -> dict[str, int]:
@@ -1503,13 +1614,14 @@ def build_gen9_lossv2_stack(
         raise RuntimeError(f"{arm}: expected 1 ps4x_sobel_wave8 patched module, got {ps4x_w8_rep}")
     pre_param_ids = [id(p) for p in raw_model.parameters()]
 
-    # 4. Exact `g8b_arm4` `6500st` Horizon-Law `hyb_norokls_normuon_v3` optimizer
+    # 4. Exact Horizon-Law `hyb_norokls_normuon_v3` optimizer (static on Arms 1-8; exact `#798` dynamic on `arm8_600s`)
+    resolved_hp = resolve_arm_opt_hparams(spec, total_steps)
     opt_kwargs: dict[str, Any] = {
-        "mlp_lr": float(spec.mlp_lr),
-        "mlp_wd": float(spec.mlp_wd),
+        "mlp_lr": float(resolved_hp["mlp_lr"]),
+        "mlp_wd": float(resolved_hp["mlp_wd"]),
         "mlp_ns_precond": "aol",
-        "aux_conv_lr": float(spec.aux_conv_lr),
-        "aux_conv_wd": float(spec.aux_conv_wd),
+        "aux_conv_lr": float(resolved_hp["aux_conv_lr"]),
+        "aux_conv_wd": float(resolved_hp["aux_conv_wd"]),
         "aux_conv_ns_precond": "aol",
         "aux_corr_lr_scale": 1.5,
         "nesterov_alpha": 0.5,
@@ -1519,10 +1631,10 @@ def build_gen9_lossv2_stack(
         name="hyb_norokls_normuon_v3",
         partition=partition,
         sharding=sharding,
-        lr=float(spec.lr),
-        aux_lr=float(spec.aux_lr),
-        weight_decay=float(spec.attn_wd),
-        embed_weight_decay=float(spec.embed_wd),
+        lr=float(resolved_hp["lr"]),
+        aux_lr=float(resolved_hp["aux_lr"]),
+        weight_decay=float(resolved_hp["attn_wd"]),
+        embed_weight_decay=float(resolved_hp["embed_wd"]),
         betas=(0.9, 0.95),
         eps=1e-8,
         shard_optimizer=False,
@@ -1720,6 +1832,7 @@ def build_gen9_lossv2_stack(
         "fp8_info": patch_info["fp8_info"],
         "norm_counts": patch_info["norm_counts"],
         "opt_hyperparams": opt_hyperparams,
+        "resolved_opt_hparams": resolved_hp,
         "stack_info": patch_info,
     }
 
@@ -1809,7 +1922,7 @@ def _extract_focus_metrics(res: dict[str, Any]) -> dict[str, Any]:
             k: round(float(cfull_pds[k]), 6) for k in DISTRACTOR_FOCUS_DOMAINS if k in cfull_pds
         }
 
-    t16 = res.get("t16_eval") or {}
+    t16 = res.get("t16_eval") or res.get("long_horizon_t16_eval") or {}
     if "live" in t16:
         lv = t16["live"]
         out["t16_live_std"] = {
@@ -1858,8 +1971,8 @@ def build_comparison_vs_anchor(
             "delta": round((float(cur_v) - float(ref_v)) * scale, 4),
         }
 
-    cur_ms = result.get("stage_median_step_ms") or {}
-    ref_ms = ref.get("stage_median_step_ms") or {}
+    cur_ms = result.get("stage_median_step_ms") or result.get("stage_median_ms") or {}
+    ref_ms = ref.get("stage_median_step_ms") or ref.get("stage_median_ms") or {}
     out: dict[str, Any] = {
         "anchor_file": str(p),
         "anchor_arm": anchor_name,
@@ -2187,6 +2300,9 @@ def run_gen9_lossv2_dry_run_audit(
             "use_g9a6_pillar": bool(spec.use_g9a6_pillar),
             "g9a6_patch": _to_jsonable(g9a6_meta_rep),
             "g9a6_routing": _to_jsonable(g9a6_routing_meta),
+            "default_budget_s": float(spec.default_budget_s),
+            "use_dynamic_horizon_law_wd": bool(spec.use_dynamic_horizon_law_wd),
+            "resolved_opt_hparams_ref": resolve_arm_opt_hparams(spec, int(spec.horizon_law_fallback_steps)),
             "mf_bank_out_dim": p_info["mf_bank_out_dim"],
             "ps4x_sobel_wave8": _to_jsonable(ps4x_rep),
             "use_s16_decoder": bool(eff_s16),
@@ -2244,7 +2360,9 @@ def run_gen9_lossv2_dry_run_audit(
         "g9_lossv2_arm2_anchor_present": DEFAULT_G9_LOSSV2_ARM2_ANCHOR_JSON.exists(),
         "g9_lossv2_arm4_anchor_present": DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON.exists(),
         "g9_lossv2_arm7_anchor_present": DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm8_anchor_present": DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON.exists(),
         "g9_arm4_nobrier_anchor_present": DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON.exists(),
+        "q1_arm4_600s_anchor_present": DEFAULT_Q1_ARM4_600S_ANCHOR_JSON.exists(),
         "hygiene_clean": True,
     }
 
@@ -2686,7 +2804,7 @@ def run_gen9_lossv2_iso_time(
     arm_name: str = G9_LOSSV2_ARM1,
     *,
     steps: int | None = None,
-    budget_s: float | None = 180.0,
+    budget_s: float | None = None,
     seed: int = 42,
     train_manifest: str | Path = DEFAULT_TRAIN_MANIFEST,
     primary_val_manifest: str | Path = DEFAULT_PRIMARY_VAL_MANIFEST,
@@ -2700,15 +2818,16 @@ def run_gen9_lossv2_iso_time(
     use_s16_decoder: bool | None = None,
     use_g9_s3_okls: bool | None = None,
 ) -> dict[str, Any]:
-    """Run controlled `180s` DDP-native iso-time A/B for Gen 9A Loss v2 arms with `/dev/shm` `try/finally` cleanup."""
+    """Run controlled iso-time DDP-native A/B (`180s` or `600s` flagship) with `/dev/shm` `try/finally` cleanup."""
     arm = resolve_gen9_lossv2_arm_name(arm_name)
+    eff_budget_s = None if steps is not None else resolve_arm_budget_s(arm, budget_s)
     tmp_root = Path(tmp_dir) if tmp_dir is not None else Path(DEFAULT_GEN9_LOSSV2_TMP_ROOT) / arm
     _ensure_clean_shm_tmp(tmp_root)
     try:
         return _run_gen9_lossv2_iso_time_inner(
             arm=arm,
             steps=steps,
-            budget_s=budget_s,
+            budget_s=eff_budget_s,
             seed=seed,
             train_manifest=train_manifest,
             primary_val_manifest=primary_val_manifest,
@@ -3418,17 +3537,18 @@ def _run_gen9_lossv2_iso_time_inner(
             "compliance": stack["compliance"],
             "fp8_info": stack["fp8_info"],
             "opt_hyperparams": stack["opt_hyperparams"],
+            "resolved_opt_hparams": stack["resolved_opt_hparams"],
             "horizon_law": {
                 "actual_T": compute_horizon_law_shrinkage(
                     total_steps,
-                    lr=spec.lr,
-                    mlp_lr=spec.mlp_lr,
-                    aux_conv_lr=spec.aux_conv_lr,
-                    aux_lr=spec.aux_lr,
-                    attn_wd=spec.attn_wd,
-                    mlp_wd=spec.mlp_wd,
-                    aux_conv_wd=spec.aux_conv_wd,
-                    embed_wd=spec.embed_wd,
+                    lr=float(stack["resolved_opt_hparams"]["lr"]),
+                    mlp_lr=float(stack["resolved_opt_hparams"]["mlp_lr"]),
+                    aux_conv_lr=float(stack["resolved_opt_hparams"]["aux_conv_lr"]),
+                    aux_lr=float(stack["resolved_opt_hparams"]["aux_lr"]),
+                    attn_wd=float(stack["resolved_opt_hparams"]["attn_wd"]),
+                    mlp_wd=float(stack["resolved_opt_hparams"]["mlp_wd"]),
+                    aux_conv_wd=float(stack["resolved_opt_hparams"]["aux_conv_wd"]),
+                    embed_wd=float(stack["resolved_opt_hparams"]["embed_wd"]),
                 ),
                 "schedule_integrals": analyze_schedule_integrals(sched, total_steps=total_steps),
             },
@@ -3495,19 +3615,26 @@ def _run_gen9_lossv2_iso_time_inner(
         result["comparison_vs_g9_lossv2_arm4"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON
         )
-    if arm == G9_LOSSV2_ARM8:
+    if arm in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S):
         result["comparison_vs_g9_lossv2_arm7"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON
         )
         result["comparison_vs_g9_arm4_nobrier"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON
         )
+    if arm == G9_LOSSV2_ARM8_600S:
+        result["comparison_vs_g9_lossv2_arm8"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON
+        )
+        result["comparison_vs_q1_arm4_600s"] = build_comparison_vs_anchor(
+            result, DEFAULT_Q1_ARM4_600S_ANCHOR_JSON
+        )
     return result
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Track 2 Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid (+ S16/G9-S3/640^2/Brier/B1/g9a_6) 180s DDP-Native A/B."
+        description="Track 2 Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid (+ S16/G9-S3/640^2/Brier/B1/g9a_6/600s) DDP-Native A/B."
     )
     p.add_argument(
         "--arm",
@@ -3519,6 +3646,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "arm6 (clean g9a_3 cosWSD 0.35 + OccHead-v2 Brier 0.25 on Arm 4), "
             "arm7 (g9a_1 B1 online long-stride aug p_b1=0.50 on Arm 4), "
             "arm8 (Chimera: g9a_1 B1 p_b1=0.40 + g9a_6 GDN2-Freeze/SAMURAI/Triton-Q8, occ_brier=0 on Arm 4), "
+            "arm8_600s (Crown-Jewel 600s walnut-Horizon Super-Chimera Flagship w/ #798 Dynamic Horizon-Law WDs), "
             "or all (--dry-run only)."
         ),
     )
@@ -3537,7 +3665,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dry-run", action="store_true", help="Zero-GPU meta/CPU readiness audit.")
     p.add_argument("--smoke", action="store_true", help="Fast GB300 smoke (256/384/512 T=8/16 + Loss v2 + Hexa + CD + eval).")
     p.add_argument("--steps", type=int, default=None, help="Fixed step count (overrides --budget-s).")
-    p.add_argument("--budget-s", type=float, default=180.0, help="Iso-time budget in seconds (default: 180.0).")
+    p.add_argument(
+        "--budget-s",
+        type=float,
+        default=None,
+        help="Iso-time budget in seconds (defaults to arm spec: 180.0s for Arms 1-8, 600.0s for arm8_600s).",
+    )
     p.add_argument("--seed", type=int, default=42, help="Global RNG seed.")
     p.add_argument("--val-batch-size", type=int, default=16)
     p.add_argument("--t16-val-batch-size", type=int, default=8)

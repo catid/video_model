@@ -14,6 +14,8 @@ from gb300_frontier_archs.transfer_ablations.gen9_lossv2_hexa_ab_runner import (
     DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON,
     DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON,
     DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON,
+    DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON,
+    DEFAULT_Q1_ARM4_600S_ANCHOR_JSON,
     G9_LOSSV2_ARM1,
     G9_LOSSV2_ARM2,
     G9_LOSSV2_ARM3,
@@ -22,6 +24,7 @@ from gb300_frontier_archs.transfer_ablations.gen9_lossv2_hexa_ab_runner import (
     G9_LOSSV2_ARM6,
     G9_LOSSV2_ARM7,
     G9_LOSSV2_ARM8,
+    G9_LOSSV2_ARM8_600S,
     GEN8A_CURRICULUM_NAME,
     GEN9_COSWSD35_SCHEDULE_NAME,
     GEN9_LOSSV2_SPECS,
@@ -38,7 +41,9 @@ from gb300_frontier_archs.transfer_ablations.gen9_lossv2_hexa_ab_runner import (
     compute_stationary_cooldown_remain,
     compute_stationary_r14_aug_params,
     main as runner_main,
+    resolve_arm_budget_s,
     resolve_arm_curriculum,
+    resolve_arm_opt_hparams,
     resolve_gen9_lossv2_arm_name,
     run_gen9_lossv2_dry_run_audit,
     run_gen9_lossv2_gpu_smoke,
@@ -76,8 +81,34 @@ def test_gen9_lossv2_arm_spec_and_stationary_schedules_cpu() -> None:
     assert resolve_gen9_lossv2_arm_name("arm8") == G9_LOSSV2_ARM8
     assert resolve_gen9_lossv2_arm_name("chimera_b1_g9a6_q8") == G9_LOSSV2_ARM8
     assert resolve_gen9_lossv2_arm_name("chimera") == G9_LOSSV2_ARM8
+    assert resolve_gen9_lossv2_arm_name("arm8_600s") == G9_LOSSV2_ARM8_600S
+    assert resolve_gen9_lossv2_arm_name("chimera_600s") == G9_LOSSV2_ARM8_600S
+    assert resolve_gen9_lossv2_arm_name("g9_lossv2_arm8_600s") == G9_LOSSV2_ARM8_600S
     with pytest.raises(ValueError, match="Unknown Gen 9A Loss v2 arm"):
         resolve_gen9_lossv2_arm_name("does_not_exist")
+
+    # Verify Arm 8 600s (`#628` Crown-Jewel Flagship: 600.0s default + exact `#798` Dynamic Horizon-Law WDs!)
+    s8_600 = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM8_600S]
+    assert s8_600.default_budget_s == pytest.approx(600.0)
+    assert s8_600.use_dynamic_horizon_law_wd is True
+    assert s8_600.use_b1_longstride_aug is True and s8_600.b1_longstride_prob == pytest.approx(0.40)
+    assert s8_600.use_g9a6_pillar is True and s8_600.occ_brier_weight == 0.0
+    assert resolve_arm_budget_s("arm8", None) == pytest.approx(180.0)
+    assert resolve_arm_budget_s("arm8_600s", None) == pytest.approx(600.0)
+    assert resolve_arm_budget_s("arm8_600s", 300.0) == pytest.approx(300.0)
+    # Exact `#798` cosWSD(0.30) Horizon-Law WDs (`30.12/T`, `109.1/T`, `76.4/T`) + safe `<1000` fallback!
+    hp_4600 = resolve_arm_opt_hparams(s8_600, 4600)
+    hp_4400 = resolve_arm_opt_hparams(s8_600, 4400)
+    hp_probe = resolve_arm_opt_hparams(s8_600, 100)
+    assert hp_4600["dynamic"] is True and hp_4600["used_fallback"] is False
+    assert hp_4600["attn_wd"] == pytest.approx(30.12 / 4600.0, abs=1e-6)
+    assert hp_4600["mlp_wd"] == pytest.approx(109.1 / 4600.0, abs=1e-6)
+    assert hp_4600["aux_conv_wd"] == pytest.approx(76.4 / 4600.0, abs=1e-6)
+    assert hp_4400["attn_wd"] * 4400.0 == pytest.approx(hp_4600["attn_wd"] * 4600.0, abs=1e-2)
+    assert hp_probe["used_fallback"] is True and hp_probe["effective_T"] == 4600
+    assert hp_probe["attn_wd"] == pytest.approx(hp_4600["attn_wd"])
+    hp_static = resolve_arm_opt_hparams(GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM8], 1390)
+    assert hp_static["dynamic"] is False and hp_static["attn_wd"] == pytest.approx(0.0052)
 
     # Verify Arm 8 (Chimera: `g9a_1` B1 p_b1=0.40 + `g9a_6` GDN2-Freeze/SAMURAI/Triton-Q8, occ_brier=0!)
     s8 = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM8]
@@ -435,6 +466,7 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
         G9_LOSSV2_ARM6,
         G9_LOSSV2_ARM7,
         G9_LOSSV2_ARM8,
+        G9_LOSSV2_ARM8_600S,
     ):
         a = rep["arms"][arm_id]
         assert a["n_tier1_matrices"] == 48
@@ -447,7 +479,7 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
         assert a["gen9_q1_v2"]["fa3d_wo_patched"] == 4
         assert a["s15b_fp8_sdpa"]["patched"] == 4
         assert a["param_ids_preserved"] is True and a["unpatch_clean"] is True
-        if arm_id in (G9_LOSSV2_ARM4, G9_LOSSV2_ARM5, G9_LOSSV2_ARM6, G9_LOSSV2_ARM7, G9_LOSSV2_ARM8):
+        if arm_id in (G9_LOSSV2_ARM4, G9_LOSSV2_ARM5, G9_LOSSV2_ARM6, G9_LOSSV2_ARM7, G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S):
             assert a["use_s16_decoder"] is True and a["use_g9_s3_okls"] is True
             assert a["gen9_decoder_2tap_ic2_fast"]["patched_fpn_decoder"] == 1
             assert a["gen9_decoder_2tap_ic2_fast"]["patched_convnext_s2"] == 1
@@ -468,7 +500,7 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
             assert a["occ_brier_cpu_check"] == pytest.approx(0.25)
         else:
             assert a["occ_brier_weight"] == 0.0
-        if arm_id in (G9_LOSSV2_ARM7, G9_LOSSV2_ARM8):
+        if arm_id in (G9_LOSSV2_ARM7, G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S):
             assert a["use_b1_longstride_aug"] is True
             b1c = a["b1_cpu_check"]
             assert b1c is not None
@@ -482,19 +514,30 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
             assert b1c["cd_p1.00"]["b1_longstride_prob"] == pytest.approx(0.15)
         else:
             assert a["use_b1_longstride_aug"] is False
-        if arm_id == G9_LOSSV2_ARM8:
+        if arm_id in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S):
             assert a["use_g9a6_pillar"] is True
             assert a["g9a6_routing"]["phase1_normuon_leaks"] == 0
             assert a["g9a6_routing"]["phase2_normuon_params"] > 0
             assert a["g9a6_patch"] is not None
         else:
             assert a["use_g9a6_pillar"] is False
+        if arm_id == G9_LOSSV2_ARM8_600S:
+            assert a["default_budget_s"] == pytest.approx(600.0)
+            assert a["use_dynamic_horizon_law_wd"] is True
+            assert a["resolved_opt_hparams_ref"]["dynamic"] is True
+        else:
+            assert a["default_budget_s"] == pytest.approx(180.0)
+            assert a["use_dynamic_horizon_law_wd"] is False
     assert DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON.exists()
     assert DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON.exists()
+    assert DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON.exists()
     assert DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON.exists()
+    assert DEFAULT_Q1_ARM4_600S_ANCHOR_JSON.exists()
     assert rep["g9_lossv2_arm4_anchor_present"] is True
     assert rep["g9_lossv2_arm7_anchor_present"] is True
+    assert rep["g9_lossv2_arm8_anchor_present"] is True
     assert rep["g9_arm4_nobrier_anchor_present"] is True
+    assert rep["q1_arm4_600s_anchor_present"] is True
 
     # File size & static hygiene check on BOTH runner & test
     runner_p = Path(__file__).resolve().parent / "gen9_lossv2_hexa_ab_runner.py"
@@ -542,6 +585,20 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
         assert cmp is not None
         assert cmp["pri_composed_tta_full_pp"]["delta"] > 0.0
         assert cmp["dancetrack_tta_full_pp"]["delta"] > 0.0
+    if DEFAULT_Q1_ARM4_600S_ANCHOR_JSON.exists():
+        dummy_600 = {
+            "arm": G9_LOSSV2_ARM8_600S,
+            "total_steps": 4600,
+            "peak_vram_gib": 74.9,
+            "stage_median_step_ms": {"512_T8": 150.0, "512_T16": 197.0},
+            "dual_val": {"headline": {"best_pri_hmm_JF": 0.500}},
+            "t16_eval": {"live": {"hmm_bayes_best_JF": 0.540}},
+        }
+        cmp600 = build_comparison_vs_anchor(dummy_600, DEFAULT_Q1_ARM4_600S_ANCHOR_JSON)
+        assert cmp600 is not None
+        assert cmp600["pri_dual_val_hmm_pp"]["anchor"] == pytest.approx(45.0791, abs=1e-2)
+        assert cmp600["t16_std_hmm_pp"]["anchor"] == pytest.approx(50.8033, abs=1e-2)
+        assert cmp600["t16_std_hmm_pp"]["delta"] > 0.0
 
 
 def test_cli_guard_rejects_multi_arm_gpu_cpu() -> None:
