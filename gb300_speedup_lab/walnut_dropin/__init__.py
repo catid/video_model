@@ -2,9 +2,17 @@
 
 Public entry points:
   - `WALNUT_PRESETS`: Canonical verified presets —
-      * Gen 9B `S17 Pure-Lossless` Flagships (ALL literal 1-line post-optimizer drop-ins, `100%` original `GroupNorm`
-        intact, ZERO `RMSNorm2D`, ZERO broken Gluon `4c32638`, `nvfp4_skip_last_n=1`, synced cleanly to live `1716a62`
-        + `5f39943` `s17_stem_gdn2_640_fast` + `48ef101` records!):
+      * Gen 9B `S18 + Opt Wave-6` Pure-Lossless 1-Line Flagships (ALL literal 1-line post-optimizer drop-ins,
+        `100%` original `GroupNorm` intact, ZERO `RMSNorm2D`, ZERO `HOLD` Gluon, `nvfp4_skip_last_n=1`, synced
+        cleanly to live `1716a62` + `5f39943` `S17` + `2a665dc` `S18` + `f05faa1` `Opt Wave-6`!):
+        - `s18_pure_gen9_ddp` (**🏆 #1 `8× B300` DDP-Native Gen 9B Production Flagship**, `0` CG, `0` Gluon):
+          `s17_pure_gen9_ddp` + `s18_corr_loss_640_fast` (`-3.48 ms` PS4x / `-2.45 ms` 2-Tap @ `640²`, `0` spills) +
+          `opt_wave6_fused_step` (`-4.15 ms` `1× GB300` / `-0.56..0.90 ms` `opt+ema` & `-3.81 ms` full `8× B300`, `0` spills).
+        - `s18_pure_lossless_ddp` (**#1 `8× B300` DDP-Native Pure Lossless Gen 9B**, `0` NVFP4, `0` FP8 SDPA, `0` Gluon, `0` CG):
+          `s17_pure_lossless_ddp` + `s18_corr_loss_640_fast` + `opt_wave6_fused_step`.
+        - `s18_pure_gen9_q1v2_cg` (**#1 `1× GB300` Solo/CG Gen 9B `Q1-v2 Hybrid skipA` Flagship**, `0` Gluon):
+          `s17_pure_gen9_q1v2_cg` + `s18_corr_loss_640_fast` + `opt_wave6_fused_step`.
+      * Gen 9B `S17 Pure-Lossless` Flagships (frozen backwards-compatible 1-line drop-ins, `5f39943` + `48ef101`):
         - `s17_pure_gen9_ddp` (**🏆 #1 `8× B300` DDP-Native Gen 9B Production Flagship**, `0` CG — Preset `#90`:
           **`129.38 ms` `512²` FIRST SUB-`130 ms` `0`-CG / `173.89 ms` `640²` FASTER than unpatched `384²`!**):
           `s16_gen9_full_ddp` + `s17_stem_gdn2_640_fast` (`174/174` kernels `0` spills, `SMEM <= 48 KiB`, `0.0` det).

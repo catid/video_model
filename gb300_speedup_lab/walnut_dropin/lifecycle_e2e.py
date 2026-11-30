@@ -1,8 +1,16 @@
 """1-Call `walnut` Drop-In Speedup Integration & Full `train_vos.py` Lifecycle Verification.
 
 Provides production-ready drop-in integration for the verified GB300 / B300 Gen-7, Gen-8B, & Gen-9 Track-1+2 stacks
-— including **Gen 9B `S17 Pure-Lossless` & `S16` 1-Line Presets (`5f39943` + `48ef101` + `dca44d8` + `5e32f47` + live `1716a62`)**:
-  * `s17_pure_gen9_ddp` (**#1 `8× B300` DDP-Native Gen 9B Pure-Lossless-S17 Production Flagship**, `5f39943` + `48ef101`,
+— including **Gen 9B `S18 + Opt Wave-6`, `S17 Pure-Lossless`, & `S16` 1-Line Presets (`f05faa1` + `2a665dc` + `5f39943` + `48ef101` + live `1716a62`)**:
+  * `s18_pure_gen9_ddp` (**#1 `8× B300` DDP-Native Gen 9B Pure-Lossless `S17 + S18 + Opt Wave-6` Production Flagship**,
+    `2a665dc` + `f05faa1`, `0` Trunk/Loss CG, `0` `HOLD` Gluon): full `s17_pure_gen9_ddp` + `s18_corr_loss_640_fast`
+    (`-3.48 ms` PS4x / `-2.45 ms` 2-Tap @ `640²`, `0` spills / `SMEM <= 97 KiB`) + `opt_wave6_fused_step`
+    (`-4.15 ms` `1× GB300` / `-0.56..0.90 ms` `opt+ema` & `-3.81 ms` full `8× B300`, `0` spills / `SMEM <= 48.05 KiB`),
+  * `s18_pure_lossless_ddp` (**#1 `8× B300` DDP-Native Pure Lossless Gen 9B**, `0` NVFP4, `0` FP8 SDPA, `0` Gluon, `0` CG):
+    full `s17_pure_lossless_ddp` + `s18_corr_loss_640_fast` + `opt_wave6_fused_step` (`100%` orig `nn.GroupNorm`),
+  * `s18_pure_gen9_q1v2_cg` (**#1 `1× GB300` Solo/CG Gen 9B `Q1-v2 Hybrid skipA` Flagship**, `0` Gluon):
+    full `s17_pure_gen9_q1v2_cg` + `s18_corr_loss_640_fast` + `opt_wave6_fused_step`,
+  * `s17_pure_gen9_ddp` (`8× B300` DDP-Native Gen 9B Pure-Lossless-S17, `5f39943` + `48ef101`,
     `0` Trunk/Loss CG, `0` broken Gluon `4c32638`): full `s16_gen9_full_ddp` + `s17_stem_gdn2_640_fast` (`174/174` kernels
     `0` spills / `SMEM <= 48 KiB`, `100%` original `nn.GroupNorm`, `0.0` bitwise determinism) -> Preset `#90`
     **`129.38 ms` `512²` (FIRST SUB-`130 ms` `0`-CG!) / `173.89 ms` `640²` (`-14.88 ms`, FASTER than unpatched `384²`!)**,
@@ -499,6 +507,53 @@ WALNUT_PRESETS: dict[str, tuple[str, ...]] = {
     )
     + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
     + ("s17_stem_gdn2_640_fast", "vos_loss_q4_wave7", "trunk_cudagraph", "batched_sharded_ema", "ema_k4"),
+    # --- Gen 9B `S18 + Opt Wave-6` Pure-Lossless Flagships (`2a665dc` + `f05faa1`, `0` HOLD Gluon, `100%` orig GN!) ---
+    # 28. #1 `8x B300` DDP-Native Gen 9B Production Flagship (`0` CG, `0` Gluon):
+    #     `s17_pure_gen9_ddp` + `s18_corr_loss_640_fast` + `opt_wave6_fused_step` (`0` spills, `SMEM <= 97 KiB`)!
+    "s18_pure_gen9_ddp": (
+        "native_asym_kv",
+        "gen9_q1_v2_hybrid",
+        "fa3d_fused_fp8_sdpa",
+    )
+    + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
+    + (
+        "s17_stem_gdn2_640_fast",
+        "s18_corr_loss_640_fast",
+        "opt_wave6_fused_step",
+        "vos_loss_gen9_v2",
+        "ddp_bf16_zclip_hook",
+        "hexa_power_ema_swa",
+    ),
+    # 29. #1 `8x B300` DDP-Native Pure Lossless Gen 9B (`0` NVFP4, `0` FP8 SDPA, `0` Gluon, `0` CG, `100%` orig GN):
+    "s18_pure_lossless_ddp": (
+        "gen9_mxfp8_v2",
+    )
+    + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
+    + (
+        "s17_stem_gdn2_640_fast",
+        "s18_corr_loss_640_fast",
+        "opt_wave6_fused_step",
+        "vos_loss_q4_wave7",
+        "ddp_bf16_zclip_hook",
+        "batched_sharded_ema",
+        "ema_k4",
+    ),
+    # 30. #1 `1x GB300` Solo/CG Gen 9B `Q1-v2 Hybrid skipA + S17 + S18 + Opt Wave-6` Flagship (`0` Gluon!):
+    "s18_pure_gen9_q1v2_cg": (
+        "native_asym_kv",
+        "gen9_q1_v2_hybrid",
+        "fa3d_fused_fp8_sdpa",
+    )
+    + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
+    + (
+        "s17_stem_gdn2_640_fast",
+        "s18_corr_loss_640_fast",
+        "opt_wave6_fused_step",
+        "vos_loss_q4_wave7",
+        "trunk_cudagraph",
+        "batched_sharded_ema",
+        "ema_k4",
+    ),
 }
 
 
@@ -1464,6 +1519,7 @@ def apply_walnut_pre_opt_stack(
         "hyena_q3_wave7",
         "hyena_640_wave10",
         "s17_stem_gdn2_640_fast",
+        "s18_corr_loss_640_fast",
         "gluon_nvfp4_hyena_sm103",
         "wave7_l2_crossblock",
         "wave7_q1_nvfp4_qkv",
@@ -1841,6 +1897,7 @@ def apply_walnut_speedup_stack(
                 "opt_wave4_okls_tma_syrk",
                 "opt_wave5_gen9_okls",
                 "fused_zclip",
+                "opt_wave6_fused_step",
             )
         ]
     if ctx.criterion is None:
