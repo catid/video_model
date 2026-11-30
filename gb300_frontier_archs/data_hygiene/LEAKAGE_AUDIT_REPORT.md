@@ -100,8 +100,8 @@ precedent: 117 LaSOT-test windows removed in `dataset-2026.11.26.25`, `evidence/
 | | value |
 |---|---|
 | Parent (latest verified packed annotations, v72) | `release/v72-build/annotations`, manifest sha256 `423b58c2…4440` |
-| Decision | `physical-exclusions.json` (30 `train_v2/train` rows, each bound to its full row SHA-256; 15 evidence fingerprints), sha256 `eecba37f…ce50` |
-| Dry-run output (in `/dev/shm/leakage_audit/purge/annotations`, new manifest sha256 `65a54a21…7f8d`) | `train_v2/train` **23,352 → 23,322**; `train_v2/val_internal` 1,223 = 1,223; `exp_4k_v1` 565/53 unchanged; 315 chunks reused byte-identical, 29 rewritten, 0 dropped; 824 tracks removed |
+| Decision | `physical-exclusions.json` (30 `train_v2/train` rows, each bound to its full row SHA-256; 14 evidence fingerprints), sha256 `28585e30…4210` |
+| Dry-run output (in `/dev/shm/leakage_audit/purge/annotations`, new manifest sha256 `31679654…7a65`) | `train_v2/train` **23,352 → 23,322**; `train_v2/val_internal` 1,223 = 1,223; `exp_4k_v1` 565/53 unchanged; 315 chunks reused byte-identical, 29 rewritten, 0 dropped; 824 tracks removed |
 | Independent verification (my own re-read of both packed releases) | exactly the 30 blocklist windows removed, 0 added, all 25,163 survivors byte-identical, val_internal identical, **0** rows of the 18 blocked videos remain in any train partition |
 
 Not done (needs a session with publish rights / outside this audit): (1) `release_companions_filter.py build|finalize` (companion packages keyed by these windows: mask-identity, BURST authorship, MOSE masks, …;

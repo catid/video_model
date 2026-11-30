@@ -1,0 +1,292 @@
+{
+ "evidence_sha256": [
+  "0c465c1759fbf655f3b64d877203a8f86c54b66fdd7415aa39523565c22d7efa",
+  "11ded4f3ad06ca69ab9904b5da277ebaec283fab8bcfc19060207506a76a084a",
+  "4ae51d1501b0527031e11473e9788b98af48e5aec4e42eeeffdaf3128a3dfdf8",
+  "4cd3e22bc704547521004ece01aaab7ff475766bfbfa5ec93bef11c1cf074a8d",
+  "7501bc4701568bbe8659d9990f008f3976586ed1330a65e6acf1fafb91a99d10",
+  "7f976998f673617d4d1abaf2ba01d36a8ef0d977a374094599e38108f40c6f33",
+  "8c5e5475ed9301a04ff32e7a5f1e955b6b07be2768721538ff4220073bb03c02",
+  "991a462676afa6acc16e9dc159860c6daa7a4ec7ec585f804da06d6f2d7100df",
+  "a0e1ff62100fd59e58ef870850f3cf189f7ebb5af77ce7c9b3f8e976aef37e48",
+  "a33b486b456da513d1bc4c8941e01b916dedf5ae34eb7a1ba9363997b1b06938",
+  "acaa3602298c374c60a64249731679ff55691d211bb651584a5016240872aee2",
+  "e6f1ccb1cfb24a453c2aa5b3d6ceff633b25fe863fcee1af57c25fa2b7ed4038",
+  "ec6ef96893ef3e4a6f6d013e8768d284784ffd06173907ee464afc2e53ecab61",
+  "ff6b4c5d381d215e2b8eab3372ed52b07251feb2ff3584cef223496fe62ffc07"
+ ],
+ "exclude": [
+  {
+   "clip_id": "burst__Charades__9M48H__f000000_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:xQZlxhxV); train video burst:Charades/9M48H"
+   ],
+   "release": "train_v2",
+   "row_sha256": "f3cc23d9005749e1aad12f9bb498bccd3fe33fcf4c282d148f88e835a352cfba",
+   "split": "train"
+  },
+  {
+   "clip_id": "burst__Charades__WJ1GN__f000125_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:M1m4Da5P); train video burst:Charades/WJ1GN"
+   ],
+   "release": "train_v2",
+   "row_sha256": "708c15291def833e3ca782ca9f45ef7edc9056403d18ceb0bb1dad0c06fa2e3c",
+   "split": "train"
+  },
+  {
+   "clip_id": "burst__Charades__WJ1GN__f000500_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:M1m4Da5P); train video burst:Charades/WJ1GN"
+   ],
+   "release": "train_v2",
+   "row_sha256": "3c7a57c6b757fb3c4b39663c1adc70ba358eac86e097a16d016fa16c26b254fb",
+   "split": "train"
+  },
+  {
+   "clip_id": "burst__Charades__YXQWH__f000390_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:oumJeR9i); train video burst:Charades/YXQWH"
+   ],
+   "release": "train_v2",
+   "row_sha256": "cdd7b0ec2ce2922dd5b29542606174ec83b0568bb1a68fe0cd330e14c1288866",
+   "split": "train"
+  },
+  {
+   "clip_id": "burst__Charades__YXQWH__f000650_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:oumJeR9i); train video burst:Charades/YXQWH"
+   ],
+   "release": "train_v2",
+   "row_sha256": "8865d8f342a4d1f5ad95741958acbeeeff2d59179bc1a2781594fc1584ec5d3d",
+   "split": "train"
+  },
+  {
+   "clip_id": "burst__LaSOT__bird-11__f000534_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:Erx5Q6Vf); train video burst:LaSOT/bird-11"
+   ],
+   "release": "train_v2",
+   "row_sha256": "45db88e9eb0fe75e9d894fe22ae8e71532a21f3ad61acc33be63c4ad27a2a20e",
+   "split": "train"
+  },
+  {
+   "clip_id": "burst__LaSOT__bird-11__f000700_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:Erx5Q6Vf); train video burst:LaSOT/bird-11"
+   ],
+   "release": "train_v2",
+   "row_sha256": "1e0a6f33fae99897767b05a9a9503deb632832c648473e3f0ce8dee2856c380c",
+   "split": "train"
+  },
+  {
+   "clip_id": "burst__LaSOT__boat-9__f000178_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:rUaDdVmD); train video burst:LaSOT/boat-9"
+   ],
+   "release": "train_v2",
+   "row_sha256": "8aa0a5b240fc7b3e4a3dbb53db0ff74cf41fb48640a2636dc6e80deee79f0ecc",
+   "split": "train"
+  },
+  {
+   "clip_id": "burst__LaSOT__boat-9__f000350_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:rUaDdVmD); train video burst:LaSOT/boat-9"
+   ],
+   "release": "train_v2",
+   "row_sha256": "ba83337c32b6b1cee9f7e7fa0659d3ce3be0a2583111f962a6cb531181fdf24c",
+   "split": "train"
+  },
+  {
+   "clip_id": "burst__LaSOT__microphone-13__f000350_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:K3OUeINk); train video burst:LaSOT/microphone-13"
+   ],
+   "release": "train_v2",
+   "row_sha256": "28388342da1a0dd821911618b6cff76708a86be29e03a0e87b2090e0660c0d7a",
+   "split": "train"
+  },
+  {
+   "clip_id": "burst__LaSOT__microphone-13__f000534_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:K3OUeINk); train video burst:LaSOT/microphone-13"
+   ],
+   "release": "train_v2",
+   "row_sha256": "ab4d4ac0cf93416602e26c4a4fccd49b679e427d91430e799a0f9d84411270a8",
+   "split": "train"
+  },
+  {
+   "clip_id": "burst__LaSOT__microphone-13__f000875_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:K3OUeINk); train video burst:LaSOT/microphone-13"
+   ],
+   "release": "train_v2",
+   "row_sha256": "ca3dfa341b81407ed55be6bec4c431d660b64e2b607128601b872d1a7d4bb155",
+   "split": "train"
+  },
+  {
+   "clip_id": "dancetrack__dancetrack0039__f000754_n31",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:nfQY35A1); train video dancetrack:dancetrack0039"
+   ],
+   "release": "train_v2",
+   "row_sha256": "98e4551ad0dbc2c4985bf0a6089150f7fa1a0fce70db9c94cb4b4aebea75a561",
+   "split": "train"
+  },
+  {
+   "clip_id": "hfps__dancetrack__dancetrack0039__f000000_n56",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:nfQY35A1); train video dancetrack:dancetrack0039"
+   ],
+   "release": "train_v2",
+   "row_sha256": "8b5bb701ec9409240df31ace0a7b4ae32eaa1432b34b78266a24f76d5e6ae071",
+   "split": "train"
+  },
+  {
+   "clip_id": "hfps__dancetrack__dancetrack0039__f000056_n56",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:nfQY35A1); train video dancetrack:dancetrack0039"
+   ],
+   "release": "train_v2",
+   "row_sha256": "5b36b13627fbc19aa9ff640de43b66e65be23989a9ac36462b365e249759c495",
+   "split": "train"
+  },
+  {
+   "clip_id": "hfps__dancetrack__dancetrack0039__f000112_n56",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:nfQY35A1); train video dancetrack:dancetrack0039"
+   ],
+   "release": "train_v2",
+   "row_sha256": "946bb1e674321b3f4df4006b675189aab1125b5e1da9e8a85c4b6e897eb8cf14",
+   "split": "train"
+  },
+  {
+   "clip_id": "hfps__dancetrack__dancetrack0039__f000280_n56",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:nfQY35A1); train video dancetrack:dancetrack0039"
+   ],
+   "release": "train_v2",
+   "row_sha256": "71e1204b64b5e9c92895c356cf5a87c5be4c0183beeef1134b1ee6e6776dfa0c",
+   "split": "train"
+  },
+  {
+   "clip_id": "hfps__dancetrack__dancetrack0039__f000728_n56",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:nfQY35A1); train video dancetrack:dancetrack0039"
+   ],
+   "release": "train_v2",
+   "row_sha256": "d32bc10fdec5b474b06ba47aea5e44f838f4bc338dcedcc5b44d6ce40723c1e0",
+   "split": "train"
+  },
+  {
+   "clip_id": "mosev2__359003f8__f000000_n25",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:UZzAPST3); train video mosev2:359003f8"
+   ],
+   "release": "train_v2",
+   "row_sha256": "aaed2c69edf00f39b10ab64597def8f2d0b50861cdb56cdea2c8ecab82432723",
+   "split": "train"
+  },
+  {
+   "clip_id": "mosev2__46d140ea__f000000_n31",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:9HEh93ef); train video mosev2:46d140ea"
+   ],
+   "release": "train_v2",
+   "row_sha256": "3a1b02c81a62fe650d18aaa852dc40d5b598e9bc89463852028e3e31265ded69",
+   "split": "train"
+  },
+  {
+   "clip_id": "mosev2__494dd91d__f000076_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:9HEh93ef); train video mosev2:494dd91d"
+   ],
+   "release": "train_v2",
+   "row_sha256": "f636be4213a33992aa213315d2d9acd4a12ceb03cf69a09ea53c13705913c228",
+   "split": "train"
+  },
+  {
+   "clip_id": "mosev2__526195de__f000076_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:P7Ql6wAB); train video mosev2:526195de"
+   ],
+   "release": "train_v2",
+   "row_sha256": "77353eca627fb2e8966cebd8ced763d1b07453946814bdf151ab3bbe673730dc",
+   "split": "train"
+  },
+  {
+   "clip_id": "mosev2__75c34dc5__f000076_n19",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:bxjTooAn); train video mosev2:75c34dc5"
+   ],
+   "release": "train_v2",
+   "row_sha256": "bb6463aac4f89bad0b56d064b72b642fd592645bdef5ce770e4c847b5c04dd2c",
+   "split": "train"
+  },
+  {
+   "clip_id": "mosev2__85aa3b0e__f000300_n31",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:HYSm91eM); train video mosev2:85aa3b0e"
+   ],
+   "release": "train_v2",
+   "row_sha256": "f20bc4a78d518c12a545e7c66b35792f05acc2a65ae390cec303ccba22cad018",
+   "split": "train"
+  },
+  {
+   "clip_id": "mosev2__vgasx27o__f000000_n31",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:iq1d8sVh); train video mosev2:vgasx27o"
+   ],
+   "release": "train_v2",
+   "row_sha256": "0d1c6a41f90d0a21997d35f93361560bdc8ab8d9c9bb0206361eaf4067484d8c",
+   "split": "train"
+  },
+  {
+   "clip_id": "reid__burst__LaSOT__boat-9__f000660_n72",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:rUaDdVmD); train video burst:LaSOT/boat-9"
+   ],
+   "release": "train_v2",
+   "row_sha256": "30c6ede004b71e0bfa108569aa80eeec72442be697da80db03aefbdd8f05c394",
+   "split": "train"
+  },
+  {
+   "clip_id": "reid__mosev2__37af9ac1__f000000_n75",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:P7Ql6wAB); train video mosev2:37af9ac1"
+   ],
+   "release": "train_v2",
+   "row_sha256": "d7475abad01e34d33d8603f165745160d68a64e95cf6b2f9b45b590710dede6f",
+   "split": "train"
+  },
+  {
+   "clip_id": "reid__mosev2__e6348d2c__f000000_n36",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:P7Ql6wAB); train video mosev2:e6348d2c"
+   ],
+   "release": "train_v2",
+   "row_sha256": "a01e06b7aeb51ac5d841c1a8ed4d2a4229bddaf0e686beca661526d91f18656d",
+   "split": "train"
+  },
+  {
+   "clip_id": "reid__mosev2__e7b34ab6__f000000_n69",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:P7Ql6wAB); train video mosev2:e7b34ab6"
+   ],
+   "release": "train_v2",
+   "row_sha256": "6f195a2b38ac859c9597aa3fd268ddd9a5fe0606c12aa2a6fa049ee0d5a18403",
+   "split": "train"
+  },
+  {
+   "clip_id": "reid__mosev2__fac3378e__f000000_n75",
+   "reasons": [
+    "Original footage is pixel-identical to a Primary validation video (val_videos.json, LVOS v2 lvos_v2:bxjTooAn); train video mosev2:fac3378e"
+   ],
+   "release": "train_v2",
+   "row_sha256": "065c9dbae7f9357189bdb9475f8cbc89db56ca293a34c1fd50e2c9b4abb88702",
+   "split": "train"
+  }
+ ],
+ "parent_manifest_sha256": "423b58c2427e227d7727df73294b404371788941bc831191e37e25c001424440",
+ "version": "physical.train.exclusions.v1"
+}
