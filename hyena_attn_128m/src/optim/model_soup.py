@@ -26,6 +26,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 
+from src.security import safe_torch_load
+
 DEFAULT_ALIAS_PREFIX_PAIRS: Tuple[Tuple[str, str], ...] = (
     ("backbone.", "feature_encoder.backbone."),
     ("neck.", "feature_encoder.neck."),
@@ -354,7 +356,7 @@ def _load_and_validate_checkpoints(
         p = Path(raw_p)
         if not p.is_file():
             raise FileNotFoundError(f"Checkpoint not found: {p}")
-        ckpt = torch.load(p, map_location="cpu", weights_only=False)
+        ckpt = safe_torch_load(p, map_location="cpu")
         sd, res_src, meta = extract_checkpoint_state_dict(ckpt, source=source)
         sds.append(sd)
         sources.append(res_src)
@@ -792,7 +794,7 @@ def build_in_run_ema_soup(
     cand_sds: List[Dict[str, torch.Tensor]] = []
     cand_labels: List[str] = []
     for cp in cand_paths:
-        raw_ck = torch.load(cp, map_location="cpu", weights_only=False)
+        raw_ck = safe_torch_load(cp, map_location="cpu")
         sd, _, meta = extract_checkpoint_state_dict(raw_ck, source="auto")
         cand_sds.append(sd)
         lbl = str(raw_ck.get("ema_name") or meta.get("best_ema") or cp.stem) if isinstance(raw_ck, Mapping) else cp.stem
@@ -883,7 +885,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         for extra in ("/home/catid/multidim", "/home/catid/multidim/nvSubquadratic"):
             if Path(extra).is_dir() and extra not in sys.path:
                 sys.path.insert(0, extra)
-        first_ckpt = torch.load(ckpt_paths_for_verify[0], map_location="cpu", weights_only=False)
+        first_ckpt = safe_torch_load(ckpt_paths_for_verify[0], map_location="cpu")
         arch_name = first_ckpt.get("arch") if isinstance(first_ckpt, Mapping) else None
         if arch_name:
             from src.models import build_distill_vos_model

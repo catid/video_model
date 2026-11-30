@@ -41,7 +41,7 @@ def load_jsonl_spans(jsonl_path: Path, idx_path: Optional[Path] = None) -> List[
             idx_path = cand_b
 
     if idx_path is not None and idx_path.is_file():
-        arr = np.load(idx_path)
+        arr = np.load(idx_path, allow_pickle=False)
         n = int(arr.shape[0])
         spans: List[Tuple[int, int]] = []
         if arr.dtype.names and "offset" in arr.dtype.names:

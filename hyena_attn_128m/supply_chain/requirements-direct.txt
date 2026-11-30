@@ -1,0 +1,42 @@
+# =============================================================================
+# DIRECT PINNED DEPENDENCIES — /home/catid/distill_vos/
+# Minimal audited set of direct runtime + test dependencies (all 28 packages
+# verified 100% version-identical across all 6 cluster hosts).
+#
+# Policy:
+#   - Exact == pins only (zero >= / ~= / unpinned specs).
+#   - VCS/editable installs pinned to exact 40-char git commit SHAs.
+#   - Local CUDA wheels verified by exact SHA-256.
+#   - Offline installs enforced via local wheelhouse:
+#       pip install --require-hashes --no-deps --no-index \
+#           --find-links /home/catid/distill_vos_env/wheelhouse -r <hashed-lock>
+# =============================================================================
+
+torch==2.14.0+cu132  # record_sha256=22239b99e65570023d18721aa76a079d0fbaf88c3902b3923c8124d1d25822b7
+torchvision==0.29.0+cu132  # record_sha256=ee2402f5e5891e4ca72c34d3335f1438991f49bc5f4f73f4d4e70293e32c9be4
+triton==3.8.0  # record_sha256=fc2579b0a91d3b252a7e44648574f7077e76132467e17795d48ccbbb34b9f858
+nvidia-cudnn-cu13==9.24.0.43  # record_sha256=d022184b7f21077ea5c269ae576089b0220c4dc51b2a132545f5057e0fb2be5a
+nvidia-cudnn-frontend==1.33.0  # record_sha256=bc8f7ab02b68990d9e01232c0ee655f7cecac2fff8e5b4dfc2e73b125f4184aa
+nvidia-cutlass-dsl==4.8.1  # record_sha256=a4c3f446c7f1a0b3ed14d7e5bebf0dbb5f554bd6c6e050b9fa511fd561a3f1f1
+apache-tvm-ffi==0.1.16  # record_sha256=23d74b936562d728a917683e4e4a6fea6756c36637cdb10fa2638b1154447b58
+nvsubquadratic==0.2.0  # git+https://github.com/NVIDIA-BioNeMo/nvSubquadratic.git@095cbc8bca9c96db8611acd3881455a5a64da417
+subquadratic-ops-torch-cu13==0.3.1  # record_sha256=1f277e10d8940c57bf8d1bba570073622a9bae45d2b45edc4f5d67633f67dfcf
+quack-kernels==0.6.5  # record_sha256=b2ab001aa48ec7520fa3da4376b5a53d1f7f1571283e87acab7d15ac339c23fa
+einops==0.8.2  # record_sha256=ef5944342d6deceec96f257c3e3821adc8f4194d0b35ba275e21e152cb092c9b
+omegaconf==2.4.0  # record_sha256=fcdfa54aaf45e1de015101c6da618b61b3dcefe27606d951057f28e3df39be4d
+timm==1.0.24  # record_sha256=bd49d20b03f3050b9adb0387947374af9c0ab94f7553609468ad702142217c8c
+transformers==5.24.0  # record_sha256=67ddb425894e4d5c2be5db1c22d7d1ee5f0c3b57e2616d0c5b5329b8d9393310
+huggingface-hub==2.4.0  # record_sha256=b4d1aa7bd0ba858d67a4347a3846c396b32aed0d7306809baedcee38b395c68d
+safetensors==0.8.0  # record_sha256=a451159689dc91e9cf9419dcb19917bc9298c52f8e5c2f2cf01706fb98125a36
+tokenizers==0.23.3  # record_sha256=892a4fa0fdcdb2417cf758bda562871c733c1454942c38c2236748ef1cd42ebf
+hf-xet==1.8.0  # record_sha256=d662244f0da61653119662b8abe8d9f317d6e042ade03b851c39f1f79c955f51
+numpy==2.5.4  # record_sha256=123074f032407a668bb24a2a226beb048a33bdefa65338efecb2d8f6a6e5709e
+pillow==13.0.0  # record_sha256=370da78ede3bacdf232b6fbf87e790c66ff84f1e9bdf5b4db9cd62bde207d58e
+pyyaml==6.0.4  # record_sha256=a67716fa4658ef57763f561beee14b71430ae8f98ec418f77dfdf661ff36fd2a
+scipy==1.18.1  # record_sha256=d376f6be3fce626b65090112b4498ae3221a25f6c8cb8d5fe46dd9f31d324858
+psutil==7.2.2  # record_sha256=305c47d9965c33fe5c264e86dbd71394fefa94b317e3b49b6ef0f3a08b3c869e
+pytest==9.2.0  # record_sha256=8560080ff4d0162569ef28fded93f7cc0c2c61f70dab467f2fec35ec1b8429fc
+nvidia-dali-cuda130==1.53.0  # record_sha256=7238025c6634ef77853f762a7b87834f51ee42247e559e5d2c3077c929814e6c
+apex==0.1  # local_wheel=apex-0.1-cp312-cp312-linux_x86_64.whl sha256=fa8999f3eb99c711f10ecef550d06ad372123e9ce38edff4c5f75cd1ebd6557b
+causal-conv1d==1.7.0  # local_wheel=causal_conv1d-1.7.0-cp312-cp312-linux_x86_64.whl sha256=d748e91fe7c6138bd67930fc163482e4448f1adddbcdedf1bd997d404affa180
+mamba-ssm==2.3.2.post1  # local_wheel=mamba_ssm-2.3.2.post1-cp312-cp312-linux_x86_64.whl sha256=dd3d30bd8622e85b2bb422cf67ab0b334bf78749f62d6f68d04b362f10870fa9

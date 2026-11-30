@@ -809,7 +809,7 @@ def test_wave19_e2e_cli_dual_self_kd_hard_frame_mine_and_ensemble_eval(tmp_path:
     assert recs[2]["loss_feat"] == 0.0 and recs[3]["loss_feat"] == 0.0
 
     # Verify saved checkpoint is 100% pure-student strict=True (zero teacher1/teacher2 weights leaked)
-    last_ck = torch.load(run_w19 / "last.ckpt", map_location="cpu", weights_only=False)
+    last_ck = torch.load(run_w19 / "last.ckpt", map_location="cpu", weights_only=True)
     fresh = build_student_model({"arch": "toy_video_vos_w18"}, (64, 96), 4)
     fresh.load_state_dict(last_ck["model"], strict=True)
 

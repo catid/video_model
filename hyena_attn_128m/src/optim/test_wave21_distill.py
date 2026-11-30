@@ -461,7 +461,7 @@ def test_in_run_ema_soup_selection_diversity_and_cli(tmp_path: Path) -> None:
     cli_out = tmp_path / "cli_in_run_soup.ckpt"
     model_soup_main(["--from-run-dir", str(run_dir), "--shadows", "swa_75", "swa_90", "--out", str(cli_out)])
     assert cli_out.is_file()
-    cli_ck = torch.load(cli_out, map_location="cpu", weights_only=False)
+    cli_ck = torch.load(cli_out, map_location="cpu", weights_only=True)
     assert cli_ck["soup_metadata"]["shadow_names"] == ["swa_75", "swa_90"]
 
 
@@ -598,7 +598,7 @@ def test_wave21_e2e_cpu_warmstart_diff_lr_full_video_and_ema_soup_candidates(tmp
     assert not (run_a / "ema_soup_candidates").exists(), "Default OFF must not create ema_soup_candidates/"
 
     # Drop 2 parameter keys from Run A best.ckpt to simulate --init-strict false new-module warm-start!
-    src_ck = torch.load(run_a / "best.ckpt", map_location="cpu", weights_only=False)
+    src_ck = torch.load(run_a / "best.ckpt", map_location="cpu", weights_only=True)
     src_sd = dict(src_ck["ema_model"])
     dropped_keys = [k for k in sorted(src_sd.keys()) if "mask_decoder" in k or "head" in k][:2]
     if not dropped_keys:
@@ -679,7 +679,7 @@ def test_wave21_e2e_cpu_warmstart_diff_lr_full_video_and_ema_soup_candidates(tmp
     cand_paths = discover_ema_soup_candidates(run_b)
     assert len(cand_paths) == 3
     for cp in cand_paths:
-        ck = torch.load(cp, map_location="cpu", weights_only=False)
+        ck = torch.load(cp, map_location="cpu", weights_only=True)
         sd, src_k, _ = extract_checkpoint_state_dict(ck, source="auto")
         assert src_k == "ema_model"
         assert not any(tok in k for k in sd for tok in ("teacher", "projector", "wrapper", "_orig_mod"))

@@ -31,6 +31,7 @@ from .components import (
     IterCorr2PassMaskDecoder,
     MultiMaskUncIterCorr2PassMaskDecoder,
     MultiTapSimpleFPNNeck,
+    PS4xMemS8MaskDecoder,
     PS4xMS8FiLMMaskDecoder,
     PS4xS8CorrMaskDecoder,
     PS4xUncIterCorr2PassMaskDecoder,
@@ -56,6 +57,7 @@ from .temporal_mem_attn import (
     MemoryBankAttentionPropagatorMFCorr16,
     MemoryBankAttentionPropagatorMemQuality,
     MemoryBankAttentionPropagatorMemV3,
+    MemoryBankAttentionPropagatorMemS8,
     MemoryBankAttentionPropagatorMS8Corr,
     MemoryBankAttentionPropagatorMultiMask,
     MemoryBankAttentionPropagatorObjPtr,
@@ -66,6 +68,8 @@ from .temporal_mem_attn import (
     MemQualityHeadV2,
     MFBankCorr16,
     MFBankCorr16State,
+    MemS8BankState,
+    MultiFrameLocalCorrS8,
     MultiScaleLocalCorrS8,
     ObjPtrBankState,
     ObjPtrCrossAttnModule,
@@ -175,6 +179,11 @@ WAVE21_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_vit5_s8heavy_sprint_128m",
 )
 
+# Wave 22 Multi-Frame s8 Key->Value Memory Readout (`MemS8`: last M=3 frames, age-dilated 5x5, joint softmax) (~128M ± 2%)
+WAVE22_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_s8_sprint_mems8_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     DISTILL_ARCH_NAMES
@@ -191,6 +200,7 @@ SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     + WAVE19_DISTILL_ARCH_NAMES
     + WAVE20_DISTILL_ARCH_NAMES
     + WAVE21_DISTILL_ARCH_NAMES
+    + WAVE22_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -301,8 +311,20 @@ class CausalVideoDistillVOS(BaseDistillVOS):
             self.mask_encoder = SharedMaskValueEncoder(mem_dim=mem_dim)
         else:
             raise ValueError(f"Unknown mask_encoder_version={mask_encoder_version!r}")
-        if self.decoder_version == "ps4x_ms8film_unc_itercorr2":
-            self.mask_decoder: SharedHighResMaskDecoder = PS4xMS8FiLMMaskDecoder(
+        if self.decoder_version == "ps4x_mems8_unc_itercorr2":
+            self.mask_decoder: SharedHighResMaskDecoder = PS4xMemS8MaskDecoder(
+                mem_dim=mem_dim,
+                p8_dim=p8_dim,
+                p4_dim=p4_dim,
+                proto8_dim=64,
+                proto4_dim=48,
+                unc_dim=32,
+                ps4_dim=32,
+                s8_corr_hidden=32,
+                mems8_hidden=32,
+            )
+        elif self.decoder_version == "ps4x_ms8film_unc_itercorr2":
+            self.mask_decoder = PS4xMS8FiLMMaskDecoder(
                 mem_dim=mem_dim,
                 p8_dim=p8_dim,
                 p4_dim=p4_dim,
@@ -431,6 +453,27 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 num_recent_ptrs=6,
                 num_long_ptrs=10,
                 long_ptr_stride=8,
+            )
+        elif self.propagator_version == "mems8_memv3_16":
+            self.propagator = MemoryBankAttentionPropagatorMemS8(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=max_recent_frames,
+                num_object_slots=16,
+                corr_dim=128,
+                disc_dim=64,
+                max_corr_tokens=2048,
+                prev_vis_conf_thresh=0.35,
+                prev_vis_min_area=0.20,
+                num_recent_ptrs=6,
+                num_long_ptrs=10,
+                long_ptr_stride=8,
+                qual_write_thresh=0.35,
+                p8_dim=p8_dim,
+                corr_s8_dim=32,
+                corr_s8_radius=2,
+                num_s8_mem_frames=3,
             )
         elif self.propagator_version == "ms8corr_memv3_16":
             self.propagator = MemoryBankAttentionPropagatorMS8Corr(
@@ -1206,11 +1249,13 @@ def _build_distill_vos_model_impl(
         "vid_vit5_s8_sprint_s8corr_128m",
         "vid_vit5_s8_sprint_ms8film_128m",
         "vid_vit5_s8heavy_sprint_128m",
+        "vid_vit5_s8_sprint_mems8_128m",
     ):
         is_hgha = arch_name in ("vid_vit5_s8_hgha_corr16_128m", "vid_vit5_s8_hgha_itercorr_128m")
         is_sprint_deep = arch_name == "vid_vit5_s8_sprint_deep_memiou_128m"
         is_s8heavy = arch_name == "vid_vit5_s8heavy_sprint_128m"
         is_ms8film = arch_name == "vid_vit5_s8_sprint_ms8film_128m"
+        is_mems8 = arch_name == "vid_vit5_s8_sprint_mems8_128m"
         is_sprint = arch_name in (
             "vid_vit5_s8_sprint_mfcorr16_128m",
             "vid_vit5_s8_sprint_discmf_128m",
@@ -1222,6 +1267,7 @@ def _build_distill_vos_model_impl(
             "vid_vit5_s8_sprint_s8corr_128m",
             "vid_vit5_s8_sprint_ms8film_128m",
             "vid_vit5_s8heavy_sprint_128m",
+            "vid_vit5_s8_sprint_mems8_128m",
         )
         is_s8corr = arch_name in ("vid_vit5_s8_sprint_s8corr_128m", "vid_vit5_s8heavy_sprint_128m")
         is_ps4_memv3 = arch_name == "vid_vit5_s8_sprint_ps4_memv3_128m"
@@ -1238,6 +1284,8 @@ def _build_distill_vos_model_impl(
         )
         if arch_name == "vid_vit5_s8_hhha_128m":
             prop_ver = "v1"
+        elif is_mems8:
+            prop_ver = "mems8_memv3_16"
         elif is_ms8film:
             prop_ver = "ms8corr_memv3_16"
         elif is_s8corr:
@@ -1256,7 +1304,9 @@ def _build_distill_vos_model_impl(
             prop_ver = "mfcorr16"
         else:
             prop_ver = "corr16"
-        if is_ms8film:
+        if is_mems8:
+            dec_ver = "ps4x_mems8_unc_itercorr2"
+        elif is_ms8film:
             dec_ver = "ps4x_ms8film_unc_itercorr2"
         elif is_s8corr:
             dec_ver = "ps4x_s8corr_unc_itercorr2"
@@ -1270,7 +1320,7 @@ def _build_distill_vos_model_impl(
             dec_ver = "itercorr2"
         else:
             dec_ver = "v1"
-        enc_ver = "comp_aware" if (is_s8corr or is_ms8film) else "shared"
+        enc_ver = "comp_aware" if (is_s8corr or is_ms8film or is_mems8) else "shared"
         if is_sprint_deep:
             # Wave-18 SPRINT-Deep 20-Block (5x H-G-A-A, D=640, heads=10, hidden=2816=11x256) -> 129.021M exact!
             block_pattern: Tuple[str, ...] = ("H_st", "G_st", "A_asym", "A_asym")

@@ -1,0 +1,35 @@
+# Wave-22 Distillation Config: vid_vit5_s8_sprint_mems8_128m (128.97M params)
+# Wave-20 SPRINT 2H:2G:4A + DiscMFBankCorr16 + ObjPtrBank (M=16) + ObjCrossAttn + MemQualityV2 + QualityRankedFIFO +
+# PS4x-GN + CompMemEnc + LocalCorrS8 (t-1, d=1) + Multi-Frame s8 Key->Value Memory Readout (`MultiFrameLocalCorrS8`:
+# last M=3 frames, age-dilated 5x5 windows [t-1 ±16px, t-2 ±32px, t-3 ±48px], ONE joint softmax + dustbin, per-object
+# validity & quality weighting) fused by `PS4xMemS8MaskDecoder` under zero-init `mems8_gamma=0.0`.
+# Exact 0.00e+00 Step-0 warm-startable from vid_vit5_s8_sprint_{s8corr,ps4_memv3,memiou,objptr,discmf}_128m (R20 73.32%)!
+# GPU DDP & 1080p streaming benchmarks pending post-Round-21 acorn GPU verification.
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_vit5_s8_sprint_mems8_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

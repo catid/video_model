@@ -27,6 +27,19 @@ data:
   synth_occlusion_prob: 0.0
   # Opt-in Wave-20 Identical-Lookalike Distractor Copy-Paste Augmentation (0.0 -> disabled; pastes h-flipped shifted clone onto pure BG pixels)
   lookalike_paste_prob: 0.0
+  # Opt-in Wave-22 aug-lab 4-Pillar Video VOS Augmentation Suite (all 0.0 -> disabled, bit-exact legacy parity)
+  # Pillar 1: Smooth Temporal Camera-Trajectory Affine (clip rot/shear/aspect + smooth pan/zoom/roll drift)
+  camera_affine_prob: 0.0
+  # Pillar 2: Temporally-Coherent Cross-Video Multi-Object Copy-Paste / Crowd Synthesis
+  copy_paste_prob: 0.0
+  # Pillar 3: Video Photometric Drift, Grayscale & t>=1 Motion/Defocus/JPEG Degradation
+  video_photo_aug_prob: 0.0
+  grayscale_prob: 0.0
+  temporal_color_drift_prob: 0.0
+  video_degrade_prob: 0.0
+  # Pillar 4: Non-Uniform Variable Temporal Jumps & Frame-0 Prompt-Mask Boundary Jitter
+  var_stride_prob: 0.0
+  prompt_mask_jitter_prob: 0.0
   # Opt-in GPU non-prompt frame random occlusion augmentation (strictly never touches prompt frames!)
   random_occlude_prob: 0.0
   random_occlude_min_area: 0.04
@@ -58,6 +71,8 @@ model:
 teacher:
   enabled: true
   model_id: facebook/sam2.1-hiera-large
+  revision: "665f8e2ad61cf5f53d65644ff27c8ee525124610"
+  local_files_only: true
   teacher_hw: [768, 768]
   compile_mode: default
   non_overlap_masks: true
@@ -69,10 +84,11 @@ teacher:
 aux_teacher:
   enabled: false
   model_id: none
+  revision: null
   teacher_hw: [336, 560]
   compile_mode: default
   vision_chunk_size: 32
-  local_files_only: false
+  local_files_only: true
 
 # Optional Wave-18/19 Born-Again / Cross-Family / Dual-Champion Ensemble Frozen Logit Self-Distillation (opt-in)
 self_kd:
@@ -90,6 +106,24 @@ self_kd:
   boundary_kernel: 3
   schedule: constant
   min_ratio: 0.0
+  # Opt-in Wave-22: distill toward the H-flip TTA average of the frozen champion (false -> legacy single pass)
+  tta_hflip: false
+
+# Opt-in Wave-22 persistent EMA-teacher mask-logit consistency (weight 0.0 -> OFF, zero extra compute)
+consistency:
+  weight: 0.0
+  teacher: "ema:power_s02"
+  hflip: false
+  refresh_every: 50
+  start_frac: 0.0
+  ramp_frac: 0.05
+  end_frac: 1.0
+  temperature: 1.0
+  binary_weight: 1.0
+  multiclass_weight: 0.5
+  conf_thresh: 0.0
+  conf_power: 1.0
+  datasets: []
 
 loss:
   # Hard GT VOS (void-255 & zero mid-video prompt leakage)
@@ -283,6 +317,13 @@ eval:
   val_autolabel_v2_data_root: /home/catid/distill_vos_env/data
   val_autolabel_periodic: false
   include_raw_in_val: true
+  # Opt-in Wave-22 leak-free best.ckpt / final multi-EMA selection (davis -> exact legacy selection)
+  select_metric: davis
+  select_proxy_manifest: null
+  select_proxy_data_root: null
+  select_mix_weights:
+    davis17: 0.25
+    proxy: 0.75
   max_short_side: 480
   max_long_side: 960
   window_size: 8

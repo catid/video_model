@@ -733,3 +733,69 @@ Wave 21 delivers 3 strictly opt-in Stage-2 warm-start, distillation, and zero-co
 
 - **DAVIS-only `best.ckpt` selection does not track 5-ds** (`foureyes_r20_ps4_clean_best_raw_5ds.json`): `r20_stage2_448_ps4_clean_champ_sprint_4g/best.ckpt` (DAVIS-selected, step `1354`, `73.15%` D) scored `71.60%` 5-ds / `69.65%` 3-std (`56.64%` M, `79.17%` Y, `75.26%` A1, `73.78%` A2). That is `0.42` below the same run's final `72.02%`. Wave-22 adds a leak-free multi-dataset selection proxy for this.
 - **Weight soups need a shared parent** (`foureyes_r19_r20_ps4_soup5050_raw_5ds.json`, `soup5050_diversity.json`): a 50/50 soup of R19 `72.94%` and R20 `foureyes` best scored `9.40%` 5-ds (`1.52%` D, `13.92%` M). The two come from different from-scratch runs (weight cosine `0.829`, rel-L2 `0.581`), even though the arch matched and the soup ckpt itself was valid (`570` aliases `0.00e+00`). Only soup checkpoints that share a parent (e.g. `--save-ema-soup-candidates` shadows or Stage-2 runs from one parent).
+
+---
+
+## 17. Wave-22 Training/Eval Suite, R21 Zero-Cost Bonus Evals & Honest 0-Leak Historical Re-Scoring
+
+### 17.1 Wave-22 Distill Suite & Pre-Merge Hardening (Live 6-Way Merge + Gate `#1+#2` PASS)
+All Wave-22 features default strictly OFF (100% legacy parity) and passed independent `loki` Blackwell Gate `#1+#2` (`0` issues, `6/6` hosts bit-exact):
+
+1. **Leak-Free Multi-Dataset `best.ckpt` / Multi-EMA Selection Proxy (`src/optim/selection_proxy.py`, `--select-metric davis|proxy|mix`, `--select-proxy-manifest`)**:
+   - Deterministic `64`-video internal-val manifest (`val_select_proxy.json`, `32` hard-source uniform + `32` general-source proportional from `val_autolabel_v2_full`) verified **100% source-disjoint and frame-disjoint (`0/64` overlap)** from all training and eval manifests.
+   - Decoupled `select_metric="proxy"` from `val_davis_manifest` presence in both periodic validation (`val_select_proxy`) and final multi-EMA selection, and aligned `--save-ema-soup-candidates` ranking to `final_select_scores` when active (`CARBON-4` fix).
+2. **H-Flip TTA Self-KD (`--self-kd-tta-hflip`) & Persistent In-Run EMA-Teacher Consistency (`src/losses/consistency.py`, `--consistency-*`)**:
+   - `self_kd.tta_hflip=true` averages original and unflipped H-flip frozen champion probabilities (`alpha=0.5`).
+   - `TemporalConsistencyLoss` + `EMATeacherRefresher` keep a frozen eager EMA shadow (`default: ema:power_s02`, active from step 1, with `[distill] WARNING` if a `swa_stage2` shadow is selected before its `start_frac` — `CARBON-2` fix) active across all stages including post-`teacher_stop_frac`, with optional H-flip TTA (`consistency.hflip`) and zero-sync CPU `consistency.datasets` batch-skip (`P3-3(a)`).
+   - Hardened `TemporalConsistencyLoss` multiclass confidence to use per-frame active count `k_act` for `floor = 1/(k_act+1)` (exact `0.00e+00` padding invariance, `0.0` weight on 50/50 noise) and unscaled (`tau=1.0`) `p_mc_raw` (`CARBON-1a/1b` fix).
+3. **Wave-22 4-Pillar Aug Plumbing & Clean Teacher Prompts (`train_distill.py`)**:
+   - Wired all 8 `aug-lab` probability flags (`camera_affine_prob`, `copy_paste_prob`, `video_photo_aug_prob`, `grayscale_prob`, `temporal_color_drift_prob`, `video_degrade_prob`, `var_stride_prob`, `prompt_mask_jitter_prob`, all default `0.0`) + zero-IPC GPU `_reconstruct_clean_prompt_masks` so `SAM-2.1`, `self_kd`, and `consistency` teachers always receive disjoint, void-free GT prompts even when `prompt_mask_jitter_prob > 0.0` (`CARBON-5` part 2 fix).
+
+### 17.2 Isolated Wave-22 Blackwell GPU Verification (`work` + `cashew`)
+- **Full Wave 1–22 Blackwell GPU Pytest (`work` GPU 0, `wave22_pytest_work_gpu.xml`)**: **`156 passed, 0 failed`** (`159.71s`).
+- **20-Checkpoint `val_select_proxy.json` Rank Correlation (`work` GPUs 0–1, `proxy_correlation_work_summary.json`)**:
+
+| Cohort (`n` checkpoints) | Metric vs 5-ds* (Spearman) | `DAVIS` | `proxy` | `mix25` (`0.25D+0.75P`) | **`mix50` (`0.50D+0.50P`)** | `mix50` vs 4-ds clean | Top-1 Selected (`mix25`/`mix50`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| All historical runs (`n=20`) | vs 5-ds* | `0.9534` | `0.9669` | `0.9774` | **`0.9835`** | **`0.9940`** | Exact `#1` (`r17_stage2`) |
+| High-skill (`r12..r21`, `n=9`) | vs 5-ds* | `0.5500` | `0.7167` | `0.8000` | **`0.8500`** | **`0.9667`** | Exact `#1` (`r17_stage2`) |
+| Tight Stage-2 (`r14..r21`, `n=7`) | vs 5-ds* | `0.3214` | `0.3929` | `0.5714` | **`0.6786`** | **`0.9286`** | Exact `#1` (`r17_stage2`) |
+
+- **2-GPU `cashew` Regional-Compile DDP Overhead (`7/7` PASS: `0` NaN, `0` steady recompiles, `0.00e+00` DDP parity, `cashew_wave22_ddp_bench_summary.json`)**:
+
+| Run (`s8corr`, real data + offline `SAM-2.1`) | Shape (`bs×ga`) | S1 Median `ms/step` | S2 Median `ms/step` | Peak VRAM | Overhead vs Matched Base | Active Loss Signals (`S1 → S2`) |
+|---|---|---:|---:|---:|---|---|
+| `base384` (all W22 OFF) | `384×640 (4×1)` | `1175.1` | `1059.9` | `74.94G` | — | `skd=0, cons=0` |
+| **`aug384` (all 4 aug pillars ON)** | `384×640 (4×1)` | `1185.5` | `1078.2` | `75.00G` | **`+0.89%` S1 / `+1.73%` S2 (`+0.06G`)** | `0` DataLoader starvation |
+| `skd384` (frozen self-KD) | `384×640 (4×1)` | `1734.6` | `1058.8` | `76.46G` | `+47.61%` S1 / `-0.10%` S2 (`+1.52G`) | `skd=1.938 → 0.0` |
+| `skdtta384` (H-flip TTA self-KD) | `384×640 (4×1)` | `2232.1` | `1057.6` | `76.91G` | `+89.95%` S1 / `-0.22%` S2 (`+1.97G`) | `skd=1.932 → 0.0` |
+| `cons384` (`start=0.5`, `hflip=true`) | `384×640 (4×1)` | `1243.0` | `2000.0` | `76.33G` | `+0.18%` pre-start / `+88.70%` S2 (`+1.39G`) | `cons=0.0049 → 0.0243` |
+| `base448` (all W22 OFF) | `448×768 (2×2)` | `1943.6` | `1838.2` | `56.58G` | — | `skd=0, cons=0` |
+| **`aug448` (all 4 aug pillars ON)** | `448×768 (2×2)` | `1943.6` | `1798.6` | `56.68G` | **`+0.00%` S1 / `-2.15%` S2 (`+0.10G`)** | `0` DataLoader starvation |
+
+### 17.3 Post-R21 Zero-Train-Cost Bonus Evals (`ripper` GPUs 0–1, `/home/catid/distill_vos_env/eval_bonus_r21/r21_bonus_summary.json`)
+*(Lead metric: leak-free `4-clean = mean(D, Y, A1, A2)`; `M*`/`5-ds*`/`3-std*` carry the `val_mose_dev` 111/150 overlap caveat prior to `train_distill_v3_clean_clips.json`.)*
+
+| Variant (`r21_stage2_448_ms8film_fv_champ_sprint_4g`) | **4-clean** | **DAVIS-17** (`flk`) | **YTVOS-19** (`flk`) | **AL-1** | **AL-2** | M* | 5-ds* | 3-std* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| R21 RAW (`power_s010`) | `77.05%` | `74.91%` (`0.0653`) | `80.53%` (`0.0639`) | `77.40%` | `75.37%` | `60.53%` | `73.75%` | `71.99%` |
+| **In-Run EMA Soup RAW** (`swa_75+power_s015+swa_90`, `0%` cost) | **`77.08%`** (`+0.03`) | `74.76%` (`0.0659`) | **`80.55%`** (`0.0635`) | **`77.56%`** | **`75.45%`** | **`60.71%`** | **`73.81%`** (`+0.06`) | **`72.01%`** |
+| **R21 H-Flip TTA** (`best.ckpt`) | **`77.98%`** (`+0.92`) | **`76.00%`** (`0.0670`) | **`81.62%`** (`0.0621`) | **`78.17%`** | **`76.12%`** | **`61.75%`** | **`74.73%`** (`+0.98`) | **`73.12%`** |
+
+- **In-run EMA Model Soup validated at 0% extra training/inference cost**: Uniform 3-shadow soup (`min_cosine=0.99999821`, `570/570` aliases `0.00e+00`, `ref_hw=[384,640]`) beats single `power_s010` on **4/5 datasets** (`+0.15` A1, `+0.08` A2, `+0.03` Y, `+0.19` M*), setting a new `#1` single-model RAW bar (`77.08%` 4-clean).
+- **First-ever `76.00%` single-model DAVIS-17**: R21 H-Flip TTA (`77.98%` 4-clean / `74.73%` 5-ds*) beats R20 H-Flip TTA (`77.45%` 4-clean / `74.19%` 5-ds* / `75.07%` D) by **`+0.53` 4-clean** (`+0.93` DAVIS-17, `+0.73` AL-1, `+0.40` AL-2).
+
+### 17.4 Honest 0-Leak Historical Re-Scoring of R17–R21 Flagship Champions (`ripper` GPUs 0–3, `/home/catid/distill_vos_env/eval_unseen_history/unseen_history_summary.json`)
+After all-frame perceptual leakage auditing (`763,764` train × `49,719` eval frames) identified `111/150` MOSE-dev and `37/200` same-YouTube YTVOS-19 overlap in `train_distill_v2_clips.json` (eliminated in `train_distill_v3_clean_clips.json` starting Round 22), all 5 flagship checkpoints (`ckpt_step == final_step`, `ckpt_ema == final_best_ema`) were re-scored RAW single-pass (`evaluate_manifest_distill`, `bf16`, `480×960`, `window_t=8`) on the strictly never-seen splits **`val_mose_dev_unseen.json` (`39` videos)** and **`val_ytvos19_dev_unseen.json` (`163` videos)**:
+
+| Round / Flagship (`best.ckpt` RAW) | **MOSE-39** (`flk`) | Old M* (`150`) | **YTVOS-163** (`flk`) | Old Y* (`200`) | DAVIS-17 | AL-1 | AL-2 | **3-std CLEAN** | **5-ds CLEAN** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **R17 FS** (`sprint_memiou`) | `64.49%` (`0.1264`) | `56.34%` | `77.76%` (`0.0783`) | `77.61%` | `72.83%` | `75.17%` | `73.70%` | `71.69%` | `72.79%` |
+| **R18 S2** (`mose_ldist`) | `65.53%` (`0.1240`) | `58.31%` | `79.88%` (`0.0688`) | `79.72%` | `74.04%` | `76.02%` | `74.68%` | `73.15%` | `74.03%` |
+| **R19 S2** (`ps4_memv3`) | `65.68%` (`0.1226`) | `59.26%` | `80.02%` (`0.0674`) | `80.09%` | `73.79%` | `76.68%` | `74.89%` | `73.16%` | `74.21%` |
+| **R20 S2** (`s8corr`) | `66.77%` (`0.1202`) | `60.45%` | `80.48%` (`0.0653`) | `80.49%` | `74.02%` | `76.52%` | `75.13%` | `73.76%` | `74.58%` |
+| **R21 S2** (`ms8film_fv`) | **`67.18%`** (`0.1115`) | `60.53%` | **`80.58%`** (`0.0628`) | `80.53%` | **`74.91%`** | **`77.40%`** | **`75.37%`** | **`74.23%`** | **`75.09%`** |
+| **Total Gain (`R17 → R21`)** | **`+2.69`** (`-0.0149`) | *(`+4.19`)* | **`+2.83`** (`-0.0155`) | *(`+2.92`)* | **`+2.09`** | **`+2.23`** | **`+1.67`** | **`+2.53`** | **`+2.30`** |
+
+- **6/6 Strict Monotonicity Verified**: Every single round R17→R21 improves strictly monotonically on MOSE-unseen-39, YTVOS-unseen-163, `3-std CLEAN`, and `5-ds CLEAN`, while flicker drops strictly monotonically on both unseen splits.
+- **Exact Leakage Impact**: YTVOS-19 had negligible inflation (`+2.83` unseen-163 vs `+2.92` full-200). On MOSE, the 111/150 overlap inflated R17→R21 apparent MOSE gain by `+1.50` pp (`+4.19` old `M*` vs `+2.69` genuine unseen MOSE-39 gain), while confirming R19→R20 (`s8corr`, `+1.09` unseen MOSE) and R20→R21 (`+0.41` unseen MOSE, `-0.0087` MOSE flicker) were real generalization breakthroughs. From Round 22 onward (`train_distill_v3_clean_clips.json`), all 5 standard evaluation benchmarks are 100% leak-free.

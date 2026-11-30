@@ -44,6 +44,8 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from src.security import safe_torch_load
+
 _ROOT = Path("/home/catid/distill_vos")
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
@@ -449,7 +451,7 @@ def _run_worker_case(args: argparse.Namespace) -> None:
                 parity_info["loss_abs_diff"] = 0.0
                 parity_info["grad_norm_rel_diff"] = 0.0
             elif ref_path.is_file():
-                ref = torch.load(ref_path, map_location="cpu", weights_only=False)
+                ref = safe_torch_load(ref_path, map_location="cpu")
                 ref_loss = float(ref["loss"])
                 ref_gn = float(ref["grad_norm"])
                 ref_lo = ref.get("logits")

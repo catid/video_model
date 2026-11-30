@@ -45,6 +45,11 @@ from src.data.build_autolabel_manifests import (  # noqa: E402
     atomic_write_json,
     deterministic_hash,
 )
+from src.data.leakage_audit import (  # noqa: E402
+    audit_manifests as _audit_manifests_gate,
+    canonical_video_keys as _canonical_video_keys,
+    norm_ds as _leak_norm_ds,
+)
 from src.data.tar_vos_reader import (  # noqa: E402
     PreadFilePool,
     _is_positive_mask_obs,
@@ -69,51 +74,18 @@ DISTILL_V2_RECOMMENDED_WEIGHTS: Dict[str, int] = {
 
 
 def _norm_ds(name: str) -> str:
-    s = str(name or "").strip().lower().replace("-", "_")
-    if s in ("davis17", "davis2017", "davis_2017", "davis"):
-        return "davis"
-    if s in ("mose", "mosev2", "mose_v2"):
-        return "mose"
-    if s in ("ytvos19", "ytvos", "youtube_vos", "youtube_vos_2019"):
-        return "ytvos"
-    if s in ("bdd100kmot", "bdd100k_mot", "bdd100k"):
-        return "bdd100k"
-    if s in ("lvos", "lvos_v2"):
-        return "lvos"
-    if s in ("lvvis", "lv_vis"):
-        return "lvvis"
-    if s in ("sav", "sa_v"):
-        return "sav"
-    return s
+    return _leak_norm_ds(name)
 
 
 def _extract_id_tokens(dataset: str, raw_id: str) -> Tuple[Set[Tuple[str, str]], Set[str]]:
-    """Return `(typed_keys, long_global_stems)` for conservative cross-dataset leakage matching."""
-    nds = _norm_ds(dataset)
-    typed: Set[Tuple[str, str]] = set()
-    stems: Set[str] = set()
+    """Return `(typed_keys, long_global_stems)` via `leakage_audit.canonical_video_keys`.
+
+    Fixes alias gaps (`trackingnet_b2`, `sav4k`, `pvsg -> vidor`) and avoids the `split('__', 1)[0]`
+    bug that injected generic dataset prefixes (`mosev2`, `exp4k`, `sav_000`) into global stems.
+    """
     if not raw_id:
-        return typed, stems
-    s = str(raw_id).strip()
-    cands = {s, s.split("/")[-1]}
-    # Strip common file extensions if present
-    for c in list(cands):
-        for ext in (".mp4", ".avi", ".mov", ".mkv", ".webm"):
-            if c.lower().endswith(ext):
-                cands.add(c[: -len(ext)])
-    # Also handle clip suffixes like `<video>__c000` or `<video>_clip0`
-    for c in list(cands):
-        if "__" in c:
-            cands.add(c.split("__", 1)[0])
-    for c in cands:
-        cl = c.lower()
-        if not cl:
-            continue
-        typed.add((nds, cl))
-        # Unique stems >= 6 chars (excludes short generic numeric stems like '00453' across unrelated datasets)
-        if len(cl) >= 6 and not cl.isdigit():
-            stems.add(cl)
-    return typed, stems
+        return set(), set()
+    return _canonical_video_keys({"source_dataset": dataset, "source_video": str(raw_id)})
 
 
 def _build_blocklist_from_manifests(
@@ -368,6 +340,7 @@ def build_trainv2_manifests(
     val_subset_size: int = 150,
     workers: int = 24,
     include_exp4k: bool = True,
+    quarantine_json: Optional[Path] = None,
 ) -> Dict[str, Any]:
     assert_home_path(release_root, "release_root")
     assert_home_path(data_root, "data_root")
@@ -379,15 +352,20 @@ def build_trainv2_manifests(
     release_meta = json.loads(ds_json_path.read_text(encoding="utf-8"))
     release_tag = str(release_meta.get("tag", "unknown"))
 
-    # 1. Build strict cross-benchmark blocklists
-    val_typed, val_stems = _build_blocklist_from_manifests(
-        [
-            ("val_davis17", edge_data_root / "manifests" / "val_davis17.json"),
-            ("val_mose_dev", edge_data_root / "manifests" / "val_mose_dev.json"),
-            ("val_ytvos19_dev", edge_data_root / "manifests" / "val_ytvos19_dev.json"),
-            ("val_autolabel", data_root / "manifests" / "val_autolabel.json"),
-        ]
-    )
+    quarantine_uids: Set[str] = set()
+    if quarantine_json is not None and Path(quarantine_json).is_file():
+        q_obj = json.loads(Path(quarantine_json).read_text(encoding="utf-8"))
+        quarantine_uids = set(q_obj.get("quarantine_uids") or q_obj.get("all_quarantine_uids") or [])
+
+    # 1. Build strict cross-benchmark blocklists (incl. val_select_proxy.json if present!)
+    val_manifest_specs: List[Tuple[str, Path]] = [
+        ("val_davis17", edge_data_root / "manifests" / "val_davis17.json"),
+        ("val_mose_dev", edge_data_root / "manifests" / "val_mose_dev.json"),
+        ("val_ytvos19_dev", edge_data_root / "manifests" / "val_ytvos19_dev.json"),
+        ("val_autolabel", data_root / "manifests" / "val_autolabel.json"),
+        ("val_select_proxy", data_root / "manifests" / "val_select_proxy.json"),
+    ]
+    val_typed, val_stems = _build_blocklist_from_manifests(val_manifest_specs)
     existing_train_typed, existing_train_stems = _build_blocklist_from_manifests(
         [
             ("train_edge_vos", edge_data_root / "manifests" / "train_clips.json"),
@@ -448,10 +426,13 @@ def build_trainv2_manifests(
     merged_val_typed = {**val_internal_typed, **val_typed}
     merged_val_stems = {**val_internal_stems, **val_stems}
 
-    # Filter train clips strictly against ALL 5 val sets!
+    # Filter train clips strictly against ALL val sets + optional quarantine list!
     train_v2_clean: List[Dict[str, Any]] = []
     excluded_train_by_reason: Dict[str, int] = collections.Counter()
     for v in tv2_train_raw + e4k_train_raw:
+        if quarantine_uids and str(v["uid"]) in quarantine_uids:
+            excluded_train_by_reason["quarantine_list"] += 1
+            continue
         hit = _check_blocklist(v["source_dataset"], v["source_video"], v["video_id"], merged_val_typed, merged_val_stems)
         if hit is not None:
             excluded_train_by_reason[hit] += 1
@@ -487,13 +468,34 @@ def build_trainv2_manifests(
     r2_train_path = data_root / "manifests" / "train_autolabel.json"
     r2_train = json.loads(r2_train_path.read_text(encoding="utf-8"))["videos"] if r2_train_path.is_file() else []
 
-    combined_v2 = sorted(edge_train_tagged + r2_train + train_v2_clean, key=lambda v: str(v["uid"]))
+    combined_raw = sorted(edge_train_tagged + r2_train + train_v2_clean, key=lambda v: str(v["uid"]))
+    quarantine_dropped = 0
+    if quarantine_uids:
+        combined_v2 = [v for v in combined_raw if str(v["uid"]) not in quarantine_uids]
+        quarantine_dropped = len(combined_raw) - len(combined_v2)
+        if quarantine_dropped:
+            excluded_train_by_reason["quarantine_list"] += quarantine_dropped
+    else:
+        combined_v2 = combined_raw
 
-    # Assert strict UID uniqueness and 0 train/val overlap
+    # Assert strict UID uniqueness and 0 train/val overlap (metadata + canonical-ID + quarantine gate)
     tr_uids = {v["uid"] for v in combined_v2}
     va_uids = {v["uid"] for v in val_v2_all_clean}
     assert len(tr_uids) == len(combined_v2), "Duplicate UIDs in train_distill_v2_clips!"
     assert not (tr_uids & va_uids), "UID overlap between train_distill_v2_clips and val_autolabel_v2!"
+
+    eval_gate_map: Dict[str, Any] = {
+        tag: mp_p for tag, mp_p in val_manifest_specs if mp_p.is_file()
+    }
+    eval_gate_map["val_autolabel_v2_full"] = {"videos": val_v2_all_clean}
+    gate_rep = _audit_manifests_gate(
+        {"combined_train": {"videos": combined_v2}},
+        eval_gate_map,
+        check_media=False,
+        quarantine_uids=quarantine_uids or None,
+    )
+    if not gate_rep["passed"]:
+        raise RuntimeError(f"Pre-write leakage gate FAILED: {gate_rep['counts']}")
 
     dataset_roots = {
         "davis17": str(edge_data_root),
@@ -777,6 +779,7 @@ def main() -> None:
     parser.add_argument("--build", action="store_true")
     parser.add_argument("--sample-verify", type=int, default=0, help="Decode N clips end-to-end to verify TAR+RLE reader")
     parser.add_argument("--swap-stage", type=Path, default=None, help="Atomically swap a restored staging dir into --release-root")
+    parser.add_argument("--quarantine-json", type=Path, default=None, help="Optional quarantine JSON (`quarantine_uids`) to drop across all train sources")
     args = parser.parse_args()
 
     if args.swap_stage is not None:
@@ -797,6 +800,7 @@ def main() -> None:
             val_subset_size=args.val_subset_size,
             workers=args.workers,
             include_exp4k=not args.no_exp4k,
+            quarantine_json=args.quarantine_json,
         )
         print(json.dumps(stats, indent=2))
 

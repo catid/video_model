@@ -958,7 +958,7 @@ def test_e2e_train_distill_wave17_cpu_and_last_ckpt_ref_hw(tmp_path: Path) -> No
     # Deliverable 3 (#454 nit): `last.ckpt` MUST persist top-level `ref_hw` & `window_t`
     last_ckpt_path = run_on / "last.ckpt"
     assert last_ckpt_path.is_file()
-    last_ckpt = torch.load(last_ckpt_path, map_location="cpu", weights_only=False)
+    last_ckpt = torch.load(last_ckpt_path, map_location="cpu", weights_only=True)
     assert last_ckpt["ref_hw"] == [48, 80]
     assert last_ckpt["window_t"] == 8
 
@@ -967,7 +967,7 @@ def test_e2e_train_distill_wave17_cpu_and_last_ckpt_ref_hw(tmp_path: Path) -> No
     isolated_dir.mkdir(parents=True, exist_ok=True)
     standalone_last = isolated_dir / "last.ckpt"
     shutil.copy2(last_ckpt_path, standalone_last)
-    loaded_standalone = torch.load(standalone_last, map_location="cpu", weights_only=False)
+    loaded_standalone = torch.load(standalone_last, map_location="cpu", weights_only=True)
     assert _infer_warmstart_ref_hw(loaded_standalone, ckpt_path=standalone_last) == (48, 80)
 
     # Run 2: Wave-17 model with ALL Wave-17 losses OFF (0.0) -> exact 0.0 Wave-17 losses, 0 NaNs

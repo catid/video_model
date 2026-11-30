@@ -1574,7 +1574,7 @@ class CausalSTConvBlock(nn.Module):
 class CausalGDN2State:
     """Compact `O(1)`-memory infinite-horizon matrix state for CausalSTGatedDeltaNetBlock."""
 
-    S: torch.Tensor  # [B, H, head_dim, head_dim] in streaming dtype (bf16 / fp32)
+    S: torch.Tensor  # [B, H, head_dim, head_dim] ALWAYS FP32 (stability D3: no per-frame bf16 write loss)
 
 
 def _rotate_half_2axis(x: torch.Tensor, d_y: int, d_x: int) -> torch.Tensor:
@@ -1756,11 +1756,12 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         dtype: torch.dtype,
     ) -> CausalGDN2State:
         del h, w  # O(1) state independent of spatial resolution
+        del dtype  # Stability (D3): the recurrent matrix state is ALWAYS FP32 (+0.2 MB/block @ 12 heads)
         return CausalGDN2State(
             S=torch.zeros(
                 (batch_size, self.num_heads, self.head_dim, self.head_dim),
                 device=device,
-                dtype=dtype,
+                dtype=torch.float32,
             )
         )
 
@@ -1807,20 +1808,23 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
 
         # Batched frame summaries G_t = K_w^T K_w, U_t = K_w^T V_w
         k_w_t = k_w.transpose(-1, -2).contiguous()  # [B, T, H, D, N]
-        G = torch.matmul(k_w_t, k_w).float()        # [B, T, H, D, D]
-        U = torch.matmul(k_w_t, v_w).float()        # [B, T, H, D, D]
+        # Stability (D2 + W22-STAB-1): FP32-accumulated AND FP32-output summaries AND strictly FP32 WY recurrence
+        # (`G_ti @ X` must stay FP32 under autocast to preserve exact Householder WY contractivity over long videos)
+        with torch.amp.autocast(device_type=k_w.device.type, enabled=False):
+            G = torch.matmul(k_w_t.float(), k_w.float())  # [B, T, H, D, D] FP32
+            U = torch.matmul(k_w_t.float(), v_w.float())  # [B, T, H, D, D] FP32
 
-        # Strictly causal FP32 WY matrix recurrence (pure PyTorch, torch.compile-friendly)
-        S = torch.zeros((b, nh, hd, hd), device=x.device, dtype=torch.float32)
-        states = []
-        for ti in range(t):
-            S_dec = a_t[:, ti, :, :, None] * S
-            sb_col = sb_t[:, ti, :, :, None]
-            X = (sb_col * S_dec).contiguous()
-            G_ti = G[:, ti].contiguous()
-            S = S_dec - sb_col * torch.matmul(G_ti, X) + U[:, ti] * w_t[:, ti, :, None, :]
-            states.append(S.to(dtype=v.dtype))
-        S_all = torch.stack(states, dim=1).contiguous()  # [B, T, H, D, D]
+            # Strictly causal FP32 WY matrix recurrence (pure PyTorch, torch.compile-friendly)
+            S = torch.zeros((b, nh, hd, hd), device=x.device, dtype=torch.float32)
+            states = []
+            for ti in range(t):
+                S_dec = a_t[:, ti, :, :, None] * S
+                sb_col = sb_t[:, ti, :, :, None]
+                X = (sb_col * S_dec).contiguous()
+                G_ti = G[:, ti].contiguous()
+                S = S_dec - sb_col * torch.matmul(G_ti, X) + U[:, ti] * w_t[:, ti, :, None, :]
+                states.append(S.to(dtype=v.dtype))
+            S_all = torch.stack(states, dim=1).contiguous()  # [B, T, H, D, D]
 
         # Readout + intra-token skip + per-head RMSNorm(use_quack=False) + output proj
         o_mem = torch.matmul(q, S_all)  # [B, T, H, N, D]
@@ -1905,14 +1909,16 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         v_w = (v * spi).contiguous()
 
         k_w_t = k_w.transpose(-1, -2).contiguous()          # [B, H, D, N]
-        G_t = torch.matmul(k_w_t, k_w).float().contiguous() # [B, H, D, D]
-        U_t = torch.matmul(k_w_t, v_w).float()              # [B, H, D, D]
+        # Stability (D2 + W22-STAB-1): FP32 summaries AND strictly FP32 WY recurrence (`G_t @ X` matches clip mode)
+        with torch.amp.autocast(device_type=k_w.device.type, enabled=False):
+            G_t = torch.matmul(k_w_t.float(), k_w.float()).contiguous()  # [B, H, D, D] FP32
+            U_t = torch.matmul(k_w_t.float(), v_w.float())               # [B, H, D, D] FP32
 
-        S_prev = state.S.float()
-        S_dec = a_t[:, :, :, None] * S_prev
-        sb_col = sb_t[:, :, :, None]
-        X = (sb_col * S_dec).contiguous()
-        S_cur = S_dec - sb_col * torch.matmul(G_t, X) + U_t * w_t[:, :, None, :]
+            S_prev = state.S.float()
+            S_dec = a_t[:, :, :, None] * S_prev
+            sb_col = sb_t[:, :, :, None]
+            X = (sb_col * S_dec).contiguous()
+            S_cur = S_dec - sb_col * torch.matmul(G_t, X) + U_t * w_t[:, :, None, :]
         S_st = S_cur.to(dtype=st_dtype).contiguous()
 
         o_mem = torch.matmul(q, S_st)
@@ -1941,7 +1947,8 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
             regs_frame = regs_frame + self.wo(ro_flat).to(dtype=r_orig_dtype) * self.ls1
             regs_frame = regs_frame + self._mlp_regs(regs_frame).to(dtype=r_orig_dtype) * self.ls2
 
-        return x, regs_frame, CausalGDN2State(S=S_st)
+        # Stability (D3): carry the recurrent state in FP32 (as clip mode does); only the readout uses `S_st`
+        return x, regs_frame, CausalGDN2State(S=S_cur.float().contiguous())
 
 
 # ---------------------------------------------------------------------------

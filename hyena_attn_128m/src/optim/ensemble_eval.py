@@ -32,6 +32,8 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from src.security import safe_torch_load
+
 from src.optim.eval_utils import (
     _extract_learned_occ_logits,
     _gather_and_summarize,
@@ -204,7 +206,7 @@ def load_ensemble_member(
     if not ckpt_path.is_file():
         raise FileNotFoundError(f"Ensemble checkpoint not found: {ckpt_path}")
 
-    ckpt_obj = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt_obj = safe_torch_load(ckpt_path, map_location="cpu")
     arch = str(spec.arch or "").strip()
     if (not arch or arch.lower() == "auto") and isinstance(ckpt_obj, Mapping):
         arch = str(ckpt_obj.get("arch", "") or "").strip()

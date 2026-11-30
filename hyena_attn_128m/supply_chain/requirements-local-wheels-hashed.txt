@@ -1,0 +1,10 @@
+# Directly installable with:
+#   pip install --require-hashes --no-deps --no-index \
+#       --find-links /home/catid/multidim/wheels -r requirements-local-wheels-hashed.txt
+
+apex==0.1 \
+    --hash=sha256:fa8999f3eb99c711f10ecef550d06ad372123e9ce38edff4c5f75cd1ebd6557b
+causal-conv1d==1.7.0 \
+    --hash=sha256:d748e91fe7c6138bd67930fc163482e4448f1adddbcdedf1bd997d404affa180
+mamba-ssm==2.3.2.post1 \
+    --hash=sha256:dd3d30bd8622e85b2bb422cf67ab0b334bf78749f62d6f68d04b362f10870fa9

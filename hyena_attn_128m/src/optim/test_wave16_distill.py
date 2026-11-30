@@ -966,7 +966,7 @@ def test_wave16_model_soup_cli_atomic_and_real_128m_strict_load(tmp_path: Path) 
     assert out_p.is_file()
     assert not list(tmp_path.glob("*.tmp.*"))
 
-    loaded = torch.load(out_p, map_location="cpu", weights_only=False)
+    loaded = torch.load(out_p, map_location="cpu", weights_only=True)
     assert loaded["arch"] == "vid_vit5_s8_sprint_discmf_128m"
     assert loaded["ref_hw"] == [384, 640]
     assert loaded["window_t"] == 8
@@ -998,7 +998,7 @@ def test_wave16_model_soup_real_128m_self_soup_exact_identity(tmp_path: Path) ->
             target_ckpt,
         )
 
-    orig_ckpt = torch.load(target_ckpt, map_location="cpu", weights_only=False)
+    orig_ckpt = torch.load(target_ckpt, map_location="cpu", weights_only=True)
     orig_sd, _, _ = extract_checkpoint_state_dict(orig_ckpt, source="ema_model")
     rec_orig, n_pairs = reconcile_aliased_state_dict(orig_sd)
 

@@ -48,6 +48,14 @@ import yaml
 
 from src.data.vos_dataset import DistributedWeightedSampler, parse_source_weights
 from src.losses import DistillVOSLoss, FeatureProjectorBank, ScaleFeatureProjector
+from src.losses.consistency import (
+    EMATeacherRefresher,
+    TemporalConsistencyLoss,
+    build_sample_mask,
+    consistency_ramp,
+    hflip_last_dim,
+    parse_consistency_teacher,
+)
 from src.optim.ema import EMAConfig, MultiEMATracker, build_multi_ema_from_config
 from src.optim.eval_utils import (
     evaluate_manifest_distill,
@@ -56,9 +64,37 @@ from src.optim.eval_utils import (
     parse_eval_tta_scales,
 )
 from src.optim.model_soup import select_diverse_ema_soup_shadows
+from src.optim.selection_proxy import (
+    SELECT_METRICS,
+    combine_selection_scores,
+    resolve_selection_weights,
+)
 from src.optim.muon import CautiousAdamW, build_muon_optimizer, resolve_new_module_param_ids
+from src.security import safe_torch_load
 
 _FORBIDDEN_PREFIXES = ("/tmp", "/var/tmp", "/scratch")
+# Opt-in Wave-22 `aug-lab` 4-pillar video augmentation suite (data.* == ctor kwarg == --kebab-case CLI)
+WAVE22_AUG_PROB_KEYS: Tuple[str, ...] = (
+    "camera_affine_prob",
+    "copy_paste_prob",
+    "video_photo_aug_prob",
+    "grayscale_prob",
+    "temporal_color_drift_prob",
+    "video_degrade_prob",
+    "var_stride_prob",
+    "prompt_mask_jitter_prob",
+)
+WAVE22_AUG_FLOAT_KNOBS: Tuple[str, ...] = (
+    "camera_affine_max_deg",
+    "camera_affine_max_shear",
+    "camera_affine_pan_frac",
+    "camera_affine_zoom_drift",
+    "camera_affine_roll_drift_deg",
+    "copy_paste_distractor_prob",
+    "copy_paste_occlude_prob",
+)
+WAVE22_AUG_INT_KNOBS: Tuple[str, ...] = ("copy_paste_feather_px", "var_stride_max_jump", "prompt_mask_jitter_max_radius")
+WAVE22_AUG_PAIR_KNOBS: Tuple[str, ...] = ("camera_affine_aspect_range", "copy_paste_scale_range")
 
 
 def _ensure_home_caches() -> None:
@@ -267,7 +303,7 @@ def _load_warmstart_state_dict(
     else:
         if not ckpt_path.is_file():
             raise FileNotFoundError(f"--init-from checkpoint not found: {ckpt_path}")
-        init_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        init_ckpt = safe_torch_load(ckpt_path, map_location="cpu")
     if isinstance(init_ckpt, dict) and init_ckpt.get("ema_model") is not None:
         init_sd = init_ckpt["ema_model"]
         init_src = "ema_model"
@@ -899,6 +935,9 @@ def build_teacher_module(
         "bf16": use_bf16,
         "compile_mode": resolved_cmode,
         "compile_full_video_modules": bool(teacher_cfg.get("compile_full_video_modules", False)),
+        "local_files_only": bool(teacher_cfg.get("local_files_only", True)),
+        "revision": teacher_cfg.get("revision"),
+        "use_safetensors": bool(teacher_cfg.get("use_safetensors", True)),
         "cache_dir": os.environ.get("HF_HOME"),
         "return_high_res_s8": bool(return_high_res_s8),
     }
@@ -1015,7 +1054,9 @@ def build_aux_teacher_module(
         "dtype": dtype,
         "compile_mode": resolved_cmode,
         "vision_chunk_size": int(aux_cfg.get("vision_chunk_size", 32)),
-        "local_files_only": bool(aux_cfg.get("local_files_only", False)),
+        "local_files_only": bool(aux_cfg.get("local_files_only", True)),
+        "revision": aux_cfg.get("revision"),
+        "use_safetensors": bool(aux_cfg.get("use_safetensors", True)),
         "cache_dir": os.environ.get("HF_HOME"),
     }
     if raw_thw != "__default__":
@@ -1078,7 +1119,7 @@ def build_self_kd_teacher_module(
     if not ckpt_path.is_file():
         raise FileNotFoundError(f"--self-kd-{ckpt_key} checkpoint not found: {ckpt_path}")
 
-    ckpt_obj = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt_obj = safe_torch_load(ckpt_path, map_location="cpu")
     arch = str(self_kd_cfg.get(arch_key, "") or "").strip()
     if not arch and isinstance(ckpt_obj, dict):
         arch = str(ckpt_obj.get("arch", "") or "").strip()
@@ -1196,6 +1237,64 @@ def _call_self_kd_teacher(
             return_aux=False,
             return_features=False,
         )
+
+
+def _call_teacher_hflip_unflipped(
+    teacher_module: nn.Module,
+    frames: torch.Tensor,
+    prompt_masks: torch.Tensor,
+    has_prompt: torch.Tensor,
+    valid_objects: torch.Tensor,
+    logit_key: str,
+) -> Optional[torch.Tensor]:
+    """Wave-22: run a frozen eager student-family teacher on the H-flipped clip, return logits flipped back.
+
+    Frames `[B, T, 3, H, W]` and prompt masks `[..., H, W]` are flipped along W; the returned
+    `[B, T, K, H', W']` per-object logits are flipped back so they align pixel-for-pixel with the
+    original orientation (identical convention to streaming eval H-flip TTA).
+    """
+    out = _call_self_kd_teacher(
+        self_kd_teacher=teacher_module,
+        frames=hflip_last_dim(frames).contiguous(),
+        prompt_masks=hflip_last_dim(prompt_masks).contiguous(),
+        has_prompt=has_prompt,
+        valid_objects=valid_objects,
+    )
+    z = out.get(logit_key)
+    if z is None:
+        return None
+    return hflip_last_dim(z).contiguous()
+
+
+def _extract_teacher_logits(out: Mapping[str, torch.Tensor]) -> Tuple[Optional[str], Optional[torch.Tensor]]:
+    """Return (`obj_logits`|`mask_logits`, tensor) from a student-family forward output."""
+    for key in ("obj_logits", "mask_logits"):
+        if key in out:
+            return key, out[key]
+    return None, None
+
+
+@torch.no_grad()
+def _reconstruct_clean_prompt_masks(
+    masks: torch.Tensor,
+    has_prompt: torch.Tensor,
+    valid_objects: torch.Tensor,
+    *,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Zero-IPC GPU reconstruction of clean disjoint GT prompt masks ``[B, T, K, H, W]``.
+
+    Used when ``prompt_mask_jitter_prob > 0`` so frozen teachers (SAM-2.1, self-KD, EMA consistency)
+    always receive clean unjittered, mutually exclusive, void-free GT prompts while the student sees
+    perturbed prompts.
+    """
+    k_pm = int(has_prompt.shape[2])
+    slot_ids = torch.arange(1, k_pm + 1, device=masks.device, dtype=masks.dtype).view(1, 1, k_pm, 1, 1)
+    return (
+        (masks.unsqueeze(2) == slot_ids)
+        & has_prompt.to(dtype=torch.bool).unsqueeze(-1).unsqueeze(-1)
+        & valid_objects.to(dtype=torch.bool)[:, None, :, None, None]
+    ).to(dtype=dtype)
 
 
 @torch.no_grad()
@@ -2009,6 +2108,14 @@ def main() -> None:
     parser.add_argument("--scale-jitter-prob", type=float, default=None, help="Opt-in Causal ROI-Zoom / wide scale-jitter prob (default 0.0)")
     parser.add_argument("--prompt-part-drop-prob", type=float, default=None, help="Opt-in tiny-guarded frame-0 prompt outer-slice drop prob (default 0.0)")
     parser.add_argument("--synth-occlusion-prob", type=float, default=None, help="Opt-in Wave-15 realistic mid-clip distractor-patch occlusion & re-entry prob (default 0.0)")
+    parser.add_argument("--camera-affine-prob", type=float, default=None, help="Opt-in Wave-22 aug-lab video augmentation prob data.camera_affine_prob (default 0.0)")
+    parser.add_argument("--copy-paste-prob", type=float, default=None, help="Opt-in Wave-22 aug-lab video augmentation prob data.copy_paste_prob (default 0.0)")
+    parser.add_argument("--video-photo-aug-prob", type=float, default=None, help="Opt-in Wave-22 aug-lab video augmentation prob data.video_photo_aug_prob (default 0.0)")
+    parser.add_argument("--grayscale-prob", type=float, default=None, help="Opt-in Wave-22 aug-lab video augmentation prob data.grayscale_prob (default 0.0)")
+    parser.add_argument("--temporal-color-drift-prob", type=float, default=None, help="Opt-in Wave-22 aug-lab video augmentation prob data.temporal_color_drift_prob (default 0.0)")
+    parser.add_argument("--video-degrade-prob", type=float, default=None, help="Opt-in Wave-22 aug-lab video augmentation prob data.video_degrade_prob (default 0.0)")
+    parser.add_argument("--var-stride-prob", type=float, default=None, help="Opt-in Wave-22 aug-lab video augmentation prob data.var_stride_prob (default 0.0)")
+    parser.add_argument("--prompt-mask-jitter-prob", type=float, default=None, help="Opt-in Wave-22 aug-lab video augmentation prob data.prompt_mask_jitter_prob (default 0.0)")
     parser.add_argument("--lookalike-paste-prob", type=float, default=None, help="Opt-in Wave-20 identical-lookalike distractor copy-paste prob onto pure BG pixels (default 0.0)")
     parser.add_argument("--source-weights", type=str, default=None, help="Opt-in Wave-16 training-split source multipliers (e.g. 'mose:2.5,davis:1.5,autolabel:1.5'; '' disables)")
     parser.add_argument("--random-occlude-prob", type=float, default=None, help="GPU non-prompt frame occlusion prob")
@@ -2036,6 +2143,12 @@ def main() -> None:
     parser.add_argument("--self-kd-arch", type=str, default=None, help="Optional arch override for --self-kd-ckpt (auto-read from ckpt when omitted)")
     parser.add_argument("--self-kd-ckpt2", type=str, default=None, help="Opt-in Wave-19 2nd frozen heterogeneous champion ckpt path for Dual-Champion soft-prob ensemble self-KD")
     parser.add_argument("--self-kd-arch2", type=str, default=None, help="Optional arch override for --self-kd-ckpt2 (auto-read from ckpt2 when omitted)")
+    parser.add_argument("--self-kd-tta-hflip", action="store_true", help="Opt-in Wave-22: distill toward the H-flip TTA average of the frozen self-KD teacher (2 eager teacher passes, orig + unflipped-flip, prob-averaged at alpha=0.5)")
+    parser.add_argument("--consistency-weight", type=float, default=None, help="Opt-in Wave-22 persistent EMA-teacher mask-logit consistency weight (default 0.0 = OFF; stays active after teacher_stop_frac)")
+    parser.add_argument("--consistency-teacher", type=str, default=None, help="Wave-22 consistency teacher spec 'ema:<shadow>' (default 'ema:power_s02')")
+    parser.add_argument("--consistency-hflip", type=_parse_bool_arg, default=None, help="Wave-22: use the EMA teacher's H-flip TTA average as consistency target (true|false, default false)")
+    parser.add_argument("--consistency-start-frac", type=float, default=None, help="Wave-22 consistency start progress fraction (default 0.0)")
+    parser.add_argument("--consistency-datasets", type=str, default=None, help="Wave-22: comma-separated dataset names to apply consistency to (default: all)")
     parser.add_argument("--self-kd-ens-alpha", type=float, default=None, help="Wave-19 Dual-Champion ensemble blend weight for primary --self-kd-ckpt (default 0.5)")
     parser.add_argument("--self-kd-logit-weight", type=float, default=None, help="Opt-in Wave-18 frozen-champion logit self-KD weight (default 0.0)")
     parser.add_argument("--self-kd-temp", type=float, default=None, help="Wave-18 frozen-champion logit self-KD temperature (default 2.0)")
@@ -2055,6 +2168,8 @@ def main() -> None:
     parser.add_argument("--save-every-sec", type=float, default=None)
     parser.add_argument("--eval-max-videos", type=int, default=None)
     parser.add_argument("--ema-mode", type=str, default=None)
+    parser.add_argument("--select-metric", type=str, default=None, choices=list(SELECT_METRICS), help="Opt-in Wave-22 best.ckpt / final multi-EMA selection metric: davis (legacy, default) | proxy (leak-free AL-v2 internal-val proxy) | mix (weighted davis17+proxy)")
+    parser.add_argument("--select-proxy-manifest", type=str, default=None, help="Wave-22 leak-free selection proxy manifest (built by `python -m src.optim.selection_proxy build`)")
     parser.add_argument("--save-ema-soup-candidates", action="store_true", help="Opt-in Wave-21: save top-3 diverse in-run EMA/SWA shadow ckpts (swa_75, power_s015, swa_90) under ema_soup_candidates/ for free weight-space souping")
     parser.add_argument("--compile-mode", type=str, default=None)
     parser.add_argument("--compile", action="store_true", help="Alias for --compile-mode default")
@@ -2079,6 +2194,7 @@ def main() -> None:
     cfg.setdefault("teacher", {})
     cfg.setdefault("aux_teacher", {})
     cfg.setdefault("self_kd", {})
+    cfg.setdefault("consistency", {})
     cfg.setdefault("data", {})
     cfg.setdefault("loss", {})
     cfg.setdefault("train", {})
@@ -2213,6 +2329,13 @@ def main() -> None:
         cfg["data"]["synth_occlusion_prob"] = float(args.synth_occlusion_prob)
     if args.lookalike_paste_prob is not None:
         cfg["data"]["lookalike_paste_prob"] = float(args.lookalike_paste_prob)
+    for _aug_k in WAVE22_AUG_PROB_KEYS:
+        _aug_cli = getattr(args, _aug_k, None)
+        if _aug_cli is not None:
+            _aug_f = float(_aug_cli)
+            if not math.isfinite(_aug_f) or not (0.0 <= _aug_f <= 1.0):
+                raise ValueError(f"--{_aug_k.replace('_', '-')} must be in [0, 1], got {_aug_cli}")
+            cfg["data"][_aug_k] = _aug_f
     if args.source_weights is not None:
         cfg["data"]["source_weights"] = str(args.source_weights)
     if args.random_occlude_prob is not None:
@@ -2267,6 +2390,29 @@ def main() -> None:
         cfg["self_kd"]["arch2"] = str(args.self_kd_arch2)
     if args.self_kd_ens_alpha is not None:
         cfg["self_kd"]["ens_alpha"] = float(args.self_kd_ens_alpha)
+    if args.self_kd_tta_hflip:
+        cfg["self_kd"]["tta_hflip"] = True
+    if (
+        args.consistency_weight is not None
+        or args.consistency_teacher is not None
+        or args.consistency_hflip is not None
+        or args.consistency_start_frac is not None
+        or args.consistency_datasets is not None
+    ):
+        cfg["consistency"] = dict(cfg.get("consistency") or {})
+    if args.consistency_weight is not None:
+        cw = float(args.consistency_weight)
+        if not math.isfinite(cw) or cw < 0.0:
+            raise ValueError(f"--consistency-weight must be finite and >= 0, got {args.consistency_weight}")
+        cfg["consistency"]["weight"] = cw
+    if args.consistency_teacher is not None:
+        cfg["consistency"]["teacher"] = str(args.consistency_teacher)
+    if args.consistency_hflip is not None:
+        cfg["consistency"]["hflip"] = bool(args.consistency_hflip)
+    if args.consistency_start_frac is not None:
+        cfg["consistency"]["start_frac"] = float(args.consistency_start_frac)
+    if args.consistency_datasets is not None:
+        cfg["consistency"]["datasets"] = [s.strip() for s in str(args.consistency_datasets).split(",") if s.strip()]
     if args.self_kd_logit_weight is not None:
         cfg["self_kd"]["logit_weight"] = float(args.self_kd_logit_weight)
     if args.self_kd_temp is not None:
@@ -2289,6 +2435,10 @@ def main() -> None:
         cfg["eval"]["tta_hflip"] = True
     if args.eval_tta_scales is not None:
         cfg["eval"]["tta_scales"] = str(args.eval_tta_scales)
+    if args.select_metric is not None:
+        cfg["eval"]["select_metric"] = str(args.select_metric).lower()
+    if args.select_proxy_manifest is not None:
+        cfg["eval"]["select_proxy_manifest"] = str(args.select_proxy_manifest)
     if args.val_every_sec is not None:
         cfg["train"]["val_every_sec"] = float(args.val_every_sec)
     if args.val_every is not None:
@@ -2395,7 +2545,7 @@ def main() -> None:
 
     if will_resume:
         try:
-            preloaded_resume_ckpt = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+            preloaded_resume_ckpt = safe_torch_load(last_ckpt, map_location="cpu")
             if isinstance(preloaded_resume_ckpt, Mapping):
                 raw_mk = preloaded_resume_ckpt.get("new_module_missing_keys")
                 if isinstance(raw_mk, (list, tuple)):
@@ -2424,7 +2574,7 @@ def main() -> None:
         init_path = Path(str(init_from))
         if not init_path.is_file():
             raise FileNotFoundError(f"--init-from checkpoint not found: {init_path}")
-        preloaded_init_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
+        preloaded_init_ckpt = safe_torch_load(init_path, map_location="cpu")
         if m_cfg.get("ref_hw") is None:
             inferred_ref_hw = _infer_warmstart_ref_hw(preloaded_init_ckpt, ckpt_path=init_path)
             if inferred_ref_hw is not None:
@@ -2637,6 +2787,10 @@ def main() -> None:
     prompt_part_drop_prob = float(d_cfg.get("prompt_part_drop_prob", 0.0))
     synth_occlusion_prob = float(d_cfg.get("synth_occlusion_prob", 0.0))
     lookalike_paste_prob = float(d_cfg.get("lookalike_paste_prob", 0.0))
+    wave22_aug_probs: Dict[str, float] = {k: float(d_cfg.get(k, 0.0) or 0.0) for k in WAVE22_AUG_PROB_KEYS}
+    for _aug_k, _aug_v in wave22_aug_probs.items():
+        if not math.isfinite(_aug_v) or not (0.0 <= _aug_v <= 1.0):
+            raise ValueError(f"data.{_aug_k} must be in [0, 1], got {_aug_v}")
     empty_max_logit_weight = float(l_cfg.get("empty_max_logit_weight", 0.0))
     empty_max_logit_margin = float(l_cfg.get("empty_max_logit_margin", 1.0))
     empty_topk_pixels = int(l_cfg.get("empty_topk_pixels", 1024))
@@ -2663,6 +2817,36 @@ def main() -> None:
     self_kd_logit_weight = float(self_kd_cfg.get("logit_weight", 0.0)) if had_self_kd_teacher else 0.0
     self_kd_temp = float(self_kd_cfg.get("temperature", 2.0))
     self_kd_ens_alpha = float(self_kd_cfg.get("ens_alpha", 0.5))
+    # Opt-in Wave-22 H-flip TTA self-KD target (frozen champion run on orig + flipped clip)
+    self_kd_tta_hflip = bool(self_kd_cfg.get("tta_hflip", False))
+    if self_kd_tta_hflip:
+        if not had_self_kd_teacher:
+            raise ValueError("self_kd.tta_hflip=true requires a self-KD teacher (self_kd.ckpt + logit_weight > 0)")
+        if had_self_kd_teacher2:
+            raise ValueError("self_kd.tta_hflip=true is mutually exclusive with self_kd.ckpt2 (teacher2 slot carries the flipped pass)")
+        self_kd_ens_alpha = 0.5
+    # Opt-in Wave-22 persistent EMA-teacher (optionally H-flip TTA) mask-logit consistency
+    cons_cfg: Mapping[str, Any] = cfg.get("consistency") or {}
+    consistency_weight = float(cons_cfg.get("weight", 0.0) or 0.0)
+    if not math.isfinite(consistency_weight) or consistency_weight < 0.0:
+        raise ValueError(f"consistency.weight must be finite and >= 0, got {consistency_weight}")
+    consistency_enabled = consistency_weight > 0.0
+    consistency_shadow = parse_consistency_teacher(str(cons_cfg.get("teacher", "ema:power_s02"))) if consistency_enabled else ""
+    consistency_hflip = bool(cons_cfg.get("hflip", False))
+    consistency_refresh_every = int(cons_cfg.get("refresh_every", 50))
+    consistency_start_frac = float(cons_cfg.get("start_frac", 0.0))
+    consistency_ramp_frac = float(cons_cfg.get("ramp_frac", 0.05))
+    consistency_end_frac = float(cons_cfg.get("end_frac", 1.0))
+    consistency_datasets = [str(d) for d in (cons_cfg.get("datasets") or [])]
+    consistency_datasets_set = set(consistency_datasets)
+    if consistency_enabled:
+        if not (0.0 <= consistency_start_frac < consistency_end_frac <= 1.0) or consistency_ramp_frac < 0.0:
+            raise ValueError(
+                f"consistency fractions must satisfy 0 <= start < end <= 1 and ramp >= 0, got "
+                f"start={consistency_start_frac} ramp={consistency_ramp_frac} end={consistency_end_frac}"
+            )
+        if consistency_refresh_every < 1:
+            raise ValueError(f"consistency.refresh_every must be >= 1, got {consistency_refresh_every}")
     train_fifo_size = int(m_cfg.get("train_fifo_size", 0) or 0)
     eval_hmm_bayes = bool(e_cfg.get("hmm_bayes", False))
     hmm_stay_prob = float(e_cfg.get("hmm_stay_prob", 0.80))
@@ -2672,6 +2856,21 @@ def main() -> None:
     hmm_use_learned_occ = bool(e_cfg.get("hmm_use_learned_occ", True))
     eval_tta_hflip = bool(e_cfg.get("tta_hflip", False))
     eval_tta_scales = parse_eval_tta_scales(e_cfg.get("tta_scales", "1.0"))
+    # Opt-in Wave-22 leak-free multi-dataset best.ckpt selection (davis -> exact legacy selection)
+    select_metric = str(e_cfg.get("select_metric", "davis") or "davis").lower()
+    select_weights = resolve_selection_weights(select_metric, e_cfg.get("select_mix_weights"))
+    select_proxy_manifest = str(e_cfg.get("select_proxy_manifest", "") or "")
+    select_proxy_data_root = str(
+        e_cfg.get("select_proxy_data_root")
+        or e_cfg.get("val_autolabel_v2_data_root")
+        or d_cfg["data_root"]
+    )
+    use_select_proxy = "proxy" in select_weights
+    if use_select_proxy and not (select_proxy_manifest and Path(select_proxy_manifest).is_file()):
+        raise FileNotFoundError(
+            f"eval.select_metric={select_metric!r} needs an existing eval.select_proxy_manifest "
+            f"(got {select_proxy_manifest!r}); build it with `python -m src.optim.selection_proxy build`"
+        )
     eval_hmm_kwargs = dict(
         eval_hmm_bayes=eval_hmm_bayes,
         hmm_stay_prob=hmm_stay_prob,
@@ -2738,6 +2937,9 @@ def main() -> None:
             w12_parts.append(f"synth_occ={synth_occlusion_prob:g}")
         if lookalike_paste_prob > 0.0:
             w12_parts.append(f"lkp={lookalike_paste_prob:g}")
+        _aug_on = {k: v for k, v in wave22_aug_probs.items() if v > 0.0}
+        if _aug_on:
+            w12_parts.append("aug22=" + ",".join(f"{k.replace('_prob', '')}:{v:g}" for k, v in _aug_on.items()))
         if temporal_stride_mix:
             w12_parts.append("stride_mix=1")
         if freeze_backbone_frac > 0.0:
@@ -2772,6 +2974,13 @@ def main() -> None:
                 )
             else:
                 w12_parts.append(f"self_kd={self_kd_info['arch']}(w={self_kd_logit_weight:g},T={self_kd_temp:g})")
+            if self_kd_tta_hflip:
+                w12_parts.append("self_kd_tta_hflip=1")
+        if consistency_enabled:
+            w12_parts.append(
+                f"cons=ema:{consistency_shadow}(w={consistency_weight:g},hflip={int(consistency_hflip)},"
+                f"start={consistency_start_frac:g},ds={','.join(consistency_datasets) or 'all'})"
+            )
         if train_fifo_size > 0:
             w12_parts.append(f"train_fifo={train_fifo_size}")
         if eff_adamw_cautious:
@@ -2788,6 +2997,10 @@ def main() -> None:
             w12_parts.append(f"bb_lr_x={backbone_lr_scale:g}")
         if save_ema_soup_candidates:
             w12_parts.append("ema_soup_cands=on")
+        if select_metric != "davis":
+            w12_parts.append(
+                "select=" + select_metric + "(" + ",".join(f"{k}:{v:.2f}" for k, v in select_weights.items()) + ")"
+            )
         w12_str = (" " + " ".join(w12_parts)) if w12_parts else ""
         print(
             f"[distill] arch={m_cfg['arch']} student_params={student_params/1e6:.2f}M "
@@ -2939,6 +3152,7 @@ def main() -> None:
     # 6. Auto-resume from local last.ckpt BEFORE compile/DDP wrap
     start_step = 0
     best_jf = -1.0
+    best_select_score = -1.0
     best_ema_name = "raw"
     resume_epoch = 0
     resume_epoch_post_drop = 0
@@ -2947,7 +3161,7 @@ def main() -> None:
     prior_total_wall_sec = 0.0
     prior_total_clips = 0
     if will_resume:
-        ckpt = preloaded_resume_ckpt if preloaded_resume_ckpt is not None else torch.load(last_ckpt, map_location="cpu", weights_only=False)
+        ckpt = preloaded_resume_ckpt if preloaded_resume_ckpt is not None else safe_torch_load(last_ckpt, map_location="cpu")
         preloaded_resume_ckpt = None
         raw_model.load_state_dict(ckpt["model"], strict=True)
         if projectors is not None and ckpt.get("projectors") is not None:
@@ -2962,6 +3176,17 @@ def main() -> None:
         start_step = int(ckpt.get("step", 0))
         best_jf = float(ckpt.get("best_jf", -1.0))
         best_ema_name = str(ckpt.get("best_ema", "raw"))
+        ckpt_select_metric = str(ckpt.get("select_metric", "davis") or "davis").lower()
+        if ckpt_select_metric == select_metric:
+            best_select_score = float(ckpt.get("best_select_score", best_jf if select_metric == "davis" else -1.0))
+        else:
+            # Selection metric changed across resume: restart best tracking so scores stay comparable.
+            best_select_score = -1.0
+            if is_main:
+                print(
+                    f"[distill] WARNING: select_metric changed on resume ({ckpt_select_metric} -> {select_metric}); "
+                    f"resetting best selection score"
+                )
         resume_epoch = int(ckpt.get("epoch", 0)) + 1
         resume_epoch_post_drop = int(ckpt.get("epoch_post_drop", resume_epoch))
         nan_skips = int(ckpt.get("nan_skips", 0))
@@ -2973,6 +3198,45 @@ def main() -> None:
                 f"[distill] Resumed {last_ckpt} step={start_step} elapsed={prior_train_elapsed_sec:.1f}s "
                 f"best_jf={best_jf:.4f} ({best_ema_name}) nan_skips={nan_skips}"
             )
+
+    # 6b. Opt-in Wave-22 frozen eager EMA consistency teacher (built after resume so shadows are restored)
+    consistency_loss_fn: Optional[TemporalConsistencyLoss] = None
+    consistency_refresher: Optional[EMATeacherRefresher] = None
+    if consistency_enabled:
+        if ema_tracker is None or consistency_shadow not in ema_tracker.names:
+            raise ValueError(
+                f"consistency.teacher=ema:{consistency_shadow} but that shadow is not tracked "
+                f"(ema shadows: {ema_tracker.names if ema_tracker is not None else []})"
+            )
+        _cons_sh_cfg = ema_tracker.shadows[consistency_shadow].config
+        if _cons_sh_cfg.mode == "swa_stage2" and float(_cons_sh_cfg.start_frac) > consistency_start_frac:
+            if is_main:
+                print(
+                    f"[distill] WARNING: consistency.teacher=ema:{consistency_shadow} uses mode='swa_stage2' "
+                    f"(start_frac={float(_cons_sh_cfg.start_frac):g} > consistency.start_frac={consistency_start_frac:g}); "
+                    f"it is an un-averaged raw student copy until progress >= {float(_cons_sh_cfg.start_frac):g}. "
+                    f"Prefer 'ema:power_s02' or set consistency.start_frac >= {float(_cons_sh_cfg.start_frac):g}."
+                )
+        cons_m_cfg = dict(m_cfg)
+        cons_m_cfg["drop_path_rate"] = 0.0
+        cons_m_cfg["grad_checkpointing"] = False
+        cons_teacher_model = build_student_model(cons_m_cfg, crop_hw=crop_hw, clip_len=clip_len).to(device)
+        consistency_refresher = EMATeacherRefresher(
+            cons_teacher_model,
+            shadow_name=consistency_shadow,
+            refresh_every=consistency_refresh_every,
+        )
+        # Frozen eval-mode teacher: cache static FFT filters (cleared on every EMA refresh)
+        _cons_cache_fn = getattr(cons_teacher_model, "enable_static_filter_cache", None)
+        if callable(_cons_cache_fn):
+            _cons_cache_fn()
+        consistency_loss_fn = TemporalConsistencyLoss(
+            temperature=float(cons_cfg.get("temperature", 1.0)),
+            binary_weight=float(cons_cfg.get("binary_weight", 1.0)),
+            multiclass_weight=float(cons_cfg.get("multiclass_weight", 0.5)),
+            conf_thresh=float(cons_cfg.get("conf_thresh", 0.0)),
+            conf_power=float(cons_cfg.get("conf_power", 1.0)),
+        ).to(device)
 
     # 7. Compile + DDP Wrap
     stage1_frac = float(l_cfg.get("stage1_frac", 0.0))
@@ -3094,6 +3358,21 @@ def main() -> None:
             raise TypeError(
                 "data.lookalike_paste_prob > 0 requested, but VOSTrainClipDataset does not support lookalike_paste_prob"
             )
+        for _aug_k, _aug_v in wave22_aug_probs.items():
+            if _aug_k in ds_sig:
+                ds_kwargs[_aug_k] = _aug_v
+            elif _aug_v > 0.0:
+                raise TypeError(f"data.{_aug_k} > 0 requested, but VOSTrainClipDataset does not support {_aug_k}")
+        for _opt_k in WAVE22_AUG_FLOAT_KNOBS:
+            if d_cfg.get(_opt_k) is not None and _opt_k in ds_sig:
+                ds_kwargs[_opt_k] = float(d_cfg[_opt_k])
+        for _opt_k in WAVE22_AUG_INT_KNOBS:
+            if d_cfg.get(_opt_k) is not None and _opt_k in ds_sig:
+                ds_kwargs[_opt_k] = int(d_cfg[_opt_k])
+        for _opt_k in WAVE22_AUG_PAIR_KNOBS:
+            if d_cfg.get(_opt_k) is not None and _opt_k in ds_sig:
+                _r = d_cfg[_opt_k]
+                ds_kwargs[_opt_k] = (float(_r[0]), float(_r[1]))
         ds = VOSTrainClipDataset(**ds_kwargs)
         samp: Optional[Any]
         if parsed_source_weights:
@@ -3290,6 +3569,8 @@ def main() -> None:
                 "window_t": resolved_window_t,
                 "best_jf": best_jf,
                 "best_ema": best_ema_name,
+                "select_metric": select_metric,
+                "best_select_score": best_select_score,
                 "train_elapsed_sec": elapsed_s,
                 "total_wall_sec": prior_total_wall_sec + (time.perf_counter() - t_wall_script_start),
                 "total_clips_seen": clips_seen,
@@ -3333,6 +3614,7 @@ def main() -> None:
     running_dist_t = torch.zeros((), device=device, dtype=torch.float64)
     running_mm_t = torch.zeros((), device=device, dtype=torch.float64)
     running_self_kd_t = torch.zeros((), device=device, dtype=torch.float64)
+    running_cons_t = torch.zeros((), device=device, dtype=torch.float64)
     running_feat_t = torch.zeros((), device=device, dtype=torch.float64)
     running_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
     running_s8_feat_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -3594,6 +3876,14 @@ def main() -> None:
         step_dist_t = torch.zeros((), device=device, dtype=torch.float64)
         step_mm_t = torch.zeros((), device=device, dtype=torch.float64)
         step_self_kd_t = torch.zeros((), device=device, dtype=torch.float64)
+        step_cons_t = torch.zeros((), device=device, dtype=torch.float64)
+        cons_mult = (
+            consistency_ramp(progress, consistency_start_frac, consistency_ramp_frac, consistency_end_frac)
+            if consistency_enabled
+            else 0.0
+        )
+        if cons_mult > 0.0 and consistency_refresher is not None:
+            consistency_refresher.maybe_refresh(global_step, ema_tracker, raw_model)
         step_feat_t = torch.zeros((), device=device, dtype=torch.float64)
         step_aux_feat_t = torch.zeros((), device=device, dtype=torch.float64)
         step_s8_feat_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -3626,6 +3916,17 @@ def main() -> None:
                 else frames
             )
             teacher_frames = frames_student if random_occlude_apply_to_teacher else frames
+            # Zero-IPC clean GT prompt reconstruction on GPU when prompt_mask_jitter_prob > 0
+            # so frozen SAM-2.1 / self_kd / consistency teachers never receive jittered prompts.
+            if wave22_aug_probs["prompt_mask_jitter_prob"] > 0.0 and (teacher_active or (cons_mult > 0.0 and consistency_refresher is not None)):
+                teacher_prompt_masks = _reconstruct_clean_prompt_masks(
+                    masks=masks,
+                    has_prompt=has_prompt,
+                    valid_objects=valid_objects,
+                    dtype=prompt_masks.dtype,
+                )
+            else:
+                teacher_prompt_masks = prompt_masks
 
             # Frozen video teacher(s) forward (strictly no_grad, bf16; skipped cleanly after teacher_stop_frac)
             teacher_out: Optional[Dict[str, torch.Tensor]] = None
@@ -3646,7 +3947,7 @@ def main() -> None:
                             _ = _call_teacher(
                                 teacher=teacher,
                                 frames=teacher_frames,
-                                prompt_masks=prompt_masks,
+                                prompt_masks=teacher_prompt_masks,
                                 has_prompt=has_prompt,
                                 valid_objects=valid_objects,
                                 features_only=False,
@@ -3655,7 +3956,7 @@ def main() -> None:
                         teacher_out = _call_teacher(
                             teacher=teacher,
                             frames=teacher_frames,
-                            prompt_masks=prompt_masks,
+                            prompt_masks=teacher_prompt_masks,
                             has_prompt=has_prompt,
                             valid_objects=valid_objects,
                             features_only=step_teacher_features_only,
@@ -3667,7 +3968,7 @@ def main() -> None:
                         _skd1_raw = _call_self_kd_teacher(
                             self_kd_teacher=self_kd_teacher,
                             frames=teacher_frames,
-                            prompt_masks=prompt_masks,
+                            prompt_masks=teacher_prompt_masks,
                             has_prompt=has_prompt,
                             valid_objects=valid_objects,
                         )
@@ -3678,11 +3979,23 @@ def main() -> None:
                             else _skd1_raw
                         )
                         del _skd1_raw
+                        if self_kd_tta_hflip and _skd1_key in self_kd_out:
+                            # Wave-22: teacher2 slot <- unflipped H-flip pass => prob-averaged TTA target
+                            _skd_flip = _call_teacher_hflip_unflipped(
+                                teacher_module=self_kd_teacher,
+                                frames=teacher_frames,
+                                prompt_masks=teacher_prompt_masks,
+                                has_prompt=has_prompt,
+                                valid_objects=valid_objects,
+                                logit_key=_skd1_key,
+                            )
+                            if _skd_flip is not None:
+                                self_kd_out2 = {_skd1_key: _skd_flip}
                     if self_kd_teacher2 is not None and not backbone_only_step:
                         _skd2_raw = _call_self_kd_teacher(
                             self_kd_teacher=self_kd_teacher2,
                             frames=teacher_frames,
-                            prompt_masks=prompt_masks,
+                            prompt_masks=teacher_prompt_masks,
                             has_prompt=has_prompt,
                             valid_objects=valid_objects,
                         )
@@ -3693,6 +4006,44 @@ def main() -> None:
                             else _skd2_raw
                         )
                         del _skd2_raw
+
+            # Wave-22 persistent EMA-teacher consistency targets (clean frames & clean prompts, eager, no_grad; all stages)
+            cons_t1: Optional[torch.Tensor] = None
+            cons_t2: Optional[torch.Tensor] = None
+            cons_sample_mask: Optional[torch.Tensor] = None
+            if cons_mult > 0.0 and consistency_refresher is not None and not backbone_only_step:
+                _batch_ds = batch.get("dataset")
+                _cons_has_match = (
+                    True
+                    if not consistency_datasets_set
+                    else (
+                        _batch_ds is not None
+                        and any(str(d) in consistency_datasets_set for d in _batch_ds)
+                    )
+                )
+                if _cons_has_match:
+                    cons_sample_mask = build_sample_mask(
+                        _batch_ds, consistency_datasets, int(frames.shape[0]), device
+                    )
+                    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                        _c_out = _call_self_kd_teacher(
+                            self_kd_teacher=consistency_refresher.teacher,
+                            frames=frames,
+                            prompt_masks=teacher_prompt_masks,
+                            has_prompt=has_prompt,
+                            valid_objects=valid_objects,
+                        )
+                        _c_key, cons_t1 = _extract_teacher_logits(_c_out)
+                        del _c_out
+                        if consistency_hflip and _c_key is not None:
+                            cons_t2 = _call_teacher_hflip_unflipped(
+                                teacher_module=consistency_refresher.teacher,
+                                frames=frames,
+                                prompt_masks=teacher_prompt_masks,
+                                has_prompt=has_prompt,
+                                valid_objects=valid_objects,
+                                logit_key=_c_key,
+                            )
 
             sync_ctx = (
                 train_model.no_sync()
@@ -3726,6 +4077,20 @@ def main() -> None:
                     backbone_only_mode=backbone_only_step,
                 )
                 loss = loss_dict["loss"] / float(active_grad_accum)
+                if cons_t1 is not None and consistency_loss_fn is not None and "obj_logits" in student_out:
+                    c_res = consistency_loss_fn(
+                        student_obj_logits=student_out["obj_logits"],
+                        teacher_obj_logits=cons_t1,
+                        has_prompt=has_prompt,
+                        valid_objects=valid_objects,
+                        target_masks=masks,
+                        teacher_flip_unflipped_logits=cons_t2,
+                        sample_mask=cons_sample_mask,
+                    )
+                    c_term = (consistency_weight * cons_mult) * c_res["loss_consistency"]
+                    loss = loss + c_term / float(active_grad_accum)
+                    step_cons_t.add_(c_res["loss_consistency"].detach().double(), alpha=1.0 / float(active_grad_accum))
+                    step_loss_t.add_(c_term.detach().double(), alpha=1.0 / float(active_grad_accum))
                 if projected_feats is not None and "_ddp_zero" in projected_feats:
                     loss = loss + projected_feats["_ddp_zero"]
                 loss.backward()
@@ -3786,6 +4151,7 @@ def main() -> None:
             running_dist_t.add_(step_dist_t)
             running_mm_t.add_(step_mm_t)
             running_self_kd_t.add_(step_self_kd_t)
+            running_cons_t.add_(step_cons_t)
             running_feat_t.add_(step_feat_t)
             running_aux_feat_t.add_(step_aux_feat_t)
             running_s8_feat_t.add_(step_s8_feat_t)
@@ -3937,6 +4303,7 @@ def main() -> None:
                 "loss_dist": round(float(running_dist_t.item()) / denom, 5),
                 "loss_multimask": round(float(running_mm_t.item()) / denom, 5),
                 "loss_self_kd": round(float(running_self_kd_t.item()) / denom, 5),
+                "loss_consistency": round(float(running_cons_t.item()) / denom, 5),
                 "loss_feat": round(float(running_feat_t.item()) / denom, 5),
                 "loss_aux_feat": round(float(running_aux_feat_t.item()) / denom, 5),
                 "loss_s8_feat": round(float(running_s8_feat_t.item()) / denom, 5),
@@ -3965,6 +4332,8 @@ def main() -> None:
                 dist_log = f" dist={rec['loss_dist']:.4f}" if distractor_margin_weight > 0.0 else ""
                 mm_log = f" mm={rec['loss_multimask']:.4f}" if multimask_oracle_weight > 0.0 else ""
                 skd_log = f" skd={rec['loss_self_kd']:.4f}" if had_self_kd_teacher else ""
+                if consistency_enabled:
+                    skd_log += f" cons={rec['loss_consistency']:.4f}"
                 print(
                     f"[step {global_step:6d} | {budget_str} | S{cur_stage}] "
                     f"loss={rec['loss']:.4f} (gt={rec['loss_gt']:.4f}{emp_log}{bnd_log}{p1_log}{iou_log}{occ_log}{dist_log}{mm_log} feat={rec['loss_feat']:.4f}{aux_log}{s8_log} "
@@ -3985,6 +4354,7 @@ def main() -> None:
             running_dist_t.zero_()
             running_mm_t.zero_()
             running_self_kd_t.zero_()
+            running_cons_t.zero_()
             running_feat_t.zero_()
             running_aux_feat_t.zero_()
             running_s8_feat_t.zero_()
@@ -4008,6 +4378,7 @@ def main() -> None:
             running_dist_t.zero_()
             running_mm_t.zero_()
             running_self_kd_t.zero_()
+            running_cons_t.zero_()
             running_feat_t.zero_()
             running_aux_feat_t.zero_()
             running_s8_feat_t.zero_()
@@ -4021,52 +4392,120 @@ def main() -> None:
             t_pause = time.perf_counter()
             if warmup_done:
                 train_elapsed_sec = cur_elapsed
-            if need_val and e_cfg.get("val_davis_manifest") and Path(str(e_cfg["val_davis_manifest"])).is_file():
-                val_multi = evaluate_multi_ema_manifest(
-                    raw_model=raw_model,
-                    ema_tracker=ema_tracker,
-                    manifest_path=e_cfg["val_davis_manifest"],
-                    data_root=str(e_cfg.get("val_davis_data_root") or d_cfg["data_root"]),
-                    device=device,
-                    amp_dtype=amp_dtype,
-                    max_short_side=int(e_cfg.get("max_short_side", 480)),
-                    max_long_side=int(e_cfg.get("max_long_side", 960)),
-                    window_size=int(e_cfg.get("window_size", 8)),
-                    max_videos=e_cfg.get("max_videos"),
-                    distributed=distributed,
-                    include_raw=include_raw_in_val,
-                    **eval_hmm_kwargs,
-                )
-                v_best_name = str(val_multi["best_variant"])
-                v_best_jf = float(val_multi["best_jf"])
-                v_best_sum = val_multi["best_summary"]
-                is_best = v_best_jf > best_jf
+            has_val_davis = bool(
+                e_cfg.get("val_davis_manifest") and Path(str(e_cfg["val_davis_manifest"])).is_file()
+            )
+            if need_val and (has_val_davis or (use_select_proxy and "davis17" not in select_weights)):
+                val_multi: Optional[Dict[str, Any]] = None
+                if has_val_davis:
+                    val_multi = evaluate_multi_ema_manifest(
+                        raw_model=raw_model,
+                        ema_tracker=ema_tracker,
+                        manifest_path=e_cfg["val_davis_manifest"],
+                        data_root=str(e_cfg.get("val_davis_data_root") or d_cfg["data_root"]),
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        max_short_side=int(e_cfg.get("max_short_side", 480)),
+                        max_long_side=int(e_cfg.get("max_long_side", 960)),
+                        window_size=int(e_cfg.get("window_size", 8)),
+                        max_videos=e_cfg.get("max_videos"),
+                        distributed=distributed,
+                        include_raw=include_raw_in_val,
+                        **eval_hmm_kwargs,
+                    )
+                proxy_multi: Optional[Dict[str, Any]] = None
+                v_select: Optional[Dict[str, Any]] = None
+                if use_select_proxy:
+                    # Wave-22: score every variant on the leak-free proxy, then pick on the weighted score
+                    proxy_multi = evaluate_multi_ema_manifest(
+                        raw_model=raw_model,
+                        ema_tracker=ema_tracker,
+                        manifest_path=select_proxy_manifest,
+                        data_root=select_proxy_data_root,
+                        device=device,
+                        amp_dtype=amp_dtype,
+                        max_short_side=int(e_cfg.get("max_short_side", 480)),
+                        max_long_side=int(e_cfg.get("max_long_side", 960)),
+                        window_size=int(e_cfg.get("window_size", 8)),
+                        max_videos=None,
+                        distributed=distributed,
+                        include_raw=include_raw_in_val,
+                        **eval_hmm_kwargs,
+                    )
+                    sel_inputs: Dict[str, Any] = {"proxy": proxy_multi["variants"]}
+                    if val_multi is not None:
+                        sel_inputs["davis17"] = val_multi["variants"]
+                    v_order = (
+                        list(val_multi["variants"].keys())
+                        if val_multi is not None
+                        else list(proxy_multi["variants"].keys())
+                    )
+                    v_select = combine_selection_scores(
+                        sel_inputs,
+                        select_weights,
+                        variant_order=v_order,
+                    )
+                    v_best_name = str(v_select["best_variant"])
+                    v_best_score = float(v_select["best_score"])
+                    if val_multi is not None:
+                        v_best_sum = val_multi["variants"][v_best_name]
+                        v_best_jf = float(v_best_sum["JF_mean"])
+                    else:
+                        v_best_sum = proxy_multi["variants"][v_best_name]
+                        v_best_jf = float(v_best_sum["JF_mean"])
+                else:
+                    assert val_multi is not None
+                    v_best_name = str(val_multi["best_variant"])
+                    v_best_jf = float(val_multi["best_jf"])
+                    v_best_sum = val_multi["best_summary"]
+                    v_best_score = v_best_jf
+                is_best = v_best_score > best_select_score
                 if is_best:
+                    best_select_score = v_best_score
                     best_jf = v_best_jf
                     best_ema_name = v_best_name
 
                 if is_main:
                     val_rec = {
-                        "type": "val_davis17",
+                        "type": "val_davis17" if val_multi is not None else "val_select_proxy",
                         "step": global_step,
                         "elapsed_train_sec": round(cur_elapsed, 2),
                         "best_jf": round(best_jf, 5),
                         "best_ema": best_ema_name,
                         "step_best_ema": v_best_name,
-                        "ema_results": val_multi["variants"],
+                        "ema_results": (val_multi["variants"] if val_multi is not None else proxy_multi["variants"]),
                         **v_best_sum,
                     }
+                    if v_select is not None and proxy_multi is not None:
+                        val_rec["select_metric"] = select_metric
+                        val_rec["select_score"] = round(v_best_score, 5)
+                        val_rec["best_select_score"] = round(best_select_score, 5)
+                        val_rec["select_scores"] = {k: round(v, 5) for k, v in v_select["scores"].items()}
+                        val_rec["select_proxy_results"] = proxy_multi["variants"]
                     _append_jsonl(metrics_jsonl, val_rec)
-                    ema_str = ", ".join(
-                        f"{k}:{v['JF_mean']*100:.2f}%" for k, v in val_multi["variants"].items()
-                    )
-                    print(
-                        f"[VAL DAVIS-17 @ step {global_step} ({cur_elapsed:.0f}s)] "
-                        f"best={v_best_name} J&F={v_best_jf*100:.2f}% "
-                        f"(J={v_best_sum['J_mean']*100:.2f}%, F={v_best_sum['F_mean']*100:.2f}%, "
-                        f"flk={v_best_sum['flicker_abs_err']:.4f}) [{ema_str}] "
-                        f"{'*BEST*' if is_best else ''}"
-                    )
+                    if val_multi is not None:
+                        ema_str = ", ".join(
+                            f"{k}:{v['JF_mean']*100:.2f}%" for k, v in val_multi["variants"].items()
+                        )
+                        print(
+                            f"[VAL DAVIS-17 @ step {global_step} ({cur_elapsed:.0f}s)] "
+                            f"best={v_best_name} J&F={v_best_jf*100:.2f}% "
+                            f"(J={v_best_sum['J_mean']*100:.2f}%, F={v_best_sum['F_mean']*100:.2f}%, "
+                            f"flk={v_best_sum['flicker_abs_err']:.4f}) [{ema_str}] "
+                            f"{'*BEST*' if is_best else ''}"
+                        )
+                    if v_select is not None and proxy_multi is not None:
+                        px_str = ", ".join(
+                            f"{k}:{v['JF_mean']*100:.2f}%" for k, v in proxy_multi["variants"].items()
+                        )
+                        davis_part = (
+                            f", davis={v_best_jf*100:.2f}%" if val_multi is not None else ""
+                        )
+                        print(
+                            f"[VAL SELECT-{select_metric.upper()} @ step {global_step}] best={v_best_name} "
+                            f"score={v_best_score*100:.2f}% (proxy={v_select['per_manifest_best'].get('proxy', float('nan'))*100:.2f}%"
+                            f"{davis_part}) [proxy: {px_str}] {'*BEST*' if (is_best and val_multi is None) else ''}"
+                        )
                     if is_best:
                         best_sd = (
                             ema_tracker.export_state_dict(v_best_name, raw_model, cpu=True)
@@ -4083,10 +4522,17 @@ def main() -> None:
                                 "window_t": resolved_window_t,
                                 "best_jf": best_jf,
                                 "best_ema": best_ema_name,
+                                "select_metric": select_metric,
+                                "best_select_score": best_select_score,
                                 "model": _clean_state_dict(raw_model.state_dict()),
                                 "ema_model": best_sd,
-                                "ema_results": val_multi["variants"],
-                                "val_davis17": v_best_sum,
+                                "ema_results": (val_multi["variants"] if val_multi is not None else {}),
+                                "val_davis17": (v_best_sum if val_multi is not None else None),
+                                "val_select_proxy": (
+                                    proxy_multi["variants"].get(v_best_name)
+                                    if proxy_multi is not None
+                                    else None
+                                ),
                             },
                         )
 
@@ -4193,35 +4639,85 @@ def main() -> None:
     final_evals: Dict[str, Any] = {}
     raw_final_evals: Dict[str, Any] = {}
     final_best_ema = best_ema_name
+    final_select_proxy_evals: Dict[str, Any] = {}
+    final_select_scores: Dict[str, float] = {}
 
     eval_manifests = _resolve_eval_manifests(e_cfg, default_data_root=str(d_cfg["data_root"]))
     davis_entry = next(((m, r) for k, m, r in eval_manifests if k == "davis17"), None)
 
-    if davis_entry is not None:
-        davis_m, davis_r = davis_entry
-        final_multi = evaluate_multi_ema_manifest(
-            raw_model=raw_model,
-            ema_tracker=ema_tracker,
-            manifest_path=davis_m,
-            data_root=davis_r,
-            device=device,
-            amp_dtype=amp_dtype,
-            max_short_side=int(e_cfg.get("max_short_side", 480)),
-            max_long_side=int(e_cfg.get("max_long_side", 960)),
-            window_size=int(e_cfg.get("window_size", 8)),
-            max_videos=e_cfg.get("max_videos"),
-            distributed=distributed,
-            include_raw=True,
-            **eval_hmm_kwargs,
-        )
-        final_ema_evals = final_multi["variants"]
-        final_best_ema = str(final_multi["best_variant"])
-        final_best_jf = float(final_multi["best_jf"])
-        final_evals["davis17"] = final_multi["best_summary"]
-        if "raw" in final_ema_evals:
-            raw_final_evals["davis17"] = final_ema_evals["raw"]
+    if davis_entry is not None or (use_select_proxy and "davis17" not in select_weights):
+        final_multi: Optional[Dict[str, Any]] = None
+        if davis_entry is not None:
+            davis_m, davis_r = davis_entry
+            final_multi = evaluate_multi_ema_manifest(
+                raw_model=raw_model,
+                ema_tracker=ema_tracker,
+                manifest_path=davis_m,
+                data_root=davis_r,
+                device=device,
+                amp_dtype=amp_dtype,
+                max_short_side=int(e_cfg.get("max_short_side", 480)),
+                max_long_side=int(e_cfg.get("max_long_side", 960)),
+                window_size=int(e_cfg.get("window_size", 8)),
+                max_videos=e_cfg.get("max_videos"),
+                distributed=distributed,
+                include_raw=True,
+                **eval_hmm_kwargs,
+            )
+            final_ema_evals = final_multi["variants"]
+        if use_select_proxy:
+            final_proxy_multi = evaluate_multi_ema_manifest(
+                raw_model=raw_model,
+                ema_tracker=ema_tracker,
+                manifest_path=select_proxy_manifest,
+                data_root=select_proxy_data_root,
+                device=device,
+                amp_dtype=amp_dtype,
+                max_short_side=int(e_cfg.get("max_short_side", 480)),
+                max_long_side=int(e_cfg.get("max_long_side", 960)),
+                window_size=int(e_cfg.get("window_size", 8)),
+                max_videos=None,
+                distributed=distributed,
+                include_raw=True,
+                **eval_hmm_kwargs,
+            )
+            final_select_proxy_evals = final_proxy_multi["variants"]
+            final_sel_inputs: Dict[str, Any] = {"proxy": final_select_proxy_evals}
+            if final_ema_evals:
+                final_sel_inputs["davis17"] = final_ema_evals
+            f_order = (
+                list(final_ema_evals.keys())
+                if final_ema_evals
+                else list(final_select_proxy_evals.keys())
+            )
+            final_sel = combine_selection_scores(
+                final_sel_inputs,
+                select_weights,
+                variant_order=f_order,
+            )
+            final_select_scores = dict(final_sel["scores"])
+            final_best_ema = str(final_sel["best_variant"])
+            final_best_score = float(final_sel["best_score"])
+            if final_multi is not None:
+                final_best_jf = float(final_ema_evals[final_best_ema]["JF_mean"])
+                final_multi = dict(final_multi)
+                final_multi["best_variant"] = final_best_ema
+                final_multi["best_jf"] = final_best_jf
+                final_multi["best_summary"] = final_ema_evals[final_best_ema]
+            else:
+                final_best_jf = float(final_select_proxy_evals[final_best_ema]["JF_mean"])
+        else:
+            assert final_multi is not None
+            final_best_ema = str(final_multi["best_variant"])
+            final_best_jf = float(final_multi["best_jf"])
+            final_best_score = final_best_jf
+        if final_multi is not None:
+            final_evals["davis17"] = final_multi["best_summary"]
+            if "raw" in final_ema_evals:
+                raw_final_evals["davis17"] = final_ema_evals["raw"]
 
-        if final_best_jf > best_jf:
+        if final_best_score > best_select_score:
+            best_select_score = final_best_score
             best_jf = final_best_jf
             best_ema_name = final_best_ema
             if is_main:
@@ -4240,21 +4736,38 @@ def main() -> None:
                         "window_t": resolved_window_t,
                         "best_jf": best_jf,
                         "best_ema": best_ema_name,
+                        "select_metric": select_metric,
+                        "best_select_score": best_select_score,
                         "model": _clean_state_dict(raw_model.state_dict()),
                         "ema_model": best_sd,
                         "ema_results": final_ema_evals,
-                        "val_davis17": final_multi["best_summary"],
+                        "val_davis17": (final_multi["best_summary"] if final_multi is not None else None),
+                        "val_select_proxy": (
+                            final_select_proxy_evals.get(final_best_ema) if final_select_proxy_evals else None
+                        ),
                     },
                 )
         if is_main:
-            ema_str = ", ".join(f"{k}:{v['JF_mean']*100:.2f}%" for k, v in final_ema_evals.items())
-            print(f"[FINAL DAVIS-17 MULTI-EMA] winner={final_best_ema} ({final_best_jf*100:.2f}%) | {ema_str}")
+            if final_ema_evals:
+                ema_str = ", ".join(f"{k}:{v['JF_mean']*100:.2f}%" for k, v in final_ema_evals.items())
+                print(f"[FINAL DAVIS-17 MULTI-EMA] winner={final_best_ema} ({final_best_jf*100:.2f}%) | {ema_str}")
+            if final_select_scores:
+                sel_str = ", ".join(f"{k}:{v*100:.2f}%" for k, v in final_select_scores.items())
+                print(
+                    f"[FINAL SELECT-{select_metric.upper()}] winner={final_best_ema} "
+                    f"(score={final_best_score*100:.2f}%) | {sel_str}"
+                )
 
     saved_ema_soup_candidates: List[Dict[str, Any]] = []
     if is_main and save_ema_soup_candidates and ema_tracker is not None and len(ema_tracker.names) > 0:
+        soup_rank_evals = (
+            {k: {"JF_mean": v} for k, v in final_select_scores.items()}
+            if final_select_scores
+            else (final_ema_evals if final_ema_evals else None)
+        )
         cand_names = select_diverse_ema_soup_shadows(
             ema_tracker.names,
-            ema_evals=final_ema_evals if final_ema_evals else None,
+            ema_evals=soup_rank_evals,
             max_candidates=3,
         )
         cand_dir = run_dir / "ema_soup_candidates"
@@ -4288,6 +4801,11 @@ def main() -> None:
                         if isinstance(cand_val, Mapping) and "JF_mean" in cand_val
                         else None
                     ),
+                    "select_score": (
+                        round(float(final_select_scores[sname]), 5)
+                        if sname in final_select_scores
+                        else None
+                    ),
                 }
             )
         if saved_ema_soup_candidates:
@@ -4298,6 +4816,7 @@ def main() -> None:
                     "ref_hw": list(resolved_ref_hw),
                     "window_t": resolved_window_t,
                     "step": global_step,
+                    "select_metric": select_metric,
                     "candidates": saved_ema_soup_candidates,
                 },
             )
@@ -4482,6 +5001,7 @@ def main() -> None:
             "prompt_part_drop_prob": round(prompt_part_drop_prob, 4),
             "synth_occlusion_prob": round(synth_occlusion_prob, 4),
             "lookalike_paste_prob": round(lookalike_paste_prob, 4),
+            "wave22_aug_probs": {k: round(v, 4) for k, v in wave22_aug_probs.items()},
             "random_occlude_prob": round(random_occlude_prob, 4),
             "empty_max_logit_weight": round(empty_max_logit_weight, 4),
             "empty_max_logit_margin": round(empty_max_logit_margin, 4),
@@ -4510,6 +5030,22 @@ def main() -> None:
             "self_kd_ens_alpha": round(self_kd_ens_alpha, 4),
             "self_kd_logit_weight": round(self_kd_logit_weight, 4),
             "self_kd_temp": round(self_kd_temp, 4),
+            "self_kd_tta_hflip": bool(self_kd_tta_hflip),
+            "consistency": (
+                {
+                    "weight": round(consistency_weight, 5),
+                    "teacher": f"ema:{consistency_shadow}",
+                    "hflip": bool(consistency_hflip),
+                    "refresh_every": consistency_refresh_every,
+                    "start_frac": consistency_start_frac,
+                    "ramp_frac": consistency_ramp_frac,
+                    "end_frac": consistency_end_frac,
+                    "datasets": consistency_datasets,
+                    "refresher": consistency_refresher.state_dict() if consistency_refresher is not None else None,
+                }
+                if consistency_enabled
+                else None
+            ),
             "self_kd_info": self_kd_info,
             "self_kd_info2": self_kd_info2,
             "train_fifo_size": train_fifo_size,
@@ -4528,6 +5064,12 @@ def main() -> None:
             "best_davis17_jf": round(best_jf, 5),
             "best_jf": round(best_jf, 5),
             "best_ema": best_ema_name,
+            "select_metric": select_metric,
+            "select_weights": select_weights,
+            "best_select_score": round(best_select_score, 5),
+            "select_proxy_manifest": select_proxy_manifest if use_select_proxy else None,
+            "final_select_scores": final_select_scores if final_select_scores else None,
+            "final_select_proxy_evals": final_select_proxy_evals if final_select_proxy_evals else None,
             "final_best_ema": final_best_ema,
             "ema_evals": final_ema_evals,
             "save_ema_soup_candidates": bool(save_ema_soup_candidates),

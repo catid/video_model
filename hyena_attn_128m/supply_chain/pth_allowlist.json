@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0",
+  "venv_path": "/home/catid/multidim_env/venv",
+  "verified_hosts": [
+    "foureyes",
+    "ripper",
+    "loki",
+    "work",
+    "acorn",
+    "cashew"
+  ],
+  "require_user_site_disabled": true,
+  "forbidden_customize_files": [
+    "sitecustomize.py",
+    "usercustomize.py"
+  ],
+  "allowed_pth_files": {
+    "__editable__.nvsubquadratic-0.2.0.pth": {
+      "sha256": "29a9b240b69d7eaa11ce94db4d456c0344ab11f271375b50e51600e634b2ffd3",
+      "size_bytes": 99,
+      "owner_dist_info": "nvsubquadratic-0.2.0.dist-info",
+      "executes_code": true,
+      "reason": "Setuptools editable import hook for local NVIDIA-BioNeMo/nvSubquadratic checkout (pinned commit 095cbc8bca9c96db8611acd3881455a5a64da417)."
+    },
+    "a1_coverage.pth": {
+      "sha256": "ef2ed06d19867ec669c09a804060666a9cd5e383af0a9d11aa2de79b77d448e8",
+      "size_bytes": 205,
+      "owner_dist_info": "coverage-7.17.5.dist-info",
+      "executes_code": true,
+      "reason": "Standard coverage.py subprocess hook; no-op unless COVERAGE_PROCESS_START or COVERAGE_PROCESS_CONFIG is set."
+    },
+    "distutils-precedence.pth": {
+      "sha256": "2638ce9e2500e572a5e0de7faed6661eb569d1b696fcba07b0dd223da5f5d224",
+      "size_bytes": 151,
+      "owner_dist_info": "setuptools-84.2.1.dist-info",
+      "executes_code": true,
+      "reason": "Standard setuptools distutils compatibility shim (_distutils_hack)."
+    },
+    "nvidia_cutlass_dsl_packages.pth": {
+      "sha256": "cc710b99ddb3d76361a70461461d274212a979d00c381d821fce5bb3ad9cf246",
+      "size_bytes": 116,
+      "owner_dist_info": "nvidia_cutlass_dsl-4.8.1.dist-info",
+      "executes_code": true,
+      "reason": "NVIDIA CUTLASS Python DSL sys.path registration for dsl_packages (required by quack-kernels/cuDNN frontend)."
+    }
+  },
+  "allowed_local_wheels_sha256": {
+    "apex-0.1-cp312-cp312-linux_x86_64.whl": "fa8999f3eb99c711f10ecef550d06ad372123e9ce38edff4c5f75cd1ebd6557b",
+    "causal_conv1d-1.7.0-cp312-cp312-linux_x86_64.whl": "d748e91fe7c6138bd67930fc163482e4448f1adddbcdedf1bd997d404affa180",
+    "mamba_ssm-2.3.2.post1-cp312-cp312-linux_x86_64.whl": "dd3d30bd8622e85b2bb422cf67ab0b334bf78749f62d6f68d04b362f10870fa9"
+  },
+  "pinned_editable_repos": {
+    "nvsubquadratic": {
+      "path": "/home/catid/multidim/nvSubquadratic",
+      "remote_url": "https://github.com/NVIDIA-BioNeMo/nvSubquadratic.git",
+      "commit_sha": "095cbc8bca9c96db8611acd3881455a5a64da417",
+      "require_clean_worktree": true,
+      "allowed_git_hooks": []
+    }
+  }
+}

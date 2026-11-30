@@ -333,6 +333,10 @@ architectures:
   vid_vit5_s8heavy_sprint_128m:
     family: "4.28x Richer s8 Front-End (3H+1G @ c8=384) + SPRINT 2H:2G:4A (mlp=3.125) + DiscMF + ObjPtr + MemQualityV2 + PS4x + LocalCorrS8 + CompMemEnc"
     target_params_m: 128.0
+  # Wave-22 ~128M Multi-Frame s8 Key->Value Memory Readout (M=3 age-dilated 5x5 + exact logsumexp + PS4xMemS8) (#662).
+  vid_vit5_s8_sprint_mems8_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A + DiscMF + ObjPtr + MemQualityV2 + PS4xMemS8 + LocalCorrS8 + MultiFrameLocalCorrS8(M=3) + CompMemEnc"
+    target_params_m: 128.0
 
 # Optional built-in wave templates (external wave manifests can also be passed via --manifest).
 waves: {}

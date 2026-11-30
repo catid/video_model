@@ -1,0 +1,179 @@
+# =============================================================================
+# IMMUTABLE CLUSTER RUNTIME LOCKFILE — /home/catid/multidim_env/venv
+# Generated from read-only 6-host SBOM audit (2026-11-30).
+# Scope: Canonical 147-package cluster runtime identical across ripper, loki,
+#        work, acorn, and cashew (145/147 also identical on foureyes).
+#
+# Drift note (foureyes vs 5 remote hosts):
+#   - fsspec:    canonical 5-host = 2025.3.0  (foureyes currently 2024.10.0)
+#   - packaging: canonical 5-host = 25.0      (foureyes currently 26.4)
+#   - foureyes also has 82 extra dev/notebook packages recorded separately in
+#     requirements-lock-foureyes-extras.txt (do NOT install on training nodes).
+#
+# OFFLINE HASH-VERIFIED INSTALL POLICY:
+#   1. Build local wheelhouse once on controller during maintenance window:
+#        /home/catid/distill_vos_env/supply_chain/scripts/build_wheelhouse_lock.sh
+#      -> populates /home/catid/distill_vos_env/wheelhouse/ + requirements-wheelhouse-hashed.txt
+#   2. Install offline with strict SHA-256 verification and zero network access:
+#        pip install --require-hashes --no-deps --no-index \
+#            --find-links /home/catid/distill_vos_env/wheelhouse \
+#            -r /home/catid/distill_vos_env/wheelhouse/requirements-wheelhouse-hashed.txt
+#   3. Never mix --extra-index-url with unpinned package names (dependency confusion).
+# =============================================================================
+
+# --- Section A: Pinned VCS / Editable Repository (exact 40-char commit SHA) ---
+# Local editable path: /home/catid/multidim/nvSubquadratic (clean git HEAD)
+# nvsubquadratic @ git+https://github.com/NVIDIA-BioNeMo/nvSubquadratic.git@095cbc8bca9c96db8611acd3881455a5a64da417
+nvsubquadratic==0.2.0  # editable file:///home/catid/multidim/nvSubquadratic @ 095cbc8bca9c96db8611acd3881455a5a64da417
+
+# --- Section B: Local Prebuilt Blackwell sm_120 CUDA Wheels (exact wheel SHA-256) ---
+apex==0.1  # local_wheel=apex-0.1-cp312-cp312-linux_x86_64.whl wheel_sha256=fa8999f3eb99c711f10ecef550d06ad372123e9ce38edff4c5f75cd1ebd6557b record_sha256=ae58725c5ba40e359fd734df7c600bd8f60b00833db1b7796379d797113af828
+causal-conv1d==1.7.0  # local_wheel=causal_conv1d-1.7.0-cp312-cp312-linux_x86_64.whl wheel_sha256=d748e91fe7c6138bd67930fc163482e4448f1adddbcdedf1bd997d404affa180 record_sha256=07996bcac369359184b0f27187d544ce8835dffbba757c3a4199dfe19aa1a423
+mamba-ssm==2.3.2.post1  # local_wheel=mamba_ssm-2.3.2.post1-cp312-cp312-linux_x86_64.whl wheel_sha256=dd3d30bd8622e85b2bb422cf67ab0b334bf78749f62d6f68d04b362f10870fa9 record_sha256=1a120395ba04b1d747e404f9a23924e5c9b3bf5d41e25a2dfbc2ef671f396e95
+
+# --- Section C: Pinned Cluster Runtime Packages (143 PyPI / PyTorch cu132 wheels) ---
+# Each line includes installed .dist-info/RECORD SHA-256 & wheel tag from foureyes SBOM
+# where versions match across all 6 hosts.
+absl-py==2.5.1  # record_sha256=63b31753363870e383640e12b8bbcc86ea45f563cb88844e5829e8575f40698f tags=py3-none-any
+aiohappyeyeballs==2.7.1  # record_sha256=0939cbd125f0904d6ae35ca9fd47c8aba9e9e9b91e850278ef953b375727cdfb tags=py3-none-any
+aiohttp==3.14.5  # record_sha256=dbfb4b9baf8ce24f26db4d35d5e075c73620520683d5dcbc69c0159184a21793 tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+aiosignal==1.4.0  # record_sha256=0f47f05db68c527ed1fe2f23c79ef1e846e1009ec04e7ef47f300db855ed9c74 tags=py3-none-any
+annotated-doc==0.0.7  # record_sha256=8549ca71464330c4afe4be5c1fef204d87540873df18fed78a4411e473937a7d tags=py3-none-any
+annotated-types==0.8.0  # record_sha256=906944aac6c7f85a4ebedde03e8fc1fcc2e4b99ec400b60bc088c9ae321d2c82 tags=py3-none-any
+anyio==4.16.0  # record_sha256=c5aae824ef00d7708e3cac5bdb8c4e378e6c92a9fb9d918c40f2bdb5de13c71f tags=py3-none-any
+apache-tvm-ffi==0.1.16  # record_sha256=23d74b936562d728a917683e4e4a6fea6756c36637cdb10fa2638b1154447b58 tags=cp312-cp312-manylinux_2_27_x86_64,cp312-cp312-manylinux_2_28_x86_64
+astunparse==1.6.3  # record_sha256=b40ee3d2d1c3943ac84d6977ee2d2912dabe07d81ee6796b71d60f0e22750d6b tags=py2-none-any,py3-none-any
+attrs==26.1.0  # record_sha256=a5151f0461f45abf44fdc57c2ccdb73151bb54a0abfd22133f7ea7ad48f8dc23 tags=py3-none-any
+certifi==2026.11.20  # record_sha256=f3db27947b2da2ecd5d9336da0b468dca0f32efa436606afbce420fb736c91ad tags=py3-none-any
+charset-normalizer==3.5.3  # record_sha256=db16c82415f88cc0c680fcdb7edc101d37c3b3f47ead3072d2a0018191ccefb5 tags=cp312-cp312-manylinux_2_5_x86_64,cp312-cp312-manylinux1_x86_64
+click==8.5.1  # record_sha256=89049fea3f534646f0f232cbd9e188f7e96e937cf80ec5b9fb420cbe04bd1725 tags=py3-none-any
+contourpy==1.4.0  # record_sha256=372ca63b2403f6b6f959632d2cf9442bb1c3de35b508ff1d00b022844e2535f4 tags=cp312-cp312-manylinux_2_27_x86_64,cp312-cp312-manylinux_2_28_x86_64
+coverage==7.17.5  # record_sha256=b63a4022b2547a36f9680f5cfbb47f37a63ec7f3291d18858ec4fa4bd44c0f17 tags=cp312-cp312-manylinux_2_5_x86_64,cp312-cp312-manylinux1_x86_64
+cuda-bindings==13.4.4  # record_sha256=e958ceb35e87f83565c9fa8d4e35cf3d7280c54d30b0f66250da1e36171f889d tags=cp312-cp312-manylinux_2_24_x86_64,cp312-cp312-manylinux_2_28_x86_64
+cuda-pathfinder==1.8.4  # record_sha256=f435200203c932dbfdf4fad245fdb6ae5881b951617e168430b73cedd30bfeed tags=py3-none-any
+cuda-toolkit==13.2.1  # record_sha256=217ef6f3fe5428a3e0194290e85f1c3c59acc87cb9091dbb7edb8ee7624fe82a tags=py2-none-any,py3-none-any
+cwevals==0.0.1b3  # record_sha256=a75ea65f850d52e56db2dbf87f9cb3043c8923068df164a849bbf0310bac43e6 tags=py3-none-any
+cycler==0.12.1  # record_sha256=0dd0246dcaff5aaa3e9bbb1d8fb35134b6d04659180f94e77491162f0e1f2ab3 tags=py3-none-any
+datasets==4.0.0  # record_sha256=6034a63fcff9203af6674d02ea7716ae91101cb4d32e8edb483a11ba9dd5c0ab tags=py3-none-any
+dill==0.3.8  # record_sha256=bd20a9f00f05d23e8c80025982ab63b2d7d2701a12c56bf203d8841b67588dde tags=py3-none-any
+distro==1.9.0  # record_sha256=b7f7a60a5c22972899f1e895434ddf7cf1bb8789c22d8f3ea5cbec8e86394ec3 tags=py3-none-any
+dm-tree==0.1.9  # record_sha256=2bd20d847d8b829c8a4f27fa0a6730d46409a4fa467d3584c08658f29af4132c tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+einops==0.8.2  # record_sha256=ef5944342d6deceec96f257c3e3821adc8f4194d0b35ba275e21e152cb092c9b tags=py3-none-any
+filelock==4.2.4  # record_sha256=189080b8e2c4639557fc69fd64f862db4b09411db1840904b59b78819fa27295 tags=py3-none-any
+fonttools==4.68.0  # record_sha256=87c8939ef140b6b378bc119cb399ef343d04f89b875b5f2cee442bcb35f39c68 tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+frozenlist==1.8.0  # record_sha256=b7af16b3810ad1093a695452a6ee3e0bb562cc931641a899161207b0038003a0 tags=cp312-cp312-manylinux_2_5_x86_64,cp312-cp312-manylinux1_x86_64
+fsspec==2025.3.0  # CLUSTER_CANONICAL (foureyes_drift=2024.10.0; reconcile at next maintenance window)
+gast==0.6.0  # record_sha256=21155c9d3ad0b01509b98861f24a02d6e4545bea5bad3d6df554cc5a55565da7 tags=py3-none-any
+h11==0.16.0  # record_sha256=ac020206998e31ee6a749a207c7746245805e64814bb88642302a572f557fb24 tags=py3-none-any
+hf-xet==1.8.0  # record_sha256=d662244f0da61653119662b8abe8d9f317d6e042ade03b851c39f1f79c955f51 tags=cp38-abi3-manylinux2014_x86_64,cp38-abi3-manylinux_2_17_x86_64
+httpcore==1.0.9  # record_sha256=b2dabdfa67b814f4441d3ff8ccb37ffb2f6262970d605b49115641e382c9745f tags=py3-none-any
+httpcore2==2.16.2  # record_sha256=18972e8065a222b56f2f2606f13143143722194b15b2931d338a0e98b94de82c tags=py3-none-any
+httpx==0.28.1  # record_sha256=3b50015b5247f6cdf05bab28261ce24b5cd0f2b5919064facbd9e8759cc48d4f tags=py3-none-any
+httpx2==2.16.2  # record_sha256=b77d479530924f2e582ca4cdfe005a5b6c00fa9a74f2961ad9e4eb7927dd1dae tags=py3-none-any
+huggingface-hub==2.4.0  # record_sha256=b4d1aa7bd0ba858d67a4347a3846c396b32aed0d7306809baedcee38b395c68d tags=py3-none-any
+idna==3.20  # record_sha256=bdc75799b5361952a6e64a60a0fd6a4aa1351749dbe8a39164b89a3392817ec5 tags=py3-none-any
+iniconfig==2.3.1  # record_sha256=35a4639352f7be8f234acecb04f8fe59869d709b082e0b440f045085e8b3e20e tags=py3-none-any
+jinja2==3.1.6  # record_sha256=1bb3b46d00f55f63d24c3a34a7f955ef6692d4691217a53b15261769607f9f7c tags=py3-none-any
+kiwisolver==1.5.1  # record_sha256=757987e90ab6469f3a67df4dd076f19f9dab5722549d327c19b81401ae966bb6 tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+lightning-utilities==0.15.3  # record_sha256=d082c38aee1d138113f37a061949721e32eca8635e336c252bb805c821c4d70b tags=py3-none-any
+makefun==1.16.0  # record_sha256=2a713dc6828c4bae494748fb109bc0ea4fbf31019d4871f4fa2dc33874a62e31 tags=py2-none-any,py3-none-any
+markdown-it-py==4.3.0  # record_sha256=393f98b1d2536584fc280401c6c36574aff82f8ed9165996962de2f20603e85b tags=py3-none-any
+markupsafe==3.0.3  # record_sha256=cf94542b5c0d5a7bb16c08bcd035ef0c71d9bf579a9cd21e4c52626155144b3c tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+matplotlib==3.11.2  # record_sha256=ac2baf1a3fe86f50079e4c34c7505584a1341822977c017e91633ea8df25d80a tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+mdurl==0.1.2  # record_sha256=a3797f66c73175d124fc5a6bee5088b8da9437dc3a71d54d407cf8812bac0de1 tags=py3-none-any
+mpmath==1.3.0  # record_sha256=89869bb99d259b6078aa20ebadb44d921aa20595ffa58ab929e3082d7f3f5529 tags=py3-none-any
+multidict==7.2.1  # record_sha256=a3a6c8921c8db4700fce96be3df5a2428737bd3a2f9c42c16937a403bf37c21b tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+multiprocess==0.70.16  # record_sha256=d0374a8bd068001627ee34caea6252d03ca5f2b78704e190fc3aa401ec3a0a4f tags=py312-none-any
+networkx==3.7  # record_sha256=4bb484fd2163c6b74594a75cd0cf0092354e64218ca63b6ac4cab3a51399a22a tags=py3-none-any
+ninja==1.13.2  # record_sha256=241a7b0b59791abdcceb5706cab0e61aa63b159e69fd7c85a78dca0edede4f1e tags=py3-none-manylinux_2_17_x86_64,py3-none-manylinux2014_x86_64
+numpy==2.5.4  # record_sha256=123074f032407a668bb24a2a226beb048a33bdefa65338efecb2d8f6a6e5709e tags=cp312-cp312-manylinux_2_27_x86_64,cp312-cp312-manylinux_2_28_x86_64
+nvidia-cublas==13.4.0.1  # record_sha256=d73b340ac429a4a416bb39c239b10527759c555e2943af163f7502de933b36f8 tags=py3-none-manylinux_2_27_x86_64
+nvidia-cuda-cupti==13.2.75  # record_sha256=f240c3204fe0080e8e8c087d434a08748e49bcf922a082560ccb17a713890ec1 tags=py3-none-manylinux_2_25_x86_64
+nvidia-cuda-nvrtc==13.2.78  # record_sha256=fb11a4e5a90d55cdea845df1787f256e1ef8f0043679a8369c26d10f44c96c2d tags=py3-none-manylinux2010_x86_64,py3-none-manylinux_2_12_x86_64
+nvidia-cuda-runtime==13.2.75  # record_sha256=fa46a87d35f4ca1aa58f45c0fc09addfb6ce1fd918345f470d5ec41e6965f86f tags=py3-none-manylinux2014_x86_64,py3-none-manylinux_2_17_x86_64
+nvidia-cudnn-cu13==9.24.0.43  # record_sha256=d022184b7f21077ea5c269ae576089b0220c4dc51b2a132545f5057e0fb2be5a tags=py3-none-manylinux_2_27_x86_64
+nvidia-cudnn-frontend==1.33.0  # record_sha256=bc8f7ab02b68990d9e01232c0ee655f7cecac2fff8e5b4dfc2e73b125f4184aa tags=cp312-cp312-manylinux_2_27_x86_64,cp312-cp312-manylinux_2_28_x86_64
+nvidia-cufft==12.2.0.46  # record_sha256=cd1d6c524c92632cbc36bae7f0eb401ad7ff3c4df2be880d19741c2140ffc553 tags=py3-none-manylinux2014_x86_64,py3-none-manylinux_2_17_x86_64
+nvidia-cufile==1.17.1.22  # record_sha256=ca8208ee9cd36b6baf6a85fa69dfb51c201607fe8a3f36e040fc6f0f7199b201 tags=py3-none-manylinux_2_27_x86_64
+nvidia-curand==10.4.2.55  # record_sha256=7a02afea7c82e86451ae0aae435dd6cd22b06f5bf82a4063cc6a9ac6bfd80710 tags=py3-none-manylinux_2_27_x86_64
+nvidia-cusolver==12.2.0.1  # record_sha256=15db137fc5a2a650f074971845a40713f204a9fd4bc41e57bfa735de2d5196b9 tags=py3-none-manylinux_2_27_x86_64
+nvidia-cusparse==12.7.10.1  # record_sha256=0427b401b400eb07844f8f48043b2af2af7412c52265a7dece9836cd1c51256b tags=py3-none-manylinux2014_x86_64,py3-none-manylinux_2_17_x86_64
+nvidia-cusparselt-cu13==0.8.1  # record_sha256=018aaeffbbdc374a4a5d0227ba11692c4ee1a0444444d841e6f89c991bfbdeb3 tags=py3-none-manylinux2014_x86_64
+nvidia-cutlass-dsl==4.8.1  # record_sha256=a4c3f446c7f1a0b3ed14d7e5bebf0dbb5f554bd6c6e050b9fa511fd561a3f1f1 tags=py3-none-any
+nvidia-cutlass-dsl-libs-base==4.8.1  # record_sha256=36cb5d5a14cd94c2e34efc2d3c9bc0feb50fc80158ce79f0bc2dbcff1f6bf3f3 tags=cp312-cp312-manylinux_2_28_x86_64
+nvidia-cutlass-dsl-libs-core==4.8.1  # record_sha256=1a1511eef69706542fd9b0574fd0072afdf8797323e6846cdf910a654029122d tags=py3-none-any
+nvidia-cutlass-dsl-libs-cu12==4.8.1  # record_sha256=c9adf3d2e2b48a101244d2da80b6f4fcde3a9a63fbc6cbad9782ab9e19be747e tags=cp312-cp312-manylinux_2_28_x86_64
+nvidia-cutlass-dsl-libs-cu13==4.8.1  # record_sha256=0eeaa731556b5741be7b0351817ea3e702c062b1ad9eed318d15be9b3ab3967d tags=cp312-cp312-manylinux_2_28_x86_64
+nvidia-dali-cuda130==1.53.0  # record_sha256=7238025c6634ef77853f762a7b87834f51ee42247e559e5d2c3077c929814e6c tags=py3-none-manylinux_2_28_x86_64
+nvidia-libnvcomp-cu13==5.1.0.21  # record_sha256=2983ed6467ae80e2a3b5066b2ab22ac4575ec4a99274badebc6f8bef4dd8fe70 tags=py3-none-manylinux_2_28_x86_64
+nvidia-ml-py==13.615.71  # record_sha256=5b90e9b6cedfbe7900795af6796fdcb82c97925b52dada8e13b1370e255b831a tags=py3-none-any
+nvidia-nccl-cu13==2.30.7  # record_sha256=c833eb4ef46c89b2219d6477bbe5e70208eb4deb687eaad0de5ead0608ea7e3c tags=py3-none-manylinux_2_18_x86_64
+nvidia-nvimgcodec-cu13==0.7.0.11  # record_sha256=04d960c3dcd8f37a18cdb9e8e40ce880317b0e3d29f6194c39bbed14e30a6f3d tags=py3-none-manylinux_2_28_x86_64
+nvidia-nvjitlink==13.4.92  # record_sha256=cb2db194967a11825cb4900a12537c0b50d2b19fdf67cfc4344248704ee2bd9b tags=py3-none-manylinux2010_x86_64,py3-none-manylinux_2_12_x86_64
+nvidia-nvjpeg==13.3.2.43  # record_sha256=33848c9565c50e5cc5c40167bf399c64de8972e43a55370262a5729e33bc6f71 tags=py3-none-manylinux2014_x86_64,py3-none-manylinux_2_17_x86_64
+nvidia-nvjpeg2k-cu13==0.12.0.58  # record_sha256=53d37d440bcf521a642201773349c966bb89348609c1583a2ad4bd9e0fd1d2ac tags=py3-none-manylinux2014_x86_64
+nvidia-nvshmem-cu13==3.4.5  # record_sha256=b997d9bbc91176e3141888d0741dbf38ed9a821b85e934dc9078cd047966f378 tags=py3-none-manylinux2014_x86_64,py3-none-manylinux_2_17_x86_64
+nvidia-nvtiff-cu13==0.9.0.86  # record_sha256=30ecfb39281028080be285dce8b1f07a462327375dee8a218d4ef260242829c1 tags=py3-none-manylinux2014_x86_64
+nvidia-nvtx==13.2.75  # record_sha256=544a3b15b2ad6d5790cee8602007f68ff0ba688cdb6fd40039a3284c152fd217 tags=py3-none-manylinux1_x86_64,py3-none-manylinux_2_5_x86_64
+nvtx==0.2.17  # record_sha256=cb28441694fb5d5913cda253994d507ee6c8a1e873e6f805788ac7fa31c76f7a tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+omegaconf==2.4.0  # record_sha256=fcdfa54aaf45e1de015101c6da618b61b3dcefe27606d951057f28e3df39be4d tags=py3-none-any
+opentelemetry-api==1.45.2  # record_sha256=ad1088f4df94547d29b7d432f2abf721d37f3a30c9cc42407a4f4a8d6e82344a tags=py3-none-any
+opentelemetry-exporter-otlp-proto-common==1.45.2  # record_sha256=ee61caa06d7d0cdfa0090678faa80bd737e12f2c7dc74f7fe5121c0f2bfd0d36 tags=py3-none-any
+opentelemetry-proto==1.45.2  # record_sha256=b00d7721394e8cd234f23c5c962e3acf76a5c1be262eb28ed83f65f57a2e64db tags=py3-none-any
+opentelemetry-sdk==1.45.2  # record_sha256=12e8aee36d3b3c687ddeef448bd17edf6174bb7c691c9585f4ff1cdbec518262 tags=py3-none-any
+opentelemetry-semantic-conventions==0.66b2  # record_sha256=45a8f06c444eef4b50d7dd6b350deaabe89447eb2503a5bb04b757477b25a7fe tags=py3-none-any
+packaging==25.0  # CLUSTER_CANONICAL (foureyes_drift=26.4; reconcile at next maintenance window)
+pandas==3.1.1  # record_sha256=084fcffcb8ea43b7b6120e0f3fbed72a6e083cc8fe130d957522bf327844578b tags=cp312-cp312-manylinux_2_24_x86_64,cp312-cp312-manylinux_2_28_x86_64
+pathspec==1.1.1  # record_sha256=c48a2a73ecd6bcdf7f6bd4d8dfe3b2aaf86770626d13aa6c636004161f2bf96d tags=py3-none-any
+pillow==13.0.0  # record_sha256=370da78ede3bacdf232b6fbf87e790c66ff84f1e9bdf5b4db9cd62bde207d58e tags=cp312-cp312-manylinux_2_27_x86_64,cp312-cp312-manylinux_2_28_x86_64
+pip==26.3  # record_sha256=93832951c208688894a940cf4a916612420047d56e8726c8f4972f11d420210c tags=py3-none-any
+platformdirs==4.14.8  # record_sha256=8359f23a27c6dd0863c10e2ccb7f92b84207b2c94f8ff0188d184b6c60fb10e0 tags=py3-none-any
+pluggy==1.7.0  # record_sha256=4eb951be61357173a4987e96c81cd6b88cfbbd0926dc3941112abef062078d88 tags=py3-none-any
+propcache==0.5.4  # record_sha256=3ede8ac21e448b96902924122684abb4b72b1b34e4c132f75bb6cc87e449db52 tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+protobuf==7.36.2  # record_sha256=d8e8ef0391ca420e23eee332a58b933dcc95d354e69792a5608c6b6b204acf6e tags=cp310-abi3-manylinux2014_x86_64
+psutil==7.2.2  # record_sha256=305c47d9965c33fe5c264e86dbd71394fefa94b317e3b49b6ef0f3a08b3c869e tags=cp36-abi3-manylinux_2_12_x86_64,cp36-abi3-manylinux2010_x86_64
+pyarrow==19.0.1  # record_sha256=0f3a24d9ef435e77bcfb235eab8aefad53be42c0bfbe1cfcf21259eb24a6da45 tags=cp312-cp312-manylinux_2_28_x86_64
+pydantic==2.14.4  # record_sha256=30a6747d671223dbf63ddeaa2770cb3c318589f42fb2b9c6abb5c2b8f5782802 tags=py3-none-any
+pydantic-core==2.50.5  # record_sha256=2d713c4f87c4563a072590740c2859ea275d6682fea70e4d5a524a06209677df tags=cp312-cp312-manylinux2014_x86_64,cp312-cp312-manylinux_2_17_x86_64
+pygments==2.21.0  # record_sha256=10dfb59f9ae702de4d21c995117f273866806c5041b36c230fd4107ebe3db073 tags=py3-none-any
+pyparsing==3.3.3  # record_sha256=77216a1dd17a9936b9d567f9432137ba5846b37737abeec118d7b995bcb0ea52 tags=py3-none-any
+pytest==9.2.0  # record_sha256=8560080ff4d0162569ef28fded93f7cc0c2c61f70dab467f2fec35ec1b8429fc tags=py3-none-any
+pytest-cov==7.1.0  # record_sha256=c60c4d7aba610a71f07d9f693e931f9d95fabb58d2cef5714635bb60ed1f7400 tags=py3-none-any
+python-dateutil==4.0.0  # record_sha256=cec411fc83ce19cdc12ab873bd73f2ba6f8f24395ae1d1af82e3ffd572808793 tags=py3-none-any
+pytorch-lightning==2.6.6  # record_sha256=2fcf360d28eceab4e59b1210ae12b99bdef8a79adfbcfa4989934c30201d4411 tags=py3-none-any
+pyyaml==6.0.4  # record_sha256=a67716fa4658ef57763f561beee14b71430ae8f98ec418f77dfdf661ff36fd2a tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+quack-kernels==0.6.5  # record_sha256=b2ab001aa48ec7520fa3da4376b5a53d1f7f1571283e87acab7d15ac339c23fa tags=py3-none-any
+regex==2026.11.23  # record_sha256=504e2ea39d5c3a9a745aff54fc3771c63e23680087e5bc5cc777c38b88765f2e tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+requests==2.34.2  # record_sha256=9fe8a6fba6bb2091ccd8e5c3d279392ba36c03fc42e7854c792c74c98d5b3e91 tags=py3-none-any
+rich==15.0.0  # record_sha256=ee3acd23cbe4ef74867591cee90c13a5f90a59535d839b1cd66d1dd3e6ee50e2 tags=py3-none-any
+safetensors==0.8.0  # record_sha256=a451159689dc91e9cf9419dcb19917bc9298c52f8e5c2f2cf01706fb98125a36 tags=cp310-abi3-manylinux_2_17_x86_64,cp310-abi3-manylinux2014_x86_64
+scikit-build-core==1.1.2  # record_sha256=38ec7a4c0177afc77f89514541bf6e8f77aa5cb75e849312aa5b290bc4be2700 tags=py3-none-any
+scipy==1.18.1  # record_sha256=d376f6be3fce626b65090112b4498ae3221a25f6c8cb8d5fe46dd9f31d324858 tags=cp312-cp312-manylinux_2_27_x86_64,cp312-cp312-manylinux_2_28_x86_64
+setuptools==84.2.1  # record_sha256=ae67c8fb30e9cf2290cf11ac33a208175967863396855067d6c9aac9a1e2a350 tags=py3-none-any
+shellingham==1.5.4  # record_sha256=4f601f28fc1b92239c2113210f513e3b9c74836511db4021d49c4ccf39aecdfe tags=py2-none-any,py3-none-any
+six==1.17.0  # record_sha256=d834e846ba51c0e7371968d0b5a0cdebdaa2f9ea2f0447a40b594fa96ca5d89f tags=py2-none-any,py3-none-any
+sniffio==1.3.1  # record_sha256=47b1f08125b75fc6504a3ca37e9a2d9a268fd115fcf0bcf082a1e8df1befbb9b tags=py3-none-any
+subquadratic-ops-torch-cu13==0.3.1  # record_sha256=1f277e10d8940c57bf8d1bba570073622a9bae45d2b45edc4f5d67633f67dfcf tags=py3-none-manylinux_2_24_x86_64,py3-none-manylinux_2_28_x86_64
+sympy==1.14.0  # record_sha256=b602ce11c7dd739964ab3196d60378d64a40c8fdf60bd836682f900c0db0900d tags=py3-none-any
+timm==1.0.24  # record_sha256=bd49d20b03f3050b9adb0387947374af9c0ab94f7553609468ad702142217c8c tags=py3-none-any
+tokenizers==0.23.3  # record_sha256=892a4fa0fdcdb2417cf758bda562871c733c1454942c38c2236748ef1cd42ebf tags=cp310-abi3-manylinux_2_17_x86_64,cp310-abi3-manylinux2014_x86_64
+torch==2.14.0+cu132  # record_sha256=22239b99e65570023d18721aa76a079d0fbaf88c3902b3923c8124d1d25822b7 tags=cp312-cp312-manylinux_2_28_x86_64
+torch-c-dlpack-ext==0.1.5  # record_sha256=2a9ebff0f8abc35d74a511b0941b30c3a3dc8782898040cd33a1bd4fe3145b0c tags=cp312-cp312-manylinux_2_24_x86_64,cp312-cp312-manylinux_2_28_x86_64
+torchmetrics==1.9.0  # record_sha256=3ae0c1c7c9b91ea2024f93e162cc7936229d89938afd3b55bff1b618f1a9347a tags=py3-none-any
+torchvision==0.29.0+cu132  # record_sha256=ee2402f5e5891e4ca72c34d3335f1438991f49bc5f4f73f4d4e70293e32c9be4 tags=cp312-cp312-manylinux_2_28_x86_64
+tqdm==4.70.1  # record_sha256=17b1697e613e6e9479fc8b57be89dc4c66d75bfc2b398cebc2f600d8fc490c83 tags=py3-none-any
+transformers==5.24.0  # record_sha256=67ddb425894e4d5c2be5db1c22d7d1ee5f0c3b57e2616d0c5b5329b8d9393310 tags=py3-none-any
+triton==3.8.0  # record_sha256=fc2579b0a91d3b252a7e44648574f7077e76132467e17795d48ccbbb34b9f858 tags=cp312-cp312-manylinux_2_27_x86_64,cp312-cp312-manylinux_2_28_x86_64
+truststore==0.10.5  # record_sha256=72c2f04a4df5dc7d38b1f31a4459ec193563a5d4a5662d88c6aebb5b1af6e44e tags=py3-none-any
+typer==0.29.2  # record_sha256=5385b4620edbb1238ec274e7a02c5884ca3390a751102197afb8dc2647270d3c tags=py3-none-any
+typing-extensions==4.16.0  # record_sha256=78f74ed46a377d6e1debed78b3e994ff9cfe02a529d393d7c8ab80989bd25079 tags=py3-none-any
+typing-inspection==0.4.5  # record_sha256=fa15b5e00c35398f5d24ee80271f949af969570008abe6e8d316ae2d2563fdbe tags=py3-none-any
+tzdata==2026.6  # record_sha256=4ded0bc398a4d8b50650abc68d788057794efa1375c8c75f0e37e0ec647fe95f tags=py2-none-any,py3-none-any
+urllib3==2.8.0  # record_sha256=5d88c4832d0406a7fd3c000f924b00394c2d7f694b332bc441370d1a7f5fe392 tags=py3-none-any
+wandb==0.31.2  # record_sha256=5fdeb069e4d480cc84a6c62c64032f297dbc459656ece4dad8ae84294b60db3b tags=py3-none-manylinux_2_28_x86_64
+warp-lang==1.19.0  # record_sha256=ea2e0daac167f6f275afc775a5e23bb40ad17021a655f9384082a2622378bcc6 tags=py3-none-manylinux_2_28_x86_64
+wheel==0.48.0  # record_sha256=73a52329ac6556ae1e049c901f00ec218146d33b5f9c4d0592ab1d1f0aa3e211 tags=py3-none-any
+wheel-stub==0.5.0  # record_sha256=12ae9f8e66f04b5af29d9863a86a8cd82e5372bb873687beca7fc821112dbe82 tags=py3-none-any
+wrapt==2.5.2  # record_sha256=2ff469315dd14aefcde062a0a07ed103f6b1ac7942791fcb9ab9b43a5a06d9f2 tags=cp312-cp312-manylinux_2_5_x86_64,cp312-cp312-manylinux1_x86_64
+xxhash==4.1.0  # record_sha256=64d7ec7a21b0929748baa21c4df7199ed329af775f0252b85764736f91575f35 tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64
+yarl==1.25.1  # record_sha256=f6953d7b792b3fd1b5a235fa0f44823577027350dc67370d5f56f4d011d87e0b tags=cp312-cp312-manylinux_2_17_x86_64,cp312-cp312-manylinux2014_x86_64

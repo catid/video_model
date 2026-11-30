@@ -647,7 +647,7 @@ def test_e2e_train_distill_wave18_cpu_multimask_self_kd_hexa_swa_and_fifo(tmp_pa
         assert rec["loss_multimask"] > 0.0
 
     # Verify saved pure-student checkpoint loads strict=True into toy_video_vos_w18 (zero self_kd weights leaked!)
-    last_ck = torch.load(run_dual / "last.ckpt", map_location="cpu", weights_only=False)
+    last_ck = torch.load(run_dual / "last.ckpt", map_location="cpu", weights_only=True)
     fresh_w18 = build_student_model({"arch": "toy_video_vos_w18"}, (64, 96), 4)
     fresh_w18.load_state_dict(last_ck["model"], strict=True)
 

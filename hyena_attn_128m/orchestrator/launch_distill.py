@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-_DISTILL_ROOT = Path("/home/catid/distill_vos")
+_DISTILL_ROOT = Path(__file__).resolve().parents[1]
 if str(_DISTILL_ROOT) not in sys.path:
     sys.path.insert(0, str(_DISTILL_ROOT))
 
@@ -32,6 +32,7 @@ from orchestrator.env_distill import (  # noqa: E402
     sanitize_run_id,
     ssh_env,
 )
+from src.security import resolve_pinned_hf_revision  # noqa: E402
 
 
 RSYNC_EXCLUDES = (
@@ -569,6 +570,11 @@ def cmd_sync_teacher(args: argparse.Namespace) -> int:
             raise SystemExit(f"Unknown host {h!r}")
 
     repo_id = args.repo_id
+    pinned_rev = resolve_pinned_hf_revision(
+        repo_id,
+        revision=getattr(args, "revision", None),
+        require_pin_for_remote=True,
+    )
     hf_dir = f"{defaults['env_root'].rstrip('/')}/cache/hf"
     tmp_dir = f"{defaults['env_root'].rstrip('/')}/tmp"
     py_bin = defaults["venv_python"]
@@ -576,7 +582,7 @@ def cmd_sync_teacher(args: argparse.Namespace) -> int:
     def _direct_download_cmd() -> str:
         py = (
             "import os; from huggingface_hub import snapshot_download; "
-            f"p = snapshot_download(repo_id={repo_id!r}, cache_dir=os.path.join(os.environ['HF_HOME'], 'hub')); "
+            f"p = snapshot_download(repo_id={repo_id!r}, revision={pinned_rev!r}, cache_dir=os.path.join(os.environ['HF_HOME'], 'hub')); "
             "print('TEACHER_SYNC_OK:', p)"
         )
         return (
@@ -645,11 +651,11 @@ def cmd_sync_teacher(args: argparse.Namespace) -> int:
         def _verify_offline(h: str) -> tuple[str, bool, str]:
             py = (
                 "import os; from huggingface_hub import snapshot_download; "
-                f"p = snapshot_download(repo_id={repo_id!r}, cache_dir=os.path.join(os.environ['HF_HOME'], 'hub'), local_files_only=True); "
+                f"p = snapshot_download(repo_id={repo_id!r}, revision={pinned_rev!r}, cache_dir=os.path.join(os.environ['HF_HOME'], 'hub'), local_files_only=True); "
                 "print('OFFLINE_OK:', p)"
             )
             cmd = (
-                f"export HF_HOME={shlex.quote(hf_dir)} HF_HUB_OFFLINE=1 TMPDIR={shlex.quote(tmp_dir)} && "
+                f"export HF_HOME={shlex.quote(hf_dir)} HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TMPDIR={shlex.quote(tmp_dir)} && "
                 f"{shlex.quote(py_bin)} -c {shlex.quote(py)}"
             )
             res = run_host_cmd(h, hosts[h], cmd, timeout=30)
@@ -696,10 +702,17 @@ def cmd_verify(args: argparse.Namespace) -> int:
         )
         teacher_check = ""
         if teacher_repos:
+            pinned_pairs = [
+                (
+                    _tr,
+                    resolve_pinned_hf_revision(_tr, require_pin_for_remote=False),
+                )
+                for _tr in teacher_repos
+            ]
             teacher_check = (
                 "assert os.environ.get('HF_HUB_OFFLINE') == '1', 'HF_HUB_OFFLINE not enforced'; "
                 "from huggingface_hub import snapshot_download; "
-                f"[snapshot_download(repo_id=_tr, cache_dir=os.path.join(os.environ['HF_HOME'], 'hub'), local_files_only=True) for _tr in {teacher_repos!r}]; "
+                f"[snapshot_download(repo_id=_tr, revision=_rev, cache_dir=os.path.join(os.environ['HF_HOME'], 'hub'), local_files_only=True) for _tr, _rev in {pinned_pairs!r}]; "
                 f"msg += ' teachers_offline=ok({len(teacher_repos)})';"
             )
         autolabel_check = ""
@@ -1090,6 +1103,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="repo_id",
         required=True,
         help="HuggingFace model repo ID (e.g. facebook/sam2.1-hiera-large or facebook/dinov2-with-registers-large)",
+    )
+    pst.add_argument(
+        "--revision",
+        type=str,
+        default=None,
+        help="Immutable 40-char HF commit SHA (auto-resolved from hf_models_lock.json for known teachers)",
     )
     pst.add_argument("--hosts", nargs="*", default=None)
     pst.add_argument("--dry-run", action="store_true")

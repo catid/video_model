@@ -156,9 +156,17 @@ def _load_arch_benchmarks(repo_root: Path = DISTILL_REPO_ROOT) -> dict[str, dict
             for arch, entry in models.items():
                 if isinstance(entry, dict) and str(arch) not in by_arch:
                     by_arch[str(arch)] = entry
-        elif isinstance(raw, dict) and (isinstance(raw.get("ddp_384x640"), dict) or isinstance(raw.get("inference"), dict)):
+        elif isinstance(raw, dict) and (
+            isinstance(raw.get("ddp_384x640"), dict)
+            or isinstance(raw.get("inference"), dict)
+            or isinstance(raw.get("inference_comb"), dict)
+        ):
             ddp_map = raw.get("ddp_384x640") if isinstance(raw.get("ddp_384x640"), dict) else {}
-            inf_map = raw.get("inference") if isinstance(raw.get("inference"), dict) else {}
+            inf_map = (
+                raw.get("inference_comb")
+                if isinstance(raw.get("inference_comb"), dict)
+                else (raw.get("inference") if isinstance(raw.get("inference"), dict) else {})
+            )
             for arch in sorted(set(ddp_map.keys()) | set(inf_map.keys())):
                 if str(arch) in by_arch:
                     continue
@@ -173,8 +181,11 @@ def _load_arch_benchmarks(repo_root: Path = DISTILL_REPO_ROOT) -> dict[str, dict
                     r384["stream_fps"] = float(i384["fps"])
                 if isinstance(i1080, dict) and isinstance(i1080.get("fps"), (int, float)):
                     r1080["stream_fps"] = float(i1080["fps"])
+                params_m = d_entry.get("params_m")
+                if params_m is None and isinstance(i_entry.get("params_total"), (int, float)):
+                    params_m = round(float(i_entry["params_total"]) / 1e6, 2)
                 by_arch[str(arch)] = {
-                    "params_m": d_entry.get("params_m"),
+                    "params_m": params_m,
                     "resolutions": {"384x640": r384, "1080x1920": r1080},
                 }
     return by_arch

@@ -50,7 +50,9 @@ from src.data.build_autolabel_manifests import (  # noqa: E402
     sha256_file,
     verify_manifests,
 )
+from src.data.leakage_audit import audit_manifests as _audit_leakage_gate  # noqa: E402
 
+DEFAULT_QUARANTINE_JSON = Path("/home/catid/distill_vos_env/leakage_audit/train_quarantine_ids.json")
 DEFAULT_LOG_PATH = Path("/home/catid/distill_vos_env/logs/autolabel_update.log")
 DEFAULT_LOCK_PATH = DEFAULT_TMP_ROOT / "autolabel_update.lock"
 DEFAULT_CLUSTER_YAML = _DISTILL_ROOT / "orchestrator" / "cluster_distill.yaml"
@@ -1299,6 +1301,7 @@ def check_and_update_once(
 
         build_stats: Optional[Dict[str, Any]] = None
         verify_stats: Optional[Dict[str, Any]] = None
+        leakage_gate_stats: Optional[Dict[str, Any]] = None
         if need_rebuild:
             build_stats = build_manifests(
                 repo_dir=repo_dir,
@@ -1314,6 +1317,32 @@ def check_and_update_once(
                 full_verify=False,
                 workers=workers,
             )
+            # Zero-leakage media + metadata gate before syncing updated autolabel manifests!
+            eval_gate_paths = {
+                name: p
+                for name, p in (
+                    ("val_davis17", edge_data_root / "manifests" / "val_davis17.json"),
+                    ("val_mose_dev", edge_data_root / "manifests" / "val_mose_dev.json"),
+                    ("val_ytvos19_dev", edge_data_root / "manifests" / "val_ytvos19_dev.json"),
+                    ("val_autolabel", data_root / "manifests" / "val_autolabel.json"),
+                    ("val_autolabel_v2", data_root / "manifests" / "val_autolabel_v2.json"),
+                    ("val_select_proxy", data_root / "manifests" / "val_select_proxy.json"),
+                )
+                if p.is_file()
+            }
+            q_uids = None
+            if DEFAULT_QUARANTINE_JSON.is_file():
+                q_uids = set(json.loads(DEFAULT_QUARANTINE_JSON.read_text(encoding="utf-8")).get("quarantine_uids") or [])
+            leakage_gate_stats = _audit_leakage_gate(
+                {"train_autolabel": data_root / "manifests" / "train_autolabel.json"},
+                eval_gate_paths,
+                check_media=True,
+                check_perceptual=False,
+                max_frames_per_clip=3,
+                quarantine_uids=q_uids,
+            )
+            if not leakage_gate_stats["passed"]:
+                raise RuntimeError(f"AutoLabel update blocked by zero-leakage gate: {leakage_gate_stats['counts']}")
 
         sync_stats: Optional[Dict[str, Any]] = None
         if need_sync:
@@ -1386,14 +1415,27 @@ def check_and_update_once(
                 if not ok_d:
                     ds_errors[d_host] = (proc.stderr.strip() or proc.stdout.strip())[-300:]
             if ds_ok_hosts.get("loki"):
-                # Rebuild v2 TAR+RLE manifests on loki and mirror across cluster
+                # Rebuild v2 TAR+RLE manifests on loki, run zero-leakage gate, then mirror across cluster
                 loki_ssh = str(all_hosts_ds["loki"]["ssh_host"])
+                q_path_q = shlex.quote(str(DEFAULT_QUARANTINE_JSON))
                 rb_cmd = (
-                    "export TMPDIR=/home/catid/distill_vos_env/tmp PYTHONPATH=/home/catid/distill_vos && "
+                    "set -euo pipefail; "
+                    "export TMPDIR=/home/catid/distill_vos_env/tmp PYTHONPATH=/home/catid/distill_vos; "
+                    f"QFLAG=\"\"; test -f {q_path_q} && QFLAG=\"--quarantine-json {q_path_q}\"; "
+                    "PFLAG=\"\"; test -f /home/catid/distill_vos_env/data/manifests/val_select_proxy.json "
+                    "&& PFLAG=\"--eval /home/catid/distill_vos_env/data/manifests/val_select_proxy.json\"; "
                     "/home/catid/multidim_env/venv/bin/python /home/catid/distill_vos/src/data/build_trainv2_manifests.py "
-                    "--build --sample-verify 16 --workers 24"
+                    "--build --sample-verify 16 --workers 24 $QFLAG && "
+                    "/home/catid/multidim_env/venv/bin/python -m src.data.leakage_audit "
+                    "--train /home/catid/distill_vos_env/data/manifests/train_autolabel_v2.json "
+                    "--eval /home/catid/edge_video_env/data/manifests/val_davis17.json "
+                    "--eval /home/catid/edge_video_env/data/manifests/val_mose_dev.json "
+                    "--eval /home/catid/edge_video_env/data/manifests/val_ytvos19_dev.json "
+                    "--eval /home/catid/distill_vos_env/data/manifests/val_autolabel.json "
+                    "--eval /home/catid/distill_vos_env/data/manifests/val_autolabel_v2.json "
+                    "$PFLAG --no-perceptual --max-frames 3 $QFLAG"
                 )
-                rb_proc = _ssh_run(loki_ssh, rb_cmd, timeout=600)
+                rb_proc = _ssh_run(loki_ssh, rb_cmd, timeout=900)
                 if rb_proc.returncode == 0 and not no_sync:
                     datasets_sync_stats = sync_v2_release_from_loki(
                         data_root=data_root,

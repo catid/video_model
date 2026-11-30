@@ -532,6 +532,6 @@ def test_wave20_e2e_cli_lookalike_cosine_taper_and_tversky_cpu(tmp_path: Path) -
     assert recs[5]["loss_feat"] == 0.0
 
     # Pure-student checkpoint strict=True verification
-    last_ck = torch.load(run_w20 / "last.ckpt", map_location="cpu", weights_only=False)
+    last_ck = torch.load(run_w20 / "last.ckpt", map_location="cpu", weights_only=True)
     fresh = build_student_model({"arch": "toy_video_vos_w18"}, (64, 96), 4)
     fresh.load_state_dict(last_ck["model"], strict=True)

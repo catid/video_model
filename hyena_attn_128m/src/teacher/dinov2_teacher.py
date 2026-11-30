@@ -28,6 +28,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoModel
 
+from src.security import is_hf_offline_enforced, resolve_pinned_hf_revision
+
 DEFAULT_DINOV2_REPO = "facebook/dinov2-with-registers-large"
 DEFAULT_DINOV2_HW: Tuple[int, int] = (336, 560)  # 24x40 patches (exact 1:1 match to 384x640 @ 1/16)
 
@@ -91,8 +93,10 @@ class DinoV2Teacher(nn.Module):
         teacher_hw: Optional[Tuple[int, int]] = DEFAULT_DINOV2_HW,
         vision_chunk_size: int = 32,
         compile_mode: Optional[str] = None,
-        local_files_only: bool = False,
+        local_files_only: bool = True,
         cache_dir: Optional[str] = None,
+        revision: Optional[str] = None,
+        use_safetensors: bool = True,
     ) -> None:
         super().__init__()
         self.model_id = str(model_id)
@@ -101,11 +105,16 @@ class DinoV2Teacher(nn.Module):
         self.vision_chunk_size = max(int(vision_chunk_size), 1)
         self.compile_mode = compile_mode
 
-        env_offline = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+        resolved_revision = resolve_pinned_hf_revision(self.model_id, revision=revision)
+        self.revision = resolved_revision
         load_kwargs: Dict[str, Any] = {
             "dtype": dtype,
-            "local_files_only": bool(local_files_only or env_offline),
+            "local_files_only": bool(local_files_only or is_hf_offline_enforced()),
+            "trust_remote_code": False,
+            "use_safetensors": bool(use_safetensors),
         }
+        if resolved_revision is not None:
+            load_kwargs["revision"] = resolved_revision
         if cache_dir is not None:
             cpath = Path(cache_dir)
             if (cpath / "hub").is_dir() and not any(cpath.glob("models--*")):
@@ -236,8 +245,10 @@ def build_dinov2_teacher(
     teacher_hw: Optional[Tuple[int, int]] = DEFAULT_DINOV2_HW,
     vision_chunk_size: int = 32,
     compile_mode: Optional[str] = None,
-    local_files_only: bool = False,
+    local_files_only: bool = True,
     cache_dir: Optional[str] = None,
+    revision: Optional[str] = None,
+    use_safetensors: bool = True,
 ) -> DinoV2Teacher:
     """Factory helper matching `build_teacher` conventions in `src.teacher`."""
     return DinoV2Teacher(
@@ -249,4 +260,6 @@ def build_dinov2_teacher(
         compile_mode=compile_mode,
         local_files_only=local_files_only,
         cache_dir=cache_dir,
+        revision=revision,
+        use_safetensors=use_safetensors,
     )

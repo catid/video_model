@@ -1,0 +1,220 @@
+{
+  "schema_version": "1.1",
+  "hf_home": "/home/catid/distill_vos_env/cache/hf",
+  "verified_hosts": [
+    "foureyes",
+    "ripper",
+    "loki",
+    "work",
+    "acorn",
+    "cashew"
+  ],
+  "policy": {
+    "hf_hub_offline": true,
+    "transformers_offline": true,
+    "local_files_only": true,
+    "trust_remote_code": false,
+    "use_safetensors": true,
+    "require_pinned_revision": true
+  },
+  "models": {
+    "facebook/dinov2-with-registers-large": {
+      "repo_id": "facebook/dinov2-with-registers-large",
+      "cache_dir": "/home/catid/distill_vos_env/cache/hf/hub/models--facebook--dinov2-with-registers-large",
+      "refs": {
+        "main": "e4c89a4e05589de9b3e188688a303d0f3c04d0f3"
+      },
+      "pinned_revision": "e4c89a4e05589de9b3e188688a303d0f3c04d0f3",
+      "snapshots": {
+        "e4c89a4e05589de9b3e188688a303d0f3c04d0f3": {
+          "commit_sha": "e4c89a4e05589de9b3e188688a303d0f3c04d0f3",
+          "has_tree_json": true,
+          "file_count": 5,
+          "all_blobs_verified": true,
+          "has_safetensors": true,
+          "pickle_files_present": [],
+          "total_size_bytes": 1217545908,
+          "files": {
+            ".gitattributes": {
+              "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361",
+              "size_bytes": 1519,
+              "blob_name": "a6344aac8c09253b3b630fb776ae94478aa0275b",
+              "blob_hash_type": "git_blob_sha1",
+              "blob_hash_verified": true,
+              "xet_cas_blob": null,
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": false
+            },
+            "README.md": {
+              "sha256": "b47007389111ece52bfc9b4efc4799486b39852d3a5d8100619e4be1fff57793",
+              "size_bytes": 3574,
+              "blob_name": "c8cc95eac8a02d8660767ed90b37d346ce06431e",
+              "blob_hash_type": "git_blob_sha1",
+              "blob_hash_verified": true,
+              "xet_cas_blob": null,
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": false
+            },
+            "config.json": {
+              "sha256": "03eee42f646659a9480f8911a81fdd81efeedd7ff39083c8e36398068daf72f5",
+              "size_bytes": 1003,
+              "blob_name": "dc71d43dde3e05bd955efcfff5ae298feddbefce",
+              "blob_hash_type": "git_blob_sha1",
+              "blob_hash_verified": true,
+              "xet_cas_blob": null,
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": false
+            },
+            "model.safetensors": {
+              "sha256": "edccedab2c4e164e80833096de89a32a6e8d7365870499a066a61dbc8894b42b",
+              "size_bytes": 1217539376,
+              "blob_name": "edccedab2c4e164e80833096de89a32a6e8d7365870499a066a61dbc8894b42b",
+              "blob_hash_type": "lfs_sha256",
+              "blob_hash_verified": true,
+              "xet_cas_blob": "38953af5b893124cf6f08709e2a1fb936942ffa1fb2ad37d1493abfc485b91af",
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": true
+            },
+            "preprocessor_config.json": {
+              "sha256": "14e780d86fa1861f8751f868d7f45425b5feb55c38ca26f152ca5097ab30f828",
+              "size_bytes": 436,
+              "blob_name": "ff5b47c2edcd1d3556d63c01a65d93b58b9efce1",
+              "blob_hash_type": "git_blob_sha1",
+              "blob_hash_verified": true,
+              "xet_cas_blob": null,
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": false
+            }
+          }
+        }
+      }
+    },
+    "facebook/sam2.1-hiera-large": {
+      "repo_id": "facebook/sam2.1-hiera-large",
+      "cache_dir": "/home/catid/distill_vos_env/cache/hf/hub/models--facebook--sam2.1-hiera-large",
+      "refs": {
+        "main": "665f8e2ad61cf5f53d65644ff27c8ee525124610"
+      },
+      "pinned_revision": "665f8e2ad61cf5f53d65644ff27c8ee525124610",
+      "snapshots": {
+        "665f8e2ad61cf5f53d65644ff27c8ee525124610": {
+          "commit_sha": "665f8e2ad61cf5f53d65644ff27c8ee525124610",
+          "has_tree_json": true,
+          "file_count": 9,
+          "all_blobs_verified": true,
+          "has_safetensors": true,
+          "pickle_files_present": [
+            "sam2.1_hiera_large.pt"
+          ],
+          "total_size_bytes": 1796013511,
+          "files": {
+            ".gitattributes": {
+              "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361",
+              "size_bytes": 1519,
+              "blob_name": "a6344aac8c09253b3b630fb776ae94478aa0275b",
+              "blob_hash_type": "git_blob_sha1",
+              "blob_hash_verified": true,
+              "xet_cas_blob": null,
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": false
+            },
+            "README.md": {
+              "sha256": "d6f74ced558e110bf542a915cac9728c6e5a7144b738f10bef5090d1cdb2db5d",
+              "size_bytes": 19979,
+              "blob_name": "be863d6696ff1dd6ea8c88ab46ae04e5f7fe68e6",
+              "blob_hash_type": "git_blob_sha1",
+              "blob_hash_verified": true,
+              "xet_cas_blob": null,
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": false
+            },
+            "config.json": {
+              "sha256": "00446988cf4d617118d2d347eabe2c46aebed744628facdd540508be30b69ec3",
+              "size_bytes": 5705,
+              "blob_name": "62a1dd93657b383ec1e9bad75699747951d307c7",
+              "blob_hash_type": "git_blob_sha1",
+              "blob_hash_verified": true,
+              "xet_cas_blob": null,
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": false
+            },
+            "model.safetensors": {
+              "sha256": "dc407dce21301fd94abb395c5099b4f2c455fdc8a8f261ac3d0ea6d4cd197230",
+              "size_bytes": 897897416,
+              "blob_name": "dc407dce21301fd94abb395c5099b4f2c455fdc8a8f261ac3d0ea6d4cd197230",
+              "blob_hash_type": "lfs_sha256",
+              "blob_hash_verified": true,
+              "xet_cas_blob": "331c3916054e327621fbbe8763fa9a538a41b041317d578973a85b963ac8441b",
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": true
+            },
+            "preprocessor_config.json": {
+              "sha256": "6ebf229ee259368ce4a8d4f2fe893a72b053023710853e257253939e601f583d",
+              "size_bytes": 683,
+              "blob_name": "8499e53cb79bf1786a890021550e6994b9808f39",
+              "blob_hash_type": "git_blob_sha1",
+              "blob_hash_verified": true,
+              "xet_cas_blob": null,
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": false
+            },
+            "processor_config.json": {
+              "sha256": "f8a68e865cfad115c1c2763f3d93eca7b1c622da06da2a9273eb437fb2389b6d",
+              "size_bytes": 95,
+              "blob_name": "7556f607c3581a19f545de09d8b3fc98502b9f36",
+              "blob_hash_type": "git_blob_sha1",
+              "blob_hash_verified": true,
+              "xet_cas_blob": null,
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": false
+            },
+            "sam2.1_hiera_l.yaml": {
+              "sha256": "545e4325aa5c19a1615d43c946b07276ed4c57214eacf1437e38fa3d9374f636",
+              "size_bytes": 3798,
+              "blob_name": "33c9097f34ea90beae52776eb88ad8eb1632ab66",
+              "blob_hash_type": "git_blob_sha1",
+              "blob_hash_verified": true,
+              "xet_cas_blob": null,
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": false
+            },
+            "sam2.1_hiera_large.pt": {
+              "sha256": "2647878d5dfa5098f2f8649825738a9345572bae2d4350a2468587ece47dd318",
+              "size_bytes": 898083611,
+              "blob_name": "2647878d5dfa5098f2f8649825738a9345572bae2d4350a2468587ece47dd318",
+              "blob_hash_type": "lfs_sha256",
+              "blob_hash_verified": true,
+              "xet_cas_blob": "2f04b959cb54a718eee67bd98b5cd20a795f1508cc597b5f96b2ed0144a8099d",
+              "is_symlink": true,
+              "is_pickle_weights": true,
+              "is_safetensors": false
+            },
+            "video_preprocessor_config.json": {
+              "sha256": "9fccfe5f464ec38c2f236d0e6a68e95511c80c22132fc2fa4b9f7b65f24fad95",
+              "size_bytes": 705,
+              "blob_name": "aceb9b5b612e726cea11ae4db21c0964629aac3a",
+              "blob_hash_type": "git_blob_sha1",
+              "blob_hash_verified": true,
+              "xet_cas_blob": null,
+              "is_symlink": true,
+              "is_pickle_weights": false,
+              "is_safetensors": false
+            }
+          }
+        }
+      }
+    }
+  }
+}

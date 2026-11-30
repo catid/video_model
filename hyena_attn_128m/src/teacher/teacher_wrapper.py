@@ -30,6 +30,8 @@ import torch.nn.functional as F
 from transformers import Sam2VideoModel
 from transformers.models.sam2_video.modeling_sam2_video import NO_OBJ_SCORE, get_1d_sine_pe
 
+from src.security import is_hf_offline_enforced, resolve_pinned_hf_revision
+
 DEFAULT_TEACHER_REPO = "facebook/sam2.1-hiera-large"
 TEACHER_FEATURE_DIMS: Tuple[int, int, int] = (256, 256, 256)  # (C4, C8, C16)
 NEG_INF_LOGIT = -1e4
@@ -262,8 +264,10 @@ class Sam2VideoTeacher(nn.Module):
         vision_chunk_size: int = 32,
         compile_mode: Optional[str] = None,
         compile_full_video_modules: bool = False,
-        local_files_only: bool = False,
+        local_files_only: bool = True,
         cache_dir: Optional[str] = None,
+        revision: Optional[str] = None,
+        use_safetensors: bool = True,
         use_streaming_ptr_scale: bool = False,
         return_high_res_s8: bool = False,
     ) -> None:
@@ -280,10 +284,18 @@ class Sam2VideoTeacher(nn.Module):
         self.use_streaming_ptr_scale = bool(use_streaming_ptr_scale)
         self.return_high_res_s8 = bool(return_high_res_s8)
 
+        resolved_revision = resolve_pinned_hf_revision(self.model_id, revision=revision)
+        self.revision = resolved_revision
+        eff_local_only = bool(local_files_only or is_hf_offline_enforced())
+
         load_kwargs: Dict[str, Any] = {
             "dtype": dtype,
-            "local_files_only": bool(local_files_only),
+            "local_files_only": eff_local_only,
+            "trust_remote_code": False,
+            "use_safetensors": bool(use_safetensors),
         }
+        if resolved_revision is not None:
+            load_kwargs["revision"] = resolved_revision
         if cache_dir is not None:
             # Handle callers passing HF_HOME (which stores repos in `<HF_HOME>/hub/models--*`)
             # as well as direct HF_HUB_CACHE directories containing `models--*`.
@@ -1153,11 +1165,13 @@ def build_teacher(
     compile_full_video_modules: bool = False,
     local_files_only: Optional[bool] = None,
     cache_dir: Optional[str] = None,
+    revision: Optional[str] = None,
+    use_safetensors: bool = True,
     return_high_res_s8: bool = False,
 ) -> Sam2VideoTeacher:
     """Factory helper for constructing a frozen `Sam2VideoTeacher`."""
     if local_files_only is None:
-        local_files_only = os.environ.get("HF_HUB_OFFLINE", "0") == "1"
+        local_files_only = True
     return Sam2VideoTeacher(
         model_id=model_id,
         device=device,
@@ -1168,7 +1182,9 @@ def build_teacher(
         vision_chunk_size=vision_chunk_size,
         compile_mode=compile_mode,
         compile_full_video_modules=compile_full_video_modules,
-        local_files_only=local_files_only,
+        local_files_only=bool(local_files_only),
         cache_dir=cache_dir,
+        revision=revision,
+        use_safetensors=use_safetensors,
         return_high_res_s8=return_high_res_s8,
     )

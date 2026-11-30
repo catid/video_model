@@ -1338,7 +1338,9 @@ class AnchorCorrS16(nn.Module):
         anc_phi_bk_t = state.anchor_phi.to(dtype=st_dtype).reshape(bk, nc, c_corr).float().transpose(1, 2).contiguous()
         anc_mask_bk = state.anchor_mask.float().reshape(bk, nc, 2).contiguous()  # [BK, N_c, 2]
 
-        cos_anc = torch.bmm(phi_cur_bk, anc_phi_bk_t)  # [BK, N_c, N_c]
+        # Stability (D1): true FP32 cosine scores (autocast would silently round `bmm` to bf16 before x logit_scale)
+        with torch.amp.autocast(device_type=phi_cur_bk.device.type, enabled=False):
+            cos_anc = torch.bmm(phi_cur_bk, anc_phi_bk_t)  # [BK, N_c, N_c] FP32
         scale_anc = self.logit_scale_anc.float().exp().clamp(max=50.0)
         sim_anc = cos_anc * scale_anc
         z_dust_anc = self.dustbin_cos_anc.float().clamp(-0.5, 0.95) * scale_anc
@@ -1375,7 +1377,9 @@ class AnchorCorrS16(nn.Module):
         # --- Branch B: Frame-to-Prev (O(1) in K shared descriptor similarity) ---
         phi_cur_f = phi_cur.float().contiguous()
         prev_phi_t = state.prev_phi.to(dtype=st_dtype).float().transpose(1, 2).contiguous()  # [B, C_corr, N_c]
-        cos_prev_b = torch.bmm(phi_cur_f, prev_phi_t)  # [B, N_c, N_c]
+        # Stability (D1): true FP32 cosine scores under autocast
+        with torch.amp.autocast(device_type=phi_cur_f.device.type, enabled=False):
+            cos_prev_b = torch.bmm(phi_cur_f, prev_phi_t)  # [B, N_c, N_c] FP32
         scale_prev = self.logit_scale_prev.float().exp().clamp(max=50.0)
         sim_prev_b = cos_prev_b * scale_prev
         z_dust_prev = self.dustbin_cos_prev.float().clamp(-0.5, 0.95) * scale_prev
@@ -1951,7 +1955,9 @@ class MFBankCorr16(AnchorCorrS16):
         )
         vis_mask_bk = state.prev_vis_mask.float().reshape(bk, nc, 2).contiguous()
 
-        cos_vis = torch.bmm(phi_cur_bk, vis_phi_bk_t)
+        # Stability (D1): true FP32 cosine scores under autocast
+        with torch.amp.autocast(device_type=phi_cur_bk.device.type, enabled=False):
+            cos_vis = torch.bmm(phi_cur_bk, vis_phi_bk_t)  # FP32
         scale_vis = self.logit_scale_vis.float().exp().clamp(max=50.0)
         sim_vis = cos_vis * scale_vis
         z_dust_vis = self.dustbin_cos_vis.float().clamp(-0.5, 0.95) * scale_vis
@@ -2391,6 +2397,21 @@ def _warp_prev_mask_s8(
     return warped_bk, conf_bk
 
 
+def _masked_mean_var_fp32(w_norm: torch.Tensor, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Stability (D4): FP32 two-pass weighted mean & centered variance, immune to autocast downcasts.
+
+    `w_norm: [B, K, N]` (rows sum to 1 or 0), `z: [B, N, D]` -> `(mu, var)` each `[B, K, D]` in FP32 with
+    `var = sum_n w_n (z_n - mu)^2 >= 0` computed AFTER centering (no `E[z^2] - mu^2` cancellation).
+    """
+    with torch.amp.autocast(device_type=z.device.type, enabled=False):
+        w_f = w_norm.float().contiguous()
+        z_f = z.float().contiguous()
+        mu = torch.bmm(w_f, z_f)                                         # [B, K, D]
+        centered_sq = (z_f.unsqueeze(1) - mu.unsqueeze(2)).square()       # [B, K, N, D]
+        var = (w_f.unsqueeze(-1) * centered_sq).sum(dim=2).clamp_min(0.0)  # [B, K, D]
+    return mu, var
+
+
 class DiscMFBankCorr16(MFBankCorr16):
     """Wave-15 `MFBankCorr16` + Closed-Form Ridge-LDA & MIRAS-Yaad Huber/ETTT Fast-Weight Matcher."""
 
@@ -2533,8 +2554,10 @@ class DiscMFBankCorr16(MFBankCorr16):
         b0 = state.disc_b0.float()                        # [B, K, 1]
 
         scale = self.disc_logit_scale.float().exp().clamp(1.0, 25.0)
-        s_cur = scale * (torch.bmm(w_cur, z_t) + b_cur)   # [B, K, N_c]
-        s_anc = scale * (torch.bmm(w0, z_t) + b0)         # [B, K, N_c]
+        # Stability (W22-STAB-1): true FP32 fast-weight discriminator scoring under bf16 autocast
+        with torch.amp.autocast(device_type=z_t.device.type, enabled=False):
+            s_cur = scale * (torch.bmm(w_cur, z_t) + b_cur)   # [B, K, N_c] FP32
+            s_anc = scale * (torch.bmm(w0, z_t) + b0)         # [B, K, N_c] FP32
 
         has_vis = state.has_prev_vis
         m_cur = self._leave_one_out_margin(s_cur, has_vis)
@@ -2636,14 +2659,12 @@ class DiscMFBankCorr16(MFBankCorr16):
 
         # --- Path 1: Closed-form Diagonal Ridge-LDA + 2-Step Damped Hard-Negative Huber Imprint (Prompt Frames ONLY!) ---
         if run_imprint:
-            z_sq = z_f.square().contiguous()
             m_fg_norm = (m_fg / fg_mass.clamp_min(1e-4)).contiguous()
             w_bg_norm = (w_bg / bg_mass.clamp_min(1e-4)).contiguous()
 
-            mu_fg = torch.bmm(m_fg_norm, z_f)                                      # [B, K, D_p]
-            mu_bg = torch.bmm(w_bg_norm, z_f)                                      # [B, K, D_p]
-            var_fg = (torch.bmm(m_fg_norm, z_sq) - mu_fg.square()).clamp_min(0.0)  # [B, K, D_p]
-            var_bg = (torch.bmm(w_bg_norm, z_sq) - mu_bg.square()).clamp_min(0.0)  # [B, K, D_p]
+            # Stability (D4): FP32 two-pass centered weighted mean/variance (no `E[z^2] - mu^2` bf16 cancellation)
+            mu_fg, var_fg = _masked_mean_var_fp32(m_fg_norm, z_f)                 # [B, K, D_p] each
+            mu_bg, var_bg = _masked_mean_var_fp32(w_bg_norm, z_f)                 # [B, K, D_p] each
 
             ridge = (F.softplus(self.disc_ridge_raw.float()) + 0.02) / float(self.disc_dim)
             var_pool = 0.5 * (var_fg + var_bg) + ridge
@@ -2653,23 +2674,25 @@ class DiscMFBankCorr16(MFBankCorr16):
             w0_cand = _safe_l2_normalize((mu_fg - mu_bg) * inv_var_0, dim=-1)
             b0_cand = (-0.5 * ((mu_fg + mu_bg) * w0_cand).sum(dim=-1, keepdim=True)).clamp(-2.0, 2.0)
 
-            for _ in range(2):
-                dots0 = torch.bmm(w0_cand.contiguous(), z_t)
-                p0 = scale_in * (dots0 + b0_cand)
-                h_fg = m_fg * torch.sigmoid(-p0 + 1.0)
-                h_bg = w_bg * torch.sigmoid(p0 + 1.0).square()
-                pi0_fg = h_fg / h_fg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
-                pi0_bg = h_bg / h_bg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
-                r0 = torch.tanh(p0 * 0.5) - y_t
-                g0 = (r0 / torch.hypot(r0, delta).clamp_min(1e-6)) * delta
-                wg0 = ((0.5 * pi0_fg + 0.5 * pi0_bg) * g0).contiguous()
-                gw0 = torch.bmm(wg0, z_f) * inv_var_0
-                gw0_step = gw0 * torch.rsqrt(gw0.square().sum(dim=-1, keepdim=True) + 0.0625)
-                w0_cand = _safe_l2_normalize(w0_cand - 0.60 * gw0_step, dim=-1)
-                dots_new = torch.bmm(w0_cand.contiguous(), z_t)
-                s_fg = (m_fg_norm * dots_new).sum(dim=-1, keepdim=True)
-                s_hbg = (pi0_bg * dots_new).sum(dim=-1, keepdim=True)
-                b0_cand = (-0.5 * (s_fg + s_hbg)).clamp(-2.0, 2.0)
+            # Stability (W22-STAB-1): true FP32 Huber imprint `bmm`s under bf16 autocast
+            with torch.amp.autocast(device_type=z_f.device.type, enabled=False):
+                for _ in range(2):
+                    dots0 = torch.bmm(w0_cand.contiguous(), z_t)
+                    p0 = scale_in * (dots0 + b0_cand)
+                    h_fg = m_fg * torch.sigmoid(-p0 + 1.0)
+                    h_bg = w_bg * torch.sigmoid(p0 + 1.0).square()
+                    pi0_fg = h_fg / h_fg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
+                    pi0_bg = h_bg / h_bg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
+                    r0 = torch.tanh(p0 * 0.5) - y_t
+                    g0 = (r0 / torch.hypot(r0, delta).clamp_min(1e-6)) * delta
+                    wg0 = ((0.5 * pi0_fg + 0.5 * pi0_bg) * g0).contiguous()
+                    gw0 = torch.bmm(wg0, z_f) * inv_var_0
+                    gw0_step = gw0 * torch.rsqrt(gw0.square().sum(dim=-1, keepdim=True) + 0.0625)
+                    w0_cand = _safe_l2_normalize(w0_cand - 0.60 * gw0_step, dim=-1)
+                    dots_new = torch.bmm(w0_cand.contiguous(), z_t)
+                    s_fg = (m_fg_norm * dots_new).sum(dim=-1, keepdim=True)
+                    s_hbg = (pi0_bg * dots_new).sum(dim=-1, keepdim=True)
+                    b0_cand = (-0.5 * (s_fg + s_hbg)).clamp(-2.0, 2.0)
 
             imp_3d = (hp_mask & has_both).unsqueeze(-1)
             next_w0 = torch.where(imp_3d, w0_cand, state.disc_w0.float())
@@ -2687,31 +2710,33 @@ class DiscMFBankCorr16(MFBankCorr16):
         w_cur = state.disc_w.float().contiguous()
         b_cur = state.disc_b.float()
         if run_online:
-            pred_t = scale_in * (torch.bmm(w_cur, z_t) + b_cur)  # [B, K, N_c]
-            resid = torch.tanh(pred_t * 0.5) - y_t
-            g_huber = (resid / torch.hypot(resid, delta).clamp_min(1e-6)) * delta
+            # Stability (W22-STAB-1): true FP32 online Huber/ETTT fast-weight `bmm`s under bf16 autocast
+            with torch.amp.autocast(device_type=z_f.device.type, enabled=False):
+                pred_t = scale_in * (torch.bmm(w_cur, z_t) + b_cur)  # [B, K, N_c]
+                resid = torch.tanh(pred_t * 0.5) - y_t
+                g_huber = (resid / torch.hypot(resid, delta).clamp_min(1e-6)) * delta
 
-            oh_fg = m_fg * torch.sigmoid(-pred_t + 1.0)
-            oh_bg = w_bg * torch.sigmoid(pred_t + 1.0).square()
-            pi_t = (
-                0.5 * oh_fg / oh_fg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
-                + 0.5 * oh_bg / oh_bg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
-            )
-            wg = (pi_t * g_huber).contiguous()
-            grad_w_raw = torch.bmm(wg, z_f) * state.disc_cov_diag.float()
-            grad_w = grad_w_raw * torch.rsqrt(grad_w_raw.square().sum(dim=-1, keepdim=True) + 0.0625)
-            grad_b = wg.sum(dim=-1, keepdim=True)
+                oh_fg = m_fg * torch.sigmoid(-pred_t + 1.0)
+                oh_bg = w_bg * torch.sigmoid(pred_t + 1.0).square()
+                pi_t = (
+                    0.5 * oh_fg / oh_fg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
+                    + 0.5 * oh_bg / oh_bg.sum(dim=-1, keepdim=True).clamp_min(1e-4)
+                )
+                wg = (pi_t * g_huber).contiguous()
+                grad_w_raw = torch.bmm(wg, z_f) * state.disc_cov_diag.float()
+                grad_w = grad_w_raw * torch.rsqrt(grad_w_raw.square().sum(dim=-1, keepdim=True) + 0.0625)
+                grad_b = wg.sum(dim=-1, keepdim=True)
 
-            eta = 0.5 * torch.sigmoid(self.disc_eta_raw.float())
-            lam_el = 0.5 * torch.sigmoid(self.disc_el_raw.float())
+                eta = 0.5 * torch.sigmoid(self.disc_eta_raw.float())
+                lam_el = 0.5 * torch.sigmoid(self.disc_el_raw.float())
 
-            w_tilde = w_cur - eta * grad_w - lam_el * (w_cur - state.disc_w0.float())
-            w_step = _safe_l2_normalize(w_tilde, dim=-1)
-            b_step = (b_cur - eta * grad_b - lam_el * (b_cur - state.disc_b0.float())).clamp(-2.0, 2.0)
+                w_tilde = w_cur - eta * grad_w - lam_el * (w_cur - state.disc_w0.float())
+                w_step = _safe_l2_normalize(w_tilde, dim=-1)
+                b_step = (b_cur - eta * grad_b - lam_el * (b_cur - state.disc_b0.float())).clamp(-2.0, 2.0)
 
-            vis_3d = (is_conf_vis & has_both).unsqueeze(-1)
-            w_after_vis = torch.where(vis_3d, w_step, w_cur)
-            b_after_vis = torch.where(vis_3d, b_step, b_cur)
+                vis_3d = (is_conf_vis & has_both).unsqueeze(-1)
+                w_after_vis = torch.where(vis_3d, w_step, w_cur)
+                b_after_vis = torch.where(vis_3d, b_step, b_cur)
         else:
             w_after_vis = w_cur
             b_after_vis = b_cur
@@ -3471,7 +3496,9 @@ class ObjPtrCrossAttnModule(nn.Module):
         rp_tok = readout_p.reshape(bk, d, n).transpose(1, 2).contiguous()  # [BK, N, D]
         sal_logits = self.cur_sal_proj(rp_tok.reshape(bk * n, d)).reshape(bk, n).float()
         sal_w = torch.softmax(sal_logits, dim=-1).unsqueeze(1).contiguous()  # [BK, 1, N]
-        cur_pool = torch.bmm(sal_w, rp_tok.float().contiguous()).squeeze(1)  # [BK, D]
+        # Stability (W22-STAB-1): true FP32 salience pooling under bf16 autocast
+        with torch.amp.autocast(device_type=sal_w.device.type, enabled=False):
+            cur_pool = torch.bmm(sal_w, rp_tok.float().contiguous()).squeeze(1)  # [BK, D] FP32
         cur_tok = self.ptr_extract(cur_pool.to(dtype=st_dtype)).reshape(b, k, d).to(dtype=st_dtype)
 
         last_c = torch.where(
@@ -3511,7 +3538,9 @@ class ObjPtrCrossAttnModule(nn.Module):
         ).contiguous()  # [B, K, D_sim]
 
         scale = self.inst_logit_scale.float().exp().clamp(1.0, 25.0)
-        sim_all = scale * torch.bmm(inst_q, pix_k.transpose(1, 2).contiguous())  # [B, K, N]
+        # Stability (W22-STAB-1): true FP32 instance-pixel cosine scores before `* scale` under bf16 autocast
+        with torch.amp.autocast(device_type=inst_q.device.type, enabled=False):
+            sim_all = scale * torch.bmm(inst_q, pix_k.transpose(1, 2).contiguous())  # [B, K, N] FP32
         sim_other = self._leave_one_out_other_max(sim_all, active_objects)
         sim_margin = sim_all - sim_other
         margin_feats = torch.stack(
@@ -5571,9 +5600,11 @@ class MemQualityHeadV2(MemQualityHead):
          NEVER invert write weights or falsely block clean frames!) paired with a leaky straight-through backward
          slope (`1.0` at `theta >= 0`, `0.25` at `theta < 0`) so Step-1 grad is `1.0` and any negative swing can
          always recover cleanly back above `0.0` once `pred_iou`/`pred_occ` calibrate!
-      2. Centering `write_scale` at `qual_write_thresh` (`0.35`) so clean tracked frames (`q_score > 0.35`)
-         receive positive boost (`write_scale > 1.0`) while occluded/distractor frames (`q_score < 0.35`) are
-         downweighted AND hard-blocked across all 4 memory banks (`QualityRankedFIFO`, `ObjPtrBank`, `t_prev_vis`, `DiscMF`).
+      2. Pure monotone attenuation (`write_scale = (1.0 - gate_pos * (1.0 - q_score)).clamp_min(0.2)`, fix `M-QUAL-1`)
+         so noisy predicted FIFO values NEVER amplify above clean GT prompt values (`1.0x`), while low-quality /
+         occluded frames are attenuated and hard-blocked across all 4 memory banks (`QualityRankedFIFO`, `ObjPtrBank`,
+         `t_prev_vis`, `DiscMF`). Deliberately omits an upper clamp at `1.0` so PyTorch's subgradient at `gate_pos == 0`
+         stays non-zero, letting `mem_qual_gate` open cleanly positive instead of trapping negative!
     """
 
     def compute_write_modulation_v2(
@@ -5587,8 +5618,9 @@ class MemQualityHeadV2(MemQualityHead):
         gate_raw = torch.tanh(self.mem_qual_gate.float())
         gate_st = torch.where(gate_raw >= 0.0, gate_raw, 0.25 * gate_raw)
         gate_pos = gate_raw.clamp_min(0.0).detach() + (gate_st - gate_st.detach())
-        # Strictly non-negative & monotone in q_score; exact write_scale == 1.0 & eff_thresh == 0.0 when gate_pos == 0.0!
-        write_scale = (1.0 + gate_pos * (q_score - self.qual_write_thresh)).clamp(0.2, 1.5)
+        # Stability (M-QUAL-1): pure monotone attenuation in [0.2, 1.0] (NO upper clamp at 1.0 -> non-zero grad at 0!)
+        # Exact write_scale == 1.0 & eff_thresh == 0.0 when gate_pos == 0.0 -> 0.00e+00 Step-0 warm-start!
+        write_scale = (1.0 - gate_pos * (1.0 - q_score)).clamp_min(0.2)
         eff_thresh = self.qual_write_thresh * gate_pos.detach()
         qual_ok = q_score.detach() >= eff_thresh
         is_conf_vis_gated = is_conf_vis_base & qual_ok
@@ -6974,3 +7006,527 @@ class MemoryBankAttentionPropagatorMS8Corr(MemoryBankAttentionPropagatorS8Corr):
             radius=corr_s8_radius,
             dilation2=corr_s8_dilation2,
         )
+
+
+
+# ---------------------------------------------------------------------------
+# Wave-22 Multi-Frame Stride-8 Key->Value Memory Readout (`MemS8`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MemS8BankState(LocalCorrS8State):
+    """Wave-22 shared `s8` state + `(M - 1)`-slot older-frame ring bank (fixed shapes -> exact `0B` drift).
+
+    Slot `i` of the bank holds frame `t - (M - i)` (index `0` = oldest), while frame `t - 1` keeps living in the
+    inherited `prev_phi_s8` (and the propagator's `corr_state.prev_prob_s8`) so NOTHING is stored twice.
+    """
+
+    phi_bank: torch.Tensor        # [B, M-1, C_s8, H8_st, W8_st] unit-L2 s8 descriptors (shared across objects)
+    slot_valid: torch.Tensor      # [B, M-1] bool
+    prob_bank: torch.Tensor       # [B, K, M-1, H8p, W8p] per-object s8 mask probabilities
+    obj_valid_bank: torch.Tensor  # [B, K, M-1] bool (object had a mask by that frame)
+    qual_bank: torch.Tensor       # [B, K, M-1] detached per-object frame quality in [0, 1]
+    prev_qual: torch.Tensor       # [B, K] detached quality of the `t - 1` frame held in `prev_*`
+
+
+class MultiFrameLocalCorrS8(LocalCorrS8):
+    """Wave-22 Multi-Frame `s8` Key->Value Memory Readout (STM / SAM-2-style, local age-dilated windows).
+
+    Subclasses `LocalCorrS8` directly (shared `phi_proj` keys -> `0` new conv params, `+2*M + 2` scalars).
+    Channels `0:4` are produced by the inherited Wave-20 code path (**bit-for-bit identical** to `LocalCorrS8`),
+    while channels `4:8` add a joint readout over the last `M` frames:
+      - frame `t - a` is matched with a `5x5` window at dilation `a` (`±16a px` at stride 8 -> fast motion),
+      - ONE joint softmax over all `M x 25` candidates + dustbin (per-age temperature & bias), so when `t - 1`
+        is occluded / wrong the attention mass moves to `t - 2` / `t - 3` automatically,
+      - per-object slot validity & quality weights `w_{k,a} = valid * q^gamma` applied by exact per-object
+        renormalisation (`sum_a w_{k,a} * A_a + D`), mathematically identical to a per-object masked softmax
+        while the attention itself is computed ONCE and shared across all `K` objects.
+    """
+
+    OUT_CHANNELS: int = 8  # [w_d1, o_d1, m_d1, c_d1, mf_warp, mf_other, mf_margin, mf_conf]
+    MF_CHANNELS: int = 4
+
+    def __init__(
+        self,
+        p8_dim: int = 256,
+        corr_s8_dim: int = 32,
+        radius: int = 2,
+        num_mem_frames: int = 3,
+    ) -> None:
+        super().__init__(p8_dim=p8_dim, corr_s8_dim=corr_s8_dim, radius=radius)
+        self.num_mem_frames = max(int(num_mem_frames), 1)
+        m = self.num_mem_frames
+        self.mf_log_temp = nn.Parameter(torch.full((m,), math.log(1.0 / 0.07)))
+        self.mf_age_bias = nn.Parameter(-0.5 * torch.arange(m, dtype=torch.float32))
+        self.mf_dustbin_logit = nn.Parameter(torch.tensor(1.0))
+        self.mf_qual_gamma = nn.Parameter(torch.tensor(0.5))
+        for p in (self.mf_log_temp, self.mf_age_bias, self.mf_dustbin_logit, self.mf_qual_gamma):
+            p._no_weight_decay = True  # type: ignore[attr-defined]
+            p._no_muon = True  # type: ignore[attr-defined]
+
+    # ----------------------------------------------------------------- state
+    def init_bank_state(
+        self,
+        base_state: LocalCorrS8State,
+        prev_prob_template: torch.Tensor,  # [B, K, H8p, W8p] (propagator `corr_state.prev_prob_s8`)
+        dtype: torch.dtype,
+    ) -> MemS8BankState:
+        b, c, h8s, w8s = base_state.prev_phi_s8.shape
+        k, h8p, w8p = prev_prob_template.shape[1], prev_prob_template.shape[-2], prev_prob_template.shape[-1]
+        nb = self.num_mem_frames - 1
+        dev = base_state.prev_phi_s8.device
+        return MemS8BankState(
+            prev_phi_s8=base_state.prev_phi_s8,
+            has_prev_s8=base_state.has_prev_s8,
+            phi_bank=torch.zeros((b, nb, c, h8s, w8s), device=dev, dtype=dtype),
+            slot_valid=torch.zeros((b, nb), device=dev, dtype=torch.bool),
+            prob_bank=torch.zeros((b, k, nb, h8p, w8p), device=dev, dtype=dtype),
+            obj_valid_bank=torch.zeros((b, k, nb), device=dev, dtype=torch.bool),
+            qual_bank=torch.zeros((b, k, nb), device=dev, dtype=dtype),
+            prev_qual=torch.zeros((b, k), device=dev, dtype=dtype),
+        )
+
+    def push_bank(
+        self,
+        old_state: MemS8BankState,
+        next_base: LocalCorrS8State,
+        old_prev_prob_s8: torch.Tensor,  # [B, K, H8p, W8p] masks of frame `t - 1` (state at step-t start)
+        old_has_prev: torch.Tensor,      # [B, K] bool
+        q_cur: torch.Tensor,             # [B, K] detached quality of frame `t`
+        st_dtype: torch.dtype,
+    ) -> MemS8BankState:
+        """Shift frame `t - 1` (old `prev_*`) into the ring; frame `t` becomes the new `prev_*` (fixed shapes)."""
+        new_phi = old_state.prev_phi_s8.to(dtype=st_dtype).unsqueeze(1)
+        new_slot_valid = old_state.has_prev_s8.unsqueeze(1)
+        new_prob = old_prev_prob_s8.to(dtype=st_dtype).unsqueeze(2)
+        new_obj_valid = (old_has_prev.to(dtype=torch.bool) & old_state.has_prev_s8.unsqueeze(1)).unsqueeze(2)
+        new_q = old_state.prev_qual.to(dtype=st_dtype).unsqueeze(2)
+        if self.num_mem_frames > 1:
+            phi_bank = torch.cat([old_state.phi_bank[:, 1:].to(dtype=st_dtype), new_phi], dim=1)
+            slot_valid = torch.cat([old_state.slot_valid[:, 1:], new_slot_valid], dim=1)
+            prob_bank = torch.cat([old_state.prob_bank[:, :, 1:].to(dtype=st_dtype), new_prob], dim=2)
+            obj_valid_bank = torch.cat([old_state.obj_valid_bank[:, :, 1:], new_obj_valid], dim=2)
+            qual_bank = torch.cat([old_state.qual_bank[:, :, 1:].to(dtype=st_dtype), new_q], dim=2)
+        else:
+            phi_bank = old_state.phi_bank
+            slot_valid = old_state.slot_valid
+            prob_bank = old_state.prob_bank
+            obj_valid_bank = old_state.obj_valid_bank
+            qual_bank = old_state.qual_bank
+        return MemS8BankState(
+            prev_phi_s8=next_base.prev_phi_s8,
+            has_prev_s8=next_base.has_prev_s8,
+            phi_bank=phi_bank.contiguous(),
+            slot_valid=slot_valid,
+            prob_bank=prob_bank.contiguous(),
+            obj_valid_bank=obj_valid_bank,
+            qual_bank=qual_bank.contiguous(),
+            prev_qual=q_cur.to(dtype=st_dtype),
+        )
+
+    # --------------------------------------------------------------- readout
+    def _mf_slot_sim(
+        self,
+        phi_cur_st: torch.Tensor,  # [B, C, H8, W8]
+        phi_mem_st: torch.Tensor,  # [B, C, H8, W8]
+        dilation: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        b, c_s8, h8, w8 = phi_cur_st.shape
+        ws = self.win_size
+        dil = int(dilation)
+        pad = self.radius * dil
+        p25 = ws * ws
+        hw = h8 * w8
+        cols = F.unfold(phi_mem_st, kernel_size=ws, dilation=dil, padding=pad).reshape(b, c_s8, p25, hw)
+        sim = (
+            (phi_cur_st.reshape(b, c_s8, 1, hw) * cols)
+            .sum(dim=1, dtype=torch.float32)
+            .reshape(b, p25, h8, w8)
+            .clamp(-1.5, 1.5)
+        )
+        in_bounds = (
+            F.unfold(
+                torch.ones((1, 1, h8, w8), device=phi_cur_st.device, dtype=torch.float32),
+                kernel_size=ws,
+                dilation=dil,
+                padding=pad,
+            ).reshape(1, p25, h8, w8)
+            > 0.5
+        )
+        return sim, in_bounds
+
+    def _slot_weight(self, hp_f: torch.Tensor, q: Optional[torch.Tensor]) -> torch.Tensor:
+        """`w_{k,a} = valid * q^gamma` as `[B, K, 1, 1]` FP32 (exact `0.0` for invalid / padded objects)."""
+        b, k = hp_f.shape[0], hp_f.shape[1]
+        valid = hp_f.reshape(b, k) > 0.5
+        if q is None:
+            qw = torch.ones((b, k), device=hp_f.device, dtype=torch.float32)
+        else:
+            gamma = self.mf_qual_gamma.float().clamp(0.0, 4.0)
+            qw = torch.exp(gamma * torch.log(q.float().clamp(1e-3, 1.0)))
+        return torch.where(valid, qw, torch.zeros_like(qw)).view(b, k, 1, 1)
+
+    def _mask_win(self, mo_cat: torch.Tensor, dilation: int) -> torch.Tensor:
+        """Unfold `[B, 2K, H8, W8]` masks into `[B, 2K, 25, H8, W8]` windows at the given dilation."""
+        b, k2, h8, w8 = mo_cat.shape
+        dil = int(dilation)
+        return F.unfold(mo_cat, kernel_size=self.win_size, dilation=dil, padding=self.radius * dil).reshape(
+            b, k2, self.win_size * self.win_size, h8, w8
+        )
+
+    def _d1_maps_from_shared(
+        self,
+        sim_25: torch.Tensor,     # [B, 25, H8, W8] FP32 (t-1, dilation 1)
+        in_bounds: torch.Tensor,  # [1, 25, H8, W8] bool
+        mo_win: torch.Tensor,     # [B, 2K, 25, H8, W8] FP32
+        hp_f: torch.Tensor,       # [B, K, 1, 1] FP32
+        st_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Exact tail of Wave-20 `LocalCorrS8._compute_scale_maps(dilation=1)` on SHARED `t-1` sim / mask windows.
+
+        Bit-for-bit identical to the Wave-20 channels (verified by test) while letting the multi-frame readout
+        reuse the `t-1` descriptor unfold, cosine cost volume and mask unfold instead of recomputing them.
+        """
+        b, p25, h8, w8 = sim_25.shape
+        k = hp_f.shape[1]
+        inv_temp = self.log_temp.float().clamp(-2.0, 4.0).exp()
+        logits_25 = torch.where(in_bounds, sim_25 * inv_temp, torch.full_like(sim_25, -1e4))
+        dust = self.dustbin_logit.float().clamp(-6.0, 6.0).view(1, 1, 1, 1).expand(b, 1, h8, w8)
+        attn_26 = torch.softmax(torch.cat([logits_25, dust], dim=1), dim=1)  # [B, 26, H8, W8]
+        attn_25 = attn_26[:, :p25]                                           # [B, 25, H8, W8]
+        local_conf = (1.0 - attn_26[:, p25 : p25 + 1]).clamp(0.0, 1.0)       # [B, 1, H8, W8]
+
+        m_win = mo_win[:, :k]
+        o_win = mo_win[:, k:]
+        attn_sim = attn_25 * sim_25                                        # [B, 25, H8, W8]
+        tot_sim_num = attn_sim.sum(dim=1, keepdim=True)                    # [B, 1, H8, W8] shared across K!
+        a_e = attn_25.unsqueeze(1)                                         # [B, 1, 25, H8, W8]
+        warped_local = (a_e * m_win).sum(dim=2)                            # [B, K, H8, W8]
+        warped_other = (a_e * o_win).sum(dim=2)                            # [B, K, H8, W8]
+        fg_sim_num = (attn_sim.unsqueeze(1) * m_win).sum(dim=2)            # [B, K, H8, W8]
+        bg_sim_num = tot_sim_num - fg_sim_num                              # exact sum(a * s * (1 - m))!
+
+        sum_fg = warped_local.clamp(0.0, 1.0)
+        sum_bg = (local_conf - sum_fg).clamp_min(0.0)
+        sim_fg = torch.where(sum_fg > 1e-3, fg_sim_num / sum_fg.clamp_min(1e-3), torch.zeros_like(sum_fg))
+        sim_bg = torch.where(sum_bg > 1e-3, bg_sim_num / sum_bg.clamp_min(1e-3), torch.zeros_like(sum_bg))
+        local_margin = (sim_fg - sim_bg).clamp(-2.0, 2.0)
+
+        out_bk4 = torch.stack(
+            [
+                sum_fg * hp_f,
+                warped_other.clamp(0.0, 1.0) * hp_f,
+                local_margin * hp_f,
+                local_conf.expand(b, k, h8, w8) * hp_f,
+            ],
+            dim=2,
+        ).reshape(b * k, 4, h8, w8)
+        return out_bk4.to(dtype=st_dtype).contiguous()
+
+    def _multiframe_maps(
+        self,
+        phi_cur_s8: torch.Tensor,   # [B, C_s8, H8, W8] FP32
+        phi_cur_st: torch.Tensor,   # [B, C_s8, H8, W8] st_dtype
+        sim_t1: torch.Tensor,       # [B, 25, H8, W8] FP32 shared t-1 cost volume
+        inb_t1: torch.Tensor,       # [1, 25, H8, W8] bool
+        mo_win_t1: torch.Tensor,    # [B, 2K, 25, H8, W8] FP32 shared t-1 mask windows
+        hp_t1: torch.Tensor,        # [B, K, 1, 1] FP32
+        valid_objects: torch.Tensor,
+        s8_state: LocalCorrS8State,
+        st_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Joint multi-frame readout -> `[B*K, 4, H8, W8]`: `[mf_warp, mf_other, mf_margin, mf_conf]`."""
+        b, _, h8, w8 = phi_cur_s8.shape
+        k = hp_t1.shape[1]
+
+        # Slots: (age, sim, in_bounds, mask windows, weight, validity). `t-1` reuses the SHARED W20 tensors.
+        slots: List[Tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = [
+            (1, sim_t1, inb_t1, mo_win_t1, self._slot_weight(hp_t1, getattr(s8_state, "prev_qual", None)), hp_t1)
+        ]
+        if isinstance(s8_state, MemS8BankState):
+            n_bank = s8_state.phi_bank.shape[1]
+            for i in range(n_bank):
+                age = n_bank + 1 - i
+                tmp_state = LocalCorrS8State(prev_phi_s8=s8_state.phi_bank[:, i], has_prev_s8=s8_state.slot_valid[:, i])
+                _, phi_mem_st, mo_i, hp_i = self._prepare_s8_inputs(
+                    phi_cur_s8,
+                    s8_state.prob_bank[:, :, i],
+                    s8_state.obj_valid_bank[:, :, i],
+                    valid_objects,
+                    tmp_state,
+                    st_dtype,
+                )
+                sim_i, inb_i = self._mf_slot_sim(phi_cur_st, phi_mem_st, age)
+                slots.append(
+                    (age, sim_i, inb_i, self._mask_win(mo_i, age), self._slot_weight(hp_i, s8_state.qual_bank[:, :, i]), hp_i)
+                )
+
+        # Fix W22-ARCH-1 / CARBON-3: O(1)-in-K per-slot softmax + logsumexp -> exact per-object log-space (S+1)-way
+        # softmax with dustbin. Algebraically identical to a per-object masked (S*25+1)-way softmax with zero
+        # underflow at any inv_temp (up to exp(4.0)=54.6+) and zero extra unfold/similarity cost!
+        slot_logits_bk: List[torch.Tensor] = []
+        r_list: List[torch.Tensor] = []
+        o_list: List[torch.Tensor] = []
+        fs_list: List[torch.Tensor] = []
+        tot_sim_list: List[torch.Tensor] = []
+        any_valid = torch.zeros((b, k, 1, 1), device=phi_cur_s8.device, dtype=torch.float32)
+
+        for age, sim_s, inb_s, mo_win, w_s, hp_s in slots:
+            a_idx = min(age, self.num_mem_frames) - 1
+            inv_temp = self.mf_log_temp[a_idx].float().clamp(-2.0, 4.0).exp()
+            logits_s = torch.where(
+                inb_s, sim_s * inv_temp + self.mf_age_bias[a_idx].float(), torch.full_like(sim_s, -1e9)
+            )
+            p_s = torch.softmax(logits_s, dim=1)                                # [B, 25, H8, W8] FP32
+            lse_s = torch.logsumexp(logits_s, dim=1, keepdim=True)              # [B, 1, H8, W8] FP32
+            p_sim_s = p_s * sim_s                                               # [B, 25, H8, W8] FP32
+            tot_sim_list.append(p_sim_s.sum(dim=1, keepdim=True))               # [B, 1, H8, W8]
+            ro_s = (p_s.unsqueeze(1) * mo_win).sum(dim=2)                       # [B, 2K, H8, W8] self | competitor
+            r_list.append(ro_s[:, :k])
+            o_list.append(ro_s[:, k:])
+            fs_list.append((p_sim_s.unsqueeze(1) * mo_win[:, :k]).sum(dim=2))   # [B, K, H8, W8]
+            slot_lse = lse_s + torch.log(w_s.clamp_min(1e-20))                  # [B, K, H8, W8]
+            slot_logits_bk.append(torch.where(w_s > 0.0, slot_lse, torch.full_like(slot_lse, -1e9)))
+            any_valid = torch.maximum(any_valid, hp_s.float())
+
+        dust_bk = self.mf_dustbin_logit.float().clamp(-6.0, 6.0).view(1, 1, 1, 1).expand(b, k, h8, w8)
+        alpha = torch.softmax(torch.stack(slot_logits_bk + [dust_bk], dim=2), dim=2)  # [B, K, S+1, H8, W8]
+        a_slots = alpha[:, :, : len(slots)]                                     # [B, K, S, H8, W8]
+        mf_warp = (a_slots * torch.stack(r_list, dim=2)).sum(dim=2).clamp(0.0, 1.0)
+        mf_other = (a_slots * torch.stack(o_list, dim=2)).sum(dim=2).clamp(0.0, 1.0)
+        mf_conf = a_slots.sum(dim=2).clamp(0.0, 1.0)
+        fg_sim_num = (a_slots * torch.stack(fs_list, dim=2)).sum(dim=2)
+        tot_sim_num = (a_slots * torch.stack(tot_sim_list, dim=2)).sum(dim=2)   # broadcasts [B, 1, S, H8, W8]
+        bg_sim_num = tot_sim_num - fg_sim_num
+        sum_fg = mf_warp
+        sum_bg = (mf_conf - sum_fg).clamp_min(0.0)
+        sim_fg = torch.where(sum_fg > 1e-3, fg_sim_num / sum_fg.clamp_min(1e-3), torch.zeros_like(sum_fg))
+        sim_bg = torch.where(sum_bg > 1e-3, bg_sim_num / sum_bg.clamp_min(1e-3), torch.zeros_like(sum_bg))
+        mf_margin = (sim_fg - sim_bg).clamp(-2.0, 2.0)
+
+        out_bk4 = torch.stack(
+            [mf_warp * any_valid, mf_other * any_valid, mf_margin * any_valid, mf_conf * any_valid],
+            dim=2,
+        ).reshape(b * k, self.MF_CHANNELS, h8, w8)
+        return out_bk4.to(dtype=st_dtype).contiguous()
+
+    def _shared_t1(
+        self,
+        phi_cur_s8: torch.Tensor,
+        prev_prob_s8: torch.Tensor,
+        has_prev: torch.Tensor,
+        valid_objects: torch.Tensor,
+        s8_state: LocalCorrS8State,
+        st_dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute the `t-1` pieces ONCE: `(phi_cur_st, sim_25, in_bounds, mask windows, hp_f)` (W20 alignment)."""
+        phi_cur_st, phi_prev_st, mo_prev, hp_prev = self._prepare_s8_inputs(
+            phi_cur_s8, prev_prob_s8, has_prev, valid_objects, s8_state, st_dtype
+        )
+        sim_t1, inb_t1 = self._mf_slot_sim(phi_cur_st, phi_prev_st, 1)
+        return phi_cur_st, sim_t1, inb_t1, self._mask_win(mo_prev, 1), hp_prev
+
+    def compute_multiframe_maps(
+        self,
+        phi_cur_s8: torch.Tensor,      # [B, C_s8, H8, W8] FP32
+        prev_prob_s8: torch.Tensor,    # [B, K, H8p, W8p]
+        has_prev: torch.Tensor,        # [B, K] bool
+        valid_objects: torch.Tensor,   # [B, K] bool
+        s8_state: LocalCorrS8State,
+        st_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Return `[B*K, 4, H8, W8]`: `[mf_warp, mf_other, mf_margin, mf_conf]` over the last `M` frames."""
+        phi_cur_st, sim_t1, inb_t1, mo_win_t1, hp_t1 = self._shared_t1(
+            phi_cur_s8, prev_prob_s8, has_prev, valid_objects, s8_state, st_dtype
+        )
+        return self._multiframe_maps(
+            phi_cur_s8, phi_cur_st, sim_t1, inb_t1, mo_win_t1, hp_t1, valid_objects, s8_state, st_dtype
+        )
+
+    def compute_local_maps(
+        self,
+        phi_cur_s8: torch.Tensor,      # [B, C_s8, H8, W8] FP32
+        prev_prob_s8: torch.Tensor,    # [B, K, H8_st, W8_st]
+        has_prev: torch.Tensor,        # [B, K] bool
+        valid_objects: torch.Tensor,   # [B, K] bool
+        s8_state: LocalCorrS8State,
+        st_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Return `[B*K, 8, H8, W8]` in `st_dtype`: `cat([W20 d1 maps (4ch), multi-frame maps (4ch)], dim=1)`.
+
+        The `t-1` descriptor unfold, cosine cost volume and mask unfold are computed ONCE and shared by the
+        bit-exact Wave-20 channels `0:4` and the joint multi-frame readout (channels `4:8`).
+        """
+        phi_cur_st, sim_t1, inb_t1, mo_win_t1, hp_t1 = self._shared_t1(
+            phi_cur_s8, prev_prob_s8, has_prev, valid_objects, s8_state, st_dtype
+        )
+        out_d1 = self._d1_maps_from_shared(sim_t1, inb_t1, mo_win_t1, hp_t1, st_dtype)
+        out_mf = self._multiframe_maps(
+            phi_cur_s8, phi_cur_st, sim_t1, inb_t1, mo_win_t1, hp_t1, valid_objects, s8_state, st_dtype
+        )
+        return torch.cat([out_d1, out_mf], dim=1).contiguous()
+
+
+class MemoryBankAttentionPropagatorMemS8(MemoryBankAttentionPropagatorS8Corr):
+    """Wave-22 Propagator: Wave-20 `S8Corr` + Multi-Frame `s8` Key->Value Memory Readout (`MultiFrameLocalCorrS8`).
+
+    Subclasses `MemoryBankAttentionPropagatorS8Corr` directly with ZERO duplicated `step_from_features` logic:
+    the Wave-20 step runs unchanged (reading the bank through `MultiFrameLocalCorrS8.compute_local_maps`) and the
+    ring bank is shifted afterwards (`+0.47 MiB` shared + `+0.015 MiB/obj` bf16 state @ `384x640`, `0B` drift).
+    Exact `0.00e+00` Step-0 warm-start from Wave-15/16/17/19/20 checkpoints (`mems8_gamma == 0.0` in the decoder).
+    """
+
+    supports_mems8: bool = True
+
+    def __init__(
+        self,
+        mem_dim: int = 256,
+        num_layers: int = 4,
+        num_heads: int = 8,
+        max_recent_frames: int = 5,
+        num_object_slots: int = 16,
+        corr_dim: int = 128,
+        disc_dim: int = 64,
+        max_corr_tokens: int = 2048,
+        prev_vis_conf_thresh: float = 0.35,
+        prev_vis_min_area: float = 0.20,
+        num_recent_ptrs: int = 6,
+        num_long_ptrs: int = 10,
+        long_ptr_stride: int = 8,
+        qual_write_thresh: float = 0.35,
+        p8_dim: int = 256,
+        corr_s8_dim: int = 32,
+        corr_s8_radius: int = 2,
+        num_s8_mem_frames: int = 3,
+    ) -> None:
+        super().__init__(
+            mem_dim=mem_dim,
+            num_layers=num_layers,
+            num_heads=num_heads,
+            max_recent_frames=max_recent_frames,
+            num_object_slots=num_object_slots,
+            corr_dim=corr_dim,
+            disc_dim=disc_dim,
+            max_corr_tokens=max_corr_tokens,
+            prev_vis_conf_thresh=prev_vis_conf_thresh,
+            prev_vis_min_area=prev_vis_min_area,
+            num_recent_ptrs=num_recent_ptrs,
+            num_long_ptrs=num_long_ptrs,
+            long_ptr_stride=long_ptr_stride,
+            qual_write_thresh=qual_write_thresh,
+            p8_dim=p8_dim,
+            corr_s8_dim=corr_s8_dim,
+            corr_s8_radius=corr_s8_radius,
+        )
+        self.local_corr_s8 = MultiFrameLocalCorrS8(
+            p8_dim=p8_dim,
+            corr_s8_dim=corr_s8_dim,
+            radius=corr_s8_radius,
+            num_mem_frames=num_s8_mem_frames,
+        )
+
+    def init_state(
+        self,
+        batch_size: int,
+        num_objects: int,
+        h16: int,
+        w16: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> S8CorrQualityMemAttnState:
+        base = super().init_state(batch_size, num_objects, h16, w16, device, dtype)
+        return S8CorrQualityMemAttnState(
+            mem_state=base.mem_state,
+            corr_state=base.corr_state,
+            ptr_state=base.ptr_state,
+            fifo_qual=base.fifo_qual,
+            s8_state=self.local_corr_s8.init_bank_state(base.s8_state, base.corr_state.prev_prob_s8, dtype),
+        )
+
+    def step_from_features(
+        self,
+        f16: torch.Tensor,
+        p8: torch.Tensor,
+        p4: torch.Tensor,
+        out_hw: Tuple[int, int],
+        prompt_mask: Optional[torch.Tensor],
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor],
+        state: S8CorrQualityMemAttnState,
+        mask_encoder: SharedMaskValueEncoder,
+        mask_decoder: SharedHighResMaskDecoder,
+        return_aux: bool = False,
+        mem_update_stride: int = 1,
+        has_any_prompt_hint: Optional[bool] = None,
+        has_any_non_prompt_seen_hint: Optional[bool] = None,
+        return_readout: bool = False,
+        return_coarse: bool = False,
+        return_quality: bool = False,
+    ) -> Tuple[Any, ...]:
+        old_s8 = state.s8_state
+        assert isinstance(old_s8, MemS8BankState)
+        out = super().step_from_features(
+            f16=f16,
+            p8=p8,
+            p4=p4,
+            out_hw=out_hw,
+            prompt_mask=prompt_mask,
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            state=state,
+            mask_encoder=mask_encoder,
+            mask_decoder=mask_decoder,
+            return_aux=return_aux,
+            mem_update_stride=mem_update_stride,
+            has_any_prompt_hint=has_any_prompt_hint,
+            has_any_non_prompt_seen_hint=has_any_non_prompt_seen_hint,
+            return_readout=return_readout,
+            return_coarse=return_coarse,
+            return_quality=True,
+        )
+        base_next = out[3]
+        pred_iou, pred_occ = out[-1][0], out[-1][1]
+
+        if valid_objects is None:
+            valid_b = torch.ones(has_prompt.shape, dtype=torch.bool, device=f16.device)
+        else:
+            valid_b = valid_objects.to(dtype=torch.bool, device=f16.device)
+        hp_mask = has_prompt.to(dtype=torch.bool, device=f16.device) & valid_b
+        q_cur = (pred_iou.float() * torch.sigmoid(pred_occ.float())).clamp(0.0, 1.0)
+        q_cur = torch.where(hp_mask, torch.ones_like(q_cur), q_cur).detach()
+
+        st_dtype = base_next.s8_state.prev_phi_s8.dtype
+        new_s8 = self.local_corr_s8.push_bank(
+            old_state=old_s8,
+            next_base=base_next.s8_state,
+            old_prev_prob_s8=state.corr_state.prev_prob_s8,
+            old_has_prev=state.corr_state.has_prev,
+            q_cur=q_cur,
+            st_dtype=st_dtype,
+        )
+        next_state = S8CorrQualityMemAttnState(
+            mem_state=base_next.mem_state,
+            corr_state=base_next.corr_state,
+            ptr_state=base_next.ptr_state,
+            fifo_qual=base_next.fifo_qual,
+            s8_state=new_s8,
+        )
+
+        logits = out[0]
+        if torch.is_grad_enabled():
+            lc = self.local_corr_s8
+            mf_zero_anchor = 0.0 * (
+                lc.mf_log_temp.float().sum()
+                + lc.mf_age_bias.float().sum()
+                + lc.mf_dustbin_logit.float()
+                + lc.mf_qual_gamma.float()
+            )
+            logits = logits + mf_zero_anchor.to(dtype=logits.dtype)
+
+        res = list(out)
+        res[0] = logits
+        res[3] = next_state
+        if not return_quality:
+            res = res[:-1]
+        return tuple(res)
