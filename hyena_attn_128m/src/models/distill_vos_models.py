@@ -30,6 +30,7 @@ from .components import (
     IterCorr2PassMaskDecoder,
     MultiMaskUncIterCorr2PassMaskDecoder,
     MultiTapSimpleFPNNeck,
+    PS4xUncIterCorr2PassMaskDecoder,
     SharedFPNNeck,
     SharedHighResMaskDecoder,
     SharedMaskValueEncoder,
@@ -49,16 +50,19 @@ from .temporal_mem_attn import (
     MemoryBankAttentionPropagatorDiscMFCorr16,
     MemoryBankAttentionPropagatorMFCorr16,
     MemoryBankAttentionPropagatorMemQuality,
+    MemoryBankAttentionPropagatorMemV3,
     MemoryBankAttentionPropagatorMultiMask,
     MemoryBankAttentionPropagatorObjPtr,
     MemoryBankAttentionPropagatorV2,
     MemQualityHead,
     MemQualityHeadMultiMask,
+    MemQualityHeadV2,
     MFBankCorr16,
     MFBankCorr16State,
     ObjPtrBankState,
     ObjPtrCrossAttnModule,
     ObjPtrMemAttnState,
+    QualityRankedMemAttnState,
 )
 from .video_backbones import (
     VideoHybridPyramidBackbone,
@@ -144,6 +148,12 @@ WAVE18_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_vit5_s8_sprint_deep_memiou_128m",
 )
 
+# Wave 19 Non-Negative Quality-Ranked Memory Admission (`MemQualityV2` + `QualityRankedFIFO`) + `PS4x-GN` Decoder (~128M ± 2%)
+WAVE19_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_s8_sprint_ps4_memv3_128m",
+    "vid_hgha_ps4_memv3_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     DISTILL_ARCH_NAMES
@@ -157,6 +167,7 @@ SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     + WAVE16_DISTILL_ARCH_NAMES
     + WAVE17_DISTILL_ARCH_NAMES
     + WAVE18_DISTILL_ARCH_NAMES
+    + WAVE19_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -260,8 +271,18 @@ class CausalVideoDistillVOS(BaseDistillVOS):
         self.neck = neck
         self.feature_encoder = _VideoFeatureEncoder(backbone=backbone, neck=neck, is_isotropic=is_isotropic)
         self.mask_encoder = SharedMaskValueEncoder(mem_dim=mem_dim)
-        if self.decoder_version == "multimask_unc_itercorr2":
-            self.mask_decoder: SharedHighResMaskDecoder = MultiMaskUncIterCorr2PassMaskDecoder(
+        if self.decoder_version == "ps4x_unc_itercorr2":
+            self.mask_decoder: SharedHighResMaskDecoder = PS4xUncIterCorr2PassMaskDecoder(
+                mem_dim=mem_dim,
+                p8_dim=p8_dim,
+                p4_dim=p4_dim,
+                proto8_dim=64,
+                proto4_dim=48,
+                unc_dim=32,
+                ps4_dim=32,
+            )
+        elif self.decoder_version == "multimask_unc_itercorr2":
+            self.mask_decoder = MultiMaskUncIterCorr2PassMaskDecoder(
                 mem_dim=mem_dim,
                 p8_dim=p8_dim,
                 p4_dim=p4_dim,
@@ -357,6 +378,23 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 num_recent_ptrs=6,
                 num_long_ptrs=10,
                 long_ptr_stride=8,
+            )
+        elif self.propagator_version == "memv3_16":
+            self.propagator = MemoryBankAttentionPropagatorMemV3(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=max_recent_frames,
+                num_object_slots=16,
+                corr_dim=128,
+                disc_dim=64,
+                max_corr_tokens=2048,
+                prev_vis_conf_thresh=0.35,
+                prev_vis_min_area=0.20,
+                num_recent_ptrs=6,
+                num_long_ptrs=10,
+                long_ptr_stride=8,
+                qual_write_thresh=0.35,
             )
         elif self.propagator_version == "multimask16":
             self.propagator = MemoryBankAttentionPropagatorMultiMask(
@@ -1070,6 +1108,7 @@ def _build_distill_vos_model_impl(
         "vid_vit5_s8_sprint_memiou_128m",
         "vid_vit5_s8_sprint_multimask_128m",
         "vid_vit5_s8_sprint_deep_memiou_128m",
+        "vid_vit5_s8_sprint_ps4_memv3_128m",
     ):
         is_hgha = arch_name in ("vid_vit5_s8_hgha_corr16_128m", "vid_vit5_s8_hgha_itercorr_128m")
         is_sprint_deep = arch_name == "vid_vit5_s8_sprint_deep_memiou_128m"
@@ -1080,7 +1119,9 @@ def _build_distill_vos_model_impl(
             "vid_vit5_s8_sprint_memiou_128m",
             "vid_vit5_s8_sprint_multimask_128m",
             "vid_vit5_s8_sprint_deep_memiou_128m",
+            "vid_vit5_s8_sprint_ps4_memv3_128m",
         )
+        is_ps4_memv3 = arch_name == "vid_vit5_s8_sprint_ps4_memv3_128m"
         is_multimask = arch_name == "vid_vit5_s8_sprint_multimask_128m"
         is_memiou = arch_name in ("vid_vit5_s8_sprint_memiou_128m", "vid_vit5_s8_sprint_deep_memiou_128m")
         is_objptr = arch_name == "vid_vit5_s8_sprint_objptr_128m"
@@ -1094,6 +1135,8 @@ def _build_distill_vos_model_impl(
         )
         if arch_name == "vid_vit5_s8_hhha_128m":
             prop_ver = "v1"
+        elif is_ps4_memv3:
+            prop_ver = "memv3_16"
         elif is_multimask:
             prop_ver = "multimask16"
         elif is_memiou:
@@ -1106,7 +1149,9 @@ def _build_distill_vos_model_impl(
             prop_ver = "mfcorr16"
         else:
             prop_ver = "corr16"
-        if is_multimask:
+        if is_ps4_memv3:
+            dec_ver = "ps4x_unc_itercorr2"
+        elif is_multimask:
             dec_ver = "multimask_unc_itercorr2"
         elif is_memiou or is_objptr or is_discmf:
             dec_ver = "unc_itercorr2"
@@ -1212,6 +1257,7 @@ def _build_distill_vos_model_impl(
         "vid_hgha_discmf_128m",
         "vid_hgha_objptr_128m",
         "vid_hgha_memiou_128m",
+        "vid_hgha_ps4_memv3_128m",
     ):
         spec_key = (
             "vid_hgha_trihybrid_128m"
@@ -1221,11 +1267,14 @@ def _build_distill_vos_model_impl(
                 "vid_hgha_discmf_128m",
                 "vid_hgha_objptr_128m",
                 "vid_hgha_memiou_128m",
+                "vid_hgha_ps4_memv3_128m",
             )
             else "vid_hhha_st_heavy_128m"
         )
         if arch_name == "vid_hhha_memv2_128m":
             prop_ver = "v2"
+        elif arch_name == "vid_hgha_ps4_memv3_128m":
+            prop_ver = "memv3_16"
         elif arch_name == "vid_hgha_memiou_128m":
             prop_ver = "memiou16"
         elif arch_name == "vid_hgha_objptr_128m":
@@ -1236,7 +1285,9 @@ def _build_distill_vos_model_impl(
             prop_ver = "mfcorr16"
         else:
             prop_ver = "corr16"
-        if arch_name in ("vid_hgha_discmf_128m", "vid_hgha_objptr_128m", "vid_hgha_memiou_128m"):
+        if arch_name == "vid_hgha_ps4_memv3_128m":
+            dec_ver = "ps4x_unc_itercorr2"
+        elif arch_name in ("vid_hgha_discmf_128m", "vid_hgha_objptr_128m", "vid_hgha_memiou_128m"):
             dec_ver = "unc_itercorr2"
         elif arch_name == "vid_hgha_mfcorr16_128m":
             dec_ver = "itercorr2"

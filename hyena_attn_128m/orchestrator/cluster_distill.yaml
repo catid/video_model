@@ -312,6 +312,13 @@ architectures:
   vid_vit5_s8_sprint_deep_memiou_128m:
     family: "Native s4+s8 HyenaND + 20-Block SPRINT-Deep (D=640, 5x H-G-A-A AsymKV) + DiscMF + ObjPtr + MemQualityHead"
     target_params_m: 128.0
+  # Wave-19 ~128M PS4x-GN Edge-Aware PixelShuffle-4x + Non-Negative MemQualityV2 + QualityRankedFIFO Architectures (#525/#530).
+  vid_vit5_s8_sprint_ps4_memv3_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A (AsymKV) + DiscMF + ObjPtr + MemQualityV2 + QualityRankedFIFO + PS4x-GN"
+    target_params_m: 128.0
+  vid_hgha_ps4_memv3_128m:
+    family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + DiscMF + ObjPtr + MemQualityV2 + QualityRankedFIFO + PS4x-GN"
+    target_params_m: 128.0
 
 # Optional built-in wave templates (external wave manifests can also be passed via --manifest).
 waves: {}

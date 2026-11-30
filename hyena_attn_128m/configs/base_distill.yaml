@@ -72,10 +72,14 @@ aux_teacher:
   vision_chunk_size: 32
   local_files_only: false
 
-# Optional Wave-18 Born-Again / Cross-Family Frozen-Champion Logit Self-Distillation (opt-in)
+# Optional Wave-18/19 Born-Again / Cross-Family / Dual-Champion Ensemble Frozen Logit Self-Distillation (opt-in)
 self_kd:
   ckpt: ""
   arch: ""
+  # Opt-in Wave-19 2nd heterogeneous frozen champion for soft-probability ensemble Self-KD ("" -> single champion)
+  ckpt2: ""
+  arch2: ""
+  ens_alpha: 0.5
   logit_weight: 0.0
   temperature: 2.0
   binary_weight: 1.0
@@ -119,6 +123,8 @@ loss:
   multimask_oracle_weight: 0.0
   multimask_iou_weight: 0.5
   multimask_iou_beta: 0.1
+  # Opt-in Wave-19 Online Hard-Frame Mining (0.0 -> disabled; detached per-frame difficulty weight clamp(1 + a*(L_f/mean - 1), 0.5, 2.5))
+  hard_frame_mine_alpha: 0.0
   # Multi-scale video Feature KD (1x1 Conv + LayerNorm projectors kept outside student weights)
   feat_weight: 1.5
   feat_schedule: cosine

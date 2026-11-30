@@ -1,0 +1,36 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_vit5_s8_sprint_ps4_memv3_128m (128.93M params)
+# Wave-19 SPRINT 2H:2G:4A (Prompt-Pinned AsymKV stride=2, 167.12 MB bb state) + DiscMFBankCorr16 +
+# ObjPtrBank (M=16) + Masked K-Object ObjCrossAttn + Non-Negative `MemQualityV2` + `QualityRankedFIFO` +
+# `PS4x-GN` Edge-Aware PixelShuffle-4x High-Res `s4->s1` Mask Decoder (`ps4_gamma=0.0`).
+# Exact 0.00e+00 Step-0 warm-startable from vid_vit5_s8_sprint_{discmf,objptr,memiou}_128m!
+# Measured on acorn (2x RTX PRO 6000 Server Ed, T=8, K=3, Muon+conv1x1, Regional Compile, all 10 gates active 0.25):
+#   384x640 (B4x2=8): 1021.4ms (7.83 c/s), 67.00GB VRAM, recomp=0, nan=0, unused=0, ddp_diff=0.00e+00 (+0.95% vs W17)
+#   448x768 (B2x2x2=8): 1694.4ms (4.72 c/s), 49.61GB VRAM, recomp=0 | 1080p stream: 7.33 FPS / 4.81GB (0B drift)
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_vit5_s8_sprint_ps4_memv3_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

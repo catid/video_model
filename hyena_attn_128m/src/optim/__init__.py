@@ -13,6 +13,12 @@ from src.optim.ema import (
     power_ema_gamma_from_sigma,
     power_ema_sigma_from_gamma,
 )
+from src.optim.ensemble_eval import (
+    EnsembleMemberSpec,
+    evaluate_ensemble_items,
+    evaluate_ensemble_manifest,
+    load_ensemble_member,
+)
 from src.optim.eval_utils import (
     assign_videos_lpt,
     decode_hflip_tta_streaming,
@@ -52,6 +58,10 @@ __all__ = [
     "fast_distill_ema_with_swa85_configs",
     "hexa_swa_ema_configs",
     "build_multi_ema_from_config",
+    "EnsembleMemberSpec",
+    "load_ensemble_member",
+    "evaluate_ensemble_items",
+    "evaluate_ensemble_manifest",
     "assign_videos_lpt",
     "decode_hflip_tta_streaming",
     "decode_multiscale_tta_streaming",

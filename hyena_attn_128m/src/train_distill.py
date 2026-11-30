@@ -1044,6 +1044,10 @@ def build_self_kd_teacher_module(
     crop_hw: Tuple[int, int],
     clip_len: int,
     device: torch.device,
+    *,
+    ckpt_key: str = "ckpt",
+    arch_key: str = "arch",
+    required: bool = True,
 ) -> Tuple[Optional[nn.Module], Optional[Dict[str, Any]]]:
     """Load an optional frozen 128M champion checkpoint for Born-Again / Cross-Family logit self-KD.
 
@@ -1053,28 +1057,30 @@ def build_self_kd_teacher_module(
     """
     if not self_kd_cfg:
         return None, None
-    ckpt_str = str(self_kd_cfg.get("ckpt", "") or "").strip()
+    ckpt_str = str(self_kd_cfg.get(ckpt_key, "") or "").strip()
     w_skd = float(self_kd_cfg.get("logit_weight", 0.0))
     if w_skd < 0.0:
         raise ValueError(f"self_kd.logit_weight must be >= 0.0, got {w_skd}")
     if w_skd == 0.0:
         return None, None
     if not ckpt_str:
-        raise ValueError(
-            f"self_kd.logit_weight={w_skd} > 0 requires a valid --self-kd-ckpt path"
-        )
+        if required:
+            raise ValueError(
+                f"self_kd.logit_weight={w_skd} > 0 requires a valid --self-kd-{ckpt_key.replace('_', '-')} path"
+            )
+        return None, None
 
     ckpt_path = Path(ckpt_str)
     if not ckpt_path.is_file():
-        raise FileNotFoundError(f"--self-kd-ckpt checkpoint not found: {ckpt_path}")
+        raise FileNotFoundError(f"--self-kd-{ckpt_key} checkpoint not found: {ckpt_path}")
 
     ckpt_obj = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    arch = str(self_kd_cfg.get("arch", "") or "").strip()
+    arch = str(self_kd_cfg.get(arch_key, "") or "").strip()
     if not arch and isinstance(ckpt_obj, dict):
         arch = str(ckpt_obj.get("arch", "") or "").strip()
     if not arch:
         raise ValueError(
-            f"Cannot infer self-KD teacher arch from {ckpt_path}; pass --self-kd-arch explicitly."
+            f"Cannot infer self-KD teacher arch from {ckpt_path}; pass --self-kd-{arch_key} explicitly."
         )
 
     inferred_ref = _infer_warmstart_ref_hw(ckpt_obj, ckpt_path=ckpt_path)
@@ -1116,6 +1122,51 @@ def build_self_kd_teacher_module(
         "params_m": round(sum(p.numel() for p in skd_model.parameters()) / 1e6, 3),
     }
     return skd_model, info
+
+
+def build_self_kd_teacher_pair(
+    self_kd_cfg: Mapping[str, Any],
+    student_m_cfg: Mapping[str, Any],
+    crop_hw: Tuple[int, int],
+    clip_len: int,
+    device: torch.device,
+) -> Tuple[
+    Optional[nn.Module],
+    Optional[Dict[str, Any]],
+    Optional[nn.Module],
+    Optional[Dict[str, Any]],
+]:
+    """Load 1 or 2 frozen heterogeneous champions for single or Wave-19 Dual-Champion Ensemble Self-KD."""
+    if not self_kd_cfg:
+        return None, None, None, None
+    ens_alpha = float(self_kd_cfg.get("ens_alpha", 0.5))
+    if (not math.isfinite(ens_alpha)) or not (0.0 <= ens_alpha <= 1.0):
+        raise ValueError(f"self_kd.ens_alpha must be finite and in [0, 1], got {ens_alpha}")
+
+    t1, info1 = build_self_kd_teacher_module(
+        self_kd_cfg=self_kd_cfg,
+        student_m_cfg=student_m_cfg,
+        crop_hw=crop_hw,
+        clip_len=clip_len,
+        device=device,
+        ckpt_key="ckpt",
+        arch_key="arch",
+        required=True,
+    )
+    if t1 is None:
+        return None, None, None, None
+
+    t2, info2 = build_self_kd_teacher_module(
+        self_kd_cfg=self_kd_cfg,
+        student_m_cfg=student_m_cfg,
+        crop_hw=crop_hw,
+        clip_len=clip_len,
+        device=device,
+        ckpt_key="ckpt2",
+        arch_key="arch2",
+        required=False,
+    )
+    return t1, info1, t2, info2
 
 
 @torch.no_grad()
@@ -1951,8 +2002,12 @@ def main() -> None:
     parser.add_argument("--multimask-oracle-weight", type=float, default=None, help="Opt-in Wave-18 SAM-2.1 Multi-Mask WTA Oracle Loss weight (default 0.0)")
     parser.add_argument("--multimask-iou-weight", type=float, default=None, help="Wave-18 all-M IoU SmoothL1 weight inside multimask loss (default 0.5)")
     parser.add_argument("--multimask-iou-beta", type=float, default=None, help="Wave-18 multimask IoU SmoothL1 beta (default 0.1)")
+    parser.add_argument("--hard-frame-mine-alpha", type=float, default=None, help="Opt-in Wave-19 Online Hard-Frame Mining strength alpha (default 0.0; detached per-frame clamp(1+a*(L_f/mean-1), 0.5, 2.5))")
     parser.add_argument("--self-kd-ckpt", type=str, default=None, help="Opt-in Wave-18 frozen 128M champion ckpt path for Born-Again / Cross-Family logit self-KD")
     parser.add_argument("--self-kd-arch", type=str, default=None, help="Optional arch override for --self-kd-ckpt (auto-read from ckpt when omitted)")
+    parser.add_argument("--self-kd-ckpt2", type=str, default=None, help="Opt-in Wave-19 2nd frozen heterogeneous champion ckpt path for Dual-Champion soft-prob ensemble self-KD")
+    parser.add_argument("--self-kd-arch2", type=str, default=None, help="Optional arch override for --self-kd-ckpt2 (auto-read from ckpt2 when omitted)")
+    parser.add_argument("--self-kd-ens-alpha", type=float, default=None, help="Wave-19 Dual-Champion ensemble blend weight for primary --self-kd-ckpt (default 0.5)")
     parser.add_argument("--self-kd-logit-weight", type=float, default=None, help="Opt-in Wave-18 frozen-champion logit self-KD weight (default 0.0)")
     parser.add_argument("--self-kd-temp", type=float, default=None, help="Wave-18 frozen-champion logit self-KD temperature (default 2.0)")
     parser.add_argument("--train-fifo-size", type=int, default=None, help="Opt-in Wave-18 training-only short spatial FIFO cap (0 = legacy max_recent_frames)")
@@ -2139,10 +2194,18 @@ def main() -> None:
         cfg["loss"]["multimask_iou_weight"] = float(args.multimask_iou_weight)
     if args.multimask_iou_beta is not None:
         cfg["loss"]["multimask_iou_beta"] = float(args.multimask_iou_beta)
+    if args.hard_frame_mine_alpha is not None:
+        cfg["loss"]["hard_frame_mine_alpha"] = float(args.hard_frame_mine_alpha)
     if args.self_kd_ckpt is not None:
         cfg["self_kd"]["ckpt"] = str(args.self_kd_ckpt)
     if args.self_kd_arch is not None:
         cfg["self_kd"]["arch"] = str(args.self_kd_arch)
+    if args.self_kd_ckpt2 is not None:
+        cfg["self_kd"]["ckpt2"] = str(args.self_kd_ckpt2)
+    if args.self_kd_arch2 is not None:
+        cfg["self_kd"]["arch2"] = str(args.self_kd_arch2)
+    if args.self_kd_ens_alpha is not None:
+        cfg["self_kd"]["ens_alpha"] = float(args.self_kd_ens_alpha)
     if args.self_kd_logit_weight is not None:
         cfg["self_kd"]["logit_weight"] = float(args.self_kd_logit_weight)
     if args.self_kd_temp is not None:
@@ -2336,6 +2399,7 @@ def main() -> None:
         teacher, teacher_dims = None, None
         aux_teacher, aux_teacher_dims = None, None
         self_kd_teacher, self_kd_info = None, None
+        self_kd_teacher2, self_kd_info2 = None, None
     else:
         teacher, teacher_dims = build_teacher_module(
             teacher_cfg,
@@ -2344,7 +2408,7 @@ def main() -> None:
             return_high_res_s8=want_teacher_s8,
         )
         aux_teacher, aux_teacher_dims = build_aux_teacher_module(aux_teacher_cfg, device=device, use_bf16=use_bf16)
-        self_kd_teacher, self_kd_info = build_self_kd_teacher_module(
+        self_kd_teacher, self_kd_info, self_kd_teacher2, self_kd_info2 = build_self_kd_teacher_pair(
             self_kd_cfg=self_kd_cfg,
             student_m_cfg=m_cfg,
             crop_hw=crop_hw,
@@ -2354,6 +2418,7 @@ def main() -> None:
     had_teacher = teacher is not None
     had_aux_teacher = aux_teacher is not None
     had_self_kd_teacher = self_kd_teacher is not None
+    had_self_kd_teacher2 = self_kd_teacher2 is not None
     teacher_model_id_str = str(teacher_cfg.get("model_id", "none")) if had_teacher else "none"
     aux_teacher_model_id_str = str(aux_teacher_cfg.get("model_id", "none")) if had_aux_teacher else "none"
     teacher_compile_mode = str(teacher_cfg.get("compile_mode", "none"))
@@ -2494,8 +2559,10 @@ def main() -> None:
     multimask_oracle_weight = float(l_cfg.get("multimask_oracle_weight", 0.0))
     multimask_iou_weight = float(l_cfg.get("multimask_iou_weight", 0.5))
     multimask_iou_beta = float(l_cfg.get("multimask_iou_beta", 0.1))
+    hard_frame_mine_alpha = float(l_cfg.get("hard_frame_mine_alpha", 0.0))
     self_kd_logit_weight = float(self_kd_cfg.get("logit_weight", 0.0)) if had_self_kd_teacher else 0.0
     self_kd_temp = float(self_kd_cfg.get("temperature", 2.0))
+    self_kd_ens_alpha = float(self_kd_cfg.get("ens_alpha", 0.5))
     train_fifo_size = int(m_cfg.get("train_fifo_size", 0) or 0)
     eval_hmm_bayes = bool(e_cfg.get("hmm_bayes", False))
     hmm_stay_prob = float(e_cfg.get("hmm_stay_prob", 0.80))
@@ -2589,8 +2656,16 @@ def main() -> None:
             w12_parts.append(f"dist_w={distractor_margin_weight:g}(m={distractor_margin:g},q={distractor_topk})")
         if multimask_oracle_weight > 0.0:
             w12_parts.append(f"mm_w={multimask_oracle_weight:g}(iou={multimask_iou_weight:g})")
+        if hard_frame_mine_alpha > 0.0:
+            w12_parts.append(f"hfm={hard_frame_mine_alpha:g}")
         if had_self_kd_teacher and self_kd_info is not None:
-            w12_parts.append(f"self_kd={self_kd_info['arch']}(w={self_kd_logit_weight:g},T={self_kd_temp:g})")
+            if had_self_kd_teacher2 and self_kd_info2 is not None:
+                w12_parts.append(
+                    f"self_kd={self_kd_info['arch']}+{self_kd_info2['arch']}"
+                    f"(a={self_kd_ens_alpha:g},w={self_kd_logit_weight:g},T={self_kd_temp:g})"
+                )
+            else:
+                w12_parts.append(f"self_kd={self_kd_info['arch']}(w={self_kd_logit_weight:g},T={self_kd_temp:g})")
         if train_fifo_size > 0:
             w12_parts.append(f"train_fifo={train_fifo_size}")
         if eff_adamw_cautious:
@@ -2684,6 +2759,7 @@ def main() -> None:
         multimask_oracle_weight=multimask_oracle_weight,
         multimask_iou_weight=multimask_iou_weight,
         multimask_iou_beta=multimask_iou_beta,
+        hard_frame_mine_alpha=hard_frame_mine_alpha,
         self_kd_logit_weight=self_kd_logit_weight,
         self_kd_temperature=self_kd_temp,
         self_kd_binary_weight=float(self_kd_cfg.get("binary_weight", 1.0)),
@@ -2692,6 +2768,7 @@ def main() -> None:
         self_kd_boundary_kernel=int(self_kd_cfg.get("boundary_kernel", 3)),
         self_kd_schedule=str(self_kd_cfg.get("schedule", "constant")),
         self_kd_min_ratio=float(self_kd_cfg.get("min_ratio", 0.0)),
+        self_kd_ens_alpha=self_kd_ens_alpha,
         feat_weight=float(l_cfg.get("feat_weight", 1.0)),
         feat_schedule=str(l_cfg.get("feat_schedule", "cosine")),
         feat_min_ratio=float(l_cfg.get("feat_min_ratio", 0.2)),
@@ -3191,11 +3268,20 @@ def main() -> None:
         )
         if any_teacher_present and not teacher_active and not logged_teacher_drop:
             logged_teacher_drop = True
+            dropped_any_skd = False
             if self_kd_teacher is not None:
                 clr_skd = getattr(self_kd_teacher, "clear_static_filter_cache", None)
                 if callable(clr_skd):
                     clr_skd()
                 self_kd_teacher = None
+                dropped_any_skd = True
+            if self_kd_teacher2 is not None:
+                clr_skd2 = getattr(self_kd_teacher2, "clear_static_filter_cache", None)
+                if callable(clr_skd2):
+                    clr_skd2()
+                self_kd_teacher2 = None
+                dropped_any_skd = True
+            if dropped_any_skd:
                 gc.collect()
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
@@ -3235,6 +3321,7 @@ def main() -> None:
                 teacher = None
                 aux_teacher = None
                 self_kd_teacher = None
+                self_kd_teacher2 = None
             gc.collect()
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -3419,6 +3506,7 @@ def main() -> None:
             teacher_out: Optional[Dict[str, torch.Tensor]] = None
             aux_teacher_out: Optional[Dict[str, torch.Tensor]] = None
             self_kd_out: Optional[Dict[str, torch.Tensor]] = None
+            self_kd_out2: Optional[Dict[str, torch.Tensor]] = None
             if teacher_active:
                 with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                     if teacher is not None:
@@ -3450,13 +3538,35 @@ def main() -> None:
                     if aux_teacher is not None:
                         aux_teacher_out = _call_aux_teacher(aux_teacher, teacher_frames)
                     if self_kd_teacher is not None and not backbone_only_step:
-                        self_kd_out = _call_self_kd_teacher(
+                        _skd1_raw = _call_self_kd_teacher(
                             self_kd_teacher=self_kd_teacher,
                             frames=teacher_frames,
                             prompt_masks=prompt_masks,
                             has_prompt=has_prompt,
                             valid_objects=valid_objects,
                         )
+                        _skd1_key = "obj_logits" if "obj_logits" in _skd1_raw else "mask_logits"
+                        self_kd_out = (
+                            {_skd1_key: _skd1_raw[_skd1_key]}
+                            if _skd1_key in _skd1_raw
+                            else _skd1_raw
+                        )
+                        del _skd1_raw
+                    if self_kd_teacher2 is not None and not backbone_only_step:
+                        _skd2_raw = _call_self_kd_teacher(
+                            self_kd_teacher=self_kd_teacher2,
+                            frames=teacher_frames,
+                            prompt_masks=prompt_masks,
+                            has_prompt=has_prompt,
+                            valid_objects=valid_objects,
+                        )
+                        _skd2_key = "obj_logits" if "obj_logits" in _skd2_raw else "mask_logits"
+                        self_kd_out2 = (
+                            {_skd2_key: _skd2_raw[_skd2_key]}
+                            if _skd2_key in _skd2_raw
+                            else _skd2_raw
+                        )
+                        del _skd2_raw
 
             sync_ctx = (
                 train_model.no_sync()
@@ -3484,6 +3594,7 @@ def main() -> None:
                     projected_student_feats=(projected_feats if teacher_active else None),
                     aux_teacher_outputs=aux_teacher_out,
                     self_kd_teacher_outputs=self_kd_out,
+                    self_kd_teacher2_outputs=self_kd_out2,
                     step=global_step,
                     progress=progress,
                     backbone_only_mode=backbone_only_step,
@@ -4200,11 +4311,16 @@ def main() -> None:
             "multimask_oracle_weight": round(multimask_oracle_weight, 4),
             "multimask_iou_weight": round(multimask_iou_weight, 4),
             "multimask_iou_beta": round(multimask_iou_beta, 4),
+            "hard_frame_mine_alpha": round(hard_frame_mine_alpha, 4),
             "self_kd_ckpt": str(self_kd_cfg.get("ckpt", "") or "") or None,
             "self_kd_arch": (self_kd_info["arch"] if self_kd_info is not None else None),
+            "self_kd_ckpt2": str(self_kd_cfg.get("ckpt2", "") or "") or None,
+            "self_kd_arch2": (self_kd_info2["arch"] if self_kd_info2 is not None else None),
+            "self_kd_ens_alpha": round(self_kd_ens_alpha, 4),
             "self_kd_logit_weight": round(self_kd_logit_weight, 4),
             "self_kd_temp": round(self_kd_temp, 4),
             "self_kd_info": self_kd_info,
+            "self_kd_info2": self_kd_info2,
             "train_fifo_size": train_fifo_size,
             "eval_hmm_bayes": eval_hmm_bayes,
             "hmm_stay_prob": round(hmm_stay_prob, 4),

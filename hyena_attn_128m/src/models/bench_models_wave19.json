@@ -1,0 +1,366 @@
+{
+  "ddp_384x640": {
+    "vid_vit5_s8_sprint_memiou_128m": {
+      "arch": "vid_vit5_s8_sprint_memiou_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "batch_size_per_gpu": 4,
+      "grad_accum": 1,
+      "train_fifo_size": 0,
+      "eff_bs": 8,
+      "params_m": 128.895,
+      "muon_params_m": 119.095,
+      "n_compiled_regions": 30,
+      "warmup_sec": 297.98,
+      "ms_per_step": 1011.8,
+      "clips_per_sec": 7.91,
+      "peak_vram_gb": 66.11,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_vit5_s8_sprint_ps4_memv3_128m": {
+      "arch": "vid_vit5_s8_sprint_ps4_memv3_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "batch_size_per_gpu": 4,
+      "grad_accum": 1,
+      "train_fifo_size": 0,
+      "eff_bs": 8,
+      "params_m": 128.929,
+      "muon_params_m": 119.095,
+      "n_compiled_regions": 30,
+      "warmup_sec": 71.41,
+      "ms_per_step": 1021.4,
+      "clips_per_sec": 7.83,
+      "peak_vram_gb": 67.0,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_hgha_memiou_128m": {
+      "arch": "vid_hgha_memiou_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "batch_size_per_gpu": 4,
+      "grad_accum": 1,
+      "train_fifo_size": 0,
+      "eff_bs": 8,
+      "params_m": 129.853,
+      "muon_params_m": 119.701,
+      "n_compiled_regions": 37,
+      "warmup_sec": 298.11,
+      "ms_per_step": 1093.3,
+      "clips_per_sec": 7.32,
+      "peak_vram_gb": 68.64,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_hgha_ps4_memv3_128m": {
+      "arch": "vid_hgha_ps4_memv3_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "batch_size_per_gpu": 4,
+      "grad_accum": 1,
+      "train_fifo_size": 0,
+      "eff_bs": 8,
+      "params_m": 129.886,
+      "muon_params_m": 119.701,
+      "n_compiled_regions": 37,
+      "warmup_sec": 82.01,
+      "ms_per_step": 1096.3,
+      "clips_per_sec": 7.3,
+      "peak_vram_gb": 69.47,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    }
+  },
+  "ddp_448x768_b2_ga2": {
+    "vid_vit5_s8_sprint_ps4_memv3_128m": {
+      "arch": "vid_vit5_s8_sprint_ps4_memv3_128m",
+      "hw": [
+        448,
+        768
+      ],
+      "batch_size_per_gpu": 2,
+      "grad_accum": 2,
+      "train_fifo_size": 0,
+      "eff_bs": 8,
+      "params_m": 128.929,
+      "muon_params_m": 119.095,
+      "n_compiled_regions": 30,
+      "warmup_sec": 301.26,
+      "ms_per_step": 1694.4,
+      "clips_per_sec": 4.72,
+      "peak_vram_gb": 49.61,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_hgha_ps4_memv3_128m": {
+      "arch": "vid_hgha_ps4_memv3_128m",
+      "hw": [
+        448,
+        768
+      ],
+      "batch_size_per_gpu": 2,
+      "grad_accum": 2,
+      "train_fifo_size": 0,
+      "eff_bs": 8,
+      "params_m": 129.886,
+      "muon_params_m": 119.701,
+      "n_compiled_regions": 37,
+      "warmup_sec": 319.04,
+      "ms_per_step": 1832.4,
+      "clips_per_sec": 4.37,
+      "peak_vram_gb": 52.41,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    }
+  },
+  "inference": {
+    "vid_vit5_s8_sprint_memiou_128m": {
+      "384x640_k1": {
+        "fps": 24.26,
+        "peak_vram_gb": 1.06,
+        "state_mb": 173.95,
+        "bb_state_mb": 167.12,
+        "mem_mb_per_obj": 6.82,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 23.9,
+        "peak_vram_gb": 1.43,
+        "state_mb": 291.57,
+        "bb_state_mb": 280.06,
+        "mem_mb_per_obj": 11.51,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "512x896_k1": {
+        "fps": 23.74,
+        "peak_vram_gb": 1.62,
+        "state_mb": 323.66,
+        "bb_state_mb": 310.93,
+        "mem_mb_per_obj": 12.73,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 10.52,
+        "peak_vram_gb": 3.56,
+        "state_mb": 502.73,
+        "bb_state_mb": 280.06,
+        "mem_mb_per_obj": 11.13,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 7.27,
+        "peak_vram_gb": 4.81,
+        "state_mb": 1460.47,
+        "bb_state_mb": 1407.08,
+        "mem_mb_per_obj": 53.39,
+        "state_drift_bytes": 0,
+        "finite": true
+      }
+    },
+    "vid_vit5_s8_sprint_ps4_memv3_128m": {
+      "384x640_k1": {
+        "fps": 24.21,
+        "peak_vram_gb": 1.06,
+        "state_mb": 173.95,
+        "bb_state_mb": 167.12,
+        "mem_mb_per_obj": 6.82,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 24.0,
+        "peak_vram_gb": 1.43,
+        "state_mb": 291.57,
+        "bb_state_mb": 280.06,
+        "mem_mb_per_obj": 11.51,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "512x896_k1": {
+        "fps": 23.8,
+        "peak_vram_gb": 1.62,
+        "state_mb": 323.66,
+        "bb_state_mb": 310.93,
+        "mem_mb_per_obj": 12.73,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 10.45,
+        "peak_vram_gb": 3.55,
+        "state_mb": 502.73,
+        "bb_state_mb": 280.06,
+        "mem_mb_per_obj": 11.13,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 7.33,
+        "peak_vram_gb": 4.81,
+        "state_mb": 1460.47,
+        "bb_state_mb": 1407.08,
+        "mem_mb_per_obj": 53.39,
+        "state_drift_bytes": 0,
+        "finite": true
+      }
+    },
+    "vid_hgha_memiou_128m": {
+      "384x640_k1": {
+        "fps": 24.28,
+        "peak_vram_gb": 1.15,
+        "state_mb": 211.9,
+        "bb_state_mb": 205.07,
+        "mem_mb_per_obj": 6.82,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 23.64,
+        "peak_vram_gb": 1.61,
+        "state_mb": 356.15,
+        "bb_state_mb": 344.64,
+        "mem_mb_per_obj": 11.51,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "512x896_k1": {
+        "fps": 23.53,
+        "peak_vram_gb": 1.85,
+        "state_mb": 395.18,
+        "bb_state_mb": 382.45,
+        "mem_mb_per_obj": 12.73,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 10.61,
+        "peak_vram_gb": 3.98,
+        "state_mb": 567.31,
+        "bb_state_mb": 344.64,
+        "mem_mb_per_obj": 11.13,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 6.82,
+        "peak_vram_gb": 5.7,
+        "state_mb": 1788.9,
+        "bb_state_mb": 1735.51,
+        "mem_mb_per_obj": 53.39,
+        "state_drift_bytes": 0,
+        "finite": true
+      }
+    },
+    "vid_hgha_ps4_memv3_128m": {
+      "384x640_k1": {
+        "fps": 23.97,
+        "peak_vram_gb": 1.17,
+        "state_mb": 211.9,
+        "bb_state_mb": 205.07,
+        "mem_mb_per_obj": 6.82,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 23.33,
+        "peak_vram_gb": 1.62,
+        "state_mb": 356.15,
+        "bb_state_mb": 344.64,
+        "mem_mb_per_obj": 11.51,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "512x896_k1": {
+        "fps": 23.39,
+        "peak_vram_gb": 1.87,
+        "state_mb": 395.18,
+        "bb_state_mb": 382.45,
+        "mem_mb_per_obj": 12.73,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 10.43,
+        "peak_vram_gb": 4.0,
+        "state_mb": 567.31,
+        "bb_state_mb": 344.64,
+        "mem_mb_per_obj": 11.13,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 6.8,
+        "peak_vram_gb": 5.7,
+        "state_mb": 1788.9,
+        "bb_state_mb": 1735.51,
+        "mem_mb_per_obj": 53.39,
+        "state_drift_bytes": 0,
+        "finite": true
+      }
+    }
+  },
+  "high_res_stress": {
+    "vid_vit5_s8_sprint_ps4_memv3_128m": {
+      "512x896_t8_k3_gc0": {
+        "peak_vram_gb": 53.82,
+        "finite": true
+      },
+      "384x640_t16_k3_gc0": {
+        "peak_vram_gb": 55.47,
+        "finite": true
+      },
+      "448x768_t16_k3_gc0": {
+        "peak_vram_gb": 78.73,
+        "finite": true
+      },
+      "512x896_t16_k3_gc1": {
+        "peak_vram_gb": 47.68,
+        "finite": true
+      }
+    },
+    "vid_hgha_ps4_memv3_128m": {
+      "512x896_t8_k3_gc0": {
+        "peak_vram_gb": 58.28,
+        "finite": true
+      },
+      "384x640_t16_k3_gc0": {
+        "peak_vram_gb": 61.36,
+        "finite": true
+      },
+      "448x768_t16_k3_gc0": {
+        "peak_vram_gb": 89.46,
+        "finite": true
+      },
+      "512x896_t16_k3_gc1": {
+        "peak_vram_gb": 54.31,
+        "finite": true
+      }
+    }
+  }
+}

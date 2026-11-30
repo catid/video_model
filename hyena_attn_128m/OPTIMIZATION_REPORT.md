@@ -568,6 +568,58 @@ Wave 18 extends the distillation, supervision, memory-training, and post-trainin
 | **3-std Mean** (`D/M/Y`) | `66.38%` | `66.94%` | **`67.09%`** | **`+0.71 pp`** | **`+0.15 pp`** |
 | **5-ds Mean** | `68.61%` | `69.24%` | **`69.35%`** | **`+0.74 pp`** | **`+0.11 pp`** |
 
+---
+
+## 14. Wave 19: Dual-Champion Cross-Architecture Ensemble Self-KD, Online Hard-Frame Mining, Zero-Train-Cost Streaming Ensemble Eval, & 5-Way Model Soup
+
+Wave 19 delivers 3 strictly opt-in, 100% Wave-18 backward-compatible upgrades (`configs/base_distill.yaml`, `src/losses/distill_loss.py`, `src/optim/__init__.py`, `src/optim/ensemble_eval.py`, `src/optim/test_wave19_distill.py`, `src/train_distill.py`):
+
+### 14.1 Implemented Features (All Opt-In, Default OFF — 100% R1–R18 Backward-Compatible)
+1. **Dual-Champion Cross-Architecture Ensemble Self-KD (`src/train_distill.py` + `src/losses/distill_loss.py`)**:
+   - Flags: `--self-kd-ckpt2 ""` (`self_kd.ckpt2`), `--self-kd-arch2 ""` (`self_kd.arch2`), `--self-kd-ens-alpha 0.5` (`self_kd.ens_alpha`).
+   - `build_self_kd_teacher_pair` loads 2 frozen heterogeneous champions (e.g., `H-G-H-A` + `SPRINT`) while independently auto-preserving each model's own persisted `ref_hw` & `window_t` (`eval()`, `requires_grad=False`, `force_eager`, `0` Dynamo graph impact, strips intermediate dicts after extracting `obj_logits` to bound VRAM).
+   - `MaskLogitKDLoss` computes **true soft-probability ensemble averaging** ($p_{\text{ens}} = \alpha p_1 + (1-\alpha) p_2$ at temperature $\tau$) with exact zero-floor `torch.special.entr` KL for BOTH binary per-object sigmoid and multi-object softmax plus averaged morphological boundary bands (`0` prompt/mid-prompt/unseen/invalid/void leakage). BOTH frozen champions drop cleanly together with `SAM-2.1` at `teacher_stop_frac` (`0` leaked teacher keys in checkpoints).
+2. **Online Hard-Frame Mining (`--hard-frame-mine-alpha 0.0` in `src/losses/distill_loss.py`)**:
+   - Strictly sync-free (zero `.item()` host-device syncs!) detached per-frame difficulty weighting $w_f = \text{clamp}(1 + \alpha (L_f / \bar{L} - 1), 0.5, 2.5)$ over valid non-prompt supervised frames on CE/Dice/BCE, with all-void & single-frame guards (`0` prompt/void leakage, bit-exact Wave-18 parity at `alpha=0.0`).
+3. **Zero-Train-Cost Cross-Architecture Streaming Ensemble Eval (`src/optim/ensemble_eval.py`)**:
+   - Standalone read-only CLI (`python -m src.optim.ensemble_eval --ckpts ... [--weights ...] [--all-5ds | --manifest ...] [--eval-tta-hflip] [--eval-hmm-bayes] [--sequential-offload] [--out-json ...]`) supporting `torchrun` LPT DDP sharding, per-ckpt `arch`/`ref_hw`/`window_t` auto-preservation, OOM-proof CPU-offload chunked probability averaging (`decode_multiscale_tta_streaming`, `<= 128 MiB` working VRAM, heterogeneous output strides), and atomic PID-tagged JSON writes.
+
+### 14.2 Isolated Wave-19 Blackwell GPU Verification (`work` + `cashew`, Joint `wave19_arch` + `wave19_distill`)
+- **Full Wave 1–19 Blackwell GPU Pytest (`work` GPU 0, `src/optim/test_distill_stack.py` + `test_wave12..19_distill.py`)**: **`124 passed, 0 skipped, 0 failed` (`112.79s`)** (includes all `8` Wave-19 unit & real E2E CLI tests in `src/optim/test_wave19_distill.py`).
+- **2-GPU `cashew` DDP Regional-Compile Benchmarks (`384×640, T=8, K=2, bs=2×1`, Muon+conv1x1, isolated fresh subprocesses, `/home/catid/distill_vos_env/wave19_staging/distill/bench/{sprint,hgha}_ps4_*.json`)**:
+
+| Model (`~128M`) | Config | `ms/step` | Overhead | Peak VRAM | Steady Recompiles | NaNs | DDP Max Param Diff | Active Losses |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `vid_vit5_s8_sprint_ps4_memv3_128m` | OFF (`hfm=0, W17=0`) | `638.91 ms` | — | `29.23G` | `0` | `0` | `0.00e+00` | — |
+| `vid_vit5_s8_sprint_ps4_memv3_128m` | **ON (`hfm=0.50` + all 4 W17)** | **`643.76 ms`** | **`+0.76%`** | `29.88G` | **`0`** | **`0`** | **`0.00e+00`** | `iou=0.2266, occ=0.0723, dist=0.2554` |
+| `vid_hgha_ps4_memv3_128m` | OFF (`hfm=0, W17=0`) | `679.69 ms` | — | `30.73G` | `0` | `0` | `0.00e+00` | — |
+| `vid_hgha_ps4_memv3_128m` | **ON (`hfm=0.50` + all 4 W17)** | **`745.23 ms`** | `+9.64%` | `31.60G` | **`0`** | **`0`** | **`0.00e+00`** | `iou=0.1867, occ=0.0728, dist=0.2794` |
+
+- **2-GPU `cashew` Real End-to-End `src.train_distill` Dual-Champion Cross-Arch Ensemble Self-KD Benchmark (`vid_vit5_s8_sprint_ps4_memv3_128m`, `bs=4×1` `eff_bs=8`, `384×640`, real `train_distill_v2_clips.json`, real offline `SAM-2.1 features_only`, `stop=0.50`, `hfm=0.50`, `hexa_swa`; `dual_skd_e2e_report.json`)**:
+  - **Baseline (NO Self-KD)**: S1 median `1150.0 ms/step` (`6.96 c/s`), S2 median `1040.0 ms/step` (`7.69 c/s`), **`72.86G` VRAM**, `0` NaN, `0` steady recompiles.
+  - **Dual-Champion Cross-Arch Ensemble Self-KD ON** (`r17_hgha_memiou_srv` `vid_hgha_memiou_128m` `129.853M` + `r15_vit5_s8_sprint_discmf_srv` `vid_vit5_s8_sprint_discmf_128m` `128.088M`, `ens_alpha=0.50, w=0.50, T=2.0`, both `ref_hw=[384,640]` auto-preserved):
+    - S1 median `2050.0 ms/step` (`+78.26%` eager dual-teacher forward); **S2 median `1030.0 ms/step` (`-0.96%` / `~0%` overhead once dropped!)**.
+    - **Peak VRAM: `75.69G` (`+2.83G` for TWO frozen 128M champions!)** — fits full `bs=4×1` (`eff_bs=8`) cleanly on 96G Blackwell (`>20G` headroom).
+    - Clean triple-teacher drop @ `step=9 (0.500)`: S1 `loss_self_kd ∈ [1.496, 2.774]`, `loss_feat ∈ [1.692, 1.990]` → S2 both exact `0.0000` (`loss_iou ≥ 0.220`, `loss_occ ≥ 0.020`, `loss_dist ≥ 0.249` alive); `0` NaN, `0` steady recompiles.
+    - `last.ckpt` verified CPU `strict=True` pure-student (`ref_hw=[384,640]`, `window_t=8`, `0` non-finite, `0` leaked teacher/self-KD/projector keys).
+
+### 14.3 Cross-Architecture Streaming Ensemble (`cashew` 2G) & 5-Way Uniform Model Soup (`work` 2G)
+- **Zero-Train-Cost 50/50 Cross-Architecture Streaming Ensemble (`cashew` 2G, `ensemble_eval.py`, `cashew_ens_{davis17,mose_dev}.json`)**:
+  - Parents (`45m 2G`): `r17_hgha_memiou_srv` (`vid_hgha_memiou_128m`, `68.02%` D `flk=0.0845` / `50.72%` M `flk=0.1695`) + `r15_vit5_s8_sprint_discmf_srv` (`vid_vit5_s8_sprint_discmf_128m`, `67.78%` D `flk=0.0969` / `50.90%` M `flk=0.1808`).
+  - **50/50 Cross-Arch Ensemble**: **`68.65%` DAVIS (`+0.63 pp` over best single parent!, `flk=0.0879`, `15.9 fps`)** | **`51.62%` MOSE (`+0.72 pp` over best single parent!, `flk=0.1756`, `15.7 fps`)** — confirms strong complementary diversity between `H-G-H-A` and `SPRINT`!
+- **5-Way Uniform Model Soup (`r14 + r15 + r16 + r17 + r18`, `0.20` each, `0%` extra train/infer cost, `work` 2G, evaluated via `ensemble_eval.py --all-5ds`, `soup5_r14_r15_r16_r17_r18_5ds.json`)**:
+
+| Dataset | `r17` (`#1` 2G Single) | 4-Way Soup (`r14..r17`) | **5-Way Uniform Soup (`r14..r18`)** | **Delta vs `#1` 2G (`r17`)** | **Delta vs 4-Way Soup** |
+|---|---:|---:|---:|---:|---:|
+| `davis17` | `70.66%` | `71.04%` | **`70.98%`** (`flk=0.0841`) | **`+0.32 pp`** | `-0.06 pp` |
+| `mose_dev` | `52.56%` | `53.40%` | **`53.46%`** (`flk=0.1814`) | **`+0.90 pp`** | **`+0.06 pp`** |
+| `ytvos19_dev` | `75.91%` | `76.84%` | **`77.01%`** (`flk=0.0836`) | **`+1.10 pp`** | **`+0.17 pp`** |
+| `autolabel` | `72.02%` | `73.05%` | **`73.04%`** (`flk=0.1000`) | **`+1.02 pp`** | `-0.01 pp` |
+| `autolabel_v2` | `71.87%` | `72.42%` | **`72.42%`** (`flk=0.1260`) | **`+0.55 pp`** | `+0.00 pp` |
+| **3-std Mean** (`D/M/Y`) | `66.38%` | `67.09%` | **`67.15%`** | **`+0.77 pp`** | **`+0.06 pp`** |
+| **5-ds Mean** | `68.61%` | `69.35%` | **`69.38%`** | **`+0.77 pp`** | **`+0.03 pp`** |
+
+
 
 
 

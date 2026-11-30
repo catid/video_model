@@ -171,6 +171,42 @@ class BootstrappedCrossEntropyLoss(nn.Module):
         topk_valid = torch.gather(valid_flat.float(), 1, topk_idx)
         return (topk_vals * topk_valid).sum() / topk_valid.sum().clamp_min(1.0)
 
+    def forward_per_frame(
+        self,
+        logits: torch.Tensor,
+        target: torch.Tensor,
+        top_p: Optional[float] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return per-frame `(weighted_loss_sum, valid_pixel_count)` of shape `[N]` for hard-frame mining."""
+        logits_fp32 = logits.float()
+        target_long = target.long()
+        if logits_fp32.shape[0] == 0:
+            z = logits_fp32.new_zeros((0,), dtype=torch.float32)
+            return z, z
+
+        logits_safe = torch.where(
+            torch.isfinite(logits_fp32),
+            logits_fp32,
+            torch.full_like(logits_fp32, NEG_INF_LOGIT),
+        )
+        per_pixel = F.cross_entropy(
+            logits_safe, target_long, ignore_index=self.ignore_index, reduction="none"
+        )
+        valid_pix = target_long != self.ignore_index
+        n = per_pixel.shape[0]
+        flat = per_pixel.reshape(n, -1)
+        valid_flat = valid_pix.reshape(n, -1).float()
+        hw = flat.shape[1]
+
+        p = self.top_p if top_p is None else float(top_p)
+        if p >= 1.0:
+            return (flat * valid_flat).sum(dim=1), valid_flat.sum(dim=1)
+
+        k = max(min(int(round(hw * p)), hw), min(self.min_pixels, hw))
+        topk_vals, topk_idx = torch.topk(flat, k=k, dim=1, sorted=False)
+        topk_valid = torch.gather(valid_flat, 1, topk_idx)
+        return (topk_vals * topk_valid).sum(dim=1), topk_valid.sum(dim=1)
+
 
 class SoftDiceLoss(nn.Module):
     """Per-object Soft Dice Loss in FP32 with valid-object & valid-pixel masking."""
@@ -178,6 +214,28 @@ class SoftDiceLoss(nn.Module):
     def __init__(self, smooth: float = 1.0) -> None:
         super().__init__()
         self.smooth = float(smooth)
+
+    def forward_per_object(
+        self,
+        probs: torch.Tensor,
+        target_binary: torch.Tensor,
+        valid_pixels: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Return per-(frame, object) Soft Dice loss tensor of shape `[N, K]`."""
+        p = probs.float().clamp(0.0, 1.0)
+        y = target_binary.float()
+        if p.shape[0] == 0 or p.shape[1] == 0:
+            return p.new_zeros((p.shape[0], p.shape[1]), dtype=torch.float32)
+
+        if valid_pixels is not None:
+            vp = valid_pixels.to(dtype=torch.float32, device=p.device)
+            p = p * vp
+            y = y * vp
+
+        inter = (p * y).sum(dim=(-2, -1))
+        denom = p.sum(dim=(-2, -1)) + y.sum(dim=(-2, -1))
+        dice = (2.0 * inter + self.smooth) / (denom + self.smooth)
+        return 1.0 - dice
 
     def forward(
         self,
@@ -191,15 +249,7 @@ class SoftDiceLoss(nn.Module):
         if p.shape[0] == 0 or p.shape[1] == 0:
             return p.sum() * 0.0
 
-        if valid_pixels is not None:
-            vp = valid_pixels.to(dtype=torch.float32, device=p.device)
-            p = p * vp
-            y = y * vp
-
-        inter = (p * y).sum(dim=(-2, -1))
-        denom = p.sum(dim=(-2, -1)) + y.sum(dim=(-2, -1))
-        dice = (2.0 * inter + self.smooth) / (denom + self.smooth)
-        loss_nk = 1.0 - dice
+        loss_nk = self.forward_per_object(p, y, valid_pixels=valid_pixels)
 
         if valid_mask is not None:
             vm = valid_mask.to(dtype=torch.float32, device=loss_nk.device)
@@ -306,6 +356,7 @@ class HardVOSLoss(nn.Module):
         multimask_oracle_weight: float = 0.0,
         multimask_iou_weight: float = 0.5,
         multimask_iou_beta: float = 0.1,
+        hard_frame_mine_alpha: float = 0.0,
     ) -> None:
         super().__init__()
         if float(empty_max_logit_weight) < 0.0:
@@ -366,6 +417,10 @@ class HardVOSLoss(nn.Module):
             raise ValueError(
                 f"multimask_iou_beta must be > 0.0, got {multimask_iou_beta}"
             )
+        if not math.isfinite(float(hard_frame_mine_alpha)) or float(hard_frame_mine_alpha) < 0.0:
+            raise ValueError(
+                f"hard_frame_mine_alpha must be finite and >= 0.0, got {hard_frame_mine_alpha}"
+            )
         self.ce_weight = float(ce_weight)
         self.dice_weight = float(dice_weight)
         self.bce_weight = float(bce_weight)
@@ -392,6 +447,7 @@ class HardVOSLoss(nn.Module):
         self.multimask_oracle_weight = float(multimask_oracle_weight)
         self.multimask_iou_weight = float(multimask_iou_weight)
         self.multimask_iou_beta = float(multimask_iou_beta)
+        self.hard_frame_mine_alpha = float(hard_frame_mine_alpha)
 
         self.ce_loss = BootstrappedCrossEntropyLoss(top_p=bootstrapped_top_p)
         self.dice_loss = SoftDiceLoss(smooth=1.0)
@@ -484,9 +540,6 @@ class HardVOSLoss(nn.Module):
         )
         logits_sup = torch.cat([logits_flat[:, :1], logits_fg_sup], dim=1)
 
-        # 1. Bootstrapped Multi-Object CE
-        loss_ce = self.ce_loss(logits_sup, target_ce, top_p=top_p)
-
         # Shared valid-pixel / per-object visibility statistics & optional small-object boost
         vp_f = valid_pix_4d.float()
         vm = active_obj_flat.float()
@@ -499,6 +552,7 @@ class HardVOSLoss(nn.Module):
             or self.occ_head_weight > 0.0
             or self.distractor_margin_weight > 0.0
             or self.multimask_oracle_weight > 0.0
+            or self.hard_frame_mine_alpha > 0.0
         )
         if need_area_stats:
             valid_pix_count = vp_f.sum(dim=(-2, -1))  # [N_sup, 1]
@@ -515,22 +569,52 @@ class HardVOSLoss(nn.Module):
             vm_w = vm
             dice_valid_mask = active_obj_flat
 
-        # 2. Per-Object Soft Dice (optionally small-object weighted)
+        # 1–3. Bootstrapped Multi-Object CE + Per-Object Soft Dice + Binary BCE
+        # (Optionally weighted per supervised frame by Wave-19 Online Hard-Frame Mining.)
         logits_safe = torch.where(
             torch.isfinite(logits_sup),
             logits_sup,
             torch.full_like(logits_sup, NEG_INF_LOGIT),
         )
         probs_fg = F.softmax(logits_safe, dim=1)[:, 1:]
-        loss_dice = self.dice_loss(
-            probs_fg, target_bin, valid_mask=dice_valid_mask, valid_pixels=valid_pix_4d
-        )
-
-        # 3. Per-Object Binary Cross-Entropy on raw obj_logits (optionally small-object weighted)
         obj_logits_safe = obj_logits_flat.clamp(-30.0, 30.0)
         bce_pix = F.binary_cross_entropy_with_logits(obj_logits_safe, target_bin, reduction="none")
         bce_map = (bce_pix * vp_f).sum(dim=(-2, -1)) / vp_f.sum(dim=(-2, -1)).clamp_min(1.0)
-        loss_bce = (bce_map * vm_w).sum() / vm_w.sum().clamp_min(1.0)
+
+        if self.hard_frame_mine_alpha > 0.0:
+            ce_num_f, ce_den_f = self.ce_loss.forward_per_frame(logits_sup, target_ce, top_p=top_p)
+            dice_nk = self.dice_loss.forward_per_object(probs_fg, target_bin, valid_pixels=valid_pix_4d)
+            with torch.no_grad():
+                ce_f = ce_num_f / ce_den_f.clamp_min(1.0)
+                vm_f_sum = vm_w.sum(dim=1).clamp_min(1.0)
+                dice_f = (dice_nk * vm_w).sum(dim=1) / vm_f_sum
+                bce_f = (bce_map * vm_w).sum(dim=1) / vm_f_sum
+                loss_f = (
+                    self.ce_weight * ce_f
+                    + self.dice_weight * dice_f
+                    + self.bce_weight * bce_f
+                )  # [N_sup], strictly detached
+                valid_f_flt = (
+                    (valid_pix_count.squeeze(1) >= 1.0) & (vm.sum(dim=1) >= 0.5)
+                ).float()
+                n_valid_f = valid_f_flt.sum()
+                mean_loss = (loss_f * valid_f_flt).sum() / n_valid_f.clamp_min(1.0)
+                active_mining = (n_valid_f >= 1.5) & (mean_loss > 1e-8)
+                ratio = loss_f / mean_loss.clamp_min(1e-8)
+                w_raw = (1.0 + self.hard_frame_mine_alpha * (ratio - 1.0)).clamp(0.5, 2.5)
+                w_frame = torch.where(active_mining, w_raw, torch.ones_like(w_raw)) * valid_f_flt
+
+            loss_ce = (ce_num_f * w_frame).sum() / (ce_den_f * w_frame).sum().clamp_min(1.0)
+            vm_wf = vm_w * w_frame.unsqueeze(1)
+            vm_wf_denom = vm_wf.sum().clamp_min(1.0)
+            loss_dice = (dice_nk * vm_wf).sum() / vm_wf_denom
+            loss_bce = (bce_map * vm_wf).sum() / vm_wf_denom
+        else:
+            loss_ce = self.ce_loss(logits_sup, target_ce, top_p=top_p)
+            loss_dice = self.dice_loss(
+                probs_fg, target_bin, valid_mask=dice_valid_mask, valid_pixels=valid_pix_4d
+            )
+            loss_bce = (bce_map * vm_w).sum() / vm_w.sum().clamp_min(1.0)
 
         # 3b. Opt-in Empty-Frame Max-Logit Calibration (suppresses absent-frame false-positive peaks)
         # Strictly targets active supervised absent object-frames, excludes void/prompt pixels,
@@ -1258,11 +1342,18 @@ class MaskLogitKDLoss(nn.Module):
         has_prompt: torch.Tensor,
         valid_objects: Optional[torch.Tensor] = None,
         target_masks: Optional[torch.Tensor] = None,
+        teacher2_obj_logits: Optional[torch.Tensor] = None,
+        ensemble_alpha: float = 0.5,
     ) -> Dict[str, torch.Tensor]:
         s_obj = student_obj_logits.float()            # [B, T, K, H, W]
         t_obj = teacher_obj_logits.detach().float()   # [B, T, K, Ht, Wt]
         b, t, k, h, w = s_obj.shape
         device = s_obj.device
+
+        use_ens = teacher2_obj_logits is not None
+        ens_a = float(ensemble_alpha)
+        if use_ens and (not math.isfinite(ens_a) or not (0.0 <= ens_a <= 1.0)):
+            raise ValueError(f"ensemble_alpha must be finite and in [0, 1], got {ensemble_alpha}")
 
         _seen, _sup, bt_mask, active_obj_flat, _tflat, _rbin, ignore_pix = _compute_supervision_masks(
             target_masks=target_masks,
@@ -1290,6 +1381,16 @@ class MaskLogitKDLoss(nn.Module):
         if (ht, wt) != (h, w):
             t_flat = F.interpolate(t_flat, size=(h, w), mode="bilinear", align_corners=False)
 
+        t2_safe: Optional[torch.Tensor] = None
+        if use_ens:
+            assert teacher2_obj_logits is not None
+            t2_obj = teacher2_obj_logits.detach().float()
+            _, _, _, ht2, wt2 = t2_obj.shape
+            t2_flat = t2_obj.reshape(b * t, k, ht2, wt2)[bt_mask]
+            if (ht2, wt2) != (h, w):
+                t2_flat = F.interpolate(t2_flat, size=(h, w), mode="bilinear", align_corners=False)
+            t2_safe = t2_flat.clamp(-30.0, 30.0)
+
         s_safe = s_flat.clamp(-30.0, 30.0)
         t_safe = t_flat.clamp(-30.0, 30.0)
         tau = self.temperature
@@ -1302,7 +1403,10 @@ class MaskLogitKDLoss(nn.Module):
         # Optional morphological boundary weights from teacher probabilities
         if self.boundary_alpha > 0.0:
             with torch.no_grad():
-                p_t_raw = torch.sigmoid(t_safe)
+                if t2_safe is not None:
+                    p_t_raw = ens_a * torch.sigmoid(t_safe) + (1.0 - ens_a) * torch.sigmoid(t2_safe)
+                else:
+                    p_t_raw = torch.sigmoid(t_safe)
                 edge_nk = self._compute_boundary_edge(p_t_raw)  # [N_sup, K, H, W]
             w_bin_pix = (1.0 + self.boundary_alpha * edge_nk) * valid_pix_4d
             edge_mc = edge_nk.masked_fill(~active_4d, 0.0).max(dim=1).values
@@ -1316,8 +1420,14 @@ class MaskLogitKDLoss(nn.Module):
         if self.binary_weight > 0.0:
             s_scaled = s_safe / tau
             t_scaled = t_safe / tau
-            p_t = torch.sigmoid(t_scaled).detach()
-            h_t = F.binary_cross_entropy_with_logits(t_scaled, p_t, reduction="none").detach()
+            if t2_safe is not None:
+                p_t = (
+                    ens_a * torch.sigmoid(t_scaled) + (1.0 - ens_a) * torch.sigmoid(t2_safe / tau)
+                ).detach()
+                h_t = (torch.special.entr(p_t) + torch.special.entr(1.0 - p_t)).detach()
+            else:
+                p_t = torch.sigmoid(t_scaled).detach()
+                h_t = F.binary_cross_entropy_with_logits(t_scaled, p_t, reduction="none").detach()
             bce_st = F.binary_cross_entropy_with_logits(s_scaled, p_t, reduction="none")
             kl_bin = tau2 * (bce_st - h_t)  # [N_sup, K, H, W], >= 0, exact 0 when s == t
             per_obj = (kl_bin * w_bin_pix).sum(dim=(-2, -1)) / w_bin_pix.sum(dim=(-2, -1)).clamp_min(1.0)
@@ -1335,9 +1445,21 @@ class MaskLogitKDLoss(nn.Module):
             t_mc = torch.cat([zeros_bg, t_fg], dim=1)
 
             log_p_s = F.log_softmax(s_mc, dim=1)
-            log_p_t = F.log_softmax(t_mc, dim=1).detach()
-            p_t_mc = log_p_t.exp()
-            kl_mc = tau2 * (p_t_mc * (log_p_t - log_p_s)).sum(dim=1)  # [N_sup, H, W]
+            if t2_safe is not None:
+                t2_fg = torch.where(active_4d, t2_safe / tau, neg)
+                t2_mc = torch.cat([zeros_bg, t2_fg], dim=1)
+                p_t_mc = (
+                    ens_a * F.softmax(t_mc, dim=1) + (1.0 - ens_a) * F.softmax(t2_mc, dim=1)
+                ).detach()
+                ce_st_mc = -torch.where(
+                    p_t_mc > 0.0, p_t_mc * log_p_s, torch.zeros_like(log_p_s)
+                ).sum(dim=1)
+                h_t_mc = torch.special.entr(p_t_mc).sum(dim=1).detach()
+                kl_mc = tau2 * (ce_st_mc - h_t_mc)  # [N_sup, H, W]
+            else:
+                log_p_t = F.log_softmax(t_mc, dim=1).detach()
+                p_t_mc = log_p_t.exp()
+                kl_mc = tau2 * (p_t_mc * (log_p_t - log_p_s)).sum(dim=1)  # [N_sup, H, W]
             loss_mc = (kl_mc * w_mc_pix).sum() / w_mc_pix.sum().clamp_min(1.0)
 
         total = self.binary_weight * loss_bin + self.multiclass_weight * loss_mc
@@ -1550,6 +1672,7 @@ class DistillVOSLoss(nn.Module):
         multimask_oracle_weight: float = 0.0,
         multimask_iou_weight: float = 0.5,
         multimask_iou_beta: float = 0.1,
+        hard_frame_mine_alpha: float = 0.0,
         # Feature KD weights & schedule
         feat_weight: float = 1.0,
         feat_schedule: str = "cosine",
@@ -1609,7 +1732,7 @@ class DistillVOSLoss(nn.Module):
         mem_stage_use_scene_mem_feat: bool = True,
         mem_stage_affinity_weight: Optional[float] = None,
         mem_stage_aux_feat_weight: Optional[float] = None,
-        # Optional Wave-18 Born-Again / Cross-Family Frozen-Champion Logit Self-Distillation
+        # Optional Wave-18/19 Born-Again / Cross-Family / Dual-Champion Ensemble Frozen Logit Self-Distillation
         self_kd_logit_weight: float = 0.0,
         self_kd_temperature: float = 2.0,
         self_kd_binary_weight: float = 1.0,
@@ -1618,6 +1741,7 @@ class DistillVOSLoss(nn.Module):
         self_kd_boundary_kernel: int = 3,
         self_kd_schedule: str = "constant",
         self_kd_min_ratio: float = 0.0,
+        self_kd_ens_alpha: float = 0.5,
     ) -> None:
         super().__init__()
         if not (0.0 <= stage1_frac < 1.0):
@@ -1668,9 +1792,12 @@ class DistillVOSLoss(nn.Module):
         )
         if float(self_kd_logit_weight) < 0.0:
             raise ValueError(f"self_kd_logit_weight must be >= 0.0, got {self_kd_logit_weight}")
+        if not math.isfinite(float(self_kd_ens_alpha)) or not (0.0 <= float(self_kd_ens_alpha) <= 1.0):
+            raise ValueError(f"self_kd_ens_alpha must be finite and in [0, 1], got {self_kd_ens_alpha}")
         self.self_kd_logit_weight = float(self_kd_logit_weight)
         self.self_kd_schedule = str(self_kd_schedule).lower()
         self.self_kd_min_ratio = float(self_kd_min_ratio)
+        self.self_kd_ens_alpha = float(self_kd_ens_alpha)
 
         for sched_name, sched_val in (
             ("feat_schedule", self.feat_schedule),
@@ -1731,6 +1858,7 @@ class DistillVOSLoss(nn.Module):
             multimask_oracle_weight=multimask_oracle_weight,
             multimask_iou_weight=multimask_iou_weight,
             multimask_iou_beta=multimask_iou_beta,
+            hard_frame_mine_alpha=hard_frame_mine_alpha,
         )
         self.feature_kd = MultiScaleFeatureKDLoss(
             scale_weights=feat_scale_weights,
@@ -1960,6 +2088,7 @@ class DistillVOSLoss(nn.Module):
         projected_aux_feats: Optional[Mapping[str, torch.Tensor]] = None,
         projected_s8_feats: Optional[Mapping[str, torch.Tensor]] = None,
         self_kd_teacher_outputs: Optional[Mapping[str, torch.Tensor]] = None,
+        self_kd_teacher2_outputs: Optional[Mapping[str, torch.Tensor]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Compute total video distillation loss and full metric breakdown."""
         st = self.current_stage_state(progress)
@@ -2181,12 +2310,17 @@ class DistillVOSLoss(nn.Module):
             out["loss_logit_bin"] = lkd_res["loss_logit_bin"]
             out["loss_logit_mc"] = lkd_res["loss_logit_mc"]
 
-        # 3b. Optional Wave-18 Born-Again / Cross-Family Frozen-Champion Logit Self-Distillation
+        # 3b. Optional Wave-18/19 Born-Again / Cross-Family / Dual-Champion Ensemble Frozen Logit Self-Distillation
         self_kd_mask_logits: Optional[torch.Tensor] = None
         if self_kd_teacher_outputs is not None:
             self_kd_mask_logits = self_kd_teacher_outputs.get("obj_logits")
             if self_kd_mask_logits is None:
                 self_kd_mask_logits = self_kd_teacher_outputs.get("mask_logits")
+        self_kd_mask_logits2: Optional[torch.Tensor] = None
+        if self_kd_teacher2_outputs is not None:
+            self_kd_mask_logits2 = self_kd_teacher2_outputs.get("obj_logits")
+            if self_kd_mask_logits2 is None:
+                self_kd_mask_logits2 = self_kd_teacher2_outputs.get("mask_logits")
         if (
             not backbone_only_mode
             and self_kd_mask_logits is not None
@@ -2201,6 +2335,8 @@ class DistillVOSLoss(nn.Module):
                 has_prompt=has_prompt,
                 valid_objects=valid_objects,
                 target_masks=target_masks,
+                teacher2_obj_logits=self_kd_mask_logits2,
+                ensemble_alpha=self.self_kd_ens_alpha,
             )
             total = total + w_self_kd_logit * skd_res["loss_logit_kd"]
             out["loss_self_kd"] = skd_res["loss_logit_kd"].detach()
