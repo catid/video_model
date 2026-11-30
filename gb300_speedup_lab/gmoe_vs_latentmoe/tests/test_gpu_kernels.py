@@ -271,6 +271,22 @@ def test_gate_zero_huge_dy_no_nan(act, backend):
     y.backward(torch.full_like(y, 2.0 ** 100))
     assert torch.isfinite(ts[0].grad).all() and (ts[0].grad == 0).all()
     assert torch.isfinite(ts[2].grad).all() and (ts[2].grad == 0).all()
+    assert torch.isfinite(ts[3].grad).all() and (ts[3].grad == 0).all()  # dW2: gate=0 rows dropped (Astra #1174)
+
+
+@pytest.mark.parametrize("act", [0, 1])
+def test_zero_activation_huge_dy_no_nan(act, backend):
+    """x=0 -> A=0 with dY@W2 = inf: every zero-factor product is exact 0 (Astra #1174 delegated P1)."""
+    x, idx, gate, w1, w2 = _problem(64, 64, 64, 64, 8, 2, torch.bfloat16, act=act)
+    x = torch.zeros_like(x)
+    gate = gate + 0.1
+    w2 = (w2 * 2.0 ** 60).to(torch.bfloat16)
+    ts = [t.detach().clone().requires_grad_() for t in (x, gate, w1, w2)]
+    y = expert_ffn(ts[0], idx, ts[1], ts[2], ts[3], act)
+    assert (y == 0).all()
+    y.backward(torch.full_like(y, 2.0 ** 80))
+    for i in range(4):
+        assert torch.isfinite(ts[i].grad).all() and (ts[i].grad == 0).all(), i
 
 
 def test_tile_map_partial_route_all_slots_defined(backend):

@@ -41,9 +41,11 @@ class ModelConfig:
     bias_rate: float = 1e-3          # aux-loss-free bias update rate
     bias_clip_rel: float = 0.0       # >0: clamp |bias| <= bias_clip_rel / experts_per_router (diagnostic)
     bias_mode: str = "sign"          # sign | prop (proportional on load fractions; scale-free)
+    routed_scale: float = 1.0        # LongCat-Flash Eq. 4 gamma on routed gates (e.g. N/k); 1.0 = off
     gmoe_forward_scale: bool = True
     gmoe_norm_mode: str = "global"   # global (paper) | per_group (diagnostic)
     gmoe_norm_affine: bool = True    # learnable inner-RMSNorm gain (paper unspecified); False = frozen gamma=1
+    gmoe_router_input: str = "proj"  # proj (paper: routers read z~_g) | x (diagnostic: sqrt(G)*RMSNorm(x_g))
     init_std: float = 0.02
     tie_embeddings: bool = False
     shared_gate: bool = False
@@ -124,7 +126,7 @@ def build_ffn(cfg: ModelConfig, layer: int) -> nn.Module:
     if cfg.moe == "gmoe":
         return GroupedMoE(cfg.d_model, cfg.groups, cfg.num_experts, aux_coef_base=cfg.aux_coef,
                           forward_scale=cfg.gmoe_forward_scale, norm_mode=cfg.gmoe_norm_mode,
-                          norm_affine=cfg.gmoe_norm_affine, **common)
+                          norm_affine=cfg.gmoe_norm_affine, router_input=cfg.gmoe_router_input, **common)
     raise ValueError(cfg.moe)
 
 
@@ -170,10 +172,13 @@ class GPT(nn.Module):
     def _apply_bias_clip(self):
         if self.cfg.bias_mode not in ("sign", "prop"):
             raise ValueError(f"bias_mode must be 'sign' or 'prop', got {self.cfg.bias_mode!r}")
+        if not (self.cfg.routed_scale > 0 and math.isfinite(self.cfg.routed_scale)):
+            raise ValueError(f"routed_scale must be a positive finite float, got {self.cfg.routed_scale!r}")
         for m in self.moe_layers():
             n = m.n if isinstance(m, GroupedMoE) else m.num_experts
             m.bias_clip = self.cfg.bias_clip_rel / n if self.cfg.bias_clip_rel > 0 else 0.0
             m.bias_mode = self.cfg.bias_mode
+            m.routed_scale = float(self.cfg.routed_scale)
 
     def moe_layers(self):
         return [b.ffn for b in self.blocks if isinstance(b.ffn, (LatentMoE, GroupedMoE))]

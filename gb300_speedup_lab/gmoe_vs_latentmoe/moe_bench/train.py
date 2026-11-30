@@ -50,20 +50,23 @@ def is_router_param(name: str) -> bool:
     return name.endswith("router.weight") or name.endswith("router_w")
 
 
-def param_groups(model, wd, router_wd=None, router_lr_mult=1.0):
+def param_groups(model, wd, router_wd=None, router_lr_mult=1.0, router_eps=None):
     """AdamW groups. Routers get their own group (weight decay `router_wd`, LR x `router_lr_mult`).
     router_wd=None keeps the legacy behaviour (routers decayed like every other matrix)."""
     decay, no_decay, router = [], [], []
     for n, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if is_router_param(n) and (router_wd is not None or router_lr_mult != 1.0):
+        if is_router_param(n) and (router_wd is not None or router_lr_mult != 1.0 or router_eps is not None):
             router.append(p)
         else:
             (decay if p.ndim >= 2 and "emb" not in n else no_decay).append(p)
     groups = [dict(params=decay, weight_decay=wd, lr_mult=1.0), dict(params=no_decay, weight_decay=0.0, lr_mult=1.0)]
     if router:
-        groups.append(dict(params=router, weight_decay=wd if router_wd is None else router_wd, lr_mult=router_lr_mult))
+        rg = dict(params=router, weight_decay=wd if router_wd is None else router_wd, lr_mult=router_lr_mult)
+        if router_eps is not None:
+            rg["eps"] = router_eps
+        groups.append(rg)
     return groups
 
 
@@ -133,6 +136,8 @@ def main(argv=None):
     ap.add_argument("--wd", type=float, default=0.1)
     ap.add_argument("--router-wd", type=float, default=None, help="weight decay for router weights (default: --wd)")
     ap.add_argument("--router-lr-mult", type=float, default=1.0, help="router LR multiplier (e.g. sqrt(G))")
+    ap.add_argument("--adam-eps", type=float, default=1e-8, help="AdamW eps (GMoE / LongCat-Flash papers: 1e-16)")
+    ap.add_argument("--router-eps", type=float, default=None, help="AdamW eps override for router weights")
     ap.add_argument("--warmup-frac", type=float, default=0.05)
     ap.add_argument("--decay-frac", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=0)
@@ -172,8 +177,8 @@ def main(argv=None):
     if ddp:
         model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[torch.cuda.current_device()],
                                                     broadcast_buffers=False)  # route_bias kept in sync via all-reduced counts
-    opt = torch.optim.AdamW(param_groups(raw, a.wd, a.router_wd, a.router_lr_mult), lr=a.lr, betas=(0.9, 0.95),
-                            eps=1e-8, fused=True)
+    opt = torch.optim.AdamW(param_groups(raw, a.wd, a.router_wd, a.router_lr_mult, a.router_eps), lr=a.lr,
+                            betas=(0.9, 0.95), eps=a.adam_eps, fused=True)
 
     train = TokenStream(a.data_dir, "train", a.shards, cfg.seq_len, a.batch, a.seed, rank, world, device)
     val = TokenStream(a.data_dir, "val", 1, cfg.seq_len, a.eval_batch_size, 0, 0, 1, "cpu")

@@ -129,15 +129,17 @@ def _dau_epi(acc, rows64, rm, n, Fdim, h_ptr, gr, dh_ptr, aw_ptr, stride_h, stri
         silu = g * s
         a = silu * u
         da_ = tl.where(gr[:, None] == 0, 0.0, acc * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
-        tl.store(dhp, (da_ * u * (s * (1.0 + g * (1.0 - s)))).to(dh_ptr.dtype.element_ty), mask=om)
-        tl.store(dhp + Fdim, (da_ * silu).to(dh_ptr.dtype.element_ty), mask=om)
+        fg = u * (s * (1.0 + g * (1.0 - s)))  # da * (u * silu'): a zero factor gives exact 0 (no inf*0)
+        tl.store(dhp, tl.where(fg == 0.0, 0.0, da_ * fg).to(dh_ptr.dtype.element_ty), mask=om)
+        tl.store(dhp + Fdim, tl.where(silu == 0.0, 0.0, da_ * silu).to(dh_ptr.dtype.element_ty), mask=om)
     else:
         rl = tl.where(g != g, g, tl.maximum(g, 0.0))  # relu that propagates NaN
         a = rl * rl
         da_ = tl.where(gr[:, None] == 0, 0.0, acc * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
         tl.store(dhp, tl.where(g <= 0.0, 0.0, da_ * 2.0 * rl).to(dh_ptr.dtype.element_ty), mask=om)
-    tl.store(aw_ptr + rows64[:, None] * stride_aw + n[None, :], (a * gr[:, None]).to(aw_ptr.dtype.element_ty), mask=om)
-    return tl.sum(tl.where(om, acc * a, 0.0), axis=1)
+    tl.store(aw_ptr + rows64[:, None] * stride_aw + n[None, :],
+             tl.where(gr[:, None] == 0, 0.0, a * gr[:, None]).to(aw_ptr.dtype.element_ty), mask=om)
+    return tl.sum(tl.where(a != 0.0, acc * a, 0.0), axis=1)  # a=0 (incl. masked rows/cols) -> exact 0
 
 
 @triton.autotune(configs=_cfgs_full(None), key=["Dout", "Fdim", "ACT", "NCH"],

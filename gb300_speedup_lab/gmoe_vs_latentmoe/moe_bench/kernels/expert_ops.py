@@ -109,19 +109,21 @@ def _act_bwd_kernel(h_ptr, dau_ptr, gate_ptr, dh_ptr, aw_ptr, dgate_ptr,
                 s = tl.sigmoid(g)
             silu = g * s
             a = silu * u
-            acc += tl.sum(dau * a, axis=1)
+            acc += tl.sum(tl.where(a != 0.0, dau * a, 0.0), axis=1)  # a=0 -> exact 0 (no inf*0)
             da = tl.where(gr[:, None] == 0, 0.0, dau * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
-            dg = da * u * (s * (1.0 + g * (1.0 - s)))
-            du = da * silu
+            fg = u * (s * (1.0 + g * (1.0 - s)))  # da * (u * silu'): zero factor -> exact 0
+            dg = tl.where(fg == 0.0, 0.0, da * fg)
+            du = tl.where(silu == 0.0, 0.0, da * silu)
             tl.store(dhp, dg.to(dh_ptr.dtype.element_ty), mask=m)
             tl.store(dhp + Fdim, du.to(dh_ptr.dtype.element_ty), mask=m)
         else:
             rl = tl.where(g != g, g, tl.maximum(g, 0.0))  # relu that propagates NaN
             a = rl * rl
-            acc += tl.sum(dau * a, axis=1)
+            acc += tl.sum(tl.where(a != 0.0, dau * a, 0.0), axis=1)  # a=0 -> exact 0 (no inf*0)
             da = tl.where(gr[:, None] == 0, 0.0, dau * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
             tl.store(dhp, tl.where(g <= 0.0, 0.0, da * 2.0 * rl).to(dh_ptr.dtype.element_ty), mask=m)
-        tl.store(aw_ptr + rows[:, None] * stride_aw + cols[None, :], (a * gr[:, None]).to(aw_ptr.dtype.element_ty), mask=m)
+        tl.store(aw_ptr + rows[:, None] * stride_aw + cols[None, :],
+                 tl.where(gr[:, None] == 0, 0.0, a * gr[:, None]).to(aw_ptr.dtype.element_ty), mask=m)
     tl.store(dgate_ptr + rows, acc.to(dgate_ptr.dtype.element_ty), mask=rm)
 
 
@@ -193,7 +195,7 @@ def act_bwd(h, dau, gate_r, act: int = 0):
     if r == 0:
         return dh, aw, dgate
     BR = 8 if _f64(h) else 16
-    BF = 64 if _f64(h) else 128
+    BF = 32 if _f64(h) else 128  # FP64: BF=64 spilled 4 B for ReLU^2 under --regAllocOptLevel=2
     _act_bwd_kernel[(triton.cdiv(r, BR),)](
         h, dau, gate_r, dh, aw, dgate, r, f, h.stride(0), dau.stride(0), dh.stride(0), aw.stride(0),
         BLOCK_R=BR, BLOCK_F=BF, F64=_f64(h), ACT=act, num_warps=4)
@@ -329,14 +331,16 @@ def expert_ffn_bwd(dout: torch.Tensor, x: torch.Tensor, gate: torch.Tensor, w1: 
         from .triton_grouped import dgrad_fc1_rows, gather_dau_dswiglu, wgrad
         tm = (te, ts)
         dh, aw, dgate_r = gather_dau_dswiglu(dout, src, w2, offs, h, gate_r, tile_map=tm, act=act)
-        dw2 = wgrad(dout, aw, offs, e, src_a=src)        # [E, Dout, F]   (dY rows gathered in-kernel)
+        # gate==0 rows are dropped from dW2 (src -> s reads as 0): exact-zero grad even if dY is non-finite
+        src_w2 = torch.where(gate_r == 0, torch.full_like(src, s), src)
+        dw2 = wgrad(dout, aw, offs, e, src_a=src_w2)     # [E, Dout, F]   (dY rows gathered in-kernel)
         dxs = dgrad_fc1_rows(dh, w1, offs, tile_map=tm)  # [R, Din]
         dw1 = wgrad(dh, x, offs, e, src_b=src)           # [E, H, Din]    (X rows gathered in-kernel)
     else:
         dog = dout.index_select(0, src)
         dau = _gmm_rows(dog, w2, offs)                   # [R, F]
         dh, aw, dgate_r = act_bwd(h, dau, gate_r, act)   # [R,H], [R,F], [R]
-        dw2 = _gmm_k(dog.t(), aw, offs, e)               # [E, Dout, F]
+        dw2 = _gmm_k(dog.masked_fill((gate_r == 0)[:, None], 0).t(), aw, offs, e)  # [E, Dout, F]
         dxs = _gmm_rows(dh, w1, offs)                    # [R, Din]
         xs = x.index_select(0, src)
         dw1 = _gmm_k(dh.t(), xs, offs, e)                # [E, H, Din]

@@ -368,3 +368,60 @@ def test_prop_bias_update_scale_free():
     update_lossfree_bias_prop(b, torch.tensor([[40, 0, 0, 0], [10, 10, 10, 10]]), 0.01)
     assert abs(float(b[0, 0]) - 0.01 * (0.25 - 1.0)) < 1e-7 and abs(float(b[0, 1]) - 0.0025) < 1e-7
     assert (b[1] == 0).all()
+
+
+def test_gmoe_router_input_x_diagnostic():
+    """router_input='x': routing depends only on sqrt(G)*RMSNorm(x_g), not on W_proj; experts still read z~."""
+    torch.manual_seed(0)
+    m = GroupedMoE(64, 4, 8, 2, 32, norm_affine=False, norm_mode="per_group", router_input="x").double()
+    x = torch.randn(2, 16, 64, dtype=torch.float64)
+    m(x)
+    p0 = m.last_pmax_groups if hasattr(m, "last_pmax_groups") else None
+    with torch.no_grad():
+        ref_logits = torch.einsum("tgd,gnd->tgn",
+                                  torch.nn.functional.rms_norm(x.reshape(-1, 4, 16), (16,), eps=1e-6) * 2.0,
+                                  m.router_w)
+    m2 = GroupedMoE(64, 4, 8, 2, 32, norm_affine=False, norm_mode="per_group", router_input="x").double()
+    m2.load_state_dict(m.state_dict())
+    with torch.no_grad():
+        m2.proj.weight.mul_(-3.0)  # W_proj change must not alter routing
+    idx_a = grouped_topk_route(ref_logits, 2, m.route_bias, "softmax", False)[0]
+    seen = {}
+    for mm, key in ((m, "a"), (m2, "b")):
+        orig = mm.experts.forward
+        def spy(z, fidx, gate, _orig=orig, _k=key):
+            seen[_k] = fidx.clone()
+            return _orig(z, fidx, gate)
+        mm.experts.forward = spy
+        y = mm(x)
+        y.sum().backward()
+        mm.experts.forward = orig
+    assert torch.equal(seen["a"], seen["b"]) and torch.equal(seen["a"], idx_a)
+    assert m.router_w.grad is not None and m.router_w.grad.abs().sum() > 0
+    assert m.proj.weight.grad is not None and m.proj.weight.grad.abs().sum() > 0  # experts still read z~
+    with pytest.raises(ValueError):
+        GroupedMoE(64, 4, 8, 2, 32, router_input="bogus")
+    del p0
+
+
+def test_routed_scale_is_linear_gate_gain_and_router_eps_group():
+    """LongCat Eq. 4 gamma: routed output scales exactly by gamma (no shared expert); router eps group wiring."""
+    torch.manual_seed(0)
+    x = torch.randn(2, 8, 64, dtype=torch.float64)
+    for m in (GroupedMoE(64, 4, 8, 2, 32).double(), LatentMoE(64, 16, 8, 2, 16).double()):
+        y1 = m(x)
+        m.routed_scale = 3.0
+        y3 = m(x)
+        assert torch.allclose(y3, 3.0 * y1, rtol=1e-6, atol=1e-9)  # FP32 router gates
+    from moe_bench import model as M
+    from moe_bench.train import param_groups
+    cfg = M.ModelConfig(vocab_size=64, d_model=64, n_layers=1, n_heads=2, n_kv_heads=1, head_dim=32, seq_len=16,
+                        dense_ffn=64, first_moe_layer=0, moe="gmoe", groups=4, num_experts=8, top_k=2,
+                        expert_ffn=16, shared_ffn=16, routed_scale=4.0)
+    gpt = M.GPT(cfg)
+    assert all(m.routed_scale == 4.0 for m in gpt.moe_layers())
+    gs = param_groups(gpt, 0.1, router_wd=0.0, router_eps=1e-16)
+    assert gs[-1]["eps"] == 1e-16 and gs[-1]["weight_decay"] == 0.0 and all(p.ndim == 3 for p in gs[-1]["params"])
+    assert "eps" not in gs[0]
+    with pytest.raises(ValueError):
+        M.GPT(M.ModelConfig(**{**cfg.to_dict(), "routed_scale": 0.0}))

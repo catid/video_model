@@ -85,6 +85,7 @@ class _MoEBase(nn.Module):
             self.aux_loss = probs.new_zeros(())
 
     bias_clip = 0.0  # >0: clamp |route_bias| <= bias_clip after each update (diagnostic, 0 = off)
+    routed_scale = 1.0  # LongCat-Flash Eq. 4 variance compensation: MoE(x) = gamma * sum_i g_i E_i(x)
     bias_mode = "sign"  # "sign" (DeepSeek/Wang et al.) | "prop" (proportional on load fractions)
 
     @torch.no_grad()
@@ -147,6 +148,8 @@ class LatentMoE(_MoEBase):
             logits = F.linear(flat.float(), self.router.weight.float())
         idx, gate, probs = topk_route(logits, self.top_k, self.route_bias,
                                       self.score, self.norm_topk)
+        if self.routed_scale != 1.0:
+            gate = gate * self.routed_scale
         lat = self.down(flat) if self.has_latent else flat
         lat_pre_rms = None
         if self.latent_norm is not None:
@@ -192,7 +195,7 @@ class GroupedMoE(_MoEBase):
                  aux_coef_base: float = 1e-3, bias_rate: float = 0.0, init_std: float = 0.02,
                  out_std: float | None = None, forward_scale: bool = True, inner_norm: bool = True,
                  merge_init: bool = True, recalibrate_aux: bool = True, act: str = "swiglu",
-                 norm_mode: str = "global", norm_affine: bool = True):
+                 norm_mode: str = "global", norm_affine: bool = True, router_input: str = "proj"):
         super().__init__()
         if d_model % groups:
             raise ValueError("d_model must be divisible by groups")
@@ -211,6 +214,10 @@ class GroupedMoE(_MoEBase):
         if norm_mode not in ("global", "per_group"):
             raise ValueError(norm_mode)
         self.norm_mode = norm_mode  # "per_group": RMS over each d/G chunk (diagnostic variant, not the paper)
+        if router_input not in ("proj", "x"):
+            raise ValueError(router_input)
+        # "x": routers read sqrt(G)*RMSNorm(x_g) (raw input slices) while experts still read z~_g (diagnostic, Astra #1197)
+        self.router_input = router_input
         self.router_w = nn.Parameter(torch.empty(groups, experts_per_group, self.d_sub))
         nn.init.normal_(self.router_w, std=init_std)
         self.experts = RoutedExperts(groups * experts_per_group, self.d_sub, expert_ffn, self.d_sub,
@@ -240,10 +247,17 @@ class GroupedMoE(_MoEBase):
         z = z * self.scale
         zg = z.reshape(t, self.groups, self.d_sub)
         with torch.amp.autocast(x.device.type, enabled=False):  # FP32 per-group routers
-            logits = torch.einsum("tgd,gnd->tgn", zg.float(), self.router_w.float())
+            if self.router_input == "x":
+                xf = _atleast_fp32(flat)
+                rin = F.rms_norm(xf.view(t, self.groups, self.d_sub), (self.d_sub,), eps=1e-6) * self.scale
+            else:
+                rin = zg
+            logits = torch.einsum("tgd,gnd->tgn", rin.float(), self.router_w.float())
         fidx, gate, probs = grouped_topk_route(logits, self.top_k,
                                                self.route_bias,
                                                self.score, self.norm_topk)
+        if self.routed_scale != 1.0:
+            gate = gate * self.routed_scale
         y = self.experts(zg.reshape(t * self.groups, self.d_sub).to(zdt), fidx, gate)  # [T*G, d_sub]
         y = self.merge(y.reshape(t, self.d_model))
         if self.shared is not None:
