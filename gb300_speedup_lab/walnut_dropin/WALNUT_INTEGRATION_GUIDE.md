@@ -3,7 +3,12 @@
 This guide provides the exact **1-call drop-in** recipe to deploy the verified **Gen 8B Wave-6/7/8** GB300 / B300 Track-1 + Track-2 speedup stack (`1c1e3da` `Q4 + Q2 PtrBank`, `2e2a2fc`/`f071e0a` `S14 L2/Q1`, `23ab640`/`8764b49` `Q3`, `38ca7f3`/`2253ab4` `PS4x-W8`, `c7a7f8b`/`d09714b` `PtrBank-W8`, `d2a236a` `OptW4`, `d140bf8` `S11`, `ad73ed9` `Wave-6A`, `8c0f96d` `g8b_arm1..3`, synced with live `1716a62` `b300_400m_scratch`) onto `walnut` (`8× B300`, `PyTorch 2.15+cu132`, `CUDA 13.2`, `cuDNN 9.26`, `Triton 3.9`, `train_vos.py`) with **100% original `nn.GroupNorm` intact (`16/16` PS4x or `17/17` base, `0` `RMSNorm2D`)**, **0 Dynamo recompiles**, **0 dynamic eval cache growth**, **bit-exact EMA/SWA validation restore**, and **proven real-data convergence parity**.
 
 > [!IMPORTANT]
-> **Full Executive Promotion Playbook:** For the complete **Gen 9 (`walnut` `8× B300`)** promotion spec (`4c32638` Stage-2 Blackwell `sm_103` Gluon, `7e19b23`/`d29a69b` Gen 9 Chimera `44.20%` @ `180s` / `49.26%` @ `600s`, `dca44d8`/`5e32f47`/`82a56ea` `S16`), see [`gb300_frontier_archs/WALNUT_GEN9_PROMOTION_SPEC.md`](../../gb300_frontier_archs/WALNUT_GEN9_PROMOTION_SPEC.md). For prior Gen 8B history (`q1_arm1..4`, `1716a62` `91.73/105.8 ms`), see [`gb300_frontier_archs/WALNUT_GEN8_PROMOTION_SPEC.md`](../../gb300_frontier_archs/WALNUT_GEN8_PROMOTION_SPEC.md).
+> **Full Executive Promotion Playbook:** For the complete **Gen 9 (`walnut` `8× B300`)** promotion spec (`7e19b23`/`d29a69b` Gen 9 Chimera `44.20%` @ `180s` / `49.26%` @ `600s`, `dca44d8`/`5e32f47`/`82a56ea` `S16`, plus `c894017` P0 Warning #5 `HOLD` on `4c32638`/`s17_gen9_gluon_ddp`), see [`gb300_frontier_archs/WALNUT_GEN9_PROMOTION_SPEC.md`](../../gb300_frontier_archs/WALNUT_GEN9_PROMOTION_SPEC.md). For prior Gen 8B history (`q1_arm1..4`, `1716a62` `91.73/105.8 ms`), see [`gb300_frontier_archs/WALNUT_GEN8_PROMOTION_SPEC.md`](../../gb300_frontier_archs/WALNUT_GEN8_PROMOTION_SPEC.md).
+
+> [!CAUTION]
+> **P0 HOLD NOTICE (`s17_gen9_gluon_ddp` / `4c32638` `gluon_nvfp4_hyena_sm103.py` — Verified in `c894017` `Arm 11a`):**
+> **DO NOT enable `preset="s17_gen9_gluon_ddp"` in `walnut` production yet — USE `preset="s16_gen9_full_ddp"` instead!**
+> End-to-end `180.0s` GB300 training (`c894017`, `Arm 11a`) proved that under real `FP32`-master-weight compiled training, `4c32638` (`gluon_nvfp4_hyena_sm103.py`) casts `w1/w2/wq/wk/wv/wo.to(bf16)` every forward pass (`FP32 -> BF16 -> NVFP4` double-quantization + `~550 MB/step` extra copies; `blk0_H` step-0 `max_diff=0.244` vs `0.00000`), forces shared-scale QKV packing (`QKV_SITE_WQKV/DQKV`) ignoring `use_packed_shared_qkv_fwd=False`, **regresses compiled `512_T8` full-step time by `+5.45 to +6.68 ms/step`** (`131.3–132.6 ms -> 138.0 ms`), and drops Eval-v3 B4.2 by **`-1.86 pp`** (`42.33%` vs `44.20%` `Arm 8`). Keep **`preset="s16_gen9_full_ddp"`** as the #1 `8× B300` DDP flagship until the direct-`FP32` master-weight fix lands and passes `180s` convergence parity!
 
 > [!WARNING]
 > **Hard Empirical Laws (NEVER Violate in `walnut` Production):**
@@ -16,17 +21,17 @@ This guide provides the exact **1-call drop-in** recipe to deploy the verified *
 
 ## 1. One-Call Drop-In for `train_vos.py`
 
-### Option A0 — Gen 9 `S17` / `S16` Flagships (`s17_gen9_gluon_ddp`, `s16_gen9_full_ddp`, `s16_lossless_ddp`, `s16_gen9_dense_cg`, `s16_gen9_q1v2_cg`) — Live `1716a62`-Native 1-Line Drop-Ins!
+### Option A0 — Gen 9 `S16` Production Flagships (`s16_gen9_full_ddp`, `s16_lossless_ddp`, `s16_gen9_dense_cg`, `s16_gen9_q1v2_cg`; `s17_gen9_gluon_ddp` ON `HOLD`) — Live `1716a62`-Native 1-Line Drop-Ins!
 
 Synced cleanly to live `1716a62` (`b300_400m_scratch/src/second_opt/vos/` — native `Hyena-Q3`, `GDN2-W6`, `CrossBlock L2`, `2-Tap+DeVOS+IC2+PtrBank`, `PS4x`) with **100% original `nn.GroupNorm` intact**, **`0` `RMSNorm2D`**, **`nvfp4_skip_last_n=1`**, and **zero `nn.Parameter` mutation**:
 
-| Preset | Target Hardware / Mode | Full Kernel Stack | Measured `1× GB300` (`4c32638` / `dca44d8` / `8e5dd5e` / `7e19b23` / `d29a69b`) | `512² / 640²` Peak VRAM | CUDAGraphs |
+| Preset | Target Hardware / Mode | Full Kernel Stack | Measured `1× GB300` (`dca44d8` / `8e5dd5e` / `7e19b23` / `d29a69b` / `c894017`) | `512² / 640²` Peak VRAM | CUDAGraphs |
 | :--- | :--- | :--- | :---: | :---: | :---: |
-| **`s17_gen9_gluon_ddp`** | **🏆 #1 `8× B300` DDP-Native Gen 9B Stage-2 Blackwell `sm_103` Gluon Flagship** (`4c32638`) | Full **`s16_gen9_full_ddp`** + **`gluon_nvfp4_hyena_sm103`** (`40/72 KiB` TMA `Q64` NVFP4 + `64×64` `tcgen05` HyenaND, `0` spills; auto-delegates `640²/768²` to `hyena_640_wave10`!) | **`-1.362 ms @ B=4 T=8`** & **`-4.617 ms @ B=4 T=16`** on live 8-block `g8b_4` `512²` (`100%` bit-exact NVFP4 TMA + `0.0` det Hyena `tcgen05`!) | `~42–44 GiB` / **`~58 GiB` `640²`** | **0 Trunk / 0 Loss** |
-| **`s16_gen9_full_ddp`** | **#1 `8× B300` DDP-Native Gen 9A Flagship** (`2-Tap+DeVOS+IC2+PtrBank`, `PtrBank+PS4x`, `v2`) | `S16 + hyena_640_wave10 (640²/768²/1024² safe!) + Q1-v2 Hybrid (skipA, min_m=8000, skip_last_n=1) + S15b FP8 SDPA + G9-S3 (rf=32, c=8) + VOSLossGen9V2 (pure L_dist v2, L_proto=0, L_flicker=0!) + HexaPowerEMASWA (gen9_cd10) + DDP BF16 ZClip` | **`115.51 ms` `512²` (`1.944×`!)** `v2`; Preset `#90`: **`131.43 ms` `512²` (`-13.85 ms`) / `188.77 ms` `640²`**; `7e19b23` Chimera Arm 8 **`44.20%` `180s`** / `d29a69b` **`49.26%` `600s`**! | `42.3–44.3 GiB` / **`58.23 GiB` `640²`** | **0 Trunk / 0 Loss** |
+| **`s16_gen9_full_ddp`** | **🏆 #1 `8× B300` DDP-Native Gen 9 Production Flagship** (`2-Tap+DeVOS+IC2+PtrBank`, `PtrBank+PS4x`, `v2`) | `S16 + hyena_640_wave10 (640²/768²/1024² safe!) + Q1-v2 Hybrid (skipA, min_m=8000, skip_last_n=1) + S15b FP8 SDPA + G9-S3 (rf=32, c=8) + VOSLossGen9V2 (pure L_dist v2, L_proto=0, L_flicker=0!) + HexaPowerEMASWA (gen9_cd10) + DDP BF16 ZClip` | **`115.51 ms` `512²` (`1.944×`!)** `v2`; Preset `#90`: **`131.43 ms` `512²` (`-13.85 ms`) / `188.77 ms` `640²`**; `7e19b23` Chimera Arm 8 **`44.20%` `180s`** / `d29a69b` **`49.26%` `600s`**! | `42.3–44.3 GiB` / **`58.23 GiB` `640²`** | **0 Trunk / 0 Loss** |
 | **`s16_lossless_ddp`** | **#1 `8× B300` DDP-Native Pure Lossless Gen 9** | Live `1716a62` CrossBlock L2 + Gen 9 `MXFP8-v2` + `S16` + `hyena_640_wave10` + `Q2/PtrBank-W8` + `PS4x-W8` + `Q4` (`0` CG) + `G9-S3` + `DDP BF16 ZClip` + `ShardedPowerModelEMA(k=4)` (`0` NVFP4, `0` FP8 SDPA!) | Pure lossless `S16`: **`107.00 / 134.22 / 123.34 ms`** (`1.673×` @ `512²`, `0` CG!) | `45.06 GiB` (`-2.00` vs S14) | **0 Trunk / 0 Loss** |
 | **`s16_gen9_dense_cg`** | **🏆 #1 ALL-TIME Solo/CG Sub-`100 ms` Blended Dense-Query** (`CorrHyena4DV2`) | `S14-CG + ult3-W6 + Q1 + Q4 + S16 + G9-S3` (`17/17` orig `GroupNorm`, `0` token drop!) | **`76.74 / 113.02 / 98.51 ms`** (**`2.076×` FIRST SUB-`100 ms` BLENDED!**) | **`34.34 GiB`** | Trunk only (`0` Loss) |
 | **`s16_gen9_q1v2_cg`** | Live `1716a62` Solo/CG `Q1-v2 Hybrid skipA` (`CorrHyena4DV2`) | `native_asym_kv + Q1-v2 Hybrid (skipA) + S15b + S16 + hyena_640_wave10 + Q4 + G9-S3 + TrunkCG` | **`78.99 / 114.73 / 100.44 ms`** (`26.59 GiB` @ `384²`!) | **`34.34 GiB`** | Trunk only (`0` Loss) |
+| *`s17_gen9_gluon_ddp`* | **⏸️ `HOLD` — DO NOT USE IN PRODUCTION (`c894017` P0 Warning #5!)** | `s16_gen9_full_ddp` + `gluon_nvfp4_hyena_sm103` (`4c32638`) | **Regresses `+5.45..+6.68 ms/step` & `-1.86 pp` B4.2 (`42.33%`)** under real `FP32` master weights (`c894017`); pending direct-`FP32` fix! | `74.97 GiB` (`Arm 11a`) | **0 Trunk / 0 Loss** |
 
 ```python
 from gb300_speedup_lab.walnut_dropin import apply_walnut_speedup_stack
@@ -40,7 +45,7 @@ stack = apply_walnut_speedup_stack(
     ema=ema,
     partition=partition,
     sharding=sharding,
-    preset="s17_gen9_gluon_ddp",           # #1 Stage-2 Blackwell sm_103 Gluon DDP! Or "s16_gen9_full_ddp" / "s16_lossless_ddp"
+    preset="s16_gen9_full_ddp",            # #1 Verified 8x B300 DDP Flagship! (s17_gen9_gluon_ddp is ON HOLD per c894017!)
     nvfp4_skip_last_n=1,                   # LOCKED: blocks[7] stays MXFP8 (Law #2)
 )
 # After wrapping in DDP(stack.model, ...), attach zero-read BF16 all_reduce + ZClip norm comm hook:
