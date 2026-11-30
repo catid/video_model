@@ -49,6 +49,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "corr_hyena_fast",
     "hyena_wave3",
     "hyena_q3_wave7",
+    "hyena_640_wave10",
     "vos_loss_wave3",
     "fused_gn_gelu",
     "stem_decoder_wave5",
@@ -503,6 +504,19 @@ def _apply_hyena_q3_wave7(ctx: SpeedupContext) -> None:
     }
 
 
+def _apply_hyena_640_wave10(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.loss_corr.hyena_640_gridz_and_fft_wave10 import (
+        patch_hyena_640_wave10,
+    )
+
+    rep = patch_hyena_640_wave10(ctx.model)
+    ctx.meta["hyena_640_wave10"] = {
+        "patched": rep.patched_modules,
+        "skipped_already_patched": rep.skipped_already_patched,
+        "total": rep.total_hyena_modules,
+    }
+
+
 def _apply_mfbank_corr_q2_wave7(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.gen7b_kernels.mfbank_corr_q2_wave7 import (
         patch_mfbank_corr_q2_wave7,
@@ -817,6 +831,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "mfbank_corr_q2_wave7": _apply_mfbank_corr_q2_wave7,
         "hyena_wave3": _apply_hyena_wave3,
         "hyena_q3_wave7": _apply_hyena_q3_wave7,
+        "hyena_640_wave10": _apply_hyena_640_wave10,
         "wave7_l2_crossblock": _apply_wave7_l2_crossblock,
         "wave7_q1_nvfp4_qkv": _apply_wave7_q1_nvfp4_qkv,
     },
