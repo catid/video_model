@@ -23,7 +23,9 @@ from gb300_frontier_archs.transfer_ablations.gen9_lossv2_hexa_ab_runner import (
     DEFAULT_G9_LOSSV2_ARM11B_ANCHOR_JSON,
     DEFAULT_G9_LOSSV2_ARM11C_ANCHOR_JSON,
     DEFAULT_G9_LOSSV2_ARM11D_ANCHOR_JSON,
+    DEFAULT_G9_LOSSV2_ARM12A_ANCHOR_JSON,
     DEFAULT_G9_ARM9_UNHOLD_ANCHOR_JSON,
+    DEFAULT_G9_ARM9B_ISO1390_ANCHOR_JSON,
     DEFAULT_Q1_ARM4_600S_ANCHOR_JSON,
     G9_LOSSV2_ARM1,
     G9_LOSSV2_ARM2,
@@ -41,15 +43,19 @@ from gb300_frontier_archs.transfer_ablations.gen9_lossv2_hexa_ab_runner import (
     G9_LOSSV2_ARM11C,
     G9_LOSSV2_ARM11D,
     G9_LOSSV2_ARM12A,
+    G9_LOSSV2_ARM13,
     GEN8A_CURRICULUM_NAME,
     GEN9_COSWSD35_SCHEDULE_NAME,
     GEN9_LOSSV2_SPECS,
     GEN9_STAGE4_640_CURRICULUM_NAME,
     GEN9_STAGE5_T16_640_CURRICULUM_NAME,
     HexaAveragerAdapter,
+    _is_fp8_sdpa_bwd_source_fixed,
     _next_stage_batch_upsample_safe,
     _parse_args,
     _upsample_vos_batch_gpu,
+    _validate_speed_hw_audits,
+    audit_fixed_fp8_sdpa_bwd_sources,
     build_b1_config_for_spec,
     build_comparison_vs_anchor,
     compute_gen9_staged_loss_weights,
@@ -123,8 +129,68 @@ def test_gen9_lossv2_arm_spec_and_stationary_schedules_cpu() -> None:
     assert resolve_gen9_lossv2_arm_name("arm12a") == G9_LOSSV2_ARM12A
     assert resolve_gen9_lossv2_arm_name("chimera_2tap_s18_optw6_cos35") == G9_LOSSV2_ARM12A
     assert resolve_gen9_lossv2_arm_name("2tap_s18_optw6_cos35") == G9_LOSSV2_ARM12A
+    assert resolve_gen9_lossv2_arm_name("arm13") == G9_LOSSV2_ARM13
+    assert resolve_gen9_lossv2_arm_name("g9_lossv2_arm13") == G9_LOSSV2_ARM13
+    assert resolve_gen9_lossv2_arm_name("chimera_s18_gluon_v2_optw6_fp8sdpa_fix") == G9_LOSSV2_ARM13
+    assert resolve_gen9_lossv2_arm_name("post_fix_rebaseline") == G9_LOSSV2_ARM13
     with pytest.raises(ValueError, match="Unknown Gen 9A Loss v2 arm"):
         resolve_gen9_lossv2_arm_name("does_not_exist")
+
+    # Verify Arm 13 (`#791`: Post-`a077ac9` + fixed FP8 SDPA bwd champion re-baseline = exact `c56de53` + `Opt Wave-6`!)
+    from dataclasses import asdict as _asdict
+
+    s8_d = _asdict(GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM8])
+    s13_d = _asdict(GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM13])
+    diff_keys = {k for k in s8_d if s8_d[k] != s13_d[k]}
+    assert diff_keys == {
+        "name",
+        "short",
+        "description",
+        "use_s17_pure_lossless",
+        "use_s18_pure_lossless",
+        "use_gluon_sm103",
+        "use_opt_wave6",
+        "eval_v3_b43",
+        "eval_v35_t16",
+        "require_fixed_fp8_sdpa_bwd",
+    }, f"Unexpected confounder keys in Arm 13 vs Arm 8: {diff_keys}"
+    s13 = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM13]
+    assert s13.preset == "corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8"
+    assert s13.expected_gn == 16 and s13.expect_ps4x is True and s13.model_kwargs == ()
+    assert s13.use_s17_pure_lossless is True and s13.use_s18_pure_lossless is True
+    assert s13.use_gluon_sm103 is True and s13.use_opt_wave6 is True
+    assert s13.eval_v3_b43 is True and s13.eval_v35_t16 is True and s13.require_fixed_fp8_sdpa_bwd is True
+    assert s13.schedule_name == "cos_wsd_30_d2z" and s13.occ_brier_weight == 0.0
+    assert s13.empty_logit_cooldown_floor is None and s13.base_empty_max_logit_weight == pytest.approx(0.30)
+    assert resolve_arm_budget_s("arm13", None) == pytest.approx(180.0)
+    args_13 = _parse_args(["--arm", "arm13", "--steps", "1390"])
+    assert args_13.arm == "arm13" and args_13.steps == 1390
+    assert DEFAULT_G9_LOSSV2_ARM12A_ANCHOR_JSON.is_file()
+    assert DEFAULT_G9_ARM9B_ISO1390_ANCHOR_JSON.is_file()
+
+    # Verify P0 FP8 SDPA backward ordering source-check & SMEM registry bounds on CPU!
+    buggy_src = "add(_mk_pw(_PW_MUL, S0, S1, ts[21]))\nadd(_mk_pw(_PW_MUL, S1, S2, ts[22]))\nadd(_mk_pw(_PW_MUL, S2, S3, attn_sc))"
+    fixed_src = "add(_mk_pw(_PW_MUL, S0, S1, attn_sc))\nadd(_mk_pw(_PW_MUL, S1, S2, ts[21]))\nadd(_mk_pw(_PW_MUL, S2, S3, ts[22]))"
+    fixed_upstream_src = "add(_cudnn_mk_pw(_CUDNN_PW_MUL, S0, S1, attn_sc))\nadd(_cudnn_mk_pw(_CUDNN_PW_MUL, S1, S2, ts[21]))"
+    assert _is_fp8_sdpa_bwd_source_fixed(buggy_src) is False
+    assert _is_fp8_sdpa_bwd_source_fixed(fixed_src) is True
+    assert _is_fp8_sdpa_bwd_source_fixed(fixed_upstream_src) is True
+    src_aud = audit_fixed_fp8_sdpa_bwd_sources()
+    assert set(src_aud.keys()) >= {"probe_bwd_fixed", "upstream_a077ac9_bwd_fixed", "both_fixed"}
+    assert src_aud["both_fixed"] == (src_aud["probe_bwd_fixed"] and src_aud["upstream_a077ac9_bwd_fixed"])
+    _validate_speed_hw_audits(
+        G9_LOSSV2_ARM13,
+        {
+            "s17": {"max_spills": 0, "max_smem_kib": 36.0},
+            "s18": {"max_spills": 0, "max_smem_kib": 97.77},
+            "opt_wave6": {"max_spills": 0, "max_smem_kib": 48.05},
+            "gluon_v2": {"max_spills": 0, "max_smem_kib": 112.51},
+        },
+    )
+    with pytest.raises(RuntimeError, match="hardware audit failed on s18"):
+        _validate_speed_hw_audits(G9_LOSSV2_ARM13, {"s18": {"max_spills": 0, "max_smem_kib": 100.0}})
+    with pytest.raises(RuntimeError, match="hardware audit failed on gluon_v2"):
+        _validate_speed_hw_audits(G9_LOSSV2_ARM13, {"gluon_v2": {"max_spills": 1, "max_smem_kib": 112.51}})
 
     # Verify Arm 12a (`#775`: 2-Tap+PtrBank + S17 + S18 + Opt Wave-6 + clean cosWSD(0.35), 0 Gluon, occ_brier=0.0!)
     s12a = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM12A]
@@ -635,6 +701,7 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
         G9_LOSSV2_ARM11C,
         G9_LOSSV2_ARM11D,
         G9_LOSSV2_ARM12A,
+        G9_LOSSV2_ARM13,
     ):
         a = rep["arms"][arm_id]
         is_2tap = arm_id in (G9_LOSSV2_ARM11B, G9_LOSSV2_ARM11D, G9_LOSSV2_ARM12A)
@@ -662,6 +729,7 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
             G9_LOSSV2_ARM11C,
             G9_LOSSV2_ARM11D,
             G9_LOSSV2_ARM12A,
+            G9_LOSSV2_ARM13,
         ):
             assert a["use_s16_decoder"] is True and a["use_g9_s3_okls"] is True
             assert a["gen9_decoder_2tap_ic2_fast"]["patched_fpn_decoder"] == 1
@@ -669,21 +737,29 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
             assert a["gen9_decoder_2tap_ic2_fast"]["patched_sobel_up2x"] == (1 if is_2tap else 0)
         else:
             assert a["use_s16_decoder"] is False and a["use_g9_s3_okls"] is False
-        if arm_id == G9_LOSSV2_ARM12A:
+        if arm_id in (G9_LOSSV2_ARM12A, G9_LOSSV2_ARM13):
             assert a["use_s17_pure_lossless"] is True and a["use_s18_pure_lossless"] is True
             assert a["use_opt_wave6"] is True and a["eval_v3_b43"] is True and a["eval_v35_t16"] is True
-            assert a["s17_stem_gdn2_640_fast"]["patched_groupnorms"] == 17
+            assert a["s17_stem_gdn2_640_fast"]["patched_groupnorms"] == (17 if is_2tap else 16)
             assert a["s17_stem_gdn2_640_fast"]["patched_conv_gn_act"] == 10
-            assert a["s17_stem_gdn2_640_fast"]["patched_convnext_gn"] == 7
+            assert a["s17_stem_gdn2_640_fast"]["patched_convnext_gn"] == (7 if is_2tap else 6)
             assert a["s17_stem_gdn2_640_fast"]["patched_hyena_640"] == 2
             assert a["s18_corr_loss_640_fast"]["patched_hyena_q3_pre_fft"] == 1
             assert a["s18_corr_loss_640_fast"]["patched_anchor_bwd_warp"] == 1
             assert a["s18_corr_loss_640_fast"]["patched_anchor_cv"] == 2
-            assert a["schedule_name"] == GEN9_COSWSD35_SCHEDULE_NAME
+            assert a["schedule_name"] == (
+                GEN9_COSWSD35_SCHEDULE_NAME if arm_id == G9_LOSSV2_ARM12A else "cos_wsd_30_d2z"
+            )
+            assert a["require_fixed_fp8_sdpa_bwd"] is (arm_id == G9_LOSSV2_ARM13)
+            if arm_id == G9_LOSSV2_ARM13:
+                assert a["fp8_sdpa_bwd_fix_audit"] is not None
+            else:
+                assert a["fp8_sdpa_bwd_fix_audit"] is None
         else:
             assert a["use_s17_pure_lossless"] is False and a["use_s18_pure_lossless"] is False
             assert a["use_opt_wave6"] is False and a["eval_v3_b43"] is False and a["eval_v35_t16"] is False
-        if arm_id == G9_LOSSV2_ARM11A:
+            assert a["require_fixed_fp8_sdpa_bwd"] is False
+        if arm_id in (G9_LOSSV2_ARM11A, G9_LOSSV2_ARM13):
             assert a["use_gluon_sm103"] is True
             assert a["gluon_sm103"] == {"blocks_patched": 8, "hyena_patched": 2}
         else:
@@ -721,6 +797,7 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
             G9_LOSSV2_ARM11C,
             G9_LOSSV2_ARM11D,
             G9_LOSSV2_ARM12A,
+            G9_LOSSV2_ARM13,
         ):
             assert a["use_b1_longstride_aug"] is True
             b1c = a["b1_cpu_check"]
@@ -745,6 +822,7 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
             G9_LOSSV2_ARM11C,
             G9_LOSSV2_ARM11D,
             G9_LOSSV2_ARM12A,
+            G9_LOSSV2_ARM13,
         ):
             assert a["use_g9a6_pillar"] is True
             assert a["g9a6_routing"]["phase1_normuon_leaks"] == 0
@@ -801,7 +879,9 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
     assert rep["g9_lossv2_arm11b_anchor_present"] is True
     assert rep["g9_lossv2_arm11c_anchor_present"] is True
     assert rep["g9_lossv2_arm11d_anchor_present"] is True
+    assert rep["g9_lossv2_arm12a_anchor_present"] is True
     assert rep["g9_arm9_unhold_anchor_present"] is True
+    assert rep["g9_arm9b_iso1390_anchor_present"] is True
     assert rep["eval_v3_b43_and_v35_available"] is True
     assert rep["g9_arm4_nobrier_anchor_present"] is True
     assert rep["q1_arm4_600s_anchor_present"] is True
@@ -894,6 +974,32 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
         assert cmp12a["eval_v3_b43_ms640_cust_m23_pp"]["anchor"] > 60.0
         assert cmp12a["eval_v3_b43_ms640_cust_m23_pp"]["delta"] > 0.0
         assert cmp12a["eval_v35_t16_arm2_pp"]["delta"] > 0.0
+    if DEFAULT_G9_ARM9B_ISO1390_ANCHOR_JSON.exists() and DEFAULT_G9_LOSSV2_ARM12A_ANCHOR_JSON.exists():
+        dummy_13 = {
+            "arm": G9_LOSSV2_ARM13,
+            "total_steps": 1390,
+            "eval_v3_b43": {
+                "primary_512": {"eval_v3_b43_hmm_v2_jf": 0.450},
+                "primary_ms640": {"eval_v3_b43_hmm_v2_jf": 0.460},
+                "custom_ms640": {
+                    "eval_v3_b43_hmm_v2_jf": 0.700,
+                    "eval_v3_b43_hmm_v2": {"m24_no_aot_fred_jf": 0.695, "m23_multiclip_jf": 0.710},
+                },
+            },
+            "eval_v35_t16": {
+                "primary": {
+                    "arms": {
+                        "arm1_baseline_t16_tta_hmm": {"jf": 0.445},
+                        "arm2_t16_e2a_b42_b43": {"jf": 0.460, "reappear_J": 0.280},
+                        "arm3_t8win_e2a_b42_b43": {"jf": 0.455, "reappear_J": 0.300},
+                    }
+                }
+            },
+        }
+        cmp_9b = build_comparison_vs_anchor(dummy_13, DEFAULT_G9_ARM9B_ISO1390_ANCHOR_JSON)
+        cmp_12a = build_comparison_vs_anchor(dummy_13, DEFAULT_G9_LOSSV2_ARM12A_ANCHOR_JSON)
+        assert cmp_9b is not None and cmp_9b["eval_v3_b43_ms640_pri_pp"]["delta"] > 0.0
+        assert cmp_12a is not None and cmp_12a["eval_v3_b43_ms640_pri_pp"]["delta"] > 0.0
 
 
 def test_cli_guard_rejects_multi_arm_gpu_cpu() -> None:
@@ -1029,3 +1135,44 @@ def test_gen9_lossv2_hexa_gpu_smoke_cuda(arm_id: str) -> None:
     assert res["hexa_triton_launches"] > 0
     assert res["eval_recompiles"] == 0
     assert res["eval_cache_delta"] == 0
+
+
+@requires_cuda
+def test_arm13_post_fix_gpu_smoke_cuda() -> None:
+    """Post-`a077ac9` + fixed FP8 SDPA bwd (`dQ/dK/dV cos_sim >= 0.99`) live GB300 smoke for Arm 13."""
+    import json
+
+    src_aud = audit_fixed_fp8_sdpa_bwd_sources()
+    if not src_aud["both_fixed"]:
+        pytest.skip(f"Arm 13 requires post-a077ac9 rebase + @fp8-kernels FP8 SDPA bwd fix: {src_aud}")
+
+    res = run_gen9_lossv2_gpu_smoke(G9_LOSSV2_ARM13, seed=42)
+    print(f"\n=== GPU SMOKE TELEMETRY ({G9_LOSSV2_ARM13}) ===\n" + json.dumps(res, indent=2))
+    assert res["all_finite"] is True
+    assert res["require_fixed_fp8_sdpa_bwd"] is True
+    gate = res["fp8_sdpa_bwd_gate"]
+    assert gate is not None
+    for name in ("dQ", "dK", "dV"):
+        assert gate[name]["cos_sim"] >= 0.99 and 0.90 <= gate[name]["norm_ratio"] <= 1.10
+    assert res["norm_counts"] == {"groupnorm_count": 16, "rmsnorm2d_count": 0}
+    assert res["use_s17_pure_lossless"] is True and res["use_s18_pure_lossless"] is True
+    assert res["use_gluon_sm103"] is True and res["use_opt_wave6"] is True
+    assert res["gluon_sm103"] == {"blocks_patched": 8, "hyena_patched": 2}
+    assert res["opt_wave6_cg_pre_cd"] == {"okls_steady_captures": 1, "cadamw_cg_captures": 1}
+    assert res["opt_wave6_cg_post_cd"]["cadamw_cg_captures"] == 1
+    hw = res["speed_hw_audits"]
+    assert set(hw.keys()) == {"s17", "s18", "opt_wave6", "gluon_v2"}
+    for rname, audit in hw.items():
+        assert audit["n_kernels"] >= 2 and audit["max_spills"] == 0, f"Bad hw audit on {rname}: {audit}"
+    assert hw["s17"]["max_smem_kib"] <= 99.0 and hw["s18"]["max_smem_kib"] <= 99.0
+    assert hw["opt_wave6"]["max_smem_kib"] <= 99.0 and hw["gluon_v2"]["max_smem_kib"] <= 128.0
+    assert any(t.startswith("s18_q3_") for t in hw["s18"]["kernel_tags"])
+    assert any(t.startswith("s18_bwd_warp_") for t in hw["s18"]["kernel_tags"])
+    assert any(t.startswith("s18_acv_") for t in hw["s18"]["kernel_tags"])
+    for req_tag in ("hnd_fft64_fwd", "hnd_fft64_bwd", "nv4_dtma72k", "nv4_b3_tma40k"):
+        assert req_tag in res["gluon_compiled_tags"], f"Missing Gluon v2 tag {req_tag!r}: {res['gluon_compiled_tags']}"
+    assert res["interleave_recompiles"] == 0 and res["cooldown_recompiles"] == 0
+    assert res["eval_recompiles"] == 0 and res["eval_cache_delta"] == 0
+    assert res["ddp_grad_stride_mismatches"] == [] and res["hexa_max_restore_diff"] == 0.0
+    assert res["eval_v3_b43_1b_smoke"]["eval_recompiles"] == 0 and res["eval_v3_b43_1b_smoke"]["cache_delta"] == 0
+    assert res["eval_v35_t16_1b_smoke"]["eval_recompiles"] == 0 and res["eval_v35_t16_1b_smoke"]["cache_delta"] == 0
