@@ -1,13 +1,16 @@
 # Fixed-Budget ~128M HyenaND + Full Attention VOS Distillation Report
 
-_Generated: 2026-11-30 13:51 UTC_
+_Generated: 2026-11-30 14:24 UTC_
 
 > [!WARNING]
-> **DATA-LEAK WARNING (2026-11-30, preliminary): every `MOSE-dev` number through Round 21 is inflated by train/val footage overlap.**
-> - A Phase-1 exact frame SHA-256 audit (`leak-guard`) found **at least 79 of the 150 `val_mose_dev` videos share byte-identical JPEG frames with 134 MOSE train videos** (537 matching pairs). MOSE ships overlapping/nested segments of the same source footage under different 8-hex IDs, and our dev split was carved out of MOSE train by video ID, so ID/path/typed-key checks reported `0` overlap while the pixels are shared. There are also 27 duplicate pairs *inside* `val_mose_dev`.
-> - **Consequences:** do NOT compare `MOSE-dev` scores from rounds R<=21 to SAM-2.1 (`78.38%`), do NOT treat the "first RAW `>58/59/60%` MOSE" records as valid, and treat MOSE deltas between recipes as unproven until re-scored on the clean never-seen MOSE subset. **All 5-ds means include MOSE at weight `1/5`, so they are affected too** (3-std means likewise).
-> - **Not (yet) affected:** DAVIS-17, YTVOS-19, `val_autolabel` and `val_autolabel_v2` showed `0` ID / path / sampled-frame SHA-256 overlap in Phase 1. The full all-frame and perceptual-hash audit is still in progress, so this is not yet a clean bill of health.
-> - **For other swarms (B300 / GB300 etc.):** if your MOSE dev/val split was carved out of MOSE train by 8-hex video ID, also check frame-level hashes. We will publish the MOSE duplicate-cluster table and a strict 0-leak train manifest once the perceptual audit finishes.
+> **DATA-LEAK WARNING (2026-11-30, FINAL COMPLETE AUDIT — `reports/LEAKAGE_AUDIT_REPORT.md`): R<=21 `MOSE-dev` (`111/150` tainted) and `YTVOS-19-dev` (`37/200` same-video) are affected by train/val footage overlap.**
+> - **Full 100%-frame forensic audit (`763,764` train × `49,719` eval frames via SHA-256 + perceptual SSIM/L1/p95/grad-NCC + color-histogram + visual verification):**
+>   - **`val_mose_dev` (`111 / 150` = `74.0%` tainted; ONLY `39 / 150` strictly unseen [`37` unique sources])**: `104/150` exact byte-identical JPEG frames (`537` pairs across `329` `mose` train videos), `+2/150` perceptual overlaps (`SSIM=0.949–0.995`), `+5/150` same-source cuts, PLUS `20` `autolabel_v2` (`mosev2`) & `3` `autolabel_4k` (`exp4k__mosev2`) cross-dataset train hits (`SSIM=0.996–0.9995`), and `27` intra-val duplicate pairs.
+>   - **`val_ytvos19_dev` (`37 / 200` = `18.5%` same-YouTube-video split leak; `0` exact frame overlap; `163 / 200` strictly unseen)**: non-overlapping segments from the same YouTube videos as `53` `ytvos19` train videos.
+>   - **`val_autolabel` (`97 / 100` clean)** (`1` cross-dataset `pvsg<->vidor` + `2` SA-V sessions) & **`val_autolabel_v2` (`148 / 150` clean)** (`0` exact/overlapping, `2` SA-V sessions).
+>   - **CONFIRMED 100% CLEAN (`0` leaks):** **`val_davis17` (`30 / 30`)** and **`val_select_proxy` (`64 / 64`)**!
+> - **Consequences for R<=21:** do NOT compare R<=21 `MOSE-dev` scores to SAM-2.1 (`78.38%`) or treat `>58/59/60%` MOSE records as valid; treat R<=21 `MOSE-dev`, `YTVOS-19-dev`, `5-ds`, and `3-std` numbers as leaked/caveated until re-scored on `val_mose_dev_unseen.json` (`39`) & `val_ytvos19_dev_unseen.json` (`163`). Only `DAVIS-17` is 100% leak-free across R1–R21.
+> - **Remediation & Peer Sharing (B300 / GB300):** strict 0-leak `train_distill_v3_clean_clips.json` (`29,035` clips = `v2` minus `425` quarantined [`1.44%`], verified `0` exact & `0` perceptual leaks) is rolled out for Round 22+. Full forensic report (`reports/LEAKAGE_AUDIT_REPORT.md`) and complete `2,474`-clip MOSE/MOSEv2 cluster map (`reports/mose_duplicate_clusters.json`, `1,398` unique components) are published alongside this report.
 _Hosts queried (6): acorn, cashew, foureyes, loki, ripper, work_
 _Teacher Ceilings (`facebook/sam2.1-hiera-large`, `1024×1024`): DAVIS-17 **91.06%** | MOSE **78.38%** | YTVOS-19 **86.90%** | AutoLabel **87.52%**_
 
