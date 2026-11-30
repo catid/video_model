@@ -739,6 +739,15 @@ def test_gb300_triton_parity_determinism_spills_and_compile() -> None:
                     assert a.grad is not None and torch.isfinite(a.grad).all()
                     cos_g = F.cosine_similarity(a.grad.float().reshape(-1), b.grad.float().reshape(-1), dim=0).item()
                     assert cos_g > 0.985, f"S15b AsymKV-TopK grad[{idx_g}] cos={cos_g} (step={step_k}, bhld={out_bhld_flag})"
+                    # `#828`: cosine alone is scale-blind -> also pin the gradient norm ratio.
+                    # Measured on GB300: dense q/k/v/v0 grads 0.996-0.999; D=128 norm-weight grads 0.98-1.01;
+                    # the H=8 `v_resid_lambda` grad is a sum of zero-mean random products (random-walk signal,
+                    # FP8 noise of the same order) -> symmetric 0.98-1.067 scatter, so it gets a wider band.
+                    norm_ratio = a.grad.float().norm().item() / max(b.grad.float().norm().item(), 1e-30)
+                    lo_r, hi_r = ((0.98, 1.02), (0.98, 1.02), (0.98, 1.02), (0.98, 1.02), (0.95, 1.05), (0.95, 1.05), (0.85, 1.15))[idx_g]
+                    assert lo_r <= norm_ratio <= hi_r, (
+                        f"S15b AsymKV-TopK grad[{idx_g}] norm_ratio={norm_ratio} (step={step_k}, bhld={out_bhld_flag})"
+                    )
 
     # 5c. Register spills == 0, SMEM <= 99 KiB across ALL 10 Triton kernels, AND verify `bar.sync` in chol64_fwd PTX!
     spill_count = 0

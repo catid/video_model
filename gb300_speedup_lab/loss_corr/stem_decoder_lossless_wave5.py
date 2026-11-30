@@ -1141,6 +1141,15 @@ def _wave5_sobel_convex_upsample_forward(
     return_sobel_mag: bool = False,
 ) -> Any:
     """Fused Wave-5 `SobelBoundaryConvexUpsample2x.forward` (zero-cat `weight_net` + 1x `1x1` conv + Triton 3.9)."""
+    # `a077ac9` compat: `fast_v2` merges `weight_head`+`edge_head` into `we_head` -> upstream class forward.
+    if (
+        getattr(self, "fast_v2", False)
+        or getattr(self, "weight_head", None) is None
+        or getattr(self, "edge_head", None) is None
+    ):
+        return type(self).forward(
+            self, f2, out_hw, frames_rgb, logits_s2_bias=logits_s2_bias, return_sobel_mag=return_sobel_mag
+        )
     N, _, H2, W2 = f2.shape
     s = int(self.scale)
     edges_s2, sobel_mag = self._compute_edges_s2(
@@ -1215,6 +1224,21 @@ def _wave5_hybrid_s2_convex_upsample_forward(
     return up
 
 
+def _a077_decoder_uses_new_features(dec: Any) -> bool:
+    """True when a post-`a077ac9` `SimpleFPNSkipDecoder` enables a feature this fused forward does not implement.
+
+    `mid_dist_margin` alone does NOT force a fallback: upstream only consumes it under `use_occ_head_v2`
+    (and passes it on every step whenever `mid_corr_block` exists).
+    """
+    return bool(
+        getattr(dec, "use_fast_2tap_v2", False)
+        or getattr(dec, "use_occ_head_v2", False)
+        or getattr(dec, "hr64_ridgelda", None) is not None
+        or getattr(dec, "s8_win_fusion", None) is not None
+        or getattr(dec, "ring_proto_s4", None) is not None
+    )
+
+
 def _wave5_bf16_simple_fpn_decoder_forward(
     self: Any,
     taps: Any,
@@ -1227,6 +1251,7 @@ def _wave5_bf16_simple_fpn_decoder_forward(
     frames_rgb: torch.Tensor | None = None,
     u_flow_s16: torch.Tensor | None = None,
     occ_stats: torch.Tensor | None = None,
+    mid_dist_margin: torch.Tensor | None = None,
     slot_bias_s4: torch.Tensor | None = None,
     slot_fn_s4: Any | None = None,
     aux0_override: torch.Tensor | None = None,
@@ -1236,8 +1261,31 @@ def _wave5_bf16_simple_fpn_decoder_forward(
 
     Uses `#53` `f16_occ.flatten(-2).max(dim=-1).values` (zero Inductor BF16 NaN grads!)
     and pure-BF16 `_bilinear_keep_dtype` on every upsample (`f16->f8`, `f8->f4_up`, `f4->f2_up`, biases).
+
+    `a077ac9` compat: accepts `mid_dist_margin` (only consumed upstream under `use_occ_head_v2`) and
+    defers to the upstream class forward whenever a post-`a077ac9` decoder feature is enabled.
     """
     from second_opt.vos.models import SobelBoundaryConvexUpsample2x
+
+    if _a077_decoder_uses_new_features(self):
+        extra: dict[str, Any] = {"mid_dist_margin": mid_dist_margin} if mid_dist_margin is not None else {}
+        return type(self).forward(
+            self,
+            taps,
+            f_s2,
+            f_s4,
+            out_hw,
+            prompt_mask=prompt_mask,
+            return_aux=return_aux,
+            frames_rgb=frames_rgb,
+            u_flow_s16=u_flow_s16,
+            occ_stats=occ_stats,
+            slot_bias_s4=slot_bias_s4,
+            slot_fn_s4=slot_fn_s4,
+            aux0_override=aux0_override,
+            return_feats=return_feats,
+            **extra,
+        )
 
     B, T, Hp, Wp, _ = taps[-1].shape
     proj_maps = [

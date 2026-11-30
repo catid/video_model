@@ -1238,7 +1238,7 @@ def _conv_gn_act_zero_cat(cga: nn.Module, *xs: torch.Tensor) -> torch.Tensor:
 def _wave6_devos_deformable_skip_forward(
     self: Any,
     f8: torch.Tensor,
-    f4_up: torch.Tensor,
+    f4_up: torch.Tensor | None,
     f_s4: torch.Tensor,
 ) -> torch.Tensor:
     """Fused Wave-6C `DeVOSDeformableSkip.forward`:
@@ -1246,6 +1246,9 @@ def _wave6_devos_deformable_skip_forward(
       - 3-way zero-cat split `guide_proj` (`256 + 128 + 2 -> 64`, restoring 16B NHWC Tensor Cores!),
       - 1-pass coalesced NHWC BF16/FP32 Triton 3.9 K-point deformable attention (`triton_devos_deform_attn`).
     """
+    # `a077ac9` compat: `fast_v2` (folded guide, `guide_proj=None`) and `f4_up=None` use the upstream forward.
+    if getattr(self, "fast_v2", False) or f4_up is None or getattr(self, "guide_proj", None) is None:
+        return type(self).forward(self, f8, f4_up, f_s4)
     H4, W4 = int(f_s4.shape[-2]), int(f_s4.shape[-1])
     comp_dtype = _resolve_cuda_compute_dtype(f_s4)
 
@@ -1280,6 +1283,7 @@ def _wave6_iter_corr_2pass_forward(
     *,
     B: int,
     T: int,
+    ring_proto_fn: Any | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused Wave-6C `DecoderIterCorr2Pass.forward`:
       - 2-way zero-cat split `unc_head[0]` (`128 + 3 -> 64`, skipping detached `d_p_cues` bwd conv!),
@@ -1287,6 +1291,10 @@ def _wave6_iter_corr_2pass_forward(
       - 1-pass zero-atomic Triton 3.9 `triton_ic2_c2d_stats_warp` (`[p1_warp_adj, c2d_max, c2d_margin]`),
       - Pure-BF16 `_bilinear_keep_dtype` + 2-way zero-cat split `iter_fb_s4[0]` (`32 + 14 -> 128`).
     """
+    # `a077ac9` compat: RingProto delta & `fast_v2` (8-ch `unc_head`, conv `adj_s8_conv`) use the upstream forward.
+    if ring_proto_fn is not None or getattr(self, "fast_v2", False) or getattr(self, "adj_s8_mlp", None) is None:
+        extra: dict[str, Any] = {"ring_proto_fn": ring_proto_fn} if ring_proto_fn is not None else {}
+        return type(self).forward(self, f4_1, prompt_mask, occ_logits, B=B, T=T, **extra)
     N, _, H4, W4 = f4_1.shape
     comp_dtype = _resolve_cuda_compute_dtype(f4_1)
     f4_1_t = f4_1 if f4_1.dtype == comp_dtype else f4_1.to(dtype=comp_dtype)

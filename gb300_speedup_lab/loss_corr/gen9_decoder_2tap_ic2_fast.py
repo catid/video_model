@@ -3680,9 +3680,55 @@ def _conv2d_aligned_pad_tail(
     return F.conv2d(x_tail_pad, w_p, None, stride, padding, dilation, 1)
 
 
-def _g9_devos_skip_forward(self: Any, f8: torch.Tensor, f4_up: torch.Tensor, f_s4: torch.Tensor) -> torch.Tensor:
+def _a077_non_none_kwargs(**kw: Any) -> dict[str, Any]:
+    """`a077ac9` compat: forward only non-None upstream-only kwargs so pre-`a077ac9` originals keep working."""
+    return {k: v for k, v in kw.items() if v is not None}
+
+
+def _a077_fn_accepts_kw(fn: Any, name: str) -> bool:
+    """True iff callable `fn` accepts keyword `name` (explicitly or via `**kwargs`)."""
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _g9_fpn_orig_accepts_mdm(dec: Any) -> bool:
+    """Cached: does the saved original decoder forward accept `mid_dist_margin` (post-`a077ac9`)?"""
+    v = dec.__dict__.get("_orig_g9_fpn_accepts_mdm")
+    if v is None:
+        v = _a077_fn_accepts_kw(dec._orig_g9_fpn_forward, "mid_dist_margin")
+        dec._orig_g9_fpn_accepts_mdm = v
+    return bool(v)
+
+
+def _a077_decoder_uses_new_features(dec: Any) -> bool:
+    """True when a post-`a077ac9` `SimpleFPNSkipDecoder` enables a feature our fused forward does not implement.
+
+    `mid_dist_margin` itself is only consumed by upstream under `use_occ_head_v2`, so it does NOT force a
+    fallback on its own (upstream passes it on every step whenever `mid_corr_block` exists).
+    """
+    return bool(
+        getattr(dec, "use_fast_2tap_v2", False)
+        or getattr(dec, "use_occ_head_v2", False)
+        or getattr(dec, "hr64_ridgelda", None) is not None
+        or getattr(dec, "s8_win_fusion", None) is not None
+        or getattr(dec, "ring_proto_s4", None) is not None
+    )
+
+
+def _g9_devos_skip_forward(
+    self: Any, f8: torch.Tensor, f4_up: torch.Tensor | None, f_s4: torch.Tensor
+) -> torch.Tensor:
     """Drop-in Gen 9 `DeVOSDeformableSkip.forward` (zero-atomic TC `devos_deform_attn_v3` + 16B `guide_proj` `pg_8`)."""
     from second_opt.vos.models import _autocast_compute_dtype, _spatial_grad_mag
+
+    # `a077ac9` compat: `fast_v2` (folded guide, `guide_proj=None`) and `f4_up=None` use the upstream forward.
+    if getattr(self, "fast_v2", False) or f4_up is None or getattr(self, "guide_proj", None) is None:
+        return self._orig_g9_devos_forward(f8, f4_up, f_s4)
 
     if (
         not f_s4.is_cuda
@@ -3748,6 +3794,7 @@ def _g9_iter_corr_2pass_forward(
     *,
     B: int,
     T: int,
+    ring_proto_fn: Any | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Drop-in Gen 9 `DecoderIterCorr2Pass.forward` (`G9-D2`: zero-`c4d` Conv3x3 + 16B TC `unc_head`/`iter_fb_s4` + fused cues)."""
     from second_opt.vos.models import (
@@ -3756,6 +3803,12 @@ def _g9_iter_corr_2pass_forward(
         _dual_area_max_prompt,
         _extract_s4_fg_bg_masks,
     )
+
+    # `a077ac9` compat: RingProto delta & `fast_v2` (8-ch `unc_head`, conv `adj_s8_conv`) use the upstream forward.
+    if ring_proto_fn is not None or getattr(self, "fast_v2", False) or getattr(self, "adj_s8_mlp", None) is None:
+        return self._orig_g9_ic2_forward(
+            f4_1, prompt_mask, occ_logits, B=B, T=T, **_a077_non_none_kwargs(ring_proto_fn=ring_proto_fn)
+        )
 
     if (
         not f4_1.is_cuda
@@ -4023,6 +4076,10 @@ def _g9_sobel_up2x_forward(
         not f2.is_cuda
         or not _HAS_TRITON
         or self.scale != 2
+        # `a077ac9` compat: `fast_v2` merges `weight_head`+`edge_head` into `we_head` (both legacy heads are None).
+        or getattr(self, "fast_v2", False)
+        or getattr(self, "weight_head", None) is None
+        or getattr(self, "edge_head", None) is None
         or _submod_has_hooks(self.mask_head_s2, self.weight_net, self.weight_head, self.edge_head)
     ):
         return self._orig_g9_sobel_up2x_forward(
@@ -4121,6 +4178,7 @@ def _g9_simple_fpn_decoder_forward(
     frames_rgb: torch.Tensor | None = None,
     u_flow_s16: torch.Tensor | None = None,
     occ_stats: torch.Tensor | None = None,
+    mid_dist_margin: torch.Tensor | None = None,
     slot_bias_s4: torch.Tensor | None = None,
     slot_fn_s4: Any | None = None,
     aux0_override: torch.Tensor | None = None,
@@ -4129,7 +4187,7 @@ def _g9_simple_fpn_decoder_forward(
     """Drop-in Gen 9 `SimpleFPNSkipDecoder.forward` using zero-atomic `triton_bilinear_2x` across all 2x upsamples!"""
     from second_opt.vos.models import SobelBoundaryConvexUpsample2x, _seq_forward_zero_cat
 
-    if not f_s4.is_cuda or not _HAS_TRITON:
+    if not f_s4.is_cuda or not _HAS_TRITON or _a077_decoder_uses_new_features(self):
         return self._orig_g9_fpn_forward(
             taps,
             f_s2,
@@ -4144,6 +4202,10 @@ def _g9_simple_fpn_decoder_forward(
             slot_fn_s4=slot_fn_s4,
             aux0_override=aux0_override,
             return_feats=return_feats,
+            # Pre-`a077ac9` originals neither accept nor consume `mid_dist_margin` -> dropped there.
+            **_a077_non_none_kwargs(
+                mid_dist_margin=(mid_dist_margin if _g9_fpn_orig_accepts_mdm(self) else None)
+            ),
         )
 
     B, T, Hp, Wp, _ = taps[-1].shape
@@ -4406,7 +4468,11 @@ def unpatch_gen9_decoder_2tap_ic2_fast(model: nn.Module) -> int:
                         orig._bf16_interp_patched = prev_val  # type: ignore[attr-defined]
                     elif hasattr(orig, "_bf16_interp_patched"):
                         delattr(orig, "_bf16_interp_patched")
-                    for meta_attr in ("_orig_g9_had_bf16_interp", "_orig_g9_prev_bf16_interp"):
+                    for meta_attr in (
+                        "_orig_g9_had_bf16_interp",
+                        "_orig_g9_prev_bf16_interp",
+                        "_orig_g9_fpn_accepts_mdm",
+                    ):
                         if hasattr(orig, meta_attr):
                             delattr(orig, meta_attr)
                 restored += 1

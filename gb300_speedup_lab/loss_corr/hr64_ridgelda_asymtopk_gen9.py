@@ -2414,6 +2414,7 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
                         return_kv: bool = False,
                         v0_resid: torch.Tensor | None = None,
                         v_resid_lambda: torch.Tensor | float | None = None,
+                        salience_map: torch.Tensor | None = None,
                     ) -> Any:
                         tk = state_bus["topk_idx"]
                         tk_thw = state_bus["topk_thw"]
@@ -2424,7 +2425,11 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
                             or tk.numel() == 0
                             or int(tk.shape[0]) != int(x_in.shape[0])
                             or (tk_thw is not None and tuple(int(v) for v in grid_thw) != tk_thw)
+                            # `a077ac9` compat: upstream native salience-driven AsymKV-TopK owns this call.
+                            or salience_map is not None
                         ):
+                            # Forward `salience_map` only when set so pre-`a077ac9` `orig_fn` keeps working.
+                            sal_kw: dict[str, Any] = {"salience_map": salience_map} if salience_map is not None else {}
                             return orig_fn(
                                 x_in,
                                 grid_thw=grid_thw,
@@ -2435,6 +2440,7 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
                                 return_kv=return_kv,
                                 v0_resid=v0_resid,
                                 v_resid_lambda=v_resid_lambda,
+                                **sal_kw,
                             )
                         is_5d = x_in.ndim == 5
                         x_fl = x_in.reshape(x_in.shape[0], -1, x_in.shape[-1]) if is_5d else x_in
@@ -2474,6 +2480,8 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
                             n_prefix_tokens: int,
                             prompt_mask: torch.Tensor | None = None,
                             v0_resid: torch.Tensor | None = None,
+                            occ_logit: torch.Tensor | None = None,
+                            salience_map: torch.Tensor | None = None,
                             return_kv: bool = False,
                             defer_output_residual: bool = False,
                             return_x_in_sum: bool = False,
@@ -2485,7 +2493,17 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
                                 or tk.numel() == 0
                                 or int(tk.shape[0]) != int(x_cat.shape[0])
                                 or (tk_thw is not None and tuple(int(v) for v in grid_thw) != tk_thw)
+                                # `a077ac9` compat: upstream native salience-driven AsymKV-TopK owns this call.
+                                or salience_map is not None
                             ):
+                                # `a077ac9` compat: forward upstream-only kwargs only when set (pre-`a077ac9`
+                                # `orig_fn` does not accept them). `occ_logit` is only consumed by kind-`G`
+                                # blocks upstream, so it is a no-op on these kind-`A` blocks.
+                                new_kw: dict[str, Any] = {}
+                                if occ_logit is not None:
+                                    new_kw["occ_logit"] = occ_logit
+                                if salience_map is not None:
+                                    new_kw["salience_map"] = salience_map
                                 return orig_fn(
                                     x_cat,
                                     pending_res,
@@ -2496,6 +2514,7 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
                                     return_kv=return_kv,
                                     defer_output_residual=defer_output_residual,
                                     return_x_in_sum=return_x_in_sum,
+                                    **new_kw,
                                 )
                             B_c, L_cat, _ = x_cat.shape
                             M = B_c * L_cat
