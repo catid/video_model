@@ -60,7 +60,10 @@ def _build_tiny_ps4x_2tap_model(*, asym_kv_min_hw: int = 8) -> CorrHyena4DV3:
 
 
 def test_g9a5_dry_run_meta_compliance_and_hygiene() -> None:
+    assert G9A5Spec().name == "g9a5_v2_s15b_no_occ"
+    assert G9A5Spec().inject_occ_residual is False
     rep = run_g9a5_dry_run_audit()
+    assert rep["arm"] == "g9a5_v2_s15b_no_occ"
     assert rep["n_tier1_matrices"] == 48
     assert abs(float(rep["zero1_8gpu_imbalance"]) - 1.0) < 1e-6
     assert rep["norm_counts"]["groupnorm_count"] == 18
@@ -100,9 +103,11 @@ def test_g9a5_live_ps4x_2tap_cpu_composition_identity_and_unpatch() -> None:
     with torch.no_grad():
         base_out = model(rgb, pm)
 
-    # 1. HR64-RidgeLDA alone must preserve exact step-0 output identity (both mask_logits and occ_logits!)
+    # 1. HR64-RidgeLDA alone (default inject_occ_residual=False) must preserve exact step-0 identity & occ_proj=None!
     spec_hr = G9A5Spec(enable_hr64_ridgelda=True, enable_asymkv_topk=False, d_lda=16, fuse_hidden=32)
+    assert spec_hr.inject_occ_residual is False
     install_g9a5_hr64_module(model, spec_hr)
+    assert model.decoder.s8_anchor_corr.hr64.occ_proj is None
     routing = _audit_g9a5_phase1_normuon_zero_leaks(model)
     assert routing["phase1_normuon_leaks"] == 0
     fwd_rep = reinstall_g9a5_compiled_forwards(model, spec_hr)
@@ -111,7 +116,7 @@ def test_g9a5_live_ps4x_2tap_cpu_composition_identity_and_unpatch() -> None:
         hr_out = model(rgb, pm)
     assert "hr64_lda_stats" in hr_out and hr_out["hr64_lda_stats"].shape == (B, T, 4)
     assert torch.allclose(hr_out["mask_logits"], base_out["mask_logits"], atol=1e-6)
-    assert torch.allclose(hr_out["occ_logits"], base_out["occ_logits"], atol=1e-6)
+    assert torch.equal(hr_out["occ_logits"], base_out["occ_logits"])
     assert unpatch_g9a5_runtime_hooks(model, restore_s8_module=True) >= 2
 
     # 2. Full g9a_5 composition (HR64-RidgeLDA + AsymKV-TopK on layers 6, 7) train fwd + bwd + 0 B drain!
@@ -182,6 +187,8 @@ def test_g9a5_cpu_edge_cases_min_hw_t1_and_nonsquare() -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for GB300 g9a_5 smoke test")
 def test_g9a5_gb300_gpu_pregate_smoke() -> None:
     rep = run_g9a5_gpu_smoke(seed=42)
+    assert rep["arm"] == "g9a5_v2_s15b_no_occ"
+    assert rep["inject_occ_residual"] is False and rep["occ_proj_present"] is False
     assert rep["all_finite"] is True
     assert rep["q1_v2_active_blocks"] == [1, 4, 5]
     assert rep["hr64_stats_seen"] is True
@@ -189,6 +196,9 @@ def test_g9a5_gb300_gpu_pregate_smoke() -> None:
     assert rep["stage_topk_calls"]["384_T8"] == 2
     assert rep["stage_topk_calls"]["512_T8"] == 2
     assert rep["stage_topk_calls"]["512_T16"] == 2
+    assert rep["a3d_fp8_plan_count"] == 0
+    assert [8200, 3272] in rep["s15_fp8_fwd_plan_lens"] and [8200, 3272] in rep["s15_fp8_bwd_plan_lens"]
+    assert [16392, 5832] in rep["s15_fp8_fwd_plan_lens"] and [16392, 5832] in rep["s15_fp8_bwd_plan_lens"]
     assert rep["ddp_grad_stride_mismatches"] == []
     assert rep["interleave_recompiles"] == 0
     assert rep["cooldown_recompiles"] == 0
@@ -197,4 +207,7 @@ def test_g9a5_gb300_gpu_pregate_smoke() -> None:
     assert rep["state_bus_clean"] is True
     assert rep["hexa_max_restore_diff"] == 0.0
     assert rep["norm_counts"]["groupnorm_count"] == 18 and rep["norm_counts"]["rmsnorm2d_count"] == 0
-    print(f"\n[g9a_5 GB300 Smoke] stage_ms={rep['stage_ms']} peak_vram={rep['peak_vram_gib']} GiB fp8_fwd={rep['cudnn_fp8_fwd_plan_lens']}")
+    print(
+        f"\n[g9a_5 v2 GB300 Smoke] stage_ms={rep['stage_ms']} peak_vram={rep['peak_vram_gib']} GiB "
+        f"s15_fp8_fwd={rep['s15_fp8_fwd_plan_lens']} a3d_fallback={rep['a3d_fp8_plan_count']}"
+    )

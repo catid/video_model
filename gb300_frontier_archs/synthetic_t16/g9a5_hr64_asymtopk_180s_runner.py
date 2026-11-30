@@ -177,8 +177,11 @@ from gb300_frontier_archs.transfer_ablations.schedules import (
 from second_opt.vos import attention_3d as a3d
 from second_opt.vos.models import _drop_path
 
-G9A5_ARM_NAME = "g9a5_hr64_asymtopk_s16"
-DEFAULT_G9A5_TMP_ROOT = "/dev/shm/gb300_tmp/g9a5_hr64_asymtopk_s16"
+G9A5_ARM_NAME = "g9a5_v2_s15b_no_occ"
+DEFAULT_G9A5_V1_ANCHOR_JSON = (
+    Path(__file__).resolve().parent / "results" / "g9a5_hr64_asymtopk_s16.json"
+)
+DEFAULT_G9A5_TMP_ROOT = "/dev/shm/gb300_tmp/g9a5_v2_s15b_no_occ"
 # Extend `S15b` FP8 SDPA KV whitelist with `5832` (`512² T=16`: `8 + 1024 + 15*(256+64) = 5832`, `%8==0`)!
 G9A5_FP8_SDPA_QLS: frozenset[int] = ASYMKV_TOPK_FP8_SDPA_QLS
 G9A5_FP8_SDPA_KVLS: frozenset[int] = ASYMKV_TOPK_FP8_SDPA_KVLS | frozenset({5832})
@@ -186,10 +189,10 @@ G9A5_FP8_SDPA_KVLS: frozenset[int] = ASYMKV_TOPK_FP8_SDPA_KVLS | frozenset({5832
 
 @dataclass(frozen=True)
 class G9A5Spec:
-    """Configuration for the 1-variable Gen 9A `g9a_5` (`HR64-RidgeLDA + AsymKV-TopK`) `180s` Arm."""
+    """Configuration for the 1-variable Gen 9A `g9a_5` v2 (`S15b` AsymKV-TopK + `HR64-RidgeLDA`, `no_occ`) `180s` Arm."""
 
     name: str = G9A5_ARM_NAME
-    short: str = "g9a5_hr64_asymtopk_s16"
+    short: str = "g9a5_v2_s15b_no_occ"
     base_arm: str = G9_LOSSV2_ARM4
     enable_hr64_ridgelda: bool = True
     enable_asymkv_topk: bool = True
@@ -199,7 +202,7 @@ class G9A5Spec:
     min_ridge_lambda: float = 1e-3
     init_tau: float = 12.0
     fuse_hidden: int = 32
-    inject_occ_residual: bool = True
+    inject_occ_residual: bool = False
     topk_layers: tuple[int, ...] = (6, 7)
     k_512: int = 64
     k_640: int = 96
@@ -592,6 +595,18 @@ def attach_g9a5_runtime_hooks(raw_model: nn.Module, spec: G9A5Spec) -> dict[str,
         if mid_wrap is None or dec_wrap is None:
             raise RuntimeError("Missing mid_corr_block or decoder for AsymKV-TopK runtime hooks")
 
+        blocks = getattr(raw, "blocks", None)
+        min_hw_candidates: list[int] = []
+        if blocks is not None:
+            for layer_i in spec.topk_layers:
+                li = int(layer_i)
+                if 0 <= li < len(blocks):
+                    blk = getattr(blocks[li], "_orig_mod", blocks[li])
+                    mixer = getattr(blk, "mixer", None)
+                    if isinstance(mixer, a3d.FlashAttention3D):
+                        min_hw_candidates.append(int(getattr(mixer, "asym_kv_min_hw", 24)))
+        min_hw_gate = min(min_hw_candidates) if min_hw_candidates else 24
+
         def _mid_post_hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
             state_bus["topk_idx"] = None
             state_bus["topk_thw"] = None
@@ -602,6 +617,10 @@ def attach_g9a5_runtime_hooks(raw_model: nn.Module, spec: G9A5Spec) -> dict[str,
             mrg = out.get("fg_bg_margin")
             if ml is None or mrg is None:
                 return
+            t_cur = int(ml.shape[1])
+            hp_cur, wp_cur = int(ml.shape[-2]), int(ml.shape[-1])
+            if t_cur <= 1 or min(hp_cur, wp_cur) < min_hw_gate:
+                return
             p_mid = torch.sigmoid(ml.detach().float())
             tk_idx, _ = select_asymkv_topk_indices(
                 p_mid,
@@ -611,7 +630,7 @@ def attach_g9a5_runtime_hooks(raw_model: nn.Module, spec: G9A5Spec) -> dict[str,
                 margin_weight=float(spec.margin_weight),
             )
             state_bus["topk_idx"] = tk_idx
-            state_bus["topk_thw"] = (int(p_mid.shape[1]), int(p_mid.shape[-2]), int(p_mid.shape[-1]))
+            state_bus["topk_thw"] = (t_cur, hp_cur, wp_cur)
 
         def _dec_drain_hook(_mod: nn.Module, _inp: Any, _out: Any) -> None:
             state_bus["topk_idx"] = None
@@ -620,7 +639,6 @@ def attach_g9a5_runtime_hooks(raw_model: nn.Module, spec: G9A5Spec) -> dict[str,
         saved_rt["hook_handles"].append(mid_wrap.register_forward_hook(_mid_post_hook))
         saved_rt["hook_handles"].append(dec_wrap.register_forward_hook(_dec_drain_hook))
 
-        blocks = getattr(raw, "blocks", None)
         if blocks is not None:
             for layer_i in spec.topk_layers:
                 li = int(layer_i)
@@ -886,6 +904,13 @@ def _collect_cudnn_fp8_plan_lens() -> tuple[list[tuple[int, int]], list[tuple[in
     bwd_set = {(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._BWD_PLAN_CACHE} | {
         (int(k[3]), int(k[4])) for k in a3d._CUDNN_BWD_PLAN_CACHE
     }
+    return sorted(fwd_set), sorted(bwd_set)
+
+
+def _collect_s15_cudnn_fp8_plan_lens() -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Collect cuDNN FP8 SDPA plan shapes strictly from `S15b`'s `_cudnn_fp8_mod` caches (proving zero `a3d` fallback!)."""
+    fwd_set = {(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._FWD_PLAN_CACHE}
+    bwd_set = {(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._BWD_PLAN_CACHE}
     return sorted(fwd_set), sorted(bwd_set)
 
 
@@ -1367,17 +1392,19 @@ def run_g9a5_gpu_smoke(
             if sz > 256 and t_len == 8:
                 _reset_gen9_trunk_rings(raw_model)
             times: list[float] = []
-            for k in range(3):
+            for k in range(4):
                 step_i += 1
                 ms = _one_step(
-                    sz, t_len, step_i, prog, b=(2 if t_len == 16 else 4), check_grads=(sz == 512 and t_len == 8 and k == 2)
+                    sz, t_len, step_i, prog, b=(2 if t_len == 16 else 4), check_grads=(sz == 512 and t_len == 8 and k == 3)
                 )
-                if k >= 1:
+                if k >= 2:
                     times.append(ms)
             stage_ms[f"{sz}_T{t_len}"] = round(statistics.median(times), 3)
             stage_topk_calls[f"{sz}_T{t_len}"] = int(raw_model._g9a5_state_bus.get("topk_calls", 0))
 
         cudnn_fp8_fwd_lens, cudnn_fp8_bwd_lens = _collect_cudnn_fp8_plan_lens()
+        s15_fp8_fwd_lens, s15_fp8_bwd_lens = _collect_s15_cudnn_fp8_plan_lens()
+        a3d_fp8_plan_count = len(a3d._CUDNN_FWD_PLAN_CACHE) + len(a3d._CUDNN_BWD_PLAN_CACHE)
 
         # Interleave T=8 <-> T=16 & Step-90% BF16 cooldown recompile check
         c0 = dynamo_compile_count()
@@ -1427,6 +1454,14 @@ def run_g9a5_gpu_smoke(
         )
         peak_vram_gib = round(torch.cuda.max_memory_allocated(dev) / (1024.0**3), 3)
 
+        dec_orig = getattr(raw_model.decoder, "_orig_mod", raw_model.decoder)
+        occ_proj_present = (
+            isinstance(getattr(dec_orig, "s8_anchor_corr", None), _HR64S8AnchorWrapper)
+            and dec_orig.s8_anchor_corr.hr64.occ_proj is not None
+        )
+        assert occ_proj_present == bool(arm_spec.inject_occ_residual), (
+            f"occ_proj_present={occ_proj_present} != inject_occ_residual={arm_spec.inject_occ_residual}"
+        )
         assert hr64_stats_seen, "hr64_lda_stats never emitted during smoke!"
         assert stage_topk_calls["256_T8"] == 0, f"Expected 256_T8 dense fallback (0 topk calls), got {stage_topk_calls}"
         assert stage_topk_calls["384_T8"] == 2 and stage_topk_calls["512_T8"] == 2 and stage_topk_calls["512_T16"] == 2
@@ -1437,11 +1472,18 @@ def run_g9a5_gpu_smoke(
         assert state_bus_clean, "g9a5 state_bus not emptied after eval!"
         assert hexa_max_restore_diff == 0.0, f"hexa_max_restore_diff={hexa_max_restore_diff}"
         if is_cudnn_fp8_sdpa_available(dev):
-            assert (8200, 3272) in cudnn_fp8_fwd_lens and (8200, 3272) in cudnn_fp8_bwd_lens
-            assert (16392, 5832) in cudnn_fp8_fwd_lens and (16392, 5832) in cudnn_fp8_bwd_lens
+            assert (8200, 3272) in s15_fp8_fwd_lens and (8200, 3272) in s15_fp8_bwd_lens, (
+                f"Expected (8200, 3272) in S15b plan cache, got fwd={s15_fp8_fwd_lens} bwd={s15_fp8_bwd_lens}"
+            )
+            assert (16392, 5832) in s15_fp8_fwd_lens and (16392, 5832) in s15_fp8_bwd_lens, (
+                f"Expected (16392, 5832) in S15b plan cache, got fwd={s15_fp8_fwd_lens} bwd={s15_fp8_bwd_lens}"
+            )
+            assert a3d_fp8_plan_count == 0, f"Unexpected fallback to unfused a3d FP8 SDPA ({a3d_fp8_plan_count} plans)!"
 
         return {
             "arm": arm_spec.name,
+            "inject_occ_residual": bool(arm_spec.inject_occ_residual),
+            "occ_proj_present": occ_proj_present,
             "all_finite": True,
             "q1_v2_active_blocks": q1_active,
             "hr64_stats_seen": hr64_stats_seen,
@@ -1449,6 +1491,9 @@ def run_g9a5_gpu_smoke(
             "checked_hr64_params": checked_hr64_params,
             "checked_attn67_params": checked_attn67_params,
             "ddp_grad_stride_mismatches": ddp_mismatches,
+            "s15_fp8_fwd_plan_lens": [list(x) for x in s15_fp8_fwd_lens],
+            "s15_fp8_bwd_plan_lens": [list(x) for x in s15_fp8_bwd_lens],
+            "a3d_fp8_plan_count": int(a3d_fp8_plan_count),
             "cudnn_fp8_fwd_plan_lens": [list(x) for x in cudnn_fp8_fwd_lens],
             "cudnn_fp8_bwd_plan_lens": [list(x) for x in cudnn_fp8_bwd_lens],
             "stage_ms": stage_ms,
@@ -1869,6 +1914,8 @@ def _run_g9a5_iso_time_inner(
         }
 
     cudnn_fp8_fwd_lens, cudnn_fp8_bwd_lens = _collect_cudnn_fp8_plan_lens()
+    s15_fp8_fwd_lens, s15_fp8_bwd_lens = _collect_s15_cudnn_fp8_plan_lens()
+    a3d_fp8_plan_count = len(a3d._CUDNN_FWD_PLAN_CACHE) + len(a3d._CUDNN_BWD_PLAN_CACHE)
 
     _apply_g9a5_cooldown_bf16(raw_model, optimizer=None)
     eval_criterion = unpatch_vos_loss_q4_wave7(unpatch_vos_loss_gen9_v2(criterion)).to(device)
@@ -2007,6 +2054,8 @@ def _run_g9a5_iso_time_inner(
             "use_g9_s3_okls": True,
             "enable_hr64_ridgelda": bool(arm_spec.enable_hr64_ridgelda),
             "enable_asymkv_topk": bool(arm_spec.enable_asymkv_topk),
+            "inject_occ_residual": bool(arm_spec.inject_occ_residual),
+            "s15_asymkv_topk_fp8_sdpa": True,
             "hr64_d_lda": int(arm_spec.d_lda),
             "hr64_k_neg": int(arm_spec.k_neg),
             "hr64_fuse_hidden": int(arm_spec.fuse_hidden),
@@ -2074,6 +2123,9 @@ def _run_g9a5_iso_time_inner(
             "cooldown_info": cooldown_info,
             "eval_recompiles": int(eval_recompiles),
             "eval_cache_delta": int(eval_cache_delta),
+            "s15_fp8_fwd_plan_lens": [list(x) for x in s15_fp8_fwd_lens],
+            "s15_fp8_bwd_plan_lens": [list(x) for x in s15_fp8_bwd_lens],
+            "a3d_fp8_plan_count": int(a3d_fp8_plan_count),
             "cudnn_fp8_fwd_plan_lens": [list(x) for x in cudnn_fp8_fwd_lens],
             "cudnn_fp8_bwd_plan_lens": [list(x) for x in cudnn_fp8_bwd_lens],
             "calib_ms": ({f"{k[0]}_T{k[1]}": v for k, v in calib_ms.items()} if calib_ms is not None else None),
@@ -2092,6 +2144,7 @@ def _run_g9a5_iso_time_inner(
     )
     result["domain_focus_summary"] = _extract_focus_metrics(result)
     result["comparison_vs_g9_lossv2_arm4"] = build_comparison_vs_anchor(result, DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON)
+    result["comparison_vs_g9a5_v1"] = build_comparison_vs_anchor(result, DEFAULT_G9A5_V1_ANCHOR_JSON)
     result["comparison_vs_g9_lossv2_arm2"] = build_comparison_vs_anchor(result, DEFAULT_G9_LOSSV2_ARM2_ANCHOR_JSON)
     result["comparison_vs_g9_arm1"] = build_comparison_vs_anchor(result, DEFAULT_G9_ARM1_ANCHOR_JSON)
     result["comparison_vs_g8b_arm4"] = build_comparison_vs_anchor(result, DEFAULT_G8B_ARM4_ANCHOR_JSON)
@@ -2100,13 +2153,15 @@ def _run_g9a5_iso_time_inner(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Gen 9A `g9a5_hr64_asymtopk_s16` 180s Iso-Time Showdown (Arm 4 + HR64-RidgeLDA + AsymKV-TopK)."
+        description="Gen 9A `g9a5_v2_s15b_no_occ` 180s Iso-Time Showdown (Arm 4 + S15b AsymKV-TopK + HR64-RidgeLDA, no_occ)."
     )
     p.add_argument("--dry-run", action="store_true", help="Zero-GPU meta/CPU readiness audit.")
     p.add_argument("--smoke", action="store_true", help="Fast GB300 pre-gate smoke test.")
     p.add_argument("--steps", type=int, default=None, help="Fixed step count (overrides --budget-s).")
     p.add_argument("--budget-s", type=float, default=180.0, help="Iso-time budget in seconds (default: 180.0).")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--name", type=str, default=G9A5_ARM_NAME, help="Arm name tag for output JSON.")
+    p.add_argument("--inject-occ-residual", action="store_true", help="Opt-in HR64 occ_proj residual (default: False).")
     p.add_argument("--val-batch-size", type=int, default=16)
     p.add_argument("--t16-val-batch-size", type=int, default=8)
     p.add_argument("--val-max-batches", type=int, default=None)
@@ -2119,7 +2174,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    spec = G9A5Spec()
+    spec = G9A5Spec(
+        name=str(args.name),
+        short=str(args.name),
+        inject_occ_residual=bool(args.inject_occ_residual),
+    )
     if args.dry_run:
         res = run_g9a5_dry_run_audit(spec=spec)
     elif args.smoke:
