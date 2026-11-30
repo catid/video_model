@@ -170,21 +170,43 @@ from gb300_frontier_archs.transfer_ablations.schedules import (
     compute_lr_scale,
 )
 
-# Optional Gen 9 Eval-v3 + 640^2 SIREN patch (automatically active when gen9_frontier is present!)
+# Optional Gen 9 Eval-v3 + 640^2 SIREN patch + g9a_6/Q8 Triton pillar (active when gen9_frontier is present!)
 try:
     from gb300_frontier_archs.gen9_frontier.arch_pillars import (
+        compute_causal_obj_dist_q8_loss as _compute_causal_obj_dist_q8_loss,
         patch_siren_640_coord_step as _patch_siren_640_coord_step,
         unpatch_siren_640_coord_step as _unpatch_siren_640_coord_step,
+    )
+    from gb300_frontier_archs.gen9_frontier.causal_objdist_q8_triton import (
+        CausalObjDistQ8Triton as _CausalObjDistQ8Triton,
     )
     from gb300_frontier_archs.gen9_frontier.eval_v3_and_recipe_cure import (
         evaluate_gen9_eval_v3_manifest as _evaluate_gen9_eval_v3_manifest,
     )
+    from gb300_frontier_archs.gen9_frontier.g9a_6_gdnfreeze_motion import (
+        OcclusionGDN2FreezeGate as _OcclusionGDN2FreezeGate,
+        StrideAdaptiveSAMURAIMotionGate as _StrideAdaptiveSAMURAIMotionGate,
+        attach_g9a6_runtime_hooks as _attach_g9a6_runtime_hooks,
+        patch_g9a6_complete_pillar as _patch_g9a6_complete_pillar,
+        reinstall_g9a6_mid_corr_forward as _reinstall_g9a6_mid_corr_forward,
+        reinstall_g9a6_s16_q8_decoder_forward as _reinstall_g9a6_s16_q8_decoder_forward,
+        unpatch_g9a6_runtime_hooks as _unpatch_g9a6_runtime_hooks,
+    )
 
     _HAS_GEN9_EVAL_V3 = True
 except Exception:  # pragma: no cover
+    _compute_causal_obj_dist_q8_loss = None  # type: ignore[assignment]
+    _CausalObjDistQ8Triton = None  # type: ignore[assignment]
     _patch_siren_640_coord_step = None  # type: ignore[assignment]
     _unpatch_siren_640_coord_step = None  # type: ignore[assignment]
     _evaluate_gen9_eval_v3_manifest = None  # type: ignore[assignment]
+    _OcclusionGDN2FreezeGate = None  # type: ignore[assignment]
+    _StrideAdaptiveSAMURAIMotionGate = None  # type: ignore[assignment]
+    _attach_g9a6_runtime_hooks = None  # type: ignore[assignment]
+    _patch_g9a6_complete_pillar = None  # type: ignore[assignment]
+    _reinstall_g9a6_mid_corr_forward = None  # type: ignore[assignment]
+    _reinstall_g9a6_s16_q8_decoder_forward = None  # type: ignore[assignment]
+    _unpatch_g9a6_runtime_hooks = None  # type: ignore[assignment]
     _HAS_GEN9_EVAL_V3 = False
 
 
@@ -195,6 +217,7 @@ G9_LOSSV2_ARM4 = "g9_lossv2_arm4_s16_g9s3_ldistv2"
 G9_LOSSV2_ARM5 = "g9_lossv2_arm5_640_stage4_s16_hyena640"
 G9_LOSSV2_ARM6 = "g9_lossv2_arm6_brier_coswsd35_s16"
 G9_LOSSV2_ARM7 = "g9_lossv2_arm7_b1_longstride_s16"
+G9_LOSSV2_ARM8 = "g9_lossv2_arm8_chimera_b1_g9a6_q8"
 
 GEN9_STAGE4_640_CURRICULUM_NAME = "g9a8_4stage_10_25_50_15_640"
 GEN9_STAGE4_640_CURRICULUM = HorizonCurriculum(
@@ -238,6 +261,17 @@ DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON = (
     Path(__file__).resolve().parent
     / "results"
     / f"{G9_LOSSV2_ARM4}.json"
+)
+DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM7}.json"
+)
+DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON = (
+    Path(__file__).resolve().parent.parent
+    / "gen9_frontier"
+    / "results"
+    / "g9_arm4_triton_q8_gdnfreeze_nobrier.json"
 )
 DISTRACTOR_FOCUS_DOMAINS: tuple[str, ...] = ("dancetrack", "mosev2", "personpath22", "lvos_v2", "fred")
 
@@ -310,6 +344,13 @@ class Gen9LossV2ArmSpec:
     b1_mode: str = "v8_clean"
     b1_longstride_prob: float = 0.50
     b1_compile_gpu_aug: bool = True
+    # Gen 9A Follow-Up Arm 8 (Chimera: `g9a_1` `B1` + `g9a_6` GDN2-Freeze + SAMURAI + Triton Q8, occ_brier=0!)
+    use_g9a6_pillar: bool = False
+    g9a6_enable_q8_triton: bool = False
+    g9a6_enable_gdn_freeze: bool = False
+    g9a6_enable_stride_motion: bool = False
+    q8_aux_weight: float = 0.0
+    q8_dist_weight: float = 0.0
 
 
 GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
@@ -452,6 +493,42 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
         b1_longstride_prob=0.50,
         b1_compile_gpu_aug=True,
     ),
+    G9_LOSSV2_ARM8: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM8,
+        short="g9_lossv2_arm8_chimera_b1_g9a6_q8",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9A Chimera Arm 8 (`#608` Part B): composes our two orthogonal Gen 9A champions directly onto "
+            "Arm 4 (S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaPowerEMASWA gen9_cd10 + pure L_dist v2 ONLY, "
+            "L_proto=0, L_flicker=0, occ_brier=0, cosWSD 0.30, tsp=0.0): `g9a_1` B1 Online Long-Stride Aug "
+            "(`7a46b00`: p_b1=0.40 sweet spot, b1_occ=0.65, b1_dist_paste=0.55, L_dist donor union, 0 recompiles) "
+            "+ `g9a_6` Complete Pillar (`33cd19e` + `8e4352a` + `9348622`: GDN2 Layer-5 Freeze + Stride-Adaptive "
+            "SAMURAIMotionGate + 1.23ms Pure-Triton CausalObjDistQ8Triton, q8_aux=0.15, q8_dist=0.10, occ_brier=0.0)!"
+        ),
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=512,
+        use_hyena_640_wave10=False,
+        curriculum_name=GEN8A_CURRICULUM_NAME,
+        schedule_name=GEN8A_SCHEDULE_NAME,
+        occ_brier_weight=0.0,
+        eval_pure_640_primary=False,
+        use_b1_longstride_aug=True,
+        b1_mode="v8_clean",
+        b1_longstride_prob=0.40,
+        b1_compile_gpu_aug=True,
+        use_g9a6_pillar=True,
+        g9a6_enable_q8_triton=True,
+        g9a6_enable_gdn_freeze=True,
+        g9a6_enable_stride_motion=True,
+        q8_aux_weight=0.15,
+        q8_dist_weight=0.10,
+    ),
 }
 
 GEN9_LOSSV2_ALIASES: dict[str, str] = {
@@ -486,7 +563,100 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     "b1_longstride_s16": G9_LOSSV2_ARM7,
     "g9a_1": G9_LOSSV2_ARM7,
     G9_LOSSV2_ARM7: G9_LOSSV2_ARM7,
+    "arm8": G9_LOSSV2_ARM8,
+    "g9_lossv2_arm8": G9_LOSSV2_ARM8,
+    "chimera_b1_g9a6_q8": G9_LOSSV2_ARM8,
+    "chimera": G9_LOSSV2_ARM8,
+    G9_LOSSV2_ARM8: G9_LOSSV2_ARM8,
 }
+
+
+def _audit_g9a6_phase1_normuon_zero_leaks(raw_model: nn.Module) -> dict[str, int]:
+    """Verify ZERO `g9a_6`/`Q8` params leak into Phase-1 NorMuon (all routed to Phase-2 aux_conv / c_adamw)."""
+    from second_opt.optimizers.common import _is_aux_conv_normuon_eligible, _is_post_trunk_aux_conv
+
+    p1_n = p2_n = cadam_n = 0
+    for name, p in raw_model.named_parameters():
+        if not any(tok in name for tok in ("obj_dist_q8", "gdn_freeze_gate", "motion_gate")):
+            continue
+        if _is_aux_conv_normuon_eligible(name, p):
+            if _is_post_trunk_aux_conv(name):
+                p2_n += int(p.numel())
+            else:
+                p1_n += int(p.numel())
+        else:
+            cadam_n += int(p.numel())
+    if p1_n != 0:
+        raise RuntimeError(f"Phase-1 NorMuon leak detected in g9a_6/Q8 modules: {p1_n} params!")
+    return {"phase1_normuon_leaks": p1_n, "phase2_normuon_params": p2_n, "cadamw_params": cadam_n}
+
+
+def _compute_optional_q8_loss(
+    *,
+    spec: Gen9LossV2ArmSpec,
+    out: dict[str, Any],
+    target_masks: torch.Tensor,
+    distractor_mask: torch.Tensor | None,
+    valid_frame_mask: torch.Tensor | None,
+    ignore_pixel_mask: torch.Tensor | None,
+    cur_ldist_w: float,
+    return_metrics: bool = False,
+) -> tuple[torch.Tensor | None, dict[str, float], bool]:
+    """Compute Pure-Triton `CausalObjDistQ8Triton` auxiliary + distractor loss when enabled on Arm 8."""
+    if (
+        not spec.use_g9a6_pillar
+        or not spec.g9a6_enable_q8_triton
+        or "q8_bias_s4" not in out
+        or "q8_bg_lse_s4" not in out
+    ):
+        return None, {}, False
+    if _compute_causal_obj_dist_q8_loss is None:
+        raise RuntimeError("compute_causal_obj_dist_q8_loss unavailable for g9a_6 arm!")
+    q8_dist_eff = float(spec.q8_dist_weight) if float(cur_ldist_w) > 0.0 else 0.0
+    l_q8, q8_m = _compute_causal_obj_dist_q8_loss(
+        out["q8_bias_s4"],
+        out["q8_bg_lse_s4"],
+        target_masks,
+        distractor_mask=distractor_mask,
+        valid_frame_mask=valid_frame_mask,
+        ignore_pixel_mask=ignore_pixel_mask,
+        aux_weight=float(spec.q8_aux_weight),
+        dist_weight=q8_dist_eff,
+        return_metrics=bool(return_metrics),
+    )
+    return l_q8, dict(q8_m or {}), True
+
+
+def _extract_g9a6_learned_scalars(raw_model: nn.Module) -> dict[str, Any] | None:
+    """Snapshot learned `g9a_6` (`GDN2-Freeze`, `SAMURAIMotionGate`, `CausalObjDistQ8Triton`) scalars before eval."""
+    mid_orig = getattr(raw_model.mid_corr_block, "_orig_mod", raw_model.mid_corr_block)
+    scalars: dict[str, Any] = {}
+    if _OcclusionGDN2FreezeGate is not None and isinstance(
+        getattr(mid_orig, "gdn_freeze_gate", None), _OcclusionGDN2FreezeGate
+    ):
+        fg = mid_orig.gdn_freeze_gate
+        scalars["gdn_freeze"] = {
+            "w_b": round(float(fg.w_b.detach().item()), 5),
+            "b_b": round(float(fg.b_b.detach().item()), 5),
+        }
+    if _StrideAdaptiveSAMURAIMotionGate is not None and isinstance(
+        getattr(mid_orig, "motion_gate", None), _StrideAdaptiveSAMURAIMotionGate
+    ):
+        mg = mid_orig.motion_gate
+        scalars["stride_motion"] = {
+            "a_m": round(float(torch.nn.functional.softplus(mg.raw_a_m.detach()).item()), 5),
+            "b_m": round(float(torch.nn.functional.softplus(mg.raw_b_m.detach()).item()), 5),
+            "c_m": round(float(mg.bias_m.detach().item()), 5),
+        }
+    if _CausalObjDistQ8Triton is not None and isinstance(
+        getattr(mid_orig, "obj_dist_q8", None), _CausalObjDistQ8Triton
+    ):
+        q8m = mid_orig.obj_dist_q8
+        scalars["q8_triton"] = {
+            "tanh_gamma_q": round(float(torch.tanh(q8m.gamma_q.detach()).item()), 5),
+            "alpha_q": round(float(q8m.alpha_q.detach().item()), 5),
+        }
+    return scalars or None
 
 
 def build_b1_config_for_spec(spec: Gen9LossV2ArmSpec) -> B1LongStrideConfig | None:
@@ -1277,6 +1447,21 @@ def build_gen9_lossv2_stack(
         grad_checkpoint=False,
     ).to(dev)
 
+    # 1b. Optional Gen 9A `g9a_6` Complete Pillar (`CausalObjDistQ8Triton` + `GDN2` Layer-5 Freeze +
+    #     `StrideAdaptiveSAMURAIMotionGate`) attached BEFORE partition & trunk patches (zero Phase-1 NorMuon leaks!)
+    g9a6_patch_rep: dict[str, Any] | None = None
+    g9a6_routing_audit: dict[str, int] | None = None
+    if spec.use_g9a6_pillar:
+        if _patch_g9a6_complete_pillar is None:
+            raise RuntimeError(f"{arm}: patch_g9a6_complete_pillar unavailable!")
+        g9a6_patch_rep = _patch_g9a6_complete_pillar(
+            raw_model,
+            enable_q8_triton=bool(spec.g9a6_enable_q8_triton),
+            enable_gdn_freeze=bool(spec.g9a6_enable_gdn_freeze),
+            enable_stride_motion=bool(spec.g9a6_enable_stride_motion),
+        )
+        g9a6_routing_audit = _audit_g9a6_phase1_normuon_zero_leaks(raw_model)
+
     # 2. Apply Gen 9A `Q1-v2 Hybrid` + `S15b` + lossless S14/S16 mixers (+ Wave-10 Hyena-640 on Arm 5)
     patch_info = _apply_gen9_trunk_and_s14_patches(
         raw_model,
@@ -1288,6 +1473,17 @@ def build_gen9_lossv2_stack(
     )
     if dev.type == "cuda":
         patch_info["cudnn_fp8_available"] = bool(is_cudnn_fp8_sdpa_available(dev))
+
+    # 2b. Re-install composed `S16 + Q8` decoder forward & `Q2 + StrideAdaptiveSAMURAIMotionGate` mid_corr forward!
+    if spec.use_g9a6_pillar:
+        if _reinstall_g9a6_s16_q8_decoder_forward is None or _reinstall_g9a6_mid_corr_forward is None:
+            raise RuntimeError(f"{arm}: g9a_6 forward reinstall helpers unavailable!")
+        s16_q8_ok = _reinstall_g9a6_s16_q8_decoder_forward(raw_model) if spec.g9a6_enable_q8_triton else True
+        q2_mid_ok = _reinstall_g9a6_mid_corr_forward(raw_model) if spec.g9a6_enable_stride_motion else True
+        if not s16_q8_ok or not q2_mid_ok:
+            raise RuntimeError(
+                f"{arm}: failed to compose S16+Q8/Q2+Motion forwards: s16_q8={s16_q8_ok}, q2_mid={q2_mid_ok}"
+            )
 
     # 3. Partition + Compliance Audit + ShardingPlan + channels_last + PS4x-W8
     partition = partition_vos_model(raw_model)
@@ -1444,11 +1640,24 @@ def build_gen9_lossv2_stack(
     else:
         model = raw_model
 
+    g9a6_hook_info: dict[str, Any] | None = None
+    if spec.use_g9a6_pillar:
+        if _attach_g9a6_runtime_hooks is None:
+            raise RuntimeError(f"{arm}: attach_g9a6_runtime_hooks unavailable!")
+        g9a6_hook_info = _attach_g9a6_runtime_hooks(
+            raw_model,
+            compile_q8_mid=bool(dev.type == "cuda" and compile_regions),
+        )
+
     if [id(p) for p in raw_model.parameters()] != pre_param_ids:
         raise RuntimeError(f"Post-optimizer patching mutated nn.Parameter identities on {arm}!")
     if _count_trunk_cudagraph_wrappers(raw_model) != 0:
         raise RuntimeError(f"{arm}: trunk CUDAGraph wrapper unexpectedly present after compile!")
 
+    patch_info["use_g9a6_pillar"] = bool(spec.use_g9a6_pillar)
+    patch_info["g9a6_complete_pillar"] = _to_jsonable(g9a6_patch_rep)
+    patch_info["g9a6_routing_audit"] = _to_jsonable(g9a6_routing_audit)
+    patch_info["g9a6_runtime_hooks"] = _to_jsonable(g9a6_hook_info)
     patch_info["channels_last_1x1_converted"] = cl_1x1_n
     patch_info["ps4x_sobel_wave8"] = _to_jsonable(ps4x_w8_rep)
     patch_info["mfbank_corr_q2_wave7"]["compiled_corr_in_mods"] = q2_compiled_corr_in
@@ -1798,6 +2007,21 @@ def run_gen9_lossv2_dry_run_audit(
             f"{arm}: expected Hyena l_cache=(1,{expected_l_hw},{expected_l_hw}), got {hyena_lcaches}"
         )
 
+        g9a6_meta_rep = None
+        g9a6_routing_meta = None
+        if spec.use_g9a6_pillar:
+            assert _patch_g9a6_complete_pillar is not None
+            assert _reinstall_g9a6_s16_q8_decoder_forward is not None
+            assert _reinstall_g9a6_mid_corr_forward is not None
+            assert _unpatch_g9a6_runtime_hooks is not None
+            g9a6_meta_rep = _patch_g9a6_complete_pillar(
+                m,
+                enable_q8_triton=bool(spec.g9a6_enable_q8_triton),
+                enable_gdn_freeze=bool(spec.g9a6_enable_gdn_freeze),
+                enable_stride_motion=bool(spec.g9a6_enable_stride_motion),
+            )
+            g9a6_routing_meta = _audit_g9a6_phase1_normuon_zero_leaks(m)
+
         pre_ids = [id(p) for p in m.parameters()]
         p_info = _apply_gen9_trunk_and_s14_patches(
             m,
@@ -1807,13 +2031,18 @@ def run_gen9_lossv2_dry_run_audit(
             use_s16_decoder=eff_s16,
             use_hyena_640_wave10=bool(spec.use_hyena_640_wave10),
         )
+        if spec.use_g9a6_pillar:
+            assert _reinstall_g9a6_s16_q8_decoder_forward is not None
+            assert _reinstall_g9a6_mid_corr_forward is not None
+            assert _reinstall_g9a6_s16_q8_decoder_forward(m) is True
+            assert _reinstall_g9a6_mid_corr_forward(m) is True
         part = partition_vos_model(m)
         comp = audit_model_compliance(m, part)
         ps4x_rep = patch_ps4x_sobel_wave8(m, fix_1x1_ddp_grad_stride=True)
         post_ids = [id(p) for p in m.parameters()]
         assert post_ids == pre_ids, f"Param IDs mutated on {arm}!"
 
-        # Clean unpatch round-trip verification for PtrBank-W8, Gen 9A Q1-v2, S16 decoder, & Hyena-640 Wave-10
+        # Clean unpatch round-trip verification for PtrBank-W8, Gen 9A Q1-v2, S16 decoder, Hyena-640 Wave-10, & g9a_6
         un_ptr = unpatch_ptr_distractor_mfbank_wave8(m)
         assert un_ptr == 1
         mf_m = [x for x in m.modules() if isinstance(x, SelfBootstrappedMultiFrameBank)][0]
@@ -1826,6 +2055,10 @@ def run_gen9_lossv2_dry_run_audit(
         if spec.use_hyena_640_wave10:
             un_h640 = unpatch_hyena_640_wave10(m)
             assert un_h640 == spec.expected_h, f"Expected {spec.expected_h} Hyena-640 hooks restored, got {un_h640}"
+        if spec.use_g9a6_pillar:
+            assert _unpatch_g9a6_runtime_hooks is not None
+            un_g9a6 = _unpatch_g9a6_runtime_hooks(m)
+            assert un_g9a6 >= 1, f"Expected >=1 g9a_6 runtime hook restored on {arm}, got {un_g9a6}"
 
         # Verify VOSLossGen9V2 wrapping VOSLossQ4 + double-unpatch round-trip on CPU
         c_base = VOSLoss(
@@ -1914,15 +2147,16 @@ def run_gen9_lossv2_dry_run_audit(
                 raise AssertionError("Expected patch_prefetcher_b1_aug to refuse training=False!")
             except ValueError:
                 pass
+            b1_peaks = {"b1_longstride_prob": float(spec.b1_longstride_prob)}
             b1_cpu_check = {
                 "b1_active_frac": round(b1_frac, 4),
                 "t0_intact": t0_intact,
                 "dist_union_px": dist_union_px,
                 "dist_fg_overlap_px": dist_overlap_px,
                 "eval_refusal_verified": True,
-                "cd_p0.00": compute_b1_cooldown_probs(0.00, aug_cooldown_frac=spec.aug_cooldown_frac, aug_cooldown_end_frac=spec.aug_cooldown_end_frac, mode=spec.b1_mode),
-                "cd_p0.90": compute_b1_cooldown_probs(0.90, aug_cooldown_frac=spec.aug_cooldown_frac, aug_cooldown_end_frac=spec.aug_cooldown_end_frac, mode=spec.b1_mode),
-                "cd_p1.00": compute_b1_cooldown_probs(1.00, aug_cooldown_frac=spec.aug_cooldown_frac, aug_cooldown_end_frac=spec.aug_cooldown_end_frac, mode=spec.b1_mode),
+                "cd_p0.00": compute_b1_cooldown_probs(0.00, aug_cooldown_frac=spec.aug_cooldown_frac, aug_cooldown_end_frac=spec.aug_cooldown_end_frac, mode=spec.b1_mode, peaks=b1_peaks),
+                "cd_p0.90": compute_b1_cooldown_probs(0.90, aug_cooldown_frac=spec.aug_cooldown_frac, aug_cooldown_end_frac=spec.aug_cooldown_end_frac, mode=spec.b1_mode, peaks=b1_peaks),
+                "cd_p1.00": compute_b1_cooldown_probs(1.00, aug_cooldown_frac=spec.aug_cooldown_frac, aug_cooldown_end_frac=spec.aug_cooldown_end_frac, mode=spec.b1_mode, peaks=b1_peaks),
             }
 
         arm_audits[arm] = {
@@ -1950,6 +2184,9 @@ def run_gen9_lossv2_dry_run_audit(
             "occ_brier_cpu_check": brier_cpu_check,
             "use_b1_longstride_aug": bool(spec.use_b1_longstride_aug),
             "b1_cpu_check": b1_cpu_check,
+            "use_g9a6_pillar": bool(spec.use_g9a6_pillar),
+            "g9a6_patch": _to_jsonable(g9a6_meta_rep),
+            "g9a6_routing": _to_jsonable(g9a6_routing_meta),
             "mf_bank_out_dim": p_info["mf_bank_out_dim"],
             "ps4x_sobel_wave8": _to_jsonable(ps4x_rep),
             "use_s16_decoder": bool(eff_s16),
@@ -2006,6 +2243,8 @@ def run_gen9_lossv2_dry_run_audit(
         "g9_lossv2_arm1_anchor_present": DEFAULT_G9_LOSSV2_ARM1_ANCHOR_JSON.exists(),
         "g9_lossv2_arm2_anchor_present": DEFAULT_G9_LOSSV2_ARM2_ANCHOR_JSON.exists(),
         "g9_lossv2_arm4_anchor_present": DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm7_anchor_present": DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON.exists(),
+        "g9_arm4_nobrier_anchor_present": DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON.exists(),
         "hygiene_clean": True,
     }
 
@@ -2087,6 +2326,8 @@ def run_gen9_lossv2_gpu_smoke(
     ddp_grad_stride_mismatches: list[str] = []
     loss_terms_verified: dict[str, float] = {}
     loss_terms_verified_by_res: dict[str, dict[str, float]] = {}
+    q8_aux_seen = False
+    checked_g9a6_params = 0
 
     def _one_step(
         step_idx: int,
@@ -2098,9 +2339,9 @@ def run_gen9_lossv2_gpu_smoke(
         check_strides: bool = False,
         read_metrics: bool = False,
     ) -> float:
-        nonlocal all_finite, ddp_grad_stride_mismatches
+        nonlocal all_finite, ddp_grad_stride_mismatches, q8_aux_seen, checked_g9a6_params
         apply_annealed_loss_scalars(crit.base_criterion, progress)
-        _apply_gen9_staged_loss_weights(crit, spec, progress, sz)
+        cur_lw = _apply_gen9_staged_loss_weights(crit, spec, progress, sz)
         frames, pm, tgt, dist, vfm, sw = _synth(sz, t_len, include_dist=include_dist)
         ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
         ev0.record()
@@ -2124,6 +2365,19 @@ def run_gen9_lossv2_gpu_smoke(
                 return_metrics=bool(read_metrics),
                 **extra,
             )
+            l_q8, q8_m, q8_ok = _compute_optional_q8_loss(
+                spec=spec,
+                out=out,
+                target_masks=tgt,
+                distractor_mask=dist,
+                valid_frame_mask=vfm,
+                ignore_pixel_mask=None,
+                cur_ldist_w=cur_lw["ldist_w"],
+                return_metrics=bool(read_metrics),
+            )
+            if l_q8 is not None:
+                loss = loss + l_q8
+                q8_aux_seen = q8_aux_seen or q8_ok
             occ_brier_val = 0.0
             if spec.occ_brier_weight > 0.0:
                 occ_brier_t = compute_occ_brier_loss(
@@ -2143,6 +2397,10 @@ def run_gen9_lossv2_gpu_smoke(
                     v = float(metrics[k])
                     rd[k] = v
                     loss_terms_verified[k] = max(loss_terms_verified.get(k, 0.0), v)
+            for k, v_raw in q8_m.items():
+                v = float(v_raw)
+                rd[k] = v
+                loss_terms_verified[k] = max(loss_terms_verified.get(k, 0.0), v)
             if spec.occ_brier_weight > 0.0:
                 rd["loss_occ_brier"] = occ_brier_val
                 loss_terms_verified["loss_occ_brier"] = max(loss_terms_verified.get("loss_occ_brier", 0.0), occ_brier_val)
@@ -2150,6 +2408,14 @@ def run_gen9_lossv2_gpu_smoke(
         loss.backward()
         if check_strides:
             ddp_grad_stride_mismatches = _check_ddp_grad_stride_parity(raw_model)
+            if spec.use_g9a6_pillar:
+                cnt = 0
+                for pname, p in raw_model.named_parameters():
+                    if any(tok in pname for tok in ("obj_dist_q8", "gdn_freeze_gate", "motion_gate", "blocks.5.mixer")):
+                        if p.grad is None or not torch.isfinite(p.grad).all():
+                            raise RuntimeError(f"Missing or non-finite grad on {pname} ({arm})")
+                        cnt += 1
+                checked_g9a6_params = cnt
         zclip.clip(raw_model.parameters())
         if has_step_async:
             opt.step_async()
@@ -2246,6 +2512,12 @@ def run_gen9_lossv2_gpu_smoke(
     eval_recompiles = int(dynamo_compile_count() - c_before_eval)
     cache_after_eval, _ = snapshot_dynamic_caches(raw_model)
     eval_cache_delta = int(cache_after_eval - cache_before_eval)
+    g9a6_state_boxes_clean: bool | None = None
+    if spec.use_g9a6_pillar:
+        g9a6_state_boxes_clean = bool(
+            getattr(raw_model, "_gen9_q8_state_box", {}).get("q_state") is None
+            and getattr(raw_model, "_g9a6_freeze_state_box", {}).get("occ_logit_mid") is None
+        )
 
     # 6. If Arm 7 (`use_b1_longstride_aug=True`), verify live B1-patched prefetcher on real manifest (0 recompiles, 50% active, t=0 intact, L_dist union!)
     b1_gpu_smoke: dict[str, Any] | None = None
@@ -2380,6 +2652,11 @@ def run_gen9_lossv2_gpu_smoke(
         "occ_brier_weight": float(spec.occ_brier_weight),
         "use_b1_longstride_aug": bool(spec.use_b1_longstride_aug),
         "b1_gpu_smoke": b1_gpu_smoke,
+        "use_g9a6_pillar": bool(spec.use_g9a6_pillar),
+        "g9a6_routing_audit": stack["stack_info"].get("g9a6_routing_audit"),
+        "q8_aux_seen": bool(q8_aux_seen),
+        "checked_g9a6_params": int(checked_g9a6_params),
+        "g9a6_state_boxes_clean": g9a6_state_boxes_clean,
         "gen9_decoder_2tap_ic2_fast": stack["stack_info"]["gen9_decoder_2tap_ic2_fast"],
         "opt_wave5_gen9_okls": stack["stack_info"]["optimizer_stack"]["opt_wave5_gen9_okls"],
         "q1_v2_hybrid_active_blocks": q1_active_kinds,
@@ -2526,7 +2803,7 @@ def _run_gen9_lossv2_iso_time_inner(
                 st_sz = int(st.img_size)
                 p_prog = 0.05 if st_sz <= 256 else (0.25 if st_sz <= 384 else (0.50 if st_sz <= 512 else 0.87))
                 apply_annealed_loss_scalars(probe["criterion"].base_criterion, p_prog)
-                _apply_gen9_staged_loss_weights(probe["criterion"], spec, p_prog, st_sz)
+                cur_lw_p = _apply_gen9_staged_loss_weights(probe["criterion"], spec, p_prog, st_sz)
                 if spec.use_b1_longstride_aug and augment and hasattr(pref_p, "set_aug_probs"):
                     b1_p = compute_b1_cooldown_probs(
                         p_prog,
@@ -2557,7 +2834,8 @@ def _run_gen9_lossv2_iso_time_inner(
                         corr_aux = out.get("corr_aux")
                         if corr_aux:
                             corr_aux = _enrich_corr_aux_bwd_warp(corr_aux, batch.target_masks)
-                        extra: dict[str, Any] = {"distractor_mask": getattr(batch, "distractor_mask", None)}
+                        dist_p = getattr(batch, "distractor_mask", None)
+                        extra: dict[str, Any] = {"distractor_mask": dist_p}
                         if corr_aux:
                             extra["corr_aux_dict"] = corr_aux
                         loss, _ = probe["criterion"](
@@ -2571,6 +2849,18 @@ def _run_gen9_lossv2_iso_time_inner(
                             return_metrics=False,
                             **extra,
                         )
+                        l_q8_p, _, _ = _compute_optional_q8_loss(
+                            spec=spec,
+                            out=out,
+                            target_masks=batch.target_masks,
+                            distractor_mask=dist_p,
+                            valid_frame_mask=batch.valid_frame_mask,
+                            ignore_pixel_mask=batch.ignore_pixel_mask,
+                            cur_ldist_w=cur_lw_p["ldist_w"],
+                            return_metrics=False,
+                        )
+                        if l_q8_p is not None:
+                            loss = loss + l_q8_p
                         if spec.occ_brier_weight > 0.0:
                             occ_brier_p = compute_occ_brier_loss(
                                 out.get("occ_logits"),
@@ -2676,6 +2966,7 @@ def _run_gen9_lossv2_iso_time_inner(
     proto_active_steps = 0
     flicker_active_steps = 0
     occ_brier_active_steps = 0
+    q8_active_steps = 0
     occ_brier_vals: list[float] = []
     prev_progress: float | None = None
     prev_img_size: int | None = None
@@ -2803,6 +3094,20 @@ def _run_gen9_lossv2_iso_time_inner(
                     return_metrics=False,
                     **extra,
                 )
+                l_q8_t, _, q8_ok = _compute_optional_q8_loss(
+                    spec=spec,
+                    out=out,
+                    target_masks=batch.target_masks,
+                    distractor_mask=dist_m,
+                    valid_frame_mask=batch.valid_frame_mask,
+                    ignore_pixel_mask=batch.ignore_pixel_mask,
+                    cur_ldist_w=cur_ldist_w,
+                    return_metrics=False,
+                )
+                if l_q8_t is not None:
+                    loss = loss + l_q8_t
+                    if q8_ok:
+                        q8_active_steps += 1
                 if spec.occ_brier_weight > 0.0:
                     occ_brier_t = compute_occ_brier_loss(
                         out.get("occ_logits"),
@@ -2865,6 +3170,7 @@ def _run_gen9_lossv2_iso_time_inner(
     zclip_clip_count = int(zclip_clipped_gpu.item())
     zclip_clip_frac_pct = round(100.0 * float(zclip_clip_count) / float(max(1, total_steps)), 3)
     b1_distractor_nonempty_steps = int(b1_dist_nonempty_gpu.item())
+    g9a6_learned_scalars = _extract_g9a6_learned_scalars(raw_model) if spec.use_g9a6_pillar else None
 
     cudnn_fp8_fwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._FWD_PLAN_CACHE})
     cudnn_fp8_bwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._BWD_PLAN_CACHE})
@@ -3077,6 +3383,11 @@ def _run_gen9_lossv2_iso_time_inner(
             "b1_config": _to_jsonable(b1_cfg),
             "b1_patch_report": _to_jsonable(b1_patch_report),
             "b1_distractor_nonempty_steps": int(b1_distractor_nonempty_steps),
+            "use_g9a6_pillar": bool(spec.use_g9a6_pillar),
+            "q8_aux_weight": float(spec.q8_aux_weight),
+            "q8_dist_weight": float(spec.q8_dist_weight),
+            "q8_active_steps": int(q8_active_steps),
+            "g9a6_learned_scalars": _to_jsonable(g9a6_learned_scalars),
             "occ_brier_weight": float(spec.occ_brier_weight),
             "occ_brier_active_steps": int(occ_brier_active_steps),
             "tail20_mean_occ_brier": (
@@ -3184,12 +3495,19 @@ def _run_gen9_lossv2_iso_time_inner(
         result["comparison_vs_g9_lossv2_arm4"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON
         )
+    if arm == G9_LOSSV2_ARM8:
+        result["comparison_vs_g9_lossv2_arm7"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON
+        )
+        result["comparison_vs_g9_arm4_nobrier"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON
+        )
     return result
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Track 2 Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid (+ S16/G9-S3/640^2/Brier) 180s DDP-Native A/B."
+        description="Track 2 Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid (+ S16/G9-S3/640^2/Brier/B1/g9a_6) 180s DDP-Native A/B."
     )
     p.add_argument(
         "--arm",
@@ -3199,7 +3517,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Arm name/alias: arm1 (bundled), arm2 (L_dist v2 only), arm3 (staged proto/flicker), "
             "arm4 (S16+G9-S3 on Arm 2), arm5 (640^2 Stage-4 polish + hyena_640_wave10 on Arm 4), "
             "arm6 (clean g9a_3 cosWSD 0.35 + OccHead-v2 Brier 0.25 on Arm 4), "
-            "arm7 (g9a_1 B1 online long-stride aug p_b1=0.50 on Arm 4), or all (--dry-run only)."
+            "arm7 (g9a_1 B1 online long-stride aug p_b1=0.50 on Arm 4), "
+            "arm8 (Chimera: g9a_1 B1 p_b1=0.40 + g9a_6 GDN2-Freeze/SAMURAI/Triton-Q8, occ_brier=0 on Arm 4), "
+            "or all (--dry-run only)."
         ),
     )
     p.add_argument(
