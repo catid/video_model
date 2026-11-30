@@ -13,6 +13,7 @@ from gb300_frontier_archs.transfer_ablations.gen9_lossv2_hexa_ab_runner import (
     DEFAULT_G8B_ARM4_ANCHOR_JSON,
     DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON,
     DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON,
+    DEFAULT_G9_LOSSV2_ARM5_ANCHOR_JSON,
     DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON,
     DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON,
     DEFAULT_Q1_ARM4_600S_ANCHOR_JSON,
@@ -25,6 +26,7 @@ from gb300_frontier_archs.transfer_ablations.gen9_lossv2_hexa_ab_runner import (
     G9_LOSSV2_ARM7,
     G9_LOSSV2_ARM8,
     G9_LOSSV2_ARM8_600S,
+    G9_LOSSV2_ARM9,
     GEN8A_CURRICULUM_NAME,
     GEN9_COSWSD35_SCHEDULE_NAME,
     GEN9_LOSSV2_SPECS,
@@ -84,8 +86,32 @@ def test_gen9_lossv2_arm_spec_and_stationary_schedules_cpu() -> None:
     assert resolve_gen9_lossv2_arm_name("arm8_600s") == G9_LOSSV2_ARM8_600S
     assert resolve_gen9_lossv2_arm_name("chimera_600s") == G9_LOSSV2_ARM8_600S
     assert resolve_gen9_lossv2_arm_name("g9_lossv2_arm8_600s") == G9_LOSSV2_ARM8_600S
+    assert resolve_gen9_lossv2_arm_name("arm9") == G9_LOSSV2_ARM9
+    assert resolve_gen9_lossv2_arm_name("chimera_640_emptyfloor") == G9_LOSSV2_ARM9
+    assert resolve_gen9_lossv2_arm_name("g9b_5") == G9_LOSSV2_ARM9
     with pytest.raises(ValueError, match="Unknown Gen 9A Loss v2 arm"):
         resolve_gen9_lossv2_arm_name("does_not_exist")
+
+    # Verify Arm 9 (`#640` Super-Chimera 640^2 Stage-4 + empty_max_logit floor 0.25 + occ_pos_weight=0.60!)
+    s9 = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM9]
+    assert s9.init_img_size == 640 and s9.use_hyena_640_wave10 is True
+    assert s9.curriculum_name == GEN9_STAGE4_640_CURRICULUM_NAME
+    assert s9.eval_pure_640_primary is True and s9.ldist_stage1_end == pytest.approx(0.10)
+    assert s9.use_b1_longstride_aug is True and s9.b1_longstride_prob == pytest.approx(0.40)
+    assert s9.use_g9a6_pillar is True and s9.q8_aux_weight == pytest.approx(0.15) and s9.q8_dist_weight == pytest.approx(0.10)
+    assert s9.occ_brier_weight == 0.0 and s9.occ_pos_weight == pytest.approx(0.60)
+    assert s9.base_empty_max_logit_weight == pytest.approx(0.35)
+    assert s9.empty_logit_cooldown_floor == pytest.approx(0.25)
+    cur9 = resolve_arm_curriculum(s9.curriculum_name)
+    assert compute_stationary_r14_aug_params(
+        cur9, 0.50, base_empty_max_logit_weight=s9.base_empty_max_logit_weight, empty_logit_cooldown_floor=s9.empty_logit_cooldown_floor
+    )["empty_max_logit_weight"] == pytest.approx(0.35)
+    assert compute_stationary_r14_aug_params(
+        cur9, 0.90, base_empty_max_logit_weight=s9.base_empty_max_logit_weight, empty_logit_cooldown_floor=s9.empty_logit_cooldown_floor
+    )["empty_max_logit_weight"] == pytest.approx(0.25)
+    assert compute_stationary_r14_aug_params(
+        cur9, 1.00, base_empty_max_logit_weight=s9.base_empty_max_logit_weight, empty_logit_cooldown_floor=s9.empty_logit_cooldown_floor
+    )["empty_max_logit_weight"] == pytest.approx(0.25)
 
     # Verify Arm 8 600s (`#628` Crown-Jewel Flagship: 600.0s default + exact `#798` Dynamic Horizon-Law WDs!)
     s8_600 = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM8_600S]
@@ -467,6 +493,7 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
         G9_LOSSV2_ARM7,
         G9_LOSSV2_ARM8,
         G9_LOSSV2_ARM8_600S,
+        G9_LOSSV2_ARM9,
     ):
         a = rep["arms"][arm_id]
         assert a["n_tier1_matrices"] == 48
@@ -479,13 +506,13 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
         assert a["gen9_q1_v2"]["fa3d_wo_patched"] == 4
         assert a["s15b_fp8_sdpa"]["patched"] == 4
         assert a["param_ids_preserved"] is True and a["unpatch_clean"] is True
-        if arm_id in (G9_LOSSV2_ARM4, G9_LOSSV2_ARM5, G9_LOSSV2_ARM6, G9_LOSSV2_ARM7, G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S):
+        if arm_id in (G9_LOSSV2_ARM4, G9_LOSSV2_ARM5, G9_LOSSV2_ARM6, G9_LOSSV2_ARM7, G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9):
             assert a["use_s16_decoder"] is True and a["use_g9_s3_okls"] is True
             assert a["gen9_decoder_2tap_ic2_fast"]["patched_fpn_decoder"] == 1
             assert a["gen9_decoder_2tap_ic2_fast"]["patched_convnext_s2"] == 1
         else:
             assert a["use_s16_decoder"] is False and a["use_g9_s3_okls"] is False
-        if arm_id == G9_LOSSV2_ARM5:
+        if arm_id in (G9_LOSSV2_ARM5, G9_LOSSV2_ARM9):
             assert a["init_img_size"] == 640
             assert a["hyena_lcaches"] == [[1, 40, 40], [1, 40, 40]]
             assert a["use_hyena_640_wave10"] is True
@@ -500,7 +527,7 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
             assert a["occ_brier_cpu_check"] == pytest.approx(0.25)
         else:
             assert a["occ_brier_weight"] == 0.0
-        if arm_id in (G9_LOSSV2_ARM7, G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S):
+        if arm_id in (G9_LOSSV2_ARM7, G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9):
             assert a["use_b1_longstride_aug"] is True
             b1c = a["b1_cpu_check"]
             assert b1c is not None
@@ -514,7 +541,7 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
             assert b1c["cd_p1.00"]["b1_longstride_prob"] == pytest.approx(0.15)
         else:
             assert a["use_b1_longstride_aug"] is False
-        if arm_id in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S):
+        if arm_id in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9):
             assert a["use_g9a6_pillar"] is True
             assert a["g9a6_routing"]["phase1_normuon_leaks"] == 0
             assert a["g9a6_routing"]["phase2_normuon_params"] > 0
@@ -528,12 +555,21 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
         else:
             assert a["default_budget_s"] == pytest.approx(180.0)
             assert a["use_dynamic_horizon_law_wd"] is False
+        if arm_id == G9_LOSSV2_ARM9:
+            assert a["occ_pos_weight"] == pytest.approx(0.60)
+            assert a["base_empty_max_logit_weight"] == pytest.approx(0.35)
+            assert a["empty_logit_cooldown_floor"] == pytest.approx(0.25)
+        else:
+            assert a["occ_pos_weight"] == pytest.approx(0.75)
+            assert a["empty_logit_cooldown_floor"] is None
     assert DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON.exists()
+    assert DEFAULT_G9_LOSSV2_ARM5_ANCHOR_JSON.exists()
     assert DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON.exists()
     assert DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON.exists()
     assert DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON.exists()
     assert DEFAULT_Q1_ARM4_600S_ANCHOR_JSON.exists()
     assert rep["g9_lossv2_arm4_anchor_present"] is True
+    assert rep["g9_lossv2_arm5_anchor_present"] is True
     assert rep["g9_lossv2_arm7_anchor_present"] is True
     assert rep["g9_lossv2_arm8_anchor_present"] is True
     assert rep["g9_arm4_nobrier_anchor_present"] is True
@@ -614,9 +650,9 @@ def test_cli_guard_rejects_multi_arm_gpu_cpu() -> None:
 
 
 @requires_cuda
-@pytest.mark.parametrize("arm_id", [G9_LOSSV2_ARM8])
+@pytest.mark.parametrize("arm_id", [G9_LOSSV2_ARM9])
 def test_gen9_lossv2_hexa_gpu_smoke_cuda(arm_id: str) -> None:
-    """Verify Chimera Arm 8 (`g9a_1` B1 p_b1=0.40 + `g9a_6` GDN2-Freeze/SAMURAI/Triton-Q8, occ_brier=0) on GB300!"""
+    """Verify Super-Chimera 640^2 Arm 9 (`B1 p_b1=0.40 + g9a_6 + Q8 + 640^2 Stage-4 + emptyfloor`) on GB300!"""
     import json
 
     res = run_gen9_lossv2_gpu_smoke(arm_id, seed=42)
@@ -634,10 +670,11 @@ def test_gen9_lossv2_hexa_gpu_smoke_cuda(arm_id: str) -> None:
     assert by_res["256_T8"]["loss_distractor_v2"] == 0.0
     assert by_res["384_T8"]["loss_distractor_v2"] > 0.0
     assert by_res["512_T8"]["loss_distractor_v2"] > 0.0
-    if arm_id in (G9_LOSSV2_ARM7, G9_LOSSV2_ARM8):
+    if arm_id in (G9_LOSSV2_ARM7, G9_LOSSV2_ARM8, G9_LOSSV2_ARM9):
         assert res["use_b1_longstride_aug"] is True
         assert res["occ_brier_weight"] == 0.0
-        for rk in ("256_T8", "384_T8", "512_T8"):
+        check_rks = ("256_T8", "384_T8", "512_T8", "640_T8") if arm_id == G9_LOSSV2_ARM9 else ("256_T8", "384_T8", "512_T8")
+        for rk in check_rks:
             assert by_res[rk]["loss_proto"] == 0.0
             assert by_res[rk]["loss_flicker_mask"] == 0.0
             assert by_res[rk]["loss_flicker_occ"] == 0.0
@@ -653,12 +690,19 @@ def test_gen9_lossv2_hexa_gpu_smoke_cuda(arm_id: str) -> None:
         assert 0.15 <= b1s["cuda_b1_active_frac"] <= 0.80
         assert b1s["cuda_t0_intact"] is True
         assert b1s["cuda_dist_union_px"] > 0 and b1s["cuda_dist_fg_overlap_px"] == 0
-    if arm_id == G9_LOSSV2_ARM8:
+    if arm_id in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM9):
         assert res["use_g9a6_pillar"] is True
         assert res["g9a6_routing_audit"]["phase1_normuon_leaks"] == 0
         assert res["q8_aux_seen"] is True
         assert res["checked_g9a6_params"] >= 20
         assert res["g9a6_state_boxes_clean"] is True
+    if arm_id == G9_LOSSV2_ARM9:
+        assert res["init_img_size"] == 640 and res["use_hyena_640_wave10"] is True
+        assert res["hyena_640_wave10"]["patched_modules"] == 2
+        assert by_res["640_T8"]["loss_distractor_v2"] > 0.0
+        assert [12808, 4408] in res["cudnn_fp8_fwd_plan_lens"]
+        assert [12808, 4408] in res["cudnn_fp8_bwd_plan_lens"]
+        assert res["peak_vram_gib"] <= 65.0
     assert res["interleave_recompiles"] == 0, f"Steady/interleave recompiles: {res}"
     assert res["cooldown_recompiles"] == 0, f"BF16 cooldown recompiles: {res}"
     assert res["ddp_grad_stride_mismatches"] == [], f"DDP grad stride mismatches: {res['ddp_grad_stride_mismatches']}"

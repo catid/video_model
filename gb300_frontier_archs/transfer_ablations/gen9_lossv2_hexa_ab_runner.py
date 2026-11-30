@@ -220,6 +220,7 @@ G9_LOSSV2_ARM6 = "g9_lossv2_arm6_brier_coswsd35_s16"
 G9_LOSSV2_ARM7 = "g9_lossv2_arm7_b1_longstride_s16"
 G9_LOSSV2_ARM8 = "g9_lossv2_arm8_chimera_b1_g9a6_q8"
 G9_LOSSV2_ARM8_600S = "g9_lossv2_arm8_chimera_600s"
+G9_LOSSV2_ARM9 = "g9_lossv2_arm9_chimera_640_emptyfloor"
 
 GEN9_STAGE4_640_CURRICULUM_NAME = "g9a8_4stage_10_25_50_15_640"
 GEN9_STAGE4_640_CURRICULUM = HorizonCurriculum(
@@ -263,6 +264,11 @@ DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON = (
     Path(__file__).resolve().parent
     / "results"
     / f"{G9_LOSSV2_ARM4}.json"
+)
+DEFAULT_G9_LOSSV2_ARM5_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM5}.json"
 )
 DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON = (
     Path(__file__).resolve().parent
@@ -368,6 +374,10 @@ class Gen9LossV2ArmSpec:
     default_budget_s: float = 180.0
     use_dynamic_horizon_law_wd: bool = False
     horizon_law_fallback_steps: int = 4600
+    # Gen 9A Arm 9 (`#640` Super-Chimera 640^2 Stage-4 + absent-frame calibration floor: occ_pos_weight + empty_max_logit floor!)
+    occ_pos_weight: float = 0.75
+    base_empty_max_logit_weight: float = 0.30
+    empty_logit_cooldown_floor: float | None = None
 
 
 GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
@@ -585,6 +595,46 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
         use_dynamic_horizon_law_wd=True,
         horizon_law_fallback_steps=4600,
     ),
+    G9_LOSSV2_ARM9: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM9,
+        short="g9_lossv2_arm9_chimera_640_emptyfloor",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9A Super-Chimera 640^2 Stage-4 Preview (`#640` Part A — `walnut` `g9b_5_super_chimera_640` "
+            "180s proof): exact 44.20% Chimera Arm 8 (`7e19b23`: S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + "
+            "HexaPowerEMASWA gen9_cd10 + pure L_dist v2 ONLY + g9a_1 B1 p_b1=0.40 + g9a_6 GDN2-Freeze/SAMURAI/"
+            "1.23ms Triton Q8, L_proto=0, L_flicker=0, occ_brier=0.0) + 640^2 Stage-4 Polish (`hyena_640_wave10`, "
+            "256:0.10/384:0.25/512:0.50/640:0.15, unbiased `_upsample_vos_batch_gpu`, S15b `(12808,4408)`) + "
+            "absent-frame calibration floor (`empty_max_logit_weight 0.35 -> 0.25` >= 0.20, `occ_pos_weight=0.60`)!"
+        ),
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        ldist_stage1_end=0.10,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=640,
+        use_hyena_640_wave10=True,
+        curriculum_name=GEN9_STAGE4_640_CURRICULUM_NAME,
+        schedule_name=GEN8A_SCHEDULE_NAME,
+        occ_brier_weight=0.0,
+        eval_pure_640_primary=True,
+        use_b1_longstride_aug=True,
+        b1_mode="v8_clean",
+        b1_longstride_prob=0.40,
+        b1_compile_gpu_aug=True,
+        use_g9a6_pillar=True,
+        g9a6_enable_q8_triton=True,
+        g9a6_enable_gdn_freeze=True,
+        g9a6_enable_stride_motion=True,
+        q8_aux_weight=0.15,
+        q8_dist_weight=0.10,
+        occ_pos_weight=0.60,
+        base_empty_max_logit_weight=0.35,
+        empty_logit_cooldown_floor=0.25,
+    ),
 }
 
 GEN9_LOSSV2_ALIASES: dict[str, str] = {
@@ -628,6 +678,11 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     "g9_lossv2_arm8_600s": G9_LOSSV2_ARM8_600S,
     "chimera_600s": G9_LOSSV2_ARM8_600S,
     G9_LOSSV2_ARM8_600S: G9_LOSSV2_ARM8_600S,
+    "arm9": G9_LOSSV2_ARM9,
+    "g9_lossv2_arm9": G9_LOSSV2_ARM9,
+    "chimera_640_emptyfloor": G9_LOSSV2_ARM9,
+    "g9b_5": G9_LOSSV2_ARM9,
+    G9_LOSSV2_ARM9: G9_LOSSV2_ARM9,
 }
 
 
@@ -1105,6 +1160,7 @@ def compute_stationary_r14_aug_params(
     aug_cooldown_frac: float = 0.25,
     aug_cooldown_end_frac: float = 0.90,
     base_empty_max_logit_weight: float = 0.30,
+    empty_logit_cooldown_floor: float | None = None,
 ) -> dict[str, Any]:
     """Match `g8b_arm4` `HorizonCurriculum.stage_aug_params` + `R14` 1:1 while ending cooldown at `0.90` (`tsp=0.0`!)."""
     _, st = curriculum.stage_for_progress(progress)
@@ -1137,7 +1193,12 @@ def compute_stationary_r14_aug_params(
     )
     occ_floor = min(base_occ, float(curriculum.occ_cooldown_floor))
     cur_occ = occ_floor + (base_occ - occ_floor) * remain
-    emp_floor = min(float(base_empty_max_logit_weight), float(curriculum.empty_logit_cooldown_floor))
+    raw_emp_floor = (
+        float(curriculum.empty_logit_cooldown_floor)
+        if empty_logit_cooldown_floor is None
+        else float(empty_logit_cooldown_floor)
+    )
+    emp_floor = min(float(base_empty_max_logit_weight), raw_emp_floor)
     cur_empty_w = emp_floor + (float(base_empty_max_logit_weight) - emp_floor) * remain
 
     return {
@@ -1695,9 +1756,9 @@ def build_gen9_lossv2_stack(
         boundary_tversky_weight=0.10,
         corr_aux_weight=0.10,
         occ_focal_gamma=1.5,
-        occ_pos_weight=0.75,
+        occ_pos_weight=float(spec.occ_pos_weight),
         joint_empty_weight=0.15,
-        empty_max_logit_weight=0.30,
+        empty_max_logit_weight=float(spec.base_empty_max_logit_weight),
         distractor_loss_weight=float(spec.ldist_peak_weight),
     )
     base_criterion.set_ohem_top_frac(0.35)
@@ -1788,6 +1849,9 @@ def build_gen9_lossv2_stack(
         "flicker_occ_weight": float(spec.flicker_occ_weight),
         "flicker_min_img_size": int(spec.flicker_min_img_size),
         "occ_brier_weight": float(spec.occ_brier_weight),
+        "occ_pos_weight": float(spec.occ_pos_weight),
+        "base_empty_max_logit_weight": float(spec.base_empty_max_logit_weight),
+        "empty_logit_cooldown_floor": spec.empty_logit_cooldown_floor,
     }
     patch_info["init_img_size"] = int(spec.init_img_size)
     patch_info["curriculum_name"] = str(spec.curriculum_name)
@@ -2303,6 +2367,9 @@ def run_gen9_lossv2_dry_run_audit(
             "default_budget_s": float(spec.default_budget_s),
             "use_dynamic_horizon_law_wd": bool(spec.use_dynamic_horizon_law_wd),
             "resolved_opt_hparams_ref": resolve_arm_opt_hparams(spec, int(spec.horizon_law_fallback_steps)),
+            "occ_pos_weight": float(spec.occ_pos_weight),
+            "base_empty_max_logit_weight": float(spec.base_empty_max_logit_weight),
+            "empty_logit_cooldown_floor": spec.empty_logit_cooldown_floor,
             "mf_bank_out_dim": p_info["mf_bank_out_dim"],
             "ps4x_sobel_wave8": _to_jsonable(ps4x_rep),
             "use_s16_decoder": bool(eff_s16),
@@ -2359,6 +2426,7 @@ def run_gen9_lossv2_dry_run_audit(
         "g9_lossv2_arm1_anchor_present": DEFAULT_G9_LOSSV2_ARM1_ANCHOR_JSON.exists(),
         "g9_lossv2_arm2_anchor_present": DEFAULT_G9_LOSSV2_ARM2_ANCHOR_JSON.exists(),
         "g9_lossv2_arm4_anchor_present": DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm5_anchor_present": DEFAULT_G9_LOSSV2_ARM5_ANCHOR_JSON.exists(),
         "g9_lossv2_arm7_anchor_present": DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON.exists(),
         "g9_lossv2_arm8_anchor_present": DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON.exists(),
         "g9_arm4_nobrier_anchor_present": DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON.exists(),
@@ -2700,6 +2768,11 @@ def run_gen9_lossv2_gpu_smoke(
                 )
                 bb = b1_pref.next_batch()
                 assert torch.isfinite(bb.frames).all() and torch.isfinite(bb.target_masks).all()
+                if is_stage4_640:
+                    bb_640 = _upsample_vos_batch_gpu(bb, 640)
+                    assert bb_640.frames.shape[-2:] == (640, 640) and torch.isfinite(bb_640.frames).all()
+                    if bb_640.distractor_mask is not None:
+                        assert int(((bb_640.distractor_mask > 0.5) & (bb_640.target_masks > 0.5)).sum().item()) == 0
                 if not bool((bb.target_masks[:, 0].sum(dim=(1, 2, 3)) > 0.5).all().item()):
                     b1_t0_all_present = False
                 if bb.distractor_mask is not None:
@@ -3127,7 +3200,8 @@ def _run_gen9_lossv2_iso_time_inner(
                 scale_jitter_prob=spec.scale_jitter_prob,
                 aug_cooldown_frac=spec.aug_cooldown_frac,
                 aug_cooldown_end_frac=spec.aug_cooldown_end_frac,
-                base_empty_max_logit_weight=0.30,
+                base_empty_max_logit_weight=float(spec.base_empty_max_logit_weight),
+                empty_logit_cooldown_floor=spec.empty_logit_cooldown_floor,
             )
             if hasattr(criterion.base_criterion, "set_empty_max_logit_weight"):
                 criterion.base_criterion.set_empty_max_logit_weight(float(aug_p["empty_max_logit_weight"]))
@@ -3508,6 +3582,9 @@ def _run_gen9_lossv2_iso_time_inner(
             "q8_active_steps": int(q8_active_steps),
             "g9a6_learned_scalars": _to_jsonable(g9a6_learned_scalars),
             "occ_brier_weight": float(spec.occ_brier_weight),
+            "occ_pos_weight": float(spec.occ_pos_weight),
+            "base_empty_max_logit_weight": float(spec.base_empty_max_logit_weight),
+            "empty_logit_cooldown_floor": spec.empty_logit_cooldown_floor,
             "occ_brier_active_steps": int(occ_brier_active_steps),
             "tail20_mean_occ_brier": (
                 round(sum(occ_brier_vals[-20:]) / max(1, len(occ_brier_vals[-20:])), 5)
@@ -3615,17 +3692,22 @@ def _run_gen9_lossv2_iso_time_inner(
         result["comparison_vs_g9_lossv2_arm4"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON
         )
-    if arm in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S):
+    if arm in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9):
         result["comparison_vs_g9_lossv2_arm7"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON
         )
         result["comparison_vs_g9_arm4_nobrier"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON
         )
-    if arm == G9_LOSSV2_ARM8_600S:
+    if arm in (G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9):
         result["comparison_vs_g9_lossv2_arm8"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON
         )
+    if arm == G9_LOSSV2_ARM9:
+        result["comparison_vs_g9_lossv2_arm5"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM5_ANCHOR_JSON
+        )
+    if arm == G9_LOSSV2_ARM8_600S:
         result["comparison_vs_q1_arm4_600s"] = build_comparison_vs_anchor(
             result, DEFAULT_Q1_ARM4_600S_ANCHOR_JSON
         )
@@ -3647,6 +3729,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "arm7 (g9a_1 B1 online long-stride aug p_b1=0.50 on Arm 4), "
             "arm8 (Chimera: g9a_1 B1 p_b1=0.40 + g9a_6 GDN2-Freeze/SAMURAI/Triton-Q8, occ_brier=0 on Arm 4), "
             "arm8_600s (Crown-Jewel 600s walnut-Horizon Super-Chimera Flagship w/ #798 Dynamic Horizon-Law WDs), "
+            "arm9 (Super-Chimera 640^2 Stage-4 Polish + empty_max_logit floor 0.25 + occ_pos_weight=0.60), "
             "or all (--dry-run only)."
         ),
     )
