@@ -1097,5 +1097,18 @@ def test_eda7b58_kind_y_guards_compile_stem() -> None:
     assert all(p.grad is not None for p in m_sp.blocks[1].mixer.parameters() if p.requires_grad)
 
 
+def test_a077ac9_decoder_mid_dist_margin_compat() -> None:
+    """Ensure Track-1 SimpleFPNSkipDecoder forward wrappers accept a077ac9 `mid_dist_margin=None`."""
+    import inspect
+    from gb300_speedup_lab.compile_stem.arch_speedups import _decoder_sobel_s4_ps_forward
+    from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import _bf16_simple_fpn_decoder_forward
+
+    for fn in (_bf16_simple_fpn_decoder_forward, _decoder_sobel_s4_ps_forward):
+        params = inspect.signature(fn).parameters
+        assert "mid_dist_margin" in params, f"{fn.__name__} missing mid_dist_margin kwarg"
+        assert params["mid_dist_margin"].default is None
+
+
+
 
 

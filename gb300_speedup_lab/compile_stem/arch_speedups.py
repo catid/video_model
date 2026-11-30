@@ -545,6 +545,7 @@ def _decoder_sobel_s4_ps_forward(
     frames_rgb: torch.Tensor | None = None,
     u_flow_s16: torch.Tensor | None = None,
     occ_stats: torch.Tensor | None = None,
+    mid_dist_margin: torch.Tensor | None = None,
     slot_bias_s4: torch.Tensor | None = None,
     slot_fn_s4: Any | None = None,
     aux0_override: torch.Tensor | None = None,
