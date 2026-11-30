@@ -1237,9 +1237,13 @@ def test_a077ac9_compat_shims_fp8_trunk_cpu() -> None:
 
     # Pre-a077ac9 `FlashAttention3D` (no native S15 attrs) still cleanly deletes all lab attrs on unpatch!
     fa_pre = FlashAttention3D(256, n_heads=2, head_dim=128)
+    for native_attr in s15_mod._S15_MANAGED_ATTRS:  # emulate the pre-a077ac9 class on a post-a077ac9 tree
+        if native_attr in fa_pre.__dict__:
+            delattr(fa_pre, native_attr)
+    fa_pre._buffers.pop("_s15_fp8_sdpa_amax_ring", None)
     patch_fa3d_fused_fp8_sdpa(fa_pre, use_delayed_amax=True)
     unpatch_fa3d_fused_fp8_sdpa(fa_pre)
-    assert not hasattr(fa_pre, "s15_fp8_sdpa_active")
+    assert "s15_fp8_sdpa_active" not in fa_pre.__dict__
     assert "_s15_fp8_sdpa_amax_ring" not in fa_pre._buffers
 
     # 3. [P1] #5a: `occ_logit=None, salience_map=None` accepted on all class-swapped trunk block wrappers!
