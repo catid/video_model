@@ -2020,6 +2020,13 @@ def forward_fa3d_asymkv_topk(
         )
 
     # 1. Q projection on full L_q; K/V projections on fused channel-last pooled + Top-K x_kv [B, L_kv, C]!
+    want_causal = bool(attn.is_causal if is_causal is None else is_causal)
+    if want_causal and attn_mask is None and L_q != L_kv:
+        # #933-11 / #1035: the pooled + Top-K KV set has no causal mask for `L_q != L_kv`; never silently drop it.
+        raise NotImplementedError(
+            f"AsymKV-TopK compressed KV (L_q={L_q}, L_kv={L_kv}) cannot honor is_causal=True; "
+            "disable AsymKV-TopK on causal layers or pass an explicit attn_mask"
+        )
     q_flat = attn.wq(x_flat)
     x_kv = asymkv_topk_pool_gather(x_flat, topk_idx, thw, n_prefix_tokens=R, stride=s, unique_indices=True)
     assert attn.wk is not None and attn.wv is not None

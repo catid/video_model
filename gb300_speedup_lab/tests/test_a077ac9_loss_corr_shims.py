@@ -452,3 +452,38 @@ def test_hr64_asymkv_fallback_calls_pre_patch_forward_not_itself() -> None:
     bus["topk_idx"], bus["topk_thw"] = None, None
     assert hr.unpatch_model_hr64_ridgelda_asymtopk_gen9(model) is True
     assert "_hr64_orig_mixer_forward" not in blk.mixer.__dict__
+
+
+def test_s19_add2_reference_paths_promote_and_accept_gelu_aliases() -> None:
+    """#988 [P2]: broadcast/mixed-dtype add2 fallbacks accept `"exact"`/`None` GELU aliases and keep FP64."""
+    import torch.nn.functional as F
+
+    from gb300_speedup_lab.loss_corr.s19_2tap_vosloss_fast import (
+        s19_add2_groupnorm_gelu_pytorch,
+        s19_fused_add2_groupnorm_gelu,
+    )
+
+    torch.manual_seed(0)
+    a = torch.randn(1, 32, 2, 2)
+    b64 = torch.randn(1, 32, 2, 2, dtype=torch.float64)
+    b64[0, 0, 0, 0] += 2.0 ** -30
+    w, bias = torch.randn(32), torch.randn(32)
+    gn = F.group_norm(a + b64, 8, w.double(), bias.double(), 1e-5)
+    ref = F.gelu(gn)
+    for approx, expect in (("exact", ref), ("none", ref), (None, gn)):  # S19 convention: None == GN only
+        y = s19_fused_add2_groupnorm_gelu(a, b64, w, bias, num_groups=8, eps=1e-5, gelu_approximate=approx)
+        assert y.dtype == torch.float64 and torch.allclose(y, expect, atol=0.0, rtol=0.0), approx
+    y_ref = s19_add2_groupnorm_gelu_pytorch(a, b64, w, bias, num_groups=8, eps=1e-5)
+    assert y_ref.dtype == torch.float64 and torch.allclose(y_ref, ref, atol=0.0, rtol=0.0)
+
+
+def test_hr64_asymkv_compressed_kv_rejects_is_causal() -> None:
+    """#1035: compressed AsymKV-TopK must fail fast on `is_causal=True` instead of silently dropping causality."""
+    model = _tiny_model()
+    attn = model.blocks[6].mixer
+    x = torch.randn(2, 4 + 2 * 4 * 4, 128)
+    tk = torch.zeros(2, 1, 4, dtype=torch.long)
+    with pytest.raises(NotImplementedError, match="cannot honor is_causal=True"):
+        hr.forward_fa3d_asymkv_topk(
+            attn, x, thw=(2, 4, 4), n_prefix_tokens=4, topk_idx=tk, is_causal=True, stride_override=2
+        )
