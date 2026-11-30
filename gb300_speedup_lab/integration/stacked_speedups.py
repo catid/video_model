@@ -54,6 +54,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "hyena_640_wave10",
     "s17_stem_gdn2_640_fast",
     "s18_corr_loss_640_fast",
+    "s19_2tap_vosloss_fast",
     "vos_loss_wave3",
     "fused_gn_gelu",
     "stem_decoder_wave5",
@@ -556,6 +557,26 @@ def _apply_s18_corr_loss_640_fast(ctx: SpeedupContext) -> None:
     }
 
 
+def _apply_s19_2tap_vosloss_fast(ctx: SpeedupContext) -> None:
+    if ctx.has("rmsnorm2d_stem_decoder"):
+        raise ValueError(
+            "Cannot enable both 's19_2tap_vosloss_fast' (lossless GroupNorm) and 'rmsnorm2d_stem_decoder'"
+        )
+    from gb300_speedup_lab.loss_corr.s19_2tap_vosloss_fast import (
+        patch_s19_2tap_vosloss_fast,
+    )
+
+    rep = patch_s19_2tap_vosloss_fast(ctx.model)
+    ctx.meta["s19_2tap_vosloss_fast"] = {
+        "patched_patch_embed": rep.patched_patch_embed,
+        "patched_conv1x1_c1": rep.patched_conv1x1_c1,
+        "patched_convnext": rep.patched_convnext,
+        "patched_conv_gn_act": rep.patched_conv_gn_act,
+        "patched_groupnorms": rep.patched_groupnorms,
+        "skipped_already_patched": rep.skipped_already_patched,
+    }
+
+
 def _apply_gluon_nvfp4_hyena_sm103(ctx: SpeedupContext) -> None:
     bad = [f for f in _LEGACY_TRUNK_FP8_CONFLICTS if ctx.has(f)]
     if bad:
@@ -921,6 +942,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "hyena_640_wave10": _apply_hyena_640_wave10,
         "s17_stem_gdn2_640_fast": _apply_s17_stem_gdn2_640_fast,
         "s18_corr_loss_640_fast": _apply_s18_corr_loss_640_fast,
+        "s19_2tap_vosloss_fast": _apply_s19_2tap_vosloss_fast,
         "gluon_nvfp4_hyena_sm103": _apply_gluon_nvfp4_hyena_sm103,
         "gluon_nvfp4_fp8_hpre_opt2": _apply_gluon_nvfp4_fp8_hpre_opt2,
         "wave7_l2_crossblock": _apply_wave7_l2_crossblock,
