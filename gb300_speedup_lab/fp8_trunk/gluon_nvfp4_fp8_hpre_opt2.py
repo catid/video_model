@@ -389,9 +389,17 @@ if _HAS_TRITON:
     _opt2_quant_e2m1_pack64_u16 = _so_nv4m._quant_e2m1_pack64_u16
     _opt2_pack128x4_fp8_to_u32 = _so_nv4m._pack128x4_fp8_to_u32
 
+    @triton.jit
+    def _opt2_e4m3_ceil(t):
+        """Upstream Gen 10 (`bb0530a`) `_e4m3_ceil`: smallest E4M3 >= `t` in `[0, 448]` (bit-exact twin)."""
+        sb_rn = t.to(tl.float8e4nv)
+        sb_u8 = tl.cast(sb_rn, tl.uint8, bitcast=True)
+        up = (sb_rn.to(tl.float32) < t) & (sb_u8 < 0x7E)
+        return tl.cast(tl.where(up, sb_u8 + 1, sb_u8).to(tl.uint8), tl.float8e4nv, bitcast=True)
+
     @triton.jit(
         do_not_specialize=("scale_mult_a", "scale_mult_hpos"),
-        do_not_specialize_on_alignment=("amax_a_i32_ptr", "next_amax_a_i32_ptr"),
+        do_not_specialize_on_alignment=("amax_a_i32_ptr", "next_amax_a_i32_ptr", "hmax_ptr"),
     )
     def _triton_opt2_relu2_save_fp8_128x128_kernel(
         x_ptr,                  # [R, C] bf16/fp16/fp32 contiguous
@@ -401,6 +409,7 @@ if _HAS_TRITON:
         next_amax_a_i32_ptr,    # [1] int32 accumulator for next step's post-RHT amax
         s_a_out_ptr,            # [1] fp32 output global decoding scale for a
         s_hpos_out_ptr,         # [1] fp32 output global decoding scale for h_pos
+        hmax_ptr,               # [] CURRENT `h_pre.amax()` (h_pre dtype; only read when SAVE_HPOS)
         q_row_u16_ptr,          # [R_pad, C // 4] uint16
         s_row_u32_ptr,          # flat uint32 view of [num_r_tiles*128, nc_atoms*4] uint8
         q_col_u16_ptr,          # [C, R_pad // 4] uint16
@@ -436,10 +445,19 @@ if _HAS_TRITON:
         s_a = tl.where(amax_a > 0.0, tl.maximum(amax_a * scale_mult_a, 1e-12), 1.0 / 6.0)
         amax_a_nn = tl.maximum(amax_a, 0.0)
         s_h = tl.where(amax_a > 0.0, tl.maximum(tl.sqrt(amax_a_nn) * scale_mult_hpos, 1e-12), 1.0 / 64.0)
+        if SAVE_HPOS:
+            # #935-9 / #962-3c: the orthogonality bound only holds for the SAME activation; clamp the historical
+            # scale with the CURRENT finite max so a spike never clips saved `h_pos` (bit-identical to w13 twin).
+            # #1053-7: a non-finite current max (NaN anywhere / +Inf) must PROPAGATE (NaN scale -> NaN dh) instead
+            # of silently saturating to a finite historical scale.
+            # The payload is still encoded with the finite scale; only the STORED decode scale becomes NaN.
+            hm = tl.load(hmax_ptr).to(tl.float32)
+            hm_ok = (hm == hm) & (tl.abs(hm) <= 3.4028234663852886e38)
+            s_h = tl.maximum(s_h, tl.where(hm_ok, hm, 0.0) / 448.0)
         if tile_r == 0 and tile_c == 0:
             tl.store(s_a_out_ptr, s_a)
             if SAVE_HPOS:
-                tl.store(s_hpos_out_ptr, s_h)
+                tl.store(s_hpos_out_ptr, tl.where(hm_ok, s_h, float("nan")))
         inv_6_sa = 1.0 / (6.0 * s_a)
         inv_sh = 1.0 / s_h
 
@@ -491,7 +509,7 @@ if _HAS_TRITON:
             bm0 = tl.max(tl.abs(v3d0), axis=2)
             if TRACK_NEXT_AMAX:
                 bm_acc = tl.maximum(bm_acc, tl.where((bm0 == bm0) & (bm0 < 3.4e38), bm0, 0.0))
-            sb0 = tl.clamp(bm0 * inv_6_sa, 0.0, 448.0).to(tl.float8e4nv)
+            sb0 = _opt2_e4m3_ceil(tl.clamp(bm0 * inv_6_sa, 0.0, 448.0))
             se0 = sb0.to(tl.float32) * s_a
             ie0 = tl.where(se0 > 0.0, 1.0 / se0, 0.0)
             c16_0 = ca0 * 16 + tl.arange(0, 16).to(tl.int64)
@@ -511,7 +529,7 @@ if _HAS_TRITON:
                 bm1 = tl.max(tl.abs(v3d1), axis=2)
                 if TRACK_NEXT_AMAX:
                     bm_acc = tl.maximum(bm_acc, tl.where((bm1 == bm1) & (bm1 < 3.4e38), bm1, 0.0))
-                sb1 = tl.clamp(bm1 * inv_6_sa, 0.0, 448.0).to(tl.float8e4nv)
+                sb1 = _opt2_e4m3_ceil(tl.clamp(bm1 * inv_6_sa, 0.0, 448.0))
                 se1 = sb1.to(tl.float32) * s_a
                 ie1 = tl.where(se1 > 0.0, 1.0 / se1, 0.0)
                 c16_1 = ca1 * 16 + tl.arange(0, 16).to(tl.int64)
@@ -538,7 +556,7 @@ if _HAS_TRITON:
                 bmc0 = tl.max(tl.abs(c3d0), axis=2)
                 if TRACK_NEXT_AMAX:
                     bm_acc = tl.maximum(bm_acc, tl.where((bmc0 == bmc0) & (bmc0 < 3.4e38), bmc0, 0.0))
-                sbc0 = tl.clamp(bmc0 * inv_6_sa, 0.0, 448.0).to(tl.float8e4nv)
+                sbc0 = _opt2_e4m3_ceil(tl.clamp(bmc0 * inv_6_sa, 0.0, 448.0))
                 sec0 = sbc0.to(tl.float32) * s_a
                 iec0 = tl.where(sec0 > 0.0, 1.0 / sec0, 0.0)
                 r16_0 = ra0 * 16 + tl.arange(0, 16).to(tl.int64)
@@ -559,7 +577,7 @@ if _HAS_TRITON:
                 bmc1 = tl.max(tl.abs(c3d1), axis=2)
                 if TRACK_NEXT_AMAX:
                     bm_acc = tl.maximum(bm_acc, tl.where((bmc1 == bmc1) & (bmc1 < 3.4e38), bmc1, 0.0))
-                sbc1 = tl.clamp(bmc1 * inv_6_sa, 0.0, 448.0).to(tl.float8e4nv)
+                sbc1 = _opt2_e4m3_ceil(tl.clamp(bmc1 * inv_6_sa, 0.0, 448.0))
                 sec1 = sbc1.to(tl.float32) * s_a
                 iec1 = tl.where(sec1 > 0.0, 1.0 / sec1, 0.0)
                 r16_1 = ra1 * 16 + tl.arange(0, 16).to(tl.int64)
@@ -602,7 +620,12 @@ if _HAS_GLUON:
         x = ttgl.reshape(x_f32, [128, 4, 16])
         bm = ttgl.max(ttgl.abs(x), axis=2)
         safe_bm = ttgl.where((bm == bm) & (bm < 3.4e38), bm, 0.0)
-        sb = ttgl.clamp(bm * inv_6_sglob, 0.0, 448.0).to(ttgl.float8e4nv)
+        # Upstream Gen 10 (`bb0530a`, CroissAttn) E4M3 ceiling block scale (bit-exact vs upstream; never clips E2M1).
+        sb_t = ttgl.clamp(bm * inv_6_sglob, 0.0, 448.0)
+        sb_rn = sb_t.to(ttgl.float8e4nv)
+        sb_u8 = sb_rn.to(ttgl.uint8, bitcast=True)
+        sb_up = (sb_rn.to(ttgl.float32) < sb_t) & (sb_u8 < 0x7E)
+        sb = ttgl.where(sb_up, sb_u8 + 1, sb_u8).to(ttgl.uint8).to(ttgl.float8e4nv, bitcast=True)
         se = sb.to(ttgl.float32) * s_glob
         ie = ttgl.where(se > 0.0, 1.0 / se, 0.0)
         u = ttgl.reshape(x * ie[:, :, None], [128, 64])
@@ -889,6 +912,17 @@ if _HAS_GLUON:
 # 2. Disjoint Custom Ops (`gb300_gluon_opt2::*`) + Public `AutocastCUDA` + `Fake`
 # =============================================================================
 
+def _opt2_ring_ok(amax_ring: torch.Tensor, s_idx: int, device: torch.device) -> bool:
+    """Usable `[S, NVFP4_RING_SLOTS]` int32 ring holding row `s_idx` on `device` (else ring-less exact path)."""
+    return (
+        amax_ring.dtype == torch.int32
+        and amax_ring.ndim == 2
+        and int(amax_ring.shape[1]) == _so_nv4m.NVFP4_RING_SLOTS
+        and 0 <= int(s_idx) < int(amax_ring.shape[0])
+        and amax_ring.device == device
+    )
+
+
 def _quant_hpos_fp8_exact_pytorch(h_pre: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact 1.0x-scale PyTorch/CUDA FP8 E4M3 `max(h_pre, 0)` quantizer (Step 0 / CPU / fallback)."""
     dev = h_pre.device
@@ -903,12 +937,22 @@ def _quant_hpos_fp8_exact_pytorch(h_pre: torch.Tensor) -> tuple[torch.Tensor, to
     finite_pos = pos_mask & torch.isfinite(hf)
     h_pos = torch.where(pos_mask, hf, zeros)
     amax = torch.where(finite_pos, hf, zeros).amax().clamp(max=3.4e38)
-    s_hpos = torch.clamp(amax / FP8_E4M3_MAX, min=1e-12).reshape(1).to(dtype=torch.float32)
+    # #1053-7: NaN anywhere / +Inf in h_pre -> NaN scale (propagates to dh), matching the Triton kernel.
+    nonfinite = torch.isnan(hf).any() | torch.isposinf(hf).any()
+    # #935 [P2]: an absolute `1e-12` floor zeroed whole representable tiny tensors (amax ~1e-16); floor at the
+    # smallest normal FP32 instead and use 1.0 for an all-zero/non-positive tensor.
+    s_fin = torch.where(
+        amax > 0.0,
+        torch.clamp(amax / FP8_E4M3_MAX, min=torch.finfo(torch.float32).tiny),
+        torch.ones_like(amax),
+    ).reshape(1).to(dtype=torch.float32)
     h_scaled = torch.where(
         pos_mask,
-        torch.nan_to_num(h_pos / s_hpos, posinf=FP8_E4M3_MAX).clamp(0.0, FP8_E4M3_MAX),
+        torch.nan_to_num(h_pos / s_fin, posinf=FP8_E4M3_MAX).clamp(0.0, FP8_E4M3_MAX),
         zeros,
     )
+    # Payload encoded with the finite scale; the returned decode scale is NaN iff h_pre is non-finite.
+    s_hpos = torch.where(nonfinite, torch.full_like(s_fin, float("nan")), s_fin)
     return h_scaled.to(dtype=torch.float8_e4m3fn).contiguous(), s_hpos
 
 
@@ -998,9 +1042,11 @@ def _impl_opt2_relu2_save_fp8_hpos(
         use_ptx = is_gluon_opt2_sm103_available(dev)
         hpos_arg = hpos_fp8 if save_hpos else q_row_u8.view(torch.float8_e4m3fn)
         s_hpos_arg = s_hpos if save_hpos else s_a
+        # One extra bandwidth-bound reduction (no host sync) only when `h_pos` is saved.
+        hmax_arg = hc.amax() if save_hpos else s_a
 
         r_args = (
-            hc, q64_mat, hpos_arg, amax_slot, next_slot, s_a, s_hpos_arg,
+            hc, q64_mat, hpos_arg, amax_slot, next_slot, s_a, s_hpos_arg, hmax_arg,
             q_row_u16, s_row_u32, q_col_u16, s_col_u32,
             R, R_pad, C, num_c_atoms, num_r_atoms,
             scale_mult_a, scale_mult_hpos,
@@ -1027,7 +1073,7 @@ def _impl_opt2_relu2_save_fp8_hpos(
         _opt2_fast_triton_launch(
             _triton_opt2_relu2_save_fp8_128x128_kernel, ck_key, audit_key,
             (num_r_tiles, num_c_tiles), r_args, kw, dev,
-            skip_align_indices=(3, 4),
+            skip_align_indices=(3, 4, 7),
         )
         return (
             q_row_u8.view(torch.float4_e2m1fn_x2) if need_row else torch.empty((0,), device=dev, dtype=torch.float4_e2m1fn_x2),
@@ -1041,15 +1087,23 @@ def _impl_opt2_relu2_save_fp8_hpos(
 
     # Exact fallback (Step-0 seeding, force_exact_amax / no_grad, CPU, non-Blackwell, use_rht=False, odd C/R < 128)
     empty = _opt2_empty_sentinel(dev, hc.dtype)
-    if hc.is_cuda and amax_ring.is_cuda and amax_ring.numel() >= (s_idx + 1) * _so_nv4m.NVFP4_RING_SLOTS:
-        ar, sar, ac, sac, sag = _so_nv4m._nvfp4_single_load_delayed_v1(
+    if hc.is_cuda and _opt2_ring_ok(amax_ring, s_idx, hc.device):
+        # Shared g_sm103 routing: force_exact and cold seeding use ONE lab exact routine (4x RHT bound, #935-8)
+        # so a checkpoint replay with force_exact reproduces the cold-seed payload bit-exactly (#935-5).
+        ar, sar, ac, sac, sag = _g_sm103._impl_gluon_nvfp4_quant_delayed(
             hc, empty, amax_ring, s_idx, float(headroom_a), 1,
             bool(use_rht), False, False, 0, bool(need_row), bool(need_col), bool(force_exact_amax),
         )
-    else:
-        ar, sar, ac, sac, sag = _so_nv4m._nvfp4_quant_dual_v1(
-            hc, empty, 1, bool(use_rht), False, 0, bool(need_row), bool(need_col)
+    elif need_row or need_col:
+        ar, sar, ac, sac, sag = _g_sm103._gluon_nvfp4_exact_quant(
+            hc, hc, 1, bool(use_rht), False, 0, bool(need_row), bool(need_col)
         )
+    else:
+        ar = torch.empty((0,), device=dev, dtype=torch.float4_e2m1fn_x2)
+        sar = torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn)
+        ac = torch.empty((0,), device=dev, dtype=torch.float4_e2m1fn_x2)
+        sac = torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn)
+        sag = torch.full((1,), 1e-12, device=dev, dtype=torch.float32)
     if save_hpos:
         hpos_fp8, s_hpos = _quant_hpos_fp8_exact_pytorch(hc)
     else:
@@ -1186,15 +1240,16 @@ def _impl_opt2_dh_fp8_hpos(
     dh_f32 = torch.where((h_slice.view(torch.uint8) != 0) & (hf > 0.0), dac.float() * ((2.0 * sh_c) * hf), 0.0)
     dh_2d = dh_f32.to(dtype=dac.dtype).contiguous()
     empty = _opt2_empty_sentinel(dev, dac.dtype)
-    if dh_2d.is_cuda and amax_ring.is_cuda and amax_ring.numel() >= (s_idx + 1) * _so_nv4m.NVFP4_RING_SLOTS:
-        return _so_nv4m._nvfp4_single_load_delayed_v1(
+    if dh_2d.is_cuda and _opt2_ring_ok(amax_ring, s_idx, dh_2d.device):
+        # Shared g_sm103 routing: seeded -> delayed; cold/forced -> ONE lab exact routine (4x RHT bound, #935-8).
+        return _g_sm103._impl_gluon_nvfp4_quant_delayed(
             dh_2d, empty, amax_ring, s_idx, float(headroom), 0,
             bool(use_rht), bool(use_sr), bool(auto_sr), int(sr_seed),
             bool(need_row), bool(need_col), bool(force_exact_amax),
         )
     eff_seed = _so_nv4m._next_sr_seed() if (use_sr and auto_sr) else int(sr_seed)
-    return _so_nv4m._nvfp4_quant_dual_v1(
-        dh_2d, empty, 0, bool(use_rht), bool(use_sr), int(eff_seed) & 0x7FFFFFFF,
+    return _g_sm103._gluon_nvfp4_exact_quant(
+        dh_2d, dh_2d, 0, bool(use_rht), bool(use_sr), int(eff_seed) & 0x7FFFFFFF,
         bool(need_row), bool(need_col),
     )
 
@@ -1467,10 +1522,13 @@ class _GluonOpt2AddRMSNormNVFP4FP8HPreMLPFn(torch.autograd.Function):
         w2_req = w2.requires_grad
         need_bwd = bool(grad_enabled) and (x_req or w1_req or w2_req)
         save_hpos = bool(need_bwd and (x_req or w1_req))
-        use_ring = amax_ring is not None and amax_ring.numel() >= _so_nv4m.NVFP4_RING_NUM_SITES * _so_nv4m.NVFP4_RING_SLOTS
+        use_ring = _g_sm103._gluon_ring_ok(amax_ring, _so_nv4m.NVFP4_RING_NUM_SITES - 1)
         force_exact = not need_bwd
 
-        with torch.amp.autocast("cuda", enabled=False):
+        # #935-5: defer forward-site seed publication to backward so a non-reentrant checkpoint replay takes the
+        # SAME exact branch (and scales) as the original cold forward.
+        with torch.amp.autocast("cuda", enabled=False), _g_sm103._gluon_seed_defer_scope() as seed_pending:
+            ctx.seed_pending = seed_pending
             if use_ring and (not force_exact) and (not _so_nv4m._is_checkpoint_recomputing()):
                 _g_sm103._exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
 
@@ -1559,6 +1617,8 @@ class _GluonOpt2AddRMSNormNVFP4FP8HPreMLPFn(torch.autograd.Function):
             a_col_t, sa_col, sa_g,
             w2_col_t, sw2_col, sw2_g,
         ) = ctx.saved_tensors
+        # #935-5: flush AFTER unpacking saved tensors (that unpack triggers any checkpoint replay).
+        _g_sm103._gluon_seed_flush(getattr(ctx, "seed_pending", None))
         ring_or_none = ctx.amax_ring
         M = ctx.M
         D = ctx.D

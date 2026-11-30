@@ -867,6 +867,42 @@ _fused_gn_gelu_fwd_op.register_autograd(
 # =============================================================================
 
 
+_UPSTREAM_FGN: Any = None
+_UPSTREAM_FGN_CHECKED: bool = False
+
+
+def _get_upstream_fgn() -> Any:
+    """Lazily import upstream `second_opt.vos.fused_gn_gelu` once (None when unavailable)."""
+    global _UPSTREAM_FGN, _UPSTREAM_FGN_CHECKED
+    if not _UPSTREAM_FGN_CHECKED:
+        _UPSTREAM_FGN_CHECKED = True
+        try:
+            from second_opt.vos import fused_gn_gelu as _up  # type: ignore[import-not-found]
+
+            _UPSTREAM_FGN = _up
+        except Exception:  # pragma: no cover
+            _UPSTREAM_FGN = None
+    return _UPSTREAM_FGN
+
+
+def _upstream_d3_l2_module(x: torch.Tensor) -> Any:
+    """`bb0530a` mirror: upstream `fused_groupnorm(_gelu)` now dispatches to the Gen 10A D3 persistent
+    L2-resident kernel when `set_d3_l2_chunk_gn_enabled(True)` AND `_can_use_d3_l2_gn(N, C, H, W)`.
+
+    The flag defaults to `False` (and `use_d3_l2_chunk_gn` is not wired by `bb0530a`), in which case upstream
+    takes exactly the same `_fused_gn_gelu_fwd_op` path as this lab module. When an operator does flip the
+    upstream flag we return the upstream module so the call is routed through upstream's own dispatch instead
+    of silently ignoring the toggle. Returns `None` for the (default) legacy path.
+    """
+    up = _get_upstream_fgn()
+    if up is None or not bool(getattr(up, "_D3_L2_CHUNK_GN_ENABLED", False)):
+        return None
+    can = getattr(up, "_can_use_d3_l2_gn", None)
+    if can is None or not can(x.shape[0], x.shape[1], x.shape[2], x.shape[3]):
+        return None
+    return up
+
+
 def _fallback_groupnorm_gelu(
     x: torch.Tensor,
     weight: torch.Tensor | None,
@@ -908,6 +944,9 @@ def fused_groupnorm(
         return _fallback_groupnorm_gelu(x, weight, bias, num_groups, eps, None)
     if x.shape[1] % int(num_groups) != 0:
         raise ValueError(f"C={x.shape[1]} not divisible by num_groups={num_groups}")
+    up_fgn = _upstream_d3_l2_module(x)
+    if up_fgn is not None:
+        return up_fgn.fused_groupnorm(x, weight, bias, num_groups=int(num_groups), eps=float(eps))
     out_cl = bool(x.is_contiguous(memory_format=torch.channels_last))
     y, _m, _r = _fused_gn_gelu_fwd_op(
         x, weight, bias, int(num_groups), float(eps), _GELU_NONE, _DTYPE_TO_CODE[out_dtype], out_cl
@@ -937,6 +976,11 @@ def fused_groupnorm_gelu(
         return _fallback_groupnorm_gelu(x, weight, bias, num_groups, eps, gelu_approximate)
     if x.shape[1] % int(num_groups) != 0:
         raise ValueError(f"C={x.shape[1]} not divisible by num_groups={num_groups}")
+    up_fgn = _upstream_d3_l2_module(x)
+    if up_fgn is not None:
+        return up_fgn.fused_groupnorm_gelu(
+            x, weight, bias, num_groups=int(num_groups), eps=float(eps), gelu_approximate=gelu_approximate
+        )
     gmode = _gelu_mode_from_str(gelu_approximate)
     out_cl = bool(x.is_contiguous(memory_format=torch.channels_last))
     y, _m, _r = _fused_gn_gelu_fwd_op(
@@ -979,6 +1023,113 @@ def _fused_groupnorm_forward(self: nn.GroupNorm, x: torch.Tensor) -> torch.Tenso
         self.bias,
         num_groups=self.num_groups,
         eps=self.eps,
+    )
+
+
+# -----------------------------------------------------------------------------
+# `bb0530a` (Gen 10A/10B) signature-compat wrappers around the legacy `compile_stem` BF16 helpers.
+# `CorrHyena4DV3` now ALWAYS calls `stem(..., valid_objects=...)` and the decoder with the full Gen 10 kwarg
+# set, which the legacy (pre-`a077ac9`) `compile_stem` forwards do not accept. These wrappers accept the full
+# signature, mirror the neutral (K=1) preprocessing bit-exactly, and delegate everything else (id-bank
+# injection, K>1, `s8_recmem`, q8 readout, and every post-`a077ac9` decoder feature) to the unpatched upstream
+# class forward. Module-level functions (no closures) so `copy.deepcopy` / pickling keep working.
+# -----------------------------------------------------------------------------
+
+
+def _gen10_compile_stem_p4_forward(
+    self: Any,
+    frames: torch.Tensor,
+    prompt_mask: torch.Tensor,
+    *,
+    id_emb_s4: torch.Tensor | None = None,
+    valid_objects: torch.Tensor | None = None,
+    id_gamma_s4: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import _zero_copy_p4_stem_forward
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import gen10_prompt_union
+
+    if id_emb_s4 is not None:
+        return type(self).forward(
+            self, frames, prompt_mask, id_emb_s4=id_emb_s4, valid_objects=valid_objects, id_gamma_s4=id_gamma_s4
+        )
+    return _zero_copy_p4_stem_forward(self, frames, gen10_prompt_union(prompt_mask, valid_objects))
+
+
+def _gen10_compile_stem_decoder_forward(
+    self: Any,
+    taps: Any,
+    f_s2: torch.Tensor,
+    f_s4: torch.Tensor,
+    out_hw: tuple[int, int],
+    *,
+    prompt_mask: torch.Tensor | None = None,
+    return_aux: bool = False,
+    frames_rgb: torch.Tensor | None = None,
+    u_flow_s16: torch.Tensor | None = None,
+    occ_stats: torch.Tensor | None = None,
+    mid_dist_margin: torch.Tensor | None = None,
+    slot_bias_s4: torch.Tensor | None = None,
+    slot_fn_s4: Any | None = None,
+    q8_state: torch.Tensor | None = None,
+    q8_readout_fn: Any | None = None,
+    aux0_override: torch.Tensor | None = None,
+    return_feats: bool = False,
+    valid_objects: torch.Tensor | None = None,
+    id_emb_dec: torch.Tensor | None = None,
+    mid_readout_k: torch.Tensor | None = None,
+    s8_write_scale: torch.Tensor | None = None,
+    s8_qual_ok: torch.Tensor | None = None,
+) -> dict[str, Any]:
+    from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import _bf16_simple_fpn_decoder_forward
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import (
+        _a077_decoder_uses_new_features,
+        gen10_decoder_needs_upstream,
+        gen10_upstream_decoder_forward,
+    )
+
+    if _a077_decoder_uses_new_features(self) or gen10_decoder_needs_upstream(
+        self, prompt_mask, q8_state, q8_readout_fn
+    ):
+        return gen10_upstream_decoder_forward(
+            self,
+            taps,
+            f_s2,
+            f_s4,
+            out_hw,
+            prompt_mask=prompt_mask,
+            return_aux=return_aux,
+            frames_rgb=frames_rgb,
+            u_flow_s16=u_flow_s16,
+            occ_stats=occ_stats,
+            mid_dist_margin=mid_dist_margin,
+            slot_bias_s4=slot_bias_s4,
+            slot_fn_s4=slot_fn_s4,
+            q8_state=q8_state,
+            q8_readout_fn=q8_readout_fn,
+            aux0_override=aux0_override,
+            return_feats=return_feats,
+            valid_objects=valid_objects,
+            id_emb_dec=id_emb_dec,
+            mid_readout_k=mid_readout_k,
+            s8_write_scale=s8_write_scale,
+            s8_qual_ok=s8_qual_ok,
+        )
+    return _bf16_simple_fpn_decoder_forward(
+        self,
+        taps,
+        f_s2,
+        f_s4,
+        out_hw,
+        prompt_mask=prompt_mask,
+        return_aux=return_aux,
+        frames_rgb=frames_rgb,
+        u_flow_s16=u_flow_s16,
+        occ_stats=occ_stats,
+        mid_dist_margin=mid_dist_margin,
+        slot_bias_s4=slot_bias_s4,
+        slot_fn_s4=slot_fn_s4,
+        aux0_override=aux0_override,
+        return_feats=return_feats,
     )
 
 
@@ -1050,15 +1201,13 @@ def patch_fused_groupnorm_stem_decoder(
     if patch_lossless_bf16_helpers:
         from gb300_speedup_lab.compile_stem.rmsnorm2d_stem_decoder import (
             _bf16_dual_path_s4_forward,
-            _bf16_simple_fpn_decoder_forward,
             _bf16_sobel_compute_edges_s2,
-            _zero_copy_p4_stem_forward,
         )
 
         for mod in raw.modules():
             orig = getattr(mod, "_orig_mod", mod)
             if isinstance(orig, HighResBoundaryStem) and not getattr(orig, "_p4_slice_add_patched", False):
-                orig.forward = types.MethodType(_zero_copy_p4_stem_forward, orig)  # type: ignore[method-assign]
+                orig.forward = types.MethodType(_gen10_compile_stem_p4_forward, orig)  # type: ignore[method-assign]
                 orig._p4_slice_add_patched = True  # type: ignore[attr-defined]
                 report.patched_stems_p4 += 1
             elif isinstance(orig, DualPathS4PromptSkip) and not getattr(orig, "_bf16_patched", False):
@@ -1074,11 +1223,15 @@ def patch_fused_groupnorm_stem_decoder(
                 and not getattr(orig, "_bf16_interp_patched", False)
                 and not getattr(orig, "_sobel_s4_ps_patched", False)
             ):
-                orig.forward = types.MethodType(_bf16_simple_fpn_decoder_forward, orig)  # type: ignore[method-assign]
+                orig.forward = types.MethodType(_gen10_compile_stem_decoder_forward, orig)  # type: ignore[method-assign]
                 orig._bf16_interp_patched = True  # type: ignore[attr-defined]
                 report.patched_decoders_interp += 1
 
     return report
+
+
+# Prime the upstream module ref at import time so `torch.compile(fullgraph=True)` never traces the lazy import.
+_get_upstream_fgn()
 
 
 __all__ = [

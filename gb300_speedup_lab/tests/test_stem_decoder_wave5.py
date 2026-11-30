@@ -76,7 +76,12 @@ def test_wave5_zero_rmsnorm2d_standalone_and_order_invariance_meta() -> None:
     src = open(w5_mod.__file__, "r").read()
     assert "rmsnorm2d_stem_decoder" not in src
     assert "RMSNorm2D" not in src.replace("Zero-`RMSNorm2D`", "").replace("ZERO `RMSNorm2D`", "").replace("zero `RMSNorm2D`", "")
-    assert ".amax(" not in src
+    # `#53` guard: no `amax` on activations. The ONLY allowed site is the `bb0530a` bit-exact mirror of the
+    # upstream K-object prompt union (`gen10_prompt_union`, non-grad prompt mask, identical op to upstream).
+    assert src.count(".amax(") == 1
+    _pu = src[src.index("def gen10_prompt_union(") :]
+    _pu = _pu[: _pu.index("\ndef ", 1)]
+    assert ".amax(dim=1, keepdim=True)" in _pu
     assert "_ExcludeDispatchKeyGuard" not in src
     assert "_lib.impl" not in src
     assert "_opoverload" not in src

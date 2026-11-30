@@ -810,32 +810,364 @@ def _apply_late_tail_swa(ctx: SpeedupContext) -> None:
     ctx.meta["late_tail_swa"] = {"preset": "swa_90", "total_steps": 5000}
 
 
+_STACKED_LEAF_OWNER_SCALE: dict[int, tuple[Any, int]] = {}
+_STACKED_MISSING = object()
+
+
+class _ReleasableRef:
+    """Weakref-first handle with releasable strong-ref fallback for slotted non-weakref objects."""
+
+    __slots__ = ("_wref", "_strong")
+
+    def __init__(self, obj: Any) -> None:
+        import weakref
+
+        try:
+            self._wref: Any = weakref.ref(obj)
+            self._strong: Any = None
+        except TypeError:
+            self._wref = None
+            self._strong = obj
+
+    def __call__(self) -> Any:
+        if self._wref is not None:
+            return self._wref()
+        return self._strong
+
+    def clear(self) -> None:
+        self._wref = None
+        self._strong = None
+
+
+def _collect_zclip_leaf_optimizers(optimizer: Any) -> list[Any]:
+    """Mirror `attach_clip_scale_to_optimizer`'s leaf traversal ONCE (safe for one-shot iterators)."""
+    leaves: list[Any] = []
+    visited: set[int] = set()
+    _CHILD_ATTRS = (
+        "matrix_opt",
+        "aux_opt",
+        "attn_opt",
+        "mlp_opt",
+        "aux_conv_opt",
+        "pre_aux_conv_opt",
+        "post_aux_conv_opt",
+        "expert_opt",
+        "base_opt",
+        "aux_adam_opt",
+        "adam_opt",
+    )
+
+    def _walk(obj: Any) -> None:
+        if obj is None or id(obj) in visited:
+            return
+        visited.add(id(obj))
+        children: list[Any] = []
+        for attr in _CHILD_ATTRS:
+            sub = getattr(obj, attr, None)
+            if sub is not None and id(sub) != id(obj):
+                children.append(sub)
+        sub_opts = getattr(obj, "sub_optimizers", None)
+        if sub_opts is not None:
+            for sub in sub_opts:
+                if sub is not None and id(sub) != id(obj):
+                    children.append(sub)
+        if children:
+            for ch in children:
+                _walk(ch)
+        else:
+            leaves.append(obj)
+
+    _walk(optimizer)
+    return leaves
+
+
+def _is_zclip_leaf_supported(leaf: Any) -> bool:
+    from second_opt.optimizers.common import CautiousAdamW
+    from second_opt.optimizers.muon import MuonOptimizer
+    from second_opt.optimizers.okls import OKLSOptimizer
+
+    return callable(getattr(leaf, "set_fused_clip_scale", None)) or isinstance(
+        leaf, (MuonOptimizer, CautiousAdamW, OKLSOptimizer)
+    )
+
+
+def _patch_native_fused_zclip_inplace(zclip: Any) -> None:
+    """Patch a native `second_opt.vos.ema_clip.FusedGPUZClip` in place (#1088/#1117/#1136).
+
+    Preserves object identity, `_clip_scale_buf` / `_total_sq_buf` tensor identity,
+    `(block_size, max_ctas, ptr_ring_size)`, `clip(..., hook_state=...)`, and
+    `finalize_from_hook_accum(...)` while adding lab's FP32-safe norms, guarded-nonfinite
+    step preservation, FP32-safe low-precision grad scaling, and unaliased norm snapshots.
+    """
+    import types
+
+    import torch
+
+    if getattr(zclip, "_stacked_lab_safe_patched", False):
+        return
+
+    def _safe_grad_norms_fp32(grads: list[torch.Tensor]) -> list[torch.Tensor]:
+        by_dev_lowp: dict[torch.device, list[torch.Tensor]] = {}
+        by_dev_highp: dict[torch.device, list[torch.Tensor]] = {}
+        for g in grads:
+            if g.dtype in (torch.float16, torch.bfloat16):
+                by_dev_lowp.setdefault(g.device, []).append(g)
+            else:
+                by_dev_highp.setdefault(g.device, []).append(g)
+        out: list[torch.Tensor] = []
+        for dev_grads in by_dev_lowp.values():
+            out.extend(torch._foreach_norm(dev_grads, 2, torch.float32))
+        for dev_grads in by_dev_highp.values():
+            out.extend(n.float() for n in torch._foreach_norm(dev_grads))
+        return out
+
+    orig_compute = zclip.compute_clip_scale
+    orig_apply_scale = zclip.apply_scale_inplace
+    orig_finalize_hook = getattr(zclip, "finalize_from_hook_accum", None)
+
+    def _snapshot_norm(norm_t: torch.Tensor, shared_buf: torch.Tensor) -> torch.Tensor:
+        if norm_t.is_cuda and torch.cuda.is_current_stream_capturing():
+            return norm_t
+        if norm_t.data_ptr() == shared_buf.data_ptr():
+            return norm_t.detach().clone()
+        return norm_t
+
+    @torch.no_grad()
+    def _safe_compute_clip_scale(self_z: Any, parameters: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        params_list = list(parameters)
+        grads = [p.grad for p in params_list if p.grad is not None]
+        if not grads:
+            self_z._total_norm_buf.zero_()
+            self_z._clip_scale_buf.fill_(1.0)
+            return _snapshot_norm(self_z._total_norm_buf, self_z._total_norm_buf), self_z._clip_scale_buf
+
+        can_triton = bool(getattr(self_z, "use_triton", False) and self_z.device.type == "cuda")
+        has_lowp = any(g.dtype in (torch.float16, torch.bfloat16) for g in grads)
+        if (not can_triton) or has_lowp:
+            per_norms = _safe_grad_norms_fp32(grads)
+            total_norm = torch.linalg.vector_norm(
+                torch.stack([n.float().to(device=self_z.device) for n in per_norms])
+            )
+            # #1136 [P2]: When `guard_nonfinite=True`, do not advance `_step`/`_step_buf` on non-finite grads.
+            if self_z.guard_nonfinite and (not total_norm.is_cuda) and (not bool(torch.isfinite(total_norm).item())):
+                self_z._total_norm_buf.copy_(total_norm)
+                self_z._clip_scale_buf.zero_()
+                return _snapshot_norm(self_z._total_norm_buf, self_z._total_norm_buf), self_z._clip_scale_buf
+            n, s = self_z._finalize_pytorch(total_norm)
+            return _snapshot_norm(n, self_z._total_norm_buf), s
+
+        n, s = orig_compute(params_list)
+        return _snapshot_norm(n, self_z._total_norm_buf), s
+
+    @torch.no_grad()
+    def _safe_apply_scale_inplace(self_z: Any, parameters: Any) -> None:
+        params_list = list(parameters)
+        grads = [p.grad for p in params_list if p.grad is not None]
+        if not grads:
+            return
+        can_triton = bool(getattr(self_z, "use_triton", False) and self_z.device.type == "cuda")
+        has_lowp = any(g.dtype in (torch.float16, torch.bfloat16) for g in grads)
+        if (not can_triton) or has_lowp:
+            for g in grads:
+                s = self_z._clip_scale_buf.to(device=g.device, dtype=torch.float32)
+                if g.dtype in (torch.float16, torch.bfloat16):
+                    g.copy_(torch.where(s == 0.0, torch.zeros_like(g), (g.float() * s).to(g.dtype)))
+                else:
+                    g.copy_(torch.where(s == 0.0, torch.zeros_like(g), g * s.to(g.dtype)))
+            return
+        orig_apply_scale(params_list)
+
+    zclip.compute_clip_scale = types.MethodType(_safe_compute_clip_scale, zclip)
+    zclip.apply_scale_inplace = types.MethodType(_safe_apply_scale_inplace, zclip)
+
+    if callable(orig_finalize_hook):
+
+        @torch.no_grad()
+        def _safe_finalize_from_hook_accum(self_z: Any, *args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+            n, s = orig_finalize_hook(*args, **kwargs)
+            return _snapshot_norm(n, self_z._total_norm_buf), s
+
+        zclip.finalize_from_hook_accum = types.MethodType(_safe_finalize_from_hook_accum, zclip)
+
+    zclip._stacked_lab_safe_patched = True
+
+
 def _apply_fused_zclip(ctx: SpeedupContext) -> None:
+    import weakref
+
+    import torch
+
     from gb300_speedup_lab.opt_ema.fused_zclip import (
         FusedGPUZClip,
         attach_clip_scale_to_optimizer,
     )
 
+    def _prune_dead_owners() -> None:
+        dead = [k for k, (zref, _) in _STACKED_LEAF_OWNER_SCALE.items() if zref() is None]
+        for k in dead:
+            _STACKED_LEAF_OWNER_SCALE.pop(k, None)
+
+    def _leaf_owned_by(leaf: Any, zobj: Any, scale_buf: Any) -> bool:
+        cur_attr = getattr(leaf, "_fused_clip_scale", _STACKED_MISSING)
+        if cur_attr is not _STACKED_MISSING:
+            return cur_attr is scale_buf
+        owner_entry = _STACKED_LEAF_OWNER_SCALE.get(id(leaf))
+        return bool(
+            owner_entry is not None
+            and owner_entry[0]() is zobj
+            and owner_entry[1] == id(scale_buf)
+        )
+
+    def _detach_leaf_if_owned(leaf: Any, zobj: Any, scale_buf: Any) -> None:
+        if not _leaf_owned_by(leaf, zobj, scale_buf):
+            return
+        attach_clip_scale_to_optimizer(leaf, None)
+        owner_entry = _STACKED_LEAF_OWNER_SCALE.get(id(leaf))
+        if owner_entry is not None and owner_entry[0]() is zobj and owner_entry[1] == id(scale_buf):
+            _STACKED_LEAF_OWNER_SCALE.pop(id(leaf), None)
+
+    def _detach_prev_leaves(zobj: Any, keep_leaf_ids: set[int]) -> bool:
+        prev_entries = list(getattr(zobj, "_stacked_bound_leaf_entries", ()))
+        if not prev_entries:
+            return False
+        zobj._stacked_bound_leaf_entries = []
+        for ref_box, prev_scale_buf in prev_entries:
+            leaf = ref_box()
+            ref_box.clear()
+            if leaf is None or id(leaf) in keep_leaf_ids:
+                continue
+            _detach_leaf_if_owned(leaf, zobj, prev_scale_buf)
+        return True
+
+    def _bind_optimizer_to_zclip(zobj: Any, opt: Any, *, preserve_standalone_apply: bool) -> bool:
+        _prune_dead_owners()
+        if opt is None:
+            had_prev = _detach_prev_leaves(zobj, set())
+            if had_prev or not preserve_standalone_apply:
+                if hasattr(zobj, "apply_scale"):
+                    zobj.apply_scale = True
+            return False
+
+        # Traverse `opt` ONCE so one-shot `sub_optimizers` iterators are never consumed twice (#1136 [P2]).
+        new_leaves = _collect_zclip_leaf_optimizers(opt)
+        all_supported = bool(new_leaves) and all(_is_zclip_leaf_supported(lf) for lf in new_leaves)
+        if not all_supported:
+            # #1136 [P1]: On mixed/unsupported trees, detach ONLY leaves owned by THIS clipper — never
+            # call `attach_clip_scale_to_optimizer(opt, zobj)` which would wipe another clipper's shared leaf!
+            _detach_prev_leaves(zobj, set())
+            scale_buf = zobj.clip_scale
+            for lf in new_leaves:
+                _detach_leaf_if_owned(lf, zobj, scale_buf)
+            if hasattr(zobj, "apply_scale"):
+                zobj.apply_scale = True
+            return False
+
+        # #1117 [P2] #29: Prepare safe leaf refs BEFORE binding so ref creation can never fail post-bind!
+        new_leaf_ids = {id(lf) for lf in new_leaves}
+        prepared_refs = [_ReleasableRef(lf) for lf in new_leaves]
+        _detach_prev_leaves(zobj, new_leaf_ids)
+
+        scale_buf = zobj.clip_scale
+        z_wref = weakref.ref(zobj)
+        all_attached = True
+        for lf in new_leaves:
+            if not bool(attach_clip_scale_to_optimizer(lf, zobj)):
+                all_attached = False
+                break
+        if all_attached:
+            entries: list[tuple[_ReleasableRef, Any]] = []
+            for lf, rbox in zip(new_leaves, prepared_refs):
+                entries.append((rbox, scale_buf))
+                _STACKED_LEAF_OWNER_SCALE[id(lf)] = (z_wref, id(scale_buf))
+            zobj._stacked_bound_leaf_entries = entries
+            if hasattr(zobj, "apply_scale"):
+                zobj.apply_scale = False
+            return True
+
+        for lf in new_leaves:
+            _detach_leaf_if_owned(lf, zobj, scale_buf)
+        for rbox in prepared_refs:
+            rbox.clear()
+        if hasattr(zobj, "apply_scale"):
+            zobj.apply_scale = True
+        return False
+
     old = ctx.zclip
-    if isinstance(old, FusedGPUZClip) and not bool(getattr(old, "apply_scale", True)):
-        attach_clip_scale_to_optimizer(ctx.optimizer, old)
-        ctx.meta["fused_zclip"] = {"apply_scale": False, "pass1_fused": True, "reused": True}
+    is_lab_fused = isinstance(old, FusedGPUZClip)
+    is_native_fused = False
+    if (not is_lab_fused) and old is not None:
+        try:
+            from second_opt.vos.ema_clip import FusedGPUZClip as _NativeFusedGPUZClip
+
+            is_native_fused = isinstance(old, _NativeFusedGPUZClip)
+        except Exception:
+            is_native_fused = False
+
+    if is_lab_fused or is_native_fused:
+        # #1117 [P1] #6: Keep BOTH lab and native `FusedGPUZClip` in place (preserving object/buffer identity,
+        # hook_state/finalize_from_hook_accum, and kernel/ring params); patch native in place for FP32-safe
+        # norms & unaliased snapshots!
+        if is_native_fused:
+            _patch_native_fused_zclip_inplace(old)
+        attached = _bind_optimizer_to_zclip(old, ctx.optimizer, preserve_standalone_apply=True)
+        ctx.meta["fused_zclip"] = {
+            "apply_scale": bool(getattr(old, "apply_scale", not attached)),
+            "pass1_fused": attached,
+            "reused": True,
+        }
         return
 
     dev = getattr(old, "device", None) or next(ctx.model.parameters()).device
-    zclip = FusedGPUZClip(
-        dev,
-        zmax=float(getattr(old, "zmax", 2.5)),
-        alpha=float(getattr(old, "alpha", 0.97)),
-        max_norm=float(getattr(old, "max_norm", 5.0)),
-        min_norm=float(getattr(old, "min_norm", 0.5)),
-        warmup_steps=int(getattr(old, "warmup_steps", 20)),
-        apply_scale=False,
-        guard_nonfinite=bool(getattr(old, "guard_nonfinite", False)),
-    )
-    attach_clip_scale_to_optimizer(ctx.optimizer, zclip)
+    ctor_kw: dict[str, Any] = {
+        "zmax": float(getattr(old, "zmax", 2.5)),
+        "alpha": float(getattr(old, "alpha", 0.97)),
+        "max_norm": float(getattr(old, "max_norm", 5.0)),
+        "min_norm": float(getattr(old, "min_norm", 0.5)),
+        "warmup_steps": int(getattr(old, "warmup_steps", 20)),
+        "apply_scale": bool(getattr(old, "apply_scale", True)) if (old is not None and ctx.optimizer is None) else False,
+        "use_triton": bool(getattr(old, "use_triton", True)),
+        "guard_nonfinite": bool(getattr(old, "guard_nonfinite", False)),
+    }
+    blk_sz = getattr(old, "_block_size", getattr(old, "block_size", None))
+    if blk_sz is not None:
+        ctor_kw["block_size"] = int(blk_sz)
+    m_ctas = getattr(old, "_max_ctas", getattr(old, "max_ctas", None))
+    if m_ctas is not None:
+        ctor_kw["max_ctas"] = int(m_ctas)
+    zclip = FusedGPUZClip(dev, **ctor_kw)
+    if old is not None:
+        ring_sz = getattr(old, "_ptr_ring_size", getattr(old, "ptr_ring_size", None))
+        if ring_sz is not None:
+            zclip._ptr_ring_size = int(ring_sz)
+        with torch.no_grad():
+            for nm in (
+                "_mu",
+                "_var",
+                "_step_buf",
+                "_clip_scale_buf",
+                "_total_norm_buf",
+                "_total_sq_buf",
+                "_extra_sq_buf",
+            ):
+                src = getattr(old, nm, None)
+                dst = getattr(zclip, nm, None)
+                if isinstance(src, torch.Tensor) and isinstance(dst, torch.Tensor) and src.shape == dst.shape:
+                    dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+            if hasattr(old, "_step"):
+                zclip._step = int(old._step)
+                if not isinstance(getattr(old, "_step_buf", None), torch.Tensor):
+                    zclip._step_buf.fill_(int(old._step))
+        _detach_prev_leaves(old, set())
+
+    attached = _bind_optimizer_to_zclip(zclip, ctx.optimizer, preserve_standalone_apply=(old is not None))
     ctx.zclip = zclip
-    ctx.meta["fused_zclip"] = {"apply_scale": False, "pass1_fused": True}
+    meta_entry: dict[str, Any] = {
+        "apply_scale": bool(getattr(zclip, "apply_scale", not attached)),
+        "pass1_fused": attached,
+    }
+    if old is not None:
+        meta_entry["migrated_from"] = type(old).__name__
+    ctx.meta["fused_zclip"] = meta_entry
 
 
 def _apply_ema_k4(ctx: SpeedupContext) -> None:

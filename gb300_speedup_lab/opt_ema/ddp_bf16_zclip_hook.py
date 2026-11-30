@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import collections
 import os
+import sys
 import threading
 import types
 from dataclasses import dataclass, field
@@ -132,7 +133,9 @@ def _fast_triton_launch(
                 return
             sig_list.append(a.dtype)
         elif isinstance(a, int) and (not isinstance(a, bool)):
-            sig_list.append(1 if a == 1 else (16 if (a & 15) == 0 else 0))
+            # #934 [P2]: Include Triton integer ABI width (i32 vs i64) alongside divisibility!
+            width_tag = "i32" if (-2147483648 <= a <= 2147483647) else "i64"
+            sig_list.append((width_tag, 1 if a == 1 else (16 if (a & 15) == 0 else 0)))
 
     full_key = (cache_key, tuple(sig_list))
     entry = _TRITON_CK_CACHE.get(full_key)
@@ -309,6 +312,7 @@ if _HAS_TRITON:
         Mu_ptr,
         Var_ptr,
         TotalNorm_ptr,
+        OutNorm_ptr,
         ClipScale_ptr,
         n_buckets,
         zmax,
@@ -339,8 +343,8 @@ if _HAS_TRITON:
                 tl.store(TotalSq_ptr, 0.0)
 
         total_norm = tl.sqrt(total_sq)
-        step = tl.load(Step_ptr) + 1
-        tl.store(Step_ptr, step)
+        prev_step = tl.load(Step_ptr)
+        step = prev_step + 1
         mu = tl.load(Mu_ptr)
         var = tl.load(Var_ptr)
 
@@ -382,23 +386,102 @@ if _HAS_TRITON:
         raw_scale = dyn_clip / gn_denom
         scale = tl.where(raw_scale == raw_scale, tl.minimum(raw_scale, 1.0), raw_scale)
         if GUARD_NONFINITE:
+            # #934 [P2]: Do NOT consume warmup / initialization step when rejecting a non-finite norm!
+            step_out = tl.where(is_nonfinite, prev_step, step)
             mu_out = tl.where(is_nonfinite, mu, mu_new)
             var_out = tl.where(is_nonfinite, var, var_new)
             scale_out = tl.where(is_nonfinite, 0.0, scale)
         else:
+            step_out = step
             mu_out = mu_new
             var_out = var_new
             scale_out = scale
 
+        tl.store(Step_ptr, step_out)
         tl.store(Mu_ptr, mu_out)
         tl.store(Var_ptr, var_out)
         tl.store(TotalNorm_ptr, total_norm)
+        tl.store(OutNorm_ptr, total_norm)
         tl.store(ClipScale_ptr, scale_out)
 
 
 # =============================================================================
 # 2. `A5`: Zero-Read DDP-Hook `FusedGPUZClip` & 1-Launch BF16 Pack/Unpack
 # =============================================================================
+
+
+def _ensure_zclip_total_sq_buf(zclip: Any) -> torch.Tensor:
+    """Guarantee a persistent 0-D FP32 `_total_sq_buf` exists on BOTH lab & native `FusedGPUZClip` (#934 [P1])."""
+    buf = getattr(zclip, "_total_sq_buf", None)
+    if buf is None:
+        dev = getattr(zclip, "device", None)
+        if dev is None and hasattr(zclip, "_clip_scale_buf"):
+            dev = zclip._clip_scale_buf.device
+        buf = torch.zeros((), device=dev, dtype=torch.float32)
+        zclip._total_sq_buf = buf
+    return buf
+
+
+_NORM_SNAPSHOT_SLAB_SIZE: int = 256
+_CAPTURE_SNAPSHOT_SLAB_SIZE: int = 256
+
+
+def _ensure_capture_norm_slab(zclip: Any, dev: torch.device | None) -> list[torch.Tensor]:
+    """Eagerly pre-allocate a disjoint capture-only `(64, 4)` FP32 slab (`1 KiB`) so CUDA graph
+    capture gets distinct 16-byte-aligned output slots with 0 allocations and 0 eager-slot aliasing."""
+    cap_views = getattr(zclip, "_capture_norm_snapshot_views", None)
+    if cap_views is None or (dev is not None and cap_views[0].device != dev):
+        slab = torch.empty((_CAPTURE_SNAPSHOT_SLAB_SIZE, 4), device=dev, dtype=torch.float32)
+        cap_views = [slab[i, 0] for i in range(_CAPTURE_SNAPSHOT_SLAB_SIZE)]
+        zclip._capture_norm_snapshot_slab = slab
+        zclip._capture_norm_snapshot_views = cap_views
+        zclip._capture_norm_snapshot_slot = 0
+    return cap_views
+
+
+def _next_norm_snapshot(zclip: Any) -> torch.Tensor:
+    """Return a unique, never-reused 16-byte-aligned 0-D FP32 scalar (`#1088/#1117 [P2]`).
+
+    Uses a monotonically advancing drop-on-rotate `(256, 4)` FP32 slab (`4 KiB`) in eager mode,
+    plus a disjoint pre-allocated `(64, 4)` capture slab (`1 KiB`) for CUDA graph capture:
+      - Eager: 255/256 calls do a single Python list index (~80 ns, 0 allocator calls); slots are
+        NEVER reused so retained `.detach()` / `.view(1)` snapshots can never be overwritten.
+      - Capture: uses pre-allocated distinct slots modulo slab length (0 allocator calls during
+        capture, never aliases `_total_norm_buf` across multiple captured finalizes).
+    """
+    dev = getattr(zclip, "device", None)
+    if dev is None and hasattr(zclip, "_clip_scale_buf"):
+        dev = zclip._clip_scale_buf.device
+    if dev is not None and dev.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        ref_buf = getattr(zclip, "_total_norm_buf", None)
+        ref_dev = ref_buf.device if isinstance(ref_buf, torch.Tensor) else dev
+        cap_views = getattr(zclip, "_capture_norm_snapshot_views", None)
+        if cap_views is not None and len(cap_views) > 0 and (ref_dev is None or cap_views[0].device == ref_dev):
+            cslot = int(getattr(zclip, "_capture_norm_snapshot_slot", 0))
+            zclip._capture_norm_snapshot_slot = cslot + 1
+            return cap_views[cslot % len(cap_views)]
+        views = getattr(zclip, "_norm_snapshot_views", None)
+        if views is not None and len(views) > 0 and (ref_dev is None or views[0].device == ref_dev):
+            slot = int(getattr(zclip, "_norm_snapshot_slot", 0))
+            zclip._norm_snapshot_slot = slot + 1
+            return views[slot % len(views)]
+        return zclip._total_norm_buf
+    views = getattr(zclip, "_norm_snapshot_views", None)
+    slot = int(getattr(zclip, "_norm_snapshot_slot", _NORM_SNAPSHOT_SLAB_SIZE))
+    if (
+        views is None
+        or slot >= len(views)
+        or (dev is not None and views[0].device != dev)
+    ):
+        # Stride by 4 floats (16 bytes) so every slot satisfies Triton's %16==0 specialization!
+        slab = torch.empty((_NORM_SNAPSHOT_SLAB_SIZE, 4), device=dev, dtype=torch.float32)
+        views = [slab[i, 0] for i in range(_NORM_SNAPSHOT_SLAB_SIZE)]
+        zclip._norm_snapshot_slab = slab
+        zclip._norm_snapshot_views = views
+        slot = 0
+        _ensure_capture_norm_slab(zclip, dev)
+    zclip._norm_snapshot_slot = slot + 1
+    return views[slot]
 
 
 class DDPBF16ZClipHookState:
@@ -419,6 +502,7 @@ class DDPBF16ZClipHookState:
         zclip: FusedGPUZClip | None,
         *,
         expected_trainable_numel: int,
+        expected_param_ids: frozenset[int] | None = None,
         block_size: int = _DDP_BLOCK_DEFAULT,
         deterministic_norm: bool = False,
         max_buckets: int = 256,
@@ -427,7 +511,10 @@ class DDPBF16ZClipHookState:
     ) -> None:
         self.process_group = process_group
         self.zclip = zclip
+        if zclip is not None:
+            _ensure_zclip_total_sq_buf(zclip)
         self.expected_trainable_numel = int(expected_trainable_numel)
+        self.expected_param_ids: frozenset[int] | None = expected_param_ids
         self.block_size = int(block_size)
         self.deterministic_norm = bool(deterministic_norm)
         self.max_buckets = max(16, int(max_buckets))
@@ -440,6 +527,8 @@ class DDPBF16ZClipHookState:
         self._tile_sq_scratch: dict[tuple[int, int], torch.Tensor] = {}
         self._bucket_sq_buf: torch.Tensor | None = None
         self._max_bucket_idx_seen: int = -1
+        # Serialize bucket_sq growth & writes across concurrent future callbacks (#934 [P2])
+        self._bucket_lock = threading.Lock()
 
         # Per-step CPU tracking counters (0 GPU ops on reset in steady state!)
         self.buckets_accumulated: int = 0
@@ -452,16 +541,17 @@ class DDPBF16ZClipHookState:
 
     def reset_step(self) -> None:
         """Reset per-step CPU tracking counters (0 GPU ops in steady state; cleans aborted-step leftovers)."""
-        if self.buckets_accumulated > 0 and not self._finalized_this_step:
-            if self.zclip is not None:
-                self.zclip._total_sq_buf.zero_()
-            if self._bucket_sq_buf is not None:
-                self._bucket_sq_buf.zero_()
-        self.buckets_accumulated = 0
-        self.accum_numel = 0
-        self.fallback_required = False
-        self._finalized_this_step = True
-        self._max_bucket_idx_seen = -1
+        with self._bucket_lock:
+            if self.buckets_accumulated > 0 and not self._finalized_this_step:
+                if self.zclip is not None:
+                    _ensure_zclip_total_sq_buf(self.zclip).zero_()
+                if self._bucket_sq_buf is not None:
+                    self._bucket_sq_buf.zero_()
+            self.buckets_accumulated = 0
+            self.accum_numel = 0
+            self.fallback_required = False
+            self._finalized_this_step = True
+            self._max_bucket_idx_seen = -1
 
     def get_world_size(self) -> int:
         if self._cached_world_size is not None:
@@ -576,34 +666,36 @@ def bf16_zclip_comm_hook(
             n_tiles_u = (n_el + blk - 1) // blk
             n_ctas_u = _DDP_UNPACK_MAX_CTAS if n_tiles_u > _DDP_UNPACK_MAX_CTAS else n_tiles_u
             if state.deterministic_norm and accum:
-                tile_sq = state.get_tile_sq_scratch(b_idx, n_ctas_u, val.device)
-                bsq_buf = state.ensure_bucket_sq_buf(b_idx + 1, val.device)
-                _fast_triton_launch(
-                    _ddp_bf16_unpack_tile_sq_kernel,
-                    f"ddp_bf16_unpack_det_b{blk}",
-                    ("ddp_bf16_unpack_det", True, blk, val.device.index),
-                    (n_ctas_u,),
-                    (val, buf, tile_sq, n_el),
-                    {"ACCUM_NORM": True, "BLOCK": blk, "num_warps": 8},
-                    val.device,
-                )
-                bt = 256
-                _fast_triton_launch(
-                    _ddp_bucket_tile_sum_kernel,
-                    f"ddp_bucket_tile_sum_b{bt}",
-                    ("ddp_bucket_tile_sum", bt, val.device.index),
-                    (1,),
-                    (tile_sq, bsq_buf, b_idx, n_ctas_u),
-                    {"BLOCK_T": bt, "num_warps": 4},
-                    val.device,
-                )
-                state.buckets_accumulated += 1
-                state.accum_numel += n_el
-                state._finalized_this_step = False
-                if b_idx > state._max_bucket_idx_seen:
-                    state._max_bucket_idx_seen = b_idx
+                # #934 [P2]: Serialize bucket_sq growth & writes across overlapping callbacks so no bucket is lost!
+                with state._bucket_lock:
+                    tile_sq = state.get_tile_sq_scratch(b_idx, n_ctas_u, val.device)
+                    bsq_buf = state.ensure_bucket_sq_buf(b_idx + 1, val.device)
+                    _fast_triton_launch(
+                        _ddp_bf16_unpack_tile_sq_kernel,
+                        f"ddp_bf16_unpack_det_b{blk}",
+                        ("ddp_bf16_unpack_det", True, blk, val.device.index),
+                        (n_ctas_u,),
+                        (val, buf, tile_sq, n_el),
+                        {"ACCUM_NORM": True, "BLOCK": blk, "num_warps": 8},
+                        val.device,
+                    )
+                    bt = 256
+                    _fast_triton_launch(
+                        _ddp_bucket_tile_sum_kernel,
+                        f"ddp_bucket_tile_sum_b{bt}",
+                        ("ddp_bucket_tile_sum", bt, val.device.index),
+                        (1,),
+                        (tile_sq, bsq_buf, b_idx, n_ctas_u),
+                        {"BLOCK_T": bt, "num_warps": 4},
+                        val.device,
+                    )
+                    state.buckets_accumulated += 1
+                    state.accum_numel += n_el
+                    state._finalized_this_step = False
+                    if b_idx > state._max_bucket_idx_seen:
+                        state._max_bucket_idx_seen = b_idx
             else:
-                sq_ptr = state.zclip._total_sq_buf if accum else buf  # unused when ACCUM_NORM=False
+                sq_ptr = _ensure_zclip_total_sq_buf(state.zclip) if accum else buf  # unused when ACCUM_NORM=False
                 _fast_triton_launch(
                     _ddp_bf16_unpack_and_norm_sq_kernel,
                     f"ddp_bf16_unpack_acc{int(accum)}_b{blk}",
@@ -613,18 +705,25 @@ def bf16_zclip_comm_hook(
                     {"ACCUM_NORM": accum, "BLOCK": blk, "num_warps": 8},
                     val.device,
                 )
-                if accum:
-                    state.buckets_accumulated += 1
-                    state.accum_numel += n_el
-                    state._finalized_this_step = False
-                else:
-                    state.fallback_required = True
+                with state._bucket_lock:
+                    if accum:
+                        state.buckets_accumulated += 1
+                        state.accum_numel += n_el
+                        state._finalized_this_step = False
+                    else:
+                        state.fallback_required = True
         else:
             buf.copy_(val)
-            state.fallback_required = True
+            with state._bucket_lock:
+                state.fallback_required = True
         return buf
 
     return fut.then(decompress)
+
+
+# #934 [P1] #1: PyTorch 2.15 DDP._check_comm_hook requires exact runtime object identity (PEP 563 stringifies annotations)
+bf16_zclip_comm_hook.__annotations__["bucket"] = dist.GradBucket
+bf16_zclip_comm_hook.__annotations__["return"] = torch.futures.Future[torch.Tensor]
 
 
 @torch.no_grad()
@@ -641,11 +740,20 @@ def finalize_zclip_from_hook(
     whenever:
       - non-DDP / `hook_state is None` / `not allow_hook` (e.g. `is_profile_allreduce`),
       - `hook_state.fallback_required` or `hook_state.buckets_accumulated == 0` (e.g. `no_sync`),
-      - `hook_state.accum_numel != hook_state.expected_trainable_numel` (unused params / partial buckets).
+      - `hook_state.accum_numel != hook_state.expected_trainable_numel` or parameter set differs from registered model.
     """
+    sq_buf = _ensure_zclip_total_sq_buf(zclip)
+    params_list: list[torch.nn.Parameter] | None = None
+    param_set_ok = True
+    if hook_state is not None and hook_state.expected_param_ids is not None:
+        params_list = list(parameters)
+        req_ids = frozenset(id(p) for p in params_list if p.requires_grad)
+        param_set_ok = req_ids == hook_state.expected_param_ids
+
     can_use_hook = bool(
         allow_hook
         and hook_state is not None
+        and param_set_ok
         and (not hook_state.fallback_required)
         and hook_state.buckets_accumulated > 0
         and hook_state.accum_numel == hook_state.expected_trainable_numel
@@ -656,60 +764,72 @@ def finalize_zclip_from_hook(
     if can_use_hook:
         assert hook_state is not None
         zclip._step += 1
-        use_b_arr = bool(hook_state.deterministic_norm and hook_state._bucket_sq_buf is not None)
-        n_b = (hook_state._max_bucket_idx_seen + 1) if use_b_arr else 1
-        b_ptr = hook_state._bucket_sq_buf if use_b_arr else zclip._total_sq_buf
-        block_b = 64
-        _fast_triton_launch(
-            _ddp_zclip_finalize_kernel,
-            f"ddp_zclip_fin_det{int(use_b_arr)}_nf{int(zclip.guard_nonfinite)}",
-            ("ddp_zclip_fin", use_b_arr, True, bool(zclip.guard_nonfinite), block_b, zclip.device.index),
-            (1,),
-            (
-                zclip._total_sq_buf,
-                b_ptr,
-                zclip._step_buf,
-                zclip._mu,
-                zclip._var,
-                zclip._total_norm_buf,
-                zclip._clip_scale_buf,
-                int(n_b),
-                float(zclip.zmax),
-                float(zclip.alpha),
-                float(zclip.max_norm),
-                float(zclip.min_norm),
-                int(zclip.warmup_steps),
-            ),
-            {
-                "USE_BUCKET_ARRAY": use_b_arr,
-                "RESET_TOTAL_SQ": True,
-                "GUARD_NONFINITE": bool(zclip.guard_nonfinite),
-                "BLOCK_B": block_b,
-                "num_warps": 1,
-            },
-            zclip.device,
-        )
-        hook_state.hook_fast_path_steps += 1
-        hook_state.buckets_accumulated = 0
-        hook_state.accum_numel = 0
-        hook_state.fallback_required = False
-        hook_state._max_bucket_idx_seen = -1
-        hook_state._finalized_this_step = True
-        return zclip._total_norm_buf, zclip._clip_scale_buf
+        # #934 [P1] #4: Write per-step norm directly into a distinct preallocated 256-slot 0-D
+        # ring view in the SAME 1-CTA finalize kernel (0 allocs, 0 extra CUDA launches!).
+        out_norm = _next_norm_snapshot(zclip)
+        with hook_state._bucket_lock:
+            use_b_arr = bool(hook_state.deterministic_norm and hook_state._bucket_sq_buf is not None)
+            n_b = (hook_state._max_bucket_idx_seen + 1) if use_b_arr else 1
+            b_ptr = hook_state._bucket_sq_buf if use_b_arr else sq_buf
+            block_b = 64
+            _fast_triton_launch(
+                _ddp_zclip_finalize_kernel,
+                f"ddp_zclip_fin_det{int(use_b_arr)}_nf{int(zclip.guard_nonfinite)}",
+                ("ddp_zclip_fin", use_b_arr, True, bool(zclip.guard_nonfinite), block_b, zclip.device.index),
+                (1,),
+                (
+                    sq_buf,
+                    b_ptr,
+                    zclip._step_buf,
+                    zclip._mu,
+                    zclip._var,
+                    zclip._total_norm_buf,
+                    out_norm,
+                    zclip._clip_scale_buf,
+                    int(n_b),
+                    float(zclip.zmax),
+                    float(zclip.alpha),
+                    float(zclip.max_norm),
+                    float(zclip.min_norm),
+                    int(zclip.warmup_steps),
+                ),
+                {
+                    "USE_BUCKET_ARRAY": use_b_arr,
+                    "RESET_TOTAL_SQ": True,
+                    "GUARD_NONFINITE": bool(zclip.guard_nonfinite),
+                    "BLOCK_B": block_b,
+                    "num_warps": 1,
+                },
+                zclip.device,
+            )
+            hook_state.hook_fast_path_steps += 1
+            hook_state.buckets_accumulated = 0
+            hook_state.accum_numel = 0
+            hook_state.fallback_required = False
+            hook_state._max_bucket_idx_seen = -1
+            hook_state._finalized_this_step = True
+        return out_norm, zclip._clip_scale_buf
+
+    if params_list is None:
+        params_list = list(parameters)
 
     # Safety: clear any partial hook accumulation before running the full scan!
     if hook_state is not None:
-        if hook_state.buckets_accumulated > 0:
-            zclip._total_sq_buf.zero_()
-            if hook_state._bucket_sq_buf is not None:
-                hook_state._bucket_sq_buf.zero_()
-        hook_state.hook_fallback_steps += 1
-        hook_state.buckets_accumulated = 0
-        hook_state.accum_numel = 0
-        hook_state.fallback_required = False
-        hook_state._max_bucket_idx_seen = -1
-        hook_state._finalized_this_step = True
-    return zclip.compute_clip_scale(parameters)
+        with hook_state._bucket_lock:
+            if hook_state.buckets_accumulated > 0:
+                sq_buf.zero_()
+                if hook_state._bucket_sq_buf is not None:
+                    hook_state._bucket_sq_buf.zero_()
+            hook_state.hook_fallback_steps += 1
+            hook_state.buckets_accumulated = 0
+            hook_state.accum_numel = 0
+            hook_state.fallback_required = False
+            hook_state._max_bucket_idx_seen = -1
+            hook_state._finalized_this_step = True
+    norm_t, scale_t = zclip.compute_clip_scale(params_list)
+    if norm_t.data_ptr() == zclip._total_norm_buf.data_ptr():
+        norm_t = norm_t.clone()
+    return norm_t, scale_t
 
 
 def patch_zclip_with_ddp_hook(
@@ -717,6 +837,7 @@ def patch_zclip_with_ddp_hook(
     hook_state: DDPBF16ZClipHookState | None = None,
 ) -> FusedGPUZClip:
     """Non-invasively upgrade a live `FusedGPUZClip` instance with `finalize_from_hook_accum` & hook-aware `clip()`."""
+    _ensure_zclip_total_sq_buf(zclip)
     if hook_state is not None:
         hook_state.zclip = zclip
     if getattr(zclip, "_gen9_ddp_hook_patched", False):
@@ -725,18 +846,70 @@ def patch_zclip_with_ddp_hook(
         return zclip
 
     orig_clip = zclip.clip
+    orig_cls_finalize = getattr(type(zclip), "finalize_from_hook_accum", None)
+    had_inst_fin = "finalize_from_hook_accum" in zclip.__dict__
+    orig_inst_fin = zclip.__dict__.get("finalize_from_hook_accum")
     zclip._gen9_orig_clip = orig_clip  # type: ignore[attr-defined]
     zclip._gen9_default_hook_state = hook_state  # type: ignore[attr-defined]
+    # Pre-allocate disjoint capture-only norm snapshot slab eagerly (before any CUDA graph capture!)
+    _zdev = getattr(zclip, "device", None)
+    if _zdev is None and hasattr(zclip, "_clip_scale_buf"):
+        _zdev = zclip._clip_scale_buf.device
+    if not (_zdev is not None and _zdev.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+        _ensure_capture_norm_slab(zclip, _zdev)
+
+    def _is_native_hook_state(obj: Any) -> bool:
+        import dataclasses as _dc
+
+        if isinstance(obj, type):
+            return False
+        # #1117 [P2] #2: Check frozen dataclasses BEFORE the native isinstance shortcut so a frozen
+        # subclass of `NativeHookState` never enters the mutable native finalizer!
+        if _dc.is_dataclass(obj) and getattr(getattr(obj, "__dataclass_params__", None), "frozen", False):
+            return False
+        try:
+            from second_opt.vos.ema_clip import DDPBF16ZClipHookState as _NativeHookState
+
+            if isinstance(obj, _NativeHookState):
+                return True
+        except ImportError:
+            pass
+        return all(
+            hasattr(obj, a)
+            for a in (
+                "fallback_required",
+                "buckets_accumulated",
+                "accum_numel",
+                "expected_trainable_numel",
+                "_dirty_gpu_accum",
+            )
+        )
 
     @torch.no_grad()
     def _finalize_from_hook_accum(
         self_z: FusedGPUZClip,
         parameters: Iterable[torch.nn.Parameter],
-        hs: DDPBF16ZClipHookState | None = None,
+        hook_state: Any = None,
         *,
+        hs: Any = None,
         allow_hook: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        eff_hs = hs if hs is not None else getattr(self_z, "_gen9_default_hook_state", None)
+        if hook_state is None and hs is not None:
+            hook_state = hs
+        eff_hs = hook_state if hook_state is not None else getattr(self_z, "_gen9_default_hook_state", None)
+        if eff_hs is not None and not isinstance(eff_hs, DDPBF16ZClipHookState):
+            # #988 [P1] #6 & #1054/#1088 [P2]: Delegate ONLY native mutable hook states cleanly
+            # (both class-level & prebound instance methods) and fall back safely on foreign/frozen ones!
+            if _is_native_hook_state(eff_hs):
+                if had_inst_fin and callable(orig_inst_fin):
+                    tn, cs = orig_inst_fin(parameters, eff_hs, allow_hook=allow_hook)
+                    return (tn.clone() if tn.data_ptr() == self_z._total_norm_buf.data_ptr() else tn), cs
+                if callable(orig_cls_finalize):
+                    tn, cs = orig_cls_finalize(self_z, parameters, eff_hs, allow_hook=allow_hook)
+                    return (tn.clone() if tn.data_ptr() == self_z._total_norm_buf.data_ptr() else tn), cs
+            # Foreign/frozen hook state without a matching native finalizer: safely scan gradients
+            tn, cs = self_z.compute_clip_scale(parameters)
+            return (tn.clone() if tn.data_ptr() == self_z._total_norm_buf.data_ptr() else tn), cs
         return finalize_zclip_from_hook(self_z, parameters, eff_hs, allow_hook=allow_hook)
 
     @torch.no_grad()
@@ -744,22 +917,36 @@ def patch_zclip_with_ddp_hook(
         self_z: FusedGPUZClip,
         parameters: Iterable[torch.nn.Parameter],
         *,
-        hook_state: DDPBF16ZClipHookState | None = None,
+        hook_state: Any = None,
         allow_hook: bool = True,
+        apply_scale: bool | None = None,
     ) -> torch.Tensor:
         params_list = list(parameters)
         eff_hs = hook_state if hook_state is not None else getattr(self_z, "_gen9_default_hook_state", None)
-        if eff_hs is not None:
+        if eff_hs is not None and not isinstance(eff_hs, DDPBF16ZClipHookState):
+            # Delegate ONLY native mutable hook states cleanly (both class & prebound instance)!
+            if _is_native_hook_state(eff_hs) and had_inst_fin and callable(orig_inst_fin):
+                total_norm, _ = orig_inst_fin(params_list, eff_hs, allow_hook=allow_hook)
+            elif _is_native_hook_state(eff_hs) and callable(orig_cls_finalize):
+                total_norm, _ = orig_cls_finalize(self_z, params_list, eff_hs, allow_hook=allow_hook)
+            else:
+                total_norm, _ = self_z.compute_clip_scale(params_list)
+            if total_norm.data_ptr() == self_z._total_norm_buf.data_ptr():
+                total_norm = total_norm.clone()
+        elif eff_hs is not None:
             total_norm, _ = finalize_zclip_from_hook(self_z, params_list, eff_hs, allow_hook=allow_hook)
         else:
             total_norm, _ = self_z.compute_clip_scale(params_list)
-        if self_z.apply_scale:
+            if total_norm.data_ptr() == self_z._total_norm_buf.data_ptr():
+                total_norm = total_norm.clone()
+        do_apply = self_z.apply_scale if apply_scale is None else bool(apply_scale)
+        if do_apply:
             self_z.apply_scale_inplace(params_list)
         return total_norm
 
-    zclip._gen9_had_inst_finalize = "finalize_from_hook_accum" in zclip.__dict__  # type: ignore[attr-defined]
-    if zclip._gen9_had_inst_finalize:
-        zclip._gen9_orig_inst_finalize = zclip.__dict__["finalize_from_hook_accum"]  # type: ignore[attr-defined]
+    zclip._gen9_had_inst_finalize = had_inst_fin  # type: ignore[attr-defined]
+    if had_inst_fin:
+        zclip._gen9_orig_inst_finalize = orig_inst_fin  # type: ignore[attr-defined]
     zclip.finalize_from_hook_accum = types.MethodType(_finalize_from_hook_accum, zclip)  # type: ignore[attr-defined]
     zclip.clip = types.MethodType(_patched_clip, zclip)  # type: ignore[method-assign]
     zclip._gen9_ddp_hook_patched = True  # type: ignore[attr-defined]
@@ -797,11 +984,16 @@ def register_gen9_bf16_zclip_hook(
     deterministic_norm: bool = False,
 ) -> DDPBF16ZClipHookState:
     """1-call helper: build `DDPBF16ZClipHookState`, register on DDP model, and patch `zclip` if provided."""
-    exp_numel = sum(int(p.numel()) for p in raw_model.parameters() if p.requires_grad)
+    trainable = [p for p in raw_model.parameters() if p.requires_grad]
+    exp_numel = sum(int(p.numel()) for p in trainable)
+    exp_ids = frozenset(id(p) for p in trainable)
+    # #934 [P1]: Default to `ddp_model.process_group` so DDP subgroups never default to WORLD!
+    eff_pg = process_group if process_group is not None else getattr(ddp_model, "process_group", None)
     state = DDPBF16ZClipHookState(
-        process_group=process_group,
+        process_group=eff_pg,
         zclip=zclip,
         expected_trainable_numel=exp_numel,
+        expected_param_ids=exp_ids,
         deterministic_norm=deterministic_norm,
     )
     ddp_model.register_comm_hook(state=state, hook=bf16_zclip_comm_hook)

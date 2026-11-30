@@ -2177,7 +2177,7 @@ def patch_nvfp4_fused_relu2_wave6(
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod  # no eager getattr (DDP-safe)
 
     mlps_upgraded = 0
     norm2_blocks_upgraded = 0
@@ -2246,7 +2246,7 @@ def unpatch_nvfp4_fused_relu2_wave6(model: nn.Module) -> dict[str, int]:
     """Restore all Wave 6A blocks & MLPs back to their exact pre-patch classes and remove `amax_ring` buffers."""
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod  # no eager getattr (DDP-safe)
 
     blocks_restored = 0
     mlps_restored = 0

@@ -3705,6 +3705,21 @@ def _g9_fpn_orig_accepts_mdm(dec: Any) -> bool:
     return bool(v)
 
 
+def _g9_fpn_orig_gen10_kwargs(dec: Any) -> frozenset[str]:
+    """Cached: which `bb0530a` decoder kwargs the saved original decoder forward accepts.
+
+    Only consulted on the Gen 10-neutral (legacy K=1) path, where upstream provably ignores all of them, so a
+    pre-`bb0530a` saved original that rejects a kwarg loses nothing by not receiving it.
+    """
+    v = dec.__dict__.get("_orig_g9_fpn_gen10_kw")
+    if v is None:
+        from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import GEN10_DECODER_NEW_KWARGS
+
+        v = frozenset(k for k in GEN10_DECODER_NEW_KWARGS if _a077_fn_accepts_kw(dec._orig_g9_fpn_forward, k))
+        dec._orig_g9_fpn_gen10_kw = v
+    return v
+
+
 def _a077_decoder_uses_new_features(dec: Any) -> bool:
     """True when a post-`a077ac9` `SimpleFPNSkipDecoder` enables a feature our fused forward does not implement.
 
@@ -4068,10 +4083,31 @@ def _g9_sobel_up2x_forward(
     *,
     logits_s2_bias: torch.Tensor | None = None,
     return_sobel_mag: bool = False,
+    repeat_k: int = 1,
+    batch_size: int | None = None,
+    num_frames: int | None = None,
 ) -> Any:
-    """Drop-in Gen 9 `SobelBoundaryConvexUpsample2x.forward` (100% coalesced NHWC `sobel_convex_up2x_v3`!)."""
+    """Drop-in Gen 9 `SobelBoundaryConvexUpsample2x.forward` (100% coalesced NHWC `sobel_convex_up2x_v3`!).
+
+    `bb0530a` compat: accepts `repeat_k/batch_size/num_frames`. The K>1 hoisted-Sobel path delegates to the
+    unpatched upstream class forward; non-hoisted calls are semantically identical to the legacy signature.
+    """
     from second_opt.vos.models import _bilinear_keep_dtype
 
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import gen10_sobel_hoists
+
+    if gen10_sobel_hoists(f2, frames_rgb, repeat_k, batch_size, num_frames):
+        return type(self).forward(
+            self,
+            f2,
+            out_hw,
+            frames_rgb=frames_rgb,
+            logits_s2_bias=logits_s2_bias,
+            return_sobel_mag=return_sobel_mag,
+            repeat_k=repeat_k,
+            batch_size=batch_size,
+            num_frames=num_frames,
+        )
     if (
         not f2.is_cuda
         or not _HAS_TRITON
@@ -4181,13 +4217,71 @@ def _g9_simple_fpn_decoder_forward(
     mid_dist_margin: torch.Tensor | None = None,
     slot_bias_s4: torch.Tensor | None = None,
     slot_fn_s4: Any | None = None,
+    q8_state: torch.Tensor | None = None,
+    q8_readout_fn: Any | None = None,
     aux0_override: torch.Tensor | None = None,
     return_feats: bool = False,
+    valid_objects: torch.Tensor | None = None,
+    id_emb_dec: torch.Tensor | None = None,
+    mid_readout_k: torch.Tensor | None = None,
+    s8_write_scale: torch.Tensor | None = None,
+    s8_qual_ok: torch.Tensor | None = None,
 ) -> dict[str, Any]:
-    """Drop-in Gen 9 `SimpleFPNSkipDecoder.forward` using zero-atomic `triton_bilinear_2x` across all 2x upsamples!"""
+    """Drop-in Gen 9 `SimpleFPNSkipDecoder.forward` using zero-atomic `triton_bilinear_2x` across all 2x upsamples!
+
+    `bb0530a` compat: accepts the full Gen 10 signature. K>1 / `use_multi_obj_idbank` / `s8_recmem` / active
+    q8 readout delegate to the unpatched upstream class forward with ALL kwargs. Otherwise (legacy K=1) the
+    Gen 10 kwargs are provably unused upstream, so the fast path is bit-exact and the saved-original fallback
+    only receives the Gen 10 kwargs it accepts.
+    """
     from second_opt.vos.models import SobelBoundaryConvexUpsample2x, _seq_forward_zero_cat
 
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import (
+        gen10_decoder_needs_upstream,
+        gen10_upstream_decoder_forward,
+    )
+
+    if gen10_decoder_needs_upstream(self, prompt_mask, q8_state, q8_readout_fn):
+        return gen10_upstream_decoder_forward(
+            self,
+            taps,
+            f_s2,
+            f_s4,
+            out_hw,
+            prompt_mask=prompt_mask,
+            return_aux=return_aux,
+            frames_rgb=frames_rgb,
+            u_flow_s16=u_flow_s16,
+            occ_stats=occ_stats,
+            mid_dist_margin=mid_dist_margin,
+            slot_bias_s4=slot_bias_s4,
+            slot_fn_s4=slot_fn_s4,
+            q8_state=q8_state,
+            q8_readout_fn=q8_readout_fn,
+            aux0_override=aux0_override,
+            return_feats=return_feats,
+            valid_objects=valid_objects,
+            id_emb_dec=id_emb_dec,
+            mid_readout_k=mid_readout_k,
+            s8_write_scale=s8_write_scale,
+            s8_qual_ok=s8_qual_ok,
+        )
+
     if not f_s4.is_cuda or not _HAS_TRITON or _a077_decoder_uses_new_features(self):
+        g10_ok = _g9_fpn_orig_gen10_kwargs(self)
+        g10_kw = {
+            k: v
+            for k, v in (
+                ("q8_state", q8_state),
+                ("q8_readout_fn", q8_readout_fn),
+                ("valid_objects", valid_objects),
+                ("id_emb_dec", id_emb_dec),
+                ("mid_readout_k", mid_readout_k),
+                ("s8_write_scale", s8_write_scale),
+                ("s8_qual_ok", s8_qual_ok),
+            )
+            if v is not None and k in g10_ok
+        }
         return self._orig_g9_fpn_forward(
             taps,
             f_s2,
@@ -4206,6 +4300,7 @@ def _g9_simple_fpn_decoder_forward(
             **_a077_non_none_kwargs(
                 mid_dist_margin=(mid_dist_margin if _g9_fpn_orig_accepts_mdm(self) else None)
             ),
+            **g10_kw,
         )
 
     B, T, Hp, Wp, _ = taps[-1].shape
@@ -4472,6 +4567,7 @@ def unpatch_gen9_decoder_2tap_ic2_fast(model: nn.Module) -> int:
                         "_orig_g9_had_bf16_interp",
                         "_orig_g9_prev_bf16_interp",
                         "_orig_g9_fpn_accepts_mdm",
+                        "_orig_g9_fpn_gen10_kw",
                     ):
                         if hasattr(orig, meta_attr):
                             delattr(orig, meta_attr)

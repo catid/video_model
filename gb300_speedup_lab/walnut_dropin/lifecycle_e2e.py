@@ -1812,6 +1812,7 @@ def apply_walnut_pre_opt_stack(
                 "patched_adj_corr": int(rep_q2.patched_adj_corr),
                 "patched_anchor_cv": int(rep_q2.patched_anchor_cv),
                 "patched_mid_corr_v3": int(rep_q2.patched_mid_corr_v3),
+                "skipped_mid_corr_v3_gen10": int(getattr(rep_q2, "skipped_mid_corr_v3_gen10", 0)),
                 "patched_mid_corr_v2": int(rep_q2.patched_mid_corr_v2),
             }
         elif f in ("wave7_l2_crossblock", "wave7_q1_nvfp4_qkv"):

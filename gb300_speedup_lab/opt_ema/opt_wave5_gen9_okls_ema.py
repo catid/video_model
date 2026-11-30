@@ -58,6 +58,11 @@ from second_opt.vos.ema_clip import (
     parse_swa_tail_fracs,
 )
 
+from gb300_speedup_lab.opt_ema.batched_sharded_ema import (
+    resolve_sharding_ownership,
+    validate_aux_gather_coverage,
+)
+
 try:
     import triton
     import triton.language as tl
@@ -1100,6 +1105,8 @@ class HexaPowerEMASWA:
             sigma_list = [float(s) for s in parse_power_ema_sigmas(sigmas)]
         else:
             sigma_list = [float(s) for s in sigmas if float(s) > 0.0]
+        # #988 [P2]: Deduplicate repeated sigmas while preserving first-seen order
+        sigma_list = list(dict.fromkeys(sigma_list))
         if isinstance(swa_tail_fracs, str) or swa_tail_fracs is None:
             tail_fracs = parse_swa_tail_fracs(swa_tail_fracs)
         else:
@@ -1151,24 +1158,36 @@ class HexaPowerEMASWA:
                 self._all_param_objs.append(p)
         self._all_params: list[torch.Tensor] = [p.data for p in self._all_param_objs]
 
-        # ZeRO-1 sharding ownership map
+        # ZeRO-1 sharding ownership map (#988 [P1] #3, #1117 [P1] #4: cycle-safe root->wrapper walk, wrapper wins!)
         self.is_sharded: bool = bool(
             shard_ema and sharding is not None and int(getattr(sharding, "world_size", 1)) > 1
         )
         self.shard_ema: bool = self.is_sharded
+        self._strict_local_ownership: bool = True
         if self.is_sharded:
             assert sharding is not None
-            matrix_ids = {id(s.param) for s in sharding.all_specs}
-            owned_ids = {id(p) for p in sharding.owned_params}
+            trunk_owner_of: dict[int, int] = dict(getattr(sharding, "owner_of", {}))
+            owner_of, _aux_map, _aux_sh = resolve_sharding_ownership(sharding)
+            my_rank = int(sharding.rank)
+            sharded_ids = set(owner_of.keys())
+            owned_ids = {pid for pid, r in owner_of.items() if r == my_rank}
             self._local_indices: list[int] = [
                 i
                 for i, p in enumerate(self._all_param_objs)
-                if (id(p) not in matrix_ids) or (id(p) in owned_ids)
+                if owner_of.get(id(p), my_rank) == my_rank
+            ]
+            # #1054 [P1] #2: Record pre-fix trunk-only local indices so loading legacy sharded
+            # checkpoints migrates EMA & SWA by original model index without loss or misassignment!
+            self._legacy_trunk_only_indices: list[int] = [
+                i
+                for i, p in enumerate(self._all_param_objs)
+                if trunk_owner_of.get(id(p), my_rank) == my_rank
             ]
             self._owned_matrix_set: set[int] = owned_ids
-            self._matrix_param_set: set[int] = matrix_ids
+            self._matrix_param_set: set[int] = sharded_ids
         else:
             self._local_indices = list(range(len(self._all_param_objs)))
+            self._legacy_trunk_only_indices = list(self._local_indices)
             self._owned_matrix_set = set()
             self._matrix_param_set = set()
 
@@ -1310,6 +1329,10 @@ class HexaPowerEMASWA:
                 self._fallback_indices.append(i)
 
         self._cached_local_ptrs = tuple(p.data_ptr() for p in self._local_param_objs)
+        self._cached_local_shapes = tuple(p.shape for p in self._local_param_objs)
+        self._cached_local_strides = tuple(p.stride() for p in self._local_param_objs)
+        self._cached_local_dtypes = tuple(p.dtype for p in self._local_param_objs)
+        self._cached_local_devices = tuple(p.device for p in self._local_param_objs)
         if first_cuda is None or not self._triton_indices:
             return
 
@@ -1328,22 +1351,54 @@ class HexaPowerEMASWA:
             if sh is not None:
                 self._register_shadow_ptrs(sh)
 
+    @staticmethod
+    def _view_meta(t: torch.Tensor) -> tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype, torch.device]:
+        return (t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype, t.device)
+
     def _refresh_plan_ptrs_if_needed(self) -> None:
-        cached = self._cached_local_ptrs
-        if cached is not None and len(cached) == len(self._local_param_objs):
-            if all(p.data_ptr() == ptr for p, ptr in zip(self._local_param_objs, cached)):
+        c_ptrs = self._cached_local_ptrs
+        c_shapes = getattr(self, "_cached_local_shapes", None)
+        c_strides = getattr(self, "_cached_local_strides", None)
+        c_dtypes = getattr(self, "_cached_local_dtypes", None)
+        c_devs = getattr(self, "_cached_local_devices", None)
+        objs = self._local_param_objs
+        if (
+            c_ptrs is not None
+            and c_shapes is not None
+            and c_strides is not None
+            and c_dtypes is not None
+            and c_devs is not None
+            and len(c_ptrs) == len(objs)
+        ):
+            match = True
+            for p, ptr, sh, st, dt, dv in zip(objs, c_ptrs, c_shapes, c_strides, c_dtypes, c_devs):
+                if p.data_ptr() != ptr or p.dtype is not dt or p.device != dv or p.shape != sh or p.stride() != st:
+                    match = False
+                    break
+            if match:
                 return
         cur_all = [p.data for p in self._all_param_objs]
         rebound = any(
-            a.data_ptr() != b.data_ptr() or a.stride() != b.stride()
+            self._view_meta(a) != self._view_meta(b)
             for a, b in zip(cur_all, self._all_params)
         )
         if rebound:
             self._all_params = cur_all
             self._local_params = [self._all_params[i] for i in self._local_indices]
+            # #1054 [P2]: Keep shadow shapes aligned across in-place same-storage reshapes (`p.data = p.data.view(...)`)!
+            for sh_list in list(self.shadows.values()) + [
+                sh for sh in self.swa_shadows.values() if sh is not None
+            ]:
+                for i, lp in enumerate(self._local_params):
+                    if sh_list[i].shape != lp.shape and sh_list[i].numel() == lp.numel():
+                        sh_list[i] = sh_list[i].reshape(lp.shape)
             self._build_triton_plan()
             return
-        self._cached_local_ptrs = tuple(p.data_ptr() for p in self._local_param_objs)
+        self._cached_local_ptrs = tuple(p.data_ptr() for p in objs)
+        self._cached_local_shapes = tuple(p.shape for p in objs)
+        self._cached_local_strides = tuple(p.stride() for p in objs)
+        self._cached_local_dtypes = tuple(p.dtype for p in objs)
+        self._cached_local_devices = tuple(p.device for p in objs)
 
     def _ensure_swa_allocated(self, key: str) -> list[torch.Tensor]:
         sh = self.swa_shadows[key]
@@ -1426,9 +1481,11 @@ class HexaPowerEMASWA:
         for k in self.swa_keys:
             if not self._swa_started[k]:
                 if k in self.swa_start_fracs and progress is not None:
+                    # Progress is the single source of truth when supplied so step rounding
+                    # never starts an SWA tail one step early.
                     if float(progress) >= self.swa_start_fracs[k]:
                         self._swa_started[k] = True
-                if (not self._swa_started[k]) and (k in self.swa_start_steps):
+                elif k in self.swa_start_steps:
                     if step_i >= self.swa_start_steps[k]:
                         self._swa_started[k] = True
             if self._swa_started[k]:
@@ -1488,6 +1545,7 @@ class HexaPowerEMASWA:
             raise KeyError(f"Unknown shadow key={key!r}; available={self.available_keys()}") from exc
 
     def _invalidate_model_eval_caches(self) -> None:
+        # #988 [P1] #4: Invalidate child HyenaND3D eval filter caches across the entire module tree!
         raw = self.model
         while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
             nxt = getattr(raw, "module", None)
@@ -1496,20 +1554,23 @@ class HexaPowerEMASWA:
             if not isinstance(nxt, nn.Module) or nxt is raw:
                 break
             raw = nxt
-        fn = getattr(raw, "invalidate_eval_filter_cache", None)
-        if callable(fn):
-            fn()
+        try:
+            from second_opt.vos.hyena_nd import invalidate_eval_filter_cache
+        except ImportError:
+            invalidate_eval_filter_cache = None  # type: ignore[assignment]
+        if invalidate_eval_filter_cache is not None:
+            invalidate_eval_filter_cache(raw)
+        for mod in raw.modules():
+            for attr in ("invalidate_eval_filter_cache", "clear_eval_filter_cache"):
+                fn = getattr(mod, attr, None)
+                if callable(fn):
+                    fn()
 
-    def _reconstruct_sharded_matrices_(self) -> None:
-        """All-gather FP32 owned matrix slices across ZeRO-1 ranks so all ranks share exact full weights."""
-        if not self.is_sharded:
-            return
-        assert self.sharding is not None
-        sh = self.sharding
-        ws = int(sh.world_size)
+    def _gather_single_sharding_plan_(self, plan: ShardingPlan) -> None:
+        ws = int(plan.world_size)
         if ws <= 1:
             return
-        max_elems = max((int(sh.rank_numel(r)) for r in range(ws)), default=0)
+        max_elems = max((int(plan.rank_numel(r)) for r in range(ws)), default=0)
         if max_elems <= 0:
             return
         dev = self._all_params[0].device
@@ -1517,7 +1578,7 @@ class HexaPowerEMASWA:
         recv_buf = torch.empty(ws * max_elems, device=dev, dtype=torch.float32)
 
         off = 0
-        for p in sh.owned_params:
+        for p in plan.owned_params:
             n = p.numel()
             send_buf[off : off + n].copy_(p.data.detach().reshape(-1).to(torch.float32))
             off += n
@@ -1531,11 +1592,33 @@ class HexaPowerEMASWA:
         for r in range(ws):
             base = r * max_elems
             ro = 0
-            for sp in sh.specs_by_rank[r]:
+            for sp in plan.specs_by_rank[r]:
                 n = sp.param.numel()
                 src = recv_buf[base + ro : base + ro + n].view_as(sp.param.data)
                 sp.param.data.copy_(src.to(dtype=sp.param.data.dtype))
                 ro += n
+
+    def _resolve_aux_sharding_and_validate_(self) -> Any:
+        """Return attached `aux_conv_sharding` and validate symmetric multi-rank gather coverage & source rank (#1173 [P1] #1/#2)."""
+        assert self.sharding is not None
+        _owner_of, _aux_map, aux_sh, _gathered = validate_aux_gather_coverage(
+            self.sharding,
+            self._all_param_objs,
+            allow_custom_gather=False,
+            sync_aux_separately_even_if_has_aux_conv=True,
+            cls_name="HexaPowerEMASWA",
+        )
+        return aux_sh
+
+    def _reconstruct_sharded_matrices_(self) -> None:
+        """All-gather FP32 owned matrix & sharded aux_conv slices across ZeRO-1 ranks (#988 [P1] #3, #1112 [P1])."""
+        if not self.is_sharded:
+            return
+        assert self.sharding is not None
+        aux_sh = self._resolve_aux_sharding_and_validate_()
+        self._gather_single_sharding_plan_(self.sharding)
+        if aux_sh is not None and aux_sh is not self.sharding:
+            self._gather_single_sharding_plan_(aux_sh)
 
     @torch.no_grad()
     def swap_in(self, key: float | str) -> None:
@@ -1543,14 +1626,21 @@ class HexaPowerEMASWA:
         if self._backup is not None:
             raise RuntimeError("HexaPowerEMASWA.swap_in called while already swapped in; call swap_out() first.")
         sh_list = self._resolve_shadow_list(key)
+        if self.is_sharded:
+            self._resolve_aux_sharding_and_validate_()
         self._refresh_plan_ptrs_if_needed()
         self._backup = [p.data.detach().clone() for p in self._all_param_objs]
         self._active_swap_key = key
 
-        for lp, sh_t in zip(self._local_params, sh_list):
-            lp.copy_(sh_t.to(dtype=lp.dtype))
-        self._reconstruct_sharded_matrices_()
-        self._invalidate_model_eval_caches()
+        # #988 [P1] #5: Roll back live weights cleanly if gather or cache invalidation raises!
+        try:
+            for lp, sh_t in zip(self._local_params, sh_list):
+                lp.copy_(sh_t.to(dtype=lp.dtype))
+            self._reconstruct_sharded_matrices_()
+            self._invalidate_model_eval_caches()
+        except BaseException:
+            self.swap_out()
+            raise
 
     @torch.no_grad()
     def swap_in_blend(
@@ -1572,49 +1662,56 @@ class HexaPowerEMASWA:
             raise ValueError(f"blend alpha must lie in [0, 1], got {alpha}")
         sh_a = self._resolve_shadow_list(key_a)
         sh_b = self._resolve_shadow_list(key_b)
+        if self.is_sharded:
+            self._resolve_aux_sharding_and_validate_()
         self._refresh_plan_ptrs_if_needed()
         self._backup = [p.data.detach().clone() for p in self._all_param_objs]
         self._active_swap_key = ("blend", key_a, key_b, a)
 
-        if self._triton_indices and self._total_blocks > 0:
-            assert (
-                self._triton_device is not None
-                and self._p_ptrs_dev is not None
-                and self._sizes_dev is not None
-                and self._blk_tidx_dev is not None
-                and self._blk_off_dev is not None
-            )
-            if id(sh_a) not in self._shadow_ptrs_dev:
-                self._register_shadow_ptrs(sh_a)
-            if id(sh_b) not in self._shadow_ptrs_dev:
-                self._register_shadow_ptrs(sh_b)
-            _fast_triton_launch(
-                _blend_two_shadows_batched_kernel,
-                f"blend_two_shadows_b{self.block_size}",
-                ("blend_two_shadows", self.block_size, self._triton_device.index),
-                (self._total_blocks,),
-                (
-                    self._p_ptrs_dev,
-                    self._shadow_ptrs_dev[id(sh_a)],
-                    self._shadow_ptrs_dev[id(sh_b)],
-                    self._sizes_dev,
-                    self._blk_tidx_dev,
-                    self._blk_off_dev,
-                    a,
-                ),
-                {"BLOCK": self.block_size, "num_warps": 8},
-                self._triton_device,
-            )
-            self.triton_launches += 1
+        # #988 [P1] #5: Roll back live weights cleanly if blend, gather, or cache invalidation raises!
+        try:
+            if self._triton_indices and self._total_blocks > 0:
+                assert (
+                    self._triton_device is not None
+                    and self._p_ptrs_dev is not None
+                    and self._sizes_dev is not None
+                    and self._blk_tidx_dev is not None
+                    and self._blk_off_dev is not None
+                )
+                if id(sh_a) not in self._shadow_ptrs_dev:
+                    self._register_shadow_ptrs(sh_a)
+                if id(sh_b) not in self._shadow_ptrs_dev:
+                    self._register_shadow_ptrs(sh_b)
+                _fast_triton_launch(
+                    _blend_two_shadows_batched_kernel,
+                    f"blend_two_shadows_b{self.block_size}",
+                    ("blend_two_shadows", self.block_size, self._triton_device.index),
+                    (self._total_blocks,),
+                    (
+                        self._p_ptrs_dev,
+                        self._shadow_ptrs_dev[id(sh_a)],
+                        self._shadow_ptrs_dev[id(sh_b)],
+                        self._sizes_dev,
+                        self._blk_tidx_dev,
+                        self._blk_off_dev,
+                        a,
+                    ),
+                    {"BLOCK": self.block_size, "num_warps": 8},
+                    self._triton_device,
+                )
+                self.triton_launches += 1
 
-        if self._fallback_indices:
-            for idx in self._fallback_indices:
-                lp = self._local_params[idx]
-                blended = sh_a[idx] + a * (sh_b[idx] - sh_a[idx])
-                lp.copy_(blended.to(dtype=lp.dtype))
+            if self._fallback_indices:
+                for idx in self._fallback_indices:
+                    lp = self._local_params[idx]
+                    blended = sh_a[idx] + a * (sh_b[idx] - sh_a[idx])
+                    lp.copy_(blended.to(dtype=lp.dtype))
 
-        self._reconstruct_sharded_matrices_()
-        self._invalidate_model_eval_caches()
+            self._reconstruct_sharded_matrices_()
+            self._invalidate_model_eval_caches()
+        except BaseException:
+            self.swap_out()
+            raise
 
     @torch.no_grad()
     def swap_out(self) -> None:
@@ -1650,6 +1747,8 @@ class HexaPowerEMASWA:
             self.swap_out()
 
     def state_dict(self) -> dict[str, Any]:
+        # #1088 [P2]: Sync shadow shapes if any param was reshaped in place (e.g. `p.data = p.data.view(...)`).
+        self._refresh_plan_ptrs_if_needed()
         return {
             "sigmas": list(self.sigmas),
             "update_every": self.update_every,
@@ -1660,6 +1759,11 @@ class HexaPowerEMASWA:
             "swa_counts": dict(self.swa_counts),
             "swa_started": dict(self._swa_started),
             "is_sharded": self.is_sharded,
+            "rank": (int(self.sharding.rank) if (self.is_sharded and self.sharding is not None) else None),
+            "world_size": (
+                int(self.sharding.world_size) if (self.is_sharded and self.sharding is not None) else 1
+            ),
+            "local_indices": list(self._local_indices),
             "total_updates": self.total_updates,
             "shadows": {s: [t.detach().cpu() for t in sh] for s, sh in self.shadows.items()},
             "swa_shadows": {
@@ -1668,32 +1772,506 @@ class HexaPowerEMASWA:
             },
         }
 
+    def _validate_explicit_local_indices(self, state: dict[str, Any]) -> list[int] | None:
+        """Validate explicit `local_indices`, `is_sharded`, `rank`, and per-slot lengths ONCE at entry (#1117 [P1] #2)."""
+        if not isinstance(state, dict):
+            raise ValueError(f"HexaPowerEMASWA.load_state_dict: expected dict, got {type(state).__name__}")
+
+        raw_is_sharded = state.get("is_sharded")
+        if raw_is_sharded is not None and not isinstance(raw_is_sharded, bool):
+            raise ValueError(
+                f"HexaPowerEMASWA.load_state_dict: 'is_sharded' must be bool or None, got {type(raw_is_sharded).__name__}"
+            )
+        raw_rank = state.get("rank")
+        if raw_rank is not None and (not isinstance(raw_rank, int) or isinstance(raw_rank, bool)):
+            raise ValueError(
+                f"HexaPowerEMASWA.load_state_dict: 'rank' must be int or None, got {type(raw_rank).__name__}"
+            )
+        raw_shadows = state.get("shadows")
+        if raw_shadows is not None and not isinstance(raw_shadows, dict):
+            raise ValueError(
+                f"HexaPowerEMASWA.load_state_dict: 'shadows' must be dict, got {type(raw_shadows).__name__}"
+            )
+        raw_swa_shadows = state.get("swa_shadows")
+        if raw_swa_shadows is not None and not isinstance(raw_swa_shadows, dict):
+            raise ValueError(
+                f"HexaPowerEMASWA.load_state_dict: 'swa_shadows' must be dict, got {type(raw_swa_shadows).__name__}"
+            )
+
+        if (
+            raw_is_sharded is True
+            and self.is_sharded
+            and self.sharding is not None
+            and raw_rank is not None
+            and raw_rank != int(self.sharding.rank)
+        ):
+            raise ValueError(
+                f"HexaPowerEMASWA.load_state_dict: sharded checkpoint rank={raw_rank} does not match "
+                f"destination rank={int(self.sharding.rank)} (wrong rank 'local_indices' shard)"
+            )
+
+        # #1173 [P1] #3: Legacy positional fallback ONLY when `'local_indices'` key is absent!
+        # Explicit `'local_indices': None` MUST raise ValueError instead of silently falling back!
+        if "local_indices" not in state:
+            return None
+
+        saved_indices = state["local_indices"]
+        if not isinstance(saved_indices, (list, tuple)):
+            raise ValueError(
+                f"HexaPowerEMASWA.load_state_dict: malformed 'local_indices' (got {type(saved_indices).__name__})"
+            )
+
+        n_all = len(self._all_param_objs)
+        validated: list[int] = []
+        for mi in saved_indices:
+            if not isinstance(mi, int) or isinstance(mi, bool):
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict: invalid entry {mi!r} in 'local_indices' "
+                    f"(expected strict int, got {type(mi).__name__})"
+                )
+            if mi < 0 or mi >= n_all:
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict: out-of-range entry {mi} in 'local_indices' "
+                    f"(valid range 0..{n_all - 1})"
+                )
+            validated.append(mi)
+
+        idx_set = set(validated)
+        if len(idx_set) != len(validated):
+            raise ValueError("HexaPowerEMASWA.load_state_dict: duplicate entries in 'local_indices'")
+
+        dst_set = set(self._local_indices)
+        full_set = set(range(n_all))
+        if raw_is_sharded is True:
+            if idx_set != dst_set:
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict: sharded checkpoint 'local_indices' {sorted(idx_set)[:8]} "
+                    f"do not match destination ownership {sorted(dst_set)[:8]} (wrong rank or incompatible sharding)"
+                )
+        elif raw_is_sharded is False:
+            # Unsharded full-model checkpoint -> allow full-model-to-shard mapping, reject partial sets!
+            if idx_set != full_set:
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict: unsharded checkpoint 'local_indices' must cover all "
+                    f"{n_all} model parameters (got {len(idx_set)})"
+                )
+        else:
+            # Omitted `is_sharded`: allow full-model coverage OR exact destination ownership match!
+            if idx_set != full_set and idx_set != dst_set:
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict: checkpoint 'local_indices' {sorted(idx_set)[:8]} "
+                    f"match neither full model nor destination ownership {sorted(dst_set)[:8]}"
+                )
+
+        # Validate per-slot tensor list lengths for ALL shadow entries at entry (incl. non-overlapping slots)!
+        for s_k, s_v in (raw_shadows or {}).items():
+            if not isinstance(s_v, (list, tuple)) or len(s_v) != len(validated):
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict(ema_{s_k}): 'local_indices' length {len(validated)} "
+                    f"does not match saved shadow list length {len(s_v) if isinstance(s_v, (list, tuple)) else 'N/A'}"
+                )
+        for sw_k, sw_v in (raw_swa_shadows or {}).items():
+            if sw_v is not None and (not isinstance(sw_v, (list, tuple)) or len(sw_v) != len(validated)):
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict({sw_k!r}): 'local_indices' length {len(validated)} "
+                    f"does not match saved shadow list length {len(sw_v) if isinstance(sw_v, (list, tuple)) else 'N/A'}"
+                )
+
+        return validated
+
+    def _map_saved_shadow_list(
+        self,
+        saved: Sequence[torch.Tensor],
+        validated_indices: list[int] | None,
+        expected_shapes: list[tuple[int, ...]],
+        *,
+        slot_name: str,
+    ) -> list[torch.Tensor]:
+        """Map a saved shadow list to `self._local_indices` with strict length/shape validation (#1054/#1088/#1117)."""
+        n_exp = len(expected_shapes)
+        if not isinstance(saved, (list, tuple)):
+            raise ValueError(
+                f"HexaPowerEMASWA.load_state_dict({slot_name!r}): expected sequence of tensors, "
+                f"got {type(saved).__name__}"
+            )
+        saved_list = list(saved)
+        for t in saved_list:
+            if not isinstance(t, torch.Tensor):
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict({slot_name!r}): non-tensor entry {type(t).__name__}"
+                )
+
+        def _shapes_ok(cands: list[torch.Tensor]) -> bool:
+            return len(cands) == n_exp and all(tuple(t.shape) == sh for t, sh in zip(cands, expected_shapes))
+
+        # 1. Authoritative validated `local_indices`
+        if validated_indices is not None:
+            if len(validated_indices) != len(saved_list):
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict({slot_name!r}): malformed 'local_indices' "
+                    f"(len={len(validated_indices)}, expected {len(saved_list)})"
+                )
+            by_idx = {mi: t for mi, t in zip(validated_indices, saved_list)}
+            mapped = [by_idx[mi] for mi in self._local_indices]
+            if not _shapes_ok(mapped):
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict({slot_name!r}): shadow shape mismatch under "
+                    f"explicit 'local_indices' mapping"
+                )
+            return mapped
+
+        # Legacy checkpoints WITHOUT `local_indices`:
+        # 2. Direct positional match with exact shape check
+        if _shapes_ok(saved_list):
+            return saved_list
+
+        # 3. Legacy pre-fix sharded checkpoint (trunk-only exclusion: included remotely owned aux_conv!)
+        legacy_idx = getattr(self, "_legacy_trunk_only_indices", self._local_indices)
+        if self.is_sharded and len(saved_list) == len(legacy_idx):
+            by_idx = {int(mi): t for mi, t in zip(legacy_idx, saved_list)}
+            if all(mi in by_idx for mi in self._local_indices):
+                mapped = [by_idx[mi] for mi in self._local_indices]
+                if _shapes_ok(mapped):
+                    return mapped
+
+        # 4. Full unsharded checkpoint loaded into sharded EMA
+        if len(saved_list) == len(self._all_param_objs):
+            mapped = [saved_list[mi] for mi in self._local_indices]
+            if _shapes_ok(mapped):
+                return mapped
+
+        raise ValueError(
+            f"HexaPowerEMASWA.load_state_dict({slot_name!r}): incompatible saved shadow list "
+            f"(got {len(saved_list)} tensors, expected {n_exp} matching shapes {expected_shapes[:4]}...)"
+        )
+
+    @staticmethod
+    def _materialize_shadow_list(
+        src_list: Sequence[torch.Tensor],
+        local_params: Sequence[torch.Tensor],
+        slot_name: str,
+    ) -> list[torch.Tensor]:
+        """Materialize independent dense FP32 destination-layout clones BEFORE mutating `self` (#1117 [P1] #3)."""
+        out: list[torch.Tensor] = []
+        for src, lp in zip(src_list, local_params):
+            if not isinstance(src, torch.Tensor):
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict({slot_name!r}): non-tensor entry {type(src).__name__}"
+                )
+            if src.layout != torch.strided:
+                raise ValueError(
+                    f"HexaPowerEMASWA.load_state_dict({slot_name!r}): unsupported shadow layout {src.layout}"
+                )
+            if is_flat_contiguous(lp):
+                dst = torch.empty_strided(lp.shape, lp.stride(), device=lp.device, dtype=torch.float32)
+            else:
+                dst = torch.empty(lp.shape, device=lp.device, dtype=torch.float32)
+            dst.copy_(src.detach().to(device=lp.device, dtype=torch.float32))
+            out.append(dst)
+        return out
+
+    def _stage_triton_plan_state(
+        self,
+        local_params: list[torch.Tensor],
+        ema_shadows: dict[float, list[torch.Tensor]],
+        swa_shadows: dict[str, list[torch.Tensor] | None],
+    ) -> dict[str, Any]:
+        """Pure staging helper computing Triton block schedule & pointer tables without mutating `self`."""
+        triton_indices: list[int] = []
+        fallback_indices: list[int] = []
+        first_cuda: torch.device | None = None
+        for i, p in enumerate(local_params):
+            if (
+                _HAS_TRITON
+                and p.is_cuda
+                and p.dtype == torch.float32
+                and p.numel() > 0
+                and is_flat_contiguous(p)
+            ):
+                if first_cuda is None:
+                    first_cuda = p.device
+                if p.device == first_cuda:
+                    triton_indices.append(i)
+                else:
+                    fallback_indices.append(i)
+            else:
+                fallback_indices.append(i)
+
+        plan_state: dict[str, Any] = {
+            "_triton_indices": triton_indices,
+            "_fallback_indices": fallback_indices,
+            "_triton_device": None,
+            "_p_ptrs_dev": None,
+            "_sizes_dev": None,
+            "_blk_tidx_dev": None,
+            "_blk_off_dev": None,
+            "_total_blocks": 0,
+            "_cached_p_ptrs": None,
+            "_shadow_ptrs_dev": {},
+            "_cached_local_ptrs": tuple(p.data_ptr() for p in self._local_param_objs),
+            "_cached_local_shapes": tuple(p.shape for p in self._local_param_objs),
+            "_cached_local_strides": tuple(p.stride() for p in self._local_param_objs),
+            "_cached_local_dtypes": tuple(p.dtype for p in self._local_param_objs),
+            "_cached_local_devices": tuple(p.device for p in self._local_param_objs),
+        }
+        if first_cuda is not None and triton_indices:
+            sizes = [int(local_params[i].numel()) for i in triton_indices]
+            p_ptrs = [int(local_params[i].data_ptr()) for i in triton_indices]
+            sizes_dev, blk_tidx_dev, blk_off_dev, total_blocks = _build_flat_block_schedule(
+                sizes, self.block_size, first_cuda
+            )
+            p_ptrs_dev = torch.tensor(p_ptrs, device=first_cuda, dtype=torch.int64)
+            shadow_ptrs: dict[int, torch.Tensor] = {}
+            for sh in list(ema_shadows.values()) + [s for s in swa_shadows.values() if s is not None]:
+                shadow_ptrs[id(sh)] = torch.tensor(
+                    [sh[i].data_ptr() for i in triton_indices],
+                    device=first_cuda,
+                    dtype=torch.int64,
+                )
+            plan_state.update(
+                {
+                    "_triton_device": first_cuda,
+                    "_sizes_dev": sizes_dev,
+                    "_blk_tidx_dev": blk_tidx_dev,
+                    "_blk_off_dev": blk_off_dev,
+                    "_total_blocks": total_blocks,
+                    "_cached_p_ptrs": tuple(p_ptrs),
+                    "_p_ptrs_dev": p_ptrs_dev,
+                    "_shadow_ptrs_dev": shadow_ptrs,
+                }
+            )
+        return plan_state
+
     @torch.no_grad()
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        self.total_updates = int(state.get("total_updates", 0))
-        for s, saved in state.get("shadows", {}).items():
+        # #1088/#1112/#1117 [P1] #2 & #3: 100% atomic load! Validate explicit `local_indices` & metadata,
+        # snapshot live parameter views (WITHOUT mutating `self`!), and materialize ALL independent dense
+        # destination-format tensors + pointer tables BEFORE publishing ANY change to `self`!
+        validated_indices = self._validate_explicit_local_indices(state)
+
+        cur_all = [p.data for p in self._all_param_objs]
+        cur_local = [cur_all[i] for i in self._local_indices]
+        expected_shapes = [tuple(lp.shape) for lp in cur_local]
+        rebound = any(
+            self._view_meta(a) != self._view_meta(b)
+            for a, b in zip(cur_all, self._all_params)
+        )
+
+        new_total_updates = int(state.get("total_updates", 0))
+        new_update_every = (
+            max(1, int(state["update_every"]))
+            if ("update_every" in state and state["update_every"] is not None)
+            else self.update_every
+        )
+        new_swa_update_every = (
+            max(1, int(state["swa_update_every"]))
+            if ("swa_update_every" in state and state["swa_update_every"] is not None)
+            else self.swa_update_every
+        )
+
+        # Stage checkpoint-only SWA slots (without mutating self yet)
+        ckpt_swa_keys: list[str] = []
+        for raw_k in state.get("swa_keys", ()):
+            ks = str(raw_k)
+            if ks not in ckpt_swa_keys:
+                ckpt_swa_keys.append(ks)
+        for d_name in ("swa_shadows", "swa_counts", "swa_started", "swa_start_fracs", "swa_start_steps"):
+            d_val = state.get(d_name)
+            if isinstance(d_val, dict):
+                for raw_k in d_val.keys():
+                    ks = str(raw_k)
+                    if ks not in ckpt_swa_keys:
+                        ckpt_swa_keys.append(ks)
+        all_known_swa_keys = set(self.swa_shadows.keys()) | set(ckpt_swa_keys)
+
+        # Stage & validate ALL EMA + SWA shadow mappings + materialize independent dense destination clones!
+        staged_ema: dict[float, list[torch.Tensor]] = {}
+        for s, saved in (state.get("shadows") or {}).items():
             sf = float(s)
-            if sf in self.shadows and len(saved) == len(self.shadows[sf]):
-                for dst, src in zip(self.shadows[sf], saved):
-                    dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
-        for k, cnt in state.get("swa_counts", {}).items():
-            if k in self.swa_counts:
-                self.swa_counts[k] = int(cnt)
-        for k, st in state.get("swa_started", {}).items():
-            if k in self._swa_started:
-                self._swa_started[k] = bool(st)
-        for k, saved in state.get("swa_shadows", {}).items():
-            if k not in self.swa_shadows:
+            if sf in self.shadows:
+                mapped = self._map_saved_shadow_list(
+                    saved, validated_indices, expected_shapes, slot_name=f"ema_{sf}"
+                )
+                staged_ema[sf] = self._materialize_shadow_list(mapped, cur_local, f"ema_{sf}")
+
+        staged_swa: dict[str, list[torch.Tensor] | None] = {}
+        for k, saved in (state.get("swa_shadows") or {}).items():
+            ks = str(k)
+            if ks not in all_known_swa_keys:
                 continue
             if saved is None:
-                old_sh = self.swa_shadows[k]
-                if old_sh is not None:
-                    self._shadow_ptrs_dev.pop(id(old_sh), None)
-                self.swa_shadows[k] = None
+                staged_swa[ks] = None
             else:
-                sh = self._ensure_swa_allocated(k)
-                for dst, src in zip(sh, saved):
-                    dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+                mapped_s = self._map_saved_shadow_list(
+                    saved, validated_indices, expected_shapes, slot_name=ks
+                )
+                staged_swa[ks] = self._materialize_shadow_list(mapped_s, cur_local, ks)
+
+        # Stage & validate schedule / counter metadata
+        saved_fracs_raw = state.get("swa_start_fracs")
+        saved_steps_raw = state.get("swa_start_steps")
+        parsed_fracs: dict[str, float] = {}
+        if isinstance(saved_fracs_raw, dict):
+            for k, v in saved_fracs_raw.items():
+                ks = str(k)
+                if ks in all_known_swa_keys:
+                    parsed_fracs[ks] = float(v)
+        parsed_steps: dict[str, int] = {}
+        if isinstance(saved_steps_raw, dict):
+            for k, v in saved_steps_raw.items():
+                ks = str(k)
+                if ks in all_known_swa_keys:
+                    parsed_steps[ks] = int(v)
+        parsed_counts: dict[str, int] = {
+            str(k): int(cnt) for k, cnt in state.get("swa_counts", {}).items() if str(k) in all_known_swa_keys
+        }
+        parsed_started: dict[str, bool] = {
+            str(k): bool(st) for k, st in state.get("swa_started", {}).items() if str(k) in all_known_swa_keys
+        }
+
+        # Stage refreshed shadow lists & Triton pointer tables BEFORE mutating `self`!
+        staged_rebound_ema: dict[float, list[torch.Tensor]] | None = None
+        staged_rebound_swa: dict[str, list[torch.Tensor] | None] | None = None
+        staged_rebound_plan: dict[str, Any] | None = None
+        staged_new_swa_ptrs: dict[str, torch.Tensor] = {}
+        staged_replace_ema_ptrs: dict[float, torch.Tensor] = {}
+        replace_ema_keys: set[float] = set()
+        replace_swa_keys: set[str] = set()
+        infer_active = torch.is_inference_mode_enabled()
+
+        if rebound:
+            def _realign_existing_list(sh_list: list[torch.Tensor]) -> list[torch.Tensor]:
+                realigned: list[torch.Tensor] = []
+                for st, lp in zip(sh_list, cur_local):
+                    src_t = st.reshape(lp.shape) if (st.shape != lp.shape and st.numel() == lp.numel()) else st
+                    want_stride = lp.stride() if is_flat_contiguous(lp) else None
+                    if (
+                        src_t.shape == lp.shape
+                        and src_t.device == lp.device
+                        and src_t.dtype == torch.float32
+                        and (want_stride is None or src_t.stride() == want_stride)
+                    ):
+                        realigned.append(src_t)
+                    else:
+                        if want_stride is not None:
+                            new_t = torch.empty_strided(
+                                lp.shape, want_stride, device=lp.device, dtype=torch.float32
+                            )
+                        else:
+                            new_t = torch.empty(lp.shape, device=lp.device, dtype=torch.float32)
+                        new_t.copy_(src_t.to(device=lp.device, dtype=torch.float32))
+                        realigned.append(new_t)
+                return realigned
+
+            staged_rebound_ema = {
+                sf: (staged_ema[sf] if sf in staged_ema else _realign_existing_list(sh))
+                for sf, sh in self.shadows.items()
+            }
+            staged_rebound_swa = {}
+            for ks in list(self.swa_keys) + [k for k in ckpt_swa_keys if k not in self.swa_shadows]:
+                if ks in staged_swa:
+                    staged_rebound_swa[ks] = staged_swa[ks]
+                else:
+                    old_sh = self.swa_shadows.get(ks)
+                    staged_rebound_swa[ks] = None if old_sh is None else _realign_existing_list(old_sh)
+            staged_rebound_plan = self._stage_triton_plan_state(
+                cur_local, staged_rebound_ema, staged_rebound_swa
+            )
+        else:
+            # #1173 [P1] #4: Replace (never in-place `copy_`) any shadow list created under or loaded inside
+            # `torch.inference_mode()`, pre-staging updated Triton pointer tables BEFORE commit!
+            for sf, mat_ema in staged_ema.items():
+                if infer_active or any(t.is_inference() for t in self.shadows[sf]):
+                    replace_ema_keys.add(sf)
+                    if self._triton_device is not None and self._triton_indices:
+                        staged_replace_ema_ptrs[sf] = torch.tensor(
+                            [mat_ema[i].data_ptr() for i in self._triton_indices],
+                            device=self._triton_device,
+                            dtype=torch.int64,
+                        )
+            for ks, mat_s in staged_swa.items():
+                if mat_s is None:
+                    continue
+                old_sh = self.swa_shadows.get(ks)
+                need_replace = (old_sh is None) or infer_active or any(t.is_inference() for t in old_sh)
+                if need_replace:
+                    replace_swa_keys.add(ks)
+                    if self._triton_device is not None and self._triton_indices:
+                        staged_new_swa_ptrs[ks] = torch.tensor(
+                            [mat_s[i].data_ptr() for i in self._triton_indices],
+                            device=self._triton_device,
+                            dtype=torch.int64,
+                        )
+
+        # Atomic commit: 100% of validation, materialization, and staging succeeded -> publish to `self`!
+        self.total_updates = new_total_updates
+        self.update_every = new_update_every
+        self.swa_update_every = new_swa_update_every
+
+        for ks in ckpt_swa_keys:
+            if ks not in self.swa_shadows:
+                self.swa_keys.append(ks)
+                self.swa_shadows[ks] = None
+                self.swa_counts[ks] = 0
+                self._swa_started[ks] = False
+
+        # #1054/#1088 [P2]: Merge saved SWA schedules cleanly without wiping destination-only slots,
+        # AND clear destination `swa_start_fracs[k]` when saved checkpoint specifies step-only `swa_start_steps[k]`
+        # (and symmetrically clear destination `swa_start_steps[k]` when saved checkpoint is frac-only)!
+        for ks, fv in parsed_fracs.items():
+            self.swa_start_fracs[ks] = fv
+            if ks not in parsed_steps:
+                self.swa_start_steps.pop(ks, None)
+        for ks, sv in parsed_steps.items():
+            self.swa_start_steps[ks] = sv
+            if ks not in parsed_fracs:
+                self.swa_start_fracs.pop(ks, None)
+
+        for ks, cnt in parsed_counts.items():
+            self.swa_counts[ks] = cnt
+        for ks, st in parsed_started.items():
+            self._swa_started[ks] = st
+
+        if rebound:
+            assert staged_rebound_ema is not None and staged_rebound_swa is not None and staged_rebound_plan is not None
+            self._all_params = cur_all
+            self._local_params = cur_local
+            self.shadows = staged_rebound_ema
+            self.swa_shadows = staged_rebound_swa
+            for attr_k, attr_v in staged_rebound_plan.items():
+                setattr(self, attr_k, attr_v)
+        else:
+            for sf, mat_ema in staged_ema.items():
+                if sf in replace_ema_keys:
+                    old_ema = self.shadows[sf]
+                    self._shadow_ptrs_dev.pop(id(old_ema), None)
+                    self.shadows[sf] = mat_ema
+                    if sf in staged_replace_ema_ptrs:
+                        self._shadow_ptrs_dev[id(mat_ema)] = staged_replace_ema_ptrs[sf]
+                else:
+                    for dst, src in zip(self.shadows[sf], mat_ema):
+                        dst.copy_(src)
+            for ks, mat_s in staged_swa.items():
+                if mat_s is None:
+                    old_sh = self.swa_shadows[ks]
+                    if old_sh is not None:
+                        self._shadow_ptrs_dev.pop(id(old_sh), None)
+                    self.swa_shadows[ks] = None
+                elif ks in replace_swa_keys or self.swa_shadows[ks] is None:
+                    old_sh = self.swa_shadows[ks]
+                    if old_sh is not None:
+                        self._shadow_ptrs_dev.pop(id(old_sh), None)
+                    self.swa_shadows[ks] = mat_s
+                    if ks in staged_new_swa_ptrs:
+                        self._shadow_ptrs_dev[id(mat_s)] = staged_new_swa_ptrs[ks]
+                else:
+                    for dst, src in zip(self.swa_shadows[ks], mat_s):  # type: ignore[arg-type]
+                        dst.copy_(src)
+            self._cached_local_ptrs = tuple(p.data_ptr() for p in self._local_param_objs)
+            self._cached_local_shapes = tuple(p.shape for p in self._local_param_objs)
+            self._cached_local_strides = tuple(p.stride() for p in self._local_param_objs)
+            self._cached_local_dtypes = tuple(p.dtype for p in self._local_param_objs)
+            self._cached_local_devices = tuple(p.device for p in self._local_param_objs)
 
 
 def build_gen9_hexa_ema_swa(

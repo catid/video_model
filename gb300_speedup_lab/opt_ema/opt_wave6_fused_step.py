@@ -59,6 +59,9 @@ scratch leaks (`0 B` pinned GPU tensor cache), 100% idempotent & reversible via
 
 from __future__ import annotations
 
+import inspect
+import operator
+import time
 import types
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -89,6 +92,7 @@ from second_opt.optimizers import CompositeMatrixOptimizer
 from second_opt.optimizers.common import (
     CautiousAdamW,
     is_flat_contiguous,
+    same_flat_layout,
     symmetrize_inplace_,
 )
 from second_opt.optimizers.it_cancels import (
@@ -107,6 +111,7 @@ from second_opt.optimizers.muon import MuonOptimizer
 from second_opt.optimizers.okls import OKLSOptimizer
 from second_opt.train import HybridOptimizer, TIMING_KEYS, _HOOK_KEYS
 
+from gb300_speedup_lab.opt_ema.batched_sharded_ema import all_params_local_in_sharding
 from gb300_speedup_lab.opt_ema.dual_stream_cg_opt import (
     _EventGuardedPinnedRing as _LabPinnedRing,
 )
@@ -156,7 +161,8 @@ if _HAS_TRITON:
         Step_ptr,           # (1,) int32 persistent ZClip step counter
         Mu_ptr,             # (1,) float32 persistent log-norm EMA mean
         Var_ptr,            # (1,) float32 persistent log-norm EMA variance
-        OutNorm_ptr,        # (1,) float32 output global grad norm
+        OutNorm_ptr,        # (1,) float32 static global grad norm buffer
+        SnapNorm_ptr,       # (1,) float32 per-step unaliased grad norm snapshot
         OutScale_ptr,       # (1,) float32 output clip scale in [0, 1]
         n_chunks,
         num_ctas,
@@ -212,50 +218,66 @@ if _HAS_TRITON:
             tl.store(Counter_ptr, 0, cache_modifier=".cg")
 
             total_norm = tl.sqrt(tot_sq)
-            step = tl.load(Step_ptr) + 1
-            tl.store(Step_ptr, step)
+            prev_step = tl.load(Step_ptr)
+            step = prev_step + 1
 
             mu = tl.load(Mu_ptr)
             var = tl.load(Var_ptr)
 
-            is_nonfinite = (tot_sq != tot_sq) | (tot_sq == float("inf"))
-            norm_clamped_log = tl.maximum(total_norm, 1e-8)
-            log_gn = tl.log(norm_clamped_log)
+            is_nan = total_norm != total_norm
+            is_nonfinite = (total_norm - total_norm) != 0.0
+            one_m_alpha = 1.0 - alpha
             warmup_clip = tl.minimum(max_norm, 2.5)
 
-            if step == 1:
-                mu_new = log_gn
-                var_new = var
-                dyn_clip = warmup_clip
-            elif step <= warmup_steps:
-                dyn_clip = warmup_clip
-                diff = log_gn - mu
-                mu_new = mu + (1.0 - alpha) * diff
-                var_new = alpha * var + (1.0 - alpha) * diff * diff
-            else:
-                std = tl.sqrt(tl.maximum(var, 1e-6))
-                dyn_clip = tl.minimum(tl.maximum(tl.exp(mu + zmax * std), min_norm), max_norm)
-                log_dyn = tl.log(tl.maximum(dyn_clip, 1e-8))
-                capped_log = tl.minimum(log_gn, log_dyn)
-                diff = capped_log - mu
-                mu_new = mu + (1.0 - alpha) * diff
-                var_new = alpha * var + (1.0 - alpha) * diff * diff
+            gn_clamped_log = tl.where(is_nan, total_norm, tl.maximum(total_norm, 1e-8))
+            log_gn = tl.log(gn_clamped_log)
 
-            norm_clamped_div = tl.maximum(total_norm, 1e-12)
-            scale = tl.minimum(dyn_clip / norm_clamped_div, 1.0)
+            diff_w = log_gn - mu
+            mu_sw = mu + one_m_alpha * diff_w
+            var_sw = alpha * var + one_m_alpha * diff_w * diff_w
+
+            var_c = tl.where(var == var, tl.maximum(var, 1e-6), var)
+            std = tl.sqrt(var_c)
+            raw_dc = tl.exp(mu + zmax * std)
+            dc_sp = tl.where(
+                raw_dc == raw_dc,
+                tl.minimum(tl.maximum(raw_dc, min_norm), max_norm),
+                raw_dc,
+            )
+            dc_sp_c = tl.where(dc_sp == dc_sp, tl.maximum(dc_sp, 1e-8), dc_sp)
+            log_dc = tl.log(dc_sp_c)
+            both_not_nan = (log_gn == log_gn) & (log_dc == log_dc)
+            capped_log = tl.where(both_not_nan, tl.minimum(log_gn, log_dc), log_gn + log_dc)
+            diff_p = capped_log - mu
+            mu_sp = mu + one_m_alpha * diff_p
+            var_sp = alpha * var + one_m_alpha * diff_p * diff_p
+
+            is_step1 = step == 1
+            is_warmup = (step > 1) & (step <= warmup_steps)
+            mu_new = tl.where(is_step1, log_gn, tl.where(is_warmup, mu_sw, mu_sp))
+            var_new = tl.where(is_step1, var, tl.where(is_warmup, var_sw, var_sp))
+            dyn_clip = tl.where(is_step1, warmup_clip, tl.where(is_warmup, warmup_clip, dc_sp))
+
+            gn_denom = tl.where(is_nan, total_norm, tl.maximum(total_norm, 1e-12))
+            raw_scale = dyn_clip / gn_denom
+            scale = tl.where(raw_scale == raw_scale, tl.minimum(raw_scale, 1.0), raw_scale)
 
             if GUARD_NONFINITE:
+                step_out = tl.where(is_nonfinite, prev_step, step)
                 mu_out = tl.where(is_nonfinite, mu, mu_new)
                 var_out = tl.where(is_nonfinite, var, var_new)
                 scale_out = tl.where(is_nonfinite, 0.0, scale)
             else:
+                step_out = step
                 mu_out = mu_new
                 var_out = var_new
                 scale_out = scale
 
+            tl.store(Step_ptr, step_out)
             tl.store(Mu_ptr, mu_out)
             tl.store(Var_ptr, var_out)
             tl.store(OutNorm_ptr, total_norm)
+            tl.store(SnapNorm_ptr, total_norm)
             tl.store(OutScale_ptr, scale_out)
 
     @triton.jit
@@ -486,23 +508,34 @@ if _HAS_TRITON:
             total = 0.5 * (total + tl.trans(total))
             total = tl.where(ri[:, None] == rj[None, :], total + c0, total)
 
-        if HAS_SCALE_TENSOR:
-            sc = tl.load(Scale_ptr + m_idx * scale_stride).to(tl.float32)
-            total = total * sc
-        elif HAS_SCALE_SCALAR:
-            total = total * scale_scalar
+        if OUT_BF16:
+            # Match `it_cancels.materialize_poles` exact BF16 cast-then-scale rounding order:
+            # round Q to BF16 first, cast scale to BF16, then multiply in BF16.
+            out_ij = total.to(tl.bfloat16)
+            if HAS_SCALE_TENSOR:
+                sc_bf = tl.load(Scale_ptr + m_idx * scale_stride).to(tl.bfloat16)
+                out_ij = (out_ij.to(tl.float32) * sc_bf.to(tl.float32)).to(tl.bfloat16)
+            elif HAS_SCALE_SCALAR:
+                # Upstream `_format_scale(float, ...)` keeps Python floats in FP32 so
+                # `Q_bf16.mul_(float_scale)` multiplies `(Q_bf16.float() * scale_f32).to(bf16)`!
+                out_ij = (out_ij.to(tl.float32) * scale_scalar).to(tl.bfloat16)
+        else:
+            if HAS_SCALE_TENSOR:
+                sc = tl.load(Scale_ptr + m_idx * scale_stride).to(tl.float32)
+                total = total * sc
+            elif HAS_SCALE_SCALAR:
+                total = total * scale_scalar
+            out_ij = total
 
         q_base = m_idx * r64 * r64
         if pid_i == pid_j:
-            out = total.to(tl.bfloat16) if OUT_BF16 else total
             tl.store(
                 Q_ptr + q_base + ri[:, None] * r64 + rj[None, :],
-                out,
+                out_ij,
                 mask=mi[:, None] & mj[None, :],
             )
         else:
-            out_ij = total.to(tl.bfloat16) if OUT_BF16 else total
-            out_ji = tl.trans(total).to(tl.bfloat16) if OUT_BF16 else tl.trans(total)
+            out_ji = tl.trans(out_ij)
             tl.store(
                 Q_ptr + q_base + ri[:, None] * r64 + rj[None, :],
                 out_ij,
@@ -824,10 +857,38 @@ def materialize_poles_tma_bf16(
     `0.0` bitwise symmetry `Q == Q.mT`, `0 B` temp FP32 VRAM, `SMEM <= 96 KiB <= 99 KiB`).
     Falls back seamlessly to `it_cancels.materialize_poles` whenever TMA preconditions are unmet.
     """
+    if out is not None and out_dtype is not None and out.dtype != out_dtype:
+        raise ValueError(f"Expected out dtype {out_dtype}, got {out.dtype}")
+    if P.ndim == 3:
+        if P.shape[-1] != P.shape[-2]:
+            raise ValueError(f"Expected square factors in P, got {tuple(P.shape)}")
+        return materialize_poles(
+            P,
+            weights,
+            c0,
+            scale=(1.0 if scale is None else scale),
+            use_bf16_bmm=use_bf16_bmm,
+            P_bf16=P_bf16,
+            out_dtype=out_dtype,
+            out=out,
+        )
     if P.ndim != 4 or P.shape[-1] != P.shape[-2]:
-        raise ValueError(f"Expected 4D (M, q, r, r) tensor P, got {tuple(P.shape)}")
+        raise ValueError(f"Expected P of shape (q, r, r) or (M, q, r, r), got {tuple(P.shape)}")
     M, q, r, _ = P.shape
-    target_dtype = out.dtype if out is not None else (out_dtype if out_dtype is not None else P.dtype)
+    base_dtype = torch.float64 if P.dtype == torch.float64 else torch.float32
+    target_dtype = (
+        out.dtype
+        if out is not None
+        else (
+            out_dtype
+            if out_dtype is not None
+            else (
+                torch.bfloat16
+                if (use_bf16_bmm and P.is_cuda and base_dtype == torch.float32)
+                else base_dtype
+            )
+        )
+    )
 
     p_bf = P_bf16
     if use_bf16_bmm and p_bf is None and P.dtype == torch.bfloat16:
@@ -846,8 +907,22 @@ def materialize_poles_tma_bf16(
         )
     )
 
+    # Restrict Blackwell TMA tiles strictly to verified <=99 KiB SMEM / 0-spill schedules.
+    # #1054 [P2]: `BM=128, BK=64, 4 warps` spills on sm_103a; require `num_warps == 8` for `BM=128`!
+    smem_est_bytes = 2 * int(bm) * int(bk) * 2 * int(num_stages)
+    tile_budget_ok = (
+        (int(bm), int(bk)) in ((32, 32), (64, 32), (64, 64), (128, 64))
+        and 1 <= int(num_stages) <= 3
+        and not (int(bm) == 128 and int(num_stages) > 2)
+        and not (int(bm) == 128 and int(num_warps) != 8)
+        and int(num_warps) in (4, 8)
+        and smem_est_bytes <= 96 * 1024
+    )
+
     can_tma = bool(
         use_bf16_bmm
+        and base_dtype == torch.float32
+        and tile_budget_ok
         and p_bf is not None
         and _supports_host_tma(P.device)
         and M > 0
@@ -1075,22 +1150,50 @@ class _Wave6ZClipChunkState:
         return True, other_grads
 
 
+def _is_compatible_zclip(zclip: Any) -> bool:
+    """True for both lab `FusedGPUZClip` and native `second_opt.vos.ema_clip.FusedGPUZClip`."""
+    if zclip is None:
+        return False
+    if isinstance(zclip, FusedGPUZClip):
+        return True
+    try:
+        from second_opt.vos.ema_clip import FusedGPUZClip as _NativeFusedGPUZClip
+
+        if isinstance(zclip, _NativeFusedGPUZClip):
+            return True
+    except Exception:
+        pass
+    return (
+        hasattr(zclip, "_clip_scale_buf")
+        and hasattr(zclip, "_total_norm_buf")
+        and hasattr(zclip, "_mu")
+        and hasattr(zclip, "_var")
+        and hasattr(zclip, "_step_buf")
+        and callable(getattr(zclip, "compute_clip_scale", None))
+        and callable(getattr(zclip, "apply_scale_inplace", None))
+    )
+
+
 def patch_fast_zclip_wave6(
-    zclip: FusedGPUZClip,
+    zclip: Any,
     *,
     chunk_elems: int = _WAVE6_ZCLIP_CHUNK_ELEMS,
     block_size: int = _WAVE6_ZCLIP_BLOCK,
     max_ctas: int = _WAVE6_ZCLIP_MAX_CTAS,
-) -> FusedGPUZClip:
-    """Upgrade a `FusedGPUZClip` instance in-place to the Wave-6 5+ TB/s contiguous-chunk kernel.
+) -> Any:
+    """Upgrade a lab or native `FusedGPUZClip` instance in-place to the Wave-6 5+ TB/s kernel.
 
     Preserves exact static addresses of `_clip_scale_buf` (`clip_scale_ptr`), `_total_norm_buf`,
     `_mu`, `_var`, `_step_buf` so bound downstream optimizers & CUDAGraphs stay 100% valid.
     """
-    if not isinstance(zclip, FusedGPUZClip):
-        raise TypeError(f"Expected FusedGPUZClip, got {type(zclip)}")
+    if not _is_compatible_zclip(zclip):
+        raise TypeError(f"Expected lab or native FusedGPUZClip, got {type(zclip)}")
     # Ensure canonical device (e.g. cuda -> cuda:0) even on pre-existing instances
     zclip.device = zclip._clip_scale_buf.device
+    if not hasattr(zclip, "_extra_sq_buf") or zclip._extra_sq_buf is None:
+        zclip._extra_sq_buf = torch.zeros((), device=zclip.device, dtype=torch.float32)
+    if not hasattr(zclip, "_total_sq_buf") or zclip._total_sq_buf is None:
+        zclip._total_sq_buf = torch.zeros((), device=zclip.device, dtype=torch.float32)
 
     if getattr(zclip, "_wave6_zclip_patched", False):
         return zclip
@@ -1106,23 +1209,100 @@ def patch_fast_zclip_wave6(
     zclip._wave6_zclip_orig = (orig_compute, orig_apply)  # type: ignore[attr-defined]
     zclip._wave6_zclip_state = state  # type: ignore[attr-defined]
 
-    def _compute_fallback(self_z: FusedGPUZClip, grads: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        per_norms = torch._foreach_norm(grads)
+    def _finalize_pytorch_safe(self_z: Any, total_norm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        warmup_clip = min(float(self_z.max_norm), 2.5)
+        log_gn = torch.log(total_norm.clamp_min(1e-8))
+        alpha = float(self_z.alpha)
+        zmax = float(self_z.zmax)
+        min_norm = float(self_z.min_norm)
+        max_norm = float(self_z.max_norm)
+        warmup_steps = int(self_z.warmup_steps)
+        guard_nf = bool(self_z.guard_nonfinite)
+
+        if not total_norm.is_cuda:
+            is_nonfinite = not bool(torch.isfinite(total_norm).item())
+            next_step = int(self_z._step) + 1
+            if next_step == 1:
+                mu_new = log_gn
+                var_new = self_z._var
+                dyn_clip = torch.full((), warmup_clip, device=self_z.device, dtype=torch.float32)
+            elif next_step <= warmup_steps:
+                dyn_clip = torch.full((), warmup_clip, device=self_z.device, dtype=torch.float32)
+                diff = log_gn - self_z._mu
+                mu_new = self_z._mu + (1.0 - alpha) * diff
+                var_new = alpha * self_z._var + (1.0 - alpha) * diff * diff
+            else:
+                std = torch.sqrt(self_z._var.clamp_min(1e-6))
+                dyn_clip = torch.exp(self_z._mu + zmax * std).clamp(min=min_norm, max=max_norm)
+                capped_log = torch.minimum(log_gn, torch.log(dyn_clip.clamp_min(1e-8)))
+                diff = capped_log - self_z._mu
+                mu_new = self_z._mu + (1.0 - alpha) * diff
+                var_new = alpha * self_z._var + (1.0 - alpha) * diff * diff
+
+            scale = (dyn_clip / total_norm.clamp_min(1e-12)).clamp(max=1.0)
+            if guard_nf and is_nonfinite:
+                scale = torch.zeros((), device=self_z.device, dtype=torch.float32)
+            else:
+                self_z._step = next_step
+                self_z._step_buf.fill_(next_step)
+                self_z._mu.copy_(mu_new)
+                self_z._var.copy_(var_new)
+        else:
+            is_nonfinite_t = ~torch.isfinite(total_norm)
+            prev_step_t = self_z._step_buf.clone()
+            step_t = prev_step_t + 1
+            warmup_clip_t = torch.full((), warmup_clip, device=self_z.device, dtype=torch.float32)
+
+            diff_w = log_gn - self_z._mu
+            mu_sw = self_z._mu + (1.0 - alpha) * diff_w
+            var_sw = alpha * self_z._var + (1.0 - alpha) * diff_w * diff_w
+
+            std = torch.sqrt(self_z._var.clamp_min(1e-6))
+            dc_sp = torch.exp(self_z._mu + zmax * std).clamp(min=min_norm, max=max_norm)
+            capped_log = torch.minimum(log_gn, torch.log(dc_sp.clamp_min(1e-8)))
+            diff_p = capped_log - self_z._mu
+            mu_sp = self_z._mu + (1.0 - alpha) * diff_p
+            var_sp = alpha * self_z._var + (1.0 - alpha) * diff_p * diff_p
+
+            is_s1 = step_t == 1
+            is_w = (step_t > 1) & (step_t <= warmup_steps)
+            mu_new = torch.where(is_s1, log_gn, torch.where(is_w, mu_sw, mu_sp))
+            var_new = torch.where(is_s1, self_z._var, torch.where(is_w, var_sw, var_sp))
+            dyn_clip = torch.where(is_s1, warmup_clip_t, torch.where(is_w, warmup_clip_t, dc_sp))
+
+            scale = (dyn_clip / total_norm.clamp_min(1e-12)).clamp(max=1.0)
+            if guard_nf:
+                self_z._step_buf.copy_(torch.where(is_nonfinite_t, prev_step_t, step_t))
+                self_z._mu.copy_(torch.where(is_nonfinite_t, self_z._mu, mu_new))
+                self_z._var.copy_(torch.where(is_nonfinite_t, self_z._var, var_new))
+                scale = torch.where(is_nonfinite_t, torch.zeros_like(scale), scale)
+            else:
+                self_z._step = int(self_z._step) + 1
+                self_z._step_buf.copy_(step_t)
+                self_z._mu.copy_(mu_new)
+                self_z._var.copy_(var_new)
+
+        self_z._total_norm_buf.copy_(total_norm)
+        self_z._clip_scale_buf.copy_(scale)
+        return self_z._total_norm_buf.clone(), self_z._clip_scale_buf
+
+    def _compute_fallback(self_z: Any, grads: list[torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        per_norms = FusedGPUZClip._safe_foreach_norms_fp32(grads)
         total_norm = torch.linalg.vector_norm(
-            torch.stack([n.float() for n in per_norms])
+            torch.stack([n.to(device=self_z.device, dtype=torch.float32) for n in per_norms])
         ).to(device=self_z.device)
-        return self_z._finalize_pytorch(total_norm)
+        return _finalize_pytorch_safe(self_z, total_norm)
 
     @torch.no_grad()
     def _wave6_compute_clip_scale(
-        self_z: FusedGPUZClip,
+        self_z: Any,
         parameters: Iterable[torch.nn.Parameter],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         grads = [p.grad for p in parameters if p.grad is not None]
         if not grads:
             self_z._total_norm_buf.zero_()
             self_z._clip_scale_buf.fill_(1.0)
-            return self_z._total_norm_buf, self_z._clip_scale_buf
+            return self_z._total_norm_buf.clone(), self_z._clip_scale_buf
 
         can_triton = self_z.use_triton and _HAS_TRITON and self_z.device.type == "cuda"
         if not can_triton:
@@ -1134,7 +1314,7 @@ def patch_fast_zclip_wave6(
         has_extra = len(other_grads) > 0
         if has_extra:
             dev = self_z.device
-            per_other = torch._foreach_norm(other_grads)
+            per_other = FusedGPUZClip._safe_foreach_norms_fp32(other_grads)
             first_dev = per_other[0].device
             if all(n.device == first_dev for n in per_other):
                 extra_sq = torch.stack(per_other).float().to(dev).square().sum()
@@ -1142,6 +1322,7 @@ def patch_fast_zclip_wave6(
                 extra_sq = torch.stack([n.float().to(dev) for n in per_other]).square().sum()
             self_z._extra_sq_buf.copy_(extra_sq)
 
+        out_norm = torch.empty((), device=self_z.device, dtype=torch.float32)
         if has_fast:
             assert (
                 st.tensor_ptrs_dev is not None
@@ -1163,6 +1344,7 @@ def patch_fast_zclip_wave6(
                 self_z._mu,
                 self_z._var,
                 self_z._total_norm_buf,
+                out_norm,
                 self_z._clip_scale_buf,
                 st.n_chunks,
                 num_ctas,
@@ -1189,6 +1371,7 @@ def patch_fast_zclip_wave6(
                 self_z._mu,
                 self_z._var,
                 self_z._total_norm_buf,
+                out_norm,
                 self_z._clip_scale_buf,
                 self_z.zmax,
                 self_z.alpha,
@@ -1198,7 +1381,7 @@ def patch_fast_zclip_wave6(
                 GUARD_NONFINITE=self_z.guard_nonfinite,
             )
 
-        return self_z._total_norm_buf, self_z._clip_scale_buf
+        return out_norm, self_z._clip_scale_buf
 
     @torch.no_grad()
     def _wave6_apply_scale_inplace(
@@ -1420,26 +1603,395 @@ def patch_fast_rings_and_cadamw_wave6(optimizer: Any) -> tuple[int, int]:
             sub.step = types.MethodType(_muon_step_upgrade_rings, sub)  # type: ignore[method-assign]
             sub._wave6_ring_hook_patched = True  # type: ignore[attr-defined]
 
-        # 3. Restore native `CautiousAdamW._try_fast_flat_step` whenever Wave-2 overrode `step`
+        # 3. Safe native `CautiousAdamW` step + load_state_dict:
+        #    - Restores native `CautiousAdamW._try_fast_flat_step` whenever Wave-2 overrode `step`.
+        #    - Validates current group members & parameter/grad shapes/strides/dtypes before
+        #      reusing `_fast_plan` (preventing stale stride/replaced-param updates).
+        #    - Preserves `param_groups` dict identities (so parent composite/schedulers stay linked)
+        #      and restores exact FP32 moments on BF16 parameters without BF16 rounding!
         if (
             isinstance(sub, CautiousAdamW)
-            and getattr(sub, "_fast_cadamw_wave2_enabled", False)
             and hasattr(CautiousAdamW, "_try_fast_flat_step")
             and not getattr(sub, "_wave6_cadamw_patched", False)
         ):
+            was_wave2 = bool(getattr(sub, "_fast_cadamw_wave2_enabled", False))
             sub._wave6_cadamw_orig_state = {  # type: ignore[attr-defined]
                 "step": sub.step,
                 "load_state_dict": sub.load_state_dict,
                 "use_cudagraph": bool(getattr(sub, "use_cudagraph", True)),
             }
-            want_cg = bool(getattr(sub, "_fast_cadamw_use_cg", getattr(sub, "use_cudagraph", True)))
-            sub.use_cudagraph = want_cg
+            if was_wave2:
+                want_cg = bool(getattr(sub, "_fast_cadamw_use_cg", getattr(sub, "use_cudagraph", True)))
+                sub.use_cudagraph = want_cg
             sub._fast_plan = None
             sub._fast_group_cache.clear()
-            sub.step = types.MethodType(CautiousAdamW.step, sub)  # type: ignore[method-assign]
-            sub.load_state_dict = types.MethodType(CautiousAdamW.load_state_dict, sub)  # type: ignore[method-assign]
+            sub._wave6_cadamw_plan_sig = None  # type: ignore[attr-defined]
+
+            _op_is = operator.is_
+            _attr_shape = operator.attrgetter("shape")
+            _attr_dtype = operator.attrgetter("dtype")
+            _attr_grad = operator.attrgetter("grad")
+            _attr_sparse = operator.attrgetter("is_sparse")
+            _get_m = operator.itemgetter("exp_avg")
+            _get_v = operator.itemgetter("exp_avg_sq")
+            _t_stride = torch.Tensor.stride
+            _t_ptr = torch.Tensor.data_ptr
+            _t_is_neg = torch.Tensor.is_neg
+
+            def _build_cadamw_sig(self_c: CautiousAdamW) -> tuple[Any, ...]:
+                # Cache C-level flat tuples for fast steady-step validation (~2.2x faster than Python loop):
+                # Guards replaced param objects, same-address stride/shape/dtype changes,
+                # same-address transposed/strided/resized/neg-view grad changes (#1054/#1117 [P1] #1),
+                # and replaced OR in-place-mutated `exp_avg`/`exp_avg_sq` moment buffers.
+                g_snaps = tuple(tuple(g["params"]) for g in self_c.param_groups)
+                all_p = tuple(p for gs in g_snaps for p in gs)
+                state_d = self_c.state
+                all_st_l: list[Any] = []
+                all_m_l: list[torch.Tensor] = []
+                all_v_l: list[torch.Tensor] = []
+                all_populated = True
+                has_complex = False
+                for p in all_p:
+                    if p.is_complex():
+                        has_complex = True
+                    st = state_d.get(p)
+                    if st is None:
+                        all_populated = False
+                        continue
+                    m = st.get("exp_avg")
+                    v = st.get("exp_avg_sq")
+                    if not isinstance(m, torch.Tensor) or not isinstance(v, torch.Tensor):
+                        all_populated = False
+                        continue
+                    if m.is_complex() or v.is_complex():
+                        has_complex = True
+                    all_st_l.append(st)
+                    all_m_l.append(m)
+                    all_v_l.append(v)
+                if all_populated and not has_complex:
+                    all_st = tuple(all_st_l)
+                    all_m = tuple(all_m_l)
+                    all_v = tuple(all_v_l)
+                    all_mv = all_m + all_v
+                    all_pmv = all_p + all_mv
+                    return (
+                        "fast",
+                        len(g_snaps),
+                        g_snaps,
+                        all_p,
+                        all_st,
+                        all_m,
+                        all_v,
+                        all_mv,
+                        all_pmv,
+                        tuple(map(_attr_shape, all_pmv)),
+                        tuple(map(_t_stride, all_pmv)),
+                        tuple(map(_attr_dtype, all_pmv)),
+                        tuple(map(_t_ptr, all_mv)),
+                        tuple(map(_attr_shape, all_p)),
+                        tuple(map(_t_stride, all_p)),
+                    )
+                items_list: list[tuple[Any, ...]] = []
+                for p in all_p:
+                    st = state_d.get(p)
+                    if st is not None:
+                        m = st.get("exp_avg")
+                        v = st.get("exp_avg_sq")
+                        m_meta = (
+                            (m.data_ptr(), m.shape, m.stride(), m.dtype)
+                            if isinstance(m, torch.Tensor)
+                            else None
+                        )
+                        v_meta = (
+                            (v.data_ptr(), v.shape, v.stride(), v.dtype)
+                            if isinstance(v, torch.Tensor)
+                            else None
+                        )
+                    else:
+                        m = v = m_meta = v_meta = None
+                    items_list.append((p, p.shape, p.stride(), p.dtype, st, m, v, m_meta, v_meta))
+                return ("gen", len(g_snaps), g_snaps, all_p, tuple(items_list))
+
+            sub._wave6_cadamw_build_sig = _build_cadamw_sig  # type: ignore[attr-defined]
+
+            def _check_cadamw_sig(self_c: CautiousAdamW, cached: tuple[Any, ...] | None) -> bool:
+                if cached is None or len(cached) < 4:
+                    return False
+                tag = cached[0]
+                if tag == "fast":
+                    (
+                        _tag,
+                        n_g,
+                        g_snaps,
+                        all_p,
+                        all_st,
+                        all_m,
+                        all_v,
+                        all_mv,
+                        all_pmv,
+                        c_pmv_sh,
+                        c_pmv_st,
+                        c_pmv_dt,
+                        c_mv_ptr,
+                        c_p_sh,
+                        c_p_st,
+                    ) = cached
+                    groups = self_c.param_groups
+                    if len(groups) != n_g:
+                        return False
+                    for g, cg in zip(groups, g_snaps):
+                        ps = g["params"]
+                        if len(ps) != len(cg) or not all(map(_op_is, ps, cg)):
+                            return False
+                    state_d = self_c.state
+                    if not all(map(_op_is, map(state_d.get, all_p), all_st)):
+                        return False
+                    try:
+                        if not all(map(_op_is, map(_get_m, all_st), all_m)) or not all(
+                            map(_op_is, map(_get_v, all_st), all_v)
+                        ):
+                            return False
+                    except KeyError:
+                        return False
+                    if (
+                        tuple(map(_attr_shape, all_pmv)) != c_pmv_sh
+                        or tuple(map(_t_stride, all_pmv)) != c_pmv_st
+                        or tuple(map(_attr_dtype, all_pmv)) != c_pmv_dt
+                        or tuple(map(_t_ptr, all_mv)) != c_mv_ptr
+                        or any(map(_t_is_neg, all_pmv))
+                    ):
+                        return False
+                    plan = getattr(self_c, "_fast_plan", None)
+                    skip_grad_stride = bool(
+                        plan is not None
+                        and not getattr(self_c, "_fast_group_cache", None)
+                        and len(all_p) > 0
+                        and len(plan.cached_all_g_ptrs) == len(all_p)
+                        and all_p[0] is plan.all_params[0]
+                        and all_p[0].grad is not None
+                        and all_p[0].grad.data_ptr() != plan.cached_all_g_ptrs[0]
+                    )
+                    grs = tuple(map(_attr_grad, all_p))
+                    if None not in grs:
+                        if (
+                            tuple(map(_attr_shape, grs)) != c_p_sh
+                            or any(map(_t_is_neg, grs))
+                            or any(map(_attr_sparse, grs))
+                        ):
+                            return False
+                        if not skip_grad_stride and tuple(map(_t_stride, grs)) != c_p_st:
+                            for p, gr, cst in zip(all_p, grs, c_p_st):
+                                if gr.stride() != cst and not same_flat_layout(p, gr):
+                                    return False
+                    else:
+                        for p, gr, csh, cst in zip(all_p, grs, c_p_sh, c_p_st):
+                            if gr is None:
+                                continue
+                            if gr.shape != csh or gr.is_neg() or gr.is_sparse:
+                                return False
+                            if not skip_grad_stride and gr.stride() != cst and not same_flat_layout(p, gr):
+                                return False
+                    return True
+
+                # General fallback (handles partially initialized state, complex dtypes, or legacy 4-tuple sigs)
+                if tag == "gen":
+                    if len(cached) != 5:
+                        return False
+                    _, n_g, g_snaps, all_p, items = cached
+                elif len(cached) == 4:
+                    n_g, g_snaps, all_p, items = cached
+                else:
+                    return False
+                groups = self_c.param_groups
+                if len(groups) != n_g:
+                    return False
+                for g, cg in zip(groups, g_snaps):
+                    ps = g["params"]
+                    if len(ps) != len(cg) or not all(map(_op_is, ps, cg)):
+                        return False
+                plan = getattr(self_c, "_fast_plan", None)
+                skip_grad_stride = bool(
+                    plan is not None
+                    and not getattr(self_c, "_fast_group_cache", None)
+                    and len(all_p) > 0
+                    and len(plan.cached_all_g_ptrs) == len(all_p)
+                    and all_p[0] is plan.all_params[0]
+                    and all_p[0].grad is not None
+                    and all_p[0].grad.data_ptr() != plan.cached_all_g_ptrs[0]
+                )
+                _get = self_c.state.get
+                try:
+                    for item in items:
+                        if len(item) != 9:
+                            return False
+                        p, csh, cst, cdt, cst_d, cm, cv, cm_meta, cv_meta = item
+                        if (
+                            p.dtype is not cdt
+                            or p.shape != csh
+                            or p.stride() != cst
+                            or p.is_neg()
+                            or p.is_conj()
+                            or _get(p) is not cst_d
+                        ):
+                            return False
+                        if cst_d is not None:
+                            cur_m = cst_d["exp_avg"]
+                            cur_v = cst_d["exp_avg_sq"]
+                            if cur_m is not cm or cur_v is not cv:
+                                return False
+                            if cm_meta is not None and (
+                                cur_m.data_ptr() != cm_meta[0]
+                                or cur_m.shape != cm_meta[1]
+                                or cur_m.stride() != cm_meta[2]
+                                or cur_m.dtype is not cm_meta[3]
+                                or cur_m.is_neg()
+                                or cur_m.is_conj()
+                            ):
+                                return False
+                            if cv_meta is not None and (
+                                cur_v.data_ptr() != cv_meta[0]
+                                or cur_v.shape != cv_meta[1]
+                                or cur_v.stride() != cv_meta[2]
+                                or cur_v.dtype is not cv_meta[3]
+                                or cur_v.is_neg()
+                                or cur_v.is_conj()
+                            ):
+                                return False
+                        gr = p.grad
+                        if gr is not None:
+                            if gr.shape != csh or gr.is_neg() or gr.is_conj() or gr.is_sparse:
+                                return False
+                            if not skip_grad_stride and gr.stride() != cst and not same_flat_layout(p, gr):
+                                return False
+                except KeyError:
+                    return False
+                return True
+
+            @torch.no_grad()
+            def _wave6_cadamw_step(self_c: CautiousAdamW, closure: Callable[[], Any] | None = None) -> Any:
+                # #1054/#1088/#1117 [P1] #1 & #1173 [P2] #1: Guard BOTH `_fast_plan` AND `_fast_group_cache`
+                # against transposed/strided/resized/neg-view grads, in-place moment layout edits, and `closure`!
+                has_cache = (getattr(self_c, "_fast_plan", None) is not None) or bool(
+                    getattr(self_c, "_fast_group_cache", None)
+                )
+                loss = None
+                if closure is not None:
+                    if has_cache:
+                        self_c._fast_plan = None
+                        self_c._fast_group_cache.clear()
+                        has_cache = False
+                    with torch.enable_grad():
+                        loss = closure()
+                elif has_cache and not _check_cadamw_sig(
+                    self_c, getattr(self_c, "_wave6_cadamw_plan_sig", None)
+                ):
+                    self_c._fast_plan = None
+                    self_c._fast_group_cache.clear()
+                    has_cache = False
+
+                force_slow_path = False
+                saved_neg_grads: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+                orig_use_triton = self_c.use_triton
+                try:
+                    # #1173 [P2] #1: Keep neg/conj grad resolution INSIDE try/finally so if grad #2 raises
+                    # in `resolve_neg()`, grad #1's caller tensor is ALWAYS restored!
+                    if not has_cache:
+                        for g in self_c.param_groups:
+                            for p in g["params"]:
+                                gr = p.grad
+                                if gr is None:
+                                    continue
+                                if gr.shape != p.shape:
+                                    force_slow_path = True
+                                if gr.is_neg() or gr.is_conj():
+                                    force_slow_path = True
+                                    if (
+                                        gr.shape == p.shape
+                                        and gr.dtype == p.dtype
+                                        and gr.device == p.device
+                                    ):
+                                        resolved_g = gr.resolve_neg().resolve_conj()
+                                        saved_neg_grads.append((p, gr))
+                                        p.grad = resolved_g
+                    if force_slow_path:
+                        self_c._fast_plan = None
+                        self_c._fast_group_cache.clear()
+                        self_c.use_triton = False
+                    ret = CautiousAdamW.step(self_c, closure=None)
+                finally:
+                    if force_slow_path:
+                        self_c.use_triton = orig_use_triton
+                        self_c._fast_plan = None
+                        self_c._fast_group_cache.clear()
+                    for p_sw, orig_g in saved_neg_grads:
+                        p_sw.grad = orig_g
+
+                if (
+                    not has_cache
+                    and not force_slow_path
+                    and (
+                        getattr(self_c, "_fast_plan", None) is not None
+                        or bool(getattr(self_c, "_fast_group_cache", None))
+                    )
+                ):
+                    self_c._wave6_cadamw_plan_sig = _build_cadamw_sig(self_c)  # type: ignore[attr-defined]
+                return loss if closure is not None else ret
+
+            def _wave6_cadamw_load_state_dict(self_c: CautiousAdamW, state_dict: dict[str, Any]) -> None:
+                # Capture original param_groups dicts & raw FP32 moments BEFORE PyTorch's
+                # base Optimizer.load_state_dict replaces dicts and casts state to BF16!
+                orig_groups = list(self_c.param_groups)
+                raw_moments: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
+                sd_state = state_dict.get("state", {})
+                sd_groups = state_dict.get("param_groups", [])
+                for g_i, sd_g in enumerate(sd_groups):
+                    for p_i, pid_key in enumerate(sd_g.get("params", ())):
+                        raw_st = sd_state.get(pid_key)
+                        if isinstance(raw_st, dict):
+                            saved_m: dict[str, torch.Tensor] = {}
+                            for k_m in ("exp_avg", "exp_avg_sq"):
+                                t_m = raw_st.get(k_m)
+                                if isinstance(t_m, torch.Tensor):
+                                    saved_m[k_m] = t_m
+                            if saved_m:
+                                raw_moments[(g_i, p_i)] = saved_m
+
+                CautiousAdamW.load_state_dict(self_c, state_dict)
+
+                # Preserve parent-held group dict identities in-place (skip if already identical under bb0530a!)
+                if len(orig_groups) == len(self_c.param_groups):
+                    new_groups = list(self_c.param_groups)
+                    for orig_g, new_g in zip(orig_groups, new_groups):
+                        if orig_g is not new_g:
+                            orig_g.clear()
+                            orig_g.update(new_g)
+                    self_c.param_groups = orig_groups
+
+                # Re-restore exact FP32 moments directly from original saved tensors
+                for g_i, grp in enumerate(self_c.param_groups):
+                    for p_i, p in enumerate(grp["params"]):
+                        saved_m = raw_moments.get((g_i, p_i))
+                        st = self_c.state.get(p)
+                        if not saved_m or not st:
+                            continue
+                        for k_m, orig_t in saved_m.items():
+                            t = orig_t.to(device=p.device, dtype=torch.float32, copy=True)
+                            if p.ndim == 4 and p.is_contiguous(memory_format=torch.channels_last):
+                                t = t.clone(memory_format=torch.channels_last)
+                            elif p.ndim == 5 and p.is_contiguous(memory_format=torch.channels_last_3d):
+                                t = t.clone(memory_format=torch.channels_last_3d)
+                            st[k_m] = t
+
+                self_c._ptr_cache.clear()
+                self_c._fast_group_cache.clear()
+                self_c._fast_plan = None
+                self_c._wave6_cadamw_plan_sig = None  # type: ignore[attr-defined]
+
+            sub.step = types.MethodType(_wave6_cadamw_step, sub)  # type: ignore[method-assign]
+            sub.load_state_dict = types.MethodType(_wave6_cadamw_load_state_dict, sub)  # type: ignore[method-assign]
             sub._wave6_cadamw_patched = True  # type: ignore[attr-defined]
-            cadamw_upgraded += 1
+            if was_wave2:
+                cadamw_upgraded += 1
 
     return rings_upgraded, cadamw_upgraded
 
@@ -1472,7 +2024,7 @@ def unpatch_fast_rings_and_cadamw_wave6(optimizer: Any) -> tuple[int, int]:
                 sub._fast_group_cache.clear()
                 if hasattr(sub, "_wave2_cadamw_plan"):
                     sub._wave2_cadamw_plan = None
-            for attr in ("_wave6_cadamw_patched", "_wave6_cadamw_orig_state"):
+            for attr in ("_wave6_cadamw_patched", "_wave6_cadamw_orig_state", "_wave6_cadamw_plan_sig"):
                 if hasattr(sub, attr):
                     delattr(sub, attr)
             cadamw_restored += 1
@@ -1710,8 +2262,11 @@ def patch_okls_wave6(
 
             M_sl = int(S_sl.shape[0])
             q_cnt = int(sigmas.shape[0])
+            split_poles_flag = getattr(self_opt, "_g9_s3_split_pole_streams", None)
+            if split_poles_flag is None:
+                split_poles_flag = getattr(self_opt, "split_pole_streams", False)
             split_poles = bool(
-                getattr(self_opt, "_g9_s3_split_pole_streams", False)
+                split_poles_flag
                 and M_sl == 1
                 and q_cnt >= 4
                 and plan.is_single_cuda_device
@@ -1836,6 +2391,50 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
     orig_step_async = optimizer.step_async
     optimizer._wave6_orig_step_async = orig_step_async  # type: ignore[attr-defined]
 
+    try:
+        orig_sig = inspect.signature(orig_step_async)
+        orig_params = orig_sig.parameters
+        orig_accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in orig_params.values()
+        )
+    except (TypeError, ValueError):
+        orig_params = {}
+        orig_accepts_var_kw = True
+
+    def _call_orig_step_async(
+        *,
+        ema: Any | None,
+        ema_step: int | None,
+        ema_progress: float | None,
+        ema_prox_gamma: float,
+        defer_trunk_wait: bool,
+    ) -> Callable[[], dict[str, float]]:
+        cand_kwargs: dict[str, Any] = {
+            "ema": ema,
+            "ema_step": ema_step,
+            "ema_progress": ema_progress,
+            "ema_prox_gamma": ema_prox_gamma,
+            "defer_trunk_wait": defer_trunk_wait,
+        }
+        if orig_accepts_var_kw:
+            return orig_step_async(**cand_kwargs)
+        defaults: dict[str, Any] = {
+            "ema": None,
+            "ema_step": None,
+            "ema_progress": None,
+            "ema_prox_gamma": 0.0,
+            "defer_trunk_wait": False,
+        }
+        filtered: dict[str, Any] = {}
+        for k, v in cand_kwargs.items():
+            if k in orig_params:
+                filtered[k] = v
+            elif v != defaults[k]:
+                raise TypeError(
+                    f"{type(optimizer).__name__}.step_async() does not accept non-default keyword argument {k!r}={v!r}"
+                )
+        return orig_step_async(**filtered)
+
     def _wave6_step_async(
         self_h: HybridOptimizer,
         *,
@@ -1854,6 +2453,143 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
             and self_h.sharding.world_size > 1
             and not self_h.handles_own_sync
         )
+
+        # #1054/#1088 [P1] #3 & #4: Evaluate strict EMA local-only ownership BEFORE ANY fallback
+        # return (checking EVERY exposed tracking list `_local_param_objs` AND `_tracked_params`,
+        # across trunk, `aux_conv_owner_of`, `aux_conv_sharding`, & wrapped `base_plan`, with zero
+        # stale length-only caching!).
+        run_ema_here = ema is not None and ema_step is not None and float(ema_prox_gamma) <= 0.0
+        can_overlap_ema = False
+        if run_ema_here and getattr(ema, "is_sharded", False):
+            if not do_sync:
+                can_overlap_ema = True
+            elif self_h.sharding is not None and bool(getattr(ema, "_strict_local_ownership", True)):
+                sh = self_h.sharding
+                tracked_lists: list[Any] = []
+                for attr in ("_local_param_objs", "_tracked_params"):
+                    lst = getattr(ema, attr, None)
+                    if lst is not None:
+                        tracked_lists.append(lst)
+                if tracked_lists:
+                    can_overlap_ema = all_params_local_in_sharding(sh, tracked_lists)
+
+        def _ema_progress_spec(ema_obj: Any) -> tuple[str, tuple[Any, ...]]:
+            """Resolve exact `ema.update` signature, filling intervening defaults for positional-only `progress` (#1117 [P2] #3)."""
+            upd = getattr(ema_obj, "update", None)
+            upd_key = getattr(upd, "__func__", upd)
+            cached_p = getattr(self_h, "_wave6_ema_prog_cache", None)
+            if isinstance(cached_p, tuple) and len(cached_p) == 3 and cached_p[0] is ema_obj and cached_p[1] is upd_key:
+                return cached_p[2]
+            spec: tuple[str, tuple[Any, ...]] = ("none", ())
+            try:
+                params = list(inspect.signature(ema_obj.update).parameters.values())
+                for idx, p in enumerate(params):
+                    if p.name == "progress":
+                        if p.kind == inspect.Parameter.POSITIONAL_ONLY:
+                            if idx >= 1 and all(
+                                q.default is not inspect.Parameter.empty for q in params[1:idx]
+                            ):
+                                spec = ("pos", tuple(q.default for q in params[1:idx]))
+                            else:
+                                spec = ("none", ())
+                        else:
+                            spec = ("kw", ())
+                        break
+                    if p.kind == inspect.Parameter.VAR_KEYWORD:
+                        spec = ("kw", ())
+                        break
+            except (TypeError, ValueError):
+                spec = ("none", ())
+            self_h._wave6_ema_prog_cache = (ema_obj, upd_key, spec)  # type: ignore[attr-defined]
+            return spec
+
+        def _invoke_ema() -> None:
+            assert ema is not None and ema_step is not None
+            # #1054/#1088/#1117 [P2]: Bind actual signature (keyword OR arbitrary-position positional-only
+            # `progress`) and NEVER catch `TypeError` around `ema.update(...)` so internal TypeErrors never double-update!
+            if ema_progress is not None:
+                mode, prefix_defaults = _ema_progress_spec(ema)
+                if mode == "kw":
+                    ema.update(ema_step, progress=ema_progress)
+                    return
+                if mode == "pos":
+                    ema.update(ema_step, *prefix_defaults, ema_progress)
+                    return
+            ema.update(ema_step)
+
+        def _delegate_orig_safe() -> Callable[[], dict[str, float]]:
+            if run_ema_here:
+                eff_defer = False if (do_sync and not can_overlap_ema) else defer_trunk_wait
+                res_fn = _call_orig_step_async(
+                    ema=None,
+                    ema_step=None,
+                    ema_progress=None,
+                    ema_prox_gamma=ema_prox_gamma,
+                    defer_trunk_wait=eff_defer,
+                )
+                ema_evs_fb: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+                ema_ms_cpu: float | None = None
+                has_cuda_p = bool(
+                    use_cuda and any(p.is_cuda for g in self_h.param_groups for p in g["params"])
+                )
+                want_ev = bool(getattr(self_h, "profile_timings", False))
+                use_cuda_ev = bool(
+                    has_cuda_p and want_ev and not torch.cuda.is_current_stream_capturing()
+                )
+
+                def _run_ema_timed(stream: Any = None) -> None:
+                    nonlocal ema_evs_fb, ema_ms_cpu
+                    if use_cuda_ev:
+                        st = stream if stream is not None else torch.cuda.current_stream()
+                        e0 = torch.cuda.Event(enable_timing=True)
+                        e1 = torch.cuda.Event(enable_timing=True)
+                        e0.record(st)
+                        _invoke_ema()
+                        e1.record(st)
+                        ema_evs_fb = (e0, e1)
+                    elif not has_cuda_p:
+                        te0 = time.perf_counter()
+                        _invoke_ema()
+                        ema_ms_cpu = (time.perf_counter() - te0) * 1000.0
+                    else:
+                        _invoke_ema()
+
+                if getattr(self_h, "_trunk_pending", False):
+                    if do_sync and not can_overlap_ema:
+                        self_h.wait_trunk_ready(zero_matrix_grads=False)
+                        _run_ema_timed()
+                    elif getattr(self_h, "_opt_stream", None) is not None and torch.cuda.is_available():
+                        with torch.cuda.stream(self_h._opt_stream):
+                            _run_ema_timed(self_h._opt_stream)
+                            if getattr(self_h, "_ev_trunk_ready", None) is not None:
+                                self_h._ev_trunk_ready.record(self_h._opt_stream)
+                    else:
+                        self_h.wait_trunk_ready(zero_matrix_grads=False)
+                        _run_ema_timed()
+                else:
+                    _run_ema_timed()
+
+                # #1117 [P2] #4 & #1176 [P1]: Merge measured `ema_ms` (synchronizing CUDA event first)!
+                def _resolve_with_ema() -> dict[str, float]:
+                    out = res_fn()
+                    if isinstance(out, dict):
+                        if ema_evs_fb is not None:
+                            if not ema_evs_fb[1].query():
+                                ema_evs_fb[1].synchronize()
+                            out["ema_ms"] = float(ema_evs_fb[0].elapsed_time(ema_evs_fb[1]))
+                        elif ema_ms_cpu is not None:
+                            out["ema_ms"] = float(ema_ms_cpu)
+                    return out
+
+                return _resolve_with_ema
+            return _call_orig_step_async(
+                ema=ema,
+                ema_step=ema_step,
+                ema_progress=ema_progress,
+                ema_prox_gamma=ema_prox_gamma,
+                defer_trunk_wait=defer_trunk_wait,
+            )
+
         has_post_aux = bool(
             self_h.aux_opt is not None and getattr(self_h.aux_opt, "has_post_trunk", False)
         )
@@ -1867,42 +2603,17 @@ def patch_hybrid_overlap_wave6(optimizer: Any) -> bool:
             and not torch.cuda.is_current_stream_capturing()
         )
         if not can_overlap_here:
-            return orig_step_async(
-                ema=ema,
-                ema_step=ema_step,
-                ema_progress=ema_progress,
-                ema_prox_gamma=ema_prox_gamma,
-                defer_trunk_wait=defer_trunk_wait,
-            )
+            return _delegate_orig_safe()
 
         cuda_dev = next(
             (p.device for g in self_h.param_groups for p in g["params"] if p.is_cuda),
             None,
         )
         if cuda_dev is None:
-            return orig_step_async(
-                ema=ema,
-                ema_step=ema_step,
-                ema_progress=ema_progress,
-                ema_prox_gamma=ema_prox_gamma,
-                defer_trunk_wait=defer_trunk_wait,
-            )
+            return _delegate_orig_safe()
 
         if self_h._trunk_pending:
             self_h.wait_trunk_ready(zero_matrix_grads=False)
-
-        run_ema_here = ema is not None and ema_step is not None and float(ema_prox_gamma) <= 0.0
-        can_overlap_ema = bool(run_ema_here and getattr(ema, "is_sharded", False))
-
-        def _invoke_ema() -> None:
-            assert ema is not None and ema_step is not None
-            if ema_progress is not None:
-                try:
-                    ema.update(ema_step, progress=ema_progress)
-                    return
-                except TypeError:
-                    pass
-            ema.update(ema_step)
 
         dev = cuda_dev
         self_h._opt_dev = dev
@@ -2218,7 +2929,7 @@ def unpatch_hybrid_overlap_wave6(optimizer: Any) -> bool:
     orig = getattr(optimizer, "_wave6_orig_step_async", None)
     if orig is not None:
         optimizer.step_async = orig
-    for attr in ("_wave6_hybrid_overlap_patched", "_wave6_orig_step_async"):
+    for attr in ("_wave6_hybrid_overlap_patched", "_wave6_orig_step_async", "_wave6_ema_overlap_cache", "_wave6_ema_prog_cache"):
         if hasattr(optimizer, attr):
             delattr(optimizer, attr)
     return True
@@ -2264,7 +2975,7 @@ def patch_opt_wave6_fused_step(
         trtri_max_b=int(trtri_max_b),
     )
 
-    if enable_fast_zclip and isinstance(zclip, FusedGPUZClip):
+    if enable_fast_zclip and _is_compatible_zclip(zclip):
         patch_fast_zclip_wave6(zclip)
         report.zclip_patched = True
 
@@ -2293,7 +3004,7 @@ def unpatch_opt_wave6_fused_step(
     zclip: FusedGPUZClip | None = None,
 ) -> dict[str, int]:
     """Cleanly undo every Wave-6 patch applied by `patch_opt_wave6_fused_step`."""
-    z_restored = 1 if (isinstance(zclip, FusedGPUZClip) and unpatch_fast_zclip_wave6(zclip)) else 0
+    z_restored = 1 if (_is_compatible_zclip(zclip) and unpatch_fast_zclip_wave6(zclip)) else 0
     r_restored, c_restored = (
         unpatch_fast_rings_and_cadamw_wave6(optimizer) if optimizer is not None else (0, 0)
     )

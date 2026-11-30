@@ -3970,6 +3970,9 @@ def patch_vos_loss_v2(
     device: torch.device | str | None = None,
 ) -> FusedVOSLossV2:
     """Convert an existing `VOSLoss` instance into a drop-in `FusedVOSLossV2`."""
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import reject_multi_obj_criterion
+
+    reject_multi_obj_criterion(criterion, "patch_vos_loss_v2")
     if isinstance(criterion, FusedVOSLossV2):
         criterion.lovasz_mode = str(lovasz_mode)
         if device is not None:

@@ -8325,6 +8325,26 @@ class VOSLossQ4(nn.Module):
         }
 
 
+def reject_multi_obj_criterion(criterion: Any, who: str) -> None:
+    """`bb0530a` Gen 10: never wrap the native K>1 `VOSMultiObjLossQ4` in a single-object loss (silent term drop)."""
+    try:
+        from second_opt.vos.loss_kernels_q4 import VOSMultiObjLossQ4
+    except ImportError:
+        return
+    c = criterion
+    for _ in range(8):
+        if isinstance(c, VOSMultiObjLossQ4):
+            raise NotImplementedError(
+                f"{who}: criterion is (or wraps) the native Gen 10 multi-object `VOSMultiObjLossQ4` "
+                "(K>1 soft-aggregated CE + competition + MemQuality terms); a single-object wrapper would silently "
+                "drop those terms. Disable this loss feature for multi_obj_k > 1 runs."
+            )
+        nxt = getattr(c, "base_criterion", None) or getattr(c, "_orig_mod", None)
+        if nxt is None or nxt is c:
+            return
+        c = nxt
+
+
 def patch_vos_loss_q4_wave7(
     criterion: VOSLoss | nn.Module,
     *,
@@ -8337,6 +8357,7 @@ def patch_vos_loss_q4_wave7(
     fixed_lovasz_seed: bool = False,
 ) -> VOSLossQ4:
     """Wrap any `VOSLoss` (or `CompilableVOSLoss`) into a Wave 7D `Q4` `VOSLossQ4` drop-in."""
+    reject_multi_obj_criterion(criterion, "patch_vos_loss_q4_wave7")
     if isinstance(criterion, VOSLossQ4):
         if device is not None:
             criterion.to(device)

@@ -70,6 +70,10 @@ from gb300_speedup_lab.loss_corr.gdn2_fast import (
     _gdn2_x_pool_fwd_op,
     _silu_l2norm_bwd_fp32,
     _triton_dtype,
+    _gdn2_delegate_post_qkv,
+    _gdn2_needs_upstream,
+    gdn2_upstream_native_gen10,
+    restore_upstream_gdn2_methods,
 )
 
 
@@ -1709,9 +1713,12 @@ _gdn2_core_w6_fwd_op.register_autograd(_core_w6_bwd, setup_context=_core_w6_setu
 
 @dataclass
 class GDN2Wave6PatchReport:
+    # `patched_gdn2_modules` counts every covered module (lab-installed OR upstream-native delegated).
     patched_gdn2_modules: int = 0
     skipped_m3_modules: int = 0
     skipped_non_d128_modules: int = 0
+    # bb0530a+: modules left on upstream's native Gluon sm103 -> Wave-6 -> legacy dispatch (no lab override).
+    delegated_upstream_native: int = 0
 
 
 def _gdn2_wave6_post_qkv(
@@ -1727,8 +1734,11 @@ def _gdn2_wave6_post_qkv(
     is_5d: bool,
     n_prefix_tokens: int = 0,
     frame_vis: torch.Tensor | None = None,
+    occ_logit: torch.Tensor | None = None,
+    occ_logit_mid: torch.Tensor | None = None,
     init_state: torch.Tensor | None = None,
     return_state: bool = False,
+    wo_fn: Any = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     T, H_sp, W_sp = int(thw[0]), int(thw[1]), int(thw[2])
     N = H_sp * W_sp
@@ -1743,22 +1753,16 @@ def _gdn2_wave6_post_qkv(
         and q_flat.is_cuda
         and q_flat.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and (D == 128)
+        and not _gdn2_needs_upstream(mixer, occ_logit, occ_logit_mid)
     )
     if not can_fast:
-        orig_pq = getattr(mixer, "_orig_gdn2_wave6_post_qkv", None)
-        if orig_pq is not None:
-            return orig_pq(
-                x_flat, q_flat, k_flat, v_flat,
-                B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=R,
-                frame_vis=frame_vis, init_state=init_state, return_state=return_state,
-            )
-        orig_fwd = getattr(mixer, "_orig_gdn2_wave6_forward", None) or getattr(mixer, "_orig_gdn2_forward", None)
-        if orig_fwd is not None and not is_5d:
-            return orig_fwd(
-                x_flat, grid_thw=thw, n_prefix_tokens=R,
-                frame_vis=frame_vis, init_state=init_state, return_state=return_state,
-            )
-        raise RuntimeError(f"Unsupported gdn2_core_wave6 config: cuda={q_flat.is_cuda}, dtype={q_flat.dtype}, D={D}")
+        # Exact upstream post-QKV (pre-projected q/k/v; honours occ-freeze + `wo_fn`; fails closed if missing).
+        return _gdn2_delegate_post_qkv(
+            mixer, "_orig_gdn2_wave6_post_qkv", x_flat, q_flat, k_flat, v_flat,
+            B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=R, frame_vis=frame_vis,
+            occ_logit=occ_logit, occ_logit_mid=occ_logit_mid, init_state=init_state,
+            return_state=return_state, wo_fn=wo_fn,
+        )
 
     compiling = torch.compiler.is_compiling()
 
@@ -1821,7 +1825,7 @@ def _gdn2_wave6_post_qkv(
         )
 
     o_flat = out_4d.reshape(B, L, mixer.d_attn)
-    out = mixer.wo(o_flat) if mixer.wo is not None else o_flat
+    out = (wo_fn(o_flat) if wo_fn is not None else mixer.wo(o_flat)) if mixer.wo is not None else o_flat
     if is_5d:
         out_dim = mixer.d_model if mixer.wo is not None else mixer.d_attn
         out = out.view(B, T, H_sp, W_sp, out_dim)
@@ -1837,6 +1841,8 @@ def _gdn2_wave6_forward(
     grid_thw: tuple[int, int, int] | None = None,
     n_prefix_tokens: int = 0,
     frame_vis: torch.Tensor | None = None,
+    occ_logit: torch.Tensor | None = None,
+    occ_logit_mid: torch.Tensor | None = None,
     init_state: torch.Tensor | None = None,
     return_state: bool = False,
     prompt_mask: torch.Tensor | None = None,
@@ -1844,15 +1850,21 @@ def _gdn2_wave6_forward(
     v0_resid: torch.Tensor | None = None,
     v_resid_lambda: torch.Tensor | float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    del prompt_mask, conditioning, v0_resid, v_resid_lambda
+    del prompt_mask, conditioning, v0_resid, v_resid_lambda  # upstream also ignores these compat kwargs
     if (
         (not _HAS_TRITON)
         or (not x.is_cuda)
         or (self.backend == "pytorch")
         or getattr(self, "use_m3", False)
         or (self.head_dim != 128)
+        or _gdn2_needs_upstream(self, occ_logit, occ_logit_mid)
     ):
         orig_fwd = getattr(self, "_orig_gdn2_wave6_forward", None) or getattr(self, "_orig_gdn2_forward")
+        occ_kw: dict[str, Any] = {}
+        if occ_logit is not None:
+            occ_kw["occ_logit"] = occ_logit
+        if occ_logit_mid is not None:
+            occ_kw["occ_logit_mid"] = occ_logit_mid
         return orig_fwd(
             x,
             grid_thw=grid_thw,
@@ -1860,6 +1872,7 @@ def _gdn2_wave6_forward(
             frame_vis=frame_vis,
             init_state=init_state,
             return_state=return_state,
+            **occ_kw,
         )
 
     is_5d = x.ndim == 5
@@ -1903,7 +1916,12 @@ def patch_gdn2_core_wave6(model: nn.Module) -> GDN2Wave6PatchReport:
       `apply_regional_compile(model)`, or `patch_trunk_cudagraph(model)`.
     - Preserves `100%` `nn.Parameter` identities, `state_dict()`, and `FP8Linear` / `NorOKLS` routing.
     - Cleanly skips `use_m3=True` (GDN2-M3 MIMO/Trapezoidal) modules from upstream `6c29c46`!
+    - bb0530a+ (`gdn2_upstream_native_gen10()`): upstream natively owns Gluon sm103 (`use_gluon_gdn2`) ->
+      Wave-6 (`cache_fwd_intermediates`) -> legacy dispatch + occ-freeze + `wo_fn`; our zero-intermediate core
+      would BYPASS the faster Gluon path and ignore `cache_fwd_intermediates`, so eligible modules are covered by
+      DELEGATION (no lab override; stale lab overrides removed; `delegated_upstream_native` counts them).
     """
+    native = gdn2_upstream_native_gen10()
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
         raw = raw.module if hasattr(raw, "module") else raw._orig_mod
@@ -1927,6 +1945,15 @@ def patch_gdn2_core_wave6(model: nn.Module) -> GDN2Wave6PatchReport:
             report.skipped_non_d128_modules += 1
             continue
 
+        if native:
+            restore_upstream_gdn2_methods(orig)
+            orig._gdn2_fast_patched = True  # type: ignore[attr-defined]
+            orig._gdn2_core_wave6_patched = True  # type: ignore[attr-defined]
+            orig._gdn2_core_wave6_delegated_upstream = True  # type: ignore[attr-defined]
+            report.patched_gdn2_modules += 1
+            report.delegated_upstream_native += 1
+            continue
+
         if not hasattr(orig, "_orig_gdn2_wave6_forward"):
             orig._orig_gdn2_wave6_forward = getattr(orig, "_orig_gdn2_forward", orig.forward)  # type: ignore[attr-defined]
         if not hasattr(orig, "_orig_gdn2_wave6_post_qkv") and hasattr(orig, "_forward_from_qkv"):
@@ -1946,13 +1973,17 @@ def patch_gdn2_core_wave6(model: nn.Module) -> GDN2Wave6PatchReport:
             is_5d: bool,
             n_prefix_tokens: int = 0,
             frame_vis: torch.Tensor | None = None,
+            occ_logit: torch.Tensor | None = None,
+            occ_logit_mid: torch.Tensor | None = None,
             init_state: torch.Tensor | None = None,
             return_state: bool = False,
+            wo_fn: Any = None,
         ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
             return _gdn2_wave6_post_qkv(
                 m, x_flat, q_flat, k_flat, v_flat,
                 B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens,
-                frame_vis=frame_vis, init_state=init_state, return_state=return_state,
+                frame_vis=frame_vis, occ_logit=occ_logit, occ_logit_mid=occ_logit_mid,
+                init_state=init_state, return_state=return_state, wo_fn=wo_fn,
             )
 
         orig._forward_from_qkv = types.MethodType(_bound_post_qkv, orig)  # type: ignore[method-assign]

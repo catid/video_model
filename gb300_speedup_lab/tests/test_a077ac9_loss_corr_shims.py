@@ -183,8 +183,11 @@ def test_wave5_decoder_defers_to_class_forward_with_mid_dist_margin() -> None:
     mdm = torch.ones(1, 2, 2, 2)
     tag, kw = w5._wave5_bf16_simple_fpn_decoder_forward(PostDec(), *_fpn_args(), mid_dist_margin=mdm)
     assert tag == "class" and kw["mid_dist_margin"] is mdm
+    # `bb0530a`: upstream class forward accepts the full Gen 10 kwarg set -> forwarded verbatim (all None here).
     tag, kw = w5._wave5_bf16_simple_fpn_decoder_forward(PostDec(), *_fpn_args())
-    assert tag == "class" and "mid_dist_margin" not in kw
+    assert tag == "class" and kw["mid_dist_margin"] is None
+    for k in w5.GEN10_DECODER_NEW_KWARGS:
+        assert k in kw and kw[k] is None
 
 
 def test_wave5_sobel_fast_v2_defers_to_class_forward() -> None:
@@ -197,7 +200,12 @@ def test_wave5_sobel_fast_v2_defers_to_class_forward() -> None:
             return ("class", out_hw, frames_rgb, kwargs)
 
     out = w5._wave5_sobel_convex_upsample_forward(PostSobel(), torch.zeros(1, 4, 4, 4), (8, 8), None, return_sobel_mag=True)
-    assert out == ("class", (8, 8), None, {"logits_s2_bias": None, "return_sobel_mag": True})
+    assert out == (
+        "class",
+        (8, 8),
+        None,
+        {"logits_s2_bias": None, "return_sobel_mag": True, "repeat_k": 1, "batch_size": None, "num_frames": None},
+    )
 
 
 def test_wave6_ic2_and_devos_defer_to_class_forward() -> None:
@@ -321,7 +329,9 @@ def test_q2_mid_corr_v3_a077ac9_contract_chimera_cpu() -> None:
                 p.normal_(0.0, 0.02)
     m_q2 = copy.deepcopy(m_ref)
     rep = patch_mfbank_corr_q2_wave7(m_q2, patch_mf_bank=True, compile_corr_in=False, compile_mid_corr=False)
-    assert rep.patched_mid_corr_v3 == 1 and rep.patched_mf_bank == 1
+    assert rep.patched_mf_bank == 1
+    # `bb0530a` Gen 10 multi-object V3 forward is left native (fail-safe); older bases get the Wave-7D forward.
+    assert rep.patched_mid_corr_v3 + rep.skipped_mid_corr_v3_gen10 == 1
 
     prompt = (torch.rand(2, 1, 64, 64) > 0.7).float()
     x_mid = torch.randn(2, 4, 4, 4, 64)
@@ -331,6 +341,45 @@ def test_q2_mid_corr_v3_a077ac9_contract_chimera_cpu() -> None:
     for k in ("delta_x", "occ_logit_mid", "salience_map", "dist_margin", "conf"):
         assert ref[k] is not None and out[k] is not None, k
         assert torch.allclose(out[k].float(), ref[k].float(), atol=1e-5, rtol=0.0), k
+
+
+def test_q2_mid_corr_v3_gen10_left_native_and_k2_parity_cpu() -> None:
+    """`bb0530a`: the Gen 10 multi-object V3 forward must stay native (exact K=1 and K=2 parity, new kwargs OK)."""
+    import copy
+    import inspect
+
+    from second_opt.vos.models import MidTrunkDualCorrBlockV3, build_vos_model
+
+    from gb300_speedup_lab.gen7b_kernels.mfbank_corr_q2_wave7 import patch_mfbank_corr_q2_wave7
+
+    if "valid_objects" not in inspect.signature(MidTrunkDualCorrBlockV3.forward).parameters:
+        pytest.skip("pre-Gen-10 upstream base")
+    torch.manual_seed(0)
+    m_ref = build_vos_model(
+        "debug_corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_chimera",
+        t_len=4, img_size=64, hyena_backend="pytorch", grad_checkpoint=False,
+    )
+    with torch.no_grad():
+        for p in m_ref.parameters():
+            if p.abs().max().item() == 0.0:
+                p.normal_(0.0, 0.02)
+    m_q2 = copy.deepcopy(m_ref)
+    rep = patch_mfbank_corr_q2_wave7(m_q2, patch_mf_bank=True, compile_corr_in=False, compile_mid_corr=False)
+    assert rep.skipped_mid_corr_v3_gen10 == 1 and rep.patched_mid_corr_v3 == 0
+    assert "forward" not in m_q2.mid_corr_block.__dict__
+    # Idempotent re-patch keeps it native.
+    rep2 = patch_mfbank_corr_q2_wave7(m_q2, patch_mf_bank=True, compile_corr_in=False, compile_mid_corr=False)
+    assert rep2.skipped_mid_corr_v3_gen10 == 1 and "forward" not in m_q2.mid_corr_block.__dict__
+    x_mid = torch.randn(2, 4, 4, 4, 64)
+    for K in (1, 2):
+        prompt = (torch.rand(2, K, 64, 64) > 0.7).float()
+        valid = torch.ones(2, K, dtype=torch.bool)
+        ref = m_ref.mid_corr_block(x_mid, prompt, valid_objects=valid)
+        out = m_q2.mid_corr_block(x_mid, prompt, valid_objects=valid)
+        assert set(out) == set(ref)
+        for k, v in ref.items():
+            if isinstance(v, torch.Tensor):
+                assert torch.allclose(out[k].float(), v.float(), atol=1e-5, rtol=0.0), (K, k)
 
 
 # -----------------------------------------------------------------------------

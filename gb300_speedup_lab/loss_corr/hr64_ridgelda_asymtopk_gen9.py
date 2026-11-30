@@ -2047,7 +2047,13 @@ def forward_fa3d_asymkv_topk(
         k_base_cos, k_base_sin = attn._get_asym_kv_rope(thw, x_flat.device, stride=s, t_offset=0)
 
     v0_eff: torch.Tensor | None = None
-    if v0_resid is not None:
+    build_v0 = getattr(attn, "build_v0_asym_topk", None)
+    v0_mode = getattr(attn, "asym_kv_v0_resid_mode", None)
+    if v0_resid is not None and callable(build_v0) and v0_mode is not None:
+        # `bb0530a` Gen 10: Top-K tokens take their `s×s` parent's `v0` (`parent_gather`), the exact full-res
+        # token (`exact_gather`), or no residual at all (`off`), exactly as upstream `FlashAttention3D.forward`.
+        v0_eff = build_v0(v0_resid, topk_idx, B, thw, R, stride=s, mode=v0_mode)
+    elif v0_resid is not None:
         L_v0 = int(v0_resid.shape[1])
         if L_v0 in (L_kv, L_base):
             v0_eff = v0_resid
@@ -2056,6 +2062,8 @@ def forward_fa3d_asymkv_topk(
             v0_eff = asymkv_topk_pool_gather(
                 v0_flat, topk_idx, thw, n_prefix_tokens=R, stride=s, unique_indices=True
             ).view(B, L_kv, attn.n_kv_heads, attn.head_dim)
+        else:
+            raise ValueError(f"AsymKV-TopK v0_resid length {L_v0} matches none of L_kv={L_kv}, L_base={L_base}, L_q={L_q}")
 
     causal_flag = (attn.is_causal if is_causal is None else bool(is_causal)) and (attn_mask is None) and (L_q == L_kv)
 

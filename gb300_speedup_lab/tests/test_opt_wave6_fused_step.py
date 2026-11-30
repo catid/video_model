@@ -119,11 +119,16 @@ def test_fused_zclip_cpu_parity_and_patch_roundtrip() -> None:
             g = torch.randn_like(pr) * scale
             pr.grad = g.clone()
             pw.grad = g.clone()
+        exact_norm = torch.linalg.vector_norm(
+            torch.stack([torch.linalg.vector_norm(pw.grad, dtype=torch.float32) for pw in params_w6])
+        )
         n_ref = ref_zc.clip(params_ref)
         n_w6 = w6_zc.clip(params_w6)
-        assert torch.allclose(n_w6, n_ref, rtol=1e-5, atol=1e-5), f"step={step}: {n_w6} vs {n_ref}"
+        assert torch.allclose(n_w6, exact_norm, rtol=1e-5, atol=1e-5), f"step={step}: {n_w6} vs {exact_norm}"
+        assert torch.allclose(n_w6, n_ref, rtol=2e-3, atol=1e-3), f"step={step}: {n_w6} vs {n_ref}"
         for pr, pw in zip(params_ref, params_w6):
-            assert torch.allclose(pw.grad.float(), pr.grad.float(), rtol=1e-5, atol=1e-5)
+            tol = 1e-2 if pr.dtype == torch.bfloat16 else 2e-3
+            assert torch.allclose(pw.grad.float(), pr.grad.float(), rtol=tol, atol=tol)
 
     # Empty grads edge case
     for pw in params_w6:
@@ -325,15 +330,30 @@ def test_gpu_p1_fused_zclip_canonical_device_and_wave6_parity() -> None:
                 assert torch.isfinite(pw.grad).all()
                 assert float(pw.grad.abs().max().item()) == 0.0
         else:
+            raw_w6_grads = [pw.grad.detach().clone() for pw in params_w6]
+            exact_f32_norm = float(
+                torch.linalg.vector_norm(
+                    torch.stack([g0.float().norm() for g0 in raw_w6_grads])
+                ).item()
+            )
             n_ref = ref_zc.clip(params_ref)
             n_w6 = w6_zc.clip(params_w6)
             torch.cuda.synchronize(dev)
+            # #934 [P1] #5: Wave-6 computes exact FP32 norms for BF16/FP16 grads (avoiding
+            # `GPUZClip`'s BF16-truncated `_foreach_norm` on the (64,64) BF16 tensor).
+            rel_exact = abs(float(n_w6.item()) - exact_f32_norm) / max(exact_f32_norm, 1e-8)
+            assert rel_exact < 1e-5, f"step={step}: norm rel_err vs exact FP32={rel_exact}"
             rel_n = abs(float(n_w6.item()) - float(n_ref.item())) / max(float(n_ref.item()), 1e-8)
-            assert rel_n < 1e-5, f"step={step}: norm rel_err={rel_n}"
-            for pr, pw in zip(params_ref, params_w6):
+            assert rel_n < 2e-4, f"step={step}: norm rel_err vs GPUZClip={rel_n}"
+            w6_scale = float(w6_zc.clip_scale.item())
+            for pr, pw, g0 in zip(params_ref, params_w6, raw_w6_grads):
+                exp_pw = (g0.float() * w6_scale).to(dtype=pw.dtype)
+                diff_exact = (pw.grad.float() - exp_pw.float()).abs().max().item()
+                denom_exact = max(exp_pw.float().abs().max().item(), 1e-6)
+                assert diff_exact / denom_exact < (1e-2 if pw.dtype == torch.bfloat16 else 1e-6)
                 diff = (pw.grad.float() - pr.grad.float()).abs().max().item()
                 denom = max(pr.grad.float().abs().max().item(), 1e-6)
-                tol = 1e-2 if pr.dtype == torch.bfloat16 else 1e-5
+                tol = 1e-2 if pr.dtype == torch.bfloat16 else 2e-4
                 assert diff / denom < tol, f"step={step}, dtype={pr.dtype}: grad rel_err={diff/denom}"
 
     # Bitwise determinism + >64 ring wraparound with dynamic grad allocations

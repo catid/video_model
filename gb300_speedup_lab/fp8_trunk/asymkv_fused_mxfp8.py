@@ -2612,7 +2612,7 @@ def patch_asymkv_fused_mxfp8(
     """
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod  # no eager getattr (DDP-safe)
 
     eff_min_hw = max(2, int(min_hw))
     mixers_patched = 0
@@ -2663,7 +2663,7 @@ def unpatch_asymkv_fused_mxfp8(model: nn.Module) -> dict[str, int]:
     """Restore patched `FusedAsymKVHybridBlock` & `FusedAsymKVFlashAttention3D` back to prior classes."""
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod  # no eager getattr (DDP-safe)
 
     blocks_restored = 0
     mixers_restored = 0

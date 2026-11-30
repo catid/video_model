@@ -1678,6 +1678,15 @@ def _gen9_exec_nvfp4_mlp_single_load_delayed(
     )
 
 
+def _gen9_s2_sr_seed_tail() -> tuple[int, ...]:
+    """Upstream ``bb0530a`` appended a runtime ``sr_seed`` (+ ``SR_COL: constexpr = False``) to
+    ``_rmsnorm_nvfp4_single_load_128x128_kernel``.  Gen 9 keeps its RTN column operand (SR_COL default False), so
+    pass seed 0 when the installed kernel expects it; older upstream kernels get no extra argument."""
+    k = getattr(_so_nv4m, "_rmsnorm_nvfp4_single_load_128x128_kernel", None)
+    names = getattr(k, "arg_names", ()) or ()
+    return (0,) if "sr_seed" in names else ()
+
+
 def _gen9_exec_nvfp4_mlp_rmsnorm_w6(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -1750,7 +1759,7 @@ def _gen9_exec_nvfp4_mlp_rmsnorm_w6(
             x_sum_buf, rstd_buf, wc, q64_mat, s_global_row, s_global_col,
             q_row_u16, s_row_u32, q_col_u16, s_col_u32,
             R, R_pad, D, num_c_atoms, num_r_atoms,
-        )
+        ) + _gen9_s2_sr_seed_tail()
         s2_kw = {
             "USE_RHT": bool(use_rht),
             "USE_PTX": use_ptx,
@@ -1836,7 +1845,7 @@ def _gen9_exec_nvfp4_rmsnorm_stage2_from_xsum(
             x_sum, rstd, wc, q64_mat, s_global_row, s_global_col,
             q_row_u16, s_row_u32, q_col_u16, s_col_u32,
             R, R_pad, D, num_c_atoms, num_r_atoms,
-        )
+        ) + _gen9_s2_sr_seed_tail()
         s2_kw = {
             "USE_RHT": bool(use_rht),
             "USE_PTX": use_ptx,

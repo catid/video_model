@@ -128,6 +128,105 @@ def _bilinear_keep_dtype(
 
 
 # =============================================================================
+# 1b. Gen 10A/10B (`bb0530a`) Signature-Compat Helpers (shared by all lab stem/decoder shims)
+# =============================================================================
+#
+# `bb0530a` widened `HighResBoundaryStem.forward` (`id_emb_s4/valid_objects/id_gamma_s4` + K-object prompt
+# union), `SimpleFPNSkipDecoder.forward` (K-object / `is_mo`, `q8_state/q8_readout_fn`, `valid_objects`,
+# `id_emb_dec`, `mid_readout_k`, `s8_write_scale`, `s8_qual_ok`, `s8_recmem`, hoisted s2 skip/sobel,
+# `agg_logits`) and `SobelBoundaryConvexUpsample2x.forward` (`repeat_k/batch_size/num_frames` Sobel hoist).
+# `CorrHyena4DV3` ALWAYS passes the new kwargs, so every lab shim must accept them (#805 pure-lossless policy):
+#   - neutral (legacy K=1) inputs keep the fast path, mirroring upstream's new preprocessing bit-exactly;
+#   - every feature not re-implemented here delegates to the UNPATCHED upstream class forward
+#     (`type(self).forward`), never silently dropped.
+
+# Decoder kwargs added in `bb0530a` (all default `None`).
+GEN10_DECODER_NEW_KWARGS: tuple[str, ...] = (
+    "q8_state",
+    "q8_readout_fn",
+    "valid_objects",
+    "id_emb_dec",
+    "mid_readout_k",
+    "s8_write_scale",
+    "s8_qual_ok",
+)
+
+
+def gen10_prompt_union(prompt_mask: torch.Tensor, valid_objects: torch.Tensor | None) -> torch.Tensor:
+    """Bit-exact mirror of upstream `bb0530a` stem/patch-embed prompt preprocessing (`valid` mask + K amax union)."""
+    K_pm = int(prompt_mask.shape[1])
+    if K_pm > 1 or valid_objects is not None:
+        v_mask = (
+            valid_objects.to(device=prompt_mask.device, dtype=prompt_mask.dtype)[:, :, None, None]
+            if valid_objects is not None
+            else None
+        )
+        pm_masked = (prompt_mask * v_mask) if v_mask is not None else prompt_mask
+        return pm_masked.amax(dim=1, keepdim=True)
+    return prompt_mask
+
+
+def gen10_decoder_num_objects(prompt_mask: torch.Tensor | None) -> int:
+    """Upstream `SimpleFPNSkipDecoder.forward` K inference (`prompt_mask.shape[1]` when 4-D, else 1)."""
+    return int(prompt_mask.shape[1]) if (prompt_mask is not None and prompt_mask.ndim == 4) else 1
+
+
+def gen10_decoder_needs_upstream(
+    dec: Any,
+    prompt_mask: torch.Tensor | None,
+    q8_state: Any = None,
+    q8_readout_fn: Any = None,
+) -> bool:
+    """True when the Gen 10 decoder call uses a feature the legacy lab fast paths do not re-implement.
+
+    Under the complement (K=1, no `use_multi_obj_idbank`, no `s8_recmem`, q8 readout inactive) upstream
+    provably ignores `valid_objects / id_emb_dec / mid_readout_k / s8_write_scale / s8_qual_ok` and takes the
+    pre-`bb0530a` K=1 path (`is_mo=False`, `BK=B`, no hoisting, no `agg_logits`).
+    """
+    return bool(
+        gen10_decoder_num_objects(prompt_mask) > 1
+        or getattr(dec, "use_multi_obj_idbank", False)
+        or getattr(dec, "s8_recmem", None) is not None
+        or getattr(dec, "mo_id_film", None) is not None
+        or getattr(dec, "mo_mid_to_dec", None) is not None
+        or (q8_state is not None and q8_readout_fn is not None)
+    )
+
+
+def gen10_sobel_hoists(
+    f2: torch.Tensor,
+    frames_rgb: torch.Tensor | None,
+    repeat_k: int,
+    batch_size: int | None,
+    num_frames: int | None,
+) -> bool:
+    """Bit-exact mirror of upstream `SobelBoundaryConvexUpsample2x.forward` `hoist_k` predicate."""
+    return bool(
+        repeat_k > 1
+        and frames_rgb is not None
+        and batch_size is not None
+        and num_frames is not None
+        and frames_rgb.shape[0] == batch_size
+        and int(f2.shape[0]) == batch_size * repeat_k * num_frames
+    )
+
+
+def gen10_upstream_decoder_forward(dec: Any, taps: Any, f_s2: Any, f_s4: Any, out_hw: Any, **kwargs: Any) -> Any:
+    """Delegate to the UNPATCHED upstream class `SimpleFPNSkipDecoder.forward` with the full kwarg set."""
+    return type(dec).forward(dec, taps, f_s2, f_s4, out_hw, **kwargs)
+
+
+def gen10_fn_accepts_kw(fn: Any, name: str) -> bool:
+    import inspect
+
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+# =============================================================================
 # 2. Exact PyTorch Reference for Fused Sobel Convex Upsample 2x (FP64-safe)
 # =============================================================================
 
@@ -908,8 +1007,22 @@ def _wave5_zero_copy_p4_stem_forward(
     self: Any,
     frames: torch.Tensor,
     prompt_mask: torch.Tensor,
+    *,
+    id_emb_s4: torch.Tensor | None = None,
+    valid_objects: torch.Tensor | None = None,
+    id_gamma_s4: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Zero-copy `HighResBoundaryStem.forward` eliminating `268 MiB` `p4_pad` zero allocation."""
+    """Zero-copy `HighResBoundaryStem.forward` eliminating `268 MiB` `p4_pad` zero allocation.
+
+    `bb0530a` compat: accepts the full Gen 10 signature. `valid_objects` masking + K-object amax prompt union
+    are mirrored bit-exactly (`gen10_prompt_union`); the `id_emb_s4` MultiObjIDBank injection is delegated to
+    the unpatched upstream class forward.
+    """
+    if id_emb_s4 is not None:
+        return type(self).forward(
+            self, frames, prompt_mask, id_emb_s4=id_emb_s4, valid_objects=valid_objects, id_gamma_s4=id_gamma_s4
+        )
+    prompt_mask = gen10_prompt_union(prompt_mask, valid_objects)
     B, T, C, H, W = frames.shape
     x = frames.reshape(B * T, C, H, W)
     if getattr(self, "_channels_last_input", False):
@@ -1139,16 +1252,32 @@ def _wave5_sobel_convex_upsample_forward(
     *,
     logits_s2_bias: torch.Tensor | None = None,
     return_sobel_mag: bool = False,
+    repeat_k: int = 1,
+    batch_size: int | None = None,
+    num_frames: int | None = None,
 ) -> Any:
-    """Fused Wave-5 `SobelBoundaryConvexUpsample2x.forward` (zero-cat `weight_net` + 1x `1x1` conv + Triton 3.9)."""
+    """Fused Wave-5 `SobelBoundaryConvexUpsample2x.forward` (zero-cat `weight_net` + 1x `1x1` conv + Triton 3.9).
+
+    `bb0530a` compat: accepts `repeat_k/batch_size/num_frames`; the K>1 hoisted-Sobel path (`hoist_k`) is
+    delegated to the unpatched upstream class forward (non-hoisted calls are semantically identical to legacy).
+    """
     # `a077ac9` compat: `fast_v2` merges `weight_head`+`edge_head` into `we_head` -> upstream class forward.
     if (
         getattr(self, "fast_v2", False)
         or getattr(self, "weight_head", None) is None
         or getattr(self, "edge_head", None) is None
+        or gen10_sobel_hoists(f2, frames_rgb, repeat_k, batch_size, num_frames)
     ):
         return type(self).forward(
-            self, f2, out_hw, frames_rgb, logits_s2_bias=logits_s2_bias, return_sobel_mag=return_sobel_mag
+            self,
+            f2,
+            out_hw,
+            frames_rgb,
+            logits_s2_bias=logits_s2_bias,
+            return_sobel_mag=return_sobel_mag,
+            repeat_k=repeat_k,
+            batch_size=batch_size,
+            num_frames=num_frames,
         )
     N, _, H2, W2 = f2.shape
     s = int(self.scale)
@@ -1254,8 +1383,15 @@ def _wave5_bf16_simple_fpn_decoder_forward(
     mid_dist_margin: torch.Tensor | None = None,
     slot_bias_s4: torch.Tensor | None = None,
     slot_fn_s4: Any | None = None,
+    q8_state: torch.Tensor | None = None,
+    q8_readout_fn: Any | None = None,
     aux0_override: torch.Tensor | None = None,
     return_feats: bool = False,
+    valid_objects: torch.Tensor | None = None,
+    id_emb_dec: torch.Tensor | None = None,
+    mid_readout_k: torch.Tensor | None = None,
+    s8_write_scale: torch.Tensor | None = None,
+    s8_qual_ok: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Pure-BF16 `SimpleFPNSkipDecoder.forward` avoiding autocast FP32 promotion on `F.interpolate`.
 
@@ -1264,12 +1400,17 @@ def _wave5_bf16_simple_fpn_decoder_forward(
 
     `a077ac9` compat: accepts `mid_dist_margin` (only consumed upstream under `use_occ_head_v2`) and
     defers to the upstream class forward whenever a post-`a077ac9` decoder feature is enabled.
+
+    `bb0530a` compat: accepts the full Gen 10 signature and defers to the upstream class forward (with ALL
+    kwargs) whenever K>1 / `use_multi_obj_idbank` / `s8_recmem` / an active q8 readout is in play. Otherwise
+    the Gen 10 kwargs are provably unused upstream (K=1 legacy path) and the fast path is bit-exact.
     """
     from second_opt.vos.models import SobelBoundaryConvexUpsample2x
 
-    if _a077_decoder_uses_new_features(self):
-        extra: dict[str, Any] = {"mid_dist_margin": mid_dist_margin} if mid_dist_margin is not None else {}
-        return type(self).forward(
+    if _a077_decoder_uses_new_features(self) or gen10_decoder_needs_upstream(
+        self, prompt_mask, q8_state, q8_readout_fn
+    ):
+        return gen10_upstream_decoder_forward(
             self,
             taps,
             f_s2,
@@ -1280,11 +1421,18 @@ def _wave5_bf16_simple_fpn_decoder_forward(
             frames_rgb=frames_rgb,
             u_flow_s16=u_flow_s16,
             occ_stats=occ_stats,
+            mid_dist_margin=mid_dist_margin,
             slot_bias_s4=slot_bias_s4,
             slot_fn_s4=slot_fn_s4,
+            q8_state=q8_state,
+            q8_readout_fn=q8_readout_fn,
             aux0_override=aux0_override,
             return_feats=return_feats,
-            **extra,
+            valid_objects=valid_objects,
+            id_emb_dec=id_emb_dec,
+            mid_readout_k=mid_readout_k,
+            s8_write_scale=s8_write_scale,
+            s8_qual_ok=s8_qual_ok,
         )
 
     B, T, Hp, Wp, _ = taps[-1].shape

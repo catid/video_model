@@ -2047,7 +2047,9 @@ def test_gen8b_ddp_nocg_presets_on_1716a62_ptrbank_ps4x_real_data() -> None:
     assert handle.meta["ptr_distractor_mfbank_wave8"]["patched_native_ptr_banks"] == 1
     assert handle.meta["ptr_distractor_mfbank_wave8"]["added_params"] == 0
     assert handle.meta["mfbank_corr_q2_wave7"]["patched_mf_bank"] == 1
-    assert handle.meta["mfbank_corr_q2_wave7"]["patched_mid_corr_v3"] == 1
+    q2_meta = handle.meta["mfbank_corr_q2_wave7"]
+    # `bb0530a` Gen 10 multi-object V3 mid-corr forward stays native (fail-safe skip).
+    assert q2_meta["patched_mid_corr_v3"] + q2_meta.get("skipped_mid_corr_v3_gen10", 0) == 1
     assert handle.meta["wave7_q1_nvfp4_qkv"]["q1_nvfp4_blocks"] == 6
     assert handle.meta["native_crossblock_l2_enabled"] is True
 

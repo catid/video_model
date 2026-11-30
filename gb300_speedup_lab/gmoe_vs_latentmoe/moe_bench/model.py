@@ -44,6 +44,7 @@ class ModelConfig:
     gmoe_forward_scale: bool = True
     gmoe_norm_mode: str = "global"   # global (paper) | per_group (diagnostic)
     gmoe_norm_affine: bool = True    # learnable inner-RMSNorm gain (paper unspecified); False = frozen gamma=1
+    gmoe_router_input: str = "proj"  # proj (paper: routers read z~_g) | x (diagnostic: sqrt(G)*RMSNorm(x_g))
     init_std: float = 0.02
     tie_embeddings: bool = False
     shared_gate: bool = False
@@ -124,7 +125,7 @@ def build_ffn(cfg: ModelConfig, layer: int) -> nn.Module:
     if cfg.moe == "gmoe":
         return GroupedMoE(cfg.d_model, cfg.groups, cfg.num_experts, aux_coef_base=cfg.aux_coef,
                           forward_scale=cfg.gmoe_forward_scale, norm_mode=cfg.gmoe_norm_mode,
-                          norm_affine=cfg.gmoe_norm_affine, **common)
+                          norm_affine=cfg.gmoe_norm_affine, router_input=cfg.gmoe_router_input, **common)
     raise ValueError(cfg.moe)
 
 

@@ -1193,3 +1193,31 @@ def test_gb300_grad_accum_per_call_weight_overrides_no_version_error(compile_cor
         assert torch.equal(tot_q, tot_q2)
         for g1, g2 in zip(grads_q, grads_q2):
             assert torch.equal(g1, g2)
+
+
+def test_loss_patchers_reject_gen10_multi_obj_criterion_cpu() -> None:
+    """`bb0530a`: single-object loss wrappers must refuse the native K>1 `VOSMultiObjLossQ4` (no silent term drop)."""
+    import torch.nn as _nn
+
+    lkq4 = pytest.importorskip("second_opt.vos.loss_kernels_q4")
+    if not hasattr(lkq4, "VOSMultiObjLossQ4"):
+        pytest.skip("pre-Gen-10 upstream base")
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_gen9_v2 import patch_vos_loss_gen9_v2
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import patch_vos_loss_q4_wave7
+    from gb300_speedup_lab.loss_corr.fused_vos_loss_v2 import patch_vos_loss_v2
+
+    mo = lkq4.VOSMultiObjLossQ4.__new__(lkq4.VOSMultiObjLossQ4)
+    _nn.Module.__init__(mo)
+
+    class _Wrap(_nn.Module):
+        def __init__(self, base: _nn.Module) -> None:
+            super().__init__()
+            self.base_criterion = base
+
+    for crit in (mo, _Wrap(mo)):
+        with pytest.raises(NotImplementedError, match="VOSMultiObjLossQ4"):
+            patch_vos_loss_q4_wave7(crit)
+        with pytest.raises(NotImplementedError, match="VOSMultiObjLossQ4"):
+            patch_vos_loss_gen9_v2(crit)
+        with pytest.raises(NotImplementedError, match="VOSMultiObjLossQ4"):
+            patch_vos_loss_v2(crit)

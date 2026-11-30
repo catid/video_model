@@ -7133,7 +7133,7 @@ def patch_trunk_crossblock_l2_q1(
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod  # no eager getattr (DDP-safe)
 
     # Optional §5.1 block[7] MLP gate (`nvfp4_skip_last_n == 0`)
     block7_mlp_gated = 0
@@ -7401,7 +7401,7 @@ def unpatch_trunk_crossblock_l2_q1(model: nn.Module) -> dict[str, int]:
     """Cleanly restore all Wave 7A blocks & mixers to their exact pre-patch classes/methods and drop transient buffers."""
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod  # no eager getattr (DDP-safe)
 
     blocks_restored = 0
     mixers_restored = 0

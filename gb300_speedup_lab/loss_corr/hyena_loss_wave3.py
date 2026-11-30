@@ -2666,6 +2666,10 @@ def patch_vos_loss_v2_wave3(
     device: torch.device | str | None = None,
 ) -> FastVOSLossV2Wave3:
     """Drop-in Wave-3 upgrade from `VOSLoss`, `FusedVOSLossV2`, or `CompilableVOSLoss` to `FastVOSLossV2Wave3`."""
+    # bb0530a Gen 10: refuse the native K>1 `VOSMultiObjLossQ4` (single-object wrapper would silently drop terms).
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import reject_multi_obj_criterion
+
+    reject_multi_obj_criterion(criterion, "patch_vos_loss_v2_wave3")
     if isinstance(criterion, FastVOSLossV2Wave3):
         if lovasz_mode is not None:
             criterion.lovasz_mode = str(lovasz_mode)

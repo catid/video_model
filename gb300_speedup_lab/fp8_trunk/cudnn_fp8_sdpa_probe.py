@@ -42,7 +42,7 @@ import torch.nn.functional as F
 from second_opt.vos.attention_3d import FlashAttention3D
 from second_opt.vos.fp8_linear import FP8Linear
 
-from .fa3d_fused_prep import FusedPrepFlashAttention3D, patch_fa3d_fused_prep
+from .fa3d_fused_prep import FusedPrepFlashAttention3D, patch_fa3d_fused_prep  # noqa: F401 (re-export compat)
 from .fused_relu2_mxfp8 import _resolve_cuda_compute_dtype
 
 try:
@@ -275,6 +275,34 @@ def _get_thread_handle(device: torch.device) -> ctypes.c_void_p:
     return handle
 
 
+# Declared byte alignment of cuDNN tensor descriptors. Dense Q/K/V/O/dO/stats/dQ/dK/dV buffers are fresh
+# PyTorch allocations (>= 256 B aligned) so they honestly satisfy 16 B. Scalar `(1,1,1,1)` FP32 descale /
+# scale / amax operands are bound at 4 B granularity (`base + 0/4/8/12` inside packed `[3]`/`[4]` FP32
+# vectors shared with `fa3d_fused_fp8_sdpa.py`) and as by-value host `ctypes.c_float`, so their
+# descriptors declare their TRUE 4 B alignment (#935 P2: never promise 16 B for a pointer at offset 4/8/12).
+_TENSOR_ALIGN: int = 16
+_SCALAR_ALIGN: int = 4
+
+
+def _destroy_descs(descs: list[Any]) -> None:
+    """Best-effort reverse-order destruction of host cuDNN descriptors (never raises)."""
+    if _LIB_GRAPH is None:
+        return
+    for d in reversed(descs):
+        try:
+            if d is not None and (d.value if isinstance(d, ctypes.c_void_p) else d):
+                _LIB_GRAPH.cudnnBackendDestroyDescriptor(d)
+        except Exception:  # pragma: no cover - cleanup must never mask the original error
+            pass
+
+
+def _new_desc(kind: int, tag: str) -> ctypes.c_void_p:
+    """Create one backend descriptor; on a failed create nothing is owned."""
+    d = ctypes.c_void_p()
+    _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(kind, ctypes.byref(d)), tag)
+    return d
+
+
 def _mk_tensor(
     uid: int,
     dtype: int,
@@ -283,40 +311,54 @@ def _mk_tensor(
     *,
     virtual: bool = False,
     by_val: bool = False,
+    alignment: int = _TENSOR_ALIGN,
 ) -> ctypes.c_void_p:
-    c_vp, c_i, c_i64, c_b = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_bool
-    d = c_vp()
-    _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_TENSOR, ctypes.byref(d)), f"t{uid}")
-    _u, _dt, _al = c_i64(uid), c_i(dtype), c_i64(16)
-    _dm = (c_i64 * len(dims))(*dims)
-    _st = (c_i64 * len(strides))(*strides)
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 906, _T_INT64, 1, ctypes.byref(_u)), "uid")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 901, _T_DTYPE, 1, ctypes.byref(_dt)), "dt")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 900, _T_INT64, 1, ctypes.byref(_al)), "al")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 902, _T_INT64, len(dims), _dm), "dm")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 903, _T_INT64, len(strides), _st), "st")
-    if virtual:
-        _v = c_b(True)
-        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 907, _T_BOOL, 1, ctypes.byref(_v)), "virt")
-    if by_val:
-        _v = c_b(True)
-        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 908, _T_BOOL, 1, ctypes.byref(_v)), "bv")
-    _chk(_LIB_GRAPH.cudnnBackendFinalize(d), f"fin t{uid}")
+    c_i, c_i64, c_b = ctypes.c_int, ctypes.c_int64, ctypes.c_bool
+    d = _new_desc(_D_TENSOR, f"t{uid}")
+    try:
+        _u, _dt, _al = c_i64(uid), c_i(dtype), c_i64(int(alignment))
+        _dm = (c_i64 * len(dims))(*dims)
+        _st = (c_i64 * len(strides))(*strides)
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 906, _T_INT64, 1, ctypes.byref(_u)), "uid")
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 901, _T_DTYPE, 1, ctypes.byref(_dt)), "dt")
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 900, _T_INT64, 1, ctypes.byref(_al)), "al")
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 902, _T_INT64, len(dims), _dm), "dm")
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 903, _T_INT64, len(strides), _st), "st")
+        if virtual:
+            _v = c_b(True)
+            _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 907, _T_BOOL, 1, ctypes.byref(_v)), "virt")
+        if by_val:
+            _v = c_b(True)
+            _chk(_LIB_GRAPH.cudnnBackendSetAttribute(d, 908, _T_BOOL, 1, ctypes.byref(_v)), "bv")
+        _chk(_LIB_GRAPH.cudnnBackendFinalize(d), f"fin t{uid}")
+    except BaseException:
+        _destroy_descs([d])
+        raise
     return d
 
 
+def _mk_scalar(uid: int, *, by_val: bool = False) -> ctypes.c_void_p:
+    """FP32 `(1,1,1,1)` scalar operand descriptor declaring its true 4 B alignment."""
+    return _mk_tensor(uid, _DT_FLOAT, (1, 1, 1, 1), (1, 1, 1, 1), by_val=by_val, alignment=_SCALAR_ALIGN)
+
+
 def _mk_mm(a: ctypes.c_void_p, b: ctypes.c_void_p, c: ctypes.c_void_p) -> tuple[ctypes.c_void_p, list[ctypes.c_void_p]]:
-    c_vp, c_i = ctypes.c_void_p, ctypes.c_int
-    mm = c_vp()
-    _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_MM, ctypes.byref(mm)), "mm")
-    _dt = c_i(_DT_FLOAT)
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(mm, 1500, _T_DTYPE, 1, ctypes.byref(_dt)), "mm dt")
-    _chk(_LIB_GRAPH.cudnnBackendFinalize(mm), "mm fin")
-    op = c_vp()
-    _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_OP_MM, ctypes.byref(op)), "op_mm")
-    for attr, desc in ((1520, a), (1521, b), (1522, c), (1523, mm)):
-        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, attr, _T_DESC, 1, ctypes.byref(desc)), f"mm {attr}")
-    _chk(_LIB_GRAPH.cudnnBackendFinalize(op), "op_mm fin")
+    c_i = ctypes.c_int
+    made: list[ctypes.c_void_p] = []
+    try:
+        mm = _new_desc(_D_MM, "mm")
+        made.append(mm)
+        _dt = c_i(_DT_FLOAT)
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(mm, 1500, _T_DTYPE, 1, ctypes.byref(_dt)), "mm dt")
+        _chk(_LIB_GRAPH.cudnnBackendFinalize(mm), "mm fin")
+        op = _new_desc(_D_OP_MM, "op_mm")
+        made.append(op)
+        for attr, desc in ((1520, a), (1521, b), (1522, c), (1523, mm)):
+            _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, attr, _T_DESC, 1, ctypes.byref(desc)), f"mm {attr}")
+        _chk(_LIB_GRAPH.cudnnBackendFinalize(op), "op_mm fin")
+    except BaseException:
+        _destroy_descs(made)
+        raise
     return op, [mm, op]
 
 
@@ -326,109 +368,125 @@ def _mk_pw(
     y: ctypes.c_void_p,
     b: ctypes.c_void_p | None = None,
 ) -> tuple[ctypes.c_void_p, list[ctypes.c_void_p]]:
-    c_vp, c_i = ctypes.c_void_p, ctypes.c_int
-    pw = c_vp()
-    _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_PW, ctypes.byref(pw)), "pw")
-    _m, _dt = c_i(mode), c_i(_DT_FLOAT)
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(pw, 0, _T_PW_MODE, 1, ctypes.byref(_m)), "pw m")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(pw, 1, _T_DTYPE, 1, ctypes.byref(_dt)), "pw dt")
-    _chk(_LIB_GRAPH.cudnnBackendFinalize(pw), "pw fin")
-    op = c_vp()
-    _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_OP_PW, ctypes.byref(op)), "op_pw")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 750, _T_DESC, 1, ctypes.byref(pw)), "pw")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 751, _T_DESC, 1, ctypes.byref(x)), "x")
-    if b is not None:
-        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 752, _T_DESC, 1, ctypes.byref(b)), "b")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 753, _T_DESC, 1, ctypes.byref(y)), "y")
-    _chk(_LIB_GRAPH.cudnnBackendFinalize(op), "op_pw fin")
+    c_i = ctypes.c_int
+    made: list[ctypes.c_void_p] = []
+    try:
+        pw = _new_desc(_D_PW, "pw")
+        made.append(pw)
+        _m, _dt = c_i(mode), c_i(_DT_FLOAT)
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(pw, 0, _T_PW_MODE, 1, ctypes.byref(_m)), "pw m")
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(pw, 1, _T_DTYPE, 1, ctypes.byref(_dt)), "pw dt")
+        _chk(_LIB_GRAPH.cudnnBackendFinalize(pw), "pw fin")
+        op = _new_desc(_D_OP_PW, "op_pw")
+        made.append(op)
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 750, _T_DESC, 1, ctypes.byref(pw)), "pw")
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 751, _T_DESC, 1, ctypes.byref(x)), "x")
+        if b is not None:
+            _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 752, _T_DESC, 1, ctypes.byref(b)), "b")
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 753, _T_DESC, 1, ctypes.byref(y)), "y")
+        _chk(_LIB_GRAPH.cudnnBackendFinalize(op), "op_pw fin")
+    except BaseException:
+        _destroy_descs(made)
+        raise
     return op, [pw, op]
 
 
 def _mk_red(op_type: int, x: ctypes.c_void_p, y: ctypes.c_void_p) -> tuple[ctypes.c_void_p, list[ctypes.c_void_p]]:
-    c_vp, c_i = ctypes.c_void_p, ctypes.c_int
-    rd = c_vp()
-    _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_RED, ctypes.byref(rd)), "red")
-    _o, _dt = c_i(op_type), c_i(_DT_FLOAT)
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(rd, 1600, _T_RED_OP, 1, ctypes.byref(_o)), "red op")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(rd, 1601, _T_DTYPE, 1, ctypes.byref(_dt)), "red dt")
-    _chk(_LIB_GRAPH.cudnnBackendFinalize(rd), "red fin")
-    op = c_vp()
-    _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_OP_RED, ctypes.byref(op)), "op_red")
-    for attr, desc in ((1612, rd), (1610, x), (1611, y)):
-        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, attr, _T_DESC, 1, ctypes.byref(desc)), f"red {attr}")
-    _chk(_LIB_GRAPH.cudnnBackendFinalize(op), "op_red fin")
+    c_i = ctypes.c_int
+    made: list[ctypes.c_void_p] = []
+    try:
+        rd = _new_desc(_D_RED, "red")
+        made.append(rd)
+        _o, _dt = c_i(op_type), c_i(_DT_FLOAT)
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(rd, 1600, _T_RED_OP, 1, ctypes.byref(_o)), "red op")
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(rd, 1601, _T_DTYPE, 1, ctypes.byref(_dt)), "red dt")
+        _chk(_LIB_GRAPH.cudnnBackendFinalize(rd), "red fin")
+        op = _new_desc(_D_OP_RED, "op_red")
+        made.append(op)
+        for attr, desc in ((1612, rd), (1610, x), (1611, y)):
+            _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, attr, _T_DESC, 1, ctypes.byref(desc)), f"red {attr}")
+        _chk(_LIB_GRAPH.cudnnBackendFinalize(op), "op_red fin")
+    except BaseException:
+        _destroy_descs(made)
+        raise
     return op, [rd, op]
 
 
 def _mk_reshape(x: ctypes.c_void_p, y: ctypes.c_void_p) -> tuple[ctypes.c_void_p, list[ctypes.c_void_p]]:
-    op = ctypes.c_void_p()
-    _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_OP_RESHAPE, ctypes.byref(op)), "op_rsh")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 2200, _T_DESC, 1, ctypes.byref(x)), "rsh x")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 2201, _T_DESC, 1, ctypes.byref(y)), "rsh y")
-    _chk(_LIB_GRAPH.cudnnBackendFinalize(op), "op_rsh fin")
+    op = _new_desc(_D_OP_RESHAPE, "op_rsh")
+    try:
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 2200, _T_DESC, 1, ctypes.byref(x)), "rsh x")
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, 2201, _T_DESC, 1, ctypes.byref(y)), "rsh y")
+        _chk(_LIB_GRAPH.cudnnBackendFinalize(op), "op_rsh fin")
+    except BaseException:
+        _destroy_descs([op])
+        raise
     return op, [op]
 
 
 def _compile_first_valid_plan(
     handle: ctypes.c_void_p, ops: list[ctypes.c_void_p]
 ) -> tuple[ctypes.c_void_p, int, list[Any]]:
-    """Finalize graph + heuristic query and return the top-ranked valid execution plan + workspace size."""
+    """Finalize graph + heuristic query and return the top-ranked valid execution plan + workspace size.
+
+    Exception-safe: every descriptor created here is destroyed on ANY failure path; on success the
+    graph/heuristic/engine-config descriptors are returned for the caller's cache to own.
+    """
     c_vp, c_i, c_i64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
-    g = c_vp()
-    _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_GRAPH, ctypes.byref(g)), "g")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(g, 800, _T_HANDLE, 1, ctypes.byref(handle)), "gh")
-    op_arr = (c_vp * len(ops))(*ops)
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(g, 801, _T_DESC, len(ops), op_arr), "gops")
-    _chk(_LIB_GRAPH.cudnnBackendFinalize(g), "g fin")
+    owned: list[ctypes.c_void_p] = []
+    try:
+        g = _new_desc(_D_GRAPH, "g")
+        owned.append(g)
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(g, 800, _T_HANDLE, 1, ctypes.byref(handle)), "gh")
+        op_arr = (c_vp * len(ops))(*ops)
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(g, 801, _T_DESC, len(ops), op_arr), "gops")
+        _chk(_LIB_GRAPH.cudnnBackendFinalize(g), "g fin")
 
-    h = c_vp()
-    _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_HEUR, ctypes.byref(h)), "h")
-    _hm = c_i(_HEUR_MODE_A)
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(h, 201, _T_DESC, 1, ctypes.byref(g)), "hg")
-    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(h, 200, _T_HEUR, 1, ctypes.byref(_hm)), "hm")
-    _chk(_LIB_GRAPH.cudnnBackendFinalize(h), "h fin")
+        h = _new_desc(_D_HEUR, "h")
+        owned.append(h)
+        _hm = c_i(_HEUR_MODE_A)
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(h, 201, _T_DESC, 1, ctypes.byref(g)), "hg")
+        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(h, 200, _T_HEUR, 1, ctypes.byref(_hm)), "hm")
+        _chk(_LIB_GRAPH.cudnnBackendFinalize(h), "h fin")
 
-    cnt = c_i64(0)
-    _chk(_LIB_GRAPH.cudnnBackendGetAttribute(h, 202, _T_DESC, 0, ctypes.byref(cnt), None), "hcnt")
-    n = int(cnt.value)
-    if n == 0:
-        _LIB_GRAPH.cudnnBackendDestroyDescriptor(h)
-        _LIB_GRAPH.cudnnBackendDestroyDescriptor(g)
-        raise RuntimeError("cuDNN returned 0 heuristic engines for FP8 SDPA graph")
+        cnt = c_i64(0)
+        _chk(_LIB_GRAPH.cudnnBackendGetAttribute(h, 202, _T_DESC, 0, ctypes.byref(cnt), None), "hcnt")
+        n = int(cnt.value)
+        if n <= 0:
+            raise RuntimeError("cuDNN returned 0 heuristic engines for FP8 SDPA graph")
 
-    cfgs = (c_vp * n)()
-    cfg_list: list[ctypes.c_void_p] = []
-    for i in range(n):
-        ci = c_vp()
-        _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_ENGCFG, ctypes.byref(ci)), "ci")
-        cfgs[i] = ci
-        cfg_list.append(ci)
-    _chk(_LIB_GRAPH.cudnnBackendGetAttribute(h, 202, _T_DESC, n, ctypes.byref(cnt), cfgs), "hget")
+        cfgs = (c_vp * n)()
+        for i in range(n):
+            ci = _new_desc(_D_ENGCFG, "ci")
+            owned.append(ci)
+            cfgs[i] = ci
+        _chk(_LIB_GRAPH.cudnnBackendGetAttribute(h, 202, _T_DESC, n, ctypes.byref(cnt), cfgs), "hget")
 
-    last_err = "unknown"
-    for i in range(n):
-        p = c_vp()
-        ci = c_vp(cfgs[i])
-        _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_PLAN, ctypes.byref(p)), "p")
-        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(p, 400, _T_HANDLE, 1, ctypes.byref(handle)), "ph")
-        _chk(_LIB_GRAPH.cudnnBackendSetAttribute(p, 401, _T_DESC, 1, ctypes.byref(ci)), "pc")
-        st = _LIB_GRAPH.cudnnBackendFinalize(p)
-        if st == 0:
-            ws = c_i64(0)
-            ws_cnt = c_i64(0)
-            _chk(
-                _LIB_GRAPH.cudnnBackendGetAttribute(p, 402, _T_INT64, 1, ctypes.byref(ws_cnt), ctypes.byref(ws)),
-                "ws",
-            )
-            return p, int(ws.value), [g, h, *cfg_list]
-        last_err = _LIB_BASE.cudnnGetErrorString(st).decode("utf-8", "replace")
-        _LIB_GRAPH.cudnnBackendDestroyDescriptor(p)
-
-    for ci in cfg_list:
-        _LIB_GRAPH.cudnnBackendDestroyDescriptor(ci)
-    _LIB_GRAPH.cudnnBackendDestroyDescriptor(h)
-    _LIB_GRAPH.cudnnBackendDestroyDescriptor(g)
-    raise RuntimeError(f"All {n} cuDNN engine configs failed for FP8 SDPA: {last_err}")
+        last_err = "unknown"
+        for i in range(n):
+            ci = c_vp(cfgs[i])
+            p = _new_desc(_D_PLAN, "p")
+            try:
+                _chk(_LIB_GRAPH.cudnnBackendSetAttribute(p, 400, _T_HANDLE, 1, ctypes.byref(handle)), "ph")
+                _chk(_LIB_GRAPH.cudnnBackendSetAttribute(p, 401, _T_DESC, 1, ctypes.byref(ci)), "pc")
+                st = _LIB_GRAPH.cudnnBackendFinalize(p)
+                if st == 0:
+                    ws = c_i64(0)
+                    ws_cnt = c_i64(0)
+                    _chk(
+                        _LIB_GRAPH.cudnnBackendGetAttribute(p, 402, _T_INT64, 1, ctypes.byref(ws_cnt), ctypes.byref(ws)),
+                        "ws",
+                    )
+                    return p, int(ws.value), owned
+                last_err = _LIB_BASE.cudnnGetErrorString(st).decode("utf-8", "replace")
+            except BaseException:
+                _destroy_descs([p])
+                raise
+            _destroy_descs([p])
+        raise RuntimeError(f"All {n} cuDNN engine configs failed for FP8 SDPA: {last_err}")
+    except BaseException:
+        _destroy_descs(owned)
+        raise
 
 
 def _torch_to_cudnn_dtype(dtype: torch.dtype) -> int:
@@ -460,31 +518,44 @@ def _get_or_build_fwd_plan(
         cached = _FWD_PLAN_CACHE.get(key)
         if cached is not None:
             return cached[0], cached[1]
-        with torch.cuda.device(dev_idx):
-            s_stat = (H * Lq, Lq, 1, 1)
-            s_1 = (1, 1, 1, 1)
-            q_d = _mk_tensor(1, _DT_FP8_E4M3, (B, H, Lq, D), q_strides)
-            k_d = _mk_tensor(2, _DT_FP8_E4M3, (B, H, Lkv, D), k_strides)
-            v_d = _mk_tensor(3, _DT_FP8_E4M3, (B, H, Lkv, D), k_strides)
-            o_d = _mk_tensor(4, o_dt, (B, H, Lq, D), q_strides)
-            st_d = _mk_tensor(5, _DT_FLOAT, (B, H, Lq, 1), s_stat)
-            sc_d = _mk_tensor(6, _DT_FLOAT, (1, 1, 1, 1), s_1, by_val=True)
-            scs = [_mk_tensor(10 + i, _DT_FLOAT, (1, 1, 1, 1), s_1) for i in range(8)]
+        # Exception-safe ownership (#935 P2): every descriptor is recorded in `owned` the moment it is
+        # created and destroyed on ANY failure; ownership transfers to the cache only on success.
+        owned: list[ctypes.c_void_p] = []
+        built: list[tuple[ctypes.c_void_p, int, list[Any]]] = []
 
-            op = ctypes.c_void_p()
-            _chk(_LIB_GRAPH.cudnnBackendCreateDescriptor(_D_OP_SDPA_FWD, ctypes.byref(op)), "op_sdpa_fwd")
-            for attr, desc in (
-                (2800, q_d), (2801, k_d), (2802, v_d), (2803, o_d), (2804, st_d), (2805, sc_d),
-                (2822, scs[0]), (2823, scs[1]), (2824, scs[2]), (2825, scs[3]),
-                (2826, scs[4]), (2827, scs[5]), (2828, scs[6]), (2829, scs[7]),
-            ):
-                _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, attr, _T_DESC, 1, ctypes.byref(desc)), f"fwd {attr}")
-            _chk(_LIB_GRAPH.cudnnBackendFinalize(op), "fin op_sdpa_fwd")
+        def own(d: ctypes.c_void_p) -> ctypes.c_void_p:
+            owned.append(d)
+            return d
 
-            plan, ws_bytes, g_keep = _compile_first_valid_plan(handle, [op])
-            all_descs = [q_d, k_d, v_d, o_d, st_d, sc_d, *scs, op, *g_keep]
-            _FWD_PLAN_CACHE[key] = (plan, ws_bytes, all_descs)
-            return plan, ws_bytes
+        try:
+            with torch.cuda.device(dev_idx):
+                s_stat = (H * Lq, Lq, 1, 1)
+                q_d = own(_mk_tensor(1, _DT_FP8_E4M3, (B, H, Lq, D), q_strides))
+                k_d = own(_mk_tensor(2, _DT_FP8_E4M3, (B, H, Lkv, D), k_strides))
+                v_d = own(_mk_tensor(3, _DT_FP8_E4M3, (B, H, Lkv, D), k_strides))
+                o_d = own(_mk_tensor(4, o_dt, (B, H, Lq, D), q_strides))
+                st_d = own(_mk_tensor(5, _DT_FLOAT, (B, H, Lq, 1), s_stat))
+                sc_d = own(_mk_scalar(6, by_val=True))
+                scs = [own(_mk_scalar(10 + i)) for i in range(8)]
+
+                op = own(_new_desc(_D_OP_SDPA_FWD, "op_sdpa_fwd"))
+                for attr, desc in (
+                    (2800, q_d), (2801, k_d), (2802, v_d), (2803, o_d), (2804, st_d), (2805, sc_d),
+                    (2822, scs[0]), (2823, scs[1]), (2824, scs[2]), (2825, scs[3]),
+                    (2826, scs[4]), (2827, scs[5]), (2828, scs[6]), (2829, scs[7]),
+                ):
+                    _chk(_LIB_GRAPH.cudnnBackendSetAttribute(op, attr, _T_DESC, 1, ctypes.byref(desc)), f"fwd {attr}")
+                _chk(_LIB_GRAPH.cudnnBackendFinalize(op), "fin op_sdpa_fwd")
+
+                built.append(_compile_first_valid_plan(handle, [op]))
+            plan, ws_bytes, g_keep = built[0]
+            _FWD_PLAN_CACHE[key] = (plan, ws_bytes, [*owned, *g_keep])
+        except BaseException:
+            if built:  # plan compiled but context exit / cache insertion failed: plan first, then its graph descs
+                _destroy_descs([*built[0][2], built[0][0]])
+            _destroy_descs(owned)
+            raise
+        return plan, ws_bytes
 
 
 def _get_or_build_bwd_plan(
@@ -513,121 +584,131 @@ def _get_or_build_bwd_plan(
         s_ll = (H * Lq * Lkv, Lq * Lkv, Lkv, 1)
         s_ll_t = (H * Lq * Lkv, Lq * Lkv, 1, Lkv)
         s_stat = (H * Lq, Lq, 1, 1)
-        s_1 = (1, 1, 1, 1)
 
+        # Exception-safe ownership (#935 P2): `keep` records every descriptor at creation time and is
+        # destroyed on ANY failure below; ownership transfers to `_BWD_PLAN_CACHE` only on success.
         keep: list[ctypes.c_void_p] = []
         ops: list[ctypes.c_void_p] = []
+        built: list[tuple[ctypes.c_void_p, int, list[Any]]] = []
         uid_ctr = [100]
+
+        def own(d: ctypes.c_void_p) -> ctypes.c_void_p:
+            keep.append(d)
+            return d
 
         def v_t(dt: int, dims: tuple[int, ...], strs: tuple[int, ...]) -> ctypes.c_void_p:
             uid_ctr[0] += 1
-            t = _mk_tensor(uid_ctr[0], dt, dims, strs, virtual=True)
-            keep.append(t)
-            return t
+            return own(_mk_tensor(uid_ctr[0], dt, dims, strs, virtual=True))
 
         def add(pair: tuple[ctypes.c_void_p, list[ctypes.c_void_p]]) -> None:
             ops.append(pair[0])
             keep.extend(pair[1])
 
-        Q = _mk_tensor(1, _DT_FP8_E4M3, (B, H, Lq, D), q_strides)
-        K = _mk_tensor(2, _DT_FP8_E4M3, (B, H, Lkv, D), k_strides)
-        KT = _mk_tensor(3, _DT_FP8_E4M3, (B, H, D, Lkv), k_t_strides)
-        VT = _mk_tensor(4, _DT_FP8_E4M3, (B, H, D, Lkv), k_t_strides)
-        O = _mk_tensor(5, o_dt, (B, H, Lq, D), q_strides)
-        dO = _mk_tensor(6, _DT_FP8_E4M3, (B, H, Lq, D), q_strides)
-        stats = _mk_tensor(7, _DT_FLOAT, (B, H, Lq, 1), s_stat)
-        dQ = _mk_tensor(8, o_dt, (B, H, Lq, D), q_strides)
-        dK = _mk_tensor(9, o_dt, (B, H, Lkv, D), k_strides)
-        dV = _mk_tensor(10, o_dt, (B, H, Lkv, D), k_strides)
+        try:
+            Q = own(_mk_tensor(1, _DT_FP8_E4M3, (B, H, Lq, D), q_strides))
+            K = own(_mk_tensor(2, _DT_FP8_E4M3, (B, H, Lkv, D), k_strides))
+            KT = own(_mk_tensor(3, _DT_FP8_E4M3, (B, H, D, Lkv), k_t_strides))
+            VT = own(_mk_tensor(4, _DT_FP8_E4M3, (B, H, D, Lkv), k_t_strides))
+            O = own(_mk_tensor(5, o_dt, (B, H, Lq, D), q_strides))
+            dO = own(_mk_tensor(6, _DT_FP8_E4M3, (B, H, Lq, D), q_strides))
+            stats = own(_mk_tensor(7, _DT_FLOAT, (B, H, Lq, 1), s_stat))
+            dQ = own(_mk_tensor(8, o_dt, (B, H, Lq, D), q_strides))
+            dK = own(_mk_tensor(9, o_dt, (B, H, Lkv, D), k_strides))
+            dV = own(_mk_tensor(10, o_dt, (B, H, Lkv, D), k_strides))
 
-        attn_sc = _mk_tensor(20, _DT_FLOAT, (1, 1, 1, 1), s_1, by_val=True)
-        ts = {u: _mk_tensor(u, _DT_FLOAT, (1, 1, 1, 1), s_1) for u in (*range(21, 33), 40, 41, 42, 43)}
-        keep.extend([Q, K, KT, VT, O, dO, stats, dQ, dK, dV, attn_sc, *ts.values()])
+            attn_sc = own(_mk_scalar(20, by_val=True))
+            ts = {u: own(_mk_scalar(u)) for u in (*range(21, 33), 40, 41, 42, 43)}
 
-        # 1. Softmax sum D_sum = reduce_sum(dO * O) * descale_dO * descale_O
-        p_od = v_t(_DT_FLOAT, (B, H, Lq, D), q_strides)
-        add(_mk_pw(_PW_MUL, dO, p_od, O))
-        D0 = v_t(_DT_FLOAT, (B, H, Lq, 1), s_stat)
-        add(_mk_red(_RED_ADD, p_od, D0))
-        D1 = v_t(_DT_FLOAT, (B, H, Lq, 1), s_stat)
-        add(_mk_pw(_PW_MUL, D0, D1, ts[24]))   # descale_dO
-        D_sum = v_t(_DT_FLOAT, (B, H, Lq, 1), s_stat)
-        add(_mk_pw(_PW_MUL, D1, D_sum, ts[32]))  # descale_O (1.0 when O is BF16/FP16)
+            # 1. Softmax sum D_sum = reduce_sum(dO * O) * descale_dO * descale_O
+            p_od = v_t(_DT_FLOAT, (B, H, Lq, D), q_strides)
+            add(_mk_pw(_PW_MUL, dO, p_od, O))
+            D0 = v_t(_DT_FLOAT, (B, H, Lq, 1), s_stat)
+            add(_mk_red(_RED_ADD, p_od, D0))
+            D1 = v_t(_DT_FLOAT, (B, H, Lq, 1), s_stat)
+            add(_mk_pw(_PW_MUL, D0, D1, ts[24]))   # descale_dO
+            D_sum = v_t(_DT_FLOAT, (B, H, Lq, 1), s_stat)
+            add(_mk_pw(_PW_MUL, D1, D_sum, ts[32]))  # descale_O (1.0 when O is BF16/FP16)
 
-        # 2. Recompute P = exp(Q @ K^T * attn_scale * descale_Q * descale_K - stats)
-        # CRITICAL (cuDNN 9.26 SM100/SM103 FP8 SDPA bwd pattern matcher): `attn_sc` MUST be the
-        # FIRST pointwise multiply after `Q @ K^T`! Putting `descale_Q` (`ts[21]`) before `attn_sc`
-        # causes cuDNN to bind `descale_Q` as `attn_scale` on `dS`, silently scaling `dQ` & `dK` by
-        # `(s_q / sm_scale)` (`~0.13x`, dragging `x.grad cos_sim` from `0.998 -> 0.69`)!
-        S0 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_mm(Q, KT, S0))
-        S1 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, S0, S1, attn_sc))
-        S2 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, S1, S2, ts[21]))
-        S3 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, S2, S3, ts[22]))
-        S4 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_SUB, S3, S4, stats))
-        P = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_EXP, S4, P))
+            # 2. Recompute P = exp(Q @ K^T * attn_scale * descale_Q * descale_K - stats)
+            # CRITICAL (cuDNN 9.26 SM100/SM103 FP8 SDPA bwd pattern matcher): `attn_sc` MUST be the
+            # FIRST pointwise multiply after `Q @ K^T`! Putting `descale_Q` (`ts[21]`) before `attn_sc`
+            # causes cuDNN to bind `descale_Q` as `attn_scale` on `dS`, silently scaling `dQ` & `dK` by
+            # `(s_q / sm_scale)` (`~0.13x`, dragging `x.grad cos_sim` from `0.998 -> 0.69`)!
+            S0 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_mm(Q, KT, S0))
+            S1 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_MUL, S0, S1, attn_sc))
+            S2 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_MUL, S1, S2, ts[21]))
+            S3 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_MUL, S2, S3, ts[22]))
+            S4 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_SUB, S3, S4, stats))
+            P = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_EXP, S4, P))
 
-        # 3. dV = P_fp8^T @ dO * descale_S * descale_dO * scale_dV
-        Pf = v_t(_DT_FP8_E4M3, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, P, Pf, ts[27]))
-        PfT = v_t(_DT_FP8_E4M3, (B, H, Lkv, Lq), s_ll_t)
-        add(_mk_reshape(Pf, PfT))
-        dV0 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
-        add(_mk_mm(PfT, dO, dV0))
-        dV1 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
-        add(_mk_pw(_PW_MUL, dV0, dV1, ts[25]))
-        dV2 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
-        add(_mk_pw(_PW_MUL, dV1, dV2, ts[24]))
-        add(_mk_red(_RED_AMAX, dV2, ts[43]))
-        add(_mk_pw(_PW_MUL, dV2, dV, ts[31]))
+            # 3. dV = P_fp8^T @ dO * descale_S * descale_dO * scale_dV
+            Pf = v_t(_DT_FP8_E4M3, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_MUL, P, Pf, ts[27]))
+            PfT = v_t(_DT_FP8_E4M3, (B, H, Lkv, Lq), s_ll_t)
+            add(_mk_reshape(Pf, PfT))
+            dV0 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
+            add(_mk_mm(PfT, dO, dV0))
+            dV1 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
+            add(_mk_pw(_PW_MUL, dV0, dV1, ts[25]))
+            dV2 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
+            add(_mk_pw(_PW_MUL, dV1, dV2, ts[24]))
+            add(_mk_red(_RED_AMAX, dV2, ts[43]))
+            add(_mk_pw(_PW_MUL, dV2, dV, ts[31]))
 
-        # 4. dS = (dO @ V^T * descale_dO * descale_V - D_sum) * P * attn_scale -> dS_fp8
-        dP0 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_mm(dO, VT, dP0))
-        dP1 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, dP0, dP1, ts[24]))
-        dP2 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, dP1, dP2, ts[23]))
-        dP3 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_SUB, dP2, dP3, D_sum))
-        dSu = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, dP3, dSu, P))
-        dS0 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, dSu, dS0, attn_sc))
-        add(_mk_red(_RED_AMAX, dS0, ts[40]))
-        dSf = v_t(_DT_FP8_E4M3, (B, H, Lq, Lkv), s_ll)
-        add(_mk_pw(_PW_MUL, dS0, dSf, ts[28]))
+            # 4. dS = (dO @ V^T * descale_dO * descale_V - D_sum) * P * attn_scale -> dS_fp8
+            dP0 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_mm(dO, VT, dP0))
+            dP1 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_MUL, dP0, dP1, ts[24]))
+            dP2 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_MUL, dP1, dP2, ts[23]))
+            dP3 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_SUB, dP2, dP3, D_sum))
+            dSu = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_MUL, dP3, dSu, P))
+            dS0 = v_t(_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_MUL, dSu, dS0, attn_sc))
+            add(_mk_red(_RED_AMAX, dS0, ts[40]))
+            dSf = v_t(_DT_FP8_E4M3, (B, H, Lq, Lkv), s_ll)
+            add(_mk_pw(_PW_MUL, dS0, dSf, ts[28]))
 
-        # 5. dQ = dS_fp8 @ K * descale_dP * descale_K * scale_dQ
-        dQ0 = v_t(_DT_FLOAT, (B, H, Lq, D), q_strides)
-        add(_mk_mm(dSf, K, dQ0))
-        dQ1 = v_t(_DT_FLOAT, (B, H, Lq, D), q_strides)
-        add(_mk_pw(_PW_MUL, dQ0, dQ1, ts[26]))
-        dQ2 = v_t(_DT_FLOAT, (B, H, Lq, D), q_strides)
-        add(_mk_pw(_PW_MUL, dQ1, dQ2, ts[22]))
-        add(_mk_red(_RED_AMAX, dQ2, ts[41]))
-        add(_mk_pw(_PW_MUL, dQ2, dQ, ts[29]))
+            # 5. dQ = dS_fp8 @ K * descale_dP * descale_K * scale_dQ
+            dQ0 = v_t(_DT_FLOAT, (B, H, Lq, D), q_strides)
+            add(_mk_mm(dSf, K, dQ0))
+            dQ1 = v_t(_DT_FLOAT, (B, H, Lq, D), q_strides)
+            add(_mk_pw(_PW_MUL, dQ0, dQ1, ts[26]))
+            dQ2 = v_t(_DT_FLOAT, (B, H, Lq, D), q_strides)
+            add(_mk_pw(_PW_MUL, dQ1, dQ2, ts[22]))
+            add(_mk_red(_RED_AMAX, dQ2, ts[41]))
+            add(_mk_pw(_PW_MUL, dQ2, dQ, ts[29]))
 
-        # 6. dK = dS_fp8^T @ Q * descale_dP * descale_Q * scale_dK
-        dSfT = v_t(_DT_FP8_E4M3, (B, H, Lkv, Lq), s_ll_t)
-        add(_mk_reshape(dSf, dSfT))
-        dK0 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
-        add(_mk_mm(dSfT, Q, dK0))
-        dK1 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
-        add(_mk_pw(_PW_MUL, dK0, dK1, ts[26]))
-        dK2 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
-        add(_mk_pw(_PW_MUL, dK1, dK2, ts[21]))
-        add(_mk_red(_RED_AMAX, dK2, ts[42]))
-        add(_mk_pw(_PW_MUL, dK2, dK, ts[30]))
+            # 6. dK = dS_fp8^T @ Q * descale_dP * descale_Q * scale_dK
+            dSfT = v_t(_DT_FP8_E4M3, (B, H, Lkv, Lq), s_ll_t)
+            add(_mk_reshape(dSf, dSfT))
+            dK0 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
+            add(_mk_mm(dSfT, Q, dK0))
+            dK1 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
+            add(_mk_pw(_PW_MUL, dK0, dK1, ts[26]))
+            dK2 = v_t(_DT_FLOAT, (B, H, Lkv, D), k_strides)
+            add(_mk_pw(_PW_MUL, dK1, dK2, ts[21]))
+            add(_mk_red(_RED_AMAX, dK2, ts[42]))
+            add(_mk_pw(_PW_MUL, dK2, dK, ts[30]))
 
-        with torch.cuda.device(dev_idx):
-            plan, ws_bytes, g_keep = _compile_first_valid_plan(handle, ops)
-        _BWD_PLAN_CACHE[key] = (plan, ws_bytes, keep + g_keep)
+            with torch.cuda.device(dev_idx):
+                built.append(_compile_first_valid_plan(handle, ops))
+            plan, ws_bytes, g_keep = built[0]
+            _BWD_PLAN_CACHE[key] = (plan, ws_bytes, keep + g_keep)
+        except BaseException:
+            if built:  # plan compiled but context exit / cache insertion failed
+                _destroy_descs([*built[0][2], built[0][0]])
+            _destroy_descs(keep)
+            raise
         return plan, ws_bytes
 
 
@@ -683,7 +764,9 @@ if _HAS_TRITON:
             else:
                 xv = tl.load(v_ptr + idx, mask=m, other=0.0).to(tl.float32)
             ax = tl.abs(xv)
-            ax = tl.where(ax == ax, tl.minimum(ax, 3.4e38), 3.4e38)
+            # #1126-4: NaN / +-Inf elements are excluded (-> 0) so one non-finite value never wipes the
+            # finite neighbours' scale (they still propagate through the cast itself).
+            ax = tl.where((ax == ax) & (ax <= 3.4028234663852886e38), ax, 0.0)
             local_max = tl.maximum(local_max, tl.max(ax, axis=0))
             base += stride
 
@@ -756,7 +839,9 @@ if _HAS_TRITON:
             m = idx < N64
             xv = tl.load(x_ptr + idx, mask=m, other=0.0).to(tl.float32)
             ax = tl.abs(xv)
-            ax = tl.where(ax == ax, tl.minimum(ax, 3.4e38), 3.4e38)
+            # #1126-4: NaN / +-Inf elements are excluded (-> 0) so one non-finite value never wipes the
+            # finite neighbours' scale (they still propagate through the cast itself).
+            ax = tl.where((ax == ax) & (ax <= 3.4028234663852886e38), ax, 0.0)
             local_max = tl.maximum(local_max, tl.max(ax, axis=0))
             base += stride
 
@@ -800,6 +885,44 @@ if _HAS_TRITON:
             tl.store(out_fp8_ptr + idx, qv, mask=m)
             base += stride
 
+    @triton.jit
+    def _fp8_ds_state_scale_kernel(
+        state_ptr,        # [1] f32: last observed c = amax(dS) / (amax_dO * amax_V) (<= 0 / non-finite -> cold)
+        qkv_scales_ptr,   # [4] f32: [s_q, s_k, s_v, amax_v]
+        bwd_scales_ptr,   # [3] f32 in/out: [s_do, scale_dp, descale_dp]
+        cold_coef,        # |sm_scale| * ds_scale_coef (stateless heuristic)
+        lo_coef,
+        hi_coef,
+        headroom,
+    ):
+        """Delayed observed-`c` `dS` scale (`#935-1`): `est = amax_dO * amax_V * clamp(c * headroom, lo, hi)`."""
+        c = tl.load(state_ptr)
+        ok = (c == c) & (c > 0.0) & (c < 3.0e38)
+        coef = tl.where(ok, tl.minimum(tl.maximum(c * headroom, lo_coef), hi_coef), cold_coef)
+        ado = tl.load(bwd_scales_ptr + 0) * 448.0
+        av = tl.load(qkv_scales_ptr + 3)
+        est = tl.clamp(ado * av * coef, 1e-20, 1e20)
+        tl.store(bwd_scales_ptr + 1, 448.0 / est)
+        tl.store(bwd_scales_ptr + 2, est * (1.0 / 448.0))
+
+    @triton.jit
+    def _fp8_ds_state_update_kernel(
+        state_ptr,        # [1] f32 out
+        amax_ds_ptr,      # [1] f32: cuDNN UID 40 amax(dS) (pre-quantization -> unclipped)
+        qkv_scales_ptr,
+        bwd_scales_ptr,
+    ):
+        """Record `c = amax(dS) / (amax_dO * amax_V)`; non-finite / degenerate observations are rejected."""
+        amax_ds = tl.load(amax_ds_ptr)
+        denom = tl.load(bwd_scales_ptr + 0) * 448.0 * tl.load(qkv_scales_ptr + 3)
+        # #1179: a zero / non-finite amax(dS) or a degenerate denominator is NOT an observation (keep warm state).
+        denom_ok = (denom == denom) & (denom > 1e-30) & (denom < 3.0e38)
+        a_ok = (amax_ds == amax_ds) & (amax_ds > 0.0) & (amax_ds < 3.0e38)
+        obs = amax_ds / tl.where(denom_ok, denom, 1.0)
+        ok = denom_ok & a_ok & (obs == obs) & (obs > 0.0) & (obs < 3.0e38)
+        prev = tl.load(state_ptr)
+        tl.store(state_ptr, tl.where(ok, obs, prev))
+
 
 def _flat_and_fp8_out(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return `(src_flat_1d, dst_flat_1d, dst_4d_matching_strides)` preserving `BHLD` or `BLHD_transposed`."""
@@ -809,8 +932,19 @@ def _flat_and_fp8_out(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torc
         out_base = torch.empty(x.transpose(1, 2).shape, device=x.device, dtype=torch.float8_e4m3fn)
         return src_flat, out_base.reshape(-1), out_base.transpose(1, 2)
     xc = x if x.is_contiguous() else x.contiguous()
-    out_view = torch.empty_like(xc, dtype=torch.float8_e4m3fn)
+    # canonical contiguous strides (not `empty_like`, which copies arbitrary strides of empty / size-1 dims)
+    # so the real output layout always equals the `register_fake` layout
+    out_view = torch.empty(xc.shape, device=xc.device, dtype=torch.float8_e4m3fn)
     return xc.reshape(-1), out_view.reshape(-1), out_view
+
+
+def _amax_floor_f32(x_flat: torch.Tensor) -> torch.Tensor:
+    """0-dim FP32 `max(|finite x|, 1e-12)`; EMPTY -> `1e-12` floor (no `.max()` crash), NaN / +-Inf ignored."""
+    if x_flat.numel() == 0:
+        return torch.full((), 1e-12, device=x_flat.device, dtype=torch.float32)
+    ax = x_flat.float().abs()
+    ax = torch.where(torch.isfinite(ax), ax, torch.zeros_like(ax))  # #1126-4: ignore NaN / +-Inf elements
+    return ax.max().clamp_min(1e-12)
 
 
 def _quantize_qkv_fp8_fused(
@@ -836,9 +970,9 @@ def _quantize_qkv_fp8_fused(
         )
         return q_fp8, k_fp8, v_fp8, scales
 
-    aq = q_src.float().abs().max().clamp_min(1e-12)
-    ak = k_src.float().abs().max().clamp_min(1e-12)
-    av = v_src.float().abs().max().clamp_min(1e-12)
+    aq = _amax_floor_f32(q_src)
+    ak = _amax_floor_f32(k_src)
+    av = _amax_floor_f32(v_src)
     q_dst.copy_((q_src.float() * (FP8_E4M3_MAX / aq)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn))
     k_dst.copy_((k_src.float() * (FP8_E4M3_MAX / ak)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn))
     v_dst.copy_((v_src.float() * (FP8_E4M3_MAX / av)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn))
@@ -863,7 +997,7 @@ def _quantize_do_fp8_fused(
         )
         return do_fp8, bwd_scales
 
-    ado = src.float().abs().max().clamp_min(1e-12)
+    ado = _amax_floor_f32(src)
     dst.copy_((src.float() * (FP8_E4M3_MAX / ado)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn))
     est_ds = (ado * amax_v.view(()) * float(sm_ds_coef)).clamp(1e-20, 1e20)
     bwd_scales = torch.stack([ado / FP8_E4M3_MAX, FP8_E4M3_MAX / est_ds, est_ds / FP8_E4M3_MAX]).to(dtype=torch.float32)
@@ -875,6 +1009,143 @@ def _canonicalize_layout(x: torch.Tensor) -> torch.Tensor:
     if x.is_contiguous() or (x.ndim == 4 and x.transpose(1, 2).is_contiguous()):
         return x
     return x.contiguous()
+
+
+CUDNN_FP8_SDPA_HEAD_DIM: int = 128
+
+
+def _check_cudnn_fp8_sdpa_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
+    """Full operand contract BEFORE any quantization / descriptor build (#935 6b).
+
+    The fwd/bwd graphs bind K and V with Q's head width `D` and Q's `(B, H)`, so a narrower K/V
+    (e.g. `[.., 64]` vs Q `[.., 128]`) would make cuDNN read past the end of the K/V allocations.
+    """
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(f"Expected 4D [B, H, L, D] tensors, got {tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}")
+    if q.device != k.device or q.device != v.device:
+        raise ValueError(f"cuDNN FP8 SDPA requires Q/K/V on one device; got {q.device}, {k.device}, {v.device}")
+    D = int(q.shape[3])
+    if D != CUDNN_FP8_SDPA_HEAD_DIM or int(k.shape[3]) != D or int(v.shape[3]) != D:
+        raise ValueError(
+            f"cuDNN FP8 SDPA requires Q/K/V head width {CUDNN_FP8_SDPA_HEAD_DIM}; "
+            f"got Q={tuple(q.shape)}, K={tuple(k.shape)}, V={tuple(v.shape)}"
+        )
+    if int(k.shape[0]) != int(q.shape[0]) or int(k.shape[1]) != int(q.shape[1]):
+        raise ValueError(f"cuDNN FP8 SDPA requires matching B,H (no GQA); got Q={tuple(q.shape)}, K={tuple(k.shape)}")
+    if tuple(v.shape) != tuple(k.shape):
+        raise ValueError(f"cuDNN FP8 SDPA requires K.shape == V.shape; got K={tuple(k.shape)}, V={tuple(v.shape)}")
+
+
+def _prep_fwd_inputs(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.dtype]:
+    """Compute-dtype cast + layout canonicalization shared by the real fwd op AND its fake (identical strides)."""
+    target_dtype = _resolve_cuda_compute_dtype(q)
+    if target_dtype not in (torch.bfloat16, torch.float16):
+        target_dtype = torch.bfloat16
+    q_in = _canonicalize_layout(q.to(dtype=target_dtype) if q.dtype != target_dtype else q)
+    k_in = _canonicalize_layout(k.to(dtype=target_dtype) if k.dtype != target_dtype else k)
+    v_in = _canonicalize_layout(v.to(dtype=target_dtype) if v.dtype != target_dtype else v)
+    if k_in.stride() != v_in.stride():
+        k_in = k_in.contiguous()
+        v_in = v_in.contiguous()
+    return q_in, k_in, v_in, target_dtype
+
+
+def _empty_like_layout(ref_fp8_or_in: torch.Tensor, shape_bhld: tuple[int, int, int, int], dtype: torch.dtype) -> torch.Tensor:
+    """Allocate `shape_bhld` in `BLHD_transposed` iff `ref` is `BLHD_transposed`, else contiguous `BHLD`."""
+    B, H, L, D = shape_bhld
+    is_blhd = (not ref_fp8_or_in.is_contiguous()) and ref_fp8_or_in.transpose(1, 2).is_contiguous()
+    if is_blhd:
+        return torch.empty((B, L, H, D), device=ref_fp8_or_in.device, dtype=dtype).transpose(1, 2)
+    return torch.empty((B, H, L, D), device=ref_fp8_or_in.device, dtype=dtype)
+
+
+def _cudnn_fp8_sdpa_fwd_empty(
+    q_in: torch.Tensor, k_in: torch.Tensor, v_in: torch.Tensor, out_dtype: torch.dtype, need_bwd: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact SDPA semantics for empty attention: `Lq=0` -> empty `O`; `Lkv=0` -> zero `O`, `LSE=-inf`."""
+    B, H, Lq, D = (int(s) for s in q_in.shape)
+    q_fp8, k_fp8, v_fp8, qkv_scales = _quantize_qkv_fp8_fused(q_in, k_in, v_in)
+    o = _empty_like_layout(q_fp8, (B, H, Lq, D), out_dtype).zero_()
+    stats = torch.full((B, H, Lq, 1), float("-inf"), device=q_in.device, dtype=torch.float32)
+    if not need_bwd:
+        e8 = torch.empty((0,), device=q_in.device, dtype=torch.float8_e4m3fn)
+        return o, stats, e8, e8.clone(), e8.clone(), torch.empty((0,), device=q_in.device, dtype=torch.float32)
+    return o, stats, q_fp8, k_fp8, v_fp8, qkv_scales
+
+
+def _ds_quant_coef(sm_scale: float, ds_scale_coef: float) -> float:
+    """`dS` magnitude scales with `|softmax_scale|` (a negative scale must not clamp the estimate to `1e-20`)."""
+    return abs(float(sm_scale)) * float(ds_scale_coef)
+
+
+# #935-1: the stateless cold heuristic `est_dS = amax_dO * amax_V * 0.25 * |sm|` omits the D-element reduction of
+# dP = dO @ V^T (256x dQ clipping on the admitted two-key D=128 case), while a pure worst-case D-aware bound costs
+# ~0.05-0.2 dQ cos on diffuse attention (measured on GB300, #1062). Optional per-caller `ds_coef_state` ([1] FP32)
+# mirrors S15's observed scheme: cuDNN's UID-40 `amax_dP` output reports the UNCLIPPED amax(dS) (computed before
+# FP8 scaling), so each backward records `c = amax(dS) / (amax_dO * amax_V)` and the next one uses
+# `clamp(c * DS_STATE_HEADROOM, cold / 64, 0.5 * D * |sm|)` (0.5 * D * |sm| is the rigorous worst case). Device-side
+# only (no host sync, CUDA-graph safe); a non-finite / degenerate observation never overwrites the state.
+DS_STATE_HEADROOM: float = 2.0
+
+
+def new_cudnn_fp8_ds_coef_state(device: torch.device | str | None = None) -> torch.Tensor:
+    """Fresh (cold) `[1]` FP32 observed-`dS` coefficient state for `cudnn_fp8_sdpa(..., ds_coef_state=...)`."""
+    return torch.zeros((1,), device=device, dtype=torch.float32)
+
+
+def _check_ds_coef_state(state: torch.Tensor | None, device: torch.device) -> None:
+    if state is None:
+        return
+    if state.dtype != torch.float32 or tuple(state.shape) != (1,) or state.device != device or not state.is_contiguous():
+        raise ValueError(
+            f"ds_coef_state must be a contiguous 1-element float32 tensor on {device}; "
+            f"got {tuple(state.shape)} {state.dtype} on {state.device}"
+        )
+
+
+def _ds_state_bounds(sm_scale: float, ds_scale_coef: float, D: int) -> tuple[float, float, float]:
+    cold = _ds_quant_coef(sm_scale, ds_scale_coef)
+    hi = 0.5 * float(D) * abs(float(sm_scale))  # rigorous worst case |dS| <= 0.5 * D * |sm| * amax_dO * amax_V
+    return cold, min(cold / 64.0, hi), hi
+
+
+def _apply_ds_coef_state_(
+    state: torch.Tensor, qkv_scales: torch.Tensor, bwd_scales: torch.Tensor, sm_scale: float, ds_scale_coef: float, D: int
+) -> torch.Tensor:
+    """In place `bwd_scales[1:3]` from the delayed observed coefficient (cold heuristic while the state is unset)."""
+    cold, lo, hi = _ds_state_bounds(sm_scale, ds_scale_coef, D)
+    if _HAS_TRITON and bwd_scales.is_cuda:
+        _fp8_ds_state_scale_kernel[(1,)](
+            state, qkv_scales, bwd_scales, float(cold), float(lo), float(hi), float(DS_STATE_HEADROOM), num_warps=1
+        )
+        return bwd_scales
+    c = state.reshape(()).float()
+    ok = torch.isfinite(c) & (c > 0) & (c < 3.0e38)
+    coef = torch.where(ok, (c * DS_STATE_HEADROOM).clamp(lo, hi), torch.full_like(c, cold))
+    est = (bwd_scales[0] * FP8_E4M3_MAX * qkv_scales[3] * coef).clamp(1e-20, 1e20)
+    bwd_scales[1] = FP8_E4M3_MAX / est
+    bwd_scales[2] = est / FP8_E4M3_MAX
+    return bwd_scales
+
+
+def _update_ds_coef_state_(
+    state: torch.Tensor, amax_ds: torch.Tensor, qkv_scales: torch.Tensor, bwd_scales: torch.Tensor
+) -> torch.Tensor:
+    """In place `state = amax(dS) / (amax_dO * amax_V)` iff amax(dS) > 0, the denominator is in (1e-30, 3e38) and the
+    ratio is finite and positive; otherwise the previous (warm) value is kept."""
+    if _HAS_TRITON and state.is_cuda:
+        _fp8_ds_state_update_kernel[(1,)](state, amax_ds, qkv_scales, bwd_scales, num_warps=1)
+        return state
+    denom = (bwd_scales[0] * FP8_E4M3_MAX * qkv_scales[3]).float()
+    a = amax_ds.reshape(()).float()
+    denom_ok = torch.isfinite(denom) & (denom > 1e-30) & (denom < 3.0e38)
+    a_ok = torch.isfinite(a) & (a > 0) & (a < 3.0e38)
+    obs = a / torch.where(denom_ok, denom, torch.ones_like(denom))
+    ok = denom_ok & a_ok & torch.isfinite(obs) & (obs > 0) & (obs < 3.0e38)
+    state.copy_(torch.where(ok, obs, state.reshape(())).reshape(state.shape))
+    return state
 
 
 # =============================================================================
@@ -903,21 +1174,14 @@ def _cudnn_fp8_sdpa_fwd_v1(
     """
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError(f"Expected 4D [B, H, L, D] tensors, got {q.shape}, {k.shape}, {v.shape}")
-    target_dtype = _resolve_cuda_compute_dtype(q)
-    if target_dtype not in (torch.bfloat16, torch.float16):
-        target_dtype = torch.bfloat16
-
-    q_in = _canonicalize_layout(q.to(dtype=target_dtype) if q.dtype != target_dtype else q)
-    k_in = _canonicalize_layout(k.to(dtype=target_dtype) if k.dtype != target_dtype else k)
-    v_in = _canonicalize_layout(v.to(dtype=target_dtype) if v.dtype != target_dtype else v)
-    if k_in.stride() != v_in.stride():
-        k_in = k_in.contiguous()
-        v_in = v_in.contiguous()
+    _check_cudnn_fp8_sdpa_qkv(q, k, v)
+    q_in, k_in, v_in, target_dtype = _prep_fwd_inputs(q, k, v)
 
     B, H, Lq, D = q_in.shape
     Lkv = int(k_in.shape[2])
-    if D != 128 or k_in.shape[0] != B or k_in.shape[1] != H or v_in.shape != k_in.shape:
-        raise ValueError(f"cuDNN FP8 SDPA requires D=128 and matching B,H,Lkv; got Q={q_in.shape}, K={k_in.shape}, V={v_in.shape}")
+    if q_in.numel() == 0 or k_in.numel() == 0:
+        # Empty attention (#935 P2): never build a cuDNN plan or reduce an empty tensor.
+        return _cudnn_fp8_sdpa_fwd_empty(q_in, k_in, v_in, target_dtype, bool(need_bwd))
     if not is_cudnn_fp8_sdpa_available(q_in.device):
         raise RuntimeError("Native cuDNN >= 9.25 Blackwell FP8 SDPA is not available on this device")
 
@@ -989,9 +1253,10 @@ def _cudnn_fp8_sdpa_fwd_v1(
 
 @_cudnn_fp8_sdpa_fwd_v1.register_fake
 def _(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sm_scale: float, need_bwd: bool):
+    _check_cudnn_fp8_sdpa_qkv(q, k, v)
+    q, k, v, out_dt = _prep_fwd_inputs(q, k, v)  # mirror the real op's post-cast layout decisions exactly
     B, H, Lq, D = q.shape
     Lkv = k.shape[2]
-    out_dt = q.dtype if q.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
     q_blhd = (not q.is_contiguous()) and q.transpose(1, 2).is_contiguous()
     kv_blhd = (not k.is_contiguous()) and k.transpose(1, 2).is_contiguous() and (k.stride() == v.stride())
     o = (
@@ -1045,7 +1310,7 @@ _cudnn_fp8_sdpa_fwd_v1._lib.impl(
 )
 
 
-@torch.library.custom_op("gb300_lab::cudnn_fp8_sdpa_bwd_v1", mutates_args=())
+@torch.library.custom_op("gb300_lab::cudnn_fp8_sdpa_bwd_v1", mutates_args=("ds_coef_state",))
 def _cudnn_fp8_sdpa_bwd_v1(
     q_fp8: torch.Tensor,
     k_fp8: torch.Tensor,
@@ -1056,8 +1321,14 @@ def _cudnn_fp8_sdpa_bwd_v1(
     qkv_scales: torch.Tensor,
     sm_scale: float,
     ds_scale_coef: float,
+    ds_coef_state: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Native `cuDNN 9.26` Blackwell FP8 SDPA backward (`0 B` persistent workspace VRAM!)."""
+    """Native `cuDNN 9.26` Blackwell FP8 SDPA backward (`0 B` persistent workspace VRAM!).
+
+    `ds_coef_state` (optional `[1]` FP32, mutated in place): delayed observed-`dS` coefficient (#935-1).
+    """
+    _check_cudnn_fp8_sdpa_qkv(q_fp8, k_fp8, v_fp8)
+    _check_ds_coef_state(ds_coef_state, q_fp8.device)
     out_dtype = o.dtype if o.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
     q_is_blhd = (not q_fp8.is_contiguous()) and q_fp8.transpose(1, 2).is_contiguous()
     o_c = o.to(dtype=out_dtype) if o.dtype != out_dtype else o
@@ -1069,9 +1340,18 @@ def _cudnn_fp8_sdpa_bwd_v1(
 
     qkv_scales = qkv_scales.contiguous()
     stats = stats.contiguous()
-    do_fp8, bwd_scales = _quantize_do_fp8_fused(do_c, qkv_scales.narrow(0, 3, 1), float(sm_scale) * float(ds_scale_coef))
     B, H, Lq, D = q_fp8.shape
     Lkv = int(k_fp8.shape[2])
+    if q_fp8.numel() == 0 or k_fp8.numel() == 0:
+        # Empty attention (#935 P2): O is constant (empty / zero) so dQ = 0, dK = dV = 0; no plan, no reduction.
+        return (
+            _empty_like_layout(q_fp8, (B, H, Lq, D), out_dtype).zero_(),
+            _empty_like_layout(k_fp8, (B, H, Lkv, D), out_dtype).zero_(),
+            _empty_like_layout(k_fp8, (B, H, Lkv, D), out_dtype).zero_(),
+        )
+    do_fp8, bwd_scales = _quantize_do_fp8_fused(do_c, qkv_scales.narrow(0, 3, 1), _ds_quant_coef(sm_scale, ds_scale_coef))
+    if ds_coef_state is not None:
+        _apply_ds_coef_state_(ds_coef_state, qkv_scales, bwd_scales, sm_scale, ds_scale_coef, int(D))
 
     if (not q_fp8.is_contiguous()) and q_fp8.transpose(1, 2).is_contiguous():
         dq = torch.empty((B, Lq, H, D), device=q_fp8.device, dtype=out_dtype).transpose(1, 2)
@@ -1144,6 +1424,9 @@ def _cudnn_fp8_sdpa_bwd_v1(
         _chk(_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1003, _T_VOID_P, 1, ctypes.byref(ws_p)), "bwd vp ws")
         _chk(_LIB_GRAPH.cudnnBackendFinalize(vp), "bwd vp fin")
         _chk(_LIB_GRAPH.cudnnBackendExecute(handle, plan, vp), "bwd exec")
+        if ds_coef_state is not None:
+            # UID 40 (`amax_dp`) = amax(|dS|) BEFORE FP8 scaling -> unclipped observation for the next step.
+            _update_ds_coef_state_(ds_coef_state, amax_sink.narrow(0, 0, 1), qkv_scales, bwd_scales)
     finally:
         _LIB_GRAPH.cudnnBackendDestroyDescriptor(vp)
         del ws, amax_sink, do_fp8, bwd_scales
@@ -1162,7 +1445,10 @@ def _(
     qkv_scales: torch.Tensor,
     sm_scale: float,
     ds_scale_coef: float,
+    ds_coef_state: torch.Tensor | None = None,
 ):
+    _check_cudnn_fp8_sdpa_qkv(q_fp8, k_fp8, v_fp8)
+    _check_ds_coef_state(ds_coef_state, q_fp8.device)
     B, H, Lq, D = q_fp8.shape
     Lkv = k_fp8.shape[2]
     out_dt = o.dtype if o.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
@@ -1197,13 +1483,14 @@ def _cudnn_fp8_sdpa_bwd_autocast_cuda(
     qkv_scales: torch.Tensor,
     sm_scale: float,
     ds_scale_coef: float,
+    ds_coef_state: torch.Tensor | None = None,
 ):
     dt = torch.get_autocast_dtype("cuda")
     with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
         oc = o.to(dtype=dt) if (o.is_cuda and o.dtype == torch.float32) else o
         doc = do.to(dtype=dt) if (do.is_cuda and do.dtype == torch.float32) else do
         return _cudnn_fp8_sdpa_bwd_v1._opoverload(
-            q_fp8, k_fp8, v_fp8, oc, doc, stats, qkv_scales, sm_scale, ds_scale_coef
+            q_fp8, k_fp8, v_fp8, oc, doc, stats, qkv_scales, sm_scale, ds_scale_coef, ds_coef_state
         )
 
 
@@ -1232,8 +1519,10 @@ class _CuDNNFP8SDPAFn(torch.autograd.Function):
         sm_scale: float,
         ds_scale_coef: float,
         need_bwd: bool,
+        ds_coef_state: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ctx.set_materialize_grads(False)
+        ctx.ds_coef_state = ds_coef_state  # persistent caller state (not an activation; mutated by backward)
         with torch.amp.autocast("cuda", enabled=False):
             o, stats, q_fp8, k_fp8, v_fp8, qkv_scales = _cudnn_fp8_sdpa_fwd_v1(
                 q, k, v, float(sm_scale), bool(need_bwd)
@@ -1246,21 +1535,21 @@ class _CuDNNFP8SDPAFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor | None):
         if grad_out is None:
-            return None, None, None, None, None, None
+            return None, None, None, None, None, None, None
         need_dq, need_dk, need_dv = bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1]), bool(ctx.needs_input_grad[2])
         if not (need_dq or need_dk or need_dv):
-            return None, None, None, None, None, None
+            return None, None, None, None, None, None, None
 
         q_fp8, k_fp8, v_fp8, o, stats, qkv_scales = ctx.saved_tensors
         sm_scale, ds_scale_coef, q_dt, k_dt, v_dt = ctx.meta
         with torch.amp.autocast("cuda", enabled=False):
             dq, dk, dv = _cudnn_fp8_sdpa_bwd_v1(
-                q_fp8, k_fp8, v_fp8, o, grad_out, stats, qkv_scales, sm_scale, ds_scale_coef
+                q_fp8, k_fp8, v_fp8, o, grad_out, stats, qkv_scales, sm_scale, ds_scale_coef, ctx.ds_coef_state
             )
         dq_out = (dq.to(dtype=q_dt) if dq.dtype != q_dt else dq) if need_dq else None
         dk_out = (dk.to(dtype=k_dt) if dk.dtype != k_dt else dk) if need_dk else None
         dv_out = (dv.to(dtype=v_dt) if dv.dtype != v_dt else dv) if need_dv else None
-        return dq_out, dk_out, dv_out, None, None, None
+        return dq_out, dk_out, dv_out, None, None, None, None
 
 
 def cudnn_fp8_sdpa(
@@ -1270,8 +1559,14 @@ def cudnn_fp8_sdpa(
     *,
     sm_scale: float | None = None,
     ds_scale_coef: float = 0.25,
+    ds_coef_state: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Direct entrypoint for native Blackwell `cuDNN 9.26` FP8 FlashAttention (`fwd+bwd`, `D=128`)."""
+    """Direct entrypoint for native Blackwell `cuDNN 9.26` FP8 FlashAttention (`fwd+bwd`, `D=128`).
+
+    `ds_coef_state` (optional, `new_cudnn_fp8_ds_coef_state(device)`): enables the delayed observed-`dS`
+    scale (#935-1). Without it the stateless cold heuristic `amax_dO * amax_V * |sm| * ds_scale_coef` is used.
+    """
+    _check_ds_coef_state(ds_coef_state, q.device)
     D = int(q.shape[-1])
     scale = (1.0 / math.sqrt(float(D))) if sm_scale is None else float(sm_scale)
     target_dtype = _resolve_cuda_compute_dtype(q)
@@ -1279,7 +1574,66 @@ def cudnn_fp8_sdpa(
     k_in = k.to(dtype=target_dtype) if (k.is_cuda and k.dtype != target_dtype and torch.is_autocast_enabled("cuda")) else k
     v_in = v.to(dtype=target_dtype) if (v.is_cuda and v.dtype != target_dtype and torch.is_autocast_enabled("cuda")) else v
     need_bwd = bool(torch.is_grad_enabled() and (q_in.requires_grad or k_in.requires_grad or v_in.requires_grad))
-    return _CuDNNFP8SDPAFn.apply(q_in, k_in, v_in, scale, float(ds_scale_coef), need_bwd)
+    return _CuDNNFP8SDPAFn.apply(q_in, k_in, v_in, scale, float(ds_scale_coef), need_bwd, ds_coef_state)
+
+
+def _cudnn_fp8_module_ds_state(mod: nn.Module, device: torch.device) -> torch.Tensor | None:
+    """Per-module observed-`dS` state (#935-1) when `patch_fa3d_cudnn_fp8(observed_ds_scale=True)`."""
+    if not bool(getattr(mod, "_cudnn_fp8_observed_ds", False)):
+        return None
+    st = mod.__dict__.get("_cudnn_fp8_ds_coef_state", None)
+    if not isinstance(st, torch.Tensor) or st.device != device:
+        st = new_cudnn_fp8_ds_coef_state(device)
+        mod.__dict__["_cudnn_fp8_ds_coef_state"] = st
+    return st
+
+
+def _class_level_attr(mod: nn.Module, name: str) -> Any:
+    """What `getattr(mod, name)` would resolve to WITHOUT an instance attribute (class / MRO descriptor lookup)."""
+    for klass in type(mod).__mro__:
+        if name in klass.__dict__:
+            raw = klass.__dict__[name]
+            return raw.__get__(mod, type(mod)) if hasattr(raw, "__get__") else raw
+    return None
+
+
+def _cudnn_fp8_prev_sdpa_override(mod: nn.Module) -> Any:
+    """The `_sdpa_override` in effect BEFORE `patch_fa3d_cudnn_fp8` (instance, child-module, or class-level), or None."""
+    saved = getattr(mod, "_cudnn_fp8_saved_attrs", None)
+    if not isinstance(saved, dict):
+        return None
+    present, prev = saved.get("_sdpa_override", (False, None))
+    if not present:
+        prev = _class_level_attr(mod, "_sdpa_override")
+    if prev is None or prev is _fa3d_cudnn_fp8_sdpa_dispatch:
+        return None
+    return prev
+
+
+def _get_instance_attr(mod: nn.Module, name: str) -> tuple[bool, Any]:
+    """`(present, value)` of an instance-level attribute, including `nn.Module` children / params / buffers."""
+    if name in mod.__dict__:
+        return True, mod.__dict__[name]
+    for store in ("_modules", "_parameters", "_buffers"):
+        d = mod.__dict__.get(store)
+        if isinstance(d, dict) and name in d:
+            return True, d[name]
+    return False, None
+
+
+def _set_instance_attr(mod: nn.Module, name: str, value: Any) -> None:
+    """Assign a plain instance attribute, first dropping any same-named child / param / buffer registration."""
+    for store in ("_modules", "_parameters", "_buffers"):
+        d = mod.__dict__.get(store)
+        if isinstance(d, dict) and name in d:
+            del d[name]
+    setattr(mod, name, value)  # an `nn.Module`-valued (callable) override re-registers as a child, as before
+
+
+def _del_instance_attr(mod: nn.Module, name: str) -> None:
+    present, _ = _get_instance_attr(mod, name)
+    if present:
+        delattr(mod, name)
 
 
 def _fa3d_cudnn_fp8_sdpa_dispatch(
@@ -1292,7 +1646,11 @@ def _fa3d_cudnn_fp8_sdpa_dispatch(
     is_causal: bool = False,
     enable_gqa: bool = False,
 ) -> torch.Tensor:
-    """Strict static-shape guarded dispatch: native `cuDNN 9.26` FP8 on static train shapes, eager BF16 otherwise."""
+    """Strict static-shape guarded dispatch: native `cuDNN 9.26` FP8 on static train shapes.
+
+    Otherwise falls back to the `_sdpa_override` that was installed before patching (if any), else eager
+    PyTorch SDPA, so a pre-existing override is composed rather than silently dropped.
+    """
     static_ls: frozenset[int] = getattr(mod, "_cudnn_fp8_static_ls", STATIC_TRAIN_LS)
     static_kv_ls: frozenset[int] = getattr(mod, "_cudnn_fp8_static_kv_ls", STATIC_ASYM_KV_LS)
     fp8_active = bool(getattr(mod, "cudnn_fp8_attn_active", True))
@@ -1300,15 +1658,20 @@ def _fa3d_cudnn_fp8_sdpa_dispatch(
     if isinstance(wo, FP8Linear) and not wo.fp8_enabled:
         fp8_active = False
 
-    Lq = int(q_sdpa.shape[2])
-    Lkv = int(k_sdpa.shape[2])
-    D = int(q_sdpa.shape[3])
+    is_4d = q_sdpa.ndim == 4 and k_sdpa.ndim == 4 and v_sdpa.ndim == 4  # checked BEFORE any shape indexing
+    Lq = int(q_sdpa.shape[2]) if is_4d else -1
+    Lkv = int(k_sdpa.shape[2]) if is_4d else -1
+    D = int(q_sdpa.shape[3]) if is_4d else -1
     eff_dt = _resolve_cuda_compute_dtype(q_sdpa)
     can_fp8 = (
         fp8_active
+        and is_4d
         and mod.training
         and q_sdpa.is_cuda
-        and (D == 128)
+        and (q_sdpa.device == k_sdpa.device == v_sdpa.device)
+        and (D == CUDNN_FP8_SDPA_HEAD_DIM)
+        and (int(k_sdpa.shape[3]) == D)
+        and (int(v_sdpa.shape[3]) == D)
         and (Lq in static_ls)
         and (Lkv == Lq or Lkv in static_kv_ls)
         and (attn_mask is None)
@@ -1322,8 +1685,20 @@ def _fa3d_cudnn_fp8_sdpa_dispatch(
     )
     if can_fp8:
         coef = float(getattr(mod, "_cudnn_fp8_ds_scale_coef", 0.25))
-        return cudnn_fp8_sdpa(q_sdpa, k_sdpa, v_sdpa, ds_scale_coef=coef)
+        state = _cudnn_fp8_module_ds_state(mod, q_sdpa.device)
+        return cudnn_fp8_sdpa(q_sdpa, k_sdpa, v_sdpa, ds_scale_coef=coef, ds_coef_state=state)
 
+    prev = _cudnn_fp8_prev_sdpa_override(mod)
+    if prev is not None:
+        return prev(
+            mod,
+            q_sdpa,
+            k_sdpa,
+            v_sdpa,
+            attn_mask=attn_mask,
+            is_causal=is_causal,
+            enable_gqa=enable_gqa,
+        )
     return F.scaled_dot_product_attention(
         q_sdpa,
         k_sdpa,
@@ -1334,60 +1709,126 @@ def _fa3d_cudnn_fp8_sdpa_dispatch(
     )
 
 
+# Instance attributes owned by `patch_fa3d_cudnn_fp8`; their exact prior state (present?, value) is saved
+# once per module in `_cudnn_fp8_saved_attrs` and restored verbatim by `unpatch_fa3d_cudnn_fp8`.
+_CUDNN_FP8_MANAGED_ATTRS: tuple[str, ...] = (
+    "_sdpa_override",
+    "_cudnn_fp8_static_ls",
+    "_cudnn_fp8_static_kv_ls",
+    "_cudnn_fp8_ds_scale_coef",
+    "cudnn_fp8_attn_active",
+    "_cudnn_fp8_observed_ds",
+    "_cudnn_fp8_ds_coef_state",
+)
+
+
+def _iter_unique_raw_modules(model: nn.Module):
+    """Yield each distinct underlying module once (unwrapping `torch.compile` `_orig_mod` chains)."""
+    seen: set[int] = set()
+    for mod in model.modules():
+        orig = mod
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        if id(orig) in seen:
+            continue
+        seen.add(id(orig))
+        yield orig
+
+
+def _is_cudnn_fp8_patchable(mod: nn.Module) -> bool:
+    """Modules whose SDPA routes through the `_sdpa_override` seam WITHOUT any class mutation.
+
+    Native `FlashAttention3D` (dense, `asym_kv_pool=True`, `AsymKV-TopK` `salience_map`) consults
+    `_sdpa_override` in `_run_sdpa`; lab `FusedPrepFlashAttention3D` subclasses (incl.
+    `FusedAsymKVFlashAttention3D`) consult it in their own SDPA call. Other `FlashAttention3D`
+    subclasses are left untouched (same coverage as before, minus the `__class__` swap).
+    """
+    return type(mod) is FlashAttention3D or isinstance(mod, FusedPrepFlashAttention3D)
+
+
 def patch_fa3d_cudnn_fp8(
     model: nn.Module,
     *,
     static_train_ls: frozenset[int] | set[int] | tuple[int, ...] = STATIC_TRAIN_LS,
     static_kv_ls: frozenset[int] | set[int] | tuple[int, ...] = STATIC_ASYM_KV_LS,
     ds_scale_coef: float = 0.25,
+    observed_ds_scale: bool = True,
 ) -> dict[str, int]:
     """Patch eligible `FlashAttention3D` modules to run native `cuDNN 9.26` FP8 SDPA on static train shapes.
 
-    Automatically ensures `FusedPrepFlashAttention3D` (`fa3d_fused_prep`) is installed first so
-    `_sdpa_override` composes cleanly with M1 (`patch_trunk_fused_rmsnorm_mxfp8`) and M2a
-    (`patch_fa3d_fused_prep`), and is ready for `AsymKV` / `SPRINT-VOS` whenever they invoke `_sdpa_override`.
-    Falls back immediately to eager PyTorch cuDNN BF16 SDPA on variable-aspect val, `eval()`,
-    and BF16 cooldown (`set_fp8_enabled(model, False)` or `set_cudnn_fp8_attn_enabled(model, False)`).
+    `observed_ds_scale=True` (#935-1) gives each module a `[1]` FP32 delayed observed-`dS` coefficient state
+    (cuDNN's unclipped UID-40 amax(dS)); `False` keeps the stateless cold heuristic only.
+
+    Installs `_fa3d_cudnn_fp8_sdpa_dispatch` on the native `_sdpa_override` seam and NEVER mutates
+    `__class__` (#935-2): native `asym_kv_pool` / `AsymKV-TopK` (`salience_map`) keep working, an
+    already-installed `_sdpa_override` is saved and used as the non-FP8 fallback, a second patch is
+    idempotent (only refreshes settings; the originally saved state is kept), and
+    `unpatch_fa3d_cudnn_fp8` restores every managed attribute exactly. Composes with M1
+    (`patch_trunk_fused_rmsnorm_mxfp8`) and an optional, separately-applied M2a (`patch_fa3d_fused_prep`).
+    Falls back to the prior override / eager PyTorch SDPA on variable-aspect val, `eval()`, and BF16
+    cooldown (`set_fp8_enabled(model, False)` or `set_cudnn_fp8_attn_enabled(model, False)`).
     """
-    patch_fa3d_fused_prep(model, prefer_bhld=False)
     ls_frozen = frozenset(int(x) for x in static_train_ls)
     kv_frozen = frozenset(int(x) for x in static_kv_ls)
     patched = 0
-    for mod in model.modules():
-        if isinstance(mod, FusedPrepFlashAttention3D):
-            mod._sdpa_override = _fa3d_cudnn_fp8_sdpa_dispatch  # type: ignore[attr-defined]
-            mod._cudnn_fp8_static_ls = ls_frozen  # type: ignore[attr-defined]
-            mod._cudnn_fp8_static_kv_ls = kv_frozen  # type: ignore[attr-defined]
-            mod._cudnn_fp8_ds_scale_coef = float(ds_scale_coef)  # type: ignore[attr-defined]
-            mod.cudnn_fp8_attn_active = True  # type: ignore[attr-defined]
-            patched += 1
+    for mod in _iter_unique_raw_modules(model):
+        if not _is_cudnn_fp8_patchable(mod):
+            continue
+        first_patch = not isinstance(getattr(mod, "_cudnn_fp8_saved_attrs", None), dict)
+        if first_patch:
+            mod._cudnn_fp8_saved_attrs = {  # type: ignore[attr-defined]
+                a: _get_instance_attr(mod, a) for a in _CUDNN_FP8_MANAGED_ATTRS
+            }
+        _set_instance_attr(mod, "_sdpa_override", _fa3d_cudnn_fp8_sdpa_dispatch)
+        mod._cudnn_fp8_static_ls = ls_frozen  # type: ignore[attr-defined]
+        mod._cudnn_fp8_static_kv_ls = kv_frozen  # type: ignore[attr-defined]
+        mod._cudnn_fp8_ds_scale_coef = float(ds_scale_coef)  # type: ignore[attr-defined]
+        mod.cudnn_fp8_attn_active = True  # type: ignore[attr-defined]
+        mod._cudnn_fp8_observed_ds = bool(observed_ds_scale)  # type: ignore[attr-defined]
+        if first_patch:
+            # never mutate a pre-existing state object in place: unpatch must hand it back untouched
+            mod.__dict__.pop("_cudnn_fp8_ds_coef_state", None)
+        if observed_ds_scale:
+            p0 = next(mod.parameters(), None)
+            st = mod.__dict__.get("_cudnn_fp8_ds_coef_state", None)
+            if p0 is not None and p0.is_cuda and not (isinstance(st, torch.Tensor) and st.device == p0.device):
+                mod.__dict__["_cudnn_fp8_ds_coef_state"] = new_cudnn_fp8_ds_coef_state(p0.device)
+        patched += 1
     return {"patched": patched}
 
 
 def set_cudnn_fp8_attn_enabled(model: nn.Module, enabled: bool) -> int:
     """Dynamically toggle native `cuDNN 9.26` FP8 attention on/off (e.g. BF16 cooldown)."""
     count = 0
-    for mod in model.modules():
+    for mod in _iter_unique_raw_modules(model):  # never writes onto `torch.compile` `OptimizedModule` wrappers
         if hasattr(mod, "cudnn_fp8_attn_active"):
+            was_en = bool(getattr(mod, "cudnn_fp8_attn_active"))
             mod.cudnn_fp8_attn_active = bool(enabled)  # type: ignore[attr-defined]
+            st = mod.__dict__.get("_cudnn_fp8_ds_coef_state", None)
+            if bool(enabled) and not was_en and isinstance(st, torch.Tensor):
+                st.zero_()  # re-enable after BF16 cooldown starts from the cold heuristic again
             count += 1
     return count
 
 
 def unpatch_fa3d_cudnn_fp8(model: nn.Module) -> int:
-    """Remove native `cuDNN 9.26` FP8 `_sdpa_override` from patched `FlashAttention3D` modules."""
+    """Undo `patch_fa3d_cudnn_fp8`: restore each managed attribute (incl. any prior `_sdpa_override`) exactly."""
     restored = 0
-    for mod in model.modules():
-        if getattr(mod, "_sdpa_override", None) is _fa3d_cudnn_fp8_sdpa_dispatch:
-            delattr(mod, "_sdpa_override")
-            for attr in (
-                "_cudnn_fp8_static_ls",
-                "_cudnn_fp8_static_kv_ls",
-                "_cudnn_fp8_ds_scale_coef",
-                "cudnn_fp8_attn_active",
-            ):
-                if hasattr(mod, attr):
-                    delattr(mod, attr)
+    for mod in _iter_unique_raw_modules(model):
+        saved = getattr(mod, "_cudnn_fp8_saved_attrs", None)
+        if isinstance(saved, dict):
+            for a in _CUDNN_FP8_MANAGED_ATTRS:
+                present, val = saved.get(a, (False, None))
+                _del_instance_attr(mod, a)
+                if present:
+                    _set_instance_attr(mod, a, val)
+            delattr(mod, "_cudnn_fp8_saved_attrs")
+            restored += 1
+        elif mod.__dict__.get("_sdpa_override", None) is _fa3d_cudnn_fp8_sdpa_dispatch:
+            # Legacy patch without saved state: drop our override + settings.
+            for a in _CUDNN_FP8_MANAGED_ATTRS:
+                if a in mod.__dict__:
+                    delattr(mod, a)
             restored += 1
     return restored
 
@@ -1477,6 +1918,7 @@ __all__ = [
     "cudnn_fp8_sdpa",
     "get_cudnn_version",
     "is_cudnn_fp8_sdpa_available",
+    "new_cudnn_fp8_ds_coef_state",
     "patch_fa3d_cudnn_fp8",
     "probe_cudnn_fp8_sdpa_benchmarks",
     "set_cudnn_fp8_attn_enabled",

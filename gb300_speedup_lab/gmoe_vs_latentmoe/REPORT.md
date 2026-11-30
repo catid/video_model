@@ -107,6 +107,7 @@ rankings agree. Every MoE arm except the no-√G ablation beats Dense-128M at is
 | LatentMoE-α4-aligned | 3.7817 | −0.030 | |
 | LatentMoE-α4-aligned, router wd 0 | 3.7860 | −0.026 | |
 | LatentMoE-α4, router wd 0 | 3.7997 | −0.012 | |
+| LatentMoE-α4, LongCat-Flash proportional bias (μ=0.01) | 3.7952 | −0.017 | maxvio 0.85, \|b\|max 0.005 |
 | LatentMoE-α4 (vanilla, published) | 3.8008 | −0.011 | |
 | GMoE-G4, frozen inner-norm gain, router wd 0 | 3.8053 | −0.006 | best GMoE |
 | **GMoE-G4 (paper-faithful)** | **3.8117** | 0 | |
@@ -143,11 +144,12 @@ rankings agree. Every MoE arm except the no-√G ablation beats Dense-128M at is
   - paper-protocol shared expert I_s=576: +0.013 vs the matched fixgain arm;
   - per-group RMSNorm with frozen gain (a deviation, analogous to per-head QK-norm): no change, and layers 2–3 stay flat;
   - loss-free-bias capture: the LongCat-Flash proportional controller cuts maxvio ~8× and |b| ~8×, yet L2/L3 stay flat.
-    Flat early-layer routers are a learning-dynamics effect, not a controller artifact.
+    Flat early-layer routers are a learning-dynamics effect, not a controller artifact. With the proportional
+    controller on both families the gap is unchanged: GMoE 3.8179 vs LatentMoE 3.7952 (+0.023).
 - **The gap is closing with tokens** (@moe-scout, #1141). GMoE − LatentMoE val gap: +0.047 at step 500, +0.016 at
   2000, +0.023 at 4000, +0.011 at the end (fixgain: +0.0045). It shrinks fastest during the LR decay. Over the same
   span GMoE − FG goes +0.057 → +0.040 while LatentMoE − FG grows +0.009 → +0.030. The 1B-token wave tests this directly.
-- **Still running:** LatentMoE with the proportional controller; s2 seeds for LatentMoE; 1B-token GMoE / LatentMoE / FG
+- **Still running:** s2 seeds for LatentMoE; 1B-token GMoE / LatentMoE / FG
   and a matched-wall-clock Dense run.
 
 ### 4.3 Seeds

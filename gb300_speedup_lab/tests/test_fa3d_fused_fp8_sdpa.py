@@ -285,11 +285,17 @@ def test_s15_fake_tensor_stride_exact_non_aliasing_and_empty_edges(
         ring = torch.zeros((S15_RING_NUM_SITES, S15_RING_SLOTS), dtype=torch.int32)
 
         s15_mod._s15_rotate_amax_ring_v1(ring)
-        outs = s15_mod._s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
+        args = (
             q, k, v, v0, qw, kw, vl, cq, sq, ck, sk, ring,
             1e-6, 1.0 / math.sqrt(D), R, 1.25, 1.25, 1.35,
             True, True, True, True, True, out_bhld, return_kv, True, True, False, True, need_bwd,
         )
+        if return_kv and B > 0 and L_q == 0 and L_kv > 0:
+            # #935-6c / #1126-3: the empty-query exit cannot produce prepped K/V -> rejected by real AND fake op
+            with pytest.raises(ValueError):
+                s15_mod._s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(*args)
+            return
+        outs = s15_mod._s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(*args)
         o, stats, q8, k8, v8, qsc, rq, rk, kr, vr = outs
         assert o.shape == (B, H, L_q, D)
         assert stats.shape == (B, H, L_q, 1)
@@ -582,6 +588,7 @@ def test_s15_bitwise_determinism_steady_state() -> None:
             L_q, L_kv, R, nt_q, nt_kv, nc_q, nc_kv,
             H=H, H_CHUNK=h_chunk, HALF_D=D // 2,
             USE_Q_NORM=True, USE_K_NORM=True, USE_ROPE=True, HAS_V0=True, HAS_V_LAM=True, SKIP_V=False,
+            BATCHED_K_ROPE=False,
             BLOCK_L=block_l, BLOCK_HD=64, num_warps=4, num_stages=2,
         )
         dqw_o = torch.empty((D,), device=dev, dtype=torch.float32)
@@ -797,6 +804,8 @@ def test_s15_guardrails_nograd_checkpoint_cold_recovery_and_lifecycle() -> None:
 
     sd_before = set(fa.state_dict().keys())
     p_ids_before = {id(p) for p in fa.parameters()}
+    # post-a077ac9 upstream FlashAttention3D may own a native `s15_fp8_sdpa_active`; unpatch must restore it exactly
+    active_before = fa.__dict__.get("s15_fp8_sdpa_active", "<missing>")
 
     info1 = patch_fa3d_fused_fp8_sdpa(fa)
     assert info1["patched"] == 1
@@ -840,7 +849,7 @@ def test_s15_guardrails_nograd_checkpoint_cold_recovery_and_lifecycle() -> None:
     u_info = unpatch_fa3d_fused_fp8_sdpa(fa)
     assert u_info["restored"] == 1
     assert "_s15_fp8_sdpa_amax_ring" not in fa._buffers
-    assert not hasattr(fa, "s15_fp8_sdpa_active")
+    assert fa.__dict__.get("s15_fp8_sdpa_active", "<missing>") == active_before
     assert set(fa.state_dict().keys()) == sd_before
 
 
@@ -1327,3 +1336,314 @@ def test_s15b_fp8_sdpa_bwd_vs_bf16_ref_dq_dk_dv_and_xgrad_regression() -> None:
             nr = float(got.detach().float().norm() / (ref.detach().float().norm() + 1e-12))
             assert c >= 0.990, f"S15b step={step} {nm} cos={c:.5f} < 0.990 (norm_ratio={nr:.4f})"
             assert 0.95 <= nr <= 1.05, f"S15b step={step} {nm} norm_ratio={nr:.4f} outside [0.95, 1.05] (cos={c:.5f})"
+
+
+# =============================================================================
+# #915 [P0] regression: per-batch 3D AsymKV-TopK K-RoPE tables (BATCHED_K_ROPE)
+# =============================================================================
+
+
+def _rope_at(pos: torch.Tensor, half_d: int) -> tuple[torch.Tensor, torch.Tensor]:
+    freq = torch.exp(-math.log(10000.0) * torch.arange(half_d, device=pos.device, dtype=torch.float32) / half_d)
+    ang = pos.float()[..., None] * freq
+    return torch.cos(ang).contiguous(), torch.sin(ang).contiguous()
+
+
+def _batched_k_rope_case(dev: torch.device, B: int = 2, H: int = 4, L_q: int = 264, L_kv: int = 136, R: int = 8):
+    g = torch.Generator(device="cpu").manual_seed(915)
+    D = 128
+    q = (torch.randn(B, L_q, H, D, generator=g) * 0.6).to(dev, torch.bfloat16)
+    k = (torch.randn(B, L_kv, H, D, generator=g) * 0.6).to(dev, torch.bfloat16)
+    v = (torch.randn(B, L_kv, H, D, generator=g) * 0.6).to(dev, torch.bfloat16)
+    qw = (1.0 + 0.1 * torch.randn(D, generator=g)).to(dev)
+    kw = (1.0 + 0.1 * torch.randn(D, generator=g)).to(dev)
+    cos_q, sin_q = _rope_at(torch.arange(L_q - R, device=dev), D // 2)
+    # distinct per-batch top-K gather positions (as FlashAttention3D.build_asym_kv_topk produces)
+    pos_k = torch.stack([torch.randperm(4 * (L_kv - R), generator=g)[: L_kv - R].sort().values for _ in range(B)])
+    cos_k, sin_k = _rope_at(pos_k.to(dev), D // 2)  # [B, L_kv - R, D/2]
+    return q, k, v, qw, kw, cos_q, sin_q, cos_k, sin_k, R
+
+
+def _batched_k_rope_ref(q, k, v, qw, kw, cos_q, sin_q, cos_k, sin_k, R, do, dkr, table_of_b=None):
+    """Per-batch FP32 reference, each batch item rotated with ITS OWN 2D K table (or ``table_of_b(b)``)."""
+    outs = []
+    for b in range(q.shape[0]):
+        tb = b if table_of_b is None else table_of_b(b)
+        qb, kb, vb = (t[b:b + 1].detach().clone().requires_grad_(True) for t in (q, k, v))
+        o, (kr, _vr) = _pt_ref_prep_sdpa(qb, kb, vb, q_norm_w=qw, k_norm_w=kw, cos_q=cos_q, sin_q=sin_q,
+                                         cos_k=cos_k[tb], sin_k=sin_k[tb], n_prefix=R, return_kv=True)
+        ((o * do[b:b + 1].float()).sum() + (kr * dkr[b:b + 1].float()).sum()).backward()
+        outs.append((o.detach(), kr.detach(), qb.grad, kb.grad))
+    return [torch.cat([x[i] for x in outs]) for i in range(4)]
+
+
+def _run_s15_batched(q, k, v, qw, kw, cos_q, sin_q, cos_k, sin_k, R, ring, delayed, seed=0):
+    qs, ks, vs = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+    o, (kr, _vr) = s15_fa3d_qkv_prep_fp8_sdpa(
+        qs, ks, vs, q_norm_w=qw, k_norm_w=kw, cos_q=cos_q, sin_q=sin_q, cos_k=cos_k, sin_k=sin_k,
+        amax_ring=ring, n_prefix_tokens=R, out_bhld=False, return_kv=True, use_delayed_amax=delayed,
+    )
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    do = (torch.randn(o.shape, generator=gen) * 0.5).to(o.device, o.dtype)
+    dkr = (torch.randn(kr.shape, generator=gen) * 0.1).to(kr.device, kr.dtype)
+    ((o.float() * do.float()).sum() + (kr.float() * dkr.float()).sum()).backward()
+    return o, kr, qs.grad, ks.grad, do, dkr
+
+
+def test_s15_batched_k_rope_cpu_fallback_and_shape_validation() -> None:
+    dev = torch.device("cpu")
+    q, k, v, qw, kw, cq, sq, ck, sk, R = _batched_k_rope_case(dev)
+    o, kr, dq, dk, do, dkr = _run_s15_batched(q, k, v, qw, kw, cq, sq, ck, sk, R, None, False)
+    o_r, kr_r, dq_r, dk_r = _batched_k_rope_ref(q, k, v, qw, kw, cq, sq, ck, sk, R, do, dkr)
+    assert o.shape == o_r.shape  # o: logical [B, H, L, D] (BLHD_T memory)
+    for b in range(2):
+        assert _cos(kr[b], kr_r[b]) > 0.9999, b
+        assert _cos(o[b], o_r[b]) > 0.999, b
+        assert _cos(dk[b], dk_r[b]) > 0.999 and _cos(dq[b], dq_r[b]) > 0.999, b
+    # [1, L, D/2] squeezes to the shared table; malformed per-batch tables are rejected (no silent misread)
+    o1, kr1, *_ = _run_s15_batched(q, k, v, qw, kw, cq, sq, ck[:1], sk[:1], R, None, False)
+    o0, kr0, *_ = _run_s15_batched(q, k, v, qw, kw, cq, sq, ck[0], sk[0], R, None, False)
+    assert torch.equal(kr1, kr0) and torch.equal(o1, o0)
+    with pytest.raises(ValueError):
+        _run_s15_batched(q, k, v, qw, kw, cq, sq, torch.cat([ck, ck[:1]]), torch.cat([sk, sk[:1]]), R, None, False)
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL_FP8, reason="requires Blackwell cuDNN FP8 SDPA")
+def test_s15_batched_k_rope_gpu_step0_and_delayed_fwd_bwd() -> None:
+    """#915 P0: B=2 per-batch 3D kv_cos_sin must rotate K (fwd: Step-0 exact AND steady delayed kernels) and dK
+    (bwd kernel) with each batch item's own table -- not batch 0's."""
+    dev = torch.device("cuda")
+    q, k, v, qw, kw, cq, sq, ck, sk, R = _batched_k_rope_case(dev)
+    ring = create_s15_amax_ring(dev)
+    for step in range(3):  # step 0: exact bf16+amax kernel; steps 1-2: 1-pass delayed FP8 kernel
+        o, kr, dq, dk, do, dkr = _run_s15_batched(q, k, v, qw, kw, cq, sq, ck, sk, R, ring, True, seed=step)
+        o_r, kr_r, dq_r, dk_r = _batched_k_rope_ref(q, k, v, qw, kw, cq, sq, ck, sk, R, do, dkr)
+        _, kr_w, _, dk_w = _batched_k_rope_ref(q, k, v, qw, kw, cq, sq, ck, sk, R, do, dkr, table_of_b=lambda b: 0)
+        assert torch.isfinite(o).all() and torch.isfinite(dk).all()
+        for b in range(2):
+            assert _cos(kr[b], kr_r[b]) > 0.9999, (step, b, _cos(kr[b], kr_r[b]))
+            assert _cos(o[b], o_r[b]) > 0.99, (step, b, _cos(o[b], o_r[b]))  # o: [B, H, L, D] (BLHD_T)
+            assert _cos(dk[b], dk_r[b]) > 0.98, (step, b, _cos(dk[b], dk_r[b]))
+            assert _cos(dq[b], dq_r[b]) > 0.98, (step, b, _cos(dq[b], dq_r[b]))
+        # the old batch-0-table behaviour is clearly distinguishable for b=1 (test has teeth)
+        assert _cos(kr[1], kr_w[1]) < 0.9 and _cos(dk[1], dk_r[1]) > _cos(dk[1], dk_w[1]) + 0.05
+
+
+class _DDPLikeWrapper(nn.Module):
+    """Has `.module` but no `_orig_mod` (like DistributedDataParallel) -- #981 P1-4 eager-getattr crash."""
+
+    def __init__(self, m: nn.Module) -> None:
+        super().__init__()
+        self.module = m
+
+
+def test_s15_patch_unpatch_ddp_like_wrapper_and_rope_shape_guard_cpu() -> None:
+    fa = FlashAttention3D(d_model=256, head_dim=128, use_3d_rope=True, temporal_rope=False,
+                          rope_mode="2d_spatial", asym_kv_pool=True, asym_kv_min_hw=16)
+    w = _DDPLikeWrapper(fa)
+    patch_fa3d_fused_fp8_sdpa(w)
+    assert unpatch_fa3d_fused_fp8_sdpa(w)["restored"] == 1
+    # #981 P1-5: [1, L, D/2] cos_k with a mismatched sin_k must be rejected (no silent sin_k[1:] drop)
+    q, k, v, qw, kw, cq, sq, ck, sk, R = _batched_k_rope_case(torch.device("cpu"))
+    with pytest.raises(ValueError):
+        _run_s15_batched(q, k, v, qw, kw, cq, sq, ck[:1], sk, R, None, False)
+
+
+def test_s15_rejects_undersized_amax_ring_cpu() -> None:
+    """#981 P1-6: a [1, 6] ring used to be silently skipped by seeding yet marked seeded -> OOB delayed reads."""
+    q, k, v, qw, kw, cq, sq, ck, sk, R = _batched_k_rope_case(torch.device("cpu"))
+    for bad in (torch.zeros((1, 6), dtype=torch.int32), torch.zeros((4, 6), dtype=torch.float32)):
+        with pytest.raises(ValueError):
+            _run_s15_batched(q, k, v, qw, kw, cq, sq, ck, sk, R, bad, True)
+
+
+# =============================================================================
+# #935 [P1-1] regression: delayed observed dS scaling (ring row S15_SITE_DS)
+# =============================================================================
+
+
+def test_s15_ring_has_ds_row_and_legacy_ring_compat_cpu() -> None:
+    ring = create_s15_amax_ring(torch.device("cpu"))
+    assert tuple(ring.shape) == (s15_mod.S15_RING_ROWS, S15_RING_SLOTS) and s15_mod._s15_ring_has_ds(ring)
+    assert not s15_mod._s15_ring_has_ds(torch.zeros((S15_RING_NUM_SITES, S15_RING_SLOTS), dtype=torch.int32))
+    # CPU rotation shifts the dS row like every other site
+    ring[s15_mod.S15_SITE_DS, 5] = torch.tensor(0.125, dtype=torch.float32).view(torch.int32)
+    s15_mod._s15_rotate_amax_ring_v1(ring)
+    assert float(ring[s15_mod.S15_SITE_DS, 4].view(torch.float32)) == 0.125
+
+
+def _two_key_saturating_case(dev: torch.device, H: int = 4, L: int = 64, D: int = 128):
+    """Attention split ~50/50 between keys 0/1 whose values are +c / -c: |dS| = P(1-P)|dP0 - dP1| sm ~= 0.5 D c sm,
+    i.e. 256x above the stateless `amax_dO * amax_V * 0.25 * sm` estimate (Astra #935 P1-1)."""
+    g = torch.Generator(device="cpu").manual_seed(935)
+    u = torch.randn(D, generator=g)
+    u = u / u.norm() * 4.0
+    q = u.expand(1, L, H, D).clone()
+    k = (-u).expand(1, L, H, D).clone()
+    k[:, 0] = u
+    k[:, 1] = u + 0.05 * torch.randn(H, D, generator=g)
+    v = 0.05 * torch.randn(1, L, H, D, generator=g)
+    v[:, 0] = 1.0
+    v[:, 1] = -1.0
+    do = torch.ones(1, L, H, D)
+    return [t.to(dev, torch.bfloat16) for t in (q, k, v, do)]
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL_FP8, reason="requires Blackwell cuDNN FP8 SDPA")
+def test_s15_delayed_observed_ds_scale_fixes_saturation_gpu() -> None:
+    dev = torch.device("cuda")
+    q, k, v, do = _two_key_saturating_case(dev)
+    qr, kr, vr = (t.float().transpose(1, 2).detach().requires_grad_() for t in (q, k, v))
+    F.scaled_dot_product_attention(qr, kr, vr).backward(do.float().transpose(1, 2))
+    ring = create_s15_amax_ring(dev)
+    stats = []
+    for step in range(3):
+        qs, ks, vs = (t.clone().requires_grad_() for t in (q, k, v))
+        o = s15_fa3d_qkv_prep_fp8_sdpa(qs, ks, vs, amax_ring=ring, use_delayed_amax=True)
+        o.backward(do.transpose(1, 2))
+        torch.cuda.synchronize()
+        c_next = float(ring[s15_mod.S15_SITE_DS, 5].view(torch.float32))
+        stats.append((_cos(ks.grad, kr.grad.transpose(1, 2)),
+                      float(ks.grad.float().norm() / kr.grad.norm()), c_next))
+    # step 0 (stateless heuristic) saturates scale_dP; the observed coefficient is recorded unclipped ...
+    assert stats[0][2] > 0.0 and math.isfinite(stats[0][2])
+    assert stats[0][1] < 0.5, stats  # documents the old ~256x clipping on this adversarial case
+    # ... and from step 1 on the delayed dS scale removes the clipping
+    for c, nr, _ in stats[1:]:
+        assert c >= 0.99 and 0.95 <= nr <= 1.05, stats
+
+
+def test_s15_disable_restores_pre_patch_use_fp8_sdpa_cpu() -> None:
+    """#983-5 / #962: BF16 cooldown via set_s15_fp8_sdpa_enabled(False) must not leave native FP8 SDPA forced on."""
+    fa = FlashAttention3D(d_model=256, head_dim=128, use_3d_rope=True, temporal_rope=False,
+                          rope_mode="2d_spatial", asym_kv_pool=True, asym_kv_min_hw=16)
+    fa.use_fp8_sdpa = False
+    patch_fa3d_fused_fp8_sdpa(fa)
+    assert fa.use_fp8_sdpa is True
+    assert set_s15_fp8_sdpa_enabled(fa, False) >= 1 and fa.use_fp8_sdpa is False
+    assert set_s15_fp8_sdpa_enabled(fa, True) >= 1 and fa.use_fp8_sdpa is True
+    unpatch_fa3d_fused_fp8_sdpa(fa)
+    assert fa.use_fp8_sdpa is False
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL_FP8, reason="requires Blackwell cuDNN FP8 SDPA")
+@pytest.mark.parametrize("poison", ["zero_q", "nan_k"])
+def test_s15_zero_or_nonfinite_step0_does_not_poison_ring_gpu(poison: str) -> None:
+    """#935-4: an all-zero (-> 1e-12) or NaN (-> 3.4e38) step-0 observation used to poison the delayed ring for the
+    whole window (next unit Q saturates / every finite K quantizes to 0)."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device="cpu").manual_seed(4935)
+    B, L, H, D = 1, 256, 4, 128
+    mk = lambda: torch.randn(B, L, H, D, generator=g).to(dev, torch.bfloat16)  # noqa: E731
+    ring = create_s15_amax_ring(dev)
+    q0, k0, v0 = mk(), mk(), mk()
+    if poison == "zero_q":
+        q0 = torch.zeros_like(q0)
+    else:
+        k0[0, 3, 1, 7] = float("nan")
+    qs, ks, vs = (t.clone().requires_grad_() for t in (q0, k0, v0))
+    s15_fa3d_qkv_prep_fp8_sdpa(qs, ks, vs, amax_ring=ring, use_delayed_amax=True).float().sum().backward()
+    for step in (1, 2):
+        q, k, v = mk(), mk(), mk()
+        qs, ks, vs = (t.clone().requires_grad_() for t in (q, k, v))
+        o = s15_fa3d_qkv_prep_fp8_sdpa(qs, ks, vs, amax_ring=ring, use_delayed_amax=True)
+        o_ref = F.scaled_dot_product_attention(*(t.float().transpose(1, 2) for t in (q, k, v)))
+        assert torch.isfinite(o).all() and _cos(o, o_ref) > 0.99, (poison, step, _cos(o, o_ref))
+        o.float().sum().backward()
+        assert torch.isfinite(ks.grad).all()
+
+
+def test_s15_cpu_fallback_bwd_contiguous_grads_bf16_operands_and_empty_q_guard() -> None:
+    """#981-6: fallback grads are contiguous (match register_fake); #935-6d: fallback bwd differentiates the BF16-rounded
+    SDPA operands the forward used; #935-6c: L_q == 0 with return_kv is refused instead of returning garbage K/V."""
+    torch.manual_seed(9816)
+    B, L_q, L_kv, H, D = 2, 24, 16, 4, 128
+    q = (torch.randn(B, L_q, H, D) * 3.0).bfloat16()
+    k = (torch.randn(B, L_kv, H, D) * 3.0).bfloat16()
+    v = torch.randn(B, L_kv, H, D).bfloat16()
+    qs, ks, vs = (t.clone().requires_grad_(True) for t in (q, k, v))
+    o = s15_fa3d_qkv_prep_fp8_sdpa(qs, ks, vs, use_delayed_amax=False)
+    do = torch.randn_like(o)
+    (o.float() * do.float()).sum().backward()
+    for g in (qs.grad, ks.grad, vs.grad):
+        assert g.is_contiguous()
+    qr, kr, vr = (t.float().transpose(1, 2).requires_grad_(True) for t in (q, k, v))  # BF16 operands, FP32 math
+    (F.scaled_dot_product_attention(qr, kr, vr) * do.float()).sum().backward()
+    for got, ref in ((qs.grad, qr.grad), (ks.grad, kr.grad), (vs.grad, vr.grad)):
+        assert _cos(got, ref.transpose(1, 2)) > 0.9999
+    with pytest.raises(ValueError):
+        s15_fa3d_qkv_prep_fp8_sdpa(q[:, :0], k, v, return_kv=True, use_delayed_amax=False)
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL_FP8, reason="requires Blackwell cuDNN FP8 SDPA")
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_s15_cold_step_checkpoint_replay_uses_same_quant_branch_gpu(use_reentrant: bool) -> None:
+    """#935-5: the cold (exact) forward marks the ring seeded; the checkpoint replay must re-run the SAME exact branch
+    (not the delayed one) so the backward differentiates the forward that produced the loss."""
+    dev = torch.device("cuda")
+    g = torch.Generator(device="cpu").manual_seed(9355)
+    B, L, H, D = 1, 256, 4, 128
+    q, k, v = (torch.randn(B, L, H, D, generator=g).to(dev, torch.bfloat16) for _ in range(3))
+    do = torch.randn(B, H, L, D, generator=g).to(dev, torch.bfloat16)
+
+    def run(ckpt: bool):
+        ring = create_s15_amax_ring(dev)
+        qs, ks, vs = (t.clone().requires_grad_() for t in (q, k, v))
+        fn = lambda a, b, c: s15_fa3d_qkv_prep_fp8_sdpa(a, b, c, amax_ring=ring, use_delayed_amax=True)  # noqa: E731
+        o = grad_checkpoint(fn, qs, ks, vs, use_reentrant=use_reentrant) if ckpt else fn(qs, ks, vs)
+        (o.float() * do.float()).sum().backward()
+        return o.detach(), qs.grad, ks.grad, vs.grad
+
+    ref, got = run(False), run(True)
+    assert torch.equal(ref[0], got[0])
+    for a, b in zip(ref[1:], got[1:]):
+        assert _cos(a, b) > 0.99999, _cos(a, b)
+
+
+def test_s15_empty_query_backward_does_not_mark_do_seeded_cpu() -> None:
+    """#1119-1: an empty-shape backward seeds nothing, so it must not mark the dO site seeded either."""
+    ring = create_s15_amax_ring(torch.device("cpu"))
+    q = torch.randn(1, 0, 2, 128, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, 4, 2, 128, dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(1, 4, 2, 128, dtype=torch.bfloat16, requires_grad=True)
+    o = s15_fa3d_qkv_prep_fp8_sdpa(q, k, v, amax_ring=ring, use_delayed_amax=True)
+    o.float().sum().backward()
+    assert not s15_mod._is_s15_ring_seeded(ring, 1 << S15_SITE_DO)
+    assert not s15_mod._is_s15_ring_seeded(ring, (1 << S15_SITE_Q) | (1 << S15_SITE_K) | (1 << S15_SITE_V))
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL_FP8, reason="requires Blackwell cuDNN FP8 SDPA")
+def test_s15_ds_observe_rejects_zero_denominator_gpu() -> None:
+    """#1119-2: V == 0 (amax_V = 0) must not record a bogus huge dS coefficient into ring[S15_SITE_DS, 5]."""
+    dev = torch.device("cuda")
+    q = torch.randn(1, 128, 4, 128, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, 128, 4, 128, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    v = torch.zeros(1, 128, 4, 128, device=dev, dtype=torch.bfloat16, requires_grad=True)
+    ring = create_s15_amax_ring(dev)
+    s15_fa3d_qkv_prep_fp8_sdpa(q, k, v, amax_ring=ring, use_delayed_amax=True).float().sum().backward()
+    torch.cuda.synchronize()
+    assert int(ring[s15_mod.S15_SITE_DS, 5]) == 0
+
+
+def test_s15_zero_heads_empty_shape_touches_no_ring_state_cpu() -> None:
+    """#1126-1: H == 0 is an empty shape: no Q/K/V/dO seeded marks and no last-branch bit on the ring."""
+    ring = create_s15_amax_ring(torch.device("cpu"))
+    q = torch.randn(1, 2, 0, 128, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(1, 2, 0, 128, dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(1, 2, 0, 128, dtype=torch.bfloat16, requires_grad=True)
+    o = s15_fa3d_qkv_prep_fp8_sdpa(q, k, v, amax_ring=ring, use_delayed_amax=True)
+    o.float().sum().backward()
+    assert s15_mod._S15_RING_SEEDED_MASK.get(s15_mod._s15_ring_key(ring), 0) == 0
+
+
+def test_s15_failed_forward_does_not_rotate_warm_ring_cpu() -> None:
+    """#1154: shape validation happens before any ring rotation, so a failing call leaves warm history intact."""
+    ring = create_s15_amax_ring(torch.device("cpu"))
+    ring.copy_(torch.arange(ring.numel(), dtype=torch.int32).view_as(ring) + 1)
+    s15_mod._mark_s15_ring_seeded(ring, (1 << S15_SITE_Q) | (1 << S15_SITE_K) | (1 << S15_SITE_V) | (1 << S15_SITE_DO))
+    before = ring.clone()
+    q, k, v = (torch.randn(1, 16, 2, 128, dtype=torch.bfloat16, requires_grad=True) for _ in range(3))
+    with pytest.raises(ValueError):
+        s15_fa3d_qkv_prep_fp8_sdpa(q, k, v, q_norm_w=torch.ones(64), k_norm_w=torch.ones(128), amax_ring=ring,
+                                   use_delayed_amax=True)
+    assert torch.equal(ring, before)

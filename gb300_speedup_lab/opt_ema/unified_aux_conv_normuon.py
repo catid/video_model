@@ -885,11 +885,21 @@ def patch_hybrid_optimizer_unified_aux_conv(
                 if cur_opt_conv is not None and cur_opt_conv is not sub and cur_opt_conv not in aux_opt.sub_optimizers:
                     optimizer.aux_conv_opt = sub
         if unified_opt is not None:
-            aux_opt.param_groups = []
-            for sub in aux_opt.sub_optimizers:
-                for g in sub.param_groups:
+            # #1184/#1187 (upstream bb0530a compat): `_CompositeAuxOptimizer.param_groups` is now a
+            # dynamic read-only `@property` returning live child groups; only assign on legacy instances!
+            aux_pg_prop = getattr(type(aux_opt), "param_groups", None)
+            if isinstance(aux_pg_prop, property) and aux_pg_prop.fset is None:
+                refresh_fn = getattr(aux_opt, "_refresh_param_groups", None)
+                if callable(refresh_fn):
+                    refresh_fn()
+                for g in aux_opt.param_groups:
                     g.setdefault("base_lr", float(g["lr"]))
-                    aux_opt.param_groups.append(g)
+            else:
+                aux_opt.param_groups = []
+                for sub in aux_opt.sub_optimizers:
+                    for g in sub.param_groups:
+                        g.setdefault("base_lr", float(g["lr"]))
+                        aux_opt.param_groups.append(g)
     elif isinstance(aux_opt, NorMuonOptimizer) and not isinstance(
         aux_opt, UnifiedAuxConvNorMuonOptimizer
     ):
@@ -905,19 +915,27 @@ def patch_hybrid_optimizer_unified_aux_conv(
             optimizer.aux_conv_opt = unified_opt
 
     if unified_opt is not None and hasattr(optimizer, "param_groups"):
-        # Rebuild HybridOptimizer.param_groups cleanly
-        rebuilt: list[dict[str, Any]] = []
-        mat_opt = getattr(optimizer, "matrix_opt", None)
-        if mat_opt is not None:
-            for g in mat_opt.param_groups:
+        # Rebuild or refresh HybridOptimizer.param_groups cleanly (compat with bb0530a read-only @property!)
+        opt_pg_prop = getattr(type(optimizer), "param_groups", None)
+        if isinstance(opt_pg_prop, property) and opt_pg_prop.fset is None:
+            refresh_fn = getattr(optimizer, "_refresh_param_groups", None)
+            if callable(refresh_fn):
+                refresh_fn()
+            for g in optimizer.param_groups:
                 g.setdefault("base_lr", float(g["lr"]))
-                rebuilt.append(g)
-        cur_aux = getattr(optimizer, "aux_opt", None)
-        if cur_aux is not None:
-            for g in cur_aux.param_groups:
-                g.setdefault("base_lr", float(g["lr"]))
-                rebuilt.append(g)
-        optimizer.param_groups = rebuilt
+        else:
+            rebuilt: list[dict[str, Any]] = []
+            mat_opt = getattr(optimizer, "matrix_opt", None)
+            if mat_opt is not None:
+                for g in mat_opt.param_groups:
+                    g.setdefault("base_lr", float(g["lr"]))
+                    rebuilt.append(g)
+            cur_aux = getattr(optimizer, "aux_opt", None)
+            if cur_aux is not None:
+                for g in cur_aux.param_groups:
+                    g.setdefault("base_lr", float(g["lr"]))
+                    rebuilt.append(g)
+            optimizer.param_groups = rebuilt
 
     return unified_opt
 

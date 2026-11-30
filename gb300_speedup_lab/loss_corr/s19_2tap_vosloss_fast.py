@@ -3307,11 +3307,41 @@ def s19_fused_add2_groupnorm_gelu(
 
 
 def _s19_prompt_patch_embed_forward(
-    self: Any, frames: torch.Tensor, prompt_mask: torch.Tensor
+    self: Any,
+    frames: torch.Tensor,
+    prompt_mask: torch.Tensor,
+    *,
+    id_emb_s16: torch.Tensor | None = None,
+    id_emb_s16_max: torch.Tensor | None = None,
+    valid_objects: torch.Tensor | None = None,
+    id_gamma_s16: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """`S19-P1` `PromptPatchEmbed.forward`: Patchify + Blackwell cuBLAS GEMM + fused emb add (`6.18x`!)."""
+    """`S19-P1` `PromptPatchEmbed.forward`: Patchify + Blackwell cuBLAS GEMM + fused emb add (`6.18x`!).
+
+    `bb0530a` Gen 10 signature: the K-object prompt union (`valid_objects` masking + `amax` over K) is mirrored
+    exactly; the ID-embedding path (`id_emb_s16 is not None`) delegates to the original upstream forward.
+    """
     B, T, C, H, W = frames.shape
     P = int(self.patch_size)
+    gen10_kw: dict[str, Any] = {
+        k: v
+        for k, v in (
+            ("id_emb_s16", id_emb_s16),
+            ("id_emb_s16_max", id_emb_s16_max),
+            ("valid_objects", valid_objects),
+            ("id_gamma_s16", id_gamma_s16),
+        )
+        if v is not None
+    }
+    if id_emb_s16 is not None:
+        return self._orig_s19_pe_forward(frames, prompt_mask, **gen10_kw)
+    if prompt_mask.ndim == 4 and (int(prompt_mask.shape[1]) > 1 or valid_objects is not None):
+        # Exact mirror of upstream `pm_union` (FP mask multiply by {0,1} + exact `amax`).
+        if valid_objects is not None:
+            v_mask = valid_objects.to(device=prompt_mask.device, dtype=prompt_mask.dtype)[:, :, None, None]
+            prompt_mask = prompt_mask * v_mask
+        prompt_mask = prompt_mask.amax(dim=1, keepdim=True)
+        gen10_kw = {}
     if (
         (not frames.is_cuda)
         or (not _HAS_TRITON)
@@ -3345,7 +3375,7 @@ def _s19_prompt_patch_embed_forward(
         or _submod_has_hooks(self.rgb_proj, self.prompt_proj)
         or (self.prompt_max_proj is not None and _submod_has_hooks(self.prompt_max_proj))
     ):
-        return self._orig_s19_pe_forward(frames, prompt_mask)
+        return self._orig_s19_pe_forward(frames, prompt_mask, **gen10_kw)
 
     Hp, Wp = H // P, W // P
     D = int(self.rgb_proj.out_channels)

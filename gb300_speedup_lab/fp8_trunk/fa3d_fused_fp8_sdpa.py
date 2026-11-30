@@ -98,6 +98,16 @@ S15_STATIC_KV_LS: frozenset[int] = STATIC_ASYM_KV_LS | frozenset({2824, 3272, 44
 S15_SITE_DO: int = 3
 S15_RING_NUM_SITES: int = 4
 S15_RING_SLOTS: int = 6  # [hist0, hist1, hist2, hist3, cur_max, next_amax]
+# Row 4 (#935 P1-1): delayed *observed* dS coefficient c = amax(dS) / (amax_dO * amax_V), reported unclipped by the
+# cuDNN FP8 bwd graph (`amax_dP` output, GB300-verified even when scale_dP saturates).  Rings with only 4 rows
+# (legacy / native) fall back to the stateless `|sm_scale| * ds_scale_coef` heuristic.
+S15_SITE_DS: int = 4
+S15_RING_ROWS: int = 5
+S15_DS_HEADROOM: float = 2.0
+
+
+def _s15_ring_has_ds(ring: torch.Tensor | None) -> bool:
+    return ring is not None and ring.numel() >= S15_RING_ROWS * S15_RING_SLOTS
 
 # Conservative `walnut` Gen 8B headrooms:
 # - Q/K are Unit-RMSNormed -> 1.25x headroom gives ~0.0% clipping with near-exact FP8 dynamic range
@@ -162,8 +172,8 @@ def _s15_ring_key(ring: torch.Tensor) -> int:
 
 
 def create_s15_amax_ring(device: torch.device | str) -> torch.Tensor:
-    """Create a fresh `[4, 6]` `int32` delayed-amax ring for `S15` (`Q, K, V, dO`)."""
-    ring = torch.zeros((S15_RING_NUM_SITES, S15_RING_SLOTS), device=device, dtype=torch.int32)
+    """Create a fresh `[5, 6]` `int32` delayed-amax ring for `S15` (`Q, K, V, dO` + observed `dS` coefficient)."""
+    ring = torch.zeros((S15_RING_ROWS, S15_RING_SLOTS), device=device, dtype=torch.int32)
     key = id(ring)
     old_fin = _S15_RING_FINALIZERS.pop(key, None)
     if old_fin is not None:
@@ -185,6 +195,21 @@ def _is_s15_ring_seeded(ring: torch.Tensor, site_mask: int) -> bool:
 def _mark_s15_ring_seeded(ring: torch.Tensor, site_mask: int) -> None:
     k = _s15_ring_key(ring)
     _S15_RING_SEEDED_MASK[k] = _S15_RING_SEEDED_MASK.get(k, 0) | site_mask
+
+
+# bit 30 of the host seeded mask: "the last non-recompute forward on this ring took the exact (cold) branch", so an
+# activation-checkpoint replay (use_reentrant=False) re-runs that SAME branch (#935-5) instead of the delayed one
+_S15_LAST_EXACT_BIT: int = 1 << 30
+
+
+def _s15_last_fwd_exact(ring: torch.Tensor) -> bool:
+    return bool(_S15_RING_SEEDED_MASK.get(_s15_ring_key(ring), 0) & _S15_LAST_EXACT_BIT)
+
+
+def _s15_set_last_fwd_exact(ring: torch.Tensor, exact: bool) -> None:
+    k = _s15_ring_key(ring)
+    m = _S15_RING_SEEDED_MASK.get(k, 0)
+    _S15_RING_SEEDED_MASK[k] = (m | _S15_LAST_EXACT_BIT) if exact else (m & ~_S15_LAST_EXACT_BIT)
 
 
 def reset_s15_amax_ring(ring: torch.Tensor) -> None:
@@ -308,12 +333,15 @@ if _HAS_TRITON:
         ring_ptr,        # [4, 6] int32
     ):
         """Seed `ring[0..2, 0:5]` directly from exact Step-0 `[s_q*448, s_k*448, amax_v]` (0 D2H syncs!)."""
-        aq = tl.maximum(tl.load(qkv_scales_ptr + 0) * 448.0, 1e-12)
-        ak = tl.maximum(tl.load(qkv_scales_ptr + 1) * 448.0, 1e-12)
-        av = tl.maximum(tl.load(qkv_scales_ptr + 3), 1e-12)
-        aq_i = tl.cast(aq, tl.int32, bitcast=True)
-        ak_i = tl.cast(ak, tl.int32, bitcast=True)
-        av_i = tl.cast(av, tl.int32, bitcast=True)
+        # #935-4: an all-zero / non-finite exact observation must NOT seed the ring (the 1e-12 amax floor of the exact
+        # scale-cast would make the next unit tensor saturate; 3.4e38 would zero every value) -> store 0 so the
+        # cold-recovery fallback is used instead (1.5e-12 separates the floor from any real amax)
+        aq = tl.load(qkv_scales_ptr + 0) * 448.0
+        ak = tl.load(qkv_scales_ptr + 1) * 448.0
+        av = tl.load(qkv_scales_ptr + 3)
+        aq_i = tl.where((aq > 1.5e-12) & (aq < 3.0e38), tl.cast(aq, tl.int32, bitcast=True), 0)
+        ak_i = tl.where((ak > 1.5e-12) & (ak < 3.0e38), tl.cast(ak, tl.int32, bitcast=True), 0)
+        av_i = tl.where((av > 1.5e-12) & (av < 3.0e38), tl.cast(av, tl.int32, bitcast=True), 0)
         offs = tl.arange(0, 8)
         m5 = offs < 5
         tl.store(ring_ptr + 0 * 6 + offs, aq_i, mask=m5)
@@ -329,8 +357,8 @@ if _HAS_TRITON:
         ring_ptr,        # [4, 6] int32
     ):
         """Seed `ring[3, 0:5]` directly from exact Step-0 `s_do * 448.0` (0 D2H syncs!)."""
-        ado = tl.maximum(tl.load(bwd_scales_ptr + 0) * 448.0, 1e-12)
-        ado_i = tl.cast(ado, tl.int32, bitcast=True)
+        ado = tl.load(bwd_scales_ptr + 0) * 448.0
+        ado_i = tl.where((ado > 1.5e-12) & (ado < 3.0e38), tl.cast(ado, tl.int32, bitcast=True), 0)  # #935-4
         offs = tl.arange(0, 8)
         m5 = offs < 5
         tl.store(ring_ptr + 3 * 6 + offs, ado_i, mask=m5)
@@ -373,6 +401,7 @@ if _HAS_TRITON:
         USE_K_NORM: tl.constexpr,
         USE_ROPE: tl.constexpr,
         HAS_V0: tl.constexpr,
+        BATCHED_K_ROPE: tl.constexpr,
         HAS_V_LAM: tl.constexpr,
         OUT_BHLD: tl.constexpr,
         STORE_K_BF16: tl.constexpr,
@@ -404,9 +433,9 @@ if _HAS_TRITON:
             q_raw_i = tl.load(ring_ptr + 0 * 6 + 4)
             k_raw_i = tl.load(ring_ptr + 1 * 6 + 4)
             v_raw_i = tl.load(ring_ptr + 2 * 6 + 4)
-            aq_eff = tl.where(q_raw_i > 0, tl.cast(q_raw_i, tl.float32, bitcast=True) * hr_q, 4.0)
-            ak_eff = tl.where(k_raw_i > 0, tl.cast(k_raw_i, tl.float32, bitcast=True) * hr_k, 4.0)
-            av_eff = tl.where(v_raw_i > 0, tl.cast(v_raw_i, tl.float32, bitcast=True) * hr_v, 8.0)
+            aq_eff = tl.where(q_raw_i > 0, tl.minimum(tl.cast(q_raw_i, tl.float32, bitcast=True) * hr_q, 3.0e38), 4.0)
+            ak_eff = tl.where(k_raw_i > 0, tl.minimum(tl.cast(k_raw_i, tl.float32, bitcast=True) * hr_k, 3.0e38), 4.0)
+            av_eff = tl.where(v_raw_i > 0, tl.minimum(tl.cast(v_raw_i, tl.float32, bitcast=True) * hr_v, 3.0e38), 8.0)
             aq_eff = tl.maximum(aq_eff, 1e-12)
             ak_eff = tl.maximum(ak_eff, 1e-12)
             av_eff = tl.maximum(av_eff, 1e-12)
@@ -423,7 +452,7 @@ if _HAS_TRITON:
 
             q_raw_i = tl.load(ring_ptr + 0 * 6 + 4)
             aq_eff = tl.maximum(
-                tl.where(q_raw_i > 0, tl.cast(q_raw_i, tl.float32, bitcast=True) * hr_q, 4.0),
+                tl.where(q_raw_i > 0, tl.minimum(tl.cast(q_raw_i, tl.float32, bitcast=True) * hr_q, 3.0e38), 4.0),
                 1e-12,
             )
             inv_sq = 448.0 / aq_eff
@@ -463,8 +492,8 @@ if _HAS_TRITON:
                 if UPDATE_NEXT:
                     a1 = tl.abs(y1)
                     a2 = tl.abs(y2)
-                    a1 = tl.where(mask_2d, tl.where(a1 == a1, tl.minimum(a1, 3.4e38), 3.4e38), 0.0)
-                    a2 = tl.where(mask_2d, tl.where(a2 == a2, tl.minimum(a2, 3.4e38), 3.4e38), 0.0)
+                    a1 = tl.where(mask_2d, tl.where(a1 <= 3.4e38, a1, 0.0), 0.0)
+                    a2 = tl.where(mask_2d, tl.where(a2 <= 3.4e38, a2, 0.0), 0.0)
                     local_max_q = tl.maximum(local_max_q, tl.max(tl.maximum(a1, a2)))
 
                 q1_fp8 = tl.clamp(y1 * inv_sq, -448.0, 448.0).to(tl.float8e4nv)
@@ -489,11 +518,11 @@ if _HAS_TRITON:
             k_raw_i = tl.load(ring_ptr + 1 * 6 + 4)
             v_raw_i = tl.load(ring_ptr + 2 * 6 + 4)
             ak_eff = tl.maximum(
-                tl.where(k_raw_i > 0, tl.cast(k_raw_i, tl.float32, bitcast=True) * hr_k, 4.0),
+                tl.where(k_raw_i > 0, tl.minimum(tl.cast(k_raw_i, tl.float32, bitcast=True) * hr_k, 3.0e38), 4.0),
                 1e-12,
             )
             av_eff = tl.maximum(
-                tl.where(v_raw_i > 0, tl.cast(v_raw_i, tl.float32, bitcast=True) * hr_v, 8.0),
+                tl.where(v_raw_i > 0, tl.minimum(tl.cast(v_raw_i, tl.float32, bitcast=True) * hr_v, 3.0e38), 8.0),
                 1e-12,
             )
             inv_sk = 448.0 / ak_eff
@@ -502,9 +531,11 @@ if _HAS_TRITON:
             if USE_ROPE:
                 rot_l = tl.maximum(l_offs - n_prefix, 0)
                 rot_m = (l_offs >= n_prefix) & l_mask
+                # AsymKV-TopK: per-batch 3D [B, L_kv - R, HALF_D] K-RoPE tables (#915 P0)
+                k_b_off = (b.to(tl.int64) * (L_kv - n_prefix) * HALF_D) if BATCHED_K_ROPE else tl.full((), 0, tl.int64)
                 cs_offs = rot_l[:, None].to(tl.int64) * HALF_D + d_offs[None, :].to(tl.int64)
-                cos_k = tl.load(cos_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
-                sin_k = tl.load(sin_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+                cos_k = tl.load(cos_k_ptr + k_b_off + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
+                sin_k = tl.load(sin_k_ptr + k_b_off + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
 
             if USE_K_NORM:
                 kw1 = tl.load(kw_ptr + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
@@ -543,8 +574,8 @@ if _HAS_TRITON:
                 if UPDATE_NEXT:
                     ka1 = tl.abs(ky1)
                     ka2 = tl.abs(ky2)
-                    ka1 = tl.where(mask_2d, tl.where(ka1 == ka1, tl.minimum(ka1, 3.4e38), 3.4e38), 0.0)
-                    ka2 = tl.where(mask_2d, tl.where(ka2 == ka2, tl.minimum(ka2, 3.4e38), 3.4e38), 0.0)
+                    ka1 = tl.where(mask_2d, tl.where(ka1 <= 3.4e38, ka1, 0.0), 0.0)
+                    ka2 = tl.where(mask_2d, tl.where(ka2 <= 3.4e38, ka2, 0.0), 0.0)
                     local_max_k = tl.maximum(local_max_k, tl.max(tl.maximum(ka1, ka2)))
 
                 tl.store(k_fp8_ptr + out_base, tl.clamp(ky1 * inv_sk, -448.0, 448.0).to(tl.float8e4nv), mask=mask_2d)
@@ -572,8 +603,8 @@ if _HAS_TRITON:
                 if UPDATE_NEXT:
                     va1 = tl.abs(vy1)
                     va2 = tl.abs(vy2)
-                    va1 = tl.where(mask_2d, tl.where(va1 == va1, tl.minimum(va1, 3.4e38), 3.4e38), 0.0)
-                    va2 = tl.where(mask_2d, tl.where(va2 == va2, tl.minimum(va2, 3.4e38), 3.4e38), 0.0)
+                    va1 = tl.where(mask_2d, tl.where(va1 <= 3.4e38, va1, 0.0), 0.0)
+                    va2 = tl.where(mask_2d, tl.where(va2 <= 3.4e38, va2, 0.0), 0.0)
                     local_max_v = tl.maximum(local_max_v, tl.max(tl.maximum(va1, va2)))
 
                 tl.store(v_fp8_ptr + out_base, tl.clamp(vy1 * inv_sv, -448.0, 448.0).to(tl.float8e4nv), mask=mask_2d)
@@ -614,6 +645,7 @@ if _HAS_TRITON:
         USE_K_NORM: tl.constexpr,
         USE_ROPE: tl.constexpr,
         HAS_V0: tl.constexpr,
+        BATCHED_K_ROPE: tl.constexpr,
         HAS_V_LAM: tl.constexpr,
         OUT_BHLD: tl.constexpr,
         BLOCK_L: tl.constexpr,
@@ -669,8 +701,8 @@ if _HAS_TRITON:
 
                 a1 = tl.abs(y1)
                 a2 = tl.abs(y2)
-                a1 = tl.where(mask_2d, tl.where(a1 == a1, tl.minimum(a1, 3.4e38), 3.4e38), 0.0)
-                a2 = tl.where(mask_2d, tl.where(a2 == a2, tl.minimum(a2, 3.4e38), 3.4e38), 0.0)
+                a1 = tl.where(mask_2d, tl.where(a1 <= 3.4e38, a1, 0.0), 0.0)
+                a2 = tl.where(mask_2d, tl.where(a2 <= 3.4e38, a2, 0.0), 0.0)
                 local_max_q = tl.maximum(local_max_q, tl.max(tl.maximum(a1, a2)))
 
                 if OUT_BHLD:
@@ -689,9 +721,11 @@ if _HAS_TRITON:
             if USE_ROPE:
                 rot_l = tl.maximum(l_offs - n_prefix, 0)
                 rot_m = (l_offs >= n_prefix) & l_mask
+                # AsymKV-TopK: per-batch 3D [B, L_kv - R, HALF_D] K-RoPE tables (#915 P0)
+                k_b_off = (b.to(tl.int64) * (L_kv - n_prefix) * HALF_D) if BATCHED_K_ROPE else tl.full((), 0, tl.int64)
                 cs_offs = rot_l[:, None].to(tl.int64) * HALF_D + d_offs[None, :].to(tl.int64)
-                cos_k = tl.load(cos_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
-                sin_k = tl.load(sin_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+                cos_k = tl.load(cos_k_ptr + k_b_off + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
+                sin_k = tl.load(sin_k_ptr + k_b_off + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
             if USE_K_NORM:
                 kw1 = tl.load(kw_ptr + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
                 kw2 = tl.load(kw_ptr + HALF_D + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
@@ -723,8 +757,8 @@ if _HAS_TRITON:
 
                 ka1 = tl.abs(ky1)
                 ka2 = tl.abs(ky2)
-                ka1 = tl.where(mask_2d, tl.where(ka1 == ka1, tl.minimum(ka1, 3.4e38), 3.4e38), 0.0)
-                ka2 = tl.where(mask_2d, tl.where(ka2 == ka2, tl.minimum(ka2, 3.4e38), 3.4e38), 0.0)
+                ka1 = tl.where(mask_2d, tl.where(ka1 <= 3.4e38, ka1, 0.0), 0.0)
+                ka2 = tl.where(mask_2d, tl.where(ka2 <= 3.4e38, ka2, 0.0), 0.0)
                 local_max_k = tl.maximum(local_max_k, tl.max(tl.maximum(ka1, ka2)))
                 tl.store(k_out_ptr + out_base, ky1, mask=mask_2d)
                 tl.store(k_out_ptr + out_base + HALF_D, ky2, mask=mask_2d)
@@ -745,8 +779,8 @@ if _HAS_TRITON:
 
                 va1 = tl.abs(vy1)
                 va2 = tl.abs(vy2)
-                va1 = tl.where(mask_2d, tl.where(va1 == va1, tl.minimum(va1, 3.4e38), 3.4e38), 0.0)
-                va2 = tl.where(mask_2d, tl.where(va2 == va2, tl.minimum(va2, 3.4e38), 3.4e38), 0.0)
+                va1 = tl.where(mask_2d, tl.where(va1 <= 3.4e38, va1, 0.0), 0.0)
+                va2 = tl.where(mask_2d, tl.where(va2 <= 3.4e38, va2, 0.0), 0.0)
                 local_max_v = tl.maximum(local_max_v, tl.max(tl.maximum(va1, va2)))
                 tl.store(v_out_ptr + out_base, vy1, mask=mask_2d)
                 tl.store(v_out_ptr + out_base + HALF_D, vy2, mask=mask_2d)
@@ -764,8 +798,12 @@ if _HAS_TRITON:
         N,
         hr_do,
         sm_ds_coef,
+        hr_ds,
+        ds_lo_coef,
+        ds_hi_coef,
         UPDATE_NEXT: tl.constexpr,
         BLOCK: tl.constexpr,
+        HAS_DS: tl.constexpr,
     ):
         """1-Pass Delayed-Amax `dO -> FP8 E4M3` + `bwd_scales[0..2]` + `next_amax` (ZERO double-read of dO!)."""
         pid = tl.program_id(0).to(tl.int64)
@@ -775,7 +813,7 @@ if _HAS_TRITON:
 
         raw_i = tl.load(ring_ptr + 3 * 6 + 4)
         amax_do = tl.maximum(
-            tl.where(raw_i > 0, tl.cast(raw_i, tl.float32, bitcast=True) * hr_do, 0.5),
+            tl.where(raw_i > 0, tl.minimum(tl.cast(raw_i, tl.float32, bitcast=True) * hr_do, 3.0e38), 0.5),
             1e-12,
         )
         s_do = amax_do * (1.0 / 448.0)
@@ -783,7 +821,14 @@ if _HAS_TRITON:
 
         if pid == 0:
             amax_v = tl.load(qkv_scales_ptr + 3)
-            est_ds = tl.clamp(amax_do * amax_v * sm_ds_coef, 1e-20, 1e20)
+            c_ds = sm_ds_coef
+            if HAS_DS:
+                # delayed observed coefficient (max over 4 steps) x headroom, bounded by
+                # [cold/64, 0.5 * D * |sm_scale|] (the latter is the provable |dS| bound: P(1-P) |dP_i - dP_j|)
+                raw_ds = tl.load(ring_ptr + 4 * 6 + 4)
+                c_obs = tl.minimum(tl.cast(raw_ds, tl.float32, bitcast=True) * hr_ds, 3.0e38)
+                c_ds = tl.where(raw_ds > 0, tl.minimum(tl.maximum(c_obs, ds_lo_coef), ds_hi_coef), sm_ds_coef)
+            est_ds = tl.clamp(amax_do * amax_v * c_ds, 1e-20, 1e20)
             tl.store(bwd_scales_ptr + 0, s_do)
             tl.store(bwd_scales_ptr + 1, 448.0 / est_ds)
             tl.store(bwd_scales_ptr + 2, est_ds * (1.0 / 448.0))
@@ -797,7 +842,7 @@ if _HAS_TRITON:
             xv = tl.load(do_ptr + idx, mask=m, other=0.0).to(tl.float32)
             if UPDATE_NEXT:
                 ax = tl.abs(xv)
-                ax = tl.where(m, tl.where(ax == ax, tl.minimum(ax, 3.4e38), 3.4e38), 0.0)
+                ax = tl.where(m, tl.where(ax <= 3.4e38, ax, 0.0), 0.0)
                 local_max = tl.maximum(local_max, tl.max(ax, axis=0))
             qv = tl.clamp(xv * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
             tl.store(out_fp8_ptr + idx, qv, mask=m)
@@ -821,9 +866,13 @@ if _HAS_TRITON:
         n_tiles_l,
         hr_do,
         sm_ds_coef,
+        hr_ds,
+        ds_lo_coef,
+        ds_hi_coef,
         D: tl.constexpr,
         BLOCK_L: tl.constexpr,
         UPDATE_NEXT: tl.constexpr,
+        HAS_DS: tl.constexpr,
     ):
         """`S15b` Persistent Zero-Copy Strided 1-Pass Delayed-Amax `dO (BLHD <-> BHLD) -> FP8 E4M3`."""
         pid = tl.program_id(0).to(tl.int64)
@@ -841,7 +890,7 @@ if _HAS_TRITON:
 
         raw_i = tl.load(ring_ptr + 3 * 6 + 4)
         amax_do = tl.maximum(
-            tl.where(raw_i > 0, tl.cast(raw_i, tl.float32, bitcast=True) * hr_do, 0.5),
+            tl.where(raw_i > 0, tl.minimum(tl.cast(raw_i, tl.float32, bitcast=True) * hr_do, 3.0e38), 0.5),
             1e-12,
         )
         s_do = amax_do * (1.0 / 448.0)
@@ -849,7 +898,14 @@ if _HAS_TRITON:
 
         if pid == 0:
             amax_v = tl.load(qkv_scales_ptr + 3)
-            est_ds = tl.clamp(amax_do * amax_v * sm_ds_coef, 1e-20, 1e20)
+            c_ds = sm_ds_coef
+            if HAS_DS:
+                # delayed observed coefficient (max over 4 steps) x headroom, bounded by
+                # [cold/64, 0.5 * D * |sm_scale|] (the latter is the provable |dS| bound: P(1-P) |dP_i - dP_j|)
+                raw_ds = tl.load(ring_ptr + 4 * 6 + 4)
+                c_obs = tl.minimum(tl.cast(raw_ds, tl.float32, bitcast=True) * hr_ds, 3.0e38)
+                c_ds = tl.where(raw_ds > 0, tl.minimum(tl.maximum(c_obs, ds_lo_coef), ds_hi_coef), sm_ds_coef)
+            est_ds = tl.clamp(amax_do * amax_v * c_ds, 1e-20, 1e20)
             tl.store(bwd_scales_ptr + 0, s_do)
             tl.store(bwd_scales_ptr + 1, 448.0 / est_ds)
             tl.store(bwd_scales_ptr + 2, est_ds * (1.0 / 448.0))
@@ -871,7 +927,7 @@ if _HAS_TRITON:
             xv = tl.load(do_ptr + src_offs, mask=m, other=0.0).to(tl.float32)
             if UPDATE_NEXT:
                 ax = tl.abs(xv)
-                ax = tl.where(m, tl.where(ax == ax, tl.minimum(ax, 3.4e38), 3.4e38), 0.0)
+                ax = tl.where(m, tl.where(ax <= 3.4e38, ax, 0.0), 0.0)
                 local_max = tl.maximum(local_max, tl.max(ax))
             qv = tl.clamp(xv * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
             tl.store(out_fp8_ptr + dst_offs, qv, mask=m)
@@ -879,6 +935,20 @@ if _HAS_TRITON:
 
         if UPDATE_NEXT:
             tl.atomic_max(ring_ptr + 3 * 6 + 5, tl.cast(local_max, tl.int32, bitcast=True))
+
+    @triton.jit
+    def _s15_ds_observe_kernel(amax_dp_ptr, bwd_scales_ptr, qkv_scales_ptr, ring_ptr):
+        """Record c = amax(dS) / (amax_dO * amax_V) of this backward into the dS row `next` slot (atomic max over
+        micro-batches; non-finite / non-positive observations are dropped so they never poison the ring)."""
+        a_ds = tl.load(amax_dp_ptr)
+        denom = tl.load(bwd_scales_ptr) * 448.0 * tl.load(qkv_scales_ptr + 3)
+        # reject NaN / zero / huge denominators and observations outright (#1119-2): a clamped denom would turn a
+        # zero dO or V into a bogus huge finite c that passes the range test
+        denom_ok = (denom == denom) & (denom > 1e-30) & (denom < 3.0e38)
+        a_ok = (a_ds == a_ds) & (a_ds > 0.0) & (a_ds < 3.0e38)
+        c = a_ds / tl.where(denom_ok, denom, 1.0)
+        ok = denom_ok & a_ok & (c == c) & (c > 0.0) & (c < 3.0e38)
+        tl.atomic_max(ring_ptr + 4 * 6 + 5, tl.cast(tl.where(ok, c, 0.0), tl.int32, bitcast=True), mask=ok)
 
     @triton.jit
     def _s15_fa3d_qkv_prep_bwd_kernel(
@@ -922,6 +992,7 @@ if _HAS_TRITON:
         USE_K_NORM: tl.constexpr,
         USE_ROPE: tl.constexpr,
         HAS_V0: tl.constexpr,
+        BATCHED_K_ROPE: tl.constexpr,
         HAS_V_LAM: tl.constexpr,
         SKIP_V: tl.constexpr,
         BLOCK_L: tl.constexpr,
@@ -1025,9 +1096,11 @@ if _HAS_TRITON:
                 if USE_ROPE:
                     rot_l = tl.maximum(l_offs - n_prefix, 0)
                     rot_m = (l_offs >= n_prefix) & l_mask
+                    # AsymKV-TopK: per-batch 3D [B, L_kv - R, HALF_D] K-RoPE tables (#915 P0)
+                    k_b_off = (b.to(tl.int64) * (L_kv - n_prefix) * HALF_D) if BATCHED_K_ROPE else tl.full((), 0, tl.int64)
                     cs_offs = rot_l[:, None].to(tl.int64) * HALF_D + d_offs[None, :].to(tl.int64)
-                    cos_k = tl.load(cos_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
-                    sin_k = tl.load(sin_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+                    cos_k = tl.load(cos_k_ptr + k_b_off + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
+                    sin_k = tl.load(sin_k_ptr + k_b_off + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
 
                 row_b = b.to(tl.int64) * L_kv + l_offs.to(tl.int64)
                 for hc in tl.static_range(H_CHUNK):
@@ -1272,8 +1345,11 @@ def _s15_cudnn_fp8_exec_bwd(
     bwd_scales: torch.Tensor,
     sm_scale: float,
     out_dtype: torch.dtype,
+    amax_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Execute `cuDNN 9.26` FP8 SDPA backward directly on pre-quantized `do_fp8` & `bwd_scales`."""
+    """Execute `cuDNN 9.26` FP8 SDPA backward directly on pre-quantized `do_fp8` & `bwd_scales`.
+
+    ``amax_out`` (optional ``[4]`` f32) receives cuDNN's ``[amax_dS, amax_dQ, amax_dK, amax_dV]``."""
     B, H, Lq, D = q_fp8.shape
     Lkv = int(k_fp8.shape[2])
     q_is_blhd = (not q_fp8.is_contiguous()) and q_fp8.transpose(1, 2).is_contiguous()
@@ -1300,6 +1376,8 @@ def _s15_cudnn_fp8_exec_bwd(
 
     const_sc = _get_const_scalars(q_fp8.device)
     amax_sink, dummy_ws = _get_s15_dev_scratch(q_fp8.device)
+    if amax_out is not None:
+        amax_sink = amax_out
     ws = dummy_ws if ws_bytes == 0 else torch.empty(ws_bytes, device=q_fp8.device, dtype=torch.uint8)
     sm_c = ctypes.c_float(float(sm_scale))
 
@@ -1354,16 +1432,40 @@ def _s15_cudnn_fp8_exec_bwd(
     return dq, dk, dv
 
 
+def _s15_norm_k_rope(ck: torch.Tensor, sk: torch.Tensor, use_rope: bool, B: int, L_kv: int, n_prefix: int,
+                     half_d: int) -> tuple[torch.Tensor, torch.Tensor, bool]:
+    """Normalize K-RoPE tables: 2D shared ``[L_kv - R, D/2]`` or 3D per-batch ``[B, L_kv - R, D/2]``
+    (``FlashAttention3D.build_asym_kv_topk``: each batch item gathers distinct top-K tokens, #915 P0).
+    ``[1, L, D/2]`` is squeezed to the shared layout.  Returns ``(ck, sk, batched_k_rope)``."""
+    if not use_rope:
+        return ck, sk, False
+    n_rot = max(int(L_kv) - int(n_prefix), 0)
+    if tuple(ck.shape) != tuple(sk.shape):
+        raise ValueError(f"cos_k / sin_k shapes differ: {tuple(ck.shape)} vs {tuple(sk.shape)}")
+    if ck.ndim == 3 and ck.shape[0] == 1:
+        ck, sk = ck[0], sk[0]
+    if ck.ndim == 3:
+        if tuple(ck.shape) != (B, n_rot, half_d) or tuple(sk.shape) != (B, n_rot, half_d):
+            raise ValueError(f"per-batch K-RoPE tables must be [B={B}, L_kv-R={n_rot}, D/2={half_d}], got "
+                             f"{tuple(ck.shape)} / {tuple(sk.shape)}")
+        return ck.contiguous(), sk.contiguous(), B > 1
+    if tuple(ck.shape) != (n_rot, half_d) or tuple(sk.shape) != (n_rot, half_d):
+        raise ValueError(f"K-RoPE tables must be [L_kv-R={n_rot}, D/2={half_d}] or [B, L_kv-R, D/2], got "
+                         f"{tuple(ck.shape)} / {tuple(sk.shape)}")
+    return ck.contiguous(), sk.contiguous(), False
+
+
 @torch.library.custom_op("gb300_lab::s15_rotate_amax_ring_v1", mutates_args=("amax_ring",))
 def _s15_rotate_amax_ring_v1(amax_ring: torch.Tensor) -> None:
     if _HAS_TRITON and amax_ring.is_cuda:
-        key = ("s15_rot", amax_ring.device.index)
+        n_rot_sites = S15_RING_ROWS if _s15_ring_has_ds(amax_ring) else S15_RING_NUM_SITES
+        key = ("s15_rot", amax_ring.device.index, n_rot_sites)
         _s15_fast_triton_launch(
             _s15_rotate_amax_ring_kernel,
             key,
             (1,),
             (amax_ring,),
-            {"NUM_SITES": S15_RING_NUM_SITES, "num_warps": 1},
+            {"NUM_SITES": n_rot_sites, "num_warps": 1},
             amax_ring.device,
         )
         return
@@ -1438,12 +1540,24 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
     vc = v if (v.dtype == out_dtype and v.is_contiguous()) else v.to(dtype=out_dtype).contiguous()
     B, L_q, H, D = qc.shape
     _, L_kv, H_kv, _ = kc.shape
-    if H != H_kv or D != 128:
-        raise ValueError(f"S15 requires H_Q==H_KV and D==128; got Q={qc.shape}, K={kc.shape}")
+    if H != H_kv or D != 128 or kc.shape[3] != D or tuple(vc.shape) != tuple(kc.shape) or kc.shape[0] != B:
+        raise ValueError(f"S15 requires H_Q==H_KV, D==128 and K/V == [B, L_kv, H, 128]; got Q={qc.shape}, "
+                         f"K={kc.shape}, V={vc.shape}")
     half_d = D // 2
     dev = qc.device
+    if return_kv and L_q == 0 and L_kv > 0:
+        raise ValueError("S15 fwd: return_kv=True with L_q == 0 and L_kv > 0 is unsupported (#935-6c / #1126-3)")
+    # #1154: validate every shape BEFORE any ring rotation / update, so a failing call never mutates warm history
+    if use_q_norm and q_norm_w.numel() != D:
+        raise ValueError(f"q_norm_w must have {D} elements, got {tuple(q_norm_w.shape)}")
+    if use_k_norm and k_norm_w.numel() != D:
+        raise ValueError(f"k_norm_w must have {D} elements, got {tuple(k_norm_w.shape)}")
+    if use_rope and L_q > 0 and (tuple(cos_q.shape) != (max(L_q - int(n_prefix), 0), half_d)
+                                 or tuple(sin_q.shape) != tuple(cos_q.shape)):
+        raise ValueError(f"cos_q/sin_q must be [L_q-R={L_q - int(n_prefix)}, {half_d}], got "
+                         f"{tuple(cos_q.shape)} / {tuple(sin_q.shape)}")
 
-    if B == 0 or L_q == 0 or L_kv == 0:
+    if B == 0 or L_q == 0 or L_kv == 0 or H == 0:
         o_e = _alloc_bf_sdpa_tensor(B, H, L_q, D, dev, out_dtype, out_bhld)
         st_e = torch.empty((B, H, L_q, 1), device=dev, dtype=torch.float32)
         if o_e.numel() > 0:
@@ -1467,6 +1581,7 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
     sq = (sin_q if (sin_q.dtype == torch.float32 and sin_q.is_contiguous()) else sin_q.float().contiguous()) if use_rope else qc
     ck = (cos_k if (cos_k.dtype == torch.float32 and cos_k.is_contiguous()) else cos_k.float().contiguous()) if use_rope else kc
     sk = (sin_k if (sin_k.dtype == torch.float32 and sin_k.is_contiguous()) else sin_k.float().contiguous()) if use_rope else kc
+    ck, sk, batched_k_rope = _s15_norm_k_rope(ck, sk, use_rope, B, L_kv, int(n_prefix), half_d)
 
     rstd_q = torch.empty((B * L_q, H), device=dev, dtype=torch.float32) if use_q_norm else torch.empty((0,), device=dev, dtype=torch.float32)
     rstd_k = torch.empty((B * L_kv, H), device=dev, dtype=torch.float32) if use_k_norm else torch.empty((0,), device=dev, dtype=torch.float32)
@@ -1474,12 +1589,13 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
     if _HAS_TRITON and qc.is_cuda and is_cudnn_fp8_sdpa_available(dev):
         # Inline 1-CTA ring rotation directly inside this custom op (eliminates separate custom_op dispatch!)
         if rotate_ring and amax_ring.numel() >= S15_RING_NUM_SITES * S15_RING_SLOTS:
+            n_rot_sites = S15_RING_ROWS if _s15_ring_has_ds(amax_ring) else S15_RING_NUM_SITES
             _s15_fast_triton_launch(
                 _s15_rotate_amax_ring_kernel,
-                ("s15_rot", dev.index),
+                ("s15_rot", dev.index, n_rot_sites),
                 (1,),
                 (amax_ring,),
-                {"NUM_SITES": S15_RING_NUM_SITES, "num_warps": 1},
+                {"NUM_SITES": n_rot_sites, "num_warps": 1},
                 dev,
             )
 
@@ -1513,7 +1629,7 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
             ck_key = (
                 "s15_fwd_del", dev.index, qc.dtype, qwc.dtype, kwc.dtype,
                 H, h_chunk, half_d, float(eps), bool(use_q_norm), bool(use_k_norm), bool(use_rope),
-                bool(has_v0), bool(has_v_lam), bool(out_bhld), store_k_bf, store_v_bf, bool(update_next),
+                bool(has_v0), bool(has_v_lam), bool(out_bhld), store_k_bf, store_v_bf, bool(update_next), bool(batched_k_rope),
                 _s15_int_spec_tag(L_q), _s15_int_spec_tag(L_kv), _s15_int_spec_tag(int(n_prefix)),
                 _s15_int_spec_tag(n_tiles_q),
             )
@@ -1529,6 +1645,7 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
                 "H": H, "H_CHUNK": h_chunk, "HALF_D": half_d, "eps": float(eps),
                 "USE_Q_NORM": bool(use_q_norm), "USE_K_NORM": bool(use_k_norm), "USE_ROPE": bool(use_rope),
                 "HAS_V0": bool(has_v0), "HAS_V_LAM": bool(has_v_lam), "OUT_BHLD": bool(out_bhld),
+                "BATCHED_K_ROPE": bool(batched_k_rope),
                 "STORE_K_BF16": store_k_bf, "STORE_V_BF16": store_v_bf, "UPDATE_NEXT": bool(update_next),
                 "BLOCK_L": block_l, "BLOCK_HD": block_hd, "num_warps": 4, "num_stages": 2,
             }
@@ -1550,7 +1667,7 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
                 int(L_q), int(L_kv), int(n_prefix), int(n_tiles_q),
                 H=H, H_CHUNK=h_chunk, HALF_D=half_d, eps=float(eps),
                 USE_Q_NORM=bool(use_q_norm), USE_K_NORM=bool(use_k_norm), USE_ROPE=bool(use_rope),
-                HAS_V0=bool(has_v0), HAS_V_LAM=bool(has_v_lam), OUT_BHLD=bool(out_bhld),
+                HAS_V0=bool(has_v0), HAS_V_LAM=bool(has_v_lam), OUT_BHLD=bool(out_bhld), BATCHED_K_ROPE=bool(batched_k_rope),
                 BLOCK_L=block_l, BLOCK_HD=block_hd, num_warps=4, num_stages=2,
             )
             # 1-launch cast using the exact amax_i32 already computed during prep (skips _fp8_qkv_absmax_u32_kernel!)
@@ -1604,7 +1721,8 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
             pre = t[:, :n_prefix] if n_prefix > 0 else None
             p = t[:, n_prefix:] if n_prefix > 0 else t
             p1, p2 = p[..., :half_d], p[..., half_d:]
-            c4, s4 = c.view(1, p.shape[1], 1, half_d), s.view(1, p.shape[1], 1, half_d)
+            nb = c.shape[0] if c.ndim == 3 else 1  # 3D per-batch AsymKV-TopK K tables (#915 P0)
+            c4, s4 = c.reshape(nb, p.shape[1], 1, half_d), s.reshape(nb, p.shape[1], 1, half_d)
             pr = torch.cat([p1 * c4 - p2 * s4, p1 * s4 + p2 * c4], dim=-1)
             return torch.cat([pre, pr], dim=1) if pre is not None else pr
         qf = _rot_pt(qf, cq, sq)
@@ -1652,7 +1770,14 @@ def _(
     update_next: bool, need_bwd: bool,
 ):
     B, L_q, H, D = q.shape
+    if k.ndim != 4 or v.ndim != 4:
+        raise ValueError(f"S15 expects 4D K/V [B, L_kv, H, D], got K={tuple(k.shape)}, V={tuple(v.shape)}")
     L_kv = k.shape[1]
+    if H != k.shape[2] or D != 128 or k.shape[3] != D or tuple(v.shape) != tuple(k.shape) or k.shape[0] != B:
+        raise ValueError(f"S15 requires H_Q==H_KV, D==128 and K/V == [B, L_kv, H, 128]; got Q={tuple(q.shape)}, "
+                         f"K={tuple(k.shape)}, V={tuple(v.shape)}")
+    if return_kv and L_q == 0 and L_kv > 0:
+        raise ValueError("S15 fwd: return_kv=True with L_q == 0 and L_kv > 0 is unsupported (#935-6c / #1126-3)")
     dev = q.device
     out_dt = q.dtype if q.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
     o = _alloc_bf_sdpa_tensor(B, H, L_q, D, dev, out_dt, out_bhld)
@@ -1752,7 +1877,7 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
     half_d = D // 2
     dev = q_in.device
 
-    if B == 0 or L_q == 0 or L_kv == 0:
+    if B == 0 or L_q == 0 or L_kv == 0 or H == 0:
         dq_in = torch.zeros((B, L_q, H, D), device=dev, dtype=out_dtype)
         dk_in = torch.zeros((B, L_kv, H, D), device=dev, dtype=out_dtype)
         dv_in = torch.zeros((B, L_kv, H, D), device=dev, dtype=out_dtype)
@@ -1770,7 +1895,10 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
 
     qkv_sc = qkv_scales.contiguous()
     stats_c = stats.contiguous()
-    sm_ds_coef = float(sm_scale) * float(ds_scale_coef)
+    sm_ds_coef = abs(float(sm_scale)) * float(ds_scale_coef)
+    has_ds = _s15_ring_has_ds(amax_ring)
+    ds_hi_coef = 0.5 * float(D) * abs(float(sm_scale))
+    ds_lo_coef = sm_ds_coef / 64.0
 
     # 1. 1-Pass Delayed-Amax `dO -> FP8` (ZERO double-read + S15b ZERO-COPY strided BLHD<->BHLD!) or Step-0 seed
     if _HAS_TRITON and q_in.is_cuda and is_cudnn_fp8_sdpa_available(dev):
@@ -1783,13 +1911,14 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
                 N_do = int(do_src.numel())
                 BLOCK_DO = 8192
                 n_b_do = min(triton.cdiv(N_do, BLOCK_DO), 320)
-                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), _s15_int_spec_tag(N_do))
+                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), bool(has_ds), _s15_int_spec_tag(N_do))
                 _s15_fast_triton_launch(
                     _s15_fp8_do_delayed_quant_kernel,
                     ck_do,
                     (n_b_do,),
-                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef),
-                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "num_warps": 8},
+                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef,
+                     S15_DS_HEADROOM, ds_lo_coef, ds_hi_coef),
+                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "HAS_DS": bool(has_ds), "num_warps": 8},
                     dev,
                 )
             elif do_c.stride(-1) == 1 and D in (64, 128, 256):
@@ -1805,6 +1934,7 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
                     do_c.dtype,
                     D,
                     bool(update_next_do),
+                    bool(has_ds),
                     _s15_int_spec_tag(src_sb),
                     _s15_int_spec_tag(src_sh),
                     _s15_int_spec_tag(src_sl),
@@ -1824,8 +1954,10 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
                         do_c, amax_ring, qkv_sc, do_fp8, bwd_scales,
                         src_sb, src_sh, src_sl, dst_sb, dst_sh, dst_sl,
                         B, H, L_q, n_tiles_l, float(hr_do), sm_ds_coef,
+                        S15_DS_HEADROOM, ds_lo_coef, ds_hi_coef,
                     ),
-                    {"D": D, "BLOCK_L": BLOCK_L, "UPDATE_NEXT": bool(update_next_do), "num_warps": 4},
+                    {"D": D, "BLOCK_L": BLOCK_L, "UPDATE_NEXT": bool(update_next_do), "HAS_DS": bool(has_ds),
+                     "num_warps": 4},
                     dev,
                 )
             else:
@@ -1835,13 +1967,14 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
                 N_do = int(do_src.numel())
                 BLOCK_DO = 8192
                 n_b_do = min(triton.cdiv(N_do, BLOCK_DO), 320)
-                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), _s15_int_spec_tag(N_do))
+                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), bool(has_ds), _s15_int_spec_tag(N_do))
                 _s15_fast_triton_launch(
                     _s15_fp8_do_delayed_quant_kernel,
                     ck_do,
                     (n_b_do,),
-                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef),
-                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "num_warps": 8},
+                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef,
+                     S15_DS_HEADROOM, ds_lo_coef, ds_hi_coef),
+                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "HAS_DS": bool(has_ds), "num_warps": 8},
                     dev,
                 )
         else:
@@ -1852,9 +1985,15 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
                 _s15_seed_ring_from_do_scales_kernel[(1,)](bwd_scales, amax_ring, num_warps=1)
 
         # 2. Native `cuDNN 9.26` Blackwell FP8 SDPA backward
+        ds_amax = torch.empty((4,), device=dev, dtype=torch.float32) if has_ds else None
         dq_sdpa, dk_sdpa, dv_sdpa = _s15_cudnn_fp8_exec_bwd(
-            q_fp8, k_fp8, v_fp8, o_c, do_fp8, stats_c, qkv_sc, bwd_scales, float(sm_scale), out_dtype
+            q_fp8, k_fp8, v_fp8, o_c, do_fp8, stats_c, qkv_sc, bwd_scales, float(sm_scale), out_dtype,
+            amax_out=ds_amax,
         )
+        if has_ds:
+            # record the observed dS coefficient for the next step's delayed scale_dP (#935 P1-1)
+            _s15_fast_triton_launch(_s15_ds_observe_kernel, ("s15_ds_obs", dev.index), (1,),
+                                    (ds_amax, bwd_scales, qkv_sc, amax_ring), {"num_warps": 1}, dev)
         del do_fp8, bwd_scales
 
         # 3. Convert [B, H, L, D] -> [B, L, H, D] view (ZERO copy!) & accumulate optional return_kv grads IN-PLACE!
@@ -1883,6 +2022,7 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
         sq = (sin_q if (sin_q.dtype == torch.float32 and sin_q.is_contiguous()) else sin_q.float().contiguous()) if use_rope else qc
         ck = (cos_k if (cos_k.dtype == torch.float32 and cos_k.is_contiguous()) else cos_k.float().contiguous()) if use_rope else kc
         sk = (sin_k if (sin_k.dtype == torch.float32 and sin_k.is_contiguous()) else sin_k.float().contiguous()) if use_rope else kc
+        ck, sk, batched_k_rope = _s15_norm_k_rope(ck, sk, use_rope, B, L_kv, int(n_prefix), half_d)
         dqo = dq_blhd if dq_blhd.stride(-1) == 1 else dq_blhd.contiguous()
         dko = dk_blhd if dk_blhd.stride(-1) == 1 else dk_blhd.contiguous()
         dvo = dv_blhd if dv_blhd.stride(-1) == 1 else dv_blhd.contiguous()
@@ -1917,7 +2057,7 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
         ck_bwd = (
             "s15_bwd_prep_p", dev.index, qc.dtype, qwc.dtype, kwc.dtype,
             H, h_chunk, half_d, bool(use_q_norm), bool(use_k_norm), bool(use_rope),
-            bool(has_v0), bool(has_v_lam), bool(skip_v),
+            bool(has_v0), bool(has_v_lam), bool(skip_v), bool(batched_k_rope),
             _s15_int_spec_tag(dqo.stride(0)), _s15_int_spec_tag(dqo.stride(1)), _s15_int_spec_tag(dqo.stride(2)),
             _s15_int_spec_tag(dko.stride(0)), _s15_int_spec_tag(dko.stride(1)), _s15_int_spec_tag(dko.stride(2)),
             _s15_int_spec_tag(dvo.stride(0)), _s15_int_spec_tag(dvo.stride(1)), _s15_int_spec_tag(dvo.stride(2)),
@@ -1940,7 +2080,7 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
         c_kw_b = {
             "H": H, "H_CHUNK": h_chunk, "HALF_D": half_d,
             "USE_Q_NORM": bool(use_q_norm), "USE_K_NORM": bool(use_k_norm), "USE_ROPE": bool(use_rope),
-            "HAS_V0": bool(has_v0), "HAS_V_LAM": bool(has_v_lam), "SKIP_V": bool(skip_v),
+            "HAS_V0": bool(has_v0), "HAS_V_LAM": bool(has_v_lam), "SKIP_V": bool(skip_v), "BATCHED_K_ROPE": bool(batched_k_rope),
             "BLOCK_L": block_l, "BLOCK_HD": block_hd, "num_warps": 4, "num_stages": 2,
         }
         _s15_fast_triton_launch(
@@ -1978,8 +2118,9 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
         pre = t[:, :n_prefix] if n_prefix > 0 else None
         p = t[:, n_prefix:] if n_prefix > 0 else t
         p1, p2 = p[..., :half_d], p[..., half_d:]
-        c4 = c.float().view(1, p.shape[1], 1, half_d)
-        s4 = s.float().view(1, p.shape[1], 1, half_d)
+        nb = c.shape[0] if c.ndim == 3 else 1  # 3D per-batch AsymKV-TopK K tables (#915 P0)
+        c4 = c.float().reshape(nb, p.shape[1], 1, half_d)
+        s4 = s.float().reshape(nb, p.shape[1], 1, half_d)
         if not inv:
             pr = torch.cat([p1 * c4 - p2 * s4, p1 * s4 + p2 * c4], dim=-1)
         else:
@@ -2003,7 +2144,8 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
         lam = 0.5
         vf = vt
 
-    Q_b, K_b, V_b = qf.transpose(1, 2), kf.transpose(1, 2), vf.transpose(1, 2)
+    # #935-6d: the fallback forward feeds SDPA `qf/kf/vf.to(out_dtype)` -> differentiate those same rounded operands
+    Q_b, K_b, V_b = (t_.to(dtype=out_dtype).float().transpose(1, 2) for t_ in (qf, kf, vf))
     S_b = torch.matmul(Q_b, K_b.transpose(-1, -2)) * float(sm_scale)
     P_b = torch.softmax(S_b, dim=-1)
     O_b = torch.matmul(P_b, V_b)
@@ -2055,7 +2197,8 @@ def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
         dv_in = dv_y.to(dtype=out_dtype)
         dv0 = torch.empty((0,), device=dev, dtype=out_dtype)
         dv_lam = torch.empty((0,), device=dev, dtype=torch.float32)
-    return dq_in, dk_in, dv_in, dv0, dqw, dkw, dv_lam
+    # #981-6: contiguous BLHD exactly like `register_fake` (the transposed SDPA grads were (768,128,384,1)-strided)
+    return dq_in.contiguous(), dk_in.contiguous(), dv_in.contiguous(), dv0.contiguous(), dqw, dkw, dv_lam
 
 
 @_s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1.register_fake
@@ -2173,8 +2316,10 @@ class _S15FA3DFusedFP8SDPAFn(torch.autograd.Function):
         recomp = _is_checkpoint_recomputing()
         qkv_mask = (1 << S15_SITE_Q) | (1 << S15_SITE_K) | (1 << S15_SITE_V)
         qkv_seeded = bool(delayed and amax_ring is not None and _is_s15_ring_seeded(amax_ring, qkv_mask))
-        use_delayed_fast = bool(delayed and qkv_seeded)
-        seed_ring_from_exact = bool(delayed and (not qkv_seeded) and (not recomp))
+        replay_exact = bool(recomp and delayed and amax_ring is not None and _s15_last_fwd_exact(amax_ring))
+        use_delayed_fast = bool(delayed and qkv_seeded and (not replay_exact))
+        empty_shape = bool(q.shape[0] == 0 or q.shape[1] == 0 or q.shape[2] == 0 or k.shape[1] == 0)
+        seed_ring_from_exact = bool(delayed and (not qkv_seeded) and (not recomp) and (not empty_shape))
         update_next = bool(use_delayed_fast and (not recomp))
 
         ring_arg = amax_ring if (amax_ring is not None and delayed) else empty_i32
@@ -2212,8 +2357,8 @@ class _S15FA3DFusedFP8SDPAFn(torch.autograd.Function):
                     bool(need_bwd),
                 )
             )
-            if seed_ring_from_exact and amax_ring is not None:
-                _mark_s15_ring_seeded(amax_ring, qkv_mask)
+            # NOTE: the host seeded-mask / last-branch bookkeeping happens in `s15_fa3d_qkv_prep_fp8_sdpa` OUTSIDE
+            # this autograd.Function (Dynamo forbids global-dict side effects inside the HOP, #1053-1)
 
         if need_bwd:
             ctx.save_for_backward(
@@ -2286,7 +2431,8 @@ class _S15FA3DFusedFP8SDPAFn(torch.autograd.Function):
         do_mask = 1 << S15_SITE_DO
         do_seeded = bool(delayed and amax_ring is not None and _is_s15_ring_seeded(amax_ring, do_mask))
         use_delayed_do = bool(delayed and do_seeded)
-        seed_do_ring = bool(delayed and (not do_seeded))
+        empty_bwd = bool(q_in.shape[0] == 0 or q_in.shape[1] == 0 or q_in.shape[2] == 0 or k_in.shape[1] == 0)
+        seed_do_ring = bool(delayed and (not do_seeded) and (not empty_bwd))  # empty bwd seeds nothing (#1119-1)
         update_next_do = bool(use_delayed_do)
         ring_arg = amax_ring if (amax_ring is not None and delayed) else empty_i32
 
@@ -2341,6 +2487,9 @@ def s15_fa3d_qkv_prep_fp8_sdpa(
     """Execute fused `Q/K-Norm + 2D-RoPE + v0_resid -> Direct FP8 E4M3 -> cuDNN 9.26 FP8 SDPA` (`S15`)."""
     D = int(q.shape[-1])
     scale = (1.0 / math.sqrt(float(D))) if sm_scale is None else float(sm_scale)
+    if return_kv and q.ndim == 4 and k.ndim == 4 and int(q.shape[1]) == 0 and int(k.shape[1]) > 0:
+        # #935-6c: the empty-query fast exit cannot produce the prepped K/V (nor route their grads) -> refuse loudly
+        raise ValueError("s15_fa3d_qkv_prep_fp8_sdpa: return_kv=True with L_q == 0 and L_kv > 0 is unsupported")
     target_dtype = _resolve_cuda_compute_dtype(q)
     if target_dtype not in (torch.bfloat16, torch.float16):
         target_dtype = torch.bfloat16
@@ -2385,17 +2534,35 @@ def s15_fa3d_qkv_prep_fp8_sdpa(
     hr = tuple(float(h) for h in headrooms)
     if len(hr) != S15_RING_NUM_SITES:
         raise ValueError(f"Expected {S15_RING_NUM_SITES} S15 headrooms, got {len(hr)}")
+    if amax_ring is not None and (
+        amax_ring.dtype != torch.int32 or amax_ring.numel() < S15_RING_NUM_SITES * S15_RING_SLOTS
+        or not amax_ring.is_contiguous()
+    ):
+        # #981 P1-6: an undersized ring was skipped by the seeding kernels yet marked seeded on the host,
+        # sending step 1 down the delayed path against an all-zero ring (and OOB slot reads).
+        raise ValueError(f"amax_ring must be a contiguous int32 tensor with >= {S15_RING_NUM_SITES * S15_RING_SLOTS} "
+                         f"elements (create_s15_amax_ring); got {tuple(amax_ring.shape)} {amax_ring.dtype}")
 
     # Avoid duplicate tensor inputs to `autograd.Function.apply` (Dynamo fullgraph compatibility on dense FA3D!)
     cos_k_arg = None if (cos_k is cos_q) else cos_k
     sin_k_arg = None if (sin_k is sin_q) else sin_k
 
+    qkv_mask = (1 << S15_SITE_Q) | (1 << S15_SITE_K) | (1 << S15_SITE_V)
+    delayed_w = bool(use_delayed_amax and amax_ring is not None and need_bwd)
+    recomp_w = _is_checkpoint_recomputing()
+    empty_w = bool(q_in.shape[0] == 0 or q_in.shape[1] == 0 or q_in.shape[2] == 0 or k_in.shape[1] == 0)
+    exact_now = bool(delayed_w and (not recomp_w) and (not _is_s15_ring_seeded(amax_ring, qkv_mask)))
     o, k_ret, v_ret = _S15FA3DFusedFP8SDPAFn.apply(
         q_in, k_in, v_in, v0_in, q_norm_w, k_norm_w, v_logit,
         cos_q, sin_q, cos_k_arg, sin_k_arg, amax_ring,
         float(eps), scale, float(ds_scale_coef), int(n_prefix_tokens),
         bool(out_bhld), bool(return_kv), bool(use_delayed_amax), hr, need_bwd,
     )
+    if delayed_w and (not recomp_w) and (not empty_w) and _s15_last_fwd_exact(amax_ring) != exact_now:
+        _s15_set_last_fwd_exact(amax_ring, exact_now)  # #935-5: a checkpoint replay must reuse this branch
+    if exact_now and (not empty_w):
+        # the forward just ran the exact seeding kernels -> mark (empty shapes seed nothing, #1053-2)
+        _mark_s15_ring_seeded(amax_ring, qkv_mask)
     if return_kv:
         return o, (k_ret, v_ret)
     return o
@@ -2419,6 +2586,8 @@ def _can_use_s15_on_fa3d(
     """Strict static-shape + cooldown + Blackwell guard for `S15` fused QKV-prep->FP8 SDPA."""
     if not bool(getattr(mod, "s15_fp8_sdpa_active", True)):
         return False
+    if getattr(mod, "backend", None) == "pytorch":  # #935-3: an explicit eager-PyTorch backend request wins
+        return False
     if hasattr(mod, "use_fp8_sdpa") and not bool(getattr(mod, "use_fp8_sdpa")):
         return False
     if hasattr(mod, "cudnn_fp8_attn_active") and not bool(getattr(mod, "cudnn_fp8_attn_active")):
@@ -2433,7 +2602,7 @@ def _can_use_s15_on_fa3d(
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         return False
     B, L_q, H_q, D = q.shape
-    if D != 128 or k.shape[0] != B or k.shape[2] != H_q or v.shape != k.shape:
+    if D != 128 or k.shape[0] != B or k.shape[2] != H_q or k.shape[3] != D or v.shape != k.shape:
         return False
     L_kv = int(k.shape[1])
     static_ls: frozenset[int] = getattr(mod, "_s15_static_ls", STATIC_TRAIN_LS)
@@ -2654,7 +2823,7 @@ def patch_fa3d_fused_fp8_sdpa(
     """
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod  # no eager getattr (DDP-safe)
 
     ls_frozen = frozenset(int(x) for x in static_train_ls)
     kv_frozen = frozenset(int(x) for x in static_kv_ls)
@@ -2731,6 +2900,10 @@ def set_s15_fp8_sdpa_enabled(model: nn.Module, enabled: bool) -> int:
         if hasattr(orig, "s15_fp8_sdpa_active"):
             was_en = bool(getattr(orig, "s15_fp8_sdpa_active", True))
             orig.s15_fp8_sdpa_active = en  # type: ignore[attr-defined]
+            if hasattr(orig, "_orig_s15_use_fp8_sdpa"):
+                # #983-5: the patcher forces `use_fp8_sdpa=True`; on disable restore the pre-patch value so the
+                # fallback path is the module's own (BF16 when it was BF16) instead of native FP8 SDPA
+                orig.use_fp8_sdpa = True if en else bool(orig._orig_s15_use_fp8_sdpa)  # type: ignore[attr-defined]
             if en and (not was_en):
                 ring = getattr(orig, "_s15_fp8_sdpa_amax_ring", None)
                 if isinstance(ring, torch.Tensor):
@@ -2762,7 +2935,7 @@ def unpatch_fa3d_fused_fp8_sdpa(model: nn.Module) -> dict[str, int]:
     """Cleanly restore all `S15`-patched `FlashAttention3D` modules and drop non-persistent ring buffers."""
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod  # no eager getattr (DDP-safe)
 
     restored = 0
     seen: set[int] = set()

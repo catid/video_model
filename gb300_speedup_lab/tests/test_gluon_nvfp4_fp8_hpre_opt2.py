@@ -194,9 +194,15 @@ def test_cpu_fallback_exact_relu_sign_mask_and_parity() -> None:
     # Exact 0x00 ReLU mask on ALL h <= 0 (including exact 0.0 and tiny negative -1e-4!)
     assert (hpos_fp8.view(torch.uint8)[h <= 0] == 0).all()
 
-    # Exact bit-match on NVFP4 a_row/a_col_t vs second_opt reference
+    # Exact bit-match on NVFP4 a_row/a_col_t vs the second_opt PyTorch reference at the worst-case-safe
+    # 4x RHT cold scale (#935-8: upstream's 2.5x clips representable Hadamard blocks).
     empty = torch.empty((0,), dtype=torch.bfloat16)
-    ref_ar, ref_sar, ref_ac, ref_sac, ref_sag = so_nv4m._nvfp4_quant_dual_v1(h, empty, 1, True, False, 0, True, True)
+    pre = torch.relu(h.float()).square().max()
+    s_ov = torch.clamp(pre * (4.0 / so_nv4m.NVFP4_MAX_PRODUCT), min=1e-12).reshape(1)
+    ref_ar, ref_sar, ref_ac, ref_sac, ref_sag, _ = so_nv4m._nvfp4_single_load_pytorch_impl(
+        h, empty, 1, True, False, 0, True, True, s_global_override=s_ov
+    )
+    assert torch.equal(sag, ref_sag)
     assert torch.equal(ar.view(torch.uint8), ref_ar.view(torch.uint8))
     assert torch.equal(sar.view(torch.uint8), ref_sar.view(torch.uint8))
     assert torch.equal(ac.view(torch.uint8), ref_ac.view(torch.uint8))
@@ -217,13 +223,16 @@ def test_cpu_fallback_exact_relu_sign_mask_and_parity() -> None:
     # IEEE-754 edge-case guard on Step-0 / exact PyTorch fallback (`+Inf`, `NaN`, `-Inf`, `-0.0`, `+0.0`)
     edge = torch.tensor([[float("inf"), 1.0, -1.0, float("nan"), float("-inf"), -0.0, 0.0, 2.5]], dtype=torch.bfloat16)
     hp_e, sh_e = opt2._quant_hpos_fp8_exact_pytorch(edge)
-    assert torch.isfinite(sh_e).all() and abs(sh_e.item() - (2.5 / 448.0)) < 1e-6
+    # #1053-7: non-finite h_pre propagates through the DECODE scale (NaN -> NaN dh); payload stays well-formed.
+    assert torch.isnan(sh_e).all()
+    hp_f, sh_f = opt2._quant_hpos_fp8_exact_pytorch(torch.nan_to_num(edge, nan=0.0, posinf=0.0, neginf=0.0))
+    assert torch.isfinite(sh_f).all() and abs(sh_f.item() - (2.5 / 448.0)) < 1e-6
     assert hp_e[0, 0].float().item() == 448.0  # +Inf saturates cleanly to 448.0 (0x7E), never NaN (0x7F)
     assert hp_e[0, 1].float().item() > 0.0 and hp_e[0, 7].float().item() == 448.0  # finite positives preserved!
     assert (hp_e.view(torch.uint8)[0, 2:7] == 0x00).all()  # <=0 & NaN map to exact 0x00
     # All-+Inf positive edge case still keeps finite scale & saturates to 448.0
     hp_inf, sh_inf = opt2._quant_hpos_fp8_exact_pytorch(torch.tensor([[float("inf"), -1.0]], dtype=torch.bfloat16))
-    assert torch.isfinite(sh_inf).all() and hp_inf[0, 0].float().item() == 448.0 and hp_inf.view(torch.uint8)[0, 1].item() == 0
+    assert torch.isnan(sh_inf).all() and hp_inf[0, 0].float().item() == 448.0 and hp_inf.view(torch.uint8)[0, 1].item() == 0
     # R==0 empty input with save_hpos=True returns deterministic finite scale = 1.0
     z_outs = torch.ops.gb300_gluon_opt2.nvfp4_relu2_save_fp8_hpos_sm103_v1(
         torch.empty((0, 64), dtype=torch.bfloat16), ring, 2, 1.5, 2.2, True, True, True, True, True
@@ -790,7 +799,8 @@ def test_gpu_relu2_fp8_hpos_ieee754_edge_cases() -> None:
         assert (hpos_fp8[5].float() == 448.0).all(), f"+Inf did not saturate cleanly to 448.0 (exact={force_exact}): {hpos_fp8[5].float().unique()}"
         # Row 6 (`1.5`) MUST be finite positive (not wiped to 0 by +Inf!)
         assert (hpos_fp8[6].float() > 0.0).all(), f"Finite positive row collapsed (exact={force_exact})!"
-        assert torch.isfinite(s_hpos).all() and s_hpos.item() > 0.0
+        # #1053-7: the non-finite rows propagate through a NaN decode scale (NaN dh) on BOTH paths.
+        assert torch.isnan(s_hpos).all(), s_hpos
 
 
 @pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
@@ -804,3 +814,88 @@ def test_gpu_zero_register_spills_audit() -> None:
         n_regs = int(getattr(ck, "n_regs", 0))
         assert n_spills == 0, f"Register spills detected in {key}: n_spills={n_spills}, n_regs={n_regs}, smem={smem}"
         assert smem <= 64 * 1024, f"SMEM budget exceeded in {key}: smem={smem}"
+
+
+# =============================================================================
+# Auditor regression tests (#935-5 / #935-9 / #935 [P2]) — each FAILS on the pre-fix file, passes after.
+# =============================================================================
+
+def _zeros_nvfp4_mm(a_fp4, sa_blk, sa_glob, b_fp4_t, sb_blk, sb_glob, *, output_dtype=torch.bfloat16):
+    return torch.zeros((a_fp4.shape[0], b_fp4_t.shape[1]), device=a_fp4.device, dtype=output_dtype)
+
+
+def test_audit_935_5_opt2_checkpoint_replay_takes_original_exact_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#935-5 (opt2 part): cold `checkpoint(use_reentrant=False)` replay must see the same UNSEEDED W1/A/W2 sites."""
+    monkeypatch.setattr(g_sm103, "_nvfp4_scaled_mm_fast", _zeros_nvfp4_mm)
+    torch.manual_seed(2)
+    ring = so_nv4m.create_nvfp4_amax_ring(torch.device("cpu"))
+    x = torch.randn(2, 64, 128, dtype=torch.bfloat16, requires_grad=True)
+    res = torch.randn(2, 64, 128, dtype=torch.bfloat16, requires_grad=True)
+    nw = torch.ones(128, dtype=torch.float32, requires_grad=True)
+    w1 = (torch.randn(256, 128, dtype=torch.float32) * 0.1).requires_grad_(True)
+    w2 = (torch.randn(128, 256, dtype=torch.float32) * 0.1).requires_grad_(True)
+    seen: list[tuple[int, bool]] = []
+    orig = g_sm103._impl_gluon_nvfp4_quant_delayed
+
+    def _spy(xx, da, rr, site, *rest):
+        if int(site) in (so_nv4m.SITE_W1, so_nv4m.SITE_W2):
+            seen.append((int(site), so_nv4m._is_ring_site_seeded(rr, site)))
+        return orig(xx, da, rr, site, *rest)
+
+    monkeypatch.setattr(g_sm103, "_impl_gluon_nvfp4_quant_delayed", lambda *a: _spy(*a))
+    _, y = _torch_ckpt(
+        lambda xb, rb: opt2.gluon_opt2_add_rmsnorm_nvfp4_relu2_mlp(xb, rb, nw, w1, w2, amax_ring=ring),
+        x, res, use_reentrant=False,
+    )
+    y.float().sum().backward()
+    assert len(seen) == 4 and all(not s for _, s in seen), seen
+    for site in (so_nv4m.SITE_W1, so_nv4m.SITE_W2):
+        assert so_nv4m._is_ring_site_seeded(ring, site)
+
+
+def test_audit_935_p2_exact_hpos_tiny_tensor_not_erased() -> None:
+    """#935 [P2]: the absolute `1e-12` scale floor rounded a whole `1e-16` tensor to zero."""
+    h = torch.full((16, 64), 1e-16, dtype=torch.float32)
+    hp, sh = opt2._quant_hpos_fp8_exact_pytorch(h)
+    dec = hp.float() * sh
+    torch.testing.assert_close(dec, h, rtol=0.07, atol=0.0)
+    hp0, sh0 = opt2._quant_hpos_fp8_exact_pytorch(torch.zeros((4, 64)))
+    assert torch.isfinite(sh0).all() and sh0.item() > 0 and (hp0.view(torch.uint8) == 0).all()
+
+
+@pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
+def test_gpu_audit_935_9_hpos_scale_tracks_current_activation() -> None:
+    """#935-9: with historical `amax_ring[SITE_A, 4] = 1` and a current spike `h_pre = 8`, the saved FP8 `h_pos`
+    must decode to 8 (pre-fix: clipped at `2.2`, so `dh = 4.4` vs true `16`)."""
+    R, C = 256, 512
+    h = torch.full((R, C), 0.5, device="cuda", dtype=torch.bfloat16)
+    h[3, 7] = 8.0
+    h[5, 9] = -3.0
+    ring = _seed_ring(torch.zeros((8, 6), device="cuda", dtype=torch.int32), 1.0)
+    ar, sar, ac, sac, sag, hpos, s_hpos = opt2._impl_opt2_relu2_save_fp8_hpos(
+        h, ring, so_nv4m.SITE_A, 1.5, 2.2, True, True, True, True, False
+    )
+    torch.cuda.synchronize()
+    dec = hpos.float() * s_hpos
+    assert abs(dec[3, 7].item() - 8.0) < 1e-6, dec[3, 7].item()
+    assert dec[5, 9].item() == 0.0
+    # No spike -> bit-identical to the historical formula (sqrt(1) * 2.2 / 448 > 0.5 / 448).
+    h2 = torch.full((R, C), 0.5, device="cuda", dtype=torch.bfloat16)
+    ring2 = _seed_ring(torch.zeros((8, 6), device="cuda", dtype=torch.int32), 1.0)
+    *_, s2 = opt2._impl_opt2_relu2_save_fp8_hpos(h2, ring2, so_nv4m.SITE_A, 1.5, 2.2, True, True, True, True, False)
+    torch.cuda.synchronize()
+    assert s2.item() == torch.tensor(2.2 / 448.0, dtype=torch.float32).item()
+    # #1053-7: +Inf / NaN in the CURRENT h_pre propagates (NaN decode scale), payload keeps the ReLU mask.
+    for bad in (float("inf"), float("nan")):
+        h3 = h.clone()
+        h3[7, 1] = bad
+        ring3 = _seed_ring(torch.zeros((8, 6), device="cuda", dtype=torch.int32), 1.0)
+        *_, hp3, s3 = opt2._impl_opt2_relu2_save_fp8_hpos(h3, ring3, so_nv4m.SITE_A, 1.5, 2.2, True, True, True, True, False)
+        torch.cuda.synchronize()
+        assert torch.isnan(s3).all()
+        assert hp3.view(torch.uint8)[5, 9].item() == 0 and hp3.view(torch.uint8)[3, 7].item() != 0
+    # Backward dh from the saved payload equals the true ReLU^2 derivative at the spike.
+    da = torch.ones((R, C), device="cuda", dtype=torch.bfloat16)
+    dh_true = torch.where(h.float() > 0, da.float() * 2.0 * h.float(), torch.zeros_like(da, dtype=torch.float32))
+    dh_saved = torch.where(hpos.view(torch.uint8) != 0, da.float() * (2.0 * s_hpos) * hpos.float(), torch.zeros_like(dh_true))
+    assert abs(dh_saved[3, 7].item() - dh_true[3, 7].item()) < 1e-5

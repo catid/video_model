@@ -45,6 +45,32 @@ def _seed_ring(ring: torch.Tensor, val: float = 2.0) -> torch.Tensor:
     return ring
 
 
+def _exact4_ref(x, da, fm, use_rht, use_sr, seed, need_row, need_col, ring=None, site=0):
+    """Independent reference for the lab exact path: torch amax (exact for max) + upstream single-load kernel
+    at `scale_mult = (4 if RHT else 1) / NVFP4_MAX_PRODUCT` (#935-8), seeding `ring[site]` like upstream."""
+    xc = x.contiguous()
+    dac = da.contiguous() if fm == 2 else xc
+    xf = xc.float()
+    if fm == 0:
+        amax = xf.abs().max()
+    elif fm == 1:
+        amax = xf.clamp(min=0.0).max().square()
+    else:
+        amax = torch.where(xf > 0.0, dac.float().abs() * (2.0 * xf), torch.zeros_like(xf)).max()
+    amax_i32 = amax.reshape(1).to(torch.float32).view(torch.int32).clone()
+    mult = (4.0 if use_rht else 1.0) / so_nv4m.NVFP4_MAX_PRODUCT
+    nxt = ring[site, 5:6] if ring is not None else amax_i32
+    if ring is not None:
+        nxt.zero_()
+    out = so_nv4m._launch_single_load_cuda(
+        xc, dac, amax_i32, nxt, mult, fm, use_rht, use_sr, seed, need_row, need_col, ring is not None, is_delayed=False
+    )
+    if ring is not None:
+        ring[site, :5].copy_(ring[site, 5:6].expand(5))
+        ring[site, 5:6].zero_()
+    return out
+
+
 def _pytorch_fftconv2d_ref(
     x: torch.Tensor,
     k: torch.Tensor,
@@ -230,7 +256,9 @@ def test_gluon_sm103_fake_tensor_all_ops_and_autocast() -> None:
             out, Kr, Ki, Knr, Kni = torch.ops.gb300_gluon.hyena_fftconv2d_64_sm103_fwd_v1(x, k, sc, 31, 31)
             assert out.shape == x.shape and out.dtype == x.dtype
             assert out.untyped_storage() is not x.untyped_storage()
-            assert Kr.shape == (Bk * C_k, 64, 32) and Knr.shape == (Bk * C_k, 64)
+            assert out.is_contiguous()
+            # #935 [P2]: CPU eager reference returns `(0,)` spectra -> the CPU fake must agree.
+            assert Kr.numel() == 0 and Ki.numel() == 0 and Knr.numel() == 0 and Kni.numel() == 0
             dx, dk, ds = torch.ops.gb300_gluon.hyena_fftconv2d_64_sm103_bwd_v1(
                 x, k, sc, out, Kr, Ki, Knr, Kni, 31, 31
             )
@@ -295,21 +323,22 @@ def test_gluon_cpu_fallbacks_and_empty_edges() -> None:
     ring = _seed_ring(torch.zeros((16, 6), dtype=torch.int32), 2.0)
     x = torch.randn((128, 128), dtype=torch.bfloat16)
     e = torch.empty((0,), dtype=torch.bfloat16)
+    # Seeded (delayed) ring: lab == upstream delayed bit-exactly (`ring.clone()` is a NEW, unseeded ring key).
     qr, sr, qc, sc, sg = g_sm103._nvfp4_quant_delayed_sm103_v1(
-        x, e, ring.clone(), 0, 1.5, 0, True, False, False, 0, True, True, False
+        x, e, _seed_ring(ring.clone(), 2.0), 0, 1.5, 0, True, False, False, 0, True, True, False
     )
     ref = so_nv4m._nvfp4_single_load_delayed_v1(
-        x, e, ring.clone(), 0, 1.5, 0, True, False, False, 0, True, True, False
+        x, e, _seed_ring(ring.clone(), 2.0), 0, 1.5, 0, True, False, False, 0, True, True, False
     )
     assert torch.equal(qr.view(torch.uint8), ref[0].view(torch.uint8))
     assert torch.equal(sr.view(torch.uint8), ref[1].view(torch.uint8))
     assert torch.equal(sg, ref[4])
 
     qr3, sr3, qc3, sc3, sg3 = g_sm103._nvfp4_batched3_delayed_sm103_v1(
-        x, x, x, ring.clone(), 0, 1.5, 1, True, False, False, 0, True, True, False
+        x, x, x, _seed_ring(ring.clone(), 2.0), 0, 1.5, 1, True, False, False, 0, True, True, False
     )
     ref3 = so_nv4q._exec_nvfp4_batched3_delayed(
-        x, x, x, ring.clone(), 0, 1.5, 1, True, False, False, 0, True, True
+        x, x, x, _seed_ring(ring.clone(), 2.0), 0, 1.5, 1, True, False, False, 0, True, True
     )
     assert torch.equal(qr3.view(torch.uint8), ref3[0].view(torch.uint8))
     assert torch.equal(sg3, ref3[4])
@@ -431,7 +460,11 @@ def test_gpu_nvfp4_quant_delayed_large_b4_and_fallbacks() -> None:
         if seeded:
             _seed_ring(r_ref, 2.0)
             _seed_ring(r_glu, 2.0)
-        ref = so_nv4m._nvfp4_single_load_delayed_v1(x_case, e, r_ref, 1, 1.5, 0, use_rht, False, False, 0, True, True, force_exact)
+        if force_exact or not seeded:
+            # #935-8: cold/forced exact path uses the 4x worst-case RHT bound (upstream: 2.5x).
+            ref = _exact4_ref(x_case, e, 0, use_rht, False, 0, True, True, None if force_exact else r_ref, 1)
+        else:
+            ref = so_nv4m._nvfp4_single_load_delayed_v1(x_case, e, r_ref, 1, 1.5, 0, use_rht, False, False, 0, True, True, force_exact)
         glu = g_sm103._nvfp4_quant_delayed_sm103_v1(x_case, e, r_glu, 1, 1.5, 0, use_rht, False, False, 0, True, True, force_exact)
         for i in range(5):
             assert torch.equal(glu[i].view(torch.uint8), ref[i].view(torch.uint8))
@@ -995,10 +1028,19 @@ def test_gpu_torch_compile_fullgraph_and_cuda_graph(monkeypatch: pytest.MonkeyPa
     assert torch.equal(cg_ds, ref_ds)
 
 
+def _legacy_gen9_numerics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bit-parity vs `gen9_q1_v2` needs the two deliberate numerics changes reverted: the cold/forced exact
+    RHT bound (#935-8: 4x -> upstream 2.5x) and the stage-1 `rstd` source (#935-10: stored sum -> FP32 sum).
+    These parity tests verify kernel/plumbing equivalence; both changes have their own regression tests."""
+    monkeypatch.setattr(g_sm103, "GLUON_EXACT_RHT_AMAX_MULT", 2.5)
+    monkeypatch.setattr(g_sm103, "_GLUON_RMSNORM_STATS_KERNEL", so_nv4m._add_rmsnorm_stats_kernel)
+
+
 @pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
-def test_gpu_fp32_master_weights_zero_double_quant_and_bit_exact_vs_gen9() -> None:
+def test_gpu_fp32_master_weights_zero_double_quant_and_bit_exact_vs_gen9(monkeypatch: pytest.MonkeyPatch) -> None:
     """P0 Regression (#685/#686/#689): Real `FP32` master weights under `autocast(bf16)` must quantize
     `FP32 -> NVFP4` directly (ZERO `.to(bf16)` copy/double-quant) and match `gen9_q1_v2` `0.000000` bit-exact!"""
+    _legacy_gen9_numerics(monkeypatch)
     torch.manual_seed(1010)
     B, T, H, W, D = 2, 4, 32, 32, 512
     base = _build_mini_trunk(
@@ -1041,6 +1083,24 @@ def test_gpu_fp32_master_weights_zero_double_quant_and_bit_exact_vs_gen9() -> No
         assert blk0_out is not None
         return blk0_out, (x_b + pend if pend is not None else x_b)
 
+    # Capture the blk0 Hyena mixer output itself: the Gluon FFT64 path is checked at the MIXER (where its TF32
+    # error lives); the full-block tolerance must absorb downstream NVFP4 MLP code flips (pre-existing at HEAD:
+    # mixer mean 3.5e-3 / cos 0.99996 but blk0 mean 2.1e-2 / cos 0.9994).
+    mixer_out: dict[str, torch.Tensor] = {}
+
+    def _capture(mod: nn.Module, tag: str) -> None:
+        f = mod._forward_from_qkv
+
+        def _w(*a, **k):
+            out = f(*a, **k)
+            mixer_out[tag] = out.detach().float()
+            return out
+
+        mod._forward_from_qkv = _w
+
+    _capture(m_ref[0].mixer, "ref")
+    _capture(m_both[0].mixer, "both")
+
     # 1) Deterministic NVFP4 blocks (blk0_H -> blk1_G -> blk2_H): 0.000000 BIT-EXACT on BOTH FWD AND BWD across Steps 0, 1, 2!
     for step in range(3):
         torch.manual_seed(2020 + step)
@@ -1058,9 +1118,13 @@ def test_gpu_fp32_master_weights_zero_double_quant_and_bit_exact_vs_gen9() -> No
         assert (b0_g.float() - b0_r.float()).abs().max().item() == 0.0, f"Step {step} blk0_H drifted!"
         assert (y_g.float() - y_r.float()).abs().max().item() == 0.0, f"Step {step} 3-blk trunk out drifted!"
 
+        mx_r, mx_b = mixer_out["ref"], mixer_out["both"].reshape(mixer_out["ref"].shape)
+        mx_diff = (mx_b - mx_r).abs().mean().item()
+        mx_cos = torch.nn.functional.cosine_similarity(mx_b.flatten(), mx_r.flatten(), dim=0).item()
+        assert mx_diff < 5e-3 and mx_cos > 0.9999, f"Step {step} BOTH blk0 Hyena mixer: mean={mx_diff}, cos={mx_cos}"
         b0_diff = (b0_b.float() - b0_r.float()).abs()
         b0_cos = torch.nn.functional.cosine_similarity(b0_b.float().flatten(), b0_r.float().flatten(), dim=0).item()
-        assert b0_diff.mean().item() < 5e-3 and b0_cos > 0.999, f"Step {step} BOTH blk0_H: mean={b0_diff.mean().item()}, cos={b0_cos}"
+        assert b0_diff.mean().item() < 3e-2 and b0_cos > 0.999, f"Step {step} BOTH blk0_H: mean={b0_diff.mean().item()}, cos={b0_cos}"
 
         y_r.backward(dy)
         y_g.backward(dy)
@@ -1106,6 +1170,7 @@ def test_gpu_fp32_master_weights_zero_double_quant_and_bit_exact_vs_gen9() -> No
 @pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
 def test_gpu_shared_qkv_honors_use_packed_fwd_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     """P1 Regression (#685/#686/#689): `_GluonSharedQKVNVFP4Fn` must strictly honor `_gen9_use_packed_shared_qkv_fwd`!"""
+    _legacy_gen9_numerics(monkeypatch)
     torch.manual_seed(1111)
     B, T, H, W, D = 2, 4, 16, 16, 256
 
@@ -1211,3 +1276,367 @@ def test_gpu_zero_register_spills_audit() -> None:
         n_regs = int(getattr(ck, "n_regs", 0))
         assert n_spills == 0, f"Register spills detected in {key}: n_spills={n_spills}, n_regs={n_regs}, smem={smem}"
         assert smem <= 128 * 1024, f"SMEM budget exceeded in {key}: smem={smem}"
+
+
+# =============================================================================
+# Auditor regression tests (#935 / #962 / #983) — each FAILS on the pre-fix file, passes after.
+# =============================================================================
+
+def _zeros_nvfp4_mm(a_fp4, sa_blk, sa_glob, b_fp4_t, sb_blk, sb_glob, *, output_dtype=torch.bfloat16):
+    """CPU stand-in for the CUDA-only NVFP4 GEMM (only the quantizer/autograd plumbing is under test)."""
+    return torch.zeros((a_fp4.shape[0], b_fp4_t.shape[1]), device=a_fp4.device, dtype=output_dtype)
+
+
+def _linear_fftconv_ref(x, k, shortcut, crop_h, crop_w):
+    """Alias-free differentiable LINEAR 2D conv reference (FFT size >> support) + crop + shortcut."""
+    B, C, T, H, W = x.shape
+    _, C_k, KH, KW = k.shape
+    gs = C // C_k
+    k_exp = k if gs == 1 else k.repeat_interleave(gs, dim=1)
+    N_h = 2 * (H + KH + crop_h)
+    N_w = 2 * (W + KW + crop_w)
+    fx = torch.fft.rfft2(x.double(), s=(N_h, N_w), dim=(3, 4))
+    fk = torch.fft.rfft2(k_exp.double(), s=(N_h, N_w), dim=(2, 3)).unsqueeze(2)
+    full = torch.fft.irfft2(fx * fk, s=(N_h, N_w), dim=(3, 4))
+    return full[:, :, :, crop_h : crop_h + H, crop_w : crop_w + W] + shortcut.double().view(1, C, 1, 1, 1) * x.double()
+
+
+def test_audit_962_4_sentinel_device_key_and_cpu_never_queries_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#962-4 / #983-4: `meta` vs `cpu` sentinel collision; CPU paths must never query CUDA capture state;
+    `_nvfp4_scaled_mm_fast` must not call CUDA-only `_scaled_mm_v2` for CPU operands."""
+    def _boom(*_a, **_k):
+        raise RuntimeError("CUDA capture state queried on a CPU path")
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", _boom)
+    g_sm103._GLUON_EMPTY_SENTINELS.clear()
+    t_meta = g_sm103._gluon_empty_sentinel(torch.device("meta"), torch.bfloat16)
+    t_cpu = g_sm103._gluon_empty_sentinel(torch.device("cpu"), torch.bfloat16)
+    assert t_meta.device.type == "meta" and t_cpu.device.type == "cpu"
+    assert g_sm103._gluon_is_capturing(torch.empty(1)) is False
+
+    calls: list[str] = []
+
+    def _v2(*_a, **_k):
+        calls.append("v2")
+        raise RuntimeError("_scaled_mm_v2 called with CPU operands")
+
+    def _fallback(*_a, **_k):
+        calls.append("fallback")
+        return torch.zeros((16, 16), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(torch, "_scaled_mm_v2", _v2, raising=False)
+    monkeypatch.setattr(g_sm103._so_nv4m, "_nvfp4_scaled_mm", _fallback)
+    a = torch.zeros((16, 32), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+    s = torch.zeros((128, 4), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    g = torch.ones((1,), dtype=torch.float32)
+    g_sm103._nvfp4_scaled_mm_fast(a, s, g, a.t(), s, g)
+    assert calls == ["fallback"]
+
+
+def _hadamard_worst_case_rows(R: int = 16, C: int = 64) -> torch.Tensor:
+    q16 = so_nv4m.get_rht16_matrix(torch.device("cpu")).float()
+    blk = torch.sign(q16[:, 0])  # blk @ Q16 == [4, 0, ..., 0] exactly
+    return blk.repeat(R, C // 16).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("force_exact", [True, False])
+def test_audit_935_8_exact_rht_scale_never_clips_hadamard_block(force_exact: bool) -> None:
+    """#935-8: cold/forced exact NVFP4 scaling must use the 4x worst-case RHT bound (2.5x decoded 1.0 -> 0.625)."""
+    x = _hadamard_worst_case_rows()
+    e = torch.empty((0,), dtype=torch.bfloat16)
+    ring = so_nv4m.create_nvfp4_amax_ring(torch.device("cpu"))
+    qr, sr, qc, sc, sg = g_sm103._nvfp4_quant_delayed_sm103_v1(
+        x, e, ring, 0, 1.5, 0, True, False, False, 0, True, True, force_exact
+    )
+    assert abs(sg.item() - 4.0 / so_nv4m.NVFP4_MAX_PRODUCT) < 1e-9
+    dq = so_nv4m.dequantize_nvfp4_reference(qr, sr, sg, use_rht=True)[: x.shape[0]]
+    torch.testing.assert_close(dq, x.float(), atol=1e-5, rtol=0)
+    if force_exact:
+        assert int(ring.abs().sum()) == 0 and not so_nv4m._is_ring_site_seeded(ring, 0)
+    else:
+        assert so_nv4m._is_ring_site_seeded(ring, 0)
+        assert abs(ring[0, :5].view(torch.float32).max().item() - 4.0) < 1e-6
+        assert int(ring[0, 5]) == 0
+
+
+def test_audit_983_3_undersized_ring_rejected_before_any_kernel() -> None:
+    """#983-3: a `[5, 6]` MLP ring passed for QKV site 12 must be rejected (was OOB `amax_ring_ptr + 12*6 + 4`)."""
+    x = torch.randn((128, 128), dtype=torch.bfloat16)
+    e = torch.empty((0,), dtype=torch.bfloat16)
+    small = torch.zeros((5, 6), dtype=torch.int32)
+    with pytest.raises(ValueError):
+        g_sm103._impl_gluon_nvfp4_batched3_delayed(x, x, x, small, 12, 1.5, 1, True, False, False, 0, True, True, False)
+    with pytest.raises(ValueError):
+        g_sm103._impl_gluon_nvfp4_quant_delayed(x, e, small, 12, 1.5, 0, True, False, False, 0, True, True, False)
+    with pytest.raises(ValueError):
+        g_sm103._impl_gluon_nvfp4_quant_delayed(x, e, torch.zeros((36,), dtype=torch.int32), 2, 1.5, 0, True, False, False, 0, True, True, False)
+    assert not g_sm103._gluon_ring_ok(torch.zeros((1, 6), dtype=torch.int32), 3)
+    assert g_sm103._gluon_ring_ok(torch.zeros((16, 6), dtype=torch.int32), 15)
+
+
+def test_audit_batched3_force_exact_ignores_historical_ring() -> None:
+    """#981-3 analogue: batched3 `force_exact_amax=True` used the HISTORICAL ring scale (20 * 1.5 / 2688)."""
+    torch.manual_seed(3)
+    x0, x1, x2 = (torch.randn((128, 128), dtype=torch.bfloat16) for _ in range(3))
+    ring = _seed_ring(torch.zeros((16, 6), dtype=torch.int32), 20.0)
+    before = ring.clone()
+    _, _, _, _, sg = g_sm103._impl_gluon_nvfp4_batched3_delayed(
+        x0, x1, x2, ring, 2, 1.5, 1, True, False, False, 0, True, True, True
+    )
+    pre = max(float(t.float().abs().max()) for t in (x0, x1, x2))
+    assert abs(sg.item() - pre * 4.0 / so_nv4m.NVFP4_MAX_PRODUCT) <= 1e-6 * sg.item()
+    assert torch.equal(ring, before), "force_exact must not mutate the ring"
+
+
+def _qkv_frozen_input_setup():
+    torch.manual_seed(1)
+    D = 128
+    x = torch.randn(2, 64, D, dtype=torch.bfloat16, requires_grad=False)
+    nw = torch.ones(D, dtype=torch.float32, requires_grad=False)
+    ws = [torch.randn(D, D, dtype=torch.float32, requires_grad=True) for _ in range(3)]
+    ring = so_nv4q.create_nvfp4_qkv_amax_ring(torch.device("cpu"))
+    ring[so_nv4q.QKV_SITE_WQKV, :5] = torch.tensor(1.0, dtype=torch.float32).view(torch.int32)
+    so_nv4m._mark_ring_site_seeded(ring, so_nv4q.QKV_SITE_WQKV)
+    return x, nw, ws, ring
+
+
+@pytest.mark.parametrize("which", ["qkv", "q_only"])
+def test_audit_935_11_packed_qkv_frozen_input_backward(monkeypatch: pytest.MonkeyPatch, which: str) -> None:
+    """#935-11 / #983-2: packed-W QKV backward with `need_dx=False` unpacked the `(0,)` column sentinel."""
+    monkeypatch.setattr(g_sm103, "_nvfp4_scaled_mm_fast", _zeros_nvfp4_mm)
+    x, nw, (wq, wk, wv), ring = _qkv_frozen_input_setup()
+    _, _, q, k, v = g_sm103.gluon_add_rmsnorm_shared_qkv_nvfp4(
+        x, None, nw, wq, wk, wv, amax_ring=ring, use_delayed_amax=True, use_packed_fwd=False
+    )
+    loss = q.float().sum() if which == "q_only" else (q.float().sum() + k.float().sum() + v.float().sum())
+    loss.backward()
+    assert wq.grad is not None and wq.grad.shape == wq.shape
+    if which == "qkv":
+        assert wk.grad is not None and wv.grad is not None
+    else:
+        assert wk.grad is None and wv.grad is None
+
+
+def test_audit_935_5_checkpoint_replay_takes_original_exact_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#935-5: a cold non-reentrant checkpoint replay must take the SAME exact branch as the original forward
+    (pre-fix: original forward published the W1 seed -> replay saw `seeded=True` -> delayed 1.25x scales)."""
+    monkeypatch.setattr(g_sm103, "_nvfp4_scaled_mm_fast", _zeros_nvfp4_mm)
+    torch.manual_seed(2)
+    ring = so_nv4m.create_nvfp4_amax_ring(torch.device("cpu"))
+    x = torch.randn(2, 64, 128, dtype=torch.bfloat16, requires_grad=True)
+    res = torch.randn(2, 64, 128, dtype=torch.bfloat16, requires_grad=True)
+    nw = torch.ones(128, dtype=torch.float32, requires_grad=True)
+    w1 = (torch.randn(256, 128, dtype=torch.float32) * 0.1).requires_grad_(True)
+    w2 = (torch.randn(128, 256, dtype=torch.float32) * 0.1).requires_grad_(True)
+    seen: list[tuple[bool, bool, float]] = []
+    orig = g_sm103._impl_gluon_nvfp4_quant_delayed
+
+    def _spy(xx, da, rr, site, *rest):
+        out = orig(xx, da, rr, site, *rest)
+        if int(site) == so_nv4m.SITE_W1:
+            seen.append((so_nv4m._is_ring_site_seeded(rr, site), bool(rest[-1]), float(out[4].item())))
+        return out
+
+    monkeypatch.setattr(g_sm103, "_impl_gluon_nvfp4_quant_delayed", lambda *a: _spy(*a))
+    _, y = _torch_ckpt(
+        lambda xb, rb: g_sm103.gluon_add_rmsnorm_nvfp4_relu2_mlp(xb, rb, nw, w1, w2, amax_ring=ring),
+        x, res, use_reentrant=False,
+    )
+    y.float().sum().backward()
+    assert len(seen) == 2, seen
+    # Both the original forward and the replay observed an UNSEEDED W1 site -> identical exact global scale.
+    assert [s[0] for s in seen] == [False, False], seen
+    assert seen[0][2] == seen[1][2]
+    # ... and the seed is published by backward (next step uses the delayed fast path).
+    assert so_nv4m._is_ring_site_seeded(ring, so_nv4m.SITE_W1)
+    assert so_nv4m._is_ring_site_seeded(ring, so_nv4m.SITE_W2)
+
+
+def test_audit_seed_defer_scope_nesting_and_flush() -> None:
+    ring = so_nv4m.create_nvfp4_amax_ring(torch.device("cpu"))
+    with g_sm103._gluon_seed_defer_scope() as outer:
+        g_sm103._gluon_mark_ring_site_seeded(ring, 1)
+        with g_sm103._gluon_seed_defer_scope() as inner:
+            g_sm103._gluon_mark_ring_site_seeded(ring, 2)
+        assert [s for _, s in inner] == [2] and [s for _, s in outer] == [1]
+    assert not so_nv4m._is_ring_site_seeded(ring, 1) and not so_nv4m._is_ring_site_seeded(ring, 2)
+    g_sm103._gluon_seed_flush(outer)
+    g_sm103._gluon_seed_flush(inner)
+    assert so_nv4m._is_ring_site_seeded(ring, 1) and so_nv4m._is_ring_site_seeded(ring, 2)
+    g_sm103._gluon_mark_ring_site_seeded(ring, 3)  # outside any scope -> immediate
+    assert so_nv4m._is_ring_site_seeded(ring, 3)
+
+
+@pytest.mark.parametrize("crop,KH", [((0, 0), 34), ((40, 40), 63), ((31, 31), 63), ((31, 31), 64)])
+def test_audit_fft64_cpu_fallback_alias_free_any_crop(crop: tuple[int, int], KH: int) -> None:
+    """#935 [P2] / #962-5: the CPU fallback used a fixed 2Hx2W transform -> `crop_h=0, KH=34` aliased and
+    `crop_h=40` crashed. It must equal an alias-free linear convolution (fwd + bwd) for every crop."""
+    torch.manual_seed(5)
+    ch, cw = crop
+    x = torch.randn((1, 4, 2, 32, 32), dtype=torch.float32, requires_grad=True)
+    k = torch.randn((1, 2, KH, KH), dtype=torch.float32, requires_grad=True)
+    sc = torch.randn((4,), dtype=torch.float32, requires_grad=True)
+    y = g_sm103.gluon_hyena_fftconv2d_64(x, k, sc, ch, cw)
+    xr = x.detach().clone().requires_grad_(True)
+    kr = k.detach().clone().requires_grad_(True)
+    sr = sc.detach().clone().requires_grad_(True)
+    y_ref = _linear_fftconv_ref(xr, kr, sr, ch, cw)
+    torch.testing.assert_close(y.double(), y_ref, atol=2e-3, rtol=1e-4)
+    g = torch.randn_like(y)
+    (y * g).sum().backward()
+    (y_ref * g.double()).sum().backward()
+    torch.testing.assert_close(x.grad.double(), xr.grad.double(), atol=2e-3, rtol=1e-4)
+    torch.testing.assert_close(k.grad.double(), kr.grad.double(), atol=5e-3, rtol=1e-4)
+    torch.testing.assert_close(sc.grad.double(), sr.grad.double(), atol=5e-3, rtol=1e-4)
+
+
+def test_audit_fft64_gpu_gate_requires_alias_free_crop() -> None:
+    """The Gluon 64x64 Nyquist gate must reject aliasing crops (native `_can_use_nyq64`)."""
+    assert not so_hnd._can_use_nyq64(32, 32, 34, 34, 0, 0)
+    assert not so_hnd._can_use_nyq64(32, 32, 63, 63, 40, 40)
+    assert so_hnd._can_use_nyq64(32, 32, 63, 63, 31, 31)
+    import inspect
+    src = inspect.getsource(g_sm103._can_use_gluon_hyena_fft64)
+    assert "_can_use_nyq64" in src
+
+
+@pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
+@pytest.mark.parametrize("force_exact", [True, False])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_gpu_audit_935_8_exact_rht_scale_never_clips_hadamard_block(force_exact: bool, dtype: torch.dtype) -> None:
+    x = _hadamard_worst_case_rows(256, 256).to(device="cuda", dtype=dtype)
+    e = torch.empty((0,), device="cuda", dtype=dtype)
+    ring = so_nv4m.create_nvfp4_amax_ring(torch.device("cuda"))
+    qr, sr, qc, sc, sg = g_sm103._nvfp4_quant_delayed_sm103_v1(
+        x, e, ring, 0, 1.5, 0, True, False, False, 0, True, True, force_exact
+    )
+    torch.cuda.synchronize()
+    assert abs(sg.item() - 4.0 / so_nv4m.NVFP4_MAX_PRODUCT) < 1e-9
+    dq = so_nv4m.dequantize_nvfp4_reference(qr, sr, sg, use_rht=True)[: x.shape[0]]
+    torch.testing.assert_close(dq, x.float(), atol=1e-5, rtol=0)
+    assert so_nv4m._is_ring_site_seeded(ring, 0) is (not force_exact)
+
+
+@pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
+def test_gpu_audit_935_10_rstd_matches_stored_residual_sum() -> None:
+    """#935-10: stage-1 `rstd` must be computed from the STORED (BF16-rounded) residual sum that stage 2 and
+    RMSNorm backward reload (pre-fix: x=1, res=1/256 -> FP32 sum 1.0039 vs stored 1.0 -> bwd 7.75e-3 vs ~0)."""
+    R, D = 256, 512
+    x = torch.ones((R, D), device="cuda", dtype=torch.bfloat16)
+    res = torch.full((R, D), 1.0 / 256.0, device="cuda", dtype=torch.bfloat16)
+    nw = torch.ones((D,), device="cuda", dtype=torch.float32)
+    x_sum, rstd, *_ = g_sm103._exec_add_rmsnorm_nvfp4_2stage(x, res, nw, 1e-6, True, True, True, True)
+    ref = torch.rsqrt(x_sum.float().square().mean(dim=-1) + 1e-6)
+    torch.testing.assert_close(rstd, ref, atol=0, rtol=2e-7)
+    # RMSNorm backward of a constant row (unit upstream grad) is ~0 when numerator & denominator agree.
+    e = torch.empty((0,), device="cuda", dtype=torch.bfloat16)
+    dy = torch.ones((R, D), device="cuda", dtype=torch.bfloat16)
+    dx, _ = so_nv4q._exec_rmsnorm_bwd_multi(x_sum, nw, dy, e, e, e, e, rstd, False, False, False, False)
+    assert dx.float().abs().max().item() < 1e-3, dx.float().abs().max().item()
+
+
+@pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
+def test_gpu_audit_935_5_checkpoint_grads_bit_exact_vs_plain() -> None:
+    """#935-5: cold step under `checkpoint(use_reentrant=False)` must give bit-identical grads to the plain
+    forward/backward (replay used to take the delayed branch -> different saved quantized operands)."""
+    torch.manual_seed(9)
+    M, D, F = 512, 256, 768
+    x0 = torch.randn((2, M // 2, D), device="cuda", dtype=torch.bfloat16)
+    r0 = torch.randn((2, M // 2, D), device="cuda", dtype=torch.bfloat16)
+    nw0 = torch.ones((D,), device="cuda", dtype=torch.float32)
+    w10 = torch.randn((F, D), device="cuda", dtype=torch.float32) * 0.05
+    w20 = torch.randn((D, F), device="cuda", dtype=torch.float32) * 0.05
+
+    def _run(use_ckpt: bool):
+        ring = so_nv4m.create_nvfp4_amax_ring(torch.device("cuda"))
+        x = x0.clone().requires_grad_(True)
+        r = r0.clone().requires_grad_(True)
+        w1 = w10.clone().requires_grad_(True)
+        w2 = w20.clone().requires_grad_(True)
+        fn = lambda xb, rb: g_sm103.gluon_add_rmsnorm_nvfp4_relu2_mlp(  # noqa: E731
+            xb, rb, nw0, w1, w2, amax_ring=ring, use_bwd_sr=False
+        )[1]
+        y = _torch_ckpt(fn, x, r, use_reentrant=False) if use_ckpt else fn(x, r)
+        y.float().square().sum().backward()
+        torch.cuda.synchronize()
+        return x.grad, w1.grad, w2.grad, ring.clone()
+
+    plain = _run(False)
+    ck = _run(True)
+    for a, b in zip(plain, ck):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
+@pytest.mark.parametrize("which", ["qkv", "q_only"])
+def test_gpu_audit_935_11_packed_qkv_frozen_input_backward(which: str) -> None:
+    torch.manual_seed(1)
+    D = 256
+    x = torch.randn(2, 256, D, device="cuda", dtype=torch.bfloat16)
+    nw = torch.ones(D, device="cuda", dtype=torch.float32)
+    wq, wk, wv = (torch.randn(D, D, device="cuda", dtype=torch.float32).mul_(0.05).requires_grad_(True) for _ in range(3))
+    ring = so_nv4q.create_nvfp4_qkv_amax_ring(torch.device("cuda"))
+    _seed_ring(ring, 1.0)
+    ring[so_nv4q.QKV_SITE_DQKV].zero_()
+    so_nv4m.mark_nvfp4_amax_ring_seeded(ring, 0xFFFF & ~(1 << so_nv4q.QKV_SITE_DQKV))
+    _, _, q, k, v = g_sm103.gluon_add_rmsnorm_shared_qkv_nvfp4(
+        x, None, nw, wq, wk, wv, amax_ring=ring, use_delayed_amax=True, use_packed_fwd=False
+    )
+    loss = q.float().sum() if which == "q_only" else (q.float().sum() + k.float().sum() + v.float().sum())
+    loss.backward()
+    torch.cuda.synchronize()
+    assert wq.grad is not None and torch.isfinite(wq.grad).all() and wq.grad.abs().sum() > 0
+    if which == "qkv":
+        assert wk.grad is not None and wv.grad is not None
+
+
+@pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
+@pytest.mark.parametrize("is_flat", [True, False])
+def test_gpu_audit_983_1_hyena_is_flat_shape_matches_native(is_flat: bool) -> None:
+    """#983-1: patched `_forward_from_qkv` inverted `is_flat` (5D returned for 3D `HyenaND3D(x_3d, grid_thw)`)."""
+    torch.manual_seed(0)
+    B, T, H, W, C = 1, 2, 32, 32, 64
+    hyena = HyenaND3D(
+        d_model=C, l_cache=(T, H, W), kernel_groups=8, short_conv_mode="separable",
+        spatial_temporal_mode="2d_plus_1d_bidir", film_mode="none",
+    ).to(device="cuda", dtype=torch.bfloat16)
+    ref_mod = copy.deepcopy(hyena)
+    g_sm103.patch_trunk_gluon_sm103(nn.Sequential(hyena))
+    x = torch.randn(B, T * H * W, C, device="cuda", dtype=torch.bfloat16)
+    x_in = x if is_flat else x.view(B, T, H, W, C)
+    with torch.no_grad():
+        out = hyena(x_in, grid_thw=(T, H, W)) if is_flat else hyena(x_in)
+        ref = ref_mod(x_in, grid_thw=(T, H, W)) if is_flat else ref_mod(x_in)
+    assert out.shape == ref.shape == x_in.shape
+    cos = torch.nn.functional.cosine_similarity(out.float().flatten(), ref.float().flatten(), dim=0).item()
+    assert cos > 0.999, cos
+
+
+@pytest.mark.skipif(not HAS_GLUON, reason="Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
+def test_gpu_audit_935_7_fp32_master_bf16_rht_error_is_negligible() -> None:
+    """#935-7 (documented won't-fix): the upstream single-load kernel feeds the RHT `tcgen05` dot in BF16, so an
+    FP32 master is effectively quantized as `bf16(W)`. Quantify vs an FP32-RHT reference at the SAME global scale:
+    the dequantization MSE must be within 1% (BF16 ulp 2^-9 << E2M1 half-step 2^-2..2^-1)."""
+    torch.manual_seed(12)
+    w = torch.randn((2048, 2048), device="cuda", dtype=torch.float32) * 0.02
+    e = torch.empty((0,), device="cuda", dtype=torch.float32)
+    qr, sr, _, _, sg = g_sm103._nvfp4_quant_delayed_sm103_v1(w, e, so_nv4m.create_nvfp4_amax_ring(torch.device("cuda")), 0, 1.25, 0, True, False, False, 0, True, False, True)
+    dq_gpu = so_nv4m.dequantize_nvfp4_reference(qr, sr, sg, use_rht=True)[: w.shape[0]].float()
+    w_cpu = w.cpu()
+    q_ref, s_ref, _, _, sg_ref, _ = so_nv4m._nvfp4_single_load_pytorch_impl(
+        w_cpu, w_cpu, 0, True, False, 0, True, False, s_global_override=sg.cpu()
+    )
+    dq_ref = so_nv4m.dequantize_nvfp4_reference(q_ref, s_ref, sg_ref, use_rht=True)[: w.shape[0]].float()
+    mse_gpu = (dq_gpu.cpu() - w_cpu).square().mean().item()
+    mse_ref = (dq_ref - w_cpu).square().mean().item()
+    assert mse_gpu <= mse_ref * 1.01, (mse_gpu, mse_ref)
+
+
+def test_audit_1053_6_fuse_mode2_requires_matching_da() -> None:
+    """#1053-6: FUSE_MODE=2 with an undersized `da` must be rejected (CUDA path read OOB; CPU silently broadcast)."""
+    x = torch.randn((128, 128), dtype=torch.bfloat16)
+    da = torch.randn((1, 128), dtype=torch.bfloat16)
+    ring = _seed_ring(torch.zeros((8, 6), dtype=torch.int32), 2.0)
+    for r in (ring, torch.zeros((8, 6), dtype=torch.int32)):
+        with pytest.raises(ValueError):
+            g_sm103._impl_gluon_nvfp4_quant_delayed(x, da, r, 3, 1.5, 2, True, False, False, 0, True, True, False)

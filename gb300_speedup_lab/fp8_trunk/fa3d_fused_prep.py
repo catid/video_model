@@ -1232,27 +1232,33 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
         v_resid_lambda: torch.Tensor | float | None = None,
         kv_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         bhld_wo_fn: Any = None,
+        salience_map: torch.Tensor | None = None,
     ) -> Any:
+        # `salience_map` is consumed upstream (native AsymKV-TopK K/V selection); accepted here so the
+        # native `_forward_from_qkv(..., salience_map=...)` call contract never raises `TypeError`.
+        _ = salience_map
+        # Asymmetric K/V (pooled `L_kv != L`, or AsymKV `kv_cos_sin`) goes to the native path for BOTH 3D
+        # `[B, L, C]` and 4D `[B, L, H, D]` operands (the fused-prep kernel assumes `L_kv == L` + shared RoPE).
+        if k.shape[1] != L or kv_cos_sin is not None:
+            return FlashAttention3D._forward_from_qkv(
+                self,
+                q,
+                k,
+                v,
+                B=B,
+                L=L,
+                thw=thw,
+                is_5d=is_5d,
+                is_causal=is_causal,
+                attn_mask=attn_mask,
+                n_prefix_tokens=n_prefix_tokens,
+                return_kv=return_kv,
+                v0_resid=v0_resid,
+                v_resid_lambda=v_resid_lambda,
+                kv_cos_sin=kv_cos_sin,
+                bhld_wo_fn=bhld_wo_fn,
+            )
         if q.ndim == 3:
-            if k.shape[1] != L or kv_cos_sin is not None:
-                return FlashAttention3D._forward_from_qkv(
-                    self,
-                    q,
-                    k,
-                    v,
-                    B=B,
-                    L=L,
-                    thw=thw,
-                    is_5d=is_5d,
-                    is_causal=is_causal,
-                    attn_mask=attn_mask,
-                    n_prefix_tokens=n_prefix_tokens,
-                    return_kv=return_kv,
-                    v0_resid=v0_resid,
-                    v_resid_lambda=v_resid_lambda,
-                    kv_cos_sin=kv_cos_sin,
-                    bhld_wo_fn=bhld_wo_fn,
-                )
             q = q.view(B, L, self.n_heads, self.head_dim)
             k = k.view(B, L, self.n_kv_heads, self.head_dim)
             v = v.view(B, L, self.n_kv_heads, self.head_dim)
@@ -1352,8 +1358,23 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
         return_kv: bool = False,
         v0_resid: torch.Tensor | None = None,
         v_resid_lambda: torch.Tensor | float | None = None,
+        salience_map: torch.Tensor | None = None,
     ) -> Any:
-        if external_kv is not None or not self.has_kv_proj or self.wk is None or self.wv is None:
+        # Native-only features (#935-2): `asym_kv_pool` (pooled K/V + AsymKV RoPE) and `AsymKV-TopK`
+        # (`salience_map`) live in native `FlashAttention3D.forward`; delegate instead of silently
+        # projecting dense K/V (or raising `TypeError` on `salience_map`). Native forward re-enters our
+        # `_forward_from_qkv`, which routes pooled `L_kv != L` / `kv_cos_sin` back to the native path.
+        if (
+            external_kv is not None
+            or not self.has_kv_proj
+            or self.wk is None
+            or self.wv is None
+            or bool(getattr(self, "asym_kv_pool", False))
+            or salience_map is not None
+        ):
+            native_kw: dict[str, Any] = {}
+            if salience_map is not None:
+                native_kw["salience_map"] = salience_map
             return super().forward(
                 x,
                 grid_thw=grid_thw,
@@ -1364,6 +1385,7 @@ class FusedPrepFlashAttention3D(FlashAttention3D):
                 return_kv=return_kv,
                 v0_resid=v0_resid,
                 v_resid_lambda=v_resid_lambda,
+                **native_kw,
             )
 
         is_5d = x.ndim == 5

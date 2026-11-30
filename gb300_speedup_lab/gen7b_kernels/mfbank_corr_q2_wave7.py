@@ -36,6 +36,7 @@ under `torch.compile(fullgraph=True)`**, **`0.0` exact determinism (zero non-det
 from __future__ import annotations
 
 import copy
+import inspect
 import math
 import time
 import types
@@ -3496,6 +3497,17 @@ class CorrInQ2FusedBlock(nn.Module):
 # =============================================================================
 
 
+def _is_gen10_mid_corr_v3(block: nn.Module) -> bool:
+    """True when `block`'s (unpatched) class forward is the `bb0530a` Gen 10 multi-object signature."""
+    if getattr(block, "_q2_wave7_patched", False):
+        return False  # already carries the pre-Gen-10 Wave-7D forward (idempotent re-patch)
+    try:
+        params = inspect.signature(type(block).forward).parameters
+    except (TypeError, ValueError):
+        return True
+    return any(k in params for k in ("valid_objects", "id_emb_mid"))
+
+
 @dataclass
 class MFBankCorrQ2PatchReport:
     patched_mf_bank: int = 0
@@ -3503,6 +3515,10 @@ class MFBankCorrQ2PatchReport:
     patched_anchor_cv: int = 0
     patched_mid_corr_v3: int = 0
     patched_mid_corr_v2: int = 0
+    # `bb0530a` Gen 10: upstream `MidTrunkDualCorrBlockV3.forward` natively runs `l2_normalize_last_fast` +
+    # `triton_concat_rmsnorm` and adds K-object / `valid_objects` / `id_emb_mid` / `trunk_fb` / pointer /
+    # `CausalObjDistQ8Triton.forward_mid` paths, so the Wave-7D replacement is left unpatched (never drop features).
+    skipped_mid_corr_v3_gen10: int = 0
     compiled_corr_in_mods: int = 0
     compiled_mid_corr_mods: int = 0
 
@@ -3568,7 +3584,9 @@ def patch_mfbank_corr_q2_wave7(
                 orig._q2_wave7_patched = True  # type: ignore[attr-defined]
             report.patched_anchor_cv += 1
 
-        if patch_mid_corr_block and isinstance(orig, MidTrunkDualCorrBlockV3):
+        if patch_mid_corr_block and isinstance(orig, MidTrunkDualCorrBlockV3) and _is_gen10_mid_corr_v3(orig):
+            report.skipped_mid_corr_v3_gen10 += 1
+        elif patch_mid_corr_block and isinstance(orig, MidTrunkDualCorrBlockV3):
             if not getattr(orig, "_q2_wave7_patched", False):
                 orig.forward = types.MethodType(_q2_mid_corr_block_v3_forward, orig)  # type: ignore[method-assign]
                 orig._q2_wave7_patched = True  # type: ignore[attr-defined]

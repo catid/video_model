@@ -203,13 +203,14 @@ def _gather_dau_dswiglu_kernel(dy_ptr, src_ptr, w2_ptr, offs_ptr, te_ptr, ts_ptr
         rl = tl.where(g != g, g, tl.maximum(g, 0.0))  # relu that propagates NaN
         a = rl * rl
     dau = acc
-    part = tl.sum(tl.where(om, dau * a, 0.0), axis=1)
+    part = tl.sum(tl.where(om & (a != 0.0), dau * a, 0.0), axis=1)  # a=0 -> exact 0 (no inf*0)
     tl.store(dgp_ptr + rows64 * n_chunks + pid_n, part, mask=rm)
     da_ = tl.where(gr[:, None] == 0, 0.0, dau * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
     dhp = dh_ptr + rows64[:, None] * stride_dh + n[None, :]
     if ACT == 0:
-        dg = da_ * u * (s * (1.0 + g * (1.0 - s)))
-        du = da_ * silu
+        fg = u * (s * (1.0 + g * (1.0 - s)))  # da * (u * silu'): zero factor -> exact 0
+        dg = tl.where((da_ == 0.0) | (fg == 0.0), 0.0, da_ * fg)
+        du = tl.where((da_ == 0.0) | (silu == 0.0), 0.0, da_ * silu)
         tl.store(dhp, dg.to(dh_ptr.dtype.element_ty), mask=om)
         tl.store(dhp + Fdim, du.to(dh_ptr.dtype.element_ty), mask=om)
     else:
@@ -334,7 +335,7 @@ def dgrad_fc1_rows(dh, w1, offs, tile_map=None):
                                smem_fn=lambda bk, bn: bk * (128 * 2 + bn * 2)), key=["M", "N", "GA", "GB"])
 @triton.jit
 def _wgrad_kernel(a_ptr, b_ptr, srca_ptr, srcb_ptr, offs_ptr, out_ptr, M, N, stride_a, stride_b,
-                  stride_oe, stride_om,
+                  stride_oe, stride_om, a_rows,
                   BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GA: tl.constexpr, GB: tl.constexpr):
     e = tl.program_id(0)
     pid = tl.program_id(1)
@@ -353,13 +354,15 @@ def _wgrad_kernel(a_ptr, b_ptr, srca_ptr, srcb_ptr, offs_ptr, out_ptr, M, N, str
         rk = rows < r_end
         if GA:
             ra = tl.load(srca_ptr + rows, mask=rk, other=0).to(tl.int64)
+            rka = rk & (ra >= 0) & (ra < a_rows)  # src_a >= a_rows marks a dropped row (reads as 0)
         else:
             ra = rows.to(tl.int64)
+            rka = rk
         if GB:
             rb = tl.load(srcb_ptr + rows, mask=rk, other=0).to(tl.int64)
         else:
             rb = rows.to(tl.int64)
-        at = tl.load(a_ptr + ra[None, :] * stride_a + m[:, None], mask=mm[:, None] & rk[None, :], other=0.0)
+        at = tl.load(a_ptr + ra[None, :] * stride_a + m[:, None], mask=mm[:, None] & rka[None, :], other=0.0)
         b = tl.load(b_ptr + rb[:, None] * stride_b + n[None, :], mask=rk[:, None] & nm[None, :], other=0.0)
         acc = tl.dot(at, b, acc)
     tl.store(out_ptr + e.to(tl.int64) * stride_oe + m[:, None] * stride_om + n[None, :],
@@ -367,7 +370,8 @@ def _wgrad_kernel(a_ptr, b_ptr, srca_ptr, srcb_ptr, offs_ptr, out_ptr, M, N, str
 
 
 def wgrad(a, b, offs, e, src_a=None, src_b=None, out_dtype=None):
-    """dW [E, M, N] with M = a.shape[1], N = b.shape[1]; rows of a/b optionally gathered via src_a/src_b."""
+    """dW [E, M, N] with M = a.shape[1], N = b.shape[1]; rows of a/b optionally gathered via src_a/src_b.
+    src_a entries outside [0, a.shape[0]) contribute exact zeros (used to drop gate==0 rows from dW2)."""
     m_dim, n_dim = a.shape[1], b.shape[1]
     out = torch.empty(e, m_dim, n_dim, device=b.device, dtype=out_dtype or b.dtype)
     if e == 0:
@@ -376,6 +380,6 @@ def wgrad(a, b, offs, e, src_a=None, src_b=None, out_dtype=None):
     dummy = offs
     grid = lambda meta: (e, triton.cdiv(m_dim, bm) * triton.cdiv(n_dim, meta["BN"]))  # noqa: E731
     _wgrad_kernel[grid](a, b, src_a if src_a is not None else dummy, src_b if src_b is not None else dummy, offs,
-                        out, m_dim, n_dim, a.stride(0), b.stride(0), out.stride(0), out.stride(1),
+                        out, m_dim, n_dim, a.stride(0), b.stride(0), out.stride(0), out.stride(1), a.shape[0],
                         BM=bm, GA=src_a is not None, GB=src_b is not None)
     return out

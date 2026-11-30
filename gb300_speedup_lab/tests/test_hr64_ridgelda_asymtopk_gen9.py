@@ -990,3 +990,34 @@ def test_gb300_s15b_fp8_sdpa_and_sub_1p8ms_microbench() -> None:
     assert hr64_pure_gpu_ms < 1.30, f"HR64-RidgeLDA pure GPU time exceeded spec budget: {hr64_pure_gpu_ms:.3f} ms"
     assert total_overhead_wall_ms < 1.80, f"Combined g9a_5 v2 wall overhead exceeded <1.80 ms/step gate: {total_overhead_wall_ms:.3f} ms"
     assert total_overhead_pure_gpu_ms < 1.80, f"Combined g9a_5 v2 pure GPU overhead exceeded <1.80 ms/step gate: {total_overhead_pure_gpu_ms:.3f} ms"
+
+
+def test_hr64_topk_v0_resid_matches_gen10_native_fa3d_cpu() -> None:
+    """`bb0530a`: hr64 AsymKV-TopK `v0_resid` alignment == native Gen 10 `FlashAttention3D` (all 3 v0 modes)."""
+    if not hasattr(a3d.FlashAttention3D, "build_v0_asym_topk"):
+        pytest.skip("pre-Gen-10 upstream base")
+    torch.manual_seed(0)
+    B, T, H, W, R, K, s = 2, 3, 8, 8, 4, 5, 2
+    HW = H * W
+    L_q = R + T * HW
+    L_pool = R + HW + (T - 1) * ((H + s - 1) // s) * ((W + s - 1) // s)
+    for mode in ("parent_gather", "exact_gather", "off"):
+        attn = a3d.FlashAttention3D(
+            64, n_heads=2, head_dim=32, backend="torch", asym_kv_pool=True, asym_kv_stride=s,
+            asym_kv_min_hw=4, asym_kv_topk_k=K, asym_kv_v0_resid_mode=mode, use_fp8_sdpa=False,
+            use_s15_fp8_sdpa=False, default_grid_thw=(T, H, W),
+        ).eval()
+        x = torch.randn(B, L_q, 64)
+        sal = torch.rand(B, T, H, W)
+        lam = torch.randn(2)
+        _, _, tk = attn.build_asym_kv_topk(x, sal, B, (T, H, W), R, k_per_frame=K, stride=s, return_topk_idx=True)
+        assert tk is not None and tuple(tk.shape) == (B, T - 1, K)
+        for L_v0 in (L_pool, L_q):
+            v0 = torch.randn(B, L_v0, 2, 32)
+            with torch.no_grad():
+                ref = attn(x, grid_thw=(T, H, W), n_prefix_tokens=R, v0_resid=v0, v_resid_lambda=lam, salience_map=sal)
+                out = forward_fa3d_asymkv_topk(
+                    attn, x, thw=(T, H, W), n_prefix_tokens=R, topk_idx=tk, v0_resid=v0, v_resid_lambda=lam,
+                    stride_override=s,
+                )
+            assert torch.allclose(out, ref, atol=2e-5, rtol=0.0), (mode, L_v0, (out - ref).abs().max().item())

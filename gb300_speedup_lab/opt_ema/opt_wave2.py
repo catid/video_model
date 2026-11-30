@@ -95,6 +95,10 @@ from second_opt.optimizers.muon import (
     _apply_step0_ns_precond_,
 )
 
+from gb300_speedup_lab.opt_ema.batched_sharded_ema import (
+    resolve_sharding_ownership,
+    validate_aux_gather_coverage,
+)
 from gb300_speedup_lab.opt_ema.dual_stream_cg_opt import (
     _EventGuardedPinnedRing,
     patch_okls_fast_refresh,
@@ -2285,14 +2289,15 @@ class LateTailSWA:
         self.seed = int(seed)
         self.block_size = int(block_size)
 
-        # Resolve tracked local parameter list (deduplicated; ZeRO-1 sharded when world_size > 1)
+        # Resolve tracked local parameter list (deduplicated; ZeRO-1 sharded incl. aux_conv when world_size > 1)
+        # #1117 [P1] #4: Cycle-safe root->wrapper walk where explicit wrapper overrides win over base plans!
         sharded_all_ids: set[int] = set()
         sharded_owned_ids: set[int] = set()
         if self.shard_swa and sharding is not None:
-            for spec in sharding.all_specs:
-                sharded_all_ids.add(id(spec.param))
-            for spec in sharding.owned_specs:
-                sharded_owned_ids.add(id(spec.param))
+            owner_of, _aux_map, _aux_sh = resolve_sharding_ownership(sharding)
+            my_rank = int(sharding.rank)
+            sharded_all_ids = set(owner_of.keys())
+            sharded_owned_ids = {pid for pid, r in owner_of.items() if r == my_rank}
 
         seen_ids: set[int] = set()
         self._tracked_params: list[nn.Parameter] = []
@@ -2444,35 +2449,105 @@ class LateTailSWA:
                 s.copy_(w_f.to(self.dtype))
         return True
 
+    def _invalidate_model_eval_caches(self) -> None:
+        raw: Any = self.model
+        while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
+            nxt = getattr(raw, "module", None)
+            if not isinstance(nxt, nn.Module):
+                nxt = getattr(raw, "_orig_mod", None)
+            if not isinstance(nxt, nn.Module) or nxt is raw:
+                break
+            raw = nxt
+        try:
+            from second_opt.vos.hyena_nd import invalidate_eval_filter_cache
+        except ImportError:
+            invalidate_eval_filter_cache = None  # type: ignore[assignment]
+        if invalidate_eval_filter_cache is not None:
+            invalidate_eval_filter_cache(raw)
+        for mod in raw.modules():
+            for attr in ("invalidate_eval_filter_cache", "clear_eval_filter_cache"):
+                fn = getattr(mod, attr, None)
+                if callable(fn):
+                    fn()
+
     @torch.no_grad()
     def swap_in(self, *, sync_all_gather: bool = True) -> bool:
         """Swap SWA weights into `self.model` for validation (calls FP32 `all_gather` if sharded)."""
         if not self.is_active or self.shadows is None:
             return False
         if self._swapped_in:
-            return True
+            raise RuntimeError("LateTailSWA.swap_in called while already swapped in; call swap_out() first.")
 
-        # Backup ALL tracked params (plus all remote sharded matrix params if sharded!)
+        # Backup ALL tracked params (plus all remote sharded trunk, aux_conv_sharding, AND map-only
+        # aux_conv_owner_of params so swap_out ALWAYS restores every param sync_parameters can touch!)
         backup_params = list(self._tracked_params)
+        aux_sh: Any = None
         if self.shard_swa and self.sharding is not None:
             tracked_ids = {id(p) for p in backup_params}
+            spec_ids: set[int] = set()
             for spec in self.sharding.all_specs:
+                spec_ids.add(id(spec.param))
                 if id(spec.param) not in tracked_ids:
                     backup_params.append(spec.param)
                     tracked_ids.add(id(spec.param))
+            # #1088/#1117/#1173 [P1] #1/#2/#4/#5: Cycle-safe root->wrapper walk (wrapper wins!),
+            # include native `SplitPhaseShardingPlan(has_aux_conv=True)` aux phase specs, and validate
+            # EVERY sharded aux param's gather coverage & source bucket rank symmetrically across ALL ranks!
+            model_params = list(self.model.parameters())
+            has_custom_sync = "sync_parameters" in getattr(self.sharding, "__dict__", {})
+            _owner_of, aux_owner_map, aux_sh, _gathered = validate_aux_gather_coverage(
+                self.sharding,
+                model_params,
+                allow_custom_gather=(not sync_all_gather) or has_custom_sync,
+                sync_aux_separately_even_if_has_aux_conv=False,
+                cls_name="LateTailSWA.swap_in",
+            )
+            if aux_sh is not None and hasattr(aux_sh, "all_specs"):
+                for spec in aux_sh.all_specs:
+                    if id(spec.param) not in tracked_ids:
+                        backup_params.append(spec.param)
+                        tracked_ids.add(id(spec.param))
+            if bool(getattr(self.sharding, "has_aux_conv", False)):
+                phase_specs = getattr(self.sharding, "_phase_specs", None)
+                if isinstance(phase_specs, dict) and "aux_conv" in phase_specs:
+                    for specs_r in phase_specs["aux_conv"]:
+                        for spec in specs_r:
+                            if id(spec.param) not in tracked_ids:
+                                backup_params.append(spec.param)
+                                tracked_ids.add(id(spec.param))
+            if aux_owner_map:
+                for p in model_params:
+                    pid = id(p)
+                    if pid in aux_owner_map and pid not in tracked_ids:
+                        backup_params.append(p)
+                        tracked_ids.add(pid)
+
         self._backup = [p.data.clone() for p in backup_params]
         self._backup_params = backup_params
-
-        for p, s in zip(self._tracked_params, self.shadows):
-            p.data.copy_(s.to(dtype=p.dtype))
-
-        if sync_all_gather and self.shard_swa and self.sharding is not None:
-            if hasattr(self.sharding, "sync_mlp_async"):
-                self.sharding.sync_parameters(comm_dtype=torch.float32)
-            else:
-                self.sharding.sync_parameters()
-
+        # #1054 [P1] #5: Set `_swapped_in = True` immediately after backup and roll back live
+        # weights cleanly via `swap_out()` if any copy, all_gather, or cache invalidation fails!
         self._swapped_in = True
+
+        try:
+            for p, s in zip(self._tracked_params, self.shadows):
+                p.data.copy_(s.to(dtype=p.dtype))
+
+            if sync_all_gather and self.shard_swa and self.sharding is not None:
+                if hasattr(self.sharding, "sync_mlp_async"):
+                    self.sharding.sync_parameters(comm_dtype=torch.float32)
+                else:
+                    self.sharding.sync_parameters()
+                if (
+                    aux_sh is not None
+                    and aux_sh is not self.sharding
+                    and not bool(getattr(self.sharding, "has_aux_conv", False))
+                ):
+                    aux_sh.sync_parameters()
+
+            self._invalidate_model_eval_caches()
+        except BaseException:
+            self.swap_out()
+            raise
         return True
 
     @torch.no_grad()
@@ -2485,6 +2560,7 @@ class LateTailSWA:
         self._backup = None
         self._backup_params = []
         self._swapped_in = False
+        self._invalidate_model_eval_caches()
 
     def state_dict(self) -> dict[str, Any]:
         return {

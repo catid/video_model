@@ -43,7 +43,9 @@ separate `wq/wk/wv` preserved for `NorOKLS(2048)`, `0` spills, `0` CUDAGraphs re
 
 from __future__ import annotations
 
+import contextlib
 import math
+import threading
 import types
 from typing import Any, Callable
 
@@ -104,7 +106,7 @@ _GLUON_ENABLE_FAST_LAUNCH: bool = True
 _GLUON_TMA_FM0_MIN_ELEMS: int = 96 * 1024 * 1024
 _GLUON_CK_CACHE: dict[Any, tuple[Any, Any, Any, Any]] = {}
 _GLUON_COMPILED_AUDIT: dict[Any, Any] = {}
-_GLUON_EMPTY_SENTINELS: dict[tuple[int | None, torch.dtype], torch.Tensor] = {}
+_GLUON_EMPTY_SENTINELS: dict[tuple[str, int | None, torch.dtype], torch.Tensor] = {}
 _GLUON_SM_COUNT_CACHE: dict[int | None, int] = {}
 _GLUON_BLACKWELL_CACHE: dict[int | None, bool] = {}
 _GLUON_Q64_DESC_CACHE: dict[int | None, tuple[torch.Tensor, Any]] = {}
@@ -145,15 +147,29 @@ def is_gluon_sm103_available(device: torch.device | None = None) -> bool:
 
 
 def _gluon_empty_sentinel(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Cached `(0,)` sentinel. Keyed by `(device.type, device.index, dtype)` (#962-4: `meta`/`cpu` both have
+    `index=None`), cached ONLY for CUDA, and never queries CUDA capture state for non-CUDA devices."""
     if torch.compiler.is_compiling():
         return torch.empty((0,), device=device, dtype=dtype)
-    key = (device.index, dtype)
+    device = torch.device(device)
+    if device.type != "cuda":
+        return torch.empty((0,), device=device, dtype=dtype)
+    key = (device.type, device.index, dtype)
     t = _GLUON_EMPTY_SENTINELS.get(key)
-    if t is None:
+    if t is None or t.device != device:
         t = torch.empty((0,), device=device, dtype=dtype)
         if not torch.cuda.is_current_stream_capturing():
             _GLUON_EMPTY_SENTINELS[key] = t
     return t
+
+
+def _gluon_is_capturing(t: torch.Tensor | None = None) -> bool:
+    """`torch.cuda.is_current_stream_capturing()` guarded so CPU/meta tensors never touch the CUDA runtime."""
+    if t is not None and not t.is_cuda:
+        return False
+    if not torch.cuda.is_available():
+        return False
+    return bool(torch.cuda.is_current_stream_capturing())
 
 
 def _gluon_num_sms(device: torch.device) -> int:
@@ -363,7 +379,8 @@ def _nvfp4_scaled_mm_fast(
     *,
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    if _HAS_SCALED_MM_V2:
+    # #962-4c: `_scaled_mm_v2` is CUDA-only and not compile-traceable here (mirror `nvfp4_mlp.py` guard).
+    if _HAS_SCALED_MM_V2 and a_fp4.is_cuda and (not torch.compiler.is_compiling()):
         return torch._scaled_mm_v2(
             a_fp4, b_fp4_t, [sa_blk, sa_glob], _NVFP4_RECIPE_INTS, _NVFP4_SWIZ_INTS,
             [sb_blk, sb_glob], _NVFP4_RECIPE_INTS, _NVFP4_SWIZ_INTS, None, output_dtype, (), False,
@@ -394,6 +411,182 @@ def _use_eager_fastpath(x: torch.Tensor) -> bool:
     )
 
 
+# -----------------------------------------------------------------------------
+# Deferred ring-seed publication (#935-5 / #962-3c: checkpoint replay branch consistency)
+# -----------------------------------------------------------------------------
+# A cold forward that seeds a ring site must NOT publish the seed before a non-reentrant
+# activation-checkpoint replay of the same forward runs, otherwise the replay sees "seeded" and takes
+# the delayed (headroom) branch -> different saved quantized operands than the original forward.
+# Autograd Functions push a pending list around their forward quantizer calls; the exact path still
+# writes the ring values but appends `(ring, site)` instead of marking; backward flushes the marks.
+# Outside any pushed scope marking stays immediate (legacy behaviour for direct callers).
+_GLUON_SEED_DEFER_TLS = threading.local()
+
+
+def _gluon_seed_defer_push() -> list[tuple[torch.Tensor, int]] | None:
+    if torch.compiler.is_compiling():
+        return None
+    stack = getattr(_GLUON_SEED_DEFER_TLS, "stack", None)
+    if stack is None:
+        stack = []
+        _GLUON_SEED_DEFER_TLS.stack = stack
+    pending: list[tuple[torch.Tensor, int]] = []
+    stack.append(pending)
+    return pending
+
+
+def _gluon_seed_defer_pop(pending: list[tuple[torch.Tensor, int]] | None) -> None:
+    if pending is None:
+        return
+    stack = getattr(_GLUON_SEED_DEFER_TLS, "stack", None)
+    if stack and stack[-1] is pending:
+        stack.pop()
+    elif stack:
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i] is pending:
+                del stack[i]
+                break
+
+
+def _gluon_mark_ring_site_seeded(amax_ring: torch.Tensor, site_idx: int) -> None:
+    """Mark `site_idx` seeded now, or defer it to the innermost pushed pending list."""
+    stack = getattr(_GLUON_SEED_DEFER_TLS, "stack", None)
+    if stack:
+        stack[-1].append((amax_ring, int(site_idx)))
+        return
+    if not _gluon_is_capturing(amax_ring):
+        _so_nv4m._mark_ring_site_seeded(amax_ring, int(site_idx))
+
+
+def _gluon_seed_flush(pending: list[tuple[torch.Tensor, int]] | None) -> None:
+    """Publish deferred seed marks (called from backward, after any checkpoint replay has finished)."""
+    if not pending:
+        return
+    for ring, s_idx in pending:
+        if not _gluon_is_capturing(ring):
+            _so_nv4m._mark_ring_site_seeded(ring, s_idx)
+    pending.clear()
+
+
+class _GluonSeedDeferScope:
+    """`with _GluonSeedDeferScope() as pending:` -> defer seed marks issued inside into `pending`."""
+
+    __slots__ = ("pending",)
+
+    def __enter__(self) -> list[tuple[torch.Tensor, int]] | None:
+        self.pending = _gluon_seed_defer_push()
+        return self.pending
+
+    def __exit__(self, *exc: Any) -> bool:
+        _gluon_seed_defer_pop(self.pending)
+        return False
+
+
+def _gluon_seed_defer_scope() -> Any:
+    """Eager: a deferring scope; under `torch.compile`: `nullcontext()` (yields `None`, legacy marking)."""
+    if torch.compiler.is_compiling():
+        return contextlib.nullcontext()
+    return _GluonSeedDeferScope()
+
+
+def _gluon_validate_ring(amax_ring: torch.Tensor, site_idx: int, n_sites_min: int = 0) -> None:
+    """#983-3: a ring passed to a quantizer must hold row `site_idx` (`[S, NVFP4_RING_SLOTS]` int32)."""
+    s_idx = int(site_idx)
+    slots = _so_nv4m.NVFP4_RING_SLOTS
+    if amax_ring.dtype != torch.int32 or amax_ring.ndim != 2 or int(amax_ring.shape[1]) != slots:
+        raise ValueError(
+            f"amax_ring must be int32 [S, {slots}], got {tuple(amax_ring.shape)} {amax_ring.dtype}"
+        )
+    if s_idx < 0 or s_idx >= int(amax_ring.shape[0]) or int(amax_ring.shape[0]) < int(n_sites_min):
+        raise ValueError(f"site_idx={s_idx} out of range for amax_ring.shape={tuple(amax_ring.shape)}")
+
+
+def _gluon_ring_ok(amax_ring: torch.Tensor | None, max_site: int) -> bool:
+    """True iff `amax_ring` is a usable `[S, NVFP4_RING_SLOTS]` int32 ring covering site `max_site`."""
+    return (
+        amax_ring is not None
+        and amax_ring.dtype == torch.int32
+        and amax_ring.ndim == 2
+        and int(amax_ring.shape[1]) == _so_nv4m.NVFP4_RING_SLOTS
+        and int(amax_ring.shape[0]) > int(max_site) >= 0
+    )
+
+
+# #935-8: a normalized 16-point Hadamard (`|Q16_ij| = 1/4`) amplifies a block's max by up to 4x
+# (e.g. sign-matched input -> `[4, 0, ..., 0]`), so the cold/exact global scale must use 4x the
+# pre-RHT amax (upstream used 2.5x, clipping representable blocks to 2.5).
+GLUON_EXACT_RHT_AMAX_MULT: float = 4.0
+
+
+def _gluon_nvfp4_exact_quant(
+    xc: torch.Tensor,
+    dac: torch.Tensor,
+    fuse_mode: int,
+    use_rht: bool,
+    use_sr: bool,
+    eff_seed: int,
+    need_row: bool,
+    need_col: bool,
+    amax_ring: torch.Tensor | None = None,
+    site_idx: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact 2-pass NVFP4 quantization with a worst-case-safe `4x` RHT bound (shared by cold seeding AND
+    `force_exact_amax`, so both produce bit-identical payloads).
+
+    If `amax_ring` is given, the true post-RHT amax is written to `amax_ring[site_idx, :5]` (slot 5 zeroed)
+    and the site is marked seeded via `_gluon_mark_ring_site_seeded` (deferrable).
+    """
+    fm = int(fuse_mode)
+    R, C = int(xc.shape[0]), int(xc.shape[1])
+    mult = (GLUON_EXACT_RHT_AMAX_MULT if use_rht else 1.0) / NVFP4_MAX_PRODUCT
+    dev = xc.device
+    if _HAS_TRITON and xc.is_cuda and R > 0 and C > 0:
+        N = R * C
+        amax_i32 = torch.zeros((1,), device=dev, dtype=torch.int32)
+        n_amax_progs = min(max(1, _ceil_div(N, 8192)), 592)
+        _so_nv4m._fast_triton_launch(
+            _so_nv4m._nvfp4_fused_amax_kernel,
+            ("mlp_amax", dev.index, xc.dtype, dac.dtype, _so_nv4m._ptr_align_mask(xc, dac, amax_i32), _so_nv4m._int_spec_tag(N), fm),
+            (n_amax_progs,),
+            (xc, dac, amax_i32, N),
+            {"FUSE_MODE": fm, "BLOCK": 8192, "num_warps": 8},
+            dev,
+        )
+        if amax_ring is not None:
+            next_slot = amax_ring[site_idx, 5:6]
+            next_slot.zero_()
+        else:
+            next_slot = amax_i32  # never written (track_next_amax=False)
+        res = _so_nv4m._launch_single_load_cuda(
+            xc, dac, amax_i32, next_slot, mult, fm, bool(use_rht), bool(use_sr), int(eff_seed),
+            bool(need_row), bool(need_col), amax_ring is not None, is_delayed=False,
+        )
+        if amax_ring is not None:
+            amax_ring[site_idx, :5].copy_(amax_ring[site_idx, 5:6].expand(5))
+            amax_ring[site_idx, 5:6].zero_()
+            _gluon_mark_ring_site_seeded(amax_ring, site_idx)
+        return res
+
+    # Pure PyTorch reference (CPU / R == 0): identical math with the same `4x` bound.
+    xf = xc.float()
+    if fm == 1:
+        xf = F.relu(xf).square()
+    elif fm == 2:
+        xf = torch.where(xf > 0.0, dac.float() * (2.0 * xf), torch.zeros_like(xf))
+    pre_amax = xf.abs().max() if xf.numel() > 0 else torch.zeros((), device=dev, dtype=torch.float32)
+    s_glob = torch.clamp(pre_amax * mult, min=1e-12).reshape(1).to(dtype=torch.float32)
+    q_row, s_row, q_col, s_col, s_global, post_max = _so_nv4m._nvfp4_single_load_pytorch_impl(
+        xc, dac, fm, bool(use_rht), bool(use_sr), int(eff_seed), bool(need_row), bool(need_col),
+        s_global_override=s_glob,
+    )
+    if amax_ring is not None:
+        amax_ring[site_idx, :5] = _so_nv4m._float_to_pos_i32(post_max)
+        amax_ring[site_idx, 5] = 0
+        if post_max > 0.0:
+            _gluon_mark_ring_site_seeded(amax_ring, site_idx)
+    return q_row, s_row, q_col, s_col, s_global
+
+
 # =============================================================================
 # 1. Pillar 1: Blackwell `sm_103` Gluon TMA `Q64` `NVFP4` Quantizers (0 Spills, 100% Bit-Exact!)
 # =============================================================================
@@ -414,7 +607,13 @@ if _HAS_GLUON:
         x = ttgl.reshape(x_f32, [128, 4, 16])
         bm = ttgl.max(ttgl.abs(x), axis=2)
         safe_bm = ttgl.where((bm == bm) & (bm < 3.4e38), bm, 0.0)
-        sb = ttgl.clamp(bm * inv_6_sglob, 0.0, 448.0).to(ttgl.float8e4nv)
+        # Upstream Gen 10 (`bb0530a`, CroissAttn) block-scale rounding: smallest E4M3 >= target (RN code bumped one
+        # ULP when it landed below), so the block max never exceeds E2M1 6.0 / satfinite (bit-exact vs upstream).
+        sb_t = ttgl.clamp(bm * inv_6_sglob, 0.0, 448.0)
+        sb_rn = sb_t.to(ttgl.float8e4nv)
+        sb_u8 = sb_rn.to(ttgl.uint8, bitcast=True)
+        sb_up = (sb_rn.to(ttgl.float32) < sb_t) & (sb_u8 < 0x7E)
+        sb = ttgl.where(sb_up, sb_u8 + 1, sb_u8).to(ttgl.uint8).to(ttgl.float8e4nv, bitcast=True)
         se = sb.to(ttgl.float32) * s_glob
         ie = ttgl.where(se > 0.0, 1.0 / se, 0.0)
         u = ttgl.reshape(x * ie[:, :, None], [128, 64])
@@ -1932,6 +2131,10 @@ def _impl_gluon_nvfp4_quant_delayed(
     """Blackwell `sm_103` Gluon TMA `Q64` NVFP4 quantizer (`FUSE_MODE in {0, 2}`) + fast Triton fallback."""
     s_idx = int(site_idx)
     fm = int(fuse_mode)
+    _gluon_validate_ring(amax_ring, s_idx)
+    if fm == 2 and tuple(da.shape) != tuple(x.shape):
+        # #1053-6: the fused d(ReLU^2) kernels index `da` with x's [R, C] offsets (undersized `da` -> OOB read).
+        raise ValueError(f"fuse_mode=2 requires da.shape == x.shape, got {tuple(da.shape)} vs {tuple(x.shape)}")
     if (
         _HAS_TRITON
         and x.is_cuda
@@ -2088,10 +2291,37 @@ def _impl_gluon_nvfp4_quant_delayed(
             s_global,
         )
 
+    # Cold seeding / `force_exact_amax`: ONE shared lab exact routine (worst-case-safe 4x RHT bound, #935-8),
+    # deferrable seed publication (#935-5). Seeded-but-ineligible (CPU, odd strides) -> upstream delayed.
+    if x.ndim != 2:
+        raise ValueError(f"Expected 2D [R, C] tensor, got {tuple(x.shape)}")
+    if force_exact_amax or (not _so_nv4m._is_ring_site_seeded(amax_ring, s_idx)):
+        target_dtype = _gluon_resolve_cuda_compute_dtype(x)
+        xc = (x.to(dtype=target_dtype) if x.dtype != target_dtype else x).contiguous()
+        dac = (da.to(dtype=target_dtype) if da.dtype != target_dtype else da).contiguous() if fm == 2 else xc
+        R, C = xc.shape
+        if need_row and (C % 64 != 0):
+            raise ValueError(f"NVFP4 row quantization requires C % 64 == 0, got C={C}")
+        if need_col and (C % 16 != 0):
+            raise ValueError(f"NVFP4 col quantization requires C % 16 == 0, got C={C}")
+        if not need_row and not need_col:
+            return (
+                torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
+                torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
+                torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
+                torch.empty((0,), device=xc.device, dtype=torch.float8_e4m3fn),
+                torch.full((1,), 1e-12, device=xc.device, dtype=torch.float32),
+            )
+        eff_seed = _so_nv4m._next_sr_seed() if (use_sr and auto_sr) else int(sr_seed)
+        return _gluon_nvfp4_exact_quant(
+            xc, dac, fm, bool(use_rht), bool(use_sr), int(eff_seed), bool(need_row), bool(need_col),
+            None if force_exact_amax else amax_ring, s_idx,
+        )
+
     return _so_nv4m._nvfp4_single_load_delayed_v1(
         x, da, amax_ring, s_idx, float(headroom), fm,
         bool(use_rht), bool(use_sr), bool(auto_sr), int(sr_seed),
-        bool(need_row), bool(need_col), bool(force_exact_amax),
+        bool(need_row), bool(need_col), False,
     )
 
 
@@ -2114,6 +2344,36 @@ def _impl_gluon_nvfp4_batched3_delayed(
     """Blackwell `sm_103` Gluon 3-TMA Batched-3 NVFP4 quantizer (`PACK_MODE==1, R > 4096`, `1.20x`) + Triton fallback."""
     s_idx = int(site_idx)
     pm = int(pack_mode)
+    # #983-3: validate BEFORE any kernel indexes `amax_ring_ptr + s_idx * 6 + 4..5` (undersized MLP ring -> OOB).
+    _gluon_validate_ring(amax_ring, s_idx)
+    if force_exact_amax or (not _so_nv4m._is_ring_site_seeded(amax_ring, s_idx)):
+        # Exact (forced or cold): program a scratch ring's active slot so the delayed kernels compute
+        # `s_glob == (4x if RHT else 1x) * pre_amax / NVFP4_MAX_PRODUCT` (#981-3 analogue: the old forced path
+        # silently used the HISTORICAL ring scale), then optionally seed the real ring from the measured
+        # post-RHT amax.
+        if x0.ndim != 2 or x1.shape != x0.shape or x2.shape != x0.shape:
+            raise ValueError(f"Expected 3 identical 2D shapes, got {tuple(x0.shape)}, {tuple(x1.shape)}, {tuple(x2.shape)}")
+        if not (float(headroom) > 0.0):
+            raise ValueError(f"headroom must be > 0, got {headroom}")
+        pre = torch.zeros((), device=x0.device, dtype=torch.float32)
+        for xi in (x0, x1, x2):
+            if xi.numel() > 0:
+                mn, mx = torch.aminmax(xi)
+                pre = torch.maximum(pre, torch.maximum(mx.float(), -mn.float()))
+        pre = torch.nan_to_num(pre, nan=0.0, posinf=3.4e38).clamp(min=0.0, max=3.4e38)
+        mult = GLUON_EXACT_RHT_AMAX_MULT if use_rht else 1.0
+        scratch = amax_ring.detach().clone()
+        scratch[s_idx, 4:5] = (pre * (mult / float(headroom))).reshape(1).to(device=scratch.device, dtype=torch.float32).view(torch.int32)
+        scratch[s_idx, 5:6] = 0
+        _so_nv4m._mark_ring_site_seeded(scratch, s_idx)
+        res = _impl_gluon_nvfp4_batched3_delayed(
+            x0, x1, x2, scratch, s_idx, headroom, pm, use_rht, use_sr, auto_sr, sr_seed, need_row, need_col, False,
+        )
+        if not force_exact_amax and (need_row or need_col):
+            amax_ring[s_idx, :5].copy_(scratch[s_idx, 5:6].expand(5))
+            amax_ring[s_idx, 5:6].zero_()
+            _gluon_mark_ring_site_seeded(amax_ring, s_idx)
+        return res
     if (
         _HAS_GLUON
         and x0.is_cuda
@@ -2125,6 +2385,7 @@ def _impl_gluon_nvfp4_batched3_delayed(
         and amax_ring.is_cuda
         and amax_ring.is_contiguous()
         and amax_ring.dtype == torch.int32
+        and amax_ring.numel() >= (s_idx + 1) * _so_nv4m.NVFP4_RING_SLOTS
         and _so_nv4m._is_ring_site_seeded(amax_ring, s_idx)
         and (need_row or need_col)
     ):
@@ -2205,12 +2466,18 @@ def _impl_gluon_nvfp4_batched3_delayed(
                 s_glob,
             )
 
-    ring_arg = amax_ring.clone() if force_exact_amax else amax_ring
     return _so_nv4q._exec_nvfp4_batched3_delayed(
-        x0, x1, x2, ring_arg, s_idx, float(headroom), pm,
+        x0, x1, x2, amax_ring, s_idx, float(headroom), pm,
         bool(use_rht), bool(use_sr), bool(auto_sr), int(sr_seed),
         bool(need_row), bool(need_col),
     )
+
+
+def _gluon_hyena_fallback_fft_hw(H: int, W: int, KH: int, KW: int, crop_h: int, crop_w: int) -> tuple[int, int]:
+    """FFT size for the exact PyTorch fallback: alias-free linear conv AND crop window inside the transform."""
+    if crop_h < 0 or crop_w < 0:
+        raise ValueError(f"crop must be non-negative, got {(crop_h, crop_w)}")
+    return max(2 * H, H + KH - 1, crop_h + H), max(2 * W, W + KW - 1, crop_w + W)
 
 
 def _can_use_gluon_hyena_fft64(
@@ -2239,6 +2506,8 @@ def _can_use_gluon_hyena_fft64(
         and (Bk * C_k <= 65535)
         and 0 <= int(crop_h) < 64
         and 0 <= int(crop_w) < 64
+        # #962-5 / #935 [P2]: the 64x64 Nyquist kernels are only exact for alias-free crops (native predicate).
+        and _so_hnd._can_use_nyq64(H, W, KH, KW, int(crop_h), int(crop_w))
         and is_gluon_sm103_available(x.device)
     )
 
@@ -2260,6 +2529,9 @@ def _impl_gluon_hyena_fft64_fwd(
 
     if B == 0 or C == 0 or T == 0:
         BkCk = Bk * C_k
+        if not xc.is_cuda:
+            e = torch.empty((0,), device=xc.device, dtype=torch.float32)
+            return torch.empty_like(xc), e, e.clone(), e.clone(), e.clone()
         return (
             torch.empty_like(xc),
             torch.empty((BkCk, 64, 32), device=xc.device, dtype=torch.float32),
@@ -2339,9 +2611,12 @@ def _impl_gluon_hyena_fft64_fwd(
 
     group_size = C // C_k
     k_exp = kc if group_size == 1 else kc.repeat_interleave(group_size, dim=1)
-    fx = torch.fft.rfft2(xc.float(), s=(2 * H, 2 * W), dim=(3, 4))
-    fk = torch.fft.rfft2(k_exp.float(), s=(2 * H, 2 * W), dim=(2, 3)).unsqueeze(2)
-    h_full = torch.fft.irfft2(fx * fk, s=(2 * H, 2 * W), dim=(3, 4))
+    # #935 [P2] / #962-5: pad enough for an alias-free LINEAR conv at any crop (fixed `2H x 2W` aliased
+    # `crop_h=0, KH>H` and crashed `crop_h > H`).
+    FH, FW = _gluon_hyena_fallback_fft_hw(H, W, KH, KW, int(crop_h), int(crop_w))
+    fx = torch.fft.rfft2(xc.float(), s=(FH, FW), dim=(3, 4))
+    fk = torch.fft.rfft2(k_exp.float(), s=(FH, FW), dim=(2, 3)).unsqueeze(2)
+    h_full = torch.fft.irfft2(fx * fk, s=(FH, FW), dim=(3, 4))
     out = (
         h_full[:, :, :, crop_h : crop_h + H, crop_w : crop_w + W]
         + sc.float().view(1, C, 1, 1, 1) * xc.float()
@@ -2498,7 +2773,7 @@ def _impl_gluon_hyena_fft64_bwd(
 
     # Pure PyTorch exact reference (CPU / FP32 / fallback)
     group_size = C // C_k
-    FH, FW = 2 * H, 2 * W
+    FH, FW = _gluon_hyena_fallback_fft_hw(H, W, KH, KW, int(crop_h), int(crop_w))
     xf = xc.float()
     kf = kc.float()
     dyf = dyc.float()
@@ -2689,8 +2964,12 @@ def _(x: torch.Tensor, k: torch.Tensor, shortcut: torch.Tensor, crop_h: int, cro
     Bk, C_k = k.shape[0], k.shape[1]
     BkCk = Bk * C_k
     dev = x.device
+    # #935 [P2]: every eager path materializes a CONTIGUOUS output; the CPU reference returns `(0,)` spectra.
+    if dev.type != "cuda":
+        e = torch.empty((0,), device=dev, dtype=torch.float32)
+        return torch.empty(x.shape, device=dev, dtype=x.dtype), e, e.clone(), e.clone(), e.clone()
     return (
-        torch.empty_like(x),
+        torch.empty(x.shape, device=dev, dtype=x.dtype),
         torch.empty((BkCk, 64, 32), device=dev, dtype=torch.float32),
         torch.empty((BkCk, 64, 32), device=dev, dtype=torch.float32),
         torch.empty((BkCk, 64), device=dev, dtype=torch.float32),
@@ -2727,7 +3006,11 @@ def _hyena_fftconv2d_64_sm103_bwd_v1(
 
 @_hyena_fftconv2d_64_sm103_bwd_v1.register_fake
 def _(x, k, shortcut, dy, Kr, Ki, Knr, Kni, crop_h, crop_w):
-    return torch.empty_like(x), torch.empty_like(k), torch.empty_like(shortcut)
+    return (
+        torch.empty(x.shape, device=x.device, dtype=x.dtype),
+        torch.empty(k.shape, device=k.device, dtype=k.dtype),
+        torch.empty(shortcut.shape, device=shortcut.device, dtype=shortcut.dtype),
+    )
 
 
 def _hyena_fftconv2d_64_sm103_bwd_ac(x, k, shortcut, dy, Kr, Ki, Knr, Kni, crop_h, crop_w):
@@ -2877,6 +3160,82 @@ def _exec_nvfp4_rotate_ring(amax_ring: torch.Tensor) -> None:
     _so_nv4m._nvfp4_rotate_amax_ring_v1(amax_ring)
 
 
+if _HAS_TRITON:
+
+    @triton.jit
+    def _gluon_add_rmsnorm_stats_kernel(
+        x_ptr,                  # [R, D] bf16/fp32 contiguous
+        res_ptr,                # [R, D] (unused if not HAS_RESIDUAL)
+        w_ptr,                  # [D] fp32/bf16 RMSNorm weight
+        x_sum_out_ptr,          # [R, D] bf16/fp32
+        rstd_out_ptr,           # [R] fp32
+        s_global_row_ptr,       # [1] fp32
+        s_global_col_ptr,       # [1] fp32
+        R,
+        eps: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        SQRT_D_OVER_MAX: tl.constexpr,
+        HAS_RESIDUAL: tl.constexpr,
+        USE_RHT: tl.constexpr,
+    ):
+        """Stage 1 of fused `(Add+)RMSNorm + NVFP4` (lab fork of `nvfp4_mlp._add_rmsnorm_stats_kernel`).
+
+        #935-10: `rstd` is computed from the STORED (`x_sum_out` dtype-rounded) residual sum, so stage-2
+        normalization and RMSNorm backward (which both reload the stored `x_sum`) use one consistent
+        representation (upstream mixed an FP32-sum `rstd` with a BF16-rounded `x_sum`).
+        """
+        pid = tl.program_id(0).to(tl.int64)
+        R64 = tl.full((), R, tl.int64)
+        D64 = tl.full((), D, tl.int64)
+        r_offs = pid * BLOCK_R + tl.arange(0, BLOCK_R).to(tl.int64)
+        d_offs = tl.arange(0, BLOCK_D).to(tl.int64)
+        r_mask = r_offs < R64
+        d_mask = d_offs < D64
+        m = r_mask[:, None] & d_mask[None, :]
+        offs = r_offs[:, None] * D64 + d_offs[None, :]
+
+        xv = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
+        if HAS_RESIDUAL:
+            xv = xv + tl.load(res_ptr + offs, mask=m, other=0.0).to(tl.float32)
+        xs = xv.to(x_sum_out_ptr.dtype.element_ty)
+        tl.store(x_sum_out_ptr + offs, xs, mask=m)
+        xr = xs.to(tl.float32)
+        sum_sq = tl.sum(xr * xr, axis=1)
+        rstd = tl.where(r_mask, tl.math.rsqrt(sum_sq * (1.0 / D) + eps), 0.0)
+        tl.store(rstd_out_ptr + r_offs, rstd, mask=r_mask)
+
+        if pid == 0:
+            wv = tl.load(w_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+            w_amax = tl.max(tl.abs(wv), axis=0)
+            s_glob_row = tl.maximum(w_amax * SQRT_D_OVER_MAX, 1e-12)
+            s_glob_col = tl.maximum(w_amax * ((4.0 * SQRT_D_OVER_MAX) if USE_RHT else SQRT_D_OVER_MAX), 1e-12)
+            tl.store(s_global_row_ptr, s_glob_row)
+            tl.store(s_global_col_ptr, s_glob_col)
+
+
+def _gluon_rmsnorm_s2_needs_sr_seed() -> bool:
+    """Upstream Gen 10 (`bb0530a`, CroissAttn Gap #1) added a runtime `sr_seed` arg (+ `SR_COL=False` constexpr)
+    to `_rmsnorm_nvfp4_single_load_128x128_kernel`; detect it so both upstream generations launch correctly."""
+    k = getattr(_so_nv4m, "_rmsnorm_nvfp4_single_load_128x128_kernel", None)
+    names = list(getattr(k, "arg_names", []) or [])
+    return "sr_seed" in names
+
+
+_GLUON_RMSNORM_S2_HAS_SR_SEED: bool = bool(_HAS_TRITON) and _gluon_rmsnorm_s2_needs_sr_seed()
+
+
+def _gluon_rmsnorm_s2_args(*args: Any) -> tuple[Any, ...]:
+    # `SR_COL` stays at its default (False): RTN col operand, identical to the pre-Gen-10 kernel.
+    return (*args, 0) if _GLUON_RMSNORM_S2_HAS_SR_SEED else tuple(args)
+
+
+# Stage-1 stats kernel (module-level so legacy bit-parity tests vs `gen9_q1_v2` can select the upstream
+# `nvfp4_mlp._add_rmsnorm_stats_kernel`, which computes `rstd` from the FP32 sum: #935-10 behaviour change).
+_GLUON_RMSNORM_STATS_KERNEL: Any = _gluon_add_rmsnorm_stats_kernel if _HAS_TRITON else None
+
+
 def _exec_add_rmsnorm_nvfp4_2stage(
     x_2d: torch.Tensor,
     res_2d: torch.Tensor,
@@ -2908,9 +3267,10 @@ def _exec_add_rmsnorm_nvfp4_2stage(
         block_d = 1 << (D - 1).bit_length()
         block_r = 2 if block_d >= 4096 else 4
         nw_s1 = 8 if block_d >= 2048 else 4
+        stats_kernel = _GLUON_RMSNORM_STATS_KERNEL
         _gluon_fast_triton_launch(
-            _so_nv4m._add_rmsnorm_stats_kernel,
-            ("add_rn_stats", dev.index, xc.dtype, wc.dtype, D, block_r, block_d, float(eps), bool(has_residual), bool(use_rht), _gluon_int_spec_tag(R)),
+            stats_kernel,
+            ("g_add_rn_stats", id(stats_kernel), dev.index, xc.dtype, wc.dtype, D, block_r, block_d, float(eps), bool(has_residual), bool(use_rht), _gluon_int_spec_tag(R)),
             (_ceil_div(R, block_r),),
             (xc, rc, wc, x_sum, rstd, sg_r, sg_c, R),
             {
@@ -2944,7 +3304,7 @@ def _exec_add_rmsnorm_nvfp4_2stage(
                 _gluon_int_spec_tag(nc_a), _gluon_int_spec_tag(nr_a),
             ),
             (nr, nc),
-            (x_sum, rstd, wc, q64_mat, sg_r, sg_c, q_row_u16, s_row_u32, q_col_u16, s_col_u32, R, R_pad, D, nc_a, nr_a),
+            _gluon_rmsnorm_s2_args(x_sum, rstd, wc, q64_mat, sg_r, sg_c, q_row_u16, s_row_u32, q_col_u16, s_col_u32, R, R_pad, D, nc_a, nr_a),
             {"USE_RHT": bool(use_rht), "USE_PTX": use_ptx, "NEED_ROW": True, "NEED_COL": bool(need_col), "num_warps": 4},
             dev,
         )
@@ -2997,10 +3357,11 @@ class _GluonAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
         need_norm_bwd = bool(grad_enabled) and x_req
         need_dh = bool(grad_enabled) and (x_req or w1_req)
         need_bwd = bool(grad_enabled) and (x_req or w1_req or w2_req)
-        use_ring = amax_ring is not None and amax_ring.numel() >= _so_nv4m.NVFP4_RING_NUM_SITES * _so_nv4m.NVFP4_RING_SLOTS
+        use_ring = _gluon_ring_ok(amax_ring, _so_nv4m.NVFP4_RING_NUM_SITES - 1)
         force_exact = not need_bwd
 
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast("cuda", enabled=False), _gluon_seed_defer_scope() as seed_pending:
+            ctx.seed_pending = seed_pending
             if use_ring and (not force_exact) and (not _so_nv4m._is_checkpoint_recomputing()):
                 _exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
 
@@ -3079,6 +3440,8 @@ class _GluonAddRMSNormNVFP4ReLU2MLPFn(torch.autograd.Function):
             a_col_t, sa_col, sa_g,
             w2_col_t, sw2_col, sw2_g,
         ) = ctx.saved_tensors
+        # #935-5: flush AFTER unpacking saved tensors (that unpack triggers any checkpoint replay).
+        _gluon_seed_flush(getattr(ctx, "seed_pending", None))
         ring_or_empty = ctx.amax_ring
         M = ctx.M
         D = ctx.D
@@ -3213,12 +3576,12 @@ class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
         need_bwd = need_dh or need_any_dw
         use_ring = (
             bool(use_delayed_amax)
-            and amax_ring is not None
-            and amax_ring.numel() >= _so_nv4q.NVFP4_QKV_RING_NUM_SITES * _so_nv4m.NVFP4_RING_SLOTS
+            and _gluon_ring_ok(amax_ring, _so_nv4q.NVFP4_QKV_RING_NUM_SITES - 1)
         )
         force_exact = not need_bwd
 
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast("cuda", enabled=False), _gluon_seed_defer_scope() as seed_pending:
+            ctx.seed_pending = seed_pending
             if use_ring and (not force_exact) and (not _so_nv4m._is_checkpoint_recomputing()):
                 _exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
 
@@ -3289,7 +3652,7 @@ class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
                     if (
                         (not force_exact)
                         and same_qkv
-                        and (not torch.cuda.is_current_stream_capturing())
+                        and (not _gluon_is_capturing(amax_ring))
                         and (not torch.compiler.is_compiling())
                     ):
                         seed_wqkv_on_bwd = True
@@ -3341,6 +3704,8 @@ class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
     def backward(ctx, gx_sum, gy_opt, gq, gk, gv):
         M, D, tdt = ctx.M, ctx.D, ctx.target_dtype
         saved = ctx.saved_tensors
+        # #935-5: flush AFTER unpacking saved tensors (that unpack triggers any checkpoint replay).
+        _gluon_seed_flush(getattr(ctx, "seed_pending", None))
         empty = _gluon_empty_sentinel(saved[0].device, tdt)
         need_dx = any(ctx.needs_input_grad[:3])
         ring = ctx.amax_ring
@@ -3390,18 +3755,24 @@ class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
             else:
                 if ctx.packed_w:
                     x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc, wqkv_c, swqkv_c, swqkv_g = saved
-                    D_in, n3_half = wqkv_c.shape
-                    n_half = n3_half // 3
-                    num_c_t = _ceil_div(D_in, 128)
-                    nr_a = swqkv_c.shape[1] // 12
-                    sw_5d = swqkv_c.view(torch.uint8).view(num_c_t, 3, nr_a, 128, 4)
-                    wq_c = wqkv_c[:, 0:n_half].contiguous()
-                    wk_c = wqkv_c[:, n_half : 2 * n_half].contiguous()
-                    wv_c = wqkv_c[:, 2 * n_half : 3 * n_half].contiguous()
-                    swq_c = sw_5d[:, 0].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
-                    swk_c = sw_5d[:, 1].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
-                    swv_c = sw_5d[:, 2].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
                     swq_g = swk_g = swv_g = swqkv_g
+                    if need_dx:
+                        D_in, n3_half = wqkv_c.shape
+                        n_half = n3_half // 3
+                        num_c_t = _ceil_div(D_in, 128)
+                        nr_a = swqkv_c.shape[1] // 12
+                        sw_5d = swqkv_c.view(torch.uint8).view(num_c_t, 3, nr_a, 128, 4)
+                        wq_c = wqkv_c[:, 0:n_half].contiguous()
+                        wk_c = wqkv_c[:, n_half : 2 * n_half].contiguous()
+                        wv_c = wqkv_c[:, 2 * n_half : 3 * n_half].contiguous()
+                        swq_c = sw_5d[:, 0].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
+                        swk_c = sw_5d[:, 1].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
+                        swv_c = sw_5d[:, 2].contiguous().view(num_c_t * 128, nr_a * 4).view(torch.float8_e4m3fn)
+                    else:
+                        # #935-11 / #983-2: frozen-input fwd saved a `(0,)` column-weight sentinel (need_col=False);
+                        # input dgrad is not needed, so never unpack it (wgrad uses the saved activation columns).
+                        wq_c = wk_c = wv_c = wqkv_c
+                        swq_c = swk_c = swv_c = swqkv_c
                 else:
                     x_sum_2d, rstd, norm_w, h_col_t, sh_col, sh_gc, wq_c, swq_c, swq_g, wk_c, swk_c, swk_g, wv_c, swv_c, swv_g = saved
                 dhs = []
@@ -3412,7 +3783,7 @@ class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
                     (gv, wv_c, swv_c, swv_g, _so_nv4q.QKV_SITE_DV, ctx.wv_dtype),
                 )):
                     need_w_i = bool(ctx.needs_input_grad[3 + idx_w])
-                    if g_i is None:
+                    if g_i is None or not (need_dx or need_w_i):
                         dws.append(None)
                         continue
                     g_2d = (g_i.to(dtype=tdt) if g_i.dtype != tdt else g_i).reshape(M, g_i.shape[-1]).contiguous()
@@ -3459,7 +3830,7 @@ class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
                     and gv is not None
                     and (Dq % 128 == 0)
                     and (not _so_nv4m._is_ring_site_seeded(ring, _so_nv4q.QKV_SITE_DQKV))
-                    and (not torch.cuda.is_current_stream_capturing())
+                    and (not _gluon_is_capturing(ring))
                     and (not torch.compiler.is_compiling())
                 ):
                     ring[_so_nv4q.QKV_SITE_DQKV, :5].copy_(
@@ -3477,7 +3848,7 @@ class _GluonSharedQKVNVFP4Fn(torch.autograd.Function):
                 and ctx.use_ring
                 and ring is not None
                 and (not _so_nv4m._is_ring_site_seeded(ring, _so_nv4q.QKV_SITE_WQKV))
-                and (not torch.cuda.is_current_stream_capturing())
+                and (not _gluon_is_capturing(ring))
                 and (not torch.compiler.is_compiling())
             ):
                 ring[_so_nv4q.QKV_SITE_WQKV, :5].copy_(
@@ -3524,10 +3895,12 @@ class _GluonNVFP4LinearFn(torch.autograd.Function):
         # Quantize FP32 master weights directly to NVFP4 (ZERO .to(bf16) copy or double-quantization!)
         w_2d = weight
         need_bwd = bool(grad_enabled) and (x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad))
-        use_ring = bool(use_delayed_amax) and amax_ring is not None and amax_ring.numel() >= _so_nv4m.NVFP4_RING_SLOTS
+        # #983-3: the ring must cover every site this op indexes (a `[1, 6]` ring used to pass `numel >= 6`).
+        use_ring = bool(use_delayed_amax) and _gluon_ring_ok(amax_ring, max(int(site_x), int(site_w), int(site_dy)))
         force_exact = not need_bwd
 
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast("cuda", enabled=False), _gluon_seed_defer_scope() as seed_pending:
+            ctx.seed_pending = seed_pending
             if use_ring and rotate_ring and (not force_exact) and (not _so_nv4m._is_checkpoint_recomputing()):
                 _exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
 
@@ -3574,6 +3947,8 @@ class _GluonNVFP4LinearFn(torch.autograd.Function):
         if grad_out is None:
             return (None,) * 12
         xc, sxc, sxg, wc, swc, swg = ctx.saved_tensors
+        # #935-5: flush AFTER unpacking saved tensors (that unpack triggers any checkpoint replay).
+        _gluon_seed_flush(getattr(ctx, "seed_pending", None))
         ring = ctx.amax_ring
         M, N, tdt = ctx.M, ctx.N, ctx.target_dtype
         empty = _gluon_empty_sentinel(grad_out.device, tdt)
@@ -3625,10 +4000,11 @@ class _GluonBHLDOutProjNVFP4Fn(torch.autograd.Function):
         # Quantize FP32 master weights directly to NVFP4 (ZERO .to(bf16) copy or double-quantization!)
         w_2d = wo_weight
         need_bwd = bool(grad_enabled) and (attn_out.requires_grad or wo_weight.requires_grad)
-        use_ring = bool(use_delayed_amax) and amax_ring is not None and amax_ring.numel() >= _so_nv4q.NVFP4_QKV_RING_NUM_SITES * _so_nv4m.NVFP4_RING_SLOTS
+        use_ring = bool(use_delayed_amax) and _gluon_ring_ok(amax_ring, _so_nv4q.NVFP4_QKV_RING_NUM_SITES - 1)
         force_exact = not need_bwd
 
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast("cuda", enabled=False), _gluon_seed_defer_scope() as seed_pending:
+            ctx.seed_pending = seed_pending
             if use_ring and rotate_ring and (not force_exact) and (not _so_nv4m._is_checkpoint_recomputing()):
                 _exec_nvfp4_rotate_ring(amax_ring)  # type: ignore[arg-type]
 
@@ -3685,6 +4061,8 @@ class _GluonBHLDOutProjNVFP4Fn(torch.autograd.Function):
         if grad_out is None:
             return (None,) * 8
         ac, sac, sag, wc, swc, swg = ctx.saved_tensors
+        # #935-5: flush AFTER unpacking saved tensors (that unpack triggers any checkpoint replay).
+        _gluon_seed_flush(getattr(ctx, "seed_pending", None))
         ring = ctx.amax_ring
         M, N, tdt = ctx.M, ctx.N, ctx.target_dtype
         empty = _gluon_empty_sentinel(grad_out.device, tdt)
@@ -3937,6 +4315,11 @@ def _gluon_make_q1_bhld_wo_fn(self: VOSHybridBlock, x_ref: torch.Tensor, M: int)
     return getattr(self, "_orig_gluon_make_q1_bhld_wo_fn")(x_ref, M)
 
 
+def _gluon_hyena_can_use_siren3(self: HyenaND3D, cond: torch.Tensor | None) -> bool:
+    fn = getattr(self, "_can_use_fused_siren3_mask", None)
+    return bool(callable(fn) and hasattr(self, "_run_fused_siren3_mask_bhl") and fn(cond, True))
+
+
 def _gluon_hyena_forward_from_qkv(
     self: HyenaND3D,
     x_5d: torch.Tensor | None,
@@ -4029,32 +4412,41 @@ def _gluon_hyena_forward_from_qkv(
             kern_hw, kern_t, k_spec = cached
         else:
             with torch.inference_mode(False), torch.no_grad():
-                kern_blh, coords = self.kernel_gen((1, H, W), conditioning=None, use_triton=True)
-                kern_hw = self.mask.apply_and_to_bhl(kern_blh, coords, use_triton=True).squeeze(2).contiguous()
+                # #983-1: mirror native `_forward_from_qkv` (fused SIREN3+mask when eligible).
+                if _gluon_hyena_can_use_siren3(self, None):
+                    kern_hw = self._run_fused_siren3_mask_bhl((1, H, W), out_is_bf16=False).squeeze(2).contiguous()
+                else:
+                    kern_blh, coords = self.kernel_gen((1, H, W), conditioning=None, use_triton=True)
+                    kern_hw = self.mask.apply_and_to_bhl(kern_blh, coords, use_triton=True).squeeze(2).contiguous()
                 kern_t = self.temporal_kernel(T, conditioning=None, causal=self.causal_temporal, out_dtype=z.dtype).contiguous()
                 C_k = self.kernel_channels
                 KH, KW = kern_hw.shape[-2], kern_hw.shape[-1]
-                kh_pad = _so_hnd._next_pow2_min16(KH)
-                kw_pad = _so_hnd._next_pow2_min16(KW)
-                prec = _so_hnd._dot_prec_for_dtype(z.dtype)
-                tabk = _so_hnd._get_spatial_2d_dft_tables(KH, KW, 64, 64, 0, 0, KH, KW, z.device)
-                Kr = torch.empty((C_k, 64, 32), device=z.device, dtype=torch.float32)
-                Ki = torch.empty((C_k, 64, 32), device=z.device, dtype=torch.float32)
-                Knr = torch.empty((C_k, 64), device=z.device, dtype=torch.float32)
-                Kni = torch.empty((C_k, 64), device=z.device, dtype=torch.float32)
-                _so_hnd._rfft2_64_s32_kernel[(C_k,)](
-                    kern_hw.view(C_k, KH, KW),
-                    tabk["Wr_re32"], tabk["Wr_im32"], tabk["w_sign"], tabk["Wh_re"], tabk["Wh_im"],
-                    Kr, Ki, Knr, Kni,
-                    H_in=KH, W_in=KW, H_in_pad=kh_pad, W_in_pad=kw_pad, PREC=prec, num_warps=4,
-                )
-                k_spec = ("nyq64", Kr, Ki, Knr, Kni)
+                # #983-1: only build the 64x64 Nyquist spectrum when the crop is alias-free (native guard).
+                if _so_hnd._can_use_nyq64(H, W, KH, KW, H - 1, W - 1):
+                    kh_pad = _so_hnd._next_pow2_min16(KH)
+                    kw_pad = _so_hnd._next_pow2_min16(KW)
+                    prec = _so_hnd._dot_prec_for_dtype(z.dtype)
+                    tabk = _so_hnd._get_spatial_2d_dft_tables(KH, KW, 64, 64, 0, 0, KH, KW, z.device)
+                    Kr = torch.empty((C_k, 64, 32), device=z.device, dtype=torch.float32)
+                    Ki = torch.empty((C_k, 64, 32), device=z.device, dtype=torch.float32)
+                    Knr = torch.empty((C_k, 64), device=z.device, dtype=torch.float32)
+                    Kni = torch.empty((C_k, 64), device=z.device, dtype=torch.float32)
+                    _so_hnd._rfft2_64_s32_kernel[(C_k,)](
+                        kern_hw.view(C_k, KH, KW),
+                        tabk["Wr_re32"], tabk["Wr_im32"], tabk["w_sign"], tabk["Wh_re"], tabk["Wh_im"],
+                        Kr, Ki, Knr, Kni,
+                        H_in=KH, W_in=KW, H_in_pad=kh_pad, W_in_pad=kw_pad, PREC=prec, num_warps=4,
+                    )
+                    k_spec = ("nyq64", Kr, Ki, Knr, Kni)
             if len(self._eval_filter_cache) >= 8:
                 self._eval_filter_cache.pop(next(iter(self._eval_filter_cache)))
             self._eval_filter_cache[cache_key] = (kern_hw, kern_t, k_spec)
     else:
-        kern_blh, coords = self.kernel_gen((1, H, W), conditioning=cond, use_triton=True)
-        kern_hw = self.mask.apply_and_to_bhl(kern_blh, coords, use_triton=True).squeeze(2)
+        if _gluon_hyena_can_use_siren3(self, cond):
+            kern_hw = self._run_fused_siren3_mask_bhl((1, H, W), out_is_bf16=False).squeeze(2)
+        else:
+            kern_blh, coords = self.kernel_gen((1, H, W), conditioning=cond, use_triton=True)
+            kern_hw = self.mask.apply_and_to_bhl(kern_blh, coords, use_triton=True).squeeze(2)
         kern_t = self.temporal_kernel(T, conditioning=cond, causal=self.causal_temporal, out_dtype=z.dtype)
 
     # 4a. Gluon `sm_103` Block-Complex TF32 `tcgen05_mma` `64x64` 2D FFT-conv!
@@ -4107,12 +4499,27 @@ def _gluon_hyena_forward_from_qkv(
         h_hw = gluon_hyena_fftconv2d_64(z, kern_hw, self.shortcut, 31, 31)
 
     # 4b & 5. Seam 2 fused 1D-T temporal conv + outer gate + RMSNorm + output projection
+    # (#983-1: fused MXFP8 `wo` epilogue when native would use it, i.e. no external `wo_fn`).
+    can_fused_wo = getattr(self, "_can_use_fused_post_fft_wo_mxfp8", None)
+    if (
+        wo_fn is None
+        and self.wo is not None
+        and callable(can_fused_wo)
+        and hasattr(_so_hnd, "hyena_q3_post_fft_mxfp8_wo")
+        and can_fused_wo(h_hw, B * T * H * W)
+    ):
+        out = _so_hnd.hyena_q3_post_fft_mxfp8_wo(
+            h_hw, kern_t, self.temporal_kernel.shortcut_t, v, self.out_norm_w, self.wo.weight,
+            self.rms_norm_eps, self.causal_temporal,
+        )
+        return out.view(B, T * H * W, C) if is_flat else out
     y_blh = _so_hnd.hyena_q3_post_fft(
         h_hw, kern_t, self.temporal_kernel.shortcut_t, v, self.out_norm_w, self.rms_norm_eps, self.causal_temporal
     )
     if self.wo is not None:
         y_blh = wo_fn(y_blh) if wo_fn is not None else self.wo(y_blh)
-    return y_blh if is_flat else y_blh.view(B, T, H, W, C)
+    # #983-1: `hyena_q3_post_fft` returns 5D `[B, T, H, W, C]`; native flattens ONLY when `is_flat`.
+    return y_blh.view(B, T * H * W, C) if is_flat else y_blh
 
 
 def patch_trunk_gluon_sm103(

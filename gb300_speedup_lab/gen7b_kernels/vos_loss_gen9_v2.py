@@ -3291,6 +3291,9 @@ def patch_vos_loss_gen9_v2(
     """Wrap an existing `VOSLoss` (upgrading to `VOSLossQ4` when `wrap_q4_base=True`) in `VOSLossGen9V2`."""
     if isinstance(criterion, VOSLossGen9V2):
         return criterion
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import reject_multi_obj_criterion
+
+    reject_multi_obj_criterion(criterion, "patch_vos_loss_gen9_v2")
     base = criterion
     if wrap_q4_base:
         from second_opt.vos.metrics import VOSLoss

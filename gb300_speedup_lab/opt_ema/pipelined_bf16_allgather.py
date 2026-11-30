@@ -21,6 +21,7 @@ Strictly read-only imports from `second_opt`; never modifies `b300_400m_scratch/
 
 from __future__ import annotations
 
+import inspect
 import time
 import types
 from dataclasses import dataclass, field
@@ -35,6 +36,8 @@ from second_opt.model import MatrixParamSpec, ParameterPartition
 from second_opt.optimizers import CompositeMatrixOptimizer, _is_normuon_matrix_spec
 from second_opt.optimizers.common import is_flat_contiguous
 from second_opt.train import TIMING_KEYS, HybridOptimizer, _HOOK_KEYS
+
+from gb300_speedup_lab.opt_ema.batched_sharded_ema import all_params_local_in_sharding
 
 try:
     import triton
@@ -746,6 +749,8 @@ class SplitPhaseShardingPlan:
         self.world_size = int(base_plan.world_size)
         self.specs_by_rank = base_plan.specs_by_rank
         self.owner_of = base_plan.owner_of
+        self._aux_conv_owner_of: dict[int, int] | None = None
+        self._aux_conv_sharding: Any = None
         self.default_comm_dtype = default_comm_dtype
         self._route_fn = route_fn
         self._all_gather_op = all_gather_op
@@ -778,6 +783,53 @@ class SplitPhaseShardingPlan:
             all_gather_op=all_gather_op,
             block_size=block_size,
         )
+
+    @property
+    def aux_conv_owner_of(self) -> dict[int, int] | None:
+        # #1088/#1173 [P1]: Cycle-safe forwarding of `aux_conv_owner_of` from wrapped `base_plan` unless overridden.
+        if self._aux_conv_owner_of is not None:
+            return self._aux_conv_owner_of
+        seen: set[int] = {id(self)}
+        cur: Any = self.base_plan
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            d = getattr(cur, "__dict__", None)
+            if isinstance(d, dict):
+                if "_aux_conv_owner_of" in d and d["_aux_conv_owner_of"] is not None:
+                    return d["_aux_conv_owner_of"]
+                if "aux_conv_owner_of" in d and d["aux_conv_owner_of"] is not None:
+                    return d["aux_conv_owner_of"]
+            if not isinstance(cur, SplitPhaseShardingPlan):
+                return getattr(cur, "aux_conv_owner_of", None)
+            cur = getattr(cur, "base_plan", None)
+        return None
+
+    @aux_conv_owner_of.setter
+    def aux_conv_owner_of(self, val: dict[int, int] | None) -> None:
+        self._aux_conv_owner_of = val
+
+    @property
+    def aux_conv_sharding(self) -> Any:
+        if self._aux_conv_sharding is not None:
+            return self._aux_conv_sharding
+        seen: set[int] = {id(self)}
+        cur: Any = self.base_plan
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            d = getattr(cur, "__dict__", None)
+            if isinstance(d, dict):
+                if "_aux_conv_sharding" in d and d["_aux_conv_sharding"] is not None:
+                    return d["_aux_conv_sharding"]
+                if "aux_conv_sharding" in d and d["aux_conv_sharding"] is not None:
+                    return d["aux_conv_sharding"]
+            if not isinstance(cur, SplitPhaseShardingPlan):
+                return getattr(cur, "aux_conv_sharding", None)
+            cur = getattr(cur, "base_plan", None)
+        return None
+
+    @aux_conv_sharding.setter
+    def aux_conv_sharding(self, val: Any) -> None:
+        self._aux_conv_sharding = val
 
     @property
     def owned_specs(self) -> list[MatrixParamSpec]:
@@ -1449,11 +1501,34 @@ class PipelinedHybridOptimizer(HybridOptimizer):
             and self.matrix_opt.attn_opt is not None
         )
 
+    def _ema_safe_for_early_overlap(self, ema: Any) -> bool:
+        """#988 [P1] #2 & #1054/#1088 [P1] #3: Allow early EMA before gather completion ONLY when EVERY
+        exposed tracking list (`_local_param_objs` AND `_tracked_params`) has 100% locally owned params
+        across trunk, `aux_conv_owner_of`, `aux_conv_sharding`, and wrapped `base_plan`."""
+        if ema is None or not bool(getattr(ema, "is_sharded", False)):
+            return False
+        if not bool(getattr(ema, "_strict_local_ownership", True)):
+            return False
+        sh = self.split_sharding
+        if sh is None or int(getattr(sh, "world_size", 1)) <= 1:
+            return True
+        tracked_lists: list[Any] = []
+        for attr in ("_local_param_objs", "_tracked_params"):
+            lst = getattr(ema, attr, None)
+            if lst is not None:
+                tracked_lists.append(lst)
+        if not tracked_lists:
+            return False
+        return all_params_local_in_sharding(sh, tracked_lists)
+
     def step_async(
         self,
         *,
         ema: Any = None,
         ema_step: int | None = None,
+        ema_progress: float | None = None,
+        ema_prox_gamma: float = 0.0,
+        defer_trunk_wait: bool = False,
     ) -> Callable[[], dict[str, float]]:
         use_cuda = torch.cuda.is_available()
         do_sync = bool(
@@ -1463,18 +1538,135 @@ class PipelinedHybridOptimizer(HybridOptimizer):
             and not self.handles_own_sync
         )
 
-        if not self._can_split_phase() or not do_sync:
-            # Standard single-phase BF16/FP32 sync path (still uses 1-launch Triton pack/unpack!)
-            resolver = super().step_async()
-            if ema is not None and ema_step is not None:
-                ema.update(ema_step)
-            return resolver
+        run_ema_here = ema is not None and ema_step is not None and float(ema_prox_gamma) <= 0.0
+        ema_early_safe = bool(run_ema_here and self._ema_safe_for_early_overlap(ema))
+
+        def _ema_progress_spec(ema_obj: Any) -> tuple[str, tuple[Any, ...]]:
+            """Resolve exact `ema.update` signature, filling intervening defaults for positional-only `progress` (#1117 [P2] #3)."""
+            upd = getattr(ema_obj, "update", None)
+            upd_key = getattr(upd, "__func__", upd)
+            cached_p = getattr(self, "_pipelined_ema_prog_cache", None)
+            if isinstance(cached_p, tuple) and len(cached_p) == 3 and cached_p[0] is ema_obj and cached_p[1] is upd_key:
+                return cached_p[2]
+            spec: tuple[str, tuple[Any, ...]] = ("none", ())
+            try:
+                params = list(inspect.signature(ema_obj.update).parameters.values())
+                for idx, p in enumerate(params):
+                    if p.name == "progress":
+                        if p.kind == inspect.Parameter.POSITIONAL_ONLY:
+                            if idx >= 1 and all(
+                                q.default is not inspect.Parameter.empty for q in params[1:idx]
+                            ):
+                                spec = ("pos", tuple(q.default for q in params[1:idx]))
+                            else:
+                                spec = ("none", ())
+                        else:
+                            spec = ("kw", ())
+                        break
+                    if p.kind == inspect.Parameter.VAR_KEYWORD:
+                        spec = ("kw", ())
+                        break
+            except (TypeError, ValueError):
+                spec = ("none", ())
+            self._pipelined_ema_prog_cache = (ema_obj, upd_key, spec)  # type: ignore[attr-defined]
+            return spec
+
+        def _invoke_ema() -> None:
+            assert ema is not None and ema_step is not None
+            # #1054/#1088/#1117 [P2]: Bind actual signature (keyword OR arbitrary-position positional-only
+            # `progress`) and NEVER catch `TypeError` around `ema.update(...)` so internal TypeErrors never double-update!
+            if ema_progress is not None:
+                mode, prefix_defaults = _ema_progress_spec(ema)
+                if mode == "kw":
+                    ema.update(ema_step, progress=ema_progress)
+                    return
+                if mode == "pos":
+                    ema.update(ema_step, *prefix_defaults, ema_progress)
+                    return
+            ema.update(ema_step)
+
+        if not self._can_split_phase() or not do_sync or defer_trunk_wait:
+            # #988 [P1] #2 & #1088/#1117 [P2]: Delegate with `ema=None` whenever `run_ema_here` so native
+            # `HybridOptimizer.step_async` can neither overlap unproven EMAs nor double-invoke on TypeError,
+            # and merge measured `ema_ms` into the returned resolver dict!
+            if run_ema_here:
+                eff_defer = False if (do_sync and not ema_early_safe) else defer_trunk_wait
+                resolve_super = super().step_async(
+                    ema=None,
+                    ema_step=None,
+                    ema_progress=None,
+                    ema_prox_gamma=ema_prox_gamma,
+                    defer_trunk_wait=eff_defer,
+                )
+                ema_evs_fb: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+                ema_ms_cpu: float | None = None
+                has_cuda_p = bool(
+                    use_cuda and any(p.is_cuda for g in self.param_groups for p in g["params"])
+                )
+                want_ev = bool(getattr(self, "profile_timings", False))
+                use_cuda_ev = bool(
+                    has_cuda_p and want_ev and not torch.cuda.is_current_stream_capturing()
+                )
+
+                def _run_ema_timed(stream: Any = None) -> None:
+                    nonlocal ema_evs_fb, ema_ms_cpu
+                    if use_cuda_ev:
+                        st = stream if stream is not None else torch.cuda.current_stream()
+                        e0 = torch.cuda.Event(enable_timing=True)
+                        e1 = torch.cuda.Event(enable_timing=True)
+                        e0.record(st)
+                        _invoke_ema()
+                        e1.record(st)
+                        ema_evs_fb = (e0, e1)
+                    elif not has_cuda_p:
+                        te0 = time.perf_counter()
+                        _invoke_ema()
+                        ema_ms_cpu = (time.perf_counter() - te0) * 1000.0
+                    else:
+                        _invoke_ema()
+
+                if getattr(self, "_trunk_pending", False):
+                    if do_sync and not ema_early_safe:
+                        self.wait_trunk_ready(zero_matrix_grads=False)
+                        _run_ema_timed()
+                    elif getattr(self, "_opt_stream", None) is not None and torch.cuda.is_available():
+                        with torch.cuda.stream(self._opt_stream):
+                            _run_ema_timed(self._opt_stream)
+                            if getattr(self, "_ev_trunk_ready", None) is not None:
+                                self._ev_trunk_ready.record(self._opt_stream)
+                    else:
+                        self.wait_trunk_ready(zero_matrix_grads=False)
+                        _run_ema_timed()
+                else:
+                    _run_ema_timed()
+
+                def _resolve_with_ema() -> dict[str, float]:
+                    out = resolve_super()
+                    if isinstance(out, dict):
+                        if ema_evs_fb is not None:
+                            if not ema_evs_fb[1].query():
+                                ema_evs_fb[1].synchronize()
+                            out["ema_ms"] = float(ema_evs_fb[0].elapsed_time(ema_evs_fb[1]))
+                        elif ema_ms_cpu is not None:
+                            out["ema_ms"] = float(ema_ms_cpu)
+                    return out
+
+                return _resolve_with_ema
+            return super().step_async(
+                ema=ema,
+                ema_step=ema_step,
+                ema_progress=ema_progress,
+                ema_prox_gamma=ema_prox_gamma,
+                defer_trunk_wait=defer_trunk_wait,
+            )
 
         assert self.split_sharding is not None
         assert isinstance(self.matrix_opt, CompositeMatrixOptimizer)
         mlp_opt = self.matrix_opt.mlp_opt
         attn_opt = self.matrix_opt.attn_opt
         assert mlp_opt is not None and attn_opt is not None
+
+        ema_is_sharded = ema_early_safe
 
         if not use_cuda:
             timings: dict[str, float] = {k: 0.0 for k in TIMING_KEYS}
@@ -1506,14 +1698,13 @@ class PipelinedHybridOptimizer(HybridOptimizer):
             tw0 = time.perf_counter()
             mlp_handle.wait()
             timings["sync_ms"] += (time.perf_counter() - tw0) * 1000.0
-            ema_is_sharded = bool(getattr(ema, "is_sharded", False))
-            if ema is not None and ema_step is not None and ema_is_sharded:
-                ema.update(ema_step)
+            if run_ema_here and ema_is_sharded:
+                _invoke_ema()
             tw1 = time.perf_counter()
             attn_handle.wait()
             timings["sync_ms"] += (time.perf_counter() - tw1) * 1000.0
-            if ema is not None and ema_step is not None and not ema_is_sharded:
-                ema.update(ema_step)
+            if run_ema_here and not ema_is_sharded:
+                _invoke_ema()
 
             for ret, fallback_ms in ((ret_mlp, mlp_ms), (ret_attn, attn_ms)):
                 if isinstance(ret, dict) and any(
@@ -1579,16 +1770,35 @@ class PipelinedHybridOptimizer(HybridOptimizer):
         mlp_handle.wait()
         w_mlp1.record()
 
-        ema_is_sharded = bool(getattr(ema, "is_sharded", False))
-        if ema is not None and ema_step is not None and ema_is_sharded:
-            ema.update(ema_step)
+        ema_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
+        want_ema_ev = bool(
+            getattr(self, "profile_timings", False) and not torch.cuda.is_current_stream_capturing()
+        )
+        if run_ema_here and ema_is_sharded:
+            if want_ema_ev:
+                e_m0 = torch.cuda.Event(enable_timing=True)
+                e_m1 = torch.cuda.Event(enable_timing=True)
+                e_m0.record()
+                _invoke_ema()
+                e_m1.record()
+                ema_evs = (e_m0, e_m1)
+            else:
+                _invoke_ema()
 
         w_attn0.record()
         attn_handle.wait()
         w_attn1.record()
 
-        if ema is not None and ema_step is not None and not ema_is_sharded:
-            ema.update(ema_step)
+        if run_ema_here and not ema_is_sharded:
+            if want_ema_ev:
+                e_m0 = torch.cuda.Event(enable_timing=True)
+                e_m1 = torch.cuda.Event(enable_timing=True)
+                e_m0.record()
+                _invoke_ema()
+                e_m1.record()
+                ema_evs = (e_m0, e_m1)
+            else:
+                _invoke_ema()
 
         def _resolve() -> dict[str, float]:
             out: dict[str, float] = {k: 0.0 for k in TIMING_KEYS}
@@ -1612,6 +1822,10 @@ class PipelinedHybridOptimizer(HybridOptimizer):
             )
             if aux_evs is not None:
                 out["aux_ms"] = float(aux_evs[0].elapsed_time(aux_evs[1]))
+            if ema_evs is not None:
+                if not ema_evs[1].query():
+                    ema_evs[1].synchronize()
+                out["ema_ms"] = float(ema_evs[0].elapsed_time(ema_evs[1]))
             return out
 
         return _resolve
