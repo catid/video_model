@@ -52,6 +52,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "hyena_q3_wave7",
     "hyena_640_wave10",
     "s17_stem_gdn2_640_fast",
+    "s18_corr_loss_640_fast",
     "vos_loss_wave3",
     "fused_gn_gelu",
     "stem_decoder_wave5",
@@ -538,6 +539,21 @@ def _apply_s17_stem_gdn2_640_fast(ctx: SpeedupContext) -> None:
     }
 
 
+def _apply_s18_corr_loss_640_fast(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.loss_corr.s18_corr_loss_640_fast import (
+        patch_s18_corr_loss_640_fast,
+    )
+
+    rep = patch_s18_corr_loss_640_fast(ctx.model)
+    ctx.meta["s18_corr_loss_640_fast"] = {
+        "patched_hyena_q3_pre_fft": rep.patched_hyena_q3_pre_fft,
+        "eligible_hyena_modules": rep.eligible_hyena_modules,
+        "patched_anchor_bwd_warp": rep.patched_anchor_bwd_warp,
+        "patched_anchor_cv": rep.patched_anchor_cv,
+        "skipped_already_patched": rep.skipped_already_patched,
+    }
+
+
 def _apply_gluon_nvfp4_hyena_sm103(ctx: SpeedupContext) -> None:
     bad = [f for f in _LEGACY_TRUNK_FP8_CONFLICTS if ctx.has(f)]
     if bad:
@@ -870,6 +886,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "hyena_q3_wave7": _apply_hyena_q3_wave7,
         "hyena_640_wave10": _apply_hyena_640_wave10,
         "s17_stem_gdn2_640_fast": _apply_s17_stem_gdn2_640_fast,
+        "s18_corr_loss_640_fast": _apply_s18_corr_loss_640_fast,
         "gluon_nvfp4_hyena_sm103": _apply_gluon_nvfp4_hyena_sm103,
         "wave7_l2_crossblock": _apply_wave7_l2_crossblock,
         "wave7_q1_nvfp4_qkv": _apply_wave7_q1_nvfp4_qkv,

@@ -584,16 +584,14 @@ if _HAS_TRITON:
             tl.store(part_cnt_ptr + ns_idx, cnt)
 
         if cnt_i > 0:
-            # Median-of-3 anchor: zero catastrophic cancellation for |mean|=1e6 AND outlier-safe!
+            # Overflow-proof median-of-3 anchor: zero catastrophic cancellation for |mean|=1e6 AND outlier/overflow-safe!
             p0 = tl.full((), hw_start, tl.int64)
             p2 = tl.full((), hw_end_excl - 1, tl.int64)
             p1 = (p0 + p2) >> 1
             a0 = tl.load(x_base_ptr + p0 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
             a1 = tl.load(x_base_ptr + p1 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
             a2 = tl.load(x_base_ptr + p2 * C64 + c_offs, mask=c_mask, other=0.0).to(tl.float32)
-            lo = tl.minimum(a0, tl.minimum(a1, a2))
-            hi = tl.maximum(a0, tl.maximum(a1, a2))
-            shift_c = (a0 + a1 + a2) - lo - hi
+            shift_c = tl.maximum(tl.minimum(a0, a1), tl.minimum(tl.maximum(a0, a1), a2))
 
             sum_tile = tl.zeros((BLOCK_HW, BLOCK_C), dtype=tl.float32)
             sq_tile = tl.zeros((BLOCK_HW, BLOCK_C), dtype=tl.float32)
@@ -2514,9 +2512,15 @@ def _s17_hyena_forward_from_qkv(
 
     # Preserve Gluon 64x64 (512^2), upstream 256^2/384^2, and Wave-10 3D path verbatim!
     if self.spatial_temporal_mode == "3d" or (H <= 32 and W <= 32):
-        return getattr(self, "_orig_s17_hyena_forward_from_qkv")(
+        orig_fn = getattr(self, "_orig_s17_hyena_forward_from_qkv")
+        if wo_fn is not None:
+            return orig_fn(
+                x_5d, q_proj, k_proj, v_proj,
+                is_flat=is_flat, conditioning=conditioning, prompt_mask=prompt_mask, z_fg=z_fg, wo_fn=wo_fn,
+            )
+        return orig_fn(
             x_5d, q_proj, k_proj, v_proj,
-            is_flat=is_flat, conditioning=conditioning, prompt_mask=prompt_mask, z_fg=z_fg, wo_fn=wo_fn,
+            is_flat=is_flat, conditioning=conditioning, prompt_mask=prompt_mask, z_fg=z_fg,
         )
 
     if self.film_mode == "none":
