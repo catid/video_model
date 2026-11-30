@@ -7,7 +7,7 @@ Pure 1-variable architectural showdown stacked directly on top of our pushed `26
 
   - **Base (`1:1` identical to `Arm 4` `26b3f2e`):**
     `corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8` (`2H:2G:4A`, `48/48` Tier-1 MXFP8, `1.0000x` ZeRO-1,
-    `16/16` original `nn.GroupNorm`, `0` `RMSNorm2D`, `0` CUDAGraphs, `S16` decoder, `G9-S3 (rf=32, c=8)`,
+    `16/16` original `nn.GroupNorm`, `0` `RMSNorm-2D`, `0` CUDAGraphs, `S16` decoder, `G9-S3 (rf=32, c=8)`,
     `Q1-v2 Hybrid skipA`, `S15b` FP8 SDPA, `VOSLossGen9V2` `L_dist v2` only `0->0.15->0.06` stationary
     `[0.90, 1.00]`, `HexaPowerEMASWA gen9_cd10`, `6500st` Horizon-Law WD, `seed=42`, `Eval-v3` + `T=16`).
   - **1-Variable Gen 9A `g9a_6` Complete Pillar Addition (`< 2.5 ms/step` total overhead):**
@@ -25,7 +25,7 @@ Pure 1-variable architectural showdown stacked directly on top of our pushed `26
 
 Strict Policy Compliance:
   - 100% from-scratch, zero edits to `b300_400m_scratch/`, `hyena_attn_128m/`, or any committed file/JSON.
-  - `16/16` original `nn.GroupNorm`, `0` `RMSNorm2D`, `0` CUDAGraphs, `0` Phase-1 NorMuon leaks, `0` `/home` ckpts.
+  - `16/16` original `nn.GroupNorm`, `0` `RMSNorm-2D`, `0` CUDAGraphs, `0` Phase-1 NorMuon leaks, `0` `/home` ckpts.
   - Strictly 1 arm per `gpu_lock.sh` hold; `/dev/shm` scratch cleaned in `try/finally`.
 """
 

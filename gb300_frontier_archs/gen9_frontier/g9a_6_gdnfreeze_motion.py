@@ -1339,6 +1339,8 @@ def patch_g9a6_gdnfreeze_motion(
     motion_init_c: float = -0.5,
 ) -> dict[str, Any]:
     """Attach `OcclusionGDN2FreezeGate` (Layer-5) + `StrideAdaptiveSAMURAIMotionGate` BEFORE `partition_vos_model`!"""
+    from gb300_frontier_archs.gen9_frontier.arch_pillars import assert_pre_chimera_decoder
+    assert_pre_chimera_decoder(raw_model, "patch_g9a6_gdnfreeze_motion")
     raw: nn.Module = raw_model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
         raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
@@ -1422,6 +1424,8 @@ def patch_g9a6_complete_pillar(
     motion_init_c: float = -0.5,
 ) -> dict[str, Any]:
     """Attach the complete Gen 9A `g9a_6` pillar (`CausalObjDistQ8Triton` + `GDN2-Freeze` + `StrideMotionGate`) BEFORE `partition_vos_model`!"""
+    from gb300_frontier_archs.gen9_frontier.arch_pillars import assert_pre_chimera_decoder
+    assert_pre_chimera_decoder(raw_model, "patch_g9a6_complete_pillar")
     q8_rep: dict[str, Any] = {"patched": 0, "skipped": 0, "added_params": 0}
     if enable_q8_triton:
         from gb300_frontier_archs.gen9_frontier.causal_objdist_q8_triton import patch_causal_obj_dist_q8_triton

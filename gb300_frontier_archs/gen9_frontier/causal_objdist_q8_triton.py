@@ -2536,6 +2536,22 @@ class CausalObjDistQ8Triton(nn.Module):
         attn_out = self._small_q_attn_inline(qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]).reshape(BT, Q, D)
         return q_in + self.q2q_out(torch.cat([attn_out, ffn_h], dim=-1))
 
+    def forward(
+        self,
+        x_norm: torch.Tensor,
+        prompt_mask: torch.Tensor,
+        p_mid: torch.Tensor,
+        conf: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """a077ac9 compat: upstream `MidTrunkDualCorrBlockV3.forward` now calls `self.obj_dist_q8(x_norm,
+        prompt_mask, p_mid, conf)` whenever the slot is non-None. Gen9 applies Q8 through `forward_mid` hooks
+        (decoder-level `q8_state`), so the native call MUST be an exact no-op: zero delta and a zero margin
+        (`dist_margin + 0` keeps legacy `salience_map` bit-exact when `fg_bg_margin` exists; when it is None the
+        salience shifts by a constant 0.25 which cannot change any top-k ordering).
+        """
+        zero = p_mid.new_zeros((), dtype=torch.float32)
+        return zero.to(dtype=x_norm.dtype), torch.zeros(p_mid.shape, device=p_mid.device, dtype=torch.float32)
+
     def forward_mid(
         self,
         x_mid: torch.Tensor,
@@ -2694,6 +2710,13 @@ class CausalObjDistQ8Triton(nn.Module):
         )
 
 
+def _a077ac9_clear_plain_q8_slot(mid: nn.Module) -> None:
+    """a077ac9 `MidTrunkDualCorrBlockV3` sets `self.obj_dist_q8 = None` as a plain attr (not in `_modules`),
+    which makes `mid.add_module("obj_dist_q8", ...)` raise KeyError. Drop the plain None slot first."""
+    if "obj_dist_q8" in mid.__dict__ and "obj_dist_q8" not in mid._modules:
+        del mid.__dict__["obj_dist_q8"]
+
+
 def patch_causal_obj_dist_q8_triton(
     raw_model: nn.Module,
     *,
@@ -2703,6 +2726,8 @@ def patch_causal_obj_dist_q8_triton(
     n_heads: int = 4,
 ) -> dict[str, Any]:
     """Attach `CausalObjDistQ8Triton` strictly at `raw_model.mid_corr_block.obj_dist_q8` BEFORE `partition_vos_model`!"""
+    from gb300_frontier_archs.gen9_frontier.arch_pillars import assert_pre_chimera_decoder
+    assert_pre_chimera_decoder(raw_model, "patch_causal_obj_dist_q8_triton")
     from gb300_frontier_archs.gen9_frontier.arch_pillars import _gen9_decoder_forward_with_q8
 
     mid = getattr(raw_model, "mid_corr_block", None)
@@ -2719,6 +2744,7 @@ def patch_causal_obj_dist_q8_triton(
         d_model=d_model, c_f4=c_f4, d_q=d_q, n_fg=n_fg, n_bg=n_bg, n_heads=n_heads
     ).to(dev)
     q8.apply_no_wd_tags()
+    _a077ac9_clear_plain_q8_slot(mid)
     mid.add_module("obj_dist_q8", q8)
 
     dec.__dict__["_gen9_obj_dist_q8_ref"] = q8

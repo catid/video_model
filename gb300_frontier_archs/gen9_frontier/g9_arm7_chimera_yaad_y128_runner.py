@@ -21,7 +21,7 @@ Clean 1-variable isolation replacing the two linear `GDN2` blocks (`blocks[1, 5]
   - **100% Locked `Arm 8` Super-Chimera Stack (`0` other changes):**
       - `corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8` with ONLY `blocks[1, 5]` swapped `G -> Y` (`2H:2Y:4A`),
         preserving `VOSHybridBlock`, `48/48` Tier-1 MXFP8, `1.0000x` 8-GPU ZeRO-1, `16/16` original `nn.GroupNorm`
-        (`0` `RMSNorm2D`), `7/8` NVFP4 MLP `[0..6]`, `Q1-v2 Hybrid (skipA)` (`Y(1), H(4), Y(5)` NVFP4 QKV +
+        (`0` `RMSNorm-2D`), `7/8` NVFP4 MLP `[0..6]`, `Q1-v2 Hybrid (skipA)` (`Y(1), H(4), Y(5)` NVFP4 QKV +
         `A(2,3,6)` packed AsymKV MXFP8), `4/4` `S15b` FP8 SDPA, `S16` decoder, `G9-S3` OKLS (`rf=32, c=8`),
         `HexaPowerEMASWA` (`gen9_cd10`), pure `L_dist` v2 ONLY (`L_proto=0, L_flicker=0, occ_brier=0, tsp=0`),
         `g9a_1` `B1` (`p_b1=0.40`, `compile_gpu_aug=True`), `StrideAdaptiveSAMURAIMotionGate`, and `1.23ms`
@@ -32,7 +32,7 @@ Clean 1-variable isolation replacing the two linear `GDN2` blocks (`blocks[1, 5]
 Strict Policy Compliance:
   - 100% from-scratch, zero edits to `b300_400m_scratch/`, `hyena_attn_128m/`, `miras_yaad_ettt/`,
     `transfer_ablations/`, or any committed file/JSON.
-  - `16/16` original `nn.GroupNorm`, `0` `RMSNorm2D`, `0` trunk/Yaad/loss CUDAGraphs, `48/48` Tier-1 MXFP8,
+  - `16/16` original `nn.GroupNorm`, `0` `RMSNorm-2D`, `0` trunk/Yaad/loss CUDAGraphs, `48/48` Tier-1 MXFP8,
     `1.0000x` ZeRO-1, `0` Phase-1 NorMuon leaks, `0` `/home` checkpoints.
   - Strictly 1 arm per `gpu_lock.sh` hold; `/dev/shm` scratch cleaned in `try/finally`.
 """

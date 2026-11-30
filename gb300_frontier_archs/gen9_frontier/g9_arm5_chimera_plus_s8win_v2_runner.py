@@ -17,7 +17,7 @@ top of our committed `7e19b23` **`44.20%` Chimera `Arm 8`** (`g9_lossv2_arm8_chi
   - **Single Added Variable (`0304f90` `g9a_7`):**
       - `S8WindowFusionV2Fast` at `decoder.s8_win_fusion` (`c_w=128, n_heads=2, causal=False`):
         Pure-Triton `s8_warp_cues_v1` (`no_grad`, 8 TC-aligned NHWC channels) + fused `ConvGNAct(128->128, k=3)`
-        (`17/17` orig `nn.GroupNorm`, `0` `RMSNorm2D`) + zero-copy `(T*64 -> T*16)` strided-KV FlashAttn +
+        (`17/17` orig `nn.GroupNorm`, `0` `RMSNorm-2D`) + zero-copy `(T*64 -> T*16)` strided-KV FlashAttn +
         cross-seam `ConvNeXt DWConv3x3(128) MixFFN` + zero-init `tanh(gamma_s8)`, unified via
         `reinstall_g9a7_decoder_forward` (`S16 + S8WindowFusionV2Fast + CausalObjDistQ8Triton`) with `0` Phase-1
         NorMuon leaks!
@@ -25,7 +25,7 @@ top of our committed `7e19b23` **`44.20%` Chimera `Arm 8`** (`g9_lossv2_arm8_chi
 Strict Policy Compliance:
   - 100% from-scratch, zero edits to `b300_400m_scratch/`, `hyena_attn_128m/`, `transfer_ablations/`, or any
     committed file/JSON.
-  - `17/17` original `nn.GroupNorm` (`16` base + `1` `s8_win_fusion.fuse_s8_gn`), `0` `RMSNorm2D`, `0` trunk/loss
+  - `17/17` original `nn.GroupNorm` (`16` base + `1` `s8_win_fusion.fuse_s8_gn`), `0` `RMSNorm-2D`, `0` trunk/loss
     CUDAGraphs, `48/48` Tier-1 MXFP8, `1.0000x` ZeRO-1, `0` Phase-1 NorMuon leaks, `0` `/home` checkpoints.
   - Strictly 1 arm per `gpu_lock.sh` hold; `/dev/shm` scratch cleaned in `try/finally`.
 """
@@ -210,7 +210,7 @@ def get_g9_arm5_spec() -> Gen9LossV2ArmSpec:
         base,
         name=G9_ARM5_NAME,
         short=G9_ARM5_SHORT,
-        expected_gn=17,  # 16 baseline GroupNorms + 1 `decoder.s8_win_fusion.fuse_s8_gn.gn` (0 RMSNorm2D!)
+        expected_gn=17,  # 16 baseline GroupNorms + 1 `decoder.s8_win_fusion.fuse_s8_gn.gn` (0 RMSNorm-2D!)
         description=(
             "Gen 9A Arm 5 (`#628` Item #1) 1-Var Isolation on 44.20% Chimera Arm 8 (`7e19b23`): exact Arm 8 "
             "Chimera stack (S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaPowerEMASWA gen9_cd10 + pure L_dist v2 "

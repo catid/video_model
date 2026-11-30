@@ -329,6 +329,22 @@ class CausalObjDistQ8(nn.Module):
         q_next = self._rms_norm(q_next_unnorm, self.norm_q_w)
         return torch.cat([q_fg0_pinned, q_next[:, 1:]], dim=1)
 
+    def forward(
+        self,
+        x_norm: torch.Tensor,
+        prompt_mask: torch.Tensor,
+        p_mid: torch.Tensor,
+        conf: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """a077ac9 compat: upstream `MidTrunkDualCorrBlockV3.forward` now calls `self.obj_dist_q8(x_norm,
+        prompt_mask, p_mid, conf)` whenever the slot is non-None. Gen9 applies Q8 through `forward_mid` hooks
+        (decoder-level `q8_state`), so the native call MUST be an exact no-op: zero delta and a zero margin
+        (`dist_margin + 0` keeps legacy `salience_map` bit-exact when `fg_bg_margin` exists; when it is None the
+        salience shifts by a constant 0.25 which cannot change any top-k ordering).
+        """
+        zero = p_mid.new_zeros((), dtype=torch.float32)
+        return zero.to(dtype=x_norm.dtype), torch.zeros(p_mid.shape, device=p_mid.device, dtype=torch.float32)
+
     def forward_mid(
         self,
         x_mid: torch.Tensor,
@@ -922,6 +938,9 @@ def patch_s8_window_fusion(
     c4 = int(getattr(raw_model.config, "stem_c4", 128))
     mod = S8WindowFusion(dec_dim=dec_dim, c4=c4, c8=c8, c_w=c_w, n_heads=n_heads).to(dev)
     mod.apply_no_wd_tags()
+    # a077ac9: upstream decoder pre-declares `self.s8_win_fusion = None` as a plain attr -> KeyError on add_module
+    if "s8_win_fusion" in dec.__dict__ and "s8_win_fusion" not in dec._modules:
+        del dec.__dict__["s8_win_fusion"]
     dec.add_module("s8_win_fusion", mod)
     # Remove `None` placeholder from `_modules` so `s8_anchor_corr` is a pure non-Module callable hook
     if "s8_anchor_corr" in dec._modules:
@@ -929,6 +948,33 @@ def patch_s8_window_fusion(
     dec.__dict__["s8_anchor_corr"] = lambda f8, f_s4, pm, uf, B, T, _d=dec: _d.s8_win_fusion(f8, f_s4, pm, B, T)
     n_params = sum(p.numel() for p in mod.parameters())
     return {"patched": 1, "skipped": 0, "added_params": int(n_params)}
+
+
+def assert_pre_chimera_decoder(raw_model: nn.Module, who: str) -> None:
+    """a077ac9 Chimera decoders (`use_occ_head_v2` / `use_fast_2tap_v2` / `hr64_ridgelda`) add OccHead-v2 inputs,
+    fast-2tap taps and HR64 RidgeLDA to the decoder/mid forward. The Gen9 decoder/mid forward replacements in this
+    package were written against the pre-Chimera forward and would crash (OccHead-v2 `[*, 86]` vs `[*, 80]`) or
+    silently drop those features, so fail fast at patch time instead."""
+    dec = getattr(raw_model, "decoder", None)
+    if dec is None:
+        return
+    bad = [n for n in ("use_occ_head_v2", "use_fast_2tap_v2") if bool(getattr(dec, n, False))]
+    if getattr(dec, "hr64_ridgelda", None) is not None:
+        bad.append("hr64_ridgelda")
+    if bad:
+        raise RuntimeError(
+            f"{who}: a077ac9 Chimera decoder features {bad} are not supported by the Gen9 Q8/S8/RingProto/g9a6 "
+            "forward replacements (they predate OccHead-v2 / fast-2tap-v2 / HR64 RidgeLDA). Use a pre-Chimera "
+            "model preset or port the new decoder forward first."
+        )
+
+
+
+def _a077ac9_clear_plain_q8_slot(mid: nn.Module) -> None:
+    """a077ac9 `MidTrunkDualCorrBlockV3` sets `self.obj_dist_q8 = None` as a plain attr (not in `_modules`),
+    which makes `mid.add_module("obj_dist_q8", ...)` raise KeyError. Drop the plain None slot first."""
+    if "obj_dist_q8" in mid.__dict__ and "obj_dist_q8" not in mid._modules:
+        del mid.__dict__["obj_dist_q8"]
 
 
 def patch_causal_obj_dist_q8(
@@ -944,6 +990,7 @@ def patch_causal_obj_dist_q8(
     NOTE: After `apply_regional_compile`, call `attach_causal_obj_dist_q8_runtime_hooks(raw_model)` so
     the eager hooks bridge `mid_corr_block` -> `decoder(q8_state=...)` cleanly outside compiled graphs!
     """
+    assert_pre_chimera_decoder(raw_model, "patch_causal_obj_dist_q8")
     mid = getattr(raw_model, "mid_corr_block", None)
     dec = getattr(raw_model, "decoder", None)
     if mid is None or dec is None:
@@ -958,6 +1005,7 @@ def patch_causal_obj_dist_q8(
         d_model=d_model, c_f4=c_f4, d_q=d_q, n_fg=n_fg, n_bg=n_bg, n_heads=n_heads
     ).to(dev)
     q8.apply_no_wd_tags()
+    _a077ac9_clear_plain_q8_slot(mid)
     mid.add_module("obj_dist_q8", q8)
 
     # Store non-Module reference on decoder (`__dict__`, NOT `_modules` -> 0 duplicate params/state_dict!)

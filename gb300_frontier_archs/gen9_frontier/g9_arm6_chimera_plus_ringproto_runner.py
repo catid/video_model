@@ -18,7 +18,7 @@ top of our committed `7e19b23` **`44.20%` Chimera `Arm 8`** (`g9_lossv2_arm8_chi
       - `RingProtoPS4xFast` at `decoder.ring_proto_s4` (`c_proto=32, c_hidden=32`, `+10,690` params -> `397.75M`):
         Strictly per-frame `t=0`-pinned FG minus `5x5` local-ring BG & global BG cosine margin at full `s=4`
         (`128x128`) via Pure-Triton `gb300_g9a7::ring_proto_margin_v1` (+ zero-atomic `_bwd`) + fused
-        `ConvGNAct(8->32, k=3)` (`17/17` orig `nn.GroupNorm`, `0` `RMSNorm2D`) + zero-init `tanh(gamma_ring)` +
+        `ConvGNAct(8->32, k=3)` (`17/17` orig `nn.GroupNorm`, `0` `RMSNorm-2D`) + zero-init `tanh(gamma_ring)` +
         `compute_ring_proto_coarse_loss(weight=0.10)` tiny `<8 px` max-pool rescue BCE+Dice, unified via
         `reinstall_g9a7_decoder_forward` (`S16 + RingProtoPS4xFast + CausalObjDistQ8Triton`) with `0` Phase-1
         NorMuon leaks!
@@ -26,7 +26,7 @@ top of our committed `7e19b23` **`44.20%` Chimera `Arm 8`** (`g9_lossv2_arm8_chi
 Strict Policy Compliance:
   - 100% from-scratch, zero edits to `b300_400m_scratch/`, `hyena_attn_128m/`, `transfer_ablations/`, or any
     committed file/JSON.
-  - `17/17` original `nn.GroupNorm` (`16` base + `1` `ring_proto_s4.ring_gn`), `0` `RMSNorm2D`, `0` trunk/loss
+  - `17/17` original `nn.GroupNorm` (`16` base + `1` `ring_proto_s4.ring_gn`), `0` `RMSNorm-2D`, `0` trunk/loss
     CUDAGraphs, `48/48` Tier-1 MXFP8, `1.0000x` ZeRO-1, `0` Phase-1 NorMuon leaks, `0` `/home` checkpoints.
   - Strictly 1 arm per `gpu_lock.sh` hold; `/dev/shm` scratch cleaned in `try/finally`.
 """
@@ -212,7 +212,7 @@ def get_g9_arm6_spec() -> Gen9LossV2ArmSpec:
         base,
         name=G9_ARM6_NAME,
         short=G9_ARM6_SHORT,
-        expected_gn=17,  # 16 baseline GroupNorms + 1 `decoder.ring_proto_s4.ring_gn.norm` (0 RMSNorm2D!)
+        expected_gn=17,  # 16 baseline GroupNorms + 1 `decoder.ring_proto_s4.ring_gn.norm` (0 RMSNorm-2D!)
         description=(
             "Gen 9A Arm 6 (`#655` Item #3) 1-Var Isolation on 44.20% Chimera Arm 8 (`7e19b23`): exact Arm 8 "
             "Chimera stack (S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaPowerEMASWA gen9_cd10 + pure L_dist v2 "
@@ -294,7 +294,7 @@ def build_g9_arm6_stack(
     )
     if int(g9a7_patch_rep.get("patched", 0)) != 1:
         raise RuntimeError(f"{G9_ARM6_NAME}: failed to patch RingProtoPS4xFast: {g9a7_patch_rep}")
-    if hasattr(raw_model.decoder, "s8_win_fusion"):
+    if getattr(raw_model.decoder, "s8_win_fusion", None) is not None:  # a077ac9: plain None slot exists
         raise RuntimeError(f"{G9_ARM6_NAME}: strict 1-var isolation forbids s8_win_fusion!")
     g9a7_routing_audit = audit_g9a7_phase1_normuon_zero_leaks(raw_model)
 
@@ -597,7 +597,7 @@ def run_g9_arm6_dry_run_audit(
         c_hidden=RING_PROTO_C_HIDDEN,
     )
     assert int(g9a7_meta_rep["patched"]) == 1 and int(g9a7_meta_rep["added_params"]) == 10690
-    assert not hasattr(m.decoder, "s8_win_fusion")
+    assert getattr(m.decoder, "s8_win_fusion", None) is None  # a077ac9: plain None slot exists
     g9a7_routing_meta = audit_g9a7_phase1_normuon_zero_leaks(m)
 
     pre_ids = [id(p) for p in m.parameters()]

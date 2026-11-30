@@ -300,3 +300,84 @@ def test_g9a5_runtime_hooks_accept_occ_logit_and_salience_map() -> None:
         )
     finally:
         unpatch_g9a5_runtime_hooks(legacy_model)
+
+
+def test_a077ac9_plain_none_slots_do_not_block_add_module_and_q8_call_is_noop() -> None:
+    """a077ac9 mid/decoder blocks pre-declare `obj_dist_q8` / `s8_win_fusion` / `ring_proto_s4` as plain `None`
+    attrs; `add_module` on those raised KeyError. The patchers must clear the plain slot, and upstream's native
+    `self.obj_dist_q8(x_norm, prompt_mask, p_mid, conf)` call must be an exact no-op on our Q8 modules."""
+    from gb300_frontier_archs.gen9_frontier.arch_pillars import (
+        CausalObjDistQ8,
+        _a077ac9_clear_plain_q8_slot,
+    )
+    from gb300_frontier_archs.gen9_frontier.causal_objdist_q8_triton import (
+        CausalObjDistQ8Triton,
+        _a077ac9_clear_plain_q8_slot as _clear_triton,
+    )
+
+    for clear in (_a077ac9_clear_plain_q8_slot, _clear_triton):
+        mid = torch.nn.Module()
+        mid.obj_dist_q8 = None  # plain attr (not in _modules), exactly like a077ac9
+        assert "obj_dist_q8" in mid.__dict__ and "obj_dist_q8" not in mid._modules
+        clear(mid)
+        mid.add_module("obj_dist_q8", torch.nn.Linear(2, 2))  # must not raise KeyError
+        assert "obj_dist_q8" in mid._modules
+        clear(mid)  # idempotent: a registered module is never deleted
+        assert "obj_dist_q8" in mid._modules
+
+    x_norm = torch.randn(1, 2, 3, 4, 8, dtype=torch.bfloat16)
+    p_mid = torch.rand(1, 2, 3, 4)
+    for cls in (CausalObjDistQ8, CausalObjDistQ8Triton):
+        q8 = cls.__new__(cls)
+        torch.nn.Module.__init__(q8)
+        delta, margin = q8(x_norm, torch.ones(1, 2, 3, 4), p_mid, torch.ones(1, 2))
+        assert delta.dtype == x_norm.dtype and float(delta) == 0.0
+        assert margin.shape == p_mid.shape and margin.dtype == torch.float32 and not margin.any()
+
+    for name, site in (("s8_win_fusion", "dec"), ("ring_proto_s4", "dec")):
+        dec = torch.nn.Module()
+        setattr(dec, name, None)
+        if name in dec.__dict__ and name not in dec._modules:
+            del dec.__dict__[name]
+        dec.add_module(name, torch.nn.Identity())
+        assert name in dec._modules
+
+
+def test_chimera_decoders_fail_fast_in_gen9_patchers() -> None:
+    """a077ac9 Chimera decoders (OccHead-v2 / fast-2tap-v2 / HR64 RidgeLDA) are not supported by the Gen9 forward
+    replacements; every patcher must raise a clear RuntimeError at patch time (not crash on the first forward)."""
+    import pytest
+
+    from gb300_frontier_archs.gen9_frontier.arch_pillars import assert_pre_chimera_decoder, patch_causal_obj_dist_q8
+    from gb300_frontier_archs.gen9_frontier.g9a_6_gdnfreeze_motion import (
+        patch_g9a6_complete_pillar,
+        patch_g9a6_gdnfreeze_motion,
+    )
+    from gb300_frontier_archs.gen9_frontier.s8_window_fusion_v2_fast import (
+        patch_ring_proto_ps4x_fast,
+        patch_s8_window_fusion_v2_fast,
+    )
+    from gb300_frontier_archs.gen9_frontier.causal_objdist_q8_triton import patch_causal_obj_dist_q8_triton
+
+    class _Dec(torch.nn.Module):
+        def __init__(self, **flags) -> None:
+            super().__init__()
+            self.use_occ_head_v2 = flags.get("occ", False)
+            self.use_fast_2tap_v2 = flags.get("fast", False)
+            self.hr64_ridgelda = object() if flags.get("hr64", False) else None
+
+    class _Model(torch.nn.Module):
+        def __init__(self, **flags) -> None:
+            super().__init__()
+            self.decoder = _Dec(**flags)
+            self.mid_corr_block = torch.nn.Identity()
+
+    assert_pre_chimera_decoder(_Model(), "legacy")  # pre-Chimera: no-op
+    for flag in ("occ", "fast", "hr64"):
+        m = _Model(**{flag: True})
+        with pytest.raises(RuntimeError, match="Chimera"):
+            assert_pre_chimera_decoder(m, "x")
+        for fn in (patch_causal_obj_dist_q8, patch_causal_obj_dist_q8_triton, patch_g9a6_gdnfreeze_motion,
+                   patch_g9a6_complete_pillar, patch_s8_window_fusion_v2_fast, patch_ring_proto_ps4x_fast):
+            with pytest.raises(RuntimeError, match="Chimera"):
+                fn(m)

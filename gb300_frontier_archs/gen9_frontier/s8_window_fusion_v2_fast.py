@@ -34,7 +34,7 @@ Hard Invariants:
   - `0` edits to `b300_400m_scratch/` or `hyena_attn_128m/`.
   - `48/48` Tier-1 MXFP8 trunk matrices & `1.0000x` 8-GPU ZeRO-1 sharding preserved.
   - `0` Phase-1 NorMuon leaks (all params under `decoder.*` -> Phase-2 `aux_conv_normuon` / `C-AdamW`).
-  - `100%` original `nn.GroupNorm` on all 2D spatial convs (`0` `RMSNorm2D`, `F.rms_norm` strictly on 1D tokens).
+  - `100%` original `nn.GroupNorm` on all 2D spatial convs (`0` `RMSNorm-2D`, `F.rms_norm` strictly on 1D tokens).
   - `0` spills, `SMEM <= 16 KiB`, `0` FP-atomics -> `0.0` bitwise determinism, `0` mutable eval caches,
     `0` CUDAGraphs, `fullgraph=True` `0` graph breaks!
 """
@@ -1682,7 +1682,7 @@ class S8WindowFusionV2Fast(nn.Module):
         self.ffn_up = nn.Linear(self.c_w, 2 * self.c_w, bias=False)
         self.ffn_down = nn.Linear(2 * self.c_w, self.c_w, bias=False)
 
-        # Flat 1D attention token RMSNorm weights (ZERO 2D spatial RMSNorm2D!)
+        # Flat 1D attention token RMSNorm weights (ZERO 2D spatial RMSNorm-2D!)
         self.norm_a1 = nn.Parameter(torch.ones(self.c_w))
         self.norm_a2 = nn.Parameter(torch.ones(self.c_w))
 
@@ -2287,6 +2287,8 @@ def patch_s8_window_fusion_v2_fast(
     causal: bool = False,
 ) -> dict[str, Any]:
     """Attach `S8WindowFusionV2Fast` strictly at `raw_model.decoder.s8_win_fusion` BEFORE `partition_vos_model`!"""
+    from gb300_frontier_archs.gen9_frontier.arch_pillars import assert_pre_chimera_decoder
+    assert_pre_chimera_decoder(raw_model, "patch_s8_window_fusion_v2_fast")
     dec = getattr(raw_model, "decoder", None)
     if dec is None:
         raise RuntimeError("Model has no `.decoder` attribute for S8WindowFusionV2Fast")
@@ -2298,6 +2300,9 @@ def patch_s8_window_fusion_v2_fast(
     c4 = int(getattr(raw_model.config, "stem_c4", 128))
     mod = S8WindowFusionV2Fast(dec_dim=dec_dim, c4=c4, c_w=c_w, n_heads=n_heads, causal=causal).to(dev)
     mod.apply_no_wd_tags()
+    # a077ac9: upstream decoder pre-declares `self.s8_win_fusion = None` as a plain attr -> KeyError on add_module
+    if "s8_win_fusion" in dec.__dict__ and "s8_win_fusion" not in dec._modules:
+        del dec.__dict__["s8_win_fusion"]
     dec.add_module("s8_win_fusion", mod)
     if "s8_anchor_corr" in dec._modules:
         del dec._modules["s8_anchor_corr"]
@@ -2316,6 +2321,8 @@ def patch_ring_proto_ps4x_fast(
     c_hidden: int = 32,
 ) -> dict[str, Any]:
     """Attach `RingProtoPS4xFast` strictly at `raw_model.decoder.ring_proto_s4` BEFORE `partition_vos_model`!"""
+    from gb300_frontier_archs.gen9_frontier.arch_pillars import assert_pre_chimera_decoder
+    assert_pre_chimera_decoder(raw_model, "patch_ring_proto_ps4x_fast")
     dec = getattr(raw_model, "decoder", None)
     if dec is None:
         raise RuntimeError("Model has no `.decoder` attribute for RingProtoPS4xFast")
@@ -2335,6 +2342,9 @@ def patch_ring_proto_ps4x_fast(
 
     mod = RingProtoPS4xFast(d4=d4, c_in=c4, c_proto=c_proto, c_hidden=c_hidden).to(dev)
     mod.apply_no_wd_tags()
+    # a077ac9: upstream decoder pre-declares `self.ring_proto_s4 = None` as a plain attr -> KeyError on add_module
+    if "ring_proto_s4" in dec.__dict__ and "ring_proto_s4" not in dec._modules:
+        del dec.__dict__["ring_proto_s4"]
     dec.add_module("ring_proto_s4", mod)
     reinstall_g9a7_decoder_forward(raw_model)
     n_params = sum(p.numel() for p in mod.parameters())
