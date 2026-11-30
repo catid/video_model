@@ -221,6 +221,7 @@ G9_LOSSV2_ARM7 = "g9_lossv2_arm7_b1_longstride_s16"
 G9_LOSSV2_ARM8 = "g9_lossv2_arm8_chimera_b1_g9a6_q8"
 G9_LOSSV2_ARM8_600S = "g9_lossv2_arm8_chimera_600s"
 G9_LOSSV2_ARM9 = "g9_lossv2_arm9_chimera_640_emptyfloor"
+G9_LOSSV2_ARM10 = "g9_lossv2_arm10_chimera_5stage_t16_640"
 
 GEN9_STAGE4_640_CURRICULUM_NAME = "g9a8_4stage_10_25_50_15_640"
 GEN9_STAGE4_640_CURRICULUM = HorizonCurriculum(
@@ -232,8 +233,35 @@ GEN9_STAGE4_640_CURRICULUM = HorizonCurriculum(
         HorizonStage(img_size=640, t_len=8, frac=0.15, mbs=4, use_synth_t16=False),
     ),
 )
+GEN9_STAGE5_T16_640_CURRICULUM_NAME = "g9a10_5stage_10_20_35_20_15_t16_640"
+GEN9_STAGE5_T16_640_CURRICULUM = HorizonCurriculum(
+    name=GEN9_STAGE5_T16_640_CURRICULUM_NAME,
+    stages=(
+        HorizonStage(img_size=256, t_len=8, frac=0.10, mbs=4, use_synth_t16=False),
+        HorizonStage(img_size=384, t_len=8, frac=0.20, mbs=4, use_synth_t16=False),
+        HorizonStage(img_size=512, t_len=8, frac=0.35, mbs=4, use_synth_t16=False),
+        HorizonStage(
+            img_size=512,
+            t_len=16,
+            frac=0.20,
+            mbs=4,
+            use_synth_t16=True,
+            synth_preset="fwd_interleave_r7",
+            synth_interleave_prob=0.50,
+        ),
+        HorizonStage(
+            img_size=640,
+            t_len=8,
+            frac=0.15,
+            mbs=4,
+            use_synth_t16=False,
+            is_polish=True,
+        ),
+    ),
+)
 GEN9_LOCAL_CURRICULA: dict[str, HorizonCurriculum] = {
     GEN9_STAGE4_640_CURRICULUM_NAME: GEN9_STAGE4_640_CURRICULUM,
+    GEN9_STAGE5_T16_640_CURRICULUM_NAME: GEN9_STAGE5_T16_640_CURRICULUM,
 }
 GEN9_COSWSD35_SCHEDULE_NAME = "cos_wsd_35_d2z"
 
@@ -279,6 +307,11 @@ DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON = (
     Path(__file__).resolve().parent
     / "results"
     / f"{G9_LOSSV2_ARM8}.json"
+)
+DEFAULT_G9_LOSSV2_ARM9_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM9}.json"
 )
 DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON = (
     Path(__file__).resolve().parent.parent
@@ -378,6 +411,8 @@ class Gen9LossV2ArmSpec:
     occ_pos_weight: float = 0.75
     base_empty_max_logit_weight: float = 0.30
     empty_logit_cooldown_floor: float | None = None
+    # Gen 9A Arm 10 (`#660` P0 Law #4 Cure: 5-stage 512_T16 -> 640_T8 polish with optional Stage-5 512_T16 interleave!)
+    stage5_t16_interleave_every: int = 0
 
 
 GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
@@ -635,6 +670,49 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
         base_empty_max_logit_weight=0.35,
         empty_logit_cooldown_floor=0.25,
     ),
+    G9_LOSSV2_ARM10: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM10,
+        short="g9_lossv2_arm10_chimera_5stage_t16_640",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9A P0 Law #4 Cure (`#660` Item #2 — 5-Stage `512_T16 -> 640_T8+512_T16` Super-Chimera `180s` "
+            "proof): exact `44.20%` Chimera Arm 8 (`7e19b23`: S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + "
+            "HexaPowerEMASWA gen9_cd10 + pure L_dist v2 ONLY + g9a_1 B1 p_b1=0.40 + g9a_6 GDN2-Freeze/SAMURAI/"
+            "1.23ms Triton Q8, L_proto=0, L_flicker=0, occ_brier=0.0, occ_pos_weight=0.75, empty_floor=0.25) "
+            "+ 5-Stage curriculum `256_T8:0.10 -> 384_T8:0.20 -> 512_T8:0.35 -> 512_T16(50/50):0.20 -> "
+            "640_T8(2/3)+512_T16(1/3):0.15` (`hyena_640_wave10`, unbiased `_upsample_vos_batch_gpu`, S15b "
+            "`(8200,2824)+(16392,4872)+(12808,4408)`) keeping `CausalObjDistQ8` & `abs_occ50` alive via `512_T16` "
+            "all the way through BF16 cooldown while harvesting `640^2` tiny-object & edge sharpness!"
+        ),
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        ldist_stage1_end=0.10,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=640,
+        use_hyena_640_wave10=True,
+        curriculum_name=GEN9_STAGE5_T16_640_CURRICULUM_NAME,
+        schedule_name=GEN8A_SCHEDULE_NAME,
+        occ_brier_weight=0.0,
+        eval_pure_640_primary=True,
+        use_b1_longstride_aug=True,
+        b1_mode="v8_clean",
+        b1_longstride_prob=0.40,
+        b1_compile_gpu_aug=True,
+        use_g9a6_pillar=True,
+        g9a6_enable_q8_triton=True,
+        g9a6_enable_gdn_freeze=True,
+        g9a6_enable_stride_motion=True,
+        q8_aux_weight=0.15,
+        q8_dist_weight=0.10,
+        occ_pos_weight=0.75,
+        base_empty_max_logit_weight=0.35,
+        empty_logit_cooldown_floor=0.25,
+        stage5_t16_interleave_every=3,
+    ),
 }
 
 GEN9_LOSSV2_ALIASES: dict[str, str] = {
@@ -683,6 +761,11 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     "chimera_640_emptyfloor": G9_LOSSV2_ARM9,
     "g9b_5": G9_LOSSV2_ARM9,
     G9_LOSSV2_ARM9: G9_LOSSV2_ARM9,
+    "arm10": G9_LOSSV2_ARM10,
+    "g9_lossv2_arm10": G9_LOSSV2_ARM10,
+    "chimera_5stage_t16_640": G9_LOSSV2_ARM10,
+    "p0_law4_cure": G9_LOSSV2_ARM10,
+    G9_LOSSV2_ARM10: G9_LOSSV2_ARM10,
 }
 
 
@@ -2370,6 +2453,7 @@ def run_gen9_lossv2_dry_run_audit(
             "occ_pos_weight": float(spec.occ_pos_weight),
             "base_empty_max_logit_weight": float(spec.base_empty_max_logit_weight),
             "empty_logit_cooldown_floor": spec.empty_logit_cooldown_floor,
+            "stage5_t16_interleave_every": int(spec.stage5_t16_interleave_every),
             "mf_bank_out_dim": p_info["mf_bank_out_dim"],
             "ps4x_sobel_wave8": _to_jsonable(ps4x_rep),
             "use_s16_decoder": bool(eff_s16),
@@ -2476,6 +2560,7 @@ def run_gen9_lossv2_gpu_smoke(
     averagers: HexaAveragerAdapter = stack["averagers"]
     has_step_async = hasattr(opt, "step_async")
     is_stage4_640 = any(int(st.img_size) >= 640 for st in stack["curriculum"].stages)
+    has_t16_stage = any(bool(st.use_synth_t16) for st in stack["curriculum"].stages)
 
     # Verify Q1-v2 Hybrid skipA gate explicitly on CUDA tensor
     x_probe = torch.randn(4, 8200, 2048, device=dev, dtype=torch.bfloat16)
@@ -2617,12 +2702,19 @@ def run_gen9_lossv2_gpu_smoke(
 
     step_ms: dict[str, float] = {}
     step_c = 1
-    # 1. Stage progression: Arm 5 sweeps 256 -> 384 -> 512 -> 640 (B=4 T=8); other arms sweep 256 -> 384 -> 512 T=8/16!
-    smoke_stages = (
-        ((256, 8, 0.05), (384, 8, 0.25), (512, 8, 0.55), (640, 8, 0.87))
-        if is_stage4_640
-        else ((256, 8, 0.05), (384, 8, 0.25), (512, 8, 0.55), (512, 16, 0.70))
-    )
+    # 1. Stage progression: Arm 10 sweeps ALL 5 (256->384->512_T8->512_T16->640_T8); Arms 5/9 sweep 256->384->512->640; others 256->384->512_T8/16!
+    if is_stage4_640 and has_t16_stage:
+        smoke_stages: tuple[tuple[int, int, float], ...] = (
+            (256, 8, 0.05),
+            (384, 8, 0.20),
+            (512, 8, 0.45),
+            (512, 16, 0.72),
+            (640, 8, 0.87),
+        )
+    elif is_stage4_640:
+        smoke_stages = ((256, 8, 0.05), (384, 8, 0.25), (512, 8, 0.55), (640, 8, 0.87))
+    else:
+        smoke_stages = ((256, 8, 0.05), (384, 8, 0.25), (512, 8, 0.55), (512, 16, 0.70))
     for sz, t_len, prog in smoke_stages:
         _reset_gen9_trunk_rings(raw_model)
         for it in range(3):
@@ -2639,9 +2731,16 @@ def run_gen9_lossv2_gpu_smoke(
             if it == 2:
                 step_ms[f"{sz}_T{t_len}"] = round(ms, 3)
 
-    # 2. Verify zero steady recompiles on Stage-4 steady / T=8 <-> T=16 interleave
+    # 2. Verify zero steady recompiles on Stage-4/5 steady / `640_T8 <-> 512_T16` / `512_T8 <-> 512_T16` interleave
     c_before_interleave = dynamo_compile_count()
-    if is_stage4_640:
+    if is_stage4_640 and has_t16_stage:
+        _one_step(step_c, 0.88, 640, 8)
+        step_c += 1
+        _one_step(step_c, 0.885, 512, 16)
+        step_c += 1
+        _one_step(step_c, 0.89, 640, 8)
+        step_c += 1
+    elif is_stage4_640:
         _one_step(step_c, 0.88, 640, 8)
         step_c += 1
         _one_step(step_c, 0.89, 640, 8)
@@ -2659,6 +2758,9 @@ def run_gen9_lossv2_gpu_smoke(
     cd_info = _apply_gen9_cooldown_bf16(raw_model, opt)
     _one_step(step_c, 0.91, cd_sz, 8)
     step_c += 1
+    if is_stage4_640 and has_t16_stage:
+        _one_step(step_c, 0.94, 512, 16)
+        step_c += 1
     _one_step(step_c, 0.96, cd_sz, 8)
     step_c += 1
     cooldown_recompiles = int(dynamo_compile_count() - c_before_cd)
@@ -3092,9 +3194,20 @@ def _run_gen9_lossv2_iso_time_inner(
             del probe
             torch.cuda.empty_cache()
             gc.collect()
+        eff_calib_ms = dict(calib_ms)
+        if (
+            int(spec.stage5_t16_interleave_every) > 1
+            and (640, 8) in eff_calib_ms
+            and (512, 16) in eff_calib_ms
+        ):
+            p_s5_t16 = 1.0 / float(spec.stage5_t16_interleave_every)
+            eff_calib_ms[(640, 8)] = (
+                (1.0 - p_s5_t16) * float(eff_calib_ms[(640, 8)])
+                + p_s5_t16 * float(eff_calib_ms[(512, 16)])
+            )
         total_steps, blended_calib_ms = compute_calibrated_steps_multistage(
             float(budget_s),
-            calib_ms,
+            eff_calib_ms,
             curriculum,
             sprint_dense_cooldown_frac=0.0,
         )
@@ -3154,6 +3267,10 @@ def _run_gen9_lossv2_iso_time_inner(
     ring_reset_events: list[dict[str, int]] = []
     synth_t16_steps = 0
     stage3_native_t8_steps = 0
+    stage5_polish_step_idx = 0
+    stage5_640_t8_steps = 0
+    stage5_t16_interleave_steps = 0
+    t16_ref_stage = next((s for s in curriculum.stages if bool(s.use_synth_t16)), None)
     ldist_active_steps = 0
     proto_active_steps = 0
     flicker_active_steps = 0
@@ -3244,12 +3361,31 @@ def _run_gen9_lossv2_iso_time_inner(
                 in_bf16_cooldown = True
             prev_progress = progress
 
-            batch, meta = _next_stage_batch_upsample_safe(adapter, cur_st, return_metadata=True)
-            if cur_st.use_synth_t16:
-                if meta is not None:
+            if (
+                cur_st.is_polish
+                and int(cur_st.img_size) >= 640
+                and int(spec.stage5_t16_interleave_every) > 1
+                and t16_ref_stage is not None
+            ):
+                stage5_polish_step_idx += 1
+                if (stage5_polish_step_idx % int(spec.stage5_t16_interleave_every)) == 0:
+                    batch, meta = _next_stage_batch_upsample_safe(
+                        adapter, t16_ref_stage, return_metadata=True, force_synth=True
+                    )
                     synth_t16_steps += 1
+                    stage5_t16_interleave_steps += 1
                 else:
-                    stage3_native_t8_steps += 1
+                    batch, meta = _next_stage_batch_upsample_safe(adapter, cur_st, return_metadata=True)
+                    stage5_640_t8_steps += 1
+            else:
+                batch, meta = _next_stage_batch_upsample_safe(adapter, cur_st, return_metadata=True)
+                if cur_st.use_synth_t16:
+                    if meta is not None:
+                        synth_t16_steps += 1
+                    else:
+                        stage3_native_t8_steps += 1
+                elif int(cur_st.img_size) >= 640:
+                    stage5_640_t8_steps += 1
 
             dist_m = getattr(batch, "distractor_mask", None)
             if dist_m is not None and spec.use_b1_longstride_aug:
@@ -3261,6 +3397,7 @@ def _run_gen9_lossv2_iso_time_inner(
             if cur_lw["flicker_mask_w"] > 0.0 or cur_lw["flicker_occ_w"] > 0.0:
                 flicker_active_steps += 1
 
+            c_step_before = dynamo_compile_count()
             ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
             ev0.record()
             optimizer.zero_grad(set_to_none=True)
@@ -3322,8 +3459,10 @@ def _run_gen9_lossv2_iso_time_inner(
             ev1.record()
             ev1.synchronize()
             step_ms = float(ev0.elapsed_time(ev1))
+            step_new_compiles = int(dynamo_compile_count() - c_step_before)
+            sz_cur = int(batch.frames.shape[-1])
             t_cur = int(batch.frames.shape[1])
-            skey = f"{cur_st.img_size}_T{t_cur}"
+            skey = f"{sz_cur}_T{t_cur}"
             loss_f = float(loss.detach().item())
             if occ_brier_t is not None:
                 occ_brier_active_steps += 1
@@ -3345,10 +3484,7 @@ def _run_gen9_lossv2_iso_time_inner(
                 stage_steady_recompiles.setdefault(skey, 0)
             elif seen > 2 and not in_bf16_cooldown:
                 if (not cur_st.use_synth_t16) or (t_cur == 16):
-                    stage_steady_recompiles[skey] = max(
-                        stage_steady_recompiles.get(skey, 0),
-                        int(dynamo_compile_count() - stage_lock_compile[skey]),
-                    )
+                    stage_steady_recompiles[skey] = stage_steady_recompiles.get(skey, 0) + step_new_compiles
                 if seen > 3:
                     stage_step_ms.setdefault(skey, []).append(step_ms)
     finally:
@@ -3585,6 +3721,7 @@ def _run_gen9_lossv2_iso_time_inner(
             "occ_pos_weight": float(spec.occ_pos_weight),
             "base_empty_max_logit_weight": float(spec.base_empty_max_logit_weight),
             "empty_logit_cooldown_floor": spec.empty_logit_cooldown_floor,
+            "stage5_t16_interleave_every": int(spec.stage5_t16_interleave_every),
             "occ_brier_active_steps": int(occ_brier_active_steps),
             "tail20_mean_occ_brier": (
                 round(sum(occ_brier_vals[-20:]) / max(1, len(occ_brier_vals[-20:])), 5)
@@ -3653,6 +3790,8 @@ def _run_gen9_lossv2_iso_time_inner(
             "nvfp4_ring_reset_events": ring_reset_events,
             "synth_t16_steps": int(synth_t16_steps),
             "stage3_native_t8_steps": int(stage3_native_t8_steps),
+            "stage5_640_t8_steps": int(stage5_640_t8_steps),
+            "stage5_t16_interleave_steps": int(stage5_t16_interleave_steps),
             "cooldown_recompiles": int(bf16_cooldown_recompiles),
             "cooldown_info": cooldown_info,
             "eval_recompiles": int(eval_recompiles),
@@ -3692,20 +3831,24 @@ def _run_gen9_lossv2_iso_time_inner(
         result["comparison_vs_g9_lossv2_arm4"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON
         )
-    if arm in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9):
+    if arm in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9, G9_LOSSV2_ARM10):
         result["comparison_vs_g9_lossv2_arm7"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON
         )
         result["comparison_vs_g9_arm4_nobrier"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON
         )
-    if arm in (G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9):
+    if arm in (G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9, G9_LOSSV2_ARM10):
         result["comparison_vs_g9_lossv2_arm8"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON
         )
-    if arm == G9_LOSSV2_ARM9:
+    if arm in (G9_LOSSV2_ARM9, G9_LOSSV2_ARM10):
         result["comparison_vs_g9_lossv2_arm5"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM5_ANCHOR_JSON
+        )
+    if arm == G9_LOSSV2_ARM10:
+        result["comparison_vs_g9_lossv2_arm9"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM9_ANCHOR_JSON
         )
     if arm == G9_LOSSV2_ARM8_600S:
         result["comparison_vs_q1_arm4_600s"] = build_comparison_vs_anchor(
@@ -3730,6 +3873,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "arm8 (Chimera: g9a_1 B1 p_b1=0.40 + g9a_6 GDN2-Freeze/SAMURAI/Triton-Q8, occ_brier=0 on Arm 4), "
             "arm8_600s (Crown-Jewel 600s walnut-Horizon Super-Chimera Flagship w/ #798 Dynamic Horizon-Law WDs), "
             "arm9 (Super-Chimera 640^2 Stage-4 Polish + empty_max_logit floor 0.25 + occ_pos_weight=0.60), "
+            "arm10 (P0 Law #4 Cure: 5-Stage 512_T16 -> 640_T8+512_T16 Super-Chimera + empty_floor=0.25, occ_pos=0.75), "
             "or all (--dry-run only)."
         ),
     )
