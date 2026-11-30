@@ -10,6 +10,26 @@
 
 ---
 
+> [!WARNING]
+> **Errata (2026-11-30, `#965`): G11-S3, S4.1 and S4.2 measured. The projections below for them are superseded.**
+> The S3/S4 numbers in this doc were unmeasured projections. They were measured on GPU 1: the exact `g10a_7` SlimB CLI, 1 GPU, `512:1.0`, 160 steps, wall ms/step taken from `wall_clock_s` over steps 50–160. Two base runs agreed within 0.03 ms.
+>
+> | Item | Projected here | Measured |
+> |---|---|---|
+> | **G11-S3**, NVFP4 `wq+wo` on A2/A3/A6 | −2.2 to −3.2 ms | **−0.38 ms** (107.90 → 107.51) |
+> | G11-S3, `wo`-only | −1.3 ms | **+0.75 ms** (slower) |
+> | **G11-S4.1**, C++ VariantPack | −0.35 to −0.60 ms | **≈0 on wall.** Host-only: 35 µs/fwd call and 44 µs/bwd call, against 391 / 1362 µs of GPU time. That is about 0.3 ms of CPU per step, hidden behind the GPU queue. |
+> | **G11-S4.2**, Top-K heuristic autotune | −0.40 to −1.10 ms | **0.** Every heuristic mode (INSTANT=0, B=1, FALLBACK=2, A=3) yields exactly one finalizable engine for the S15 fwd graph (0.351 ms) and the bwd graph (1.349 ms). It is the same engine with bitwise-identical output. `HEUR_MODE_B` is enum **1**, not 4 as written below. |
+>
+> **G11-S3 gradient cosine vs. MXFP8**, on a real SlimB A2 block (B=4, L=8200, L_kv=2824, S15 on):
+> - Whole-block, all grads: 0.9997, but MLP grads dominate that norm.
+> - Per attention weight: wq 0.962, wk 0.966, wv 0.974, wo 0.975 for `wq+wo`, and 0.983–0.985 for `wo`-only. For reference, MXFP8 vs BF16 is 0.994–0.996.
+> - **Verdict:** keep `--nvfp4-qkv-hybrid-hg-only`.
+>
+> **Still standing (measured, then confirmed by Re-Gate-2 `#949`):** Catch #1, the A6 salience NVFP4 path. Catch #2 / S4.4, HyenaND split-K + the 320M cap (−0.21 ms at `T=8`, −1.35 ms at `T=16`). Catch #4, the K=3 shared hoists (−10.9 ms on the decoder).
+>
+> **Not measured:** the projected step totals in the tables below (e.g. "94.4 ms") and S4.3. Read them as hypotheses. See `docs/slimb_kernel_profile.md` for a measured per-kernel breakdown.
+
 ## Executive Summary
 
 Live `gen10a_gate` + `gen10a_regate` proved we already broke **`< 100 ms`** TRUE 8-GPU wall clock (`g10a_7` = **`99.37 ms`** TRUE wall, `96.72 ms` min, `29.42 GB` NV4 VRAM; `g10a_0` = **`102.88 ms`** pure lossless). Auditing live telemetry and exact source lines exposes **5 critical catches** and gives concrete Gen 10B engineering paths for both targets:
