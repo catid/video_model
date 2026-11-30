@@ -231,6 +231,8 @@ G9_LOSSV2_ARM9 = "g9_lossv2_arm9_chimera_640_emptyfloor"
 G9_LOSSV2_ARM10 = "g9_lossv2_arm10_chimera_5stage_t16_640"
 G9_LOSSV2_ARM11A = "g9_lossv2_arm11_chimera_gluon_empty25"
 G9_LOSSV2_ARM11B = "g9_lossv2_arm11b_chimera_2tap_clean"
+G9_LOSSV2_ARM11C = "g9_lossv2_arm11c_chimera_empty25_clean"
+G9_LOSSV2_ARM11D = "g9_lossv2_arm11d_chimera_2tap_600s"
 
 GEN9_STAGE4_640_CURRICULUM_NAME = "g9a8_4stage_10_25_50_15_640"
 GEN9_STAGE4_640_CURRICULUM = HorizonCurriculum(
@@ -317,6 +319,11 @@ DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON = (
     / "results"
     / f"{G9_LOSSV2_ARM8}.json"
 )
+DEFAULT_G9_LOSSV2_ARM8_600S_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM8_600S}.json"
+)
 DEFAULT_G9_LOSSV2_ARM9_ANCHOR_JSON = (
     Path(__file__).resolve().parent
     / "results"
@@ -331,6 +338,11 @@ DEFAULT_G9_LOSSV2_ARM11A_ANCHOR_JSON = (
     Path(__file__).resolve().parent
     / "results"
     / f"{G9_LOSSV2_ARM11A}.json"
+)
+DEFAULT_G9_LOSSV2_ARM11B_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM11B}.json"
 )
 DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON = (
     Path(__file__).resolve().parent.parent
@@ -820,6 +832,96 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
         model_kwargs=(("use_ptr_dist_bank", True), ("ptr_dist_k_fg", 4), ("ptr_dist_k_neg", 4)),
         expect_ps4x=False,
     ),
+    G9_LOSSV2_ARM11C: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM11C,
+        short="g9_lossv2_arm11c_chimera_empty25_clean",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9B Arm 11c (`#700` — Unconfounded 1-Var `empty_max_logit 0.35 -> 0.25` Proof on `44.20%` "
+            "Chimera Arm 8): EXACT `7e19b23` `PS4x + PtrBank` Super-Chimera (`use_gluon_sm103=False`, "
+            "`occ_pos_weight=0.75`, `occ_brier=0.0`, 4-stage `r7_4stage_15_25_45_15_fwd_interleave50`, "
+            "S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaEMA + pure L_dist v2 + g9a_1 B1 p=0.40 + g9a_6/Q8, "
+            "`16/16` orig `GroupNorm`, `48/48` Tier-1, `1.0000x` ZeRO-1) differing strictly by "
+            "`base_empty_max_logit_weight=0.35 -> empty_logit_cooldown_floor=0.25` (unconfounding `empty_floor=0.25` "
+            "from `4c32638` Gluon)!"
+        ),
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=512,
+        use_hyena_640_wave10=False,
+        curriculum_name=GEN8A_CURRICULUM_NAME,
+        schedule_name=GEN8A_SCHEDULE_NAME,
+        occ_brier_weight=0.0,
+        eval_pure_640_primary=False,
+        use_b1_longstride_aug=True,
+        b1_mode="v8_clean",
+        b1_longstride_prob=0.40,
+        b1_compile_gpu_aug=True,
+        use_g9a6_pillar=True,
+        g9a6_enable_q8_triton=True,
+        g9a6_enable_gdn_freeze=True,
+        g9a6_enable_stride_motion=True,
+        q8_aux_weight=0.15,
+        q8_dist_weight=0.10,
+        occ_pos_weight=0.75,
+        base_empty_max_logit_weight=0.35,
+        empty_logit_cooldown_floor=0.25,
+        use_gluon_sm103=False,
+        expect_ps4x=True,
+    ),
+    G9_LOSSV2_ARM11D: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM11D,
+        short="g9_lossv2_arm11d_chimera_2tap_600s",
+        preset="corrgdn2_2h2g4a_asym_mfbank_2tap_2048_l8",
+        description=(
+            "Crown-Jewel 600.0s `walnut`-Horizon `2-Tap + PtrBank` Gen 9 Super-Chimera Flagship (`#700`): "
+            "scales clean `Arm 11b` (`3433b6e`: `2-Tap + PtrBank`, full `S16` `convnext=2, sobel_up2x=1`, "
+            "`use_gluon_sm103=False`, `base_empty_max_logit_weight=0.30`, `empty_logit_cooldown_floor=None`, "
+            "`occ_pos_weight=0.75`, `occ_brier=0.0`, G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaEMA + pure L_dist v2 "
+            "+ g9a_1 B1 p=0.40 + g9a_6/Q8, `17/17` orig `GroupNorm`, `48/48` Tier-1, `1.0000x` ZeRO-1, `0` CG) "
+            "cleanly to `budget_s=600.0` (~3,850-4,050 steps) with exact `#798` Dynamic Horizon-Law WDs "
+            "(`cosWSD 0.30`: wd=30.12/T, mwd=109.1/T, cwd=76.4/T), directly challenging `49.26%` `Arm 8 600s` (`d29a69b`)!"
+        ),
+        expected_gn=17,
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=512,
+        use_hyena_640_wave10=False,
+        curriculum_name=GEN8A_CURRICULUM_NAME,
+        schedule_name=GEN8A_SCHEDULE_NAME,
+        occ_brier_weight=0.0,
+        eval_pure_640_primary=False,
+        use_b1_longstride_aug=True,
+        b1_mode="v8_clean",
+        b1_longstride_prob=0.40,
+        b1_compile_gpu_aug=True,
+        use_g9a6_pillar=True,
+        g9a6_enable_q8_triton=True,
+        g9a6_enable_gdn_freeze=True,
+        g9a6_enable_stride_motion=True,
+        q8_aux_weight=0.15,
+        q8_dist_weight=0.10,
+        occ_pos_weight=0.75,
+        base_empty_max_logit_weight=0.30,
+        empty_logit_cooldown_floor=None,
+        use_gluon_sm103=False,
+        model_kwargs=(("use_ptr_dist_bank", True), ("ptr_dist_k_fg", 4), ("ptr_dist_k_neg", 4)),
+        expect_ps4x=False,
+        wd_regime_tag="gen9_798_dynamic_horizon_law_coswsd30",
+        default_budget_s=600.0,
+        use_dynamic_horizon_law_wd=True,
+        horizon_law_fallback_steps=3850,
+    ),
 }
 
 GEN9_LOSSV2_ALIASES: dict[str, str] = {
@@ -884,6 +986,16 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     "chimera_2tap_clean": G9_LOSSV2_ARM11B,
     "2tap_chimera": G9_LOSSV2_ARM11B,
     G9_LOSSV2_ARM11B: G9_LOSSV2_ARM11B,
+    "arm11c": G9_LOSSV2_ARM11C,
+    "g9_lossv2_arm11c": G9_LOSSV2_ARM11C,
+    "chimera_empty25_clean": G9_LOSSV2_ARM11C,
+    "empty25_clean": G9_LOSSV2_ARM11C,
+    G9_LOSSV2_ARM11C: G9_LOSSV2_ARM11C,
+    "arm11d": G9_LOSSV2_ARM11D,
+    "g9_lossv2_arm11d": G9_LOSSV2_ARM11D,
+    "chimera_2tap_600s": G9_LOSSV2_ARM11D,
+    "2tap_600s": G9_LOSSV2_ARM11D,
+    G9_LOSSV2_ARM11D: G9_LOSSV2_ARM11D,
 }
 
 
@@ -2663,8 +2775,11 @@ def run_gen9_lossv2_dry_run_audit(
         "g9_lossv2_arm5_anchor_present": DEFAULT_G9_LOSSV2_ARM5_ANCHOR_JSON.exists(),
         "g9_lossv2_arm7_anchor_present": DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON.exists(),
         "g9_lossv2_arm8_anchor_present": DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm8_600s_anchor_present": DEFAULT_G9_LOSSV2_ARM8_600S_ANCHOR_JSON.exists(),
         "g9_lossv2_arm9_anchor_present": DEFAULT_G9_LOSSV2_ARM9_ANCHOR_JSON.exists(),
         "g9_lossv2_arm10_anchor_present": DEFAULT_G9_LOSSV2_ARM10_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm11a_anchor_present": DEFAULT_G9_LOSSV2_ARM11A_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm11b_anchor_present": DEFAULT_G9_LOSSV2_ARM11B_ANCHOR_JSON.exists(),
         "g9_arm4_nobrier_anchor_present": DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON.exists(),
         "q1_arm4_600s_anchor_present": DEFAULT_Q1_ARM4_600S_ANCHOR_JSON.exists(),
         "hygiene_clean": True,
@@ -4012,14 +4127,31 @@ def _run_gen9_lossv2_iso_time_inner(
         result["comparison_vs_g9_lossv2_arm4"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON
         )
-    if arm in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9, G9_LOSSV2_ARM10, G9_LOSSV2_ARM11A, G9_LOSSV2_ARM11B):
+    if arm in (
+        G9_LOSSV2_ARM8,
+        G9_LOSSV2_ARM8_600S,
+        G9_LOSSV2_ARM9,
+        G9_LOSSV2_ARM10,
+        G9_LOSSV2_ARM11A,
+        G9_LOSSV2_ARM11B,
+        G9_LOSSV2_ARM11C,
+        G9_LOSSV2_ARM11D,
+    ):
         result["comparison_vs_g9_lossv2_arm7"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON
         )
         result["comparison_vs_g9_arm4_nobrier"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON
         )
-    if arm in (G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9, G9_LOSSV2_ARM10, G9_LOSSV2_ARM11A, G9_LOSSV2_ARM11B):
+    if arm in (
+        G9_LOSSV2_ARM8_600S,
+        G9_LOSSV2_ARM9,
+        G9_LOSSV2_ARM10,
+        G9_LOSSV2_ARM11A,
+        G9_LOSSV2_ARM11B,
+        G9_LOSSV2_ARM11C,
+        G9_LOSSV2_ARM11D,
+    ):
         result["comparison_vs_g9_lossv2_arm8"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON
         )
@@ -4031,15 +4163,22 @@ def _run_gen9_lossv2_iso_time_inner(
         result["comparison_vs_g9_lossv2_arm9"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM9_ANCHOR_JSON
         )
-    if arm in (G9_LOSSV2_ARM11A, G9_LOSSV2_ARM11B):
+    if arm in (G9_LOSSV2_ARM11A, G9_LOSSV2_ARM11B, G9_LOSSV2_ARM11C):
         result["comparison_vs_g9_lossv2_arm10"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM10_ANCHOR_JSON
         )
-    if arm == G9_LOSSV2_ARM11B:
+    if arm in (G9_LOSSV2_ARM11B, G9_LOSSV2_ARM11C):
         result["comparison_vs_g9_lossv2_arm11a"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM11A_ANCHOR_JSON
         )
-    if arm == G9_LOSSV2_ARM8_600S:
+    if arm == G9_LOSSV2_ARM11D:
+        result["comparison_vs_g9_lossv2_arm8_600s"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM8_600S_ANCHOR_JSON
+        )
+        result["comparison_vs_g9_lossv2_arm11b"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM11B_ANCHOR_JSON
+        )
+    if arm in (G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM11D):
         result["comparison_vs_q1_arm4_600s"] = build_comparison_vs_anchor(
             result, DEFAULT_Q1_ARM4_600S_ANCHOR_JSON
         )
@@ -4065,6 +4204,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "arm10 (P0 Law #4 Cure: 5-Stage 512_T16 -> 640_T8+512_T16 Super-Chimera + empty_floor=0.25, occ_pos=0.75), "
             "arm11a (Arm 8 Chimera + 4c32638 Blackwell sm_103 Gluon + empty_floor=0.25 on PS4x; HOLD per c894017), "
             "arm11b (Unconfounded 1-var Arm 8 Chimera on walnut 60.19% 2-Tap + PtrBank w/ full S16, NO Gluon, empty_floor=None), "
+            "arm11c (Unconfounded 1-var empty_max_logit 0.35->0.25 on clean 44.20% Arm 8 PS4x, NO Gluon), "
+            "arm11d (600.0s walnut-Horizon 2-Tap + PtrBank Super-Chimera Flagship w/ #798 Dynamic Horizon-Law WDs, NO Gluon), "
             "or all (--dry-run only)."
         ),
     )
