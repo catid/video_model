@@ -94,6 +94,11 @@ def test_presets_resolve_and_validate() -> None:
         "s18_pure_gen9_ddp",
         "s18_pure_lossless_ddp",
         "s18_pure_gen9_q1v2_cg",
+        "s19_pure_gen9_ddp",
+        "s19_pure_lossless_ddp",
+        "s19_pure_gen9_q1v2_cg",
+        "s19_gen9_gluon_ddp",
+        "s19_gen9_gluon_opt2_ddp",
     )
     for name in legacy + gen7_s9 + gen7_s10 + gen8b_s14 + gen9_s16:
         assert name in WALNUT_PRESETS
@@ -267,7 +272,7 @@ def test_presets_resolve_and_validate() -> None:
     assert "trunk_cudagraph" not in s16_full
     assert "gluon_nvfp4_hyena_sm103" not in s16_full
 
-    # `s17_gen9_gluon_ddp`: Stage-2 Blackwell `sm_103` Gluon DDP preset (`HOLD` per c894017)
+    # `s17_gen9_gluon_ddp`: Stage-2 Blackwell `sm_103` Gluon DDP preset (`HOLD` lifted: `79a303c` + `c56de53`)
     s17_gluon = resolve_preset_features("s17_gen9_gluon_ddp")
     assert set(s17_gluon) == set(s16_full) | {"gluon_nvfp4_hyena_sm103"}
     assert "trunk_cudagraph" not in s17_gluon
@@ -313,6 +318,29 @@ def test_presets_resolve_and_validate() -> None:
     assert set(s18_pure_cg) == set(s17_pure_cg) | {"s18_corr_loss_640_fast", "opt_wave6_fused_step"}
     assert "gluon_nvfp4_hyena_sm103" not in s18_pure_cg
     assert "trunk_cudagraph" in s18_pure_cg
+
+    # `s19_*`: `S18` flagships + `fad8eae` `S19` Wave-13 pure-lossless; Gluon v2 (`79a303c`) + Option-2 (`e4f7ebb`)
+    for s18_name, s19_name in (
+        ("s18_pure_gen9_ddp", "s19_pure_gen9_ddp"),
+        ("s18_pure_lossless_ddp", "s19_pure_lossless_ddp"),
+        ("s18_pure_gen9_q1v2_cg", "s19_pure_gen9_q1v2_cg"),
+    ):
+        s19_feats = resolve_preset_features(s19_name)
+        assert s19_feats == resolve_preset_features(s18_name) + ["s19_2tap_vosloss_fast"]
+        assert "gluon_nvfp4_hyena_sm103" not in s19_feats and "gluon_nvfp4_fp8_hpre_opt2" not in s19_feats
+    s19_pure = resolve_preset_features("s19_pure_gen9_ddp")
+    s19_gluon = resolve_preset_features("s19_gen9_gluon_ddp")
+    assert s19_gluon == s19_pure + ["gluon_nvfp4_hyena_sm103"]
+    assert "trunk_cudagraph" not in s19_gluon
+    s19_opt2 = resolve_preset_features("s19_gen9_gluon_opt2_ddp")
+    assert s19_opt2 == s19_gluon + ["gluon_nvfp4_fp8_hpre_opt2"]
+    assert s19_opt2.index("gluon_nvfp4_hyena_sm103") < s19_opt2.index("gluon_nvfp4_fp8_hpre_opt2")
+    with pytest.raises(ValueError, match="requires 'gluon_nvfp4_hyena_sm103'"):
+        resolve_preset_features(preset="s19_pure_gen9_ddp", features=["gluon_nvfp4_fp8_hpre_opt2"])
+    with pytest.raises(ValueError, match="legacy trunk patches"):
+        resolve_preset_features(preset="s19_gen9_gluon_opt2_ddp", features=["nvfp4_mlp"])
+    with pytest.raises(ValueError, match="s19_2tap_vosloss_fast"):
+        resolve_preset_features(preset=None, features=["s19_2tap_vosloss_fast", "rmsnorm2d_stem_decoder"])
 
     # Gen 9 conflict guards
     with pytest.raises(ValueError, match="gen9_decoder_2tap_ic2_fast"):
@@ -3116,3 +3144,208 @@ def test_gen9_s18_pure_ddp_2tap_devos_ic2_ptrbank_gpu() -> None:
 
 
 
+
+
+def test_gen9_s19_gluon_opt2_meta_wiring_and_idempotency_cpu() -> None:
+    """CPU meta-device wiring test for the `S19` / Gluon v2 / Option-2 presets.
+
+    - `s19_gen9_gluon_opt2_ddp` pre-opt: Gluon v2 on `8/8` blocks + `2/2` Hyena, Option-2 on `8/8` blocks wrapping
+      Gluon v2, `S19` deferred (NOT in `applied_pre_opt`), `0` `nn.Parameter` identity changes.
+    - Option-2 is peeled off and re-wrapped on top of Gluon when `hyena_640_wave10` arrives in a later call.
+    - `S19` is applied once by `apply_walnut_speedup_stack` Stage 4a with stable metadata on repeat calls.
+    """
+    from second_opt.vos.models import build_vos_model
+    from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_fp8_hpre_opt2 import _gluon_opt2_apply_norm2_mlp_pair
+    from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_hyena_sm103 import _gluon_apply_norm2_mlp_pair
+    from gb300_speedup_lab.loss_corr.s19_2tap_vosloss_fast import unpatch_s19_2tap_vosloss_fast
+
+    ptr_2tap_kwargs = {"use_ptr_dist_bank": True, "ptr_dist_k_fg": 4, "ptr_dist_k_neg": 4}
+    arch = "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8"
+
+    def _assert_opt2_on_gluon(model: nn.Module) -> None:
+        for blk in model.blocks:  # type: ignore[attr-defined]
+            assert blk._apply_norm2_mlp_pair.__func__ is _gluon_opt2_apply_norm2_mlp_pair
+            assert blk._orig_gluon_opt2_apply_norm2_mlp_pair.__func__ is _gluon_apply_norm2_mlp_pair
+
+    # 1. Full preset pre-opt on meta.
+    with torch.device("meta"):
+        model = build_vos_model(arch, **ptr_2tap_kwargs)
+    pre_ids = [id(p) for p in model.parameters()]
+    meta1 = apply_walnut_pre_opt_stack(model, preset="s19_gen9_gluon_opt2_ddp", fp8_enabled=True)
+    assert [id(p) for p in model.parameters()] == pre_ids
+    assert "s19_2tap_vosloss_fast" not in meta1["applied_pre_opt"]
+    assert meta1["gluon_nvfp4_hyena_sm103"]["blocks_patched"] == 8
+    assert meta1["gluon_nvfp4_hyena_sm103"]["hyena_patched"] == 2
+    assert meta1["gluon_nvfp4_fp8_hpre_opt2"]["blocks_patched"] == 8
+    _assert_opt2_on_gluon(model)
+    meta1b = apply_walnut_pre_opt_stack(model, preset="s19_gen9_gluon_opt2_ddp", fp8_enabled=True)
+    assert meta1b["gluon_nvfp4_fp8_hpre_opt2"] == meta1["gluon_nvfp4_fp8_hpre_opt2"]
+    _assert_opt2_on_gluon(model)
+
+    # 2. Out-of-order: Gluon + Option-2 first, Wave-10 later -> Option-2 must still sit on top of Gluon.
+    with torch.device("meta"):
+        model2 = build_vos_model(arch, **ptr_2tap_kwargs)
+    apply_walnut_pre_opt_stack(
+        model2,
+        preset=None,
+        features=["gen9_q1_v2_hybrid", "gluon_nvfp4_hyena_sm103", "gluon_nvfp4_fp8_hpre_opt2"],
+        fp8_enabled=True,
+    )
+    _assert_opt2_on_gluon(model2)
+    meta2 = apply_walnut_pre_opt_stack(model2, preset=None, features=["hyena_640_wave10"], fp8_enabled=False)
+    assert "gluon_nvfp4_fp8_hpre_opt2" in meta2["applied_pre_opt"]
+    _assert_opt2_on_gluon(model2)
+
+    # 3. `S19` via `apply_walnut_speedup_stack` Stage 4a (applied once, idempotent metadata).
+    with torch.device("meta"):
+        model3 = build_vos_model(arch, **ptr_2tap_kwargs)
+    try:
+        h1 = apply_walnut_speedup_stack(model3, preset=None, features=["s19_2tap_vosloss_fast"], fp8_enabled=False)
+        s19_m = h1.meta["s19_2tap_vosloss_fast"]
+        assert s19_m["patched_patch_embed"] == 1
+        assert s19_m["patched_conv1x1_c1"] >= 1
+        assert s19_m["patched_groupnorms"] == 22
+        assert s19_m["patched_convnext"] == 0  # P3 stays opt-in
+        gns = [m for m in model3.modules() if isinstance(m, nn.GroupNorm)]
+        assert len(gns) == 22 and all(getattr(m, "_s19_gn_patched", False) for m in gns)
+        assert not any(type(m).__name__ == "RMSNorm2D" for m in model3.modules())
+        h2 = apply_walnut_speedup_stack(model3, preset=None, features=["s19_2tap_vosloss_fast"], fp8_enabled=False)
+        assert h2.meta["s19_2tap_vosloss_fast"] == s19_m
+    finally:
+        unpatch_s19_2tap_vosloss_fast(model3)
+
+
+@requires_cuda
+@pytest.mark.parametrize("preset", ["s19_pure_gen9_ddp", "s19_gen9_gluon_opt2_ddp"])
+def test_gen9_s19_ddp_presets_2tap_devos_ic2_ptrbank_gpu(preset: str) -> None:
+    """Fast live GB300 check of the `S19` presets on `2-Tap + DeVOS + IC2 + PtrBank` (`512^2` + `640^2`):
+    `S19` counts, `22/22` orig `GroupNorm`, finite loss/grads, exact DDP grad strides, `0` steady recompiles,
+    `0` S19 spills / `SMEM <= 99 KiB`, variable-aspect eager eval with `0.0` EMA restore, clean teardown.
+    """
+    from second_opt.vos.data import VOSBatch
+    from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_fp8_hpre_opt2 import unpatch_trunk_gluon_opt2_fp8_hpre
+    from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_hyena_sm103 import unpatch_trunk_gluon_sm103
+    from gb300_speedup_lab.loss_corr import s18_corr_loss_640_fast as s18_mod
+    from gb300_speedup_lab.loss_corr import s19_2tap_vosloss_fast as s19_mod
+    from gb300_speedup_lab.opt_ema import opt_wave6_fused_step as opt_w6_mod
+
+    torch.cuda.empty_cache()
+    gc.collect()
+    dev = torch.device("cuda")
+    torch.manual_seed(42)
+    torch.cuda.manual_seed_all(42)
+    with_gluon = preset == "s19_gen9_gluon_opt2_ddp"
+
+    def _make_synth_batch(B: int, T: int, H: int, W: int, *, with_distractor: bool = True) -> VOSBatch:
+        frames = torch.randn((B, T, 3, H, W), device=dev, dtype=torch.bfloat16) * 0.5
+        tgt = torch.zeros((B, T, 1, H, W), device=dev, dtype=torch.float32)
+        tgt[:, :, :, H // 4 : (3 * H) // 5, W // 4 : (3 * W) // 5] = 1.0
+        batch = VOSBatch(
+            frames=frames,
+            prompt_mask=tgt[:, 0].clone(),
+            target_masks=tgt,
+            valid_frame_mask=torch.ones((B, T), device=dev, dtype=torch.bool),
+            present_mask=torch.ones((B, T), device=dev, dtype=torch.bool),
+            ignore_pixel_mask=torch.zeros((B, T, 1, H, W), device=dev, dtype=torch.bool),
+            sample_weights=torch.ones((B,), device=dev, dtype=torch.float32),
+            dataset_ids=torch.zeros((B,), device=dev, dtype=torch.int64),
+            is_pad=torch.zeros((B,), device=dev, dtype=torch.bool),
+        )
+        if with_distractor:
+            dist = torch.zeros((B, T, 1, H, W), device=dev, dtype=torch.float32)
+            dist[:, :, :, (3 * H) // 5 + 8 : (7 * H) // 8, (3 * W) // 5 + 8 : (7 * W) // 8] = 1.0
+            batch.distractor_mask = dist  # type: ignore[attr-defined]
+        return batch
+
+    batch_512 = _make_synth_batch(2, 8, 512, 512)
+    batch_640 = _make_synth_batch(2, 8, 640, 640)
+    batch_var = _make_synth_batch(2, 8, 320, 448, with_distractor=False)
+
+    handle = build_walnut_training_stack(
+        preset=preset,
+        model_preset="corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8",
+        model_kwargs={"use_ptr_dist_bank": True, "ptr_dist_k_fg": 4, "ptr_dist_k_neg": 4},
+        img_size=640,
+        t_len=8,
+        device=dev,
+        seed=42,
+        distractor_loss_weight=0.15,
+        unc_weight=0.10,
+        pass1_aux_weight=0.15,
+    )
+    try:
+        # 1. Composition
+        assert handle.trunk_cg_stats()["enabled"] is False
+        s19_m = handle.meta["s19_2tap_vosloss_fast"]
+        assert s19_m["patched_patch_embed"] == 1 and s19_m["patched_groupnorms"] == 22
+        assert s19_m["patched_convnext"] == 0
+        gns = [m for m in handle.raw_model.modules() if isinstance(m, nn.GroupNorm)]
+        assert len(gns) == 22 and all(getattr(m, "_s19_gn_patched", False) for m in gns)
+        assert all(getattr(m, "_s17_gn_patched", False) for m in gns)  # S19 wraps S17 (S17 kept as fallback)
+        assert not any(type(m).__name__ == "RMSNorm2D" for m in handle.raw_model.modules())
+        if with_gluon:
+            assert handle.meta["gluon_nvfp4_hyena_sm103"]["blocks_patched"] == 8
+            assert handle.meta["gluon_nvfp4_fp8_hpre_opt2"]["blocks_patched"] == 8
+        else:
+            assert "gluon_nvfp4_hyena_sm103" not in handle.meta
+
+        # 2. `512^2`: finite loss/grads, exact grad strides, `0` steady recompiles
+        c_lock = 0
+        for step_idx in (1, 2, 3):
+            sc = apply_annealed_loss_scalars(handle.criterion, float(step_idx - 1) / 10.0)
+            lv = run_train_step(
+                handle, batch_512, step=step_idx, lr_scale=0.5, corr_aux_weight=sc["corr_aux_weight"], progress=0.50
+            )
+            assert math.isfinite(lv) and lv > 0.0
+            if step_idx == 1:
+                bad = [
+                    (n, tuple(p.stride()), tuple(p.grad.stride()))
+                    for n, p in handle.raw_model.named_parameters()
+                    if p.grad is not None and (not torch.isfinite(p.grad).all() or p.grad.stride() != p.stride())
+                ]
+                assert bad == [], f"Grad non-finite/stride mismatch @ 512^2 {preset}: {bad[:5]}"
+            if step_idx == 2:
+                c_lock = dynamo_compile_count()
+        assert dynamo_compile_count() - c_lock == 0, f"Unexpected steady recompile @ 512^2 on {preset}!"
+
+        # 3. `640^2`: finite, `0` steady recompiles after the first step
+        handle.reset_nvfp4_amax_rings()
+        c_640 = 0
+        for i, step_idx in enumerate((4, 5, 6)):
+            sc = apply_annealed_loss_scalars(handle.criterion, 0.70 + 0.05 * i)
+            lv640 = run_train_step(
+                handle, batch_640, step=step_idx, lr_scale=0.5, corr_aux_weight=sc["corr_aux_weight"], progress=0.75
+            )
+            assert math.isfinite(lv640) and lv640 > 0.0
+            if i == 1:
+                c_640 = dynamo_compile_count()
+        assert dynamo_compile_count() - c_640 == 0, f"Unexpected steady recompile @ 640^2 on {preset}!"
+
+        # 4. S19 hardware audit
+        ck_s19 = s19_mod.get_s19_compiled_kernels()
+        assert len(ck_s19) >= 1
+        for kname, ck in ck_s19.items():
+            md = getattr(ck, "metadata", None)
+            if md is not None:
+                assert int(getattr(md, "shared", 0)) <= 99 * 1024, f"S19 SMEM > 99 KiB on {kname}"
+            assert int(getattr(ck, "n_spills", 0)) == 0, f"S19 spills > 0 on {kname}"
+
+        # 5. Variable-aspect eager eval (`0` cache delta, `0` recompiles, `0.0` EMA restore)
+        live_snap = [p.detach().clone() for p in handle.raw_model.parameters()]
+        ev = evaluate_val_batches_eager(
+            handle, [batch_512, batch_var], ["synth"], use_ema_or_swa=True, check_cache_zero_growth=True
+        )
+        assert ev["cache_delta"] == 0 and ev["eval_recompiles"] == 0
+        for p, orig in zip(handle.raw_model.parameters(), live_snap):
+            assert torch.equal(p.detach(), orig)
+        del live_snap
+    finally:
+        s19_mod.unpatch_s19_2tap_vosloss_fast(handle.raw_model)
+        if with_gluon:
+            unpatch_trunk_gluon_opt2_fp8_hpre(handle.raw_model)
+            unpatch_trunk_gluon_sm103(handle.raw_model)
+        s18_mod.unpatch_s18_corr_loss_640_fast(handle.raw_model, restore_module_hooks=True)
+        opt_w6_mod.unpatch_opt_wave6_fused_step(handle.optimizer, zclip=handle.zclip)
+        del handle
+        torch.cuda.empty_cache()
+        gc.collect()

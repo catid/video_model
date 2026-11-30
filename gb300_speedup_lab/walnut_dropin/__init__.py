@@ -2,6 +2,13 @@
 
 Public entry points:
   - `WALNUT_PRESETS`: Canonical verified presets —
+      * Gen 9B `S19` Wave-13 Pure-Lossless + Gluon v2 / Option-2 Flagships (`fad8eae`, `79a303c`, `e4f7ebb`):
+        - `s19_pure_gen9_ddp` / `s19_pure_lossless_ddp` / `s19_pure_gen9_q1v2_cg`: the matching `s18_*` flagship +
+          `s19_2tap_vosloss_fast` (applied last, after channels-last + PS4x-W8; `640²` `-6.59 ms` fwd+bwd /
+          `-7.13 ms` GPU, `512²` `-4.1..-4.4 ms` GPU, `100%` orig `GroupNorm`, `0` added params).
+        - `s19_gen9_gluon_ddp`: `s19_pure_gen9_ddp` + `79a303c` Gluon v2 (`HOLD` lifted per `c56de53` iso-1390 proof).
+        - `s19_gen9_gluon_opt2_ddp`: + `e4f7ebb` Gluon Option-2 FP8 `h_pos` save (`1df60c4` precision gate,
+          `-1.64..-3.36 GiB` VRAM).
       * Gen 9B `S18 + Opt Wave-6` Pure-Lossless 1-Line Flagships (ALL literal 1-line post-optimizer drop-ins,
         `100%` original `GroupNorm` intact, ZERO `RMSNorm2D`, ZERO `HOLD` Gluon, `nvfp4_skip_last_n=1`, synced
         cleanly to live `1716a62` + `5f39943` `S17` + `2a665dc` `S18` + `f05faa1` `Opt Wave-6`!):
@@ -20,7 +27,7 @@ Public entry points:
           `s16_lossless_ddp` + `s17_stem_gdn2_640_fast`.
         - `s17_pure_gen9_q1v2_cg` (**#1 `1× GB300` Solo/CG Gen 9B Record**, `48ef101`):
           `s16_gen9_q1v2_cg` + `s17_stem_gdn2_640_fast` -> **`77.71 / 112.39 / 98.52 ms` (`2.076×`, beats `ult3-Q1` @ `512²`!)**.
-        - `s17_gen9_gluon_ddp` (**ON `HOLD` per `c894017`/`56a2c7b` P0 Warning #5 — DO NOT USE IN PRODUCTION**).
+        - `s17_gen9_gluon_ddp` (`HOLD` lifted: `79a303c` Gluon v2 fix + `c56de53` iso-1390 un-HOLD proof).
       * Gen 9A `S16` Flagships (`s16_gen9_full_ddp`, `s16_lossless_ddp`, `s16_gen9_dense_cg`, `s16_gen9_q1v2_cg`):
         - `s16_lossless_ddp` (**#1 `8× B300` DDP-Native Pure Lossless Gen 9**, `0` CG): live `1716a62` native
           `CrossBlock L2 + Hyena-Q3 + GDN2-W6` + Gen 9 `MXFP8-v2` + `S16` (`gen9_decoder_2tap_ic2_fast`) +

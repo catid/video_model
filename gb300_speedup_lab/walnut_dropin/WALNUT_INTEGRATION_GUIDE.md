@@ -5,10 +5,8 @@ This guide provides the exact **1-call drop-in** recipe to deploy the verified *
 > [!IMPORTANT]
 > **Full Executive Promotion Playbook:** For the complete **Gen 9 (`walnut` `8× B300`)** promotion spec (`5f39943`/`48ef101` `S17` Pure-Lossless records, `7e19b23`/`d29a69b` Gen 9 Chimera `44.20%` @ `180s` / `49.26%` @ `600s`, `dca44d8`/`5e32f47`/`82a56ea` `S16`, plus `c894017`/`56a2c7b` P0 Warning #5 `HOLD` on `4c32638`/`s17_gen9_gluon_ddp`), see [`gb300_frontier_archs/WALNUT_GEN9_PROMOTION_SPEC.md`](../../gb300_frontier_archs/WALNUT_GEN9_PROMOTION_SPEC.md). For prior Gen 8B history (`q1_arm1..4`, `1716a62` `91.73/105.8 ms`), see [`gb300_frontier_archs/WALNUT_GEN8_PROMOTION_SPEC.md`](../../gb300_frontier_archs/WALNUT_GEN8_PROMOTION_SPEC.md).
 
-> [!CAUTION]
-> **P0 HOLD NOTICE (`s17_gen9_gluon_ddp` / `4c32638` `gluon_nvfp4_hyena_sm103.py` — Verified in `c894017` `Arm 11a` & 1-Var Confirmed in `56a2c7b` `Arm 11c`):**
-> **DO NOT enable `preset="s17_gen9_gluon_ddp"` in `walnut` production yet — USE `preset="s17_pure_gen9_ddp"` (Pure-Lossless `S17` Wave-11 `5f39943`, ZERO Gluon!) instead!**
-> End-to-end `180.0s` GB300 training (`c894017` `Arm 11a` vs unconfounded `56a2c7b` `Arm 11c`) proved that under real `FP32`-master-weight compiled training, `4c32638` (`gluon_nvfp4_hyena_sm103.py`) casts `w1/w2/wq/wk/wv/wo.to(bf16)` every forward pass (`FP32 -> BF16 -> NVFP4` double-quantization + `~550 MB/step` extra copies; `blk0_H` step-0 `max_diff=0.244` vs `0.00000`), forces shared-scale QKV packing ignoring `use_packed_shared_qkv_fwd=False`, **regresses compiled `512_T8` full-step time (`+3.92 to +6.68 ms/step`)**, raises `tail20` loss **`+0.220` (`1.3129 -> 1.5325`)**, and drops Eval-v3 B4.2 (`42.33%` vs `44.20%` `Arm 8`). Use **`preset="s17_pure_gen9_ddp"`** (`5f39943` + `48ef101`, `0` Gluon!) as the #1 `8× B300` DDP flagship until the direct-`FP32` master-weight Gluon fix lands and passes `180s` convergence parity!
+> [!NOTE]
+> **`HOLD` LIFTED (`s17_gen9_gluon_ddp` / `gluon_nvfp4_hyena_sm103`):** the `c894017` / `56a2c7b` P0 Warning #5 regression (`4c32638` cast `w1/w2/wq/wk/wv/wo.to(bf16)` every forward → `FP32 -> BF16 -> NVFP4` double quantization, `+3.92..+6.68 ms/step`, `-1.86 pp` B4.2) is fixed by **`79a303c` Gluon v2** (direct `FP32 -> NVFP4` master-weight quant, `0.000000` step-0 FP32 parity, `-1.89/-2.10 ms` compiled `Arm 8`) and cleared end-to-end by the **`c56de53` iso-1390 `S18 + Gluon v2` un-HOLD proof (`44.77%` B4.2 / `45.22%` B4.3)**. The **`e4f7ebb` Gluon Option-2** FP8 `h_pos` save passed the **`1df60c4` iso-1390 precision gate** (`44.76%` B4.2 tie). New presets: `s19_gen9_gluon_ddp` and `s19_gen9_gluon_opt2_ddp` (see Option A00).
 
 > [!WARNING]
 > **Hard Empirical Laws (NEVER Violate in `walnut` Production):**
@@ -21,7 +19,19 @@ This guide provides the exact **1-call drop-in** recipe to deploy the verified *
 
 ## 1. One-Call Drop-In for `train_vos.py`
 
-### Option A0 — Gen 9B `S17 Pure-Lossless` & `S16` Flagships (`s17_pure_gen9_ddp`, `s17_pure_lossless_ddp`, `s17_pure_gen9_q1v2_cg`, `s16_*`; `s17_gen9_gluon_ddp` ON `HOLD`) — Live `1716a62`-Native 1-Line Drop-Ins!
+### Option A00 — Gen 9B `S19` Wave-13 + Gluon v2 / Option-2 Flagships (`fad8eae`, `79a303c`, `e4f7ebb`)
+
+`S19` (`s19_2tap_vosloss_fast`) is pure-lossless (`100%` orig `nn.GroupNorm`, `0` added params, exact `channels_last` DDP grad strides) and is applied by `apply_walnut_speedup_stack` as the **last** model patch (after `enable_channels_last_conv()`, `channels_last_1x1`, `ps4x_sobel_wave8`, `ic2_devos_fast_wave6`), matching the live 400M A/B order.
+
+| Preset | Stack | Measured (`1× GB300`, 400M `2tap_ptr`) | CUDAGraphs |
+| :--- | :--- | :--- | :---: |
+| **`s19_pure_gen9_ddp`** | `s18_pure_gen9_ddp` + `s19_2tap_vosloss_fast` | `640²`: fwd+bwd `137.66 -> 131.07 ms` (`-6.59`), GPU `-7.13 ms`; `512²`: GPU `-4.1..-4.4 ms` (wall clock host-bound, within noise); VRAM `-0.04..-0.06 GiB` | **0 Trunk / 0 Loss** |
+| `s19_pure_lossless_ddp` | `s18_pure_lossless_ddp` + `s19_2tap_vosloss_fast` | lossless stack, same `S19` kernels | **0 Trunk / 0 Loss** |
+| `s19_pure_gen9_q1v2_cg` | `s18_pure_gen9_q1v2_cg` + `s19_2tap_vosloss_fast` | Solo/CG | Trunk only |
+| **`s19_gen9_gluon_ddp`** | `s19_pure_gen9_ddp` + `gluon_nvfp4_hyena_sm103` (`79a303c`, applied after `S17 + S18`) | `79a303c`: `-1.89/-2.10 ms` compiled `Arm 8`; `c56de53` iso-1390 `44.77%` B4.2 | **0 Trunk / 0 Loss** |
+| `s19_gen9_gluon_opt2_ddp` | `s19_gen9_gluon_ddp` + `gluon_nvfp4_fp8_hpre_opt2` (wraps Gluon v2) | `e4f7ebb`: `-0.35..-0.56 ms`, `-1.64 GiB` Arm 8 / `-3.36 GiB` `512² T=16`; `1df60c4` `44.76%` B4.2 tie | **0 Trunk / 0 Loss** |
+
+### Option A0 — Gen 9B `S17 Pure-Lossless` & `S16` Flagships (`s17_pure_gen9_ddp`, `s17_pure_lossless_ddp`, `s17_pure_gen9_q1v2_cg`, `s16_*`, `s17_gen9_gluon_ddp`) — Live `1716a62`-Native 1-Line Drop-Ins!
 
 Synced cleanly to live `1716a62` (`b300_400m_scratch/src/second_opt/vos/` — native `Hyena-Q3`, `GDN2-W6`, `CrossBlock L2`, `2-Tap+DeVOS+IC2+PtrBank`, `PS4x`) + **`5f39943` `S17` Pure-Lossless Wave-11 (`174/174` kernels `0` spills, `SMEM <= 48 KiB`, `0.0` determinism)** with **100% original `nn.GroupNorm` intact**, **`0` `RMSNorm2D`**, **`0` broken Gluon**, **`nvfp4_skip_last_n=1`**, and **zero `nn.Parameter` mutation**:
 
@@ -34,7 +44,8 @@ Synced cleanly to live `1716a62` (`b300_400m_scratch/src/second_opt/vos/` — na
 | **`s16_lossless_ddp`** | Gen 9A `8× B300` DDP Pure Lossless | Live `1716a62` CrossBlock L2 + Gen 9 `MXFP8-v2` + `S16` + `hyena_640_wave10` + `Q2/PtrBank-W8` + `PS4x-W8` + `Q4` + `G9-S3` + `DDP BF16 ZClip` + `ShardedPowerModelEMA(k=4)` | Pure lossless `S16`: `107.00 / 134.22 / 123.34 ms` (`1.673×` @ `512²`, `0` CG) | `45.06 GiB` (`-2.00` vs S14) | **0 Trunk / 0 Loss** |
 | **`s16_gen9_dense_cg`** | Solo/CG Sub-`100 ms` Blended Dense-Query (`S14-CG + S16`) | `S14-CG + ult3-W6 + Q1 + Q4 + S16 + G9-S3` (`17/17` orig `GroupNorm`, `0` token drop!) | **`76.74 / 113.02 / 98.51 ms`** (`2.076×` blended!) | **`34.34 GiB`** | Trunk only (`0` Loss) |
 | **`s16_gen9_q1v2_cg`** | Live `1716a62` Solo/CG `Q1-v2 Hybrid skipA` (`S16`) | `native_asym_kv + Q1-v2 Hybrid (skipA) + S15b + S16 + hyena_640_wave10 + Q4 + G9-S3 + TrunkCG` | `78.99 / 114.73 / 100.44 ms` (`26.59 GiB` @ `384²`) | `34.34 GiB` | Trunk only (`0` Loss) |
-| *`s17_gen9_gluon_ddp`* | **⏸️ `HOLD` — DO NOT USE IN PRODUCTION (`c894017` + `56a2c7b` P0 Warning #5!)** | `s16_gen9_full_ddp` + `gluon_nvfp4_hyena_sm103` (`4c32638`) | **Regresses `+3.92..+6.68 ms/step`, `+0.220` `tail20` loss, & `-1.86 pp` B4.2 (`42.33%`)** under real `FP32` master weights; pending direct-`FP32` fix! | `74.97 GiB` (`Arm 11a`) | **0 Trunk / 0 Loss** |
+| *`s17_gen9_gluon_ddp`* | `8× B300` DDP Gen 9 + Gluon (`HOLD` lifted: `79a303c` fix + `c56de53` proof; prefer `s19_gen9_gluon_ddp`) | `s16_gen9_full_ddp` + `gluon_nvfp4_hyena_sm103` (`79a303c` Gluon v2) | Pre-fix `4c32638` regressed `+3.92..+6.68 ms/step`; `79a303c`: `-1.89/-2.10 ms` compiled `Arm 8` fb | — | **0 Trunk / 0 Loss** |
+
 
 ```python
 from gb300_speedup_lab.walnut_dropin import apply_walnut_speedup_stack

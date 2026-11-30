@@ -20,8 +20,12 @@ Provides production-ready drop-in integration for the verified GB300 / B300 Gen-
   * `s17_pure_gen9_q1v2_cg` (**#1 `1× GB300` Solo/CG Gen 9B `Q1-v2 Hybrid skipA` Record**, `48ef101`):
     full `s16_gen9_q1v2_cg` + `s17_stem_gdn2_640_fast` -> **`77.71 / 112.39 / 98.52 ms` (`2.076×` blended, beats
     `113.02 ms` `ult3-Q1` @ `512²`!, `26.58 / 34.34 GiB`, `0` Gluon)**,
-  * `s17_gen9_gluon_ddp` (**ON `HOLD` per `c894017`/`56a2c7b` P0 Warning #5 — DO NOT USE IN PRODUCTION** until
-    `4c32638` direct-`FP32` master-weight fix lands!): `s16_gen9_full_ddp` + `gluon_nvfp4_hyena_sm103`,
+  * `s17_gen9_gluon_ddp` (`HOLD` lifted: `79a303c` Gluon v2 direct-`FP32` master-weight fix + `c56de53` iso-1390
+    un-HOLD proof): `s16_gen9_full_ddp` + `gluon_nvfp4_hyena_sm103`,
+  * `s19_pure_gen9_ddp` / `s19_pure_lossless_ddp` / `s19_pure_gen9_q1v2_cg` (`fad8eae` `S19` Wave-13 pure-lossless
+    on top of the matching `s18_*` flagship; `640^2` `-6.59 ms` fwd+bwd / `-7.13 ms` GPU, `512^2` `-4.1..-4.4 ms` GPU),
+  * `s19_gen9_gluon_ddp` (`s19_pure_gen9_ddp` + `79a303c` Gluon v2) and `s19_gen9_gluon_opt2_ddp` (+ `e4f7ebb`
+    Gluon Option-2 FP8 `h_pos` save, `1df60c4` precision gate),
   * `s16_lossless_ddp` (`8× B300` DDP-Native Pure Lossless Gen 9A, `0` Trunk/Loss CG): live `1716a62`
     native `CrossBlock L2 + Hyena-Q3 + GDN2-W6` + Gen 9 `MXFP8-v2` + `S16` (`gen9_decoder_2tap_ic2_fast`) +
     `Q2/PtrBank-W8` + `PS4x-W8` + `Q4` (`0` Loss CG) + `OptW2/W3/W4` + `G9-S3` (`rf=32, c=8`) +
@@ -474,8 +478,9 @@ WALNUT_PRESETS: dict[str, tuple[str, ...]] = {
     )
     + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
     + ("vos_loss_q4_wave7", "trunk_cudagraph", "batched_sharded_ema", "ema_k4"),
-    # 24. [HOLD per c894017 / 56a2c7b P0 Warning #5 — DO NOT USE IN PRODUCTION until direct-FP32 fix lands!]
-    #     Stage-2 Blackwell `sm_103` Gluon (`4c32638`) over `s16_gen9_full_ddp`:
+    # 24. Stage-2 Blackwell `sm_103` Gluon over `s16_gen9_full_ddp` (`HOLD` LIFTED: the `c894017` / `56a2c7b` P0 #5
+    #     regression is fixed by `79a303c` Gluon v2 (direct-FP32 master-weight quant, `0.000000` FP32 parity) and
+    #     cleared by the `c56de53` iso-1390 un-HOLD proof; prefer `s19_gen9_gluon_ddp` for new runs):
     "s17_gen9_gluon_ddp": (
         "native_asym_kv",
         "gen9_q1_v2_hybrid",
@@ -556,6 +561,23 @@ WALNUT_PRESETS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# --- Gen 9B `S19` Wave-13 Pure-Lossless Flagships (`fad8eae`, `100%` orig GN, `0` RMSNorm2D, `0` added params) ---
+# `S19` (`P1` PromptPatchEmbed Patchify-GEMM + `P2a` zero-`c1_k1` 1x1 heads + `P2b` zero-`sm80` `edges16` 3x3 +
+# `P4` fast-erf GroupNorm(+GELU)) is applied by `apply_walnut_speedup_stack` strictly AFTER
+# `enable_channels_last_conv()` + `channels_last_1x1` + `ps4x_sobel_wave8` + `ic2_devos_fast_wave6`, i.e. in exactly
+# the order verified by the live 400M A/B (`640^2`: `-6.59 ms` fwd+bwd pipe / `-7.13 ms` GPU; `512^2`: `-4.1..-4.4 ms` GPU).
+# 31-33. `S18` flagships + `S19`:
+WALNUT_PRESETS["s19_pure_gen9_ddp"] = WALNUT_PRESETS["s18_pure_gen9_ddp"] + ("s19_2tap_vosloss_fast",)
+WALNUT_PRESETS["s19_pure_lossless_ddp"] = WALNUT_PRESETS["s18_pure_lossless_ddp"] + ("s19_2tap_vosloss_fast",)
+WALNUT_PRESETS["s19_pure_gen9_q1v2_cg"] = WALNUT_PRESETS["s18_pure_gen9_q1v2_cg"] + ("s19_2tap_vosloss_fast",)
+# 34. `79a303c` fixed Stage-2 Blackwell `sm_103` Gluon v2 over `s19_pure_gen9_ddp` (HOLD LIFTED: `79a303c` direct-FP32
+#     master-weight fix + `c56de53` iso-1390 `S18 + Gluon v2` un-HOLD proof, `44.77%` B4.2 / `45.22%` B4.3). Gluon is
+#     applied AFTER `S17 + S18` so `512^2` uses Gluon `tcgen05` while `640^2` delegates to `S17`.
+WALNUT_PRESETS["s19_gen9_gluon_ddp"] = WALNUT_PRESETS["s19_pure_gen9_ddp"] + ("gluon_nvfp4_hyena_sm103",)
+# 35. + `e4f7ebb` Gluon Option-2 FP8 E4M3 `max(h_pre, 0)` save (wraps Gluon v2; `1df60c4` iso-1390 precision gate:
+#     `44.76%` B4.2 tie; `-1.64 GiB` Arm 8 / `-3.36 GiB` `512^2 T=16` VRAM, `-0.35..-0.56 ms` compiled).
+WALNUT_PRESETS["s19_gen9_gluon_opt2_ddp"] = WALNUT_PRESETS["s19_gen9_gluon_ddp"] + ("gluon_nvfp4_fp8_hpre_opt2",)
+
 
 def _unwrap_model(model: nn.Module) -> nn.Module:
     cur: nn.Module = model
@@ -618,13 +640,27 @@ def resolve_preset_features(
             raise ValueError(
                 "Cannot combine 'gen9_mxfp8_v2' and 'gen9_q1_v2_hybrid' (choose one Gen 9 trunk precision mode)!"
             )
-        if ("gen9_mxfp8_v2" in out or "gen9_q1_v2_hybrid" in out or "gluon_nvfp4_hyena_sm103" in out):
+        if (
+            "gen9_mxfp8_v2" in out
+            or "gen9_q1_v2_hybrid" in out
+            or "gluon_nvfp4_hyena_sm103" in out
+            or "gluon_nvfp4_fp8_hpre_opt2" in out
+        ):
             bad_legacy = [f for f in _GEN9_LEGACY_TRUNK_CONFLICTS if f in out]
             if bad_legacy:
                 raise ValueError(
-                    "Cannot mix Gen 9 native/Gluon trunk ('gen9_mxfp8_v2'/'gen9_q1_v2_hybrid'/'gluon_nvfp4_hyena_sm103') "
-                    f"with legacy trunk patches: {bad_legacy}"
+                    "Cannot mix Gen 9 native/Gluon trunk ('gen9_mxfp8_v2'/'gen9_q1_v2_hybrid'/'gluon_nvfp4_hyena_sm103'/"
+                    f"'gluon_nvfp4_fp8_hpre_opt2') with legacy trunk patches: {bad_legacy}"
                 )
+        if "gluon_nvfp4_fp8_hpre_opt2" in out and "gluon_nvfp4_hyena_sm103" not in out:
+            # `1df60c4` precision gate validated Option-2 ONLY as a wrapper over `79a303c` Gluon v2.
+            raise ValueError(
+                "'gluon_nvfp4_fp8_hpre_opt2' requires 'gluon_nvfp4_hyena_sm103' (Option-2 wraps 79a303c Gluon v2)!"
+            )
+        if "s19_2tap_vosloss_fast" in out and "rmsnorm2d_stem_decoder" in out:
+            raise ValueError(
+                "Cannot combine 's19_2tap_vosloss_fast' (lossless GroupNorm) and 'rmsnorm2d_stem_decoder'!"
+            )
         loss_kernels = [
             f for f in ("vos_loss_wave3", "vos_loss_q4_wave7", "vos_loss_gen9_v2") if f in out
         ]
@@ -1504,6 +1540,12 @@ def apply_walnut_pre_opt_stack(
     ctx.meta["has_native_ptr_dist_bank"] = _model_has_ptr_dist_bank(raw)
 
     reapply_gluon_after_w10 = ("hyena_640_wave10" in pending) and ("gluon_nvfp4_hyena_sm103" in already)
+    # Option-2 wraps Gluon v2's `_apply_norm2_mlp_pair`, so it must be peeled off first and re-wrapped after.
+    reapply_opt2_after_w10 = reapply_gluon_after_w10 and ("gluon_nvfp4_fp8_hpre_opt2" in already)
+    if reapply_opt2_after_w10:
+        from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_fp8_hpre_opt2 import unpatch_trunk_gluon_opt2_fp8_hpre
+
+        unpatch_trunk_gluon_opt2_fp8_hpre(raw)
     if reapply_gluon_after_w10:
         from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_hyena_sm103 import unpatch_trunk_gluon_sm103
 
@@ -1521,10 +1563,14 @@ def apply_walnut_pre_opt_stack(
         "s17_stem_gdn2_640_fast",
         "s18_corr_loss_640_fast",
         "gluon_nvfp4_hyena_sm103",
+        "gluon_nvfp4_fp8_hpre_opt2",
         "wave7_l2_crossblock",
         "wave7_q1_nvfp4_qkv",
     ):
-        if f not in pending and not (f == "gluon_nvfp4_hyena_sm103" and reapply_gluon_after_w10):
+        if f not in pending and not (
+            (f == "gluon_nvfp4_hyena_sm103" and reapply_gluon_after_w10)
+            or (f == "gluon_nvfp4_fp8_hpre_opt2" and reapply_opt2_after_w10)
+        ):
             continue
         if f == "ptr_distractor_mfbank_wave8":
             from gb300_speedup_lab.loss_corr.ptr_distractor_mfbank_wave8 import (
@@ -1881,6 +1927,19 @@ def apply_walnut_speedup_stack(
             "patched_iter_corr_2pass": int(getattr(rep_ic2, "patched_iter_corr_2pass", 0)),
             "patched_ps4x_zero_cat": int(getattr(rep_ic2, "patched_ps4x_zero_cat", 0)),
         }
+    # Stage 4a (last model patch): `S19` Wave-13 pure-lossless, strictly AFTER `enable_channels_last_conv()`,
+    # `channels_last_1x1`, `ps4x_sobel_wave8` & `ic2_devos_fast_wave6` (the exact order of the live 400M A/B).
+    # Idempotent: metadata is recorded once, repeat calls are no-ops.
+    if "s19_2tap_vosloss_fast" in feat_list:
+        if not getattr(raw, "_walnut_s19_applied", False):
+            apply_stage(
+                "post_fp8_pre_partition",
+                SpeedupContext(enabled=["s19_2tap_vosloss_fast"], model=raw, meta=ctx.meta),
+            )
+            raw._walnut_s19_applied = True  # type: ignore[attr-defined]
+            raw._walnut_s19_meta = dict(ctx.meta["s19_2tap_vosloss_fast"])  # type: ignore[attr-defined]
+        else:
+            ctx.meta["s19_2tap_vosloss_fast"] = dict(getattr(raw, "_walnut_s19_meta", {}))
 
     # Stage 4b: optimizer, zclip, optional fused_vos_loss_v2 (guard None components cleanly!)
     if ctx.optimizer is None:
