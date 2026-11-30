@@ -4,7 +4,8 @@
 # SAM-2.1 Learned MemQualityHead (`pred_iou`, `pred_occ`, `disc_s16_feats`, quality-gated writes) + UncIterCorr2Pass.
 # Exact 0.00e+00 Step-0 warm-startable from vid_hgha_{mfcorr16,discmf,objptr}_128m!
 # Measured on acorn (2x RTX PRO 6000 Server Ed, T=8, K=3, Muon+conv1x1, Regional Compile):
-#   (Pending post-Round-16 acorn Wave-17 GPU verification & 2G DDP benchmark)
+#   384x640 bs=4x1: 1158.3ms (6.91 c/s, 68.53G, recomp=0) | 448x768 bs=2x1: 941.1ms (4.25 c/s, 51.27G)
+#   512x896 bs=1x4: 3068.4ms (2.61 c/s, 39.01G) | Stream: 24.01/23.34/10.53 (K=20)/6.89 FPS (1080p, 5.70G)
 
 base_config: base_distill.yaml
 

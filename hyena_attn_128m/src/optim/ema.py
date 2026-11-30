@@ -433,6 +433,19 @@ def fast_distill_ema_with_swa85_configs(storage_dtype: str = "fp32") -> List[EMA
     ]
 
 
+def hexa_swa_ema_configs(storage_dtype: str = "fp32") -> List[EMAConfig]:
+    """Wave-18 extended SWA + Power-EMA suite (`fast_multi_swa85` + `power_s010` + `swa_75`) for 75m–90m runs."""
+    return [
+        EMAConfig(name="power_s010", mode="power", sigma_rel=0.010, storage_dtype=storage_dtype),
+        EMAConfig(name="power_s015", mode="power", sigma_rel=0.015, storage_dtype=storage_dtype),
+        EMAConfig(name="power_s02", mode="power", sigma_rel=0.02, storage_dtype=storage_dtype),
+        EMAConfig(name="power_s03", mode="power", sigma_rel=0.03, storage_dtype=storage_dtype),
+        EMAConfig(name="swa_75", mode="swa_stage2", start_frac=0.75, storage_dtype=storage_dtype),
+        EMAConfig(name="swa_85", mode="swa_stage2", start_frac=0.85, storage_dtype=storage_dtype),
+        EMAConfig(name="swa_90", mode="swa_stage2", start_frac=0.90, storage_dtype=storage_dtype),
+    ]
+
+
 def build_multi_ema_from_config(
     model: nn.Module,
     ema_cfg: Optional[Mapping[str, Any]],

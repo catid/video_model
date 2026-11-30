@@ -178,6 +178,12 @@ class BaseDistillVOS(nn.Module):
             self.clear_static_filter_cache()
         return super().train(mode)
 
+    def set_train_fifo_size(self, train_fifo_size: int) -> None:
+        """Optionally cap visible spatial FIFO slots during `self.training` (`0` = disabled/legacy)."""
+        prop = getattr(self, "propagator", None)
+        if prop is not None and hasattr(prop, "train_fifo_size"):
+            prop.train_fifo_size = max(int(train_fifo_size), 0)
+
     @torch.no_grad()
     def predict_video(
         self,

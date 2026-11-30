@@ -9,6 +9,7 @@ from src.optim.ema import (
     fast_distill_ema_configs,
     fast_distill_ema_with_swa85_configs,
     fast_distill_ema_with_swa_configs,
+    hexa_swa_ema_configs,
     power_ema_gamma_from_sigma,
     power_ema_sigma_from_gamma,
 )
@@ -49,6 +50,7 @@ __all__ = [
     "fast_distill_ema_configs",
     "fast_distill_ema_with_swa_configs",
     "fast_distill_ema_with_swa85_configs",
+    "hexa_swa_ema_configs",
     "build_multi_ema_from_config",
     "assign_videos_lpt",
     "decode_hflip_tta_streaming",

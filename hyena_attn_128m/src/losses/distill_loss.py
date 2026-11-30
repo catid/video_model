@@ -218,6 +218,8 @@ _OPTIONAL_HEAD_KEYS: Tuple[str, ...] = _PASS1_LOGIT_KEYS + (
     "pred_iou",
     "pred_occ",
     "disc_s16_feats",
+    "multimask_logits",
+    "multimask_iou",
 )
 
 
@@ -301,6 +303,9 @@ class HardVOSLoss(nn.Module):
         distractor_margin_weight: float = 0.0,
         distractor_margin: float = 0.25,
         distractor_topk: int = 32,
+        multimask_oracle_weight: float = 0.0,
+        multimask_iou_weight: float = 0.5,
+        multimask_iou_beta: float = 0.1,
     ) -> None:
         super().__init__()
         if float(empty_max_logit_weight) < 0.0:
@@ -349,6 +354,18 @@ class HardVOSLoss(nn.Module):
             raise ValueError(f"distractor_margin must be > 0.0, got {distractor_margin}")
         if int(distractor_topk) < 1:
             raise ValueError(f"distractor_topk must be >= 1, got {distractor_topk}")
+        if float(multimask_oracle_weight) < 0.0:
+            raise ValueError(
+                f"multimask_oracle_weight must be >= 0.0, got {multimask_oracle_weight}"
+            )
+        if float(multimask_iou_weight) < 0.0:
+            raise ValueError(
+                f"multimask_iou_weight must be >= 0.0, got {multimask_iou_weight}"
+            )
+        if float(multimask_iou_beta) <= 0.0:
+            raise ValueError(
+                f"multimask_iou_beta must be > 0.0, got {multimask_iou_beta}"
+            )
         self.ce_weight = float(ce_weight)
         self.dice_weight = float(dice_weight)
         self.bce_weight = float(bce_weight)
@@ -372,6 +389,9 @@ class HardVOSLoss(nn.Module):
         self.distractor_margin_weight = float(distractor_margin_weight)
         self.distractor_margin = float(distractor_margin)
         self.distractor_topk = int(distractor_topk)
+        self.multimask_oracle_weight = float(multimask_oracle_weight)
+        self.multimask_iou_weight = float(multimask_iou_weight)
+        self.multimask_iou_beta = float(multimask_iou_beta)
 
         self.ce_loss = BootstrappedCrossEntropyLoss(top_p=bootstrapped_top_p)
         self.dice_loss = SoftDiceLoss(smooth=1.0)
@@ -444,6 +464,8 @@ class HardVOSLoss(nn.Module):
                 "loss_iou": zero.detach(),
                 "loss_occ": zero.detach(),
                 "loss_dist": zero.detach(),
+                "loss_multimask": zero.detach(),
+                "loss_multimask_iou": zero.detach(),
                 "top_p": torch.tensor(top_p, device=device),
             }
 
@@ -476,6 +498,7 @@ class HardVOSLoss(nn.Module):
             or self.iou_head_weight > 0.0
             or self.occ_head_weight > 0.0
             or self.distractor_margin_weight > 0.0
+            or self.multimask_oracle_weight > 0.0
         )
         if need_area_stats:
             valid_pix_count = vp_f.sum(dim=(-2, -1))  # [N_sup, 1]
@@ -815,6 +838,76 @@ class HardVOSLoss(nn.Module):
                 dist_valid = vm * is_vis_obj.float() * has_fg_16 * has_bg_16
                 loss_dist = (margin_viol * dist_valid).sum() / dist_valid.sum().clamp_min(1.0)
 
+        # 4f. Opt-in Wave-18 SAM-2.1 Multi-Mask Oracle Loss (`multimask_logits [B,T,K,M,Hm,Wm]` + `multimask_iou [B,T,K,M]`)
+        loss_multimask = obj_logits.sum() * 0.0
+        loss_mm_iou = obj_logits.sum() * 0.0
+        if self.multimask_oracle_weight > 0.0:
+            mm_logits_raw = outputs.get("multimask_logits")
+            if mm_logits_raw is not None:
+                if (
+                    mm_logits_raw.ndim != 6
+                    or mm_logits_raw.shape[:3] != (b, t, k)
+                    or mm_logits_raw.shape[3] < 1
+                ):
+                    raise ValueError(
+                        f"Expected 6D multimask_logits [B, T, K, M>=1, Hm, Wm] matching {(b, t, k)}, "
+                        f"got {tuple(mm_logits_raw.shape)}"
+                    )
+                used_opt_keys.add("multimask_logits")
+                _, _, _, m_cnt, hm, wm = mm_logits_raw.shape
+                mm_flat = mm_logits_raw.float().reshape(b * t, k, m_cnt, hm, wm)[bt_mask].clamp(-30.0, 30.0)
+                with torch.no_grad():
+                    _, y_bin_m, vp_m = _downsample_gt_tiny_safe(
+                        target_bin=target_bin,
+                        vp_f=vp_f,
+                        is_vis_obj=is_vis_obj,
+                        size_hw=(hm, wm),
+                    )
+                vp_m_f = vp_m.float().unsqueeze(2)  # [N_sup, 1, 1, Hm, Wm]
+                y_m = y_bin_m.unsqueeze(2)          # [N_sup, K, 1, Hm, Wm]
+
+                bce_m = F.binary_cross_entropy_with_logits(
+                    mm_flat, y_m.expand_as(mm_flat), reduction="none"
+                )
+                bce_per = (bce_m * vp_m_f).sum(dim=(-2, -1)) / vp_m_f.sum(dim=(-2, -1)).clamp_min(1.0)
+                prob_m = torch.sigmoid(mm_flat) * vp_m_f
+                y_mv = y_m * vp_m_f
+                inter_soft = (prob_m * y_mv).sum(dim=(-2, -1))
+                denom_soft = prob_m.sum(dim=(-2, -1)) + y_mv.sum(dim=(-2, -1))
+                dice_per = 1.0 - (2.0 * inter_soft + 1.0) / (denom_soft + 1.0)
+                mask_loss_m = 0.5 * bce_per + 0.5 * dice_per  # [N_sup, K, M]
+
+                has_vp_m = (vp_m_f.squeeze(2).sum(dim=(-2, -1)) >= 1.0).float()  # [N_sup, 1]
+                vis_f = is_vis_obj.float()
+                mm_valid = vm * has_vp_m
+                wta_loss = mask_loss_m.min(dim=-1).values      # Winner-Takes-All across M candidates on visible slots
+                empty_loss = mask_loss_m.mean(dim=-1)          # Keep ALL M heads empty on occluded slots
+                per_slot_mm = vis_f * wta_loss + (1.0 - vis_f) * empty_loss
+                loss_mm_mask = (per_slot_mm * mm_valid).sum() / mm_valid.sum().clamp_min(1.0)
+
+                mm_iou_raw = outputs.get("multimask_iou")
+                if mm_iou_raw is not None and self.multimask_iou_weight > 0.0:
+                    if tuple(mm_iou_raw.shape) != (b, t, k, m_cnt):
+                        raise ValueError(
+                            f"Expected multimask_iou shape {(b, t, k, m_cnt)}, got {tuple(mm_iou_raw.shape)}"
+                        )
+                    used_opt_keys.add("multimask_iou")
+                    mm_iou_flat = mm_iou_raw.float().reshape(b * t, k, m_cnt)[bt_mask].clamp(0.0, 1.0)
+                    with torch.no_grad():
+                        pred_bin_m = (mm_flat.detach() > 0.0).float() * vp_m_f
+                        inter_m = (pred_bin_m * y_mv).sum(dim=(-2, -1))
+                        union_m = (pred_bin_m + y_mv - pred_bin_m * y_mv).sum(dim=(-2, -1)).clamp_min(1.0)
+                        gt_mm_iou = (inter_m / union_m).clamp(0.0, 1.0)
+                    mm_iou_valid = (vm * vis_f * has_vp_m).unsqueeze(-1)  # [N_sup, K, 1]
+                    mm_iou_err = F.smooth_l1_loss(
+                        mm_iou_flat, gt_mm_iou, beta=self.multimask_iou_beta, reduction="none"
+                    )
+                    loss_mm_iou = (mm_iou_err * mm_iou_valid).sum() / (
+                        mm_iou_valid.sum() * float(m_cnt)
+                    ).clamp_min(1.0)
+
+                loss_multimask = loss_mm_mask + self.multimask_iou_weight * loss_mm_iou
+
         total = (
             self.ce_weight * loss_ce
             + self.dice_weight * loss_dice
@@ -826,8 +919,9 @@ class HardVOSLoss(nn.Module):
             + self.iou_head_weight * loss_iou
             + self.occ_head_weight * loss_occ
             + self.distractor_margin_weight * loss_dist
+            + self.multimask_oracle_weight * loss_multimask
         )
-        # DDP(static_graph=True) safety: zero-touch any unused optional Wave-15/17 head outputs
+        # DDP(static_graph=True) safety: zero-touch any unused optional Wave-15/17/18 head outputs
         for opt_k in _OPTIONAL_HEAD_KEYS:
             if opt_k not in used_opt_keys:
                 opt_v = outputs.get(opt_k)
@@ -846,6 +940,8 @@ class HardVOSLoss(nn.Module):
             "loss_iou": loss_iou.detach(),
             "loss_occ": loss_occ.detach(),
             "loss_dist": loss_dist.detach(),
+            "loss_multimask": loss_multimask.detach(),
+            "loss_multimask_iou": loss_mm_iou.detach(),
             "top_p": torch.tensor(top_p, device=device),
         }
 
@@ -1451,6 +1547,9 @@ class DistillVOSLoss(nn.Module):
         distractor_margin_weight: float = 0.0,
         distractor_margin: float = 0.25,
         distractor_topk: int = 32,
+        multimask_oracle_weight: float = 0.0,
+        multimask_iou_weight: float = 0.5,
+        multimask_iou_beta: float = 0.1,
         # Feature KD weights & schedule
         feat_weight: float = 1.0,
         feat_schedule: str = "cosine",
@@ -1510,6 +1609,15 @@ class DistillVOSLoss(nn.Module):
         mem_stage_use_scene_mem_feat: bool = True,
         mem_stage_affinity_weight: Optional[float] = None,
         mem_stage_aux_feat_weight: Optional[float] = None,
+        # Optional Wave-18 Born-Again / Cross-Family Frozen-Champion Logit Self-Distillation
+        self_kd_logit_weight: float = 0.0,
+        self_kd_temperature: float = 2.0,
+        self_kd_binary_weight: float = 1.0,
+        self_kd_multiclass_weight: float = 0.5,
+        self_kd_boundary_alpha: float = 1.0,
+        self_kd_boundary_kernel: int = 3,
+        self_kd_schedule: str = "constant",
+        self_kd_min_ratio: float = 0.0,
     ) -> None:
         super().__init__()
         if not (0.0 <= stage1_frac < 1.0):
@@ -1558,12 +1666,18 @@ class DistillVOSLoss(nn.Module):
         self.mem_stage_teacher_s8_weight = (
             None if mem_stage_teacher_s8_weight is None else float(mem_stage_teacher_s8_weight)
         )
+        if float(self_kd_logit_weight) < 0.0:
+            raise ValueError(f"self_kd_logit_weight must be >= 0.0, got {self_kd_logit_weight}")
+        self.self_kd_logit_weight = float(self_kd_logit_weight)
+        self.self_kd_schedule = str(self_kd_schedule).lower()
+        self.self_kd_min_ratio = float(self_kd_min_ratio)
 
         for sched_name, sched_val in (
             ("feat_schedule", self.feat_schedule),
             ("logit_schedule", self.logit_schedule),
             ("aux_feat_schedule", self.aux_feat_schedule),
             ("teacher_s8_schedule", self.teacher_s8_schedule),
+            ("self_kd_schedule", self.self_kd_schedule),
         ):
             if sched_val not in ("cosine", "linear", "constant"):
                 raise ValueError(f"Unsupported {sched_name}={sched_val!r}; expected 'cosine', 'linear', or 'constant'")
@@ -1614,6 +1728,9 @@ class DistillVOSLoss(nn.Module):
             distractor_margin_weight=distractor_margin_weight,
             distractor_margin=distractor_margin,
             distractor_topk=distractor_topk,
+            multimask_oracle_weight=multimask_oracle_weight,
+            multimask_iou_weight=multimask_iou_weight,
+            multimask_iou_beta=multimask_iou_beta,
         )
         self.feature_kd = MultiScaleFeatureKDLoss(
             scale_weights=feat_scale_weights,
@@ -1653,6 +1770,13 @@ class DistillVOSLoss(nn.Module):
             multiclass_weight=logit_multiclass_weight,
             boundary_alpha=logit_boundary_alpha,
             boundary_kernel=logit_boundary_kernel,
+        )
+        self.self_kd_logit_loss = MaskLogitKDLoss(
+            temperature=self_kd_temperature,
+            binary_weight=self_kd_binary_weight,
+            multiclass_weight=self_kd_multiclass_weight,
+            boundary_alpha=self_kd_boundary_alpha,
+            boundary_kernel=self_kd_boundary_kernel,
         )
         self.affinity_kd = SpatialAffinityKDLoss(
             mode=affinity_mode,
@@ -1700,6 +1824,7 @@ class DistillVOSLoss(nn.Module):
                 "w_aux_feat": 0.0,
                 "w_aux_affinity": 0.0,
                 "w_s8_feat": 0.0,
+                "w_self_kd_logit": 0.0,
                 "use_scene_mem_feat": False,
                 "teacher_features_only": True,
                 "teacher_active": False,
@@ -1712,6 +1837,7 @@ class DistillVOSLoss(nn.Module):
             feat_mult = self._schedule_mult(kd_prog, self.feat_schedule, self.feat_min_ratio)
             aux_feat_mult = self._schedule_mult(kd_prog, self.aux_feat_schedule, self.aux_feat_min_ratio)
             s8_mult = self._schedule_mult(kd_prog, self.teacher_s8_schedule, self.teacher_s8_min_ratio)
+            self_kd_mult = self._schedule_mult(kd_prog, self.self_kd_schedule, self.self_kd_min_ratio)
 
             if p < self.stage_mem_start:
                 return {
@@ -1723,6 +1849,7 @@ class DistillVOSLoss(nn.Module):
                     "w_aux_feat": self.aux_feat_weight * aux_feat_mult,
                     "w_aux_affinity": self.aux_affinity_weight,
                     "w_s8_feat": self.teacher_s8_weight * s8_mult,
+                    "w_self_kd_logit": self.self_kd_logit_weight * self_kd_mult,
                     "use_scene_mem_feat": False,
                     "teacher_features_only": True,
                     "teacher_active": True,
@@ -1750,6 +1877,7 @@ class DistillVOSLoss(nn.Module):
                 "w_aux_feat": base_mem_aux * aux_feat_mult,
                 "w_aux_affinity": self.aux_affinity_weight,
                 "w_s8_feat": base_mem_s8 * s8_mult,
+                "w_self_kd_logit": self.self_kd_logit_weight * self_kd_mult,
                 "use_scene_mem_feat": self.mem_stage_use_scene_mem_feat,
                 "teacher_features_only": False,
                 "teacher_active": True,
@@ -1766,6 +1894,7 @@ class DistillVOSLoss(nn.Module):
                 "w_aux_feat": self.stage1_aux_feat_weight,
                 "w_aux_affinity": self.aux_affinity_weight,
                 "w_s8_feat": self.stage1_teacher_s8_weight,
+                "w_self_kd_logit": self.self_kd_logit_weight,
                 "use_scene_mem_feat": (self.teacher_feat16_key == "scene_mem_feat_16"),
                 "teacher_features_only": (
                     self.stage1_logit_weight <= 0.0 and self.teacher_feat16_key == "feat_16"
@@ -1780,6 +1909,7 @@ class DistillVOSLoss(nn.Module):
         logit_mult = self._schedule_mult(kd_prog, self.logit_schedule, self.logit_min_ratio)
         aux_feat_mult = self._schedule_mult(kd_prog, self.aux_feat_schedule, self.aux_feat_min_ratio)
         s8_mult = self._schedule_mult(kd_prog, self.teacher_s8_schedule, self.teacher_s8_min_ratio)
+        self_kd_mult = self._schedule_mult(kd_prog, self.self_kd_schedule, self.self_kd_min_ratio)
 
         if self.stage1_frac > 0.0:
             active_stage = 2
@@ -1798,6 +1928,7 @@ class DistillVOSLoss(nn.Module):
             "w_aux_feat": self.aux_feat_weight * aux_feat_mult,
             "w_aux_affinity": self.aux_affinity_weight,
             "w_s8_feat": self.teacher_s8_weight * s8_mult,
+            "w_self_kd_logit": self.self_kd_logit_weight * self_kd_mult,
             "use_scene_mem_feat": (self.teacher_feat16_key == "scene_mem_feat_16"),
             "teacher_features_only": (w_logit_now <= 0.0 and self.teacher_feat16_key == "feat_16"),
             "teacher_active": True,
@@ -1828,6 +1959,7 @@ class DistillVOSLoss(nn.Module):
         aux_teacher_outputs: Optional[Mapping[str, torch.Tensor]] = None,
         projected_aux_feats: Optional[Mapping[str, torch.Tensor]] = None,
         projected_s8_feats: Optional[Mapping[str, torch.Tensor]] = None,
+        self_kd_teacher_outputs: Optional[Mapping[str, torch.Tensor]] = None,
     ) -> Dict[str, torch.Tensor]:
         """Compute total video distillation loss and full metric breakdown."""
         st = self.current_stage_state(progress)
@@ -1839,6 +1971,7 @@ class DistillVOSLoss(nn.Module):
         w_aux_feat = float(st["w_aux_feat"])
         w_aux_aff = float(st["w_aux_affinity"])
         w_s8_feat = float(st.get("w_s8_feat", 0.0))
+        w_self_kd_logit = float(st.get("w_self_kd_logit", 0.0))
         use_scene_mem_feat = bool(st["use_scene_mem_feat"])
 
         # Pick a live tensor for zero initialization & device
@@ -1871,6 +2004,8 @@ class DistillVOSLoss(nn.Module):
             "loss_iou": zero.detach(),
             "loss_occ": zero.detach(),
             "loss_dist": zero.detach(),
+            "loss_multimask": zero.detach(),
+            "loss_multimask_iou": zero.detach(),
             "loss_feat": zero.detach(),
             "loss_aux_feat": zero.detach(),
             "loss_s8_feat": zero.detach(),
@@ -1878,12 +2013,14 @@ class DistillVOSLoss(nn.Module):
             "loss_logit_kd": zero.detach(),
             "loss_logit_bin": zero.detach(),
             "loss_logit_mc": zero.detach(),
+            "loss_self_kd": zero.detach(),
             "loss_affinity": zero.detach(),
             "w_gt": torch.tensor(w_gt, device=device),
             "w_feat": torch.tensor(w_feat, device=device),
             "w_aux_feat": torch.tensor(w_aux_feat, device=device),
             "w_s8_feat": torch.tensor(w_s8_feat, device=device),
             "w_logit": torch.tensor(w_logit, device=device),
+            "w_self_kd_logit": torch.tensor(w_self_kd_logit, device=device),
             "w_affinity": torch.tensor(w_aff, device=device),
             "stage": torch.tensor(stage, device=device, dtype=torch.int64),
         }
@@ -1913,6 +2050,8 @@ class DistillVOSLoss(nn.Module):
             out["loss_iou"] = gt_res["loss_iou"]
             out["loss_occ"] = gt_res["loss_occ"]
             out["loss_dist"] = gt_res["loss_dist"]
+            out["loss_multimask"] = gt_res["loss_multimask"]
+            out["loss_multimask_iou"] = gt_res["loss_multimask_iou"]
             out["top_p"] = gt_res["top_p"]
         else:
             # DDP(static_graph=True) safety when HardVOSLoss is skipped (backbone_only_mode or w_gt == 0)
@@ -2041,6 +2180,30 @@ class DistillVOSLoss(nn.Module):
             out["loss_logit_kd"] = lkd_res["loss_logit_kd"].detach()
             out["loss_logit_bin"] = lkd_res["loss_logit_bin"]
             out["loss_logit_mc"] = lkd_res["loss_logit_mc"]
+
+        # 3b. Optional Wave-18 Born-Again / Cross-Family Frozen-Champion Logit Self-Distillation
+        self_kd_mask_logits: Optional[torch.Tensor] = None
+        if self_kd_teacher_outputs is not None:
+            self_kd_mask_logits = self_kd_teacher_outputs.get("obj_logits")
+            if self_kd_mask_logits is None:
+                self_kd_mask_logits = self_kd_teacher_outputs.get("mask_logits")
+        if (
+            not backbone_only_mode
+            and self_kd_mask_logits is not None
+            and w_self_kd_logit > 0.0
+            and "obj_logits" in student_outputs
+        ):
+            if has_prompt is None:
+                raise ValueError("has_prompt is required for leak-free Self-KD MaskLogitKDLoss")
+            skd_res = self.self_kd_logit_loss(
+                student_obj_logits=student_outputs["obj_logits"],
+                teacher_obj_logits=self_kd_mask_logits,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                target_masks=target_masks,
+            )
+            total = total + w_self_kd_logit * skd_res["loss_logit_kd"]
+            out["loss_self_kd"] = skd_res["loss_logit_kd"].detach()
 
         # 4. Spatial / Spatio-Temporal Affinity KD (native student features vs primary & optional aux teacher)
         aff_total_logged = zero.detach()

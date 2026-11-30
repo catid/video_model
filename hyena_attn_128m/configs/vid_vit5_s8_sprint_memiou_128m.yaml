@@ -4,7 +4,8 @@
 # (`pred_iou`, `pred_occ`, `disc_s16_feats`, quality-gated memory writes) + UncIterCorr2PassMaskDecoder.
 # Exact 0.00e+00 Step-0 warm-startable from vid_vit5_s8_sprint_{mfcorr16,discmf,objptr}_128m!
 # Measured on acorn (2x RTX PRO 6000 Server Ed, T=8, K=3, Muon+conv1x1, Regional Compile):
-#   (Pending post-Round-16 acorn Wave-17 GPU verification & 2G DDP benchmark)
+#   384x640 bs=4x1: 1001.8ms (7.99 c/s, 65.99G, recomp=0) | 448x768 bs=2x1: 859.2ms (4.66 c/s, 48.49G)
+#   512x896 bs=1x4: 2991.7ms (2.67 c/s, 35.26G) | Stream: 24.11/23.85/10.54 (K=20)/7.27 FPS (1080p, 4.81G)
 
 base_config: base_distill.yaml
 

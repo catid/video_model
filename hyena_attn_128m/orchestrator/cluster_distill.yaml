@@ -305,6 +305,13 @@ architectures:
   vid_hgha_memiou_128m:
     family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + DiscMF + ObjPtr + ObjCross + MemQualityHead(4-bank)"
     target_params_m: 128.0
+  # Wave-18 ~128M SAM-2.1 3-Mask Ambiguity Head & 20-Block SPRINT-Deep (+ train_fifo_size) Architectures (#508/#509).
+  vid_vit5_s8_sprint_multimask_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A (AsymKV) + DiscMF + ObjPtr + ObjCross + MemQualityHead + 3-Mask WTA"
+    target_params_m: 128.0
+  vid_vit5_s8_sprint_deep_memiou_128m:
+    family: "Native s4+s8 HyenaND + 20-Block SPRINT-Deep (D=640, 5x H-G-A-A AsymKV) + DiscMF + ObjPtr + MemQualityHead"
+    target_params_m: 128.0
 
 # Optional built-in wave templates (external wave manifests can also be passed via --manifest).
 waves: {}

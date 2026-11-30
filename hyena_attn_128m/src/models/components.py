@@ -926,6 +926,219 @@ class UncIterCorr2PassMaskDecoder(IterCorr2PassMaskDecoder):
         return logits_full, aux8
 
 
+class MultiMaskUncIterCorr2PassMaskDecoder(UncIterCorr2PassMaskDecoder):
+    """Wave-18 SAM-2.1 3-Mask Ambiguity Head (`M=3`: whole/primary, fine/part, context/broad).
+
+    Subclasses `UncIterCorr2PassMaskDecoder` directly (`0` duplicate keys, `+0.037M` params, `0B` state,
+    original `GroupNorm` intact — ZERO `RMSNorm2D`, `0` graph breaks).
+    `m=0` is exact parent `logits_4` (`0.00e+00` Step-0 warm-start when paired with zero-init `mm_select_gate`),
+    while `m=1,2` add learned residual offsets with small asymmetric `[-0.25, +0.25]` bias init so Winner-Takes-All
+    Oracle Loss specializes fine/whole/context candidates from Step 1.
+    """
+
+    supports_multimask: bool = True
+    num_multimasks: int = 3
+
+    def __init__(
+        self,
+        mem_dim: int = 256,
+        p8_dim: int = 256,
+        p4_dim: int = 128,
+        proto8_dim: int = 64,
+        proto4_dim: int = 48,
+        unc_dim: int = 32,
+        mm_dim: int = 32,
+    ) -> None:
+        super().__init__(
+            mem_dim=mem_dim,
+            p8_dim=p8_dim,
+            p4_dim=p4_dim,
+            proto8_dim=proto8_dim,
+            proto4_dim=proto4_dim,
+            unc_dim=unc_dim,
+        )
+        self.mm_dim = int(mm_dim)
+        self.mm_branch_4 = nn.Sequential(
+            nn.Conv2d(64 + self.unc_dim + 1, self.mm_dim, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(self.mm_dim), self.mm_dim),
+            nn.GELU(),
+            nn.Conv2d(self.mm_dim, self.mm_dim, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(self.mm_dim), self.mm_dim),
+            nn.GELU(),
+        )
+        self.mm_delta_head = nn.Conv2d(self.mm_dim, 2, kernel_size=1, bias=True)
+        self.mm_delta_head.weight._no_muon = True  # type: ignore[attr-defined]
+        nn.init.normal_(self.mm_delta_head.weight, mean=0.0, std=0.02)
+        with torch.no_grad():
+            self.mm_delta_head.bias.copy_(torch.tensor([-0.25, 0.25]))
+
+    def forward(
+        self,
+        readout: torch.Tensor,
+        f16: torch.Tensor,
+        p8: torch.Tensor,
+        p4: torch.Tensor,
+        out_hw: Tuple[int, int],
+        return_aux: bool = False,
+        valid_objects: Optional[torch.Tensor] = None,
+        seen_objects: Optional[torch.Tensor] = None,
+        warped_prev_s8: Optional[torch.Tensor] = None,
+        prev_flow_conf_s8: Optional[torch.Tensor] = None,
+        return_pass1: bool = False,
+        return_multimask: bool = False,
+    ) -> Tuple[Any, ...]:
+        if not return_multimask:
+            return super().forward(
+                readout=readout,
+                f16=f16,
+                p8=p8,
+                p4=p4,
+                out_hw=out_hw,
+                return_aux=return_aux,
+                valid_objects=valid_objects,
+                seen_objects=seen_objects,
+                warped_prev_s8=warped_prev_s8,
+                prev_flow_conf_s8=prev_flow_conf_s8,
+                return_pass1=return_pass1,
+            )
+
+        b, k, c16, h16, w16 = readout.shape
+        bk = b * k
+
+        r_flat = readout.reshape(bk, c16, h16, w16).contiguous()
+        f16_exp = f16.unsqueeze(1).expand(b, k, c16, h16, w16).reshape(bk, c16, h16, w16).contiguous()
+        x = self.in_fuse(torch.cat([r_flat, f16_exp], dim=1))
+
+        h8, w8 = p8.shape[-2:]
+        p8_exp = p8.unsqueeze(1).expand(b, k, p8.shape[1], h8, w8).reshape(bk, p8.shape[1], h8, w8).contiguous()
+        x = F.interpolate(x, size=(h8, w8), mode="bilinear", align_corners=False)
+        x = self.up8_conv(torch.cat([x, p8_exp], dim=1))
+        aux8 = self.aux_head_8(x).reshape(b, k, h8, w8) if return_aux else None
+
+        h4, w4 = p4.shape[-2:]
+        p4_exp = p4.unsqueeze(1).expand(b, k, p4.shape[1], h4, w4).reshape(bk, p4.shape[1], h4, w4).contiguous()
+        x = F.interpolate(x, size=(h4, w4), mode="bilinear", align_corners=False)
+        x4 = self.up4_conv(torch.cat([x, p4_exp], dim=1))
+        coarse_4 = self.out_head(x4)  # [BK, 1, H4, W4]
+
+        coarse_bk4 = coarse_4.reshape(b, k, h4, w4)
+        if valid_objects is None:
+            valid_obj = torch.ones((b, k), dtype=torch.bool, device=readout.device)
+        else:
+            valid_obj = valid_objects.to(dtype=torch.bool, device=readout.device)
+        if seen_objects is None:
+            seen_obj = valid_obj
+        else:
+            seen_obj = seen_objects.to(dtype=torch.bool, device=readout.device) & valid_obj
+
+        agg_4 = soft_aggregate_logits(coarse_bk4.float(), valid_objects=valid_obj, seen_objects=seen_obj)
+        probs_full = torch.softmax(agg_4, dim=1)
+        probs_4 = probs_full[:, 1:]
+        other_4 = compute_other_masks(probs_4, seen_obj)
+
+        p_self_bk = probs_4.reshape(bk, 1, h4, w4)
+        p_other_bk = other_4.reshape(bk, 1, h4, w4)
+        ent_4 = 4.0 * p_self_bk * (1.0 - p_self_bk)
+        norm_coarse = coarse_4.float().clamp(-8.0, 8.0) / 8.0
+
+        e4 = _safe_l2_normalize(self.proto_proj_4(p4).float(), dim=1).contiguous()
+        bg_pure_4 = (1.0 - probs_4 - other_4).clamp(0.0, 1.0)
+        dilated_4 = F.max_pool2d(p_self_bk, kernel_size=5, stride=1, padding=2).reshape(b, k, h4, w4)
+        ring_bg_4 = (dilated_4 - probs_4).clamp(0.0, 1.0) * (1.0 - other_4).clamp(0.0, 1.0)
+
+        sim_fg_4 = _masked_proto_cosine(e4, probs_4)
+        sim_bg_4 = _masked_proto_cosine(e4, bg_pure_4)
+        sim_ring_4 = _masked_proto_cosine(e4, ring_bg_4)
+        margin_4 = sim_fg_4 - sim_ring_4
+
+        e8 = _safe_l2_normalize(self.proto_proj_8(p8).float(), dim=1).contiguous()
+        probs_8 = F.interpolate(p_self_bk, size=(h8, w8), mode="area").reshape(b, k, h8, w8)
+        other_8 = F.interpolate(p_other_bk, size=(h8, w8), mode="area").reshape(b, k, h8, w8)
+        bg_pure_8 = (1.0 - probs_8 - other_8).clamp(0.0, 1.0)
+
+        sim_fg_8 = F.interpolate(_masked_proto_cosine(e8, probs_8), size=(h4, w4), mode="bilinear", align_corners=False)
+        sim_bg_8 = F.interpolate(_masked_proto_cosine(e8, bg_pure_8), size=(h4, w4), mode="bilinear", align_corners=False)
+        margin_8 = sim_fg_8 - sim_bg_8
+
+        proto_edge = torch.cat(
+            [
+                sim_fg_8,
+                sim_bg_8,
+                margin_8,
+                sim_fg_4,
+                sim_bg_4,
+                sim_ring_4,
+                margin_4,
+                p_self_bk,
+                p_other_bk,
+                ent_4,
+                norm_coarse,
+            ],
+            dim=1,
+        ).to(dtype=x4.dtype)
+
+        ref_feat = self.refiner_4(torch.cat([x4, proto_edge], dim=1))
+        base_delta_4 = self.refine_head(ref_feat)
+
+        top2_vals = torch.topk(probs_full, k=2, dim=1).values
+        u_margin_b = (1.0 - (top2_vals[:, 0:1] - top2_vals[:, 1:2])).clamp(0.0, 1.0)
+        u_margin_bk = u_margin_b.unsqueeze(1).expand(b, k, 1, h4, w4).reshape(bk, 1, h4, w4).contiguous()
+        grad_p_bk = _spatial_grad_mag(p_self_bk)
+
+        seen_bk = seen_obj.float().reshape(bk, 1, 1, 1)
+        if warped_prev_s8 is not None:
+            warped_prev_4 = (
+                F.interpolate(warped_prev_s8.float(), size=(h4, w4), mode="bilinear", align_corners=False).clamp(0.0, 1.0)
+                * seen_bk
+            )
+            if prev_flow_conf_s8 is not None:
+                flow_conf_4 = (
+                    F.interpolate(prev_flow_conf_s8.float(), size=(h4, w4), mode="bilinear", align_corners=False).clamp(0.0, 1.0)
+                    * seen_bk
+                )
+            else:
+                flow_conf_4 = torch.ones_like(warped_prev_4) * seen_bk
+            warped_diff_4 = (warped_prev_4 - p_self_bk) * flow_conf_4
+        else:
+            warped_prev_4 = torch.zeros_like(p_self_bk)
+            flow_conf_4 = torch.zeros_like(p_self_bk)
+            warped_diff_4 = torch.zeros_like(p_self_bk)
+
+        unc_flow_in = torch.cat(
+            [u_margin_bk, grad_p_bk, warped_prev_4, warped_diff_4, flow_conf_4],
+            dim=1,
+        ).to(dtype=x4.dtype)
+        u_feat = self.unc_refiner_4(torch.cat([x4, unc_flow_in], dim=1))
+        u_gate = (0.5 + u_margin_bk.to(dtype=x4.dtype)) * torch.sigmoid(self.unc_gate_head(u_feat))
+        u_delta_4 = u_gate * self.unc_delta_head(u_feat)
+
+        logits_4 = (
+            coarse_4
+            + self.refine_gamma.to(dtype=coarse_4.dtype) * base_delta_4
+            + self.unc_refine_gamma.to(dtype=coarse_4.dtype) * u_delta_4
+        )
+        logits_full = F.interpolate(logits_4, size=out_hw, mode="bilinear", align_corners=False).reshape(
+            b, k, out_hw[0], out_hw[1]
+        )
+
+        # Wave-18 SAM-2.1 M=3 candidate masks at s4: m=0 exact primary, m=1 fine/part, m=2 context/broad
+        norm_l4 = (logits_4.float().clamp(-8.0, 8.0) / 8.0).to(dtype=x4.dtype)
+        mm_feat = self.mm_branch_4(torch.cat([x4, u_feat, norm_l4], dim=1))
+        mm_deltas = self.mm_delta_head(mm_feat)  # [BK, 2, H4, W4]
+        mm_logits_4 = torch.cat(
+            [
+                logits_4,
+                logits_4 + mm_deltas[:, 0:1],
+                logits_4 + mm_deltas[:, 1:2],
+            ],
+            dim=1,
+        ).reshape(b, k, self.num_multimasks, h4, w4)
+
+        if return_pass1:
+            return logits_full, aux8, coarse_bk4, mm_logits_4
+        return logits_full, aux8, mm_logits_4
+
+
 class DistillProjectorHead(nn.Module):
     """Training-only pluggable multi-scale Feature-KD projector (excluded from ~128M inference params).
 

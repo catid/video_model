@@ -28,6 +28,7 @@ from .base_vos import BaseDistillVOS
 from .components import (
     HybridStemFPNNeck,
     IterCorr2PassMaskDecoder,
+    MultiMaskUncIterCorr2PassMaskDecoder,
     MultiTapSimpleFPNNeck,
     SharedFPNNeck,
     SharedHighResMaskDecoder,
@@ -48,9 +49,11 @@ from .temporal_mem_attn import (
     MemoryBankAttentionPropagatorDiscMFCorr16,
     MemoryBankAttentionPropagatorMFCorr16,
     MemoryBankAttentionPropagatorMemQuality,
+    MemoryBankAttentionPropagatorMultiMask,
     MemoryBankAttentionPropagatorObjPtr,
     MemoryBankAttentionPropagatorV2,
     MemQualityHead,
+    MemQualityHeadMultiMask,
     MFBankCorr16,
     MFBankCorr16State,
     ObjPtrBankState,
@@ -135,6 +138,12 @@ WAVE17_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_hgha_memiou_128m",
 )
 
+# Wave 18 SAM-2.1 3-Mask Ambiguity Head (`MultiMask`) + 20-Block SPRINT-Deep (`D=640, 5x H-G-A-A`) (~128M ± 2%)
+WAVE18_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_s8_sprint_multimask_128m",
+    "vid_vit5_s8_sprint_deep_memiou_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     DISTILL_ARCH_NAMES
@@ -147,6 +156,7 @@ SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     + WAVE15_DISTILL_ARCH_NAMES
     + WAVE16_DISTILL_ARCH_NAMES
     + WAVE17_DISTILL_ARCH_NAMES
+    + WAVE18_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -250,8 +260,18 @@ class CausalVideoDistillVOS(BaseDistillVOS):
         self.neck = neck
         self.feature_encoder = _VideoFeatureEncoder(backbone=backbone, neck=neck, is_isotropic=is_isotropic)
         self.mask_encoder = SharedMaskValueEncoder(mem_dim=mem_dim)
-        if self.decoder_version == "unc_itercorr2":
-            self.mask_decoder: SharedHighResMaskDecoder = UncIterCorr2PassMaskDecoder(
+        if self.decoder_version == "multimask_unc_itercorr2":
+            self.mask_decoder: SharedHighResMaskDecoder = MultiMaskUncIterCorr2PassMaskDecoder(
+                mem_dim=mem_dim,
+                p8_dim=p8_dim,
+                p4_dim=p4_dim,
+                proto8_dim=64,
+                proto4_dim=48,
+                unc_dim=32,
+                mm_dim=32,
+            )
+        elif self.decoder_version == "unc_itercorr2":
+            self.mask_decoder = UncIterCorr2PassMaskDecoder(
                 mem_dim=mem_dim,
                 p8_dim=p8_dim,
                 p4_dim=p4_dim,
@@ -337,6 +357,23 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 num_recent_ptrs=6,
                 num_long_ptrs=10,
                 long_ptr_stride=8,
+            )
+        elif self.propagator_version == "multimask16":
+            self.propagator = MemoryBankAttentionPropagatorMultiMask(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=max_recent_frames,
+                num_object_slots=16,
+                corr_dim=128,
+                disc_dim=64,
+                max_corr_tokens=2048,
+                prev_vis_conf_thresh=0.35,
+                prev_vis_min_area=0.20,
+                num_recent_ptrs=6,
+                num_long_ptrs=10,
+                long_ptr_stride=8,
+                qual_write_thresh=0.35,
             )
         elif self.propagator_version == "memiou16":
             self.propagator = MemoryBankAttentionPropagatorMemQuality(
@@ -496,10 +533,46 @@ class CausalVideoDistillVOS(BaseDistillVOS):
             and getattr(self.mask_decoder, "accepts_flow_prior", False)
         )
         want_quality = bool(return_aux and getattr(self.propagator, "supports_quality_aux", False))
+        want_multimask = bool(return_aux and getattr(self.propagator, "supports_multimask", False))
         pred_iou: Optional[torch.Tensor] = None
         pred_occ: Optional[torch.Tensor] = None
         disc_s16_feats: Optional[torch.Tensor] = None
-        if want_quality:
+        multimask_logits: Optional[torch.Tensor] = None
+        multimask_iou: Optional[torch.Tensor] = None
+        if want_multimask:
+            prop_out = self.propagator.forward_clip_from_features(
+                f16_seq=f16_seq,
+                p8_seq=p8_seq,
+                p4_seq=p4_seq,
+                out_hw=out_hw,
+                prompt_masks=prompt_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                mask_encoder=self.mask_encoder,
+                mask_decoder=self.mask_decoder,
+                return_aux=return_aux,
+                mem_update_stride=mem_update_stride,
+                return_mem_features=return_mem_features,
+                return_coarse=want_coarse,
+                return_quality=True,
+                return_multimask=True,
+            )
+            logits, obj_logits, aux_logits_8 = prop_out[0], prop_out[1], prop_out[2]
+            pos = 4
+            if return_mem_features:
+                mem_feat_16 = prop_out[pos]
+                pos += 1
+            else:
+                mem_feat_16 = None
+            if want_coarse:
+                coarse_logits = prop_out[pos]
+                pos += 1
+            else:
+                coarse_logits = None
+            pred_iou, pred_occ, disc_s16_feats = prop_out[pos]
+            pos += 1
+            multimask_logits, multimask_iou = prop_out[pos]
+        elif want_quality:
             prop_out = self.propagator.forward_clip_from_features(
                 f16_seq=f16_seq,
                 p8_seq=p8_seq,
@@ -585,6 +658,10 @@ class CausalVideoDistillVOS(BaseDistillVOS):
             out["pred_occ"] = pred_occ
         if disc_s16_feats is not None:
             out["disc_s16_feats"] = disc_s16_feats
+        if multimask_logits is not None:
+            out["multimask_logits"] = multimask_logits
+        if multimask_iou is not None:
+            out["multimask_iou"] = multimask_iou
         if return_features:
             out["feat_4"] = p4_seq
             out["feat_8"] = p8_seq
@@ -849,8 +926,39 @@ def build_distill_vos_model(
     max_recent_frames: int = 5,
     mem_num_layers: int = 4,
     use_chunked_3d_fft: bool = True,
+    train_fifo_size: int = 0,
 ) -> BaseDistillVOS:
     """Construct any of the parameter-matched (~128M ± 2%) video-native VOS models."""
+    model = _build_distill_vos_model_impl(
+        arch_name=arch_name,
+        drop_path_rate=drop_path_rate,
+        grad_checkpointing=grad_checkpointing,
+        fft_backend=fft_backend,
+        ref_hw=ref_hw,
+        ref_t=ref_t,
+        window_t=window_t,
+        max_recent_frames=max_recent_frames,
+        mem_num_layers=mem_num_layers,
+        use_chunked_3d_fft=use_chunked_3d_fft,
+    )
+    if int(train_fifo_size) > 0:
+        model.set_train_fifo_size(int(train_fifo_size))
+    return model
+
+
+def _build_distill_vos_model_impl(
+    arch_name: str,
+    drop_path_rate: float = 0.15,
+    grad_checkpointing: bool = False,
+    fft_backend: str = "subq_ops_auto",
+    ref_hw: Tuple[int, int] = (384, 640),
+    ref_t: int = 8,
+    window_t: int = 8,
+    max_recent_frames: int = 5,
+    mem_num_layers: int = 4,
+    use_chunked_3d_fft: bool = True,
+) -> BaseDistillVOS:
+    """Internal factory for all ~128M video-native VOS architectures."""
     if arch_name not in SUPPORTED_DISTILL_ARCH_NAMES:
         raise ValueError(
             f"Unknown arch_name={arch_name!r}. Valid options: {SUPPORTED_DISTILL_ARCH_NAMES}"
@@ -960,15 +1068,21 @@ def build_distill_vos_model(
         "vid_vit5_s8_sprint_discmf_128m",
         "vid_vit5_s8_sprint_objptr_128m",
         "vid_vit5_s8_sprint_memiou_128m",
+        "vid_vit5_s8_sprint_multimask_128m",
+        "vid_vit5_s8_sprint_deep_memiou_128m",
     ):
         is_hgha = arch_name in ("vid_vit5_s8_hgha_corr16_128m", "vid_vit5_s8_hgha_itercorr_128m")
+        is_sprint_deep = arch_name == "vid_vit5_s8_sprint_deep_memiou_128m"
         is_sprint = arch_name in (
             "vid_vit5_s8_sprint_mfcorr16_128m",
             "vid_vit5_s8_sprint_discmf_128m",
             "vid_vit5_s8_sprint_objptr_128m",
             "vid_vit5_s8_sprint_memiou_128m",
+            "vid_vit5_s8_sprint_multimask_128m",
+            "vid_vit5_s8_sprint_deep_memiou_128m",
         )
-        is_memiou = arch_name == "vid_vit5_s8_sprint_memiou_128m"
+        is_multimask = arch_name == "vid_vit5_s8_sprint_multimask_128m"
+        is_memiou = arch_name in ("vid_vit5_s8_sprint_memiou_128m", "vid_vit5_s8_sprint_deep_memiou_128m")
         is_objptr = arch_name == "vid_vit5_s8_sprint_objptr_128m"
         is_discmf = arch_name in ("vid_vit5_s8_discmf_128m", "vid_vit5_s8_sprint_discmf_128m")
         is_mfcorr = arch_name in ("vid_vit5_s8_mfcorr16_128m", "vid_vit5_s8_sprint_mfcorr16_128m")
@@ -980,6 +1094,8 @@ def build_distill_vos_model(
         )
         if arch_name == "vid_vit5_s8_hhha_128m":
             prop_ver = "v1"
+        elif is_multimask:
+            prop_ver = "multimask16"
         elif is_memiou:
             prop_ver = "memiou16"
         elif is_objptr:
@@ -990,29 +1106,39 @@ def build_distill_vos_model(
             prop_ver = "mfcorr16"
         else:
             prop_ver = "corr16"
-        if is_memiou or is_objptr or is_discmf:
+        if is_multimask:
+            dec_ver = "multimask_unc_itercorr2"
+        elif is_memiou or is_objptr or is_discmf:
             dec_ver = "unc_itercorr2"
         elif is_itercorr:
             dec_ver = "itercorr2"
         else:
             dec_ver = "v1"
-        if is_sprint:
-            # Wave-14/15 SPRINT 2H:2G:4A (Prompt-Pinned AsymKV stride=2): hidden=2688 (42x64) -> 128.02M / 128.13M exact!
+        if is_sprint_deep:
+            # Wave-18 SPRINT-Deep 20-Block (5x H-G-A-A, D=640, heads=10, hidden=2816=11x256) -> 129.021M exact!
             block_pattern: Tuple[str, ...] = ("H_st", "G_st", "A_asym", "A_asym")
+            mlp_ratio = 4.4
+            trunk_dim, trunk_depth, trunk_heads = 640, 20, 10
+        elif is_sprint:
+            # Wave-14..18 SPRINT 2H:2G:4A (Prompt-Pinned AsymKV stride=2): hidden=2688 (42x64) -> 128.02M..128.93M exact!
+            block_pattern = ("H_st", "G_st", "A_asym", "A_asym")
             mlp_ratio = 3.5
+            trunk_dim, trunk_depth, trunk_heads = 768, 16, 12
         elif is_hgha:
             # HGHA: hidden=2496 (39x64) -> 128.11M / 128.25M exact!
             block_pattern = ("H_st", "G_st", "H_st", "A_st")
             mlp_ratio = 3.25
+            trunk_dim, trunk_depth, trunk_heads = 768, 16, 12
         else:
             # HHHA: hidden=2304 (9x256) -> 128.14M / 128.25M / 128.39M / 128.45M exact!
             block_pattern = ("H_st", "H_st", "H_st", "A_st")
             mlp_ratio = 3.0
+            trunk_dim, trunk_depth, trunk_heads = 768, 16, 12
         backbone = VideoViT5ConvStemBackbone(
             stem_dims=(128, 256),
-            dim=768,
-            depth=16,
-            num_heads=12,
+            dim=trunk_dim,
+            depth=trunk_depth,
+            num_heads=trunk_heads,
             num_registers=4,
             block_pattern=block_pattern,
             mlp_ratio=mlp_ratio,
@@ -1028,7 +1154,7 @@ def build_distill_vos_model(
             gdn_gate_rank=8,
             asym_kv_stride=2,
         )
-        neck = HybridStemFPNNeck(in_channels=(128, 256, 768), mem_dim=256, p8_dim=256, p4_dim=128)
+        neck = HybridStemFPNNeck(in_channels=(128, 256, trunk_dim), mem_dim=256, p8_dim=256, p4_dim=128)
         return CausalVideoDistillVOS(
             arch_name=arch_name,
             backbone=backbone,

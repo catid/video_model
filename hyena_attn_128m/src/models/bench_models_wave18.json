@@ -1,0 +1,236 @@
+{
+  "ddp_384x640": {
+    "vid_vit5_s8_sprint_multimask_128m": {
+      "arch": "vid_vit5_s8_sprint_multimask_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "batch_size_per_gpu": 4,
+      "grad_accum": 1,
+      "train_fifo_size": 0,
+      "eff_bs": 8,
+      "params_m": 128.933,
+      "muon_params_m": 119.095,
+      "n_compiled_regions": 30,
+      "warmup_sec": 298.22,
+      "ms_per_step": 1035.9,
+      "clips_per_sec": 7.72,
+      "peak_vram_gb": 67.12,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_vit5_s8_sprint_deep_memiou_128m": {
+      "arch": "vid_vit5_s8_sprint_deep_memiou_128m",
+      "hw": [
+        384,
+        640
+      ],
+      "batch_size_per_gpu": 4,
+      "grad_accum": 1,
+      "train_fifo_size": 2,
+      "eff_bs": 8,
+      "params_m": 129.021,
+      "muon_params_m": 119.177,
+      "n_compiled_regions": 34,
+      "warmup_sec": 257.97,
+      "ms_per_step": 1021.5,
+      "clips_per_sec": 7.83,
+      "peak_vram_gb": 68.06,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    }
+  },
+  "ddp_448x768_b2": {
+    "vid_vit5_s8_sprint_multimask_128m": {
+      "arch": "vid_vit5_s8_sprint_multimask_128m",
+      "hw": [
+        448,
+        768
+      ],
+      "batch_size_per_gpu": 2,
+      "grad_accum": 1,
+      "train_fifo_size": 0,
+      "eff_bs": 4,
+      "params_m": 128.933,
+      "muon_params_m": 119.095,
+      "n_compiled_regions": 30,
+      "warmup_sec": 298.6,
+      "ms_per_step": 900.3,
+      "clips_per_sec": 4.44,
+      "peak_vram_gb": 49.21,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_vit5_s8_sprint_deep_memiou_128m": {
+      "arch": "vid_vit5_s8_sprint_deep_memiou_128m",
+      "hw": [
+        448,
+        768
+      ],
+      "batch_size_per_gpu": 2,
+      "grad_accum": 1,
+      "train_fifo_size": 2,
+      "eff_bs": 4,
+      "params_m": 129.021,
+      "muon_params_m": 119.177,
+      "n_compiled_regions": 34,
+      "warmup_sec": 260.27,
+      "ms_per_step": 872.8,
+      "clips_per_sec": 4.58,
+      "peak_vram_gb": 49.93,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    }
+  },
+  "ddp_512x896_b1_ga4": {
+    "vid_vit5_s8_sprint_multimask_128m": {
+      "arch": "vid_vit5_s8_sprint_multimask_128m",
+      "hw": [
+        512,
+        896
+      ],
+      "batch_size_per_gpu": 1,
+      "grad_accum": 4,
+      "train_fifo_size": 0,
+      "eff_bs": 8,
+      "params_m": 128.933,
+      "muon_params_m": 119.095,
+      "n_compiled_regions": 30,
+      "warmup_sec": 278.32,
+      "ms_per_step": 3291.3,
+      "clips_per_sec": 2.43,
+      "peak_vram_gb": 35.76,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    },
+    "vid_vit5_s8_sprint_deep_memiou_128m": {
+      "arch": "vid_vit5_s8_sprint_deep_memiou_128m",
+      "hw": [
+        512,
+        896
+      ],
+      "batch_size_per_gpu": 1,
+      "grad_accum": 4,
+      "train_fifo_size": 2,
+      "eff_bs": 8,
+      "params_m": 129.021,
+      "muon_params_m": 119.177,
+      "n_compiled_regions": 34,
+      "warmup_sec": 245.8,
+      "ms_per_step": 2886.1,
+      "clips_per_sec": 2.77,
+      "peak_vram_gb": 36.49,
+      "steady_state_recompiles": 0,
+      "nan_count": 0,
+      "unused_grads": 0,
+      "ddp_weight_norm_diff": 0.0
+    }
+  },
+  "inference": {
+    "vid_vit5_s8_sprint_multimask_128m": {
+      "384x640_k1": {
+        "fps": 23.35,
+        "peak_vram_gb": 1.06,
+        "state_mb": 173.95,
+        "bb_state_mb": 167.12,
+        "mem_mb_per_obj": 6.82,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 23.19,
+        "peak_vram_gb": 1.43,
+        "state_mb": 291.57,
+        "bb_state_mb": 280.06,
+        "mem_mb_per_obj": 11.51,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "512x896_k1": {
+        "fps": 23.0,
+        "peak_vram_gb": 1.62,
+        "state_mb": 323.66,
+        "bb_state_mb": 310.93,
+        "mem_mb_per_obj": 12.73,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 10.32,
+        "peak_vram_gb": 3.56,
+        "state_mb": 502.73,
+        "bb_state_mb": 280.06,
+        "mem_mb_per_obj": 11.13,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 7.17,
+        "peak_vram_gb": 4.81,
+        "state_mb": 1460.47,
+        "bb_state_mb": 1407.08,
+        "mem_mb_per_obj": 53.39,
+        "state_drift_bytes": 0,
+        "finite": true
+      }
+    },
+    "vid_vit5_s8_sprint_deep_memiou_128m": {
+      "384x640_k1": {
+        "fps": 21.8,
+        "peak_vram_gb": 1.08,
+        "state_mb": 177.86,
+        "bb_state_mb": 171.04,
+        "mem_mb_per_obj": 6.82,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "480x854_k1": {
+        "fps": 21.41,
+        "peak_vram_gb": 1.46,
+        "state_mb": 298.15,
+        "bb_state_mb": 286.64,
+        "mem_mb_per_obj": 11.51,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "512x896_k1": {
+        "fps": 21.46,
+        "peak_vram_gb": 1.65,
+        "state_mb": 330.93,
+        "bb_state_mb": 318.2,
+        "mem_mb_per_obj": 12.73,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "mose_480p_k20": {
+        "fps": 10.09,
+        "peak_vram_gb": 3.59,
+        "state_mb": 509.31,
+        "bb_state_mb": 286.64,
+        "mem_mb_per_obj": 11.13,
+        "state_drift_bytes": 0,
+        "finite": true
+      },
+      "1080p_k1": {
+        "fps": 7.15,
+        "peak_vram_gb": 4.88,
+        "state_mb": 1493.39,
+        "bb_state_mb": 1440.0,
+        "mem_mb_per_obj": 53.39,
+        "state_drift_bytes": 0,
+        "finite": true
+      }
+    }
+  }
+}

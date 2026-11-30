@@ -516,6 +516,59 @@ Isolated fresh-process 2-GPU Blackwell DDP Regional-Compile benchmarks (`compile
   - `--eval-tta-scales "0.85,1.0"`: `70.56%` D (`-0.51 pp`, `flk=0.0963`)
   - **Scientific Takeaway**: Resizing native `480×854` validation frames away from `1.0` (`560×992` OOD above `448×768` training crop, or `416×736` downscale + nearest prompt jitter) hurts both J&F and flicker; keep `--eval-tta-scales "1.0"` as default and stack **Model Soup (`+0.80 pp` at `0%` infer cost) + `--eval-tta-hflip` (`+0.27–0.93 pp` at exact native resolution)**!
 
+---
+
+## 13. Wave 18: SAM-2.1 Multi-Mask WTA Oracle Loss, Cross-Family Frozen-Champion Logit Self-KD, `train_fifo_size`, `hexa_swa`, & 4-Way Model Soup
+
+Wave 18 extends the distillation, supervision, memory-training, and post-training EMA stack with 4 strictly opt-in, 100% backward-compatible breakthroughs (`configs/base_distill.yaml`, `src/losses/distill_loss.py`, `src/optim/ema.py`, `src/optim/__init__.py`, `src/train_distill.py`, `src/optim/test_wave18_distill.py`):
+
+### 13.1 Implemented Features (All Opt-In, Default OFF — 100% R1–R17 Backward-Compatible)
+1. **SAM-2.1 Multi-Mask Winner-Takes-All (WTA) Oracle Loss + 3-Head IoU Calibration (`src/losses/distill_loss.py`)**:
+   - Flags: `--multimask-oracle-weight` (`loss.multimask_oracle_weight`, default `0.0`), `--multimask-iou-weight` (`loss.multimask_iou_weight`, default `0.5`), `--multimask-iou-beta` (`loss.multimask_iou_beta`, default `0.1`).
+   - Consumes `@research-arch`'s `out["multimask_logits"]` (`[B, T, K, 3, H4, W4]`) and `out["multimask_iou"]` (`[B, T, K, 3]` probability in `[0, 1]`), strictly masked to valid non-prompted foreground-object frames (`valid_objects` & non-`255` void pixels).
+   - Computes per-`(b, t, k, m)` BCE+Dice seg loss (`M=3`), applies **Winner-Takes-All (WTA) `min_m`** so only the best matching hypothesis (`m*`) receives mask gradient (eliminating fine-part vs whole-object vs context blur on ambiguous prompts), and calibrates ALL `3` `multimask_iou` heads via Smooth-L1 against detached exact per-hypothesis binary IoU (guiding inference-time `argmax` selection). Zero-safe when `multimask_logits` is absent or `weight == 0.0`.
+2. **Born-Again / Cross-Family Frozen-Champion Logit Self-KD (`src/train_distill.py` + `src/losses/distill_loss.py`)**:
+   - Flags: `--self-kd-ckpt` (`self_kd.ckpt`), `--self-kd-arch` (`self_kd.arch`, optional — auto-read from checkpoint), `--self-kd-logit-weight` (`self_kd.logit_weight`, default `0.0`), `--self-kd-temp` (`self_kd.temperature`, default `2.0`).
+   - Loads any frozen ~128M champion checkpoint (same-family Born-Again OR cross-family, e.g., `vid_hgha_memiou_128m` → `vid_vit5_s8_sprint_multimask_128m`) via `build_self_kd_teacher_module`, auto-preserving the teacher checkpoint's persisted `ref_hw` & `window_t` (preventing SIREN `omega_0` drift), strictly reconciling aliased state_dict keys, freezing weights in `eval()` mode with `enable_static_filter_cache()`, and executing eagerly under `torch.no_grad()` + `torch.compiler.set_stance("force_eager")` (zero Dynamo graph impact, zero GT leakage, zero checkpoint leakage!).
+   - Runs alongside offline `SAM-2.1` in Stage 1 via boundary-weighted binary+multiclass `MaskLogitKDLoss` (`loss_self_kd`) and drops cleanly together with `SAM-2.1` at `teacher_stop_frac` (releasing filter cache + VRAM cleanly, `+0.00%` Stage-2 overhead).
+3. **Training-Only Short Spatial FIFO Wiring (`train_fifo_size`)**:
+   - Flag: `--train-fifo-size` (`model.train_fifo_size`, default `0` = legacy `max_recent_frames`).
+   - Forwarded to `build_distill_vos_model(..., train_fifo_size=...)` and `model.set_train_fifo_size(n)` so `train()` caps spatial FIFO memory slots (forcing `ObjPtrBank` long-range object pointers to activate under occlusion/re-entry) while `eval()` / `predict_video()` preserves full `5`-slot spatial FIFO memory.
+4. **Hexa-Power+SWA Parallel EMA Suite (`--ema-mode hexa_swa` in `src/optim/ema.py` + `src/train_distill.py`)**:
+   - `hexa_swa_ema_configs()` tracks `7` parallel FP32 shadows (`power_s010`, `power_s015`, `power_s02`, `power_s03`, `swa_75`, `swa_85`, `swa_90`) covering ultra-short EDM2 Power-EMA horizons (`sigma_rel=0.010` for fast Stage-2 polish!) plus dense Stage-2 SWA tails (`0.75/0.85/0.90`).
+
+### 13.2 Isolated Wave-18 Blackwell GPU Verification (`work` + `cashew`, Joint `wave18_arch` + `wave18_distill`)
+- **Full Wave 1–18 Blackwell GPU Pytest (`work` GPU 0, `src/optim/test_distill_stack.py` + `test_wave12..18_distill.py`)**: **`116 passed, 0 skipped, 0 failed` (`107.91s`)** (includes all `8` new Wave-18 unit/integration tests in `src/optim/test_wave18_distill.py`: WTA oracle gradient isolation + 3-head IoU calibration + void/invalid-obj/all-prompt guards, `MaskLogitKDLoss` self-KD S1→S2 clean drop + non-zero grads, cross-family `build_self_kd_teacher_module` `ref_hw` preservation + zero-GT-leakage, `train_fifo_size` forwarding, `hexa_swa` 7-shadow monotonicity, and Wave 1–17 backward compatibility).
+- **2-GPU `cashew` DDP Regional-Compile Benchmarks (`384×640, T=8, K=2, bs=2×1`, Muon+conv1x1, isolated fresh subprocesses, `/home/catid/distill_vos_env/wave18_staging/distill/bench/{mm_off,mm_on,deep_tfifo2_hexa}.json`)**:
+
+| Model (`~128M`) | Config | `ms/step` | Overhead | Peak VRAM | Steady Recompiles | NaNs | DDP Max Param Diff | Key Active Losses / Shadows |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `vid_vit5_s8_sprint_multimask_128m` | OFF (`mm=0, W17=0`) | `703.41 ms` | — | `29.73G` | `0` | `0` | `0.00e+00` | — |
+| `vid_vit5_s8_sprint_multimask_128m` | **ON (`mm=0.50` + all 4 W17)** | **`708.86 ms`** | **`+0.77%`** | `29.50G` | **`0`** | **`0`** | **`0.00e+00`** | `mm=0.3239, mm_iou=0.2250, iou=0.2286, occ=0.0745, dist=0.2565` |
+| `vid_vit5_s8_sprint_deep_memiou_128m` | **`train_fifo_size=2` + `hexa_swa` + W17** | **`673.77 ms`** | — | `34.06G` | **`0`** | **`0`** | **`0.00e+00`** | `7` shadows (`power_s010..swa_90`); `iou=0.2269, occ=0.0760, dist=0.2563` |
+
+- **2-GPU `cashew` Real End-to-End `src.train_distill` Cross-Family Self-KD Benchmark (`vid_vit5_s8_sprint_multimask_128m`, `bs=4×1` `eff_bs=8`, `384×640`, real `train_distill_v2_clips.json`, real offline `SAM-2.1 features_only`, `stop=0.50`, `hexa_swa`, `mm=0.50` + all W17 losses; `selfkd_e2e_report.json`)**:
+  - **Baseline (NO Self-KD)**: S1 median `1200.0 ms/step` (`6.67 c/s`), S2 median `1080.0 ms/step` (`7.41 c/s`), **`73.44G` VRAM**, `0` NaN, `0` steady recompiles.
+  - **Cross-Family Self-KD ON** (`--self-kd-ckpt r17_hgha_memiou_srv/best.ckpt` → auto-resolved `vid_hgha_memiou_128m`, `source=ema_model`, `ref_hw=[384,640]`, `129.853M`, `w=0.50, T=2.0`):
+    - S1 median **`1660.0 ms/step` (`+38.33%` S1 eager forward overhead)**; S2 median **`1080.0 ms/step` (`+0.00%` S2 overhead after drop!)**.
+    - Peak VRAM: **`75.39G` (`+1.95G` only!)** — fits full `bs=4×1` (`eff_bs=8`) cleanly on 96G Blackwell (`>20G` headroom).
+    - Clean drop @ `step=9 (0.500)`: S1 `loss_self_kd ∈ [1.516, 2.712]`, `loss_feat ∈ [1.654, 2.009]` → S2 both exact `0.0000` (`loss_multimask ≥ 0.668`, `loss_dist ≥ 0.252` alive); `0` NaN, `0` steady recompiles.
+    - `last.ckpt` verified CPU `strict=True` pure-student (`ref_hw=[384,640]`, `window_t=8`, `0` non-finite, `0` leaked teacher/self-KD/projector keys).
+
+### 13.3 4-Way Uniform Model Soup (`r14 + r15 + r16 + r17`, `0%` Extra Train/Infer Cost, `work` 2G)
+- Adding Round 17's `#1` 2G `r17_stage2_448_refhw_mose_ldist_ws` (`68.61%`) to the `r14+r15+r16` 3-way soup (`vid_vit5_s8_mfcorr16_128m`, `0.25` uniform weights, `746` aliases `0.0e+00` diff, raw `ref_hw=(448, 768)`, `soup4_r14_r15_r16_r17_5ds.json`) pushes our 2G family to its **FIRST raw `>67%` 3-std (`67.09%`)** and **`69.35%` 5-ds**:
+
+| Dataset | `r17` (`#1` 2G Single) | 3-Way Soup (`r14+r15+r16`) | **4-Way Uniform Soup (`r14+r15+r16+r17`)** | **Delta vs `#1` 2G (`r17`)** | **Delta vs 3-Way Soup** |
+|---|---:|---:|---:|---:|---:|
+| `davis17` | `70.66%` | `71.07%` | **`71.04%`** (`flk=0.0877`) | **`+0.38 pp`** | `-0.03 pp` |
+| `mose_dev` | `52.56%` | `53.12%` | **`53.40%`** (`flk=0.1827`) | **`+0.84 pp`** | **`+0.28 pp`** |
+| `ytvos19_dev` | `75.91%` | `76.64%` | **`76.84%`** (`flk=0.0865`) | **`+0.93 pp`** | **`+0.20 pp`** |
+| `autolabel` | `72.02%` | `72.98%` | **`73.05%`** (`flk=0.1020`) | **`+1.03 pp`** | **`+0.07 pp`** |
+| `autolabel_v2` | `71.87%` | `72.41%` | **`72.42%`** (`flk=0.1263`) | **`+0.55 pp`** | **`+0.01 pp`** |
+| **3-std Mean** (`D/M/Y`) | `66.38%` | `66.94%` | **`67.09%`** | **`+0.71 pp`** | **`+0.15 pp`** |
+| **5-ds Mean** | `68.61%` | `69.24%` | **`69.35%`** | **`+0.74 pp`** | **`+0.11 pp`** |
+
+
 
 
 

@@ -1,0 +1,36 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_vit5_s8_sprint_multimask_128m (128.93M params)
+# Wave-18 SPRINT 2H:2G:4A (Prompt-Pinned AsymKV stride=2, 167.12 MB bb state) + DiscMFBankCorr16 +
+# ObjPtrBank (M=16, 0.0084 MB/obj) + Masked K-Object ObjCrossAttn + SAM-2.1 Learned MemQualityHead +
+# SAM-2.1 3-Mask Ambiguity Head (`M=3` fine/whole/context + `multimask_iou` argmax selection).
+# Exact 0.00e+00 Step-0 warm-startable from vid_vit5_s8_sprint_{mfcorr16,discmf,objptr,memiou}_128m!
+# Measured on acorn (2x RTX PRO 6000 Server Ed, T=8, K=3, Muon+conv1x1, Regional Compile):
+#   384x640 bs=4x1: 1035.9ms (7.72 c/s, 67.12G, recomp=0) | 448x768 bs=2x1: 900.3ms (4.44 c/s, 49.21G)
+#   512x896 bs=1x4: 3291.3ms (2.43 c/s, 35.76G) | Stream: 23.35/23.19/10.32 (K=20)/7.17 FPS (1080p, 4.81G)
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_vit5_s8_sprint_multimask_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

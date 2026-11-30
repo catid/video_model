@@ -29,6 +29,7 @@ from src.models import (
     WAVE15_DISTILL_ARCH_NAMES,
     WAVE16_DISTILL_ARCH_NAMES,
     WAVE17_DISTILL_ARCH_NAMES,
+    WAVE18_DISTILL_ARCH_NAMES,
     AnchorCorrS16,
     CausalSTAsymKVAttentionBlock,
     CausalSTGatedDeltaNetBlock,
@@ -38,9 +39,12 @@ from src.models import (
     MemoryBankAttentionPropagatorDiscMFCorr16,
     MemoryBankAttentionPropagatorMFCorr16,
     MemoryBankAttentionPropagatorMemQuality,
+    MemoryBankAttentionPropagatorMultiMask,
     MemoryBankAttentionPropagatorObjPtr,
     MemQualityHead,
+    MemQualityHeadMultiMask,
     MFBankCorr16,
+    MultiMaskUncIterCorr2PassMaskDecoder,
     ObjPtrCrossAttnModule,
     SharedHighResMaskDecoder,
     SharedMaskValueEncoder,
@@ -61,6 +65,7 @@ NEXTGEN_ARCHS = (
     + WAVE15_DISTILL_ARCH_NAMES
     + WAVE16_DISTILL_ARCH_NAMES
     + WAVE17_DISTILL_ARCH_NAMES
+    + WAVE18_DISTILL_ARCH_NAMES
 )
 
 
@@ -90,6 +95,7 @@ def test_all_6_models_parameter_matched_128m():
     assert len(WAVE15_DISTILL_ARCH_NAMES) == 3
     assert len(WAVE16_DISTILL_ARCH_NAMES) == 2
     assert len(WAVE17_DISTILL_ARCH_NAMES) == 2
+    assert len(WAVE18_DISTILL_ARCH_NAMES) == 2
     assert (
         SUPPORTED_DISTILL_ARCH_NAMES
         == DISTILL_ARCH_NAMES
@@ -102,6 +108,7 @@ def test_all_6_models_parameter_matched_128m():
         + WAVE15_DISTILL_ARCH_NAMES
         + WAVE16_DISTILL_ARCH_NAMES
         + WAVE17_DISTILL_ARCH_NAMES
+        + WAVE18_DISTILL_ARCH_NAMES
     )
     counts = {}
     for arch in SUPPORTED_DISTILL_ARCH_NAMES:
@@ -706,7 +713,8 @@ def test_mose_worst_case_k20_zero_oom(arch: str):
     + WAVE14_DISTILL_ARCH_NAMES
     + WAVE15_DISTILL_ARCH_NAMES
     + WAVE16_DISTILL_ARCH_NAMES
-    + WAVE17_DISTILL_ARCH_NAMES,
+    + WAVE17_DISTILL_ARCH_NAMES
+    + WAVE18_DISTILL_ARCH_NAMES,
 )
 def test_mose_long_video_t500_k10_constant_vram_zero_oom(arch: str):
     """Verify MOSE ultra-long T=500, K=10 @ 480x854 runs with O(1) constant VRAM (zero leak) and finite logits."""
@@ -934,7 +942,7 @@ def test_wave7_muon_partitioning_zero_leaks(arch: str):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Wave-11/12/13/14/15 multi-resolution shape test")
 @pytest.mark.parametrize(
     "arch",
-    WAVE11_DISTILL_ARCH_NAMES + WAVE12_DISTILL_ARCH_NAMES + WAVE13_DISTILL_ARCH_NAMES + WAVE14_DISTILL_ARCH_NAMES + WAVE15_DISTILL_ARCH_NAMES + WAVE16_DISTILL_ARCH_NAMES + WAVE17_DISTILL_ARCH_NAMES,
+    WAVE11_DISTILL_ARCH_NAMES + WAVE12_DISTILL_ARCH_NAMES + WAVE13_DISTILL_ARCH_NAMES + WAVE14_DISTILL_ARCH_NAMES + WAVE15_DISTILL_ARCH_NAMES + WAVE16_DISTILL_ARCH_NAMES + WAVE17_DISTILL_ARCH_NAMES + WAVE18_DISTILL_ARCH_NAMES,
 )
 def test_wave11_stage2_highres_448x768_t12_and_1080p_shapes(arch: str):
     """Wave-11 Gate: verify 384x640, Stage-2 448x768 (fwd+bwd), T=12 (>window_t=8), and 1080p streaming 0-OOM & finite."""
@@ -4015,6 +4023,529 @@ def test_wave17_multi_model_bf16_streaming_t50_cublas_regression():
                 torch.manual_seed(1750 + repeat)
                 model = build_distill_vos_model(arch, ref_hw=(384, 640), ref_t=8, window_t=8).to(DEVICE).eval()
                 _activate_all_wave17_gammas(model, 0.25)
+                model.enable_static_filter_cache()
+                pm0 = torch.zeros(1, k, h, w, device=DEVICE, dtype=torch.bfloat16)
+                pm0[:, 0, 20:60, 20:60] = 1.0
+                pm0[:, 1, 64:108, 64:108] = 1.0
+                hp0 = torch.ones(1, k, device=DEVICE, dtype=torch.bool)
+                hp1 = torch.zeros(1, k, device=DEVICE, dtype=torch.bool)
+                valid = torch.ones(1, k, device=DEVICE, dtype=torch.bool)
+
+                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    st = model.init_streaming_state(1, k, h, w, DEVICE, torch.bfloat16)
+                    b0 = tensor_tree_nbytes(st)
+                    for step_t in range(50):
+                        frame = torch.randn(1, 3, h, w, device=DEVICE, dtype=torch.bfloat16)
+                        logits, _, st = model.streaming_step(
+                            frame, pm0 if step_t == 0 else None, hp0 if step_t == 0 else hp1, st, valid_objects=valid
+                        )
+                        assert torch.isfinite(logits).all(), f"{arch} rep={repeat} step={step_t} non-finite"
+                    torch.cuda.synchronize(DEVICE)
+                    assert tensor_tree_nbytes(st) == b0
+            finally:
+                if model is not None:
+                    del model
+                gc.collect()
+                torch.cuda.empty_cache()
+
+
+
+# ---------------------------------------------------------------------------
+# Wave-18 Tests: SAM-2.1 3-Mask Ambiguity Head (`MultiMask`) + 20-Block SPRINT-Deep + Short-Train-FIFO
+# ---------------------------------------------------------------------------
+
+
+def _activate_all_wave18_gammas(model: torch.nn.Module, val: float = 0.25) -> None:
+    _activate_all_wave17_gammas(model, val)
+    with torch.no_grad():
+        mq = getattr(model.propagator, "mem_quality", None)
+        if mq is not None and hasattr(mq, "mm_select_gate"):
+            mq.mm_select_gate.fill_(val)
+
+
+def test_wave18_multimask_decoder_iou_argmax_selection_contiguity_and_zero_graph_breaks(monkeypatch):
+    """Wave-18 Gate: MultiMask 3-mask contract, exact padded invariance, eval argmax selection, runtime contiguity & 0 GB."""
+    import torch.nn.functional as F
+
+    torch.manual_seed(1801)
+    d, h16, w16 = 64, 4, 6
+    prop = MemoryBankAttentionPropagatorMultiMask(
+        mem_dim=d, num_layers=1, num_heads=4, max_recent_frames=2, num_object_slots=4,
+        corr_dim=32, disc_dim=32, num_recent_ptrs=3, num_long_ptrs=4, long_ptr_stride=4,
+    ).to(DEVICE).eval()
+    enc = SharedMaskValueEncoder(mem_dim=d).to(DEVICE).eval()
+    dec = MultiMaskUncIterCorr2PassMaskDecoder(
+        mem_dim=d, p8_dim=d, p4_dim=32, proto8_dim=16, proto4_dim=16, unc_dim=24, mm_dim=24
+    ).to(DEVICE).eval()
+    assert sum(1 for mod in dec.modules() if mod.__class__.__name__ == "RMSNorm2D") == 0
+
+    with torch.no_grad():
+        for attr in ("mf_q_gamma", "mf_out_gamma", "disc_q_gamma", "disc_out_gamma"):
+            getattr(prop.corr16, attr).fill_(0.25)
+        prop.obj_ptr.ptr_spatial_gamma.fill_(0.25)
+        prop.obj_ptr.obj_cross_gamma.fill_(0.25)
+        prop.mem_quality.mem_qual_gate.fill_(0.25)
+        prop.mem_quality.mm_select_gate.fill_(0.5)
+        dec.refine_gamma.fill_(0.25)
+        dec.unc_refine_gamma.fill_(0.25)
+
+    # 1. Exact padded/unseen invariance on MultiMask decoder + MemQualityHeadMultiMask
+    b, k = 2, 3
+    f16_seq = torch.randn(b, 3, d, h16, w16, device=DEVICE)
+    p8_seq = torch.randn(b, 3, d, h16 * 2, w16 * 2, device=DEVICE)
+    p4_seq = torch.randn(b, 3, 32, h16 * 4, w16 * 4, device=DEVICE)
+    pmasks = torch.zeros(b, 3, k, 64, 96, device=DEVICE)
+    pmasks[0, 0, 0, 8:28, 12:36] = 1.0
+    pmasks[0, 1, 1, 24:52, 44:80] = 1.0
+    pmasks[1, 0, 0, 14:42, 22:60] = 1.0
+    hp = torch.zeros(b, 3, k, dtype=torch.bool, device=DEVICE)
+    hp[0, 0, 0] = hp[0, 1, 1] = hp[1, 0, 0] = True
+    valid = torch.tensor([[True, True, False], [True, False, False]], device=DEVICE)
+
+    counts = {"bmm": 0, "linear4d": 0}
+    orig_bmm = torch.bmm
+    orig_linear = F.linear
+
+    def _chk_bmm(a, b_t, *args, **kwargs):
+        counts["bmm"] += 1
+        assert a.is_contiguous() and b_t.is_contiguous()
+        return orig_bmm(a, b_t, *args, **kwargs)
+
+    def _chk_linear(x, w, bias=None):
+        if x.ndim >= 4:
+            counts["linear4d"] += 1
+            assert x.is_contiguous()
+        return orig_linear(x, w, bias)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "bmm", _chk_bmm)
+        mp.setattr(F, "linear", _chk_linear)
+        with torch.no_grad():
+            res = prop.forward_clip_from_features(
+                f16_seq, p8_seq, p4_seq, (64, 96), pmasks, hp, valid, enc, dec,
+                True, 1, None, False, True, True, True,
+            )
+            logits, obj_l, aux8, _, coarse, qual_seq, mm_seq = res
+            mm_logits, mm_iou = mm_seq
+            assert mm_logits.shape == (b, 3, k, 3, 16, 24)
+            assert mm_iou.shape == (b, 3, k, 3)
+            assert (mm_iou >= 0.0).all() and (mm_iou <= 1.0).all()
+            assert (mm_iou[0, :, 2] == 0.0).all() and (mm_iou[1, :, 1:] == 0.0).all()
+            # Distinct m=0, m=1, m=2 candidates from asymmetric [-0.25, +0.25] init
+            assert (mm_logits[:, :, :, 1] - mm_logits[:, :, :, 0]).abs().max().item() > 0.1
+            assert (mm_logits[:, :, :, 2] - mm_logits[:, :, :, 0]).abs().max().item() > 0.1
+            assert (mm_logits[:, :, :, 2] - mm_logits[:, :, :, 1]).abs().max().item() > 0.2
+    assert counts["bmm"] >= 39 and counts["linear4d"] == 0, counts
+
+    # 2. Eval argmax_m selection genuinely switches obj_logits to candidate m=2 when mm_cand_emb[1] boosts m=2 IoU!
+    with torch.no_grad():
+        prop.mem_quality.mm_select_gate.fill_(5.0)  # tanh(5.0) ~= 1.0
+        prop.mem_quality.mm_iou_delta.bias.fill_(8.0)
+        prop.mem_quality.mm_cand_emb[0].zero_()
+        prop.mem_quality.mm_cand_emb[1].fill_(2.0)
+        # Force mm_iou_delta to strongly prefer cand_idx=1 (m=2) over cand_idx=0 (m=1) & m=0
+        prop.mem_quality.mm_iou_delta.weight.fill_(1.0)
+        res_hi = prop.forward_clip_from_features(
+            f16_seq[:1], p8_seq[:1], p4_seq[:1], (64, 96), pmasks[:1], hp[:1], valid[:1], enc, dec,
+            True, 1, None, False, True, True, True,
+        )
+        _, obj_hi, _, _, _, _, (mm_l_hi, mm_i_hi) = res_hi
+        # At t=2, obj 0 must pick argmax candidate m=2 (whose upsampled logit matches obj_hi closely!)
+        best_m = mm_i_hi[0, 2, 0].argmax().item()
+        assert best_m in (1, 2)
+        up_best = F.interpolate(mm_l_hi[0, 2, 0, best_m : best_m + 1].unsqueeze(0), size=(64, 96), mode="bilinear", align_corners=False)[0, 0]
+        assert (obj_hi[0, 2, 0] - up_best).abs().max().item() < 1e-3
+
+    # 3. 0 graph breaks with return_coarse=True, return_quality=True, return_multimask=True
+    torch._dynamo.reset()
+    expl = torch._dynamo.explain(prop.forward_clip_from_features)(
+        f16_seq[:1], p8_seq[:1], p4_seq[:1], (64, 96), pmasks[:1], hp[:1], valid[:1], enc, dec,
+        True, 1, None, False, True, True, True,
+    )
+    assert expl.graph_break_count == 0, f"Wave-18 MultiMask propagator graph breaks: {expl.break_reasons}"
+
+
+def test_wave18_warm_start_exact_zero_diff_all_4_paths():
+    """Wave-18 Gate: exact 0.00e+00 Step-0 warm-start from W14/W15/W16/W17 (incl. active mem_qual_gate=0.25!) into MultiMask."""
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        pairs = (
+            ("vid_vit5_s8_sprint_memiou_128m", "vid_vit5_s8_sprint_multimask_128m"),
+            ("vid_vit5_s8_sprint_objptr_128m", "vid_vit5_s8_sprint_multimask_128m"),
+            ("vid_vit5_s8_sprint_discmf_128m", "vid_vit5_s8_sprint_multimask_128m"),
+            ("vid_vit5_s8_sprint_mfcorr16_128m", "vid_vit5_s8_sprint_multimask_128m"),
+        )
+        b, t, k, h, w = 1, 3, 2, 64, 96
+        torch.manual_seed(1802)
+        frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+        pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+        pmasks[:, 0, 0, 10:34, 16:48] = 1.0
+        pmasks[:, 1, 1, 24:54, 48:84] = 1.0
+        hp = torch.tensor([[[True, False], [False, True], [False, False]]], device=DEVICE)
+        valid = torch.ones(b, k, dtype=torch.bool, device=DEVICE)
+
+        for src_arch, dst_arch in pairs:
+            src = build_distill_vos_model(
+                src_arch, drop_path_rate=0.0, ref_hw=(64, 96), ref_t=4, window_t=4, max_recent_frames=2, mem_num_layers=1
+            ).to(DEVICE).eval()
+            _activate_all_wave17_gammas(src, 0.25)
+
+            dst = build_distill_vos_model(
+                dst_arch, drop_path_rate=0.0, ref_hw=(64, 96), ref_t=4, window_t=4, max_recent_frames=2, mem_num_layers=1
+            ).to(DEVICE).eval()
+            inc = dst.load_state_dict(src.state_dict(), strict=False)
+            assert inc.unexpected_keys == [], f"{src_arch}->{dst_arch} unexpected: {inc.unexpected_keys}"
+
+            with torch.no_grad():
+                o_src = src.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True)
+                o_dst = dst.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True)
+                assert (o_src["logits"] - o_dst["logits"]).abs().max().item() == 0.0, f"{src_arch}->{dst_arch} logits diff"
+                assert (o_src["obj_logits"] - o_dst["obj_logits"]).abs().max().item() == 0.0
+                assert (o_src["aux_logits_8"] - o_dst["aux_logits_8"]).abs().max().item() == 0.0
+                if "coarse_logits" in o_src:
+                    assert (o_src["coarse_logits"] - o_dst["coarse_logits"]).abs().max().item() == 0.0
+                if "pred_iou" in o_src:
+                    assert (o_src["pred_iou"] - o_dst["pred_iou"]).abs().max().item() == 0.0
+                    assert (o_src["pred_occ"] - o_dst["pred_occ"]).abs().max().item() == 0.0
+                    assert (o_src["disc_s16_feats"] - o_dst["disc_s16_feats"]).abs().max().item() == 0.0
+                assert "multimask_logits" in o_dst and "multimask_iou" in o_dst
+            del src, dst
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
+
+
+def test_wave18_short_train_fifo_masks_only_in_train_preserves_eval_and_0gb():
+    """Wave-18 Gate: `train_fifo_size=2` caps FIFO strictly during `self.training` (t>=3 differs, t<3 & eval 0.0 diff), 0 GB & 0 None grads."""
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.manual_seed(1803)
+        b, t, k, h, w = 1, 6, 2, 64, 96
+        frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+        pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+        pmasks[:, 0, 0, 10:34, 16:48] = 1.0
+        pmasks[:, 0, 1, 24:54, 48:84] = 1.0
+        hp = torch.zeros(b, t, k, dtype=torch.bool, device=DEVICE)
+        hp[:, 0, 0] = hp[:, 0, 1] = True
+        valid = torch.ones(b, k, dtype=torch.bool, device=DEVICE)
+
+        m = build_distill_vos_model(
+            "vid_vit5_s8_sprint_deep_memiou_128m",
+            drop_path_rate=0.0, ref_hw=(64, 96), ref_t=4, window_t=4, max_recent_frames=5, mem_num_layers=1,
+            train_fifo_size=2,
+        ).to(DEVICE)
+        assert m.propagator.train_fifo_size == 2
+
+        # 1. Eval mode: train_fifo_size=2 vs 0 -> exact 0.00e+00 identical!
+        m.eval()
+        with torch.no_grad():
+            o_ev2 = m.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True)
+            m.set_train_fifo_size(0)
+            o_ev0 = m.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True)
+            assert (o_ev2["logits"] - o_ev0["logits"]).abs().max().item() == 0.0
+
+        # 2. Train mode: t=0,1,2,3 (<=2 FIFO slots needed before t=4? At t=3 FIFO has t=1,2 (2 slots); at t=4 FIFO has t=1,2,3 (3 slots -> t=1 dropped!))
+        m.train()
+        with torch.no_grad():
+            m.set_train_fifo_size(0)
+            o_tr0 = m.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True)
+            m.set_train_fifo_size(2)
+            o_tr2 = m.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True)
+            assert (o_tr2["logits"][:, :4] - o_tr0["logits"][:, :4]).abs().max().item() == 0.0
+            assert (o_tr2["logits"][:, 4:] - o_tr0["logits"][:, 4:]).abs().max().item() > 1e-4
+
+        # 3. 0 None grads & active ptr_spatial_gamma grad under train_fifo_size=2!
+        m.zero_grad(set_to_none=True)
+        out_g = m.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True)
+        (out_g["logits"].float().square().mean() + 0.1 * out_g["aux_logits_8"].float().square().mean()).backward()
+        assert [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None] == []
+        assert m.propagator.obj_ptr.ptr_spatial_gamma.grad.abs().item() > 0.0
+
+        # 4. 0 graph breaks on propagator with train_fifo_size=2 in train() mode!
+        prop = MemoryBankAttentionPropagatorMemQuality(
+            mem_dim=64, num_layers=1, num_heads=4, max_recent_frames=5, num_object_slots=4,
+            corr_dim=32, disc_dim=32, num_recent_ptrs=3, num_long_ptrs=4, long_ptr_stride=4,
+        ).to(DEVICE).train()
+        prop.train_fifo_size = 2
+        enc = SharedMaskValueEncoder(mem_dim=64).to(DEVICE).train()
+        dec = UncIterCorr2PassMaskDecoder(mem_dim=64, p8_dim=64, p4_dim=32, proto8_dim=16, proto4_dim=16, unc_dim=16).to(DEVICE).train()
+        f16_s = torch.randn(1, 5, 64, 4, 6, device=DEVICE)
+        p8_s = torch.randn(1, 5, 64, 8, 12, device=DEVICE)
+        p4_s = torch.randn(1, 5, 32, 16, 24, device=DEVICE)
+        torch._dynamo.reset()
+        expl = torch._dynamo.explain(prop.forward_clip_from_features)(
+            f16_s, p8_s, p4_s, (64, 96), pmasks[:, :5], hp[:, :5], valid, enc, dec, True, 1, None, False, True, True
+        )
+        assert expl.graph_break_count == 0, f"Short-Train-FIFO graph breaks: {expl.break_reasons}"
+        del m, prop, enc, dec
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
+
+
+@pytest.mark.parametrize("arch", WAVE18_DISTILL_ARCH_NAMES)
+def test_wave18_active_gamma_causality_streaming_parity_predict_video_hook_and_bf16_state(arch: str):
+    """Wave-18 Gate: all 9/10 gates active -> 0.0 future leakage (incl. multimask_*), <5e-4 FP32 streaming parity, predict_video hooks & bf16 state."""
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cd = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        torch.manual_seed(1804)
+        m = build_distill_vos_model(
+            arch, drop_path_rate=0.0, ref_hw=(64, 96), ref_t=4, window_t=4, max_recent_frames=2, mem_num_layers=1
+        ).to(DEVICE).eval()
+        _activate_all_wave18_gammas(m, 0.25)
+
+        b, t, k, h, w = 2, 6, 3, 66, 102
+        frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+        pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+        pmasks[0, 0, 0, 10:34, 14:44] = 1.0
+        pmasks[0, 2, 1, 24:54, 48:84] = 1.0
+        pmasks[1, 0, 0, 18:46, 30:72] = 1.0
+        hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+        hp[0, 0, 0] = hp[0, 2, 1] = hp[0, 0, 2] = hp[1, 0, 0] = True
+        valid = torch.tensor([[True, True, False], [True, False, False]], device=DEVICE, dtype=torch.bool)
+
+        with torch.no_grad():
+            clip_out = m.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True, return_features=True)
+            check_keys = ["logits", "obj_logits", "coarse_logits", "pred_iou", "pred_occ", "disc_s16_feats", "feat_4", "feat_8", "feat_16"]
+            if "multimask" in arch:
+                assert clip_out["multimask_logits"].shape == (b, t, k, 3, 17, 26)
+                assert clip_out["multimask_iou"].shape == (b, t, k, 3)
+                assert (clip_out["multimask_iou"] >= 0.0).all() and (clip_out["multimask_iou"] <= 1.0).all()
+                check_keys.extend(["multimask_logits", "multimask_iou"])
+            else:
+                assert "multimask_logits" not in clip_out and "multimask_iou" not in clip_out
+
+            f_t4 = frames.clone()
+            f_t4[:, 4] += 2.0
+            clip_f4 = m.forward_clip(f_t4, pmasks, hp, valid_objects=valid, return_aux=True, return_features=True)
+            for key in check_keys:
+                assert (clip_out[key][:, :4] - clip_f4[key][:, :4]).abs().max().item() == 0.0, f"{arch} {key} leak"
+
+            with torch.enable_grad():
+                pv_logits = m.predict_video(frames.detach().requires_grad_(True), pmasks, hp, valid_objects=valid)
+            assert not pv_logits.requires_grad
+            assert (clip_out["logits"] - pv_logits).abs().max().item() < 5e-4
+            assert m._last_predict_occ is not None and m._last_predict_iou is not None
+            assert (clip_out["pred_occ"].float() - m._last_predict_occ).abs().max().item() < 5e-4
+            assert (clip_out["pred_iou"].float() - m._last_predict_iou).abs().max().item() < 5e-4
+            assert (pv_logits[0, :, 3] == NEG_INF_LOGIT).all()
+
+            st_bf = m.init_streaming_state(1, 2, h, w, DEVICE, torch.bfloat16)
+            mem_b0 = tensor_tree_nbytes(st_bf.mem_state)
+            full_b_wt = None
+            for ti in range(10):
+                fi = torch.randn(1, 3, h, w, device=DEVICE, dtype=torch.bfloat16)
+                pmi = pmasks[:1, 0, :2].to(torch.bfloat16) if ti == 0 else None
+                hpi = torch.tensor([[True, True]], device=DEVICE) if ti == 0 else torch.tensor([[False, False]], device=DEVICE)
+                with torch.amp.autocast(device_type=DEVICE.type, dtype=torch.bfloat16):
+                    lt_bf, _, st_bf = m.streaming_step(fi, pmi, hpi, st_bf, valid_objects=torch.ones(1, 2, dtype=torch.bool, device=DEVICE))
+                assert torch.isfinite(lt_bf).all()
+                assert tensor_tree_nbytes(st_bf.mem_state) == mem_b0
+                if ti == 4:
+                    full_b_wt = tensor_tree_nbytes(st_bf)
+            assert tensor_tree_nbytes(st_bf) == full_b_wt
+            check_target = st_bf if DEVICE.type == "cuda" else st_bf.mem_state
+            non_bf = [t_s.dtype for t_s in _iter_state_tensors(check_target) if t_s.is_floating_point() and t_s.dtype != torch.bfloat16]
+            assert non_bf == [], f"{arch} non-bf16 state tensors: {non_bf}"
+        del m
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cd
+
+
+@pytest.mark.parametrize("arch", WAVE18_DISTILL_ARCH_NAMES)
+def test_wave18_two_step_all_prompt_t1_grad_audit_and_muon_partitioning(arch: str):
+    """Wave-18 Gate: 2-step + all-prompt + T=2/T=1 grad audit (aux/oracle weights=0.0 AND >0.0), 0 Muon leaks & wd=0.0 scalars."""
+    import torch.nn.functional as F
+    from src.losses.distill_loss import HardVOSLoss
+    from src.optim.muon import MuonWithAuxAdamW, build_muon_param_groups
+
+    torch.manual_seed(1805)
+    m = build_distill_vos_model(
+        arch, drop_path_rate=0.0, ref_hw=(64, 96), ref_t=4, window_t=4, max_recent_frames=3, mem_num_layers=1,
+        train_fifo_size=2 if "deep" in arch else 0,
+    ).to(DEVICE).train()
+
+    for inc in (False, True):
+        groups = build_muon_param_groups(m, include_conv1x1=inc, weight_decay=0.05)
+        name_of = {id(p): n for n, p in m.named_parameters()}
+        for g in groups:
+            if g.get("use_muon", False):
+                for p in g["params"]:
+                    n = name_of[id(p)]
+                    assert not getattr(p, "_no_muon", False), f"{arch} Muon leak: {n}"
+                    assert p.ndim >= 2 and min(p.shape[0], p.numel() // p.shape[0]) >= 16, f"{arch} thin Muon: {n}"
+            else:
+                for p in g["params"]:
+                    n = name_of[id(p)]
+                    if getattr(p, "_no_weight_decay", False):
+                        assert g["weight_decay"] == 0.0, f"{arch} WD leak: {n}"
+
+    opt = MuonWithAuxAdamW(build_muon_param_groups(m, include_conv1x1=True, weight_decay=0.05), fused_adamw=False)
+    b, t, k, h, w = 2, 4, 3, 66, 102
+    frames = torch.randn(b, t, 3, h, w, device=DEVICE)
+    target_ids = torch.zeros(b, t, h, w, dtype=torch.long, device=DEVICE)
+    target_ids[0, :, 10:34, 14:44] = 1
+    target_ids[0, 1:, 24:54, 48:84] = 2
+    target_ids[1, :, 18:46, 30:72] = 1
+    pmasks = torch.zeros(b, t, k, h, w, device=DEVICE)
+    pmasks[0, 0, 0] = (target_ids[0, 0] == 1).float()
+    pmasks[0, 1, 1] = (target_ids[0, 1] == 2).float()
+    pmasks[1, 0, 0] = (target_ids[1, 0] == 1).float()
+    hp = torch.zeros(b, t, k, device=DEVICE, dtype=torch.bool)
+    hp[0, 0, 0] = hp[0, 1, 1] = hp[0, 0, 2] = hp[1, 0, 0] = True
+    valid = torch.tensor([[True, True, False], [True, False, False]], device=DEVICE, dtype=torch.bool)
+
+    # Step 1: aux_pass1=0 & ZERO iou/occ/disc/oracle loss -> STILL 0 None grads & ALL 9/10 gate grads > 0!
+    opt.zero_grad(set_to_none=True)
+    crit0 = HardVOSLoss(aux_pass1_weight=0.0)
+    out1 = m.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True)
+    loss1 = crit0(out1, target_ids, has_prompt=hp, valid_objects=valid)["loss"]
+    assert torch.isfinite(loss1)
+    loss1.backward()
+    assert [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None] == []
+    assert [n for n, p in m.named_parameters() if p.grad is not None and not torch.isfinite(p.grad).all()] == []
+    gates = [
+        m.mask_decoder.refine_gamma, m.mask_decoder.unc_refine_gamma,
+        m.propagator.corr16.mf_q_gamma, m.propagator.corr16.mf_out_gamma,
+        m.propagator.corr16.disc_q_gamma, m.propagator.corr16.disc_out_gamma,
+        m.propagator.obj_ptr.ptr_spatial_gamma, m.propagator.obj_ptr.obj_cross_gamma,
+        m.propagator.mem_quality.mem_qual_gate,
+    ]
+    if hasattr(m.propagator.mem_quality, "mm_select_gate"):
+        gates.append(m.propagator.mem_quality.mm_select_gate)
+    for gp in gates:
+        assert gp.grad.abs().item() > 0.0
+
+    opt.step()
+
+    # Step 2: WITH aux_pass1=0.25 + SmoothL1(pred_iou) + BCE(pred_occ) + disc_s16_feats + multimask oracle/iou!
+    opt.zero_grad(set_to_none=True)
+    crit1 = HardVOSLoss(aux_pass1_weight=0.25, aux_pass1_unc_boost=2.0)
+    out2 = m.forward_clip(frames, pmasks, hp, valid_objects=valid, return_aux=True)
+    loss2 = (
+        crit1(out2, target_ids, has_prompt=hp, valid_objects=valid)["loss"]
+        + 0.1 * F.smooth_l1_loss(out2["pred_iou"].float(), torch.full_like(out2["pred_iou"].float(), 0.7))
+        + 0.1 * F.binary_cross_entropy_with_logits(out2["pred_occ"].float(), torch.ones_like(out2["pred_occ"].float()))
+        + 0.05 * out2["disc_s16_feats"].float().square().mean()
+    )
+    if "multimask_logits" in out2:
+        loss2 = (
+            loss2
+            + 0.1 * out2["multimask_logits"].float().square().mean()
+            + 0.1 * F.smooth_l1_loss(out2["multimask_iou"].float(), torch.full_like(out2["multimask_iou"].float(), 0.7))
+        )
+    assert torch.isfinite(loss2)
+    loss2.backward()
+    assert [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None] == []
+    active_prefixes = ("propagator.mem_quality.", "propagator.obj_ptr.", "propagator.corr16.disc_", "mask_decoder.unc_", "mask_decoder.mm_")
+    softmax_shift_invariant = {"propagator.obj_ptr.cur_sal_proj.bias"}
+    zero_s2 = [
+        n for n, p in m.named_parameters()
+        if n.startswith(active_prefixes)
+        and n not in softmax_shift_invariant
+        and (p.grad is None or p.grad.abs().max().item() == 0.0)
+    ]
+    assert zero_s2 == [], f"{arch} Step-2 zero grads on Wave-18 params: {zero_s2}"
+
+    # Step 3: all-prompt clip -> 0 None grads
+    opt.zero_grad(set_to_none=True)
+    out_ap = m.forward_clip(frames, pmasks, torch.ones_like(hp), valid_objects=valid, return_aux=True)
+    (out_ap["logits"].float().square().mean() + 0.1 * out_ap["aux_logits_8"].float().square().mean()).backward()
+    assert [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None] == []
+
+    # Step 4: T=2 full model 0 None grads, T=1 all Wave-15..18 params 0 None grads
+    opt.zero_grad(set_to_none=True)
+    out_t2 = m.forward_clip(frames[:, :2], pmasks[:, :2], hp[:, :2], valid_objects=valid, return_aux=True)
+    (out_t2["logits"].float().square().mean() + 0.1 * out_t2["aux_logits_8"].float().square().mean()).backward()
+    assert [n for n, p in m.named_parameters() if p.requires_grad and p.grad is None] == []
+
+    opt.zero_grad(set_to_none=True)
+    out_t1 = m.forward_clip(frames[:, :1], pmasks[:, :1], hp[:, :1], valid_objects=valid, return_aux=True)
+    (out_t1["logits"].float().square().mean() + 0.1 * out_t1["aux_logits_8"].float().square().mean()).backward()
+    assert [n for n, p in m.named_parameters() if n.startswith(active_prefixes) and p.requires_grad and p.grad is None] == []
+    del m, opt
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def test_wave18_t500_0b_drift_multimask_propagator_stress():
+    """Wave-18 Gate: T=500 consecutive streaming steps on MultiMask propagator (mem_qual_gate=0.5, mm_select_gate=0.5) -> exact 0B drift."""
+    torch.manual_seed(1806)
+    d, h16, w16, k = 64, 4, 6, 4
+    prop = MemoryBankAttentionPropagatorMultiMask(
+        mem_dim=d, num_layers=1, num_heads=4, max_recent_frames=3, num_object_slots=4,
+        corr_dim=32, disc_dim=32, num_recent_ptrs=6, num_long_ptrs=10, long_ptr_stride=8,
+    ).to(DEVICE).eval()
+    enc = SharedMaskValueEncoder(mem_dim=d).to(DEVICE).eval()
+    dec = MultiMaskUncIterCorr2PassMaskDecoder(
+        mem_dim=d, p8_dim=d, p4_dim=32, proto8_dim=16, proto4_dim=16, unc_dim=16, mm_dim=16
+    ).to(DEVICE).eval()
+    with torch.no_grad():
+        for attr in ("mf_q_gamma", "mf_out_gamma", "disc_q_gamma", "disc_out_gamma"):
+            getattr(prop.corr16, attr).fill_(0.25)
+        prop.obj_ptr.ptr_spatial_gamma.fill_(0.25)
+        prop.obj_ptr.obj_cross_gamma.fill_(0.25)
+        prop.mem_quality.mem_qual_gate.fill_(0.5)
+        prop.mem_quality.mm_select_gate.fill_(0.5)
+        dec.refine_gamma.fill_(0.25)
+        dec.unc_refine_gamma.fill_(0.25)
+
+        st = prop.init_state(1, k, h16, w16, DEVICE, torch.bfloat16)
+        b0 = tensor_tree_nbytes(st)
+        pm0 = torch.zeros(1, k, 64, 96, device=DEVICE, dtype=torch.bfloat16)
+        for j in range(k):
+            pm0[:, j, 4 + 12 * j : 16 + 12 * j, 10 + 18 * j : 28 + 18 * j] = 1.0
+        hp0 = torch.ones(1, k, dtype=torch.bool, device=DEVICE)
+        hp1 = torch.zeros(1, k, dtype=torch.bool, device=DEVICE)
+        valid = torch.ones(1, k, dtype=torch.bool, device=DEVICE)
+        f16_c = torch.randn(1, d, h16, w16, device=DEVICE, dtype=torch.bfloat16)
+        p8_c = torch.randn(1, d, h16 * 2, w16 * 2, device=DEVICE, dtype=torch.bfloat16)
+        p4_c = torch.randn(1, 32, h16 * 4, w16 * 4, device=DEVICE, dtype=torch.bfloat16)
+
+        for step_t in range(500):
+            with torch.amp.autocast(device_type=DEVICE.type, dtype=torch.bfloat16):
+                logits, _, _, st, qual_pack, mm_pack = prop.step_from_features(
+                    f16=f16_c, p8=p8_c, p4=p4_c, out_hw=(64, 96),
+                    prompt_mask=pm0 if step_t == 0 else None,
+                    has_prompt=hp0 if step_t == 0 else hp1,
+                    valid_objects=valid, state=st, mask_encoder=enc, mask_decoder=dec,
+                    return_aux=False, return_quality=True, return_multimask=True,
+                )
+            assert torch.isfinite(logits).all() and torch.isfinite(qual_pack[0]).all() and torch.isfinite(mm_pack[1]).all()
+        assert tensor_tree_nbytes(st) == b0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Wave-18 multi-model Blackwell bf16 streaming regression")
+def test_wave18_multi_model_bf16_streaming_t50_cublas_regression():
+    """Wave-18 Blackwell cuBLAS regression: consecutive T=50 bf16 128x128 streaming across BOTH Wave-18 models (all 9/10 gates active) has 0 faults & 0B drift."""
+    h, w, k = 128, 128, 2
+    for repeat in range(2):
+        for arch in WAVE18_DISTILL_ARCH_NAMES:
+            model = None
+            try:
+                torch.manual_seed(1850 + repeat)
+                model = build_distill_vos_model(arch, ref_hw=(384, 640), ref_t=8, window_t=8).to(DEVICE).eval()
+                _activate_all_wave18_gammas(model, 0.25)
                 model.enable_static_filter_cache()
                 pm0 = torch.zeros(1, k, h, w, device=DEVICE, dtype=torch.bfloat16)
                 pm0[:, 0, 20:60, 20:60] = 1.0

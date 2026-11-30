@@ -48,6 +48,8 @@ model:
   window_t: 8
   ref_hw: null
   max_recent_frames: 5
+  # Opt-in Wave-18 training-only short spatial FIFO cap (0 -> disabled/legacy max_recent_frames; eval always keeps max_recent_frames)
+  train_fifo_size: 0
   use_chunked_3d_fft: true
   mem_update_stride: 1
 
@@ -69,6 +71,19 @@ aux_teacher:
   compile_mode: default
   vision_chunk_size: 32
   local_files_only: false
+
+# Optional Wave-18 Born-Again / Cross-Family Frozen-Champion Logit Self-Distillation (opt-in)
+self_kd:
+  ckpt: ""
+  arch: ""
+  logit_weight: 0.0
+  temperature: 2.0
+  binary_weight: 1.0
+  multiclass_weight: 0.5
+  boundary_alpha: 1.0
+  boundary_kernel: 3
+  schedule: constant
+  min_ratio: 0.0
 
 loss:
   # Hard GT VOS (void-255 & zero mid-video prompt leakage)
@@ -100,6 +115,10 @@ loss:
   distractor_margin_weight: 0.0
   distractor_margin: 0.25
   distractor_topk: 32
+  # Opt-in Wave-18 SAM-2.1 Multi-Mask Oracle Winner-Takes-All Loss & M-head IoU Calibration (0.0 -> disabled)
+  multimask_oracle_weight: 0.0
+  multimask_iou_weight: 0.5
+  multimask_iou_beta: 0.1
   # Multi-scale video Feature KD (1x1 Conv + LayerNorm projectors kept outside student weights)
   feat_weight: 1.5
   feat_schedule: cosine
