@@ -2,9 +2,12 @@
 
 - **Audit Date (UTC):** 2026-11-30
 - **Auditor:** `supply-chain-hardener` (100% CPU-only, read-only against live environments & upstream trees)
-- **Host Audited:** `gemini1` (`aarch64`, `Python 3.13.15`, `uv 0.13.5`, `torch 2.15.0+cu132`, `triton 3.9.0`)
+- **Hosts Audited:**
+  - `gemini1` (`aarch64`, `Python 3.13.15`, `uv 0.13.5`, `torch 2.15.0+cu132`, `triton 3.9.0`)
+  - `gemini2` (`aarch64`, `Python 3.13.15`, `uv 0.13.5`, `torch 2.15.0+cu132`, `triton 3.9.0` — read-only SSH audit, zero host mutations)
 - **Scope:**
-  - Active Python environments: `/home/catid/exp4k_stage/venv`, `.pth`-chained `/home/catid/video_data/env`, and `PYTHONPATH` overlay `/dev/shm/gb300_pydeps` (`89` installed distributions / `86` unique packages / `28,708` PEP 376 `RECORD`-hashed files).
+  - Active Python environments on `gemini1`: `/home/catid/exp4k_stage/venv`, `.pth`-chained `/home/catid/video_data/env`, and `PYTHONPATH` overlay `/dev/shm/gb300_pydeps` (`89` installed distributions / `86` unique packages / `28,708` PEP 376 `RECORD`-hashed files).
+  - Active Python environment on `gemini2`: `/home/catid/video_data/env` (`73` installed distributions / `24,990` PEP 376 `RECORD`-hashed files — **100% bit-for-bit `RECORD` SHA-256 identical** to `gemini1`'s `/home/catid/video_data/env`).
   - First-party codebases: `gb300_speedup_lab/` (`141` files, including `gmoe_vs_latentmoe/`), `gb300_frontier_archs/` (`95` files, including `moe_video/`).
   - Upstream read-only visibility: `b300_400m_scratch/` (`90` files), `hyena_attn_128m/` (`111` files).
 
@@ -14,8 +17,9 @@
 
 | Surface | Status | `[P0]` | `[P1]` | `[P2]` | Summary |
 |---|---|---:|---:|---:|---|
-| Active Python Envs (`exp4k_venv` + `video_data_env` + `gb300_pydeps`) | **PASS** | `0` | `0` | `3` | `28,708 / 28,708` `RECORD` SHA-256 exact match; `0` tampered/missing/unhashed/orphan `.py`/`.so`; `0` `direct_url.json`; `0` `sitecustomize.py`/`usercustomize.py`; `0` `pip.conf`/`uv.toml` extra-index confusion. |
-| `gb300_speedup_lab/` + `gb300_frontier_archs/` | **PASS** | `0` | `0` | `4` | `0` `torch.load`, `0` `pickle`/`dill`/`cloudpickle`/`marshal`/`shelve`/`yaml.load`, `0` `trust_remote_code=True`, `0` unpinned HF downloads, `0` runtime `pip`/`uv`/`curl`/`torch.hub`, `0` `shell=True`, `0` bare `eval`/`exec`. |
+| Active Python Envs — `gemini1` (`exp4k_venv` + `video_data_env` + `gb300_pydeps`) | **PASS** | `0` | `0` | `2` | `28,708 / 28,708` `RECORD` SHA-256 exact match; `0` tampered/missing/unhashed/orphan `.py`/`.so`; `0` `direct_url.json`; `0` `sitecustomize.py`/`usercustomize.py`; `0` `pip.conf`/`uv.toml` extra-index confusion. |
+| Active Python Env — `gemini2` (`/home/catid/video_data/env`, read-only SSH) | **PASS** | `0` | `0` | `1` | `24,990 / 24,990` `RECORD` SHA-256 exact match across `73` dists; `0` tampered/orphan `.py`/`.so`; `0` `sitecustomize.py`/`usercustomize.py`; `1` exact-SHA256 `setuptools` `distutils-precedence.pth`; **100% bit-for-bit identical `RECORD` SHA-256s vs `gemini1` `video_data_env`**; pinned in `env_integrity_manifest_gemini2.json`. |
+| `gb300_speedup_lab/` + `gb300_frontier_archs/` | **PASS** | `0` | `0` | `2` | `0` `torch.load`, `0` `pickle`/`dill`/`cloudpickle`/`marshal`/`shelve`/`yaml.load`, `0` `trust_remote_code=True`, `0` unpinned HF downloads, `0` runtime `pip`/`uv`/`curl`/`torch.hub`, `0` `shell=True`, `0` bare `eval`/`exec`. `infra/env.sh` hardened (P2-1 & P2-2 fixed). |
 | **New MoE Package (`gmoe_vs_latentmoe/` + `moe_video/`) for `8x B300` (`walnut`)** | **100% CLEAN** | `0` | `0` | `1` | Pure `torch` + `triton` + stdlib; zero external downloads, zero deserialization, zero `shell=True` (only minor `[P2]` shell quoting in `run_pilot.sh`). |
 | Upstream Read-Only (`b300_400m_scratch/` + `hyena_attn_128m/`) | **ADVISORY** | `0` | `24` | `2` | `17` × `torch.load(..., weights_only=False)` (`1` in `b300_400m_scratch`, `16` in `hyena_attn_128m`); `7` × unpinned HF downloads lacking 40-char commit SHA `revision=`. |
 
@@ -40,8 +44,8 @@
 
 | ID | Location | Category | Detail | Concrete Fix |
 |---|---|---|---|---|
-| **P2-1** | `gb300_speedup_lab/infra/env.sh:14` | `shell_pythonpath_trailing_colon` | `export PYTHONPATH="/home/catid/video_model:...:/dev/shm/gb300_pydeps:${PYTHONPATH:-}"` appends a trailing `:` when `PYTHONPATH` is unset, injecting `""` (current working directory) into `sys.path` and enabling CWD module shadowing if invoked from an untrusted directory. | Replace `${PYTHONPATH:-}` with `${PYTHONPATH:+:${PYTHONPATH}}` (eliminates trailing `:`). |
-| **P2-2** | `gb300_speedup_lab/infra/env.sh` | `hf_hub_offline_unset` | Does not export `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `HF_HUB_DISABLE_TELEMETRY=1`. | Export all three offline flags inside `env.sh` on training hosts so accidental network Hub fetches fail closed. |
+| **P2-1** | `gb300_speedup_lab/infra/env.sh:14` | `shell_pythonpath_trailing_colon` | **FIXED (Round 2):** Replaced `${PYTHONPATH:-}` with `${PYTHONPATH:+:${PYTHONPATH}}` so sourcing `env.sh` with unset/empty `PYTHONPATH` never injects `""` (CWD) into `sys.path`. Covered by regression test in `test_supply_chain_hardening.py`. | **RESOLVED.** |
+| **P2-2** | `gb300_speedup_lab/infra/env.sh:15-17` | `hf_hub_offline_unset` | **FIXED (Round 2):** Exported overridable defaults `HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"`, `TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"`, `HF_HUB_DISABLE_TELEMETRY="${HF_HUB_DISABLE_TELEMETRY:-1}"`. Covered by regression test in `test_supply_chain_hardening.py`. | **RESOLVED.** |
 | **P2-3** | `gb300_speedup_lab/infra/env.sh:17`, `gpu_lock.sh:72` | `shell_world_writable_tmp_lock` | `GB300_GPU_LOCK=/tmp/gb300_gpu1.lock` lives in world-writable `/tmp` (symlink / lock-DoS surface on shared hosts). | Move lock file to user-owned `0700` directory (e.g., `/dev/shm/gb300_cache/gpu1.lock` or `${XDG_RUNTIME_DIR}/gb300_gpu1.lock`). |
 | **P2-4** | `/dev/shm/gb300_pydeps` vs `exp4k_venv` & `video_data_env` | `package_shadowing_and_ephemeral_overlay` | `packaging==26.4` in `/dev/shm/gb300_pydeps` (on `PYTHONPATH`, highest precedence) shadows `packaging==26.3` in both `exp4k_venv` and `video_data_env`; `Pygments==2.21.0` is duplicated across `exp4k_venv` & `video_data_env`; two benign residual scripts (`bin/f2py`, `bin/numpy-config`) remain after `numpy` pruning; `/dev/shm` overlay is volatile `tmpfs`. | Consolidate into a single hash-locked venv (`uv sync --locked` / `requirements-gb300-locked.txt`) during the next maintenance window; remove orphan `bin/{f2py,numpy-config}` if overlay is rebuilt. |
 | **P2-5** | `gb300_speedup_lab/gmoe_vs_latentmoe/run_pilot.sh:4,9,16-22` | `shell_strict_quoting` | Uses `set -u` instead of `set -euo pipefail`, and leaves `$PKG`, `$RUNS`, `$out`, `$LOCK`, `$PY` unquoted (word-splitting risk if `PKG` env override contains whitespace). | Use `set -euo pipefail` and double-quote `"$PKG"`, `"$RUNS"`, `"$out"`, `"$LOCK"`, `"$PY"`. |
@@ -68,8 +72,11 @@
 |---|---:|---:|---:|---:|---:|---:|---|
 | `/dev/shm/gb300_pydeps` | 11 | 3,213 | 0 / 0 | 0 / 0 | 0 | 0 | `uv` (100%) |
 | `/home/catid/exp4k_stage/venv` | 5 | 505 | 0 / 0 | 0 / 0 | 0 *(2 allowlisted `.pth`)* | 0 | `uv` (100%) |
-| `/home/catid/video_data/env` | 73 | 24,990 | 0 / 0 | 0 / 0 | 0 | 0 | `uv` (100%) |
-| **Total** | **89** (`86` unique) | **28,708** | **0 / 0** | **0 / 0** | **0** | **0** | **`uv` (100%)** |
+| `/home/catid/video_data/env` (`gemini1`) | 73 | 24,990 | 0 / 0 | 0 / 0 | 0 | 0 | `uv` (100%) |
+| **Total (`gemini1`)** | **89** (`86` unique) | **28,708** | **0 / 0** | **0 / 0** | **0** | **0** | **`uv` (100%)** |
+| `/home/catid/video_data/env` (`gemini2`, read-only SSH) | 73 | 24,990 | 0 / 0 | 0 / 0 | 0 | 0 | `uv` (100%) |
+
+- **`gemini1` ↔ `gemini2` `video_data_env` Parity:** Verified **0 package diffs, 0 version diffs, and 0 `RECORD` SHA-256 diffs** across all `73` distributions (`24,990` files) and `distutils-precedence.pth` (`sha256: 2638ce9e2500e572a5e0de7faed6661eb569d1b696fcba07b0dd223da5f5d224`). `gemini2` has `0` `sitecustomize.py`/`usercustomize.py`, `0` `pip.conf`/`uv.toml`, `0` extra-index env vars, and `ENABLE_USER_SITE=False`.
 
 - **Notable Package Provenance Verified:**
   - `httpcore2==2.16.0` & `httpx2==2.16.0`: Verified legitimate Pydantic Services Inc. (`https://github.com/pydantic/httpx2`, Tom Christie) distributions required by `huggingface_hub==2.4.0`.
@@ -104,36 +111,34 @@ All artifacts live cleanly under `gb300_speedup_lab/security/` and `gb300_speedu
    - `--scan-repo`: AST + shell scanner enforcing zero unsafe deserialization (`torch.load` without `weights_only=True`, `pickle`/`dill`/`cloudpickle`/`marshal`/`shelve`/`joblib`, `np.load(..., allow_pickle=True)`, `yaml.load` without `SafeLoader`), zero `trust_remote_code=True`, zero unpinned HF downloads, zero runtime `pip`/`uv`/`torch.hub`, zero `shell=True`, zero bare/aliased `eval`/`exec`.
    - `--generate-manifest` & `--generate-lockfile`: Regenerates pinned manifests and wheel-only lockfiles offline.
 2. **`gb300_speedup_lab/security/env_integrity_manifest.json`**: Pinned `gemini1` snapshot (`89` packages, `28,708` verified files, `3` exact-SHA256 allowlisted `.pth` entries, `0` customize hooks).
-3. **`gb300_speedup_lab/security/requirements-gb300-locked.txt`**: Wheel-only hash-pinned lockfile (`57` Linux/universal packages, `401` PyPI wheel SHA-256 digests, zero sdist hashes — generated deterministically from `b300_400m_scratch/uv.lock`).
-4. **`gb300_speedup_lab/tests/test_supply_chain_hardening.py`**: CPU-only pytest suite covering synthetic malicious `.pth`, `sitecustomize.py`/`sitecustomize/` hooks, `RECORD` & dual-`RECORD` tamper detection, orphan `.py`/`.so` injection, AST scanner coverage (including aliased imports and `model.eval()` non-false-positive checks), shell checks, lockfile validation, and live `gemini1` repo + env gates.
+3. **`gb300_speedup_lab/security/env_integrity_manifest_gemini2.json`**: Pinned `gemini2` snapshot (`73` packages, `24,990` verified files, `1` exact-SHA256 allowlisted `setuptools` `distutils-precedence.pth`, `0` customize hooks — verified live `PASS` on `gemini2` via read-only SSH).
+4. **`gb300_speedup_lab/security/requirements-gb300-locked.txt`**: Wheel-only hash-pinned lockfile (`57` Linux/universal packages, `401` PyPI wheel SHA-256 digests, zero sdist hashes — generated deterministically from `b300_400m_scratch/uv.lock`).
+5. **`gb300_speedup_lab/tests/test_supply_chain_hardening.py`**: CPU-only pytest suite covering synthetic malicious `.pth`, `sitecustomize.py`/`sitecustomize/` hooks, `RECORD` & dual-`RECORD` tamper detection, orphan `.py`/`.so` injection, AST scanner coverage (including aliased imports and `model.eval()` non-false-positive checks), shell checks, `infra/env.sh` hardening regressions, `gemini2` manifest validation, lockfile validation, and live `gemini1` repo + env gates.
 
 ---
 
 ## 7. Host-by-Host Hardening Runbook (`gemini1`, `gemini2`, `walnut` `8x B300`)
 
-### A. `gemini1` (`1x GB300`, live training host — apply between GPU runs)
+### A. `gemini1` (`1x GB300`, live training host)
 1. **Pre-flight gate before training launches** (`~4–9s` CPU-only, zero GPU usage):
    ```bash
    CUDA_VISIBLE_DEVICES="" /home/catid/exp4k_stage/venv/bin/python \
      /home/catid/video_model/gb300_speedup_lab/security/verify_deps_integrity.py --all
    ```
-2. **Patch `gb300_speedup_lab/infra/env.sh` between GPU runs (fixes P2-1, P2-2, P2-3):**
-   ```bash
-   export PYTHONPATH="/home/catid/video_model:/home/catid/video_model/b300_400m_scratch/src:/dev/shm/gb300_pydeps${PYTHONPATH:+:${PYTHONPATH}}"
-   export HF_HUB_OFFLINE=1
-   export TRANSFORMERS_OFFLINE=1
-   export HF_HUB_DISABLE_TELEMETRY=1
-   export GB300_GPU_LOCK=/dev/shm/gb300_cache/gpu1.lock
-   ```
+2. **`gb300_speedup_lab/infra/env.sh` hardened (P2-1 & P2-2 applied):**
+   - `PYTHONPATH` uses `${PYTHONPATH:+:${PYTHONPATH}}` (zero trailing `:` / CWD injection).
+   - Exports overridable defaults `HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"`, `TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"`, `HF_HUB_DISABLE_TELEMETRY="${HF_HUB_DISABLE_TELEMETRY:-1}"`.
+   - `GB300_GPU_LOCK=/tmp/gb300_gpu1.lock` preserved for compatibility with active GPU jobs; migrate to `/dev/shm/gb300_cache/gpu1.lock` during a quiet window when zero jobs hold `/tmp/gb300_gpu1.lock`.
 3. **Next maintenance window (fixes P2-4):** Eliminate the ephemeral `/dev/shm/gb300_pydeps` overlay and dual-venv `.pth` chain by building a single locked venv using `requirements-gb300-locked.txt` (or `uv sync --project b300_400m_scratch --locked --extra dev`), then regenerate `env_integrity_manifest.json`.
 
-### B. `gemini2` (`1x GB300`, offline data/tracking/eval node)
-1. Run read-only reconnaissance and generate a host-local manifest (since `gemini2` may have a distinct venv package set):
+### B. `gemini2` (`1x GB300`, secondary training & offline data/tracking/eval node — AUDITED PASS)
+1. **Live audit complete & pinned in `gb300_speedup_lab/security/env_integrity_manifest_gemini2.json`:** `73` pkgs / `24,990` files exact `RECORD` SHA-256 match, `0 [P0]`, `0 [P1]`. Re-verify anytime via:
    ```bash
-   CUDA_VISIBLE_DEVICES="" python3 gb300_speedup_lab/security/verify_deps_integrity.py \
-     --verify-env --no-manifest --scan-repo
+   CUDA_VISIBLE_DEVICES="" /home/catid/video_data/env/bin/python \
+     gb300_speedup_lab/security/verify_deps_integrity.py \
+     --verify-env --manifest gb300_speedup_lab/security/env_integrity_manifest_gemini2.json
    ```
-2. Enforce `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` in all `tmux` worker environments; never use `PIP_EXTRA_INDEX_URL` / `UV_EXTRA_INDEX_URL`.
+2. Export `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` in all `tmux` worker and runner environments; never set `PIP_EXTRA_INDEX_URL` / `UV_EXTRA_INDEX_URL`.
 3. Never run ad-hoc `pip install` without `--require-hashes --only-binary=:all:` or `uv sync --locked` / `uv sync --frozen --offline`.
 
 ### C. `walnut` (`8x B300`, production multi-GPU training host — read-only from here; apply locally on `walnut`)

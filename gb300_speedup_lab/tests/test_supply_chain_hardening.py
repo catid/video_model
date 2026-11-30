@@ -546,3 +546,102 @@ class TestLiveRepoAndEnvHardening:
         assert payload["overall_ok"] is True
         assert payload["scan_repo"]["severity_counts"]["P0"] == 0
         assert payload["scan_repo"]["severity_counts"]["P1"] == 0
+
+    def test_infra_env_sh_hardening_no_trailing_colon_and_offline_defaults(self) -> None:
+        env_sh = REPO_ROOT / "gb300_speedup_lab" / "infra" / "env.sh"
+        assert env_sh.is_file()
+
+        # Static shell scan must report ZERO trailing-colon PYTHONPATH regressions on env.sh
+        sh_findings = scan_shell_source(env_sh.read_text(encoding="utf-8"), "gb300_speedup_lab/infra/env.sh")
+        assert not any(f.category == "shell_pythonpath_trailing_colon" for f in sh_findings), sh_findings
+
+        def _source_env(extra_env: dict[str, str]) -> dict[str, str]:
+            base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+            base_env.update(extra_env)
+            cmd = (
+                f'source "{env_sh}" && "{sys.executable}" -c '
+                '"import json, os; print(json.dumps({k: os.environ.get(k) for k in '
+                "['PYTHONPATH', 'HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE', 'HF_HUB_DISABLE_TELEMETRY', 'GB300_GPU_LOCK']}))\""
+            )
+            proc = subprocess.run(
+                ["bash", "-c", cmd],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return json.loads(proc.stdout)
+
+        # Case 1: PYTHONPATH unset -> no trailing ':', no empty/'.' CWD segment, offline defaults to "1"
+        unset_res = _source_env({})
+        pypath = unset_res["PYTHONPATH"]
+        assert pypath is not None and not pypath.endswith(":"), f"Trailing colon in PYTHONPATH: {pypath!r}"
+        parts = pypath.split(":")
+        assert "" not in parts and "." not in parts, f"CWD segment leaked into PYTHONPATH: {parts}"
+        assert unset_res["HF_HUB_OFFLINE"] == "1"
+        assert unset_res["TRANSFORMERS_OFFLINE"] == "1"
+        assert unset_res["HF_HUB_DISABLE_TELEMETRY"] == "1"
+        assert unset_res["GB300_GPU_LOCK"] == "/tmp/gb300_gpu1.lock"
+
+        hygiene = check_runtime_env_hygiene(
+            environ={k: v for k, v in unset_res.items() if v is not None},
+            git_dir=REPO_ROOT / ".git",
+        )
+        assert not any(f.category in ("pythonpath_cwd_injection", "hf_hub_offline_unset") for f in hygiene), hygiene
+
+        # Case 2: PYTHONPATH="" (explicit empty string) -> still no trailing ':'
+        empty_res = _source_env({"PYTHONPATH": ""})
+        assert not empty_res["PYTHONPATH"].endswith(":")
+        assert "" not in empty_res["PYTHONPATH"].split(":")
+
+        # Case 3: Pre-existing PYTHONPATH preserved without trailing ':'
+        custom_res = _source_env({"PYTHONPATH": "/opt/custom_a:/opt/custom_b"})
+        assert custom_res["PYTHONPATH"].endswith(":/opt/custom_a:/opt/custom_b")
+        assert "" not in custom_res["PYTHONPATH"].split(":")
+
+        # Case 4: Caller override HF_HUB_OFFLINE=0 / TRANSFORMERS_OFFLINE=0 / HF_HUB_DISABLE_TELEMETRY=0 respected
+        override_res = _source_env(
+            {
+                "HF_HUB_OFFLINE": "0",
+                "TRANSFORMERS_OFFLINE": "0",
+                "HF_HUB_DISABLE_TELEMETRY": "0",
+            }
+        )
+        assert override_res["HF_HUB_OFFLINE"] == "0"
+        assert override_res["TRANSFORMERS_OFFLINE"] == "0"
+        assert override_res["HF_HUB_DISABLE_TELEMETRY"] == "0"
+
+    def test_gemini2_manifest_valid_and_matches_video_data_env_schema(self) -> None:
+        g2_path = REPO_ROOT / "gb300_speedup_lab" / "security" / "env_integrity_manifest_gemini2.json"
+        assert g2_path.is_file(), "env_integrity_manifest_gemini2.json missing"
+        g2 = json.loads(g2_path.read_text(encoding="utf-8"))
+        g1 = json.loads(DEFAULT_MANIFEST_PATH.read_text(encoding="utf-8"))
+
+        assert g2["schema_version"] == 1
+        assert g2["machine"] == "aarch64"
+        assert g2["sys_executable"] == "/home/catid/video_data/env/bin/python"
+        assert g2["customize_allowlist"] == []
+        assert len(g2["site_dirs"]) == 1
+        g2_site = g2["site_dirs"][0]
+        assert g2_site["label"] == "video_data_env"
+        assert g2_site["path"] == "/home/catid/video_data/env/lib/python3.13/site-packages"
+        assert g2_site["package_count"] == len(g2_site["packages"]) >= 70
+        assert g2_site["total_verified_files"] >= 20000
+
+        # Every package carries a valid 64-char hex RECORD SHA-256 and zero direct_url installs
+        for norm, pkg in g2_site["packages"].items():
+            sha = pkg["record_sha256"]
+            assert len(sha) == 64 and all(c in "0123456789abcdef" for c in sha), f"Bad sha256 for {norm}: {sha}"
+            assert pkg["has_direct_url"] is False
+
+        # Strict .pth allowlist: only setuptools distutils-precedence.pth with valid 64-char sha256
+        assert len(g2["pth_allowlist"]) == 1
+        pth = g2["pth_allowlist"][0]
+        assert pth["relpath"] == "distutils-precedence.pth"
+        assert pth["allow_executable_import"] is True
+        assert len(pth["sha256"]) == 64
+
+        # Cross-check bit-for-bit parity against gemini1's video_data_env
+        g1_vde = [s for s in g1["site_dirs"] if s["label"] == "video_data_env"][0]
+        assert g2_site["packages"] == g1_vde["packages"]
+

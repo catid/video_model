@@ -11,7 +11,10 @@ export TRITON_CACHE_DIR=/dev/shm/gb300_cache/triton
 export TMPDIR=/dev/shm/gb300_cache/tmp
 export XDG_CACHE_HOME=/dev/shm/gb300_cache/xdg
 
-export PYTHONPATH="/home/catid/video_model:/home/catid/video_model/b300_400m_scratch/src:/dev/shm/gb300_pydeps:${PYTHONPATH:-}"
+export PYTHONPATH="/home/catid/video_model:/home/catid/video_model/b300_400m_scratch/src:/dev/shm/gb300_pydeps${PYTHONPATH:+:${PYTHONPATH}}"
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
+export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
+export HF_HUB_DISABLE_TELEMETRY="${HF_HUB_DISABLE_TELEMETRY:-1}"
 export GB300_PYTHON=/home/catid/exp4k_stage/venv/bin/python
 export GB300_VOS_DATA=/dev/shm/gb300_vos
 export GB300_GPU_LOCK=/tmp/gb300_gpu1.lock
