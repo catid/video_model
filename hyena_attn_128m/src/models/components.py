@@ -492,6 +492,114 @@ class SharedMaskValueEncoder(nn.Module):
         return self.fuse(torch.cat([f16, m_feat], dim=1))
 
 
+def compute_competitor_max_masks(
+    masks: torch.Tensor,
+    valid_objects: Optional[torch.Tensor] = None,
+    seen_objects: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Wave-20 O(K) exact leave-one-out max competitor mask `other_fg_mask[k] = max_{j != k} (p_j * active_j)`.
+
+    Strictly masked by `valid_objects & seen_objects` (immune to NaN/Inf in padded/unseen slots via `torch.where`),
+    exact `0.0` when `K <= 1` or no other active object exists, `0` graph breaks under `torch.compile`.
+    """
+    active: Optional[torch.Tensor] = None
+    if valid_objects is not None:
+        active = valid_objects.to(dtype=torch.bool, device=masks.device)
+    if seen_objects is not None:
+        s_bool = seen_objects.to(dtype=torch.bool, device=masks.device)
+        active = s_bool if active is None else (active & s_bool)
+
+    if active is not None:
+        while active.ndim < masks.ndim - 2:
+            active = active.unsqueeze(1)
+        m = torch.where(active.unsqueeze(-1).unsqueeze(-1), masks, torch.zeros_like(masks))
+    else:
+        m = masks
+
+    k_dim = m.shape[-3]
+    if k_dim <= 1:
+        return torch.zeros_like(m)
+
+    top2_vals, top2_idx = torch.topk(m, k=2, dim=-3)
+    view_shape = [1] * (m.ndim - 3) + [k_dim, 1, 1]
+    k_ids = torch.arange(k_dim, device=m.device, dtype=top2_idx.dtype).view(*view_shape)
+    is_top1 = k_ids == top2_idx.narrow(-3, 0, 1)
+    other_max = torch.where(is_top1, top2_vals.narrow(-3, 1, 1), top2_vals.narrow(-3, 0, 1))
+    return other_max.clamp(0.0, 1.0)
+
+
+class CompAwareMaskValueEncoder(SharedMaskValueEncoder):
+    """Wave-20 Competitor-Aware `s16` Memory Value Encoder (`CompMemEnc`).
+
+    Subclasses `SharedMaskValueEncoder` directly (`0` duplicate keys, `+17,824` params, `0B` extra state,
+    original `GroupNorm` intact — ZERO `RMSNorm2D`, `0` Muon leaks, `0` graph breaks).
+    Consumes exact leave-one-out `other_fg_mask = max_{j != k} (p_j * active_j)` alongside `f16` appearance
+    at stride-16 via a zero-initialized `comp_s16_out` projection -> **exact `0.00e+00` Step-0 warm-start**
+    from Wave-15/16/17/19 checkpoints AND **exact `0.00e+00`** on `K == 1` single-object videos even after training!
+    """
+
+    supports_comp_mem: bool = True
+
+    def __init__(self, mem_dim: int = 256, comp_f16_dim: int = 16, comp_hidden: int = 32) -> None:
+        super().__init__(mem_dim=mem_dim)
+        self.comp_f16_dim = int(comp_f16_dim)
+        self.comp_hidden = int(comp_hidden)
+        self.comp_f16_proj = nn.Conv2d(mem_dim, self.comp_f16_dim, kernel_size=1, bias=False)
+        # Input channels: [comp_area_16 (1), comp_max_16 (1), self_x_comp_overlap_16 (1), f16_comp (comp_f16_dim)]
+        self.comp_s16_enc = nn.Sequential(
+            nn.Conv2d(3 + self.comp_f16_dim, self.comp_hidden, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(self.comp_hidden), self.comp_hidden),
+            nn.GELU(),
+        )
+        self.comp_s16_out = nn.Conv2d(self.comp_hidden, mem_dim, kernel_size=1, bias=False)
+        nn.init.zeros_(self.comp_s16_out.weight)
+        self.comp_s16_out.weight._no_muon = True  # type: ignore[attr-defined]
+
+    def forward(
+        self,
+        f16: torch.Tensor,
+        mask: torch.Tensor,
+        other_mask: torch.Tensor,
+        comp_fg_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        v_base = super().forward(f16, mask, other_mask)
+        if comp_fg_mask is None:
+            return v_base
+        h16, w16 = f16.shape[-2], f16.shape[-1]
+        h_in, w_in = comp_fg_mask.shape[-2], comp_fg_mask.shape[-1]
+        ph = h16 * 16 - h_in
+        pw = w16 * 16 - w_in
+        comp_m = comp_fg_mask.float()
+        self_m = mask.float()
+        if ph >= 0 and pw >= 0:
+            if ph > 0 or pw > 0:
+                comp_m = F.pad(comp_m, (0, pw, 0, ph))
+                self_m = F.pad(self_m, (0, pw, 0, ph))
+            comp_area_16 = F.avg_pool2d(comp_m, kernel_size=16, stride=16)
+            comp_max_16 = F.max_pool2d(comp_m, kernel_size=16, stride=16)
+            self_area_16 = F.avg_pool2d(self_m, kernel_size=16, stride=16)
+        else:
+            comp_area_16 = F.interpolate(comp_m, size=(h16, w16), mode="bilinear", align_corners=False)
+            comp_max_16 = F.adaptive_max_pool2d(comp_m, output_size=(h16, w16))
+            self_area_16 = F.interpolate(self_m, size=(h16, w16), mode="bilinear", align_corners=False)
+        overlap_16 = (self_area_16 * comp_max_16).clamp(0.0, 1.0)
+        comp_halo_16 = F.max_pool2d(comp_max_16, kernel_size=3, stride=1, padding=1).clamp(0.0, 1.0).to(dtype=f16.dtype)
+
+        f16_comp = self.comp_f16_proj(f16) * comp_halo_16
+        comp_in = torch.cat(
+            [
+                comp_area_16.to(dtype=f16.dtype),
+                comp_max_16.to(dtype=f16.dtype),
+                overlap_16.to(dtype=f16.dtype),
+                f16_comp,
+            ],
+            dim=1,
+        )
+        comp_feat = self.comp_s16_enc(comp_in)
+        comp_delta = self.comp_s16_out(comp_feat) * comp_halo_16
+        return v_base + comp_delta.to(dtype=v_base.dtype)
+
+
 class SharedHighResMaskDecoder(nn.Module):
     """Shared P2/4 high-resolution mask readout decoder (identical across all 6 architectures)."""
 
@@ -1319,6 +1427,230 @@ class PS4xUncIterCorr2PassMaskDecoder(UncIterCorr2PassMaskDecoder):
         logits_full_base = F.interpolate(logits_4, size=out_hw, mode="bilinear", align_corners=False)
 
         # Wave-19 PixelShuffle-4x (`PS4x-GN`) edge-aware sub-pixel s4->s1 residual (`ps4_gamma == 0.0` at Step 0!)
+        norm_l4 = (logits_4.float().clamp(-8.0, 8.0) / 8.0).to(dtype=x4.dtype)
+        grad_l4 = _spatial_grad_mag(torch.sigmoid(logits_4.float())).to(dtype=x4.dtype)
+        ps4_feat = self.ps4_proj(torch.cat([x4, u_feat, norm_l4, grad_l4], dim=1))
+        ps4_sub = F.pixel_shuffle(self.ps4_subpix(ps4_feat), upscale_factor=4)
+        ps4_gate = torch.sigmoid(F.pixel_shuffle(self.ps4_edge_gate(ps4_feat), upscale_factor=4))
+        delta_ps4 = (ps4_gate * ps4_sub).to(dtype=logits_full_base.dtype)
+        if delta_ps4.shape[-2:] != out_hw:
+            if delta_ps4.shape[-2] >= out_hw[0] and delta_ps4.shape[-1] >= out_hw[1]:
+                delta_ps4 = delta_ps4[..., : out_hw[0], : out_hw[1]]
+            else:
+                delta_ps4 = F.interpolate(delta_ps4, size=out_hw, mode="bilinear", align_corners=False)
+
+        logits_full = (
+            logits_full_base + self.ps4_gamma.to(dtype=logits_full_base.dtype) * delta_ps4
+        ).reshape(b, k, out_hw[0], out_hw[1])
+
+        if return_pass1:
+            return logits_full, aux8, coarse_bk4
+        return logits_full, aux8
+
+
+class PS4xS8CorrMaskDecoder(PS4xUncIterCorr2PassMaskDecoder):
+    """Wave-20 `LocalCorrS8` + `PS4x-GN` Edge-Aware High-Res Mask Decoder.
+
+    Subclasses `PS4xUncIterCorr2PassMaskDecoder` directly (`0` duplicate keys, `+5,313` params over W19 `PS4x`,
+    `0B` decoder state, original `GroupNorm` intact — ZERO `RMSNorm2D`, `0` Muon leaks, `0` graph breaks).
+    Fuses `O(HW x 25)` stride-8 local 4D correspondence maps `[warped_local_s8, warped_other_s8, local_margin_s8, local_conf_s8]`
+    directly into stride-8 `up8_conv` features (feeding `aux_head_8`, `up4_conv`, Pass-1, Pass-2 & `PS4x-GN`) AND
+    smoothly blends crisp `s8` local warped mask/conf into Pass-2 flow-prior refinement under zero-init `s8_corr_gamma = 0.0`
+    (`exact 0.00e+00` Step-0 warm-start from Wave-15/16/17/19 checkpoints!).
+    """
+
+    supports_s8_corr: bool = True
+    S8_CORR_CHANNELS: int = 4  # [warped_local_s8, warped_other_s8, local_margin_s8, local_conf_s8]
+
+    def __init__(
+        self,
+        mem_dim: int = 256,
+        p8_dim: int = 256,
+        p4_dim: int = 128,
+        proto8_dim: int = 64,
+        proto4_dim: int = 48,
+        unc_dim: int = 32,
+        ps4_dim: int = 32,
+        s8_corr_hidden: int = 32,
+    ) -> None:
+        super().__init__(
+            mem_dim=mem_dim,
+            p8_dim=p8_dim,
+            p4_dim=p4_dim,
+            proto8_dim=proto8_dim,
+            proto4_dim=proto4_dim,
+            unc_dim=unc_dim,
+            ps4_dim=ps4_dim,
+        )
+        self.s8_corr_hidden = int(s8_corr_hidden)
+        self.s8_corr_fuse = nn.Sequential(
+            nn.Conv2d(self.S8_CORR_CHANNELS, self.s8_corr_hidden, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(_gn_groups(self.s8_corr_hidden), self.s8_corr_hidden),
+            nn.GELU(),
+            nn.Conv2d(self.s8_corr_hidden, 128, kernel_size=1, bias=False),
+        )
+        self.s8_corr_gamma = nn.Parameter(torch.tensor(0.0))
+        self.s8_corr_gamma._no_weight_decay = True  # type: ignore[attr-defined]
+        self.s8_corr_gamma._no_muon = True  # type: ignore[attr-defined]
+
+    def forward(
+        self,
+        readout: torch.Tensor,
+        f16: torch.Tensor,
+        p8: torch.Tensor,
+        p4: torch.Tensor,
+        out_hw: Tuple[int, int],
+        return_aux: bool = False,
+        valid_objects: Optional[torch.Tensor] = None,
+        seen_objects: Optional[torch.Tensor] = None,
+        warped_prev_s8: Optional[torch.Tensor] = None,
+        prev_flow_conf_s8: Optional[torch.Tensor] = None,
+        return_pass1: bool = False,
+        local_corr_s8: Optional[torch.Tensor] = None,
+    ) -> Union[
+        Tuple[torch.Tensor, Optional[torch.Tensor]],
+        Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor],
+    ]:
+        b, k, c16, h16, w16 = readout.shape
+        bk = b * k
+
+        r_flat = readout.reshape(bk, c16, h16, w16).contiguous()
+        f16_exp = f16.unsqueeze(1).expand(b, k, c16, h16, w16).reshape(bk, c16, h16, w16).contiguous()
+        x = self.in_fuse(torch.cat([r_flat, f16_exp], dim=1))
+
+        h8, w8 = p8.shape[-2:]
+        p8_exp = p8.unsqueeze(1).expand(b, k, p8.shape[1], h8, w8).reshape(bk, p8.shape[1], h8, w8).contiguous()
+        x = F.interpolate(x, size=(h8, w8), mode="bilinear", align_corners=False)
+        x = self.up8_conv(torch.cat([x, p8_exp], dim=1))
+
+        # Wave-20 O(HW x 25) stride-8 local 4D correspondence injection (`s8_corr_gamma == 0.0` at Step 0!)
+        eff_warped_prev_s8 = warped_prev_s8
+        eff_prev_flow_conf_s8 = prev_flow_conf_s8
+        if local_corr_s8 is not None:
+            if local_corr_s8.shape[-2:] != (h8, w8):
+                lc_s8 = F.interpolate(
+                    local_corr_s8.float(), size=(h8, w8), mode="bilinear", align_corners=False
+                ).to(dtype=x.dtype)
+            else:
+                lc_s8 = local_corr_s8.to(dtype=x.dtype)
+            x = x + self.s8_corr_gamma.to(dtype=x.dtype) * self.s8_corr_fuse(lc_s8)
+
+            blend = torch.tanh(self.s8_corr_gamma.float().abs() * 2.0).detach()
+            lc_w = lc_s8[:, 0:1].float().clamp(0.0, 1.0)
+            lc_c = lc_s8[:, 3:4].float().clamp(0.0, 1.0)
+            if eff_warped_prev_s8 is not None:
+                eff_warped_prev_s8 = (1.0 - blend) * eff_warped_prev_s8.float() + blend * lc_w
+                if eff_prev_flow_conf_s8 is not None:
+                    eff_prev_flow_conf_s8 = (1.0 - blend) * eff_prev_flow_conf_s8.float() + blend * lc_c
+                else:
+                    eff_prev_flow_conf_s8 = lc_c
+
+        aux8 = self.aux_head_8(x).reshape(b, k, h8, w8) if return_aux else None
+
+        h4, w4 = p4.shape[-2:]
+        p4_exp = p4.unsqueeze(1).expand(b, k, p4.shape[1], h4, w4).reshape(bk, p4.shape[1], h4, w4).contiguous()
+        x = F.interpolate(x, size=(h4, w4), mode="bilinear", align_corners=False)
+        x4 = self.up4_conv(torch.cat([x, p4_exp], dim=1))
+        coarse_4 = self.out_head(x4)  # [BK, 1, H4, W4]
+
+        coarse_bk4 = coarse_4.reshape(b, k, h4, w4)
+        if valid_objects is None:
+            valid_obj = torch.ones((b, k), dtype=torch.bool, device=readout.device)
+        else:
+            valid_obj = valid_objects.to(dtype=torch.bool, device=readout.device)
+        if seen_objects is None:
+            seen_obj = valid_obj
+        else:
+            seen_obj = seen_objects.to(dtype=torch.bool, device=readout.device) & valid_obj
+
+        agg_4 = soft_aggregate_logits(coarse_bk4.float(), valid_objects=valid_obj, seen_objects=seen_obj)
+        probs_full = torch.softmax(agg_4, dim=1)
+        probs_4 = probs_full[:, 1:]
+        other_4 = compute_other_masks(probs_4, seen_obj)
+
+        p_self_bk = probs_4.reshape(bk, 1, h4, w4)
+        p_other_bk = other_4.reshape(bk, 1, h4, w4)
+        ent_4 = 4.0 * p_self_bk * (1.0 - p_self_bk)
+        norm_coarse = coarse_4.float().clamp(-8.0, 8.0) / 8.0
+
+        e4 = _safe_l2_normalize(self.proto_proj_4(p4).float(), dim=1).contiguous()
+        bg_pure_4 = (1.0 - probs_4 - other_4).clamp(0.0, 1.0)
+        dilated_4 = F.max_pool2d(p_self_bk, kernel_size=5, stride=1, padding=2).reshape(b, k, h4, w4)
+        ring_bg_4 = (dilated_4 - probs_4).clamp(0.0, 1.0) * (1.0 - other_4).clamp(0.0, 1.0)
+
+        sim_fg_4 = _masked_proto_cosine(e4, probs_4)
+        sim_bg_4 = _masked_proto_cosine(e4, bg_pure_4)
+        sim_ring_4 = _masked_proto_cosine(e4, ring_bg_4)
+        margin_4 = sim_fg_4 - sim_ring_4
+
+        e8 = _safe_l2_normalize(self.proto_proj_8(p8).float(), dim=1).contiguous()
+        probs_8 = F.interpolate(p_self_bk, size=(h8, w8), mode="area").reshape(b, k, h8, w8)
+        other_8 = F.interpolate(p_other_bk, size=(h8, w8), mode="area").reshape(b, k, h8, w8)
+        bg_pure_8 = (1.0 - probs_8 - other_8).clamp(0.0, 1.0)
+
+        sim_fg_8 = F.interpolate(_masked_proto_cosine(e8, probs_8), size=(h4, w4), mode="bilinear", align_corners=False)
+        sim_bg_8 = F.interpolate(_masked_proto_cosine(e8, bg_pure_8), size=(h4, w4), mode="bilinear", align_corners=False)
+        margin_8 = sim_fg_8 - sim_bg_8
+
+        proto_edge = torch.cat(
+            [
+                sim_fg_8,
+                sim_bg_8,
+                margin_8,
+                sim_fg_4,
+                sim_bg_4,
+                sim_ring_4,
+                margin_4,
+                p_self_bk,
+                p_other_bk,
+                ent_4,
+                norm_coarse,
+            ],
+            dim=1,
+        ).to(dtype=x4.dtype)
+
+        ref_feat = self.refiner_4(torch.cat([x4, proto_edge], dim=1))
+        base_delta_4 = self.refine_head(ref_feat)
+
+        top2_vals = torch.topk(probs_full, k=2, dim=1).values
+        u_margin_b = (1.0 - (top2_vals[:, 0:1] - top2_vals[:, 1:2])).clamp(0.0, 1.0)
+        u_margin_bk = u_margin_b.unsqueeze(1).expand(b, k, 1, h4, w4).reshape(bk, 1, h4, w4).contiguous()
+        grad_p_bk = _spatial_grad_mag(p_self_bk)
+
+        seen_bk = seen_obj.float().reshape(bk, 1, 1, 1)
+        if eff_warped_prev_s8 is not None:
+            warped_prev_4 = (
+                F.interpolate(eff_warped_prev_s8.float(), size=(h4, w4), mode="bilinear", align_corners=False).clamp(0.0, 1.0)
+                * seen_bk
+            )
+            if eff_prev_flow_conf_s8 is not None:
+                flow_conf_4 = (
+                    F.interpolate(eff_prev_flow_conf_s8.float(), size=(h4, w4), mode="bilinear", align_corners=False).clamp(0.0, 1.0)
+                    * seen_bk
+                )
+            else:
+                flow_conf_4 = torch.ones_like(warped_prev_4) * seen_bk
+            warped_diff_4 = (warped_prev_4 - p_self_bk) * flow_conf_4
+        else:
+            warped_prev_4 = torch.zeros_like(p_self_bk)
+            flow_conf_4 = torch.zeros_like(p_self_bk)
+            warped_diff_4 = torch.zeros_like(p_self_bk)
+
+        unc_flow_in = torch.cat(
+            [u_margin_bk, grad_p_bk, warped_prev_4, warped_diff_4, flow_conf_4],
+            dim=1,
+        ).to(dtype=x4.dtype)
+        u_feat = self.unc_refiner_4(torch.cat([x4, unc_flow_in], dim=1))
+        u_gate = (0.5 + u_margin_bk.to(dtype=x4.dtype)) * torch.sigmoid(self.unc_gate_head(u_feat))
+        u_delta_4 = u_gate * self.unc_delta_head(u_feat)
+
+        logits_4 = (
+            coarse_4
+            + self.refine_gamma.to(dtype=coarse_4.dtype) * base_delta_4
+            + self.unc_refine_gamma.to(dtype=coarse_4.dtype) * u_delta_4
+        )
+        logits_full_base = F.interpolate(logits_4, size=out_hw, mode="bilinear", align_corners=False)
+
         norm_l4 = (logits_4.float().clamp(-8.0, 8.0) / 8.0).to(dtype=x4.dtype)
         grad_l4 = _spatial_grad_mag(torch.sigmoid(logits_4.float())).to(dtype=x4.dtype)
         ps4_feat = self.ps4_proj(torch.cat([x4, u_feat, norm_l4, grad_l4], dim=1))

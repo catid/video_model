@@ -406,6 +406,7 @@ class VOSTrainClipDataset(Dataset):
         synth_occlusion_len_range: Tuple[int, int] = (1, 3),
         synth_occlusion_full_prob: float = 0.65,
         synth_occlusion_cross_video_prob: float = 0.50,
+        lookalike_paste_prob: float = 0.0,
         temporal_stride_mix: bool = False,
         temporal_stride_choices: Tuple[int, ...] = (1, 2, 3, 4),
         autolabel_data_root: Optional[str | Path] = None,
@@ -482,6 +483,11 @@ class VOSTrainClipDataset(Dataset):
         if not (0.0 <= self.synth_occlusion_cross_video_prob <= 1.0):
             raise ValueError(
                 f"synth_occlusion_cross_video_prob must be in [0, 1], got {synth_occlusion_cross_video_prob}"
+            )
+        self.lookalike_paste_prob = float(lookalike_paste_prob)
+        if (not math.isfinite(self.lookalike_paste_prob)) or not (0.0 <= self.lookalike_paste_prob <= 1.0):
+            raise ValueError(
+                f"lookalike_paste_prob must be finite and in [0, 1], got {lookalike_paste_prob}"
             )
         self.temporal_stride_mix = bool(temporal_stride_mix)
         parsed_strides = tuple(sorted({int(s) for s in temporal_stride_choices}))
@@ -940,6 +946,13 @@ class VOSTrainClipDataset(Dataset):
                 clip_color=(clip_bright, clip_contrast, clip_sat, clip_hue),
                 rng=rng,
             )
+        if self.lookalike_paste_prob > 0.0:
+            cropped_rgbs_np, eff_priority_oid = self._apply_lookalike_distractor_paste(
+                cropped_rgbs_np=cropped_rgbs_np,
+                raw_masks=raw_masks,
+                priority_oid=eff_priority_oid,
+                rng=rng,
+            )
         frames_tensor = _normalize_rgb_clip(np.stack(cropped_rgbs_np, axis=0))  # [T, 3, H, W]
         return frames_tensor, raw_masks, eff_priority_oid
 
@@ -1248,6 +1261,159 @@ class VOSTrainClipDataset(Dataset):
 
         eff_prio = priority_oid if priority_oid is not None else target_oid
         return out_rgbs, out_masks, eff_prio
+
+    def _apply_lookalike_distractor_paste(
+        self,
+        *,
+        cropped_rgbs_np: List[np.ndarray],
+        raw_masks: np.ndarray,
+        priority_oid: Optional[int],
+        rng: random.Random,
+    ) -> Tuple[List[np.ndarray], Optional[int]]:
+        """Wave-20 Identical-Lookalike Distractor Copy-Paste Augmentation.
+
+        On `lookalike_paste_prob` fraction of clips, pastes a horizontally-flipped, laterally-shifted
+        clone of an active frame-0 target object across the clip strictly onto pure background pixels
+        (`raw_masks[t] == 0`) as an explicit hard-negative MOSE lookalike distractor.
+
+        Guarantees:
+        - Zero RNG calls & exact bit-for-bit legacy parity when `lookalike_paste_prob <= 0.0`.
+        - NEVER overwrites ANY real foreground object (`0 < raw_masks[t] < 255`) or void-255 pixel.
+        - `raw_masks` (and therefore `t=0` prompts & all GT targets) are 100% unmodified.
+        - Preserves/returns `eff_priority_oid` (matching `_apply_synthetic_midclip_occlusion`) so
+          the cloned object is guaranteed to be tracked in `chosen[:max_objects]` on crowded MOSE clips.
+        """
+        if self.lookalike_paste_prob <= 0.0:
+            return cropped_rgbs_np, priority_oid
+        t_len, h, w = raw_masks.shape
+        if t_len < 1 or h < 8 or w < 8:
+            return cropped_rgbs_np, priority_oid
+        if rng.random() >= self.lookalike_paste_prob:
+            return cropped_rgbs_np, priority_oid
+
+        m0 = raw_masks[0]
+        frame_area = float(max(h * w, 1))
+        cand_oids: List[int] = []
+        for x in np.unique(m0):
+            oid = int(x)
+            if not (0 < oid < 255):
+                continue
+            px = int(np.count_nonzero(m0 == oid))
+            if px >= 16 and (float(px) / frame_area) <= 0.35:
+                cand_oids.append(oid)
+        if not cand_oids:
+            return cropped_rgbs_np, priority_oid
+
+        if priority_oid is not None and priority_oid in cand_oids:
+            target_oid = int(priority_oid)
+        else:
+            target_oid = int(rng.choice(cand_oids))
+
+        ys0, xs0 = np.nonzero(m0 == target_oid)
+        if ys0.size < 16:
+            return cropped_rgbs_np, priority_oid
+        y0_0, y1_0 = int(ys0.min()), int(ys0.max()) + 1
+        x0_0, x1_0 = int(xs0.min()), int(xs0.max()) + 1
+        bh0 = max(y1_0 - y0_0, 1)
+        bw0 = max(x1_0 - x0_0, 1)
+        obj0_flip = (m0[y0_0:y1_0, x0_0:x1_0] == target_oid)[:, ::-1]
+
+        def _count_clean_paste_pixels(dy_c: int, dx_c: int) -> int:
+            dst_y0 = y0_0 + dy_c
+            dst_x0 = x0_0 + dx_c
+            dst_y1 = dst_y0 + bh0
+            dst_x1 = dst_x0 + bw0
+            cy0 = max(0, dst_y0)
+            cx0 = max(0, dst_x0)
+            cy1 = min(h, dst_y1)
+            cx1 = min(w, dst_x1)
+            if cy1 <= cy0 or cx1 <= cx0:
+                return 0
+            sy0 = cy0 - dst_y0
+            sx0 = cx0 - dst_x0
+            sy1 = sy0 + (cy1 - cy0)
+            sx1 = sx0 + (cx1 - cx0)
+            return int(np.count_nonzero(obj0_flip[sy0:sy1, sx0:sx1] & (m0[cy0:cy1, cx0:cx1] == 0)))
+
+        # Evaluate laterally-shifted candidate placements (right, left, mirror-x + small vertical jitter)
+        gap_min = max(4, bw0 // 8)
+        gap_max = max(gap_min + 4, min(w // 3, bw0 // 2 + 24))
+        dy_lim = min(max(bh0 // 3, 4), max(h // 6, 4))
+        cand_shifts: List[Tuple[int, int]] = []
+        for _ in range(3):
+            gap = rng.randint(gap_min, gap_max)
+            dy_j = rng.randint(-dy_lim, dy_lim)
+            cand_shifts.append((dy_j, bw0 + gap))
+            cand_shifts.append((dy_j, -(bw0 + gap)))
+        # Mirror horizontally across frame center as a clean fallback
+        mirror_dx = (w - x1_0) - x0_0
+        if abs(mirror_dx) >= max(8, bw0 // 2):
+            cand_shifts.append((0, mirror_dx))
+            cand_shifts.append((rng.randint(-dy_lim, dy_lim), mirror_dx))
+
+        rng.shuffle(cand_shifts)
+        best_shift: Optional[Tuple[int, int]] = None
+        best_clean = 0
+        for dy_c, dx_c in cand_shifts:
+            clean_px = _count_clean_paste_pixels(dy_c, dx_c)
+            if clean_px > best_clean:
+                best_clean = clean_px
+                best_shift = (dy_c, dx_c)
+        if best_shift is None or best_clean < 16:
+            return cropped_rgbs_np, priority_oid
+
+        base_dy, base_dx = best_shift
+        # Subtle clip-consistent drift so the lookalike moves realistically without locking rigidly
+        vx = rng.uniform(-1.5, 1.5)
+        vy = rng.uniform(-0.75, 0.75)
+
+        out_rgbs = list(cropped_rgbs_np)
+        last_vis_crop: Optional[Tuple[np.ndarray, np.ndarray, int, int]] = None
+        pasted_any = False
+        for t in range(t_len):
+            mt = raw_masks[t]
+            yst, xst = np.nonzero(mt == target_oid)
+            if yst.size >= 8:
+                y0_t, y1_t = int(yst.min()), int(yst.max()) + 1
+                x0_t, x1_t = int(xst.min()), int(xst.max()) + 1
+                obj_flip_t = (mt[y0_t:y1_t, x0_t:x1_t] == target_oid)[:, ::-1]
+                rgb_flip_t = cropped_rgbs_np[t][y0_t:y1_t, x0_t:x1_t][:, ::-1, :].copy()
+                last_vis_crop = (obj_flip_t, rgb_flip_t, y0_t, x0_t)
+            elif last_vis_crop is None:
+                continue
+
+            assert last_vis_crop is not None
+            obj_flip_t, rgb_flip_t, ref_y0, ref_x0 = last_vis_crop
+            bh_t, bw_t = obj_flip_t.shape
+            dst_y0 = ref_y0 + base_dy + int(round(vy * t))
+            dst_x0 = ref_x0 + base_dx + int(round(vx * t))
+            dst_y1 = dst_y0 + bh_t
+            dst_x1 = dst_x0 + bw_t
+
+            cy0 = max(0, dst_y0)
+            cx0 = max(0, dst_x0)
+            cy1 = min(h, dst_y1)
+            cx1 = min(w, dst_x1)
+            if cy1 <= cy0 or cx1 <= cx0:
+                continue
+
+            sy0 = cy0 - dst_y0
+            sx0 = cx0 - dst_x0
+            sy1 = sy0 + (cy1 - cy0)
+            sx1 = sx0 + (cx1 - cx0)
+
+            # Strictly paint ONLY onto pure background pixels (`mt == 0`); never touch FG or void-255!
+            paste_valid = obj_flip_t[sy0:sy1, sx0:sx1] & (mt[cy0:cy1, cx0:cx1] == 0)
+            if not paste_valid.any():
+                continue
+            rgb_t = out_rgbs[t].copy()
+            sub_rgb = rgb_t[cy0:cy1, cx0:cx1]
+            sub_rgb[paste_valid] = rgb_flip_t[sy0:sy1, sx0:sx1][paste_valid]
+            out_rgbs[t] = rgb_t
+            pasted_any = True
+
+        eff_prio = priority_oid if priority_oid is not None else (target_oid if pasted_any else None)
+        return out_rgbs, eff_prio
 
     @staticmethod
     def _apply_prompt_part_drop(

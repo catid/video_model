@@ -209,11 +209,22 @@ class BootstrappedCrossEntropyLoss(nn.Module):
 
 
 class SoftDiceLoss(nn.Module):
-    """Per-object Soft Dice Loss in FP32 with valid-object & valid-pixel masking."""
+    """Per-object Soft Dice / Recall-Balanced Tversky-Dice Loss in FP32 with valid masking.
 
-    def __init__(self, smooth: float = 1.0) -> None:
+    When `tversky_beta == 0.50` (default), reduces bit-for-bit to standard Soft Dice:
+      `2*TP / (sum(p) + sum(y))`.
+    When `tversky_beta > 0.50` (e.g. `0.58-0.60`), weights False Negatives (`beta`) harder than
+    False Positives (`1 - beta`) to boost tiny/occluded MOSE object recall:
+      `(2*TP + smooth) / (2*(1-beta)*sum(p) + 2*beta*sum(y) + smooth)`.
+    """
+
+    def __init__(self, smooth: float = 1.0, tversky_beta: float = 0.5) -> None:
         super().__init__()
+        beta = float(tversky_beta)
+        if (not math.isfinite(beta)) or not (0.0 < beta < 1.0):
+            raise ValueError(f"tversky_beta must be finite and in (0, 1), got {tversky_beta}")
         self.smooth = float(smooth)
+        self.tversky_beta = beta
 
     def forward_per_object(
         self,
@@ -221,7 +232,7 @@ class SoftDiceLoss(nn.Module):
         target_binary: torch.Tensor,
         valid_pixels: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Return per-(frame, object) Soft Dice loss tensor of shape `[N, K]`."""
+        """Return per-(frame, object) Soft Dice / Tversky-Dice loss tensor of shape `[N, K]`."""
         p = probs.float().clamp(0.0, 1.0)
         y = target_binary.float()
         if p.shape[0] == 0 or p.shape[1] == 0:
@@ -233,7 +244,12 @@ class SoftDiceLoss(nn.Module):
             y = y * vp
 
         inter = (p * y).sum(dim=(-2, -1))
-        denom = p.sum(dim=(-2, -1)) + y.sum(dim=(-2, -1))
+        if self.tversky_beta == 0.5:
+            denom = p.sum(dim=(-2, -1)) + y.sum(dim=(-2, -1))
+        else:
+            w_p = 2.0 * (1.0 - self.tversky_beta)
+            w_y = 2.0 * self.tversky_beta
+            denom = w_p * p.sum(dim=(-2, -1)) + w_y * y.sum(dim=(-2, -1))
         dice = (2.0 * inter + self.smooth) / (denom + self.smooth)
         return 1.0 - dice
 
@@ -357,6 +373,7 @@ class HardVOSLoss(nn.Module):
         multimask_iou_weight: float = 0.5,
         multimask_iou_beta: float = 0.1,
         hard_frame_mine_alpha: float = 0.0,
+        tversky_beta: float = 0.5,
     ) -> None:
         super().__init__()
         if float(empty_max_logit_weight) < 0.0:
@@ -421,6 +438,10 @@ class HardVOSLoss(nn.Module):
             raise ValueError(
                 f"hard_frame_mine_alpha must be finite and >= 0.0, got {hard_frame_mine_alpha}"
             )
+        if not math.isfinite(float(tversky_beta)) or not (0.0 < float(tversky_beta) < 1.0):
+            raise ValueError(
+                f"tversky_beta must be finite and in (0, 1), got {tversky_beta}"
+            )
         self.ce_weight = float(ce_weight)
         self.dice_weight = float(dice_weight)
         self.bce_weight = float(bce_weight)
@@ -448,9 +469,10 @@ class HardVOSLoss(nn.Module):
         self.multimask_iou_weight = float(multimask_iou_weight)
         self.multimask_iou_beta = float(multimask_iou_beta)
         self.hard_frame_mine_alpha = float(hard_frame_mine_alpha)
+        self.tversky_beta = float(tversky_beta)
 
         self.ce_loss = BootstrappedCrossEntropyLoss(top_p=bootstrapped_top_p)
-        self.dice_loss = SoftDiceLoss(smooth=1.0)
+        self.dice_loss = SoftDiceLoss(smooth=1.0, tversky_beta=self.tversky_beta)
 
     def current_top_p(self, step: int = 0, progress: Optional[float] = None) -> float:
         if progress is not None and self.warmup_frac is not None:
@@ -1673,6 +1695,7 @@ class DistillVOSLoss(nn.Module):
         multimask_iou_weight: float = 0.5,
         multimask_iou_beta: float = 0.1,
         hard_frame_mine_alpha: float = 0.0,
+        tversky_beta: float = 0.5,
         # Feature KD weights & schedule
         feat_weight: float = 1.0,
         feat_schedule: str = "cosine",
@@ -1722,6 +1745,8 @@ class DistillVOSLoss(nn.Module):
         stage1_logit_weight: float = 0.0,
         stage1_affinity_weight: Optional[float] = None,
         teacher_stop_frac: float = 1.0,
+        teacher_decay_mode: str = "step",
+        teacher_taper_start: float = 0.45,
         # Optional 3-Stage Progressive Memory Distillation:
         #   0..stage_mem_start: features_only fast spatial imprint
         #   stage_mem_start..teacher_stop_frac: full-video SAM-2.1 scene_mem_feat_16 + boundary-logit KD
@@ -1748,6 +1773,21 @@ class DistillVOSLoss(nn.Module):
             raise ValueError(f"stage1_frac must be in [0, 1), got {stage1_frac}")
         if not (0.0 <= teacher_stop_frac <= 1.0):
             raise ValueError(f"teacher_stop_frac must be in [0, 1], got {teacher_stop_frac}")
+        t_decay_mode = str(teacher_decay_mode).strip().lower()
+        if t_decay_mode not in ("step", "cosine"):
+            raise ValueError(
+                f"teacher_decay_mode must be 'step' or 'cosine', got {teacher_decay_mode!r}"
+            )
+        t_taper_start = float(teacher_taper_start)
+        if (not math.isfinite(t_taper_start)) or not (0.0 <= t_taper_start < 1.0):
+            raise ValueError(
+                f"teacher_taper_start must be finite and in [0, 1), got {teacher_taper_start}"
+            )
+        if t_decay_mode == "cosine" and teacher_stop_frac > 0.0 and t_taper_start >= teacher_stop_frac:
+            raise ValueError(
+                f"teacher_taper_start ({t_taper_start}) must be strictly < teacher_stop_frac ({teacher_stop_frac}) "
+                f"when teacher_decay_mode='cosine'"
+            )
         resolved_mem_start: Optional[float] = None
         if stage_mem_start is not None and float(stage_mem_start) > 0.0:
             resolved_mem_start = float(stage_mem_start)
@@ -1817,6 +1857,8 @@ class DistillVOSLoss(nn.Module):
             float(affinity_weight) if stage1_affinity_weight is None else float(stage1_affinity_weight)
         )
         self.teacher_stop_frac = float(teacher_stop_frac)
+        self.teacher_decay_mode = t_decay_mode
+        self.teacher_taper_start = t_taper_start
 
         self.stage_mem_start = resolved_mem_start
         self.mem_stage_feat_weight = (
@@ -1859,6 +1901,7 @@ class DistillVOSLoss(nn.Module):
             multimask_iou_weight=multimask_iou_weight,
             multimask_iou_beta=multimask_iou_beta,
             hard_frame_mine_alpha=hard_frame_mine_alpha,
+            tversky_beta=tversky_beta,
         )
         self.feature_kd = MultiScaleFeatureKDLoss(
             scale_weights=feat_scale_weights,
@@ -1927,11 +1970,24 @@ class DistillVOSLoss(nn.Module):
             return 1.0
         raise ValueError(f"Unsupported schedule={schedule!r}")
 
+    def _teacher_taper_mult(self, p: float) -> float:
+        """Wave-20 smooth cosine teacher taper over `[teacher_taper_start, teacher_stop_frac]`."""
+        if self.teacher_decay_mode != "cosine" or self.teacher_stop_frac <= 0.0:
+            return 1.0
+        if p <= self.teacher_taper_start:
+            return 1.0
+        if p >= self.teacher_stop_frac:
+            return 0.0
+        span = max(self.teacher_stop_frac - self.teacher_taper_start, 1e-8)
+        u = max(0.0, min(1.0, (p - self.teacher_taper_start) / span))
+        return 0.5 * (1.0 + math.cos(math.pi * u))
+
     def current_stage_state(self, progress: float) -> Dict[str, Any]:
         """Return full stage & loss-weight state for wall-clock `progress in [0, 1]`.
 
         Supports:
         - Standard 1-stage / 2-stage (`stage1_frac`, `teacher_stop_frac`)
+        - Smooth Cosine Teacher Weight Tapering (`teacher_decay_mode='cosine'`, `teacher_taper_start`)
         - 3-stage Progressive Memory Distillation (`stage_mem_start` in `(0, teacher_stop_frac)`):
             * Stage 1 (`0 <= p < stage_mem_start`): `features_only` fast spatial imprint (`w_logit=0`)
             * Stage 2 (`stage_mem_start <= p < teacher_stop_frac`): Full-Video SAM-2.1
@@ -1953,10 +2009,13 @@ class DistillVOSLoss(nn.Module):
                 "w_aux_affinity": 0.0,
                 "w_s8_feat": 0.0,
                 "w_self_kd_logit": 0.0,
+                "teacher_taper_mult": 0.0,
                 "use_scene_mem_feat": False,
                 "teacher_features_only": True,
                 "teacher_active": False,
             }
+
+        taper = self._teacher_taper_mult(p)
 
         # 3-Stage Progressive Memory Distillation mode
         if self.stage_mem_start is not None:
@@ -1971,13 +2030,14 @@ class DistillVOSLoss(nn.Module):
                 return {
                     "stage": 1,
                     "w_gt": self.gt_weight,
-                    "w_feat": self.feat_weight * feat_mult,
+                    "w_feat": self.feat_weight * feat_mult * taper,
                     "w_logit": 0.0,
-                    "w_affinity": self.affinity_weight,
-                    "w_aux_feat": self.aux_feat_weight * aux_feat_mult,
-                    "w_aux_affinity": self.aux_affinity_weight,
-                    "w_s8_feat": self.teacher_s8_weight * s8_mult,
-                    "w_self_kd_logit": self.self_kd_logit_weight * self_kd_mult,
+                    "w_affinity": self.affinity_weight * taper,
+                    "w_aux_feat": self.aux_feat_weight * aux_feat_mult * taper,
+                    "w_aux_affinity": self.aux_affinity_weight * taper,
+                    "w_s8_feat": self.teacher_s8_weight * s8_mult * taper,
+                    "w_self_kd_logit": self.self_kd_logit_weight * self_kd_mult * taper,
+                    "teacher_taper_mult": taper,
                     "use_scene_mem_feat": False,
                     "teacher_features_only": True,
                     "teacher_active": True,
@@ -1999,30 +2059,32 @@ class DistillVOSLoss(nn.Module):
             return {
                 "stage": 2,
                 "w_gt": self.gt_weight,
-                "w_feat": base_mem_feat * feat_mult,
-                "w_logit": self.mem_stage_logit_weight * logit_mult,
-                "w_affinity": base_mem_aff,
-                "w_aux_feat": base_mem_aux * aux_feat_mult,
-                "w_aux_affinity": self.aux_affinity_weight,
-                "w_s8_feat": base_mem_s8 * s8_mult,
-                "w_self_kd_logit": self.self_kd_logit_weight * self_kd_mult,
+                "w_feat": base_mem_feat * feat_mult * taper,
+                "w_logit": self.mem_stage_logit_weight * logit_mult * taper,
+                "w_affinity": base_mem_aff * taper,
+                "w_aux_feat": base_mem_aux * aux_feat_mult * taper,
+                "w_aux_affinity": self.aux_affinity_weight * taper,
+                "w_s8_feat": base_mem_s8 * s8_mult * taper,
+                "w_self_kd_logit": self.self_kd_logit_weight * self_kd_mult * taper,
+                "teacher_taper_mult": taper,
                 "use_scene_mem_feat": self.mem_stage_use_scene_mem_feat,
                 "teacher_features_only": False,
                 "teacher_active": True,
             }
 
-        # Legacy 1-stage / 2-stage video-native mode (100% bit-for-bit backward compatible)
+        # Legacy 1-stage / 2-stage video-native mode (100% bit-for-bit backward compatible when teacher_decay_mode='step')
         if self.stage1_frac > 0.0 and p < self.stage1_frac:
             return {
                 "stage": 1,
                 "w_gt": self.stage1_gt_weight,
-                "w_feat": self.stage1_feat_weight,
-                "w_logit": self.stage1_logit_weight,
-                "w_affinity": self.stage1_affinity_weight,
-                "w_aux_feat": self.stage1_aux_feat_weight,
-                "w_aux_affinity": self.aux_affinity_weight,
-                "w_s8_feat": self.stage1_teacher_s8_weight,
-                "w_self_kd_logit": self.self_kd_logit_weight,
+                "w_feat": self.stage1_feat_weight * taper,
+                "w_logit": self.stage1_logit_weight * taper,
+                "w_affinity": self.stage1_affinity_weight * taper,
+                "w_aux_feat": self.stage1_aux_feat_weight * taper,
+                "w_aux_affinity": self.aux_affinity_weight * taper,
+                "w_s8_feat": self.stage1_teacher_s8_weight * taper,
+                "w_self_kd_logit": self.self_kd_logit_weight * taper,
+                "teacher_taper_mult": taper,
                 "use_scene_mem_feat": (self.teacher_feat16_key == "scene_mem_feat_16"),
                 "teacher_features_only": (
                     self.stage1_logit_weight <= 0.0 and self.teacher_feat16_key == "feat_16"
@@ -2046,17 +2108,18 @@ class DistillVOSLoss(nn.Module):
         else:
             active_stage = 0
 
-        w_logit_now = self.logit_weight * logit_mult
+        w_logit_now = self.logit_weight * logit_mult * taper
         return {
             "stage": active_stage,
             "w_gt": self.gt_weight,
-            "w_feat": self.feat_weight * feat_mult,
+            "w_feat": self.feat_weight * feat_mult * taper,
             "w_logit": w_logit_now,
-            "w_affinity": self.affinity_weight,
-            "w_aux_feat": self.aux_feat_weight * aux_feat_mult,
-            "w_aux_affinity": self.aux_affinity_weight,
-            "w_s8_feat": self.teacher_s8_weight * s8_mult,
-            "w_self_kd_logit": self.self_kd_logit_weight * self_kd_mult,
+            "w_affinity": self.affinity_weight * taper,
+            "w_aux_feat": self.aux_feat_weight * aux_feat_mult * taper,
+            "w_aux_affinity": self.aux_affinity_weight * taper,
+            "w_s8_feat": self.teacher_s8_weight * s8_mult * taper,
+            "w_self_kd_logit": self.self_kd_logit_weight * self_kd_mult * taper,
+            "teacher_taper_mult": taper,
             "use_scene_mem_feat": (self.teacher_feat16_key == "scene_mem_feat_16"),
             "teacher_features_only": (w_logit_now <= 0.0 and self.teacher_feat16_key == "feat_16"),
             "teacher_active": True,

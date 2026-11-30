@@ -1963,6 +1963,8 @@ def main() -> None:
     parser.add_argument("--stage1-frac", type=float, default=None)
     parser.add_argument("--stage-mem-start", type=float, default=None, help="3-stage progressive mem KD transition frac")
     parser.add_argument("--teacher-stop-frac", type=float, default=None)
+    parser.add_argument("--teacher-decay-mode", type=str, choices=["step", "cosine"], default=None, help="Opt-in Wave-20 smooth cosine teacher weight tapering (step | cosine, default step)")
+    parser.add_argument("--teacher-taper-start", type=float, default=None, help="Wave-20 progress fraction where cosine teacher tapering begins (default 0.45)")
     parser.add_argument("--teacher-features-only", type=int, default=None)
     parser.add_argument("--teacher-hw", nargs=2, type=int, default=None, metavar=("H", "W"), help="Override SAM-2.1 teacher input resolution H W (e.g. 448 768)")
     parser.add_argument("--teacher-s8-weight", type=float, default=None, help="Zero-extra-FLOP SAM-2.1 high-res s8 KD weight (default 0.0)")
@@ -1982,6 +1984,7 @@ def main() -> None:
     parser.add_argument("--scale-jitter-prob", type=float, default=None, help="Opt-in Causal ROI-Zoom / wide scale-jitter prob (default 0.0)")
     parser.add_argument("--prompt-part-drop-prob", type=float, default=None, help="Opt-in tiny-guarded frame-0 prompt outer-slice drop prob (default 0.0)")
     parser.add_argument("--synth-occlusion-prob", type=float, default=None, help="Opt-in Wave-15 realistic mid-clip distractor-patch occlusion & re-entry prob (default 0.0)")
+    parser.add_argument("--lookalike-paste-prob", type=float, default=None, help="Opt-in Wave-20 identical-lookalike distractor copy-paste prob onto pure BG pixels (default 0.0)")
     parser.add_argument("--source-weights", type=str, default=None, help="Opt-in Wave-16 training-split source multipliers (e.g. 'mose:2.5,davis:1.5,autolabel:1.5'; '' disables)")
     parser.add_argument("--random-occlude-prob", type=float, default=None, help="GPU non-prompt frame occlusion prob")
     parser.add_argument("--empty-max-logit-weight", type=float, default=None, help="Opt-in empty-frame max-logit calibration weight (default 0.0)")
@@ -2003,6 +2006,7 @@ def main() -> None:
     parser.add_argument("--multimask-iou-weight", type=float, default=None, help="Wave-18 all-M IoU SmoothL1 weight inside multimask loss (default 0.5)")
     parser.add_argument("--multimask-iou-beta", type=float, default=None, help="Wave-18 multimask IoU SmoothL1 beta (default 0.1)")
     parser.add_argument("--hard-frame-mine-alpha", type=float, default=None, help="Opt-in Wave-19 Online Hard-Frame Mining strength alpha (default 0.0; detached per-frame clamp(1+a*(L_f/mean-1), 0.5, 2.5))")
+    parser.add_argument("--tversky-beta", type=float, default=None, help="Opt-in Wave-20 recall-balanced Tversky-Dice beta in (0, 1) (default 0.50 = exact standard Soft Dice)")
     parser.add_argument("--self-kd-ckpt", type=str, default=None, help="Opt-in Wave-18 frozen 128M champion ckpt path for Born-Again / Cross-Family logit self-KD")
     parser.add_argument("--self-kd-arch", type=str, default=None, help="Optional arch override for --self-kd-ckpt (auto-read from ckpt when omitted)")
     parser.add_argument("--self-kd-ckpt2", type=str, default=None, help="Opt-in Wave-19 2nd frozen heterogeneous champion ckpt path for Dual-Champion soft-prob ensemble self-KD")
@@ -2114,6 +2118,10 @@ def main() -> None:
         cfg["loss"]["stage_mem_start"] = float(args.stage_mem_start)
     if args.teacher_stop_frac is not None:
         cfg["loss"]["teacher_stop_frac"] = float(args.teacher_stop_frac)
+    if args.teacher_decay_mode is not None:
+        cfg["loss"]["teacher_decay_mode"] = str(args.teacher_decay_mode)
+    if args.teacher_taper_start is not None:
+        cfg["loss"]["teacher_taper_start"] = float(args.teacher_taper_start)
     if args.teacher_features_only is not None:
         cfg["teacher"]["features_only"] = bool(args.teacher_features_only)
     if args.teacher_hw is not None:
@@ -2154,6 +2162,8 @@ def main() -> None:
         cfg["data"]["prompt_part_drop_prob"] = float(args.prompt_part_drop_prob)
     if args.synth_occlusion_prob is not None:
         cfg["data"]["synth_occlusion_prob"] = float(args.synth_occlusion_prob)
+    if args.lookalike_paste_prob is not None:
+        cfg["data"]["lookalike_paste_prob"] = float(args.lookalike_paste_prob)
     if args.source_weights is not None:
         cfg["data"]["source_weights"] = str(args.source_weights)
     if args.random_occlude_prob is not None:
@@ -2196,6 +2206,8 @@ def main() -> None:
         cfg["loss"]["multimask_iou_beta"] = float(args.multimask_iou_beta)
     if args.hard_frame_mine_alpha is not None:
         cfg["loss"]["hard_frame_mine_alpha"] = float(args.hard_frame_mine_alpha)
+    if args.tversky_beta is not None:
+        cfg["loss"]["tversky_beta"] = float(args.tversky_beta)
     if args.self_kd_ckpt is not None:
         cfg["self_kd"]["ckpt"] = str(args.self_kd_ckpt)
     if args.self_kd_arch is not None:
@@ -2540,6 +2552,7 @@ def main() -> None:
     scale_jitter_prob = float(d_cfg.get("scale_jitter_prob", 0.0))
     prompt_part_drop_prob = float(d_cfg.get("prompt_part_drop_prob", 0.0))
     synth_occlusion_prob = float(d_cfg.get("synth_occlusion_prob", 0.0))
+    lookalike_paste_prob = float(d_cfg.get("lookalike_paste_prob", 0.0))
     empty_max_logit_weight = float(l_cfg.get("empty_max_logit_weight", 0.0))
     empty_max_logit_margin = float(l_cfg.get("empty_max_logit_margin", 1.0))
     empty_topk_pixels = int(l_cfg.get("empty_topk_pixels", 1024))
@@ -2560,6 +2573,9 @@ def main() -> None:
     multimask_iou_weight = float(l_cfg.get("multimask_iou_weight", 0.5))
     multimask_iou_beta = float(l_cfg.get("multimask_iou_beta", 0.1))
     hard_frame_mine_alpha = float(l_cfg.get("hard_frame_mine_alpha", 0.0))
+    tversky_beta = float(l_cfg.get("tversky_beta", 0.5))
+    teacher_decay_mode = str(l_cfg.get("teacher_decay_mode", "step")).strip().lower()
+    teacher_taper_start = float(l_cfg.get("teacher_taper_start", 0.45))
     self_kd_logit_weight = float(self_kd_cfg.get("logit_weight", 0.0)) if had_self_kd_teacher else 0.0
     self_kd_temp = float(self_kd_cfg.get("temperature", 2.0))
     self_kd_ens_alpha = float(self_kd_cfg.get("ens_alpha", 0.5))
@@ -2636,6 +2652,8 @@ def main() -> None:
             w12_parts.append(f"prompt_drop={prompt_part_drop_prob:g}")
         if synth_occlusion_prob > 0.0:
             w12_parts.append(f"synth_occ={synth_occlusion_prob:g}")
+        if lookalike_paste_prob > 0.0:
+            w12_parts.append(f"lkp={lookalike_paste_prob:g}")
         if temporal_stride_mix:
             w12_parts.append("stride_mix=1")
         if freeze_backbone_frac > 0.0:
@@ -2658,6 +2676,10 @@ def main() -> None:
             w12_parts.append(f"mm_w={multimask_oracle_weight:g}(iou={multimask_iou_weight:g})")
         if hard_frame_mine_alpha > 0.0:
             w12_parts.append(f"hfm={hard_frame_mine_alpha:g}")
+        if abs(tversky_beta - 0.5) > 1e-6:
+            w12_parts.append(f"tversky={tversky_beta:g}")
+        if teacher_decay_mode == "cosine" and teacher_stop_frac > 0.0:
+            w12_parts.append(f"taper=cos({teacher_taper_start:g}->{teacher_stop_frac:g})")
         if had_self_kd_teacher and self_kd_info is not None:
             if had_self_kd_teacher2 and self_kd_info2 is not None:
                 w12_parts.append(
@@ -2760,6 +2782,7 @@ def main() -> None:
         multimask_iou_weight=multimask_iou_weight,
         multimask_iou_beta=multimask_iou_beta,
         hard_frame_mine_alpha=hard_frame_mine_alpha,
+        tversky_beta=tversky_beta,
         self_kd_logit_weight=self_kd_logit_weight,
         self_kd_temperature=self_kd_temp,
         self_kd_binary_weight=float(self_kd_cfg.get("binary_weight", 1.0)),
@@ -2811,6 +2834,8 @@ def main() -> None:
         stage1_logit_weight=float(l_cfg.get("stage1_logit_weight", 0.0)),
         stage1_affinity_weight=l_cfg.get("stage1_affinity_weight"),
         teacher_stop_frac=teacher_stop_frac,
+        teacher_decay_mode=teacher_decay_mode,
+        teacher_taper_start=teacher_taper_start,
         stage_mem_start=stage_mem_start,
         mem_stage_feat_weight=l_cfg.get("mem_stage_feat_weight"),
         mem_stage_logit_weight=float(l_cfg.get("mem_stage_logit_weight", 0.5)),
@@ -2969,6 +2994,12 @@ def main() -> None:
         elif synth_occlusion_prob > 0.0:
             raise TypeError(
                 "data.synth_occlusion_prob > 0 requested, but VOSTrainClipDataset does not support synth_occlusion_prob"
+            )
+        if "lookalike_paste_prob" in ds_sig:
+            ds_kwargs["lookalike_paste_prob"] = lookalike_paste_prob
+        elif lookalike_paste_prob > 0.0:
+            raise TypeError(
+                "data.lookalike_paste_prob > 0 requested, but VOSTrainClipDataset does not support lookalike_paste_prob"
             )
         ds = VOSTrainClipDataset(**ds_kwargs)
         samp: Optional[Any]
@@ -4283,6 +4314,8 @@ def main() -> None:
             "source_weights": parsed_source_weights if parsed_source_weights else None,
             "source_sampling_shares": source_sampling_shares,
             "teacher_stop_frac": round(teacher_stop_frac, 4),
+            "teacher_decay_mode": teacher_decay_mode,
+            "teacher_taper_start": round(teacher_taper_start, 4),
             "stage_mem_start": None if stage_mem_start is None else round(stage_mem_start, 4),
             "logit_schedule": str(l_cfg.get("logit_schedule", "constant")),
             "logit_min_ratio": float(l_cfg.get("logit_min_ratio", 0.0)),
@@ -4292,6 +4325,7 @@ def main() -> None:
             "scale_jitter_prob": round(scale_jitter_prob, 4),
             "prompt_part_drop_prob": round(prompt_part_drop_prob, 4),
             "synth_occlusion_prob": round(synth_occlusion_prob, 4),
+            "lookalike_paste_prob": round(lookalike_paste_prob, 4),
             "random_occlude_prob": round(random_occlude_prob, 4),
             "empty_max_logit_weight": round(empty_max_logit_weight, 4),
             "empty_max_logit_margin": round(empty_max_logit_margin, 4),
@@ -4312,6 +4346,7 @@ def main() -> None:
             "multimask_iou_weight": round(multimask_iou_weight, 4),
             "multimask_iou_beta": round(multimask_iou_beta, 4),
             "hard_frame_mine_alpha": round(hard_frame_mine_alpha, 4),
+            "tversky_beta": round(tversky_beta, 4),
             "self_kd_ckpt": str(self_kd_cfg.get("ckpt", "") or "") or None,
             "self_kd_arch": (self_kd_info["arch"] if self_kd_info is not None else None),
             "self_kd_ckpt2": str(self_kd_cfg.get("ckpt2", "") or "") or None,

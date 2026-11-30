@@ -25,6 +25,8 @@ data:
   prompt_part_drop_prob: 0.0
   # Opt-in Wave-15 Realistic Synthetic Mid-Clip Occlusion & Re-Entry (0.0 -> disabled, T>=6 only)
   synth_occlusion_prob: 0.0
+  # Opt-in Wave-20 Identical-Lookalike Distractor Copy-Paste Augmentation (0.0 -> disabled; pastes h-flipped shifted clone onto pure BG pixels)
+  lookalike_paste_prob: 0.0
   # Opt-in GPU non-prompt frame random occlusion augmentation (strictly never touches prompt frames!)
   random_occlude_prob: 0.0
   random_occlude_min_area: 0.04
@@ -125,6 +127,8 @@ loss:
   multimask_iou_beta: 0.1
   # Opt-in Wave-19 Online Hard-Frame Mining (0.0 -> disabled; detached per-frame difficulty weight clamp(1 + a*(L_f/mean - 1), 0.5, 2.5))
   hard_frame_mine_alpha: 0.0
+  # Opt-in Wave-20 Recall-Balanced Gentle Tversky-Dice (0.50 -> exact standard Soft Dice; >0.50 boosts FN recall)
+  tversky_beta: 0.50
   # Multi-scale video Feature KD (1x1 Conv + LayerNorm projectors kept outside student weights)
   feat_weight: 1.5
   feat_schedule: cosine
@@ -176,6 +180,9 @@ loss:
   stage1_logit_weight: 0.0
   stage1_affinity_weight: 0.5
   teacher_stop_frac: 1.0
+  # Opt-in Wave-20 Smooth Cosine Teacher Weight Tapering ("step" -> legacy drop; "cosine" -> smooth 1->0 over [teacher_taper_start, teacher_stop_frac])
+  teacher_decay_mode: step
+  teacher_taper_start: 0.45
   # Optional 3-Stage Progressive Memory Distillation (null -> disabled, 100% backward compatible):
   #   0..stage_mem_start (features_only) -> stage_mem_start..teacher_stop_frac (full-video scene_mem_feat_16 + boundary-logit KD) -> teacher_stop_frac..1.0 (pure GT)
   stage_mem_start: null

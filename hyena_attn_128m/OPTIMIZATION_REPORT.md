@@ -619,6 +619,50 @@ Wave 19 delivers 3 strictly opt-in, 100% Wave-18 backward-compatible upgrades (`
 | **3-std Mean** (`D/M/Y`) | `66.38%` | `67.09%` | **`67.15%`** | **`+0.77 pp`** | **`+0.06 pp`** |
 | **5-ds Mean** | `68.61%` | `69.35%` | **`69.38%`** | **`+0.77 pp`** | **`+0.03 pp`** |
 
+---
+
+## 15. Wave 20: Identical-Lookalike Distractor Copy-Paste, Smooth Cosine Teacher Tapering, Recall-Balanced Tversky-Dice, & Pruned Top-4 Model Soup
+
+Wave 20 delivers 3 strictly opt-in, MOSE-targeting training/loss upgrades with 100% Wave-19 default backward compatibility (`configs/base_distill.yaml`, `src/data/vos_dataset.py`, `src/losses/distill_loss.py`, `src/optim/test_wave20_distill.py`, `src/train_distill.py`):
+
+### 15.1 Implemented Features (All Opt-In, Default OFF — 100% R1–R19 Backward-Compatible)
+1. **Identical-Lookalike Distractor Copy-Paste (`--lookalike-paste-prob 0.0` in `src/data/vos_dataset.py`)**:
+   - On `lookalike_paste_prob` fraction of clips, pastes a horizontally-flipped, laterally-shifted, gently-drifting clone of an active `t=0` target strictly onto pure background pixels (`raw_masks[t] == 0`) across the entire clip (carrying the last visible crop across occluded frames) as an explicit hard-negative MOSE lookalike distractor.
+   - Guarantees: zero RNG calls when `0.0` (bit-exact Wave-19 parity), `0` foreground or void-255 pixel overwrites, `100%` unmodified `raw_masks` and `t=0` prompts, and returns `eff_priority_oid` (matching `_apply_synthetic_midclip_occlusion`) so the cloned object is always tracked in `chosen[:max_objects]` on crowded MOSE clips (`20/20` real MOSE clips applied at `p=1.0`, `40/40` finite).
+2. **Smooth Cosine Teacher Weight Tapering (`--teacher-decay-mode step|cosine` default `step`, `--teacher-taper-start 0.45` in `src/losses/distill_loss.py` + `src/train_distill.py`)**:
+   - Eliminates abrupt S1→S2 teacher-drop loss cliffs by holding all teacher weights flat at `1.0` over `[0, teacher_taper_start]`, applying a smooth $C^1$ cosine ramp $0.5 (1 + \cos(\pi u))$ from `1.0 → 0.0` over `(teacher_taper_start, teacher_stop_frac)` across all teacher terms (`w_feat`, `w_logit`, `w_affinity`, `w_aux_feat`, `w_aux_affinity`, `w_s8_feat`, `w_self_kd_logit`) while keeping `w_gt` untouched, and dropping all teacher terms cleanly to exact `0.0` (`teacher_active=False`) at `progress >= teacher_stop_frac`.
+3. **Recall-Balanced Gentle Tversky-Dice (`--tversky-beta 0.50` in `src/losses/distill_loss.py` + `src/train_distill.py`)**:
+   - Generalizes `SoftDiceLoss` → `HardVOSLoss` → `DistillVOSLoss` to `(2*TP + smooth) / (2*(1-beta)*sum(p) + 2*beta*sum(y) + smooth)` in FP32 with valid-object & void-255 masking (`[0, 1]` bounded): bit-exact standard Soft Dice at `tversky_beta=0.50`, penalizing False Negatives harder than False Positives for `beta > 0.50` (e.g., `0.58`) to boost tiny/occluded MOSE recall.
+
+### 15.2 Isolated Wave-20 Blackwell GPU Verification (`work` + `cashew`, Joint `wave20_arch` + `wave20_distill`)
+- **Full Wave 1–20 Blackwell GPU Pytest (`work` GPU 0, `src/optim/test_distill_stack.py` + `test_wave12..20_distill.py`, `wave20_pytest_work.xml`)**: **`129 passed, 0 skipped, 0 failed` (`114.85s`)** (live post-polish CPU suite on `foureyes`: `126 passed, 3 skipped [GPU-only], 0 failed` in `99.28s`; `5/5` `test_wave20_distill.py` in `3.97s`).
+- **Real DataLoader Throughput & Integrity (`cashew`, `train_distill_v2_clips.json`, `384×640, T=8, K=3, bs=4, 4 workers`, 40 batches, `cashew_dataloader_lookalike.json`)**:
+  - `lookalike_paste_prob=0.0`: `234.82 ms/batch` (`17.03 clips/s`) → `lookalike_paste_prob=0.25`: **`237.42 ms/batch` (`16.85 clips/s`, `+1.11%` overhead, completely hidden behind GPU compute)**, `0` FG/void corruptions, `0` non-finite frames.
+- **2-GPU `cashew` DDP Regional-Compile Benchmarks (`384×640, T=8, K=3, bs=2×1`, Muon+conv1x1, all 11 Wave-20 gates incl. `s8_corr_gamma=0.25` & `comp_s16_out` active, isolated fresh subprocesses, `/home/catid/distill_vos_env/wave20_staging/distill/bench/cashew_ddp_*.json`)**:
+
+| Model (`~128M`) | Config | Median `ms/step` | Overhead | Peak VRAM | Steady Recompiles | NaNs | DDP Max Param Diff | Wave-20 Grad Norms & Taper Err |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `vid_vit5_s8_sprint_s8corr_128m` | OFF (`step, beta=0.50, lkp=0`) | `786.30 ms` | — | `36.53G` | `0` | `0` | `0.00e+00` | `s8=0.00935, comp=0.10367, err=0.0` |
+| `vid_vit5_s8_sprint_s8corr_128m` | **ON (`cos 0.45→0.65, beta=0.58, lkp=0.25`)** | **`790.70 ms`** | **`+0.56%`** | `36.56G` | **`0`** | **`0`** | **`0.00e+00`** | `s8=0.02532, comp=0.14121, err=0.0` |
+| `vid_hgha_s8corr_128m` | OFF (`step, beta=0.50, lkp=0`) | `829.99 ms` | — | `38.25G` | `0` | `0` | `0.00e+00` | `s8=0.02060, comp=0.00156, err=0.0` |
+| `vid_hgha_s8corr_128m` | **ON (`cos 0.45→0.65, beta=0.58, lkp=0.25`)** | **`837.01 ms`** | **`+0.85%`** | `38.28G` | **`0`** | **`0`** | **`0.00e+00`** | `s8=0.00936, comp=0.00116, err=0.0` |
+
+- **2-GPU `cashew` Real End-to-End `src.train_distill` Joint Smoke (`384×640, bs=2×1, 16 steps`, real `train_distill_v2_clips.json`, real offline `SAM-2.1 full_video`, `--lookalike-paste-prob 0.25 --teacher-decay-mode cosine --teacher-taper-start 0.45 --teacher-stop-frac 0.65 --tversky-beta 0.58 --ema-mode hexa_swa` + all W17 losses; `cashew_e2e_w20_report.json`)**:
+  - **`vid_vit5_s8_sprint_s8corr_128m`**: `40.89G` peak VRAM, `0` NaN skips, `0` steady recompiles, smooth cosine taper over steps `8–11` → exact `0.0` teacher drop at step `12` (`loss_feat=0.0, loss_logit_kd=0.0, loss_affinity=0.0`, `loss == loss_gt`, throughput `4.10 → 4.98 c/s`), BOTH `last.ckpt` & `best.ckpt` verified CPU `strict=True` pure-student (`570` aliases `0.00e+00`, `0` bad keys, `ref_hw=[384,640]`, `window_t=8`).
+  - **`vid_hgha_s8corr_128m`**: `42.73G` peak VRAM, `0` NaN skips, `0` steady recompiles, smooth cosine taper → exact `0.0` teacher drop at step `12` (`loss_feat=0.0, loss_logit_kd=0.0`), BOTH `last.ckpt` & `best.ckpt` verified CPU `strict=True` pure-student (`799` aliases `0.00e+00`, `0` bad keys, `ref_hw=[384,640]`, `window_t=8`).
+
+### 15.3 Pruned Top-4 vs 6-Way `work` Model Soup Ablation (`0%` Extra Cost, `work` 2G)
+- Comparing uniform parameter-space Model Soups (`vid_vit5_s8_mfcorr16_128m`, `746` aliases `0.00e+00`, read-only via `ensemble_eval.py`, `/home/catid/distill_vos_env/wave20_staging/distill/bench/work_soup_comparison.json`) shows that **pruning weaker/regressed members (`r14` pre-`ref_hw` and `r19` `HFM`-regressed)** strictly improves MOSE at both `ref_hw` settings:
+
+| Soup Variant | Members | `ref_hw` | `davis17` J&F (`flk`) | `mose_dev` J&F (`flk`) | Mean(D, M) | Delta MOSE vs 6-Way |
+|---|---|---|---:|---:|---:|---:|
+| Wave-19 5-Way Soup | `r14..r18` | `448×768` | `70.98%` (`0.0841`) | `53.46%` (`0.1814`) | `62.22%` | `+0.01 pp` |
+| 6-Way Uniform Soup | `r14..r19` | `448×768` | `70.98%` (`0.0818`) | `53.45%` (`0.1805`) | `62.21%` | — |
+| **Top-4 Pruned Soup** | **`r15..r18`** | **`448×768`** | **`70.98%` (`0.0837`)** | **`53.80%` (`0.1791`)** | **`62.39%`** | **`+0.35 pp` (`+1.02` vs `#1` 2G!)** |
+| 6-Way Uniform Soup | `r14..r19` | `384×640` | `70.96%` (`0.0839`) | `53.50%` (`0.1796`) | `62.23%` | — |
+| Top-4 Pruned Soup | `r15..r18` | `384×640` | `70.85%` (`0.0809`) | `53.62%` (`0.1797`) | `62.24%` | `+0.12 pp` |
+
+
 
 
 
