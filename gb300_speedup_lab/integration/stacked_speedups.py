@@ -43,6 +43,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "gen9_mxfp8_v2",
     "gen9_q1_v2_hybrid",
     "gluon_nvfp4_hyena_sm103",
+    "gluon_nvfp4_fp8_hpre_opt2",
     # W2 + P0-3 (loss-corr-kernels)
     "fused_vos_loss_v2",
     "gdn2_fast",
@@ -570,6 +571,18 @@ def _apply_gluon_nvfp4_hyena_sm103(ctx: SpeedupContext) -> None:
     ctx.meta["gluon_nvfp4_hyena_sm103"] = info
 
 
+def _apply_gluon_nvfp4_fp8_hpre_opt2(ctx: SpeedupContext) -> None:
+    bad = [f for f in _LEGACY_TRUNK_FP8_CONFLICTS if ctx.has(f)]
+    if bad:
+        raise ValueError(f"Cannot mix 'gluon_nvfp4_fp8_hpre_opt2' with legacy trunk patches: {bad}")
+    from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_fp8_hpre_opt2 import (
+        patch_trunk_gluon_opt2_fp8_hpre,
+    )
+
+    info = patch_trunk_gluon_opt2_fp8_hpre(ctx.model, save_hpre_fp8=True)
+    ctx.meta["gluon_nvfp4_fp8_hpre_opt2"] = info
+
+
 def _apply_mfbank_corr_q2_wave7(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.gen7b_kernels.mfbank_corr_q2_wave7 import (
         patch_mfbank_corr_q2_wave7,
@@ -888,6 +901,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "s17_stem_gdn2_640_fast": _apply_s17_stem_gdn2_640_fast,
         "s18_corr_loss_640_fast": _apply_s18_corr_loss_640_fast,
         "gluon_nvfp4_hyena_sm103": _apply_gluon_nvfp4_hyena_sm103,
+        "gluon_nvfp4_fp8_hpre_opt2": _apply_gluon_nvfp4_fp8_hpre_opt2,
         "wave7_l2_crossblock": _apply_wave7_l2_crossblock,
         "wave7_q1_nvfp4_qkv": _apply_wave7_q1_nvfp4_qkv,
     },
