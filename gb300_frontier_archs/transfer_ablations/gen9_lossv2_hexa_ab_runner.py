@@ -69,6 +69,13 @@ from gb300_speedup_lab.fp8_trunk.gen9_q1_v2_mxfp8_fast import (
     patch_trunk_gen9_q1_v2,
     unpatch_trunk_gen9_q1_v2,
 )
+from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_hyena_sm103 import (
+    clear_gluon_caches as clear_gluon_sm103_caches,
+    get_gluon_compiled_kernels as get_gluon_sm103_compiled_kernels,
+    is_gluon_sm103_available,
+    patch_trunk_gluon_sm103,
+    unpatch_trunk_gluon_sm103,
+)
 from gb300_speedup_lab.gen7b_kernels.mfbank_corr_q2_wave7 import patch_mfbank_corr_q2_wave7
 from gb300_speedup_lab.gen7b_kernels.vos_loss_gen9_v2 import (
     VOSLossGen9V2,
@@ -222,6 +229,8 @@ G9_LOSSV2_ARM8 = "g9_lossv2_arm8_chimera_b1_g9a6_q8"
 G9_LOSSV2_ARM8_600S = "g9_lossv2_arm8_chimera_600s"
 G9_LOSSV2_ARM9 = "g9_lossv2_arm9_chimera_640_emptyfloor"
 G9_LOSSV2_ARM10 = "g9_lossv2_arm10_chimera_5stage_t16_640"
+G9_LOSSV2_ARM11A = "g9_lossv2_arm11_chimera_gluon_empty25"
+G9_LOSSV2_ARM11B = "g9_lossv2_arm11b_chimera_2tap_gluon_empty25"
 
 GEN9_STAGE4_640_CURRICULUM_NAME = "g9a8_4stage_10_25_50_15_640"
 GEN9_STAGE4_640_CURRICULUM = HorizonCurriculum(
@@ -312,6 +321,16 @@ DEFAULT_G9_LOSSV2_ARM9_ANCHOR_JSON = (
     Path(__file__).resolve().parent
     / "results"
     / f"{G9_LOSSV2_ARM9}.json"
+)
+DEFAULT_G9_LOSSV2_ARM10_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM10}.json"
+)
+DEFAULT_G9_LOSSV2_ARM11A_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM11A}.json"
 )
 DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON = (
     Path(__file__).resolve().parent.parent
@@ -413,6 +432,10 @@ class Gen9LossV2ArmSpec:
     empty_logit_cooldown_floor: float | None = None
     # Gen 9A Arm 10 (`#660` P0 Law #4 Cure: 5-stage 512_T16 -> 640_T8 polish with optional Stage-5 512_T16 interleave!)
     stage5_t16_interleave_every: int = 0
+    # Gen 9B Arms 11a/11b (`#678`: Stage-2 Blackwell `sm_103` Gluon `4c32638` + `empty_floor=0.25`, PS4x vs 2-Tap!)
+    use_gluon_sm103: bool = False
+    model_kwargs: tuple[tuple[str, Any], ...] = ()
+    expect_ps4x: bool = True
 
 
 GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
@@ -713,6 +736,89 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
         empty_logit_cooldown_floor=0.25,
         stage5_t16_interleave_every=3,
     ),
+    G9_LOSSV2_ARM11A: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM11A,
+        short="g9_lossv2_arm11_chimera_gluon_empty25",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9B Arm 11a (`#678` — First `180s` Blackwell `sm_103` Gluon + `empty_floor=0.25` Super-Chimera "
+            "Proof on `PS4x`): exact `44.20%` Chimera Arm 8 (`7e19b23`: 4-stage `r7_4stage_15_25_45_15_fwd_interleave50`, "
+            "S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaPowerEMASWA gen9_cd10 + pure L_dist v2 ONLY + g9a_1 B1 "
+            "p_b1=0.40 + g9a_6 GDN2-Freeze/SAMURAI/1.23ms Triton Q8, occ_brier=0.0, occ_pos_weight=0.75) + "
+            "`4c32638` Stage-2 Blackwell `sm_103` Gluon (`patch_trunk_gluon_sm103`, `-1.36/-4.62 ms/step`, `0` spills!) "
+            "+ `empty_max_logit_weight 0.35 -> 0.25` stationary cooldown floor!"
+        ),
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=512,
+        use_hyena_640_wave10=False,
+        curriculum_name=GEN8A_CURRICULUM_NAME,
+        schedule_name=GEN8A_SCHEDULE_NAME,
+        occ_brier_weight=0.0,
+        eval_pure_640_primary=False,
+        use_b1_longstride_aug=True,
+        b1_mode="v8_clean",
+        b1_longstride_prob=0.40,
+        b1_compile_gpu_aug=True,
+        use_g9a6_pillar=True,
+        g9a6_enable_q8_triton=True,
+        g9a6_enable_gdn_freeze=True,
+        g9a6_enable_stride_motion=True,
+        q8_aux_weight=0.15,
+        q8_dist_weight=0.10,
+        occ_pos_weight=0.75,
+        base_empty_max_logit_weight=0.35,
+        empty_logit_cooldown_floor=0.25,
+        use_gluon_sm103=True,
+        expect_ps4x=True,
+    ),
+    G9_LOSSV2_ARM11B: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM11B,
+        short="g9_lossv2_arm11b_chimera_2tap_gluon_empty25",
+        preset="corrgdn2_2h2g4a_asym_mfbank_2tap_2048_l8",
+        description=(
+            "Gen 9B Arm 11b (`#678` — Apples-to-Apples `walnut` `60.19%` `2-Tap + PtrBank` Super-Chimera + "
+            "S16 + Gluon `4c32638` + `empty_floor=0.25` `180s` Proof): exact Arm 11a recipe (`S16` full `2-Tap` "
+            "`1.84-1.89x` decoder + `4c32638` Gluon `sm_103` + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaEMA + "
+            "pure L_dist v2 + g9a_1 B1 p=0.40 + g9a_6/Q8 + `empty_max_logit 0.35 -> 0.25`, `occ_pos=0.75`, "
+            "`occ_brier=0.0`, `17/17` orig `GroupNorm`, `48/48` Tier-1, `1.0000x` ZeRO-1) on `2-Tap + PtrBank`!"
+        ),
+        expected_gn=17,
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=512,
+        use_hyena_640_wave10=False,
+        curriculum_name=GEN8A_CURRICULUM_NAME,
+        schedule_name=GEN8A_SCHEDULE_NAME,
+        occ_brier_weight=0.0,
+        eval_pure_640_primary=False,
+        use_b1_longstride_aug=True,
+        b1_mode="v8_clean",
+        b1_longstride_prob=0.40,
+        b1_compile_gpu_aug=True,
+        use_g9a6_pillar=True,
+        g9a6_enable_q8_triton=True,
+        g9a6_enable_gdn_freeze=True,
+        g9a6_enable_stride_motion=True,
+        q8_aux_weight=0.15,
+        q8_dist_weight=0.10,
+        occ_pos_weight=0.75,
+        base_empty_max_logit_weight=0.35,
+        empty_logit_cooldown_floor=0.25,
+        use_gluon_sm103=True,
+        model_kwargs=(("use_ptr_dist_bank", True), ("ptr_dist_k_fg", 4), ("ptr_dist_k_neg", 4)),
+        expect_ps4x=False,
+    ),
 }
 
 GEN9_LOSSV2_ALIASES: dict[str, str] = {
@@ -766,6 +872,17 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     "chimera_5stage_t16_640": G9_LOSSV2_ARM10,
     "p0_law4_cure": G9_LOSSV2_ARM10,
     G9_LOSSV2_ARM10: G9_LOSSV2_ARM10,
+    "arm11": G9_LOSSV2_ARM11A,
+    "arm11a": G9_LOSSV2_ARM11A,
+    "g9_lossv2_arm11": G9_LOSSV2_ARM11A,
+    "g9_lossv2_arm11a": G9_LOSSV2_ARM11A,
+    "chimera_gluon_empty25": G9_LOSSV2_ARM11A,
+    G9_LOSSV2_ARM11A: G9_LOSSV2_ARM11A,
+    "arm11b": G9_LOSSV2_ARM11B,
+    "g9_lossv2_arm11b": G9_LOSSV2_ARM11B,
+    "chimera_2tap_gluon_empty25": G9_LOSSV2_ARM11B,
+    "2tap_chimera": G9_LOSSV2_ARM11B,
+    G9_LOSSV2_ARM11B: G9_LOSSV2_ARM11B,
 }
 
 
@@ -1591,6 +1708,22 @@ def _apply_gen9_trunk_and_s14_patches(
         raise RuntimeError(
             f"{spec.name}: expected {spec.expected_h} Hyena-640 Wave-10 modules patched, got {hyena_640_rep}"
         )
+    gluon_sm103_info: dict[str, int] | None = None
+    if spec.use_gluon_sm103:
+        gluon_sm103_info = dict(
+            patch_trunk_gluon_sm103(
+                raw_model,
+                enable_nvfp4_gluon=True,
+                enable_hyena_fft64_gluon=True,
+            )
+        )
+        if (
+            int(gluon_sm103_info.get("blocks_patched", 0)) != int(spec.n_layers)
+            or int(gluon_sm103_info.get("hyena_patched", 0)) != int(spec.expected_h)
+        ):
+            raise RuntimeError(
+                f"{spec.name}: expected Gluon sm_103 blocks={spec.n_layers}, hyena={spec.expected_h}, got {gluon_sm103_info}"
+            )
     ptr_w8_rep = patch_ptr_distractor_mfbank_wave8(raw_model, attach_if_disabled=False)
     if ptr_w8_rep.patched_native_ptr_banks != 1 or ptr_w8_rep.added_params != 0:
         raise RuntimeError(f"{spec.name}: expected 1 native PtrBank w/ 0 added params, got {ptr_w8_rep}")
@@ -1645,6 +1778,8 @@ def _apply_gen9_trunk_and_s14_patches(
         "gen9_decoder_2tap_ic2_fast": _to_jsonable(s16_dec_rep),
         "use_hyena_640_wave10": bool(eff_hyena_640),
         "hyena_640_wave10": _to_jsonable(hyena_640_rep),
+        "use_gluon_sm103": bool(spec.use_gluon_sm103),
+        "gluon_sm103": gluon_sm103_info,
         "native_gdn2_w6_blocks": n_native_g,
         "native_hyena_q3_blocks": n_native_h,
         "corr_hyena_fast": dict(corr_hyena_info),
@@ -1693,13 +1828,14 @@ def build_gen9_lossv2_stack(
     if dev.type == "cuda":
         torch.cuda.manual_seed_all(int(seed))
 
-    # 1. Build native `1716a62` model (`img_size=640` on Arm 5 so `HyenaND3D.l_cache=(1,40,40)`!)
+    # 1. Build native `1716a62` model (`img_size=640` on Arms 5/9/10; optional `model_kwargs` on 2-Tap+PtrBank Arm 11b!)
     raw_model = build_vos_model(
         spec.preset,
         t_len=8,
         img_size=int(spec.init_img_size),
         hyena_backend=("triton" if dev.type == "cuda" else "pytorch"),
         grad_checkpoint=False,
+        **dict(spec.model_kwargs),
     ).to(dev)
 
     # 1b. Optional Gen 9A `g9a_6` Complete Pillar (`CausalObjDistQ8Triton` + `GDN2` Layer-5 Freeze +
@@ -1754,8 +1890,11 @@ def build_gen9_lossv2_stack(
         raw_model.enable_channels_last_conv()
     cl_1x1_n = int(patch_channels_last_1x1(raw_model))
     ps4x_w8_rep = patch_ps4x_sobel_wave8(raw_model, fix_1x1_ddp_grad_stride=True)
-    if ps4x_w8_rep.patched_ps4x_modules != 1:
-        raise RuntimeError(f"{arm}: expected 1 ps4x_sobel_wave8 patched module, got {ps4x_w8_rep}")
+    expected_ps4x = 1 if spec.expect_ps4x else 0
+    if ps4x_w8_rep.patched_ps4x_modules != expected_ps4x:
+        raise RuntimeError(
+            f"{arm}: expected {expected_ps4x} ps4x_sobel_wave8 patched module(s), got {ps4x_w8_rep}"
+        )
     pre_param_ids = [id(p) for p in raw_model.parameters()]
 
     # 4. Exact Horizon-Law `hyb_norokls_normuon_v3` optimizer (static on Arms 1-8; exact `#798` dynamic on `arm8_600s`)
@@ -2256,6 +2395,7 @@ def run_gen9_lossv2_dry_run_audit(
                 img_size=int(spec.init_img_size),
                 hyena_backend="pytorch",
                 grad_checkpoint=False,
+                **dict(spec.model_kwargs),
             )
         expected_l_hw = int(spec.init_img_size) // 16
         hyena_lcaches = [
@@ -2302,11 +2442,16 @@ def run_gen9_lossv2_dry_run_audit(
         post_ids = [id(p) for p in m.parameters()]
         assert post_ids == pre_ids, f"Param IDs mutated on {arm}!"
 
-        # Clean unpatch round-trip verification for PtrBank-W8, Gen 9A Q1-v2, S16 decoder, Hyena-640 Wave-10, & g9a_6
+        # Clean unpatch round-trip verification for PtrBank-W8, Stage-2 Gluon sm_103, Gen 9A Q1-v2, S16 decoder, Hyena-640 Wave-10, & g9a_6
         un_ptr = unpatch_ptr_distractor_mfbank_wave8(m)
         assert un_ptr == 1
         mf_m = [x for x in m.modules() if isinstance(x, SelfBootstrappedMultiFrameBank)][0]
         assert not hasattr(mf_m, "_orig_wave8_compute_ptr_dist_features")
+        if spec.use_gluon_sm103:
+            un_gl = unpatch_trunk_gluon_sm103(m)
+            assert un_gl["blocks_unpatched"] == spec.n_layers and un_gl["hyena_unpatched"] == spec.expected_h, (
+                f"Unexpected Gluon sm_103 unpatch counts on {arm}: {un_gl}"
+            )
         un_g9 = unpatch_trunk_gen9_q1_v2(m)
         assert un_g9["blocks_restored"] == spec.n_layers and un_g9["fp8_linears_restored"] == spec.expected_tier1
         if eff_s16:
@@ -2440,6 +2585,10 @@ def run_gen9_lossv2_dry_run_audit(
             "native_hyena_q3_blocks": p_info["native_hyena_q3_blocks"],
             "use_hyena_640_wave10": bool(spec.use_hyena_640_wave10),
             "hyena_640_wave10": p_info["hyena_640_wave10"],
+            "use_gluon_sm103": bool(spec.use_gluon_sm103),
+            "gluon_sm103": p_info["gluon_sm103"],
+            "expect_ps4x": bool(spec.expect_ps4x),
+            "model_kwargs": dict(spec.model_kwargs),
             "occ_brier_weight": float(spec.occ_brier_weight),
             "occ_brier_cpu_check": brier_cpu_check,
             "use_b1_longstride_aug": bool(spec.use_b1_longstride_aug),
@@ -2513,6 +2662,8 @@ def run_gen9_lossv2_dry_run_audit(
         "g9_lossv2_arm5_anchor_present": DEFAULT_G9_LOSSV2_ARM5_ANCHOR_JSON.exists(),
         "g9_lossv2_arm7_anchor_present": DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON.exists(),
         "g9_lossv2_arm8_anchor_present": DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm9_anchor_present": DEFAULT_G9_LOSSV2_ARM9_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm10_anchor_present": DEFAULT_G9_LOSSV2_ARM10_ANCHOR_JSON.exists(),
         "g9_arm4_nobrier_anchor_present": DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON.exists(),
         "q1_arm4_600s_anchor_present": DEFAULT_Q1_ARM4_600S_ANCHOR_JSON.exists(),
         "hygiene_clean": True,
@@ -2717,6 +2868,8 @@ def run_gen9_lossv2_gpu_smoke(
         smoke_stages = ((256, 8, 0.05), (384, 8, 0.25), (512, 8, 0.55), (512, 16, 0.70))
     for sz, t_len, prog in smoke_stages:
         _reset_gen9_trunk_rings(raw_model)
+        if spec.use_gluon_sm103 and sz == 512 and t_len == 8:
+            clear_gluon_sm103_caches()
         for it in range(3):
             ms = _one_step(
                 step_c,
@@ -2753,6 +2906,11 @@ def run_gen9_lossv2_gpu_smoke(
     interleave_recompiles = int(dynamo_compile_count() - c_before_interleave)
 
     # 3. Verify Step-90% BF16 cooldown + lazy SWA activation (`swa_85`, `swa_90`, `swa_95`) + 0 recompiles!
+    gluon_compiled_tags = (
+        sorted({str(k[0]) for k in get_gluon_sm103_compiled_kernels() if isinstance(k, tuple) and k})
+        if spec.use_gluon_sm103
+        else []
+    )
     cd_sz = 640 if is_stage4_640 else 512
     c_before_cd = dynamo_compile_count()
     cd_info = _apply_gen9_cooldown_bf16(raw_model, opt)
@@ -2942,6 +3100,11 @@ def run_gen9_lossv2_gpu_smoke(
         "use_g9_s3_okls": bool(stack["stack_info"]["optimizer_stack"]["use_g9_s3_okls"]),
         "use_hyena_640_wave10": bool(stack["stack_info"]["use_hyena_640_wave10"]),
         "hyena_640_wave10": stack["stack_info"]["hyena_640_wave10"],
+        "use_gluon_sm103": bool(spec.use_gluon_sm103),
+        "gluon_sm103": stack["stack_info"]["gluon_sm103"],
+        "gluon_compiled_tags": gluon_compiled_tags,
+        "expect_ps4x": bool(spec.expect_ps4x),
+        "norm_counts": stack["norm_counts"],
         "occ_brier_weight": float(spec.occ_brier_weight),
         "use_b1_longstride_aug": bool(spec.use_b1_longstride_aug),
         "b1_gpu_smoke": b1_gpu_smoke,
@@ -2970,6 +3133,8 @@ def run_gen9_lossv2_gpu_smoke(
         "peak_vram_gib": peak_vram_gib,
     }
     del stack, model, raw_model, crit, eval_crit, opt, zclip, averagers
+    if spec.use_gluon_sm103:
+        clear_gluon_sm103_caches()
     torch.cuda.empty_cache()
     gc.collect()
     return res
@@ -3019,6 +3184,7 @@ def run_gen9_lossv2_iso_time(
         if tmp_root.exists():
             shutil.rmtree(tmp_root, ignore_errors=True)
         clear_cudnn_fp8_sdpa_cache()
+        clear_gluon_sm103_caches()
         torch.cuda.empty_cache()
         gc.collect()
 
@@ -3054,6 +3220,8 @@ def _run_gen9_lossv2_iso_time_inner(
     device = torch.device("cuda")
     torch._dynamo.reset()
     clear_cudnn_fp8_sdpa_cache()
+    if spec.use_gluon_sm103:
+        clear_gluon_sm103_caches()
     torch.cuda.empty_cache()
     gc.collect()
 
@@ -3215,6 +3383,8 @@ def _run_gen9_lossv2_iso_time_inner(
     # ---- Phase 2: Fresh Seed=42 Iso-Time Training Run ----
     torch._dynamo.reset()
     clear_cudnn_fp8_sdpa_cache()
+    if spec.use_gluon_sm103:
+        clear_gluon_sm103_caches()
     torch.cuda.reset_peak_memory_stats(device)
     t_wall0 = time.perf_counter()
 
@@ -3503,6 +3673,11 @@ def _run_gen9_lossv2_iso_time_inner(
 
     cudnn_fp8_fwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._FWD_PLAN_CACHE})
     cudnn_fp8_bwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._BWD_PLAN_CACHE})
+    gluon_compiled_tags = (
+        sorted({str(k[0]) for k in get_gluon_sm103_compiled_kernels() if isinstance(k, tuple) and k})
+        if spec.use_gluon_sm103
+        else []
+    )
 
     # Clean eval prep: guarantee pure BF16 + plain eager VOSLoss!
     _apply_gen9_cooldown_bf16(raw_model, optimizer=None)
@@ -3708,6 +3883,11 @@ def _run_gen9_lossv2_iso_time_inner(
             "use_s16_decoder": bool(stack["stack_info"]["use_s16_decoder"]),
             "use_g9_s3_okls": bool(stack["stack_info"]["optimizer_stack"]["use_g9_s3_okls"]),
             "use_hyena_640_wave10": bool(stack["stack_info"]["use_hyena_640_wave10"]),
+            "use_gluon_sm103": bool(spec.use_gluon_sm103),
+            "gluon_sm103": stack["stack_info"]["gluon_sm103"],
+            "gluon_compiled_tags": gluon_compiled_tags,
+            "expect_ps4x": bool(spec.expect_ps4x),
+            "model_kwargs": dict(spec.model_kwargs),
             "use_b1_longstride_aug": bool(spec.use_b1_longstride_aug),
             "b1_config": _to_jsonable(b1_cfg),
             "b1_patch_report": _to_jsonable(b1_patch_report),
@@ -3831,14 +4011,14 @@ def _run_gen9_lossv2_iso_time_inner(
         result["comparison_vs_g9_lossv2_arm4"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON
         )
-    if arm in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9, G9_LOSSV2_ARM10):
+    if arm in (G9_LOSSV2_ARM8, G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9, G9_LOSSV2_ARM10, G9_LOSSV2_ARM11A, G9_LOSSV2_ARM11B):
         result["comparison_vs_g9_lossv2_arm7"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM7_ANCHOR_JSON
         )
         result["comparison_vs_g9_arm4_nobrier"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_ARM4_NOBRIER_ANCHOR_JSON
         )
-    if arm in (G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9, G9_LOSSV2_ARM10):
+    if arm in (G9_LOSSV2_ARM8_600S, G9_LOSSV2_ARM9, G9_LOSSV2_ARM10, G9_LOSSV2_ARM11A, G9_LOSSV2_ARM11B):
         result["comparison_vs_g9_lossv2_arm8"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM8_ANCHOR_JSON
         )
@@ -3849,6 +4029,14 @@ def _run_gen9_lossv2_iso_time_inner(
     if arm == G9_LOSSV2_ARM10:
         result["comparison_vs_g9_lossv2_arm9"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM9_ANCHOR_JSON
+        )
+    if arm in (G9_LOSSV2_ARM11A, G9_LOSSV2_ARM11B):
+        result["comparison_vs_g9_lossv2_arm10"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM10_ANCHOR_JSON
+        )
+    if arm == G9_LOSSV2_ARM11B:
+        result["comparison_vs_g9_lossv2_arm11a"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM11A_ANCHOR_JSON
         )
     if arm == G9_LOSSV2_ARM8_600S:
         result["comparison_vs_q1_arm4_600s"] = build_comparison_vs_anchor(
@@ -3874,6 +4062,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "arm8_600s (Crown-Jewel 600s walnut-Horizon Super-Chimera Flagship w/ #798 Dynamic Horizon-Law WDs), "
             "arm9 (Super-Chimera 640^2 Stage-4 Polish + empty_max_logit floor 0.25 + occ_pos_weight=0.60), "
             "arm10 (P0 Law #4 Cure: 5-Stage 512_T16 -> 640_T8+512_T16 Super-Chimera + empty_floor=0.25, occ_pos=0.75), "
+            "arm11a (Arm 8 Chimera + 4c32638 Blackwell sm_103 Gluon + empty_floor=0.25 on PS4x), "
+            "arm11b (Arm 11a on walnut 60.19% 2-Tap + PtrBank decoder w/ full S16 2-Tap + Gluon + empty_floor=0.25), "
             "or all (--dry-run only)."
         ),
     )
