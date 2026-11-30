@@ -612,3 +612,41 @@ def test_ddp_bf16_zclip_hardware_audit_and_pilot_smoke_cuda() -> None:
         smem = int(getattr(ck.metadata, "shared", 0))
         assert spills == 0, f"Kernel {name} spilled {spills} registers!"
         assert smem <= 99 * 1024, f"Kernel {name} SMEM {smem} B exceeds 99 KiB!"
+
+
+def test_unpatch_zclip_with_ddp_hook_class_and_instance_finalize_compat_cpu() -> None:
+    """`a077ac9` compat (`#803` [P1] #6): `unpatch_zclip_with_ddp_hook` must never `delattr` a class-level `finalize_from_hook_accum`."""
+
+    class _NativeA077ZClipStub(FusedGPUZClip):
+        def finalize_from_hook_accum(self, parameters, hs=None, *, allow_hook=True):  # type: ignore[override]
+            return "native_class_method"
+
+    # 1. Class-level `finalize_from_hook_accum` (matching `a077ac9` `second_opt.vos.ema_clip.FusedGPUZClip`)
+    z_cls = _NativeA077ZClipStub(torch.device("cpu"), apply_scale=False)
+    assert "finalize_from_hook_accum" not in z_cls.__dict__
+    assert z_cls.finalize_from_hook_accum([]) == "native_class_method"
+
+    patch_zclip_with_ddp_hook(z_cls)
+    assert getattr(z_cls, "_gen9_ddp_hook_patched", False) is True
+    assert "finalize_from_hook_accum" in z_cls.__dict__
+
+    unpatch_zclip_with_ddp_hook(z_cls)
+    assert getattr(z_cls, "_gen9_ddp_hook_patched", False) is False
+    assert "finalize_from_hook_accum" not in z_cls.__dict__
+    assert z_cls.finalize_from_hook_accum([]) == "native_class_method"
+
+    # Repeat unpatch + forced stale-flag unpatch must NEVER raise AttributeError!
+    unpatch_zclip_with_ddp_hook(z_cls)
+    z_cls._gen9_ddp_hook_patched = True  # type: ignore[attr-defined]
+    unpatch_zclip_with_ddp_hook(z_cls)
+    assert z_cls.finalize_from_hook_accum([]) == "native_class_method"
+
+    # 2. Pre-existing instance-level `finalize_from_hook_accum` is cleanly saved & restored
+    z_inst = FusedGPUZClip(torch.device("cpu"), apply_scale=False)
+    custom_fn = lambda *a, **kw: "custom_instance_fn"  # noqa: E731
+    z_inst.finalize_from_hook_accum = custom_fn  # type: ignore[attr-defined]
+    patch_zclip_with_ddp_hook(z_inst)
+    assert z_inst.finalize_from_hook_accum is not custom_fn
+    unpatch_zclip_with_ddp_hook(z_inst)
+    assert z_inst.finalize_from_hook_accum is custom_fn
+    assert z_inst.finalize_from_hook_accum() == "custom_instance_fn"

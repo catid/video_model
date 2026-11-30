@@ -757,6 +757,9 @@ def patch_zclip_with_ddp_hook(
             self_z.apply_scale_inplace(params_list)
         return total_norm
 
+    zclip._gen9_had_inst_finalize = "finalize_from_hook_accum" in zclip.__dict__  # type: ignore[attr-defined]
+    if zclip._gen9_had_inst_finalize:
+        zclip._gen9_orig_inst_finalize = zclip.__dict__["finalize_from_hook_accum"]  # type: ignore[attr-defined]
     zclip.finalize_from_hook_accum = types.MethodType(_finalize_from_hook_accum, zclip)  # type: ignore[attr-defined]
     zclip.clip = types.MethodType(_patched_clip, zclip)  # type: ignore[method-assign]
     zclip._gen9_ddp_hook_patched = True  # type: ignore[attr-defined]
@@ -764,13 +767,23 @@ def patch_zclip_with_ddp_hook(
 
 
 def unpatch_zclip_with_ddp_hook(zclip: FusedGPUZClip) -> FusedGPUZClip:
-    """Cleanly restore a patched `FusedGPUZClip` to its exact original state."""
+    """Cleanly restore a patched `FusedGPUZClip` to its exact original state (safe with class-level `finalize_from_hook_accum`)."""
     if not getattr(zclip, "_gen9_ddp_hook_patched", False):
         return zclip
-    if hasattr(zclip, "_gen9_orig_clip"):
+    if "_gen9_orig_clip" in zclip.__dict__:
         zclip.clip = zclip._gen9_orig_clip  # type: ignore[method-assign]
-    for attr in ("_gen9_ddp_hook_patched", "_gen9_orig_clip", "_gen9_default_hook_state", "finalize_from_hook_accum"):
-        if hasattr(zclip, attr):
+    if getattr(zclip, "_gen9_had_inst_finalize", False) and "_gen9_orig_inst_finalize" in zclip.__dict__:
+        zclip.finalize_from_hook_accum = zclip._gen9_orig_inst_finalize  # type: ignore[attr-defined]
+    elif "finalize_from_hook_accum" in zclip.__dict__:
+        delattr(zclip, "finalize_from_hook_accum")
+    for attr in (
+        "_gen9_ddp_hook_patched",
+        "_gen9_orig_clip",
+        "_gen9_default_hook_state",
+        "_gen9_had_inst_finalize",
+        "_gen9_orig_inst_finalize",
+    ):
+        if attr in zclip.__dict__:
             delattr(zclip, attr)
     return zclip
 
