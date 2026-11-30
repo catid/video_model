@@ -487,6 +487,7 @@ class VideoLatentMoE(nn.Module):
         init_std: float = 0.02,
         out_std: float | None = None,
         latent_norm: bool = False,
+        latent_norm_affine: bool = False,
         latent_scale: float = 1.0,
         expert_backend: str = "auto",
     ) -> None:
@@ -503,6 +504,7 @@ class VideoLatentMoE(nn.Module):
         self.aux_coef = float(aux_coef)
         self.bias_rate = float(bias_rate)
         self.has_latent = self.latent_dim != self.d_model
+        self.latent_norm_affine = bool(latent_norm_affine)
         self.latent_scale = float(latent_scale)
 
         self.router = nn.Linear(self.d_model, self.num_experts, bias=False)
@@ -513,7 +515,9 @@ class VideoLatentMoE(nn.Module):
             nn.init.normal_(self.down.weight, std=self.d_model ** -0.5)
             nn.init.normal_(self.up.weight, std=self.latent_dim ** -0.5)
         self.latent_norm = (
-            nn.RMSNorm(self.latent_dim, eps=1e-6) if (latent_norm and self.has_latent) else None
+            nn.RMSNorm(self.latent_dim, eps=1e-6, elementwise_affine=self.latent_norm_affine)
+            if (latent_norm and self.has_latent)
+            else None
         )
         self.experts = ReLU2RoutedExperts(
             self.num_experts,
@@ -536,6 +540,7 @@ class VideoLatentMoE(nn.Module):
         self._pending_counts: torch.Tensor | None = None
         self.last_mean_pmax: torch.Tensor | None = None
         self.last_router_entropy: torch.Tensor | None = None
+        self.last_latent_rms: torch.Tensor | None = None
 
     def _apply(self, fn: Any, recurse: bool = True) -> Any:
         # #909 [P2]: Keep loss-free routing bias strictly FP32 across `.bfloat16()` / `.to(dtype=bf16)` calls!
@@ -580,14 +585,28 @@ class VideoLatentMoE(nn.Module):
             ldt = lat.dtype
             with torch.amp.autocast(x.device.type, enabled=False):
                 lf = _atleast_fp32(lat)
+                w_ln = (
+                    self.latent_norm.weight.to(lf.dtype)
+                    if self.latent_norm.weight is not None
+                    else None
+                )
                 lat = F.rms_norm(
                     lf,
                     (self.latent_dim,),
-                    self.latent_norm.weight.to(lf.dtype),
+                    w_ln,
                     self.latent_norm.eps,
                 ).to(ldt)
         if self.latent_scale != 1.0:
             lat = lat * self.latent_scale
+        with torch.no_grad():
+            if self.has_latent:
+                self.last_latent_rms = (
+                    lat.detach().float().pow(2).mean().sqrt()
+                    if lat.numel() > 0
+                    else lat.new_zeros((), dtype=torch.float32)
+                )
+            else:
+                self.last_latent_rms = None
         y = self.experts(lat, idx, gate, has_zero_experts=False)
         y = self.up(y) if self.has_latent else y
         if self.shared is not None:
@@ -660,6 +679,7 @@ class VideoGroupedMoE(nn.Module):
         out_std: float | None = None,
         forward_scale: bool = True,
         inner_norm: bool = True,
+        norm_affine: bool = False,
         merge_init: bool = True,
         recalibrate_aux: bool = True,
         # A1: GMoE-FS (Frame-Subset Routing, ZERO extra params!)
@@ -722,9 +742,16 @@ class VideoGroupedMoE(nn.Module):
         self._ctx_num_prefix: int = 0
 
         # Parameters (ZERO direct `w1`/`w2`/`w3` children!)
+        # #1009: Default `norm_affine=False` locks `z̃_g` RMS at `sqrt(G)` and prevents the
+        # quadratic ReLU^2 `inner_norm.weight` shrinkage -> router-temperature death spiral!
+        self.norm_affine = bool(norm_affine)
         self.proj = nn.Linear(self.d_model, self.d_model, bias=False)
         nn.init.normal_(self.proj.weight, std=self.d_model ** -0.5)
-        self.inner_norm = nn.RMSNorm(self.d_model, eps=1e-6) if inner_norm else None
+        self.inner_norm = (
+            nn.RMSNorm(self.d_model, eps=1e-6, elementwise_affine=self.norm_affine)
+            if inner_norm
+            else None
+        )
         self.router_w = nn.Parameter(torch.empty(self.groups, self.n_total, self.d_sub))
         nn.init.normal_(self.router_w, std=init_std)
         self.experts = ReLU2RoutedExperts(
@@ -767,6 +794,7 @@ class VideoGroupedMoE(nn.Module):
         self.last_zero_frac: torch.Tensor | None = None        # 0-D FP32
         self.last_token_zero_frac: torch.Tensor | None = None  # [B, T, N_frame]
         self.last_static_reuse_frac: torch.Tensor | None = None  # 0-D FP32 (A3 eval)
+        self.last_zrms_groups: torch.Tensor | None = None      # [G] FP32 post-sqrt(G) RMS (target sqrt(G))
 
     def _apply(self, fn: Any, recurse: bool = True) -> Any:
         # #909 [P2]: Keep loss-free routing biases strictly FP32 across `.bfloat16()` / `.to(dtype=bf16)` calls!
@@ -1034,11 +1062,20 @@ class VideoGroupedMoE(nn.Module):
         if self.inner_norm is not None:
             with torch.amp.autocast(x.device.type, enabled=False):
                 zf = _atleast_fp32(z)
-                z = F.rms_norm(
-                    zf, (self.d_model,), self.inner_norm.weight.to(zf.dtype), self.inner_norm.eps
+                w_norm = (
+                    self.inner_norm.weight.to(zf.dtype)
+                    if self.inner_norm.weight is not None
+                    else None
                 )
+                z = F.rms_norm(zf, (self.d_model,), w_norm, self.inner_norm.eps)
         z = z * self.scale
         zg = z.reshape(t_tot, self.groups, self.d_sub)
+        with torch.no_grad():
+            self.last_zrms_groups = (
+                zg.detach().float().pow(2).mean(dim=(0, 2)).sqrt()
+                if t_tot > 0
+                else zg.new_zeros((self.groups,), dtype=torch.float32)
+            )
 
         with torch.amp.autocast(x.device.type, enabled=False):
             logits = torch.einsum("tgd,gnd->tgn", zg.float(), self.router_w.float())
@@ -1213,7 +1250,9 @@ class VideoMoEArmSpec:
     expert_ffn: int = 256
     shared_ffn: int = 1216
     latent_norm: bool = False
+    latent_norm_affine: bool = False
     latent_scale: float = 1.0
+    norm_affine: bool = False
     aux_coef_base: float = 1e-3
     bias_rate: float = DEFAULT_SOFTMAX_BIAS_U128
     # A1: GMoE-FS
@@ -1413,6 +1452,7 @@ def build_moe_ffn_module(
             init_std=init_std,
             out_std=out_std,
             latent_norm=spec.latent_norm,
+            latent_norm_affine=spec.latent_norm_affine,
             latent_scale=spec.latent_scale,
             expert_backend=expert_backend,
         )
@@ -1430,6 +1470,7 @@ def build_moe_ffn_module(
             out_std=out_std,
             forward_scale=True,
             inner_norm=True,
+            norm_affine=spec.norm_affine,
             merge_init=True,
             recalibrate_aux=True,
             frame_subset_m=spec.frame_subset_m,
@@ -1667,6 +1708,8 @@ def collect_moe_routing_stats(model: nn.Module) -> dict[str, Any]:
     churn_vals: list[float] = []
     zero_fracs: list[float] = []
     static_reuses: list[float] = []
+    zrms_vals: list[float] = []
+    latent_rms_vals: list[float] = []
 
     for bi, moe_m in iter_moe_ffn_modules(model):
         rc = getattr(moe_m, "last_real_counts", getattr(moe_m, "last_counts", None))
@@ -1731,6 +1774,16 @@ def collect_moe_routing_stats(model: nn.Module) -> dict[str, Any]:
             srv = float(sr.item())
             entry["static_reuse_frac"] = round(srv, 4)
             static_reuses.append(srv)
+        zrg = getattr(moe_m, "last_zrms_groups", None)
+        if zrg is not None and zrg.numel() > 0:
+            z_list = [round(float(v), 4) for v in zrg.detach().float().tolist()]
+            entry["zrms_groups"] = z_list
+            zrms_vals.append(sum(z_list) / len(z_list))
+        lrms = getattr(moe_m, "last_latent_rms", None)
+        if lrms is not None:
+            lrv = float(lrms.item())
+            entry["latent_rms"] = round(lrv, 4)
+            latent_rms_vals.append(lrv)
         per_layer.append(entry)
 
     return {
@@ -1744,6 +1797,8 @@ def collect_moe_routing_stats(model: nn.Module) -> dict[str, Any]:
         "mean_subset_churn": round(sum(churn_vals) / max(len(churn_vals), 1), 4) if churn_vals else None,
         "mean_zero_frac": round(sum(zero_fracs) / max(len(zero_fracs), 1), 4) if zero_fracs else None,
         "mean_static_reuse_frac": round(sum(static_reuses) / max(len(static_reuses), 1), 4) if static_reuses else None,
+        "mean_zrms": round(sum(zrms_vals) / max(len(zrms_vals), 1), 4) if zrms_vals else None,
+        "mean_latent_rms": round(sum(latent_rms_vals) / max(len(latent_rms_vals), 1), 4) if latent_rms_vals else None,
         "layers": per_layer,
     }
 

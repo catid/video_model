@@ -1553,3 +1553,103 @@ def test_astra_988_p1_update_expert_load_counts_and_sync_ema_progress() -> None:
     assert seen_prog == [(7, 0.875)]
 
 
+def test_coordinator_1009_norm_affine_default_false_locks_zrms_and_prevents_gain_collapse() -> None:
+    """#1009 regression: VideoGroupedMoE & VideoLatentMoE default `norm_affine=False` (locks RMS at sqrt(G))."""
+    from gb300_frontier_archs.moe_video.corrgdn2_128m_moe_runner import parse_args
+    from gb300_frontier_archs.moe_video.corrgdn2_moe_ffn import (
+        VIDEO_MOE_ARMS,
+        VideoGroupedMoE,
+        VideoLatentMoE,
+        build_moe_ffn_module,
+        collect_moe_routing_stats,
+    )
+
+    torch.manual_seed(1009)
+    # 1. VideoGroupedMoE defaults norm_affine=False -> parameter-free inner_norm, z̃_g RMS locked at sqrt(G)=2.0
+    gmoe = VideoGroupedMoE(
+        d_model=64,
+        groups=4,
+        experts_per_group=8,
+        top_k=2,
+        expert_ffn=16,
+        shared_ffn=16,
+        expert_backend="reference",
+    )
+    assert gmoe.norm_affine is False
+    assert gmoe.inner_norm is not None and gmoe.inner_norm.weight is None
+    assert not any("inner_norm" in n for n, _ in gmoe.named_parameters())
+
+    opt = torch.optim.AdamW(gmoe.parameters(), lr=1e-2)
+    x = torch.randn(2, 16, 64)
+    for _ in range(5):
+        opt.zero_grad()
+        y = gmoe(x)
+        y.pow(2).mean().backward()
+        opt.step()
+
+    assert gmoe.last_zrms_groups is not None and gmoe.last_zrms_groups.shape == (4,)
+    # Overall RMS of z̃ across groups is mathematically sqrt(G) == 2.0000 (mean of group mean-squares == G)
+    overall_rms = float(gmoe.last_zrms_groups.pow(2).mean().sqrt().item())
+    assert abs(overall_rms - 2.0) < 1e-3, f"z̃ RMS drifted from sqrt(G)=2.0: {overall_rms}"
+
+    # 2. Opt-in norm_affine=True restores trainable inner_norm.weight
+    gmoe_aff = VideoGroupedMoE(
+        d_model=64,
+        groups=4,
+        experts_per_group=8,
+        top_k=2,
+        expert_ffn=16,
+        norm_affine=True,
+        expert_backend="reference",
+    )
+    assert gmoe_aff.norm_affine is True
+    assert gmoe_aff.inner_norm is not None and gmoe_aff.inner_norm.weight is not None
+    assert gmoe_aff.inner_norm.weight.requires_grad is True
+    _ = gmoe_aff(x)
+    assert gmoe_aff.last_zrms_groups is not None
+
+    # 3. VideoLatentMoE (V2b aligned) defaults latent_norm_affine=False -> latent RMS locked at latent_scale=2.0
+    lmoe = VideoLatentMoE(
+        d_model=64,
+        latent_dim=16,
+        num_experts=8,
+        top_k=2,
+        expert_ffn=16,
+        latent_norm=True,
+        latent_scale=2.0,
+        expert_backend="reference",
+    )
+    assert lmoe.latent_norm_affine is False
+    assert lmoe.latent_norm is not None and lmoe.latent_norm.weight is None
+    _ = lmoe(x)
+    assert lmoe.last_latent_rms is not None
+    assert abs(float(lmoe.last_latent_rms.item()) - 2.0) < 1e-3
+
+    # 4. Arm specs + collect_moe_routing_stats + CLI default --no-norm-affine
+    for arm_k in ("V3", "A1", "A2", "V5_g8"):
+        assert VIDEO_MOE_ARMS[arm_k].norm_affine is False
+        mod = build_moe_ffn_module(VIDEO_MOE_ARMS[arm_k], expert_backend="reference")
+        assert isinstance(mod, VideoGroupedMoE) and mod.norm_affine is False
+        assert mod.inner_norm is not None and mod.inner_norm.weight is None
+    assert VIDEO_MOE_ARMS["V2b"].latent_norm_affine is False
+
+    # Wrap in dummy blocks container to verify collect_moe_routing_stats telemetry
+    dummy_m = nn.Module()
+    b0 = nn.Module()
+    b0.mlp = gmoe
+    b1 = nn.Module()
+    b1.mlp = lmoe
+    dummy_m.blocks = nn.ModuleList([b0, b1])
+    stats = collect_moe_routing_stats(dummy_m)
+    assert stats["mean_zrms"] is not None and abs(stats["mean_zrms"] - 2.0) < 0.25
+    assert stats["mean_latent_rms"] is not None and abs(stats["mean_latent_rms"] - 2.0) < 1e-2
+    assert "zrms_groups" in stats["layers"][0]
+    assert "latent_rms" in stats["layers"][1]
+
+    a_def = parse_args(["--train", "--arm", "A1"])
+    assert a_def.norm_affine is False
+    a_on = parse_args(["--train", "--arm", "A1", "--norm-affine"])
+    assert a_on.norm_affine is True
+
+
+

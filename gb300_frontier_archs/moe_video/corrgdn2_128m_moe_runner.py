@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import gc
 import json
 import math
@@ -473,9 +474,12 @@ def run_smoke_test(
     num_frames: int = 4,
     batch_size: int = 1,
     expert_momentum_bf16: bool = False,
+    norm_affine: bool | None = None,
 ) -> dict[str, Any]:
     """Run an end-to-end multi-step training smoke verifying loss, grads, routing, & bias updates."""
     spec = resolve_video_moe_arm(arm_name)
+    if norm_affine is not None:
+        spec = dataclasses.replace(spec, norm_affine=bool(norm_affine), latent_norm_affine=bool(norm_affine))
     dev = torch.device(device)
     torch.manual_seed(42)
 
@@ -603,6 +607,7 @@ def run_stage2_svos_train(
     use_ptr_dist_bank: bool | None = None,
     expert_momentum_bf16: bool = True,
     expert_load_damping_power: float = 0.0,
+    norm_affine: bool | None = None,
     a3_eval_sticky_ks: tuple[int, ...] = (1, 4, 8),
     a3_eval_static_taus: tuple[float, ...] = (0.0,),
     run_eval_v3: bool = True,
@@ -650,6 +655,8 @@ def run_stage2_svos_train(
     from gb300_frontier_archs.transfer_ablations.schedules import SCHEDULE_PRESETS, compute_lr_scale
 
     spec = resolve_video_moe_arm(arm_name)
+    if norm_affine is not None:
+        spec = dataclasses.replace(spec, norm_affine=bool(norm_affine), latent_norm_affine=bool(norm_affine))
     ptr_flag = spec.use_ptr_dist_bank if use_ptr_dist_bank is None else bool(use_ptr_dist_bank)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
@@ -951,6 +958,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=True,
         help="Store BatchedExpertNorMuon momentum in BF16 (default True; pass --no-expert-momentum-bf16 for FP32).",
     )
+    p.add_argument(
+        "--norm-affine",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable learnable inner/latent RMSNorm gain (default False per #1009 to lock z̃_g RMS at sqrt(G)).",
+    )
     p.add_argument("--expert-load-damping", type=float, default=0.0)
     p.add_argument("--a3-eval-sticky-k", type=str, default="1,4,8")
     p.add_argument("--a3-eval-static-tau", type=str, default="0.0")
@@ -982,6 +995,7 @@ def main(argv: list[str] | None = None) -> None:
             steps=args.smoke_steps,
             img_size=args.smoke_img_size,
             expert_momentum_bf16=args.expert_momentum_bf16,
+            norm_affine=args.norm_affine,
         )
         print(json.dumps(res, indent=2, default=str))
         if out_json is not None:
@@ -1006,6 +1020,7 @@ def main(argv: list[str] | None = None) -> None:
             use_ptr_dist_bank=args.use_ptr_dist_bank,
             expert_momentum_bf16=args.expert_momentum_bf16,
             expert_load_damping_power=args.expert_load_damping,
+            norm_affine=args.norm_affine,
             a3_eval_sticky_ks=sticky_ks,
             a3_eval_static_taus=static_taus,
             run_eval_v3=(not args.skip_eval_v3),
