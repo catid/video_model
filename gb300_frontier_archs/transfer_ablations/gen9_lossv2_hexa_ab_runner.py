@@ -37,8 +37,10 @@ import contextlib
 import gc
 import json
 import math
+import os
 import shutil
 import statistics
+import tempfile
 import time
 from dataclasses import dataclass, replace as dataclass_replace
 from pathlib import Path
@@ -1298,32 +1300,52 @@ def verify_fixed_fp8_sdpa_bwd_gpu(
     o_fp8 = cudnn_fp8_sdpa(q_fp8, k_fp8, v_fp8)
     o_fp8.backward(do)
 
-    def _stats(a: torch.Tensor, b: torch.Tensor) -> dict[str, float]:
+    def _stats(a: torch.Tensor, b: torch.Tensor) -> tuple[dict[str, float], float, float, bool]:
         af = a.detach().float().reshape(-1)
         bf = b.detach().float().reshape(-1)
+        all_finite = bool(torch.isfinite(af).all().item() and torch.isfinite(bf).all().item())
         cos = float(torch.nn.functional.cosine_similarity(af, bf, dim=0).item())
         ratio = float((af.norm() / bf.norm().clamp(min=1e-12)).item())
-        return {"cos_sim": round(cos, 6), "norm_ratio": round(ratio, 6)}
+        rep = {
+            "cos_sim": (round(cos, 6) if math.isfinite(cos) else cos),
+            "norm_ratio": (round(ratio, 6) if math.isfinite(ratio) else ratio),
+            "all_finite": all_finite,
+        }
+        return rep, cos, ratio, all_finite
+
+    out_rep, out_cos, out_ratio, out_finite = _stats(o_fp8, o_ref)
+    dq_rep, dq_cos, dq_ratio, dq_finite = _stats(q_fp8.grad, q_ref.grad)
+    dk_rep, dk_cos, dk_ratio, dk_finite = _stats(k_fp8.grad, k_ref.grad)
+    dv_rep, dv_cos, dv_ratio, dv_finite = _stats(v_fp8.grad, v_ref.grad)
 
     metrics = {
-        "out": _stats(o_fp8, o_ref),
-        "dQ": _stats(q_fp8.grad, q_ref.grad),
-        "dK": _stats(k_fp8.grad, k_ref.grad),
-        "dV": _stats(v_fp8.grad, v_ref.grad),
+        "out": out_rep,
+        "dQ": dq_rep,
+        "dK": dk_rep,
+        "dV": dv_rep,
         "source_audit": src_audit,
     }
     clear_cudnn_fp8_sdpa_cache()
 
-    for name in ("dQ", "dK", "dV"):
-        st = metrics[name]
+    if not (out_finite and math.isfinite(out_cos) and math.isfinite(out_ratio)):
+        raise RuntimeError(f"P0 FP8 SDPA forward numerical gate FAILED with non-finite output: {out_rep}!")
+
+    for name, (rep, cos_raw, ratio_raw, finite_ok) in (
+        ("dQ", (dq_rep, dq_cos, dq_ratio, dq_finite)),
+        ("dK", (dk_rep, dk_cos, dk_ratio, dk_finite)),
+        ("dV", (dv_rep, dv_cos, dv_ratio, dv_finite)),
+    ):
         if (
-            st["cos_sim"] < float(min_cos_sim)
-            or st["norm_ratio"] < float(min_norm_ratio)
-            or st["norm_ratio"] > float(max_norm_ratio)
+            (not finite_ok)
+            or (not math.isfinite(cos_raw))
+            or (not math.isfinite(ratio_raw))
+            or cos_raw < float(min_cos_sim)
+            or ratio_raw < float(min_norm_ratio)
+            or ratio_raw > float(max_norm_ratio)
         ):
             raise RuntimeError(
-                f"P0 FP8 SDPA backward numerical gate FAILED on {name}: {st} "
-                f"(required cos_sim >= {min_cos_sim}, norm_ratio in [{min_norm_ratio}, {max_norm_ratio}])!"
+                f"P0 FP8 SDPA backward numerical gate FAILED on {name}: {rep} "
+                f"(required finite & cos_sim >= {min_cos_sim}, norm_ratio in [{min_norm_ratio}, {max_norm_ratio}])!"
             )
     return metrics
 
@@ -1350,6 +1372,23 @@ def _inspect_opt_wave6_cg_counts(optimizer: Any) -> dict[str, int] | None:
     except Exception:
         return None
     return out or None
+
+
+def _assert_single_rank_launch(context: str) -> None:
+    """Reject multi-rank distributed launches explicitly (#936 [P1]): this runner is single-rank by design."""
+    env_ws = int(os.environ.get("WORLD_SIZE", "1"))
+    if env_ws > 1:
+        raise RuntimeError(
+            f"{context}: gen9_lossv2_hexa_ab_runner is a single-rank benchmark runner "
+            f"(WORLD_SIZE={env_ws} > 1 would duplicate identical rank-0 runs); launch with WORLD_SIZE=1."
+        )
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        pg_ws = int(torch.distributed.get_world_size())
+        if pg_ws > 1:
+            raise RuntimeError(
+                f"{context}: gen9_lossv2_hexa_ab_runner does not support multi-rank process groups "
+                f"(world_size={pg_ws} > 1)."
+            )
 
 
 def _teardown_s18_and_opt_wave6(spec: Gen9LossV2ArmSpec, raw_model: Any, optimizer: Any, zclip: Any) -> None:
@@ -1985,6 +2024,7 @@ def _build_r14_prefetcher(
     compile_gpu_aug: bool = False,
 ) -> R14VOSBatchPrefetcher:
     """Build `R14VOSBatchPrefetcher` 1:1 matched to `g8b_arm4` (+ optional `B1` online long-stride aug on Arm 7)."""
+    _assert_single_rank_launch("_build_r14_prefetcher")
     from second_opt.vos.data import DistributedVOSLoader, VOSMemmapDataset
 
     ds = VOSMemmapDataset(train_manifest, verify_sha256=False, load_siblings=bool(load_siblings))
@@ -2215,61 +2255,68 @@ def _apply_gen9_trunk_and_s14_patches(
             raise RuntimeError(f"GroupNorm guardrail violated after S17 on {spec.name}: {norm_counts_post}")
 
     s18_rep = None
-    if spec.use_s18_pure_lossless:
-        s18_rep = patch_s18_corr_loss_640_fast(
-            raw_model,
-            patch_hyena_q3_pre_fft=True,
-            patch_anchor_bwd_warp=True,
-            patch_anchor_cv=True,
-        )
-        if (
-            int(s18_rep.patched_hyena_q3_pre_fft) != 1
-            or int(s18_rep.eligible_hyena_modules) != int(spec.expected_h)
-            or int(s18_rep.patched_anchor_bwd_warp) != 1
-            or int(s18_rep.patched_anchor_cv) != 2
-        ):
-            raise RuntimeError(f"{spec.name}: unexpected S18 patch counts: {s18_rep}")
-
-    gluon_sm103_info: dict[str, int] | None = None
-    if spec.use_gluon_sm103:
-        gluon_sm103_info = dict(
-            patch_trunk_gluon_sm103(
+    s18_installed = False
+    try:
+        if spec.use_s18_pure_lossless:
+            s18_rep = patch_s18_corr_loss_640_fast(
                 raw_model,
-                enable_nvfp4_gluon=True,
-                enable_hyena_fft64_gluon=True,
+                patch_hyena_q3_pre_fft=True,
+                patch_anchor_bwd_warp=True,
+                patch_anchor_cv=True,
             )
-        )
-        if (
-            int(gluon_sm103_info.get("blocks_patched", 0)) != int(spec.n_layers)
-            or int(gluon_sm103_info.get("hyena_patched", 0)) != int(spec.expected_h)
-        ):
-            raise RuntimeError(
-                f"{spec.name}: expected Gluon sm_103 blocks={spec.n_layers}, hyena={spec.expected_h}, got {gluon_sm103_info}"
+            s18_installed = True
+            if (
+                int(s18_rep.patched_hyena_q3_pre_fft) != 1
+                or int(s18_rep.eligible_hyena_modules) != int(spec.expected_h)
+                or int(s18_rep.patched_anchor_bwd_warp) != 1
+                or int(s18_rep.patched_anchor_cv) != 2
+            ):
+                raise RuntimeError(f"{spec.name}: unexpected S18 patch counts: {s18_rep}")
+
+        gluon_sm103_info: dict[str, int] | None = None
+        if spec.use_gluon_sm103:
+            gluon_sm103_info = dict(
+                patch_trunk_gluon_sm103(
+                    raw_model,
+                    enable_nvfp4_gluon=True,
+                    enable_hyena_fft64_gluon=True,
+                )
             )
+            if (
+                int(gluon_sm103_info.get("blocks_patched", 0)) != int(spec.n_layers)
+                or int(gluon_sm103_info.get("hyena_patched", 0)) != int(spec.expected_h)
+            ):
+                raise RuntimeError(
+                    f"{spec.name}: expected Gluon sm_103 blocks={spec.n_layers}, hyena={spec.expected_h}, got {gluon_sm103_info}"
+                )
 
-    # Guardrail verification
-    n_trunk_cg = _count_trunk_cudagraph_wrappers(raw_model)
-    n_native_h = sum(1 for b in raw_model.blocks if getattr(b, "kind", "") == "H")
-    n_native_g = sum(1 for b in raw_model.blocks if getattr(b, "kind", "") == "G")
-    if n_native_g != spec.expected_g:
-        raise RuntimeError(f"{spec.name}: expected {spec.expected_g} native GDN2-W6 blocks, got {n_native_g}")
-    if n_native_h != spec.expected_h:
-        raise RuntimeError(f"{spec.name}: expected {spec.expected_h} native Hyena-Q3 blocks, got {n_native_h}")
-    if n_trunk_cg != 0:
-        raise RuntimeError(f"{spec.name}: expected 0 trunk CUDAGraph wrappers, got {n_trunk_cg}")
+        # Guardrail verification
+        n_trunk_cg = _count_trunk_cudagraph_wrappers(raw_model)
+        n_native_h = sum(1 for b in raw_model.blocks if getattr(b, "kind", "") == "H")
+        n_native_g = sum(1 for b in raw_model.blocks if getattr(b, "kind", "") == "G")
+        if n_native_g != spec.expected_g:
+            raise RuntimeError(f"{spec.name}: expected {spec.expected_g} native GDN2-W6 blocks, got {n_native_g}")
+        if n_native_h != spec.expected_h:
+            raise RuntimeError(f"{spec.name}: expected {spec.expected_h} native Hyena-Q3 blocks, got {n_native_h}")
+        if n_trunk_cg != 0:
+            raise RuntimeError(f"{spec.name}: expected 0 trunk CUDAGraph wrappers, got {n_trunk_cg}")
 
-    if fp8_enabled:
-        for bi, blk in enumerate(raw_model.blocks):
-            if getattr(blk, "kind", "") == "A":
-                mx = blk.mixer
-                if not isinstance(getattr(mx, "wk", None), FP8Linear) or not isinstance(
-                    getattr(mx, "wv", None), FP8Linear
-                ):
-                    raise RuntimeError(f"{spec.name}: block[{bi}] AsymKV wk/wv must stay strictly MXFP8 FP8Linear")
-                if "A" in spec.nvfp4_qkv_skip_kinds:
-                    # Verify Q1-v2 Hybrid skipA gate rejects NVFP4 Q on A blocks!
-                    if getattr(blk, "_gen9_nvfp4_qkv_skip_kinds", ()) != spec.nvfp4_qkv_skip_kinds:
-                        raise RuntimeError(f"{spec.name}: block[{bi}] missing Q1-v2 skipA gate!")
+        if fp8_enabled:
+            for bi, blk in enumerate(raw_model.blocks):
+                if getattr(blk, "kind", "") == "A":
+                    mx = blk.mixer
+                    if not isinstance(getattr(mx, "wk", None), FP8Linear) or not isinstance(
+                        getattr(mx, "wv", None), FP8Linear
+                    ):
+                        raise RuntimeError(f"{spec.name}: block[{bi}] AsymKV wk/wv must stay strictly MXFP8 FP8Linear")
+                    if "A" in spec.nvfp4_qkv_skip_kinds:
+                        # Verify Q1-v2 Hybrid skipA gate rejects NVFP4 Q on A blocks!
+                        if getattr(blk, "_gen9_nvfp4_qkv_skip_kinds", ()) != spec.nvfp4_qkv_skip_kinds:
+                            raise RuntimeError(f"{spec.name}: block[{bi}] missing Q1-v2 skipA gate!")
+    except BaseException:
+        if s18_installed:
+            unpatch_s18_corr_loss_640_fast(raw_model, restore_module_hooks=True)
+        raise
 
     return {
         "trunk_mode": "gen9_q1_v2_hybrid_skipA_s15b",
@@ -2322,13 +2369,51 @@ def build_gen9_lossv2_stack(
     use_g9_s3_okls: bool | None = None,
 ) -> dict[str, Any]:
     """Build complete DDP-native Gen 9A Loss v2 + `HexaPowerEMASWA` + `Q1-v2 Hybrid` stack (+ optional `S16`/`G9-S3`/`Hyena-640`/`Brier`)."""
+    _assert_single_rank_launch("build_gen9_lossv2_stack")
+    arm = resolve_gen9_lossv2_arm_name(arm_name)
+    spec = GEN9_LOSSV2_SPECS[arm]
+    rollback_refs: dict[str, Any] = {"raw_model": None, "optimizer": None, "zclip": None}
+    try:
+        return _build_gen9_lossv2_stack_impl(
+            arm,
+            spec=spec,
+            total_steps=total_steps,
+            device=device,
+            seed=seed,
+            fp8_enabled=fp8_enabled,
+            compile_regions=compile_regions,
+            use_s16_decoder=use_s16_decoder,
+            use_g9_s3_okls=use_g9_s3_okls,
+            rollback_refs=rollback_refs,
+        )
+    except BaseException:
+        _teardown_s18_and_opt_wave6(
+            spec,
+            rollback_refs.get("raw_model"),
+            rollback_refs.get("optimizer"),
+            rollback_refs.get("zclip"),
+        )
+        raise
+
+
+def _build_gen9_lossv2_stack_impl(
+    arm: str,
+    *,
+    spec: Gen9LossV2ArmSpec,
+    total_steps: int,
+    device: torch.device | str = "cuda",
+    seed: int = 42,
+    fp8_enabled: bool = True,
+    compile_regions: bool = True,
+    use_s16_decoder: bool | None = None,
+    use_g9_s3_okls: bool | None = None,
+    rollback_refs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     from second_opt.distributed import build_sharding_plan
     from second_opt.vos.metrics import VOSLoss
     from second_opt.vos.models import build_vos_model, partition_vos_model
     from second_opt.vos.train_vos import create_vos_optimizer
 
-    arm = resolve_gen9_lossv2_arm_name(arm_name)
-    spec = GEN9_LOSSV2_SPECS[arm]
     eff_s16 = spec.use_s16_decoder if use_s16_decoder is None else bool(use_s16_decoder)
     eff_g9_s3 = spec.use_g9_s3_okls if use_g9_s3_okls is None else bool(use_g9_s3_okls)
     dev = torch.device(device)
@@ -2376,6 +2461,8 @@ def build_gen9_lossv2_stack(
         use_s16_decoder=eff_s16,
         use_hyena_640_wave10=bool(spec.use_hyena_640_wave10),
     )
+    if rollback_refs is not None:
+        rollback_refs["raw_model"] = raw_model
     if dev.type == "cuda":
         patch_info["cudnn_fp8_available"] = bool(is_cudnn_fp8_sdpa_available(dev))
 
@@ -2478,6 +2565,9 @@ def build_gen9_lossv2_stack(
 
     zclip = FusedGPUZClip(dev, zmax=2.5, alpha=0.97, max_norm=5.0, apply_scale=False)
     attach_clip_scale_to_optimizer(optimizer, zclip)
+    if rollback_refs is not None:
+        rollback_refs["optimizer"] = optimizer
+        rollback_refs["zclip"] = zclip
 
     opt_w6_rep = None
     if spec.use_opt_wave6:
@@ -2744,6 +2834,9 @@ def _extract_focus_metrics(res: dict[str, Any]) -> dict[str, Any]:
             k: round(float(cfull_pds[k]), 6) for k in DISTRACTOR_FOCUS_DOMAINS if k in cfull_pds
         }
 
+    def _opt_round_float(val: Any) -> float | None:
+        return None if val is None else round(float(val), 6)
+
     t16 = res.get("t16_eval") or res.get("long_horizon_t16_eval") or {}
     if "live" in t16:
         lv = t16["live"]
@@ -2752,7 +2845,7 @@ def _extract_focus_metrics(res: dict[str, Any]) -> dict[str, Any]:
             "occ50_JF": round(float(lv.get("occ50_JF", 0.0)), 6),
             "hmm_JF": round(float(lv.get("hmm_bayes_best_JF", 0.0)), 6),
             "occ_acc": round(float(lv.get("occ_acc", 0.0)), 6),
-            "reappear_J": round(float(lv.get("hmm_bayes_best_reappear_J", 0.0)), 6),
+            "reappear_J": _opt_round_float(lv.get("hmm_bayes_best_reappear_J")),
             "raw_temporal_drift": round(float(lv.get("raw_temporal_drift", 0.0)), 6),
         }
     t16_tta = res.get("t16_tta_eval") or {}
@@ -2765,7 +2858,7 @@ def _extract_focus_metrics(res: dict[str, Any]) -> dict[str, Any]:
             "occ50_JF": round(float(lt.get("occ50_JF", 0.0)), 6),
             "hmm_JF": round(float(lt.get("hmm_bayes_best_JF", 0.0)), 6),
             "occ_acc": round(float(lt.get("occ_acc", 0.0)), 6),
-            "reappear_J": round(float(lt.get("hmm_bayes_best_reappear_J", 0.0)), 6),
+            "reappear_J": _opt_round_float(lt.get("hmm_bayes_best_reappear_J")),
             "raw_temporal_drift": round(float(lt.get("raw_temporal_drift", 0.0)), 6),
         }
     b43 = res.get("eval_v3_b43") or {}
@@ -2788,8 +2881,8 @@ def _extract_focus_metrics(res: dict[str, Any]) -> dict[str, Any]:
             "arm1_jf": round(float((v35_arms.get("arm1_baseline_t16_tta_hmm") or {}).get("jf", 0.0)), 6),
             "arm2_jf": round(float((v35_arms.get("arm2_t16_e2a_b42_b43") or {}).get("jf", 0.0)), 6),
             "arm3_jf": round(float((v35_arms.get("arm3_t8win_e2a_b42_b43") or {}).get("jf", 0.0)), 6),
-            "arm2_reappear_J": round(float((v35_arms.get("arm2_t16_e2a_b42_b43") or {}).get("reappear_J", 0.0)), 6),
-            "arm3_reappear_J": round(float((v35_arms.get("arm3_t8win_e2a_b42_b43") or {}).get("reappear_J", 0.0)), 6),
+            "arm2_reappear_J": _opt_round_float((v35_arms.get("arm2_t16_e2a_b42_b43") or {}).get("reappear_J")),
+            "arm3_reappear_J": _opt_round_float((v35_arms.get("arm3_t8win_e2a_b42_b43") or {}).get("reappear_J")),
         }
     return out
 
@@ -3879,11 +3972,14 @@ def run_gen9_lossv2_iso_time(
     use_g9_s3_okls: bool | None = None,
 ) -> dict[str, Any]:
     """Run controlled iso-time DDP-native A/B (`180s` or `600s` flagship) with `/dev/shm` `try/finally` cleanup."""
+    _assert_single_rank_launch("run_gen9_lossv2_iso_time")
     arm = resolve_gen9_lossv2_arm_name(arm_name)
     spec = GEN9_LOSSV2_SPECS[arm]
     eff_budget_s = None if steps is not None else resolve_arm_budget_s(arm, budget_s)
-    tmp_root = Path(tmp_dir) if tmp_dir is not None else Path(DEFAULT_GEN9_LOSSV2_TMP_ROOT) / arm
-    _ensure_clean_shm_tmp(tmp_root)
+    # #936 [P0]: NEVER recursively delete caller-owned `tmp_dir`; always create and delete ONLY a unique child dir!
+    tmp_parent = Path(tmp_dir) if tmp_dir is not None else Path(DEFAULT_GEN9_LOSSV2_TMP_ROOT) / arm
+    tmp_parent.mkdir(parents=True, exist_ok=True)
+    run_tmp_dir = Path(tempfile.mkdtemp(prefix=f"{arm}_run_", dir=str(tmp_parent)))
     teardown_refs: list[tuple[Any, Any, Any]] = []
     try:
         return _run_gen9_lossv2_iso_time_inner(
@@ -3907,11 +4003,12 @@ def run_gen9_lossv2_iso_time(
         for rm, op, zc in reversed(teardown_refs):
             _teardown_s18_and_opt_wave6(spec, rm, op, zc)
         teardown_refs.clear()
-        if tmp_root.exists():
-            shutil.rmtree(tmp_root, ignore_errors=True)
+        if run_tmp_dir.exists():
+            shutil.rmtree(run_tmp_dir, ignore_errors=True)
         clear_cudnn_fp8_sdpa_cache()
         clear_gluon_sm103_caches()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         gc.collect()
 
 
