@@ -2,8 +2,18 @@
 
 Public entry points:
   - `WALNUT_PRESETS`: Canonical verified presets —
-      * Gen 9 `S16` Flagships (ALL literal 1-line post-optimizer drop-ins, `100%` original `GroupNorm` intact,
-        ZERO `RMSNorm2D`, `nvfp4_skip_last_n=1`, synced cleanly to live `1716a62` + `8e5dd5e` `hyena_640_wave10`!):
+      * Gen 9B `S17 Pure-Lossless` Flagships (ALL literal 1-line post-optimizer drop-ins, `100%` original `GroupNorm`
+        intact, ZERO `RMSNorm2D`, ZERO broken Gluon `4c32638`, `nvfp4_skip_last_n=1`, synced cleanly to live `1716a62`
+        + `5f39943` `s17_stem_gdn2_640_fast` + `48ef101` records!):
+        - `s17_pure_gen9_ddp` (**🏆 #1 `8× B300` DDP-Native Gen 9B Production Flagship**, `0` CG — Preset `#90`:
+          **`129.38 ms` `512²` FIRST SUB-`130 ms` `0`-CG / `173.89 ms` `640²` FASTER than unpatched `384²`!**):
+          `s16_gen9_full_ddp` + `s17_stem_gdn2_640_fast` (`174/174` kernels `0` spills, `SMEM <= 48 KiB`, `0.0` det).
+        - `s17_pure_lossless_ddp` (**#1 `8× B300` DDP-Native Pure Lossless Gen 9B**, `0` NVFP4, `0` FP8 SDPA, `0` CG):
+          `s16_lossless_ddp` + `s17_stem_gdn2_640_fast`.
+        - `s17_pure_gen9_q1v2_cg` (**#1 `1× GB300` Solo/CG Gen 9B Record**, `48ef101`):
+          `s16_gen9_q1v2_cg` + `s17_stem_gdn2_640_fast` -> **`77.71 / 112.39 / 98.52 ms` (`2.076×`, beats `ult3-Q1` @ `512²`!)**.
+        - `s17_gen9_gluon_ddp` (**ON `HOLD` per `c894017`/`56a2c7b` P0 Warning #5 — DO NOT USE IN PRODUCTION**).
+      * Gen 9A `S16` Flagships (`s16_gen9_full_ddp`, `s16_lossless_ddp`, `s16_gen9_dense_cg`, `s16_gen9_q1v2_cg`):
         - `s16_lossless_ddp` (**#1 `8× B300` DDP-Native Pure Lossless Gen 9**, `0` CG): live `1716a62` native
           `CrossBlock L2 + Hyena-Q3 + GDN2-W6` + Gen 9 `MXFP8-v2` + `S16` (`gen9_decoder_2tap_ic2_fast`) +
           `hyena_640_wave10` (`640²/768²/1024²` safe!) + `G9-S3` (`rf=32, c=8`) + `Q4` (`0` Loss CG) +

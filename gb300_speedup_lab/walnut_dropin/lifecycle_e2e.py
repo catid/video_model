@@ -1,17 +1,25 @@
 """1-Call `walnut` Drop-In Speedup Integration & Full `train_vos.py` Lifecycle Verification.
 
 Provides production-ready drop-in integration for the verified GB300 / B300 Gen-7, Gen-8B, & Gen-9 Track-1+2 stacks
-— including **Gen 9 `S17` / `S16` 1-Line Presets (`4c32638` + `dca44d8` + `5e32f47` + `82a56ea` + live `1716a62`)**:
-  * `s17_gen9_gluon_ddp` (**#1 `8× B300` DDP-Native Gen 9B Stage-2 Blackwell `sm_103` Gluon Flagship**, `4c32638`,
-    `0` Trunk/Loss CG): full `s16_gen9_full_ddp` + `gluon_nvfp4_hyena_sm103` (`40/72 KiB` TMA `Q64` NVFP4 +
-    `64×64` `tcgen05` HyenaND, **`-1.362 ms @ B=4 T=8` / `-4.617 ms @ B=4 T=16`** on `512²`, clean `640²/768²`
-    delegation to `hyena_640_wave10`, `0` spills, `100%` original `nn.GroupNorm`!),
-  * `s16_lossless_ddp` (**#1 `8× B300` DDP-Native Pure Lossless Gen 9**, `0` Trunk/Loss CG): live `1716a62`
+— including **Gen 9B `S17 Pure-Lossless` & `S16` 1-Line Presets (`5f39943` + `48ef101` + `dca44d8` + `5e32f47` + live `1716a62`)**:
+  * `s17_pure_gen9_ddp` (**#1 `8× B300` DDP-Native Gen 9B Pure-Lossless-S17 Production Flagship**, `5f39943` + `48ef101`,
+    `0` Trunk/Loss CG, `0` broken Gluon `4c32638`): full `s16_gen9_full_ddp` + `s17_stem_gdn2_640_fast` (`174/174` kernels
+    `0` spills / `SMEM <= 48 KiB`, `100%` original `nn.GroupNorm`, `0.0` bitwise determinism) -> Preset `#90`
+    **`129.38 ms` `512²` (FIRST SUB-`130 ms` `0`-CG!) / `173.89 ms` `640²` (`-14.88 ms`, FASTER than unpatched `384²`!)**,
+    `v2` `115.97 ms` `512²` (`42.31 GiB`),
+  * `s17_pure_lossless_ddp` (**#1 `8× B300` DDP-Native Pure Lossless Gen 9B**, `0` NVFP4, `0` FP8 SDPA, `0` Gluon, `0` CG):
+    full `s16_lossless_ddp` + `s17_stem_gdn2_640_fast` (`100%` original `nn.GroupNorm`, fast `640²/768²/1024²` HyenaND),
+  * `s17_pure_gen9_q1v2_cg` (**#1 `1× GB300` Solo/CG Gen 9B `Q1-v2 Hybrid skipA` Record**, `48ef101`):
+    full `s16_gen9_q1v2_cg` + `s17_stem_gdn2_640_fast` -> **`77.71 / 112.39 / 98.52 ms` (`2.076×` blended, beats
+    `113.02 ms` `ult3-Q1` @ `512²`!, `26.58 / 34.34 GiB`, `0` Gluon)**,
+  * `s17_gen9_gluon_ddp` (**ON `HOLD` per `c894017`/`56a2c7b` P0 Warning #5 — DO NOT USE IN PRODUCTION** until
+    `4c32638` direct-`FP32` master-weight fix lands!): `s16_gen9_full_ddp` + `gluon_nvfp4_hyena_sm103`,
+  * `s16_lossless_ddp` (`8× B300` DDP-Native Pure Lossless Gen 9A, `0` Trunk/Loss CG): live `1716a62`
     native `CrossBlock L2 + Hyena-Q3 + GDN2-W6` + Gen 9 `MXFP8-v2` + `S16` (`gen9_decoder_2tap_ic2_fast`) +
     `Q2/PtrBank-W8` + `PS4x-W8` + `Q4` (`0` Loss CG) + `OptW2/W3/W4` + `G9-S3` (`rf=32, c=8`) +
     `DDP BF16 ZClip` + `ShardedPowerModelEMA(k=4)` (`100%` original `nn.GroupNorm`, `0` NVFP4, `0` FP8 SDPA!),
-  * `s16_gen9_full_ddp` (**#1 `8× B300` DDP-Native Gen 9A Flagship**, `0` Trunk/Loss CG — `115.51 ms` `512²` /
-    `-13.85 ms` Preset `#90` `g8b_6` / `82a56ea` Arm 2 ALL-TIME `180s` champion recipe!): `S16` +
+  * `s16_gen9_full_ddp` (`8× B300` DDP-Native Gen 9A Flagship, `0` Trunk/Loss CG — `115.51 ms` `512²` /
+    `131.43 ms` `512²` & `188.77 ms` `640²` Preset `#90` / `7e19b23` `44.20%` `180s` & `d29a69b` `49.26%` `600s`!): `S16` +
     `Q1-v2 Hybrid (skipA, nvfp4_min_m=8000, skip_last_n=1)` + `S15b` FP8 SDPA + `G9-S3` (`rf=32, c=8`) +
     `VOSLossGen9V2` (`L_dist v2` ONLY, `L_proto=0, L_flicker=0`!) + `HexaPowerEMASWA` (`gen9_cd10`) +
     `DDP BF16 ZClip` (`100%` original `nn.GroupNorm`, `0` CG!),
@@ -458,9 +466,8 @@ WALNUT_PRESETS: dict[str, tuple[str, ...]] = {
     )
     + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
     + ("vos_loss_q4_wave7", "trunk_cudagraph", "batched_sharded_ema", "ema_k4"),
-    # 24. #1 `8x B300` DDP-Native Gen 9B Stage-2 Blackwell `sm_103` Gluon Flagship (`4c32638` + `7e19b23` + `d29a69b`):
-    #     Full `s16_gen9_full_ddp` + `gluon_nvfp4_hyena_sm103` (40/72 KiB TMA `Q64` NVFP4 + `64x64` `tcgen05` HyenaND,
-    #     `-1.362 ms @ B=4 T=8` / `-4.617 ms @ B=4 T=16` on `512^2`, clean `640^2/768^2` delegation to `hyena_640_wave10`!).
+    # 24. [HOLD per c894017 / 56a2c7b P0 Warning #5 — DO NOT USE IN PRODUCTION until direct-FP32 fix lands!]
+    #     Stage-2 Blackwell `sm_103` Gluon (`4c32638`) over `s16_gen9_full_ddp`:
     "s17_gen9_gluon_ddp": (
         "native_asym_kv",
         "gen9_q1_v2_hybrid",
@@ -468,6 +475,30 @@ WALNUT_PRESETS: dict[str, tuple[str, ...]] = {
     )
     + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
     + ("gluon_nvfp4_hyena_sm103", "vos_loss_gen9_v2", "ddp_bf16_zclip_hook", "hexa_power_ema_swa"),
+    # 25. #1 `8x B300` DDP-Native Gen 9B Pure-Lossless-S17 Production Flagship (`5f39943` + `48ef101`, `0` CG, `0` Gluon!):
+    #     Full `s16_gen9_full_ddp` + `s17_stem_gdn2_640_fast` (100% orig `GroupNorm`, 174/174 `0` spills / `SMEM <= 48 KiB`,
+    #     Preset `#90`: `129.38 ms` `512^2` FIRST SUB-130ms `0`-CG / `173.89 ms` `640^2` FASTER than unpatched `384^2`!).
+    "s17_pure_gen9_ddp": (
+        "native_asym_kv",
+        "gen9_q1_v2_hybrid",
+        "fa3d_fused_fp8_sdpa",
+    )
+    + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
+    + ("s17_stem_gdn2_640_fast", "vos_loss_gen9_v2", "ddp_bf16_zclip_hook", "hexa_power_ema_swa"),
+    # 26. #1 `8x B300` DDP-Native Gen 9B Pure Lossless (`5f39943`, `0` NVFP4, `0` FP8 SDPA, `0` Gluon, `0` CG, `100%` orig GN):
+    "s17_pure_lossless_ddp": (
+        "gen9_mxfp8_v2",
+    )
+    + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
+    + ("s17_stem_gdn2_640_fast", "vos_loss_q4_wave7", "ddp_bf16_zclip_hook", "batched_sharded_ema", "ema_k4"),
+    # 27. #1 `1x GB300` Solo/CG Gen 9B `Q1-v2 Hybrid skipA` Record (`48ef101`: `77.71 / 112.39 / 98.52 ms` `2.076x`, `0` Gluon!):
+    "s17_pure_gen9_q1v2_cg": (
+        "native_asym_kv",
+        "gen9_q1_v2_hybrid",
+        "fa3d_fused_fp8_sdpa",
+    )
+    + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
+    + ("s17_stem_gdn2_640_fast", "vos_loss_q4_wave7", "trunk_cudagraph", "batched_sharded_ema", "ema_k4"),
 }
 
 
@@ -517,9 +548,11 @@ def resolve_preset_features(
             or "stem_decoder_wave5" in out
             or "ps4x_sobel_wave8" in out
             or "gen9_decoder_2tap_ic2_fast" in out
+            or "s17_stem_gdn2_640_fast" in out
         ) and "rmsnorm2d_stem_decoder" in out:
             raise ValueError(
-                "Cannot combine 'fused_gn_gelu'/'stem_decoder_wave5'/'ps4x_sobel_wave8'/'gen9_decoder_2tap_ic2_fast' "
+                "Cannot combine 'fused_gn_gelu'/'stem_decoder_wave5'/'ps4x_sobel_wave8'/"
+                "'gen9_decoder_2tap_ic2_fast'/'s17_stem_gdn2_640_fast' "
                 "(lossless GroupNorm) and 'rmsnorm2d_stem_decoder'!"
             )
         if "wave7_l2_crossblock" in out and "wave7_q1_nvfp4_qkv" in out:
@@ -1407,9 +1440,11 @@ def apply_walnut_pre_opt_stack(
         ctx.meta["asymkv_nvfp4_blocks_upgraded"] = int(_upgrade_asymkv_nvfp4_blocks(raw))
 
     # 4. post_fp8_pre_partition (canonical Gen 8B/Gen 9 order: GDN2 -> CorrHyena -> PtrBank-W8+Q2 ->
-    #    Hyena-Q3 -> Hyena-640 W10 -> Stage-2 Gluon sm_103 -> S14 L2/Q1!)
-    # Note: `gluon_nvfp4_hyena_sm103` MUST wrap AFTER `hyena_640_wave10` so `512^2` uses Gluon `64x64`
-    # `tcgen05` Hyena while `640^2/768^2` cleanly delegates to Wave 10!
+    #    Hyena-Q3 -> Hyena-640 W10 -> S17 Pure-Lossless GN+Hyena640 -> Stage-2 Gluon sm_103 -> S14 L2/Q1!)
+    # Note: `s17_stem_gdn2_640_fast` wraps AFTER `hyena_640_wave10` (upgrading all orig `GroupNorm` + `640^2` HyenaND,
+    # while cleanly delegating `<= 32x32` and preserving `wo_fn` + order-invariance with `gluon_nvfp4_hyena_sm103`!).
+    # `gluon_nvfp4_hyena_sm103` wraps AFTER `hyena_640_wave10` so `512^2` uses Gluon `64x64` `tcgen05` Hyena while
+    # `640^2/768^2` cleanly delegates to Wave 10 / S17!
     applied_post_fp8: list[str] = []
     ctx.meta["has_native_ptr_dist_bank"] = _model_has_ptr_dist_bank(raw)
 
@@ -1428,6 +1463,7 @@ def apply_walnut_pre_opt_stack(
         "hyena_wave3",
         "hyena_q3_wave7",
         "hyena_640_wave10",
+        "s17_stem_gdn2_640_fast",
         "gluon_nvfp4_hyena_sm103",
         "wave7_l2_crossblock",
         "wave7_q1_nvfp4_qkv",
