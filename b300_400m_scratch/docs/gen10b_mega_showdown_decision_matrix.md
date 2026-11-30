@@ -8,6 +8,9 @@
 > - `#943` — [`gen10b_eval_v4_zero_leak_spec.md`](file:///home/catid/second/docs/gen10b_eval_v4_zero_leak_spec.md) (`@recipe-researcher`: live `Eval-v4` ablation on `g9b_3`, `g9b_7`, `ens2` → **`82.12%` Cust** & **`+2.0–2.6 pp` `reapp_J`** + exact 3-line `Eval-v4.1` fix)
 > - `#942, #946, #947, #949` — Live Re-Gate-2 landings & 8× B300 speed measurements on [`gen10a_screen.json`](file:///home/catid/second/results_vos/specs/gen10a_screen.json)
 
+> [!WARNING]
+> **Correction (`#958`, `#959`, `#955`, `#957`):** The `Eval-v4` figures quoted in this doc came from `#943`: `82.12%` Custom, `62.36%` / `63.09%` Primary, the `+2.0–2.5 pp` `reapp_J` gains, and every `Eval-v4.1` projection built on them. **`#958` withdrew them.** They were best-of-gamma picks on 2 checkpoints. Full `Eval-v4` failed its own gates, and `Eval-v4.1` is untested. Only the `ROI-Zoom-v4` Path 1 Custom recovery held on both checkpoints. Until `@recipe-researcher` certifies `Eval-v4.1` at fixed gamma `0.35` with `g9b_1` held out, the Gen 10B headline eval stays **`Eval-v3 + MS-640`**. The real Gen 10A outcome (`#955`/`#957`) fits **neither Scenario A nor Scenario B as written**. `SlimB` (`g10a_7`) is the new base, while `S8RecMem` and `Apex` are cut. `K=3` is still unresolved because `corr_aux` was off and the arms got 21–33% fewer steps. `--zclip-max-norm 7.5` now applies to `IC2+K=3` only (`#956`). **`#965` measured the `G11-S3`/`S4` speed projections, which were never measured before, and they come out at about zero.** `wq+wo` saves `-0.38 ms` but drops attention-gradient cosine to `0.96–0.975`. `wo`-only is `+0.75 ms`, i.e. slower. `S4.2` autotune gives `0` because only one engine finalizes. `S4.1` saves host time only. So Lanes A3 and C are dropped. `K=3` `corr_aux` Tier-1 (Lane B) has landed (`#968`–`#969`). The final arm matrix will be cut in `results_vos/specs/gen10b_full.json` and supersedes §4.
+
 ---
 
 ## 1. Ground-Truth Baseline & Live Already-Landed Stack (`#942–#949`)
