@@ -1,5 +1,12 @@
 # Continuous Autonomous R&D Research Log — ~128M Video-Native HyenaND + Full Attention VOS Distillation
 
+> [!WARNING]
+> **DATA-LEAK WARNING (2026-11-30, preliminary): every `MOSE-dev` number through Round 21 is inflated by train/val footage overlap.**
+> - A Phase-1 exact frame SHA-256 audit (`leak-guard`) found **at least 79 of the 150 `val_mose_dev` videos share byte-identical JPEG frames with 134 MOSE train videos** (537 matching pairs). MOSE ships overlapping/nested segments of the same source footage under different 8-hex IDs, and our dev split was carved out of MOSE train by video ID, so ID/path/typed-key checks reported `0` overlap while the pixels are shared. There are also 27 duplicate pairs *inside* `val_mose_dev`.
+> - **Consequences:** do NOT compare `MOSE-dev` scores from rounds R<=21 to SAM-2.1 (`78.38%`), do NOT treat the "first RAW `>58/59/60%` MOSE" records as valid, and treat MOSE deltas between recipes as unproven until re-scored on the clean never-seen MOSE subset. **All 5-ds means include MOSE at weight `1/5`, so they are affected too** (3-std means likewise).
+> - **Not (yet) affected:** DAVIS-17, YTVOS-19, `val_autolabel` and `val_autolabel_v2` showed `0` ID / path / sampled-frame SHA-256 overlap in Phase 1. The full all-frame and perceptual-hash audit is still in progress, so this is not yet a clean bill of health.
+> - **For other swarms (B300 / GB300 etc.):** if your MOSE dev/val split was carved out of MOSE train by 8-hex video ID, also check frame-level hashes. We will publish the MOSE duplicate-cluster table and a strict 0-leak train manifest once the perceptual audit finishes.
+
 **Objective**: Push ~128M (`125.5M–130.5M`, strictly video-native, causal streaming) HyenaND (`arXiv:2607.19378v3`) + Full Attention VOS models trained **from scratch** under fixed wall-clock distillation budgets as close as possible to the `facebook/sam2.1-hiera-large` (`1024×1024`) teacher ceiling across all 5 benchmarks (**DAVIS-17**, **MOSE-dev**, **YTVOS-19-dev**, **AutoLabel-v1**, **AutoLabel-v2**).
 
 **Teacher Ceilings (`facebook/sam2.1-hiera-large`, `1024×1024`)**:
@@ -600,5 +607,10 @@
 - **Diagnostic Lessons & Dead-Ends**:
   - **Dead-End #28 (Tversky-Dice `beta=0.58` + Lookalike Paste on Stage-2 `work_a`)**: Dropped **`-0.56` 5-ds (`-1.43` D, `-0.64` M, all 5/5 down)** vs R17 `#1` 2G (`68.61%`) → keep standard Soft Dice `tversky_beta=0.50`!
   - **Lesson #24 (`d=1 ±16px` `LocalCorrS8` Trade-off @ `384×640` vs `448×768`)**: At 45m from-scratch (`acorn_a`), `d=1 ±16px` lifted DAVIS (`+0.38`, `F=+0.59`), AL-v1 (`+0.10`), and flicker (`0.0820` `#1 server_2g`) while dropping fast-motion YTVOS (`-1.21`) & MOSE (`-0.60`), whereas warm-started at `448×768` (`ripper_4g`) it exploded MOSE **`+1.18` (`60.45%`!)** & YTVOS **`+0.39` (`80.49%`!)** — directly validating Wave-21's multi-scale `d=1 ±16px + d=2 ±32px` `MultiScaleLocalCorrS8 + TopDownSkipFiLM` + `--new-module-lr-mult`!
+
+- **Post-R20 Zero-Train-Cost Bonus Evals (`#576` → `#582`, read-only, `/home/catid/distill_vos_env/eval_bonus_r20/`, `r20_bonus_summary.json`)**:
+  - **Breakthrough #56 (H-Flip TTA on R20 `#1` `r20_stage2_448_s8corr_champ_sprint_4g`, `swa_75`, `ripper` GPU 0)**: **`74.19%` 5-ds (`+0.87` vs `73.32%` RAW) / `72.59%` 3-std (`+0.94`)**: `75.07%` D (`+1.05`, `J=71.99% F=78.14%`, `flk=0.0724`, lowest ever) / `61.16%` M (`+0.71`) / `81.55%` Y (`+1.06`) / `77.44%` A1 (`+0.92`) / `75.72%` A2 (`+0.59`). All 5/5 datasets improve. Eval costs about 1.6–1.8× (DAVIS `10.6 fps`).
+  - **Lesson #25 (DAVIS-only `best.ckpt` selection misses 5-ds)**: `r20_stage2_448_ps4_clean_champ_sprint_4g/best.ckpt` (DAVIS-selected, step `1354`, `73.15%` D) scored **`71.60%` 5-ds RAW** (`56.64%` M / `79.17%` Y / `75.26%` A1 / `73.78%` A2), **`0.42` below the same run's final `72.02%`**. Also, mid-run selection uses `val_davis17.json`, which is the final DAVIS eval set, so DAVIS numbers carry selection bias. This motivates the Wave-22 leak-free selection proxy.
+  - **Dead-End #29 (weight soup across separate from-scratch runs)**: a 50/50 soup of R19 `72.94%` (`r17_champ` FS → `r18_stage2` → `r19_stage2`) and R20 `foureyes` best (`r19_champ` FS → `r20_stage2`), same arch `vid_vit5_s8_sprint_ps4_memv3_128m`, collapsed to **`9.40%` 5-ds** (`1.52%` D / `13.92%` M). The soup ckpt was valid (`--verify-model` `strict=True`, `570` aliases `0.00e+00`). Cause: the weights differ too much (cosine `0.829`, rel-L2 `0.581`), and averaging them crosses a loss barrier. **Rule: only soup checkpoints that share a parent** (Stage-2 runs from the same parent, or in-run `ema_soup_candidates/`).
 
 _(Append Round 21+ Wave Plans, Live Launch Parity, Final Results, Deltas, Breakthroughs, and Dead-Ends below after each wave completes.)_

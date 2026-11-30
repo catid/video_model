@@ -25,6 +25,9 @@ from orchestrator.env_distill import (  # noqa: E402
 from orchestrator.status_distill import probe_distill_host, summarize_distill_run  # noqa: E402
 
 
+DATA_LEAK_WARNING = ['> [!WARNING]', '> **DATA-LEAK WARNING (2026-11-30, preliminary): every `MOSE-dev` number through Round 21 is inflated by train/val footage overlap.**', '> - A Phase-1 exact frame SHA-256 audit (`leak-guard`) found **at least 79 of the 150 `val_mose_dev` videos share byte-identical JPEG frames with 134 MOSE train videos** (537 matching pairs). MOSE ships overlapping/nested segments of the same source footage under different 8-hex IDs, and our dev split was carved out of MOSE train by video ID, so ID/path/typed-key checks reported `0` overlap while the pixels are shared. There are also 27 duplicate pairs *inside* `val_mose_dev`.', '> - **Consequences:** do NOT compare `MOSE-dev` scores from rounds R<=21 to SAM-2.1 (`78.38%`), do NOT treat the "first RAW `>58/59/60%` MOSE" records as valid, and treat MOSE deltas between recipes as unproven until re-scored on the clean never-seen MOSE subset. **All 5-ds means include MOSE at weight `1/5`, so they are affected too** (3-std means likewise).', '> - **Not (yet) affected:** DAVIS-17, YTVOS-19, `val_autolabel` and `val_autolabel_v2` showed `0` ID / path / sampled-frame SHA-256 overlap in Phase 1. The full all-frame and perceptual-hash audit is still in progress, so this is not yet a clean bill of health.', '> - **For other swarms (B300 / GB300 etc.):** if your MOSE dev/val split was carved out of MOSE train by 8-hex video ID, also check frame-level hashes. We will publish the MOSE duplicate-cluster table and a strict 0-leak train manifest once the perceptual audit finishes.']
+
+
 def _run_sort_key(r: dict[str, Any]) -> tuple[int, float, int]:
     return (
         1 if r.get("status") == "done" else 0,
@@ -151,13 +154,14 @@ def _load_arch_benchmarks(repo_root: Path = DISTILL_REPO_ROOT) -> dict[str, dict
                     continue
                 d_entry = ddp_map.get(arch) if isinstance(ddp_map.get(arch), dict) else {}
                 i_entry = inf_map.get(arch) if isinstance(inf_map.get(arch), dict) else {}
+                i_scen = i_entry.get("scenarios") if isinstance(i_entry.get("scenarios"), dict) else i_entry
                 r384 = {}
                 r1080 = {}
-                i384 = i_entry.get("384x640_k1") if isinstance(i_entry.get("384x640_k1"), dict) else {}
-                i1080 = i_entry.get("1080p_k1") if isinstance(i_entry.get("1080p_k1"), dict) else {}
-                if isinstance(i384.get("fps"), (int, float)):
+                i384 = i_scen.get("384x640_k1") or i_scen.get("stream_384x640_k1") or {}
+                i1080 = i_scen.get("1080p_k1") or i_scen.get("stream_1080p_k1") or {}
+                if isinstance(i384, dict) and isinstance(i384.get("fps"), (int, float)):
                     r384["stream_fps"] = float(i384["fps"])
-                if isinstance(i1080.get("fps"), (int, float)):
+                if isinstance(i1080, dict) and isinstance(i1080.get("fps"), (int, float)):
                     r1080["stream_fps"] = float(i1080["fps"])
                 by_arch[str(arch)] = {
                     "params_m": d_entry.get("params_m"),
@@ -195,6 +199,8 @@ def generate_distill_report(
         "# Fixed-Budget ~128M HyenaND + Full Attention VOS Distillation Report",
         "",
         f"_Generated: {now}_",
+        "",
+        *DATA_LEAK_WARNING,
     ]
     if reachable_hosts is not None:
         lines.append(f"_Hosts queried ({len(reachable_hosts)}): {', '.join(reachable_hosts)}_")
