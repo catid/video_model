@@ -11,24 +11,35 @@ import torch.nn as nn
 from gb300_frontier_archs.synthetic_t16.curriculum import HORIZON_PRESETS
 from gb300_frontier_archs.transfer_ablations.gen9_lossv2_hexa_ab_runner import (
     DEFAULT_G8B_ARM4_ANCHOR_JSON,
+    DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON,
     G9_LOSSV2_ARM1,
     G9_LOSSV2_ARM2,
     G9_LOSSV2_ARM3,
     G9_LOSSV2_ARM4,
+    G9_LOSSV2_ARM5,
+    G9_LOSSV2_ARM6,
     GEN8A_CURRICULUM_NAME,
+    GEN9_COSWSD35_SCHEDULE_NAME,
     GEN9_LOSSV2_SPECS,
+    GEN9_STAGE4_640_CURRICULUM_NAME,
     HexaAveragerAdapter,
+    _next_stage_batch_upsample_safe,
     _parse_args,
+    _upsample_vos_batch_gpu,
     build_comparison_vs_anchor,
     compute_gen9_staged_loss_weights,
     compute_gen9_stationary_ldist_v2_weight,
+    compute_occ_brier_loss,
     compute_stationary_cooldown_remain,
     compute_stationary_r14_aug_params,
     main as runner_main,
+    resolve_arm_curriculum,
     resolve_gen9_lossv2_arm_name,
     run_gen9_lossv2_dry_run_audit,
     run_gen9_lossv2_gpu_smoke,
+    validate_arm_curriculum_with_schedule,
 )
+from gb300_frontier_archs.transfer_ablations.schedules import SCHEDULE_PRESETS, compute_lr_scale
 from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import build_gen9_hexa_ema_swa
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -48,8 +59,54 @@ def test_gen9_lossv2_arm_spec_and_stationary_schedules_cpu() -> None:
     assert resolve_gen9_lossv2_arm_name("staged_proto_flicker") == G9_LOSSV2_ARM3
     assert resolve_gen9_lossv2_arm_name("arm4") == G9_LOSSV2_ARM4
     assert resolve_gen9_lossv2_arm_name("s16_g9s3_ldistv2") == G9_LOSSV2_ARM4
+    assert resolve_gen9_lossv2_arm_name("arm5") == G9_LOSSV2_ARM5
+    assert resolve_gen9_lossv2_arm_name("640_stage4_s16_hyena640") == G9_LOSSV2_ARM5
+    assert resolve_gen9_lossv2_arm_name("g9a_8") == G9_LOSSV2_ARM5
+    assert resolve_gen9_lossv2_arm_name("arm6") == G9_LOSSV2_ARM6
+    assert resolve_gen9_lossv2_arm_name("brier_coswsd35_s16") == G9_LOSSV2_ARM6
+    assert resolve_gen9_lossv2_arm_name("clean_g9a_3") == G9_LOSSV2_ARM6
     with pytest.raises(ValueError, match="Unknown Gen 9A Loss v2 arm"):
         resolve_gen9_lossv2_arm_name("does_not_exist")
+
+    # Verify Arm 5 (`g9a_8` 640^2 Stage-4 Polish) & Arm 6 (Clean `g9a_3` cosWSD 0.35 + Brier 0.25) specs!
+    s5 = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM5]
+    assert s5.init_img_size == 640 and s5.use_hyena_640_wave10 is True
+    assert s5.use_s16_decoder is True and s5.use_g9_s3_okls is True
+    assert s5.curriculum_name == GEN9_STAGE4_640_CURRICULUM_NAME
+    assert s5.proto_loss_weight == 0.0 and s5.flicker_mask_weight == 0.0 and s5.flicker_occ_weight == 0.0
+    assert s5.occ_brier_weight == 0.0 and s5.eval_pure_640_primary is True
+    cur5 = resolve_arm_curriculum(s5.curriculum_name)
+    validate_arm_curriculum_with_schedule(cur5, SCHEDULE_PRESETS[s5.schedule_name])
+    geom5 = cur5.validate_mxfp8_geometry(patch_size=16, n_prefix=8, fp8_min_m=4096)
+    assert [(g["img_size"], g["t_len"], g["frac"], g["M_total"], g["M_mod_32"]) for g in geom5] == [
+        (256, 8, 0.10, 8224, 0),
+        (384, 8, 0.25, 18464, 0),
+        (512, 8, 0.50, 32800, 0),
+        (640, 8, 0.15, 51232, 0),
+    ]
+    # Verify Stage-3 512^2 preserves tiny_zoom_prob (>0, matching Arm 4) on Arm 5 while 256/384 disable it!
+    cur4 = resolve_arm_curriculum(GEN8A_CURRICULUM_NAME)
+    assert compute_stationary_r14_aug_params(cur5, 0.05)["tiny_zoom_prob"] == 0.0
+    assert compute_stationary_r14_aug_params(cur5, 0.20)["tiny_zoom_prob"] == 0.0
+    assert compute_stationary_r14_aug_params(cur5, 0.50)["tiny_zoom_prob"] == pytest.approx(
+        compute_stationary_r14_aug_params(cur4, 0.50)["tiny_zoom_prob"]
+    )
+    assert compute_stationary_r14_aug_params(cur5, 0.50)["tiny_zoom_prob"] > 0.0
+    assert compute_stationary_r14_aug_params(cur5, 0.92)["scale_jitter_prob"] == 0.0
+    assert compute_gen9_staged_loss_weights(s5, 0.09, 256)["ldist_w"] == 0.0
+    assert compute_gen9_staged_loss_weights(s5, 0.10, 384)["ldist_w"] == pytest.approx(0.15)
+
+    s6 = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM6]
+    assert s6.init_img_size == 512 and s6.use_hyena_640_wave10 is False
+    assert s6.use_s16_decoder is True and s6.use_g9_s3_okls is True
+    assert s6.schedule_name == GEN9_COSWSD35_SCHEDULE_NAME
+    assert s6.occ_brier_weight == pytest.approx(0.25)
+    assert s6.proto_loss_weight == 0.0 and s6.flicker_mask_weight == 0.0 and s6.flicker_occ_weight == 0.0
+    # Verify cosWSD(0.35) starts decaying earlier than cosWSD(0.30) (at progress=0.65 vs 0.70)
+    sc30 = SCHEDULE_PRESETS["cos_wsd_30_d2z"]
+    sc35 = SCHEDULE_PRESETS[GEN9_COSWSD35_SCHEDULE_NAME]
+    assert compute_lr_scale(sc35, 680, 1000) < compute_lr_scale(sc30, 680, 1000)
+    assert compute_lr_scale(sc35, 1000, 1000) < 1e-4
 
     # Verify Arm 4 (`S16 + G9-S3` on Arm 2) spec & CLI flag parsing
     s4 = GEN9_LOSSV2_SPECS[G9_LOSSV2_ARM4]
@@ -169,12 +226,160 @@ def test_hexa_averager_adapter_cpu() -> None:
     assert torch.equal(m.w.detach(), live_before)
 
 
+def test_occ_brier_loss_exact_formula_and_edge_cases_cpu() -> None:
+    """Verify `compute_occ_brier_loss` exact value, FP32/FP64 analytical gradients, ignore_pixel_mask, & 0-valid safety."""
+    # 1. Analytical exactness + gradient check (t=0 must get strictly 0.0 gradient!)
+    occ = torch.tensor([[[0.5], [1.2], [-0.8], [0.0]], [[-1.0], [0.4], [-2.0], [1.5]]], dtype=torch.float32, requires_grad=True)
+    tgt = torch.zeros((2, 4, 1, 8, 8), dtype=torch.float32)
+    tgt[0, 1, :, 2:4, 2:4] = 1.0   # vis=1
+    tgt[0, 3, :, 1:2, 1:2] = 1.0   # vis=1
+    tgt[1, 1, :, 0:2, 0:2] = 1.0   # vis=1 (will be ignored by ignore_pixel_mask below!)
+    tgt[1, 3, :, 4:6, 4:6] = 1.0   # vis=1
+    ign = torch.zeros((2, 4, 1, 8, 8), dtype=torch.bool)
+    ign[1, 1, :, 0:2, 0:2] = True  # covers all FG pixels on (b=1, t=1) -> gt_vis becomes 0.0!
+    vfm = torch.tensor([[True, True, True, False], [True, True, True, True]])
+    sw = torch.tensor([2.0, 1.0], dtype=torch.float32)
+
+    loss = compute_occ_brier_loss(occ, tgt, valid_frame_mask=vfm, ignore_pixel_mask=ign, sample_weights=sw)
+    # Manual reference on t=1..3:
+    # gt_vis: b=0 -> [1, 0, 1(invalid)], b=1 -> [0(ignored), 0, 1]
+    p = torch.sigmoid(occ.detach()[:, 1:, 0])
+    y_ref = torch.tensor([[1.0, 0.0, 1.0], [0.0, 0.0, 1.0]])
+    w_ref = torch.tensor([[2.0, 2.0, 0.0], [1.0, 1.0, 1.0]])
+    expected = (((p - y_ref) ** 2) * w_ref).sum() / w_ref.sum()
+    assert float(loss.item()) == pytest.approx(float(expected.item()), abs=1e-6)
+
+    loss.backward()
+    assert occ.grad is not None and torch.isfinite(occ.grad).all()
+    assert float(occ.grad[:, 0].abs().max().item()) == 0.0  # t=0 untouched!
+    assert float(occ.grad[0, 3].abs().max().item()) == 0.0  # invalid frame untouched!
+    # Analytical d/dz (sigmoid(z)-y)^2 = 2*(p-y)*p*(1-p)
+    grad_ref = (2.0 * (p - y_ref) * p * (1.0 - p) * w_ref) / w_ref.sum()
+    assert torch.allclose(occ.grad[:, 1:, 0], grad_ref, atol=1e-6)
+
+    # 2. All-invalid frames -> exact 0.0 loss & exact 0.0 finite grad (zero 0/0 NaN!)
+    occ2 = torch.randn((2, 4), requires_grad=True)
+    vfm_zero = torch.zeros((2, 4), dtype=torch.bool)
+    l_zero = compute_occ_brier_loss(occ2, tgt[:, :, 0], valid_frame_mask=vfm_zero)
+    l_zero.backward()
+    assert float(l_zero.item()) == 0.0 and torch.isfinite(occ2.grad).all() and float(occ2.grad.abs().max().item()) == 0.0
+
+    # 3. None occ_logits or T=1 -> exact 0.0
+    assert float(compute_occ_brier_loss(None, tgt).item()) == 0.0
+    occ_t1 = torch.randn((2, 1, 1), requires_grad=True)
+    l_t1 = compute_occ_brier_loss(occ_t1, tgt[:, :1])
+    l_t1.backward()
+    assert float(l_t1.item()) == 0.0 and float(occ_t1.grad.abs().max().item()) == 0.0
+
+
+def test_upsample_vos_batch_gpu_unbiased_640_cpu() -> None:
+    """Verify `_upsample_vos_batch_gpu` (`512 -> 640`) eliminates +1 px area dilation & rescues 1x1 tiny masks."""
+    from second_opt.vos.data import VOSBatch
+
+    H, th = 512, 640
+    scale = th / float(H)
+
+    def _iou(pred: torch.Tensor, gt: torch.Tensor) -> float:
+        p = pred > 0.5
+        g = gt > 0.5
+        inter = float((p & g).sum().item())
+        union = float((p | g).sum().item())
+        return inter / max(1.0, union)
+
+    # 1. All 4 phase offsets y0 % 4 on 4x4 boxes (mean IoU > 0.90 & mean area ~26.25 vs old 33.25!)
+    box_ious: list[float] = []
+    box_areas: list[float] = []
+    for phase in range(4):
+        y0, x0 = 100 + phase, 120 + phase
+        pm = torch.zeros((1, 1, H, H), dtype=torch.float32)
+        pm[0, 0, y0 : y0 + 4, x0 : x0 + 4] = 1.0
+        dist = torch.zeros((1, 2, 1, H, H), dtype=torch.bool)
+        dist[0, :, 0, y0 : y0 + 4, x0 + 4 : x0 + 8] = True  # directly adjacent distractor!
+        ign = torch.zeros((1, 2, 1, H, H), dtype=torch.bool)
+        ign[0, :, 0, 200 + phase : 204 + phase, 200 + phase : 204 + phase] = True
+        b = VOSBatch(
+            frames=torch.randn((1, 2, 3, H, H), dtype=torch.bfloat16),
+            prompt_mask=pm,
+            target_masks=pm.unsqueeze(1).expand(1, 2, 1, H, H).clone(),
+            present_mask=torch.ones((1, 2), dtype=torch.bool),
+            dataset_ids=torch.zeros((1,), dtype=torch.long),
+            valid_frame_mask=torch.ones((1, 2), dtype=torch.bool),
+            ignore_pixel_mask=ign,
+            distractor_mask=dist,
+            sample_weights=torch.ones((1,), dtype=torch.float32),
+        )
+        b_up = _upsample_vos_batch_gpu(b, th)
+        assert b_up.frames.shape == (1, 2, 3, th, th) and b_up.frames.dtype == torch.bfloat16
+        # Analytic 640^2 box at [y0*1.25, (y0+4)*1.25]
+        yy = (torch.arange(th, dtype=torch.float32) + 0.5) / scale
+        gt640 = ((yy >= y0) & (yy < y0 + 4)).unsqueeze(1) & ((yy >= x0) & (yy < x0 + 4)).unsqueeze(0)
+        box_ious.append(_iou(b_up.prompt_mask[0, 0], gt640))
+        box_areas.append(float(b_up.prompt_mask.sum().item()))
+        assert float(b_up.ignore_pixel_mask[0, 0, 0].sum().item()) <= 26.0
+        assert int((b_up.distractor_mask & (b_up.target_masks > 0.5)).sum().item()) == 0
+    assert sum(box_ious) / len(box_ious) > 0.90, f"Mean 4x4 box IoU={sum(box_ious)/len(box_ious):.4f} <= 0.90"
+    assert sum(box_areas) / len(box_areas) <= 27.0, f"Mean 4x4 box area={sum(box_areas)/len(box_areas):.2f} > 27.0"
+
+    # 2. Analytic circles r=3 & r=10 + 1x1 tiny mask rescue!
+    yy512 = torch.arange(H, dtype=torch.float32) + 0.5
+    yy640 = (torch.arange(th, dtype=torch.float32) + 0.5) / scale
+    cy, cx = 256.3, 256.7
+    for radius, min_iou in ((3.0, 0.84), (10.0, 0.90)):
+        c512 = (((yy512[:, None] - cy) ** 2 + (yy512[None, :] - cx) ** 2) <= radius**2).float()
+        c640 = (((yy640[:, None] - cy) ** 2 + (yy640[None, :] - cx) ** 2) <= radius**2).float()
+        pm_c = c512.view(1, 1, H, H)
+        b_c = VOSBatch(
+            frames=torch.zeros((1, 2, 3, H, H), dtype=torch.bfloat16),
+            prompt_mask=pm_c,
+            target_masks=pm_c.unsqueeze(1).expand(1, 2, 1, H, H).clone(),
+            present_mask=torch.ones((1, 2), dtype=torch.bool),
+            dataset_ids=torch.zeros((1,), dtype=torch.long),
+            valid_frame_mask=torch.ones((1, 2), dtype=torch.bool),
+            ignore_pixel_mask=None,
+            sample_weights=torch.ones((1,), dtype=torch.float32),
+        )
+        b_c_up = _upsample_vos_batch_gpu(b_c, th)
+        iou_c = _iou(b_c_up.prompt_mask[0, 0], c640)
+        assert iou_c > min_iou, f"circle r={radius} IoU={iou_c:.4f} <= {min_iou}"
+
+    # 3. 1x1 tiny pixel rescue across all 4 phases (never drops to 0!)
+    for phase in range(4):
+        pm1 = torch.zeros((1, 1, H, H), dtype=torch.float32)
+        pm1[0, 0, 50 + phase, 70 + phase] = 1.0
+        b1 = VOSBatch(
+            frames=torch.zeros((1, 2, 3, H, H), dtype=torch.bfloat16),
+            prompt_mask=pm1,
+            target_masks=pm1.unsqueeze(1).expand(1, 2, 1, H, H).clone(),
+            present_mask=torch.ones((1, 2), dtype=torch.bool),
+            dataset_ids=torch.zeros((1,), dtype=torch.long),
+            valid_frame_mask=torch.ones((1, 2), dtype=torch.bool),
+            ignore_pixel_mask=None,
+            sample_weights=torch.ones((1,), dtype=torch.float32),
+        )
+        b1_up = _upsample_vos_batch_gpu(b1, th)
+        assert float(b1_up.prompt_mask.sum().item()) >= 1.0
+        assert float(b1_up.target_masks[0, 1].sum().item()) >= 1.0
+
+    # 4. Verify `_next_stage_batch_upsample_safe` dispatches to `_upsample_vos_batch_gpu` at 640^2
+    class _FakePref:
+        def next_batch(self) -> VOSBatch:
+            return b1
+
+    class _FakeAdapter:
+        prefetcher = _FakePref()
+
+    st640 = resolve_arm_curriculum(GEN9_STAGE4_640_CURRICULUM_NAME).stages[-1]
+    out_b, out_meta = _next_stage_batch_upsample_safe(_FakeAdapter(), st640, return_metadata=True)  # type: ignore[arg-type]
+    assert out_meta is None and out_b.frames.shape == (1, 2, 3, 640, 640)
+    assert float(out_b.prompt_mask.sum().item()) >= 1.0
+
+
 def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
     rep = run_gen9_lossv2_dry_run_audit("all")
     assert rep["zero_leakage_verified"] is True
     assert rep["hygiene_clean"] is True
     assert rep["sibling_coverage"]["coverage_pct"] > 50.0
-    for arm_id in (G9_LOSSV2_ARM1, G9_LOSSV2_ARM2, G9_LOSSV2_ARM3, G9_LOSSV2_ARM4):
+    for arm_id in (G9_LOSSV2_ARM1, G9_LOSSV2_ARM2, G9_LOSSV2_ARM3, G9_LOSSV2_ARM4, G9_LOSSV2_ARM5, G9_LOSSV2_ARM6):
         a = rep["arms"][arm_id]
         assert a["n_tier1_matrices"] == 48
         assert abs(float(a["zero1_8gpu_imbalance"]) - 1.0) < 1e-6
@@ -186,12 +391,29 @@ def test_dry_run_audit_meta_and_hygiene_cpu() -> None:
         assert a["gen9_q1_v2"]["fa3d_wo_patched"] == 4
         assert a["s15b_fp8_sdpa"]["patched"] == 4
         assert a["param_ids_preserved"] is True and a["unpatch_clean"] is True
-        if arm_id == G9_LOSSV2_ARM4:
+        if arm_id in (G9_LOSSV2_ARM4, G9_LOSSV2_ARM5, G9_LOSSV2_ARM6):
             assert a["use_s16_decoder"] is True and a["use_g9_s3_okls"] is True
             assert a["gen9_decoder_2tap_ic2_fast"]["patched_fpn_decoder"] == 1
             assert a["gen9_decoder_2tap_ic2_fast"]["patched_convnext_s2"] == 1
         else:
             assert a["use_s16_decoder"] is False and a["use_g9_s3_okls"] is False
+        if arm_id == G9_LOSSV2_ARM5:
+            assert a["init_img_size"] == 640
+            assert a["hyena_lcaches"] == [[1, 40, 40], [1, 40, 40]]
+            assert a["use_hyena_640_wave10"] is True
+            assert a["hyena_640_wave10"]["patched_modules"] == 2
+        else:
+            assert a["init_img_size"] == 512
+            assert a["hyena_lcaches"] == [[1, 32, 32], [1, 32, 32]]
+            assert a["use_hyena_640_wave10"] is False
+        if arm_id == G9_LOSSV2_ARM6:
+            assert a["schedule_name"] == GEN9_COSWSD35_SCHEDULE_NAME
+            assert a["occ_brier_weight"] == pytest.approx(0.25)
+            assert a["occ_brier_cpu_check"] == pytest.approx(0.25)
+        else:
+            assert a["occ_brier_weight"] == 0.0
+    assert DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON.exists()
+    assert rep["g9_lossv2_arm4_anchor_present"] is True
 
     # File size & static hygiene check on BOTH runner & test
     runner_p = Path(__file__).resolve().parent / "gen9_lossv2_hexa_ab_runner.py"
@@ -254,9 +476,9 @@ def test_cli_guard_rejects_multi_arm_gpu_cpu() -> None:
 
 
 @requires_cuda
-@pytest.mark.parametrize("arm_id", [G9_LOSSV2_ARM4])
+@pytest.mark.parametrize("arm_id", [G9_LOSSV2_ARM5, G9_LOSSV2_ARM6])
 def test_gen9_lossv2_hexa_gpu_smoke_cuda(arm_id: str) -> None:
-    """Verify Arm 4 (`S16 + G9-S3` stacked on Arm 2 `L_dist v2` only) on GB300 (`0` recompiles, `0` stride drift)."""
+    """Verify Arm 5 (`640^2` Stage-4 + `hyena_640_wave10` + S15b `(12808,4408)`) & Arm 6 (Clean `g9a_3` Brier + `cosWSD 0.35`) on GB300!"""
     import json
 
     res = run_gen9_lossv2_gpu_smoke(arm_id, seed=42)
@@ -274,19 +496,29 @@ def test_gen9_lossv2_hexa_gpu_smoke_cuda(arm_id: str) -> None:
     assert by_res["256_T8"]["loss_distractor_v2"] == 0.0
     assert by_res["384_T8"]["loss_distractor_v2"] > 0.0
     assert by_res["512_T8"]["loss_distractor_v2"] > 0.0
-    if arm_id in (G9_LOSSV2_ARM2, G9_LOSSV2_ARM4):
-        for rk in ("256_T8", "384_T8", "512_T8"):
+    if arm_id == G9_LOSSV2_ARM5:
+        assert res["init_img_size"] == 640
+        assert res["use_hyena_640_wave10"] is True
+        assert res["hyena_640_wave10"]["patched_modules"] == 2
+        assert "640_T8" in res["step_ms"] and res["step_ms"]["640_T8"] > 0.0
+        assert by_res["640_T8"]["loss_distractor_v2"] > 0.0
+        assert [12808, 4408] in res["cudnn_fp8_fwd_plan_lens"], (
+            f"Expected S15b (12808, 4408) FP8 SDPA active at 640^2, got {res['cudnn_fp8_fwd_plan_lens']}"
+        )
+        for rk in ("256_T8", "384_T8", "512_T8", "640_T8"):
             assert by_res[rk]["loss_proto"] == 0.0
             assert by_res[rk]["loss_flicker_mask"] == 0.0
             assert by_res[rk]["loss_flicker_occ"] == 0.0
-    elif arm_id == G9_LOSSV2_ARM3:
-        assert by_res["256_T8"]["loss_proto"] == 0.0
-        assert by_res["256_T8"]["loss_flicker_mask"] == 0.0 and by_res["256_T8"]["loss_flicker_occ"] == 0.0
-        assert by_res["384_T8"]["loss_proto"] > 0.0
-        assert by_res["384_T8"]["loss_flicker_mask"] == 0.0 and by_res["384_T8"]["loss_flicker_occ"] == 0.0
-        assert by_res["512_T8"]["loss_proto"] > 0.0
-        assert by_res["512_T8"]["loss_flicker_mask"] > 0.0 and by_res["512_T8"]["loss_flicker_occ"] > 0.0
-    assert res["interleave_recompiles"] == 0, f"Interleave recompiles: {res}"
+    elif arm_id == G9_LOSSV2_ARM6:
+        assert res["schedule_name"] == GEN9_COSWSD35_SCHEDULE_NAME
+        assert res["occ_brier_weight"] == pytest.approx(0.25)
+        assert res["loss_terms_verified"]["loss_occ_brier"] > 0.0
+        for rk in ("256_T8", "384_T8", "512_T8"):
+            assert by_res[rk]["loss_occ_brier"] > 0.0
+            assert by_res[rk]["loss_proto"] == 0.0
+            assert by_res[rk]["loss_flicker_mask"] == 0.0
+            assert by_res[rk]["loss_flicker_occ"] == 0.0
+    assert res["interleave_recompiles"] == 0, f"Steady/interleave recompiles: {res}"
     assert res["cooldown_recompiles"] == 0, f"BF16 cooldown recompiles: {res}"
     assert res["ddp_grad_stride_mismatches"] == [], f"DDP grad stride mismatches: {res['ddp_grad_stride_mismatches']}"
     assert res["hexa_max_restore_diff"] == 0.0

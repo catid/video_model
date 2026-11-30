@@ -40,7 +40,7 @@ import math
 import shutil
 import statistics
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -82,6 +82,10 @@ from gb300_speedup_lab.loss_corr.fused_gn_gelu import patch_fused_groupnorm_stem
 from gb300_speedup_lab.loss_corr.gen9_decoder_2tap_ic2_fast import (
     patch_gen9_decoder_2tap_ic2_fast,
     unpatch_gen9_decoder_2tap_ic2_fast,
+)
+from gb300_speedup_lab.loss_corr.hyena_640_gridz_and_fft_wave10 import (
+    patch_hyena_640_wave10,
+    unpatch_hyena_640_wave10,
 )
 from gb300_speedup_lab.loss_corr.ps4x_sobel_wave8 import patch_ps4x_sobel_wave8
 from gb300_speedup_lab.loss_corr.ptr_distractor_mfbank_wave8 import (
@@ -134,6 +138,7 @@ from gb300_frontier_archs.gen8a_frontier.r14_augment_and_tta import (
 from gb300_frontier_archs.synthetic_t16.curriculum import (
     HORIZON_PRESETS,
     HorizonCurriculum,
+    HorizonStage,
     SyntheticT16BatchAdapter,
     build_model_forward_kwargs,
     compute_calibrated_steps_multistage,
@@ -153,6 +158,8 @@ from gb300_frontier_archs.transfer_ablations.recipes import (
 )
 from gb300_frontier_archs.transfer_ablations.schedules import (
     SCHEDULE_PRESETS,
+    ScheduleConfig,
+    analyze_schedule_integrals,
     compute_lr_scale,
 )
 
@@ -178,6 +185,23 @@ G9_LOSSV2_ARM1 = "g9_lossv2_arm1_ldistv2_proto_flicker_hexa"
 G9_LOSSV2_ARM2 = "g9_lossv2_arm2_ldistv2_only_hexa_q1v2"
 G9_LOSSV2_ARM3 = "g9_lossv2_arm3_staged_proto_flicker_hexa_q1v2"
 G9_LOSSV2_ARM4 = "g9_lossv2_arm4_s16_g9s3_ldistv2"
+G9_LOSSV2_ARM5 = "g9_lossv2_arm5_640_stage4_s16_hyena640"
+G9_LOSSV2_ARM6 = "g9_lossv2_arm6_brier_coswsd35_s16"
+
+GEN9_STAGE4_640_CURRICULUM_NAME = "g9a8_4stage_10_25_50_15_640"
+GEN9_STAGE4_640_CURRICULUM = HorizonCurriculum(
+    name=GEN9_STAGE4_640_CURRICULUM_NAME,
+    stages=(
+        HorizonStage(img_size=256, t_len=8, frac=0.10, mbs=4, use_synth_t16=False),
+        HorizonStage(img_size=384, t_len=8, frac=0.25, mbs=4, use_synth_t16=False),
+        HorizonStage(img_size=512, t_len=8, frac=0.50, mbs=4, use_synth_t16=False),
+        HorizonStage(img_size=640, t_len=8, frac=0.15, mbs=4, use_synth_t16=False),
+    ),
+)
+GEN9_LOCAL_CURRICULA: dict[str, HorizonCurriculum] = {
+    GEN9_STAGE4_640_CURRICULUM_NAME: GEN9_STAGE4_640_CURRICULUM,
+}
+GEN9_COSWSD35_SCHEDULE_NAME = "cos_wsd_35_d2z"
 
 DEFAULT_GEN9_LOSSV2_TMP_ROOT = "/dev/shm/gb300_tmp/gen9_lossv2_hexa_ab"
 DEFAULT_G8B_ARM4_ANCHOR_JSON = (
@@ -201,6 +225,11 @@ DEFAULT_G9_LOSSV2_ARM2_ANCHOR_JSON = (
     Path(__file__).resolve().parent
     / "results"
     / f"{G9_LOSSV2_ARM2}.json"
+)
+DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON = (
+    Path(__file__).resolve().parent
+    / "results"
+    / f"{G9_LOSSV2_ARM4}.json"
 )
 DISTRACTOR_FOCUS_DOMAINS: tuple[str, ...] = ("dancetrack", "mosev2", "personpath22", "lvos_v2", "fred")
 
@@ -261,6 +290,13 @@ class Gen9LossV2ArmSpec:
     aux_lr: float = 1.10e-3
     embed_wd: float = 0.026
     wd_regime_tag: str = "gen8b_6050_6500st_horizon_law"
+    # Gen 9A Follow-Up Arms 5-6 (`g9a_8` 640^2 Stage-4 Polish & clean `g9a_3` Brier + cosWSD 0.35)
+    init_img_size: int = 512
+    use_hyena_640_wave10: bool = False
+    curriculum_name: str = GEN8A_CURRICULUM_NAME
+    schedule_name: str = GEN8A_SCHEDULE_NAME
+    occ_brier_weight: float = 0.0
+    eval_pure_640_primary: bool = False
 
 
 GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
@@ -324,6 +360,56 @@ GEN9_LOSSV2_SPECS: dict[str, Gen9LossV2ArmSpec] = {
         flicker_occ_weight=0.0,
         flicker_min_img_size=0,
     ),
+    G9_LOSSV2_ARM5: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM5,
+        short="g9_lossv2_arm5_640_stage4",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9A g9a_8 Stage-4 640^2 Polish 1-Var Follow-Up on Arm 4 (`#567` Arm 5): exact Arm 4 champion "
+            "(S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaPowerEMASWA gen9_cd10 + pure L_dist v2 ONLY, "
+            "L_proto=0, L_flicker=0, tsp=0.0) + hyena_640_wave10 (`8e5dd5e`, img_size=640 l_cache=(1,40,40)) "
+            "+ 4-stage 256:0.10, 384:0.25, 512:0.50, 640:0.15 (`B=4, T=8`, S15b `(12808,4408)` FP8 SDPA, "
+            "measuring 512^2, pure 640^2, & Eval-v3 MS640+B4.2!)"
+        ),
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        ldist_stage1_end=0.10,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=640,
+        use_hyena_640_wave10=True,
+        curriculum_name=GEN9_STAGE4_640_CURRICULUM_NAME,
+        schedule_name=GEN8A_SCHEDULE_NAME,
+        occ_brier_weight=0.0,
+        eval_pure_640_primary=True,
+    ),
+    G9_LOSSV2_ARM6: Gen9LossV2ArmSpec(
+        name=G9_LOSSV2_ARM6,
+        short="g9_lossv2_arm6_brier_coswsd35",
+        preset="corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8",
+        description=(
+            "Gen 9A CLEAN g9a_3 1-Var Follow-Up on Arm 4 (`#567` Arm 6): exact Arm 4 champion "
+            "(S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaPowerEMASWA gen9_cd10 + pure L_dist v2 ONLY, "
+            "strictly L_proto=0.0 & L_flicker=0.0, tsp=0.0) + cosWSD(0.35, min=0.00) + OccHead-v2 Brier "
+            "calibration loss (weight=0.25 on t>=1 valid frames)!"
+        ),
+        use_s16_decoder=True,
+        use_g9_s3_okls=True,
+        proto_loss_weight=0.0,
+        proto_min_img_size=0,
+        flicker_mask_weight=0.0,
+        flicker_occ_weight=0.0,
+        flicker_min_img_size=0,
+        init_img_size=512,
+        use_hyena_640_wave10=False,
+        curriculum_name=GEN8A_CURRICULUM_NAME,
+        schedule_name=GEN9_COSWSD35_SCHEDULE_NAME,
+        occ_brier_weight=0.25,
+        eval_pure_640_primary=False,
+    ),
 }
 
 GEN9_LOSSV2_ALIASES: dict[str, str] = {
@@ -343,7 +429,223 @@ GEN9_LOSSV2_ALIASES: dict[str, str] = {
     "g9_lossv2_arm4": G9_LOSSV2_ARM4,
     "s16_g9s3_ldistv2": G9_LOSSV2_ARM4,
     G9_LOSSV2_ARM4: G9_LOSSV2_ARM4,
+    "arm5": G9_LOSSV2_ARM5,
+    "g9_lossv2_arm5": G9_LOSSV2_ARM5,
+    "640_stage4_s16_hyena640": G9_LOSSV2_ARM5,
+    "g9a_8": G9_LOSSV2_ARM5,
+    G9_LOSSV2_ARM5: G9_LOSSV2_ARM5,
+    "arm6": G9_LOSSV2_ARM6,
+    "g9_lossv2_arm6": G9_LOSSV2_ARM6,
+    "brier_coswsd35_s16": G9_LOSSV2_ARM6,
+    "clean_g9a_3": G9_LOSSV2_ARM6,
+    G9_LOSSV2_ARM6: G9_LOSSV2_ARM6,
 }
+
+
+def resolve_arm_curriculum(curriculum_name: str) -> HorizonCurriculum:
+    """Resolve either a shared `HORIZON_PRESETS` curriculum or a Gen 9A Stage-4 `640^2` curriculum."""
+    if curriculum_name in GEN9_LOCAL_CURRICULA:
+        return GEN9_LOCAL_CURRICULA[curriculum_name]
+    if curriculum_name in HORIZON_PRESETS:
+        return HORIZON_PRESETS[curriculum_name]
+    raise KeyError(f"Unknown curriculum {curriculum_name!r}")
+
+
+def validate_arm_curriculum_with_schedule(
+    curriculum: HorizonCurriculum,
+    sched: ScheduleConfig,
+) -> None:
+    """Validate ProgRes safety guards for both `512^2` curricula and Stage-4 `640^2` polish curricula."""
+    max_sz = int(curriculum.stages[-1].img_size)
+    if max_sz <= 512:
+        curriculum.validate_with_schedule(sched)
+        return
+    # For Stage-4 high-res polish (e.g., 256:0.10, 384:0.25, 512:0.50, 640:0.15):
+    # Guard #1: 256^2 bootstrap <= 0.25; Guard #2: >=512^2 starts <= 0.50 so cosWSD retains full-LR 512^2!
+    first_512_p = 1.0
+    for st, lo, _hi in curriculum.stage_boundaries():
+        if int(st.img_size) >= 512:
+            first_512_p = float(lo)
+            break
+    if sched.wsd_decay_type == "cosine" and sched.wsd_decay_frac >= 0.30:
+        if first_512_p > 0.50 + 1e-6:
+            raise ValueError(
+                f"Curriculum {curriculum.name!r} enters >=512^2 at progress={first_512_p:.2f} > 0.50 "
+                f"under {sched.name}!"
+            )
+    for st in curriculum.stages:
+        if int(st.img_size) <= 256 and float(st.frac) > 0.25 + 1e-6:
+            raise ValueError(
+                f"Guard #1 violated: 256^2 bootstrap frac={st.frac:.2f} > 0.25 risks SA-V degradation!"
+            )
+
+
+def compute_occ_brier_loss(
+    occ_logits: torch.Tensor | None,
+    target_masks: torch.Tensor,
+    *,
+    valid_frame_mask: torch.Tensor | None = None,
+    ignore_pixel_mask: torch.Tensor | None = None,
+    sample_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact FP32 `OccHead-v2` Brier calibration loss (`(sigmoid(occ_sub) - y_vis)^2`) on `t = 1..T-1`.
+
+    Matches `second_opt.vos.metrics.VOSLoss` (`metrics.py:3032-3186`) bit-for-bit on `gt_vis_prop`,
+    `valid_frame_mask`, `ignore_pixel_mask` (`True` = ignored pixel), and `sample_weights` masking,
+    with zero D2H syncs and zero `0/0` NaNs when all frames are invalid.
+    """
+    dev = target_masks.device
+    if occ_logits is None:
+        return torch.zeros((), device=dev, dtype=torch.float32)
+
+    t_in = target_masks
+    if t_in.ndim == 4:
+        t_in = t_in.unsqueeze(2)
+    bsz, t_len, _, h, w = t_in.shape
+    if t_len <= 1:
+        return occ_logits.float().sum() * 0.0
+
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        occ_l = occ_logits.float()
+        if occ_l.ndim == 3:
+            occ_l = occ_l[:, :, 0]
+        if occ_l.shape != (bsz, t_len):
+            raise ValueError(f"Expected occ_logits shape {(bsz, t_len)}, got {tuple(occ_l.shape)}")
+        occ_sub = occ_l[:, 1:]
+
+        with torch.no_grad():
+            vf = (
+                torch.ones((bsz, t_len), device=dev, dtype=torch.float32)
+                if valid_frame_mask is None
+                else valid_frame_mask.to(device=dev, dtype=torch.float32)
+            )
+            sw = (
+                torch.ones((bsz,), device=dev, dtype=torch.float32)
+                if sample_weights is None
+                else sample_weights.to(device=dev, dtype=torch.float32)
+            )
+            targets_prop = t_in[:, 1:].float()
+            if ignore_pixel_mask is None:
+                fg_prop = targets_prop.sum(dim=(2, 3, 4))
+            else:
+                ign = ignore_pixel_mask.to(device=dev, dtype=torch.float32)
+                if ign.ndim == 4:
+                    ign = ign.unsqueeze(2)
+                if ign.shape[-2:] != (h, w):
+                    ign = torch.nn.functional.interpolate(
+                        ign.reshape(bsz * t_len, 1, ign.shape[-2], ign.shape[-1]),
+                        size=(h, w),
+                        mode="nearest",
+                    ).reshape(bsz, t_len, 1, h, w)
+                pv_prop = (1.0 - ign[:, 1:].clamp(0.0, 1.0)) * vf[:, 1:].view(bsz, t_len - 1, 1, 1, 1)
+                fg_prop = (targets_prop * pv_prop).sum(dim=(2, 3, 4))
+            gt_vis_prop = (fg_prop > 0.5).float()
+            fw_occ = vf[:, 1:] * sw.view(bsz, 1)
+            fw_sum_raw = fw_occ.sum()
+            fw_occ_sum = fw_sum_raw.clamp(min=1.0)
+            any_valid_occ = (fw_sum_raw > 0.0).float()
+
+        p_occ = torch.sigmoid(occ_sub)
+        brier = (p_occ - gt_vis_prop).square()
+        return ((brier * fw_occ).sum() / fw_occ_sum) * any_valid_occ
+
+
+@torch.no_grad()
+def _upsample_vos_batch_gpu(batch: Any, target_hw: int) -> Any:
+    """Unbiased `512^2 -> 640^2` upsampling with 1:1 parity to `eval_multiscale_512_640_tta` (`0` D2H syncs!).
+
+    Unlike upstream `resize_vos_batch_gpu` (which uses downsample-only `mode="area" >= 0.25` +
+    `adaptive_max_pool2d` and dilates 75% of edges by +1 px when `target_hw > H`), this helper:
+      - Upsamples `frames` with `bilinear(align_corners=False)`.
+      - Upsamples `prompt_mask` and `target_masks` with unbiased `bilinear(align_corners=False) >= 0.5`
+        plus zero-sync per-frame `nearest >= 0.5` rescue for 1-px targets that would vanish.
+      - Upsamples `ignore_pixel_mask` and `distractor_mask` with `nearest >= 0.5` (zero +1 px boundary bloat),
+        preserving strict `distractor_mask & (target_masks > 0.5) == 0` disjointness.
+    """
+    from second_opt.vos.train_vos import resize_vos_batch_gpu
+
+    th = int(target_hw)
+    B, T, C, H, W = batch.frames.shape
+    if H == th and W == th:
+        return batch
+    if th <= H and th <= W:
+        return resize_vos_batch_gpu(batch, th)
+
+    frames_out = (
+        torch.nn.functional.interpolate(
+            batch.frames.reshape(B * T, C, H, W).float(),
+            size=(th, th),
+            mode="bilinear",
+            align_corners=False,
+        )
+        .to(dtype=batch.frames.dtype)
+        .view(B, T, C, th, th)
+    )
+
+    def _upsample_binary_mask(m_4d: torch.Tensor) -> torch.Tensor:
+        mf = m_4d.float()
+        up_f = torch.nn.functional.interpolate(mf, size=(th, th), mode="bilinear", align_corners=False)
+        keep = up_f >= 0.5
+        lost = (mf.flatten(-2).sum(dim=-1) > 0.5) & (keep.flatten(-2).sum(dim=-1) < 0.5)
+        nn_keep = torch.nn.functional.interpolate(mf, size=(th, th), mode="nearest") >= 0.5
+        out = torch.where(lost.unsqueeze(-1).unsqueeze(-1), nn_keep, keep)
+        return out.to(dtype=m_4d.dtype)
+
+    pm_in = batch.prompt_mask
+    if pm_in.ndim == 3:
+        prompt_out = _upsample_binary_mask(pm_in.unsqueeze(1))[:, 0]
+    else:
+        prompt_out = _upsample_binary_mask(pm_in)
+
+    masks_out = _upsample_binary_mask(batch.target_masks.reshape(B * T, 1, H, W)).view(B, T, 1, th, th)
+
+    if batch.ignore_pixel_mask is not None:
+        ign_4d = batch.ignore_pixel_mask.reshape(B * T, 1, H, W).float()
+        ign_out = (
+            torch.nn.functional.interpolate(ign_4d, size=(th, th), mode="nearest") >= 0.5
+        ).view(B, T, 1, th, th).to(dtype=batch.ignore_pixel_mask.dtype)
+    else:
+        ign_out = None
+
+    if batch.distractor_mask is not None:
+        dist_4d = batch.distractor_mask.reshape(B * T, 1, H, W).float()
+        dist_b = (
+            torch.nn.functional.interpolate(dist_4d, size=(th, th), mode="nearest") >= 0.5
+        ).view(B, T, 1, th, th)
+        dist_b = dist_b & ~(masks_out > 0.5)
+        dist_out = dist_b.to(dtype=batch.distractor_mask.dtype)
+    else:
+        dist_out = None
+
+    return dataclass_replace(
+        batch,
+        frames=frames_out,
+        prompt_mask=prompt_out,
+        target_masks=masks_out,
+        ignore_pixel_mask=ign_out,
+        distractor_mask=dist_out,
+    )
+
+
+def _next_stage_batch_upsample_safe(
+    adapter: SyntheticT16BatchAdapter,
+    st: HorizonStage,
+    *,
+    return_metadata: bool = True,
+    force_synth: bool | None = None,
+) -> Any:
+    """Fetch next stage batch using unbiased `_upsample_vos_batch_gpu` whenever upsampling above native batch size."""
+    if not st.use_synth_t16:
+        raw_b = adapter.prefetcher.next_batch()
+        th = int(st.img_size)
+        if th > int(raw_b.frames.shape[-2]) or th > int(raw_b.frames.shape[-1]):
+            b_out = _upsample_vos_batch_gpu(raw_b, th)
+        else:
+            from gb300_frontier_archs.transfer_ablations.schedules import resize_batch_for_stage
+
+            b_out = resize_batch_for_stage(raw_b, th)
+        return (b_out, None) if return_metadata else b_out
+    return adapter.next_stage_batch(st, return_metadata=return_metadata, force_synth=force_synth)
 
 
 def compute_gen9_staged_loss_weights(
@@ -468,7 +770,8 @@ def compute_stationary_r14_aug_params(
     _, st = curriculum.stage_for_progress(progress)
     img_size = int(st.img_size)
     in_256 = img_size <= 256
-    in_low_res = img_size < int(curriculum.stages[-1].img_size)
+    low_res_thresh = min(512, int(curriculum.stages[-1].img_size))
+    in_low_res = img_size < low_res_thresh
 
     eff_tiny_zoom = 0.0 if in_low_res else float(base_aug.get("tiny_zoom_prob", 0.15))
     base_tzi = float(base_aug.get("tiny_zoom_in_prob", 0.20))
@@ -675,6 +978,7 @@ def _apply_gen9_trunk_and_s14_patches(
     fp8_enabled: bool = True,
     seed: int = 42,
     use_s16_decoder: bool | None = None,
+    use_hyena_640_wave10: bool | None = None,
 ) -> dict[str, Any]:
     """Apply `5a85930` Gen 9A `Q1-v2 Hybrid (skipA)` + `S15b` on live `1716a62` model + lossless S14/S16 mixers."""
     from second_opt.vos.fp8_linear import FP8Config, FP8Linear, convert_vos_trunk_to_fp8
@@ -768,7 +1072,16 @@ def _apply_gen9_trunk_and_s14_patches(
 
     # 3. Post-FP8 lossless correlation (`PtrBank-W8 -> Q2(patch_mf_bank=True)`);
     #    Note: live `1716a62` `second_opt` ALREADY runs native `Hyena-Q3` & `GDN2-W6` with `wo_fn` support!
+    #    For Stage-4 640^2 (`arm5`), also apply Wave-10 `patch_hyena_640_wave10` (fixes gridZ>65,535 + 1.92x RFFT-Toeplitz!).
+    eff_hyena_640 = spec.use_hyena_640_wave10 if use_hyena_640_wave10 is None else bool(use_hyena_640_wave10)
     corr_hyena_info = patch_corr_hyena_fast(raw_model, enable_hyena_fused_dw1d_gate=False)
+    hyena_640_rep = patch_hyena_640_wave10(raw_model) if eff_hyena_640 else None
+    if eff_hyena_640 and (
+        hyena_640_rep is None or int(hyena_640_rep.patched_modules) != int(spec.expected_h)
+    ):
+        raise RuntimeError(
+            f"{spec.name}: expected {spec.expected_h} Hyena-640 Wave-10 modules patched, got {hyena_640_rep}"
+        )
     ptr_w8_rep = patch_ptr_distractor_mfbank_wave8(raw_model, attach_if_disabled=False)
     if ptr_w8_rep.patched_native_ptr_banks != 1 or ptr_w8_rep.added_params != 0:
         raise RuntimeError(f"{spec.name}: expected 1 native PtrBank w/ 0 added params, got {ptr_w8_rep}")
@@ -821,6 +1134,8 @@ def _apply_gen9_trunk_and_s14_patches(
         "stem_decoder_wave5": _to_jsonable(stem_w5_rep),
         "use_s16_decoder": bool(eff_s16),
         "gen9_decoder_2tap_ic2_fast": _to_jsonable(s16_dec_rep),
+        "use_hyena_640_wave10": bool(eff_hyena_640),
+        "hyena_640_wave10": _to_jsonable(hyena_640_rep),
         "native_gdn2_w6_blocks": n_native_g,
         "native_hyena_q3_blocks": n_native_h,
         "corr_hyena_fast": dict(corr_hyena_info),
@@ -848,7 +1163,7 @@ def build_gen9_lossv2_stack(
     use_s16_decoder: bool | None = None,
     use_g9_s3_okls: bool | None = None,
 ) -> dict[str, Any]:
-    """Build complete DDP-native Gen 9A Loss v2 + `HexaPowerEMASWA` + `Q1-v2 Hybrid` stack (+ optional `S16` + `G9-S3`)."""
+    """Build complete DDP-native Gen 9A Loss v2 + `HexaPowerEMASWA` + `Q1-v2 Hybrid` stack (+ optional `S16`/`G9-S3`/`Hyena-640`/`Brier`)."""
     from second_opt.distributed import build_sharding_plan
     from second_opt.vos.metrics import VOSLoss
     from second_opt.vos.models import build_vos_model, partition_vos_model
@@ -860,31 +1175,32 @@ def build_gen9_lossv2_stack(
     eff_g9_s3 = spec.use_g9_s3_okls if use_g9_s3_okls is None else bool(use_g9_s3_okls)
     dev = torch.device(device)
 
-    curriculum: HorizonCurriculum = HORIZON_PRESETS[GEN8A_CURRICULUM_NAME]
-    sched = SCHEDULE_PRESETS[GEN8A_SCHEDULE_NAME]
-    curriculum.validate_with_schedule(sched)
+    curriculum: HorizonCurriculum = resolve_arm_curriculum(spec.curriculum_name)
+    sched = SCHEDULE_PRESETS[spec.schedule_name]
+    validate_arm_curriculum_with_schedule(curriculum, sched)
     geom = curriculum.validate_mxfp8_geometry(patch_size=16, n_prefix=8, fp8_min_m=4096)
 
     torch.manual_seed(int(seed))
     if dev.type == "cuda":
         torch.cuda.manual_seed_all(int(seed))
 
-    # 1. Build native `1716a62` model
+    # 1. Build native `1716a62` model (`img_size=640` on Arm 5 so `HyenaND3D.l_cache=(1,40,40)`!)
     raw_model = build_vos_model(
         spec.preset,
         t_len=8,
-        img_size=512,
+        img_size=int(spec.init_img_size),
         hyena_backend=("triton" if dev.type == "cuda" else "pytorch"),
         grad_checkpoint=False,
     ).to(dev)
 
-    # 2. Apply Gen 9A `Q1-v2 Hybrid` + `S15b` + lossless S14/S16 mixers (0 CG, 16/16 orig GN!)
+    # 2. Apply Gen 9A `Q1-v2 Hybrid` + `S15b` + lossless S14/S16 mixers (+ Wave-10 Hyena-640 on Arm 5)
     patch_info = _apply_gen9_trunk_and_s14_patches(
         raw_model,
         spec=spec,
         fp8_enabled=bool(fp8_enabled),
         seed=int(seed),
         use_s16_decoder=eff_s16,
+        use_hyena_640_wave10=bool(spec.use_hyena_640_wave10),
     )
     if dev.type == "cuda":
         patch_info["cudnn_fp8_available"] = bool(is_cudnn_fp8_sdpa_available(dev))
@@ -1066,7 +1382,11 @@ def build_gen9_lossv2_stack(
         "flicker_mask_weight": float(spec.flicker_mask_weight),
         "flicker_occ_weight": float(spec.flicker_occ_weight),
         "flicker_min_img_size": int(spec.flicker_min_img_size),
+        "occ_brier_weight": float(spec.occ_brier_weight),
     }
+    patch_info["init_img_size"] = int(spec.init_img_size)
+    patch_info["curriculum_name"] = str(spec.curriculum_name)
+    patch_info["schedule_name"] = str(spec.schedule_name)
     patch_info["hexa_ema_swa"] = {
         "preset": spec.hexa_preset,
         "sigmas": list(hexa.sigmas),
@@ -1085,6 +1405,8 @@ def build_gen9_lossv2_stack(
         "fused_zclip_apply_scale": False,
     }
 
+    occ_brier_w_buf = torch.tensor(float(spec.occ_brier_weight), device=dev, dtype=torch.float32)
+
     return {
         "arm": arm,
         "spec": spec,
@@ -1092,10 +1414,12 @@ def build_gen9_lossv2_stack(
         "model": model,
         "raw_model": raw_model,
         "criterion": criterion,
+        "occ_brier_w_buf": occ_brier_w_buf,
         "optimizer": optimizer,
         "zclip": zclip,
         "averagers": averagers,
         "curriculum": curriculum,
+        "schedule": sched,
         "horizon_geometry": geom,
         "compliance": compliance,
         "fp8_info": patch_info["fp8_info"],
@@ -1250,6 +1574,7 @@ def build_comparison_vs_anchor(
         "stage_384_T8_ms": _d(cur_ms.get("384_T8"), ref_ms.get("384_T8")),
         "stage_512_T8_ms": _d(cur_ms.get("512_T8"), ref_ms.get("512_T8")),
         "stage_512_T16_ms": _d(cur_ms.get("512_T16"), ref_ms.get("512_T16")),
+        "stage_640_T8_ms": _d(cur_ms.get("640_T8"), ref_ms.get("640_T8")),
         "pri_dual_val_hmm_pp": _d(
             (cur_f.get("dual_val_headline") or {}).get("best_pri_hmm_JF"),
             (ref_f.get("dual_val_headline") or {}).get("best_pri_hmm_JF"),
@@ -1364,17 +1689,37 @@ def run_gen9_lossv2_dry_run_audit(
         spec = GEN9_LOSSV2_SPECS[arm]
         eff_s16 = spec.use_s16_decoder if use_s16_decoder is None else bool(use_s16_decoder)
         eff_g9_s3 = spec.use_g9_s3_okls if use_g9_s3_okls is None else bool(use_g9_s3_okls)
+        cur = resolve_arm_curriculum(spec.curriculum_name)
+        sched = SCHEDULE_PRESETS[spec.schedule_name]
+        validate_arm_curriculum_with_schedule(cur, sched)
+        geom = cur.validate_mxfp8_geometry(patch_size=16, n_prefix=8, fp8_min_m=4096)
+
         with torch.device("meta"):
             m = build_vos_model(
                 spec.preset,
                 t_len=8,
-                img_size=512,
+                img_size=int(spec.init_img_size),
                 hyena_backend="pytorch",
                 grad_checkpoint=False,
             )
+        expected_l_hw = int(spec.init_img_size) // 16
+        hyena_lcaches = [
+            tuple(int(x) for x in b.mixer.kernel_gen.l_cache)
+            for b in m.blocks
+            if getattr(b, "kind", "") == "H"
+        ]
+        assert hyena_lcaches == [(1, expected_l_hw, expected_l_hw)] * spec.expected_h, (
+            f"{arm}: expected Hyena l_cache=(1,{expected_l_hw},{expected_l_hw}), got {hyena_lcaches}"
+        )
+
         pre_ids = [id(p) for p in m.parameters()]
         p_info = _apply_gen9_trunk_and_s14_patches(
-            m, spec=spec, fp8_enabled=True, seed=42, use_s16_decoder=eff_s16
+            m,
+            spec=spec,
+            fp8_enabled=True,
+            seed=42,
+            use_s16_decoder=eff_s16,
+            use_hyena_640_wave10=bool(spec.use_hyena_640_wave10),
         )
         part = partition_vos_model(m)
         comp = audit_model_compliance(m, part)
@@ -1382,7 +1727,7 @@ def run_gen9_lossv2_dry_run_audit(
         post_ids = [id(p) for p in m.parameters()]
         assert post_ids == pre_ids, f"Param IDs mutated on {arm}!"
 
-        # Clean unpatch round-trip verification for PtrBank-W8, Gen 9A Q1-v2, & optional S16 decoder
+        # Clean unpatch round-trip verification for PtrBank-W8, Gen 9A Q1-v2, S16 decoder, & Hyena-640 Wave-10
         un_ptr = unpatch_ptr_distractor_mfbank_wave8(m)
         assert un_ptr == 1
         mf_m = [x for x in m.modules() if isinstance(x, SelfBootstrappedMultiFrameBank)][0]
@@ -1392,6 +1737,9 @@ def run_gen9_lossv2_dry_run_audit(
         if eff_s16:
             un_s16 = unpatch_gen9_decoder_2tap_ic2_fast(m)
             assert un_s16 >= 2, f"Expected >=2 S16 decoder hooks restored on {arm}, got {un_s16}"
+        if spec.use_hyena_640_wave10:
+            un_h640 = unpatch_hyena_640_wave10(m)
+            assert un_h640 == spec.expected_h, f"Expected {spec.expected_h} Hyena-640 hooks restored, got {un_h640}"
 
         # Verify VOSLossGen9V2 wrapping VOSLossQ4 + double-unpatch round-trip on CPU
         c_base = VOSLoss(
@@ -1416,8 +1764,25 @@ def run_gen9_lossv2_dry_run_audit(
         assert type(c_eval) is VOSLoss
         assert abs(float(c_eval.distractor_loss_weight) - float(spec.ldist_peak_weight)) < 1e-8
 
+        brier_cpu_check = None
+        if spec.occ_brier_weight > 0.0:
+            occ_p = torch.zeros((2, 4, 1), dtype=torch.float32, requires_grad=True)
+            tgt_p = torch.zeros((2, 4, 1, 8, 8), dtype=torch.float32)
+            tgt_p[0, 1:, :, 2:4, 2:4] = 1.0
+            bl = compute_occ_brier_loss(occ_p, tgt_p)
+            bl.backward()
+            assert math.isfinite(float(bl.item())) and abs(float(bl.item()) - 0.25) < 1e-6
+            assert occ_p.grad is not None and torch.isfinite(occ_p.grad).all()
+            assert float(occ_p.grad[:, 0].abs().max().item()) == 0.0
+            brier_cpu_check = round(float(bl.item()), 6)
+
         arm_audits[arm] = {
             "preset": spec.preset,
+            "init_img_size": int(spec.init_img_size),
+            "hyena_lcaches": [list(x) for x in hyena_lcaches],
+            "curriculum_name": str(spec.curriculum_name),
+            "schedule_name": str(spec.schedule_name),
+            "horizon_geometry": geom,
             "layer_pattern": list(spec.layer_pattern),
             "trunk_mode": p_info["trunk_mode"],
             "nvfp4_qkv_skip_kinds": list(spec.nvfp4_qkv_skip_kinds),
@@ -1430,6 +1795,10 @@ def run_gen9_lossv2_dry_run_audit(
             "s15b_fp8_sdpa": p_info["s15b_fp8_sdpa"],
             "native_gdn2_w6_blocks": p_info["native_gdn2_w6_blocks"],
             "native_hyena_q3_blocks": p_info["native_hyena_q3_blocks"],
+            "use_hyena_640_wave10": bool(spec.use_hyena_640_wave10),
+            "hyena_640_wave10": p_info["hyena_640_wave10"],
+            "occ_brier_weight": float(spec.occ_brier_weight),
+            "occ_brier_cpu_check": brier_cpu_check,
             "mf_bank_out_dim": p_info["mf_bank_out_dim"],
             "ps4x_sobel_wave8": _to_jsonable(ps4x_rep),
             "use_s16_decoder": bool(eff_s16),
@@ -1445,13 +1814,15 @@ def run_gen9_lossv2_dry_run_audit(
                 "512_p0.95": compute_gen9_staged_loss_weights(spec, 0.95, 512),
             },
             "ldist_schedule_checkpoints": {
-                "p0.00": compute_gen9_stationary_ldist_v2_weight(0.00),
-                "p0.14": compute_gen9_stationary_ldist_v2_weight(0.14),
-                "p0.15": compute_gen9_stationary_ldist_v2_weight(0.15),
-                "p0.65": compute_gen9_stationary_ldist_v2_weight(0.65),
-                "p0.775": round(compute_gen9_stationary_ldist_v2_weight(0.775), 4),
-                "p0.90": compute_gen9_stationary_ldist_v2_weight(0.90),
-                "p1.00": compute_gen9_stationary_ldist_v2_weight(1.00),
+                "p0.00": compute_gen9_stationary_ldist_v2_weight(0.00, stage1_end=spec.ldist_stage1_end),
+                "p0.09": compute_gen9_stationary_ldist_v2_weight(0.09, stage1_end=spec.ldist_stage1_end),
+                "p0.10": compute_gen9_stationary_ldist_v2_weight(0.10, stage1_end=spec.ldist_stage1_end),
+                "p0.14": compute_gen9_stationary_ldist_v2_weight(0.14, stage1_end=spec.ldist_stage1_end),
+                "p0.15": compute_gen9_stationary_ldist_v2_weight(0.15, stage1_end=spec.ldist_stage1_end),
+                "p0.65": compute_gen9_stationary_ldist_v2_weight(0.65, stage1_end=spec.ldist_stage1_end),
+                "p0.775": round(compute_gen9_stationary_ldist_v2_weight(0.775, stage1_end=spec.ldist_stage1_end), 4),
+                "p0.90": compute_gen9_stationary_ldist_v2_weight(0.90, stage1_end=spec.ldist_stage1_end),
+                "p1.00": compute_gen9_stationary_ldist_v2_weight(1.00, stage1_end=spec.ldist_stage1_end),
             },
         }
 
@@ -1483,6 +1854,7 @@ def run_gen9_lossv2_dry_run_audit(
         "g9_arm1_anchor_present": DEFAULT_G9_ARM1_ANCHOR_JSON.exists(),
         "g9_lossv2_arm1_anchor_present": DEFAULT_G9_LOSSV2_ARM1_ANCHOR_JSON.exists(),
         "g9_lossv2_arm2_anchor_present": DEFAULT_G9_LOSSV2_ARM2_ANCHOR_JSON.exists(),
+        "g9_lossv2_arm4_anchor_present": DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON.exists(),
         "hygiene_clean": True,
     }
 
@@ -1522,10 +1894,12 @@ def run_gen9_lossv2_gpu_smoke(
     model = stack["model"]
     raw_model = stack["raw_model"]
     crit: VOSLossGen9V2 = stack["criterion"]
+    occ_brier_w_buf: torch.Tensor = stack["occ_brier_w_buf"]
     opt = stack["optimizer"]
     zclip = stack["zclip"]
     averagers: HexaAveragerAdapter = stack["averagers"]
     has_step_async = hasattr(opt, "step_async")
+    is_stage4_640 = any(int(st.img_size) >= 640 for st in stack["curriculum"].stages)
 
     # Verify Q1-v2 Hybrid skipA gate explicitly on CUDA tensor
     x_probe = torch.randn(4, 8200, 2048, device=dev, dtype=torch.bfloat16)
@@ -1544,7 +1918,10 @@ def run_gen9_lossv2_gpu_smoke(
             frames[:, 2::2].mul_(2.0).add_(0.5)
         pm = torch.zeros((b, 1, sz, sz), device=dev, dtype=torch.float32)
         pm[:, :, sz // 6 : sz // 3, sz // 6 : sz // 3] = 1.0
-        tgt = pm.unsqueeze(1).expand(b, t_len, 1, sz, sz).contiguous()
+        tgt = pm.unsqueeze(1).expand(b, t_len, 1, sz, sz).clone()
+        # Make half of t>=2 frames absent on clip 0 so OccHead-v2 Brier gets both vis=1 & vis=0 targets!
+        if t_len >= 4:
+            tgt[0, 2::2] = 0.0
         dist = None
         if include_dist:
             dist = torch.zeros((b, t_len, 1, sz, sz), device=dev, dtype=torch.bool)
@@ -1596,6 +1973,17 @@ def run_gen9_lossv2_gpu_smoke(
                 return_metrics=bool(read_metrics),
                 **extra,
             )
+            occ_brier_val = 0.0
+            if spec.occ_brier_weight > 0.0:
+                occ_brier_t = compute_occ_brier_loss(
+                    out.get("occ_logits"),
+                    tgt,
+                    valid_frame_mask=vfm,
+                    sample_weights=sw,
+                )
+                loss = loss + occ_brier_w_buf * occ_brier_t
+                if read_metrics:
+                    occ_brier_val = float(occ_brier_t.detach().item())
         if read_metrics:
             rkey = f"{sz}_T{t_len}"
             rd: dict[str, float] = {}
@@ -1604,6 +1992,9 @@ def run_gen9_lossv2_gpu_smoke(
                     v = float(metrics[k])
                     rd[k] = v
                     loss_terms_verified[k] = max(loss_terms_verified.get(k, 0.0), v)
+            if spec.occ_brier_weight > 0.0:
+                rd["loss_occ_brier"] = occ_brier_val
+                loss_terms_verified["loss_occ_brier"] = max(loss_terms_verified.get("loss_occ_brier", 0.0), occ_brier_val)
             loss_terms_verified_by_res[rkey] = rd
         loss.backward()
         if check_strides:
@@ -1623,8 +2014,13 @@ def run_gen9_lossv2_gpu_smoke(
 
     step_ms: dict[str, float] = {}
     step_c = 1
-    # 1. Stage 1 (256^2 T=8) -> Stage 2 (384^2 T=8) -> Stage 3 (512^2 T=8 & T=16)
-    for sz, t_len, prog in ((256, 8, 0.05), (384, 8, 0.25), (512, 8, 0.55), (512, 16, 0.70)):
+    # 1. Stage progression: Arm 5 sweeps 256 -> 384 -> 512 -> 640 (B=4 T=8); other arms sweep 256 -> 384 -> 512 T=8/16!
+    smoke_stages = (
+        ((256, 8, 0.05), (384, 8, 0.25), (512, 8, 0.55), (640, 8, 0.87))
+        if is_stage4_640
+        else ((256, 8, 0.05), (384, 8, 0.25), (512, 8, 0.55), (512, 16, 0.70))
+    )
+    for sz, t_len, prog in smoke_stages:
         _reset_gen9_trunk_rings(raw_model)
         for it in range(3):
             ms = _one_step(
@@ -1633,29 +2029,40 @@ def run_gen9_lossv2_gpu_smoke(
                 sz,
                 t_len,
                 include_dist=(it != 1),  # test both present & None distractor_mask!
-                check_strides=(sz == 512 and t_len == 8 and it == 0),
+                check_strides=(sz == (640 if is_stage4_640 else 512) and t_len == 8 and it == 0),
                 read_metrics=(it == 2 and t_len == 8),
             )
             step_c += 1
             if it == 2:
                 step_ms[f"{sz}_T{t_len}"] = round(ms, 3)
 
-    # 2. Verify zero recompiles on T=8 <-> T=16 interleave
+    # 2. Verify zero steady recompiles on Stage-4 steady / T=8 <-> T=16 interleave
     c_before_interleave = dynamo_compile_count()
-    _one_step(step_c, 0.86, 512, 8)
-    step_c += 1
-    _one_step(step_c, 0.88, 512, 16)
-    step_c += 1
+    if is_stage4_640:
+        _one_step(step_c, 0.88, 640, 8)
+        step_c += 1
+        _one_step(step_c, 0.89, 640, 8)
+        step_c += 1
+    else:
+        _one_step(step_c, 0.86, 512, 8)
+        step_c += 1
+        _one_step(step_c, 0.88, 512, 16)
+        step_c += 1
     interleave_recompiles = int(dynamo_compile_count() - c_before_interleave)
 
     # 3. Verify Step-90% BF16 cooldown + lazy SWA activation (`swa_85`, `swa_90`, `swa_95`) + 0 recompiles!
+    cd_sz = 640 if is_stage4_640 else 512
     c_before_cd = dynamo_compile_count()
     cd_info = _apply_gen9_cooldown_bf16(raw_model, opt)
-    _one_step(step_c, 0.91, 512, 8)
+    _one_step(step_c, 0.91, cd_sz, 8)
     step_c += 1
-    _one_step(step_c, 0.96, 512, 8)
+    _one_step(step_c, 0.96, cd_sz, 8)
     step_c += 1
     cooldown_recompiles = int(dynamo_compile_count() - c_before_cd)
+
+    # Record active cuDNN FP8 SDPA plan lengths BEFORE cleanup (proves (12808, 4408) ran on Arm 5!)
+    cudnn_fp8_fwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._FWD_PLAN_CACHE})
+    cudnn_fp8_bwd_lens = sorted({(int(k[3]), int(k[4])) for k in _cudnn_fp8_mod._BWD_PLAN_CACHE})
 
     # 4. Verify HexaPowerEMASWA active tags + 1-launch blend_ema0.030_swa95 + 0.0 exact live restore diff!
     active_tags = averagers.active_tags()
@@ -1669,14 +2076,15 @@ def run_gen9_lossv2_gpu_smoke(
     )
     del live_snap
 
-    # 5. Odd-aspect eval_eager_guard (0 eval recompiles, 0 cache delta) + 640^2 SIREN check if available
+    # 5. Odd-aspect + 640^2 eval_eager_guard (0 eval recompiles, 0 cache delta)
     eval_crit = unpatch_vos_loss_q4_wave7(unpatch_vos_loss_gen9_v2(crit)).to(dev)
     _cleanup_gen8a_runtime(crit, clear_fp8_sdpa=True)
     c_before_eval = dynamo_compile_count()
     cache_before_eval, _ = snapshot_dynamic_caches(raw_model)
     raw_model.eval()
+    eval_shapes = ((384, 512), (512, 384), (640, 640)) if is_stage4_640 else ((384, 512), (512, 384))
     with torch.no_grad(), eval_eager_guard(raw_model):
-        for h_e, w_e in ((384, 512), (512, 384)):
+        for h_e, w_e in eval_shapes:
             fr = torch.randn((2, 4, 3, h_e, w_e), device=dev, dtype=torch.bfloat16)
             pm = torch.zeros((2, 1, h_e, w_e), device=dev, dtype=torch.float32)
             pm[:, :, 64:160, 64:160] = 1.0
@@ -1692,11 +2100,19 @@ def run_gen9_lossv2_gpu_smoke(
     res = {
         "arm": arm,
         "all_finite": all_finite,
+        "init_img_size": int(spec.init_img_size),
+        "curriculum_name": str(spec.curriculum_name),
+        "schedule_name": str(spec.schedule_name),
         "use_s16_decoder": bool(stack["stack_info"]["use_s16_decoder"]),
         "use_g9_s3_okls": bool(stack["stack_info"]["optimizer_stack"]["use_g9_s3_okls"]),
+        "use_hyena_640_wave10": bool(stack["stack_info"]["use_hyena_640_wave10"]),
+        "hyena_640_wave10": stack["stack_info"]["hyena_640_wave10"],
+        "occ_brier_weight": float(spec.occ_brier_weight),
         "gen9_decoder_2tap_ic2_fast": stack["stack_info"]["gen9_decoder_2tap_ic2_fast"],
         "opt_wave5_gen9_okls": stack["stack_info"]["optimizer_stack"]["opt_wave5_gen9_okls"],
         "q1_v2_hybrid_active_blocks": q1_active_kinds,
+        "cudnn_fp8_fwd_plan_lens": [list(x) for x in cudnn_fp8_fwd_lens],
+        "cudnn_fp8_bwd_plan_lens": [list(x) for x in cudnn_fp8_bwd_lens],
         "loss_terms_verified": {k: float(v) for k, v in loss_terms_verified.items()},
         "loss_terms_verified_by_res": loss_terms_verified_by_res,
         "step_ms": step_ms,
@@ -1784,9 +2200,9 @@ def _run_gen9_lossv2_iso_time_inner(
     from second_opt.vos.train_vos import _enrich_corr_aux_bwd_warp, set_lr_scale
 
     spec = GEN9_LOSSV2_SPECS[arm]
-    curriculum: HorizonCurriculum = HORIZON_PRESETS[GEN8A_CURRICULUM_NAME]
-    sched = SCHEDULE_PRESETS[GEN8A_SCHEDULE_NAME]
-    curriculum.validate_with_schedule(sched)
+    curriculum: HorizonCurriculum = resolve_arm_curriculum(spec.curriculum_name)
+    sched = SCHEDULE_PRESETS[spec.schedule_name]
+    validate_arm_curriculum_with_schedule(curriculum, sched)
     leak_report = verify_zero_eval_leakage(
         train_manifest, [primary_val_manifest, custom_val_manifest], raise_on_leak=True
     )
@@ -1830,15 +2246,15 @@ def _run_gen9_lossv2_iso_time_inner(
             has_step_async_p = hasattr(probe["optimizer"], "step_async")
 
             def _bench_stage_once(st: Any, *, force_synth: bool, n_warm: int = 4, n_timed: int = 5) -> float:
-                # Calibrate with exact per-stage Loss v2 weights active at each resolution!
+                # Calibrate with exact per-stage Loss v2 (+ optional OccHead-v2 Brier) active at each resolution!
                 st_sz = int(st.img_size)
-                p_prog = 0.05 if st_sz <= 256 else (0.25 if st_sz <= 384 else 0.50)
+                p_prog = 0.05 if st_sz <= 256 else (0.25 if st_sz <= 384 else (0.50 if st_sz <= 512 else 0.87))
                 apply_annealed_loss_scalars(probe["criterion"].base_criterion, p_prog)
                 _apply_gen9_staged_loss_weights(probe["criterion"], spec, p_prog, st_sz)
                 times: list[float] = []
                 for it in range(n_warm + n_timed):
-                    batch, meta = adapter_p.next_stage_batch(
-                        st, return_metadata=True, force_synth=force_synth
+                    batch, meta = _next_stage_batch_upsample_safe(
+                        adapter_p, st, return_metadata=True, force_synth=force_synth
                     )
                     ev0, ev1 = torch.cuda.Event(True), torch.cuda.Event(True)
                     if it >= n_warm:
@@ -1866,6 +2282,15 @@ def _run_gen9_lossv2_iso_time_inner(
                             return_metrics=False,
                             **extra,
                         )
+                        if spec.occ_brier_weight > 0.0:
+                            occ_brier_p = compute_occ_brier_loss(
+                                out.get("occ_logits"),
+                                batch.target_masks,
+                                valid_frame_mask=batch.valid_frame_mask,
+                                ignore_pixel_mask=batch.ignore_pixel_mask,
+                                sample_weights=batch.sample_weights,
+                            )
+                            loss = loss + probe["occ_brier_w_buf"] * occ_brier_p
                     loss.backward()
                     probe["zclip"].clip(probe["raw_model"].parameters())
                     if has_step_async_p:
@@ -1920,6 +2345,7 @@ def _run_gen9_lossv2_iso_time_inner(
     model = stack["model"]
     raw_model = stack["raw_model"]
     criterion: VOSLossGen9V2 = stack["criterion"]
+    occ_brier_w_buf: torch.Tensor = stack["occ_brier_w_buf"]
     optimizer = stack["optimizer"]
     zclip = stack["zclip"]
     averagers: HexaAveragerAdapter = stack["averagers"]
@@ -1956,6 +2382,8 @@ def _run_gen9_lossv2_iso_time_inner(
     ldist_active_steps = 0
     proto_active_steps = 0
     flicker_active_steps = 0
+    occ_brier_active_steps = 0
+    occ_brier_vals: list[float] = []
     prev_progress: float | None = None
     prev_img_size: int | None = None
 
@@ -2026,7 +2454,7 @@ def _run_gen9_lossv2_iso_time_inner(
                 in_bf16_cooldown = True
             prev_progress = progress
 
-            batch, meta = adapter.next_stage_batch(cur_st, return_metadata=True)
+            batch, meta = _next_stage_batch_upsample_safe(adapter, cur_st, return_metadata=True)
             if cur_st.use_synth_t16:
                 if meta is not None:
                     synth_t16_steps += 1
@@ -2047,6 +2475,7 @@ def _run_gen9_lossv2_iso_time_inner(
             fwd_kw = build_model_forward_kwargs(
                 raw_model, batch, return_aux=True, progress=progress, meta=meta
             )
+            occ_brier_t: torch.Tensor | None = None
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 out = model(batch.frames, batch.prompt_mask, **fwd_kw)
                 corr_aux = out.get("corr_aux")
@@ -2066,6 +2495,15 @@ def _run_gen9_lossv2_iso_time_inner(
                     return_metrics=False,
                     **extra,
                 )
+                if spec.occ_brier_weight > 0.0:
+                    occ_brier_t = compute_occ_brier_loss(
+                        out.get("occ_logits"),
+                        batch.target_masks,
+                        valid_frame_mask=batch.valid_frame_mask,
+                        ignore_pixel_mask=batch.ignore_pixel_mask,
+                        sample_weights=batch.sample_weights,
+                    )
+                    loss = loss + occ_brier_w_buf * occ_brier_t
             loss.backward()
             zclip.clip(raw_model.parameters())
             zclip_clipped_gpu += (zclip.clip_scale.reshape(()) < 0.999999).to(torch.int64)
@@ -2081,6 +2519,9 @@ def _run_gen9_lossv2_iso_time_inner(
             t_cur = int(batch.frames.shape[1])
             skey = f"{cur_st.img_size}_T{t_cur}"
             loss_f = float(loss.detach().item())
+            if occ_brier_t is not None:
+                occ_brier_active_steps += 1
+                occ_brier_vals.append(float(occ_brier_t.detach().item()))
             if not math.isfinite(loss_f):
                 raise RuntimeError(f"Non-finite loss on {arm} at step {step} ({skey}): {loss_f}")
             if step > 30 and len(losses) >= 20:
@@ -2129,6 +2570,7 @@ def _run_gen9_lossv2_iso_time_inner(
     dual_val_res = None
     composed_and_tta_res = None
     eval_v3_res = None
+    eval_v3_pure_640_primary_res = None
     t16_eval_res = None
     t16_tta_eval_res = None
     eval_recompiles = 0
@@ -2162,7 +2604,13 @@ def _run_gen9_lossv2_iso_time_inner(
                 _patch_siren_640_coord_step(raw_model)
                 siren_patched = True
             try:
-                def _run_eval_v3_for_tag(tag: str, manifest: str | Path) -> dict[str, Any]:
+                def _run_eval_v3_for_tag(
+                    tag: str,
+                    manifest: str | Path,
+                    *,
+                    ms_w512: float = 0.35,
+                    ms_w640: float = 0.65,
+                ) -> dict[str, Any]:
                     assert _evaluate_gen9_eval_v3_manifest is not None
                     if tag != "live" and tag in active_tags:
                         with averagers.swap_in_tag(tag) as swapped:
@@ -2177,6 +2625,8 @@ def _run_gen9_lossv2_iso_time_inner(
                                     eval_v3_ms640_tta=bool(siren_patched),
                                     enable_roi_guard4=True,
                                     enable_chunk1_cache_share=True,
+                                    ms_w512=float(ms_w512),
+                                    ms_w640=float(ms_w640),
                                 )
                     return _evaluate_gen9_eval_v3_manifest(
                         raw_model,
@@ -2188,6 +2638,8 @@ def _run_gen9_lossv2_iso_time_inner(
                         eval_v3_ms640_tta=bool(siren_patched),
                         enable_roi_guard4=True,
                         enable_chunk1_cache_share=True,
+                        ms_w512=float(ms_w512),
+                        ms_w640=float(ms_w640),
                     )
 
                 eval_v3_res = {
@@ -2196,6 +2648,18 @@ def _run_gen9_lossv2_iso_time_inner(
                     "primary": _run_eval_v3_for_tag(best_pri_tag, primary_val_manifest),
                     "custom": _run_eval_v3_for_tag(best_cust_tag, custom_val_manifest),
                 }
+                if spec.eval_pure_640_primary and siren_patched:
+                    eval_v3_pure_640_primary_res = {
+                        "best_pri_tag": best_pri_tag,
+                        "ms_w512": 0.0,
+                        "ms_w640": 1.0,
+                        "primary": _run_eval_v3_for_tag(
+                            best_pri_tag,
+                            primary_val_manifest,
+                            ms_w512=0.0,
+                            ms_w640=1.0,
+                        ),
+                    }
             finally:
                 if siren_patched and _unpatch_siren_640_coord_step is not None:
                     _unpatch_siren_640_coord_step(raw_model)
@@ -2296,9 +2760,22 @@ def _run_gen9_lossv2_iso_time_inner(
             "preset": spec.preset,
             "layer_pattern": list(spec.layer_pattern),
             "trunk_mode": "gen9_q1_v2_hybrid_skipA_s15b",
+            "init_img_size": int(spec.init_img_size),
             "use_s16_decoder": bool(stack["stack_info"]["use_s16_decoder"]),
             "use_g9_s3_okls": bool(stack["stack_info"]["optimizer_stack"]["use_g9_s3_okls"]),
-            "loss_kernel": "vos_loss_gen9_v2_over_q4",
+            "use_hyena_640_wave10": bool(stack["stack_info"]["use_hyena_640_wave10"]),
+            "occ_brier_weight": float(spec.occ_brier_weight),
+            "occ_brier_active_steps": int(occ_brier_active_steps),
+            "tail20_mean_occ_brier": (
+                round(sum(occ_brier_vals[-20:]) / max(1, len(occ_brier_vals[-20:])), 5)
+                if occ_brier_vals
+                else None
+            ),
+            "loss_kernel": (
+                "vos_loss_gen9_v2_over_q4_plus_occ_brier"
+                if spec.occ_brier_weight > 0.0
+                else "vos_loss_gen9_v2_over_q4"
+            ),
             "averager_mode": "hexa_power_ema_swa_gen9_cd10",
             "averager_summary": averagers.get_summary(),
             "ldist_active_steps": int(ldist_active_steps),
@@ -2308,8 +2785,8 @@ def _run_gen9_lossv2_iso_time_inner(
             "aug_cooldown_end_frac": float(spec.aug_cooldown_end_frac),
             "temporal_stride_prob": 0.0,
             "wd_regime_tag": spec.wd_regime_tag,
-            "curriculum": GEN8A_CURRICULUM_NAME,
-            "schedule": GEN8A_SCHEDULE_NAME,
+            "curriculum": str(spec.curriculum_name),
+            "schedule": str(spec.schedule_name),
             "use_trunk_cudagraph": False,
             "trunk_cudagraph_wrappers": int(_count_trunk_cudagraph_wrappers(raw_model)),
             "norm_counts": stack["norm_counts"],
@@ -2329,6 +2806,7 @@ def _run_gen9_lossv2_iso_time_inner(
                     aux_conv_wd=spec.aux_conv_wd,
                     embed_wd=spec.embed_wd,
                 ),
+                "schedule_integrals": analyze_schedule_integrals(sched, total_steps=total_steps),
             },
             "weight_rms_trajectory": {
                 "start": weight_rms_start,
@@ -2372,6 +2850,7 @@ def _run_gen9_lossv2_iso_time_inner(
             "dual_val": dual_val_res,
             "composed_and_tta": composed_and_tta_res,
             "eval_v3": eval_v3_res,
+            "eval_v3_pure_640_primary": eval_v3_pure_640_primary_res,
             "tiny_object_summary": tiny_summary,
             "t16_eval": t16_eval_res,
             "t16_tta_eval": t16_tta_eval_res,
@@ -2388,18 +2867,26 @@ def _run_gen9_lossv2_iso_time_inner(
         result["comparison_vs_g9_lossv2_arm2"] = build_comparison_vs_anchor(
             result, DEFAULT_G9_LOSSV2_ARM2_ANCHOR_JSON
         )
+    if arm != G9_LOSSV2_ARM4:
+        result["comparison_vs_g9_lossv2_arm4"] = build_comparison_vs_anchor(
+            result, DEFAULT_G9_LOSSV2_ARM4_ANCHOR_JSON
+        )
     return result
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Track 2 Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid (+ S16/G9-S3) 180s DDP-Native A/B."
+        description="Track 2 Gen 9A Loss v2 + HexaPowerEMASWA + Q1-v2 Hybrid (+ S16/G9-S3/640^2/Brier) 180s DDP-Native A/B."
     )
     p.add_argument(
         "--arm",
         type=str,
         default="arm4",
-        help="Arm name/alias: arm1 (bundled), arm2 (L_dist v2 only), arm3 (staged proto/flicker), arm4 (S16+G9-S3 on Arm 2), or all (--dry-run only).",
+        help=(
+            "Arm name/alias: arm1 (bundled), arm2 (L_dist v2 only), arm3 (staged proto/flicker), "
+            "arm4 (S16+G9-S3 on Arm 2), arm5 (640^2 Stage-4 polish + hyena_640_wave10 on Arm 4), "
+            "arm6 (clean g9a_3 cosWSD 0.35 + OccHead-v2 Brier 0.25 on Arm 4), or all (--dry-run only)."
+        ),
     )
     p.add_argument(
         "--use-s16-decoder",
