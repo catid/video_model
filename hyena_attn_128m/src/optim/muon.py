@@ -484,6 +484,33 @@ def _is_no_weight_decay_param(full_name: str, param: torch.Tensor) -> bool:
     )
 
 
+def resolve_new_module_param_ids(
+    student: nn.Module,
+    missing_keys: Optional[Sequence[str]],
+) -> set[int]:
+    """Resolve parameter object IDs in `student` matching warm-start `missing_keys`.
+
+    Matches against `named_parameters(remove_duplicate=False)` after stripping `_orig_mod.` and
+    `module.` prefixes so aliased parameter names (e.g. `backbone.*` / `feature_encoder.backbone.*`)
+    are resolved cleanly by tensor identity without double counting.
+    """
+    if not missing_keys:
+        return set()
+    clean_missing = {
+        str(k).replace("_orig_mod.", "").replace("module.", "")
+        for k in missing_keys
+        if k
+    }
+    if not clean_missing:
+        return set()
+    ids: set[int] = set()
+    for name, param in student.named_parameters(remove_duplicate=False):
+        clean_name = name.replace("_orig_mod.", "").replace("module.", "")
+        if clean_name in clean_missing:
+            ids.add(id(param))
+    return ids
+
+
 def build_muon_param_groups(
     student: nn.Module,
     projectors: Optional[nn.Module] = None,
@@ -496,6 +523,8 @@ def build_muon_param_groups(
     muon_weight_decay: Optional[float] = None,
     backbone_lr_scale: float = 1.0,
     projector_lr_scale: float = 1.0,
+    new_module_param_ids: Optional[set[int]] = None,
+    new_module_lr_scale: float = 1.0,
     include_conv1x1: bool = False,
     min_dim: int = 16,
     include_siren_kernels: bool = False,
@@ -514,9 +543,10 @@ def build_muon_param_groups(
 ) -> List[Dict[str, Any]]:
     """Partition student + projector parameters cleanly into Muon and Aux-AdamW param groups.
 
-    Every group stores `base_lr`, `use_muon`, `is_projector`, and `is_backbone` so wall-clock
-    LR schedulers (Cosine & WSD) and optional `--freeze-backbone-frac` control Muon and AdamW
-    learning rates synchronously without toggling `requires_grad` under `DDP(static_graph=True)`.
+    Every group stores `base_lr`, `use_muon`, `is_projector`, `is_backbone`, and `is_new_module`
+    so wall-clock LR schedulers (Cosine & WSD), optional `--freeze-backbone-frac`, and opt-in
+    Wave-21 `--new-module-lr-mult` / `--backbone-lr-mult` control Muon and AdamW learning rates
+    synchronously without toggling `requires_grad` under `DDP(static_graph=True)`.
     """
     if not (0.0 <= float(muon_momentum) < 1.0):
         raise ValueError(f"muon_momentum must be in [0, 1), got {muon_momentum}")
@@ -525,6 +555,12 @@ def build_muon_param_groups(
         raise ValueError(
             f"muon_nesterov_alpha must be finite and >= 0.0, got {muon_nesterov_alpha}"
         )
+    eff_bb_scale = float(backbone_lr_scale)
+    if (not math.isfinite(eff_bb_scale)) or eff_bb_scale <= 0.0:
+        raise ValueError(f"backbone_lr_scale must be finite and > 0.0, got {backbone_lr_scale}")
+    eff_new_scale = float(new_module_lr_scale)
+    if (not math.isfinite(eff_new_scale)) or eff_new_scale <= 0.0:
+        raise ValueError(f"new_module_lr_scale must be finite and > 0.0, got {new_module_lr_scale}")
     eff_precond = normalize_ns_precond(muon_precond)
     eff_scale_mode = normalize_muon_scale_mode(muon_scale_mode)
     if int(muon_mup_d_ref) < 0:
@@ -532,16 +568,23 @@ def build_muon_param_groups(
     eff_muon_lr = float(lr) if muon_lr is None else float(muon_lr)
     eff_muon_wd = float(weight_decay) if muon_weight_decay is None else float(muon_weight_decay)
 
-    muon_buckets: Dict[Tuple[float, float, bool], List[nn.Parameter]] = {}
-    adamw_buckets: Dict[Tuple[float, float, bool, bool], List[nn.Parameter]] = {}
+    active_new_ids: set[int] = set(new_module_param_ids) if (new_module_param_ids and eff_new_scale != 1.0) else set()
+    muon_buckets: Dict[Tuple[float, float, bool, bool], List[nn.Parameter]] = {}
+    adamw_buckets: Dict[Tuple[float, float, bool, bool, bool], List[nn.Parameter]] = {}
     split_bb = bool(separate_backbone_groups)
 
     for name, param in student.named_parameters():
         if not param.requires_grad:
             continue
-        is_backbone = name.startswith(("backbone.", "feature_encoder.backbone."))
+        is_new = id(param) in active_new_ids
+        is_backbone = (not is_new) and name.startswith(("backbone.", "feature_encoder.backbone."))
         bb_key = is_backbone if split_bb else False
-        lr_scale = float(backbone_lr_scale) if is_backbone else 1.0
+        if is_new:
+            lr_scale = eff_new_scale
+        elif is_backbone:
+            lr_scale = eff_bb_scale
+        else:
+            lr_scale = 1.0
         if is_muon_parameter(
             name,
             param,
@@ -550,11 +593,11 @@ def build_muon_param_groups(
             include_siren_kernels=include_siren_kernels,
         ):
             g_lr = eff_muon_lr * lr_scale
-            muon_buckets.setdefault((g_lr, eff_muon_wd, bb_key), []).append(param)
+            muon_buckets.setdefault((g_lr, eff_muon_wd, bb_key, is_new), []).append(param)
         else:
             g_lr = float(lr) * lr_scale
             g_wd = 0.0 if _is_no_weight_decay_param(name, param) else float(weight_decay)
-            adamw_buckets.setdefault((g_lr, g_wd, False, bb_key), []).append(param)
+            adamw_buckets.setdefault((g_lr, g_wd, False, bb_key, is_new), []).append(param)
 
     for proj_mod, prefix in (
         (projectors, "projectors."),
@@ -569,10 +612,10 @@ def build_muon_param_groups(
             full_name = f"{prefix}{name}"
             g_lr = float(lr) * float(projector_lr_scale)
             g_wd = 0.0 if _is_no_weight_decay_param(full_name, param) else float(weight_decay)
-            adamw_buckets.setdefault((g_lr, g_wd, True, False), []).append(param)
+            adamw_buckets.setdefault((g_lr, g_wd, True, False, False), []).append(param)
 
     param_groups: List[Dict[str, Any]] = []
-    for (g_lr, g_wd, is_bb), params in muon_buckets.items():
+    for (g_lr, g_wd, is_bb, is_new), params in muon_buckets.items():
         param_groups.append(
             {
                 "params": params,
@@ -582,6 +625,7 @@ def build_muon_param_groups(
                 "use_muon": True,
                 "is_projector": False,
                 "is_backbone": bool(is_bb),
+                "is_new_module": bool(is_new),
                 "momentum": float(muon_momentum),
                 "nesterov": bool(muon_nesterov),
                 "nesterov_alpha": eff_nesterov_alpha,
@@ -593,7 +637,7 @@ def build_muon_param_groups(
                 "eps": 1e-7,
             }
         )
-    for (g_lr, g_wd, is_proj, is_bb), params in adamw_buckets.items():
+    for (g_lr, g_wd, is_proj, is_bb, is_new), params in adamw_buckets.items():
         param_groups.append(
             {
                 "params": params,
@@ -603,6 +647,7 @@ def build_muon_param_groups(
                 "use_muon": False,
                 "is_projector": is_proj,
                 "is_backbone": bool(is_bb),
+                "is_new_module": bool(is_new),
                 "betas": (float(adamw_betas[0]), float(adamw_betas[1])),
                 "eps": float(adamw_eps),
                 "cautious": bool(adamw_cautious),
@@ -926,6 +971,8 @@ def build_muon_optimizer(
     muon_weight_decay: Optional[float] = None,
     backbone_lr_scale: float = 1.0,
     projector_lr_scale: float = 1.0,
+    new_module_param_ids: Optional[set[int]] = None,
+    new_module_lr_scale: float = 1.0,
     include_conv1x1: bool = False,
     min_dim: int = 16,
     include_siren_kernels: bool = False,
@@ -953,6 +1000,8 @@ def build_muon_optimizer(
         muon_weight_decay=muon_weight_decay,
         backbone_lr_scale=backbone_lr_scale,
         projector_lr_scale=projector_lr_scale,
+        new_module_param_ids=new_module_param_ids,
+        new_module_lr_scale=new_module_lr_scale,
         include_conv1x1=include_conv1x1,
         min_dim=min_dim,
         include_siren_kernels=include_siren_kernels,

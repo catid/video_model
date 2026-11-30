@@ -31,6 +31,7 @@ from .components import (
     IterCorr2PassMaskDecoder,
     MultiMaskUncIterCorr2PassMaskDecoder,
     MultiTapSimpleFPNNeck,
+    PS4xMS8FiLMMaskDecoder,
     PS4xS8CorrMaskDecoder,
     PS4xUncIterCorr2PassMaskDecoder,
     SharedFPNNeck,
@@ -55,6 +56,7 @@ from .temporal_mem_attn import (
     MemoryBankAttentionPropagatorMFCorr16,
     MemoryBankAttentionPropagatorMemQuality,
     MemoryBankAttentionPropagatorMemV3,
+    MemoryBankAttentionPropagatorMS8Corr,
     MemoryBankAttentionPropagatorMultiMask,
     MemoryBankAttentionPropagatorObjPtr,
     MemoryBankAttentionPropagatorS8Corr,
@@ -64,6 +66,7 @@ from .temporal_mem_attn import (
     MemQualityHeadV2,
     MFBankCorr16,
     MFBankCorr16State,
+    MultiScaleLocalCorrS8,
     ObjPtrBankState,
     ObjPtrCrossAttnModule,
     ObjPtrMemAttnState,
@@ -166,6 +169,12 @@ WAVE20_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_hgha_s8corr_128m",
 )
 
+# Wave 21 Multi-Scale s8 4D Corr (`d=1±16px + d=2±32px`) + TopDownSkipFiLM & Heavy High-Res s8 Backbone (~128M ± 2%)
+WAVE21_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_s8_sprint_ms8film_128m",
+    "vid_vit5_s8heavy_sprint_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     DISTILL_ARCH_NAMES
@@ -181,6 +190,7 @@ SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     + WAVE18_DISTILL_ARCH_NAMES
     + WAVE19_DISTILL_ARCH_NAMES
     + WAVE20_DISTILL_ARCH_NAMES
+    + WAVE21_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -291,8 +301,20 @@ class CausalVideoDistillVOS(BaseDistillVOS):
             self.mask_encoder = SharedMaskValueEncoder(mem_dim=mem_dim)
         else:
             raise ValueError(f"Unknown mask_encoder_version={mask_encoder_version!r}")
-        if self.decoder_version == "ps4x_s8corr_unc_itercorr2":
-            self.mask_decoder: SharedHighResMaskDecoder = PS4xS8CorrMaskDecoder(
+        if self.decoder_version == "ps4x_ms8film_unc_itercorr2":
+            self.mask_decoder: SharedHighResMaskDecoder = PS4xMS8FiLMMaskDecoder(
+                mem_dim=mem_dim,
+                p8_dim=p8_dim,
+                p4_dim=p4_dim,
+                proto8_dim=64,
+                proto4_dim=48,
+                unc_dim=32,
+                ps4_dim=32,
+                s8_corr_hidden=32,
+                film_hidden=32,
+            )
+        elif self.decoder_version == "ps4x_s8corr_unc_itercorr2":
+            self.mask_decoder = PS4xS8CorrMaskDecoder(
                 mem_dim=mem_dim,
                 p8_dim=p8_dim,
                 p4_dim=p4_dim,
@@ -409,6 +431,27 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 num_recent_ptrs=6,
                 num_long_ptrs=10,
                 long_ptr_stride=8,
+            )
+        elif self.propagator_version == "ms8corr_memv3_16":
+            self.propagator = MemoryBankAttentionPropagatorMS8Corr(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=max_recent_frames,
+                num_object_slots=16,
+                corr_dim=128,
+                disc_dim=64,
+                max_corr_tokens=2048,
+                prev_vis_conf_thresh=0.35,
+                prev_vis_min_area=0.20,
+                num_recent_ptrs=6,
+                num_long_ptrs=10,
+                long_ptr_stride=8,
+                qual_write_thresh=0.35,
+                p8_dim=p8_dim,
+                corr_s8_dim=32,
+                corr_s8_radius=2,
+                corr_s8_dilation2=2,
             )
         elif self.propagator_version == "s8corr_memv3_16":
             self.propagator = MemoryBankAttentionPropagatorS8Corr(
@@ -1161,9 +1204,13 @@ def _build_distill_vos_model_impl(
         "vid_vit5_s8_sprint_deep_memiou_128m",
         "vid_vit5_s8_sprint_ps4_memv3_128m",
         "vid_vit5_s8_sprint_s8corr_128m",
+        "vid_vit5_s8_sprint_ms8film_128m",
+        "vid_vit5_s8heavy_sprint_128m",
     ):
         is_hgha = arch_name in ("vid_vit5_s8_hgha_corr16_128m", "vid_vit5_s8_hgha_itercorr_128m")
         is_sprint_deep = arch_name == "vid_vit5_s8_sprint_deep_memiou_128m"
+        is_s8heavy = arch_name == "vid_vit5_s8heavy_sprint_128m"
+        is_ms8film = arch_name == "vid_vit5_s8_sprint_ms8film_128m"
         is_sprint = arch_name in (
             "vid_vit5_s8_sprint_mfcorr16_128m",
             "vid_vit5_s8_sprint_discmf_128m",
@@ -1173,8 +1220,10 @@ def _build_distill_vos_model_impl(
             "vid_vit5_s8_sprint_deep_memiou_128m",
             "vid_vit5_s8_sprint_ps4_memv3_128m",
             "vid_vit5_s8_sprint_s8corr_128m",
+            "vid_vit5_s8_sprint_ms8film_128m",
+            "vid_vit5_s8heavy_sprint_128m",
         )
-        is_s8corr = arch_name == "vid_vit5_s8_sprint_s8corr_128m"
+        is_s8corr = arch_name in ("vid_vit5_s8_sprint_s8corr_128m", "vid_vit5_s8heavy_sprint_128m")
         is_ps4_memv3 = arch_name == "vid_vit5_s8_sprint_ps4_memv3_128m"
         is_multimask = arch_name == "vid_vit5_s8_sprint_multimask_128m"
         is_memiou = arch_name in ("vid_vit5_s8_sprint_memiou_128m", "vid_vit5_s8_sprint_deep_memiou_128m")
@@ -1189,6 +1238,8 @@ def _build_distill_vos_model_impl(
         )
         if arch_name == "vid_vit5_s8_hhha_128m":
             prop_ver = "v1"
+        elif is_ms8film:
+            prop_ver = "ms8corr_memv3_16"
         elif is_s8corr:
             prop_ver = "s8corr_memv3_16"
         elif is_ps4_memv3:
@@ -1205,7 +1256,9 @@ def _build_distill_vos_model_impl(
             prop_ver = "mfcorr16"
         else:
             prop_ver = "corr16"
-        if is_s8corr:
+        if is_ms8film:
+            dec_ver = "ps4x_ms8film_unc_itercorr2"
+        elif is_s8corr:
             dec_ver = "ps4x_s8corr_unc_itercorr2"
         elif is_ps4_memv3:
             dec_ver = "ps4x_unc_itercorr2"
@@ -1217,14 +1270,19 @@ def _build_distill_vos_model_impl(
             dec_ver = "itercorr2"
         else:
             dec_ver = "v1"
-        enc_ver = "comp_aware" if is_s8corr else "shared"
+        enc_ver = "comp_aware" if (is_s8corr or is_ms8film) else "shared"
         if is_sprint_deep:
             # Wave-18 SPRINT-Deep 20-Block (5x H-G-A-A, D=640, heads=10, hidden=2816=11x256) -> 129.021M exact!
             block_pattern: Tuple[str, ...] = ("H_st", "G_st", "A_asym", "A_asym")
             mlp_ratio = 4.4
             trunk_dim, trunk_depth, trunk_heads = 640, 20, 10
+        elif is_s8heavy:
+            # Wave-21 S8-Heavy SPRINT: shifts +6.71M into s8 (3x H_st + 1x G_st @ c8=384, heads=6) from s16 MLP (hidden=2400) -> 128.58M exact!
+            block_pattern = ("H_st", "G_st", "A_asym", "A_asym")
+            mlp_ratio = 3.125
+            trunk_dim, trunk_depth, trunk_heads = 768, 16, 12
         elif is_sprint:
-            # Wave-14..18 SPRINT 2H:2G:4A (Prompt-Pinned AsymKV stride=2): hidden=2688 (42x64) -> 128.02M..128.93M exact!
+            # Wave-14..21 SPRINT 2H:2G:4A (Prompt-Pinned AsymKV stride=2): hidden=2688 (42x64) -> 128.02M..128.99M exact!
             block_pattern = ("H_st", "G_st", "A_asym", "A_asym")
             mlp_ratio = 3.5
             trunk_dim, trunk_depth, trunk_heads = 768, 16, 12
@@ -1238,8 +1296,12 @@ def _build_distill_vos_model_impl(
             block_pattern = ("H_st", "H_st", "H_st", "A_st")
             mlp_ratio = 3.0
             trunk_dim, trunk_depth, trunk_heads = 768, 16, 12
+        stem_dims_cfg = (128, 384) if is_s8heavy else (128, 256)
+        stage_depths_cfg = (2, 4) if is_s8heavy else (2, 2)
+        stage8_pat_cfg = ("H_st", "H_st", "H_st", "G_st") if is_s8heavy else None
+        stage8_heads_cfg = 6 if is_s8heavy else None
         backbone = VideoViT5ConvStemBackbone(
-            stem_dims=(128, 256),
+            stem_dims=stem_dims_cfg,
             dim=trunk_dim,
             depth=trunk_depth,
             num_heads=trunk_heads,
@@ -1254,11 +1316,15 @@ def _build_distill_vos_model_impl(
             ref_hw=ref_hw,
             ref_t=ref_t,
             stem_type="hyena",
-            stage_depths=(2, 2),
+            stage_depths=stage_depths_cfg,
             gdn_gate_rank=8,
             asym_kv_stride=2,
+            stage8_pattern=stage8_pat_cfg,
+            stage8_num_heads=stage8_heads_cfg,
         )
-        neck = HybridStemFPNNeck(in_channels=(128, 256, trunk_dim), mem_dim=256, p8_dim=256, p4_dim=128)
+        neck = HybridStemFPNNeck(
+            in_channels=(stem_dims_cfg[0], stem_dims_cfg[1], trunk_dim), mem_dim=256, p8_dim=256, p4_dim=128
+        )
         return CausalVideoDistillVOS(
             arch_name=arch_name,
             backbone=backbone,

@@ -662,6 +662,52 @@ Wave 20 delivers 3 strictly opt-in, MOSE-targeting training/loss upgrades with 1
 | 6-Way Uniform Soup | `r14..r19` | `384×640` | `70.96%` (`0.0839`) | `53.50%` (`0.1796`) | `62.23%` | — |
 | Top-4 Pruned Soup | `r15..r18` | `384×640` | `70.85%` (`0.0809`) | `53.62%` (`0.1797`) | `62.24%` | `+0.12 pp` |
 
+---
+
+## 16. Wave 21: Differential New-Module & Backbone LR Multipliers, SAM-2.1 448×768 Online `full_video` Soft-Mask KD, In-Run Multi-EMA Soup, & R19 H-Flip TTA Benchmark
+
+Wave 21 delivers 3 strictly opt-in Stage-2 warm-start, distillation, and zero-cost post-training upgrades with 100% Wave-20 default backward compatibility (`configs/base_distill.yaml`, `src/optim/__init__.py`, `src/optim/muon.py`, `src/optim/model_soup.py`, `src/optim/test_wave21_distill.py`, `src/teacher/teacher_wrapper.py`, `src/train_distill.py`):
+
+### 16.1 Implemented Features (All Opt-In, Default OFF — 100% R1–R20 Backward-Compatible)
+1. **Differential New-Module & Backbone LR Multipliers (`--new-module-lr-mult 1.0`, `--backbone-lr-mult 1.0` in `src/optim/muon.py` + `src/train_distill.py`)**:
+   - Directly solves the Stage-2 warm-start cold-gate bottleneck observed in Round 20 (where freshly initialized `s8_corr_gamma` and `comp_s16_out` converged `4.7×`/`2.4×` smaller on Stage-2 `ripper_4g` than from-scratch `acorn_a`).
+   - `resolve_new_module_param_ids` matches `load_state_dict(strict=False)` warm-start `missing_keys` by live tensor identity across aliased parameter prefixes (`backbone.* <-> feature_encoder.backbone.*`) and routes them into dedicated Muon & Aux-AdamW / Cautious-AdamW / AdamW param groups scaled by `new_module_lr_mult ×` (`new_module_lr_mult` takes precedence over `backbone_lr_mult`, and new-module groups are exempt from `--freeze-backbone-frac`).
+   - Guarantees: exact `0` parameter-group change when `new_module_lr_mult == 1.0` and `backbone_lr_mult == 1.0`, and persists `new_module_missing_keys` in `last.ckpt` for bit-exact resume across restarts.
+2. **SAM-2.1 `448×768` Online `full_video` Soft-Mask KD (`--teacher-mode features_only|full_video`, `--teacher-logit-weight 0.0` in `src/teacher/teacher_wrapper.py` + `src/train_distill.py`)**:
+   - Fixes `teacher_wrapper.py` unconditional `.to(torch.bfloat16)` → `dtype=high_res_masks.dtype` (preserving FP32 on CPU and BF16 on GPU), adds `return_mem_features=uses_mem_feat` passthrough in `_call_teacher` (skipping unused `mem_feat_16` allocations at `448×768`), and cleanly propagates `--teacher-logit-weight > 0` to `stage1_logit_weight` and `mem_stage_logit_weight` when `--teacher-mode full_video` is active.
+   - **Stage-2 `448×768` Config Note**: Set `stage1_frac: 0.0` (or `stage1_batch_size: 2, stage1_grad_accum: 2`) in `448×768` YAMLs, because inheriting `base_distill.yaml`'s `stage1_batch_size: 4` with `stage1_frac > 0` OOMs at `448×768`.
+3. **In-Run Multi-EMA Soup Candidate Export & CLI (`--save-ema-soup-candidates` default `False` in `src/train_distill.py` + `src/optim/model_soup.py`)**:
+   - Zero extra disk usage when OFF (`ema_soup_candidates/` is not created). When enabled, atomically exports the top-3 diverse reconciled pure-student EMA shadows (`swa_75`, `power_s015`, `swa_90` preferred) to `<run_dir>/ema_soup_candidates/*.ckpt` + `manifest.json` at run end.
+   - Paired with `select_diverse_ema_soup_shadows`, `compute_state_dict_pairwise_diversity`, `discover_ema_soup_candidates`, `build_in_run_ema_soup`, and CLI `python -m src.optim.model_soup --from-run-dir <run_dir> --out <soup.ckpt> --verify-model` with automatic `ref_hw` / `window_t` preservation and `0.00e+00` alias reconciliation.
+
+### 16.2 Isolated Wave-21 Blackwell GPU Verification (`work` + `cashew`, Joint `wave21_arch` + `wave21_distill`)
+- **Full Wave 1–21 Blackwell GPU Pytest (`work` GPU 0, `src/optim/test_distill_stack.py` + `test_wave12..21_distill.py`, `/home/catid/distill_vos_env/wave21_staging/distill/bench/wave21_pytest_work.xml`)**: **`134 passed, 0 skipped, 0 failed` (`144.84s`)** (CPU Wave 1–21 suite: `131 passed, 3 skipped [GPU-only], 0 failed` in `134.48s`; `5/5` `test_wave21_distill.py` incl. real offline `SAM-2.1` @ `448×768` `full_video` + diff-LR + resume + in-run EMA soup in `24.33s`).
+- **2-GPU `cashew` DDP Regional-Compile Differential-LR Benchmark (`384×640, B=2×1, T=8, K=3`, Muon+conv1x1+Cautious-AdamW, warm-start `vid_vit5_s8_sprint_s8corr_128m → vid_vit5_s8_sprint_ms8film_128m` `128.99M`, `13/13` missing keys / `30,468` params, `cashew_ddp_ms8film_difflr_{off,on}.json`)**:
+
+| Config (`new_lr`, `bb_lr`) | Param Groups (`new`) | Median `ms/step` (Mean) | Overhead | Peak VRAM | Recompiles / NaNs / DDP Diff | Post-12-Step `\|ms8_d2_gamma\|` | Post-12-Step `\|film_gamma\|` | `new_disp_l2` | `bb_disp_l2` |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| OFF (`1.0×`, `1.0×`) | `8` (`0`) | `726.29 ms` (`727.71`) | — | `37.64G` | `0 / 0 / 0.00e+00` | `0.002313` | `0.0002415` | `0.140046` | `6.406685` |
+| **ON (`5.0×`, `0.5×`)** | **`11` (`3`)** | **`737.51 ms` (`737.05`)** | **`+1.54%`** | **`37.65G` (`+0.01G`)** | **`0 / 0 / 0.00e+00`** | **`0.011344` (`4.90×`)** | **`0.0014356` (`5.94×`)** | **`0.696200` (`4.97×`)** | **`3.304368` (`0.516×`)** |
+
+- **2-GPU `cashew` Real End-to-End `src.train_distill` @ `448×768 bs=2×2` (`eff_bs=8`, `teacher_hw=448×768`, `stop=0.50`, `14` steps, `hexa_swa`, `ref_hw=[384,640]` auto-preserved, real `train_distill_v2_clips.json` + real offline `SAM-2.1`, `cashew_e2e_w21_448_fullvideo_report.json`)**:
+
+| Mode (`vid_vit5_s8_sprint_ms8film_128m`) | S1 Median `ms/step` | S2 Median `ms/step` | Peak VRAM | Recompiles / NaNs | S1 `loss_logit_kd` | S2 `loss_logit_kd` / `loss_feat` | `ema_soup_candidates/` & Pure-Student `strict=True` |
+|---|---:|---:|---:|---|---|---|---|
+| Baseline (`features_only`, `logit_w=0.0`, `difflr=OFF`, `soup_cands=OFF`) | `1984.1 ms` | `1841.6 ms` | `56.34G` | `0 / 0` | `0.0` | `0.0 / 0.0` | Not created; `last`+`best` `570` aliases `0.00e+00` |
+| **Wave-21 Full Stack (`full_video`, `logit_w=0.50`, `new=5.0×, bb=0.5×, frz=0.15`, `soup_cands=ON`)** | **`2141.3 ms` (`+7.92%`)** | **`1851.9 ms` (`+0.56%`)** | **`56.94G` (`+0.60G`)** | **`0 / 0`** | **`2.22941–4.48212`** | **`0.0 / 0.0` (clean drop @ step 7)** | `swa_75`+`power_s015`+`swa_90` + CLI `--from-run-dir --verify-model` PASS (`570` aliases `0.00e+00`) |
+
+### 16.3 Zero-Train-Cost Horizontal-Flip TTA Benchmark on Round 19 `#1` Champion (`ripper` GPUs 0–1)
+- Read-only 5-dataset H-Flip TTA evaluation (`ensemble_eval.py --tta-hflip --all-5ds`, `/home/catid/distill_vos_env/wave20_staging/distill/bench/ripper_r19_sprint7294_hflip_tta_5ds.json`) on `r19_stage2_448_ps4_memv3_champ_sprint_4g` (`vid_vit5_s8_sprint_ps4_memv3_128m`, `power_s015`, `ref_hw=[384,640]`, `570` aliases `0.00e+00`) delivered the first `>60%` MOSE evaluation in project history and lowest DAVIS flicker (`0.0752`), setting the reference bar before Round 20's `73.32%` RAW / `60.45%` MOSE RAW breakthrough:
+
+| Dataset | R19 `#1` RAW (`power_s015`) | **R19 `#1` + H-Flip TTA** | **Delta (`pp`)** | H-Flip TTA Flicker (`eval_fps`) |
+|---|---:|---:|---:|---:|
+| `davis17` | `73.79%` (`flk=0.0792`) | **`74.54%`** (`F=77.78%`) | **`+0.75 pp`** | `0.0752` (`19.64 fps`) |
+| `mose_dev` | `59.26%` | **`60.26%`** | **`+1.00 pp`** | `0.1602` (`19.38 fps`) |
+| `ytvos19_dev` | `80.09%` | **`80.98%`** | **`+0.89 pp`** | `0.0678` (`24.69 fps`) |
+| `autolabel` | `76.68%` | **`77.41%`** | **`+0.73 pp`** | `0.0898` (`11.32 fps`) |
+| `autolabel_v2` | `74.89%` | **`75.44%`** | **`+0.55 pp`** | `0.1183` (`12.10 fps`) |
+| **3-std Mean** (`D/M/Y`) | `71.05%` | **`71.93%`** | **`+0.88 pp`** | — |
+| **5-ds Mean** | `72.94%` | **`73.72%`** | **`+0.78 pp`** | — |
 
 
 
@@ -669,3 +715,21 @@ Wave 20 delivers 3 strictly opt-in, MOSE-targeting training/loss upgrades with 1
 
 
 
+
+
+
+### 16.4 Post-R20 Zero-Train-Cost Bonus Evals (read-only, `/home/catid/distill_vos_env/eval_bonus_r20/`)
+- **H-Flip TTA on the R20 `#1` Champion** (`r20_stage2_448_s8corr_champ_sprint_4g/best.ckpt`, `vid_vit5_s8_sprint_s8corr_128m`, `swa_75`, `570` aliases `0.00e+00`, `ripper` GPU 0, `ripper_r20_s8corr_7332_hflip_tta_5ds.json`):
+
+| Dataset | R20 `#1` RAW (`swa_75`) | **R20 `#1` + H-Flip TTA** | **Delta (`pp`)** | H-Flip TTA Flicker (`eval_fps`) |
+|---|---:|---:|---:|---:|
+| `davis17` | `74.02%` | **`75.07%`** (`J=71.99%`, `F=78.14%`) | **`+1.05 pp`** | `0.0724` (`10.6 fps`) |
+| `mose_dev` | `60.45%` | **`61.16%`** | **`+0.71 pp`** | `0.1611` (`9.8 fps`) |
+| `ytvos19_dev` | `80.49%` | **`81.55%`** | **`+1.06 pp`** | `0.0648` (`12.4 fps`) |
+| `autolabel` | `76.52%` | **`77.44%`** | **`+0.92 pp`** | `0.0939` (`5.6 fps`) |
+| `autolabel_v2` | `75.13%` | **`75.72%`** | **`+0.59 pp`** | `0.1177` (`6.0 fps`) |
+| **3-std Mean** (`D/M/Y`) | `71.65%` | **`72.59%`** | **`+0.94 pp`** | — |
+| **5-ds Mean** | `73.32%` | **`74.19%`** | **`+0.87 pp`** | — |
+
+- **DAVIS-only `best.ckpt` selection does not track 5-ds** (`foureyes_r20_ps4_clean_best_raw_5ds.json`): `r20_stage2_448_ps4_clean_champ_sprint_4g/best.ckpt` (DAVIS-selected, step `1354`, `73.15%` D) scored `71.60%` 5-ds / `69.65%` 3-std (`56.64%` M, `79.17%` Y, `75.26%` A1, `73.78%` A2). That is `0.42` below the same run's final `72.02%`. Wave-22 adds a leak-free multi-dataset selection proxy for this.
+- **Weight soups need a shared parent** (`foureyes_r19_r20_ps4_soup5050_raw_5ds.json`, `soup5050_diversity.json`): a 50/50 soup of R19 `72.94%` and R20 `foureyes` best scored `9.40%` 5-ds (`1.52%` D, `13.92%` M). The two come from different from-scratch runs (weight cosine `0.829`, rel-L2 `0.581`), even though the arch matched and the soup ckpt itself was valid (`570` aliases `0.00e+00`). Only soup checkpoints that share a parent (e.g. `--save-ema-soup-candidates` shadows or Stage-2 runs from one parent).

@@ -30,12 +30,17 @@ from src.optim.eval_utils import (
     parse_eval_tta_scales,
 )
 from src.optim.model_soup import (
+    DEFAULT_EMA_SOUP_PREFERRED_SHADOWS,
     average_state_dicts,
     build_greedy_soup,
+    build_in_run_ema_soup,
     build_uniform_soup,
+    compute_state_dict_pairwise_diversity,
+    discover_ema_soup_candidates,
     extract_checkpoint_state_dict,
     reconcile_aliased_state_dict,
     save_checkpoint_atomic,
+    select_diverse_ema_soup_shadows,
     verify_alias_parity,
 )
 from src.optim.muon import (
@@ -43,6 +48,7 @@ from src.optim.muon import (
     build_muon_optimizer,
     build_muon_param_groups,
     is_muon_parameter,
+    resolve_new_module_param_ids,
     zeropower_via_newtonschulz5,
 )
 
@@ -70,16 +76,22 @@ __all__ = [
     "get_vos_dataset_classes",
     "get_vos_metrics_funcs",
     "parse_eval_tta_scales",
+    "DEFAULT_EMA_SOUP_PREFERRED_SHADOWS",
     "average_state_dicts",
     "build_greedy_soup",
+    "build_in_run_ema_soup",
     "build_uniform_soup",
+    "compute_state_dict_pairwise_diversity",
+    "discover_ema_soup_candidates",
     "extract_checkpoint_state_dict",
     "reconcile_aliased_state_dict",
     "save_checkpoint_atomic",
+    "select_diverse_ema_soup_shadows",
     "verify_alias_parity",
     "MuonWithAuxAdamW",
     "build_muon_optimizer",
     "build_muon_param_groups",
     "is_muon_parameter",
+    "resolve_new_module_param_ids",
     "zeropower_via_newtonschulz5",
 ]

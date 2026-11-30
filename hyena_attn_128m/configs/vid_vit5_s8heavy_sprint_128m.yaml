@@ -1,0 +1,36 @@
+# Wave-21 Distillation Config: vid_vit5_s8heavy_sprint_128m (128.58M params)
+# Wave-21 High-Res `s8`-Heavy Backbone Exploration: shifts +6.71M params from s16 MLP (mlp_ratio=3.125, h=2400)
+# into a 4.28x richer `s8` spatio-temporal front-end (`3x H_st + 1x G_st` @ c8=384, heads=6, 197.64 MiB bb state
+# < 205.07 MiB H-G-H-A) + s16 SPRINT 2H:2G:4A + full Wave-20 `LocalCorrS8 + CompMemEnc + PS4x-GN + MemQualityV2`!
+# Fresh high-res s8 backbone exploration directly comparable 1-var against vid_vit5_s8_sprint_s8corr_128m.
+# Measured on acorn (2x RTX PRO 6000 Server Ed, T=8, K=3, Muon+conv1x1, Regional Compile, all 11 gates + CompMemEnc active):
+#   384x640 (B4x2=8): 1173.7ms (6.82 c/s), 76.25GB VRAM, recomp=0, nan=0, unused=0, ddp_diff=0.00e+00 (+8.32% vs W20)
+#   448x768 (B2x2x2=8): 1932.7ms (4.14 c/s), 56.27GB VRAM, recomp=0 | 1080p stream: 6.55 FPS / 5.58GB (0B drift)
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_vit5_s8heavy_sprint_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

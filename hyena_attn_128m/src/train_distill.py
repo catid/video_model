@@ -55,7 +55,8 @@ from src.optim.eval_utils import (
     get_vos_dataset_classes,
     parse_eval_tta_scales,
 )
-from src.optim.muon import CautiousAdamW, build_muon_optimizer
+from src.optim.model_soup import select_diverse_ema_soup_shadows
+from src.optim.muon import CautiousAdamW, build_muon_optimizer, resolve_new_module_param_ids
 
 _FORBIDDEN_PREFIXES = ("/tmp", "/var/tmp", "/scratch")
 
@@ -938,6 +939,7 @@ def _call_teacher(
     has_prompt: torch.Tensor,
     valid_objects: torch.Tensor,
     features_only: bool = False,
+    return_mem_features: bool = True,
 ) -> Dict[str, torch.Tensor]:
     """Call frozen video teacher cleanly across `Sam2VideoTeacher` and mock/custom wrappers."""
     orig_teacher = getattr(teacher, "_orig_mod", teacher)
@@ -971,6 +973,8 @@ def _call_teacher(
             kwargs["valid_objects"] = valid_objects
         elif "valid_obj" in params:
             kwargs["valid_obj"] = valid_objects
+        if "return_mem_features" in params:
+            kwargs["return_mem_features"] = bool(return_mem_features)
         return teacher(**kwargs)
     return teacher(
         frames=frames,
@@ -1298,6 +1302,8 @@ def _build_optimizer(
     weight_decay: float,
     backbone_lr_scale: float = 1.0,
     projector_lr_scale: float = 1.0,
+    new_module_param_ids: Optional[set[int]] = None,
+    new_module_lr_scale: float = 1.0,
     fused: bool = True,
     device: torch.device = torch.device("cuda"),
     aux_projectors: Optional[nn.Module] = None,
@@ -1319,6 +1325,12 @@ def _build_optimizer(
     separate_backbone_groups: bool = False,
 ) -> torch.optim.Optimizer:
     """Create Fused/Cautious AdamW or Muon+AuxAdamW with strict no-WD grouping and optional LR scales."""
+    eff_bb_scale = float(backbone_lr_scale)
+    if (not math.isfinite(eff_bb_scale)) or eff_bb_scale <= 0.0:
+        raise ValueError(f"backbone_lr_scale must be finite and > 0.0, got {backbone_lr_scale}")
+    eff_new_scale = float(new_module_lr_scale)
+    if (not math.isfinite(eff_new_scale)) or eff_new_scale <= 0.0:
+        raise ValueError(f"new_module_lr_scale must be finite and > 0.0, got {new_module_lr_scale}")
     opt_kind = str(optimizer_name or "adamw").lower().strip()
     if opt_kind == "muon":
         return build_muon_optimizer(
@@ -1330,8 +1342,10 @@ def _build_optimizer(
             muon_lr=muon_lr,
             weight_decay=weight_decay,
             muon_weight_decay=muon_weight_decay,
-            backbone_lr_scale=backbone_lr_scale,
+            backbone_lr_scale=eff_bb_scale,
             projector_lr_scale=projector_lr_scale,
+            new_module_param_ids=new_module_param_ids,
+            new_module_lr_scale=eff_new_scale,
             include_conv1x1=muon_include_conv1x1,
             include_siren_kernels=muon_include_siren_kernels,
             muon_momentum=muon_momentum,
@@ -1349,7 +1363,8 @@ def _build_optimizer(
     if opt_kind != "adamw":
         raise ValueError(f"Unsupported train.optimizer={optimizer_name!r}; expected 'adamw' or 'muon'")
 
-    groups: Dict[Tuple[float, float, bool, bool], List[nn.Parameter]] = {}
+    active_new_ids: set[int] = set(new_module_param_ids) if (new_module_param_ids and eff_new_scale != 1.0) else set()
+    groups: Dict[Tuple[float, float, bool, bool, bool], List[nn.Parameter]] = {}
     split_bb = bool(separate_backbone_groups)
 
     def _add_module(mod: nn.Module, prefix: str, scale_override: Optional[float] = None, is_proj: bool = False) -> None:
@@ -1382,13 +1397,16 @@ def _build_optimizer(
                 )
             )
             wd = 0.0 if no_wd else weight_decay
-            is_backbone = (not is_proj) and name.startswith(("backbone.", "feature_encoder.backbone."))
+            is_new = (not is_proj) and (id(param) in active_new_ids)
+            is_backbone = (not is_proj) and (not is_new) and name.startswith(("backbone.", "feature_encoder.backbone."))
             bb_key = is_backbone if split_bb else False
             if scale_override is not None:
                 eff_lr = lr * scale_override
+            elif is_new:
+                eff_lr = lr * eff_new_scale
             else:
-                eff_lr = lr * (backbone_lr_scale if is_backbone else 1.0)
-            groups.setdefault((eff_lr, wd, is_proj, bb_key), []).append(param)
+                eff_lr = lr * (eff_bb_scale if is_backbone else 1.0)
+            groups.setdefault((eff_lr, wd, is_proj, bb_key, is_new), []).append(param)
 
     _add_module(student, "", is_proj=False)
     if projectors is not None:
@@ -1406,8 +1424,9 @@ def _build_optimizer(
             "base_lr": g_lr,
             "is_projector": is_proj,
             "is_backbone": bool(is_bb),
+            "is_new_module": bool(is_new),
         }
-        for (g_lr, g_wd, is_proj, is_bb), params in groups.items()
+        for (g_lr, g_wd, is_proj, is_bb, is_new), params in groups.items()
     ]
     if adamw_cautious:
         return CautiousAdamW(param_groups, betas=(0.9, 0.999), eps=1e-8)
@@ -1487,14 +1506,18 @@ def _set_lr_by_progress(
             bb_mult = mult * ramp
 
     student_lr = 0.0
+    any_student_lr = 0.0
     max_lr = 0.0
     for pg in optimizer.param_groups:
-        g_mult = bb_mult if (bb_freeze > 0.0 and pg.get("is_backbone", False)) else mult
+        is_bb_frozen = bb_freeze > 0.0 and pg.get("is_backbone", False) and (not pg.get("is_new_module", False))
+        g_mult = bb_mult if is_bb_frozen else mult
         pg["lr"] = pg["base_lr"] * g_mult
         max_lr = max(max_lr, pg["lr"])
         if not pg.get("is_projector", False):
-            student_lr = max(student_lr, pg["lr"])
-    return student_lr if student_lr > 0.0 else max_lr
+            any_student_lr = max(any_student_lr, pg["lr"])
+            if not pg.get("is_new_module", False):
+                student_lr = max(student_lr, pg["lr"])
+    return student_lr if student_lr > 0.0 else (any_student_lr if any_student_lr > 0.0 else max_lr)
 
 
 def _set_cosine_lr_by_progress(
@@ -1965,6 +1988,8 @@ def main() -> None:
     parser.add_argument("--teacher-stop-frac", type=float, default=None)
     parser.add_argument("--teacher-decay-mode", type=str, choices=["step", "cosine"], default=None, help="Opt-in Wave-20 smooth cosine teacher weight tapering (step | cosine, default step)")
     parser.add_argument("--teacher-taper-start", type=float, default=None, help="Wave-20 progress fraction where cosine teacher tapering begins (default 0.45)")
+    parser.add_argument("--teacher-mode", type=str, choices=["features_only", "full_video"], default=None, help="Opt-in Wave-21 explicit teacher mode override (features_only | full_video)")
+    parser.add_argument("--teacher-logit-weight", type=float, default=None, help="Opt-in Wave-21 online SAM-2.1 soft-mask logit KD weight (>= 0.0; propagates to stage1/mem_stage when > 0)")
     parser.add_argument("--teacher-features-only", type=int, default=None)
     parser.add_argument("--teacher-hw", nargs=2, type=int, default=None, metavar=("H", "W"), help="Override SAM-2.1 teacher input resolution H W (e.g. 448 768)")
     parser.add_argument("--teacher-s8-weight", type=float, default=None, help="Zero-extra-FLOP SAM-2.1 high-res s8 KD weight (default 0.0)")
@@ -2030,6 +2055,7 @@ def main() -> None:
     parser.add_argument("--save-every-sec", type=float, default=None)
     parser.add_argument("--eval-max-videos", type=int, default=None)
     parser.add_argument("--ema-mode", type=str, default=None)
+    parser.add_argument("--save-ema-soup-candidates", action="store_true", help="Opt-in Wave-21: save top-3 diverse in-run EMA/SWA shadow ckpts (swa_75, power_s015, swa_90) under ema_soup_candidates/ for free weight-space souping")
     parser.add_argument("--compile-mode", type=str, default=None)
     parser.add_argument("--compile", action="store_true", help="Alias for --compile-mode default")
     parser.add_argument("--grad-checkpointing", type=int, default=None)
@@ -2040,6 +2066,8 @@ def main() -> None:
     parser.add_argument("--val-autolabel-manifest", type=str, default=None)
     parser.add_argument("--init-from", type=str, default=None)
     parser.add_argument("--init-strict", type=_parse_bool_arg, default=None, help="Strict state_dict loading for --init-from (true|false, default true)")
+    parser.add_argument("--new-module-lr-mult", type=float, default=None, help="Opt-in Wave-21 differential LR multiplier (>0) for warm-start missing_keys (default 1.0 = exact legacy groups)")
+    parser.add_argument("--backbone-lr-mult", type=float, default=None, help="Opt-in Wave-21 backbone LR multiplier (>0, overrides train.backbone_lr_scale; default 1.0)")
     parser.add_argument("--freeze-backbone-frac", type=float, default=None, help="Fraction [0,1] of run to keep backbone frozen while warming up decoder/propagator (default 0.0)")
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--final-full-eval", action="store_true")
@@ -2122,8 +2150,29 @@ def main() -> None:
         cfg["loss"]["teacher_decay_mode"] = str(args.teacher_decay_mode)
     if args.teacher_taper_start is not None:
         cfg["loss"]["teacher_taper_start"] = float(args.teacher_taper_start)
-    if args.teacher_features_only is not None:
+    if args.teacher_mode is not None and args.teacher_features_only is not None:
+        want_fo_mode = (args.teacher_mode == "features_only")
+        if want_fo_mode != bool(args.teacher_features_only):
+            raise ValueError(
+                f"Conflicting --teacher-mode {args.teacher_mode!r} and --teacher-features-only {args.teacher_features_only}"
+            )
+    if args.teacher_mode is not None:
+        cfg["teacher"]["features_only"] = (args.teacher_mode == "features_only")
+    elif args.teacher_features_only is not None:
         cfg["teacher"]["features_only"] = bool(args.teacher_features_only)
+    if args.teacher_logit_weight is not None:
+        w_tl = float(args.teacher_logit_weight)
+        if (not math.isfinite(w_tl)) or w_tl < 0.0:
+            raise ValueError(f"--teacher-logit-weight must be finite and >= 0.0, got {args.teacher_logit_weight}")
+        cfg["loss"]["logit_weight"] = w_tl
+        raw_mem_start = cfg["loss"].get("stage_mem_start")
+        has_3stage_mem = raw_mem_start is not None and float(raw_mem_start) > 0.0
+        if w_tl <= 0.0:
+            cfg["loss"]["stage1_logit_weight"] = 0.0
+        elif has_3stage_mem:
+            cfg["loss"]["mem_stage_logit_weight"] = w_tl
+        elif float(cfg["loss"].get("stage1_logit_weight", 0.0)) <= 0.0:
+            cfg["loss"]["stage1_logit_weight"] = w_tl
     if args.teacher_hw is not None:
         cfg["teacher"]["teacher_hw"] = [int(args.teacher_hw[0]), int(args.teacher_hw[1])]
     if args.teacher_s8_weight is not None:
@@ -2254,6 +2303,8 @@ def main() -> None:
         cfg["eval"]["max_videos"] = int(args.eval_max_videos)
     if args.ema_mode is not None:
         _apply_ema_mode_override(cfg, args.ema_mode)
+    if args.save_ema_soup_candidates:
+        cfg["ema"]["save_soup_candidates"] = True
     if args.compile_mode is not None:
         cfg["train"]["compile_mode"] = args.compile_mode
     elif args.compile:
@@ -2274,6 +2325,16 @@ def main() -> None:
         cfg["train"]["init_from"] = args.init_from
     if args.init_strict is not None:
         cfg["train"]["init_strict"] = bool(args.init_strict)
+    if args.new_module_lr_mult is not None:
+        nm_mult = float(args.new_module_lr_mult)
+        if (not math.isfinite(nm_mult)) or nm_mult <= 0.0:
+            raise ValueError(f"--new-module-lr-mult must be finite and > 0.0, got {args.new_module_lr_mult}")
+        cfg["train"]["new_module_lr_mult"] = nm_mult
+    if args.backbone_lr_mult is not None:
+        bb_mult = float(args.backbone_lr_mult)
+        if (not math.isfinite(bb_mult)) or bb_mult <= 0.0:
+            raise ValueError(f"--backbone-lr-mult must be finite and > 0.0, got {args.backbone_lr_mult}")
+        cfg["train"]["backbone_lr_scale"] = bb_mult
     if args.freeze_backbone_frac is not None:
         cfg["train"]["freeze_backbone_frac"] = float(args.freeze_backbone_frac)
 
@@ -2328,7 +2389,19 @@ def main() -> None:
     init_from = t_cfg.get("init_from")
     init_strict = bool(t_cfg.get("init_strict", True))
     init_warmstart_info: Optional[Dict[str, Any]] = None
+    warmstart_missing_keys: List[str] = []
     preloaded_init_ckpt: Optional[Any] = None
+    preloaded_resume_ckpt: Optional[Any] = None
+
+    if will_resume:
+        try:
+            preloaded_resume_ckpt = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+            if isinstance(preloaded_resume_ckpt, Mapping):
+                raw_mk = preloaded_resume_ckpt.get("new_module_missing_keys")
+                if isinstance(raw_mk, (list, tuple)):
+                    warmstart_missing_keys = [str(k) for k in raw_mk]
+        except Exception:
+            preloaded_resume_ckpt = None
 
     if will_resume and m_cfg.get("ref_hw") is None:
         prev_cfg_path = run_dir / "resolved_config.json"
@@ -2340,10 +2413,9 @@ def main() -> None:
                     m_cfg["ref_hw"] = [int(prev_ref[0]), int(prev_ref[1])]
             except Exception:
                 pass
-        if m_cfg.get("ref_hw") is None:
+        if m_cfg.get("ref_hw") is None and preloaded_resume_ckpt is not None:
             try:
-                prev_ckpt = torch.load(last_ckpt, map_location="cpu", weights_only=False)
-                inferred_resume_ref = _infer_warmstart_ref_hw(prev_ckpt, ckpt_path=last_ckpt)
+                inferred_resume_ref = _infer_warmstart_ref_hw(preloaded_resume_ckpt, ckpt_path=last_ckpt)
                 if inferred_resume_ref is not None:
                     m_cfg["ref_hw"] = [inferred_resume_ref[0], inferred_resume_ref[1]]
             except Exception:
@@ -2388,6 +2460,7 @@ def main() -> None:
             strict=init_strict,
             preloaded_ckpt=preloaded_init_ckpt,
         )
+        warmstart_missing_keys = list(init_warmstart_info.get("missing_keys") or [])
         preloaded_init_ckpt = None
         if is_main:
             print(
@@ -2544,6 +2617,17 @@ def main() -> None:
     eff_muon_scale_mode = str(t_cfg.get("muon_scale_mode", "spectral")).lower().strip()
     eff_muon_mup_d_ref = int(t_cfg.get("muon_mup_d_ref", 768))
     eff_adamw_cautious = bool(t_cfg.get("adamw_cautious", False))
+    backbone_lr_scale = float(t_cfg.get("backbone_lr_scale", 1.0))
+    if (not math.isfinite(backbone_lr_scale)) or backbone_lr_scale <= 0.0:
+        raise ValueError(f"train.backbone_lr_scale must be finite and > 0.0, got {backbone_lr_scale}")
+    new_module_lr_mult = float(t_cfg.get("new_module_lr_mult", 1.0))
+    if (not math.isfinite(new_module_lr_mult)) or new_module_lr_mult <= 0.0:
+        raise ValueError(f"train.new_module_lr_mult must be finite and > 0.0, got {new_module_lr_mult}")
+    new_module_param_ids = resolve_new_module_param_ids(raw_model, warmstart_missing_keys)
+    new_module_param_count = sum(
+        p.numel() for p in raw_model.parameters() if p.requires_grad and id(p) in new_module_param_ids
+    )
+    save_ema_soup_candidates = bool((cfg.get("ema") or {}).get("save_soup_candidates", False))
     freeze_backbone_frac = float(t_cfg.get("freeze_backbone_frac", 0.0))
     if not (0.0 <= freeze_backbone_frac <= 1.0):
         raise ValueError(f"train.freeze_backbone_frac must be in [0, 1], got {freeze_backbone_frac}")
@@ -2698,6 +2782,12 @@ def main() -> None:
             w12_parts.append("tta_hflip=1")
         if len(eval_tta_scales) > 1 or abs(eval_tta_scales[0] - 1.0) >= 1e-6:
             w12_parts.append("tta_scales=" + ",".join(f"{s:g}" for s in eval_tta_scales))
+        if new_module_lr_mult != 1.0:
+            w12_parts.append(f"new_lr_x={new_module_lr_mult:g}(n={new_module_param_count})")
+        if backbone_lr_scale != 1.0:
+            w12_parts.append(f"bb_lr_x={backbone_lr_scale:g}")
+        if save_ema_soup_candidates:
+            w12_parts.append("ema_soup_cands=on")
         w12_str = (" " + " ".join(w12_parts)) if w12_parts else ""
         print(
             f"[distill] arch={m_cfg['arch']} student_params={student_params/1e6:.2f}M "
@@ -2722,8 +2812,10 @@ def main() -> None:
         s8_projector=s8_projector,
         lr=eff_adamw_lr,
         weight_decay=eff_adamw_wd,
-        backbone_lr_scale=float(t_cfg.get("backbone_lr_scale", 1.0)),
+        backbone_lr_scale=backbone_lr_scale,
         projector_lr_scale=float(t_cfg.get("projector_lr_scale", 1.0)),
+        new_module_param_ids=new_module_param_ids,
+        new_module_lr_scale=new_module_lr_mult,
         fused=bool(t_cfg.get("adamw_fused", True)),
         device=device,
         optimizer_name=optimizer_name,
@@ -2855,7 +2947,8 @@ def main() -> None:
     prior_total_wall_sec = 0.0
     prior_total_clips = 0
     if will_resume:
-        ckpt = torch.load(last_ckpt, map_location="cpu", weights_only=False)
+        ckpt = preloaded_resume_ckpt if preloaded_resume_ckpt is not None else torch.load(last_ckpt, map_location="cpu", weights_only=False)
+        preloaded_resume_ckpt = None
         raw_model.load_state_dict(ckpt["model"], strict=True)
         if projectors is not None and ckpt.get("projectors") is not None:
             projectors.load_state_dict(ckpt["projectors"], strict=True)
@@ -3206,6 +3299,7 @@ def main() -> None:
                 "s8_projector": _clean_state_dict(s8_projector.state_dict()) if s8_projector is not None else None,
                 "optimizer": optimizer.state_dict(),
                 "ema_tracker": ema_tracker.state_dict() if ema_tracker is not None else None,
+                "new_module_missing_keys": list(warmstart_missing_keys),
             },
         )
 
@@ -3565,6 +3659,7 @@ def main() -> None:
                             has_prompt=has_prompt,
                             valid_objects=valid_objects,
                             features_only=step_teacher_features_only,
+                            return_mem_features=uses_mem_feat,
                         )
                     if aux_teacher is not None:
                         aux_teacher_out = _call_aux_teacher(aux_teacher, teacher_frames)
@@ -4155,6 +4250,62 @@ def main() -> None:
             ema_str = ", ".join(f"{k}:{v['JF_mean']*100:.2f}%" for k, v in final_ema_evals.items())
             print(f"[FINAL DAVIS-17 MULTI-EMA] winner={final_best_ema} ({final_best_jf*100:.2f}%) | {ema_str}")
 
+    saved_ema_soup_candidates: List[Dict[str, Any]] = []
+    if is_main and save_ema_soup_candidates and ema_tracker is not None and len(ema_tracker.names) > 0:
+        cand_names = select_diverse_ema_soup_shadows(
+            ema_tracker.names,
+            ema_evals=final_ema_evals if final_ema_evals else None,
+            max_candidates=3,
+        )
+        cand_dir = run_dir / "ema_soup_candidates"
+        for sname in cand_names:
+            cand_sd = _reconcile_aliased_state_dict(
+                raw_model,
+                ema_tracker.export_state_dict(sname, raw_model, cpu=True),
+            )
+            cand_path = cand_dir / f"{sname}.ckpt"
+            cand_val = final_ema_evals.get(sname) if isinstance(final_ema_evals, Mapping) else None
+            _atomic_torch_save(
+                cand_path,
+                {
+                    "step": global_step,
+                    "elapsed_train_sec": train_elapsed_sec,
+                    "arch": m_cfg["arch"],
+                    "ref_hw": list(resolved_ref_hw),
+                    "window_t": resolved_window_t,
+                    "ema_name": sname,
+                    "best_ema": sname,
+                    "ema_model": cand_sd,
+                    "val_davis17": cand_val,
+                },
+            )
+            saved_ema_soup_candidates.append(
+                {
+                    "ema_name": sname,
+                    "path": str(cand_path),
+                    "davis17_jf": (
+                        round(float(cand_val["JF_mean"]), 5)
+                        if isinstance(cand_val, Mapping) and "JF_mean" in cand_val
+                        else None
+                    ),
+                }
+            )
+        if saved_ema_soup_candidates:
+            _atomic_write_json(
+                cand_dir / "manifest.json",
+                {
+                    "arch": m_cfg["arch"],
+                    "ref_hw": list(resolved_ref_hw),
+                    "window_t": resolved_window_t,
+                    "step": global_step,
+                    "candidates": saved_ema_soup_candidates,
+                },
+            )
+            print(
+                f"[distill] Saved {len(saved_ema_soup_candidates)} diverse EMA soup candidates -> "
+                f"{cand_dir} ({[c['ema_name'] for c in saved_ema_soup_candidates]})"
+            )
+
     if args.final_full_eval:
         for key, mpath, droot in eval_manifests:
             if key == "davis17" and "davis17" in final_evals:
@@ -4270,6 +4421,9 @@ def main() -> None:
                 else None
             ),
             "freeze_backbone_frac": round(freeze_backbone_frac, 4),
+            "backbone_lr_scale": round(backbone_lr_scale, 4),
+            "new_module_lr_mult": round(new_module_lr_mult, 4),
+            "new_module_param_count": int(new_module_param_count),
             "lr_schedule": lr_schedule,
             "wsd_decay_frac": round(wsd_decay_frac, 4),
             "wsd_decay_type": wsd_decay_type,
@@ -4302,6 +4456,8 @@ def main() -> None:
             "teacher_compile_mode": teacher_compile_mode,
             "aux_teacher_compile_mode": aux_teacher_compile_mode if had_aux_teacher else "none",
             "teacher_features_only": effective_teacher_features_only,
+            "teacher_logit_weight": round(float(l_cfg.get("logit_weight", 1.0)), 4),
+            "stage1_logit_weight": round(float(l_cfg.get("stage1_logit_weight", 0.0)), 4),
             "teacher_hw": (
                 list(getattr(getattr(teacher, "_orig_mod", teacher), "teacher_hw", None))
                 if (teacher is not None and getattr(getattr(teacher, "_orig_mod", teacher), "teacher_hw", None) is not None)
@@ -4374,6 +4530,8 @@ def main() -> None:
             "best_ema": best_ema_name,
             "final_best_ema": final_best_ema,
             "ema_evals": final_ema_evals,
+            "save_ema_soup_candidates": bool(save_ema_soup_candidates),
+            "ema_soup_candidates": saved_ema_soup_candidates if saved_ema_soup_candidates else None,
             "ema_metadata": ema_tracker.metadata_summary() if ema_tracker is not None else {},
             "final_evals": final_evals,
             "raw_final_evals": raw_final_evals,

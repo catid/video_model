@@ -195,6 +195,8 @@ loss:
 ema:
   enabled: true
   storage_dtype: fp32
+  # Opt-in Wave-21 in-run diverse multi-EMA soup candidate saving (false -> 0 extra disk)
+  save_soup_candidates: false
   # Fast-budget 4-shadow Multi-EMA comparison (+ raw): directly sweeps short-horizon EMAs for free
   variants:
     - name: power_s02
@@ -243,6 +245,8 @@ train:
   wsd_decay_frac: 0.35
   wsd_decay_type: cosine
   backbone_lr_scale: 1.0
+  # Opt-in Wave-21 differential LR multiplier for newly-added warm-start missing_keys (1.0 -> exact legacy param groups)
+  new_module_lr_mult: 1.0
   projector_lr_scale: 1.5
   # Opt-in Wave-14 Stage-2 warm-start fine-tune controls (init_strict: true, freeze_backbone_frac: 0.0 -> legacy)
   init_strict: true

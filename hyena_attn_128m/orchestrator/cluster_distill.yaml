@@ -326,6 +326,13 @@ architectures:
   vid_hgha_s8corr_128m:
     family: "4-stage Multi-Width Tri-Hybrid (H-G-H-A) pyramid + DiscMF + ObjPtr + MemQualityV2 + PS4x-GN + LocalCorrS8 + CompMemEnc"
     target_params_m: 128.0
+  # Wave-21 ~128M MultiScaleLocalCorrS8 (d=1+d=2) + TopDownSkipFiLM & S8-Heavy (3H+1G @ s8) Architectures (#571/#573).
+  vid_vit5_s8_sprint_ms8film_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A + DiscMF + ObjPtr + MemQualityV2 + PS4x + MultiScaleCorrS8(d=1+2) + TopDownSkipFiLM + CompMemEnc"
+    target_params_m: 128.0
+  vid_vit5_s8heavy_sprint_128m:
+    family: "4.28x Richer s8 Front-End (3H+1G @ c8=384) + SPRINT 2H:2G:4A (mlp=3.125) + DiscMF + ObjPtr + MemQualityV2 + PS4x + LocalCorrS8 + CompMemEnc"
+    target_params_m: 128.0
 
 # Optional built-in wave templates (external wave manifests can also be passed via --manifest).
 waves: {}

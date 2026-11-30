@@ -646,7 +646,7 @@ class Sam2VideoTeacher(nn.Module):
             mem_feat = mem_feat + (1.0 - is_app[:, :, None, None]) * occ
         fh, fw = mem_feat.shape[-2], mem_feat.shape[-1]
         m_size = mem_feat.shape[0]
-        mem_feat = mem_feat.to(torch.bfloat16).flatten(2).permute(2, 0, 1).contiguous()
+        mem_feat = mem_feat.to(dtype=high_res_masks.dtype).flatten(2).permute(2, 0, 1).contiguous()
         mem_pos = self._get_mem_pos_flat((fh, fw), mem_feat.device, high_res_masks.dtype).expand(-1, m_size, -1)
         return mem_feat, mem_pos
 

@@ -6178,7 +6178,7 @@ class LocalCorrS8(nn.Module):
             has_prev_s8=torch.ones((b,), device=phi_cur_s8.device, dtype=torch.bool),
         )
 
-    def compute_local_maps(
+    def _prepare_s8_inputs(
         self,
         phi_cur_s8: torch.Tensor,      # [B, C_s8, H8, W8] FP32
         prev_prob_s8: torch.Tensor,    # [B, K, H8_st, W8_st]
@@ -6186,12 +6186,9 @@ class LocalCorrS8(nn.Module):
         valid_objects: torch.Tensor,   # [B, K] bool
         s8_state: LocalCorrS8State,
         st_dtype: torch.dtype,
-    ) -> torch.Tensor:
-        """Return `[B*K, 4, H8, W8]` in `st_dtype`: `[warped_local, warped_other, local_margin, local_conf]`."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         b, _, h8, w8 = phi_cur_s8.shape
         k = has_prev.shape[1]
-        r = self.radius
-        ws = self.win_size
 
         # 1. Exact 1-to-1 align prev_phi_s8 to (h8, w8) (zero blur on 480x854 / 130x214!)
         p_st = s8_state.prev_phi_s8
@@ -6204,35 +6201,7 @@ class LocalCorrS8(nn.Module):
                 p_st.float(), size=(h8, w8), mode="bilinear", align_corners=False
             ).to(dtype=st_dtype)
 
-        # 2. Vectorized O(HW x 25) local 5x5 cosine cost volume (ZERO Python loops, ZERO bmm, FP32 accum, 0 graph breaks!)
-        c_s8 = phi_cur_s8.shape[1]
-        p25 = ws * ws
-        hw = h8 * w8
-        phi_cur_st = phi_cur_s8.to(dtype=st_dtype)
-        phi_prev_cols = F.unfold(phi_prev_st, kernel_size=ws, padding=r).reshape(b, c_s8, p25, hw)
-        sim_25 = (
-            (phi_cur_st.reshape(b, c_s8, 1, hw) * phi_prev_cols)
-            .sum(dim=1, dtype=torch.float32)
-            .reshape(b, p25, h8, w8)
-            .clamp(-1.5, 1.5)
-        )
-        in_bounds = (
-            F.unfold(
-                torch.ones((1, 1, h8, w8), device=phi_cur_s8.device, dtype=torch.float32),
-                kernel_size=ws,
-                padding=r,
-            ).reshape(1, p25, h8, w8)
-            > 0.5
-        )
-
-        inv_temp = self.log_temp.float().clamp(-2.0, 4.0).exp()
-        logits_25 = torch.where(in_bounds, sim_25 * inv_temp, torch.full_like(sim_25, -1e4))
-        dust = self.dustbin_logit.float().clamp(-6.0, 6.0).view(1, 1, 1, 1).expand(b, 1, h8, w8)
-        attn_26 = torch.softmax(torch.cat([logits_25, dust], dim=1), dim=1)  # [B, 26, H8, W8]
-        attn_25 = attn_26[:, :p25]                                           # [B, 25, H8, W8]
-        local_conf = (1.0 - attn_26[:, p25 : p25 + 1]).clamp(0.0, 1.0)       # [B, 1, H8, W8]
-
-        # 3. Align & mask prev_prob_s8 + compute exact O(K) leave-one-out competitor mask at s8
+        # 2. Align & mask prev_prob_s8 + compute exact O(K) leave-one-out competitor mask at s8
         if prev_prob_s8.shape[-2:] != (h8, w8):
             prev_m = F.interpolate(
                 prev_prob_s8.float(), size=(h8, w8), mode="bilinear", align_corners=False
@@ -6246,10 +6215,58 @@ class LocalCorrS8(nn.Module):
         prev_o_valid = compute_competitor_max_masks(
             prev_m_valid, valid_objects=valid_objects, seen_objects=has_prev_valid
         )
-
-        # 4. Vectorized O(B*K*25*H8*W8) mask warp + competitor warp + local FG/BG cosine margin (ZERO Python loops!)
         mo_cat = torch.cat([prev_m_valid, prev_o_valid], dim=1)  # [B, 2*K, H8, W8]
-        mo_win = F.unfold(mo_cat, kernel_size=ws, padding=r).reshape(b, 2 * k, p25, h8, w8)
+        hp_f = has_prev_valid.float().view(b, k, 1, 1)
+        return phi_cur_s8.to(dtype=st_dtype), phi_prev_st, mo_cat, hp_f
+
+    def _compute_scale_maps(
+        self,
+        phi_cur_st: torch.Tensor,   # [B, C_s8, H8, W8]
+        phi_prev_st: torch.Tensor,  # [B, C_s8, H8, W8]
+        mo_cat: torch.Tensor,       # [B, 2*K, H8, W8] FP32
+        hp_f: torch.Tensor,         # [B, K, 1, 1] FP32
+        dilation: int,
+        log_temp: torch.Tensor,
+        dustbin_logit: torch.Tensor,
+        st_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Vectorized O(HW x 25) single-scale local 5x5 4D correspondence (`[B*K, 4, H8, W8]`)."""
+        b, c_s8, h8, w8 = phi_cur_st.shape
+        k = hp_f.shape[1]
+        ws = self.win_size
+        pad = self.radius * int(dilation)
+        p25 = ws * ws
+        hw = h8 * w8
+
+        phi_prev_cols = F.unfold(
+            phi_prev_st, kernel_size=ws, dilation=int(dilation), padding=pad
+        ).reshape(b, c_s8, p25, hw)
+        sim_25 = (
+            (phi_cur_st.reshape(b, c_s8, 1, hw) * phi_prev_cols)
+            .sum(dim=1, dtype=torch.float32)
+            .reshape(b, p25, h8, w8)
+            .clamp(-1.5, 1.5)
+        )
+        in_bounds = (
+            F.unfold(
+                torch.ones((1, 1, h8, w8), device=phi_cur_st.device, dtype=torch.float32),
+                kernel_size=ws,
+                dilation=int(dilation),
+                padding=pad,
+            ).reshape(1, p25, h8, w8)
+            > 0.5
+        )
+
+        inv_temp = log_temp.float().clamp(-2.0, 4.0).exp()
+        logits_25 = torch.where(in_bounds, sim_25 * inv_temp, torch.full_like(sim_25, -1e4))
+        dust = dustbin_logit.float().clamp(-6.0, 6.0).view(1, 1, 1, 1).expand(b, 1, h8, w8)
+        attn_26 = torch.softmax(torch.cat([logits_25, dust], dim=1), dim=1)  # [B, 26, H8, W8]
+        attn_25 = attn_26[:, :p25]                                           # [B, 25, H8, W8]
+        local_conf = (1.0 - attn_26[:, p25 : p25 + 1]).clamp(0.0, 1.0)       # [B, 1, H8, W8]
+
+        mo_win = F.unfold(
+            mo_cat, kernel_size=ws, dilation=int(dilation), padding=pad
+        ).reshape(b, 2 * k, p25, h8, w8)
         m_win = mo_win[:, :k]
         o_win = mo_win[:, k:]
 
@@ -6267,7 +6284,6 @@ class LocalCorrS8(nn.Module):
         sim_bg = torch.where(sum_bg > 1e-3, bg_sim_num / sum_bg.clamp_min(1e-3), torch.zeros_like(sum_bg))
         local_margin = (sim_fg - sim_bg).clamp(-2.0, 2.0)
 
-        hp_f = has_prev_valid.float().view(b, k, 1, 1)
         out_bk4 = torch.stack(
             [
                 sum_fg * hp_f,
@@ -6276,8 +6292,32 @@ class LocalCorrS8(nn.Module):
                 local_conf.expand(b, k, h8, w8) * hp_f,
             ],
             dim=2,
-        ).reshape(b * k, self.OUT_CHANNELS, h8, w8)
+        ).reshape(b * k, 4, h8, w8)
         return out_bk4.to(dtype=st_dtype).contiguous()
+
+    def compute_local_maps(
+        self,
+        phi_cur_s8: torch.Tensor,      # [B, C_s8, H8, W8] FP32
+        prev_prob_s8: torch.Tensor,    # [B, K, H8_st, W8_st]
+        has_prev: torch.Tensor,        # [B, K] bool
+        valid_objects: torch.Tensor,   # [B, K] bool
+        s8_state: LocalCorrS8State,
+        st_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Return `[B*K, 4, H8, W8]` in `st_dtype`: `[warped_local, warped_other, local_margin, local_conf]`."""
+        phi_cur_st, phi_prev_st, mo_cat, hp_f = self._prepare_s8_inputs(
+            phi_cur_s8, prev_prob_s8, has_prev, valid_objects, s8_state, st_dtype
+        )
+        return self._compute_scale_maps(
+            phi_cur_st=phi_cur_st,
+            phi_prev_st=phi_prev_st,
+            mo_cat=mo_cat,
+            hp_f=hp_f,
+            dilation=1,
+            log_temp=self.log_temp,
+            dustbin_logit=self.dustbin_logit,
+            st_dtype=st_dtype,
+        )
 
 
 class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
@@ -6807,3 +6847,130 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
         if return_coarse:
             return logits, obj_logits, aux_logits_8, next_state, coarse_logits_4
         return logits, obj_logits, aux_logits_8, next_state
+
+
+
+# ---------------------------------------------------------------------------
+# Wave-21 Multi-Scale Stride-8 4D Correspondence (`d=1 ±16px` + `d=2 ±32px`)
+# ---------------------------------------------------------------------------
+
+
+class MultiScaleLocalCorrS8(LocalCorrS8):
+    """Wave-21 Multi-Scale `O(HW x 25)` Stride-8 Local 4D Correspondence (`d=1 ±16px` + `d=2 ±32px`).
+
+    Subclasses `LocalCorrS8` directly (`+2` scalar params: `d2_log_temp`, `d2_dustbin_logit`; **`0B` extra state**,
+    `0` Python loops, `0` `bmm`, `0` graph breaks). Channels `0:4` are **bit-for-bit identical** to Wave-20
+    `LocalCorrS8` (`d=1`), while channels `4:8` add a dilated `d=2` `5x5` (`±32px`) scale capturing fast MOSE/YTVOS
+    motion and `--temporal-stride-mix` frame skips!
+    """
+
+    OUT_CHANNELS: int = 8  # [w_d1, o_d1, m_d1, c_d1, w_d2, o_d2, m_d2, c_d2]
+
+    def __init__(
+        self,
+        p8_dim: int = 256,
+        corr_s8_dim: int = 32,
+        radius: int = 2,
+        dilation2: int = 2,
+    ) -> None:
+        super().__init__(p8_dim=p8_dim, corr_s8_dim=corr_s8_dim, radius=radius)
+        self.dilation2 = int(dilation2)
+        self.d2_log_temp = nn.Parameter(torch.tensor(math.log(1.0 / 0.07)))
+        self.d2_log_temp._no_weight_decay = True  # type: ignore[attr-defined]
+        self.d2_log_temp._no_muon = True  # type: ignore[attr-defined]
+        self.d2_dustbin_logit = nn.Parameter(torch.tensor(1.0))
+        self.d2_dustbin_logit._no_weight_decay = True  # type: ignore[attr-defined]
+        self.d2_dustbin_logit._no_muon = True  # type: ignore[attr-defined]
+
+    def compute_local_maps(
+        self,
+        phi_cur_s8: torch.Tensor,      # [B, C_s8, H8, W8] FP32
+        prev_prob_s8: torch.Tensor,    # [B, K, H8_st, W8_st]
+        has_prev: torch.Tensor,        # [B, K] bool
+        valid_objects: torch.Tensor,   # [B, K] bool
+        s8_state: LocalCorrS8State,
+        st_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Return `[B*K, 8, H8, W8]` in `st_dtype`: `cat([d1_maps (4ch), d2_maps (4ch)], dim=1)`."""
+        phi_cur_st, phi_prev_st, mo_cat, hp_f = self._prepare_s8_inputs(
+            phi_cur_s8, prev_prob_s8, has_prev, valid_objects, s8_state, st_dtype
+        )
+        out_d1 = self._compute_scale_maps(
+            phi_cur_st=phi_cur_st,
+            phi_prev_st=phi_prev_st,
+            mo_cat=mo_cat,
+            hp_f=hp_f,
+            dilation=1,
+            log_temp=self.log_temp,
+            dustbin_logit=self.dustbin_logit,
+            st_dtype=st_dtype,
+        )
+        out_d2 = self._compute_scale_maps(
+            phi_cur_st=phi_cur_st,
+            phi_prev_st=phi_prev_st,
+            mo_cat=mo_cat,
+            hp_f=hp_f,
+            dilation=self.dilation2,
+            log_temp=self.d2_log_temp,
+            dustbin_logit=self.d2_dustbin_logit,
+            st_dtype=st_dtype,
+        )
+        return torch.cat([out_d1, out_d2], dim=1).contiguous()
+
+
+class MemoryBankAttentionPropagatorMS8Corr(MemoryBankAttentionPropagatorS8Corr):
+    """Wave-21 Multi-Scale `s8` Correspondence Propagator (`MultiScaleLocalCorrS8` + `CompMemEnc` + `MemQualityV2`).
+
+    Subclasses `MemoryBankAttentionPropagatorS8Corr` directly with ZERO duplicated `step_from_features` logic,
+    `+2` propagator params over Wave-20, `0B` extra streaming state (`0.23 MB` shared `s8` state, `+0B`/extra obj),
+    exact `0.00e+00` Step-0 warm-start from Wave-15/16/17/19/20 checkpoints, and `0` graph breaks!
+    """
+
+    supports_ms8_corr: bool = True
+
+    def __init__(
+        self,
+        mem_dim: int = 256,
+        num_layers: int = 4,
+        num_heads: int = 8,
+        max_recent_frames: int = 5,
+        num_object_slots: int = 16,
+        corr_dim: int = 128,
+        disc_dim: int = 64,
+        max_corr_tokens: int = 2048,
+        prev_vis_conf_thresh: float = 0.35,
+        prev_vis_min_area: float = 0.20,
+        num_recent_ptrs: int = 6,
+        num_long_ptrs: int = 10,
+        long_ptr_stride: int = 8,
+        qual_write_thresh: float = 0.35,
+        p8_dim: int = 256,
+        corr_s8_dim: int = 32,
+        corr_s8_radius: int = 2,
+        corr_s8_dilation2: int = 2,
+    ) -> None:
+        super().__init__(
+            mem_dim=mem_dim,
+            num_layers=num_layers,
+            num_heads=num_heads,
+            max_recent_frames=max_recent_frames,
+            num_object_slots=num_object_slots,
+            corr_dim=corr_dim,
+            disc_dim=disc_dim,
+            max_corr_tokens=max_corr_tokens,
+            prev_vis_conf_thresh=prev_vis_conf_thresh,
+            prev_vis_min_area=prev_vis_min_area,
+            num_recent_ptrs=num_recent_ptrs,
+            num_long_ptrs=num_long_ptrs,
+            long_ptr_stride=long_ptr_stride,
+            qual_write_thresh=qual_write_thresh,
+            p8_dim=p8_dim,
+            corr_s8_dim=corr_s8_dim,
+            corr_s8_radius=corr_s8_radius,
+        )
+        self.local_corr_s8 = MultiScaleLocalCorrS8(
+            p8_dim=p8_dim,
+            corr_s8_dim=corr_s8_dim,
+            radius=corr_s8_radius,
+            dilation2=corr_s8_dilation2,
+        )

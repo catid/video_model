@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime
+import json
 import math
 import os
 import sys
@@ -29,6 +30,7 @@ DEFAULT_ALIAS_PREFIX_PAIRS: Tuple[Tuple[str, str], ...] = (
     ("backbone.", "feature_encoder.backbone."),
     ("neck.", "feature_encoder.neck."),
 )
+DEFAULT_EMA_SOUP_PREFERRED_SHADOWS: Tuple[str, ...] = ("swa_75", "power_s015", "swa_90")
 
 
 def strip_wrapper_prefixes(sd: Mapping[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
@@ -580,15 +582,256 @@ def save_checkpoint_atomic(ckpt: Mapping[str, Any], out_path: Union[str, Path]) 
     return dest
 
 
+def _ema_family_prefix(name: str) -> str:
+    low = str(name).strip().lower()
+    if low.startswith("swa"):
+        return "swa"
+    if low.startswith("power"):
+        return "power"
+    if low.startswith("warmup"):
+        return "warmup"
+    return low.split("_", 1)[0] or low
+
+
+def select_diverse_ema_soup_shadows(
+    available_shadows: Sequence[str],
+    *,
+    ema_evals: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    preferred: Sequence[str] = DEFAULT_EMA_SOUP_PREFERRED_SHADOWS,
+    max_candidates: int = 3,
+) -> List[str]:
+    """Select up to `max_candidates` diverse in-run EMA/SWA shadows for weight-space souping.
+
+    Prioritizes `preferred` (`("swa_75", "power_s015", "swa_90")` by default — spanning long SWA,
+    medium power-EMA, and late SWA horizons) when present in `available_shadows`. Any remaining
+    slots up to `max_candidates` are filled from remaining shadows sorted by `JF_mean` descending
+    (favoring distinct EMA family prefixes first when scores are available or tied).
+    """
+    cap = int(max_candidates)
+    if cap <= 0:
+        return []
+    avail_ordered: List[str] = []
+    seen_avail: set[str] = set()
+    for s in available_shadows:
+        sn = str(s).strip()
+        if sn and sn != "raw" and sn not in seen_avail:
+            seen_avail.add(sn)
+            avail_ordered.append(sn)
+    if not avail_ordered:
+        return []
+
+    selected: List[str] = []
+    for pref in preferred:
+        p_name = str(pref).strip()
+        if p_name in seen_avail and p_name not in selected:
+            selected.append(p_name)
+            if len(selected) >= cap:
+                return selected
+
+    remaining = [s for s in avail_ordered if s not in selected]
+    if not remaining:
+        return selected
+
+    def _score_of(sname: str) -> float:
+        if not isinstance(ema_evals, Mapping):
+            return float("-inf")
+        entry = ema_evals.get(sname)
+        if isinstance(entry, Mapping):
+            val = entry.get("JF_mean", entry.get("jf_mean"))
+            if val is not None and math.isfinite(float(val)):
+                return float(val)
+        return float("-inf")
+
+    used_families = {_ema_family_prefix(s) for s in selected}
+    # First pick best-scoring candidate from any unrepresented family, then best overall
+    remaining_sorted = sorted(remaining, key=lambda s: (-_score_of(s), avail_ordered.index(s)))
+    for s in list(remaining_sorted):
+        if len(selected) >= cap:
+            break
+        fam = _ema_family_prefix(s)
+        if fam not in used_families:
+            selected.append(s)
+            used_families.add(fam)
+            remaining_sorted.remove(s)
+    for s in remaining_sorted:
+        if len(selected) >= cap:
+            break
+        selected.append(s)
+    return selected
+
+
+def compute_state_dict_pairwise_diversity(
+    state_dicts: Sequence[Mapping[str, torch.Tensor]],
+    labels: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Compute FP64 pairwise L2 distance, relative L2 diff, and global cosine similarity across SDs."""
+    n = len(state_dicts)
+    if n < 2:
+        return {"pairs": [], "mean_rel_l2": 0.0, "max_rel_l2": 0.0, "min_cosine": 1.0}
+    names = [str(x) for x in labels] if labels is not None and len(labels) == n else [f"m{i}" for i in range(n)]
+    float_keys = sorted(
+        k for k, v in state_dicts[0].items() if isinstance(v, torch.Tensor) and v.is_floating_point()
+    )
+    pairs: List[Dict[str, Any]] = []
+    rel_l2s: List[float] = []
+    cosines: List[float] = []
+    for i in range(n):
+        for j in range(i + 1, n):
+            sq_diff = 0.0
+            sq_i = 0.0
+            sq_j = 0.0
+            dot_ij = 0.0
+            for k in float_keys:
+                ti = state_dicts[i][k].detach().to(dtype=torch.float64)
+                tj = state_dicts[j][k].detach().to(dtype=torch.float64)
+                diff = ti - tj
+                sq_diff += float(torch.sum(diff * diff).item())
+                sq_i += float(torch.sum(ti * ti).item())
+                sq_j += float(torch.sum(tj * tj).item())
+                dot_ij += float(torch.sum(ti * tj).item())
+            l2_dist = math.sqrt(max(sq_diff, 0.0))
+            norm_i = math.sqrt(max(sq_i, 0.0))
+            norm_j = math.sqrt(max(sq_j, 0.0))
+            rel_l2 = l2_dist / max(norm_i, norm_j, 1e-12)
+            cos = dot_ij / max(norm_i * norm_j, 1e-12)
+            cos = max(-1.0, min(1.0, cos))
+            rel_l2s.append(rel_l2)
+            cosines.append(cos)
+            pairs.append(
+                {
+                    "a": names[i],
+                    "b": names[j],
+                    "l2_dist": round(l2_dist, 6),
+                    "rel_l2": round(rel_l2, 6),
+                    "cosine": round(cos, 8),
+                }
+            )
+    return {
+        "pairs": pairs,
+        "mean_rel_l2": round(sum(rel_l2s) / len(rel_l2s), 6),
+        "max_rel_l2": round(max(rel_l2s), 6),
+        "min_cosine": round(min(cosines), 8),
+    }
+
+
+def discover_ema_soup_candidates(
+    run_dir: Union[str, Path],
+    *,
+    shadow_names: Optional[Sequence[str]] = None,
+) -> List[Path]:
+    """Discover saved opt-in in-run EMA soup candidate checkpoints under `<run_dir>/ema_soup_candidates/`."""
+    cand_dir = Path(run_dir) / "ema_soup_candidates"
+    if not cand_dir.is_dir():
+        raise FileNotFoundError(
+            f"No ema_soup_candidates directory found in {run_dir} "
+            "(run training with --save-ema-soup-candidates to emit diverse shadow candidates)"
+        )
+    wanted = [str(s).strip() for s in shadow_names if str(s).strip()] if shadow_names else None
+    manifest_p = cand_dir / "manifest.json"
+    ordered: List[Path] = []
+    if manifest_p.is_file():
+        try:
+            man = json.loads(manifest_p.read_text())
+            for entry in man.get("candidates", []):
+                ename = str(entry.get("ema_name", ""))
+                epath = Path(entry.get("path", "")) if entry.get("path") else (cand_dir / f"{ename}.ckpt")
+                if not epath.is_file():
+                    epath = cand_dir / f"{ename}.ckpt"
+                if epath.is_file():
+                    if wanted is None or ename in wanted or epath.stem in wanted:
+                        ordered.append(epath)
+        except Exception:
+            ordered = []
+    if not ordered:
+        for cp in sorted(cand_dir.glob("*.ckpt")):
+            if wanted is None or cp.stem in wanted:
+                ordered.append(cp)
+    if len(ordered) < 2:
+        raise ValueError(
+            f"Expected >= 2 EMA soup candidate checkpoints in {cand_dir}, found {len(ordered)} "
+            f"({[p.name for p in ordered]})"
+        )
+    return ordered
+
+
+def build_in_run_ema_soup(
+    run_dir_or_ckpts: Union[str, Path, Sequence[Union[str, Path]]],
+    *,
+    weights: Optional[Sequence[float]] = None,
+    shadow_names: Optional[Sequence[str]] = None,
+    model: Optional[nn.Module] = None,
+    out_path: Optional[Union[str, Path]] = None,
+    non_float_mode: str = "highest_weight",
+) -> Dict[str, Any]:
+    """Build a verified weight-space soup from in-run multi-EMA shadow candidates.
+
+    Accepts either a training `run_dir` containing `ema_soup_candidates/*.ckpt` (emitted via
+    `--save-ema-soup-candidates`) or an explicit sequence of 2+ candidate checkpoint paths.
+    Computes exact FP64 uniform/weighted averaging, `0.0e+00` alias reconciliation, and
+    pairwise L2/cosine shadow diversity diagnostics; optionally saves atomically to `out_path`.
+    """
+    if isinstance(run_dir_or_ckpts, (str, Path)):
+        cand_paths = discover_ema_soup_candidates(run_dir_or_ckpts, shadow_names=shadow_names)
+        source_run_dir: Optional[str] = str(Path(run_dir_or_ckpts))
+    else:
+        cand_paths = [Path(p) for p in run_dir_or_ckpts]
+        if len(cand_paths) < 2:
+            raise ValueError(f"build_in_run_ema_soup requires >= 2 checkpoints, got {len(cand_paths)}")
+        source_run_dir = None
+
+    soup_ckpt = build_uniform_soup(
+        cand_paths,
+        weights=weights,
+        source="auto",
+        model=model,
+        verify_arch=True,
+        non_float_mode=non_float_mode,
+    )
+
+    # Extract per-candidate SDs & labels for shadow diversity reporting
+    cand_sds: List[Dict[str, torch.Tensor]] = []
+    cand_labels: List[str] = []
+    for cp in cand_paths:
+        raw_ck = torch.load(cp, map_location="cpu", weights_only=False)
+        sd, _, meta = extract_checkpoint_state_dict(raw_ck, source="auto")
+        cand_sds.append(sd)
+        lbl = str(raw_ck.get("ema_name") or meta.get("best_ema") or cp.stem) if isinstance(raw_ck, Mapping) else cp.stem
+        cand_labels.append(lbl)
+
+    diversity = compute_state_dict_pairwise_diversity(cand_sds, labels=cand_labels)
+    sm = soup_ckpt["soup_metadata"]
+    sm["method"] = "in_run_ema_soup"
+    sm["shadow_names"] = cand_labels
+    sm["source_run_dir"] = source_run_dir
+    sm["shadow_diversity"] = diversity
+
+    if out_path is not None:
+        save_checkpoint_atomic(soup_ckpt, out_path)
+    return soup_ckpt
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(
         description="Zero-train-cost aliased-safe weight-space Model Soup for VOS checkpoints."
     )
-    parser.add_argument(
+    src_grp = parser.add_mutually_exclusive_group(required=True)
+    src_grp.add_argument(
         "--ckpts",
         nargs="+",
-        required=True,
+        default=None,
         help="Paths to 2+ compatible checkpoints (.ckpt/.pt) to average.",
+    )
+    src_grp.add_argument(
+        "--from-run-dir",
+        type=str,
+        default=None,
+        help="Training run_dir containing opt-in ema_soup_candidates/*.ckpt shadows to soup.",
+    )
+    parser.add_argument(
+        "--shadows",
+        nargs="+",
+        default=None,
+        help="Optional subset of shadow names when using --from-run-dir (e.g. swa_75 power_s015 swa_90).",
     )
     parser.add_argument(
         "--out",
@@ -629,12 +872,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
     args = parser.parse_args(argv)
 
+    ckpt_paths_for_verify: Sequence[Union[str, Path]] = (
+        discover_ema_soup_candidates(args.from_run_dir, shadow_names=args.shadows)
+        if args.from_run_dir
+        else list(args.ckpts)
+    )
+
     ref_model: Optional[nn.Module] = None
     if args.verify_model:
         for extra in ("/home/catid/multidim", "/home/catid/multidim/nvSubquadratic"):
             if Path(extra).is_dir() and extra not in sys.path:
                 sys.path.insert(0, extra)
-        first_ckpt = torch.load(args.ckpts[0], map_location="cpu", weights_only=False)
+        first_ckpt = torch.load(ckpt_paths_for_verify[0], map_location="cpu", weights_only=False)
         arch_name = first_ckpt.get("arch") if isinstance(first_ckpt, Mapping) else None
         if arch_name:
             from src.models import build_distill_vos_model
@@ -648,14 +897,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 mkw["window_t"] = int(raw_wt)
             ref_model = build_distill_vos_model(str(arch_name), **mkw)
 
-    soup_ckpt = build_uniform_soup(
-        args.ckpts,
-        weights=args.weights,
-        source=args.source,
-        model=ref_model,
-        verify_arch=(not args.no_verify_arch),
-        non_float_mode=args.non_float_mode,
-    )
+    if args.from_run_dir:
+        soup_ckpt = build_in_run_ema_soup(
+            args.from_run_dir,
+            weights=args.weights,
+            shadow_names=args.shadows,
+            model=ref_model,
+            non_float_mode=args.non_float_mode,
+        )
+    else:
+        soup_ckpt = build_uniform_soup(
+            args.ckpts,
+            weights=args.weights,
+            source=args.source,
+            model=ref_model,
+            verify_arch=(not args.no_verify_arch),
+            non_float_mode=args.non_float_mode,
+        )
     if ref_model is not None:
         ref_model.load_state_dict(soup_ckpt["ema_model"], strict=True)
         diff, n_pairs = verify_alias_parity(soup_ckpt["ema_model"], model=ref_model)

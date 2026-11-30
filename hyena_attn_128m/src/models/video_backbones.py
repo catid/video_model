@@ -530,6 +530,8 @@ class VideoViT5ConvStemBackbone(nn.Module):
         use_swiglu: bool = False,
         gdn_gate_rank: int = 8,
         asym_kv_stride: int = 2,
+        stage8_pattern: Optional[Sequence[str]] = None,
+        stage8_num_heads: Optional[int] = None,
     ) -> None:
         super().__init__()
         pattern = tuple(str(tok) for tok in block_pattern)
@@ -543,13 +545,18 @@ class VideoViT5ConvStemBackbone(nn.Module):
         if stem_type not in ("conv", "hyena"):
             raise ValueError(f"Unsupported stem_type={stem_type!r}; expected 'conv' or 'hyena'")
         d4, d8 = int(stage_depths[0]), int(stage_depths[1])
+        s8_pat = tuple(str(tok) for tok in stage8_pattern) if stage8_pattern is not None else ("H_st",) * d8
+        d8 = len(s8_pat)
         if d4 < 1 or d8 < 1:
-            raise ValueError(f"stage_depths must be >= 1, got {stage_depths}")
+            raise ValueError(f"stage_depths must be >= 1, got {(d4, d8)}")
 
         c4, c8 = int(stem_dims[0]), int(stem_dims[1])
+        s8_heads = int(stage8_num_heads) if stage8_num_heads is not None else max(c8 // 64, 1)
         self.stem_dims = (c4, c8)
         self.stem_type = stem_type
         self.stage_depths = (d4, d8)
+        self.stage8_pattern = s8_pat
+        self.stage8_num_heads = s8_heads
         self.dim = int(dim)
         self.out_channels = (c4, c8, self.dim)
         self.depth = int(depth)
@@ -614,22 +621,38 @@ class VideoViT5ConvStemBackbone(nn.Module):
                         drop_path=dpr[idx4],
                     )
                 )
-        stage8_list: List[nn.Module] = [
-            CausalSTHyena2D1DBlock(
-                dim=c8,
-                l_cache_hw=(h8, w8),
-                omega_hw=omega_8,
-                window_t=self.window_t,
-                omega_t=4.0,
-                mlp_ratio=stem_mlp_ratio,
-                fft_backend=fft_backend,
-                drop_path=dpr[d4 + idx8],
-                allow_fused_small=True,
-                use_qk_norm=use_hyena_qk_norm,
-                use_swiglu=use_swiglu,
-            )
-            for idx8 in range(d8)
-        ]
+        stage8_list: List[nn.Module] = []
+        for idx8, s8_tok in enumerate(s8_pat):
+            if s8_tok == "H_st":
+                stage8_list.append(
+                    CausalSTHyena2D1DBlock(
+                        dim=c8,
+                        l_cache_hw=(h8, w8),
+                        omega_hw=omega_8,
+                        window_t=self.window_t,
+                        omega_t=4.0,
+                        mlp_ratio=stem_mlp_ratio,
+                        fft_backend=fft_backend,
+                        drop_path=dpr[d4 + idx8],
+                        allow_fused_small=True,
+                        use_qk_norm=use_hyena_qk_norm,
+                        use_swiglu=use_swiglu,
+                    )
+                )
+            elif s8_tok == "G_st":
+                stage8_list.append(
+                    CausalSTGatedDeltaNetBlock(
+                        dim=c8,
+                        num_heads=s8_heads,
+                        ref_hw=(h8, w8),
+                        gate_rank=int(gdn_gate_rank),
+                        mlp_ratio=stem_mlp_ratio,
+                        drop_path=dpr[d4 + idx8],
+                        use_swiglu=use_swiglu,
+                    )
+                )
+            else:
+                raise ValueError(f"Unsupported stage8 block token {s8_tok!r} in VideoViT5ConvStemBackbone")
         stage4_blocks = nn.ModuleList(stage4_list)
         stage8_blocks = nn.ModuleList(stage8_list)
         self.stages = nn.ModuleList([stage4_blocks, stage8_blocks])
@@ -813,6 +836,8 @@ class VideoViT5ConvStemBackbone(nn.Module):
                     s_list.append(blk.init_state(batch_size, sh, sw, device, dtype))
                 elif isinstance(blk, CausalSTHyena2D1DBlock):
                     s_list.append(blk.init_state(batch_size, sh, sw, device, dtype, num_registers=0))
+                elif isinstance(blk, CausalSTGatedDeltaNetBlock):
+                    s_list.append(blk.init_state(batch_size, sh, sw, device, dtype))
                 else:
                     raise RuntimeError(f"Unexpected stem block type: {type(blk)}")
             stage_states.append(s_list)
