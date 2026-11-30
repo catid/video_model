@@ -241,22 +241,24 @@ def test_presets_resolve_and_validate() -> None:
         else:
             assert "trunk_cudagraph" in feats
 
-    # `s16_lossless_ddp`: pure lossless MXFP8-v2 + Q4 + G9-S3 + DDP BF16 ZClip (0 NVFP4, 0 FP8 SDPA, 0 CG!)
+    # `s16_lossless_ddp`: pure lossless MXFP8-v2 + hyena_640_wave10 + Q4 + G9-S3 + DDP BF16 ZClip (0 NVFP4, 0 FP8 SDPA, 0 CG!)
     s16_ll = resolve_preset_features("s16_lossless_ddp")
-    assert {"gen9_mxfp8_v2", "vos_loss_q4_wave7", "ddp_bf16_zclip_hook", "batched_sharded_ema", "ema_k4"}.issubset(s16_ll)
+    assert {"gen9_mxfp8_v2", "hyena_640_wave10", "vos_loss_q4_wave7", "ddp_bf16_zclip_hook", "batched_sharded_ema", "ema_k4"}.issubset(s16_ll)
     assert not ({"gen9_q1_v2_hybrid", "nvfp4_mlp", "fa3d_fused_fp8_sdpa", "cudnn_fp8_sdpa", "native_asym_kv"} & set(s16_ll))
 
-    # `s16_gen9_full_ddp`: full Gen 9A DDP flagship (`S16 + Q1-v2 Hybrid + S15b + G9-S3 + VOSLossGen9V2 + HexaEMA + DDP ZClip`)
+    # `s16_gen9_full_ddp`: full Gen 9A DDP flagship (`S16 + hyena_640_wave10 + Q1-v2 Hybrid + S15b + G9-S3 + VOSLossGen9V2 + HexaEMA + DDP ZClip`)
     s16_full = resolve_preset_features("s16_gen9_full_ddp")
     assert {
         "native_asym_kv",
         "gen9_q1_v2_hybrid",
         "fa3d_fused_fp8_sdpa",
+        "hyena_640_wave10",
         "vos_loss_gen9_v2",
         "hexa_power_ema_swa",
         "ddp_bf16_zclip_hook",
     }.issubset(s16_full)
     assert "trunk_cudagraph" not in s16_full
+    assert "hyena_640_wave10" in resolve_preset_features("s16_gen9_q1v2_cg")
 
     # Gen 9 conflict guards
     with pytest.raises(ValueError, match="gen9_decoder_2tap_ic2_fast"):
@@ -2158,6 +2160,17 @@ def test_gen9_s16_helpers_and_hooks_cpu() -> None:
     assert h.meta["ddp_bf16_zclip_hook"]["expected_trainable_numel"] == sum(p.numel() for p in tiny.parameters())
 
 
+    # 6. `apply_walnut_pre_opt_stack` must dispatch `hyena_640_wave10` (not silently drop it!)
+    pre_h640 = apply_walnut_pre_opt_stack(
+        nn.Sequential(nn.Linear(8, 8)),
+        preset=None,
+        features=["hyena_640_wave10"],
+        fp8_enabled=False,
+    )
+    assert "hyena_640_wave10" in pre_h640["applied_pre_opt"]
+    assert "hyena_640_wave10" in pre_h640
+
+
 @requires_cuda
 def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
     """Fast (`<30s` GPU lock) live-`1716a62` `2-Tap+DeVOS+IC2+PtrBank` integration verification for Gen 9 `S16` presets:
@@ -2212,15 +2225,16 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
         return batch
 
     ptr_2tap_kwargs = {"use_ptr_dist_bank": True, "ptr_dist_k_fg": 4, "ptr_dist_k_neg": 4}
-    batch_384 = _make_synth_batch(2, 8, 384, 384, with_distractor=True)
-    batch_var = _make_synth_batch(2, 8, 256, 384, with_distractor=False)
+    batch_512 = _make_synth_batch(2, 8, 512, 512, with_distractor=True)
+    batch_640 = _make_synth_batch(4, 8, 640, 640, with_distractor=True)  # B=4,T=8,D=2048 -> N_frames=65,536 > 65,535!
+    batch_var = _make_synth_batch(2, 8, 320, 448, with_distractor=False)
 
-    # --- Part 1: `s16_gen9_full_ddp` on live `1716a62` `2-Tap+DeVOS+IC2+PtrBank` ---
+    # --- Part 1: `s16_gen9_full_ddp` on live `1716a62` `2-Tap+DeVOS+IC2+PtrBank` @ `512^2` AND `640^2` (`B=4, N_frames=65,536`!) ---
     handle = build_walnut_training_stack(
         preset="s16_gen9_full_ddp",
         model_preset="corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8",
         model_kwargs=ptr_2tap_kwargs,
-        img_size=384,
+        img_size=640,
         t_len=8,
         device=dev,
         seed=42,
@@ -2229,7 +2243,7 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
         pass1_aux_weight=0.15,
     )
     try:
-        # 1a. Verify every Gen 9 S16 component & invariant
+        # 1a. Verify every Gen 9 S16 + `hyena_640_wave10` component & invariant
         assert handle.trunk_cg_stats()["enabled"] is False
         assert isinstance(handle.criterion, VOSLossGen9V2)
         assert isinstance(handle.ema, HexaPowerEMASWA)
@@ -2243,6 +2257,7 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
         assert s16_meta["patched_devos_skip"] == 1
         assert s16_meta["patched_iter_corr"] == 1
         assert s16_meta["patched_sobel_up2x"] == 1
+        assert handle.meta["hyena_640_wave10"]["patched"] == 2
         assert handle.meta["ptr_distractor_mfbank_wave8"]["patched_native_ptr_banks"] == 1
         assert handle.meta["gen9_q1_v2_hybrid"]["gen9_q1_v2"]["blocks_patched"] == 8
         assert handle.meta["fa3d_fused_fp8_sdpa"]["patched"] == 4
@@ -2268,21 +2283,20 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
         hook_state = handle.attach_ddp_bf16_zclip_hook(mock_ddp, deterministic_norm=True)
         assert len(mock_ddp.hooks) == 1 and mock_ddp.hooks[0][0] is hook_state
 
-        # 1c. Step-0, Step-1, Step-2: finite loss + finite non-zero grads + channels_last & DDP grad-stride check + 0 steady recompiles
+        # 1c. `512^2` Step-0, Step-1, Step-2: finite loss + finite non-zero grads + channels_last & DDP grad-stride check + 0 steady recompiles
         c_lock = 0
         for step_idx in (1, 2, 3):
             sc = apply_annealed_loss_scalars(handle.criterion, float(step_idx - 1) / 10.0)
             lv = run_train_step(
                 handle,
-                batch_384,
+                batch_512,
                 step=step_idx,
                 lr_scale=0.5,
                 corr_aux_weight=sc["corr_aux_weight"],
-                progress=(0.96 if step_idx == 3 else 0.50),
+                progress=0.50,
             )
             assert math.isfinite(lv) and lv > 0.0
             if step_idx == 1:
-                # Verify all trainable grads are finite and match exact param strides (0 DDP reducer warnings!)
                 n_grad = 0
                 n_cl_4d = 0
                 stride_mismatches: list[tuple[str, tuple[int, ...], tuple[int, ...]]] = []
@@ -2296,16 +2310,40 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
                             stride_mismatches.append((pname, tuple(p.stride()), tuple(p.grad.stride())))
                 assert n_grad > 100
                 assert n_cl_4d >= 10, f"Expected channels_last 4D conv weights preserved, got {n_cl_4d}"
-                assert stride_mismatches == [], f"DDP grad stride mismatches: {stride_mismatches[:5]}"
+                assert stride_mismatches == [], f"DDP grad stride mismatches @ 512^2: {stride_mismatches[:5]}"
             if step_idx == 2:
                 c_lock = dynamo_compile_count()
-        assert dynamo_compile_count() - c_lock == 0, "Unexpected steady recompile on s16_gen9_full_ddp!"
+        assert dynamo_compile_count() - c_lock == 0, "Unexpected steady recompile @ 512^2 on s16_gen9_full_ddp!"
 
-        # 1d. NVFP4 + S15b ring reset & Step-90% BF16 cooldown (0 recompiles!)
+        # 1d. NVFP4 + S15b ring reset & `640^2` (`B=4, T=8 -> N_frames=65,536 > 65,535`!) Step-0/Step-1/Step-2 (`0` steady recompiles!)
         rings = handle.reset_nvfp4_amax_rings()
         assert rings["mlp_rings_reset"] == 7
         assert rings["qkv_rings_reset"] == 6
         assert rings["s15_rings_reset"] == 4
+        c_640_lock = 0
+        for i_640, step_idx in enumerate((4, 5, 6)):
+            sc = apply_annealed_loss_scalars(handle.criterion, 0.70 + 0.05 * i_640)
+            lv640 = run_train_step(
+                handle,
+                batch_640,
+                step=step_idx,
+                lr_scale=0.5,
+                corr_aux_weight=sc["corr_aux_weight"],
+                progress=(0.96 if i_640 == 2 else 0.75),
+            )
+            assert math.isfinite(lv640) and lv640 > 0.0
+            if i_640 == 0:
+                mismatches_640 = [
+                    (pname, tuple(p.stride()), tuple(p.grad.stride()))
+                    for pname, p in handle.raw_model.named_parameters()
+                    if p.grad is not None and (not torch.isfinite(p.grad).all() or p.grad.stride() != p.stride())
+                ]
+                assert mismatches_640 == [], f"Grad non-finite/stride mismatch @ 640^2: {mismatches_640[:5]}"
+            if i_640 == 1:
+                c_640_lock = dynamo_compile_count()
+        assert dynamo_compile_count() - c_640_lock == 0, "Unexpected steady recompile @ 640^2 on s16_gen9_full_ddp!"
+
+        # 1e. Step-90% BF16 cooldown @ `640^2` (`0` recompiles!)
         c_before_cd = dynamo_compile_count()
         cd = handle.set_cooldown_bf16(enabled=False, flush_okls=True)
         assert cd["fp8_toggled"] == 48
@@ -2313,15 +2351,15 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
         assert cd["nvfp4_qkv_toggled"] == 6
         assert cd["s15_fp8_sdpa_toggled"] == 4
         assert cd["okls_refreshed"] >= 1
-        lv_cd = run_train_step(handle, batch_384, step=4, lr_scale=0.25, progress=0.98)
+        lv_cd = run_train_step(handle, batch_640, step=7, lr_scale=0.25, progress=0.98)
         assert math.isfinite(lv_cd)
         assert dynamo_compile_count() == c_before_cd
 
-        # 1e. Variable-aspect `eval_eager_guard` (`0` cache delta, `0` recompiles) + `HexaPowerEMASWA` bit-exact restore
+        # 1f. Variable-aspect `eval_eager_guard` (`0` cache delta, `0` recompiles) + `HexaPowerEMASWA` bit-exact restore
         live_snap = [p.detach().clone() for p in handle.raw_model.parameters()]
         ev = evaluate_val_batches_eager(
             handle,
-            [batch_384, batch_var],
+            [batch_512, batch_var],
             ["synth"],
             use_ema_or_swa=True,
             check_cache_zero_growth=True,
@@ -2337,12 +2375,12 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
         torch.cuda.empty_cache()
         gc.collect()
 
-    # --- Part 2: `s16_lossless_ddp` on live `1716a62` `2-Tap+DeVOS+IC2+PtrBank` (0 NVFP4, 0 FP8 SDPA, 0 CG!) ---
+    # --- Part 2: `s16_lossless_ddp` on live `1716a62` `2-Tap+DeVOS+IC2+PtrBank` (`hyena_640_wave10`, `0` NVFP4, `0` FP8 SDPA, `0` CG!) ---
     h_ll = build_walnut_training_stack(
         preset="s16_lossless_ddp",
         model_preset="corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8",
         model_kwargs=ptr_2tap_kwargs,
-        img_size=384,
+        img_size=512,
         t_len=8,
         device=dev,
         seed=42,
@@ -2354,11 +2392,12 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
         assert isinstance(h_ll.criterion, VOSLossQ4)
         assert h_ll.meta["gen9_decoder_2tap_ic2_fast"]["patched_devos_skip"] == 1
         assert h_ll.meta["gen9_decoder_2tap_ic2_fast"]["patched_iter_corr"] == 1
+        assert h_ll.meta["hyena_640_wave10"]["patched"] == 2
         assert h_ll.meta["gen9_mxfp8_v2"]["blocks_patched"] == 8
         assert h_ll.meta["opt_wave5_gen9_okls"]["patched_count"] >= 1
         c_ll_lock = 0
         for step_idx in (1, 2, 3):
-            lv = run_train_step(h_ll, batch_384, step=step_idx, lr_scale=0.5)
+            lv = run_train_step(h_ll, batch_512, step=step_idx, lr_scale=0.5)
             assert math.isfinite(lv) and lv > 0.0
             if step_idx == 1:
                 ll_mismatches = [

@@ -3,14 +3,15 @@
 Public entry points:
   - `WALNUT_PRESETS`: Canonical verified presets —
       * Gen 9 `S16` Flagships (ALL literal 1-line post-optimizer drop-ins, `100%` original `GroupNorm` intact,
-        ZERO `RMSNorm2D`, `nvfp4_skip_last_n=1`, synced cleanly to live `1716a62` `second_opt/vos/`!):
+        ZERO `RMSNorm2D`, `nvfp4_skip_last_n=1`, synced cleanly to live `1716a62` + `8e5dd5e` `hyena_640_wave10`!):
         - `s16_lossless_ddp` (**#1 `8× B300` DDP-Native Pure Lossless Gen 9**, `0` CG): live `1716a62` native
           `CrossBlock L2 + Hyena-Q3 + GDN2-W6` + Gen 9 `MXFP8-v2` + `S16` (`gen9_decoder_2tap_ic2_fast`) +
-          `G9-S3` (`rf=32, c=8`) + `Q4` (`0` Loss CG) + `DDP BF16 ZClip` + `ShardedPowerModelEMA(k=4)`.
+          `hyena_640_wave10` (`640²/768²/1024²` safe!) + `G9-S3` (`rf=32, c=8`) + `Q4` (`0` Loss CG) +
+          `DDP BF16 ZClip` + `ShardedPowerModelEMA(k=4)`.
         - `s16_gen9_full_ddp` (**#1 `8× B300` DDP-Native Gen 9A Flagship**, `0` CG — `115.51 ms` `512²` /
-          `-13.85 ms` Preset `#90` `g8b_6` / `82a56ea` Arm 2 ALL-TIME `180s` record `41.30% / 42.89%`!):
-          `S16` + `Q1-v2 Hybrid (skipA, min_m=8000, skip_last_n=1)` + `S15b` FP8 SDPA + `G9-S3` +
-          `VOSLossGen9V2` (pure `L_dist v2`, `L_proto=0, L_flicker=0`) + `HexaPowerEMASWA` (`gen9_cd10`) +
+          `188.77 ms` `640²` Preset `#90` @ `58.23 GiB` / `82a56ea` Arm 2 ALL-TIME `180s` `41.30% / 42.89%`!):
+          `S16` + `hyena_640_wave10` + `Q1-v2 Hybrid (skipA, min_m=8000, skip_last_n=1)` + `S15b` FP8 SDPA +
+          `G9-S3` + `VOSLossGen9V2` (pure `L_dist v2`, `L_proto=0, L_flicker=0`) + `HexaPowerEMASWA` (`gen9_cd10`) +
           `DDP BF16 ZClip`.
         - `s16_gen9_dense_cg` (**#1 ALL-TIME Solo/CG Sub-`100 ms` Blended 100% Dense-Query Record**, `dca44d8`):
           `S14-CG + ult3-W6 + Q1 + Q4 + S16 + G9-S3` -> **`76.74 / 113.02 / 98.51 ms` (`2.076×` blended, `34.34 GiB`)**!

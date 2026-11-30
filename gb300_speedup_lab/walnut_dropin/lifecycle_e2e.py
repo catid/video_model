@@ -157,15 +157,16 @@ _WALNUT_LOCAL_FEATURES: frozenset[str] = frozenset(
     }
 )
 
-# Gen 9 Live-`1716a62`-Native Core (`S16 + Q2/PtrBank-W8 + PS4x-W8 + OptW2/W3/W4 + G9-S3`):
+# Gen 9 Live-`1716a62`-Native Core (`S16 + Hyena-640 W10 + Q2/PtrBank-W8 + PS4x-W8 + OptW2/W3/W4 + G9-S3`):
 # Synced cleanly to live `1716a62` (`second_opt/vos/` already runs native Hyena-Q3 + GDN2-W6 + CrossBlock L2!),
-# 100% original `nn.GroupNorm` intact, ZERO `RMSNorm2D`, ZERO Trunk/Loss CUDAGraphs.
+# 100% original `nn.GroupNorm` intact, ZERO `RMSNorm2D`, ZERO Trunk/Loss CUDAGraphs, `640^2/768^2/1024^2` safe!
 _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA: tuple[str, ...] = (
     "fused_gn_gelu",
     "stem_decoder_wave5",
     "gen9_decoder_2tap_ic2_fast",
     "ptr_distractor_mfbank_wave8",
     "mfbank_corr_q2_wave7",
+    "hyena_640_wave10",
     "channels_last_1x1",
     "ps4x_sobel_wave8",
     "regional_compile",
@@ -1396,6 +1397,7 @@ def apply_walnut_pre_opt_stack(
         "mfbank_corr_q2_wave7",
         "hyena_wave3",
         "hyena_q3_wave7",
+        "hyena_640_wave10",
         "wave7_l2_crossblock",
         "wave7_q1_nvfp4_qkv",
     ):
