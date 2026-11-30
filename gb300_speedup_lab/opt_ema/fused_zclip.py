@@ -580,6 +580,10 @@ class FusedGPUZClip:
         self._var = torch.full((), 0.25, device=self.device, dtype=torch.float32)
         self._total_norm_buf = torch.zeros((), device=self.device, dtype=torch.float32)
         self._clip_scale_buf = torch.ones((), device=self.device, dtype=torch.float32)
+        # Canonicalize `torch.device("cuda")` (index=None) -> `torch.device("cuda:<idx>")`
+        # so `g.device == self.device` hits the 1-launch Triton fast path instead of falling
+        # back to per-tensor `other_grads`!
+        self.device = self._clip_scale_buf.device
 
         # Static reduction scratch buffers (zero steady-state mallocs, 100% CUDAGraph safe)
         self._partials_buf = torch.empty((self._max_ctas,), device=self.device, dtype=torch.float32)
@@ -592,6 +596,7 @@ class FusedGPUZClip:
         self._cached_ptrs: tuple[int, ...] | None = None
         self._g_ptrs_dev: torch.Tensor | None = None
         self._g_ptrs_cpu_ring: torch.Tensor | None = None
+        self._g_ptrs_np_ring: Any = None
         self._g_ptrs_ring_events: list[torch.cuda.Event | None] = [None] * self._ptr_ring_size
         self._ptr_ring_slot: int = 0
         self._sizes_dev: torch.Tensor | None = None
@@ -633,6 +638,10 @@ class FusedGPUZClip:
                 )
             except RuntimeError:
                 self._g_ptrs_cpu_ring = torch.empty((self._ptr_ring_size, n_t), dtype=torch.int64)
+            try:
+                self._g_ptrs_np_ring = self._g_ptrs_cpu_ring.numpy()
+            except Exception:
+                self._g_ptrs_np_ring = None
             self._g_ptrs_ring_events = [None] * self._ptr_ring_size
             self._ptr_ring_slot = 0
             self._cached_sizes = sizes
@@ -646,8 +655,11 @@ class FusedGPUZClip:
             if prev_ev is not None and not prev_ev.query():
                 prev_ev.synchronize()
             slot = self._g_ptrs_cpu_ring[idx]
-            for i, ptr in enumerate(ptrs):
-                slot[i] = ptr
+            if self._g_ptrs_np_ring is not None:
+                self._g_ptrs_np_ring[idx] = ptrs
+            else:
+                for i, ptr in enumerate(ptrs):
+                    slot[i] = ptr
             is_pinned = self._g_ptrs_cpu_ring.is_pinned()
             self._g_ptrs_dev.copy_(slot, non_blocking=is_pinned)
             if is_pinned and self.device.type == "cuda":
@@ -741,7 +753,11 @@ class FusedGPUZClip:
         has_extra = len(other_grads) > 0
         if has_extra:
             per_other = torch._foreach_norm(other_grads)
-            extra_sq = torch.stack([n.float().to(self.device).square() for n in per_other]).sum()
+            first_dev = per_other[0].device
+            if all(n.device == first_dev for n in per_other):
+                extra_sq = torch.stack(per_other).float().to(self.device).square().sum()
+            else:
+                extra_sq = torch.stack([n.float().to(self.device) for n in per_other]).square().sum()
             self._extra_sq_buf.copy_(extra_sq)
 
         if fast_grads:

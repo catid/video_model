@@ -82,6 +82,7 @@ KNOWN_FEATURES: tuple[str, ...] = (
     "opt_wave3_syrk_ns_fp8",
     "opt_wave4_okls_tma_syrk",
     "opt_wave5_gen9_okls",
+    "opt_wave6_fused_step",
     "mfbank_corr_q2_wave7",
     "vos_loss_q4_wave7",
     "late_tail_swa",
@@ -738,6 +739,26 @@ def _apply_opt_wave5_gen9_okls(ctx: SpeedupContext) -> None:
     }
 
 
+def _apply_opt_wave6_fused_step(ctx: SpeedupContext) -> None:
+    from gb300_speedup_lab.opt_ema.opt_wave6_fused_step import (
+        patch_opt_wave6_fused_step,
+    )
+
+    rep = patch_opt_wave6_fused_step(
+        ctx.optimizer,
+        zclip=ctx.zclip,
+    )
+    ctx.meta["opt_wave6_fused_step"] = {
+        "zclip_patched": rep.zclip_patched,
+        "rings_upgraded_eager": rep.rings_upgraded_eager,
+        "cadamw_upgraded": rep.cadamw_upgraded,
+        "okls_targets": list(rep.okls_targets),
+        "hybrid_overlap_patched": rep.hybrid_overlap_patched,
+        "tma_poles_enabled": rep.tma_poles_enabled,
+        "trtri_refresh_enabled": rep.trtri_refresh_enabled,
+    }
+
+
 def _apply_late_tail_swa(ctx: SpeedupContext) -> None:
     import torch
 
@@ -918,6 +939,7 @@ _STAGE_HOOKS: dict[str, dict[str, Callable[[SpeedupContext], None]]] = {
         "opt_wave4_okls_tma_syrk": _apply_opt_wave4_okls_tma_syrk,
         "opt_wave5_gen9_okls": _apply_opt_wave5_gen9_okls,
         "fused_zclip": _apply_fused_zclip,
+        "opt_wave6_fused_step": _apply_opt_wave6_fused_step,
         "ema_k4": _apply_ema_k4,
         "batched_sharded_ema": _apply_batched_sharded_ema,
         "late_tail_swa": _apply_late_tail_swa,
