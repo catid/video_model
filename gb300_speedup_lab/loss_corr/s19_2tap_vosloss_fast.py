@@ -3275,6 +3275,13 @@ def s19_fused_add2_groupnorm_gelu(
     eps: float = 1e-5,
     gelu_approximate: str = "none",
 ) -> torch.Tensor:
+    # The fused kernel indexes `b` with `a`'s shape/strides and computes in `a`'s dtype: broadcasting or
+    # mixed-dtype residuals (e.g. FP64 `b`) must take the exact reference path (#933).
+    if a.shape != b.shape or a.dtype != b.dtype or a.device != b.device:
+        h = a + b
+        w_h = weight.to(dtype=h.dtype) if weight is not None else None
+        b_h = bias.to(dtype=h.dtype) if bias is not None else None
+        return F.gelu(F.group_norm(h, int(num_groups), w_h, b_h, float(eps)), approximate=gelu_approximate)
     gm = _gelu_mode_from_str(gelu_approximate)
     y, _, _, _ = _s19_gn_gelu_add2_fast_fwd_op(a, b, weight, bias, int(num_groups), float(eps), gm)
     return y
@@ -3610,7 +3617,7 @@ def patch_s19_2tap_vosloss_fast(
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     rep = S19TwoTapFastPatchReport()
     seen: set[int] = set()
@@ -3710,7 +3717,7 @@ def unpatch_s19_2tap_vosloss_fast(model: nn.Module) -> int:
     """Cleanly restore all `S19`-patched modules to their exact pre-`S19` methods and attributes."""
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     restored = 0
     seen: set[int] = set()

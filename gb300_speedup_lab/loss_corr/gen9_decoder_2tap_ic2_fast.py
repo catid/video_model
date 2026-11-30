@@ -4369,7 +4369,7 @@ def patch_gen9_decoder_2tap_ic2_fast(
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     rep = Gen9DecoderFastPatchReport()
     seen: set[int] = set()
@@ -4439,7 +4439,7 @@ def unpatch_gen9_decoder_2tap_ic2_fast(model: nn.Module) -> int:
     """Cleanly restore original `forward` methods on all Gen 9 decoder-patched modules."""
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     restored = 0
     seen: set[int] = set()

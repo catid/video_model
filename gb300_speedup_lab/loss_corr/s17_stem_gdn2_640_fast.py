@@ -2680,7 +2680,7 @@ def patch_s17_stem_gdn2_640_fast(
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     rep = S17StemGdn2640PatchReport()
     seen: set[int] = set()
@@ -2755,7 +2755,7 @@ def unpatch_s17_stem_gdn2_640_fast(model: nn.Module) -> int:
     """Cleanly restore all `S17`-patched `ConvGNAct`, `ConvNeXtBlock2D`, `nn.GroupNorm`, and `HyenaND3D` modules."""
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     restored = 0
     seen: set[int] = set()

@@ -2096,7 +2096,7 @@ def patch_hyena_640_wave10(model: nn.Module) -> Hyena640Wave10PatchReport:
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     rep = Hyena640Wave10PatchReport()
     seen: set[int] = set()
@@ -2141,7 +2141,7 @@ def unpatch_hyena_640_wave10(model: nn.Module) -> int:
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     restored = 0
     seen: set[int] = set()

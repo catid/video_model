@@ -3179,6 +3179,10 @@ def _q2_mf_bank_forward(
         "mid_mask_logits": mid_mask_logits.unsqueeze(2),
         "p_mid": p_mid,
         "conf": conf,
+        # `a077ac9` contract: `MidTrunkDualCorrBlockV3` consumes these for `occ_logit_mid` (GDN2 occ-freeze)
+        # and `dist_margin` / `salience_map` (OccHead-v2, AsymKV-TopK).
+        "conf_logits": conf_logits,
+        "fg_bg_margin": dense_mf[..., self.c_mf + 2],
     }
 
 
@@ -3338,31 +3342,38 @@ def _q2_mid_corr_block_v3_forward(
     mid_mask_logits: torch.Tensor | None = None
     p_mid: torch.Tensor | None = None
     conf: torch.Tensor | None = None
+    occ_logit_mid: torch.Tensor | None = None
+    fg_bg_margin: torch.Tensor | None = None
     if self.mf_bank is not None:
         mf_out = self.mf_bank(x_norm, phi_mid_n, prompt_mask, occ_stats_in=occ_stats_in)
         feats.append(mf_out["dense"])
         mid_mask_logits = mf_out["mid_mask_logits"]
         p_mid = mf_out["p_mid"]
         conf = mf_out["conf"]
+        occ_logit_mid = mf_out.get("conf_logits")
+        fg_bg_margin = mf_out.get("fg_bg_margin")
+
+    # `a077ac9` contract (mirrors upstream `MidTrunkDualCorrBlockV3.forward`): `p_mid` / `conf` fallbacks are
+    # computed whenever the bank is absent (needed by `obj_dist_q8` + `salience_map`, not only `motion_gate`).
+    if p_mid is None:
+        Hp, Wp = x.shape[2], x.shape[3]
+        m0_area = _dual_area_max_prompt(prompt_mask, Hp, Wp)[:, 0].float()
+        pw0 = cv["p_warp"][..., 0].float()
+        p_mid = (
+            torch.cat([m0_area.unsqueeze(1), pw0[:, 1:]], dim=1)
+            if x.shape[1] > 1
+            else m0_area.unsqueeze(1)
+        )
+    if conf is None:
+        pw_max = cv["p_warp"][..., 1].float().flatten(-2).max(dim=-1).values.clamp(0.0, 1.0)
+        conf = (
+            torch.cat([torch.ones_like(pw_max[:, :1]), pw_max[:, 1:]], dim=1)
+            if x.shape[1] > 1
+            else torch.ones_like(pw_max)
+        )
 
     log_g: torch.Tensor | None = None
     if self.motion_gate is not None:
-        if p_mid is None:
-            Hp, Wp = x.shape[2], x.shape[3]
-            m0_area = _dual_area_max_prompt(prompt_mask, Hp, Wp)[:, 0].float()
-            pw0 = cv["p_warp"][..., 0].float()
-            p_mid = (
-                torch.cat([m0_area.unsqueeze(1), pw0[:, 1:]], dim=1)
-                if x.shape[1] > 1
-                else m0_area.unsqueeze(1)
-            )
-        if conf is None:
-            pw_max = cv["p_warp"][..., 1].float().flatten(-2).max(dim=-1).values.clamp(0.0, 1.0)
-            conf = (
-                torch.cat([torch.ones_like(pw_max[:, :1]), pw_max[:, 1:]], dim=1)
-                if x.shape[1] > 1
-                else torch.ones_like(pw_max)
-            )
         mot_feats, log_g = self.motion_gate(p_mid, conf)
         feats.append(mot_feats)
 
@@ -3371,6 +3382,20 @@ def _q2_mid_corr_block_v3_forward(
     else:
         normed = triton_concat_rmsnorm(feats, self.mid_out_norm.weight, eps=float(self.mid_out_norm.eps))
     delta_x = torch.tanh(self.gamma_mid.to(dtype=x.dtype)) * self.mid_proj_back(normed)
+
+    dist_margin: torch.Tensor | None = fg_bg_margin
+    obj_dist_q8 = getattr(self, "obj_dist_q8", None)
+    if obj_dist_q8 is not None:
+        delta_q8, q8_margin_map = obj_dist_q8(x_norm, prompt_mask, p_mid, conf)
+        delta_x = delta_x + delta_q8
+        dist_margin = q8_margin_map if dist_margin is None else (dist_margin.float() + q8_margin_map)
+
+    # Detached `[B, T, Hp, Wp]` salience map for deep AsymKV-TopK blocks.
+    if dist_margin is not None:
+        salience_map = p_mid.detach().float() + 0.5 * torch.sigmoid(dist_margin.detach().float())
+    else:
+        salience_map = p_mid.detach().float()
+
     return {
         "delta_x": delta_x,
         "u_flow": cv["u_flow"],
@@ -3379,6 +3404,9 @@ def _q2_mid_corr_block_v3_forward(
         "mid_mask_logits": mid_mask_logits,
         "log_g": log_g,
         "conf": conf,
+        "occ_logit_mid": occ_logit_mid,
+        "salience_map": salience_map,
+        "dist_margin": dist_margin,
     }
 
 

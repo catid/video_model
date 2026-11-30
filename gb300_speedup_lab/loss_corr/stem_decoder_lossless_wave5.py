@@ -1467,7 +1467,7 @@ def patch_stem_decoder_lossless_wave5(
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     report = StemDecoderWave5PatchReport()
 

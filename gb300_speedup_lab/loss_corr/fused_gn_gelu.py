@@ -1005,7 +1005,7 @@ def patch_fused_groupnorm_stem_decoder(
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     report = FusedGroupNormPatchReport()
 

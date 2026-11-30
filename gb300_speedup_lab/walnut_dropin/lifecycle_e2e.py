@@ -2437,7 +2437,7 @@ def resize_vos_batch_hw(batch: Any, target_h: int, target_w: int) -> Any:
         ign_r = None
 
     present_r = (targets_r.sum(dim=(2, 3, 4)) > 0.5) & batch.valid_frame_mask
-    return VOSBatch(
+    out_b = VOSBatch(
         frames=frames_r,
         prompt_mask=prompt_r,
         target_masks=targets_r,
@@ -2448,6 +2448,14 @@ def resize_vos_batch_hw(batch: Any, target_h: int, target_w: int) -> Any:
         dataset_ids=batch.dataset_ids,
         is_pad=batch.is_pad,
     )
+    # `#724` distractor union (`(B, T, 1, H, W)`) must follow the resize, or the distractor loss silently
+    # turns off at every non-native resolution (#933).
+    dm = getattr(batch, "distractor_mask", None)
+    if dm is not None:
+        dm_r = F.interpolate(dm.reshape(b * t, 1, h, w).float(), size=(th, tw), mode="nearest")
+        dm_r = dm_r.reshape(b, t, 1, th, tw)
+        out_b.distractor_mask = (dm_r > 0.5 if dm.dtype == torch.bool else dm_r.to(dtype=dm.dtype)).contiguous()
+    return out_b
 
 
 def load_stratified_val_batches(

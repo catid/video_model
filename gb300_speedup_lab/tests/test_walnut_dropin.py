@@ -3349,3 +3349,72 @@ def test_gen9_s19_ddp_presets_2tap_devos_ic2_ptrbank_gpu(preset: str) -> None:
         del handle
         torch.cuda.empty_cache()
         gc.collect()
+
+
+@pytest.mark.parametrize("preset", ["s19_pure_lossless_ddp", "s19_pure_gen9_ddp"])
+def test_a077ac9_chimera_walnut_preset_parity_and_grad_presence_cpu(preset: str) -> None:
+    """`#919`: walnut Gen 9 presets on the post-`a077ac9` Chimera (`obj_dist_q8`, GDN2 occ-freeze, OccHead-v2,
+    AsymKV-TopK salience) must match `baseline` exactly on CPU with ZERO extra `grad=None` params (DDP-safe)."""
+    arch = "debug_corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_chimera"
+    torch.manual_seed(0)
+    h_base = build_walnut_training_stack(
+        preset="baseline", model_preset=arch, img_size=64, t_len=4, device="cpu", fp8_enabled=False
+    )
+    with torch.no_grad():
+        for p in h_base.raw_model.parameters():
+            if p.abs().max().item() == 0.0:  # un-zero zero-init projections so disconnected params are visible
+                p.normal_(0.0, 0.02)
+    h = build_walnut_training_stack(preset=preset, model_preset=arch, img_size=64, t_len=4, device="cpu", fp8_enabled=False)
+    h.raw_model.load_state_dict(h_base.raw_model.state_dict())
+
+    frames = torch.randn(2, 4, 3, 64, 64)
+    prompt = (torch.rand(2, 1, 64, 64) > 0.7).float()
+    o_base = h_base.raw_model(frames, prompt, return_aux=True)
+    o = h.raw_model(frames, prompt, return_aux=True)
+    assert torch.allclose(o["mask_logits"], o_base["mask_logits"], atol=1e-5, rtol=0.0)
+    assert torch.allclose(o["occ_logits"], o_base["occ_logits"], atol=1e-5, rtol=0.0)
+
+    (o_base["mask_logits"].sum() + o_base["occ_logits"].sum()).backward()
+    (o["mask_logits"].sum() + o["occ_logits"].sum()).backward()
+    base_params = dict(h_base.raw_model.named_parameters())
+    extra_none = sorted(
+        n for n, p in h.raw_model.named_parameters()
+        if p.requires_grad and p.grad is None and base_params[n].grad is not None
+    )
+    assert extra_none == [], f"{preset}: params disconnected vs baseline: {extra_none[:8]}"
+    q8 = [n for n in base_params if n.startswith("mid_corr_block.obj_dist_q8.")]
+    assert q8 and all(dict(h.raw_model.named_parameters())[n].grad is not None for n in q8)
+    for n, p in h.raw_model.named_parameters():
+        g0, g1 = base_params[n].grad, p.grad
+        if g0 is None or g1 is None:
+            continue
+        tol = 1e-5 + 1e-3 * float(g0.abs().max())
+        assert float((g0 - g1).abs().max()) <= tol, f"{preset}: grad mismatch on {n}"
+
+
+def test_resize_vos_batch_keeps_distractor_mask_cpu() -> None:
+    """`#933`: `resize_vos_batch_hw` must resize `distractor_mask` (not silently drop it)."""
+    from second_opt.vos.data import VOSBatch
+
+    B, T, H, W = 2, 3, 32, 48
+    tgt = torch.zeros((B, T, 1, H, W))
+    tgt[:, :, :, 8:20, 8:24] = 1.0
+    dist = torch.zeros((B, T, 1, H, W), dtype=torch.bool)
+    dist[:, :, :, 20:30, 30:44] = True
+    batch = VOSBatch(
+        frames=torch.randn(B, T, 3, H, W),
+        prompt_mask=tgt[:, 0].clone(),
+        target_masks=tgt,
+        valid_frame_mask=torch.ones(B, T, dtype=torch.bool),
+        present_mask=torch.ones(B, T, dtype=torch.bool),
+        ignore_pixel_mask=None,
+        sample_weights=torch.ones(B),
+        dataset_ids=torch.zeros(B, dtype=torch.int64),
+        is_pad=torch.zeros(B, dtype=torch.bool),
+        distractor_mask=dist,
+    )
+    r = resize_vos_batch_hw(batch, 16, 24)
+    assert r.distractor_mask is not None
+    assert r.distractor_mask.shape == (B, T, 1, 16, 24) and r.distractor_mask.dtype == torch.bool
+    assert torch.equal(r.distractor_mask, dist[..., ::2, ::2])
+    assert resize_vos_batch_hw(batch, H, W) is batch

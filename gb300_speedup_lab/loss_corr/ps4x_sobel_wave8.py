@@ -1055,7 +1055,7 @@ def patch_ps4x_sobel_wave8(
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     report = PS4xSobelWave8PatchReport()
     seen_ids: set[int] = set()

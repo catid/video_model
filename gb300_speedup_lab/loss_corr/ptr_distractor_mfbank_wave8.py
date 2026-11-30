@@ -2172,7 +2172,7 @@ def patch_ptr_distractor_mfbank_wave8(
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     report = PtrDistractorWave8PatchReport()
     seen_ids: set[int] = set()
@@ -2218,7 +2218,7 @@ def unpatch_ptr_distractor_mfbank_wave8(model: nn.Module) -> int:
     """Cleanly restore both native-patched and residual-attached `SelfBootstrappedMultiFrameBank`s."""
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
     restored = 0
     seen: set[int] = set()
     for mod in raw.modules():

@@ -296,3 +296,96 @@ def test_hr64_mixer_and_ffrp_forward_new_kwargs_only_when_set() -> None:
     assert bus["topk_calls"] == calls_before
     bus["topk_idx"], bus["topk_thw"] = None, None
     assert hr.unpatch_model_hr64_ridgelda_asymtopk_gen9(model) is True
+
+
+# -----------------------------------------------------------------------------
+# 6. `#919`: Q2 `MidTrunkDualCorrBlockV3` / MF-bank forwards honor the `a077ac9` output contract.
+# -----------------------------------------------------------------------------
+
+
+def test_q2_mid_corr_v3_a077ac9_contract_chimera_cpu() -> None:
+    import copy
+
+    from second_opt.vos.models import build_vos_model
+
+    from gb300_speedup_lab.gen7b_kernels.mfbank_corr_q2_wave7 import patch_mfbank_corr_q2_wave7
+
+    torch.manual_seed(0)
+    m_ref = build_vos_model(
+        "debug_corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_chimera",
+        t_len=4, img_size=64, hyena_backend="pytorch", grad_checkpoint=False,
+    )
+    with torch.no_grad():
+        for p in m_ref.parameters():
+            if p.abs().max().item() == 0.0:
+                p.normal_(0.0, 0.02)
+    m_q2 = copy.deepcopy(m_ref)
+    rep = patch_mfbank_corr_q2_wave7(m_q2, patch_mf_bank=True, compile_corr_in=False, compile_mid_corr=False)
+    assert rep.patched_mid_corr_v3 == 1 and rep.patched_mf_bank == 1
+
+    prompt = (torch.rand(2, 1, 64, 64) > 0.7).float()
+    x_mid = torch.randn(2, 4, 4, 4, 64)
+    ref = m_ref.mid_corr_block(x_mid, prompt)
+    out = m_q2.mid_corr_block(x_mid, prompt)
+    assert set(out) == set(ref)
+    for k in ("delta_x", "occ_logit_mid", "salience_map", "dist_margin", "conf"):
+        assert ref[k] is not None and out[k] is not None, k
+        assert torch.allclose(out[k].float(), ref[k].float(), atol=1e-5, rtol=0.0), k
+
+
+# -----------------------------------------------------------------------------
+# 7. `#933`: DDP-style wrappers (`.module` without `._orig_mod`) + S19 add2 broadcast/dtype guard.
+# -----------------------------------------------------------------------------
+
+
+class _DDPLike(nn.Module):
+    """Mimics `DistributedDataParallel`: exposes `.module` and has NO `._orig_mod` attribute."""
+
+    def __init__(self, mod: nn.Module) -> None:
+        super().__init__()
+        self.module = mod
+
+
+def test_patchers_unwrap_ddp_like_wrappers_cpu() -> None:
+    from second_opt.vos.models import build_vos_model
+
+    from gb300_speedup_lab.loss_corr import s17_stem_gdn2_640_fast as s17
+    from gb300_speedup_lab.loss_corr import s19_2tap_vosloss_fast as s19
+
+    with torch.device("meta"):
+        model = build_vos_model(
+            "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8",
+            use_ptr_dist_bank=True, ptr_dist_k_fg=4, ptr_dist_k_neg=4,
+        )
+    wrapped = _DDPLike(model)
+    assert not hasattr(wrapped, "_orig_mod")
+    rep19 = s19.patch_s19_2tap_vosloss_fast(wrapped)
+    assert rep19.patched_groupnorms > 0 and rep19.patched_patch_embed == 1
+    assert s19.unpatch_s19_2tap_vosloss_fast(wrapped) > 0
+    rep17 = s17.patch_s17_stem_gdn2_640_fast(wrapped)
+    assert int(rep17.patched_groupnorms) > 0
+    s17.unpatch_s17_stem_gdn2_640_fast(wrapped)
+    rep_g9 = g9.patch_gen9_decoder_2tap_ic2_fast(wrapped)
+    assert rep_g9.patched_fpn_decoder == 1
+    assert g9.unpatch_gen9_decoder_2tap_ic2_fast(wrapped) > 0
+    rep_w5 = w5.patch_stem_decoder_lossless_wave5(wrapped)
+    assert rep_w5.patched_decoders_interp + rep_w5.patched_sobel_edges_bf16 + rep_w5.patched_stems_p4 >= 1
+    rep_w6 = w6.patch_ic2_devos_fast_wave6(wrapped, apply_fused_gn_gelu=False)
+    assert rep_w6.patched_iter_corr_2pass + rep_w6.patched_devos_skip >= 1
+
+
+def test_s19_add2_gn_gelu_broadcast_and_dtype_mismatch_take_reference_path() -> None:
+    import torch.nn.functional as F
+
+    from gb300_speedup_lab.loss_corr.s19_2tap_vosloss_fast import s19_fused_add2_groupnorm_gelu
+
+    torch.manual_seed(0)
+    a = torch.randn(1, 32, 2, 2, dtype=torch.float32)
+    w = torch.randn(32)
+    bias = torch.randn(32)
+    for b in (torch.randn(1, 32, 1, 1), torch.randn(1, 32, 2, 2, dtype=torch.float64)):
+        y = s19_fused_add2_groupnorm_gelu(a, b, w, bias, num_groups=8, eps=1e-5)
+        h = a + b
+        ref = F.gelu(F.group_norm(h, 8, w.to(h.dtype), bias.to(h.dtype), 1e-5))
+        assert y.dtype == ref.dtype and y.shape == ref.shape
+        assert torch.allclose(y, ref, atol=0.0, rtol=0.0)

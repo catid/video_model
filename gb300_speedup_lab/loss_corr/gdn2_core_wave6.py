@@ -1906,7 +1906,7 @@ def patch_gdn2_core_wave6(model: nn.Module) -> GDN2Wave6PatchReport:
     """
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     report = GDN2Wave6PatchReport()
     seen: set[int] = set()
