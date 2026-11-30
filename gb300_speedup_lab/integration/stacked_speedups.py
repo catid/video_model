@@ -783,10 +783,18 @@ def _apply_opt_wave6_fused_step(ctx: SpeedupContext) -> None:
 def _apply_late_tail_swa(ctx: SpeedupContext) -> None:
     import torch
 
-    from gb300_speedup_lab.opt_ema.opt_wave2 import build_late_tail_swa
+    from gb300_speedup_lab.opt_ema.opt_wave2 import LateTailSWA, build_late_tail_swa
+
+    old = ctx.ema
+    if isinstance(old, LateTailSWA):
+        ctx.meta["late_tail_swa"] = {
+            "preset": getattr(old, "preset", "swa_90"),
+            "total_steps": int(getattr(old, "total_steps", 5000)),
+            "reused": True,
+        }
+        return
 
     # Release baseline 3x FP32 EMA shadows before installing lazy BF16 Late-Tail SWA (-4.43 GiB!)
-    old = ctx.ema
     ctx.ema = None
     del old
     if torch.cuda.is_available():
@@ -809,13 +817,21 @@ def _apply_fused_zclip(ctx: SpeedupContext) -> None:
     )
 
     old = ctx.zclip
+    if isinstance(old, FusedGPUZClip) and not bool(getattr(old, "apply_scale", True)):
+        attach_clip_scale_to_optimizer(ctx.optimizer, old)
+        ctx.meta["fused_zclip"] = {"apply_scale": False, "pass1_fused": True, "reused": True}
+        return
+
     dev = getattr(old, "device", None) or next(ctx.model.parameters()).device
     zclip = FusedGPUZClip(
         dev,
         zmax=float(getattr(old, "zmax", 2.5)),
         alpha=float(getattr(old, "alpha", 0.97)),
         max_norm=float(getattr(old, "max_norm", 5.0)),
+        min_norm=float(getattr(old, "min_norm", 0.5)),
+        warmup_steps=int(getattr(old, "warmup_steps", 20)),
         apply_scale=False,
+        guard_nonfinite=bool(getattr(old, "guard_nonfinite", False)),
     )
     attach_clip_scale_to_optimizer(ctx.optimizer, zclip)
     ctx.zclip = zclip
@@ -835,6 +851,15 @@ def _apply_batched_sharded_ema(ctx: SpeedupContext) -> None:
     from gb300_speedup_lab.opt_ema.batched_sharded_ema import ShardedPowerModelEMA
 
     old = ctx.ema
+    if isinstance(old, ShardedPowerModelEMA):
+        ctx.meta["batched_sharded_ema"] = {
+            "sigmas": list(getattr(old, "sigmas", [0.025, 0.060, 0.105])),
+            "update_every": int(getattr(old, "update_every", 1)),
+            "sharded": bool(getattr(old, "shard_ema", True)),
+            "reused": True,
+        }
+        return
+
     sigmas = list(getattr(old, "sigmas", [0.025, 0.060, 0.105]))
     update_every = int(getattr(old, "update_every", 1))
     # Release baseline EMA shadow tensors before allocating batched shadows
