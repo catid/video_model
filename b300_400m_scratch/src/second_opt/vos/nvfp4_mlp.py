@@ -251,6 +251,84 @@ def is_nvfp4_available(device: torch.device | None = None) -> bool:
     return _is_blackwell_cuda(dev) and hasattr(torch, "float4_e2m1fn_x2")
 
 
+_ENABLE_FAST_TRITON_LAUNCH: bool = True
+_TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any]] = {}
+
+
+def _has_triton_hooks() -> bool:
+    """True iff Triton runtime debug/interpret mode or any launch enter/exit hook is installed."""
+    if not _HAS_TRITON or triton is None:
+        return True
+    knobs = getattr(triton, "knobs", None)
+    rt = getattr(knobs, "runtime", None) if knobs is not None else None
+    if rt is None:
+        return True
+    if getattr(rt, "debug", False) or getattr(rt, "interpret", False):
+        return True
+    eh = getattr(rt, "launch_enter_hook", None)
+    if eh is not None and bool(getattr(eh, "calls", True)):
+        return True
+    xh = getattr(rt, "launch_exit_hook", None)
+    if xh is not None and bool(getattr(xh, "calls", True)):
+        return True
+    return False
+
+
+def _int_spec_tag(v: int) -> int:
+    """Exact match to Triton 3.9 `native_specialize_impl`: `1` -> constexpr, `% 16 == 0` -> `'D'`, else `''`."""
+    return 1 if v == 1 else (2 if (v % 16 == 0) else 0)
+
+
+def _ptr_align_mask(*tensors: torch.Tensor) -> int:
+    """Bitmask of 16-byte pointer alignments matching Triton 3.9 tensor divisibility specialization."""
+    mask = 0
+    for i, t in enumerate(tensors):
+        if (t.data_ptr() & 15) == 0:
+            mask |= 1 << i
+    return mask
+
+
+def _fast_triton_launch(
+    jit_fn: Any,
+    cache_key: Any,
+    grid: tuple[int, ...],
+    runtime_args: tuple[Any, ...],
+    constexpr_kwargs: dict[str, Any],
+    device: torch.device,
+) -> None:
+    """Zero-binder Triton C-launcher fast path with automatic standard Triton launch fallback."""
+    if _ENABLE_FAST_TRITON_LAUNCH and (not torch.compiler.is_compiling()) and (not _has_triton_hooks()):
+        entry = _TRITON_CK_CACHE.get(cache_key)
+        if entry is not None:
+            run_fn, fn_handle, packed_meta = entry
+            g0 = grid[0]
+            g1 = grid[1] if len(grid) > 1 else 1
+            g2 = grid[2] if len(grid) > 2 else 1
+            run_fn(
+                g0,
+                g1,
+                g2,
+                torch.cuda.current_stream(device).cuda_stream,
+                fn_handle,
+                packed_meta,
+                None,
+                None,
+                None,
+                *runtime_args,
+            )
+            return
+        ck = jit_fn[grid](*runtime_args, **constexpr_kwargs)
+        if (
+            ck is not None
+            and hasattr(ck, "run")
+            and hasattr(ck, "function")
+            and hasattr(ck, "packed_metadata")
+        ):
+            _TRITON_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata)
+        return
+    jit_fn[grid](*runtime_args, **constexpr_kwargs)
+
+
 def get_rht16_matrix(device: torch.device) -> torch.Tensor:
     """Return cached exact orthogonal `16x16` RHT matrix `Q = diag(s) @ H_16` (`Q @ Q^T == I_16`)."""
     key = (device.type, device.index)
@@ -1266,7 +1344,7 @@ def _launch_single_load_cuda(
     q_col_u16 = q_col_u8.view(torch.uint16) if need_col else q_row_u8.view(torch.uint16)
     s_col_u32 = s_col_u8.view(-1).view(torch.uint32) if need_col else s_row_u8.view(-1).view(torch.uint32)
 
-    _nvfp4_single_load_128x128_kernel[(num_r_tiles, num_c_tiles)](
+    sl_args = (
         xc,
         dac,
         q64_mat,
@@ -1284,15 +1362,49 @@ def _launch_single_load_cuda(
         num_r_atoms,
         int(sr_seed) & 0x7FFFFFFF,
         float(scale_mult),
-        FUSE_MODE=int(fuse_mode),
-        USE_RHT=bool(use_rht),
-        USE_SR=bool(use_sr),
-        USE_PTX=use_ptx,
-        NEED_ROW=bool(need_row),
-        NEED_COL=bool(need_col),
-        TRACK_NEXT_AMAX=bool(track_next_amax),
-        IS_DELAYED=bool(is_delayed),
-        num_warps=nw,
+    )
+    sl_kw = {
+        "FUSE_MODE": int(fuse_mode),
+        "USE_RHT": bool(use_rht),
+        "USE_SR": bool(use_sr),
+        "USE_PTX": use_ptx,
+        "NEED_ROW": bool(need_row),
+        "NEED_COL": bool(need_col),
+        "TRACK_NEXT_AMAX": bool(track_next_amax),
+        "IS_DELAYED": bool(is_delayed),
+        "num_warps": nw,
+    }
+    sl_key = (
+        "mlp_sl",
+        xc.device.index,
+        xc.dtype,
+        dac.dtype,
+        q64_mat.dtype,
+        _ptr_align_mask(
+            xc, dac, q64_mat, amax_i32_ptr, next_amax_i32_ptr, s_global, q_row_u16, s_row_u32, q_col_u16, s_col_u32
+        ),
+        _int_spec_tag(R),
+        _int_spec_tag(R_pad),
+        _int_spec_tag(C),
+        _int_spec_tag(num_c_atoms),
+        _int_spec_tag(num_r_atoms),
+        int(fuse_mode),
+        bool(use_rht),
+        bool(use_sr),
+        use_ptx,
+        bool(need_row),
+        bool(need_col),
+        bool(track_next_amax),
+        bool(is_delayed),
+        nw,
+    )
+    _fast_triton_launch(
+        _nvfp4_single_load_128x128_kernel,
+        sl_key,
+        (num_r_tiles, num_c_tiles),
+        sl_args,
+        sl_kw,
+        xc.device,
     )
     return (
         q_row_u8.view(torch.float4_e2m1fn_x2) if need_row else torch.empty((0,), device=xc.device, dtype=torch.float4_e2m1fn_x2),
@@ -1347,11 +1459,13 @@ def _nvfp4_quant_dual_v1(
         N = R * C
         amax_i32 = torch.zeros((1,), device=xc.device, dtype=torch.int32)
         n_amax_progs = min(max(1, _ceil_div(N, 8192)), 592)
-        _nvfp4_fused_amax_kernel[(n_amax_progs,)](
-            xc, dac, amax_i32, N,
-            FUSE_MODE=int(fuse_mode),
-            BLOCK=8192,
-            num_warps=8,
+        _fast_triton_launch(
+            _nvfp4_fused_amax_kernel,
+            ("mlp_amax", xc.device.index, xc.dtype, dac.dtype, _ptr_align_mask(xc, dac, amax_i32), _int_spec_tag(N), int(fuse_mode)),
+            (n_amax_progs,),
+            (xc, dac, amax_i32, N),
+            {"FUSE_MODE": int(fuse_mode), "BLOCK": 8192, "num_warps": 8},
+            xc.device,
         )
         scale_mult = (2.5 if use_rht else 1.0) / NVFP4_MAX_PRODUCT
         return _launch_single_load_cuda(
@@ -1430,7 +1544,14 @@ def _nvfp4_rotate_amax_ring_v1(amax_ring: torch.Tensor) -> None:
         raise ValueError("amax_ring must be contiguous")
     n_sites = int(amax_ring.shape[0])
     if _HAS_TRITON and amax_ring.is_cuda and (n_sites & (n_sites - 1) == 0) and n_sites > 0:
-        _rotate_amax_ring_kernel[(1,)](amax_ring, N_SITES=n_sites, num_warps=1)
+        _fast_triton_launch(
+            _rotate_amax_ring_kernel,
+            ("mlp_rot", amax_ring.device.index, (amax_ring.data_ptr() & 15) == 0, n_sites),
+            (1,),
+            (amax_ring,),
+            {"N_SITES": n_sites, "num_warps": 1},
+            amax_ring.device,
+        )
         return
 
     # Pure PyTorch fallback (CPU or non-power-of-2 N_SITES)
@@ -1522,11 +1643,13 @@ def _nvfp4_single_load_delayed_v1(
             N = R * C
             amax_i32 = torch.zeros((1,), device=xc.device, dtype=torch.int32)
             n_amax_progs = min(max(1, _ceil_div(N, 8192)), 592)
-            _nvfp4_fused_amax_kernel[(n_amax_progs,)](
-                xc, dac, amax_i32, N,
-                FUSE_MODE=int(fuse_mode),
-                BLOCK=8192,
-                num_warps=8,
+            _fast_triton_launch(
+                _nvfp4_fused_amax_kernel,
+                ("mlp_amax", xc.device.index, xc.dtype, dac.dtype, _ptr_align_mask(xc, dac, amax_i32), _int_spec_tag(N), int(fuse_mode)),
+                (n_amax_progs,),
+                (xc, dac, amax_i32, N),
+                {"FUSE_MODE": int(fuse_mode), "BLOCK": 8192, "num_warps": 8},
+                xc.device,
             )
             scale_mult = (2.5 if use_rht else 1.0) / NVFP4_MAX_PRODUCT
             if not force_exact_amax:
@@ -1669,29 +1792,64 @@ def _fused_rmsnorm_nvfp4_quant_v1(
         q64_mat = get_rht64_block_diag_bf16(xc.device) if use_rht else xc
         use_ptx = _is_blackwell_cuda(xc.device)
         grid = (num_r_tiles * 2,)
-        _fused_rmsnorm_nvfp4_dual_kernel[grid](
+        x_sum_arg = x_sum_out if store_x_sum else xc
+        rstd_arg = rstd_out if store_rstd else s_global_row
+        q_row_arg = q_row_u8 if need_row else q_col_u8
+        s_row_arg = s_row_u8.view(-1) if need_row else s_col_u8.view(-1)
+        q_col_arg = q_col_u8 if need_col else q_row_u8
+        s_col_arg = s_col_u8.view(-1) if need_col else s_row_u8.view(-1)
+        rn_args = (
             xc, rc, wc, q64_mat,
-            x_sum_out if store_x_sum else xc,
-            rstd_out if store_rstd else s_global_row,
+            x_sum_arg,
+            rstd_arg,
             s_global_row,
             s_global_col,
-            q_row_u8 if need_row else q_col_u8,
-            s_row_u8.view(-1) if need_row else s_col_u8.view(-1),
-            q_col_u8 if need_col else q_row_u8,
-            s_col_u8.view(-1) if need_col else s_row_u8.view(-1),
+            q_row_arg,
+            s_row_arg,
+            q_col_arg,
+            s_col_arg,
             R, R_pad, num_c_atoms, num_r_atoms,
-            eps=float(eps),
-            D=D,
-            SQRT_D_OVER_MAX=math.sqrt(float(D)) / NVFP4_MAX_PRODUCT,
-            HAS_RESIDUAL=bool(has_residual),
-            STORE_X_SUM=bool(store_x_sum),
-            STORE_RSTD=bool(store_rstd),
-            USE_RHT=bool(use_rht),
-            USE_PTX=use_ptx,
-            NEED_ROW=bool(need_row),
-            NEED_COL=bool(need_col),
-            num_warps=8,
         )
+        rn_kw = {
+            "eps": float(eps),
+            "D": D,
+            "SQRT_D_OVER_MAX": math.sqrt(float(D)) / NVFP4_MAX_PRODUCT,
+            "HAS_RESIDUAL": bool(has_residual),
+            "STORE_X_SUM": bool(store_x_sum),
+            "STORE_RSTD": bool(store_rstd),
+            "USE_RHT": bool(use_rht),
+            "USE_PTX": use_ptx,
+            "NEED_ROW": bool(need_row),
+            "NEED_COL": bool(need_col),
+            "num_warps": 8,
+        }
+        rn_key = (
+            "mlp_rn_dual",
+            xc.device.index,
+            xc.dtype,
+            rc.dtype,
+            wc.dtype,
+            q64_mat.dtype,
+            x_sum_arg.dtype,
+            rstd_arg.dtype,
+            _ptr_align_mask(
+                xc, rc, wc, q64_mat, x_sum_arg, rstd_arg, s_global_row, s_global_col, q_row_arg, s_row_arg, q_col_arg, s_col_arg
+            ),
+            _int_spec_tag(R),
+            _int_spec_tag(R_pad),
+            _int_spec_tag(num_c_atoms),
+            _int_spec_tag(num_r_atoms),
+            float(eps),
+            D,
+            bool(has_residual),
+            bool(store_x_sum),
+            bool(store_rstd),
+            bool(use_rht),
+            use_ptx,
+            bool(need_row),
+            bool(need_col),
+        )
+        _fast_triton_launch(_fused_rmsnorm_nvfp4_dual_kernel, rn_key, grid, rn_args, rn_kw, xc.device)
         return (
             x_sum_out,
             rstd_out,
@@ -1831,18 +1989,34 @@ def _fused_rmsnorm_nvfp4_w6_v1(
     block_d = triton.next_power_of_2(D)
     block_r = 2 if block_d >= 4096 else 4
     nw_s1 = 8 if block_d >= 2048 else 4
-    _add_rmsnorm_stats_kernel[(_ceil_div(R, block_r),)](
-        xc, rc, wc, x_sum_buf, rstd_buf, s_global_row, s_global_col,
-        R,
-        eps=float(eps),
-        D=D,
-        BLOCK_R=block_r,
-        BLOCK_D=block_d,
-        SQRT_D_OVER_MAX=math.sqrt(float(D)) / NVFP4_MAX_PRODUCT,
-        HAS_RESIDUAL=bool(has_residual),
-        USE_RHT=bool(use_rht),
-        num_warps=nw_s1,
+    s1_args = (xc, rc, wc, x_sum_buf, rstd_buf, s_global_row, s_global_col, R)
+    s1_kw = {
+        "eps": float(eps),
+        "D": D,
+        "BLOCK_R": block_r,
+        "BLOCK_D": block_d,
+        "SQRT_D_OVER_MAX": math.sqrt(float(D)) / NVFP4_MAX_PRODUCT,
+        "HAS_RESIDUAL": bool(has_residual),
+        "USE_RHT": bool(use_rht),
+        "num_warps": nw_s1,
+    }
+    s1_key = (
+        "mlp_rn_s1",
+        xc.device.index,
+        xc.dtype,
+        rc.dtype,
+        wc.dtype,
+        _ptr_align_mask(xc, rc, wc, x_sum_buf, rstd_buf, s_global_row, s_global_col),
+        _int_spec_tag(R),
+        float(eps),
+        D,
+        block_r,
+        block_d,
+        bool(has_residual),
+        bool(use_rht),
+        nw_s1,
     )
+    _fast_triton_launch(_add_rmsnorm_stats_kernel, s1_key, (_ceil_div(R, block_r),), s1_args, s1_kw, xc.device)
 
     # Stage 2: L2-hot 128x128 single-load tcgen05 Q64 RHT + coalesced uint32 SWIZZLE_32_4_4 scale stores!
     if need_row:
@@ -1866,15 +2040,37 @@ def _fused_rmsnorm_nvfp4_w6_v1(
     q_col_u16 = q_col_u8.view(torch.uint16) if need_col else q_row_u8.view(torch.uint16)
     s_col_u32 = s_col_u8.view(-1).view(torch.uint32) if need_col else s_row_u8.view(-1).view(torch.uint32)
 
-    _rmsnorm_nvfp4_single_load_128x128_kernel[(num_r_tiles, num_c_tiles)](
+    s2_args = (
         x_sum_buf, rstd_buf, wc, q64_mat, s_global_row, s_global_col,
         q_row_u16, s_row_u32, q_col_u16, s_col_u32,
         R, R_pad, D, num_c_atoms, num_r_atoms,
-        USE_RHT=bool(use_rht),
-        USE_PTX=use_ptx,
-        NEED_ROW=bool(need_row),
-        NEED_COL=bool(need_col),
-        num_warps=4,
+    )
+    s2_kw = {
+        "USE_RHT": bool(use_rht),
+        "USE_PTX": use_ptx,
+        "NEED_ROW": bool(need_row),
+        "NEED_COL": bool(need_col),
+        "num_warps": 4,
+    }
+    s2_key = (
+        "mlp_rn_s2",
+        xc.device.index,
+        x_sum_buf.dtype,
+        wc.dtype,
+        q64_mat.dtype,
+        _ptr_align_mask(x_sum_buf, rstd_buf, wc, q64_mat, s_global_row, s_global_col, q_row_u16, s_row_u32, q_col_u16, s_col_u32),
+        _int_spec_tag(R),
+        _int_spec_tag(R_pad),
+        _int_spec_tag(D),
+        _int_spec_tag(num_c_atoms),
+        _int_spec_tag(num_r_atoms),
+        bool(use_rht),
+        use_ptx,
+        bool(need_row),
+        bool(need_col),
+    )
+    _fast_triton_launch(
+        _rmsnorm_nvfp4_single_load_128x128_kernel, s2_key, (num_r_tiles, num_c_tiles), s2_args, s2_kw, xc.device
     )
     return (
         x_sum_buf if store_x_sum else torch.empty((0,), device=xc.device, dtype=target_dtype),
@@ -2059,7 +2255,7 @@ def _nvfp4_scaled_mm_fast(
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
     """Fast NVFP4 scaled_mm dispatching `torch._scaled_mm_v2` with pre-allocated recipe/swizzle int lists."""
-    if _HAS_SCALED_MM_V2:
+    if _HAS_SCALED_MM_V2 and not torch.compiler.is_compiling():
         return torch._scaled_mm_v2(
             a_fp4,
             b_fp4_t,

@@ -30,6 +30,7 @@ from second_opt.vos.fp8_linear import (
     FP8_E4M3_MAX,
     FP8Linear,
     _ceil_div,
+    _mxfp8_scaled_mm_fast,
     _pad_up,
     _quantize_mxfp8_axis_pytorch,
     quantize_mxfp8_swizzled,
@@ -1483,34 +1484,24 @@ class _FusedReLU2MXFP8MLPFn(torch.autograd.Function):
         with torch.amp.autocast("cuda", enabled=False):
             x_row, sx_row, x_col_t, sx_col = quantize_mxfp8_swizzled(x_2d, False, bool(need_dw1))
             w1_row, sw1_row, w1_col_t, sw1_col = quantize_mxfp8_swizzled(w1, False, bool(need_dx))
-            h_pre_pad = F.scaled_mm(
+            h_pre_pad = _mxfp8_scaled_mm_fast(
                 x_row,
                 w1_row.t(),
                 sx_row,
-                F.ScalingType.BlockWise1x32,
                 sw1_row,
-                F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
-                swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
                 output_dtype=torch.bfloat16,
-                use_fast_accum=False,
             )
             h_pre = h_pre_pad.narrow(0, 0, M) if h_pre_pad.shape[0] != M else h_pre_pad
 
             a_row, sa_row, a_col_t, sa_col = _mxfp8_relu2_fwd_quant_v1(h_pre, bool(need_dw2))
             w2_row, sw2_row, w2_col_t, sw2_col = quantize_mxfp8_swizzled(w2, False, need_dh)
 
-            y = F.scaled_mm(
+            y = _mxfp8_scaled_mm_fast(
                 a_row,
                 w2_row.t(),
                 sa_row,
-                F.ScalingType.BlockWise1x32,
                 sw2_row,
-                F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
-                swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
                 output_dtype=torch.bfloat16,
-                use_fast_accum=False,
             )
             if y.shape[0] != M:
                 y = y.narrow(0, 0, M)
@@ -1565,50 +1556,35 @@ class _FusedReLU2MXFP8MLPFn(torch.autograd.Function):
 
             if need_dw2:
                 dw2_out_dtype = torch.float32 if ctx.w2_dtype == torch.float32 else torch.bfloat16
-                dw2 = F.scaled_mm(
+                dw2 = _mxfp8_scaled_mm_fast(
                     dy_col_t,
                     a_col_t.t(),
                     sdy_col,
-                    F.ScalingType.BlockWise1x32,
                     sa_col,
-                    F.ScalingType.BlockWise1x32,
-                    swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
-                    swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
                     output_dtype=dw2_out_dtype,
-                    use_fast_accum=False,
                 )
                 if dw2.dtype != ctx.w2_dtype:
                     dw2 = dw2.to(ctx.w2_dtype)
 
             if need_dh:
-                da_pad = F.scaled_mm(
+                da_pad = _mxfp8_scaled_mm_fast(
                     dy_row,
                     w2_col_t.t(),
                     sdy_row,
-                    F.ScalingType.BlockWise1x32,
                     sw2_col,
-                    F.ScalingType.BlockWise1x32,
-                    swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
-                    swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
                     output_dtype=torch.bfloat16,
-                    use_fast_accum=False,
                 )
                 da = da_pad.narrow(0, 0, M) if da_pad.shape[0] != M else da_pad
 
                 dh_row, sdh_row, dh_col_t, sdh_col = _mxfp8_relu2_bwd_quant_v1(h_pre, da, need_dw1)
 
                 if need_dx:
-                    dx = F.scaled_mm(
+                    dx = _mxfp8_scaled_mm_fast(
                         dh_row,
                         w1_col_t.t(),
                         sdh_row,
-                        F.ScalingType.BlockWise1x32,
                         sw1_col,
-                        F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
-                        swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
                         output_dtype=torch.bfloat16,
-                        use_fast_accum=False,
                     )
                     if dx.shape[0] != M:
                         dx = dx.narrow(0, 0, M)
@@ -1617,17 +1593,12 @@ class _FusedReLU2MXFP8MLPFn(torch.autograd.Function):
 
                 if need_dw1:
                     dw1_out_dtype = torch.float32 if ctx.w1_dtype == torch.float32 else torch.bfloat16
-                    dw1 = F.scaled_mm(
+                    dw1 = _mxfp8_scaled_mm_fast(
                         dh_col_t,
                         x_col_t.t(),
                         sdh_col,
-                        F.ScalingType.BlockWise1x32,
                         sx_col,
-                        F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
-                        swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
                         output_dtype=dw1_out_dtype,
-                        use_fast_accum=False,
                     )
                     if dw1.dtype != ctx.w1_dtype:
                         dw1 = dw1.to(ctx.w1_dtype)
@@ -1668,24 +1639,9 @@ class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
             wk_row, swk_row, wk_col_t, swk_col = quantize_mxfp8_swizzled(wk, False, need_dh)
             wv_row, swv_row, wv_col_t, swv_col = quantize_mxfp8_swizzled(wv, False, need_dh)
 
-            q = F.scaled_mm(
-                h_row, wq_row.t(), sh_row, F.ScalingType.BlockWise1x32,
-                swq_row, F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                output_dtype=torch.bfloat16, use_fast_accum=False,
-            )
-            k = F.scaled_mm(
-                h_row, wk_row.t(), sh_row, F.ScalingType.BlockWise1x32,
-                swk_row, F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                output_dtype=torch.bfloat16, use_fast_accum=False,
-            )
-            v = F.scaled_mm(
-                h_row, wv_row.t(), sh_row, F.ScalingType.BlockWise1x32,
-                swv_row, F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                output_dtype=torch.bfloat16, use_fast_accum=False,
-            )
+            q = _mxfp8_scaled_mm_fast(h_row, wq_row.t(), sh_row, swq_row, output_dtype=torch.bfloat16)
+            k = _mxfp8_scaled_mm_fast(h_row, wk_row.t(), sh_row, swk_row, output_dtype=torch.bfloat16)
+            v = _mxfp8_scaled_mm_fast(h_row, wv_row.t(), sh_row, swv_row, output_dtype=torch.bfloat16)
             if q.shape[0] != M:
                 q = q.narrow(0, 0, M)
                 k = k.narrow(0, 0, M)
@@ -1760,23 +1716,13 @@ class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
                 dqc = grad_q.contiguous()
                 dq_row, sdq_row, dq_col_t, sdq_col = quantize_mxfp8_swizzled(dqc, False, need_dwq)
                 if need_dh:
-                    dh_q = F.scaled_mm(
-                        dq_row, wq_col_t.t(), sdq_row, F.ScalingType.BlockWise1x32,
-                        swq_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=torch.bfloat16, use_fast_accum=False,
-                    )
+                    dh_q = _mxfp8_scaled_mm_fast(dq_row, wq_col_t.t(), sdq_row, swq_col, output_dtype=torch.bfloat16)
                     if dh_q.shape[0] != M:
                         dh_q = dh_q.narrow(0, 0, M)
                     dh_terms.append(dh_q)
                 if need_dwq:
                     out_dt = torch.float32 if ctx.wq_dtype == torch.float32 else torch.bfloat16
-                    dwq = F.scaled_mm(
-                        dq_col_t, h_col_t.t(), sdq_col, F.ScalingType.BlockWise1x32,
-                        sh_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=out_dt, use_fast_accum=False,
-                    )
+                    dwq = _mxfp8_scaled_mm_fast(dq_col_t, h_col_t.t(), sdq_col, sh_col, output_dtype=out_dt)
                     if dwq.dtype != ctx.wq_dtype:
                         dwq = dwq.to(ctx.wq_dtype)
 
@@ -1784,23 +1730,13 @@ class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
                 dkc = grad_k.contiguous()
                 dk_row, sdk_row, dk_col_t, sdk_col = quantize_mxfp8_swizzled(dkc, False, need_dwk)
                 if need_dh:
-                    dh_k = F.scaled_mm(
-                        dk_row, wk_col_t.t(), sdk_row, F.ScalingType.BlockWise1x32,
-                        swk_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=torch.bfloat16, use_fast_accum=False,
-                    )
+                    dh_k = _mxfp8_scaled_mm_fast(dk_row, wk_col_t.t(), sdk_row, swk_col, output_dtype=torch.bfloat16)
                     if dh_k.shape[0] != M:
                         dh_k = dh_k.narrow(0, 0, M)
                     dh_terms.append(dh_k)
                 if need_dwk:
                     out_dt = torch.float32 if ctx.wk_dtype == torch.float32 else torch.bfloat16
-                    dwk = F.scaled_mm(
-                        dk_col_t, h_col_t.t(), sdk_col, F.ScalingType.BlockWise1x32,
-                        sh_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=out_dt, use_fast_accum=False,
-                    )
+                    dwk = _mxfp8_scaled_mm_fast(dk_col_t, h_col_t.t(), sdk_col, sh_col, output_dtype=out_dt)
                     if dwk.dtype != ctx.wk_dtype:
                         dwk = dwk.to(ctx.wk_dtype)
 
@@ -1808,23 +1744,13 @@ class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
                 dvc = grad_v.contiguous()
                 dv_row, sdv_row, dv_col_t, sdv_col = quantize_mxfp8_swizzled(dvc, False, need_dwv)
                 if need_dh:
-                    dh_v = F.scaled_mm(
-                        dv_row, wv_col_t.t(), sdv_row, F.ScalingType.BlockWise1x32,
-                        swv_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=torch.bfloat16, use_fast_accum=False,
-                    )
+                    dh_v = _mxfp8_scaled_mm_fast(dv_row, wv_col_t.t(), sdv_row, swv_col, output_dtype=torch.bfloat16)
                     if dh_v.shape[0] != M:
                         dh_v = dh_v.narrow(0, 0, M)
                     dh_terms.append(dh_v)
                 if need_dwv:
                     out_dt = torch.float32 if ctx.wv_dtype == torch.float32 else torch.bfloat16
-                    dwv = F.scaled_mm(
-                        dv_col_t, h_col_t.t(), sdv_col, F.ScalingType.BlockWise1x32,
-                        sh_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=out_dt, use_fast_accum=False,
-                    )
+                    dwv = _mxfp8_scaled_mm_fast(dv_col_t, h_col_t.t(), sdv_col, sh_col, output_dtype=out_dt)
                     if dwv.dtype != ctx.wv_dtype:
                         dwv = dwv.to(ctx.wv_dtype)
 
@@ -1898,24 +1824,9 @@ class _FusedRMSNormAsymKVQKVMXFP8Fn(torch.autograd.Function):
             wk_row, swk_row, wk_col_t, swk_col = quantize_mxfp8_swizzled(wk, False, need_dh)
             wv_row, swv_row, wv_col_t, swv_col = quantize_mxfp8_swizzled(wv, False, need_dh)
 
-            q = F.scaled_mm(
-                h_row, wq_row.t(), sh_row, F.ScalingType.BlockWise1x32,
-                swq_row, F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                output_dtype=torch.bfloat16, use_fast_accum=False,
-            )
-            k = F.scaled_mm(
-                hkv_row, wk_row.t(), shkv_row, F.ScalingType.BlockWise1x32,
-                swk_row, F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                output_dtype=torch.bfloat16, use_fast_accum=False,
-            )
-            v = F.scaled_mm(
-                hkv_row, wv_row.t(), shkv_row, F.ScalingType.BlockWise1x32,
-                swv_row, F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                output_dtype=torch.bfloat16, use_fast_accum=False,
-            )
+            q = _mxfp8_scaled_mm_fast(h_row, wq_row.t(), sh_row, swq_row, output_dtype=torch.bfloat16)
+            k = _mxfp8_scaled_mm_fast(hkv_row, wk_row.t(), shkv_row, swk_row, output_dtype=torch.bfloat16)
+            v = _mxfp8_scaled_mm_fast(hkv_row, wv_row.t(), shkv_row, swv_row, output_dtype=torch.bfloat16)
             if q.shape[0] != M:
                 q = q.narrow(0, 0, M)
             if k.shape[0] != M_kv:
@@ -1992,22 +1903,12 @@ class _FusedRMSNormAsymKVQKVMXFP8Fn(torch.autograd.Function):
                 dqc = grad_q.contiguous()
                 dq_row, sdq_row, dq_col_t, sdq_col = quantize_mxfp8_swizzled(dqc, False, need_dwq)
                 if need_dh:
-                    dh_q = F.scaled_mm(
-                        dq_row, wq_col_t.t(), sdq_row, F.ScalingType.BlockWise1x32,
-                        swq_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=torch.bfloat16, use_fast_accum=False,
-                    )
+                    dh_q = _mxfp8_scaled_mm_fast(dq_row, wq_col_t.t(), sdq_row, swq_col, output_dtype=torch.bfloat16)
                     if dh_q.shape[0] != M:
                         dh_q = dh_q.narrow(0, 0, M)
                 if need_dwq:
                     out_dt = torch.float32 if ctx.wq_dtype == torch.float32 else torch.bfloat16
-                    dwq = F.scaled_mm(
-                        dq_col_t, h_col_t.t(), sdq_col, F.ScalingType.BlockWise1x32,
-                        sh_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=out_dt, use_fast_accum=False,
-                    )
+                    dwq = _mxfp8_scaled_mm_fast(dq_col_t, h_col_t.t(), sdq_col, sh_col, output_dtype=out_dt)
                     if dwq.dtype != ctx.wq_dtype:
                         dwq = dwq.to(ctx.wq_dtype)
 
@@ -2015,22 +1916,12 @@ class _FusedRMSNormAsymKVQKVMXFP8Fn(torch.autograd.Function):
                 dkc = grad_k.contiguous()
                 dk_row, sdk_row, dk_col_t, sdk_col = quantize_mxfp8_swizzled(dkc, False, need_dwk)
                 if need_dh:
-                    dh_kv_k = F.scaled_mm(
-                        dk_row, wk_col_t.t(), sdk_row, F.ScalingType.BlockWise1x32,
-                        swk_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=torch.bfloat16, use_fast_accum=False,
-                    )
+                    dh_kv_k = _mxfp8_scaled_mm_fast(dk_row, wk_col_t.t(), sdk_row, swk_col, output_dtype=torch.bfloat16)
                     if dh_kv_k.shape[0] != M_kv:
                         dh_kv_k = dh_kv_k.narrow(0, 0, M_kv)
                 if need_dwk:
                     out_dt = torch.float32 if ctx.wk_dtype == torch.float32 else torch.bfloat16
-                    dwk = F.scaled_mm(
-                        dk_col_t, hkv_col_t.t(), sdk_col, F.ScalingType.BlockWise1x32,
-                        shkv_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=out_dt, use_fast_accum=False,
-                    )
+                    dwk = _mxfp8_scaled_mm_fast(dk_col_t, hkv_col_t.t(), sdk_col, shkv_col, output_dtype=out_dt)
                     if dwk.dtype != ctx.wk_dtype:
                         dwk = dwk.to(ctx.wk_dtype)
 
@@ -2038,22 +1929,12 @@ class _FusedRMSNormAsymKVQKVMXFP8Fn(torch.autograd.Function):
                 dvc = grad_v.contiguous()
                 dv_row, sdv_row, dv_col_t, sdv_col = quantize_mxfp8_swizzled(dvc, False, need_dwv)
                 if need_dh:
-                    dh_kv_v = F.scaled_mm(
-                        dv_row, wv_col_t.t(), sdv_row, F.ScalingType.BlockWise1x32,
-                        swv_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=torch.bfloat16, use_fast_accum=False,
-                    )
+                    dh_kv_v = _mxfp8_scaled_mm_fast(dv_row, wv_col_t.t(), sdv_row, swv_col, output_dtype=torch.bfloat16)
                     if dh_kv_v.shape[0] != M_kv:
                         dh_kv_v = dh_kv_v.narrow(0, 0, M_kv)
                 if need_dwv:
                     out_dt = torch.float32 if ctx.wv_dtype == torch.float32 else torch.bfloat16
-                    dwv = F.scaled_mm(
-                        dv_col_t, hkv_col_t.t(), sdv_col, F.ScalingType.BlockWise1x32,
-                        shkv_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=out_dt, use_fast_accum=False,
-                    )
+                    dwv = _mxfp8_scaled_mm_fast(dv_col_t, hkv_col_t.t(), sdv_col, shkv_col, output_dtype=out_dt)
                     if dwv.dtype != ctx.wv_dtype:
                         dwv = dwv.to(ctx.wv_dtype)
 
@@ -2118,12 +1999,7 @@ class _FusedAddRMSNormLinearMXFP8Fn(torch.autograd.Function):
                 x_2d, res_2d, norm_w, float(eps), True, False, bool(need_dw1)
             )
             w1_row, sw1_row, w1_col_t, sw1_col = quantize_mxfp8_swizzled(w1, False, need_dh2)
-            out = F.scaled_mm(
-                h2_row, w1_row.t(), sh2_row, F.ScalingType.BlockWise1x32,
-                sw1_row, F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                output_dtype=torch.bfloat16, use_fast_accum=False,
-            )
+            out = _mxfp8_scaled_mm_fast(h2_row, w1_row.t(), sh2_row, sw1_row, output_dtype=torch.bfloat16)
             if out.shape[0] != M:
                 out = out.narrow(0, 0, M)
 
@@ -2177,22 +2053,12 @@ class _FusedAddRMSNormLinearMXFP8Fn(torch.autograd.Function):
 
             if need_dw1:
                 out_dt = torch.float32 if ctx.w1_dtype == torch.float32 else torch.bfloat16
-                dw1 = F.scaled_mm(
-                    dy_col_t, h2_col_t.t(), sdy_col, F.ScalingType.BlockWise1x32,
-                    sh2_col, F.ScalingType.BlockWise1x32,
-                    swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                    output_dtype=out_dt, use_fast_accum=False,
-                )
+                dw1 = _mxfp8_scaled_mm_fast(dy_col_t, h2_col_t.t(), sdy_col, sh2_col, output_dtype=out_dt)
                 if dw1.dtype != ctx.w1_dtype:
                     dw1 = dw1.to(ctx.w1_dtype)
 
             if need_dh2:
-                dh2 = F.scaled_mm(
-                    dy_row, w1_col_t.t(), sdy_row, F.ScalingType.BlockWise1x32,
-                    sw1_col, F.ScalingType.BlockWise1x32,
-                    swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                    output_dtype=torch.bfloat16, use_fast_accum=False,
-                )
+                dh2 = _mxfp8_scaled_mm_fast(dy_row, w1_col_t.t(), sdy_row, sw1_col, output_dtype=torch.bfloat16)
                 if dh2.shape[0] != M:
                     dh2 = dh2.narrow(0, 0, M)
                 dx_tot, dnorm_w_raw = rmsnorm_bwd_multi(
@@ -2236,22 +2102,12 @@ class _FusedAddRMSNormReLU2MLPMXFP8Fn(torch.autograd.Function):
                 x_2d, res_2d, norm_w, float(eps), True, False, bool(need_dw1)
             )
             w1_row, sw1_row, w1_col_t, sw1_col = quantize_mxfp8_swizzled(w1, False, need_dh2)
-            h_pre_pad = F.scaled_mm(
-                h2_row, w1_row.t(), sh2_row, F.ScalingType.BlockWise1x32,
-                sw1_row, F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                output_dtype=torch.bfloat16, use_fast_accum=False,
-            )
+            h_pre_pad = _mxfp8_scaled_mm_fast(h2_row, w1_row.t(), sh2_row, sw1_row, output_dtype=torch.bfloat16)
             h_pre = h_pre_pad.narrow(0, 0, M) if h_pre_pad.shape[0] != M else h_pre_pad
 
             a_row, sa_row, a_col_t, sa_col = _mxfp8_relu2_fwd_quant_v1(h_pre, bool(need_dw2))
             w2_row, sw2_row, w2_col_t, sw2_col = quantize_mxfp8_swizzled(w2, False, need_dh_pre)
-            mlp_out = F.scaled_mm(
-                a_row, w2_row.t(), sa_row, F.ScalingType.BlockWise1x32,
-                sw2_row, F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                output_dtype=torch.bfloat16, use_fast_accum=False,
-            )
+            mlp_out = _mxfp8_scaled_mm_fast(a_row, w2_row.t(), sa_row, sw2_row, output_dtype=torch.bfloat16)
             if mlp_out.shape[0] != M:
                 mlp_out = mlp_out.narrow(0, 0, M)
 
@@ -2327,43 +2183,23 @@ class _FusedAddRMSNormReLU2MLPMXFP8Fn(torch.autograd.Function):
 
             if need_dw2:
                 out_dt = torch.float32 if ctx.w2_dtype == torch.float32 else torch.bfloat16
-                dw2 = F.scaled_mm(
-                    dy_col_t, a_col_t.t(), sdy_col, F.ScalingType.BlockWise1x32,
-                    sa_col, F.ScalingType.BlockWise1x32,
-                    swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                    output_dtype=out_dt, use_fast_accum=False,
-                )
+                dw2 = _mxfp8_scaled_mm_fast(dy_col_t, a_col_t.t(), sdy_col, sa_col, output_dtype=out_dt)
                 if dw2.dtype != ctx.w2_dtype:
                     dw2 = dw2.to(ctx.w2_dtype)
 
             if need_dh_pre:
-                da_pad = F.scaled_mm(
-                    dy_row, w2_col_t.t(), sdy_row, F.ScalingType.BlockWise1x32,
-                    sw2_col, F.ScalingType.BlockWise1x32,
-                    swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                    output_dtype=torch.bfloat16, use_fast_accum=False,
-                )
+                da_pad = _mxfp8_scaled_mm_fast(dy_row, w2_col_t.t(), sdy_row, sw2_col, output_dtype=torch.bfloat16)
                 da = da_pad.narrow(0, 0, M) if da_pad.shape[0] != M else da_pad
                 dh_row, sdh_row, dh_col_t, sdh_col = _mxfp8_relu2_bwd_quant_v1(h_pre, da, need_dw1)
 
                 if need_dw1:
                     out_dt = torch.float32 if ctx.w1_dtype == torch.float32 else torch.bfloat16
-                    dw1 = F.scaled_mm(
-                        dh_col_t, h2_col_t.t(), sdh_col, F.ScalingType.BlockWise1x32,
-                        sh2_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=out_dt, use_fast_accum=False,
-                    )
+                    dw1 = _mxfp8_scaled_mm_fast(dh_col_t, h2_col_t.t(), sdh_col, sh2_col, output_dtype=out_dt)
                     if dw1.dtype != ctx.w1_dtype:
                         dw1 = dw1.to(ctx.w1_dtype)
 
                 if need_dh2:
-                    dh2 = F.scaled_mm(
-                        dh_row, w1_col_t.t(), sdh_row, F.ScalingType.BlockWise1x32,
-                        sw1_col, F.ScalingType.BlockWise1x32,
-                        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                        output_dtype=torch.bfloat16, use_fast_accum=False,
-                    )
+                    dh2 = _mxfp8_scaled_mm_fast(dh_row, w1_col_t.t(), sdh_row, sw1_col, output_dtype=torch.bfloat16)
                     if dh2.shape[0] != M:
                         dh2 = dh2.narrow(0, 0, M)
                     dx_tot, dnorm_w_raw = rmsnorm_bwd_multi(

@@ -27,6 +27,7 @@ Also provides:
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import types
 from dataclasses import dataclass, field
@@ -129,6 +130,30 @@ _VOS_LOSS_SCALAR_FIELDS: tuple[str, ...] = (
     "distractor_margin",
     "distractor_gamma",
 )
+
+# Gen 9 FP32 auxiliary loss scalar buffers (0-D FP32 GPU buffers -> 0 Dynamo recompiles!)
+_GEN9_LOSS_SCALAR_DEFAULTS: dict[str, float] = {
+    "distractor_topk_blend": 0.5,
+    "distractor_min_pixels": 4.0,
+    "proto_loss_weight": 0.0,
+    "proto_margin_same": 0.25,
+    "proto_margin_anc": 0.20,
+    "flicker_loss_weight": 0.0,
+    "flicker_occ_weight": 0.0,
+    "occ_brier_weight": 0.0,
+}
+
+_ALL_LOSS_SCALAR_FIELDS: frozenset[str] = frozenset(
+    (*_VOS_LOSS_SCALAR_FIELDS, *_GEN9_LOSS_SCALAR_DEFAULTS.keys())
+)
+
+_FLICKER_EPS_COMP: float = 1.0e-3
+_FLICKER_GUARD_RADIUS_COMP: int = 2
+
+
+def _safe_l2_normalize_loss(x: torch.Tensor, dim: int = -1, eps_sq: float = 1.0e-12) -> torch.Tensor:
+    """Zero-NaN-grad FP32 L2 normalization for `L_proto` (safe when `x == 0` on empty/masked frames)."""
+    return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + float(eps_sq))
 
 
 @dataclass
@@ -450,6 +475,19 @@ class CompilableVOSLoss(nn.Module):
         mode: str = "default",
         dynamic: bool = False,
         fullgraph: bool = True,
+        enable_distractor_schedule: bool = False,
+        enable_proto_schedule: bool = False,
+        enable_flicker_schedule: bool = False,
+        enable_occ_brier_schedule: bool = False,
+        distractor_topk_pixels: int = 0,
+        distractor_topk_blend: float = 0.5,
+        distractor_min_pixels: float = 4.0,
+        proto_loss_weight: float = 0.0,
+        proto_margin_same: float = 0.25,
+        proto_margin_anc: float = 0.20,
+        flicker_loss_weight: float = 0.0,
+        flicker_occ_weight: float = 0.0,
+        occ_brier_weight: float | None = None,
     ) -> None:
         super().__init__()
         dev = torch.device(device) if device is not None else torch.device("cpu")
@@ -466,6 +504,9 @@ class CompilableVOSLoss(nn.Module):
         self.empty_topk_pixels: int = int(base.empty_topk_pixels)
         self.aux_native_res: bool = bool(base.aux_native_res)
         self.distractor_guard_radius: int = int(getattr(base, "distractor_guard_radius", 2))
+        self.distractor_topk_pixels: int = max(0, int(distractor_topk_pixels))
+        self.flicker_guard_radius: int = max(0, int(getattr(base, "flicker_guard_radius", _FLICKER_GUARD_RADIUS_COMP)))
+        self.flicker_eps: float = float(_FLICKER_EPS_COMP)
 
         init_ohem = float(base.ohem_top_frac)
         if ohem_max_frac is None:
@@ -475,6 +516,29 @@ class CompilableVOSLoss(nn.Module):
 
         for name in _VOS_LOSS_SCALAR_FIELDS:
             val = float(getattr(base, name))
+            self._py_scalars[name] = val
+            self.register_buffer(
+                f"_buf_{name}",
+                torch.tensor(val, dtype=torch.float32, device=dev),
+                persistent=False,
+            )
+
+        eff_occ_brier_w = (
+            max(0.0, float(occ_brier_weight))
+            if occ_brier_weight is not None
+            else max(0.0, float(getattr(base, "occ_brier_weight", 0.0)))
+        )
+        gen9_init: dict[str, float] = {
+            "distractor_topk_blend": max(0.0, min(1.0, float(distractor_topk_blend))),
+            "distractor_min_pixels": max(1.0, float(distractor_min_pixels)),
+            "proto_loss_weight": max(0.0, float(proto_loss_weight)),
+            "proto_margin_same": float(proto_margin_same),
+            "proto_margin_anc": float(proto_margin_anc),
+            "flicker_loss_weight": max(0.0, float(flicker_loss_weight)),
+            "flicker_occ_weight": max(0.0, float(flicker_occ_weight)),
+            "occ_brier_weight": eff_occ_brier_w,
+        }
+        for name, val in gen9_init.items():
             self._py_scalars[name] = val
             self.register_buffer(
                 f"_buf_{name}",
@@ -507,6 +571,26 @@ class CompilableVOSLoss(nn.Module):
             torch.tensor(float(getattr(base, "distractor_loss_weight", 0.0)), dtype=torch.float32, device=dev),
             persistent=False,
         )
+        self.register_buffer(
+            "_buf_call_proto_loss_weight",
+            torch.tensor(gen9_init["proto_loss_weight"], dtype=torch.float32, device=dev),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_buf_call_flicker_loss_weight",
+            torch.tensor(gen9_init["flicker_loss_weight"], dtype=torch.float32, device=dev),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_buf_call_flicker_occ_weight",
+            torch.tensor(gen9_init["flicker_occ_weight"], dtype=torch.float32, device=dev),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_buf_call_occ_brier_weight",
+            torch.tensor(gen9_init["occ_brier_weight"], dtype=torch.float32, device=dev),
+            persistent=False,
+        )
 
         # Sticky static branch-enable flags (avoid Python-float guards on annealed values!)
         self._enable_focal: bool = float(base.focal_weight) > 0.0
@@ -529,7 +613,13 @@ class CompilableVOSLoss(nn.Module):
         self._enable_pointrend: bool = float(base.pointrend_weight) > 0.0
         self._enable_unc: bool = float(getattr(base, "unc_weight", 0.0)) > 0.0
         self._enable_pass1_aux: bool = float(getattr(base, "pass1_aux_weight", 0.0)) > 0.0
-        self._enable_distractor: bool = float(getattr(base, "distractor_loss_weight", 0.0)) > 0.0
+        self._enable_distractor: bool = bool(enable_distractor_schedule) or (
+            float(getattr(base, "distractor_loss_weight", 0.0)) > 0.0
+        )
+        self._enable_proto: bool = bool(enable_proto_schedule) or (gen9_init["proto_loss_weight"] > 0.0)
+        self._enable_flicker: bool = bool(enable_flicker_schedule) or (gen9_init["flicker_loss_weight"] > 0.0)
+        self._enable_flicker_occ: bool = bool(enable_flicker_schedule) or (gen9_init["flicker_occ_weight"] > 0.0)
+        self._enable_occ_brier: bool = bool(enable_occ_brier_schedule) or (gen9_init["occ_brier_weight"] > 0.0)
         # F2 (`#670`) + Gen 8 (`#724`): Cached all-False bool masks per `(B, T, H, W, device)` -> 0 Dynamo recompiles!
         self._zero_ignore_cache: dict[tuple[int, int, int, int, str, int | None], torch.Tensor] = {}
         self._zero_distractor_cache: dict[tuple[int, int, int, int, str, int | None], torch.Tensor] = {}
@@ -599,6 +689,14 @@ class CompilableVOSLoss(nn.Module):
                 self._enable_pass1_aux = True
             elif name == "distractor_loss_weight":
                 self._enable_distractor = True
+            elif name == "proto_loss_weight":
+                self._enable_proto = True
+            elif name == "flicker_loss_weight":
+                self._enable_flicker = True
+            elif name == "flicker_occ_weight":
+                self._enable_flicker_occ = True
+            elif name == "occ_brier_weight":
+                self._enable_occ_brier = True
         if name == "ohem_pos_weight" and v != 1.0:
             self._enable_ohem_pw = True
         elif name == "occ_pos_weight" and v != 1.0:
@@ -607,12 +705,12 @@ class CompilableVOSLoss(nn.Module):
             self._ohem_max_frac = float(min(1.0, v))
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if self.__dict__.get("_buffers_ready", False) and name in _VOS_LOSS_SCALAR_FIELDS:
+        if self.__dict__.get("_buffers_ready", False) and name in _ALL_LOSS_SCALAR_FIELDS:
             self._update_scalar(name, float(value))
             return
         super().__setattr__(name, value)
 
-    # Exact `VOSLoss` dynamic setter parity (zero recompiles!)
+    # Exact `VOSLoss` / `VOSLossQ4` dynamic setter parity (zero recompiles!)
     def set_ohem_top_frac(self, frac: float) -> None:
         self._update_scalar("ohem_top_frac", max(1e-4, min(1.0, float(frac))))
 
@@ -651,6 +749,33 @@ class CompilableVOSLoss(nn.Module):
 
     def set_distractor_loss_weight(self, weight: float) -> None:
         self._update_scalar("distractor_loss_weight", max(0.0, float(weight)))
+
+    def set_distractor_topk_pixels(self, k: int) -> None:
+        self.distractor_topk_pixels = max(0, int(k))
+
+    def set_distractor_topk_blend(self, blend: float) -> None:
+        self._update_scalar("distractor_topk_blend", max(0.0, min(1.0, float(blend))))
+
+    def set_distractor_min_pixels(self, min_pixels: float) -> None:
+        self._update_scalar("distractor_min_pixels", max(1.0, float(min_pixels)))
+
+    def set_proto_loss_weight(self, weight: float) -> None:
+        self._update_scalar("proto_loss_weight", max(0.0, float(weight)))
+
+    def set_proto_margin_same(self, margin: float) -> None:
+        self._update_scalar("proto_margin_same", float(margin))
+
+    def set_proto_margin_anc(self, margin: float) -> None:
+        self._update_scalar("proto_margin_anc", float(margin))
+
+    def set_flicker_loss_weight(self, weight: float) -> None:
+        self._update_scalar("flicker_loss_weight", max(0.0, float(weight)))
+
+    def set_flicker_occ_weight(self, weight: float) -> None:
+        self._update_scalar("flicker_occ_weight", max(0.0, float(weight)))
+
+    def set_occ_brier_weight(self, weight: float) -> None:
+        self._update_scalar("occ_brier_weight", max(0.0, float(weight)))
 
     def _get_zero_ignore_mask(
         self, bsz: int, t_len: int, h: int, w: int, device: torch.device
@@ -988,6 +1113,332 @@ class CompilableVOSLoss(nn.Module):
             return loss_ohem, loss_lovasz, loss_tversky, loss_empty, total, loss_bd_tversky
         return loss_ohem, loss_lovasz, loss_tversky, loss_empty, total
 
+    def _distractor_v2_core(
+        self,
+        logits_prop: torch.Tensor,
+        targets_prop: torch.Tensor,
+        distractor_mask: torch.Tensor,
+        vf_prop: torch.Tensor,
+        ign_prop: torch.Tensor | None,
+        sw: torch.Tensor,
+    ) -> torch.Tensor:
+        """Pure-tensor FP32 `L_dist` v2 (`(1-blend)*mean_all + blend*mean_topK`, 0 `.item()`)."""
+        bsz, t_sub, _, h, w = logits_prop.shape
+        d_in = distractor_mask.to(device=logits_prop.device, dtype=torch.float32)
+        if d_in.ndim == 4:
+            d_in = d_in.unsqueeze(2)
+        d_prop = d_in[:, 1:] if int(d_in.shape[1]) > t_sub else d_in[:, :t_sub]
+        if d_prop.shape[-2:] != (h, w):
+            d_prop = F.interpolate(
+                d_prop.reshape(bsz * t_sub, 1, int(d_prop.shape[-2]), int(d_prop.shape[-1])),
+                size=(h, w),
+                mode="nearest",
+            ).reshape(bsz, t_sub, 1, h, w)
+
+        with torch.no_grad():
+            r = max(0, int(self.distractor_guard_radius))
+            if r > 0:
+                y_guard = F.max_pool2d(
+                    (targets_prop > 0.5).float().reshape(bsz * t_sub, 1, h, w),
+                    kernel_size=2 * r + 1,
+                    stride=1,
+                    padding=r,
+                ).reshape(bsz, t_sub, 1, h, w)
+            else:
+                y_guard = (targets_prop > 0.5).float()
+
+            d_clean = (d_prop > 0.5).float() * (1.0 - y_guard)
+            if ign_prop is not None:
+                v_pix = 1.0 - ign_prop
+                d_clean = d_clean * v_pix
+                has_vp = (v_pix.sum(dim=(2, 3, 4)) > 0.0).float() * vf_prop
+            else:
+                has_vp = vf_prop
+
+            d_area = d_clean.sum(dim=(2, 3, 4))
+            min_px_buf = self._buf_distractor_min_pixels.clamp(min=1.0)
+            has_d = (d_area >= min_px_buf).float()
+
+        p_g = torch.exp(-self._buf_distractor_gamma * F.softplus(-logits_prop))
+        ell_pix = p_g * F.softplus(logits_prop + self._buf_distractor_margin)
+        frame_all = (d_clean * ell_pix).sum(dim=(2, 3, 4)) / torch.maximum(d_area, min_px_buf)
+
+        if self.distractor_topk_pixels > 0:
+            n_fr = bsz * t_sub
+            hw = h * w
+            k_eff = min(int(self.distractor_topk_pixels), hw)
+            d_ok = d_clean.reshape(n_fr, hw) > 0.5
+            n_d = d_ok.sum(dim=-1)
+            masked_ell = ell_pix.reshape(n_fr, hw).masked_fill(~d_ok, -1.0)
+            top_vals = torch.topk(masked_ell, k=k_eff, dim=-1, largest=True, sorted=False).values
+            top_sum = top_vals.clamp(min=0.0).sum(dim=-1)
+            frame_tk = torch.where(
+                n_d > k_eff,
+                top_sum / float(max(1, k_eff)),
+                frame_all.reshape(n_fr),
+            ).reshape(bsz, t_sub)
+            blend_buf = self._buf_distractor_topk_blend.clamp(0.0, 1.0)
+            frame_dist = (1.0 - blend_buf) * frame_all + blend_buf * frame_tk
+        else:
+            frame_dist = frame_all
+
+        fw = has_vp * sw.view(bsz, 1)
+        fw_raw = fw.sum()
+        return ((frame_dist * has_d * fw).sum() / fw_raw.clamp(min=1.0)) * (fw_raw > 0.0).float()
+
+    def _proto_margin_core(
+        self,
+        corr_aux_dict: dict[str, Any] | Sequence[Any] | None,
+        aux_f16: torch.Tensor | None,
+        targets: torch.Tensor,
+        distractor_mask: torch.Tensor | None,
+        vf_prop: torch.Tensor,
+        ign_full: torch.Tensor | None,
+        sw: torch.Tensor,
+        zero: torch.Tensor,
+    ) -> torch.Tensor:
+        """Pure-tensor FP32 `L_proto` (`s=16` target-vs-BG/hard-sibling prototype margin, 0 `.item()`)."""
+        bsz, t_len, _, h, w = targets.shape
+        t_prop = t_len - 1
+        stages: list[dict[str, Any]] = []
+        if isinstance(corr_aux_dict, dict):
+            if (corr_aux_dict.get("q") is not None) and (corr_aux_dict.get("k") is not None):
+                stages.append(corr_aux_dict)
+            else:
+                for val in corr_aux_dict.values():
+                    if isinstance(val, dict) and (val.get("q") is not None) and (val.get("k") is not None):
+                        stages.append(val)
+        elif isinstance(corr_aux_dict, (list, tuple)):
+            for val in corr_aux_dict:
+                if isinstance(val, dict) and (val.get("q") is not None) and (val.get("k") is not None):
+                    stages.append(val)
+
+        if (not stages) and (aux_f16 is not None) and (aux_f16.ndim == 5):
+            if (
+                int(aux_f16.shape[2]) > 0
+                and int(aux_f16.shape[3]) > 0
+                and (h % int(aux_f16.shape[2]) == 0)
+                and (w % int(aux_f16.shape[3]) == 0)
+                and not (
+                    (h % int(aux_f16.shape[3]) == 0)
+                    and (w % int(aux_f16.shape[4]) == 0)
+                    and int(aux_f16.shape[2]) > int(aux_f16.shape[4])
+                )
+            ):
+                f16_hwc = aux_f16
+            else:
+                f16_hwc = aux_f16.permute(0, 1, 3, 4, 2)
+            stages.append(
+                {
+                    "q": f16_hwc,
+                    "k": f16_hwc[:, 0],
+                    "hw": (int(f16_hwc.shape[2]), int(f16_hwc.shape[3])),
+                }
+            )
+
+        if not stages:
+            return zero
+
+        fw = vf_prop * sw.view(bsz, 1)
+        fw_raw = fw.sum()
+        fw_sum = fw_raw.clamp(min=1.0)
+        any_v = (fw_raw > 0.0).float()
+
+        dist_5d: torch.Tensor | None = None
+        if distractor_mask is not None:
+            dist_5d = distractor_mask.to(device=targets.device, dtype=torch.float32)
+            if dist_5d.ndim == 4:
+                dist_5d = dist_5d.unsqueeze(2)
+            if dist_5d.shape[-2:] != (h, w):
+                dist_5d = F.interpolate(
+                    dist_5d.reshape(bsz * t_len, 1, int(dist_5d.shape[-2]), int(dist_5d.shape[-1])),
+                    size=(h, w),
+                    mode="nearest",
+                ).reshape(bsz, t_len, 1, h, w)
+
+        mask_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+        def _get_masks_s16(hp: int, wp: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            key = (hp, wp)
+            cached = mask_cache.get(key)
+            if cached is not None:
+                return cached
+            with torch.no_grad():
+                n_tok = hp * wp
+                cell_area = float(max(1, h * w)) / float(max(1, n_tok))
+                y_area = F.interpolate(targets.reshape(bsz * t_len, 1, h, w), size=(hp, wp), mode="area")
+                if ign_full is not None:
+                    i_2d = ign_full.reshape(bsz * t_len, 1, h, w)
+                    if h >= hp and w >= wp and h % hp == 0 and w % wp == 0:
+                        i_low = F.max_pool2d(i_2d, kernel_size=(h // hp, w // wp), stride=(h // hp, w // wp))
+                    else:
+                        i_low = F.adaptive_max_pool2d(i_2d, output_size=(hp, wp))
+                    v_s16: torch.Tensor | None = 1.0 - i_low.clamp(0.0, 1.0)
+                else:
+                    v_s16 = None
+
+                y_full_sum = y_area.sum(dim=(-2, -1), keepdim=True) * cell_area
+                y_any_cell = (y_area > (0.5 / max(1.0, cell_area))).float()
+                y_s16_4d = torch.where(
+                    y_area.sum(dim=(-2, -1), keepdim=True) >= 0.25,
+                    y_area,
+                    torch.where(y_full_sum >= 4.0, torch.maximum(y_area, y_any_cell), y_area),
+                )
+                if v_s16 is not None:
+                    y_s16_4d = y_s16_4d * v_s16
+
+                y_dil1 = F.max_pool2d((y_s16_4d > 0.05).float(), kernel_size=3, stride=1, padding=1)
+                bg_guard = 1.0 - y_dil1
+                bg_strict = (y_s16_4d <= 0.05).float()
+                if v_s16 is not None:
+                    bg_guard = bg_guard * v_s16
+                    bg_strict = bg_strict * v_s16
+                bg_4d = torch.where(bg_guard.sum(dim=(-2, -1), keepdim=True) > 0.5, bg_guard, bg_strict)
+
+                y_s16 = y_s16_4d.reshape(bsz, t_len, n_tok)
+                y_t0 = y_s16[:, 0]
+                y_prop = y_s16[:, 1:]
+                bg_prop = bg_4d.reshape(bsz, t_len, n_tok)[:, 1:]
+
+                if dist_5d is not None:
+                    d_area = F.interpolate(dist_5d.reshape(bsz * t_len, 1, h, w), size=(hp, wp), mode="area")
+                    d_full_sum = d_area.sum(dim=(-2, -1), keepdim=True) * cell_area
+                    d_any_cell = (d_area > (0.5 / max(1.0, cell_area))).float()
+                    d_s16_4d = torch.where(
+                        d_area.sum(dim=(-2, -1), keepdim=True) >= 0.25,
+                        d_area,
+                        torch.where(d_full_sum >= 4.0, torch.maximum(d_area, d_any_cell), d_area),
+                    )
+                    d_s16_4d = d_s16_4d * (y_s16_4d < 0.25).float()
+                    if v_s16 is not None:
+                        d_s16_4d = d_s16_4d * v_s16
+                    d_prop = d_s16_4d.reshape(bsz, t_len, n_tok)[:, 1:]
+                    has_sib = d_prop.sum(dim=-1, keepdim=True) > 0.05
+                    neg_prop = torch.where(has_sib, d_prop, bg_prop)
+                else:
+                    neg_prop = bg_prop
+
+                res = (y_t0, y_prop, neg_prop)
+                mask_cache[key] = res
+                return res
+
+        stage_losses: list[torch.Tensor] = []
+        for st in stages:
+            q_f = st["q"].float()
+            k_f = st["k"].float()
+            hw_hint = st.get("hw")
+            hp = int(hw_hint[0]) if hw_hint is not None else 0
+            wp = int(hw_hint[1]) if hw_hint is not None else 0
+
+            if q_f.ndim == 5:
+                if hp == 0:
+                    hp, wp = int(q_f.shape[2]), int(q_f.shape[3])
+                q_f = q_f.reshape(
+                    q_f.shape[0], q_f.shape[1], int(q_f.shape[2]) * int(q_f.shape[3]), int(q_f.shape[4])
+                )
+            elif q_f.ndim != 4:
+                continue
+
+            if int(q_f.shape[1]) == t_len:
+                q_prop = q_f[:, 1:]
+            elif int(q_f.shape[1]) == t_prop:
+                q_prop = q_f
+            else:
+                continue
+
+            n_tok = int(q_prop.shape[2])
+            if hp == 0:
+                side = int(round(math.sqrt(n_tok)))
+                if side * side != n_tok:
+                    continue
+                hp, wp = side, side
+
+            if k_f.ndim == 5:
+                k_t0 = k_f[:, 0].reshape(bsz, int(k_f.shape[2]) * int(k_f.shape[3]), int(k_f.shape[4]))
+            elif k_f.ndim == 4:
+                if int(k_f.shape[1]) in (1, t_len) and int(k_f.shape[2]) == n_tok:
+                    k_t0 = k_f[:, 0]
+                elif int(k_f.shape[1]) * int(k_f.shape[2]) == n_tok:
+                    k_t0 = k_f.reshape(bsz, n_tok, int(k_f.shape[3]))
+                else:
+                    continue
+            elif k_f.ndim == 3:
+                k_t0 = k_f
+            else:
+                continue
+
+            q_u = _safe_l2_normalize_loss(q_prop, dim=-1)
+            k_u = _safe_l2_normalize_loss(k_t0, dim=-1)
+            y_t0, y_prop, neg_prop = _get_masks_s16(hp, wp)
+
+            has_anc_b = y_t0.sum(dim=-1, keepdim=True) > 0.05       # (B, 1)
+            has_fg_b = y_prop.sum(dim=-1, keepdim=True) > 0.05      # (B, T-1, 1)
+            has_neg_b = neg_prop.sum(dim=-1, keepdim=True) > 0.05   # (B, T-1, 1)
+
+            k_tgt_sum = torch.where(has_anc_b, torch.einsum("bn,bnc->bc", y_t0, k_u), 0.0)
+            q_tgt_sum = torch.where(has_fg_b, torch.einsum("btn,btnc->btc", y_prop, q_u), 0.0)
+            q_neg_sum = torch.where(has_neg_b, torch.einsum("btn,btnc->btc", neg_prop, q_u), 0.0)
+
+            k_tgt = _safe_l2_normalize_loss(k_tgt_sum, dim=-1)
+            q_tgt = _safe_l2_normalize_loss(q_tgt_sum, dim=-1)
+            q_neg = _safe_l2_normalize_loss(q_neg_sum, dim=-1)
+
+            has_anc = has_anc_b.float()              # (B, 1)
+            has_fg = has_fg_b.squeeze(-1).float()    # (B, T-1)
+            has_neg = has_neg_b.squeeze(-1).float()  # (B, T-1)
+
+            cos_same = (q_tgt * q_neg).sum(dim=-1)
+            cos_anc = (k_tgt.unsqueeze(1) * q_neg).sum(dim=-1)
+
+            l_same = F.relu(cos_same - self._buf_proto_margin_same).square()
+            l_anc = F.relu(cos_anc - self._buf_proto_margin_anc).square()
+
+            frame_proto = 0.5 * (has_fg * has_neg) * l_same + 0.5 * (has_anc * has_neg) * l_anc
+            stage_losses.append((frame_proto * fw).sum() / fw_sum * any_v)
+
+        if not stage_losses:
+            return zero
+        return sum(stage_losses) / float(len(stage_losses))
+
+    def _flicker_mask_core(
+        self,
+        logits_prop: torch.Tensor,
+        targets_prop: torch.Tensor,
+        vf_prop: torch.Tensor,
+        ign_prop: torch.Tensor | None,
+        sw: torch.Tensor,
+    ) -> torch.Tensor:
+        """Pure-tensor FP32 GT-gated static-support Charbonnier mask flicker (`eps=1e-3`, `2 px` guard)."""
+        bsz, t_prop, _, h, w = logits_prop.shape
+        p_sub = t_prop - 1
+        with torch.no_grad():
+            diff_gt = (torch.abs(targets_prop[:, 1:] - targets_prop[:, :-1]) > 0.5).float()
+            r = max(0, int(self.flicker_guard_radius))
+            if r > 0:
+                b_move = F.max_pool2d(
+                    diff_gt.reshape(bsz * p_sub, 1, h, w),
+                    kernel_size=2 * r + 1,
+                    stride=1,
+                    padding=r,
+                ).reshape(bsz, p_sub, 1, h, w)
+            else:
+                b_move = diff_gt
+            m_static = (1.0 - b_move).clamp(0.0, 1.0)
+            if ign_prop is not None:
+                v_pix = 1.0 - ign_prop
+                m_static = m_static * v_pix[:, 1:] * v_pix[:, :-1]
+            m_sum = m_static.sum(dim=(2, 3, 4))
+            has_static = (m_sum > 0.0).float()
+
+        probs = torch.sigmoid(logits_prop)
+        dp = probs[:, 1:] - probs[:, :-1]
+        eps = float(self.flicker_eps)
+        charb = torch.sqrt(dp * dp + eps * eps) - eps
+        pair_loss = (m_static * charb).sum(dim=(2, 3, 4)) / m_sum.clamp(min=1.0)
+        pw = vf_prop[:, 1:] * vf_prop[:, :-1] * has_static * sw.view(bsz, 1)
+        pw_raw = pw.sum()
+        return (pair_loss * pw).sum() / pw_raw.clamp(min=1.0) * (pw_raw > 0.0).float()
+
     def _core_forward(
         self,
         mask_logits: torch.Tensor,
@@ -1009,6 +1460,11 @@ class CompilableVOSLoss(nn.Module):
         eff_p1_w_buf: torch.Tensor,
         distractor_mask: torch.Tensor | None,
         eff_dist_w_buf: torch.Tensor,
+        aux_f16: torch.Tensor | None,
+        eff_proto_w_buf: torch.Tensor,
+        eff_flicker_w_buf: torch.Tensor,
+        eff_flicker_occ_w_buf: torch.Tensor,
+        eff_occ_brier_w_buf: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         """Pure-tensor FP32 VOSLoss core (ZERO `.item()`, ZERO Python-float guards -> 0 graph breaks!)."""
         with torch.amp.autocast(device_type=mask_logits.device.type, enabled=False):
@@ -1365,21 +1821,79 @@ class CompilableVOSLoss(nn.Module):
                 unc_loss = zero
 
             if distractor_mask is not None and self._enable_distractor and t_len > 1:
-                distractor_loss = compute_distractor_loss(
-                    logits,
-                    targets,
+                ign_prop_d = None if ign_full is None else ign_full[:, 1:]
+                distractor_loss = self._distractor_v2_core(
+                    logits_prop,
+                    targets_prop,
                     distractor_mask,
-                    valid_frame_mask=vf,
-                    ignore_pixel_mask=ign_full,
-                    sample_weights=sw,
-                    margin=self._buf_distractor_margin,
-                    gamma=self._buf_distractor_gamma,
-                    guard_radius=self.distractor_guard_radius,
-                    slice_prop=True,
+                    vf[:, 1:],
+                    ign_prop_d,
+                    sw,
                 )
                 total_loss = total_loss + eff_dist_w_buf * distractor_loss
             else:
                 distractor_loss = zero
+
+            if self._enable_proto and t_len > 1:
+                proto_loss = self._proto_margin_core(
+                    corr_aux_dict,
+                    aux_f16,
+                    targets,
+                    distractor_mask,
+                    vf[:, 1:],
+                    ign_full,
+                    sw,
+                    zero,
+                )
+                total_loss = total_loss + eff_proto_w_buf * proto_loss
+            else:
+                proto_loss = zero
+
+            if self._enable_flicker and t_len > 2:
+                ign_prop_fl = None if ign_full is None else ign_full[:, 1:]
+                flicker_loss = self._flicker_mask_core(
+                    logits_prop,
+                    targets_prop,
+                    vf[:, 1:],
+                    ign_prop_fl,
+                    sw,
+                )
+                total_loss = total_loss + eff_flicker_w_buf * flicker_loss
+            else:
+                flicker_loss = zero
+
+            need_p_occ_aux = (occ_sub is not None) and (
+                (self._enable_flicker_occ and t_len > 2) or (self._enable_occ_brier and t_len > 1)
+            )
+            if need_p_occ_aux:
+                assert occ_sub is not None and gt_vis_prop is not None
+                p_occ_aux = torch.sigmoid(occ_sub)
+                if self._enable_flicker_occ and t_len > 2:
+                    same_gv = (gt_vis_prop[:, 1:] == gt_vis_prop[:, :-1]).float()
+                    pw_o = vf[:, 2:] * vf[:, 1:-1] * sw.view(bsz, 1)
+                    pw_o_raw = pw_o.sum()
+                    flicker_occ_loss = (
+                        (pw_o * same_gv * (p_occ_aux[:, 1:] - p_occ_aux[:, :-1]).square()).sum()
+                        / pw_o_raw.clamp(min=1.0)
+                        * (pw_o_raw > 0.0).float()
+                    )
+                    total_loss = total_loss + eff_flicker_occ_w_buf * flicker_occ_loss
+                else:
+                    flicker_occ_loss = zero
+                if self._enable_occ_brier and t_len > 1:
+                    fw_ob = vf[:, 1:] * sw.view(bsz, 1)
+                    fw_ob_raw = fw_ob.sum()
+                    occ_brier_loss = (
+                        ((p_occ_aux - gt_vis_prop).square() * fw_ob).sum()
+                        / fw_ob_raw.clamp(min=1.0)
+                        * (fw_ob_raw > 0.0).float()
+                    )
+                    total_loss = total_loss + eff_occ_brier_w_buf * occ_brier_loss
+                else:
+                    occ_brier_loss = zero
+            else:
+                flicker_occ_loss = zero
+                occ_brier_loss = zero
 
             return (
                 total_loss,
@@ -1397,6 +1911,10 @@ class CompilableVOSLoss(nn.Module):
                 pass1_s4_loss,
                 unc_loss,
                 distractor_loss,
+                proto_loss,
+                flicker_loss,
+                flicker_occ_loss,
+                occ_brier_loss,
             )
 
     def forward(
@@ -1421,6 +1939,11 @@ class CompilableVOSLoss(nn.Module):
         pass1_aux_weight: float | None = None,
         distractor_mask: torch.Tensor | None = None,
         distractor_loss_weight: float | None = None,
+        aux_f16: torch.Tensor | None = None,
+        proto_loss_weight: float | None = None,
+        flicker_loss_weight: float | None = None,
+        flicker_occ_weight: float | None = None,
+        occ_brier_weight: float | None = None,
         return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         if self._buf_aux_weight.device != mask_logits.device:
@@ -1471,6 +1994,42 @@ class CompilableVOSLoss(nn.Module):
             self._buf_call_distractor_loss_weight.fill_(dw)
             eff_dist_buf = self._buf_call_distractor_loss_weight
 
+        if proto_loss_weight is None:
+            eff_proto_buf = self._buf_proto_loss_weight
+        else:
+            prw = max(0.0, float(proto_loss_weight))
+            if prw > 0.0:
+                self._enable_proto = True
+            self._buf_call_proto_loss_weight.fill_(prw)
+            eff_proto_buf = self._buf_call_proto_loss_weight
+
+        if flicker_loss_weight is None:
+            eff_flicker_buf = self._buf_flicker_loss_weight
+        else:
+            flw = max(0.0, float(flicker_loss_weight))
+            if flw > 0.0:
+                self._enable_flicker = True
+            self._buf_call_flicker_loss_weight.fill_(flw)
+            eff_flicker_buf = self._buf_call_flicker_loss_weight
+
+        if flicker_occ_weight is None:
+            eff_flicker_occ_buf = self._buf_flicker_occ_weight
+        else:
+            fow = max(0.0, float(flicker_occ_weight))
+            if fow > 0.0:
+                self._enable_flicker_occ = True
+            self._buf_call_flicker_occ_weight.fill_(fow)
+            eff_flicker_occ_buf = self._buf_call_flicker_occ_weight
+
+        if occ_brier_weight is None:
+            eff_occ_brier_buf = self._buf_occ_brier_weight
+        else:
+            obw = max(0.0, float(occ_brier_weight))
+            if obw > 0.0:
+                self._enable_occ_brier = True
+            self._buf_call_occ_brier_weight.fill_(obw)
+            eff_occ_brier_buf = self._buf_call_occ_brier_weight
+
         # F2 (`#670`): Always pass a uniform bool ignore mask tensor into `_compiled_core` so
         # `None` vs `Tensor` batches across ranks NEVER trigger 8-rank staggered Inductor recompiles!
         t_shape = target_masks.shape
@@ -1487,10 +2046,10 @@ class CompilableVOSLoss(nn.Module):
             if eff_ignore_mask.ndim == 4:
                 eff_ignore_mask = eff_ignore_mask.unsqueeze(2)
 
-        # Gen 8 (`#724` §2.3): When distractor loss is active, pass a uniform bool tensor (cached all-False
-        # on zero-sibling batches) -> 0 mid-run Dynamo recompiles! When inactive, keep None -> 0.00 ms overhead!
+        # Gen 8/9 (`#724`, `#853`): When distractor OR proto loss is active, pass a uniform bool tensor
+        # (cached all-False on zero-sibling batches) -> 0 mid-run Dynamo recompiles!
         eff_dist_mask: torch.Tensor | None
-        if self._enable_distractor:
+        if self._enable_distractor or self._enable_proto:
             if distractor_mask is None:
                 eff_dist_mask = self._get_zero_distractor_mask(t_bsz, t_t, t_h, t_w, mask_logits.device)
             elif distractor_mask.dtype == torch.bool:
@@ -1520,6 +2079,10 @@ class CompilableVOSLoss(nn.Module):
             pass1_s4_loss,
             unc_loss,
             distractor_loss,
+            proto_loss,
+            flicker_loss,
+            flicker_occ_loss,
+            occ_brier_loss,
         ) = self._compiled_core(
             mask_logits,
             target_masks,
@@ -1540,31 +2103,65 @@ class CompilableVOSLoss(nn.Module):
             eff_p1_buf,
             eff_dist_mask,
             eff_dist_buf,
+            aux_f16,
+            eff_proto_buf,
+            eff_flicker_buf,
+            eff_flicker_occ_buf,
+            eff_occ_brier_buf,
         )
 
         if not return_metrics:
             return total_loss, {}
 
+        # Pack all 19 scalars into ONE D2H sync (vs 19 individual `.item()` stalls!)
+        vals = torch.stack(
+            [
+                total_loss.detach(),
+                prop_bf.detach(),
+                prop_dice.detach(),
+                occ_loss.detach(),
+                joint_empty_loss.detach(),
+                recon_loss.detach(),
+                aux_loss_total.detach(),
+                corr_aux_loss.detach(),
+                pointrend_loss.detach(),
+                prop_lovasz.detach(),
+                prop_bd_tversky.detach(),
+                prop_empty.detach(),
+                pass1_s4_loss.detach(),
+                unc_loss.detach(),
+                distractor_loss.detach(),
+                proto_loss.detach(),
+                flicker_loss.detach(),
+                flicker_occ_loss.detach(),
+                occ_brier_loss.detach(),
+            ],
+            dim=0,
+        ).tolist()
         metrics: dict[str, float] = {
-            "loss_total": float(total_loss.detach().item()),
-            "loss_bce_focal": float(prop_bf.detach().item()),
-            "loss_dice": float(prop_dice.detach().item()),
-            "loss_occ": float(occ_loss.detach().item()),
-            "loss_joint_empty": float(joint_empty_loss.detach().item()),
-            "loss_recon": float(recon_loss.detach().item()),
-            "loss_aux": float(aux_loss_total.detach().item()),
-            "loss_corr_aux": float(corr_aux_loss.detach().item()),
-            "loss_pointrend": float(pointrend_loss.detach().item()),
-            "loss_pass1_s4": float(pass1_s4_loss.detach().item()),
-            "loss_unc": float(unc_loss.detach().item()),
-            "loss_distractor": float(distractor_loss.detach().item()),
+            "loss_total": float(vals[0]),
+            "loss_bce_focal": float(vals[1]),
+            "loss_dice": float(vals[2]),
+            "loss_occ": float(vals[3]),
+            "loss_joint_empty": float(vals[4]),
+            "loss_recon": float(vals[5]),
+            "loss_aux": float(vals[6]),
+            "loss_corr_aux": float(vals[7]),
+            "loss_pointrend": float(vals[8]),
+            "loss_pass1_s4": float(vals[12]),
+            "loss_unc": float(vals[13]),
+            "loss_distractor": float(vals[14]),
+            "loss_proto": float(vals[15]),
+            "loss_flicker": float(vals[16]),
+            "loss_flicker_occ": float(vals[17]),
+            "loss_occ_brier": float(vals[18]),
         }
         if self.loss_version == "v2":
             metrics["loss_ohem_bce"] = metrics["loss_bce_focal"]
-            metrics["loss_lovasz"] = float(prop_lovasz.detach().item())
+            metrics["loss_lovasz"] = float(vals[9])
             metrics["loss_tversky"] = metrics["loss_dice"]
-            metrics["loss_bd_tversky"] = float(prop_bd_tversky.detach().item())
-            metrics["loss_empty"] = float(prop_empty.detach().item())
+            metrics["loss_bd_tversky"] = float(vals[10])
+            metrics["loss_empty"] = float(vals[11])
         return total_loss, metrics
 
 
@@ -1577,6 +2174,19 @@ def make_compilable_vos_loss(
     fullgraph: bool = True,
     ohem_max_frac: float | None = None,
     compile_core: bool = True,
+    enable_distractor_schedule: bool = False,
+    enable_proto_schedule: bool = False,
+    enable_flicker_schedule: bool = False,
+    enable_occ_brier_schedule: bool = False,
+    distractor_topk_pixels: int = 0,
+    distractor_topk_blend: float = 0.5,
+    distractor_min_pixels: float = 4.0,
+    proto_loss_weight: float = 0.0,
+    proto_margin_same: float = 0.25,
+    proto_margin_anc: float = 0.20,
+    flicker_loss_weight: float = 0.0,
+    flicker_occ_weight: float = 0.0,
+    occ_brier_weight: float | None = None,
 ) -> Any:
     """Wrap `VOSLoss` into a 0-D buffer-backed, zero-recompile `CompilableVOSLoss`.
 
@@ -1596,6 +2206,19 @@ def make_compilable_vos_loss(
         mode=mode,
         dynamic=dynamic,
         fullgraph=fullgraph,
+        enable_distractor_schedule=enable_distractor_schedule,
+        enable_proto_schedule=enable_proto_schedule,
+        enable_flicker_schedule=enable_flicker_schedule,
+        enable_occ_brier_schedule=enable_occ_brier_schedule,
+        distractor_topk_pixels=distractor_topk_pixels,
+        distractor_topk_blend=distractor_topk_blend,
+        distractor_min_pixels=distractor_min_pixels,
+        proto_loss_weight=proto_loss_weight,
+        proto_margin_same=proto_margin_same,
+        proto_margin_anc=proto_margin_anc,
+        flicker_loss_weight=flicker_loss_weight,
+        flicker_occ_weight=flicker_occ_weight,
+        occ_brier_weight=occ_brier_weight,
     )
 
 

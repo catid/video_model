@@ -381,6 +381,8 @@ def _build_hyb_norokls_normuon(
             use_tma_syrk=bool(kwargs.get("use_tma_syrk", True)),
             exact_cov_every=int(kwargs.get("exact_cov_every", 1)),
             staggered_refresh=bool(kwargs.get("staggered_refresh", False)),
+            stag_max_chunks=int(kwargs.get("stag_max_chunks", 8)),
+            split_pole_streams=bool(kwargs.get("split_pole_streams", False)),
         )
 
     mlp_ns_mode = str(kwargs.get("mlp_ns_mode", kwargs.get("ns_mode", default_mlp_ns_mode)))
@@ -699,6 +701,8 @@ def build_hyb_norokls_v3_1s_optimizer(
             use_tma_syrk=bool(kwargs.get("use_tma_syrk", True)),
             exact_cov_every=int(kwargs.get("exact_cov_every", 1)),
             staggered_refresh=bool(kwargs.get("staggered_refresh", False)),
+            stag_max_chunks=int(kwargs.get("stag_max_chunks", 8)),
+            split_pole_streams=bool(kwargs.get("split_pole_streams", False)),
         )
 
     aux_kw = resolve_aux_opt_kwargs(

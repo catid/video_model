@@ -22,6 +22,7 @@ import math
 import os
 import sys
 import threading
+import weakref
 from typing import Any, Callable
 
 import torch
@@ -36,6 +37,55 @@ from second_opt.vos.fp8_linear import (
     _quantize_mxfp8_axis_pytorch,
     quantize_mxfp8_swizzled,
 )
+
+try:
+    from second_opt.vos.nvfp4_mlp import _is_checkpoint_recomputing
+except Exception:  # pragma: no cover
+
+    def _is_checkpoint_recomputing() -> bool:
+        return False
+
+
+_MXFP8_BLOCKWISE_1X32: int = 3
+_MXFP8_SWIZZLE_32_4_4: int = 1
+_HAS_SCALED_MM_V2: bool = hasattr(torch, "_scaled_mm_v2")
+
+
+def _mxfp8_mm_v2(
+    a: torch.Tensor,
+    b_t: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Direct `torch._scaled_mm_v2` MXFP8 GEMM (zero Python enum/list overhead vs `F.scaled_mm`)."""
+    if _HAS_SCALED_MM_V2:
+        return torch._scaled_mm_v2(
+            a,
+            b_t,
+            [sa],
+            [_MXFP8_BLOCKWISE_1X32],
+            [_MXFP8_SWIZZLE_32_4_4],
+            [sb],
+            [_MXFP8_BLOCKWISE_1X32],
+            [_MXFP8_SWIZZLE_32_4_4],
+            None,
+            out_dtype,
+            [],
+            False,
+        )
+    return F.scaled_mm(
+        a,
+        b_t,
+        sa,
+        F.ScalingType.BlockWise1x32,
+        sb,
+        F.ScalingType.BlockWise1x32,
+        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
+        swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
+        output_dtype=out_dtype,
+        use_fast_accum=False,
+    )
 
 try:
     import triton
@@ -407,6 +457,7 @@ if _HAS_TRITON:
         HAS_V0: tl.constexpr,
         HAS_V_LAM: tl.constexpr,
         OUT_BHLD: tl.constexpr,
+        BATCHED_K_ROPE: tl.constexpr,
         BLOCK_L: tl.constexpr,
         BLOCK_HD: tl.constexpr,
     ):
@@ -473,8 +524,9 @@ if _HAS_TRITON:
                 is_patch_kv = l_offs >= NP64
                 p_pos_kv = tl.maximum(l_offs - NP64, 0)
                 pmask_kv = (lkv_mask & is_patch_kv)[:, None] & d_mask[None, :]
-                k_cos = tl.load(k_cos_ptr + p_pos_kv[:, None] * HD64 + d_offs[None, :], mask=pmask_kv, other=1.0).to(tl.float32)
-                k_sin = tl.load(k_sin_ptr + p_pos_kv[:, None] * HD64 + d_offs[None, :], mask=pmask_kv, other=0.0).to(tl.float32)
+                k_rope_b_off = (b * (Lkv64 - NP64) * HD64) if BATCHED_K_ROPE else tl.full((), 0, tl.int64)
+                k_cos = tl.load(k_cos_ptr + k_rope_b_off + p_pos_kv[:, None] * HD64 + d_offs[None, :], mask=pmask_kv, other=1.0).to(tl.float32)
+                k_sin = tl.load(k_sin_ptr + k_rope_b_off + p_pos_kv[:, None] * HD64 + d_offs[None, :], mask=pmask_kv, other=0.0).to(tl.float32)
             if USE_K_NORM:
                 kw1 = tl.load(kw_ptr + d_offs, mask=d_mask, other=0.0).to(tl.float32)
                 kw2 = tl.load(kw_ptr + HD64 + d_offs, mask=d_mask, other=0.0).to(tl.float32)
@@ -548,6 +600,7 @@ if _HAS_TRITON:
         PROCESS_V: tl.constexpr,
         HAS_V0: tl.constexpr,
         HAS_V_LAM: tl.constexpr,
+        BATCHED_K_ROPE: tl.constexpr,
         BLOCK_L: tl.constexpr,
         BLOCK_HD: tl.constexpr,
     ):
@@ -641,8 +694,9 @@ if _HAS_TRITON:
                     is_patch_kv = l_offs >= NP64
                     p_pos_kv = tl.maximum(l_offs - NP64, 0)
                     pmask_kv = (lkv_mask & is_patch_kv)[:, None] & d_mask[None, :]
-                    k_cos = tl.load(k_cos_ptr + p_pos_kv[:, None] * HD64 + d_offs[None, :], mask=pmask_kv, other=1.0).to(tl.float32)
-                    k_sin = tl.load(k_sin_ptr + p_pos_kv[:, None] * HD64 + d_offs[None, :], mask=pmask_kv, other=0.0).to(tl.float32)
+                    k_rope_b_off = (b * (Lkv64 - NP64) * HD64) if BATCHED_K_ROPE else tl.full((), 0, tl.int64)
+                    k_cos = tl.load(k_cos_ptr + k_rope_b_off + p_pos_kv[:, None] * HD64 + d_offs[None, :], mask=pmask_kv, other=1.0).to(tl.float32)
+                    k_sin = tl.load(k_sin_ptr + k_rope_b_off + p_pos_kv[:, None] * HD64 + d_offs[None, :], mask=pmask_kv, other=0.0).to(tl.float32)
                 kv_in_bl = bl_kv[:, None] * (HKV64 * D64)
                 for h in range(0, H_KV):
                     h64 = tl.full((), 1, tl.int64) * h
@@ -1138,6 +1192,7 @@ def _vos_fa3d_asym_qkv_prep_v1_fwd(
 
         BLOCK_L = 16
         BLOCK_HD = triton.next_power_of_2(HALF_D)
+        batched_k_rope = bool(use_rope and k_cos.ndim == 3)
         grid = (triton.cdiv(max(L_q, L_kv), BLOCK_L), B)
         _fa3d_asym_qkv_prep_fwd_kernel[grid](
             qc, kc, vc, v0c,
@@ -1153,6 +1208,7 @@ def _vos_fa3d_asym_qkv_prep_v1_fwd(
             USE_Q_NORM=use_q_norm, USE_K_NORM=use_k_norm, USE_ROPE=use_rope,
             PROCESS_V=process_v, HAS_V0=has_v0, HAS_V_LAM=has_v_lam,
             OUT_BHLD=out_bhld,
+            BATCHED_K_ROPE=batched_k_rope,
             BLOCK_L=BLOCK_L, BLOCK_HD=BLOCK_HD,
             num_warps=4,
         )
@@ -1172,8 +1228,8 @@ def _vos_fa3d_asym_qkv_prep_v1_fwd(
 
     if use_rope:
         def _rot(t: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-            c_t = c.float()[None, :, None, :]
-            s_t = s.float()[None, :, None, :]
+            c_t = c.float()[:, :, None, :] if c.ndim == 3 else c.float()[None, :, None, :]
+            s_t = s.float()[:, :, None, :] if s.ndim == 3 else s.float()[None, :, None, :]
             if n_prefix > 0:
                 pre, pat = t[:, :n_prefix], t[:, n_prefix:]
                 p1, p2 = pat.chunk(2, dim=-1)
@@ -1290,6 +1346,7 @@ def _vos_fa3d_asym_qkv_prep_v1_bwd(
         dkw_part = torch.empty((n_progs, D), device=qc.device, dtype=torch.float32) if use_k_norm else torch.empty((1,), device=qc.device, dtype=torch.float32)
         dvlam_part = torch.empty((n_progs, H_KV), device=qc.device, dtype=torch.float32) if (process_v and has_v0 and has_v_lam) else torch.empty((1,), device=qc.device, dtype=torch.float32)
 
+        batched_k_rope = bool(use_rope and k_cos.ndim == 3)
         _fa3d_asym_qkv_prep_bwd_kernel[(n_progs,)](
             qc, kc, vc, v0c,
             q_norm_w.contiguous(), k_norm_w.contiguous(),
@@ -1309,6 +1366,7 @@ def _vos_fa3d_asym_qkv_prep_v1_bwd(
             H_Q=H_Q, H_KV=H_KV, HALF_D=HALF_D,
             USE_Q_NORM=use_q_norm, USE_K_NORM=use_k_norm, USE_ROPE=use_rope,
             PROCESS_V=process_v, HAS_V0=has_v0, HAS_V_LAM=has_v_lam,
+            BATCHED_K_ROPE=batched_k_rope,
             BLOCK_L=BLOCK_L, BLOCK_HD=BLOCK_HD,
             num_warps=4,
         )
@@ -1321,8 +1379,8 @@ def _vos_fa3d_asym_qkv_prep_v1_bwd(
     dk_blhd = dko.transpose(1, 2).float() if out_bhld else dko.float()
     if use_rope:
         def _inv_rot(t: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-            c_t = c.float()[None, :, None, :]
-            s_t = s.float()[None, :, None, :]
+            c_t = c.float()[:, :, None, :] if c.ndim == 3 else c.float()[None, :, None, :]
+            s_t = s.float()[:, :, None, :] if s.ndim == 3 else s.float()[None, :, None, :]
             if n_prefix > 0:
                 pre, pat = t[:, :n_prefix], t[:, n_prefix:]
                 p1, p2 = pat.chunk(2, dim=-1)
@@ -1564,16 +1622,22 @@ mxfp8_quant_bhld_to_blc_v1 = _mxfp8_quant_bhld_to_blc_v1
 # =============================================================================
 
 STATIC_FP8_SDPA_TRAIN_LS: frozenset[int] = frozenset({
-    # Verified B300 cuDNN 9.26 crossover: L<=4616 & AsymKV T=8 (8200,2824) are faster in BF16 (0.59x-0.84x);
-    # L>=8200 with L_kv>=4872 win strictly at 1.23x-1.35x!
-    8200,   # 512^2 T=8 (dense: 1.23x, -1.11 ms/layer)
-    8712,   # 512^2 T=16 (SPRINT: 1.32x, -1.67 ms/layer)
-    9224,   # 384^2 T=16 (dense)
-    16392,  # 512^2 T=16 (dense: 1.35x, -6.45 ms/layer; AsymKV L_kv=4872: 1.23x, -1.39 ms/layer)
+    # Verified B300 cuDNN 9.26 FP8 SDPA static training query lengths (512^2 + 640^2, T=8/16):
+    8200,   # 512^2 T=8 (`8 + 8*32*32`)
+    8712,   # 512^2 T=16 SPRINT
+    9224,   # 384^2 T=16
+    12808,  # 640^2 T=8 (`8 + 8*40*40`)
+    16392,  # 512^2 T=16 (`8 + 16*32*32`)
+    25608,  # 640^2 T=16 (`8 + 16*40*40`)
 })
 
 STATIC_FP8_SDPA_ASYM_KV_LS: frozenset[int] = frozenset({
-    4872,   # 512^2 T=16 AsymKV (`L_kv=4872`)
+    3272,   # 512^2 T=8 AsymKV-TopK64 (`2824 + 7*64`)
+    4408,   # 640^2 T=8 AsymKV (`8 + 1600 + 7*400`)
+    4872,   # 512^2 T=16 AsymKV (`8 + 1024 + 15*256`)
+    5080,   # 640^2 T=8 AsymKV-TopK96 (`4408 + 7*96`)
+    5832,   # 512^2 T=16 AsymKV-TopK64 (`4872 + 15*64`)
+    7608,   # 640^2 T=16 AsymKV (`8 + 1600 + 15*400`)
 })
 
 # cuDNN v9 backend enums (`cudnn_graph_v9.h`)
@@ -1624,11 +1688,32 @@ _CUDNN_VERSION = 0
 _CUDNN_LIB_BASE: Any = None
 _CUDNN_LIB_GRAPH: Any = None
 
-# Host-only descriptor caches (0 B persistent GPU VRAM; transient workspace per call)
+# Host-only descriptor caches + grow-on-demand per-device scratch (eliminates per-call ws/amax_sink churn)
 _CUDNN_FWD_PLAN_CACHE: dict[tuple[Any, ...], tuple[ctypes.c_void_p, int, list[Any]]] = {}
 _CUDNN_BWD_PLAN_CACHE: dict[tuple[Any, ...], tuple[ctypes.c_void_p, int, list[Any]]] = {}
 _CUDNN_CONST_SCALARS_CACHE: dict[int, torch.Tensor] = {}
 _CUDNN_DEV_CAP_CACHE: dict[int, bool] = {}
+_CUDNN_DEV_SCRATCH_CACHE: dict[int, torch.Tensor] = {}
+_CUDNN_FWD_UIDS = (ctypes.c_int64 * 14)(1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17)
+_CUDNN_BWD_UIDS = (ctypes.c_int64 * 27)(
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+    20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    40, 41, 42, 43,
+)
+
+
+def _get_cudnn_dev_scratch(device: torch.device, ws_bytes: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return persistent `16 B` `amax_sink[4]` + caching-allocator `ws_buf` (`0 B` persistent ws VRAM)."""
+    need = max(int(ws_bytes), 16)
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    capturing = bool(torch.cuda.is_current_stream_capturing())
+    amax_sink = _CUDNN_DEV_SCRATCH_CACHE.get(dev_idx)
+    if amax_sink is None:
+        amax_sink = torch.empty((4,), device=device, dtype=torch.float32)
+        if not capturing:
+            _CUDNN_DEV_SCRATCH_CACHE[dev_idx] = amax_sink
+    ws_buf = torch.empty((need,), device=device, dtype=torch.uint8)
+    return amax_sink, ws_buf
 
 
 def _get_cudnn_const_scalars(device: torch.device) -> torch.Tensor:
@@ -2055,12 +2140,15 @@ def _get_or_build_cudnn_bwd_plan(
 
         S0 = v_t(_CUDNN_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
         add(_cudnn_mk_mm(Q, KT, S0))
+        # CRITICAL (cuDNN 9.26 SM100 FP8 SDPA bwd pattern matcher): attn_sc MUST be the FIRST
+        # pointwise multiply after Q@KT! Putting descale_Q (ts[21]) before attn_sc causes cuDNN to
+        # bind descale_Q as attn_scale on dS, silently scaling dQ & dK by (s_q / sm_scale) (~0.13x)!
         S1 = v_t(_CUDNN_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_cudnn_mk_pw(_CUDNN_PW_MUL, S0, S1, ts[21]))
+        add(_cudnn_mk_pw(_CUDNN_PW_MUL, S0, S1, attn_sc))
         S2 = v_t(_CUDNN_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_cudnn_mk_pw(_CUDNN_PW_MUL, S1, S2, ts[22]))
+        add(_cudnn_mk_pw(_CUDNN_PW_MUL, S1, S2, ts[21]))
         S3 = v_t(_CUDNN_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
-        add(_cudnn_mk_pw(_CUDNN_PW_MUL, S2, S3, attn_sc))
+        add(_cudnn_mk_pw(_CUDNN_PW_MUL, S2, S3, ts[22]))
         S4 = v_t(_CUDNN_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
         add(_cudnn_mk_pw(_CUDNN_PW_SUB, S3, S4, stats))
         P = v_t(_CUDNN_DT_FLOAT, (B, H, Lq, Lkv), s_ll)
@@ -2134,6 +2222,7 @@ def clear_cudnn_fp8_sdpa_cache() -> int:
                 destroyed += 1
             cache.clear()
         _CUDNN_CONST_SCALARS_CACHE.clear()
+        _CUDNN_DEV_SCRATCH_CACHE.clear()
     return destroyed
 
 
@@ -2407,12 +2496,10 @@ def _cudnn_fp8_sdpa_fwd_v1(
     plan, ws_bytes = _get_or_build_cudnn_fwd_plan(handle, dev_idx, B, H, Lq, Lkv, D, q_s, k_s, o_dt)
 
     const_sc = _get_cudnn_const_scalars(q_in.device)
-    amax_sink = torch.empty((2,), device=q_in.device, dtype=torch.float32)
-    ws = torch.empty(max(ws_bytes, 16), device=q_in.device, dtype=torch.uint8)
+    amax_sink, ws = _get_cudnn_dev_scratch(q_in.device, ws_bytes)
     sm_c = ctypes.c_float(float(sm_scale))
 
-    c_vp, c_i64 = ctypes.c_void_p, ctypes.c_int64
-    uids = (c_i64 * 14)(1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17)
+    c_vp = ctypes.c_void_p
     base_s = qkv_scales.data_ptr()
     base_c = const_sc.data_ptr()
     base_a = amax_sink.data_ptr()
@@ -2435,7 +2522,7 @@ def _cudnn_fp8_sdpa_fwd_v1(
     vp = c_vp()
     _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendCreateDescriptor(_CUDNN_D_VP, ctypes.byref(vp)), "fwd vp")
     try:
-        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1000, _CUDNN_T_INT64, 14, uids), "fwd vp u")
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1000, _CUDNN_T_INT64, 14, _CUDNN_FWD_UIDS), "fwd vp u")
         _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1001, _CUDNN_T_VOID_P, 14, ptrs), "fwd vp p")
         ws_p = c_vp(ws.data_ptr())
         _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1003, _CUDNN_T_VOID_P, 1, ctypes.byref(ws_p)), "fwd vp ws")
@@ -2443,7 +2530,6 @@ def _cudnn_fp8_sdpa_fwd_v1(
         _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendExecute(handle, plan, vp), "fwd exec")
     finally:
         _CUDNN_LIB_GRAPH.cudnnBackendDestroyDescriptor(vp)
-        del ws, amax_sink
 
     if not need_bwd:
         return (
@@ -2546,20 +2632,14 @@ def _cudnn_fp8_sdpa_bwd_v1(
     plan, ws_bytes = _get_or_build_cudnn_bwd_plan(handle, dev_idx, B, H, Lq, Lkv, D, q_s, k_s, o_dt)
 
     const_sc = _get_cudnn_const_scalars(q_fp8.device)
-    amax_sink = torch.empty((4,), device=q_fp8.device, dtype=torch.float32)
-    ws = torch.empty(max(ws_bytes, 16), device=q_fp8.device, dtype=torch.uint8)
+    amax_sink, ws = _get_cudnn_dev_scratch(q_fp8.device, ws_bytes)
     sm_c = ctypes.c_float(float(sm_scale))
 
-    c_vp, c_i64 = ctypes.c_void_p, ctypes.c_int64
+    c_vp = ctypes.c_void_p
     base_s = qkv_scales.data_ptr()
     base_b = bwd_scales.data_ptr()
     base_c = const_sc.data_ptr()
     base_a = amax_sink.data_ptr()
-    uids = (c_i64 * 27)(
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
-        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-        40, 41, 42, 43,
-    )
     ptrs = (c_vp * 27)(
         q_fp8.data_ptr(),
         k_fp8.data_ptr(),
@@ -2592,7 +2672,7 @@ def _cudnn_fp8_sdpa_bwd_v1(
     vp = c_vp()
     _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendCreateDescriptor(_CUDNN_D_VP, ctypes.byref(vp)), "bwd vp")
     try:
-        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1000, _CUDNN_T_INT64, 27, uids), "bwd vp u")
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1000, _CUDNN_T_INT64, 27, _CUDNN_BWD_UIDS), "bwd vp u")
         _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1001, _CUDNN_T_VOID_P, 27, ptrs), "bwd vp p")
         ws_p = c_vp(ws.data_ptr())
         _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1003, _CUDNN_T_VOID_P, 1, ctypes.byref(ws_p)), "bwd vp ws")
@@ -2600,7 +2680,7 @@ def _cudnn_fp8_sdpa_bwd_v1(
         _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendExecute(handle, plan, vp), "bwd exec")
     finally:
         _CUDNN_LIB_GRAPH.cudnnBackendDestroyDescriptor(vp)
-        del ws, amax_sink, do_fp8, bwd_scales
+        del do_fp8, bwd_scales
 
     return dq, dk, dv
 
@@ -2791,27 +2871,52 @@ def enable_cudnn_fp8_sdpa(
     *,
     static_train_ls: frozenset[int] | set[int] | tuple[int, ...] | None = None,
     static_kv_ls: frozenset[int] | set[int] | tuple[int, ...] | None = None,
-    allow_asym_t8: bool = False,
+    allow_asym_t8: bool | None = None,
     ds_scale_coef: float = 0.25,
+    use_s15: bool = True,
+    use_delayed_amax: bool = True,
+    headrooms: tuple[float, float, float, float] | None = None,
 ) -> int:
-    """Enable or disable opt-in native cuDNN FP8 SDPA across all `FlashAttention3D` modules in `model`.
+    """Enable or disable native Blackwell cuDNN FP8 SDPA (with fused `S15` QKV-prep->FP8 by default).
 
     Automatically disables during `model.eval()`, variable-aspect validation, and `set_fp8_enabled(model, False)`
-    BF16 cooldown with zero persistent VRAM overhead.
+    BF16 cooldown with zero Dynamo recompiles. When `use_s15=True` and `allow_asym_t8 is None`, enables
+    `512^2 T=8 AsymKV` (`L_kv=2824`) automatically alongside `640^2` and `AsymKV-TopK` lengths.
     """
     eff_ls = frozenset(int(x) for x in static_train_ls) if static_train_ls is not None else STATIC_FP8_SDPA_TRAIN_LS
+    eff_allow_t8 = bool(use_s15) if allow_asym_t8 is None else bool(allow_asym_t8)
     if static_kv_ls is not None:
         eff_kv_ls = frozenset(int(x) for x in static_kv_ls)
     else:
-        eff_kv_ls = STATIC_FP8_SDPA_ASYM_KV_LS | ({2824} if allow_asym_t8 else set())
+        eff_kv_ls = STATIC_FP8_SDPA_ASYM_KV_LS | ({2824} if eff_allow_t8 else set())
+    eff_hr = DEFAULT_S15_HEADROOMS if headrooms is None else tuple(float(h) for h in headrooms)
+    if len(eff_hr) != S15_RING_NUM_SITES:
+        raise ValueError(f"Expected {S15_RING_NUM_SITES} S15 headrooms, got {len(eff_hr)}")
     count = 0
+    seen: set[int] = set()
     for mod in model.modules():
         orig = getattr(mod, "_orig_mod", mod)
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen:
+            continue
+        seen.add(oid)
         if isinstance(orig, FlashAttention3D):
+            was_en = bool(getattr(orig, "use_fp8_sdpa", False))
             orig.use_fp8_sdpa = bool(enabled)
             orig._fp8_sdpa_static_ls = eff_ls
             orig._fp8_sdpa_static_kv_ls = eff_kv_ls
             orig._fp8_sdpa_ds_scale_coef = float(ds_scale_coef)
+            orig.s15_fp8_sdpa_active = bool(use_s15)
+            orig._s15_use_delayed_amax = bool(use_delayed_amax)
+            orig._s15_headrooms = eff_hr
+            if bool(enabled) and bool(use_s15) and bool(use_delayed_amax):
+                p0 = next(orig.parameters(), None)
+                if p0 is not None and p0.is_cuda:
+                    ring = _s15_get_or_init_ring(orig, p0.device)
+                    if not was_en:
+                        reset_s15_amax_ring(ring)
             count += 1
     return count
 
@@ -2819,12 +2924,2547 @@ def enable_cudnn_fp8_sdpa(
 def set_fp8_sdpa_enabled(model: nn.Module, enabled: bool) -> int:
     """Toggle `use_fp8_sdpa` across all `FlashAttention3D` modules in `model` without altering static shape sets."""
     count = 0
+    en = bool(enabled)
+    seen: set[int] = set()
     for mod in model.modules():
         orig = getattr(mod, "_orig_mod", mod)
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen:
+            continue
+        seen.add(oid)
         if isinstance(orig, FlashAttention3D):
-            orig.use_fp8_sdpa = bool(enabled)
+            was_en = bool(orig.use_fp8_sdpa)
+            orig.use_fp8_sdpa = en
+            if en and (not was_en):
+                ring = getattr(orig, "_s15_fp8_sdpa_amax_ring", None)
+                if isinstance(ring, torch.Tensor):
+                    reset_s15_amax_ring(ring)
             count += 1
     return count
+
+
+# =============================================================================
+# Gen 9 Native S15: Fused QKV-Prep -> Direct cuDNN FP8 E4M3 + Delayed-Amax dO
+# (Zero monkey-patching, public `second_opt::s15_*` custom ops + AutocastCUDA)
+# =============================================================================
+
+S15_SITE_Q: int = 0
+S15_SITE_K: int = 1
+S15_SITE_V: int = 2
+S15_SITE_DO: int = 3
+S15_RING_NUM_SITES: int = 4
+S15_RING_SLOTS: int = 6  # [hist0, hist1, hist2, hist3, cur_max, next_amax]
+
+DEFAULT_S15_HEADROOMS: tuple[float, float, float, float] = (1.25, 1.25, 1.35, 2.50)
+
+_S15RingKey = tuple[str, int | None, int]
+_S15_RING_SEEDED_MASK: dict[_S15RingKey, int] = {}
+_S15_RING_FINALIZERS: dict[_S15RingKey, weakref.finalize] = {}
+_S15_RING_TOKENS: dict[_S15RingKey, object] = {}
+
+_ENABLE_S15_FAST_TRITON_LAUNCH: bool = True
+_S15_TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any]] = {}
+
+
+def _s15_ring_key(ring: torch.Tensor) -> _S15RingKey:
+    return (ring.device.type, ring.device.index, int(ring.data_ptr()))
+
+
+def _s15_cleanup_ring_key(key: _S15RingKey, token: object) -> None:
+    if _S15_RING_TOKENS.get(key) is token:
+        _S15_RING_SEEDED_MASK.pop(key, None)
+        _S15_RING_FINALIZERS.pop(key, None)
+        _S15_RING_TOKENS.pop(key, None)
+
+
+def _s15_attach_ring_finalizer(ring: torch.Tensor, key: _S15RingKey) -> None:
+    if key not in _S15_RING_FINALIZERS:
+        owner = ring._base if ring._base is not None else ring
+        try:
+            tok = object()
+            _S15_RING_TOKENS[key] = tok
+            _S15_RING_FINALIZERS[key] = weakref.finalize(owner, _s15_cleanup_ring_key, key, tok)
+        except TypeError:
+            pass
+
+
+def create_s15_amax_ring(device: torch.device | str) -> torch.Tensor:
+    """Create a fresh `[4, 6]` `int32` delayed-amax ring for `S15` (`Q, K, V, dO`)."""
+    ring = torch.zeros((S15_RING_NUM_SITES, S15_RING_SLOTS), device=device, dtype=torch.int32)
+    key = _s15_ring_key(ring)
+    old_fin = _S15_RING_FINALIZERS.pop(key, None)
+    if old_fin is not None:
+        old_fin.detach()
+    _S15_RING_SEEDED_MASK[key] = 0
+    _s15_attach_ring_finalizer(ring, key)
+    return ring
+
+
+def _is_s15_ring_seeded(ring: torch.Tensor, site_mask: int) -> bool:
+    return (_S15_RING_SEEDED_MASK.get(_s15_ring_key(ring), 0) & site_mask) == site_mask
+
+
+def _mark_s15_ring_seeded(ring: torch.Tensor, site_mask: int) -> None:
+    key = _s15_ring_key(ring)
+    _s15_attach_ring_finalizer(ring, key)
+    _S15_RING_SEEDED_MASK[key] = _S15_RING_SEEDED_MASK.get(key, 0) | site_mask
+
+
+def reset_s15_amax_ring(ring: torch.Tensor) -> None:
+    """Zero a single `S15` `amax_ring` and clear its seeded bitmask so the next step runs exact seeding."""
+    ring.zero_()
+    key = _s15_ring_key(ring)
+    _s15_attach_ring_finalizer(ring, key)
+    _S15_RING_SEEDED_MASK[key] = 0
+
+
+def _s15_get_or_init_ring(mod: nn.Module, device: torch.device) -> torch.Tensor:
+    ring = getattr(mod, "_s15_fp8_sdpa_amax_ring", None)
+    if not isinstance(ring, torch.Tensor) or ring.device != device:
+        ring = create_s15_amax_ring(device)
+        mod.register_buffer("_s15_fp8_sdpa_amax_ring", ring, persistent=False)
+    return ring
+
+
+def _s15_has_triton_hooks() -> bool:
+    if not _HAS_TRITON:
+        return True
+    rt = triton.knobs.runtime
+    if rt.debug or getattr(rt, "interpret", False):
+        return True
+    eh = rt.launch_enter_hook
+    if eh is not None and bool(getattr(eh, "calls", True)):
+        return True
+    xh = rt.launch_exit_hook
+    if xh is not None and bool(getattr(xh, "calls", True)):
+        return True
+    return False
+
+
+def _s15_int_spec_tag(v: int) -> int:
+    return 1 if v == 1 else (2 if (v % 16 == 0) else 0)
+
+
+def _s15_fast_triton_launch(
+    jit_fn: Any,
+    cache_key: Any,
+    grid: tuple[int, ...],
+    runtime_args: tuple[Any, ...],
+    constexpr_kwargs: dict[str, Any],
+    device: torch.device,
+) -> None:
+    aligned_16 = all((not isinstance(a, torch.Tensor)) or ((a.data_ptr() & 15) == 0) for a in runtime_args)
+    entry = _S15_TRITON_CK_CACHE.get(cache_key) if (_ENABLE_S15_FAST_TRITON_LAUNCH and aligned_16) else None
+    if entry is not None and not _s15_has_triton_hooks():
+        run_fn, fn_handle, packed_meta = entry
+        g0 = grid[0]
+        g1 = grid[1] if len(grid) > 1 else 1
+        g2 = grid[2] if len(grid) > 2 else 1
+        run_fn(
+            g0, g1, g2,
+            torch.cuda.current_stream(device).cuda_stream,
+            fn_handle, packed_meta,
+            None, None, None,
+            *runtime_args,
+        )
+        return
+    ck = jit_fn[grid](*runtime_args, **constexpr_kwargs)
+    if (
+        _ENABLE_S15_FAST_TRITON_LAUNCH
+        and aligned_16
+        and ck is not None
+        and entry is None
+        and not _s15_has_triton_hooks()
+        and hasattr(ck, "run")
+        and hasattr(ck, "function")
+        and hasattr(ck, "packed_metadata")
+    ):
+        _S15_TRITON_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata)
+
+
+def _s15_cast_cuda_autocast_fp(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+    return t.to(dtype=dt) if (t.is_cuda and t.is_floating_point() and t.dtype != dt) else t
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _s15_rotate_amax_ring_kernel(
+        ring_ptr,  # [4, 6] int32
+        NUM_SITES: tl.constexpr,
+    ):
+        s = tl.arange(0, 8)
+        m = s < NUM_SITES
+        base = s * 6
+        h0 = tl.load(ring_ptr + base + 0, mask=m, other=0)
+        h1 = tl.load(ring_ptr + base + 1, mask=m, other=0)
+        h2 = tl.load(ring_ptr + base + 2, mask=m, other=0)
+        nxt = tl.load(ring_ptr + base + 5, mask=m, other=0)
+        has_nxt = nxt > 0
+        nh0 = tl.where(has_nxt, nxt, h0)
+        nh1 = tl.where(has_nxt, h0, h1)
+        nh2 = tl.where(has_nxt, h1, h2)
+        h3_old = tl.load(ring_ptr + base + 3, mask=m, other=0)
+        nh3 = tl.where(has_nxt, h2, h3_old)
+        cur_max = tl.maximum(tl.maximum(nh0, nh1), tl.maximum(nh2, nh3))
+        tl.store(ring_ptr + base + 0, nh0, mask=m)
+        tl.store(ring_ptr + base + 1, nh1, mask=m)
+        tl.store(ring_ptr + base + 2, nh2, mask=m)
+        tl.store(ring_ptr + base + 3, nh3, mask=m)
+        tl.store(ring_ptr + base + 4, cur_max, mask=m)
+        tl.store(ring_ptr + base + 5, tl.zeros_like(nh0), mask=m)
+
+    @triton.jit
+    def _s15_seed_ring_from_qkv_scales_kernel(
+        qkv_scales_ptr,  # [4] f32 = [s_q, s_k, s_v, amax_v]
+        ring_ptr,        # [4, 6] int32
+    ):
+        aq = tl.maximum(tl.load(qkv_scales_ptr + 0) * 448.0, 1e-12)
+        ak = tl.maximum(tl.load(qkv_scales_ptr + 1) * 448.0, 1e-12)
+        av = tl.maximum(tl.load(qkv_scales_ptr + 3), 1e-12)
+        aq_i = tl.cast(aq, tl.int32, bitcast=True)
+        ak_i = tl.cast(ak, tl.int32, bitcast=True)
+        av_i = tl.cast(av, tl.int32, bitcast=True)
+        offs = tl.arange(0, 8)
+        m5 = offs < 5
+        tl.store(ring_ptr + 0 * 6 + offs, aq_i, mask=m5)
+        tl.store(ring_ptr + 1 * 6 + offs, ak_i, mask=m5)
+        tl.store(ring_ptr + 2 * 6 + offs, av_i, mask=m5)
+        tl.store(ring_ptr + 0 * 6 + 5, 0)
+        tl.store(ring_ptr + 1 * 6 + 5, 0)
+        tl.store(ring_ptr + 2 * 6 + 5, 0)
+
+    @triton.jit
+    def _s15_seed_ring_from_do_scales_kernel(
+        bwd_scales_ptr,  # [3] f32 = [s_do, scale_dp, descale_dp]
+        ring_ptr,        # [4, 6] int32
+    ):
+        ado = tl.maximum(tl.load(bwd_scales_ptr + 0) * 448.0, 1e-12)
+        ado_i = tl.cast(ado, tl.int32, bitcast=True)
+        offs = tl.arange(0, 8)
+        m5 = offs < 5
+        tl.store(ring_ptr + 3 * 6 + offs, ado_i, mask=m5)
+        tl.store(ring_ptr + 3 * 6 + 5, 0)
+
+    @triton.jit
+    def _s15_fa3d_qkv_prep_fp8_delayed_kernel(
+        q_in_ptr,
+        k_in_ptr,
+        v_in_ptr,
+        v0_ptr,
+        qw_ptr,
+        kw_ptr,
+        v_logit_ptr,
+        cos_q_ptr,
+        sin_q_ptr,
+        cos_k_ptr,
+        sin_k_ptr,
+        ring_ptr,
+        q_fp8_ptr,
+        k_fp8_ptr,
+        v_fp8_ptr,
+        qkv_scales_ptr,
+        rstd_q_ptr,
+        rstd_k_ptr,
+        k_bf16_ptr,
+        v_bf16_ptr,
+        L_q,
+        L_kv,
+        n_prefix,
+        n_tiles_q,
+        hr_q,
+        hr_k,
+        hr_v,
+        H: tl.constexpr,
+        H_CHUNK: tl.constexpr,
+        HALF_D: tl.constexpr,
+        eps: tl.constexpr,
+        USE_Q_NORM: tl.constexpr,
+        USE_K_NORM: tl.constexpr,
+        USE_ROPE: tl.constexpr,
+        BATCHED_K_ROPE: tl.constexpr,
+        HAS_V0: tl.constexpr,
+        HAS_V_LAM: tl.constexpr,
+        OUT_BHLD: tl.constexpr,
+        STORE_K_BF16: tl.constexpr,
+        STORE_V_BF16: tl.constexpr,
+        UPDATE_NEXT: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+        BLOCK_HD: tl.constexpr,
+    ):
+        tile_id = tl.program_id(0)
+        bhc = tl.program_id(1)
+        H_GROUPS: tl.constexpr = H // H_CHUNK
+        b = bhc // H_GROUPS
+        h_base = (bhc % H_GROUPS) * H_CHUNK
+
+        D: tl.constexpr = 2 * HALF_D
+        inv_D: tl.constexpr = 1.0 / float(D)
+        d_offs = tl.arange(0, BLOCK_HD)
+        d_mask = d_offs < HALF_D
+
+        if tile_id == 0 and bhc == 0:
+            q_raw_i = tl.load(ring_ptr + 0 * 6 + 4)
+            k_raw_i = tl.load(ring_ptr + 1 * 6 + 4)
+            v_raw_i = tl.load(ring_ptr + 2 * 6 + 4)
+            aq_eff = tl.maximum(tl.where(q_raw_i > 0, tl.cast(q_raw_i, tl.float32, bitcast=True) * hr_q, 4.0), 1e-12)
+            ak_eff = tl.maximum(tl.where(k_raw_i > 0, tl.cast(k_raw_i, tl.float32, bitcast=True) * hr_k, 4.0), 1e-12)
+            av_eff = tl.maximum(tl.where(v_raw_i > 0, tl.cast(v_raw_i, tl.float32, bitcast=True) * hr_v, 8.0), 1e-12)
+            tl.store(qkv_scales_ptr + 0, aq_eff * (1.0 / 448.0))
+            tl.store(qkv_scales_ptr + 1, ak_eff * (1.0 / 448.0))
+            tl.store(qkv_scales_ptr + 2, av_eff * (1.0 / 448.0))
+            tl.store(qkv_scales_ptr + 3, av_eff)
+
+        if tile_id < n_tiles_q:
+            l_offs = tile_id * BLOCK_L + tl.arange(0, BLOCK_L)
+            l_mask = l_offs < L_q
+            mask_2d = l_mask[:, None] & d_mask[None, :]
+
+            q_raw_i = tl.load(ring_ptr + 0 * 6 + 4)
+            aq_eff = tl.maximum(tl.where(q_raw_i > 0, tl.cast(q_raw_i, tl.float32, bitcast=True) * hr_q, 4.0), 1e-12)
+            inv_sq = 448.0 / aq_eff
+
+            if USE_ROPE:
+                rot_l = tl.maximum(l_offs - n_prefix, 0)
+                rot_m = (l_offs >= n_prefix) & l_mask
+                cs_offs = rot_l[:, None].to(tl.int64) * HALF_D + d_offs[None, :].to(tl.int64)
+                cos_q = tl.load(cos_q_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
+                sin_q = tl.load(sin_q_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+
+            if USE_Q_NORM:
+                qw1 = tl.load(qw_ptr + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+                qw2 = tl.load(qw_ptr + HALF_D + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+
+            row_b = b.to(tl.int64) * L_q + l_offs.to(tl.int64)
+            local_max_q = tl.full((), 0.0, dtype=tl.float32)
+            for hc in tl.static_range(H_CHUNK):
+                h = h_base + hc
+                in_base = (row_b * H + h)[:, None] * D + d_offs[None, :].to(tl.int64)
+                x1 = tl.load(q_in_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                x2 = tl.load(q_in_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+
+                if USE_Q_NORM:
+                    ss = tl.sum(x1 * x1 + x2 * x2, axis=1)
+                    rstd = tl.rsqrt(ss * inv_D + eps)
+                    tl.store(rstd_q_ptr + row_b * H + h, rstd, mask=l_mask)
+                    x1 = x1 * rstd[:, None] * qw1
+                    x2 = x2 * rstd[:, None] * qw2
+
+                if USE_ROPE:
+                    y1 = x1 * cos_q - x2 * sin_q
+                    y2 = x1 * sin_q + x2 * cos_q
+                else:
+                    y1, y2 = x1, x2
+
+                if UPDATE_NEXT:
+                    a1 = tl.abs(y1)
+                    a2 = tl.abs(y2)
+                    a1 = tl.where(mask_2d, tl.where(a1 == a1, tl.minimum(a1, 3.4e38), 3.4e38), 0.0)
+                    a2 = tl.where(mask_2d, tl.where(a2 == a2, tl.minimum(a2, 3.4e38), 3.4e38), 0.0)
+                    local_max_q = tl.maximum(local_max_q, tl.max(tl.maximum(a1, a2)))
+
+                q1_fp8 = tl.clamp(y1 * inv_sq, -448.0, 448.0).to(tl.float8e4nv)
+                q2_fp8 = tl.clamp(y2 * inv_sq, -448.0, 448.0).to(tl.float8e4nv)
+
+                if OUT_BHLD:
+                    out_base = ((b.to(tl.int64) * H + h) * L_q + l_offs.to(tl.int64))[:, None] * D + d_offs[None, :].to(tl.int64)
+                else:
+                    out_base = in_base
+                tl.store(q_fp8_ptr + out_base, q1_fp8, mask=mask_2d)
+                tl.store(q_fp8_ptr + out_base + HALF_D, q2_fp8, mask=mask_2d)
+
+            if UPDATE_NEXT:
+                tl.atomic_max(ring_ptr + 0 * 6 + 5, tl.cast(local_max_q, tl.int32, bitcast=True))
+        else:
+            kv_tile = tile_id - n_tiles_q
+            l_offs = kv_tile * BLOCK_L + tl.arange(0, BLOCK_L)
+            l_mask = l_offs < L_kv
+            mask_2d = l_mask[:, None] & d_mask[None, :]
+
+            k_raw_i = tl.load(ring_ptr + 1 * 6 + 4)
+            v_raw_i = tl.load(ring_ptr + 2 * 6 + 4)
+            ak_eff = tl.maximum(tl.where(k_raw_i > 0, tl.cast(k_raw_i, tl.float32, bitcast=True) * hr_k, 4.0), 1e-12)
+            av_eff = tl.maximum(tl.where(v_raw_i > 0, tl.cast(v_raw_i, tl.float32, bitcast=True) * hr_v, 8.0), 1e-12)
+            inv_sk = 448.0 / ak_eff
+            inv_sv = 448.0 / av_eff
+
+            if USE_ROPE:
+                rot_l = tl.maximum(l_offs - n_prefix, 0)
+                rot_m = (l_offs >= n_prefix) & l_mask
+                k_b_off = (b.to(tl.int64) * (L_kv - n_prefix) * HALF_D) if BATCHED_K_ROPE else tl.full((), 0, tl.int64)
+                cs_offs = k_b_off + rot_l[:, None].to(tl.int64) * HALF_D + d_offs[None, :].to(tl.int64)
+                cos_k = tl.load(cos_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
+                sin_k = tl.load(sin_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+
+            if USE_K_NORM:
+                kw1 = tl.load(kw_ptr + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+                kw2 = tl.load(kw_ptr + HALF_D + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+
+            row_b = b.to(tl.int64) * L_kv + l_offs.to(tl.int64)
+            local_max_k = tl.full((), 0.0, dtype=tl.float32)
+            local_max_v = tl.full((), 0.0, dtype=tl.float32)
+            for hc in tl.static_range(H_CHUNK):
+                h = h_base + hc
+                in_base = (row_b * H + h)[:, None] * D + d_offs[None, :].to(tl.int64)
+                if OUT_BHLD:
+                    out_base = ((b.to(tl.int64) * H + h) * L_kv + l_offs.to(tl.int64))[:, None] * D + d_offs[None, :].to(tl.int64)
+                else:
+                    out_base = in_base
+
+                kx1 = tl.load(k_in_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                kx2 = tl.load(k_in_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                if USE_K_NORM:
+                    ss = tl.sum(kx1 * kx1 + kx2 * kx2, axis=1)
+                    rstd = tl.rsqrt(ss * inv_D + eps)
+                    tl.store(rstd_k_ptr + row_b * H + h, rstd, mask=l_mask)
+                    kx1 = kx1 * rstd[:, None] * kw1
+                    kx2 = kx2 * rstd[:, None] * kw2
+                if USE_ROPE:
+                    ky1 = kx1 * cos_k - kx2 * sin_k
+                    ky2 = kx1 * sin_k + kx2 * cos_k
+                else:
+                    ky1, ky2 = kx1, kx2
+
+                if STORE_K_BF16:
+                    tl.store(k_bf16_ptr + in_base, ky1, mask=mask_2d)
+                    tl.store(k_bf16_ptr + in_base + HALF_D, ky2, mask=mask_2d)
+
+                if UPDATE_NEXT:
+                    ka1 = tl.abs(ky1)
+                    ka2 = tl.abs(ky2)
+                    ka1 = tl.where(mask_2d, tl.where(ka1 == ka1, tl.minimum(ka1, 3.4e38), 3.4e38), 0.0)
+                    ka2 = tl.where(mask_2d, tl.where(ka2 == ka2, tl.minimum(ka2, 3.4e38), 3.4e38), 0.0)
+                    local_max_k = tl.maximum(local_max_k, tl.max(tl.maximum(ka1, ka2)))
+
+                tl.store(k_fp8_ptr + out_base, tl.clamp(ky1 * inv_sk, -448.0, 448.0).to(tl.float8e4nv), mask=mask_2d)
+                tl.store(k_fp8_ptr + out_base + HALF_D, tl.clamp(ky2 * inv_sk, -448.0, 448.0).to(tl.float8e4nv), mask=mask_2d)
+
+                vx1 = tl.load(v_in_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                vx2 = tl.load(v_in_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                if HAS_V0:
+                    v01 = tl.load(v0_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                    v02 = tl.load(v0_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                    if HAS_V_LAM:
+                        lam = tl.sigmoid(tl.load(v_logit_ptr + h).to(tl.float32))
+                    else:
+                        lam = 0.5
+                    vy1 = (1.0 - lam) * vx1 + lam * v01
+                    vy2 = (1.0 - lam) * vx2 + lam * v02
+                else:
+                    vy1, vy2 = vx1, vx2
+
+                if STORE_V_BF16:
+                    tl.store(v_bf16_ptr + in_base, vy1, mask=mask_2d)
+                    tl.store(v_bf16_ptr + in_base + HALF_D, vy2, mask=mask_2d)
+
+                if UPDATE_NEXT:
+                    va1 = tl.abs(vy1)
+                    va2 = tl.abs(vy2)
+                    va1 = tl.where(mask_2d, tl.where(va1 == va1, tl.minimum(va1, 3.4e38), 3.4e38), 0.0)
+                    va2 = tl.where(mask_2d, tl.where(va2 == va2, tl.minimum(va2, 3.4e38), 3.4e38), 0.0)
+                    local_max_v = tl.maximum(local_max_v, tl.max(tl.maximum(va1, va2)))
+
+                tl.store(v_fp8_ptr + out_base, tl.clamp(vy1 * inv_sv, -448.0, 448.0).to(tl.float8e4nv), mask=mask_2d)
+                tl.store(v_fp8_ptr + out_base + HALF_D, tl.clamp(vy2 * inv_sv, -448.0, 448.0).to(tl.float8e4nv), mask=mask_2d)
+
+            if UPDATE_NEXT:
+                tl.atomic_max(ring_ptr + 1 * 6 + 5, tl.cast(local_max_k, tl.int32, bitcast=True))
+                tl.atomic_max(ring_ptr + 2 * 6 + 5, tl.cast(local_max_v, tl.int32, bitcast=True))
+
+    @triton.jit
+    def _s15_fa3d_qkv_prep_bf16_and_amax_kernel(
+        q_in_ptr,
+        k_in_ptr,
+        v_in_ptr,
+        v0_ptr,
+        qw_ptr,
+        kw_ptr,
+        v_logit_ptr,
+        cos_q_ptr,
+        sin_q_ptr,
+        cos_k_ptr,
+        sin_k_ptr,
+        q_out_ptr,
+        k_out_ptr,
+        v_out_ptr,
+        rstd_q_ptr,
+        rstd_k_ptr,
+        amax_i32_ptr,
+        L_q,
+        L_kv,
+        n_prefix,
+        n_tiles_q,
+        H: tl.constexpr,
+        H_CHUNK: tl.constexpr,
+        HALF_D: tl.constexpr,
+        eps: tl.constexpr,
+        USE_Q_NORM: tl.constexpr,
+        USE_K_NORM: tl.constexpr,
+        USE_ROPE: tl.constexpr,
+        BATCHED_K_ROPE: tl.constexpr,
+        HAS_V0: tl.constexpr,
+        HAS_V_LAM: tl.constexpr,
+        OUT_BHLD: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+        BLOCK_HD: tl.constexpr,
+    ):
+        tile_id = tl.program_id(0)
+        bhc = tl.program_id(1)
+        H_GROUPS: tl.constexpr = H // H_CHUNK
+        b = bhc // H_GROUPS
+        h_base = (bhc % H_GROUPS) * H_CHUNK
+
+        D: tl.constexpr = 2 * HALF_D
+        inv_D: tl.constexpr = 1.0 / float(D)
+        d_offs = tl.arange(0, BLOCK_HD)
+        d_mask = d_offs < HALF_D
+
+        if tile_id < n_tiles_q:
+            l_offs = tile_id * BLOCK_L + tl.arange(0, BLOCK_L)
+            l_mask = l_offs < L_q
+            mask_2d = l_mask[:, None] & d_mask[None, :]
+            if USE_ROPE:
+                rot_l = tl.maximum(l_offs - n_prefix, 0)
+                rot_m = (l_offs >= n_prefix) & l_mask
+                cs_offs = rot_l[:, None].to(tl.int64) * HALF_D + d_offs[None, :].to(tl.int64)
+                cos_q = tl.load(cos_q_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
+                sin_q = tl.load(sin_q_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+            if USE_Q_NORM:
+                qw1 = tl.load(qw_ptr + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+                qw2 = tl.load(qw_ptr + HALF_D + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+
+            row_b = b.to(tl.int64) * L_q + l_offs.to(tl.int64)
+            local_max_q = tl.full((), 0.0, dtype=tl.float32)
+            for hc in tl.static_range(H_CHUNK):
+                h = h_base + hc
+                in_base = (row_b * H + h)[:, None] * D + d_offs[None, :].to(tl.int64)
+                x1 = tl.load(q_in_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                x2 = tl.load(q_in_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                if USE_Q_NORM:
+                    ss = tl.sum(x1 * x1 + x2 * x2, axis=1)
+                    rstd = tl.rsqrt(ss * inv_D + eps)
+                    tl.store(rstd_q_ptr + row_b * H + h, rstd, mask=l_mask)
+                    x1 = x1 * rstd[:, None] * qw1
+                    x2 = x2 * rstd[:, None] * qw2
+                if USE_ROPE:
+                    y1 = x1 * cos_q - x2 * sin_q
+                    y2 = x1 * sin_q + x2 * cos_q
+                else:
+                    y1, y2 = x1, x2
+
+                a1 = tl.abs(y1)
+                a2 = tl.abs(y2)
+                a1 = tl.where(mask_2d, tl.where(a1 == a1, tl.minimum(a1, 3.4e38), 3.4e38), 0.0)
+                a2 = tl.where(mask_2d, tl.where(a2 == a2, tl.minimum(a2, 3.4e38), 3.4e38), 0.0)
+                local_max_q = tl.maximum(local_max_q, tl.max(tl.maximum(a1, a2)))
+
+                if OUT_BHLD:
+                    out_base = ((b.to(tl.int64) * H + h) * L_q + l_offs.to(tl.int64))[:, None] * D + d_offs[None, :].to(tl.int64)
+                else:
+                    out_base = in_base
+                tl.store(q_out_ptr + out_base, y1, mask=mask_2d)
+                tl.store(q_out_ptr + out_base + HALF_D, y2, mask=mask_2d)
+
+            tl.atomic_max(amax_i32_ptr + 0, tl.cast(local_max_q, tl.int32, bitcast=True))
+        else:
+            kv_tile = tile_id - n_tiles_q
+            l_offs = kv_tile * BLOCK_L + tl.arange(0, BLOCK_L)
+            l_mask = l_offs < L_kv
+            mask_2d = l_mask[:, None] & d_mask[None, :]
+            if USE_ROPE:
+                rot_l = tl.maximum(l_offs - n_prefix, 0)
+                rot_m = (l_offs >= n_prefix) & l_mask
+                k_b_off = (b.to(tl.int64) * (L_kv - n_prefix) * HALF_D) if BATCHED_K_ROPE else tl.full((), 0, tl.int64)
+                cs_offs = k_b_off + rot_l[:, None].to(tl.int64) * HALF_D + d_offs[None, :].to(tl.int64)
+                cos_k = tl.load(cos_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
+                sin_k = tl.load(sin_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+            if USE_K_NORM:
+                kw1 = tl.load(kw_ptr + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+                kw2 = tl.load(kw_ptr + HALF_D + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+
+            row_b = b.to(tl.int64) * L_kv + l_offs.to(tl.int64)
+            local_max_k = tl.full((), 0.0, dtype=tl.float32)
+            local_max_v = tl.full((), 0.0, dtype=tl.float32)
+            for hc in tl.static_range(H_CHUNK):
+                h = h_base + hc
+                in_base = (row_b * H + h)[:, None] * D + d_offs[None, :].to(tl.int64)
+                if OUT_BHLD:
+                    out_base = ((b.to(tl.int64) * H + h) * L_kv + l_offs.to(tl.int64))[:, None] * D + d_offs[None, :].to(tl.int64)
+                else:
+                    out_base = in_base
+
+                kx1 = tl.load(k_in_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                kx2 = tl.load(k_in_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                if USE_K_NORM:
+                    ss = tl.sum(kx1 * kx1 + kx2 * kx2, axis=1)
+                    rstd = tl.rsqrt(ss * inv_D + eps)
+                    tl.store(rstd_k_ptr + row_b * H + h, rstd, mask=l_mask)
+                    kx1 = kx1 * rstd[:, None] * kw1
+                    kx2 = kx2 * rstd[:, None] * kw2
+                if USE_ROPE:
+                    ky1 = kx1 * cos_k - kx2 * sin_k
+                    ky2 = kx1 * sin_k + kx2 * cos_k
+                else:
+                    ky1, ky2 = kx1, kx2
+
+                ka1 = tl.abs(ky1)
+                ka2 = tl.abs(ky2)
+                ka1 = tl.where(mask_2d, tl.where(ka1 == ka1, tl.minimum(ka1, 3.4e38), 3.4e38), 0.0)
+                ka2 = tl.where(mask_2d, tl.where(ka2 == ka2, tl.minimum(ka2, 3.4e38), 3.4e38), 0.0)
+                local_max_k = tl.maximum(local_max_k, tl.max(tl.maximum(ka1, ka2)))
+                tl.store(k_out_ptr + out_base, ky1, mask=mask_2d)
+                tl.store(k_out_ptr + out_base + HALF_D, ky2, mask=mask_2d)
+
+                vx1 = tl.load(v_in_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                vx2 = tl.load(v_in_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                if HAS_V0:
+                    v01 = tl.load(v0_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                    v02 = tl.load(v0_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                    if HAS_V_LAM:
+                        lam = tl.sigmoid(tl.load(v_logit_ptr + h).to(tl.float32))
+                    else:
+                        lam = 0.5
+                    vy1 = (1.0 - lam) * vx1 + lam * v01
+                    vy2 = (1.0 - lam) * vx2 + lam * v02
+                else:
+                    vy1, vy2 = vx1, vx2
+
+                va1 = tl.abs(vy1)
+                va2 = tl.abs(vy2)
+                va1 = tl.where(mask_2d, tl.where(va1 == va1, tl.minimum(va1, 3.4e38), 3.4e38), 0.0)
+                va2 = tl.where(mask_2d, tl.where(va2 == va2, tl.minimum(va2, 3.4e38), 3.4e38), 0.0)
+                local_max_v = tl.maximum(local_max_v, tl.max(tl.maximum(va1, va2)))
+                tl.store(v_out_ptr + out_base, vy1, mask=mask_2d)
+                tl.store(v_out_ptr + out_base + HALF_D, vy2, mask=mask_2d)
+
+            tl.atomic_max(amax_i32_ptr + 1, tl.cast(local_max_k, tl.int32, bitcast=True))
+            tl.atomic_max(amax_i32_ptr + 2, tl.cast(local_max_v, tl.int32, bitcast=True))
+
+    @triton.jit
+    def _s15_fp8_do_delayed_quant_kernel(
+        do_ptr,
+        ring_ptr,
+        qkv_scales_ptr,
+        out_fp8_ptr,
+        bwd_scales_ptr,
+        N,
+        hr_do,
+        sm_ds_coef,
+        UPDATE_NEXT: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        n_progs = tl.num_programs(0).to(tl.int64)
+        N64 = tl.full((), N, tl.int64)
+        offs = tl.arange(0, BLOCK).to(tl.int64)
+
+        raw_i = tl.load(ring_ptr + 3 * 6 + 4)
+        amax_do = tl.maximum(tl.where(raw_i > 0, tl.cast(raw_i, tl.float32, bitcast=True) * hr_do, 0.5), 1e-12)
+        s_do = amax_do * (1.0 / 448.0)
+        inv_scale = 448.0 / amax_do
+
+        if pid == 0:
+            amax_v = tl.load(qkv_scales_ptr + 3)
+            est_ds = tl.clamp(amax_do * amax_v * sm_ds_coef, 1e-20, 1e20)
+            tl.store(bwd_scales_ptr + 0, s_do)
+            tl.store(bwd_scales_ptr + 1, 448.0 / est_ds)
+            tl.store(bwd_scales_ptr + 2, est_ds * (1.0 / 448.0))
+
+        local_max = tl.full((), 0.0, dtype=tl.float32)
+        base = pid * BLOCK
+        stride = n_progs * BLOCK
+        while base < N64:
+            idx = base + offs
+            m = idx < N64
+            xv = tl.load(do_ptr + idx, mask=m, other=0.0).to(tl.float32)
+            if UPDATE_NEXT:
+                ax = tl.abs(xv)
+                ax = tl.where(m, tl.where(ax == ax, tl.minimum(ax, 3.4e38), 3.4e38), 0.0)
+                local_max = tl.maximum(local_max, tl.max(ax, axis=0))
+            qv = tl.clamp(xv * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
+            tl.store(out_fp8_ptr + idx, qv, mask=m)
+            base += stride
+
+        if UPDATE_NEXT:
+            tl.atomic_max(ring_ptr + 3 * 6 + 5, tl.cast(local_max, tl.int32, bitcast=True))
+
+    @triton.jit
+    def _s15_fp8_do_delayed_quant_strided_kernel(
+        do_ptr,          # [B, H, L_q, D] bf16/fp16 strided (stride(-1) == 1)
+        ring_ptr,        # [4, 6] int32 delayed-amax ring (site 3)
+        qkv_scales_ptr,  # [4] f32 (`qkv_scales[3] == amax_v`)
+        out_fp8_ptr,     # [B, H, L_q, D] fp8e4m3 strided (stride(-1) == 1)
+        bwd_scales_ptr,  # [3] f32: [s_do, scale_dp, descale_dp]
+        src_sb, src_sh, src_sl,
+        dst_sb, dst_sh, dst_sl,
+        B,
+        H,
+        L_q,
+        n_tiles_l,
+        hr_do,
+        sm_ds_coef,
+        D: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+        UPDATE_NEXT: tl.constexpr,
+    ):
+        """`S15b` Persistent Zero-Copy Strided 1-Pass Delayed-Amax `dO (BLHD <-> BHLD) -> FP8 E4M3`."""
+        pid = tl.program_id(0).to(tl.int64)
+        n_progs = tl.num_programs(0).to(tl.int64)
+        H64 = tl.full((), H, tl.int64)
+        L64 = tl.full((), L_q, tl.int64)
+        ntl64 = tl.full((), n_tiles_l, tl.int64)
+        total_tiles = tl.full((), B, tl.int64) * H64 * ntl64
+        ssb = tl.full((), src_sb, tl.int64)
+        ssh = tl.full((), src_sh, tl.int64)
+        ssl = tl.full((), src_sl, tl.int64)
+        dsb = tl.full((), dst_sb, tl.int64)
+        dsh = tl.full((), dst_sh, tl.int64)
+        dsl = tl.full((), dst_sl, tl.int64)
+
+        raw_i = tl.load(ring_ptr + 3 * 6 + 4)
+        amax_do = tl.maximum(
+            tl.where(raw_i > 0, tl.cast(raw_i, tl.float32, bitcast=True) * hr_do, 0.5),
+            1e-12,
+        )
+        s_do = amax_do * (1.0 / 448.0)
+        inv_scale = 448.0 / amax_do
+
+        if pid == 0:
+            amax_v = tl.load(qkv_scales_ptr + 3)
+            est_ds = tl.clamp(amax_do * amax_v * sm_ds_coef, 1e-20, 1e20)
+            tl.store(bwd_scales_ptr + 0, s_do)
+            tl.store(bwd_scales_ptr + 1, 448.0 / est_ds)
+            tl.store(bwd_scales_ptr + 2, est_ds * (1.0 / 448.0))
+
+        l_local = tl.arange(0, BLOCK_L).to(tl.int64)
+        d_offs = tl.arange(0, D).to(tl.int64)
+        local_max = tl.full((), 0.0, dtype=tl.float32)
+
+        t_idx = pid
+        while t_idx < total_tiles:
+            bh = t_idx // ntl64
+            tl_id = t_idx % ntl64
+            b = bh // H64
+            h = bh % H64
+            l_offs = tl_id * BLOCK_L + l_local
+            m = (l_offs < L64)[:, None]
+            src_offs = b * ssb + h * ssh + l_offs[:, None] * ssl + d_offs[None, :]
+            dst_offs = b * dsb + h * dsh + l_offs[:, None] * dsl + d_offs[None, :]
+            xv = tl.load(do_ptr + src_offs, mask=m, other=0.0).to(tl.float32)
+            if UPDATE_NEXT:
+                ax = tl.abs(xv)
+                ax = tl.where(m, tl.where(ax == ax, tl.minimum(ax, 3.4e38), 3.4e38), 0.0)
+                local_max = tl.maximum(local_max, tl.max(ax))
+            qv = tl.clamp(xv * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
+            tl.store(out_fp8_ptr + dst_offs, qv, mask=m)
+            t_idx += n_progs
+
+        if UPDATE_NEXT:
+            tl.atomic_max(ring_ptr + 3 * 6 + 5, tl.cast(local_max, tl.int32, bitcast=True))
+
+    @triton.jit
+    def _s15_fa3d_qkv_prep_bwd_kernel(
+        q_in_ptr,
+        k_in_ptr,
+        v_in_ptr,
+        v0_ptr,
+        qw_ptr,
+        kw_ptr,
+        v_logit_ptr,
+        rstd_q_ptr,
+        rstd_k_ptr,
+        cos_q_ptr,
+        sin_q_ptr,
+        cos_k_ptr,
+        sin_k_ptr,
+        dq_out_ptr,
+        dk_out_ptr,
+        dv_out_ptr,
+        dq_in_ptr,
+        dk_in_ptr,
+        dv_in_ptr,
+        dv0_ptr,
+        dqw_part_ptr,
+        dkw_part_ptr,
+        dvlam_part_ptr,
+        dqo_sb, dqo_sl, dqo_sh,
+        dko_sb, dko_sl, dko_sh,
+        dvo_sb, dvo_sl, dvo_sh,
+        L_q,
+        L_kv,
+        n_prefix,
+        n_tiles_q,
+        n_tiles_kv,
+        n_ctas_q,
+        n_ctas_kv,
+        H: tl.constexpr,
+        H_CHUNK: tl.constexpr,
+        HALF_D: tl.constexpr,
+        USE_Q_NORM: tl.constexpr,
+        USE_K_NORM: tl.constexpr,
+        USE_ROPE: tl.constexpr,
+        BATCHED_K_ROPE: tl.constexpr,
+        HAS_V0: tl.constexpr,
+        HAS_V_LAM: tl.constexpr,
+        SKIP_V: tl.constexpr,
+        BLOCK_L: tl.constexpr,
+        BLOCK_HD: tl.constexpr,
+    ):
+        cta_id = tl.program_id(0)
+        bhc = tl.program_id(1)
+        H_GROUPS: tl.constexpr = H // H_CHUNK
+        b = bhc // H_GROUPS
+        h_group = bhc % H_GROUPS
+        h_base = h_group * H_CHUNK
+
+        D: tl.constexpr = 2 * HALF_D
+        inv_D: tl.constexpr = 1.0 / float(D)
+        d_offs = tl.arange(0, BLOCK_HD)
+        d_mask = d_offs < HALF_D
+
+        if cta_id < n_ctas_q:
+            if USE_Q_NORM:
+                qw1 = tl.load(qw_ptr + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+                qw2 = tl.load(qw_ptr + HALF_D + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+                dqw1_acc = tl.zeros((BLOCK_HD,), dtype=tl.float32)
+                dqw2_acc = tl.zeros((BLOCK_HD,), dtype=tl.float32)
+
+            t_idx = cta_id
+            while t_idx < n_tiles_q:
+                l_offs = t_idx * BLOCK_L + tl.arange(0, BLOCK_L)
+                l_mask = l_offs < L_q
+                mask_2d = l_mask[:, None] & d_mask[None, :]
+
+                if USE_ROPE:
+                    rot_l = tl.maximum(l_offs - n_prefix, 0)
+                    rot_m = (l_offs >= n_prefix) & l_mask
+                    cs_offs = rot_l[:, None].to(tl.int64) * HALF_D + d_offs[None, :].to(tl.int64)
+                    cos_q = tl.load(cos_q_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
+                    sin_q = tl.load(sin_q_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+
+                row_b = b.to(tl.int64) * L_q + l_offs.to(tl.int64)
+                for hc in tl.static_range(H_CHUNK):
+                    h = h_base + hc
+                    dqo_base = (
+                        b.to(tl.int64) * dqo_sb
+                        + l_offs[:, None].to(tl.int64) * dqo_sl
+                        + h.to(tl.int64) * dqo_sh
+                        + d_offs[None, :].to(tl.int64)
+                    )
+                    dy1 = tl.load(dq_out_ptr + dqo_base, mask=mask_2d, other=0.0).to(tl.float32)
+                    dy2 = tl.load(dq_out_ptr + dqo_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+
+                    if USE_ROPE:
+                        dn1 = dy1 * cos_q + dy2 * sin_q
+                        dn2 = -dy1 * sin_q + dy2 * cos_q
+                    else:
+                        dn1, dn2 = dy1, dy2
+
+                    in_base = (row_b * H + h)[:, None] * D + d_offs[None, :].to(tl.int64)
+                    if USE_Q_NORM:
+                        x1 = tl.load(q_in_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                        x2 = tl.load(q_in_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                        rstd = tl.load(rstd_q_ptr + row_b * H + h, mask=l_mask, other=0.0).to(tl.float32)[:, None]
+                        xh1 = x1 * rstd
+                        xh2 = x2 * rstd
+                        dqw1_acc += tl.sum(dn1 * xh1, axis=0)
+                        dqw2_acc += tl.sum(dn2 * xh2, axis=0)
+                        u1 = dn1 * qw1
+                        u2 = dn2 * qw2
+                        c_rms = tl.sum(u1 * xh1 + u2 * xh2, axis=1)[:, None] * inv_D
+                        dx1 = rstd * (u1 - xh1 * c_rms)
+                        dx2 = rstd * (u2 - xh2 * c_rms)
+                    else:
+                        dx1, dx2 = dn1, dn2
+
+                    tl.store(dq_in_ptr + in_base, dx1, mask=mask_2d)
+                    tl.store(dq_in_ptr + in_base + HALF_D, dx2, mask=mask_2d)
+
+                t_idx += n_ctas_q
+
+            if USE_Q_NORM:
+                p_row = (bhc.to(tl.int64) * n_ctas_q + cta_id.to(tl.int64)) * D
+                tl.store(dqw_part_ptr + p_row + d_offs, dqw1_acc, mask=d_mask)
+                tl.store(dqw_part_ptr + p_row + HALF_D + d_offs, dqw2_acc, mask=d_mask)
+        else:
+            kv_cta = cta_id - n_ctas_q
+            if USE_K_NORM:
+                kw1 = tl.load(kw_ptr + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+                kw2 = tl.load(kw_ptr + HALF_D + d_offs, mask=d_mask, other=1.0).to(tl.float32)[None, :]
+                dkw1_acc = tl.zeros((BLOCK_HD,), dtype=tl.float32)
+                dkw2_acc = tl.zeros((BLOCK_HD,), dtype=tl.float32)
+
+            t_idx = kv_cta
+            while t_idx < n_tiles_kv:
+                l_offs = t_idx * BLOCK_L + tl.arange(0, BLOCK_L)
+                l_mask = l_offs < L_kv
+                mask_2d = l_mask[:, None] & d_mask[None, :]
+
+                if USE_ROPE:
+                    rot_l = tl.maximum(l_offs - n_prefix, 0)
+                    rot_m = (l_offs >= n_prefix) & l_mask
+                    k_b_off = (b.to(tl.int64) * (L_kv - n_prefix) * HALF_D) if BATCHED_K_ROPE else tl.full((), 0, tl.int64)
+                    cs_offs = k_b_off + rot_l[:, None].to(tl.int64) * HALF_D + d_offs[None, :].to(tl.int64)
+                    cos_k = tl.load(cos_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=1.0).to(tl.float32)
+                    sin_k = tl.load(sin_k_ptr + cs_offs, mask=rot_m[:, None] & d_mask[None, :], other=0.0).to(tl.float32)
+
+                row_b = b.to(tl.int64) * L_kv + l_offs.to(tl.int64)
+                for hc in tl.static_range(H_CHUNK):
+                    h = h_base + hc
+                    in_base = (row_b * H + h)[:, None] * D + d_offs[None, :].to(tl.int64)
+
+                    dko_base = (
+                        b.to(tl.int64) * dko_sb
+                        + l_offs[:, None].to(tl.int64) * dko_sl
+                        + h.to(tl.int64) * dko_sh
+                        + d_offs[None, :].to(tl.int64)
+                    )
+                    dky1 = tl.load(dk_out_ptr + dko_base, mask=mask_2d, other=0.0).to(tl.float32)
+                    dky2 = tl.load(dk_out_ptr + dko_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                    if USE_ROPE:
+                        dkn1 = dky1 * cos_k + dky2 * sin_k
+                        dkn2 = -dky1 * sin_k + dky2 * cos_k
+                    else:
+                        dkn1, dkn2 = dky1, dky2
+
+                    if USE_K_NORM:
+                        kx1 = tl.load(k_in_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                        kx2 = tl.load(k_in_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                        rstd = tl.load(rstd_k_ptr + row_b * H + h, mask=l_mask, other=0.0).to(tl.float32)[:, None]
+                        kxh1 = kx1 * rstd
+                        kxh2 = kx2 * rstd
+                        dkw1_acc += tl.sum(dkn1 * kxh1, axis=0)
+                        dkw2_acc += tl.sum(dkn2 * kxh2, axis=0)
+                        ku1 = dkn1 * kw1
+                        ku2 = dkn2 * kw2
+                        kc_rms = tl.sum(ku1 * kxh1 + ku2 * kxh2, axis=1)[:, None] * inv_D
+                        dkx1 = rstd * (ku1 - kxh1 * kc_rms)
+                        dkx2 = rstd * (ku2 - kxh2 * kc_rms)
+                    else:
+                        dkx1, dkx2 = dkn1, dkn2
+
+                    tl.store(dk_in_ptr + in_base, dkx1, mask=mask_2d)
+                    tl.store(dk_in_ptr + in_base + HALF_D, dkx2, mask=mask_2d)
+
+                    if not SKIP_V:
+                        dvo_base = (
+                            b.to(tl.int64) * dvo_sb
+                            + l_offs[:, None].to(tl.int64) * dvo_sl
+                            + h.to(tl.int64) * dvo_sh
+                            + d_offs[None, :].to(tl.int64)
+                        )
+                        dvy1 = tl.load(dv_out_ptr + dvo_base, mask=mask_2d, other=0.0).to(tl.float32)
+                        dvy2 = tl.load(dv_out_ptr + dvo_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                        if HAS_V0:
+                            if HAS_V_LAM:
+                                lam = tl.sigmoid(tl.load(v_logit_ptr + h).to(tl.float32))
+                                vx1 = tl.load(v_in_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                                vx2 = tl.load(v_in_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                                v01 = tl.load(v0_ptr + in_base, mask=mask_2d, other=0.0).to(tl.float32)
+                                v02 = tl.load(v0_ptr + in_base + HALF_D, mask=mask_2d, other=0.0).to(tl.float32)
+                                dl_sum = tl.sum(dvy1 * (v01 - vx1) + dvy2 * (v02 - vx2)) * lam * (1.0 - lam)
+                                vlam_idx = (b.to(tl.int64) * n_ctas_kv + kv_cta.to(tl.int64)) * H + h
+                                prev_dl = tl.load(dvlam_part_ptr + vlam_idx, mask=(t_idx > kv_cta), other=0.0)
+                                tl.store(dvlam_part_ptr + vlam_idx, prev_dl + dl_sum)
+                            else:
+                                lam = 0.5
+                            tl.store(dv_in_ptr + in_base, (1.0 - lam) * dvy1, mask=mask_2d)
+                            tl.store(dv_in_ptr + in_base + HALF_D, (1.0 - lam) * dvy2, mask=mask_2d)
+                            tl.store(dv0_ptr + in_base, lam * dvy1, mask=mask_2d)
+                            tl.store(dv0_ptr + in_base + HALF_D, lam * dvy2, mask=mask_2d)
+                        else:
+                            tl.store(dv_in_ptr + in_base, dvy1, mask=mask_2d)
+                            tl.store(dv_in_ptr + in_base + HALF_D, dvy2, mask=mask_2d)
+
+                t_idx += n_ctas_kv
+
+            if USE_K_NORM:
+                p_row = (bhc.to(tl.int64) * n_ctas_kv + kv_cta.to(tl.int64)) * D
+                tl.store(dkw_part_ptr + p_row + d_offs, dkw1_acc, mask=d_mask)
+                tl.store(dkw_part_ptr + p_row + HALF_D + d_offs, dkw2_acc, mask=d_mask)
+
+    @triton.jit
+    def _s15_reduce_bwd_parts_kernel(
+        dqw_part_ptr,
+        dkw_part_ptr,
+        dvlam_part_ptr,
+        dqw_out_ptr,
+        dkw_out_ptr,
+        dvlam_out_ptr,
+        n_rows_q,
+        n_rows_k,
+        n_rows_v,
+        D: tl.constexpr,
+        H: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        BLOCK_R: tl.constexpr,
+        USE_Q_NORM: tl.constexpr,
+        USE_K_NORM: tl.constexpr,
+        HAS_V_LAM: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        r_tile = tl.arange(0, BLOCK_R)
+        if pid == 0 and USE_Q_NORM:
+            d_offs = tl.arange(0, D)
+            acc = tl.zeros((D,), dtype=tl.float32)
+            r = 0
+            while r < n_rows_q:
+                rows = r + r_tile
+                rm = rows < n_rows_q
+                vals = tl.load(dqw_part_ptr + rows[:, None] * D + d_offs[None, :], mask=rm[:, None], other=0.0)
+                acc += tl.sum(vals, axis=0)
+                r += BLOCK_R
+            tl.store(dqw_out_ptr + d_offs, acc)
+        elif pid == 1 and USE_K_NORM:
+            d_offs = tl.arange(0, D)
+            acc = tl.zeros((D,), dtype=tl.float32)
+            r = 0
+            while r < n_rows_k:
+                rows = r + r_tile
+                rm = rows < n_rows_k
+                vals = tl.load(dkw_part_ptr + rows[:, None] * D + d_offs[None, :], mask=rm[:, None], other=0.0)
+                acc += tl.sum(vals, axis=0)
+                r += BLOCK_R
+            tl.store(dkw_out_ptr + d_offs, acc)
+        elif pid == 2 and HAS_V_LAM:
+            h_offs = tl.arange(0, BLOCK_H)
+            h_mask = h_offs < H
+            acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            r = 0
+            while r < n_rows_v:
+                rows = r + r_tile
+                rm = rows < n_rows_v
+                vals = tl.load(
+                    dvlam_part_ptr + rows[:, None] * H + h_offs[None, :],
+                    mask=rm[:, None] & h_mask[None, :],
+                    other=0.0,
+                )
+                acc += tl.sum(vals, axis=0)
+                r += BLOCK_R
+            tl.store(dvlam_out_ptr + h_offs, acc, mask=h_mask)
+
+    # ---- A3: Single-Kernel Channel-Last AsymKV 2x2 AvgPool (Zero Transpose, Zero Atomic Bwd!) ----
+
+    @triton.jit
+    def _asym_kv_pool2x2_blc_fwd_kernel(
+        x_ptr,          # [B, L_in, C] contiguous
+        out_ptr,        # [B, L_out, C] contiguous
+        L_in,
+        L_out,
+        C,
+        n_copy,         # R + H*W
+        n_pool,         # (T - 1) * H_k * W_k
+        n_tiles_copy,
+        H, W, H_k, W_k,
+        BLOCK_L: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        tile_l = tl.program_id(0)
+        tile_c = tl.program_id(1)
+        b = tl.program_id(2).to(tl.int64)
+
+        C64 = tl.full((), C, tl.int64)
+        Lin64 = tl.full((), L_in, tl.int64)
+        Lout64 = tl.full((), L_out, tl.int64)
+        nc64 = tl.full((), n_copy, tl.int64)
+        HW64 = tl.full((), H, tl.int64) * tl.full((), W, tl.int64)
+        W64 = tl.full((), W, tl.int64)
+        HWk64 = tl.full((), H_k, tl.int64) * tl.full((), W_k, tl.int64)
+
+        c_offs = tile_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        c_mask = c_offs < C
+        c64 = c_offs.to(tl.int64)
+
+        if tile_l < n_tiles_copy:
+            l_offs = tile_l * BLOCK_L + tl.arange(0, BLOCK_L)
+            l_mask = l_offs < n_copy
+            m = l_mask[:, None] & c_mask[None, :]
+            l64 = l_offs.to(tl.int64)
+            xv = tl.load(x_ptr + (b * Lin64 + l64[:, None]) * C64 + c64[None, :], mask=m, other=0.0)
+            tl.store(out_ptr + (b * Lout64 + l64[:, None]) * C64 + c64[None, :], xv, mask=m)
+        else:
+            p_idx = (tile_l - n_tiles_copy) * BLOCK_L + tl.arange(0, BLOCK_L)
+            p_mask = p_idx < n_pool
+            p64 = p_idx.to(tl.int64)
+            t_rel = p64 // HWk64
+            rem = p64 % HWk64
+            oh = rem // W_k
+            ow = rem % W_k
+
+            ih0 = oh * 2
+            ih1 = ih0 + 1
+            iw0 = ow * 2
+            iw1 = iw0 + 1
+            h1_ok = ih1 < H
+            w1_ok = iw1 < W
+
+            m00 = p_mask[:, None] & c_mask[None, :]
+            m01 = (p_mask & w1_ok)[:, None] & c_mask[None, :]
+            m10 = (p_mask & h1_ok)[:, None] & c_mask[None, :]
+            m11 = (p_mask & h1_ok & w1_ok)[:, None] & c_mask[None, :]
+
+            f_base = b * Lin64 + nc64 + t_rel * HW64
+            r0 = f_base + ih0 * W64
+            r1 = f_base + ih1 * W64
+
+            v00 = tl.load(x_ptr + (r0 + iw0)[:, None] * C64 + c64[None, :], mask=m00, other=0.0).to(tl.float32)
+            v01 = tl.load(x_ptr + (r0 + iw1)[:, None] * C64 + c64[None, :], mask=m01, other=0.0).to(tl.float32)
+            v10 = tl.load(x_ptr + (r1 + iw0)[:, None] * C64 + c64[None, :], mask=m10, other=0.0).to(tl.float32)
+            v11 = tl.load(x_ptr + (r1 + iw1)[:, None] * C64 + c64[None, :], mask=m11, other=0.0).to(tl.float32)
+
+            cnt = (1.0 + tl.where(h1_ok, 1.0, 0.0)) * (1.0 + tl.where(w1_ok, 1.0, 0.0))
+            avg = (v00 + v01 + v10 + v11) / cnt[:, None]
+            tl.store(out_ptr + (b * Lout64 + nc64 + p64[:, None]) * C64 + c64[None, :], avg, mask=m00)
+
+    @triton.jit
+    def _asym_kv_pool2x2_blc_bwd_kernel(
+        dout_ptr,       # [B, L_out, C] contiguous
+        dx_ptr,         # [B, L_in, C] contiguous
+        L_in,
+        L_out,
+        C,
+        n_copy,         # R + H*W
+        n_rest_in,      # (T - 1) * H * W
+        n_tiles_copy,
+        H, W, H_k, W_k,
+        BLOCK_L: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        tile_l = tl.program_id(0)
+        tile_c = tl.program_id(1)
+        b = tl.program_id(2).to(tl.int64)
+
+        C64 = tl.full((), C, tl.int64)
+        Lin64 = tl.full((), L_in, tl.int64)
+        Lout64 = tl.full((), L_out, tl.int64)
+        nc64 = tl.full((), n_copy, tl.int64)
+        HW64 = tl.full((), H, tl.int64) * tl.full((), W, tl.int64)
+        HWk64 = tl.full((), H_k, tl.int64) * tl.full((), W_k, tl.int64)
+        Wk64 = tl.full((), W_k, tl.int64)
+
+        c_offs = tile_c * BLOCK_C + tl.arange(0, BLOCK_C)
+        c_mask = c_offs < C
+        c64 = c_offs.to(tl.int64)
+
+        if tile_l < n_tiles_copy:
+            l_offs = tile_l * BLOCK_L + tl.arange(0, BLOCK_L)
+            l_mask = l_offs < n_copy
+            m = l_mask[:, None] & c_mask[None, :]
+            l64 = l_offs.to(tl.int64)
+            gv_copy = tl.load(dout_ptr + (b * Lout64 + l64[:, None]) * C64 + c64[None, :], mask=m, other=0.0)
+            tl.store(dx_ptr + (b * Lin64 + l64[:, None]) * C64 + c64[None, :], gv_copy, mask=m)
+        else:
+            r_idx = (tile_l - n_tiles_copy) * BLOCK_L + tl.arange(0, BLOCK_L)
+            r_mask = r_idx < n_rest_in
+            m = r_mask[:, None] & c_mask[None, :]
+            r64 = r_idx.to(tl.int64)
+            t_rel = r64 // HW64
+            rem = r64 % HW64
+            ih = rem // W
+            iw = rem % W
+            oh = ih // 2
+            ow = iw // 2
+            cnt_h = tl.where((oh * 2 + 1) < H, 2.0, 1.0)
+            cnt_w = tl.where((ow * 2 + 1) < W, 2.0, 1.0)
+            inv_cnt = 1.0 / (cnt_h * cnt_w)
+            p_idx = t_rel * HWk64 + oh * Wk64 + ow
+            gv = tl.load(dout_ptr + (b * Lout64 + nc64 + p_idx[:, None]) * C64 + c64[None, :], mask=m, other=0.0).to(tl.float32)
+            tl.store(dx_ptr + (b * Lin64 + nc64 + r64[:, None]) * C64 + c64[None, :], gv * inv_cnt[:, None], mask=m)
+
+
+def _s15_alloc_fp8_sdpa_tensor(
+    B: int, H: int, L: int, D: int, device: torch.device, out_bhld: bool
+) -> torch.Tensor:
+    if out_bhld:
+        return torch.empty((B, H, L, D), device=device, dtype=torch.float8_e4m3fn)
+    return torch.empty((B, L, H, D), device=device, dtype=torch.float8_e4m3fn).transpose(1, 2)
+
+
+def _s15_alloc_bf_sdpa_tensor(
+    B: int, H: int, L: int, D: int, device: torch.device, dtype: torch.dtype, out_bhld: bool
+) -> torch.Tensor:
+    if out_bhld:
+        return torch.empty((B, H, L, D), device=device, dtype=dtype)
+    return torch.empty((B, L, H, D), device=device, dtype=dtype).transpose(1, 2)
+
+
+def _s15_cudnn_fp8_exec_fwd(
+    q_fp8: torch.Tensor,
+    k_fp8: torch.Tensor,
+    v_fp8: torch.Tensor,
+    qkv_scales: torch.Tensor,
+    sm_scale: float,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B, H, Lq, D = q_fp8.shape
+    Lkv = int(k_fp8.shape[2])
+    q_is_blhd = (not q_fp8.is_contiguous()) and q_fp8.transpose(1, 2).is_contiguous()
+    o = _s15_alloc_bf_sdpa_tensor(B, H, Lq, D, q_fp8.device, out_dtype, out_bhld=(not q_is_blhd))
+    stats = torch.empty((B, H, Lq, 1), device=q_fp8.device, dtype=torch.float32)
+
+    if B == 0 or Lq == 0 or Lkv == 0:
+        if Lq > 0:
+            o.zero_()
+            stats.zero_()
+        return o, stats
+
+    o_dt = _torch_to_cudnn_dtype(out_dtype)
+    dev_idx = q_fp8.device.index if q_fp8.device.index is not None else torch.cuda.current_device()
+    handle = _get_cudnn_thread_handle(q_fp8.device)
+    q_s = tuple(int(s) for s in q_fp8.stride())
+    k_s = tuple(int(s) for s in k_fp8.stride())
+    plan, ws_bytes = _get_or_build_cudnn_fwd_plan(handle, dev_idx, B, H, Lq, Lkv, D, q_s, k_s, o_dt)
+
+    const_sc = _get_cudnn_const_scalars(q_fp8.device)
+    amax_sink, ws = _get_cudnn_dev_scratch(q_fp8.device, ws_bytes)
+    sm_c = ctypes.c_float(float(sm_scale))
+
+    c_vp = ctypes.c_void_p
+    base_s = qkv_scales.data_ptr()
+    base_c = const_sc.data_ptr()
+    base_a = amax_sink.data_ptr()
+    ptrs = (c_vp * 14)(
+        q_fp8.data_ptr(),
+        k_fp8.data_ptr(),
+        v_fp8.data_ptr(),
+        o.data_ptr(),
+        stats.data_ptr(),
+        ctypes.addressof(sm_c),
+        base_s + 0,
+        base_s + 4,
+        base_s + 8,
+        base_c + 0,
+        base_c + 4,
+        base_c + 8,
+        base_a + 0,
+        base_a + 4,
+    )
+    vp = c_vp()
+    _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendCreateDescriptor(_CUDNN_D_VP, ctypes.byref(vp)), "s15 fwd vp")
+    try:
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1000, _CUDNN_T_INT64, 14, _CUDNN_FWD_UIDS), "s15 fwd vp u")
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1001, _CUDNN_T_VOID_P, 14, ptrs), "s15 fwd vp p")
+        ws_p = c_vp(ws.data_ptr())
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1003, _CUDNN_T_VOID_P, 1, ctypes.byref(ws_p)), "s15 fwd vp ws")
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendFinalize(vp), "s15 fwd vp fin")
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendExecute(handle, plan, vp), "s15 fwd exec")
+    finally:
+        _CUDNN_LIB_GRAPH.cudnnBackendDestroyDescriptor(vp)
+    return o, stats
+
+
+def _s15_cudnn_fp8_exec_bwd(
+    q_fp8: torch.Tensor,
+    k_fp8: torch.Tensor,
+    v_fp8: torch.Tensor,
+    o_c: torch.Tensor,
+    do_fp8: torch.Tensor,
+    stats: torch.Tensor,
+    qkv_scales: torch.Tensor,
+    bwd_scales: torch.Tensor,
+    sm_scale: float,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, H, Lq, D = q_fp8.shape
+    Lkv = int(k_fp8.shape[2])
+    q_is_blhd = (not q_fp8.is_contiguous()) and q_fp8.transpose(1, 2).is_contiguous()
+    k_is_blhd = (not k_fp8.is_contiguous()) and k_fp8.transpose(1, 2).is_contiguous()
+    dq = _s15_alloc_bf_sdpa_tensor(B, H, Lq, D, q_fp8.device, out_dtype, out_bhld=(not q_is_blhd))
+    dk = _s15_alloc_bf_sdpa_tensor(B, H, Lkv, D, k_fp8.device, out_dtype, out_bhld=(not k_is_blhd))
+    dv = _s15_alloc_bf_sdpa_tensor(B, H, Lkv, D, k_fp8.device, out_dtype, out_bhld=(not k_is_blhd))
+
+    if B == 0 or Lq == 0 or Lkv == 0:
+        if dq.numel() > 0:
+            dq.zero_()
+        if dk.numel() > 0:
+            dk.zero_()
+        if dv.numel() > 0:
+            dv.zero_()
+        return dq, dk, dv
+
+    o_dt = _torch_to_cudnn_dtype(out_dtype)
+    dev_idx = q_fp8.device.index if q_fp8.device.index is not None else torch.cuda.current_device()
+    handle = _get_cudnn_thread_handle(q_fp8.device)
+    q_s = tuple(int(s) for s in q_fp8.stride())
+    k_s = tuple(int(s) for s in k_fp8.stride())
+    plan, ws_bytes = _get_or_build_cudnn_bwd_plan(handle, dev_idx, B, H, Lq, Lkv, D, q_s, k_s, o_dt)
+
+    const_sc = _get_cudnn_const_scalars(q_fp8.device)
+    amax_sink, ws = _get_cudnn_dev_scratch(q_fp8.device, ws_bytes)
+    sm_c = ctypes.c_float(float(sm_scale))
+
+    c_vp = ctypes.c_void_p
+    base_s = qkv_scales.data_ptr()
+    base_b = bwd_scales.data_ptr()
+    base_c = const_sc.data_ptr()
+    base_a = amax_sink.data_ptr()
+    ptrs = (c_vp * 27)(
+        q_fp8.data_ptr(),
+        k_fp8.data_ptr(),
+        k_fp8.data_ptr(),
+        v_fp8.data_ptr(),
+        o_c.data_ptr(),
+        do_fp8.data_ptr(),
+        stats.data_ptr(),
+        dq.data_ptr(),
+        dk.data_ptr(),
+        dv.data_ptr(),
+        ctypes.addressof(sm_c),
+        base_s + 0,
+        base_s + 4,
+        base_s + 8,
+        base_b + 0,
+        base_c + 0,
+        base_b + 8,
+        base_c + 4,
+        base_b + 4,
+        base_c + 8,
+        base_c + 8,
+        base_c + 8,
+        base_c + 8,
+        base_a + 0,
+        base_a + 4,
+        base_a + 8,
+        base_a + 12,
+    )
+    vp = c_vp()
+    _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendCreateDescriptor(_CUDNN_D_VP, ctypes.byref(vp)), "s15 bwd vp")
+    try:
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1000, _CUDNN_T_INT64, 27, _CUDNN_BWD_UIDS), "s15 bwd vp u")
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1001, _CUDNN_T_VOID_P, 27, ptrs), "s15 bwd vp p")
+        ws_p = c_vp(ws.data_ptr())
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendSetAttribute(vp, 1003, _CUDNN_T_VOID_P, 1, ctypes.byref(ws_p)), "s15 bwd vp ws")
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendFinalize(vp), "s15 bwd vp fin")
+        _cudnn_chk(_CUDNN_LIB_GRAPH.cudnnBackendExecute(handle, plan, vp), "s15 bwd exec")
+    finally:
+        _CUDNN_LIB_GRAPH.cudnnBackendDestroyDescriptor(vp)
+    return dq, dk, dv
+
+
+@torch.library.custom_op("second_opt::s15_rotate_amax_ring_v1", mutates_args=("amax_ring",))
+def _s15_rotate_amax_ring_v1(amax_ring: torch.Tensor) -> None:
+    if _HAS_TRITON and amax_ring.is_cuda:
+        _s15_fast_triton_launch(
+            _s15_rotate_amax_ring_kernel,
+            ("s15_rot", amax_ring.device.index),
+            (1,),
+            (amax_ring,),
+            {"NUM_SITES": S15_RING_NUM_SITES, "num_warps": 1},
+            amax_ring.device,
+        )
+        return
+    nxt = amax_ring[:, 5].clone()
+    has_n = nxt > 0
+    h0, h1, h2, h3 = amax_ring[:, 0].clone(), amax_ring[:, 1].clone(), amax_ring[:, 2].clone(), amax_ring[:, 3].clone()
+    nh0 = torch.where(has_n, nxt, h0)
+    nh1 = torch.where(has_n, h0, h1)
+    nh2 = torch.where(has_n, h1, h2)
+    nh3 = torch.where(has_n, h2, h3)
+    amax_ring[:, 0] = nh0
+    amax_ring[:, 1] = nh1
+    amax_ring[:, 2] = nh2
+    amax_ring[:, 3] = nh3
+    amax_ring[:, 4] = torch.maximum(torch.maximum(nh0, nh1), torch.maximum(nh2, nh3))
+    amax_ring[:, 5] = 0
+
+
+@_s15_rotate_amax_ring_v1.register_fake
+def _(amax_ring: torch.Tensor) -> None:
+    return None
+
+
+@torch.library.custom_op("second_opt::s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1", mutates_args=("amax_ring",))
+def _s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    v0: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    v_logit: torch.Tensor,
+    cos_q: torch.Tensor,
+    sin_q: torch.Tensor,
+    cos_k: torch.Tensor,
+    sin_k: torch.Tensor,
+    amax_ring: torch.Tensor,
+    eps: float,
+    sm_scale: float,
+    n_prefix: int,
+    hr_q: float,
+    hr_k: float,
+    hr_v: float,
+    use_q_norm: bool,
+    use_k_norm: bool,
+    use_rope: bool,
+    has_v0: bool,
+    has_v_lam: bool,
+    out_bhld: bool,
+    return_kv: bool,
+    delayed: bool,
+    need_bwd: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Fused `Q/K-Norm + 2D/3D-RoPE (2D or per-batch 3D) + v0_resid -> Direct FP8 E4M3 -> cuDNN FP8 SDPA`."""
+    out_dtype = q.dtype if q.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    qc = q if (q.dtype == out_dtype and q.is_contiguous()) else q.to(dtype=out_dtype).contiguous()
+    kc = k if (k.dtype == out_dtype and k.is_contiguous()) else k.to(dtype=out_dtype).contiguous()
+    vc = v if (v.dtype == out_dtype and v.is_contiguous()) else v.to(dtype=out_dtype).contiguous()
+    B, L_q, H, D = qc.shape
+    _, L_kv, H_kv, _ = kc.shape
+    if H != H_kv or D != 128:
+        raise ValueError(f"S15 requires H_Q==H_KV and D==128; got Q={qc.shape}, K={kc.shape}")
+    half_d = D // 2
+    dev = qc.device
+
+    if B == 0 or L_q == 0 or L_kv == 0:
+        o_e = _s15_alloc_bf_sdpa_tensor(B, H, L_q, D, dev, out_dtype, out_bhld)
+        st_e = torch.empty((B, H, L_q, 1), device=dev, dtype=torch.float32)
+        if o_e.numel() > 0:
+            o_e.zero_()
+            st_e.zero_()
+        q8_e = _s15_alloc_fp8_sdpa_tensor(B, H, L_q, D, dev, out_bhld) if need_bwd else torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn)
+        k8_e = _s15_alloc_fp8_sdpa_tensor(B, H, L_kv, D, dev, out_bhld) if need_bwd else torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn)
+        v8_e = _s15_alloc_fp8_sdpa_tensor(B, H, L_kv, D, dev, out_bhld) if need_bwd else torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn)
+        sc_e = torch.ones((4,), device=dev, dtype=torch.float32) if need_bwd else torch.empty((0,), device=dev, dtype=torch.float32)
+        rq_e = torch.empty((B * L_q, H), device=dev, dtype=torch.float32) if use_q_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+        rk_e = torch.empty((B * L_kv, H), device=dev, dtype=torch.float32) if use_k_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+        kr_e = torch.empty((B, L_kv, H, D), device=dev, dtype=out_dtype) if return_kv else torch.empty((0,), device=dev, dtype=out_dtype)
+        vr_e = torch.empty((B, L_kv, H, D), device=dev, dtype=out_dtype) if return_kv else torch.empty((0,), device=dev, dtype=out_dtype)
+        return o_e, st_e, q8_e, k8_e, v8_e, sc_e, rq_e, rk_e, kr_e, vr_e
+
+    v0c = (v0 if (v0.dtype == out_dtype and v0.is_contiguous()) else v0.to(dtype=out_dtype).contiguous()) if has_v0 else vc
+    qwc = (q_norm_w if q_norm_w.is_contiguous() else q_norm_w.contiguous()) if use_q_norm else qc
+    kwc = (k_norm_w if k_norm_w.is_contiguous() else k_norm_w.contiguous()) if use_k_norm else kc
+    vlc = (v_logit if (v_logit.dtype == torch.float32 and v_logit.is_contiguous()) else v_logit.float().contiguous()) if (has_v0 and has_v_lam) else qc
+    cq = (cos_q if (cos_q.dtype == torch.float32 and cos_q.is_contiguous()) else cos_q.float().contiguous()) if use_rope else qc
+    sq = (sin_q if (sin_q.dtype == torch.float32 and sin_q.is_contiguous()) else sin_q.float().contiguous()) if use_rope else qc
+    ck = (cos_k if (cos_k.dtype == torch.float32 and cos_k.is_contiguous()) else cos_k.float().contiguous()) if use_rope else kc
+    sk = (sin_k if (sin_k.dtype == torch.float32 and sin_k.is_contiguous()) else sin_k.float().contiguous()) if use_rope else kc
+    batched_k_rope = bool(use_rope and ck.ndim == 3)
+
+    rstd_q = torch.empty((B * L_q, H), device=dev, dtype=torch.float32) if use_q_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+    rstd_k = torch.empty((B * L_kv, H), device=dev, dtype=torch.float32) if use_k_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+
+    # Dynamic ring seeding / checkpoint-recompute state checked inside opaque custom_op (0 Dynamo recompiles!)
+    has_ring = bool(delayed and need_bwd and amax_ring.numel() >= S15_RING_NUM_SITES * S15_RING_SLOTS)
+    recomp = _is_checkpoint_recomputing()
+    qkv_mask = (1 << S15_SITE_Q) | (1 << S15_SITE_K) | (1 << S15_SITE_V)
+    qkv_seeded = bool(has_ring and _is_s15_ring_seeded(amax_ring, qkv_mask))
+    rotate_ring = bool(has_ring and qkv_seeded and (not recomp))
+    use_delayed_fast = bool(has_ring and qkv_seeded)
+    seed_ring_from_exact = bool(has_ring and (not qkv_seeded) and (not recomp))
+    update_next = bool(use_delayed_fast and (not recomp))
+
+    if _HAS_TRITON and qc.is_cuda and is_cudnn_fp8_sdpa_available(dev):
+        if rotate_ring:
+            _s15_fast_triton_launch(
+                _s15_rotate_amax_ring_kernel,
+                ("s15_rot", dev.index),
+                (1,),
+                (amax_ring,),
+                {"NUM_SITES": S15_RING_NUM_SITES, "num_warps": 1},
+                dev,
+            )
+
+        h_chunk = 4 if (H % 4 == 0) else (2 if (H % 2 == 0) else 1)
+        h_groups = H // h_chunk
+        block_l = 32
+        block_hd = 64
+        n_tiles_q = _ceil_div(L_q, block_l)
+        n_tiles_kv = _ceil_div(L_kv, block_l)
+        n_bhc = B * h_groups
+        grid = (n_tiles_q + n_tiles_kv, n_bhc)
+
+        if use_delayed_fast:
+            q_fp8 = _s15_alloc_fp8_sdpa_tensor(B, H, L_q, D, dev, out_bhld)
+            k_fp8 = _s15_alloc_fp8_sdpa_tensor(B, H, L_kv, D, dev, out_bhld)
+            v_fp8 = _s15_alloc_fp8_sdpa_tensor(B, H, L_kv, D, dev, out_bhld)
+            qkv_scales = torch.empty((4,), device=dev, dtype=torch.float32)
+            store_k_bf = bool(return_kv)
+            store_v_bf = bool(return_kv and has_v0)
+            k_ret = torch.empty((B, L_kv, H, D), device=dev, dtype=out_dtype) if store_k_bf else torch.empty((0,), device=dev, dtype=out_dtype)
+            v_ret = (
+                torch.empty((B, L_kv, H, D), device=dev, dtype=out_dtype)
+                if store_v_bf
+                else (vc.clone() if return_kv else torch.empty((0,), device=dev, dtype=out_dtype))
+            )
+            q_fp8_base = q_fp8 if out_bhld else q_fp8.transpose(1, 2)
+            k_fp8_base = k_fp8 if out_bhld else k_fp8.transpose(1, 2)
+            v_fp8_base = v_fp8 if out_bhld else v_fp8.transpose(1, 2)
+
+            ck_key = (
+                "s15_fwd_del", dev.index, qc.dtype, qwc.dtype, kwc.dtype,
+                H, h_chunk, half_d, float(eps), bool(use_q_norm), bool(use_k_norm), bool(use_rope),
+                batched_k_rope, bool(has_v0), bool(has_v_lam), bool(out_bhld), store_k_bf, store_v_bf, bool(update_next),
+                _s15_int_spec_tag(L_q), _s15_int_spec_tag(L_kv), _s15_int_spec_tag(int(n_prefix)),
+                _s15_int_spec_tag(n_tiles_q),
+            )
+            r_args = (
+                qc, kc, vc, v0c, qwc, kwc, vlc,
+                cq, sq, ck, sk, amax_ring,
+                q_fp8_base, k_fp8_base, v_fp8_base, qkv_scales,
+                rstd_q, rstd_k, k_ret, v_ret,
+                int(L_q), int(L_kv), int(n_prefix), int(n_tiles_q),
+                float(hr_q), float(hr_k), float(hr_v),
+            )
+            c_kw = {
+                "H": H, "H_CHUNK": h_chunk, "HALF_D": half_d, "eps": float(eps),
+                "USE_Q_NORM": bool(use_q_norm), "USE_K_NORM": bool(use_k_norm), "USE_ROPE": bool(use_rope),
+                "BATCHED_K_ROPE": batched_k_rope,
+                "HAS_V0": bool(has_v0), "HAS_V_LAM": bool(has_v_lam), "OUT_BHLD": bool(out_bhld),
+                "STORE_K_BF16": store_k_bf, "STORE_V_BF16": store_v_bf, "UPDATE_NEXT": bool(update_next),
+                "BLOCK_L": block_l, "BLOCK_HD": block_hd, "num_warps": 4, "num_stages": 2,
+            }
+            _s15_fast_triton_launch(_s15_fa3d_qkv_prep_fp8_delayed_kernel, ck_key, grid, r_args, c_kw, dev)
+        else:
+            q_bf = _s15_alloc_bf_sdpa_tensor(B, H, L_q, D, dev, out_dtype, out_bhld)
+            k_bf = _s15_alloc_bf_sdpa_tensor(B, H, L_kv, D, dev, out_dtype, out_bhld)
+            v_bf = _s15_alloc_bf_sdpa_tensor(B, H, L_kv, D, dev, out_dtype, out_bhld)
+            q_bf_base = q_bf if out_bhld else q_bf.transpose(1, 2)
+            k_bf_base = k_bf if out_bhld else k_bf.transpose(1, 2)
+            v_bf_base = v_bf if out_bhld else v_bf.transpose(1, 2)
+            amax_i32 = torch.zeros((3,), device=dev, dtype=torch.int32)
+
+            _s15_fa3d_qkv_prep_bf16_and_amax_kernel[grid](
+                qc, kc, vc, v0c, qwc, kwc, vlc,
+                cq, sq, ck, sk,
+                q_bf_base, k_bf_base, v_bf_base, rstd_q, rstd_k, amax_i32,
+                int(L_q), int(L_kv), int(n_prefix), int(n_tiles_q),
+                H=H, H_CHUNK=h_chunk, HALF_D=half_d, eps=float(eps),
+                USE_Q_NORM=bool(use_q_norm), USE_K_NORM=bool(use_k_norm), USE_ROPE=bool(use_rope),
+                BATCHED_K_ROPE=batched_k_rope,
+                HAS_V0=bool(has_v0), HAS_V_LAM=bool(has_v_lam), OUT_BHLD=bool(out_bhld),
+                BLOCK_L=block_l, BLOCK_HD=block_hd, num_warps=4, num_stages=2,
+            )
+            q_src, q_dst, q_fp8 = _fp8_sdpa_flat_and_out(q_bf)
+            k_src, k_dst, k_fp8 = _fp8_sdpa_flat_and_out(k_bf)
+            v_src, v_dst, v_fp8 = _fp8_sdpa_flat_and_out(v_bf)
+            qkv_scales = torch.empty((4,), device=dev, dtype=torch.float32)
+            N_q, N_kv = int(q_src.numel()), int(k_src.numel())
+            n_b = min(triton.cdiv(max(N_q, N_kv), 8192), 256)
+            _fp8_sdpa_qkv_scale_cast_kernel[(n_b, 3)](
+                q_src, k_src, v_src, amax_i32, q_dst, k_dst, v_dst, qkv_scales, N_q, N_kv, BLOCK=8192, num_warps=8
+            )
+            if seed_ring_from_exact:
+                _s15_seed_ring_from_qkv_scales_kernel[(1,)](qkv_scales, amax_ring, num_warps=1)
+                _mark_s15_ring_seeded(amax_ring, qkv_mask)
+
+            if return_kv:
+                k_ret = k_bf.transpose(1, 2).contiguous() if out_bhld else k_bf.transpose(1, 2)
+                v_ret = v_bf.transpose(1, 2).contiguous() if out_bhld else v_bf.transpose(1, 2)
+            else:
+                k_ret = torch.empty((0,), device=dev, dtype=out_dtype)
+                v_ret = torch.empty((0,), device=dev, dtype=out_dtype)
+            del q_bf, k_bf, v_bf, amax_i32
+
+        o, stats = _s15_cudnn_fp8_exec_fwd(q_fp8, k_fp8, v_fp8, qkv_scales, float(sm_scale), out_dtype)
+        if not need_bwd:
+            return (
+                o, stats,
+                torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn),
+                torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn),
+                torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn),
+                torch.empty((0,), device=dev, dtype=torch.float32),
+                rstd_q, rstd_k, k_ret, v_ret,
+            )
+        return o, stats, q_fp8, k_fp8, v_fp8, qkv_scales, rstd_q, rstd_k, k_ret, v_ret
+
+    # Pure PyTorch fallback (CPU / non-Blackwell tests)
+    if rotate_ring:
+        _s15_rotate_amax_ring_v1(amax_ring)
+    qf = qc.float()
+    if use_q_norm:
+        rstd_q = torch.rsqrt(qf.square().mean(dim=-1) + float(eps)).reshape(B * L_q, H)
+        qf = qf * rstd_q.view(B, L_q, H, 1) * q_norm_w.float().view(1, 1, 1, D)
+    kf = kc.float()
+    if use_k_norm:
+        rstd_k = torch.rsqrt(kf.square().mean(dim=-1) + float(eps)).reshape(B * L_kv, H)
+        kf = kf * rstd_k.view(B, L_kv, H, 1) * k_norm_w.float().view(1, 1, 1, D)
+    if use_rope:
+        def _rot_pt(t: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+            pre = t[:, :n_prefix] if n_prefix > 0 else None
+            p = t[:, n_prefix:] if n_prefix > 0 else t
+            p1, p2 = p[..., :half_d], p[..., half_d:]
+            c4 = c.view(B, p.shape[1], 1, half_d) if c.ndim == 3 else c.view(1, p.shape[1], 1, half_d)
+            s4 = s.view(B, p.shape[1], 1, half_d) if s.ndim == 3 else s.view(1, p.shape[1], 1, half_d)
+            pr = torch.cat([p1 * c4 - p2 * s4, p1 * s4 + p2 * c4], dim=-1)
+            return torch.cat([pre, pr], dim=1) if pre is not None else pr
+        qf = _rot_pt(qf, cq, sq)
+        kf = _rot_pt(kf, ck, sk)
+    vf = vc.float()
+    if has_v0:
+        lam = torch.sigmoid(vlc).view(1, 1, H, 1) if has_v_lam else 0.5
+        vf = (1.0 - lam) * vf + lam * v0c.float()
+    if seed_ring_from_exact:
+        for site, tens in ((0, qf), (1, kf), (2, vf)):
+            am = tens.abs().amax().clamp_min(1e-12).to(torch.float32).view(torch.int32)
+            amax_ring[site, :5] = am
+            amax_ring[site, 5] = 0
+        _mark_s15_ring_seeded(amax_ring, qkv_mask)
+    q_sd = qf.to(dtype=out_dtype).transpose(1, 2)
+    k_sd = kf.to(dtype=out_dtype).transpose(1, 2)
+    v_sd = vf.to(dtype=out_dtype).transpose(1, 2)
+    if out_bhld:
+        q_sd, k_sd, v_sd = q_sd.contiguous(), k_sd.contiguous(), v_sd.contiguous()
+    o = F.scaled_dot_product_attention(q_sd, k_sd, v_sd, scale=float(sm_scale))
+    if not out_bhld:
+        o = o.transpose(1, 2).contiguous().transpose(1, 2)
+    stats = torch.zeros((B, H, L_q, 1), device=dev, dtype=torch.float32)
+    k_ret = kf.to(dtype=out_dtype).contiguous() if return_kv else torch.empty((0,), device=dev, dtype=out_dtype)
+    v_ret = vf.to(dtype=out_dtype).contiguous() if return_kv else torch.empty((0,), device=dev, dtype=out_dtype)
+    if not need_bwd:
+        return (
+            o, stats,
+            torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn),
+            torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn),
+            torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn),
+            torch.empty((0,), device=dev, dtype=torch.float32),
+            rstd_q, rstd_k, k_ret, v_ret,
+        )
+    q8 = _s15_alloc_fp8_sdpa_tensor(B, H, L_q, D, dev, out_bhld)
+    k8 = _s15_alloc_fp8_sdpa_tensor(B, H, L_kv, D, dev, out_bhld)
+    v8 = _s15_alloc_fp8_sdpa_tensor(B, H, L_kv, D, dev, out_bhld)
+    qsc = torch.ones((4,), device=dev, dtype=torch.float32)
+    return o, stats, q8, k8, v8, qsc, rstd_q, rstd_k, k_ret, v_ret
+
+
+@_s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1.register_fake
+def _(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, v0: torch.Tensor,
+    q_norm_w: torch.Tensor, k_norm_w: torch.Tensor, v_logit: torch.Tensor,
+    cos_q: torch.Tensor, sin_q: torch.Tensor, cos_k: torch.Tensor, sin_k: torch.Tensor,
+    amax_ring: torch.Tensor,
+    eps: float, sm_scale: float, n_prefix: int, hr_q: float, hr_k: float, hr_v: float,
+    use_q_norm: bool, use_k_norm: bool, use_rope: bool, has_v0: bool, has_v_lam: bool,
+    out_bhld: bool, return_kv: bool, delayed: bool, need_bwd: bool,
+):
+    B, L_q, H, D = q.shape
+    L_kv = k.shape[1]
+    dev = q.device
+    out_dt = q.dtype if q.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    o = _s15_alloc_bf_sdpa_tensor(B, H, L_q, D, dev, out_dt, out_bhld)
+    stats = torch.empty((B, H, L_q, 1), device=dev, dtype=torch.float32)
+    rstd_q = torch.empty((B * L_q, H), device=dev, dtype=torch.float32) if use_q_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+    rstd_k = torch.empty((B * L_kv, H), device=dev, dtype=torch.float32) if use_k_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+    k_ret = torch.empty((B, L_kv, H, D), device=dev, dtype=out_dt) if return_kv else torch.empty((0,), device=dev, dtype=out_dt)
+    v_ret = torch.empty((B, L_kv, H, D), device=dev, dtype=out_dt) if return_kv else torch.empty((0,), device=dev, dtype=out_dt)
+    if not need_bwd:
+        return (
+            o, stats,
+            torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn),
+            torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn),
+            torch.empty((0,), device=dev, dtype=torch.float8_e4m3fn),
+            torch.empty((0,), device=dev, dtype=torch.float32),
+            rstd_q, rstd_k, k_ret, v_ret,
+        )
+    q_fp8 = _s15_alloc_fp8_sdpa_tensor(B, H, L_q, D, dev, out_bhld)
+    k_fp8 = _s15_alloc_fp8_sdpa_tensor(B, H, L_kv, D, dev, out_bhld)
+    v_fp8 = _s15_alloc_fp8_sdpa_tensor(B, H, L_kv, D, dev, out_bhld)
+    qkv_scales = torch.empty((4,), device=dev, dtype=torch.float32)
+    return o, stats, q_fp8, k_fp8, v_fp8, qkv_scales, rstd_q, rstd_k, k_ret, v_ret
+
+
+def _s15_fwd_autocast_cuda(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, v0: torch.Tensor,
+    q_norm_w: torch.Tensor, k_norm_w: torch.Tensor, v_logit: torch.Tensor,
+    cos_q: torch.Tensor, sin_q: torch.Tensor, cos_k: torch.Tensor, sin_k: torch.Tensor,
+    amax_ring: torch.Tensor,
+    eps: float, sm_scale: float, n_prefix: int, hr_q: float, hr_k: float, hr_v: float,
+    use_q_norm: bool, use_k_norm: bool, use_rope: bool, has_v0: bool, has_v_lam: bool,
+    out_bhld: bool, return_kv: bool, delayed: bool, need_bwd: bool,
+):
+    dt = torch.get_autocast_dtype("cuda")
+    with torch.amp.autocast("cuda", enabled=False):
+        return _s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
+            _s15_cast_cuda_autocast_fp(q, dt),
+            _s15_cast_cuda_autocast_fp(k, dt),
+            _s15_cast_cuda_autocast_fp(v, dt),
+            _s15_cast_cuda_autocast_fp(v0, dt) if has_v0 else v0,
+            q_norm_w, k_norm_w, v_logit,
+            cos_q, sin_q, cos_k, sin_k, amax_ring,
+            eps, sm_scale, n_prefix, hr_q, hr_k, hr_v,
+            use_q_norm, use_k_norm, use_rope, has_v0, has_v_lam,
+            out_bhld, return_kv, delayed, need_bwd,
+        )
+
+
+@torch.library.custom_op("second_opt::s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1", mutates_args=("amax_ring",))
+def _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    v0: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    v_logit: torch.Tensor,
+    rstd_q: torch.Tensor,
+    rstd_k: torch.Tensor,
+    cos_q: torch.Tensor,
+    sin_q: torch.Tensor,
+    cos_k: torch.Tensor,
+    sin_k: torch.Tensor,
+    q_fp8: torch.Tensor,
+    k_fp8: torch.Tensor,
+    v_fp8: torch.Tensor,
+    o: torch.Tensor,
+    do: torch.Tensor,
+    dk_ext: torch.Tensor,
+    dv_ext: torch.Tensor,
+    stats: torch.Tensor,
+    qkv_scales: torch.Tensor,
+    amax_ring: torch.Tensor,
+    sm_scale: float,
+    ds_scale_coef: float,
+    hr_do: float,
+    n_prefix: int,
+    use_q_norm: bool,
+    use_k_norm: bool,
+    use_rope: bool,
+    has_v0: bool,
+    has_v_lam: bool,
+    has_dk_ext: bool,
+    has_dv_ext: bool,
+    delayed: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused 1-Pass Delayed-Amax `dO -> FP8` + `cuDNN 9.26` FP8 SDPA Bwd + Deterministic Prep Bwd."""
+    out_dtype = o.dtype if o.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    B, L_q, H, D = q_in.shape
+    L_kv = int(k_in.shape[1])
+    half_d = D // 2
+    dev = q_in.device
+
+    if B == 0 or L_q == 0 or L_kv == 0:
+        dq_in = torch.zeros((B, L_q, H, D), device=dev, dtype=out_dtype)
+        dk_in = torch.zeros((B, L_kv, H, D), device=dev, dtype=out_dtype)
+        dv_in = torch.zeros((B, L_kv, H, D), device=dev, dtype=out_dtype)
+        dv0 = torch.zeros((B, L_kv, H, D), device=dev, dtype=out_dtype) if has_v0 else torch.empty((0,), device=dev, dtype=out_dtype)
+        dqw = torch.zeros((D,), device=dev, dtype=torch.float32) if use_q_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+        dkw = torch.zeros((D,), device=dev, dtype=torch.float32) if use_k_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+        dv_lam = torch.zeros((H,), device=dev, dtype=torch.float32) if (has_v0 and has_v_lam) else torch.empty((0,), device=dev, dtype=torch.float32)
+        return dq_in, dk_in, dv_in, dv0, dqw, dkw, dv_lam
+
+    q_is_blhd = (not q_fp8.is_contiguous()) and q_fp8.transpose(1, 2).is_contiguous()
+    o_c = o.to(dtype=out_dtype) if o.dtype != out_dtype else o
+    if o_c.stride() != q_fp8.stride():
+        o_c = o_c.transpose(1, 2).contiguous().transpose(1, 2) if q_is_blhd else o_c.contiguous()
+    do_c = do.to(dtype=out_dtype) if do.dtype != out_dtype else do
+
+    qkv_sc = qkv_scales.contiguous()
+    stats_c = stats.contiguous()
+    sm_ds_coef = float(sm_scale) * float(ds_scale_coef)
+
+    has_ring = bool(delayed and amax_ring.numel() >= S15_RING_NUM_SITES * S15_RING_SLOTS)
+    do_mask = 1 << S15_SITE_DO
+    do_seeded = bool(has_ring and _is_s15_ring_seeded(amax_ring, do_mask))
+    use_delayed_do = bool(has_ring and do_seeded)
+    seed_do_ring = bool(has_ring and (not do_seeded))
+    update_next_do = bool(use_delayed_do)
+
+    if _HAS_TRITON and q_in.is_cuda and is_cudnn_fp8_sdpa_available(dev):
+        if use_delayed_do:
+            do_fp8 = _s15_alloc_fp8_sdpa_tensor(B, H, L_q, D, dev, out_bhld=(not q_is_blhd))
+            bwd_scales = torch.empty((3,), device=dev, dtype=torch.float32)
+            if do_c.stride() == q_fp8.stride():
+                do_src = (do_c.transpose(1, 2) if q_is_blhd else do_c).reshape(-1)
+                do_dst = (do_fp8.transpose(1, 2) if q_is_blhd else do_fp8).reshape(-1)
+                N_do = int(do_src.numel())
+                BLOCK_DO = 8192
+                n_b_do = min(triton.cdiv(N_do, BLOCK_DO), 320)
+                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), _s15_int_spec_tag(N_do))
+                _s15_fast_triton_launch(
+                    _s15_fp8_do_delayed_quant_kernel,
+                    ck_do,
+                    (n_b_do,),
+                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef),
+                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "num_warps": 8},
+                    dev,
+                )
+            elif do_c.stride(-1) == 1 and D in (64, 128, 256):
+                # S15b: Persistent strided 1-pass quant reading BLHD/BHLD `dO` directly into `do_fp8` (ZERO .contiguous()!)
+                src_sb, src_sh, src_sl, _ = do_c.stride()
+                dst_sb, dst_sh, dst_sl, _ = do_fp8.stride()
+                BLOCK_L = 32
+                n_tiles_l = triton.cdiv(L_q, BLOCK_L)
+                n_progs_do = min(B * H * n_tiles_l, 512)
+                ck_dos = (
+                    "s15_do_strided",
+                    dev.index,
+                    do_c.dtype,
+                    D,
+                    bool(update_next_do),
+                    _s15_int_spec_tag(src_sb),
+                    _s15_int_spec_tag(src_sh),
+                    _s15_int_spec_tag(src_sl),
+                    _s15_int_spec_tag(dst_sb),
+                    _s15_int_spec_tag(dst_sh),
+                    _s15_int_spec_tag(dst_sl),
+                    _s15_int_spec_tag(B),
+                    _s15_int_spec_tag(H),
+                    _s15_int_spec_tag(L_q),
+                    _s15_int_spec_tag(n_tiles_l),
+                )
+                _s15_fast_triton_launch(
+                    _s15_fp8_do_delayed_quant_strided_kernel,
+                    ck_dos,
+                    (n_progs_do,),
+                    (
+                        do_c, amax_ring, qkv_sc, do_fp8, bwd_scales,
+                        src_sb, src_sh, src_sl, dst_sb, dst_sh, dst_sl,
+                        B, H, L_q, n_tiles_l, float(hr_do), sm_ds_coef,
+                    ),
+                    {"D": D, "BLOCK_L": BLOCK_L, "UPDATE_NEXT": bool(update_next_do), "num_warps": 4},
+                    dev,
+                )
+            else:
+                do_m = do_c.transpose(1, 2).contiguous().transpose(1, 2) if q_is_blhd else do_c.contiguous()
+                do_src = (do_m.transpose(1, 2) if q_is_blhd else do_m).reshape(-1)
+                do_dst = (do_fp8.transpose(1, 2) if q_is_blhd else do_fp8).reshape(-1)
+                N_do = int(do_src.numel())
+                BLOCK_DO = 8192
+                n_b_do = min(triton.cdiv(N_do, BLOCK_DO), 320)
+                ck_do = ("s15_do_del", dev.index, do_src.dtype, bool(update_next_do), _s15_int_spec_tag(N_do))
+                _s15_fast_triton_launch(
+                    _s15_fp8_do_delayed_quant_kernel,
+                    ck_do,
+                    (n_b_do,),
+                    (do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef),
+                    {"UPDATE_NEXT": bool(update_next_do), "BLOCK": BLOCK_DO, "num_warps": 8},
+                    dev,
+                )
+        else:
+            if do_c.stride() != q_fp8.stride():
+                do_c = do_c.transpose(1, 2).contiguous().transpose(1, 2) if q_is_blhd else do_c.contiguous()
+            do_fp8, bwd_scales = _quantize_do_fp8_sdpa_fused(do_c, qkv_sc.narrow(0, 3, 1), sm_ds_coef)
+            if seed_do_ring:
+                _s15_seed_ring_from_do_scales_kernel[(1,)](bwd_scales, amax_ring, num_warps=1)
+                _mark_s15_ring_seeded(amax_ring, do_mask)
+
+        dq_sdpa, dk_sdpa, dv_sdpa = _s15_cudnn_fp8_exec_bwd(
+            q_fp8, k_fp8, v_fp8, o_c, do_fp8, stats_c, qkv_sc, bwd_scales, float(sm_scale), out_dtype
+        )
+        del do_fp8, bwd_scales
+
+        dq_blhd = dq_sdpa.transpose(1, 2)
+        dk_blhd = dk_sdpa.transpose(1, 2)
+        dv_blhd = dv_sdpa.transpose(1, 2)
+        if has_dk_ext:
+            dk_blhd.add_(dk_ext.to(dtype=out_dtype) if dk_ext.dtype != out_dtype else dk_ext)
+        if has_dv_ext:
+            dv_blhd.add_(dv_ext.to(dtype=out_dtype) if dv_ext.dtype != out_dtype else dv_ext)
+
+        qc = q_in if (q_in.dtype == out_dtype and q_in.is_contiguous()) else q_in.to(dtype=out_dtype).contiguous()
+        kc = k_in if (k_in.dtype == out_dtype and k_in.is_contiguous()) else k_in.to(dtype=out_dtype).contiguous()
+        vc = (v_in if (v_in.dtype == out_dtype and v_in.is_contiguous()) else v_in.to(dtype=out_dtype).contiguous()) if has_v0 else kc
+        v0c = (v0 if (v0.dtype == out_dtype and v0.is_contiguous()) else v0.to(dtype=out_dtype).contiguous()) if has_v0 else kc
+        qwc = (q_norm_w if q_norm_w.is_contiguous() else q_norm_w.contiguous()) if use_q_norm else qc
+        kwc = (k_norm_w if k_norm_w.is_contiguous() else k_norm_w.contiguous()) if use_k_norm else kc
+        vlc = (v_logit if (v_logit.dtype == torch.float32 and v_logit.is_contiguous()) else v_logit.float().contiguous()) if (has_v0 and has_v_lam) else qc
+        rq = (rstd_q if (rstd_q.dtype == torch.float32 and rstd_q.is_contiguous()) else rstd_q.float().contiguous()) if use_q_norm else qc
+        rk = (rstd_k if (rstd_k.dtype == torch.float32 and rstd_k.is_contiguous()) else rstd_k.float().contiguous()) if use_k_norm else kc
+        cq = (cos_q if (cos_q.dtype == torch.float32 and cos_q.is_contiguous()) else cos_q.float().contiguous()) if use_rope else qc
+        sq = (sin_q if (sin_q.dtype == torch.float32 and sin_q.is_contiguous()) else sin_q.float().contiguous()) if use_rope else qc
+        ck = (cos_k if (cos_k.dtype == torch.float32 and cos_k.is_contiguous()) else cos_k.float().contiguous()) if use_rope else kc
+        sk = (sin_k if (sin_k.dtype == torch.float32 and sin_k.is_contiguous()) else sin_k.float().contiguous()) if use_rope else kc
+        batched_k_rope = bool(use_rope and ck.ndim == 3)
+        dqo = dq_blhd if dq_blhd.stride(-1) == 1 else dq_blhd.contiguous()
+        dko = dk_blhd if dk_blhd.stride(-1) == 1 else dk_blhd.contiguous()
+        dvo = dv_blhd if dv_blhd.stride(-1) == 1 else dv_blhd.contiguous()
+
+        dq_in = dqo if dqo.is_contiguous() else torch.empty_like(qc)
+        dk_in = dko if dko.is_contiguous() else torch.empty_like(kc)
+        skip_v = not bool(has_v0)
+        if skip_v:
+            dv_in = dvo if dvo.is_contiguous() else dvo.contiguous()
+            dv0 = torch.empty((0,), device=dev, dtype=out_dtype)
+        else:
+            dv_in = dvo if dvo.is_contiguous() else torch.empty_like(vc)
+            dv0 = torch.empty_like(v0c)
+
+        h_chunk = 4 if (H % 4 == 0) else (2 if (H % 2 == 0) else 1)
+        h_groups = H // h_chunk
+        n_bhc = B * h_groups
+        block_l = 32
+        block_hd = 64
+        n_tiles_q = _ceil_div(L_q, block_l)
+        n_tiles_kv = _ceil_div(L_kv, block_l)
+        n_ctas_q = min(n_tiles_q, max(1, _ceil_div(1024, n_bhc)))
+        n_ctas_kv = min(n_tiles_kv, max(1, _ceil_div(512, n_bhc)))
+
+        n_rows_q = n_bhc * n_ctas_q
+        n_rows_k = n_bhc * n_ctas_kv
+        n_rows_v = B * n_ctas_kv
+        dqw_part = torch.empty((n_rows_q, D), device=dev, dtype=torch.float32) if use_q_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+        dkw_part = torch.empty((n_rows_k, D), device=dev, dtype=torch.float32) if use_k_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+        dvlam_part = torch.empty((n_rows_v, H), device=dev, dtype=torch.float32) if (has_v0 and has_v_lam) else torch.empty((0,), device=dev, dtype=torch.float32)
+
+        ck_bwd = (
+            "s15_bwd_prep_p", dev.index, qc.dtype, qwc.dtype, kwc.dtype,
+            H, h_chunk, half_d, bool(use_q_norm), bool(use_k_norm), bool(use_rope),
+            batched_k_rope, bool(has_v0), bool(has_v_lam), bool(skip_v),
+            _s15_int_spec_tag(dqo.stride(0)), _s15_int_spec_tag(dqo.stride(1)), _s15_int_spec_tag(dqo.stride(2)),
+            _s15_int_spec_tag(dko.stride(0)), _s15_int_spec_tag(dko.stride(1)), _s15_int_spec_tag(dko.stride(2)),
+            _s15_int_spec_tag(dvo.stride(0)), _s15_int_spec_tag(dvo.stride(1)), _s15_int_spec_tag(dvo.stride(2)),
+            _s15_int_spec_tag(L_q), _s15_int_spec_tag(L_kv), _s15_int_spec_tag(int(n_prefix)),
+            _s15_int_spec_tag(n_tiles_q), _s15_int_spec_tag(n_tiles_kv),
+            _s15_int_spec_tag(n_ctas_q), _s15_int_spec_tag(n_ctas_kv),
+        )
+        r_args_b = (
+            qc, kc, vc, v0c, qwc, kwc, vlc, rq, rk,
+            cq, sq, ck, sk,
+            dqo, dko, dvo,
+            dq_in, dk_in, dv_in, dv0,
+            dqw_part, dkw_part, dvlam_part,
+            dqo.stride(0), dqo.stride(1), dqo.stride(2),
+            dko.stride(0), dko.stride(1), dko.stride(2),
+            dvo.stride(0), dvo.stride(1), dvo.stride(2),
+            int(L_q), int(L_kv), int(n_prefix),
+            int(n_tiles_q), int(n_tiles_kv), int(n_ctas_q), int(n_ctas_kv),
+        )
+        c_kw_b = {
+            "H": H, "H_CHUNK": h_chunk, "HALF_D": half_d,
+            "USE_Q_NORM": bool(use_q_norm), "USE_K_NORM": bool(use_k_norm), "USE_ROPE": bool(use_rope),
+            "BATCHED_K_ROPE": batched_k_rope,
+            "HAS_V0": bool(has_v0), "HAS_V_LAM": bool(has_v_lam), "SKIP_V": bool(skip_v),
+            "BLOCK_L": block_l, "BLOCK_HD": block_hd, "num_warps": 4, "num_stages": 2,
+        }
+        _s15_fast_triton_launch(
+            _s15_fa3d_qkv_prep_bwd_kernel, ck_bwd, (n_ctas_q + n_ctas_kv, n_bhc), r_args_b, c_kw_b, dev
+        )
+
+        dqw = torch.empty((D,), device=dev, dtype=torch.float32) if use_q_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+        dkw = torch.empty((D,), device=dev, dtype=torch.float32) if use_k_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+        dv_lam = torch.empty((H,), device=dev, dtype=torch.float32) if (has_v0 and has_v_lam) else torch.empty((0,), device=dev, dtype=torch.float32)
+        if use_q_norm or use_k_norm or (has_v0 and has_v_lam):
+            block_h = max(16, 1 << (H - 1).bit_length())
+            block_r = 32
+            ck_red = (
+                "s15_red_bwd2", dev.index, D, H, block_h, block_r,
+                bool(use_q_norm), bool(use_k_norm), bool(has_v0 and has_v_lam),
+                _s15_int_spec_tag(n_rows_q), _s15_int_spec_tag(n_rows_k), _s15_int_spec_tag(n_rows_v),
+            )
+            _s15_fast_triton_launch(
+                _s15_reduce_bwd_parts_kernel,
+                ck_red,
+                (3,),
+                (dqw_part, dkw_part, dvlam_part, dqw, dkw, dv_lam, int(n_rows_q), int(n_rows_k), int(n_rows_v)),
+                {
+                    "D": D, "H": H, "BLOCK_H": block_h, "BLOCK_R": block_r,
+                    "USE_Q_NORM": bool(use_q_norm), "USE_K_NORM": bool(use_k_norm),
+                    "HAS_V_LAM": bool(has_v0 and has_v_lam), "num_warps": 8,
+                },
+                dev,
+            )
+        return dq_in, dk_in, dv_in, dv0, dqw, dkw, dv_lam
+
+    # Pure analytical PyTorch fallback
+    def _rot_pt_b(t: torch.Tensor, c: torch.Tensor, s: torch.Tensor, inv: bool = False) -> torch.Tensor:
+        pre = t[:, :n_prefix] if n_prefix > 0 else None
+        p = t[:, n_prefix:] if n_prefix > 0 else t
+        p1, p2 = p[..., :half_d], p[..., half_d:]
+        c4 = c.float().view(B, p.shape[1], 1, half_d) if c.ndim == 3 else c.float().view(1, p.shape[1], 1, half_d)
+        s4 = s.float().view(B, p.shape[1], 1, half_d) if s.ndim == 3 else s.float().view(1, p.shape[1], 1, half_d)
+        if not inv:
+            pr = torch.cat([p1 * c4 - p2 * s4, p1 * s4 + p2 * c4], dim=-1)
+        else:
+            pr = torch.cat([p1 * c4 + p2 * s4, -p1 * s4 + p2 * c4], dim=-1)
+        return torch.cat([pre, pr], dim=1) if pre is not None else pr
+
+    if seed_do_ring:
+        am_do = do.float().abs().amax().clamp_min(1e-12).to(torch.float32).view(torch.int32)
+        amax_ring[3, :5] = am_do
+        amax_ring[3, 5] = 0
+        _mark_s15_ring_seeded(amax_ring, do_mask)
+
+    qt, kt, vt = q_in.float(), k_in.float(), v_in.float()
+    xh_q = qt * rstd_q.float().view(B, L_q, H, 1) if use_q_norm else qt
+    qf = xh_q * q_norm_w.float().view(1, 1, 1, D) if use_q_norm else qt
+    xh_k = kt * rstd_k.float().view(B, L_kv, H, 1) if use_k_norm else kt
+    kf = xh_k * k_norm_w.float().view(1, 1, 1, D) if use_k_norm else kt
+    if use_rope:
+        qf = _rot_pt_b(qf, cos_q, sin_q, inv=False)
+        kf = _rot_pt_b(kf, cos_k, sin_k, inv=False)
+    if has_v0:
+        lam = torch.sigmoid(v_logit.float()).view(1, 1, H, 1) if has_v_lam else 0.5
+        vf = (1.0 - lam) * vt + lam * v0.float()
+    else:
+        lam = 0.5
+        vf = vt
+
+    Q_b, K_b, V_b = qf.transpose(1, 2), kf.transpose(1, 2), vf.transpose(1, 2)
+    S_b = torch.matmul(Q_b, K_b.transpose(-1, -2)) * float(sm_scale)
+    P_b = torch.softmax(S_b, dim=-1)
+    O_b = torch.matmul(P_b, V_b)
+    dO_b = do.float()
+    dV_b = torch.matmul(P_b.transpose(-1, -2), dO_b)
+    dP_b = torch.matmul(dO_b, V_b.transpose(-1, -2))
+    D_s = (dO_b * O_b).sum(dim=-1, keepdim=True)
+    dS_b = P_b * (dP_b - D_s) * float(sm_scale)
+    dQ_b = torch.matmul(dS_b, K_b)
+    dK_b = torch.matmul(dS_b.transpose(-1, -2), Q_b)
+
+    dq_y = dQ_b.transpose(1, 2)
+    dk_y = dK_b.transpose(1, 2) + (dk_ext.float() if has_dk_ext else 0.0)
+    dv_y = dV_b.transpose(1, 2) + (dv_ext.float() if has_dv_ext else 0.0)
+
+    if use_rope:
+        dq_n = _rot_pt_b(dq_y, cos_q, sin_q, inv=True)
+        dk_n = _rot_pt_b(dk_y, cos_k, sin_k, inv=True)
+    else:
+        dq_n, dk_n = dq_y, dk_y
+
+    if use_q_norm:
+        dqw = (dq_n * xh_q).sum(dim=(0, 1, 2))
+        u_q = dq_n * q_norm_w.float().view(1, 1, 1, D)
+        c_q = (u_q * xh_q).mean(dim=-1, keepdim=True)
+        dq_in = (rstd_q.float().view(B, L_q, H, 1) * (u_q - xh_q * c_q)).to(dtype=out_dtype)
+    else:
+        dqw = torch.empty((0,), device=dev, dtype=torch.float32)
+        dq_in = dq_n.to(dtype=out_dtype)
+
+    if use_k_norm:
+        dkw = (dk_n * xh_k).sum(dim=(0, 1, 2))
+        u_k = dk_n * k_norm_w.float().view(1, 1, 1, D)
+        c_k = (u_k * xh_k).mean(dim=-1, keepdim=True)
+        dk_in = (rstd_k.float().view(B, L_kv, H, 1) * (u_k - xh_k * c_k)).to(dtype=out_dtype)
+    else:
+        dkw = torch.empty((0,), device=dev, dtype=torch.float32)
+        dk_in = dk_n.to(dtype=out_dtype)
+
+    if has_v0:
+        dv_in = ((1.0 - lam) * dv_y).to(dtype=out_dtype)
+        dv0 = (lam * dv_y).to(dtype=out_dtype)
+        if has_v_lam:
+            lam_1d = torch.sigmoid(v_logit.float())
+            dv_lam = (dv_y * (v0.float() - vt)).sum(dim=(0, 1, 3)) * lam_1d * (1.0 - lam_1d)
+        else:
+            dv_lam = torch.empty((0,), device=dev, dtype=torch.float32)
+    else:
+        dv_in = dv_y.to(dtype=out_dtype)
+        dv0 = torch.empty((0,), device=dev, dtype=out_dtype)
+        dv_lam = torch.empty((0,), device=dev, dtype=torch.float32)
+    return dq_in, dk_in, dv_in, dv0, dqw, dkw, dv_lam
+
+
+@_s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1.register_fake
+def _(
+    q_in: torch.Tensor, k_in: torch.Tensor, v_in: torch.Tensor, v0: torch.Tensor,
+    q_norm_w: torch.Tensor, k_norm_w: torch.Tensor, v_logit: torch.Tensor,
+    rstd_q: torch.Tensor, rstd_k: torch.Tensor,
+    cos_q: torch.Tensor, sin_q: torch.Tensor, cos_k: torch.Tensor, sin_k: torch.Tensor,
+    q_fp8: torch.Tensor, k_fp8: torch.Tensor, v_fp8: torch.Tensor,
+    o: torch.Tensor, do: torch.Tensor, dk_ext: torch.Tensor, dv_ext: torch.Tensor,
+    stats: torch.Tensor, qkv_scales: torch.Tensor, amax_ring: torch.Tensor,
+    sm_scale: float, ds_scale_coef: float, hr_do: float, n_prefix: int,
+    use_q_norm: bool, use_k_norm: bool, use_rope: bool, has_v0: bool, has_v_lam: bool,
+    has_dk_ext: bool, has_dv_ext: bool, delayed: bool,
+):
+    B, L_q, H, D = q_in.shape
+    L_kv = k_in.shape[1]
+    dev = q_in.device
+    out_dt = o.dtype if o.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    dq_in = torch.empty((B, L_q, H, D), device=dev, dtype=out_dt)
+    dk_in = torch.empty((B, L_kv, H, D), device=dev, dtype=out_dt)
+    dv_in = torch.empty((B, L_kv, H, D), device=dev, dtype=out_dt)
+    dv0 = torch.empty((B, L_kv, H, D), device=dev, dtype=out_dt) if has_v0 else torch.empty((0,), device=dev, dtype=out_dt)
+    dqw = torch.empty((D,), device=dev, dtype=torch.float32) if use_q_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+    dkw = torch.empty((D,), device=dev, dtype=torch.float32) if use_k_norm else torch.empty((0,), device=dev, dtype=torch.float32)
+    dv_lam = torch.empty((H,), device=dev, dtype=torch.float32) if (has_v0 and has_v_lam) else torch.empty((0,), device=dev, dtype=torch.float32)
+    return dq_in, dk_in, dv_in, dv0, dqw, dkw, dv_lam
+
+
+def _s15_bwd_autocast_cuda(
+    q_in: torch.Tensor, k_in: torch.Tensor, v_in: torch.Tensor, v0: torch.Tensor,
+    q_norm_w: torch.Tensor, k_norm_w: torch.Tensor, v_logit: torch.Tensor,
+    rstd_q: torch.Tensor, rstd_k: torch.Tensor,
+    cos_q: torch.Tensor, sin_q: torch.Tensor, cos_k: torch.Tensor, sin_k: torch.Tensor,
+    q_fp8: torch.Tensor, k_fp8: torch.Tensor, v_fp8: torch.Tensor,
+    o: torch.Tensor, do: torch.Tensor, dk_ext: torch.Tensor, dv_ext: torch.Tensor,
+    stats: torch.Tensor, qkv_scales: torch.Tensor, amax_ring: torch.Tensor,
+    sm_scale: float, ds_scale_coef: float, hr_do: float, n_prefix: int,
+    use_q_norm: bool, use_k_norm: bool, use_rope: bool, has_v0: bool, has_v_lam: bool,
+    has_dk_ext: bool, has_dv_ext: bool, delayed: bool,
+):
+    dt = torch.get_autocast_dtype("cuda")
+    with torch.amp.autocast("cuda", enabled=False):
+        return _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
+            _s15_cast_cuda_autocast_fp(q_in, dt),
+            _s15_cast_cuda_autocast_fp(k_in, dt),
+            _s15_cast_cuda_autocast_fp(v_in, dt),
+            _s15_cast_cuda_autocast_fp(v0, dt) if has_v0 else v0,
+            q_norm_w, k_norm_w, v_logit, rstd_q, rstd_k,
+            cos_q, sin_q, cos_k, sin_k,
+            q_fp8, k_fp8, v_fp8,
+            _s15_cast_cuda_autocast_fp(o, dt),
+            _s15_cast_cuda_autocast_fp(do, dt),
+            _s15_cast_cuda_autocast_fp(dk_ext, dt) if has_dk_ext else dk_ext,
+            _s15_cast_cuda_autocast_fp(dv_ext, dt) if has_dv_ext else dv_ext,
+            stats, qkv_scales, amax_ring,
+            sm_scale, ds_scale_coef, hr_do, n_prefix,
+            use_q_norm, use_k_norm, use_rope, has_v0, has_v_lam,
+            has_dk_ext, has_dv_ext, delayed,
+        )
+
+
+_SECOND_OPT_FA3D_AUTOCAST_LIB.impl("s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1", _s15_fwd_autocast_cuda, "AutocastCUDA")
+_SECOND_OPT_FA3D_AUTOCAST_LIB.impl("s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1", _s15_bwd_autocast_cuda, "AutocastCUDA")
+
+
+class _S15FA3DFusedFP8SDPAFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        v0: torch.Tensor | None,
+        q_norm_w: torch.Tensor | None,
+        k_norm_w: torch.Tensor | None,
+        v_logit: torch.Tensor | None,
+        cos_q: torch.Tensor | None,
+        sin_q: torch.Tensor | None,
+        cos_k: torch.Tensor | None,
+        sin_k: torch.Tensor | None,
+        amax_ring: torch.Tensor | None,
+        eps: float,
+        sm_scale: float,
+        ds_scale_coef: float,
+        n_prefix: int,
+        out_bhld: bool,
+        return_kv: bool,
+        use_delayed_amax: bool,
+        headrooms: tuple[float, float, float, float],
+        need_bwd: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
+        dev = q.device
+        empty_f = q.new_empty((0,))
+        empty_f32 = torch.empty((0,), device=dev, dtype=torch.float32)
+        empty_i32 = torch.empty((0,), device=dev, dtype=torch.int32)
+
+        use_q_norm = q_norm_w is not None
+        use_k_norm = k_norm_w is not None
+        use_rope = (cos_q is not None) and (sin_q is not None)
+        ck_eff = cos_k if cos_k is not None else cos_q
+        sk_eff = sin_k if sin_k is not None else sin_q
+        has_v0 = v0 is not None
+        has_v_lam = has_v0 and (v_logit is not None)
+        delayed = bool(use_delayed_amax and amax_ring is not None and need_bwd)
+        ring_arg = amax_ring if (amax_ring is not None and delayed) else empty_i32
+
+        with torch.amp.autocast("cuda", enabled=False):
+            o, stats, q_fp8, k_fp8, v_fp8, qkv_scales, rstd_q, rstd_k, k_ret, v_ret = (
+                _s15_fa3d_qkv_prep_fp8_sdpa_fwd_v1(
+                    q, k, v,
+                    v0 if has_v0 else empty_f,
+                    q_norm_w if use_q_norm else empty_f32,
+                    k_norm_w if use_k_norm else empty_f32,
+                    v_logit if has_v_lam else empty_f32,
+                    cos_q if use_rope else empty_f32,
+                    sin_q if use_rope else empty_f32,
+                    ck_eff if use_rope else empty_f32,
+                    sk_eff if use_rope else empty_f32,
+                    ring_arg,
+                    float(eps),
+                    float(sm_scale),
+                    int(n_prefix),
+                    float(headrooms[S15_SITE_Q]),
+                    float(headrooms[S15_SITE_K]),
+                    float(headrooms[S15_SITE_V]),
+                    use_q_norm,
+                    use_k_norm,
+                    use_rope,
+                    has_v0,
+                    has_v_lam,
+                    bool(out_bhld),
+                    bool(return_kv),
+                    delayed,
+                    bool(need_bwd),
+                )
+            )
+
+        if need_bwd:
+            ctx.save_for_backward(
+                q, k, v,
+                v0 if has_v0 else empty_f,
+                q_norm_w if use_q_norm else empty_f32,
+                k_norm_w if use_k_norm else empty_f32,
+                v_logit if has_v_lam else empty_f32,
+                rstd_q, rstd_k,
+                cos_q if use_rope else empty_f32,
+                sin_q if use_rope else empty_f32,
+                ck_eff if use_rope else empty_f32,
+                sk_eff if use_rope else empty_f32,
+                q_fp8, k_fp8, v_fp8, o, stats, qkv_scales,
+            )
+            ctx.amax_ring = amax_ring if delayed else None
+            ctx.meta = (
+                float(sm_scale),
+                float(ds_scale_coef),
+                float(headrooms[S15_SITE_DO]),
+                int(n_prefix),
+                use_q_norm,
+                use_k_norm,
+                use_rope,
+                has_v0,
+                has_v_lam,
+                bool(delayed),
+                q.dtype,
+                k.dtype,
+                v.dtype,
+                v0.dtype if has_v0 and v0 is not None else v.dtype,
+                q_norm_w.dtype if use_q_norm and q_norm_w is not None else torch.float32,
+                k_norm_w.dtype if use_k_norm and k_norm_w is not None else torch.float32,
+                v_logit.dtype if has_v_lam and v_logit is not None else torch.float32,
+            )
+        return o, k_ret, v_ret
+
+    @staticmethod
+    def backward(
+        ctx: Any,
+        grad_o: torch.Tensor | None,
+        grad_k_ret: torch.Tensor | None,
+        grad_v_ret: torch.Tensor | None,
+    ):
+        if grad_o is None and grad_k_ret is None and grad_v_ret is None:
+            return (None,) * 21
+        if not any(ctx.needs_input_grad[i] for i in range(7)):
+            return (None,) * 21
+
+        (
+            q_in, k_in, v_in, v0, q_norm_w, k_norm_w, v_logit,
+            rstd_q, rstd_k, cos_q, sin_q, cos_k, sin_k,
+            q_fp8, k_fp8, v_fp8, o, stats, qkv_scales,
+        ) = ctx.saved_tensors
+        (
+            sm_scale, ds_scale_coef, hr_do, n_prefix,
+            use_q_norm, use_k_norm, use_rope, has_v0, has_v_lam, delayed,
+            q_dt, k_dt, v_dt, v0_dt, qw_dt, kw_dt, vl_dt,
+        ) = ctx.meta
+        amax_ring = ctx.amax_ring
+
+        dev = q_in.device
+        empty_f = q_in.new_empty((0,))
+        empty_i32 = torch.empty((0,), device=dev, dtype=torch.int32)
+        do_eff = grad_o if grad_o is not None else torch.zeros_like(o)
+        has_dk_ext = (grad_k_ret is not None) and (grad_k_ret.numel() > 0)
+        has_dv_ext = (grad_v_ret is not None) and (grad_v_ret.numel() > 0)
+        ring_arg = amax_ring if (amax_ring is not None and delayed) else empty_i32
+
+        with torch.amp.autocast("cuda", enabled=False):
+            dq_in, dk_in, dv_in, dv0, dqw, dkw, dv_lam = _s15_fa3d_qkv_prep_fp8_sdpa_bwd_v1(
+                q_in, k_in, v_in, v0, q_norm_w, k_norm_w, v_logit,
+                rstd_q, rstd_k, cos_q, sin_q, cos_k, sin_k,
+                q_fp8, k_fp8, v_fp8, o, do_eff,
+                grad_k_ret if has_dk_ext else empty_f,
+                grad_v_ret if has_dv_ext else empty_f,
+                stats, qkv_scales, ring_arg,
+                sm_scale, ds_scale_coef, hr_do, n_prefix,
+                use_q_norm, use_k_norm, use_rope, has_v0, has_v_lam,
+                has_dk_ext, has_dv_ext, delayed,
+            )
+
+        g_q = (dq_in.to(dtype=q_dt) if dq_in.dtype != q_dt else dq_in) if ctx.needs_input_grad[0] else None
+        g_k = (dk_in.to(dtype=k_dt) if dk_in.dtype != k_dt else dk_in) if ctx.needs_input_grad[1] else None
+        g_v = (dv_in.to(dtype=v_dt) if dv_in.dtype != v_dt else dv_in) if ctx.needs_input_grad[2] else None
+        g_v0 = (dv0.to(dtype=v0_dt) if dv0.dtype != v0_dt else dv0) if (has_v0 and ctx.needs_input_grad[3]) else None
+        g_qw = (dqw.to(dtype=qw_dt) if dqw.dtype != qw_dt else dqw) if (use_q_norm and ctx.needs_input_grad[4]) else None
+        g_kw = (dkw.to(dtype=kw_dt) if dkw.dtype != kw_dt else dkw) if (use_k_norm and ctx.needs_input_grad[5]) else None
+        g_vl = (dv_lam.to(dtype=vl_dt) if dv_lam.dtype != vl_dt else dv_lam) if (has_v_lam and ctx.needs_input_grad[6]) else None
+        return (g_q, g_k, g_v, g_v0, g_qw, g_kw, g_vl) + (None,) * 14
+
+
+def s15_fa3d_qkv_prep_fp8_sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    q_norm_w: torch.Tensor | None = None,
+    k_norm_w: torch.Tensor | None = None,
+    cos_q: torch.Tensor | None = None,
+    sin_q: torch.Tensor | None = None,
+    cos_k: torch.Tensor | None = None,
+    sin_k: torch.Tensor | None = None,
+    v0_resid: torch.Tensor | None = None,
+    v_resid_lambda: torch.Tensor | float | None = None,
+    amax_ring: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    sm_scale: float | None = None,
+    ds_scale_coef: float = 0.25,
+    n_prefix_tokens: int = 0,
+    out_bhld: bool = False,
+    return_kv: bool = False,
+    use_delayed_amax: bool = True,
+    headrooms: tuple[float, float, float, float] = DEFAULT_S15_HEADROOMS,
+) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """Execute fused `Q/K-Norm + 2D/3D-RoPE + v0_resid -> Direct FP8 E4M3 -> cuDNN 9.26 FP8 SDPA` (`S15`)."""
+    D = int(q.shape[-1])
+    scale = (1.0 / math.sqrt(float(D))) if sm_scale is None else float(sm_scale)
+    target_dtype = _resolve_cuda_compute_dtype(q)
+    if target_dtype not in (torch.bfloat16, torch.float16):
+        target_dtype = torch.bfloat16
+    ac = q.is_cuda and torch.is_autocast_enabled("cuda")
+    q_in = q.to(dtype=target_dtype) if (ac and q.dtype != target_dtype) else q
+    k_in = k.to(dtype=target_dtype) if (ac and k.dtype != target_dtype) else k
+    v_in = v.to(dtype=target_dtype) if (ac and v.dtype != target_dtype) else v
+    v0_in = (
+        (v0_resid.to(dtype=target_dtype) if (ac and v0_resid.dtype != target_dtype) else v0_resid)
+        if v0_resid is not None
+        else None
+    )
+    v_logit: torch.Tensor | None = None
+    if v0_in is not None and v_resid_lambda is not None:
+        H_kv = int(k_in.shape[2])
+        if isinstance(v_resid_lambda, torch.Tensor):
+            lf = v_resid_lambda.float()
+            if lf.ndim == 0:
+                v_logit = lf.expand(H_kv)
+            elif lf.ndim == 1:
+                if lf.shape[0] == H_kv:
+                    v_logit = lf
+                elif lf.shape[0] == 1:
+                    v_logit = lf.expand(H_kv)
+                else:
+                    raise ValueError(f"v_resid_lambda 1D length {lf.shape[0]} must be 1 or H_kv={H_kv}")
+            else:
+                raise ValueError(f"Expected 0D or 1D v_resid_lambda, got shape {tuple(lf.shape)}")
+        else:
+            f_logit = float(v_resid_lambda)
+            if f_logit != 0.0:
+                v_logit = torch.full((H_kv,), f_logit, device=q_in.device, dtype=torch.float32)
+
+    need_bwd = bool(
+        torch.is_grad_enabled()
+        and any(
+            t is not None and t.requires_grad
+            for t in (q_in, k_in, v_in, v0_in, q_norm_w, k_norm_w, v_logit)
+        )
+    )
+    hr = tuple(float(h) for h in headrooms)
+    if len(hr) != S15_RING_NUM_SITES:
+        raise ValueError(f"Expected {S15_RING_NUM_SITES} S15 headrooms, got {len(hr)}")
+
+    cos_k_arg = None if (cos_k is cos_q) else cos_k
+    sin_k_arg = None if (sin_k is sin_q) else sin_k
+
+    o, k_ret, v_ret = _S15FA3DFusedFP8SDPAFn.apply(
+        q_in, k_in, v_in, v0_in, q_norm_w, k_norm_w, v_logit,
+        cos_q, sin_q, cos_k_arg, sin_k_arg, amax_ring,
+        float(eps), scale, float(ds_scale_coef), int(n_prefix_tokens),
+        bool(out_bhld), bool(return_kv), bool(use_delayed_amax), hr, need_bwd,
+    )
+    if return_kv:
+        return o, (k_ret, v_ret)
+    return o
+
+
+def set_s15_fp8_sdpa_enabled(model: nn.Module, enabled: bool) -> int:
+    """Toggle `S15` fused QKV-prep->FP8 SDPA across all `FlashAttention3D` modules; auto-resets rings on re-enable."""
+    count = 0
+    en = bool(enabled)
+    seen: set[int] = set()
+    for mod in model.modules():
+        orig = getattr(mod, "_orig_mod", mod)
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        if isinstance(orig, FlashAttention3D):
+            was_en = bool(getattr(orig, "s15_fp8_sdpa_active", True))
+            orig.s15_fp8_sdpa_active = en
+            if en and (not was_en):
+                ring = getattr(orig, "_s15_fp8_sdpa_amax_ring", None)
+                if isinstance(ring, torch.Tensor):
+                    reset_s15_amax_ring(ring)
+            count += 1
+    return count
+
+
+def reset_s15_amax_rings(model: nn.Module) -> int:
+    """Reset all `S15` `amax_ring` buffers across `model` (e.g. on resolution switch or checkpoint reload)."""
+    count = 0
+    seen: set[int] = set()
+    for mod in model.modules():
+        orig = getattr(mod, "_orig_mod", mod)
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        ring = getattr(orig, "_s15_fp8_sdpa_amax_ring", None)
+        if isinstance(ring, torch.Tensor):
+            reset_s15_amax_ring(ring)
+            count += 1
+    return count
+
+
+# ---- A3 Custom Op: Single-Kernel Channel-Last AsymKV 2x2 Pool (Exact ceil_mode=True, count_include_pad=False) ----
+
+@torch.library.custom_op("second_opt::asym_kv_pool2x2_blc_fwd_v1", mutates_args=())
+def _asym_kv_pool2x2_blc_fwd_v1(
+    x_flat: torch.Tensor,
+    T: int,
+    H: int,
+    W: int,
+    n_prefix: int,
+) -> torch.Tensor:
+    B, L_in, C = x_flat.shape
+    R = int(n_prefix)
+    HW = H * W
+    H_k = (H + 1) // 2
+    W_k = (W + 1) // 2
+    n_copy = R + HW
+    n_pool = (T - 1) * H_k * W_k
+    L_out = n_copy + n_pool
+    if T <= 1:
+        return x_flat.contiguous()
+
+    target_dtype = _resolve_cuda_compute_dtype(x_flat)
+    xc = (x_flat.to(dtype=target_dtype) if x_flat.dtype != target_dtype else x_flat).contiguous()
+    if _HAS_TRITON and xc.is_cuda and B > 0 and C > 0:
+        out = torch.empty((B, L_out, C), device=xc.device, dtype=target_dtype)
+        BLOCK_L = 16
+        BLOCK_C = 128 if C >= 128 else max(16, triton.next_power_of_2(C))
+        n_tiles_copy = _ceil_div(n_copy, BLOCK_L)
+        n_tiles_pool = _ceil_div(n_pool, BLOCK_L)
+        grid = (n_tiles_copy + n_tiles_pool, _ceil_div(C, BLOCK_C), B)
+        _asym_kv_pool2x2_blc_fwd_kernel[grid](
+            xc, out,
+            L_in, L_out, C, n_copy, n_pool, n_tiles_copy,
+            H, W, H_k, W_k,
+            BLOCK_L=BLOCK_L, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        return out
+
+    prefix_and_t0 = xc[:, :n_copy]
+    x_rest_4d = xc[:, n_copy:].reshape(B * (T - 1), H, W, C).permute(0, 3, 1, 2).contiguous()
+    pooled_4d = F.avg_pool2d(x_rest_4d, kernel_size=2, stride=2, ceil_mode=True, count_include_pad=False)
+    pooled_flat = pooled_4d.permute(0, 2, 3, 1).reshape(B, n_pool, C)
+    return torch.cat((prefix_and_t0, pooled_flat), dim=1).contiguous()
+
+
+@_asym_kv_pool2x2_blc_fwd_v1.register_fake
+def _(x_flat: torch.Tensor, T: int, H: int, W: int, n_prefix: int) -> torch.Tensor:
+    B, _L_in, C = x_flat.shape
+    if T <= 1:
+        return torch.empty_like(x_flat)
+    H_k = (H + 1) // 2
+    W_k = (W + 1) // 2
+    L_out = int(n_prefix) + H * W + (T - 1) * H_k * W_k
+    return torch.empty((B, L_out, C), device=x_flat.device, dtype=x_flat.dtype)
+
+
+@torch.library.custom_op("second_opt::asym_kv_pool2x2_blc_bwd_v1", mutates_args=())
+def _asym_kv_pool2x2_blc_bwd_v1(
+    dout: torch.Tensor,
+    T: int,
+    H: int,
+    W: int,
+    n_prefix: int,
+) -> torch.Tensor:
+    B, L_out, C = dout.shape
+    R = int(n_prefix)
+    HW = H * W
+    H_k = (H + 1) // 2
+    W_k = (W + 1) // 2
+    n_copy = R + HW
+    n_rest_in = (T - 1) * HW
+    L_in = n_copy + n_rest_in
+    if T <= 1:
+        return dout.contiguous()
+
+    doc = dout.contiguous()
+    if _HAS_TRITON and doc.is_cuda and B > 0 and C > 0:
+        dx = torch.empty((B, L_in, C), device=doc.device, dtype=doc.dtype)
+        BLOCK_L = 16
+        BLOCK_C = 128 if C >= 128 else max(16, triton.next_power_of_2(C))
+        n_tiles_copy = _ceil_div(n_copy, BLOCK_L)
+        n_tiles_rest = _ceil_div(n_rest_in, BLOCK_L)
+        grid = (n_tiles_copy + n_tiles_rest, _ceil_div(C, BLOCK_C), B)
+        _asym_kv_pool2x2_blc_bwd_kernel[grid](
+            doc, dx,
+            L_in, L_out, C, n_copy, n_rest_in, n_tiles_copy,
+            H, W, H_k, W_k,
+            BLOCK_L=BLOCK_L, BLOCK_C=BLOCK_C, num_warps=4,
+        )
+        return dx
+
+    dx_copy = doc[:, :n_copy]
+    dpool = doc[:, n_copy:].reshape(B * (T - 1), H_k, W_k, C)
+    ih = torch.arange(H, device=doc.device)
+    iw = torch.arange(W, device=doc.device)
+    oh = ih // 2
+    ow = iw // 2
+    cnt_h = torch.where((oh * 2 + 1) < H, 2.0, 1.0).to(torch.float32)
+    cnt_w = torch.where((ow * 2 + 1) < W, 2.0, 1.0).to(torch.float32)
+    inv_cnt = (1.0 / (cnt_h[:, None] * cnt_w[None, :])).view(1, H, W, 1)
+    dx_rest = (dpool[:, oh][:, :, ow].float() * inv_cnt).to(dtype=doc.dtype).reshape(B, n_rest_in, C)
+    return torch.cat((dx_copy, dx_rest), dim=1).contiguous()
+
+
+@_asym_kv_pool2x2_blc_bwd_v1.register_fake
+def _(dout: torch.Tensor, T: int, H: int, W: int, n_prefix: int) -> torch.Tensor:
+    B, _L_out, C = dout.shape
+    if T <= 1:
+        return torch.empty_like(dout)
+    L_in = int(n_prefix) + T * H * W
+    return torch.empty((B, L_in, C), device=dout.device, dtype=dout.dtype)
+
+
+def _asym_kv_pool2x2_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
+    _ = output
+    _x, T, H, W, n_prefix = inputs
+    ctx.meta = (int(T), int(H), int(W), int(n_prefix))
+
+
+def _asym_kv_pool2x2_bwd_dispatch(ctx: Any, grad_out: torch.Tensor | None):
+    if grad_out is None:
+        return None, None, None, None, None
+    T, H, W, n_prefix = ctx.meta
+    return _asym_kv_pool2x2_blc_bwd_v1(grad_out, T, H, W, n_prefix), None, None, None, None
+
+
+_asym_kv_pool2x2_blc_fwd_v1.register_autograd(_asym_kv_pool2x2_bwd_dispatch, setup_context=_asym_kv_pool2x2_setup_ctx)
+
+
+def _asym_kv_pool2x2_fwd_autocast(x_flat: torch.Tensor, T: int, H: int, W: int, n_prefix: int) -> torch.Tensor:
+    dt = torch.get_autocast_dtype("cuda")
+    xc = x_flat.to(dtype=dt) if (x_flat.is_cuda and x_flat.dtype == torch.float32) else x_flat
+    with torch.amp.autocast("cuda", enabled=False):
+        return _asym_kv_pool2x2_blc_fwd_v1(xc, T, H, W, n_prefix)
+
+
+def _asym_kv_pool2x2_bwd_autocast(dout: torch.Tensor, T: int, H: int, W: int, n_prefix: int) -> torch.Tensor:
+    with torch.amp.autocast("cuda", enabled=False):
+        return _asym_kv_pool2x2_blc_bwd_v1(dout, T, H, W, n_prefix)
+
+
+_SECOND_OPT_FA3D_AUTOCAST_LIB.impl("asym_kv_pool2x2_blc_fwd_v1", _asym_kv_pool2x2_fwd_autocast, "AutocastCUDA")
+_SECOND_OPT_FA3D_AUTOCAST_LIB.impl("asym_kv_pool2x2_blc_bwd_v1", _asym_kv_pool2x2_bwd_autocast, "AutocastCUDA")
+
+
+def triton_asym_kv_pool2x2_blc_v1(
+    x_flat: torch.Tensor,
+    thw: tuple[int, int, int],
+    n_prefix_tokens: int = 0,
+) -> torch.Tensor:
+    """Single-kernel channel-last `AsymKV` 2x2 avg-pool (`[B, R + T*H*W, C]` -> `[B, R + H*W + (T-1)*Hk*Wk, C]`)."""
+    T, H, W = (int(thw[0]), int(thw[1]), int(thw[2]))
+    return _asym_kv_pool2x2_blc_fwd_v1(x_flat, T, H, W, int(n_prefix_tokens))
 
 
 class _FusedFA3DQKVPrepFn(torch.autograd.Function):
@@ -3118,12 +5758,7 @@ class _FusedBHLDOutProjMXFP8Fn(torch.autograd.Function):
         with torch.amp.autocast("cuda", enabled=False):
             a_row, sa_row, a_col_t, sa_col = _mxfp8_quant_bhld_to_blc_v1(attn_bhld, bool(need_dw))
             w_row, sw_row, w_col_t, sw_col = quantize_mxfp8_swizzled(wo, False, bool(need_dx))
-            y = F.scaled_mm(
-                a_row, w_row.t(), sa_row, F.ScalingType.BlockWise1x32,
-                sw_row, F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                output_dtype=torch.bfloat16, use_fast_accum=False,
-            )
+            y = _mxfp8_mm_v2(a_row, w_row.t(), sa_row, sw_row, torch.bfloat16)
             if y.shape[0] != M:
                 y = y.narrow(0, 0, M)
             y_blc = y.view(B, L, wo.shape[0])
@@ -3156,12 +5791,7 @@ class _FusedBHLDOutProjMXFP8Fn(torch.autograd.Function):
         with torch.amp.autocast("cuda", enabled=False):
             dy_row, sdy_row, dy_col_t, sdy_col = quantize_mxfp8_swizzled(dy_2d, False, need_dw)
             if need_dx:
-                dx_2d = F.scaled_mm(
-                    dy_row, w_col_t.t(), sdy_row, F.ScalingType.BlockWise1x32,
-                    sw_col, F.ScalingType.BlockWise1x32,
-                    swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                    output_dtype=torch.bfloat16, use_fast_accum=False,
-                )
+                dx_2d = _mxfp8_mm_v2(dy_row, w_col_t.t(), sdy_row, sw_col, torch.bfloat16)
                 if dx_2d.shape[0] != M:
                     dx_2d = dx_2d.narrow(0, 0, M)
                 if dx_2d.dtype != x_dtype:
@@ -3170,12 +5800,7 @@ class _FusedBHLDOutProjMXFP8Fn(torch.autograd.Function):
 
             if need_dw:
                 out_dt = torch.float32 if w_dtype == torch.float32 else torch.bfloat16
-                dw = F.scaled_mm(
-                    dy_col_t, a_col_t.t(), sdy_col, F.ScalingType.BlockWise1x32,
-                    sa_col, F.ScalingType.BlockWise1x32,
-                    swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-                    output_dtype=out_dt, use_fast_accum=False,
-                )
+                dw = _mxfp8_mm_v2(dy_col_t, a_col_t.t(), sdy_col, sa_col, out_dt)
                 if dw.dtype != w_dtype:
                     dw = dw.to(dtype=w_dtype)
 
@@ -3355,9 +5980,9 @@ def apply_3d_rope_pytorch(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> torch.Tensor:
-    """Apply split-half 3D RoPE to `x: [B, L, H, D]` using `cos, sin: [L, D//2]`."""
-    c = cos.to(dtype=x.dtype)[None, :, None, :]
-    s = sin.to(dtype=x.dtype)[None, :, None, :]
+    """Apply split-half 3D RoPE to `x: [B, L, H, D]` using `cos, sin: [L, D//2]` or `[B, L, D//2]`."""
+    c = cos.to(dtype=x.dtype)[:, :, None, :] if cos.ndim == 3 else cos.to(dtype=x.dtype)[None, :, None, :]
+    s = sin.to(dtype=x.dtype)[:, :, None, :] if sin.ndim == 3 else sin.to(dtype=x.dtype)[None, :, None, :]
     x1, x2 = x.chunk(2, dim=-1)
     return torch.cat((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1)
 
@@ -3615,6 +6240,7 @@ def _apply_norm_and_3d_rope(
         and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and D <= 512
         and H <= 128
+        and not (use_rope and cos is not None and cos.ndim == 3)
     ):
         w_arg = norm_w if norm_w is not None else x.new_empty((D,))
         if use_rope:
@@ -3873,9 +6499,13 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         asym_kv_pool: bool = False,
         asym_kv_stride: int = 2,
         asym_kv_min_hw: int = 24,
+        asym_kv_topk_k: int = 0,
         use_fp8_sdpa: bool = False,
         fp8_sdpa_allow_asym_t8: bool = False,
         fp8_sdpa_ds_scale_coef: float = 0.25,
+        use_s15_fp8_sdpa: bool = True,
+        s15_use_delayed_amax: bool = True,
+        s15_headrooms: tuple[float, float, float, float] = DEFAULT_S15_HEADROOMS,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -3923,7 +6553,11 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         self.asym_kv_pool = bool(asym_kv_pool)
         self.asym_kv_stride = max(1, int(asym_kv_stride))
         self.asym_kv_min_hw = max(0, int(asym_kv_min_hw))
+        self.asym_kv_topk_k = max(0, int(asym_kv_topk_k))
         self.use_fp8_sdpa = bool(use_fp8_sdpa)
+        self.s15_fp8_sdpa_active = bool(use_s15_fp8_sdpa)
+        self._s15_use_delayed_amax = bool(s15_use_delayed_amax)
+        self._s15_headrooms: tuple[float, float, float, float] = tuple(float(h) for h in s15_headrooms)
         self._fp8_sdpa_static_ls: frozenset[int] = STATIC_FP8_SDPA_TRAIN_LS
         self._fp8_sdpa_static_kv_ls: frozenset[int] = STATIC_FP8_SDPA_ASYM_KV_LS | (
             {2824} if bool(fp8_sdpa_allow_asym_t8) else set()
@@ -3997,6 +6631,8 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         s = max(1, int(stride))
         if T <= 1 or s <= 1:
             return x_flat
+        if s == 2 and _HAS_TRITON and x_flat.is_cuda:
+            return triton_asym_kv_pool2x2_blc_v1(x_flat, (T, H, W), n_prefix_tokens=R)
         C_in = x_flat.shape[-1]
         prefix_and_t0 = x_flat[:, : R + HW]  # [B, R + H*W, C_in]
         x_rest = x_flat[:, R + HW :]         # [B, (T-1)*H*W, C_in]
@@ -4011,6 +6647,115 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         H_k, W_k = pooled_4d.shape[-2], pooled_4d.shape[-1]
         pooled_flat = pooled_4d.permute(0, 2, 3, 1).reshape(B, (T - 1) * H_k * W_k, C_in)
         return torch.cat((prefix_and_t0, pooled_flat), dim=1).contiguous()
+
+    def build_asym_kv_topk(
+        self,
+        x_flat: torch.Tensor,
+        salience_map: torch.Tensor,
+        B: int,
+        thw: tuple[int, int, int],
+        n_prefix_tokens: int = 0,
+        *,
+        k_per_frame: int | None = None,
+        stride: int | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """Build `AsymKV-TopK` tokens & exact per-batch 3D RoPE (`[B, L_kv - R, D//2]`).
+
+        Pools frames `t=1..T-1` with `stride×stride` avg-pool and appends the top-`K` highest-salience
+        full-resolution spatial tokens per frame `t=1..T-1` with their exact `(t, h, w)` RoPE coordinates.
+        Accepts `salience_map` shaped `[B, T, H, W]`, `[B, T, H*W]`, `[B, T, 1, H, W]`,
+        `[B, T-1, H, W]`, or `[B, T-1, H*W]`.
+        """
+        T, H, W = (int(thw[0]), int(thw[1]), int(thw[2]))
+        R = int(n_prefix_tokens)
+        HW = H * W
+        s = self.asym_kv_stride if stride is None else max(1, int(stride))
+        k_req = self.asym_kv_topk_k if k_per_frame is None else max(0, int(k_per_frame))
+        x_pool = self._pool_asym_kv_tokens(x_flat, B, thw, R, s)
+        if T <= 1 or k_req <= 0 or HW == 0:
+            kv_cs = self._get_asym_kv_rope(thw, x_flat.device, stride=s, t_offset=0) if self.use_3d_rope else None
+            return x_pool, kv_cs
+
+        sal = salience_map.detach().float()
+        if sal.ndim == 5 and sal.shape[2] == 1:
+            sal = sal.squeeze(2)
+        if sal.ndim == 4:
+            if sal.shape[1] == T:
+                sal_rest = sal[:, 1:].reshape(B, T - 1, HW)
+            elif sal.shape[1] == T - 1:
+                sal_rest = sal.reshape(B, T - 1, HW)
+            else:
+                raise ValueError(f"salience_map temporal dim {sal.shape[1]} does not match T={T} or T-1={T-1}")
+        elif sal.ndim == 3:
+            if sal.shape[1] == T:
+                sal_rest = sal[:, 1:]
+            elif sal.shape[1] == T - 1:
+                sal_rest = sal
+            else:
+                raise ValueError(f"salience_map temporal dim {sal.shape[1]} does not match T={T} or T-1={T-1}")
+        else:
+            raise ValueError(f"Expected 3D/4D/5D salience_map, got shape {tuple(sal.shape)}")
+        if sal_rest.shape != (B, T - 1, HW):
+            raise ValueError(f"salience_map shape {tuple(sal_rest.shape)} != expected {(B, T - 1, HW)}")
+
+        k_eff = min(k_req, HW)
+        _, topk_idx = torch.topk(sal_rest, k=k_eff, dim=-1, largest=True, sorted=True)  # [B, T-1, k_eff]
+        t_bases = (torch.arange(T - 1, device=x_flat.device, dtype=torch.long) * HW).view(1, T - 1, 1)
+        flat_tok_idx = (R + HW + t_bases + topk_idx).reshape(B, (T - 1) * k_eff)  # [B, (T-1)*k_eff]
+        C_in = x_flat.shape[-1]
+        x_topk = torch.gather(x_flat, 1, flat_tok_idx.unsqueeze(-1).expand(-1, -1, C_in))
+        x_kv = torch.cat((x_pool, x_topk), dim=1).contiguous()
+
+        kv_cs: tuple[torch.Tensor, torch.Tensor] | None = None
+        if self.use_3d_rope:
+            cos_base, sin_base = self._get_asym_kv_rope(thw, x_flat.device, stride=s, t_offset=0)
+            cos_full, sin_full = self._get_rope(thw, x_flat.device, t_offset=0)
+            rope_idx = (HW + t_bases + topk_idx).reshape(B, (T - 1) * k_eff)
+            cos_topk = cos_full[rope_idx]  # [B, (T-1)*k_eff, HALF_D]
+            sin_topk = sin_full[rope_idx]
+            cos_k = torch.cat((cos_base.unsqueeze(0).expand(B, -1, -1), cos_topk), dim=1).contiguous()
+            sin_k = torch.cat((sin_base.unsqueeze(0).expand(B, -1, -1), sin_topk), dim=1).contiguous()
+            kv_cs = (cos_k, sin_k)
+        return x_kv, kv_cs
+
+    def _can_use_s15(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        v0_resid: torch.Tensor | None,
+        attn_mask: torch.Tensor | None,
+        is_causal: bool,
+    ) -> bool:
+        """Strict static-shape + cooldown + Blackwell guard for native `S15` fused QKV-prep->FP8 SDPA."""
+        if not (self.use_fp8_sdpa and self.s15_fp8_sdpa_active):
+            return False
+        if getattr(self, "_sdpa_override", None) is not None:
+            return False
+        wo = getattr(self, "wo", None)
+        if isinstance(wo, FP8Linear) and not wo.fp8_enabled:
+            return False
+        if not self.training or not q.is_cuda or self.backend == "pytorch":
+            return False
+        if attn_mask is not None or is_causal or self.enable_gqa:
+            return False
+        if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+            return False
+        B, L_q, H_q, D = q.shape
+        if D != 128 or k.shape[0] != B or k.shape[2] != H_q or v.shape != k.shape:
+            return False
+        L_kv = int(k.shape[1])
+        static_ls: frozenset[int] = getattr(self, "_fp8_sdpa_static_ls", STATIC_FP8_SDPA_TRAIN_LS)
+        static_kv_ls: frozenset[int] = getattr(self, "_fp8_sdpa_static_kv_ls", STATIC_FP8_SDPA_ASYM_KV_LS)
+        if L_q not in static_ls or (L_kv != L_q and L_kv not in static_kv_ls):
+            return False
+        if v0_resid is not None and v0_resid.shape != v.shape:
+            return False
+        eff_dt = _resolve_cuda_compute_dtype(q)
+        if eff_dt not in (torch.bfloat16, torch.float16):
+            return False
+        return is_cudnn_fp8_sdpa_available(q.device)
 
     def _apply_v0_resid(
         self,
@@ -4146,14 +6891,16 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         v_resid_lambda: torch.Tensor | float | None = None,
         kv_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         bhld_wo_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        salience_map: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """Execute post-QKV 3D FlashAttention from pre-projected `[B, L_q, d_attn]` Q and `[B, L_kv, kv_dim]` K, V.
 
-        Shared directly by `forward()` (both standard & `AsymKV-FA3D`) and fused
+        Shared directly by `forward()` (standard, `AsymKV-FA3D`, & `AsymKV-TopK`) and fused
         `(RMSNorm + 1x MXFP8 QKV)` dispatch in `VOSHybridBlock`.
-        Natively fuses Q/K-Norm + shared RoPE + `v0_resid` (`vos_fa3d_qkv_prep_v1`) on dense `L == L_kv`
-        and zero-copy strided `BHLD -> BLC` MXFP8 `wo` (`_run_out_proj`) on BOTH dense and `AsymKV-FA3D`!
+        When `use_fp8_sdpa=True` and `s15_fp8_sdpa_active=True`, dispatches natively into `S15`
+        fused QKV-prep->Direct cuDNN FP8 SDPA (zero BF16 Q/K/V round-trip, zero monkey-patching!).
         """
+        _ = salience_map
         use_triton = (self.backend != "pytorch") and _HAS_TRITON and q_flat.is_cuda
         L_kv = k_flat.shape[1]
         q = q_flat.view(B, L, self.n_heads, self.head_dim)
@@ -4161,10 +6908,64 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         v = v_flat.view(B, L_kv, self.n_kv_heads, self.head_dim)
 
         want_bhld = bool(getattr(self, "_prefer_bhld_prep", False))
+        causal_flag = self.is_causal if is_causal is None else bool(is_causal)
+        eff_causal = causal_flag and attn_mask is None and (L == L_kv)
+        rope_ok = (not self.use_3d_rope) or (L == L_kv) or (kv_cos_sin is not None)
+
+        if use_triton and rope_ok and self._can_use_s15(
+            q, k, v, v0_resid=v0_resid, attn_mask=attn_mask, is_causal=eff_causal
+        ):
+            q_cos_s: torch.Tensor | None = None
+            q_sin_s: torch.Tensor | None = None
+            k_cos_s: torch.Tensor | None = None
+            k_sin_s: torch.Tensor | None = None
+            if self.use_3d_rope:
+                assert thw is not None
+                q_cos_s, q_sin_s = self._get_rope(thw, q_flat.device, t_offset=0)
+                if kv_cos_sin is not None:
+                    k_cos_s, k_sin_s = kv_cos_sin
+                else:
+                    k_cos_s, k_sin_s = q_cos_s, q_sin_s
+            use_delayed = bool(getattr(self, "_s15_use_delayed_amax", True))
+            ring = _s15_get_or_init_ring(self, q.device) if use_delayed else None
+            s15_res = s15_fa3d_qkv_prep_fp8_sdpa(
+                q,
+                k,
+                v,
+                q_norm_w=self.q_norm_w if self.use_qk_norm else None,
+                k_norm_w=self.k_norm_w if self.use_qk_norm else None,
+                cos_q=q_cos_s,
+                sin_q=q_sin_s,
+                cos_k=k_cos_s,
+                sin_k=k_sin_s,
+                v0_resid=v0_resid,
+                v_resid_lambda=v_resid_lambda,
+                amax_ring=ring,
+                eps=float(self.rms_norm_eps),
+                ds_scale_coef=float(getattr(self, "_fp8_sdpa_ds_scale_coef", 0.25)),
+                n_prefix_tokens=int(n_prefix_tokens),
+                out_bhld=want_bhld,
+                return_kv=bool(return_kv),
+                use_delayed_amax=use_delayed,
+                headrooms=tuple(getattr(self, "_s15_headrooms", DEFAULT_S15_HEADROOMS)),
+            )
+            if return_kv:
+                attn_out, kv_ret = s15_res
+            else:
+                attn_out, kv_ret = s15_res, None
+            out = self._run_out_proj(attn_out, B, L, bhld_wo_fn=bhld_wo_fn)
+            if is_5d:
+                assert thw is not None
+                out_dim = self.d_model if self.wo is not None else self.d_attn
+                out = out.view(B, thw[0], thw[1], thw[2], out_dim)
+            if return_kv:
+                assert kv_ret is not None
+                return out, kv_ret
+            return out
 
         can_fused_prep = (
             use_triton
-            and (not self.use_3d_rope or L == L_kv or kv_cos_sin is not None)
+            and rope_ok
             and (q.dtype in (torch.bfloat16, torch.float16, torch.float32))
             and (self.head_dim % 2 == 0)
             and (self.head_dim <= 512)
@@ -4255,6 +7056,7 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
         return_kv: bool = False,
         v0_resid: torch.Tensor | None = None,
         v_resid_lambda: torch.Tensor | float | None = None,
+        salience_map: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         is_5d = x.ndim == 5
         if is_5d:
@@ -4327,18 +7129,25 @@ class FlashAttention3D(nn.Module, _RoPECacheMixin):
             s = self.asym_kv_stride
             H_k = (thw[1] + s - 1) // s
             W_k = (thw[2] + s - 1) // s
-            L_kv_expected = int(n_prefix_tokens) + thw[1] * thw[2] + (thw[0] - 1) * H_k * W_k
+            use_topk = bool(self.asym_kv_topk_k > 0 and salience_map is not None)
+            k_eff = min(self.asym_kv_topk_k, thw[1] * thw[2]) if use_topk else 0
+            L_kv_expected = int(n_prefix_tokens) + thw[1] * thw[2] + (thw[0] - 1) * (H_k * W_k + k_eff)
             # Guard against incompatible caller-supplied attention masks sized for full L_q
             if attn_mask is not None and attn_mask.shape[-1] != L_kv_expected:
                 use_asym = False
 
         if use_asym:
             assert thw is not None
-            x_kv = self._pool_asym_kv_tokens(x_flat, B, thw, n_prefix_tokens, self.asym_kv_stride)
+            if self.asym_kv_topk_k > 0 and salience_map is not None:
+                x_kv, kv_cos_sin = self.build_asym_kv_topk(
+                    x_flat, salience_map, B, thw, n_prefix_tokens, k_per_frame=self.asym_kv_topk_k, stride=self.asym_kv_stride
+                )
+            else:
+                x_kv = self._pool_asym_kv_tokens(x_flat, B, thw, n_prefix_tokens, self.asym_kv_stride)
+                if self.use_3d_rope:
+                    kv_cos_sin = self._get_asym_kv_rope(thw, x_flat.device, stride=self.asym_kv_stride, t_offset=0)
             k_flat = self.wk(x_kv)
             v_flat = self.wv(x_kv)
-            if self.use_3d_rope:
-                kv_cos_sin = self._get_asym_kv_rope(thw, x_flat.device, stride=self.asym_kv_stride, t_offset=0)
         else:
             k_flat = self.wk(x_flat)
             v_flat = self.wv(x_flat)
@@ -4587,21 +7396,34 @@ def set_fov_norm_rope(
 
 
 __all__ = [
+    "DEFAULT_S15_HEADROOMS",
     "FlashAttention3D",
     "MemoryCrossAttention3D",
+    "S15_RING_NUM_SITES",
+    "S15_RING_SLOTS",
+    "S15_SITE_DO",
+    "S15_SITE_K",
+    "S15_SITE_Q",
+    "S15_SITE_V",
     "STATIC_FP8_SDPA_ASYM_KV_LS",
     "STATIC_FP8_SDPA_TRAIN_LS",
     "apply_3d_rope_pytorch",
     "build_3d_rope_cos_sin",
     "clear_cudnn_fp8_sdpa_cache",
+    "create_s15_amax_ring",
     "cudnn_fp8_sdpa",
     "enable_cudnn_fp8_sdpa",
     "fused_bhld_out_proj_mxfp8",
     "get_cudnn_version",
     "is_cudnn_fp8_sdpa_available",
     "mxfp8_quant_bhld_to_blc_v1",
+    "reset_s15_amax_ring",
+    "reset_s15_amax_rings",
     "resolve_3d_rope_dims",
+    "s15_fa3d_qkv_prep_fp8_sdpa",
     "set_fov_norm_rope",
     "set_fp8_sdpa_enabled",
+    "set_s15_fp8_sdpa_enabled",
+    "triton_asym_kv_pool2x2_blc_v1",
     "vos_fa3d_qkv_prep_v1",
 ]

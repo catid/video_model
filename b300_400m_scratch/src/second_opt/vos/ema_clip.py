@@ -469,6 +469,119 @@ if _HAS_TRITON:
         g_scaled = tl.where(s == 0.0, 0.0, g * s)
         tl.store(g_ptr + offs, g_scaled, mask=mask)
 
+    _A5_TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any]] = {}
+
+    def _can_use_fast_triton_launch(runtime_args: tuple[Any, ...]) -> bool:
+        if not _HAS_TRITON:
+            return False
+        rt = triton.knobs.runtime
+        if rt.debug or getattr(rt, "interpret", False):
+            return False
+        eh = rt.launch_enter_hook
+        if eh is not None and bool(getattr(eh, "calls", True)):
+            return False
+        xh = rt.launch_exit_hook
+        if xh is not None and bool(getattr(xh, "calls", True)):
+            return False
+        for a in runtime_args:
+            if isinstance(a, torch.Tensor) and (a.data_ptr() & 15) != 0:
+                return False
+        return True
+
+    def _fast_launch_triton(
+        jit_fn: Any,
+        cache_key: Any,
+        grid: tuple[int, ...],
+        runtime_args: tuple[Any, ...],
+        constexpr_kwargs: dict[str, Any],
+        device: torch.device,
+    ) -> None:
+        """Zero-binder Triton C-launcher fast path (~2 us vs ~22 us per bucket launch)."""
+        can_fast = _can_use_fast_triton_launch(runtime_args)
+        if can_fast:
+            entry = _A5_TRITON_CK_CACHE.get(cache_key)
+            if entry is not None:
+                run_fn, fn_handle, packed_meta = entry
+                g0 = int(grid[0])
+                g1 = int(grid[1]) if len(grid) > 1 else 1
+                g2 = int(grid[2]) if len(grid) > 2 else 1
+                run_fn(
+                    g0,
+                    g1,
+                    g2,
+                    torch.cuda.current_stream(device).cuda_stream,
+                    fn_handle,
+                    packed_meta,
+                    None,
+                    None,
+                    None,
+                    *runtime_args,
+                )
+                return
+        ck = jit_fn[grid](*runtime_args, **constexpr_kwargs)
+        if (
+            ck is not None
+            and can_fast
+            and cache_key not in _A5_TRITON_CK_CACHE
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            _A5_TRITON_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata)
+
+    @triton.jit
+    def _ddp_fp32_to_bf16_scale_kernel(
+        Src_ptr,        # (N,) float32 DDP bucket.buffer()
+        Dst_ptr,        # (N,) bfloat16 persistent scratch buffer
+        n_el,
+        inv_world_size,
+        BLOCK: tl.constexpr,
+    ):
+        """1-launch persistent grid-stride FP32 -> BF16 cast + `1/world_size` scale."""
+        pid = tl.program_id(0)
+        n_ctas = tl.num_programs(0)
+        stride = n_ctas * BLOCK
+        base = tl.arange(0, BLOCK)
+        start = pid * BLOCK
+        while start < n_el:
+            offs = start + base
+            mask = offs < n_el
+            x = tl.load(Src_ptr + offs, mask=mask, other=0.0)
+            y = (x * inv_world_size).to(tl.bfloat16)
+            tl.store(Dst_ptr + offs, y, mask=mask)
+            start += stride
+
+    @triton.jit
+    def _ddp_bf16_unpack_and_norm_sq_kernel(
+        Src_ptr,        # (N,) bfloat16 all-reduced bucket tensor
+        Dst_ptr,        # (N,) float32 DDP bucket.buffer()
+        TotalSq_ptr,    # (1,) float32 ZClip `_total_sq_buf` (unused iff not ACCUM_NORM)
+        n_el,
+        ACCUM_NORM: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        """1-launch persistent grid-stride BF16 -> FP32 unpack + 1-atomic-per-CTA norm^2."""
+        pid = tl.program_id(0)
+        n_ctas = tl.num_programs(0)
+        stride = n_ctas * BLOCK
+        base = tl.arange(0, BLOCK)
+        start = pid * BLOCK
+        if ACCUM_NORM:
+            acc_sq = tl.zeros((BLOCK,), dtype=tl.float32)
+            while start < n_el:
+                offs = start + base
+                mask = offs < n_el
+                x_f32 = tl.load(Src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                tl.store(Dst_ptr + offs, x_f32, mask=mask)
+                acc_sq += x_f32 * x_f32
+                start += stride
+            tl.atomic_add(TotalSq_ptr, tl.sum(acc_sq, axis=0))
+        else:
+            while start < n_el:
+                offs = start + base
+                mask = offs < n_el
+                x_f32 = tl.load(Src_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                tl.store(Dst_ptr + offs, x_f32, mask=mask)
+                start += stride
+
 
 # =============================================================================
 # ShardedPowerModelEMA (EDM2 + Progress-Triggered Late-Tail SWA_85/90/95)
@@ -1460,13 +1573,232 @@ class FusedGPUZClip:
             g.copy_(torch.where(s == 0.0, torch.zeros_like(g), g * s))
 
     @torch.no_grad()
-    def clip(self, parameters: Iterable[torch.nn.Parameter]) -> torch.Tensor:
+    def finalize_from_hook_accum(
+        self,
+        parameters: Iterable[torch.nn.Parameter],
+        hook_state: DDPBF16ZClipHookState | None,
+        *,
+        allow_hook: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Finalize ZClip directly from DDP-hook `_total_sq_buf` (1-CTA, 0 HBM grad reads).
+
+        Automatically falls back to full-grid `compute_clip_scale(parameters)` whenever:
+          - non-DDP / `hook_state is None` / `not allow_hook` (e.g. `is_profile_allreduce`)
+          - `hook_state.fallback_required` or `buckets_accumulated == 0`
+          - `hook_state.accum_numel != hook_state.expected_trainable_numel`
+        """
+        can_use_hook = bool(
+            allow_hook
+            and hook_state is not None
+            and not hook_state.fallback_required
+            and hook_state.buckets_accumulated > 0
+            and hook_state.accum_numel == hook_state.expected_trainable_numel
+            and self.use_triton
+            and _HAS_TRITON
+            and self.device.type == "cuda"
+        )
+        if can_use_hook:
+            assert hook_state is not None
+            self._step += 1
+            _fast_launch_triton(
+                _zclip_finalize_only_kernel,
+                ("zclip_fin", self.device.index, False, True, self.guard_nonfinite),
+                (1,),
+                (
+                    self._total_sq_buf,
+                    self._extra_sq_buf,
+                    self._step_buf,
+                    self._mu,
+                    self._var,
+                    self._total_norm_buf,
+                    self._clip_scale_buf,
+                    self.zmax,
+                    self.alpha,
+                    self.max_norm,
+                    self.min_norm,
+                    self.warmup_steps,
+                ),
+                {
+                    "HAS_EXTRA": False,
+                    "RESET_TOTAL_SQ": True,
+                    "GUARD_NONFINITE": self.guard_nonfinite,
+                },
+                self.device,
+            )
+            hook_state._dirty_gpu_accum = False
+            return self._total_norm_buf, self._clip_scale_buf
+
+        if hook_state is not None and (
+            hook_state._dirty_gpu_accum or hook_state.buckets_accumulated > 0
+        ):
+            self._total_sq_buf.zero_()
+            hook_state._dirty_gpu_accum = False
+        return self.compute_clip_scale(parameters)
+
+    @torch.no_grad()
+    def clip(
+        self,
+        parameters: Iterable[torch.nn.Parameter],
+        *,
+        hook_state: DDPBF16ZClipHookState | None = None,
+        allow_hook: bool = True,
+    ) -> torch.Tensor:
         """Compute total norm & `clip_scale`; scale in-place ONLY if `self.apply_scale=True`."""
         params_list = list(parameters)
-        total_norm, _ = self.compute_clip_scale(params_list)
+        if hook_state is not None:
+            total_norm, _ = self.finalize_from_hook_accum(
+                params_list, hook_state, allow_hook=allow_hook
+            )
+        else:
+            total_norm, _ = self.compute_clip_scale(params_list)
         if self.apply_scale:
             self.apply_scale_inplace(params_list)
         return total_norm
+
+
+class DDPBF16ZClipHookState:
+    """Persistent state for zero-alloc BF16 DDP AllReduce + zero-read FusedGPUZClip norm^2."""
+
+    def __init__(
+        self,
+        process_group: dist.ProcessGroup | None = None,
+        zclip: FusedGPUZClip | None = None,
+        *,
+        expected_trainable_numel: int,
+        world_size: int | None = None,
+        all_reduce_fn: Callable[[torch.Tensor, Any], Any] | None = None,
+    ) -> None:
+        self.process_group = process_group
+        self.zclip = zclip
+        self.expected_trainable_numel = int(expected_trainable_numel)
+        self._world_size_override = None if world_size is None else int(world_size)
+        self._all_reduce_fn = all_reduce_fn
+        # Persistent per-(bucket_idx, numel) BF16 scratch buffers -> 0 allocator churn after step 0
+        self._bf16_scratch: dict[tuple[int, int], torch.Tensor] = {}
+        self.buckets_accumulated: int = 0
+        self.accum_numel: int = 0
+        self.fallback_required: bool = False
+        self._dirty_gpu_accum: bool = False
+
+    def reset_step(self) -> None:
+        """Reset per-step CPU tracking counters (0 GPU ops in steady state!)."""
+        if self._dirty_gpu_accum and self.zclip is not None:
+            self.zclip._total_sq_buf.zero_()
+            self._dirty_gpu_accum = False
+        self.buckets_accumulated = 0
+        self.accum_numel = 0
+        self.fallback_required = False
+
+    def get_bf16_scratch(self, bucket_idx: int, buf: torch.Tensor) -> torch.Tensor:
+        b_idx = int(bucket_idx)
+        key = (b_idx, int(buf.numel()))
+        scratch = self._bf16_scratch.get(key)
+        if scratch is None or scratch.device != buf.device:
+            stale = [k for k in self._bf16_scratch if k[0] == b_idx]
+            for k in stale:
+                del self._bf16_scratch[k]
+            scratch = torch.empty(buf.shape, device=buf.device, dtype=torch.bfloat16)
+            self._bf16_scratch[key] = scratch
+        return scratch
+
+
+def bf16_zclip_comm_hook(
+    state: DDPBF16ZClipHookState,
+    bucket: dist.GradBucket,
+) -> torch.futures.Future[torch.Tensor]:
+    """Fused 2-kernel Triton DDP BF16 AllReduce + zero-read `FusedGPUZClip` L2 norm^2 hook.
+
+    Pack phase:
+      1-launch `_ddp_fp32_to_bf16_scale_kernel` writes `(buf / world_size).to(bf16)` directly
+      into a persistent per-bucket scratch buffer (`-1.58 GB` HBM traffic & 0 allocator churn).
+    Unpack phase:
+      1-launch `_ddp_bf16_unpack_and_norm_sq_kernel` unpacks all-reduced BF16 -> FP32 `buf`
+      while accumulating `sum(x^2)` in registers via `tl.atomic_add` into `zclip._total_sq_buf`,
+      cutting post-backward `FusedGPUZClip` from `~0.60 ms` (`1.58 GB` scan) -> `~0.015 ms`!
+    """
+    group = state.process_group if state.process_group is not None else dist.group.WORLD
+    if state._world_size_override is not None:
+        world_size = state._world_size_override
+    else:
+        world_size = int(group.size())
+    buf = bucket.buffer()
+    n_el = int(buf.numel())
+    _A5_BLOCK = 8192
+    _A5_MAX_CTAS = 592
+    can_triton = bool(
+        _HAS_TRITON
+        and buf.is_cuda
+        and buf.dtype == torch.float32
+        and buf.is_contiguous()
+        and 0 < n_el < (1 << 31) - _A5_BLOCK
+    )
+
+    if can_triton:
+        compressed = state.get_bf16_scratch(bucket.index(), buf)
+        n_ctas = min(_A5_MAX_CTAS, triton.cdiv(n_el, _A5_BLOCK))
+        _fast_launch_triton(
+            _ddp_fp32_to_bf16_scale_kernel,
+            ("ddp_pack", buf.device.index, _A5_BLOCK),
+            (n_ctas,),
+            (buf, compressed, n_el, 1.0 / float(world_size)),
+            {"BLOCK": _A5_BLOCK, "num_warps": 8},
+            buf.device,
+        )
+    else:
+        compressed = buf.to(torch.bfloat16).div_(world_size)
+        state.fallback_required = True
+
+    if state._all_reduce_fn is not None:
+        fut = state._all_reduce_fn(compressed, group)
+    else:
+        fut = dist.all_reduce(compressed, group=group, async_op=True).get_future()
+
+    def decompress(f: torch.futures.Future[Any]) -> torch.Tensor:
+        raw = f.value()
+        val = raw[0] if isinstance(raw, (list, tuple)) else raw
+        can_unpack_triton = bool(
+            can_triton
+            and val.is_cuda
+            and val.device == buf.device
+            and val.dtype == torch.bfloat16
+            and val.is_contiguous()
+            and int(val.numel()) == n_el
+        )
+        zclip_obj = state.zclip
+        accum = bool(
+            can_unpack_triton
+            and zclip_obj is not None
+            and zclip_obj.use_triton
+            and zclip_obj.device == buf.device
+        )
+        if can_unpack_triton:
+            n_ctas_u = min(_A5_MAX_CTAS, triton.cdiv(n_el, _A5_BLOCK))
+            sq_ptr = zclip_obj._total_sq_buf if (accum and zclip_obj is not None) else buf
+            _fast_launch_triton(
+                _ddp_bf16_unpack_and_norm_sq_kernel,
+                ("ddp_unpack", buf.device.index, accum, _A5_BLOCK),
+                (n_ctas_u,),
+                (val, buf, sq_ptr, n_el),
+                {"ACCUM_NORM": accum, "BLOCK": _A5_BLOCK, "num_warps": 8},
+                buf.device,
+            )
+            if accum:
+                state.buckets_accumulated += 1
+                state.accum_numel += n_el
+                state._dirty_gpu_accum = True
+            else:
+                state.fallback_required = True
+        else:
+            buf.copy_(val)
+            state.fallback_required = True
+        return buf
+
+    return fut.then(decompress)
+
+
+# PyTorch DDP._check_comm_hook validates runtime object identity (PEP 563 stringifies annotations)
+bf16_zclip_comm_hook.__annotations__["bucket"] = dist.GradBucket
+bf16_zclip_comm_hook.__annotations__["return"] = torch.futures.Future[torch.Tensor]
 
 
 def attach_clip_scale_to_optimizer(
@@ -1545,6 +1877,8 @@ __all__ = [
     "parse_swa_tail_fracs",
     "ShardedPowerModelEMA",
     "FusedGPUZClip",
+    "DDPBF16ZClipHookState",
+    "bf16_zclip_comm_hook",
     "attach_clip_scale_to_optimizer",
     "mock_all_gather_models_fp32",
 ]

@@ -900,10 +900,11 @@ def test_run_vos_study_clean_calib_cache_key_and_self_calib(tmp_path: Path) -> N
     assert parsed_bo.eval_sam2long is True
     assert parsed_bo.eval_sam2long_best_only is True
 
-    # Verify updated `#621` `_res_prior_ratio` values
-    assert math.isclose(SelfCalibratingStepBudget._res_prior_ratio(256, 384), 1.25)
-    assert math.isclose(SelfCalibratingStepBudget._res_prior_ratio(384, 512), 1.42)
-    assert math.isclose(SelfCalibratingStepBudget._res_prior_ratio(256, 512), 1.78)
+    # Verify updated `#670` / Gen 9 `#808` `_res_prior_ratio` values
+    assert math.isclose(SelfCalibratingStepBudget._res_prior_ratio(256, 384), 1.16)
+    assert math.isclose(SelfCalibratingStepBudget._res_prior_ratio(384, 512), 1.58)
+    assert math.isclose(SelfCalibratingStepBudget._res_prior_ratio(256, 512), 1.84)
+    assert math.isclose(SelfCalibratingStepBudget._res_prior_ratio(512, 640), 1.44)
 
 
 def test_v6_natocc_balanced_weights_exact_kkt_and_loader(tmp_path: Path) -> None:
@@ -993,18 +994,30 @@ def test_eval_sam2long_best_only_and_asymkv_fp8_min_m_e2e_cuda(tmp_path: Path, m
     ]
 
     # 1. Full SAM2Long across Raw + 3 EDM2 + 2 SWA = 6 shadows
-    call_counter["n"] = 0
-    args_full = parser.parse_args(base_argv + ["--run-name", "s2l_full", "--no-eval-sam2long-best-only"])
-    tv.train_vos(args_full)
-    calls_full = call_counter["n"]
-    sum_full = json.loads((tmp_path / "s2l_full" / "summary.json").read_text())
+    # Enable deterministic CUDA backward (e.g. bilinear upsample & cuDNN SDPA atomicAdd)
+    # so both seed=17 training runs land on bit-identical weights before comparing evals.
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    prev_cudnn_det = torch.backends.cudnn.deterministic
+    try:
+        torch.backends.cudnn.deterministic = True
+        torch.use_deterministic_algorithms(True, warn_only=True)
 
-    # 2. Best-only SAM2Long: Raw + #1 BestEMA/SWA = 2 shadows only (3x fewer calls!)
-    call_counter["n"] = 0
-    args_bo = parser.parse_args(base_argv + ["--run-name", "s2l_best_only", "--eval-sam2long-best-only"])
-    tv.train_vos(args_bo)
-    calls_bo = call_counter["n"]
-    sum_bo = json.loads((tmp_path / "s2l_best_only" / "summary.json").read_text())
+        call_counter["n"] = 0
+        args_full = parser.parse_args(base_argv + ["--run-name", "s2l_full", "--no-eval-sam2long-best-only"])
+        tv.train_vos(args_full)
+        calls_full = call_counter["n"]
+        sum_full = json.loads((tmp_path / "s2l_full" / "summary.json").read_text())
+
+        # 2. Best-only SAM2Long: Raw + #1 BestEMA/SWA = 2 shadows only (3x fewer calls!)
+        call_counter["n"] = 0
+        args_bo = parser.parse_args(base_argv + ["--run-name", "s2l_best_only", "--eval-sam2long-best-only"])
+        tv.train_vos(args_bo)
+        calls_bo = call_counter["n"]
+        sum_bo = json.loads((tmp_path / "s2l_best_only" / "summary.json").read_text())
+    finally:
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+        torch.backends.cudnn.deterministic = prev_cudnn_det
 
     assert calls_full > 0 and calls_bo > 0
     assert calls_bo < calls_full and calls_full == calls_bo * 3, f"Expected 3x fewer S2L calls: full={calls_full}, bo={calls_bo}"

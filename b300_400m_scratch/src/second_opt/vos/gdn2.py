@@ -2905,6 +2905,26 @@ if _HAS_TRITON:
 
     _gdn2_temp_rope_fwd_op.register_autograd(_temp_rope_bwd, setup_context=_temp_rope_setup_ctx)
 
+    def _is_grad_checkpoint_active() -> bool:
+        """True iff executing inside `torch.utils.checkpoint` (reentrant or non-reentrant)."""
+        ckpt_mod = getattr(torch.utils, "checkpoint", None)
+        if ckpt_mod is not None:
+            is_rec = getattr(ckpt_mod, "_is_recomputing", None)
+            if callable(is_rec) and bool(is_rec()):
+                return True
+        try:
+            hooks = torch._C._autograd._top_saved_tensors_default_hooks(False)
+            if hooks is not None and len(hooks) > 0 and bool(getattr(hooks[0], "_checkpoint_internal", False)):
+                return True
+        except Exception:
+            pass
+        try:
+            if torch._C._current_graph_task_id() >= 0:
+                return True
+        except Exception:
+            pass
+        return False
+
     def _gdn2_core_fwd_impl(
         q_all: torch.Tensor,
         k_all: torch.Tensor,
@@ -2925,10 +2945,9 @@ if _HAS_TRITON:
         n_fwd_heads: int,
         use_rope: bool,
         rms_norm_eps: float,
-    ) -> tuple[
-        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
-    ]:
+        *,
+        return_cached: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         B, L, H, D = q_all.shape
         HALF_D = D // 2
         dev = q_all.device
@@ -2972,7 +2991,9 @@ if _HAS_TRITON:
         k_w_t = k_w.transpose(-1, -2)
         G = torch.matmul(k_w_t, k_w)
         U = torch.matmul(k_w_t, v_w)
-        del k_w, k_w_t, v_w
+        del k_w_t, v_w
+        if not return_cached:
+            del k_w
 
         eff_has_init = has_init or (R > 0)
         prec = _dot_prec(gemm_dtype)
@@ -3018,7 +3039,8 @@ if _HAS_TRITON:
             )
 
         o_mem = torch.matmul(q_f, S_all)
-        del q_f
+        if not return_cached:
+            del q_f
         out_4d = torch.empty((B, L, H, D), device=dev, dtype=gemm_dtype)
 
         if R > 0:
@@ -3051,6 +3073,8 @@ if _HAS_TRITON:
             BLOCK_N_TOK=BLOCK_N_TOK, BLOCK_H=BLOCK_H, BLOCK_D=BLOCK_D,
             num_warps=4,
         )
+        if return_cached:
+            return out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init, q_f, k_w, o_mem
         del o_mem
         return out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init
 
@@ -3084,6 +3108,10 @@ if _HAS_TRITON:
         n_fwd_heads: int,
         use_rope: bool,
         rms_norm_eps: float,
+        *,
+        cached_q_f: torch.Tensor | None = None,
+        cached_k_w: torch.Tensor | None = None,
+        cached_o_mem: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
         torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
@@ -3117,14 +3145,20 @@ if _HAS_TRITON:
         BLOCK_HD = triton.next_power_of_2(HALF_D)
         grid_qkv = (triton.cdiv(N, BLOCK_N_TOK), triton.cdiv(H, BLOCK_H), BT)
 
-        q_f = torch.empty((B, T, H, N, D), device=dev, dtype=gemm_dtype)
-        _gdn2_q_recompute_fwd_kernel[grid_qkv](
-            qc, rstd_q, cosc, sinc, q_f,
-            qc.stride(0), qc.stride(1), R, T, N, H=H, HALF_D=HALF_D, USE_ROPE=use_rope,
-            BLOCK_N_TOK=BLOCK_N_TOK, BLOCK_H=BLOCK_H, BLOCK_HD=BLOCK_HD,
-            num_warps=4,
-        )
-        o_mem = torch.matmul(q_f, S_all)
+        if cached_q_f is not None and cached_q_f.numel() > 0:
+            q_f = cached_q_f
+        else:
+            q_f = torch.empty((B, T, H, N, D), device=dev, dtype=gemm_dtype)
+            _gdn2_q_recompute_fwd_kernel[grid_qkv](
+                qc, rstd_q, cosc, sinc, q_f,
+                qc.stride(0), qc.stride(1), R, T, N, H=H, HALF_D=HALF_D, USE_ROPE=use_rope,
+                BLOCK_N_TOK=BLOCK_N_TOK, BLOCK_H=BLOCK_H, BLOCK_HD=BLOCK_HD,
+                num_warps=4,
+            )
+        if cached_o_mem is not None and cached_o_mem.numel() > 0:
+            o_mem = cached_o_mem
+        else:
+            o_mem = torch.matmul(q_f, S_all)
 
         dom = torch.empty_like(o_mem)
         dv_all = torch.empty((B, L, H, D), device=dev, dtype=v_all.dtype)
@@ -3255,13 +3289,16 @@ if _HAS_TRITON:
         dsb = dsb_part.sum(dim=-2)
         del da_part, dsb_part
 
-        k_w = torch.empty((B, T, H, N, D), device=dev, dtype=gemm_dtype)
-        _gdn2_k_recompute_fwd_kernel[grid_qkv](
-            kc, spic, rstd_k, cosc, sinc, k_w,
-            kc.stride(0), kc.stride(1), R, T, N, H=H, HALF_D=HALF_D, USE_ROPE=use_rope,
-            BLOCK_N_TOK=BLOCK_N_TOK, BLOCK_H=BLOCK_H, BLOCK_HD=BLOCK_HD,
-            num_warps=4,
-        )
+        if cached_k_w is not None and cached_k_w.numel() > 0:
+            k_w = cached_k_w
+        else:
+            k_w = torch.empty((B, T, H, N, D), device=dev, dtype=gemm_dtype)
+            _gdn2_k_recompute_fwd_kernel[grid_qkv](
+                kc, spic, rstd_k, cosc, sinc, k_w,
+                kc.stride(0), kc.stride(1), R, T, N, H=H, HALF_D=HALF_D, USE_ROPE=use_rope,
+                BLOCK_N_TOK=BLOCK_N_TOK, BLOCK_H=BLOCK_H, BLOCK_HD=BLOCK_HD,
+                num_warps=4,
+            )
         k_w_3d = k_w.reshape(BTH, N, D)
         dU_3d = dU.reshape(BTH, D, D)
 
@@ -3334,14 +3371,28 @@ if _HAS_TRITON:
             o_norm_w: torch.Tensor, d_skip: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
             init_state: torch.Tensor, has_init: bool,
             R: int, T: int, N: int, n_fwd_heads: int, use_rope: bool, rms_norm_eps: float,
+            cache_fwd_intermediates: bool = True,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init = _gdn2_core_fwd_impl(
+            any_req_grad = any(
+                t.requires_grad
+                for t in (q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, init_state)
+            )
+            cache_active = bool(cache_fwd_intermediates) and any_req_grad and (not _is_grad_checkpoint_active())
+            res = _gdn2_core_fwd_impl(
                 q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
                 has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+                return_cached=cache_active,
             )
+            if cache_active:
+                out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init, q_f, k_w, o_mem = res
+            else:
+                out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init = res
+                empty = q_all.new_empty((0,))
+                q_f = k_w = o_mem = empty
             ctx.save_for_backward(
                 q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
                 rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+                q_f, k_w, o_mem,
             )
             ctx.meta = (has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps)
             return out_4d, S_final
@@ -3351,6 +3402,7 @@ if _HAS_TRITON:
             (
                 q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
                 rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+                cached_q_f, cached_k_w, cached_o_mem,
             ) = ctx.saved_tensors
             has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps = ctx.meta
             dy_arg = dy_4d if dy_4d is not None else torch.zeros_like(q_all, dtype=G.dtype)
@@ -3361,11 +3413,14 @@ if _HAS_TRITON:
                 q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
                 rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
                 has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+                cached_q_f=cached_q_f,
+                cached_k_w=cached_k_w,
+                cached_o_mem=cached_o_mem,
             )
             return (
                 dq, dk, dv, dspi, da, dsb, dw, donw, dds, None, None,
                 (d_init if has_init else None),
-                None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None,
             )
 
     @torch.library.custom_op("second_opt::gdn2_core_fwd", mutates_args=())
@@ -4722,16 +4777,39 @@ if _HAS_TRITON:
             o_norm_w: torch.Tensor, d_skip: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
             init_state: torch.Tensor, has_init: bool,
             R: int, T: int, N: int, n_fwd_heads: int, use_rope: bool, rms_norm_eps: float,
+            cache_fwd_intermediates: bool = True,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init = _gdn2_core_w6_fwd_impl(
-                q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
-                has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
-            )
+            use_core_impl = bool(cache_fwd_intermediates)
+            if use_core_impl:
+                any_req_grad = any(
+                    t.requires_grad
+                    for t in (q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, init_state)
+                )
+                cache_active = any_req_grad and (not _is_grad_checkpoint_active())
+                res = _gdn2_core_fwd_impl(
+                    q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
+                    has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+                    return_cached=cache_active,
+                )
+                if cache_active:
+                    out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init, q_f, k_w, o_mem = res
+                else:
+                    out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init = res
+                    empty = q_all.new_empty((0,))
+                    q_f = k_w = o_mem = empty
+            else:
+                out_4d, S_final, rstd_q, rstd_k, G, U, S_all, rstd_o, eff_init = _gdn2_core_w6_fwd_impl(
+                    q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin, init_state,
+                    has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+                )
+                empty = q_all.new_empty((0,))
+                q_f = k_w = o_mem = empty
             ctx.save_for_backward(
                 q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
                 rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+                q_f, k_w, o_mem,
             )
-            ctx.meta = (has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps)
+            ctx.meta = (has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps, use_core_impl)
             return out_4d, S_final
 
         @staticmethod
@@ -4739,21 +4817,33 @@ if _HAS_TRITON:
             (
                 q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
                 rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+                cached_q_f, cached_k_w, cached_o_mem,
             ) = ctx.saved_tensors
-            has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps = ctx.meta
+            has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps, use_core_impl = ctx.meta
             dy_arg = dy_4d if dy_4d is not None else torch.zeros(q_all.shape, device=q_all.device, dtype=G.dtype)
             has_dsf = dS_fin is not None
             dsf_arg = dS_fin if has_dsf else torch.empty((1,), device=q_all.device, dtype=torch.float32)
-            dq, dk, dv, dspi, da, dsb, dw, donw, dds, d_init = _gdn2_core_w6_bwd_impl(
-                dy_arg, dsf_arg, has_dsf,
-                q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
-                rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
-                has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
-            )
+            if use_core_impl:
+                dq, dk, dv, dspi, da, dsb, dw, donw, dds, d_init = _gdn2_core_bwd_impl(
+                    dy_arg, dsf_arg, has_dsf,
+                    q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+                    rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+                    has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+                    cached_q_f=cached_q_f,
+                    cached_k_w=cached_k_w,
+                    cached_o_mem=cached_o_mem,
+                )
+            else:
+                dq, dk, dv, dspi, da, dsb, dw, donw, dds, d_init = _gdn2_core_w6_bwd_impl(
+                    dy_arg, dsf_arg, has_dsf,
+                    q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, o_norm_w, d_skip, cos, sin,
+                    rstd_q, rstd_k, G, U, S_all, S_final, rstd_o, eff_init,
+                    has_init, R, T, N, n_fwd_heads, use_rope, rms_norm_eps,
+                )
             return (
                 dq, dk, dv, dspi, da, dsb, dw, donw, dds, None, None,
                 (d_init if has_init else None),
-                None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None,
             )
 
     @torch.library.custom_op("second_opt::gdn2_core_w6_fwd", mutates_args=())
@@ -5654,6 +5744,8 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         use_m3: bool = False,
         m3_theta_rank: int = 8,
         m3_mimo_rank: int = 2,
+        cache_fwd_intermediates: bool = True,
+        use_occ_freeze: bool = False,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
@@ -5687,6 +5779,8 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         self.use_m3 = bool(use_m3)
         self.m3_theta_rank = max(4, min(int(m3_theta_rank), self.d_in))
         self.m3_mimo_rank = max(1, int(m3_mimo_rank))
+        self.cache_fwd_intermediates = bool(cache_fwd_intermediates)
+        self.use_occ_freeze = bool(use_occ_freeze)
         # Signal to regional_compile that S4 fused Triton prologue is natively built in
         self._gdn2_fast_patched = True
 
@@ -5725,6 +5819,18 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         nn.init.zeros_(self.vis_proj.weight)
         nn.init.constant_(self.vis_proj.bias, 2.2)
         self.vis_proj.bias._no_weight_decay = True  # type: ignore[attr-defined]
+
+        # 4b. Opt-in external occlusion-gated fast-weight freeze (§B3.2, zero params when False)
+        self.occ_freeze_scale: nn.Parameter | None
+        self.occ_freeze_bias: nn.Parameter | None
+        if self.use_occ_freeze:
+            self.occ_freeze_scale = nn.Parameter(torch.tensor(1.0))
+            self.occ_freeze_scale._no_weight_decay = True  # type: ignore[attr-defined]
+            self.occ_freeze_bias = nn.Parameter(torch.tensor(2.0))
+            self.occ_freeze_bias._no_weight_decay = True  # type: ignore[attr-defined]
+        else:
+            self.register_parameter("occ_freeze_scale", None)
+            self.register_parameter("occ_freeze_bias", None)
 
         # 5. Per-head output RMSNorm & direct intra-token value skip (Mamba-2 / GDN2 style)
         self.o_norm_w = nn.Parameter(torch.ones(self.head_dim))
@@ -5805,6 +5911,41 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
                 if rope_ref_hw is not None
                 else ((int(default_grid_thw[1]), int(default_grid_thw[2])) if default_grid_thw is not None else None)
             )
+
+    def _apply_occ_freeze(
+        self,
+        a_t: torch.Tensor,
+        sb_t: torch.Tensor,
+        w_t: torch.Tensor,
+        occ_logit: torch.Tensor | None,
+        B: int,
+        T: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Apply opt-in §B3.2 occlusion-gated fast-weight freeze (`g_vis(0) === 1`, `DDP(static_graph)` safe)."""
+        if not self.use_occ_freeze:
+            return a_t, sb_t, w_t, None
+        assert self.occ_freeze_scale is not None and self.occ_freeze_bias is not None
+        if occ_logit is None:
+            if torch.is_grad_enabled():
+                z0 = 0.0 * (self.occ_freeze_scale.float() + self.occ_freeze_bias.float())
+                a_t = a_t + z0
+            return a_t, sb_t, w_t, None
+        ol = occ_logit.float().reshape(B, T)
+        g_raw = torch.sigmoid(self.occ_freeze_scale.float() * ol + self.occ_freeze_bias.float())
+        if T > 1:
+            g_vis = torch.cat(
+                [torch.ones((B, 1), device=a_t.device, dtype=torch.float32), g_raw[:, 1:]],
+                dim=1,
+            )
+        else:
+            g_vis = torch.ones((B, 1), device=a_t.device, dtype=torch.float32)
+            if torch.is_grad_enabled():
+                g_vis = g_vis + 0.0 * g_raw
+        g4 = g_vis.view(B, T, 1, 1)
+        a_eff = 1.0 - g4 * (1.0 - a_t)
+        sb_eff = torch.sqrt(g4.clamp_min(1e-12)) * sb_t
+        w_eff = g4 * w_t
+        return a_eff, sb_eff, w_eff, g_vis
 
     def _head_rms_norm(self, x: torch.Tensor) -> torch.Tensor:
         xf = x.float()
@@ -5925,6 +6066,8 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         is_5d: bool,
         n_prefix_tokens: int = 0,
         frame_vis: torch.Tensor | None = None,
+        occ_logit: torch.Tensor | None = None,
+        occ_logit_mid: torch.Tensor | None = None,
         init_state: torch.Tensor | None = None,
         return_state: bool = False,
         wo_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
@@ -5942,6 +6085,7 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         H = self.n_heads
         D = self.head_dim
         C_in = x_flat.shape[-1]
+        eff_occ_logit = occ_logit if occ_logit is not None else occ_logit_mid
 
         can_triton_base = (
             (self.backend != "pytorch")
@@ -5978,6 +6122,7 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
                 a_t, sb_t, w_t = _gdn2_gate_vis_fwd_op(raw_g, vis_in, H, D, pin_t0, vis_is_logit)
             else:
                 a_t, sb_t, w_t = _GDN2GateVisFn.apply(raw_g, vis_in, H, D, pin_t0, vis_is_logit)
+            a_t, sb_t, w_t, _ = self._apply_occ_freeze(a_t, sb_t, w_t, eff_occ_logit, B, T)
 
             sal_all = self.salience_proj(x_flat)  # [B, R + T*N, H]
             sqrt_pi = _gdn2_sal_sqrt_pi_fwd_op(sal_all, R, T, N) if compiling else _GDN2SalSqrtPiFn.apply(sal_all, R, T, N)
@@ -6005,6 +6150,7 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
                     out_4d, S_final = _GDN2CoreWave6Fn.apply(
                         q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, self.o_norm_w, self.d_skip,
                         cos, sin, init_arg, has_init, R, T, N, nf, bool(self.use_2d_rope), float(self.rms_norm_eps),
+                        bool(self.cache_fwd_intermediates),
                     )
             else:
                 if compiling:
@@ -6016,6 +6162,7 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
                     out_4d, S_final = _GDN2CoreFn.apply(
                         q_all, k_all, v_all, sqrt_pi, a_t, sb_t, w_t, self.o_norm_w, self.d_skip,
                         cos, sin, init_arg, has_init, R, T, N, nf, bool(self.use_2d_rope), float(self.rms_norm_eps),
+                        bool(self.cache_fwd_intermediates),
                     )
 
             o_flat = out_4d.reshape(B, L, self.d_attn)
@@ -6073,6 +6220,9 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
                 a_t, sb_t, w_t = _gdn2_gate_vis_fwd_op(raw_g, vis_in_arg, H, D, pin_t0, vis_logit_flag)
             else:
                 a_t, sb_t, w_t = _GDN2GateVisFn.apply(raw_g, vis_in_arg, H, D, pin_t0, vis_logit_flag)
+            a_t, sb_t, w_t, g_occ = self._apply_occ_freeze(a_t, sb_t, w_t, eff_occ_logit, B, T)
+            if g_occ is not None:
+                vis_f = vis_f * g_occ
 
             sal_all = self.salience_proj(x_flat)
             sqrt_pi = _gdn2_sal_sqrt_pi_fwd_op(sal_all, R, T, N) if compiling else _GDN2SalSqrtPiFn.apply(sal_all, R, T, N)
@@ -6206,6 +6356,9 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
             vis_4d = vis_f.view(B, T, 1, 1)
             sb_t = vis_4d * sb_base
             w_t = vis_4d * w_base
+        a_t, sb_t, w_t, g_occ = self._apply_occ_freeze(a_t, sb_t, w_t, eff_occ_logit, B, T)
+        if g_occ is not None:
+            vis_f = vis_f * g_occ
 
         sal_all = self.salience_proj(x_flat)  # [B, R + T*N, H]
         if can_triton_base:
@@ -6405,6 +6558,8 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         grid_thw: tuple[int, int, int] | None = None,
         n_prefix_tokens: int = 0,
         frame_vis: torch.Tensor | None = None,
+        occ_logit: torch.Tensor | None = None,
+        occ_logit_mid: torch.Tensor | None = None,
         init_state: torch.Tensor | None = None,
         return_state: bool = False,
         # Unused compatibility kwargs accepted cleanly from VOSHybridBlock
@@ -6453,6 +6608,8 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
             is_5d=is_5d,
             n_prefix_tokens=R,
             frame_vis=frame_vis,
+            occ_logit=occ_logit,
+            occ_logit_mid=occ_logit_mid,
             init_state=init_state,
             return_state=return_state,
         )
@@ -6461,8 +6618,8 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
         """Partition 100% of parameters for `partition_vos_model()` & single-block `NorOKLS(2048)`.
 
         - `matrix_params`: exact `4 x d_model^2` Tier-1 projections (`wq, wk, wv, wo`).
-        - `aux_no_wd`: `o_norm_w`, `d_skip`, `vis_proj.bias`, plus ALL zero-init dynamic gate/M3
-          projections (`gate_down`, `gate_up`, `salience_proj`, and when `use_m3=True`:
+        - `aux_no_wd`: `o_norm_w`, `d_skip`, `vis_proj.bias`, plus ALL zero-init dynamic gate/M3/occ-freeze
+          projections (`gate_down`, `gate_up`, `salience_proj`, `occ_freeze_{scale,bias}`, and when `use_m3=True`:
           `tau_proj`, `theta_proj`, `mimo_proj`, `mimo_mix_proj`, `mimo_v_scale`).
         - `aux_decay`: `vis_proj.weight`.
         """
@@ -6481,6 +6638,11 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
             (f"{p}salience_proj.weight", self.salience_proj.weight),
             (f"{p}vis_proj.bias", self.vis_proj.bias),
         ]
+        if self.use_occ_freeze:
+            if self.occ_freeze_scale is not None:
+                aux_no_wd.append((f"{p}occ_freeze_scale", self.occ_freeze_scale))
+            if self.occ_freeze_bias is not None:
+                aux_no_wd.append((f"{p}occ_freeze_bias", self.occ_freeze_bias))
         if self.use_m3:
             if self.tau_proj is not None:
                 aux_no_wd.append((f"{p}tau_proj.weight", self.tau_proj.weight))
@@ -6510,11 +6672,12 @@ class FrameChunkGatedDeltaNet2(nn.Module, _RoPECacheMixin):
 
     def extra_repr(self) -> str:
         m3_s = f", use_m3=True(theta_r={self.m3_theta_rank}, mimo_r={self.m3_mimo_rank})" if self.use_m3 else ""
+        occ_s = ", use_occ_freeze=True" if self.use_occ_freeze else ""
         return (
             f"d_model={self.d_model}, n_heads={self.n_heads} "
             f"(fwd={self.n_fwd_heads}, bwd={self.n_bwd_heads}), "
             f"head_dim={self.head_dim}, gate_rank={self.gate_rank}, "
-            f"bidirectional={self.bidirectional}, use_2d_rope={self.use_2d_rope}{m3_s}"
+            f"bidirectional={self.bidirectional}, use_2d_rope={self.use_2d_rope}{m3_s}{occ_s}"
         )
 
 

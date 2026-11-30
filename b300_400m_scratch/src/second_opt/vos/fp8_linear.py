@@ -507,6 +507,100 @@ quantize_mxfp8_swizzled = _mxfp8_quant_swizzled_v2
 
 
 # =============================================================================
+# Fast `torch._scaled_mm_v2` Dispatch Helpers (B1 — Zero Enum/List Packing)
+# =============================================================================
+
+_HAS_SCALED_MM_V2: bool = hasattr(torch, "_scaled_mm_v2")
+try:
+    _MXFP8_RECIPE_INTS: list[int] = [F.ScalingType.BlockWise1x32.value]
+    _MXFP8_SWIZ_INTS: list[int] = [F.SwizzleType.SWIZZLE_32_4_4.value]
+    _ROWWISE_RECIPE_INTS: list[int] = [F.ScalingType.RowWise.value]
+    _ROWWISE_SWIZ_INTS: list[int] = [F.SwizzleType.NO_SWIZZLE.value]
+except Exception:  # pragma: no cover
+    _HAS_SCALED_MM_V2 = False
+    _MXFP8_RECIPE_INTS = []
+    _MXFP8_SWIZ_INTS = []
+    _ROWWISE_RECIPE_INTS = []
+    _ROWWISE_SWIZ_INTS = []
+
+
+def _mxfp8_scaled_mm_fast(
+    a_fp8: torch.Tensor,
+    b_fp8_t: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+    *,
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Fast MXFP8 `BlockWise1x32` GEMM via `torch._scaled_mm_v2` (falls back to `F.scaled_mm` under compile)."""
+    if _HAS_SCALED_MM_V2 and not torch.compiler.is_compiling():
+        return torch._scaled_mm_v2(
+            a_fp8,
+            b_fp8_t,
+            [sa],
+            _MXFP8_RECIPE_INTS,
+            _MXFP8_SWIZ_INTS,
+            [sb],
+            _MXFP8_RECIPE_INTS,
+            _MXFP8_SWIZ_INTS,
+            None,
+            output_dtype,
+            (),
+            False,
+        )
+    return F.scaled_mm(
+        a_fp8,
+        b_fp8_t,
+        sa,
+        F.ScalingType.BlockWise1x32,
+        sb,
+        F.ScalingType.BlockWise1x32,
+        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
+        swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
+        output_dtype=output_dtype,
+        use_fast_accum=False,
+    )
+
+
+def _rowwise_scaled_mm_fast(
+    a_fp8: torch.Tensor,
+    b_fp8_t: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+    *,
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Fast FP8 `RowWise` GEMM via `torch._scaled_mm_v2` (falls back to `F.scaled_mm` under compile)."""
+    if _HAS_SCALED_MM_V2 and not torch.compiler.is_compiling():
+        return torch._scaled_mm_v2(
+            a_fp8,
+            b_fp8_t,
+            [sa],
+            _ROWWISE_RECIPE_INTS,
+            _ROWWISE_SWIZ_INTS,
+            [sb],
+            _ROWWISE_RECIPE_INTS,
+            _ROWWISE_SWIZ_INTS,
+            None,
+            output_dtype,
+            (),
+            False,
+        )
+    return F.scaled_mm(
+        a_fp8,
+        b_fp8_t,
+        sa,
+        F.ScalingType.RowWise,
+        sb,
+        F.ScalingType.RowWise,
+        swizzle_a=F.SwizzleType.NO_SWIZZLE,
+        swizzle_b=F.SwizzleType.NO_SWIZZLE,
+        output_dtype=output_dtype,
+        use_fast_accum=False,
+    )
+
+
+# =============================================================================
 # Autograd Functions: RowWise FP8 & Blackwell Native MXFP8
 # =============================================================================
 
@@ -527,17 +621,12 @@ class _FP8RowwiseLinearFn(torch.autograd.Function):
         with torch.amp.autocast("cuda", enabled=False):
             x_row, sx_row, x_col_amax = _fp8_rowwise_quant_v1(x_2d, False, bool(need_dw))
             w_row, sw_row, w_col_amax = _fp8_rowwise_quant_v1(weight, False, bool(need_dx))
-            y = F.scaled_mm(
+            y = _rowwise_scaled_mm_fast(
                 x_row,
                 w_row.t(),
                 sx_row,
-                F.ScalingType.RowWise,
                 sw_row.view(1, N),
-                F.ScalingType.RowWise,
-                swizzle_a=F.SwizzleType.NO_SWIZZLE,
-                swizzle_b=F.SwizzleType.NO_SWIZZLE,
                 output_dtype=torch.bfloat16,
-                use_fast_accum=False,
             )
 
         if need_bwd:
@@ -564,17 +653,12 @@ class _FP8RowwiseLinearFn(torch.autograd.Function):
 
             if need_dx:
                 w_col_t, sw_col = _fp8_transpose_quant_v1(weight, w_col_amax, False)
-                dx = F.scaled_mm(
+                dx = _rowwise_scaled_mm_fast(
                     dy_row,
                     w_col_t.t(),
                     sdy_row,
-                    F.ScalingType.RowWise,
                     sw_col.view(1, K),
-                    F.ScalingType.RowWise,
-                    swizzle_a=F.SwizzleType.NO_SWIZZLE,
-                    swizzle_b=F.SwizzleType.NO_SWIZZLE,
                     output_dtype=torch.bfloat16,
-                    use_fast_accum=False,
                 )
                 if dx.dtype != x_2d.dtype:
                     dx = dx.to(x_2d.dtype)
@@ -583,17 +667,12 @@ class _FP8RowwiseLinearFn(torch.autograd.Function):
                 dy_col_t, sdy_col = _fp8_transpose_quant_v1(dy, dy_col_amax, grad_e5m2)
                 x_col_t, sx_col = _fp8_transpose_quant_v1(x_2d, x_col_amax, False)
                 dw_out_dtype = torch.float32 if weight.dtype == torch.float32 else torch.bfloat16
-                dw = F.scaled_mm(
+                dw = _rowwise_scaled_mm_fast(
                     dy_col_t,
                     x_col_t.t(),
                     sdy_col,
-                    F.ScalingType.RowWise,
                     sx_col.view(1, K),
-                    F.ScalingType.RowWise,
-                    swizzle_a=F.SwizzleType.NO_SWIZZLE,
-                    swizzle_b=F.SwizzleType.NO_SWIZZLE,
                     output_dtype=dw_out_dtype,
-                    use_fast_accum=False,
                 )
                 if dw.dtype != weight.dtype:
                     dw = dw.to(weight.dtype)
@@ -617,17 +696,12 @@ class _MXFP8LinearFn(torch.autograd.Function):
         with torch.amp.autocast("cuda", enabled=False):
             x_row, sx_row, x_col_t, sx_col = _mxfp8_quant_swizzled_v2(x_2d, False, bool(need_dw))
             w_row, sw_row, w_col_t, sw_col = _mxfp8_quant_swizzled_v2(weight, False, bool(need_dx))
-            y = F.scaled_mm(
+            y = _mxfp8_scaled_mm_fast(
                 x_row,
                 w_row.t(),
                 sx_row,
-                F.ScalingType.BlockWise1x32,
                 sw_row,
-                F.ScalingType.BlockWise1x32,
-                swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
-                swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
                 output_dtype=torch.bfloat16,
-                use_fast_accum=False,
             )
             if y.shape[0] != M:
                 y = y.narrow(0, 0, M)
@@ -659,17 +733,12 @@ class _MXFP8LinearFn(torch.autograd.Function):
             )
 
             if need_dx:
-                dx = F.scaled_mm(
+                dx = _mxfp8_scaled_mm_fast(
                     dy_row,
                     w_col_t.t(),
                     sdy_row,
-                    F.ScalingType.BlockWise1x32,
                     sw_col,
-                    F.ScalingType.BlockWise1x32,
-                    swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
-                    swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
                     output_dtype=torch.bfloat16,
-                    use_fast_accum=False,
                 )
                 if dx.shape[0] != M:
                     dx = dx.narrow(0, 0, M)
@@ -678,17 +747,12 @@ class _MXFP8LinearFn(torch.autograd.Function):
 
             if need_dw:
                 dw_out_dtype = torch.float32 if ctx.w_dtype == torch.float32 else torch.bfloat16
-                dw = F.scaled_mm(
+                dw = _mxfp8_scaled_mm_fast(
                     dy_col_t,
                     x_col_t.t(),
                     sdy_col,
-                    F.ScalingType.BlockWise1x32,
                     sx_col,
-                    F.ScalingType.BlockWise1x32,
-                    swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
-                    swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
                     output_dtype=dw_out_dtype,
-                    use_fast_accum=False,
                 )
                 if dw.dtype != ctx.w_dtype:
                     dw = dw.to(ctx.w_dtype)
@@ -979,6 +1043,8 @@ __all__ = [
     "FP8Linear",
     "FP8_E4M3_MAX",
     "FP8_E5M2_MAX",
+    "_mxfp8_scaled_mm_fast",
+    "_rowwise_scaled_mm_fast",
     "convert_to_fp8_linear",
     "convert_vos_trunk_to_fp8",
     "quantize_mxfp8_swizzled",

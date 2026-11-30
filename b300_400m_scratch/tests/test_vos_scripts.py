@@ -332,8 +332,8 @@ def test_presets_and_optimizers_match_live_registry() -> None:
     assert len(rvs.GEN6_ARCH_PRESETS) == 17
     assert len(rvs.GEN7_ARCH_PRESETS) == 7
     assert len(rvs.GEN8_ARCH_PRESETS) == 7
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 90
-    assert len(script_official) == 90
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 97
+    assert len(script_official) == 97
 
     assert len(rvs.ALL_OPTIMIZERS) == 7
     assert len(rvs.GEN3_OPTIMIZERS) == 6
@@ -2283,7 +2283,7 @@ def test_gen6_presets_optimizers_r6_flags_calib_cache_and_plotting(tmp_path: Pat
         "corrgdn2_m3_3to1_asym_2tap_2048_l8": "corr_4d_v2",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN6_ARCH_PRESETS} == expected_gen6_presets
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 90
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 97
     expected_gen6_opts = ("hyb_norokls_normuon_v3", "hyb_norokls_v3_1s", "normuon_v3")
     assert rvs.GEN6_OPTIMIZERS == expected_gen6_opts
     for opt in expected_gen6_opts:
@@ -2849,7 +2849,7 @@ def test_gen7_f1_f5_sprint_t16_cli_self_calib_and_screen_blueprint(tmp_path: Pat
         "corrgdn2_2h2g4a_asym_mfbank_ps4x_2048_l8": "corr_gdn2_v3",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN7_ARCH_PRESETS} == expected_gen7
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 90
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 97
 
     # 2. F1: NUMA cpulist parsing, disjoint rank CPU partitioning, and _make_ddp_env thread hygiene
     assert _parse_cpulist("0-3,8,10-11") == [0, 1, 2, 3, 8, 10, 11]
@@ -3227,7 +3227,7 @@ def test_gen8_composed_s2l_rz_causality_c1_cache_c3_interleave_regional_fixes_an
         "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8": "corr_gdn2_v3",
     }
     assert {p["preset"]: p["family"] for p in rvs.GEN8_ARCH_PRESETS} == expected_gen8
-    assert len(rvs.ALL_OFFICIAL_PRESETS) == 90
+    assert len(rvs.ALL_OFFICIAL_PRESETS) == 97
     for pname, pfam in expected_gen8.items():
         if pname == "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8" and pname not in VOS_PRESETS:
             continue  # Temporarily allowed only while Lane 2 lands Preset #90 in models.py

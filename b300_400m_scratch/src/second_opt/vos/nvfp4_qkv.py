@@ -55,6 +55,7 @@ from second_opt.vos.fp8_linear import (
     FP8_E4M3_MAX,
     FP8Linear,
     _ceil_div,
+    _mxfp8_scaled_mm_fast,
     _pad_up,
     _quantize_mxfp8_axis_pytorch,
     quantize_mxfp8_swizzled,
@@ -162,16 +163,6 @@ def _cast_cuda_autocast_fp(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
     return t.to(dtype=dt) if (t.is_cuda and t.is_floating_point() and t.dtype != dt) else t
 
 
-_HAS_SCALED_MM_V2: bool = hasattr(torch, "_scaled_mm_v2")
-try:
-    _MXFP8_RECIPE_INTS: list[int] = [F.ScalingType.BlockWise1x32.value]
-    _MXFP8_SWIZ_INTS: list[int] = [F.SwizzleType.SWIZZLE_32_4_4.value]
-except Exception:  # pragma: no cover
-    _HAS_SCALED_MM_V2 = False
-    _MXFP8_RECIPE_INTS = []
-    _MXFP8_SWIZ_INTS = []
-
-
 def _mxfp8_scaled_mm(
     a_fp8: torch.Tensor,
     sa: torch.Tensor,
@@ -180,33 +171,7 @@ def _mxfp8_scaled_mm(
     *,
     output_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    if _HAS_SCALED_MM_V2:
-        return torch._scaled_mm_v2(
-            a_fp8,
-            b_fp8_t,
-            [sa],
-            _MXFP8_RECIPE_INTS,
-            _MXFP8_SWIZ_INTS,
-            [sb],
-            _MXFP8_RECIPE_INTS,
-            _MXFP8_SWIZ_INTS,
-            None,
-            output_dtype,
-            (),
-            False,
-        )
-    return F.scaled_mm(
-        a_fp8,
-        b_fp8_t,
-        sa,
-        F.ScalingType.BlockWise1x32,
-        sb,
-        F.ScalingType.BlockWise1x32,
-        swizzle_a=F.SwizzleType.SWIZZLE_32_4_4,
-        swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
-        output_dtype=output_dtype,
-        use_fast_accum=False,
-    )
+    return _mxfp8_scaled_mm_fast(a_fp8, b_fp8_t, sa, sb, output_dtype=output_dtype)
 
 
 def _nvfp4_wgrad_scaled_mm_fast(
@@ -285,7 +250,7 @@ def _fast_triton_launch(
     device: torch.device,
 ) -> None:
     """Zero-binder Triton C-launcher fast path with automatic standard Triton launch fallback (`[P1-3]`)."""
-    if _ENABLE_FAST_TRITON_LAUNCH and not _has_triton_hooks():
+    if _ENABLE_FAST_TRITON_LAUNCH and not torch.compiler.is_compiling() and not _has_triton_hooks():
         entry = _TRITON_CK_CACHE.get(cache_key)
         if entry is not None:
             run_fn, fn_handle, packed_meta = entry
@@ -1258,6 +1223,389 @@ if _HAS_TRITON:
             max_i32 = tl.cast(safe_max, tl.int32, bitcast=True)
             cur_i32 = tl.load(next_amax_i32_ptr)
             tl.atomic_max(next_amax_i32_ptr, max_i32, mask=max_i32 > cur_i32)
+
+    @triton.jit
+    def _s14_mxfp8_quant_packed2_kernel(
+        x0_ptr,                 # [R, C] bf16/fp32 contiguous
+        x1_ptr,                 # [R, C] bf16/fp32 contiguous
+        q_row_ptr,              # PACK_MODE=0: [2, R_pad, C]; PACK_MODE=1: [R_pad, 2*C] float8_e4m3fn
+        s_row_u32_ptr,          # flat uint32 view of SWIZZLE_32_4_4 uint8 row scales
+        q_col_t_ptr,            # PACK_MODE=0: [C, 2*R_pad]; PACK_MODE=1: [2*C, R_pad] float8_e4m3fn
+        s_col_u8_ptr,           # flat uint8 view of SWIZZLE_32_4_4 uint8 col scales
+        R, R_pad, C,
+        num_r_tiles, num_c_tiles,
+        FP8_MAX: tl.constexpr,
+        PACK_MODE: tl.constexpr,  # 0 = weights [wk, wv] (R % 128 == 0), 1 = grads [dk, dv] (C % 128 == 0)
+        NEED_ROW: tl.constexpr,
+        NEED_COL: tl.constexpr,
+    ):
+        """1-launch packed-2 Dual-Axis `SWIZZLE_32_4_4` MXFP8 quant (`wk/wv` weights & `dk/dv` grads)."""
+        pid_r32 = tl.program_id(0).to(tl.int64)
+        tile_c = tl.program_id(1).to(tl.int64)
+        m_id = tl.program_id(2)
+        m_id64 = m_id.to(tl.int64)
+
+        x_ptr = tl.where(m_id == 0, x0_ptr, x1_ptr)
+        R64 = tl.full((), R, tl.int64)
+        Rp64 = tl.full((), R_pad, tl.int64)
+        C64 = tl.full((), C, tl.int64)
+        nrt64 = tl.full((), num_r_tiles, tl.int64)
+        nct64 = tl.full((), num_c_tiles, tl.int64)
+
+        tile_r = pid_r32 // 4
+        r_sub = pid_r32 % 4
+        r_local = tl.arange(0, 32).to(tl.int64)
+        outer_c = tl.arange(0, 128).to(tl.int64)
+        col_swiz_base = (outer_c % 32) * 16 + (outer_c // 32) * 4
+
+        if PACK_MODE == 0:
+            sr_tile_off = (m_id64 * nrt64 + tile_r) * nct64 + tile_c
+            sc_tile_off = tile_c * (2 * nrt64) + (m_id64 * nrt64 + tile_r)
+        else:
+            sr_tile_off = tile_r * (2 * nct64) + (m_id64 * nct64 + tile_c)
+            sc_tile_off = (m_id64 * nct64 + tile_c) * nrt64 + tile_r
+
+        if pid_r32 * 32 >= Rp64:
+            if NEED_ROW:
+                tl.store(s_row_u32_ptr + sr_tile_off * 128 + r_local * 4 + r_sub, tl.zeros((32,), dtype=tl.uint32))
+            if NEED_COL:
+                tl.store(s_col_u8_ptr + sc_tile_off * 512 + col_swiz_base + r_sub, tl.zeros((128,), dtype=tl.uint8))
+        else:
+            r_offs = pid_r32 * 32 + r_local
+            c_offs = tile_c * 128 + outer_c
+            r_mask = r_offs < R64
+            r_out_mask = r_offs < Rp64
+            c_mask = c_offs < C64
+            m_in = r_mask[:, None] & c_mask[None, :]
+            m_out = r_out_mask[:, None] & c_mask[None, :]
+
+            y = tl.load(x_ptr + r_offs[:, None] * C64 + c_offs[None, :], mask=m_in, other=0.0).to(tl.float32)
+
+            if NEED_ROW:
+                y_3d = tl.reshape(y, (32, 4, 32))
+                s_row_u8 = _e8m0_from_amax(tl.max(tl.abs(y_3d), axis=2), FP8_MAX)
+                s_row_f = _e8m0_to_f32(s_row_u8)
+                q_row = tl.reshape(tl.clamp(y_3d / s_row_f[:, :, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv), (32, 128))
+                if PACK_MODE == 0:
+                    q_row_off = (m_id64 * Rp64 + r_offs)[:, None] * C64 + c_offs[None, :]
+                else:
+                    q_row_off = r_offs[:, None] * (2 * C64) + (m_id64 * C64 + c_offs)[None, :]
+                tl.store(q_row_ptr + q_row_off, q_row, mask=m_out)
+
+                ev, od = tl.split(tl.reshape(s_row_u8.to(tl.uint32), (32, 2, 2)))
+                b0, b2 = tl.split(ev)
+                b1, b3 = tl.split(od)
+                tl.store(
+                    s_row_u32_ptr + sr_tile_off * 128 + r_local * 4 + r_sub,
+                    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24),
+                )
+
+            if NEED_COL:
+                s_col_u8 = _e8m0_from_amax(tl.max(tl.abs(y), axis=0), FP8_MAX)
+                s_col_f = _e8m0_to_f32(s_col_u8)
+                q_col = tl.clamp(y / s_col_f[None, :], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+                if PACK_MODE == 0:
+                    q_col_off = c_offs[:, None] * (2 * Rp64) + (m_id64 * Rp64 + r_offs)[None, :]
+                else:
+                    q_col_off = (m_id64 * C64 + c_offs)[:, None] * Rp64 + r_offs[None, :]
+                tl.store(q_col_t_ptr + q_col_off, tl.trans(q_col), mask=c_mask[:, None] & r_out_mask[None, :])
+                tl.store(s_col_u8_ptr + sc_tile_off * 512 + col_swiz_base + r_sub, s_col_u8)
+
+    @triton.jit
+    def _s14_add_rmsnorm_asym_kv_single_read_kernel(
+        x_ptr,                  # [M, D] bf16/fp32 contiguous
+        res_ptr,                # [M, D] (unused if not HAS_RESIDUAL)
+        w_ptr,                  # [D] fp32/bf16
+        x_sum_ptr,              # [M, D] (unused if not HAS_RESIDUAL)
+        rstd_ptr,               # [M] fp32
+        q_q_row_ptr,            # [M_pad, D] float8_e4m3fn
+        s_q_row_u32_ptr,        # flat uint32 view of [num_q_r_tiles*128, num_c_tiles*4] uint8
+        q_kv_row_ptr,           # [M_kv_pad, D] float8_e4m3fn
+        s_kv_row_u32_ptr,       # flat uint32 view of [num_kv_r_tiles*128, num_c_tiles*4] uint8
+        q_kv_col_t_ptr,         # [D, M_kv_pad] float8_e4m3fn (unused if not DUAL_KV)
+        s_kv_col_u8_ptr,        # flat uint8 view of [num_c_tiles*128, num_kv_r_tiles*4] uint8
+        M, M_pad, M_kv, M_kv_pad, D,
+        L, L_kv, R_pre, H, W, H_k, W_k,
+        num_q_r_tiles, num_kv_r_tiles, num_c_tiles, q_tail_start_blk,
+        eps: tl.constexpr,
+        STRIDE: tl.constexpr,
+        FP8_MAX: tl.constexpr,
+        HAS_RESIDUAL: tl.constexpr,
+        DUAL_KV: tl.constexpr,
+    ):
+        """Single-read `(Add+)RMSNorm` + Q-MXFP8 + AsymKV-Pool + Dual-Axis KV-MXFP8 (ZERO 2nd read of `x_eff`!)."""
+        pid = tl.program_id(0).to(tl.int64)
+        M64 = tl.full((), M, tl.int64)
+        Mp64 = tl.full((), M_pad, tl.int64)
+        Mkv64 = tl.full((), M_kv, tl.int64)
+        Mkvp64 = tl.full((), M_kv_pad, tl.int64)
+        D64 = tl.full((), D, tl.int64)
+        L64 = tl.full((), L, tl.int64)
+        Lkv64 = tl.full((), L_kv, tl.int64)
+        R64 = tl.full((), R_pre, tl.int64)
+        H64 = tl.full((), H, tl.int64)
+        W64 = tl.full((), W, tl.int64)
+        Hk64 = tl.full((), H_k, tl.int64)
+        Wk64 = tl.full((), W_k, tl.int64)
+        HW64 = H64 * W64
+        HKWK64 = Hk64 * Wk64
+        FULL_CUT64 = R64 + HW64
+        nkv64 = tl.full((), num_kv_r_tiles, tl.int64)
+        nc64 = tl.full((), num_c_tiles, tl.int64)
+        kv_blocks = nkv64 * 4
+
+        r_local = tl.arange(0, 32).to(tl.int64)
+        outer_c = tl.arange(0, 128).to(tl.int64)
+        col_swiz_base = (outer_c % 32) * 16 + (outer_c // 32) * 4
+
+        if pid >= kv_blocks:
+            # Zero-fill Q padding data rows [M, M_pad) and tail scale rows [M, num_q_r_tiles*128)
+            q_pid = tl.full((), q_tail_start_blk, tl.int64) + (pid - kv_blocks)
+            q_tile_r = q_pid // 4
+            q_r_sub = q_pid % 4
+            r_q = q_pid * 32 + r_local
+            is_pad_data = (r_q >= M64) & (r_q < Mp64)
+            is_pad_scale = r_q >= M64
+            z_fp8 = tl.zeros((32, 128), dtype=tl.float8e4nv)
+            z_u32 = tl.zeros((32,), dtype=tl.uint32)
+            for tc in range(0, num_c_tiles):
+                tc64 = tl.full((), 1, tl.int64) * tc
+                c_offs = tc64 * 128 + outer_c
+                c_mask = c_offs < D64
+                tl.store(q_q_row_ptr + r_q[:, None] * D64 + c_offs[None, :], z_fp8, mask=is_pad_data[:, None] & c_mask[None, :])
+                tl.store(s_q_row_u32_ptr + (q_tile_r * nc64 + tc64) * 128 + r_local * 4 + q_r_sub, z_u32, mask=is_pad_scale)
+        else:
+            tile_kv = pid // 4
+            kv_sub = pid % 4
+            if pid * 32 >= Mkvp64:
+                z_u32 = tl.zeros((32,), dtype=tl.uint32)
+                z_u8 = tl.zeros((128,), dtype=tl.uint8)
+                for tc in range(0, num_c_tiles):
+                    tc64 = tl.full((), 1, tl.int64) * tc
+                    tl.store(s_kv_row_u32_ptr + (tile_kv * nc64 + tc64) * 128 + r_local * 4 + kv_sub, z_u32)
+                    if DUAL_KV:
+                        tl.store(s_kv_col_u8_ptr + (tc64 * nkv64 + tile_kv) * 512 + col_swiz_base + kv_sub, z_u8)
+            else:
+                r_kv = pid * 32 + r_local
+                kv_mask = r_kv < Mkv64
+                kv_out_mask = r_kv < Mkvp64
+                b = r_kv // Lkv64
+                pos = r_kv % Lkv64
+                is_full = kv_mask & (pos < FULL_CUT64)
+                is_pool = kv_mask & (pos >= FULL_CUT64)
+                has_full = tl.max(is_full.to(tl.int32), axis=0) != 0
+                has_pool = tl.max(is_pool.to(tl.int32), axis=0) != 0
+
+                src_f = b * L64 + tl.minimum(pos, L64 - 1)
+                idx = tl.maximum(pos - FULL_CUT64, 0)
+                t = 1 + idx // HKWK64
+                rem = idx % HKWK64
+                hy = rem // Wk64
+                wx = rem % Wk64
+                y0 = hy * STRIDE
+                x0 = wx * STRIDE
+                cnt_y = tl.minimum(STRIDE, H64 - y0)
+                cnt_x = tl.minimum(STRIDE, W64 - x0)
+                inv_cnt = tl.where(is_pool, 1.0 / tl.maximum((cnt_y * cnt_x).to(tl.float32), 1.0), 1.0)
+                frame_base = b * L64 + R64 + t * HW64
+
+                # Pass 1: Single HBM read of x (+ res) -> write L2-hot x_sum & rstd
+                if has_full:
+                    sq_f = tl.zeros((32,), dtype=tl.float32)
+                    for tc in range(0, num_c_tiles):
+                        tc64 = tl.full((), 1, tl.int64) * tc
+                        c_offs = tc64 * 128 + outer_c
+                        m_f = is_full[:, None] & (c_offs[None, :] < D64)
+                        off_f = src_f[:, None] * D64 + c_offs[None, :]
+                        xv = tl.load(x_ptr + off_f, mask=m_f, other=0.0).to(tl.float32)
+                        if HAS_RESIDUAL:
+                            rv = tl.load(res_ptr + off_f, mask=m_f, other=0.0).to(tl.float32)
+                            s_out = (xv + rv).to(x_sum_ptr.dtype.element_ty)
+                            tl.store(x_sum_ptr + off_f, s_out, mask=m_f)
+                            sv = s_out.to(tl.float32)
+                        else:
+                            sv = xv
+                        sq_f += tl.sum(sv * sv, axis=1)
+                    rstd_f = tl.where(is_full, tl.math.rsqrt(sq_f * (1.0 / D) + eps), 0.0)
+                    tl.store(rstd_ptr + src_f, rstd_f, mask=is_full)
+
+                if has_pool:
+                    for dy in tl.static_range(STRIDE):
+                        yy = y0 + dy
+                        y_ok = is_pool & (yy < H64)
+                        for dx in tl.static_range(STRIDE):
+                            xx = x0 + dx
+                            in_b = y_ok & (xx < W64)
+                            src_p = frame_base + yy * W64 + xx
+                            sq_p = tl.zeros((32,), dtype=tl.float32)
+                            for tc in range(0, num_c_tiles):
+                                tc64 = tl.full((), 1, tl.int64) * tc
+                                c_offs = tc64 * 128 + outer_c
+                                m_p = in_b[:, None] & (c_offs[None, :] < D64)
+                                off_p = src_p[:, None] * D64 + c_offs[None, :]
+                                xv = tl.load(x_ptr + off_p, mask=m_p, other=0.0).to(tl.float32)
+                                if HAS_RESIDUAL:
+                                    rv = tl.load(res_ptr + off_p, mask=m_p, other=0.0).to(tl.float32)
+                                    s_out = (xv + rv).to(x_sum_ptr.dtype.element_ty)
+                                    tl.store(x_sum_ptr + off_p, s_out, mask=m_p)
+                                    sv = s_out.to(tl.float32)
+                                else:
+                                    sv = xv
+                                sq_p += tl.sum(sv * sv, axis=1)
+                            rstd_p = tl.where(in_b, tl.math.rsqrt(sq_p * (1.0 / D) + eps), 0.0)
+                            tl.store(rstd_ptr + src_p, rstd_p, mask=in_b)
+
+                # Pass 2: L1/L2-hot normalize -> Q row MXFP8 + KV pooled row/col MXFP8
+                for tc in range(0, num_c_tiles):
+                    tc64 = tl.full((), 1, tl.int64) * tc
+                    c_offs = tc64 * 128 + outer_c
+                    c_mask = c_offs < D64
+                    wv = tl.load(w_ptr + c_offs, mask=c_mask, other=0.0).to(tl.float32)
+                    acc_kv = tl.zeros((32, 128), dtype=tl.float32)
+
+                    if has_full:
+                        m_f = is_full[:, None] & c_mask[None, :]
+                        off_f = src_f[:, None] * D64 + c_offs[None, :]
+                        if HAS_RESIDUAL:
+                            sv_f = tl.load(x_sum_ptr + off_f, mask=m_f, other=0.0).to(tl.float32)
+                        else:
+                            sv_f = tl.load(x_ptr + off_f, mask=m_f, other=0.0).to(tl.float32)
+                        rf = tl.load(rstd_ptr + src_f, mask=is_full, other=0.0)
+                        y_f = sv_f * rf[:, None] * wv[None, :]
+                        y_f3d = tl.reshape(y_f, (32, 4, 32))
+                        sf_u8 = _e8m0_from_amax(tl.max(tl.abs(y_f3d), axis=2), FP8_MAX)
+                        sf_f = _e8m0_to_f32(sf_u8)
+                        qf_row = tl.reshape(tl.clamp(y_f3d / sf_f[:, :, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv), (32, 128))
+                        tl.store(q_q_row_ptr + off_f, qf_row, mask=m_f)
+                        ev_f, od_f = tl.split(tl.reshape(sf_u8.to(tl.uint32), (32, 2, 2)))
+                        fb0, fb2 = tl.split(ev_f)
+                        fb1, fb3 = tl.split(od_f)
+                        qf_tile = src_f // 128
+                        qf_sub = (src_f // 32) % 4
+                        qf_loc = src_f % 32
+                        tl.store(
+                            s_q_row_u32_ptr + (qf_tile * nc64 + tc64) * 128 + qf_loc * 4 + qf_sub,
+                            fb0 | (fb1 << 8) | (fb2 << 16) | (fb3 << 24),
+                            mask=is_full,
+                        )
+                        acc_kv = tl.where(is_full[:, None], y_f, acc_kv)
+
+                    if has_pool:
+                        for dy in tl.static_range(STRIDE):
+                            yy = y0 + dy
+                            y_ok = is_pool & (yy < H64)
+                            for dx in tl.static_range(STRIDE):
+                                xx = x0 + dx
+                                in_b = y_ok & (xx < W64)
+                                src_p = frame_base + yy * W64 + xx
+                                m_p = in_b[:, None] & c_mask[None, :]
+                                off_p = src_p[:, None] * D64 + c_offs[None, :]
+                                if HAS_RESIDUAL:
+                                    sv_p = tl.load(x_sum_ptr + off_p, mask=m_p, other=0.0).to(tl.float32)
+                                else:
+                                    sv_p = tl.load(x_ptr + off_p, mask=m_p, other=0.0).to(tl.float32)
+                                rp = tl.load(rstd_ptr + src_p, mask=in_b, other=0.0)
+                                y_p = sv_p * rp[:, None] * wv[None, :]
+                                y_p3d = tl.reshape(y_p, (32, 4, 32))
+                                sp_u8 = _e8m0_from_amax(tl.max(tl.abs(y_p3d), axis=2), FP8_MAX)
+                                sp_f = _e8m0_to_f32(sp_u8)
+                                qp_row = tl.reshape(tl.clamp(y_p3d / sp_f[:, :, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv), (32, 128))
+                                tl.store(q_q_row_ptr + off_p, qp_row, mask=m_p)
+                                ev_p, od_p = tl.split(tl.reshape(sp_u8.to(tl.uint32), (32, 2, 2)))
+                                pb0, pb2 = tl.split(ev_p)
+                                pb1, pb3 = tl.split(od_p)
+                                qp_tile = src_p // 128
+                                qp_sub = (src_p // 32) % 4
+                                qp_loc = src_p % 32
+                                tl.store(
+                                    s_q_row_u32_ptr + (qp_tile * nc64 + tc64) * 128 + qp_loc * 4 + qp_sub,
+                                    pb0 | (pb1 << 8) | (pb2 << 16) | (pb3 << 24),
+                                    mask=in_b,
+                                )
+                                acc_kv += tl.where(in_b[:, None], y_p, 0.0)
+
+                    y_kv = acc_kv * inv_cnt[:, None]
+                    y_kv3d = tl.reshape(y_kv, (32, 4, 32))
+                    skv_u8 = _e8m0_from_amax(tl.max(tl.abs(y_kv3d), axis=2), FP8_MAX)
+                    skv_f = _e8m0_to_f32(skv_u8)
+                    qkv_row = tl.reshape(tl.clamp(y_kv3d / skv_f[:, :, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv), (32, 128))
+                    tl.store(
+                        q_kv_row_ptr + r_kv[:, None] * D64 + c_offs[None, :],
+                        qkv_row,
+                        mask=kv_out_mask[:, None] & c_mask[None, :],
+                    )
+                    ev_k, od_k = tl.split(tl.reshape(skv_u8.to(tl.uint32), (32, 2, 2)))
+                    kb0, kb2 = tl.split(ev_k)
+                    kb1, kb3 = tl.split(od_k)
+                    tl.store(
+                        s_kv_row_u32_ptr + (tile_kv * nc64 + tc64) * 128 + r_local * 4 + kv_sub,
+                        kb0 | (kb1 << 8) | (kb2 << 16) | (kb3 << 24),
+                    )
+                    if DUAL_KV:
+                        skv_col_u8 = _e8m0_from_amax(tl.max(tl.abs(y_kv), axis=0), FP8_MAX)
+                        skv_col_f = _e8m0_to_f32(skv_col_u8)
+                        qkv_col = tl.clamp(y_kv / skv_col_f[None, :], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+                        tl.store(
+                            q_kv_col_t_ptr + c_offs[:, None] * Mkvp64 + r_kv[None, :],
+                            tl.trans(qkv_col),
+                            mask=c_mask[:, None] & kv_out_mask[None, :],
+                        )
+                        tl.store(s_kv_col_u8_ptr + (tc64 * nkv64 + tile_kv) * 512 + col_swiz_base + kv_sub, skv_col_u8)
+
+    @triton.jit
+    def _s14_mxfp8_row_to_col_t_kernel(
+        q_row_ptr,              # [R_pad, D] float8_e4m3fn (L2-hot!)
+        s_row_u8_ptr,           # flat uint8 view of [num_r_tiles*128, num_c_tiles*4] uint8
+        q_col_t_ptr,            # [D, R_pad] float8_e4m3fn
+        s_col_u8_ptr,           # flat uint8 view of [num_c_tiles*128, num_r_tiles*4] uint8
+        R_pad, D,
+        num_r_tiles, num_c_tiles,
+        FP8_MAX: tl.constexpr,
+    ):
+        """L2-hot row-MXFP8 -> transposed col-MXFP8 converter (zero 2nd HBM read of BF16 `x_eff`!)."""
+        pid_r32 = tl.program_id(0).to(tl.int64)
+        tile_c = tl.program_id(1).to(tl.int64)
+        Rp64 = tl.full((), R_pad, tl.int64)
+        D64 = tl.full((), D, tl.int64)
+        nr64 = tl.full((), num_r_tiles, tl.int64)
+        nc64 = tl.full((), num_c_tiles, tl.int64)
+
+        tile_r = pid_r32 // 4
+        r_sub = pid_r32 % 4
+        r_local = tl.arange(0, 32).to(tl.int64)
+        c_sub = tl.arange(0, 4).to(tl.int64)
+        outer_c = tl.arange(0, 128).to(tl.int64)
+        col_swiz_base = (outer_c % 32) * 16 + (outer_c // 32) * 4
+
+        if pid_r32 * 32 >= Rp64:
+            tl.store(
+                s_col_u8_ptr + (tile_c * nr64 + tile_r) * 512 + col_swiz_base + r_sub,
+                tl.zeros((128,), dtype=tl.uint8),
+            )
+        else:
+            r_offs = pid_r32 * 32 + r_local
+            c_offs = tile_c * 128 + outer_c
+            r_out_mask = r_offs < Rp64
+            c_mask = c_offs < D64
+            q_val = tl.load(
+                q_row_ptr + r_offs[:, None] * D64 + c_offs[None, :],
+                mask=r_out_mask[:, None] & c_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            s_row_u8 = tl.load(
+                s_row_u8_ptr + (tile_r * nc64 + tile_c) * 512 + r_local[:, None] * 16 + r_sub * 4 + c_sub[None, :]
+            )
+            s_row_f = _e8m0_to_f32(s_row_u8)
+            y = tl.reshape(tl.reshape(q_val, (32, 4, 32)) * s_row_f[:, :, None], (32, 128))
+            s_col_u8 = _e8m0_from_amax(tl.max(tl.abs(y), axis=0), FP8_MAX)
+            s_col_f = _e8m0_to_f32(s_col_u8)
+            q_col = tl.clamp(y / s_col_f[None, :], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+            tl.store(
+                q_col_t_ptr + c_offs[:, None] * Rp64 + r_offs[None, :],
+                tl.trans(q_col),
+                mask=c_mask[:, None] & r_out_mask[None, :],
+            )
+            tl.store(s_col_u8_ptr + (tile_c * nr64 + tile_r) * 512 + col_swiz_base + r_sub, s_col_u8)
 else:  # pragma: no cover
     _wave7_add_rmsnorm_stats_kernel = None  # type: ignore[assignment]
     _wave7_rmsnorm_mxfp8_1stage_u32_kernel = None  # type: ignore[assignment]
@@ -1266,6 +1614,9 @@ else:  # pragma: no cover
     _wave7_rmsnorm_bwd_asym_kv_dsum_kernel = None  # type: ignore[assignment]
     _wave7_fused_add_cat_prefix_kernel = None  # type: ignore[assignment]
     _wave7_nvfp4_bhld_single_load_128x128_kernel = None  # type: ignore[assignment]
+    _s14_mxfp8_quant_packed2_kernel = None  # type: ignore[assignment]
+    _s14_add_rmsnorm_asym_kv_single_read_kernel = None  # type: ignore[assignment]
+    _s14_mxfp8_row_to_col_t_kernel = None  # type: ignore[assignment]
 
 
 # =============================================================================
@@ -2548,6 +2899,521 @@ _SECOND_OPT_NVFP4_AUTOCAST_LIB.impl(
 )
 
 
+def _impl_s14_mxfp8_quant_packed2(
+    x0: torch.Tensor,
+    x1: torch.Tensor,
+    pack_mode: int,
+    need_row: bool,
+    need_col: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """1-launch packed-2 Dual-Axis `SWIZZLE_32_4_4` MXFP8 quant (`pack_mode=0`: weights, `1`: grads)."""
+    if x0.ndim != 2 or x1.shape != x0.shape:
+        raise ValueError(f"Expected 2 identical 2D shapes, got {tuple(x0.shape)}, {tuple(x1.shape)}")
+    target_dtype = _resolve_cuda_compute_dtype(x0)
+    c0 = (x0.to(dtype=target_dtype) if x0.dtype != target_dtype else x0).contiguous()
+    c1 = (x1.to(dtype=target_dtype) if x1.dtype != target_dtype else x1).contiguous()
+    R, C = c0.shape
+    pm = int(pack_mode)
+    if pm not in (0, 1):
+        raise ValueError(f"Expected pack_mode in (0, 1), got {pm}")
+    if pm == 0 and (R % 128 != 0 or C % 32 != 0):
+        raise ValueError(f"pack_mode=0 requires R % 128 == 0 and C % 32 == 0, got {(R, C)}")
+    if pm == 1 and (C % 128 != 0):
+        raise ValueError(f"pack_mode=1 requires C % 128 == 0, got {(R, C)}")
+    out_fp8 = torch.float8_e4m3fn
+    R_pad = _pad_up(R, 32)
+    num_r_tiles = _ceil_div(R_pad, 128)
+    num_c_tiles = _ceil_div(C, 128)
+    dev = c0.device
+
+    if _HAS_TRITON and c0.is_cuda and R > 0 and C > 0 and (need_row or need_col):
+        if need_row:
+            if pm == 0:
+                qr = torch.empty((2, R_pad, C), device=dev, dtype=out_fp8)
+                sr_u8 = torch.empty((2, num_r_tiles * 128, num_c_tiles * 4), device=dev, dtype=torch.uint8)
+            else:
+                qr = torch.empty((R_pad, 2 * C), device=dev, dtype=out_fp8)
+                sr_u8 = torch.empty((num_r_tiles * 128, (2 * num_c_tiles) * 4), device=dev, dtype=torch.uint8)
+        else:
+            qr = _empty_sentinel(dev, out_fp8)
+            sr_u8 = _empty_sentinel(dev, torch.uint8)
+
+        if need_col:
+            if pm == 0:
+                qc = torch.empty((C, 2 * R_pad), device=dev, dtype=out_fp8)
+                sc_u8 = torch.empty((num_c_tiles * 128, (2 * num_r_tiles) * 4), device=dev, dtype=torch.uint8)
+            else:
+                qc = torch.empty((2 * C, R_pad), device=dev, dtype=out_fp8)
+                sc_u8 = torch.empty(((2 * num_c_tiles) * 128, num_r_tiles * 4), device=dev, dtype=torch.uint8)
+        else:
+            qc = _empty_sentinel(dev, out_fp8)
+            sc_u8 = _empty_sentinel(dev, torch.uint8)
+
+        qr_arg = qr if need_row else qc
+        sr_u32 = sr_u8.view(-1).view(torch.uint32) if need_row else sc_u8.view(-1).view(torch.uint32)
+        qc_arg = qc if need_col else qr_arg
+        sc_arg = sc_u8.view(-1) if need_col else sr_u8.view(-1)
+
+        p2_args = (c0, c1, qr_arg, sr_u32, qc_arg, sc_arg, R, R_pad, C, num_r_tiles, num_c_tiles)
+        p2_kw = {
+            "FP8_MAX": FP8_E4M3_MAX,
+            "PACK_MODE": pm,
+            "NEED_ROW": bool(need_row),
+            "NEED_COL": bool(need_col),
+            "num_warps": 4,
+        }
+        grid = (num_r_tiles * 4, num_c_tiles, 2)
+        if (
+            R >= 16
+            and (R % 16 == 0)
+            and (R_pad % 16 == 0)
+            and (C % 16 == 0)
+            and num_r_tiles > 1
+            and num_c_tiles > 1
+            and ((c0.data_ptr() | c1.data_ptr()) & 15) == 0
+        ):
+            p2_key = (
+                "mxfp8_p2",
+                dev.index,
+                c0.dtype,
+                pm,
+                bool(need_row),
+                bool(need_col),
+                num_r_tiles % 16 == 0,
+                num_c_tiles % 16 == 0,
+            )
+            _fast_triton_launch(_s14_mxfp8_quant_packed2_kernel, p2_key, grid, p2_args, p2_kw, dev)
+        else:
+            _s14_mxfp8_quant_packed2_kernel[grid](*p2_args, **p2_kw)
+
+        return (
+            qr if need_row else torch.empty((0,), device=dev, dtype=out_fp8),
+            sr_u8.view(torch.float8_e8m0fnu) if need_row else torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu),
+            qc if need_col else torch.empty((0,), device=dev, dtype=out_fp8),
+            sc_u8.view(torch.float8_e8m0fnu) if need_col else torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu),
+        )
+
+    # Pure PyTorch reference fallback (CPU or R == 0)
+    if R == 0:
+        if need_row:
+            qr = torch.empty((2, 0, C) if pm == 0 else (0, 2 * C), device=dev, dtype=out_fp8)
+            sr = torch.empty(
+                (2, 0, num_c_tiles * 4) if pm == 0 else (0, 2 * num_c_tiles * 4),
+                device=dev,
+                dtype=torch.float8_e8m0fnu,
+            )
+        else:
+            qr = torch.empty((0,), device=dev, dtype=out_fp8)
+            sr = torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu)
+        if need_col:
+            qc = torch.empty((C, 0) if pm == 0 else (2 * C, 0), device=dev, dtype=out_fp8)
+            sc = torch.empty(
+                (num_c_tiles * 128, 0) if pm == 0 else (2 * num_c_tiles * 128, 0),
+                device=dev,
+                dtype=torch.float8_e8m0fnu,
+            )
+        else:
+            qc = torch.empty((0,), device=dev, dtype=out_fp8)
+            sc = torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu)
+        return qr, sr, qc, sc
+    c0_pad = F.pad(c0.float(), (0, 0, 0, R_pad - R)) if R_pad != R else c0.float()
+    c1_pad = F.pad(c1.float(), (0, 0, 0, R_pad - R)) if R_pad != R else c1.float()
+    if pm == 0:
+        if need_row:
+            q0, s0 = _quantize_mxfp8_axis_pytorch(c0_pad, out_is_e5m2=False)
+            q1, s1 = _quantize_mxfp8_axis_pytorch(c1_pad, out_is_e5m2=False)
+            qr, sr = torch.stack([q0, q1], dim=0), torch.stack([s0, s1], dim=0)
+        else:
+            qr = torch.empty((0,), device=dev, dtype=out_fp8)
+            sr = torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu)
+        if need_col:
+            cat_w = torch.cat([c0_pad, c1_pad], dim=0)
+            qc, sc = _quantize_mxfp8_axis_pytorch(cat_w.t().contiguous(), out_is_e5m2=False)
+        else:
+            qc = torch.empty((0,), device=dev, dtype=out_fp8)
+            sc = torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu)
+    else:
+        cat_g = torch.cat([c0_pad, c1_pad], dim=1)
+        if need_row:
+            qr, sr = _quantize_mxfp8_axis_pytorch(cat_g, out_is_e5m2=False)
+        else:
+            qr = torch.empty((0,), device=dev, dtype=out_fp8)
+            sr = torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu)
+        if need_col:
+            qc, sc = _quantize_mxfp8_axis_pytorch(cat_g.t().contiguous(), out_is_e5m2=False)
+        else:
+            qc = torch.empty((0,), device=dev, dtype=out_fp8)
+            sc = torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu)
+    return qr, sr, qc, sc
+
+
+@torch.library.custom_op("second_opt::s14_mxfp8_quant_packed2_v1", mutates_args=())
+def _s14_mxfp8_quant_packed2_v1(
+    x0: torch.Tensor,
+    x1: torch.Tensor,
+    pack_mode: int,
+    need_row: bool,
+    need_col: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """1-launch packed-2 Dual-Axis `SWIZZLE_32_4_4` MXFP8 quant (`pack_mode=0`: weights, `1`: grads)."""
+    return _impl_s14_mxfp8_quant_packed2(x0, x1, pack_mode, need_row, need_col)
+
+
+def _exec_mxfp8_quant_packed2(
+    x0: torch.Tensor,
+    x1: torch.Tensor,
+    pack_mode: int,
+    need_row: bool,
+    need_col: bool,
+):
+    if _use_eager_fastpath(x0) and _use_eager_fastpath(x1):
+        return _impl_s14_mxfp8_quant_packed2(x0, x1, pack_mode, need_row, need_col)
+    return _s14_mxfp8_quant_packed2_v1(x0, x1, pack_mode, need_row, need_col)
+
+
+@_s14_mxfp8_quant_packed2_v1.register_fake
+def _(x0, x1, pack_mode, need_row, need_col):
+    R, C = x0.shape
+    pm = int(pack_mode)
+    R_pad = _pad_up(R, 32)
+    num_r_tiles = _ceil_div(R_pad, 128)
+    num_c_tiles = _ceil_div(C, 128)
+    dev = x0.device
+    out_fp8 = torch.float8_e4m3fn
+    if need_row:
+        if pm == 0:
+            qr = torch.empty((2, R_pad, C), device=dev, dtype=out_fp8)
+            sr = torch.empty((2, num_r_tiles * 128, num_c_tiles * 4), device=dev, dtype=torch.float8_e8m0fnu)
+        else:
+            qr = torch.empty((R_pad, 2 * C), device=dev, dtype=out_fp8)
+            sr = torch.empty((num_r_tiles * 128, (2 * num_c_tiles) * 4), device=dev, dtype=torch.float8_e8m0fnu)
+    else:
+        qr = torch.empty((0,), device=dev, dtype=out_fp8)
+        sr = torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu)
+    if need_col:
+        if pm == 0:
+            qc = torch.empty((C, 2 * R_pad), device=dev, dtype=out_fp8)
+            sc = torch.empty((num_c_tiles * 128, (2 * num_r_tiles) * 4), device=dev, dtype=torch.float8_e8m0fnu)
+        else:
+            qc = torch.empty((2 * C, R_pad), device=dev, dtype=out_fp8)
+            sc = torch.empty(((2 * num_c_tiles) * 128, num_r_tiles * 4), device=dev, dtype=torch.float8_e8m0fnu)
+    else:
+        qc = torch.empty((0,), device=dev, dtype=out_fp8)
+        sc = torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu)
+    return qr, sr, qc, sc
+
+
+def _s14_mxfp8_quant_packed2_autocast_cuda(x0, x1, pack_mode, need_row, need_col):
+    dt = torch.get_autocast_dtype("cuda")
+    c0 = _cast_cuda_autocast_fp(x0, dt)
+    c1 = _cast_cuda_autocast_fp(x1, dt)
+    with torch.amp.autocast("cuda", enabled=False):
+        return _s14_mxfp8_quant_packed2_v1(c0, c1, pack_mode, need_row, need_col)
+
+
+_SECOND_OPT_NVFP4_AUTOCAST_LIB.impl(
+    "s14_mxfp8_quant_packed2_v1", _s14_mxfp8_quant_packed2_autocast_cuda, "AutocastCUDA"
+)
+
+
+def _impl_s14_add_rmsnorm_asym_kv_single_read(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    has_residual: bool,
+    B: int,
+    L: int,
+    n_prefix: int,
+    T: int,
+    H: int,
+    W: int,
+    stride: int,
+    dual_q: bool,
+    dual_kv: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Single-read `(Add+)RMSNorm` + Q-MXFP8 + AsymKV-Pool + Dual-Axis KV-MXFP8 (deletes 2nd `134 MB` `x_eff` read!)."""
+    if x.ndim != 2:
+        raise ValueError(f"Expected 2D [B*L, D] tensor, got {tuple(x.shape)}")
+    target_dtype = _resolve_cuda_compute_dtype(x)
+    xc = (x.to(dtype=target_dtype) if x.dtype != target_dtype else x).contiguous()
+    if has_residual:
+        if residual.shape != xc.shape:
+            raise ValueError(f"residual shape {tuple(residual.shape)} != x shape {tuple(xc.shape)}")
+        rc = (residual.to(dtype=target_dtype) if residual.dtype != target_dtype else residual).contiguous()
+    else:
+        rc = xc
+    wc = weight.contiguous()
+    M, D = xc.shape
+    if M != B * L:
+        raise ValueError(f"M={M} does not match B*L={B * L}")
+    if D % 32 != 0:
+        raise ValueError(f"MXFP8 requires D % 32 == 0, got D={D}")
+    s = max(1, int(stride))
+    H_k = (H + s - 1) // s
+    W_k = (W + s - 1) // s
+    L_kv = n_prefix + H * W + max(0, T - 1) * H_k * W_k
+    M_kv = B * L_kv
+    M_pad = _pad_up(M, 32)
+    M_kv_pad = _pad_up(M_kv, 32)
+    out_fp8 = torch.float8_e4m3fn
+    dev = xc.device
+
+    if _HAS_TRITON and xc.is_cuda and T > 1 and s in (2, 3, 4) and M > 0 and D > 0:
+        num_q_r_tiles = _ceil_div(M_pad, 128)
+        num_kv_r_tiles = _ceil_div(M_kv_pad, 128)
+        num_c_tiles = _ceil_div(D, 128)
+        q_tail_start_blk = M // 32
+        tail_q_blocks = max(0, num_q_r_tiles * 4 - q_tail_start_blk)
+
+        x_sum = torch.empty((M, D), device=dev, dtype=target_dtype) if has_residual else torch.empty((0,), device=dev, dtype=target_dtype)
+        rstd = torch.empty((M,), device=dev, dtype=torch.float32)
+        h_row = torch.empty((M_pad, D), device=dev, dtype=out_fp8)
+        sh_row_u8 = torch.empty((num_q_r_tiles * 128, num_c_tiles * 4), device=dev, dtype=torch.uint8)
+        hkv_row = torch.empty((M_kv_pad, D), device=dev, dtype=out_fp8)
+        shkv_row_u8 = torch.empty((num_kv_r_tiles * 128, num_c_tiles * 4), device=dev, dtype=torch.uint8)
+        if dual_kv:
+            hkv_col_t = torch.empty((D, M_kv_pad), device=dev, dtype=out_fp8)
+            shkv_col_u8 = torch.empty((num_c_tiles * 128, num_kv_r_tiles * 4), device=dev, dtype=torch.uint8)
+        else:
+            hkv_col_t = torch.empty((0,), device=dev, dtype=out_fp8)
+            shkv_col_u8 = torch.empty((0,), device=dev, dtype=torch.uint8)
+
+        sr_args = (
+            xc,
+            rc,
+            wc,
+            x_sum if has_residual else xc,
+            rstd,
+            h_row,
+            sh_row_u8.view(-1).view(torch.uint32),
+            hkv_row,
+            shkv_row_u8.view(-1).view(torch.uint32),
+            hkv_col_t if dual_kv else hkv_row,
+            shkv_col_u8.view(-1) if dual_kv else shkv_row_u8.view(-1),
+            M,
+            M_pad,
+            M_kv,
+            M_kv_pad,
+            D,
+            L,
+            L_kv,
+            n_prefix,
+            H,
+            W,
+            H_k,
+            W_k,
+            num_q_r_tiles,
+            num_kv_r_tiles,
+            num_c_tiles,
+            q_tail_start_blk,
+        )
+        sr_kw = {
+            "eps": float(eps),
+            "STRIDE": s,
+            "FP8_MAX": FP8_E4M3_MAX,
+            "HAS_RESIDUAL": bool(has_residual),
+            "DUAL_KV": bool(dual_kv),
+            "num_warps": 4,
+        }
+        grid_sr = (num_kv_r_tiles * 4 + tail_q_blocks,)
+        if (
+            M >= 16
+            and (M % 16 == 0)
+            and (M_pad % 16 == 0)
+            and (M_kv % 16 == 0)
+            and (M_kv_pad % 16 == 0)
+            and (D % 16 == 0)
+            and num_q_r_tiles > 1
+            and num_kv_r_tiles > 1
+            and num_c_tiles > 1
+            and ((xc.data_ptr() | rc.data_ptr() | wc.data_ptr()) & 15) == 0
+        ):
+            sr_key = (
+                "asym_sr",
+                dev.index,
+                xc.dtype,
+                wc.dtype,
+                float(eps),
+                s,
+                bool(has_residual),
+                bool(dual_kv),
+                _int_spec_tag(L),
+                _int_spec_tag(L_kv),
+                _int_spec_tag(n_prefix),
+                _int_spec_tag(H),
+                _int_spec_tag(W),
+                _int_spec_tag(H_k),
+                _int_spec_tag(W_k),
+                _int_spec_tag(num_q_r_tiles),
+                _int_spec_tag(num_kv_r_tiles),
+                _int_spec_tag(num_c_tiles),
+                _int_spec_tag(q_tail_start_blk),
+            )
+            _fast_triton_launch(_s14_add_rmsnorm_asym_kv_single_read_kernel, sr_key, grid_sr, sr_args, sr_kw, dev)
+        else:
+            _s14_add_rmsnorm_asym_kv_single_read_kernel[grid_sr](*sr_args, **sr_kw)
+
+        if dual_q:
+            h_col_t = torch.empty((D, M_pad), device=dev, dtype=out_fp8)
+            sh_col_u8 = torch.empty((num_c_tiles * 128, num_q_r_tiles * 4), device=dev, dtype=torch.uint8)
+            r2c_args = (
+                h_row,
+                sh_row_u8.view(-1),
+                h_col_t,
+                sh_col_u8.view(-1),
+                M_pad,
+                D,
+                num_q_r_tiles,
+                num_c_tiles,
+            )
+            r2c_kw = {"FP8_MAX": FP8_E4M3_MAX, "num_warps": 4}
+            grid_r2c = (num_q_r_tiles * 4, num_c_tiles)
+            if (
+                M_pad >= 16
+                and (M_pad % 16 == 0)
+                and (D % 16 == 0)
+                and num_q_r_tiles > 1
+                and num_c_tiles > 1
+            ):
+                r2c_key = ("r2c", dev.index, num_q_r_tiles % 16 == 0, num_c_tiles % 16 == 0)
+                _fast_triton_launch(_s14_mxfp8_row_to_col_t_kernel, r2c_key, grid_r2c, r2c_args, r2c_kw, dev)
+            else:
+                _s14_mxfp8_row_to_col_t_kernel[grid_r2c](*r2c_args, **r2c_kw)
+            sh_col = sh_col_u8.view(torch.float8_e8m0fnu)
+        else:
+            h_col_t = torch.empty((0,), device=dev, dtype=out_fp8)
+            sh_col = torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu)
+
+        return (
+            x_sum,
+            rstd,
+            h_row,
+            sh_row_u8.view(torch.float8_e8m0fnu),
+            h_col_t,
+            sh_col,
+            hkv_row,
+            shkv_row_u8.view(torch.float8_e8m0fnu),
+            hkv_col_t,
+            shkv_col_u8.view(torch.float8_e8m0fnu),
+        )
+
+    # Exact fallback (T <= 1, odd stride, CPU, or empty)
+    x_sum, _, rstd, h_row, sh_row, h_col_t, sh_col = _impl_s14_fused_rmsnorm_mxfp8_quant(
+        xc, rc, wc, eps, has_residual, False, dual_q
+    )
+    x_eff = x_sum if has_residual else xc
+    hkv_row, shkv_row, hkv_col_t, shkv_col = _asym_kv_pool_mxfp8_quant_v1(
+        x_eff, rstd, wc, B, L, n_prefix, T, H, W, s, dual_kv
+    )
+    return x_sum, rstd, h_row, sh_row, h_col_t, sh_col, hkv_row, shkv_row, hkv_col_t, shkv_col
+
+
+@torch.library.custom_op("second_opt::s14_add_rmsnorm_asym_kv_single_read_v1", mutates_args=())
+def _s14_add_rmsnorm_asym_kv_single_read_v1(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    has_residual: bool,
+    B: int,
+    L: int,
+    n_prefix: int,
+    T: int,
+    H: int,
+    W: int,
+    stride: int,
+    dual_q: bool,
+    dual_kv: bool,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Single-read `(Add+)RMSNorm` + Q-MXFP8 + AsymKV-Pool + Dual-Axis KV-MXFP8."""
+    return _impl_s14_add_rmsnorm_asym_kv_single_read(
+        x, residual, weight, eps, has_residual, B, L, n_prefix, T, H, W, stride, dual_q, dual_kv
+    )
+
+
+def _exec_add_rmsnorm_asym_kv_single_read(
+    x, residual, weight, eps, has_residual, B, L, n_prefix, T, H, W, stride, dual_q, dual_kv
+):
+    if _use_eager_fastpath(x) and (not has_residual or _use_eager_fastpath(residual)):
+        return _impl_s14_add_rmsnorm_asym_kv_single_read(
+            x, residual, weight, eps, has_residual, B, L, n_prefix, T, H, W, stride, dual_q, dual_kv
+        )
+    return _s14_add_rmsnorm_asym_kv_single_read_v1(
+        x, residual, weight, eps, has_residual, B, L, n_prefix, T, H, W, stride, dual_q, dual_kv
+    )
+
+
+@_s14_add_rmsnorm_asym_kv_single_read_v1.register_fake
+def _(x, residual, weight, eps, has_residual, B, L, n_prefix, T, H, W, stride, dual_q, dual_kv):
+    M, D = x.shape
+    s = max(1, int(stride))
+    H_k = (H + s - 1) // s
+    W_k = (W + s - 1) // s
+    L_kv = n_prefix + H * W + max(0, T - 1) * H_k * W_k
+    M_kv = B * L_kv
+    M_pad = _pad_up(M, 32)
+    M_kv_pad = _pad_up(M_kv, 32)
+    num_q_r_tiles = _ceil_div(M_pad, 128)
+    num_kv_r_tiles = _ceil_div(M_kv_pad, 128)
+    num_c_tiles = _ceil_div(D, 128)
+    out_dt = _resolve_cuda_compute_dtype(x)
+    out_fp8 = torch.float8_e4m3fn
+    dev = x.device
+    return (
+        torch.empty((M, D), device=dev, dtype=out_dt) if has_residual else torch.empty((0,), device=dev, dtype=out_dt),
+        torch.empty((M,), device=dev, dtype=torch.float32),
+        torch.empty((M_pad, D), device=dev, dtype=out_fp8),
+        torch.empty((num_q_r_tiles * 128, num_c_tiles * 4), device=dev, dtype=torch.float8_e8m0fnu),
+        torch.empty((D, M_pad), device=dev, dtype=out_fp8) if dual_q else torch.empty((0,), device=dev, dtype=out_fp8),
+        torch.empty((num_c_tiles * 128, num_q_r_tiles * 4), device=dev, dtype=torch.float8_e8m0fnu) if dual_q else torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu),
+        torch.empty((M_kv_pad, D), device=dev, dtype=out_fp8),
+        torch.empty((num_kv_r_tiles * 128, num_c_tiles * 4), device=dev, dtype=torch.float8_e8m0fnu),
+        torch.empty((D, M_kv_pad), device=dev, dtype=out_fp8) if dual_kv else torch.empty((0,), device=dev, dtype=out_fp8),
+        torch.empty((num_c_tiles * 128, num_kv_r_tiles * 4), device=dev, dtype=torch.float8_e8m0fnu) if dual_kv else torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu),
+    )
+
+
+def _s14_add_rmsnorm_asym_kv_single_read_autocast_cuda(
+    x, residual, weight, eps, has_residual, B, L, n_prefix, T, H, W, stride, dual_q, dual_kv
+):
+    dt = torch.get_autocast_dtype("cuda")
+    x_c = _cast_cuda_autocast_fp(x, dt)
+    r_c = _cast_cuda_autocast_fp(residual, dt) if has_residual else residual
+    # Keep `weight` strictly FP32
+    with torch.amp.autocast("cuda", enabled=False):
+        return _s14_add_rmsnorm_asym_kv_single_read_v1(
+            x_c, r_c, weight, eps, has_residual, B, L, n_prefix, T, H, W, stride, dual_q, dual_kv
+        )
+
+
+_SECOND_OPT_NVFP4_AUTOCAST_LIB.impl(
+    "s14_add_rmsnorm_asym_kv_single_read_v1", _s14_add_rmsnorm_asym_kv_single_read_autocast_cuda, "AutocastCUDA"
+)
+
+
 # -----------------------------------------------------------------------------
 # Zero-Dispatch Eager Fast-Path Helpers (compile via custom_op; eager via C-launch)
 # -----------------------------------------------------------------------------
@@ -2593,7 +3459,7 @@ def _exec_mxfp8_quant_swizzled(x: torch.Tensor, out_is_e5m2: bool, dual_axis: bo
         else:
             q_col_t = torch.empty((0,), device=xc.device, dtype=out_dtype)
             s_col_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
-        _mxfp8_quant_swizzled_kernel[(num_r_tiles, num_c_tiles)](
+        mq_args = (
             xc,
             q_row,
             s_row_u8.view(-1),
@@ -2604,11 +3470,34 @@ def _exec_mxfp8_quant_swizzled(x: torch.Tensor, out_is_e5m2: bool, dual_axis: bo
             C,
             num_r_tiles,
             num_c_tiles,
-            FP8_MAX=(57344.0 if out_is_e5m2 else FP8_E4M3_MAX),
-            OUT_IS_E5M2=bool(out_is_e5m2),
-            DUAL_AXIS=bool(dual_axis),
-            num_warps=4,
         )
+        mq_kw = {
+            "FP8_MAX": (57344.0 if out_is_e5m2 else FP8_E4M3_MAX),
+            "OUT_IS_E5M2": bool(out_is_e5m2),
+            "DUAL_AXIS": bool(dual_axis),
+            "num_warps": 4,
+        }
+        if (
+            R >= 16
+            and (R % 16 == 0)
+            and (R_pad % 16 == 0)
+            and (C % 16 == 0)
+            and num_r_tiles > 1
+            and num_c_tiles > 1
+            and (xc.data_ptr() & 15) == 0
+        ):
+            mq_key = (
+                "mxfp8_q",
+                xc.device.index,
+                xc.dtype,
+                bool(out_is_e5m2),
+                bool(dual_axis),
+                num_r_tiles % 16 == 0,
+                num_c_tiles % 16 == 0,
+            )
+            _fast_triton_launch(_mxfp8_quant_swizzled_kernel, mq_key, (num_r_tiles, num_c_tiles), mq_args, mq_kw, xc.device)
+        else:
+            _mxfp8_quant_swizzled_kernel[(num_r_tiles, num_c_tiles)](*mq_args, **mq_kw)
         return q_row, s_row_u8.view(torch.float8_e8m0fnu), q_col_t, s_col_u8.view(torch.float8_e8m0fnu)
     return quantize_mxfp8_swizzled(x, out_is_e5m2, dual_axis)
 
@@ -3128,7 +4017,7 @@ class _S14AddRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
 
 
 class _S14AddRMSNormAsymKVQKVMXFP8Fn(torch.autograd.Function):
-    """`L2` Pure-Lossless Fused `(Add+)RMSNorm1 + AsymKV-FA3D MXFP8` (fuses cross-block residual into AsymKV!)."""
+    """`L2` Pure-Lossless Fused `(Add+)RMSNorm1 + AsymKV-FA3D MXFP8` (single-read norm+pool + packed-2 KV!)."""
 
     @staticmethod
     def forward(
@@ -3165,19 +4054,52 @@ class _S14AddRMSNormAsymKVQKVMXFP8Fn(torch.autograd.Function):
         need_dh = bool(need_dx or need_dres or need_dnw)
         need_dw_kv = bool(need_dwk or need_dwv)
         need_bwd = bool(need_dh or need_dwq or need_dw_kv)
-        empty = x_2d.new_empty((0,))
+        empty = _empty_sentinel(x_2d.device, x_2d.dtype) if _use_eager_fastpath(x_2d) else x_2d.new_empty((0,))
+        packed_wkv = bool(
+            wk.shape == wv.shape
+            and wk.dtype == wv.dtype
+            and (wk.shape[0] % 128 == 0)
+            and (wk.shape[1] % 32 == 0)
+        )
 
         with torch.amp.autocast("cuda", enabled=False):
-            x_sum_raw, _, rstd, h_row, sh_row, h_col_t, sh_col = _exec_rmsnorm_mxfp8_quant(
-                x_2d, res_2d if has_res else empty, norm_w, float(eps), has_res, False, bool(need_dwq)
+            (
+                x_sum_raw,
+                rstd,
+                h_row,
+                sh_row,
+                h_col_t,
+                sh_col,
+                hkv_row,
+                shkv_row,
+                hkv_col_t,
+                shkv_col,
+            ) = _exec_add_rmsnorm_asym_kv_single_read(
+                x_2d,
+                res_2d if has_res else empty,
+                norm_w,
+                float(eps),
+                has_res,
+                B,
+                L,
+                n_prefix,
+                T,
+                H,
+                W,
+                s,
+                bool(need_dwq),
+                need_dw_kv,
             )
             x_eff = x_sum_raw if has_res else x_2d
-            hkv_row, shkv_row, hkv_col_t, shkv_col = _asym_kv_pool_mxfp8_quant_v1(
-                x_eff, rstd, norm_w, B, L, n_prefix, T, H, W, s, need_dw_kv
-            )
             wq_row, swq_row, wq_col_t, swq_col = _exec_mxfp8_quant_swizzled(wq, False, need_dh)
-            wk_row, swk_row, wk_col_t, swk_col = _exec_mxfp8_quant_swizzled(wk, False, need_dh)
-            wv_row, swv_row, wv_col_t, swv_col = _exec_mxfp8_quant_swizzled(wv, False, need_dh)
+            if packed_wkv:
+                wkv_row_all, swkv_row_all, wk_col_t, swk_col = _exec_mxfp8_quant_packed2(wk, wv, 0, True, need_dh)
+                wk_row, wv_row = wkv_row_all[0], wkv_row_all[1]
+                swk_row, swv_row = swkv_row_all[0], swkv_row_all[1]
+                wv_col_t = swv_col = empty
+            else:
+                wk_row, swk_row, wk_col_t, swk_col = _exec_mxfp8_quant_swizzled(wk, False, need_dh)
+                wv_row, swv_row, wv_col_t, swv_col = _exec_mxfp8_quant_swizzled(wv, False, need_dh)
 
             q = _mxfp8_scaled_mm(h_row, sh_row, wq_row.t(), swq_row)
             k = _mxfp8_scaled_mm(hkv_row, shkv_row, wk_row.t(), swk_row)
@@ -3204,8 +4126,8 @@ class _S14AddRMSNormAsymKVQKVMXFP8Fn(torch.autograd.Function):
                 swq_col if need_dh else empty,
                 wk_col_t if need_dh else empty,
                 swk_col if need_dh else empty,
-                wv_col_t if need_dh else empty,
-                swv_col if need_dh else empty,
+                wv_col_t if (need_dh and not packed_wkv) else empty,
+                swv_col if (need_dh and not packed_wkv) else empty,
             )
             ctx.meta = (
                 M,
@@ -3218,6 +4140,7 @@ class _S14AddRMSNormAsymKVQKVMXFP8Fn(torch.autograd.Function):
                 W,
                 s,
                 has_res,
+                packed_wkv,
                 x_2d.dtype,
                 res_2d.dtype if has_res else x_2d.dtype,
                 norm_w.dtype,
@@ -3254,7 +4177,25 @@ class _S14AddRMSNormAsymKVQKVMXFP8Fn(torch.autograd.Function):
             wv_col_t,
             swv_col,
         ) = ctx.saved_tensors
-        M, M_kv, B, L, n_prefix, T, H, W, s, has_res, x_dt, res_dt, nw_dt, wq_dt, wk_dt, wv_dt = ctx.meta
+        (
+            M,
+            M_kv,
+            B,
+            L,
+            n_prefix,
+            T,
+            H,
+            W,
+            s,
+            has_res,
+            packed_wkv,
+            x_dt,
+            res_dt,
+            nw_dt,
+            wq_dt,
+            wk_dt,
+            wv_dt,
+        ) = ctx.meta
 
         dx = dres = dnw = dwq = dwk = dwv = None
         dh_q = dh_kv_k = dh_kv_v = None
@@ -3268,22 +4209,60 @@ class _S14AddRMSNormAsymKVQKVMXFP8Fn(torch.autograd.Function):
                         dh_q = dh_q.narrow(0, 0, M)
                 if need_dwq:
                     dwq = _mxfp8_wgrad_mm(dq_col_t, sdq_col, h_col_t, sh_col, wq_dt)
-            if grad_k is not None and (need_dh or need_dwk):
-                dk_row, sdk_row, dk_col_t, sdk_col = _exec_mxfp8_quant_swizzled(grad_k.contiguous(), False, need_dwk)
+
+            use_packed2_dkv = bool(
+                packed_wkv
+                and grad_k is not None
+                and grad_v is not None
+                and grad_k.shape == grad_v.shape
+                and grad_k.dtype == grad_v.dtype
+                and (grad_k.shape[1] % 128 == 0)
+                and (need_dwk == need_dwv)
+                and (wk_dt == wv_dt)
+                and (need_dh or need_dwk)
+            )
+            if use_packed2_dkv:
+                assert grad_k is not None and grad_v is not None
+                dkv_row, sdkv_row, dkv_col_t, sdkv_col = _exec_mxfp8_quant_packed2(
+                    grad_k, grad_v, 1, need_dh, need_dwk
+                )
                 if need_dh:
-                    dh_kv_k = _mxfp8_scaled_mm(dk_row, sdk_row, wk_col_t.t(), swk_col)
+                    dh_kv_k = _mxfp8_scaled_mm(dkv_row, sdkv_row, wk_col_t.t(), swk_col)
                     if dh_kv_k.shape[0] != M_kv:
                         dh_kv_k = dh_kv_k.narrow(0, 0, M_kv)
                 if need_dwk:
-                    dwk = _mxfp8_wgrad_mm(dk_col_t, sdk_col, hkv_col_t, shkv_col, wk_dt)
-            if grad_v is not None and (need_dh or need_dwv):
-                dv_row, sdv_row, dv_col_t, sdv_col = _exec_mxfp8_quant_swizzled(grad_v.contiguous(), False, need_dwv)
-                if need_dh:
-                    dh_kv_v = _mxfp8_scaled_mm(dv_row, sdv_row, wv_col_t.t(), swv_col)
-                    if dh_kv_v.shape[0] != M_kv:
-                        dh_kv_v = dh_kv_v.narrow(0, 0, M_kv)
-                if need_dwv:
-                    dwv = _mxfp8_wgrad_mm(dv_col_t, sdv_col, hkv_col_t, shkv_col, wv_dt)
+                    dwkv = _mxfp8_wgrad_mm(dkv_col_t, sdkv_col, hkv_col_t, shkv_col, wk_dt)
+                    dwk, dwv = dwkv.chunk(2, dim=0)
+            else:
+                if packed_wkv and need_dh and (grad_k is not None or grad_v is not None):
+                    K_in, n2 = wk_col_t.shape
+                    n_half = n2 // 2
+                    num_k_t = _ceil_div(K_in, 128)
+                    num_n_t = n_half // 128
+                    sw_4d = swk_col.view(torch.uint8).view(num_k_t, 2, num_n_t, 512)
+                    wk_c0 = wk_col_t[:, :n_half].contiguous()
+                    wv_c0 = wk_col_t[:, n_half:].contiguous()
+                    swk_c0 = sw_4d[:, 0].contiguous().view(num_k_t * 128, num_n_t * 4).view(torch.float8_e8m0fnu)
+                    swv_c0 = sw_4d[:, 1].contiguous().view(num_k_t * 128, num_n_t * 4).view(torch.float8_e8m0fnu)
+                    wk_col_t, wv_col_t = wk_c0, wv_c0
+                    swk_col, swv_col = swk_c0, swv_c0
+
+                if grad_k is not None and (need_dh or need_dwk):
+                    dk_row, sdk_row, dk_col_t, sdk_col = _exec_mxfp8_quant_swizzled(grad_k.contiguous(), False, need_dwk)
+                    if need_dh:
+                        dh_kv_k = _mxfp8_scaled_mm(dk_row, sdk_row, wk_col_t.t(), swk_col)
+                        if dh_kv_k.shape[0] != M_kv:
+                            dh_kv_k = dh_kv_k.narrow(0, 0, M_kv)
+                    if need_dwk:
+                        dwk = _mxfp8_wgrad_mm(dk_col_t, sdk_col, hkv_col_t, shkv_col, wk_dt)
+                if grad_v is not None and (need_dh or need_dwv):
+                    dv_row, sdv_row, dv_col_t, sdv_col = _exec_mxfp8_quant_swizzled(grad_v.contiguous(), False, need_dwv)
+                    if need_dh:
+                        dh_kv_v = _mxfp8_scaled_mm(dv_row, sdv_row, wv_col_t.t(), swv_col)
+                        if dh_kv_v.shape[0] != M_kv:
+                            dh_kv_v = dh_kv_v.narrow(0, 0, M_kv)
+                    if need_dwv:
+                        dwv = _mxfp8_wgrad_mm(dv_col_t, sdv_col, hkv_col_t, shkv_col, wv_dt)
 
             if need_dh:
                 has_gx = bool(has_res and grad_x_sum is not None and grad_x_sum.numel() > 0)
@@ -3417,8 +4396,6 @@ class _S14AddRMSNormSharedQKVNVFP4Fn(torch.autograd.Function):
                         True,
                         need_dh,
                     )
-                    wq_row, wk_row, wv_row = w_row_all[0], w_row_all[1], w_row_all[2]
-                    swq_row, swk_row, swv_row = sw_row_all[0], sw_row_all[1], sw_row_all[2]
                     swk_g = swv_g = swq_g
                     wk_col_t = swk_col = wv_col_t = swv_col = empty
                 else:
@@ -3485,20 +4462,35 @@ class _S14AddRMSNormSharedQKVNVFP4Fn(torch.autograd.Function):
                     wv, empty, bool(use_rht), False, 0, True, need_dh
                 )
 
-            q = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_g_row, wq_row.t(), swq_row, swq_g)
-            k = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_g_row, wk_row.t(), swk_row, swk_g)
-            v = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_g_row, wv_row.t(), swv_row, swv_g)
-            del h_row, sh_row, wq_row, swq_row, wk_row, swk_row, wv_row, swv_row
-            if q.shape[0] != M:
-                q = q.narrow(0, 0, M)
-                k = k.narrow(0, 0, M)
-                v = v.narrow(0, 0, M)
+            if packed_w and len(prefix) == 2:
+                # 1-GEMM packed `[M_pad, 3*N]` for 3D consumers (`GDN2`, zero-copy strided `inner_ok`!)
+                N_out = wq.shape[0]
+                wqkv_row = w_row_all.view(3 * N_out, -1)
+                swqkv_row = sw_row_all.view(3 * sw_row_all.shape[1], sw_row_all.shape[2])
+                qkv = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_g_row, wqkv_row.t(), swqkv_row, swq_g)
+                del h_row, sh_row, w_row_all, sw_row_all, wqkv_row, swqkv_row
+                if qkv.shape[0] != M:
+                    qkv = qkv.narrow(0, 0, M)
+                q_v, k_v, v_v = qkv.view(*prefix, 3, N_out).unbind(-2)
+            else:
+                if packed_w:
+                    wq_row, wk_row, wv_row = w_row_all[0], w_row_all[1], w_row_all[2]
+                    swq_row, swk_row, swv_row = sw_row_all[0], sw_row_all[1], sw_row_all[2]
+                    del w_row_all, sw_row_all
+                q = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_g_row, wq_row.t(), swq_row, swq_g)
+                k = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_g_row, wk_row.t(), swk_row, swk_g)
+                v = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_g_row, wv_row.t(), swv_row, swv_g)
+                del h_row, sh_row, wq_row, swq_row, wk_row, swk_row, wv_row, swv_row
+                if q.shape[0] != M:
+                    q = q.narrow(0, 0, M)
+                    k = k.narrow(0, 0, M)
+                    v = v.narrow(0, 0, M)
+                q_v = q.view(*prefix, wq.shape[0])
+                k_v = k.view(*prefix, wk.shape[0])
+                v_v = v.view(*prefix, wv.shape[0])
 
             x_sum_v = x_sum_raw.view(orig_shape) if has_res else x_sum_raw
             y_out_v = y_out.view(orig_shape) if return_y else y_out
-            q_v = q.view(*prefix, wq.shape[0])
-            k_v = k.view(*prefix, wk.shape[0])
-            v_v = v.view(*prefix, wv.shape[0])
 
         if not return_y:
             ctx.mark_non_differentiable(y_out_v)
@@ -3828,9 +4820,15 @@ class _S14AddRMSNormAsymQNVFP4KVMXFP8Fn(torch.autograd.Function):
         need_dh = bool(need_dx or need_dres or need_dnw)
         need_dw_kv = bool(need_dwk or need_dwv)
         need_bwd = bool(need_dh or need_dwq or need_dw_kv)
-        empty = x_2d.new_empty((0,))
+        empty = _empty_sentinel(x_2d.device, x_2d.dtype) if _use_eager_fastpath(x_2d) else x_2d.new_empty((0,))
         # [P1-1] Never mutate `amax_ring` during `torch.no_grad()` / eval (`need_bwd=False`)!
         delayed = bool(use_delayed_amax and amax_ring is not None and need_bwd)
+        packed_wkv = bool(
+            wk.shape == wv.shape
+            and wk.dtype == wv.dtype
+            and (wk.shape[0] % 128 == 0)
+            and (wk.shape[1] % 32 == 0)
+        )
 
         with torch.amp.autocast("cuda", enabled=False):
             if delayed:
@@ -3876,8 +4874,14 @@ class _S14AddRMSNormAsymQNVFP4KVMXFP8Fn(torch.autograd.Function):
                 wq_row, swq_row, wq_col_t, swq_col, swq_g = _exec_nvfp4_single_load_dual(
                     wq, empty, bool(use_rht), False, 0, True, need_dh
                 )
-            wk_row, swk_row, wk_col_t, swk_col = _exec_mxfp8_quant_swizzled(wk, False, need_dh)
-            wv_row, swv_row, wv_col_t, swv_col = _exec_mxfp8_quant_swizzled(wv, False, need_dh)
+            if packed_wkv:
+                wkv_row_all, swkv_row_all, wk_col_t, swk_col = _exec_mxfp8_quant_packed2(wk, wv, 0, True, need_dh)
+                wk_row, wv_row = wkv_row_all[0], wkv_row_all[1]
+                swk_row, swv_row = swkv_row_all[0], swkv_row_all[1]
+                wv_col_t = swv_col = empty
+            else:
+                wk_row, swk_row, wk_col_t, swk_col = _exec_mxfp8_quant_swizzled(wk, False, need_dh)
+                wv_row, swv_row, wv_col_t, swv_col = _exec_mxfp8_quant_swizzled(wv, False, need_dh)
 
             q = _nvfp4_scaled_mm_fast(h_row, sh_row, sh_g_row, wq_row.t(), swq_row, swq_g)
             k = _mxfp8_scaled_mm(hkv_row, shkv_row, wk_row.t(), swk_row)
@@ -3906,8 +4910,8 @@ class _S14AddRMSNormAsymQNVFP4KVMXFP8Fn(torch.autograd.Function):
                 swq_g if need_dh else empty,
                 wk_col_t if need_dh else empty,
                 swk_col if need_dh else empty,
-                wv_col_t if need_dh else empty,
-                swv_col if need_dh else empty,
+                wv_col_t if (need_dh and not packed_wkv) else empty,
+                swv_col if (need_dh and not packed_wkv) else empty,
             )
             ctx.amax_ring = amax_ring
             ctx.meta = (
@@ -3921,6 +4925,7 @@ class _S14AddRMSNormAsymQNVFP4KVMXFP8Fn(torch.autograd.Function):
                 W,
                 s,
                 has_res,
+                packed_wkv,
                 bool(use_rht),
                 bool(use_bwd_sr),
                 delayed,
@@ -3975,6 +4980,7 @@ class _S14AddRMSNormAsymQNVFP4KVMXFP8Fn(torch.autograd.Function):
             W,
             s,
             has_res,
+            packed_wkv,
             use_rht,
             use_bwd_sr,
             delayed,
@@ -3986,7 +4992,7 @@ class _S14AddRMSNormAsymQNVFP4KVMXFP8Fn(torch.autograd.Function):
             wk_dt,
             wv_dt,
         ) = ctx.meta
-        empty = x_eff.new_empty((0,))
+        empty = _empty_sentinel(x_eff.device, x_eff.dtype) if _use_eager_fastpath(x_eff) else x_eff.new_empty((0,))
 
         dx = dres = dnw = dwq = dwk = dwv = None
         dh_q = dh_kv_k = dh_kv_v = None
@@ -4021,23 +5027,58 @@ class _S14AddRMSNormAsymQNVFP4KVMXFP8Fn(torch.autograd.Function):
                     if dh_q.shape[0] != M:
                         dh_q = dh_q.narrow(0, 0, M)
 
-            if grad_k is not None and (need_dh or need_dwk):
-                dk_r, sdk_r, dk_c, sdk_c = _exec_mxfp8_quant_swizzled(grad_k.contiguous(), False, need_dwk)
+            use_packed2_dkv = bool(
+                packed_wkv
+                and grad_k is not None
+                and grad_v is not None
+                and grad_k.shape == grad_v.shape
+                and grad_k.dtype == grad_v.dtype
+                and (grad_k.shape[1] % 128 == 0)
+                and (need_dwk == need_dwv)
+                and (wk_dt == wv_dt)
+                and (need_dh or need_dwk)
+            )
+            if use_packed2_dkv:
+                assert grad_k is not None and grad_v is not None
+                dkv_r, sdkv_r, dkv_c, sdkv_c = _exec_mxfp8_quant_packed2(grad_k, grad_v, 1, need_dh, need_dwk)
                 if need_dh:
-                    dh_kv_k = _mxfp8_scaled_mm(dk_r, sdk_r, wk_col_t.t(), swk_col)
+                    dh_kv_k = _mxfp8_scaled_mm(dkv_r, sdkv_r, wk_col_t.t(), swk_col)
                     if dh_kv_k.shape[0] != M_kv:
                         dh_kv_k = dh_kv_k.narrow(0, 0, M_kv)
                 if need_dwk:
-                    dwk = _mxfp8_wgrad_mm(dk_c, sdk_c, hkv_col_t, shkv_col, wk_dt)
+                    dwkv = _mxfp8_wgrad_mm(dkv_c, sdkv_c, hkv_col_t, shkv_col, wk_dt)
+                    dwk, dwv = dwkv.chunk(2, dim=0)
+            else:
+                if packed_wkv and need_dh and (grad_k is not None or grad_v is not None):
+                    K_in, n2 = wk_col_t.shape
+                    n_half = n2 // 2
+                    num_k_t = _ceil_div(K_in, 128)
+                    num_n_t = n_half // 128
+                    sw_4d = swk_col.view(torch.uint8).view(num_k_t, 2, num_n_t, 512)
+                    wk_c0 = wk_col_t[:, :n_half].contiguous()
+                    wv_c0 = wk_col_t[:, n_half:].contiguous()
+                    swk_c0 = sw_4d[:, 0].contiguous().view(num_k_t * 128, num_n_t * 4).view(torch.float8_e8m0fnu)
+                    swv_c0 = sw_4d[:, 1].contiguous().view(num_k_t * 128, num_n_t * 4).view(torch.float8_e8m0fnu)
+                    wk_col_t, wv_col_t = wk_c0, wv_c0
+                    swk_col, swv_col = swk_c0, swv_c0
 
-            if grad_v is not None and (need_dh or need_dwv):
-                dv_r, sdv_r, dv_c, sdv_c = _exec_mxfp8_quant_swizzled(grad_v.contiguous(), False, need_dwv)
-                if need_dh:
-                    dh_kv_v = _mxfp8_scaled_mm(dv_r, sdv_r, wv_col_t.t(), swv_col)
-                    if dh_kv_v.shape[0] != M_kv:
-                        dh_kv_v = dh_kv_v.narrow(0, 0, M_kv)
-                if need_dwv:
-                    dwv = _mxfp8_wgrad_mm(dv_c, sdv_c, hkv_col_t, shkv_col, wv_dt)
+                if grad_k is not None and (need_dh or need_dwk):
+                    dk_r, sdk_r, dk_c, sdk_c = _exec_mxfp8_quant_swizzled(grad_k.contiguous(), False, need_dwk)
+                    if need_dh:
+                        dh_kv_k = _mxfp8_scaled_mm(dk_r, sdk_r, wk_col_t.t(), swk_col)
+                        if dh_kv_k.shape[0] != M_kv:
+                            dh_kv_k = dh_kv_k.narrow(0, 0, M_kv)
+                    if need_dwk:
+                        dwk = _mxfp8_wgrad_mm(dk_c, sdk_c, hkv_col_t, shkv_col, wk_dt)
+
+                if grad_v is not None and (need_dh or need_dwv):
+                    dv_r, sdv_r, dv_c, sdv_c = _exec_mxfp8_quant_swizzled(grad_v.contiguous(), False, need_dwv)
+                    if need_dh:
+                        dh_kv_v = _mxfp8_scaled_mm(dv_r, sdv_r, wv_col_t.t(), swv_col)
+                        if dh_kv_v.shape[0] != M_kv:
+                            dh_kv_v = dh_kv_v.narrow(0, 0, M_kv)
+                    if need_dwv:
+                        dwv = _mxfp8_wgrad_mm(dv_c, sdv_c, hkv_col_t, shkv_col, wv_dt)
 
             if need_dh:
                 has_gx = bool(has_res and grad_x_sum is not None and grad_x_sum.numel() > 0)
@@ -4719,6 +5760,10 @@ def can_use_nvfp4_qkv(
         or not _is_blackwell_cuda(x.device)
     ):
         return False
+    if require_qkv and not bool(getattr(blk, "_nvfp4_qkv_qkv_enabled", True)):
+        return False
+    if (not require_qkv) and not bool(getattr(blk, "_nvfp4_qkv_wo_enabled", True)):
+        return False
     m_rows = int(x.numel() // max(int(x.shape[-1]), 1)) if M is None else int(M)
     min_m = int(getattr(blk, "_nvfp4_qkv_min_m", 10000))
     if m_rows < min_m:
@@ -4764,12 +5809,18 @@ def enable_nvfp4_qkv(
     use_rht: bool = True,
     use_bwd_sr: bool = True,
     use_delayed_amax: bool = True,
+    hybrid_hg_only: bool = False,
+    skip_attention_qkv: bool = False,
+    skip_attention_wo: bool | None = None,
 ) -> dict[str, Any]:
-    """Enable native zero-subclass Blackwell `Q1` NVFP4 QKV+O on interior `blocks[skip_first..n_blocks-skip_last-1]`.
+    """Enable native zero-subclass Blackwell `Q1` / `Q1-v2` Hybrid NVFP4 QKV+O on interior blocks.
 
     Enforces §5.1 safety (`blocks[0]` and `blocks[n_blocks - 1]` strictly MXFP8), preserves 100% of
     `nn.Parameter` IDs / `FP8Linear` classes / `state_dict` keys (attaching `_nvfp4_qkv_amax_ring` as
     a non-persistent `[16, 6]` `int32` buffer ONLY on enabled interior blocks), and pre-warms RHT caches.
+    When `hybrid_hg_only=True` (or `skip_attention_qkv=True`), `A` (`FlashAttention3D`) blocks remain
+    strictly MXFP8 on `wq/wk/wv` (and on `wo` too unless `skip_attention_wo=False`), while `H`/`G`
+    interior blocks execute full NVFP4.
     Unified with `nvfp4_mlp.set_nvfp4_enabled` and `nvfp4_mlp.reset_nvfp4_amax_rings`.
     """
     raw: nn.Module = model
@@ -4788,46 +5839,61 @@ def enable_nvfp4_qkv(
 
     skip_first = max(0, int(skip_first_n_blocks))
     skip_last = max(0, int(skip_last_n_blocks))
+    skip_attn_qkv = bool(hybrid_hg_only or skip_attention_qkv)
+    skip_attn_wo = skip_attn_qkv if skip_attention_wo is None else bool(skip_attention_wo)
+
+    def _configure_block(idx: int, orig_blk: nn.Module, end_idx: int) -> None:
+        nonlocal dev
+        mixer = getattr(orig_blk, "mixer", None)
+        wq = getattr(mixer, "wq", None) if mixer is not None else None
+        wk = getattr(mixer, "wk", None) if mixer is not None else None
+        wv = getattr(mixer, "wv", None) if mixer is not None else None
+        wo = getattr(mixer, "wo", None) if mixer is not None else None
+        if dev is None and isinstance(wq, nn.Linear) and hasattr(wq, "weight"):
+            dev = wq.weight.device
+        eligible_fp8 = (
+            isinstance(wq, FP8Linear)
+            and isinstance(wk, FP8Linear)
+            and isinstance(wv, FP8Linear)
+            and isinstance(wo, FP8Linear)
+        )
+        is_attn_blk = (getattr(orig_blk, "kind", None) == "A") or (
+            mixer is not None and type(mixer).__name__ == "FlashAttention3D"
+        )
+        qkv_ok = (not is_attn_blk) or (not skip_attn_qkv)
+        wo_ok = (not is_attn_blk) or (not skip_attn_wo)
+        if (skip_first <= idx < end_idx) and eligible_fp8 and (qkv_ok or wo_ok):
+            assert isinstance(wq, FP8Linear)
+            blk_dev = wq.weight.device
+            if dev is None:
+                dev = blk_dev
+            orig_blk._nvfp4_qkv_enabled = True
+            orig_blk._nvfp4_qkv_active = True
+            orig_blk._nvfp4_qkv_qkv_enabled = bool(qkv_ok)
+            orig_blk._nvfp4_qkv_wo_enabled = bool(wo_ok)
+            orig_blk._nvfp4_qkv_min_m = int(min_m)
+            orig_blk._nvfp4_qkv_use_rht = bool(use_rht)
+            orig_blk._nvfp4_qkv_use_bwd_sr = bool(use_bwd_sr)
+            orig_blk._nvfp4_qkv_delayed_amax = bool(use_delayed_amax)
+            orig_blk.register_buffer(
+                "_nvfp4_qkv_amax_ring", create_nvfp4_qkv_amax_ring(blk_dev), persistent=False
+            )
+            enabled_indices.append(idx)
+        else:
+            orig_blk._nvfp4_qkv_enabled = False
+            orig_blk._nvfp4_qkv_active = False
+            orig_blk._nvfp4_qkv_qkv_enabled = False
+            orig_blk._nvfp4_qkv_wo_enabled = False
+            old_ring = orig_blk._buffers.pop("_nvfp4_qkv_amax_ring", None)
+            if isinstance(old_ring, torch.Tensor):
+                _RING_SEEDED_MASK.pop(_ring_key(old_ring), None)
+            skipped_indices.append(idx)
 
     if blocks is not None and isinstance(blocks, nn.ModuleList):
         n_blocks = len(blocks)
         end_idx = max(skip_first, n_blocks - skip_last)
         for idx, blk in enumerate(blocks):
-            orig_blk = getattr(blk, "_orig_mod", blk)
-            mixer = getattr(orig_blk, "mixer", None)
-            wq = getattr(mixer, "wq", None) if mixer is not None else None
-            wk = getattr(mixer, "wk", None) if mixer is not None else None
-            wv = getattr(mixer, "wv", None) if mixer is not None else None
-            wo = getattr(mixer, "wo", None) if mixer is not None else None
-            if dev is None and isinstance(wq, nn.Linear) and hasattr(wq, "weight"):
-                dev = wq.weight.device
-            eligible_fp8 = (
-                isinstance(wq, FP8Linear)
-                and isinstance(wk, FP8Linear)
-                and isinstance(wv, FP8Linear)
-                and isinstance(wo, FP8Linear)
-            )
-            if (skip_first <= idx < end_idx) and eligible_fp8:
-                blk_dev = wq.weight.device
-                if dev is None:
-                    dev = blk_dev
-                orig_blk._nvfp4_qkv_enabled = True
-                orig_blk._nvfp4_qkv_active = True
-                orig_blk._nvfp4_qkv_min_m = int(min_m)
-                orig_blk._nvfp4_qkv_use_rht = bool(use_rht)
-                orig_blk._nvfp4_qkv_use_bwd_sr = bool(use_bwd_sr)
-                orig_blk._nvfp4_qkv_delayed_amax = bool(use_delayed_amax)
-                orig_blk.register_buffer(
-                    "_nvfp4_qkv_amax_ring", create_nvfp4_qkv_amax_ring(blk_dev), persistent=False
-                )
-                enabled_indices.append(idx)
-            else:
-                orig_blk._nvfp4_qkv_enabled = False
-                orig_blk._nvfp4_qkv_active = False
-                old_ring = orig_blk._buffers.pop("_nvfp4_qkv_amax_ring", None)
-                if isinstance(old_ring, torch.Tensor):
-                    _RING_SEEDED_MASK.pop(_ring_key(old_ring), None)
-                skipped_indices.append(idx)
+            _configure_block(idx, getattr(blk, "_orig_mod", blk), end_idx)
     else:
         seen: set[int] = set()
         found_blks: list[nn.Module] = []
@@ -4842,38 +5908,7 @@ def enable_nvfp4_qkv(
         n_blocks = len(found_blks)
         end_idx = max(skip_first, n_blocks - skip_last)
         for idx, orig_blk in enumerate(found_blks):
-            mixer = orig_blk.mixer
-            wq = getattr(mixer, "wq", None)
-            wk = getattr(mixer, "wk", None)
-            wv = getattr(mixer, "wv", None)
-            wo = getattr(mixer, "wo", None)
-            eligible_fp8 = (
-                isinstance(wq, FP8Linear)
-                and isinstance(wk, FP8Linear)
-                and isinstance(wv, FP8Linear)
-                and isinstance(wo, FP8Linear)
-            )
-            if (skip_first <= idx < end_idx) and eligible_fp8:
-                blk_dev = wq.weight.device
-                if dev is None:
-                    dev = blk_dev
-                orig_blk._nvfp4_qkv_enabled = True
-                orig_blk._nvfp4_qkv_active = True
-                orig_blk._nvfp4_qkv_min_m = int(min_m)
-                orig_blk._nvfp4_qkv_use_rht = bool(use_rht)
-                orig_blk._nvfp4_qkv_use_bwd_sr = bool(use_bwd_sr)
-                orig_blk._nvfp4_qkv_delayed_amax = bool(use_delayed_amax)
-                orig_blk.register_buffer(
-                    "_nvfp4_qkv_amax_ring", create_nvfp4_qkv_amax_ring(blk_dev), persistent=False
-                )
-                enabled_indices.append(idx)
-            else:
-                orig_blk._nvfp4_qkv_enabled = False
-                orig_blk._nvfp4_qkv_active = False
-                old_ring = orig_blk._buffers.pop("_nvfp4_qkv_amax_ring", None)
-                if isinstance(old_ring, torch.Tensor):
-                    _RING_SEEDED_MASK.pop(_ring_key(old_ring), None)
-                skipped_indices.append(idx)
+            _configure_block(idx, orig_blk, end_idx)
 
     if dev is not None and dev.type == "cuda" and use_rht:
         get_rht16_matrix(dev)
@@ -4886,6 +5921,9 @@ def enable_nvfp4_qkv(
         "min_m": int(min_m),
         "use_rht": bool(use_rht),
         "use_bwd_sr": bool(use_bwd_sr),
+        "hybrid_hg_only": bool(hybrid_hg_only),
+        "skip_attention_qkv": bool(skip_attn_qkv),
+        "skip_attention_wo": bool(skip_attn_wo),
     }
 
 
@@ -4932,9 +5970,11 @@ __all__ = [
     "QKV_SITE_WQKV",
     "QKV_SITE_WV",
     "_ENABLE_FAST_TRITON_LAUNCH",
+    "_s14_add_rmsnorm_asym_kv_single_read_v1",
     "_s14_fused_add_cat_prefix_v1",
     "_s14_fused_rmsnorm_mxfp8_quant_v1",
     "_s14_fused_rmsnorm_nvfp4_quant_v1",
+    "_s14_mxfp8_quant_packed2_v1",
     "_s14_nvfp4_batched3_delayed_v1",
     "_s14_nvfp4_bhld_quant_delayed_v1",
     "_s14_rmsnorm_bwd_asym_kv_dsum_v1",

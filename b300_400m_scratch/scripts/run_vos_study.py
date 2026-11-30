@@ -232,7 +232,18 @@ GEN8_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8", "family": "corr_gdn2_v3", "tag": "g8b_2h2g4a_2tap_ic2", "default_bs": 4},
 ]
 
-# All 90 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+# Gen 9A official ~400M presets (Fast2Tap-v2, Fast2Tap-v2-SlimB, Fast2Tap-IC2, HR64+AsymTopK, GDN2-OccFreeze+Q8, S8Win2+RingProto, Super-Chimera)
+GEN9_ARCH_PRESETS: list[dict[str, Any]] = [
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_fast2tap_v2", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_fast2tap_v2_slimb", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_ic2_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_fast2tap_ic2", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_hr64_asymtopk_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_hr64_asymtopk", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_gdnfreeze_q8_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_gdnfreeze_q8", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_s8win2_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_s8win2", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_chimera_2048_l8", "family": "corr_gdn2_v3", "tag": "g9_chimera", "default_bs": 4},
+]
+
+# All 97 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
 ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     GEN1_ARCH_PRESETS
     + GEN1B_COMPOSE_PRESETS
@@ -242,6 +253,7 @@ ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     + GEN6_ARCH_PRESETS
     + GEN7_ARCH_PRESETS
     + GEN8_ARCH_PRESETS
+    + GEN9_ARCH_PRESETS
 )
 
 # Default B300-optimized VOS optimizer kwargs (`#250` + `#314`/`#319` Gen 3 optimizers)

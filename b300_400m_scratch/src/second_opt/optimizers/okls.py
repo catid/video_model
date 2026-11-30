@@ -1002,6 +1002,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
         use_tma_syrk: bool = True,
         exact_cov_every: int = 1,
         staggered_refresh: bool = False,
+        stag_max_chunks: int = 8,
+        split_pole_streams: bool = False,
     ) -> None:
         mode = decomp_mode.lower()
         if mode not in ("eigh", "cans", "it_cancels"):
@@ -1055,6 +1057,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
             raise ValueError(f"refresh_freq must be >= 1, got {refresh_freq}")
         if int(exact_cov_every) < 1:
             raise ValueError(f"exact_cov_every must be >= 1, got {exact_cov_every}")
+        if int(stag_max_chunks) < 1:
+            raise ValueError(f"stag_max_chunks must be >= 1, got {stag_max_chunks}")
 
         # NOTE: Do NOT put `base_lr` in `defaults`! Otherwise `super().__init__` overwrites
         # each param group's `base_lr` with the top-level `lr` before setdefault() runs.
@@ -1106,6 +1110,8 @@ class OKLSOptimizer(torch.optim.Optimizer):
         self.use_tma_syrk: bool = bool(use_tma_syrk)
         self.exact_cov_every: int = int(exact_cov_every)
         self.staggered_refresh: bool = bool(staggered_refresh)
+        self.stag_max_chunks: int = int(stag_max_chunks)
+        self.split_pole_streams: bool = bool(split_pole_streams)
         self._supports_native_clip_scale: bool = True
 
         self.last_step_timings: dict[str, float] = {k: 0.0 for k in _MATRIX_TIMING_KEYS}
@@ -1397,7 +1403,7 @@ class OKLSOptimizer(torch.optim.Optimizer):
                 deg_mask = torch.zeros((total_count,), device=dev, dtype=torch.bool)
                 cans_ws = None
                 if self.staggered_refresh:
-                    n_chunks = min(4, max(1, total_count // 2)) if total_count >= 2 else 1
+                    n_chunks = min(self.stag_max_chunks, total_count) if total_count >= 1 else 1
                     stag_slices = [
                         slice((i * total_count) // n_chunks, ((i + 1) * total_count) // n_chunks)
                         for i in range(n_chunks)
@@ -2152,15 +2158,50 @@ class OKLSOptimizer(torch.optim.Optimizer):
         sigmas, weights, c0 = self._get_poles(db.device)
         do_check_info = bool(db.has_degenerate_anchor or self.pole_lmin < 1e-5)
 
-        batched_cholesky_inv_refresh(
-            s_norm,
-            shifts=sigmas,
-            out=P_sl,
-            out_bf16=P_bf16_sl,
-            already_sym=True,
-            min_block=self.schur_min_block,
-            check_info=do_check_info,
+        M_sl = int(s_norm.shape[0])
+        q_cnt = int(sigmas.shape[0])
+        can_split_poles = (
+            self.split_pole_streams
+            and M_sl == 1
+            and q_cnt >= 4
+            and plan.is_single_cuda_device
+            and not torch.cuda.is_current_stream_capturing()
         )
+        if can_split_poles:
+            while len(plan.refresh_streams) < 2:
+                plan.refresh_streams.append(torch.cuda.Stream(device=plan.device))
+            mid = q_cnt // 2
+            main_stream = torch.cuda.current_stream(device=plan.device)
+            ev_start = torch.cuda.Event()
+            ev_start.record(main_stream)
+            done_events: list[torch.cuda.Event] = []
+            for st, p_slice in zip(plan.refresh_streams[:2], (slice(0, mid), slice(mid, q_cnt))):
+                st.wait_event(ev_start)
+                with torch.cuda.stream(st):
+                    batched_cholesky_inv_refresh(
+                        s_norm,
+                        shifts=sigmas[p_slice],
+                        out=P_sl[:, p_slice],
+                        out_bf16=P_bf16_sl[:, p_slice] if P_bf16_sl is not None else None,
+                        already_sym=True,
+                        min_block=self.schur_min_block,
+                        check_info=do_check_info,
+                    )
+                    ev = torch.cuda.Event()
+                    ev.record(st)
+                    done_events.append(ev)
+            for ev in done_events:
+                main_stream.wait_event(ev)
+        else:
+            batched_cholesky_inv_refresh(
+                s_norm,
+                shifts=sigmas,
+                out=P_sl,
+                out_bf16=P_bf16_sl,
+                already_sym=True,
+                min_block=self.schur_min_block,
+                check_info=do_check_info,
+            )
         if materialize_q and Q_bf16_sl is not None and P_bf16_sl is not None:
             materialize_poles(
                 P_sl,
@@ -4069,6 +4110,8 @@ def _build_okls_hybrid(
             use_tma_syrk=bool(kwargs.get("use_tma_syrk", True)),
             exact_cov_every=int(kwargs.get("exact_cov_every", 1)),
             staggered_refresh=bool(kwargs.get("staggered_refresh", False)),
+            stag_max_chunks=int(kwargs.get("stag_max_chunks", 8)),
+            split_pole_streams=bool(kwargs.get("split_pole_streams", False)),
         )
 
     from second_opt.optimizers.common import resolve_aux_opt_kwargs

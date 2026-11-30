@@ -1,0 +1,251 @@
+{
+  "generation": "gen9a_screen",
+  "budget_seconds": 120.0,
+  "defaults": {
+    "train_manifest": "/home/catid/second/data/manifests/train_manifest_v8_clean.json",
+    "dataset_weights": "v8_clean_balanced",
+    "extra_val_manifest": "/home/catid/second/data/manifests/custom_val_videos.json",
+    "micro_batch_size": 4,
+    "grad_accum": 1,
+    "compile": false,
+    "channels_last_2d": true,
+    "compile_conv_heads": true,
+    "fused_gn_gelu": true,
+    "overlap_trunk_opt": true,
+    "loss_version": "v2",
+    "lovasz_weight": 0.45,
+    "ohem_anneal_start": 0.35,
+    "ohem_anneal_end": 0.15,
+    "aux_loss_weight": 0.35,
+    "aux_loss_min_weight": 0.10,
+    "occ_aug_v2": true,
+    "occ_aug_prob": 0.20,
+    "occ_max_frames": 4,
+    "occ_cooldown_floor": 0.12,
+    "occ_focal_gamma": 1.5,
+    "occ_pos_weight": 0.75,
+    "joint_empty_weight": 0.15,
+    "empty_max_logit_weight": 0.30,
+    "empty_logit_cooldown_floor": 0.20,
+    "copy_paste_prob": 0.35,
+    "hard_distractor_prob": 0.0,
+    "distractor_loss_weight": 0.15,
+    "distractor_cooldown_floor": 0.05,
+    "frame_photo_drift_prob": 0.0,
+    "frame_blur_prob": 0.0,
+    "boundary_tversky_weight": 0.10,
+    "corr_aux_weight": 0.10,
+    "corr_aux_weight_end": 0.03,
+    "tiny_zoom_prob": 0.15,
+    "tiny_zoom_in_prob": 0.15,
+    "scale_jitter_prob": 0.25,
+    "scale_jitter_range": "0.70,1.65",
+    "zoom_out_mean_pad": true,
+    "aniso_ar_prob": 0.15,
+    "anchor_swap_prob": 0.30,
+    "anchor_swap_monotonic": true,
+    "temporal_stride_prob": 0.0,
+    "temporal_stride_v2": false,
+    "prompt_jitter_prob": 0.25,
+    "prompt_jitter_radius": 3,
+    "prompt_part_drop_prob": 0.10,
+    "aug_cooldown_frac": 0.25,
+    "lr_schedule": "wsd",
+    "wsd_decay_type": "cosine",
+    "wsd_decay_frac": 0.30,
+    "min_lr_ratio": 0.0,
+    "zclip": true,
+    "fused_zclip": true,
+    "ema_mode": "power",
+    "ema_power_sigmas": "0.015,0.030,0.060",
+    "sharded_ema": true,
+    "ema_update_every": 4,
+    "swa_tail_fracs": "0.05,0.10,0.15",
+    "val_batch_size": 16,
+    "val_cache": true,
+    "bucket_cap_mb": 64,
+    "prefetch_slots": 12,
+    "self_calibrate_budget": 120.0,
+    "occ_gate_thresh": 0.5,
+    "occ_gate_sweep": "0.50,0.60,0.65,0.70,0.75",
+    "occ_joint_gamma_sweep": "0.15,0.25,0.35,0.50",
+    "eval_hmm_bayes": true,
+    "hmm_bayes_stay": 0.80,
+    "hmm_bayes_stay_vis": 0.85,
+    "hmm_bayes_stay_abs": 0.72,
+    "hmm_bayes_tau_vis": 0.70,
+    "hmm_bayes_gamma_sweep": "0.15,0.25,0.35,0.50,0.75",
+    "eval_viterbi": true,
+    "eval_sam2long": true,
+    "eval_sam2long_best_only": true,
+    "eval_roi_zoom": true,
+    "eval_composed_s2l_rz": true,
+    "eval_tta_hflip": true,
+    "eval_tta_hflip_best_only": true,
+    "eval_tta_hflip_mode": "full",
+    "roi_zoom_mode": "causal_chunked",
+    "roi_zoom_area_thresh": 0.005,
+    "prog_res_stages": "256:0.15,384:0.35,512:0.50",
+    "prog_res_frac": 0.0,
+    "prog_res_size": 384,
+    "fp8_linear": true,
+    "fp8_recipe": "mxfp8",
+    "fp8_bf16_cooldown_frac": 0.10,
+    "nvfp4_mlp": true,
+    "nvfp4_min_m": 10000,
+    "nvfp4_skip_last_n": 1,
+    "nvfp4_qkv": false,
+    "fp8_sdpa": true,
+    "fp8_sdpa_allow_asym_t8": true,
+    "lr": 0.03,
+    "aux_lr": 0.0012,
+    "weight_decay": 0.0085,
+    "seed": 42,
+    "optimizer_kwargs": {
+      "mlp_lr": 0.00105,
+      "mlp_wd": 0.03,
+      "mlp_ns_precond": "aol",
+      "mlp_syrk_ns_mode": "auto",
+      "aux_conv_lr": 0.001,
+      "aux_conv_wd": 0.022,
+      "aux_conv_ns_precond": "aol",
+      "aux_corr_lr_scale": 1.5,
+      "nesterov_alpha": 0.5,
+      "use_tma_syrk": true,
+      "exact_cov_every": 1,
+      "staggered_refresh": true,
+      "refresh_freq": 32,
+      "stag_max_chunks": 8,
+      "split_pole_streams": false
+    },
+    "extra_args": [
+      "--embed-weight-decay", "0.018",
+      "--vos-loss-backend", "compilable",
+      "--fused-ddp-zclip-hook",
+      "--no-nccl-nvls-enable",
+      "--no-gate-aug-on-bwd",
+      "--launch-depth-cap", "0",
+      "--gpu-queue-depth", "4",
+      "--fadvise-lookahead", "8",
+      "--aug-cooldown-end-frac", "0.90",
+      "--distractor-stage1-weight", "0.0",
+      "--distractor-ramp-start-stage", "1",
+      "--distractor-ramp-steps", "200",
+      "--temporal-stride-mode", "monotonic",
+      "--eval-v3",
+      "--eval-tta-fusion", "conf_clamped",
+      "--eval-tta-batch-2x"
+    ]
+  },
+  "runs": [
+    {
+      "run_name": "g9a_0_fast2tap_s15_base",
+      "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_2048_l8",
+      "optimizer": "hyb_norokls_normuon_v3",
+      "lr": 0.03,
+      "extra_args": [
+        "--no-b1-paste-to-distractor"
+      ]
+    },
+    {
+      "run_name": "g9a_1_b1_longstride_aug",
+      "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_2048_l8",
+      "optimizer": "hyb_norokls_normuon_v3",
+      "lr": 0.03,
+      "extra_args": [
+        "--b1-longstride-prob", "0.50",
+        "--b1-occ-prob", "0.65",
+        "--b1-dist-paste-prob", "0.55",
+        "--b1-paste-to-distractor"
+      ]
+    },
+    {
+      "run_name": "g9a_2_q1v2_hybrid",
+      "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_2048_l8",
+      "optimizer": "hyb_norokls_normuon_v3",
+      "lr": 0.03,
+      "nvfp4_qkv": true,
+      "nvfp4_qkv_min_m": 10000,
+      "nvfp4_qkv_skip_first_n": 1,
+      "nvfp4_qkv_skip_last_n": 1,
+      "extra_args": [
+        "--nvfp4-qkv-hybrid-hg-only",
+        "--no-b1-paste-to-distractor"
+      ]
+    },
+    {
+      "run_name": "g9a_3_coswsd35_ldistv2_brier",
+      "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_2048_l8",
+      "optimizer": "hyb_norokls_normuon_v3",
+      "lr": 0.03,
+      "wsd_decay_frac": 0.35,
+      "extra_args": [
+        "--distractor-topk-pixels", "512",
+        "--distractor-topk-blend", "0.5",
+        "--occ-brier-weight", "0.25",
+        "--no-b1-paste-to-distractor"
+      ]
+    },
+    {
+      "run_name": "g9a_4_v9_mevis_lvis_longsav",
+      "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_2048_l8",
+      "optimizer": "hyb_norokls_normuon_v3",
+      "lr": 0.03,
+      "train_manifest": "/home/catid/second/data/manifests/train_manifest_v9_mevis_lvis_longsav.json",
+      "dataset_weights": "v9_mevis_lvis_longsav_balanced",
+      "extra_args": [
+        "--no-b1-paste-to-distractor"
+      ]
+    },
+    {
+      "run_name": "g9a_5_hr64_ridgelda_topk",
+      "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_hr64_asymtopk_2048_l8",
+      "optimizer": "hyb_norokls_normuon_v3",
+      "lr": 0.03,
+      "extra_args": [
+        "--no-b1-paste-to-distractor"
+      ]
+    },
+    {
+      "run_name": "g9a_6_gdn2freeze_objdist_q8",
+      "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_gdnfreeze_q8_2048_l8",
+      "optimizer": "hyb_norokls_normuon_v3",
+      "lr": 0.03,
+      "extra_args": [
+        "--no-b1-paste-to-distractor"
+      ]
+    },
+    {
+      "run_name": "g9a_7_s8win_v2_ringproto",
+      "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_s8win2_2048_l8",
+      "optimizer": "hyb_norokls_normuon_v3",
+      "lr": 0.03,
+      "extra_args": [
+        "--no-b1-paste-to-distractor"
+      ]
+    },
+    {
+      "run_name": "g9a_8_fast2tap_ic2",
+      "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_ic2_2048_l8",
+      "optimizer": "hyb_norokls_normuon_v3",
+      "lr": 0.03,
+      "unc_weight": 0.15,
+      "pass1_aux_weight": 0.25,
+      "extra_args": [
+        "--no-b1-paste-to-distractor"
+      ]
+    },
+    {
+      "run_name": "g9a_9_640_stage4_polish",
+      "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_2048_l8",
+      "optimizer": "hyb_norokls_normuon_v3",
+      "lr": 0.03,
+      "prog_res_stages": "256:0.10,384:0.25,512:0.50,640:0.15",
+      "wsd_decay_frac": 0.30,
+      "extra_args": [
+        "--eval-multiscale-640",
+        "--no-b1-paste-to-distractor"
+      ]
+    }
+  ]
+}

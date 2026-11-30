@@ -94,6 +94,7 @@ from second_opt.vos.data import (
     compute_v6_natocc_balanced_weights,
     compute_v6b_lvos_balanced_weights,
     compute_v8_clean_balanced_weights,
+    compute_v9_mevis_lvis_longsav_balanced_weights,
 )
 from second_opt.vos.fp8_linear import (
     FP8Config,
@@ -107,6 +108,14 @@ from second_opt.vos.ema_clip import (
     edm2_sigma_to_gamma as _ema_clip_sigma_to_gamma,
     parse_swa_tail_fracs,
 )
+try:
+    from second_opt.vos.ema_clip import (
+        DDPBF16ZClipHookState,
+        bf16_zclip_comm_hook,
+    )
+except ImportError:  # pragma: no cover
+    DDPBF16ZClipHookState = None  # type: ignore[assignment,misc]
+    bf16_zclip_comm_hook = None  # type: ignore[assignment]
 from second_opt.vos.metrics import (
     GTBoundaryCache,
     VOSLoss,
@@ -177,6 +186,10 @@ def resolve_dataset_sampling_weights(
         if not dataset_counts:
             return "v8_clean_balanced"
         return compute_v8_clean_balanced_weights(dataset_counts)
+    if low == "v9_mevis_lvis_longsav_balanced":
+        if not dataset_counts:
+            return "v9_mevis_lvis_longsav_balanced"
+        return compute_v9_mevis_lvis_longsav_balanced_weights(dataset_counts)
     if low == "v0_default":
         base = dict(DEFAULT_DATASET_SAMPLING_WEIGHTS)
     elif low.startswith("temp:"):
@@ -543,19 +556,22 @@ class GPUZClip:
 
 @torch.no_grad()
 def resize_vos_batch_gpu(batch: VOSBatch, target_hw: int) -> VOSBatch:
-    """Small-object-preserving on-GPU resize for progressive resolution (`256^2 -> 512^2`)."""
+    """Small-object-preserving on-GPU resize for progressive resolution (`256^2 -> 512^2 -> 640^2`)."""
     B, T, C, H, W = batch.frames.shape
     th = int(target_hw)
     if H == th and W == th:
         return batch
+    is_upsample = th > H or th > W
 
     frames_in = batch.frames.reshape(B * T, C, H, W)
     frames_out = F.interpolate(
-        frames_in.float(), size=(th, th), mode="bilinear", align_corners=False, antialias=True
+        frames_in.float(), size=(th, th), mode="bilinear", align_corners=False, antialias=not is_upsample
     ).to(dtype=batch.frames.dtype).view(B, T, C, th, th)
 
-    def _downsample_binary_mask(m_4d: torch.Tensor) -> torch.Tensor:
+    def _resize_binary_mask(m_4d: torch.Tensor) -> torch.Tensor:
         mf = m_4d.float()
+        if is_upsample:
+            return (F.interpolate(mf, size=(th, th), mode="nearest") > 0.5).to(dtype=m_4d.dtype)
         if H % th == 0 and W % th == 0:
             k = H // th
             avg = F.avg_pool2d(mf, kernel_size=k, stride=k)
@@ -569,12 +585,14 @@ def resize_vos_batch_gpu(batch: VOSBatch, target_hw: int) -> VOSBatch:
         out = torch.where(lost_target, mx > 0.5, keep_avg)
         return out.to(dtype=m_4d.dtype)
 
-    prompt_out = _downsample_binary_mask(batch.prompt_mask)
-    masks_out = _downsample_binary_mask(batch.target_masks.reshape(B * T, 1, H, W)).view(B, T, 1, th, th)
+    prompt_out = _resize_binary_mask(batch.prompt_mask)
+    masks_out = _resize_binary_mask(batch.target_masks.reshape(B * T, 1, H, W)).view(B, T, 1, th, th)
 
     if batch.ignore_pixel_mask is not None:
         ign_4d = batch.ignore_pixel_mask.reshape(B * T, 1, H, W).float()
-        if H % th == 0 and W % th == 0:
+        if is_upsample:
+            ign_out = (F.interpolate(ign_4d, size=(th, th), mode="nearest") > 0.5).view(B, T, 1, th, th)
+        elif H % th == 0 and W % th == 0:
             k = H // th
             ign_out = (F.max_pool2d(ign_4d, kernel_size=k, stride=k) > 0.5).view(B, T, 1, th, th)
         else:
@@ -585,7 +603,9 @@ def resize_vos_batch_gpu(batch: VOSBatch, target_hw: int) -> VOSBatch:
 
     if batch.distractor_mask is not None:
         dist_4d = batch.distractor_mask.reshape(B * T, 1, H, W).float()
-        if H % th == 0 and W % th == 0:
+        if is_upsample:
+            dist_out = (F.interpolate(dist_4d, size=(th, th), mode="nearest") > 0.5).view(B, T, 1, th, th)
+        elif H % th == 0 and W % th == 0:
             k = H // th
             dist_out = (F.max_pool2d(dist_4d, kernel_size=k, stride=k) > 0.5).view(B, T, 1, th, th)
         else:
@@ -1160,6 +1180,92 @@ def _pin_main_thread_single_core(cpus: list[int]) -> int | None:
         return None
 
 
+def _pin_rank_threads_f1c(cpus: list[int], prefetcher: Any = None) -> dict[str, Any]:
+    """Gen 9 A1 (`#808` §2): Post-Step-1 `.backward()` split-core pinning (`F1c`).
+
+    Eliminates F1b's bug where `pt_autograd_*` inherited `main`'s 1-core mask after `backward()`:
+      - `cpus[0]`: Python main launch thread
+      - `cpus[1]`: C++ `pt_autograd_*` thread(s) discovered via `/proc/self/task/*/comm`
+      - `cpus[2]` (if available, else `cpus[1]`): `prefetcher._thread`
+    """
+    info: dict[str, Any] = {"main": None, "autograd": None, "autograd_tids": [], "prefetch": None}
+    if not cpus or len(cpus) < 2 or not hasattr(os, "sched_setaffinity"):
+        return info
+    import threading
+
+    main_core = int(cpus[0])
+    ag_core = int(cpus[1])
+    pf_core = int(cpus[2]) if len(cpus) >= 3 else ag_core
+    try:
+        main_tid = threading.get_native_id() if hasattr(threading, "get_native_id") else 0
+        os.sched_setaffinity(main_tid, {main_core})
+        info["main"] = main_core
+    except Exception:
+        main_tid = 0
+
+    # Discover live PyTorch C++ autograd worker threads via /proc/self/task/*/comm
+    ag_tids: list[int] = []
+    task_root = Path("/proc/self/task")
+    if task_root.is_dir():
+        for entry in task_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            tid_i = int(entry.name)
+            if tid_i == main_tid:
+                continue
+            try:
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+            except Exception:
+                continue
+            if "autograd" in comm:
+                try:
+                    os.sched_setaffinity(tid_i, {ag_core})
+                    ag_tids.append(tid_i)
+                except Exception:
+                    pass
+    if ag_tids:
+        info["autograd"] = ag_core
+        info["autograd_tids"] = ag_tids
+
+    # Pin prefetcher worker thread to dedicated cpu2 when available
+    pf_thr = getattr(prefetcher, "_thread", None) if prefetcher is not None else None
+    pf_tid = getattr(pf_thr, "native_id", None) if pf_thr is not None else None
+    if pf_tid is not None and int(pf_tid) != main_tid:
+        try:
+            os.sched_setaffinity(int(pf_tid), {pf_core})
+            info["prefetch"] = pf_core
+        except Exception:
+            pass
+    return info
+
+
+def _clear_vos_q4_caches_safe(criterion: Any = None) -> int:
+    """Safely clear Gen 9 Q4 VOS loss caches on ProgRes switches & before `_run_full_eval` (`#808` §4.1)."""
+    cleared = 0
+    if criterion is not None:
+        for attr in ("clear_caches", "clear_cache", "reset_caches"):
+            fn = getattr(criterion, attr, None)
+            if callable(fn):
+                try:
+                    fn()
+                    cleared += 1
+                    break
+                except Exception:
+                    pass
+    try:
+        from second_opt.vos import loss_kernels_q4 as _lkq4  # type: ignore[import-not-found]
+
+        for attr in ("clear_vos_q4_caches", "clear_caches"):
+            fn = getattr(_lkq4, attr, None)
+            if callable(fn):
+                fn()
+                cleared += 1
+                break
+    except Exception:
+        pass
+    return cleared
+
+
 def _flush_optimizer_curvature(optimizer: Any) -> int:
     """Invoke `on_precision_switch()` / `request_refresh()` across all sub-optimizers cleanly."""
     flushed = 0
@@ -1362,8 +1468,16 @@ class SelfCalibratingStepBudget:
     def _res_prior_ratio(hw_from: int, hw_to: int) -> float:
         if hw_from == hw_to or hw_from <= 0 or hw_to <= 0:
             return 1.0
-        # Empirical B300 step-time scaling after F1-F5 (`#670`)
-        table = {(256, 384): 1.16, (384, 512): 1.58, (256, 512): 1.84}
+        # Empirical B300 step-time scaling after F1-F5 (`#670`) + Gen 9 `640^2` Polish (`#808` §4.3)
+        table = {
+            (256, 384): 1.16,
+            (384, 512): 1.58,
+            (256, 512): 1.84,
+            (512, 640): 1.44,
+            (384, 640): 2.27,
+            (256, 640): 2.65,
+            (640, 512): 1.0 / 1.44,
+        }
         if (hw_from, hw_to) in table:
             return table[(hw_from, hw_to)]
         return float((float(hw_to) / float(hw_from)) ** 1.15)
@@ -1614,26 +1728,34 @@ class SelfCalibratingStepBudget:
         elapsed_wall_s: float | None = None,
         ms_t16: float | None = None,
         ms_t8: float | None = None,
+        ms_stage4: float | None = None,
+        already_in_bf16_cd: bool = False,
     ) -> int:
-        """Re-lock exact `final_total_steps` into Stage-4 `T=16`, accounting for `T=8/T=16` interleave (`#668`/`#732`)."""
+        """Re-lock exact `final_total_steps` into Stage-4 (`T=16` OR `640^2` Polish, `#668`/`#732`/`#808` §4.3)."""
         f_hw, f_t, _ = self._stages_3d[-1]
         if elapsed_wall_s is None:
             elapsed_wall_s, _ = self.compute_active_and_jit()
-        if ms_t16 is None:
-            ms_t16 = self.steady_ms_for_key(f_hw, f_t, default_ms=280.0)
-        p_inter = max(0.0, min(1.0, float(self.t16_t8_interleave_prob)))
+        ms_s4 = ms_stage4 if ms_stage4 is not None else ms_t16
+        if ms_s4 is None:
+            default_s4 = 280.0 if f_t > 8 else 260.0
+            ms_s4 = self.steady_ms_for_key(f_hw, f_t, default_ms=default_s4)
+        p_inter = max(0.0, min(1.0, float(self.t16_t8_interleave_prob))) if f_t > 8 else 0.0
         if p_inter > 0.0:
             if ms_t8 is None:
                 prior_r = 1.62 if self.is_sprint else (1.74 if self.is_asym_kv else 2.00)
-                ms_t8 = self.steady_ms_for_key(f_hw, 8, default_ms=float(ms_t16) / prior_r)
-            eff_base_ms = p_inter * float(ms_t8) + (1.0 - p_inter) * float(ms_t16)
+                ms_t8 = self.steady_ms_for_key(f_hw, 8, default_ms=float(ms_s4) / prior_r)
+            eff_base_ms = p_inter * float(ms_t8) + (1.0 - p_inter) * float(ms_s4)
         else:
-            eff_base_ms = float(ms_t16)
+            eff_base_ms = float(ms_s4)
         t_rem = max(0.0, float(self.target_budget_s) - float(elapsed_wall_s))
-        s_t16 = max(1e-4, eff_base_ms / 1000.0)
-        final_stage_frac = self.stage_fracs_3d()[-1][2]
-        cd_share = min(1.0, float(self.fp8_cooldown_frac) / max(1e-4, final_stage_frac))
-        eff_s = (1.0 - cd_share) * s_t16 + cd_share * s_t16 * float(self.bf16_cooldown_slowdown)
+        s_s4 = max(1e-4, eff_base_ms / 1000.0)
+        if already_in_bf16_cd:
+            # Stage-4 steady measurement is already in BF16 cooldown; do NOT double-apply slowdown!
+            eff_s = s_s4
+        else:
+            final_stage_frac = self.stage_fracs_3d()[-1][2]
+            cd_share = min(1.0, float(self.fp8_cooldown_frac) / max(1e-4, final_stage_frac))
+            eff_s = (1.0 - cd_share) * s_s4 + cd_share * s_s4 * float(self.bf16_cooldown_slowdown)
         rem_steps = int(math.floor(t_rem / max(1e-4, eff_s)))
         self.final_total_steps = max(step, step + rem_steps)
         if self.stage_end_steps:
@@ -1880,16 +2002,31 @@ def _combine_binary_hflip_tta(
     *,
     spatial_unflip: bool = True,
     eps: float = 1e-6,
+    fusion_mode: str = "prob_mean",
+    clamp_val: float = 5.0,
+    conf_beta: float = 2.0,
 ) -> torch.Tensor:
-    """Probability-space H-Flip TTA converted back to exact FP32 log-odds (`#763` §1.1).
+    """Strictly-causal H-Flip TTA logit fusion (`#763` §1.1 & Gen 9 `#808` §5.3).
 
-    Computes `p_avg = 0.5 * (sigmoid(z_orig) + sigmoid(unflip(z_flip_raw)))` and returns
-    `logit(clamp(p_avg, eps, 1 - eps))`. Strictly bounded against single-pass outlier logits
-    and exact under `sigmoid(z_tta) == p_avg` for all downstream threshold / Knee-HMM /
-    SAM2Long / ROI-Zoom-v2 consumers.
+    Supported `fusion_mode` values:
+      - `"prob_mean"` (default, exact Gen 8B compat): `logit(0.5 * (sigmoid(z1) + sigmoid(z2)))`
+      - `"conf_clamped"` (Gen 9 Eval-v3): confidence-weighted clamped-logit fusion
+        `w_k = 1 + beta * |sigmoid(z_k) - 0.5|`, `(w1 * clamp(z1, -C, C) + w2 * clamp(z2, -C, C)) / (w1 + w2)`
+      - `"avg"`: simple `0.5 * (z1 + z2)`
     """
     z1 = logits_orig.float()
     z2 = torch.flip(logits_flip_raw, dims=(-1,)).float() if spatial_unflip else logits_flip_raw.float()
+    mode_l = str(fusion_mode or "prob_mean").strip().lower()
+    if mode_l == "conf_clamped":
+        c = max(1e-3, float(clamp_val))
+        beta = max(0.0, float(conf_beta))
+        z1c = z1.clamp(min=-c, max=c)
+        z2c = z2.clamp(min=-c, max=c)
+        w1 = 1.0 + beta * (torch.sigmoid(z1) - 0.5).abs()
+        w2 = 1.0 + beta * (torch.sigmoid(z2) - 0.5).abs()
+        return (w1 * z1c + w2 * z2c) / (w1 + w2).clamp_min(1e-6)
+    if mode_l == "avg":
+        return 0.5 * (z1 + z2)
     p_avg = 0.5 * (torch.sigmoid(z1) + torch.sigmoid(z2))
     p_clamped = p_avg.clamp(min=float(eps), max=1.0 - float(eps))
     return torch.log(p_clamped) - torch.log1p(-p_clamped)
@@ -1903,34 +2040,230 @@ def _eval_model_forward_tta(
     amp_ctx_factory: Callable[[], Any],
     *,
     tta_hflip: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
-    """Run `eval_model` forward (optionally with strictly-causal H-Flip TTA, `#763` §1.2).
+    batch_2x: bool = False,
+    max_batch: int = 8,
+    fusion_mode: str = "prob_mean",
+    clamp_val: float = 5.0,
+    conf_beta: float = 2.0,
+    orig_out: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+    return_flip: bool = False,
+) -> Any:
+    """Run `eval_model` forward (optionally with `2xB` batched H-Flip TTA & `orig_out` zero-recompute bypass).
 
-    Returns `(mask_logits_eff, occ_logits_eff, mask_logits_orig, occ_logits_orig)`.
-    When `tta_hflip=False`, returns `(z1, o1, z1, o1)` with 0 extra ops/allocs.
+    Default return: `(mask_logits_eff, occ_logits_eff, mask_logits_orig, occ_logits_orig)`.
+    When `return_flip=True`: returns 5-tuple `(..., mask_logits_flip_unflipped)`.
     """
-    with amp_ctx_factory():
-        out1 = eval_model(frames, prompt, return_aux=False)
-    z1 = out1["mask_logits"]
-    o1 = out1.get("occ_logits")
+    B = int(frames.shape[0])
     if not tta_hflip:
+        if orig_out is not None:
+            z1, o1 = orig_out
+        else:
+            with amp_ctx_factory():
+                out1 = eval_model(frames, prompt, return_aux=False)
+            z1 = out1["mask_logits"]
+            o1 = out1.get("occ_logits")
+        if return_flip:
+            return z1, o1, z1, o1, z1
         return z1, o1, z1, o1
 
-    frames_f = torch.flip(frames, dims=(-1,)).contiguous()
-    prompt_f = torch.flip(prompt, dims=(-1,)).contiguous()
-    with amp_ctx_factory():
-        out2 = eval_model(frames_f, prompt_f, return_aux=False)
-    z2 = out2["mask_logits"]
-    o2 = out2.get("occ_logits")
-    del frames_f, prompt_f, out1, out2
+    mb = max(1, int(max_batch))
+    if orig_out is not None:
+        z1, o1 = orig_out
+        # Zero-recompute bypass (`#808` §5.2): run ONLY the flipped pass!
+        if B <= mb:
+            frames_f = torch.flip(frames, dims=(-1,)).contiguous()
+            prompt_f = torch.flip(prompt, dims=(-1,)).contiguous()
+            with amp_ctx_factory():
+                out2 = eval_model(frames_f, prompt_f, return_aux=False)
+            z2 = out2["mask_logits"]
+            o2 = out2.get("occ_logits")
+            del frames_f, prompt_f, out2
+        else:
+            z2_chunks: list[torch.Tensor] = []
+            o2_chunks: list[torch.Tensor] = []
+            has_o2 = True
+            for i0 in range(0, B, mb):
+                i1 = min(B, i0 + mb)
+                ff = torch.flip(frames[i0:i1], dims=(-1,)).contiguous()
+                pf = torch.flip(prompt[i0:i1], dims=(-1,)).contiguous()
+                with amp_ctx_factory():
+                    oc = eval_model(ff, pf, return_aux=False)
+                z2_chunks.append(oc["mask_logits"])
+                o_c = oc.get("occ_logits")
+                if o_c is None:
+                    has_o2 = False
+                else:
+                    o2_chunks.append(o_c)
+                del ff, pf, oc
+            z2 = torch.cat(z2_chunks, dim=0)
+            o2 = torch.cat(o2_chunks, dim=0) if (has_o2 and o2_chunks) else None
+    elif batch_2x and B > 0:
+        # Gen 9 Eval-v3 (`#808` §5.1): Single batched `2*chunk` forward packing `[orig, flip]`
+        z1_chunks: list[torch.Tensor] = []
+        z2_chunks_b: list[torch.Tensor] = []
+        o1_chunks: list[torch.Tensor] = []
+        o2_chunks_b: list[torch.Tensor] = []
+        has_o_b = True
+        for i0 in range(0, B, mb):
+            i1 = min(B, i0 + mb)
+            k = i1 - i0
+            fr_s = frames[i0:i1]
+            pm_s = prompt[i0:i1]
+            fr_cat = torch.cat([fr_s, torch.flip(fr_s, dims=(-1,))], dim=0).contiguous()
+            pm_cat = torch.cat([pm_s, torch.flip(pm_s, dims=(-1,))], dim=0).contiguous()
+            with amp_ctx_factory():
+                out_cat = eval_model(fr_cat, pm_cat, return_aux=False)
+            zc = out_cat["mask_logits"]
+            oc_t = out_cat.get("occ_logits")
+            z1_chunks.append(zc[:k])
+            z2_chunks_b.append(zc[k:])
+            if oc_t is None:
+                has_o_b = False
+            else:
+                o1_chunks.append(oc_t[:k])
+                o2_chunks_b.append(oc_t[k:])
+            del fr_cat, pm_cat, out_cat
+        z1 = z1_chunks[0] if len(z1_chunks) == 1 else torch.cat(z1_chunks, dim=0)
+        z2 = z2_chunks_b[0] if len(z2_chunks_b) == 1 else torch.cat(z2_chunks_b, dim=0)
+        if has_o_b and o1_chunks:
+            o1 = o1_chunks[0] if len(o1_chunks) == 1 else torch.cat(o1_chunks, dim=0)
+            o2 = o2_chunks_b[0] if len(o2_chunks_b) == 1 else torch.cat(o2_chunks_b, dim=0)
+        else:
+            o1, o2 = None, None
+    else:
+        with amp_ctx_factory():
+            out1 = eval_model(frames, prompt, return_aux=False)
+        z1 = out1["mask_logits"]
+        o1 = out1.get("occ_logits")
+        frames_f = torch.flip(frames, dims=(-1,)).contiguous()
+        prompt_f = torch.flip(prompt, dims=(-1,)).contiguous()
+        with amp_ctx_factory():
+            out2 = eval_model(frames_f, prompt_f, return_aux=False)
+        z2 = out2["mask_logits"]
+        o2 = out2.get("occ_logits")
+        del frames_f, prompt_f, out1, out2
 
-    z_tta = _combine_binary_hflip_tta(z1, z2, spatial_unflip=True).to(dtype=z1.dtype)
+    z_tta = _combine_binary_hflip_tta(
+        z1,
+        z2,
+        spatial_unflip=True,
+        fusion_mode=fusion_mode,
+        clamp_val=clamp_val,
+        conf_beta=conf_beta,
+    ).to(dtype=z1.dtype)
     o_tta = (
-        _combine_binary_hflip_tta(o1, o2, spatial_unflip=False).to(dtype=o1.dtype)
+        _combine_binary_hflip_tta(
+            o1,
+            o2,
+            spatial_unflip=False,
+            fusion_mode=fusion_mode,
+            clamp_val=clamp_val,
+            conf_beta=conf_beta,
+        ).to(dtype=o1.dtype)
         if (o1 is not None and o2 is not None)
         else o1
     )
+    if return_flip:
+        return z_tta, o_tta, z1, o1, torch.flip(z2, dims=(-1,))
     return z_tta, o_tta, z1, o1
+
+
+# =============================================================================
+# Gen 9 Eval-v3: Strictly-Causal Adaptive HMM-Bayes-v2 & Pass-1-Tracked ROI-Zoom-v3
+# =============================================================================
+
+
+@torch.inference_mode()
+def _compute_causal_adj_frame_corr(frames: torch.Tensor) -> torch.Tensor:
+    """Strictly-causal exposure-invariant adjacent-frame cosine similarity `c_adj(b, t)` (`#813` §2.1).
+
+    `c_adj[:, 0] = 1.0`, and `c_adj[:, t]` depends strictly on `(frames[:, t-1], frames[:, t])` (0 future peeking!).
+    """
+    B, T, C, H, W = frames.shape
+    if T <= 1:
+        return torch.ones((B, T), device=frames.device, dtype=torch.float32)
+    f4 = frames.reshape(B * T, C, H, W).float()
+    if H >= 32 and W >= 32:
+        pooled = F.avg_pool2d(f4, kernel_size=32, stride=32)
+    else:
+        pooled = F.adaptive_avg_pool2d(f4, (min(H, 16), min(W, 16)))
+    vec = pooled.reshape(B, T, -1)
+    vec = vec / vec.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    c_adj = torch.ones((B, T), device=frames.device, dtype=torch.float32)
+    c_adj[:, 1:] = (vec[:, 1:] * vec[:, :-1]).sum(dim=-1).clamp(-1.0, 1.0)
+    return c_adj
+
+
+@torch.inference_mode()
+def _hmm_filter_occ_adaptive(
+    occ_logits: torch.Tensor,
+    c_adj: torch.Tensor,
+    *,
+    pin_t0_visible: bool = True,
+) -> torch.Tensor:
+    """Gen 9 Eval-v3 (`#813` §2.1): Strictly-causal Forward-Only correlation-adaptive 2-state HMM filter.
+
+    Zero backward smoothing pass -> guaranteed 100% strictly causal!
+    Adapts self-transition stay probabilities per `(b, t)` from `c_adj(b, t)`:
+      - `u = clamp((c_adj - 0.55) / 0.35, 0, 1)`
+      - `stay_vis = 0.50 + 0.38 * u` in `[0.50, 0.88]` (low across SA-V jumps / scene cuts, high on smooth video)
+      - `stay_abs = 0.50 + 0.25 * u` in `[0.50, 0.75]`
+    """
+    occ_2d = occ_logits[:, :, 0] if occ_logits.ndim == 3 else occ_logits
+    B, T = int(occ_2d.shape[0]), int(occ_2d.shape[1])
+    p_raw = torch.sigmoid(occ_2d.float()).clamp(1e-5, 1.0 - 1e-5)
+    u = ((c_adj.float() - 0.55) / 0.35).clamp(0.0, 1.0)
+    stay_vis = 0.50 + 0.38 * u
+    stay_abs = 0.50 + 0.25 * u
+
+    p_hmm = torch.empty((B, T), device=occ_logits.device, dtype=torch.float32)
+    p_prev = torch.ones((B,), device=occ_logits.device, dtype=torch.float32) if pin_t0_visible else p_raw[:, 0]
+    p_hmm[:, 0] = p_prev
+    for t in range(1, T):
+        sv_t = stay_vis[:, t]
+        sa_t = stay_abs[:, t]
+        prior_v = p_prev * sv_t + (1.0 - p_prev) * (1.0 - sa_t)
+        e_t = p_raw[:, t]
+        num = prior_v * e_t
+        den = num + (1.0 - prior_v) * (1.0 - e_t)
+        p_prev = (num / den.clamp_min(1e-12)).clamp(0.0, 1.0)
+        p_hmm[:, t] = p_prev
+    return p_hmm
+
+
+@torch.inference_mode()
+def _apply_hmm_bayes_v2_gate(
+    mask_logits: torch.Tensor,
+    p_hmm: torch.Tensor,
+    c_adj: torch.Tensor,
+    *,
+    gamma: float = 0.35,
+    threshold: float = 0.5,
+) -> torch.Tensor:
+    """Gen 9 Eval-v3 (`#813` §2.2-2.3 + `#853` smooth-clip guard): Strictly-causal Adaptive Empty Gate + Knee-HMM.
+
+    Gates the Dual-Evidence Hard-Empty rule strictly on cut/jump steps (`u < 0.55`).
+    On smooth steps (`u >= 0.55`, e.g. 98.8%-visible Custom Val), falls cleanly to standard
+    Knee-HMM (`tau_vis = 0.70`, zero hard-empty deletions).
+    """
+    B, T, _, H, W = mask_logits.shape
+    p_mask = torch.sigmoid(mask_logits.float())
+    u = ((c_adj.float() - 0.55) / 0.35).clamp(0.0, 1.0)
+    is_jump = u < 0.55
+    tau_vis = torch.where(is_jump, 0.85 - 0.15 * u, torch.full_like(u, 0.70))
+    tau_hard = 0.52 - 0.14 * u     # 0.44..0.52 on jump steps (u < 0.55)
+
+    k_peak = min(16, max(1, H * W))
+    p_peak = p_mask.reshape(B, T, H * W).topk(k_peak, dim=-1).values.mean(dim=-1)  # (B, T)
+    is_empty = is_jump & ((p_hmm < tau_hard) | ((p_hmm < 0.58) & (p_peak < 0.82)))
+    if T > 0:
+        is_empty[:, 0] = False
+
+    knee = (p_hmm / tau_vis.clamp_min(1e-6)).clamp(0.0, 1.0).pow(float(gamma))
+    pred = ((knee.view(B, T, 1, 1, 1) * p_mask) >= float(threshold)) & (~is_empty.view(B, T, 1, 1, 1))
+    if T > 0:
+        pred[:, 0] = p_mask[:, 0] >= float(threshold)
+    return pred
 
 
 @torch.inference_mode()
@@ -1946,6 +2279,11 @@ def _eval_sam2long_batch(
     min_occ: float = 0.80,
     return_occ: bool = False,
     tta_hflip: bool = False,
+    tta_batch_2x: bool = False,
+    tta_max_batch: int = 8,
+    tta_fusion: str = "prob_mean",
+    tta_clamp: float = 5.0,
+    tta_conf_beta: float = 2.0,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
     """Gen 6D Mode B: Vectorized 2-pass `SAM2Long-v2` mid-clip re-anchor + `B_tree=2` path-scored rollout (`#563` 1F + `#582`).
 
@@ -1997,7 +2335,16 @@ def _eval_sam2long_batch(
         fr_sub = frames.index_select(0, idx_t)[:, t_mid:].contiguous()  # (K, T - t_mid, 3, H, W)
         pm_sub = (probs_1.index_select(0, idx_t)[:, t_mid] >= 0.5).to(dtype=frames.dtype).contiguous()
         logits_2, occ_2, _, _ = _eval_model_forward_tta(
-            eval_model, fr_sub, pm_sub, amp_ctx_factory, tta_hflip=tta_hflip
+            eval_model,
+            fr_sub,
+            pm_sub,
+            amp_ctx_factory,
+            tta_hflip=tta_hflip,
+            batch_2x=tta_batch_2x,
+            max_batch=tta_max_batch,
+            fusion_mode=tta_fusion,
+            clamp_val=tta_clamp,
+            conf_beta=tta_conf_beta,
         )
         probs_2 = torch.sigmoid(logits_2.float())
         occ_p2 = (
@@ -2157,7 +2504,14 @@ def _eval_roi_zoom_batch(
     use_v2_tiers: bool = False,
     use_v2_chunk2_anchor: bool = False,
     c1_cache: dict[Any, tuple[torch.Tensor, torch.Tensor | None]] | None = None,
+    orig_c1_cache: dict[Any, tuple[torch.Tensor, torch.Tensor | None]] | None = None,
     tta_hflip: bool = False,
+    tta_batch_2x: bool = False,
+    tta_max_batch: int = 8,
+    tta_fusion: str = "prob_mean",
+    tta_clamp: float = 5.0,
+    tta_conf_beta: float = 2.0,
+    guard4_iou_thresh: float = 0.0,
 ) -> Any:
     """Training-free strictly-causal tiny-object `ROI-Zoom` / `ROI-Zoom-v2` eval pass (`#644` §1.2, `#722` Pillar 1).
 
@@ -2335,19 +2689,69 @@ def _eval_roi_zoom_batch(
         return (base_mask_logits, base_occ_logits) if return_occ else base_mask_logits
 
     if c1_miss_b:
-        fr_c1 = torch.stack(c1_miss_frames_list, dim=0).contiguous()  # (K_miss, t_split+1, 3, H, W)
-        pm_c1 = torch.stack(c1_miss_prompt_list, dim=0).contiguous()  # (K_miss, 1, H, W)
-        logits_c1, occ_c1, _, _ = _eval_model_forward_tta(
-            eval_model, fr_c1, pm_c1, amp_ctx_factory, tta_hflip=tta_hflip
-        )
-        for k_idx, b in enumerate(c1_miss_b):
-            res_pair = (
-                logits_c1[k_idx].detach(),
-                occ_c1[k_idx].detach() if occ_c1 is not None else None,
+        # Gen 9 (`#808` §5.2): Split Chunk-1 misses into those with warm `orig_c1_cache` (50% fewer calls!) vs cold misses
+        orig_hit_pos: list[int] = []
+        cold_pos: list[int] = []
+        for idx_m, b in enumerate(c1_miss_b):
+            if tta_hflip and orig_c1_cache is not None and (b, c1_boxes[b]) in orig_c1_cache:
+                orig_hit_pos.append(idx_m)
+            else:
+                cold_pos.append(idx_m)
+        if orig_hit_pos:
+            fr_oh = torch.stack([c1_miss_frames_list[p] for p in orig_hit_pos], dim=0).contiguous()
+            pm_oh = torch.stack([c1_miss_prompt_list[p] for p in orig_hit_pos], dim=0).contiguous()
+            assert orig_c1_cache is not None
+            orig_z_list = [orig_c1_cache[(c1_miss_b[p], c1_boxes[c1_miss_b[p]])][0] for p in orig_hit_pos]
+            orig_o_list = [orig_c1_cache[(c1_miss_b[p], c1_boxes[c1_miss_b[p]])][1] for p in orig_hit_pos]
+            orig_z_t = torch.stack(orig_z_list, dim=0)
+            orig_o_t = torch.stack(orig_o_list, dim=0) if all(o is not None for o in orig_o_list) else None
+            logits_oh, occ_oh, _, _ = _eval_model_forward_tta(
+                eval_model,
+                fr_oh,
+                pm_oh,
+                amp_ctx_factory,
+                tta_hflip=True,
+                batch_2x=tta_batch_2x,
+                max_batch=tta_max_batch,
+                fusion_mode=tta_fusion,
+                clamp_val=tta_clamp,
+                conf_beta=tta_conf_beta,
+                orig_out=(orig_z_t, orig_o_t),
             )
-            c1_results[b] = res_pair
-            if c1_cache is not None:
-                c1_cache[(b, c1_boxes[b], "tta_hflip") if tta_hflip else (b, c1_boxes[b])] = res_pair
+            debug_info["c1_cache_hits"] = int(debug_info["c1_cache_hits"]) + len(orig_hit_pos)
+            for k_idx, p in enumerate(orig_hit_pos):
+                b = c1_miss_b[p]
+                res_pair = (
+                    logits_oh[k_idx].detach(),
+                    occ_oh[k_idx].detach() if occ_oh is not None else None,
+                )
+                c1_results[b] = res_pair
+                if c1_cache is not None:
+                    c1_cache[(b, c1_boxes[b], "tta_hflip")] = res_pair
+        if cold_pos:
+            fr_c1 = torch.stack([c1_miss_frames_list[p] for p in cold_pos], dim=0).contiguous()
+            pm_c1 = torch.stack([c1_miss_prompt_list[p] for p in cold_pos], dim=0).contiguous()
+            logits_c1, occ_c1, _, _ = _eval_model_forward_tta(
+                eval_model,
+                fr_c1,
+                pm_c1,
+                amp_ctx_factory,
+                tta_hflip=tta_hflip,
+                batch_2x=tta_batch_2x,
+                max_batch=tta_max_batch,
+                fusion_mode=tta_fusion,
+                clamp_val=tta_clamp,
+                conf_beta=tta_conf_beta,
+            )
+            for k_idx, p in enumerate(cold_pos):
+                b = c1_miss_b[p]
+                res_pair = (
+                    logits_c1[k_idx].detach(),
+                    occ_c1[k_idx].detach() if occ_c1 is not None else None,
+                )
+                c1_results[b] = res_pair
+                if c1_cache is not None:
+                    c1_cache[(b, c1_boxes[b], "tta_hflip") if tta_hflip else (b, c1_boxes[b])] = res_pair
 
     for b in c1_valid_b:
         b_logits_c1, b_occ_c1 = c1_results[b]
@@ -2457,7 +2861,16 @@ def _eval_roi_zoom_batch(
             fr_c2 = torch.stack(c2_frames_list, dim=0).contiguous()
             pm_c2 = torch.stack(c2_prompt_list, dim=0).contiguous()
             logits_c2, occ_c2, _, _ = _eval_model_forward_tta(
-                eval_model, fr_c2, pm_c2, amp_ctx_factory, tta_hflip=tta_hflip
+                eval_model,
+                fr_c2,
+                pm_c2,
+                amp_ctx_factory,
+                tta_hflip=tta_hflip,
+                batch_2x=tta_batch_2x,
+                max_batch=tta_max_batch,
+                fusion_mode=tta_fusion,
+                clamp_val=tta_clamp,
+                conf_beta=tta_conf_beta,
             )
 
             for k_idx, b in enumerate(c2_valid_b):
@@ -2476,6 +2889,267 @@ def _eval_roi_zoom_batch(
                         alpha_override=c1_alpha[b],
                     ):
                         debug_info["accepted"][b].append(t)
+
+    if return_debug:
+        return (out_logits, out_occ, debug_info)
+    return (out_logits, out_occ) if return_occ else out_logits
+
+
+@torch.inference_mode()
+def _eval_roi_zoom_v3_batch(
+    eval_model: nn.Module,
+    frames: torch.Tensor,
+    prompt: torch.Tensor,
+    base_mask_logits: torch.Tensor,
+    base_occ_logits: torch.Tensor | None,
+    amp_ctx_factory: Callable[[], Any],
+    *,
+    area_thresh: float | None = None,
+    smooth_area_thresh: float = 0.005,
+    jump_area_thresh: float = 0.010,
+    smooth_u_thresh: float = 0.55,
+    c_adj: torch.Tensor | None = None,
+    ultra_area_thresh: float = 0.0020,
+    mid_area_thresh: float = 0.0050,
+    border_reject_frac: float = 0.35,
+    feather_px: int = 8,
+    tta_hflip: bool = False,
+    tta_batch_2x: bool = True,
+    tta_max_batch: int = 8,
+    tta_fusion: str = "conf_clamped",
+    tta_clamp: float = 5.0,
+    tta_conf_beta: float = 2.0,
+    guard4_iou_thresh: float = 0.20,
+    return_occ: bool = True,
+    return_debug: bool = False,
+) -> Any:
+    """Gen 9 Eval-v3 (`#813` §3 + `#853`): Strictly-Causal Pass-1-Tracked `ROI-Zoom-v3`.
+
+    Keeps `a0 < 0.005` on smooth steps (`u >= 0.55`), widening to `a0 < 0.010` strictly on
+    cut/jump steps (`u < 0.55`), preserving 100% strict causality (frame `t`'s crop box & paste
+    gate depend ONLY on `t=0` GT prompt, adjacent-frame `(t-1, t)` correlation, & Pass-1 at `<= t`).
+    """
+    B, T, _, H, W = base_mask_logits.shape
+    debug_info: dict[str, Any] = {
+        "boxes": {},
+        "snapped": {},
+        "accepted": {},
+        "guard4_halved": 0,
+        "guard5_rejected": 0,
+    }
+    if B == 0 or T < 2:
+        if return_debug:
+            return (base_mask_logits, base_occ_logits, debug_info)
+        return (base_mask_logits, base_occ_logits) if return_occ else base_mask_logits
+
+    eff_jump_thresh = float(jump_area_thresh if area_thresh is None else area_thresh)
+    eff_smooth_thresh = min(float(smooth_area_thresh), eff_jump_thresh)
+    c_adj_eff = c_adj if c_adj is not None else _compute_causal_adj_frame_corr(frames)
+    u_bt = ((c_adj_eff.float() - 0.55) / 0.35).clamp(0.0, 1.0)
+    u_bt_cpu = u_bt.detach().cpu()
+
+    prompt_4d = prompt if prompt.ndim == 4 else prompt.unsqueeze(1)
+    p0_bool = prompt_4d[:, 0] > 0.5  # (B, H, W)
+    area_px = p0_bool.sum(dim=(-2, -1)).float()
+    area_frac = area_px / float(max(1, H * W))
+    has_jump_clip = (u_bt[:, 1:] < float(smooth_u_thresh)).any(dim=1)
+    active_mask = (area_px >= 1.0) & (
+        (area_frac < eff_smooth_thresh) | ((area_frac < eff_jump_thresh) & has_jump_clip)
+    )
+    active_indices: list[int] = [int(i) for i in active_mask.nonzero(as_tuple=False).flatten().cpu().tolist()]
+    if not active_indices:
+        if return_debug:
+            return (base_mask_logits, base_occ_logits, debug_info)
+        return (base_mask_logits, base_occ_logits) if return_occ else base_mask_logits
+
+    out_logits = base_mask_logits.clone()
+    out_occ = base_occ_logits.clone() if (return_occ and base_occ_logits is not None) else None
+
+    def _occ_p_scalar(occ_t: torch.Tensor | None, b_idx: int, t_idx: int) -> float:
+        if occ_t is None:
+            return 1.0
+        return float(torch.sigmoid(occ_t[b_idx, t_idx].float().reshape(())).item())
+
+    valid_b: list[int] = []
+    tube_frames_list: list[torch.Tensor] = []
+    tube_prompts_list: list[torch.Tensor] = []
+    boxes_by_b: dict[int, list[tuple[int, int, int, int]]] = {}
+    snapped_by_b: dict[int, list[bool]] = {}
+    alpha_by_b: dict[int, float] = {}
+    af_by_b: dict[int, float] = {}
+
+    for b in active_indices:
+        bb0 = _mask_bbox_and_center(p0_bool[b])
+        if bb0 is None:
+            continue
+        by0, by1, bx0, bx1, cy0, cx0 = bb0
+        af = float(area_frac[b].item())
+        af_by_b[b] = af
+        if af < float(ultra_area_thresh):
+            base_s, alpha_b = 192, 0.85
+        elif af < float(mid_area_thresh):
+            base_s, alpha_b = 256, 0.85
+        else:
+            base_s, alpha_b = 320, 0.70
+        box0 = _compute_roi_crop_box(cy0, cx0, by1 - by0 + 1, bx1 - bx0 + 1, base_s, H, W)
+        last_box = box0
+        b_boxes: list[tuple[int, int, int, int]] = [box0]
+        b_snapped: list[bool] = [False]
+
+        # Strictly-causal per-frame box tracking from Pass-1 outputs at <= t (0 future peeking!)
+        for t in range(1, T):
+            occ_p = _occ_p_scalar(base_occ_logits, b, t)
+            pm_t = torch.sigmoid(base_mask_logits[b, t, 0].float())
+            peak_t = float(pm_t.amax().item())
+            if occ_p >= 0.35 and peak_t >= 0.30:
+                cand_bb = _mask_bbox_and_center(pm_t >= 0.30)
+                if cand_bb is not None:
+                    ty0, ty1, tx0, tx1, tcy, tcx = cand_bb
+                    lcy = 0.5 * float(last_box[0] + last_box[1])
+                    lcx = 0.5 * float(last_box[2] + last_box[3])
+                    dist = math.hypot(tcy - lcy, tcx - lcx)
+                    if dist > 0.25 * float(base_s):
+                        new_box = _compute_roi_crop_box(tcy, tcx, ty1 - ty0 + 1, tx1 - tx0 + 1, base_s, H, W)
+                        last_box = new_box
+                        b_boxes.append(new_box)
+                        b_snapped.append(True)
+                    else:
+                        b_boxes.append(last_box)
+                        b_snapped.append(False)
+                else:
+                    b_boxes.append(last_box)
+                    b_snapped.append(False)
+            else:
+                # Uncertain/occluded: widen search box 1.25x around last_box center (capped 384)
+                lcy = 0.5 * float(last_box[0] + last_box[1])
+                lcx = 0.5 * float(last_box[2] + last_box[3])
+                cur_s = last_box[1] - last_box[0]
+                exp_s = min(min(384, int(H), int(W)), int(math.ceil((1.25 * float(cur_s)) / 16.0) * 16))
+                exp_box = _compute_roi_crop_box(lcy, lcx, 1, 1, exp_s, H, W)
+                b_boxes.append(exp_box)
+                b_snapped.append(False)
+
+        # Build single T-frame zoomed tube for clip b
+        fr_t_list: list[torch.Tensor] = []
+        for t in range(T):
+            y0, y1, x0, x1 = b_boxes[t]
+            fc = frames[b, t : t + 1, :, y0:y1, x0:x1]
+            fu = F.interpolate(fc.float(), size=(H, W), mode="bilinear", align_corners=False).to(dtype=frames.dtype)
+            fr_t_list.append(fu[0])
+        y0_0, y1_0, x0_0, x1_0 = box0
+        pm_up = _upsample_prompt_crop(prompt_4d[b : b + 1, :, y0_0:y1_0, x0_0:x1_0], (H, W)).to(dtype=frames.dtype)
+
+        valid_b.append(b)
+        tube_frames_list.append(torch.stack(fr_t_list, dim=0))
+        tube_prompts_list.append(pm_up)
+        boxes_by_b[b] = b_boxes
+        snapped_by_b[b] = b_snapped
+        alpha_by_b[b] = alpha_b
+        debug_info["boxes"][b] = b_boxes
+        debug_info["snapped"][b] = b_snapped
+
+    if not valid_b:
+        if return_debug:
+            return (base_mask_logits, base_occ_logits, debug_info)
+        return (base_mask_logits, base_occ_logits) if return_occ else base_mask_logits
+
+    fr_tube = torch.stack(tube_frames_list, dim=0).contiguous()  # (K, T, 3, H, W)
+    pm_tube = torch.stack(tube_prompts_list, dim=0).contiguous()  # (K, 1, H, W)
+    logits_tube, occ_tube, z1_tube, _, z2_unflip_tube = _eval_model_forward_tta(
+        eval_model,
+        fr_tube,
+        pm_tube,
+        amp_ctx_factory,
+        tta_hflip=tta_hflip,
+        batch_2x=tta_batch_2x,
+        max_batch=tta_max_batch,
+        fusion_mode=tta_fusion,
+        clamp_val=tta_clamp,
+        conf_beta=tta_conf_beta,
+        return_flip=True,
+    )
+
+    for k_idx, b in enumerate(valid_b):
+        acc_frames: list[int] = []
+        b_boxes = boxes_by_b[b]
+        b_snapped = snapped_by_b[b]
+        alpha_b = alpha_by_b[b]
+        af_b = af_by_b[b]
+        for t in range(1, T):
+            # Strictly-causal per-frame smooth vs jump area gate (`#853`: 0.005 smooth / 0.010 jump)
+            u_bt_val = float(u_bt_cpu[b, t].item())
+            frame_a0_thresh = eff_smooth_thresh if u_bt_val >= float(smooth_u_thresh) else eff_jump_thresh
+            if af_b >= frame_a0_thresh:
+                continue
+            y0, y1, x0, x1 = b_boxes[t]
+            sh, sw = y1 - y0, x1 - x0
+            roi_crop = F.interpolate(
+                logits_tube[k_idx : k_idx + 1, t].float(), size=(sh, sw), mode="bilinear", align_corners=False
+            )[0, 0]
+            roi_bin = roi_crop > 0.0
+            roi_area = float(roi_bin.sum().item())
+
+            # Guard 1: interior crop border-touch reject (>35%)
+            if roi_area > 0.0:
+                bw_strip = min(2, sh, sw)
+                bmask = torch.zeros((sh, sw), device=roi_bin.device, dtype=torch.bool)
+                if y0 > 0:
+                    bmask[:bw_strip, :] = True
+                if y1 < H:
+                    bmask[sh - bw_strip :, :] = True
+                if x0 > 0:
+                    bmask[:, :bw_strip] = True
+                if x1 < W:
+                    bmask[:, sw - bw_strip :] = True
+                if bool(bmask.any().item()):
+                    border_fg = float((roi_bin & bmask).sum().item())
+                    if (border_fg / roi_area) > float(border_reject_frac):
+                        continue
+
+            # Guard 2: Pass-1 full-frame confidently tracks target OUTSIDE box
+            base_bin = base_mask_logits[b, t, 0] > 0.0
+            base_total = float(base_bin.sum().item())
+            base_inside = float(base_bin[y0:y1, x0:x1].sum().item())
+            if base_total >= 16.0 and (base_inside / base_total) < 0.25:
+                continue
+
+            # Guard 3: false-occlusion guard
+            base_occ_p = _occ_p_scalar(base_occ_logits, b, t)
+            if base_occ_p >= 0.65 and base_inside >= 4.0 and roi_area == 0.0:
+                continue
+
+            # Guard 5: snapped-tube central-70% FG consistency (`#813` §3.4)
+            if b_snapped[t] and roi_area > 0.0:
+                cy_lo, cy_hi = int(round(0.15 * sh)), int(round(0.85 * sh))
+                cx_lo, cx_hi = int(round(0.15 * sw)), int(round(0.85 * sw))
+                if cy_hi > cy_lo and cx_hi > cx_lo:
+                    center_fg = float(roi_bin[cy_lo:cy_hi, cx_lo:cx_hi].sum().item())
+                    if (center_fg / roi_area) < 0.50:
+                        debug_info["guard5_rejected"] = int(debug_info["guard5_rejected"]) + 1
+                        continue
+
+            eff_alpha = float(alpha_b)
+            # Guard 4: H-Flip crop agreement (`#808` §5.2 & `#813` §3.4)
+            if tta_hflip and float(guard4_iou_thresh) > 0.0:
+                b1_c = z1_tube[k_idx, t, 0] > 0.0
+                b2_c = z2_unflip_tube[k_idx, t, 0] > 0.0
+                inter_c = float((b1_c & b2_c).sum().item())
+                union_c = float((b1_c | b2_c).sum().item())
+                if union_c > 0.0 and (inter_c / union_c) < float(guard4_iou_thresh):
+                    eff_alpha *= 0.5
+                    debug_info["guard4_halved"] = int(debug_info["guard4_halved"]) + 1
+
+            w2d = _make_cosine_feather_2d(y0, y1, x0, x1, H, W, feather_px, frames.device)
+            eff_w = eff_alpha * w2d
+            base_crop = base_mask_logits[b, t, 0, y0:y1, x0:x1].float()
+            out_logits[b, t, 0, y0:y1, x0:x1] = ((1.0 - eff_w) * base_crop + eff_w * roi_crop).to(dtype=out_logits.dtype)
+            if out_occ is not None and occ_tube is not None and base_occ_logits is not None:
+                w_occ = 0.5 * eff_alpha
+                roi_occ_v = float(occ_tube[k_idx, t].float().reshape(()).item())
+                b_occ_f = base_occ_logits[b, t].float()
+                out_occ[b, t] = ((1.0 - w_occ) * b_occ_f + w_occ * roi_occ_v).to(dtype=out_occ.dtype)
+            acc_frames.append(t)
+        debug_info["accepted"][b] = acc_frames
 
     if return_debug:
         return (out_logits, out_occ, debug_info)
@@ -2512,6 +3186,17 @@ def evaluate_vos_validation(
     composed_s2l_min_area: float = 256.0,
     eval_tta_hflip: bool = False,
     eval_tta_hflip_mode: str = "base",
+    eval_v3: bool = False,
+    eval_tta_fusion: str = "prob_mean",
+    eval_tta_clamp: float = 5.0,
+    eval_tta_conf_beta: float = 2.0,
+    eval_tta_batch_2x: bool = False,
+    eval_tta_max_batch: int = 8,
+    eval_roi_guard4_iou_thresh: float = 0.20,
+    eval_multiscale_640: bool = False,
+    eval_ms640_weight: float = 0.65,
+    eval_ms640_max_batch: int = 4,
+    eval_slim_best: bool = False,
 ) -> dict[str, Any]:
     """Bit-exact `3.5-4.5x` fast Dual-Val (`#563` Pillars 1A-1F) + Composed `SAM2Long + Knee-HMM-Bayes` (`#582`).
 
@@ -2585,6 +3270,38 @@ def evaluate_vos_validation(
     acc_tta_comp_hmm: dict[float, VOSMetricAccumulator] = {
         g: VOSMetricAccumulator(dataset_names, threshold=threshold) for g in tta_comp_hmm_gammas
     }
+    # Gen 9 Eval-v3 (`#808` §5 + `#813` §2-3): strictly separate keys, 0 mutation of legacy metrics!
+    v3_gammas = list(hmm_gammas) if (eval_v3 and hmm_gammas) else ([0.25, 0.35, 0.50] if eval_v3 else [])
+    acc_v3_hmm: dict[float, VOSMetricAccumulator] = {
+        g: VOSMetricAccumulator(dataset_names, threshold=threshold) for g in v3_gammas
+    }
+    acc_v3_roi = VOSMetricAccumulator(dataset_names, threshold=threshold) if eval_v3 else None
+    acc_v3_comp = VOSMetricAccumulator(dataset_names, threshold=threshold) if eval_v3 else None
+    acc_v3_comp_hmm: dict[float, VOSMetricAccumulator] = {
+        g: VOSMetricAccumulator(dataset_names, threshold=threshold) for g in v3_gammas
+    }
+    acc_v3_tta = VOSMetricAccumulator(dataset_names, threshold=threshold) if (eval_v3 and eval_tta_hflip) else None
+    acc_v3_tta_hmm: dict[float, VOSMetricAccumulator] = {
+        g: VOSMetricAccumulator(dataset_names, threshold=threshold) for g in (v3_gammas if (eval_v3 and eval_tta_hflip) else [])
+    }
+    acc_v3_tta_comp = VOSMetricAccumulator(dataset_names, threshold=threshold) if (eval_v3 and eval_tta_hflip) else None
+    acc_v3_tta_comp_hmm: dict[float, VOSMetricAccumulator] = {
+        g: VOSMetricAccumulator(dataset_names, threshold=threshold) for g in (v3_gammas if (eval_v3 and eval_tta_hflip) else [])
+    }
+    acc_ms640_tta = VOSMetricAccumulator(dataset_names, threshold=threshold) if eval_multiscale_640 else None
+    acc_ms640_comp = VOSMetricAccumulator(dataset_names, threshold=threshold) if eval_multiscale_640 else None
+    ms640_gammas = list(v3_gammas) if (eval_multiscale_640 and v3_gammas) else ([0.25, 0.35, 0.50] if eval_multiscale_640 else [])
+    acc_ms640_comp_hmm: dict[float, VOSMetricAccumulator] = {
+        g: VOSMetricAccumulator(dataset_names, threshold=threshold) for g in ms640_gammas
+    }
+    acc_ms640_comp_std_hmm: dict[float, VOSMetricAccumulator] = {
+        g: VOSMetricAccumulator(dataset_names, threshold=threshold) for g in ms640_gammas
+    }
+    v3_tta_fusion_l = (
+        str(eval_tta_fusion or "conf_clamped").strip().lower()
+        if eval_v3 and str(eval_tta_fusion or "").strip().lower() == "prob_mean"
+        else str(eval_tta_fusion or "prob_mean").strip().lower()
+    )
     loss_sum = torch.zeros(1, device=ctx.device, dtype=torch.float64)
     n_batches = 0
 
@@ -2620,10 +3337,49 @@ def evaluate_vos_validation(
                     else batch.dataset_ids
                 )
 
-                with amp_ctx_factory():
-                    out = eval_model(frames, prompt, return_aux=False)
-                    mask_logits = out["mask_logits"]
-                    occ_logits = out.get("occ_logits")
+                # Gen 8B/9 (`#763` §1 & `#808` §5): Pass-1 + optional H-Flip Pass-2 (val_loss & all legacy keys unmutated!)
+                z2_f_raw: torch.Tensor | None = None
+                o2_f_raw: torch.Tensor | None = None
+                if eval_tta_hflip and eval_tta_batch_2x:
+                    B_p1 = int(frames.shape[0])
+                    mb_p1 = max(1, int(eval_tta_max_batch))
+                    z1_l: list[torch.Tensor] = []
+                    z2_l: list[torch.Tensor] = []
+                    o1_l: list[torch.Tensor] = []
+                    o2_l: list[torch.Tensor] = []
+                    has_o_p1 = True
+                    for i0 in range(0, B_p1, mb_p1):
+                        i1 = min(B_p1, i0 + mb_p1)
+                        k = i1 - i0
+                        fr_s = frames[i0:i1]
+                        pm_s = prompt[i0:i1]
+                        fr_c = torch.cat([fr_s, torch.flip(fr_s, dims=(-1,))], dim=0).contiguous()
+                        pm_c = torch.cat([pm_s, torch.flip(pm_s, dims=(-1,))], dim=0).contiguous()
+                        with amp_ctx_factory():
+                            oc_p1 = eval_model(fr_c, pm_c, return_aux=False)
+                        zc_p1 = oc_p1["mask_logits"]
+                        ot_p1 = oc_p1.get("occ_logits")
+                        z1_l.append(zc_p1[:k])
+                        z2_l.append(zc_p1[k:])
+                        if ot_p1 is None:
+                            has_o_p1 = False
+                        else:
+                            o1_l.append(ot_p1[:k])
+                            o2_l.append(ot_p1[k:])
+                        del fr_c, pm_c, oc_p1
+                    mask_logits = z1_l[0] if len(z1_l) == 1 else torch.cat(z1_l, dim=0)
+                    z2_f_raw = z2_l[0] if len(z2_l) == 1 else torch.cat(z2_l, dim=0)
+                    if has_o_p1 and o1_l:
+                        occ_logits = o1_l[0] if len(o1_l) == 1 else torch.cat(o1_l, dim=0)
+                        o2_f_raw = o2_l[0] if len(o2_l) == 1 else torch.cat(o2_l, dim=0)
+                    else:
+                        occ_logits = None
+                        o2_f_raw = None
+                else:
+                    with amp_ctx_factory():
+                        out = eval_model(frames, prompt, return_aux=False)
+                        mask_logits = out["mask_logits"]
+                        occ_logits = out.get("occ_logits")
 
                 loss, _ = criterion(
                     mask_logits,
@@ -2640,27 +3396,51 @@ def evaluate_vos_validation(
                 if mask_logits.shape[1] <= 1 or mask_logits.shape[0] == 0:
                     continue
 
-                # Gen 8B (`#763` §1): 1 flipped Pass-2 forward (val_loss & all legacy keys strictly unmutated!)
+                # Gen 8B (`#763` §1) + Gen 9 Eval-v3 (`#808` §5.3): H-Flip TTA logits (zero extra Pass-2 forward!)
                 z_tta: torch.Tensor | None = None
                 o_tta: torch.Tensor | None = None
+                z_tta_v3: torch.Tensor | None = None
+                o_tta_v3: torch.Tensor | None = None
                 if eval_tta_hflip:
-                    frames_f = torch.flip(frames, dims=(-1,)).contiguous()
-                    prompt_f = torch.flip(prompt, dims=(-1,)).contiguous()
-                    with amp_ctx_factory():
-                        out_f = eval_model(frames_f, prompt_f, return_aux=False)
-                    z2_f = out_f["mask_logits"]
-                    o2_f = out_f.get("occ_logits")
-                    del frames_f, prompt_f, out_f
-                    z_tta = _combine_binary_hflip_tta(mask_logits, z2_f, spatial_unflip=True).to(
-                        dtype=mask_logits.dtype
-                    )
+                    if z2_f_raw is None:
+                        frames_f = torch.flip(frames, dims=(-1,)).contiguous()
+                        prompt_f = torch.flip(prompt, dims=(-1,)).contiguous()
+                        with amp_ctx_factory():
+                            out_f = eval_model(frames_f, prompt_f, return_aux=False)
+                        z2_f_raw = out_f["mask_logits"]
+                        o2_f_raw = out_f.get("occ_logits")
+                        del frames_f, prompt_f, out_f
+                    z_tta = _combine_binary_hflip_tta(
+                        mask_logits, z2_f_raw, spatial_unflip=True, fusion_mode="prob_mean"
+                    ).to(dtype=mask_logits.dtype)
                     o_tta = (
-                        _combine_binary_hflip_tta(occ_logits, o2_f, spatial_unflip=False).to(
-                            dtype=occ_logits.dtype
-                        )
-                        if (occ_logits is not None and o2_f is not None)
+                        _combine_binary_hflip_tta(
+                            occ_logits, o2_f_raw, spatial_unflip=False, fusion_mode="prob_mean"
+                        ).to(dtype=occ_logits.dtype)
+                        if (occ_logits is not None and o2_f_raw is not None)
                         else occ_logits
                     )
+                    if eval_v3:
+                        z_tta_v3 = _combine_binary_hflip_tta(
+                            mask_logits,
+                            z2_f_raw,
+                            spatial_unflip=True,
+                            fusion_mode=v3_tta_fusion_l,
+                            clamp_val=eval_tta_clamp,
+                            conf_beta=eval_tta_conf_beta,
+                        ).to(dtype=mask_logits.dtype)
+                        o_tta_v3 = (
+                            _combine_binary_hflip_tta(
+                                occ_logits,
+                                o2_f_raw,
+                                spatial_unflip=False,
+                                fusion_mode=v3_tta_fusion_l,
+                                clamp_val=eval_tta_clamp,
+                                conf_beta=eval_tta_conf_beta,
+                            ).to(dtype=occ_logits.dtype)
+                            if (occ_logits is not None and o2_f_raw is not None)
+                            else occ_logits
+                        )
 
                 # --- Bit-exact fast GPU path (Pillars 1A + 1B + 1C + 1D) ---
                 if mask_logits.is_cuda:
@@ -3033,6 +3813,8 @@ def evaluate_vos_validation(
                                 amp_ctx_factory,
                                 return_occ=True,
                                 tta_hflip=tta_inner,
+                                tta_batch_2x=eval_tta_batch_2x,
+                                tta_max_batch=eval_tta_max_batch,
                             )
                             assert isinstance(tta_s2l_out, tuple)
                             tta_s2l_logits, tta_s2l_occ = tta_s2l_out
@@ -3062,7 +3844,10 @@ def evaluate_vos_validation(
                                 use_v2_tiers=True,
                                 use_v2_chunk2_anchor=True,
                                 c1_cache=tta_rz_c1_cache,
+                                orig_c1_cache=rz_c1_cache,
                                 tta_hflip=tta_inner,
+                                tta_batch_2x=eval_tta_batch_2x,
+                                tta_max_batch=eval_tta_max_batch,
                             )
                             tta_comp_logits, tta_comp_occ = tta_comp_out
                             tta_comp_occ_vis: torch.Tensor | None = None
@@ -3113,6 +3898,338 @@ def evaluate_vos_validation(
                                     packed_accs.append(acc_tch)
                                     packed_preds.append(pb_tch)
                                     packed_occ_vis.append(tta_comp_occ_vis)
+
+                    # 8. Gen 9 Eval-v3 (`#808` §5 + `#813` §2-3): Strictly-Causal Adaptive HMM-Bayes-v2 + ROI-Zoom-v3 + MS-640
+                    c_adj_v3: torch.Tensor | None = None
+                    if eval_v3 or eval_multiscale_640:
+                        c_adj_v3 = _compute_causal_adj_frame_corr(frames)
+                    if eval_v3 and c_adj_v3 is not None:
+                        # 8a. Pass-1 Adaptive Forward-Only HMM-Bayes-v2
+                        if acc_v3_hmm:
+                            p_hmm_v2 = (
+                                _hmm_filter_occ_adaptive(occ_logits, c_adj_v3, pin_t0_visible=True)
+                                if occ_logits is not None
+                                else None
+                            )
+                            for g_val, acc_vh in acc_v3_hmm.items():
+                                pb_vh = (
+                                    _apply_hmm_bayes_v2_gate(
+                                        mask_logits, p_hmm_v2, c_adj_v3, gamma=g_val, threshold=threshold
+                                    )[:, 1:, 0]
+                                    if p_hmm_v2 is not None
+                                    else pred_raw_b
+                                )
+                                packed_accs.append(acc_vh)
+                                packed_preds.append(pb_vh)
+                                packed_occ_vis.append(occ_vis_t)
+
+                        # 8b. Pass-1 ROI-Zoom-v3 (0.005 smooth / 0.010 jump, single T-frame zoomed tube)
+                        if acc_v3_roi is not None:
+                            v3_rz_logits, v3_rz_occ = _eval_roi_zoom_v3_batch(
+                                eval_model,
+                                frames,
+                                prompt,
+                                mask_logits,
+                                occ_logits,
+                                amp_ctx_factory,
+                                c_adj=c_adj_v3,
+                                tta_hflip=False,
+                                guard4_iou_thresh=eval_roi_guard4_iou_thresh,
+                                return_occ=True,
+                            )
+                            v3_rz_ov = (
+                                ((v3_rz_occ[:, :, 0] if v3_rz_occ.ndim == 3 else v3_rz_occ)[:, 1:] > 0.0)
+                                if v3_rz_occ is not None
+                                else occ_vis_t
+                            )
+                            packed_accs.append(acc_v3_roi)
+                            packed_preds.append(v3_rz_logits[:, 1:, 0] > logit_th)
+                            packed_occ_vis.append(v3_rz_ov)
+
+                        # 8c. Composed S2L-v2 -> ROI-Zoom-v3 -> HMM-Bayes-v2
+                        if acc_v3_comp is not None:
+                            if s2l_logits_cached is None:
+                                s2l_v3_out = _eval_sam2long_batch(
+                                    eval_model, frames, mask_logits, occ_logits, amp_ctx_factory, return_occ=True
+                                )
+                                assert isinstance(s2l_v3_out, tuple)
+                                s2l_logits_cached, s2l_occ_cached = s2l_v3_out
+                            p0_v3 = prompt if prompt.ndim == 4 else prompt.unsqueeze(1)
+                            use_s2l_v3 = (p0_v3[:, 0] > 0.5).sum(dim=(-2, -1)).float() >= float(composed_s2l_min_area)
+                            v3_base_l = torch.where(use_s2l_v3.view(-1, 1, 1, 1, 1), s2l_logits_cached, mask_logits)
+                            if occ_logits is not None and s2l_occ_cached is not None:
+                                v3_base_o = torch.where(
+                                    use_s2l_v3.view(-1, *([1] * (occ_logits.ndim - 1))), s2l_occ_cached, occ_logits
+                                )
+                            else:
+                                v3_base_o = s2l_occ_cached if s2l_occ_cached is not None else occ_logits
+                            v3_comp_l, v3_comp_o = _eval_roi_zoom_v3_batch(
+                                eval_model,
+                                frames,
+                                prompt,
+                                v3_base_l,
+                                v3_base_o,
+                                amp_ctx_factory,
+                                c_adj=c_adj_v3,
+                                tta_hflip=False,
+                                guard4_iou_thresh=eval_roi_guard4_iou_thresh,
+                                return_occ=True,
+                            )
+                            eff_v3_co = v3_comp_o if v3_comp_o is not None else v3_base_o
+                            v3_co_ov = (
+                                ((eff_v3_co[:, :, 0] if eff_v3_co.ndim == 3 else eff_v3_co)[:, 1:] > 0.0)
+                                if eff_v3_co is not None
+                                else occ_vis_t
+                            )
+                            packed_accs.append(acc_v3_comp)
+                            packed_preds.append(v3_comp_l[:, 1:, 0] > logit_th)
+                            packed_occ_vis.append(v3_co_ov)
+                            if acc_v3_comp_hmm:
+                                p_hmm_v3c = (
+                                    _hmm_filter_occ_adaptive(eff_v3_co, c_adj_v3, pin_t0_visible=True)
+                                    if eff_v3_co is not None
+                                    else None
+                                )
+                                for g_val, acc_vch in acc_v3_comp_hmm.items():
+                                    pb_vch = (
+                                        _apply_hmm_bayes_v2_gate(
+                                            v3_comp_l, p_hmm_v3c, c_adj_v3, gamma=g_val, threshold=threshold
+                                        )[:, 1:, 0]
+                                        if p_hmm_v3c is not None
+                                        else (v3_comp_l[:, 1:, 0] > logit_th)
+                                    )
+                                    packed_accs.append(acc_vch)
+                                    packed_preds.append(pb_vch)
+                                    packed_occ_vis.append(v3_co_ov)
+
+                        # 8d. Eval-v3 Conf-Clamped TTA + Composed S2L-v2 -> ROI-Zoom-v3 (w/ Guard 4 & 5) -> HMM-Bayes-v2
+                        if acc_v3_tta is not None and z_tta_v3 is not None:
+                            v3_t_ov = (
+                                ((o_tta_v3[:, :, 0] if o_tta_v3.ndim == 3 else o_tta_v3)[:, 1:] > 0.0)
+                                if o_tta_v3 is not None
+                                else occ_vis_t
+                            )
+                            packed_accs.append(acc_v3_tta)
+                            packed_preds.append(z_tta_v3[:, 1:, 0] > logit_th)
+                            packed_occ_vis.append(v3_t_ov)
+                            if acc_v3_tta_hmm:
+                                p_hmm_v3t = (
+                                    _hmm_filter_occ_adaptive(o_tta_v3, c_adj_v3, pin_t0_visible=True)
+                                    if o_tta_v3 is not None
+                                    else None
+                                )
+                                for g_val, acc_vth in acc_v3_tta_hmm.items():
+                                    pb_vth = (
+                                        _apply_hmm_bayes_v2_gate(
+                                            z_tta_v3, p_hmm_v3t, c_adj_v3, gamma=g_val, threshold=threshold
+                                        )[:, 1:, 0]
+                                        if p_hmm_v3t is not None
+                                        else (z_tta_v3[:, 1:, 0] > logit_th)
+                                    )
+                                    packed_accs.append(acc_vth)
+                                    packed_preds.append(pb_vth)
+                                    packed_occ_vis.append(v3_t_ov)
+                            if acc_v3_tta_comp is not None:
+                                v3_inner_tta = tta_mode_l == "full"
+                                v3_ts2l_out = _eval_sam2long_batch(
+                                    eval_model,
+                                    frames,
+                                    z_tta_v3,
+                                    o_tta_v3,
+                                    amp_ctx_factory,
+                                    return_occ=True,
+                                    tta_hflip=v3_inner_tta,
+                                    tta_batch_2x=eval_tta_batch_2x,
+                                    tta_max_batch=eval_tta_max_batch,
+                                    tta_fusion=v3_tta_fusion_l,
+                                    tta_clamp=eval_tta_clamp,
+                                    tta_conf_beta=eval_tta_conf_beta,
+                                )
+                                assert isinstance(v3_ts2l_out, tuple)
+                                v3_ts2l_l, v3_ts2l_o = v3_ts2l_out
+                                p0_vt = prompt if prompt.ndim == 4 else prompt.unsqueeze(1)
+                                use_ts2l_vt = (p0_vt[:, 0] > 0.5).sum(dim=(-2, -1)).float() >= float(composed_s2l_min_area)
+                                vt_base_l = torch.where(use_ts2l_vt.view(-1, 1, 1, 1, 1), v3_ts2l_l, z_tta_v3)
+                                if o_tta_v3 is not None and v3_ts2l_o is not None:
+                                    vt_base_o = torch.where(
+                                        use_ts2l_vt.view(-1, *([1] * (o_tta_v3.ndim - 1))), v3_ts2l_o, o_tta_v3
+                                    )
+                                else:
+                                    vt_base_o = v3_ts2l_o if v3_ts2l_o is not None else o_tta_v3
+                                v3_tc_l, v3_tc_o = _eval_roi_zoom_v3_batch(
+                                    eval_model,
+                                    frames,
+                                    prompt,
+                                    vt_base_l,
+                                    vt_base_o,
+                                    amp_ctx_factory,
+                                    c_adj=c_adj_v3,
+                                    tta_hflip=v3_inner_tta,
+                                    tta_batch_2x=eval_tta_batch_2x,
+                                    tta_max_batch=eval_tta_max_batch,
+                                    tta_fusion=v3_tta_fusion_l,
+                                    tta_clamp=eval_tta_clamp,
+                                    tta_conf_beta=eval_tta_conf_beta,
+                                    guard4_iou_thresh=eval_roi_guard4_iou_thresh,
+                                    return_occ=True,
+                                )
+                                eff_v3_tco = v3_tc_o if v3_tc_o is not None else vt_base_o
+                                v3_tco_ov = (
+                                    ((eff_v3_tco[:, :, 0] if eff_v3_tco.ndim == 3 else eff_v3_tco)[:, 1:] > 0.0)
+                                    if eff_v3_tco is not None
+                                    else v3_t_ov
+                                )
+                                packed_accs.append(acc_v3_tta_comp)
+                                packed_preds.append(v3_tc_l[:, 1:, 0] > logit_th)
+                                packed_occ_vis.append(v3_tco_ov)
+                                if acc_v3_tta_comp_hmm:
+                                    p_hmm_v3tc = (
+                                        _hmm_filter_occ_adaptive(eff_v3_tco, c_adj_v3, pin_t0_visible=True)
+                                        if eff_v3_tco is not None
+                                        else None
+                                    )
+                                    for g_val, acc_vtch in acc_v3_tta_comp_hmm.items():
+                                        pb_vtch = (
+                                            _apply_hmm_bayes_v2_gate(
+                                                v3_tc_l, p_hmm_v3tc, c_adj_v3, gamma=g_val, threshold=threshold
+                                            )[:, 1:, 0]
+                                            if p_hmm_v3tc is not None
+                                            else (v3_tc_l[:, 1:, 0] > logit_th)
+                                        )
+                                        packed_accs.append(acc_vtch)
+                                        packed_preds.append(pb_vtch)
+                                        packed_occ_vis.append(v3_tco_ov)
+
+                    # 9. Gen 9 Opt-In Causal `512^2 + 640^2` Multi-Scale TTA (`#808` §5.4, strictly separate keys!)
+                    if eval_multiscale_640 and acc_ms640_tta is not None and c_adj_v3 is not None:
+                        B_ms, T_ms, C_ms, H_ms, W_ms = frames.shape
+                        ms_hw = 640 if max(H_ms, W_ms) >= 256 else int(round(max(H_ms, W_ms) * 1.25 / 16.0) * 16)
+                        ms_hw = max(ms_hw, max(H_ms, W_ms))
+                        fr_640 = F.interpolate(
+                            frames.reshape(B_ms * T_ms, C_ms, H_ms, W_ms).float(),
+                            size=(ms_hw, ms_hw),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).to(dtype=frames.dtype).reshape(B_ms, T_ms, C_ms, ms_hw, ms_hw)
+                        pm_4d_ms = prompt if prompt.ndim == 4 else prompt.unsqueeze(1)
+                        pm_640 = (
+                            F.interpolate(pm_4d_ms.float(), size=(ms_hw, ms_hw), mode="nearest") > 0.5
+                        ).to(dtype=prompt.dtype)
+                        z_640_raw, o_640_raw, _, _ = _eval_model_forward_tta(
+                            eval_model,
+                            fr_640,
+                            pm_640,
+                            amp_ctx_factory,
+                            tta_hflip=eval_tta_hflip,
+                            batch_2x=eval_tta_batch_2x,
+                            max_batch=eval_ms640_max_batch,
+                            fusion_mode=v3_tta_fusion_l if eval_v3 else "prob_mean",
+                            clamp_val=eval_tta_clamp,
+                            conf_beta=eval_tta_conf_beta,
+                        )
+                        del fr_640, pm_640
+                        z_640_dn = F.interpolate(
+                            z_640_raw.reshape(B_ms * T_ms, 1, ms_hw, ms_hw).float(),
+                            size=(H_ms, W_ms),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).reshape(B_ms, T_ms, 1, H_ms, W_ms)
+                        w_ms = max(0.0, min(1.0, float(eval_ms640_weight)))
+                        z_512_ref = z_tta_v3 if z_tta_v3 is not None else (z_tta if z_tta is not None else mask_logits)
+                        o_512_ref = o_tta_v3 if o_tta_v3 is not None else (o_tta if o_tta is not None else occ_logits)
+                        z_ms = ((1.0 - w_ms) * z_512_ref.float() + w_ms * z_640_dn).to(dtype=mask_logits.dtype)
+                        o_ms = (
+                            ((1.0 - w_ms) * o_512_ref.float() + w_ms * o_640_raw.float()).to(dtype=o_512_ref.dtype)
+                            if (o_512_ref is not None and o_640_raw is not None)
+                            else o_512_ref
+                        )
+                        ms_ov = (
+                            ((o_ms[:, :, 0] if o_ms.ndim == 3 else o_ms)[:, 1:] > 0.0)
+                            if o_ms is not None
+                            else occ_vis_t
+                        )
+                        packed_accs.append(acc_ms640_tta)
+                        packed_preds.append(z_ms[:, 1:, 0] > logit_th)
+                        packed_occ_vis.append(ms_ov)
+                        if acc_ms640_comp is not None:
+                            ms_c_l, ms_c_o = _eval_roi_zoom_v3_batch(
+                                eval_model,
+                                frames,
+                                prompt,
+                                z_ms,
+                                o_ms,
+                                amp_ctx_factory,
+                                c_adj=c_adj_v3,
+                                tta_hflip=(eval_tta_hflip and tta_mode_l == "full"),
+                                tta_batch_2x=eval_tta_batch_2x,
+                                tta_max_batch=eval_tta_max_batch,
+                                tta_fusion=v3_tta_fusion_l if eval_v3 else "prob_mean",
+                                tta_clamp=eval_tta_clamp,
+                                tta_conf_beta=eval_tta_conf_beta,
+                                guard4_iou_thresh=eval_roi_guard4_iou_thresh,
+                                return_occ=True,
+                            )
+                            eff_ms_o = ms_c_o if ms_c_o is not None else o_ms
+                            ms_co_ov = (
+                                ((eff_ms_o[:, :, 0] if eff_ms_o.ndim == 3 else eff_ms_o)[:, 1:] > 0.0)
+                                if eff_ms_o is not None
+                                else ms_ov
+                            )
+                            packed_accs.append(acc_ms640_comp)
+                            packed_preds.append(ms_c_l[:, 1:, 0] > logit_th)
+                            packed_occ_vis.append(ms_co_ov)
+                            if acc_ms640_comp_hmm:
+                                p_hmm_ms = (
+                                    _hmm_filter_occ_adaptive(eff_ms_o, c_adj_v3, pin_t0_visible=True)
+                                    if eff_ms_o is not None
+                                    else None
+                                )
+                                for g_val, acc_msh in acc_ms640_comp_hmm.items():
+                                    pb_msh = (
+                                        _apply_hmm_bayes_v2_gate(
+                                            ms_c_l, p_hmm_ms, c_adj_v3, gamma=g_val, threshold=threshold
+                                        )[:, 1:, 0]
+                                        if p_hmm_ms is not None
+                                        else (ms_c_l[:, 1:, 0] > logit_th)
+                                    )
+                                    packed_accs.append(acc_msh)
+                                    packed_preds.append(pb_msh)
+                                    packed_occ_vis.append(ms_co_ov)
+                            if acc_ms640_comp_std_hmm:
+                                eff_sv_ms = 0.85 if hmm_bayes_stay_vis is None else float(hmm_bayes_stay_vis)
+                                eff_sa_ms = 0.72 if hmm_bayes_stay_abs is None else float(hmm_bayes_stay_abs)
+                                eff_tau_ms = float(hmm_bayes_tau_vis) if float(hmm_bayes_tau_vis) < 1.0 else 0.70
+                                p_hmm_ms_std = (
+                                    _vos_metrics.hmm_smooth_occ_posterior(
+                                        eff_ms_o,
+                                        stay_prob=float(hmm_bayes_stay),
+                                        stay_vis=eff_sv_ms,
+                                        stay_abs=eff_sa_ms,
+                                        from_logits=True,
+                                        pin_t0_visible=True,
+                                    )
+                                    if eff_ms_o is not None
+                                    else None
+                                )
+                                for g_val, acc_msh_std in acc_ms640_comp_std_hmm.items():
+                                    if p_hmm_ms_std is not None:
+                                        ev_ms_s, fl_ms_s = _apply_hmm_bayesian_from_p_hmm(
+                                            ms_c_l,
+                                            p_hmm_ms_std,
+                                            g_val,
+                                            threshold=threshold,
+                                            tau_vis=eff_tau_ms,
+                                        )
+                                        pb_msh_s = (
+                                            ev_ms_s[:, 1:, 0]
+                                            if ev_ms_s.dtype == torch.bool
+                                            else ((ev_ms_s[:, 1:, 0] > logit_th) if fl_ms_s else (ev_ms_s[:, 1:, 0] > threshold))
+                                        )
+                                    else:
+                                        pb_msh_s = ms_c_l[:, 1:, 0] > logit_th
+                                    packed_accs.append(acc_msh_std)
+                                    packed_preds.append(pb_msh_s)
+                                    packed_occ_vis.append(ms_co_ov)
 
                     if packed_preds:
                         j_list, f_list, pany_list = compute_vos_frame_jf_packed_sweeps(
@@ -3430,7 +4547,10 @@ def evaluate_vos_validation(
                             use_v2_tiers=True,
                             use_v2_chunk2_anchor=True,
                             c1_cache=tta_rz_c1_cache_c,
+                            orig_c1_cache=rz_c1_cache_cpu,
                             tta_hflip=tta_inner_c,
+                            tta_batch_2x=eval_tta_batch_2x,
+                            tta_max_batch=eval_tta_max_batch,
                         )
                         tta_comp_logits_c, tta_comp_occ_c = tta_comp_out_c
                         eff_occ_tcomp_c = tta_comp_occ_c if tta_comp_occ_c is not None else tta_comp_base_occ_c
@@ -3466,6 +4586,261 @@ def evaluate_vos_validation(
                                     is_pad=batch.is_pad, from_logits=fl_tch,
                                 )
 
+                # CPU fallback for Gen 9 Eval-v3 & MS-640 (strictly separate keys!)
+                c_adj_cpu: torch.Tensor | None = None
+                if eval_v3 or eval_multiscale_640:
+                    c_adj_cpu = _compute_causal_adj_frame_corr(frames)
+                if eval_v3 and c_adj_cpu is not None:
+                    if acc_v3_hmm:
+                        p_hmm_v2_c = (
+                            _hmm_filter_occ_adaptive(occ_logits, c_adj_cpu, pin_t0_visible=True)
+                            if occ_logits is not None
+                            else None
+                        )
+                        for g_val, acc_vh in acc_v3_hmm.items():
+                            if p_hmm_v2_c is not None:
+                                pb_vh_c = _apply_hmm_bayes_v2_gate(
+                                    mask_logits, p_hmm_v2_c, c_adj_cpu, gamma=g_val, threshold=threshold
+                                ).float()
+                                acc_vh.update_batch(
+                                    pb_vh_c, targets, batch.dataset_ids,
+                                    valid_frame_mask=valid, occ_logits=occ_logits, is_pad=batch.is_pad, from_logits=False,
+                                )
+                            else:
+                                acc_vh.update_batch(
+                                    mask_logits, targets, batch.dataset_ids,
+                                    valid_frame_mask=valid, occ_logits=occ_logits, is_pad=batch.is_pad, from_logits=True,
+                                )
+                    if acc_v3_roi is not None:
+                        v3_rz_l_c, v3_rz_o_c = _eval_roi_zoom_v3_batch(
+                            eval_model, frames, prompt, mask_logits, occ_logits, amp_ctx_factory,
+                            c_adj=c_adj_cpu, tta_hflip=False, guard4_iou_thresh=eval_roi_guard4_iou_thresh, return_occ=True,
+                        )
+                        acc_v3_roi.update_batch(
+                            v3_rz_l_c, targets, batch.dataset_ids,
+                            valid_frame_mask=valid, occ_logits=v3_rz_o_c if v3_rz_o_c is not None else occ_logits,
+                            is_pad=batch.is_pad, from_logits=True,
+                        )
+                    if acc_v3_comp is not None:
+                        if s2l_logits_cpu is None:
+                            s2l_v3_c = _eval_sam2long_batch(
+                                eval_model, frames, mask_logits, occ_logits, amp_ctx_factory, return_occ=True
+                            )
+                            assert isinstance(s2l_v3_c, tuple)
+                            s2l_logits_cpu, s2l_occ_cpu = s2l_v3_c
+                        p0_v3c = prompt if prompt.ndim == 4 else prompt.unsqueeze(1)
+                        use_s2l_v3c = (p0_v3c[:, 0] > 0.5).sum(dim=(-2, -1)).float() >= float(composed_s2l_min_area)
+                        v3_bl_c = torch.where(use_s2l_v3c.view(-1, 1, 1, 1, 1), s2l_logits_cpu, mask_logits)
+                        if occ_logits is not None and s2l_occ_cpu is not None:
+                            v3_bo_c = torch.where(
+                                use_s2l_v3c.view(-1, *([1] * (occ_logits.ndim - 1))), s2l_occ_cpu, occ_logits
+                            )
+                        else:
+                            v3_bo_c = s2l_occ_cpu if s2l_occ_cpu is not None else occ_logits
+                        v3_cl_c, v3_co_c = _eval_roi_zoom_v3_batch(
+                            eval_model, frames, prompt, v3_bl_c, v3_bo_c, amp_ctx_factory,
+                            c_adj=c_adj_cpu, tta_hflip=False, guard4_iou_thresh=eval_roi_guard4_iou_thresh, return_occ=True,
+                        )
+                        eff_v3_co_c = v3_co_c if v3_co_c is not None else v3_bo_c
+                        acc_v3_comp.update_batch(
+                            v3_cl_c, targets, batch.dataset_ids,
+                            valid_frame_mask=valid, occ_logits=eff_v3_co_c, is_pad=batch.is_pad, from_logits=True,
+                        )
+                        if acc_v3_comp_hmm:
+                            p_hmm_v3c_c = (
+                                _hmm_filter_occ_adaptive(eff_v3_co_c, c_adj_cpu, pin_t0_visible=True)
+                                if eff_v3_co_c is not None
+                                else None
+                            )
+                            for g_val, acc_vch in acc_v3_comp_hmm.items():
+                                if p_hmm_v3c_c is not None:
+                                    acc_vch.update_batch(
+                                        _apply_hmm_bayes_v2_gate(
+                                            v3_cl_c, p_hmm_v3c_c, c_adj_cpu, gamma=g_val, threshold=threshold
+                                        ).float(),
+                                        targets, batch.dataset_ids,
+                                        valid_frame_mask=valid, occ_logits=eff_v3_co_c, is_pad=batch.is_pad, from_logits=False,
+                                    )
+                                else:
+                                    acc_vch.update_batch(
+                                        v3_cl_c, targets, batch.dataset_ids,
+                                        valid_frame_mask=valid, occ_logits=eff_v3_co_c, is_pad=batch.is_pad, from_logits=True,
+                                    )
+                    if acc_v3_tta is not None and z_tta_v3 is not None:
+                        acc_v3_tta.update_batch(
+                            z_tta_v3, targets, batch.dataset_ids,
+                            valid_frame_mask=valid, occ_logits=o_tta_v3, is_pad=batch.is_pad, from_logits=True,
+                        )
+                        if acc_v3_tta_hmm:
+                            p_hmm_v3t_c = (
+                                _hmm_filter_occ_adaptive(o_tta_v3, c_adj_cpu, pin_t0_visible=True)
+                                if o_tta_v3 is not None
+                                else None
+                            )
+                            for g_val, acc_vth in acc_v3_tta_hmm.items():
+                                if p_hmm_v3t_c is not None:
+                                    acc_vth.update_batch(
+                                        _apply_hmm_bayes_v2_gate(
+                                            z_tta_v3, p_hmm_v3t_c, c_adj_cpu, gamma=g_val, threshold=threshold
+                                        ).float(),
+                                        targets, batch.dataset_ids,
+                                        valid_frame_mask=valid, occ_logits=o_tta_v3, is_pad=batch.is_pad, from_logits=False,
+                                    )
+                                else:
+                                    acc_vth.update_batch(
+                                        z_tta_v3, targets, batch.dataset_ids,
+                                        valid_frame_mask=valid, occ_logits=o_tta_v3, is_pad=batch.is_pad, from_logits=True,
+                                    )
+                        if acc_v3_tta_comp is not None:
+                            v3_in_c = tta_mode_l == "full"
+                            v3_ts2l_c = _eval_sam2long_batch(
+                                eval_model, frames, z_tta_v3, o_tta_v3, amp_ctx_factory,
+                                return_occ=True, tta_hflip=v3_in_c, tta_batch_2x=eval_tta_batch_2x,
+                                tta_max_batch=eval_tta_max_batch, tta_fusion=v3_tta_fusion_l,
+                                tta_clamp=eval_tta_clamp, tta_conf_beta=eval_tta_conf_beta,
+                            )
+                            assert isinstance(v3_ts2l_c, tuple)
+                            v3_ts2l_lc, v3_ts2l_oc = v3_ts2l_c
+                            p0_vtc = prompt if prompt.ndim == 4 else prompt.unsqueeze(1)
+                            use_ts2l_vtc = (p0_vtc[:, 0] > 0.5).sum(dim=(-2, -1)).float() >= float(composed_s2l_min_area)
+                            vt_bl_c = torch.where(use_ts2l_vtc.view(-1, 1, 1, 1, 1), v3_ts2l_lc, z_tta_v3)
+                            if o_tta_v3 is not None and v3_ts2l_oc is not None:
+                                vt_bo_c = torch.where(
+                                    use_ts2l_vtc.view(-1, *([1] * (o_tta_v3.ndim - 1))), v3_ts2l_oc, o_tta_v3
+                                )
+                            else:
+                                vt_bo_c = v3_ts2l_oc if v3_ts2l_oc is not None else o_tta_v3
+                            v3_tcl_c, v3_tco_c = _eval_roi_zoom_v3_batch(
+                                eval_model, frames, prompt, vt_bl_c, vt_bo_c, amp_ctx_factory,
+                                c_adj=c_adj_cpu, tta_hflip=v3_in_c, tta_batch_2x=eval_tta_batch_2x, tta_max_batch=eval_tta_max_batch,
+                                tta_fusion=v3_tta_fusion_l, tta_clamp=eval_tta_clamp, tta_conf_beta=eval_tta_conf_beta,
+                                guard4_iou_thresh=eval_roi_guard4_iou_thresh, return_occ=True,
+                            )
+                            eff_v3_tco_c = v3_tco_c if v3_tco_c is not None else vt_bo_c
+                            acc_v3_tta_comp.update_batch(
+                                v3_tcl_c, targets, batch.dataset_ids,
+                                valid_frame_mask=valid, occ_logits=eff_v3_tco_c, is_pad=batch.is_pad, from_logits=True,
+                            )
+                            if acc_v3_tta_comp_hmm:
+                                p_hmm_v3tc_c = (
+                                    _hmm_filter_occ_adaptive(eff_v3_tco_c, c_adj_cpu, pin_t0_visible=True)
+                                    if eff_v3_tco_c is not None
+                                    else None
+                                )
+                                for g_val, acc_vtch in acc_v3_tta_comp_hmm.items():
+                                    if p_hmm_v3tc_c is not None:
+                                        acc_vtch.update_batch(
+                                            _apply_hmm_bayes_v2_gate(
+                                                v3_tcl_c, p_hmm_v3tc_c, c_adj_cpu, gamma=g_val, threshold=threshold
+                                            ).float(),
+                                            targets, batch.dataset_ids,
+                                            valid_frame_mask=valid, occ_logits=eff_v3_tco_c, is_pad=batch.is_pad, from_logits=False,
+                                        )
+                                    else:
+                                        acc_vtch.update_batch(
+                                            v3_tcl_c, targets, batch.dataset_ids,
+                                            valid_frame_mask=valid, occ_logits=eff_v3_tco_c, is_pad=batch.is_pad, from_logits=True,
+                                        )
+                if eval_multiscale_640 and acc_ms640_tta is not None and c_adj_cpu is not None:
+                    B_ms, T_ms, C_ms, H_ms, W_ms = frames.shape
+                    ms_hw = 640 if max(H_ms, W_ms) >= 256 else int(round(max(H_ms, W_ms) * 1.25 / 16.0) * 16)
+                    ms_hw = max(ms_hw, max(H_ms, W_ms))
+                    fr_640_c = F.interpolate(
+                        frames.reshape(B_ms * T_ms, C_ms, H_ms, W_ms).float(),
+                        size=(ms_hw, ms_hw), mode="bilinear", align_corners=False,
+                    ).to(dtype=frames.dtype).reshape(B_ms, T_ms, C_ms, ms_hw, ms_hw)
+                    pm_4d_msc = prompt if prompt.ndim == 4 else prompt.unsqueeze(1)
+                    pm_640_c = (F.interpolate(pm_4d_msc.float(), size=(ms_hw, ms_hw), mode="nearest") > 0.5).to(dtype=prompt.dtype)
+                    z_640_c, o_640_c, _, _ = _eval_model_forward_tta(
+                        eval_model, fr_640_c, pm_640_c, amp_ctx_factory,
+                        tta_hflip=eval_tta_hflip, batch_2x=eval_tta_batch_2x, max_batch=eval_ms640_max_batch,
+                        fusion_mode=v3_tta_fusion_l if eval_v3 else "prob_mean",
+                        clamp_val=eval_tta_clamp, conf_beta=eval_tta_conf_beta,
+                    )
+                    z_640_dnc = F.interpolate(
+                        z_640_c.reshape(B_ms * T_ms, 1, ms_hw, ms_hw).float(),
+                        size=(H_ms, W_ms), mode="bilinear", align_corners=False,
+                    ).reshape(B_ms, T_ms, 1, H_ms, W_ms)
+                    w_ms = max(0.0, min(1.0, float(eval_ms640_weight)))
+                    z_ref_c = z_tta_v3 if z_tta_v3 is not None else (z_tta if z_tta is not None else mask_logits)
+                    o_ref_c = o_tta_v3 if o_tta_v3 is not None else (o_tta if o_tta is not None else occ_logits)
+                    z_ms_c = ((1.0 - w_ms) * z_ref_c.float() + w_ms * z_640_dnc).to(dtype=mask_logits.dtype)
+                    o_ms_c = (
+                        ((1.0 - w_ms) * o_ref_c.float() + w_ms * o_640_c.float()).to(dtype=o_ref_c.dtype)
+                        if (o_ref_c is not None and o_640_c is not None)
+                        else o_ref_c
+                    )
+                    acc_ms640_tta.update_batch(
+                        z_ms_c, targets, batch.dataset_ids,
+                        valid_frame_mask=valid, occ_logits=o_ms_c, is_pad=batch.is_pad, from_logits=True,
+                    )
+                    if acc_ms640_comp is not None:
+                        ms_cl_c, ms_co_c = _eval_roi_zoom_v3_batch(
+                            eval_model, frames, prompt, z_ms_c, o_ms_c, amp_ctx_factory,
+                            c_adj=c_adj_cpu, tta_hflip=(eval_tta_hflip and tta_mode_l == "full"),
+                            tta_batch_2x=eval_tta_batch_2x, tta_max_batch=eval_tta_max_batch,
+                            tta_fusion=v3_tta_fusion_l if eval_v3 else "prob_mean",
+                            tta_clamp=eval_tta_clamp, tta_conf_beta=eval_tta_conf_beta,
+                            guard4_iou_thresh=eval_roi_guard4_iou_thresh, return_occ=True,
+                        )
+                        eff_ms_oc = ms_co_c if ms_co_c is not None else o_ms_c
+                        acc_ms640_comp.update_batch(
+                            ms_cl_c, targets, batch.dataset_ids,
+                            valid_frame_mask=valid, occ_logits=eff_ms_oc, is_pad=batch.is_pad, from_logits=True,
+                        )
+                        if acc_ms640_comp_hmm:
+                            p_hmm_msc = (
+                                _hmm_filter_occ_adaptive(eff_ms_oc, c_adj_cpu, pin_t0_visible=True)
+                                if eff_ms_oc is not None
+                                else None
+                            )
+                            for g_val, acc_msh in acc_ms640_comp_hmm.items():
+                                if p_hmm_msc is not None:
+                                    acc_msh.update_batch(
+                                        _apply_hmm_bayes_v2_gate(
+                                            ms_cl_c, p_hmm_msc, c_adj_cpu, gamma=g_val, threshold=threshold
+                                        ).float(),
+                                        targets, batch.dataset_ids,
+                                        valid_frame_mask=valid, occ_logits=eff_ms_oc, is_pad=batch.is_pad, from_logits=False,
+                                    )
+                                else:
+                                    acc_msh.update_batch(
+                                        ms_cl_c, targets, batch.dataset_ids,
+                                        valid_frame_mask=valid, occ_logits=eff_ms_oc, is_pad=batch.is_pad, from_logits=True,
+                                    )
+                        if acc_ms640_comp_std_hmm:
+                            eff_sv_msc = 0.85 if hmm_bayes_stay_vis is None else float(hmm_bayes_stay_vis)
+                            eff_sa_msc = 0.72 if hmm_bayes_stay_abs is None else float(hmm_bayes_stay_abs)
+                            eff_tau_msc = float(hmm_bayes_tau_vis) if float(hmm_bayes_tau_vis) < 1.0 else 0.70
+                            p_hmm_ms_stdc = (
+                                _vos_metrics.hmm_smooth_occ_posterior(
+                                    eff_ms_oc,
+                                    stay_prob=float(hmm_bayes_stay),
+                                    stay_vis=eff_sv_msc,
+                                    stay_abs=eff_sa_msc,
+                                    from_logits=True,
+                                    pin_t0_visible=True,
+                                )
+                                if eff_ms_oc is not None
+                                else None
+                            )
+                            for g_val, acc_msh_std in acc_ms640_comp_std_hmm.items():
+                                if p_hmm_ms_stdc is not None:
+                                    ev_msc_s, fl_msc_s = _apply_hmm_bayesian_from_p_hmm(
+                                        ms_cl_c, p_hmm_ms_stdc, g_val, threshold=threshold, tau_vis=eff_tau_msc
+                                    )
+                                    acc_msh_std.update_batch(
+                                        ev_msc_s.float() if ev_msc_s.dtype == torch.bool else ev_msc_s,
+                                        targets, batch.dataset_ids,
+                                        valid_frame_mask=valid, occ_logits=eff_ms_oc, is_pad=batch.is_pad,
+                                        from_logits=bool(fl_msc_s and ev_msc_s.dtype != torch.bool),
+                                    )
+                                else:
+                                    acc_msh_std.update_batch(
+                                        ms_cl_c, targets, batch.dataset_ids,
+                                        valid_frame_mask=valid, occ_logits=eff_ms_oc, is_pad=batch.is_pad, from_logits=True,
+                                    )
+
         # Single batched DDP all-reduce + single D2H transfer across ALL accumulators (`18+ -> 1`, `#563` 1D)!
         all_accs: list[VOSMetricAccumulator] = [acc]
         if acc_gated is not None:
@@ -3490,6 +4865,24 @@ def evaluate_vos_validation(
         if acc_tta_comp is not None:
             all_accs.append(acc_tta_comp)
         all_accs.extend(acc_tta_comp_hmm.values())
+        all_accs.extend(acc_v3_hmm.values())
+        if acc_v3_roi is not None:
+            all_accs.append(acc_v3_roi)
+        if acc_v3_comp is not None:
+            all_accs.append(acc_v3_comp)
+        all_accs.extend(acc_v3_comp_hmm.values())
+        if acc_v3_tta is not None:
+            all_accs.append(acc_v3_tta)
+        all_accs.extend(acc_v3_tta_hmm.values())
+        if acc_v3_tta_comp is not None:
+            all_accs.append(acc_v3_tta_comp)
+        all_accs.extend(acc_v3_tta_comp_hmm.values())
+        if acc_ms640_tta is not None:
+            all_accs.append(acc_ms640_tta)
+        if acc_ms640_comp is not None:
+            all_accs.append(acc_ms640_comp)
+        all_accs.extend(acc_ms640_comp_hmm.values())
+        all_accs.extend(acc_ms640_comp_std_hmm.values())
         VOSMetricAccumulator.sync_many_distributed(all_accs, ctx.device)
 
         if ctx.is_distributed:
@@ -3679,6 +5072,151 @@ def evaluate_vos_validation(
             summary["tta_hflip_composed_s2l_rz_hmm_bayes_jf"] = best_tch_jf
             if best_tch_s is not None:
                 summary["tta_hflip_composed_s2l_rz_hmm_bayes"] = best_tch_s
+
+        # Gen 9 Eval-v3 & MS-640 summary keys (strictly separate from all legacy keys!)
+        if acc_v3_hmm:
+            v3h_by_g: dict[str, dict[str, Any]] = {}
+            best_v3h_g = v3_gammas[0]
+            best_v3h_jf = -1.0
+            best_v3h_s: dict[str, Any] | None = None
+            for g_val, acc_vh in acc_v3_hmm.items():
+                s_vh = acc_vh.summarize()
+                s_vh["val_loss"] = round(val_loss, 6)
+                v3h_by_g[f"{g_val:g}"] = s_vh
+                if float(s_vh["J_and_F"]) > best_v3h_jf:
+                    best_v3h_jf = float(s_vh["J_and_F"])
+                    best_v3h_g = g_val
+                    best_v3h_s = s_vh
+            summary["eval_v3_hmm_v2_by_gamma"] = v3h_by_g
+            summary["eval_v3_hmm_v2_best_gamma"] = best_v3h_g
+            summary["eval_v3_hmm_v2_jf"] = best_v3h_jf
+            if best_v3h_s is not None:
+                summary["eval_v3_hmm_v2"] = best_v3h_s
+        if acc_v3_roi is not None:
+            v3r_s = acc_v3_roi.summarize()
+            v3r_s["val_loss"] = round(val_loss, 6)
+            summary["eval_v3_roi_v3"] = v3r_s
+            summary["eval_v3_roi_v3_jf"] = v3r_s["J_and_F"]
+        if acc_v3_comp is not None:
+            v3c_s = acc_v3_comp.summarize()
+            v3c_s["val_loss"] = round(val_loss, 6)
+            summary["eval_v3_composed_raw"] = v3c_s
+            summary["eval_v3_composed_raw_jf"] = v3c_s["J_and_F"]
+        if acc_v3_comp_hmm:
+            v3ch_by_g: dict[str, dict[str, Any]] = {}
+            best_v3ch_g = v3_gammas[0]
+            best_v3ch_jf = -1.0
+            best_v3ch_s: dict[str, Any] | None = None
+            for g_val, acc_vch in acc_v3_comp_hmm.items():
+                s_vch = acc_vch.summarize()
+                s_vch["val_loss"] = round(val_loss, 6)
+                v3ch_by_g[f"{g_val:g}"] = s_vch
+                if float(s_vch["J_and_F"]) > best_v3ch_jf:
+                    best_v3ch_jf = float(s_vch["J_and_F"])
+                    best_v3ch_g = g_val
+                    best_v3ch_s = s_vch
+            summary["eval_v3_composed_by_gamma"] = v3ch_by_g
+            summary["eval_v3_composed_best_gamma"] = best_v3ch_g
+            summary["eval_v3_composed_jf"] = best_v3ch_jf
+            if best_v3ch_s is not None:
+                summary["eval_v3_composed"] = best_v3ch_s
+        if acc_v3_tta is not None:
+            v3t_s = acc_v3_tta.summarize()
+            v3t_s["val_loss"] = round(val_loss, 6)
+            summary["eval_v3_tta"] = v3t_s
+            summary["eval_v3_tta_jf"] = v3t_s["J_and_F"]
+            summary["eval_v3_tta_fusion"] = v3_tta_fusion_l
+        if acc_v3_tta_hmm:
+            v3th_by_g: dict[str, dict[str, Any]] = {}
+            best_v3th_g = v3_gammas[0]
+            best_v3th_jf = -1.0
+            best_v3th_s: dict[str, Any] | None = None
+            for g_val, acc_vth in acc_v3_tta_hmm.items():
+                s_vth = acc_vth.summarize()
+                s_vth["val_loss"] = round(val_loss, 6)
+                v3th_by_g[f"{g_val:g}"] = s_vth
+                if float(s_vth["J_and_F"]) > best_v3th_jf:
+                    best_v3th_jf = float(s_vth["J_and_F"])
+                    best_v3th_g = g_val
+                    best_v3th_s = s_vth
+            summary["eval_v3_tta_hmm_v2_by_gamma"] = v3th_by_g
+            summary["eval_v3_tta_hmm_v2_best_gamma"] = best_v3th_g
+            summary["eval_v3_tta_hmm_v2_jf"] = best_v3th_jf
+            if best_v3th_s is not None:
+                summary["eval_v3_tta_hmm_v2"] = best_v3th_s
+        if acc_v3_tta_comp is not None:
+            v3tc_s = acc_v3_tta_comp.summarize()
+            v3tc_s["val_loss"] = round(val_loss, 6)
+            summary["eval_v3_tta_composed_raw"] = v3tc_s
+            summary["eval_v3_tta_composed_raw_jf"] = v3tc_s["J_and_F"]
+        if acc_v3_tta_comp_hmm:
+            v3tch_by_g: dict[str, dict[str, Any]] = {}
+            best_v3tch_g = v3_gammas[0]
+            best_v3tch_jf = -1.0
+            best_v3tch_s: dict[str, Any] | None = None
+            for g_val, acc_vtch in acc_v3_tta_comp_hmm.items():
+                s_vtch = acc_vtch.summarize()
+                s_vtch["val_loss"] = round(val_loss, 6)
+                v3tch_by_g[f"{g_val:g}"] = s_vtch
+                if float(s_vtch["J_and_F"]) > best_v3tch_jf:
+                    best_v3tch_jf = float(s_vtch["J_and_F"])
+                    best_v3tch_g = g_val
+                    best_v3tch_s = s_vtch
+            summary["eval_v3_tta_composed_by_gamma"] = v3tch_by_g
+            summary["eval_v3_tta_composed_best_gamma"] = best_v3tch_g
+            summary["eval_v3_tta_composed_jf"] = best_v3tch_jf
+            if best_v3tch_s is not None:
+                summary["eval_v3_tta_composed"] = best_v3tch_s
+        if acc_ms640_tta is not None:
+            ms_s = acc_ms640_tta.summarize()
+            ms_s["val_loss"] = round(val_loss, 6)
+            summary["ms640_tta"] = ms_s
+            summary["ms640_tta_jf"] = ms_s["J_and_F"]
+        if acc_ms640_comp is not None:
+            msc_s = acc_ms640_comp.summarize()
+            msc_s["val_loss"] = round(val_loss, 6)
+            summary["ms640_tta_composed"] = msc_s
+            summary["ms640_tta_composed_jf"] = msc_s["J_and_F"]
+        if acc_ms640_comp_hmm:
+            msh_by_g: dict[str, dict[str, Any]] = {}
+            best_msh_g = ms640_gammas[0]
+            best_msh_jf = -1.0
+            best_msh_s: dict[str, Any] | None = None
+            for g_val, acc_msh in acc_ms640_comp_hmm.items():
+                s_msh = acc_msh.summarize()
+                s_msh["val_loss"] = round(val_loss, 6)
+                msh_by_g[f"{g_val:g}"] = s_msh
+                if float(s_msh["J_and_F"]) > best_msh_jf:
+                    best_msh_jf = float(s_msh["J_and_F"])
+                    best_msh_g = g_val
+                    best_msh_s = s_msh
+            summary["ms640_tta_composed_by_gamma"] = msh_by_g
+            summary["ms640_tta_composed_best_gamma"] = best_msh_g
+            summary["ms640_tta_composed_s2l_rz_hmm_best"] = best_msh_jf
+            summary["eval_v3_ms640_hmm_v2_jf"] = best_msh_jf
+            summary["eval_v3_ms640_hmm_v2_best_gamma"] = best_msh_g
+            summary["eval_v3_ms640_hmm_v2_by_gamma"] = msh_by_g
+            if best_msh_s is not None:
+                summary["ms640_tta_composed_hmm"] = best_msh_s
+                summary["eval_v3_ms640_hmm_v2"] = best_msh_s
+        if acc_ms640_comp_std_hmm:
+            msh_std_by_g: dict[str, dict[str, Any]] = {}
+            best_msh_std_g = ms640_gammas[0]
+            best_msh_std_jf = -1.0
+            best_msh_std_s: dict[str, Any] | None = None
+            for g_val, acc_msh_std in acc_ms640_comp_std_hmm.items():
+                s_msh_std = acc_msh_std.summarize()
+                s_msh_std["val_loss"] = round(val_loss, 6)
+                msh_std_by_g[f"{g_val:g}"] = s_msh_std
+                if float(s_msh_std["J_and_F"]) > best_msh_std_jf:
+                    best_msh_std_jf = float(s_msh_std["J_and_F"])
+                    best_msh_std_g = g_val
+                    best_msh_std_s = s_msh_std
+            summary["eval_v3_ms640_std_hmm_by_gamma"] = msh_std_by_g
+            summary["eval_v3_ms640_std_hmm_best_gamma"] = best_msh_std_g
+            summary["eval_v3_ms640_std_hmm_jf"] = best_msh_std_jf
+            if best_msh_std_s is not None:
+                summary["eval_v3_ms640_std_hmm"] = best_msh_std_s
         return summary
     finally:
         eval_model.train(was_training)
@@ -3717,6 +5255,7 @@ class _PendingVOSStep:
     target_t: int = 8
     sprint_active: bool = False
     has_detailed_timing: bool = True
+    is_profiled_opt: bool = True
 
 
 # =============================================================================
@@ -3760,11 +5299,36 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
             "'v4_balanced_hard' (Gen 4 R4 sav>=0.28 + 2x hard/tail boost + <=5x cap), "
             "'v6_natocc_balanced' (Gen 6E natural-occ capped), 'v6b_lvos_balanced' (Gen 6E v6b lvos_v2=7%%), "
             "'v8_clean_balanced' (Gen 8 clean 0%% pvsg + mots20/vkitti2/mevisv2), "
+            "'v9_mevis_lvis_longsav_balanced' (Gen 9 13.5%% sav + 13.5%% sav_long + capped pseudo-video), "
             "'v0_default' (legacy 6-source weights), 'temp:<alpha>' (p_d ~ N_d^alpha), or JSON dict"
         ),
     )
     p.add_argument("--num-loader-threads", type=int, default=4)
     p.add_argument("--prefetch-slots", type=int, default=12)
+    p.add_argument(
+        "--gpu-queue-depth",
+        type=int,
+        default=4,
+        help="Gen 9 A4 (#808): GPU prefetcher queue depth on _copy_stream (default: 4)",
+    )
+    p.add_argument(
+        "--fadvise-lookahead",
+        type=int,
+        default=8,
+        help="Gen 9 A4 (#808): POSIX_FADV_WILLNEED batch read-ahead window (default: 8)",
+    )
+    p.add_argument(
+        "--gate-aug-on-bwd",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 9 A2 (#808/#853): Two-phase H2D -> post-bwd ev_bwd_done GPU aug gate (default: False; avoids opt contention)",
+    )
+    p.add_argument(
+        "--launch-depth-cap",
+        type=int,
+        default=0,
+        help="Gen 9 A2 (#808/#853): Max steps host CPU may run ahead of GPU via 2-slot event ring (default: 0 disabled)",
+    )
     p.add_argument("--val-cache", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--augment", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--prompt-jitter-prob", type=float, default=0.0)
@@ -3816,7 +5380,75 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         "--temporal-stride-v2",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Gen 6 R6-2: Diverse 3-way non-uniform temporal jump mixture preserving t=0",
+        help="Gen 6 R6-2: Legacy 3-way temporal jump mixture (superseded by --temporal-stride-mode monotonic in Gen 9)",
+    )
+    p.add_argument(
+        "--temporal-stride-mode",
+        type=str,
+        default="monotonic",
+        choices=["monotonic", "legacy_v2", "off"],
+        help="Gen 9 Fix 3 (#808): Temporal stride mode ('monotonic' strictly forward + invalid repeated tails; default: monotonic)",
+    )
+    p.add_argument(
+        "--long-span-stride-prob",
+        type=float,
+        default=0.0,
+        help="Gen 9 Fix 3 (#808): Host-side monotonic wide-span frame-index sampling probability (default: 0.0)",
+    )
+    p.add_argument(
+        "--mono-multistride-t16-prob",
+        type=float,
+        default=0.0,
+        help="Gen 9 Fix 3 (#808): Rank-synced probability of drawing monotonic T=16->8 multi-stride clips from --t16-manifest (default: 0.0)",
+    )
+    # Gen 9 B1 (`#814` §4): SymInt-compiled GPU Long-Stride SA-V Simulator (0 recompiles across 256/384/512/640)
+    p.add_argument(
+        "--b1-longstride-prob",
+        type=float,
+        default=0.0,
+        help="Gen 9 B1 (#814): Per-clip probability of GPU long-stride simulation (jump+reappear+paste; 0.0 disables, Gen 9: 0.30)",
+    )
+    p.add_argument(
+        "--b1-occ-prob",
+        type=float,
+        default=0.65,
+        help="Gen 9 B1 (#814): Interior reappearance occlusion prob on B1 clips (default: 0.65)",
+    )
+    p.add_argument(
+        "--b1-dist-paste-prob",
+        type=float,
+        default=0.55,
+        help="Gen 9 B1 (#814): Distinct-clip (b+1)%%B distractor paste prob on B1 clips (default: 0.55)",
+    )
+    p.add_argument(
+        "--b1-paste-to-distractor",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Gen 9 B1 (#814 §4.4): Union pasted distractors into distractor_mask for L_dist supervision (default: True)",
+    )
+    p.add_argument(
+        "--b1-skip-datasets",
+        type=str,
+        default="sav_long,lvos_v2",
+        help="Gen 9 B1 (#814): Comma-separated native long-stride datasets skipped by B1 (default: 'sav_long,lvos_v2')",
+    )
+    p.add_argument(
+        "--b1-longstride-cooldown-floor",
+        type=float,
+        default=0.05,
+        help="Gen 9 B1 (#814): Minimum b1_longstride_prob floor at end of WSD aug cooldown (default: 0.05)",
+    )
+    p.add_argument(
+        "--b1-occ-cooldown-floor",
+        type=float,
+        default=0.20,
+        help="Gen 9 B1 (#814): Minimum b1_occ_prob floor at end of WSD aug cooldown (default: 0.20)",
+    )
+    p.add_argument(
+        "--b1-dist-paste-cooldown-floor",
+        type=float,
+        default=0.15,
+        help="Gen 9 B1 (#814): Minimum b1_dist_paste_prob floor at end of WSD aug cooldown (default: 0.15)",
     )
     p.add_argument(
         "--prompt-part-drop-prob",
@@ -3867,7 +5499,13 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         "--aug-cooldown-frac",
         type=float,
         default=0.0,
-        help="Final fraction of steps to linearly anneal GPU augmentations & empty-logit penalty (Gen 4 R4: 0.25)",
+        help="Fraction of steps to linearly anneal GPU augmentations & empty-logit penalty (Gen 4 R4: 0.25)",
+    )
+    p.add_argument(
+        "--aug-cooldown-end-frac",
+        type=float,
+        default=1.0,
+        help="Gen 9 Fix 1 (#808): Progress fraction where aug cooldown reaches floor (default: 1.0; Gen 9: 0.90 so BF16 CD is stationary)",
     )
     p.add_argument(
         "--occ-cooldown-floor",
@@ -4077,6 +5715,55 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         choices=["base", "full"],
         help="Gen 8B (#763): 'base' applies TTA to Pass-1 only (+5.3s); 'full' wraps Pass-1 + S2L + ROI-Zoom-v2 crops (+9.0s)",
     )
+    # Gen 9 Eval-v3 (`#808` §5 + `#813` §2-3): Strictly-Causal Adaptive HMM-Bayes-v2, ROI-Zoom-v3, Conf-Clamped TTA & MS-640
+    p.add_argument(
+        "--eval-v3",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 9 Eval-v3 (#808/#813): Strictly-causal Adaptive HMM-Bayes-v2 + ROI-Zoom-v3 + Conf-Clamped TTA (separate eval_v3_* keys!)",
+    )
+    p.add_argument(
+        "--eval-tta-fusion",
+        type=str,
+        default="prob_mean",
+        choices=["prob_mean", "conf_clamped", "avg"],
+        help="Gen 9 Eval-v3 (#808 §5.3): H-Flip TTA fusion ('prob_mean' legacy, 'conf_clamped' Eval-v3, 'avg')",
+    )
+    p.add_argument("--eval-tta-clamp", type=float, default=5.0, help="Gen 9 Eval-v3: Logit clamp C for conf_clamped TTA (default: 5.0)")
+    p.add_argument("--eval-tta-conf-beta", type=float, default=2.0, help="Gen 9 Eval-v3: Confidence weight beta for conf_clamped TTA (default: 2.0)")
+    p.add_argument(
+        "--eval-tta-batch-2x",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 9 Eval-v3 (#808 §5.1): Pack [orig, flip] into 2xB batched eval forwards (default: False)",
+    )
+    p.add_argument("--eval-tta-max-batch", type=int, default=8, help="Gen 9 Eval-v3: Max per-pass B for 2xB TTA chunking (default: 8)")
+    p.add_argument(
+        "--eval-roi-guard4-iou-thresh",
+        type=float,
+        default=0.20,
+        help="Gen 9 Eval-v3 (#808 §5.2/#813 §3.4): ROI-Guard 4 H-Flip crop IoU threshold below which alpha halves (default: 0.20)",
+    )
+    p.add_argument(
+        "--eval-multiscale-640",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 9 Eval-v3 (#808 §5.4): Opt-in BestEMA-only causal 512^2 + 640^2 multi-scale TTA (separate ms640_* keys!)",
+    )
+    p.add_argument("--eval-ms640-weight", type=float, default=0.65, help="Gen 9 Eval-v3: 640^2 logit blend weight in MS-TTA (default: 0.65)")
+    p.add_argument("--eval-ms640-max-batch", type=int, default=4, help="Gen 9 Eval-v3: Max chunk batch size at 640^2 MS-TTA (default: 4)")
+    p.add_argument(
+        "--eval-slim-best",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 9 Eval-v3: Skip redundant non-TTA intermediate sweep passes on BestEMA re-pass (default: False)",
+    )
+    p.add_argument(
+        "--eval-only-checkpoint",
+        type=str,
+        default="",
+        help="Gen 9: Optional path to saved checkpoint.pt to run eval-only (0 train steps) and write summary.json",
+    )
 
     # Loss configuration
     p.add_argument("--loss-version", type=str, default="v1", choices=["v1", "v2"])
@@ -4178,6 +5865,69 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         default=-1.0,
         help="Gen 8 (#724): Optional WSD cooldown floor for distractor_loss_weight (<0 keeps weight constant)",
     )
+    p.add_argument(
+        "--distractor-stage1-weight",
+        type=float,
+        default=-1.0,
+        help="Gen 9 Fix 2 (#808): Stage-1 L_dist weight (<0 disables ramp and uses constant --distractor-loss-weight; Gen 9: 0.0)",
+    )
+    p.add_argument(
+        "--distractor-ramp-start-stage",
+        type=int,
+        default=1,
+        help="Gen 9 Fix 2 (#808): 0-indexed ProgRes stage where L_dist ramps up (default: 1 = 384^2)",
+    )
+    p.add_argument(
+        "--distractor-ramp-steps",
+        type=int,
+        default=200,
+        help="Gen 9 Fix 2 (#808): Linear ramp duration in steps from stage1 weight to full L_dist weight (default: 200)",
+    )
+    p.add_argument(
+        "--distractor-topk-pixels",
+        type=int,
+        default=0,
+        help="Gen 9 (#808 §4.2): Top-K hardest sibling distractor pixels per frame for L_dist v2 (0 disables)",
+    )
+    p.add_argument(
+        "--distractor-topk-blend",
+        type=float,
+        default=0.5,
+        help="Gen 9 (#808 §4.2): Blend weight for Top-K term in L_dist v2 (default: 0.5)",
+    )
+    p.add_argument(
+        "--proto-loss-weight",
+        type=float,
+        default=0.0,
+        help="Gen 9 (#808 §4.2): Object-prototype contrastive consistency loss L_proto weight (0.0 disables)",
+    )
+    p.add_argument("--proto-margin-same", type=float, default=0.70, help="Gen 9 L_proto same-object cosine margin (default: 0.70)")
+    p.add_argument("--proto-margin-anc", type=float, default=0.50, help="Gen 9 L_proto anchor-reappear cosine margin (default: 0.50)")
+    p.add_argument(
+        "--flicker-loss-weight",
+        type=float,
+        default=0.0,
+        help="Gen 9 (#808 §4.2): Temporal boundary/logit flicker-suppression loss weight (0.0 disables)",
+    )
+    p.add_argument(
+        "--flicker-occ-weight",
+        type=float,
+        default=0.0,
+        help="Gen 9 (#808 §4.2): Temporal occ-logit smoothness weight inside L_flicker (0.0 disables)",
+    )
+    p.add_argument(
+        "--occ-brier-weight",
+        type=float,
+        default=0.0,
+        help="Gen 9 (#811/#819): Calibrated occ_logits Brier score loss weight (0.0 disables)",
+    )
+    p.add_argument(
+        "--vos-loss-backend",
+        type=str,
+        default="compilable",
+        choices=["auto", "q4", "compilable", "eager"],
+        help="Gen 9 (#808/#853): VOS loss execution backend (default: 'compilable' 1.95 ms Inductor-compiled path; 'q4' opt-in)",
+    )
     p.add_argument("--prompt-recon-weight", type=float, default=0.05)
     p.add_argument("--aux-loss-weight", type=float, default=0.0)
     p.add_argument(
@@ -4267,7 +6017,7 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         default="short",
         choices=["legacy", "short", "fast", "bias_corrected"],
     )
-    p.add_argument("--ema-update-every", type=int, default=1)
+    p.add_argument("--ema-update-every", type=int, default=4)
     p.add_argument(
         "--ema-prox-gamma",
         type=float,
@@ -4277,7 +6027,19 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
 
     # DDP & B300 performance flags
     p.add_argument("--bf16-allreduce", action=argparse.BooleanOptionalAction, default=None)
-    p.add_argument("--bucket-cap-mb", type=int, default=128)
+    p.add_argument(
+        "--fused-ddp-zclip-hook",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Gen 9 A5 (#808): Fuse DDP BF16 AllReduce unpack with FusedGPUZClip L2 norm^2 via DDPBF16ZClipHookState (default: True)",
+    )
+    p.add_argument(
+        "--nccl-nvls-enable",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 9 A5 (#808): Opt-in NCCL NVLS multicast (default: False -> keeps safe NCCL_NVLS_ENABLE=0)",
+    )
+    p.add_argument("--bucket-cap-mb", "--ddp-bucket-cap-mb", dest="bucket_cap_mb", type=int, default=128)
     p.add_argument("--static-graph", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument(
@@ -4388,6 +6150,12 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         help="Gen 8B S14 Q1 (#769): Number of trailing trunk blocks kept in MXFP8 under --nvfp4-qkv (default: 1 -> last block MXFP8)",
     )
     p.add_argument(
+        "--nvfp4-qkv-hybrid-hg-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Gen 9 B2 Q1-v2 (#820): Keep Attention (A) blocks in MXFP8 while running H/G interior blocks in NVFP4 (default: False)",
+    )
+    p.add_argument(
         "--crossblock-l2",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -4491,6 +6259,9 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
 def train_vos(args: argparse.Namespace) -> TrainResult:
     os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
     os.environ.setdefault("TORCH_INDUCTOR_COMPILE_THREADS", "4")
+    # Gen 9 A5 (`#808` §2): Opt-in NCCL NVLS multicast (default False keeps safe NCCL_NVLS_ENABLE=0)
+    if bool(getattr(args, "nccl_nvls_enable", False)):
+        os.environ["NCCL_NVLS_ENABLE"] = "1"
     try:
         soft_nofile, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
         target_nofile = min(hard_nofile, 65536) if hard_nofile > 0 else 65536
@@ -4509,7 +6280,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             worker_cpus = set(pinned_cpus[1:])
         if ctx.is_main and pinned_cpus:
             print(
-                f"[init] F1/F1b NUMA CPU affinity pinned: rank0 -> {len(pinned_cpus)} CPUs "
+                f"[init] F1/F1c NUMA CPU affinity pinned: rank0 -> {len(pinned_cpus)} CPUs "
                 f"(main={pinned_cpus[0]}, workers={len(pinned_cpus)-1} cores)",
                 flush=True,
             )
@@ -4519,6 +6290,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
 
     prefetcher: AsyncVOSBatchPrefetcher | SyntheticVOSPrefetcher | None = None
     real_t16_prefetcher: AsyncVOSBatchPrefetcher | None = None
+    mono_t16_to_t8_prefetcher: AsyncVOSBatchPrefetcher | None = None
+    ddp_hook_state: Any = None
     optimizer: ManagedOptimizer | None = None
     raw_model: nn.Module | None = None
     trunk_opt_pending = False
@@ -4563,7 +6336,32 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         distractor_gamma = float(getattr(args, "distractor_gamma", 1.0))
         distractor_guard_radius = int(getattr(args, "distractor_guard_radius", 2))
         distractor_cooldown_floor = float(getattr(args, "distractor_cooldown_floor", -1.0))
+        distractor_stage1_weight = float(getattr(args, "distractor_stage1_weight", -1.0))
+        distractor_ramp_start_stage = int(getattr(args, "distractor_ramp_start_stage", 1))
+        distractor_ramp_steps = max(1, int(getattr(args, "distractor_ramp_steps", 200)))
+        distractor_topk_pixels = int(getattr(args, "distractor_topk_pixels", 0))
+        distractor_topk_blend = float(getattr(args, "distractor_topk_blend", 0.5))
         use_distractor_loss = distractor_loss_weight > 0.0
+        proto_loss_weight = float(getattr(args, "proto_loss_weight", 0.0) or 0.0)
+        proto_margin_same = float(getattr(args, "proto_margin_same", 0.70))
+        proto_margin_anc = float(getattr(args, "proto_margin_anc", 0.50))
+        use_proto_loss = proto_loss_weight > 0.0
+        flicker_loss_weight = float(getattr(args, "flicker_loss_weight", 0.0) or 0.0)
+        flicker_occ_weight = float(getattr(args, "flicker_occ_weight", 0.0) or 0.0)
+        occ_brier_weight = float(getattr(args, "occ_brier_weight", 0.0) or 0.0)
+        use_flicker_loss = (flicker_loss_weight > 0.0) or (flicker_occ_weight > 0.0)
+        base_b1_longstride = float(getattr(args, "b1_longstride_prob", 0.0) or 0.0)
+        base_b1_occ = float(getattr(args, "b1_occ_prob", 0.65))
+        base_b1_dist_paste = float(getattr(args, "b1_dist_paste_prob", 0.55))
+        b1_paste_to_distractor_eff = bool(
+            getattr(args, "b1_paste_to_distractor", True) and (use_distractor_loss or base_b1_longstride > 0.0)
+        )
+        b1_skip_datasets_tuple = tuple(
+            s.strip() for s in str(getattr(args, "b1_skip_datasets", "sav_long,lvos_v2") or "").split(",") if s.strip()
+        )
+        temporal_stride_mode_arg = str(getattr(args, "temporal_stride_mode", "monotonic") or "monotonic").strip().lower()
+        long_span_stride_prob_arg = float(getattr(args, "long_span_stride_prob", 0.0) or 0.0)
+        mono_multistride_t16_prob = max(0.0, min(1.0, float(getattr(args, "mono_multistride_t16_prob", 0.0) or 0.0)))
         sibling_cov_stats: dict[str, Any] | None = None
 
         if args.synthetic_smoke:
@@ -4658,9 +6456,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "augment": bool(args.augment),
                 "n_slots": int(args.prefetch_slots),
             }
+            if "gpu_queue_depth" in prefetch_sig:
+                prefetch_kwargs["gpu_queue_depth"] = max(1, int(getattr(args, "gpu_queue_depth", 4)))
+            if "fadvise_lookahead" in prefetch_sig:
+                prefetch_kwargs["fadvise_lookahead"] = max(1, int(getattr(args, "fadvise_lookahead", 8)))
+            if "gate_aug_on_bwd" in prefetch_sig:
+                prefetch_kwargs["gate_aug_on_bwd"] = bool(getattr(args, "gate_aug_on_bwd", False))
+            if long_span_stride_prob_arg > 0.0 and "long_span_stride_prob" in prefetch_sig:
+                prefetch_kwargs["long_span_stride_prob"] = long_span_stride_prob_arg
             if worker_cpus is not None and "worker_cpus" in prefetch_sig:
                 prefetch_kwargs["worker_cpus"] = worker_cpus
-            if use_distractor_loss and "load_distractors" in prefetch_sig:
+            if (use_distractor_loss or b1_paste_to_distractor_eff) and "load_distractors" in prefetch_sig:
                 prefetch_kwargs["load_distractors"] = True
             aug_extra: dict[str, Any] = {
                 "prompt_jitter_prob": float(args.prompt_jitter_prob),
@@ -4693,6 +6499,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 )
             if bool(getattr(args, "zoom_out_mean_pad", False)):
                 aug_extra["zoom_out_mean_pad"] = True
+            if base_b1_longstride > 0.0:
+                aug_extra["b1_longstride_prob"] = base_b1_longstride
+                aug_extra["b1_occ_prob"] = base_b1_occ
+                aug_extra["b1_dist_paste_prob"] = base_b1_dist_paste
+            if b1_paste_to_distractor_eff:
+                aug_extra["b1_paste_to_distractor"] = True
+            if b1_skip_datasets_tuple and "b1_skip_datasets" in prefetch_sig:
+                prefetch_kwargs["b1_skip_datasets"] = b1_skip_datasets_tuple
             compile_gpu_aug_arg = getattr(args, "compile_gpu_aug", None)
             if compile_gpu_aug_arg is not None and "compile_gpu_aug" in prefetch_sig:
                 prefetch_kwargs["compile_gpu_aug"] = bool(compile_gpu_aug_arg)
@@ -4705,8 +6519,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             anc_mono = getattr(args, "anchor_swap_monotonic", None)
             if anc_mono is not None:
                 aug_extra["anchor_swap_monotonic"] = bool(anc_mono)
-            if bool(getattr(args, "temporal_stride_v2", False)) and float(getattr(args, "temporal_stride_prob", 0.0)) > 0.0:
-                aug_extra["temporal_stride_v2"] = True
+            if float(getattr(args, "temporal_stride_prob", 0.0)) > 0.0:
+                aug_extra["temporal_stride_mode"] = temporal_stride_mode_arg
+                if bool(getattr(args, "temporal_stride_v2", False)) and temporal_stride_mode_arg == "legacy_v2":
+                    aug_extra["temporal_stride_v2"] = True
             rem_aug: dict[str, Any] = {}
             for k, v in aug_extra.items():
                 if k in prefetch_sig:
@@ -4779,8 +6595,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             prog_res_stages_str, prog_res_frac, prog_res_size, clip_h, default_t_len=clip_t
         )
         prog_stages = [(hw, cum) for hw, _, cum in prog_stages_3d]
-        has_prog_res = any(hw < clip_h for hw, _, _ in prog_stages_3d)
+        has_prog_res = any(hw != clip_h for hw, _, _ in prog_stages_3d)
         has_t16_stage = any(t_st > clip_t for _, t_st, _ in prog_stages_3d)
+        has_640_polish_stage = any(hw > clip_h for hw, _, _ in prog_stages_3d)
+        has_stage4_c3 = has_t16_stage or has_640_polish_stage
         fov_norm_flag = getattr(args, "fov_norm_rope", None)
         use_fov_norm_rope = bool(fov_norm_flag) if fov_norm_flag is not None else has_prog_res
 
@@ -4947,6 +6765,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         qkv_kw["skip_first_n_blocks"] = nvfp4_qkv_skip_first
                     if "skip_last_n_blocks" in qkv_params:
                         qkv_kw["skip_last_n_blocks"] = nvfp4_qkv_skip_last
+                    if "hybrid_hg_only" in qkv_params and bool(getattr(args, "nvfp4_qkv_hybrid_hg_only", False)):
+                        qkv_kw["hybrid_hg_only"] = True
                     qkv_info = _en_qkv(raw_model, **qkv_kw)
                     nvfp4_enabled = True
                     nvfp4_qkv_enabled = True
@@ -5104,7 +6924,22 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 ddp_kwargs["output_device"] = ctx.local_rank
             model = DDP(raw_model, **ddp_kwargs)
             if use_bf16_allreduce:
-                model.register_comm_hook(state=None, hook=ddp_default_hooks.bf16_compress_hook)
+                use_fused_ddp_zclip = bool(
+                    getattr(args, "fused_ddp_zclip_hook", True)
+                    and bool(getattr(args, "zclip", False))
+                    and bool(getattr(args, "fused_zclip", True))
+                    and ctx.device.type == "cuda"
+                    and DDPBF16ZClipHookState is not None
+                    and bf16_zclip_comm_hook is not None
+                )
+                if use_fused_ddp_zclip:
+                    exp_trainable_numel = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
+                    ddp_hook_state = DDPBF16ZClipHookState(
+                        expected_trainable_numel=exp_trainable_numel,
+                    )
+                    model.register_comm_hook(state=ddp_hook_state, hook=bf16_zclip_comm_hook)
+                else:
+                    model.register_comm_hook(state=None, hook=ddp_default_hooks.bf16_compress_hook)
 
         # 3. Build optimizer & multi-decay EMA / ShardedPowerModelEMA + Late-Tail SWA
         opt_kwargs = json.loads(args.optimizer_kwargs) if args.optimizer_kwargs.strip() else {}
@@ -5245,13 +7080,32 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         if pass1_aux_weight > 0.0 and "pass1_aux_weight" in loss_sig:
             criterion_kwargs["pass1_aux_weight"] = pass1_aux_weight
         if use_distractor_loss and "distractor_loss_weight" in loss_sig:
-            criterion_kwargs["distractor_loss_weight"] = distractor_loss_weight
+            init_dist_w = distractor_stage1_weight if distractor_stage1_weight >= 0.0 else distractor_loss_weight
+            # Keep non-zero sticky weight during init if distractor_stage1_weight==0 so VOSLoss compiles distractor branch once!
+            criterion_kwargs["distractor_loss_weight"] = distractor_loss_weight if init_dist_w <= 0.0 else init_dist_w
             if "distractor_margin" in loss_sig:
                 criterion_kwargs["distractor_margin"] = distractor_margin
             if "distractor_gamma" in loss_sig:
                 criterion_kwargs["distractor_gamma"] = distractor_gamma
             if "distractor_guard_radius" in loss_sig:
                 criterion_kwargs["distractor_guard_radius"] = distractor_guard_radius
+            if distractor_topk_pixels > 0 and "distractor_topk_pixels" in loss_sig:
+                criterion_kwargs["distractor_topk_pixels"] = distractor_topk_pixels
+            if distractor_topk_pixels > 0 and "distractor_topk_blend" in loss_sig:
+                criterion_kwargs["distractor_topk_blend"] = distractor_topk_blend
+        if use_proto_loss and "proto_loss_weight" in loss_sig:
+            criterion_kwargs["proto_loss_weight"] = proto_loss_weight
+            if "proto_margin_same" in loss_sig:
+                criterion_kwargs["proto_margin_same"] = proto_margin_same
+            if "proto_margin_anc" in loss_sig:
+                criterion_kwargs["proto_margin_anc"] = proto_margin_anc
+        if use_flicker_loss:
+            if flicker_loss_weight > 0.0 and "flicker_loss_weight" in loss_sig:
+                criterion_kwargs["flicker_loss_weight"] = flicker_loss_weight
+            if flicker_occ_weight > 0.0 and "flicker_occ_weight" in loss_sig:
+                criterion_kwargs["flicker_occ_weight"] = flicker_occ_weight
+        if occ_brier_weight > 0.0 and "occ_brier_weight" in loss_sig:
+            criterion_kwargs["occ_brier_weight"] = occ_brier_weight
         base_criterion = VOSLoss(**criterion_kwargs)
         aux_loss_start = float(args.aux_loss_weight)
         aux_loss_min = float(getattr(args, "aux_loss_min_weight", -1.0))
@@ -5261,32 +7115,96 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         ohem_anneal_end = float(getattr(args, "ohem_anneal_end", -1.0))
         use_ohem_anneal = ohem_anneal_start > 0.0 and ohem_anneal_end > 0.0
 
-        # Wrap criterion: Inductor-compiled `CompilableVOSLoss` when `--compile-regions`, else optional eager `FusedVOSLossV2` (`#591`)
+        # Wrap criterion: Gen 9 `--vos-loss-backend {auto,q4,compilable,eager}` (`#808` §4.1 + `#853`/`#854`)
+        vos_loss_backend_req = str(getattr(args, "vos_loss_backend", "compilable") or "compilable").strip().lower()
+        vos_loss_backend_active = "eager"
         criterion: Any = base_criterion
-        if use_regional_compile and ctx.device.type == "cuda" and loss_version == "v2":
+        use_occ_brier_loss = occ_brier_weight > 0.0
+        gen9_loss_extras: tuple[tuple[str, Any], ...] = (
+            ("enable_distractor_schedule", use_distractor_loss),
+            ("enable_proto_schedule", use_proto_loss),
+            ("enable_flicker_schedule", use_flicker_loss),
+            ("enable_occ_brier_schedule", use_occ_brier_loss),
+            ("distractor_topk_pixels", distractor_topk_pixels),
+            ("distractor_topk_blend", distractor_topk_blend),
+            ("proto_loss_weight", proto_loss_weight),
+            ("proto_margin_same", proto_margin_same),
+            ("proto_margin_anc", proto_margin_anc),
+            ("flicker_loss_weight", flicker_loss_weight),
+            ("flicker_occ_weight", flicker_occ_weight),
+            ("occ_brier_weight", occ_brier_weight),
+        )
+        has_gen9_extra_losses = (
+            (distractor_topk_pixels > 0) or use_proto_loss or use_flicker_loss or use_occ_brier_loss
+        )
+        if (
+            ctx.device.type == "cuda"
+            and loss_version == "v2"
+            and vos_loss_backend_req == "q4"
+        ):
+            try:
+                from second_opt.vos.loss_kernels_q4 import make_vos_loss_q4  # type: ignore[import-not-found]
+
+                q4_sig = inspect.signature(make_vos_loss_q4).parameters
+                q4_kw: dict[str, Any] = {}
+                if "device" in q4_sig:
+                    q4_kw["device"] = ctx.device
+                if "ohem_max_frac" in q4_sig and use_ohem_anneal:
+                    q4_kw["ohem_max_frac"] = max(ohem_anneal_start, ohem_anneal_end)
+                for _qk, _qv in gen9_loss_extras:
+                    if _qk in q4_sig:
+                        q4_kw[_qk] = _qv
+                criterion = make_vos_loss_q4(base_criterion, **q4_kw)
+                vos_loss_backend_active = "q4"
+            except Exception:
+                criterion = base_criterion
+        if (
+            vos_loss_backend_active == "eager"
+            and ctx.device.type == "cuda"
+            and loss_version == "v2"
+            and vos_loss_backend_req in ("auto", "compilable", "q4")
+            and (use_regional_compile or (vos_loss_backend_req == "compilable" and has_gen9_extra_losses))
+        ):
             ohem_max_f = max(ohem_anneal_start, ohem_anneal_end) if use_ohem_anneal else None
-            criterion = make_compilable_vos_loss(
-                base_criterion,
-                device=ctx.device,
-                mode=str(args.compile_mode),
-                dynamic=False,
-                fullgraph=True,
-                ohem_max_frac=ohem_max_f,
-                compile_core=True,
-            )
-        elif bool(getattr(args, "fused_vos_loss", False)) and ctx.device.type == "cuda" and loss_version == "v2":
+            comp_sig = inspect.signature(make_compilable_vos_loss).parameters
+            comp_kw: dict[str, Any] = {
+                "device": ctx.device,
+                "mode": str(args.compile_mode),
+                "dynamic": False,
+                "fullgraph": True,
+                "ohem_max_frac": ohem_max_f,
+                "compile_core": bool(use_regional_compile),
+            }
+            for _ck, _cv in gen9_loss_extras:
+                if _ck in comp_sig:
+                    comp_kw[_ck] = _cv
+            criterion = make_compilable_vos_loss(base_criterion, **comp_kw)
+            vos_loss_backend_active = "compilable"
+        elif (
+            vos_loss_backend_active == "eager"
+            and bool(getattr(args, "fused_vos_loss", False))
+            and ctx.device.type == "cuda"
+            and loss_version == "v2"
+        ):
             try:
                 from second_opt.vos.loss_kernels import patch_vos_loss_v2
 
                 criterion = patch_vos_loss_v2(base_criterion, lovasz_mode="hist_exact", device=ctx.device)
+                vos_loss_backend_active = "fused_eager"
             except Exception:
                 criterion = base_criterion
+
+        # Apply initial Stage-1 L_dist weight AFTER criterion wrap so graph keeps distractor branch live with 0 recompiles!
+        if use_distractor_loss and distractor_stage1_weight >= 0.0 and hasattr(criterion, "set_distractor_loss_weight"):
+            criterion.set_distractor_loss_weight(distractor_stage1_weight)
 
         criterion_fwd_sig = inspect.signature(criterion.forward).parameters
         criterion_accepts_corr_aux = "corr_aux_dict" in criterion_fwd_sig
         criterion_accepts_pointrend = "point_logits" in criterion_fwd_sig and "point_coords" in criterion_fwd_sig
         criterion_accepts_iter_corr = ("unc_logits" in criterion_fwd_sig) and ("pass1_mask_logits_s4" in criterion_fwd_sig)
         criterion_accepts_distractor = "distractor_mask" in criterion_fwd_sig
+        criterion_accepts_proto = ("aux_f16" in criterion_fwd_sig) or ("f16" in criterion_fwd_sig)
+        proto_f16_arg_name = "aux_f16" if "aux_f16" in criterion_fwd_sig else "f16"
         occ_gate_sweep = parse_occ_gate_sweep(str(getattr(args, "occ_gate_sweep", "") or ""))
         occ_joint_gamma_sweep = _parse_positive_float_list(str(getattr(args, "occ_joint_gamma_sweep", "") or ""))
         eval_viterbi = bool(getattr(args, "eval_viterbi", False))
@@ -5314,11 +7232,26 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         eval_tta_hflip = bool(getattr(args, "eval_tta_hflip", False))
         eval_tta_hflip_best_only = bool(getattr(args, "eval_tta_hflip_best_only", True))
         eval_tta_hflip_mode = str(getattr(args, "eval_tta_hflip_mode", "base") or "base").strip().lower()
+        eval_v3 = bool(getattr(args, "eval_v3", False))
+        eval_tta_fusion = str(getattr(args, "eval_tta_fusion", "prob_mean") or "prob_mean").strip().lower()
+        eval_tta_clamp = float(getattr(args, "eval_tta_clamp", 5.0))
+        eval_tta_conf_beta = float(getattr(args, "eval_tta_conf_beta", 2.0))
+        eval_tta_batch_2x = bool(getattr(args, "eval_tta_batch_2x", False))
+        eval_tta_max_batch = max(1, int(getattr(args, "eval_tta_max_batch", 8)))
+        eval_roi_guard4_iou_thresh = float(getattr(args, "eval_roi_guard4_iou_thresh", 0.20))
+        eval_multiscale_640 = bool(getattr(args, "eval_multiscale_640", False))
+        eval_ms640_weight = float(getattr(args, "eval_ms640_weight", 0.65))
+        eval_ms640_max_batch = max(1, int(getattr(args, "eval_ms640_max_batch", 4)))
+        eval_slim_best = bool(getattr(args, "eval_slim_best", False))
 
-        # Gen 4/5/6/6D/8B WSD augmentation cooldown + 2/3-Stage ProgRes tiny_zoom & 256^2 guards
+        # Gen 4/5/6/6D/8B/9 WSD augmentation cooldown + ProgRes guards (incl. 640^2 Polish!)
         aug_cooldown_frac = float(getattr(args, "aug_cooldown_frac", 0.0))
+        aug_cooldown_end_frac = float(max(0.05, min(1.0, float(getattr(args, "aug_cooldown_end_frac", 1.0)))))
         occ_cooldown_floor = float(getattr(args, "occ_cooldown_floor", 0.15))
         empty_logit_cooldown_floor = float(getattr(args, "empty_logit_cooldown_floor", 0.10))
+        b1_longstride_cooldown_floor = float(getattr(args, "b1_longstride_cooldown_floor", 0.05))
+        b1_occ_cooldown_floor = float(getattr(args, "b1_occ_cooldown_floor", 0.20))
+        b1_dist_paste_cooldown_floor = float(getattr(args, "b1_dist_paste_cooldown_floor", 0.15))
         base_occ_aug = float(getattr(args, "occ_aug_prob", 0.0))
         base_copy_paste = float(getattr(args, "copy_paste_prob", 0.0))
         base_hard_distractor = float(getattr(args, "hard_distractor_prob", 0.0))
@@ -5344,8 +7277,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         def _apply_stage_aug_guards(target_hw_val: int, target_t_val: int = 8) -> None:
             if prefetcher is None:
                 return
+            eff_target_hw = target_hw_val if target_hw_val != clip_h else None
             if hasattr(prefetcher, "set_target_size"):
-                prefetcher.set_target_size(target_hw_val if target_hw_val < clip_h else None)
+                prefetcher.set_target_size(eff_target_hw)
+            if mono_t16_to_t8_prefetcher is not None and hasattr(mono_t16_to_t8_prefetcher, "set_target_size"):
+                mono_t16_to_t8_prefetcher.set_target_size(eff_target_hw)
             if not hasattr(prefetcher, "set_aug_probs"):
                 return
             upd: dict[str, Any] = {}
@@ -5364,12 +7300,69 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 upd["prompt_jitter_radius"] = min(base_prompt_jitter_radius, 1) if is_256 else base_prompt_jitter_radius
             if upd:
                 prefetcher.set_aug_probs(**upd)
+                if mono_t16_to_t8_prefetcher is not None and hasattr(mono_t16_to_t8_prefetcher, "set_aug_probs"):
+                    mono_t16_to_t8_prefetcher.set_aug_probs(**upd)
 
         _apply_stage_aug_guards(prog_stages_3d[0][0], prog_stages_3d[0][1])
 
+        # Gen 9 Fix 3 (`#808` §3): Optional monotonic T=16->T=8 multi-stride prefetcher from --t16-manifest
+        t16_manifest_arg = str(getattr(args, "t16_manifest", "") or "").strip()
+        mono_t16_gen = torch.Generator(device="cpu").manual_seed(int(args.seed) + 73919)
+        if (not args.synthetic_smoke) and mono_multistride_t16_prob > 0.0 and t16_manifest_arg:
+            m_t16_path = Path(t16_manifest_arg).expanduser()
+            if m_t16_path.is_file():
+                m_ds_kw: dict[str, Any] = {"verify_sha256": False, "cache_root": args.cache_root}
+                if use_distractor_loss and "load_siblings" in inspect.signature(VOSMemmapDataset.__init__).parameters:
+                    m_ds_kw["load_siblings"] = True
+                m_t16_ds = VOSMemmapDataset(m_t16_path, **m_ds_kw)
+                m_t16_weights = resolve_dataset_sampling_weights(
+                    args.dataset_weights, dataset_counts=m_t16_ds.dataset_counts()
+                )
+                m_loader_kw: dict[str, Any] = {
+                    "rank": ctx.rank,
+                    "world_size": ctx.world_size,
+                    "seed": int(args.seed) + 193,
+                    "shuffle": True,
+                    "dataset_sampling_weights": m_t16_weights,
+                    "num_threads": max(2, int(args.num_loader_threads) // 2),
+                }
+                if worker_cpus is not None and "worker_cpus" in inspect.signature(DistributedVOSLoader.__init__).parameters:
+                    m_loader_kw["worker_cpus"] = worker_cpus
+                m_t16_loader = DistributedVOSLoader(m_t16_ds, args.micro_batch_size, **m_loader_kw)
+                m_pf_kw: dict[str, Any] = {
+                    "dtype": input_dtype,
+                    "training": True,
+                    "augment": bool(args.augment),
+                    "n_slots": 6,
+                    "gpu_queue_depth": 2,
+                    "target_hw": prog_stages_3d[0][0] if prog_stages_3d[0][0] != clip_h else None,
+                    "target_t_len": clip_t,
+                    "long_span_stride_prob": max(0.50, long_span_stride_prob_arg),
+                    "gate_aug_on_bwd": False,
+                    "occ_aug_prob": base_occ_aug,
+                    "occ_aug_v2": bool(getattr(args, "occ_aug_v2", False)),
+                    "copy_paste_prob": base_copy_paste,
+                    "hard_distractor_prob": base_hard_distractor,
+                    "scale_jitter_prob": base_scale_jitter,
+                    "scale_jitter_range": base_scale_jitter_range,
+                    "zoom_out_mean_pad": base_zoom_out_mean_pad,
+                }
+                if worker_cpus is not None:
+                    m_pf_kw["worker_cpus"] = worker_cpus
+                if use_distractor_loss or b1_paste_to_distractor_eff:
+                    m_pf_kw["load_distractors"] = True
+                if b1_paste_to_distractor_eff:
+                    m_pf_kw["b1_paste_to_distractor"] = True
+                mono_t16_to_t8_prefetcher = AsyncVOSBatchPrefetcher(m_t16_loader, ctx.device, **m_pf_kw)
+                if ctx.is_main:
+                    print(
+                        f"[init] Gen 9 monotonic T=16->{clip_t} multi-stride prefetcher ready "
+                        f"(p={mono_multistride_t16_prob:.2f}, clips={len(m_t16_ds):,})",
+                        flush=True,
+                    )
+
         # Gen 7 Stage-4 Real+Synth T=16 adapter (`#668` / `#674` Laws #1 & #2)
         t16_adapter: Any | None = None
-        t16_manifest_arg = str(getattr(args, "t16_manifest", "") or "").strip()
         t16_real_mix_prob = float(getattr(args, "t16_real_mix_prob", 0.70))
         t16_occ_aug_prob = float(getattr(args, "t16_occ_aug_prob", 0.0))
         synth_t16_mode = str(getattr(args, "synthetic_t16_mode", "gen7_safe") or "gen7_safe")
@@ -5456,6 +7449,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
 
         zclip: GPUZClip | FusedGPUZClip | None
         zclip_pass1_fused = False
+        zclip_accepts_hook_state = False
         if bool(getattr(args, "zclip", False)):
             if bool(getattr(args, "fused_zclip", True)) and ctx.device.type == "cuda":
                 zclip = FusedGPUZClip(
@@ -5467,6 +7461,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     guard_nonfinite=True,
                 )
                 zclip_pass1_fused = bool(attach_clip_scale_to_optimizer(optimizer, zclip))
+                if ddp_hook_state is not None:
+                    ddp_hook_state.zclip = zclip
+                zclip_accepts_hook_state = "hook_state" in inspect.signature(zclip.clip).parameters
             else:
                 zclip = GPUZClip(
                     ctx.device,
@@ -5534,6 +7531,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             clear_cache_after: bool = False,
         ) -> dict[str, Any]:
             _drain_deferred_trunk(zero_matrix_grads=False)
+            _clear_vos_q4_caches_safe(criterion)
             eval_loader = val_loader if loader is None else loader
             eval_ds_names = val_dataset_names if ds_names is None else ds_names
             if ctx.device.type == "cuda":
@@ -5544,6 +7542,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             val_crit = base_criterion
             has_ema_shadows = bool(ema is not None and eval_step > 0)
             raw_tta_hflip = bool(eval_tta_hflip and (not eval_tta_hflip_best_only or not has_ema_shadows))
+            raw_eval_v3 = bool(eval_v3 and not has_ema_shadows)
+            raw_ms640 = bool(eval_multiscale_640 and not has_ema_shadows)
             raw_metrics = evaluate_vos_validation(
                 model,
                 eval_loader,
@@ -5571,6 +7571,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 composed_s2l_min_area=composed_s2l_min_area,
                 eval_tta_hflip=raw_tta_hflip,
                 eval_tta_hflip_mode=eval_tta_hflip_mode,
+                eval_v3=raw_eval_v3,
+                eval_tta_fusion=eval_tta_fusion,
+                eval_tta_clamp=eval_tta_clamp,
+                eval_tta_conf_beta=eval_tta_conf_beta,
+                eval_tta_batch_2x=eval_tta_batch_2x,
+                eval_tta_max_batch=eval_tta_max_batch,
+                eval_roi_guard4_iou_thresh=eval_roi_guard4_iou_thresh,
+                eval_multiscale_640=raw_ms640,
+                eval_ms640_weight=eval_ms640_weight,
+                eval_ms640_max_batch=eval_ms640_max_batch,
+                eval_slim_best=False,
             )
             entry: dict[str, Any] = {
                 "event": event_name,
@@ -5652,10 +7663,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         best_decay = d
                         best_metrics = em
                 assert best_metrics is not None and best_decay is not None
-                # Gen 6E/8/8B: run 2-pass SAM2Long / ROI-Zoom / Composed / H-Flip TTA strictly on #1 BestEMA/SWA!
+                # Gen 6E/8/8B/9: run 2-pass SAM2Long / ROI-Zoom / Composed / H-Flip TTA / Eval-v3 / MS-640 strictly on #1 BestEMA/SWA!
                 need_best_repass = bool(
                     ((eval_sam2long or eval_roi_zoom or eval_composed_s2l_rz) and eval_sam2long_best_only)
                     or (eval_tta_hflip and eval_tta_hflip_best_only)
+                    or eval_v3
+                    or eval_multiscale_640
                 )
                 if need_best_repass:
                     best_k_str = f"{best_decay:g}" if isinstance(best_decay, float) else str(best_decay)
@@ -5694,6 +7707,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             composed_s2l_min_area=composed_s2l_min_area,
                             eval_tta_hflip=eval_tta_hflip,
                             eval_tta_hflip_mode=eval_tta_hflip_mode,
+                            eval_v3=eval_v3,
+                            eval_tta_fusion=eval_tta_fusion,
+                            eval_tta_clamp=eval_tta_clamp,
+                            eval_tta_conf_beta=eval_tta_conf_beta,
+                            eval_tta_batch_2x=eval_tta_batch_2x,
+                            eval_tta_max_batch=eval_tta_max_batch,
+                            eval_roi_guard4_iou_thresh=eval_roi_guard4_iou_thresh,
+                            eval_multiscale_640=eval_multiscale_640,
+                            eval_ms640_weight=eval_ms640_weight,
+                            eval_ms640_max_batch=eval_ms640_max_batch,
+                            eval_slim_best=eval_slim_best,
                         )
                     if not swap_has_inv:
                         _invalidate_all_eval_caches()
@@ -5861,11 +7885,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             )
         sprint_cd_frac = float(getattr(args, "sprint_dense_cooldown_frac", 0.20) or 0.0) if has_sprint_vos else 0.0
         self_calib_budget_s = float(getattr(args, "self_calibrate_budget", 0.0) or 0.0)
+        # Gen 9 (`#808` §4.3): Realistic BF16 cooldown slowdown for NVFP4 (1.24x) & MXFP8 (1.12x)
+        eff_bf16_cd_slowdown = 1.24 if nvfp4_enabled else (1.12 if fp8_enabled else 1.0)
         self_calib = (
             SelfCalibratingStepBudget(
                 target_budget_s=max(10.0, self_calib_budget_s - 2.0),
                 stages=prog_stages_3d,
                 fp8_cooldown_frac=fp8_cooldown_frac if fp8_enabled else 0.0,
+                bf16_cooldown_slowdown=eff_bf16_cd_slowdown,
                 sprint_dense_cooldown_frac=sprint_cd_frac,
                 is_asym_kv=bool(getattr(model_cfg, "asym_kv_pool", False)),
                 is_sprint=has_sprint_vos,
@@ -5881,14 +7908,26 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 target_budget_s=max(10.0, float(args.time_budget_s or 600.0)),
                 stages=prog_stages_3d,
                 fp8_cooldown_frac=fp8_cooldown_frac if fp8_enabled else 0.0,
+                bf16_cooldown_slowdown=eff_bf16_cd_slowdown,
                 sprint_dense_cooldown_frac=sprint_cd_frac,
                 is_asym_kv=bool(getattr(model_cfg, "asym_kv_pool", False)),
                 is_sprint=has_sprint_vos,
                 t16_t8_interleave_prob=t16_t8_interleave_prob,
             )
         )
-        # F6c (`#698`): pending_max=20 on BOTH 120s & 600s runs halves flush/sync stalls (10% -> 5%)!
+        # F6c (`#698`) + Gen 9 A4 (`#808` §2): pending_max=50 on >=300s runs!
         pending_max = 20 if (time_budget_s >= 100.0 or self_calib_budget_s >= 100.0) else 10
+        if time_budget_s >= 300.0 or self_calib_budget_s >= 300.0:
+            pending_max = 50
+        launch_depth_cap = max(0, int(getattr(args, "launch_depth_cap", 0)))
+        _step_done_ring: list[torch.cuda.Event] = (
+            [torch.cuda.Event(enable_timing=False) for _ in range(max(2, launch_depth_cap + 1))]
+            if (use_cuda and launch_depth_cap > 0)
+            else []
+        )
+        _bwd_done_ring: list[torch.cuda.Event] = (
+            [torch.cuda.Event(enable_timing=False) for _ in range(2)] if use_cuda else []
+        )
         # F6a (`#698`/`#712`): pre-allocate zero-alloc CUDA event rings for ALL 6 timing phases
         # (0 cudaEventCreate/step AND exact identical sample counts -> sum_ratio in [0.996, 1.000]!)
         _ev_ring_size = pending_max + 4
@@ -6085,9 +8124,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     "frames_per_sec": frames_per_s,
                     "tflops_per_gpu": tflops_gpu,
                 }
-                # W3-1a: Only record CUDA-event optimizer sub-timings on profiled steps so RunningStats
-                # averages genuine measurements rather than skipped non-log zeros.
-                if p.is_log_step or (not has_set_profile_timings):
+                # W3-1a + Gen 9 A4: Only record CUDA-event optimizer sub-timings on profiled steps so RunningStats
+                # averages genuine measurements rather than skipped non-profiled zeros.
+                if p.is_profiled_opt or (not has_set_profile_timings):
                     timing_record["opt_stats_ms"] = opt_sub["stats_ms"]
                     timing_record["opt_decomp_ms"] = opt_sub["decomp_ms"]
                     timing_record["opt_apply_ms"] = opt_sub["apply_ms"]
@@ -6136,12 +8175,33 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         )
             pending.clear()
 
+        # Optional standalone --eval-only-checkpoint mode (0 train steps; runs primary + extra val & saves summary!)
+        eval_only_ckpt = str(getattr(args, "eval_only_checkpoint", "") or "").strip()
+        if eval_only_ckpt:
+            ckpt_p = Path(eval_only_ckpt).expanduser()
+            ckpt_obj = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+            sd_load = ckpt_obj.get("ema_state_dict") or ckpt_obj.get("model_state_dict") or ckpt_obj
+            unwrap_vos_model(raw_model).load_state_dict(sd_load, strict=False)
+            broadcast_model_state(raw_model, src=0)
+            ema = None  # Evaluate loaded weights directly via raw path (with Eval-v3 & MS-640 active!)
+            last_eval_entry = _run_full_eval(
+                int(ckpt_obj.get("step", 0) or 0),
+                0,
+                0.0,
+                clear_cache_after=True,
+            )
+            val_history.append({k: v for k, v in last_eval_entry.items() if k != "event"})
+            total_steps = 0
+
         # 4. Main Training Loop (Pre-barrier full-queue warmup + `while step <= total_steps:` + SelfCalib C1/C2/C3!)
         model.train()
-        warmup_prefetcher_pre_barrier(prefetcher, ctx)
-        # F1b (`#698`): Pin Python main thread to dedicated physical core `cpus[0]` AFTER all worker/compile/DDP threads spawned!
-        if pinned_cpus:
-            main_core_pinned = _pin_main_thread_single_core(pinned_cpus)
+        if total_steps > 0:
+            warmup_prefetcher_pre_barrier(prefetcher, ctx)
+            if mono_t16_to_t8_prefetcher is not None:
+                mono_t16_to_t8_prefetcher.prime(2)
+        # Gen 9 A1 (`#808` §2): F1c post-Step-1 `.backward()` split-core pinning supersedes pre-backward `_pin_main_thread_single_core`
+        # so C++ `pt_autograd_*` threads never inherit `main`'s 1-core mask (`cpu0=main, cpu1=autograd, cpu2=prefetch`).
+        f1c_pinned = False
         seg_wall_start = time.perf_counter()
         fp8_active = fp8_enabled
         sprint_active = has_sprint_vos
@@ -6155,6 +8215,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         has_model_mask_anneal = hasattr(raw_model, "set_mask_anneal_prob")
         has_model_tf = hasattr(raw_model, "set_teacher_force_prob")
         has_pref_set_aug = prefetcher is not None and hasattr(prefetcher, "set_aug_probs")
+        has_pref_bwd_gate = prefetcher is not None and hasattr(prefetcher, "trigger_post_bwd_aug")
 
         def _set_sprint_active_safe(active: bool) -> None:
             try:
@@ -6168,9 +8229,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             if cfg_sp is not None and hasattr(cfg_sp, "active"):
                 cfg_sp.active = bool(active)
 
-        if self_calib is not None and total_steps <= self_calib.check1_step:
+        if self_calib is not None and total_steps > 0 and total_steps <= self_calib.check1_step:
             total_steps = max(total_steps, 200)
-        # Monotonic stage index & pinned boundary steps (`#591` fix c + `#668` Stage-4 T=16)
+        # Monotonic stage index & pinned boundary steps (`#591` fix c + `#668` Stage-4 T=16 + `#808` Stage-4 640^2)
         cur_stage_idx = 0
         pinned_stage_ends: list[int] | None = None
         cur_target_hw = prog_stages_3d[0][0]
@@ -6182,10 +8243,15 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             len(prog_stages_3d) - 1,
         )
         final_stage_start_step: int | None = None
-        t16_stage_start_step: int | None = None
+        c3_stage_start_step: int | None = None
+        dist_ramp_start_step: int | None = None
 
         step = 1
         while step <= total_steps:
+            # Gen 9 A2 (`#808` §2): Cap CPU launch queue depth via lightweight 2-slot CUDA event ring
+            if _step_done_ring and step > launch_depth_cap:
+                _step_done_ring[(step - 1 - launch_depth_cap) % len(_step_done_ring)].synchronize()
+
             progress = float(step - 1) / float(max(1, total_steps))
             scale = lr_multiplier(
                 step - 1,
@@ -6316,8 +8382,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             cur_target_t = prog_stages_3d[cur_stage_idx][1]
             if cur_stage_idx >= c2_stage_idx and final_stage_start_step is None:
                 final_stage_start_step = step
-            if cur_target_t > clip_t and t16_stage_start_step is None:
-                t16_stage_start_step = step
+            if (cur_target_t > clip_t or cur_target_hw > clip_h) and c3_stage_start_step is None:
+                c3_stage_start_step = step
+            if use_distractor_loss and distractor_stage1_weight >= 0.0 and cur_stage_idx >= distractor_ramp_start_stage and dist_ramp_start_step is None:
+                dist_ramp_start_step = step
 
             in_low_res = cur_target_hw < clip_h
             is_256_stage = cur_target_hw <= 256
@@ -6330,6 +8398,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
 
             if (cur_target_hw, cur_target_t) != (prev_target_hw, prev_target_t):
                 _drain_deferred_trunk(zero_matrix_grads=True)
+                _clear_vos_q4_caches_safe(criterion)
                 # Flush prior-stage steps before resolution/horizon switch so cold-compile spikes never smear!
                 if pending:
                     if use_cuda:
@@ -6365,9 +8434,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 prev_target_t = cur_target_t
                 is_stage_entry_step = True
 
-            if aug_cooldown_frac > 0.0 and progress >= (1.0 - aug_cooldown_frac):
-                cd_u = min(1.0, max(0.0, (progress - (1.0 - aug_cooldown_frac)) / max(1e-6, aug_cooldown_frac)))
-                remain = 1.0 - cd_u
+            # Gen 9 Fix 1 (`#808` §3): aug cooldown finishes at `aug_cooldown_end_frac` (0.90 -> BF16 CD stationary!)
+            cd_start = max(0.0, aug_cooldown_end_frac - aug_cooldown_frac)
+            cd_span = max(1e-6, aug_cooldown_end_frac - cd_start)
+            in_aug_cd = aug_cooldown_frac > 0.0 and progress >= cd_start
+            cd_remain = (
+                1.0 - min(1.0, max(0.0, (progress - cd_start) / cd_span))
+                if in_aug_cd
+                else 1.0
+            )
+            if in_aug_cd:
+                remain = cd_remain
                 occ_floor = min(base_occ_aug, occ_cooldown_floor)
                 cur_occ_aug = (
                     t16_occ_aug_prob
@@ -6402,16 +8479,37 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         cd_kwargs["aniso_ar_prob"] = base_aniso_ar * remain
                     elif "aspect_ratio_jitter" in set_aug_sig:
                         cd_kwargs["aspect_ratio_jitter"] = base_aniso_ar * remain
+                    if base_b1_longstride > 0.0 and "b1_longstride_prob" in set_aug_sig:
+                        b1_fl = min(base_b1_longstride, b1_longstride_cooldown_floor)
+                        b1_occ_fl = min(base_b1_occ, b1_occ_cooldown_floor)
+                        b1_dp_fl = min(base_b1_dist_paste, b1_dist_paste_cooldown_floor)
+                        cd_kwargs["b1_longstride_prob"] = b1_fl + (base_b1_longstride - b1_fl) * remain
+                        cd_kwargs["b1_occ_prob"] = b1_occ_fl + (base_b1_occ - b1_occ_fl) * remain
+                        cd_kwargs["b1_dist_paste_prob"] = b1_dp_fl + (base_b1_dist_paste - b1_dp_fl) * remain
                     prefetcher.set_aug_probs(**cd_kwargs)  # type: ignore[union-attr]
                 if has_crit_set_empty and do_scalar_sched_update:
                     emp_floor = min(base_empty_max_logit_weight, empty_logit_cooldown_floor)
                     criterion.set_empty_max_logit_weight(
                         emp_floor + (base_empty_max_logit_weight - emp_floor) * remain
                     )
-                if use_distractor_loss and distractor_cooldown_floor >= 0.0 and has_crit_set_dist and do_scalar_sched_update:
+
+            # Gen 9 Fix 2 (`#808` §3): L_dist Stage-1 ramp (`stage1_weight` -> full over `ramp_steps`) + cosine cooldown!
+            if use_distractor_loss and has_crit_set_dist and do_scalar_sched_update:
+                if distractor_stage1_weight >= 0.0:
+                    if dist_ramp_start_step is None:
+                        cur_dist_w = distractor_stage1_weight
+                    else:
+                        ramp_u = min(1.0, max(0.0, float(step - dist_ramp_start_step) / float(distractor_ramp_steps)))
+                        cur_dist_w = distractor_stage1_weight + (distractor_loss_weight - distractor_stage1_weight) * ramp_u
+                    if in_aug_cd and distractor_cooldown_floor >= 0.0:
+                        d_floor = min(cur_dist_w, distractor_cooldown_floor)
+                        cos_d = 0.5 * (1.0 + math.cos(math.pi * (1.0 - cd_remain)))
+                        cur_dist_w = d_floor + (cur_dist_w - d_floor) * cos_d
+                    criterion.set_distractor_loss_weight(cur_dist_w)
+                elif in_aug_cd and distractor_cooldown_floor >= 0.0:
                     d_floor = min(distractor_loss_weight, distractor_cooldown_floor)
                     criterion.set_distractor_loss_weight(
-                        d_floor + (distractor_loss_weight - d_floor) * remain
+                        d_floor + (distractor_loss_weight - d_floor) * cd_remain
                     )
 
             # Optional family-specific progressive training schedules (EoMT / StreamHyena-Mem)
@@ -6440,16 +8538,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             )
             eff_c3_offset = (
                 max(self_calib.check3_offset_steps, 16)
-                if (self_calib is not None and t16_t8_interleave_prob > 0.0)
+                if (self_calib is not None and has_t16_stage and t16_t8_interleave_prob > 0.0)
                 else (self_calib.check3_offset_steps if self_calib is not None else 10)
             )
             is_self_calib_c3 = (
                 self_calib is not None
-                and has_t16_stage
+                and has_stage4_c3
                 and self_calib.check1_done
                 and (not self_calib.check3_done)
-                and t16_stage_start_step is not None
-                and step == (t16_stage_start_step + eff_c3_offset)
+                and c3_stage_start_step is not None
+                and step == (c3_stage_start_step + eff_c3_offset)
             )
             is_profile_allreduce = step in profile_steps
             is_log_step = step == 1 or step % int(args.log_every) == 0 or step == total_steps
@@ -6498,6 +8596,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             if use_t16_this_step and t16_t8_interleave_prob > 0.0:
                 if float(torch.rand((), generator=t16_interleave_gen).item()) < t16_t8_interleave_prob:
                     use_t16_this_step = False
+            use_mono_t16_t8_this_step = bool(
+                (not use_t16_this_step)
+                and mono_t16_to_t8_prefetcher is not None
+                and mono_multistride_t16_prob > 0.0
+                and float(torch.rand((), generator=mono_t16_gen).item()) < mono_multistride_t16_prob
+            )
+            if ddp_hook_state is not None:
+                ddp_hook_state.reset_step()
 
             assert prefetcher is not None
             for micro_step in range(ga_int):
@@ -6512,6 +8618,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             target_t=cur_target_t,
                             resize_fn=resize_vos_batch_gpu,
                         )
+                    elif use_mono_t16_t8_this_step and mono_t16_to_t8_prefetcher is not None:
+                        batch = mono_t16_to_t8_prefetcher.next_batch()
                     else:
                         batch = prefetcher.next_batch()
                     d1.record()
@@ -6524,6 +8632,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             target_t=cur_target_t,
                             resize_fn=resize_vos_batch_gpu,
                         )
+                    elif use_mono_t16_t8_this_step and mono_t16_to_t8_prefetcher is not None:
+                        batch = mono_t16_to_t8_prefetcher.next_batch()
                     else:
                         batch = prefetcher.next_batch()
                 cpu_data_ms += (time.perf_counter() - t_d0) * 1000.0
@@ -6549,10 +8659,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     tf0 = time.perf_counter()
 
                 with amp_ctx_factory():
-                    out = model(batch.frames, prompt_in, return_aux=(use_aux_sup or use_corr_aux))
+                    out = model(
+                        batch.frames,
+                        prompt_in,
+                        return_aux=(use_aux_sup or use_corr_aux or use_proto_loss),
+                    )
                     crit_extra: dict[str, Any] = {}
-                    corr_aux_payload = out.get("corr_aux") if use_corr_aux else None
-                    if corr_aux_payload:
+                    corr_aux_payload = out.get("corr_aux") if (use_corr_aux or use_proto_loss) else None
+                    if corr_aux_payload and use_corr_aux:
                         corr_aux_payload = _enrich_corr_aux_bwd_warp(corr_aux_payload, batch.target_masks)
                     if criterion_accepts_corr_aux and corr_aux_payload:
                         crit_extra["corr_aux_dict"] = corr_aux_payload
@@ -6580,6 +8694,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             crit_extra["pass1_aux_weight"] = pass1_aux_weight
                     if use_distractor_loss and criterion_accepts_distractor:
                         crit_extra["distractor_mask"] = batch.distractor_mask
+                    if use_proto_loss and criterion_accepts_proto:
+                        f16_t = out.get("aux_f16")
+                        if f16_t is None:
+                            f16_t = out.get("f16")
+                        if f16_t is not None:
+                            crit_extra[proto_f16_arg_name] = f16_t
                     loss, _ = criterion(
                         out["mask_logits"],
                         batch.target_masks,
@@ -6647,6 +8767,26 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     cpu_bwd_ms += (time.perf_counter() - tb0) * 1000.0
             assert loss_accum is not None
 
+            # Gen 9 A1 (`#808` §2): F1c post-Step-1 `.backward()` split-core pinning (`cpu0=main, cpu1=autograd, cpu2=prefetch`)
+            if (not f1c_pinned) and pinned_cpus:
+                f1c_info = _pin_rank_threads_f1c(pinned_cpus, prefetcher=prefetcher)
+                main_core_pinned = f1c_info.get("main")
+                f1c_pinned = True
+                if ctx.is_main:
+                    print(
+                        f"[init] Gen 9 F1c post-bwd split-core pinned: main={f1c_info['main']} "
+                        f"autograd={f1c_info['autograd']} (n_tids={len(f1c_info['autograd_tids'])}) "
+                        f"prefetch={f1c_info['prefetch']}",
+                        flush=True,
+                    )
+
+            # Gen 9 A2 (`#808` §2): Gate GPU aug on post-backward event so `_copy_stream` runs inside AllReduce/Opt bubble!
+            if use_cuda and has_pref_bwd_gate and _bwd_done_ring:
+                ev_bwd = _bwd_done_ring[step & 1]
+                ev_bwd.record()
+                prefetcher.set_bwd_done_event(ev_bwd)  # type: ignore[union-attr]
+                prefetcher.trigger_post_bwd_aug()  # type: ignore[union-attr]
+
             if is_profile_allreduce and ctx.is_distributed:
                 standalone_ar_ms = manual_allreduce_grads(
                     raw_model, ctx.world_size, bf16_compress=use_bf16_allreduce
@@ -6654,7 +8794,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
 
             grad_norm_t: torch.Tensor | None = None
             if zclip is not None:
-                grad_norm_t = zclip.clip(raw_model.parameters())
+                if ddp_hook_state is not None and zclip_accepts_hook_state:
+                    grad_norm_t = zclip.clip(
+                        raw_model.parameters(),
+                        hook_state=ddp_hook_state,
+                        allow_hook=(not is_profile_allreduce),
+                    )
+                else:
+                    grad_norm_t = zclip.clip(raw_model.parameters())
             elif args.grad_clip > 0.0:
                 grad_norm_t = torch.nn.utils.clip_grad_norm_(
                     raw_model.parameters(), float(args.grad_clip)
@@ -6666,8 +8813,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
 
             # Pre-compute flush condition before optimizer.step_async so W3-4 (`defer_trunk_wait`)
             # NEVER defers on a flush/log/eval/profile/stage-entry/final step (`#648` Trap #3)!
+            # Gen 9 A4 (`#808` §2): decouple `is_log_step` from `should_flush` when `pending_max >= 50`!
+            flush_on_log = is_log_step if pending_max < 50 else (step == 1 or step == total_steps)
             should_flush = (
-                is_log_step
+                flush_on_log
                 or should_eval
                 or is_profile_allreduce
                 or is_stage_entry_step
@@ -6685,9 +8834,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 and (not should_flush)
                 and ddp_rebuilt
             )
+            profile_opt_this_step = bool(should_flush or step == 4)
             if has_set_profile_timings:
-                # F4 (`#670`): pre-capture W3-1a timed CG on step == 4 (inside entry_steps_per_stage=6) instead of step 10!
-                optimizer.set_profile_timings(bool(is_log_step or step == 4))  # type: ignore[attr-defined]
+                # F4 (`#670`) + Gen 9 A4 (`#808`): pre-capture W3-1a timed CG on step == 4 & profile on flush steps!
+                optimizer.set_profile_timings(profile_opt_this_step)  # type: ignore[attr-defined]
 
             opt_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
             cpu_opt_ms = 0.0
@@ -6764,6 +8914,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
 
             if use_cuda and step_evs is not None:
                 step_evs[1].record()
+            if _step_done_ring:
+                _step_done_ring[(step - 1) % len(_step_done_ring)].record()
             cpu_step_ms = (time.perf_counter() - t_cpu_step0) * 1000.0
 
             pending.append(
@@ -6793,6 +8945,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     target_t=int(cur_target_t if use_t16_this_step else clip_t),
                     sprint_active=bool(sprint_active),
                     has_detailed_timing=True,
+                    is_profiled_opt=profile_opt_this_step,
                 )
             )
 
@@ -6878,18 +9031,24 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     bcast_c3 = torch.zeros(1, device=ctx.device, dtype=torch.int64)
                     active_s_c3 = 0.0
                     jit_s_c3 = 0.0
-                    med_ms_t16 = 280.0
+                    med_ms_s4 = 280.0
                     med_ms_t8: float | None = None
                     if ctx.is_main:
                         f_hw3, f_t3, _ = prog_stages_3d[-1]
                         active_s_c3, jit_s_c3 = self_calib.compute_active_and_jit()
-                        med_ms_t16 = self_calib.steady_ms_for_key(f_hw3, f_t3, default_ms=280.0, window=8)
-                        if t16_t8_interleave_prob > 0.0:
+                        med_ms_s4 = self_calib.steady_ms_for_key(
+                            f_hw3, f_t3, default_ms=(280.0 if f_t3 > clip_t else 260.0), window=8
+                        )
+                        if f_t3 > clip_t and t16_t8_interleave_prob > 0.0:
                             med_ms_t8 = self_calib.steady_ms_for_key(
-                                f_hw3, int(clip_t), default_ms=med_ms_t16 / 1.74, window=10
+                                f_hw3, int(clip_t), default_ms=med_ms_s4 / 1.74, window=10
                             )
                         locked_c3 = self_calib.update_check3(
-                            step=step, elapsed_wall_s=active_s_c3, ms_t16=med_ms_t16, ms_t8=med_ms_t8
+                            step=step,
+                            elapsed_wall_s=active_s_c3,
+                            ms_stage4=med_ms_s4,
+                            ms_t8=med_ms_t8,
+                            already_in_bf16_cd=bool(fp8_enabled and not fp8_active),
                         )
                         bcast_c3[0] = int(locked_c3)
                     if ctx.is_distributed:
@@ -6907,7 +9066,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         )
                         print(
                             f"[self-calib C3] step={step} active={active_s_c3:.1f}s jit={jit_s_c3:.1f}s "
-                            f"wall={cum_train_wall_s:.1f}s ms_t16={med_ms_t16:.1f}ms{t8_msg} -> "
+                            f"wall={cum_train_wall_s:.1f}s ms_s4={med_ms_s4:.1f}ms{t8_msg} -> "
                             f"locked final_total_steps={total_steps}",
                             flush=True,
                         )
@@ -7136,6 +9295,21 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             if "tta_hflip_composed_s2l_rz_hmm_bayes_jf" in last_eval_entry["raw"]:
                 results_dict["final_val_tta_hflip_composed_s2l_rz_hmm_bayes_jf"] = last_eval_entry["raw"]["tta_hflip_composed_s2l_rz_hmm_bayes_jf"]
                 results_dict["final_val_tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"] = last_eval_entry["raw"]["tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"]
+            for _v3_k in (
+                "eval_v3_hmm_v2_jf",
+                "eval_v3_roi_v3_jf",
+                "eval_v3_composed_jf",
+                "eval_v3_tta_jf",
+                "eval_v3_tta_hmm_v2_jf",
+                "eval_v3_tta_composed_jf",
+                "ms640_tta_jf",
+                "ms640_tta_composed_jf",
+                "ms640_tta_composed_s2l_rz_hmm_best",
+                "eval_v3_ms640_hmm_v2_jf",
+                "eval_v3_ms640_std_hmm_jf",
+            ):
+                if _v3_k in last_eval_entry["raw"]:
+                    results_dict[f"final_val_{_v3_k}"] = last_eval_entry["raw"][_v3_k]
             if "ema" in last_eval_entry:
                 results_dict["final_val_ema"] = last_eval_entry["ema"]
                 results_dict["final_ema_val_jf"] = last_eval_entry["ema_val_jf"]
@@ -7201,6 +9375,21 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 if "tta_hflip_composed_s2l_rz_hmm_bayes_jf" in last_eval_entry["ema"]:
                     results_dict["final_ema_tta_hflip_composed_s2l_rz_hmm_bayes_jf"] = last_eval_entry["ema"]["tta_hflip_composed_s2l_rz_hmm_bayes_jf"]
                     results_dict["final_ema_tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"] = last_eval_entry["ema"]["tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"]
+                for _v3_k in (
+                    "eval_v3_hmm_v2_jf",
+                    "eval_v3_roi_v3_jf",
+                    "eval_v3_composed_jf",
+                    "eval_v3_tta_jf",
+                    "eval_v3_tta_hmm_v2_jf",
+                    "eval_v3_tta_composed_jf",
+                    "ms640_tta_jf",
+                    "ms640_tta_composed_jf",
+                    "ms640_tta_composed_s2l_rz_hmm_best",
+                    "eval_v3_ms640_hmm_v2_jf",
+                    "eval_v3_ms640_std_hmm_jf",
+                ):
+                    if _v3_k in last_eval_entry["ema"]:
+                        results_dict[f"final_ema_{_v3_k}"] = last_eval_entry["ema"][_v3_k]
         if iso_calibration is not None:
             results_dict["iso_time_calibration"] = iso_calibration
         if extra_eval_entry is not None:
@@ -7265,6 +9454,47 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "tta_hflip_composed_s2l_rz_hmm_bayes_jf",
                 "tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma",
                 "tta_hflip_composed_s2l_rz_hmm_bayes_by_gamma",
+                "eval_v3_hmm_v2",
+                "eval_v3_hmm_v2_jf",
+                "eval_v3_hmm_v2_best_gamma",
+                "eval_v3_hmm_v2_by_gamma",
+                "eval_v3_roi_v3",
+                "eval_v3_roi_v3_jf",
+                "eval_v3_composed_raw",
+                "eval_v3_composed_raw_jf",
+                "eval_v3_composed",
+                "eval_v3_composed_jf",
+                "eval_v3_composed_best_gamma",
+                "eval_v3_composed_by_gamma",
+                "eval_v3_tta",
+                "eval_v3_tta_jf",
+                "eval_v3_tta_fusion",
+                "eval_v3_tta_hmm_v2",
+                "eval_v3_tta_hmm_v2_jf",
+                "eval_v3_tta_hmm_v2_best_gamma",
+                "eval_v3_tta_hmm_v2_by_gamma",
+                "eval_v3_tta_composed_raw",
+                "eval_v3_tta_composed_raw_jf",
+                "eval_v3_tta_composed",
+                "eval_v3_tta_composed_jf",
+                "eval_v3_tta_composed_best_gamma",
+                "eval_v3_tta_composed_by_gamma",
+                "ms640_tta",
+                "ms640_tta_jf",
+                "ms640_tta_composed",
+                "ms640_tta_composed_jf",
+                "ms640_tta_composed_hmm",
+                "ms640_tta_composed_by_gamma",
+                "ms640_tta_composed_best_gamma",
+                "ms640_tta_composed_s2l_rz_hmm_best",
+                "eval_v3_ms640_hmm_v2",
+                "eval_v3_ms640_hmm_v2_jf",
+                "eval_v3_ms640_hmm_v2_best_gamma",
+                "eval_v3_ms640_hmm_v2_by_gamma",
+                "eval_v3_ms640_std_hmm",
+                "eval_v3_ms640_std_hmm_jf",
+                "eval_v3_ms640_std_hmm_best_gamma",
+                "eval_v3_ms640_std_hmm_by_gamma",
             }
             extra_raw = extra_eval_entry["raw"]
             results_dict["extra_val_manifest"] = extra_val_manifest_path
@@ -7371,6 +9601,21 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 if "tta_hflip_composed_s2l_rz_hmm_bayes_jf" in extra_ema:
                     results_dict["extra_val_ema_tta_hflip_composed_s2l_rz_hmm_bayes_jf"] = extra_ema["tta_hflip_composed_s2l_rz_hmm_bayes_jf"]
                     results_dict["extra_val_ema_tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"] = extra_ema["tta_hflip_composed_s2l_rz_hmm_bayes_best_gamma"]
+                for _v3_k in (
+                    "eval_v3_hmm_v2_jf",
+                    "eval_v3_roi_v3_jf",
+                    "eval_v3_composed_jf",
+                    "eval_v3_tta_jf",
+                    "eval_v3_tta_hmm_v2_jf",
+                    "eval_v3_tta_composed_jf",
+                    "ms640_tta_jf",
+                    "ms640_tta_composed_jf",
+                    "ms640_tta_composed_s2l_rz_hmm_best",
+                    "eval_v3_ms640_hmm_v2_jf",
+                    "eval_v3_ms640_std_hmm_jf",
+                ):
+                    if _v3_k in extra_ema:
+                        results_dict[f"extra_val_ema_{_v3_k}"] = extra_ema[_v3_k]
                 if last_eval_entry is not None and "best_ema_decay" in last_eval_entry:
                     p_bd = last_eval_entry["best_ema_decay"]
                     pkey = f"{float(p_bd):g}" if isinstance(p_bd, (int, float)) else str(p_bd)
@@ -7475,6 +9720,27 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "eval_tta_hflip": eval_tta_hflip,
                 "eval_tta_hflip_best_only": eval_tta_hflip_best_only,
                 "eval_tta_hflip_mode": eval_tta_hflip_mode,
+                "eval_v3": eval_v3,
+                "eval_tta_fusion": eval_tta_fusion,
+                "eval_tta_batch_2x": eval_tta_batch_2x,
+                "eval_multiscale_640": eval_multiscale_640,
+                "vos_loss_backend": vos_loss_backend_active,
+                "fused_ddp_zclip_hook_active": ddp_hook_state is not None,
+                "launch_depth_cap": launch_depth_cap,
+                "gate_aug_on_bwd": bool(getattr(args, "gate_aug_on_bwd", False)),
+                "aug_cooldown_end_frac": aug_cooldown_end_frac,
+                "temporal_stride_mode": temporal_stride_mode_arg,
+                "b1_longstride_prob": base_b1_longstride,
+                "b1_occ_prob": base_b1_occ,
+                "b1_dist_paste_prob": base_b1_dist_paste,
+                "b1_paste_to_distractor": b1_paste_to_distractor_eff,
+                "distractor_stage1_weight": distractor_stage1_weight,
+                "distractor_ramp_start_stage": distractor_ramp_start_stage,
+                "distractor_ramp_steps": distractor_ramp_steps,
+                "proto_loss_weight": proto_loss_weight,
+                "flicker_loss_weight": flicker_loss_weight,
+                "flicker_occ_weight": flicker_occ_weight,
+                "has_640_polish_stage": has_640_polish_stage,
                 "distractor_loss_weight": distractor_loss_weight,
                 "distractor_margin": distractor_margin,
                 "distractor_gamma": distractor_gamma,
@@ -7509,7 +9775,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "frame_blur_prob": base_frame_blur,
                 "anchor_swap_monotonic": getattr(args, "anchor_swap_monotonic", None),
                 "temporal_stride_prob": base_temporal_stride,
-                "temporal_stride_v2": bool(getattr(args, "temporal_stride_v2", False) and base_temporal_stride > 0.0),
+                "temporal_stride_v2": bool(getattr(args, "temporal_stride_v2", False)),
                 "prompt_part_drop_prob": base_prompt_part_drop,
                 "tiny_zoom_in_prob": base_tiny_zoom_in,
                 "scale_jitter_prob": base_scale_jitter,
@@ -7608,6 +9874,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             prefetcher.close()
         if real_t16_prefetcher is not None:
             real_t16_prefetcher.close()
+        if mono_t16_to_t8_prefetcher is not None:
+            mono_t16_to_t8_prefetcher.close()
         if optimizer is not None and hasattr(optimizer, "close"):
             optimizer.close()
         if not had_exception:

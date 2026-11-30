@@ -565,6 +565,10 @@ _DEFAULT_NO_WD_SEGMENTS: frozenset[str] = frozenset(
         "positional_embedding",
         # GDN2 / GDN2-M3 dynamic gate & temporal RoPE/MIMO projections (#620 / #624)
         *_GDN2_NO_WD_SEGMENTS,
+        # Gen 9 CausalObjDistQ8 zero-init residual gates & learnable query bank (#804)
+        "gate_fg",
+        "gate_bg",
+        "base_queries",
     }
 )
 
@@ -913,10 +917,12 @@ def select_owned_specs(
 
 
 def _is_gdn2_no_wd_name(param_name: str) -> bool:
-    """Return True if any path segment matches a GDN2 / GDN2-M3 dynamic gate/M3 projection."""
+    """Return True if any path segment matches a GDN2 / GDN2-M3 / Gen 9 no-WD gate or query bank."""
     for seg in param_name.split("."):
         low = seg.lower()
-        if low != "_orig_mod" and low in _GDN2_NO_WD_SEGMENTS:
+        if low != "_orig_mod" and (
+            low in _GDN2_NO_WD_SEGMENTS or low in ("gate_fg", "gate_bg", "base_queries")
+        ):
             return True
     return False
 
@@ -1046,6 +1052,10 @@ _AUX_CONV_NORMUON_EXCLUDE_SEGMENTS: frozenset[str] = frozenset(
         "nsa_gate",
         # GDN2 / GDN2-M3 dynamic gates & temporal RoPE/MIMO projections (never promote to NorMuon)
         *_GDN2_NO_WD_SEGMENTS,
+        # Gen 9 CausalObjDistQ8 zero-init residual gates & learnable query bank (#804)
+        "gate_fg",
+        "gate_bg",
+        "base_queries",
     }
 )
 
@@ -1096,6 +1106,7 @@ _AUX_CORR_LR_SCALE_TOKENS: tuple[str, ...] = (
     "feedback_proj",
     "iter_fb",
     "iter_corr",
+    "obj_dist_q8",
 )
 
 

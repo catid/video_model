@@ -4022,9 +4022,24 @@ def patch_vos_loss_v2(
     )
 
 
+from second_opt.vos.loss_kernels_q4 import (
+    VOSLossQ4,
+    clear_vos_q4_caches,
+    make_vos_loss_q4,
+)
+from second_opt.vos.regional_compile import (
+    CompilableVOSLoss,
+    make_compilable_vos_loss,
+)
+
 __all__ = [
+    "CompilableVOSLoss",
     "FusedVOSLossV2",
+    "VOSLossQ4",
+    "clear_vos_q4_caches",
     "compute_joint_empty_from_top_z",
     "lovasz_tile_stratified_sample",
+    "make_compilable_vos_loss",
+    "make_vos_loss_q4",
     "patch_vos_loss_v2",
 ]
