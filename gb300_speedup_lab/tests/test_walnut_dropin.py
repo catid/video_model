@@ -87,6 +87,7 @@ def test_presets_resolve_and_validate() -> None:
         "s16_gen9_full_ddp",
         "s16_gen9_dense_cg",
         "s16_gen9_q1v2_cg",
+        "s17_gen9_gluon_ddp",
     )
     for name in legacy + gen7_s9 + gen7_s10 + gen8b_s14 + gen9_s16:
         assert name in WALNUT_PRESETS
@@ -258,6 +259,17 @@ def test_presets_resolve_and_validate() -> None:
         "ddp_bf16_zclip_hook",
     }.issubset(s16_full)
     assert "trunk_cudagraph" not in s16_full
+    assert "gluon_nvfp4_hyena_sm103" not in s16_full
+
+    # `s17_gen9_gluon_ddp`: Stage-2 Blackwell `sm_103` Gluon DDP flagship (`s16_gen9_full_ddp + gluon_nvfp4_hyena_sm103`, `0` CG!)
+    s17_gluon = resolve_preset_features("s17_gen9_gluon_ddp")
+    assert set(s17_gluon) == set(s16_full) | {"gluon_nvfp4_hyena_sm103"}
+    assert "trunk_cudagraph" not in s17_gluon
+    assert s17_gluon.index("hyena_640_wave10") < s17_gluon.index("gluon_nvfp4_hyena_sm103")
+    with pytest.raises(ValueError, match="legacy trunk patches"):
+        resolve_preset_features(preset="s14_q1_ult3", features=["gluon_nvfp4_hyena_sm103"])
+    with pytest.raises(ValueError, match="legacy trunk patches"):
+        resolve_preset_features(preset="s17_gen9_gluon_ddp", features=["wave7_q1_nvfp4_qkv"])
     assert "hyena_640_wave10" in resolve_preset_features("s16_gen9_q1v2_cg")
 
     # Gen 9 conflict guards
@@ -2033,6 +2045,7 @@ def test_gen9_s16_helpers_and_hooks_cpu() -> None:
     from second_opt.vos.metrics import VOSLoss
 
     # 1. Gen 9 Q1-v2 Hybrid defaults to `nvfp4_min_m=8000` (256^2 unlock); `s16_gen9_dense_cg` stays `10000`
+    assert _resolve_nvfp4_min_m(resolve_preset_features("s17_gen9_gluon_ddp"), None) == 8000
     assert _resolve_nvfp4_min_m(resolve_preset_features("s16_gen9_full_ddp"), None) == 8000
     assert _resolve_nvfp4_min_m(resolve_preset_features("s16_gen9_q1v2_cg"), None) == 8000
     assert _resolve_nvfp4_min_m(resolve_preset_features("s16_gen9_dense_cg"), None) == 10000
@@ -2160,15 +2173,40 @@ def test_gen9_s16_helpers_and_hooks_cpu() -> None:
     assert h.meta["ddp_bf16_zclip_hook"]["expected_trainable_numel"] == sum(p.numel() for p in tiny.parameters())
 
 
-    # 6. `apply_walnut_pre_opt_stack` must dispatch `hyena_640_wave10` (not silently drop it!)
-    pre_h640 = apply_walnut_pre_opt_stack(
-        nn.Sequential(nn.Linear(8, 8)),
+    # 6. `apply_walnut_pre_opt_stack` must dispatch BOTH `hyena_640_wave10` and `gluon_nvfp4_hyena_sm103`,
+    #    and ALWAYS wrap Gluon strictly ON TOP of Wave-10 (`512^2` -> Gluon, `640^2` -> Wave-10) even across 2 calls!
+    from second_opt.vos.hyena_nd import HyenaND3D
+    from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_hyena_sm103 import _gluon_hyena_forward_from_qkv
+    from gb300_speedup_lab.loss_corr.hyena_640_gridz_and_fft_wave10 import _w10_hyena_forward_from_qkv
+
+    h_one = HyenaND3D(d_model=64, kernel_groups=8, l_cache=(2, 8, 8), film_mode="none", backend="pytorch")
+    pre_both = apply_walnut_pre_opt_stack(
+        h_one,
         preset=None,
-        features=["hyena_640_wave10"],
+        features=["gluon_nvfp4_hyena_sm103", "hyena_640_wave10"],  # deliberately reversed input order!
         fp8_enabled=False,
     )
-    assert "hyena_640_wave10" in pre_h640["applied_pre_opt"]
-    assert "hyena_640_wave10" in pre_h640
+    assert "hyena_640_wave10" in pre_both["applied_pre_opt"]
+    assert "gluon_nvfp4_hyena_sm103" in pre_both["applied_pre_opt"]
+    assert pre_both["hyena_640_wave10"]["patched"] == 1
+    assert pre_both["gluon_nvfp4_hyena_sm103"]["hyena_patched"] == 1
+    assert h_one._forward_from_qkv.__func__ is _gluon_hyena_forward_from_qkv
+    assert h_one._orig_gluon_forward_from_qkv.__func__ is _w10_hyena_forward_from_qkv
+
+    # Out-of-order 2-call safety: Gluon first, then Wave-10 -> MUST re-layer Gluon on top of Wave-10!
+    h_two = HyenaND3D(d_model=64, kernel_groups=8, l_cache=(2, 8, 8), film_mode="none", backend="pytorch")
+    apply_walnut_pre_opt_stack(h_two, preset=None, features=["gluon_nvfp4_hyena_sm103"], fp8_enabled=False)
+    pre_two = apply_walnut_pre_opt_stack(h_two, preset=None, features=["hyena_640_wave10"], fp8_enabled=False)
+    assert pre_two["hyena_640_wave10"]["patched"] == 1
+    assert pre_two["gluon_nvfp4_hyena_sm103"]["hyena_patched"] == 1
+    assert h_two._forward_from_qkv.__func__ is _gluon_hyena_forward_from_qkv
+    assert h_two._orig_gluon_forward_from_qkv.__func__ is _w10_hyena_forward_from_qkv
+    # Toggle helper on WalnutStackHandle
+    h_gl = WalnutStackHandle(model=h_two, raw_model=h_two)
+    assert h_gl.set_gluon_sm103_enabled(False) == 1
+    assert h_two._gluon_hyena_fft64_enabled is False
+    assert h_gl.set_gluon_sm103_enabled(True) == 1
+    assert h_two._gluon_hyena_fft64_enabled is True
 
 
 @requires_cuda
@@ -2418,5 +2456,178 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
         del h_ll
         torch.cuda.empty_cache()
         gc.collect()
+
+
+@requires_cuda
+def test_gen9_s17_gluon_ddp_2tap_devos_ic2_ptrbank_gpu() -> None:
+    """Fast (`<30s` GPU lock) live-`1716a62` `2-Tap+DeVOS+IC2+PtrBank` GB300 verification for `s17_gen9_gluon_ddp` (`4c32638`):
+      - Proves `gluon_nvfp4_hyena_sm103` (`blocks_patched=8, hyena_patched=2`) wraps cleanly ON TOP of `hyena_640_wave10`,
+        with `22/22` original `nn.GroupNorm` (`0` `RMSNorm2D`), `0` Trunk/Loss CG, `VOSLossGen9V2`, `HexaPowerEMASWA`,
+      - At `512^2` (`B=2, T=8`): proves Gluon `hnd_fft64_fwd`, `hnd_fft64_bwd`, `nv4_dtma72k`, & `nv4_b3_tma40k` ACTUALLY
+        execute (zero silent fallback!), finite loss/grads, `0` DDP grad-stride mismatches, `0` steady recompiles,
+      - At `640^2` (`B=4, T=8 -> N_frames=65,536 > 65,535`): proves `nv4_tma40k` (`40 KiB` TMA `Q64`) fires AND `640^2`
+        Hyena cleanly delegates to `hyena_640_wave10`, `0` DDP grad-stride mismatches, `0` steady recompiles,
+      - Step-90% BF16 cooldown at BOTH `512^2` and `640^2` (`0` recompiles, `fp8=48, nvfp4=7, nvfp4_qkv=6, s15=4, okls>=1`),
+      - Variable-aspect `eval_eager_guard` (`512^2` + `320x448`): `cache_delta==0`, `eval_recompiles==0`, `0.0` Hexa EMA restore!
+    """
+    from second_opt.vos.data import VOSBatch
+    from gb300_speedup_lab.fp8_trunk import gluon_nvfp4_hyena_sm103 as g_sm103
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_gen9_v2 import VOSLossGen9V2
+    from gb300_speedup_lab.loss_corr import hyena_640_gridz_and_fft_wave10 as h640
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import HexaPowerEMASWA
+
+    if not g_sm103.is_gluon_sm103_available():
+        pytest.skip("Requires Blackwell sm_100+ CUDA + Triton 3.9 Gluon")
+
+    torch.cuda.empty_cache()
+    gc.collect()
+    dev = torch.device("cuda")
+    torch.manual_seed(42)
+    torch.cuda.manual_seed_all(42)
+
+    def _make_synth_batch(B: int, T: int, H: int, W: int, *, with_distractor: bool = True) -> VOSBatch:
+        frames = torch.randn((B, T, 3, H, W), device=dev, dtype=torch.bfloat16) * 0.5
+        tgt = torch.zeros((B, T, 1, H, W), device=dev, dtype=torch.float32)
+        tgt[:, :, :, H // 4 : (3 * H) // 5, W // 4 : (3 * W) // 5] = 1.0
+        prompt = tgt[:, 0].clone()
+        batch = VOSBatch(
+            frames=frames,
+            prompt_mask=prompt,
+            target_masks=tgt,
+            valid_frame_mask=torch.ones((B, T), device=dev, dtype=torch.bool),
+            present_mask=torch.ones((B, T), device=dev, dtype=torch.bool),
+            ignore_pixel_mask=torch.zeros((B, T, 1, H, W), device=dev, dtype=torch.bool),
+            sample_weights=torch.ones((B,), device=dev, dtype=torch.float32),
+            dataset_ids=torch.zeros((B,), device=dev, dtype=torch.int64),
+            is_pad=torch.zeros((B,), device=dev, dtype=torch.bool),
+        )
+        if with_distractor:
+            dist = torch.zeros((B, T, 1, H, W), device=dev, dtype=torch.float32)
+            dist[:, :, :, (3 * H) // 5 + 8 : (7 * H) // 8, (3 * W) // 5 + 8 : (7 * W) // 8] = 1.0
+            batch.distractor_mask = dist  # type: ignore[attr-defined]
+        return batch
+
+    ptr_2tap_kwargs = {"use_ptr_dist_bank": True, "ptr_dist_k_fg": 4, "ptr_dist_k_neg": 4}
+    batch_512 = _make_synth_batch(2, 8, 512, 512, with_distractor=True)
+    batch_640 = _make_synth_batch(4, 8, 640, 640, with_distractor=True)  # N_frames=65,536 > 65,535!
+    batch_var = _make_synth_batch(2, 8, 320, 448, with_distractor=False)
+
+    handle = build_walnut_training_stack(
+        preset="s17_gen9_gluon_ddp",
+        model_preset="corrgdn2_2h2g4a_asym_mfbank_2tap_ic2_2048_l8",
+        model_kwargs=ptr_2tap_kwargs,
+        img_size=640,
+        t_len=8,
+        device=dev,
+        seed=42,
+        distractor_loss_weight=0.15,
+        unc_weight=0.10,
+        pass1_aux_weight=0.15,
+    )
+    try:
+        # 1. Verify full S17 Gluon + S16 + Wave-10 composition & invariants
+        assert handle.trunk_cg_stats()["enabled"] is False
+        assert isinstance(handle.criterion, VOSLossGen9V2)
+        assert isinstance(handle.ema, HexaPowerEMASWA)
+        gns = [m for m in handle.raw_model.modules() if isinstance(m, nn.GroupNorm)]
+        assert len(gns) == 22 and all(getattr(m, "_fused_gn_patched", False) for m in gns)
+        assert not any(type(m).__name__ == "RMSNorm2D" for m in handle.raw_model.modules())
+        assert handle.meta["hyena_640_wave10"]["patched"] == 2
+        assert handle.meta["gluon_nvfp4_hyena_sm103"] == {"blocks_patched": 8, "hyena_patched": 2}
+        assert handle.meta["gen9_q1_v2_hybrid"]["gen9_q1_v2"]["blocks_patched"] == 8
+        assert handle.meta["fa3d_fused_fp8_sdpa"]["patched"] == 4
+        assert handle.meta["native_crossblock_l2_enabled"] is True
+
+        # 2. `512^2` (`B=2, T=8`): prove Gluon HyenaND 64x64 + Dual-TMA dh + 3-TMA dqkv actually execute, 0 recompiles, 0 stride mismatches!
+        g_sm103.clear_gluon_caches()
+        c_512_lock = 0
+        for step_idx in (1, 2, 3):
+            sc = apply_annealed_loss_scalars(handle.criterion, float(step_idx - 1) / 10.0)
+            lv = run_train_step(
+                handle, batch_512, step=step_idx, lr_scale=0.5, corr_aux_weight=sc["corr_aux_weight"], progress=0.50
+            )
+            assert math.isfinite(lv) and lv > 0.0
+            if step_idx == 1:
+                mismatches = [
+                    (pname, tuple(p.stride()), tuple(p.grad.stride()))
+                    for pname, p in handle.raw_model.named_parameters()
+                    if p.grad is not None and (not torch.isfinite(p.grad).all() or p.grad.stride() != p.stride())
+                ]
+                assert mismatches == [], f"Grad non-finite/stride mismatch @ 512^2 S17 Gluon: {mismatches[:5]}"
+            if step_idx == 2:
+                c_512_lock = dynamo_compile_count()
+        assert dynamo_compile_count() - c_512_lock == 0, "Unexpected steady recompile @ 512^2 on s17_gen9_gluon_ddp!"
+
+        ck_512 = list(g_sm103.get_gluon_compiled_kernels().keys())
+        for req_tag in ("hnd_fft64_fwd", "hnd_fft64_bwd", "nv4_dtma72k", "nv4_b3_tma40k"):
+            assert any(isinstance(k, tuple) and k[0] == req_tag for k in ck_512), (
+                f"Expected Gluon kernel {req_tag!r} to execute @ 512^2; got {ck_512}"
+            )
+
+        # 3. Ring reset + `640^2` (`B=4, T=8 -> N_frames=65,536 > 65,535`!): prove Gluon 40 KiB TMA (`nv4_tma40k`) AND Wave-10 640^2 delegation!
+        rings = handle.reset_nvfp4_amax_rings()
+        assert rings["mlp_rings_reset"] == 7 and rings["qkv_rings_reset"] == 6 and rings["s15_rings_reset"] == 4
+        c_640_lock = 0
+        for i_640, step_idx in enumerate((4, 5, 6)):
+            sc = apply_annealed_loss_scalars(handle.criterion, 0.70 + 0.05 * i_640)
+            lv640 = run_train_step(
+                handle,
+                batch_640,
+                step=step_idx,
+                lr_scale=0.5,
+                corr_aux_weight=sc["corr_aux_weight"],
+                progress=(0.96 if i_640 == 2 else 0.75),
+            )
+            assert math.isfinite(lv640) and lv640 > 0.0
+            if i_640 == 0:
+                mismatches_640 = [
+                    (pname, tuple(p.stride()), tuple(p.grad.stride()))
+                    for pname, p in handle.raw_model.named_parameters()
+                    if p.grad is not None and (not torch.isfinite(p.grad).all() or p.grad.stride() != p.stride())
+                ]
+                assert mismatches_640 == [], f"Grad non-finite/stride mismatch @ 640^2 S17 Gluon: {mismatches_640[:5]}"
+            if i_640 == 1:
+                c_640_lock = dynamo_compile_count()
+        assert dynamo_compile_count() - c_640_lock == 0, "Unexpected steady recompile @ 640^2 on s17_gen9_gluon_ddp!"
+
+        ck_640 = list(g_sm103.get_gluon_compiled_kernels().keys())
+        assert any(isinstance(k, tuple) and k[0] == "nv4_tma40k" for k in ck_640), (
+            f"Expected Gluon 40 KiB TMA kernel 'nv4_tma40k' to execute @ 640^2 B=4 T=8; got {ck_640}"
+        )
+        assert len(h640.get_hyena640_compiled_kernels()) > 0, "Expected 640^2 Hyena to delegate to Wave-10!"
+
+        # 4. Step-90% BF16 cooldown @ BOTH `512^2` and `640^2` (`0` recompiles, NVFP4 off while lossless Gluon Hyena stays active!)
+        c_before_cd = dynamo_compile_count()
+        cd = handle.set_cooldown_bf16(enabled=False, flush_okls=True)
+        assert cd["fp8_toggled"] == 48
+        assert cd["nvfp4_toggled"] == 7
+        assert cd["nvfp4_qkv_toggled"] == 6
+        assert cd["s15_fp8_sdpa_toggled"] == 4
+        assert cd["okls_refreshed"] >= 1
+        lv_cd512 = run_train_step(handle, batch_512, step=7, lr_scale=0.25, progress=0.97)
+        lv_cd640 = run_train_step(handle, batch_640, step=8, lr_scale=0.25, progress=0.98)
+        assert math.isfinite(lv_cd512) and math.isfinite(lv_cd640)
+        assert dynamo_compile_count() == c_before_cd
+
+        # 5. Variable-aspect `eval_eager_guard` (`512^2` + `320x448`): `0` cache delta, `0` recompiles, `0.0` Hexa EMA restore!
+        live_snap = [p.detach().clone() for p in handle.raw_model.parameters()]
+        ev = evaluate_val_batches_eager(
+            handle,
+            [batch_512, batch_var],
+            ["synth"],
+            use_ema_or_swa=True,
+            check_cache_zero_growth=True,
+        )
+        assert ev["swapped_ema_or_swa"] is True
+        assert ev["cache_delta"] == 0
+        assert ev["eval_recompiles"] == 0
+        for p, orig in zip(handle.raw_model.parameters(), live_snap):
+            assert torch.equal(p.detach(), orig)
+        del live_snap
+    finally:
+        del handle
+        torch.cuda.empty_cache()
+        gc.collect()
+
 
 

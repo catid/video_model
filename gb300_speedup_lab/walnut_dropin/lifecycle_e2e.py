@@ -1,7 +1,11 @@
 """1-Call `walnut` Drop-In Speedup Integration & Full `train_vos.py` Lifecycle Verification.
 
 Provides production-ready drop-in integration for the verified GB300 / B300 Gen-7, Gen-8B, & Gen-9 Track-1+2 stacks
-— including **Gen 9 `S16` 1-Line Presets (`dca44d8` + `5e32f47` + `82a56ea` + live `1716a62`)**:
+— including **Gen 9 `S17` / `S16` 1-Line Presets (`4c32638` + `dca44d8` + `5e32f47` + `82a56ea` + live `1716a62`)**:
+  * `s17_gen9_gluon_ddp` (**#1 `8× B300` DDP-Native Gen 9B Stage-2 Blackwell `sm_103` Gluon Flagship**, `4c32638`,
+    `0` Trunk/Loss CG): full `s16_gen9_full_ddp` + `gluon_nvfp4_hyena_sm103` (`40/72 KiB` TMA `Q64` NVFP4 +
+    `64×64` `tcgen05` HyenaND, **`-1.362 ms @ B=4 T=8` / `-4.617 ms @ B=4 T=16`** on `512²`, clean `640²/768²`
+    delegation to `hyena_640_wave10`, `0` spills, `100%` original `nn.GroupNorm`!),
   * `s16_lossless_ddp` (**#1 `8× B300` DDP-Native Pure Lossless Gen 9**, `0` Trunk/Loss CG): live `1716a62`
     native `CrossBlock L2 + Hyena-Q3 + GDN2-W6` + Gen 9 `MXFP8-v2` + `S16` (`gen9_decoder_2tap_ic2_fast`) +
     `Q2/PtrBank-W8` + `PS4x-W8` + `Q4` (`0` Loss CG) + `OptW2/W3/W4` + `G9-S3` (`rf=32, c=8`) +
@@ -454,6 +458,16 @@ WALNUT_PRESETS: dict[str, tuple[str, ...]] = {
     )
     + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
     + ("vos_loss_q4_wave7", "trunk_cudagraph", "batched_sharded_ema", "ema_k4"),
+    # 24. #1 `8x B300` DDP-Native Gen 9B Stage-2 Blackwell `sm_103` Gluon Flagship (`4c32638` + `7e19b23` + `d29a69b`):
+    #     Full `s16_gen9_full_ddp` + `gluon_nvfp4_hyena_sm103` (40/72 KiB TMA `Q64` NVFP4 + `64x64` `tcgen05` HyenaND,
+    #     `-1.362 ms @ B=4 T=8` / `-4.617 ms @ B=4 T=16` on `512^2`, clean `640^2/768^2` delegation to `hyena_640_wave10`!).
+    "s17_gen9_gluon_ddp": (
+        "native_asym_kv",
+        "gen9_q1_v2_hybrid",
+        "fa3d_fused_fp8_sdpa",
+    )
+    + _S16_GEN9_CORE_NO_CG_NO_LOSS_NO_EMA
+    + ("gluon_nvfp4_hyena_sm103", "vos_loss_gen9_v2", "ddp_bf16_zclip_hook", "hexa_power_ema_swa"),
 }
 
 
@@ -516,11 +530,12 @@ def resolve_preset_features(
             raise ValueError(
                 "Cannot combine 'gen9_mxfp8_v2' and 'gen9_q1_v2_hybrid' (choose one Gen 9 trunk precision mode)!"
             )
-        if ("gen9_mxfp8_v2" in out or "gen9_q1_v2_hybrid" in out):
+        if ("gen9_mxfp8_v2" in out or "gen9_q1_v2_hybrid" in out or "gluon_nvfp4_hyena_sm103" in out):
             bad_legacy = [f for f in _GEN9_LEGACY_TRUNK_CONFLICTS if f in out]
             if bad_legacy:
                 raise ValueError(
-                    f"Cannot mix Gen 9 native trunk ('gen9_mxfp8_v2'/'gen9_q1_v2_hybrid') with legacy trunk patches: {bad_legacy}"
+                    "Cannot mix Gen 9 native/Gluon trunk ('gen9_mxfp8_v2'/'gen9_q1_v2_hybrid'/'gluon_nvfp4_hyena_sm103') "
+                    f"with legacy trunk patches: {bad_legacy}"
                 )
         loss_kernels = [
             f for f in ("vos_loss_wave3", "vos_loss_q4_wave7", "vos_loss_gen9_v2") if f in out
@@ -963,6 +978,15 @@ class WalnutStackHandle:
         """Reset all Wave-6A/Wave-7A/native NVFP4 delayed-amax rings (call on ProgRes resolution switch!)."""
         return reset_nvfp4_amax_rings(self.raw_model)
 
+    def set_gluon_sm103_enabled(self, enabled: bool) -> int:
+        """Toggle Stage-2 Blackwell `sm_103` Gluon acceleration on patched trunk/Hyena modules (safe no-op if unpatched)."""
+        try:
+            from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_hyena_sm103 import set_gluon_sm103_enabled
+
+            return int(set_gluon_sm103_enabled(self.raw_model, bool(enabled)))
+        except Exception:
+            return 0
+
     def eval_guard(self, *, extra_modules: Sequence[nn.Module] = ()) -> Any:
         return eval_eager_guard(self.raw_model, extra_modules=extra_modules)
 
@@ -1382,12 +1406,18 @@ def apply_walnut_pre_opt_stack(
     if ("asymkv_fused_mxfp8" in feat_list) and ("nvfp4_fused_rmsnorm" in feat_list) and (not has_nvfp4_w6):
         ctx.meta["asymkv_nvfp4_blocks_upgraded"] = int(_upgrade_asymkv_nvfp4_blocks(raw))
 
-    # 4. post_fp8_pre_partition (canonical Gen 8B order: GDN2 -> CorrHyena -> PtrBank-W8+Q2 -> Hyena-Q3 -> S14 L2/Q1!)
-    # Note: `ptr_distractor_mfbank_wave8(attach_if_disabled=False)` patches `_compute_ptr_dist_features` in-place
-    # while `mfbank_corr_q2_wave7(patch_mf_bank=True)` patches `MFBank.forward` (which calls
-    # `self._compute_ptr_dist_features(...)`), so BOTH compose natively for full Pure-Triton 3.9 PtrBank + MFBank!
+    # 4. post_fp8_pre_partition (canonical Gen 8B/Gen 9 order: GDN2 -> CorrHyena -> PtrBank-W8+Q2 ->
+    #    Hyena-Q3 -> Hyena-640 W10 -> Stage-2 Gluon sm_103 -> S14 L2/Q1!)
+    # Note: `gluon_nvfp4_hyena_sm103` MUST wrap AFTER `hyena_640_wave10` so `512^2` uses Gluon `64x64`
+    # `tcgen05` Hyena while `640^2/768^2` cleanly delegates to Wave 10!
     applied_post_fp8: list[str] = []
     ctx.meta["has_native_ptr_dist_bank"] = _model_has_ptr_dist_bank(raw)
+
+    reapply_gluon_after_w10 = ("hyena_640_wave10" in pending) and ("gluon_nvfp4_hyena_sm103" in already)
+    if reapply_gluon_after_w10:
+        from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_hyena_sm103 import unpatch_trunk_gluon_sm103
+
+        unpatch_trunk_gluon_sm103(raw)
 
     for f in (
         "gdn2_fast",
@@ -1398,10 +1428,11 @@ def apply_walnut_pre_opt_stack(
         "hyena_wave3",
         "hyena_q3_wave7",
         "hyena_640_wave10",
+        "gluon_nvfp4_hyena_sm103",
         "wave7_l2_crossblock",
         "wave7_q1_nvfp4_qkv",
     ):
-        if f not in pending:
+        if f not in pending and not (f == "gluon_nvfp4_hyena_sm103" and reapply_gluon_after_w10):
             continue
         if f == "ptr_distractor_mfbank_wave8":
             from gb300_speedup_lab.loss_corr.ptr_distractor_mfbank_wave8 import (
@@ -1464,6 +1495,7 @@ def apply_walnut_pre_opt_stack(
             "wave7_q1_nvfp4_qkv",
             "gen9_mxfp8_v2",
             "gen9_q1_v2_hybrid",
+            "gluon_nvfp4_hyena_sm103",
         )
     )
     has_legacy_lab_trunk = any(
