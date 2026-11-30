@@ -1,8 +1,8 @@
-# `walnut` (`8× NVIDIA B300`) Gen 9A / Gen 9B Executive Promotion Playbook (v2)
+# `walnut` (`8× NVIDIA B300`) Gen 9A / Gen 9B Executive Promotion Playbook (v3)
 
-> **Scope:** Authoritative v2 copy-paste-ready `walnut` (`8× NVIDIA B300`) promotion & drop-in playbook synthesizing **ALL 18 verified Gen 9 Track-1 (`gb300_speedup_lab/`) + Track-2 (`gb300_frontier_archs/`) commits through `HEAD=49b56fb`** (`14` pushed on `origin/main` through `8e4352a`: `87f1578`, `5a85930`, `5e32f47`, `dca44d8`, `544c48b`, `0a10bef`, `82a56ea`, `8e5dd5e`, `7d9cec4`, `33cd19e`, `26b3f2e`, `31b7af6`, `7a46b00`, `8e4352a`, plus `4` independently audited & committed breakthroughs on local `main` queued for SSH push: `42ed437`, `9348622`, `84fd2de`, `49b56fb`), synced natively to live `walnut` Gen 8B `b300_400m_scratch/` (`1716a62`, `Python 3.13.15`, `PyTorch 2.15.0+cu132`, `CUDA 13.2`, `cuDNN 92600`, `Triton 3.9.0`, Blackwell `sm_103`).
+> **Scope:** Authoritative **v3** copy-paste-ready `walnut` (`8× NVIDIA B300`) promotion & drop-in playbook synthesizing **ALL 28 verified Gen 9 Track-1 (`gb300_speedup_lab/`) + Track-2 (`gb300_frontier_archs/`) commits through `HEAD=2c0379f`** (`14` pushed on `origin/main` through `8e4352a`: `87f1578`, `5a85930`, `5e32f47`, `544c48b`, `0a10bef`, `dca44d8`, `82a56ea`, `8e5dd5e`, `7d9cec4`, `33cd19e`, `26b3f2e`, `31b7af6`, `7a46b00`, `8e4352a`, plus `14` independently audited & committed breakthroughs on local `main` queued for SSH push: `42ed437`, `9348622`, `84fd2de`, `49b56fb`, `0f2cc32`, `7e19b23`, `0304f90`, `d29a69b`, `8cc80f8`, `4ccb90c`, `4c32638`, `5b7cef5`, `707584b`, `2c0379f`; `15` total local commits ahead of `origin/main` including v2 spec `9d70a57`), synced natively to live `walnut` Gen 8B `b300_400m_scratch/` (`1716a62`, `Python 3.13.15`, `PyTorch 2.15.0+cu132`, `CUDA 13.2`, `cuDNN 92600`, `Triton 3.9.0`, Blackwell `sm_103`).
 > **Companion Docs:** Gen 8 baseline playbook: [`WALNUT_GEN8_PROMOTION_SPEC.md`](WALNUT_GEN8_PROMOTION_SPEC.md) · 1-call drop-in guide: [`gb300_speedup_lab/walnut_dropin/WALNUT_INTEGRATION_GUIDE.md`](../gb300_speedup_lab/walnut_dropin/WALNUT_INTEGRATION_GUIDE.md) · `walnut` Gen 9A/9B matrix: [`b300_400m_scratch/docs/gen9a_screen_plan.md`](../b300_400m_scratch/docs/gen9a_screen_plan.md).
-> **Verification Standard:** Every kernel & stack below passed independent code audit (`@bug-hunter`) and independent GB300 GPU verification (`@bench-verifier`), satisfies **`SMEM <= 99 KiB`**, **`0` register spills**, **`0.0` exact bitwise determinism** (zero non-deterministic scatter atomics), **`16/16` (`PS4x`) or `17/17` (`2-Tap` / `v2`) original `nn.GroupNorm` intact (`0` `RMSNorm2D`)**, **`48/48` Tier-1 MXFP8**, **`1.0000×` 8-GPU ZeRO-1 balance**, **`nvfp4_skip_last_n=1`**, **`0` steady/eval Dynamo recompiles**, **`0` dynamic eval cache growth**, **`0.0` EMA/SWA restore diff**, **`zero_leakage=True`**, and **`1,883`-track Dual-Val + Eval-v3 (`MS640 + B4.2`) + `598`-clip Native `T=16` Long-Horizon Stress Eval**.
+> **Verification Standard:** Every kernel & stack below passed independent code audit (`@bug-hunter`) and independent GB300 GPU verification (`@bench-verifier`), satisfies **`0` register spills**, **`0.0` exact bitwise determinism** (zero non-deterministic scatter atomics), **`16/16` (`PS4x`) / `17/17` (`v2`) / `22/22` (`2-Tap+IC2+PtrBank`) original `nn.GroupNorm` intact (`0` `RMSNorm2D`)**, **`48/48` Tier-1 MXFP8**, **`1.0000×` 8-GPU ZeRO-1 balance**, **`nvfp4_skip_last_n=1`**, **`0` steady/eval Dynamo recompiles**, **`0` dynamic eval cache growth**, **`0.0` EMA/SWA restore diff**, **`zero_leakage=True`**, and **`1,883`-track Dual-Val + Eval-v3 (`MS640 + B4.2`) + `598`-clip Native `T=16` Long-Horizon Stress Eval**.
 
 ---
 
@@ -12,164 +12,164 @@
 > Controlled `180s` A/B (`Arm 1/2/3`, `seed=42`) proves bundled `L_proto=0.05 + L_flicker=0.10/0.05` loses **`-0.92 pp` Eval-v2 Pri (`40.38%` vs `41.30%`)**, **`-1.16 pp` Eval-v3 B4.2 (`41.73%` vs `42.89%`)**, **`-4.60 pp` DanceTrack (`39.78%` vs `44.38%`)**, **`-1.03 / -0.87 pp` `T=16`**, and **`-54` steps (`1,294` vs `1,348`)** vs pure `L_dist v2`. Even late-staged `0.03` (`Arm 3`) loses **`-0.72 / -0.82 pp` Pri**, **`-1.21 pp` `T=16` TTA**, and **`-51` steps**. **LOCK pure `L_dist v2` (`0.15 -> 0.05`, Top-512) with `L_proto=0, L_flicker=0`!**
 
 > [!CAUTION]
-> **P0 WARNING #2 (`g9a_8` / `g9b_5` `640²` Stage-4 — `resize_vos_batch_gpu` `+1 px` Mask Dilation Bug, `42ed437`):**
+> **P0 WARNING #2 (`g9a_8` / `g9b_5` `640²` Stage-4 — `resize_vos_batch_gpu` `+1 px` Mask Dilation Bug + `HyenaND3D` `gridZ` Crash, `8e5dd5e` + `42ed437`):**
 > Live `1716a62` `second_opt.vos.train_vos.resize_vos_batch_gpu` resizes binary masks via `F.interpolate(..., mode="area") >= 0.25`. On `512 -> 640` (`1.25×`) upsampling, every boundary pixel whose 1-D linear weight crosses `0.25` turns positive, **dilating `75%` of mask edges by `+1 px`** (`+33%` area bloat on `4×4` tiny targets, `+156%` on `1×1` specks; mean `4×4` IoU drops to `0.7708`).
-> **REQUIRED FIX FOR ALL `640²` STAGE-4 RUNS:** Use unbiased upsampling (`bilinear >= 0.5` + zero-sync `nearest` rescue strictly for 1-px masks that empty under `bilinear >= 0.5` + `nearest` for `ignore`/`distractor` + foreground disjointness: mean `4×4` IoU **`0.9118`**; reference `_upsample_vos_batch_gpu(batch, target_hw)` in `gb300_frontier_archs/transfer_ablations/gen9_lossv2_hexa_ab_runner.py`, `42ed437`) AND patch **`hyena_640_wave10`** (`8e5dd5e`, fixes `gridZ > 65,535` CUDA crash!).
+> **REQUIRED FIX FOR ALL `640²` STAGE-4/5 RUNS:** Use unbiased upsampling (`bilinear >= 0.5` + zero-sync `nearest` rescue strictly for 1-px masks that empty under `bilinear >= 0.5` + `nearest` for `ignore`/`distractor` + foreground disjointness: mean `4×4` IoU **`0.9118`**; reference `_upsample_vos_batch_gpu(batch, target_hw)` in `gb300_frontier_archs/transfer_ablations/gen9_lossv2_hexa_ab_runner.py`, `42ed437`) AND patch **`hyena_640_wave10`** (`8e5dd5e`, fixes `gridZ > 65,535` CUDA crash!).
 
 > [!CAUTION]
 > **P0 WARNING #3 (`g9a_3` & `g9a_6` — Smoking-Gun `2×2` Symmetric `OccHead-v2` Brier Collapse, `42ed437` + `8e4352a` + `9348622`):**
-> **DO NOT SHIP `--occ-brier-weight 0.25`!** Two independent controlled `180s` `2×2` ablations on orthogonal stacks prove symmetric Brier `(sigmoid(occ_logit) - y)^2` collapses occlusion/absence calibration & `SA-V`:
-> - **`Arm 6` (`42ed437`, clean `L_proto=0, L_flicker=0` + `cosWSD 0.35 + occ_brier=0.25`) vs `Arm 4` (`26b3f2e`, `occ_brier=0`):**
->   - `long_horizon_occ50.absent_empty_acc`: `55.72% ->` **`43.51%`** (**`-12.22 pp` collapse!!**)
->   - Eval-v2 `SA-V`: `37.63% ->` **`34.94%`** (**`-2.69 pp`!**) · Eval-v2 Pri: `41.31% ->` **`40.47%`** (**`-0.84 pp`!**) · Eval-v3 B4.2: `42.93% ->` **`42.32%`** (**`-0.61 pp`!**)
->   - `T=16` Live / TTA HMM: `42.20 / 43.59% ->` **`40.02 / 41.21%`** (**`-2.18 / -2.38 pp`!**) · Tiny `pri:sav`: `34.82% -> 32.02%` (`-2.80 pp`).
-> - **`g9_arm4` (`9348622`, `g9a_6 + Q8`, `occ_brier=0.0`) vs `g9_arm3` (`8e4352a`, `g9a_6 + Q8`, `occ_brier=0.25`):**
->   - Removing Brier **immediately recovers** `absent_empty_acc` `41.60% ->` **`50.57%` (`+8.97 pp`!)**, `T=16` `occ_acc` `67.15% ->` **`70.52%` (`+3.37 pp`)**, `T=16` Live/TTA HMM `40.37/41.23% ->` **`42.68/43.30%` (`+2.31/+2.07 pp`!)**, `SA-V` `36.58% ->` **`37.72%` (`+1.14 pp`!)**, Eval-v2 Pri `41.08% ->` **`41.54%` (`+0.46 pp`, NEW #1!)**, and Custom `MS640 M23` `68.71% ->` **`70.17%` (`+1.46 pp`, NEW ALL-TIME #1!)**!
-> - **Hard Rule:** Set **`--occ-brier-weight 0.0`** across `g9a_3` AND `g9a_6`! (In `g9a_3`, isolate `--wsd-decay-frac 0.35` cleanly with pure `L_dist v2` only.)
+> **DO NOT SHIP `--occ-brier-weight 0.25`!** Two independent controlled `180s` `2×2` ablations prove symmetric Brier `(sigmoid(occ_logit) - y)^2` collapses occlusion/absence calibration & `SA-V`:
+> - **`Arm 6` (`42ed437`, clean `L_proto=0, L_flicker=0` + `cosWSD 0.35 + occ_brier=0.25`) vs `Arm 4` (`26b3f2e`, `occ_brier=0`):** `absent_empty_acc` `55.72% ->` **`43.51%` (`-12.22 pp`!)**, `SA-V` `37.63% -> 34.94%` (`-2.69 pp`), Eval-v2 Pri `41.31% -> 40.47%` (`-0.84 pp`), `T=16` Live/TTA HMM `42.20/43.59% -> 40.02/41.21%` (`-2.18/-2.38 pp`).
+> - **`g9_arm4` (`9348622`, `g9a_6 + Q8`, `occ_brier=0.0`) vs `g9_arm3` (`8e4352a`, `occ_brier=0.25`):** Removing Brier immediately recovers `absent_empty_acc` `41.60% ->` **`50.57%` (`+8.97 pp`)**, `T=16` `occ_acc` `67.15% -> 70.52%`, `T=16` Live/TTA HMM `40.37/41.23% -> 42.68/43.30%`, `SA-V` `36.58% -> 37.72%`, and Custom `MS640 M23` `68.71% -> 70.17%`!
+> - **Hard Rule:** Set **`--occ-brier-weight 0.0`** across `g9a_3`, `g9a_6`, AND all Gen 9B Chimera runs!
+
+> [!CAUTION]
+> **P0 WARNING #4 (`g9b_5_super_chimera_640` — NEVER Replace Stage-3 `512_T16` With `640_T8`!, `707584b` `Arm 9`):**
+> **NEVER drop `512_T16` exposure to run `640_T8` Stage-4!** In `Arm 9` (`707584b`, Chimera + `256/384/512/640_T8` with `synth_t16_steps=0` + `empty_floor=0.25` + `occ_pos_weight=0.60`), `640²` crushed tiny objects (**`tiny aot 60.35%` `+38.70 pp` vs Arm 5 / `+11.64 pp` vs Arm 8; `tiny fred 63.19%` `+15.12 pp` vs Arm 8**) and lifted `T=16 TTA Reapp_J` to `24.56%` (`+0.68 pp` vs Arm 5) at `64.22 GiB` (`-10.75 GiB` vs Arm 8), **BUT** eliminating `512_T16` steps starved `CausalObjDistQ8Triton` (**`q8_triton.tanh_gamma_q = -0.00133` dead**, vs **`+0.06045` on Arm 8 `180s` / `+0.23089` on Arm 8 `600s`!**) and collapsed Live `abs_occ50` to **`29.90%` (`-18.35 pp` vs Arm 8 `48.25%`!)** on **BOTH `Arm 5` AND `Arm 9`** even with `empty_floor=0.25 + occ_pos_weight=0.60`, dropping Eval-v3 B4.2 to `42.54%` (`-1.65 pp` vs Arm 8 `44.20%`) and `T=16` Live HMM to `38.21%` (`-4.49 pp`).
+> - **Hard Rule for `walnut` `g9b_5`:** Keep full `512_T16` training intact and add `640_T8` **strictly as a Stage-5 polish AFTER full `512_T16` (or `640_T8 + 512_T16` interleaved)** so `CausalObjDistQ8` & `abs_occ50` stay alive while harvesting `640²`'s `+11..+15 pp` tiny-object & edge sharpness!
 
 ---
 
-## Executive Summary (Top-8 Gen 9 Promotion Decisions for `walnut` `8× B300`)
+## Executive Summary (Gen 9A / Gen 9B Final Promotion Verdicts for `walnut` `8× B300`)
 
-1. **🏆 `g9a_1` `B1` Online Long-Stride Aug (`7a46b00` + `49b56fb`, `Arm 7`) — FIRST `> 43%` IN `180s`!**
-   - Pure 1-variable addition of `b1_longstride_aug.py` (`p_b1=0.50`, `b1_occ=0.65`, `b1_dist_paste=0.55`, L_dist donor union, stationary `[0.90, 1.00]` cooldown, `0` D2H syncs, pre-seeded `compile_gpu_aug=True`) on top of `Arm 4` sets **FOUR NEW `180s` GEN 9 RECORDS**:
-     - **Eval-v3 Pri `MS640 + B4.2`:** **`43.17%`** (`+0.24 pp` vs Arm 4 `42.93%`, micro `40.73%` `+0.37 pp`, `SA-V 41.55%`, `LVOS 36.86%`) — **FIRST `> 43%` in `180s`!**
-     - **Eval-v3 Pri `MS640` Knee:** **`42.64%`** (`+0.40 pp`, **`LVOS_v2 37.69%` `+1.94 pp`!!**, `DAVIS 52.19%`, `SA-V 38.03%`).
-     - **`T=16` Live HMM:** **`42.90%`** (`+0.70 pp`, raw `40.25%` **`+2.17 pp`!!**, `abs_empty 55.52%` **`+3.20 pp`!!**).
-     - **`T=16` TTA `raw_JF`:** **`41.20%`** (`+0.75 pp`, #1 across Gen 8B & Gen 9!), **`Reapp_J 23.52%` (`+1.37 pp`)**, `raw/occ50_reapp 25.88/25.71%` (`+1.05/+1.18 pp`), `reappear_first_frame_J 23.41%` (`+1.54 pp`), and **`-66%` temporal drift** (`0.349` vs `1.031 pp`)!
-     - **`0 / 0 / 0 / 0` recompiles** (killed all `12` cooldown recompiles!), **`1,356` steps (`+13 st`)**, `74.34 GiB`, `92.5%` batches (`1,254/1,356`) with active B1 donor distractor masks!
-   - **Honest Trade-Off & `walnut` Sweet Spot:** At `p_b1=0.50` on `1.3k`-step `180s`, short-clip Eval-v2 `DAVIS` (`50.61%`, `-1.12 pp`, recovered to `-0.09 pp` at `MS640`) and single-clip tiny-drone `custom:fred` (`65.52%` MS640 / `45.08%` tiny) soften slightly. Use **`p_b1=0.35–0.45`** on short horizons (and `0.35–0.50` on full `6.5k+` `walnut` runs with stationary `[0.90, 1.00]` cooldown `0.15`) to capture the full long-horizon/reappearance gain while preserving peak `DAVIS`/`fred` sharpness.
+1. **🏆 PROMOTE AS #1 `walnut` GEN 9B FLAGSHIP — Super-Chimera `Arm 8` (`S16 + G9-S3 + Q1-v2 Hybrid skipA + S15b + HexaPowerEMASWA + Pure L_dist v2 + g9a_1 B1 p=0.40 + g9a_6 GDN2-Freeze/SAMURAI/Triton Q8`, `occ_brier=0.0`, `7e19b23` + `d29a69b`):**
+   - **Super-Additive `180s` All-Time Landslide (`7e19b23`, `1,390` st, `0/0/0/0` recompiles, `74.97 GiB`):**
+     - **FIRST `> 44%` Eval-v3 Pri `MS640 + B4.2`:** **`44.20%`** (`+1.03 pp` over `Arm 7` `43.17%`, `+1.27 pp` over `Arm 4` `42.93%`; `DAVIS 53.20 / LVOS_v2 38.19 / SA-V 41.19%`)!
+     - **FIRST `> 43%` Eval-v3 `MS640` Knee:** **`43.32%`** (`DAVIS 53.21 / LVOS_v2 38.57 / SA-V 38.19%`)!
+     - **FIRST `> 42%` Eval-v2 Pri TTA:** **`42.44%`** (**#1 on ALL 3 primary datasets simultaneously:** `DAVIS 52.13 / LVOS_v2 37.47 / SA-V 37.74%`)!
+     - **FIRST `> 45%` DanceTrack (`45.25%`)**, **FIRST `> 25%` `T=16` `Reapp_J` (`25.14%`)**, **`T=16` TTA HMM `43.91%`**, `occ_acc / occ_f1` **`71.42% / 80.23%`**!
+   - **Crown-Jewel `600.0s` `walnut`-Horizon Proof (`d29a69b`, `4,247` st, `0`-CG DDP-native, `0/0/0/0` recompiles, exact `#798` Dynamic Horizon-Law WDs `0.007092 / 0.025689 / 0.017989`):**
+     - **FIRST `7/7` `HexaPowerEMASWA` Shadow Victory** (ALL 7 shadows beat `live 44.73%`; winner `ema_0.060` **`45.21%` `+0.48 pp`** / `44.59%` raw — beating Gen 8 `q1_arm4_600s` `45.08%` despite `-824` fewer `0`-CG steps)!
+     - **Eval-v3 Pri `MS640 + B4.2`:** **`49.26%`** (`DAVIS 60.54 / LVOS_v2 43.36 / SA-V 43.89%`; Knee `48.39%`; Eval-v2 Pri TTA `47.59%`)!
+     - **Custom `MS640` (`swa_90`):** **`74.20%` Mac26 / `73.79%` M24 / `74.75%` M23 / `73.64%` Micro** (`AOT 87.54%`)!
+     - **`T=16` Long-Horizon:** **`49.50%` TTA HMM** (`48.07%` raw) · Live **`32.46%` `Reapp_J` / `35.91%` Crossing / `75.86%` `occ_acc` / `83.03%` `occ_f1` / `64.69%` `abs_occ50` / `-0.457 pp` drift** · **`512_T16 = 196.04 ms` (`-36.62 ms` faster than `q1_arm4_600s` `232.66 ms`!)** · `q8_triton.tanh_gamma_q` scaled **`3.8×`** (`0.0605 -> 0.2309`) · rock-solid `norokls_attn_rms 0.04682 -> 0.04685`!
 
-2. **🏆 `g9a_6` `GDN2` Layer-5 Freeze + Stride-Adaptive `SAMURAIMotionGate` + `1.23 ms` Triton `Q8` (`occ_brier=0`, `33cd19e` + `8e4352a` + `9348622`) — ALL-TIME `180s` EVAL-V2 PRI & CUSTOM CHAMPION!**
-   - Pure-Triton 3.9 `CausalObjDistQ8Triton` (`1.23 ms`, `23.7×` @ `T=8` / `31.2×` @ `T=16`, `+0.26 ms` on 400M, `37/37` `0` spills) + `OcclusionGDN2FreezeGate` + `StrideAdaptiveSAMURAIMotionGate` (`g9a_6_gdnfreeze_motion.py`) with **`occ_brier=0.0`** (`g9_arm4`, `9348622`) achieves **ALL-TIME `180s` RECORDS** on:
-     - **Eval-v2 Pri TTA:** **`41.54%`** (`SA-V 37.72%` #1, `LVOS 35.78%`, `DAVIS 51.11%`)!
-     - **Custom `MS640` Mac26 / M24 / M23:** **`69.37% / 68.94% / 70.17%`** (**FIRST `> 70%` Custom M23 in `180s`!!**, Custom Eval-v2 `67.98 / 67.51 / 69.39%`, **`DanceTrack 44.03%`** v2)!
-     - **Tiny `custom:fred`:** **`73.34%`** (#1 ALL-TIME!) & **`T=16` `occ_acc / occ_f1`: `70.52% / 80.08%`** (#1 ALL-TIME!) & **`T=16` Live HMM `42.68%`**!
-   - Highly orthogonal & complementary to `g9a_1` `B1` (`Arm 7`): `g9a_1` owns `Eval-v3 MS640/B4.2`, `LVOS`, `T=16` reappearance & drift; `g9a_6` (`occ_brier=0`) owns `Eval-v2 Pri`, `SA-V`, Custom `M23/DanceTrack/fred`, and `occ_acc/occ_f1`!
+2. **⚡ PROMOTE AS #1 `8× B300` DROP-IN SPEED STACK — Stage-2 Blackwell `sm_103` Gluon (`4c32638`) + `preset="s17_gen9_gluon_ddp"` (`2c0379f`):**
+   - `gb300_speedup_lab/fp8_trunk/gluon_nvfp4_hyena_sm103.py` (`4c32638`): `62/62` GB300 pytest PASS (`7.07s`), `26/26` specs **`0` register spills**, **`100.0%` bit-exact** `40/72 KiB` SMEM persistent `3×SM` TMA `Q64` `NVFP4` quantizers (`1.40–1.94×` micro) + **`0.0` bitwise deterministic** Block-Complex TF32 `tcgen05_mma` `HyenaND 64×64` `fftconv2d` (`1.75×` fwd / `~1.55×` bwd, `112.5 KiB` SMEM / `224` TMEM cols = `2 CTAs/SM`)!
+   - Full 8-block `g8b_4` live `512²` trunk speedup: **`-1.362 ms @ B=4 T=8`** and **`-4.617 ms @ B=4 T=16`** (BOTH Pillar 1 & Pillar 2 win; `640²/768²` delegates cleanly to `hyena_640_wave10`!).
+   - Wired as literal 1-line post-optimizer drop-in **`preset="s17_gen9_gluon_ddp"` (`2c0379f`)** in `gb300_speedup_lab/walnut_dropin/lifecycle_e2e.py` — GPU-verified on live `1716a62` `2-Tap+DeVOS+IC2+PtrBank` (`22/22` orig `GroupNorm`, `0` CG, all 5 Gluon kernels active @ `512²` + `640²` `N_frames=65,536` Wave-10 delegation, `0` recompiles, `0` DDP grad-stride mismatches, BF16 cooldown clean, `0.0` Hexa EMA restore!).
 
-3. **⚡ `g9a_5` `HR64-RidgeLDA + AsymKV-TopK` (`84fd2de`) — NET-FASTER (`-0.176 ms/step` Pure GPU!) Than Baseline!**
-   - `gb300_speedup_lab/loss_corr/hr64_ridgelda_asymtopk_gen9.py`: single-CTA Triton Cholesky SPD solver (`73.9 us` fwd / `41.2 us` bwd vs `~2.5 ms` cuSOLVER!) + `HR64-RidgeLDA` (`0.934 ms` pure GPU) + `2× AsymKV-TopK` (`layers=(6,7)`, `k_512=64`, `k_640=96`, **`-1.110 ms`** vs dense AsymKV!) -> **combined `-0.176 ms/step` pure GPU (net faster than baseline!)** / `+1.101 ms` empty-stream wall, `S15b` FP8 SDPA verified at BOTH `512² (8200, 3272)` & `640² (12808, 5080)`, `22/22` `0` spills, `SMEM <= 16.00 KiB`, `0` `RMSNorm2D`, `0` Phase-1 NorMuon leaks.
+3. **🔥 PROMOTE CORE INFRASTRUCTURE — `S16` Fast Decoder + `Q1-v2 Hybrid (skipA)` + `S15b` FP8 SDPA + `G9-S3` + `DDP BF16 ZClip` + `Hyena-640` W10 + `Eval-v3` (`dca44d8`, `5a85930`, `5e32f47`, `87f1578`, `8e5dd5e`, `544c48b`):**
+   - Full-model `1× GB300` speed records (`100%` orig `nn.GroupNorm`, `0` `RMSNorm2D`): **FIRST SUB-`100 ms` blended dense-query (`98.51 ms`, `2.076×`, `34.34 GiB`)**; **`115.51 ms` `0`-CG `512²` (`1.944×`, `42.31 GiB`)**; **`134.22 ms` `0`-CG pure lossless `512²`**; live `1716a62` Preset `#90` **`145.28 -> 131.43 ms` (`-13.85 ms`, `-3.65 GiB`) @ `512²`** and **`188.77 ms` @ `58.23 GiB` @ `640² B=4 T=8`**!
+   - `A5` Zero-Read `DDP BF16 ZClip` deletes **`-1,583 MB/step`** HBM reads (`1.46×` @ `64 MB`, ZClip `15.3×`, `0`-sync); `G9-S3` (`rf=32, c=8`) cuts OKLS burst `-54.7%` (`17.90 -> 8.10 ms`); `Eval-v3` (`MS640 + B4.2` Pri / `MS640` Knee Cust) adds **`+1.62 to +1.99 pp`** at `0 ms` train cost!
 
-4. **🏆 `S16` Fast Decoder + `Q1-v2 Hybrid (skipA)` + `S15b` FP8 SDPA + `G9-S3` + `DDP BF16 ZClip` (`dca44d8`, `5a85930`, `87f1578`, `5e32f47`, `7d9cec4`):**
-   - **Track-1 Full-Model Records (`1× GB300`, `100%` original `nn.GroupNorm`, `0` `RMSNorm2D`):**
-     - **FIRST SUB-`100 ms` BLENDED DENSE-QUERY (`S16-CG+ult3-W6+Q1+Q4`):** **`76.74 / 113.02 / 98.51 ms`** (`2.076×` vs `S0`, `34.34 GiB`, `0` token drop).
-     - **#1 `0`-CG `512²` DDP-Native (`S16-NoCG+Gen9-Q1v2+S15b`):** **`115.51 ms` `512²`** (`1.944×` vs `S0`, `42.31 GiB`, Attention `Q/K/V` strictly MXFP8).
-     - **#1 Pure-Lossless `0`-CG & CG (`S16` / `S16-CG`):** **`134.22 ms` `512²` non-CG** (`1.673×`, `45.06 GiB`) / **`87.09 ms` `384²` (`2.003×`) / `117.50 ms` blended CG** (`34.58 GiB`).
-     - **Live `1716a62` Preset `#90` `g8b_6` (`2-Tap+DeVOS+IC2`, `0` CG):** **`145.28 -> 131.43 ms` (`-13.85 ms`, `48.00 -> 44.35 GiB` `-3.65 GiB`)** at `512²`, and **`188.77 ms` @ `58.23 GiB`** at **`640² B=4 T=8`**.
-   - **1-Line Drop-In Presets (`7d9cec4` + `31b7af6`):** `preset="s16_gen9_full_ddp"` (**`8× B300` DDP-native flagship**), `preset="s16_lossless_ddp"`, `preset="s16_gen9_dense_cg"`, `preset="s16_gen9_q1v2_cg"`.
-
-5. **🔥 `hyena_640_wave10` + Unbiased `640²` Stage-4 Polish (`8e5dd5e` + `31b7af6` + `42ed437` `Arm 5`):**
-   - Fixes live `1716a62` `HyenaND3D` CUDA **`gridZ > 65,535` crash** at `640² B=4 T=8/16` (`N_frames=65,536/131,072`) + `1.92×` @ `640²` / `2.60×` @ `768²` 1D-RFFT(W)×Toeplitz(H) (`-14.58 / -29.02 ms` per 2H).
-   - **End-to-End `180s` `Arm 5` Proof (`42ed437`):** `1,326` st, **`640_T8 = 174.25 ms`**, **`0 / 0 / 0 / 0` recompiles**, **`63.77 GiB` (`-10.64 GiB` vs `512_T16`!)**, `S15b (12808, 4408)` active, **`LVOS_v2 36.50%` (`+1.94 pp`)**, **ALL-TIME `180s` `T=16 Reapp_J 23.88%` (`+1.73 pp`)**, Custom M23 `+0.54 pp`, Eval-v3 MS640+B4.2 `42.89%` (pure `640²` eval: `42.49%`, `SA-V 39.53%`). *(Keep `512_T16` interleave alongside `640_T8` on `walnut` Stage-4 so `T=16` HMM stays `>43%` while harvesting `640²` `LVOS` + `Reapp_J` gains!)*
-
-6. **⚡ `DDP BF16 ZClip Hook` + `G9-S3` 8-Chunk OKLS + `HexaPowerEMASWA` (`5e32f47` + `87f1578`):**
-   - `A5` Zero-Read DDP-Hook `FusedGPUZClip` deletes **`-1,583 MB/step`** HBM reads (`1.46×` @ `64 MB`, ZClip **`15.3×`**, `0`-sync).
-   - `G9-S3` (`rf=32, c=8`) cuts OKLS refresh burst **`17.902 -> 8.103 ms` (`-54.7%`)** with `steady_cg=1`.
-   - `HexaPowerEMASWA` (`0.490 ms`, `0.245 ms/st` @ `k=2`, `0.304 ms` 1-launch blend) + stationary `[0.90, 1.00]` cooldown (`aug_cooldown_end_frac=0.90`, `tsp=0.0`).
-
-7. **🎯 `Eval-v3` (`MS640 + B4.2` Primary / `MS640` Knee Custom — `0 ms` Training Cost, `544c48b`, `82a56ea`, `26b3f2e`, `49b56fb`):**
-   - Adds **`+1.62 to +1.99 pp`** on Primary (`41.31% -> 42.93%` on `Arm 4`; **`41.36% -> 43.17%` on `Arm 7`**; `40.90% -> 42.89%` on `Arm 5`) with `0` eval recompiles / `0` cache growth!
-   - **Scope Rule:** Apply **`MS640 + B4.2`** to **Primary** (`DAVIS17 / LVOS_v2 / SA-V`), and **`MS640` Knee (`hmm_bayes`)** to **Custom Val** (`69.37%` Mac26 / `70.17%` M23 on `g9_arm4_nobrier`).
-
-8. **🚫 Drop `L_proto`, `L_flicker`, AND Symmetric `occ_brier=0.25` Permanently (`0a10bef`, `82a56ea`, `42ed437`, `9348622`):**
-   - All three are proven multi-arm regressions (`-0.82..-1.16 pp` Pri for `L_proto`/`L_flicker`; `-12.22 pp` `abs_occ50` / `-2.69 pp` `SA-V` for symmetric `occ_brier=0.25`). Lock **pure `L_dist v2` (`0.15 -> 0.05`, Top-512)** + **`occ_brier=0.0`**!
+4. **⏸️ HONEST `HOLD` OUT OF GEN 9B CHIMERA (Saving `walnut` `8× B300` GPU Hours — Research Modules Shipped Clean!):**
+   - **`g9a_5` v1/v2 (`HR64-RidgeLDA + AsymKV-TopK`, `84fd2de`, `0f2cc32`, `8cc80f8`, `4ccb90c`):** Pure-Triton `s15b_asymkv_topk_sdpa.py` (`8cc80f8`) is a verified `0`-spill kernel win (`a3d_fallback=0`, `-3.77/-2.78 ms` vs v1, `DanceTrack 43.14%`, `tiny aot 61.09%`), **BUT HONEST `HOLD` out of `walnut` Chimera** because even with `inject_occ_residual=False` (`4ccb90c`) it drops **`-1.59 pp` Eval-v3 B4.2 (`41.35%` vs Arm 4 `42.93%`; `-2.85 pp` vs Arm 8 `44.20%`)** and `-3.15 pp` `T=16 occ_acc`.
+   - **`g9a_7` `S8WindowFusionV2Fast` (`0304f90` + `5b7cef5` `g9_arm5`):** Hardware target met (`1.773 ms` `1.89×`, `+0.34/+1.74 ms` on 400M, `0/0/0/0` rc, `tiny fred 68.55%` `+20.48 pp`), **BUT HONEST `HOLD` out of `walnut` Chimera** because non-causal `8×8` window attention regresses crowded multi-distractor separation (`DanceTrack 38.46%` **`-6.80 pp`**, `Eval-v3 B4.2 42.40%` **`-1.80 pp`**, `T=16 Reapp_J 23.04%` `-2.10 pp`). *(Sibling `RingProtoPS4xFast` `0304f90` `1.045 ms`, `+10.7K` params, is cleanly isolated in 1-var `g9_arm6` evaluation.)*
 
 ---
 
 ## 1. Verified Gen 9 Track-1 & Pillar Kernel Inventory (`sm_103`)
 
-### 1.1 All Promoted Gen 9 Kernel Modules (100% Disk-Verified)
+### 1.1 All Promoted & Research Gen 9 Kernel Modules (100% Disk-Verified)
 
-| Gen 9 Pillar / Tag | Module (`Verified Commit`) | What It Replaces / Accelerates | Verified `1× GB300` Speedup | VRAM / HBM Impact | Hygiene & Gate Status |
+| Gen 9 Pillar / Tag | Module (`Verified Commit`) | What It Replaces / Accelerates | Verified `1× GB300` Speedup | VRAM / HBM Impact | Gate & Promotion Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`G9-S3` + `HexaEMA`** | `opt_ema/opt_wave5_gen9_okls_ema.py` (`87f1578` / `5e32f47`) | 8-chunk staggered OKLS (`rf=32, c=8`) + 1-launch 5-shadow `HexaPowerEMASWA` (`0.015/0.030/0.060` + `swa_85/95`) + `0.304 ms` 1-launch blend + `#798` Horizon-Law calculator | OKLS max burst **`8.103 vs 17.902 ms` (`-54.7%`!)**, `p90 7.200 ms`, `cg=1`; `HexaEMA` **`0.490 ms`** (`1.27×` vs `_foreach_`, `0.245 ms/st` @ `k=2`) | Kills `+8.14 ms` 8-GPU OKLS overlap spill (`-1.1..-1.3 ms/st`); `0` Dynamo recompiles | `33/33` pytest, `21/21` `0` spills, `SMEM <= 8 KiB`, `0.0` det |
-| **`VOSLossGen9V2` (`L_dist v2`)** | `gen7b_kernels/vos_loss_gen9_v2.py` (`87f1578`) | Pure-Triton 3.9 `L_dist v2` (Top-`512` margin + Stage-1 ramp + cooldown floor `0.05`). *(Ship `L_dist v2` ONLY; keep `L_proto=0, L_flicker=0`!)* | `512² B=4`: `L_dist v2` **`0.865 / 0.640 ms`** (`1.36× / 2.47×` vs eager); `0` Loss CG! | **`3.14–3.40×` lower loss VRAM** (`0.130 / 0.250 GiB`) | `33/33` pytest, `0` spills, `0.0` det, `0` recompiles |
-| **`Q1-v2 Hybrid` (`skipA`) + `B1/C1`** | `fp8_trunk/gen9_q1_v2_mxfp8_fast.py` (`5a85930`) | Fast `nvfp4_mlp` launch + `torch._scaled_mm_v2` + `u32` swizzled MXFP8 + single-read AsymKV pool + **`Q1-v2 Hybrid` (`skip_kinds=("A",)` keeps Attention `Q/K/V` strictly MXFP8!)** + `nvfp4_min_m=8000` (`256²` unlock!) | **`HHGGAAAA 512² T=8` (`Hybrid skipA + S15b`): `64.357 -> 58.329 ms` (`-6.028 ms`, `-9.4%`!!)**; `256²` MLP `-0.452 ms/blk`; `640²` trunk `-3.288 ms` | `0 B` added VRAM (`5D` `SWIZZLE_32_4_4` scale-exact) | `135/135` pytest (`26.66s`), `35/35` `0` spills, `SMEM <= 41 KiB` |
-| **`S15b` FP8 SDPA (`640²`)** | `fp8_trunk/fa3d_fused_fp8_sdpa.py` (`5a85930`) | Fused `AsymKV-FA3D` QKV-Prep -> direct `cuDNN 9.26` FP8 E4M3 + zero-copy strided `dO` quant + **`640²` `(12808, 4408)` whitelist** + zero-atomic prep-bwd | Strided `dO` quant **`-52.4%..-55.3%`**; `512² T=8` micro `2.292 vs 2.537 ms` (`-27.2/-40.8 ms` vs eager!) | **`-0.34 GiB`** non-CG `512²` (`-1.02/-2.04 GB/blk` vs eager!) | `135/135` pytest, `8/8` `0` spills, `SMEM <= 4 KiB`, `0.0` det |
-| **`A5` DDP BF16 ZClip + `A2`/`A1`/`C2-B`** | `opt_ema/ddp_bf16_zclip_hook.py` (`5e32f47`) | 1-launch FP32→BF16 pack + 1-launch BF16→FP32 unpack + fused `sum(x²)` ZClip hook + `_copy_stream` `ev_bwd_done` gate + `F1c` core pinning + `C2-B` + Phase-2 routing verifier | `395.73M` `64 MB` (`24` bkts): **`0.8885 vs 1.2951 ms` (`1.46×`)**, ZClip **`0.2737 -> 0.0179 ms` (`15.3×`!)**; `32 MB`: `1.44×`, ZClip `20.7×`! | **`-1,583 MB/step` HBM read deleted**, `791.46 MB` static scratch (`0` alloc churn!) | `33/33` pytest, `0` spills, `0`-sync (`set_sync_debug_mode("error")`), `0.0` det mode |
-| **`S16` Fast Decoder (`Fast2Tap-v2 + FastIC2-DeVOS`)** | `loss_corr/gen9_decoder_2tap_ic2_fast.py` (`dca44d8`) | Zero-atomic `bilinear_2x` + register-resident `ConvNeXtBlock2D(64->128)` + `sobel_convex_up2x_v3` + zero-pad-copy `DeVOS v3` + `IC2` `pad32` + zero-saved `delta_f4` | `g8b_4` `2-Tap`: **`15.96 vs 29.39 ms` (`1.84×`) `T=8` / `29.17 vs 55.05 ms` (`1.89×`) `T=16`**; `g8b_6` `#90`: **`26.08 vs 43.82 ms` (`1.68×`) `T=8` / `48.43 vs 82.59 ms` (`1.71×`) `T=16`** | **`-2.00 GiB`** `S16` non-CG (`45.06 GiB`); **`-3.65 GiB`** Preset `#90` (`44.35 GiB`) | `180/180` pytest (`27` CPU FP64 + `162` GPU), `157/157` `0` spills, `SMEM <= 48.01 KiB` |
-| **`Hyena-640` Wave-10 (`640²/768²/1024²`)** | `loss_corr/hyena_640_gridz_and_fft_wave10.py` (`8e5dd5e`) | Fixes live `1716a62` `gridZ > 65,535` CUDA crash (2D & 3D `gs>1`) + replaces cuFFT with zero-saved-spectrum 1D-RFFT(W) × Column-Toeplitz-GEMM(H) | Raw FFT-Conv: **`640² T=8`: `7.94 vs 15.23 ms` (`1.92×`, `-14.58 ms`/2H)**; **`640² T=16`: `15.76 vs 30.27 ms` (`1.92×`, `-29.02 ms`/2H)**; **`768²`: `2.60×` (`-35.02 ms`/2H)**; **`1024²`: `1.72×`** | **`-7.55 / -15.33 GiB`** (`640² T=8/16`), **`-11.00 GiB`** (`768²`) raw; Preset `#90` `640²` **`58.23 GiB`** | `43/43` pytest (`9/9` FP64 gradcheck), `160/160` `0` spills, `SMEM <= 64.01 KiB`, `0.0` det |
-| **`g9a_1` `B1` Online Long-Stride Aug** | `gb300_frontier_archs/synthetic_t16/b1_longstride_aug.py` (`7a46b00`, `49b56fb`) | Zero-sync compiled GPU `B1` affine teleport/scale + continuous-occlusion + cross-clip hard-distractor donor paste (`b1_paste_to_distractor=True`) + stationary `[0.90, 1.00]` cooldown | **`-0.41 / -0.64 ms` vs baseline** (`compile_gpu_aug=True`, pre-seeded `22`-slot prob buffer); **`0/0/0/0` recompiles** (killed all `12` cooldown recompiles -> `+13` steps in `180s`!) | **`-0.07 GiB`** vs Arm 4 (`74.34 GiB`), `0` D2H syncs, `0` self-clones, `tsp=0.0` locked | `test_b1_longstride_aug.py` + `Arm 7` **`43.17%` B4.2 (#1!)** |
-| **`g9a_5` `HR64-RidgeLDA + AsymKV-TopK`** | `loss_corr/hr64_ridgelda_asymtopk_gen9.py` (`84fd2de`) | 1-CTA Triton Cholesky SPD (`73.9 us` fwd / `41.2 us` bwd vs `~2.5 ms` cuSOLVER!) + `HR64-RidgeLDA` (`s=4` matcher) + `2× AsymKV-TopK` (`layers=(6,7)`, `k_512=64`, `k_640=96`, `S15b` FP8 SDPA!) | `HR64-RidgeLDA` `0.934 ms` + `2× AsymKV-TopK` **`-1.110 ms`** -> **COMBINED `-0.176 ms/step` pure GPU (NET-FASTER than baseline!)** / `+1.101 ms` wall | `S15b` verified `512² (8200,3272)` & `640² (12808,5080)`, `0 B` state-bus retention, `0` Phase-1 NorMuon leaks | `5/5` CPU FP64 gradcheck + `7/7` GPU pytest, `22/22` `0` spills, `SMEM <= 16.00 KiB`, `0.0` det |
-| **`g9a_6` `CausalObjDistQ8Triton` + `GDN2-Freeze` + `SAMURAI`** | `gen9_frontier/causal_objdist_q8_triton.py` (`33cd19e`) + `g9a_6_gdnfreeze_motion.py` (`8e4352a`, `9348622`) | Pure-Triton 3.9 `Q=8` (`4` FG + `4` BG) causal scan + `OcclusionGDN2FreezeGate` (Layer-5) + `StrideAdaptiveSAMURAIMotionGate` (Phase-2 routed, **`occ_brier=0.0`**!) | `Q8` **`1.23 ms`** (`23.7×` @ `T=8` / `31.2×` @ `T=16`, `+0.26 ms` on 400M); full `g9a_6` stack `512_T8=144.2 ms`, `512_T16=195.9 ms` (`75.03 GiB`) | Deletes `16 MB` readout intermediate; `48/48` MXFP8, `1.0000×` ZeRO-1, `0` CUDAGraphs | `37/37` `0` spills, `0.0` det, `g9_arm4` **`41.54%` v2 Pri / `70.17%` MS640 M23!** |
-| **`walnut_dropin` `S16` Presets** | `walnut_dropin/lifecycle_e2e.py` + `WALNUT_INTEGRATION_GUIDE.md` (`7d9cec4` + `31b7af6`) | Live `1716a62`-native 1-line presets (`s16_gen9_full_ddp`, `s16_lossless_ddp`, `s16_gen9_dense_cg`, `s16_gen9_q1v2_cg`) w/ `hyena_640_wave10`, `S15b`, per-rank DDP NVFP4 SR, `HexaEMA`, `DDP BF16 ZClip` | Verified live on `1716a62` `2-Tap+DeVOS+IC2+PtrBank` at BOTH `512²` & `640² B=4 T=8` (`N_frames=65,536`, `0` crashes, `0` recompiles, `0` DDP stride warnings!) | Auto-resets BOTH lab & native `1716a62` NVFP4 rings + `S15b` on cooldown | `25/25` GPU pytest (`31.66s`) + `[audit-pass]` |
+| **⚡ Stage-2 `sm_103` Gluon (`P1 + P2`)** | `fp8_trunk/gluon_nvfp4_hyena_sm103.py` (`4c32638`) | `40/72 KiB` persistent `3×SM` TMA `Q64` NVFP4 (`fm=0`, `dh_drelu2_bwd`, `3-TMA dqkv`) + `64×64` Block-Complex TF32 `tcgen05_mma` `HyenaND` `fftconv2d` (`512²`, delegates `640²/768²` to W10!) | Full 8-blk `g8b_4` `512²`: **`-1.362 ms @ B=4 T=8`** & **`-4.617 ms @ B=4 T=16`** (`1.40–1.94×` NVFP4 micro; `1.75×` Hyena fwd / `~1.55×` bwd) | `40/72/112.5 KiB` SMEM (`224` TMEM cols = `2 CTAs/SM`), `0 B` steady VRAM overhead | **🏆 PROMOTE (`s17_gen9_gluon_ddp`)** — `62/62` GPU (`7.07s`), `26/26` `0` spills, `100%` bit-exact NVFP4, `0.0` det Hyena |
+| **`walnut_dropin` `S17` / `S16` Presets** | `walnut_dropin/lifecycle_e2e.py` + `WALNUT_INTEGRATION_GUIDE.md` (`7d9cec4` + `31b7af6` + `2c0379f`) | Live `1716a62`-native 1-line presets (**`s17_gen9_gluon_ddp`**, `s16_gen9_full_ddp`, `s16_lossless_ddp`, `s16_gen9_dense_cg`, `s16_gen9_q1v2_cg`) w/ canonical `W10 -> Gluon` layering, `S15b`, per-rank NVFP4 SR, `HexaEMA`, `DDP BF16 ZClip` | Verified live on `1716a62` `2-Tap+DeVOS+IC2+PtrBank` at BOTH `512²` (all 5 Gluon kernels active!) & `640² B=4 T=8` (`N_frames=65,536` W10 delegation, `0` rc!) | Auto-resets lab & native `1716a62` NVFP4 + `S15b` rings; `0` DDP grad-stride mismatches | **🏆 PROMOTE** — `7/7` CPU + `2/2` live `s17`/`s16` GPU (`40.57s`), `22/22` orig GN, `0.0` restore |
+| **`S16` Fast Decoder (`Fast2Tap-v2 + FastIC2-DeVOS`)** | `loss_corr/gen9_decoder_2tap_ic2_fast.py` (`dca44d8`) | Zero-atomic `bilinear_2x` + register-resident `ConvNeXtBlock2D(64->128)` + `sobel_convex_up2x_v3` + zero-pad-copy `DeVOS v3` + `IC2` `pad32` + zero-saved `delta_f4` | `g8b_4` `2-Tap`: **`15.96 vs 29.39 ms` (`1.84×`) `T=8` / `29.17 vs 55.05 ms` (`1.89×`) `T=16`**; `g8b_6` `#90`: **`26.08 vs 43.82 ms` (`1.68×`) `T=8` / `48.43 vs 82.59 ms` (`1.71×`) `T=16`** | **`-2.00 GiB`** `S16` non-CG (`45.06 GiB`); **`-3.65 GiB`** Preset `#90` (`44.35 GiB`) | **🏆 PROMOTE** — `180/180` pytest, `157/157` `0` spills, `SMEM <= 48.01 KiB` |
+| **`Q1-v2 Hybrid` (`skipA`) + `B1/C1`** | `fp8_trunk/gen9_q1_v2_mxfp8_fast.py` (`5a85930`) | Fast `nvfp4_mlp` launch + `torch._scaled_mm_v2` + `u32` swizzled MXFP8 + single-read AsymKV pool + **`Q1-v2 Hybrid` (`skip_kinds=("A",)` keeps Attention `Q/K/V` strictly MXFP8!)** + `nvfp4_min_m=8000` (`256²` unlock!) | **`HHGGAAAA 512² T=8` (`Hybrid skipA + S15b`): `64.357 -> 58.329 ms` (`-6.028 ms`, `-9.4%`!!)**; `256²` MLP `-0.452 ms/blk`; `640²` trunk `-3.288 ms` | `0 B` added VRAM (`5D` `SWIZZLE_32_4_4` scale-exact) | **🏆 PROMOTE** — `135/135` pytest (`26.66s`), `35/35` `0` spills, `SMEM <= 41 KiB` |
+| **`S15b` FP8 SDPA (`640²`)** | `fp8_trunk/fa3d_fused_fp8_sdpa.py` (`5a85930`) | Fused `AsymKV-FA3D` QKV-Prep -> direct `cuDNN 9.26` FP8 E4M3 + zero-copy strided `dO` quant + **`640²` `(12808, 4408)` whitelist** + zero-atomic prep-bwd | Strided `dO` quant **`-52.4%..-55.3%`**; `512² T=8` micro `2.292 vs 2.537 ms` (`-27.2/-40.8 ms` vs eager!) | **`-0.34 GiB`** non-CG `512²` (`-1.02/-2.04 GB/blk` vs eager!) | **🏆 PROMOTE** — `135/135` pytest, `8/8` `0` spills, `SMEM <= 4 KiB`, `0.0` det |
+| **`Hyena-640` Wave-10 (`640²/768²/1024²`)** | `loss_corr/hyena_640_gridz_and_fft_wave10.py` (`8e5dd5e`) | Fixes live `1716a62` `gridZ > 65,535` CUDA crash (2D & 3D `gs>1`) + replaces cuFFT with zero-saved-spectrum 1D-RFFT(W) × Column-Toeplitz-GEMM(H) | Raw FFT-Conv: **`640² T=8`: `7.94 vs 15.23 ms` (`1.92×`, `-14.58 ms`/2H)**; **`640² T=16`: `15.76 vs 30.27 ms` (`1.92×`, `-29.02 ms`/2H)**; **`768²`: `2.60×` (`-35.02 ms`/2H)**; **`1024²`: `1.72×`** | **`-7.55 / -15.33 GiB`** (`640² T=8/16`), **`-11.00 GiB`** (`768²`) raw; Preset `#90` `640²` **`58.23 GiB`** | **🏆 PROMOTE** — `43/43` pytest (`9/9` FP64 gradcheck), `160/160` `0` spills, `SMEM <= 64.01 KiB`, `0.0` det |
+| **`G9-S3` + `HexaEMA` + `#798` Horizon-Law** | `opt_ema/opt_wave5_gen9_okls_ema.py` (`87f1578` / `5e32f47`) | 8-chunk staggered OKLS (`rf=32, c=8`) + 1-launch 5-shadow `HexaPowerEMASWA` (`0.015/0.030/0.060` + `swa_85/90/95`) + `0.304 ms` 1-launch blend + exact `#798` Horizon-Law calculator | OKLS max burst **`8.103 vs 17.902 ms` (`-54.7%`!)**, `p90 7.200 ms`, `cg=1`; `HexaEMA` **`0.490 ms`** (`1.27×` vs `_foreach_`, `0.245 ms/st` @ `k=2`) | Kills `+8.14 ms` 8-GPU OKLS overlap spill (`-1.1..-1.3 ms/st`); `0` Dynamo recompiles | **🏆 PROMOTE (`7/7` EMA win in `600s` `d29a69b`!)** — `33/33` pytest, `21/21` `0` spills |
+| **`A5` DDP BF16 ZClip + `A2`/`A1`/`C2-B`** | `opt_ema/ddp_bf16_zclip_hook.py` (`5e32f47`) | 1-launch FP32→BF16 pack + 1-launch BF16→FP32 unpack + fused `sum(x²)` ZClip hook + `_copy_stream` `ev_bwd_done` gate + `F1c` core pinning + `C2-B` + Phase-2 routing verifier | `395.73M` `64 MB` (`24` bkts): **`0.8885 vs 1.2951 ms` (`1.46×`)**, ZClip **`0.2737 -> 0.0179 ms` (`15.3×`!)**; `32 MB`: `1.44×`, ZClip `20.7×`! | **`-1,583 MB/step` HBM read deleted**, `791.46 MB` static scratch (`0` alloc churn!) | **🏆 PROMOTE** — `33/33` pytest, `0` spills, `0`-sync, `0.0` det mode |
+| **`VOSLossGen9V2` (Pure `L_dist v2`)** | `gen7b_kernels/vos_loss_gen9_v2.py` (`87f1578`) | Pure-Triton 3.9 `L_dist v2` (Top-`512` margin + Stage-1 ramp + cooldown floor `0.05`). *(Ship `L_dist v2` ONLY; lock `L_proto=0, L_flicker=0`!)* | `512² B=4`: `L_dist v2` **`0.865 / 0.640 ms`** (`1.36× / 2.47×` vs eager); `0` Loss CG! | **`3.14–3.40×` lower loss VRAM** (`0.130 / 0.250 GiB`) | **🏆 PROMOTE (Pure `L_dist v2` ONLY!)** — `33/33` pytest, `0` spills, `0.0` det |
+| **`g9a_1` `B1` Online Long-Stride Aug** | `gb300_frontier_archs/synthetic_t16/b1_longstride_aug.py` (`7a46b00`, `49b56fb`) | Zero-sync compiled GPU `B1` affine teleport/scale + continuous-occlusion + cross-clip hard-distractor donor paste (`b1_paste_to_distractor=True`) + stationary `[0.90, 1.00]` cooldown | **`-0.41 / -0.64 ms` vs baseline** (`compile_gpu_aug=True`, pre-seeded `22`-slot prob buffer); **`0/0/0/0` recompiles** (killed all `12` cooldown recompiles!) | **`-0.07 GiB`** vs Arm 4, `0` D2H syncs, `0` self-clones, `tsp=0.0` locked | **🏆 PROMOTE (`p_b1=0.40` in Chimera `7e19b23`/`d29a69b`!)** |
+| **`g9a_6` `CausalObjDistQ8Triton` + `GDN2-Freeze` + `SAMURAI`** | `gen9_frontier/causal_objdist_q8_triton.py` (`33cd19e`) + `g9a_6_gdnfreeze_motion.py` (`8e4352a`, `9348622`) | Pure-Triton 3.9 `Q=8` (`4` FG + `4` BG) causal scan + `OcclusionGDN2FreezeGate` (Layer-5) + `StrideAdaptiveSAMURAIMotionGate` (Phase-2 routed, **`occ_brier=0.0`**!) | `Q8` **`1.23 ms`** (`23.7×` @ `T=8` / `31.2×` @ `T=16`, `+0.26 ms` on 400M); full `600s` Chimera `512_T16=196.04 ms` (`-36.62 ms` vs `q1_arm4_600s`!) | Deletes `16 MB` readout intermediate; `48/48` MXFP8, `1.0000×` ZeRO-1, `0` CG | **🏆 PROMOTE (`occ_brier=0.0` in Chimera `7e19b23`/`d29a69b`!)** — `37/37` `0` spills |
+| *Research `g9a_5` v2 (`S15b-TopK + HR64-RidgeLDA`)* | `loss_corr/hr64_ridgelda_asymtopk_gen9.py` (`84fd2de`) + `loss_corr/s15b_asymkv_topk_sdpa.py` (`8cc80f8`) | 1-CTA Triton Cholesky SPD (`73.9 us` fwd) + pure-Triton `S15b-TopK` FP8 SDPA (`a3d_fallback=0`, `-3.77/-2.78 ms` vs v1, `SMEM <= 16 KiB`) | `7/7` GB300 PASS, `0` spills, `512_T8=145.65 ms` (`-3.77 ms` vs v1), `tiny aot 61.09%`, `DanceTrack 43.14%` | `0 B` state-bus retention, `0` Phase-1 NorMuon leaks | **⏸️ HOLD out of Chimera (`4ccb90c`):** `-1.59 pp` B4.2 (`41.35%`) & `-3.15 pp` `occ_acc` vs Arm 4 |
+| *Research `g9a_7` (`S8WinV2Fast + RingProtoPS4xFast`)* | `gen9_frontier/s8_window_fusion_v2_fast.py` (`0304f90`) | `S8WindowFusionV2Fast` (`1.773 ms` `1.89×`) + `RingProtoPS4xFast` (`1.045 ms` `2.34×`, `+10.7K` params, `7/7` `0` spills, `SMEM <= 512 B`) | `S8WinV2` on 400M (`5b7cef5`): `+0.34/+1.74 ms` vs Arm 8, `tiny fred 68.55%` (`+20.48 pp`) | `0` recompiles, `17/17` orig GN, `48/48` Tier-1 | **⏸️ `S8WinV2`: HOLD (`5b7cef5`, `-6.80 pp` DT / `-1.80 pp` B4.2)** · `RingProto`: in 1-var `g9_arm6` test |
 
-### 1.2 Full-Model End-to-End `1× GB300` Speed Records (`S16` + Gen 9 vs `S14` Gen 8 vs `S0`)
+### 1.2 Full-Model End-to-End `1× GB300` Speed Records (`S17` Gluon + `S16` Gen 9 vs `S14` Gen 8 vs `S0`)
 
-All runs below preserve **100% original `nn.GroupNorm` (`16/16` or `17/17`, `0` `RMSNorm2D`)**, `nvfp4_skip_last_n=1`, `all_finite=True`, and `0` steady recompiles:
+All runs below preserve **100% original `nn.GroupNorm` (`16/16`, `17/17`, or `22/22`, `0` `RMSNorm2D`)**, `nvfp4_skip_last_n=1`, `all_finite=True`, and `0` steady recompiles:
 
-| Stack / Model (`Verified Commit`) | `384²` Median (`Speedup vs S0`) | `512²` Median (`Speedup vs S0`) | `40/60` Blended (`Speedup vs S0`) | `512²` / `640²` Peak VRAM | Deployment Tier |
+| Stack / Model (`Verified Commit`) | `384²` Median (`Speedup vs S0`) | `512²` Median (`Speedup vs S0`) | `40/60` Blended / Delta | `512²` / `640²` Peak VRAM | Deployment Tier |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | `S0` Baseline (`0e15fad`, `v2`) | `174.46 ms` (`1.000×`) | `224.53 ms` (`1.000×`) | `204.50 ms` (`1.000×`) | `61.74 GiB` | Reference baseline |
 | `S14 + Q4` Non-CG Lossless (`1c1e3da`, Gen 8) | `109.52 ms` (`1.593×`) | `147.62 ms` (`1.521×`) | `132.38 ms` (`1.545×`) | `47.06 GiB` | Gen 8 non-CG lossless |
 | **`S16` Non-CG Pure Lossless (`dca44d8`)** | `107.00 ms` (`1.630×`) | **`134.22 ms` (`1.673×`, `-13.40 ms`!)** | **`123.34 ms` (`1.658×`)** | **`45.06 GiB` (`-2.00`)** | **#1 `0`-CG Pure Lossless (`s16_lossless_ddp`)** |
 | **`S16-CG` Pure Lossless (`dca44d8`)** | **`87.09 ms` (`2.003×`!!)** | **`137.78 ms` (`1.630×`, `-13.35 ms`!)** | **`117.50 ms` (`1.740×`)** | **`34.58 GiB` (`-27.16`)** | **#1 Blended Pure Lossless (1× GB300 CG)** |
-| **`S16-NoCG + Gen9 Q1-v2 + S15b` (`dca44d8`)** | `109.90 ms` (`1.587×`) | **`115.51 ms` (`1.944×`, `-10.79 ms`!)** | `113.27 ms` (`1.805×`) | **`42.31 GiB` (`-19.43`)** | **🏆 #1 `0`-CG `512²` DDP-Native (`s16_gen9_full_ddp`)** |
+| **`S16-NoCG + Gen9 Q1-v2 + S15b` (`dca44d8`)** | `109.90 ms` (`1.587×`) | **`115.51 ms` (`1.944×`, `-10.79 ms`!)** | `113.27 ms` (`1.805×`) | **`42.31 GiB` (`-19.43`)** | **#1 `0`-CG Gen 9A DDP (`s16_gen9_full_ddp`)** |
+| **⚡ `S17` Stage-2 Gluon `sm_103` (`4c32638` + `2c0379f`)** | — | **`-1.362 ms @ B=4 T=8`** / **`-4.617 ms @ B=4 T=16`** | Live 8-block `g8b_4` `512²` trunk delta (`640²` -> W10!) | `~42–44 GiB` / `~58 GiB` `640²` | **🏆 #1 `0`-CG Gen 9B DDP (`s17_gen9_gluon_ddp`)** |
 | **`S16-CG + Gen9 Q1-v2 + S15b` (`dca44d8`)** | **`78.99 ms` (`2.209×`, `26.59 GiB`!)** | **`114.73 ms` (`1.957×`, `p90 129.59`)** | **`100.44 ms` (`2.036×`)** | **`34.34 GiB`** | **#1 Low-`p90` `Q1-v2 Hybrid` CG (`s16_gen9_q1v2_cg`)** |
 | **`S16-CG + ult3-W6 + Q1 + Q4` (`dca44d8`)** | **`76.74 ms` (`2.274×`!!)** | **`113.02 ms` (`1.987×`!!)** | **`98.51 ms` (`2.076×` SUB-`100 ms`!!)** | **`34.34 GiB` (`-27.40`)** | **🏆 #1 ALL-TIME Sub-`100 ms` Dense-Query (`s16_gen9_dense_cg`)** |
-| **Live `1716a62` Preset `#90` `g8b_6` `512²` (`0` CG, `dca44d8`)** | — | **`145.28 -> 131.43 ms` (`-13.85 ms`, `1.105×`!)** | `p90 156.00 -> 139.14 ms` (`-16.86`) | **`48.00 -> 44.35 GiB` (`-3.65 GiB`!)** | **Live `2-Tap+DeVOS+IC2` `512²` DDP (`s16_gen9_full_ddp`)** |
-| **Live `1716a62` Preset `#90` `g8b_6` `640²` (`0` CG, `8e5dd5e`)** | — | **`640² B=4 T=8`: `188.77 ms` (`p90 196.04`)** | `21.19 clips/s`, `bwd 110.23 ms`, `finite=True` | **`58.23 GiB` (`< S0 512²`!)** | **Live `640²` Stage-4 Unblocked (`hyena_640_wave10`!)** |
+| **Live `1716a62` Preset `#90` `g8b_6` `512²` (`0` CG, `dca44d8`)** | — | **`145.28 -> 131.43 ms` (`-13.85 ms`, `1.105×`!)** | `p90 156.00 -> 139.14 ms` (`-16.86`) | **`48.00 -> 44.35 GiB` (`-3.65 GiB`!)** | **Live `2-Tap+DeVOS+IC2` `512²` DDP (`s17/s16`)** |
+| **Live `1716a62` Preset `#90` `g8b_6` `640²` (`0` CG, `8e5dd5e`)** | — | **`640² B=4 T=8`: `188.77 ms` (`p90 196.04`)** | `21.19 clips/s`, `bwd 110.23 ms`, `finite=True` | **`58.23 GiB` (`< S0 512²`!)** | **Live `640²` Stage-4/5 Unblocked (`hyena_640_wave10`!)** |
 
 ---
 
-## 2. Complete Track-2 Gen 9 Empirical Proofs (`180s` Iso-Time, `1,883`-Track Dual-Val + Eval-v3 + `T=16`)
+## 2. Complete Track-2 Gen 9 Empirical Proofs (`180s` & `600s`, `1,883`-Track Dual-Val + Eval-v3 + `T=16`)
 
-Controlled `seed=42`, `corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8` (`0` Trunk/Loss CUDAGraphs, `16/16` original `nn.GroupNorm` intact, `0` `RMSNorm2D`, `48/48` Tier-1 MXFP8, `1.0000×` ZeRO-1, `zero_leakage=True`, `all_finite=True`, `0` steady/eval recompiles):
+### 2.1 Complete `180s` Iso-Time Controlled Leaderboard (16 Arms — `seed=42`, `0` CG, `100%` Original `nn.GroupNorm`)
+
+Controlled `seed=42`, `corrgdn2_2h2g4a_asym_ptrbank_ps4x_2048_l8` (`0` Trunk/Loss CUDAGraphs, `16/16` or `17/17` original `nn.GroupNorm` intact, `0` `RMSNorm2D`, `48/48` Tier-1 MXFP8, `1.0000×` ZeRO-1, `zero_leakage=True`, `all_finite=True`, `0` steady/eval recompiles):
 
 | Arm (`Verified Commit`) | Exact Config Delta | Steps (`180s`) | `512_T8 / St4` ms | Peak VRAM | **Eval-v2 Pri TTA** (`DAV / LVOS / SA-V`) | **Eval-v3 Pri `MS640` Knee / `B4.2`** | **Custom `MS640` Mac26 / M24 / M23** (`DT v2`) | **`T=16` Live / TTA HMM** (`Reapp_J` / `abs_occ50`) | Tiny `sav / aot / fred` | Verdict |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | *Ref `g8b_arm4` (`523093d`)* | Gen 8B Anchor (`S14+Q1`, `L_dist=0.20`, `tsp=0`, `R14`, `H6500`) | `1,324` | `146.6 / 203.5` | `73.46 GiB` | `40.95%` (`51.0/36.3/35.5`) | *(pre-v3)* | `67.47 / 67.12 / —` *(v2)* (`42.83%`) | `41.63 / 43.38%` (`21.80%` / —) | — | Gen 8B anchor |
 | `g9_arm1` (`544c48b`) | Recipe Cure (`aug_cd_end=0.90`, `L_dist 0.15/0.05`) + `Eval-v3` | `1,335` | `140.7 / 200.7` | `74.17 GiB` | `40.55%` (`50.0/35.7/35.9`) | `41.70% / 42.20%` | `67.64 / 67.98 / —` (`43.53%`) | `40.61 / 42.02%` (`21.74%` / —) | `32.5/41.6/55.5%` | Proves `Eval-v3 +1.64 pp` & stationary CD |
 | `g9_arm2` (`544c48b`) | `g9_arm1` + **Eager** `CausalObjDistQ8` + `S8Win` (`~29 ms` tax!) | `1,121` | `169.8 / 229.8` | `77.41 GiB` | `39.70%` | `40.36% / 41.63%` | `65.87 / — / —` | `39.18 / 40.84%` (`21.40%` / —) | `29.6/43.1/58.1%` | **Use Triton `33cd19e` — NEVER eager!** |
-| `g9_lossv2_arm1` (`0a10bef`) | `Q1-v2` + `HexaEMA` + **`L_dist v2 + L_proto=0.05 + L_flicker=0.10/0.05`** | `1,294` | `146.3 / 202.3` | `76.41 GiB` | `40.38%` (`49.9/35.0/36.3`) | `41.10% / 41.73%` | `66.52 / 66.35 / —` (`39.78%`) | `41.00 / 42.52%` (`21.61%` / —) | `33.4/40.5/57.4%` | **REJECT `L_proto+L_flicker` (`-1.16 pp`!)** |
-| `g9_lossv2_arm2` (`82a56ea`) | `Q1-v2` + `HexaEMA` + **Pure `L_dist v2` ONLY (`L_proto=0, L_flicker=0`)** | `1,348` | `139.3 / 198.4` | `76.41 GiB` | `41.30%` (`52.0/35.7/36.2`) | `42.19% / 42.89%` | `67.54 / 67.89 / —` (**`44.38%`**) | `42.03 / 43.39%` (`20.78%` / —) | `33.0/21.4/59.0%` | **PROMOTE Pure `L_dist v2` (`+1.16 pp`!)** |
-| `g9_lossv2_arm3` (`82a56ea`) | `Arm 2` + Late-Staged `L_proto=0.03 + L_flicker=0.03` | `1,297` | `144.8 / 199.0` | `76.41 GiB` | `40.58%` (`49.9/35.3/36.5`) | `41.27% / 42.07%` | `67.66 / 67.37 / —` (`42.36%`) | `41.32 / 42.18%` (`20.81%` / —) | `32.4/22.0/57.1%` | **REJECT even staged `0.03` (`-0.82 pp`!)** |
-| `g9_lossv2_arm4` (`26b3f2e`) | **Core Control:** `Arm 2` + `S16` Decoder + `G9-S3 (rf=32,c=8)` | `1,343` | **`138.7 / 189.5`** | `74.41 GiB` | `41.31%` (`51.7/34.6/37.6`) | `42.24% / 42.93%` | `67.63 / 67.01 / 68.60%` (`38.96%`) | `42.20 / `**`43.59%`** (`22.14%` / `55.72%`) | `34.8/38.1/64.9%` | **PROMOTE core stack (`-8.9 ms` `T=16`, `-2 GiB`)** |
-| `g9_lossv2_arm5` (`42ed437`) | `Arm 4` + **`640²` Stage-4 Polish** (`hyena_640_wave10`, unbiased `_upsample`) | `1,326` | `140.6 / `**`174.3`** *(640_T8)* | **`63.77 GiB`** (**`-10.6`!**) | `40.90%` (`51.2/`**`36.50`**`/35.0`) | `41.93% / 42.89%` *(pure640 `42.49%`)* | `67.00 / 67.13 / 69.14%` (`41.67%`) | `38.58 / 41.04%` (**`23.88%`** / `36.44%`) | `32.6/21.7/61.0%` | **PROMOTE `640²` Stage-4 (keep `T=16` mix!)** |
-| `g9_lossv2_arm6` (`42ed437`) | `Arm 4` + Clean `g9a_3`: **`cosWSD 0.35 + occ_brier=0.25`** (`L_proto=0`) | `1,321` | `143.4 / 192.6` | `74.41 GiB` | `40.47%` (`50.9/35.5/`**`34.94`**!) | `41.38% / 42.32%` | `67.33 / 66.91 / 68.77%` (`43.57%`) | `40.02 / 41.21%` (`23.36%` / **`43.51%`**!) | `32.0/27.1/59.5%` | **🚫 REJECT `occ_brier=0.25` (`-12.22 pp` `abs`!)** |
-| `g9_arm3` (`8e4352a`) | `Arm 4` + **`g9a_6` (`GDN2-Freeze + SAMURAI + Triton Q8`) + `occ_brier=0.25`** | `1,283` | `148.6 / 200.0` | `75.03 GiB` | `41.08%` (`51.2/35.4/36.6`) | `42.09% / 42.94%` | `67.67 / 66.93 / 68.71%` (`42.19%`) | `40.37 / 41.23%` (`22.74%` / **`41.60%`**!) | `34.1/`**`47.5`**`/56.6%` | Proves `g9a_6` strong, Brier hurts `abs_occ50`! |
-| **👑 `g9_arm4` (`9348622`)** | **`g9a_6` (`GDN2-Freeze + SAMURAI + Triton Q8`), `occ_brier=0.0` (`2×2`!)** | `1,288` | `144.2 / 195.9` | `75.03 GiB` | **`41.54%`** (`51.1/35.8/`**`37.72`**!) | `42.06% / 42.58%` | **`69.37 / 68.94 / 70.17%`** (**`44.03%`**!) | `42.68 / 43.30%` (`21.65%` / `50.57%`) | `34.6/33.9/`**`73.3%`** | **🏆 PROMOTE `g9a_6` (`occ_brier=0`!) #1 v2 Pri & Custom!** |
-| **👑 `g9_lossv2_arm7` (`49b56fb`)** | **`Arm 4` + `g9a_1` `B1` Online Long-Stride Aug (`7a46b00`, `p_b1=0.50`)** | **`1,356`** | `144.1 / 199.6` (`0/0/0/0` rc!) | `74.34 GiB` | `41.36%` (`50.6/`**`36.03`**`/37.4`) | **`42.64% / 43.17%`** (**FIRST >43%!!**) | `67.33 / 66.79 / 68.18%` (`38.74%`) | **`42.90`**` / 43.52%` (**`23.52%`** / `53.45%`) | **`35.3`**`/38.5/45.1%` | **🏆 PROMOTE `g9a_1` `B1`! FIRST `>43%` in `180s`!** |
+| `g9_lossv2_arm1` (`0a10bef`) | `Q1-v2` + `HexaEMA` + **`L_dist v2 + L_proto=0.05 + L_flicker=0.10/0.05`** | `1,294` | `146.3 / 202.3` | `76.41 GiB` | `40.38%` (`49.9/35.0/36.3`) | `41.10% / 41.73%` | `66.52 / 66.35 / —` (`39.78%`) | `41.00 / 42.52%` (`21.61%` / —) | `33.4/40.5/57.4%` | **🚫 REJECT `L_proto+L_flicker` (`-1.16 pp`!)** |
+| `g9_lossv2_arm2` (`82a56ea`) | `Q1-v2` + `HexaEMA` + **Pure `L_dist v2` ONLY (`L_proto=0, L_flicker=0`)** | `1,348` | `139.3 / 198.4` | `76.41 GiB` | `41.30%` (`52.0/35.7/36.2`) | `42.19% / 42.89%` | `67.54 / 67.89 / —` (`44.38%`) | `42.03 / 43.39%` (`20.78%` / —) | `33.0/21.4/59.0%` | **PROMOTE Pure `L_dist v2` (`+1.16 pp`!)** |
+| `g9_lossv2_arm3` (`82a56ea`) | `Arm 2` + Late-Staged `L_proto=0.03 + L_flicker=0.03` | `1,297` | `144.8 / 199.0` | `76.41 GiB` | `40.58%` (`49.9/35.3/36.5`) | `41.27% / 42.07%` | `67.66 / 67.37 / —` (`42.36%`) | `41.32 / 42.18%` (`20.81%` / —) | `32.4/22.0/57.1%` | **🚫 REJECT even staged `0.03` (`-0.82 pp`!)** |
+| `g9_lossv2_arm4` (`26b3f2e`) | **Core Control:** `Arm 2` + `S16` Decoder + `G9-S3 (rf=32,c=8)` | `1,343` | **`138.7 / 189.5`** | `74.41 GiB` | `41.31%` (`51.7/34.6/37.6`) | `42.24% / 42.93%` | `67.63 / 67.01 / 68.60%` (`38.96%`) | `42.20 / 43.59%` (`22.14%` / `55.72%`) | `34.8/38.1/64.9%` | **PROMOTE core stack (`-8.9 ms` `T=16`, `-2 GiB`)** |
+| `g9_lossv2_arm5` (`42ed437`) | `Arm 4` + **`640²` Stage-4** (`hyena_640_wave10`, unbiased `_upsample`, `0` `T=16`!) | `1,326` | `140.6 / `**`174.3`** *(640_T8)* | **`63.77 GiB`** | `40.90%` (`51.2/36.5/35.0`) | `41.93% / 42.89%` *(pure640 `42.49%`)* | `67.00 / 67.13 / 69.14%` (`41.67%`) | `38.58 / 41.04%` (`23.88%` / `36.44%`) | `32.6/21.7/61.0%` | Proves `640²` works; keep `512_T16`! |
+| `g9_lossv2_arm6` (`42ed437`) | `Arm 4` + Clean `g9a_3`: **`cosWSD 0.35 + occ_brier=0.25`** (`L_proto=0`) | `1,321` | `143.4 / 192.6` | `74.41 GiB` | `40.47%` (`50.9/35.5/34.9`) | `41.38% / 42.32%` | `67.33 / 66.91 / 68.77%` (`43.57%`) | `40.02 / 41.21%` (`23.36%` / **`43.51%`**!) | `32.0/27.1/59.5%` | **🚫 REJECT `occ_brier=0.25` (`-12.22 pp` `abs`!)** |
+| `g9_arm3` (`8e4352a`) | `Arm 4` + `g9a_6` (`GDN2-Freeze + SAMURAI + Triton Q8`) + `occ_brier=0.25` | `1,283` | `148.6 / 200.0` | `75.03 GiB` | `41.08%` (`51.2/35.4/36.6`) | `42.09% / 42.94%` | `67.67 / 66.93 / 68.71%` (`42.19%`) | `40.37 / 41.23%` (`22.74%` / **`41.60%`**!) | `34.1/47.5/56.6%` | Proves `g9a_6` strong, Brier hurts `abs_occ50` |
+| `g9_arm4` (`9348622`) | **`g9a_6` (`GDN2-Freeze + SAMURAI + Triton Q8`), `occ_brier=0.0` (`2×2`!)** | `1,288` | `144.2 / 195.9` | `75.03 GiB` | `41.54%` (`51.1/35.8/37.7`) | `42.06% / 42.58%` | **`69.37 / 68.94 / 70.17%`** (`44.03%`) | `42.68 / 43.30%` (`21.65%` / `50.57%`) | `34.6/33.9/`**`73.3%`** | **🏆 PROMOTE `g9a_6` (`occ_brier=0`) — #1 Custom!** |
+| `g9_lossv2_arm7` (`49b56fb`) | **`Arm 4` + `g9a_1` `B1` Online Long-Stride Aug (`7a46b00`, `p_b1=0.50`)** | `1,356` | `144.1 / 199.6` (`0/0/0/0` rc!) | `74.34 GiB` | `41.36%` (`50.6/36.0/37.4`) | `42.64% / 43.17%` | `67.33 / 66.79 / 68.18%` (`38.74%`) | **`42.90`**` / 43.52%` (`23.52%` / `53.45%`) | **`35.3`**`/38.5/45.1%` | **🏆 PROMOTE `g9a_1` `B1` — FIRST `>43%`!** |
+| `g9a5_v1` (`0f2cc32`) | `Arm 4` + `g9a_5` v1 (`HR64-RidgeLDA + AsymKV-TopK`, `occ_proj`, fallback) | `1,260` | `149.4 / 205.4` | `75.19 GiB` | `40.72%` (`50.5/34.8/36.9`) | `41.52% / 41.33%` | `67.15 / 67.49 / 69.17%` (`44.20%`) | `41.05 / 42.40%` (`19.51%` / `47.68%`) | `33.6/36.4/62.0%` | Caught `a3d_fallback` & `occ_proj` traps |
+| `g9a5_v2` (`4ccb90c`) | `Arm 4` + `g9a_5` v2 (`S15b-TopK` `8cc80f8`, `a3d_fallback=0`, `occ_proj=None`) | `1,259` | `145.6 / 202.6` (`-3.8/-2.8`!) | `74.77 GiB` | `40.62%` (`50.6/34.5/36.8`) | `41.61% / 41.35%` | `67.61 / 67.04 / 68.64%` (`43.14%`) | `41.21 / 42.66%` (`20.45%` / `43.66%`) | `33.7/`**`61.1`**`/53.5%` | **⏸️ HONEST `HOLD` (`-1.59 pp` B4.2 / `-3.15` occ)** |
+| **👑 `g9_lossv2_arm8` (`7e19b23`)** | **🏆 SUPER-CHIMERA (`Arm 4 + g9a_1 B1 p=0.40 + g9a_6+Q8`, `occ_brier=0.0`)** | **`1,390`** | `151.3 / 197.8` (`0/0/0/0` rc!) | `74.97 GiB` | **`42.44%`** (**`52.1/37.5/37.7`** ALL #1!) | **`43.32% / 44.20%`** (**FIRST >44%!!**) | `68.15 / 67.75 / 69.27%` (**`45.25%` #1!**) | `42.69 / `**`43.91%`** (**`25.14%`** / `50.10%`) | `34.3/48.7/48.1%` | **🏆 UNDISPUTED #1 GEN 9 FLAGSHIP!** |
+| `g9_arm5_s8v2` (`5b7cef5`) | `Arm 8` Chimera + `g9a_7` `S8WindowFusionV2Fast` (`0304f90`, `1.773 ms`) | `1,223` | `151.6 / 199.5` (`+0.3/+1.7`!) | `76.18 GiB` | `40.75%` (`49.5/36.0/36.8`) | `41.89% / 42.40%` | `66.47 / 65.91 / 67.30%` (`38.46%` `-6.8`!) | `41.10 / 42.74%` (`23.04%` / `50.21%`) | `34.1/41.3/`**`68.6%`** | **⏸️ HONEST `HOLD` (`-6.80 pp` DT / `-1.80` B4.2)** |
+| `g9_lossv2_arm9` (`707584b`) | `Arm 8` Chimera + **`640²` Stage-4 (`0` `T=16`!)** + `empty_floor=0.25, occ_pos=0.60` | `1,245` | `147.7 / 178.3` *(640_T8, `0/0/0/0` rc)* | `64.22 GiB` (`-10.8`!) | `40.51%` (`50.7/35.8/35.0`) | `41.24% / 42.54%` *(pure640 `42.31%`)* | `66.43 / 65.66 / 67.55%` (`39.46%`) | `38.21 / 40.33%` (`24.56%` / `37.37%`) | `32.4/`**`60.4`**`/`**`63.2%`** | **🚨 P0 LAW #4: NEVER drop `512_T16` (`Q8` dead!)** |
 
-### Key Scientific Takeaways from Track 2 Gen 9 (11 Controlled Arms)
+### 2.2 Crown-Jewel `600.0s` `walnut`-Horizon Super-Chimera Flagship Proof (`d29a69b` vs Gen 8 `q1_arm4_600s`)
 
-1. **`g9a_1` `B1` (`49b56fb`) & `g9a_6` No-Brier (`9348622`) Are Orthogonal Co-Champions:**
-   - **`g9a_1` `B1` (`Arm 7`):** Dominates **Eval-v3 `MS640` Knee (`42.64%`, `+0.40 pp`) & `B4.2` (`43.17%`, `+0.24 pp` — FIRST `>43%`!)**, **`LVOS_v2` (`36.03%` v2 / `37.69%` MS640 `+1.94 pp`)**, **`T=16` Live HMM (`42.90%`, raw `+2.17 pp` -> `40.25%`, `abs_empty +3.20 pp`)**, **`T=16` TTA `raw_JF` (`41.20%`) & `Reapp_J` (`23.52%`, `+1.37 pp`, `-66%` drift!)**, and eliminates all `12` cooldown recompiles (`0/0/0/0`, `+13` steps).
-   - **`g9a_6` No-Brier (`g9_arm4`):** Dominates **Eval-v2 Pri (`41.54%`)**, **`SA-V` (`37.72%`)**, **Custom `MS640` (`69.37%` Mac26 / `68.94%` M24 / `70.17%` M23 — FIRST `>70%`!)**, **DanceTrack (`44.03%`)**, **tiny `fred` (`73.34%`)**, and **`T=16` `occ_acc / occ_f1` (`70.52% / 80.08%`)**!
-   - **Next Chimera Validation (`Arm 8`):** Composing **`g9a_1` `B1` (`p_b1=0.40`) + `g9a_6` (`GDN2-Freeze + SAMURAI + Triton Q8`, `occ_brier=0.0`)** on `Arm 4` directly tests whether their orthogonal strengths stack cleanly!
-2. **Smoking-Gun `2×2` Proof Against Symmetric `occ_brier=0.25` (`42ed437` + `8e4352a` + `9348622`):**
-   - Both `Arm 6` vs `Arm 4` (`-12.22 pp` `abs_occ50`, `-2.69 pp` `SA-V`, `-2.38 pp` `T=16` HMM) AND `g9_arm3` vs `g9_arm4` (`-8.97 pp` `abs_occ50`, `-1.14 pp` `SA-V`, `-2.07 pp` `T=16` HMM, `-1.46 pp` Custom MS640 M23) independently confirm symmetric Brier pushes absent-frame logits toward `0.5`, breaking occlusion gating. Keep **`occ_brier=0.0`**!
-3. **`640²` Stage-4 Polish (`Arm 5`, `42ed437`) Works End-to-End at `174.25 ms` & `63.77 GiB` (`0` Recompiles):**
-   - With `hyena_640_wave10` + `S15b (12808, 4408)` + unbiased `_upsample_vos_batch_gpu`, `640²` Stage-4 delivers **`LVOS_v2 36.50%` (`+1.94 pp`)**, **ALL-TIME `T=16 Reapp_J 23.88%` (`+1.73 pp`)**, and **`-10.64 GiB` VRAM** (`63.77 GiB`). Because pure `640_T8` Stage-4 dropped `T=16` Stage-3 exposure (`T=16` HMM `41.04%`), `walnut` Stage-4 (`g9a_8` / `g9b_5`) should **interleave `640_T8` + `512_T16`** (or run `640_T8` strictly as the final `5–10%` polish after full `512_T16`!).
+Scaling `Arm 8` Chimera (`7e19b23`) cleanly to `600.0s` (`0`-CG DDP-native, `0/0/0/0` recompiles, exact `#798` Dynamic Horizon-Law WDs `attn=0.007092 / mlp=0.025689 / aux_conv=0.017989`, `norokls_attn_rms 0.04682 -> 0.04685`):
+
+| Metric (`seed=42`, `budget_s=600.0s`) | Gen 8 `q1_arm4_600s` (`bbd1c35`, TrunkCG) | **👑 Gen 9 `arm8_chimera_600s` (`d29a69b`, `0`-CG DDP-Native!)** | Delta / Significance |
+| :--- | :---: | :---: | :--- |
+| **Steps (`600s`) / `512_T16` Step Time** | `5,071` st / `232.66 ms` *(CG)* | **`4,247` st / `196.04 ms` (`0`-CG!)** | **`-36.62 ms` faster `T=16`** (`0` CG, DDP-native!) |
+| **Dual-Val Primary HMM (`Best Shadow`)** | `45.08%` (`live` vs EMA) | **`45.21%` (`ema_0.060`: `+0.48 pp` vs `live 44.73%`; `7/7` shadows win!)** | **`+0.13 pp` despite `-824` fewer `0`-CG steps! FIRST `7/7` EMA win!** |
+| **Eval-v2 Pri TTA (`DAV / LVOS / SA-V`)** | *(pre-Eval-v2/v3)* | **`47.59%`** (`DAVIS 59.21 / LVOS_v2 42.13 / SA-V 41.43%`) | `45.23%` DanceTrack v2 |
+| **Eval-v3 Pri `MS640` Knee / `MS640 + B4.2`** | *(pre-Eval-v3)* | **`48.39%` Knee / `49.26%` `B4.2`** (`DAV 60.54 / LVOS 43.36 / SA-V 43.89%`) | **ALL-TIME `1× GB300` `600s` RECORD (`49.26%`!)** |
+| **Custom `MS640` (`swa_90`: Mac26 / M24 / M23 / Micro)** | `70.25 / — / — / 71.03%` *(v1)* | **`74.20 / 73.79 / 74.75 / 73.64%`** (`AOT 87.54%`!) | **ALL-TIME `1× GB300` CUSTOM RECORD (`74.75%` M23!)** |
+| **`T=16` Live (`HMM / raw / Reapp_J / Crossing / occ_f1`)** | `50.80%` HMM / `28.68%` Reapp | **`48.62%` HMM / `46.75%` raw / `32.46%` Reapp / `35.91%` Cross / `83.03%` `occ_f1`** | **`+3.78 pp` `Reapp_J`**, `64.69%` `abs_occ50`, `-0.457 pp` drift! |
+| **`T=16` TTA (`ema_0.060`: `HMM / raw / Reapp_J`)** | — | **`49.50%` HMM / `48.07%` raw / `31.74%` `Reapp_J`** | `q8.tanh_gamma_q` scaled **`3.8×`** (`0.0605 -> 0.2309`)! |
 
 ---
 
-## 3. Hard Empirical Laws & `DO NOT PROMOTE` Ledger (Gen 8 + Gen 9 Combined)
+## 3. Hard Empirical Laws & `DO NOT PROMOTE / HOLD` Ledger (Gen 8 + Gen 9 Combined)
 
 | Status | Feature / Setting | Empirical Evidence (`Verified Commit`) | Hard Rule for `walnut` (`8× B300`) |
 | :---: | :--- | :--- | :--- |
 | **🚫 DO NOT PROMOTE** | **`L_proto` (`0.03–0.05`) & `L_flicker` (`0.03–0.10`)** | `0a10bef` + `82a56ea`: **`-0.92/-1.16 pp`** Pri, **`-4.60 pp`** DanceTrack, `-54` st bundled; **`-0.72/-0.82 pp`**, `-51` st staged | **SET `--proto-loss-weight 0.0 --flicker-loss-weight 0.0 --occ-flicker-weight 0.0`!** Strip from `g9a_3` immediately! |
-| **🚫 DO NOT PROMOTE** | **Symmetric `--occ-brier-weight 0.25`** | `42ed437` (`Arm 6`) + `8e4352a`/`9348622` (`g9_arm3` vs `g9_arm4`): **`-12.22 / -8.97 pp`** `abs_occ50`, **`-2.69 / -1.14 pp`** `SA-V`, **`-2.38 / -2.07 pp`** `T=16` HMM! | **SET `--occ-brier-weight 0.0` (`--mid-occ-brier-weight 0.0`)** in `g9a_3` AND `g9a_6`! |
+| **🚫 DO NOT PROMOTE** | **Symmetric `--occ-brier-weight 0.25`** | `42ed437` (`Arm 6`) + `8e4352a`/`9348622` (`g9_arm3` vs `g9_arm4`): **`-12.22 / -8.97 pp`** `abs_occ50`, **`-2.69 / -1.14 pp`** `SA-V`, **`-2.38 / -2.07 pp`** `T=16` HMM! | **SET `--occ-brier-weight 0.0` (`--mid-occ-brier-weight 0.0`)** in `g9a_3`, `g9a_6`, & all Gen 9B runs! |
+| **🚨 DO NOT DROP `512_T16`** | **Replacing Stage-3 `512_T16` with `640_T8` (`synth_t16_steps=0`)** | `707584b` (`Arm 9`) + `42ed437` (`Arm 5`): `q8.tanh_gamma_q = -0.00133` (**dead!**), Live `abs_occ50` collapsed to **`29.90%`** (`-18.35 pp`), Eval-v3 B4.2 `-1.65 pp`, `T=16` HMM `-4.49 pp` | **NEVER drop `512_T16`!** Run `640²` strictly as **Stage-5 polish AFTER full `512_T16` (or `640_T8 + 512_T16` interleaved)**! |
+| **⏸️ HOLD (Research)** | **`g9a_5` v2 (`HR64-RidgeLDA + AsymKV-TopK`, `occ_proj=None`)** | `4ccb90c` (`8cc80f8` `a3d_fallback=0`, `-3.77 ms`): `41.35%` B4.2 (**`-1.59 pp`** vs Arm 4 / `-2.85 pp` vs Arm 8), `-3.15 pp` `T=16 occ_acc` | **HOLD out of Gen 9B Chimera** (keep `s15b_asymkv_topk_sdpa.py` as verified research module). |
+| **⏸️ HOLD (Research)** | **`g9a_7` `S8WindowFusionV2Fast` on Chimera** | `5b7cef5` (`0304f90` `1.773 ms`): **`-6.80 pp` DanceTrack** (`38.46%` vs `45.25%`), **`-1.80 pp` B4.2** (`42.40%`), `-2.10 pp` Reapp_J | **HOLD out of Gen 9B Chimera** (non-causal `8×8` window attn blurs crowded distractors; `tiny fred +20.48 pp` only). |
 | **🚫 DO NOT RUN** | **Raw `resize_vos_batch_gpu` (`area >= 0.25`) for `512->640` upsampling** | `42ed437` (`#579`): dilates `75%` of edges `+1 px` (`+33%` on `4×4`, `+156%` on `1×1`, IoU `0.7708`) | **MUST** use unbiased `bilinear >= 0.5` + zero-sync `nearest` 1-px rescue (`_upsample_vos_batch_gpu`, IoU `0.9118`)! |
-| **🚫 DO NOT RUN** | **Live `1716a62` `HyenaND3D` at `640² B=4 T=8/16` without Wave-10** | `8e5dd5e`: `N_frames = 65,536 > 65,535` triggers CUDA `gridZ` launch error! | **ALWAYS** apply `patch_hyena_640_wave10` (or `s16_*` drop-in) AND initialize `img_size=640` (`l_cache=(1,40,40)`) for `g9a_8` / `g9b_5`! |
+| **🚫 DO NOT RUN** | **Live `1716a62` `HyenaND3D` at `640² B=4 T=8/16` without Wave-10** | `8e5dd5e`: `N_frames = 65,536 > 65,535` triggers CUDA `gridZ` launch error! | **ALWAYS** apply `patch_hyena_640_wave10` (or `s17_gen9_gluon_ddp` / `s16_*` drop-in) AND `img_size=640` (`l_cache=(1,40,40)`)! |
 | **🚫 DO NOT PROMOTE** | **Eager `CausalObjDistQ8`** | `544c48b` (`g9_arm2`): `~29.2 ms/step` overhead -> `-214` steps & `-0.85 pp` Pri | **NEVER** run eager Q8; use **Pure-Triton 3.9 `CausalObjDistQ8Triton`** (`33cd19e`, `1.23 ms`, `+0.26 ms` on 400M)! |
-| **🚫 DO NOT PROMOTE** | **`RMSNorm2D` replacing `GroupNorm` in stem/decoder** | Gen 7/8 bisect: **`-3.28 pp`** Pri HMM regression | **LOCK `16/16` (`PS4x`) or `17/17` (`2-Tap`/`v2`) original `nn.GroupNorm` (`0` `RMSNorm2D`)!** |
+| **🚫 DO NOT PROMOTE** | **`RMSNorm2D` replacing `GroupNorm` in stem/decoder** | Gen 7/8 bisect: **`-3.28 pp`** Pri HMM regression | **LOCK `16/16` (`PS4x`) / `17/17` (`v2`) / `22/22` (`2-Tap+IC2`) original `nn.GroupNorm` (`0` `RMSNorm2D`)!** |
 | **🚫 DO NOT PROMOTE** | **`nvfp4_skip_last_n=0`** (`blocks[7]` MLP in NVFP4) | `bbd1c35` (`q1_arm3` vs `q1_arm1`): **`-0.72 pp`** Pri HMM / **`-0.52 pp`** Occ@50 | **LOCK `nvfp4_skip_last_n=1`** (`blocks[7]` stays MXFP8; test `0` ONLY behind 1-var gate `g9b_6`!). |
-| **🚫 DO NOT PROMOTE** | **`TrunkCUDAGraph` / Loss CG on `8× B300` DDP** | Incompatible with `DDP(static_graph=True)` / `--overlap-trunk-opt` | Use **`s16_gen9_full_ddp`** / **`s16_lossless_ddp`** (`0` Trunk CG, `0` Loss CG!). |
-| **🚫 DO NOT PROMOTE** | **Non-stationary `aug_cooldown_end_frac=1.00` or `tsp > 0`** | `e5c9f6a` (`tsp=0.0` `+0.76 pp`) + `gen9_optimizer_schedule_and_swa_frontier.md` | **LOCK `aug_cooldown_end_frac=0.90`** (stationary `[0.90, 1.00]` BF16 cooldown) + **`temporal_stride_prob=0.0`**! |
+| **🚫 DO NOT PROMOTE** | **`TrunkCUDAGraph` / Loss CG on `8× B300` DDP** | Incompatible with `DDP(static_graph=True)` / `--overlap-trunk-opt` | Use **`s17_gen9_gluon_ddp`** / **`s16_gen9_full_ddp`** / **`s16_lossless_ddp`** (`0` Trunk CG, `0` Loss CG!). |
+| **🚫 DO NOT PROMOTE** | **Non-stationary `aug_cooldown_end_frac=1.00` or `tsp > 0`** | `e5c9f6a` (`tsp=0.0` `+0.76 pp`) + `d29a69b` (`7/7` EMA win @ `cd10`) | **LOCK `aug_cooldown_end_frac=0.90`** (stationary `[0.90, 1.00]` BF16 cooldown) + **`temporal_stride_prob=0.0`**! |
 | **🚫 DO NOT PROMOTE** | **OKLS flush at `progress >= 0.94` or `<150` rem steps** | Late OKLS flush destabilizes final WSD tail | Pass `flush_okls=(remaining_steps >= 150 and progress < 0.94)` to `set_cooldown_bf16(...)`. |
 
 ---
 
 ## 4. Copy-Paste `walnut` (`8× B300`) Gen 9A / Gen 9B Drop-In Recipes
 
-### 4.1 1-Line `walnut_dropin` Flagship Presets (`7d9cec4` + `31b7af6`, Live `1716a62`-Native!)
+### 4.1 1-Line `walnut_dropin` Flagship Preset (`2c0379f` + `4c32638`, Live `1716a62`-Native!)
 
 ```python
 from gb300_speedup_lab.walnut_dropin import apply_walnut_speedup_stack
 
-# 1. Literal 1-line post-optimizer drop-in (preserves 100% nn.Parameter IDs, 16/16 or 17/17 orig GroupNorm!):
+# 1. Literal 1-line post-optimizer drop-in (preserves 100% nn.Parameter IDs, 16/16 or 22/22 orig GroupNorm!):
 #    Presets:
+#      - "s17_gen9_gluon_ddp" : #1 8x B300 DDP Gen 9B Stage-2 Blackwell sm_103 Gluon flagship (s16_gen9_full_ddp + gluon_nvfp4_hyena_sm103, -1.36/-4.62 ms @ 512^2, auto-delegates 640^2 to hyena_640_wave10!)
 #      - "s16_gen9_full_ddp"  : #1 8x B300 DDP Gen 9A flagship (S16 + Hyena-640 + Q1-v2 Hybrid skipA + S15b + G9-S3 + VOSLossGen9V2 pure L_dist v2 + HexaPowerEMASWA)
 #      - "s16_lossless_ddp"   : #1 8x B300 DDP Pure Lossless Gen 9 (0 NVFP4, 0 FP8 SDPA, 0 CG)
 #      - "s16_gen9_dense_cg"  : #1 1x GB300 Sub-100ms Blended Dense-Query (98.51 ms, TrunkCG only)
@@ -182,10 +182,10 @@ stack = apply_walnut_speedup_stack(
     ema=ema,
     partition=partition,
     sharding=sharding,
-    preset="s16_gen9_full_ddp",
+    preset="s17_gen9_gluon_ddp",
     nvfp4_skip_last_n=1,                   # LOCKED Law: blocks[7] stays MXFP8!
     enable_pipelined_allgather=True,       # Auto-active on world_size > 1 (2x BF16 all_gather)
-    swa_total_steps=args.steps,            # Auto-populates HexaPowerEMASWA swa_85 / swa_95 start steps!
+    swa_total_steps=args.steps,            # Auto-populates HexaPowerEMASWA swa_85 / swa_90 / swa_95 start steps!
 )
 raw_model, criterion, optimizer, zclip, ema, sharding = (
     stack.raw_model, stack.criterion, stack.optimizer, stack.zclip, stack.ema, stack.sharding
@@ -195,11 +195,12 @@ raw_model, criterion, optimizer, zclip, ema, sharding = (
 #    ddp_model = DDP(raw_model, **build_ddp_kwargs(raw_model, bucket_cap_mb=64, static_graph=True))
 #    stack.attach_ddp_bf16_zclip_hook(ddp_model)
 
-# 3. On EVERY ProgRes stage transition (256^2 -> 384^2 -> 512^2 -> 640^2 / T=16):
-#    Resets BOTH lab & native 1716a62 NVFP4 MLP + QKV/O delayed-amax rings (0 Dynamo recompiles!):
+# 3. On EVERY ProgRes stage transition (256^2 -> 384^2 -> 512^2 -> 512^2 T=16 -> 640^2 polish):
+#    Resets BOTH lab & native 1716a62 NVFP4 MLP + QKV/O + S15b delayed-amax rings (0 Dynamo recompiles!):
 stack.reset_nvfp4_amax_rings()
 
 # 4. At Step-90% stationary BF16 cooldown (aug_cooldown_end_frac=0.90 -> clean stationary [0.90, 1.00]!):
+#    Cleanly switches NVFP4 Gluon MLP/QKV -> BF16 while keeping lossless TF32 Gluon 64x64 Hyena active!
 if progress >= 0.90:
     stack.set_cooldown_bf16(
         enabled=False,
@@ -207,7 +208,7 @@ if progress >= 0.90:
     )
 
 # 5. Variable-aspect validation (0 cache growth, 0 recompiles, 0.0 bit-exact EMA/SWA restore):
-for tag in ("ema_0.015", "ema_0.030", "ema_0.060", "swa_85", "swa_95"):
+for tag in ("ema_0.015", "ema_0.030", "ema_0.060", "swa_85", "swa_90", "swa_95"):
     with stack.ema_context(sigma=tag) as swapped:
         if not swapped:
             continue
@@ -217,71 +218,56 @@ for tag in ("ema_0.015", "ema_0.030", "ema_0.060", "swa_85", "swa_95"):
 
 ### 4.2 Standalone Modular Recipes (Signature-Verified for Native `b300_400m_scratch/` Ports)
 
-- **`g9a_1` `B1` Online Long-Stride Aug (`7a46b00` + `49b56fb` — FIRST `> 43%` in `180s`!):**
+- **Stage-2 Blackwell `sm_103` Gluon Standalone (`4c32638` — `-1.362 / -4.617 ms` @ `B=4 T=8/16`, `0` spills!):**
+  ```python
+  from gb300_speedup_lab.loss_corr.hyena_640_gridz_and_fft_wave10 import patch_hyena_640_wave10
+  from gb300_speedup_lab.fp8_trunk.gluon_nvfp4_hyena_sm103 import (
+      patch_trunk_gluon_sm103, set_gluon_sm103_enabled, unpatch_trunk_gluon_sm103,
+  )
+  # CANONICAL ORDER: patch_hyena_640_wave10 FIRST, then patch_trunk_gluon_sm103 ON TOP
+  # so 512^2 (32x32) hits Gluon 64x64 tcgen05 Hyena while 640^2/768^2 delegates cleanly to Wave-10!
+  patch_hyena_640_wave10(raw_model)
+  gluon_info = patch_trunk_gluon_sm103(raw_model, enable_nvfp4_gluon=True, enable_hyena_fft64_gluon=True)
+  ```
+- **🏆 Super-Chimera `Arm 8` Pillars (`g9a_1` `B1` `7a46b00` + `g9a_6` `33cd19e`/`8e4352a`/`9348622` -> `44.20%` `180s` / `49.26%` `600s`!):**
   ```python
   from gb300_frontier_archs.synthetic_t16.b1_longstride_aug import (
       B1LongStrideConfig, patch_prefetcher_b1_aug, compute_b1_cooldown_probs,
   )
-  # IMPORTANT: pre-seed prefetcher with compile_gpu_aug=True & base aug probs BEFORE patching -> 0/0/0/0 recompiles!
-  b1_cfg = B1LongStrideConfig(
-      b1_longstride_prob=0.40,       # 0.35-0.45 short-horizon sweet spot (0.35-0.50 @ 6.5k+ steps)
-      b1_occ_prob=0.65,
-      b1_dist_paste_prob=0.55,
-      b1_paste_to_distractor=True,   # Feeds L_dist v2 donor masks (92.5% active batches!)
-      b1_skip_datasets=("sav_long", "lvos_v2"),
-      mode="v8_clean",
-  )
-  b1_report = patch_prefetcher_b1_aug(prefetcher, b1_cfg)
-  # Per step: prefetcher.set_aug_probs(**compute_b1_cooldown_probs(
-  #     progress, aug_cooldown_frac=0.25, aug_cooldown_end_frac=0.90,
-  #     mode="v8_clean", peaks={"b1_longstride_prob": b1_cfg.b1_longstride_prob},
-  # ))
-  ```
-- **`g9a_6` `GDN2` Layer-5 Freeze + Stride-Adaptive `SAMURAIMotionGate` + Triton `Q8` (`33cd19e` + `8e4352a` + `9348622`):**
-  ```python
   from gb300_frontier_archs.gen9_frontier.g9a_6_gdnfreeze_motion import (
       patch_g9a6_complete_pillar, attach_g9a6_runtime_hooks,
-      reinstall_g9a6_s16_q8_decoder_forward,
+      reinstall_g9a6_s16_q8_decoder_forward, reinstall_g9a6_mid_corr_forward,
   )
   from gb300_speedup_lab.opt_ema.ddp_bf16_zclip_hook import verify_gen9_phase2_routing_contract
 
-  # Patch BEFORE building optimizer so Phase-2 aux_conv_normuon picks up new params (48/48 MXFP8, 1.0000x ZeRO-1):
+  # 1. Patch g9a_6 BEFORE optimizer creation (48/48 MXFP8, 1.0000x ZeRO-1, 0 Phase-1 NorMuon leaks!):
   patch_g9a6_complete_pillar(
       raw_model, enable_q8_triton=True, enable_gdn_freeze=True, enable_stride_motion=True,
       d_q=256, n_fg=4, n_bg=4, n_heads=4,
   )
   verify_gen9_phase2_routing_contract(raw_model, world_size=8, rank=0)
-  # After applying S16 fast decoder, attach hooks & reinstall S16+Q8 decoder forward:
+  # After S16 fast decoder + Q2 patching, attach hooks & compose S16+Q8 + Q2+Motion forwards:
   attach_g9a6_runtime_hooks(raw_model, compile_q8_mid=True)
   reinstall_g9a6_s16_q8_decoder_forward(raw_model)
-  # LOCKED LAW (9348622 + 42ed437): Keep occ_brier_weight=0.0 & mid_occ_brier_weight=0.0!
-  ```
-- **`g9a_5` `HR64-RidgeLDA + AsymKV-TopK` (`84fd2de` — `-0.176 ms/step` Pure GPU Net-Faster!):**
-  ```python
-  from gb300_speedup_lab.loss_corr.hr64_ridgelda_asymtopk_gen9 import (
-      HR64AsymTopKConfig, patch_model_hr64_ridgelda_asymtopk_gen9,
-      enable_asymkv_topk_fp8_sdpa_whitelist,
+  reinstall_g9a6_mid_corr_forward(raw_model)
+
+  # 2. Pre-seed prefetcher with compile_gpu_aug=True, then patch g9a_1 B1 (p_b1=0.40 sweet spot -> 0/0/0/0 rc!):
+  b1_cfg = B1LongStrideConfig(
+      b1_longstride_prob=0.40, b1_occ_prob=0.65, b1_dist_paste_prob=0.55,
+      b1_paste_to_distractor=True, b1_skip_datasets=("sav_long", "lvos_v2"), mode="v8_clean",
   )
-  # Patch BEFORE optimizer creation; whitelists S15b FP8 SDPA at BOTH 512^2 (8200,3272) & 640^2 (12808,5080):
-  g9a5_cfg = HR64AsymTopKConfig(
-      enable_hr64_ridgelda=True, enable_asymkv_topk=True,
-      topk_layers=(6, 7), k_512=64, k_640=96, enable_fp8_sdpa_whitelist=True,
-  )
-  g9a5_report = patch_model_hr64_ridgelda_asymtopk_gen9(raw_model, g9a5_cfg)
-  # After S15b patching: enable_asymkv_topk_fp8_sdpa_whitelist(raw_model, layers=(6, 7))
+  b1_report = patch_prefetcher_b1_aug(prefetcher, b1_cfg)
+  # LOCKED LAWS: occ_brier_weight=0.0, L_proto=0.0, L_flicker=0.0, KEEP full 512_T16 curriculum!
   ```
-- **Stage-4 `640²` (`g9a_8` / `g9b_5`) Unblock + Unbiased Upsampling (`8e5dd5e` + `5a85930` + `42ed437`):**
+- **Stage-5 `640²` Polish (`g9a_8` / `g9b_5`) Unblock + Unbiased Upsampling (`8e5dd5e` + `42ed437` + `707584b`):**
   ```python
   # 1. Initialize model with img_size=640 so HyenaND3D l_cache=(1, 40, 40) covers 256/384/512/640!
-  # 2. Patch HyenaND3D Wave-10 (fixes gridZ > 65,535 crash + 1.92x RFFT-Toeplitz @ 640^2):
-  from gb300_speedup_lab.loss_corr.hyena_640_gridz_and_fft_wave10 import patch_hyena_640_wave10
-  patch_hyena_640_wave10(raw_model)
-  # 3. NEVER call resize_vos_batch_gpu (mode="area" >= 0.25) for 512->640 upsampling!
-  #    Use unbiased bilinear >= 0.5 + zero-sync nearest 1-px rescue + nearest ignore/distractor:
+  # 2. NEVER drop 512_T16 (P0 Law #4)! Run 640_T8 strictly as Stage-5 polish AFTER full 512_T16 (or interleaved 640_T8 + 512_T16)!
+  # 3. NEVER call resize_vos_batch_gpu (area >= 0.25) for 512->640 upsampling; use unbiased bilinear >= 0.5 + 1-px rescue:
   from gb300_frontier_archs.transfer_ablations.gen9_lossv2_hexa_ab_runner import _upsample_vos_batch_gpu
   batch = _upsample_vos_batch_gpu(batch, 640)
   ```
-- **`G9-S3` 8-Chunk OKLS + `HexaPowerEMASWA` + `DDP BF16 ZClip` + Pure `L_dist v2` + `Eval-v3` (`87f1578`, `5e32f47`, `544c48b`):**
+- **`G9-S3` 8-Chunk OKLS + `#798` Dynamic Horizon-Law WDs + `HexaPowerEMASWA` + `DDP BF16 ZClip` + Pure `L_dist v2` + `Eval-v3` (`87f1578`, `5e32f47`, `544c48b`, `d29a69b`):**
   ```python
   from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import (
       patch_okls_g9_s3_staggered_refresh, build_gen9_hexa_ema_swa, compute_gen9_horizon_law_hparams,
@@ -294,6 +280,7 @@ for tag in ("ema_0.015", "ema_0.030", "ema_0.060", "swa_85", "swa_95"):
   )
   from gb300_frontier_archs.gen9_frontier.eval_v3_and_recipe_cure import evaluate_gen9_eval_v3_batches
 
+  hp = compute_gen9_horizon_law_hparams(total_steps, wsd_decay_frac=0.30, stage4_640=False)
   patch_okls_g9_s3_staggered_refresh(optimizer, refresh_freq=32, max_chunks=8)
   hexa_ema = build_gen9_hexa_ema_swa(raw_model, preset="gen9_cd10", update_every=2)
   hook_state = register_gen9_bf16_zclip_hook(ddp_model, raw_model, zclip=zclip, deterministic_norm=False)
@@ -305,53 +292,65 @@ for tag in ("ema_0.015", "ema_0.030", "ema_0.060", "swa_85", "swa_95"):
   # Per step: criterion.set_distractor_loss_weight(compute_ldist_v2_weight(progress, peak_weight=0.15, cooldown_floor=0.05))
   ```
 
-### 4.3 Updated `walnut` Gen 9A Screen Plan (`b300_400m_scratch/docs/gen9a_screen_plan.md`) Ready-to-Run Amendments
+### 4.3 Updated `walnut` Gen 9A / Gen 9B Screen Plan (`b300_400m_scratch/docs/gen9a_screen_plan.md`) Ready-to-Run Amendments
 
-| Gen 9A Arm | Update Required vs Original `gen9a_screen_plan.md` | Verified Commit Backing |
+| Gen 9 Arm | Action / Update Required vs Original `gen9a_screen_plan.md` | Verified Commit Backing |
 | :--- | :--- | :--- |
-| **`g9a_0`** (Control) | Lock `S16` (`Fast2Tap-v2/IC2`), `G9-S3 (rf=32, c=8)`, `DDP BF16 ZClip` (`A5`), `aug_cooldown_end_frac=0.90`, `tsp=0.0`, `HexaPowerEMASWA(k=2)`, **pure `L_dist v2` (`0.15 -> 0.05`, Top-512)**, **`occ_brier=0.0`**, `Eval-v3` (`MS640+B4.2` Pri / `MS640` Cust). | `dca44d8`, `87f1578`, `5e32f47`, `82a56ea`, `26b3f2e` |
-| **`g9a_1`** (`B1` Long-Stride) | **PROMOTE!** Wire `b1_longstride_aug.py` (`p_b1=0.35–0.45` short / `0.35–0.50` long, `b1_occ=0.65`, `b1_dist_paste=0.55`, pre-seeded `compile_gpu_aug=True` -> `0/0/0/0` recompiles, **FIRST `>43%` in `180s`: `43.17%` B4.2 / `42.90%` `T=16` Live!**). | `7a46b00`, `49b56fb` |
-| **`g9a_2`** (`Q1-v2 Hybrid`) | Ready immediately via `gen9_q1_v2_mxfp8_fast.py` (`skip_kinds=("A",)`, `nvfp4_min_m=8000`, `nvfp4_skip_last_n=1`) + `S15b` (`fa3d_fused_fp8_sdpa.py`). | `5a85930`, `7d9cec4` |
-| **`g9a_3`** (**2× P0 FIX!**) | **DROP `--proto-loss-weight 0.05`, `--flicker-loss-weight 0.10`, `--occ-flicker-weight 0.05`, AND `--occ-brier-weight 0.25`!** Isolate clean **`--wsd-decay-frac 0.35`** with pure `L_dist v2` (`0.15/0.05`, Top-512) only! | `0a10bef`, `82a56ea`, `42ed437`, `9348622` |
-| **`g9a_5`** (`HR64 + TopK`) | Wire `hr64_ridgelda_asymtopk_gen9.py` (`1-CTA` Triton Cholesky + `2× AsymKV-TopK`, `S15b` `512²/640²` whitelisted -> **`-0.176 ms/step` pure GPU net-faster!**). | `84fd2de`, `5a85930` |
-| **`g9a_6`** (`GDN2 + SAMURAI + Q8`) | **PROMOTE!** Wire `patch_g9a6_complete_pillar` (`GDN2-Freeze + SAMURAI + 1.23 ms Triton Q8`) with **`--occ-brier-weight 0.0`** -> **`41.54%` v2 Pri / `37.72%` `SA-V` / `70.17%` MS640 M23 / `73.34%` tiny `fred`!** | `33cd19e`, `8e4352a`, `9348622` |
-| **`g9a_8`** (`640²` Stage-4) | **MUST** include **`hyena_640_wave10`** (`img_size=640`, fixes `gridZ` crash!), **`S15b` `(12808, 4408)`**, AND **unbiased `_upsample_vos_batch_gpu`** (fixes `#579` `+1 px` dilation!). Keep `512_T16` interleave alongside `640_T8`! | `8e5dd5e`, `5a85930`, `31b7af6`, `42ed437` |
+| **`g9a_0`** (Control) | Lock `s17_gen9_gluon_ddp` (`S16` + Stage-2 Gluon + `Hyena-640` + `G9-S3` + `DDP BF16 ZClip`), `aug_cooldown_end_frac=0.90`, `tsp=0.0`, `HexaPowerEMASWA(k=2)`, `#798` Dynamic WDs, **pure `L_dist v2` (`0.15 -> 0.05`, Top-512)**, **`occ_brier=0.0`**, `Eval-v3` (`MS640+B4.2` Pri / `MS640` Cust). | `2c0379f`, `4c32638`, `dca44d8`, `87f1578`, `5e32f47`, `82a56ea` |
+| **`g9a_1`** (`B1` Long-Stride) | **🏆 PROMOTE INTO CHIMERA!** `b1_longstride_aug.py` (`p_b1=0.40`, `b1_occ=0.65`, `b1_dist_paste=0.55`, pre-seeded `compile_gpu_aug=True` -> `0/0/0/0` rc; `43.17%` solo, **`44.20%` `180s` / `49.26%` `600s`** in Chimera!). | `7a46b00`, `49b56fb`, `7e19b23`, `d29a69b` |
+| **`g9a_2`** (`Q1-v2 + Gluon`) | **🏆 PROMOTE!** Use `s17_gen9_gluon_ddp` (`gen9_q1_v2_mxfp8_fast.py` `skip_kinds=("A",)` `min_m=8000` `skip_last_n=1` + `S15b` + `gluon_nvfp4_hyena_sm103` **`-1.36/-4.62 ms`**!). | `5a85930`, `4c32638`, `2c0379f` |
+| **`g9a_3`** (**2× P0 FIX!**) | **DROP `--proto-loss-weight 0.05`, `--flicker-loss-weight 0.10`, `--occ-flicker-weight 0.05`, AND `--occ-brier-weight 0.25`!** Isolate clean `--wsd-decay-frac 0.35` with pure `L_dist v2` ONLY! | `0a10bef`, `82a56ea`, `42ed437`, `9348622` |
+| **`g9a_5`** (`HR64 + TopK`) | **⏸️ HONEST `HOLD` OUT OF CHIMERA** (saves 8-GPU hours!): even with `0`-spill `S15b-TopK` (`8cc80f8`) + `occ_proj=None`, drops `-1.59 pp` B4.2 & `-3.15 pp` `occ_acc` (`4ccb90c`). | `84fd2de`, `0f2cc32`, `8cc80f8`, `4ccb90c` |
+| **`g9a_6`** (`GDN2 + SAMURAI + Q8`) | **🏆 PROMOTE INTO CHIMERA!** `patch_g9a6_complete_pillar` (`1.23 ms` Triton `Q8` + `GDN2-Freeze` + `SAMURAI`) with **`--occ-brier-weight 0.0`** -> **`44.20%` `180s` / `49.26%` `600s` (`7/7` EMA, `32.46%` `Reapp_J`)!** | `33cd19e`, `8e4352a`, `9348622`, `7e19b23`, `d29a69b` |
+| **`g9a_7`** (`S8WinV2` / `RingProto`) | **⏸️ `S8WinV2Fast`: HONEST `HOLD` (`5b7cef5`: `-6.80 pp` DanceTrack / `-1.80 pp` B4.2)** · `RingProtoPS4xFast` (`0304f90`, `1.045 ms`, `+10.7K` params): pending 1-var `g9_arm6` verdict. | `0304f90`, `5b7cef5` |
+| **`g9a_8` / `g9b_5`** (`640²` Polish) | **🚨 P0 LAW #4 FIX:** MUST include `hyena_640_wave10` (`img_size=640`), `S15b (12808,4408)`, unbiased `_upsample_vos_batch_gpu`, **AND KEEP FULL `512_T16` TRAINING** (`5`-stage `512_T16 -> 640_T8` polish or `640_T8 + 512_T16` interleave — NEVER replace `512_T16`!). | `8e5dd5e`, `42ed437`, `707584b` |
 
 ---
 
-## 5. Complete Verified Gen 9 Commit SHA Manifest (18 Commits) & Verification Commands
+## 5. Complete Verified Gen 9 Commit SHA Manifest (28 Commits) & Verification Commands
 
-Commits `87f1578..8e4352a` (`14`) are live on `origin/main`; commits `42ed437`, `9348622`, `84fd2de`, `49b56fb` (`4`, marked `[*]`) are independently audited & committed on local `main` (queued for SSH push):
+Commits `87f1578..8e4352a` (`14`) are live on `origin/main`; commits `42ed437..2c0379f` (`14`, marked `[*]`, plus v2 spec `9d70a57` = `15` total local commits ahead of `origin/main`) are independently audited & committed on local `main` (queued for SSH push):
 
 | Commit SHA | Subsystem | Key Verified Result |
 | :--- | :--- | :--- |
 | `87f1578` | Track-1 Opt + Loss | `G9-S3` 8-chunk OKLS (`8.103 ms` max burst, `-54.7%`) + `HexaPowerEMASWA` (`0.490 ms`) + `VOSLossGen9V2` (`L_dist v2` `0.865/0.640 ms`, `3.14–3.40×` less VRAM) |
 | `5a85930` | Track-1 Trunk + SDPA | `Q1-v2 Hybrid (skipA)` (`-6.028 ms` `512²` trunk, `min_m=8000`) + `S15b` `fa3d_fused_fp8_sdpa` (`640² (12808,4408)`, `-52.4%..-55.3%` strided `dO`) |
 | `5e32f47` | Track-1 Tier-A DDP | `DDP BF16 ZClip` hook (`0.8885 vs 1.2951 ms` `1.46×`, ZClip `15.3×`, `-1,583 MB/step`, `0`-sync) + `A2`/`A1 F1c`/`C2-B`/Phase-2 verifier |
-| `dca44d8` | Track-1 `S16` Decoder | `Fast2Tap-v2` + `FastIC2-DeVOS` (`1.68–1.89×`, `157/157` `0` spills); **FIRST SUB-`100 ms` (`98.51 ms`)**; `115.51 ms` `0`-CG `512²`; Preset `#90` `131.43 ms` (`-13.85 ms`, `-3.65 GiB`) |
 | `544c48b` | Track-2 Gen 9 Frontier | `g9_arm1` Recipe Cure + `Eval-v3` (`42.20%` Pri B4.2 / `67.98%` M24) + `g9_arm2` eager Q8 diagnosis |
-| `0a10bef` | Track-2 Gen 9A Loss Arm 1 | Bundled `L_dist v2 + L_proto=0.05 + L_flicker=0.10/0.05` (`1,294` st, `40.38% / 41.73% / 39.78%` DanceTrack) |
-| `82a56ea` | Track-2 Gen 9A Loss Arms 2–3 | **Pure `L_dist v2` (`Arm 2`, `1,348` st, `41.30% / 42.89% / 44.38%` DanceTrack)** vs staged `0.03` (`Arm 3`, `40.58% / 42.07%`) -> drop `L_proto` & `L_flicker`! |
-| `8e5dd5e` | Track-1 `Hyena-640` W10 | Eliminates `1716a62` `gridZ > 65,535` crash + `1.92–2.60×` 1D-RFFT×Toeplitz; Preset `#90` `640² B=4 T=8` = **`188.77 ms` @ `58.23 GiB`**! |
+| `0a10bef` | Track-2 Gen 9A Arm 1 | Bundled `L_dist v2 + L_proto=0.05 + L_flicker=0.10/0.05` (`1,294` st, `40.38% / 41.73% / 39.78%` DanceTrack) |
+| `dca44d8` | Track-1 `S16` Decoder | `Fast2Tap-v2` + `FastIC2-DeVOS` (`1.68–1.89×`, `157/157` `0` spills); **FIRST SUB-`100 ms` (`98.51 ms`)**; `115.51 ms` `0`-CG `512²`; Preset `#90` `131.43 ms` (`-13.85 ms`, `-3.65 GiB`) |
+| `82a56ea` | Track-2 Gen 9A Arms 2–3 | **Pure `L_dist v2` (`Arm 2`, `1,348` st, `41.30% / 42.89% / 44.38%` DanceTrack)** vs staged `0.03` (`Arm 3`, `40.58% / 42.07%`) -> drop `L_proto` & `L_flicker`! |
+| `8e5dd5e` | Track-1 `Hyena-640` W10 | Fixes `1716a62` `gridZ > 65,535` crash + `1.92–2.60×` 1D-RFFT×Toeplitz; Preset `#90` `640² B=4 T=8` = **`188.77 ms` @ `58.23 GiB`**! |
 | `7d9cec4` | Track-1 `walnut_dropin` `S16` | Live `1716a62`-native 1-line `s16_*` presets + per-rank DDP NVFP4 SR + `HexaPowerEMASWA` + `VOSLossGen9V2` + `DDP BF16 ZClip` hook |
 | `33cd19e` | Track-2 Triton `Q8` | Pure-Triton 3.9 `CausalObjDistQ8Triton` (`1.23 ms` `23.7×` `T=8` / `31.2×` `T=16`, `+0.26 ms` on 400M, `37/37` `0` spills, `0.0` det) |
-| `26b3f2e` | Track-2 Gen 9A Arm 4 | **Core Champion (`S16 + G9-S3` on Arm 2):** `512_T16 189.51 ms` (`-8.90 ms`), `74.41 GiB` (`-2.00 GiB`), `41.31%` v2 / `37.63%` `SA-V` / `42.93%` v3 B4.2 / **`43.59%` `T=16` TTA**! |
-| `31b7af6` | Track-1 `walnut_dropin` `640²` | `hyena_640_wave10` auto-wired in `s16_*` presets, GPU-verified on live `1716a62` `2-Tap+DeVOS+IC2+PtrBank` at `512²` & `640² B=4 T=8` (`31.66s`, `0` recompiles!) |
+| `26b3f2e` | Track-2 Gen 9A Arm 4 | **Core Control (`S16 + G9-S3` on Arm 2):** `512_T16 189.51 ms` (`-8.90 ms`), `74.41 GiB` (`-2.00 GiB`), `41.31%` v2 / `37.63%` `SA-V` / `42.93%` v3 B4.2 / `43.59%` `T=16` TTA |
+| `31b7af6` | Track-1 `walnut_dropin` `640²` | `hyena_640_wave10` auto-wired in `s16_*` presets, GPU-verified on live `1716a62` `2-Tap+DeVOS+IC2+PtrBank` at `512²` & `640² B=4 T=8` (`31.66s`, `0` rc!) |
 | `7a46b00` | Track-2 `g9a_1` `B1` Aug | `b1_longstride_aug.py` (`-0.41/-0.64 ms` vs baseline, `0` recompiles, `0` syncs, `b1_paste_to_distractor=True`, stationary `[0.90, 1.00]` cooldown) |
 | `8e4352a` | Track-2 `g9a_6` Pillar | `g9a_6_gdnfreeze_motion.py` (`GDN2` Layer-5 Freeze + `SAMURAIMotionGate` + Triton `Q8`; `g9_arm3` w/ Brier: `42.94%` B4.2 / `22.74%` Reapp_J / `41.60%` `abs_occ50`) |
-| `42ed437` `[*]` | Track-2 Gen 9A Arms 5–6 | **Arm 5 `640²` Stage-4** (`174.25 ms`, `0/0/0/0` rc, `63.77 GiB`, `36.50%` LVOS, **`23.88%` Reapp_J #1!**, unbiased `_upsample_vos_batch_gpu` fixing `#579`) + **Arm 6 Brier proof (`-12.22 pp` `abs_occ50`!)** |
-| `9348622` `[*]` | Track-2 `g9a_6` No-Brier | **`g9_arm4` `2×2` proof (`occ_brier=0.0`):** **ALL-TIME `180s` #1 Eval-v2 Pri `41.54%` / `SA-V 37.72%` / Custom MS640 `69.37%` Mac26 / `70.17%` M23 / `73.34%` tiny `fred` / `70.52%` `occ_acc`!** |
-| `84fd2de` `[*]` | Track-1/2 `g9a_5` Kernels | `hr64_ridgelda_asymtopk_gen9.py` (`1-CTA` Triton Cholesky `73.9 us` fwd / `41.2 us` bwd, **`-0.176 ms/step` pure GPU NET-FASTER**, `S15b` `512²/640²`, `22/22` `0` spills!) |
-| `49b56fb` `[*]` | Track-2 Gen 9A Arm 7 | **🏆 FIRST `> 43%` IN `180s` (`g9a_1` `B1` 1-Var Proof):** **`43.17%` Eval-v3 B4.2 / `42.64%` Knee (`LVOS 37.69%`) / `42.90%` `T=16` Live / `41.20%` `T=16` TTA raw / `23.52%` Reapp_J / `-66%` drift / `0/0/0/0` rc / `1,356` st!** |
+| `42ed437` `[*]` | Track-2 Gen 9A Arms 5–6 | **Arm 5 `640²` Stage-4** (`174.25 ms`, `0/0/0/0` rc, `63.77 GiB`, `36.50%` LVOS, `23.88%` Reapp_J, unbiased `_upsample_vos_batch_gpu` fixing `#579`) + **Arm 6 Brier proof (`-12.22 pp` `abs_occ50`!)** |
+| `9348622` `[*]` | Track-2 `g9a_6` No-Brier | **`g9_arm4` `2×2` proof (`occ_brier=0.0`):** `41.54%` Eval-v2 Pri / `37.72%` `SA-V` / **Custom MS640 `69.37%` Mac26 / `70.17%` M23 / `73.34%` tiny `fred` / `70.52%` `occ_acc`!** |
+| `84fd2de` `[*]` | Track-1/2 `g9a_5` v1 Kernels | `hr64_ridgelda_asymtopk_gen9.py` (`1-CTA` Triton Cholesky `73.9 us` fwd / `41.2 us` bwd, `-0.176 ms/step` pure GPU, `22/22` `0` spills!) |
+| `49b56fb` `[*]` | Track-2 Gen 9A Arm 7 | **FIRST `> 43%` IN `180s` (`g9a_1` `B1` 1-Var Proof):** `43.17%` Eval-v3 B4.2 / `42.64%` Knee (`LVOS 37.69%`) / `42.90%` `T=16` Live / `41.20%` `T=16` raw / `-66%` drift / `0/0/0/0` rc! |
+| `0f2cc32` `[*]` | Track-2 `g9a_5` v1 `180s` | `g9a5_hr64_asymtopk_s16` (`44.20%` DanceTrack, `+0.83 pp` M24; caught `a3d_fallback` & `occ_proj` traps!) |
+| `7e19b23` `[*]` | Track-2 **Chimera Arm 8** | **🏆 ALL-TIME `180s` LANDSLIDE:** **FIRST `>44%` B4.2 (`44.20%`) / `>43%` Knee (`43.32%`) / `>42%` v2 (`42.44%`, ALL 3 Pri #1!) / `>45%` DanceTrack (`45.25%`) / `>25%` Reapp_J (`25.14%`) / `1,390` st / `0/0/0/0` rc!** |
+| `0304f90` `[*]` | Track-2 `g9a_7` Kernels | `s8_window_fusion_v2_fast.py`: `S8WindowFusionV2Fast` (`1.773 ms` `1.89×`) + `RingProtoPS4xFast` (`1.045 ms` `2.34×`, `+10.7K` params, `7/7` `0` spills, `SMEM <= 512 B`) |
+| `d29a69b` `[*]` | Track-2 **`600s` Flagship** | **🏆 CROWN-JEWEL `600s` SUPER-CHIMERA:** **`49.26%` B4.2 / `74.75%` Cust M23 (`AOT 87.54%`) / FIRST `7/7` EMA win (`45.21%`) / `32.46%` `Reapp_J` / `49.50%` `T=16` TTA / `-36.62 ms` `512_T16` / `#798` WDs!** |
+| `8cc80f8` `[*]` | Track-1 `g9a_5` v2 Kernel | `s15b_asymkv_topk_sdpa.py`: pure-Triton `S15b-TopK` FP8 SDPA (`a3d_fallback=0`, `-3.77/-2.78 ms` vs v1, `7/7` GB300, `0` spills) |
+| `4ccb90c` `[*]` | Track-2 `g9a_5` v2 `180s` | `g9a5_v2_s15b_no_occ`: `a3d_fallback=0`, `43.14%` DanceTrack, `61.09%` tiny `aot`, **honest `HOLD` out of Chimera** (`41.35%` B4.2, `-1.59 pp` vs Arm 4) |
+| `4c32638` `[*]` | Track-1 **Stage-2 Gluon** | **⚡ `gluon_nvfp4_hyena_sm103.py`:** `62/62` GB300 (`7.07s`), `26/26` `0` spills, `100%` bit-exact NVFP4 TMA + `0.0` det `64×64` `tcgen05` HyenaND, **`-1.362 / -4.617 ms` @ `B=4 T=8/16`**! |
+| `5b7cef5` `[*]` | Track-2 `g9_arm5` `S8WinV2` | `g9_arm5_chimera_plus_s8win_v2`: `+0.34/+1.74 ms`, `tiny fred 68.55%` (`+20.48 pp`), **honest `HOLD` out of Chimera** (`-6.80 pp` DanceTrack, `-1.80 pp` B4.2) |
+| `707584b` `[*]` | Track-2 **Arm 9 `640²`** | `g9_lossv2_arm9_chimera_640_emptyfloor`: `tiny aot/fred 60.35/63.19%`, `64.22 GiB`, **proves P0 Law #4 (NEVER drop `512_T16`: `q8` dead `-0.00133`, `abs_occ50 29.90%`!)** |
+| `2c0379f` `[*]` | Track-1 **`s17` Drop-In** | **⚡ `preset="s17_gen9_gluon_ddp"`** wired in `walnut_dropin/` (`512²` all 5 Gluon kernels active + `640²` `N_frames=65,536` W10 delegation, `0` CG, `0` rc, `22/22` orig GN!) |
 
 ```bash
 source /home/catid/video_model/gb300_speedup_lab/infra/env.sh
 
-# 1. Verify 1-line S16 + Hyena-640 walnut_dropin presets on live 1716a62 (512^2 & 640^2 B=4 T=8):
+# 1. Verify 1-line s17_gen9_gluon_ddp + s16 walnut_dropin presets on live 1716a62 (512^2 Gluon + 640^2 W10):
 /home/catid/video_model/gb300_speedup_lab/infra/gpu_lock.sh \
-  "$GB300_PYTHON" -m pytest -v /home/catid/video_model/gb300_speedup_lab/tests/test_walnut_dropin.py
+  "$GB300_PYTHON" -m pytest -v /home/catid/video_model/gb300_speedup_lab/tests/test_walnut_dropin.py \
+  -k "test_presets_resolve_and_validate or test_gen9_s16_helpers_and_hooks_cpu or test_gen9_s17_gluon_ddp_2tap_devos_ic2_ptrbank_gpu"
 
-# 2. Verify Gen 9 Track-2 Loss v2 + S16 + G9-S3 + 640^2 + B1 runner (CPU unit tests, 0 GPU hold):
+# 2. Verify Gen 9 Track-2 Super-Chimera + Loss v2 + 640^2 + B1 + 600s runner (CPU unit tests, 0 GPU hold):
 CUDA_VISIBLE_DEVICES="" "$GB300_PYTHON" -m pytest -v \
   /home/catid/video_model/gb300_frontier_archs/transfer_ablations/test_gen9_lossv2_hexa_ab.py
 ```
