@@ -1,0 +1,876 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-11-30T14:00:00Z",
+  "python_version": "3.13.15",
+  "machine": "aarch64",
+  "sys_executable": "/home/catid/exp4k_stage/venv/bin/python",
+  "pth_allowlist": [
+    {
+      "site_dir_label": "exp4k_venv",
+      "site_dir": "/home/catid/exp4k_stage/venv/lib/python3.13/site-packages",
+      "relpath": "hnet_video.pth",
+      "full_path": "/home/catid/exp4k_stage/venv/lib/python3.13/site-packages/hnet_video.pth",
+      "sha256": "6f1bbebaaf479ae0c55ab728a9e16e3fb1e1b9661c8d81609bf31559d30c0381",
+      "size": 23,
+      "has_executable_import": false,
+      "allow_executable_import": false,
+      "reason": "path-only venv chain"
+    },
+    {
+      "site_dir_label": "exp4k_venv",
+      "site_dir": "/home/catid/exp4k_stage/venv/lib/python3.13/site-packages",
+      "relpath": "video_data_env.pth",
+      "full_path": "/home/catid/exp4k_stage/venv/lib/python3.13/site-packages/video_data_env.pth",
+      "sha256": "a18f4811f31bef781bd01bc86d2957584b9bd0ba8113b1fae0a7558dc4dfb5e6",
+      "size": 56,
+      "has_executable_import": false,
+      "allow_executable_import": false,
+      "reason": "path-only venv chain"
+    },
+    {
+      "site_dir_label": "video_data_env",
+      "site_dir": "/home/catid/video_data/env/lib/python3.13/site-packages",
+      "relpath": "distutils-precedence.pth",
+      "full_path": "/home/catid/video_data/env/lib/python3.13/site-packages/distutils-precedence.pth",
+      "sha256": "2638ce9e2500e572a5e0de7faed6661eb569d1b696fcba07b0dd223da5f5d224",
+      "size": 151,
+      "has_executable_import": true,
+      "allow_executable_import": true,
+      "reason": "setuptools standard distutils-precedence.pth (verified against setuptools RECORD)"
+    }
+  ],
+  "customize_allowlist": [],
+  "site_dirs": [
+    {
+      "label": "gb300_pydeps",
+      "path": "/dev/shm/gb300_pydeps",
+      "package_count": 11,
+      "total_verified_files": 3213,
+      "allowed_orphan_bin_scripts": [
+        "f2py",
+        "numpy-config"
+      ],
+      "packages": {
+        "contourpy": {
+          "name": "contourpy",
+          "version": "1.4.0",
+          "dist_info": "contourpy-1.4.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "2da4f2b7e08e648b68c7c47a513d16346fac6e29cee041fd1baefcad58bba1c3",
+          "verified_files": 25,
+          "has_direct_url": false
+        },
+        "cycler": {
+          "name": "cycler",
+          "version": "0.12.1",
+          "dist_info": "cycler-0.12.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "cbcbee5f18d75bd4935199b135aa33c3ed62df14991110a35c428883798d7979",
+          "verified_files": 8,
+          "has_direct_url": false
+        },
+        "einops": {
+          "name": "einops",
+          "version": "0.8.2",
+          "dist_info": "einops-0.8.2.dist-info",
+          "installer": "uv",
+          "record_sha256": "f5ab2503eead94b7dbb3c722415260439feee273c0b91019e1f0788f041400bc",
+          "verified_files": 32,
+          "has_direct_url": false
+        },
+        "fonttools": {
+          "name": "fonttools",
+          "version": "4.69.1",
+          "dist_info": "fonttools-4.69.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "ec3986fe0863600086ee73c7f7d8b6b484c792a8f9fc2d9ed16c6454e240a9c3",
+          "verified_files": 389,
+          "has_direct_url": false
+        },
+        "kiwisolver": {
+          "name": "kiwisolver",
+          "version": "1.5.1",
+          "dist_info": "kiwisolver-1.5.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "57ca8e189af36f127abfee456928daf28c7a3cb1cf111e36c166ff911b184a2b",
+          "verified_files": 11,
+          "has_direct_url": false
+        },
+        "matplotlib": {
+          "name": "matplotlib",
+          "version": "3.11.2",
+          "dist_info": "matplotlib-3.11.2.dist-info",
+          "installer": "uv",
+          "record_sha256": "d73d1489a950ed3d134e14379487a143010eefcf0a55c39716497fd87d509f73",
+          "verified_files": 602,
+          "has_direct_url": false
+        },
+        "packaging": {
+          "name": "packaging",
+          "version": "26.4",
+          "dist_info": "packaging-26.4.dist-info",
+          "installer": "uv",
+          "record_sha256": "f126cfa5a988ba4ff9640e4bf3fd39c0f42fc05a83924b1cbd8e0e81fc2b0a55",
+          "verified_files": 30,
+          "has_direct_url": false
+        },
+        "pyparsing": {
+          "name": "pyparsing",
+          "version": "3.3.3",
+          "dist_info": "pyparsing-3.3.3.dist-info",
+          "installer": "uv",
+          "record_sha256": "dbc82867d6a4a3b935f9a9f3f2c876e3056dfffb104e1c8b3a3117d90aa21ad3",
+          "verified_files": 24,
+          "has_direct_url": false
+        },
+        "python-dateutil": {
+          "name": "python-dateutil",
+          "version": "4.0.0",
+          "dist_info": "python_dateutil-4.0.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "8eb8af9b580133411716fcc5be769bb547e537bc127a4a6ebf2d92e182e80cfd",
+          "verified_files": 27,
+          "has_direct_url": false
+        },
+        "scipy": {
+          "name": "scipy",
+          "version": "1.18.1",
+          "dist_info": "scipy-1.18.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "1aae8d77b14440289b20300a90ab05f19da8ec92732e4ca08db3d059e7566f48",
+          "verified_files": 1431,
+          "has_direct_url": false
+        },
+        "tzdata": {
+          "name": "tzdata",
+          "version": "2026.6",
+          "dist_info": "tzdata-2026.6.dist-info",
+          "installer": "uv",
+          "record_sha256": "7264b3a15cf0a62ca4fe8429e35ae78fe380d58878647cefc95c42f19210ad1e",
+          "verified_files": 634,
+          "has_direct_url": false
+        }
+      }
+    },
+    {
+      "label": "exp4k_venv",
+      "path": "/home/catid/exp4k_stage/venv/lib/python3.13/site-packages",
+      "package_count": 5,
+      "total_verified_files": 505,
+      "allowed_orphan_bin_scripts": [],
+      "packages": {
+        "iniconfig": {
+          "name": "iniconfig",
+          "version": "2.3.1",
+          "dist_info": "iniconfig-2.3.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "0000f3396bc6bfd4ddf9c29d9a1f4c099b1b18479ef23a3a6548278c7cf9f48d",
+          "verified_files": 11,
+          "has_direct_url": false
+        },
+        "packaging": {
+          "name": "packaging",
+          "version": "26.3",
+          "dist_info": "packaging-26.3.dist-info",
+          "installer": "uv",
+          "record_sha256": "1b8655965b0d83e9a067fd7f84b977bd1e117e0fb9f2874b2572781bdc9e2147",
+          "verified_files": 30,
+          "has_direct_url": false
+        },
+        "pluggy": {
+          "name": "pluggy",
+          "version": "1.7.0",
+          "dist_info": "pluggy-1.7.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "bab7152cdb6aaa818c2be8786237e032b04022f00e928d71e8dc732b768d6e6d",
+          "verified_files": 20,
+          "has_direct_url": false
+        },
+        "pygments": {
+          "name": "Pygments",
+          "version": "2.21.0",
+          "dist_info": "pygments-2.21.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "d4e03700f4b561544a91cf0934767aebf6f3d6118f3794fd5ffb9819a05634d0",
+          "verified_files": 351,
+          "has_direct_url": false
+        },
+        "pytest": {
+          "name": "pytest",
+          "version": "9.2.0",
+          "dist_info": "pytest-9.2.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "dab4840c2d703a53297044eed49f6aa1ca846e2411d165e2af82e4409530e789",
+          "verified_files": 93,
+          "has_direct_url": false
+        }
+      }
+    },
+    {
+      "label": "video_data_env",
+      "path": "/home/catid/video_data/env/lib/python3.13/site-packages",
+      "package_count": 73,
+      "total_verified_files": 24990,
+      "allowed_orphan_bin_scripts": [],
+      "packages": {
+        "accelerate": {
+          "name": "accelerate",
+          "version": "1.15.0",
+          "dist_info": "accelerate-1.15.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "3dba412f072d77ba273f644b306ad169f50c210aaa17a68349f2e8bcfc33b66a",
+          "verified_files": 96,
+          "has_direct_url": false
+        },
+        "annotated-doc": {
+          "name": "annotated-doc",
+          "version": "0.0.6",
+          "dist_info": "annotated_doc-0.0.6.dist-info",
+          "installer": "uv",
+          "record_sha256": "18c72d71a3704925593a4855d6bd600ee9099b266ff737c46390fbd8371da026",
+          "verified_files": 9,
+          "has_direct_url": false
+        },
+        "annotated-types": {
+          "name": "annotated-types",
+          "version": "0.8.0",
+          "dist_info": "annotated_types-0.8.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "8191d3aa1ac93480688819b4db2385606219a3f7a453b85e086646134ded4f96",
+          "verified_files": 8,
+          "has_direct_url": false
+        },
+        "anyio": {
+          "name": "anyio",
+          "version": "4.16.0",
+          "dist_info": "anyio-4.16.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "fda338359b5d1126af3ddc05d36f3a9198dee39985d716374435e4b70f23488e",
+          "verified_files": 54,
+          "has_direct_url": false
+        },
+        "av": {
+          "name": "av",
+          "version": "19.0.2",
+          "dist_info": "av-19.0.2.dist-info",
+          "installer": "uv",
+          "record_sha256": "9c77f84b86b9d37a8e40acae76ed5d120c9e43244bc9fd3e880c47945325f9ca",
+          "verified_files": 260,
+          "has_direct_url": false
+        },
+        "beautifulsoup4": {
+          "name": "beautifulsoup4",
+          "version": "4.15.0",
+          "dist_info": "beautifulsoup4-4.15.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "d66734c0b7a8e4d1077ad38ba04541c15514f2a3ac92e39b3907483ced024c6f",
+          "verified_files": 22,
+          "has_direct_url": false
+        },
+        "certifi": {
+          "name": "certifi",
+          "version": "2026.10.23",
+          "dist_info": "certifi-2026.10.23.dist-info",
+          "installer": "uv",
+          "record_sha256": "581dda50610347979dc0cd08ce2c41aecbf5ad02caa7048407d35f968d107b53",
+          "verified_files": 13,
+          "has_direct_url": false
+        },
+        "charset-normalizer": {
+          "name": "charset-normalizer",
+          "version": "3.5.2",
+          "dist_info": "charset_normalizer-3.5.2.dist-info",
+          "installer": "uv",
+          "record_sha256": "cf6d6bbcbceada61ca64788f9819bad51e70bff870f0e432899f75e120098439",
+          "verified_files": 23,
+          "has_direct_url": false
+        },
+        "click": {
+          "name": "click",
+          "version": "8.5.1",
+          "dist_info": "click-8.5.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "9e724411879c4a1987f62c7c6e7efc34631c3618884d2133d783b729f2423421",
+          "verified_files": 23,
+          "has_direct_url": false
+        },
+        "cuda-bindings": {
+          "name": "cuda-bindings",
+          "version": "13.5.0",
+          "dist_info": "cuda_bindings-13.5.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "d571ff223e684e3d73f33b44fcbde42ae9098e387c99093efa72815f54329d31",
+          "verified_files": 86,
+          "has_direct_url": false
+        },
+        "cuda-pathfinder": {
+          "name": "cuda-pathfinder",
+          "version": "1.8.6",
+          "dist_info": "cuda_pathfinder-1.8.6.dist-info",
+          "installer": "uv",
+          "record_sha256": "7f35a3622d2eb6c47d32e84b737aec77af6184c27bf36e1c8cb43ab9ef84e8c8",
+          "verified_files": 40,
+          "has_direct_url": false
+        },
+        "cuda-toolkit": {
+          "name": "cuda-toolkit",
+          "version": "13.2.2",
+          "dist_info": "cuda_toolkit-13.2.2.dist-info",
+          "installer": "uv",
+          "record_sha256": "c5769f47ce5c908371395f91db9efb43d83d2547a141245d2baba55ef3df4ef8",
+          "verified_files": 4,
+          "has_direct_url": false
+        },
+        "filelock": {
+          "name": "filelock",
+          "version": "4.2.10",
+          "dist_info": "filelock-4.2.10.dist-info",
+          "installer": "uv",
+          "record_sha256": "9b49882b66f88c38ba806a758d077d6d2474867626bea7708b9d2ce502968d1a",
+          "verified_files": 30,
+          "has_direct_url": false
+        },
+        "fsspec": {
+          "name": "fsspec",
+          "version": "2026.9.0",
+          "dist_info": "fsspec-2026.9.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "f7b3713c1750221155b0601147f3b68a24f11e342dca818b5fd551f5ef88a74b",
+          "verified_files": 63,
+          "has_direct_url": false
+        },
+        "gdown": {
+          "name": "gdown",
+          "version": "6.5.1",
+          "dist_info": "gdown-6.5.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "1f84269fa28414c6694619986263f04f10f88b29228c7e2d6305b730b889902a",
+          "verified_files": 20,
+          "has_direct_url": false
+        },
+        "h11": {
+          "name": "h11",
+          "version": "0.16.0",
+          "dist_info": "h11-0.16.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "3779e13c17d8e21c769ed9ee8780af123cc3f8656185f5f8d3af258ff5639b3e",
+          "verified_files": 18,
+          "has_direct_url": false
+        },
+        "hf-xet": {
+          "name": "hf-xet",
+          "version": "1.8.0",
+          "dist_info": "hf_xet-1.8.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "72fd989df676bfc8641fddbb11b7168431546e4d2b95ab0f3b9c8f6009bad30e",
+          "verified_files": 8,
+          "has_direct_url": false
+        },
+        "httpcore2": {
+          "name": "httpcore2",
+          "version": "2.16.0",
+          "dist_info": "httpcore2-2.16.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "706dd723a543ee91e72708b8e2d972ee07527e758582e6b00e8182b0bbd9c67d",
+          "verified_files": 37,
+          "has_direct_url": false
+        },
+        "httpx2": {
+          "name": "httpx2",
+          "version": "2.16.0",
+          "dist_info": "httpx2-2.16.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "8a796bfb1461f731724c5d7b437451ee6745014342d1d06d128b7608eb50b959",
+          "verified_files": 39,
+          "has_direct_url": false
+        },
+        "huggingface-hub": {
+          "name": "huggingface_hub",
+          "version": "2.4.0",
+          "dist_info": "huggingface_hub-2.4.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "65e0cc3e2a1cf68fc49edc4b663c944d7a7dac3ba9ff005ed7ed906a0f03a746",
+          "verified_files": 194,
+          "has_direct_url": false
+        },
+        "idna": {
+          "name": "idna",
+          "version": "3.20",
+          "dist_info": "idna-3.20.dist-info",
+          "installer": "uv",
+          "record_sha256": "def5405bc87d1faee9668bd1fd120fca97aa0d76c326a77035b49f644f93b965",
+          "verified_files": 18,
+          "has_direct_url": false
+        },
+        "ijson": {
+          "name": "ijson",
+          "version": "3.6.0",
+          "dist_info": "ijson-3.6.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "57e1b14df780dd2ce6eb287e38f32bd69bdc31d7ee9fb6f0e7517d6d05bf6181",
+          "verified_files": 24,
+          "has_direct_url": false
+        },
+        "jinja2": {
+          "name": "Jinja2",
+          "version": "3.1.6",
+          "dist_info": "jinja2-3.1.6.dist-info",
+          "installer": "uv",
+          "record_sha256": "4551b3fb657b85a9f01e961c0f8a235da65d758149b619400211964b3ac02bdc",
+          "verified_files": 32,
+          "has_direct_url": false
+        },
+        "markdown-it-py": {
+          "name": "markdown-it-py",
+          "version": "4.3.0",
+          "dist_info": "markdown_it_py-4.3.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "4836d3113be289ed9810779e968f41c5e4ac89d1b80840df276a556d99763121",
+          "verified_files": 76,
+          "has_direct_url": false
+        },
+        "markupsafe": {
+          "name": "MarkupSafe",
+          "version": "3.0.4",
+          "dist_info": "markupsafe-3.0.4.dist-info",
+          "installer": "uv",
+          "record_sha256": "d52a69402d208c19eaef874d462f7a3c6a34135dfaced3287daee1bf21819a4c",
+          "verified_files": 12,
+          "has_direct_url": false
+        },
+        "mdurl": {
+          "name": "mdurl",
+          "version": "0.1.2",
+          "dist_info": "mdurl-0.1.2.dist-info",
+          "installer": "uv",
+          "record_sha256": "9a1b05128e711beabd7684e116fcf408ce8cff7ef10e7e8b359b248924fe529c",
+          "verified_files": 12,
+          "has_direct_url": false
+        },
+        "mpmath": {
+          "name": "mpmath",
+          "version": "1.3.0",
+          "dist_info": "mpmath-1.3.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "09cbd04e87d0c5ab64aab08291b31883e4ea27e8d2c640710e0beb1995e86b9b",
+          "verified_files": 93,
+          "has_direct_url": false
+        },
+        "networkx": {
+          "name": "networkx",
+          "version": "3.7",
+          "dist_info": "networkx-3.7.dist-info",
+          "installer": "uv",
+          "record_sha256": "0403c7ac1516dc6dc03a4f0d8256c3b5d333c5721e6ab116c9f2b37fdeb6eb30",
+          "verified_files": 605,
+          "has_direct_url": false
+        },
+        "numpy": {
+          "name": "numpy",
+          "version": "2.5.4",
+          "dist_info": "numpy-2.5.4.dist-info",
+          "installer": "uv",
+          "record_sha256": "0850ed1670293364649bbf644e486557f60ac7ef5460c6ae6aa990e719a1261b",
+          "verified_files": 928,
+          "has_direct_url": false
+        },
+        "nvidia-cublas": {
+          "name": "nvidia-cublas",
+          "version": "13.4.1.3",
+          "dist_info": "nvidia_cublas-13.4.1.3.dist-info",
+          "installer": "uv",
+          "record_sha256": "5fac34a89edfe290a62ab4117c33210c16923951310941b7a2b8158651bdd8df",
+          "verified_files": 15,
+          "has_direct_url": false
+        },
+        "nvidia-cuda-cccl": {
+          "name": "nvidia-cuda-cccl",
+          "version": "13.3.5.0.6",
+          "dist_info": "nvidia_cuda_cccl-13.3.5.0.6.dist-info",
+          "installer": "uv",
+          "record_sha256": "7f18bbc7fc044d626cda11d332f36174b004a0b2c9fbc6d9bbc58f46af8894c8",
+          "verified_files": 2361,
+          "has_direct_url": false
+        },
+        "nvidia-cuda-cupti": {
+          "name": "nvidia-cuda-cupti",
+          "version": "13.2.86",
+          "dist_info": "nvidia_cuda_cupti-13.2.86.dist-info",
+          "installer": "uv",
+          "record_sha256": "92f9576a7d1fa4740db694dd8f3f4d2fbeade636d89473d5e75710bb7459ea19",
+          "verified_files": 48,
+          "has_direct_url": false
+        },
+        "nvidia-cuda-nvrtc": {
+          "name": "nvidia-cuda-nvrtc",
+          "version": "13.2.86",
+          "dist_info": "nvidia_cuda_nvrtc-13.2.86.dist-info",
+          "installer": "uv",
+          "record_sha256": "fa3f7d344a70024da75aacb19db1f0cce9dd0be9e505cfe7485899e6925d8a13",
+          "verified_files": 9,
+          "has_direct_url": false
+        },
+        "nvidia-cuda-runtime": {
+          "name": "nvidia-cuda-runtime",
+          "version": "13.2.86",
+          "dist_info": "nvidia_cuda_runtime-13.2.86.dist-info",
+          "installer": "uv",
+          "record_sha256": "338dd658968dd7c9a33340dff7f24812de09c4f9a2dc7037b466aec643e2214f",
+          "verified_files": 100,
+          "has_direct_url": false
+        },
+        "nvidia-cudnn-cu13": {
+          "name": "nvidia-cudnn-cu13",
+          "version": "9.26.0.51",
+          "dist_info": "nvidia_cudnn_cu13-9.26.0.51.dist-info",
+          "installer": "uv",
+          "record_sha256": "fdd48a0022907462414f152a1c954d591a1483a7d05dffbb4e457e7bab391760",
+          "verified_files": 34,
+          "has_direct_url": false
+        },
+        "nvidia-cufft": {
+          "name": "nvidia-cufft",
+          "version": "12.2.0.57",
+          "dist_info": "nvidia_cufft-12.2.0.57.dist-info",
+          "installer": "uv",
+          "record_sha256": "394b1e0cb459b999ca733a77d640c8c3d530f6d2574b6a75e76fcd86e0b9e1bc",
+          "verified_files": 13,
+          "has_direct_url": false
+        },
+        "nvidia-cufile": {
+          "name": "nvidia-cufile",
+          "version": "1.17.1.22",
+          "dist_info": "nvidia_cufile-1.17.1.22.dist-info",
+          "installer": "uv",
+          "record_sha256": "baf000f44f5ebb7fb615c89242649c8bc791e662f01b1673045f4346267c81d2",
+          "verified_files": 9,
+          "has_direct_url": false
+        },
+        "nvidia-cusolver": {
+          "name": "nvidia-cusolver",
+          "version": "12.2.0.11",
+          "dist_info": "nvidia_cusolver-12.2.0.11.dist-info",
+          "installer": "uv",
+          "record_sha256": "8dde9eb59fc66e053baaaae9d1f073f15eac5da4fa3c056bd6612f54f557b486",
+          "verified_files": 14,
+          "has_direct_url": false
+        },
+        "nvidia-cusparse": {
+          "name": "nvidia-cusparse",
+          "version": "12.7.10.12",
+          "dist_info": "nvidia_cusparse-12.7.10.12.dist-info",
+          "installer": "uv",
+          "record_sha256": "3fe3aca27d5ac502db5ddd1da8ad91662032bff56216c5bd7b3a9330a4b77459",
+          "verified_files": 9,
+          "has_direct_url": false
+        },
+        "nvidia-cusparselt-cu13": {
+          "name": "nvidia-cusparselt-cu13",
+          "version": "0.8.1",
+          "dist_info": "nvidia_cusparselt_cu13-0.8.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "294adee7564a93e2537f9f9655f96875d9db70648eb5c66a5b49df7753e559af",
+          "verified_files": 8,
+          "has_direct_url": false
+        },
+        "nvidia-nccl-cu13": {
+          "name": "nvidia-nccl-cu13",
+          "version": "2.30.7",
+          "dist_info": "nvidia_nccl_cu13-2.30.7.dist-info",
+          "installer": "uv",
+          "record_sha256": "1fb0063c54cfce3a74b17de2b032eb9f6e621b34f9ce17b1fbb8ab1bff5e67cc",
+          "verified_files": 63,
+          "has_direct_url": false
+        },
+        "nvidia-nvjitlink": {
+          "name": "nvidia-nvjitlink",
+          "version": "13.5.37",
+          "dist_info": "nvidia_nvjitlink-13.5.37.dist-info",
+          "installer": "uv",
+          "record_sha256": "c0bb719c687489d593cf7562ae5914ce3b382e6b6f6bba9cc8995c3ffef9cea5",
+          "verified_files": 8,
+          "has_direct_url": false
+        },
+        "nvidia-nvshmem-cu13": {
+          "name": "nvidia-nvshmem-cu13",
+          "version": "3.7.2",
+          "dist_info": "nvidia_nvshmem_cu13-3.7.2.dist-info",
+          "installer": "uv",
+          "record_sha256": "acd938005811102e7d56944aaff65005346493c533b0cc47261c69adb1dffa41",
+          "verified_files": 95,
+          "has_direct_url": false
+        },
+        "nvidia-nvtx": {
+          "name": "nvidia-nvtx",
+          "version": "13.2.86",
+          "dist_info": "nvidia_nvtx-13.2.86.dist-info",
+          "installer": "uv",
+          "record_sha256": "5944cfdcbf43b500f2112414e66ccfe59438fc2f4d79d4852ceec356147da145",
+          "verified_files": 43,
+          "has_direct_url": false
+        },
+        "opencv-python-headless": {
+          "name": "opencv-python-headless",
+          "version": "5.0.0.93",
+          "dist_info": "opencv_python_headless-5.0.0.93.dist-info",
+          "installer": "uv",
+          "record_sha256": "056163c032c1d01313339fb4be6683890112f2ceec530386c1216289f294f07b",
+          "verified_files": 61,
+          "has_direct_url": false
+        },
+        "packaging": {
+          "name": "packaging",
+          "version": "26.3",
+          "dist_info": "packaging-26.3.dist-info",
+          "installer": "uv",
+          "record_sha256": "1b8655965b0d83e9a067fd7f84b977bd1e117e0fb9f2874b2572781bdc9e2147",
+          "verified_files": 30,
+          "has_direct_url": false
+        },
+        "pillow": {
+          "name": "pillow",
+          "version": "13.0.0",
+          "dist_info": "pillow-13.0.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "6f5e4425eaf30c16275c88cfdbce4b9c7e2ac1941e0f1a09f3cd7751d3306d7b",
+          "verified_files": 140,
+          "has_direct_url": false
+        },
+        "psutil": {
+          "name": "psutil",
+          "version": "7.2.2",
+          "dist_info": "psutil-7.2.2.dist-info",
+          "installer": "uv",
+          "record_sha256": "3718722fdbf687fa911b8a2d532f3f599c7a553199d331193c4b258550698e0c",
+          "verified_files": 17,
+          "has_direct_url": false
+        },
+        "pycocotools": {
+          "name": "pycocotools",
+          "version": "2.0.11",
+          "dist_info": "pycocotools-2.0.11.dist-info",
+          "installer": "uv",
+          "record_sha256": "aed3494b7a15737e2fbfb68277365e09e01e8e436eef089fda8a841bf4208a07",
+          "verified_files": 10,
+          "has_direct_url": false
+        },
+        "pydantic": {
+          "name": "pydantic",
+          "version": "2.14.3",
+          "dist_info": "pydantic-2.14.3.dist-info",
+          "installer": "uv",
+          "record_sha256": "a89b7526ee4dfe7e517505bffee55f78cfe8f21f4df719f7269e46658cefbfb4",
+          "verified_files": 113,
+          "has_direct_url": false
+        },
+        "pydantic-core": {
+          "name": "pydantic_core",
+          "version": "2.50.4",
+          "dist_info": "pydantic_core-2.50.4.dist-info",
+          "installer": "uv",
+          "record_sha256": "cb63fb415b74463bc5de62a50662878ee59bb6831bc0e20e3e6078333e2af895",
+          "verified_files": 12,
+          "has_direct_url": false
+        },
+        "pygments": {
+          "name": "Pygments",
+          "version": "2.21.0",
+          "dist_info": "pygments-2.21.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "1c6e14de30de7f0809c73ac79d6fc4c0394e6fe3f347e6a8bf259add0506143a",
+          "verified_files": 351,
+          "has_direct_url": false
+        },
+        "pysocks": {
+          "name": "PySocks",
+          "version": "1.7.1",
+          "dist_info": "PySocks-1.7.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "3077ec12b047b3979b7087f5c8659222914123945974170fe053889f986c90b6",
+          "verified_files": 8,
+          "has_direct_url": false
+        },
+        "pyyaml": {
+          "name": "PyYAML",
+          "version": "6.0.3",
+          "dist_info": "pyyaml-6.0.3.dist-info",
+          "installer": "uv",
+          "record_sha256": "8818c55650bde56d11ed290d106da43d47183196262fab93fdc665c4528bbff1",
+          "verified_files": 25,
+          "has_direct_url": false
+        },
+        "regex": {
+          "name": "regex",
+          "version": "2026.11.9",
+          "dist_info": "regex-2026.11.9.dist-info",
+          "installer": "uv",
+          "record_sha256": "d15b2013709353f452ccd91bad9b344ba43c7dc6273f2c464fda75ae884f1207",
+          "verified_files": 11,
+          "has_direct_url": false
+        },
+        "requests": {
+          "name": "requests",
+          "version": "2.34.2",
+          "dist_info": "requests-2.34.2.dist-info",
+          "installer": "uv",
+          "record_sha256": "fc8c5216d0e865d815bd04cc240b5adc5d56f6c3dbe9aef3b4ea3b83d735bdfe",
+          "verified_files": 27,
+          "has_direct_url": false
+        },
+        "rich": {
+          "name": "rich",
+          "version": "15.0.0",
+          "dist_info": "rich-15.0.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "1b725253b1bd316b53169a3a0b35d03d6c81bad9009ddae73d8645fb3cd3f292",
+          "verified_files": 106,
+          "has_direct_url": false
+        },
+        "safetensors": {
+          "name": "safetensors",
+          "version": "0.8.0",
+          "dist_info": "safetensors-0.8.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "9592d8bfcc4a9097caddcf2c5d94aeaf974ad063ad52ab82c900c846c7e42857",
+          "verified_files": 16,
+          "has_direct_url": false
+        },
+        "setuptools": {
+          "name": "setuptools",
+          "version": "84.2.1",
+          "dist_info": "setuptools-84.2.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "03f770e022ed5af62052917e3441590b97d7f58ee66e514c343861cc38866d47",
+          "verified_files": 349,
+          "has_direct_url": false
+        },
+        "shellingham": {
+          "name": "shellingham",
+          "version": "1.5.4",
+          "dist_info": "shellingham-1.5.4.dist-info",
+          "installer": "uv",
+          "record_sha256": "2a878ed08ec32adc6b08a9b6a83754cd7c30ffb8a67e26527292456da9ff2fee",
+          "verified_files": 14,
+          "has_direct_url": false
+        },
+        "soupsieve": {
+          "name": "soupsieve",
+          "version": "4.1",
+          "dist_info": "soupsieve-4.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "c40cb344c9f0619debabefe4a60aebb29970e6b068ed1c653e9b610511484be5",
+          "verified_files": 14,
+          "has_direct_url": false
+        },
+        "sympy": {
+          "name": "sympy",
+          "version": "1.14.0",
+          "dist_info": "sympy-1.14.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "fe65ab7dde7840f781578fceda7708ba818fd596223c5bf4cf89764701893072",
+          "verified_files": 1572,
+          "has_direct_url": false
+        },
+        "tokenizers": {
+          "name": "tokenizers",
+          "version": "0.23.3",
+          "dist_info": "tokenizers-0.23.3.dist-info",
+          "installer": "uv",
+          "record_sha256": "26bbd1105aa2256e703c063a5ac56089a757fec0b041806ea482db40b8fb12a0",
+          "verified_files": 32,
+          "has_direct_url": false
+        },
+        "torch": {
+          "name": "torch",
+          "version": "2.15.0",
+          "dist_info": "torch-2.15.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "50282084f64f51000cdbdfefcb49c44151141b6fc09baa6f5ccbb8cf592fbd7b",
+          "verified_files": 12630,
+          "has_direct_url": false
+        },
+        "torchvision": {
+          "name": "torchvision",
+          "version": "0.29.2",
+          "dist_info": "torchvision-0.29.2.dist-info",
+          "installer": "uv",
+          "record_sha256": "670afdade3e28e4d35ac81579f1eac755b2c705850084d2e994b664c6bcf8585",
+          "verified_files": 201,
+          "has_direct_url": false
+        },
+        "tqdm": {
+          "name": "tqdm",
+          "version": "4.70.1",
+          "dist_info": "tqdm-4.70.1.dist-info",
+          "installer": "uv",
+          "record_sha256": "b0303220ee1eb7b1f7cad7fe29684c5471174a7cb35567ccf5b059e4688eabf0",
+          "verified_files": 41,
+          "has_direct_url": false
+        },
+        "transformers": {
+          "name": "transformers",
+          "version": "5.22.2",
+          "dist_info": "transformers-5.22.2.dist-info",
+          "installer": "uv",
+          "record_sha256": "f57b063e0d943ed56ea6ce7cc6e1e65e9fb832e1f6ec504f10710bcb5b3cc287",
+          "verified_files": 2818,
+          "has_direct_url": false
+        },
+        "triton": {
+          "name": "triton",
+          "version": "3.9.0",
+          "dist_info": "triton-3.9.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "5f24e8f67740f19875e77168e8228b72fd92a4e009bc2eb23660f822a95e9908",
+          "verified_files": 600,
+          "has_direct_url": false
+        },
+        "truststore": {
+          "name": "truststore",
+          "version": "0.10.5",
+          "dist_info": "truststore-0.10.5.dist-info",
+          "installer": "uv",
+          "record_sha256": "df0d4a94db9cbfa77b6659d958093e75f9b139d3eec5c73f55b91541e5de0a5f",
+          "verified_files": 12,
+          "has_direct_url": false
+        },
+        "typer": {
+          "name": "typer",
+          "version": "0.29.0",
+          "dist_info": "typer-0.29.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "736f546059c3d7f887de1624d536273aaa54cf94c1d9bf75c74e972669473367",
+          "verified_files": 45,
+          "has_direct_url": false
+        },
+        "typing-extensions": {
+          "name": "typing_extensions",
+          "version": "4.16.0",
+          "dist_info": "typing_extensions-4.16.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "9e07fea845cac76293d927afa7157a14ecba39b318bc8af236b8de530b7656c1",
+          "verified_files": 6,
+          "has_direct_url": false
+        },
+        "typing-inspection": {
+          "name": "typing-inspection",
+          "version": "0.4.5",
+          "dist_info": "typing_inspection-0.4.5.dist-info",
+          "installer": "uv",
+          "record_sha256": "8fdad294a7b5fa8c5e09bf85e4f22f9b3e140611b46e8a4d71d551cffde6e0fb",
+          "verified_files": 10,
+          "has_direct_url": false
+        },
+        "urllib3": {
+          "name": "urllib3",
+          "version": "2.8.0",
+          "dist_info": "urllib3-2.8.0.dist-info",
+          "installer": "uv",
+          "record_sha256": "1753d325c8936a612ecdc947e686ade56b21f591fbb7518330cb0f2f7619c330",
+          "verified_files": 43,
+          "has_direct_url": false
+        }
+      }
+    }
+  ]
+}
