@@ -267,3 +267,46 @@ CUDA_VISIBLE_DEVICES="" /home/catid/second/.venv/bin/python \
 ```
 
 *(Add `--enforce-tier-b` to also fail on any Tier-B key; run `audit_data_overlap.py all --scope active` whenever any brand-new upstream dataset or memmap shard is added.)*
+
+
+---
+
+## 7. Round-2 Cross-Swarm Addendum (SigLIP 2-Giant + MOSE Transitive Closure + VidOR Flickr Sweep)
+
+Following cross-diff against upstream `video_model` commits `ffb06e3` (`gb300_frontier_archs/data_hygiene/cross_dataset_leak_blocklist.json`, full SigLIP 2-giant + full-window tar scan) and `0d45cfb` (`hyena_attn_128m/reports/mose_duplicate_clusters.json`), plus a local VidOR near-consecutive Flickr-ID sweep (`delta <= 100,000`), every candidate still active in `train_manifest_v{8,9,10_t16}_noleak.json` was **100% independently visually verified on our local `512×512` memmap frames** (strictly CPU-only, read-only):
+
+### 7.1 `+40` Newly Verified Tier-A Leaks (`71 → 111` Total Tier-A Keys)
+
+1. **`+31` from `gb300_frontier_archs` (`ffb06e3`, 31/31 locally visually verified on memmaps):**
+   - **9 Primary Val (`val_videos.json`) keys:** `lasot:microphone-13` (`lvos_v2:K3OUeINk`), `dancetrack:dancetrack0016` (`lvos_v2:yIss9B20`), `lvos_v2:26Q5crVV` (`lvos_v2:raql9H7f`), `mosev2:{2f477d05, 8d0d641a, e7b34ab6}` (`lvos_v2:P7Ql6wAB`), `mosev2:494dd91d` (`lvos_v2:9HEh93ef`), `mosev2:85aa3b0e` (`lvos_v2:HYSm91eM`), and **`sav:sav_004/sav_004050` (`sav:sav_018487` — FIRST confirmed SA-V Primary Val leak, exact same orange-white + black-white cats in same weed patch)**.
+   - **22 Custom Val (`custom_val_videos.json`) keys:** `lvos_v2:AZCzuD65` (`9fAADSRD`), `lvvis:{00021 → 02340, 01205 → 00692, 00456 & 01175 → 02248}`, `mosev2:{03692b14 & b826d642 → e53611da, c0k0eajg → 7ogb2ntv, leu252hn & ocw3fc39 → enlil56y, cdhyb1sm → ubklxxh0}`, `sav:{sav_004/sav_004307 → sav_004268, sav_008/sav_008680 → sav_001452, sav_009/sav_009551 → sav_006397, sav_005/sav_005208 → sav_000742, sav_007/sav_007554 → sav_005056, sav_003/sav_003946 & sav_001/sav_001453 → sav_008993}`, `ua_detrac:{MVI_40171, MVI_40172 → MVI_40161}` (verified other `MVI_40*` sequences are distinct intersections), `vidor:{0029/5839594215 → 0009/5839525425, 1105/8552604535 → 1015/8552588607}`.
+2. **`+7` from `hyena_attn_128m` MOSEv2 Transitive Cluster Closure (`0d45cfb`, 7/7 locally visually verified on memmaps):**
+   - **6 Primary Val (`lvos_v2:P7Ql6wAB`) keys:** `mosev2:{22b64500, 6aa0b6f2, 730bc486, 87fc565c}` (cluster `mose_c0046`), `mosev2:{bb7ee856, ee059f99}` (cluster `mose_c0003`).
+   - **1 Custom Val (`mosev2:a95f0aea`) key:** `mosev2:68d2b259` (cluster `mose_c0110`).
+3. **`+2` from Local VidOR Near-Consecutive Flickr-ID Sweep (`2/2` locally visually verified on memmaps, missed by SigLIP 2-giant):**
+   - `vidor:0048/5839619073` (`custom_val` `vidor:0009/5839525425`, `delta=93,648`, 3rd sibling of same mountain-bike trail group alongside `0029/5839594215`).
+   - `vidor:0032/11841873773` (`custom_val` `vidor:0020/11841865713`, `delta=8,060`, same newborn baby in identical striped hospital receiving blanket).
+
+### 7.2 `+14` Primary-Val Same-Actor / Same-Venue Tier-B Recommended Keys (`116 → 130` Rec Tier-B)
+
+All `14` keys from `gb300_frontier_archs` `tier_b_same_actor_venue_advisory` were visually confirmed on our local memmaps against **Primary Val (`val_videos.json`)** and promoted into `tier_b_recommended_recording_keys`:
+- `burst:Charades/{HSKVH, JMPKP, LHTSI}` → `lvos_v2:cdzAjcuN` (same woman in same green hoodie & stairway/house).
+- `burst:Charades/{GL2JW, BI6Y4, PJUM0, 3N1I2}` → `lvos_v2:xQZlxhxV` (same Charades kitchen & actor).
+- `burst:Charades/{E8468, O8DER, KPHP5, CYLQ0, Z6HEA, MZ9X7}` → `lvos_v2:fPXVkKyC` (same woman in brown vest & pink room).
+- `lasot:microphone-12` → `lvos_v2:K3OUeINk` (same Tony Bennett & Lady Gaga concert & yellow-ray stage).
+
+### 7.3 Updated Schema v2 Totals ([leak_quarantine_keys.json](file:///home/catid/second/results_vos/leak_quarantine_keys.json))
+
+| Metric | Round 1 | Round 2 (`schema_version=2`) | Delta |
+|---|---:|---:|---:|
+| **Tier-A keys (`val` / `custom_val` / `test`)** | `71` (`33` / `38` / `0`) | **`111`** (`48` / `63` / `0`) | **`+40`** (`+15` / `+25` / `0`) |
+| **Primary Val videos / clips affected (Tier A)** | `19` (`49/598 = 8.2%`) | **`24`** (`23` LVOS + `1` SA-V; **`66/598 = 11.0%`**) | **`+5` videos (`+17` clips)** |
+| **Custom Val videos / clips affected (Tier A)** | `20` (`21/1,285 = 1.6%`) | **`36`** (**`42/1,285 = 3.3%`**) | **`+16` videos (`+21` clips)** |
+| **Recommended Tier-B keys** | `116` | **`130`** (`+14` Primary-Val Charades/LaSOT) | **`+14`** |
+| **Combined `exclude_recording_keys` (`tier_a_plus_rec_tier_b`)** | `187` | **`241`** | **`+54`** |
+| **`v8_noleak` active clips (`raw=71,611`)** | `71,046` (`-565`) | **`70,804`** (`-807` = `-1.13%`: `318` A + `489` rec B) | `-242` clips |
+| **`v9_noleak` active clips (`raw=92,132`)** | `91,556` (`-576`) | **`91,314`** (`-818` = `-0.89%`: `329` A + `489` rec B) | `-242` clips |
+| **`v10_t16_noleak` active clips (`raw=21,704`)** | `21,598` (`-106`) | **`21,564`** (`-140` = `-0.65%`: `56` A + `84` rec B) | `-34` clips |
+| **`test_locked` / `davis2017` / `mevisv2` leaks** | **`0` / `0` / `0`** | **`0` / `0` / `0`** | `0` |
+
+Option-A `exclude_recording_keys` filtering and `--enforce-rec-tier-b` (auto-enabled on `tier_a_plus_rec_tier_b` / `*noleak*`) are live in [audit_data_overlap.py](file:///home/catid/second/results_vos/audit_data_overlap.py).
