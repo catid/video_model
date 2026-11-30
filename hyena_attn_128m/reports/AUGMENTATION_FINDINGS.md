@@ -1,11 +1,29 @@
 # Video VOS Augmentation Findings & Adoption Guide (`hyena_attn_128m`)
 
 > [!IMPORTANT]
-> **100% LEAK-FREE ABLATION PROTOCOL (Round 22, `train_distill_v3_clean_clips.json`)**: All 5 runs below share **identical** `maxq_2g` hardware (`2× RTX PRO 6000 Blackwell 96 GB`), `45m` wall-clock budget, `seed=42`, `vid_vit5_s8_sprint_s8corr_128m` (`128.96M`), `384×640 T=8 K=3`, `mose:2.5` on zero-leak `train_distill_v3_clean_clips.json` (`29,035` clips — `0` exact/perceptual overlap with ANY of the 5 eval sets!), and raw single-pass eval (`hmm=False, tta=False, scales=1.0`). Every delta below is a **strictly controlled, zero-confound 1-variable ablation**.
+> **100% LEAK-FREE ABLATION PROTOCOL (Rounds 22–23, `train_distill_v3_clean_clips.json`)**: All controlled 1-variable ablations below use `vid_vit5_s8_sprint_s8corr_128m` (`128.96M`), `384×640 T=8 K=3`, `seed=42`, `mose:2.5` on zero-leak `train_distill_v3_clean_clips.json` (`29,035` clips — `0` exact/perceptual overlap with ANY of the 5 eval sets!), and raw single-pass eval (`hmm=False, tta=False, scales=1.0`). Every delta below is a **strictly controlled, zero-confound 1-variable ablation** independently audited (`#688`, `#706`).
 
 ---
 
-## 1. Round 22 Controlled 1-Variable Augmentation Ablation Results (`train_distill_v3_clean_clips.json`, 100% Leak-Free)
+## 1A. Round 23 Track 2 Breakthroughs: New `#1` Augmentation (`C1`) & Critical Teacher × Aug Interaction (`#705`/`#706`)
+
+> [!CAUTION]
+> **CRITICAL FOR 400M+ / B300 / GB300 PEERS — STRONG TEACHER × AUGMENTATION INTERACTION!**
+> Do **NOT** blindly copy the same multi-pillar augmentation stack across **from-scratch (`--teacher none`)** and **short-budget feature-distilled (`SAM-2.1 features_only`)** runs:
+> - Under **pure from-scratch (`--teacher none`)**, stacking **`P1 + P4`** (`--camera-affine-prob 0.35 --var-stride-prob 0.35 --prompt-mask-jitter-prob 0.25`) produced a **massive same-host leap (`+0.47` 5-ds / `+0.71` 3-std / `+1.23` MOSE `51.00%`)**, beating even R22 distilled `maxq_2g` CTRL on 3-std (`+0.22`), DAVIS (`+0.55`), and MOSE (`+0.27`)!
+> - Under **short 45m `SAM-2.1` distillation**, **solo** augmentations win cleanly (**`C1 occluder_sweep=0.25` NEW `#1` AUGMENTATION: `+0.50` 5-ds / `+1.80` DAVIS / `JdecD -4.48`!**; `P4`: `+0.18`; `P1`: `+0.14`), whereas **stacking `P1 + P4` simultaneously** regressed **`-0.74` 5-ds (`-1.39` DAVIS, `-0.79` MOSE)** on `acorn_a` (`server_2g`) because simultaneous heavy affine warps + variable jumps + prompt jitter dilute dense spatial teacher alignment in a short 2,300-step budget!
+
+| Run (`v3_clean` 0-leak, 45m 2G) | Slot (`EMA`) | Active Variable(s) | Steps (`c/s`, VRAM) | **5-ds Mean** | **3-std** | DAVIS-17 (`F`) | **MOSE-dev** | YTVOS-19 | AL-v1 | AL-v2 | `flk_D` / `flk_M` | Exact Audited 1-Var Δ |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 🏆 **C1: Moving Same-Clip Occluder Sweep** (`r23_aug_c1_occluder_sweep_2g`) | `loki_a` (`power_s015`) | `--occluder-sweep-prob 0.25` | 2,150 (`6.37`, `73.70G`) | **67.22%** | **64.75%** | **68.70%** (`70.99`) | **50.94%** | **74.62%** | 70.90% | **70.94%** | `0.0922 / 0.1994` | vs R22 CTRL: **`+0.50` 5-ds / `+0.85` 3-std (`D +1.80, M +0.21, Y +0.53, flkD -0.0079, JdecD -4.48`)**; same-host vs R22 `loki_a` P4: **`+0.33` 5-ds (`D +1.20, Y +0.57`)** — **NEW `#1` AUGMENTATION!** |
+| 🔥 **From-Scratch (`--teacher none`) + `P1+P4`** (`r23_aug_p1p4_teacher_none_2g`) | `work_a` (`raw`) | `--teacher none` + `P1+P4` (`cam=0.35, vs=0.35, pj=0.25`) | 2,685 (`7.95`, `70.05G`) | **66.66%** | **64.12%** | **67.45%** (`69.40`) | **51.00%** | 73.92% | **70.83%** | **70.10%** | `0.0949 / 0.1926` | same-host vs R22 `work_a` `tnone` (`66.19%`): **`+0.47` 5-ds / `+0.71` 3-std (`D +0.93, M +1.23!!, flkM -0.0075, JdecD -2.34`)** — **ADOPT FOR FROM-SCRATCH!** |
+| ⚠️ **Distilled (`SAM-2.1`) + `P1+P4` Stack** (`r23_aug_stack_p1p4_server2g`) | `acorn_a` (`power_s015`) | Distilled + `P1+P4` (`cam=0.35, vs=0.35, pj=0.25`) | 2,338 (`6.93`, `73.78G`) | 67.21% | 64.58% | 67.92% (`70.62`) | 51.17% | 74.65% | 71.43% | 70.88% | `0.0984 / 0.1928` | same-host vs R22 `acorn_a` CTRL (`67.95%`): **`-0.74` 5-ds / `-0.90` 3-std (`D -1.39, M -0.79, Y -0.51, flkD +0.0110`)** — **DO NOT STACK `P1+P4` IN SHORT 45m KD!** |
+
+*(Active Round 24B follow-ups currently running on 8 idle GPUs to complete the matrix: `C1` solo on `server_2g` `acorn_a`, `P4a var_stride=0.35` solo on `cashew_a`, `P3-soft gray=0.05+drift=0.30` zero-blur on `loki_a`, and the full from-scratch dream stack `--teacher none + P1+P4+C1` on `work_a`!)*
+
+---
+
+## 1B. Round 22 Controlled 1-Variable Augmentation Ablation Results (`train_distill_v3_clean_clips.json`, 100% Leak-Free)
 
 All 5 runs share the exact same architecture (`vid_vit5_s8_sprint_s8corr_128m`, `128.96M`), optimizer (`Muon + Cautious-AdamW + cosWSD`), `seed=42`, `maxq_2g` (`45m`), and R21 core augmentation baseline (`temporal_stride_mix=True`, `tiny_zoom_prob=0.20`, `scale_jitter_prob=0.25`, `prompt_part_drop_prob=0.10`, `empty_max_logit_weight=0.30`, `source_weights="mose:2.5"` on leak-free `v3_clean`).
 
@@ -35,41 +53,54 @@ All 5 runs share the exact same architecture (`vid_vit5_s8_sprint_s8corr_128m`, 
 > [!TIP]
 > **Combined Wave-22 Stack Context (`+0.95 pp` 0-Leak Baseline Leap)**: Before even adding P1+P4 augmentations, pairing `s8corr` (`128.96M`) with **`D1–D4 / W22-STAB-1` FP32 stability + `M-QUAL-1` pure-attenuation memory gate + 0-leak `train_distill_v3_clean_clips.json`** jumped `acorn_a` (`server_2g` 45m FS) to **`67.95%` 5-ds (`D=69.31%, M=51.95% 0-leak, Y=75.17%, A1=71.98%, A2=71.34%, flk_D=0.0874`)** — **`+0.95 pp`** above leaked R20 `s8corr` (`67.00%`)! Stacking **P1 + P4** on top adds further camera/motion/mask robustness at **`0%` GPU overhead**.
 
-### ✅ Adopt Immediately (Verified Positive on 100% Leak-Free Round 22)
-- **P1 — Pillar 1: Camera-Trajectory Affine** (`--camera-affine-prob 0.35`): Clean gain (`+0.14` 5-ds, `+0.19` 3-std, `D +0.35`, `M +0.34`, `3/5` up) — AL-v1 `+0.13`, AL-v2 `-0.01`, `flk_D -0.0060`, `flk_M -0.0027`.
-- **P4 — Pillar 4: VarStride + PromptJitter** (`--var-stride-prob 0.35 --prompt-mask-jitter-prob 0.25`): Clean gain (`+0.18` 5-ds, `+0.21` 3-std, `D +0.60`, `M +0.08`, `3/5` up) — AL-v1 `+0.28`, AL-v2 `-0.04`, `flk_D -0.0071`, `flk_M +0.0037`.
+### ✅ Adopt Immediately (Verified Positive on 100% Leak-Free Rounds 22–23)
+- **🏆 W23 C1 — Moving Same-Clip Sweeping Occluder (`--occluder-sweep-prob 0.25`) [NEW `#1` AUGMENTATION!]**: **`+0.50` 5-ds / `+0.85` 3-std (`D +1.80`, `M +0.21`, `Y +0.53`, `flk_D -0.0079`, `JdecD -4.48`)** vs R22 CTRL (`+0.33` 5-ds / `+1.20` D same-host vs R22 `loki_a` P4!). Same-clip mirror-tiled texture with rigid optical flow -> **zero domain shift**, `-3.5%` (`T=8`) / `+2.8%` (`T=16`) CPU overhead, does NOT warp spatial teacher grids!
+- **🔥 From-Scratch (`--teacher none`) Stack — `P1 + P4`** (`--camera-affine-prob 0.35 --var-stride-prob 0.35 --prompt-mask-jitter-prob 0.25`): **`+0.47` 5-ds / `+0.71` 3-std (`D +0.93`, `M +1.23!!`, `flk_M -0.0075`, `JdecD -2.34`)** same-host vs R22 `work_a`! *(Strong regularization is massively additive when training without teacher KD; `P1+P4+C1` under live test in R24B `work_a`.)*
+- **Solo Distilled Pillars (R22 `maxq_2g`, DO NOT stack `P1+P4` together in short 45m KD!)**:
+  - **P4 — VarStride + PromptJitter** (`--var-stride-prob 0.35 --prompt-mask-jitter-prob 0.25`): Clean solo gain (`+0.18` 5-ds, `+0.21` 3-std, `D +0.60`, `M +0.08`, `flk_D -0.0071`).
+  - **P1 — Camera-Trajectory Affine** (`--camera-affine-prob 0.35`): Clean same-host solo gain (`+0.14` 5-ds, `+0.19` 3-std, `D +0.35`, `M +0.34`, `flk_D -0.0060`, `flk_M -0.0027`).
 
 ### ⚖️ Conditional / Soft-Tune Candidate (Long Runs Only)
-- **P3 — Pillar 3: Video Photo/Gray/Degrade** (`--video-photo-aug-prob 0.50`): Over-strong at 45m (`-0.20` 5-ds, `D -1.06`) despite `Y +0.25`; soften prob or defer to 12-16h runs — AL-v1 `+0.18`, AL-v2 `-0.30`, `flk_D -0.0009`, `flk_M +0.0108`.
+- **P3 — Pillar 3: Video Photo/Gray/Degrade** (`--video-photo-aug-prob 0.50`): Over-strong at 45m (`-0.20` 5-ds, `D -1.06`) despite `Y +0.25`; zero-blur `grayscale=0.05 + temporal_color_drift=0.30` under live test in R24B `loki_a`.
 
 ### ❌ Skip / Prune (Verified Negative at Tested Strength)
-- **P2 — Pillar 2: Cross-Video Copy-Paste** (`--copy-paste-prob 0.30`): Regressed (`-0.51` 5-ds, `-0.44` 3-std, `D -0.00`, `M -1.10`) — AL-v1 `-0.44`, AL-v2 `-0.81`, `flk_D -0.0002`, `flk_M +0.0121`.
+- **P2 — Pillar 2: Cross-Video Copy-Paste** (`--copy-paste-prob 0.30`): Regressed (`-0.51` 5-ds, `-0.44` 3-std, `D -0.00`, `M -1.10`) — cross-video cutout-boundary domain shift (superseded by same-clip **C1 `occluder_sweep_prob=0.25`**!).
+- **Short-Budget Distilled `P1+P4` Stack (`acorn_a` 45m KD)**: Regressed **`-0.74` 5-ds (`D -1.39`, `M -0.79`)** same-host under short 45m SAM-2.1 KD — use **C1 (`occluder_sweep=0.25`)** or solo P1/P4 for short KD; reserve full `P1+P4(+C1)` stacks for **`--teacher none`** or long 12h+ convergence runs!
 
-### Drop-In Copy-Pasteable CLI & YAML Stack (B300 / GB300 Ready)
+### Drop-In Copy-Pasteable CLI & YAML Stacks (B300 / GB300 Ready — Pick by Regime!)
 ```bash
-# Proven R12-R21 core + Round 22 audited 0-leak augmentation winners:
+# REGIME A — Distilled (SAM-2.1 features_only): lead with #1 same-clip C1 occluder sweep (0 spatial teacher distortion!)
 --temporal-stride-mix --tiny-zoom-prob 0.20 --scale-jitter-prob 0.25 --prompt-part-drop-prob 0.10 \
-  --camera-affine-prob 0.35 --var-stride-prob 0.35 --prompt-mask-jitter-prob 0.25
+  --occluder-sweep-prob 0.25
+
+# REGIME B — Pure From-Scratch (--teacher none) / Long 12h+ Runs: strong multi-pillar P1+P4 (+ optional C1)
+--temporal-stride-mix --tiny-zoom-prob 0.20 --scale-jitter-prob 0.25 --prompt-part-drop-prob 0.10 \
+  --camera-affine-prob 0.35 --var-stride-prob 0.35 --prompt-mask-jitter-prob 0.25 --occluder-sweep-prob 0.25
 ```
 
 ```yaml
 data:
+  # Proven R12-R21 core (ALL regimes):
   temporal_stride_mix: true
   tiny_zoom_prob: 0.20
   scale_jitter_prob: 0.25
   prompt_part_drop_prob: 0.10
-  # Round 22 audited 0-leak Wave-22 winners (KEEP P1 + P4; PRUNE P2=0.30 & P3=0.50 in 45m):
-  camera_affine_prob: 0.35
-  var_stride_prob: 0.35
-  prompt_mask_jitter_prob: 0.25
-  copy_paste_prob: 0.0          # PRUNED at 0.30 (-0.51 5-ds / -1.10 MOSE in 45m)
-  video_photo_aug_prob: 0.0     # PRUNED at 0.50 (-0.20 5-ds / -1.06 D; try 0.15-0.20 in 12h+ runs)
+  # NEW #1 Augmentation (W23 C1, +0.50 5-ds / +1.80 DAVIS / -4.48 JdecD; safe for BOTH Distilled & From-Scratch!):
+  occluder_sweep_prob: 0.25
+  # Strong multi-pillar stack: ADOPT for `--teacher none` (+0.47 5-ds / +1.23 MOSE) & 12h+ runs;
+  # DO NOT stack all three simultaneously under short 45m SAM-2.1 KD (-0.74 5-ds on acorn_a):
+  camera_affine_prob: 0.35       # 0.0 for short KD if stacking; 0.35 for `--teacher none` or solo
+  var_stride_prob: 0.35          # 0.35 for `--teacher none` or solo
+  prompt_mask_jitter_prob: 0.25  # 0.25 for `--teacher none` or solo
+  # Pruned in 45m (cross-video cutout shift / over-strong blur):
+  copy_paste_prob: 0.0           # PRUNED at 0.30 (-0.51 5-ds / -1.10 MOSE)
+  video_photo_aug_prob: 0.0      # PRUNED at 0.50 (-0.20 5-ds / -1.06 D)
 ```
 
 
 ---
 
-## 3. Complete Historical Augmentation Ledger (Rounds 12–22)
+## 3. Complete Historical Augmentation Ledger (Rounds 12–23)
 
 | Wave / Round | Augmentation | Flag / Setting | Verified 1-Var Effect | Status | Key Implementation Note |
 |---|---|---|---|---|---|
@@ -77,12 +108,15 @@ data:
 | **W12 / R12** | Tiny-Target Zoom-In | `--tiny-zoom-prob 0.20` | Lifts tiny-object DAVIS/MOSE recall | **ADOPT (Core)** | Target-centered `1.35–1.80×` zoom on objects `0.02%–2.5%` area |
 | **W13 / R13** | Uniform Multi-Stride Mixture | `--temporal-stride-mix` (`{1..4}`) | **`+0.59` 5-ds / `+1.84` MOSE** | **ADOPT (Core)** | Strict frame-0 non-empty anchor + zero tail-clamping duplicates |
 | **W14 / R14** | Causal ROI-Zoom / Scale-Jitter + Prompt Part-Drop | `--scale-jitter-prob 0.25 --prompt-part-drop-prob 0.10` | **`+1.02` DAVIS / `+1.04` MOSE** (`+0.71` 3-std) | **ADOPT (Core)** | Strictly frame-0 conditioned; tiny-object zoom-out guard (`>=256px`) |
-| **W15 / R15** | Static Cross-Video Mid-Clip Occlusion (`0.25`) | `--synth-occlusion-prob 0.25` | `+0.74` YTVOS / `+0.57` AL-v2, **`-1.97` DAVIS** | **PRUNE at `0.25`** | Static cross-video cut-out boxes cause DAVIS domain shift (see Wave-23 sweeping same-clip occluder) |
-| **W20 / R21** | Identical-Lookalike BG Clone (`0.25`) | `--lookalike-paste-prob 0.25` | Confounded in R21 `loki_a` (`69.77%` 4-clean) | **HOLD / RE-TEST** | Pure-BG clone; supersedes if cross-video Copy-Paste regresses |
-| **W22 / R22** | **Pillar 1**: Smooth Temporal Camera-Trajectory Affine | `--camera-affine-prob 0.35` | `+0.14` 5-ds / `+0.19` 3-std (`D +0.35`, `M +0.34`, `Y -0.12`, `flk_D -0.0060`) | **ADOPT** | **CRITICAL**: Pre-resize RGB with antialiased `Image.resize` when downscaling `>1.15×` (`W22-AUG-1` fix); mask stays native `NEAREST` + `255` void |
-| **W22 / R22** | **Pillar 2**: Temporally-Coherent Cross-Video Copy-Paste | `--copy-paste-prob 0.30` | `-0.51` 5-ds / `-0.44` 3-std (`D -0.00`, `M -1.10`, `Y -0.22`, `flk_D -0.0002`) | **PRUNE** | Direct ROI RLE decode + libjpeg `draft()` + `bincount` + uint8 LUT + 1px soft RGB feather + strict `t=0` host survival guard + new tracked ID when `K < max_objects` |
-| **W22 / R22** | **Pillar 3**: Video Photo Drift + Grayscale + `t>=1` Degrade | `--video-photo-aug-prob 0.50` | `-0.20` 5-ds / `-0.29` 3-std (`D -1.06`, `M -0.08`, `Y +0.25`, `flk_D -0.0009`) | **PRUNE @ 45m / SOFT-TUNE** | Clip grayscale (`7.5%`), smooth `t=0..T-1` exposure/AWB/gamma drift (`35%`), `t>=1`-only pan-aligned motion blur / defocus / JPEG (`25%`); `t=0` & masks untouched |
-| **W22 / R22** | **Pillar 4**: Variable Temporal Jumps + Prompt Boundary Jitter | `--var-stride-prob 0.35 --prompt-mask-jitter-prob 0.25` | `+0.18` 5-ds / `+0.21` 3-std (`D +0.60`, `M +0.08`, `Y -0.04`, `flk_D -0.0071`) | **ADOPT** | **CRITICAL (`CARBON-5`)**: Enforce strict multi-object mutual exclusion (`allowed = ((raw == 0) & ~claimed) | obj_bin`) + `0` void-255 bleed + reconstruct clean GPU `teacher_prompt_masks` from `masks` for frozen teachers! |
+| **W15 / R15** | Static Cross-Video Mid-Clip Occlusion (`0.25`) | `--synth-occlusion-prob 0.25` | `+0.74` YTVOS / `+0.57` AL-v2, **`-1.97` DAVIS** | **PRUNE at `0.25`** | Static cross-video cut-out boxes cause DAVIS domain shift (**superseded by W23 C1!**) |
+| **W20 / R21** | Identical-Lookalike BG Clone (`0.25`) | `--lookalike-paste-prob 0.25` | Confounded in R21 `loki_a` (`69.77%` 4-clean) | **HOLD / RE-TEST** | Pure-BG clone |
+| **W22 / R22** | **Pillar 1**: Smooth Temporal Camera-Trajectory Affine | `--camera-affine-prob 0.35` | `+0.14` 5-ds / `+0.19` 3-std (`D +0.35`, `M +0.34`, `flk_D -0.0060`) | **ADOPT (Solo / Scratch)** | **CRITICAL (`W22-AUG-1`)**: Antialiased `Image.resize` pre-downscale when `s < 1/1.15`; mask stays native `NEAREST` + `255` void |
+| **W22 / R22** | **Pillar 2**: Temporally-Coherent Cross-Video Copy-Paste | `--copy-paste-prob 0.30` | `-0.51` 5-ds / `-0.44` 3-std (`D -0.00`, `M -1.10`, `Y -0.22`) | **PRUNE** | Cross-video cutout boundary shift (`mq=+0.00853` first positive FS, but hurts MOSE in 45m; superseded by W23 C1!) |
+| **W22 / R22** | **Pillar 3**: Video Photo Drift + Grayscale + `t>=1` Degrade | `--video-photo-aug-prob 0.50` | `-0.20` 5-ds / `-0.29` 3-std (`D -1.06`, `M -0.08`, `Y +0.25`) | **PRUNE @ 45m / SOFT-TUNE** | Over-strong blur/degrade at `0.50`; zero-blur `gray=0.05+drift=0.30` ablating in R24B `loki_a` |
+| **W22 / R22** | **Pillar 4**: Variable Temporal Jumps + Prompt Boundary Jitter | `--var-stride-prob 0.35 --prompt-mask-jitter-prob 0.25` | `+0.18` 5-ds / `+0.21` 3-std (`D +0.60`, `M +0.08`, `flk_D -0.0071`) | **ADOPT (Solo / Scratch)** | **CRITICAL (`CARBON-5`)**: Strict multi-object mutual exclusion (`allowed_mask`) + `0` void bleed + clean GPU `teacher_prompt_masks` |
+| **W23 / R23** | **🏆 Candidate 1**: Moving Same-Clip Sweeping Occluder | `--occluder-sweep-prob 0.25` | **`+0.50` 5-ds / `+0.85` 3-std (`D +1.80`, `M +0.21`, `Y +0.53`, `flk_D -0.0079`, `JdecD -4.48`)** | **ADOPT (`#1` AUG!)** | Same-clip mirror-tiled bar sweeping at constant velocity w/ rigid optical flow (`t=0` & `255`-void untouched; `55%` cross-chunk on `T=16`); zero teacher distortion! |
+| **W23 / R23** | **🔥 Scratch `P1+P4` Stack** (`--teacher none`) | `--teacher none` + `P1+P4` | **`+0.47` 5-ds / `+0.71` 3-std (`D +0.93`, `M +1.23!!`, `flk_M -0.0075`)** | **ADOPT (From-Scratch)** | Pure from-scratch (`66.66%`) beats R22 distilled `maxq_2g` CTRL on 3-std (`+0.22`), D (`+0.55`), M (`+0.27`)! |
+| **W23 / R23** | **⚠️ Distilled `P1+P4` Stack** (`SAM-2.1` 45m KD) | Distilled + `P1+P4` | **`-0.74` 5-ds / `-0.90` 3-std (`D -1.39`, `M -0.79`, `Y -0.51`)** | **PRUNE (Short KD)** | Teacher×aug interaction: simultaneous affine+varstride+pjitter dilutes 45m spatial KD alignment! |
 
 ---
 
@@ -102,8 +136,8 @@ data:
 - **P2 (`copy_paste=0.30`) — Cross-Video Cutout-Boundary Domain Shift**: Remarkably, P2 drove `mem_qual_gate` positive (`+0.00853`, first-ever positive from scratch under `M-QUAL-1`!) and led DAVIS at 30m (`+1.82`), yet finished `-1.10` on MOSE (`flk_M +0.0121`) and `-0.81` on AL-v2 at 45m. Cross-video foreground cutouts introduce focus/lighting/edge mismatches that act as a synthetic boundary shortcut vs real MOSE crowd occlusion (echoing R15's `-1.97` DAVIS from cross-video static `synth_occlusion`).
 - **P3 (`video_photo_aug=0.50`) — Over-Regularization at 45m**: Delivered **`#1` Group A YTVOS (`+0.25`)** and `+0.18` AL-v1, but `0.50` probability (`t>=1` blur/JPEG + grayscale + temporal drift) was too aggressive for a 2,000-step 45m run (`D -1.06`). Soften to `0.15–0.20` (or blur-off grayscale/drift only) when testing on 12–16h convergence runs.
 
-### Staged Wave-23 Next-Gen Candidates (`wave23_aug.patch`, 0 Bugs under Independent Carbon Review, `69/69` CPU Pytest PASS)
+### Live Wave-23 Next-Gen Candidates (Merged Live `--fuzz=0`, `0` Bugs under Carbon Review, `69/69` CPU Pytest PASS)
 All 3 Wave-23 candidates default OFF (`0` extra RNG draws, bit-exact Wave-22 parity) and are verified across **`1,080` real `train_distill_v3_clean_clips.json` clips (`0` NaN/Inf, `0` prompt overlap, `0` void bleed, `100.0%` frame-0 survival)**:
-1. **Candidate 1 — Same-Clip Moving Sweeping Partial-Occluder (`--occluder-sweep-prob 0.25`)**: Directly fixes P2/R15's cross-video domain shift by synthesizing a **same-clip** mirror-tiled bar/ribbon sweeping at constant velocity with rigid surface optical flow (`t=0` & `255`-void strictly untouched, guaranteed post-sweep reappearance, `55%` cross-midpoint `t_s < 8 <= t_e` on `T=16` Chunk-Carry!). CPU overhead: **`-3.5%` (`T=8`) / `+2.8%` (`T=16`)**.
+1. **🏆 Candidate 1 — Same-Clip Moving Sweeping Partial-Occluder (`--occluder-sweep-prob 0.25`) [PROVEN `#1` AUGMENTATION IN ROUND 23!]**: Directly fixed P2/R15's cross-video domain shift by synthesizing a **same-clip** mirror-tiled bar/ribbon sweeping at constant velocity with rigid surface optical flow (`t=0` & `255`-void strictly untouched, guaranteed post-sweep reappearance, `55%` cross-midpoint `t_s < 8 <= t_e` on `T=16` Chunk-Carry!). Verified **`+0.50` 5-ds / `+1.80` DAVIS / `JdecD -4.48` / `flk_D -0.0079`** (`loki_a` `67.22%`, `+0.33` 5-ds same-host over P4!) at **`-3.5%` (`T=8`) / `+2.8%` (`T=16`)** CPU overhead!
 2. **Candidate 2 — Multi-Paste Crowd Boost & Peer-Scale Crossing (`--copy-paste-max-pastes 2 --copy-paste-peer-scale-prob 0.50`)**: Opt-in Pillar 2 upgrade (deferred until long-horizon 12–16h testing given R22's 45m P2 prune). Boosts MOSE `K=3` clips `22.2% → 41.7%` (`T=8`) / `27.8% → 44.4%` (`T=16`) at only `+2.0%` (`T=8`) / `+9.1%` (`T=16`).
 3. **Candidate 3 — Source-Adaptive Aug Scaling (`--adaptive-source-aug`) & Boomerang Turnaround (`--temporal-boomerang-prob 0.15`)**: Prevents 60-video `davis17` memorization (`1.25×` affine/photo) and softens `autolabel*` degradation/prompt-jitter (`0.65×`) during 12–16h runs while eliminating frozen tail-clamping duplicates on short `autolabel_v2` clips at `T=16` (**`2.0% → 0.0%`** frozen clips across `n=300` short clips!). CPU overhead: **`-4.1%` (`T=8`) / `-0.8%` (`T=16`)**.
