@@ -116,11 +116,16 @@ if _HAS_TRITON:
         pid_e = tl.program_id(0).to(tl.int64)
         base = pid_e * tl.full((), MN, tl.int64)
         cs = tl.load(ClipScale_ptr).to(tl.float32) if HAS_CLIP_SCALE else 1.0
-        USE_U: tl.constexpr = NESTEROV or M_BF16
+        # #1392 [P1] #4b: Always pack exact `2^-4` prescaled FP64 `u64` into L2-hot `U_ptr` so Loop 2
+        # normalizes the exact unclamped update used for `nsq` even when `NESTEROV=False, M_BF16=False`!
+        USE_U: tl.constexpr = True
         BF16_MAX: tl.constexpr = 3.3895313892515355e38
         FP32_MAX: tl.constexpr = 3.4028234663852886e38
 
-        # Loop 1: update momentum, materialize FP32 U in L2 scratch (if Nesterov or BF16 mom), accumulate FP64 ||U||_F^2
+        # Loop 1: update momentum in FP64 (zero FP32 overflow at finite 3.4e38 grads, #1359 [P1] #2),
+        # materialize exact-shift `2^-4` prescaled U in L2 scratch (if Nesterov or BF16 mom), accumulate FP64 ||U||_F^2
+        mom64 = tl.full((), momentum, tl.float64)
+        na64 = tl.full((), nesterov_alpha, tl.float64)
         acc = tl.zeros((BLOCK,), dtype=tl.float64)
         for off0 in range(0, MN, BLOCK):
             offs = off0 + tl.arange(0, BLOCK)
@@ -130,37 +135,41 @@ if _HAS_TRITON:
             if HAS_CLIP_SCALE:
                 g = tl.where(cs == 0.0, 0.0, g * cs)
             m = tl.load(M_ptr + o64, mask=mask, other=0.0).to(tl.float32)
-            m_new = momentum * m + g
+            g64 = g.to(tl.float64)
+            m_new64 = mom64 * m.to(tl.float64) + g64
+            m_fin = (m_new64 - m_new64) == 0.0
             if M_BF16:
-                m_st = tl.where(tl.abs(m_new) <= FP32_MAX, tl.minimum(tl.maximum(m_new, -BF16_MAX), BF16_MAX), m_new)
-                tl.store(M_ptr + o64, m_st.to(tl.bfloat16), mask=mask)
+                m_st = tl.where(m_fin, tl.minimum(tl.maximum(m_new64, -BF16_MAX), BF16_MAX), m_new64)
+                tl.store(M_ptr + o64, m_st.to(tl.float32).to(tl.bfloat16), mask=mask)
             else:
-                tl.store(M_ptr + o64, m_new, mask=mask)
+                m_st = tl.where(m_fin, tl.minimum(tl.maximum(m_new64, -FP32_MAX), FP32_MAX), m_new64)
+                tl.store(M_ptr + o64, m_st.to(tl.float32), mask=mask)
             if NESTEROV:
-                u = nesterov_alpha * g + momentum * m_new
+                u64 = na64 * g64 + mom64 * m_new64
             else:
-                u = m_new
+                u64 = m_new64
             if USE_U:
-                tl.store(U_ptr + o64, u, mask=mask)
-            u64 = u.to(tl.float64)
+                # Exact power-of-2 prescale `2^-4` keeps up to `16 * FLT_MAX` finite in FP32 with 0 mantissa loss!
+                tl.store(U_ptr + o64, (u64 * 0.0625).to(tl.float32), mask=mask)
             acc += tl.where(mask, u64 * u64, 0.0)
 
         nsq = tl.sum(acc, axis=0)
         norm = tl.sqrt(tl.maximum(nsq, 0.0))
         sf64 = tl.full((), safety_factor, tl.float64)
         eps64 = tl.full((), eps, tl.float64)
-        inv_s = tl.where(nsq > 0.0, 1.0 / (norm * sf64 + eps64), 0.0).to(tl.float32)
+        inv_s64 = tl.where(nsq > 0.0, 1.0 / (norm * sf64 + eps64), 0.0)
+        inv_s_eff64 = inv_s64 * 16.0 if USE_U else inv_s64
 
-        # Loop 2: read L2-hot U (or FP32 M), normalize, and write X0
+        # Loop 2: read L2-hot U (or FP32 M), normalize in FP64 (zero Inf*0 -> NaN), and write X0
         for off0 in range(0, MN, BLOCK):
             offs = off0 + tl.arange(0, BLOCK)
             mask = offs < MN
             o64 = base + offs.to(tl.int64)
             if USE_U:
-                u = tl.load(U_ptr + o64, mask=mask, other=0.0).to(tl.float32)
+                u = tl.load(U_ptr + o64, mask=mask, other=0.0).to(tl.float64)
             else:
-                u = tl.load(M_ptr + o64, mask=mask, other=0.0).to(tl.float32)
-            out = u * inv_s
+                u = tl.load(M_ptr + o64, mask=mask, other=0.0).to(tl.float64)
+            out = (u * inv_s_eff64).to(tl.float32)
             if OUT_BF16:
                 tl.store(X0_ptr + o64, out.to(tl.bfloat16), mask=mask)
             else:
@@ -191,11 +200,15 @@ if _HAS_TRITON:
         pid_e = tl.program_id(0).to(tl.int64)
         base = pid_e * tl.full((), MN, tl.int64)
         cs = tl.load(ClipScale_ptr).to(tl.float32) if HAS_CLIP_SCALE else 1.0
-        USE_U: tl.constexpr = NESTEROV or M_BF16
+        # #1392 [P1] #4b: Always pack exact `2^-4` prescaled FP64 `u64` into L2-hot `U_ptr` so Loop 2
+        # normalizes the exact unclamped update used for `nsq` even when `NESTEROV=False, M_BF16=False`!
+        USE_U: tl.constexpr = True
         BF16_MAX: tl.constexpr = 3.3895313892515355e38
         FP32_MAX: tl.constexpr = 3.4028234663852886e38
 
-        # Loop 1: linear coalesced update of M, U, and FP64 ||U||_F^2
+        # Loop 1: linear coalesced FP64 update of M, exact-shift `2^-4` U, and FP64 ||U||_F^2 (#1359 [P1] #2)
+        mom64 = tl.full((), momentum, tl.float64)
+        na64 = tl.full((), nesterov_alpha, tl.float64)
         acc = tl.zeros((BLOCK,), dtype=tl.float64)
         for off0 in range(0, MN, BLOCK):
             offs = off0 + tl.arange(0, BLOCK)
@@ -205,26 +218,29 @@ if _HAS_TRITON:
             if HAS_CLIP_SCALE:
                 g = tl.where(cs == 0.0, 0.0, g * cs)
             mv = tl.load(M_ptr + o64, mask=mask, other=0.0).to(tl.float32)
-            m_new = momentum * mv + g
+            g64 = g.to(tl.float64)
+            m_new64 = mom64 * mv.to(tl.float64) + g64
+            m_fin = (m_new64 - m_new64) == 0.0
             if M_BF16:
-                m_st = tl.where(tl.abs(m_new) <= FP32_MAX, tl.minimum(tl.maximum(m_new, -BF16_MAX), BF16_MAX), m_new)
-                tl.store(M_ptr + o64, m_st.to(tl.bfloat16), mask=mask)
+                m_st = tl.where(m_fin, tl.minimum(tl.maximum(m_new64, -BF16_MAX), BF16_MAX), m_new64)
+                tl.store(M_ptr + o64, m_st.to(tl.float32).to(tl.bfloat16), mask=mask)
             else:
-                tl.store(M_ptr + o64, m_new, mask=mask)
+                m_st = tl.where(m_fin, tl.minimum(tl.maximum(m_new64, -FP32_MAX), FP32_MAX), m_new64)
+                tl.store(M_ptr + o64, m_st.to(tl.float32), mask=mask)
             if NESTEROV:
-                u = nesterov_alpha * g + momentum * m_new
+                u64 = na64 * g64 + mom64 * m_new64
             else:
-                u = m_new
+                u64 = m_new64
             if USE_U:
-                tl.store(U_ptr + o64, u, mask=mask)
-            u64 = u.to(tl.float64)
+                tl.store(U_ptr + o64, (u64 * 0.0625).to(tl.float32), mask=mask)
             acc += tl.where(mask, u64 * u64, 0.0)
 
         nsq = tl.sum(acc, axis=0)
         norm = tl.sqrt(tl.maximum(nsq, 0.0))
         sf64 = tl.full((), safety_factor, tl.float64)
         eps64 = tl.full((), eps, tl.float64)
-        inv_s = tl.where(nsq > 0.0, 1.0 / (norm * sf64 + eps64), 0.0).to(tl.float32)
+        inv_s64 = tl.where(nsq > 0.0, 1.0 / (norm * sf64 + eps64), 0.0)
+        inv_s_eff64 = inv_s64 * 16.0 if USE_U else inv_s64
 
         # Loop 2: 2D tiled transpose-pack from L2-hot U/M into X0 (n, m)
         m64 = tl.full((), m, tl.int64)
@@ -236,10 +252,10 @@ if _HAS_TRITON:
                 tmask = (rm[:, None] < m) & (rn[None, :] < n)
                 src_offs = base + rm[:, None].to(tl.int64) * n64 + rn[None, :].to(tl.int64)
                 if USE_U:
-                    ut = tl.load(U_ptr + src_offs, mask=tmask, other=0.0).to(tl.float32)
+                    ut = tl.load(U_ptr + src_offs, mask=tmask, other=0.0).to(tl.float64)
                 else:
-                    ut = tl.load(M_ptr + src_offs, mask=tmask, other=0.0).to(tl.float32)
-                ot = ut * inv_s
+                    ut = tl.load(M_ptr + src_offs, mask=tmask, other=0.0).to(tl.float64)
+                ot = (ut * inv_s_eff64).to(tl.float32)
                 dst_offs = base + rn[:, None].to(tl.int64) * m64 + rm[None, :].to(tl.int64)
                 if OUT_BF16:
                     tl.store(X0_ptr + dst_offs, tl.trans(ot.to(tl.bfloat16)), mask=tl.trans(tmask))
@@ -448,6 +464,9 @@ if _HAS_TRITON:
         v_offs = pid_e * m64 + rm.to(tl.int64)
         vb = tl.load(Vbuf_ptr + v_offs, mask=rm_mask, other=0.0).to(tl.float32)
         v_new = beta2 * vb + (1.0 - beta2) * v_mean
+        if HAS_LOAD_SCALE:
+            # #1392 [P1] #4a: Preserve `V_buf` on frozen experts (`l_sc == 0.0`) so NaN never persists!
+            v_new = tl.where(l_sc == 0.0, vb, v_new)
         tl.store(Vbuf_ptr + v_offs, v_new, mask=rm_mask)
         inv_rms = tl.math.rsqrt(tl.maximum(v_new * inv_bc2, eps_v))
         orig_sq = tl.sum(tl.where(rm_mask, v_mean, 0.0), axis=0)
@@ -469,6 +488,9 @@ if _HAS_TRITON:
             if HAS_LOAD_SCALE:
                 eff_wd = tl.where(l_sc == 0.0, 1.0, eff_wd)
             w_new = w_tile * eff_wd + neg_eff_lr * u_tile
+            if HAS_LOAD_SCALE:
+                # #1359 [P1] #1: Guard `-0.0 * NaN -> NaN` on frozen experts (`l_sc == 0.0`)!
+                w_new = tl.where(l_sc == 0.0, w_tile, w_new)
             tl.store(W_ptr + offs, w_new, mask=tmask)
 
     @triton.jit
@@ -516,6 +538,9 @@ if _HAS_TRITON:
         v_offs = pid_e * n64 + rn.to(tl.int64)
         vb = tl.load(Vbuf_ptr + v_offs, mask=rn_mask, other=0.0).to(tl.float32)
         v_new = beta2 * vb + (1.0 - beta2) * v_mean
+        if HAS_LOAD_SCALE:
+            # #1392 [P1] #4a: Preserve `V_buf` on frozen experts (`l_sc == 0.0`) so NaN never persists!
+            v_new = tl.where(l_sc == 0.0, vb, v_new)
         tl.store(Vbuf_ptr + v_offs, v_new, mask=rn_mask)
         inv_rms = tl.math.rsqrt(tl.maximum(v_new * inv_bc2, eps_v))
         orig_sq = tl.sum(tl.where(rn_mask, v_mean, 0.0), axis=0)
@@ -537,6 +562,9 @@ if _HAS_TRITON:
             if HAS_LOAD_SCALE:
                 eff_wd = tl.where(l_sc == 0.0, 1.0, eff_wd)
             w_new = w_tile * eff_wd + neg_eff_lr * u_tile
+            if HAS_LOAD_SCALE:
+                # #1359 [P1] #1: Guard `-0.0 * NaN -> NaN` on frozen experts (`l_sc == 0.0`)!
+                w_new = tl.where(l_sc == 0.0, w_tile, w_new)
             tl.store(W_ptr + offs, w_new, mask=tmask)
 
     @triton.jit
@@ -584,6 +612,9 @@ if _HAS_TRITON:
         v_offs = pid_e * m64 + rm.to(tl.int64)
         vb = tl.load(Vbuf_ptr + v_offs, mask=rm_mask, other=0.0).to(tl.float32)
         v_new = beta2 * vb + (1.0 - beta2) * v_mean
+        if HAS_LOAD_SCALE:
+            # #1392 [P1] #4a: Preserve `V_buf` on frozen experts (`l_sc == 0.0`) so NaN never persists!
+            v_new = tl.where(l_sc == 0.0, vb, v_new)
         tl.store(Vbuf_ptr + v_offs, v_new, mask=rm_mask)
         inv_rms = tl.math.rsqrt(tl.maximum(v_new * inv_bc2, eps_v))
         orig_sq = tl.sum(tl.where(rm_mask, v_mean, 0.0), axis=0)
@@ -608,6 +639,9 @@ if _HAS_TRITON:
             if HAS_LOAD_SCALE:
                 eff_wd = tl.where(l_sc == 0.0, 1.0, eff_wd)
             w_new = w_tile * eff_wd + neg_eff_lr * u_tile
+            if HAS_LOAD_SCALE:
+                # #1359 [P1] #1: Guard `-0.0 * NaN -> NaN` on frozen experts (`l_sc == 0.0`)!
+                w_new = tl.where(l_sc == 0.0, w_tile, w_new)
             tl.store(W_ptr + w_offs, w_new, mask=wmask)
 
 
@@ -660,7 +694,7 @@ def launch_w2_pass1(
             HAS_CLIP_SCALE=has_cs,
             M_BF16=m_bf16,
             OUT_BF16=out_bf16,
-            BLOCK=1024,
+            BLOCK=512,
             TILE=32,
             num_warps=8,
         )
@@ -789,19 +823,42 @@ def run_w2_ns_chunk(
     if mode == "fp8_syrk" and has_high_gain:
         mode = "bmm"
 
-    use_w3_bf16_syrk = bool(
+    # Optimal small-R Blackwell tile selection (`SMEM <= 98.4 KiB`, `0` spills)
+    if syrk_block is not None:
+        blk = int(syrk_block)
+    else:
+        blk = 64 if r <= 256 else 128
+    bk = int(syrk_block_k) if syrk_block_k is not None else 64
+    st = int(syrk_stages) if syrk_stages is not None else (2 if blk == 64 else 3)
+    # #1315 [P2]: `BLOCK=128` 2D-TMA SYRK/poly needs `num_warps=8` on `sm_103a` (`171 regs, 0/0 B` spills vs
+    # `208/264 B` at `num_warps=4`). Also gate Wave-3 BF16 SYRK/poly on exact 2D-TMA divisibility & host TMA
+    # support so non-divisible dims fall back cleanly to cuBLAS `bmm` instead of spilling `_ptr_kernel`!
+    w3_nw = 8 if blk == 128 else 4
+    w3_has_tma = bool(
         is_bf16_cuda
         and _HAS_W3_SYRK
         and _w3_syrk is not None
+        and _w3_syrk._supports_host_tma(x.device)
+        and (x.data_ptr() % 16 == 0)
+        and (A.data_ptr() % 16 == 0)
+        and (B.data_ptr() % 16 == 0)
+    )
+
+    use_w3_bf16_syrk = bool(
+        w3_has_tma
         and mode == "bf16_syrk"
-        and r >= 64
+        and r >= max(64, blk)
+        and c >= bk
+        and (r % blk == 0)
+        and (c % bk == 0)
     )
     use_w3_bf16_poly = bool(
-        is_bf16_cuda
-        and _HAS_W3_SYRK
-        and _w3_syrk is not None
+        w3_has_tma
         and mode in ("bf16_syrk", "bmm_w3poly")
-        and r >= 64
+        and r >= max(64, blk, bk)
+        and (r % blk == 0)
+        and (r % bk == 0)
+        and (mode != "bf16_syrk" or (c >= bk and (c % bk == 0)))
     )
     use_w3_fp8 = bool(
         is_bf16_cuda
@@ -817,14 +874,6 @@ def run_w2_ns_chunk(
         and x.is_cuda
         and mode == "bmm_poly"
     )
-
-    # Optimal small-R Blackwell tile selection (`SMEM <= 98.4 KiB`, `0` spills)
-    if syrk_block is not None:
-        blk = int(syrk_block)
-    else:
-        blk = 64 if r <= 256 else 128
-    bk = int(syrk_block_k) if syrk_block_k is not None else 64
-    st = int(syrk_stages) if syrk_stages is not None else (2 if blk == 64 else 3)
 
     q_x = s_x = q_a = s_a = None
     if use_w3_fp8:
@@ -849,7 +898,7 @@ def run_w2_ns_chunk(
             elif use_w3_bf16_syrk:
                 assert _w3_syrk is not None
                 _w3_syrk.triton_batched_syrk_bf16(
-                    x, out=A, block_size=blk, block_k=bk, num_stages=st, num_warps=4
+                    x, out=A, block_size=blk, block_k=bk, num_stages=st, num_warps=w3_nw
                 )
             else:
                 torch.bmm(x, x.mT, out=A)
@@ -870,7 +919,7 @@ def run_w2_ns_chunk(
             elif use_w3_bf16_poly and not aol_step0_asym:
                 assert _w3_syrk is not None
                 _w3_syrk.triton_batched_ns_poly_from_A(
-                    A, a_c, b_c, c_c, out=B, block_size=blk, block_k=bk, num_stages=st, num_warps=4
+                    A, a_c, b_c, c_c, out=B, block_size=blk, block_k=bk, num_stages=st, num_warps=w3_nw
                 )
                 torch.bmm(B, x, out=x_next)
             elif use_bmm_poly_epilogue or (aol_step0_asym and _HAS_TRITON and x.is_cuda and mode != "bmm"):
@@ -937,6 +986,8 @@ def launch_w2_fused_normuon_apply(
     if not transposed:
         if norm_row_wise:
             bm = max(32, _next_pow2(m))
+            # #1315 [P1] #1: `BM=256, BN=32` spills `64/64 B` on `sm_103a`; `BN=16` drops to `166-172 regs, 0/0 B`!
+            bn_tile = 16 if bm >= 256 else 32
             _w2_normuon_apply_fused_contig_row_kernel[(k,)](
                 w_sl,
                 u_orth,
@@ -951,7 +1002,7 @@ def launch_w2_fused_normuon_apply(
                 HAS_LOAD_SCALE=has_load_scale,
                 CAUTIOUS_WD=cautious_wd,
                 BLOCK_M=bm,
-                BLOCK_N=32,
+                BLOCK_N=bn_tile,
                 num_warps=8,
             )
             _COMPILED_WAVE2_KERNELS.setdefault(
@@ -981,6 +1032,7 @@ def launch_w2_fused_normuon_apply(
             )
     else:
         bm = max(32, _next_pow2(m))
+        bn_tile = 16 if bm >= 256 else 32
         _w2_normuon_apply_fused_trans_row_kernel[(k,)](
             w_sl,
             u_orth,
@@ -995,7 +1047,7 @@ def launch_w2_fused_normuon_apply(
             HAS_LOAD_SCALE=has_load_scale,
             CAUTIOUS_WD=cautious_wd,
             BLOCK_M=bm,
-            BLOCK_N=32,
+            BLOCK_N=bn_tile,
             num_warps=8,
         )
         _COMPILED_WAVE2_KERNELS.setdefault(

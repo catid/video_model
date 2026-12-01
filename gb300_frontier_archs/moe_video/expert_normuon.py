@@ -411,9 +411,13 @@ if _HAS_TRITON:
         pid_e = tl.program_id(0).to(tl.int64)
         base = pid_e * tl.full((), MN, tl.int64)
         cs = tl.load(ClipScale_ptr).to(tl.float32) if HAS_CLIP_SCALE else 1.0
-        USE_U: tl.constexpr = NESTEROV or M_BF16
+        # #1392 [P1] #4b: Always pack exact `2^-4` prescaled FP64 `u64` into `U_ptr` so Pass 1b normalizes
+        # the exact unclamped update used for `nsq` even when `NESTEROV=False, M_BF16=False`!
+        USE_U: tl.constexpr = True
         BF16_MAX: tl.constexpr = 3.3895313892515355e38
         FP32_MAX: tl.constexpr = 3.4028234663852886e38
+        mom64 = tl.full((), momentum, tl.float64)
+        na64 = tl.full((), nesterov_alpha, tl.float64)
         acc = tl.zeros((BLOCK,), dtype=tl.float64)
         for off0 in range(0, MN, BLOCK):
             offs = off0 + tl.arange(0, BLOCK)
@@ -423,19 +427,22 @@ if _HAS_TRITON:
             if HAS_CLIP_SCALE:
                 g = tl.where(cs == 0.0, 0.0, g * cs)
             m = tl.load(M_ptr + o64, mask=mask, other=0.0).to(tl.float32)
-            m_new = momentum * m + g
+            g64 = g.to(tl.float64)
+            m_new64 = mom64 * m.to(tl.float64) + g64
+            m_fin = (m_new64 - m_new64) == 0.0
             if M_BF16:
-                m_st = tl.where(tl.abs(m_new) <= FP32_MAX, tl.minimum(tl.maximum(m_new, -BF16_MAX), BF16_MAX), m_new)
-                tl.store(M_ptr + o64, m_st.to(tl.bfloat16), mask=mask)
+                m_st = tl.where(m_fin, tl.minimum(tl.maximum(m_new64, -BF16_MAX), BF16_MAX), m_new64)
+                tl.store(M_ptr + o64, m_st.to(tl.float32).to(tl.bfloat16), mask=mask)
             else:
-                tl.store(M_ptr + o64, m_new, mask=mask)
+                m_st = tl.where(m_fin, tl.minimum(tl.maximum(m_new64, -FP32_MAX), FP32_MAX), m_new64)
+                tl.store(M_ptr + o64, m_st.to(tl.float32), mask=mask)
             if NESTEROV:
-                u = nesterov_alpha * g + momentum * m_new
+                u64 = na64 * g64 + mom64 * m_new64
             else:
-                u = m_new
+                u64 = m_new64
             if USE_U:
-                tl.store(U_ptr + o64, u, mask=mask)
-            u64 = u.to(tl.float64)
+                # #1359 [P1] #2: Exact power-of-2 prescale `2^-4` keeps up to `16 * FLT_MAX` finite in FP32!
+                tl.store(U_ptr + o64, (u64 * 0.0625).to(tl.float32), mask=mask)
             acc += tl.where(mask, u64 * u64, 0.0)
         tl.store(NormSq_ptr + pid_e, tl.sum(acc, axis=0))
 
@@ -449,6 +456,7 @@ if _HAS_TRITON:
         eps,
         OUT_BF16: tl.constexpr,
         BLOCK: tl.constexpr,
+        U_PRESCALED: tl.constexpr = False,
     ):
         """Pass 1b (m <= n): normalize per-expert U_e into X0_e (strictly 0 if ||U_e|| == 0)."""
         pid_b = tl.program_id(0).to(tl.int64)
@@ -459,10 +467,11 @@ if _HAS_TRITON:
         norm = tl.sqrt(tl.maximum(nsq, 0.0))
         sf64 = tl.full((), safety_factor, tl.float64)
         eps64 = tl.full((), eps, tl.float64)
-        inv_s = tl.where(nsq > 0.0, 1.0 / (norm * sf64 + eps64), 0.0).to(tl.float32)
+        inv_s64 = tl.where(nsq > 0.0, 1.0 / (norm * sf64 + eps64), 0.0)
+        inv_s_eff64 = inv_s64 * 16.0 if U_PRESCALED else inv_s64
         base = pid_e * MN
-        u = tl.load(U_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
-        out = u * inv_s
+        u = tl.load(U_ptr + base + offs, mask=mask, other=0.0).to(tl.float64)
+        out = (u * inv_s_eff64).to(tl.float32)
         if OUT_BF16:
             tl.store(X0_ptr + base + offs, out.to(tl.bfloat16), mask=mask)
         else:
@@ -481,6 +490,7 @@ if _HAS_TRITON:
         OUT_BF16: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
+        U_PRESCALED: tl.constexpr = False,
     ):
         """Pass 1b (m > n): normalize + transpose per-expert U_e into canonical (n, m) X0_e."""
         pid_m = tl.program_id(0)
@@ -494,15 +504,16 @@ if _HAS_TRITON:
         norm = tl.sqrt(tl.maximum(nsq, 0.0))
         sf64 = tl.full((), safety_factor, tl.float64)
         eps64 = tl.full((), eps, tl.float64)
-        inv_s = tl.where(nsq > 0.0, 1.0 / (norm * sf64 + eps64), 0.0).to(tl.float32)
+        inv_s64 = tl.where(nsq > 0.0, 1.0 / (norm * sf64 + eps64), 0.0)
+        inv_s_eff64 = inv_s64 * 16.0 if U_PRESCALED else inv_s64
 
         base = pid_e * mn
         u_tile = tl.load(
             U_ptr + base + rm[:, None].to(tl.int64) * n + rn[None, :].to(tl.int64),
             mask=mask,
             other=0.0,
-        ).to(tl.float32)
-        out_tile = u_tile * inv_s
+        ).to(tl.float64)
+        out_tile = (u_tile * inv_s_eff64).to(tl.float32)
         if OUT_BF16:
             out_t = tl.trans(out_tile.to(tl.bfloat16))
         else:
@@ -567,24 +578,30 @@ if _HAS_TRITON:
 
     @triton.jit
     def _expert_vema_scale_kernel(
-        Vmean_ptr,    # (E_chunk, v_len) FP32
-        Vbuf_ptr,     # (E_chunk, v_len) FP32 (in-place EMA)
-        Scale_ptr,    # (E_chunk, v_len) FP32 output Frobenius-preserving scale
-        Scalars_ptr,  # (3,) FP32: [lr, wd_factor, inv_bc2]
+        Vmean_ptr,      # (E_chunk, v_len) FP32
+        Vbuf_ptr,       # (E_chunk, v_len) FP32 (in-place EMA)
+        Scale_ptr,      # (E_chunk, v_len) FP32 output Frobenius-preserving scale
+        LoadScale_ptr,  # (E_chunk,) FP32 optional load-aware scale (read iff HAS_LOAD_SCALE)
+        Scalars_ptr,    # (3,) FP32: [lr, wd_factor, inv_bc2]
         v_len,
         beta2,
         eps_v,
+        HAS_LOAD_SCALE: tl.constexpr,
         BLOCK_V: tl.constexpr,
     ):
         """Fused 1-CTA-per-expert NorMuon V EMA update + Frobenius-preserving ratio (CG-safe)."""
         pid_e = tl.program_id(0).to(tl.int64)
         inv_bc2 = tl.load(Scalars_ptr + 2).to(tl.float32)
+        l_sc = tl.load(LoadScale_ptr + pid_e).to(tl.float32) if HAS_LOAD_SCALE else 1.0
         base = pid_e * tl.full((), v_len, tl.int64)
         offs = tl.arange(0, BLOCK_V)
         mask = offs < v_len
         vm = tl.load(Vmean_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
         vb = tl.load(Vbuf_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
         v_new = beta2 * vb + (1.0 - beta2) * vm
+        if HAS_LOAD_SCALE:
+            # #1392 [P1] #4a: Preserve `V_buf` on frozen experts (`l_sc == 0.0`) so NaN never persists!
+            v_new = tl.where(l_sc == 0.0, vb, v_new)
         tl.store(Vbuf_ptr + base + offs, v_new, mask=mask)
         inv_rms = tl.math.rsqrt(tl.maximum(v_new * inv_bc2, eps_v))
         orig_sq = tl.sum(tl.where(mask, vm, 0.0), axis=0)
@@ -639,6 +656,9 @@ if _HAS_TRITON:
         if HAS_LOAD_SCALE:
             eff_wd = tl.where(l_sc == 0.0, 1.0, eff_wd)
         w_new = w * eff_wd + neg_eff_lr * u
+        if HAS_LOAD_SCALE:
+            # #1359 [P1] #1: Guard `-0.0 * NaN -> NaN` on frozen experts (`l_sc == 0.0`)!
+            w_new = tl.where(l_sc == 0.0, w, w_new)
         tl.store(W_ptr + base + offs, w_new, mask=mask)
 
     @triton.jit
@@ -698,6 +718,9 @@ if _HAS_TRITON:
         if HAS_LOAD_SCALE:
             eff_wd = tl.where(l_sc == 0.0, 1.0, eff_wd)
         w_new = w * eff_wd + neg_eff_lr * u_tile
+        if HAS_LOAD_SCALE:
+            # #1359 [P1] #1: Guard `-0.0 * NaN -> NaN` on frozen experts (`l_sc == 0.0`)!
+            w_new = tl.where(l_sc == 0.0, w, w_new)
         tl.store(W_ptr + base + lin_offs, w_new, mask=mask)
 
 
@@ -750,6 +773,17 @@ class _ChunkScratch:
     Vmean_buf: torch.Tensor     # (chunk_size, max(r, c)) FP32
     Scale_buf: torch.Tensor     # (chunk_size, max(r, c)) FP32
     fp8_scratch: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+
+def _expert_shard_range(num_experts: int, shard_rank: int, shard_world_size: int) -> tuple[int, int, int]:
+    """Contiguous balanced ZeRO-1 expert slice `[start, end)` supporting both even and uneven `E % W != 0` (#1262 [P2] #1)."""
+    e_tot = int(num_experts)
+    w = int(shard_world_size)
+    r = int(shard_rank)
+    q, rem = divmod(e_tot, w)
+    start = r * q + min(r, rem)
+    owned = q + (1 if r < rem else 0)
+    return start, start + owned, owned
 
 
 class BatchedExpertNorMuon(torch.optim.Optimizer):
@@ -912,6 +946,18 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
             "normuon": self.normuon,
             "normuon_axis": self.normuon_axis,
         }
+        # #1262 [P1] #6: Preserve each rank's exact owned master weight slice in sharded optimizer
+        # checkpoints so resuming from rank-0's BF16-gathered model checkpoint never loses remote FP32 masters!
+        if self.shard_world_size > 1:
+            owned_w: dict[Any, torch.Tensor] = {}
+            for sg, lg in zip(sd["param_groups"], self.param_groups, strict=True):
+                for key, p in zip(sg["params"], lg["params"], strict=True):
+                    if p.ndim == 3:
+                        start, end, _ = _expert_shard_range(
+                            int(p.shape[0]), self.shard_rank, self.shard_world_size
+                        )
+                        owned_w[key] = p.data[start:end].detach().clone()
+            sd["owned_weights"] = owned_w
         return sd
 
     def _expected_bank_shapes(self, p: nn.Parameter) -> tuple[int, int, int, int]:
@@ -920,11 +966,7 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                 f"BatchedExpertNorMuon expects 3D [E, m, n] expert bank tensors, got shape {tuple(p.shape)}"
             )
         E, m, n = int(p.shape[0]), int(p.shape[1]), int(p.shape[2])
-        if E % self.shard_world_size != 0:
-            raise ValueError(
-                f"Expert count E={E} must be divisible by shard_world_size={self.shard_world_size}"
-            )
-        owned = E // self.shard_world_size
+        _, _, owned = _expert_shard_range(E, self.shard_rank, self.shard_world_size)
         if self.normuon_axis == "row":
             norm_row = True
         elif self.normuon_axis == "col":
@@ -934,8 +976,15 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
         v_len = m if norm_row else n
         return owned, m, n, v_len
 
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
-        # #903 [P1] #7: Validate shard ownership, cfg, and saved tensor shapes BEFORE mutating state!
+    def validate_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        *,
+        allow_legacy_missing_owned_weights: bool = False,
+    ) -> None:
+        """Validate shard ownership, cfg, saved state shapes, and owned_weights WITHOUT mutating live state (#1262 [P2] #6, #1359 [P1] #6)."""
+        if not isinstance(state_dict, dict):
+            raise ValueError(f"Expected dict state_dict for BatchedExpertNorMuon, got {type(state_dict).__name__}")
         saved_shard = state_dict.get("expert_shard")
         if saved_shard is not None:
             if tuple(saved_shard) != (self.shard_rank, self.shard_world_size):
@@ -966,6 +1015,16 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
 
         saved_groups = state_dict.get("param_groups", [])
         saved_state = state_dict.get("state", {})
+        saved_owned_w = state_dict.get("owned_weights")
+        if saved_owned_w is None:
+            if self.shard_world_size > 1 and not allow_legacy_missing_owned_weights:
+                raise ValueError(
+                    "Refusing to load sharded BatchedExpertNorMuon checkpoint without 'owned_weights' "
+                    f"(shard={self.shard_rank}/{self.shard_world_size}); pass "
+                    "allow_legacy_missing_owned_weights=True only for legacy v1 checkpoints."
+                )
+        elif not isinstance(saved_owned_w, dict):
+            raise ValueError("Checkpoint owned_weights must be a dict mapping param keys to tensors")
         if len(saved_groups) != len(self.param_groups):
             raise ValueError(
                 f"Checkpoint param_groups count {len(saved_groups)} != live {len(self.param_groups)}"
@@ -974,10 +1033,26 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
             if len(sg["params"]) != len(lg["params"]):
                 raise ValueError("Checkpoint param count mismatch within parameter group")
             for key, p in zip(sg["params"], lg["params"], strict=True):
+                owned, m, n, v_len = self._expected_bank_shapes(p)
+                if isinstance(saved_owned_w, dict):
+                    # #1312 [P2] + #1359 [P1] #6: Require every 3D bank key AND exact master dtype match!
+                    if key not in saved_owned_w:
+                        raise ValueError(
+                            f"Checkpoint owned_weights is missing required expert bank key {key!r}"
+                        )
+                    ow = saved_owned_w[key]
+                    if not isinstance(ow, torch.Tensor) or tuple(ow.shape) != (owned, m, n):
+                        got_sh = tuple(ow.shape) if isinstance(ow, torch.Tensor) else type(ow).__name__
+                        raise ValueError(
+                            f"Checkpoint owned_weights[{key!r}] shape {got_sh} != expected {(owned, m, n)}"
+                        )
+                    if ow.dtype != p.dtype:
+                        raise ValueError(
+                            f"Checkpoint owned_weights[{key!r}] dtype {ow.dtype} != parameter master dtype {p.dtype}"
+                        )
                 src = saved_state.get(key)
                 if not isinstance(src, dict):
                     continue
-                owned, m, n, v_len = self._expected_bank_shapes(p)
                 if "momentum_buffer" in src and tuple(src["momentum_buffer"].shape) != (owned, m, n):
                     raise ValueError(
                         f"Checkpoint momentum_buffer shape {tuple(src['momentum_buffer'].shape)} "
@@ -998,6 +1073,21 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                         f"!= expected {(owned,)}"
                     )
 
+    def load_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        *,
+        allow_legacy_missing_owned_weights: bool = False,
+    ) -> None:
+        # #903 [P1] #7 + #1262 [P2] #6 + #1359 [P1] #6: Validate shard ownership, cfg, and saved tensor shapes/dtypes BEFORE mutating state!
+        self.validate_state_dict(
+            state_dict,
+            allow_legacy_missing_owned_weights=allow_legacy_missing_owned_weights,
+        )
+        saved_groups = state_dict.get("param_groups", [])
+        saved_state = state_dict.get("state", {})
+        saved_owned_w = state_dict.get("owned_weights")
+
         # Preserve leaf param_group dict identities across super().load_state_dict()
         old_groups = list(self.param_groups)
         clean_sd = {"state": saved_state, "param_groups": saved_groups}
@@ -1010,21 +1100,35 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
         for group in self.param_groups:
             group.setdefault("base_lr", float(group["lr"]))
 
-        # #903 [P1] #7: Restore typed moments directly from checkpoint with copy=True
-        # (prevents BF16 param downcast of FP32 moments & prevents storage aliasing!).
-        for sg, lg in zip(saved_groups, self.param_groups, strict=True):
-            for key, p in zip(sg["params"], lg["params"], strict=True):
-                src = saved_state.get(key)
-                if not isinstance(src, dict):
-                    continue
-                st = self.state[p]
-                for name, dt in (
-                    ("momentum_buffer", self.momentum_dtype),
-                    ("second_momentum_buffer", torch.float32),
-                    ("load_scale_buf", torch.float32),
-                ):
-                    if name in src and isinstance(src[name], torch.Tensor):
-                        st[name] = src[name].to(device=p.device, dtype=dt, copy=True).contiguous()
+        # #903 [P1] #7 + #1262 [P1] #6: Restore typed moments directly from checkpoint with copy=True
+        # (prevents BF16 param downcast of FP32 moments & storage aliasing) AND restore exact owned FP32 master slices!
+        load_scaling_enabled = (self.load_damping_power > 0.0) or self.zero_count_freeze
+        with torch.no_grad():
+            for sg, lg in zip(saved_groups, self.param_groups, strict=True):
+                for key, p in zip(sg["params"], lg["params"], strict=True):
+                    if isinstance(saved_owned_w, dict) and key in saved_owned_w:
+                        start, end, owned = _expert_shard_range(
+                            int(p.shape[0]), self.shard_rank, self.shard_world_size
+                        )
+                        if owned > 0:
+                            # #1311 [P1] #1: Copy via `p[...]` under `no_grad()` so `p._version` bumps!
+                            p[start:end].copy_(saved_owned_w[key].to(device=p.device, dtype=p.dtype))
+                    src = saved_state.get(key)
+                    if not isinstance(src, dict):
+                        continue
+                    st = self.state[p]
+                    for name, dt in (
+                        ("momentum_buffer", self.momentum_dtype),
+                        ("second_momentum_buffer", torch.float32),
+                        ("load_scale_buf", torch.float32),
+                    ):
+                        if name in src and isinstance(src[name], torch.Tensor):
+                            t_restored = src[name].to(device=p.device, dtype=dt, copy=True).contiguous()
+                            # #1359 [P1] #5: When load-scaling/freeze is disabled on the live optimizer,
+                            # reset any saved `load_scale_buf` to `1.0` so dead-expert masks never leak!
+                            if name == "load_scale_buf" and not load_scaling_enabled:
+                                t_restored.fill_(1.0)
+                            st[name] = t_restored
 
         self._plans.clear()
         self.invalidate_cudagraphs()
@@ -1046,8 +1150,7 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
             E = int(p.shape[0])
             if E == 0:
                 continue
-            start = self.shard_rank * owned
-            end = start + owned
+            start, end, _ = _expert_shard_range(E, self.shard_rank, self.shard_world_size)
             transposed = m > n
             r, c = (n, m) if transposed else (m, n)
             if self.normuon_axis == "row":
@@ -1335,10 +1438,12 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                 v_mean_sl,
                 v_buf_sl,
                 scale_arg,
+                ls_sl,
                 scalars_dev,
                 pl.v_len,
                 float(self.beta2),
                 float(self.normuon_eps),
+                HAS_LOAD_SCALE=has_load,
                 BLOCK_V=block_v,
                 num_warps=4 if block_v <= 1024 else 8,
             )
@@ -1422,6 +1527,8 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
 
             for (dev_b, r_b, c_b), b_plans in shape_buckets.items():
                 total_owned = sum(pl.owned_experts for pl in b_plans)
+                if total_owned <= 0:
+                    continue
                 sc = self._get_scratch(dev_b, r_b, c_b, total_owned)
                 cap = sc.chunk_size
                 super_batches: list[list[tuple[_ExpertBankPlan, int, int]]] = []
@@ -1525,6 +1632,8 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
             assert g is not None
             g_owned = g.detach()[pl.shard_start : pl.shard_end]
             owned = pl.owned_experts
+            if owned <= 0:
+                continue
             mn = pl.m * pl.n
             sc = self._get_scratch(pl.device, pl.r, pl.c, owned)
 
@@ -1558,13 +1667,12 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                     "_expert_mom_normsq_kernel", _expert_mom_normsq_kernel
                 )
 
-                # Wave-1 Pass 1b: Normalize + Pack (+ Transpose if m > n)
-                src_u = u_sl if (nesterov or m_bf16) else m_sl
+                # Wave-1 Pass 1b: Normalize + Pack (+ Transpose if m > n) from always-prescaled `u_sl` (#1392 [P1] #4b)
                 if pl.transposed:
                     _expert_norm_pack_trans_kernel[
                         (triton.cdiv(pl.m, 64), triton.cdiv(pl.n, 64), k)
                     ](
-                        src_u,
+                        u_sl,
                         x0_sl,
                         nsq_sl,
                         pl.m,
@@ -1575,6 +1683,7 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                         OUT_BF16=out_bf16,
                         BLOCK_M=64,
                         BLOCK_N=64,
+                        U_PRESCALED=True,
                         num_warps=8,
                     )
                     _COMPILED_EXPERT_NORMUON_KERNELS.setdefault(
@@ -1582,7 +1691,7 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                     )
                 else:
                     _expert_norm_pack_contig_kernel[(triton.cdiv(mn, 1024), k)](
-                        src_u,
+                        u_sl,
                         x0_sl,
                         nsq_sl,
                         mn,
@@ -1590,6 +1699,7 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                         float(self.eps),
                         OUT_BF16=out_bf16,
                         BLOCK=1024,
+                        U_PRESCALED=True,
                         num_warps=8,
                     )
                     _COMPILED_EXPERT_NORMUON_KERNELS.setdefault(
@@ -1632,12 +1742,16 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
             self.state[p]["step"] = pl.step_count
 
             owned = pl.owned_experts
-            w_owned = p.data[pl.shard_start : pl.shard_end]
+            if owned <= 0:
+                continue
+            # #1311 [P1] #1: Slice `p` directly under `@torch.no_grad()` so `p._version` bumps on update!
+            w_owned = p[pl.shard_start : pl.shard_end]
             g_owned = p.grad.detach()[pl.shard_start : pl.shard_end]
             sc = self._get_scratch(pl.device, pl.r, pl.c, owned)
 
             inv_bc2 = 1.0 / (1.0 - (self.beta2 ** pl.step_count)) if self.normuon else 1.0
             bf16_max = float(torch.finfo(torch.bfloat16).max)
+            f32_max = float(torch.finfo(torch.float32).max)
 
             for e0 in range(0, owned, sc.chunk_size):
                 e1 = min(e0 + sc.chunk_size, owned)
@@ -1646,35 +1760,34 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                 if cs is not None:
                     g_f = _safe_scale_tensor(g_f, cs.to(device=pl.device))
 
-                m_f = pl.M_buf[e0:e1].to(torch.float32)
-                m_f.mul_(momentum).add_(g_f)
+                # #1262 [P2] #11: Compute momentum & Nesterov normalization in FP64 so near-FP32-max
+                # finite gradients (`~3.4e38`) never overflow to `inf * 0 -> NaN` before narrowing!
+                g_f64 = g_f.to(torch.float64)
+                m_f64 = pl.M_buf[e0:e1].to(torch.float64) * float(momentum) + g_f64
+                m_f32 = torch.where(torch.isfinite(m_f64), m_f64.clamp(-f32_max, f32_max), m_f64).to(torch.float32)
                 if pl.M_buf.dtype == torch.bfloat16:
-                    m_st = torch.where(torch.isfinite(m_f), m_f.clamp(-bf16_max, bf16_max), m_f)
+                    m_st = torch.where(torch.isfinite(m_f32), m_f32.clamp(-bf16_max, bf16_max), m_f32)
                     pl.M_buf[e0:e1].copy_(m_st.to(torch.bfloat16))
                 else:
-                    pl.M_buf[e0:e1].copy_(m_f)
+                    pl.M_buf[e0:e1].copy_(m_f32)
 
                 if nesterov:
-                    u_f = (
-                        g_f.add(m_f, alpha=momentum)
+                    u_f64 = (
+                        g_f64 + float(momentum) * m_f64
                         if nesterov_alpha == 1.0
-                        else g_f.mul(nesterov_alpha).add_(m_f, alpha=momentum)
+                        else g_f64 * float(nesterov_alpha) + float(momentum) * m_f64
                     )
                 else:
-                    u_f = m_f
+                    u_f64 = m_f64
 
-                if pl.transposed:
-                    u_c = u_f.mT
-                else:
-                    u_c = u_f
-
-                norms = torch.linalg.vector_norm(u_c, dim=(1, 2), keepdim=True, dtype=torch.float64)
-                inv_s = torch.where(
+                u_c64 = u_f64.mT if pl.transposed else u_f64
+                norms = torch.linalg.vector_norm(u_c64, dim=(1, 2), keepdim=True, dtype=torch.float64)
+                inv_s64 = torch.where(
                     norms > 0.0,
                     (norms * float(self._pack_safety_factor) + float(self.eps)).reciprocal(),
                     torch.zeros_like(norms),
-                ).to(torch.float32)
-                sc.X0_buf[:k].copy_((u_c * inv_s).to(sc.ns_dtype))
+                )
+                sc.X0_buf[:k].copy_((u_c64 * inv_s64).to(sc.ns_dtype))
                 u_orth = self._run_ns_chunk(sc, k)
                 u_orient = (u_orth.mT if pl.transposed else u_orth).to(torch.float32)
 
@@ -1683,7 +1796,12 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                     red_dim = 2 if pl.norm_row_wise else 1
                     v_mean = u_orient.square().mean(dim=red_dim)  # (k, v_len)
                     v_sl = pl.V_buf[e0:e1]
-                    v_sl.lerp_(v_mean, 1.0 - self.beta2)
+                    v_new = torch.lerp(v_sl, v_mean, 1.0 - self.beta2)
+                    if self._has_load_scales_active:
+                        # #1392 [P1] #4a: Preserve `V_buf` on frozen experts (`l_sc == 0.0`) so NaN never persists!
+                        l_sc_2d = pl.load_scale_buf[e0:e1].view(k, 1)
+                        v_new = torch.where(l_sc_2d > 0.0, v_new, v_sl)
+                    v_sl.copy_(v_new)
                     v_hat = v_sl * inv_bc2
                     inv_rms = v_hat.clamp_min(self.normuon_eps).rsqrt()
                     orig_sq = v_mean.sum(dim=-1, keepdim=True)
@@ -1699,8 +1817,13 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                     else:
                         u_orient = u_orient * scale_vec.unsqueeze(1)
 
-                l_sc_3d = pl.load_scale_buf[e0:e1].view(k, 1, 1)
-                eff_lr_vec = (lr * pl.scale_factor) * l_sc_3d
+                # #1359 [P1] #5: Gate `load_scale_buf` strictly on `_has_load_scales_active` (matches Triton path!)
+                if self._has_load_scales_active:
+                    l_sc_3d = pl.load_scale_buf[e0:e1].view(k, 1, 1)
+                    eff_lr_vec: float | torch.Tensor = (lr * pl.scale_factor) * l_sc_3d
+                else:
+                    l_sc_3d = None
+                    eff_lr_vec = lr * pl.scale_factor
                 w_sl = w_owned[e0:e1]
                 w_orig = w_sl if w_sl.dtype == torch.float32 else w_sl.to(torch.float32)
                 w_f = w_orig
@@ -1710,12 +1833,24 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                     else:
                         w_f = w_f * wd_factor
                 w_new = w_f - eff_lr_vec * u_orient
-                if self._has_load_scales_active:
+                if l_sc_3d is not None:
                     w_new = torch.where(l_sc_3d > 0.0, w_new, w_orig)
                 if w_sl.dtype == torch.float32:
                     w_sl.copy_(w_new)
                 else:
                     w_sl.copy_(w_new.to(w_sl.dtype))
+
+    @staticmethod
+    def _bump_param_versions(plans: list[_ExpertBankPlan]) -> None:
+        """Bump `p._version` by +1 in O(num_banks) after raw Triton / CUDA Graph writes (#1359 [P0] #4, #1392 [P0] #1).
+
+        IMPORTANT: Passing a 3D Tensor directly to `torch._C._increment_version(p)` iterates `dim=0`
+        (1,024 slices/bank -> ~9.5 ms/step!). Passing a Python list to `torch.autograd.graph.increment_version`
+        bumps each bank by +1 in ~0.001 ms/step (0-launch, CG-safe).
+        """
+        updated = [pl.param for pl in plans if pl.owned_experts > 0 and pl.param.grad is not None]
+        if updated:
+            torch.autograd.graph.increment_version(updated)
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> dict[str, float]:
@@ -1832,6 +1967,7 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                 if warm_key in self._cg_warmed:
                     if g_idx in self._cg_graphs and self._cg_keys.get(g_idx) == cur_key:
                         self._cg_graphs[g_idx].replay()
+                        self._bump_param_versions(plans)
                         continue
                     if self._cg_last_keys.get(g_idx) == cur_key and self._cg_capture_count < 8:
                         g_cap = torch.cuda.CUDAGraph()
@@ -1843,13 +1979,16 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
                         self._cg_keys[g_idx] = cur_key
                         self._cg_capture_count += 1
                         g_cap.replay()
+                        self._bump_param_versions(plans)
                         continue
 
                 self._launch_triton_group(plans, scalars_dev, momentum, nesterov, nesterov_alpha)
+                self._bump_param_versions(plans)
                 self._cg_warmed.add(warm_key)
                 self._cg_last_keys[g_idx] = cur_key
             else:
                 self._launch_triton_group(plans, scalars_dev, momentum, nesterov, nesterov_alpha)
+                self._bump_param_versions(plans)
 
         self.last_step_timings = {"expert_opt_host_ms": (time.perf_counter() - t0) * 1000.0}
         return self.last_step_timings
@@ -1863,7 +2002,10 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
     ) -> int:
         """All-gather ZeRO-1 sharded `[E_owned, m, n]` slices across ranks (defaults to `p.dtype` per bank).
 
-        Returns total elements communicated per rank. No-op when `shard_world_size == 1`.
+        #1197/#1206: NEVER overwrites the owning rank's FP32/native master slice `[shard_start:shard_end]`
+        (preserving exact FP32 master weights bit-for-bit even when `comm_dtype=torch.bfloat16`!), awaits
+        any async handle returned by `all_gather_op`, and handles uneven `E % world_size != 0` via padded
+        `max_owned` gather buffers (#1262 [P2] #1). Returns total elements communicated per rank.
         """
         if self.shard_world_size <= 1:
             return 0
@@ -1871,22 +2013,55 @@ class BatchedExpertNorMuon(torch.optim.Optimizer):
         for g_idx in range(len(self.param_groups)):
             for pl in self._get_or_build_plans(g_idx):
                 p = pl.param
+                max_owned = (pl.num_experts_total + self.shard_world_size - 1) // self.shard_world_size
+                if max_owned <= 0:
+                    continue
                 dt = p.dtype if comm_dtype is None else comm_dtype
-                send = p.data[pl.shard_start : pl.shard_end].to(dt).contiguous()
+                if pl.owned_experts == max_owned:
+                    send = p.data[pl.shard_start : pl.shard_end].to(dt).contiguous()
+                else:
+                    send = torch.zeros((max_owned, pl.m, pl.n), device=p.device, dtype=dt)
+                    if pl.owned_experts > 0:
+                        send[: pl.owned_experts].copy_(p.data[pl.shard_start : pl.shard_end].to(dt))
                 recv = torch.empty(
-                    (self.shard_world_size, pl.owned_experts, pl.m, pl.n),
+                    (self.shard_world_size, max_owned, pl.m, pl.n),
                     device=p.device,
                     dtype=dt,
                 )
                 if all_gather_op is not None:
-                    all_gather_op(recv, send)
+                    work = all_gather_op(recv, send)
+                    if work is not None and hasattr(work, "wait"):
+                        work.wait()
                 elif torch.distributed.is_available() and torch.distributed.is_initialized():
                     torch.distributed.all_gather_into_tensor(recv.view(-1), send.view(-1))
                 else:
                     raise RuntimeError("sync_sharded_experts requires distributed init or mock all_gather_op")
-                p.data.copy_(recv.view(pl.num_experts_total, pl.m, pl.n).to(p.dtype))
+                if pl.num_experts_total % self.shard_world_size == 0:
+                    recv_v = recv.view(pl.num_experts_total, pl.m, pl.n)
+                    if pl.shard_start > 0:
+                        p[: pl.shard_start].copy_(recv_v[: pl.shard_start].to(p.dtype))
+                    if pl.shard_end < pl.num_experts_total:
+                        p[pl.shard_end :].copy_(recv_v[pl.shard_end :].to(p.dtype))
+                else:
+                    for rk in range(self.shard_world_size):
+                        if rk == self.shard_rank:
+                            continue
+                        rk_start, rk_end, rk_owned = _expert_shard_range(
+                            pl.num_experts_total, rk, self.shard_world_size
+                        )
+                        if rk_owned > 0:
+                            p[rk_start:rk_end].copy_(recv[rk, :rk_owned].to(p.dtype))
                 total_elems += send.numel()
         return total_elems
+
+    @torch.no_grad()
+    def gather_full_precision_experts(
+        self,
+        *,
+        all_gather_op: Callable[[torch.Tensor, torch.Tensor], Any] | None = None,
+    ) -> int:
+        """Gather exact native-precision (`p.dtype`) expert slices across ranks before rank-0 model checkpointing (#1262 [P1] #6)."""
+        return self.sync_sharded_experts(all_gather_op=all_gather_op, comm_dtype=None)
 
     def state_bytes(self) -> int:
         """Return exact optimizer state memory in bytes (momentum + NorMuon V + scratch)."""
@@ -2007,8 +2182,23 @@ class HybridMoEVOSOptimizer:
             fn()
 
     @torch.no_grad()
-    def update_expert_load_counts(self, model: nn.Module) -> None:
-        """Forward each MoE block's `last_counts` to `BatchedExpertNorMuon` if load damping is enabled."""
+    def update_expert_load_counts(
+        self,
+        model: nn.Module,
+        *,
+        ddp_all_reduce: bool = False,
+        all_reduce_fn: Callable[[torch.Tensor], Any] | None = None,
+    ) -> None:
+        """Forward each MoE block's accumulated (and optional DDP-global) real expert counts to `BatchedExpertNorMuon`.
+
+        #1197/#1206 + #1262 [P1] #2 + #1254 [P2] #4:
+          - Reads strictly `_pending_counts` (NEVER falls back to `last_real_counts`/`last_counts`, preventing
+            stale eval-forward contamination!).
+          - Under distributed reduction (`use_dist`), ALWAYS packs a deterministic static config-sized int64
+            buffer across ALL MoE layers (zero-filling any layer whose `_pending_counts is None`) so ranks
+            never deadlock or misalign on empty/skipped microbatches, without mutating `_pending_counts`.
+          - Clones detached counts on single-rank so `last_global_real_counts` never aliases `_pending_counts`.
+        """
         if not isinstance(self.expert_opt, BatchedExpertNorMuon):
             return
         if self.expert_opt.load_damping_power <= 0.0 and not self.expert_opt.zero_count_freeze:
@@ -2016,16 +2206,104 @@ class HybridMoEVOSOptimizer:
         # #988 [P1] #1 / #990: Use `iter_moe_ffn_modules` (never `unwrap_vos_model` on blocks/MLPs!).
         from gb300_frontier_archs.moe_video.corrgdn2_moe_ffn import iter_moe_ffn_modules
 
+        use_dist = bool(
+            all_reduce_fn is not None
+            or (
+                ddp_all_reduce
+                and torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+                and torch.distributed.get_world_size() > 1
+            )
+        )
+
+        entries: list[tuple[nn.Module, nn.Module, torch.Tensor | None, tuple[int, ...], torch.device]] = []
         for _, mlp in iter_moe_ffn_modules(model):
-            counts = getattr(mlp, "last_real_counts", None)
-            if counts is None:
-                counts = getattr(mlp, "last_counts", None)
             experts = getattr(mlp, "experts", None)
-            if counts is not None and experts is not None:
-                for nm in ("w1", "w2"):
-                    p = getattr(experts, nm, None)
-                    if isinstance(p, nn.Parameter):
-                        self.expert_opt.set_expert_counts(p, counts)
+            if experts is None:
+                continue
+            w1_p = getattr(experts, "w1", None)
+            w2_p = getattr(experts, "w2", None)
+            ref_p = w1_p if isinstance(w1_p, nn.Parameter) else (w2_p if isinstance(w2_p, nn.Parameter) else None)
+            if ref_p is None:
+                continue
+            pend = getattr(mlp, "_pending_counts", None)
+            n_real_attr = getattr(mlp, "n_real", None)
+            if pend is not None:
+                counts: torch.Tensor | None = (
+                    pend[..., : int(n_real_attr)]
+                    if (n_real_attr is not None and pend.shape[-1] > int(n_real_attr))
+                    else pend
+                )
+                shape = tuple(counts.shape)
+                dev_e = counts.device
+            else:
+                counts = None
+                num_g = getattr(mlp, "groups", getattr(mlp, "num_groups", None))
+                if num_g is not None and n_real_attr is not None:
+                    shape = (int(num_g), int(n_real_attr))
+                elif n_real_attr is not None:
+                    shape = (int(n_real_attr),)
+                elif hasattr(mlp, "num_experts"):
+                    shape = (int(getattr(mlp, "num_experts")),)
+                else:
+                    shape = (int(ref_p.shape[0]),)
+                dev_e = ref_p.device
+            if use_dist or counts is not None:
+                entries.append((mlp, experts, counts, shape, dev_e))
+
+        if not entries:
+            return
+
+        resolved_counts: list[torch.Tensor | None] = [c for _, _, c, _, _ in entries]
+        if use_dist:
+            # Pack ALL layers' deterministic int64 counts per device into ONE contiguous collective (#1262 [P1] #2)!
+            by_dev: dict[torch.device, list[int]] = {}
+            for idx_e, (_, _, _, _, dev_e) in enumerate(entries):
+                by_dev.setdefault(dev_e, []).append(idx_e)
+            for dev_e, idxs in by_dev.items():
+                flats = [
+                    (
+                        entries[i][2].detach().reshape(-1).to(device=dev_e, dtype=torch.int64)
+                        if entries[i][2] is not None
+                        else torch.zeros((math.prod(entries[i][3]),), device=dev_e, dtype=torch.int64)
+                    )
+                    for i in idxs
+                ]
+                packed = torch.cat(flats, dim=0).contiguous()
+                if all_reduce_fn is not None:
+                    work = all_reduce_fn(packed)
+                    if work is not None and hasattr(work, "wait"):
+                        work.wait()
+                else:
+                    torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
+                off = 0
+                for i, fl in zip(idxs, flats):
+                    n_el = fl.numel()
+                    g_c = packed[off : off + n_el].view(entries[i][3]).clone()
+                    resolved_counts[i] = g_c
+                    entries[i][0].last_global_real_counts = g_c  # type: ignore[attr-defined]
+                    off += n_el
+
+        for (mlp, experts, _, _, _), counts_use in zip(entries, resolved_counts):
+            if counts_use is None:
+                continue
+            if not use_dist:
+                mlp.last_global_real_counts = counts_use.detach().clone()  # type: ignore[attr-defined]
+            for nm in ("w1", "w2"):
+                p = getattr(experts, nm, None)
+                if isinstance(p, nn.Parameter):
+                    self.expert_opt.set_expert_counts(p, counts_use)
+
+    @torch.no_grad()
+    def gather_full_precision_experts(
+        self,
+        *,
+        all_gather_op: Callable[[torch.Tensor, torch.Tensor], Any] | None = None,
+    ) -> int:
+        """Gather exact full-precision sharded expert slices across ranks before rank-0 model checkpointing (#1262 [P1] #6)."""
+        if isinstance(self.expert_opt, BatchedExpertNorMuon) and self.expert_opt.shard_world_size > 1:
+            return self.expert_opt.gather_full_precision_experts(all_gather_op=all_gather_op)
+        return 0
 
     def step(
         self,
@@ -2151,12 +2429,43 @@ class HybridMoEVOSOptimizer:
             "expert_opt_mode": self.expert_opt_mode,
         }
 
-    def load_state_dict(self, state: dict[str, Any]) -> None:
+    def load_state_dict(
+        self,
+        state: dict[str, Any],
+        *,
+        allow_legacy_missing_owned_weights: bool = False,
+    ) -> None:
         saved_mode = state.get("expert_opt_mode")
         if saved_mode is not None and str(saved_mode) != self.expert_opt_mode:
             raise ValueError(
                 f"Checkpoint expert_opt_mode={saved_mode!r} does not match optimizer {self.expert_opt_mode!r}"
             )
+        # #1262 [P2] #6 + #1392 [P1] #5b: Validate `expert_opt` state (and reject missing/None `expert_opt`
+        # on sharded `world > 1`!) BEFORE mutating `base_opt` so rejected checkpoints NEVER partially load!
+        exp_sd = state.get("expert_opt")
+        if self.expert_opt is not None:
+            sh_world = int(getattr(self.expert_opt, "shard_world_size", 1))
+            if sh_world > 1 and not isinstance(exp_sd, dict):
+                raise ValueError(
+                    "Refusing to load HybridMoEVOSOptimizer checkpoint with missing/non-dict 'expert_opt' "
+                    f"into sharded expert optimizer (shard_world_size={sh_world})"
+                )
+        if self.expert_opt is not None and exp_sd is not None:
+            val_fn = getattr(self.expert_opt, "validate_state_dict", None)
+            if callable(val_fn):
+                try:
+                    val_fn(exp_sd, allow_legacy_missing_owned_weights=allow_legacy_missing_owned_weights)
+                except TypeError:
+                    val_fn(exp_sd)
+            elif isinstance(exp_sd, dict) and "param_groups" in exp_sd:
+                saved_eg = exp_sd["param_groups"]
+                if not isinstance(saved_eg, list) or len(saved_eg) != len(self.expert_opt.param_groups):
+                    raise ValueError(
+                        f"Checkpoint expert_opt param_groups count mismatch vs live {len(self.expert_opt.param_groups)}"
+                    )
+                for sg_e, lg_e in zip(saved_eg, self.expert_opt.param_groups, strict=True):
+                    if not isinstance(sg_e, dict) or len(sg_e.get("params", ())) != len(lg_e["params"]):
+                        raise ValueError("Checkpoint expert_opt param count mismatch within parameter group")
         # #903 [P1] #5: Snapshot leaf param_group dict objects before loading so wrapper/scheduler refs stay live!
         leaves = self._collect_leaf_optimizers()
         saved_leaf_groups = {id(leaf): list(leaf.param_groups) for leaf in leaves}
@@ -2174,8 +2483,13 @@ class HybridMoEVOSOptimizer:
                 elif hasattr(self.aux_opt, "sub_optimizers") and isinstance(aux_sd, dict):
                     for s, sd_i in zip(self.aux_opt.sub_optimizers, aux_sd.get("sub_optimizers", [])):
                         s.load_state_dict(sd_i)
-        if self.expert_opt is not None and state.get("expert_opt") is not None:
-            self.expert_opt.load_state_dict(state["expert_opt"])
+        if self.expert_opt is not None and exp_sd is not None:
+            if isinstance(self.expert_opt, BatchedExpertNorMuon):
+                self.expert_opt.load_state_dict(
+                    exp_sd, allow_legacy_missing_owned_weights=allow_legacy_missing_owned_weights
+                )
+            else:
+                self.expert_opt.load_state_dict(exp_sd)
 
         for leaf in leaves:
             old_groups = saved_leaf_groups[id(leaf)]
@@ -2185,6 +2499,18 @@ class HybridMoEVOSOptimizer:
                         original.clear()
                         original.update(restored)
                 leaf.param_groups[:] = old_groups
+
+
+def _is_bool_like(val: Any) -> bool:
+    """Return True for Python `bool`, `numpy.bool_`/bool arrays, and `torch.bool` tensors (#1359 [P2])."""
+    if isinstance(val, bool):
+        return True
+    if isinstance(val, torch.Tensor) and val.dtype == torch.bool:
+        return True
+    dt = getattr(val, "dtype", None)
+    if dt is not None and getattr(dt, "kind", None) == "b":
+        return True
+    return False
 
 
 def create_moe_vos_optimizer(
@@ -2200,6 +2526,7 @@ def create_moe_vos_optimizer(
     embed_weight_decay: float = 0.020,
     router_lr: float | None = None,
     router_wd: float = 0.0,
+    router_eps: float | None = None,
     expert_adamw_lr: float | None = None,
     expert_adamw_wd: float | None = None,
     aux_conv_lr: float = 1.0e-3,
@@ -2222,6 +2549,20 @@ def create_moe_vos_optimizer(
     extra_kwargs: dict[str, Any] | None = None,
 ) -> HybridMoEVOSOptimizer:
     """Build zero-confound `hyb_norokls_normuon_v3` + explicit MoE router + expert bank optimizer."""
+    # #1262 [P2] #5 + #1312 [P2] + #1359 [P2]: Eagerly validate `router_lr` & `router_eps` even on dense `V0` (0 router params)!
+    if router_lr is not None:
+        if _is_bool_like(router_lr):
+            raise ValueError(f"router_lr must be a finite float >= 0, got bool {router_lr!r}")
+        r_lr_chk = float(router_lr)
+        if not (math.isfinite(r_lr_chk) and r_lr_chk >= 0.0):
+            raise ValueError(f"router_lr must be finite and >= 0, got {router_lr!r}")
+    if router_eps is not None:
+        if _is_bool_like(router_eps):
+            raise ValueError(f"router_eps must be a positive finite float, got bool {router_eps!r}")
+        r_eps_chk = float(router_eps)
+        if not (math.isfinite(r_eps_chk) and r_eps_chk > 0.0):
+            raise ValueError(f"router_eps must be positive and finite, got {router_eps!r}")
+
     from second_opt.train import OPTIMIZER_REGISTRY, discover_external_optimizers
 
     discover_external_optimizers()
@@ -2263,7 +2604,7 @@ def create_moe_vos_optimizer(
     if moe_part.moe_router_params:
         r_lr = float(aux_lr if router_lr is None else router_lr)
         r_wd = float(0.0 if router_wd is None else router_wd)
-        router_group = {
+        router_group: dict[str, Any] = {
             "params": [p for _, p in moe_part.moe_router_params],
             "lr": r_lr,
             "base_lr": r_lr,
@@ -2271,6 +2612,11 @@ def create_moe_vos_optimizer(
             "group_name": "aux_moe_router",
             "is_aux": True,
         }
+        if router_eps is not None:
+            r_eps = float(router_eps)
+            if not (math.isfinite(r_eps) and r_eps > 0.0):
+                raise ValueError(f"router_eps must be positive and finite, got {router_eps!r}")
+            router_group["eps"] = r_eps
         # Attach directly onto underlying CautiousAdamW / AdamW inside `aux_opt` (`_CompositeAuxOptimizer` or Optimizer)
         target_aux = base_opt.aux_opt
         adam_sub = getattr(target_aux, "aux_adam_opt", getattr(target_aux, "adam_opt", None))
