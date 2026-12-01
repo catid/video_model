@@ -24,6 +24,7 @@ import numpy as np
 from PIL import Image
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from src.data.tar_vos_reader import load_tar_clip_rgb_and_masks
 from src.data.vos_dataset import (
@@ -37,6 +38,7 @@ from src.optim.streaming_vos_eval import (
     HFlipTTAStreamingModel,
     NativeVideo,
     evaluate_streaming_videos,
+    pad_to_mult16_hw,
     write_json_atomic,
 )
 
@@ -114,6 +116,7 @@ class DistillVOSStreamingAdapter:
         max_short_side: Optional[int] = 480,
         max_long_side: Optional[int] = 960,
         use_static_filter_cache: bool = True,
+        eval_pad16: bool = False,
     ) -> None:
         if not bool(getattr(model, "supports_streaming", False)) or not hasattr(model, "streaming_step"):
             raise TypeError(f"{type(model).__name__} does not support causal streaming (streaming_step)")
@@ -124,6 +127,7 @@ class DistillVOSStreamingAdapter:
         self.infer_hw = infer_hw
         self.max_short_side = max_short_side
         self.max_long_side = max_long_side
+        self.eval_pad16 = bool(eval_pad16)
         if use_static_filter_cache:
             fn = getattr(self.model, "enable_static_filter_cache", None)
             if callable(fn):
@@ -144,18 +148,30 @@ class DistillVOSStreamingAdapter:
         if callable(clear_fn):
             clear_fn()  # per-resolution FFT filter cache (eval clears after every video)
         in_h, in_w = resolve_infer_hw(height, width, self.infer_hw, self.max_short_side, self.max_long_side)
+        if self.eval_pad16:
+            run_h, run_w, pad_h, pad_w = pad_to_mult16_hw(in_h, in_w)
+        else:
+            run_h, run_w, pad_h, pad_w = in_h, in_w, 0, 0
         k = max(int(num_objects), 1)
         state_dtype = self.amp_dtype if self.use_amp else torch.float32
         eager, _ = self._ctx()
         with eager:
             ms = self.model.init_streaming_state(
-                batch_size=1, num_objects=k, height=in_h, width=in_w, device=self.device, dtype=state_dtype
+                batch_size=1, num_objects=k, height=run_h, width=run_w, device=self.device, dtype=state_dtype
             )
-        return {"model_state": ms, "in_hw": (in_h, in_w), "orig_hw": (height, width), "k": k}
+        return {
+            "model_state": ms,
+            "in_hw": (in_h, in_w),
+            "run_hw": (run_h, run_w),
+            "pad_hw": (pad_h, pad_w),
+            "orig_hw": (height, width),
+            "k": k,
+        }
 
     @torch.no_grad()
     def step_frame(self, rgb: Any, prompt_masks: Optional[np.ndarray], prompt_slots: Sequence[int], state: Dict[str, Any]):
         in_h, in_w = state["in_hw"]
+        pad_h, pad_w = state.get("pad_hw", (0, 0))
         k = int(state["k"])
         img = rgb if isinstance(rgb, Image.Image) else Image.fromarray(np.asarray(rgb, dtype=np.uint8), mode="RGB")
         rgb_in = img.resize((in_w, in_h), Image.BILINEAR) if img.size != (in_w, in_h) else img
@@ -167,7 +183,12 @@ class DistillVOSStreamingAdapter:
                 raise ValueError("prompt_slots given without prompt_masks")
             hp[0, int(s)] = True
             pm[0, int(s)] = torch.from_numpy(prompt_to_input(prompt_masks[int(s)], (in_h, in_w)))
-        pm = pm.to(self.device).contiguous()
+        pm = pm.to(self.device)
+        if pad_h > 0 or pad_w > 0:
+            frame = F.pad(frame, (0, pad_w, 0, pad_h), mode="constant", value=0.0)
+            pm = F.pad(pm, (0, pad_w, 0, pad_h), mode="constant", value=0.0)
+        frame = frame.contiguous()
+        pm = pm.contiguous()
         hp = hp.to(self.device)
         vo = torch.ones((1, k), dtype=torch.bool, device=self.device)
         eager, amp = self._ctx()
@@ -175,6 +196,8 @@ class DistillVOSStreamingAdapter:
             logits_t, _, new_state = self.model.streaming_step(
                 frame=frame, prompt_mask=pm, has_prompt=hp, state=state["model_state"], valid_objects=vo
             )
+        if pad_h > 0 or pad_w > 0:
+            logits_t = logits_t[..., :in_h, :in_w]
         state = dict(state)
         state["model_state"] = new_state
         return logits_t[0], state
@@ -259,6 +282,7 @@ def _cli(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--datasets", nargs="+", default=None, help=f"keys from {sorted(DATASET_PRESETS)} or subsets {sorted(SUBSETS)}")
     p.add_argument("--all-5ds", action="store_true")
     p.add_argument("--tta-hflip", action="store_true")
+    p.add_argument("--eval-pad16", action="store_true", help="Opt-in M-PAD16-1 right/bottom mult-of-16 pad & crop")
     p.add_argument("--max-videos", type=int, default=None)
     p.add_argument("--max-short-side", type=int, default=480)
     p.add_argument("--max-long-side", type=int, default=960)
@@ -272,10 +296,22 @@ def _cli(argv: Optional[Sequence[str]] = None) -> int:
         raise SystemExit("pass --all-5ds and/or --datasets")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, info = load_ensemble_member(EnsembleMemberSpec(ckpt_path=args.ckpt), device, fft_backend=args.fft_backend)
-    base = DistillVOSStreamingAdapter(model, device, max_short_side=args.max_short_side, max_long_side=args.max_long_side)
+    base = DistillVOSStreamingAdapter(
+        model,
+        device,
+        max_short_side=args.max_short_side,
+        max_long_side=args.max_long_side,
+        eval_pad16=bool(args.eval_pad16),
+    )
     runner = HFlipTTAStreamingModel(base) if args.tta_hflip else base
     sync = (lambda: torch.cuda.synchronize(device)) if device.type == "cuda" else None
-    results: Dict[str, Any] = {"schema": "streaming_vos_eval_v1", "member": info, "tta_hflip": bool(args.tta_hflip), "results": {}}
+    results: Dict[str, Any] = {
+        "schema": "streaming_vos_eval_v1",
+        "member": info,
+        "tta_hflip": bool(args.tta_hflip),
+        "eval_pad16": bool(args.eval_pad16),
+        "results": {},
+    }
     for key in keys:
         if key in SUBSETS:
             base_key, min_frames = SUBSETS[key]

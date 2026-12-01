@@ -28,6 +28,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .sdpa_utils import maybe_enable_blackwell_cudnn_sdpa
+
 from nvSubquadratic.nvsubquadratic.lazy_config import LazyConfig, instantiate
 from nvSubquadratic.nvsubquadratic.modules.ckconv_nd import CKConvND, _grid_is_single_per_axis
 from nvSubquadratic.nvsubquadratic.modules.film import KernelFiLMGenerator, RegisterPooling
@@ -618,7 +620,10 @@ class CausalSTHyena2D1DBlock(nn.Module):
         assert self.film_cond_norm is not None and self.film_spatial_weight is not None
         sp_mean = x_2d.float().mean(dim=(1, 2)) * self.film_spatial_weight.float()
         if self.film_reg_pool is not None and regs_2d is not None:
-            reg_vec = self.film_reg_pool(regs_2d.float())
+            # Keep RegisterPooling einsum in FP32 under bf16 autocast (W25-AMP-6)
+            with torch.amp.autocast(device_type=regs_2d.device.type, enabled=False):
+                reg_dt = self.film_reg_pool.logits.dtype
+                reg_vec = self.film_reg_pool(regs_2d.to(dtype=reg_dt)).float()
             cond = sp_mean + reg_vec
         else:
             cond = sp_mean
@@ -628,6 +633,7 @@ class CausalSTHyena2D1DBlock(nn.Module):
         self,
         x: torch.Tensor,
         regs: Optional[torch.Tensor] = None,
+        return_delta: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward on video clip `x: [B, T, H, W, C]` (and optional `regs: [B, T, R, C]`)."""
         b, t, h, w, c = x.shape
@@ -640,7 +646,8 @@ class CausalSTHyena2D1DBlock(nn.Module):
             s_out = self.spatial_hyena(self.norm_s(x_2d), conditioning=cond).reshape(b, t, h, w, c)
         else:
             s_out = self.spatial_hyena(self.norm_s(x_2d)).reshape(b, t, h, w, c)
-        x = x + self._drop_path(s_out * self.ls_s)
+        d_s = self._drop_path(s_out * self.ls_s)
+        x = x + d_s
 
         # 2. Causal 1D-T Temporal Hyena (single fused call for spatial + register tokens:
         # 100% token-independent along N, halves SIREN/mask evals, and prevents AOTAutograd
@@ -651,28 +658,32 @@ class CausalSTHyena2D1DBlock(nn.Module):
             tr_out = self.temporal_hyena.forward_clip(tr_in)
             t_out = tr_out[:, :, : h * w].reshape(b, t, h, w, c)
             rt_out = tr_out[:, :, h * w :]
-            x = x + self._drop_path(t_out * self.ls_t)
+            d_t = self._drop_path(t_out * self.ls_t)
+            x = x + d_t
             regs = regs + self._drop_path(rt_out * self.ls_t)
         else:
             t_out = self.temporal_hyena.forward_clip(t_in).reshape(b, t, h, w, c)
-            x = x + self._drop_path(t_out * self.ls_t)
+            d_t = self._drop_path(t_out * self.ls_t)
+            x = x + d_t
 
         # 3. Per-frame MLP + GRN
         m_out = self._mlp_frame_2d(x.reshape(b * t, h, w, c)).reshape(b, t, h, w, c)
-        x = x + self._drop_path(m_out * self.ls_mlp)
+        d_m = self._drop_path(m_out * self.ls_mlp)
+        out_x = (d_s + d_t + d_m) if return_delta else (x + d_m)
 
         if regs is not None:
             r_cnt = regs.shape[2]
             rm_out = self._mlp_regs(regs.reshape(b * t, r_cnt, c)).reshape(b, t, r_cnt, c)
             regs = regs + self._drop_path(rm_out * self.ls_mlp)
 
-        return x, regs
+        return out_x, regs
 
     def forward_step(
         self,
         x_frame: torch.Tensor,
         state: STHyenaBlockState,
         regs_frame: Optional[torch.Tensor] = None,
+        return_delta: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], STHyenaBlockState]:
         """Causal single-frame step on `x_frame: [B, H, W, C]` (and optional `regs_frame: [B, R, C]`)."""
         b, h, w, c = x_frame.shape
@@ -683,13 +694,15 @@ class CausalSTHyena2D1DBlock(nn.Module):
             s_out = self.spatial_hyena(self.norm_s(x_frame), conditioning=cond)
         else:
             s_out = self.spatial_hyena(self.norm_s(x_frame))
-        x = x_frame + s_out * self.ls_s
+        d_s = s_out * self.ls_s
+        x = x_frame + d_s
 
         # 2. Causal 1D-T Temporal Hyena
         t_out, next_grid_st = self.temporal_hyena.forward_step(
             self.norm_t(x).reshape(b, h * w, c), state.grid_t_state
         )
-        x = x + t_out.reshape(b, h, w, c) * self.ls_t
+        d_t = t_out.reshape(b, h, w, c) * self.ls_t
+        x = x + d_t
 
         next_reg_st = state.reg_t_state
         regs = regs_frame
@@ -699,11 +712,12 @@ class CausalSTHyena2D1DBlock(nn.Module):
             regs = regs + rt_out * self.ls_t
 
         # 3. Per-frame MLP + GRN
-        x = x + self._mlp_frame_2d(x) * self.ls_mlp
+        d_m = self._mlp_frame_2d(x) * self.ls_mlp
+        out_x = (d_s + d_t + d_m) if return_delta else (x + d_m)
         if regs is not None:
             regs = regs + self._mlp_regs(regs) * self.ls_mlp
 
-        return x, regs, STHyenaBlockState(grid_t_state=next_grid_st, reg_t_state=next_reg_st)
+        return out_x, regs, STHyenaBlockState(grid_t_state=next_grid_st, reg_t_state=next_reg_st)
 
 
 # ---------------------------------------------------------------------------
@@ -740,10 +754,19 @@ def _rotate_half_3axis(x: torch.Tensor, d_t: int, d_y: int, d_x: int) -> torch.T
     )
 
 
-def _axis_angles(pos: torch.Tensor, dim: int, base: float) -> torch.Tensor:
-    """Compute [L, dim] split-half RoPE angles matching nvSubquadratic ViT-5 convention."""
+def _axis_angles(pos: torch.Tensor, dim: int, base: float, orthogonal: bool = False) -> torch.Tensor:
+    """Compute `[L, dim]` RoPE angles.
+
+    - `orthogonal=False` (legacy default): `repeat_interleave(2)` — preserves 0.00e+00 bitwise
+      compatibility with all Wave 1–24 trained checkpoints.
+    - `orthogonal=True` (`128M-P1-01` fix): `cat([angles, angles], dim=-1)` matching split-half
+      `_rotate_half_{3,2}axis` so every rotation matrix is strictly orthogonal (`||R(p)x|| == ||x||`)
+      and satisfies exact relative-position invariance `R(p1)^T R(p2) == R(p2 - p1)`.
+    """
     theta = 1.0 / (base ** (torch.arange(0, dim, 2, device=pos.device, dtype=torch.float32) / float(dim)))
     angles = pos[:, None] * theta[None, :]  # [L, dim // 2]
+    if orthogonal:
+        return torch.cat([angles, angles], dim=-1)  # [L, dim]
     return angles.repeat_interleave(2, dim=-1)  # [L, dim]
 
 
@@ -757,18 +780,27 @@ def get_shared_block_causal_window_mask(
     n_k_frame: int,
     window_t: int,
     device: torch.device,
+    dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Return a shared `[1, 1, T*N_q, T*N_k]` block-causal mask cached lazily across all layers.
 
-    Avoids duplicating multi-GB mask buffers per attention block while remaining a static
-    constant GPU buffer across fixed-shape training iterations (CUDA-graph & torch.compile safe).
+    When `dtype` is a floating-point dtype (`bf16`/`fp16`/`fp32`), caches a pre-converted contiguous
+    additive bias (`0.0 / -inf`) shared across all attention blocks so PyTorch SDPA skips per-block
+    `convert_boolean_attn_mask` allocations and autograd saved-tensor duplication.
     """
-    key = (int(t_len), int(n_q_frame), int(n_k_frame), int(window_t), device)
+    if device.type == "cuda" and not torch.compiler.is_compiling():
+        maybe_enable_blackwell_cudnn_sdpa(device)
+    use_add = dtype is not None and dtype != torch.bool
+    key = (
+        ("add", int(t_len), int(n_q_frame), int(n_k_frame), int(window_t), device, dtype)
+        if use_add
+        else (int(t_len), int(n_q_frame), int(n_k_frame), int(window_t), device)
+    )
     mask = _BLOCK_CAUSAL_MASK_CACHE.get(key)
     if mask is None:
         if len(_BLOCK_CAUSAL_MASK_CACHE) >= _MAX_MASK_CACHE_ENTRIES:
             _BLOCK_CAUSAL_MASK_CACHE.clear()
-        mask = build_block_causal_window_mask(t_len, n_q_frame, n_k_frame, window_t, device)
+        mask = build_block_causal_window_mask(t_len, n_q_frame, n_k_frame, window_t, device, dtype=dtype)
         _BLOCK_CAUSAL_MASK_CACHE[key] = mask
     return mask
 
@@ -788,17 +820,19 @@ def _get_shared_spatial_rope_angles(
     rope_base: float = 10000.0,
     num_registers: int = 0,
     reg_rope_base: float = 100.0,
+    rope_orthogonal: bool = False,
 ) -> torch.Tensor:
     """Cached `[H*W + R, d_y + d_x]` spatial RoPE angle table shared across all layers."""
-    key = (h, w, d_y, d_x, device, spatial_stride, spatial_offset, rope_base, num_registers, reg_rope_base)
+    orth = bool(rope_orthogonal)
+    key = (h, w, d_y, d_x, device, spatial_stride, spatial_offset, rope_base, num_registers, reg_rope_base, orth)
     ang_yx = _SPATIAL_ROPE_ANGLES_CACHE.get(key)
     if ang_yx is not None:
         return ang_yx
 
     pos_y = torch.arange(h, device=device, dtype=torch.float32) * spatial_stride + spatial_offset
     pos_x = torch.arange(w, device=device, dtype=torch.float32) * spatial_stride + spatial_offset
-    ang_y = _axis_angles(pos_y, d_y, rope_base)
-    ang_x = _axis_angles(pos_x, d_x, rope_base)
+    ang_y = _axis_angles(pos_y, d_y, rope_base, orthogonal=orth)
+    ang_x = _axis_angles(pos_x, d_x, rope_base, orthogonal=orth)
     ang_yx_patch = torch.cat(
         [
             ang_y[:, None, :].expand(h, w, d_y),
@@ -812,8 +846,8 @@ def _get_shared_spatial_rope_angles(
         if reg_side * reg_side != num_registers:
             raise ValueError(f"num_registers must be a perfect square (e.g. 4), got {num_registers}")
         r_pos = torch.arange(reg_side, device=device, dtype=torch.float32)
-        r_ang_y = _axis_angles(r_pos, d_y, reg_rope_base)
-        r_ang_x = _axis_angles(r_pos, d_x, reg_rope_base)
+        r_ang_y = _axis_angles(r_pos, d_y, reg_rope_base, orthogonal=orth)
+        r_ang_x = _axis_angles(r_pos, d_x, reg_rope_base, orthogonal=orth)
         ang_yx_reg = torch.cat(
             [
                 r_ang_y[:, None, :].expand(reg_side, reg_side, d_y),
@@ -843,17 +877,20 @@ def build_3d_rope_cos_sin(
     rope_base: float = 10000.0,
     num_registers: int = 0,
     reg_rope_base: float = 100.0,
+    rope_orthogonal: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Build `[T * (H*W + R), head_dim]` cos/sin tables for 3D Factorized Split-Half RoPE."""
     d_t, d_y, d_x = _split_3d_rope_dims(head_dim)
     t_pos = t_positions.to(device=device, dtype=torch.float32)
     t_len = t_pos.shape[0]
+    orth = bool(rope_orthogonal)
 
-    ang_t = _axis_angles(t_pos, d_t, rope_base)  # [T, d_t]
+    ang_t = _axis_angles(t_pos, d_t, rope_base, orthogonal=orth)  # [T, d_t]
     ang_yx = _get_shared_spatial_rope_angles(
         h=h, w=w, d_y=d_y, d_x=d_x, device=device,
         spatial_stride=spatial_stride, spatial_offset=spatial_offset,
         rope_base=rope_base, num_registers=num_registers, reg_rope_base=reg_rope_base,
+        rope_orthogonal=orth,
     )
     n_f = ang_yx.shape[0]
     ang_full = torch.cat(
@@ -873,12 +910,17 @@ def build_block_causal_window_mask(
     n_k_frame: int,
     window_t: int,
     device: torch.device,
+    dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    """Build `[1, 1, T*N_q, T*N_k]` bool mask where frame `tq` attends to `max(0, tq-W+1) <= tk <= tq`."""
+    """Build `[1, 1, T*N_q, T*N_k]` bool (or additive `0.0/-inf` float) mask where `max(0, tq-W+1) <= tk <= tq`."""
     tq = torch.arange(t_len, device=device)
     tk = torch.arange(t_len, device=device)
     diff = tq[:, None] - tk[None, :]  # [T, T]
     frame_ok = (diff >= 0) & (diff < window_t)  # [T, T] bool
+    if dtype is not None and dtype != torch.bool:
+        frame_bias = torch.zeros((t_len, t_len), dtype=dtype, device=device).masked_fill(~frame_ok, float("-inf"))
+        mask = frame_bias[:, None, :, None].expand(t_len, n_q_frame, t_len, n_k_frame)
+        return mask.reshape(1, 1, t_len * n_q_frame, t_len * n_k_frame).contiguous()
     mask = frame_ok[:, None, :, None].expand(t_len, n_q_frame, t_len, n_k_frame)
     return mask.reshape(1, 1, t_len * n_q_frame, t_len * n_k_frame)
 
@@ -922,6 +964,7 @@ class CausalSTAttentionBlock(nn.Module):
         drop_path: float = 0.0,
         use_value_residual: bool = False,
         use_swiglu: bool = False,
+        rope_orthogonal: bool = False,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -935,6 +978,7 @@ class CausalSTAttentionBlock(nn.Module):
         self.num_registers = int(num_registers)
         self.rope_base = float(rope_base)
         self.reg_rope_base = float(reg_rope_base)
+        self.rope_orthogonal = bool(rope_orthogonal)
         self.drop_path_prob = float(drop_path)
         self.ref_thw = (int(ref_thw[0]), int(ref_thw[1]), int(ref_thw[2]))
         self.use_value_residual = bool(use_value_residual)
@@ -993,6 +1037,7 @@ class CausalSTAttentionBlock(nn.Module):
         q_cos, q_sin = build_3d_rope_cos_sin(
             t_pos, rh, rw, self.head_dim, torch.device("cpu"), torch.float32,
             rope_base=self.rope_base, num_registers=self.num_registers, reg_rope_base=self.reg_rope_base,
+            rope_orthogonal=self.rope_orthogonal,
         )
         self.register_buffer("_ref_q_cos", q_cos, persistent=False)
         self.register_buffer("_ref_q_sin", q_sin, persistent=False)
@@ -1007,12 +1052,19 @@ class CausalSTAttentionBlock(nn.Module):
                 rope_base=self.rope_base,
                 num_registers=self.num_registers,
                 reg_rope_base=self.reg_rope_base,
+                rope_orthogonal=self.rope_orthogonal,
             )
             self.register_buffer("_ref_k_cos", k_cos, persistent=False)
             self.register_buffer("_ref_k_sin", k_sin, persistent=False)
         else:
             self.register_buffer("_ref_k_cos", q_cos, persistent=False)
             self.register_buffer("_ref_k_sin", q_sin, persistent=False)
+
+    def _apply(self, fn: Any, recurse: bool = True):
+        res = super()._apply(fn, recurse=recurse)
+        if self.proj.weight.is_cuda:
+            maybe_enable_blackwell_cudnn_sdpa(self.proj.weight.device)
+        return res
 
     def _drop_path(self, x: torch.Tensor) -> torch.Tensor:
         if self.drop_path_prob == 0.0 or not self.training:
@@ -1054,7 +1106,11 @@ class CausalSTAttentionBlock(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         n_q_f = h * w + self.num_registers
         n_k_f = hk * wk + self.num_registers
-        mask = None if t <= 1 else get_shared_block_causal_window_mask(t, n_q_f, n_k_f, self.window_t, device)
+        mask = (
+            None
+            if t <= 1
+            else get_shared_block_causal_window_mask(t, n_q_f, n_k_f, self.window_t, device, dtype=dtype)
+        )
 
         if (t, h, w) == self.ref_thw:
             return self._ref_q_cos, self._ref_q_sin, self._ref_k_cos, self._ref_k_sin, mask
@@ -1063,6 +1119,7 @@ class CausalSTAttentionBlock(nn.Module):
         q_cos, q_sin = build_3d_rope_cos_sin(
             t_pos, h, w, self.head_dim, device, dtype,
             rope_base=self.rope_base, num_registers=self.num_registers, reg_rope_base=self.reg_rope_base,
+            rope_orthogonal=self.rope_orthogonal,
         )
         if self.kv_stride > 1:
             k_cos, k_sin = build_3d_rope_cos_sin(
@@ -1072,6 +1129,7 @@ class CausalSTAttentionBlock(nn.Module):
                 rope_base=self.rope_base,
                 num_registers=self.num_registers,
                 reg_rope_base=self.reg_rope_base,
+                rope_orthogonal=self.rope_orthogonal,
             )
         else:
             k_cos, k_sin = q_cos, q_sin
@@ -1111,6 +1169,7 @@ class CausalSTAttentionBlock(nn.Module):
         regs: Optional[torch.Tensor] = None,
         v_res: Optional[torch.Tensor] = None,
         return_v: bool = False,
+        return_delta: bool = False,
     ) -> Tuple[Any, ...]:
         """Forward on video clip `x: [B, T, H, W, C]` (and optional `regs: [B, T, R, C]`)."""
         b, t, h, w, c = x.shape
@@ -1164,21 +1223,24 @@ class CausalSTAttentionBlock(nn.Module):
         if regs is not None:
             attn_x = attn_out[:, :, :n_hw].reshape(b, t, h, w, c)
             attn_r = attn_out[:, :, n_hw:]
-            x = x + self._drop_path(attn_x * self.ls1)
+            d_a = self._drop_path(attn_x * self.ls1)
+            x = x + d_a
             regs = regs + self._drop_path(attn_r * self.ls1)
         else:
-            x = x + self._drop_path(attn_out.reshape(b, t, h, w, c) * self.ls1)
+            d_a = self._drop_path(attn_out.reshape(b, t, h, w, c) * self.ls1)
+            x = x + d_a
 
         m_out = self._mlp_per_frame(x.reshape(b * t, h, w, c)).reshape(b, t, h, w, c)
-        x = x + self._drop_path(m_out * self.ls2)
+        d_m = self._drop_path(m_out * self.ls2)
+        out_x = (d_a + d_m) if return_delta else (x + d_m)
 
         if regs is not None:
             rm_out = self._mlp_per_frame(regs.reshape(b * t, r_cnt, c)).reshape(b, t, r_cnt, c)
             regs = regs + self._drop_path(rm_out * self.ls2)
 
         if return_v:
-            return x, regs, v
-        return x, regs
+            return out_x, regs, v
+        return out_x, regs
 
     def forward_step(
         self,
@@ -1187,6 +1249,7 @@ class CausalSTAttentionBlock(nn.Module):
         regs_frame: Optional[torch.Tensor] = None,
         v_res: Optional[torch.Tensor] = None,
         return_v: bool = False,
+        return_delta: bool = False,
     ) -> Tuple[Any, ...]:
         """Causal single-frame step `[B, H, W, C]` with rolling post-RoPE KV cache (attn_mask=None!)."""
         b, h, w, c = x_frame.shape
@@ -1224,6 +1287,7 @@ class CausalSTAttentionBlock(nn.Module):
         q_cos, q_sin = build_3d_rope_cos_sin(
             t_pos, h, w, self.head_dim, x_frame.device, q.dtype,
             rope_base=self.rope_base, num_registers=self.num_registers, reg_rope_base=self.reg_rope_base,
+            rope_orthogonal=self.rope_orthogonal,
         )
         if self.kv_stride > 1:
             k_cos, k_sin = build_3d_rope_cos_sin(
@@ -1233,6 +1297,7 @@ class CausalSTAttentionBlock(nn.Module):
                 rope_base=self.rope_base,
                 num_registers=self.num_registers,
                 reg_rope_base=self.reg_rope_base,
+                rope_orthogonal=self.rope_orthogonal,
             )
         else:
             k_cos, k_sin = q_cos, q_sin
@@ -1265,13 +1330,16 @@ class CausalSTAttentionBlock(nn.Module):
         attn_out = self.proj(attn_out.transpose(1, 2).reshape(b, n_f, c))
 
         if regs_frame is not None:
-            x = x_frame + attn_out[:, :n_hw].reshape(b, h, w, c) * self.ls1
+            d_a = attn_out[:, :n_hw].reshape(b, h, w, c) * self.ls1
+            x = x_frame + d_a
             regs = regs_frame + attn_out[:, n_hw:] * self.ls1
         else:
-            x = x_frame + attn_out.reshape(b, h, w, c) * self.ls1
+            d_a = attn_out.reshape(b, h, w, c) * self.ls1
+            x = x_frame + d_a
             regs = None
 
-        x = x + self._mlp_per_frame(x) * self.ls2
+        d_m = self._mlp_per_frame(x) * self.ls2
+        x = (d_a + d_m) if return_delta else (x + d_m)
         if regs is not None:
             regs = regs + self._mlp_per_frame(regs) * self.ls2
 
@@ -1608,6 +1676,7 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         layer_scale_init: float = 1e-4,
         drop_path: float = 0.0,
         use_swiglu: bool = False,
+        rope_orthogonal: bool = False,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -1622,6 +1691,7 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         self.ref_hw = (int(ref_hw[0]), int(ref_hw[1]))
         self.gate_rank = max(4, min(int(gate_rank), self.dim))
         self.rope_base = float(rope_base)
+        self.rope_orthogonal = bool(rope_orthogonal)
         self.drop_path_prob = float(drop_path)
         self.use_swiglu = bool(use_swiglu)
 
@@ -1634,6 +1704,7 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
             device=torch.device("cpu"),
             rope_base=self.rope_base,
             num_registers=0,
+            rope_orthogonal=self.rope_orthogonal,
         )
         self.register_buffer("_ref_cos", ref_ang.cos(), persistent=False)
         self.register_buffer("_ref_sin", ref_ang.sin(), persistent=False)
@@ -1717,6 +1788,7 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
                 device=x.device,
                 rope_base=self.rope_base,
                 num_registers=0,
+                rope_orthogonal=self.rope_orthogonal,
             )  # [N, head_dim] FP32
             cos_2d = ang_yx.cos().to(dtype=x.dtype)
             sin_2d = ang_yx.sin().to(dtype=x.dtype)
@@ -1769,6 +1841,7 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         self,
         x: torch.Tensor,
         regs: Optional[torch.Tensor] = None,
+        return_delta: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Strictly causal video clip forward `x: [B, T, H, W, C]`, optional `regs: [B, T, R, C]`."""
         b, t, h, w, c = x.shape
@@ -1832,10 +1905,12 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         o_sp = self.head_norm(o_mem + skip_s * v)
         o_flat = o_sp.permute(0, 1, 3, 2, 4).reshape(b, t, h, w, c).contiguous()
         g_out = self.wo(o_flat).to(dtype=orig_dtype)
-        x = x + self._drop_path(g_out * self.ls1)
+        d_g = self._drop_path(g_out * self.ls1)
+        x = x + d_g
 
         m_out = self._mlp_per_frame(x.reshape(b * t, h, w, c)).reshape(b, t, h, w, c).to(dtype=orig_dtype)
-        x = x + self._drop_path(m_out * self.ls2)
+        d_m = self._drop_path(m_out * self.ls2)
+        out_x = (d_g + d_m) if return_delta else (x + d_m)
 
         # Optional register query-only readout from infinite-horizon S_all (0 extra params/state!)
         if regs is not None:
@@ -1860,13 +1935,14 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
             rm_out = self._mlp_regs(regs.reshape(b * t, r_cnt, c)).reshape(b, t, r_cnt, c).to(dtype=r_orig_dtype)
             regs = regs + self._drop_path(rm_out * self.ls2)
 
-        return x, regs
+        return out_x, regs
 
     def forward_step(
         self,
         x_frame: torch.Tensor,
         state: CausalGDN2State,
         regs_frame: Optional[torch.Tensor] = None,
+        return_delta: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], CausalGDN2State]:
         """Causal single-frame step `[B, H, W, C]` + optional `regs_frame: [B, R, C]` with `O(1)` state `S`."""
         b, h, w, c = x_frame.shape
@@ -1925,8 +2001,10 @@ class CausalSTGatedDeltaNetBlock(nn.Module):
         skip_s = self.d_skip.to(dtype=st_dtype).view(1, nh, 1, 1)
         o_sp = self.head_norm(o_mem + skip_s * v)
         o_flat = o_sp.permute(0, 2, 1, 3).reshape(b, h, w, c).contiguous()
-        x = x_frame + self.wo(o_flat).to(dtype=orig_dtype) * self.ls1
-        x = x + self._mlp_per_frame(x).to(dtype=orig_dtype) * self.ls2
+        d_g = self.wo(o_flat).to(dtype=orig_dtype) * self.ls1
+        x = x_frame + d_g
+        d_m = self._mlp_per_frame(x).to(dtype=orig_dtype) * self.ls2
+        x = (d_g + d_m) if return_delta else (x + d_m)
 
         if regs_frame is not None:
             r_cnt = regs_frame.shape[1]
@@ -1963,28 +2041,50 @@ def get_shared_asym_kv_causal_mask(
     n_k_pool: int,
     window_t: int,
     device: torch.device,
+    dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
-    """Return shared boolean causal mask `[1, 1, T*n_q_f, n_k_0 + (T-1)*n_k_pool]` for Prompt-Pinned AsymKV.
+    """Return shared causal mask `[1, 1, T*n_q_f, n_k_0 + (T-1)*n_k_pool]` for Prompt-Pinned AsymKV.
 
+    When `dtype` is a floating-point dtype (`bf16`/`fp16`/`fp32`), caches a pre-converted contiguous
+    additive bias (`0.0 / -inf`) shared across all `A_asym` blocks so SDPA avoids 8x per-step
+    `convert_boolean_attn_mask` allocations and duplicate autograd saved tensors (`-288 to -564 MB` VRAM).
     Stored inside `_BLOCK_CAUSAL_MASK_CACHE` so `_prewarm_stage2_caches` & `_preserve_training_caches`
     automatically manage it with zero extra hooks.
     """
-    key = ("asym", int(t), int(n_q_f), int(n_k_0), int(n_k_pool), int(window_t), device)
+    if device.type == "cuda" and not torch.compiler.is_compiling():
+        maybe_enable_blackwell_cudnn_sdpa(device)
+    use_add = dtype is not None and dtype != torch.bool
+    key = (
+        ("asym_add", int(t), int(n_q_f), int(n_k_0), int(n_k_pool), int(window_t), device, dtype)
+        if use_add
+        else ("asym", int(t), int(n_q_f), int(n_k_0), int(n_k_pool), int(window_t), device)
+    )
     cached = _BLOCK_CAUSAL_MASK_CACHE.get(key)
     if cached is not None:
         return cached
 
     l_q = t * n_q_f
     l_kv = n_k_0 + max(t - 1, 0) * n_k_pool
-    mask = torch.zeros((l_q, l_kv), dtype=torch.bool, device=device)
-    mask[:, :n_k_0] = True  # Permanent Frame-0 anchor always visible
-    for qt in range(1, t):
-        q0 = qt * n_q_f
-        q1 = q0 + n_q_f
-        ks_start = max(1, qt - window_t + 2)
-        k0 = n_k_0 + (ks_start - 1) * n_k_pool
-        k1 = n_k_0 + qt * n_k_pool
-        mask[q0:q1, k0:k1] = True
+    if use_add:
+        mask = torch.full((l_q, l_kv), float("-inf"), dtype=dtype, device=device)
+        mask[:, :n_k_0] = 0.0  # Permanent Frame-0 anchor always visible
+        for qt in range(1, t):
+            q0 = qt * n_q_f
+            q1 = q0 + n_q_f
+            ks_start = max(1, qt - window_t + 2)
+            k0 = n_k_0 + (ks_start - 1) * n_k_pool
+            k1 = n_k_0 + qt * n_k_pool
+            mask[q0:q1, k0:k1] = 0.0
+    else:
+        mask = torch.zeros((l_q, l_kv), dtype=torch.bool, device=device)
+        mask[:, :n_k_0] = True  # Permanent Frame-0 anchor always visible
+        for qt in range(1, t):
+            q0 = qt * n_q_f
+            q1 = q0 + n_q_f
+            ks_start = max(1, qt - window_t + 2)
+            k0 = n_k_0 + (ks_start - 1) * n_k_pool
+            k1 = n_k_0 + qt * n_k_pool
+            mask[q0:q1, k0:k1] = True
 
     mask = mask.view(1, 1, l_q, l_kv).contiguous()
     if len(_BLOCK_CAUSAL_MASK_CACHE) >= _MAX_MASK_CACHE_ENTRIES:
@@ -2027,6 +2127,7 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         layer_scale_init: float = 1e-4,
         drop_path: float = 0.0,
         use_swiglu: bool = False,
+        rope_orthogonal: bool = False,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -2039,14 +2140,7 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         self.dim = int(dim)
         self.num_heads = int(num_heads)
         self.head_dim = self.dim // self.num_heads
-        if self.head_dim % 4 != 0 or self.head_dim < 8:
-            raise ValueError(f"head_dim must be divisible by 4 >= 8, got {self.head_dim}")
-
-        d_t = max(2, (self.head_dim // 4 // 2) * 2)
-        rem = self.head_dim - d_t
-        d_y = (rem // 2 // 2) * 2
-        d_x = rem - d_y
-        self.d_t, self.d_y, self.d_x = d_t, d_y, d_x
+        self.d_t, self.d_y, self.d_x = _split_3d_rope_dims(self.head_dim)
 
         self.ref_thw = (int(ref_thw[0]), int(ref_thw[1]), int(ref_thw[2]))
         self.window_t = int(window_t)
@@ -2054,6 +2148,7 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         self.num_registers = int(num_registers)
         self.rope_base = float(rope_base)
         self.reg_rope_base = float(reg_rope_base)
+        self.rope_orthogonal = bool(rope_orthogonal)
         self.drop_path_prob = float(drop_path)
         self.use_swiglu = bool(use_swiglu)
 
@@ -2090,6 +2185,12 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         self.register_buffer("_ref_k_cos", k_cos, persistent=False)
         self.register_buffer("_ref_k_sin", k_sin, persistent=False)
 
+    def _apply(self, fn: Any, recurse: bool = True):
+        res = super()._apply(fn, recurse=recurse)
+        if self.proj.weight.is_cuda:
+            maybe_enable_blackwell_cudnn_sdpa(self.proj.weight.device)
+        return res
+
     def _drop_path(self, x: torch.Tensor) -> torch.Tensor:
         if self.drop_path_prob == 0.0 or not self.training:
             return x
@@ -2117,6 +2218,7 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         q_cos, q_sin = build_3d_rope_cos_sin(
             t_all, h, w, self.head_dim, device, dtype,
             rope_base=self.rope_base, num_registers=r_cnt, reg_rope_base=self.reg_rope_base,
+            rope_orthogonal=self.rope_orthogonal,
         )
         n_q_f = h * w + r_cnt
         k0_cos = q_cos[:n_q_f]
@@ -2134,6 +2236,7 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
             rope_base=self.rope_base,
             num_registers=r_cnt,
             reg_rope_base=self.reg_rope_base,
+            rope_orthogonal=self.rope_orthogonal,
         )
         k_cos = torch.cat([k0_cos, kt_cos], dim=0).contiguous()
         k_sin = torch.cat([k0_sin, kt_sin], dim=0).contiguous()
@@ -2189,6 +2292,7 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         self,
         x: torch.Tensor,
         regs: Optional[torch.Tensor] = None,
+        return_delta: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         b, t, h, w, c = x.shape
         n_hw = h * w
@@ -2235,7 +2339,9 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         mask = (
             None
             if t <= 1
-            else get_shared_asym_kv_causal_mask(t, n_f, n_f, n_k_pool, self.window_t, x.device)
+            else get_shared_asym_kv_causal_mask(
+                t, n_f, n_f, n_k_pool, self.window_t, x.device, dtype=q.dtype
+            )
         )
         attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         attn_out = attn_out.transpose(1, 2).reshape(b, t, n_f, c).contiguous()
@@ -2245,25 +2351,29 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
             r_orig_dtype = regs.dtype
             attn_x = attn_out[:, :, :n_hw].reshape(b, t, h, w, c)
             attn_r = attn_out[:, :, n_hw:].to(dtype=r_orig_dtype)
-            x = x + self._drop_path(attn_x * self.ls1)
+            d_a = self._drop_path(attn_x * self.ls1)
+            x = x + d_a
             regs = regs + self._drop_path(attn_r * self.ls1)
         else:
-            x = x + self._drop_path(attn_out.reshape(b, t, h, w, c) * self.ls1)
+            d_a = self._drop_path(attn_out.reshape(b, t, h, w, c) * self.ls1)
+            x = x + d_a
 
         m_out = self._mlp_per_frame(x.reshape(b * t, h, w, c)).reshape(b, t, h, w, c).to(dtype=orig_dtype)
-        x = x + self._drop_path(m_out * self.ls2)
+        d_m = self._drop_path(m_out * self.ls2)
+        out_x = (d_a + d_m) if return_delta else (x + d_m)
 
         if regs is not None:
             rm_out = self._mlp_per_frame(regs.reshape(b * t, r_cnt, c)).reshape(b, t, r_cnt, c).to(dtype=regs.dtype)
             regs = regs + self._drop_path(rm_out * self.ls2)
 
-        return x, regs
+        return out_x, regs
 
     def forward_step(
         self,
         x_frame: torch.Tensor,
         state: CausalAsymKVState,
         regs_frame: Optional[torch.Tensor] = None,
+        return_delta: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], CausalAsymKVState]:
         b, h, w, c = x_frame.shape
         n_hw = h * w
@@ -2290,6 +2400,7 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
         q_cos, q_sin = build_3d_rope_cos_sin(
             t_pos, h, w, self.head_dim, x_frame.device, q.dtype,
             rope_base=self.rope_base, num_registers=r_cnt, reg_rope_base=self.reg_rope_base,
+            rope_orthogonal=self.rope_orthogonal,
         )
         q = self._apply_rope(q, q_cos, q_sin).transpose(1, 2).to(dtype=st_dtype).contiguous()
 
@@ -2320,6 +2431,7 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
                 rope_base=self.rope_base,
                 num_registers=r_cnt,
                 reg_rope_base=self.reg_rope_base,
+                rope_orthogonal=self.rope_orthogonal,
             )
             k_cur = self._apply_rope(kt, k_cos, k_sin).transpose(1, 2).to(dtype=st_dtype).contiguous()
             v_cur = vt.transpose(1, 2).to(dtype=st_dtype).contiguous()
@@ -2373,13 +2485,16 @@ class CausalSTAsymKVAttentionBlock(nn.Module):
 
         if regs_frame is not None:
             r_orig_dtype = regs_frame.dtype
-            x = x_frame + attn_out[:, :n_hw].reshape(b, h, w, c) * self.ls1
+            d_a = attn_out[:, :n_hw].reshape(b, h, w, c) * self.ls1
+            x = x_frame + d_a
             regs_out = regs_frame + attn_out[:, n_hw:].to(dtype=r_orig_dtype) * self.ls1
         else:
-            x = x_frame + attn_out.reshape(b, h, w, c) * self.ls1
+            d_a = attn_out.reshape(b, h, w, c) * self.ls1
+            x = x_frame + d_a
             regs_out = None
 
-        x = x + self._mlp_per_frame(x).to(dtype=orig_dtype) * self.ls2
+        d_m = self._mlp_per_frame(x).to(dtype=orig_dtype) * self.ls2
+        x = (d_a + d_m) if return_delta else (x + d_m)
         if regs_out is not None:
             regs_out = regs_out + self._mlp_per_frame(regs_out).to(dtype=regs_out.dtype) * self.ls2
 

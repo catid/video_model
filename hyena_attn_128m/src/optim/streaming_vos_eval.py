@@ -134,6 +134,13 @@ class HFlipTTAStreamingModel:
             return torch.cat([torch.zeros_like(x[:1]), x], dim=0)
         return x
 
+    @staticmethod
+    def _rgb_hw(rgb: Any) -> Tuple[int, int]:
+        if hasattr(rgb, "height") and hasattr(rgb, "width") and not isinstance(rgb, np.ndarray):
+            return (int(rgb.height), int(rgb.width))
+        arr = np.asarray(rgb)
+        return (int(arr.shape[0]), int(arr.shape[1]))
+
     def step_frame(self, rgb, prompt_masks, prompt_slots, state):
         s_a, s_b = state
         a, s_a = self.base.step_frame(rgb, prompt_masks, prompt_slots, s_a)
@@ -141,8 +148,102 @@ class HFlipTTAStreamingModel:
         b, s_b = self.base.step_frame(self._flip_rgb(rgb), pm_flip, prompt_slots, s_b)
         a = self._to_logits_with_bg(a).float()
         b = torch.flip(self._to_logits_with_bg(b).float(), dims=(-1,))
+        # `128M-P1-09` fix: resize logits to native resolution BEFORE softmax so H-flip TTA
+        # matches single-pass raw decoding and `eval_utils.decode_hflip_tta_streaming` bit-for-bit.
+        oh, ow = self._rgb_hw(rgb)
+        if (int(a.shape[-2]), int(a.shape[-1])) != (oh, ow):
+            a = F.interpolate(a.unsqueeze(0), size=(oh, ow), mode="bilinear", align_corners=False)[0]
+        if (int(b.shape[-2]), int(b.shape[-1])) != (oh, ow):
+            b = F.interpolate(b.unsqueeze(0), size=(oh, ow), mode="bilinear", align_corners=False)[0]
         p = 0.5 * (F.softmax(a, dim=0) + F.softmax(b, dim=0))
         return p, (s_a, s_b)
+
+
+def pad_to_mult16_hw(height: int, width: int) -> Tuple[int, int, int, int]:
+    """Return `(run_h, run_w, pad_h, pad_w)` right/bottom-padding `(height, width)` to mult-of-16 (`M-PAD16-1`)."""
+    h, w = int(height), int(width)
+    pad_h = (16 - (h % 16)) % 16
+    pad_w = (16 - (w % 16)) % 16
+    return h + pad_h, w + pad_w, pad_h, pad_w
+
+
+class Pad16StreamingModel:
+    """Opt-in ``M-PAD16-1`` right/bottom mult-of-16 padding wrapper for native-resolution ``StreamingVOSModel``s.
+
+    Right/bottom-pads RGB inputs with ImageNet-mean `(124, 116, 104)` (~`0.0` normalized) and binary
+    prompt masks with `False` to `(ceil(H/16)*16, ceil(W/16)*16)` before calling `base.step_frame`, then
+    crops returned logits/probs back to the unpadded region (exact `[:H, :W]` at native resolution or
+    proportional crop if `base` internally resizes).
+
+    Note (`W25-CARBON-D1` / `W25-DISTILL-1`):
+    - Must be placed INSIDE `HFlipTTAStreamingModel` (`HFlipTTAStreamingModel(Pad16StreamingModel(base))`),
+      never outside, so horizontal flip happens BEFORE right-padding.
+    - Adapters with built-in `eval_pad16` (e.g. `DistillVOSStreamingAdapter`) must use `eval_pad16=True`
+      directly so padding runs AFTER `infer_hw` resizing.
+    """
+
+    def __init__(self, base: StreamingVOSModel) -> None:
+        if isinstance(base, HFlipTTAStreamingModel):
+            raise ValueError(
+                "Pad16StreamingModel must wrap the base model INSIDE HFlipTTAStreamingModel "
+                "(use HFlipTTAStreamingModel(Pad16StreamingModel(base))) so H-flip happens before right-padding."
+            )
+        if hasattr(base, "eval_pad16"):
+            raise ValueError(
+                f"{type(base).__name__} supports native `eval_pad16=True` after infer_hw resizing; "
+                "pass `eval_pad16=True` directly instead of wrapping with Pad16StreamingModel."
+            )
+        self.base = base
+        self.output_kind = base.output_kind
+
+    def init_state(self, num_objects: int, height: int, width: int) -> Any:
+        run_h, run_w, pad_h, pad_w = pad_to_mult16_hw(height, width)
+        return {
+            "base": self.base.init_state(num_objects, run_h, run_w),
+            "orig_hw": (int(height), int(width)),
+            "run_hw": (run_h, run_w),
+            "pad_hw": (pad_h, pad_w),
+        }
+
+    def step_frame(self, rgb, prompt_masks, prompt_slots, state):
+        orig_h, orig_w = state["orig_hw"]
+        run_h, run_w = state["run_hw"]
+        pad_h, pad_w = state["pad_hw"]
+        if pad_h > 0 or pad_w > 0:
+            arr = np.asarray(rgb, dtype=np.uint8)
+            rgb_in: Any = np.empty((run_h, run_w, arr.shape[2]), dtype=np.uint8)
+            if arr.shape[2] == 3:
+                rgb_in[..., 0] = 124
+                rgb_in[..., 1] = 116
+                rgb_in[..., 2] = 104
+            else:
+                rgb_in.fill(0)
+            rgb_in[:orig_h, :orig_w] = arr
+            pm_in = (
+                None
+                if prompt_masks is None
+                else np.pad(
+                    np.asarray(prompt_masks, dtype=bool),
+                    ((0, 0), (0, pad_h), (0, pad_w)),
+                    mode="constant",
+                    constant_values=False,
+                )
+            )
+        else:
+            rgb_in = rgb
+            pm_in = prompt_masks
+        out, base_st = self.base.step_frame(rgb_in, pm_in, prompt_slots, state["base"])
+        if pad_h > 0 or pad_w > 0:
+            oh_out, ow_out = int(out.shape[-2]), int(out.shape[-1])
+            if (oh_out, ow_out) == (run_h, run_w):
+                out = out[..., :orig_h, :orig_w]
+            elif (oh_out, ow_out) != (orig_h, orig_w):
+                crop_h = max(1, min(oh_out, int(round(float(oh_out) * float(orig_h) / float(run_h)))))
+                crop_w = max(1, min(ow_out, int(round(float(ow_out) * float(orig_w) / float(run_w)))))
+                out = out[..., :crop_h, :crop_w]
+        new_st = dict(state)
+        new_st["base"] = base_st
+        return out, new_st
 
 
 # ----------------------------------------------------------------------------------------------
@@ -250,22 +351,35 @@ def compute_extended_object_metrics(
         start_t = first + 1
         if start_t >= end_t:
             continue
-        gt_bin = gt_masks[start_t:end_t] == o
+        gt_slice = gt_masks[start_t:end_t]
+        gt_bin = gt_slice == o
+        valid_pix = gt_slice != 255
         pred_bin = pred_masks[start_t:end_t] == o
         jf = per_frame_jf(gt_bin, pred_bin, fns, bound_th=bound_th)
         present = gt_bin.reshape(gt_bin.shape[0], -1).any(axis=1)
-        pred_area = pred_bin.reshape(pred_bin.shape[0], -1).sum(axis=1).astype(np.float64) / max(hw, 1.0)
+        # `W23-EVAL-1` fix: exclude `gt == 255` void/ignore pixels from absent-frame FP area
+        pred_bin_valid = pred_bin & valid_pix
+        valid_area = valid_pix.reshape(valid_pix.shape[0], -1).sum(axis=1).astype(np.float64)
+        pred_area = (
+            pred_bin_valid.reshape(pred_bin_valid.shape[0], -1).sum(axis=1).astype(np.float64)
+            / np.maximum(valid_area, 1.0)
+        )
         ages = np.arange(start_t, end_t, dtype=np.int64) - first
         # absent -> present transitions (the object was present on its prompt frame by construction)
         prev_present = np.concatenate([[True], present[:-1]])
         events = np.nonzero(present & ~prev_present)[0]
         reappear: Dict[str, List[float]] = {f"JF_reappear@{n}": [] for n in reappear_windows}
+        t_lim = int(jf.shape[0])
         for e in events.tolist():
+            # `W23-EVAL-1` fix: restrict reappearance window to contiguous present frames from `e`
+            # so subsequent absent frames (DAVIS empty/empty == 1.0) never inflate reacquisition scores.
+            tail_abs = np.nonzero(~present[e:])[0]
+            run_end = e + int(tail_abs[0]) if tail_abs.size > 0 else t_lim
             for n in reappear_windows:
-                seg = jf[e : min(e + int(n), jf.shape[0])]
+                seg = jf[e : min(e + int(n), run_end)]
                 if seg.size:
                     reappear[f"JF_reappear@{n}"].append(float(seg.mean()))
-        absent = ~present
+        absent = (~present) & (valid_area > 0)
         n_absent = int(absent.sum())
         n_absent_fp = int((absent & (pred_area >= float(absent_area_frac))).sum())
         bins: Dict[str, Optional[float]] = {}

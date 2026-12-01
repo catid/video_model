@@ -102,6 +102,7 @@ class VideoHybridPyramidBackbone(nn.Module):
         mlp_ratio: float = 4.0,
         use_swiglu: bool = False,
         use_hyena_qk_norm: bool = False,
+        rope_orthogonal: bool = False,
     ) -> None:
         super().__init__()
         if len(dims) != 4 or len(num_heads) != 4 or len(stage_patterns) != 4:
@@ -113,6 +114,7 @@ class VideoHybridPyramidBackbone(nn.Module):
         self.stage_patterns = tuple(tuple(p) for p in stage_patterns)
         self.window_t = int(window_t)
         self.grad_checkpointing = bool(grad_checkpointing)
+        self.rope_orthogonal = bool(rope_orthogonal)
         self.is_causal = all(tok != "H_3d" for pat in self.stage_patterns for tok in pat)
 
         # 4x4 spatial stem (per-frame Conv2d + RMSNorm(use_quack=False))
@@ -167,6 +169,7 @@ class VideoHybridPyramidBackbone(nn.Module):
                             mlp_ratio=mlp_ratio,
                             drop_path=dp,
                             use_swiglu=use_swiglu,
+                            rope_orthogonal=self.rope_orthogonal,
                         )
                     )
                 elif tok == "A_st":
@@ -181,6 +184,7 @@ class VideoHybridPyramidBackbone(nn.Module):
                             mlp_ratio=mlp_ratio,
                             drop_path=dp,
                             use_swiglu=use_swiglu,
+                            rope_orthogonal=self.rope_orthogonal,
                         )
                     )
                 elif tok == "H_3d":
@@ -306,6 +310,7 @@ class VideoViT5IsotropicBackbone(nn.Module):
         block_pattern: Sequence[str] = ("H_st", "A_st"),
         mlp_ratio: float = 4.0,
         tap_indices: Optional[Sequence[int]] = None,
+        rope_orthogonal: bool = False,
     ) -> None:
         super().__init__()
         pattern = tuple(str(tok) for tok in block_pattern)
@@ -325,6 +330,7 @@ class VideoViT5IsotropicBackbone(nn.Module):
         self.grad_checkpointing = bool(grad_checkpointing)
         self.block_pattern = pattern
         self.mlp_ratio = float(mlp_ratio)
+        self.rope_orthogonal = bool(rope_orthogonal)
 
         if tap_indices is not None:
             taps = tuple(int(idx) for idx in tap_indices)
@@ -386,6 +392,7 @@ class VideoViT5IsotropicBackbone(nn.Module):
                         num_registers=self.num_registers,
                         mlp_ratio=self.mlp_ratio,
                         drop_path=dpr[i],
+                        rope_orthogonal=self.rope_orthogonal,
                     )
                 )
             else:
@@ -532,6 +539,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
         asym_kv_stride: int = 2,
         stage8_pattern: Optional[Sequence[str]] = None,
         stage8_num_heads: Optional[int] = None,
+        rope_orthogonal: bool = False,
     ) -> None:
         super().__init__()
         pattern = tuple(str(tok) for tok in block_pattern)
@@ -566,6 +574,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
         self.grad_checkpointing = bool(grad_checkpointing)
         self.use_resformer = bool(use_resformer)
         self.film_pattern_indices = tuple(int(i) for i in film_pattern_indices)
+        self.rope_orthogonal = bool(rope_orthogonal)
 
         if stem_type == "hyena":
             # Clean 4x4 spatial patchify stem feeding native s4/s8 spatio-temporal HyenaND stages
@@ -649,6 +658,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
                         mlp_ratio=stem_mlp_ratio,
                         drop_path=dpr[d4 + idx8],
                         use_swiglu=use_swiglu,
+                        rope_orthogonal=self.rope_orthogonal,
                     )
                 )
             else:
@@ -707,6 +717,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
                         mlp_ratio=mlp_ratio,
                         drop_path=dp,
                         use_swiglu=use_swiglu,
+                        rope_orthogonal=self.rope_orthogonal,
                     )
                 )
             elif tok == "A_asym":
@@ -721,6 +732,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
                         mlp_ratio=mlp_ratio,
                         drop_path=dp,
                         use_swiglu=use_swiglu,
+                        rope_orthogonal=self.rope_orthogonal,
                     )
                 )
             elif tok == "A_st":
@@ -739,6 +751,7 @@ class VideoViT5ConvStemBackbone(nn.Module):
                         drop_path=dp,
                         use_value_residual=use_vres_blk,
                         use_swiglu=use_swiglu,
+                        rope_orthogonal=self.rope_orthogonal,
                     )
                 )
             else:

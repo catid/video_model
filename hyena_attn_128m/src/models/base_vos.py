@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import dataclasses
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
+
+from .mem_policy import DEFAULT_EVAL_MEM_MIN_GAP, normalize_eval_mem_min_gap, normalize_eval_mem_policy
 
 NEG_INF_LOGIT = -1e4
 
@@ -393,6 +396,43 @@ class BaseDistillVOS(nn.Module):
         if prop is not None and hasattr(prop, "train_fifo_size"):
             prop.train_fifo_size = max(int(train_fifo_size), 0)
 
+    @property
+    def eval_mem_policy(self) -> str:
+        """Current opt-in eval-only FIFO eviction policy (`'fifo'` default = exact `0.00e+00` legacy)."""
+        prop = getattr(self, "propagator", None)
+        return str(getattr(prop, "eval_mem_policy", "fifo"))
+
+    def set_eval_mem_policy(
+        self,
+        eval_mem_policy: str = "fifo",
+        min_gap: int = DEFAULT_EVAL_MEM_MIN_GAP,
+    ) -> None:
+        """Set opt-in eval-only FIFO eviction policy (`'fifo'|'spread'|'quality'|'recent_fifo'`)."""
+        pol = normalize_eval_mem_policy(eval_mem_policy)
+        gap = normalize_eval_mem_min_gap(min_gap)
+        prop = getattr(self, "propagator", None)
+        if prop is not None and hasattr(prop, "set_eval_mem_policy"):
+            prop.set_eval_mem_policy(pol, min_gap=gap)
+        elif pol != "fifo":
+            raise NotImplementedError(
+                f"{self.arch_name} propagator ({type(prop).__name__}) does not support eval_mem_policy={pol!r}"
+            )
+
+    @contextmanager
+    def _eval_mem_policy_scope(self, eval_mem_policy: Optional[str]) -> Iterator[None]:
+        if eval_mem_policy is None:
+            yield
+            return
+        prop = getattr(self, "propagator", None)
+        prev_pol = str(getattr(prop, "eval_mem_policy", "fifo"))
+        prev_gap = int(getattr(prop, "eval_mem_min_gap", DEFAULT_EVAL_MEM_MIN_GAP))
+        self.set_eval_mem_policy(eval_mem_policy, min_gap=prev_gap)
+        try:
+            yield
+        finally:
+            if prop is not None and hasattr(prop, "set_eval_mem_policy"):
+                prop.set_eval_mem_policy(prev_pol, min_gap=prev_gap)
+
     @torch.no_grad()
     def predict_video(
         self,
@@ -401,40 +441,42 @@ class BaseDistillVOS(nn.Module):
         has_prompt: torch.Tensor,
         valid_objects: Optional[torch.Tensor] = None,
         window_size: int = 8,
+        eval_mem_policy: Optional[str] = None,
     ) -> torch.Tensor:
         """Predict full-video multi-class logits [B, T, K+1, H, W] for arbitrary video length T."""
-        b, t, _, h, w = frames.shape
-        k = prompt_masks.shape[2]
-        if self.supports_streaming:
-            state_dtype = (
-                torch.get_autocast_dtype("cuda")
-                if (frames.is_cuda and torch.is_autocast_enabled("cuda"))
-                else frames.dtype
-            )
-            state = self.init_streaming_state(
-                batch_size=b,
-                num_objects=k,
-                height=h,
-                width=w,
-                device=frames.device,
-                dtype=state_dtype,
-            )
-            logits_list = []
-            for idx in range(t):
-                logits_t, _, state = self.streaming_step(
-                    frame=frames[:, idx],
-                    prompt_mask=prompt_masks[:, idx],
-                    has_prompt=has_prompt[:, idx],
-                    state=state,
-                    valid_objects=valid_objects,
+        with self._eval_mem_policy_scope(eval_mem_policy):
+            b, t, _, h, w = frames.shape
+            k = prompt_masks.shape[2]
+            if self.supports_streaming:
+                state_dtype = (
+                    torch.get_autocast_dtype("cuda")
+                    if (frames.is_cuda and torch.is_autocast_enabled("cuda"))
+                    else frames.dtype
                 )
-                logits_list.append(logits_t)
-            return torch.stack(logits_list, dim=1)
-        return self.forward_clip(
-            frames=frames,
-            prompt_masks=prompt_masks,
-            has_prompt=has_prompt,
-            valid_objects=valid_objects,
-            return_aux=False,
-            return_features=False,
-        )["logits"]
+                state = self.init_streaming_state(
+                    batch_size=b,
+                    num_objects=k,
+                    height=h,
+                    width=w,
+                    device=frames.device,
+                    dtype=state_dtype,
+                )
+                logits_list = []
+                for idx in range(t):
+                    logits_t, _, state = self.streaming_step(
+                        frame=frames[:, idx],
+                        prompt_mask=prompt_masks[:, idx],
+                        has_prompt=has_prompt[:, idx],
+                        state=state,
+                        valid_objects=valid_objects,
+                    )
+                    logits_list.append(logits_t)
+                return torch.stack(logits_list, dim=1)
+            return self.forward_clip(
+                frames=frames,
+                prompt_masks=prompt_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                return_aux=False,
+                return_features=False,
+            )["logits"]

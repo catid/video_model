@@ -603,12 +603,12 @@ def test_decode_multiscale_tta_streaming_parity_and_averaging() -> None:
     flips = [False, True, False, True]
     occ_custom = torch.randn(t_len, kp1 - 1)
 
-    # Full-tensor reference
+    # Full-tensor reference (`128M-P1-09` fix: resize logits to `orig_hw` BEFORE softmax)
     p_ref = torch.zeros((t_len, kp1, orig_hw[0], orig_hw[1]), dtype=torch.float32)
     for z, is_f in zip(passes, flips):
         z_u = torch.flip(z, dims=(-1,)) if is_f else z
-        p = F.softmax(z_u.float(), dim=1)
-        p_up = F.interpolate(p, size=orig_hw, mode="bilinear", align_corners=False)
+        z_up = F.interpolate(z_u.float(), size=orig_hw, mode="bilinear", align_corners=False)
+        p_up = F.softmax(z_up, dim=1)
         p_ref = p_ref + p_up / len(passes)
     ref_slots_raw = p_ref.argmax(dim=1).to(dtype=torch.uint8).numpy()
 
@@ -617,11 +617,12 @@ def test_decode_multiscale_tta_streaming_parity_and_averaging() -> None:
     )
     np.testing.assert_array_equal(got_slots_raw, ref_slots_raw)
 
-    # With HMM-Bayes + heuristic presence logits
-    log_p_ref = torch.log(p_ref.clamp_min(1e-7))
+    # With HMM-Bayes + heuristic presence logits (W25-CARBON-D3 eps=1e-30 + W25-DISTILL-3 area-scaled top-k)
+    log_p_ref = torch.log(p_ref.clamp_min(1e-30))
     z_ref = log_p_ref - log_p_ref[:, :1]
+    eff_topk_17 = max(1, min(orig_hw[0] * orig_hw[1], int(round(16.0 * (orig_hw[0] * orig_hw[1]) / (32.0 * 48.0)))))
     z_hmm_heur, _ = apply_hmm_bayes_to_multiobj_logits(
-        z_ref, object_first_frames=[0, 1], stay_prob=0.80, gamma=0.50, thresh=0.50, presence_topk=16
+        z_ref, object_first_frames=[0, 1], stay_prob=0.80, gamma=0.50, thresh=0.50, presence_topk=eff_topk_17
     )
     ref_slots_heur = z_hmm_heur.argmax(dim=1).to(dtype=torch.uint8).numpy()
     got_slots_heur = decode_multiscale_tta_streaming(

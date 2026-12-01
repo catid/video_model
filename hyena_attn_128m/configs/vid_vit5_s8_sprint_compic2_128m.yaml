@@ -1,0 +1,37 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_vit5_s8_sprint_compic2_128m (~129.02M params)
+# Wave-25 Arch #45 `CompIC2` over `vid_vit5_s8_sprint_s8corr_128m` (+58,614 params, +0 B extra carry state):
+#   1. Zero-bmm O(K) high-res s4 & s8 competitor FG prototype similarity & margin (`sim_comp_4/8, comp_margin_4/8`)
+#      + pre-softmax coarse collision margin (`coarse_comp_margin_4`) + overlap conflict map (`overlap_4`);
+#   2. Zero-state permanent t=0 anchor & DiscMF leave-one-out verification (`corr_2d`, `disc_2d`) routed directly
+#      into s=4 Pass-2;
+#   3. Pre-Pass-2 anchor-verified presence gate (`vis_pre_mlp` + strictly non-negative monotone straight-through
+#      `comp_occ_eff in [0, 6]`) + IC2-style uncertainty-gated dense s=4 feature (`x4_eff` feeding `PS4x-GN`) and
+#      logit refinement under zero-init gates (`0.00e+00` Step-0 warm-start from any `s8corr` checkpoint!).
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_vit5_s8_sprint_compic2_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

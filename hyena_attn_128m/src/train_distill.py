@@ -944,6 +944,7 @@ def build_student_model(m_cfg: Mapping[str, Any], crop_hw: Tuple[int, int], clip
         "train_fifo_size": train_fifo_size,
         "pretrained": bool(m_cfg.get("pretrained", False)),
         "use_chunked_3d_fft": bool(m_cfg.get("use_chunked_3d_fft", True)),
+        "rope_orthogonal": bool(m_cfg.get("rope_orthogonal", False)),
     }
     if m_cfg.get("mem_num_layers") is not None:
         candidate_kwargs["mem_num_layers"] = int(m_cfg["mem_num_layers"])
@@ -1793,16 +1794,24 @@ def _setup_distributed() -> Tuple[bool, int, int, int, torch.device]:
         rank = int(os.environ["RANK"])
         world_size = int(os.environ["WORLD_SIZE"])
         local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        torch.cuda.set_device(local_rank)
-        dev = torch.device(f"cuda:{local_rank}")
-        init_kwargs: Dict[str, Any] = {
-            "backend": "nccl",
-            "init_method": "env://",
-            "timeout": datetime.timedelta(minutes=60),
-        }
-        if "device_id" in inspect.signature(dist.init_process_group).parameters:
-            init_kwargs["device_id"] = dev
-        dist.init_process_group(**init_kwargs)
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            dev = torch.device(f"cuda:{local_rank}")
+            init_kwargs: Dict[str, Any] = {
+                "backend": "nccl",
+                "init_method": "env://",
+                "timeout": datetime.timedelta(minutes=60),
+            }
+            if "device_id" in inspect.signature(dist.init_process_group).parameters:
+                init_kwargs["device_id"] = dev
+            dist.init_process_group(**init_kwargs)
+            return True, rank, world_size, local_rank, dev
+        dev = torch.device("cpu")
+        dist.init_process_group(
+            backend="gloo",
+            init_method="env://",
+            timeout=datetime.timedelta(minutes=60),
+        )
         return True, rank, world_size, local_rank, dev
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     return False, 0, 1, 0, device
@@ -1964,15 +1973,96 @@ def _wrap_ddp_and_compile(
         and (not find_unused)
         and (not will_use_no_sync)
     )
-    return DDP(
-        mod,
-        device_ids=[local_rank],
-        output_device=local_rank,
-        bucket_cap_mb=int(ddp_cfg.get("bucket_cap_mb", 50)),
-        gradient_as_bucket_view=bool(ddp_cfg.get("gradient_as_bucket_view", True)),
-        find_unused_parameters=find_unused,
-        static_graph=static_graph,
-    )
+    first_param = next(mod.parameters(), None)
+    is_cuda_mod = (first_param is not None) and (first_param.device.type == "cuda")
+    ddp_kwargs: Dict[str, Any] = {
+        "bucket_cap_mb": int(ddp_cfg.get("bucket_cap_mb", 50)),
+        "gradient_as_bucket_view": bool(ddp_cfg.get("gradient_as_bucket_view", True)),
+        "find_unused_parameters": find_unused,
+        "static_graph": static_graph,
+    }
+    if is_cuda_mod:
+        ddp_kwargs["device_ids"] = [local_rank]
+        ddp_kwargs["output_device"] = local_rank
+    return DDP(mod, **ddp_kwargs)
+
+
+def _build_and_restore_ema_tracker(
+    raw_model: nn.Module,
+    ema_cfg: Optional[Mapping[str, Any]],
+    resume_ema_state: Optional[Mapping[str, Any]] = None,
+) -> Optional[MultiEMATracker]:
+    """Construct `MultiEMATracker` AFTER checkpoint load & DDP broadcast sync (`128M-P1-11` fix).
+
+    When `resume_ema_state` is supplied, restores saved shadow weights cleanly on top of the
+    DDP-synchronized tracker so all ranks start bit-identically even under per-rank RNG seeds.
+    """
+    tracker = build_multi_ema_from_config(raw_model, ema_cfg)
+    if tracker is not None and resume_ema_state is not None:
+        tracker.load_state_dict(resume_ema_state)
+    return tracker
+
+
+def _release_teacher_module(mod: Optional[nn.Module]) -> None:
+    """Clear any static FFT caches on a dropped teacher inside an isolated stack frame (`128M-P1-17` fix)."""
+    if mod is None:
+        return
+    orig = getattr(mod, "_orig_mod", mod)
+    clr = getattr(orig, "clear_static_filter_cache", None)
+    if callable(clr):
+        clr()
+    clr_outer = getattr(mod, "clear_static_filter_cache", None)
+    if callable(clr_outer) and clr_outer is not clr:
+        clr_outer()
+
+
+def _resolve_resume_epochs(
+    ckpt: Mapping[str, Any],
+    *,
+    resume_progress: float,
+    teacher_stop_frac: float,
+) -> Tuple[int, int]:
+    """Resolve `(resume_epoch, resume_epoch_post_drop)` on resume (`W23-RESUME-1` fix).
+
+    Advances `resume_epoch_post_drop` by `+1` whenever resuming at or past `teacher_stop_frac`
+    so mid-Stage-2 `stage2_stepup` runs never replay Stage-2 epoch 0 from batch 0.
+    """
+    r_epoch = int(ckpt.get("epoch", 0)) + 1
+    raw_post = ckpt.get("epoch_post_drop")
+    if raw_post is None:
+        r_post = r_epoch
+    else:
+        r_post = int(raw_post)
+        if float(teacher_stop_frac) <= 0.0 or float(resume_progress) >= float(teacher_stop_frac):
+            r_post += 1
+    return r_epoch, r_post
+
+
+def _load_existing_periodic_full_eval_records(
+    run_dir: Path,
+    *,
+    max_step: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Reload pre-resume `periodic_full_eval/step*.json` summaries sorted by step (`W23-RESUME-2` fix)."""
+    pfe_dir = run_dir / "periodic_full_eval"
+    if not pfe_dir.is_dir():
+        return []
+    by_step: Dict[int, Dict[str, Any]] = {}
+    for p in sorted(pfe_dir.glob("step*.json")):
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict) or "step" not in raw:
+            continue
+        try:
+            step_val = int(raw["step"])
+        except (TypeError, ValueError):
+            continue
+        if max_step is not None and step_val > int(max_step):
+            continue
+        by_step[step_val] = {k: v for k, v in raw.items() if k != "results"}
+    return [by_step[s] for s in sorted(by_step)]
 
 
 def _resolve_stage2_stepup_config(
@@ -2302,6 +2392,13 @@ def main() -> None:
     parser.add_argument("--self-kd-temp", type=float, default=None, help="Wave-18 frozen-champion logit self-KD temperature (default 2.0)")
     parser.add_argument("--train-fifo-size", type=int, default=None, help="Opt-in Wave-18 training-only short spatial FIFO cap (0 = legacy max_recent_frames)")
     parser.add_argument("--eval-hmm-bayes", action="store_true", help="Enable zero-train-cost HMM-Bayes temporal gating at evaluation")
+    parser.add_argument(
+        "--hmm-mode",
+        type=str,
+        default=None,
+        choices=("causal_v3b", "causal", "offline"),
+        help="Wave-25 HMM filtering mode when --eval-hmm-bayes is set (default causal_v3b = strictly forward-only, 0 future leak)",
+    )
     parser.add_argument("--hmm-stay-prob", type=float, default=None, help="HMM-Bayes self-transition stay_prob (default 0.80)")
     parser.add_argument("--hmm-gamma", type=float, default=None, help="HMM-Bayes probability-product exponent gamma (default 0.50)")
     parser.add_argument("--hmm-presence-topk", type=int, default=None, help="HMM-Bayes top-k spatial pixels for presence logit (default 16)")
@@ -2309,11 +2406,15 @@ def main() -> None:
     parser.add_argument("--hmm-use-learned-occ", type=_parse_bool_arg, default=None, help="Use Wave-17 learned pred_occ visibility logits for HMM-Bayes when available (true|false, default true)")
     parser.add_argument("--eval-tta-hflip", action="store_true", help="Enable zero-train-cost streaming horizontal-flip probability TTA at eval")
     parser.add_argument("--eval-tta-scales", type=str, default=None, help="Opt-in comma-separated streaming multi-scale TTA scales (default '1.0', e.g. '1.0,1.15')")
+    parser.add_argument("--eval-roi-zoom-v3", action="store_true", help="Opt-in Wave-25 zero-train-cost causal Pass-1-tracked 3-tier tiny-object (0 < a0 < 1%%) ROI-Zoom-v3")
+    parser.add_argument("--eval-pad16", action="store_true", help="Opt-in Wave-25 M-PAD16-1 right/bottom mult-of-16 eval padding & logit crop (default off)")
     parser.add_argument("--val-every-sec", type=float, default=None)
     parser.add_argument("--val-every", type=int, default=None)
     parser.add_argument("--log-every", type=int, default=None)
     parser.add_argument("--save-every", type=int, default=None)
     parser.add_argument("--save-every-sec", type=float, default=None)
+    parser.add_argument("--save-fork-frac", type=float, default=None, help="Opt-in Wave-25: save a co-basin Fork-After-Rewind checkpoint once progress >= this fraction in (0, 1) (0.0 = off)")
+    parser.add_argument("--resume-from-fork", type=str, default=None, help="Opt-in Wave-25: branch a new run from a saved fork checkpoint (keeps this run's seed, augs, and run_dir)")
     parser.add_argument("--eval-max-videos", type=int, default=None)
     parser.add_argument("--ema-mode", type=str, default=None)
     parser.add_argument("--periodic-full-eval-every-sec", type=float, default=None, help="Opt-in Wave-23: run the full multi-dataset (5-ds) eval on the current best variant at the first validation point after every N pure-train seconds (0 = off)")
@@ -2585,6 +2686,8 @@ def main() -> None:
         cfg["model"]["train_fifo_size"] = int(args.train_fifo_size)
     if args.eval_hmm_bayes:
         cfg["eval"]["hmm_bayes"] = True
+    if args.hmm_mode is not None:
+        cfg["eval"]["hmm_mode"] = str(args.hmm_mode).strip().lower()
     if args.hmm_stay_prob is not None:
         cfg["eval"]["hmm_stay_prob"] = float(args.hmm_stay_prob)
     if args.hmm_gamma is not None:
@@ -2599,6 +2702,10 @@ def main() -> None:
         cfg["eval"]["tta_hflip"] = True
     if args.eval_tta_scales is not None:
         cfg["eval"]["tta_scales"] = str(args.eval_tta_scales)
+    if args.eval_roi_zoom_v3:
+        cfg["eval"]["roi_zoom_v3"] = True
+    if args.eval_pad16:
+        cfg["eval"]["pad16"] = True
     if args.select_metric is not None:
         cfg["eval"]["select_metric"] = str(args.select_metric).lower()
     if args.periodic_full_eval_every_sec is not None:
@@ -2623,6 +2730,13 @@ def main() -> None:
         cfg["train"]["save_every"] = int(args.save_every)
     if args.save_every_sec is not None:
         cfg["train"]["save_every_sec"] = float(args.save_every_sec)
+    if args.save_fork_frac is not None:
+        sff = float(args.save_fork_frac)
+        if not math.isfinite(sff) or not (0.0 <= sff < 1.0):
+            raise ValueError(f"--save-fork-frac must be finite and in [0.0, 1.0), got {args.save_fork_frac}")
+        cfg["train"]["save_fork_frac"] = sff
+    if args.resume_from_fork is not None:
+        cfg["train"]["resume_from_fork"] = str(args.resume_from_fork)
     if args.eval_max_videos is not None:
         cfg["eval"]["max_videos"] = int(args.eval_max_videos)
     if args.ema_mode is not None:
@@ -2710,6 +2824,13 @@ def main() -> None:
     # when warm-starting e.g. 384x640 -> 448x768 or 512x896!).
     last_ckpt = run_dir / "last.ckpt"
     will_resume = (not args.no_resume) and last_ckpt.exists()
+    resume_from_fork = t_cfg.get("resume_from_fork")
+    will_resume_fork = (not will_resume) and bool(resume_from_fork)
+    fork_source_path: Optional[Path] = None
+    if will_resume_fork:
+        fork_source_path = Path(str(resume_from_fork))
+        if not fork_source_path.is_file():
+            raise FileNotFoundError(f"--resume-from-fork checkpoint not found: {fork_source_path}")
     init_from = t_cfg.get("init_from")
     init_strict = bool(t_cfg.get("init_strict", True))
     init_warmstart_info: Optional[Dict[str, Any]] = None
@@ -2726,25 +2847,34 @@ def main() -> None:
                     warmstart_missing_keys = [str(k) for k in raw_mk]
         except Exception:
             preloaded_resume_ckpt = None
+    elif will_resume_fork:
+        assert fork_source_path is not None
+        preloaded_resume_ckpt = safe_torch_load(fork_source_path, map_location="cpu")
+        if isinstance(preloaded_resume_ckpt, Mapping):
+            raw_mk = preloaded_resume_ckpt.get("new_module_missing_keys")
+            if isinstance(raw_mk, (list, tuple)):
+                warmstart_missing_keys = [str(k) for k in raw_mk]
 
-    if will_resume and m_cfg.get("ref_hw") is None:
-        prev_cfg_path = run_dir / "resolved_config.json"
-        if prev_cfg_path.is_file():
-            try:
-                prev_cfg = json.loads(prev_cfg_path.read_text(encoding="utf-8"))
-                prev_ref = (prev_cfg.get("model") or {}).get("ref_hw")
-                if isinstance(prev_ref, (list, tuple)) and len(prev_ref) == 2:
-                    m_cfg["ref_hw"] = [int(prev_ref[0]), int(prev_ref[1])]
-            except Exception:
-                pass
+    if (will_resume or will_resume_fork) and m_cfg.get("ref_hw") is None:
+        if will_resume:
+            prev_cfg_path = run_dir / "resolved_config.json"
+            if prev_cfg_path.is_file():
+                try:
+                    prev_cfg = json.loads(prev_cfg_path.read_text(encoding="utf-8"))
+                    prev_ref = (prev_cfg.get("model") or {}).get("ref_hw")
+                    if isinstance(prev_ref, (list, tuple)) and len(prev_ref) == 2:
+                        m_cfg["ref_hw"] = [int(prev_ref[0]), int(prev_ref[1])]
+                except Exception:
+                    pass
         if m_cfg.get("ref_hw") is None and preloaded_resume_ckpt is not None:
             try:
-                inferred_resume_ref = _infer_warmstart_ref_hw(preloaded_resume_ckpt, ckpt_path=last_ckpt)
+                ref_src_path = last_ckpt if will_resume else fork_source_path
+                inferred_resume_ref = _infer_warmstart_ref_hw(preloaded_resume_ckpt, ckpt_path=ref_src_path)
                 if inferred_resume_ref is not None:
                     m_cfg["ref_hw"] = [inferred_resume_ref[0], inferred_resume_ref[1]]
             except Exception:
                 pass
-    elif init_from and not will_resume:
+    elif init_from and not will_resume and not will_resume_fork:
         init_path = Path(str(init_from))
         if not init_path.is_file():
             raise FileNotFoundError(f"--init-from checkpoint not found: {init_path}")
@@ -2784,6 +2914,10 @@ def main() -> None:
 
     # 1. Build pure student model (~128M)
     raw_model = build_student_model(m_cfg, crop_hw=crop_hw, clip_len=model_ref_t).to(device)
+    if bool(m_cfg.get("rope_orthogonal", False)):
+        _canon_arch = str(getattr(raw_model, "arch_name", "") or "")
+        if _canon_arch.endswith("_orthrope_128m"):
+            m_cfg["arch"] = _canon_arch
     if tbptt_chunk_len > 0 and not _model_supports_carry(raw_model):
         raise ValueError(
             f"train.tbptt_chunk_len={tbptt_chunk_len} requires a model supporting carry_state/return_carry, "
@@ -2794,7 +2928,7 @@ def main() -> None:
 
     student_params = sum(p.numel() for p in raw_model.parameters())
 
-    if init_from and not will_resume:
+    if init_from and not will_resume and not will_resume_fork:
         init_path = Path(str(init_from))
         init_warmstart_info = _load_warmstart_state_dict(
             raw_model,
@@ -2846,6 +2980,21 @@ def main() -> None:
     had_aux_teacher = aux_teacher is not None
     had_self_kd_teacher = self_kd_teacher is not None
     had_self_kd_teacher2 = self_kd_teacher2 is not None
+    _t_hw_attr = (
+        getattr(getattr(teacher, "_orig_mod", teacher), "teacher_hw", None)
+        if teacher is not None
+        else None
+    )
+    resolved_teacher_hw: Optional[List[int]] = (
+        [int(_t_hw_attr[0]), int(_t_hw_attr[1])]
+        if isinstance(_t_hw_attr, (list, tuple)) and len(_t_hw_attr) == 2
+        else (
+            [int(teacher_cfg["teacher_hw"][0]), int(teacher_cfg["teacher_hw"][1])]
+            if isinstance(teacher_cfg.get("teacher_hw"), (list, tuple)) and len(teacher_cfg["teacher_hw"]) == 2
+            else None
+        )
+    )
+    del _t_hw_attr
     teacher_model_id_str = str(teacher_cfg.get("model_id", "none")) if had_teacher else "none"
     # Wave-23 `--teacher none` hygiene: flag teacher-only knobs that would silently do nothing (or change shapes)
     teacher_none = not (had_teacher or had_aux_teacher or had_self_kd_teacher)
@@ -2946,8 +3095,8 @@ def main() -> None:
     if teacher is not None and want_teacher_s8:
         if student_dims is None:
             student_dims = infer_student_feature_dims(raw_model, crop_hw=crop_hw, clip_len=clip_len, device=device)
-        orig_teacher_ref = getattr(teacher, "_orig_mod", teacher)
-        teacher_s8_dim = int(getattr(orig_teacher_ref, "s8_feature_dim", 64))
+        # Do NOT keep a lingering local reference to teacher (`128M-P1-17` fix)
+        teacher_s8_dim = int(getattr(getattr(teacher, "_orig_mod", teacher), "s8_feature_dim", 64))
         s8_projector = ScaleFeatureProjector(
             in_channels=int(student_dims["feat_8"]),
             out_channels=teacher_s8_dim,
@@ -3065,7 +3214,15 @@ def main() -> None:
         if consistency_refresh_every < 1:
             raise ValueError(f"consistency.refresh_every must be >= 1, got {consistency_refresh_every}")
     train_fifo_size = int(m_cfg.get("train_fifo_size", 0) or 0)
+    save_fork_frac = float(t_cfg.get("save_fork_frac", 0.0) or 0.0)
+    if not math.isfinite(save_fork_frac) or not (0.0 <= save_fork_frac < 1.0):
+        raise ValueError(f"train.save_fork_frac must be finite and in [0.0, 1.0), got {save_fork_frac}")
     eval_hmm_bayes = bool(e_cfg.get("hmm_bayes", False))
+    eval_hmm_mode = str(e_cfg.get("hmm_mode", "causal_v3b") or "causal_v3b").strip().lower()
+    if eval_hmm_mode not in ("causal_v3b", "causal", "offline"):
+        raise ValueError(
+            f"eval.hmm_mode must be one of ('causal_v3b', 'causal', 'offline'), got {eval_hmm_mode!r}"
+        )
     hmm_stay_prob = float(e_cfg.get("hmm_stay_prob", 0.80))
     hmm_gamma = float(e_cfg.get("hmm_gamma", 0.50))
     hmm_presence_topk = int(e_cfg.get("hmm_presence_topk", 16))
@@ -3073,6 +3230,8 @@ def main() -> None:
     hmm_use_learned_occ = bool(e_cfg.get("hmm_use_learned_occ", True))
     eval_tta_hflip = bool(e_cfg.get("tta_hflip", False))
     eval_tta_scales = parse_eval_tta_scales(e_cfg.get("tta_scales", "1.0"))
+    eval_roi_zoom_v3 = bool(e_cfg.get("roi_zoom_v3", False))
+    eval_pad16 = bool(e_cfg.get("pad16", False))
     # Opt-in Wave-22 leak-free multi-dataset best.ckpt selection (davis -> exact legacy selection)
     select_metric = str(e_cfg.get("select_metric", "davis") or "davis").lower()
     select_weights = resolve_selection_weights(select_metric, e_cfg.get("select_mix_weights"))
@@ -3094,6 +3253,7 @@ def main() -> None:
         )
     eval_hmm_kwargs = dict(
         eval_hmm_bayes=eval_hmm_bayes,
+        hmm_mode=eval_hmm_mode,
         hmm_stay_prob=hmm_stay_prob,
         hmm_gamma=hmm_gamma,
         hmm_presence_topk=hmm_presence_topk,
@@ -3101,6 +3261,8 @@ def main() -> None:
         hmm_use_learned_occ=hmm_use_learned_occ,
         eval_tta_hflip=eval_tta_hflip,
         eval_tta_scales=eval_tta_scales,
+        eval_roi_zoom_v3=eval_roi_zoom_v3,
+        eval_pad16=eval_pad16,
     )
 
     batch_size = int(t_cfg.get("batch_size", 4))
@@ -3257,10 +3419,10 @@ def main() -> None:
                 "(teacher never drops); Stage-2 step-up will remain inactive."
             )
 
-    # 3. Parallel Multi-EMA Shadow Tracker (tracks pure student weights ONLY)
-    ema_tracker = build_multi_ema_from_config(raw_model, cfg.get("ema"))
-
-    # 4. Optimizer (Fused AdamW or GPU Muon + Fused Aux AdamW)
+    # 3. Optimizer (Fused AdamW or GPU Muon + Fused Aux AdamW)
+    # Note (`128M-P1-11` fix): `MultiEMATracker` is constructed AFTER checkpoint load and
+    # DDP wrap/broadcast (section 7b below) so every DDP rank initializes its EMA shadows
+    # bit-identically from the rank-0-broadcast student weights even with per-rank RNG seeds.
     optimizer = _build_optimizer(
         student=raw_model,
         projectors=projectors,
@@ -3392,7 +3554,7 @@ def main() -> None:
         mem_stage_aux_feat_weight=l_cfg.get("mem_stage_aux_feat_weight"),
     ).to(device)
 
-    # 6. Auto-resume from local last.ckpt BEFORE compile/DDP wrap
+    # 6. Auto-resume from local last.ckpt (or opt-in co-basin --resume-from-fork) BEFORE compile/DDP wrap
     start_step = 0
     best_jf = -1.0
     best_select_score = -1.0
@@ -3404,6 +3566,9 @@ def main() -> None:
     prior_total_wall_sec = 0.0
     prior_total_clips = 0
     resume_last_full_eval_elapsed_sec = 0.0
+    resume_ema_state: Optional[Dict[str, Any]] = None
+    fork_saved = False
+    fork_ckpt_path: Optional[str] = None
     if will_resume:
         ckpt = preloaded_resume_ckpt if preloaded_resume_ckpt is not None else safe_torch_load(last_ckpt, map_location="cpu")
         preloaded_resume_ckpt = None
@@ -3415,8 +3580,8 @@ def main() -> None:
         if s8_projector is not None and ckpt.get("s8_projector") is not None:
             s8_projector.load_state_dict(ckpt["s8_projector"], strict=True)
         optimizer.load_state_dict(ckpt["optimizer"])
-        if ema_tracker is not None and ckpt.get("ema_tracker") is not None:
-            ema_tracker.load_state_dict(ckpt["ema_tracker"])
+        if ckpt.get("ema_tracker") is not None:
+            resume_ema_state = ckpt["ema_tracker"]
         start_step = int(ckpt.get("step", 0))
         best_jf = float(ckpt.get("best_jf", -1.0))
         best_ema_name = str(ckpt.get("best_ema", "raw"))
@@ -3431,57 +3596,84 @@ def main() -> None:
                     f"[distill] WARNING: select_metric changed on resume ({ckpt_select_metric} -> {select_metric}); "
                     f"resetting best selection score"
                 )
-        resume_epoch = int(ckpt.get("epoch", 0)) + 1
-        resume_epoch_post_drop = int(ckpt.get("epoch_post_drop", resume_epoch))
-        nan_skips = int(ckpt.get("nan_skips", 0))
         prior_train_elapsed_sec = float(ckpt.get("train_elapsed_sec", 0.0))
         prior_total_wall_sec = float(ckpt.get("total_wall_sec", prior_train_elapsed_sec))
         prior_total_clips = int(ckpt.get("total_clips_seen", 0))
         resume_last_full_eval_elapsed_sec = float(ckpt.get("last_full_eval_elapsed_sec", prior_train_elapsed_sec))
+        _tb_res = float(t_cfg.get("time_budget_sec", 0.0))
+        _ts_res = int(t_cfg.get("total_steps", 0))
+        _res_prog = (
+            max(0.0, min(1.0, prior_train_elapsed_sec / _tb_res))
+            if _tb_res > 0.0
+            else max(0.0, min(1.0, float(start_step) / float(max(_ts_res, 1))))
+        )
+        resume_epoch, resume_epoch_post_drop = _resolve_resume_epochs(
+            ckpt, resume_progress=_res_prog, teacher_stop_frac=teacher_stop_frac
+        )
+        nan_skips = int(ckpt.get("nan_skips", 0))
+        fork_saved = bool(ckpt.get("fork_saved", False))
+        raw_fork_p = ckpt.get("fork_ckpt_path")
+        fork_ckpt_path = str(raw_fork_p) if raw_fork_p else None
+        del ckpt
+        # `W23-RESUME-1` fix: mix `start_step` into RNG seeds on resume so single-GPU & worker/GPU
+        # augmentation RNGs never replay Step-0 batches/augmentations identically after restart.
+        if start_step > 0:
+            _res_rng_seed = (rank_seed + start_step * 7919) & 0x7FFFFFFF
+            random.seed(_res_rng_seed)
+            np.random.seed(_res_rng_seed)
+            torch.manual_seed(_res_rng_seed)
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(_res_rng_seed)
         if is_main:
             print(
                 f"[distill] Resumed {last_ckpt} step={start_step} elapsed={prior_train_elapsed_sec:.1f}s "
                 f"best_jf={best_jf:.4f} ({best_ema_name}) nan_skips={nan_skips}"
             )
-
-    # 6b. Opt-in Wave-22 frozen eager EMA consistency teacher (built after resume so shadows are restored)
-    consistency_loss_fn: Optional[TemporalConsistencyLoss] = None
-    consistency_refresher: Optional[EMATeacherRefresher] = None
-    if consistency_enabled:
-        if ema_tracker is None or consistency_shadow not in ema_tracker.names:
-            raise ValueError(
-                f"consistency.teacher=ema:{consistency_shadow} but that shadow is not tracked "
-                f"(ema shadows: {ema_tracker.names if ema_tracker is not None else []})"
-            )
-        _cons_sh_cfg = ema_tracker.shadows[consistency_shadow].config
-        if _cons_sh_cfg.mode == "swa_stage2" and float(_cons_sh_cfg.start_frac) > consistency_start_frac:
-            if is_main:
-                print(
-                    f"[distill] WARNING: consistency.teacher=ema:{consistency_shadow} uses mode='swa_stage2' "
-                    f"(start_frac={float(_cons_sh_cfg.start_frac):g} > consistency.start_frac={consistency_start_frac:g}); "
-                    f"it is an un-averaged raw student copy until progress >= {float(_cons_sh_cfg.start_frac):g}. "
-                    f"Prefer 'ema:power_s02' or set consistency.start_frac >= {float(_cons_sh_cfg.start_frac):g}."
-                )
-        cons_m_cfg = dict(m_cfg)
-        cons_m_cfg["drop_path_rate"] = 0.0
-        cons_m_cfg["grad_checkpointing"] = False
-        cons_teacher_model = build_student_model(cons_m_cfg, crop_hw=crop_hw, clip_len=model_ref_t).to(device)
-        consistency_refresher = EMATeacherRefresher(
-            cons_teacher_model,
-            shadow_name=consistency_shadow,
-            refresh_every=consistency_refresh_every,
+    elif will_resume_fork:
+        assert fork_source_path is not None
+        ckpt = preloaded_resume_ckpt if preloaded_resume_ckpt is not None else safe_torch_load(fork_source_path, map_location="cpu")
+        preloaded_resume_ckpt = None
+        raw_model.load_state_dict(ckpt["model"], strict=True)
+        if projectors is not None and ckpt.get("projectors") is not None:
+            projectors.load_state_dict(ckpt["projectors"], strict=True)
+        if aux_projectors is not None and ckpt.get("aux_projectors") is not None:
+            aux_projectors.load_state_dict(ckpt["aux_projectors"], strict=True)
+        if s8_projector is not None and ckpt.get("s8_projector") is not None:
+            s8_projector.load_state_dict(ckpt["s8_projector"], strict=True)
+        if ckpt.get("optimizer") is not None:
+            optimizer.load_state_dict(ckpt["optimizer"])
+        if ckpt.get("ema_tracker") is not None:
+            resume_ema_state = ckpt["ema_tracker"]
+        start_step = int(ckpt.get("step", 0))
+        prior_train_elapsed_sec = float(ckpt.get("train_elapsed_sec", 0.0))
+        prior_total_clips = int(ckpt.get("total_clips_seen", 0))
+        resume_last_full_eval_elapsed_sec = prior_train_elapsed_sec
+        _tb_res = float(t_cfg.get("time_budget_sec", 0.0))
+        _ts_res = int(t_cfg.get("total_steps", 0))
+        _res_prog = (
+            max(0.0, min(1.0, prior_train_elapsed_sec / _tb_res))
+            if _tb_res > 0.0
+            else max(0.0, min(1.0, float(start_step) / float(max(_ts_res, 1))))
         )
-        # Frozen eval-mode teacher: cache static FFT filters (cleared on every EMA refresh)
-        _cons_cache_fn = getattr(cons_teacher_model, "enable_static_filter_cache", None)
-        if callable(_cons_cache_fn):
-            _cons_cache_fn()
-        consistency_loss_fn = TemporalConsistencyLoss(
-            temperature=float(cons_cfg.get("temperature", 1.0)),
-            binary_weight=float(cons_cfg.get("binary_weight", 1.0)),
-            multiclass_weight=float(cons_cfg.get("multiclass_weight", 0.5)),
-            conf_thresh=float(cons_cfg.get("conf_thresh", 0.0)),
-            conf_power=float(cons_cfg.get("conf_power", 1.0)),
-        ).to(device)
+        resume_epoch, resume_epoch_post_drop = _resolve_resume_epochs(
+            ckpt, resume_progress=_res_prog, teacher_stop_frac=teacher_stop_frac
+        )
+        src_fork_prog = ckpt.get("fork_progress")
+        if save_fork_frac > 0.0 and src_fork_prog is not None and float(src_fork_prog) >= save_fork_frac - 1e-9:
+            fork_saved = True
+        del ckpt
+        if start_step > 0:
+            _res_rng_seed = (rank_seed + start_step * 7919) & 0x7FFFFFFF
+            random.seed(_res_rng_seed)
+            np.random.seed(_res_rng_seed)
+            torch.manual_seed(_res_rng_seed)
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(_res_rng_seed)
+        if is_main:
+            print(
+                f"[distill] Forked co-basin branch from {fork_source_path} step={start_step} "
+                f"elapsed={prior_train_elapsed_sec:.1f}s seed={base_seed} (fresh best tracking)"
+            )
 
     # 7. Compile + DDP Wrap
     stage1_frac = float(l_cfg.get("stage1_frac", 0.0))
@@ -3534,6 +3726,54 @@ def main() -> None:
         dynamo_min_accum=dynamo_min_accum,
     )
 
+    # 7b. Parallel Multi-EMA Shadow Tracker (built AFTER DDP wrap/broadcast — `128M-P1-11` fix)
+    # Tracks pure student weights ONLY; restores saved shadow state cleanly on resume/fork.
+    ema_tracker = _build_and_restore_ema_tracker(
+        raw_model,
+        cfg.get("ema"),
+        resume_ema_state=resume_ema_state,
+    )
+    resume_ema_state = None
+
+    # 7c. Opt-in Wave-22 frozen eager EMA consistency teacher (built after post-DDP EMA init/restore)
+    consistency_loss_fn: Optional[TemporalConsistencyLoss] = None
+    consistency_refresher: Optional[EMATeacherRefresher] = None
+    if consistency_enabled:
+        if ema_tracker is None or consistency_shadow not in ema_tracker.names:
+            raise ValueError(
+                f"consistency.teacher=ema:{consistency_shadow} but that shadow is not tracked "
+                f"(ema shadows: {ema_tracker.names if ema_tracker is not None else []})"
+            )
+        _cons_sh_cfg = ema_tracker.shadows[consistency_shadow].config
+        if _cons_sh_cfg.mode == "swa_stage2" and float(_cons_sh_cfg.start_frac) > consistency_start_frac:
+            if is_main:
+                print(
+                    f"[distill] WARNING: consistency.teacher=ema:{consistency_shadow} uses mode='swa_stage2' "
+                    f"(start_frac={float(_cons_sh_cfg.start_frac):g} > consistency.start_frac={consistency_start_frac:g}); "
+                    f"it is an un-averaged raw student copy until progress >= {float(_cons_sh_cfg.start_frac):g}. "
+                    f"Prefer 'ema:power_s02' or set consistency.start_frac >= {float(_cons_sh_cfg.start_frac):g}."
+                )
+        cons_m_cfg = dict(m_cfg)
+        cons_m_cfg["drop_path_rate"] = 0.0
+        cons_m_cfg["grad_checkpointing"] = False
+        cons_teacher_model = build_student_model(cons_m_cfg, crop_hw=crop_hw, clip_len=model_ref_t).to(device)
+        consistency_refresher = EMATeacherRefresher(
+            cons_teacher_model,
+            shadow_name=consistency_shadow,
+            refresh_every=consistency_refresh_every,
+        )
+        # Frozen eval-mode teacher: cache static FFT filters (cleared on every EMA refresh)
+        _cons_cache_fn = getattr(cons_teacher_model, "enable_static_filter_cache", None)
+        if callable(_cons_cache_fn):
+            _cons_cache_fn()
+        consistency_loss_fn = TemporalConsistencyLoss(
+            temperature=float(cons_cfg.get("temperature", 1.0)),
+            binary_weight=float(cons_cfg.get("binary_weight", 1.0)),
+            multiclass_weight=float(cons_cfg.get("multiclass_weight", 0.5)),
+            conf_thresh=float(cons_cfg.get("conf_thresh", 0.0)),
+            conf_power=float(cons_cfg.get("conf_power", 1.0)),
+        ).to(device)
+
     # 8. DataLoader(s) — supports optional faster Stage-1 clip length, Stage-2 post-teacher step-up
     # (all >= 4!), and opt-in Wave-16 training-split source-weighted sampling (`--source-weights`).
     VOSTrainClipDataset, _ = get_vos_dataset_classes()
@@ -3549,6 +3789,7 @@ def main() -> None:
     ) -> Tuple[DataLoader, Optional[Any]]:
         nonlocal source_sampling_shares
         eff_hw = crop_hw if loader_crop_hw is None else loader_crop_hw
+        resume_seed_shift = (start_step * 7919) if ((will_resume or will_resume_fork) and start_step > 0) else 0
         ds_kwargs: Dict[str, Any] = dict(
             manifest_path=d_cfg["train_manifest"],
             data_root=d_cfg["data_root"],
@@ -3558,7 +3799,7 @@ def main() -> None:
             max_stride=int(d_cfg.get("max_stride", 5)),
             reverse_prob=float(d_cfg.get("reverse_prob", 0.25)),
             dataset_weights=d_cfg.get("dataset_weights"),
-            seed=base_seed + seed_offset,
+            seed=(base_seed + seed_offset + resume_seed_shift) & 0x7FFFFFFF,
         )
         ds_sig = inspect.signature(VOSTrainClipDataset.__init__).parameters
         if "tiny_zoom_prob" in ds_sig:
@@ -3697,6 +3938,12 @@ def main() -> None:
                 if distributed
                 else None
             )
+        dl_gen: Optional[torch.Generator] = None
+        if samp is None:
+            # `W23-RESUME-1` fix: pass a step-mixed generator to single-GPU `DataLoader(shuffle=True)`
+            # so resumed single-GPU runs draw a fresh permutation instead of replaying Step 0.
+            dl_gen = torch.Generator()
+            dl_gen.manual_seed((rank_seed + seed_offset + resume_seed_shift) & 0x7FFFFFFF)
         dl = DataLoader(
             ds,
             batch_size=bs,
@@ -3707,6 +3954,7 @@ def main() -> None:
             drop_last=True,
             persistent_workers=(num_workers > 0),
             worker_init_fn=_worker_init_fn,
+            generator=dl_gen,
         )
         return dl, samp
 
@@ -3862,6 +4110,8 @@ def main() -> None:
                 "train_elapsed_sec": elapsed_s,
                 "total_wall_sec": prior_total_wall_sec + (time.perf_counter() - t_wall_script_start),
                 "total_clips_seen": clips_seen,
+                "fork_saved": bool(fork_saved),
+                "fork_ckpt_path": fork_ckpt_path,
                 "model": _clean_state_dict(raw_model.state_dict()),
                 "projectors": _clean_state_dict(projectors.state_dict()) if projectors is not None else None,
                 "aux_projectors": _clean_state_dict(aux_projectors.state_dict()) if aux_projectors is not None else None,
@@ -3871,6 +4121,61 @@ def main() -> None:
                 "new_module_missing_keys": list(warmstart_missing_keys),
             },
         )
+
+    def _save_fork_checkpoint(
+        step_num: int,
+        elapsed_s: float,
+        clips_seen: int,
+        fork_progress: float,
+    ) -> Path:
+        out_path = run_dir / f"fork_step{step_num}.ckpt"
+        if not is_main:
+            return out_path
+        primary_ema_sd = (
+            ema_tracker.export_state_dict(ema_tracker.names[0], raw_model, cpu=True)
+            if (ema_tracker is not None and len(ema_tracker.names) > 0)
+            else _clean_state_dict(raw_model.state_dict())
+        )
+        _atomic_torch_save(
+            out_path,
+            {
+                "is_fork": True,
+                "fork_frac_target": float(save_fork_frac),
+                "fork_progress": float(fork_progress),
+                "step": int(step_num),
+                "epoch": int(epoch_s2),
+                "epoch_post_drop": int(epoch_post_drop),
+                "arch": str(m_cfg["arch"]),
+                "ref_hw": [int(resolved_ref_hw[0]), int(resolved_ref_hw[1])],
+                "window_t": int(resolved_window_t),
+                "train_elapsed_sec": float(elapsed_s),
+                "total_clips_seen": int(clips_seen),
+                "model": _clean_state_dict(raw_model.state_dict()),
+                "ema_model": primary_ema_sd,
+                "projectors": _clean_state_dict(projectors.state_dict()) if projectors is not None else None,
+                "aux_projectors": _clean_state_dict(aux_projectors.state_dict()) if aux_projectors is not None else None,
+                "s8_projector": _clean_state_dict(s8_projector.state_dict()) if s8_projector is not None else None,
+                "optimizer": optimizer.state_dict(),
+                "ema_tracker": ema_tracker.state_dict() if ema_tracker is not None else None,
+                "new_module_missing_keys": list(warmstart_missing_keys),
+            },
+        )
+        _append_jsonl(
+            metrics_jsonl,
+            {
+                "type": "fork_saved",
+                "step": int(step_num),
+                "elapsed_train_sec": round(float(elapsed_s), 2),
+                "fork_frac_target": round(float(save_fork_frac), 4),
+                "fork_progress": round(float(fork_progress), 4),
+                "fork_ckpt": str(out_path),
+            },
+        )
+        print(
+            f"[distill] Saved co-basin fork checkpoint {out_path} at step={step_num} "
+            f"(progress={fork_progress:.3f} >= save_fork_frac={save_fork_frac:.2f})"
+        )
+        return out_path
 
     # 10. Synchronized Wall-Clock Training Loop
     train_model.train()
@@ -3890,7 +4195,9 @@ def main() -> None:
     last_full_eval_elapsed_sec = float(resume_last_full_eval_elapsed_sec if will_resume else train_elapsed_sec)
     latest_val_variant: Optional[str] = None
     latest_val_davis_variants: Optional[Dict[str, Any]] = None
-    periodic_full_eval_records: List[Dict[str, Any]] = []
+    periodic_full_eval_records: List[Dict[str, Any]] = (
+        _load_existing_periodic_full_eval_records(run_dir, max_step=start_step) if will_resume else []
+    )
     backbone_unfrozen_logged = (freeze_backbone_frac <= 0.0)
 
     running_loss_t = torch.zeros((), device=device, dtype=torch.float64)
@@ -3967,20 +4274,23 @@ def main() -> None:
         )
         if any_teacher_present and not teacher_active and not logged_teacher_drop:
             logged_teacher_drop = True
-            dropped_any_skd = False
-            if self_kd_teacher is not None:
-                clr_skd = getattr(self_kd_teacher, "clear_static_filter_cache", None)
-                if callable(clr_skd):
-                    clr_skd()
-                self_kd_teacher = None
-                dropped_any_skd = True
-            if self_kd_teacher2 is not None:
-                clr_skd2 = getattr(self_kd_teacher2, "clear_static_filter_cache", None)
-                if callable(clr_skd2):
-                    clr_skd2()
-                self_kd_teacher2 = None
-                dropped_any_skd = True
-            if dropped_any_skd:
+            # `128M-P1-17` fix: release ALL dropped teachers (primary, aux, self-KD pair) cleanly via
+            # `_release_teacher_module` without keeping bound-method locals (`clr_skd`/`clr_skd2`) in `main()`.
+            dropped_any_teacher = (
+                teacher is not None
+                or aux_teacher is not None
+                or self_kd_teacher is not None
+                or self_kd_teacher2 is not None
+            )
+            _release_teacher_module(teacher)
+            _release_teacher_module(aux_teacher)
+            _release_teacher_module(self_kd_teacher)
+            _release_teacher_module(self_kd_teacher2)
+            teacher = None
+            aux_teacher = None
+            self_kd_teacher = None
+            self_kd_teacher2 = None
+            if dropped_any_teacher:
                 gc.collect()
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
@@ -4017,6 +4327,10 @@ def main() -> None:
             sampler_s1 = None
             sampler_s2 = None
             if teacher_stop_frac < 1.0:
+                _release_teacher_module(teacher)
+                _release_teacher_module(aux_teacher)
+                _release_teacher_module(self_kd_teacher)
+                _release_teacher_module(self_kd_teacher2)
                 teacher = None
                 aux_teacher = None
                 self_kd_teacher = None
@@ -4778,6 +5092,12 @@ def main() -> None:
         cur_elapsed, stop_now, need_val, need_save = _broadcast_sync_state(
             elapsed_candidate, stop_cand, val_cand, save_cand
         )
+        progress_after_step = _compute_progress(cur_elapsed, global_step)
+        need_fork = (
+            save_fork_frac > 0.0
+            and (not fork_saved)
+            and progress_after_step >= save_fork_frac
+        )
         if just_settled_stage2:
             stage2_steady_elapsed_start = cur_elapsed
 
@@ -4901,10 +5221,14 @@ def main() -> None:
             t_log = time.perf_counter() if just_settled_stage2 else t_seg_start
 
         # Pause pure training-budget timer during periodic validation & checkpointing
-        if need_val or need_save:
+        if need_val or need_save or need_fork:
             t_pause = time.perf_counter()
             if warmup_done:
                 train_elapsed_sec = cur_elapsed
+            if need_fork:
+                _fork_out = _save_fork_checkpoint(global_step, cur_elapsed, total_clips_seen, progress_after_step)
+                fork_saved = True
+                fork_ckpt_path = str(_fork_out)
             has_val_davis = bool(
                 e_cfg.get("val_davis_manifest") and Path(str(e_cfg["val_davis_manifest"])).is_file()
             )
@@ -5147,7 +5471,9 @@ def main() -> None:
                     "mean_3std": round(float(np.mean(std3)), 5) if len(std3) == 3 else None,
                     "num_datasets": len(jf_by_key),
                 }
-                periodic_full_eval_records.append(pfe_rec)
+                periodic_full_eval_records = [
+                    r for r in periodic_full_eval_records if r.get("step") != pfe_rec["step"]
+                ] + [pfe_rec]
                 if is_main:
                     _append_jsonl(metrics_jsonl, pfe_rec)
                     _atomic_write_json(
@@ -5554,16 +5880,15 @@ def main() -> None:
             "teacher_features_only": effective_teacher_features_only,
             "teacher_logit_weight": round(float(l_cfg.get("logit_weight", 1.0)), 4),
             "stage1_logit_weight": round(float(l_cfg.get("stage1_logit_weight", 0.0)), 4),
-            "teacher_hw": (
-                list(getattr(getattr(teacher, "_orig_mod", teacher), "teacher_hw", None))
-                if (teacher is not None and getattr(getattr(teacher, "_orig_mod", teacher), "teacher_hw", None) is not None)
-                else (list(teacher_cfg.get("teacher_hw")) if isinstance(teacher_cfg.get("teacher_hw"), (list, tuple)) else None)
-            ),
+            "teacher_hw": resolved_teacher_hw,
             "crop_hw": list(crop_hw),
             "clip_len": clip_len,
             "tbptt_chunk_len": tbptt_chunk_len,
             "ref_hw": list(resolved_ref_hw),
             "window_t": resolved_window_t,
+            "save_fork_frac": round(save_fork_frac, 4),
+            "fork_ckpt": fork_ckpt_path,
+            "resume_from_fork": str(resume_from_fork) if resume_from_fork else None,
             "source_weights": parsed_source_weights if parsed_source_weights else None,
             "source_sampling_shares": source_sampling_shares,
             "teacher_stop_frac": round(teacher_stop_frac, 4),
@@ -5633,11 +5958,14 @@ def main() -> None:
             "self_kd_info2": self_kd_info2,
             "train_fifo_size": train_fifo_size,
             "eval_hmm_bayes": eval_hmm_bayes,
+            "eval_hmm_mode": eval_hmm_mode,
             "hmm_stay_prob": round(hmm_stay_prob, 4),
             "hmm_gamma": round(hmm_gamma, 4),
             "hmm_use_learned_occ": hmm_use_learned_occ,
             "eval_tta_hflip": eval_tta_hflip,
             "eval_tta_scales": list(eval_tta_scales),
+            "eval_roi_zoom_v3": eval_roi_zoom_v3,
+            "eval_pad16": eval_pad16,
             "batch_size": batch_size,
             "grad_accum": grad_accum,
             "dynamo_compile_count": dynamo_compiles_end,

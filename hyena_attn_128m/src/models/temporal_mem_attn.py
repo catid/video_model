@@ -18,6 +18,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .base_vos import compute_other_masks, soft_aggregate_logits
+from .mem_policy import (
+    apply_eval_mem_policy_to_state,
+    normalize_eval_mem_min_gap,
+    normalize_eval_mem_policy,
+    parse_env_eval_mem_min_gap,
+    parse_env_eval_mem_policy,
+)
 from .components import (
     ConvNeXtBlock2D,
     LayerNorm2d,
@@ -27,6 +34,12 @@ from .components import (
     _safe_l2_normalize,
     build_2d_sincos_pos_emb,
     compute_competitor_max_masks,
+)
+from .sdpa_utils import (
+    bool_key_mask_to_additive_bias,
+    bool_mask_to_additive_bias,
+    maybe_enable_blackwell_cudnn_sdpa,
+    resolve_sdpa_dtype,
 )
 
 
@@ -42,6 +55,9 @@ class MemAttnState:
     has_seen: torch.Tensor    # [B, K] bool
     sensory: torch.Tensor     # [B, K, D, H16, W16]
     step_idx: int = 0
+    fifo_step: Optional[torch.Tensor] = None    # [B, K, M_recent] int32 (opt-in eval_mem_policy != "fifo" only)
+    prompt_step: Optional[torch.Tensor] = None  # [B, K] int32 (opt-in eval_mem_policy != "fifo" only)
+    fifo_qual: Optional[torch.Tensor] = None    # [B, K, M_recent] float32 (opt-in non-MemV3 quality tracking only)
 
 
 class ConvGRUCell2D(nn.Module):
@@ -87,6 +103,12 @@ class MemoryCrossAttentionLayer(nn.Module):
         self.ls1 = nn.Parameter(torch.full((dim,), 1e-2))
         self.ls2 = nn.Parameter(torch.full((dim,), 1e-2))
 
+    def _apply(self, fn: Any, recurse: bool = True):
+        res = super()._apply(fn, recurse=recurse)
+        if self.q_proj.weight.is_cuda:
+            maybe_enable_blackwell_cudnn_sdpa(self.q_proj.weight.device)
+        return res
+
     def forward(
         self,
         q_tokens: torch.Tensor,
@@ -103,6 +125,8 @@ class MemoryCrossAttentionLayer(nn.Module):
         k = self.k_proj(self.norm_kv(mem_k)).reshape(bk, m_n, nh, hd).transpose(1, 2)
         v = self.v_proj(mem_v).reshape(bk, m_n, nh, hd).transpose(1, 2)
 
+        if attn_mask is not None and attn_mask.dtype != torch.bool and attn_mask.dtype != q.dtype:
+            attn_mask = attn_mask.to(dtype=q.dtype)
         attn = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         attn = self.out_proj(attn.transpose(1, 2).reshape(bk, n, d))
         x = q_tokens + attn * self.ls1
@@ -142,12 +166,19 @@ class ObjectSummaryCrossAttentionBlock(nn.Module):
         bk, n, d = x.shape
         nh, hd = self.num_heads, self.head_dim
 
-        q_init = self.obj_queries.expand(bk, -1, -1)
+        q1 = (
+            self.q_to_x_q(self.norm_q(self.obj_queries))
+            .reshape(1, self.num_slots, nh, hd)
+            .transpose(1, 2)
+            .expand(bk, nh, self.num_slots, hd)
+            .contiguous()
+        )
         xn = self.norm_x(x)
-        q1 = self.q_to_x_q(self.norm_q(q_init)).reshape(bk, self.num_slots, nh, hd).transpose(1, 2)
         k1 = self.q_to_x_k(xn).reshape(bk, n, nh, hd).transpose(1, 2)
         v1 = self.q_to_x_v(xn).reshape(bk, n, nh, hd).transpose(1, 2)
-        slots = q_init + self.q_to_x_o(F.scaled_dot_product_attention(q1, k1, v1).transpose(1, 2).reshape(bk, self.num_slots, d))
+        slots = self.obj_queries + self.q_to_x_o(
+            F.scaled_dot_product_attention(q1, k1, v1).transpose(1, 2).reshape(bk, self.num_slots, d)
+        )
 
         sn = self.norm_s(slots)
         q2 = self.x_to_s_q(xn).reshape(bk, n, nh, hd).transpose(1, 2)
@@ -174,6 +205,8 @@ class MemoryBankAttentionPropagator(nn.Module):
         self.max_recent_frames = max_recent_frames
         self.max_total_slots = 1 + max_recent_frames
         self.train_fifo_size: int = 0
+        self.eval_mem_policy: str = parse_env_eval_mem_policy()
+        self.eval_mem_min_gap: int = parse_env_eval_mem_min_gap()
 
         self.key_enc = nn.Sequential(
             nn.Conv2d(mem_dim, mem_dim, kernel_size=3, padding=1, bias=False),
@@ -203,6 +236,33 @@ class MemoryBankAttentionPropagator(nn.Module):
             ConvNeXtBlock2D(mem_dim, kernel_size=5, mlp_ratio=2.0),
         )
 
+    def set_eval_mem_policy(self, policy: str = "fifo", min_gap: int = 4) -> None:
+        """Configure opt-in eval-only FIFO eviction (`'fifo'` default = 0.00e+00 legacy, `'spread'`, `'quality'`, `'recent_fifo'`)."""
+        self.eval_mem_policy = normalize_eval_mem_policy(policy)
+        self.eval_mem_min_gap = normalize_eval_mem_min_gap(min_gap)
+
+    def _maybe_apply_eval_mem_policy(
+        self,
+        prev_state: Any,
+        next_state: Any,
+        hp_mask: torch.Tensor,
+        wrote_mask: Optional[torch.Tensor],
+        probs: Optional[torch.Tensor] = None,
+        q_cur: Optional[torch.Tensor] = None,
+    ) -> Any:
+        if self.training or self.eval_mem_policy == "fifo":
+            return next_state
+        return apply_eval_mem_policy_to_state(
+            policy=self.eval_mem_policy,
+            min_gap=self.eval_mem_min_gap,
+            prev_state=prev_state,
+            next_state=next_state,
+            hp_mask=hp_mask,
+            wrote_mask=wrote_mask,
+            probs=probs,
+            q_cur=q_cur,
+        )
+
     def init_state(
         self,
         batch_size: int,
@@ -215,6 +275,29 @@ class MemoryBankAttentionPropagator(nn.Module):
         n = h16 * w16
         d = self.mem_dim
         m = self.max_recent_frames
+        use_eval_pol = (not self.training) and (self.eval_mem_policy != "fifo")
+        fifo_step = (
+            torch.full((batch_size, num_objects, m), -1, device=device, dtype=torch.int32)
+            if use_eval_pol
+            else None
+        )
+        prompt_step = (
+            torch.zeros((batch_size, num_objects), device=device, dtype=torch.int32)
+            if use_eval_pol
+            else None
+        )
+        init_fifo_qual = (
+            torch.full((batch_size, num_objects, m), -1.0, device=device, dtype=torch.float32)
+            if (
+                use_eval_pol
+                and (
+                    self.eval_mem_policy == "quality"
+                    or (self.eval_mem_policy == "spread" and getattr(self, "supports_quality_aux", False))
+                )
+                and not getattr(self, "supports_quality_ranked_fifo", False)
+            )
+            else None
+        )
         return MemAttnState(
             prompt_k=torch.zeros((batch_size, num_objects, n, d), device=device, dtype=dtype),
             prompt_v=torch.zeros((batch_size, num_objects, n, d), device=device, dtype=dtype),
@@ -224,6 +307,9 @@ class MemoryBankAttentionPropagator(nn.Module):
             has_seen=torch.zeros((batch_size, num_objects), device=device, dtype=torch.bool),
             sensory=torch.zeros((batch_size, num_objects, d, h16, w16), device=device, dtype=dtype),
             step_idx=0,
+            fifo_step=fifo_step,
+            prompt_step=prompt_step,
+            fifo_qual=init_fifo_qual,
         )
 
     def _effective_fifo_valid(self, fifo_valid: torch.Tensor) -> torch.Tensor:
@@ -232,6 +318,128 @@ class MemoryBankAttentionPropagator(nn.Module):
             n_drop = self.max_recent_frames - self.train_fifo_size
             return torch.cat([torch.zeros_like(fifo_valid[:, :, :n_drop]), fifo_valid[:, :, n_drop:]], dim=2)
         return fifo_valid
+
+    def _run_mem_cross_attn(
+        self,
+        q_bk: torch.Tensor,
+        prompt_k: torch.Tensor,
+        prompt_v: torch.Tensor,
+        fifo_k: torch.Tensor,
+        fifo_v: torch.Tensor,
+        has_seen: torch.Tensor,
+        fifo_valid: torch.Tensor,
+        hw: Tuple[int, int],
+        st_dtype: torch.dtype,
+        max_active_fifo_hint: Optional[int] = None,
+    ) -> torch.Tensor:
+        """Lossless active-slot sliced MemCrossAttn with mask-free `m_keep==0` path & shared additive bias."""
+        if q_bk.is_cuda and not torch.compiler.is_compiling():
+            maybe_enable_blackwell_cudnn_sdpa(q_bk.device)
+        bk, n, d = q_bk.shape
+        m_rec = self.max_recent_frames
+        m_keep = m_rec if max_active_fifo_hint is None else max(0, min(int(max_active_fifo_hint), m_rec))
+        if self.training and 0 < self.train_fifo_size < m_rec:
+            m_keep = min(m_keep, int(self.train_fifo_size))
+
+        if m_keep == 0:
+            # Guaranteed 0 valid FIFO slots -> only permanent prompt slot 0 is active,
+            # and `safe_valid[:, :, 0] == True` identically -> 100% mask-free SDPA (6x fewer keys)!
+            mem_k_flat = prompt_k.reshape(bk, n, d)
+            mem_v_flat = (prompt_v + self.slot_time_emb[:, 0:1, :, :].to(dtype=st_dtype)).reshape(bk, n, d)
+            attn_bias: Optional[torch.Tensor] = None
+        else:
+            m_start = m_rec - m_keep
+            fifo_k_act = fifo_k if m_start == 0 else fifo_k[:, :, m_start:]
+            fifo_v_act = fifo_v if m_start == 0 else fifo_v[:, :, m_start:]
+            fifo_valid_act = fifo_valid if m_start == 0 else fifo_valid[:, :, m_start:]
+
+            mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k_act], dim=2)
+            mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v_act], dim=2)
+            time_emb = self.slot_time_emb.to(dtype=st_dtype)
+            if m_start > 0:
+                time_emb = torch.cat([time_emb[:, :1], time_emb[:, 1 + m_start :]], dim=1)
+            mem_v = mem_v + time_emb.unsqueeze(0)
+
+            slot_valid = torch.cat([has_seen.unsqueeze(2), fifo_valid_act], dim=2)
+            any_valid = slot_valid.any(dim=2, keepdim=True)
+            safe_valid = slot_valid.clone()
+            safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
+
+            m_slots = 1 + m_keep
+            mem_k_flat = mem_k.reshape(bk, m_slots * n, d)
+            mem_v_flat = mem_v.reshape(bk, m_slots * n, d)
+            first_w = self.layers[0].q_proj.weight if len(self.layers) > 0 else None
+            sdpa_dtype = resolve_sdpa_dtype(q_bk, first_w)
+            attn_bias = bool_key_mask_to_additive_bias(
+                safe_valid.reshape(bk, m_slots),
+                repeat_per_slot=n,
+                dtype=sdpa_dtype,
+            )
+
+        x = q_bk
+        for layer in self.layers:
+            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_bias, hw=hw)
+        return x
+
+    def _compute_clip_hints(
+        self,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor],
+        has_seen_init: torch.Tensor,
+        fifo_valid_init: torch.Tensor,
+        state_was_none: bool,
+        init_step_idx: int,
+        mem_update_stride: int,
+    ) -> Tuple[List[bool], List[bool], List[Optional[int]]]:
+        """Single-transfer CPU clip hints `(any_prompt, any_non_prompt, fifo_bounds)` with exact TBPTT invariance."""
+        t = has_prompt.shape[1]
+        m_rec = self.max_recent_frames
+        stride = max(int(mem_update_stride), 1)
+
+        def _step_bound(step_i: int) -> int:
+            if step_i <= 1:
+                return 0
+            n_w = (step_i - 1) if stride <= 1 else ((step_i - 1) // stride)
+            return min(n_w, m_rec)
+
+        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
+            bounds: List[Optional[int]] = [
+                _step_bound(init_step_idx + i) if state_was_none else None for i in range(t)
+            ]
+            return [True] * t, [True] * t, bounds
+
+        if valid_objects is not None:
+            hp_valid = has_prompt.to(dtype=torch.bool) & valid_objects.to(dtype=torch.bool).unsqueeze(1)
+        else:
+            hp_valid = has_prompt.to(dtype=torch.bool)
+        seen_prefix = (hp_valid.to(torch.int32).cumsum(dim=1) > 0) | has_seen_init[:, None, :]
+        non_p_all = seen_prefix & (~hp_valid)
+        hp_any = hp_valid.any(dim=(0, 2))
+        np_any = non_p_all.any(dim=(0, 2))
+
+        if state_was_none:
+            flags = torch.cat([hp_any, np_any], dim=0).cpu().tolist()
+            any_p = [bool(v) for v in flags[:t]]
+            any_np = [bool(v) for v in flags[t:]]
+            cur_b = 0
+        else:
+            fifo_any = fifo_valid_init.any(dim=(0, 1))
+            flags = torch.cat([hp_any, np_any, fifo_any], dim=0).cpu().tolist()
+            any_p = [bool(v) for v in flags[:t]]
+            any_np = [bool(v) for v in flags[t : 2 * t]]
+            fifo_flags = flags[2 * t :]
+            cur_b = 0
+            for s_i, is_v in enumerate(fifo_flags):
+                if is_v:
+                    cur_b = m_rec - s_i
+                    break
+        bounds = []
+        for i in range(t):
+            bounds.append(cur_b)
+            step_i = init_step_idx + i
+            if any_np[i] and (stride <= 1 or step_i % stride == 0):
+                cur_b = min(cur_b + 1, m_rec)
+        return any_p, any_np, bounds
 
     def step_from_features(
         self,
@@ -250,6 +458,7 @@ class MemoryBankAttentionPropagator(nn.Module):
         has_any_prompt_hint: Optional[bool] = None,
         has_any_non_prompt_seen_hint: Optional[bool] = None,
         return_readout: bool = False,
+        max_active_fifo_hint: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         b, d, h16, w16 = f16.shape
         k = has_prompt.shape[1]
@@ -281,27 +490,18 @@ class MemoryBankAttentionPropagator(nn.Module):
         fifo_v = state.fifo_v.to(dtype=st_dtype)
         sensory_cur = state.sensory.to(dtype=st_dtype)
 
-        mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k], dim=2)
-        mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v], dim=2)
-        mem_v = mem_v + self.slot_time_emb.to(dtype=st_dtype).unsqueeze(0)
-        mem_valid = torch.cat([state.has_seen.unsqueeze(2), self._effective_fifo_valid(state.fifo_valid)], dim=2)
-
-        any_valid = mem_valid.any(dim=2, keepdim=True)
-        safe_valid = mem_valid.clone()
-        safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
-
-        m_tot = self.max_total_slots
-        mem_k_flat = mem_k.reshape(bk, m_tot * n, d)
-        mem_v_flat = mem_v.reshape(bk, m_tot * n, d)
-        attn_mask = (
-            safe_valid.reshape(bk, m_tot, 1)
-            .expand(bk, m_tot, n)
-            .reshape(bk, 1, 1, m_tot * n)
+        x = self._run_mem_cross_attn(
+            q_bk=q_bk,
+            prompt_k=prompt_k,
+            prompt_v=prompt_v,
+            fifo_k=fifo_k,
+            fifo_v=fifo_v,
+            has_seen=state.has_seen,
+            fifo_valid=state.fifo_valid,
+            hw=(h16, w16),
+            st_dtype=st_dtype,
+            max_active_fifo_hint=max_active_fifo_hint,
         )
-
-        x = q_bk
-        for layer in self.layers:
-            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
         x = self.obj_summary(x)
         readout_2d = x.transpose(1, 2).reshape(bk, d, h16, w16).to(dtype=st_dtype)
 
@@ -320,7 +520,11 @@ class MemoryBankAttentionPropagator(nn.Module):
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
             p_other = compute_other_masks(p_m, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             v_prompt_2d = mask_encoder(
                 f16_bk,
                 p_m.reshape(bk, 1, out_hw[0], out_hw[1]),
@@ -373,7 +577,11 @@ class MemoryBankAttentionPropagator(nn.Module):
         if do_fifo_write and has_non_prompt:
             probs = torch.softmax(logits.float(), dim=1)[:, 1:].to(dtype=st_dtype)
             pred_other = compute_other_masks(probs, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             v_pred_2d = mask_encoder(
                 f16_bk,
                 probs.reshape(bk, 1, out_hw[0], out_hw[1]),
@@ -415,6 +623,10 @@ class MemoryBankAttentionPropagator(nn.Module):
             sensory=next_sensory.to(dtype=st_dtype),
             step_idx=state.step_idx + 1,
         )
+        if (not self.training) and self.eval_mem_policy != "fifo":
+            _wrote = non_prompt_seen if (do_fifo_write and has_non_prompt) else None
+            _probs = probs if (do_fifo_write and has_non_prompt) else None
+            next_state = self._maybe_apply_eval_mem_policy(state, next_state, hp_mask, _wrote, _probs)
         if return_readout:
             return logits, obj_logits, aux_logits_8, next_state, readout
         return logits, obj_logits, aux_logits_8, next_state
@@ -437,6 +649,7 @@ class MemoryBankAttentionPropagator(nn.Module):
     ) -> Tuple[Any, ...]:
         b, t, _, h16, w16 = f16_seq.shape
         k = has_prompt.shape[2]
+        state_was_none = state is None
         if state is None:
             st_dtype = (
                 torch.get_autocast_dtype("cuda")
@@ -446,24 +659,16 @@ class MemoryBankAttentionPropagator(nn.Module):
             state = self.init_state(b, k, h16, w16, f16_seq.device, st_dtype)
 
         # Zero GPU->CPU syncs / 0 graph breaks under torch.compile & ONNX export (masked via torch.where);
-        # in eager mode, compute all prompt / non-prompt hints with a single vectorized transfer.
-        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
-            any_prompt_per_t = [True] * t
-            any_non_prompt_per_t = [True] * t
-        else:
-            if valid_objects is not None:
-                hp_valid = has_prompt.to(dtype=torch.bool) & valid_objects.to(dtype=torch.bool).unsqueeze(1)
-            else:
-                hp_valid = has_prompt.to(dtype=torch.bool)
-            seen_prefix = (hp_valid.to(torch.int32).cumsum(dim=1) > 0) | state.has_seen[:, None, :]
-            non_p_all = seen_prefix & (~hp_valid)
-            flags_cpu = (
-                torch.stack([hp_valid.any(dim=(0, 2)), non_p_all.any(dim=(0, 2))], dim=0)
-                .cpu()
-                .tolist()
-            )
-            any_prompt_per_t = [bool(v) for v in flags_cpu[0]]
-            any_non_prompt_per_t = [bool(v) for v in flags_cpu[1]]
+        # in eager mode, compute all prompt / non-prompt / active-FIFO hints with a single vectorized transfer.
+        any_prompt_per_t, any_non_prompt_per_t, fifo_bounds = self._compute_clip_hints(
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            has_seen_init=state.has_seen,
+            fifo_valid_init=state.fifo_valid,
+            state_was_none=state_was_none,
+            init_step_idx=state.step_idx,
+            mem_update_stride=mem_update_stride,
+        )
 
         logits_list: List[torch.Tensor] = []
         obj_list: List[torch.Tensor] = []
@@ -486,6 +691,7 @@ class MemoryBankAttentionPropagator(nn.Module):
                 has_any_prompt_hint=any_prompt_per_t[idx],
                 has_any_non_prompt_seen_hint=any_non_prompt_per_t[idx],
                 return_readout=return_mem_features,
+                max_active_fifo_hint=fifo_bounds[idx],
             )
             if return_mem_features:
                 logits_t, obj_t, aux_t, state, readout_t = step_out
@@ -597,7 +803,10 @@ class BidirectionalObjectQueryBlock(nn.Module):
         v1 = self.q_to_x_v(kv_v_in).reshape(bk, n + m_ptr, nh, hd).transpose(1, 2)
 
         pix_ok = torch.ones((bk, n), dtype=torch.bool, device=x.device)
-        q2x_mask = torch.cat([pix_ok, ptr_valid], dim=1).reshape(bk, 1, 1, n + m_ptr)
+        q2x_mask = bool_mask_to_additive_bias(
+            torch.cat([pix_ok, ptr_valid], dim=1).reshape(bk, 1, 1, n + m_ptr),
+            dtype=q1.dtype,
+        )
         s_delta = self.q_to_x_o(
             F.scaled_dot_product_attention(q1, k1, v1, attn_mask=q2x_mask).transpose(1, 2).reshape(bk, s, d)
         )
@@ -654,6 +863,11 @@ class MemoryBankAttentionPropagatorV2(nn.Module):
         self.num_layers = int(num_layers)
         self.max_recent_frames = max(int(max_recent_frames), 1)
         self.train_fifo_size: int = 0
+        _env_pol = parse_env_eval_mem_policy()
+        if _env_pol != "fifo":
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support DISTILL_VOS_EVAL_MEM_POLICY={_env_pol!r}"
+            )
         self.max_long_frames = max(int(max_long_frames), 1)
         self.long_term_stride = max(int(long_term_stride), 1)
         self.max_ptr_history = max(int(max_ptr_history), 1)
@@ -791,6 +1005,7 @@ class MemoryBankAttentionPropagatorV2(nn.Module):
         has_any_prompt_hint: Optional[bool] = None,
         has_any_non_prompt_seen_hint: Optional[bool] = None,
         return_readout: bool = False,
+        max_active_fifo_hint: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         b, d, h16, w16 = f16.shape
         k = has_prompt.shape[1]
@@ -856,9 +1071,15 @@ class MemoryBankAttentionPropagatorV2(nn.Module):
 
         sp_mask_flat = safe_sp_valid.reshape(bk, m_sp, 1).expand(bk, m_sp, n).reshape(bk, m_sp * n)
         ptr_mask_flat = safe_ptr_valid.reshape(bk, m_ptr)
-        attn_mask = torch.cat([sp_mask_flat, ptr_mask_flat], dim=1).reshape(bk, 1, 1, m_sp * n + m_ptr)
+        first_w = self.layers[0].q_proj.weight if len(self.layers) > 0 else None
+        attn_mask = bool_mask_to_additive_bias(
+            torch.cat([sp_mask_flat, ptr_mask_flat], dim=1).reshape(bk, 1, 1, m_sp * n + m_ptr),
+            dtype=resolve_sdpa_dtype(q_bk, first_w),
+        )
 
         # 3. Multi-layer Memory Cross-Attention (attends simultaneously to multi-horizon spatial + pointers!)
+        if q_bk.is_cuda and not torch.compiler.is_compiling():
+            maybe_enable_blackwell_cudnn_sdpa(q_bk.device)
         x = q_bk
         for layer in self.layers:
             x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
@@ -904,7 +1125,11 @@ class MemoryBankAttentionPropagatorV2(nn.Module):
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
             p_other = compute_other_masks(p_m, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
             v_prompt_bk = mask_encoder(
                 f16_bk,
@@ -970,7 +1195,11 @@ class MemoryBankAttentionPropagatorV2(nn.Module):
             write_tick = state.step_idx // eff_stride
             probs = torch.softmax(logits.float(), dim=1)[:, 1:].to(dtype=st_dtype)
             pred_other = compute_other_masks(probs, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             probs_bk = probs.reshape(bk, 1, out_hw[0], out_hw[1])
             v_pred_bk = mask_encoder(
                 f16_bk,
@@ -1350,10 +1579,12 @@ class AnchorCorrS16(nn.Module):
         attn_a = attn_ext_a[..., :nc].contiguous()  # [BK, N_c, N_c] FP32
         p_dust_a = attn_ext_a[..., nc:]             # [BK, N_c, 1]
 
-        p_warp_a = torch.bmm(attn_a, anc_mask_bk)  # [BK, N_c, 2]
+        # Stability (W25-AMP-2): keep FP32 mask warp & optical flow out of bf16 autocast
         coords_bk = coords.expand(bk, nc, 2).contiguous()
-        # Exact dustbin-weighted displacement E[y - x] (division-free: -> 0 smoothly as p_dust -> 1)
-        u_flow_a = torch.bmm(attn_a, coords_bk) - (1.0 - p_dust_a) * coords_bk  # [BK, N_c, 2]
+        with torch.amp.autocast(device_type=attn_a.device.type, enabled=False):
+            p_warp_a = torch.bmm(attn_a, anc_mask_bk)  # [BK, N_c, 2]
+            # Exact dustbin-weighted displacement E[y - x] (division-free: -> 0 smoothly as p_dust -> 1)
+            u_flow_a = torch.bmm(attn_a, coords_bk) - (1.0 - p_dust_a) * coords_bk  # [BK, N_c, 2]
 
         # Exact FG-vs-BG margin (safe on 1px / empty / full masks)
         fg_a = (anc_mask_bk[..., 1] > 0.05).unsqueeze(1)  # [BK, 1, N_c]
@@ -1392,10 +1623,10 @@ class AnchorCorrS16(nn.Module):
         p_cycle_p_b = (attn_p_b * a_rev_p_b).sum(dim=-1, keepdim=True)  # [B, N_c, 1]
 
         coords_b = coords.expand(b, nc, 2).contiguous()
-        u_flow_p_b = torch.bmm(attn_p_b, coords_b) - (1.0 - p_dust_p_b) * coords_b  # [B, N_c, 2]
-
         prev_mask_b = state.prev_mask.float().contiguous()  # [B, K, N_c, 2]
-        p_warp_p = torch.einsum("bij,bkjc->bkic", attn_p_b, prev_mask_b).reshape(bk, nc, 2)
+        with torch.amp.autocast(device_type=attn_p_b.device.type, enabled=False):
+            u_flow_p_b = torch.bmm(attn_p_b, coords_b) - (1.0 - p_dust_p_b) * coords_b  # [B, N_c, 2]
+            p_warp_p = torch.einsum("bij,bkjc->bkic", attn_p_b, prev_mask_b).reshape(bk, nc, 2)
 
         cos_prev_bk = cos_prev_b.unsqueeze(1).expand(b, k, nc, nc).reshape(bk, nc, nc)
         fg_p = (prev_mask_b[..., 1].reshape(bk, nc) > 0.05).unsqueeze(1)  # [BK, 1, N_c]
@@ -1498,6 +1729,7 @@ class MemoryBankAttentionPropagatorCorr16(MemoryBankAttentionPropagator):
         has_any_prompt_hint: Optional[bool] = None,
         has_any_non_prompt_seen_hint: Optional[bool] = None,
         return_readout: bool = False,
+        max_active_fifo_hint: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         b, d, h16, w16 = f16.shape
         k = has_prompt.shape[1]
@@ -1548,27 +1780,18 @@ class MemoryBankAttentionPropagatorCorr16(MemoryBankAttentionPropagator):
         fifo_v = m_st.fifo_v.to(dtype=st_dtype)
         sensory_cur = m_st.sensory.to(dtype=st_dtype)
 
-        mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k], dim=2)
-        mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v], dim=2)
-        mem_v = mem_v + self.slot_time_emb.to(dtype=st_dtype).unsqueeze(0)
-        slot_valid = torch.cat([m_st.has_seen.unsqueeze(2), self._effective_fifo_valid(m_st.fifo_valid)], dim=2)
-
-        any_valid = slot_valid.any(dim=2, keepdim=True)
-        safe_valid = slot_valid.clone()
-        safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
-
-        m_slots = self.max_total_slots
-        mem_k_flat = mem_k.reshape(bk, m_slots * n, d)
-        mem_v_flat = mem_v.reshape(bk, m_slots * n, d)
-        attn_mask = (
-            safe_valid.reshape(bk, m_slots, 1)
-            .expand(bk, m_slots, n)
-            .reshape(bk, 1, 1, m_slots * n)
+        x = self._run_mem_cross_attn(
+            q_bk=q_bk,
+            prompt_k=prompt_k,
+            prompt_v=prompt_v,
+            fifo_k=fifo_k,
+            fifo_v=fifo_v,
+            has_seen=m_st.has_seen,
+            fifo_valid=m_st.fifo_valid,
+            hw=(h16, w16),
+            st_dtype=st_dtype,
+            max_active_fifo_hint=max_active_fifo_hint,
         )
-
-        x = q_bk
-        for layer in self.layers:
-            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
         x = self.obj_summary(x)
         readout_2d = x.transpose(1, 2).reshape(bk, d, h16, w16).to(dtype=st_dtype) + corr_out_2d
 
@@ -1588,7 +1811,11 @@ class MemoryBankAttentionPropagatorCorr16(MemoryBankAttentionPropagator):
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
             p_other = compute_other_masks(p_m, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
             v_prompt = mask_encoder(
                 f16_bk,
@@ -1680,7 +1907,11 @@ class MemoryBankAttentionPropagatorCorr16(MemoryBankAttentionPropagator):
 
         if do_fifo_write and has_non_prompt:
             pred_other = compute_other_masks(probs, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             v_pred = mask_encoder(
                 f16_bk,
                 probs_bk,
@@ -1731,6 +1962,10 @@ class MemoryBankAttentionPropagatorCorr16(MemoryBankAttentionPropagator):
                 has_prev=new_seen,
             ),
         )
+        if (not self.training) and self.eval_mem_policy != "fifo":
+            next_state = self._maybe_apply_eval_mem_policy(
+                state, next_state, hp_mask, non_prompt_seen if (do_fifo_write and has_non_prompt) else None, probs
+            )
         if return_readout:
             return logits, obj_logits, aux_logits_8, next_state, readout
         return logits, obj_logits, aux_logits_8, next_state
@@ -1753,6 +1988,7 @@ class MemoryBankAttentionPropagatorCorr16(MemoryBankAttentionPropagator):
     ) -> Tuple[Any, ...]:
         b, t, _, h16, w16 = f16_seq.shape
         k = has_prompt.shape[2]
+        state_was_none = state is None
         if state is None:
             st_dtype = (
                 torch.get_autocast_dtype("cuda")
@@ -1761,23 +1997,15 @@ class MemoryBankAttentionPropagatorCorr16(MemoryBankAttentionPropagator):
             )
             state = self.init_state(b, k, h16, w16, f16_seq.device, st_dtype)
 
-        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
-            any_prompt_per_t = [True] * t
-            any_non_prompt_per_t = [True] * t
-        else:
-            if valid_objects is not None:
-                hp_valid = has_prompt.to(dtype=torch.bool) & valid_objects.to(dtype=torch.bool).unsqueeze(1)
-            else:
-                hp_valid = has_prompt.to(dtype=torch.bool)
-            seen_prefix = (hp_valid.to(torch.int32).cumsum(dim=1) > 0) | state.mem_state.has_seen[:, None, :]
-            non_p_all = seen_prefix & (~hp_valid)
-            flags_cpu = (
-                torch.stack([hp_valid.any(dim=(0, 2)), non_p_all.any(dim=(0, 2))], dim=0)
-                .cpu()
-                .tolist()
-            )
-            any_prompt_per_t = [bool(v) for v in flags_cpu[0]]
-            any_non_prompt_per_t = [bool(v) for v in flags_cpu[1]]
+        any_prompt_per_t, any_non_prompt_per_t, fifo_bounds = self._compute_clip_hints(
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            has_seen_init=state.mem_state.has_seen,
+            fifo_valid_init=state.mem_state.fifo_valid,
+            state_was_none=state_was_none,
+            init_step_idx=state.mem_state.step_idx,
+            mem_update_stride=mem_update_stride,
+        )
 
         logits_list: List[torch.Tensor] = []
         obj_list: List[torch.Tensor] = []
@@ -1800,6 +2028,7 @@ class MemoryBankAttentionPropagatorCorr16(MemoryBankAttentionPropagator):
                 has_any_prompt_hint=any_prompt_per_t[idx],
                 has_any_non_prompt_seen_hint=any_non_prompt_per_t[idx],
                 return_readout=return_mem_features,
+                max_active_fifo_hint=fifo_bounds[idx],
             )
             if return_mem_features:
                 logits_t, obj_t, aux_t, state, readout_t = step_out
@@ -1967,9 +2196,11 @@ class MFBankCorr16(AnchorCorrS16):
         attn_v = attn_ext_v[..., :nc].contiguous()
         p_dust_v = attn_ext_v[..., nc:]
 
-        p_warp_v = torch.bmm(attn_v, vis_mask_bk)
+        # Stability (W25-AMP-3): keep FP32 prev_vis warp & flow out of bf16 autocast
         coords_bk = coords.expand(bk, nc, 2).contiguous()
-        u_flow_v = torch.bmm(attn_v, coords_bk) - (1.0 - p_dust_v) * coords_bk
+        with torch.amp.autocast(device_type=attn_v.device.type, enabled=False):
+            p_warp_v = torch.bmm(attn_v, vis_mask_bk)
+            u_flow_v = torch.bmm(attn_v, coords_bk) - (1.0 - p_dust_v) * coords_bk
 
         fg_v = (vis_mask_bk[..., 1] > 0.05).unsqueeze(1)
         bg_v = ~fg_v
@@ -1998,7 +2229,8 @@ class MFBankCorr16(AnchorCorrS16):
         attn_loc = torch.softmax(c_loc.masked_fill(~valid_nb, -1e4) * scale_loc, dim=1)
 
         offsets_b = self._loc_offsets.to(device=phi_cur.device, dtype=torch.float32).unsqueeze(0).expand(b, 2, 49).contiguous()
-        loc_flow_b = torch.bmm(offsets_b, attn_loc.reshape(b, 49, nc).contiguous()).reshape(b, 2, hc, wc)
+        with torch.amp.autocast(device_type=offsets_b.device.type, enabled=False):
+            loc_flow_b = torch.bmm(offsets_b, attn_loc.reshape(b, 49, nc).contiguous()).reshape(b, 2, hc, wc)
         loc_peak_b = c_loc.masked_fill(~valid_nb, -2.0).amax(dim=1, keepdim=True)
         loc_emb_b = self.local_4d_proj(c_loc.masked_fill(~valid_nb, 0.0).to(dtype=st_dtype).contiguous()).float()
 
@@ -2100,6 +2332,7 @@ class MemoryBankAttentionPropagatorMFCorr16(MemoryBankAttentionPropagatorCorr16)
         has_any_prompt_hint: Optional[bool] = None,
         has_any_non_prompt_seen_hint: Optional[bool] = None,
         return_readout: bool = False,
+        max_active_fifo_hint: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         b, d, h16, w16 = f16.shape
         k = has_prompt.shape[1]
@@ -2148,25 +2381,18 @@ class MemoryBankAttentionPropagatorMFCorr16(MemoryBankAttentionPropagatorCorr16)
         fifo_v = m_st.fifo_v.to(dtype=st_dtype)
         sensory_cur = m_st.sensory.to(dtype=st_dtype)
 
-        mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k], dim=2)
-        mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v], dim=2)
-        mem_v = mem_v + self.slot_time_emb.to(dtype=st_dtype).unsqueeze(0)
-        slot_valid = torch.cat([m_st.has_seen.unsqueeze(2), self._effective_fifo_valid(m_st.fifo_valid)], dim=2)
-
-        any_valid = slot_valid.any(dim=2, keepdim=True)
-        safe_valid = slot_valid.clone()
-        safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
-
-        m_slots = self.max_total_slots
-        mem_k_flat = mem_k.reshape(bk, m_slots * n, d)
-        mem_v_flat = mem_v.reshape(bk, m_slots * n, d)
-        attn_mask = (
-            safe_valid.reshape(bk, m_slots, 1).expand(bk, m_slots, n).reshape(bk, 1, 1, m_slots * n)
+        x = self._run_mem_cross_attn(
+            q_bk=q_bk,
+            prompt_k=prompt_k,
+            prompt_v=prompt_v,
+            fifo_k=fifo_k,
+            fifo_v=fifo_v,
+            has_seen=m_st.has_seen,
+            fifo_valid=m_st.fifo_valid,
+            hw=(h16, w16),
+            st_dtype=st_dtype,
+            max_active_fifo_hint=max_active_fifo_hint,
         )
-
-        x = q_bk
-        for layer in self.layers:
-            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
         x = self.obj_summary(x)
         readout_2d = x.transpose(1, 2).reshape(bk, d, h16, w16).to(dtype=st_dtype) + corr_out_2d
 
@@ -2185,7 +2411,11 @@ class MemoryBankAttentionPropagatorMFCorr16(MemoryBankAttentionPropagatorCorr16)
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
             p_other = compute_other_masks(p_m, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
             v_prompt = mask_encoder(
                 f16_bk, p_m_bk, p_other.reshape(bk, 1, out_hw[0], out_hw[1])
@@ -2246,7 +2476,10 @@ class MemoryBankAttentionPropagatorMFCorr16(MemoryBankAttentionPropagatorCorr16)
 
         # Branchless occlusion-frozen `t_prev_vis` bank update
         max_p = pred_dual[..., 1].float().amax(dim=-1)
-        area_s16 = pred_dual[..., 0].float().sum(dim=-1)
+        if (hc, wc) == (h16, w16):
+            area_s16 = pred_dual[..., 0].float().sum(dim=-1)
+        else:
+            area_s16 = probs_bk.float().sum(dim=(-2, -1)).reshape(b, k) * (1.0 / 256.0)
         is_conf_vis = (
             new_seen
             & (~hp_mask)
@@ -2275,7 +2508,11 @@ class MemoryBankAttentionPropagatorMFCorr16(MemoryBankAttentionPropagatorCorr16)
 
         if do_fifo_write and has_non_prompt:
             pred_other = compute_other_masks(probs, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             v_pred = mask_encoder(
                 f16_bk, probs_bk, pred_other.reshape(bk, 1, out_hw[0], out_hw[1])
             ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
@@ -2326,6 +2563,10 @@ class MemoryBankAttentionPropagatorMFCorr16(MemoryBankAttentionPropagatorCorr16)
                 prev_vis_age=next_prev_vis_age,
             ),
         )
+        if (not self.training) and self.eval_mem_policy != "fifo":
+            next_state = self._maybe_apply_eval_mem_policy(
+                state, next_state, hp_mask, non_prompt_seen if (do_fifo_write and has_non_prompt) else None, probs
+            )
         if return_readout:
             return logits, obj_logits, aux_logits_8, next_state, readout
         return logits, obj_logits, aux_logits_8, next_state
@@ -2811,6 +3052,7 @@ class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFC
         has_any_non_prompt_seen_hint: Optional[bool] = None,
         return_readout: bool = False,
         return_coarse: bool = False,
+        max_active_fifo_hint: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         b, d, h16, w16 = f16.shape
         k = has_prompt.shape[1]
@@ -2865,25 +3107,18 @@ class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFC
         fifo_v = m_st.fifo_v.to(dtype=st_dtype)
         sensory_cur = m_st.sensory.to(dtype=st_dtype)
 
-        mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k], dim=2)
-        mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v], dim=2)
-        mem_v = mem_v + self.slot_time_emb.to(dtype=st_dtype).unsqueeze(0)
-        slot_valid = torch.cat([m_st.has_seen.unsqueeze(2), self._effective_fifo_valid(m_st.fifo_valid)], dim=2)
-
-        any_valid = slot_valid.any(dim=2, keepdim=True)
-        safe_valid = slot_valid.clone()
-        safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
-
-        m_slots = self.max_total_slots
-        mem_k_flat = mem_k.reshape(bk, m_slots * n, d)
-        mem_v_flat = mem_v.reshape(bk, m_slots * n, d)
-        attn_mask = (
-            safe_valid.reshape(bk, m_slots, 1).expand(bk, m_slots, n).reshape(bk, 1, 1, m_slots * n)
+        x = self._run_mem_cross_attn(
+            q_bk=q_bk,
+            prompt_k=prompt_k,
+            prompt_v=prompt_v,
+            fifo_k=fifo_k,
+            fifo_v=fifo_v,
+            has_seen=m_st.has_seen,
+            fifo_valid=m_st.fifo_valid,
+            hw=(h16, w16),
+            st_dtype=st_dtype,
+            max_active_fifo_hint=max_active_fifo_hint,
         )
-
-        x = q_bk
-        for layer in self.layers:
-            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
         x = self.obj_summary(x)
         readout_2d = x.transpose(1, 2).reshape(bk, d, h16, w16).to(dtype=st_dtype) + corr_out_2d
 
@@ -2905,7 +3140,11 @@ class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFC
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
             p_other = compute_other_masks(p_m, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
             v_prompt = mask_encoder(
                 f16_bk, p_m_bk, p_other.reshape(bk, 1, out_hw[0], out_hw[1])
@@ -3007,7 +3246,10 @@ class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFC
 
         # Branchless occlusion-frozen `t_prev_vis` bank + Huber/ETTT fast-weight update
         max_p = pred_dual[..., 1].float().amax(dim=-1)
-        area_s16 = pred_dual[..., 0].float().sum(dim=-1)
+        if (hc, wc) == (h16, w16):
+            area_s16 = pred_dual[..., 0].float().sum(dim=-1)
+        else:
+            area_s16 = probs_bk.float().sum(dim=(-2, -1)).reshape(b, k) * (1.0 / 256.0)
         is_conf_vis = (
             new_seen
             & (~hp_mask)
@@ -3051,7 +3293,11 @@ class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFC
 
         if do_fifo_write and has_non_prompt:
             pred_other = compute_other_masks(probs, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             v_pred = mask_encoder(
                 f16_bk, probs_bk, pred_other.reshape(bk, 1, out_hw[0], out_hw[1])
             ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
@@ -3108,6 +3354,10 @@ class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFC
                 prev_prob_s8=next_prev_prob_s8,
             ),
         )
+        if (not self.training) and self.eval_mem_policy != "fifo":
+            next_state = self._maybe_apply_eval_mem_policy(
+                state, next_state, hp_mask, non_prompt_seen if (do_fifo_write and has_non_prompt) else None, probs
+            )
         if return_readout and return_coarse:
             return logits, obj_logits, aux_logits_8, next_state, readout, coarse_logits_4
         if return_readout:
@@ -3151,6 +3401,7 @@ class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFC
             )
         b, t, _, h16, w16 = f16_seq.shape
         k = has_prompt.shape[2]
+        state_was_none = state is None
         if state is None:
             if f16_seq.is_cuda and torch.is_autocast_enabled("cuda"):
                 st_dtype = torch.get_autocast_dtype("cuda")
@@ -3160,23 +3411,15 @@ class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFC
                 st_dtype = f16_seq.dtype
             state = self.init_state(b, k, h16, w16, f16_seq.device, st_dtype)
 
-        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
-            any_prompt_per_t = [True] * t
-            any_non_prompt_per_t = [True] * t
-        else:
-            if valid_objects is not None:
-                hp_valid = has_prompt.to(dtype=torch.bool) & valid_objects.to(dtype=torch.bool).unsqueeze(1)
-            else:
-                hp_valid = has_prompt.to(dtype=torch.bool)
-            seen_prefix = (hp_valid.to(torch.int32).cumsum(dim=1) > 0) | state.mem_state.has_seen[:, None, :]
-            non_p_all = seen_prefix & (~hp_valid)
-            flags_cpu = (
-                torch.stack([hp_valid.any(dim=(0, 2)), non_p_all.any(dim=(0, 2))], dim=0)
-                .cpu()
-                .tolist()
-            )
-            any_prompt_per_t = [bool(v) for v in flags_cpu[0]]
-            any_non_prompt_per_t = [bool(v) for v in flags_cpu[1]]
+        any_prompt_per_t, any_non_prompt_per_t, fifo_bounds = self._compute_clip_hints(
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            has_seen_init=state.mem_state.has_seen,
+            fifo_valid_init=state.mem_state.fifo_valid,
+            state_was_none=state_was_none,
+            init_step_idx=state.mem_state.step_idx,
+            mem_update_stride=mem_update_stride,
+        )
 
         logits_list = []
         obj_list = []
@@ -3201,6 +3444,7 @@ class MemoryBankAttentionPropagatorDiscMFCorr16(MemoryBankAttentionPropagatorMFC
                 has_any_non_prompt_seen_hint=any_non_prompt_per_t[idx],
                 return_readout=return_mem_features,
                 return_coarse=True,
+                max_active_fifo_hint=fifo_bounds[idx],
             )
             if return_mem_features:
                 logits_t, obj_t, aux_t, state, readout_t, coarse_t = step_out
@@ -3380,7 +3624,8 @@ class ObjPtrCrossAttnModule(nn.Module):
         has_mass = (w_sum > 1e-4).to(dtype=torch.float32)
         w_norm = (w / w_sum.clamp_min(1e-4)).contiguous()  # [B, K, Nm]
         coords = _make_norm_coords(hm, wm, mask_2d.device).expand(b, nm, 2).contiguous()  # [B, Nm, 2]
-        cent = (torch.bmm(w_norm, coords) * has_mass).clamp(-1.0, 1.0)
+        with torch.amp.autocast(device_type=w_norm.device.type, enabled=False):
+            cent = (torch.bmm(w_norm, coords) * has_mass).clamp(-1.0, 1.0)
         return cent.to(dtype=st_dtype)
 
     def extract_pointer_and_centroid(
@@ -3397,14 +3642,16 @@ class ObjPtrCrossAttnModule(nn.Module):
         has_mass = (w_sum > 1e-4).to(dtype=torch.float32)
         w_norm = (w / w_sum.clamp_min(1e-4)).contiguous()  # [B, K, N]
 
-        # [B, K, N] -> [BK, 1, N] bmm [BK, N, D] -> [BK, 1, D] (strictly contiguous)
+        # [B, K, N] -> [BK, 1, N] bmm [BK, N, D] -> [BK, 1, D] (strictly contiguous FP32 under autocast; W25-AMP-4)
         feat_tok = feat_2d.float().reshape(b * k, d, n).transpose(1, 2).contiguous()
-        fg_vec = (torch.bmm(w_norm.reshape(b * k, 1, n).contiguous(), feat_tok).squeeze(1)).reshape(b, k, d)
+        with torch.amp.autocast(device_type=feat_tok.device.type, enabled=False):
+            fg_vec = (torch.bmm(w_norm.reshape(b * k, 1, n).contiguous(), feat_tok).squeeze(1)).reshape(b, k, d)
         fg_vec = fg_vec * has_mass
         ptr = self.ptr_extract(fg_vec.reshape(b * k, d).to(dtype=st_dtype)).reshape(b, k, d).to(dtype=st_dtype)
 
         coords = _make_norm_coords(h16, w16, feat_2d.device).expand(b, n, 2).contiguous()
-        cent = (torch.bmm(w_norm, coords) * has_mass).clamp(-1.0, 1.0).to(dtype=st_dtype)
+        with torch.amp.autocast(device_type=w_norm.device.type, enabled=False):
+            cent = (torch.bmm(w_norm, coords) * has_mass).clamp(-1.0, 1.0).to(dtype=st_dtype)
         return ptr, cent
 
     @staticmethod
@@ -3463,7 +3710,6 @@ class ObjPtrCrossAttnModule(nn.Module):
             ],
             dim=2,
         )  # [B, K, 18]
-        ptr_attn_mask = ptr_valid.reshape(bk, 1, 1, s_total).contiguous()
 
         # 2. Spatial-to-Pointer Cross-Attention (`[BK, N, D]` attends to 18 compact temporal pointers)
         hp_n = self.ptr_attn_heads
@@ -3480,6 +3726,11 @@ class ObjPtrCrossAttnModule(nn.Module):
         k_p = kv_p[:, :, 0].transpose(1, 2).contiguous()
         v_p = kv_p[:, :, 1].transpose(1, 2).contiguous()
 
+        ptr_attn_mask = bool_key_mask_to_additive_bias(
+            ptr_valid.reshape(bk, s_total),
+            repeat_per_slot=1,
+            dtype=q_sp.dtype,
+        )
         sp_attn = F.scaled_dot_product_attention(q_sp, k_p, v_p, attn_mask=ptr_attn_mask)
         sp_flat = sp_attn.transpose(1, 2).contiguous().reshape(bk * n, self.ptr_attn_dim)
         sp_out = (
@@ -3515,14 +3766,19 @@ class ObjPtrCrossAttnModule(nn.Module):
         act_f = active_objects.to(dtype=st_dtype).unsqueeze(-1)  # [B, K, 1]
         inst_in = (cur_tok + hist_mean + last_c_emb) * act_f  # [B, K, D]
 
-        # Strict zero-leakage K-object mask: active i attends ONLY to active j; inactive i attends ONLY to self
-        eye_k = torch.eye(k, dtype=torch.bool, device=readout.device).unsqueeze(0)  # [1, K, K]
-        cross_mask = ((active_objects[:, :, None] & active_objects[:, None, :]) | eye_k).unsqueeze(1).contiguous()
-
         qkv_c = self.cross_qkv(self.cross_norm1(inst_in).reshape(bk, d)).reshape(b, k, 3, h, hd)
         qc = qkv_c[:, :, 0].transpose(1, 2).contiguous()
         kc = qkv_c[:, :, 1].transpose(1, 2).contiguous()
         vc = qkv_c[:, :, 2].transpose(1, 2).contiguous()
+        if k == 1:
+            cross_mask: Optional[torch.Tensor] = None
+        else:
+            # Strict zero-leakage K-object mask: active i attends ONLY to active j; inactive i attends ONLY to self
+            eye_k = torch.eye(k, dtype=torch.bool, device=readout.device).unsqueeze(0)  # [1, K, K]
+            cross_mask = bool_mask_to_additive_bias(
+                ((active_objects[:, :, None] & active_objects[:, None, :]) | eye_k).unsqueeze(1),
+                dtype=qc.dtype,
+            )
         c_attn = F.scaled_dot_product_attention(qc, kc, vc, attn_mask=cross_mask)
         inst_mid = inst_in + self.cross_out(c_attn.transpose(1, 2).contiguous().reshape(bk, d)).reshape(b, k, d)
         ffn_h = F.gelu(self.cross_fc1(self.cross_norm2(inst_mid).reshape(bk, d)))
@@ -3751,6 +4007,7 @@ class MemoryBankAttentionPropagatorObjPtr(MemoryBankAttentionPropagatorDiscMFCor
         has_any_non_prompt_seen_hint: Optional[bool] = None,
         return_readout: bool = False,
         return_coarse: bool = False,
+        max_active_fifo_hint: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         b, d, h16, w16 = f16.shape
         k = has_prompt.shape[1]
@@ -3807,25 +4064,18 @@ class MemoryBankAttentionPropagatorObjPtr(MemoryBankAttentionPropagatorDiscMFCor
         fifo_v = m_st.fifo_v.to(dtype=st_dtype)
         sensory_cur = m_st.sensory.to(dtype=st_dtype)
 
-        mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k], dim=2)
-        mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v], dim=2)
-        mem_v = mem_v + self.slot_time_emb.to(dtype=st_dtype).unsqueeze(0)
-        slot_valid = torch.cat([m_st.has_seen.unsqueeze(2), self._effective_fifo_valid(m_st.fifo_valid)], dim=2)
-
-        any_valid = slot_valid.any(dim=2, keepdim=True)
-        safe_valid = slot_valid.clone()
-        safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
-
-        m_slots = self.max_total_slots
-        mem_k_flat = mem_k.reshape(bk, m_slots * n, d)
-        mem_v_flat = mem_v.reshape(bk, m_slots * n, d)
-        attn_mask = (
-            safe_valid.reshape(bk, m_slots, 1).expand(bk, m_slots, n).reshape(bk, 1, 1, m_slots * n)
+        x = self._run_mem_cross_attn(
+            q_bk=q_bk,
+            prompt_k=prompt_k,
+            prompt_v=prompt_v,
+            fifo_k=fifo_k,
+            fifo_v=fifo_v,
+            has_seen=m_st.has_seen,
+            fifo_valid=m_st.fifo_valid,
+            hw=(h16, w16),
+            st_dtype=st_dtype,
+            max_active_fifo_hint=max_active_fifo_hint,
         )
-
-        x = q_bk
-        for layer in self.layers:
-            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
         x = self.obj_summary(x)
         readout_2d = x.transpose(1, 2).reshape(bk, d, h16, w16).to(dtype=st_dtype) + corr_out_2d
 
@@ -3847,7 +4097,11 @@ class MemoryBankAttentionPropagatorObjPtr(MemoryBankAttentionPropagatorDiscMFCor
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
             p_other = compute_other_masks(p_m, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
             v_prompt = mask_encoder(
                 f16_bk, p_m_bk, p_other.reshape(bk, 1, out_hw[0], out_hw[1])
@@ -3966,7 +4220,11 @@ class MemoryBankAttentionPropagatorObjPtr(MemoryBankAttentionPropagatorDiscMFCor
         next_prev_prob_s8 = torch.where(new_seen[:, :, None, None], cur_prob_s8, c_st.prev_prob_s8.to(dtype=st_dtype))
 
         max_p = pred_dual[..., 1].float().amax(dim=-1)
-        area_s16 = pred_dual[..., 0].float().sum(dim=-1)
+        if (hc, wc) == (h16, w16):
+            pred_mask_s16 = pred_dual[..., 0].reshape(b, k, h16, w16)
+        else:
+            pred_mask_s16 = F.interpolate(probs_bk.float(), size=(h16, w16), mode="area").reshape(b, k, h16, w16)
+        area_s16 = pred_mask_s16.float().sum(dim=(-2, -1))
         is_conf_vis = (
             new_seen
             & (~hp_mask)
@@ -4011,7 +4269,11 @@ class MemoryBankAttentionPropagatorObjPtr(MemoryBankAttentionPropagatorDiscMFCor
         v_pred: Optional[torch.Tensor] = None
         if do_fifo_write and has_non_prompt:
             pred_other = compute_other_masks(probs, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             v_pred = mask_encoder(
                 f16_bk, probs_bk, pred_other.reshape(bk, 1, out_hw[0], out_hw[1])
             ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
@@ -4038,10 +4300,6 @@ class MemoryBankAttentionPropagatorObjPtr(MemoryBankAttentionPropagatorDiscMFCor
             next_fifo_valid = m_st.fifo_valid
 
         # Update Wave-16 ObjPtrBank (reuse v_pred when computed, else readout; strictly occlusion-frozen!)
-        if (hc, wc) == (h16, w16):
-            pred_mask_s16 = pred_dual[..., 0].reshape(b, k, h16, w16)
-        else:
-            pred_mask_s16 = F.interpolate(probs_bk.float(), size=(h16, w16), mode="area").reshape(b, k, h16, w16)
         next_ptr_state = self.obj_ptr.update_ptr_state(
             ptr_state=p_st,
             feat_2d_prompt=v_prompt,
@@ -4086,6 +4344,10 @@ class MemoryBankAttentionPropagatorObjPtr(MemoryBankAttentionPropagatorDiscMFCor
             ),
             ptr_state=next_ptr_state,
         )
+        if (not self.training) and self.eval_mem_policy != "fifo":
+            next_state = self._maybe_apply_eval_mem_policy(
+                state, next_state, hp_mask, non_prompt_seen if (do_fifo_write and has_non_prompt) else None, probs
+            )
         if return_readout and return_coarse:
             return logits, obj_logits, aux_logits_8, next_state, readout, coarse_logits_4
         if return_readout:
@@ -4165,11 +4427,12 @@ class MemQualityHead(nn.Module):
         has_m = (w_sum > 1e-4).to(dtype=torch.float32)  # [B, K, 1]
         w_norm = (w / w_sum.clamp_min(1e-4)).contiguous()  # [B, K, N]
 
-        # Strictly contiguous bmm for mask-weighted foreground feature pooling
+        # Strictly contiguous FP32 bmm for mask-weighted foreground feature pooling (W25-AMP-5)
         r_tok = readout.float().reshape(bk, d, n).transpose(1, 2).contiguous()  # [BK, N, D]
-        fg_vec = (
-            torch.bmm(w_norm.reshape(bk, 1, n).contiguous(), r_tok).squeeze(1).reshape(b, k, d) * has_m
-        )  # [B, K, D] FP32
+        with torch.amp.autocast(device_type=r_tok.device.type, enabled=False):
+            fg_vec = (
+                torch.bmm(w_norm.reshape(bk, 1, n).contiguous(), r_tok).squeeze(1).reshape(b, k, d) * has_m
+            )  # [B, K, D] FP32
 
         # Appearance consistency vs permanent t=0 GT anchor pointer
         seen_prev_f = has_seen_prev.to(dtype=torch.float32)
@@ -4341,6 +4604,7 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
         return_readout: bool = False,
         return_coarse: bool = False,
         return_quality: bool = False,
+        max_active_fifo_hint: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         b, d, h16, w16 = f16.shape
         k = has_prompt.shape[1]
@@ -4397,25 +4661,18 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
         fifo_v = m_st.fifo_v.to(dtype=st_dtype)
         sensory_cur = m_st.sensory.to(dtype=st_dtype)
 
-        mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k], dim=2)
-        mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v], dim=2)
-        mem_v = mem_v + self.slot_time_emb.to(dtype=st_dtype).unsqueeze(0)
-        slot_valid = torch.cat([m_st.has_seen.unsqueeze(2), self._effective_fifo_valid(m_st.fifo_valid)], dim=2)
-
-        any_valid = slot_valid.any(dim=2, keepdim=True)
-        safe_valid = slot_valid.clone()
-        safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
-
-        m_slots = self.max_total_slots
-        mem_k_flat = mem_k.reshape(bk, m_slots * n, d)
-        mem_v_flat = mem_v.reshape(bk, m_slots * n, d)
-        attn_mask = (
-            safe_valid.reshape(bk, m_slots, 1).expand(bk, m_slots, n).reshape(bk, 1, 1, m_slots * n)
+        x = self._run_mem_cross_attn(
+            q_bk=q_bk,
+            prompt_k=prompt_k,
+            prompt_v=prompt_v,
+            fifo_k=fifo_k,
+            fifo_v=fifo_v,
+            has_seen=m_st.has_seen,
+            fifo_valid=m_st.fifo_valid,
+            hw=(h16, w16),
+            st_dtype=st_dtype,
+            max_active_fifo_hint=max_active_fifo_hint,
         )
-
-        x = q_bk
-        for layer in self.layers:
-            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
         x = self.obj_summary(x)
         readout_2d = x.transpose(1, 2).reshape(bk, d, h16, w16).to(dtype=st_dtype) + corr_out_2d
 
@@ -4437,7 +4694,11 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
             p_other = compute_other_masks(p_m, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
             v_prompt = mask_encoder(
                 f16_bk, p_m_bk, p_other.reshape(bk, 1, out_hw[0], out_hw[1])
@@ -4528,7 +4789,8 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
             pred_mask_s16 = F.interpolate(probs_bk.float(), size=(h16, w16), mode="area").reshape(b, k, h16, w16)
 
         max_p = pred_dual[..., 1].float().amax(dim=-1)
-        area_s16 = pred_dual[..., 0].float().sum(dim=-1)
+        # 128M-P1-05: native stride-16 visibility area (unaffected by max_corr_tokens cap at high res)
+        area_s16 = pred_mask_s16.float().sum(dim=(-2, -1))
         pred_iou, pred_occ = self.mem_quality(
             readout=readout,
             probs_s16=pred_mask_s16,
@@ -4632,7 +4894,11 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
         v_pred_gated: Optional[torch.Tensor] = None
         if do_fifo_write and has_non_prompt:
             pred_other = compute_other_masks(probs, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             v_pred = mask_encoder(
                 f16_bk, probs_bk, pred_other.reshape(bk, 1, out_hw[0], out_hw[1])
             ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
@@ -4705,6 +4971,16 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
             ),
             ptr_state=next_ptr_state,
         )
+        if (not self.training) and self.eval_mem_policy != "fifo":
+            q_eval = (pred_iou.float() * torch.sigmoid(pred_occ.float())).clamp(0.0, 1.0)
+            next_state = self._maybe_apply_eval_mem_policy(
+                state,
+                next_state,
+                hp_mask,
+                (non_prompt_seen & qual_ok) if (do_fifo_write and has_non_prompt) else None,
+                probs,
+                q_eval,
+            )
         if return_quality:
             qual_pack = (pred_iou, pred_occ, disc_s16_map)
             if return_readout and return_coarse:
@@ -4759,6 +5035,7 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
             )
         b, t, _, h16, w16 = f16_seq.shape
         k = has_prompt.shape[2]
+        state_was_none = state is None
         if state is None:
             if f16_seq.is_cuda and torch.is_autocast_enabled("cuda"):
                 st_dtype = torch.get_autocast_dtype("cuda")
@@ -4768,23 +5045,15 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
                 st_dtype = f16_seq.dtype
             state = self.init_state(b, k, h16, w16, f16_seq.device, st_dtype)
 
-        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
-            any_prompt_per_t = [True] * t
-            any_non_prompt_per_t = [True] * t
-        else:
-            if valid_objects is not None:
-                hp_valid = has_prompt.to(dtype=torch.bool) & valid_objects.to(dtype=torch.bool).unsqueeze(1)
-            else:
-                hp_valid = has_prompt.to(dtype=torch.bool)
-            seen_prefix = (hp_valid.to(torch.int32).cumsum(dim=1) > 0) | state.mem_state.has_seen[:, None, :]
-            non_p_all = seen_prefix & (~hp_valid)
-            flags_cpu = (
-                torch.stack([hp_valid.any(dim=(0, 2)), non_p_all.any(dim=(0, 2))], dim=0)
-                .cpu()
-                .tolist()
-            )
-            any_prompt_per_t = [bool(v) for v in flags_cpu[0]]
-            any_non_prompt_per_t = [bool(v) for v in flags_cpu[1]]
+        any_prompt_per_t, any_non_prompt_per_t, fifo_bounds = self._compute_clip_hints(
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            has_seen_init=state.mem_state.has_seen,
+            fifo_valid_init=state.mem_state.fifo_valid,
+            state_was_none=state_was_none,
+            init_step_idx=state.mem_state.step_idx,
+            mem_update_stride=mem_update_stride,
+        )
 
         logits_list = []
         obj_list = []
@@ -4813,6 +5082,7 @@ class MemoryBankAttentionPropagatorMemQuality(MemoryBankAttentionPropagatorObjPt
                 return_readout=return_mem_features,
                 return_coarse=return_coarse,
                 return_quality=True,
+                max_active_fifo_hint=fifo_bounds[idx],
             )
             if return_mem_features and return_coarse:
                 logits_t, obj_t, aux_t, state, readout_t, coarse_t, qual_pack = step_out
@@ -4997,6 +5267,7 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
         return_coarse: bool = False,
         return_quality: bool = False,
         return_multimask: bool = False,
+        max_active_fifo_hint: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         b, d, h16, w16 = f16.shape
         k = has_prompt.shape[1]
@@ -5053,25 +5324,18 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
         fifo_v = m_st.fifo_v.to(dtype=st_dtype)
         sensory_cur = m_st.sensory.to(dtype=st_dtype)
 
-        mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k], dim=2)
-        mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v], dim=2)
-        mem_v = mem_v + self.slot_time_emb.to(dtype=st_dtype).unsqueeze(0)
-        slot_valid = torch.cat([m_st.has_seen.unsqueeze(2), self._effective_fifo_valid(m_st.fifo_valid)], dim=2)
-
-        any_valid = slot_valid.any(dim=2, keepdim=True)
-        safe_valid = slot_valid.clone()
-        safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
-
-        m_slots = self.max_total_slots
-        mem_k_flat = mem_k.reshape(bk, m_slots * n, d)
-        mem_v_flat = mem_v.reshape(bk, m_slots * n, d)
-        attn_mask = (
-            safe_valid.reshape(bk, m_slots, 1).expand(bk, m_slots, n).reshape(bk, 1, 1, m_slots * n)
+        x = self._run_mem_cross_attn(
+            q_bk=q_bk,
+            prompt_k=prompt_k,
+            prompt_v=prompt_v,
+            fifo_k=fifo_k,
+            fifo_v=fifo_v,
+            has_seen=m_st.has_seen,
+            fifo_valid=m_st.fifo_valid,
+            hw=(h16, w16),
+            st_dtype=st_dtype,
+            max_active_fifo_hint=max_active_fifo_hint,
         )
-
-        x = q_bk
-        for layer in self.layers:
-            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
         x = self.obj_summary(x)
         readout_2d = x.transpose(1, 2).reshape(bk, d, h16, w16).to(dtype=st_dtype) + corr_out_2d
 
@@ -5093,7 +5357,11 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
             p_other = compute_other_masks(p_m, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
             v_prompt = mask_encoder(
                 f16_bk, p_m_bk, p_other.reshape(bk, 1, out_hw[0], out_hw[1])
@@ -5175,7 +5443,7 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
         else:
             pred_mask_0_s16 = F.interpolate(probs_0_bk.float(), size=(h16, w16), mode="area").reshape(b, k, h16, w16)
         max_p_0 = pred_dual_0[..., 1].float().amax(dim=-1)
-        area_0 = pred_dual_0[..., 0].float().sum(dim=-1)
+        area_0 = pred_mask_0_s16.float().sum(dim=(-2, -1))
 
         # m=0 uses EXACT parent MemQualityHead -> 0.00e+00 warm-start from trained Wave-17 `sprint_memiou`!
         pred_iou_0, pred_occ = self.mem_quality(
@@ -5205,7 +5473,7 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
             else:
                 probs_m_s16 = F.interpolate(probs_m4_bk, size=(h16, w16), mode="area").reshape(b, k, h16, w16)
             max_p_m = dual_m[..., 1].float().amax(dim=-1)
-            area_m = dual_m[..., 0].float().sum(dim=-1)
+            area_m = probs_m_s16.float().sum(dim=(-2, -1))
             cand_ious.append(
                 self.mem_quality.score_candidate_iou(
                     cand_idx=cand_m - 1,
@@ -5254,7 +5522,7 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
         else:
             pred_mask_s16 = F.interpolate(probs_bk.float(), size=(h16, w16), mode="area").reshape(b, k, h16, w16)
         max_p = pred_dual[..., 1].float().amax(dim=-1)
-        area_s16 = pred_dual[..., 0].float().sum(dim=-1)
+        area_s16 = pred_mask_s16.float().sum(dim=(-2, -1))
 
         is_conf_vis_base = (
             new_seen
@@ -5351,7 +5619,11 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
         v_pred_gated: Optional[torch.Tensor] = None
         if do_fifo_write and has_non_prompt:
             pred_other = compute_other_masks(probs, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             v_pred = mask_encoder(
                 f16_bk, probs_bk, pred_other.reshape(bk, 1, out_hw[0], out_hw[1])
             ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
@@ -5423,6 +5695,16 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
             ),
             ptr_state=next_ptr_state,
         )
+        if (not self.training) and self.eval_mem_policy != "fifo":
+            q_eval = (pred_iou.float() * torch.sigmoid(pred_occ.float())).clamp(0.0, 1.0)
+            next_state = self._maybe_apply_eval_mem_policy(
+                state,
+                next_state,
+                hp_mask,
+                (non_prompt_seen & qual_ok) if (do_fifo_write and has_non_prompt) else None,
+                probs,
+                q_eval,
+            )
         extras: List[Any] = []
         if return_readout:
             extras.append(readout)
@@ -5473,6 +5755,7 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
             )
         b, t, _, h16, w16 = f16_seq.shape
         k = has_prompt.shape[2]
+        state_was_none = state is None
         if state is None:
             if f16_seq.is_cuda and torch.is_autocast_enabled("cuda"):
                 st_dtype = torch.get_autocast_dtype("cuda")
@@ -5482,23 +5765,15 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
                 st_dtype = f16_seq.dtype
             state = self.init_state(b, k, h16, w16, f16_seq.device, st_dtype)
 
-        if torch.onnx.is_in_onnx_export() or torch.compiler.is_compiling():
-            any_prompt_per_t = [True] * t
-            any_non_prompt_per_t = [True] * t
-        else:
-            if valid_objects is not None:
-                hp_valid = has_prompt.to(dtype=torch.bool) & valid_objects.to(dtype=torch.bool).unsqueeze(1)
-            else:
-                hp_valid = has_prompt.to(dtype=torch.bool)
-            seen_prefix = (hp_valid.to(torch.int32).cumsum(dim=1) > 0) | state.mem_state.has_seen[:, None, :]
-            non_p_all = seen_prefix & (~hp_valid)
-            flags_cpu = (
-                torch.stack([hp_valid.any(dim=(0, 2)), non_p_all.any(dim=(0, 2))], dim=0)
-                .cpu()
-                .tolist()
-            )
-            any_prompt_per_t = [bool(v) for v in flags_cpu[0]]
-            any_non_prompt_per_t = [bool(v) for v in flags_cpu[1]]
+        any_prompt_per_t, any_non_prompt_per_t, fifo_bounds = self._compute_clip_hints(
+            has_prompt=has_prompt,
+            valid_objects=valid_objects,
+            has_seen_init=state.mem_state.has_seen,
+            fifo_valid_init=state.mem_state.fifo_valid,
+            state_was_none=state_was_none,
+            init_step_idx=state.mem_state.step_idx,
+            mem_update_stride=mem_update_stride,
+        )
 
         logits_list = []
         obj_list = []
@@ -5530,6 +5805,7 @@ class MemoryBankAttentionPropagatorMultiMask(MemoryBankAttentionPropagatorMemQua
                 return_coarse=return_coarse,
                 return_quality=return_quality,
                 return_multimask=True,
+                max_active_fifo_hint=fifo_bounds[idx],
             )
             logits_t, obj_t, aux_t, state = step_out[0], step_out[1], step_out[2], step_out[3]
             pos = 4
@@ -5717,6 +5993,7 @@ class MemoryBankAttentionPropagatorMemV3(MemoryBankAttentionPropagatorMemQuality
         return_readout: bool = False,
         return_coarse: bool = False,
         return_quality: bool = False,
+        max_active_fifo_hint: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         b, d, h16, w16 = f16.shape
         k = has_prompt.shape[1]
@@ -5773,25 +6050,18 @@ class MemoryBankAttentionPropagatorMemV3(MemoryBankAttentionPropagatorMemQuality
         fifo_v = m_st.fifo_v.to(dtype=st_dtype)
         sensory_cur = m_st.sensory.to(dtype=st_dtype)
 
-        mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k], dim=2)
-        mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v], dim=2)
-        mem_v = mem_v + self.slot_time_emb.to(dtype=st_dtype).unsqueeze(0)
-        slot_valid = torch.cat([m_st.has_seen.unsqueeze(2), self._effective_fifo_valid(m_st.fifo_valid)], dim=2)
-
-        any_valid = slot_valid.any(dim=2, keepdim=True)
-        safe_valid = slot_valid.clone()
-        safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
-
-        m_slots = self.max_total_slots
-        mem_k_flat = mem_k.reshape(bk, m_slots * n, d)
-        mem_v_flat = mem_v.reshape(bk, m_slots * n, d)
-        attn_mask = (
-            safe_valid.reshape(bk, m_slots, 1).expand(bk, m_slots, n).reshape(bk, 1, 1, m_slots * n)
+        x = self._run_mem_cross_attn(
+            q_bk=q_bk,
+            prompt_k=prompt_k,
+            prompt_v=prompt_v,
+            fifo_k=fifo_k,
+            fifo_v=fifo_v,
+            has_seen=m_st.has_seen,
+            fifo_valid=m_st.fifo_valid,
+            hw=(h16, w16),
+            st_dtype=st_dtype,
+            max_active_fifo_hint=max_active_fifo_hint,
         )
-
-        x = q_bk
-        for layer in self.layers:
-            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
         x = self.obj_summary(x)
         readout_2d = x.transpose(1, 2).reshape(bk, d, h16, w16).to(dtype=st_dtype) + corr_out_2d
 
@@ -5813,7 +6083,11 @@ class MemoryBankAttentionPropagatorMemV3(MemoryBankAttentionPropagatorMemQuality
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
             p_other = compute_other_masks(p_m, hp_mask)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
             if getattr(mask_encoder, "supports_comp_mem", False):
                 p_comp_fg = compute_competitor_max_masks(p_m, valid_objects=valid_objects, seen_objects=hp_mask)
@@ -5908,7 +6182,8 @@ class MemoryBankAttentionPropagatorMemV3(MemoryBankAttentionPropagatorMemQuality
             pred_mask_s16 = F.interpolate(probs_bk.float(), size=(h16, w16), mode="area").reshape(b, k, h16, w16)
 
         max_p = pred_dual[..., 1].float().amax(dim=-1)
-        area_s16 = pred_dual[..., 0].float().sum(dim=-1)
+        # 128M-P1-05: native stride-16 visibility area (unaffected by max_corr_tokens cap at high res)
+        area_s16 = pred_mask_s16.float().sum(dim=(-2, -1))
         pred_iou, pred_occ = self.mem_quality(
             readout=readout,
             probs_s16=pred_mask_s16,
@@ -6012,7 +6287,11 @@ class MemoryBankAttentionPropagatorMemV3(MemoryBankAttentionPropagatorMemQuality
         v_pred_gated: Optional[torch.Tensor] = None
         if do_fifo_write and has_non_prompt:
             pred_other = compute_other_masks(probs, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             if getattr(mask_encoder, "supports_comp_mem", False):
                 pred_comp_fg = compute_competitor_max_masks(probs, valid_objects=valid_objects, seen_objects=new_seen)
                 v_pred = mask_encoder(
@@ -6115,6 +6394,15 @@ class MemoryBankAttentionPropagatorMemV3(MemoryBankAttentionPropagatorMemQuality
             ptr_state=next_ptr_state,
             fifo_qual=next_fifo_qual.to(dtype=st_dtype),
         )
+        if (not self.training) and self.eval_mem_policy != "fifo":
+            next_state = self._maybe_apply_eval_mem_policy(
+                state,
+                next_state,
+                hp_mask,
+                (non_prompt_seen & qual_ok) if (do_fifo_write and has_non_prompt) else None,
+                probs,
+                q_score,
+            )
         if return_quality:
             qual_pack = (pred_iou, pred_occ, disc_s16_map)
             if return_readout and return_coarse:
@@ -6318,13 +6606,12 @@ class LocalCorrS8(nn.Module):
             mo_cat, kernel_size=ws, dilation=int(dilation), padding=pad
         ).reshape(b, 2 * k, p25, h8, w8)
         m_win = mo_win[:, :k]
-        o_win = mo_win[:, k:]
 
         attn_sim = attn_25 * sim_25                                        # [B, 25, H8, W8]
         tot_sim_num = attn_sim.sum(dim=1, keepdim=True)                    # [B, 1, H8, W8] shared across K!
-        a_e = attn_25.unsqueeze(1)                                         # [B, 1, 25, H8, W8]
-        warped_local = (a_e * m_win).sum(dim=2)                            # [B, K, H8, W8]
-        warped_other = (a_e * o_win).sum(dim=2)                            # [B, K, H8, W8]
+        ro = (attn_25.unsqueeze(1) * mo_win).sum(dim=2)                    # [B, 2*K, H8, W8] fused self + other!
+        warped_local = ro[:, :k]                                           # [B, K, H8, W8]
+        warped_other = ro[:, k:]                                           # [B, K, H8, W8]
         fg_sim_num = (attn_sim.unsqueeze(1) * m_win).sum(dim=2)            # [B, K, H8, W8]
         bg_sim_num = tot_sim_num - fg_sim_num                              # exact sum(a * s * (1 - m))!
 
@@ -6458,6 +6745,7 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
         return_readout: bool = False,
         return_coarse: bool = False,
         return_quality: bool = False,
+        max_active_fifo_hint: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         b, d, h16, w16 = f16.shape
         k = has_prompt.shape[1]
@@ -6527,25 +6815,18 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
         fifo_v = m_st.fifo_v.to(dtype=st_dtype)
         sensory_cur = m_st.sensory.to(dtype=st_dtype)
 
-        mem_k = torch.cat([prompt_k.unsqueeze(2), fifo_k], dim=2)
-        mem_v = torch.cat([prompt_v.unsqueeze(2), fifo_v], dim=2)
-        mem_v = mem_v + self.slot_time_emb.to(dtype=st_dtype).unsqueeze(0)
-        slot_valid = torch.cat([m_st.has_seen.unsqueeze(2), self._effective_fifo_valid(m_st.fifo_valid)], dim=2)
-
-        any_valid = slot_valid.any(dim=2, keepdim=True)
-        safe_valid = slot_valid.clone()
-        safe_valid[:, :, 0] = safe_valid[:, :, 0] | (~any_valid[:, :, 0])
-
-        m_slots = self.max_total_slots
-        mem_k_flat = mem_k.reshape(bk, m_slots * n, d)
-        mem_v_flat = mem_v.reshape(bk, m_slots * n, d)
-        attn_mask = (
-            safe_valid.reshape(bk, m_slots, 1).expand(bk, m_slots, n).reshape(bk, 1, 1, m_slots * n)
+        x = self._run_mem_cross_attn(
+            q_bk=q_bk,
+            prompt_k=prompt_k,
+            prompt_v=prompt_v,
+            fifo_k=fifo_k,
+            fifo_v=fifo_v,
+            has_seen=m_st.has_seen,
+            fifo_valid=m_st.fifo_valid,
+            hw=(h16, w16),
+            st_dtype=st_dtype,
+            max_active_fifo_hint=max_active_fifo_hint,
         )
-
-        x = q_bk
-        for layer in self.layers:
-            x = layer(x, mem_k_flat, mem_v_flat, attn_mask=attn_mask, hw=(h16, w16))
         x = self.obj_summary(x)
         readout_2d = x.transpose(1, 2).reshape(bk, d, h16, w16).to(dtype=st_dtype) + corr_out_2d
 
@@ -6567,7 +6848,11 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
             p_other = compute_other_masks(p_m, hp_mask)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
             if getattr(mask_encoder, "supports_comp_mem", False):
                 p_comp_fg = compute_competitor_max_masks(p_m, valid_objects=valid_objects, seen_objects=hp_mask)
@@ -6639,7 +6924,16 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
                 h8=h8,
                 w8=w8,
             )
-            if getattr(mask_decoder, "supports_s8_corr", False):
+            if getattr(mask_decoder, "supports_comp_ic2", False):
+                dec_out = mask_decoder(
+                    readout=readout, f16=f16, p8=p8, p4=p4, out_hw=out_hw,
+                    return_aux=return_aux, valid_objects=valid_objects, seen_objects=new_seen,
+                    warped_prev_s8=warped_prev_s8, prev_flow_conf_s8=prev_flow_conf_s8,
+                    return_pass1=return_coarse, local_corr_s8=local_corr_s8,
+                    corr_2d=corr_2d, disc_2d=disc_2d, prompt_ptr=p_st.prompt_ptr,
+                    has_seen_prev=has_seen_prev_valid & (~hp_mask),
+                )
+            elif getattr(mask_decoder, "supports_s8_corr", False):
                 dec_out = mask_decoder(
                     readout=readout, f16=f16, p8=p8, p4=p4, out_hw=out_hw,
                     return_aux=return_aux, valid_objects=valid_objects, seen_objects=new_seen,
@@ -6685,7 +6979,8 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
             pred_mask_s16 = F.interpolate(probs_bk.float(), size=(h16, w16), mode="area").reshape(b, k, h16, w16)
 
         max_p = pred_dual[..., 1].float().amax(dim=-1)
-        area_s16 = pred_dual[..., 0].float().sum(dim=-1)
+        # 128M-P1-05: native stride-16 visibility area (unaffected by max_corr_tokens cap at high res)
+        area_s16 = pred_mask_s16.float().sum(dim=(-2, -1))
         pred_iou, pred_occ = self.mem_quality(
             readout=readout,
             probs_s16=pred_mask_s16,
@@ -6794,7 +7089,11 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
         v_pred_gated: Optional[torch.Tensor] = None
         if do_fifo_write and has_non_prompt:
             pred_other = compute_other_masks(probs, valid_objects)
-            f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            f16_bk = (
+                f16
+                if getattr(mask_encoder, "supports_kshared_f16", False)
+                else f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
+            )
             if getattr(mask_encoder, "supports_comp_mem", False):
                 pred_comp_fg = compute_competitor_max_masks(probs, valid_objects=valid_objects, seen_objects=new_seen)
                 v_pred = mask_encoder(
@@ -6913,6 +7212,15 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
             fifo_qual=next_fifo_qual.to(dtype=st_dtype),
             s8_state=next_s8_state,
         )
+        if (not self.training) and self.eval_mem_policy != "fifo":
+            next_state = self._maybe_apply_eval_mem_policy(
+                state,
+                next_state,
+                hp_mask,
+                (non_prompt_seen & qual_ok) if (do_fifo_write and has_non_prompt) else None,
+                probs,
+                q_score,
+            )
         if return_quality:
             qual_pack = (pred_iou, pred_occ, disc_s16_map)
             if return_readout and return_coarse:
@@ -7513,6 +7821,7 @@ class MemoryBankAttentionPropagatorMemS8(MemoryBankAttentionPropagatorS8Corr):
         return_readout: bool = False,
         return_coarse: bool = False,
         return_quality: bool = False,
+        max_active_fifo_hint: Optional[int] = None,
     ) -> Tuple[Any, ...]:
         old_s8 = state.s8_state
         assert isinstance(old_s8, MemS8BankState)
@@ -7534,6 +7843,7 @@ class MemoryBankAttentionPropagatorMemS8(MemoryBankAttentionPropagatorS8Corr):
             return_readout=return_readout,
             return_coarse=return_coarse,
             return_quality=True,
+            max_active_fifo_hint=max_active_fifo_hint,
         )
         base_next = out[3]
         pred_iou, pred_occ = out[-1][0], out[-1][1]
@@ -7792,13 +8102,20 @@ class ReIDObjPtrCrossAttnModule(ObjPtrCrossAttnModule):
 
         z_pix = self._encode_reid_pix(f16) if z_pix is None else z_pix  # [B, N, D_r] FP32
         z_pix_t = z_pix.transpose(1, 2).contiguous()  # [B, D_r, N] FP32
-        pos_flat = ptr_state.reid_pos_ptr.float().reshape(b, k * m_pos, d_r).contiguous()
-        neg_flat = ptr_state.reid_neg_ptr.float().reshape(b, k * m_neg, d_r).contiguous()
+        pn_flat = torch.cat(
+            [
+                ptr_state.reid_pos_ptr.float().reshape(b, k * m_pos, d_r),
+                ptr_state.reid_neg_ptr.float().reshape(b, k * m_neg, d_r),
+            ],
+            dim=1,
+        ).contiguous()
 
-        # Strictly FP32 cosine similarities under bf16 autocast (zero W22-STAB-1 downcasts)
+        # Strictly FP32 cosine similarities under bf16 autocast (1 shared bmm reading z_pix_t ONCE!)
         with torch.amp.autocast(device_type=z_pix.device.type, enabled=False):
-            pos_cos = torch.bmm(pos_flat, z_pix_t).reshape(b, k, m_pos, n)  # [B, K, M_pos, N] FP32
-            neg_cos = torch.bmm(neg_flat, z_pix_t).reshape(b, k, m_neg, n)  # [B, K, M_neg, N] FP32
+            pn_cos = torch.bmm(pn_flat, z_pix_t)  # [B, K*(M_pos+M_neg), N] FP32
+        pos_cos_raw, neg_cos_raw = pn_cos.split((k * m_pos, k * m_neg), dim=1)
+        pos_cos = pos_cos_raw.reshape(b, k, m_pos, n)  # [B, K, M_pos, N] FP32
+        neg_cos = neg_cos_raw.reshape(b, k, m_neg, n)  # [B, K, M_neg, N] FP32
 
         pos_v = ptr_state.reid_pos_valid
         neg_v = ptr_state.reid_neg_valid

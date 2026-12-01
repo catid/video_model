@@ -26,6 +26,7 @@ from PIL import Image
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -689,13 +690,26 @@ def test_decode_hflip_tta_streaming_bit_exact_parity() -> None:
         z2_raw = torch.randn((13, 4, 20, 28), generator=g, dtype=dtype)
         z2_unfl = torch.flip(z2_raw, dims=(-1,))
 
-        p_ref = combine_hflip_tta_probs(z1, z2_unfl)
-        z_ref = combine_hflip_tta_logits(z1, z2_unfl)
-        z_hmm_ref, _ = apply_hmm_bayes_to_multiobj_logits(
-            z_ref, object_first_frames=[0, 3, 7], stay_prob=0.80, gamma=0.50, thresh=0.50,
-        )
-
         for orig_hw in ((20, 28), (30, 42)):
+            # `128M-P1-09` fix: resize logits to `orig_hw` BEFORE softmax/combining so
+            # H-flip TTA and duplicate-model ensembles match raw single-pass eval bit-for-bit.
+            z1_up = (
+                F.interpolate(z1.float(), size=orig_hw, mode="bilinear", align_corners=False)
+                if orig_hw != (20, 28)
+                else z1.float()
+            )
+            z2_up = (
+                F.interpolate(z2_unfl.float(), size=orig_hw, mode="bilinear", align_corners=False)
+                if orig_hw != (20, 28)
+                else z2_unfl.float()
+            )
+            p_ref = combine_hflip_tta_probs(z1_up, z2_up)
+            z_ref = combine_hflip_tta_logits(z1_up, z2_up)
+            eff_topk = max(1, min(orig_hw[0] * orig_hw[1], int(round(16.0 * (orig_hw[0] * orig_hw[1]) / (20.0 * 28.0)))))
+            z_hmm_ref, _ = apply_hmm_bayes_to_multiobj_logits(
+                z_ref, object_first_frames=[0, 3, 7], stay_prob=0.80, gamma=0.50, thresh=0.50, presence_topk=eff_topk,
+            )
+
             for chunk_t in (1, 4, 13):
                 s_raw = decode_hflip_tta_streaming(
                     z1, z2_raw, orig_hw=orig_hw, device=torch.device("cpu"),

@@ -1,5 +1,9 @@
 """Video-Native ~128M HyenaND + Full Attention VOS Model Suite."""
 
+from .attnres import (
+    SpatialAttnResRouter,
+    VideoViT5AttnResBackbone,
+)
 from .base_vos import (
     NEG_INF_LOGIT,
     BaseDistillVOS,
@@ -9,6 +13,9 @@ from .base_vos import (
     move_state_tree_device,
     soft_aggregate_logits,
     tensor_tree_nbytes,
+)
+from .compic2 import (
+    PS4xCompIC2MaskDecoder,
 )
 from .components import (
     CompAwareMaskValueEncoder,
@@ -47,6 +54,7 @@ from .distill_vos_models import (
     WAVE21_DISTILL_ARCH_NAMES,
     WAVE22_DISTILL_ARCH_NAMES,
     WAVE24_DISTILL_ARCH_NAMES,
+    WAVE25_DISTILL_ARCH_NAMES,
     CausalVideoDistillVOS,
     CausalVideoVOSState,
     Windowed3DVideoDistillVOS,
@@ -115,9 +123,12 @@ __all__ = [
     "WAVE21_DISTILL_ARCH_NAMES",
     "WAVE22_DISTILL_ARCH_NAMES",
     "WAVE24_DISTILL_ARCH_NAMES",
+    "WAVE25_DISTILL_ARCH_NAMES",
     "SUPPORTED_DISTILL_ARCH_NAMES",
     "STUDENT_FEATURE_DIMS",
     "NEG_INF_LOGIT",
+    "SpatialAttnResRouter",
+    "VideoViT5AttnResBackbone",
     "BaseDistillVOS",
     "ChunkCarryState",
     "CausalVideoDistillVOS",
@@ -134,6 +145,7 @@ __all__ = [
     "MultiMaskUncIterCorr2PassMaskDecoder",
     "PS4xUncIterCorr2PassMaskDecoder",
     "PS4xS8CorrMaskDecoder",
+    "PS4xCompIC2MaskDecoder",
     "PS4xMS8FiLMMaskDecoder",
     "PS4xMemS8MaskDecoder",
     "MultiTapSimpleFPNNeck",

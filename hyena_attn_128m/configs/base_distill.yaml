@@ -311,6 +311,10 @@ train:
   val_every: 0
   save_every_sec: 900
   save_every: 0
+  # Opt-in Wave-25 co-basin Fork-After-Rewind checkpoint saving (0.0 -> off; e.g. 0.60 pre-decay)
+  save_fork_frac: 0.0
+  # Opt-in Wave-25 fork checkpoint path to branch a decorrelated seed/aug trajectory (null -> off)
+  resume_from_fork: null
 
 ddp:
   bucket_cap_mb: 50
@@ -344,6 +348,9 @@ eval:
   max_videos: null
   # Opt-in zero-train-cost HMM-Bayes temporal gating at evaluation (false -> disabled)
   hmm_bayes: false
+  # Wave-25 causal HMM mode when hmm_bayes=true: "causal_v3b" (strictly forward-only HMM-v3b, 0 future leak),
+  # "causal" (forward-only stationary filter), or "offline" (legacy forward-backward smoother)
+  hmm_mode: causal_v3b
   hmm_stay_prob: 0.80
   hmm_gamma: 0.50
   hmm_presence_topk: 16
@@ -354,3 +361,7 @@ eval:
   tta_hflip: false
   # Opt-in zero-train-cost streaming multi-scale TTA scales ("1.0" -> exact Wave-16 single-scale parity; e.g. "1.0,1.15")
   tta_scales: "1.0"
+  # Opt-in Wave-25 zero-train-cost causal Pass-1-tracked 3-tier tiny-object (0 < a0 < 1.0%) ROI-Zoom-v3 (false -> disabled)
+  roi_zoom_v3: false
+  # Opt-in Wave-25 M-PAD16-1 right/bottom mult-of-16 eval padding & logit crop (false -> exact legacy eval)
+  pad16: false

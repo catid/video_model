@@ -1,0 +1,33 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_vit5_s8_sprint_s8corr_orthrope_128m (128.96M params)
+# Wave-25 128M-P1-01 1-Var From-Scratch Ablation: identical to vid_vit5_s8_sprint_s8corr_128m (128,960,252 params)
+# with strictly orthogonal split-half 3D/2D RoPE (`rope_orthogonal=True`, `||R(p)x|| == ||x||`, exact relative
+# invariance `R(p1)^T R(p2) == R(p2 - p1)`) + 128M-P1-05 native high-res `area_s16` fix!
+# NOTE: From-scratch ablation only (do NOT warm-start from legacy non-orthogonal RoPE checkpoints).
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_vit5_s8_sprint_s8corr_orthrope_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

@@ -35,6 +35,7 @@ from src.models import (
     WAVE21_DISTILL_ARCH_NAMES,
     WAVE22_DISTILL_ARCH_NAMES,
     WAVE24_DISTILL_ARCH_NAMES,
+    WAVE25_DISTILL_ARCH_NAMES,
     AnchorCorrS16,
     CausalSTAsymKVAttentionBlock,
     CausalGDN2State,
@@ -66,6 +67,7 @@ from src.models import (
     ObjPtrCrossAttnModule,
     ReIDObjPtrBankState,
     ReIDObjPtrCrossAttnModule,
+    PS4xCompIC2MaskDecoder,
     PS4xMemS8MaskDecoder,
     PS4xMS8FiLMMaskDecoder,
     PS4xS8CorrMaskDecoder,
@@ -96,6 +98,7 @@ NEXTGEN_ARCHS = (
     + WAVE21_DISTILL_ARCH_NAMES
     + WAVE22_DISTILL_ARCH_NAMES
     + WAVE24_DISTILL_ARCH_NAMES
+    + WAVE25_DISTILL_ARCH_NAMES
 )
 
 
@@ -138,6 +141,7 @@ def test_all_6_models_parameter_matched_128m():
     assert len(WAVE21_DISTILL_ARCH_NAMES) == 2
     assert len(WAVE22_DISTILL_ARCH_NAMES) == 1
     assert len(WAVE24_DISTILL_ARCH_NAMES) == 2
+    assert len(WAVE25_DISTILL_ARCH_NAMES) == 2
     assert (
         SUPPORTED_DISTILL_ARCH_NAMES
         == DISTILL_ARCH_NAMES
@@ -156,6 +160,7 @@ def test_all_6_models_parameter_matched_128m():
         + WAVE21_DISTILL_ARCH_NAMES
         + WAVE22_DISTILL_ARCH_NAMES
         + WAVE24_DISTILL_ARCH_NAMES
+        + WAVE25_DISTILL_ARCH_NAMES
     )
     counts = {}
     for arch in SUPPORTED_DISTILL_ARCH_NAMES:
@@ -7714,7 +7719,7 @@ def test_wave23_chunk_carry_capability_and_chunk0_bit_exact_parity():
         "vid_hhha_memv2_128m",
         "vid_hhaa_3d_native_128m",
     )
-    assert len(SUPPORTED_DISTILL_ARCH_NAMES) == 43
+    assert len(SUPPORTED_DISTILL_ARCH_NAMES) == 45
     b, t, k, h, w = 2, 3, 2, 64, 96
     torch.manual_seed(2301)
     frames = torch.randn(b, t, 3, h, w, device=DEVICE)

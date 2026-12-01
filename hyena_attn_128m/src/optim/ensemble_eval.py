@@ -8,8 +8,9 @@ its own `arch`, persisted `ref_hw`, and `window_t`) by streaming probability-ave
    per-resolution static FFT filter caches before the next member runs (strictly OOM-proof even
    on long multi-object MOSE clips or with `--eval-tta-hflip`!).
 2. Combines all CPU-offloaded member (and optional H-flip TTA) passes in bounded `<= 128 MB`
-   time-chunks via `decode_multiscale_tta_streaming` (FP32 softmax -> optional unflip ->
-   bilinear resize of probabilities to native `(orig_h, orig_w)` -> exact weighted average).
+   time-chunks via `decode_multiscale_tta_streaming` (optional unflip -> bilinear resize of logits
+   to native `(orig_h, orig_w)` -> FP32 softmax -> exact weighted average, matching single-pass
+   raw evaluation bit-for-bit on duplicate members).
 3. Supports standalone CLI (`python -m src.optim.ensemble_eval`) with both single-GPU and
    multi-GPU `torchrun` LPT DDP sharding, `--all-5ds`, `--eval-tta-hflip`, optional
    `--sequential-offload`, and atomic PID-tagged JSON output.
@@ -35,9 +36,12 @@ import torch.nn as nn
 from src.security import safe_torch_load
 
 from src.optim.eval_utils import (
+    ROIZoomV3Config,
     _extract_learned_occ_logits,
     _gather_and_summarize,
+    _predict_video_maybe_pad16,
     _preserve_training_caches,
+    apply_causal_roi_zoom_v3_to_video,
     assign_videos_lpt,
     decode_multiscale_tta_streaming,
     get_vos_dataset_classes,
@@ -290,11 +294,15 @@ def evaluate_ensemble_items(
     window_sizes: Optional[Sequence[int]] = None,
     eval_tta_hflip: bool = False,
     eval_hmm_bayes: bool = False,
+    hmm_mode: str = "causal_v3b",
     hmm_stay_prob: float = 0.80,
     hmm_gamma: float = 0.50,
     hmm_presence_topk: int = 16,
     hmm_thresh: float = 0.50,
     hmm_use_learned_occ: bool = True,
+    eval_roi_zoom_v3: bool = False,
+    roi_zoom_cfg: Optional[ROIZoomV3Config] = None,
+    eval_pad16: bool = False,
     sequential_offload: bool = False,
     chunk_t: int = 16,
 ) -> Tuple[List[Dict[str, Any]], int]:
@@ -345,7 +353,7 @@ def evaluate_ensemble_items(
             first_frame_map = item.get("object_first_frame_idx", {})
             obj_first_frames = (
                 [int(first_frame_map.get(oid, 0)) for oid in object_ids]
-                if eval_hmm_bayes
+                if (eval_hmm_bayes or eval_roi_zoom_v3)
                 else None
             )
 
@@ -365,40 +373,98 @@ def evaluate_ensemble_items(
 
                 try:
                     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                        logits_orig = model_m.predict_video(
+                        logits_orig = _predict_video_maybe_pad16(
+                            model_m,
                             frames=frames_dev,
                             prompt_masks=prompts_dev,
                             has_prompt=has_prompt,
                             valid_objects=valid_objects,
                             window_size=win_m,
+                            pad16=eval_pad16,
                         )
-                    pass_logits_cpu.append(logits_orig[0].detach().cpu())
-                    pass_is_flipped.append(False)
-                    pass_weights.append(w_m * pass_scale)
-                    if eval_hmm_bayes and hmm_use_learned_occ:
-                        pass_occs.append(
-                            _extract_learned_occ_logits(model_m, t_len, k, torch.device("cpu"))
-                        )
+                    logits_orig_cpu = logits_orig[0].detach().cpu()
+                    occ_orig = (
+                        _extract_learned_occ_logits(model_m, t_len, k, torch.device("cpu"))
+                        if ((eval_hmm_bayes and hmm_use_learned_occ) or eval_roi_zoom_v3)
+                        else None
+                    )
                     del logits_orig
 
                     if eval_tta_hflip:
                         assert frames_flip is not None and prompts_flip is not None
                         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                            logits_flip = model_m.predict_video(
+                            logits_flip = _predict_video_maybe_pad16(
+                                model_m,
                                 frames=frames_flip,
                                 prompt_masks=prompts_flip,
                                 has_prompt=has_prompt,
                                 valid_objects=valid_objects,
                                 window_size=win_m,
+                                pad16=eval_pad16,
                             )
-                        pass_logits_cpu.append(logits_flip[0].detach().cpu())
+                        logits_flip_cpu = logits_flip[0].detach().cpu()
+                        occ_flip = (
+                            _extract_learned_occ_logits(model_m, t_len, k, torch.device("cpu"))
+                            if ((eval_hmm_bayes and hmm_use_learned_occ) or eval_roi_zoom_v3)
+                            else None
+                        )
+                        del logits_flip
+                        if eval_roi_zoom_v3:
+                            occ_base_m = (
+                                0.5 * (occ_orig + occ_flip)
+                                if (occ_orig is not None and occ_flip is not None)
+                                else occ_orig
+                            )
+                            logits_orig_cpu, logits_flip_cpu, occ_m_ref, _ = apply_causal_roi_zoom_v3_to_video(
+                                model=model_m,
+                                frames_1t3hw=item["frames"].unsqueeze(0),
+                                prompt_masks_1tkhw=item["prompt_masks"].unsqueeze(0),
+                                has_prompt_1tk=has_prompt,
+                                base_logits_tkp1hw=logits_orig_cpu,
+                                base_occ_tk=occ_base_m,
+                                base_logits_flip_raw=logits_flip_cpu,
+                                object_first_frames=obj_first_frames,
+                                window_size=win_m,
+                                device=device,
+                                amp_dtype=amp_dtype,
+                                use_amp=use_amp,
+                                tta_hflip=True,
+                                cfg=roi_zoom_cfg,
+                            )
+                            if occ_m_ref is not None:
+                                occ_orig = occ_m_ref
+                                occ_flip = occ_m_ref
+                        pass_logits_cpu.append(logits_orig_cpu)
+                        pass_is_flipped.append(False)
+                        pass_weights.append(w_m * pass_scale)
+                        pass_logits_cpu.append(logits_flip_cpu)
                         pass_is_flipped.append(True)
                         pass_weights.append(w_m * pass_scale)
                         if eval_hmm_bayes and hmm_use_learned_occ:
-                            pass_occs.append(
-                                _extract_learned_occ_logits(model_m, t_len, k, torch.device("cpu"))
+                            pass_occs.append(occ_orig)
+                            pass_occs.append(occ_flip)
+                    else:
+                        if eval_roi_zoom_v3:
+                            logits_orig_cpu, _, occ_orig, _ = apply_causal_roi_zoom_v3_to_video(
+                                model=model_m,
+                                frames_1t3hw=item["frames"].unsqueeze(0),
+                                prompt_masks_1tkhw=item["prompt_masks"].unsqueeze(0),
+                                has_prompt_1tk=has_prompt,
+                                base_logits_tkp1hw=logits_orig_cpu,
+                                base_occ_tk=occ_orig,
+                                object_first_frames=obj_first_frames,
+                                window_size=win_m,
+                                device=device,
+                                amp_dtype=amp_dtype,
+                                use_amp=use_amp,
+                                tta_hflip=False,
+                                cfg=roi_zoom_cfg,
                             )
-                        del logits_flip
+                        pass_logits_cpu.append(logits_orig_cpu)
+                        pass_is_flipped.append(False)
+                        pass_weights.append(w_m * pass_scale)
+                        if eval_hmm_bayes and hmm_use_learned_occ:
+                            pass_occs.append(occ_orig)
                 finally:
                     if callable(clear_fn):
                         clear_fn()
@@ -437,6 +503,8 @@ def evaluate_ensemble_items(
                 hmm_gamma=hmm_gamma,
                 hmm_thresh=hmm_thresh,
                 hmm_presence_topk=hmm_presence_topk,
+                hmm_mode=hmm_mode,
+                frames_t3hw=item["frames"] if eval_hmm_bayes else None,
                 chunk_t=chunk_t,
             )
             del pass_logits_cpu, pass_occs
@@ -477,11 +545,15 @@ def evaluate_ensemble_manifest(
     distributed: bool = False,
     eval_tta_hflip: bool = False,
     eval_hmm_bayes: bool = False,
+    hmm_mode: str = "causal_v3b",
     hmm_stay_prob: float = 0.80,
     hmm_gamma: float = 0.50,
     hmm_presence_topk: int = 16,
     hmm_thresh: float = 0.50,
     hmm_use_learned_occ: bool = True,
+    eval_roi_zoom_v3: bool = False,
+    roi_zoom_cfg: Optional[ROIZoomV3Config] = None,
+    eval_pad16: bool = False,
     sequential_offload: bool = False,
     chunk_t: int = 16,
 ) -> Dict[str, Any]:
@@ -531,11 +603,15 @@ def evaluate_ensemble_manifest(
                     window_sizes=window_sizes,
                     eval_tta_hflip=eval_tta_hflip,
                     eval_hmm_bayes=eval_hmm_bayes,
+                    hmm_mode=hmm_mode,
                     hmm_stay_prob=hmm_stay_prob,
                     hmm_gamma=hmm_gamma,
                     hmm_presence_topk=hmm_presence_topk,
                     hmm_thresh=hmm_thresh,
                     hmm_use_learned_occ=hmm_use_learned_occ,
+                    eval_roi_zoom_v3=eval_roi_zoom_v3,
+                    roi_zoom_cfg=roi_zoom_cfg,
+                    eval_pad16=eval_pad16,
                     sequential_offload=sequential_offload,
                     chunk_t=chunk_t,
                 )
@@ -618,11 +694,28 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-videos", type=int, default=None)
     p.add_argument("--eval-tta-hflip", action="store_true", help="Enable streaming H-Flip TTA per member")
     p.add_argument("--eval-hmm-bayes", action="store_true", help="Enable HMM-Bayes post-processing")
+    p.add_argument(
+        "--hmm-mode",
+        type=str,
+        default="causal_v3b",
+        choices=("causal_v3b", "causal", "offline"),
+        help="HMM temporal filtering mode (default causal_v3b = strictly forward-only, 0 future leak)",
+    )
     p.add_argument("--hmm-stay-prob", type=float, default=0.80)
     p.add_argument("--hmm-gamma", type=float, default=0.50)
     p.add_argument("--hmm-presence-topk", type=int, default=16)
     p.add_argument("--hmm-thresh", type=float, default=0.50)
     p.add_argument("--hmm-use-learned-occ", type=_str2bool, default=True)
+    p.add_argument(
+        "--eval-roi-zoom-v3",
+        action="store_true",
+        help="Opt-in Wave-25 zero-train-cost causal 3-tier tiny-object (0 < a0 < 1%%) ROI-Zoom-v3",
+    )
+    p.add_argument(
+        "--eval-pad16",
+        action="store_true",
+        help="Opt-in Wave-25 M-PAD16-1 right/bottom mult-of-16 padding & logit crop at inference",
+    )
     p.add_argument(
         "--sequential-offload",
         action="store_true",
@@ -729,11 +822,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 distributed=distributed,
                 eval_tta_hflip=bool(args.eval_tta_hflip),
                 eval_hmm_bayes=bool(args.eval_hmm_bayes),
+                hmm_mode=str(args.hmm_mode),
                 hmm_stay_prob=float(args.hmm_stay_prob),
                 hmm_gamma=float(args.hmm_gamma),
                 hmm_presence_topk=int(args.hmm_presence_topk),
                 hmm_thresh=float(args.hmm_thresh),
                 hmm_use_learned_occ=bool(args.hmm_use_learned_occ),
+                eval_roi_zoom_v3=bool(args.eval_roi_zoom_v3),
+                eval_pad16=bool(args.eval_pad16),
                 sequential_offload=bool(args.sequential_offload),
                 chunk_t=int(args.chunk_t),
             )
@@ -752,7 +848,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "members": member_infos,
                 "eval_tta_hflip": bool(args.eval_tta_hflip),
                 "eval_hmm_bayes": bool(args.eval_hmm_bayes),
+                "hmm_mode": str(args.hmm_mode),
                 "hmm_use_learned_occ": bool(args.hmm_use_learned_occ),
+                "eval_roi_zoom_v3": bool(args.eval_roi_zoom_v3),
+                "eval_pad16": bool(args.eval_pad16),
                 "sequential_offload": bool(args.sequential_offload),
                 "results": results,
             }

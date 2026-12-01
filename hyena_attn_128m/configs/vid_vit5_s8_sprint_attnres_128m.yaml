@@ -1,0 +1,34 @@
+# Optimized 2-GPU Blackwell Distillation Config: vid_vit5_s8_sprint_attnres_128m (128.97M params)
+# Wave-25 Arch #44: Spatial-Only Block Attention Residuals (`AttnRes`, N=4, S=4, arXiv:2603.15031)
+# across the 16-block D=768 SPRINT (4 x [H_st, G_st, A_asym, A_asym]) trunk + DiscMFBankCorr16 +
+# ObjPtrBank (M=16) + MemQualityV2 (M-QUAL-1) + LocalCorrS8 + CompMemEnc + PS4x-GN.
+# Single packed FP32 query matrix `[16, 768] = 12,288` params (`wd=0.0, _no_muon=True`), `+0B` carry state!
+# NOTE: From-scratch 1-var ablation vs vid_vit5_s8_sprint_s8corr_128m (do NOT warm-start from additive trunk ckpts).
+
+base_config: base_distill.yaml
+
+model:
+  arch: vid_vit5_s8_sprint_attnres_128m
+  grad_checkpointing: false
+  fft_backend: subq_ops_auto
+
+teacher:
+  model_id: facebook/sam2.1-hiera-large
+  teacher_hw: [768, 768]
+  compile_mode: default
+
+train:
+  batch_size: 4
+  grad_accum: 2
+  stage1_batch_size: 4
+  stage1_grad_accum: 2
+  adamw_fused: true
+  channels_last: false
+  compile_mode: default
+  compile_scope: regional
+
+ddp:
+  bucket_cap_mb: 50
+  gradient_as_bucket_view: true
+  static_graph: true
+  use_no_sync: true

@@ -278,8 +278,22 @@ class SoftDiceLoss(nn.Module):
 
         loss_nk = self.forward_per_object(p, y, valid_pixels=valid_pixels)
 
+        # Exclude fully-ignored (all-void) frames from the denominator so void-only frames
+        # cannot dilute Soft Dice / Tversky-Dice loss and gradients (128M-P1-10 fix), while
+        # keeping genuinely labeled empty-background frames (`valid_pixels.sum() >= 1`) eligible.
+        has_vp: Optional[torch.Tensor] = None
+        if valid_pixels is not None:
+            has_vp = (
+                valid_pixels.to(dtype=torch.float32, device=loss_nk.device).sum(dim=(-2, -1)) >= 0.5
+            ).to(dtype=torch.float32)
+
         if valid_mask is not None:
             vm = valid_mask.to(dtype=torch.float32, device=loss_nk.device)
+            if has_vp is not None:
+                vm = vm * has_vp
+            return (loss_nk * vm).sum() / vm.sum().clamp_min(1.0)
+        if has_vp is not None:
+            vm = has_vp.expand_as(loss_nk)
             return (loss_nk * vm).sum() / vm.sum().clamp_min(1.0)
         return loss_nk.mean()
 
@@ -580,9 +594,15 @@ class HardVOSLoss(nn.Module):
         )
         logits_sup = torch.cat([logits_flat[:, :1], logits_fg_sup], dim=1)
 
-        # Shared valid-pixel / per-object visibility statistics & optional small-object boost
+        # Shared valid-pixel / per-object visibility statistics & optional small-object boost.
+        # Gate active object-frame reductions by `has_valid_pix` (`valid_pix_count >= 1`) so
+        # fully-ignored all-void frames never dilute BCE/Dice/empty/boundary denominators
+        # (128M-P1-10 fix), while keeping genuinely labeled empty-background frames eligible.
         vp_f = valid_pix_4d.float()
-        vm = active_obj_flat.float()
+        valid_pix_count = vp_f.sum(dim=(-2, -1))  # [N_sup, 1]
+        has_valid_pix = valid_pix_count >= 1.0    # [N_sup, 1]
+        active_obj_valid = active_obj_flat & has_valid_pix  # [N_sup, K]
+        vm = active_obj_valid.float()
         need_area_stats = (
             self.tiny_obj_loss_boost > 1.0
             or self.empty_max_logit_weight > 0.0
@@ -595,9 +615,8 @@ class HardVOSLoss(nn.Module):
             or self.hard_frame_mine_alpha > 0.0
         )
         if need_area_stats:
-            valid_pix_count = vp_f.sum(dim=(-2, -1))  # [N_sup, 1]
             fg_pix_count = (target_bin * vp_f).sum(dim=(-2, -1))  # [N_sup, K]
-            is_vis_obj = active_obj_flat & (fg_pix_count >= 0.5) & (valid_pix_count >= 1.0)
+            is_vis_obj = active_obj_valid & (fg_pix_count >= 0.5)
         if self.tiny_obj_loss_boost > 1.0:
             area_frac = fg_pix_count / valid_pix_count.clamp_min(1.0)
             raw_boost = torch.sqrt(self.tiny_obj_area_thresh / area_frac.clamp_min(1e-6))
@@ -607,7 +626,7 @@ class HardVOSLoss(nn.Module):
             dice_valid_mask: torch.Tensor = vm_w
         else:
             vm_w = vm
-            dice_valid_mask = active_obj_flat
+            dice_valid_mask = active_obj_valid
 
         # 1–3. Bootstrapped Multi-Object CE + Per-Object Soft Dice + Binary BCE
         # (Optionally weighted per supervised frame by Wave-19 Online Hard-Frame Mining.)
@@ -835,7 +854,7 @@ class HardVOSLoss(nn.Module):
                             ero_u = -F.max_pool2d(-fg_u, kernel_size=3, stride=1, padding=1)
                             w_u = (1.0 + 2.0 * (dil_u - ero_u).clamp(0.0, 1.0)) * vp_u.float()
                             vis_gate = is_vis_obj.any(dim=1).float().view(-1, 1)  # [N_sup, 1]
-                            u_denom = float(max(unc_flat.shape[0], 1))
+                            u_denom = has_valid_pix.float().sum().clamp_min(1.0)
                         elif unc_c == k:
                             err_tgt = (((p1_u[:, 1:] > 0.0).float() != ybin_u) & vp_u).float()
                             n_u = ybin_u.shape[0]
@@ -943,9 +962,11 @@ class HardVOSLoss(nn.Module):
                 bg_m = ((1.0 - fg_m) * vp_m) > 0.5  # [N_sup, K, L] (non-void BG + other instances!)
 
                 fg_cnt = fg_m.sum(dim=-1, keepdim=True)  # [N_sup, K, 1]
-                proto_raw = torch.bmm(fg_m, f_flat.transpose(1, 2)) / fg_cnt.clamp_min(1.0)  # [N_sup, K, D]
-                proto_fg = proto_raw / (proto_raw.pow(2).sum(dim=-1, keepdim=True) + 1e-8).sqrt()
-                sim = torch.bmm(proto_fg, f_flat)  # [N_sup, K, L] in [-1, 1]
+                # Keep L_dist prototype & cosine similarity strictly in FP32 under autocast (W25-AMP-7)
+                with torch.amp.autocast(device_type=f_flat.device.type, enabled=False):
+                    proto_raw = torch.bmm(fg_m.float(), f_flat.transpose(1, 2)) / fg_cnt.clamp_min(1.0)  # [N_sup, K, D]
+                    proto_fg = proto_raw / (proto_raw.pow(2).sum(dim=-1, keepdim=True) + 1e-8).sqrt()
+                    sim = torch.bmm(proto_fg, f_flat)  # [N_sup, K, L] in [-1, 1]
 
                 pos_sim = (sim * fg_m).sum(dim=-1) / fg_cnt.squeeze(-1).clamp_min(1.0)  # [N_sup, K]
                 q_neg = min(self.distractor_topk, l_pix)
@@ -1472,8 +1493,10 @@ class MaskLogitKDLoss(nn.Module):
                 h_t = F.binary_cross_entropy_with_logits(t_scaled, p_t, reduction="none").detach()
             bce_st = F.binary_cross_entropy_with_logits(s_scaled, p_t, reduction="none")
             kl_bin = tau2 * (bce_st - h_t)  # [N_sup, K, H, W], >= 0, exact 0 when s == t
-            per_obj = (kl_bin * w_bin_pix).sum(dim=(-2, -1)) / w_bin_pix.sum(dim=(-2, -1)).clamp_min(1.0)
-            vm = active_obj_flat.float()
+            w_bin_sum = w_bin_pix.sum(dim=(-2, -1))  # [N_sup, K]
+            per_obj = (kl_bin * w_bin_pix).sum(dim=(-2, -1)) / w_bin_sum.clamp_min(1.0)
+            # Exclude all-void frames (0 valid pixels) from Binary Mask KD denominator (128M-P1-10 fix)
+            vm = active_obj_flat.float() * (w_bin_sum > 0.0).float()
             loss_bin = (per_obj * vm).sum() / vm.sum().clamp_min(1.0)
 
         # 2. Temperature-scaled Multi-Object Softmax KL on soft-aggregated [bg, obj_1..K]
@@ -1568,14 +1591,14 @@ class SpatialAffinityKDLoss(nn.Module):
         """Match per-pixel similarity to fg/bg prototypes between student and teacher."""
         # s_norm: [B*T, C_s, H, W], t_norm: [B*T, C_t, H, W] (L2-normalized along C)
         if target_masks is None:
-            # Graceful fallback to self-similarity if no masks supplied
-            n = ht * wt
-            s_tok = s_norm.flatten(2).transpose(1, 2)
-            t_tok = t_norm.flatten(2).transpose(1, 2)
-            return self._matrix_loss(
-                torch.bmm(s_tok, s_tok.transpose(1, 2)),
-                torch.bmm(t_tok, t_tok.transpose(1, 2)),
-            )
+            # Graceful fallback to self-similarity if no masks supplied (strict FP32; W25-AMP-7)
+            s_tok = s_norm.float().flatten(2).transpose(1, 2)
+            t_tok = t_norm.float().flatten(2).transpose(1, 2)
+            with torch.amp.autocast(device_type=s_tok.device.type, enabled=False):
+                return self._matrix_loss(
+                    torch.bmm(s_tok, s_tok.transpose(1, 2)),
+                    torch.bmm(t_tok, t_tok.transpose(1, 2)),
+                )
 
         m = target_masks.to(device=s_norm.device, dtype=torch.float32).reshape(b * t_len, 1, -1)
         h_orig, w_orig = target_masks.shape[-2], target_masks.shape[-1]
@@ -1601,12 +1624,23 @@ class SpatialAffinityKDLoss(nn.Module):
         val_m = valid_f[has_both]            # [M, N]
 
         def _proto_scores(tok: torch.Tensor) -> torch.Tensor:
-            fg_p = F.normalize((tok * fg_m.unsqueeze(1)).sum(dim=-1) / fg_m.sum(dim=-1, keepdim=True).clamp_min(1.0), dim=1, eps=1e-6)
-            bg_p = F.normalize((tok * bg_m.unsqueeze(1)).sum(dim=-1) / bg_m.sum(dim=-1, keepdim=True).clamp_min(1.0), dim=1, eps=1e-6)
-            # Cosine similarity of every token to fg prototype and bg prototype -> [M, 2, N]
-            sim_fg = torch.einsum("mcn,mc->mn", tok, fg_p)
-            sim_bg = torch.einsum("mcn,mc->mn", tok, bg_p)
-            return torch.stack([sim_fg, sim_bg], dim=1)
+            tok_f = tok.float()
+            # Keep prototype cosine einsums strictly in FP32 under autocast (W25-AMP-7)
+            with torch.amp.autocast(device_type=tok_f.device.type, enabled=False):
+                fg_p = F.normalize(
+                    (tok_f * fg_m.unsqueeze(1)).sum(dim=-1) / fg_m.sum(dim=-1, keepdim=True).clamp_min(1.0),
+                    dim=1,
+                    eps=1e-6,
+                )
+                bg_p = F.normalize(
+                    (tok_f * bg_m.unsqueeze(1)).sum(dim=-1) / bg_m.sum(dim=-1, keepdim=True).clamp_min(1.0),
+                    dim=1,
+                    eps=1e-6,
+                )
+                # Cosine similarity of every token to fg prototype and bg prototype -> [M, 2, N]
+                sim_fg = torch.einsum("mcn,mc->mn", tok_f, fg_p)
+                sim_bg = torch.einsum("mcn,mc->mn", tok_f, bg_p)
+                return torch.stack([sim_fg, sim_bg], dim=1)
 
         s_scores = _proto_scores(s_tok)
         t_scores = _proto_scores(t_tok).detach()
@@ -1646,9 +1680,11 @@ class SpatialAffinityKDLoss(nn.Module):
 
         loss_self = None
         if self.mode in ("self_sim", "both") or (self.mode == "temporal_sim" and t_len < 2):
-            s_gram = torch.bmm(s_tok, s_tok.transpose(1, 2))
-            t_gram = torch.bmm(t_tok, t_tok.transpose(1, 2)).detach()
-            loss_self = self._matrix_loss(s_gram, t_gram)
+            # Keep Gram-matrix self-similarity strictly in FP32 under autocast (W25-AMP-7)
+            with torch.amp.autocast(device_type=s_tok.device.type, enabled=False):
+                s_gram = torch.bmm(s_tok, s_tok.transpose(1, 2))
+                t_gram = torch.bmm(t_tok, t_tok.transpose(1, 2)).detach()
+                loss_self = self._matrix_loss(s_gram, t_gram)
 
         loss_temp = None
         if self.mode in ("temporal_sim", "both") and t_len >= 2:
@@ -1658,9 +1694,11 @@ class SpatialAffinityKDLoss(nn.Module):
             s_prv = s_seq[:, :-1].reshape(b * (t_len - 1), n_tok, c_s)
             t_cur = t_seq[:, 1:].reshape(b * (t_len - 1), n_tok, c_t)
             t_prv = t_seq[:, :-1].reshape(b * (t_len - 1), n_tok, c_t)
-            s_corr = torch.bmm(s_cur, s_prv.transpose(1, 2))
-            t_corr = torch.bmm(t_cur, t_prv.transpose(1, 2)).detach()
-            loss_temp = self._matrix_loss(s_corr, t_corr)
+            # Keep cross-frame temporal correlation strictly in FP32 under autocast (W25-AMP-7)
+            with torch.amp.autocast(device_type=s_cur.device.type, enabled=False):
+                s_corr = torch.bmm(s_cur, s_prv.transpose(1, 2))
+                t_corr = torch.bmm(t_cur, t_prv.transpose(1, 2)).detach()
+                loss_temp = self._matrix_loss(s_corr, t_corr)
 
         if loss_self is not None and loss_temp is not None:
             return 0.5 * (loss_self + loss_temp)
