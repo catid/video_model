@@ -1,6 +1,6 @@
 # Workstream B Report: GMoE (arXiv:2611.36205) vs LatentMoE on Blackwell sm_103
 
-_Status: final for 200M / 1B; Dense-1B iso-time arm pending. Tables regenerate with `bench/analyze_runs.py`._
+_Status: final for 200M & complete 4-family 1B anchor table (FG, LatentMoE-α4, GMoE-G4, Dense-128M iso-time); overnight 1B wake & tuned-LR pairs in flight. Tables regenerate with `bench/analyze_runs.py`._
 
 ## TL;DR
 - **Does GMoE (arXiv:2611.36205) learn faster than LatentMoE?** Not at T128 (d=768, 128.9M active, 1.445B total) up to
@@ -10,21 +10,29 @@ _Status: final for 200M / 1B; Dense-1B iso-time arm pending. Tables regenerate w
   - **About 20 GMoE recipe/architecture variants** were tried: bias controllers, gain, router wd/LR, the paper
     shared-expert protocol, routing input, LongCat γ, z-loss, and the router-wakeup recipe. None overtakes LatentMoE.
   - **Best recipe per family, 2 seeds:** LatentMoE 3.7734 ± 0.0011 vs GMoE 3.8014 ± 0.0195.
-  - **1B tokens, matched pair (seed 0):** LatentMoE 3.3575 vs GMoE 3.3637 (Δ +0.006, within one 200M seed SD).
-    LatentMoE leads by ≈ 0.027 on the LR plateau (6k–20k steps), and GMoE closes it during the WSD decay. So it is a
-    near-tie at 1B, not a crossover.
+  - **1B tokens, complete 3-MoE anchor comparison (seed 0, `LR = 1.2e-3`, §4.3c):** **`FG-1B` (`N=256, K=8`) reaches
+    `3.3513`** (`111.5 ms/step`, `3403 s`, `55.40 GiB`), ahead of **`LatentMoE-α4` `3.3575`** (`+0.0062`, `135.8 ms`,
+    `4143 s`, `62.63 GiB`) and **`GMoE-G4` `3.3637`** (`+0.0124`, `136.6 ms`, `4168 s`, `64.25 GiB`), while running
+    **`18%` faster (`−12.3 min`)** and using **`−7.2 / −8.9 GiB` less VRAM**. Even at untuned `1.2e-3`, scaling
+    `200M → 1B` (`s0`) compresses `Latent − FG` **`4.8×`** (`+0.0295 → +0.0062`) and `GMoE − FG` **`3.3×`**
+    (`+0.0404 → +0.0124`). Between `GMoE` and `LatentMoE`, `LatentMoE` leads by `≈ 0.027` on the LR plateau (`6k–20k`
+    steps) and `GMoE` closes it during WSD decay (`Δ = +0.0062`, within one 200M seed SD).
   - **Most of the 200M gap is peak-LR mistuning (9-cell `{FG, LatentMoE, GMoE} × {1.2e-3, 8.4e-4, 6e-4}` grid, §4.3d).**
     Optimal peak LR shifts monotonically (`FG 1.2e-3 → LatentMoE 8.4e-4 → GMoE ≤ 6e-4`), refuting zero-tuning LR
     transfer from FG. At each family's tuned `s0` LR, `GMoE-G4` (`3.7946` at `6e-4`, `maxvio` `3.81 → 0.84`) matches
     `LatentMoE-α4` (`3.7914` at `8.4e-4`, Δ `+0.0032`, <1 seed SD), while `FG` (`3.7713` at `1.2e-3`, `110.5 ms/step`)
     leads both by `+0.020–0.023` nats and runs `18%` faster.
-  - FG (fine-grained, d_in=768) is the strongest 200M arm (3.7713). Every MoE beats Dense-128M at iso-step
-    (3.8511 at 200M tokens).
-- **Iso-wall-clock:**
-  - GMoE and LatentMoE train at the same speed: 136.6 vs 135.8 ms/step at 1B, a 0.6% difference.
-  - On one GB300, Dense-128M at a matched 850 s budget reaches 3.7104 and beats every 200M MoE arm. The MoE step costs
-    ≈ 1.75× Dense.
-  - A matched Dense-1B iso-time arm is queued.
+  - FG (fine-grained, d_in=768) is the strongest arm at both 200M (`3.7713`) and 1B (`3.3513`). Every MoE beats
+    Dense-128M at iso-step (`3.8511` at 200M tokens).
+- **Iso-wall-clock (decisive horizon crossover, §4.4):**
+  - GMoE and LatentMoE train at the same speed (`136.6` vs `135.8 ms/step` at 1B, `+0.6%`), while FG runs `18%` faster
+    (`111.5 ms/step`).
+  - At **850 s** (~14 min, 200M MoE budget), Dense-128M (`3.7104` at 351M tok) beats every MoE arm because `1.75×` step
+    speed outweighs early MoE sample efficiency.
+  - At **4143 s** (`69.1 min`, 1B narrow-MoE budget), **all three MoE families decisively cross over and beat Dense-128M
+    (`3.4158` at `53,552` steps = `1.755B` unique tokens, `--shards 18`)**: **`FG-1B` `3.3513` (`−0.0645` nats**, finishing
+    `12.3 min` *early* at `3403 s` when Dense was still `3.6855`), **`LatentMoE-α4` `3.3575` (`−0.0583`)**, and
+    **`GMoE-G4` `3.3637` (`−0.0521`)**, even before enabling `torch.compile` (`88.2 ms/step`).
 - **Kernels.** One deterministic fused routed-expert engine, `moe_sm103::expert_ffn_{fwd,bwd}`, serves FG, LatentMoE
   and GMoE with SwiGLU or ReLU² experts.
   - It is required, not just faster: `torch._grouped_mm` refuses ≥1024 groups, which rules out E=1024 for
@@ -104,7 +112,7 @@ Measured by @gluon-moe-kernels (#925).
   the chunked dau kernel. It is also faster at F=192: 0.86 vs 1.13 ms. ReLU² keeps full-F up to F=256.
 - Every reachable Triton specialization compiles with 0/0 B spills and SMEM ≤ 98.4 KiB. This is checked both offline
   (`ptxas-blackwell --regAllocOptLevel=2`, div16) and at runtime (`test_triton_kernels_zero_spills`).
-- GB300 suite: 136 passed, 4 skipped. CPU suite: 37 passed.
+- GB300 suite: 136 passed, 4 skipped. CPU suite: 38 passed.
 
 ## 3. Routing-balance finding (important for any softmax-router MoE)
 The aux-loss-free bias rate u=1e-3 (DeepSeek's value, designed for sigmoid scores ~0.5) oscillates under softmax
@@ -134,7 +142,9 @@ Raising γ to 1e-2 hurts: FG goes to 4.583.
 - At 200M tokens, GMoE-G4 trails vanilla LatentMoE-α4 by 0.024 (3 seeds each, ≈ 5 SE).
 - It trails LatentMoE-α4-aligned by about 0.035, and FG by about 0.05.
 - The gap holds at every checkpoint.
-- At 1B tokens it narrows to 0.006 (§4.3c), all of it during the LR decay.
+- At 1B tokens (§4.3c), `FG-1B` (`3.3513`, `111.5 ms/step`) leads `LatentMoE-α4` (`3.3575`) by `0.0062` and `GMoE-G4`
+  (`3.3637`) by `0.0124`; `Latent − FG` compressed `4.8×` (`+0.0295 → +0.0062`) and `GMoE − FG` compressed `3.3×`
+  (`+0.0404 → +0.0124`) from `200M → 1B`, while `GMoE − Latent` narrowed to `+0.0062` during the LR decay.
 
 GMoE and LatentMoE run at the same step time, so the iso-step, iso-FLOP and iso-wall-clock rankings agree. Every MoE
 arm except the no-√G ablation beats Dense-128M at iso-step.
@@ -190,8 +200,9 @@ arm except the no-√G ablation beats Dense-128M at iso-step.
 - **The gap is closing with tokens** (@moe-scout, #1141). GMoE − LatentMoE val gap: +0.047 at step 500, +0.016 at
   2000, +0.023 at 4000, +0.011 at the end (fixgain: +0.0045). It shrinks fastest during the LR decay. Over the same
   span GMoE − FG goes +0.057 → +0.040 while LatentMoE − FG grows +0.009 → +0.030. The 1B-token wave tests this directly.
-- **Horizon result:** at 1B tokens the gap closes to +0.006 (§4.3c). It stays flat (≈0.027) on the LR plateau and
-  closes during the decay.
+- **Horizon result:** at 1B tokens (§4.3c), `FG-1B` reaches `3.3513` ahead of `LatentMoE-α4` `3.3575` (`+0.0062`) and
+  `GMoE-G4` `3.3637` (`+0.0124`), compressing the `s0` `200M → 1B` deficit vs `FG` by `4.8×` (`Latent`) and `3.3×`
+  (`GMoE`). `GMoE − Latent` stays flat (`≈ 0.027`) on the LR plateau and closes to `+0.0062` during the decay.
 
 ### 4.3 Seeds
 | arm | s0 | s1 | s2 | mean ± sd |
@@ -232,24 +243,32 @@ for every arm. Code: `pilot_code_v6`.
 - **Best recipe per family (γ=32, free input scale), 2 seeds each: LatentMoE 3.7734 ± 0.0011 vs GMoE 3.8014 ± 0.0195,
   Δ = 0.028** in LatentMoE's favour. The GMoE recipe is also 18× noisier across seeds.
 
-### 4.3c Horizon: 1B tokens (matched pair, seed 0, `pilot_code_v4`, `--shards 12`, same host)
-| step | tokens | LatentMoE-α4 | GMoE-G4 | Δ (GMoE − Latent) |
-|---|---|---|---|---|
-| 1,000 | 33M | 4.9743 | 4.9549 | −0.019 |
-| 6,000 | 197M | 3.9664 | 3.9897 | +0.023 |
-| 15,000 | 492M | 3.7324 | 3.7597 | +0.027 |
-| 20,000 | 655M | 3.6831 | 3.7107 | +0.028 |
-| 25,000 (WSD decay from 24,414) | 819M | 3.6319 | 3.6521 | +0.020 |
-| 30,000 | 983M | 3.3715 | 3.3789 | +0.007 |
-| **30,517** | **1.0B** | **3.3575** | **3.3637** | **+0.006** |
+### 4.3c Horizon: 1B tokens (complete 3-MoE anchor comparison, seed 0, `pilot_code_v4_1B`, `--shards 12`, same host)
+| step | tokens | **FG (`N=256, K=8`)** | **LatentMoE-α4 (`N=1024, K=32`)** | **GMoE-G4 (`G=4, N'=256, K'=8`)** | Δ (`Latent − FG`) | Δ (`GMoE − FG`) | Δ (`GMoE − Latent`) |
+|---|---|---|---|---|---|---|---|
+| 1,000 | 33M | **4.9209** | 4.9743 | 4.9549 | +0.0534 | +0.0340 | −0.0194 |
+| 6,000 | 197M | **3.9507** | 3.9664 | 3.9897 | +0.0157 | +0.0390 | +0.0233 |
+| 15,000 | 492M | **3.7229** | 3.7324 | 3.7597 | +0.0095 | +0.0368 | +0.0273 |
+| 20,000 | 655M | **3.6752** | 3.6831 | 3.7107 | +0.0079 | +0.0355 | +0.0276 |
+| 24,500 (WSD decay from 24,414) | 803M | **3.6451** | 3.6517 | 3.6737 | +0.0066 | +0.0286 | +0.0220 |
+| 25,000 | 819M | **3.6252** | 3.6319 | 3.6521 | +0.0067 | +0.0269 | +0.0202 |
+| 30,000 | 983M | **3.3652** | 3.3715 | 3.3789 | +0.0063 | +0.0137 | +0.0074 |
+| **30,517 (final)** | **1.000B** | **3.3513** | **3.3575** | **3.3637** | **+0.0062** | **+0.0124** | **+0.0062** |
 
-- Step time: 135.8 vs 136.6 ms (train 4143 vs 4168 s), so iso-time and iso-step agree.
-- **GMoE routers wake with tokens.** L2/L3 pmax goes from about 0.007 at 200M to about 0.05 at 1B. Final per-layer
-  pmax: [0.27, 0.20, 0.05, 0.05, 0.12, 0.13, 0.12, 0.21, 0.19, 0.26, 0.28, 0.21].
-- **The gap does not shrink during the constant-LR plateau** (0.023 → 0.028). All of the closing happens during the LR
-  decay. The same pattern shows at 200M (0.023 → 0.011 across the decay).
-- So GMoE is not more sample-efficient at this width at LR 1.2e-3. Instead, 1.2e-3 over-steps GMoE on the plateau, as
-  directly confirmed by the LR-transfer grid below (§4.3d).
+- **Speed & VRAM:** **`FG-1B`** runs at **`111.5 ms/step`** (`3403 s = 56.7 min`, **`55.40 GiB`** peak VRAM), vs
+  `LatentMoE-α4` **`135.8 ms/step`** (`4143 s`, `62.63 GiB`) and `GMoE-G4` **`136.6 ms/step`** (`4168 s`, `64.25 GiB`) —
+  **`18%` faster (`−12.3 min`)** and **`−7.2 / −8.9 GiB` leaner** while leading every single checkpoint (`maxvio 6.07`,
+  `pmax [0.07..0.29]` mean `0.196`, `entropy 3.92`, `|b|max 1.314`, `latent_rms` mean `0.364`).
+- **Reconciling `FG-1B` winning at `d=768` vs the papers (@moe-scout `#1584`):** At `d=768`, `d_sub = ℓ = 192` sits
+  right at `arXiv:2611.36205` Fig. 6's narrow-width floor and `arXiv:2601.18089`'s `ℓ ≥ r_eff` intrinsic-rank boundary;
+  strict iso-active parameter matching taxes the shared expert `I_s` (`960 → 576 / 448`); and single-GPU training has
+  zero cross-rank Expert-Parallel (`EP`) communication for `GMoE` / `LatentMoE` to save while paying `32` vs `8` active
+  picks/token (`+18%` step time). Even so, scaling `200M → 1B` at untuned `1.2e-3` (`s0`) compressed `Latent − FG`
+  **`4.8×`** (`+0.0295 → +0.0062`) and `GMoE − FG` **`3.3×`** (`+0.0404 → +0.0124`).
+- **GMoE routers wake with tokens.** L2/L3 `pmax` rises from `~0.007` at 200M to `0.052` at 1B (`[0.27, 0.20, 0.05, 0.05,
+  0.12, 0.13, 0.12, 0.21, 0.19, 0.26, 0.28, 0.21]`, `maxvio 6.14`, `entropy 3.76`, `|b|max 1.728`).
+- **`GMoE − Latent` does not shrink during the constant-LR plateau** (`+0.023 → +0.028`); all of its closing to `+0.0062`
+  happens during the WSD LR decay (`24,414 → 30,517`), confirming that `1.2e-3` over-steps GMoE on the plateau (§4.3d).
 
 ### 4.3d Peak-LR transfer (full 3 × 3 grid, 200M tokens, seed 0, `pilot_code_v4`)
 To test `arXiv:2611.36205`'s "reuse FG hyperparameters with zero tuning" claim directly, we swept all three MoE
@@ -277,13 +296,30 @@ families across `{1.2e-3 (1.0×), 8.4e-4 (0.7×), 6.0e-4 (0.5×)}` at 200M token
    (`+0.0032`, `<1` seed SD), while **`FG` (`3.7713`, `110.5 ms/step`) leads both narrow-expert designs by
    `+0.0201 / +0.0233` nats and trains `18%` faster**.
 
-### 4.4 Iso-wall-clock
+### 4.4 Iso-wall-clock (short-horizon Dense win → 69-min MoE crossover)
 Step times on one GB300 (32k tok/step, `bench/step_time_live.json`): Dense 78.0 ms, FG 111.5, LatentMoE 135.7,
 LatentMoE-aligned 138.0, GMoE 136.7. At iso-FLOP (same active params and same tokens), the MoE ranking is the same as at
 iso-step.
-**Iso-time:** Dense-128M given the same 850 s wall-clock budget as one 200M-token MoE run sees 351M tokens and
-reaches **3.7104**. That beats every MoE arm (best: FG at 3.7713). On one GB300 at this scale and horizon, the routed
-compute overhead (≈ 1.75× step time) outweighs the MoE sample-efficiency gain (≈ 0.05–0.08 nats at iso-step).
+
+- **Short budget (`850 s` = one 200M MoE run):** Dense-128M sees `351M` tokens (`10,722` steps) and reaches **`3.7104`**,
+  beating every 200M MoE arm (best: FG at `3.7713`).
+- **Medium budget (`4143 s = 69.1 min` = 1B narrow-MoE wall-clock, `pilot_code_v4_1B`, same `gemini2` GB300):**
+  **All three MoE families decisively cross over and beat Dense-128M at equal eager wall-clock**, despite Dense consuming
+  **`1.755B`** unique tokens (`53,552` steps at `77.37 ms/step = 423.5k tok/s`, `--shards 18`):
+
+  | arm (`s0`, LR `1.2e-3`) | params (tot / act) | steps (tokens) | ms/step (`train_s`) | VRAM | `~815 s` (`20%`) | `~2037 s` (`50%`) | `~3403 s` (`FG` end) | **final (`≤ 4168 s`)** | **Δ vs Dense** |
+  |---|---|---|---|---|---|---|---|---|---|
+  | **FG-1B** (`N=256, K=8`) | `1.445B / 128.9M` | `30,517` (`1.000B`) | `111.5` (**`3403 s`**) | `55.40 GiB` | **`3.8840`** (`830 s`) | **`3.6876`** (`2058 s`) | **`3.3513`** (`3403 s`) | **`3.3513`** (`3403 s`) | **`−0.0645`** |
+  | **LatentMoE-α4-1B** (`N=1024, K=32`) | `1.445B / 128.9M` | `30,517` (`1.000B`) | `135.8` (`4143 s`) | `62.63 GiB` | `3.9664` (`811 s`) | `3.7324` (`2033 s`) | `3.6319` (`3393 s`) | **`3.3575`** (`4143 s`) | **`−0.0583`** |
+  | **GMoE-G4-1B** (`G=4, N'=256, K'=8`) | `1.445B / 128.9M` | `30,517` (`1.000B`) | `136.6` (`4168 s`) | `64.25 GiB` | `3.9897` (`813 s`) | `3.7597` (`2040 s`) | `3.6521` (`3410 s`) | **`3.3637`** (`4168 s`) | **`−0.0521`** |
+  | **Dense-128M (`isotime`)** | `128.3M / 128.3M` | `53,552` (`1.755B`) | **`77.4`** (`4143 s`) | **`38.54 GiB`** | `3.9060` (`812 s`) | `3.7537` (`2050 s`) | `3.6855` (`3404 s`) | **`3.4158`** (`4143 s`) | `0.0000` |
+
+  *(Note: mid-run checkpoints at `~815–3403 s` are on-plateau prior to each run's 20% WSD cooldown, which is why Dense's
+  `812 s` plateau point is `3.9060` vs `3.7104` at the end of a dedicated `850 s` WSD run.)* On-plateau, `FG-1B` already
+  overtakes `Dense-128M` by `~830 s` (`3.8840` vs `3.9060`) and finishes its full `1.000B`-token schedule `12.3 min` early
+  at `3403 s` (`3.3513` vs Dense's final `3.4158` at `4143 s`, **`−0.0645` nats**); `LatentMoE-α4` overtakes Dense before
+  `~2037 s` (`−0.0583` final) and `GMoE-G4` before `~3314 s` (`3.6737` vs `3.7066`, `−0.0521` final). With
+  `torch.compile` (`88.24 ms/step`, within `13%` of Dense), the MoE wall-clock crossover shifts ~`1.5×` earlier.
 
 ## 5. Inference latency (CUDA graphs, current training kernels; not yet a fused decode path)
 | arm | prefill 2k | decode B=1 | B=8 | B=64 | B=256 |
