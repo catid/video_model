@@ -2055,14 +2055,13 @@ class ObjPtrCrossAttnMid(nn.Module):
 
         # Single `[BKT, N, D]` layout hoisted ONCE across Steps 1-4 (deletes 8 full-tensor transposes!)
         r_tok = readout_k.reshape(BKT, D, N).transpose(1, 2).contiguous()  # [BKT, N, D]
-        fg_vec = (torch.bmm(w_norm, r_tok.float()).squeeze(1) * has_m.squeeze(-1))  # [BKT, D]
+        # [AMP-P1-5]: disable autocast so explicit FP32 pointer & coordinate bmms are never silently downcast to BF16.
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            fg_vec = torch.bmm(w_norm, r_tok.float()).squeeze(1) * has_m.squeeze(-1)  # [BKT, D] FP32
+            coords = _make_norm_coords(Hp, Wp, dev).expand(BKT, N, 2)
+            cent_all = (torch.bmm(w_norm, coords).squeeze(1) * has_m.squeeze(-1)).clamp(-1.0, 1.0).reshape(B, K, T, 2)
         ptrs_all = self.ptr_extract(fg_vec.to(dtype=st_dtype)).reshape(B, K, T, D).to(dtype=st_dtype)
         ptrs_all = ptrs_all * valid_f[:, :, None, None]
-
-        coords = _make_norm_coords(Hp, Wp, dev).expand(BKT, N, 2)
-        cent_all = (
-            (torch.bmm(w_norm, coords).squeeze(1) * has_m.squeeze(-1)).clamp(-1.0, 1.0).reshape(B, K, T, 2)
-        ).to(dtype=st_dtype)
 
         prompt_ptr = ptrs_all[:, :, 0]  # [B, K, D]
 
@@ -2073,7 +2072,7 @@ class ObjPtrCrossAttnMid(nn.Module):
         else:
             pad_t = self.ptr_time_emb[:, :, -1:, :].expand(1, 1, T - self.num_ptr_slots, D)
             time_emb_t = torch.cat([self.ptr_time_emb, pad_t], dim=2).to(dtype=st_dtype)
-        cent_emb = self.ptr_pos_enc(cent_all.reshape(BKT, 2)).reshape(B, K, T, D).to(dtype=st_dtype)
+        cent_emb = self.ptr_pos_enc(cent_all.reshape(BKT, 2).to(dtype=st_dtype)).reshape(B, K, T, D).to(dtype=st_dtype)
         ptrs_emb = ptrs_all + time_emb_t + cent_emb  # [B, K, T, D]
 
         no_obj = self.no_obj_ptr.to(dtype=st_dtype).expand(B, K, 1, D)
@@ -2088,7 +2087,7 @@ class ObjPtrCrossAttnMid(nn.Module):
         allow_no_obj = torch.ones((B, K, T, 1), dtype=torch.bool, device=dev)
         ptr_attn_mask = torch.cat([allow_no_obj, allow_hist], dim=-1).reshape(BK, 1, T, 1, T + 1)
 
-        # Explicit zero-copy `S_kv = T + 1` Tensor-Core attention (eliminates bool-mask Flash fallback + T-expand KV copy!)
+        # Explicit zero-copy `S_kv = T + 1` FP32 attention (eliminates bool-mask Flash fallback + BF16 logit drift!)
         hp_n = self.ptr_attn_heads
         hd = self.head_dim
         q_sp = (
@@ -2102,10 +2101,11 @@ class ObjPtrCrossAttnMid(nn.Module):
         k_p = kv_p[:, :, 0].transpose(1, 2)  # [BK, hp_n, T+1, hd] (no T-expand copy!)
         v_p = kv_p[:, :, 1].transpose(1, 2)  # [BK, hp_n, T+1, hd] (no T-expand copy!)
 
-        sp_logits = torch.matmul(q_sp, k_p.transpose(-2, -1)) * (hd ** -0.5)  # [BK, hp_n, T*N, T+1]
-        sp_logits = sp_logits.reshape(BK, hp_n, T, N, T + 1).float().masked_fill(~ptr_attn_mask, -1e4)
-        sp_w = torch.softmax(sp_logits, dim=-1).to(dtype=q_sp.dtype).reshape(BK, hp_n, T * N, T + 1)
-        sp_attn = torch.matmul(sp_w, v_p)  # [BK, hp_n, T*N, hd]
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            sp_logits = torch.matmul(q_sp.float(), k_p.float().transpose(-2, -1)) * (hd ** -0.5)  # [BK, hp_n, T*N, T+1]
+            sp_logits = sp_logits.reshape(BK, hp_n, T, N, T + 1).masked_fill(~ptr_attn_mask, -1e4)
+            sp_w = torch.softmax(sp_logits, dim=-1).reshape(BK, hp_n, T * N, T + 1)
+            sp_attn = torch.matmul(sp_w, v_p.float()).to(dtype=q_sp.dtype)  # [BK, hp_n, T*N, hd]
 
         sp_out_tok = (
             self.ptr_out_proj(sp_attn.transpose(1, 2).reshape(BKT * N, self.ptr_attn_dim))
@@ -2117,9 +2117,10 @@ class ObjPtrCrossAttnMid(nn.Module):
         rp_tok_5d = r_tok.reshape(B, K, T, N, D) + torch.tanh(self.ptr_spatial_gamma.to(dtype=st_dtype)) * sp_out_tok
 
         # Compute causal `ptr_sim_max [B, K, T]` & `ptr_summary [B, K, D]`
-        u_ptr = _safe_l2_normalize(ptrs_all.float(), dim=-1, eps=1e-12)  # [B, K, T, D]
-        sim_tt = torch.matmul(u_ptr, u_ptr.transpose(-2, -1))            # [B, K, T, T]
-        has_any_hist = allow_hist.any(dim=-1)                            # [B, K, T]
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            u_ptr = _safe_l2_normalize(ptrs_all.float(), dim=-1, eps=1e-12)  # [B, K, T, D]
+            sim_tt = torch.matmul(u_ptr, u_ptr.transpose(-2, -1))            # [B, K, T, T]
+        has_any_hist = allow_hist.any(dim=-1)                                # [B, K, T]
         ptr_sim_max = torch.where(
             has_any_hist,
             sim_tt.masked_fill(~allow_hist, -1.0).max(dim=-1).values,
@@ -2134,19 +2135,19 @@ class ObjPtrCrossAttnMid(nn.Module):
         # 3. Masked `K`-Object Cross-Instance Attention (`ObjCrossAttn`, strictly per-frame `t`)
         rp_tok = rp_tok_5d.reshape(BKT, N, D)
         sal_logits = self.cur_sal_proj(rp_tok.reshape(BKT * N, D)).reshape(BKT, N).float()
-        sal_w = torch.softmax(sal_logits, dim=-1).unsqueeze(1)
-        cur_pool = torch.bmm(sal_w, rp_tok.float()).squeeze(1)  # [BKT, D]
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            sal_w = torch.softmax(sal_logits, dim=-1).unsqueeze(1)
+            cur_pool = torch.bmm(sal_w, rp_tok.float()).squeeze(1)  # [BKT, D] FP32
+            # Causal historical pointer mean per frame t (vectorized, 0 Python loops!)
+            hist_w = allow_hist.float()  # [B, K, T_q, T_k]
+            hist_w_norm = (hist_w / hist_w.sum(dim=-1, keepdim=True).clamp_min(1.0)).reshape(BK, T, T)
+            hist_mean = torch.bmm(hist_w_norm, ptrs_all.float().reshape(BK, T, D)).reshape(B, K, T, D).to(dtype=st_dtype)
         cur_tok = self.ptr_extract(cur_pool.to(dtype=st_dtype)).reshape(B, K, T, D).to(dtype=st_dtype)
-
-        # Causal historical pointer mean & last-visible centroid per frame t (vectorized, 0 Python loops!)
-        hist_w = allow_hist.float()  # [B, K, T_q, T_k]
-        hist_w_norm = (hist_w / hist_w.sum(dim=-1, keepdim=True).clamp_min(1.0)).reshape(BK, T, T)
-        hist_mean = torch.bmm(hist_w_norm, ptrs_all.float().reshape(BK, T, D)).reshape(B, K, T, D).to(dtype=st_dtype)
 
         cand_idx = (t_k + 1) * allow_hist.to(dtype=t_idx.dtype)  # [B, K, T_q, T_k]
         last_idx = (cand_idx.argmax(dim=-1)).clamp(0, T - 1)     # [B, K, T_q]; 0 when no past
         last_c = torch.gather(cent_all, 2, last_idx.unsqueeze(-1).expand(B, K, T, 2))
-        last_c_emb = self.ptr_pos_enc(last_c.reshape(BKT, 2)).reshape(B, K, T, D).to(dtype=st_dtype)
+        last_c_emb = self.ptr_pos_enc(last_c.reshape(BKT, 2).to(dtype=st_dtype)).reshape(B, K, T, D).to(dtype=st_dtype)
 
         inst_in_bkt = (cur_tok + hist_mean + last_c_emb) * valid_f[:, :, None, None]  # [B, K, T, D]
         inst_in = inst_in_bkt.permute(0, 2, 1, 3).reshape(BT, K, D)                   # [BT, K, D]
@@ -2160,8 +2161,11 @@ class ObjPtrCrossAttnMid(nn.Module):
         qc = qkv_c[:, :, 0].transpose(1, 2)
         kc = qkv_c[:, :, 1].transpose(1, 2)
         vc = qkv_c[:, :, 2].transpose(1, 2)
-        c_logits = (torch.matmul(qc, kc.transpose(-2, -1)) * (hd ** -0.5)).float().masked_fill(~cross_mask, -1e4)
-        c_attn = torch.matmul(torch.softmax(c_logits, dim=-1).to(dtype=qc.dtype), vc)
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            c_logits = (torch.matmul(qc.float(), kc.float().transpose(-2, -1)) * (hd ** -0.5)).masked_fill(
+                ~cross_mask, -1e4
+            )
+            c_attn = torch.matmul(torch.softmax(c_logits, dim=-1), vc.float()).to(dtype=qc.dtype)
         inst_mid = inst_in + self.cross_out(c_attn.transpose(1, 2).reshape(BT * K, D)).reshape(BT, K, D)
         ffn_h = F.gelu(self.cross_fc1(self.cross_norm2(inst_mid).reshape(BT * K, D)))
         act_bt_f = act_bt.to(dtype=st_dtype).unsqueeze(-1)
@@ -2176,18 +2180,19 @@ class ObjPtrCrossAttnMid(nn.Module):
             self.inst_q_proj(inst_out.reshape(BT * K, D)).reshape(BT, K, self.inst_sim_dim).float(), dim=-1, eps=1e-12
         )  # [BT, K, D_sim]
 
-        scale_i = self.inst_logit_scale.float().exp().clamp(1.0, 25.0)
-        sim_all = scale_i * torch.bmm(inst_q, pix_k.transpose(1, 2))  # [BT, K, N]
-        sim_other = self._leave_one_out_other_max(sim_all, act_bt)
-        sim_margin = sim_all - sim_other
-        margin_feats = torch.stack(
-            [
-                torch.tanh(0.25 * sim_all),
-                torch.tanh(0.25 * sim_other),
-                torch.tanh(0.25 * sim_margin),
-            ],
-            dim=-1,
-        ).to(dtype=st_dtype)  # [BT, K, N, 3]
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            scale_i = self.inst_logit_scale.float().exp().clamp(1.0, 25.0)
+            sim_all = scale_i * torch.bmm(inst_q, pix_k.transpose(1, 2))  # [BT, K, N] FP32
+            sim_other = self._leave_one_out_other_max(sim_all, act_bt)
+            sim_margin = sim_all - sim_other
+            margin_feats = torch.stack(
+                [
+                    torch.tanh(0.25 * sim_all),
+                    torch.tanh(0.25 * sim_other),
+                    torch.tanh(0.25 * sim_margin),
+                ],
+                dim=-1,
+            ).to(dtype=st_dtype)  # [BT, K, N, 3]
         margin_res_tok = (
             self.cross_margin_proj(margin_feats.reshape(BT * K * N, 3))
             .reshape(B, T, K, N, D)
@@ -2330,11 +2335,12 @@ class MemQualityHead(nn.Module):
         has_m = has_m_4d.squeeze(-1)                         # [B, K, T]
         w_norm = (w / w_sum.clamp_min(1e-4)).contiguous()    # [B, K, T, N]
 
-        # Mask-weighted foreground feature vector [B, K, T, D]
+        # Mask-weighted foreground feature vector [B, K, T, D] (`[AMP-P1-5]`: FP32 bmm outside autocast)
         r_tok = readout_k.float().reshape(BKT, D, N).transpose(1, 2).contiguous()
-        fg_vec = (
-            torch.bmm(w_norm.reshape(BKT, 1, N), r_tok).squeeze(1).reshape(B, K, T, D) * has_m_4d
-        )
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            fg_vec = (
+                torch.bmm(w_norm.reshape(BKT, 1, N), r_tok).squeeze(1).reshape(B, K, T, D) * has_m_4d
+            )
 
         # Appearance consistency vs permanent t=0 prompt pointer
         if prompt_ptr is not None:
@@ -2413,8 +2419,12 @@ class MemQualityHead(nn.Module):
         gate_raw = torch.tanh(self.mem_qual_gate.float())
         gate_st = torch.where(gate_raw >= 0.0, gate_raw, self.MEM_QUAL_GATE_LEAK * gate_raw)
         gate_s = gate_raw.clamp_min(0.0).detach() + (gate_st - gate_st.detach())
-        write_scale = (1.0 + gate_s * (q_score - 0.5)).clamp(0.1, 1.5)
-        eff_thresh = (self.qual_write_thresh * gate_s).detach()
+        # Pro6k Wave-22 pure monotone attenuation (`#1109`/`#1115`/`#1116`): strictly in [0.2, 1.0],
+        # exact 1.0 at init and clean frames (q_score == 1.0). No upper clamp at 1.0 (mathematically <= 1.0
+        # in forward since gate_pos >= 0 and 1 - q_score >= 0) so step-0 g==0 & leaky-STE g<0 stay live!
+        gate_pos = gate_s.clamp_max(1.0)
+        write_scale = (1.0 - gate_pos * (1.0 - q_score)).clamp_min(0.2)
+        eff_thresh = (self.qual_write_thresh * gate_pos).detach()
         qual_ok = (q_score.detach() >= eff_thresh) & valid_bkt
         qual_logit = torch.logit(q_score.clamp(1e-4, 1.0 - 1e-4))
 

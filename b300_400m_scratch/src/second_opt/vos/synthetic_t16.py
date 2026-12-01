@@ -2066,6 +2066,15 @@ def synthesize_long_horizon_clip_gpu(
     (`< 0.30 ms/batch` @ `B=4, T=16, 512x512` BF16, 0 syncs, 0 intermediate 512^2 buffers)
     and falls back cleanly to exact PyTorch on CPU.
     """
+    if (
+        batch_a.prompt_masks_k is not None
+        or batch_a.target_masks_k is not None
+        or (batch_b is not None and (batch_b.prompt_masks_k is not None or batch_b.target_masks_k is not None))
+    ):
+        raise ValueError(
+            "synthesize_long_horizon_clip_gpu does not preserve K>1 multi-object masks "
+            "(`prompt_masks_k`/`target_masks_k`); disable Stage-4 T>8 synthesis when multi_obj_k > 1."
+        )
     if isinstance(config, str):
         if config not in SYNTH_T16_PRESETS:
             raise ValueError(f"Unknown SyntheticT16 preset {config!r}; choices={sorted(SYNTH_T16_PRESETS)}")
@@ -2258,6 +2267,41 @@ class SyntheticT16BatchAdapter:
             self._gen_by_dev[key] = g
         return g
 
+    def state_dict(self) -> dict[str, Any]:
+        """Export rank-local `SyntheticT16BatchAdapter` RNG state (`weights_only=True`-safe, `[GB-P1-8]`)."""
+        return {
+            "seed": int(self._seed),
+            "mix_gen": self._mix_gen.get_state().to(device="cpu", dtype=torch.uint8, copy=True),
+            "gen_by_dev": {
+                f"{dev_type}:{'' if dev_idx is None else int(dev_idx)}": g.get_state().to(
+                    device="cpu", dtype=torch.uint8, copy=True
+                )
+                for (dev_type, dev_idx), g in self._gen_by_dev.items()
+            },
+        }
+
+    def load_state_dict(self, state: dict[str, Any] | None) -> bool:
+        """Restore rank-local `SyntheticT16BatchAdapter` RNG state (`[GB-P1-8]`)."""
+        if not isinstance(state, dict) or not state:
+            return False
+        mix_st = state.get("mix_gen")
+        if isinstance(mix_st, torch.Tensor):
+            self._mix_gen.set_state(mix_st.to(device="cpu", dtype=torch.uint8))
+        gen_map = state.get("gen_by_dev")
+        if isinstance(gen_map, dict):
+            for k_str, g_st in gen_map.items():
+                if not isinstance(g_st, torch.Tensor):
+                    continue
+                parts = str(k_str).split(":", 1)
+                dev_type = parts[0]
+                dev_idx = int(parts[1]) if (len(parts) > 1 and parts[1] != "") else None
+                dev = torch.device(dev_type) if dev_idx is None else torch.device(dev_type, dev_idx)
+                if dev.type == "cuda" and not torch.cuda.is_available():
+                    continue
+                g = self._get_generator(dev)
+                g.set_state(g_st.to(device="cpu", dtype=torch.uint8))
+        return True
+
     def next_batch(
         self,
         t8_prefetcher: Any,
@@ -2266,6 +2310,14 @@ class SyntheticT16BatchAdapter:
         target_t: int = 16,
         resize_fn: Any | None = None,
     ) -> VOSBatch:
+        if self.real_t16_mix_prob < 1.0 and (
+            int(getattr(t8_prefetcher, "multi_obj_k", 1) or 1) > 1
+            or int(getattr(self.real_t16_prefetcher, "multi_obj_k", 1) or 1) > 1
+        ):
+            raise ValueError(
+                "SyntheticT16BatchAdapter cannot synthesize T>8 clips when multi_obj_k > 1 "
+                "(would drop K>1 masks and desync DDP ranks)."
+            )
         use_real = False
         if self.real_t16_prefetcher is not None and self.real_t16_mix_prob > 0.0:
             if self.real_t16_mix_prob >= 1.0:
@@ -2278,20 +2330,38 @@ class SyntheticT16BatchAdapter:
             assert self.real_t16_prefetcher is not None
             rb: VOSBatch = self.real_t16_prefetcher.next_batch()
             if rb.frames.shape[1] > int(target_t):
+                tt = int(target_t)
                 rb = VOSBatch(
-                    frames=rb.frames[:, : int(target_t)].contiguous(),
+                    frames=rb.frames[:, :tt].contiguous(),
                     prompt_mask=rb.prompt_mask,
-                    target_masks=rb.target_masks[:, : int(target_t)].contiguous(),
-                    valid_frame_mask=rb.valid_frame_mask[:, : int(target_t)].contiguous(),
-                    present_mask=rb.present_mask[:, : int(target_t)].contiguous(),
+                    target_masks=rb.target_masks[:, :tt].contiguous(),
+                    valid_frame_mask=rb.valid_frame_mask[:, :tt].contiguous(),
+                    present_mask=rb.present_mask[:, :tt].contiguous(),
                     ignore_pixel_mask=(
-                        rb.ignore_pixel_mask[:, : int(target_t)].contiguous()
+                        rb.ignore_pixel_mask[:, :tt].contiguous()
                         if rb.ignore_pixel_mask is not None
                         else None
                     ),
                     sample_weights=rb.sample_weights,
                     dataset_ids=rb.dataset_ids,
                     is_pad=rb.is_pad,
+                    distractor_mask=(
+                        rb.distractor_mask[:, :tt].contiguous()
+                        if rb.distractor_mask is not None
+                        else None
+                    ),
+                    prompt_masks_k=rb.prompt_masks_k,
+                    target_masks_k=(
+                        rb.target_masks_k[:, :tt].contiguous()
+                        if rb.target_masks_k is not None
+                        else None
+                    ),
+                    valid_objects=rb.valid_objects,
+                    present_masks_k=(
+                        rb.present_masks_k[:, :tt].contiguous()
+                        if rb.present_masks_k is not None
+                        else None
+                    ),
                 )
             if resize_fn is not None and (rb.frames.shape[-1] != int(target_hw) or rb.frames.shape[-2] != int(target_hw)):
                 rb = resize_fn(rb, int(target_hw))

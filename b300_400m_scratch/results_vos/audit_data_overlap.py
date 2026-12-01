@@ -60,7 +60,7 @@ ACTIVE_TRAIN = [
     "train_manifest_v10_t16_longsav.json",
 ]
 DEFAULT_QUARANTINE = REPO / "results_vos" / "leak_quarantine_keys.json"
-DEFAULT_OUT = Path("/tmp/audit_data_overlap")
+DEFAULT_OUT = REPO / ".cache" / "audit_data_overlap"
 
 GENERIC_STEMS = {
     "train", "val", "test", "video", "clip", "camera_0", "camera_1",

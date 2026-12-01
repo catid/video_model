@@ -51,6 +51,11 @@ FLAG_OCC_BOX_SAME_BG = 1 << 4
 FLAG_DO_CJ = 1 << 5
 FLAG_DO_PFD = 1 << 6
 FLAG_DO_BLUR = 1 << 7
+FLAG_OCC_SWEEP = 1 << 8
+FLAG_OCC_SWEEP_TEX_T0 = 1 << 9
+FLAG_OCC_SWEEP_FLIP_X = 1 << 10
+FLAG_OCC_SWEEP_FLIP_Y = 1 << 11
+FLAG_AA_DOWNSCALE = 1 << 12
 
 OV_FLAG_T0_GUARD = 1 << 0
 OV_FLAG_UNION_DIST = 1 << 1
@@ -65,6 +70,7 @@ CJ_STRIDE = 10
 MORPH_STRIDE = 8
 N_CLIP_RAND = 64
 N_FRAME_RAND = 16
+N_EXT_RAND = 24
 
 # Triton tl.constexpr mirrors (required by Triton 3.9+ AST verifier)
 _C_MEAN_R = tl.constexpr(IMAGENET_MEAN_R)
@@ -82,6 +88,11 @@ _C_FLAG_OCC_BOX_SAME_BG = tl.constexpr(FLAG_OCC_BOX_SAME_BG)
 _C_FLAG_DO_CJ = tl.constexpr(FLAG_DO_CJ)
 _C_FLAG_DO_PFD = tl.constexpr(FLAG_DO_PFD)
 _C_FLAG_DO_BLUR = tl.constexpr(FLAG_DO_BLUR)
+_C_FLAG_OCC_SWEEP = tl.constexpr(FLAG_OCC_SWEEP)
+_C_FLAG_OCC_SWEEP_TEX_T0 = tl.constexpr(FLAG_OCC_SWEEP_TEX_T0)
+_C_FLAG_OCC_SWEEP_FLIP_X = tl.constexpr(FLAG_OCC_SWEEP_FLIP_X)
+_C_FLAG_OCC_SWEEP_FLIP_Y = tl.constexpr(FLAG_OCC_SWEEP_FLIP_Y)
+_C_FLAG_AA_DOWNSCALE = tl.constexpr(FLAG_AA_DOWNSCALE)
 
 _C_OV_FLAG_T0_GUARD = tl.constexpr(OV_FLAG_T0_GUARD)
 _C_OV_FLAG_UNION_DIST = tl.constexpr(OV_FLAG_UNION_DIST)
@@ -96,6 +107,7 @@ _C_CJ_STRIDE = tl.constexpr(CJ_STRIDE)
 _C_MORPH_STRIDE = tl.constexpr(MORPH_STRIDE)
 _C_N_CLIP_RAND = tl.constexpr(N_CLIP_RAND)
 _C_N_FRAME_RAND = tl.constexpr(N_FRAME_RAND)
+_C_N_EXT_RAND = tl.constexpr(N_EXT_RAND)
 
 
 @dataclass
@@ -129,7 +141,8 @@ class _VOSAugScratch:
     morph_cnt: torch.Tensor | None = None      # (B, K) int32
     ppd_minmax: torch.Tensor | None = None     # (B, K, 2) int32
     ppd_cnt: torch.Tensor | None = None        # (B, K) int32
-    probs_24: torch.Tensor | None = None       # (24,) float32
+    probs_32: torch.Tensor | None = None       # (32,) float32
+    probs_24: torch.Tensor | None = None       # alias to probs_32 for legacy callers
     blur_tmp: torch.Tensor | None = None       # (B, T, 3, H, W) scratch for rare blurred frames (no full clone!)
     blur_tmp_dtype: torch.dtype | None = None
     prompt_tmp: torch.Tensor | None = None     # (B, K, H, W) float32 scratch for morph pass
@@ -163,7 +176,8 @@ class _VOSAugScratch:
             self.morph_cnt = torch.empty((nb, nk), device=dev, dtype=torch.int32)
             self.ppd_minmax = torch.empty((nb, nk, 2), device=dev, dtype=torch.int32)
             self.ppd_cnt = torch.empty((nb, nk), device=dev, dtype=torch.int32)
-            self.probs_24 = torch.zeros((24,), device=dev, dtype=torch.float32)
+            self.probs_32 = torch.zeros((32,), device=dev, dtype=torch.float32)
+            self.probs_24 = self.probs_32
             self.blur_tmp = None
             self.prompt_tmp = None
             self.max_hw = 0
@@ -178,8 +192,18 @@ class _VOSAugScratch:
 _DEFAULT_SCRATCH_BY_DEVICE: dict[torch.device, _VOSAugScratch] = {}
 
 
+def _same_device(a: torch.device, b: torch.device) -> bool:
+    if a.type != b.type:
+        return False
+    if a.type != "cuda":
+        return True
+    ai = torch.cuda.current_device() if a.index is None else int(a.index)
+    bi = torch.cuda.current_device() if b.index is None else int(b.index)
+    return ai == bi
+
+
 def _get_scratch(device: torch.device, scratch: _VOSAugScratch | None) -> _VOSAugScratch:
-    if scratch is not None and scratch.device == device:
+    if scratch is not None and _same_device(scratch.device, device):
         return scratch
     sc = _DEFAULT_SCRATCH_BY_DEVICE.get(device)
     if sc is None:
@@ -386,11 +410,33 @@ def _bitmask_stats_split_kernel(
 
 
 @triton.jit
+def _seed_ext_dev(rc_ptr, b):
+    """Derive clip-local uint32 PRNG seed from existing `rand_clip` slots (0 extra torch.rand launch!)."""
+    s = tl.load(rc_ptr + 0).to(tl.uint32, bitcast=True) ^ (tl.load(rc_ptr + 23).to(tl.uint32, bitcast=True) * 0x9E3779B9)
+    s = s ^ (tl.load(rc_ptr + 40).to(tl.uint32, bitcast=True) * 0x85EBCA6B)
+    s = s ^ (tl.load(rc_ptr + 52).to(tl.uint32, bitcast=True) * 0xC2B2AE35)
+    s = s ^ (b.to(tl.uint32) * 0x27D4EB2D)
+    s = (s ^ (s >> 16)) * 0x85EBCA6B
+    s = (s ^ (s >> 13)) * 0xC2B2AE35
+    return s ^ (s >> 16)
+
+
+@triton.jit
+def _hash_u01_dev(seed_u32, idx):
+    """Murmur3-avalanche Uniform[0, 1) float32 from `(seed_u32, slot_idx)` (`0` memory traffic, `0` spills)."""
+    x = (seed_u32 ^ (tl.full((), idx, dtype=tl.uint32) * 0x9E3779B9)) + 0x9E3779B9
+    x = (x ^ (x >> 16)) * 0x85EBCA6B
+    x = (x ^ (x >> 13)) * 0xC2B2AE35
+    x = x ^ (x >> 16)
+    return (x >> 8).to(tl.float32) * (1.0 / 16777216.0)
+
+
+@triton.jit
 def _plan_geo_meta_kernel(
     stats_i_ptr,        # [B, K, T, 7] int32
     valid_in_ptr,       # [B, T] uint8
     b1_skip_ptr,        # [B] uint8
-    probs_ptr,          # [24] float32
+    probs_ptr,          # [32] float32
     rand_clip_ptr,      # [B, N_CLIP_RAND] float32
     rand_bt_ptr,        # [B, T, N_FRAME_RAND] float32
     t_src_ptr,          # [B, T] int32
@@ -424,6 +470,7 @@ def _plan_geo_meta_kernel(
     anchor_swap_monotonic: tl.constexpr,
     ts_mode_id: tl.constexpr,
     do_training: tl.constexpr,
+    has_probs_32: tl.constexpr = True,
 ):
     b = tl.program_id(0)
     if b >= B:
@@ -460,12 +507,14 @@ def _plan_geo_meta_kernel(
     p_ts = tl.load(probs_ptr + 12)
     min_px_out = tl.load(probs_ptr + 18)
     p_b1 = tl.load(probs_ptr + 19)
+    p_cam = tl.load(probs_ptr + 25) if has_probs_32 else z_f
 
     hw_src_f = tl.maximum(one_f, (H_s * W_s).to(tl.float32))
     hw_out_f = tl.maximum(one_f, (H_o * W_o).to(tl.float32))
     min_px_src = min_px_out * (hw_src_f / hw_out_f)
 
     rc = rand_clip_ptr + b * _C_N_CLIP_RAND
+    ext_seed = _seed_ext_dev(rc, b)
 
     b1_skip = z_i
     if has_b1_skip:
@@ -692,7 +741,18 @@ def _plan_geo_meta_kernel(
     b11 = cos_ay
     b12 = ty
 
-    want_warp = tl.where((do_aff != 0) | (do_flip != 0) | (do_b1 != 0), 1, 0)
+    # Pro6k P1: Smooth temporal camera-trajectory affine (pan/zoom/roll/shear along quadratic tau_t; t=0 untouched!)
+    do_cam = tl.where((p_cam > 0.0) & (T > 1) & (do_b1 == 0) & (_hash_u01_dev(ext_seed, 16) < p_cam), 1, 0)
+    cam_curve = (2.0 * _hash_u01_dev(ext_seed, 17) - 1.0) * 0.35
+    cam_pan_x = (2.0 * _hash_u01_dev(ext_seed, 18) - 1.0) * 0.24
+    cam_pan_y = (2.0 * _hash_u01_dev(ext_seed, 19) - 1.0) * 0.24
+    cam_zoom = (2.0 * _hash_u01_dev(ext_seed, 20) - 1.0) * 0.12
+    cam_roll = (2.0 * _hash_u01_dev(ext_seed, 21) - 1.0) * (6.0 * 3.141592653589793 / 180.0)
+    cam_shx = (2.0 * _hash_u01_dev(ext_seed, 22) - 1.0) * 0.07
+    cam_shy = (2.0 * _hash_u01_dev(ext_seed, 23) - 1.0) * 0.07
+    t_cam_den = tl.maximum(one_f, (T - 1 + z_i).to(tl.float32))
+
+    want_warp = tl.where((do_aff != 0) | (do_flip != 0) | (do_b1 != 0) | (do_cam != 0), 1, 0)
     is_drift = tl.load(rc + 22) < 0.5
     tx_cum = z_f
     ty_cum = z_f
@@ -708,6 +768,7 @@ def _plan_geo_meta_kernel(
         ty_cum = ty_cum + tl.where(do_b1 != 0, dy_b1, z_f)
 
         is_b1_prop = tl.where((do_b1 != 0) & (t >= 1), 1, 0)
+        is_cam_prop = tl.where((do_cam != 0) & (t >= 1), 1, 0)
         s_b1 = tl.exp(log_b1_lo + tl.load(rbt + 1) * (log_b1_hi - log_b1_lo))
         s_b1 = tl.where(is_small_t0, tl.maximum(0.85, s_b1), s_b1)
         inv_sb1 = one_f / s_b1
@@ -723,12 +784,35 @@ def _plan_geo_meta_kernel(
         j02 = tl.where(is_drift, tx_d, tx_tel)
         j12 = tl.where(is_drift, ty_d, ty_tel)
 
-        c00 = tl.where(is_b1_prop != 0, b00 * j00 + b01 * j10, b00)
-        c01 = tl.where(is_b1_prop != 0, b00 * j01 + b01 * j11, b01)
-        c02 = tl.where(is_b1_prop != 0, b00 * j02 + b01 * j12 + b02, b02)
-        c10 = tl.where(is_b1_prop != 0, b10 * j00 + b11 * j10, b10)
-        c11 = tl.where(is_b1_prop != 0, b10 * j01 + b11 * j11, b11)
-        c12 = tl.where(is_b1_prop != 0, b10 * j02 + b11 * j12 + b12, b12)
+        u_t = t.to(tl.float32) / t_cam_den
+        tau_t = u_t + cam_curve * u_t * (1.0 - u_t)
+        inv_sc = one_f / tl.maximum(0.5, one_f + cam_zoom * tau_t)
+        ang_c = cam_roll * tau_t
+        cc_c = tl.cos(ang_c) * inv_sc
+        ss_c = tl.sin(ang_c) * inv_sc
+        shx_t = cam_shx * tau_t
+        shy_t = cam_shy * tau_t
+        k00 = cc_c - ss_c * shy_t
+        k01 = cc_c * shx_t - ss_c
+        k02 = cam_pan_x * tau_t
+        k10 = ss_c + cc_c * shy_t
+        k11 = ss_c * shx_t + cc_c
+        k12 = cam_pan_y * tau_t
+
+        use_prop = (is_b1_prop != 0) | (is_cam_prop != 0)
+        p00 = tl.where(is_b1_prop != 0, j00, k00)
+        p01 = tl.where(is_b1_prop != 0, j01, k01)
+        p02 = tl.where(is_b1_prop != 0, j02, k02)
+        p10 = tl.where(is_b1_prop != 0, j10, k10)
+        p11 = tl.where(is_b1_prop != 0, j11, k11)
+        p12 = tl.where(is_b1_prop != 0, j12, k12)
+
+        c00 = tl.where(use_prop, b00 * p00 + b01 * p10, b00)
+        c01 = tl.where(use_prop, b00 * p01 + b01 * p11, b01)
+        c02 = tl.where(use_prop, b00 * p02 + b01 * p12 + b02, b02)
+        c10 = tl.where(use_prop, b10 * p00 + b11 * p10, b10)
+        c11 = tl.where(use_prop, b10 * p01 + b11 * p11, b11)
+        c12 = tl.where(use_prop, b10 * p02 + b11 * p12 + b12, b12)
 
         mc = m_cand_ptr + (b * T + t) * 6
         tl.store(mc + 0, c00)
@@ -1004,8 +1088,13 @@ def _resolve_mbase_kernel(
     B,
     K,
     T,
+    H_s,
+    W_s,
+    H_o,
+    W_o,
     has_obj_valid: tl.constexpr,
     do_training: tl.constexpr,
+    has_probs_32: tl.constexpr = True,
 ):
     b = tl.program_id(0)
     if b >= B:
@@ -1015,6 +1104,11 @@ def _resolve_mbase_kernel(
     z_f = tl.zeros((), dtype=tl.float32)
     one_f = tl.full((), 1.0, dtype=tl.float32)
     min_px_eff = tl.load(probs_ptr + 18)
+    do_aa_cfg = (tl.load(probs_ptr + 26) > 0.5) if has_probs_32 else False
+    ws_f = (W_s + z_i).to(tl.float32)
+    hs_f = (H_s + z_i).to(tl.float32)
+    wo_f = tl.maximum(one_f, (W_o + z_i).to(tl.float32))
+    ho_f = tl.maximum(one_f, (H_o + z_i).to(tl.float32))
 
     gf0 = tl.load(geo_flags_ptr + b * T + 0)
     want_w = gf0 & 1
@@ -1033,6 +1127,13 @@ def _resolve_mbase_kernel(
         v4 = tl.where(keep_w != 0, tl.load(mc + 4), one_f)
         v5 = tl.where(keep_w != 0, tl.load(mc + 5), z_f)
         f_keep = tl.where((gf & 2) != 0, _C_FLAG_OOB_MEAN_PAD, 0) | tl.where((gf & 16) != 0, _C_FLAG_REFLECT_PAD, 0)
+        # Pro6k W22-AUG-1: 2x2 supersampled bilinear AA whenever effective source stride > 1.20x
+        j0x = (ws_f / wo_f) * v0
+        j0y = (hs_f / wo_f) * v3
+        j1x = (ws_f / ho_f) * v1
+        j1y = (hs_f / ho_f) * v4
+        j_step = tl.maximum(tl.sqrt(j0x * j0x + j0y * j0y), tl.sqrt(j1x * j1x + j1y * j1y))
+        aa_fl = tl.where(do_aa_cfg & (j_step > 1.20), _C_FLAG_AA_DOWNSCALE, 0)
         tl.store(mb + 0, v0)
         tl.store(mb + 1, v1)
         tl.store(mb + 2, v2)
@@ -1046,7 +1147,7 @@ def _resolve_mbase_kernel(
         tl.store(me + 4, v4)
         tl.store(me + 5, v5)
         tl.store(src_b_ptr + b * T + t, b)
-        tl.store(flags_ptr + b * T + t, tl.where(keep_w != 0, f_keep, z_i))
+        tl.store(flags_ptr + b * T + t, tl.where(keep_w != 0, f_keep, z_i) | aa_fl)
         tl.store(ov_cnt_ptr + b * T + t, z_i)
         tl.store(mean_rgb_ptr + (b * T + t) * 4 + 0, z_f)
         tl.store(mean_rgb_ptr + (b * T + t) * 4 + 1, z_f)
@@ -1061,6 +1162,359 @@ def _resolve_mbase_kernel(
         else:
             ov_in = tl.where(k == 0, 1, 0)
         tl.store(obj_valid_pre_ptr + b * K + k, ov_in)
+
+
+@triton.jit
+def _pick_sweep_tex_origin_dev(
+    stats_i_ptr,
+    t_src_ptr,
+    m_base_ptr,
+    obj_valid_pre_ptr,
+    b,
+    t_tex,
+    K,
+    T,
+    H_s,
+    W_s,
+    H_o,
+    W_o,
+    tex_w,
+    tex_h,
+):
+    """O(1) 4-corner minimum-FG-overlap same-clip texture patch origin `(tx0, ty0)` (0 pixel reads!)."""
+    z_i0 = tl.zeros((), dtype=tl.int32)
+    wo_f = (W_o + z_i0).to(tl.float32)
+    ho_f = (H_o + z_i0).to(tl.float32)
+    ts_tex = tl.load(t_src_ptr + b * T + t_tex)
+    bm = m_base_ptr + (b * T + t_tex) * 6
+    m00 = tl.load(bm + 0); m01 = tl.load(bm + 1); m02 = tl.load(bm + 2)
+    m10 = tl.load(bm + 3); m11 = tl.load(bm + 4); m12 = tl.load(bm + 5)
+
+    fg_y0 = ho_f
+    fg_y1 = -1.0
+    fg_x0 = wo_f
+    fg_x1 = -1.0
+    any_fg = tl.zeros((), dtype=tl.int32)
+    for kk in range(0, K):
+        if tl.load(obj_valid_pre_ptr + b * K + kk) != 0:
+            st = stats_i_ptr + ((b * K + kk) * T + ts_tex) * 7
+            py0, py1, px0, px1, in_fov = _fwd_transform_bbox_dev(
+                tl.load(st + 1).to(tl.float32), tl.load(st + 2).to(tl.float32),
+                tl.load(st + 3).to(tl.float32), tl.load(st + 4).to(tl.float32),
+                m00, m01, m02, m10, m11, m12, H_s, W_s, H_o, W_o,
+            )
+            fg_y0 = tl.where(in_fov, tl.minimum(fg_y0, py0), fg_y0)
+            fg_y1 = tl.where(in_fov, tl.maximum(fg_y1, py1), fg_y1)
+            fg_x0 = tl.where(in_fov, tl.minimum(fg_x0, px0), fg_x0)
+            fg_x1 = tl.where(in_fov, tl.maximum(fg_x1, px1), fg_x1)
+            any_fg = tl.where(in_fov, 1, any_fg)
+
+    max_tx = tl.maximum(0.0, wo_f - tex_w)
+    max_ty = tl.maximum(0.0, ho_f - tex_h)
+    best_x = tl.zeros((), dtype=tl.float32)
+    best_y = tl.zeros((), dtype=tl.float32)
+    best_ov = tl.full((), 1.0e20, dtype=tl.float32)
+    for ci in range(0, 4):
+        cx = tl.where((ci & 1) == 0, 0.0, max_tx)
+        cy = tl.where((ci & 2) == 0, 0.0, max_ty)
+        ix0 = tl.maximum(fg_x0, cx)
+        ix1 = tl.minimum(fg_x1 + 1.0, cx + tex_w)
+        iy0 = tl.maximum(fg_y0, cy)
+        iy1 = tl.minimum(fg_y1 + 1.0, cy + tex_h)
+        ov = tl.where(any_fg != 0, tl.maximum(0.0, ix1 - ix0) * tl.maximum(0.0, iy1 - iy0), 0.0)
+        better = ov < best_ov
+        best_ov = tl.where(better, ov, best_ov)
+        best_x = tl.where(better, cx, best_x)
+        best_y = tl.where(better, cy, best_y)
+    return best_x, best_y
+
+
+@triton.jit
+def _plan_occ_sweep_kernel(
+    stats_i_ptr,
+    masks_p_ptr,
+    t_src_ptr,
+    valid_tmp_ptr,
+    m_base_ptr,
+    obj_valid_pre_ptr,
+    probs_ptr,
+    rand_clip_ptr,
+    geo_flags_ptr,
+    flags_ptr,
+    occ_box_ptr,
+    B,
+    K,
+    T,
+    H_s,
+    W_s,
+    W_p,
+    H_o,
+    W_o,
+    mp_sb,
+    mp_sk,
+    mp_st,
+    IS_DOWNSAMPLE: tl.constexpr,
+):
+    """Stage 0B-3b: Pro6k Moving Occluder Sweep planner (`0` spills, `0 B` SMEM, exact post-warp pixel check)."""
+    b = tl.program_id(0)
+    if b >= B:
+        return
+    p_sweep = tl.load(probs_ptr + 24)
+    if (p_sweep <= 0.0) | (T < 4):
+        return
+    ext_seed = _seed_ext_dev(rand_clip_ptr + b * _C_N_CLIP_RAND, b)
+    if _hash_u01_dev(ext_seed, 0) >= p_sweep:
+        return
+
+    z_i = tl.zeros((), dtype=tl.int32)
+    z_f = tl.zeros((), dtype=tl.float32)
+    one_f = tl.full((), 1.0, dtype=tl.float32)
+    hs_f = (H_s + z_i).to(tl.float32)
+    ws_f = (W_s + z_i).to(tl.float32)
+    ho_f = (H_o + z_i).to(tl.float32)
+    wo_f = (W_o + z_i).to(tl.float32)
+    hw_src_f = tl.maximum(one_f, hs_f * ws_f)
+    hw_out_f = tl.maximum(one_f, ho_f * wo_f)
+    px_scale = hw_src_f / hw_out_f
+    min_t0_src = 24.0 * px_scale
+    max_t0_src = 0.55 * hw_src_f
+    min_reapp_src = 12.0 * px_scale
+
+    t0_src_sw = tl.load(t_src_ptr + b * T + 0)
+    k_start = tl.minimum(tl.floor(_hash_u01_dev(ext_seed, 1) * (K + z_i).to(tl.float32)).to(tl.int32), K - 1)
+    k_sw = tl.full((), -1, dtype=tl.int32)
+    for off_k in range(0, K):
+        kk = (k_start + off_k) % K
+        if (k_sw < 0) & (tl.load(obj_valid_pre_ptr + b * K + kk) != 0):
+            a0_k = tl.load(stats_i_ptr + ((b * K + kk) * T + t0_src_sw) * 7 + 0).to(tl.float32)
+            if (a0_k >= min_t0_src) & (a0_k <= max_t0_src):
+                k_sw = kk
+    if k_sw < 0:
+        return
+
+    # [P2-P1-3] O(T) one-shot vectorized 8x8 exact post-warp pixel probe (`0` spills, `0 B` SMEM, `0` false positives!)
+    inv_wo2 = 2.0 / wo_f
+    inv_ho2 = 2.0 / ho_f
+    half_ws = 0.5 * ws_f
+    half_hs = 0.5 * hs_f
+    offs_p = tl.arange(0, 64)
+    ry_p = offs_p >> 3
+    rx_p = offs_p & 7
+    one_i64 = tl.full((), 1, dtype=tl.int64)
+    in_ok_mask = tl.zeros((), dtype=tl.int64)
+    after_ok_mask = tl.zeros((), dtype=tl.int64)
+    for tt in range(1, T):
+        if (tt < 62) & (tl.load(valid_tmp_ptr + b * T + tt) != 0):
+            ts_tt = tl.load(t_src_ptr + b * T + tt)
+            st_tt = stats_i_ptr + ((b * K + k_sw) * T + ts_tt) * 7
+            a_tt = tl.load(st_tt + 0).to(tl.float32)
+            if a_tt >= min_reapp_src:
+                bm_tt = m_base_ptr + (b * T + tt) * 6
+                m00 = tl.load(bm_tt + 0); m01 = tl.load(bm_tt + 1); m02 = tl.load(bm_tt + 2)
+                m10 = tl.load(bm_tt + 3); m11 = tl.load(bm_tt + 4); m12 = tl.load(bm_tt + 5)
+                py0_r, py1_r, px0_r, px1_r, fov_r = _fwd_transform_bbox_dev(
+                    tl.load(st_tt + 1).to(tl.float32), tl.load(st_tt + 2).to(tl.float32),
+                    tl.load(st_tt + 3).to(tl.float32), tl.load(st_tt + 4).to(tl.float32),
+                    m00, m01, m02, m10, m11, m12, H_s, W_s, H_o, W_o,
+                )
+                if fov_r:
+                    y0_i = tl.maximum(z_i, tl.floor(py0_r).to(tl.int32) - 1)
+                    y1_i = tl.minimum(H_o - 1, tl.ceil(py1_r).to(tl.int32) + 1)
+                    x0_i = tl.maximum(z_i, tl.floor(px0_r).to(tl.int32) - 1)
+                    x1_i = tl.minimum(W_o - 1, tl.ceil(px1_r).to(tl.int32) + 1)
+                    bh_i = tl.maximum(1, y1_i - y0_i + 1)
+                    bw_i = tl.maximum(1, x1_i - x0_i + 1)
+                    yo_v = y0_i + ((2 * ry_p + 1) * bh_i) // 16
+                    xo_v = x0_i + ((2 * rx_p + 1) * bw_i) // 16
+                    ux_v = (xo_v.to(tl.float32) + 0.5) * inv_wo2 - 1.0
+                    uy_v = (yo_v.to(tl.float32) + 0.5) * inv_ho2 - 1.0
+                    sx_v = m00 * ux_v + m01 * uy_v + m02
+                    sy_v = m10 * ux_v + m11 * uy_v + m12
+                    ix_v = (sx_v + 1.0) * half_ws - 0.5
+                    iy_v = (sy_v + 1.0) * half_hs - 0.5
+                    mp_base = masks_p_ptr + b * mp_sb + k_sw * mp_sk + ts_tt * mp_st
+                    if IS_DOWNSAMPLE:
+                        bit_v = _sample_bit_2x2_or_dev(mp_base, ix_v, iy_v, H_s, W_s, W_p)
+                    else:
+                        bit_v = _sample_bit_nearest_dev(mp_base, ix_v, iy_v, H_s, W_s, W_p)
+                    hits = tl.sum(bit_v)
+                    est_px = hits.to(tl.float32) * (bh_i * bw_i).to(tl.float32) * (1.0 / 64.0)
+                    bit_tt = one_i64 << tt.to(tl.int64)
+                    if (hits >= 1) & (est_px >= 8.0):
+                        after_ok_mask = after_ok_mask | bit_tt
+                    if (hits >= 1) & (est_px >= 12.0):
+                        in_ok_mask = in_ok_mask | bit_tt
+
+    win_lo = tl.where(T < 12, 2, 3)
+    win_hi = tl.maximum(win_lo, tl.where(T < 12, tl.minimum(4, T - 2), tl.minimum(6, T - 3)))
+    sw_L = tl.minimum(
+        win_lo + tl.floor(_hash_u01_dev(ext_seed, 2) * (win_hi - win_lo + 1).to(tl.float32)).to(tl.int32),
+        win_hi,
+    )
+    mid_t = T // 2
+    want_cross = _hash_u01_dev(ext_seed, 3) < 0.55
+    u_ts_base = _hash_u01_dev(ext_seed, 4)
+    best_sc = tl.full((), -1.0, dtype=tl.float32)
+    chosen_ts = tl.full((), -1, dtype=tl.int32)
+    win_span = (one_i64 << sw_L.to(tl.int64)) - one_i64
+    for t_s in range(1, T):
+        t_e_c = t_s + sw_L - 1
+        if (t_e_c < (T - 1)) & (t_e_c < 61):
+            win_bits = win_span << t_s.to(tl.int64)
+            after_cnt = tl.minimum(61 - t_e_c, T - 1 - t_e_c).to(tl.int64)
+            after_bits = ((one_i64 << after_cnt) - one_i64) << (t_e_c + 1).to(tl.int64)
+            is_vw = ((in_ok_mask & win_bits) != 0) & ((after_ok_mask & after_bits) != 0)
+            is_cw = is_vw & (T >= 12) & (t_s < mid_t) & (t_e_c >= mid_t)
+            u_k = u_ts_base + t_s.to(tl.float32) * 0.61803398875
+            u_k = u_k - tl.floor(u_k)
+            sc_w = tl.where(is_cw & want_cross, 2.0 + u_k, tl.where(is_vw, 1.0 + u_k, -1.0))
+            if sc_w > best_sc:
+                best_sc = sc_w
+                chosen_ts = t_s
+    if chosen_ts < 1:
+        return
+
+    chosen_te = chosen_ts + sw_L - 1
+    cx_s = 0.5 * (wo_f - 1.0)
+    cy_s = 0.5 * (ho_f - 1.0)
+    cx_e = cx_s
+    cy_e = cy_s
+    bw_sum = z_f
+    bh_sum = z_f
+    n_vis_sw = z_i
+    for tt in range(1, T):
+        if (tt >= chosen_ts) & (tt <= chosen_te):
+            ts_tt = tl.load(t_src_ptr + b * T + tt)
+            bm_tt = m_base_ptr + (b * T + tt) * 6
+            st_tt = stats_i_ptr + ((b * K + k_sw) * T + ts_tt) * 7
+            py0_s, py1_s, px0_s, px1_s, fov_s = _fwd_transform_bbox_dev(
+                tl.load(st_tt + 1).to(tl.float32), tl.load(st_tt + 2).to(tl.float32),
+                tl.load(st_tt + 3).to(tl.float32), tl.load(st_tt + 4).to(tl.float32),
+                tl.load(bm_tt + 0), tl.load(bm_tt + 1), tl.load(bm_tt + 2),
+                tl.load(bm_tt + 3), tl.load(bm_tt + 4), tl.load(bm_tt + 5),
+                H_s, W_s, H_o, W_o,
+            )
+            if fov_s:
+                cxt = 0.5 * (px0_s + px1_s)
+                cyt = 0.5 * (py0_s + py1_s)
+                cx_s = tl.where(n_vis_sw == 0, cxt, cx_s)
+                cy_s = tl.where(n_vis_sw == 0, cyt, cy_s)
+                cx_e = cxt
+                cy_e = cyt
+                bw_sum = bw_sum + tl.maximum(1.0, px1_s - px0_s + 1.0)
+                bh_sum = bh_sum + tl.maximum(1.0, py1_s - py0_s + 1.0)
+                n_vis_sw = n_vis_sw + 1
+    if n_vis_sw <= 0:
+        return
+
+    # Mark bit 5 of geo_flags[b, 0] so _finalize_overlays_and_photo_kernel enforces mutual exclusion with Occ!
+    gf0 = tl.load(geo_flags_ptr + b * T + 0)
+    tl.store(geo_flags_ptr + b * T + 0, gf0 | 32)
+
+    inv_nv = one_f / n_vis_sw.to(tl.float32)
+    bw_sw = tl.maximum(16.0, bw_sum * inv_nv)
+    bh_sw = tl.maximum(16.0, bh_sum * inv_nv)
+    horiz_sw = _hash_u01_dev(ext_seed, 5) < 0.75
+    tilt_rad = (2.0 * _hash_u01_dev(ext_seed, 6) - 1.0) * (22.0 * 3.141592653589793 / 180.0)
+    ct_s = tl.cos(tilt_rad)
+    st_s = tl.sin(tilt_rad)
+    nx_s = tl.where(horiz_sw, ct_s, -st_s)
+    ny_s = tl.where(horiz_sw, st_s, ct_s)
+    tgt_span = tl.where(horiz_sw, bw_sw, bh_sw)
+    ortho_span = tl.where(horiz_sw, bh_sw, bw_sw)
+    axis_len = tl.where(horiz_sw, wo_f, ho_f)
+
+    w_lo_s = tl.maximum(8.0, 0.04 * axis_len)
+    w_hi_s = tl.maximum(w_lo_s, tl.minimum(0.38 * axis_len, tl.maximum(16.0, 1.35 * tgt_span)))
+    strip_w = tl.minimum(tl.maximum(tgt_span * (0.45 + _hash_u01_dev(ext_seed, 7) * 0.60), w_lo_s), w_hi_s)
+    half_w = 0.5 * strip_w
+    is_fin_s = _hash_u01_dev(ext_seed, 8) < 0.35
+    half_len = tl.where(is_fin_s, tl.maximum(24.0, (0.75 + _hash_u01_dev(ext_seed, 9) * 0.70) * ortho_span), 1.0e6)
+
+    dir_sign = tl.where(_hash_u01_dev(ext_seed, 10) < 0.5, -one_f, one_f)
+    disp_n = (cx_e - cx_s) * nx_s + (cy_e - cy_s) * ny_s
+    dir_sign = tl.where((tl.abs(disp_n) > 4.0) & ((disp_n * dir_sign) > 0.0), -dir_sign, dir_sign)
+    sweep_amp = (0.38 + _hash_u01_dev(ext_seed, 11) * 0.34) * (0.5 * tgt_span + half_w)
+
+    tex_is_t0 = _hash_u01_dev(ext_seed, 12) < 0.5
+    sw_flags = (
+        _C_FLAG_OCC_SWEEP
+        | tl.where(tex_is_t0, _C_FLAG_OCC_SWEEP_TEX_T0, 0)
+        | tl.where(_hash_u01_dev(ext_seed, 13) < 0.5, _C_FLAG_OCC_SWEEP_FLIP_X, 0)
+        | tl.where(_hash_u01_dev(ext_seed, 14) < 0.5, _C_FLAG_OCC_SWEEP_FLIP_Y, 0)
+    )
+    u_tone = _hash_u01_dev(ext_seed, 15)
+    u_bias = (u_tone * 7.1317) - tl.floor(u_tone * 7.1317)
+    t_gain = 0.84 + u_tone * 0.32
+    t_bias = (2.0 * u_bias - 1.0) * (12.0 / 255.0)
+    tex_w = tl.minimum(wo_f, tl.maximum(32.0, ((W_o // 2) + z_i).to(tl.float32)))
+    tex_h = tl.minimum(ho_f, tl.maximum(32.0, ((H_o // 2) + z_i).to(tl.float32)))
+
+    tx0_t0 = z_f
+    ty0_t0 = z_f
+    if tex_is_t0:
+        tx0_t0, ty0_t0 = _pick_sweep_tex_origin_dev(
+            stats_i_ptr, t_src_ptr, m_base_ptr, obj_valid_pre_ptr,
+            b, z_i, K, T, H_s, W_s, H_o, W_o, tex_w, tex_h,
+        )
+
+    bcx_0 = cx_s - nx_s * dir_sign * sweep_amp
+    bcy_0 = cy_s - ny_s * dir_sign * sweep_amp
+    sw_den_f = tl.maximum(one_f, (chosen_te - chosen_ts).to(tl.float32))
+    anx = tl.abs(nx_s)
+    any_ = tl.abs(ny_s)
+
+    for tt in range(1, T):
+        if (tt >= chosen_ts) & (tt <= chosen_te):
+            u_sw = (tt - chosen_ts).to(tl.float32) / sw_den_f
+            tcx_t = cx_s + u_sw * (cx_e - cx_s)
+            tcy_t = cy_s + u_sw * (cy_e - cy_s)
+            s_off = (2.0 * u_sw - 1.0) * dir_sign * sweep_amp
+            bcx_t = tcx_t + nx_s * s_off
+            bcy_t = tcy_t + ny_s * s_off
+            sh_x = bcx_t - bcx_0
+            sh_y = bcy_t - bcy_0
+
+            if is_fin_s:
+                hx_s = anx * half_w + any_ * half_len
+                hy_s = any_ * half_w + anx * half_len
+                by0_s = tl.minimum(tl.maximum(bcy_t - hy_s, z_f), ho_f - 1.0)
+                by1_s = tl.minimum(tl.maximum(bcy_t + hy_s, z_f), ho_f - 1.0)
+                bx0_s = tl.minimum(tl.maximum(bcx_t - hx_s, z_f), wo_f - 1.0)
+                bx1_s = tl.minimum(tl.maximum(bcx_t + hx_s, z_f), wo_f - 1.0)
+            else:
+                if anx > 0.5:
+                    span_x = (half_w + any_ * ho_f) / tl.maximum(anx, 1e-3)
+                    by0_s = z_f
+                    by1_s = ho_f - 1.0
+                    bx0_s = tl.minimum(tl.maximum(bcx_t - span_x, z_f), wo_f - 1.0)
+                    bx1_s = tl.minimum(tl.maximum(bcx_t + span_x, z_f), wo_f - 1.0)
+                else:
+                    span_y = (half_w + anx * wo_f) / tl.maximum(any_, 1e-3)
+                    bx0_s = z_f
+                    bx1_s = wo_f - 1.0
+                    by0_s = tl.minimum(tl.maximum(bcy_t - span_y, z_f), ho_f - 1.0)
+                    by1_s = tl.minimum(tl.maximum(bcy_t + span_y, z_f), ho_f - 1.0)
+
+            if tex_is_t0:
+                tx0_f, ty0_f = tx0_t0, ty0_t0
+            else:
+                tx0_f, ty0_f = _pick_sweep_tex_origin_dev(
+                    stats_i_ptr, t_src_ptr, m_base_ptr, obj_valid_pre_ptr,
+                    b, tt, K, T, H_s, W_s, H_o, W_o, tex_w, tex_h,
+                )
+
+            ob = occ_box_ptr + (b * T + tt) * _C_OCC_BOX_STRIDE
+            tl.store(ob + 0, by0_s); tl.store(ob + 1, by1_s)
+            tl.store(ob + 2, bx0_s); tl.store(ob + 3, bx1_s)
+            tl.store(ob + 4, bcx_t); tl.store(ob + 5, bcy_t)
+            tl.store(ob + 6, nx_s); tl.store(ob + 7, ny_s)
+            tl.store(ob + 8, half_w); tl.store(ob + 9, half_len)
+            tl.store(ob + 10, sh_x); tl.store(ob + 11, sh_y)
+            tl.store(ob + 12, tx0_f); tl.store(ob + 13, ty0_f)
+            tl.store(ob + 14, t_gain); tl.store(ob + 15, t_bias)
+            fl_cur = tl.load(flags_ptr + b * T + tt)
+            tl.store(flags_ptr + b * T + tt, fl_cur | sw_flags)
 
 
 @triton.jit
@@ -1094,6 +1548,7 @@ def _finalize_overlays_and_photo_kernel(
     occ_aug_v2: tl.constexpr,
     b1_paste_to_distractor: tl.constexpr,
     do_training: tl.constexpr,
+    has_probs_32: tl.constexpr = True,
 ):
     b = tl.program_id(0)
     if b >= B:
@@ -1102,9 +1557,12 @@ def _finalize_overlays_and_photo_kernel(
     z_i = tl.zeros((), dtype=tl.int32)
     z_f = tl.zeros((), dtype=tl.float32)
     one_f = tl.full((), 1.0, dtype=tl.float32)
-    ho_f = H_o.to(tl.float32)
-    wo_f = W_o.to(tl.float32)
+    hs_f = (H_s + z_i).to(tl.float32)
+    ws_f = (W_s + z_i).to(tl.float32)
+    ho_f = (H_o + z_i).to(tl.float32)
+    wo_f = (W_o + z_i).to(tl.float32)
     min_px_eff = tl.load(probs_ptr + 18)
+    do_aa_cfg = (tl.load(probs_ptr + 26) > 0.5) if has_probs_32 else False
 
     if not do_training:
         for k in range(0, K):
@@ -1135,6 +1593,7 @@ def _finalize_overlays_and_photo_kernel(
     rc = rand_clip_ptr + b * _C_N_CLIP_RAND
     gf0 = tl.load(geo_flags_ptr + b * T + 0)
     do_b1 = tl.where((gf0 & 4) != 0, 1, 0)
+    do_sweep = tl.where((gf0 & 32) != 0, 1, 0)
     donor_b = tl.where(B > 1, (b + 1) % B, b)
 
     # Gen 10 B1-MultiObj Paste slot search
@@ -1247,8 +1706,8 @@ def _finalize_overlays_and_photo_kernel(
                     tl.store(ov + 14, z_f)
                     tl.store(ov_cnt_ptr + b * T + t, cnt + 1)
 
-    # 5. Synthetic Occlusion & Reappearance
-    if ((p_occ > 0.0) | (do_b1 != 0)) & (T > 1):
+    # 5. Synthetic Occlusion & Reappearance (mutually exclusive with Moving Occluder Sweep!)
+    if (do_sweep == 0) & ((p_occ > 0.0) | (do_b1 != 0)) & (T > 1):
         do_occ_clip = tl.where((p_occ > 0.0) & (tl.load(rc + 40) < p_occ), 1, 0)
         k_lo = tl.maximum(1, tl.minimum(occ_min_frames, T - 1))
         k_hi = tl.maximum(k_lo, tl.minimum(occ_max_frames, T - 1))
@@ -1362,15 +1821,33 @@ def _finalize_overlays_and_photo_kernel(
                         else:
                             dm_ptr = m_base_ptr + (donor_b * T + t) * 6
                             d_s = tl.where(B == 1, -one_f, one_f)
-                            tl.store(me_ptr + 0, d_s * tl.load(dm_ptr + 0))
-                            tl.store(me_ptr + 1, d_s * tl.load(dm_ptr + 1))
+                            dm00 = tl.load(dm_ptr + 0)
+                            dm01 = tl.load(dm_ptr + 1)
+                            dm10 = tl.load(dm_ptr + 3)
+                            dm11 = tl.load(dm_ptr + 4)
+                            tl.store(me_ptr + 0, d_s * dm00)
+                            tl.store(me_ptr + 1, d_s * dm01)
                             tl.store(me_ptr + 2, tl.load(dm_ptr + 2))
-                            tl.store(me_ptr + 3, d_s * tl.load(dm_ptr + 3))
-                            tl.store(me_ptr + 4, d_s * tl.load(dm_ptr + 4))
+                            tl.store(me_ptr + 3, d_s * dm10)
+                            tl.store(me_ptr + 4, d_s * dm11)
                             tl.store(me_ptr + 5, tl.load(dm_ptr + 5))
                             tl.store(src_b_ptr + b * T + t, donor_b)
                             tl.store(ov_cnt_ptr + b * T + t, z_i)
-                            tl.store(flags_ptr + b * T + t, fl_cur | _C_FLAG_ZERO_MASKS)
+                            # [P2-P2-2] Recompute _C_FLAG_AA_DOWNSCALE from read-only donor m_base (0 cross-CTA race!)
+                            if has_probs_32:
+                                d_j0x = (ws_f / wo_f) * dm00
+                                d_j0y = (hs_f / wo_f) * dm10
+                                d_j1x = (ws_f / ho_f) * dm01
+                                d_j1y = (hs_f / ho_f) * dm11
+                                d_j_step = tl.maximum(
+                                    tl.sqrt(d_j0x * d_j0x + d_j0y * d_j0y),
+                                    tl.sqrt(d_j1x * d_j1x + d_j1y * d_j1y),
+                                )
+                                fl_m2 = (fl_cur & (~_C_FLAG_AA_DOWNSCALE)) | _C_FLAG_ZERO_MASKS
+                                fl_m2 = tl.where(do_aa_cfg & (d_j_step > 1.20), fl_m2 | _C_FLAG_AA_DOWNSCALE, fl_m2)
+                                tl.store(flags_ptr + b * T + t, fl_m2)
+                            else:
+                                tl.store(flags_ptr + b * T + t, fl_cur | _C_FLAG_ZERO_MASKS)
                     else:
                         rbt = rand_bt_ptr + (b * T + t) * _C_N_FRAME_RAND
                         by0 = tl.minimum(tl.maximum(py0 - ((0.15 + tl.load(rbt + 10) * 0.25) * bh + 6.0), z_f), ho_f - 1.0)
@@ -1714,12 +2191,13 @@ def _vos_aug_base_warp_kernel(
     IS_DOWNSAMPLE: tl.constexpr,
     OUT_IS_BF16: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    MAYBE_AA: tl.constexpr = True,
 ):
     """Ultra-lean fast path for the frames with NO overlay / occ-box (`0` spills, `0 B` SMEM!)."""
     bt = tl.program_id(1)
     fl = tl.load(flags_ptr + bt)
     n_ov = tl.load(ov_cnt_ptr + bt)
-    if (n_ov > 0) | ((fl & _C_FLAG_OCC_BOX) != 0):
+    if (n_ov > 0) | ((fl & (_C_FLAG_OCC_BOX | _C_FLAG_OCC_SWEEP)) != 0):
         return
 
     b = bt // T
@@ -1772,15 +2250,50 @@ def _vos_aug_base_warp_kernel(
     sx = m00 * ux + m01 * uy + m02
     sy = m10 * ux + m11 * uy + m12
 
-    if refl:
-        r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 2)
+    do_aa = ((fl & _C_FLAG_AA_DOWNSCALE) != 0) if MAYBE_AA else False
+    if not MAYBE_AA:
+        if refl:
+            r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 2)
+        else:
+            r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 0)
+        if oob_mp:
+            oob = (tl.abs(sx) > 1.0) | (tl.abs(sy) > 1.0)
+            r = tl.where(oob, _C_MEAN_R, r)
+            g = tl.where(oob, _C_MEAN_G, g)
+            bl = tl.where(oob, _C_MEAN_B, bl)
+    elif not do_aa:
+        if refl:
+            r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 2)
+        else:
+            r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 0)
+        if oob_mp:
+            oob = (tl.abs(sx) > 1.0) | (tl.abs(sy) > 1.0)
+            r = tl.where(oob, _C_MEAN_R, r)
+            g = tl.where(oob, _C_MEAN_G, g)
+            bl = tl.where(oob, _C_MEAN_B, bl)
     else:
-        r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 0)
-    if oob_mp:
-        oob = (tl.abs(sx) > 1.0) | (tl.abs(sy) > 1.0)
-        r = tl.where(oob, _C_MEAN_R, r)
-        g = tl.where(oob, _C_MEAN_G, g)
-        bl = tl.where(oob, _C_MEAN_B, bl)
+        qx_aa = 0.25 * inv_wo2
+        qy_aa = 0.25 * inv_ho2
+        r = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        g = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        bl = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for aa_i in range(0, 4):
+            ox_a = tl.where((aa_i & 1) == 0, -qx_aa, qx_aa)
+            oy_a = tl.where((aa_i & 2) == 0, -qy_aa, qy_aa)
+            sx_a = sx + (m00 * ox_a + m01 * oy_a)
+            sy_a = sy + (m10 * ox_a + m11 * oy_a)
+            if refl:
+                tr, tg, tbl = _sample_rgb_bilinear_dev(rgb_f, sx_a, sy_a, H_s, W_s, rgb_sh, rgb_sw, 2)
+            else:
+                tr, tg, tbl = _sample_rgb_bilinear_dev(rgb_f, sx_a, sy_a, H_s, W_s, rgb_sh, rgb_sw, 0)
+            if oob_mp:
+                oob_a = (tl.abs(sx_a) > 1.0) | (tl.abs(sy_a) > 1.0)
+                tr = tl.where(oob_a, _C_MEAN_R, tr)
+                tg = tl.where(oob_a, _C_MEAN_G, tg)
+                tbl = tl.where(oob_a, _C_MEAN_B, tbl)
+            r = r + 0.25 * tr
+            g = g + 0.25 * tg
+            bl = bl + 0.25 * tbl
 
     if do_cj:
         mr = base_mr * bri_d; mg = base_mg * bri_d; mb = base_mb * bri_d
@@ -1894,12 +2407,13 @@ def _vos_aug_overlay_warp_kernel(
     IS_DOWNSAMPLE: tl.constexpr,
     OUT_IS_BF16: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    MAYBE_AA: tl.constexpr = True,
 ):
     """Handles ONLY the frames with overlays / occ-box (bbox-culled + d_raw skip -> `0` spills!)."""
     bt = tl.program_id(1)
     fl = tl.load(flags_ptr + bt)
     n_ov = tl.load(ov_cnt_ptr + bt)
-    if (n_ov <= 0) & ((fl & _C_FLAG_OCC_BOX) == 0):
+    if (n_ov <= 0) & ((fl & (_C_FLAG_OCC_BOX | _C_FLAG_OCC_SWEEP)) == 0):
         return
 
     b = bt // T
@@ -1936,15 +2450,52 @@ def _vos_aug_overlay_warp_kernel(
     sy = m10 * ux + m11 * uy + m12
 
     rgb_f = rgb_u8_ptr + sb * rgb_sb + st * rgb_st
-    if (fl & _C_FLAG_REFLECT_PAD) != 0:
-        r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 2)
+    refl_ov = (fl & _C_FLAG_REFLECT_PAD) != 0
+    oob_mp_ov = (fl & _C_FLAG_OOB_MEAN_PAD) != 0
+    do_aa_ov = ((fl & _C_FLAG_AA_DOWNSCALE) != 0) if MAYBE_AA else False
+    if not MAYBE_AA:
+        if refl_ov:
+            r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 2)
+        else:
+            r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 0)
+        if oob_mp_ov:
+            oob = (tl.abs(sx) > 1.0) | (tl.abs(sy) > 1.0)
+            r = tl.where(oob, _C_MEAN_R, r)
+            g = tl.where(oob, _C_MEAN_G, g)
+            bl = tl.where(oob, _C_MEAN_B, bl)
+    elif not do_aa_ov:
+        if refl_ov:
+            r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 2)
+        else:
+            r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 0)
+        if oob_mp_ov:
+            oob = (tl.abs(sx) > 1.0) | (tl.abs(sy) > 1.0)
+            r = tl.where(oob, _C_MEAN_R, r)
+            g = tl.where(oob, _C_MEAN_G, g)
+            bl = tl.where(oob, _C_MEAN_B, bl)
     else:
-        r, g, bl = _sample_rgb_bilinear_dev(rgb_f, sx, sy, H_s, W_s, rgb_sh, rgb_sw, 0)
-    if (fl & _C_FLAG_OOB_MEAN_PAD) != 0:
-        oob = (tl.abs(sx) > 1.0) | (tl.abs(sy) > 1.0)
-        r = tl.where(oob, _C_MEAN_R, r)
-        g = tl.where(oob, _C_MEAN_G, g)
-        bl = tl.where(oob, _C_MEAN_B, bl)
+        qx_aa_ov = 0.25 * inv_wo2
+        qy_aa_ov = 0.25 * inv_ho2
+        r = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        g = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        bl = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for aa_i in range(0, 4):
+            ox_a = tl.where((aa_i & 1) == 0, -qx_aa_ov, qx_aa_ov)
+            oy_a = tl.where((aa_i & 2) == 0, -qy_aa_ov, qy_aa_ov)
+            sx_a = sx + (m00 * ox_a + m01 * oy_a)
+            sy_a = sy + (m10 * ox_a + m11 * oy_a)
+            if refl_ov:
+                tr, tg, tbl = _sample_rgb_bilinear_dev(rgb_f, sx_a, sy_a, H_s, W_s, rgb_sh, rgb_sw, 2)
+            else:
+                tr, tg, tbl = _sample_rgb_bilinear_dev(rgb_f, sx_a, sy_a, H_s, W_s, rgb_sh, rgb_sw, 0)
+            if oob_mp_ov:
+                oob_a = (tl.abs(sx_a) > 1.0) | (tl.abs(sy_a) > 1.0)
+                tr = tl.where(oob_a, _C_MEAN_R, tr)
+                tg = tl.where(oob_a, _C_MEAN_G, tg)
+                tbl = tl.where(oob_a, _C_MEAN_B, tbl)
+            r = r + 0.25 * tr
+            g = g + 0.25 * tg
+            bl = bl + 0.25 * tbl
 
     zero_masks = (fl & _C_FLAG_ZERO_MASKS) != 0
     m_bits = tl.zeros((BLOCK_N,), dtype=tl.int32)
@@ -2108,6 +2659,60 @@ def _vos_aug_overlay_warp_kernel(
                     ign_bit = tl.where(in_box, 0, ign_bit)
                 if WRITE_DIST:
                     dist_bit = tl.where(in_box, 0, dist_bit)
+    elif (fl & _C_FLAG_OCC_SWEEP) != 0:
+        ob = occ_box_ptr + bt * _C_OCC_BOX_STRIDE
+        by0 = tl.load(ob + 0); by1 = tl.load(ob + 1)
+        bx0 = tl.load(ob + 2); bx1 = tl.load(ob + 3)
+        if (
+            (y_tmax_f >= by0 - 2.0) & (y_tmin_f <= by1 + 2.0)
+            & (x_tmax_f >= bx0 - 2.0) & (x_tmin_f <= bx1 + 2.0)
+        ):
+            y_f = yo.to(tl.float32); x_f = xo.to(tl.float32)
+            bcx = tl.load(ob + 4); bcy = tl.load(ob + 5)
+            nx_s = tl.load(ob + 6); ny_s = tl.load(ob + 7)
+            hw_s = tl.load(ob + 8); hl_s = tl.load(ob + 9)
+            dx_g = x_f - bcx; dy_g = y_f - bcy
+            abs_dn = tl.abs(dx_g * nx_s + dy_g * ny_s)
+            abs_dt = tl.abs(-dx_g * ny_s + dy_g * nx_s)
+            in_strip = (abs_dn <= hw_s) & (abs_dt <= hl_s)
+            if HAS_IGN:
+                in_strip = in_strip & (ign_bit == 0)  # Strictly preserve 255-void RGB & mask!
+            if tl.max(in_strip.to(tl.int32)) > 0:
+                en = tl.minimum(tl.maximum(hw_s - abs_dn, 0.0), 1.5) * (1.0 / 1.5)
+                et = tl.minimum(tl.maximum(hl_s - abs_dt, 0.0), 1.5) * (1.0 / 1.5)
+                a_sw = tl.where(in_strip, 0.35 + 0.65 * tl.minimum(en, et), 0.0)
+
+                sh_x = tl.load(ob + 10); sh_y = tl.load(ob + 11)
+                tx0 = tl.load(ob + 12); ty0 = tl.load(ob + 13)
+                t_gain = tl.load(ob + 14); t_bias = tl.load(ob + 15)
+                tex_w = tl.minimum((W_o + tl.zeros((), dtype=tl.int32)).to(tl.float32), tl.maximum(32.0, ((W_o // 2) + tl.zeros((), dtype=tl.int32)).to(tl.float32)))
+                tex_h = tl.minimum((H_o + tl.zeros((), dtype=tl.int32)).to(tl.float32), tl.maximum(32.0, ((H_o // 2) + tl.zeros((), dtype=tl.int32)).to(tl.float32)))
+                fx = tl.where((fl & _C_FLAG_OCC_SWEEP_FLIP_X) != 0, -1.0, 1.0)
+                fy = tl.where((fl & _C_FLAG_OCC_SWEEP_FLIP_Y) != 0, -1.0, 1.0)
+
+                lx = _reflect_coord_dev((x_f - sh_x) * fx, tex_w)
+                ly = _reflect_coord_dev((y_f - sh_y) * fy, tex_h)
+                tux = (tx0 + lx + 0.5) * inv_wo2 - 1.0
+                tuy = (ty0 + ly + 0.5) * inv_ho2 - 1.0
+
+                tex_bt = tl.where((fl & _C_FLAG_OCC_SWEEP_TEX_T0) != 0, b * T, bt)
+                tex_st = tl.load(t_src_ptr + tex_bt)
+                tm = m_eff_ptr + tex_bt * 6
+                tsx = tl.load(tm + 0) * tux + tl.load(tm + 1) * tuy + tl.load(tm + 2)
+                tsy = tl.load(tm + 3) * tux + tl.load(tm + 4) * tuy + tl.load(tm + 5)
+                pr, pg, pbl = _sample_rgb_bilinear_dev(
+                    rgb_u8_ptr + b * rgb_sb + tex_st * rgb_st, tsx, tsy, H_s, W_s, rgb_sh, rgb_sw, 2
+                )
+                pr = tl.minimum(tl.maximum(pr * t_gain + t_bias, 0.0), 1.0)
+                pg = tl.minimum(tl.maximum(pg * t_gain + t_bias, 0.0), 1.0)
+                pbl = tl.minimum(tl.maximum(pbl * t_gain + t_bias, 0.0), 1.0)
+
+                r = tl.where(in_strip, r * (1.0 - a_sw) + pr * a_sw, r)
+                g = tl.where(in_strip, g * (1.0 - a_sw) + pg * a_sw, g)
+                bl = tl.where(in_strip, bl * (1.0 - a_sw) + pbl * a_sw, bl)
+                m_bits = tl.where(in_strip, 0, m_bits)
+                if WRITE_DIST:
+                    dist_bit = tl.where(in_strip, 0, dist_bit)
 
     if (fl & (_C_FLAG_DO_CJ | _C_FLAG_DO_PFD)) != 0:
         mp = mean_rgb_ptr + bt * 4
@@ -2737,7 +3342,7 @@ def vos_aug_triton_run_stage1_from_meta(
 _VOS_AUG_CK_CACHE: dict[Any, tuple[Any, Any, Any]] = {}
 
 
-def _can_use_fast_triton_launch(runtime_args: tuple[Any, ...]) -> bool:
+def _fast_launch_hooks_ok() -> bool:
     rt = triton.knobs.runtime
     if rt.debug or getattr(rt, "interpret", False):
         return False
@@ -2747,8 +3352,14 @@ def _can_use_fast_triton_launch(runtime_args: tuple[Any, ...]) -> bool:
     xh = rt.launch_exit_hook
     if xh is not None and bool(getattr(xh, "calls", True)):
         return False
+    return True
+
+
+def _can_use_fast_triton_launch(runtime_args: tuple[Any, ...], *, hooks_ok: bool | None = None) -> bool:
+    if hooks_ok is False or (hooks_ok is None and not _fast_launch_hooks_ok()):
+        return False
     for a in runtime_args:
-        if isinstance(a, torch.Tensor) and (a.data_ptr() & 15) != 0:
+        if type(a) is torch.Tensor and (a.data_ptr() & 15) != 0:
             return False
     return True
 
@@ -2760,10 +3371,11 @@ def _fast_launch_vos(
     runtime_args: tuple[Any, ...],
     constexpr_kwargs: dict[str, Any],
     cuda_stream: int,
+    hooks_ok: bool | None = None,
 ) -> None:
     """Zero-binder Triton C-launcher (~2 us vs ~22 us per kernel launch)."""
     entry = _VOS_AUG_CK_CACHE.get(cache_key)
-    if entry is not None and _can_use_fast_triton_launch(runtime_args):
+    if entry is not None and _can_use_fast_triton_launch(runtime_args, hooks_ok=hooks_ok):
         run_fn, fn_handle, packed_meta = entry
         g0 = int(grid[0])
         g1 = int(grid[1]) if len(grid) > 1 else 1
@@ -2785,7 +3397,7 @@ def _fast_launch_vos(
     if (
         ck is not None
         and cache_key not in _VOS_AUG_CK_CACHE
-        and _can_use_fast_triton_launch(runtime_args)
+        and _can_use_fast_triton_launch(runtime_args, hooks_ok=hooks_ok)
         and not torch.cuda.is_current_stream_capturing()
     ):
         _VOS_AUG_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata)
@@ -2835,6 +3447,8 @@ def vos_aug_triton_forward(
     ever_has_blur: bool = True,
     ever_has_prompt_jitter: bool = True,
     ever_has_prompt_part_drop: bool = True,
+    ever_has_occ_sweep: bool = True,
+    ever_has_downscale_aa: bool = True,
     generator: torch.Generator | None = None,
     scratch_bufs: _VOSAugScratch | None = None,
 ) -> tuple[
@@ -2892,7 +3506,7 @@ def vos_aug_triton_forward(
         and sc.morph_cnt is not None
         and sc.ppd_minmax is not None
         and sc.ppd_cnt is not None
-        and sc.probs_24 is not None
+        and sc.probs_32 is not None
         and sc.blur_tmp is not None
         and sc.prompt_tmp is not None
     )
@@ -2918,12 +3532,14 @@ def vos_aug_triton_forward(
     morph_meta = sc.morph_meta[:B, :K]
 
     n_pr = int(probs_gpu.numel())
+    has_probs_32 = n_pr >= 32
     if n_pr >= 24:
         probs_eff = probs_gpu.contiguous()
     else:
-        sc.probs_24.zero_()
-        sc.probs_24[:n_pr].copy_(probs_gpu[:n_pr])
-        probs_eff = sc.probs_24
+        sc.probs_32.zero_()
+        sc.probs_32[:n_pr].copy_(probs_gpu[:n_pr])
+        probs_eff = sc.probs_32
+        has_probs_32 = True
 
     rgb_c = rgb_u8 if rgb_u8.is_contiguous() else rgb_u8.contiguous()
     mp_c = mp_5d if mp_5d.is_contiguous() else mp_5d.contiguous()
@@ -2934,6 +3550,7 @@ def vos_aug_triton_forward(
     ov_in_u8 = _as_u8_view(obj_valid_bool, dev) if has_ov_in else valid_u8
 
     n_rc = B * N_CLIP_RAND
+    # Single torch.rand call identical to pre-patch Philox stream (0 extra RNG launches + 100% bit-exact parity!)
     rand_all = torch.rand((n_rc + B * T * N_FRAME_RAND,), device=dev, dtype=torch.float32, generator=generator)
     rand_clip = rand_all[:n_rc].view(B, N_CLIP_RAND)
     rand_bt = rand_all[n_rc:].view(B, T, N_FRAME_RAND)
@@ -2970,7 +3587,7 @@ def vos_aug_triton_forward(
 
     _fast_launch_vos(
         _plan_geo_meta_kernel,
-        ("plan_geo", dev_idx, B, K, T, H_s, W_s, H_o, W_o, has_b1_skip, bool(zoom_out_mean_pad), bool(anchor_swap_monotonic), ts_mode_id, bool(training)),
+        ("plan_geo", dev_idx, B, K, T, H_s, W_s, H_o, W_o, has_b1_skip, bool(zoom_out_mean_pad), bool(anchor_swap_monotonic), ts_mode_id, bool(training), has_probs_32),
         (B,),
         (
             stats_i, valid_u8, b1_skip_u8, probs_eff, rand_clip, rand_bt,
@@ -2991,6 +3608,7 @@ def vos_aug_triton_forward(
             "anchor_swap_monotonic": bool(anchor_swap_monotonic),
             "ts_mode_id": ts_mode_id,
             "do_training": bool(training),
+            "has_probs_32": has_probs_32,
             "num_warps": 1,
         },
         c_stream,
@@ -3014,20 +3632,34 @@ def vos_aug_triton_forward(
 
     _fast_launch_vos(
         _resolve_mbase_kernel,
-        ("res_mbase", dev_idx, B, K, T, has_ov_in, bool(training)),
+        ("res_mbase", dev_idx, B, K, T, H_s, W_s, H_o, W_o, has_ov_in, bool(training), has_probs_32),
         (B,),
         (
             m_cand, geo_flags, t0_cnt, ov_in_u8, probs_eff,
             m_base, m_eff, src_b, flags, ov_cnt, obj_valid_pre, pix_cnt, mean_rgb,
-            B, K, T,
+            B, K, T, H_s, W_s, H_o, W_o,
         ),
-        {"has_obj_valid": has_ov_in, "do_training": bool(training), "num_warps": 1},
+        {"has_obj_valid": has_ov_in, "do_training": bool(training), "has_probs_32": has_probs_32, "num_warps": 1},
         c_stream,
     )
 
+    if training and has_probs_32 and ever_has_occ_sweep:
+        _fast_launch_vos(
+            _plan_occ_sweep_kernel,
+            ("plan_sw", dev_idx, B, K, T, H_s, W_s, W_p, H_o, W_o, mp_c.stride(0), mp_c.stride(1), mp_c.stride(2), is_down),
+            (B,),
+            (
+                stats_i, mp_c, t_src, valid_tmp, m_base, obj_valid_pre, probs_eff, rand_clip,
+                geo_flags, flags, occ_box,
+                B, K, T, H_s, W_s, W_p, H_o, W_o, mp_c.stride(0), mp_c.stride(1), mp_c.stride(2),
+            ),
+            {"IS_DOWNSAMPLE": is_down, "num_warps": 1},
+            c_stream,
+        )
+
     _fast_launch_vos(
         _finalize_overlays_and_photo_kernel,
-        ("fin_ov", dev_idx, B, K, T, H_s, W_s, H_o, W_o, bool(occ_aug_v2), int(occ_min_frames), int(occ_max_frames), bool(b1_paste_to_distractor), int(max(0, min(3, pj_radius_cap))), bool(training)),
+        ("fin_ov", dev_idx, B, K, T, H_s, W_s, H_o, W_o, bool(occ_aug_v2), int(occ_min_frames), int(occ_max_frames), bool(b1_paste_to_distractor), int(max(0, min(3, pj_radius_cap))), bool(training), has_probs_32),
         (B,),
         (
             stats_i, t_src, m_base, geo_flags, probs_eff, rand_clip, rand_bt,
@@ -3039,6 +3671,7 @@ def vos_aug_triton_forward(
             "occ_aug_v2": bool(occ_aug_v2),
             "b1_paste_to_distractor": bool(b1_paste_to_distractor),
             "do_training": bool(training),
+            "has_probs_32": has_probs_32,
             "num_warps": 1,
         },
         c_stream,
@@ -3073,9 +3706,10 @@ def vos_aug_triton_forward(
 
     BLOCK_N = 256
     grid_1d = (triton.cdiv(H_o * W_o, BLOCK_N), B * T)
+    maybe_aa = bool(has_probs_32 and ever_has_downscale_aa)
     s1_key_common = (
         dev_idx, K, T, H_s, W_s, W_p, H_o, W_o,
-        use_ign, use_dist_in, do_write_dist, is_down, out_is_bf16,
+        use_ign, use_dist_in, do_write_dist, is_down, out_is_bf16, maybe_aa,
         rgb_c.stride(0), mp_c.stride(0), frames_out.stride(0), masks_out.stride(0),
     )
 
@@ -3101,7 +3735,7 @@ def vos_aug_triton_forward(
         {
             "K_CONST": K, "HAS_IGN": use_ign, "HAS_DIST_IN": use_dist_in, "WRITE_DIST": do_write_dist,
             "IS_DOWNSAMPLE": is_down, "OUT_IS_BF16": out_is_bf16, "BLOCK_N": BLOCK_N,
-            "num_warps": 8, "num_stages": 1,
+            "MAYBE_AA": maybe_aa, "num_warps": 8, "num_stages": 1,
         },
         c_stream,
     )
@@ -3130,7 +3764,8 @@ def vos_aug_triton_forward(
             ),
             {
                 "K_CONST": K, "HAS_IGN": use_ign, "HAS_DIST_IN": use_dist_in, "WRITE_DIST": do_write_dist,
-                "IS_DOWNSAMPLE": is_down, "OUT_IS_BF16": out_is_bf16, "BLOCK_N": BLOCK_N_OV, "num_warps": 4,
+                "IS_DOWNSAMPLE": is_down, "OUT_IS_BF16": out_is_bf16, "BLOCK_N": BLOCK_N_OV,
+                "MAYBE_AA": maybe_aa, "num_warps": 4,
             },
             c_stream,
         )
@@ -3275,13 +3910,16 @@ def inspect_vos_aug_triton_spills_and_smem(
     )
     mp[..., H // 4 : H // 2, (W // 8) // 4 : (W // 8) // 2] = 0xFF
     valid = torch.ones((B, T), device=dev, dtype=torch.bool)
-    probs = torch.zeros((24,), device=dev, dtype=torch.float32)
+    probs = torch.zeros((32,), device=dev, dtype=torch.float32)
     probs[0] = 0.5; probs[1] = 0.75; probs[2] = 0.75; probs[3] = 0.25; probs[4] = 0.35
     probs[5] = 0.25; probs[6] = 0.20; probs[9] = 0.25; probs[12] = 0.25; probs[13] = 0.25
     probs[14] = 0.25; probs[15] = 0.30; probs[16] = 0.20; probs[17] = 3.0; probs[18] = 8.0
     probs[19] = 0.25; probs[20] = 0.65; probs[21] = 0.55
     probs[22] = 0.65 if K > 1 else 0.0
     probs[23] = float(K)
+    probs[24] = 0.25
+    probs[25] = 0.35
+    probs[26] = 1.0
     ov = torch.ones((B, K), device=dev, dtype=torch.bool) if K > 1 else None
     vos_aug_triton_forward(
         rgb, mp, valid, mp[:, 0] if K > 1 else mp, mp[:, 0] if K > 1 else mp, probs,
@@ -3295,6 +3933,7 @@ def inspect_vos_aug_triton_spills_and_smem(
         "plan_geo_meta": _plan_geo_meta_kernel,
         "verify_t0_warp": _verify_t0_warp_kernel,
         "resolve_mbase": _resolve_mbase_kernel,
+        "plan_occ_sweep": _plan_occ_sweep_kernel,
         "finalize_overlays_photo": _finalize_overlays_and_photo_kernel,
         "warped_rgb_mean": _warped_rgb_mean_kernel,
         "vos_aug_fused_stage1": _vos_aug_base_warp_kernel,

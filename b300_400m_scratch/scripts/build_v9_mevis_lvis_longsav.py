@@ -1863,7 +1863,7 @@ def main() -> None:
     # Stage 4 SAV long-stride fast pre-scan via train.idx.npy os.pread (~18k shuffled videos -> plenty for all 4 tiers!)
     t_s0 = time.monotonic()
     sav_jsonl = SAV_UNIFIED_DIR / "train.jsonl"
-    sav_offsets = np.load(SAV_UNIFIED_DIR / "train.idx.npy")
+    sav_offsets = np.load(SAV_UNIFIED_DIR / "train.idx.npy", allow_pickle=False)
     sav_fsize = os.path.getsize(sav_jsonl)
     n_sav = len(sav_offsets)
     perm_sav = rng.permutation(n_sav)

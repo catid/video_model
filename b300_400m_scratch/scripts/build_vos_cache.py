@@ -784,7 +784,7 @@ def _plan_val_or_test_tasks(
     for ds, sp in splits:
         jpath = video_data_root / "unified" / ds / f"{sp}.jsonl"
         ipath = video_data_root / "unified" / ds / f"{sp}.idx.npy"
-        offsets = np.load(ipath)
+        offsets = np.load(ipath, allow_pickle=False)
         for i in range(len(offsets)):
             tasks.append({"jsonl_path": str(jpath), "offset": int(offsets[i]), "dataset": ds, "split": sp})
     return tasks
@@ -810,7 +810,7 @@ def _plan_train_v0_tasks(
         if not jpath.is_file() or not ipath.is_file():
             print(f"[warn] skipping missing split {ds}/{sp}", flush=True)
             continue
-        offsets = np.load(ipath)
+        offsets = np.load(ipath, allow_pickle=False)
         n_vids = len(offsets)
         if n_vids == 0:
             continue

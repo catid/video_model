@@ -2310,7 +2310,7 @@ if _HAS_TRITON:
             else:
                 xv = tl.load(v_ptr + idx, mask=m, other=0.0).to(tl.float32)
             ax = tl.abs(xv)
-            ax = tl.where(ax == ax, tl.minimum(ax, 3.4e38), 3.4e38)
+            ax = tl.where(ax <= 3.4e38, ax, 0.0)
             local_max = tl.maximum(local_max, tl.max(ax, axis=0))
             base += stride
 
@@ -2381,7 +2381,7 @@ if _HAS_TRITON:
             m = idx < N64
             xv = tl.load(x_ptr + idx, mask=m, other=0.0).to(tl.float32)
             ax = tl.abs(xv)
-            ax = tl.where(ax == ax, tl.minimum(ax, 3.4e38), 3.4e38)
+            ax = tl.where(ax <= 3.4e38, ax, 0.0)
             local_max = tl.maximum(local_max, tl.max(ax, axis=0))
             base += stride
 
@@ -3190,7 +3190,7 @@ if _HAS_TRITON:
         h1 = tl.load(ring_ptr + base + 1, mask=m, other=0)
         h2 = tl.load(ring_ptr + base + 2, mask=m, other=0)
         nxt = tl.load(ring_ptr + base + 5, mask=m, other=0)
-        has_nxt = nxt > 0
+        has_nxt = (nxt > 0) & (nxt < 0x7f800000)
         nh0 = tl.where(has_nxt, nxt, h0)
         nh1 = tl.where(has_nxt, h0, h1)
         nh2 = tl.where(has_nxt, h1, h2)
@@ -3209,12 +3209,12 @@ if _HAS_TRITON:
         qkv_scales_ptr,  # [4] f32 = [s_q, s_k, s_v, amax_v]
         ring_ptr,        # [4, 6] int32
     ):
-        aq = tl.maximum(tl.load(qkv_scales_ptr + 0) * 448.0, 1e-12)
-        ak = tl.maximum(tl.load(qkv_scales_ptr + 1) * 448.0, 1e-12)
-        av = tl.maximum(tl.load(qkv_scales_ptr + 3), 1e-12)
-        aq_i = tl.cast(aq, tl.int32, bitcast=True)
-        ak_i = tl.cast(ak, tl.int32, bitcast=True)
-        av_i = tl.cast(av, tl.int32, bitcast=True)
+        aq = tl.load(qkv_scales_ptr + 0) * 448.0
+        ak = tl.load(qkv_scales_ptr + 1) * 448.0
+        av = tl.load(qkv_scales_ptr + 3)
+        aq_i = tl.where((aq > 1.5e-12) & (aq < 3.0e38), tl.cast(aq, tl.int32, bitcast=True), 0)
+        ak_i = tl.where((ak > 1.5e-12) & (ak < 3.0e38), tl.cast(ak, tl.int32, bitcast=True), 0)
+        av_i = tl.where((av > 1.5e-12) & (av < 3.0e38), tl.cast(av, tl.int32, bitcast=True), 0)
         offs = tl.arange(0, 8)
         m5 = offs < 5
         tl.store(ring_ptr + 0 * 6 + offs, aq_i, mask=m5)
@@ -3229,8 +3229,8 @@ if _HAS_TRITON:
         bwd_scales_ptr,  # [3] f32 = [s_do, scale_dp, descale_dp]
         ring_ptr,        # [4, 6] int32
     ):
-        ado = tl.maximum(tl.load(bwd_scales_ptr + 0) * 448.0, 1e-12)
-        ado_i = tl.cast(ado, tl.int32, bitcast=True)
+        ado = tl.load(bwd_scales_ptr + 0) * 448.0
+        ado_i = tl.where((ado > 1.5e-12) & (ado < 3.0e38), tl.cast(ado, tl.int32, bitcast=True), 0)
         offs = tl.arange(0, 8)
         m5 = offs < 5
         tl.store(ring_ptr + 3 * 6 + offs, ado_i, mask=m5)
@@ -3297,9 +3297,18 @@ if _HAS_TRITON:
             q_raw_i = tl.load(ring_ptr + 0 * 6 + 4)
             k_raw_i = tl.load(ring_ptr + 1 * 6 + 4)
             v_raw_i = tl.load(ring_ptr + 2 * 6 + 4)
-            aq_eff = tl.maximum(tl.where(q_raw_i > 0, tl.cast(q_raw_i, tl.float32, bitcast=True) * hr_q, 4.0), 1e-12)
-            ak_eff = tl.maximum(tl.where(k_raw_i > 0, tl.cast(k_raw_i, tl.float32, bitcast=True) * hr_k, 4.0), 1e-12)
-            av_eff = tl.maximum(tl.where(v_raw_i > 0, tl.cast(v_raw_i, tl.float32, bitcast=True) * hr_v, 8.0), 1e-12)
+            aq_eff = tl.maximum(
+                tl.where((q_raw_i > 0) & (q_raw_i < 0x7f800000), tl.minimum(tl.cast(q_raw_i, tl.float32, bitcast=True) * hr_q, 3.0e38), 4.0),
+                1e-12,
+            )
+            ak_eff = tl.maximum(
+                tl.where((k_raw_i > 0) & (k_raw_i < 0x7f800000), tl.minimum(tl.cast(k_raw_i, tl.float32, bitcast=True) * hr_k, 3.0e38), 4.0),
+                1e-12,
+            )
+            av_eff = tl.maximum(
+                tl.where((v_raw_i > 0) & (v_raw_i < 0x7f800000), tl.minimum(tl.cast(v_raw_i, tl.float32, bitcast=True) * hr_v, 3.0e38), 8.0),
+                1e-12,
+            )
             tl.store(qkv_scales_ptr + 0, aq_eff * (1.0 / 448.0))
             tl.store(qkv_scales_ptr + 1, ak_eff * (1.0 / 448.0))
             tl.store(qkv_scales_ptr + 2, av_eff * (1.0 / 448.0))
@@ -3311,7 +3320,10 @@ if _HAS_TRITON:
             mask_2d = l_mask[:, None] & d_mask[None, :]
 
             q_raw_i = tl.load(ring_ptr + 0 * 6 + 4)
-            aq_eff = tl.maximum(tl.where(q_raw_i > 0, tl.cast(q_raw_i, tl.float32, bitcast=True) * hr_q, 4.0), 1e-12)
+            aq_eff = tl.maximum(
+                tl.where((q_raw_i > 0) & (q_raw_i < 0x7f800000), tl.minimum(tl.cast(q_raw_i, tl.float32, bitcast=True) * hr_q, 3.0e38), 4.0),
+                1e-12,
+            )
             inv_sq = 448.0 / aq_eff
 
             if USE_ROPE:
@@ -3349,8 +3361,8 @@ if _HAS_TRITON:
                 if UPDATE_NEXT:
                     a1 = tl.abs(y1)
                     a2 = tl.abs(y2)
-                    a1 = tl.where(mask_2d, tl.where(a1 == a1, tl.minimum(a1, 3.4e38), 3.4e38), 0.0)
-                    a2 = tl.where(mask_2d, tl.where(a2 == a2, tl.minimum(a2, 3.4e38), 3.4e38), 0.0)
+                    a1 = tl.where(mask_2d, tl.where(a1 <= 3.4e38, a1, 0.0), 0.0)
+                    a2 = tl.where(mask_2d, tl.where(a2 <= 3.4e38, a2, 0.0), 0.0)
                     local_max_q = tl.maximum(local_max_q, tl.max(tl.maximum(a1, a2)))
 
                 q1_fp8 = tl.clamp(y1 * inv_sq, -448.0, 448.0).to(tl.float8e4nv)
@@ -3373,8 +3385,14 @@ if _HAS_TRITON:
 
             k_raw_i = tl.load(ring_ptr + 1 * 6 + 4)
             v_raw_i = tl.load(ring_ptr + 2 * 6 + 4)
-            ak_eff = tl.maximum(tl.where(k_raw_i > 0, tl.cast(k_raw_i, tl.float32, bitcast=True) * hr_k, 4.0), 1e-12)
-            av_eff = tl.maximum(tl.where(v_raw_i > 0, tl.cast(v_raw_i, tl.float32, bitcast=True) * hr_v, 8.0), 1e-12)
+            ak_eff = tl.maximum(
+                tl.where((k_raw_i > 0) & (k_raw_i < 0x7f800000), tl.minimum(tl.cast(k_raw_i, tl.float32, bitcast=True) * hr_k, 3.0e38), 4.0),
+                1e-12,
+            )
+            av_eff = tl.maximum(
+                tl.where((v_raw_i > 0) & (v_raw_i < 0x7f800000), tl.minimum(tl.cast(v_raw_i, tl.float32, bitcast=True) * hr_v, 3.0e38), 8.0),
+                1e-12,
+            )
             inv_sk = 448.0 / ak_eff
             inv_sv = 448.0 / av_eff
 
@@ -3422,8 +3440,8 @@ if _HAS_TRITON:
                 if UPDATE_NEXT:
                     ka1 = tl.abs(ky1)
                     ka2 = tl.abs(ky2)
-                    ka1 = tl.where(mask_2d, tl.where(ka1 == ka1, tl.minimum(ka1, 3.4e38), 3.4e38), 0.0)
-                    ka2 = tl.where(mask_2d, tl.where(ka2 == ka2, tl.minimum(ka2, 3.4e38), 3.4e38), 0.0)
+                    ka1 = tl.where(mask_2d, tl.where(ka1 <= 3.4e38, ka1, 0.0), 0.0)
+                    ka2 = tl.where(mask_2d, tl.where(ka2 <= 3.4e38, ka2, 0.0), 0.0)
                     local_max_k = tl.maximum(local_max_k, tl.max(tl.maximum(ka1, ka2)))
 
                 tl.store(k_fp8_ptr + out_base, tl.clamp(ky1 * inv_sk, -448.0, 448.0).to(tl.float8e4nv), mask=mask_2d)
@@ -3450,8 +3468,8 @@ if _HAS_TRITON:
                 if UPDATE_NEXT:
                     va1 = tl.abs(vy1)
                     va2 = tl.abs(vy2)
-                    va1 = tl.where(mask_2d, tl.where(va1 == va1, tl.minimum(va1, 3.4e38), 3.4e38), 0.0)
-                    va2 = tl.where(mask_2d, tl.where(va2 == va2, tl.minimum(va2, 3.4e38), 3.4e38), 0.0)
+                    va1 = tl.where(mask_2d, tl.where(va1 <= 3.4e38, va1, 0.0), 0.0)
+                    va2 = tl.where(mask_2d, tl.where(va2 <= 3.4e38, va2, 0.0), 0.0)
                     local_max_v = tl.maximum(local_max_v, tl.max(tl.maximum(va1, va2)))
 
                 tl.store(v_fp8_ptr + out_base, tl.clamp(vy1 * inv_sv, -448.0, 448.0).to(tl.float8e4nv), mask=mask_2d)
@@ -3544,8 +3562,8 @@ if _HAS_TRITON:
 
                 a1 = tl.abs(y1)
                 a2 = tl.abs(y2)
-                a1 = tl.where(mask_2d, tl.where(a1 == a1, tl.minimum(a1, 3.4e38), 3.4e38), 0.0)
-                a2 = tl.where(mask_2d, tl.where(a2 == a2, tl.minimum(a2, 3.4e38), 3.4e38), 0.0)
+                a1 = tl.where(mask_2d, tl.where(a1 <= 3.4e38, a1, 0.0), 0.0)
+                a2 = tl.where(mask_2d, tl.where(a2 <= 3.4e38, a2, 0.0), 0.0)
                 local_max_q = tl.maximum(local_max_q, tl.max(tl.maximum(a1, a2)))
 
                 if OUT_BHLD:
@@ -3599,8 +3617,8 @@ if _HAS_TRITON:
 
                 ka1 = tl.abs(ky1)
                 ka2 = tl.abs(ky2)
-                ka1 = tl.where(mask_2d, tl.where(ka1 == ka1, tl.minimum(ka1, 3.4e38), 3.4e38), 0.0)
-                ka2 = tl.where(mask_2d, tl.where(ka2 == ka2, tl.minimum(ka2, 3.4e38), 3.4e38), 0.0)
+                ka1 = tl.where(mask_2d, tl.where(ka1 <= 3.4e38, ka1, 0.0), 0.0)
+                ka2 = tl.where(mask_2d, tl.where(ka2 <= 3.4e38, ka2, 0.0), 0.0)
                 local_max_k = tl.maximum(local_max_k, tl.max(tl.maximum(ka1, ka2)))
                 tl.store(k_out_ptr + out_base, ky1, mask=mask_2d)
                 tl.store(k_out_ptr + out_base + HALF_D, ky2, mask=mask_2d)
@@ -3621,8 +3639,8 @@ if _HAS_TRITON:
 
                 va1 = tl.abs(vy1)
                 va2 = tl.abs(vy2)
-                va1 = tl.where(mask_2d, tl.where(va1 == va1, tl.minimum(va1, 3.4e38), 3.4e38), 0.0)
-                va2 = tl.where(mask_2d, tl.where(va2 == va2, tl.minimum(va2, 3.4e38), 3.4e38), 0.0)
+                va1 = tl.where(mask_2d, tl.where(va1 <= 3.4e38, va1, 0.0), 0.0)
+                va2 = tl.where(mask_2d, tl.where(va2 <= 3.4e38, va2, 0.0), 0.0)
                 local_max_v = tl.maximum(local_max_v, tl.max(tl.maximum(va1, va2)))
                 tl.store(v_out_ptr + out_base, vy1, mask=mask_2d)
                 tl.store(v_out_ptr + out_base + HALF_D, vy2, mask=mask_2d)
@@ -3652,7 +3670,10 @@ if _HAS_TRITON:
         offs = tl.arange(0, BLOCK).to(tl.int64)
 
         raw_i = tl.load(ring_ptr + 3 * 6 + 4)
-        amax_do = tl.maximum(tl.where(raw_i > 0, tl.cast(raw_i, tl.float32, bitcast=True) * hr_do, 0.5), 1e-12)
+        amax_do = tl.maximum(
+            tl.where((raw_i > 0) & (raw_i < 0x7f800000), tl.minimum(tl.cast(raw_i, tl.float32, bitcast=True) * hr_do, 3.0e38), 0.5),
+            1e-12,
+        )
         s_do = amax_do * (1.0 / 448.0)
         inv_scale = 448.0 / amax_do
 
@@ -3662,8 +3683,12 @@ if _HAS_TRITON:
             if HAS_DS_HIST:
                 # `#994` Gap A: never scale dS below `ds_hist_mult x max(last 4 cuDNN amax(dS))`
                 raw_ds = tl.load(ds_ring_ptr + 4)
-                hist_ds = tl.where(raw_ds > 0, tl.cast(raw_ds, tl.float32, bitcast=True), 0.0)
-                est_ds = tl.clamp(tl.maximum(est_ds, hist_ds * ds_hist_mult), 1e-20, 1e20)
+                hist_ds = tl.where(
+                    (raw_ds > 0) & (raw_ds < 0x7f800000),
+                    tl.minimum(tl.cast(raw_ds, tl.float32, bitcast=True) * ds_hist_mult, 3.0e38),
+                    0.0,
+                )
+                est_ds = tl.clamp(tl.maximum(est_ds, hist_ds), 1e-20, 1e20)
             tl.store(bwd_scales_ptr + 0, s_do)
             tl.store(bwd_scales_ptr + 1, 448.0 / est_ds)
             tl.store(bwd_scales_ptr + 2, est_ds * (1.0 / 448.0))
@@ -3677,7 +3702,7 @@ if _HAS_TRITON:
             xv = tl.load(do_ptr + idx, mask=m, other=0.0).to(tl.float32)
             if UPDATE_NEXT:
                 ax = tl.abs(xv)
-                ax = tl.where(m, tl.where(ax == ax, tl.minimum(ax, 3.4e38), 3.4e38), 0.0)
+                ax = tl.where(m, tl.where(ax <= 3.4e38, ax, 0.0), 0.0)
                 local_max = tl.maximum(local_max, tl.max(ax, axis=0))
             qv = tl.clamp(xv * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
             tl.store(out_fp8_ptr + idx, qv, mask=m)
@@ -3724,7 +3749,7 @@ if _HAS_TRITON:
 
         raw_i = tl.load(ring_ptr + 3 * 6 + 4)
         amax_do = tl.maximum(
-            tl.where(raw_i > 0, tl.cast(raw_i, tl.float32, bitcast=True) * hr_do, 0.5),
+            tl.where((raw_i > 0) & (raw_i < 0x7f800000), tl.minimum(tl.cast(raw_i, tl.float32, bitcast=True) * hr_do, 3.0e38), 0.5),
             1e-12,
         )
         s_do = amax_do * (1.0 / 448.0)
@@ -3736,8 +3761,12 @@ if _HAS_TRITON:
             if HAS_DS_HIST:
                 # `#994` Gap A: never scale dS below `ds_hist_mult x max(last 4 cuDNN amax(dS))`
                 raw_ds = tl.load(ds_ring_ptr + 4)
-                hist_ds = tl.where(raw_ds > 0, tl.cast(raw_ds, tl.float32, bitcast=True), 0.0)
-                est_ds = tl.clamp(tl.maximum(est_ds, hist_ds * ds_hist_mult), 1e-20, 1e20)
+                hist_ds = tl.where(
+                    (raw_ds > 0) & (raw_ds < 0x7f800000),
+                    tl.minimum(tl.cast(raw_ds, tl.float32, bitcast=True) * ds_hist_mult, 3.0e38),
+                    0.0,
+                )
+                est_ds = tl.clamp(tl.maximum(est_ds, hist_ds), 1e-20, 1e20)
             tl.store(bwd_scales_ptr + 0, s_do)
             tl.store(bwd_scales_ptr + 1, 448.0 / est_ds)
             tl.store(bwd_scales_ptr + 2, est_ds * (1.0 / 448.0))
@@ -3759,7 +3788,7 @@ if _HAS_TRITON:
             xv = tl.load(do_ptr + src_offs, mask=m, other=0.0).to(tl.float32)
             if UPDATE_NEXT:
                 ax = tl.abs(xv)
-                ax = tl.where(m, tl.where(ax == ax, tl.minimum(ax, 3.4e38), 3.4e38), 0.0)
+                ax = tl.where(m, tl.where(ax <= 3.4e38, ax, 0.0), 0.0)
                 local_max = tl.maximum(local_max, tl.max(ax))
             qv = tl.clamp(xv * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
             tl.store(out_fp8_ptr + dst_offs, qv, mask=m)
@@ -4466,7 +4495,7 @@ def _s15_rotate_amax_ring_v1(amax_ring: torch.Tensor) -> None:
         )
         return
     nxt = amax_ring[:, 5].clone()
-    has_n = nxt > 0
+    has_n = (nxt > 0) & (nxt < 0x7f800000)
     h0, h1, h2, h3 = amax_ring[:, 0].clone(), amax_ring[:, 1].clone(), amax_ring[:, 2].clone(), amax_ring[:, 3].clone()
     nh0 = torch.where(has_n, nxt, h0)
     nh1 = torch.where(has_n, h0, h1)

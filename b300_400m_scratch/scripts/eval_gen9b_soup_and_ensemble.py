@@ -78,7 +78,7 @@ def _invalidate_all_caches(model: nn.Module) -> None:
 
 
 def _build_model_from_ckpt(ckpt_path: Path, device: torch.device) -> tuple[nn.Module, dict[str, Any]]:
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     preset = str(ckpt["model_preset"])
     mcfg = dict(ckpt.get("model_config") or {})
     valid_fields = set(getattr(VOSModelConfig, "__dataclass_fields__", {}).keys())

@@ -9,6 +9,16 @@ artifact dir. Every number below is from those runs.
 
 ## TL;DR
 
+> [!IMPORTANT]
+> **Erratum (`#1002`, `@mixer-researcher`):** Gap A below was measured on the *current-scaling* path
+> (`cudnn_fp8_sdpa` / `_quantize_do_fp8_sdpa_fused`, no headroom). The **live S15 delayed path** multiplies the
+> delayed `amax(dO)` by `hr_do = 2.5` before forming `est_ds`. That puts `est_ds` at 1.1–1.4× *above* `amax(dS)`
+> for s = 2–4, so **dS does not saturate on the live S15 path today.** The `#996` dS-history floor landed as a
+> pure safety net (kill switch `set_s15_ds_delayed_scale(False)`). Gaps B and C and all other findings are unchanged.
+>
+> **Follow-up landed (`#996`):** the OKLS self-healing refresh guard from §4 is now in `okls.py`
+> (`_guarded_refresh_commit_`, `tests/test_okls_finite_guard.py`).
+
 | # | Component | Finding | Measured impact | Recommendation |
 |---|---|---|---|---|
 | **A** | S15 / cuDNN FP8 SDPA bwd: dS FP8 scale | `est_ds = 0.25·amax(dO)·amax(V)·sm_scale` is a heuristic. At trained sharpness, `amax(dS)/est_ds = 1.3–1.9`, so the **largest dS entries saturate** (clamped at 448). | dQ cos loss from clipping alone: **≈0 at s=1.3, 2e-4 at s=1.64, 1.5e-3 at s=2.0**. With BF16 payloads, clipping alone drops dQ cos 0.9996 → 0.9981 at s=2.0. | **Optional, zero-cost:** delayed dS scale from the dS amax the graph **already computes** (`RED_AMAX(dS0) → uid 40`, written to `amax_sink` and ignored). Use `max(est_ds, 2·amax_dS_hist)`; the 2× headroom costs nothing (identical cos to current amax). Low priority at today's sharpness. |

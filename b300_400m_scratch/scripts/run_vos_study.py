@@ -266,7 +266,17 @@ GEN10B_ARCH_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_mo_idbank_k3_2048_l8", "family": "corr_gdn2_v3", "tag": "slimb_hprefp8_mo_idbank_k3", "default_bs": 4},
 ]
 
-# All 111 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+# 5 Gen 11 Attention Residuals (`AttnRes`, arXiv:2603.15031) official ~400M presets (`#1087` / `#1097`)
+# (see `models.py::_GEN11_ATTNRES_ARMS` / `GEN11_ATTNRES_PRESETS`; keeps `GEN10B_ARCH_PRESETS` strictly at 5)
+GEN11_ATTNRES_PRESETS: list[dict[str, Any]] = [
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_attnres_n4_2048_l8", "family": "corr_gdn2_v3", "tag": "g11_slimb_attnres_n4", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_attnres_blk_2048_l8", "family": "corr_gdn2_v3", "tag": "g11_slimb_attnres_blk", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_attnres_full_dualtap_2048_l8", "family": "corr_gdn2_v3", "tag": "g11_slimb_attnres_full_dualtap", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_s8win2_attnres_full_dualtap_2048_l8", "family": "corr_gdn2_v3", "tag": "g11_slimb_s8win2_attnres_full_dualtap", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_attnres_full_dualtap_2048_l8", "family": "corr_gdn2_v3", "tag": "g11_slimb_ic2_attnres_full_dualtap", "default_bs": 4},
+]
+
+# All 116 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
 ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     GEN1_ARCH_PRESETS
     + GEN1B_COMPOSE_PRESETS
@@ -279,6 +289,7 @@ ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     + GEN9_ARCH_PRESETS
     + GEN10_ARCH_PRESETS
     + GEN10B_ARCH_PRESETS
+    + GEN11_ATTNRES_PRESETS
 )
 
 # Default B300-optimized VOS optimizer kwargs (`#250` + `#314`/`#319` Gen 3 optimizers)
@@ -774,6 +785,11 @@ class VOSRunSpec:
     # Post-Gen-6C Speedup + Transfer Sprint flags (`#591` / `#595`; all off/None default -> 100% backward-compatible!)
     train_manifest: str | None = None
     prog_res_stages: str | None = None
+    prog_res_mbs: str | None = None
+    prog_res_lr_mults: str | None = None
+    occluder_sweep_prob: float = 0.0
+    camera_affine_prob: float = 0.0
+    aug_downscale_aa: bool | None = None
     self_calibrate_budget: float = 0.0
     swa_tail_fracs: str | None = None
     sharded_ema: bool | None = None
@@ -1158,14 +1174,22 @@ def resolve_pinned_manifests(
     }
 
 
+def _norm_opt_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s if s else None
+
+
 def is_valid_completed_run(
     run_dir: Path,
     *,
     expected_train_sha: str | None = None,
     expected_val_sha: str | None = None,
     require_eval: bool = True,
+    expected_spec: VOSRunSpec | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Check whether `run_dir/summary.json` is complete and matches pinned manifest SHAs."""
+    """Check whether `run_dir/summary.json` is complete and matches pinned manifest SHAs and run spec."""
     sp = run_dir / "summary.json"
     if not sp.is_file():
         return False, None
@@ -1183,6 +1207,56 @@ def is_valid_completed_run(
         return False, None
     if expected_val_sha and ds.get("val_manifest_sha256") and ds["val_manifest_sha256"] != expected_val_sha:
         return False, None
+    if expected_spec is not None:
+        if summary.get("model_preset") and str(summary["model_preset"]) != str(expected_spec.model_preset):
+            return False, None
+        if summary.get("optimizer") and str(summary["optimizer"]) != str(expected_spec.optimizer):
+            return False, None
+        tc = summary.get("training_config")
+        tc = tc if isinstance(tc, dict) else {}
+
+        # [P2-P1-1] Verify budget_seconds / self_calibrate_budget so a 120s Gate summary never satisfies a 600s Full run!
+        exp_budget = float(expected_spec.self_calibrate_budget or 0.0)
+        if exp_budget <= 0.0:
+            exp_budget = float(expected_spec.budget_seconds or 0.0)
+        saved_budget = tc.get("self_calibrate_budget")
+        if saved_budget is None or float(saved_budget or 0.0) <= 0.0:
+            saved_budget = tc.get("time_budget_s")
+        if exp_budget > 0.0:
+            if saved_budget is not None and float(saved_budget or 0.0) > 0.0:
+                sb_f = float(saved_budget)
+                if abs(sb_f - exp_budget) > max(5.0, 0.05 * exp_budget):
+                    return False, None
+            elif expected_spec.steps is not None:
+                if tc.get("steps") is not None and int(tc["steps"]) != int(expected_spec.steps):
+                    return False, None
+            else:
+                wall_s = res.get("train_wall_clock_s")
+                if wall_s is not None and float(wall_s) > 0.0:
+                    w_f = float(wall_s)
+                    if w_f < 0.50 * exp_budget or w_f > 2.0 * exp_budget:
+                        return False, None
+
+        # [P2-P1-1] Verify key recipe fields (prog_res_mbs, copy_paste_prob, occluder_sweep_prob, camera_affine_prob, aug_downscale_aa)
+        exp_mbs = _norm_opt_str(expected_spec.prog_res_mbs)
+        if "prog_res_mbs" in tc or exp_mbs is not None:
+            if _norm_opt_str(tc.get("prog_res_mbs")) != exp_mbs:
+                return False, None
+        if "copy_paste_prob" in tc:
+            if abs(float(tc.get("copy_paste_prob") or 0.0) - float(expected_spec.copy_paste_prob or 0.0)) > 1e-6:
+                return False, None
+        exp_occ_sw = float(expected_spec.occluder_sweep_prob or 0.0)
+        if "occluder_sweep_prob" in tc or exp_occ_sw > 0.0:
+            if abs(float(tc.get("occluder_sweep_prob") or 0.0) - exp_occ_sw) > 1e-6:
+                return False, None
+        exp_cam_aff = float(expected_spec.camera_affine_prob or 0.0)
+        if "camera_affine_prob" in tc or exp_cam_aff > 0.0:
+            if abs(float(tc.get("camera_affine_prob") or 0.0) - exp_cam_aff) > 1e-6:
+                return False, None
+        exp_aa = bool(expected_spec.aug_downscale_aa) if expected_spec.aug_downscale_aa is not None else False
+        if "aug_downscale_aa" in tc or expected_spec.aug_downscale_aa is not None:
+            if bool(tc.get("aug_downscale_aa", False)) != exp_aa:
+                return False, None
     return True, summary
 
 
@@ -1493,6 +1567,18 @@ def build_torchrun_command(
         cmd.extend(["--val-batch-size", str(int(spec.val_batch_size))])
     if spec.prog_res_stages:
         cmd.extend(["--prog-res-stages", str(spec.prog_res_stages)])
+    if spec.prog_res_mbs:
+        cmd.extend(["--prog-res-mbs", str(spec.prog_res_mbs)])
+    if spec.prog_res_lr_mults:
+        cmd.extend(["--prog-res-lr-mults", str(spec.prog_res_lr_mults)])
+    if spec.occluder_sweep_prob > 0.0:
+        cmd.extend(["--occluder-sweep-prob", f"{spec.occluder_sweep_prob:.6g}"])
+    if spec.camera_affine_prob > 0.0:
+        cmd.extend(["--camera-affine-prob", f"{spec.camera_affine_prob:.6g}"])
+    if spec.aug_downscale_aa is True:
+        cmd.append("--aug-downscale-aa")
+    elif spec.aug_downscale_aa is False:
+        cmd.append("--no-aug-downscale-aa")
     if spec.self_calibrate_budget > 0.0:
         cmd.extend(["--self-calibrate-budget", f"{spec.self_calibrate_budget:.6g}"])
     if spec.swa_tail_fracs:
@@ -1577,27 +1663,70 @@ def clean_opt_kwargs_for_calib(opt_kwargs: dict[str, Any] | None) -> dict[str, A
     return {k: v for k, v in opt_kwargs.items() if k not in _CALIB_IGNORED_OPT_KWARGS}
 
 
-def _parse_prog_res_stages_spec(stages_str: str) -> list[tuple[int, float]]:
-    """Parse `--prog-res-stages` (e.g. `256:0.20,384:0.40,512:0.40`) into `(hw, stage_frac)` tuples."""
-    raw: list[tuple[int, float]] = []
+def _parse_prog_res_stages_3d_spec(
+    stages_str: str,
+    *,
+    default_t_len: int = 8,
+) -> list[tuple[int, int, float]]:
+    """Parse `--prog-res-stages` (`SIZE:FRAC` or `SIZE:T:FRAC`) into normalized `(hw, t_len, stage_frac)` tuples (`[GB-P1-6]`)."""
+    raw: list[tuple[int, int, float]] = []
+    base_t = max(1, int(default_t_len))
     for tok in str(stages_str).split(","):
         tok = tok.strip()
         if not tok:
             continue
-        if ":" not in tok:
-            raise ValueError(f"Expected 'SIZE:FRAC' in prog_res_stages, got {tok!r}")
-        sz_s, fr_s = tok.split(":", 1)
-        sz, fr = int(sz_s.strip()), float(fr_s.strip())
-        if sz <= 0 or fr <= 0.0:
+        parts = [p.strip() for p in tok.split(":")]
+        if len(parts) == 2:
+            sz, t_st, fr = int(parts[0]), base_t, float(parts[1])
+        elif len(parts) == 3:
+            sz, t_st, fr = int(parts[0]), int(parts[1]), float(parts[2])
+        else:
+            raise ValueError(f"Expected 'SIZE:FRAC' or 'SIZE:T:FRAC' in prog_res_stages, got {tok!r}")
+        if sz <= 0 or t_st <= 0 or fr <= 0.0:
             continue
-        raw.append((sz, fr))
+        raw.append((sz, t_st, fr))
     if not raw:
-        return [(512, 1.0)]
-    total = sum(fr for _, fr in raw)
-    return [(sz, fr / total) for sz, fr in raw]
+        return [(512, base_t, 1.0)]
+    total = sum(fr for _, _, fr in raw)
+    return [(sz, t_st, fr / total) for sz, t_st, fr in raw]
 
 
-def _calib_cache_key(spec: VOSRunSpec, nproc: int, *, stage1_size: int | None = None) -> str:
+def _parse_prog_res_stages_spec(stages_str: str) -> list[tuple[int, float]]:
+    """Parse `--prog-res-stages` (e.g. `256:0.20,384:0.40,512:0.40` or `512:16:0.25`) into `(hw, stage_frac)` tuples."""
+    return [(sz, fr) for sz, _, fr in _parse_prog_res_stages_3d_spec(stages_str)]
+
+
+def _parse_prog_res_mbs_for_calib(mbs_spec: str | None, n_stages: int, base_mbs: int) -> list[int]:
+    """Parse per-stage `--prog-res-mbs` matching `train_vos.parse_prog_res_mbs` (`[GB-P1-6]`)."""
+    base = max(1, int(base_mbs))
+    n_st = max(1, int(n_stages))
+    spec = str(mbs_spec or "").strip()
+    if not spec:
+        return [base] * n_st
+    tokens = [tok.strip() for tok in spec.split(",") if tok.strip()]
+    if not tokens:
+        return [base] * n_st
+    vals = [int(tok) for tok in tokens]
+    for v in vals:
+        if v < base or (v % base) != 0:
+            raise ValueError(
+                f"prog_res_mbs entry {v} must be >= base micro_batch_size={base} and a multiple of {base}"
+            )
+    if len(vals) == 1 and n_st > 1:
+        return [vals[0]] * n_st
+    if len(vals) != n_st:
+        raise ValueError(f"prog_res_mbs={mbs_spec!r} has {len(vals)} entries, expected {n_st}")
+    return vals
+
+
+def _calib_cache_key(
+    spec: VOSRunSpec,
+    nproc: int,
+    *,
+    stage1_size: int | None = None,
+    stage_t_len: int | None = None,
+    stage_mbs: int | None = None,
+) -> str:
     payload: dict[str, Any] = {
         "preset": spec.model_preset,
         "opt": spec.optimizer,
@@ -1663,6 +1792,12 @@ def _calib_cache_key(spec: VOSRunSpec, nproc: int, *, stage1_size: int | None = 
         "fp8_sdpa": True if spec.fp8_sdpa else None,
         "fp8_sdpa_allow_asym_t8": bool(spec.fp8_sdpa_allow_asym_t8) if (spec.fp8_sdpa and spec.fp8_sdpa_allow_asym_t8 is not None) else None,
         "sprint_keep_ratio": float(spec.sprint_keep_ratio) if spec.sprint_keep_ratio is not None else None,
+        "prog_res_mbs": (
+            str(int(stage_mbs))
+            if stage_mbs is not None
+            else (str(spec.prog_res_mbs) if spec.prog_res_mbs else None)
+        ),
+        "probe_t_len": int(stage_t_len) if (stage_t_len is not None and int(stage_t_len) != 8) else None,
     }
     for gk, gv in gen3_extras.items():
         if gv is not None:
@@ -1787,10 +1922,20 @@ class VOSStudyRunner:
         spec: VOSRunSpec,
         *,
         stage1_size: int | None = None,
+        stage_t_len: int | None = None,
+        stage_mbs: int | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """Return `(source, entry)` with `steady_step_ms` & warmup overhead for Stage-2 (`512^2`) or Stage-1 (`prog_res_size`)."""
+        """Return `(source, entry)` with `steady_step_ms` & warmup overhead for Stage `(hw, T, mbs)` (`[GB-P1-6]`)."""
         has_compile = bool(spec.compile_model or spec.compile_conv_heads)
-        key = _calib_cache_key(spec, self.nproc, stage1_size=stage1_size)
+        eff_t = int(stage_t_len) if (stage_t_len is not None and int(stage_t_len) > 0) else 8
+        eff_mbs = int(stage_mbs) if (stage_mbs is not None and int(stage_mbs) > 0) else int(spec.micro_batch_size)
+        key = _calib_cache_key(
+            spec,
+            self.nproc,
+            stage1_size=stage1_size,
+            stage_t_len=(eff_t if eff_t != 8 else None),
+            stage_mbs=(eff_mbs if (stage_mbs is not None or spec.prog_res_mbs) else None),
+        )
         cached = self.calib_cache.get(key)
         if cached is not None:
             raw_warmup_s = float(cached.get("raw_warmup_s", cached.get("warmup_overhead_s", 0.0)))
@@ -1814,10 +1959,15 @@ class VOSStudyRunner:
         if is_s1 and "--warmup-timing-steps" not in probe_extra:
             probe_extra.extend(["--warmup-timing-steps", str(CALIB_STAGE1_WARMUP_TIMING_STEPS)])
         tag_s1 = f"_s1r{int(stage1_size)}" if is_s1 else ""
+        tag_t = f"_t{eff_t}" if eff_t != 8 else ""
+        tag_mbs = f"_mbs{eff_mbs}" if eff_mbs != int(spec.micro_batch_size) else ""
+        eff_hw = int(stage1_size) if is_s1 else 512
+        probe_stages = f"{eff_hw}:{eff_t}:1.0" if eff_t != 8 else None
+        probe_mbs_str = str(eff_mbs) if eff_mbs != int(spec.micro_batch_size) else None
         probe_spec = VOSRunSpec(
             **{
                 **asdict(spec),
-                "run_name": f"_calib_{spec.model_preset}_{spec.optimizer}_bs{spec.micro_batch_size}{tag_s1}_{key[:6]}",
+                "run_name": f"_calib_{spec.model_preset}_{spec.optimizer}_bs{spec.micro_batch_size}{tag_s1}{tag_t}{tag_mbs}_{key[:6]}",
                 "phase": "calib",
                 "extra_val_manifest": None,
                 "occ_gate_sweep": None,
@@ -1841,19 +1991,21 @@ class VOSStudyRunner:
                 "eval_tta_hflip": False,
                 "eval_tta_hflip_best_only": None,
                 "eval_tta_hflip_mode": None,
-                "t16_manifest": None,
-                "t16_real_mix_prob": None,
-                "t16_t8_interleave_prob": None,
+                "t16_manifest": spec.t16_manifest if eff_t > 8 else None,
+                "t16_real_mix_prob": spec.t16_real_mix_prob if eff_t > 8 else None,
+                "t16_t8_interleave_prob": spec.t16_t8_interleave_prob if eff_t > 8 else None,
                 "ema_prox_gamma": 0.0,
                 "swa_tail_fracs": None,
                 "self_calibrate_budget": 0.0,
                 "val_cache": None,
-                "prog_res_stages": None,
+                "prog_res_stages": probe_stages,
+                "prog_res_mbs": probe_mbs_str,
+                "prog_res_lr_mults": None,
                 "steps": probe_steps,
                 "warmup_frac": 0.2,
                 "eval_every": 0,
                 "skip_final_eval": True,
-                "prog_res_frac": 1.0 if is_s1 else 0.0,
+                "prog_res_frac": (1.0 if (is_s1 and probe_stages is None) else 0.0),
                 "prog_res_size": int(stage1_size) if is_s1 else int(spec.prog_res_size),
                 "aug_cooldown_frac": 0.0,
                 "fp8_bf16_cooldown_frac": 0.0 if spec.fp8_linear else None,
@@ -1871,7 +2023,9 @@ class VOSStudyRunner:
             calibrate_budget_s=spec.budget_seconds,
         )
         if self.dry_run:
-            est_ms = 130.0 * ((float(stage1_size) / 512.0) ** 1.5) if is_s1 else 130.0
+            mbs_scale = float(eff_mbs) / float(max(1, int(spec.micro_batch_size)))
+            t_scale = float(eff_t) / 8.0
+            est_ms = 130.0 * (((float(eff_hw) / 512.0) ** 1.5) * (0.5 + 0.5 * mbs_scale) * t_scale)
             lbl = "dry-run calib stage1" if is_s1 else "dry-run calib"
             print(f"[{lbl}] {probe_spec.run_name}: {shlex.join(cmd)}", flush=True)
             return "dry_run_estimate", {
@@ -1936,28 +2090,35 @@ class VOSStudyRunner:
 
         has_compile = bool(spec.compile_model or spec.compile_conv_heads)
         if spec.prog_res_stages:
-            stages = _parse_prog_res_stages_spec(spec.prog_res_stages)
+            stages_3d = _parse_prog_res_stages_3d_spec(spec.prog_res_stages)
+            stage_mbs_list = _parse_prog_res_mbs_for_calib(
+                spec.prog_res_mbs, len(stages_3d), int(spec.micro_batch_size)
+            )
             blended_ms = 0.0
             raw_warmup_s = 0.0
             stage_sources: list[str] = []
             stage_timings: dict[str, float] = {}
             last_info: dict[str, Any] = {}
-            for hw, frac in stages:
+            for (hw, t_st, frac), st_mbs in zip(stages_3d, stage_mbs_list):
                 s_src, s_info = self._probe_or_load_stage_timing(
-                    spec, stage1_size=(None if int(hw) >= 512 else int(hw))
+                    spec,
+                    stage1_size=(None if int(hw) >= 512 else int(hw)),
+                    stage_t_len=(int(t_st) if int(t_st) != 8 else None),
+                    stage_mbs=(int(st_mbs) if spec.prog_res_mbs else None),
                 )
                 s_ms = float(s_info["steady_step_ms"])
                 blended_ms += float(frac) * s_ms
                 raw_warmup_s = max(raw_warmup_s, float(s_info["raw_warmup_s"]))
                 stage_sources.append(s_src)
-                stage_timings[f"hw_{int(hw)}_ms"] = s_ms
+                st_key = f"hw_{int(hw)}_t{int(t_st)}_mbs{int(st_mbs)}_ms" if (int(t_st) != 8 or spec.prog_res_mbs) else f"hw_{int(hw)}_ms"
+                stage_timings[st_key] = s_ms
                 last_info = s_info
             effective_warmup_s = cap_warmup_overhead_s(
                 raw_warmup_s,
                 compile_model=has_compile,
                 budget_seconds=spec.budget_seconds,
             )
-            n_switches = max(0, len(stages) - 1)
+            n_switches = max(0, len(stages_3d) - 1)
             cold_extra_s = (
                 COLD_JIT_PROG_RES_EXTRA_OVERHEAD_S * n_switches
                 if (float(spec.budget_seconds) >= 300.0 and raw_warmup_s > MAX_EAGER_WARMUP_OVERHEAD_S)
@@ -2099,6 +2260,7 @@ class VOSStudyRunner:
                 expected_train_sha=run_train_sha,
                 expected_val_sha=self.pinned["val_manifest_sha256"],
                 require_eval=not spec.skip_final_eval,
+                expected_spec=spec,
             )
             if ok and existing is not None:
                 m = extract_run_metrics(existing)
@@ -2925,6 +3087,11 @@ def load_custom_spec_file(
         vbs_val = _get(item, "val_batch_size", None)
         tm_val = _get(item, "train_manifest", None)
         prs_val = _get(item, "prog_res_stages", None)
+        pr_mbs_val = _get(item, "prog_res_mbs", None)
+        pr_lrm_val = _get(item, "prog_res_lr_mults", None)
+        occ_sw_val = float(_get(item, "occluder_sweep_prob", 0.0))
+        cam_aff_val = float(_get(item, "camera_affine_prob", 0.0))
+        aug_aa_raw = _get(item, "aug_downscale_aa", None)
         scb_val = float(_get(item, "self_calibrate_budget", 0.0))
         swa_val = _get(item, "swa_tail_fracs", None)
         sema_raw = _get(item, "sharded_ema", None)
@@ -3079,6 +3246,11 @@ def load_custom_spec_file(
                 val_batch_size=int(vbs_val) if vbs_val is not None else None,
                 train_manifest=str(tm_val) if tm_val else None,
                 prog_res_stages=str(prs_val) if prs_val else None,
+                prog_res_mbs=str(pr_mbs_val) if pr_mbs_val else None,
+                prog_res_lr_mults=str(pr_lrm_val) if pr_lrm_val else None,
+                occluder_sweep_prob=occ_sw_val,
+                camera_affine_prob=cam_aff_val,
+                aug_downscale_aa=bool(aug_aa_raw) if aug_aa_raw is not None else None,
                 self_calibrate_budget=scb_val,
                 swa_tail_fracs=str(swa_val) if swa_val else None,
                 sharded_ema=bool(sema_raw) if sema_raw is not None else None,

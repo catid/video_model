@@ -104,7 +104,7 @@ GATE_NAME = {"std": "std_hmm", "v2": "hmm_v2", "v3b": "hmm_v3b"}
 
 
 def _build_model(ckpt_path: Path, device: torch.device) -> tuple[nn.Module, dict[str, Any]]:
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False, mmap=True)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True, mmap=True)
     mcfg = dict(ckpt.get("model_config") or {})
     valid_fields = set(getattr(VOSModelConfig, "__dataclass_fields__", {}).keys())
     build_kw = {k: v for k, v in mcfg.items() if k in valid_fields and k not in ("family", "preset_name")}

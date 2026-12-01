@@ -121,6 +121,18 @@ def _hyena_mxfp8_mm_v2(
     )
 
 _HYENA_WAVE3_ENABLED: bool = os.environ.get("SECOND_HYENA_WAVE3", "1") != "0"
+# B300 268.6 GiB HBM3e Wave-3 2D FFT spectral cache cap (elements of [N_frames, 64, 32]).
+# Prior 320_000_000 disabled caching at 512^2 mbs>=12 (402.7M) & T=16 mbs>=8 (536.9M),
+# triggering a +2.9..4.4 ms recompute cliff (#1083/#1090). Overridable via env var.
+_HYENA_W3_CACHE_MAX_ELEMS: int = 1_200_000_000
+
+
+def _hyena_w3_cache_max_elems() -> int:
+    """Resolve Wave-3 2D FFT spectral cache element budget (honors `SECOND_OPT_HYENA_W3_CACHE_MAX_ELEMS`)."""
+    env = os.environ.get("SECOND_OPT_HYENA_W3_CACHE_MAX_ELEMS")
+    if env is not None and env.strip():
+        return int(env)
+    return _HYENA_W3_CACHE_MAX_ELEMS
 
 try:
     import triton
@@ -3918,7 +3930,7 @@ if _HAS_TRITON:
             tab = _get_spatial_2d_dft_tables(H, W, 64, 64, crop_h, crop_w, H, W, x.device)
             if _HYENA_WAVE3_ENABLED:
                 out = torch.empty_like(xc)
-                do_cache_w3 = bool(save_cache and (N_frames * 64 * 32) <= 320_000_000)
+                do_cache_w3 = bool(save_cache and (N_frames * 64 * 32) <= _hyena_w3_cache_max_elems())
                 if do_cache_w3:
                     Xr = torch.empty((N_frames, 64, 32), device=x.device, dtype=spec_dt)
                     Xi = torch.empty((N_frames, 64, 32), device=x.device, dtype=spec_dt)
@@ -4097,7 +4109,7 @@ if _HAS_TRITON:
         BkCk = Bk * C_k
         spec_dt = torch.bfloat16 if x.dtype == torch.bfloat16 else torch.float32
         if _can_use_nyq64(H, W, KH, KW, crop_h, crop_w):
-            max_el = 320_000_000 if _HYENA_WAVE3_ENABLED else 120_000_000
+            max_el = _hyena_w3_cache_max_elems() if _HYENA_WAVE3_ENABLED else 120_000_000
             do_cache = bool(save_cache and (N_frames * 64 * 32) <= max_el)
             Xr = torch.empty((N_frames, 64, 32), device=x.device, dtype=spec_dt) if do_cache else x.new_empty(0)
             Xi = torch.empty((N_frames, 64, 32), device=x.device, dtype=spec_dt) if do_cache else x.new_empty(0)

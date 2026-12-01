@@ -587,9 +587,9 @@ def resize_vos_batch_gpu(batch: VOSBatch, target_hw: int) -> VOSBatch:
         if is_upsample:
             return (F.interpolate(mf, size=(th, th), mode="nearest") > 0.5).to(dtype=m_4d.dtype)
         if H % th == 0 and W % th == 0:
-            k = H // th
-            avg = F.avg_pool2d(mf, kernel_size=k, stride=k)
-            mx = F.max_pool2d(mf, kernel_size=k, stride=k)
+            kh, kw = H // th, W // th
+            avg = F.avg_pool2d(mf, kernel_size=(kh, kw), stride=(kh, kw))
+            mx = F.max_pool2d(mf, kernel_size=(kh, kw), stride=(kh, kw))
         else:
             avg = F.interpolate(mf, size=(th, th), mode="area")
             mx = F.adaptive_max_pool2d(mf, (th, th))
@@ -601,14 +601,23 @@ def resize_vos_batch_gpu(batch: VOSBatch, target_hw: int) -> VOSBatch:
 
     prompt_out = _resize_binary_mask(batch.prompt_mask)
     masks_out = _resize_binary_mask(batch.target_masks.reshape(B * T, 1, H, W)).view(B, T, 1, th, th)
+    prompt_masks_k_out: torch.Tensor | None = None
+    target_masks_k_out: torch.Tensor | None = None
+    if batch.prompt_masks_k is not None:
+        prompt_masks_k_out = _resize_binary_mask(batch.prompt_masks_k)
+    if batch.target_masks_k is not None:
+        k_mo = int(batch.target_masks_k.shape[2])
+        target_masks_k_out = _resize_binary_mask(
+            batch.target_masks_k.reshape(B * T, k_mo, H, W)
+        ).view(B, T, k_mo, th, th)
 
     if batch.ignore_pixel_mask is not None:
         ign_4d = batch.ignore_pixel_mask.reshape(B * T, 1, H, W).float()
         if is_upsample:
             ign_out = (F.interpolate(ign_4d, size=(th, th), mode="nearest") > 0.5).view(B, T, 1, th, th)
         elif H % th == 0 and W % th == 0:
-            k = H // th
-            ign_out = (F.max_pool2d(ign_4d, kernel_size=k, stride=k) > 0.5).view(B, T, 1, th, th)
+            kh, kw = H // th, W // th
+            ign_out = (F.max_pool2d(ign_4d, kernel_size=(kh, kw), stride=(kh, kw)) > 0.5).view(B, T, 1, th, th)
         else:
             ign_out = (F.adaptive_max_pool2d(ign_4d, (th, th)) > 0.5).view(B, T, 1, th, th)
         ign_out = ign_out.to(dtype=batch.ignore_pixel_mask.dtype)
@@ -620,8 +629,8 @@ def resize_vos_batch_gpu(batch: VOSBatch, target_hw: int) -> VOSBatch:
         if is_upsample:
             dist_out = (F.interpolate(dist_4d, size=(th, th), mode="nearest") > 0.5).view(B, T, 1, th, th)
         elif H % th == 0 and W % th == 0:
-            k = H // th
-            dist_out = (F.max_pool2d(dist_4d, kernel_size=k, stride=k) > 0.5).view(B, T, 1, th, th)
+            kh, kw = H // th, W // th
+            dist_out = (F.max_pool2d(dist_4d, kernel_size=(kh, kw), stride=(kh, kw)) > 0.5).view(B, T, 1, th, th)
         else:
             dist_out = (F.adaptive_max_pool2d(dist_4d, (th, th)) > 0.5).view(B, T, 1, th, th)
         dist_out = dist_out.to(dtype=batch.distractor_mask.dtype)
@@ -639,6 +648,10 @@ def resize_vos_batch_gpu(batch: VOSBatch, target_hw: int) -> VOSBatch:
         dataset_ids=batch.dataset_ids,
         is_pad=batch.is_pad,
         distractor_mask=dist_out,
+        prompt_masks_k=prompt_masks_k_out,
+        target_masks_k=target_masks_k_out,
+        valid_objects=batch.valid_objects,
+        present_masks_k=batch.present_masks_k,
     )
 
 
@@ -698,9 +711,12 @@ class SyntheticVOSPrefetcher:
         multi_obj_k: int = 1,
     ) -> None:
         self.batch_size = int(batch_size)
+        self._base_batch_size = int(batch_size)
         self.t_len = int(t_len)
         self.height = int(height)
         self.width = int(width)
+        self._base_height = int(height)
+        self._base_width = int(width)
         self.device = torch.device(device)
         self.dtype = dtype
         self.dataset_names = list(dataset_names)
@@ -713,6 +729,49 @@ class SyntheticVOSPrefetcher:
         yy = torch.linspace(-1.0, 1.0, self.height, device=self.device, dtype=torch.float32)
         xx = torch.linspace(-1.0, 1.0, self.width, device=self.device, dtype=torch.float32)
         self._gy, self._gx = torch.meshgrid(yy, xx, indexing="ij")
+
+    def set_batch_size(self, batch_size: int | None) -> None:
+        self.batch_size = (
+            int(batch_size) if (batch_size is not None and int(batch_size) > 0) else self._base_batch_size
+        )
+
+    def get_batch_size(self) -> int:
+        return int(self.batch_size)
+
+    def set_target_size(self, hw: int | None) -> None:
+        new_h = int(hw) if (hw is not None and int(hw) > 0) else self._base_height
+        new_w = int(hw) if (hw is not None and int(hw) > 0) else self._base_width
+        if new_h != self.height or new_w != self.width:
+            self.height = new_h
+            self.width = new_w
+            yy = torch.linspace(-1.0, 1.0, self.height, device=self.device, dtype=torch.float32)
+            xx = torch.linspace(-1.0, 1.0, self.width, device=self.device, dtype=torch.float32)
+            self._gy, self._gx = torch.meshgrid(yy, xx, indexing="ij")
+
+    def get_target_size(self) -> int | None:
+        return None if (self.height == self._base_height and self.width == self._base_width) else int(self.height)
+
+    def flush_gpu_queue(self) -> int:
+        return 0
+
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize deterministic synthetic RNG + batch counter (`[GB-P1-8]`, `weights_only=True`-safe)."""
+        return {
+            "batch_idx": int(self._batch_idx),
+            "gen": self._gen.get_state().to(device="cpu", dtype=torch.uint8, copy=True),
+        }
+
+    def load_state_dict(self, state: dict[str, Any] | None) -> bool:
+        """Restore synthetic RNG + batch counter on fork resume (`[GB-P1-8]`)."""
+        if not isinstance(state, dict):
+            return False
+        if "batch_idx" in state and state["batch_idx"] is not None:
+            self._batch_idx = int(state["batch_idx"])
+        g_st = state.get("gen")
+        if isinstance(g_st, torch.Tensor):
+            self._gen.set_state(g_st.to(device="cpu", dtype=torch.uint8))
+            return True
+        return "batch_idx" in state
 
     def _next_batch_multi_obj(self) -> VOSBatch:
         b, t, h, w, k = self.batch_size, self.t_len, self.height, self.width, self.multi_obj_k
@@ -940,75 +999,78 @@ def _compute_corr_aux_loss_dispatch(
     """
     from second_opt.vos import metrics as _vos_metrics
 
-    # Visible mask on t >= 1 (gt_vis == 1 strictly; zero gradient on absent/padded frames!)
-    B, T = target_masks.shape[0], target_masks.shape[1]
-    gt_fg_sum = target_masks.float().sum(dim=(-3, -2, -1))  # (B, T)
-    gt_vis = (gt_fg_sum > 0.5).float()
-    if valid_frame_mask is not None:
-        gt_vis = gt_vis * valid_frame_mask.float()
-    gt_vis_prop = gt_vis.clone()
-    gt_vis_prop[:, 0] = 0.0  # supervise t >= 1 propagation frames only
+    # [AMP-P2-4] Keep bidirectional cost-volume aux loss (incl. fallback matmul) strictly in FP32
+    # even when invoked inside an outer BF16 autocast context.
+    with torch.amp.autocast(device_type=target_masks.device.type, enabled=False):
+        # Visible mask on t >= 1 (gt_vis == 1 strictly; zero gradient on absent/padded frames!)
+        B, T = target_masks.shape[0], target_masks.shape[1]
+        gt_fg_sum = target_masks.float().sum(dim=(-3, -2, -1))  # (B, T)
+        gt_vis = (gt_fg_sum > 0.5).float()
+        if valid_frame_mask is not None:
+            gt_vis = gt_vis * valid_frame_mask.float()
+        gt_vis_prop = gt_vis.clone()
+        gt_vis_prop[:, 0] = 0.0  # supervise t >= 1 propagation frames only
 
-    fn = getattr(_vos_metrics, "compute_corr_aux_loss", None)
-    if fn is not None:
-        sig = inspect.signature(fn).parameters
-        terms: list[torch.Tensor] = []
+        fn = getattr(_vos_metrics, "compute_corr_aux_loss", None)
+        if fn is not None:
+            sig = inspect.signature(fn).parameters
+            terms: list[torch.Tensor] = []
+            for caux in corr_aux_list:
+                kw: dict[str, Any] = {}
+                if "valid_frame_mask" in sig:
+                    kw["valid_frame_mask"] = valid_frame_mask
+                terms.append(fn(caux, target_masks, gt_vis_prop, **kw))
+            return torch.stack(terms).mean() if terms else target_masks.new_zeros((), dtype=torch.float32)
+
+        # Exact fallback matching docs/gen5_recipe_spec.md §2 R5-4
+        eps = 1e-5
+        total = target_masks.new_zeros((), dtype=torch.float32)
+        count = 0
         for caux in corr_aux_list:
-            kw: dict[str, Any] = {}
-            if "valid_frame_mask" in sig:
-                kw["valid_frame_mask"] = valid_frame_mask
-            terms.append(fn(caux, target_masks, gt_vis_prop, **kw))
-        return torch.stack(terms).mean() if terms else target_masks.new_zeros((), dtype=torch.float32)
+            p_fwd = caux.get("p_fwd")
+            if p_fwd is None:
+                continue
+            Hp, Wp = int(p_fwd.shape[-2]), int(p_fwd.shape[-1])
+            N = Hp * Wp
+            y_down = F.interpolate(
+                target_masks.reshape(B * T, 1, target_masks.shape[-2], target_masks.shape[-1]).float(),
+                size=(Hp, Wp),
+                mode="area",
+            ).view(B, T, Hp, Wp)
+            m0_down = caux.get("m0_area")
+            if m0_down is None:
+                m0_down = y_down[:, 0]  # (B, Hp, Wp)
 
-    # Exact fallback matching docs/gen5_recipe_spec.md §2 R5-4
-    eps = 1e-5
-    total = target_masks.new_zeros((), dtype=torch.float32)
-    count = 0
-    for caux in corr_aux_list:
-        p_fwd = caux.get("p_fwd")
-        if p_fwd is None:
-            continue
-        Hp, Wp = int(p_fwd.shape[-2]), int(p_fwd.shape[-1])
-        N = Hp * Wp
-        y_down = F.interpolate(
-            target_masks.reshape(B * T, 1, target_masks.shape[-2], target_masks.shape[-1]).float(),
-            size=(Hp, Wp),
-            mode="area",
-        ).view(B, T, Hp, Wp)
-        m0_down = caux.get("m0_area")
-        if m0_down is None:
-            m0_down = y_down[:, 0]  # (B, Hp, Wp)
+            vis_w = gt_vis_prop  # (B, T)
+            vis_denom = vis_w.sum().clamp_min(1.0)
+            any_vis = (vis_w.sum() > 0.5).float()
 
-        vis_w = gt_vis_prop  # (B, T)
-        vis_denom = vis_w.sum().clamp_min(1.0)
-        any_vis = (vis_w.sum() > 0.5).float()
+            # Forward warp loss: p_fwd ~ y_down
+            pf = p_fwd.float().clamp(eps, 1.0 - eps)
+            bce_f = -(y_down * torch.log(pf) + (1.0 - y_down) * torch.log(1.0 - pf)).mean(dim=(-2, -1))
+            inter_f = (pf * y_down).sum(dim=(-2, -1))
+            dice_f = 1.0 - (2.0 * inter_f + 1.0) / (pf.sum(dim=(-2, -1)) + y_down.sum(dim=(-2, -1)) + 1.0)
+            l_fwd = ((bce_f + dice_f) * vis_w).sum() / vis_denom
 
-        # Forward warp loss: p_fwd ~ y_down
-        pf = p_fwd.float().clamp(eps, 1.0 - eps)
-        bce_f = -(y_down * torch.log(pf) + (1.0 - y_down) * torch.log(1.0 - pf)).mean(dim=(-2, -1))
-        inter_f = (pf * y_down).sum(dim=(-2, -1))
-        dice_f = 1.0 - (2.0 * inter_f + 1.0) / (pf.sum(dim=(-2, -1)) + y_down.sum(dim=(-2, -1)) + 1.0)
-        l_fwd = ((bce_f + dice_f) * vis_w).sum() / vis_denom
-
-        # Free-transpose backward warp loss: A_{0->t}^T y_t ~ m0_down
-        a_rev = caux.get("a_rev")
-        sim = caux.get("sim")
-        if a_rev is None and sim is not None:
-            a_rev = torch.softmax(sim.float(), dim=-2)
-        if a_rev is not None:
-            y_flat = y_down.reshape(B, T, N, 1)
-            p_bwd = torch.matmul(a_rev.float().transpose(-1, -2), y_flat).view(B, T, Hp, Wp).clamp(eps, 1.0 - eps)
-            m0_exp = m0_down.float().unsqueeze(1).expand(B, T, Hp, Wp)
-            bce_b = -(m0_exp * torch.log(p_bwd) + (1.0 - m0_exp) * torch.log(1.0 - p_bwd)).mean(dim=(-2, -1))
-            inter_b = (p_bwd * m0_exp).sum(dim=(-2, -1))
-            dice_b = 1.0 - (2.0 * inter_b + 1.0) / (p_bwd.sum(dim=(-2, -1)) + m0_exp.sum(dim=(-2, -1)) + 1.0)
-            l_bwd = ((bce_b + dice_b) * vis_w).sum() / vis_denom
-            l_term = 0.5 * (l_fwd + l_bwd) * any_vis
-        else:
-            l_term = l_fwd * any_vis
-        total = total + l_term
-        count += 1
-    return total / float(max(1, count))
+            # Free-transpose backward warp loss: A_{0->t}^T y_t ~ m0_down
+            a_rev = caux.get("a_rev")
+            sim = caux.get("sim")
+            if a_rev is None and sim is not None:
+                a_rev = torch.softmax(sim.float(), dim=-2)
+            if a_rev is not None:
+                y_flat = y_down.reshape(B, T, N, 1)
+                p_bwd = torch.matmul(a_rev.float().transpose(-1, -2), y_flat).view(B, T, Hp, Wp).clamp(eps, 1.0 - eps)
+                m0_exp = m0_down.float().unsqueeze(1).expand(B, T, Hp, Wp)
+                bce_b = -(m0_exp * torch.log(p_bwd) + (1.0 - m0_exp) * torch.log(1.0 - p_bwd)).mean(dim=(-2, -1))
+                inter_b = (p_bwd * m0_exp).sum(dim=(-2, -1))
+                dice_b = 1.0 - (2.0 * inter_b + 1.0) / (p_bwd.sum(dim=(-2, -1)) + m0_exp.sum(dim=(-2, -1)) + 1.0)
+                l_bwd = ((bce_b + dice_b) * vis_w).sum() / vis_denom
+                l_term = 0.5 * (l_fwd + l_bwd) * any_vis
+            else:
+                l_term = l_fwd * any_vis
+            total = total + l_term
+            count += 1
+        return total / float(max(1, count))
 
 
 def _parse_positive_float_list(spec: str) -> list[float]:
@@ -1740,6 +1802,125 @@ def _load_s15_fork_state(raw_model: nn.Module, state: Any) -> bool:
         return False
 
 
+def _canonical_fork_module_name(name: str) -> str:
+    """Strip `_orig_mod` and leading DDP `module.` wrappers for stable fork state keys."""
+    parts = [p for p in str(name).split(".") if p and p != "_orig_mod"]
+    if parts and parts[0] == "module":
+        parts = parts[1:]
+    return ".".join(parts)
+
+
+def _nvfp4_fork_state(raw_model: nn.Module) -> dict[str, Any] | None:
+    """Export NVFP4 delayed-amax rings, seeded bitmasks, and SR step counter (`[GB-P1-8]`, `weights_only=True`-safe)."""
+    try:
+        from second_opt.vos import nvfp4_mlp as _nv  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        m_unwrapped: nn.Module = unwrap_vos_model(raw_model)
+    except TypeError:
+        m_unwrapped = raw_model
+    rings: dict[str, dict[str, Any]] = {}
+    seen_ids: set[int] = set()
+    first_dev: torch.device | None = None
+    for name, mod in m_unwrapped.named_modules():
+        orig = mod
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        canon = _canonical_fork_module_name(name)
+        for attr in ("_nvfp4_amax_ring", "_nvfp4_qkv_amax_ring"):
+            ring = getattr(orig, attr, None)
+            if isinstance(ring, torch.Tensor) and id(ring) not in seen_ids:
+                seen_ids.add(id(ring))
+                if first_dev is None:
+                    first_dev = ring.device
+                rk = _nv._ring_key(ring)
+                seeded_mask = int(_nv._RING_SEEDED_MASK.get(rk, 0))
+                key = f"{canon}.{attr}" if canon else attr
+                rings[key] = {
+                    "tensor": ring.detach().to(device="cpu", copy=True),
+                    "seeded_mask": seeded_mask,
+                }
+    if not rings:
+        return None
+    gpu_sr_seed: torch.Tensor | None = None
+    if first_dev is not None and first_dev.type == "cuda":
+        dev_idx = 0 if first_dev.index is None else int(first_dev.index)
+        buf = getattr(_nv, "_GPU_SR_SEED_BUFS", {}).get(dev_idx)
+        if isinstance(buf, torch.Tensor):
+            gpu_sr_seed = buf.detach().to(device="cpu", copy=True)
+    return {
+        "sr_step_counter": int(getattr(_nv, "_SR_STEP_COUNTER", 1337)),
+        "gpu_sr_seed": gpu_sr_seed,
+        "rings": rings,
+    }
+
+
+def _load_nvfp4_fork_state(raw_model: nn.Module, state: Any) -> bool:
+    """Restore NVFP4 delayed-amax rings, seeded bitmasks, and SR step counter (`[GB-P1-8]`)."""
+    if not isinstance(state, dict):
+        return False
+    try:
+        from second_opt.vos import nvfp4_mlp as _nv  # type: ignore[import-not-found]
+    except Exception:
+        return False
+    if "sr_step_counter" in state and state["sr_step_counter"] is not None:
+        _nv._SR_STEP_COUNTER = int(state["sr_step_counter"])
+    try:
+        m_unwrapped: nn.Module = unwrap_vos_model(raw_model)
+    except TypeError:
+        m_unwrapped = raw_model
+    rings_in = state.get("rings")
+    if not isinstance(rings_in, dict) or not rings_in:
+        return False
+    n_loaded = 0
+    first_dev: torch.device | None = None
+    seen_ids: set[int] = set()
+    for name, mod in m_unwrapped.named_modules():
+        orig = mod
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        canon = _canonical_fork_module_name(name)
+        for attr in ("_nvfp4_amax_ring", "_nvfp4_qkv_amax_ring"):
+            ring = getattr(orig, attr, None)
+            if not isinstance(ring, torch.Tensor) or id(ring) in seen_ids:
+                continue
+            key = f"{canon}.{attr}" if canon else attr
+            entry = rings_in.get(key)
+            if not isinstance(entry, dict):
+                continue
+            t = entry.get("tensor")
+            if not isinstance(t, torch.Tensor):
+                continue
+            seen_ids.add(id(ring))
+            if first_dev is None:
+                first_dev = ring.device
+            with torch.no_grad():
+                ring.copy_(t.to(device=ring.device, dtype=ring.dtype))
+            mask = int(entry.get("seeded_mask", 0))
+            if mask != 0:
+                _nv.mark_nvfp4_amax_ring_seeded(ring, mask)
+            else:
+                rk = _nv._ring_key(ring)
+                _nv._RING_SEEDED_MASK.pop(rk, None)
+                ck_map = getattr(_nv, "_RING_CKPT_REPLAY", None)
+                if isinstance(ck_map, dict):
+                    for k_rm in [k for k in ck_map if k[0] == rk]:
+                        ck_map.pop(k_rm, None)
+            n_loaded += 1
+    gpu_sr_seed = state.get("gpu_sr_seed")
+    if (
+        isinstance(gpu_sr_seed, torch.Tensor)
+        and first_dev is not None
+        and first_dev.type == "cuda"
+        and callable(getattr(_nv, "_get_gpu_sr_seed_buf", None))
+    ):
+        with torch.no_grad():
+            buf = _nv._get_gpu_sr_seed_buf(first_dev)
+            buf.copy_(gpu_sr_seed.to(device=buf.device, dtype=buf.dtype))
+    return n_loaded > 0
+
+
 def _resolve_fork_dir(path_str: str) -> Path:
     p = Path(path_str).expanduser()
     if p.is_file():
@@ -1986,10 +2167,14 @@ def _build_t16_prefetcher_kwargs(
         "prompt_part_drop_prob",
         "tiny_zoom_in_prob",
         "scale_jitter_prob",
+        "occluder_sweep_prob",
+        "camera_affine_prob",
     ):
         val = float(getattr(args, flag_name, 0.0))
         if val > 0.0:
             aug_extra[flag_name] = val
+    if bool(getattr(args, "aug_downscale_aa", False)):
+        aug_extra["aug_downscale_aa"] = True
     if float(getattr(args, "scale_jitter_prob", 0.0)) > 0.0:
         aug_extra["scale_jitter_range"] = base_scale_jitter_range
     if base_zoom_out_mean_pad:
@@ -2034,6 +2219,24 @@ def _reset_nvfp4_amax_rings_safe(raw_model: nn.Module) -> int:
         fn = getattr(_nvfp4_mod, "reset_nvfp4_amax_rings", None)
         if callable(fn):
             n_reset += int(fn(raw_model) or 0)
+    except Exception:
+        pass
+    return n_reset
+
+
+def _reset_s15_amax_rings_safe(raw_model: nn.Module) -> int:
+    """Safely reset S15 FP8 SDPA delayed-amax history rings on ProgRes/horizon/mbs switches (`[GB-P2-9]`)."""
+    n_reset = 0
+    try:
+        from second_opt.vos import attention_3d as _a3d_mod  # type: ignore[import-not-found]
+
+        fn = getattr(_a3d_mod, "reset_s15_amax_rings", None)
+        if callable(fn):
+            try:
+                m_unwrapped: nn.Module = unwrap_vos_model(raw_model)
+            except TypeError:
+                m_unwrapped = raw_model
+            n_reset += int(fn(m_unwrapped) or 0)
     except Exception:
         pass
     return n_reset
@@ -2155,14 +2358,91 @@ def parse_prog_res_stages(
     return [(hw, cum) for hw, _, cum in stages_3d]
 
 
+def parse_prog_res_mbs(
+    mbs_spec: str,
+    num_stages: int,
+    base_mbs: int,
+) -> list[int]:
+    """Parse comma-separated per-stage micro-batch sizes (e.g. `'16,8,4'` or `'16,8,8'`).
+
+    Empty string returns constant `[base_mbs] * num_stages` (100% legacy parity).
+    Each stage `mbs` must be a positive multiple of `base_mbs` so one single `DataLoader(batch_size=base_mbs)`
+    can stack `k = stage_mbs // base_mbs` micro-batches on-GPU with zero worker rebuilds or FD leaks.
+    """
+    base = int(base_mbs)
+    if base <= 0:
+        raise ValueError(f"base_mbs must be > 0, got {base_mbs!r}")
+    n_st = max(1, int(num_stages))
+    spec = str(mbs_spec or "").strip()
+    if not spec:
+        return [base] * n_st
+    tokens = [tok.strip() for tok in spec.split(",") if tok.strip()]
+    if not tokens:
+        return [base] * n_st
+    vals: list[int] = []
+    for tok in tokens:
+        try:
+            v = int(tok)
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer {tok!r} in --prog-res-mbs={mbs_spec!r}") from exc
+        if v < base or (v % base) != 0:
+            raise ValueError(
+                f"--prog-res-mbs entry {v} must be >= base --micro-batch-size={base} and an exact multiple "
+                f"of {base} (required for single-DataLoader on-GPU stacking; got {mbs_spec!r})"
+            )
+        vals.append(v)
+    if len(vals) == 1 and n_st > 1:
+        return [vals[0]] * n_st
+    if len(vals) != n_st:
+        raise ValueError(
+            f"--prog-res-mbs={mbs_spec!r} has {len(vals)} entries, expected {n_st} to match ProgRes stages"
+        )
+    return vals
+
+
+def parse_prog_res_lr_mults(
+    mults_spec: str,
+    num_stages: int,
+) -> list[float]:
+    """Parse comma-separated per-stage LR multipliers (e.g. `'1.50,1.30,1.00'`).
+
+    Empty string returns `[1.0] * num_stages` (100% legacy parity).
+    """
+    n_st = max(1, int(num_stages))
+    spec = str(mults_spec or "").strip()
+    if not spec:
+        return [1.0] * n_st
+    tokens = [tok.strip() for tok in spec.split(",") if tok.strip()]
+    if not tokens:
+        return [1.0] * n_st
+    vals: list[float] = []
+    for tok in tokens:
+        try:
+            v = float(tok)
+        except ValueError as exc:
+            raise ValueError(f"Invalid float {tok!r} in --prog-res-lr-mults={mults_spec!r}") from exc
+        if (not math.isfinite(v)) or v <= 0.0:
+            raise ValueError(f"--prog-res-lr-mults entry {v!r} must be finite and > 0 (got {mults_spec!r})")
+        vals.append(v)
+    if len(vals) == 1 and n_st > 1:
+        return [vals[0]] * n_st
+    if len(vals) != n_st:
+        raise ValueError(
+            f"--prog-res-lr-mults={mults_spec!r} has {len(vals)} entries, expected {n_st} to match ProgRes stages"
+        )
+    return vals
+
+
 @dataclass
 class SelfCalibratingStepBudget:
-    """In-loop self-calibrating step budget keyed by `(hw, T, sprint)` with rank-0 `dist.broadcast`,
-    tightened `F5` outlier filtering (`max(450, 2.5*min)`), pinned stage transitions, & Check-3 Stage-4 `T=16` (`#591/#612/#668/#670`).
+    """In-loop self-calibrating step budget keyed by `(hw, T, mbs, sprint)` with rank-0 `dist.broadcast`,
+    tightened `F5` outlier filtering (`max(450, 2.5*min)`), pinned stage transitions, & Check-3 Stage-4 `T=16` (`#591/#612/#668/#670/#1098`).
     """
 
     target_budget_s: float = 598.0
     stages: list[Any] = None  # type: ignore[assignment]
+    stage_mbs: list[int] | None = None
+    base_mbs: int = 4
     fp8_cooldown_frac: float = 0.10
     bf16_cooldown_slowdown: float = 1.045
     sprint_dense_cooldown_frac: float = 0.0
@@ -2171,9 +2451,9 @@ class SelfCalibratingStepBudget:
     is_sprint: bool = False
     t16_t8_interleave_prob: float = 0.0
     check1_step: int = 25
-    # Gen 10B (`#967`): C2 fires 30 steps into the final stage = 6 entry steps + >= 8 post-switch warm-up
-    # steps skipped + a clean 16-step (`16 % 4 == 0`, covering 1-in-4 cadences like Recycled-Top2) mean.
-    check2_offset_steps: int = 30
+    # Gen 10B / `#1081` / `#1098`: C2 fires 60 steps into the final stage (6 entry + ~38 post-switch settle
+    # + clean 16-step mean window) to prevent premature post-switch jitter from under-booking the final budget.
+    check2_offset_steps: int = 60
     check2_window: int = 16
     check3_offset_steps: int = 10
     entry_steps_per_stage: int = 6
@@ -2185,9 +2465,10 @@ class SelfCalibratingStepBudget:
     check2_done: bool = False
     check3_done: bool = False
     _stages_3d: list[tuple[int, int, float]] = field(default_factory=list)
-    _step_records: list[tuple[int, tuple[int, int, int], float, int]] = field(default_factory=list)
-    _stage_counts: dict[tuple[int, int, int], int] = field(default_factory=dict)
-    _steady_ms_by_key: dict[tuple[int, int, int], list[float]] = field(default_factory=dict)
+    _stage_mbs: list[int] = field(default_factory=list)
+    _step_records: list[tuple[int, tuple[int, int, int, int], float, int]] = field(default_factory=list)
+    _stage_counts: dict[tuple[int, int, int, int], int] = field(default_factory=dict)
+    _steady_ms_by_key: dict[tuple[int, int, int, int], list[float]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.stages:
@@ -2199,6 +2480,17 @@ class SelfCalibratingStepBudget:
             else:
                 norm.append((int(item[0]), 8, float(item[1])))
         self._stages_3d = norm
+        base_m = max(1, int(self.base_mbs))
+        if self.stage_mbs is None or len(self.stage_mbs) == 0:
+            self._stage_mbs = [base_m] * len(norm)
+        elif len(self.stage_mbs) == 1 and len(norm) > 1:
+            self._stage_mbs = [max(1, int(self.stage_mbs[0]))] * len(norm)
+        elif len(self.stage_mbs) == len(norm):
+            self._stage_mbs = [max(1, int(m)) for m in self.stage_mbs]
+        else:
+            raise ValueError(
+                f"SelfCalibratingStepBudget.stage_mbs length {len(self.stage_mbs)} != stages length {len(norm)}"
+            )
 
     @staticmethod
     def _res_prior_ratio(hw_from: int, hw_to: int) -> float:
@@ -2218,9 +2510,29 @@ class SelfCalibratingStepBudget:
             return table[(hw_from, hw_to)]
         return float((float(hw_to) / float(hw_from)) ** 1.15)
 
-    def _stage_prior_ratio(self, from_hw_t: tuple[int, int], to_hw_t: tuple[int, int]) -> float:
-        r_sp = self._res_prior_ratio(from_hw_t[0], to_hw_t[0])
-        t_from, t_to = int(from_hw_t[1]), int(to_hw_t[1])
+    @staticmethod
+    def _b300_hw_mbs_ms_prior(hw: int, mbs: int) -> float:
+        """Empirical B300 overlap step-time prior across `(hw, mbs)` (`#1095` / `#1098`).
+
+        Captures fixed per-step DDP/optimizer/CPU overhead overlapped with `O(mbs * hw^2)` compute so
+        `256^2 mbs=16 (~110 ms) -> 512^2 mbs=4 (~103 ms)` predicts `< 1.0x` (~`0.935x`) and
+        `256^2 mbs=16 -> 512^2 mbs=8 (~162 ms)` predicts `~1.47x`, strictly monotone in `hw` and `mbs`.
+        """
+        t_ovh = 71.0 + 0.8 * float(max(1, int(mbs)))
+        t_comp = 71.0 * ((float(max(1, int(hw))) / 512.0) ** 2) * (float(max(1, int(mbs))) / 4.0)
+        return float(math.hypot(t_ovh, t_comp))
+
+    def _stage_prior_ratio(self, from_hw_t: tuple[int, ...], to_hw_t: tuple[int, ...]) -> float:
+        hw_from, t_from = int(from_hw_t[0]), int(from_hw_t[1])
+        hw_to, t_to = int(to_hw_t[0]), int(to_hw_t[1])
+        mbs_from = int(from_hw_t[2]) if len(from_hw_t) >= 3 else int(self.base_mbs)
+        mbs_to = int(to_hw_t[2]) if len(to_hw_t) >= 3 else int(self.base_mbs)
+        if (mbs_from == mbs_to == int(self.base_mbs)) or mbs_from <= 0 or mbs_to <= 0:
+            r_sp = self._res_prior_ratio(hw_from, hw_to)
+        else:
+            r_sp = self._b300_hw_mbs_ms_prior(hw_to, mbs_to) / max(
+                1e-6, self._b300_hw_mbs_ms_prior(hw_from, mbs_from)
+            )
         if t_from == t_to or t_from <= 0 or t_to <= 0:
             r_t = 1.0
         elif t_from == 8 and t_to == 16:
@@ -2259,10 +2571,12 @@ class SelfCalibratingStepBudget:
         step_ms: float,
         *,
         target_t: int = 8,
+        target_mbs: int | None = None,
         sprint_active: bool = False,
     ) -> None:
-        """Record one completed step's wall time and `(hw, T, sprint)` key for active vs JIT separation."""
-        key = (int(target_hw), int(target_t), 1 if sprint_active else 0)
+        """Record one completed step's wall time and `(hw, T, mbs, sprint)` key for active vs JIT separation."""
+        mbs_i = int(target_mbs) if (target_mbs is not None and int(target_mbs) > 0) else int(self.base_mbs)
+        key = (int(target_hw), int(target_t), mbs_i, 1 if sprint_active else 0)
         ms = max(0.0, float(step_ms))
         cnt = self._stage_counts.get(key, 0) + 1
         self._stage_counts[key] = cnt
@@ -2279,23 +2593,40 @@ class SelfCalibratingStepBudget:
         use = sorted(clean if clean else samples)
         return float(use[len(use) // 2])
 
+    def _matching_keys(
+        self,
+        hw: int,
+        t_i: int,
+        *,
+        target_mbs: int | None = None,
+        sprint_active: bool | None = None,
+    ) -> list[tuple[int, int, int, int]]:
+        mbs_i = int(target_mbs) if (target_mbs is not None and int(target_mbs) > 0) else None
+        sp_i = (1 if sprint_active else 0) if sprint_active is not None else None
+        return [
+            k
+            for k in self._steady_ms_by_key
+            if k[0] == hw
+            and k[1] == t_i
+            and (mbs_i is None or k[2] == mbs_i)
+            and (sp_i is None or k[3] == sp_i)
+        ]
+
     def steady_ms_for_key(
         self,
         target_hw: int,
         target_t: int = 8,
         *,
+        target_mbs: int | None = None,
         sprint_active: bool | None = None,
         default_ms: float = 150.0,
         window: int = 15,
     ) -> float:
-        """Return robust median steady step time (ms) for `(target_hw, target_t, sprint_active)`."""
+        """Return robust median steady step time (ms) for `(target_hw, target_t, target_mbs, sprint_active)`."""
         hw, t_i = int(target_hw), int(target_t)
-        if sprint_active is not None:
-            keys = [(hw, t_i, 1 if sprint_active else 0)]
-        else:
-            keys = [k for k in self._steady_ms_by_key if k[0] == hw and k[1] == t_i]
-            if not keys:
-                keys = [(hw, t_i, 0), (hw, t_i, 1)]
+        mbs_i = int(target_mbs) if (target_mbs is not None and int(target_mbs) > 0) else None
+        sp_i = (1 if sprint_active else 0) if sprint_active is not None else None
+        keys = self._matching_keys(hw, t_i, target_mbs=mbs_i, sprint_active=sprint_active)
         samples: list[float] = []
         for k in keys:
             samples.extend(self._steady_ms_by_key.get(k, []))
@@ -2305,7 +2636,10 @@ class SelfCalibratingStepBudget:
         all_k = [
             ms
             for _, k, ms, _ in self._step_records
-            if k[0] == hw and k[1] == t_i and (sprint_active is None or k[2] == (1 if sprint_active else 0))
+            if k[0] == hw
+            and k[1] == t_i
+            and (mbs_i is None or k[2] == mbs_i)
+            and (sp_i is None or k[3] == sp_i)
         ]
         if all_k:
             return self._robust_median(all_k)
@@ -2316,28 +2650,26 @@ class SelfCalibratingStepBudget:
         target_hw: int,
         target_t: int = 8,
         *,
+        target_mbs: int | None = None,
         sprint_active: bool | None = None,
         default_ms: float = 150.0,
         window: int = 16,
         outlier_mult: float = 1.75,
     ) -> float:
-        """Outlier-trimmed MEAN of the last `window` steady samples for `(hw, T, sprint)` (Gen 10B C2, `#967`).
+        """Outlier-trimmed MEAN of the last `window` steady samples for `(hw, T, mbs, sprint)` (Gen 10B C2, `#967`).
 
         A median over a short window reads periodic costs (e.g. 1-in-4 `Recycled-Top2`) and post-switch
         jitter wrong; a mean over a multiple-of-4 window prices periodic work exactly, while samples above
         `outlier_mult * median` (CUDA-graph capture, JIT, GC spikes) are dropped before averaging.
         """
         hw, t_i = int(target_hw), int(target_t)
-        if sprint_active is not None:
-            keys = [(hw, t_i, 1 if sprint_active else 0)]
-        else:
-            keys = [k for k in self._steady_ms_by_key if k[0] == hw and k[1] == t_i]
+        keys = self._matching_keys(hw, t_i, target_mbs=target_mbs, sprint_active=sprint_active)
         samples: list[float] = []
         for k in keys:
             samples.extend(self._steady_ms_by_key.get(k, []))
         if not samples:
             return self.steady_ms_for_key(
-                hw, t_i, sprint_active=sprint_active, default_ms=default_ms, window=window
+                hw, t_i, target_mbs=target_mbs, sprint_active=sprint_active, default_ms=default_ms, window=window
             )
         tail = samples[max(0, len(samples) - max(1, int(window))) :]
         srt = sorted(tail)
@@ -2363,16 +2695,18 @@ class SelfCalibratingStepBudget:
         return float(default_ms)
 
     def compute_active_and_jit(self) -> tuple[float, float]:
-        """Split total recorded wall time into `(active_compute_s, compile_jit_s)` (`#612`/`#668`)."""
+        """Split total recorded wall time into `(active_compute_s, compile_jit_s)` (`#612`/`#668`/`#1098`)."""
         if not self._step_records:
             return 0.0, 0.0
-        steady_cache: dict[tuple[int, int, int], float] = {}
+        steady_cache: dict[tuple[int, int, int, int], float] = {}
         active_ms = 0.0
         jit_ms = 0.0
         for st, key, ms, cnt in self._step_records:
             st_ms = steady_cache.get(key)
             if st_ms is None:
-                st_ms = self.steady_ms_for_key(key[0], key[1], sprint_active=bool(key[2]), default_ms=200.0)
+                st_ms = self.steady_ms_for_key(
+                    key[0], key[1], target_mbs=key[2], sprint_active=bool(key[3]), default_ms=200.0
+                )
                 steady_cache[key] = st_ms
             is_entry = (st <= 2) or (cnt <= self.entry_steps_per_stage)
             if is_entry and ms > max(350.0, self.jit_spike_mult * st_ms):
@@ -2395,10 +2729,11 @@ class SelfCalibratingStepBudget:
     ) -> tuple[int, list[int]]:
         """Estimate preliminary `(total_steps, stage_end_steps)` at Check 1 (rank 0)."""
         s1_hw, s1_t, _ = self._stages_3d[0]
+        s1_mbs = self._stage_mbs[0]
         if elapsed_wall_s is None:
             elapsed_wall_s, _ = self.compute_active_and_jit()
         if ms_s1 is None:
-            ms_s1 = self.steady_ms_for_key(s1_hw, s1_t, default_ms=150.0)
+            ms_s1 = self.steady_ms_for_key(s1_hw, s1_t, target_mbs=s1_mbs, default_ms=150.0)
         s1_s = max(1e-4, float(ms_s1) / 1000.0)
         actual_warmup_s = max(0.0, float(elapsed_wall_s) - float(step) * s1_s)
         capped_warmup_s = min(actual_warmup_s, min(15.0, float(self.target_budget_s) * 0.15))
@@ -2407,7 +2742,8 @@ class SelfCalibratingStepBudget:
         fracs = self.stage_fracs_3d()
         eff_step_s = 0.0
         for idx, (hw, t_st, fr) in enumerate(fracs):
-            st_s = s1_s * self._stage_prior_ratio((s1_hw, s1_t), (hw, t_st))
+            mbs_idx = self._stage_mbs[idx]
+            st_s = s1_s * self._stage_prior_ratio((s1_hw, s1_t, s1_mbs), (hw, t_st, mbs_idx))
             if idx == len(fracs) - 1:
                 f_sp = min(fr, float(self.sprint_dense_cooldown_frac)) if self.is_sprint else 0.0
                 f_cd = min(fr, float(self.fp8_cooldown_frac))
@@ -2450,8 +2786,9 @@ class SelfCalibratingStepBudget:
             elapsed_wall_s, _ = self.compute_active_and_jit()
         idx_c2 = (len(self._stages_3d) - 1) if stage_idx is None else int(stage_idx)
         c2_hw, c2_t, _ = self._stages_3d[idx_c2]
+        c2_mbs = self._stage_mbs[idx_c2]
         if ms_final is None:
-            ms_final = self.steady_ms_for_key(c2_hw, c2_t, default_ms=180.0)
+            ms_final = self.steady_ms_for_key(c2_hw, c2_t, target_mbs=c2_mbs, default_ms=180.0)
         t_rem = max(0.0, float(self.target_budget_s) - float(elapsed_wall_s))
         s2_s = max(1e-4, float(ms_final) / 1000.0)
 
@@ -2467,21 +2804,25 @@ class SelfCalibratingStepBudget:
         else:
             consumed_frac_c2 = 0.0
 
-        rem_stage_fracs: list[tuple[int, int, float]] = []
+        rem_stage_fracs: list[tuple[int, int, int, float]] = []
         for j in range(idx_c2, len(fracs)):
             hw_j, t_j, fr_j = fracs[j]
+            mbs_j = self._stage_mbs[j]
             rem_fr_j = max(0.0, float(fr_j) - consumed_frac_c2) if j == idx_c2 else float(fr_j)
-            rem_stage_fracs.append((hw_j, t_j, rem_fr_j))
-        rem_frac = sum(fr for _, _, fr in rem_stage_fracs)
+            rem_stage_fracs.append((hw_j, t_j, mbs_j, rem_fr_j))
+        rem_frac = sum(fr for _, _, _, fr in rem_stage_fracs)
         if rem_frac <= 1e-6:
-            rem_stage_fracs = [(hw_j, t_j, float(fr_j)) for hw_j, t_j, fr_j in fracs[idx_c2:]]
-            rem_frac = max(1e-4, sum(fr for _, _, fr in rem_stage_fracs))
+            rem_stage_fracs = [
+                (hw_j, t_j, self._stage_mbs[idx_c2 + k_r], float(fr_j))
+                for k_r, (hw_j, t_j, fr_j) in enumerate(fracs[idx_c2:])
+            ]
+            rem_frac = max(1e-4, sum(fr for _, _, _, fr in rem_stage_fracs))
 
         eff_rem_s = 0.0
-        for rel_idx, (hw_j, t_j, fr_j) in enumerate(rem_stage_fracs):
+        for rel_idx, (hw_j, t_j, mbs_j, fr_j) in enumerate(rem_stage_fracs):
             j = idx_c2 + rel_idx
             rel_f = fr_j / max(1e-4, rem_frac)
-            st_s = s2_s * self._stage_prior_ratio((c2_hw, c2_t), (hw_j, t_j))
+            st_s = s2_s * self._stage_prior_ratio((c2_hw, c2_t, c2_mbs), (hw_j, t_j, mbs_j))
             if j == len(fracs) - 1:
                 f_sp = min(rel_f, float(self.sprint_dense_cooldown_frac) / max(1e-4, rem_frac)) if self.is_sprint else 0.0
                 f_cd = min(rel_f, float(self.fp8_cooldown_frac) / max(1e-4, rem_frac))
@@ -2507,7 +2848,7 @@ class SelfCalibratingStepBudget:
                 prev_e = step
                 for rel_idx in range(len(self._stages_3d) - 1 - idx_c2):
                     j = idx_c2 + rel_idx
-                    cum_rem += rem_stage_fracs[rel_idx][2]
+                    cum_rem += rem_stage_fracs[rel_idx][3]
                     rel_cum = cum_rem / max(1e-4, rem_frac)
                     e_j = max(prev_e + 1, int(round(step + rem_steps * rel_cum)))
                     e_j = min(self.final_total_steps - (len(self._stages_3d) - 1 - j), e_j)
@@ -2529,17 +2870,18 @@ class SelfCalibratingStepBudget:
     ) -> int:
         """Re-lock exact `final_total_steps` into Stage-4 (`T=16` OR `640^2` Polish, `#668`/`#732`/`#808` §4.3)."""
         f_hw, f_t, _ = self._stages_3d[-1]
+        f_mbs = self._stage_mbs[-1]
         if elapsed_wall_s is None:
             elapsed_wall_s, _ = self.compute_active_and_jit()
         ms_s4 = ms_stage4 if ms_stage4 is not None else ms_t16
         if ms_s4 is None:
             default_s4 = 280.0 if f_t > 8 else 260.0
-            ms_s4 = self.steady_ms_for_key(f_hw, f_t, default_ms=default_s4)
+            ms_s4 = self.steady_ms_for_key(f_hw, f_t, target_mbs=f_mbs, default_ms=default_s4)
         p_inter = max(0.0, min(1.0, float(self.t16_t8_interleave_prob))) if f_t > 8 else 0.0
         if p_inter > 0.0:
             if ms_t8 is None:
                 prior_r = 1.62 if self.is_sprint else (1.74 if self.is_asym_kv else 2.00)
-                ms_t8 = self.steady_ms_for_key(f_hw, 8, default_ms=float(ms_s4) / prior_r)
+                ms_t8 = self.steady_ms_for_key(f_hw, 8, target_mbs=f_mbs, default_ms=float(ms_s4) / prior_r)
             eff_base_ms = p_inter * float(ms_t8) + (1.0 - p_inter) * float(ms_s4)
         else:
             eff_base_ms = float(ms_s4)
@@ -6145,6 +6487,8 @@ class _PendingVOSStep:
     opt_resolver: Callable[[], dict[str, float]]
     target_hw: int = 512
     target_t: int = 8
+    target_mbs: int = 4
+    step_clips: int = 0
     step_frames: int = 0
     sprint_active: bool = False
     has_detailed_timing: bool = True
@@ -6416,6 +6760,24 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         help="Gen 10A (#893): Probability of pasting (b+1)%%B donor object into empty k>=1 slot when --multi-obj-k 3 (default: 0.0)",
     )
     p.add_argument(
+        "--occluder-sweep-prob",
+        type=float,
+        default=0.0,
+        help="Pro6k transfer (#1116): Fused same-clip moving occluder sweep probability in vos_aug_triton (default: 0.0, test: 0.25)",
+    )
+    p.add_argument(
+        "--camera-affine-prob",
+        type=float,
+        default=0.0,
+        help="Pro6k transfer (#1116): Smooth temporal camera-trajectory affine probability in vos_aug_triton (default: 0.0, test: 0.35)",
+    )
+    p.add_argument(
+        "--aug-downscale-aa",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Pro6k transfer W22-AUG-1 (#1116): 2x2 supersampled bilinear antialiasing in vos_aug_triton when J_step > 1.20 (default: False)",
+    )
+    p.add_argument(
         "--aug-cooldown-frac",
         type=float,
         default=0.0,
@@ -6446,6 +6808,25 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default="",
         help="Optional multi-stage ProgRes schedule (e.g. '256:0.15,384:0.35,512:0.50'); overrides --prog-res-frac/size",
+    )
+    p.add_argument(
+        "--prog-res-mbs",
+        type=str,
+        default="",
+        help=(
+            "Optional comma-separated per-stage micro-batch sizes (e.g. '16,8,4' or '16,8,8'); "
+            "each entry must be a multiple of --micro-batch-size (stacked on-GPU via one DataLoader). "
+            "Empty = constant --micro-batch-size."
+        ),
+    )
+    p.add_argument(
+        "--prog-res-lr-mults",
+        type=str,
+        default="",
+        help=(
+            "Optional comma-separated per-stage LR multipliers (e.g. '1.50,1.30,1.00') applied alongside "
+            "the LR schedule. Empty = 1.0 across all stages."
+        ),
     )
     p.add_argument(
         "--fov-norm-rope",
@@ -7460,10 +7841,22 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         sibling_cov_stats: dict[str, Any] | None = None
         need_siblings_ds = bool(use_distractor_loss or multi_obj_k > 1)
 
+        prog_res_frac = float(getattr(args, "prog_res_frac", 0.0))
+        prog_res_size = int(getattr(args, "prog_res_size", 384))
+        prog_res_stages_str = str(getattr(args, "prog_res_stages", "") or "").strip()
+        prog_res_mbs_str = str(getattr(args, "prog_res_mbs", "") or "").strip()
+        prog_res_lr_mults_str = str(getattr(args, "prog_res_lr_mults", "") or "").strip()
+
         if args.synthetic_smoke:
             clip_t = int(args.t_len or args.synthetic_t)
             clip_h = int(args.img_size or args.synthetic_h)
             clip_w = int(args.img_size or args.synthetic_w)
+            prog_stages_3d = parse_prog_res_horizon_stages(
+                prog_res_stages_str, prog_res_frac, prog_res_size, clip_h, default_t_len=clip_t
+            )
+            prog_stage_mbs = parse_prog_res_mbs(prog_res_mbs_str, len(prog_stages_3d), int(args.micro_batch_size))
+            prog_stage_lr_mults = parse_prog_res_lr_mults(prog_res_lr_mults_str, len(prog_stages_3d))
+            max_stage_mbs = max(prog_stage_mbs)
             prefetcher = SyntheticVOSPrefetcher(
                 args.micro_batch_size,
                 clip_t,
@@ -7474,6 +7867,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 seed=int(args.seed) + ctx.rank * 997,
                 multi_obj_k=max(1, int(getattr(args, "multi_obj_k", 1) or 1)),
             )
+            prefetcher.set_batch_size(prog_stage_mbs[0])
             val_loader = SyntheticVOSValLoader(
                 args.synthetic_val_batches,
                 args.val_batch_size,
@@ -7520,6 +7914,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             clip_t = int(args.t_len or train_ds.t_len)
             clip_h = int(args.img_size or train_ds.height)
             clip_w = int(args.img_size or train_ds.width)
+            prog_stages_3d = parse_prog_res_horizon_stages(
+                prog_res_stages_str, prog_res_frac, prog_res_size, clip_h, default_t_len=clip_t
+            )
+            prog_stage_mbs = parse_prog_res_mbs(prog_res_mbs_str, len(prog_stages_3d), int(args.micro_batch_size))
+            prog_stage_lr_mults = parse_prog_res_lr_mults(prog_res_lr_mults_str, len(prog_stages_3d))
+            max_stage_mbs = max(prog_stage_mbs)
             train_clips_count = len(train_ds)
             val_clips_count = len(val_ds)
 
@@ -7541,6 +7941,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 loader_kw["worker_cpus"] = worker_cpus
             if multi_obj_k > 1 and "multi_obj_k" in loader_sig:
                 loader_kw["multi_obj_k"] = multi_obj_k
+            # Single persistent DataLoader at base `--micro-batch-size` (0 rebuilds, 0 FD leaks);
+            # larger per-stage `--prog-res-mbs` values stack cleanly on-GPU inside AsyncVOSBatchPrefetcher!
             train_loader = DistributedVOSLoader(
                 train_ds,
                 args.micro_batch_size,
@@ -7555,6 +7957,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "augment": bool(args.augment),
                 "n_slots": int(args.prefetch_slots),
             }
+            if "target_batch_size" in prefetch_sig:
+                prefetch_kwargs["target_batch_size"] = int(prog_stage_mbs[0])
+            if "max_batch_size" in prefetch_sig:
+                prefetch_kwargs["max_batch_size"] = int(max_stage_mbs)
             if "gpu_queue_depth" in prefetch_sig:
                 prefetch_kwargs["gpu_queue_depth"] = max(1, int(getattr(args, "gpu_queue_depth", 4)))
             if "fadvise_lookahead" in prefetch_sig:
@@ -7592,10 +7998,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "prompt_part_drop_prob",
                 "tiny_zoom_in_prob",
                 "scale_jitter_prob",
+                "occluder_sweep_prob",
+                "camera_affine_prob",
             ):
                 val = float(getattr(args, flag_name, 0.0))
                 if val > 0.0:
                     aug_extra[flag_name] = val
+            if bool(getattr(args, "aug_downscale_aa", False)):
+                aug_extra["aug_downscale_aa"] = True
             if float(getattr(args, "scale_jitter_prob", 0.0)) > 0.0:
                 aug_extra["scale_jitter_range"] = _parse_scale_range_pair(
                     getattr(args, "scale_jitter_range", "0.70,1.65")
@@ -7697,14 +8107,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 extra_val_dataset_names = list(extra_val_ds.dataset_names)
 
         # 2. Build ~400M hybrid VOS model & broadcast bit-identical init across ranks
-        prog_res_frac = float(getattr(args, "prog_res_frac", 0.0))
-        prog_res_size = int(getattr(args, "prog_res_size", 384))
-        prog_res_stages_str = str(getattr(args, "prog_res_stages", "") or "").strip()
-        prog_stages_3d = parse_prog_res_horizon_stages(
-            prog_res_stages_str, prog_res_frac, prog_res_size, clip_h, default_t_len=clip_t
-        )
+        # (prog_stages_3d, prog_stage_mbs, prog_stage_lr_mults were parsed above before prefetcher creation.)
         prog_stages = [(hw, cum) for hw, _, cum in prog_stages_3d]
         has_prog_res = any(hw != clip_h for hw, _, _ in prog_stages_3d)
+        has_dynamic_mbs = any(m != int(args.micro_batch_size) for m in prog_stage_mbs)
+        has_dynamic_lr_mults = any(abs(m - 1.0) > 1e-9 for m in prog_stage_lr_mults)
         has_t16_stage = any(t_st > clip_t for _, t_st, _ in prog_stages_3d)
         has_640_polish_stage = any(hw > clip_h for hw, _, _ in prog_stages_3d)
         has_stage4_c3 = has_t16_stage or has_640_polish_stage
@@ -8423,13 +8830,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         base_scale_jitter_range = _parse_scale_range_pair(getattr(args, "scale_jitter_range", "0.70,1.65"))
         base_zoom_out_mean_pad = bool(getattr(args, "zoom_out_mean_pad", False))
         base_aniso_ar = float(getattr(args, "aspect_ratio_jitter", 0.0))
+        base_occluder_sweep = float(getattr(args, "occluder_sweep_prob", 0.0) or 0.0)
+        base_camera_affine = float(getattr(args, "camera_affine_prob", 0.0) or 0.0)
+        base_aug_downscale_aa = bool(getattr(args, "aug_downscale_aa", False))
         set_aug_sig = (
             inspect.signature(prefetcher.set_aug_probs).parameters
             if (prefetcher is not None and hasattr(prefetcher, "set_aug_probs"))
             else {}
         )
 
-        def _apply_stage_aug_guards(target_hw_val: int, target_t_val: int = 8) -> None:
+        def _apply_stage_aug_guards(
+            target_hw_val: int,
+            target_t_val: int = 8,
+            target_mbs_val: int | None = None,
+        ) -> None:
             if prefetcher is None:
                 return
             eff_target_hw = target_hw_val if target_hw_val != clip_h else None
@@ -8439,6 +8853,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 mono_t16_to_t8_prefetcher.set_target_size(eff_target_hw)
             if real_t16_prefetcher is not None and hasattr(real_t16_prefetcher, "set_target_size"):
                 real_t16_prefetcher.set_target_size(eff_target_hw)
+            if target_mbs_val is not None:
+                eff_mbs = int(target_mbs_val)
+                if hasattr(prefetcher, "set_batch_size"):
+                    prefetcher.set_batch_size(eff_mbs)
+                if mono_t16_to_t8_prefetcher is not None and hasattr(mono_t16_to_t8_prefetcher, "set_batch_size"):
+                    mono_t16_to_t8_prefetcher.set_batch_size(eff_mbs)
+                if real_t16_prefetcher is not None and hasattr(real_t16_prefetcher, "set_batch_size"):
+                    real_t16_prefetcher.set_batch_size(eff_mbs)
             if not hasattr(prefetcher, "set_aug_probs"):
                 return
             upd: dict[str, Any] = {}
@@ -8465,7 +8887,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     t16_upd["occ_aug_prob"] = t16_occ_val
                     real_t16_prefetcher.set_aug_probs(**t16_upd)
 
-        _apply_stage_aug_guards(prog_stages_3d[0][0], prog_stages_3d[0][1])
+        _apply_stage_aug_guards(prog_stages_3d[0][0], prog_stages_3d[0][1], prog_stage_mbs[0])
 
         # Gen 9 Fix 3 (`#808` §3): Optional monotonic T=16->T=8 multi-stride prefetcher from --t16-manifest
         t16_manifest_arg = str(getattr(args, "t16_manifest", "") or "").strip()
@@ -8525,6 +8947,16 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     m_pf_kw["multi_obj_k"] = multi_obj_k
                 if base_b1_mo_paste > 0.0 and "b1_mo_paste_prob" in m_pf_sig:
                     m_pf_kw["b1_mo_paste_prob"] = base_b1_mo_paste
+                if base_occluder_sweep > 0.0 and "occluder_sweep_prob" in m_pf_sig:
+                    m_pf_kw["occluder_sweep_prob"] = base_occluder_sweep
+                if base_camera_affine > 0.0 and "camera_affine_prob" in m_pf_sig:
+                    m_pf_kw["camera_affine_prob"] = base_camera_affine
+                if base_aug_downscale_aa and "aug_downscale_aa" in m_pf_sig:
+                    m_pf_kw["aug_downscale_aa"] = True
+                if "target_batch_size" in m_pf_sig:
+                    m_pf_kw["target_batch_size"] = int(prog_stage_mbs[0])
+                if "max_batch_size" in m_pf_sig:
+                    m_pf_kw["max_batch_size"] = int(max_stage_mbs)
                 mono_t16_to_t8_prefetcher = AsyncVOSBatchPrefetcher(m_t16_loader, ctx.device, **m_pf_kw)
                 if ctx.is_main:
                     print(
@@ -8539,16 +8971,22 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         t16_occ_aug_prob = float(getattr(args, "t16_occ_aug_prob", 0.0))
         synth_t16_mode = str(getattr(args, "synthetic_t16_mode", "gen7_safe") or "gen7_safe")
         if has_t16_stage:
+            if multi_obj_k > 1:
+                raise ValueError(
+                    f"[CARBON-GB-P1-5 / GB-P1-1] --multi-obj-k {multi_obj_k} is incompatible with T>{clip_t} "
+                    f"ProgRes stages ({prog_stages_3d!r}): synthetic T=16 synthesis & per-rank real/synth draws "
+                    "are K=1-only and would drop K>1 supervision or desync DDP ranks."
+                )
             from second_opt.vos.synthetic_t16 import (
                 SyntheticT16BatchAdapter,
                 validate_mxfp8_t16_geometry,
             )
 
             n_pref = int(getattr(model_cfg, "delta_num_anchors", 4)) + int(getattr(model_cfg, "num_registers", 4))
-            for st_hw, st_t, _ in prog_stages_3d:
+            for st_idx_v, (st_hw, st_t, _) in enumerate(prog_stages_3d):
                 if st_t > clip_t:
                     validate_mxfp8_t16_geometry(
-                        int(args.micro_batch_size),
+                        int(prog_stage_mbs[st_idx_v]),
                         int(st_hw),
                         int(st_t),
                         patch_size=int(getattr(model_cfg, "patch_size", 16)),
@@ -8604,6 +9042,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         multi_obj_k=multi_obj_k,
                         target_hw=prog_stages_3d[0][0] if prog_stages_3d[0][0] != clip_h else None,
                     )
+                    if "target_batch_size" in t16_pf_sig:
+                        t16_pf_kw["target_batch_size"] = int(prog_stage_mbs[0])
+                    if "max_batch_size" in t16_pf_sig:
+                        t16_pf_kw["max_batch_size"] = int(max_stage_mbs)
                     real_t16_prefetcher = AsyncVOSBatchPrefetcher(t16_loader, ctx.device, **t16_pf_kw)
                     if ctx.is_main:
                         print(
@@ -8621,6 +9063,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 rank=ctx.rank,
                 enforce_clean_long_cap=True,
             )
+        # [CARBON-GB-P1-5] Re-apply Stage-0 guards after secondary prefetchers are constructed so
+        # mono_t16_to_t8_prefetcher and real_t16_prefetcher also receive Stage-0 256^2 aug/size/mbs guards.
+        if mono_t16_to_t8_prefetcher is not None or real_t16_prefetcher is not None:
+            _apply_stage_aug_guards(prog_stages_3d[0][0], prog_stages_3d[0][1], prog_stage_mbs[0])
         t16_t8_interleave_prob = max(0.0, min(1.0, float(getattr(args, "t16_t8_interleave_prob", 0.0) or 0.0)))
         # Strictly identical seed across all 8 DDP ranks so every rank draws T=8 vs T=16 in lockstep!
         t16_interleave_gen = torch.Generator(device="cpu").manual_seed(int(args.seed) + 51407)
@@ -8680,6 +9126,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 flush=True,
             )
             print(f"[init] param_groups: {', '.join(aux_group_info)}", flush=True)
+            if has_dynamic_mbs or has_dynamic_lr_mults:
+                print(
+                    f"[init] dynamic ProgRes: stages={prog_stages_3d} base_mbs={args.micro_batch_size} "
+                    f"stage_mbs={prog_stage_mbs} stage_lr_mults={prog_stage_lr_mults}",
+                    flush=True,
+                )
 
         def _invalidate_all_eval_caches() -> None:
             invalidate_eval_filter_cache(raw_model)
@@ -9281,6 +9733,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             SelfCalibratingStepBudget(
                 target_budget_s=max(10.0, self_calib_budget_s - 2.0),
                 stages=prog_stages_3d,
+                stage_mbs=prog_stage_mbs,
+                base_mbs=int(args.micro_batch_size),
                 fp8_cooldown_frac=fp8_cooldown_frac if fp8_enabled else 0.0,
                 bf16_cooldown_slowdown=eff_bf16_cd_slowdown,
                 sprint_dense_cooldown_frac=sprint_cd_frac,
@@ -9297,6 +9751,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             else SelfCalibratingStepBudget(
                 target_budget_s=max(10.0, float(args.time_budget_s or 600.0)),
                 stages=prog_stages_3d,
+                stage_mbs=prog_stage_mbs,
+                base_mbs=int(args.micro_batch_size),
                 fp8_cooldown_frac=fp8_cooldown_frac if fp8_enabled else 0.0,
                 bf16_cooldown_slowdown=eff_bf16_cd_slowdown,
                 sprint_dense_cooldown_frac=sprint_cd_frac,
@@ -9363,13 +9819,14 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         # ASTRA P1-2: pre-allocated per-pending-step grad_norm ring (0 allocs, 0 syncs) so
         # `FusedGPUZClip._total_norm_buf` in-place updates never overwrite earlier deferred records.
         _grad_norm_ring = torch.zeros((_ev_ring_size,), device=ctx.device, dtype=torch.float32)
+        cum_clips_seen = 0
         cum_frames_seen = 0
         recent_step_ms_by_hw: dict[int, list[float]] = {}
         total_steps = int(args.steps)
         pending: list[_PendingVOSStep] = []
 
         def _flush_pending(seg_elapsed_s: float) -> None:
-            nonlocal cum_train_wall_s, warmup_wall_s, completed_steps, last_train_loss, cum_frames_seen
+            nonlocal cum_train_wall_s, warmup_wall_s, completed_steps, last_train_loss, cum_clips_seen, cum_frames_seen
             nonlocal grad_clip_hits, grad_clip_total, loss_spike_count, running_loss_ema
 
             if not pending:
@@ -9441,6 +9898,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     int(p.target_hw),
                     step_total_ms,
                     target_t=int(p.target_t),
+                    target_mbs=int(p.target_mbs),
                     sprint_active=bool(p.sprint_active),
                 )
 
@@ -9512,11 +9970,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     opt_sub["apply_ms"] = opt_total_ms
 
                 step_s = max(step_total_ms / 1000.0, 1e-9)
-                p_frames = int(p.step_frames) if int(p.step_frames) > 0 else (clips_per_step * int(p.target_t))
+                p_clips = int(p.step_clips) if int(p.step_clips) > 0 else clips_per_step
+                p_frames = int(p.step_frames) if int(p.step_frames) > 0 else (p_clips * int(p.target_t))
+                cum_clips_seen += p_clips
                 cum_frames_seen += p_frames
-                clips_per_s = clips_per_step / step_s
+                clips_per_s = p_clips / step_s
                 frames_per_s = p_frames / step_s
-                tflops_gpu = (flops_per_step_per_gpu / step_s) / 1e12
+                hw_scale_sq = (float(p.target_hw) / float(max(1, clip_h))) ** 2
+                t_scale = float(p.target_t) / float(max(1, clip_t))
+                mbs_scale = float(p_clips) / float(max(1, clips_per_step))
+                step_flops_gpu = flops_per_step_per_gpu * mbs_scale * hw_scale_sq * t_scale
+                tflops_gpu = (step_flops_gpu / step_s) / 1e12
 
                 timing_record: dict[str, float] = {
                     "data_ms": data_ms,
@@ -9551,7 +10015,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     rec: dict[str, Any] = {
                         "event": "train",
                         "step": p.step,
-                        "clips_seen": p.step * clips_per_step,
+                        "clips_seen": cum_clips_seen,
                         "frames_seen": cum_frames_seen,
                         "wall_clock_s": round(cum_train_wall_s, 4),
                         "train_loss": train_loss,
@@ -9599,13 +10063,15 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             val_history.append({k: v for k, v in last_eval_entry.items() if k != "event"})
             total_steps = 0
 
-        # Monotonic stage index & pinned boundary steps (`#591` fix c + `#668` Stage-4 T=16 + `#808` Stage-4 640^2)
+        # Monotonic stage index & pinned boundary steps (`#591` fix c + `#668` Stage-4 T=16 + `#808` Stage-4 640^2 + `#1098` dynamic mbs)
         cur_stage_idx = 0
         pinned_stage_ends: list[int] | None = None
         cur_target_hw = prog_stages_3d[0][0]
         prev_target_hw = cur_target_hw
         cur_target_t = prog_stages_3d[0][1]
         prev_target_t = cur_target_t
+        cur_target_mbs = prog_stage_mbs[0]
+        prev_target_mbs = cur_target_mbs
         c2_stage_idx = next(
             (i for i, (hw_i, _, _) in enumerate(prog_stages_3d) if hw_i >= clip_h),
             len(prog_stages_3d) - 1,
@@ -9650,9 +10116,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "fork_active_s": float(active_s_f),
                 "fork_jit_s": float(jit_s_f),
                 "fork_cum_train_wall_s": float(cum_train_wall_s),
+                "fork_cum_clips_seen": int(cum_clips_seen),
                 "fork_cum_frames_seen": int(cum_frames_seen),
                 "pinned_stage_ends": list(pinned_stage_ends) if pinned_stage_ends is not None else None,
                 "prog_stages_3d": [list(s) for s in prog_stages_3d],
+                "prog_stage_mbs": list(prog_stage_mbs),
+                "prog_stage_lr_mults": list(prog_stage_lr_mults),
                 "final_stage_start_step": final_stage_start_step,
                 "c3_stage_start_step": c3_stage_start_step,
                 "dist_ramp_start_step": dist_ramp_start_step,
@@ -9689,6 +10158,17 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 },
             )
             s15_payload = _s15_fork_state(raw_model)
+            nvfp4_payload = _nvfp4_fork_state(raw_model)
+            synth_loader_payload = (
+                prefetcher.state_dict()
+                if isinstance(prefetcher, SyntheticVOSPrefetcher)
+                else None
+            )
+            t16_adapter_payload = (
+                t16_adapter.state_dict()
+                if (t16_adapter is not None and hasattr(t16_adapter, "state_dict"))
+                else None
+            )
             torch.save(
                 {
                     "rank": int(ctx.rank),
@@ -9699,6 +10179,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     "zclip": _zclip_fork_state(zclip),
                     "rng": rng_payload,
                     "s15_state": s15_payload,
+                    "nvfp4_state": nvfp4_payload,
+                    "synthetic_loader_state": synth_loader_payload,
+                    "t16_adapter_state": t16_adapter_payload,
                 },
                 fork_dir / f"rank{int(ctx.rank)}.pt",
             )
@@ -9737,7 +10220,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             n_ema = _load_ema_fork_state(ema, rank_blob.get("ema"))
             _load_zclip_fork_state(zclip, rank_blob.get("zclip"))
             s15_restored = _load_s15_fork_state(raw_model, rank_blob.get("s15_state"))
+            nvfp4_restored = _load_nvfp4_fork_state(raw_model, rank_blob.get("nvfp4_state"))
             rng_restored = False
+            synth_loader_restored = False
+            t16_adapter_restored = False
             if int(args.seed) == int(resume_fork_meta.get("seed", -1)):
                 rng_restored = _load_rng_fork_state(
                     rank_blob.get("rng"),
@@ -9747,12 +10233,19 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         "mono_t16": mono_t16_gen,
                     },
                 )
+                if isinstance(prefetcher, SyntheticVOSPrefetcher):
+                    synth_loader_restored = prefetcher.load_state_dict(rank_blob.get("synthetic_loader_state"))
+                if t16_adapter is not None and hasattr(t16_adapter, "load_state_dict"):
+                    t16_adapter_restored = bool(t16_adapter.load_state_dict(rank_blob.get("t16_adapter_state")))
             del rank_blob
             resume_fork_meta["opt_loaded"] = opt_loaded
             resume_fork_meta["opt_fresh"] = opt_fresh
             resume_fork_meta["ema_tensors_loaded"] = int(n_ema)
             resume_fork_meta["rng_restored"] = bool(rng_restored)
             resume_fork_meta["s15_restored"] = bool(s15_restored)
+            resume_fork_meta["nvfp4_restored"] = bool(nvfp4_restored)
+            resume_fork_meta["synthetic_loader_restored"] = bool(synth_loader_restored)
+            resume_fork_meta["t16_adapter_restored"] = bool(t16_adapter_restored)
 
             # Continue at fork_step+1 on the SAME total_steps / cosWSD LR schedule; self-calib is frozen.
             # CARBON P1-2: advance stage, prefetcher target_hw/augs, and cur_okls_rf BEFORE warmup_prefetcher_pre_barrier!
@@ -9763,6 +10256,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             cum_train_wall_s = float(resume_fork_meta.get("fork_cum_train_wall_s", 0.0) or 0.0)
             fork_active_s_offset = float(resume_fork_meta.get("fork_active_s", 0.0) or 0.0)
             fork_jit_s_offset = float(resume_fork_meta.get("fork_jit_s", 0.0) or 0.0)
+            saved_clips = resume_fork_meta.get("fork_cum_clips_seen")
+            cum_clips_seen = int(saved_clips) if saved_clips is not None else int(fork_step_r * clips_per_step)
             saved_frames = resume_fork_meta.get("fork_cum_frames_seen")
             cum_frames_seen = int(saved_frames) if saved_frames is not None else int(fork_step_r * frames_per_step)
             pinned_stage_ends = _remap_fork_stage_ends(
@@ -9799,7 +10294,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             prev_target_hw = cur_target_hw
             cur_target_t = prog_stages_3d[cur_stage_idx][1]
             prev_target_t = cur_target_t
-            _apply_stage_aug_guards(cur_target_hw, cur_target_t)
+            cur_target_mbs = prog_stage_mbs[cur_stage_idx]
+            prev_target_mbs = cur_target_mbs
+            _apply_stage_aug_guards(cur_target_hw, cur_target_t, cur_target_mbs)
             if prefetcher is not None and hasattr(prefetcher, "flush_gpu_queue"):
                 prefetcher.flush_gpu_queue()
             if mono_t16_to_t8_prefetcher is not None and hasattr(mono_t16_to_t8_prefetcher, "flush_gpu_queue"):
@@ -9873,6 +10370,28 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 _step_done_ring[(step - 1 - launch_depth_cap) % len(_step_done_ring)].synchronize()
 
             progress = float(step - 1) / float(max(1, total_steps))
+            # Monotonic 1/2/3/4-stage ProgRes + Stage-4 T=16 + dynamic mbs schedule
+            # (advanced BEFORE `set_lr_scale` so per-stage `--prog-res-lr-mults` applies on the exact first step!)
+            while cur_stage_idx < len(prog_stages_3d) - 1:
+                if pinned_stage_ends is not None:
+                    if step > pinned_stage_ends[cur_stage_idx]:
+                        cur_stage_idx += 1
+                    else:
+                        break
+                elif progress >= prog_stages_3d[cur_stage_idx][2]:
+                    cur_stage_idx += 1
+                else:
+                    break
+            cur_target_hw = prog_stages_3d[cur_stage_idx][0]
+            cur_target_t = prog_stages_3d[cur_stage_idx][1]
+            cur_target_mbs = prog_stage_mbs[cur_stage_idx]
+            cur_stage_lr_mult = float(prog_stage_lr_mults[cur_stage_idx])
+            stage_switched = (cur_target_hw, cur_target_t, cur_target_mbs) != (
+                prev_target_hw,
+                prev_target_t,
+                prev_target_mbs,
+            )
+
             scale = lr_multiplier(
                 step - 1,
                 total_steps,
@@ -9882,10 +10401,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 wsd_decay_frac=float(args.wsd_decay_frac),
                 wsd_decay_type=str(args.wsd_decay_type),
             )
-            cur_lr = set_lr_scale(optimizer, scale)
+            cur_lr = set_lr_scale(optimizer, scale * cur_stage_lr_mult)
 
-            is_stage_entry_step = (step <= 2) or (
-                resume_fork_meta is not None and step == (fork_step_r + 1)
+            is_stage_entry_step = (
+                (step <= 2)
+                or stage_switched
+                or (resume_fork_meta is not None and step == (fork_step_r + 1))
             )
 
             # Optional Blackwell FP8/NVFP4 -> BF16 cooldown transition (zero recompilation + `#697`/`#700` flush guard!)
@@ -9989,19 +10510,6 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 cur_ohem = ohem_anneal_start + (ohem_anneal_end - ohem_anneal_start) * min(1.0, max(0.0, progress))
                 criterion.set_ohem_top_frac(cur_ohem)
 
-            # Monotonic 1/2/3/4-stage ProgRes + Stage-4 T=16 schedule (pinned boundaries prevent Check-2/3 flicker!)
-            while cur_stage_idx < len(prog_stages_3d) - 1:
-                if pinned_stage_ends is not None:
-                    if step > pinned_stage_ends[cur_stage_idx]:
-                        cur_stage_idx += 1
-                    else:
-                        break
-                elif progress >= prog_stages_3d[cur_stage_idx][2]:
-                    cur_stage_idx += 1
-                else:
-                    break
-            cur_target_hw = prog_stages_3d[cur_stage_idx][0]
-            cur_target_t = prog_stages_3d[cur_stage_idx][1]
             if cur_stage_idx >= c2_stage_idx and final_stage_start_step is None:
                 final_stage_start_step = step
             if (cur_target_t > clip_t or cur_target_hw > clip_h) and c3_stage_start_step is None:
@@ -10018,10 +10526,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             eff_pj_radius = min(base_prompt_jitter_radius, 1) if is_256_stage else base_prompt_jitter_radius
             cur_prompt_jitter_prob = base_prompt_jitter
 
-            if (cur_target_hw, cur_target_t) != (prev_target_hw, prev_target_t):
+            if stage_switched:
                 _drain_deferred_trunk(zero_matrix_grads=True)
                 _clear_vos_q4_caches_safe(criterion)
-                # Flush prior-stage steps before resolution/horizon switch so cold-compile spikes never smear!
+                # Flush prior-stage steps before resolution/horizon/mbs switch so cold-compile spikes never smear!
                 if pending:
                     if use_cuda:
                         torch.cuda.synchronize()
@@ -10036,21 +10544,38 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     if ctx.is_main:
                         print(
                             f"[horizon] step={step}/{total_steps} ({progress:.3f}) "
-                            f"T={prev_target_t}->{cur_target_t} @ {cur_target_hw}^2 "
+                            f"T={prev_target_t}->{cur_target_t} @ {cur_target_hw}^2 mbs={cur_target_mbs} "
                             f"(occ_aug={t16_occ_aug_prob if cur_target_t > clip_t else base_occ_aug:.2f}, "
                             f"t8_interleave={t16_t8_interleave_prob:.2f}, curv_flush={did_flush_t16})",
                             flush=True,
                         )
+                elif cur_target_mbs != prev_target_mbs and ctx.is_main:
+                    print(
+                        f"[prog-res] step={step}/{total_steps} ({progress:.3f}) "
+                        f"{prev_target_hw}^2(mbs={prev_target_mbs}) -> {cur_target_hw}^2(mbs={cur_target_mbs}) "
+                        f"lr_mult={cur_stage_lr_mult:.3g}",
+                        flush=True,
+                    )
                 if nvfp4_enabled and fp8_active:
                     n_rings_reset = _reset_nvfp4_amax_rings_safe(raw_model)
                     if ctx.is_main and n_rings_reset > 0:
                         print(
                             f"[nvfp4] step={step}/{total_steps} reset {n_rings_reset} delayed-amax rings on "
-                            f"{prev_target_hw}x{prev_target_t} -> {cur_target_hw}x{cur_target_t}",
+                            f"{prev_target_hw}x{prev_target_t}x{prev_target_mbs} -> "
+                            f"{cur_target_hw}x{cur_target_t}x{cur_target_mbs}",
                             flush=True,
                         )
-                _apply_stage_aug_guards(cur_target_hw, cur_target_t)
-                # CARBON P1-2: flush staged GPU queue on ANY hw or T stage transition (never serve stale-size batches!)
+                if req_fp8_sdpa and fp8_active:
+                    n_s15_reset = _reset_s15_amax_rings_safe(raw_model)
+                    if ctx.is_main and n_s15_reset > 0:
+                        print(
+                            f"[s15] step={step}/{total_steps} reset {n_s15_reset} delayed-amax rings on "
+                            f"{prev_target_hw}x{prev_target_t}x{prev_target_mbs} -> "
+                            f"{cur_target_hw}x{cur_target_t}x{cur_target_mbs}",
+                            flush=True,
+                        )
+                _apply_stage_aug_guards(cur_target_hw, cur_target_t, cur_target_mbs)
+                # CARBON P1-2 + `#1098`: flush staged GPU queue on ANY (hw, T, mbs) stage transition!
                 if prefetcher is not None and hasattr(prefetcher, "flush_gpu_queue"):
                     prefetcher.flush_gpu_queue()
                 if mono_t16_to_t8_prefetcher is not None and hasattr(mono_t16_to_t8_prefetcher, "flush_gpu_queue"):
@@ -10059,6 +10584,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     real_t16_prefetcher.flush_gpu_queue()
                 prev_target_hw = cur_target_hw
                 prev_target_t = cur_target_t
+                prev_target_mbs = cur_target_mbs
                 is_stage_entry_step = True
 
             # Gen 9 Fix 1 (`#808` §3): aug cooldown finishes at `aug_cooldown_end_frac` (0.90 -> BF16 CD stationary!)
@@ -10115,6 +10641,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         cd_kwargs["b1_dist_paste_prob"] = b1_dp_fl + (base_b1_dist_paste - b1_dp_fl) * remain
                     if base_b1_mo_paste > 0.0 and "b1_mo_paste_prob" in set_aug_sig:
                         cd_kwargs["b1_mo_paste_prob"] = base_b1_mo_paste * remain
+                    if "occluder_sweep_prob" in set_aug_sig:
+                        cd_kwargs["occluder_sweep_prob"] = base_occluder_sweep * remain
+                    if "camera_affine_prob" in set_aug_sig:
+                        cd_kwargs["camera_affine_prob"] = base_camera_affine * remain
                     prefetcher.set_aug_probs(**cd_kwargs)  # type: ignore[union-attr]
                     if mono_t16_to_t8_prefetcher is not None and hasattr(mono_t16_to_t8_prefetcher, "set_aug_probs"):
                         mono_t16_to_t8_prefetcher.set_aug_probs(**cd_kwargs)
@@ -10256,6 +10786,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 ddp_hook_state.reset_step()
 
             assert prefetcher is not None
+            step_clips = 0
             step_frames = 0
             for micro_step in range(ga_int):
                 t_d0 = time.perf_counter()
@@ -10292,7 +10823,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 # Pre-aug resize already ran on `_copy_stream`; only resize on main stream as fallback (e.g. synthetic)
                 if batch.frames.shape[-1] != cur_target_hw or batch.frames.shape[-2] != cur_target_hw:
                     batch = resize_vos_batch_gpu(batch, cur_target_hw)
-                step_frames += int(batch.frames.shape[0]) * int(batch.frames.shape[1]) * ctx.world_size
+                cur_b_actual = int(batch.frames.shape[0])
+                cur_t_actual = int(batch.frames.shape[1])
+                step_clips += cur_b_actual * ctx.world_size
+                step_frames += cur_b_actual * cur_t_actual * ctx.world_size
 
                 use_mo_step = bool(
                     multi_obj_k > 1
@@ -10678,6 +11212,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     opt_resolver=opt_resolver,
                     target_hw=int(cur_target_hw),
                     target_t=int(cur_target_t if use_t16_this_step else clip_t),
+                    target_mbs=int(cur_target_mbs),
+                    step_clips=int(step_clips),
                     step_frames=int(step_frames),
                     sprint_active=bool(sprint_active),
                     has_detailed_timing=True,
@@ -10705,7 +11241,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     if ctx.is_main:
                         active_s_c1, jit_s_c1 = self_calib.compute_active_and_jit()
                         med_ms_s1 = self_calib.steady_ms_for_key(
-                            prog_stages_3d[0][0], prog_stages_3d[0][1], default_ms=150.0, window=15
+                            prog_stages_3d[0][0],
+                            prog_stages_3d[0][1],
+                            target_mbs=prog_stage_mbs[0],
+                            default_ms=150.0,
+                            window=15,
                         )
                         est_tot, ends_list = self_calib.update_check1(
                             step=step, elapsed_wall_s=active_s_c1, ms_s1=med_ms_s1
@@ -10739,7 +11279,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         f_hw, f_t, _ = prog_stages_3d[c2_stage_idx]
                         active_s_c2, jit_s_c2 = self_calib.compute_active_and_jit()
                         med_ms_f = self_calib.steady_ms_mean_for_key(
-                            f_hw, f_t, default_ms=180.0, window=self_calib.check2_window
+                            f_hw,
+                            f_t,
+                            target_mbs=prog_stage_mbs[c2_stage_idx],
+                            default_ms=180.0,
+                            window=self_calib.check2_window,
                         )
                         locked_tot = self_calib.update_check2(
                             step=step, elapsed_wall_s=active_s_c2, ms_final=med_ms_f, stage_idx=c2_stage_idx
@@ -10775,11 +11319,19 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         f_hw3, f_t3, _ = prog_stages_3d[-1]
                         active_s_c3, jit_s_c3 = self_calib.compute_active_and_jit()
                         med_ms_s4 = self_calib.steady_ms_for_key(
-                            f_hw3, f_t3, default_ms=(280.0 if f_t3 > clip_t else 260.0), window=8
+                            f_hw3,
+                            f_t3,
+                            target_mbs=prog_stage_mbs[-1],
+                            default_ms=(280.0 if f_t3 > clip_t else 260.0),
+                            window=8,
                         )
                         if f_t3 > clip_t and t16_t8_interleave_prob > 0.0:
                             med_ms_t8 = self_calib.steady_ms_for_key(
-                                f_hw3, int(clip_t), default_ms=med_ms_s4 / 1.74, window=10
+                                f_hw3,
+                                int(clip_t),
+                                target_mbs=prog_stage_mbs[-1],
+                                default_ms=med_ms_s4 / 1.74,
+                                window=10,
                             )
                         locked_c3 = self_calib.update_check3(
                             step=step,
@@ -10842,7 +11394,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     is_final_eval_now = bool(budget_hit or step >= total_steps)
                     last_eval_entry = _run_full_eval(
                         step,
-                        step * clips_per_step,
+                        cum_clips_seen,
                         cum_train_wall_s,
                         frames_seen=cum_frames_seen,
                         clear_cache_after=is_final_eval_now,
@@ -10929,7 +11481,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         if extra_val_loader is not None and not args.skip_final_eval:
             extra_eval_entry = _run_full_eval(
                 completed_steps,
-                completed_steps * clips_per_step,
+                cum_clips_seen,
                 cum_train_wall_s,
                 frames_seen=cum_frames_seen,
                 loader=extra_val_loader,
@@ -11438,6 +11990,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "time_budget_s": time_budget_s,
                 "self_calibrate_budget": self_calib_budget_s,
                 "prog_res_stages": prog_res_stages_str or None,
+                "prog_res_mbs": prog_res_mbs_str or None,
+                "prog_stage_mbs": list(prog_stage_mbs),
+                "prog_res_lr_mults": prog_res_lr_mults_str or None,
+                "prog_stage_lr_mults": list(prog_stage_lr_mults),
                 "swa_tail_fracs": swa_tail_fracs_list,
                 "sharded_ema": bool(isinstance(ema, ShardedPowerModelEMA) and ema.is_sharded),
                 "fused_zclip_pass1": zclip_pass1_fused,
@@ -11450,7 +12006,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "grad_accum": int(args.grad_accum),
                 "clips_per_step": clips_per_step,
                 "frames_per_step": frames_per_step,
-                "total_clips_seen": completed_steps * clips_per_step,
+                "total_clips_seen": cum_clips_seen,
                 "total_frames_seen": cum_frames_seen,
                 "lr": float(args.lr),
                 "aux_lr": aux_lr,
@@ -11494,6 +12050,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "gpu_aug_backend": gpu_aug_backend_eff,
                 "multi_obj_k": multi_obj_k,
                 "b1_mo_paste_prob": base_b1_mo_paste,
+                "occluder_sweep_prob": base_occluder_sweep,
+                "camera_affine_prob": base_camera_affine,
+                "aug_downscale_aa": base_aug_downscale_aa,
                 "in_eval_shadow_soup": bool(getattr(args, "in_eval_shadow_soup", False)),
                 "okls_rf_anneal": str(getattr(args, "okls_rf_anneal", "") or "") or None,
                 "fused_ddp_zclip_hook_active": ddp_hook_state is not None,
