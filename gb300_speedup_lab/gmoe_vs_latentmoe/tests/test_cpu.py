@@ -425,3 +425,32 @@ def test_routed_scale_is_linear_gate_gain_and_router_eps_group():
     assert "eps" not in gs[0]
     with pytest.raises(ValueError):
         M.GPT(M.ModelConfig(**{**cfg.to_dict(), "routed_scale": 0.0}))
+
+
+def test_router_zloss_matches_manual_and_trains_router():
+    import torch.nn.functional as F
+    """ST-MoE z-loss: aux_loss gains coef*mean(lse(logits)^2); only in training; grads reach the router."""
+    torch.manual_seed(0)
+    x = torch.randn(2, 8, 64, dtype=torch.float64)
+    for m in (GroupedMoE(64, 4, 8, 2, 32, aux_coef_base=0.0).double(), LatentMoE(64, 16, 8, 2, 16, aux_coef=0.0).double()):
+        m.train()
+        m(x)
+        assert float(m.aux_loss) == 0.0
+        m.zloss_coef = 1e-3
+        m(x)
+        with torch.no_grad():
+            flat = x.reshape(-1, 64)
+            if isinstance(m, GroupedMoE):
+                zg = F.rms_norm(m.proj(flat).float(), (64,), m.inner_norm.weight.float(), m.inner_norm.eps) * m.scale
+                lg = torch.einsum("tgd,gnd->tgn", zg.reshape(-1, 4, 16), m.router_w.float())
+            else:
+                lg = F.linear(flat.float(), m.router.weight.float())
+        ref = 1e-3 * torch.logsumexp(lg, -1).pow(2).mean()
+        assert torch.allclose(m.aux_loss.detach().double(), ref.double(), rtol=1e-5)
+        m.zero_grad()
+        m.aux_loss.backward()
+        rw = m.router_w if isinstance(m, GroupedMoE) else m.router.weight
+        assert rw.grad is not None and rw.grad.abs().sum() > 0
+        m.eval()
+        m(x)
+        assert float(m.aux_loss) == 0.0

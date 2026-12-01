@@ -130,16 +130,16 @@ def _dau_epi(acc, rows64, rm, n, Fdim, h_ptr, gr, dh_ptr, aw_ptr, stride_h, stri
         a = silu * u
         da_ = tl.where(gr[:, None] == 0, 0.0, acc * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
         fg = u * (s * (1.0 + g * (1.0 - s)))  # da * (u * silu'): a zero factor gives exact 0 (no inf*0)
-        tl.store(dhp, tl.where(fg == 0.0, 0.0, da_ * fg).to(dh_ptr.dtype.element_ty), mask=om)
-        tl.store(dhp + Fdim, tl.where(silu == 0.0, 0.0, da_ * silu).to(dh_ptr.dtype.element_ty), mask=om)
+        tl.store(dhp, tl.where((da_ == 0.0) | (fg == 0.0), 0.0, da_ * fg).to(dh_ptr.dtype.element_ty), mask=om)
+        tl.store(dhp + Fdim, tl.where((da_ == 0.0) | (silu == 0.0), 0.0, da_ * silu).to(dh_ptr.dtype.element_ty), mask=om)
     else:
         rl = tl.where(g != g, g, tl.maximum(g, 0.0))  # relu that propagates NaN
         a = rl * rl
         da_ = tl.where(gr[:, None] == 0, 0.0, acc * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
-        tl.store(dhp, tl.where(g <= 0.0, 0.0, da_ * 2.0 * rl).to(dh_ptr.dtype.element_ty), mask=om)
+        tl.store(dhp, tl.where((g <= 0.0) | (da_ == 0.0), 0.0, da_ * 2.0 * rl).to(dh_ptr.dtype.element_ty), mask=om)
     tl.store(aw_ptr + rows64[:, None] * stride_aw + n[None, :],
              tl.where(gr[:, None] == 0, 0.0, a * gr[:, None]).to(aw_ptr.dtype.element_ty), mask=om)
-    return tl.sum(tl.where(a != 0.0, acc * a, 0.0), axis=1)  # a=0 (incl. masked rows/cols) -> exact 0
+    return tl.sum(tl.where((a != 0.0) & (acc != 0.0), acc * a, 0.0), axis=1)  # a=0 (incl. masked rows/cols) -> exact 0
 
 
 @triton.autotune(configs=_cfgs_full(None), key=["Dout", "Fdim", "ACT", "NCH"],
@@ -215,7 +215,7 @@ def dau_full(dy, src, w2, offs, h, gate_r, tile_map, act):
     e, dout, f = w2.shape
     dh = torch.empty_like(h)
     aw = h.new_empty(r, f)
-    dg = torch.empty(r, device=h.device, dtype=torch.float32)
+    dg = torch.zeros(r, device=h.device, dtype=torch.float32)  # rows >= offs[-1] (sentinel) stay 0
     if r == 0:
         return dh, aw, dg
     te, ts = tile_map

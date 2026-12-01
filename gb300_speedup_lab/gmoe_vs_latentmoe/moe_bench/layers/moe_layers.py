@@ -77,15 +77,19 @@ class _MoEBase(nn.Module):
             self.last_entropy = -(p * p.clamp_min(1e-20).log()).sum(-1).mean()
             self.last_bias_absmax = self.route_bias.abs().max()
 
-    def _finish_routing_stats(self, probs, idx_local, n, counts):
+    def _finish_routing_stats(self, probs, idx_local, n, counts, logits=None):
         self.last_counts = counts.detach()
         if self.training and self.aux_coef > 0:
             self.aux_loss = self.aux_coef * probs
         else:
             self.aux_loss = probs.new_zeros(())
+        if self.training and self.zloss_coef > 0 and logits is not None and logits.numel() > 0:
+            # ST-MoE router z-loss: coef * mean over (token[, group]) of logsumexp(logits)^2 (FP32 logits)
+            self.aux_loss = self.aux_loss + self.zloss_coef * torch.logsumexp(logits.float(), -1).pow(2).mean()
 
     bias_clip = 0.0  # >0: clamp |route_bias| <= bias_clip after each update (diagnostic, 0 = off)
     routed_scale = 1.0  # LongCat-Flash Eq. 4 variance compensation: MoE(x) = gamma * sum_i g_i E_i(x)
+    zloss_coef = 0.0  # ST-MoE router z-loss coefficient (0 = off)
     bias_mode = "sign"  # "sign" (DeepSeek/Wang et al.) | "prop" (proportional on load fractions)
 
     @torch.no_grad()
@@ -176,7 +180,7 @@ class LatentMoE(_MoEBase):
         counts = expert_counts(idx, self.num_experts)
         aux = load_balance_aux_loss(probs, idx, self.num_experts) if (self.training and self.aux_coef > 0) else probs.new_zeros(())
         self._router_stats(probs)
-        self._finish_routing_stats(aux, idx, self.num_experts, counts)
+        self._finish_routing_stats(aux, idx, self.num_experts, counts, logits)
         return y.reshape(shape)
 
 
@@ -273,5 +277,5 @@ class GroupedMoE(_MoEBase):
             with torch.no_grad():
                 self.last_pmax_groups = probs.detach().float().max(-1).values.mean(0)  # [G]
                 self.last_zrms_groups = zg.detach().float().pow(2).mean((0, 2)).sqrt()  # [G], target sqrt(G)
-        self._finish_routing_stats(aux, None, self.n, counts)
+        self._finish_routing_stats(aux, None, self.n, counts, logits)
         return y.reshape(shape)

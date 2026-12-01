@@ -113,6 +113,7 @@ rankings agree. Every MoE arm except the no-√G ablation beats Dense-128M at is
 | **GMoE-G4 (paper-faithful)** | **3.8117** | 0 | |
 | GMoE-G4, router wd 0 | 3.8127 | +0.001 | |
 | GMoE-G4, per-group RMSNorm, frozen gain | 3.8120 | +0.000 | z̃ RMS pinned at √G=2 per group; layers 2–3 still flat |
+| ↳ same, routers read √G·RMSNorm(x_g) (W_proj bypass, Astra #1197) | 3.8068 | −0.005 | L2/L3 pmax ×2–2.5, maxvio 1.8 (vs 3.4); experts still read z̃ |
 | GMoE-G4, frozen gain, router wd 0, paper shared expert I_s=576 | 3.8187 | +0.007 | paper protocol, +2.7% active params |
 | GMoE-G4, LongCat-Flash proportional bias (μ=0.01) | 3.8179 | +0.006 | maxvio 0.57 (sign rule: 3.8–5.4), \|b\|max 0.025; L4/L5 routers wake up, L2/L3 stay flat |
 | LatentMoE-α4, router wd 0, router LR×2 | 3.8163 | +0.005 | a higher router LR hurts |
@@ -156,8 +157,26 @@ rankings agree. Every MoE arm except the no-√G ablation beats Dense-128M at is
 | arm | s0 | s1 | s2 | mean ± sd |
 |---|---|---|---|---|
 | GMoE-G4 | 3.8117 | 3.8223 | 3.8276 | 3.8205 ± 0.008 |
-| LatentMoE-α4 | 3.8008 | 3.7960 | _pending_ | |
+| LatentMoE-α4 | 3.8008 | 3.7960 | 3.7919 | 3.7962 ± 0.0045 |
 | LatentMoE-α4-aligned | 3.7817 | 3.7883 | _pending_ | |
+
+### 4.3b Router-wakeup recipe (Carbon #1223, LongCat-Flash / GMoE App. E)
+These runs change four things together: aux=0, the proportional bias controller (u=0.01), AdamW ε=1e-16 and router
+wd=0. Where noted they also apply LongCat Eq. 4 variance compensation γ = N'/k' = 32 to the routed gates, identically
+for every arm. Code: `pilot_code_v6`.
+
+| arm | γ | val loss | notes |
+|---|---|---|---|
+| LatentMoE-α4 wake | 32 | **3.7726** | −0.024 vs vanilla LatentMoE; ties FG (3.7713). Routers stay soft (pmax 0.016–0.075) |
+| GMoE-G4 wake (frozen gain) | 32 | diverged | val 4.430 @2000 → 5.915 @3500. Per-group routers collapse to pmax ≈ 1, maxvio 11; stopped at step 3925 |
+| GMoE-G4 wake (frozen gain) | 1 | 3.8333 | +0.013 vs vanilla GMoE. Routers over-sharpen (pmax 0.42–0.997), maxvio 15, \|b\| saturates ≈ 1 |
+| LatentMoE-α4 wake | 1 | 3.8030 | +0.007 vs vanilla. Routers over-sharpen (pmax 0.34–0.89, entropy 2.15) |
+| GMoE / LatentMoE / FG wake + z-loss 1e-3 | 4, 8 | _running_ | ST-MoE router z-loss to bound logit growth (moe-scout #1278) |
+
+**Reading.** Dropping aux and router wd does wake every router layer in both families, but without a logit bound the
+routers collapse toward top-1. γ=32 keeps LatentMoE's 1024-way router soft, because the un-normalized latent can shrink
+(latent RMS 0.16–0.69). GMoE's frozen √G-normalized expert input cannot shrink, so γ·g blows up. Under every matched
+recipe so far, LatentMoE leads GMoE by 0.023–0.030.
 
 ### 4.4 Iso-wall-clock
 Step times on one GB300 (32k tok/step, `bench/step_time_live.json`): Dense 78.0 ms, FG 111.5, LatentMoE 135.7,

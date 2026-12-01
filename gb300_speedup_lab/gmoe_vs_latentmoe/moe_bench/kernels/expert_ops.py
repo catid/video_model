@@ -109,19 +109,19 @@ def _act_bwd_kernel(h_ptr, dau_ptr, gate_ptr, dh_ptr, aw_ptr, dgate_ptr,
                 s = tl.sigmoid(g)
             silu = g * s
             a = silu * u
-            acc += tl.sum(tl.where(a != 0.0, dau * a, 0.0), axis=1)  # a=0 -> exact 0 (no inf*0)
+            acc += tl.sum(tl.where((a != 0.0) & (dau != 0.0), dau * a, 0.0), axis=1)  # a=0 -> exact 0 (no inf*0)
             da = tl.where(gr[:, None] == 0, 0.0, dau * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
             fg = u * (s * (1.0 + g * (1.0 - s)))  # da * (u * silu'): zero factor -> exact 0
-            dg = tl.where(fg == 0.0, 0.0, da * fg)
-            du = tl.where(silu == 0.0, 0.0, da * silu)
+            dg = tl.where((da == 0.0) | (fg == 0.0), 0.0, da * fg)
+            du = tl.where((da == 0.0) | (silu == 0.0), 0.0, da * silu)
             tl.store(dhp, dg.to(dh_ptr.dtype.element_ty), mask=m)
             tl.store(dhp + Fdim, du.to(dh_ptr.dtype.element_ty), mask=m)
         else:
             rl = tl.where(g != g, g, tl.maximum(g, 0.0))  # relu that propagates NaN
             a = rl * rl
-            acc += tl.sum(tl.where(a != 0.0, dau * a, 0.0), axis=1)  # a=0 -> exact 0 (no inf*0)
+            acc += tl.sum(tl.where((a != 0.0) & (dau != 0.0), dau * a, 0.0), axis=1)  # a=0 -> exact 0 (no inf*0)
             da = tl.where(gr[:, None] == 0, 0.0, dau * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
-            tl.store(dhp, tl.where(g <= 0.0, 0.0, da * 2.0 * rl).to(dh_ptr.dtype.element_ty), mask=m)
+            tl.store(dhp, tl.where((g <= 0.0) | (da == 0.0), 0.0, da * 2.0 * rl).to(dh_ptr.dtype.element_ty), mask=m)
         tl.store(aw_ptr + rows[:, None] * stride_aw + cols[None, :],
                  tl.where(gr[:, None] == 0, 0.0, a * gr[:, None]).to(aw_ptr.dtype.element_ty), mask=m)
     tl.store(dgate_ptr + rows, acc.to(dgate_ptr.dtype.element_ty), mask=rm)

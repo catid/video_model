@@ -42,6 +42,7 @@ class ModelConfig:
     bias_clip_rel: float = 0.0       # >0: clamp |bias| <= bias_clip_rel / experts_per_router (diagnostic)
     bias_mode: str = "sign"          # sign | prop (proportional on load fractions; scale-free)
     routed_scale: float = 1.0        # LongCat-Flash Eq. 4 gamma on routed gates (e.g. N/k); 1.0 = off
+    router_zloss: float = 0.0        # ST-MoE router z-loss coef (e.g. 1e-3); 0 = off
     gmoe_forward_scale: bool = True
     gmoe_norm_mode: str = "global"   # global (paper) | per_group (diagnostic)
     gmoe_norm_affine: bool = True    # learnable inner-RMSNorm gain (paper unspecified); False = frozen gamma=1
@@ -172,13 +173,17 @@ class GPT(nn.Module):
     def _apply_bias_clip(self):
         if self.cfg.bias_mode not in ("sign", "prop"):
             raise ValueError(f"bias_mode must be 'sign' or 'prop', got {self.cfg.bias_mode!r}")
-        if not (self.cfg.routed_scale > 0 and math.isfinite(self.cfg.routed_scale)):
+        rs, zl = self.cfg.routed_scale, self.cfg.router_zloss
+        if isinstance(rs, bool) or not (rs > 0 and math.isfinite(rs)):
             raise ValueError(f"routed_scale must be a positive finite float, got {self.cfg.routed_scale!r}")
+        if isinstance(zl, bool) or not (zl >= 0 and math.isfinite(zl)):
+            raise ValueError(f"router_zloss must be a finite float >= 0, got {self.cfg.router_zloss!r}")
         for m in self.moe_layers():
             n = m.n if isinstance(m, GroupedMoE) else m.num_experts
             m.bias_clip = self.cfg.bias_clip_rel / n if self.cfg.bias_clip_rel > 0 else 0.0
             m.bias_mode = self.cfg.bias_mode
             m.routed_scale = float(self.cfg.routed_scale)
+            m.zloss_coef = float(self.cfg.router_zloss)
 
     def moe_layers(self):
         return [b.ffn for b in self.blocks if isinstance(b.ffn, (LatentMoE, GroupedMoE))]

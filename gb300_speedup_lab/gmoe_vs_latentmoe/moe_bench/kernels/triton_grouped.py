@@ -203,18 +203,18 @@ def _gather_dau_dswiglu_kernel(dy_ptr, src_ptr, w2_ptr, offs_ptr, te_ptr, ts_ptr
         rl = tl.where(g != g, g, tl.maximum(g, 0.0))  # relu that propagates NaN
         a = rl * rl
     dau = acc
-    part = tl.sum(tl.where(a != 0.0, dau * a, 0.0), axis=1)  # a=0 -> exact 0 (no inf*0)
+    part = tl.sum(tl.where((a != 0.0) & (dau != 0.0), dau * a, 0.0), axis=1)  # a=0 -> exact 0 (no inf*0)
     tl.store(dgp_ptr + rows64 * n_chunks + pid_n, part, mask=rm)
     da_ = tl.where(gr[:, None] == 0, 0.0, dau * gr[:, None])  # gate=0 -> exact 0 (no inf*0)
     dhp = dh_ptr + rows64[:, None] * stride_dh + n[None, :]
     if ACT == 0:
         fg = u * (s * (1.0 + g * (1.0 - s)))  # da * (u * silu'): zero factor -> exact 0
-        dg = tl.where(fg == 0.0, 0.0, da_ * fg)
-        du = tl.where(silu == 0.0, 0.0, da_ * silu)
+        dg = tl.where((da_ == 0.0) | (fg == 0.0), 0.0, da_ * fg)
+        du = tl.where((da_ == 0.0) | (silu == 0.0), 0.0, da_ * silu)
         tl.store(dhp, dg.to(dh_ptr.dtype.element_ty), mask=om)
         tl.store(dhp + Fdim, du.to(dh_ptr.dtype.element_ty), mask=om)
     else:
-        tl.store(dhp, tl.where(g <= 0.0, 0.0, da_ * 2.0 * rl).to(dh_ptr.dtype.element_ty), mask=om)
+        tl.store(dhp, tl.where((g <= 0.0) | (da_ == 0.0), 0.0, da_ * 2.0 * rl).to(dh_ptr.dtype.element_ty), mask=om)
     tl.store(aw_ptr + rows64[:, None] * stride_aw + n[None, :],
              tl.where(gr[:, None] == 0, 0.0, a * gr[:, None]).to(aw_ptr.dtype.element_ty), mask=om)
 
@@ -253,14 +253,15 @@ def gather_dau_dswiglu(dy, src, w2, offs, h, gate_r, tile_map=None, act=0):
     if r == 0:
         return dh, aw, torch.zeros(0, device=h.device, dtype=torch.float32)
     bm, _, bk = _cfg(f)
-    # odd widths (e.g. 255) and SwiGLU F=256 (NCH=4, 2 tiles/chunk in the epilogue) spill -> chunked kernel
-    # full-F holds NCH accumulators live through the epilogue: SwiGLU NCH>=3 spills (ptxas --regAllocOptLevel=2)
-    if FULL_F_DAU and f % 64 == 0 and (f <= 128 or (act == 1 and f <= 256)):
+    # full-F holds NCH accumulators live through the epilogue. With the zero-factor guards the SwiGLU epilogue
+    # (2 tiles/chunk) spills under ptxas --regAllocOptLevel=2 even at NCH=1-2, so SwiGLU always uses the chunked
+    # kernel (also faster at F=192: 0.86 vs 1.13 ms on GB300). ReLU^2 full-F stays 0-spill up to F=256.
+    if FULL_F_DAU and f % 64 == 0 and act == 1 and f <= 256:
         from .triton_fullf import dau_full
         return dau_full(dy, src, w2, offs, h, gate_r, tile_map or build_tile_map(offs, r, bm), act)
     bn = 64  # epilogue holds dAu, Hg, Hu, dH, Aw tiles -> BN=128 spills (30 regs) at BM=128
     nch = triton.cdiv(f, bn)
-    dgp = torch.empty(r, nch, device=h.device, dtype=torch.float32)
+    dgp = torch.zeros(r, nch, device=h.device, dtype=torch.float32)  # rows >= offs[-1] (sentinel) stay 0
     te, ts = tile_map if tile_map is not None else build_tile_map(offs, r, bm)
     _gather_dau_dswiglu_kernel[(te.numel() * nch,)](dy, src, w2, offs, te, ts, h, gate_r, dh, aw, dgp,
                                                     dout, f, dy.stride(0), w2.stride(0), h.stride(0), dh.stride(0),
