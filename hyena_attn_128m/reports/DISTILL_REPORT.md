@@ -1,6 +1,6 @@
 # Fixed-Budget ~128M HyenaND + Full Attention VOS Distillation Report
 
-_Generated: 2026-12-01 20:14 UTC_
+_Generated: 2026-12-01 23:35 UTC_
 
 > [!WARNING]
 > **DATA-LEAK WARNING (2026-11-30, FINAL COMPLETE AUDIT — `reports/LEAKAGE_AUDIT_REPORT.md`): R<=21 `MOSE-dev` (`111/150` tainted) and `YTVOS-19-dev` (`37/200` same-video) are affected by train/val footage overlap.**
@@ -651,14 +651,14 @@ _Teacher Ceilings (`facebook/sam2.1-hiera-large`, `1024×1024`): DAVIS-17 **91.0
 
 | Run ID | Arch | Slot | Pure / Total Time | Steps | Best DAVIS-17 J&F (EMA) | % Teacher | 5-ds Mean | Final DAVIS / MOSE / YTVOS / AL-v1 / AL-v2 | Flicker | VRAM | Status |
 |---|---|---|---:|---:|---|---:|---:|---|---:|---:|---|
-| `r35_w25_compic2_orthrope_lr22e4_p1p4_server2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `acorn_a` | 37.9m / 70.3m | 2200 | **65.90%** `power_s03` | 72.4% | — | — | 0.0996 | 72.4G | running |
-| `r35_w25_compic2_orthrope_lr22e4_p1p4_p3soft_server2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `cashew_a` | 37.5m / 70.3m | 2150 | **63.10%** `power_s03` | 69.3% | — | — | 0.1105 | 72.3G | running |
+| `r35_w25_compic2_orthrope_lr22e4_p1p4_server2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `acorn_a` | 45.0m / 77.4m | 2642 | **68.02%** `swa_85` | 74.7% | **67.42%** | 68.02% / 51.24% / 74.61% / 71.91% / 71.31% | 0.1021 | 72.4G | done |
+| `r35_w25_compic2_orthrope_lr22e4_p1p4_p3soft_server2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `cashew_a` | 45.0m / 77.8m | 2618 | **67.08%** `raw` | 73.7% | **66.95%** | 67.08% / 50.43% / 74.54% / 71.45% / 71.24% | 0.1062 | 72.3G | done |
 
 ### Group `r35_w25_ws2g_tnone` — Hardware Tier `ws_2g`
 
 | Run ID | Arch | Slot | Pure / Total Time | Steps | Best DAVIS-17 J&F (EMA) | % Teacher | 5-ds Mean | Final DAVIS / MOSE / YTVOS / AL-v1 / AL-v2 | Flicker | VRAM | Status |
 |---|---|---|---:|---:|---|---:|---:|---|---:|---:|---|
-| `r35_w25_compic2_orthrope_tnone_lr18e4_selectmix_2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `work_a` | 45.0m / 70.1m | 3089 | **64.48%** `power_s03` | 70.8% | — | — | 0.1039 | 68.9G | running |
+| `r35_w25_compic2_orthrope_tnone_lr18e4_selectmix_2g` | `vid_vit5_s8_sprint_compic2_orthrope_128m` | `work_a` | 45.0m / 70.1m | 3089 | **68.06%** `raw` | 74.7% | **67.56%** | 68.06% / 52.03% / 74.99% / 71.79% / 70.93% | 0.0944 | 68.9G | done |
 
 ### Group `r3_arch_maxq` — Hardware Tier `maxq_2g`
 
@@ -984,9 +984,9 @@ _Teacher Ceilings (`facebook/sam2.1-hiera-large`, `1024×1024`): DAVIS-17 **91.0
 | `r34_w25_compic2_orthrope_tnone_lr22e4_2g` | `power_s015`: 66.41%, `power_s02`: 66.42%, `power_s03`: 66.37%, `raw`: 66.51%, `swa_85`: 66.20%, `swa_90`: 66.18% |
 | `r35_s2_448p_cobasin_fork_distill_4g` | `power_s015`: 80.62%, `power_s02`: 80.56%, `power_s03`: 80.62%, `raw`: 80.54%, `swa_85`: 80.59%, `swa_90`: 80.57% |
 | `r35_s2_448p_cobasin_fork_tnone_4g` | `power_s015`: 78.07%, `power_s02`: 78.06%, `power_s03`: 78.04%, `raw`: 78.08%, `swa_85`: 78.14%, `swa_90`: 78.02% |
-| `r35_w25_compic2_orthrope_lr22e4_p1p4_p3soft_server2g` | `power_s015`: 62.44%, `power_s02`: 62.70%, `power_s03`: 63.10%, `raw`: 60.89%, `swa_85`: 60.89%, `swa_90`: 60.89% |
-| `r35_w25_compic2_orthrope_lr22e4_p1p4_server2g` | `power_s015`: 64.85%, `power_s02`: 65.28%, `power_s03`: 65.90%, `raw`: 57.42%, `swa_85`: 57.41%, `swa_90`: 57.41% |
-| `r35_w25_compic2_orthrope_tnone_lr18e4_selectmix_2g` | `power_s015`: 63.23%, `power_s02`: 64.18%, `power_s03`: 64.48%, `raw`: 61.14%, `swa_85`: 61.14%, `swa_90`: 61.14% |
+| `r35_w25_compic2_orthrope_lr22e4_p1p4_p3soft_server2g` | `power_s015`: 67.03%, `power_s02`: 67.04%, `power_s03`: 67.07%, `raw`: 67.08%, `swa_85`: 66.70%, `swa_90`: 67.19% |
+| `r35_w25_compic2_orthrope_lr22e4_p1p4_server2g` | `power_s015`: 66.96%, `power_s02`: 66.99%, `power_s03`: 67.19%, `raw`: 67.20%, `swa_85`: 68.02%, `swa_90`: 66.83% |
+| `r35_w25_compic2_orthrope_tnone_lr18e4_selectmix_2g` | `power_s015`: 67.78%, `power_s02`: 67.95%, `power_s03`: 68.02%, `raw`: 68.06%, `swa_85`: 67.99%, `swa_90`: 67.89% |
 | `r3_ha_interleaved` | `power_s02`: 41.51%, `power_s03`: 41.48%, `power_s05`: 41.44%, `raw`: 41.48%, `warmup_995`: 41.46% |
 | `r3_hhaa_2d1d_pyr` | `power_s02`: 45.34%, `power_s03`: 45.22%, `power_s05`: 44.73%, `raw`: 45.43%, `warmup_995`: 44.23% |
 | `r3_hhaa_wide` | `power_s02`: 40.77%, `power_s03`: 40.74%, `power_s05`: 40.72%, `raw`: 40.50%, `warmup_995`: 40.46% |
