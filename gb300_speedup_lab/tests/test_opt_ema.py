@@ -334,7 +334,7 @@ def test_sharded_power_ema_late_tail_swa() -> None:
     torch.manual_seed(55)
     model = _MiniHybridVOSModel(n_layers=2, d_model=32, d_ff=64).to(DEVICE).to_channels_last_convs()
     ema = ShardedPowerModelEMA(
-        model, [0.015, 0.025, 0.045], update_every=2, swa_start_step=6
+        model, [0.015, 0.025, 0.045], update_every=2, swa_start_step=6, swa_update_every=2
     )
     accum = [torch.zeros_like(p) for p in ema._local_params]
     swa_steps = 0
@@ -540,12 +540,19 @@ def test_fused_zclip_mixed_dtype_and_strided_grads() -> None:
         for p, g in zip(params_opt, (g0, g1, g2)):
             p.grad = g.clone()
 
+        exact_norm = torch.linalg.vector_norm(
+            torch.stack([torch.linalg.vector_norm(g, dtype=torch.float32) for g in (g0, g1, g2)])
+        )
         gn_r = zc_ref.clip(params_ref)
         gn_o = zc_opt.clip(params_opt)
-        assert abs(gn_r.item() - gn_o.item()) <= max(1e-4, 1e-4 * gn_r.item())
-        for pr, po in zip(params_ref, params_opt):
+        # FusedGPUZClip computes exact FP32 norms for BF16/FP16 (zero BF16 norm truncation / FP16 overflow!)
+        assert abs(gn_o.item() - exact_norm.item()) <= max(1e-5, 1e-5 * exact_norm.item())
+        assert abs(gn_r.item() - gn_o.item()) <= max(2e-3, 2e-3 * gn_r.item())
+        for g_orig, pr, po in zip((g0, g1, g2), params_ref, params_opt):
             assert pr.grad is not None and po.grad is not None
-            tol = 1e-2 if pr.dtype == torch.bfloat16 else 1e-5
+            exp_po = (g_orig.float() * zc_opt.clip_scale.float()).to(dtype=po.dtype)
+            assert (exp_po.float() - po.grad.float()).abs().max().item() < (1e-2 if po.dtype == torch.bfloat16 else 1e-5)
+            tol = 1e-2 if pr.dtype == torch.bfloat16 else 2e-3
             assert (pr.grad.float() - po.grad.float()).abs().max().item() < tol
 
 
@@ -2163,4 +2170,2328 @@ def test_p0_ed592bc_no_double_clip_scale_fallback_and_cuda() -> None:
         torch.cuda.synchronize()
         assert mo_cg._group_plans[0].cg_graph is not None
         assert (m_ref[0].data - m_cg[0].data).abs().max().item() < 1e-4
+
+
+# =============================================================================
+# Astra 6.2 Sweep 2 (#934) Regression Tests (CPU-Runnable & Real PyTorch DDP)
+# =============================================================================
+
+
+def test_astra_934_real_ddp_hook_registration_subgroup_and_param_filter() -> None:
+    """#934 [P1]/[P2]: Real PyTorch 2.15 DDP registration, subgroup default, _total_sq_buf, signatures, param filter, i32/i64 key."""
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel
+    from gb300_speedup_lab.opt_ema.ddp_bf16_zclip_hook import (
+        DDPBF16ZClipHookState,
+        bf16_zclip_comm_hook,
+        finalize_zclip_from_hook,
+        patch_zclip_with_ddp_hook,
+        register_gen9_bf16_zclip_hook,
+        unpatch_zclip_with_ddp_hook,
+    )
+    from second_opt.vos.ema_clip import (
+        DDPBF16ZClipHookState as NativeHookState,
+        FusedGPUZClip as NativeFusedGPUZClip,
+    )
+
+    # 1. Exact runtime annotations required by PyTorch 2.15 DDP validator
+    assert bf16_zclip_comm_hook.__annotations__["bucket"] is dist.GradBucket
+    assert bf16_zclip_comm_hook.__annotations__["return"] == torch.futures.Future[torch.Tensor]
+
+    # 2. Real PyTorch DistributedDataParallel with FakeStore world=2 & subgroup size=1
+    created_pg = False
+    if not dist.is_initialized():
+        store = dist.HashStore()
+        dist.init_process_group(backend="gloo", store=store, rank=0, world_size=1)
+        created_pg = True
+    try:
+        sub_pg = dist.new_group(ranks=[0])
+        raw_model = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 2, bias=False))
+        ddp_model = DistributedDataParallel(raw_model, process_group=sub_pg)
+        zc_lab = FusedGPUZClip(torch.device("cpu"), warmup_steps=2, apply_scale=False, guard_nonfinite=True)
+        assert hasattr(zc_lab, "_total_sq_buf")
+
+        state = register_gen9_bf16_zclip_hook(ddp_model, raw_model, zclip=zc_lab)
+        # Defaults to ddp_model.process_group (not None/WORLD!)
+        assert state.process_group is sub_pg
+        assert state.expected_param_ids is not None
+        assert len(state.expected_param_ids) == 2
+
+        # Preserve exact public signatures: finalize_from_hook_accum(..., hook_state=...) and clip(..., apply_scale=...)
+        x = torch.randn(2, 4)
+        ddp_model(x).sum().backward()
+        n_fin, _ = zc_lab.finalize_from_hook_accum(raw_model.parameters(), hook_state=state, allow_hook=False)
+        assert math.isfinite(float(n_fin.item()))
+        n_clip = zc_lab.clip(raw_model.parameters(), apply_scale=False)
+        assert math.isfinite(float(n_clip.item()))
+
+        # Partial accumulation + reset_step must not raise AttributeError on _total_sq_buf
+        state.buckets_accumulated = 1
+        state._finalized_this_step = False
+        state.reset_step()
+        assert state.buckets_accumulated == 0
+
+        # Parameter-set filter: subset [p0] must NOT reuse full-model accumulated norm!
+        p0, p1 = list(raw_model.parameters())
+        p0.grad = torch.zeros_like(p0)
+        p0.grad.view(-1)[0] = 3.0
+        p1.grad = torch.zeros_like(p1)
+        p1.grad.view(-1)[0] = 4.0
+        state.reset_step()
+        state.buckets_accumulated = 1
+        state.accum_numel = p0.numel() + p1.numel()
+        zc_lab._total_sq_buf.fill_(25.0)
+        n_sub, _ = finalize_zclip_from_hook(zc_lab, [p0], state, allow_hook=True)
+        assert abs(float(n_sub.item()) - 3.0) < 1e-5, f"Subset clip leaked full norm: {n_sub.item()}"
+
+        # Native clipper + native hook state delegation after lab patch
+        zc_nat = NativeFusedGPUZClip(torch.device("cpu"), warmup_steps=2, apply_scale=False)
+        patch_zclip_with_ddp_hook(zc_nat, state)
+        nat_hs = NativeHookState(process_group=sub_pg, zclip=zc_nat, expected_trainable_numel=p0.numel() + p1.numel())
+        n_nat = zc_nat.clip(raw_model.parameters(), hook_state=nat_hs, allow_hook=False, apply_scale=False)
+        assert abs(float(n_nat.item()) - 5.0) < 1e-5
+        unpatch_zclip_with_ddp_hook(zc_nat)
+        unpatch_zclip_with_ddp_hook(zc_lab)
+        assert not getattr(zc_nat, "_gen9_ddp_hook_patched", False)
+        assert not getattr(zc_lab, "_gen9_ddp_hook_patched", False)
+    finally:
+        if created_pg and dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_astra_934_zclip_deferred_nan_fp16_attach_and_warmup() -> None:
+    """#934 [P1]/[P2]: Deferred NaN snapshot, guarded first-norm warmup preservation, FP16 norm/scale, attach_clip_scale, OKLS channels-last."""
+    from second_opt.optimizers.common import CautiousAdamW
+    from second_opt.vos.ema_clip import FusedGPUZClip as NativeFusedGPUZClip
+    from gb300_speedup_lab.opt_ema.fused_zclip import okls_stack_grads_scaled
+    from gb300_speedup_lab.opt_ema.opt_wave6_fused_step import (
+        patch_opt_wave6_fused_step,
+        unpatch_opt_wave6_fused_step,
+    )
+
+    dev = torch.device("cpu")
+
+    # 1. Deferred finite check: [NaN, 4, 4] must retain distinct snapshots [NaN, 4, 4]
+    zc = FusedGPUZClip(dev, warmup_steps=1, apply_scale=False, guard_nonfinite=True)
+    static_scale_ptr = zc.clip_scale_ptr
+    p = nn.Parameter(torch.ones(2, device=dev))
+    queued: list[torch.Tensor] = []
+    for val in (float("nan"), 4.0, 4.0):
+        p.grad = torch.tensor([val, 0.0], device=dev)
+        queued.append(zc.clip([p]))
+    assert len({t.data_ptr() for t in queued}) == 3
+    assert math.isnan(float(queued[0].item()))
+    assert abs(float(queued[1].item()) - 4.0) < 1e-5
+    assert abs(float(queued[2].item()) - 4.0) < 1e-5
+    assert zc.clip_scale_ptr == static_scale_ptr
+
+    # 2. Guarded bad first norm must NOT consume initialization/warmup
+    zc_clean = FusedGPUZClip(dev, warmup_steps=1, apply_scale=False, guard_nonfinite=True)
+    zc_bad1 = FusedGPUZClip(dev, warmup_steps=1, apply_scale=False, guard_nonfinite=True)
+    p.grad = torch.tensor([float("nan"), 0.0], device=dev)
+    zc_bad1.clip([p])
+    assert zc_bad1.clip_scale.item() == 0.0
+    assert zc_bad1._step == 0
+    p.grad = torch.tensor([4.0, 0.0], device=dev)
+    zc_clean.clip([p])
+    zc_bad1.clip([p])
+    assert abs(zc_clean._mu.item() - zc_bad1._mu.item()) < 1e-6
+    assert abs(zc_clean.clip_scale.item() - zc_bad1.clip_scale.item()) < 1e-6
+
+    # 3. Finite FP16 norm >65504 and small FP16 scale underflow
+    p_fp16 = nn.Parameter(torch.ones(2, device=dev, dtype=torch.float16))
+    p_fp16.grad = torch.tensor([49984.0, 49984.0], device=dev, dtype=torch.float16)
+    zc_fp16 = FusedGPUZClip(dev, warmup_steps=1, apply_scale=True, guard_nonfinite=True)
+    gn_fp16 = zc_fp16.clip([p_fp16])
+    assert math.isfinite(float(gn_fp16.item())) and abs(float(gn_fp16.item()) - 70688.046875) < 1.0
+    assert p_fp16.grad.abs().max().item() > 0.0
+    p_fp16.grad = torch.tensor([60000.0, 0.0], device=dev, dtype=torch.float16)
+    zc_fp16._clip_scale_buf.fill_(1e-9)
+    zc_fp16.apply_scale_inplace([p_fp16])
+    assert abs(float(p_fp16.grad[0].item()) - 6.00219e-5) < 1e-6
+
+    # 4. attach_clip_scale_to_optimizer: native clipper, partial unsupported tree, and zero double-clip
+    p_ca = nn.Parameter(torch.ones(4, 4, device=dev))
+    p_sgd = nn.Parameter(torch.ones(4, device=dev))
+    opt_ca = CautiousAdamW([p_ca], lr=0.1, betas=(0.0, 0.999), weight_decay=0.0, cautious=False, cautious_wd=False)
+    opt_sgd = torch.optim.SGD([p_sgd], lr=0.6)
+
+    class _MixedContainer:
+        def __init__(self, a: Any, b: Any) -> None:
+            self.matrix_opt = a
+            self.aux_opt = b
+
+    mixed = _MixedContainer(opt_ca, opt_sgd)
+    zc_mixed = FusedGPUZClip(dev, warmup_steps=1, max_norm=1.0, apply_scale=False)
+    assert attach_clip_scale_to_optimizer(mixed, zc_mixed) is False
+    assert zc_mixed.apply_scale is True
+    assert opt_ca._fused_clip_scale is None
+    p_ca.grad = torch.zeros_like(p_ca)
+    p_sgd.grad = torch.tensor([5.0, 0.0, 0.0, 0.0], device=dev)
+    zc_mixed.clip([p_ca, p_sgd])
+    opt_sgd.step()
+    assert abs(float(p_sgd.data[0].item()) - 0.4) < 1e-5, f"SGD was unclipped: {p_sgd.data[0].item()}"
+
+    # Fully supported with default apply_scale=True must disable in-place scale (1x clip, NOT 2x!)
+    p_ca2 = nn.Parameter(torch.ones(2, 2, device=dev))
+    opt_ca2 = CautiousAdamW([p_ca2], lr=0.1, betas=(0.0, 0.999), weight_decay=0.0, cautious=False, cautious_wd=False)
+    zc_nat = NativeFusedGPUZClip(dev, warmup_steps=1, max_norm=1.0, apply_scale=True)
+    assert attach_clip_scale_to_optimizer(opt_ca2, zc_nat) is True
+    assert zc_nat.apply_scale is False
+    p_ca2.grad = torch.full((2, 2), 2.0, device=dev)  # norm=4, clip=1 -> scale=0.25 -> scaled grad=0.5
+    zc_nat.clip([p_ca2])
+    opt_ca2.step()
+    assert abs(float(opt_ca2.state[p_ca2]["exp_avg"][0, 0].item()) - 0.5) < 1e-5
+
+    # Wave-6 must also patch native FusedGPUZClip
+    rep_w6 = patch_opt_wave6_fused_step(opt_ca2, zclip=zc_nat)
+    assert rep_w6.zclip_patched is True
+    unpatch_opt_wave6_fused_step(opt_ca2, zclip=zc_nat)
+
+    # 5. OKLS stack-and-scale must never permute channels-last -> contiguous layouts
+    src_cl = torch.arange(8, dtype=torch.float32, device=dev).reshape(1, 2, 2, 2).contiguous(memory_format=torch.channels_last)
+    dst_c = torch.empty((1, 2, 2, 2), dtype=torch.float32, device=dev)
+    okls_stack_grads_scaled([src_cl], [dst_c], torch.tensor(0.5, device=dev))
+    expected = torch.arange(8, dtype=torch.float32, device=dev).reshape(1, 2, 2, 2) * 0.5
+    assert torch.allclose(dst_c, expected, atol=0.0, rtol=0.0)
+
+
+def test_astra_934_wave6_cadamw_reload_pipelined_and_hexa_swa() -> None:
+    """#934 [P1]/[P2]: Wave-6 CAdamW reload preserves group identity & FP32 moments on BF16, PipelinedHybridOptimizer step_async kwargs, 3D TMA fallback, Hexa SWA reload."""
+    import copy
+    from second_opt.optimizers.common import CautiousAdamW
+    from second_opt.train import HybridOptimizer
+    from second_opt.vos.train_vos import create_vos_optimizer
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import HexaPowerEMASWA
+    from gb300_speedup_lab.opt_ema.opt_wave6_fused_step import (
+        materialize_poles_tma_bf16,
+        patch_hybrid_overlap_wave6,
+        patch_opt_wave6_fused_step,
+        unpatch_opt_wave6_fused_step,
+    )
+    from gb300_speedup_lab.opt_ema.pipelined_bf16_allgather import PipelinedHybridOptimizer
+
+    dev = torch.device("cpu")
+
+    # 1. Wave-6 CAdamW load_state_dict preserves group identity AND exact FP32 moments on BF16 params
+    p_bf16 = nn.Parameter(torch.ones(4, 4, device=dev, dtype=torch.bfloat16))
+    opt_ca = CautiousAdamW([{"params": [p_bf16], "lr": 0.1}], weight_decay=0.0, cautious=False, cautious_wd=False)
+    parent_group_ref = opt_ca.param_groups[0]
+    patch_opt_wave6_fused_step(opt_ca)
+    p_bf16.grad = torch.full_like(p_bf16, 0.375)
+    opt_ca.step()
+    exact_m = opt_ca.state[p_bf16]["exp_avg"].clone()
+    exact_v = opt_ca.state[p_bf16]["exp_avg_sq"].clone()
+    sd = copy.deepcopy(opt_ca.state_dict())
+    opt_ca.load_state_dict(sd)
+    assert opt_ca.param_groups[0] is parent_group_ref, "load_state_dict replaced param_groups dict identity!"
+    assert opt_ca.state[p_bf16]["exp_avg"].dtype == torch.float32
+    assert torch.equal(opt_ca.state[p_bf16]["exp_avg"], exact_m), "BF16 reload rounded FP32 exp_avg!"
+    assert torch.equal(opt_ca.state[p_bf16]["exp_avg_sq"], exact_v), "BF16 reload rounded FP32 exp_avg_sq!"
+    unpatch_opt_wave6_fused_step(opt_ca)
+
+    # 2. PipelinedHybridOptimizer.step_async accepts ema_progress/ema_prox_gamma/defer_trunk_wait + Wave-6 overlap
+    m = _MiniHybridVOSModel(n_layers=1, d_model=16, d_ff=32).to(dev)
+    part = _partition_mini_model(m)
+    sharding = build_sharding_plan(part.matrix_params, rank=0, world_size=1)
+    hyb = create_vos_optimizer(
+        name="hyb_norokls_normuon_v3",
+        partition=part,
+        sharding=sharding,
+        lr=1e-3,
+        aux_lr=1e-3,
+        weight_decay=0.0,
+        embed_weight_decay=0.0,
+        betas=(0.9, 0.95),
+        eps=1e-8,
+        shard_optimizer=False,
+        kwargs={"use_cudagraph": False, "aux_conv_use_cudagraph": False},
+    )
+    pipe_opt = PipelinedHybridOptimizer(hyb)
+    ema_p = ShardedPowerModelEMA(m, [0.05], update_every=1, swa_tail_fracs=(0.10,), use_triton=False)
+    for p in m.parameters():
+        p.grad = torch.randn_like(p) * 0.01
+    assert patch_hybrid_overlap_wave6(pipe_opt) is True
+    resolve = pipe_opt.step_async(ema=ema_p, ema_step=1, ema_progress=0.95, ema_prox_gamma=0.0, defer_trunk_wait=False)
+    timings = resolve()
+    assert isinstance(timings, dict)
+    assert ema_p.swa_counts["swa_90"] == 1
+
+    # 3. materialize_poles_tma_bf16 accepts 3-D unbatched input & falls back cleanly on oversized tiles
+    P3 = torch.eye(2, dtype=torch.float32).unsqueeze(0)
+    w1 = torch.ones(1, dtype=torch.float32)
+    Q3 = materialize_poles_tma_bf16(P3, w1, 0.0, use_bf16_bmm=False)
+    assert Q3.shape == (2, 2) and torch.allclose(Q3, torch.eye(2))
+    Q4 = materialize_poles_tma_bf16(P3.unsqueeze(0), w1, 0.0, bm=128, bk=128, num_stages=3, use_bf16_bmm=True)
+    assert Q4.shape == (1, 2, 2) and torch.allclose(Q4[0], torch.eye(2))
+
+    # 4. HexaPowerEMASWA load_state_dict preserves swa_start_steps + exact progress-only tail counts
+    m_h = nn.Linear(4, 4, bias=False)
+    hexa = HexaPowerEMASWA(
+        m_h,
+        sigmas=(0.03,),
+        swa_tail_fracs=(0.05, 0.10, 0.15),
+        swa_start_steps={"swa_95": 95, "swa_90": 90, "swa_85": 85},
+    )
+    sd_h = copy.deepcopy(hexa.state_dict())
+    hexa_resumed = HexaPowerEMASWA(
+        m_h,
+        sigmas=(0.03,),
+        swa_tail_fracs=(0.05, 0.10, 0.15),
+    )
+    hexa_resumed.load_state_dict(sd_h)
+    assert hexa_resumed.swa_start_steps == {"swa_95": 95, "swa_90": 90, "swa_85": 85}
+    for s in range(1, 101):
+        hexa_resumed.update(s, progress=(s - 1) / 100.0)
+    assert hexa_resumed.swa_counts == {"swa_95": 5, "swa_90": 10, "swa_85": 15}
+
+
+def test_astra_934_sharded_ema_hyena_cache_bf16_swa_aux_owner_and_stride() -> None:
+    """#934 [P1]/[P2]: HyenaND3D cache invalidation in swap_in, BF16 FP32 shadows, live SWA schedule/eval_keys, dedup sigmas, aux_conv_owner_of, stride refresh, injected comm."""
+    from second_opt.vos.hyena_nd import HyenaND3D
+    from gb300_speedup_lab.opt_ema.pipelined_bf16_allgather import (
+        MockCollectiveAllGather,
+        SplitPhaseShardingPlan,
+    )
+
+    dev = torch.device("cpu")
+
+    # 1. Real CPU HyenaND3D eval filter cache invalidated inside swap_in AND after restore
+    torch.manual_seed(3)
+    hyena = HyenaND3D(d_model=4, l_cache=(2, 4, 4), num_blocks=2, film_mode="none", backend="pytorch").eval()
+    ema_h = ShardedPowerModelEMA(hyena, [0.1], update_every=1, use_triton=False)
+    x_h = torch.randn(1, 32, 4)
+    with torch.no_grad():
+        # Warm filter cache with initial weights
+        _ = hyena(x_h, grid_thw=(2, 4, 4))
+        # Mutate weights & keep shadow at initial weights
+        for p in hyena.parameters():
+            p.add_(0.5)
+        # Warm filter cache with mutated weights
+        _ = hyena(x_h, grid_thw=(2, 4, 4))
+        with ema_h.swap_in(0.1):
+            y_swap = hyena(x_h, grid_thw=(2, 4, 4))
+            hyena.clear_eval_filter_cache()
+            y_swap_fresh = hyena(x_h, grid_thw=(2, 4, 4))
+            assert (y_swap - y_swap_fresh).abs().max().item() < 1e-6
+        y_restored = hyena(x_h, grid_thw=(2, 4, 4))
+        hyena.clear_eval_filter_cache()
+        y_restored_fresh = hyena(x_h, grid_thw=(2, 4, 4))
+        assert (y_restored - y_restored_fresh).abs().max().item() < 1e-6
+
+    # 2. BF16 shadow stays FP32 and does NOT freeze under small updates
+    m_bf = nn.Module()
+    m_bf.w = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+    ema_bf = ShardedPowerModelEMA(m_bf, [0.1], update_every=1, use_triton=False)
+    assert ema_bf.shadows[0.1][0].dtype == torch.float32
+    with torch.no_grad():
+        m_bf.w.fill_(1.03125)
+    for st in range(1000, 1100):
+        ema_bf.update(st)
+    assert ema_bf.shadows[0.1][0][0].item() > 1.015, f"BF16 shadow froze at {ema_bf.shadows[0.1][0][0].item()}"
+
+    # 3. Live trainer SWA kwargs, independent cadence, and active eval_keys
+    m_swa = nn.Module()
+    m_swa.w = nn.Parameter(torch.zeros(1))
+    ema_swa = ShardedPowerModelEMA(
+        m_swa, [0.1], update_every=4, swa_start_step=6, swa_update_every=1, use_triton=False
+    )
+    assert ema_swa.eval_keys == [0.1]
+    for st in range(1, 10):
+        with torch.no_grad():
+            m_swa.w.fill_(float(st))
+        ema_swa.update(st)
+    assert ema_swa.eval_keys == [0.1, "swa"]
+    assert abs(ema_swa.swa_shadows["swa"][0].item() - 7.5) < 1e-5
+
+    # 4. Repeated sigmas deduplicated -> identical update to single sigma
+    m_d1, m_d2 = nn.Module(), nn.Module()
+    m_d1.w = nn.Parameter(torch.zeros(2))
+    m_d2.w = nn.Parameter(torch.zeros(2))
+    e1 = ShardedPowerModelEMA(m_d1, [0.1], update_every=1, use_triton=False)
+    e2 = ShardedPowerModelEMA(m_d2, [0.1, 0.1], update_every=1, use_triton=False)
+    assert e2.sigmas == [0.1]
+    with torch.no_grad():
+        m_d1.w.fill_(1.0)
+        m_d2.w.fill_(1.0)
+    e1.update(100)
+    e2.update(100)
+    assert torch.allclose(e1.shadows[0.1][0], e2.shadows[0.1][0], atol=0.0, rtol=0.0)
+
+    # 5. aux_conv_owner_of excluded on remote rank + mock_all_gather_models_fp32 syncs aux_conv_sharding
+    from second_opt.distributed import MatrixParamSpec
+
+    m_r0 = nn.Module()
+    m_r0.mat = nn.Parameter(torch.full((4, 4), 1.0))
+    m_r0.aux = nn.Parameter(torch.full((4, 4), 0.0))
+    m_r1 = nn.Module()
+    m_r1.mat = nn.Parameter(torch.full((4, 4), 2.0))
+    m_r1.aux = nn.Parameter(torch.full((4, 4), 7.0))
+    plan0 = build_sharding_plan([MatrixParamSpec("mat", m_r0.mat, 0, "mlp")], rank=0, world_size=2)
+    plan1 = build_sharding_plan([MatrixParamSpec("mat", m_r1.mat, 0, "mlp")], rank=1, world_size=2)
+    aux_plan0 = build_sharding_plan([MatrixParamSpec("aux", m_r0.aux, 0, "aux_conv")], rank=0, world_size=2)
+    aux_plan1 = build_sharding_plan([MatrixParamSpec("aux", m_r1.aux, 0, "aux_conv")], rank=1, world_size=2)
+    owner_r = aux_plan0.owner_of[id(m_r0.aux)]
+    plan0.aux_conv_owner_of = {id(m_r0.aux): owner_r}
+    plan1.aux_conv_owner_of = {id(m_r1.aux): owner_r}
+    plan0.aux_conv_sharding = aux_plan0
+    plan1.aux_conv_sharding = aux_plan1
+    e_r0 = ShardedPowerModelEMA(m_r0, [0.1], update_every=1, sharding=plan0, shard_ema=True, use_triton=False)
+    e_r1 = ShardedPowerModelEMA(m_r1, [0.1], update_every=1, sharding=plan1, shard_ema=True, use_triton=False)
+    tracked_ids = {0: {id(p) for p in e_r0._local_param_objs}, 1: {id(p) for p in e_r1._local_param_objs}}
+    assert (id(m_r0.aux) in tracked_ids[0]) == (owner_r == 0)
+    assert (id(m_r1.aux) in tracked_ids[1]) == (owner_r == 1)
+    mock_all_gather_models_fp32([(m_r0, plan0), (m_r1, plan1)])
+    expected_aux_val = 0.0 if owner_r == 0 else 7.0
+    assert torch.allclose(m_r0.aux.data, torch.full((4, 4), expected_aux_val))
+    assert torch.allclose(m_r1.aux.data, torch.full((4, 4), expected_aux_val))
+
+    # 6. Same-address transpose view refresh
+    m_tr = nn.Module()
+    m_tr.w = nn.Parameter(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+    ema_tr = ShardedPowerModelEMA(m_tr, [0.1], update_every=1, use_triton=False)
+    m_tr.w.data = m_tr.w.data.T
+    ema_tr.update(1)  # copy step
+    assert torch.equal(ema_tr.shadows[0.1][0], torch.tensor([[1.0, 3.0], [2.0, 4.0]]))
+
+    # 7. Injected SplitPhaseShardingPlan collective runs inside swap_in even when global dist is uninitialized
+    m_s0 = nn.Module()
+    m_s0.w0 = nn.Parameter(torch.full((4, 4), 7.0))
+    m_s0.w1 = nn.Parameter(torch.full((4, 4), 2.0))
+    base_sp0 = build_sharding_plan(
+        [
+            MatrixParamSpec("w0", m_s0.w0, 0, "mlp"),
+            MatrixParamSpec("w1", m_s0.w1, 1, "attn"),
+        ],
+        rank=0,
+        world_size=2,
+    )
+    remote_w1_val = 8.0
+    calls: list[int] = []
+
+    def _single_rank_injected_ag(recv_buf: torch.Tensor, send_buf: torch.Tensor, group: Any, async_op: bool) -> Any:
+        calls.append(1)
+        chunk = send_buf.numel()
+        recv_buf[0:chunk].copy_(send_buf)
+        recv_buf[chunk : 2 * chunk].fill_(remote_w1_val)
+
+        class _Done:
+            def wait(self) -> None:
+                pass
+
+        return _Done()
+
+    sp0 = SplitPhaseShardingPlan(base_sp0, all_gather_op=_single_rank_injected_ag)
+    ema_s0 = ShardedPowerModelEMA(m_s0, [0.1], update_every=1, sharding=sp0, shard_ema=True, use_triton=False)
+    with ema_s0.swap_in(0.1):
+        assert len(calls) >= 1, "Injected SplitPhaseShardingPlan collective was skipped!"
+        assert abs(float(m_s0.w0.data[0, 0].item()) - 7.0) < 1e-5
+        assert abs(float(m_s0.w1.data[0, 0].item()) - 8.0) < 1e-5
+    # Training weights restored after exiting swap_in
+    assert abs(float(m_s0.w1.data[0, 0].item()) - 2.0) < 1e-5
+
+
+def test_astra_988_p1_pipelined_ema_hexa_aux_hyena_rollback_and_hook_clone() -> None:
+    """Astra #988 [P1] #2-#6 + [P2] regression suite across `opt_ema/`."""
+    from second_opt.optimizers import CompositeMatrixOptimizer
+    from second_opt.vos.hyena_nd import HyenaND3D
+    from second_opt.vos.ema_clip import FusedGPUZClip as NativeFusedGPUZClip
+
+    from gb300_speedup_lab.opt_ema.ddp_bf16_zclip_hook import (
+        patch_zclip_with_ddp_hook,
+        unpatch_zclip_with_ddp_hook,
+    )
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import HexaPowerEMASWA
+    from gb300_speedup_lab.opt_ema.pipelined_bf16_allgather import (
+        PipelinedHybridOptimizer,
+        SplitPhaseShardingPlan,
+    )
+
+    # 1. #988 [P1] #2: PipelinedHybridOptimizer must NOT run early EMA if EMA tracks any remote param
+    w_mlp = nn.Parameter(torch.full((4, 4), 1.0))
+    w_attn = nn.Parameter(torch.full((4, 4), 1.0))
+    base_sp = build_sharding_plan(
+        [
+            MatrixParamSpec("mlp.w1", w_mlp, 0, "mlp"),
+            MatrixParamSpec("attn.wq", w_attn, 1, "attn"),
+        ],
+        rank=0,
+        world_size=2,
+    )
+
+    def _ag_fill_remote(recv_buf: torch.Tensor, send_buf: torch.Tensor, group: Any, async_op: bool) -> Any:
+        chunk = send_buf.numel()
+        recv_buf[0:chunk].copy_(send_buf)
+        recv_buf[chunk : 2 * chunk].fill_(9.0)
+
+        class _Done:
+            def wait(self) -> None:
+                pass
+
+        return _Done()
+
+    split_sp = SplitPhaseShardingPlan(
+        base_sp,
+        route_fn=lambda sp: sp.role == "mlp",
+        all_gather_op=_ag_fill_remote,
+    )
+
+    class _NoopOpt(torch.optim.Optimizer):
+        def __init__(self, params: list[nn.Parameter]) -> None:
+            super().__init__(params, {"lr": 1e-3})
+
+        def step(self, closure: Any = None) -> dict[str, float]:
+            return {}
+
+    mlp_sub = _NoopOpt([w_mlp])
+    attn_sub = _NoopOpt([w_attn])
+    comp = CompositeMatrixOptimizer(
+        [mlp_sub, attn_sub],
+        mlp_opt=mlp_sub,
+        attn_opt=attn_sub,
+        route_fn=lambda sp: sp.role == "mlp",
+    )
+    part = ParameterPartition(
+        matrix_params=[
+            MatrixParamSpec("mlp.w1", w_mlp, 0, "mlp"),
+            MatrixParamSpec("attn.wq", w_attn, 1, "attn"),
+        ],
+        embedding_params=[],
+        norm_params=[],
+    )
+    from second_opt.train import HybridOptimizer
+
+    base_hyb = HybridOptimizer(
+        comp,
+        None,
+        part,
+        sharding=base_sp,
+        shard_optimizer=True,
+    )
+    pipe_opt = PipelinedHybridOptimizer(
+        base_hyb,
+        split_sp,
+        comm_dtype=torch.float32,
+        fuse_apply_to_sendbuf=False,
+    )
+
+    seen_remote_vals: list[float] = []
+
+    class _MismatchedShardedEMA:
+        is_sharded = True
+        sharding = None  # mismatched!
+        _local_param_objs = [w_mlp, w_attn]  # tracks remote w_attn!
+
+        def update(self, step: int, progress: float | None = None) -> None:
+            seen_remote_vals.append(float(w_attn.data[0, 0].item()))
+
+    class _StrictLocalEMA:
+        is_sharded = True
+        sharding = split_sp
+        _local_param_objs = [w_mlp]
+
+    bad_ema = _MismatchedShardedEMA()
+    assert pipe_opt._ema_safe_for_early_overlap(bad_ema) is False
+    assert pipe_opt._ema_safe_for_early_overlap(_StrictLocalEMA()) is True
+
+    # Split-phase path: EMA must run AFTER attn_handle.wait() unpacks remote w_attn = 9.0
+    w_attn.data.fill_(1.0)
+    pipe_opt.step_async(ema=bad_ema, ema_step=1)()
+    assert seen_remote_vals[-1] == 9.0, f"Split-phase ran early EMA before remote unpack: {seen_remote_vals}"
+
+    # defer_trunk_wait=True fallback path: must also wait for unpack before invoking EMA
+    w_attn.data.fill_(1.0)
+    pipe_opt.step_async(ema=bad_ema, ema_step=2, defer_trunk_wait=True)()
+    assert seen_remote_vals[-1] == 9.0, f"Deferred path ran early EMA before remote unpack: {seen_remote_vals}"
+
+    # 2. #988 [P1] #3: HexaPowerEMASWA excludes remotely-owned aux_conv_sharding AND reconstructs it
+    m_aux = nn.Module()
+    m_aux.w_trunk_l = nn.Parameter(torch.full((4, 4), 2.0))
+    m_aux.w_trunk_r = nn.Parameter(torch.full((4, 4), 3.0))
+    m_aux.w_aux_l = nn.Parameter(torch.full((4, 4), 4.0))
+    m_aux.w_aux_r = nn.Parameter(torch.full((4, 4), 5.0))
+    sp_trunk = build_sharding_plan(
+        [
+            MatrixParamSpec("w_trunk_l", m_aux.w_trunk_l, 0, "mlp"),
+            MatrixParamSpec("w_trunk_r", m_aux.w_trunk_r, 1, "attn"),
+        ],
+        rank=0,
+        world_size=2,
+    )
+    sp_aux = build_sharding_plan(
+        [
+            MatrixParamSpec("w_aux_l", m_aux.w_aux_l, 0, "aux_conv"),
+            MatrixParamSpec("w_aux_r", m_aux.w_aux_r, 1, "aux_conv"),
+        ],
+        rank=0,
+        world_size=2,
+    )
+    sp_trunk.aux_conv_sharding = sp_aux  # type: ignore[attr-defined]
+    sp_trunk.aux_conv_owner_of = dict(sp_aux.owner_of)  # type: ignore[attr-defined]
+
+    ag_calls: list[int] = []
+
+    def _hexa_ag(recv_buf: torch.Tensor, send_buf: torch.Tensor) -> None:
+        ag_calls.append(1)
+        chunk = send_buf.numel()
+        recv_buf[0:chunk].copy_(send_buf)
+        # First call is trunk (fill 5.5), second call is aux_conv_sharding (fill 8.5)
+        recv_buf[chunk : 2 * chunk].fill_(5.5 if len(ag_calls) == 1 else 8.5)
+
+    hexa_aux = HexaPowerEMASWA(
+        m_aux,
+        sigmas=(0.03, 0.03, 0.06),  # #988 [P2]: duplicate sigma deduplication
+        swa_tail_fracs=(),
+        update_every=1,
+        sharding=sp_trunk,
+        shard_ema=True,
+        all_gather_fn=_hexa_ag,
+    )
+    assert hexa_aux.sigmas == [0.03, 0.06], f"Duplicate sigmas not deduplicated: {hexa_aux.sigmas}"
+    local_ids = {id(p) for p in hexa_aux._local_param_objs}
+    assert id(m_aux.w_trunk_l) in local_ids and id(m_aux.w_aux_l) in local_ids
+    assert id(m_aux.w_trunk_r) not in local_ids and id(m_aux.w_aux_r) not in local_ids
+    with hexa_aux.eval_context(0.03):
+        assert len(ag_calls) == 2
+        assert abs(float(m_aux.w_trunk_r.data[0, 0].item()) - 5.5) < 1e-5
+        assert abs(float(m_aux.w_aux_r.data[0, 0].item()) - 8.5) < 1e-5
+    assert abs(float(m_aux.w_trunk_r.data[0, 0].item()) - 3.0) < 1e-5
+    assert abs(float(m_aux.w_aux_r.data[0, 0].item()) - 5.0) < 1e-5
+
+    # 3. #988 [P1] #4: HexaPowerEMASWA.swap_in invalidates child HyenaND3D eval filter caches
+    torch.manual_seed(988)
+    hyena_child = HyenaND3D(d_model=4, l_cache=(2, 4, 4), num_blocks=2, film_mode="none", backend="pytorch").eval()
+    hyena_mod = nn.Sequential(hyena_child).eval()
+    x_hy = torch.randn(1, 32, 4)
+    hexa_hy = HexaPowerEMASWA(hyena_mod, sigmas=(0.03,), swa_tail_fracs=(), update_every=1)
+    with torch.no_grad():
+        _ = hyena_child(x_hy, grid_thw=(2, 4, 4))  # prime eval filter cache on initial weights
+        # Mutate weights, clear cache once to establish true live output & prime mutated cache
+        for p in hyena_mod.parameters():
+            p.add_(0.5)
+        hyena_child.clear_eval_filter_cache()
+        y_live_cached = hyena_child(x_hy, grid_thw=(2, 4, 4)).clone()
+        with hexa_hy.eval_context(0.03):
+            y_swapped = hyena_child(x_hy, grid_thw=(2, 4, 4)).clone()
+            hyena_child.clear_eval_filter_cache()
+            y_swapped_fresh = hyena_child(x_hy, grid_thw=(2, 4, 4)).clone()
+            assert float((y_swapped - y_swapped_fresh).abs().max().item()) < 1e-5
+        y_restored = hyena_child(x_hy, grid_thw=(2, 4, 4)).clone()
+        hyena_child.clear_eval_filter_cache()
+        y_restored_fresh = hyena_child(x_hy, grid_thw=(2, 4, 4)).clone()
+        assert float((y_restored - y_restored_fresh).abs().max().item()) < 1e-5
+        assert float((y_restored - y_live_cached).abs().max().item()) < 1e-5
+
+    # 4. #988 [P1] #5: Failed HexaPowerEMASWA.swap_in / swap_in_blend rolls back live weights & _backup
+    m_rb = nn.Module()
+    m_rb.w0 = nn.Parameter(torch.full((4, 4), 1.0))
+    m_rb.w1 = nn.Parameter(torch.full((4, 4), 1.0))
+    sp_rb = build_sharding_plan(
+        [MatrixParamSpec("w0", m_rb.w0, 0, "mlp"), MatrixParamSpec("w1", m_rb.w1, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+
+    def _boom_ag(recv_buf: torch.Tensor, send_buf: torch.Tensor) -> None:
+        raise RuntimeError("injected comm failure")
+
+    hexa_rb = HexaPowerEMASWA(
+        m_rb,
+        sigmas=(0.03, 0.06),
+        swa_tail_fracs=(),
+        update_every=1,
+        sharding=sp_rb,
+        shard_ema=True,
+        all_gather_fn=_boom_ag,
+    )
+    with torch.no_grad():
+        m_rb.w0.fill_(7.0)
+        m_rb.w1.fill_(7.0)
+    with pytest.raises(RuntimeError, match="injected comm failure"):
+        hexa_rb.swap_in(0.03)
+    assert hexa_rb._backup is None
+    assert abs(float(m_rb.w0.data[0, 0].item()) - 7.0) < 1e-6
+    with pytest.raises(RuntimeError, match="injected comm failure"):
+        hexa_rb.swap_in_blend(0.03, 0.06, alpha=0.5)
+    assert hexa_rb._backup is None
+    assert abs(float(m_rb.w0.data[0, 0].item()) - 7.0) < 1e-6
+
+    # 5. #988 [P2]: Same-address transpose refreshes view & load_state_dict preserves checkpoint-only SWA slots
+    m_tr = nn.Module()
+    m_tr.w = nn.Parameter(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+    hexa_tr = HexaPowerEMASWA(m_tr, sigmas=(0.03,), swa_tail_fracs=(0.05,), update_every=1)
+    m_tr.w.data = m_tr.w.data.T
+    hexa_tr.update(1)
+    assert torch.equal(hexa_tr.shadows[0.03][0], torch.tensor([[1.0, 3.0], [2.0, 4.0]]))
+
+    hexa_src = HexaPowerEMASWA(
+        m_tr, sigmas=(0.03,), swa_tail_fracs=(0.10,), update_every=1, swa_update_every=1
+    )
+    hexa_src.update(95, progress=0.95)
+    sd_src = hexa_src.state_dict()
+    hexa_dst = HexaPowerEMASWA(m_tr, sigmas=(0.03,), swa_tail_fracs=(), update_every=1)
+    hexa_dst.load_state_dict(sd_src)
+    assert "swa_90" in hexa_dst.swa_keys and hexa_dst.swa_counts["swa_90"] == 1
+    assert hexa_dst.swa_shadows["swa_90"] is not None
+
+    # 6. #988 [P1] #6 + [P2]: patch_zclip_with_ddp_hook clones native delegated norms, accepts hs=, handles foreign hs
+    from second_opt.vos.ema_clip import DDPBF16ZClipHookState as NativeHookState
+
+    p_z = nn.Parameter(torch.ones(4))
+    native_zc = NativeFusedGPUZClip(torch.device("cpu"), guard_nonfinite=True, apply_scale=False, use_triton=False)
+    native_hs = NativeHookState(process_group=None, zclip=native_zc, expected_trainable_numel=4)
+    patch_zclip_with_ddp_hook(native_zc, None)
+
+    p_z.grad = torch.tensor([float("nan"), 1.0, 1.0, 1.0])
+    n_nan, s_nan = native_zc.finalize_from_hook_accum([p_z], hook_state=native_hs)
+    assert n_nan.data_ptr() != native_zc._total_norm_buf.data_ptr()
+    assert bool(torch.isnan(n_nan).item()) and float(s_nan.item()) == 0.0
+
+    p_z.grad = torch.tensor([3.0, 4.0, 0.0, 0.0])
+    n_fin, _ = native_zc.finalize_from_hook_accum([p_z], hs=native_hs)
+    assert abs(float(n_fin.item()) - 5.0) < 1e-5
+    assert bool(torch.isnan(n_nan).item()), "Deferred earlier NaN norm was overwritten by later finite step!"
+    unpatch_zclip_with_ddp_hook(native_zc)
+
+    # Foreign non-native hook state on lab FusedGPUZClip must scan gradients cleanly instead of AttributeError
+    lab_zc = FusedGPUZClip(torch.device("cpu"), guard_nonfinite=True, apply_scale=False, use_triton=False)
+    patch_zclip_with_ddp_hook(lab_zc, None)
+
+    class _ForeignHookState:
+        pass
+
+    foreign_hs = _ForeignHookState()
+    p_z.grad = torch.tensor([3.0, 4.0, 0.0, 0.0])
+    n_for, _ = lab_zc.finalize_from_hook_accum([p_z], hook_state=foreign_hs)
+    assert abs(float(n_for.item()) - 5.0) < 1e-5
+    assert n_for.data_ptr() != lab_zc._total_norm_buf.data_ptr()
+    unpatch_zclip_with_ddp_hook(lab_zc)
+
+    # Also test native hook state delegation on a native FusedGPUZClip with custom finalize_from_hook_accum
+    native_zc2 = NativeFusedGPUZClip(torch.device("cpu"), guard_nonfinite=True, apply_scale=False, use_triton=False)
+
+    def _mock_native_fin(params: Any, hs: Any, *, allow_hook: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+        return native_zc2.compute_clip_scale(params)
+
+    class _MutableNativeHSStub:
+        fallback_required = True
+        buckets_accumulated = 0
+        accum_numel = 0
+        expected_trainable_numel = 4
+        _dirty_gpu_accum = False
+
+    native_zc2.finalize_from_hook_accum = _mock_native_fin  # type: ignore[method-assign]
+    patch_zclip_with_ddp_hook(native_zc2, None)
+    p_z.grad = torch.tensor([float("nan"), 1.0, 1.0, 1.0])
+    n_a, _ = native_zc2.finalize_from_hook_accum([p_z], hook_state=_MutableNativeHSStub())
+    p_z.grad = torch.tensor([3.0, 4.0, 0.0, 0.0])
+    n_b, _ = native_zc2.finalize_from_hook_accum([p_z], hs=_MutableNativeHSStub())
+    assert abs(float(n_b.item()) - 5.0) < 1e-5
+    assert bool(torch.isnan(n_a).item()), "Native delegated finalize_from_hook_accum aliased _total_norm_buf!"
+    unpatch_zclip_with_ddp_hook(native_zc2)
+
+
+def test_astra_1054_p1_p2_opt_ema_regressions() -> None:
+    """Astra #1054 [P1] #1,#2,#3,#5 + [P2] regression suite across `opt_ema/`."""
+    from second_opt.optimizers import CompositeMatrixOptimizer
+    from second_opt.optimizers.common import CautiousAdamW
+    from second_opt.train import HybridOptimizer
+    from second_opt.vos.ema_clip import FusedGPUZClip as NativeFusedGPUZClip
+
+    from gb300_speedup_lab.opt_ema.ddp_bf16_zclip_hook import (
+        _next_norm_snapshot,
+        patch_zclip_with_ddp_hook,
+        unpatch_zclip_with_ddp_hook,
+    )
+    from gb300_speedup_lab.opt_ema.opt_wave2 import LateTailSWA
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import HexaPowerEMASWA
+    from gb300_speedup_lab.opt_ema.opt_wave6_fused_step import (
+        materialize_poles_tma_bf16,
+        patch_fast_rings_and_cadamw_wave6,
+    )
+    from gb300_speedup_lab.opt_ema.pipelined_bf16_allgather import (
+        PipelinedHybridOptimizer,
+        SplitPhaseShardingPlan,
+    )
+
+    # 1. #1054 [P1] #1 + #1088 [P1] #1 & [P2]: Non-vacuous Wave-6 CautiousAdamW guard on REAL native-shaped
+    #    `_fast_group_cache[0]` + valid `_wave6_cadamw_plan_sig`, for BOTH direct `g.T` AND `closure`-installed `g.T`!
+    for use_closure in (False, True):
+        p_ca = nn.Parameter(torch.zeros(2, 2))
+        ca = CautiousAdamW([p_ca], lr=1e-2, betas=(0.0, 0.999), weight_decay=0.0, cautious=False, cautious_wd=False, use_triton=False)
+        patch_fast_rings_and_cadamw_wave6(ca)
+        g_base = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        p_ca.grad = g_base
+        ca.step()  # initializes state[p_ca]
+        st_ca = ca.state[p_ca]
+        # Seed a real native-shaped `_fast_group_cache[0]` (as populated on CUDA) and record valid saved sig!
+        ca._fast_group_cache[0] = {
+            "kind": "plain",
+            "device": p_ca.device,
+            "n_params": 1,
+            "p_data": [p_ca.data],
+            "ms": [st_ca["exp_avg"]],
+            "vs": [st_ca["exp_avg_sq"]],
+            "states": [st_ca],
+            "p_ptrs": (p_ca.data_ptr(),),
+            "g_ptrs": (g_base.data_ptr(),),
+        }
+        ca._wave6_cadamw_plan_sig = None  # force build on clean step
+        # Re-step with contiguous g_base so `_wave6_cadamw_plan_sig` is legitimately captured!
+        p_ca.grad = g_base
+        ca.step()
+        ca._fast_group_cache[0] = {
+            "kind": "plain",
+            "device": p_ca.device,
+            "n_params": 1,
+            "p_data": [p_ca.data],
+            "ms": [st_ca["exp_avg"]],
+            "vs": [st_ca["exp_avg_sq"]],
+            "states": [st_ca],
+            "p_ptrs": (p_ca.data_ptr(),),
+            "g_ptrs": (g_base.data_ptr(),),
+        }
+        # Capture valid 4-tuple `_wave6_cadamw_plan_sig` matching `_build_cadamw_sig`
+        _m_ca = st_ca["exp_avg"]
+        _v_ca = st_ca["exp_avg_sq"]
+        ca._wave6_cadamw_plan_sig = (
+            1,
+            ((p_ca,),),
+            (p_ca,),
+            (
+                (
+                    p_ca,
+                    p_ca.shape,
+                    p_ca.stride(),
+                    p_ca.dtype,
+                    st_ca,
+                    _m_ca,
+                    _v_ca,
+                    (_m_ca.data_ptr(), _m_ca.shape, _m_ca.stride(), _m_ca.dtype),
+                    (_v_ca.data_ptr(), _v_ca.shape, _v_ca.stride(), _v_ca.dtype),
+                ),
+            ),
+        )
+        # Positive non-vacuity check: contiguous g_base MUST keep the seeded `_fast_group_cache[0]` alive!
+        p_ca.grad = g_base
+        ca.step()
+        assert 0 in ca._fast_group_cache, "Valid sig falsely invalidated clean contiguous step!"
+        # Negative check: transposed view at EXACT SAME data_ptr (direct OR via closure) MUST invalidate!
+        if use_closure:
+            p_ca.grad = g_base  # contiguous BEFORE closure!
+            ca.step(closure=lambda: (setattr(p_ca, "grad", g_base.T), None)[1])
+        else:
+            p_ca.grad = g_base.T
+            assert p_ca.grad.data_ptr() == g_base.data_ptr()
+            ca.step()
+        assert len(ca._fast_group_cache) == 0, f"Cache was NOT invalidated (use_closure={use_closure})!"
+        assert torch.allclose(ca.state[p_ca]["exp_avg"], torch.tensor([[1.0, 3.0], [2.0, 4.0]])), (
+            f"Wrong exp_avg (use_closure={use_closure}): {ca.state[p_ca]['exp_avg']}"
+        )
+
+    # 2. #1054 [P1] #2 + [P2]: Legacy pre-fix sharded Hexa checkpoint migration + destination-only SWA schedule preserved
+    m_leg = nn.Module()
+    m_leg.w_trunk_l = nn.Parameter(torch.full((2, 2), 1.0))
+    m_leg.w_trunk_r = nn.Parameter(torch.full((2, 2), 1.0))
+    m_leg.w_aux_r = nn.Parameter(torch.full((2, 2), 1.0))
+    m_leg.w_repl = nn.Parameter(torch.full((2, 2), 1.0))
+    sp_t = build_sharding_plan(
+        [MatrixParamSpec("w_trunk_l", m_leg.w_trunk_l, 0, "mlp"), MatrixParamSpec("w_trunk_r", m_leg.w_trunk_r, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+    from second_opt.distributed import ShardingPlan
+
+    spec_aux_r = MatrixParamSpec("w_aux_r", m_leg.w_aux_r, 1, "aux_conv")
+    sp_a = ShardingPlan(
+        rank=0,
+        world_size=2,
+        specs_by_rank=[[], [spec_aux_r]],
+        owner_of={id(m_leg.w_aux_r): 1},
+    )
+    sp_t.aux_conv_sharding = sp_a  # type: ignore[attr-defined]
+    sp_t.aux_conv_owner_of = dict(sp_a.owner_of)  # type: ignore[attr-defined]
+
+    hexa_new = HexaPowerEMASWA(
+        m_leg,
+        sigmas=(0.03,),
+        swa_tail_fracs=(0.05, 0.10),  # swa_95 + swa_90
+        update_every=1,
+        sharding=sp_t,
+        shard_ema=True,
+    )
+    assert len(hexa_new._local_indices) == 2 and len(hexa_new._legacy_trunk_only_indices) == 3
+    # Pre-fix rank-0 checkpoint saved 3 tensors: [w_trunk_l=10, w_aux_r=20, w_repl=30] (no local_indices)
+    legacy_ckpt = {
+        "sigmas": [0.03],
+        "update_every": 1,
+        "swa_update_every": 1,
+        "swa_keys": ["swa_90"],
+        "swa_start_fracs": {"swa_90": 0.90},
+        "swa_start_steps": {"swa_90": 900},
+        "swa_counts": {"swa_90": 5},
+        "swa_started": {"swa_90": True},
+        "is_sharded": True,
+        "total_updates": 42,
+        "shadows": {0.03: [torch.full((2, 2), 10.0), torch.full((2, 2), 20.0), torch.full((2, 2), 30.0)]},
+        "swa_shadows": {"swa_90": [torch.full((2, 2), 10.0), torch.full((2, 2), 20.0), torch.full((2, 2), 30.0)]},
+    }
+    hexa_new.load_state_dict(legacy_ckpt)
+    # Must recover [10.0, 30.0] (NOT skip EMA, NOT misassign 20.0 to w_repl!)
+    assert abs(float(hexa_new.shadows[0.03][0][0, 0].item()) - 10.0) < 1e-6
+    assert abs(float(hexa_new.shadows[0.03][1][0, 0].item()) - 30.0) < 1e-6
+    assert hexa_new.swa_shadows["swa_90"] is not None
+    assert abs(float(hexa_new.swa_shadows["swa_90"][0][0, 0].item()) - 10.0) < 1e-6
+    assert abs(float(hexa_new.swa_shadows["swa_90"][1][0, 0].item()) - 30.0) < 1e-6
+    # Destination-only SWA slot (`swa_95`) schedule must NOT be wiped!
+    assert "swa_95" in hexa_new.swa_start_fracs and abs(hexa_new.swa_start_fracs["swa_95"] - 0.95) < 1e-6
+
+    # 3. #1054 [P1] #3 + [P2]: LateTailSWA / opaque EMA without `_local_param_objs` checked strictly; no double-update on internal TypeError
+    w_m = nn.Parameter(torch.full((4, 4), 1.0))
+    w_a = nn.Parameter(torch.full((4, 4), 1.0))
+    sp_base2 = build_sharding_plan(
+        [MatrixParamSpec("mlp.w", w_m, 0, "mlp"), MatrixParamSpec("attn.w", w_a, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+
+    def _ag_noop(recv_buf: torch.Tensor, send_buf: torch.Tensor, group: Any, async_op: bool) -> Any:
+        c = send_buf.numel()
+        recv_buf[:c].copy_(send_buf)
+        recv_buf[c : 2 * c].fill_(9.0)
+
+        class _D:
+            def wait(self) -> None:
+                pass
+
+        return _D()
+
+    sp_split2 = SplitPhaseShardingPlan(sp_base2, route_fn=lambda s: s.role == "mlp", all_gather_op=_ag_noop)
+
+    class _NoopOpt2(torch.optim.Optimizer):
+        def __init__(self, ps: list[nn.Parameter]) -> None:
+            super().__init__(ps, {"lr": 1e-3})
+
+        def step(self, closure: Any = None) -> dict[str, float]:
+            return {}
+
+    m_sub, a_sub = _NoopOpt2([w_m]), _NoopOpt2([w_a])
+    comp2 = CompositeMatrixOptimizer([m_sub, a_sub], mlp_opt=m_sub, attn_opt=a_sub, route_fn=lambda s: s.role == "mlp")
+    part2 = ParameterPartition(
+        matrix_params=[MatrixParamSpec("mlp.w", w_m, 0, "mlp"), MatrixParamSpec("attn.w", w_a, 1, "attn")],
+        embedding_params=[],
+        norm_params=[],
+    )
+    pipe2 = PipelinedHybridOptimizer(
+        HybridOptimizer(comp2, None, part2, sharding=sp_base2, shard_optimizer=True),
+        sp_split2,
+        comm_dtype=torch.float32,
+        fuse_apply_to_sendbuf=False,
+    )
+
+    class _OpaqueEMA:
+        is_sharded = True
+        sharding = sp_split2  # matches plan identity, but exposes NO param list!
+
+    class _TrackedRemoteEMA:
+        is_sharded = True
+        sharding = sp_split2
+        _tracked_params = [w_m, w_a]  # includes remote w_a!
+
+    assert pipe2._ema_safe_for_early_overlap(_OpaqueEMA()) is False
+    assert pipe2._ema_safe_for_early_overlap(_TrackedRemoteEMA()) is False
+
+    # Internal TypeError inside ema.update(..., progress=...) must propagate (NOT double-update!)
+    call_cnt = [0]
+
+    class _BoomTypeErrEMA:
+        is_sharded = False
+
+        def update(self, step: int, progress: float | None = None) -> None:
+            call_cnt[0] += 1
+            raise TypeError("internal bug")
+
+    with pytest.raises(TypeError, match="internal bug"):
+        pipe2.step_async(ema=_BoomTypeErrEMA(), ema_step=1, ema_progress=0.5)()
+    assert call_cnt[0] == 1, f"EMA was double-updated on internal TypeError: calls={call_cnt[0]}"
+
+    # 4. #1054 [P1] #5: Failed LateTailSWA.swap_in rolls back live weights & guards nested swap_in
+    m_lt = nn.Module()
+    m_lt.w0 = nn.Parameter(torch.full((4, 4), 2.0))
+    m_lt.w1 = nn.Parameter(torch.full((4, 4), 2.0))
+    sp_lt = build_sharding_plan(
+        [MatrixParamSpec("w0", m_lt.w0, 0, "mlp"), MatrixParamSpec("w1", m_lt.w1, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+
+    def _boom_sync(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("injected swa sync failure")
+
+    sp_lt.sync_parameters = _boom_sync  # type: ignore[method-assign]
+    lt_swa = LateTailSWA(m_lt, start_step=1, dtype=torch.float32, sharding=sp_lt, shard_swa=True)
+    lt_swa.update(1)  # shadow w0 = 2.0
+    with torch.no_grad():
+        m_lt.w0.fill_(7.0)
+        m_lt.w1.fill_(7.0)
+    with pytest.raises(RuntimeError, match="injected swa sync failure"):
+        lt_swa.swap_in(sync_all_gather=True)
+    assert lt_swa._swapped_in is False and lt_swa._backup is None
+    assert abs(float(m_lt.w0.data[0, 0].item()) - 7.0) < 1e-6, "LateTailSWA left shadow weight 2.0 after failed swap_in!"
+    # Nested swap_in must raise RuntimeError rather than silently succeeding
+    assert lt_swa.swap_in(sync_all_gather=False) is True
+    with pytest.raises(RuntimeError, match="already swapped in"):
+        lt_swa.swap_in(sync_all_gather=False)
+    lt_swa.swap_out()
+    assert abs(float(m_lt.w0.data[0, 0].item()) - 7.0) < 1e-6
+
+    # 5. #1054 [P2]: 256-slot norm ring NEVER aliases held snapshots even after 300 calls; foreign hook state w/ partial attrs
+    zc_ring = FusedGPUZClip(torch.device("cpu"), apply_scale=False, use_triton=False)
+    held = []
+    for i in range(300):
+        t = _next_norm_snapshot(zc_ring)
+        t.fill_(float("nan") if i == 0 else float(i))
+        held.append(t)
+    assert bool(torch.isnan(held[0]).item()), "Norm snapshot ring aliased held s0 after >256 calls!"
+    assert float(held[256].item()) == 256.0 and held[0].data_ptr() != held[256].data_ptr()
+
+    # Foreign hook state that has fallback_required & buckets_accumulated but lacks _dirty_gpu_accum
+    class _PartialForeignHS:
+        fallback_required = True
+        buckets_accumulated = 0
+
+    p_f = nn.Parameter(torch.ones(4))
+    p_f.grad = torch.tensor([3.0, 4.0, 0.0, 0.0])
+    nzc_f = NativeFusedGPUZClip(torch.device("cpu"), apply_scale=False, use_triton=False)
+    patch_zclip_with_ddp_hook(nzc_f, None)
+    nf, _ = nzc_f.finalize_from_hook_accum([p_f], hook_state=_PartialForeignHS())
+    assert abs(float(nf.item()) - 5.0) < 1e-5
+    unpatch_zclip_with_ddp_hook(nzc_f)
+
+    # 6. #1054 [P2]: Same-storage reshape in BOTH HexaPowerEMASWA & ShardedPowerModelEMA; materialize_poles out_dtype check
+    m_rs = nn.Module()
+    m_rs.w = nn.Parameter(torch.arange(4, dtype=torch.float32).view(2, 2))
+    sh_rs = ShardedPowerModelEMA(m_rs, [0.1], update_every=1, use_triton=False)
+    hx_rs = HexaPowerEMASWA(m_rs, sigmas=(0.03,), swa_tail_fracs=(), update_every=1)
+    m_rs.w.data = m_rs.w.data.view(4)  # same data_ptr, different shape!
+    sh_rs.update(2)
+    hx_rs.update(2)
+    assert sh_rs.shadows[0.1][0].shape == (4,) and hx_rs.shadows[0.03][0].shape == (4,)
+
+    with pytest.raises(ValueError, match="Expected out dtype"):
+        materialize_poles_tma_bf16(
+            torch.eye(4).view(1, 1, 4, 4),
+            torch.ones(1),
+            0.1,
+            out_dtype=torch.float32,
+            out=torch.empty(1, 4, 4, dtype=torch.bfloat16),
+        )
+
+
+def test_astra_1088_p1_p2_opt_ema_regressions() -> None:
+    """Astra #1088 [P1] #1-#5 + all 8 `opt_ema/` [P2] exact repro regression suite."""
+    from dataclasses import dataclass
+    import types as _types
+
+    from second_opt.distributed import ShardingPlan
+    from second_opt.optimizers import CompositeMatrixOptimizer
+    from second_opt.train import HybridOptimizer
+    from second_opt.vos.ema_clip import FusedGPUZClip as NativeFusedGPUZClip
+
+    from gb300_speedup_lab.opt_ema.ddp_bf16_zclip_hook import (
+        _next_norm_snapshot,
+        patch_zclip_with_ddp_hook,
+        unpatch_zclip_with_ddp_hook,
+    )
+    from gb300_speedup_lab.opt_ema.opt_wave2 import LateTailSWA
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import HexaPowerEMASWA
+    from gb300_speedup_lab.opt_ema.opt_wave6_fused_step import (
+        materialize_poles_tma_bf16,
+        patch_hybrid_overlap_wave6,
+    )
+    from gb300_speedup_lab.opt_ema.pipelined_bf16_allgather import (
+        PipelinedHybridOptimizer,
+        SplitPhaseShardingPlan,
+    )
+
+    # 1. #1088 [P1] #2 + [P2] (a)(b)(c): Authoritative `local_indices`, atomic load_state_dict,
+    #    step-only schedule clearing dst fracs, and reshape sync in state_dict()/load_state_dict()!
+    m_hx = nn.Module()
+    m_hx.w0 = nn.Parameter(torch.full((2, 2), 1.0))
+    m_hx.w1 = nn.Parameter(torch.full((2, 2), 2.0))
+    m_hx.w2 = nn.Parameter(torch.full((2, 2), 3.0))
+    sp_r0 = build_sharding_plan(
+        [MatrixParamSpec("w0", m_hx.w0, 0, "mlp"), MatrixParamSpec("w1", m_hx.w1, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+    sp_r1 = build_sharding_plan(
+        [MatrixParamSpec("w0", m_hx.w0, 0, "mlp"), MatrixParamSpec("w1", m_hx.w1, 1, "attn")],
+        rank=1,
+        world_size=2,
+    )
+    hx_r0 = HexaPowerEMASWA(m_hx, sigmas=(0.03,), swa_tail_fracs=(0.10,), update_every=1, sharding=sp_r0, shard_ema=True)
+    hx_r1 = HexaPowerEMASWA(m_hx, sigmas=(0.03,), swa_tail_fracs=(0.10,), update_every=1, sharding=sp_r1, shard_ema=True)
+    assert hx_r0._local_indices == [0, 2] and hx_r1._local_indices == [1, 2]
+    hx_r0.shadows[0.03][0].fill_(11.0)
+    hx_r0.shadows[0.03][1].fill_(33.0)
+    hx_r0.total_updates = 555
+    hx_r1.shadows[0.03][0].fill_(7.0)
+    hx_r1.shadows[0.03][1].fill_(8.0)
+    hx_r1.total_updates = 12
+
+    # Wrong-rank checkpoint with explicit `local_indices=[0, 2]` MUST raise ValueError AND leave hx_r1 untouched (atomic)!
+    with pytest.raises(ValueError, match="local_indices"):
+        hx_r1.load_state_dict(hx_r0.state_dict())
+    assert hx_r1.total_updates == 12
+    assert float(hx_r1.shadows[0.03][0][0, 0].item()) == 7.0
+    assert float(hx_r1.shadows[0.03][1][0, 0].item()) == 8.0
+
+    # Atomic failure when EMA succeeds but SWA fails later: total_updates & EMA shadows must NOT be partially mutated!
+    bad_swa_sd = hx_r1.state_dict()
+    bad_swa_sd["total_updates"] = 999
+    bad_swa_sd["shadows"][0.03] = [torch.full((2, 2), 44.0), torch.full((2, 2), 55.0)]
+    bad_swa_sd["swa_shadows"]["swa_90"] = [torch.full((9, 9), 1.0), torch.full((2, 2), 1.0)]
+    with pytest.raises(ValueError):
+        hx_r1.load_state_dict(bad_swa_sd)
+    assert hx_r1.total_updates == 12 and float(hx_r1.shadows[0.03][0][0, 0].item()) == 7.0
+
+    # Step-only saved `swa_start_steps` clears destination `swa_start_fracs` so step-only schedule activates cleanly!
+    hx_step_src = HexaPowerEMASWA(m_hx, sigmas=(0.03,), swa_tail_fracs=(), swa_start_steps={"swa_90": 1}, update_every=1)
+    hx_frac_dst = HexaPowerEMASWA(m_hx, sigmas=(0.03,), swa_tail_fracs=(0.10,), update_every=1)
+    assert "swa_90" in hx_frac_dst.swa_start_fracs
+    hx_frac_dst.load_state_dict(hx_step_src.state_dict())
+    assert "swa_90" not in hx_frac_dst.swa_start_fracs and hx_frac_dst.swa_start_steps["swa_90"] == 1
+    hx_frac_dst.update(1, progress=0.05)  # step >= 1 must trigger SWA even though progress=0.05 < 0.90!
+    assert hx_frac_dst.swa_counts["swa_90"] == 1
+
+    # Reshape before state_dict() / load_state_dict() refreshes shadow shapes first!
+    m_sh = nn.Module()
+    m_sh.w = nn.Parameter(torch.arange(4, dtype=torch.float32).view(2, 2))
+    hx_sh = HexaPowerEMASWA(m_sh, sigmas=(0.03,), swa_tail_fracs=(), update_every=1)
+    m_sh.w.data = m_sh.w.data.view(4)
+    sd_sh = hx_sh.state_dict()
+    assert sd_sh["shadows"][0.03][0].shape == (4,)
+    hx_sh.load_state_dict(sd_sh)
+    assert hx_sh.shadows[0.03][0].shape == (4,)
+
+    # 2. #1088 [P1] #3 & #4 + [P2]: Dual-list check (`_local_param_objs` AND `_tracked_params`), wrapped
+    #    `SplitPhaseShardingPlan(base).aux_conv_owner_of`, Wave-6 fallback ownership validation, single-rank
+    #    delegated internal TypeError (1 call only!), AND positional-only `progress`!
+    w_loc = nn.Parameter(torch.full((4, 4), 1.0))
+    w_rem = nn.Parameter(torch.full((4, 4), 1.0))
+    w_aux_rem = nn.Parameter(torch.full((4, 4), 1.0))
+    sp_b = build_sharding_plan(
+        [MatrixParamSpec("mlp.w", w_loc, 0, "mlp"), MatrixParamSpec("attn.w", w_rem, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+    sp_b.aux_conv_owner_of = {id(w_aux_rem): 1}  # type: ignore[attr-defined]
+    sp_w = SplitPhaseShardingPlan(sp_b, route_fn=lambda s: s.role == "mlp")
+    assert sp_w.aux_conv_owner_of == {id(w_aux_rem): 1}
+
+    class _NoopOpt3(torch.optim.Optimizer):
+        def __init__(self, ps: list[nn.Parameter]) -> None:
+            super().__init__(ps, {"lr": 1e-3})
+
+        def step(self, closure: Any = None) -> dict[str, float]:
+            return {}
+
+    m3, a3 = _NoopOpt3([w_loc]), _NoopOpt3([w_rem])
+    comp3 = CompositeMatrixOptimizer([m3, a3], mlp_opt=m3, attn_opt=a3, route_fn=lambda s: s.role == "mlp")
+    part3 = ParameterPartition(
+        matrix_params=[MatrixParamSpec("mlp.w", w_loc, 0, "mlp"), MatrixParamSpec("attn.w", w_rem, 1, "attn")],
+        embedding_params=[],
+        norm_params=[],
+    )
+    pipe3 = PipelinedHybridOptimizer(
+        HybridOptimizer(comp3, None, part3, sharding=sp_b, shard_optimizer=True),
+        sp_w,
+        comm_dtype=torch.float32,
+        fuse_apply_to_sendbuf=False,
+    )
+
+    class _DualListEMA:
+        is_sharded = True
+        _local_param_objs = [w_loc]
+        _tracked_params = [w_loc, w_rem]  # remote w_rem in second list!
+
+    class _WrappedAuxRemoteEMA:
+        is_sharded = True
+        _local_param_objs = [w_loc, w_aux_rem]  # remote aux param via sp_b.aux_conv_owner_of!
+
+    assert pipe3._ema_safe_for_early_overlap(_DualListEMA()) is False
+    assert pipe3._ema_safe_for_early_overlap(_WrappedAuxRemoteEMA()) is False
+
+    # Wave-6 fallback path (`aux_opt is None` / CPU): opaque `is_sharded=True` EMA MUST see synced `w_rem = 9.0`!
+    def _mock_ag_wait(recv_buf: torch.Tensor, send_buf: torch.Tensor, group: Any = None, async_op: bool = False) -> Any:
+        c = send_buf.numel()
+        recv_buf[:c].copy_(send_buf)
+        recv_buf[c : 2 * c].fill_(9.0)
+
+        class _Done:
+            def wait(self) -> None:
+                pass
+
+        return _Done()
+
+    import unittest.mock as _um
+
+    hyb_w6 = HybridOptimizer(comp3, None, part3, sharding=sp_b, shard_optimizer=True)
+    patch_hybrid_overlap_wave6(hyb_w6)
+    seen_rem_val: list[float] = []
+
+    class _OpaqueSawEMA:
+        is_sharded = True
+
+        def update(self, step: int) -> None:
+            seen_rem_val.append(float(w_rem.data[0, 0].item()))
+
+    with _um.patch("torch.distributed.is_initialized", return_value=True), _um.patch(
+        "torch.distributed.all_gather_into_tensor", side_effect=_mock_ag_wait
+    ):
+        w_rem.data.fill_(1.0)
+        hyb_w6.step_async(ema=_OpaqueSawEMA(), ema_step=1)()
+    assert seen_rem_val == [9.0], f"Wave-6 fallback ran opaque EMA before sync unpack: saw {seen_rem_val}"
+
+    # Single-rank delegated EMA: internal TypeError calls once (NOT twice!), and positional-only `progress` works!
+    hyb_1r = HybridOptimizer(comp3, None, part3, sharding=None, shard_optimizer=False)
+    patch_hybrid_overlap_wave6(hyb_1r)
+    pipe_1r = PipelinedHybridOptimizer(
+        HybridOptimizer(comp3, None, part3, sharding=None, shard_optimizer=False),
+        None,
+        comm_dtype=torch.float32,
+        fuse_apply_to_sendbuf=False,
+    )
+    for opt_1r in (hyb_1r, pipe_1r):
+        t_calls = [0]
+
+        class _InternalTE:
+            is_sharded = False
+
+            def update(self, step: int, progress: float | None = None) -> None:
+                t_calls[0] += 1
+                raise TypeError("inner boom")
+
+        with pytest.raises(TypeError, match="inner boom"):
+            opt_1r.step_async(ema=_InternalTE(), ema_step=1, ema_progress=0.4)()
+        assert t_calls[0] == 1
+
+        pos_seen: list[tuple[int, float | None]] = []
+
+        class _PosOnlyEMA:
+            is_sharded = False
+
+            def update(self, step: int, progress: float | None = None, /) -> None:
+                pos_seen.append((step, progress))
+
+        opt_1r.step_async(ema=_PosOnlyEMA(), ema_step=3, ema_progress=0.75)()
+        assert pos_seen == [(3, 0.75)]
+
+    # 3. #1088 [P1] #5 + [P2]: LateTailSWA backs up map-only `aux_conv_owner_of`, rejects un-gatherable plain
+    #    map-only remote aux before mutating weights, AND rolls back on invalidate_eval_filter_cache RuntimeError!
+    m_lt2 = nn.Module()
+    m_lt2.w0 = nn.Parameter(torch.full((4, 4), 2.0))
+    m_lt2.w1 = nn.Parameter(torch.full((4, 4), 2.0))
+    m_lt2.w2 = nn.Parameter(torch.full((4, 4), 2.0))
+    sp_lt2 = build_sharding_plan(
+        [MatrixParamSpec("w0", m_lt2.w0, 0, "mlp"), MatrixParamSpec("w1", m_lt2.w1, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+    sp_lt2.aux_conv_owner_of = {id(m_lt2.w2): 1}  # type: ignore[attr-defined]
+    lt2 = LateTailSWA(m_lt2, start_step=1, dtype=torch.float32, sharding=sp_lt2, shard_swa=True)
+    lt2.update(1)  # shadow w0 = 2.0
+    with torch.no_grad():
+        m_lt2.w0.fill_(5.0)
+        m_lt2.w2.fill_(2.0)
+    # Unpatched plain ShardingPlan with map-only remote aux -> reject BEFORE mutating w0!
+    with pytest.raises(RuntimeError, match="aux_conv_owner_of"):
+        lt2.swap_in(sync_all_gather=True)
+    assert float(m_lt2.w0.data[0, 0].item()) == 5.0 and lt2._swapped_in is False
+
+    # With custom sync_parameters that updates w2=42.0, swap_out MUST restore w2 back to 2.0!
+    sp_lt2.sync_parameters = lambda *a, **kw: m_lt2.w2.data.fill_(42.0)  # type: ignore[method-assign]
+    assert lt2.swap_in(sync_all_gather=True) is True
+    assert float(m_lt2.w2.data[0, 0].item()) == 42.0
+    lt2.swap_out()
+    assert float(m_lt2.w2.data[0, 0].item()) == 2.0
+    assert float(m_lt2.w0.data[0, 0].item()) == 5.0
+
+    # RuntimeError inside invalidate_eval_filter_cache must NOT be swallowed and MUST roll back SWA!
+    with _um.patch("second_opt.vos.hyena_nd.invalidate_eval_filter_cache", side_effect=RuntimeError("cache boom")):
+        with pytest.raises(RuntimeError, match="cache boom"):
+            lt2.swap_in(sync_all_gather=False)
+    assert lt2._swapped_in is False and float(m_lt2.w0.data[0, 0].item()) == 5.0
+
+    # 4. #1088 [P2]: `_next_norm_snapshot` NEVER overwrites `.detach()` / `.view(1)` storage aliases across >256 calls!
+    zc_s = FusedGPUZClip(torch.device("cpu"), apply_scale=False, use_triton=False)
+    s0 = _next_norm_snapshot(zc_s)
+    s0.fill_(float("nan"))
+    kept_det = s0.detach()
+    kept_view = s0.view(1)
+    del s0
+    for i in range(1, 300):
+        _next_norm_snapshot(zc_s).fill_(float(i))
+    assert bool(torch.isnan(kept_det).item()) and bool(torch.isnan(kept_view[0]).item())
+
+    # 5. #1088 [P2]: Prebound instance `finalize_from_hook_accum` + frozen dataclass hook state fall back safely!
+    @dataclass(frozen=True)
+    class _FrozenHS:
+        fallback_required: bool = True
+        buckets_accumulated: int = 0
+        accum_numel: int = 0
+        expected_trainable_numel: int = 4
+        _dirty_gpu_accum: bool = False
+
+    nzc_inst = NativeFusedGPUZClip(torch.device("cpu"), apply_scale=False, use_triton=False)
+    nzc_inst.finalize_from_hook_accum = _types.MethodType(NativeFusedGPUZClip.finalize_from_hook_accum, nzc_inst)  # type: ignore[method-assign]
+    patch_zclip_with_ddp_hook(nzc_inst, None)
+    p_fr = nn.Parameter(torch.ones(4))
+    p_fr.grad = torch.tensor([3.0, 4.0, 0.0, 0.0])
+    nf_fr, _ = nzc_inst.finalize_from_hook_accum([p_fr], hook_state=_FrozenHS())
+    assert abs(float(nf_fr.item()) - 5.0) < 1e-5
+    nf_obj, _ = nzc_inst.finalize_from_hook_accum([p_fr], hook_state=object())
+    assert abs(float(nf_obj.item()) - 5.0) < 1e-5
+    unpatch_zclip_with_ddp_hook(nzc_inst)
+
+    # 6. #1088 [P2]: `ShardedPowerModelEMA` custom `all_gather_fn` callback also invokes on `aux_conv_sharding`!
+    m_ag = nn.Module()
+    m_ag.w_t = nn.Parameter(torch.ones(2, 2))
+    m_ag.w_a = nn.Parameter(torch.ones(2, 2))
+    sp_ag_t = build_sharding_plan([MatrixParamSpec("w_t", m_ag.w_t, 0, "mlp")], rank=0, world_size=2)
+    sp_ag_a = ShardingPlan(rank=0, world_size=2, specs_by_rank=[[], [MatrixParamSpec("w_a", m_ag.w_a, 1, "aux_conv")]], owner_of={id(m_ag.w_a): 1})
+    sp_ag_t.aux_conv_sharding = sp_ag_a  # type: ignore[attr-defined]
+    sp_ag_t.aux_conv_owner_of = dict(sp_ag_a.owner_of)  # type: ignore[attr-defined]
+    ag_seen: list[Any] = []
+    sh_ag = ShardedPowerModelEMA(
+        m_ag, [0.1], update_every=1, sharding=sp_ag_t, shard_ema=True, use_triton=False,
+        all_gather_fn=lambda pl: ag_seen.append(pl),
+    )
+    sh_ag._sync_sharded_params_fp32()
+    assert ag_seen == [sp_ag_t, sp_ag_a], f"Custom all_gather_fn skipped aux_conv_sharding: {ag_seen}"
+
+    # 7. #1088 [P2]: Rank-3 `materialize_poles_tma_bf16` checks `out.dtype != out_dtype` BEFORE rank-3 early return!
+    with pytest.raises(ValueError, match="Expected out dtype"):
+        materialize_poles_tma_bf16(
+            torch.eye(4).view(1, 4, 4),
+            torch.ones(1),
+            0.1,
+            out_dtype=torch.float32,
+            out=torch.empty(4, 4, dtype=torch.bfloat16),
+        )
+
+    # 8. #1112 [P1] + [P2]: Map-only `aux_conv_owner_of` rejected pre-mutation across `SplitPhaseShardingPlan`
+    #    (`LateTailSWA`), `HexaPowerEMASWA`, AND `ShardedPowerModelEMA`; wrong-rank `local_indices` rejected even
+    #    when `sigmas` do not overlap and `swa_shadows` are empty!
+    m_map = nn.Module()
+    m_map.w0 = nn.Parameter(torch.full((4, 4), 2.0))
+    m_map.w1 = nn.Parameter(torch.full((4, 4), 2.0))
+    m_map.w2 = nn.Parameter(torch.full((4, 4), 2.0))
+    sp_m_base = build_sharding_plan(
+        [MatrixParamSpec("w0", m_map.w0, 0, "mlp"), MatrixParamSpec("w1", m_map.w1, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+    sp_m_base.aux_conv_owner_of = {id(m_map.w2): 1}  # type: ignore[attr-defined]
+    sp_m_split = SplitPhaseShardingPlan(sp_m_base, route_fn=lambda s: s.role == "mlp")
+
+    lt_sp = LateTailSWA(m_map, start_step=1, dtype=torch.float32, sharding=sp_m_split, shard_swa=True)
+    lt_sp.update(1)
+    hx_sp = HexaPowerEMASWA(m_map, sigmas=(0.03,), swa_tail_fracs=(), update_every=1, sharding=sp_m_split, shard_ema=True)
+    sh_sp = ShardedPowerModelEMA(m_map, [0.1], update_every=1, sharding=sp_m_split, shard_ema=True, use_triton=False)
+    with torch.no_grad():
+        m_map.w0.fill_(99.0)
+        m_map.w2.fill_(99.0)
+    with pytest.raises(RuntimeError, match="aux_conv_owner_of"):
+        lt_sp.swap_in(sync_all_gather=True)
+    assert float(m_map.w0.data[0, 0].item()) == 99.0 and lt_sp._swapped_in is False
+    with pytest.raises(RuntimeError, match="aux_conv_owner_of"):
+        hx_sp.swap_in(0.03)
+    assert float(m_map.w0.data[0, 0].item()) == 99.0 and hx_sp._backup is None
+    with pytest.raises(RuntimeError, match="aux_conv_owner_of"):
+        with sh_sp.swap_in(0.1):
+            pass
+    assert float(m_map.w0.data[0, 0].item()) == 99.0
+
+    # #1112 [P2]: Non-overlapping sigmas + empty swa_shadows MUST STILL reject wrong-rank `local_indices`!
+    hx_r1_other_sigma = HexaPowerEMASWA(
+        m_hx, sigmas=(0.05,), swa_tail_fracs=(), update_every=1, sharding=sp_r1, shard_ema=True
+    )
+    hx_r1_other_sigma.total_updates = 5
+    sd_r0_only_03 = hx_r0.state_dict()
+    sd_r0_only_03["swa_shadows"] = {}
+    sd_r0_only_03["total_updates"] = 777
+    with pytest.raises(ValueError, match="local_indices"):
+        hx_r1_other_sigma.load_state_dict(sd_r0_only_03)
+    assert hx_r1_other_sigma.total_updates == 5
+
+
+def test_astra_1117_p1_p2_opt_ema_regressions() -> None:
+    """Astra #1117 [P1] #1-#5 + all 4 `opt_ema/` [P2] exact repro regression suite."""
+    from dataclasses import dataclass
+    import unittest.mock as _um
+
+    from second_opt.distributed import ShardingPlan
+    from second_opt.optimizers import CompositeMatrixOptimizer
+    from second_opt.optimizers.common import CautiousAdamW
+    from second_opt.train import HybridOptimizer
+    from second_opt.vos.ema_clip import (
+        DDPBF16ZClipHookState as NativeDDPHookState,
+        FusedGPUZClip as NativeFusedGPUZClip,
+    )
+
+    from gb300_speedup_lab.opt_ema.ddp_bf16_zclip_hook import (
+        _next_norm_snapshot,
+        patch_zclip_with_ddp_hook,
+        unpatch_zclip_with_ddp_hook,
+    )
+    from gb300_speedup_lab.opt_ema.opt_wave2 import LateTailSWA
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import HexaPowerEMASWA
+    from gb300_speedup_lab.opt_ema.opt_wave6_fused_step import (
+        patch_fast_rings_and_cadamw_wave6,
+        patch_hybrid_overlap_wave6,
+    )
+    from gb300_speedup_lab.opt_ema.pipelined_bf16_allgather import (
+        PipelinedHybridOptimizer,
+        SplitPhaseShardingPlan,
+    )
+
+    def _seed_cadamw_cache(ca: CautiousAdamW, p: nn.Parameter, g_ref: torch.Tensor) -> None:
+        st = ca.state[p]
+        m_t, v_t = st["exp_avg"], st["exp_avg_sq"]
+        ca._fast_group_cache[0] = {
+            "kind": "plain",
+            "device": p.device,
+            "n_params": 1,
+            "p_data": [p.data],
+            "ms": [m_t],
+            "vs": [v_t],
+            "states": [st],
+            "p_ptrs": (p.data_ptr(),),
+            "g_ptrs": (g_ref.data_ptr(),),
+        }
+        ca._wave6_cadamw_plan_sig = (
+            1,
+            ((p,),),
+            (p,),
+            (
+                (
+                    p,
+                    p.shape,
+                    p.stride(),
+                    p.dtype,
+                    st,
+                    m_t,
+                    v_t,
+                    (m_t.data_ptr(), m_t.shape, m_t.stride(), m_t.dtype),
+                    (v_t.data_ptr(), v_t.shape, v_t.stride(), v_t.dtype),
+                ),
+            ),
+        )
+
+    # 1. #1117 [P1] #1: CautiousAdamW guard catches `grad.resize_(1,2)`, `exp_avg.transpose_(0,1)`,
+    #    and same-pointer negative grad views (exact parity vs uncached step)!
+    # (a) grad.resize_(1, 2) preserving pointer and (2, 1) stride
+    p_res = nn.Parameter(torch.zeros(2, 2))
+    ca_res = CautiousAdamW([p_res], lr=1e-2, betas=(0.0, 0.999), weight_decay=0.0, cautious=False, cautious_wd=False, use_triton=False)
+    patch_fast_rings_and_cadamw_wave6(ca_res)
+    g_res = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    p_res.grad = g_res
+    ca_res.step()
+    _seed_cadamw_cache(ca_res, p_res, g_res)
+    g_res.resize_(1, 2)
+    assert p_res.grad.shape == (1, 2)
+    ca_res.step()
+    assert len(ca_res._fast_group_cache) == 0
+    assert torch.allclose(ca_res.state[p_res]["exp_avg"], torch.tensor([[1.0, 2.0], [1.0, 2.0]]))
+
+    # (b) exp_avg.transpose_(0, 1) in place
+    p_tr = nn.Parameter(torch.zeros(2, 2))
+    ca_tr = CautiousAdamW([p_tr], lr=1e-2, betas=(0.5, 0.999), weight_decay=0.0, cautious=False, cautious_wd=False, use_triton=False)
+    patch_fast_rings_and_cadamw_wave6(ca_tr)
+    g_tr = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    p_tr.grad = g_tr
+    ca_tr.step()
+    _seed_cadamw_cache(ca_tr, p_tr, g_tr)
+    p_tr_ref = nn.Parameter(p_tr.detach().clone())
+    ca_tr_ref = CautiousAdamW([p_tr_ref], lr=1e-2, betas=(0.5, 0.999), weight_decay=0.0, cautious=False, cautious_wd=False, use_triton=False)
+    ca_tr_ref.state[p_tr_ref] = {
+        "step": ca_tr.state[p_tr]["step"],
+        "exp_avg": ca_tr.state[p_tr]["exp_avg"].clone(),
+        "exp_avg_sq": ca_tr.state[p_tr]["exp_avg_sq"].clone(),
+    }
+    ca_tr.state[p_tr]["exp_avg"].transpose_(0, 1)
+    ca_tr_ref.state[p_tr_ref]["exp_avg"].transpose_(0, 1)
+    p_tr.grad = g_tr
+    p_tr_ref.grad = g_tr
+    ca_tr.step()
+    ca_tr_ref.step()
+    assert len(ca_tr._fast_group_cache) == 0
+    assert torch.allclose(ca_tr.state[p_tr]["exp_avg"], ca_tr_ref.state[p_tr_ref]["exp_avg"])
+    assert torch.allclose(p_tr.data, p_tr_ref.data)
+
+    # (c) same-pointer negative grad view
+    p_neg = nn.Parameter(torch.zeros(2, 2))
+    ca_neg = CautiousAdamW([p_neg], lr=1e-2, betas=(0.0, 0.999), weight_decay=0.0, cautious=False, cautious_wd=False, use_triton=False)
+    patch_fast_rings_and_cadamw_wave6(ca_neg)
+    g_raw = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    p_neg.grad = g_raw
+    ca_neg.step()
+    _seed_cadamw_cache(ca_neg, p_neg, g_raw)
+    g_neg_v = torch.ops.aten._neg_view(g_raw)
+    assert g_neg_v.is_neg() and g_neg_v.data_ptr() == g_raw.data_ptr()
+    p_neg.grad = g_neg_v
+    ca_neg.step()
+    assert p_neg.grad is g_neg_v and p_neg.grad.is_neg()
+    assert torch.allclose(ca_neg.state[p_neg]["exp_avg"], -g_raw)
+
+    # 2. #1117 [P1] #2: HexaPowerEMASWA rejects malformed & wrong-rank `local_indices` and preserves full->shard
+    m_v = nn.Module()
+    m_v.w0 = nn.Parameter(torch.full((2, 2), 1.0))
+    m_v.w1 = nn.Parameter(torch.full((2, 2), 2.0))
+    sp_v0 = build_sharding_plan([MatrixParamSpec("w0", m_v.w0, 0, "mlp")], rank=0, world_size=2)
+    sp_v1 = build_sharding_plan([MatrixParamSpec("w0", m_v.w0, 0, "mlp")], rank=1, world_size=2)
+    hx_v0 = HexaPowerEMASWA(m_v, sigmas=(0.03,), swa_tail_fracs=(0.10,), update_every=1, sharding=sp_v0, shard_ema=True)
+    hx_v1 = HexaPowerEMASWA(m_v, sigmas=(0.03,), swa_tail_fracs=(0.10,), update_every=1, sharding=sp_v1, shard_ema=True)
+    hx_full = HexaPowerEMASWA(m_v, sigmas=(0.03,), swa_tail_fracs=(0.10,), update_every=1, shard_ema=False)
+    assert hx_v0._local_indices == [0, 1] and hx_v1._local_indices == [1]
+    hx_v0.shadows[0.03][0].fill_(77.0)
+    hx_v0.shadows[0.03][1].fill_(85.0)
+    hx_v1.shadows[0.03][0].fill_(1.0)
+    sd_v0 = hx_v0.state_dict()
+    assert sd_v0["rank"] == 0
+    # Superset sharded rank-0 [0, 1] -> rank-1 [1] MUST raise ValueError (both with and without rank!)
+    with pytest.raises(ValueError):
+        hx_v1.load_state_dict(sd_v0)
+    sd_v0_norank = dict(sd_v0)
+    sd_v0_norank.pop("rank", None)
+    with pytest.raises(ValueError):
+        hx_v1.load_state_dict(sd_v0_norank)
+    assert float(hx_v1.shadows[0.03][0][0, 0].item()) == 1.0
+
+    # Indistinguishable shards (both own only replicated param [0]) distinguished by saved rank!
+    m_ind = nn.Module()
+    m_ind.b = nn.Parameter(torch.full((2,), 3.0))
+    sp_i0 = ShardingPlan(rank=0, world_size=2, specs_by_rank=[[], []], owner_of={})
+    sp_i1 = ShardingPlan(rank=1, world_size=2, specs_by_rank=[[], []], owner_of={})
+    hx_i0 = HexaPowerEMASWA(m_ind, sigmas=(0.03,), swa_tail_fracs=(), update_every=1, sharding=sp_i0, shard_ema=True)
+    hx_i1 = HexaPowerEMASWA(m_ind, sigmas=(0.03,), swa_tail_fracs=(), update_every=1, sharding=sp_i1, shard_ema=True)
+    with pytest.raises(ValueError, match="rank"):
+        hx_i1.load_state_dict(hx_i0.state_dict())
+
+    # Malformed `local_indices` entries (strings, neg, OOB, floats, bools, None, metadata-only bad) -> ValueError
+    sd_full = hx_full.state_dict()
+    for bad_idx in (["1", "0"], [0, 1, -1], [0, 1, 99], [0.0, 1.0], [False, True], [None, 1]):
+        bad_sd = dict(sd_full)
+        bad_sd["local_indices"] = bad_idx
+        with pytest.raises(ValueError):
+            hx_full.load_state_dict(bad_sd)
+    # Metadata-only load with bad `local_indices` MUST raise ValueError too!
+    with pytest.raises(ValueError):
+        hx_v1.load_state_dict({"total_updates": 99, "is_sharded": True, "local_indices": [0, 1]})
+    # Full unsharded checkpoint -> sharded rank-1 still maps cleanly!
+    hx_full.shadows[0.03][1].fill_(66.0)
+    hx_v1.load_state_dict(hx_full.state_dict())
+    assert float(hx_v1.shadows[0.03][0][0, 0].item()) == 66.0
+
+    # 3. #1117 [P1] #3: Hexa 100% atomic load (sparse failure + reshape + invalid metadata) & CPU self-load aliasing
+    m_at = nn.Module()
+    m_at.w0 = nn.Parameter(torch.full((2, 2), 1.0))
+    m_at.w1 = nn.Parameter(torch.full((2, 2), 2.0))
+    hx_at = HexaPowerEMASWA(
+        m_at, sigmas=(0.03,), swa_tail_fracs=(0.10, 0.05), update_every=2, swa_update_every=4, shard_ema=False
+    )
+    hx_at.total_updates = 7
+    hx_at.shadows[0.03][0].fill_(1.0)
+    hx_at.shadows[0.03][1].fill_(2.0)
+    bad_sparse_sd = hx_at.state_dict()
+    bad_sparse_sd["total_updates"] = 999
+    bad_sparse_sd["update_every"] = 11
+    bad_sparse_sd["swa_update_every"] = 13
+    bad_sparse_sd["swa_keys"] = ["swa_90", "swa_95", "swa_new"]
+    bad_sparse_sd["swa_counts"] = {"swa_90": 5, "swa_95": 3, "swa_new": 1}
+    bad_sparse_sd["swa_started"] = {"swa_90": True, "swa_95": True, "swa_new": True}
+    bad_sparse_sd["shadows"][0.03] = [torch.full((2, 2), 50.0), torch.full((2, 2), 60.0)]
+    sp_t = torch.sparse_coo_tensor(torch.tensor([[0], [0]]), torch.tensor([1.0]), (2, 2))
+    bad_sparse_sd["swa_shadows"] = {
+        "swa_90": [torch.full((2, 2), 9.0), torch.full((2, 2), 9.0)],
+        "swa_95": [torch.full((2, 2), 9.0), sp_t],
+    }
+    with pytest.raises((ValueError, RuntimeError)):
+        hx_at.load_state_dict(bad_sparse_sd)
+    assert hx_at.total_updates == 7 and hx_at.update_every == 2 and hx_at.swa_update_every == 4
+    assert hx_at.swa_keys == ["swa_90", "swa_95"] and hx_at.swa_shadows["swa_90"] is None
+    assert float(hx_at.shadows[0.03][0][0, 0].item()) == 1.0 and float(hx_at.shadows[0.03][1][0, 0].item()) == 2.0
+
+    # CPU self-load with reversed local_indices MUST produce [2.0, 1.0], NOT aliased [2.0, 2.0]!
+    sd_rev = hx_at.state_dict()
+    sd_rev["local_indices"] = [1, 0]
+    hx_at.load_state_dict(sd_rev)
+    assert float(hx_at.shadows[0.03][0][0, 0].item()) == 2.0
+    assert float(hx_at.shadows[0.03][1][0, 0].item()) == 1.0
+
+    # Invalid metadata after `p.data = p.data.view(4)` MUST NOT mutate existing shadow shapes!
+    m_at.w0.data = m_at.w0.data.view(4)
+    m_at.w1.data = m_at.w1.data.view(4)
+    with pytest.raises(ValueError):
+        hx_at.load_state_dict({"total_updates": "not_an_int"})
+    assert hx_at.shadows[0.03][0].shape == (2, 2) and hx_at.shadows[0.03][1].shape == (2, 2)
+
+    # 4. #1117 [P1] #4 & #5: Deep `base_plan` walk + wrapper-wins override + per-param partial `aux_conv_sharding`!
+    m_wrap = nn.Module()
+    m_wrap.w0 = nn.Parameter(torch.full((2, 2), 10.0))
+    m_wrap.w1 = nn.Parameter(torch.full((2, 2), 11.0))
+    m_wrap.aux_a = nn.Parameter(torch.full((2, 2), 12.0))
+    m_wrap.aux_b = nn.Parameter(torch.full((2, 2), 13.0))
+    base_deep = build_sharding_plan(
+        [MatrixParamSpec("w0", m_wrap.w0, 0, "mlp"), MatrixParamSpec("w1", m_wrap.w1, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+    base_deep.aux_conv_owner_of = {id(m_wrap.aux_a): 0, id(m_wrap.aux_b): 1}  # type: ignore[attr-defined]
+
+    class _ChainWrap:
+        def __init__(self, base: Any, aux_override: dict[int, int] | None = None) -> None:
+            self.base_plan = base
+            self.rank = base.rank
+            self.world_size = base.world_size
+            self.all_specs = base.all_specs
+            self.owned_specs = base.owned_specs
+            self.specs_by_rank = base.specs_by_rank
+            self.owner_of = dict(base.owner_of)
+            if aux_override is not None:
+                self.aux_conv_owner_of = aux_override
+
+        def sync_parameters(self, *a: Any, **kw: Any) -> None:
+            pass
+
+    mid_wrap = _ChainWrap(base_deep)
+    top_wrap = _ChainWrap(mid_wrap, aux_override={id(m_wrap.aux_a): 1})  # wrapper overrides aux_a 0 -> 1; aux_b 2 links down!
+    lt_w = LateTailSWA(m_wrap, start_step=1, dtype=torch.float32, sharding=top_wrap, shard_swa=True)
+    # Neither aux_a (overridden to rank 1 by wrapper) nor aux_b (rank 1 two base links down) may be tracked on rank 0!
+    tracked_pids = {id(p) for p in lt_w._tracked_params}
+    assert id(m_wrap.w0) in tracked_pids
+    assert id(m_wrap.aux_a) not in tracked_pids and id(m_wrap.aux_b) not in tracked_pids
+    lt_w.update(1)
+    with torch.no_grad():
+        m_wrap.w0.fill_(99.0)
+        m_wrap.aux_a.fill_(12.0)
+        m_wrap.aux_b.fill_(13.0)
+    # Partial `aux_conv_sharding` covering ONLY `aux_a` leaves `aux_b` uncovered -> MUST reject pre-mutation!
+    partial_aux_sh = ShardingPlan(
+        rank=0,
+        world_size=2,
+        specs_by_rank=[[], [MatrixParamSpec("aux_a", m_wrap.aux_a, 0, "aux_conv")]],
+        owner_of={id(m_wrap.aux_a): 1},
+    )
+    top_wrap.aux_conv_sharding = partial_aux_sh
+    with pytest.raises(RuntimeError, match="aux_conv_owner_of"):
+        lt_w.swap_in(sync_all_gather=True)
+    assert float(m_wrap.w0.data[0, 0].item()) == 99.0 and lt_w._swapped_in is False
+
+    hx_w = HexaPowerEMASWA(m_wrap, sigmas=(0.03,), swa_tail_fracs=(), update_every=1, sharding=top_wrap, shard_ema=True)
+    assert id(m_wrap.aux_a) not in {id(p) for p in hx_w._local_param_objs}
+    assert id(m_wrap.aux_b) not in {id(p) for p in hx_w._local_param_objs}
+    with pytest.raises(RuntimeError, match="aux_conv_owner_of"):
+        hx_w.swap_in(0.03)
+    assert float(m_wrap.w0.data[0, 0].item()) == 99.0 and hx_w._backup is None
+
+    sh_w = ShardedPowerModelEMA(m_wrap, [0.1], update_every=1, sharding=top_wrap, shard_ema=True, use_triton=False)
+    assert id(m_wrap.aux_a) not in {id(p) for p in sh_w._local_param_objs}
+    assert id(m_wrap.aux_b) not in {id(p) for p in sh_w._local_param_objs}
+    with pytest.raises(RuntimeError, match="aux_conv_owner_of"):
+        with sh_w.swap_in(0.1):
+            pass
+    assert float(m_wrap.w0.data[0, 0].item()) == 99.0
+
+    # 5. #1117 [P2] #1: Capture path returns distinct pre-allocated slots at slot=256 with ZERO `torch.empty` calls!
+    zc_cap = FusedGPUZClip(torch.device("cpu"), apply_scale=False, use_triton=False)
+    _ = _next_norm_snapshot(zc_cap)  # eagerly allocates both eager + capture slabs on CPU
+    zc_cap._norm_snapshot_slot = 256
+    zc_cap.device = torch.device("cuda")
+    with _um.patch("torch.cuda.is_current_stream_capturing", return_value=True), _um.patch(
+        "torch.empty", side_effect=AssertionError("torch.empty called during capture!")
+    ):
+        c1 = _next_norm_snapshot(zc_cap)
+        c1.fill_(float("nan"))
+        c2 = _next_norm_snapshot(zc_cap)
+        c2.fill_(5.0)
+    assert c1.data_ptr() != c2.data_ptr() and c1.data_ptr() != zc_cap._total_norm_buf.data_ptr()
+    assert bool(torch.isnan(c1).item()) and float(c2.item()) == 5.0
+
+    # 6. #1117 [P2] #2: Frozen dataclass subclass of `NativeDDPHookState` with `_dirty_gpu_accum=True` falls back safely!
+    @dataclass(frozen=True)
+    class _FrozenNativeSub(NativeDDPHookState):
+        fallback_required: bool = True
+        buckets_accumulated: int = 0
+        accum_numel: int = 0
+        expected_trainable_numel: int = 4
+        _dirty_gpu_accum: bool = True
+
+    f_sub = _FrozenNativeSub()
+    nzc_f = NativeFusedGPUZClip(torch.device("cpu"), apply_scale=False, use_triton=False)
+    patch_zclip_with_ddp_hook(nzc_f, None)
+    p_fn = nn.Parameter(torch.ones(4))
+    p_fn.grad = torch.tensor([3.0, 4.0, 0.0, 0.0])
+    nf_sub, _ = nzc_f.finalize_from_hook_accum([p_fn], hook_state=f_sub)
+    assert abs(float(nf_sub.item()) - 5.0) < 1e-5
+    unpatch_zclip_with_ddp_hook(nzc_f)
+
+    # 7 & 8. #1117 [P2] #3 & #4: Arbitrary-position positional-only `progress` AND fallback `ema_ms` preserved!
+    w_p = nn.Parameter(torch.ones(2, 2))
+    sp_1 = build_sharding_plan([MatrixParamSpec("w", w_p, 0, "mlp")], rank=0, world_size=1)
+    sp_1s = SplitPhaseShardingPlan(sp_1, route_fn=lambda s: True)
+
+    class _NoopOpt4(torch.optim.Optimizer):
+        def __init__(self, ps: list[nn.Parameter]) -> None:
+            super().__init__(ps, {"lr": 1e-3})
+
+        def step(self, closure: Any = None) -> dict[str, float]:
+            return {}
+
+    m4, a4 = _NoopOpt4([w_p]), _NoopOpt4([w_p])
+    comp4 = CompositeMatrixOptimizer([m4, a4], mlp_opt=m4, attn_opt=a4, route_fn=lambda s: True)
+    part4 = ParameterPartition(matrix_params=[MatrixParamSpec("w", w_p, 0, "mlp")], embedding_params=[], norm_params=[])
+
+    clock_t = [1.0]
+
+    def _fake_perf_counter() -> float:
+        return clock_t[0]
+
+    seen_pos3: list[tuple[Any, Any, Any]] = []
+
+    class _Pos3TimedEMA:
+        is_sharded = False
+
+        def update(self, step: int, epoch: int = 10, progress: float | None = None, /) -> None:
+            seen_pos3.append((step, epoch, progress))
+            clock_t[0] += 0.010  # advance deterministic clock by exactly 10.0 ms!
+
+    hyb_t = HybridOptimizer(comp4, None, part4, sharding=sp_1, shard_optimizer=False)
+    patch_hybrid_overlap_wave6(hyb_t)
+    pipe_t = PipelinedHybridOptimizer(
+        HybridOptimizer(comp4, None, part4, sharding=sp_1, shard_optimizer=False),
+        sp_1s,
+        comm_dtype=torch.float32,
+        fuse_apply_to_sendbuf=False,
+    )
+    with _um.patch("time.perf_counter", side_effect=_fake_perf_counter):
+        res_w6 = hyb_t.step_async(ema=_Pos3TimedEMA(), ema_step=3, ema_progress=0.75)()
+        res_pipe = pipe_t.step_async(ema=_Pos3TimedEMA(), ema_step=3, ema_progress=0.75)()
+    assert seen_pos3 == [(3, 10, 0.75), (3, 10, 0.75)], f"Positional-only progress misbound: {seen_pos3}"
+    assert "ema_ms" in res_w6 and abs(res_w6["ema_ms"] - 10.0) < 1e-6, f"Wave-6 fallback lost ema_ms: {res_w6}"
+    assert "ema_ms" in res_pipe and abs(res_pipe["ema_ms"] - 10.0) < 1e-6, f"Pipelined fallback lost ema_ms: {res_pipe}"
+
+
+def test_astra_1173_and_1176_p1_p2_opt_ema_regressions() -> None:
+    """Astra #1173 (6 [P1] + 2 [P2]) & bug-hunter #1176 (1 [P1] + 2 [P2]) exact CPU repro suite."""
+    import unittest.mock as _um
+
+    from second_opt.distributed import (
+        ShardingPlan,
+        SplitPhaseShardingPlan as NativeSplitPhaseShardingPlan,
+    )
+    from second_opt.optimizers import CompositeMatrixOptimizer
+    from second_opt.optimizers.common import CautiousAdamW
+    from second_opt.train import HybridOptimizer
+
+    from gb300_speedup_lab.opt_ema.batched_sharded_ema import (
+        ShardedPowerModelEMA,
+        all_params_local_in_sharding,
+        resolve_sharding_ownership,
+    )
+    from gb300_speedup_lab.opt_ema.ddp_bf16_zclip_hook import (
+        _next_norm_snapshot,
+        patch_zclip_with_ddp_hook,
+    )
+    from gb300_speedup_lab.opt_ema.opt_wave2 import LateTailSWA
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import HexaPowerEMASWA
+    from gb300_speedup_lab.opt_ema.opt_wave6_fused_step import (
+        patch_fast_rings_and_cadamw_wave6,
+        patch_hybrid_overlap_wave6,
+    )
+    from gb300_speedup_lab.opt_ema.pipelined_bf16_allgather import (
+        PipelinedHybridOptimizer,
+        SplitPhaseShardingPlan,
+    )
+
+    # 1. #1173 [P1] #1: Valid native `SplitPhaseShardingPlan(has_aux_conv=True)` MUST PASS preflight
+    #    across LateTailSWA, ShardedPowerModelEMA, AND HexaPowerEMASWA!
+    m_nat = nn.Module()
+    m_nat.w0 = nn.Parameter(torch.full((2, 2), 10.0))
+    m_nat.w1 = nn.Parameter(torch.full((2, 2), 11.0))
+    m_nat.aux = nn.Parameter(torch.full((2, 2), 13.0))
+    base_nat = build_sharding_plan(
+        [MatrixParamSpec("w0", m_nat.w0, 0, "mlp"), MatrixParamSpec("w1", m_nat.w1, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+    aux_nat = ShardingPlan(
+        rank=0,
+        world_size=2,
+        specs_by_rank=[[], [MatrixParamSpec("aux", m_nat.aux, 0, "aux_conv")]],
+        owner_of={id(m_nat.aux): 1},
+    )
+
+    def _mock_ag_73(recv_buf: torch.Tensor, send_buf: torch.Tensor, group: Any = None, async_op: bool = False) -> Any:
+        c = send_buf.numel()
+        recv_buf[:c].copy_(send_buf)
+        recv_buf[c : 2 * c].fill_(73.0)
+        return None
+
+    nat_split = NativeSplitPhaseShardingPlan(
+        base_nat,
+        route_fn=lambda s: s.role == "mlp",
+        aux_conv_sharding=aux_nat,
+        all_gather_op=_mock_ag_73,
+    )
+    assert nat_split.has_aux_conv is True
+    lt_nat = LateTailSWA(m_nat, start_step=1, dtype=torch.float32, sharding=nat_split, shard_swa=True)
+    lt_nat.update(1)
+    with torch.no_grad():
+        m_nat.w0.fill_(5.0)
+        m_nat.aux.fill_(13.0)
+    assert lt_nat.swap_in(sync_all_gather=True) is True
+    assert float(m_nat.aux.data[0, 0].item()) == 73.0
+    lt_nat.swap_out()
+    assert float(m_nat.aux.data[0, 0].item()) == 13.0
+
+    sh_nat = ShardedPowerModelEMA(m_nat, [0.1], update_every=1, sharding=nat_split, shard_ema=True, use_triton=False)
+    sh_nat.update(1)
+    with sh_nat.swap_in(0.1):
+        # #1176 [P2]: ShardedPowerModelEMA sets `_swapped_in` & `_backup` and rejects nested swap_in!
+        assert sh_nat._swapped_in is True and sh_nat._backup is not None
+        assert float(m_nat.aux.data[0, 0].item()) == 73.0
+        with pytest.raises(RuntimeError, match="already swapped in"):
+            with sh_nat.swap_in(0.1):
+                pass
+    assert sh_nat._swapped_in is False and sh_nat._backup is None
+
+    # 2. #1173 [P1] #2: Symmetric ALL-rank preflight (owner rank 1 ALSO raises on uncovered map-only aux ->
+    #    ZERO DDP deadlock!) AND mismatched source-bucket rank (owner=1 placed in bucket 0) MUST raise!
+    m_sym = nn.Module()
+    m_sym.w0 = nn.Parameter(torch.full((2, 2), 1.0))
+    m_sym.w1 = nn.Parameter(torch.full((2, 2), 2.0))
+    m_sym.aux = nn.Parameter(torch.full((2, 2), 87.0))
+    sp_r1_uncov = build_sharding_plan(
+        [MatrixParamSpec("w0", m_sym.w0, 0, "mlp"), MatrixParamSpec("w1", m_sym.w1, 1, "attn")],
+        rank=1,
+        world_size=2,
+    )
+    sp_r1_uncov.aux_conv_owner_of = {id(m_sym.aux): 1}  # type: ignore[attr-defined]
+    lt_r1 = LateTailSWA(m_sym, start_step=1, dtype=torch.float32, sharding=sp_r1_uncov, shard_swa=True)
+    lt_r1.update(1)
+    sh_r1 = ShardedPowerModelEMA(m_sym, [0.1], update_every=1, sharding=sp_r1_uncov, shard_ema=True, use_triton=False)
+    hx_r1 = HexaPowerEMASWA(m_sym, sigmas=(0.03,), swa_tail_fracs=(), update_every=1, sharding=sp_r1_uncov, shard_ema=True)
+    with pytest.raises(RuntimeError, match="aux_conv_owner_of"):
+        lt_r1.swap_in(sync_all_gather=True)
+    with pytest.raises(RuntimeError, match="aux_conv_owner_of"):
+        with sh_r1.swap_in(0.1):
+            pass
+    with pytest.raises(RuntimeError, match="aux_conv_owner_of"):
+        hx_r1.swap_in(0.03)
+
+    # Source bucket rank mismatch: aux owner_of says rank 1, but aux_conv_sharding puts aux in bucket 0!
+    sp_bad_bkt = build_sharding_plan(
+        [MatrixParamSpec("w0", m_sym.w0, 0, "mlp"), MatrixParamSpec("w1", m_sym.w1, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+    bad_aux_sh = ShardingPlan(
+        rank=0,
+        world_size=2,
+        specs_by_rank=[[MatrixParamSpec("aux", m_sym.aux, 0, "aux_conv")], []],  # bucket 0!
+        owner_of={id(m_sym.aux): 0},
+    )
+    sp_bad_bkt.aux_conv_sharding = bad_aux_sh  # type: ignore[attr-defined]
+    sp_bad_bkt.aux_conv_owner_of = {id(m_sym.aux): 1}  # type: ignore[attr-defined]  # claims owner=1!
+    hx_bkt = HexaPowerEMASWA(m_sym, sigmas=(0.03,), swa_tail_fracs=(), update_every=1, sharding=sp_bad_bkt, shard_ema=True)
+    with pytest.raises(RuntimeError, match="source bucket rank"):
+        hx_bkt.swap_in(0.03)
+
+    # 3. #1173 [P1] #3: Explicit `"local_indices": None` raises ValueError (no silent positional fallback)!
+    m_n = nn.Module()
+    m_n.w0 = nn.Parameter(torch.full((2, 2), 1.0))
+    m_n.w1 = nn.Parameter(torch.full((2, 2), 2.0))
+    sp_n0 = build_sharding_plan([MatrixParamSpec("w0", m_n.w0, 0, "mlp"), MatrixParamSpec("w1", m_n.w1, 1, "attn")], rank=0, world_size=2)
+    sp_n1 = build_sharding_plan([MatrixParamSpec("w0", m_n.w0, 0, "mlp"), MatrixParamSpec("w1", m_n.w1, 1, "attn")], rank=1, world_size=2)
+    hx_n0 = HexaPowerEMASWA(m_n, sigmas=(0.03,), swa_tail_fracs=(), update_every=1, sharding=sp_n0, shard_ema=True)
+    hx_n1 = HexaPowerEMASWA(m_n, sigmas=(0.03,), swa_tail_fracs=(), update_every=1, sharding=sp_n1, shard_ema=True)
+    hx_n0.shadows[0.03][0].fill_(81.0)
+    hx_n1.shadows[0.03][0].fill_(22.0)
+    sd_none_idx = hx_n0.state_dict()
+    sd_none_idx.pop("rank", None)
+    sd_none_idx["local_indices"] = None
+    with pytest.raises(ValueError, match="local_indices"):
+        hx_n1.load_state_dict(sd_none_idx)
+    assert float(hx_n1.shadows[0.03][0][0, 0].item()) == 22.0
+
+    # 4. #1173 [P1] #4: Hexa SWA shadow created under `torch.inference_mode()` loads cleanly outside `inference_mode()`!
+    m_inf = nn.Module()
+    m_inf.w = nn.Parameter(torch.full((2, 2), 3.0))
+    hx_inf = HexaPowerEMASWA(m_inf, sigmas=(0.03,), swa_tail_fracs=(0.10, 0.05), update_every=1, swa_update_every=1, shard_ema=False)
+    with torch.inference_mode():
+        hx_inf.update(1, progress=0.96)
+    assert hx_inf.swa_shadows["swa_95"] is not None and hx_inf.swa_shadows["swa_95"][0].is_inference()
+    sd_inf = hx_inf.state_dict()
+    sd_inf["total_updates"] = 42
+    sd_inf["swa_shadows"]["swa_95"] = [torch.full((2, 2), 99.0)]
+    hx_inf.load_state_dict(sd_inf)
+    assert hx_inf.total_updates == 42 and float(hx_inf.swa_shadows["swa_95"][0][0, 0].item()) == 99.0
+    assert not hx_inf.swa_shadows["swa_95"][0].is_inference()
+
+    # 5. #1173 [P1] #5: Forwarded `base.aux_conv_owner_of` does NOT override `split.owner_of`, AND
+    #    self-cyclic `split.base_plan = split` does NOT raise RecursionError!
+    m_sp = nn.Module()
+    m_sp.w = nn.Parameter(torch.ones(2, 2))
+    base_sp = build_sharding_plan([MatrixParamSpec("w", m_sp.w, 0, "mlp")], rank=0, world_size=2)
+    base_sp.aux_conv_owner_of = {id(m_sp.w): 0}  # type: ignore[attr-defined]
+    split_sp = SplitPhaseShardingPlan(base_sp, route_fn=lambda s: True)
+    split_sp.owner_of = {id(m_sp.w): 1}  # explicit wrapper override to rank 1!
+    own_res, _, _ = resolve_sharding_ownership(split_sp)
+    assert own_res[id(m_sp.w)] == 1
+    assert all_params_local_in_sharding(split_sp, [[m_sp.w]]) is False
+    split_sp.base_plan = split_sp  # self-cycle!
+    assert split_sp.aux_conv_owner_of is None
+    own_cyc, _, _ = resolve_sharding_ownership(split_sp)
+    assert own_cyc[id(m_sp.w)] == 1
+
+    # 6. #1173 [P2] #1: Partial `resolve_neg()` failure on grad #2 still restores grad #1!
+    p1_n = nn.Parameter(torch.ones(2, 2))
+    p2_n = nn.Parameter(torch.ones(2, 2))
+    ca_n2 = CautiousAdamW([p1_n, p2_n], lr=1e-2, cautious=False, cautious_wd=False, use_triton=False)
+    patch_fast_rings_and_cadamw_wave6(ca_n2)
+    g1_raw = torch.ones(2, 2)
+    g2_raw = torch.ones(2, 2)
+    g1_neg = torch.ops.aten._neg_view(g1_raw)
+    g2_neg = torch.ops.aten._neg_view(g2_raw)
+    p1_n.grad = g1_neg
+    p2_n.grad = g2_neg
+    orig_res_neg = torch.Tensor.resolve_neg
+    call_cnt = [0]
+
+    def _boom_on_second(t: torch.Tensor) -> torch.Tensor:
+        call_cnt[0] += 1
+        if call_cnt[0] == 2:
+            raise RuntimeError("boom on grad #2")
+        return orig_res_neg(t)
+
+    with _um.patch.object(torch.Tensor, "resolve_neg", _boom_on_second):
+        with pytest.raises(RuntimeError, match="boom on grad #2"):
+            ca_n2.step()
+    assert p1_n.grad is g1_neg and p2_n.grad is g2_neg
+
+    # 7. #1173 [P2] #2: Fresh `FusedGPUZClip` patched INSIDE capture still returns distinct capture slots!
+    zc_fresh = FusedGPUZClip(torch.device("cpu"), apply_scale=False, use_triton=False)
+    zc_fresh.device = torch.device("cuda")
+    with _um.patch("torch.cuda.is_current_stream_capturing", return_value=True), _um.patch(
+        "torch.empty", side_effect=AssertionError("torch.empty during capture!")
+    ):
+        patch_zclip_with_ddp_hook(zc_fresh, None)
+        s_a = _next_norm_snapshot(zc_fresh)
+        s_b = _next_norm_snapshot(zc_fresh)
+    assert s_a.data_ptr() != s_b.data_ptr() and s_a.data_ptr() != zc_fresh._total_norm_buf.data_ptr()
+
+    # 8. #1176 [P1]: Fallback `_resolve_with_ema()` respects `profile_timings=False` (0 CUDA events)
+    #    AND calls `event.synchronize()` when `event.query()` is False before `elapsed_time()`!
+    class _FakeCUDAEvent:
+        created: list[Any] = []
+
+        def __init__(self, enable_timing: bool = False) -> None:
+            self.enable_timing = enable_timing
+            self.synced = False
+            self.recorded = False
+            _FakeCUDAEvent.created.append(self)
+
+        def record(self, stream: Any = None) -> None:
+            self.recorded = True
+
+        def query(self) -> bool:
+            return self.synced
+
+        def synchronize(self) -> None:
+            self.synced = True
+
+        def elapsed_time(self, end: "_FakeCUDAEvent") -> float:
+            if not end.synced:
+                raise RuntimeError("CUDA error: device not ready")
+            return 4.25
+
+    w_ev = nn.Parameter(torch.ones(2, 2))
+    sp_ev = build_sharding_plan([MatrixParamSpec("w", w_ev, 0, "mlp")], rank=0, world_size=1)
+    sp_evs = SplitPhaseShardingPlan(sp_ev, route_fn=lambda s: True)
+
+    class _NoopOpt5(torch.optim.Optimizer):
+        def __init__(self, ps: list[nn.Parameter]) -> None:
+            super().__init__(ps, {"lr": 1e-3})
+
+        def step(self, closure: Any = None) -> dict[str, float]:
+            return {}
+
+    m5, a5 = _NoopOpt5([w_ev]), _NoopOpt5([w_ev])
+    comp5 = CompositeMatrixOptimizer([m5, a5], mlp_opt=m5, attn_opt=a5, route_fn=lambda s: True)
+    part5 = ParameterPartition(matrix_params=[MatrixParamSpec("w", w_ev, 0, "mlp")], embedding_params=[], norm_params=[])
+
+    class _SimpleEMA:
+        is_sharded = False
+
+        def update(self, step: int) -> None:
+            pass
+
+    def _make_w6_opt(prof: bool) -> Any:
+        h = HybridOptimizer(comp5, None, part5, sharding=sp_ev, shard_optimizer=False)
+        h.profile_timings = prof
+        patch_hybrid_overlap_wave6(h)
+        return h
+
+    def _make_pipe_opt(prof: bool) -> Any:
+        h = HybridOptimizer(comp5, None, part5, sharding=sp_ev, shard_optimizer=False)
+        h.profile_timings = prof
+        p_o = PipelinedHybridOptimizer(h, sp_evs, comm_dtype=torch.float32, fuse_apply_to_sendbuf=False)
+        p_o.profile_timings = prof
+        return p_o
+
+    for build_opt in (_make_w6_opt, _make_pipe_opt):
+        # With profile_timings=False on CUDA params: ZERO CUDA events allocated!
+        _FakeCUDAEvent.created.clear()
+        with _um.patch("torch.cuda.is_available", return_value=True), _um.patch(
+            "torch.cuda.is_current_stream_capturing", return_value=False
+        ), _um.patch("torch.cuda.Event", _FakeCUDAEvent), _um.patch.object(
+            HybridOptimizer, "step_async", return_value=(lambda: {"apply_ms": 1.0})
+        ), _um.patch.object(torch.Tensor, "is_cuda", new_callable=_um.PropertyMock, return_value=True):
+            opt_np = build_opt(False)
+            _ = opt_np.step_async(ema=_SimpleEMA(), ema_step=1)()
+        assert len(_FakeCUDAEvent.created) == 0, "Allocated CUDA events when profile_timings=False!"
+
+        # With profile_timings=True on CUDA params: event.synchronize() called BEFORE elapsed_time()!
+        _FakeCUDAEvent.created.clear()
+        with _um.patch("torch.cuda.is_available", return_value=True), _um.patch(
+            "torch.cuda.is_current_stream_capturing", return_value=False
+        ), _um.patch("torch.cuda.current_stream", return_value=None), _um.patch(
+            "torch.cuda.Event", _FakeCUDAEvent
+        ), _um.patch.object(
+            HybridOptimizer, "step_async", return_value=(lambda: {"apply_ms": 1.0})
+        ), _um.patch.object(torch.Tensor, "is_cuda", new_callable=_um.PropertyMock, return_value=True):
+            opt_p = build_opt(True)
+            out_p = opt_p.step_async(ema=_SimpleEMA(), ema_step=1)()
+        assert len(_FakeCUDAEvent.created) == 2 and out_p["ema_ms"] == pytest.approx(4.25)
+
+
+def test_astra_1208_and_1213_p1_p2_opt_ema_regressions() -> None:
+    """CPU regression suite for EVERY [P1] and [P2] from #1208 (@astra-auditor) and #1213 (@bug-hunter)."""
+    import unittest.mock as _um
+    from second_opt.distributed import (
+        SplitPhaseShardingPlan as NativeSplitPlan,
+        build_sharding_plan,
+    )
+    from second_opt.optimizers import CompositeMatrixOptimizer
+    from second_opt.optimizers.common import CautiousAdamW, MatrixParamSpec, ParameterPartition
+    from second_opt.train import HybridOptimizer
+    from gb300_speedup_lab.opt_ema.batched_sharded_ema import ShardedPowerModelEMA
+    from gb300_speedup_lab.opt_ema.ddp_bf16_zclip_hook import _next_norm_snapshot
+    from gb300_speedup_lab.opt_ema.fused_zclip import FusedGPUZClip
+    from gb300_speedup_lab.opt_ema.opt_wave2 import LateTailSWA
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import HexaPowerEMASWA
+    from gb300_speedup_lab.opt_ema.opt_wave6_fused_step import patch_fast_rings_and_cadamw_wave6
+    from gb300_speedup_lab.opt_ema.pipelined_bf16_allgather import (
+        MockCollectiveAllGather,
+        PipelinedHybridOptimizer,
+        SplitPhaseShardingPlan,
+    )
+
+    # 1. #1208 [P1] #1: Conflicting duplicate gather buckets rejected symmetrically on ALL ranks!
+    def _build_dup_model(rank: int) -> tuple[nn.Module, SplitPhaseShardingPlan, Any]:
+        class _M(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w0 = nn.Parameter(torch.full((4, 4), 1.0))
+                self.w1 = nn.Parameter(torch.full((4, 4), 2.0))
+                self.aux = nn.Parameter(torch.full((4, 4), 90.0))
+
+        m = _M()
+        tr = build_sharding_plan(
+            [MatrixParamSpec("w0", m.w0, 0, "mlp"), MatrixParamSpec("w1", m.w1, 1, "attn")],
+            rank=rank,
+            world_size=2,
+        )
+        aux_sp = MatrixParamSpec("aux", m.aux, 2, "aux_conv")
+        ax = build_sharding_plan([aux_sp], rank=rank, world_size=2)
+        ax.owner_of = {id(m.aux): 1}
+        ax.specs_by_rank = [[aux_sp], [aux_sp]]  # conflicting duplicate in rank 0 AND rank 1!
+        tr.aux_conv_owner_of = {id(m.aux): 1}
+        tr.aux_conv_sharding = ax
+        sp = NativeSplitPlan(tr, aux_conv_sharding=ax)
+        return m, sp, tr
+
+    for rk in (0, 1):
+        m_d, sp_d, tr_d = _build_dup_model(rk)
+        for cls_ctor in (
+            lambda: ShardedPowerModelEMA(m_d, sigmas=(0.05,), sharding=sp_d, shard_ema=True, update_every=1),
+            lambda: LateTailSWA(m_d, total_steps=4, start_frac=0.5, sharding=sp_d, shard_swa=True, dtype=torch.float32),
+            lambda: HexaPowerEMASWA(m_d, sigmas=(0.05,), swa_start_steps={"swa_90": 1}, sharding=sp_d, shard_ema=True),
+        ):
+            obj = cls_ctor()
+            if isinstance(obj, LateTailSWA):
+                assert obj.update(step=3) is True
+            with pytest.raises(RuntimeError, match="conflicting source bucket ranks"):
+                if isinstance(obj, ShardedPowerModelEMA):
+                    with obj.swap_in(0.05):
+                        pass
+                elif isinstance(obj, HexaPowerEMASWA):
+                    obj.swap_in(0.05)
+                else:
+                    obj.swap_in()
+        # Cross-plan duplicate: sharding bucket 0 + aux_sh bucket 1!
+        m_x = nn.Sequential(nn.Linear(4, 4, bias=False), nn.Linear(4, 4, bias=False))
+        w_t, w_a = m_x[0].weight, m_x[1].weight
+        tr_x = build_sharding_plan(
+            [MatrixParamSpec("w_t", w_t, 0, "mlp"), MatrixParamSpec("w_a", w_a, 1, "aux_conv")],
+            rank=rk,
+            world_size=2,
+        )
+        tr_x.specs_by_rank = [[MatrixParamSpec("w_t", w_t, 0, "mlp"), MatrixParamSpec("w_a", w_a, 1, "aux_conv")], []]
+        ax_x = build_sharding_plan([MatrixParamSpec("w_a", w_a, 1, "aux_conv")], rank=rk, world_size=2)
+        ax_x.specs_by_rank = [[], [MatrixParamSpec("w_a", w_a, 1, "aux_conv")]]
+        ax_x.owner_of = {id(w_a): 1}
+        tr_x.aux_conv_owner_of = {id(w_a): 1}
+        tr_x.aux_conv_sharding = ax_x
+        em_x = ShardedPowerModelEMA(m_x, sigmas=(0.05,), sharding=tr_x, shard_ema=True, update_every=1)
+        with pytest.raises(RuntimeError, match="conflicting source bucket ranks"):
+            with em_x.swap_in(0.05):
+                pass
+
+    # 2. #1213 [P1] #1: HexaPowerEMASWA with SplitPhaseShardingPlan(has_aux_conv=True, aux_conv_sharding=None)
+    #    actually gathers `_phase_specs["aux_conv"]` AND catches broken explicit `aux_conv_sharding`!
+    import threading as _th
+
+    _bar = _th.Barrier(2)
+    _sends: list[torch.Tensor | None] = [None, None]
+
+    def _mock_ag_2rank(rb: torch.Tensor, sb: torch.Tensor, rk: int) -> None:
+        _sends[rk] = sb.clone()
+        _bar.wait()
+        n = sb.numel()
+        rb[:n].copy_(_sends[0])  # type: ignore[arg-type]
+        rb[n : 2 * n].copy_(_sends[1])  # type: ignore[arg-type]
+        _bar.wait()
+
+    class _AuxModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w0 = nn.Parameter(torch.full((4, 4), 1.0))
+            self.w1 = nn.Parameter(torch.full((4, 4), 2.0))
+            self.aux = nn.Parameter(torch.full((4, 4), 90.0))
+
+    r_models = [_AuxModel(), _AuxModel()]
+    r_hexas: list[HexaPowerEMASWA] = []
+    for rk in (0, 1):
+        m = r_models[rk]
+        tr = build_sharding_plan(
+            [MatrixParamSpec("w0", m.w0, 0, "mlp"), MatrixParamSpec("w1", m.w1, 1, "attn")],
+            rank=rk,
+            world_size=2,
+        )
+        tr.owner_of = {id(m.w0): 0, id(m.w1): 1}
+        tr.specs_by_rank = [[MatrixParamSpec("w0", m.w0, 0, "mlp")], [MatrixParamSpec("w1", m.w1, 1, "attn")]]
+
+        ax_sp = MatrixParamSpec("aux", m.aux, 2, "aux_conv")
+        ax = build_sharding_plan([ax_sp], rank=rk, world_size=2)
+        ax.owner_of = {id(m.aux): 1}
+        ax.specs_by_rank = [[], [ax_sp]]
+
+        tr.aux_conv_owner_of = {id(m.aux): 1}
+        tr.aux_conv_sharding = ax
+        split = NativeSplitPlan(tr, aux_conv_sharding=ax)
+        # Explicitly drop separate aux_conv_sharding -> Hexa MUST gather `_phase_specs["aux_conv"]`!
+        split.aux_conv_sharding = None
+        tr.aux_conv_sharding = None
+        hx = HexaPowerEMASWA(
+            m,
+            sigmas=(0.05,),
+            swa_start_steps={"swa_90": 1},
+            sharding=split,
+            shard_ema=True,
+            all_gather_fn=lambda rb, sb, _rk=rk: _mock_ag_2rank(rb, sb, _rk),
+        )
+        r_hexas.append(hx)
+
+    # Modify rank 1's aux shadow to 14.0 while rank 0's live aux stays 90.0 -> both must reconstruct 14.0!
+    with torch.no_grad():
+        r_models[1].aux.fill_(14.0)
+        for rk in (0, 1):
+            r_hexas[rk].update(step=1, progress=0.5)
+            for idx_l, p_obj in enumerate(r_hexas[rk]._local_param_objs):
+                if p_obj is r_models[rk].aux:
+                    r_hexas[rk].shadows[0.05][idx_l].fill_(14.0)
+    # Run mock 2-rank barrier concurrently via threads so MockCollectiveAllGather completes!
+    import concurrent.futures as _cf
+
+    with _cf.ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(r_hexas[rk].swap_in, 0.05) for rk in (0, 1)]
+        for f in futs:
+            f.result()
+    assert torch.allclose(r_models[0].aux, torch.full((4, 4), 14.0))
+    assert torch.allclose(r_models[1].aux, torch.full((4, 4), 14.0))
+    for rk in (0, 1):
+        r_hexas[rk].swap_out()
+
+    # Broken explicit aux_sh (empty specs) on SplitPhaseShardingPlan(has_aux_conv=True) must FAIL validation!
+    m_brk = _AuxModel()
+    tr_b = build_sharding_plan(
+        [MatrixParamSpec("w0", m_brk.w0, 0, "mlp"), MatrixParamSpec("w1", m_brk.w1, 1, "attn")],
+        rank=0,
+        world_size=2,
+    )
+    ax_good = build_sharding_plan([MatrixParamSpec("aux", m_brk.aux, 2, "aux_conv")], rank=0, world_size=2)
+    ax_good.owner_of = {id(m_brk.aux): 1}
+    ax_good.specs_by_rank = [[], [MatrixParamSpec("aux", m_brk.aux, 2, "aux_conv")]]
+    tr_b.aux_conv_owner_of = {id(m_brk.aux): 1}
+    split_b = NativeSplitPlan(tr_b, aux_conv_sharding=ax_good)
+    ax_empty = build_sharding_plan([], rank=0, world_size=2)
+    ax_empty.specs_by_rank = [[], []]
+    split_b.aux_conv_sharding = ax_empty
+    hx_b = HexaPowerEMASWA(m_brk, sigmas=(0.05,), swa_start_steps={"swa_90": 1}, sharding=split_b, shard_ema=True)
+    with pytest.raises(RuntimeError, match="no matching gather spec"):
+        hx_b.swap_in(0.05)
+
+    # 3. #1208 [P1] #2: HexaPowerEMASWA & LateTailSWA load_state_dict inside `torch.inference_mode()`
+    #    publishes normal non-inference shadows so subsequent `.update()` succeeds cleanly!
+    m_inf = nn.Linear(4, 4, bias=False)
+    hx1 = HexaPowerEMASWA(m_inf, sigmas=(0.05,), swa_tail_fracs=(0.10, 0.05))
+    hx1.update(step=1, progress=0.92)
+    hx1.update(step=2, progress=0.96)
+    sd_hx = hx1.state_dict()
+    hx2 = HexaPowerEMASWA(m_inf, sigmas=(0.05,), swa_tail_fracs=(0.10, 0.05))
+    with torch.inference_mode():
+        hx2.load_state_dict(sd_hx)
+    assert all(not t.is_inference() for sh in hx2.shadows.values() for t in sh)
+    assert all(not t.is_inference() for sh in hx2.swa_shadows.values() if sh is not None for t in sh)
+    hx2.update(step=3, progress=0.98)
+    assert hx2.total_updates == 3 and hx2.swa_counts["swa_90"] == 3 and hx2.swa_counts["swa_95"] == 2
+
+    swa1 = LateTailSWA(m_inf, total_steps=4, start_frac=0.25, dtype=torch.float32)
+    assert swa1.update(step=2) is True
+    sd_swa = swa1.state_dict()
+    swa2 = LateTailSWA(m_inf, total_steps=4, start_frac=0.25, dtype=torch.float32)
+    with torch.inference_mode():
+        swa2.load_state_dict(sd_swa)
+    assert swa2.shadows is not None and all(not t.is_inference() for t in swa2.shadows)
+    assert swa2.update(step=3) is True and swa2.n_avg == 2
+
+    # 4. #1208 [P2] #1 & #2: Capture norm slab raises on exhaustion (call 257) AND on unprepared clipper!
+    zc_cap = FusedGPUZClip(torch.device("cpu"), apply_scale=False, use_triton=False)
+    zc_cap.device = torch.device("cuda")
+    with _um.patch("torch.cuda.is_current_stream_capturing", return_value=True):
+        ptrs = {_next_norm_snapshot(zc_cap).data_ptr() for _ in range(256)}
+        assert len(ptrs) == 256
+        with pytest.raises(RuntimeError, match="exhausted"):
+            _next_norm_snapshot(zc_cap)
+
+    class _UnpreparedClipper:
+        device = torch.device("cuda")
+        _total_norm_buf = torch.zeros(())
+
+    with _um.patch("torch.cuda.is_current_stream_capturing", return_value=True):
+        with pytest.raises(RuntimeError, match="pre-allocated capture norm snapshot slab"):
+            _next_norm_snapshot(_UnpreparedClipper())
+
+    # 5. #1208 [P2] #3: Sparse COO first grad on cached CautiousAdamW clears `_fast_plan` and raises sparse error!
+    p_sp = nn.Parameter(torch.ones(4, 4))
+    ca_sp = CautiousAdamW([p_sp], lr=1e-2, cautious=False, cautious_wd=False, use_triton=False)
+    patch_fast_rings_and_cadamw_wave6(ca_sp)
+    p_sp.grad = torch.ones(4, 4)
+    ca_sp.step()
+    ca_sp._fast_plan = type("_DummyPlan", (), {"cached_all_g_ptrs": [0], "all_params": [p_sp]})()
+    ca_sp._wave6_cadamw_plan_sig = ca_sp._wave6_cadamw_build_sig(ca_sp)  # type: ignore[attr-defined]
+    p_sp.grad = torch.sparse_coo_tensor(torch.tensor([[0], [0]]), torch.tensor([1.0]), (4, 4))
+    with pytest.raises(RuntimeError, match="sparse"):
+        ca_sp.step()
+    assert ca_sp._fast_plan is None
+
+    # 6. #1208 [P2] #4, #5, #6 & #1213 [P2] #2: PipelinedHybridOptimizer profile_timings inheritance,
+    #    CPU split-phase ema_ms, 0 CUDA events when profile_timings=False, and synced elapsed_time when True!
+    class _FakeCUDAEvent2:
+        created: list[Any] = []
+
+        def __init__(self, enable_timing: bool = False) -> None:
+            self.synced = False
+            _FakeCUDAEvent2.created.append(self)
+
+        def record(self, stream: Any = None) -> None:
+            pass
+
+        def query(self) -> bool:
+            return self.synced
+
+        def synchronize(self) -> None:
+            self.synced = True
+
+        def elapsed_time(self, end: "_FakeCUDAEvent2") -> float:
+            if not end.synced:
+                raise RuntimeError("CUDA error: device not ready")
+            return 1.5
+
+    class _NoopOpt6(torch.optim.Optimizer):
+        def __init__(self, ps: list[nn.Parameter]) -> None:
+            super().__init__(ps, {"lr": 1e-3})
+
+        def step(self, closure: Any = None) -> dict[str, float]:
+            return {}
+
+    w_m = nn.Parameter(torch.ones(4, 4))
+    w_a = nn.Parameter(torch.ones(4, 4))
+    specs_6 = [MatrixParamSpec("w_m", w_m, 0, "mlp"), MatrixParamSpec("w_a", w_a, 1, "attn")]
+    sh_6 = build_sharding_plan(specs_6, rank=0, world_size=2)
+    m_ag6 = MockCollectiveAllGather(world_size=1)
+    sp_6 = SplitPhaseShardingPlan(
+        sh_6,
+        default_comm_dtype=torch.float32,
+        all_gather_op=lambda rb, sb, _g, _a: (rb.copy_(sb.repeat(2)), None)[1],
+    )
+    m6, a6 = _NoopOpt6([w_m]), _NoopOpt6([w_a])
+    comp6 = CompositeMatrixOptimizer([m6, a6], mlp_opt=m6, attn_opt=a6, route_fn=lambda s: s.role == "mlp")
+    part6 = ParameterPartition(matrix_params=specs_6, embedding_params=[], norm_params=[])
+    h_base = HybridOptimizer(comp6, None, part6, sharding=sh_6, shard_optimizer=True)
+    h_base.profile_timings = False
+    p_opt = PipelinedHybridOptimizer(h_base, sp_6, comm_dtype=torch.float32, fuse_apply_to_sendbuf=False)
+    assert p_opt.profile_timings is False
+
+    class _EMA6:
+        is_sharded = False
+
+        def update(self, step: int) -> None:
+            pass
+
+    # CPU split-phase records ema_ms
+    with _um.patch("torch.cuda.is_available", return_value=False):
+        t_cpu = p_opt.step_async(ema=_EMA6(), ema_step=1)()
+    assert "ema_ms" in t_cpu and t_cpu["ema_ms"] >= 0.0
+
+    # CUDA split-phase with profile_timings=False allocates 0 CUDA events
+    _FakeCUDAEvent2.created.clear()
+    with _um.patch("torch.cuda.is_available", return_value=True), _um.patch(
+        "torch.cuda.is_current_stream_capturing", return_value=False
+    ), _um.patch("torch.cuda.Event", _FakeCUDAEvent2):
+        t_c0 = p_opt.step_async(ema=_EMA6(), ema_step=1)()
+    assert len(_FakeCUDAEvent2.created) == 0 and t_c0["sync_ms"] == 0.0
+
+    # CUDA split-phase with profile_timings=True synchronizes EVERY event pair before elapsed_time()!
+    p_opt.profile_timings = True
+    _FakeCUDAEvent2.created.clear()
+    with _um.patch("torch.cuda.is_available", return_value=True), _um.patch(
+        "torch.cuda.is_current_stream_capturing", return_value=False
+    ), _um.patch("torch.cuda.Event", _FakeCUDAEvent2):
+        t_c1 = p_opt.step_async(ema=_EMA6(), ema_step=1)()
+    assert len(_FakeCUDAEvent2.created) > 0
+    assert t_c1["sync_ms"] == pytest.approx(6.0)
+    assert t_c1["ema_ms"] == pytest.approx(1.5)
+
+
+
+
+
+
+
+
 

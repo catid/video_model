@@ -119,11 +119,16 @@ def test_fused_zclip_cpu_parity_and_patch_roundtrip() -> None:
             g = torch.randn_like(pr) * scale
             pr.grad = g.clone()
             pw.grad = g.clone()
+        exact_norm = torch.linalg.vector_norm(
+            torch.stack([torch.linalg.vector_norm(pw.grad, dtype=torch.float32) for pw in params_w6])
+        )
         n_ref = ref_zc.clip(params_ref)
         n_w6 = w6_zc.clip(params_w6)
-        assert torch.allclose(n_w6, n_ref, rtol=1e-5, atol=1e-5), f"step={step}: {n_w6} vs {n_ref}"
+        assert torch.allclose(n_w6, exact_norm, rtol=1e-5, atol=1e-5), f"step={step}: {n_w6} vs {exact_norm}"
+        assert torch.allclose(n_w6, n_ref, rtol=2e-3, atol=1e-3), f"step={step}: {n_w6} vs {n_ref}"
         for pr, pw in zip(params_ref, params_w6):
-            assert torch.allclose(pw.grad.float(), pr.grad.float(), rtol=1e-5, atol=1e-5)
+            tol = 1e-2 if pr.dtype == torch.bfloat16 else 2e-3
+            assert torch.allclose(pw.grad.float(), pr.grad.float(), rtol=tol, atol=tol)
 
     # Empty grads edge case
     for pw in params_w6:
@@ -325,15 +330,30 @@ def test_gpu_p1_fused_zclip_canonical_device_and_wave6_parity() -> None:
                 assert torch.isfinite(pw.grad).all()
                 assert float(pw.grad.abs().max().item()) == 0.0
         else:
+            raw_w6_grads = [pw.grad.detach().clone() for pw in params_w6]
+            exact_f32_norm = float(
+                torch.linalg.vector_norm(
+                    torch.stack([g0.float().norm() for g0 in raw_w6_grads])
+                ).item()
+            )
             n_ref = ref_zc.clip(params_ref)
             n_w6 = w6_zc.clip(params_w6)
             torch.cuda.synchronize(dev)
+            # #934 [P1] #5: Wave-6 computes exact FP32 norms for BF16/FP16 grads (avoiding
+            # `GPUZClip`'s BF16-truncated `_foreach_norm` on the (64,64) BF16 tensor).
+            rel_exact = abs(float(n_w6.item()) - exact_f32_norm) / max(exact_f32_norm, 1e-8)
+            assert rel_exact < 1e-5, f"step={step}: norm rel_err vs exact FP32={rel_exact}"
             rel_n = abs(float(n_w6.item()) - float(n_ref.item())) / max(float(n_ref.item()), 1e-8)
-            assert rel_n < 1e-5, f"step={step}: norm rel_err={rel_n}"
-            for pr, pw in zip(params_ref, params_w6):
+            assert rel_n < 2e-4, f"step={step}: norm rel_err vs GPUZClip={rel_n}"
+            w6_scale = float(w6_zc.clip_scale.item())
+            for pr, pw, g0 in zip(params_ref, params_w6, raw_w6_grads):
+                exp_pw = (g0.float() * w6_scale).to(dtype=pw.dtype)
+                diff_exact = (pw.grad.float() - exp_pw.float()).abs().max().item()
+                denom_exact = max(exp_pw.float().abs().max().item(), 1e-6)
+                assert diff_exact / denom_exact < (1e-2 if pw.dtype == torch.bfloat16 else 1e-6)
                 diff = (pw.grad.float() - pr.grad.float()).abs().max().item()
                 denom = max(pr.grad.float().abs().max().item(), 1e-6)
-                tol = 1e-2 if pr.dtype == torch.bfloat16 else 1e-5
+                tol = 1e-2 if pr.dtype == torch.bfloat16 else 2e-4
                 assert diff / denom < tol, f"step={step}, dtype={pr.dtype}: grad rel_err={diff/denom}"
 
     # Bitwise determinism + >64 ring wraparound with dynamic grad allocations
@@ -709,3 +729,156 @@ def test_gpu_live_400m_32step_speedup_world1_and_world8() -> None:
     assert results["world1"]["full_pr_gain"] >= 1.5, f"world=1 full PR gain < 1.5ms: {results['world1']}"
     assert results["world1"]["opt_ema_gain"] >= 0.75, f"world=1 opt+ema gain < 0.75ms: {results['world1']}"
     assert results["world8"]["opt_ema_gain"] >= 0.50, f"world=8 opt+ema gain < 0.50ms: {results['world8']}"
+
+
+def test_astra_1257_opt_wave6_bb0530a_regressions() -> None:
+    """CPU regression suite locking all `#1257` `[P0]`/`[P1]`/`[P2]` fixes in `opt_wave6_fused_step.py` & `opt_wave5_gen9_okls_ema.py`."""
+    from types import SimpleNamespace
+    import weakref
+    from second_opt.distributed import SplitPhaseShardingPlan
+    from second_opt.optimizers import it_cancels as _itc
+    from second_opt.optimizers.okls import OKLSOptimizer
+    from second_opt.train import HybridOptimizer
+    from gb300_speedup_lab.opt_ema.opt_wave5_gen9_okls_ema import patch_okls_g9_s3_staggered_refresh
+    from gb300_speedup_lab.opt_ema.opt_wave6_fused_step import (
+        _collect_captured_it_cancels_workspaces,
+        _invalidate_okls_graphs,
+        patch_hybrid_overlap_wave6,
+        patch_okls_wave6,
+    )
+
+    # 1. [P0] #1: `batched_trtri_lower_wave6` must always produce contiguous row-major `P` even on column-major `L`
+    r = 64
+    L_cm = torch.eye(r, dtype=torch.float32).unsqueeze(0).expand(2, r, r).clone().transpose(-1, -2).contiguous().transpose(-1, -2)
+    L_cm[:, 1, 0] = 0.5
+    assert not L_cm.is_contiguous()
+    P_out = batched_trtri_lower_wave6(L_cm, trtri_max_b=16)
+    assert P_out.is_contiguous(), "batched_trtri_lower_wave6 must return row-major contiguous P"
+    assert torch.allclose(P_out @ L_cm, torch.eye(r).unsqueeze(0).expand(2, r, r), atol=1e-5)
+
+    # 1b. #1272 [P2] #1: Empty/non-SPD `check_info=True, out=None` paths must return contiguous row-major `P`
+    L_empty_cm = torch.empty((0, 4, 4), dtype=torch.float32).transpose(-1, -2)
+    assert batched_trtri_lower_wave6(L_empty_cm).is_contiguous()
+    S_bad = torch.stack([torch.eye(8), -torch.eye(8)], dim=0)
+    P_bad_out = batched_cholesky_inv_refresh_wave6(S_bad, shifts=None, check_info=True, out=None)
+    assert P_bad_out.is_contiguous(), "check_info=True fallback with out=None must be contiguous row-major"
+
+    # 1c. #1271 [P2] #2: Partial `stag_bg_pending` without `stag_bg_done_ev`/`stag_bg_cg_warmed_keys` must skip native invalidation
+    partial_bg_db = SimpleNamespace(device=torch.device("cpu"), stag_bg_pending=None, stag_cg_warmed_keys=set())
+    partial_bg_plan = SimpleNamespace(dim_buckets=[partial_bg_db], steady_mono_graph="g", steady_mono_graphs={}, steady_phase_graphs={})
+    fake_opt_bg = SimpleNamespace(
+        _group_plans={0: partial_bg_plan},
+        _invalidate_steady_graphs=lambda: (_ for _ in ()).throw(AssertionError("should skip native invalidation on partial bg schema")),
+    )
+    _invalidate_okls_graphs(fake_opt_bg)  # type: ignore[arg-type]
+    assert partial_bg_plan.steady_mono_graph is None
+
+    # 2. [P1] #4: Wave 6 -> Wave 5 ordering MUST preserve `_guarded_refresh_commit_` NaN rollback!
+    p_ok = torch.nn.Parameter(torch.randn(16, 16))
+    p_ok.grad = torch.randn_like(p_ok)
+    okls = OKLSOptimizer(
+        [p_ok], lr=1e-2, decomp_mode="it_cancels", staggered_refresh=True, use_cudagraph=False
+    )
+    okls.step()
+    patch_okls_wave6(okls)
+    patch_okls_g9_s3_staggered_refresh(okls, split_pole_streams=True)
+    plan = next(iter(okls._group_plans.values()))
+    db = plan.dim_buckets[0]
+    p_before = db.P[0:1].clone()
+    rej_before = okls.refresh_reject_count() if hasattr(okls, "refresh_reject_count") else 0
+    db.S[0:1].fill_(float("nan"))
+    okls._refresh_it_cancels_slice_(plan, db, slice(0, 1), eps=1e-6, materialize_q=True)
+    assert torch.isfinite(db.P[0:1]).all(), "Wave 6 -> Wave 5 bypassed _guarded_refresh_commit_ NaN rollback!"
+    assert torch.equal(db.P[0:1], p_before)
+    if hasattr(okls, "refresh_reject_count"):
+        assert okls.refresh_reject_count() == rej_before + 1
+
+    # 3. [P2] #4: Missing `_add_refresh_rejects_` must NOT disable `_guarded_refresh_commit_`!
+    okls._add_refresh_rejects_ = None  # type: ignore[assignment]
+    db.S[0:1].fill_(float("nan"))
+    okls._refresh_it_cancels_slice_(plan, db, slice(0, 1), eps=1e-6, materialize_q=True)
+    assert torch.isfinite(db.P[0:1]).all() and torch.equal(db.P[0:1], p_before)
+
+    # 4. [P2] #3: Partial legacy bucket schema must NOT raise AttributeError on invalidation
+    legacy_db = SimpleNamespace(device=torch.device("cpu"), stag_cg_warmed_keys=set())
+    legacy_plan = SimpleNamespace(dim_buckets=[legacy_db], steady_mono_graph="g")
+    fake_opt = SimpleNamespace(
+        _group_plans={0: legacy_plan},
+        _invalidate_steady_graphs=lambda: (_ for _ in ()).throw(AssertionError("should skip native invalidation on partial bucket")),
+    )
+    _invalidate_okls_graphs(fake_opt)  # type: ignore[arg-type]
+    assert legacy_plan.steady_mono_graph is None
+
+    # 5. [P1] #3: `_collect_captured_it_cancels_workspaces` pins stream-scoped workspaces against LRU eviction
+    w_t = torch.zeros(8, dtype=torch.float32)
+    w_ref = weakref.ref(w_t.untyped_storage())
+    k_ws = ("_test_1257_ws", -1, 123456, torch.float32, (8,))
+    _itc._WORKSPACE_CACHE[k_ws] = w_t
+    try:
+        retained = _collect_captured_it_cancels_workspaces(torch.device("cpu"), {123456})
+        assert any(t is w_t for t in retained)
+        _itc._WORKSPACE_CACHE.pop(k_ws, None)
+        del w_t
+        gc.collect()
+        assert w_ref() is not None, "Retained workspace storage was freed after cache eviction!"
+        del retained
+        gc.collect()
+    finally:
+        _itc._WORKSPACE_CACHE.pop(k_ws, None)
+
+    # 6. [P1] #2: Verify global `is_split` resolves single-phase ranks without needing `has_composite`
+    p_m = torch.nn.Parameter(torch.randn(8, 8))
+    p_a = torch.nn.Parameter(torch.randn(8, 8))
+    p_aux = torch.nn.Parameter(torch.randn(8))
+    from second_opt.distributed import MatrixParamSpec
+    specs = [
+        MatrixParamSpec(name="blocks.0.mlp.fc1.weight", param=p_m, layer_idx=0, role="mlp"),
+        MatrixParamSpec(name="blocks.0.attn.qkv.weight", param=p_a, layer_idx=0, role="attn"),
+    ]
+    base_sh_r1 = build_sharding_plan(specs, world_size=2, rank=1)
+    sh_r1 = SplitPhaseShardingPlan(
+        base_sh_r1,
+        route_fn=lambda s: ".mlp." in s.name,
+    )
+    assert sh_r1.has_split is True
+    # Even when rank 1 only has `mlp_opt` (`attn_opt=None`), `patch_hybrid_overlap_wave6` cleanly patches
+    comp_r1 = SimpleNamespace(
+        mlp_opt=torch.optim.SGD([p_m], lr=0.1),
+        attn_opt=None,
+        param_groups=[{"params": [p_m], "lr": 0.1}],
+        step=lambda: None,
+    )
+    aux_opt = torch.optim.SGD([p_aux], lr=0.1)
+    hyb_r1 = HybridOptimizer(
+        comp_r1, aux_opt, partition=SimpleNamespace(), sharding=sh_r1, shard_optimizer=True  # type: ignore[arg-type]
+    )
+    assert patch_hybrid_overlap_wave6(hyb_r1) is True
+
+
+@pytest.mark.skipif(not _gpu_available(), reason="CUDA required")
+def test_gpu_astra_1257_p0_cholesky_colmajor_trtri_schur_512_exact() -> None:
+    """Exact GPU reproduction of `#1257 [P0]`: `dim=2048, min_block=512, B=4` must match FP32 oracle with 0 transposed reads!"""
+    dev = torch.device("cuda:0")
+    r = 2048
+    L = torch.eye(r, device=dev, dtype=torch.float32)
+    L[1, 0] = 1.0
+    L[512, 1] = 0.5
+    L[1024, 513] = -0.35
+    S = (L @ L.T).unsqueeze(0).contiguous()  # (1, 2048, 2048)
+    shifts = torch.tensor([1e-3, 1e-2, 1e-1, 1.0], device=dev, dtype=torch.float32)
+
+    P_w6 = batched_cholesky_inv_refresh_wave6(
+        S, shifts=shifts, already_sym=True, min_block=512, check_info=False, trtri_max_b=16
+    )
+    P_ref = batched_cholesky_inv_refresh(
+        S, shifts=shifts, already_sym=True, min_block=512, check_info=False
+    )
+    torch.cuda.synchronize(dev)
+    rel = float((P_w6 - P_ref).abs().max().item()) / max(float(P_ref.abs().max().item()), 1e-8)
+    assert rel < 2e-5, f"#1257 [P0] dim=2048 min_block=512 Schur/TRTRI mismatch: rel={rel}, P_w6[0,0,512,0]={P_w6[0,0,512,0].item():.6f} vs {P_ref[0,0,512,0].item():.6f}"
+    # Verify exact P @ L = I identity check via P @ G @ P^T = I
+    G0 = S[0] + shifts[0] * torch.eye(r, device=dev, dtype=torch.float32)
+    resid = float((P_w6[0, 0] @ G0 @ P_w6[0, 0].T - torch.eye(r, device=dev)).abs().max().item())
+    assert resid < 1e-4, f"Inverse residual too large: {resid}"
+    del L, S, P_w6, P_ref, G0
+    torch.cuda.empty_cache()

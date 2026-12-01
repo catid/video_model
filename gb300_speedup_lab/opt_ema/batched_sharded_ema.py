@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 import torch
 import torch.distributed as dist
@@ -225,25 +225,333 @@ def _same_physical_order(a: torch.Tensor, b: torch.Tensor) -> bool:
     )
 
 
+def _local_plan_attr(plan: Any, name: str, is_wrapper: bool) -> Any:
+    """Read `name` from `plan` without triggering forwarding `@property` delegation to `base_plan` (#1173 [P1] #5)."""
+    if not is_wrapper:
+        return getattr(plan, name, None)
+    d = getattr(plan, "__dict__", None)
+    if isinstance(d, dict):
+        if name in d:
+            return d[name]
+        priv = f"_{name}"
+        if priv in d:
+            return d[priv]
+        if isinstance(getattr(type(plan), name, None), property):
+            return None
+    return getattr(plan, name, None)
+
+
+def _walk_sharding_chain(sharding: Any) -> list[Any]:
+    """Return `[outermost, ..., root]` walking `base_plan` with cycle protection."""
+    chain: list[Any] = []
+    seen_plans: set[int] = set()
+    cur: Any = sharding
+    while cur is not None and id(cur) not in seen_plans:
+        seen_plans.add(id(cur))
+        chain.append(cur)
+        cur = getattr(cur, "base_plan", None)
+    return chain
+
+
+def resolve_sharding_ownership(sharding: Any) -> tuple[dict[int, int], dict[int, int], Any]:
+    """Cycle-safe root->wrapper walk resolving `(effective_owner_of, aux_owner_map, aux_sh)`.
+
+    Precedence (#1117 [P1] #4, #1173 [P1] #5):
+      - Walks arbitrarily deep `base_plan` chains with cycle protection.
+      - Outer wrappers ALWAYS override deeper `base_plan` entries on conflict (and forwarding
+        `@property` attributes on wrappers never re-apply `base_plan` maps on top of wrapper `owner_of`).
+      - Within each wrapper level: specs < explicit `owner_of` < `aux_conv_sharding` < explicit `aux_conv_owner_of`.
+      - `aux_sh` is the outermost non-None `aux_conv_sharding` along the chain.
+    """
+    chain = _walk_sharding_chain(sharding)
+    n_chain = len(chain)
+
+    aux_sh: Any = None
+    for idx, cur_p in enumerate(chain):
+        cand = _local_plan_attr(cur_p, "aux_conv_sharding", is_wrapper=(idx < n_chain - 1))
+        if cand is not None:
+            aux_sh = cand
+            break
+
+    owner_of: dict[int, int] = {}
+    aux_owner_map: dict[int, int] = {}
+    for idx in range(n_chain - 1, -1, -1):
+        cur_p = chain[idx]
+        is_wrap = idx < n_chain - 1
+        sbr = _local_plan_attr(cur_p, "specs_by_rank", is_wrapper=is_wrap)
+        if sbr is not None:
+            for r_idx, specs in enumerate(sbr):
+                for sp in specs:
+                    owner_of[id(sp.param)] = r_idx
+        elif not is_wrap:
+            my_rk = int(getattr(cur_p, "rank", 0))
+            remote_rk = 1 if my_rk == 0 else 0
+            for sp in getattr(cur_p, "all_specs", ()):
+                owner_of.setdefault(id(sp.param), remote_rk)
+            for sp in getattr(cur_p, "owned_specs", ()):
+                owner_of[id(sp.param)] = my_rk
+
+        cur_own = _local_plan_attr(cur_p, "owner_of", is_wrapper=is_wrap)
+        if isinstance(cur_own, dict):
+            for pid, rk in cur_own.items():
+                owner_of[pid] = int(rk)
+
+        cur_aux_sh = _local_plan_attr(cur_p, "aux_conv_sharding", is_wrapper=is_wrap)
+        if cur_aux_sh is not None:
+            aux_sbr = getattr(cur_aux_sh, "specs_by_rank", None)
+            if aux_sbr is not None:
+                for r_idx, specs in enumerate(aux_sbr):
+                    for sp in specs:
+                        owner_of[id(sp.param)] = r_idx
+                        aux_owner_map[id(sp.param)] = r_idx
+            else:
+                my_rk = int(getattr(cur_aux_sh, "rank", getattr(cur_p, "rank", 0)))
+                remote_rk = 1 if my_rk == 0 else 0
+                for sp in getattr(cur_aux_sh, "all_specs", ()):
+                    owner_of.setdefault(id(sp.param), remote_rk)
+                    aux_owner_map.setdefault(id(sp.param), remote_rk)
+                for sp in getattr(cur_aux_sh, "owned_specs", ()):
+                    owner_of[id(sp.param)] = my_rk
+                    aux_owner_map[id(sp.param)] = my_rk
+            aux_own = getattr(cur_aux_sh, "owner_of", None)
+            if isinstance(aux_own, dict):
+                for pid, rk in aux_own.items():
+                    irk = int(rk)
+                    owner_of[pid] = irk
+                    aux_owner_map[pid] = irk
+
+        cur_aux_map = _local_plan_attr(cur_p, "aux_conv_owner_of", is_wrapper=is_wrap)
+        if isinstance(cur_aux_map, dict):
+            for pid, rk in cur_aux_map.items():
+                irk = int(rk)
+                owner_of[pid] = irk
+                aux_owner_map[pid] = irk
+
+    return owner_of, aux_owner_map, aux_sh
+
+
+def all_params_local_in_sharding(sharding: Any, tracked_lists: Sequence[Any]) -> bool:
+    """Zero-alloc cycle-safe wrapper-wins check that EVERY param in `tracked_lists` is owned by `sharding.rank`."""
+    chain = _walk_sharding_chain(sharding)
+    n_chain = len(chain)
+    my_rank = int(sharding.rank)
+    lookup_dicts: list[dict[int, int]] = []
+    need_full_fallback = False
+    for idx, cur_p in enumerate(chain):
+        is_wrap = idx < n_chain - 1
+        ao = _local_plan_attr(cur_p, "aux_conv_owner_of", is_wrapper=is_wrap)
+        if isinstance(ao, dict) and ao:
+            lookup_dicts.append(ao)
+        aux_sh = _local_plan_attr(cur_p, "aux_conv_sharding", is_wrapper=is_wrap)
+        if aux_sh is not None:
+            aux_own = getattr(aux_sh, "owner_of", None)
+            if isinstance(aux_own, dict):
+                if aux_own:
+                    lookup_dicts.append(aux_own)
+            elif getattr(aux_sh, "specs_by_rank", None) is not None or getattr(aux_sh, "all_specs", ()):
+                need_full_fallback = True
+                break
+        own = _local_plan_attr(cur_p, "owner_of", is_wrapper=is_wrap)
+        if isinstance(own, dict):
+            if own:
+                lookup_dicts.append(own)
+        elif not is_wrap and (
+            getattr(cur_p, "specs_by_rank", None) is not None or getattr(cur_p, "all_specs", ())
+        ):
+            need_full_fallback = True
+            break
+    if need_full_fallback:
+        owner_of, _, _ = resolve_sharding_ownership(sharding)
+        _get = owner_of.get
+        for lst in tracked_lists:
+            for p in lst:
+                owner = _get(id(p))
+                if owner is not None and owner != my_rank:
+                    return False
+        return True
+    if not lookup_dicts:
+        return True
+    if len(lookup_dicts) == 1:
+        _get = lookup_dicts[0].get
+        for lst in tracked_lists:
+            for p in lst:
+                owner = _get(id(p))
+                if owner is not None and owner != my_rank:
+                    return False
+        return True
+    for lst in tracked_lists:
+        for p in lst:
+            pid = id(p)
+            for d in lookup_dicts:
+                owner = d.get(pid)
+                if owner is not None:
+                    if owner != my_rank:
+                        return False
+                    break
+    return True
+
+
+def _record_gathered_owner(out: dict[int, int], pid: int, r_idx: int, cls_name: str) -> None:
+    prev = out.get(pid)
+    if prev is not None and prev != r_idx:
+        raise RuntimeError(
+            f"{cls_name}: duplicate gather spec for parameter across conflicting source bucket ranks "
+            f"({prev} vs {r_idx})."
+        )
+    out[pid] = r_idx
+
+
+def _collect_plan_gathered_owners(
+    plan: Any,
+    out: dict[int, int],
+    *,
+    cls_name: str = "ShardedEMA",
+) -> None:
+    """Record `id(sp.param) -> source_bucket_rank` for specs that `plan` actually gathers.
+
+    Closes `#1208 [P1] #1`: raises immediately if any parameter appears in conflicting source rank buckets.
+    """
+    sbr = getattr(plan, "specs_by_rank", None)
+    if sbr is not None:
+        for r_idx, specs in enumerate(sbr):
+            for sp in specs:
+                _record_gathered_owner(out, id(sp.param), r_idx, cls_name)
+    else:
+        plan_own = getattr(plan, "owner_of", None)
+        my_rk = int(getattr(plan, "rank", 0))
+        owned_ids = {id(sp.param) for sp in getattr(plan, "owned_specs", ())}
+        for sp in getattr(plan, "all_specs", ()):
+            pid = id(sp.param)
+            if isinstance(plan_own, dict) and pid in plan_own:
+                src_rk = int(plan_own[pid])
+            elif pid in owned_ids:
+                src_rk = my_rk
+            else:
+                src_rk = 1 if my_rk == 0 else 0
+            _record_gathered_owner(out, pid, src_rk, cls_name)
+
+
+def validate_aux_gather_coverage(
+    sharding: Any,
+    all_params: Iterable[Any],
+    *,
+    allow_custom_gather: bool = False,
+    sync_aux_separately_even_if_has_aux_conv: bool = False,
+    cls_name: str = "ShardedEMA",
+) -> tuple[dict[int, int], dict[int, int], Any, dict[int, int]]:
+    """Validate symmetric multi-rank gather coverage & source-bucket rank for EVERY `aux_conv_owner_of` param.
+
+    Closes `#1173 [P1] #1/#2`, `#1208 [P1] #1` (rejects conflicting duplicate gather source buckets),
+    and `#1213 [P1] #1` (matches exact aux-gather sources executed by callers: `aux_sh` when present for
+    separate-aux callers, or `_phase_specs["aux_conv"]` when `has_aux_conv` handles aux gather directly).
+    """
+    owner_of, aux_owner_map, aux_sh = resolve_sharding_ownership(sharding)
+    has_aux_conv = bool(getattr(sharding, "has_aux_conv", False))
+    need_aux_sync = bool(
+        aux_sh is not None
+        and aux_sh is not sharding
+        and (sync_aux_separately_even_if_has_aux_conv or not has_aux_conv)
+    )
+    use_phase_aux = bool(has_aux_conv and not need_aux_sync)
+
+    gathered_owner_by_pid: dict[int, int] = {}
+    _collect_plan_gathered_owners(sharding, gathered_owner_by_pid, cls_name=cls_name)
+    # #1173 [P1] #1 & #1213 [P1] #1: Credit `_phase_specs["aux_conv"]` iff the caller actually gathers it!
+    if use_phase_aux:
+        phase_specs = getattr(sharding, "_phase_specs", None)
+        if isinstance(phase_specs, dict) and "aux_conv" in phase_specs:
+            for r_idx, specs in enumerate(phase_specs["aux_conv"]):
+                for sp in specs:
+                    _record_gathered_owner(gathered_owner_by_pid, id(sp.param), r_idx, cls_name)
+    if need_aux_sync and aux_sh is not None:
+        _collect_plan_gathered_owners(aux_sh, gathered_owner_by_pid, cls_name=cls_name)
+
+    if aux_owner_map and not allow_custom_gather:
+        for p in all_params:
+            pid = id(p)
+            if pid not in aux_owner_map:
+                continue
+            expected_owner = owner_of.get(pid)
+            if expected_owner is None:
+                continue
+            # #1173 [P1] #2: Validate on EVERY rank (including owner rank!) to eliminate DDP deadlock,
+            # AND verify that the gathered spec's source bucket rank matches `expected_owner`!
+            if pid not in gathered_owner_by_pid:
+                raise RuntimeError(
+                    f"{cls_name}: aux_conv_owner_of parameter (owner rank {expected_owner}) has no matching "
+                    f"gather spec in sharding or aux_conv_sharding (would leave weights stale or deadlock DDP)."
+                )
+            if gathered_owner_by_pid[pid] != expected_owner:
+                raise RuntimeError(
+                    f"{cls_name}: aux_conv_owner_of parameter has effective owner rank {expected_owner}, "
+                    f"but gather spec is placed in source bucket rank {gathered_owner_by_pid[pid]}."
+                )
+
+    return owner_of, aux_owner_map, aux_sh, gathered_owner_by_pid
+
+
+def _clone_shadow_tensor(p: torch.Tensor) -> torch.Tensor:
+    """Clone parameter into an EMA/SWA shadow keeping FP32 precision for FP16/BF16 weights."""
+    target_dtype = torch.float32 if p.dtype in (torch.float16, torch.bfloat16) else p.dtype
+    t = p.detach().to(dtype=target_dtype, copy=True)
+    if p.ndim == 4 and p.is_contiguous(memory_format=torch.channels_last):
+        t = t.contiguous(memory_format=torch.channels_last)
+    elif p.ndim == 5 and p.is_contiguous(memory_format=torch.channels_last_3d):
+        t = t.contiguous(memory_format=torch.channels_last_3d)
+    return t
+
+
+def _parse_swa_tail_fracs_local(raw: Any) -> list[float]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        parts = [s.strip() for s in raw.split(",") if s.strip()]
+        vals = [float(x) for x in parts]
+    else:
+        vals = [float(x) for x in raw]
+    out: list[float] = []
+    for v in vals:
+        if not (0.0 < v < 1.0):
+            raise ValueError(f"swa_tail_frac must lie in (0, 1), got {v}")
+        out.append(v)
+    return out
+
+
+def _swa_key_for_start_frac(start_frac: float, used_keys: set[str]) -> str:
+    pct = start_frac * 100.0
+    if abs(pct - round(pct)) < 1e-4:
+        base = f"swa_{int(round(pct))}"
+    else:
+        base = f"swa_{pct:.2f}".rstrip("0").rstrip(".")
+    key = base
+    idx = 2
+    while key in used_keys:
+        key = f"{base}_{idx}"
+        idx += 1
+    return key
+
+
 class ShardedPowerModelEMA:
-    """ZeRO-1 sharded, 1-launch batched Triton Karras EDM2 Power-Function EMA.
+    """ZeRO-1 sharded, 1-launch batched Triton Karras EDM2 Power-Function EMA + Late-Tail SWA.
 
     Drop-in replacement for `second_opt.vos.train_vos.PowerModelEMA`:
-      - Tracks only locally owned matrix params (`sharding.owned_params`) + replicated auxiliary
-        params when `sharding` has `world_size > 1` and `shard_ema=True` (saving 7/8 of matrix EMA
-        VRAM, `-4.05 GB` on 8-GPU `corrgdn2_v2_2048_l8`, and `6.73x` HBM traffic).
+      - Tracks only locally owned matrix params (`sharding.owned_params`) + owned sharded aux_conv
+        + replicated auxiliary params when `sharding` has `world_size > 1` and `shard_ema=True`.
+      - Keeps FP32 shadows for FP16/BF16 weights so small EMA/SWA updates never vanish to rounding.
       - Uses a single batched Triton kernel launch across all flat-contiguous CUDA FP32 params
         (including `channels_last` 4D conv weights via `is_flat_contiguous`).
       - Uses exact EDM2 cadence compensation `beta(t) = (1 - k/t)^(gamma + 1)` with default `k=4`.
       - Reconstructs full FP32 weights across all ranks inside `swap_in(sigma)` via `sharding`
-        FP32 `all_gather` (or an optional `all_gather_fn` callback for 1-GPU simulated multi-rank tests).
-      - Optionally maintains a Late-Tail SWA shadow (`swa_start_step`) fused into the same launch.
+        FP32 `all_gather` (or an optional `all_gather_fn` callback) and invalidates `HyenaND3D`
+        evaluation filter caches on BOTH swap-in and restore!
+      - Supports independent Late-Tail SWA slots (`swa_start_step`, `swa_fracs`, `swa_tail_fracs`,
+        `swa_update_every`) and exposes live trainer `eval_keys` / `active_swa_keys`.
     """
 
     def __init__(
         self,
         model: nn.Module,
-        sigmas: list[float],
+        sigmas: Sequence[float],
         *,
         update_every: int = 4,
         sharding: ShardingPlan | None = None,
@@ -251,6 +559,9 @@ class ShardedPowerModelEMA:
         process_group: Any = None,
         all_gather_fn: Callable[[ShardingPlan], None] | None = None,
         swa_start_step: int | None = None,
+        swa_fracs: Sequence[float] | None = None,
+        swa_tail_fracs: Sequence[float] | str | None = None,
+        swa_update_every: int = 1,
         use_triton: bool = True,
         block_size: int = _EMA_BLOCK,
     ) -> None:
@@ -258,15 +569,22 @@ class ShardedPowerModelEMA:
             raise ValueError("ShardedPowerModelEMA requires at least one positive sigma_rel value")
         if update_every < 1:
             raise ValueError(f"update_every must be >= 1, got {update_every}")
+        if swa_update_every < 1:
+            raise ValueError(f"swa_update_every must be >= 1, got {swa_update_every}")
         if block_size < 64 or (block_size & (block_size - 1)) != 0:
             raise ValueError(f"block_size must be a power of 2 >= 64, got {block_size}")
 
-        self.decays: list[float] = [float(s) for s in sigmas]
-        self.sigmas: list[float] = list(self.decays)
+        # Deduplicate repeated sigmas while preserving exact first-seen order
+        dedup_sigmas: list[float] = list(dict.fromkeys(float(s) for s in sigmas))
+        self._model = model
+        self.decays: list[float] = list(dedup_sigmas)
+        self.sigmas: list[float] = list(dedup_sigmas)
         self.gammas: dict[float, float] = {s: edm2_sigma_to_gamma(s) for s in self.sigmas}
         self.update_every: int = int(update_every)
+        self.swa_update_every: int = int(swa_update_every)
         self.sharding: ShardingPlan | None = sharding
         self.shard_ema: bool = bool(shard_ema and sharding is not None and sharding.world_size > 1)
+        self._strict_local_ownership: bool = True
         self._process_group = process_group
         self._all_gather_fn = all_gather_fn
         self.swa_start_step: int | None = None if swa_start_step is None else int(swa_start_step)
@@ -278,6 +596,8 @@ class ShardedPowerModelEMA:
         seen: set[int] = set()
         self._all_param_objs: list[nn.Parameter] = []
         self._all_params: list[torch.Tensor] = []
+        self._swapped_in: bool = False
+        self._backup: list[torch.Tensor] | None = None
         for p in model.parameters():
             pid = id(p)
             if pid not in seen:
@@ -285,32 +605,66 @@ class ShardedPowerModelEMA:
                 self._all_param_objs.append(p)
                 self._all_params.append(p.data)
 
-        # Select locally tracked subset: owned matrix params + all replicated aux params
+        # Select locally tracked subset: owned matrix params + owned sharded aux_conv + replicated aux
+        self._local_indices: list[int] = []
         self._local_params: list[torch.Tensor] = []
         self._local_param_objs: list[nn.Parameter] = []
         if self.shard_ema and self.sharding is not None:
-            owner_of = self.sharding.owner_of
-            my_rank = self.sharding.rank
-            for p_obj, p_data in zip(self._all_param_objs, self._all_params):
+            owner_of, _aux_map, _aux_sh = resolve_sharding_ownership(self.sharding)
+            my_rank = int(self.sharding.rank)
+            for idx, (p_obj, p_data) in enumerate(zip(self._all_param_objs, self._all_params)):
                 if owner_of.get(id(p_obj), my_rank) == my_rank:
+                    self._local_indices.append(idx)
                     self._local_param_objs.append(p_obj)
                     self._local_params.append(p_data)
         else:
+            self._local_indices = list(range(len(self._all_param_objs)))
             self._local_param_objs = list(self._all_param_objs)
             self._local_params = list(self._all_params)
 
         # Alias `_params` to local tracked params so downstream code (e.g. ema_prox) matches shadow lengths
         self._params: list[torch.Tensor] = self._local_params
 
-        # Clone preserves exact memory format (incl. channels_last 4D conv weights!)
+        # Keep FP32 shadows for FP16/BF16 params (preserving channels_last memory format!)
         self.shadows: dict[float, list[torch.Tensor]] = {
-            s: [p.detach().clone() for p in self._local_params] for s in self.sigmas
+            s: [_clone_shadow_tensor(p) for p in self._local_params] for s in self.sigmas
         }
-        self.swa_shadow: list[torch.Tensor] | None = (
-            [p.detach().clone() for p in self._local_params]
-            if self.swa_start_step is not None
-            else None
-        )
+
+        # Resolve Late-Tail SWA slots (progress-based & step-based)
+        start_fracs_list: list[float] = []
+        if swa_fracs is not None:
+            for f in swa_fracs:
+                fv = float(f)
+                if not (0.0 <= fv < 1.0):
+                    raise ValueError(f"swa_frac must lie in [0, 1), got {fv}")
+                start_fracs_list.append(fv)
+        if swa_tail_fracs is not None:
+            for tf in _parse_swa_tail_fracs_local(swa_tail_fracs):
+                start_fracs_list.append(round(1.0 - float(tf), 6))
+        uniq_fracs: list[float] = []
+        for fv in sorted(start_fracs_list):
+            if not any(abs(fv - u) < 1e-6 for u in uniq_fracs):
+                uniq_fracs.append(fv)
+
+        self.swa_start_fracs: dict[str, float] = {}
+        self.swa_keys: list[str] = []
+        used_keys: set[str] = set()
+        for fv in uniq_fracs:
+            k = _swa_key_for_start_frac(fv, used_keys)
+            used_keys.add(k)
+            self.swa_start_fracs[k] = fv
+            self.swa_keys.append(k)
+        if self.swa_start_step is not None and "swa" not in used_keys:
+            used_keys.add("swa")
+            self.swa_keys.append("swa")
+
+        self.swa_shadows: dict[str, list[torch.Tensor]] = {
+            k: [_clone_shadow_tensor(p) for p in self._local_params] for k in self.swa_keys
+        }
+        self.swa_counts: dict[str, int] = {k: 0 for k in self.swa_keys}
+        self._swa_started: dict[str, bool] = {k: False for k in self.swa_keys}
+        self.swa_shadow: list[torch.Tensor] | None = self.swa_shadows.get("swa")
+
         self._same_dtype: bool = all(
             p.dtype == self.shadows[self.sigmas[0]][i].dtype
             for i, p in enumerate(self._local_params)
@@ -326,6 +680,20 @@ class ShardedPowerModelEMA:
         return self.shard_ema
 
     @property
+    def active_swa_keys(self) -> list[str]:
+        """Return SWA slot keys that have accumulated at least 1 update."""
+        return [k for k in self.swa_keys if self.swa_counts[k] > 0]
+
+    @property
+    def eval_keys(self) -> list[float | str]:
+        """All evaluable keys: EDM2 sigmas + currently active Late-Tail SWA slots."""
+        return list(self.sigmas) + self.active_swa_keys
+
+    @property
+    def swa_count(self) -> int:
+        return int(self.swa_counts.get("swa", 0))
+
+    @property
     def tracked_numel(self) -> int:
         return sum(int(p.numel()) for p in self._local_params)
 
@@ -339,10 +707,14 @@ class ShardedPowerModelEMA:
         for sh_list in self.shadows.values():
             for t in sh_list:
                 total += t.numel() * t.element_size()
-        if self.swa_shadow is not None:
-            for t in self.swa_shadow:
+        for sh_list in self.swa_shadows.values():
+            for t in sh_list:
                 total += t.numel() * t.element_size()
         return total
+
+    @staticmethod
+    def _tensor_view_meta(t: torch.Tensor) -> tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype, torch.device]:
+        return (t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype, t.device)
 
     def _rebuild_triton_plans(self) -> None:
         self._triton_plans.clear()
@@ -360,9 +732,8 @@ class ShardedPowerModelEMA:
                 and p.numel() > 0
                 and is_flat_contiguous(p)
                 and all(_same_physical_order(p, self.shadows[s][idx]) for s in self.sigmas)
-                and (
-                    self.swa_shadow is None
-                    or _same_physical_order(p, self.swa_shadow[idx])
+                and all(
+                    _same_physical_order(p, self.swa_shadows[k][idx]) for k in self.swa_keys
                 )
             )
             if eligible:
@@ -376,6 +747,7 @@ class ShardedPowerModelEMA:
                 sizes, self._block_size, dev
             )
             p_ptrs = tuple(self._local_params[i].data_ptr() for i in idxs)
+            p_meta = tuple(self._tensor_view_meta(self._local_params[i]) for i in idxs)
             p_ptrs_dev = torch.tensor(p_ptrs, device=dev, dtype=torch.int64)
             s_ptrs_dev = [
                 torch.tensor(
@@ -385,15 +757,14 @@ class ShardedPowerModelEMA:
                 )
                 for s in self.sigmas
             ]
-            swa_ptrs_dev = (
-                torch.tensor(
-                    [self.swa_shadow[i].data_ptr() for i in idxs],
+            swa_ptrs_by_key = {
+                k: torch.tensor(
+                    [self.swa_shadows[k][i].data_ptr() for i in idxs],
                     device=dev,
                     dtype=torch.int64,
                 )
-                if self.swa_shadow is not None
-                else None
-            )
+                for k in self.swa_keys
+            }
             self._triton_plans.append(
                 {
                     "device": dev,
@@ -403,27 +774,61 @@ class ShardedPowerModelEMA:
                     "blk_off_dev": blk_off_dev,
                     "total_blocks": total_blocks,
                     "cached_p_ptrs": p_ptrs,
+                    "cached_p_meta": p_meta,
                     "p_ptrs_dev": p_ptrs_dev,
                     "s_ptrs_dev": s_ptrs_dev,
-                    "swa_ptrs_dev": swa_ptrs_dev,
+                    "swa_ptrs_by_key": swa_ptrs_by_key,
+                    "swa_ptrs_dev": swa_ptrs_by_key.get("swa"),
                 }
             )
 
     def _refresh_plan_ptrs_if_needed(self) -> bool:
-        """Ensure cached param/shadow pointers match current `.data` (returns True if rebuilt)."""
-        # Refresh _local_params from Parameter objects in case p.data was reassigned
-        for i, p_obj in enumerate(self._local_param_objs):
-            if p_obj.data.data_ptr() != self._local_params[i].data_ptr():
+        """Ensure cached param views & pointers match current `.data` (incl. shape/stride/dtype/device)."""
+        rebound = False
+        for i, (p_obj, lp) in enumerate(zip(self._local_param_objs, self._local_params)):
+            if (
+                p_obj.data_ptr() != lp.data_ptr()
+                or p_obj.dtype is not lp.dtype
+                or p_obj.device != lp.device
+                or p_obj.shape != lp.shape
+                or p_obj.stride() != lp.stride()
+            ):
                 self._local_params[i] = p_obj.data
-        for i, p_obj in enumerate(self._all_param_objs):
-            if p_obj.data.data_ptr() != self._all_params[i].data_ptr():
+                rebound = True
+        for i, (p_obj, ap) in enumerate(zip(self._all_param_objs, self._all_params)):
+            if (
+                p_obj.data_ptr() != ap.data_ptr()
+                or p_obj.dtype is not ap.dtype
+                or p_obj.device != ap.device
+                or p_obj.shape != ap.shape
+                or p_obj.stride() != ap.stride()
+            ):
                 self._all_params[i] = p_obj.data
+                rebound = True
+
+        if rebound:
+            # #1054 [P2]: Keep shadow shapes aligned across in-place same-storage reshapes (`p.data = p.data.view(...)`)!
+            for sh_list in list(self.shadows.values()) + list(self.swa_shadows.values()):
+                for i, lp in enumerate(self._local_params):
+                    if sh_list[i].shape != lp.shape and sh_list[i].numel() == lp.numel():
+                        sh_list[i] = sh_list[i].reshape(lp.shape)
+            self._same_dtype = all(
+                p.dtype == self.shadows[self.sigmas[0]][i].dtype
+                for i, p in enumerate(self._local_params)
+            )
+            self._rebuild_triton_plans()
+            return True
 
         for plan in self._triton_plans:
             idxs = plan["indices"]
-            cur_p = tuple(self._local_params[i].data_ptr() for i in idxs)
-            if cur_p != plan["cached_p_ptrs"]:
-                # Layout could have changed if parameter storage was swapped; rebuild safely
+            c_meta = plan["cached_p_meta"]
+            mismatch = False
+            for idx, (ptr, sh, st, dt, dv) in zip(idxs, c_meta):
+                lp = self._local_params[idx]
+                if lp.data_ptr() != ptr or lp.dtype is not dt or lp.device != dv or lp.shape != sh or lp.stride() != st:
+                    mismatch = True
+                    break
+            if mismatch:
                 self._rebuild_triton_plans()
                 return True
         return False
@@ -529,99 +934,194 @@ class ShardedPowerModelEMA:
                 pos += take
 
     @torch.no_grad()
-    def update(self, step: int) -> bool:
-        """Update all local (owned + aux) EMA shadows for `step`. Returns False if skipped by cadence."""
+    def update(self, step: int, *, progress: float | None = None) -> bool:
+        """Update due EDM2 shadows and independent Late-Tail SWA slots. Returns False if nothing due."""
         step_i = int(step)
-        if step_i % self.update_every != 0:
+        edm2_due = (step_i % self.update_every) == 0
+
+        # Evaluate SWA slots independently of `update_every` (matching live `ema_clip.py`!)
+        due_swa: list[tuple[str, float]] = []
+        for k in self.swa_keys:
+            if not self._swa_started[k]:
+                if k in self.swa_start_fracs:
+                    if progress is not None and float(progress) >= self.swa_start_fracs[k]:
+                        self._swa_started[k] = True
+                elif self.swa_start_step is not None and step_i >= self.swa_start_step:
+                    self._swa_started[k] = True
+            if self._swa_started[k]:
+                if self.swa_counts[k] == 0 or (step_i % self.swa_update_every) == 0:
+                    self.swa_counts[k] += 1
+                    if k == "swa":
+                        self._swa_count = self.swa_counts[k]
+                    due_swa.append((k, 1.0 / float(self.swa_counts[k])))
+
+        if not edm2_due and not due_swa:
             return False
 
         self._refresh_plan_ptrs_if_needed()
 
-        weights = [1.0 - self.effective_decay(s, step_i) for s in self.sigmas]
-        all_copy = all(w >= 1.0 - 1e-12 for w in weights)
-
-        swa_active = (
-            self.swa_shadow is not None
-            and self.swa_start_step is not None
-            and step_i >= self.swa_start_step
-        )
-        swa_weight: float | None = None
-        if swa_active:
-            self._swa_count += 1
-            swa_weight = 1.0 / float(self._swa_count)
+        edm2_weights = [1.0 - self.effective_decay(s, step_i) for s in self.sigmas] if edm2_due else []
 
         # 1-launch batched Triton fast path over all flat-contiguous CUDA FP32 tensors
         for plan in self._triton_plans:
-            s_ptrs = list(plan["s_ptrs_dev"])
-            w_vals = list(weights)
-            if swa_active and swa_weight is not None and plan["swa_ptrs_dev"] is not None:
-                if all_copy and swa_weight >= 1.0 - 1e-12:
-                    s_ptrs.append(plan["swa_ptrs_dev"])
-                    w_vals.append(1.0)
-                    self._launch_triton_group(plan, s_ptrs, w_vals, copy_only=True)
-                elif all_copy:
-                    # Copy EMA shadows cleanly, then update SWA with its exact weight
-                    self._launch_triton_group(plan, s_ptrs, w_vals, copy_only=True)
-                    self._launch_triton_group(
-                        plan,
-                        [plan["swa_ptrs_dev"]],
-                        [swa_weight],
-                        copy_only=False,
-                    )
-                else:
-                    s_ptrs.append(plan["swa_ptrs_dev"])
-                    w_vals.append(swa_weight)
-                    self._launch_triton_group(plan, s_ptrs, w_vals, copy_only=False)
-            else:
-                self._launch_triton_group(plan, s_ptrs, w_vals, copy_only=all_copy)
+            copy_ptrs: list[torch.Tensor] = []
+            copy_ws: list[float] = []
+            lerp_ptrs: list[torch.Tensor] = []
+            lerp_ws: list[float] = []
 
-        # Fallback path for CPU, BF16/FP16/FP64, or genuinely non-flat-contiguous tensors
+            if edm2_due:
+                for ptr_t, w in zip(plan["s_ptrs_dev"], edm2_weights):
+                    if w >= 1.0 - 1e-12:
+                        copy_ptrs.append(ptr_t)
+                        copy_ws.append(1.0)
+                    else:
+                        lerp_ptrs.append(ptr_t)
+                        lerp_ws.append(w)
+
+            swa_ptrs_by_key = plan["swa_ptrs_by_key"]
+            for k, swa_w in due_swa:
+                ptr_t = swa_ptrs_by_key.get(k)
+                if ptr_t is None:
+                    continue
+                if swa_w >= 1.0 - 1e-12:
+                    copy_ptrs.append(ptr_t)
+                    copy_ws.append(1.0)
+                else:
+                    lerp_ptrs.append(ptr_t)
+                    lerp_ws.append(swa_w)
+
+            if copy_ptrs:
+                self._launch_triton_group(plan, copy_ptrs, copy_ws, copy_only=True)
+            if lerp_ptrs:
+                self._launch_triton_group(plan, lerp_ptrs, lerp_ws, copy_only=False)
+
+        # Fallback path for CPU, BF16/FP16/FP64 (with FP32 shadows!), or non-flat-contiguous tensors
         if self._fallback_indices:
             fb_params = [self._local_params[i] for i in self._fallback_indices]
-            for s, w in zip(self.sigmas, weights):
-                fb_sh = [self.shadows[s][i] for i in self._fallback_indices]
+            active_fb: list[tuple[list[torch.Tensor], float]] = []
+            if edm2_due:
+                for s, w in zip(self.sigmas, edm2_weights):
+                    active_fb.append(([self.shadows[s][i] for i in self._fallback_indices], w))
+            for k, swa_w in due_swa:
+                active_fb.append(([self.swa_shadows[k][i] for i in self._fallback_indices], swa_w))
+
+            for fb_sh, w in active_fb:
+                same_dt = all(a.dtype == b.dtype for a, b in zip(fb_sh, fb_params))
                 if w >= 1.0 - 1e-12:
-                    torch._foreach_copy_(fb_sh, fb_params)
-                elif all(a.dtype == b.dtype for a, b in zip(fb_sh, fb_params)):
+                    if same_dt:
+                        torch._foreach_copy_(fb_sh, fb_params)
+                    else:
+                        for dst, src in zip(fb_sh, fb_params):
+                            dst.copy_(src.to(dtype=dst.dtype))
+                elif same_dt:
                     torch._foreach_lerp_(fb_sh, fb_params, w)
                 else:
                     for dst, src in zip(fb_sh, fb_params):
                         dst.lerp_(src.to(dtype=dst.dtype), w)
-            if swa_active and swa_weight is not None and self.swa_shadow is not None:
-                fb_swa = [self.swa_shadow[i] for i in self._fallback_indices]
-                if swa_weight >= 1.0 - 1e-12:
-                    torch._foreach_copy_(fb_swa, fb_params)
-                else:
-                    torch._foreach_lerp_(fb_swa, fb_params, swa_weight)
 
         return True
+
+    def _validate_reconstructible_sharding(self) -> Any:
+        """Resolve attached `aux_conv_sharding` and verify symmetric multi-rank gather coverage (#1173 [P1] #1/#2)."""
+        if not self.shard_ema or self.sharding is None:
+            return None
+        allow_custom = bool(
+            self._all_gather_fn is not None
+            or "sync_parameters" in getattr(self.sharding, "__dict__", {})
+        )
+        _owner_of, _aux_map, aux_sh, _gathered = validate_aux_gather_coverage(
+            self.sharding,
+            self._all_param_objs,
+            allow_custom_gather=allow_custom,
+            sync_aux_separately_even_if_has_aux_conv=False,
+            cls_name="ShardedPowerModelEMA",
+        )
+        return aux_sh
 
     @torch.no_grad()
     def _sync_sharded_params_fp32(self) -> None:
         """Reconstruct non-owned matrix parameters in exact FP32 across all ranks."""
         if not self.shard_ema or self.sharding is None:
             return
+        aux_sh = self._validate_reconstructible_sharding()
+        need_aux_sync = bool(
+            aux_sh is not None
+            and aux_sh is not self.sharding
+            and not bool(getattr(self.sharding, "has_aux_conv", False))
+        )
         if self._all_gather_fn is not None:
             self._all_gather_fn(self.sharding)
+            # #1088 [P2]: Custom all_gather_fn callback MUST also reconstruct attached aux_conv_sharding!
+            if need_aux_sync:
+                self._all_gather_fn(aux_sh)
             return
-        if not dist.is_initialized() or self.sharding.world_size <= 1:
+        if self.sharding.world_size <= 1:
+            return
+        has_injected_comm = (
+            getattr(self.sharding, "_all_gather_op", None) is not None
+            or getattr(self.sharding, "all_gather_op", None) is not None
+        )
+        if not dist.is_initialized() and not has_injected_comm:
             return
         # Support both standard ShardingPlan (always FP32) and BF16-capable sharding plans
-        sync_fn = self.sharding.sync_parameters
-        sig = inspect.signature(sync_fn).parameters
-        if "comm_dtype" in sig:
-            sync_fn(group=self._process_group, comm_dtype=torch.float32)  # type: ignore[call-arg]
-        else:
-            sync_fn(group=self._process_group)
+        def _sync_plan(plan: Any) -> None:
+            sync_fn = plan.sync_parameters
+            sig = inspect.signature(sync_fn).parameters
+            if "comm_dtype" in sig:
+                sync_fn(group=self._process_group, comm_dtype=torch.float32)  # type: ignore[call-arg]
+            else:
+                sync_fn(group=self._process_group)
+
+        _sync_plan(self.sharding)
+        # #1029 note: Also sync attached `aux_conv_sharding` on plain ShardingPlans (mirroring HexaPowerEMASWA)!
+        if need_aux_sync:
+            _sync_plan(aux_sh)
+
+    def _invalidate_model_eval_cache(
+        self, invalidate_cache_fn: Callable[[], None] | None
+    ) -> None:
+        if invalidate_cache_fn is not None:
+            invalidate_cache_fn()
+        try:
+            from second_opt.vos.hyena_nd import invalidate_eval_filter_cache
+        except ImportError:
+            invalidate_eval_filter_cache = None  # type: ignore[assignment]
+        if invalidate_eval_filter_cache is not None:
+            invalidate_eval_filter_cache(self._model)
+        for mod in self._model.modules():
+            for attr in ("invalidate_eval_filter_cache", "clear_eval_filter_cache"):
+                m_fn = getattr(mod, attr, None)
+                if callable(m_fn):
+                    m_fn()
 
     @contextlib.contextmanager
-    def swap_in(self, sigma: float | str) -> Iterator[None]:
-        """Swap shadow weights into the model (with exact FP32 all_gather if ZeRO-1 sharded)."""
+    def swap_in(
+        self,
+        sigma: float | str,
+        *,
+        invalidate_cache_fn: Callable[[], None] | None = None,
+    ) -> Iterator[None]:
+        """Swap shadow weights into the model (with exact FP32 all_gather & Hyena cache invalidation)."""
         self._refresh_plan_ptrs_if_needed()
-        if isinstance(sigma, str) and sigma.lower() == "swa":
-            if self.swa_shadow is None:
-                raise KeyError("SWA shadow is not enabled (swa_start_step=None)")
-            sh = self.swa_shadow
+        if isinstance(sigma, str):
+            key_s = sigma.strip()
+            if key_s in self.swa_shadows:
+                sh = self.swa_shadows[key_s]
+            elif key_s.lower() in self.swa_shadows:
+                sh = self.swa_shadows[key_s.lower()]
+            else:
+                try:
+                    f_key = float(key_s)
+                except ValueError as exc:
+                    raise KeyError(
+                        f"Unknown ShardedPowerModelEMA key={sigma!r}; "
+                        f"available sigmas={self.sigmas}, swa={self.swa_keys}"
+                    ) from exc
+                if f_key not in self.shadows:
+                    raise KeyError(
+                        f"Unknown ShardedPowerModelEMA sigma={sigma!r}; available={self.sigmas}"
+                    )
+                sh = self.shadows[f_key]
         else:
             key = float(sigma)
             if key not in self.shadows:
@@ -630,8 +1130,14 @@ class ShardedPowerModelEMA:
                 )
             sh = self.shadows[key]
 
+        if self._swapped_in:
+            raise RuntimeError("ShardedPowerModelEMA.swap_in called while already swapped in.")
+        # #1112/#1173 [P1]: Validate sharding reconstructibility BEFORE mutating live weights!
+        self._validate_reconstructible_sharding()
         # Back up ALL model parameters (owned + remote + aux) so exit restores exact training state
         backup = [p.detach().clone() for p in self._all_params]
+        self._backup = backup
+        self._swapped_in = True
         try:
             if self._local_params:
                 if all(a.dtype == b.dtype for a, b in zip(self._local_params, sh)):
@@ -641,10 +1147,16 @@ class ShardedPowerModelEMA:
                         dst.copy_(src.to(dtype=dst.dtype))
             if self.shard_ema:
                 self._sync_sharded_params_fp32()
+            self._invalidate_model_eval_cache(invalidate_cache_fn)
             yield
         finally:
-            if self._all_params:
-                torch._foreach_copy_(self._all_params, backup)
+            try:
+                if self._all_params:
+                    torch._foreach_copy_(self._all_params, backup)
+            finally:
+                self._swapped_in = False
+                self._backup = None
+            self._invalidate_model_eval_cache(invalidate_cache_fn)
 
 
 @torch.no_grad()
@@ -653,16 +1165,17 @@ def mock_all_gather_models_fp32(
 ) -> None:
     """In-process simulated multi-rank FP32 `all_gather` for 1-GPU ZeRO-1 verification tests.
 
-    Copies each rank's owned matrix parameter tensors into every other rank's corresponding
-    non-owned parameter slots in exact FP32.
+    Copies each rank's owned matrix AND sharded aux_conv parameter tensors into every other
+    rank's corresponding non-owned parameter slots in exact FP32.
     """
     world_size = len(rank_models_and_plans)
     if world_size <= 1:
         return
-    # Verify consistent matrix param ordering across ranks via specs_by_rank
+    # Verify consistent matrix + auxiliary param ordering across ranks via specs_by_rank
     for owner_rank in range(world_size):
         _, owner_plan = rank_models_and_plans[owner_rank]
         owner_specs = owner_plan.specs_by_rank[owner_rank]
+        owner_aux = getattr(owner_plan, "aux_conv_sharding", None)
         for dst_rank in range(world_size):
             if dst_rank == owner_rank:
                 continue
@@ -675,6 +1188,17 @@ def mock_all_gather_models_fp32(
                 )
             for src_spec, dst_spec in zip(owner_specs, dst_specs):
                 dst_spec.param.data.copy_(src_spec.param.data)
+            dst_aux = getattr(dst_plan, "aux_conv_sharding", None)
+            if owner_aux is not None and dst_aux is not None:
+                o_aux_specs = owner_aux.specs_by_rank[owner_rank]
+                d_aux_specs = dst_aux.specs_by_rank[owner_rank]
+                if len(o_aux_specs) != len(d_aux_specs):
+                    raise ValueError(
+                        f"Aux ShardingPlan mismatch between rank {owner_rank} ({len(o_aux_specs)}) "
+                        f"and rank {dst_rank} ({len(d_aux_specs)})"
+                    )
+                for src_spec, dst_spec in zip(o_aux_specs, d_aux_specs):
+                    dst_spec.param.data.copy_(src_spec.param.data)
 
 
 __all__ = [

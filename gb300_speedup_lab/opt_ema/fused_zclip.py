@@ -62,7 +62,8 @@ if _HAS_TRITON:
         Step_ptr,         # (1,) int32 GPU step counter (incremented in-place)
         Mu_ptr,           # (1,) float32 EMA of log(||g||_2) (updated in-place)
         Var_ptr,          # (1,) float32 EMA variance of log(||g||_2) (updated in-place)
-        TotalNorm_ptr,    # (1,) float32 output total grad norm
+        TotalNorm_ptr,    # (1,) float32 static output total grad norm
+        OutNorm_ptr,      # (1,) float32 per-step unaliased total grad norm snapshot
         ClipScale_ptr,    # (1,) float32 output clip scale in [0, 1] (or NaN if unguarded NaN)
         total_blocks,
         num_ctas,
@@ -109,8 +110,8 @@ if _HAS_TRITON:
             # Reset arrival counter for the next step before finishing
             tl.store(Counter_ptr, 0, cache_modifier=".cg")
 
-            step = tl.load(Step_ptr) + 1
-            tl.store(Step_ptr, step)
+            prev_step = tl.load(Step_ptr)
+            step = prev_step + 1
             mu = tl.load(Mu_ptr)
             var = tl.load(Var_ptr)
 
@@ -162,17 +163,21 @@ if _HAS_TRITON:
             scale = tl.where(raw_scale == raw_scale, tl.minimum(raw_scale, 1.0), raw_scale)
 
             if GUARD_NONFINITE:
+                step_out = tl.where(is_nonfinite, prev_step, step)
                 mu_out = tl.where(is_nonfinite, mu, mu_new)
                 var_out = tl.where(is_nonfinite, var, var_new)
                 scale_out = tl.where(is_nonfinite, 0.0, scale)
             else:
+                step_out = step
                 mu_out = mu_new
                 var_out = var_new
                 scale_out = scale
 
+            tl.store(Step_ptr, step_out)
             tl.store(Mu_ptr, mu_out)
             tl.store(Var_ptr, var_out)
             tl.store(TotalNorm_ptr, total_norm)
+            tl.store(OutNorm_ptr, total_norm)
             tl.store(ClipScale_ptr, scale_out)
 
     @triton.jit
@@ -182,6 +187,7 @@ if _HAS_TRITON:
         Mu_ptr,
         Var_ptr,
         TotalNorm_ptr,
+        OutNorm_ptr,
         ClipScale_ptr,
         zmax,
         alpha,
@@ -193,8 +199,8 @@ if _HAS_TRITON:
         """1-CTA finalize used when all grads were on the non-FP32-contiguous path."""
         total_sq = tl.load(TotalSq_ptr)
         total_norm = tl.sqrt(total_sq)
-        step = tl.load(Step_ptr) + 1
-        tl.store(Step_ptr, step)
+        prev_step = tl.load(Step_ptr)
+        step = prev_step + 1
         mu = tl.load(Mu_ptr)
         var = tl.load(Var_ptr)
 
@@ -237,17 +243,21 @@ if _HAS_TRITON:
         scale = tl.where(raw_scale == raw_scale, tl.minimum(raw_scale, 1.0), raw_scale)
 
         if GUARD_NONFINITE:
+            step_out = tl.where(is_nonfinite, prev_step, step)
             mu_out = tl.where(is_nonfinite, mu, mu_new)
             var_out = tl.where(is_nonfinite, var, var_new)
             scale_out = tl.where(is_nonfinite, 0.0, scale)
         else:
+            step_out = step
             mu_out = mu_new
             var_out = var_new
             scale_out = scale
 
+        tl.store(Step_ptr, step_out)
         tl.store(Mu_ptr, mu_out)
         tl.store(Var_ptr, var_out)
         tl.store(TotalNorm_ptr, total_norm)
+        tl.store(OutNorm_ptr, total_norm)
         tl.store(ClipScale_ptr, scale_out)
 
     @triton.jit
@@ -578,6 +588,7 @@ class FusedGPUZClip:
         self._step_buf = torch.zeros((), device=self.device, dtype=torch.int32)
         self._mu = torch.zeros((), device=self.device, dtype=torch.float32)
         self._var = torch.full((), 0.25, device=self.device, dtype=torch.float32)
+        self._total_sq_buf = torch.zeros((), device=self.device, dtype=torch.float32)
         self._total_norm_buf = torch.zeros((), device=self.device, dtype=torch.float32)
         self._clip_scale_buf = torch.ones((), device=self.device, dtype=torch.float32)
         # Canonicalize `torch.device("cuda")` (index=None) -> `torch.device("cuda:<idx>")`
@@ -589,6 +600,14 @@ class FusedGPUZClip:
         self._partials_buf = torch.empty((self._max_ctas,), device=self.device, dtype=torch.float32)
         self._counter_buf = torch.zeros((1,), device=self.device, dtype=torch.int32)
         self._extra_sq_buf = torch.zeros((), device=self.device, dtype=torch.float32)
+
+        # Pre-allocate disjoint 256-slot capture norm slab eagerly so fresh clippers patched inside
+        # CUDA graph capture already have distinct 16-byte-aligned output slots with 0 allocs (#1173 [P2]).
+        if not (self.device.type == "cuda" and torch.cuda.is_current_stream_capturing()):
+            _cap_slab = torch.empty((256, 4), device=self.device, dtype=torch.float32)
+            self._capture_norm_snapshot_slab = _cap_slab
+            self._capture_norm_snapshot_views = [_cap_slab[i, 0] for i in range(256)]
+            self._capture_norm_snapshot_slot = 0
 
         # Cached pointer/schedule state (64-slot event-guarded pinned ring prevents async DMA overwrite)
         self._ptr_ring_size: int = 64
@@ -670,48 +689,95 @@ class FusedGPUZClip:
 
     def _finalize_pytorch(self, total_norm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Exact CPU / non-Triton PyTorch fallback matching `GPUZClip`."""
-        self._step += 1
-        self._step_buf.fill_(self._step)
-        is_nonfinite = not bool(torch.isfinite(total_norm).item()) if not total_norm.is_cuda else ~torch.isfinite(total_norm)
-
-        log_gn = torch.log(total_norm.clamp_min(1e-8))
         warmup_clip = min(self.max_norm, 2.5)
-        if self._step == 1:
-            mu_new = log_gn
-            var_new = self._var
-            dyn_clip = torch.full((), warmup_clip, device=self.device, dtype=torch.float32)
-        elif self._step <= self.warmup_steps:
-            dyn_clip = torch.full((), warmup_clip, device=self.device, dtype=torch.float32)
-            diff = log_gn - self._mu
-            mu_new = self._mu + (1.0 - self.alpha) * diff
-            var_new = self.alpha * self._var + (1.0 - self.alpha) * diff * diff
-        else:
-            std = torch.sqrt(self._var.clamp_min(1e-6))
-            dyn_clip = torch.exp(self._mu + self.zmax * std).clamp(min=self.min_norm, max=self.max_norm)
-            capped_log = torch.minimum(log_gn, torch.log(dyn_clip.clamp_min(1e-8)))
-            diff = capped_log - self._mu
-            mu_new = self._mu + (1.0 - self.alpha) * diff
-            var_new = self.alpha * self._var + (1.0 - self.alpha) * diff * diff
+        log_gn = torch.log(total_norm.clamp_min(1e-8))
 
-        scale = (dyn_clip / total_norm.clamp_min(1e-12)).clamp(max=1.0)
-        if self.guard_nonfinite:
-            if isinstance(is_nonfinite, bool):
-                if is_nonfinite:
-                    scale = torch.zeros((), device=self.device, dtype=torch.float32)
-                else:
-                    self._mu.copy_(mu_new)
-                    self._var.copy_(var_new)
+        if not total_norm.is_cuda:
+            is_nonfinite = not bool(torch.isfinite(total_norm).item())
+            next_step = self._step + 1
+            if next_step == 1:
+                mu_new = log_gn
+                var_new = self._var
+                dyn_clip = torch.full((), warmup_clip, device=self.device, dtype=torch.float32)
+            elif next_step <= self.warmup_steps:
+                dyn_clip = torch.full((), warmup_clip, device=self.device, dtype=torch.float32)
+                diff = log_gn - self._mu
+                mu_new = self._mu + (1.0 - self.alpha) * diff
+                var_new = self.alpha * self._var + (1.0 - self.alpha) * diff * diff
             else:
-                self._mu.copy_(torch.where(is_nonfinite, self._mu, mu_new))
-                self._var.copy_(torch.where(is_nonfinite, self._var, var_new))
-                scale = torch.where(is_nonfinite, torch.zeros_like(scale), scale)
+                std = torch.sqrt(self._var.clamp_min(1e-6))
+                dyn_clip = torch.exp(self._mu + self.zmax * std).clamp(min=self.min_norm, max=self.max_norm)
+                capped_log = torch.minimum(log_gn, torch.log(dyn_clip.clamp_min(1e-8)))
+                diff = capped_log - self._mu
+                mu_new = self._mu + (1.0 - self.alpha) * diff
+                var_new = self.alpha * self._var + (1.0 - self.alpha) * diff * diff
+
+            scale = (dyn_clip / total_norm.clamp_min(1e-12)).clamp(max=1.0)
+            if self.guard_nonfinite and is_nonfinite:
+                scale = torch.zeros((), device=self.device, dtype=torch.float32)
+            else:
+                self._step = next_step
+                self._step_buf.fill_(next_step)
+                self._mu.copy_(mu_new)
+                self._var.copy_(var_new)
         else:
-            self._mu.copy_(mu_new)
-            self._var.copy_(var_new)
+            # Zero-CPU-sync CUDA PyTorch fallback driven by GPU-resident `_step_buf`
+            is_nonfinite_t = ~torch.isfinite(total_norm)
+            prev_step_t = self._step_buf.clone()
+            step_t = prev_step_t + 1
+            warmup_clip_t = torch.full((), warmup_clip, device=self.device, dtype=torch.float32)
+
+            diff_w = log_gn - self._mu
+            mu_sw = self._mu + (1.0 - self.alpha) * diff_w
+            var_sw = self.alpha * self._var + (1.0 - self.alpha) * diff_w * diff_w
+
+            std = torch.sqrt(self._var.clamp_min(1e-6))
+            dc_sp = torch.exp(self._mu + self.zmax * std).clamp(min=self.min_norm, max=self.max_norm)
+            capped_log = torch.minimum(log_gn, torch.log(dc_sp.clamp_min(1e-8)))
+            diff_p = capped_log - self._mu
+            mu_sp = self._mu + (1.0 - self.alpha) * diff_p
+            var_sp = self.alpha * self._var + (1.0 - self.alpha) * diff_p * diff_p
+
+            is_s1 = step_t == 1
+            is_w = (step_t > 1) & (step_t <= self.warmup_steps)
+            mu_new = torch.where(is_s1, log_gn, torch.where(is_w, mu_sw, mu_sp))
+            var_new = torch.where(is_s1, self._var, torch.where(is_w, var_sw, var_sp))
+            dyn_clip = torch.where(is_s1, warmup_clip_t, torch.where(is_w, warmup_clip_t, dc_sp))
+
+            scale = (dyn_clip / total_norm.clamp_min(1e-12)).clamp(max=1.0)
+            if self.guard_nonfinite:
+                self._step_buf.copy_(torch.where(is_nonfinite_t, prev_step_t, step_t))
+                self._mu.copy_(torch.where(is_nonfinite_t, self._mu, mu_new))
+                self._var.copy_(torch.where(is_nonfinite_t, self._var, var_new))
+                scale = torch.where(is_nonfinite_t, torch.zeros_like(scale), scale)
+            else:
+                self._step += 1
+                self._step_buf.copy_(step_t)
+                self._mu.copy_(mu_new)
+                self._var.copy_(var_new)
 
         self._total_norm_buf.copy_(total_norm)
         self._clip_scale_buf.copy_(scale)
-        return self._total_norm_buf, self._clip_scale_buf
+        # Return a per-step clone of `total_norm` so deferred finite checks cannot be
+        # overwritten by later finite steps, while keeping `self._clip_scale_buf` static.
+        return self._total_norm_buf.clone(), self._clip_scale_buf
+
+    @staticmethod
+    def _safe_foreach_norms_fp32(grads: list[torch.Tensor]) -> list[torch.Tensor]:
+        """Compute per-tensor L2 norms in >=FP32 so finite FP16/BF16 grads never overflow >65504."""
+        lowp: list[torch.Tensor] = []
+        highp: list[torch.Tensor] = []
+        for g in grads:
+            if g.dtype in (torch.float16, torch.bfloat16):
+                lowp.append(g)
+            else:
+                highp.append(g)
+        out: list[torch.Tensor] = []
+        if lowp:
+            out.extend(torch._foreach_norm(lowp, 2, torch.float32))
+        if highp:
+            out.extend(n.float() for n in torch._foreach_norm(highp))
+        return out
 
     @torch.no_grad()
     def compute_clip_scale(
@@ -720,20 +786,22 @@ class FusedGPUZClip:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute global grad norm, update ZClip EMA, and populate `self.clip_scale` in 1 launch.
 
-        Does NOT modify gradient tensors in memory; returns `(total_norm, clip_scale)` static 0-D
-        GPU tensors so downstream optimizers can fuse `g = g * clip_scale` in Pass-1 registers.
+        Does NOT modify gradient tensors in memory; returns `(total_norm_snapshot, clip_scale)`
+        where `clip_scale` stays at its static 0-D GPU address so downstream optimizers can fuse
+        `g = g * clip_scale` in Pass-1 registers, and `total_norm_snapshot` is an independent
+        0-D tensor safe for deferred non-finite logging/checks.
         """
         grads = [p.grad for p in parameters if p.grad is not None]
         if not grads:
             self._total_norm_buf.zero_()
             self._clip_scale_buf.fill_(1.0)
-            return self._total_norm_buf, self._clip_scale_buf
+            return self._total_norm_buf.clone(), self._clip_scale_buf
 
         can_triton = self.use_triton and _HAS_TRITON and self.device.type == "cuda"
         if not can_triton:
-            per_norms = torch._foreach_norm(grads)
+            per_norms = self._safe_foreach_norms_fp32(grads)
             total_norm = torch.linalg.vector_norm(
-                torch.stack([n.float() for n in per_norms])
+                torch.stack([n.to(device=self.device, dtype=torch.float32) for n in per_norms])
             ).to(device=self.device)
             return self._finalize_pytorch(total_norm)
 
@@ -752,7 +820,7 @@ class FusedGPUZClip:
 
         has_extra = len(other_grads) > 0
         if has_extra:
-            per_other = torch._foreach_norm(other_grads)
+            per_other = self._safe_foreach_norms_fp32(other_grads)
             first_dev = per_other[0].device
             if all(n.device == first_dev for n in per_other):
                 extra_sq = torch.stack(per_other).float().to(self.device).square().sum()
@@ -760,6 +828,7 @@ class FusedGPUZClip:
                 extra_sq = torch.stack([n.float().to(self.device) for n in per_other]).square().sum()
             self._extra_sq_buf.copy_(extra_sq)
 
+        out_norm = torch.empty((), device=self.device, dtype=torch.float32)
         if fast_grads:
             self._refresh_schedule(fast_grads)
             assert (
@@ -782,6 +851,7 @@ class FusedGPUZClip:
                 self._mu,
                 self._var,
                 self._total_norm_buf,
+                out_norm,
                 self._clip_scale_buf,
                 self._total_blocks,
                 num_ctas,
@@ -805,6 +875,7 @@ class FusedGPUZClip:
                 self._mu,
                 self._var,
                 self._total_norm_buf,
+                out_norm,
                 self._clip_scale_buf,
                 self.zmax,
                 self.alpha,
@@ -814,7 +885,7 @@ class FusedGPUZClip:
                 GUARD_NONFINITE=self.guard_nonfinite,
             )
 
-        return self._total_norm_buf, self._clip_scale_buf
+        return out_norm, self._clip_scale_buf
 
     @torch.no_grad()
     def apply_scale_inplace(self, parameters: Iterable[torch.nn.Parameter]) -> None:
@@ -826,8 +897,7 @@ class FusedGPUZClip:
         can_triton = self.use_triton and _HAS_TRITON and self.device.type == "cuda"
         if not can_triton:
             for g in grads:
-                s = self._clip_scale_buf.to(device=g.device, dtype=g.dtype)
-                g.copy_(torch.where(s == 0.0, torch.zeros_like(g), g * s))
+                g.copy_(_safe_scale_tensor(g, self._clip_scale_buf))
             return
 
         fast_grads: list[torch.Tensor] = []
@@ -862,8 +932,7 @@ class FusedGPUZClip:
             )
         if other_grads:
             for g in other_grads:
-                s = self._clip_scale_buf.to(device=g.device, dtype=g.dtype)
-                g.copy_(torch.where(s == 0.0, torch.zeros_like(g), g * s))
+                g.copy_(_safe_scale_tensor(g, self._clip_scale_buf))
 
     @torch.no_grad()
     def clip(
@@ -888,9 +957,25 @@ class FusedGPUZClip:
 
 
 def _safe_scale_tensor(g: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Multiply `g * scale` without `Inf/NaN * 0.0 -> NaN` poison when `scale == 0.0`."""
+    """Multiply `g * scale` without `Inf/NaN * 0.0 -> NaN` poison or FP16 scale underflow."""
+    if g.dtype in (torch.float16, torch.bfloat16):
+        s = scale.to(device=g.device, dtype=torch.float32)
+        g_f = g.to(torch.float32)
+        out_f = torch.where(s == 0.0, torch.zeros_like(g_f), g_f * s)
+        return out_f.to(dtype=g.dtype)
     s = scale.to(device=g.device, dtype=g.dtype)
     return torch.where(s == 0.0, torch.zeros_like(g), g * s)
+
+
+def _compatible_flat_copy_layout(src: torch.Tensor, dst: torch.Tensor) -> bool:
+    """True iff flat physical-order copy from `src` to `dst` preserves logical element order."""
+    if src.numel() != dst.numel() or src.numel() <= 0:
+        return False
+    if not (is_flat_contiguous(src) and is_flat_contiguous(dst)):
+        return False
+    if src.shape == dst.shape and src.stride() == dst.stride():
+        return True
+    return bool(src.is_contiguous() and dst.is_contiguous())
 
 
 @torch.no_grad()
@@ -916,10 +1001,7 @@ def okls_stack_grads_scaled(
             and d.device == dev
             and s.dtype == torch.float32
             and d.dtype == torch.float32
-            and s.numel() == d.numel()
-            and s.numel() > 0
-            and is_flat_contiguous(s)
-            and is_flat_contiguous(d)
+            and _compatible_flat_copy_layout(s, d)
             for s, d in zip(src_grads, dst_views)
         )
     )
@@ -980,10 +1062,7 @@ class _CachedOKLSGradStackScaler:
                 and d.device == dev
                 and s.dtype == torch.float32
                 and d.dtype == torch.float32
-                and s.numel() == d.numel()
-                and s.numel() > 0
-                and is_flat_contiguous(s)
-                and is_flat_contiguous(d)
+                and _compatible_flat_copy_layout(s, d)
                 for s, d in zip(src_grads, dst_views)
             )
         )
@@ -1368,21 +1447,23 @@ def _attach_clip_scale_to_cadamw(opt: Any, clip_scale: torch.Tensor) -> None:
             wd_factor = 1.0 - lr * wd
             has_wd = wd > 0.0 and lr > 0.0
 
-            # Fast steady-state cached path (zero per-param layout checks when grad ptrs match)
+            # Fast steady-state cached path (validates exact param identity, ptrs, shapes, strides, dtypes)
             fast_entry = self._fast_group_cache.get(group_idx)
             if fast_entry is not None and fast_entry["n_params"] == len(params):
                 f_kind = fast_entry["kind"]
                 if (f_kind == "plain" and not grp_caut and not grp_cwd) or (
                     f_kind == "caut" and grp_caut
                 ):
-                    f_g_ptrs = fast_entry["g_ptrs"]
-                    f_p_ptrs = fast_entry["p_ptrs"]
+                    f_p_ids = fast_entry["p_ids"]
+                    f_p_meta = fast_entry["p_meta"]
+                    f_g_meta = fast_entry["g_meta"]
                     gs_raw = [p.grad for p in params]
                     if all(
                         g is not None
-                        and g.data_ptr() == gp
-                        and p.data_ptr() == pp
-                        for p, g, pp, gp in zip(params, gs_raw, f_p_ptrs, f_g_ptrs)
+                        and id(p) == pid
+                        and (p.data_ptr(), p.shape, p.stride(), p.dtype) == pm
+                        and (g.data_ptr(), g.shape, g.stride(), g.dtype) == gm
+                        for p, g, pid, pm, gm in zip(params, gs_raw, f_p_ids, f_p_meta, f_g_meta)
                     ):
                         f_states = fast_entry["states"]
                         next_step = int(f_states[0]["step"]) + 1
@@ -1592,8 +1673,9 @@ def _attach_clip_scale_to_cadamw(opt: Any, clip_scale: torch.Tensor) -> None:
                         "sizes_dev": sizes_dev,
                         "max_n": max_n,
                         "states": [self.state[p] for p in params],
-                        "p_ptrs": tuple(p.data_ptr() for p in params),
-                        "g_ptrs": tuple(it[1].data_ptr() for it in items),
+                        "p_ids": tuple(id(p) for p in params),
+                        "p_meta": tuple((p.data_ptr(), p.shape, p.stride(), p.dtype) for p in params),
+                        "g_meta": tuple((it[1].data_ptr(), it[1].shape, it[1].stride(), it[1].dtype) for it in items),
                     }
 
             for (dev, step_t), items in triton_caut_by_dev_step.items():
@@ -1656,8 +1738,9 @@ def _attach_clip_scale_to_cadamw(opt: Any, clip_scale: torch.Tensor) -> None:
                         "sizes_dev": sizes_dev,
                         "max_n": max_n,
                         "states": [self.state[p] for p in params],
-                        "p_ptrs": tuple(p.data_ptr() for p in params),
-                        "g_ptrs": tuple(it[1].data_ptr() for it in items),
+                        "p_ids": tuple(id(p) for p in params),
+                        "p_meta": tuple((p.data_ptr(), p.shape, p.stride(), p.dtype) for p in params),
+                        "g_meta": tuple((it[1].data_ptr(), it[1].shape, it[1].stride(), it[1].dtype) for it in items),
                     }
 
         return loss
@@ -1740,55 +1823,124 @@ def _attach_clip_scale_to_okls(opt: Any, clip_scale: torch.Tensor) -> None:
     opt.step = types.MethodType(_okls_step_scaled, opt)
 
 
-def attach_clip_scale_to_optimizer(optimizer: Any, zclip_or_scale: FusedGPUZClip | torch.Tensor) -> Any:
+def attach_clip_scale_to_optimizer(
+    optimizer: Any,
+    zclip_or_scale: Any,
+) -> bool:
     """Attach a static 0-D `clip_scale` GPU buffer to a `HybridOptimizer` or sub-optimizer tree.
 
-    Mutates only the given optimizer instances in-place (zero edits to `b300_400m_scratch/`),
-    enabling Pass-1 register-fused `g = g * (*clip_scale_ptr)` across `OKLSOptimizer`,
-    `MuonOptimizer` / `NorMuonOptimizer`, and `CautiousAdamW`.
+    Accepts either a lab or native `FusedGPUZClip` (any object exposing a Tensor `.clip_scale`),
+    a raw 0-D `torch.Tensor`, or `None` (to detach). Inspects ALL leaf optimizers across the
+    tree before binding:
+      - If 100% of leaf optimizers support fused Pass-1 `clip_scale` (via native
+        `set_fused_clip_scale` or `MuonOptimizer`/`CautiousAdamW`/`OKLSOptimizer`), binds every
+        leaf, sets `zclip.apply_scale = False` (preventing double-clipping), and returns `True`.
+      - If ANY leaf is unsupported (e.g., plain `torch.optim.SGD`/`AdamW`) or `clip_scale is None`,
+        clears native fused bindings on all leaves, sets `zclip.apply_scale = True` (preventing
+        unclipped leaves), and returns `False`.
     """
     from second_opt.optimizers.common import CautiousAdamW
     from second_opt.optimizers.muon import MuonOptimizer
     from second_opt.optimizers.okls import OKLSOptimizer
 
-    clip_scale = (
-        zclip_or_scale.clip_scale
-        if isinstance(zclip_or_scale, FusedGPUZClip)
-        else zclip_or_scale
+    if zclip_or_scale is None:
+        zclip: Any = None
+        clip_scale: torch.Tensor | None = None
+    elif isinstance(zclip_or_scale, torch.Tensor):
+        zclip = None
+        clip_scale = zclip_or_scale
+    else:
+        cs = getattr(zclip_or_scale, "clip_scale", None)
+        if not isinstance(cs, torch.Tensor):
+            raise TypeError(
+                "zclip_or_scale must be a FusedGPUZClip exposing a Tensor `.clip_scale`, "
+                f"a torch.Tensor, or None; got {type(zclip_or_scale).__name__}"
+            )
+        zclip = zclip_or_scale
+        clip_scale = cs
+
+    if clip_scale is not None and clip_scale.numel() != 1:
+        raise ValueError(
+            f"clip_scale must be a 1-element scalar tensor, got shape {tuple(clip_scale.shape)}"
+        )
+
+    leaves: list[Any] = []
+    visited: set[int] = set()
+    _CHILD_ATTRS = (
+        "matrix_opt",
+        "aux_opt",
+        "attn_opt",
+        "mlp_opt",
+        "aux_conv_opt",
+        "pre_aux_conv_opt",
+        "post_aux_conv_opt",
+        "expert_opt",
+        "base_opt",
+        "aux_adam_opt",
+        "adam_opt",
     )
 
-    visited: set[int] = set()
-
-    def _visit(obj: Any) -> None:
+    def _collect(obj: Any) -> None:
         if obj is None or id(obj) in visited:
             return
         visited.add(id(obj))
-        if isinstance(obj, MuonOptimizer):
-            _attach_clip_scale_to_muon(obj, clip_scale)
-            return
-        if isinstance(obj, CautiousAdamW):
-            _attach_clip_scale_to_cadamw(obj, clip_scale)
-            return
-        if isinstance(obj, OKLSOptimizer):
-            _attach_clip_scale_to_okls(obj, clip_scale)
-            return
-        for attr in (
-            "matrix_opt",
-            "aux_opt",
-            "attn_opt",
-            "mlp_opt",
-            "aux_conv_opt",
-            "pre_aux_conv_opt",
-            "post_aux_conv_opt",
-        ):
+        children: list[Any] = []
+        for attr in _CHILD_ATTRS:
             sub = getattr(obj, attr, None)
-            if sub is not None:
-                _visit(sub)
+            if sub is not None and id(sub) != id(obj):
+                children.append(sub)
         for sub in getattr(obj, "sub_optimizers", []) or []:
-            _visit(sub)
+            if sub is not None and id(sub) != id(obj):
+                children.append(sub)
+        if children:
+            for ch in children:
+                _collect(ch)
+        else:
+            leaves.append(obj)
 
-    _visit(optimizer)
-    return optimizer
+    _collect(optimizer)
+
+    def _clear_leaf(leaf: Any) -> None:
+        fn = getattr(leaf, "set_fused_clip_scale", None)
+        if callable(fn):
+            fn(None)
+        elif hasattr(leaf, "_fused_clip_scale"):
+            leaf._fused_clip_scale = None
+
+    if clip_scale is None:
+        for leaf in leaves:
+            _clear_leaf(leaf)
+        if zclip is not None and hasattr(zclip, "apply_scale"):
+            zclip.apply_scale = True
+        return False
+
+    def _is_leaf_supported(leaf: Any) -> bool:
+        return callable(getattr(leaf, "set_fused_clip_scale", None)) or isinstance(
+            leaf, (MuonOptimizer, CautiousAdamW, OKLSOptimizer)
+        )
+
+    all_supported = bool(leaves) and all(_is_leaf_supported(leaf) for leaf in leaves)
+    if not all_supported:
+        for leaf in leaves:
+            _clear_leaf(leaf)
+        if zclip is not None and hasattr(zclip, "apply_scale"):
+            zclip.apply_scale = True
+        return False
+
+    for leaf in leaves:
+        fn = getattr(leaf, "set_fused_clip_scale", None)
+        if callable(fn):
+            fn(clip_scale)
+        elif isinstance(leaf, MuonOptimizer):
+            _attach_clip_scale_to_muon(leaf, clip_scale)
+        elif isinstance(leaf, CautiousAdamW):
+            _attach_clip_scale_to_cadamw(leaf, clip_scale)
+        elif isinstance(leaf, OKLSOptimizer):
+            _attach_clip_scale_to_okls(leaf, clip_scale)
+
+    if zclip is not None and hasattr(zclip, "apply_scale"):
+        zclip.apply_scale = False
+    return True
 
 
 __all__ = [
