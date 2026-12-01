@@ -2105,3 +2105,116 @@ def test_gen8b_s14_walnut_dropin_hardening_p0_p1() -> None:
         assert torch.equal(y_fast, y_ref), f"_nvfp4_scaled_mm_fast mismatch for {out_dt}"
 
 
+
+
+# =============================================================================
+# bb0530a drift (#1361): Gen10 GDN2 `_forward_from_qkv(..., occ_logit=...)` through the Wave-7 shim
+# =============================================================================
+
+
+def _enable_gdn2_occ_freeze(mixer: FrameChunkGatedDeltaNet2, scale: float = 1.5, bias: float = 0.25) -> None:
+    dev = mixer.o_norm_w.device
+    mixer.use_occ_freeze = True
+    mixer.occ_freeze_scale = nn.Parameter(torch.tensor(scale, device=dev))
+    mixer.occ_freeze_bias = nn.Parameter(torch.tensor(bias, device=dev))
+
+
+def _run_gdn2_post_qkv(mixer, fn, x, q, k, v, *, B, L, thw, R, occ_kw):
+    xs, qs, ks, vs = (t.clone().requires_grad_(True) for t in (x, q, k, v))
+    with torch.amp.autocast(xs.device.type, dtype=torch.bfloat16, enabled=xs.is_cuda):
+        y = fn(xs, qs, ks, vs, B=B, L=L, thw=thw, is_5d=False, n_prefix_tokens=R, **occ_kw)
+    y.float().square().mean().backward()
+    return y, (xs.grad, qs.grad, ks.grad, vs.grad)
+
+
+def test_wave7_gdn2_post_qkv_accepts_gen10_signature_cpu() -> None:
+    """#1361: the shim must take `occ_logit`/`occ_logit_mid` and forward them exactly (CPU delegate path)."""
+    import inspect
+
+    params = inspect.signature(w7_mod._wave7_gdn2_post_qkv).parameters
+    for name in ("occ_logit", "occ_logit_mid", "frame_vis", "init_state", "return_state", "wo_fn"):
+        assert name in params, name
+    torch.manual_seed(1361)
+    B, T, H_sp, W_sp, D_model, R = 1, 2, 4, 4, 256, 0
+    L = R + T * H_sp * W_sp
+    blk_ref = _make_hybrid_block("G", D=D_model, D_ff=512, head_dim=128, l_cache=(T, H_sp, W_sp), device="cpu")
+    _enable_gdn2_occ_freeze(blk_ref.mixer)
+    blk_l2 = copy.deepcopy(blk_ref)
+    patch_trunk_crossblock_l2_q1(nn.ModuleList([blk_l2]), mode="l2", nvfp4_min_m=128)
+    assert getattr(blk_l2.mixer, "_wave7_gdn2_wo_patched", False)
+    da = blk_ref.mixer.d_attn
+    x = torch.randn(B, L, D_model)
+    q, k, v = (torch.randn(B, L, da) for _ in range(3))
+    occ = torch.randn(B, T, 1)
+    for occ_kw in ({"occ_logit": occ}, {"occ_logit_mid": occ}, {}):
+        blk_ref.zero_grad(set_to_none=True)
+        blk_l2.zero_grad(set_to_none=True)
+        ref_fn = lambda *a, **kw: FrameChunkGatedDeltaNet2._forward_from_qkv(blk_ref.mixer, *a, **kw)  # noqa: E731
+        yr, gr = _run_gdn2_post_qkv(blk_ref.mixer, ref_fn, x, q, k, v, B=B, L=L, thw=(T, H_sp, W_sp), R=R, occ_kw=occ_kw)
+        yl, gl = _run_gdn2_post_qkv(
+            blk_l2.mixer, blk_l2.mixer._forward_from_qkv, x, q, k, v, B=B, L=L, thw=(T, H_sp, W_sp), R=R, occ_kw=occ_kw,
+        )
+        assert torch.equal(yl, yr)
+        for a, b in zip(gl, gr):
+            assert torch.equal(a, b)
+        for pn in ("occ_freeze_scale", "occ_freeze_bias"):
+            g_l, g_r = getattr(blk_l2.mixer, pn).grad, getattr(blk_ref.mixer, pn).grad
+            assert g_l is not None and g_r is not None and torch.equal(g_l, g_r)
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL, reason="Blackwell sm_100+ required")
+@pytest.mark.parametrize("R", [0, 8])
+def test_wave7_gdn2_fused_core_wo_applies_occ_freeze_gpu(R: int) -> None:
+    """#1361: the fused Case-2 core (`out_norm_skip -> wo` MXFP8) applies upstream `_apply_occ_freeze` exactly."""
+    torch.manual_seed(1362 + R)
+    dev = torch.device("cuda")
+    B, T, H_sp, W_sp, D_model = 2, 3, 16, 16, 256
+    L = R + T * H_sp * W_sp
+    blk_ref = _make_hybrid_block(
+        "G", D=D_model, D_ff=512, head_dim=128, l_cache=(T, H_sp, W_sp), min_m=128, min_dim=128, device="cuda",
+    )
+    _enable_gdn2_occ_freeze(blk_ref.mixer)
+    blk_l2 = copy.deepcopy(blk_ref)
+    patch_trunk_crossblock_l2_q1(nn.ModuleList([blk_l2]), mode="l2", nvfp4_min_m=128)
+    calls = [0]
+    orig_apply = w7_mod._Wave7GDN2CoreWoFusedFn.apply
+
+    def _count(*a, **kw):
+        calls[0] += 1
+        return orig_apply(*a, **kw)
+
+    da = blk_ref.mixer.d_attn
+    x = torch.randn(B, L, D_model, device=dev, dtype=torch.bfloat16)
+    q, k, v = (torch.randn(B, L, da, device=dev, dtype=torch.bfloat16) for _ in range(3))
+    occ = 3.0 * torch.randn(B, T, 1, device=dev)
+    ys = {}
+    w7_mod._Wave7GDN2CoreWoFusedFn.apply = _count  # type: ignore[method-assign]
+    try:
+        for tag, occ_kw in (("occ", {"occ_logit": occ}), ("mid", {"occ_logit_mid": occ}), ("none", {})):
+            blk_ref.zero_grad(set_to_none=True)
+            blk_l2.zero_grad(set_to_none=True)
+            ref_fn = lambda *a, **kw: FrameChunkGatedDeltaNet2._forward_from_qkv(blk_ref.mixer, *a, **kw)  # noqa: E731
+            yr, gr = _run_gdn2_post_qkv(blk_ref.mixer, ref_fn, x, q, k, v, B=B, L=L, thw=(T, H_sp, W_sp), R=R, occ_kw=occ_kw)
+            n0 = calls[0]
+            yl, gl = _run_gdn2_post_qkv(
+                blk_l2.mixer, blk_l2.mixer._forward_from_qkv, x, q, k, v, B=B, L=L, thw=(T, H_sp, W_sp), R=R, occ_kw=occ_kw,
+            )
+            assert calls[0] == n0 + 1, "fused Case-2 core must stay on the fast path with occ kwargs"
+            assert _cos(yl, yr) > 0.998, tag
+            for a, b in zip(gl, gr):
+                if not b.any():  # zero-init gate/salience projections give an exactly-zero dx on both sides
+                    assert not a.any(), tag
+                    continue
+                assert _cos(a, b) > 0.995, tag
+            for pn in ("occ_freeze_scale", "occ_freeze_bias"):
+                g_l, g_r = getattr(blk_l2.mixer, pn).grad, getattr(blk_ref.mixer, pn).grad
+                assert g_l is not None and g_r is not None, (tag, pn)  # DDP(static_graph) anchor
+                if tag == "none":
+                    assert float(g_l.abs()) == 0.0 and float(g_r.abs()) == 0.0
+                else:
+                    assert abs(float(g_l) - float(g_r)) <= 0.02 * abs(float(g_r)) + 1e-6, (tag, pn, float(g_l), float(g_r))
+            ys[tag] = yl.detach()
+    finally:
+        w7_mod._Wave7GDN2CoreWoFusedFn.apply = orig_apply  # type: ignore[method-assign]
+    assert torch.equal(ys["occ"], ys["mid"])
+    assert _cos(ys["occ"], ys["none"]) < 0.9999, "occ_logit must change the output (not silently dropped)"

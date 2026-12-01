@@ -5941,6 +5941,8 @@ def _wave7_gdn2_post_qkv(
     is_5d: bool,
     n_prefix_tokens: int = 0,
     frame_vis: torch.Tensor | None = None,
+    occ_logit: torch.Tensor | None = None,
+    occ_logit_mid: torch.Tensor | None = None,
     init_state: torch.Tensor | None = None,
     return_state: bool = False,
     wo_fn: Any = None,
@@ -5949,7 +5951,16 @@ def _wave7_gdn2_post_qkv(
     - When `gdn2_core_wave6` is NOT attached: fuses `out_norm_skip -> wo` (MXFP8 or NVFP4, ZERO `out_4d` HBM!).
     - When `gdn2_core_wave6` IS attached: preserves `gdn2_core_wave6`'s zero-intermediate core untouched and
       upgrades `self.wo` to Wave 7A NVFP4 on `Q1` `blocks[1..6]`!
+
+    bb0530a: mirrors the full upstream Gen10 signature (`occ_logit` / `occ_logit_mid` / `wo_fn`). Occ kwargs are
+    forwarded verbatim to every delegate (only when non-None, so pre-Gen10 delegates keep working), and the fused
+    Case-2 core applies upstream's exact `_apply_occ_freeze` (incl. the zero-impact DDP anchor) before the scan.
     """
+    occ_kw: dict[str, Any] = {}
+    if occ_logit is not None:
+        occ_kw["occ_logit"] = occ_logit
+    if occ_logit_mid is not None:
+        occ_kw["occ_logit_mid"] = occ_logit_mid
     if wo_fn is not None:
         return FrameChunkGatedDeltaNet2._forward_from_qkv(
             self,
@@ -5966,6 +5977,7 @@ def _wave7_gdn2_post_qkv(
             init_state=init_state,
             return_state=return_state,
             wo_fn=wo_fn,
+            **occ_kw,
         )
     orig_fn = getattr(self, "_orig_wave7_gdn2_post_qkv", None)
     wo = self.wo
@@ -6004,7 +6016,7 @@ def _wave7_gdn2_post_qkv(
                 return orig_fn(
                     x_flat, q_flat, k_flat, v_flat,
                     B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens,
-                    frame_vis=frame_vis, init_state=init_state, return_state=return_state,
+                    frame_vis=frame_vis, init_state=init_state, return_state=return_state, **occ_kw,
                 )
             finally:
                 if hasattr(orig_wo, "_wave7_nvfp4_override"):
@@ -6013,7 +6025,7 @@ def _wave7_gdn2_post_qkv(
         return orig_fn(
             x_flat, q_flat, k_flat, v_flat,
             B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens,
-            frame_vis=frame_vis, init_state=init_state, return_state=return_state,
+            frame_vis=frame_vis, init_state=init_state, return_state=return_state, **occ_kw,
         )
 
     # Case 2: Stock 060f16e GDN2 (`D == 128, use_m3 == False`) -> fused `out_norm_skip -> wo` (ZERO `out_4d` HBM!)
@@ -6037,12 +6049,12 @@ def _wave7_gdn2_post_qkv(
             return orig_fn(
                 x_flat, q_flat, k_flat, v_flat,
                 B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens,
-                frame_vis=frame_vis, init_state=init_state, return_state=return_state,
+                frame_vis=frame_vis, init_state=init_state, return_state=return_state, **occ_kw,
             )
         return FrameChunkGatedDeltaNet2._forward_from_qkv(
             self, x_flat, q_flat, k_flat, v_flat,
             B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens,
-            frame_vis=frame_vis, init_state=init_state, return_state=return_state,
+            frame_vis=frame_vis, init_state=init_state, return_state=return_state, **occ_kw,
         )
 
     C_in = x_flat.shape[-1]
@@ -6062,6 +6074,12 @@ def _wave7_gdn2_post_qkv(
         vis_in = self.vis_proj(x_pool).reshape(B, T)
         vis_is_logit = True
     a_t, sb_t, w_t = _GDN2GateVisFn.apply(raw_g, vis_in, H, D, pin_t0, vis_is_logit)
+    if hasattr(self, "_apply_occ_freeze"):
+        # Exact upstream bb0530a S4 fast-path order (non-M3 ignores the returned `g_occ`).
+        eff_occ_logit = occ_logit if occ_logit is not None else occ_logit_mid
+        a_t, sb_t, w_t, _ = self._apply_occ_freeze(a_t, sb_t, w_t, eff_occ_logit, B, T)
+    elif occ_kw:
+        raise TypeError("occ_logit/occ_logit_mid passed to a pre-Gen10 FrameChunkGatedDeltaNet2 without occ-freeze")
     sal_all = self.salience_proj(x_flat)
     sqrt_pi = _GDN2SalSqrtPiFn.apply(sal_all, R, T, N)
 
@@ -7133,7 +7151,7 @@ def patch_trunk_crossblock_l2_q1(
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod  # no eager getattr (DDP-safe)
 
     # Optional §5.1 block[7] MLP gate (`nvfp4_skip_last_n == 0`)
     block7_mlp_gated = 0
@@ -7401,7 +7419,7 @@ def unpatch_trunk_crossblock_l2_q1(model: nn.Module) -> dict[str, int]:
     """Cleanly restore all Wave 7A blocks & mixers to their exact pre-patch classes/methods and drop transient buffers."""
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
-        raw = getattr(raw, "module", getattr(raw, "_orig_mod"))
+        raw = raw.module if hasattr(raw, "module") else raw._orig_mod  # no eager getattr (DDP-safe)
 
     blocks_restored = 0
     mixers_restored = 0
