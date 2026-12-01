@@ -33,6 +33,7 @@ from second_opt.vos.fp8_linear import (
     FP8_E4M3_MAX,
     FP8Linear,
     _ceil_div,
+    _exec_mxfp8_quant_swizzled,
     _pad_up,
     _quantize_mxfp8_axis_pytorch,
     quantize_mxfp8_swizzled,
@@ -765,19 +766,23 @@ if _HAS_TRITON:
     def _mxfp8_quant_bhld_to_blc_kernel(
         x_ptr,                  # [B, H, L, D] arbitrary strides (sb, sh, sl, 1)
         q_row_ptr,              # [R_pad, H * D] float8_e4m3fn
-        s_row_u8_ptr,           # flat uint8 view
-        q_col_t_ptr,            # [H * D, R_pad] float8_e4m3fn
-        s_col_u8_ptr,           # flat uint8 view
+        s_row_u32_ptr,          # flat uint32 view of [num_r_tiles*128, num_c_tiles*4] uint8
+        q_col_t_ptr,            # [H * D, R_pad] float8_e4m3fn (unused if not DUAL_AXIS)
+        s_col_u8_ptr,           # flat uint8 view of [num_c_tiles*128, num_r_tiles*4] uint8
         sb, sh, sl,
         L, R, R_pad, C,
-        D: tl.constexpr,
         num_r_tiles,
         num_c_tiles,
+        D: tl.constexpr,
         FP8_MAX: tl.constexpr,
         DUAL_AXIS: tl.constexpr,
     ):
-        tile_r = tl.program_id(0).to(tl.int64)
-        tile_c = tl.program_id(1).to(tl.int64)
+        """High-occupancy single-load `32x128` BHLD->BLC MXFP8 quantizer w/ `uint32` `SWIZZLE_32_4_4` row scales."""
+        pid_r32 = tl.program_id(0).to(tl.int64)
+        tc = tl.program_id(1).to(tl.int64)
+        sb64 = tl.full((), sb, tl.int64)
+        sh64 = tl.full((), sh, tl.int64)
+        sl64 = tl.full((), sl, tl.int64)
         L64 = tl.full((), L, tl.int64)
         R64 = tl.full((), R, tl.int64)
         R_pad64 = tl.full((), R_pad, tl.int64)
@@ -785,67 +790,68 @@ if _HAS_TRITON:
         nr64 = tl.full((), num_r_tiles, tl.int64)
         nc64 = tl.full((), num_c_tiles, tl.int64)
 
-        r_offs = tile_r * 128 + tl.arange(0, 128).to(tl.int64)
-        c_offs = tile_c * 128 + tl.arange(0, 128).to(tl.int64)
-        r_mask = r_offs < R64
-        r_out_mask = r_offs < R_pad64
-        c_mask = c_offs < C64
+        tr = pid_r32 // 4
+        r_sub = pid_r32 % 4
+        r_local = tl.arange(0, 32).to(tl.int64)
+        c_local = tl.arange(0, 128).to(tl.int64)
+        col_swiz_base = (c_local % 32) * 16 + (c_local // 32) * 4
+
+        if pid_r32 * 32 >= R_pad64:
+            tl.store(
+                s_row_u32_ptr + (tr * nc64 + tc) * 128 + r_local * 4 + r_sub,
+                tl.zeros((32,), dtype=tl.uint32),
+            )
+            if DUAL_AXIS:
+                tl.store(
+                    s_col_u8_ptr + (tc * nr64 + tr) * 512 + col_swiz_base + r_sub,
+                    tl.zeros((128,), dtype=tl.uint8),
+                )
+            return
+
+        r_offs = pid_r32 * 32 + r_local
+        c_offs = tc * 128 + c_local
+        r_in_m = r_offs < R64
+        r_out_m = r_offs < R_pad64
+        c_m = c_offs < C64
 
         b_r = r_offs // L64
         l_r = r_offs % L64
-        r_src_base = b_r * sb + l_r * sl
+        r_src = b_r * sb64 + l_r * sl64
+        h_c = c_offs // D
+        d_c = c_offs % D
+        c_src = h_c * sh64 + d_c
 
-        outer = tl.arange(0, 128).to(tl.int64)
-        swiz_base = (outer % 32) * 16 + (outer // 32) * 4
-        row_tile_base = (tile_r * nc64 + tile_c) * 512
+        m_in = r_in_m[:, None] & c_m[None, :]
+        m_out = r_out_m[:, None] & c_m[None, :]
+        x_f32 = tl.load(x_ptr + r_src[:, None] + c_src[None, :], mask=m_in, other=0.0).to(tl.float32)
 
-        for s_idx in tl.static_range(4):
-            cs = tile_c * 128 + s_idx * 32 + tl.arange(0, 32).to(tl.int64)
-            cm = cs < C64
-            h_s = cs // D
-            d_s = cs % D
-            c_src = h_s * sh + d_s
-            m_in = r_mask[:, None] & cm[None, :]
-            m_out = r_out_mask[:, None] & cm[None, :]
-            x_s = tl.load(x_ptr + r_src_base[:, None] + c_src[None, :], mask=m_in, other=0.0).to(tl.float32)
-            row_amax = tl.max(tl.abs(x_s), axis=1)
-            r_i32 = tl.cast(row_amax / FP8_MAX, tl.int32, bitcast=True)
-            r_exp = (r_i32 >> 23) & 0xFF
-            r_frac = (r_i32 & 0x7FFFFF) != 0
-            s_u8 = tl.minimum(r_exp + tl.where(r_frac, 1, 0), 254).to(tl.uint8)
-            s_f32 = tl.cast(tl.maximum(s_u8.to(tl.int32), 1) << 23, tl.float32, bitcast=True)
-            q_s = tl.clamp(x_s / s_f32[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
-            tl.store(q_row_ptr + r_offs[:, None] * C64 + cs[None, :], q_s, mask=m_out)
-            tl.store(s_row_u8_ptr + row_tile_base + swiz_base + s_idx, s_u8)
+        x_r3d = tl.reshape(x_f32, (32, 4, 32))
+        row_amax = tl.max(tl.abs(x_r3d), axis=2)  # [32, 4]
+        r_i32 = tl.cast(row_amax / FP8_MAX, tl.int32, bitcast=True)
+        r_exp = (r_i32 >> 23) & 0xFF
+        r_frac = (r_i32 & 0x7FFFFF) != 0
+        s_r_u8 = tl.minimum(r_exp + tl.where(r_frac, 1, 0), 254).to(tl.uint8)
+        s_r_f = tl.cast(tl.maximum(s_r_u8.to(tl.int32), 1) << 23, tl.float32, bitcast=True)
+        q_r = tl.reshape(tl.clamp(x_r3d / s_r_f[:, :, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv), (32, 128))
+        tl.store(q_row_ptr + r_offs[:, None] * C64 + c_offs[None, :], q_r, mask=m_out)
+        ev, od = tl.split(tl.reshape(s_r_u8.to(tl.uint32), (32, 2, 2)))
+        b0, b2 = tl.split(ev)
+        b1, b3 = tl.split(od)
+        packed_u32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        tl.store(s_row_u32_ptr + (tr * nc64 + tc) * 128 + r_local * 4 + r_sub, packed_u32)
 
         if DUAL_AXIS:
-            col_tile_base = (tile_c * nr64 + tile_r) * 512
-            h_c = c_offs // D
-            d_c = c_offs % D
-            c_src_full = h_c * sh + d_c
-            for s_idx in tl.static_range(4):
-                rs = tile_r * 128 + s_idx * 32 + tl.arange(0, 32).to(tl.int64)
-                rm_in = rs < R64
-                rm_out = rs < R_pad64
-                b_s = rs // L64
-                l_s = rs % L64
-                rs_src = b_s * sb + l_s * sl
-                m_in = rm_in[:, None] & c_mask[None, :]
-                x_s = tl.load(x_ptr + rs_src[:, None] + c_src_full[None, :], mask=m_in, other=0.0).to(tl.float32)
-                col_amax = tl.max(tl.abs(x_s), axis=0)
-                c_i32 = tl.cast(col_amax / FP8_MAX, tl.int32, bitcast=True)
-                c_exp = (c_i32 >> 23) & 0xFF
-                c_frac = (c_i32 & 0x7FFFFF) != 0
-                s_u8 = tl.minimum(c_exp + tl.where(c_frac, 1, 0), 254).to(tl.uint8)
-                s_f32 = tl.cast(tl.maximum(s_u8.to(tl.int32), 1) << 23, tl.float32, bitcast=True)
-                q_s = tl.clamp(x_s / s_f32[None, :], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
-                qt_s = tl.trans(q_s)
-                tl.store(
-                    q_col_t_ptr + c_offs[:, None] * R_pad64 + rs[None, :],
-                    qt_s,
-                    mask=c_mask[:, None] & rm_out[None, :],
-                )
-                tl.store(s_col_u8_ptr + col_tile_base + swiz_base + s_idx, s_u8)
+            xt_f32 = tl.trans(x_f32)  # [128, 32]
+            col_amax = tl.max(tl.abs(xt_f32), axis=1)  # [128]
+            c_i32 = tl.cast(col_amax / FP8_MAX, tl.int32, bitcast=True)
+            c_exp = (c_i32 >> 23) & 0xFF
+            c_frac = (c_i32 & 0x7FFFFF) != 0
+            s_c_u8 = tl.minimum(c_exp + tl.where(c_frac, 1, 0), 254).to(tl.uint8)
+            s_c_f = tl.cast(tl.maximum(s_c_u8.to(tl.int32), 1) << 23, tl.float32, bitcast=True)
+            q_c = tl.clamp(xt_f32 / s_c_f[:, None], -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+            m_col_out = c_m[:, None] & r_out_m[None, :]
+            tl.store(q_col_t_ptr + c_offs[:, None] * R_pad64 + r_offs[None, :], q_c, mask=m_col_out)
+            tl.store(s_col_u8_ptr + (tc * nr64 + tr) * 512 + col_swiz_base + r_sub, s_c_u8)
 
 
 @torch.library.custom_op("second_opt::vos_fa3d_qkv_prep_v1_fwd", mutates_args=())
@@ -1458,8 +1464,7 @@ def _(
     )
 
 
-@torch.library.custom_op("second_opt::mxfp8_quant_bhld_to_blc_v1", mutates_args=())
-def _mxfp8_quant_bhld_to_blc_v1(
+def _impl_mxfp8_quant_bhld_to_blc(
     x_bhld: torch.Tensor,
     dual_axis: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1476,34 +1481,69 @@ def _mxfp8_quant_bhld_to_blc_v1(
     R = B * L
     R_pad = _pad_up(R, 32)
     out_fp8 = torch.float8_e4m3fn
+    dev = xc.device
+    num_r_tiles = _ceil_div(R_pad, 128)
+    num_c_tiles = _ceil_div(C, 128)
+
+    if R == 0 or C == 0:
+        return (
+            torch.empty((R_pad, C), device=dev, dtype=out_fp8),
+            torch.empty((num_r_tiles * 128, num_c_tiles * 4), device=dev, dtype=torch.float8_e8m0fnu),
+            torch.empty((C, R_pad), device=dev, dtype=out_fp8) if dual_axis else torch.empty((0,), device=dev, dtype=out_fp8),
+            torch.empty((num_c_tiles * 128, num_r_tiles * 4), device=dev, dtype=torch.float8_e8m0fnu) if dual_axis else torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu),
+        )
 
     if _HAS_TRITON and xc.is_cuda:
-        num_r_tiles = _ceil_div(R_pad, 128)
-        num_c_tiles = _ceil_div(C, 128)
-        q_row = torch.empty((R_pad, C), device=xc.device, dtype=out_fp8)
-        s_row_u8 = torch.empty((num_r_tiles * 128, num_c_tiles * 4), device=xc.device, dtype=torch.uint8)
+        q_row = torch.empty((R_pad, C), device=dev, dtype=out_fp8)
+        s_row_u8 = torch.empty((num_r_tiles * 128, num_c_tiles * 4), device=dev, dtype=torch.uint8)
         if dual_axis:
-            q_col_t = torch.empty((C, R_pad), device=xc.device, dtype=out_fp8)
-            s_col_u8 = torch.empty((num_c_tiles * 128, num_r_tiles * 4), device=xc.device, dtype=torch.uint8)
+            q_col_t = torch.empty((C, R_pad), device=dev, dtype=out_fp8)
+            s_col_u8 = torch.empty((num_c_tiles * 128, num_r_tiles * 4), device=dev, dtype=torch.uint8)
         else:
-            q_col_t = torch.empty((0,), device=xc.device, dtype=out_fp8)
-            s_col_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
+            q_col_t = torch.empty((0,), device=dev, dtype=out_fp8)
+            s_col_u8 = torch.empty((0,), device=dev, dtype=torch.uint8)
 
         sb, sh, sl, _ = xc.stride()
-        _mxfp8_quant_bhld_to_blc_kernel[(num_r_tiles, num_c_tiles)](
+        r_args = (
             xc,
             q_row,
-            s_row_u8.view(-1),
+            s_row_u8.view(-1).view(torch.uint32),
             q_col_t if dual_axis else q_row,
             s_col_u8.view(-1) if dual_axis else s_row_u8.view(-1),
             sb, sh, sl,
             L, R, R_pad, C,
-            D=D,
-            num_r_tiles=num_r_tiles,
-            num_c_tiles=num_c_tiles,
-            FP8_MAX=FP8_E4M3_MAX,
-            DUAL_AXIS=dual_axis,
-            num_warps=4,
+            num_r_tiles,
+            num_c_tiles,
+        )
+        c_kw = {
+            "D": D,
+            "FP8_MAX": FP8_E4M3_MAX,
+            "DUAL_AXIS": bool(dual_axis),
+            "num_warps": 4,
+        }
+        ck_key = (
+            "mxfp8_bhld_u32",
+            dev.index,
+            xc.dtype,
+            D,
+            bool(dual_axis),
+            _s15_int_spec_tag(sb),
+            _s15_int_spec_tag(sh),
+            _s15_int_spec_tag(sl),
+            _s15_int_spec_tag(L),
+            _s15_int_spec_tag(R),
+            _s15_int_spec_tag(R_pad),
+            _s15_int_spec_tag(C),
+            _s15_int_spec_tag(num_r_tiles),
+            _s15_int_spec_tag(num_c_tiles),
+        )
+        _s15_fast_triton_launch(
+            _mxfp8_quant_bhld_to_blc_kernel,
+            ck_key,
+            (num_r_tiles * 4, num_c_tiles),
+            r_args,
+            c_kw,
+            dev,
         )
         return q_row, s_row_u8.view(torch.float8_e8m0fnu), q_col_t, s_col_u8.view(torch.float8_e8m0fnu)
 
@@ -1513,9 +1553,31 @@ def _mxfp8_quant_bhld_to_blc_v1(
     if dual_axis:
         q_col_t, s_col = _quantize_mxfp8_axis_pytorch(x_pad.t().contiguous(), out_is_e5m2=False)
     else:
-        q_col_t = torch.empty((0,), device=xc.device, dtype=out_fp8)
-        s_col = torch.empty((0,), device=xc.device, dtype=torch.float8_e8m0fnu)
+        q_col_t = torch.empty((0,), device=dev, dtype=out_fp8)
+        s_col = torch.empty((0,), device=dev, dtype=torch.float8_e8m0fnu)
     return q_row, s_row, q_col_t, s_col
+
+
+@torch.library.custom_op("second_opt::mxfp8_quant_bhld_to_blc_v1", mutates_args=())
+def _mxfp8_quant_bhld_to_blc_v1(
+    x_bhld: torch.Tensor,
+    dual_axis: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _impl_mxfp8_quant_bhld_to_blc(x_bhld, dual_axis)
+
+
+def _exec_mxfp8_quant_bhld_to_blc(
+    x_bhld: torch.Tensor,
+    dual_axis: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if (
+        _HAS_TRITON
+        and x_bhld.is_cuda
+        and (not torch.compiler.is_compiling())
+        and (type(x_bhld) is torch.Tensor or type(x_bhld) is nn.Parameter)
+    ):
+        return _impl_mxfp8_quant_bhld_to_blc(x_bhld, dual_axis)
+    return _mxfp8_quant_bhld_to_blc_v1(x_bhld, dual_axis)
 
 
 @_mxfp8_quant_bhld_to_blc_v1.register_fake
@@ -3048,7 +3110,7 @@ def _s15_get_ds_ring(ring: torch.Tensor) -> torch.Tensor:
     return ds
 
 _ENABLE_S15_FAST_TRITON_LAUNCH: bool = True
-_S15_TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any]] = {}
+_S15_TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any, Any]] = {}
 
 
 def _s15_ring_key(ring: torch.Tensor) -> _S15RingKey:
@@ -3132,7 +3194,8 @@ def _s15_has_triton_hooks() -> bool:
 
 
 def _s15_int_spec_tag(v: int) -> int:
-    return 1 if v == 1 else (2 if (v % 16 == 0) else 0)
+    base = 1 if v == 1 else (2 if (v % 16 == 0) else 0)
+    return base | (4 if (v > 0x7FFFFFFF or v < -0x80000000) else 0)
 
 
 def _s15_fast_triton_launch(
@@ -3146,7 +3209,7 @@ def _s15_fast_triton_launch(
     aligned_16 = all((not isinstance(a, torch.Tensor)) or ((a.data_ptr() & 15) == 0) for a in runtime_args)
     entry = _S15_TRITON_CK_CACHE.get(cache_key) if (_ENABLE_S15_FAST_TRITON_LAUNCH and aligned_16) else None
     if entry is not None and not _s15_has_triton_hooks():
-        run_fn, fn_handle, packed_meta = entry
+        run_fn, fn_handle, packed_meta, _ck_keepalive = entry
         g0 = grid[0]
         g1 = grid[1] if len(grid) > 1 else 1
         g2 = grid[2] if len(grid) > 2 else 1
@@ -3165,11 +3228,13 @@ def _s15_fast_triton_launch(
         and ck is not None
         and entry is None
         and not _s15_has_triton_hooks()
+        and not torch.cuda.is_current_stream_capturing()
         and hasattr(ck, "run")
         and hasattr(ck, "function")
         and hasattr(ck, "packed_metadata")
     ):
-        _S15_TRITON_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata)
+        # Keep `ck` strongly referenced so its CUmodule (owning `ck.function`) cannot be GC-unloaded!
+        _S15_TRITON_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata, ck)
 
 
 def _s15_cast_cuda_autocast_fp(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
@@ -6292,8 +6357,8 @@ class _FusedBHLDOutProjMXFP8Fn(torch.autograd.Function):
         need_bwd = bool(need_dx or need_dw)
 
         with torch.amp.autocast("cuda", enabled=False):
-            a_row, sa_row, a_col_t, sa_col = _mxfp8_quant_bhld_to_blc_v1(attn_bhld, bool(need_dw))
-            w_row, sw_row, w_col_t, sw_col = quantize_mxfp8_swizzled(wo, False, bool(need_dx))
+            a_row, sa_row, a_col_t, sa_col = _exec_mxfp8_quant_bhld_to_blc(attn_bhld, bool(need_dw))
+            w_row, sw_row, w_col_t, sw_col = _exec_mxfp8_quant_swizzled(wo, False, True, bool(need_dx))
             y = _mxfp8_mm_v2(a_row, w_row.t(), sa_row, sw_row, torch.bfloat16)
             if y.shape[0] != M:
                 y = y.narrow(0, 0, M)
@@ -6325,7 +6390,7 @@ class _FusedBHLDOutProjMXFP8Fn(torch.autograd.Function):
         dx = None
         dw = None
         with torch.amp.autocast("cuda", enabled=False):
-            dy_row, sdy_row, dy_col_t, sdy_col = quantize_mxfp8_swizzled(dy_2d, False, need_dw)
+            dy_row, sdy_row, dy_col_t, sdy_col = _exec_mxfp8_quant_swizzled(dy_2d, False, need_dx, need_dw)
             if need_dx:
                 dx_2d = _mxfp8_mm_v2(dy_row, w_col_t.t(), sdy_row, sw_col, torch.bfloat16)
                 if dx_2d.shape[0] != M:

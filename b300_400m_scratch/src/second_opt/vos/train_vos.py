@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import inspect
 import json
 import math
@@ -275,8 +276,22 @@ def create_vos_optimizer(
             if (shard_optimizer and sharding is not None)
             else partition.matrix_tensors
         )
+        bapg_sig = inspect.signature(build_aux_param_groups).parameters
+        bapg_kw: dict[str, Any] = {}
+        if "router_lr" in bapg_sig and ("router_lr" in kwargs or "gmoe_router_lr" in kwargs):
+            _rlr = kwargs.get("router_lr", kwargs.get("gmoe_router_lr"))
+            if _rlr is not None:
+                bapg_kw["router_lr"] = float(_rlr)
+        if "expert_wd" in bapg_sig and ("expert_wd" in kwargs or "gmoe_expert_wd" in kwargs):
+            _ewd = kwargs.get("expert_wd", kwargs.get("gmoe_expert_wd"))
+            if _ewd is not None:
+                bapg_kw["expert_wd"] = float(_ewd)
+        if "expert_lr" in bapg_sig and ("expert_lr" in kwargs or "gmoe_expert_lr" in kwargs):
+            _elr = kwargs.get("expert_lr", kwargs.get("gmoe_expert_lr"))
+            if _elr is not None:
+                bapg_kw["expert_lr"] = float(_elr)
         aux_groups = build_aux_param_groups(
-            partition, lr=aux_lr, embed_weight_decay=embed_weight_decay
+            partition, lr=aux_lr, embed_weight_decay=embed_weight_decay, **bapg_kw
         )
         all_aux_params = [p for g in aux_groups for p in g["params"]]
         use_fused = bool(
@@ -1511,8 +1526,122 @@ def _to_cpu_tree(obj: Any) -> Any:
     return obj
 
 
+class _GMoEBufferShadow:
+    """Shadows persistent GMoE controller buffers (`route_bias`) in lockstep with EMA/SWA/ShadowSoup (`#1182`)."""
+
+    def __init__(self, ema: Any, gmoe_layers: Sequence[Any]) -> None:
+        self._ema = ema
+        self.buffers: list[torch.Tensor] = []
+        for layer in gmoe_layers:
+            for attr in ("route_bias", "b_bg", "c_fg"):
+                buf = getattr(layer, attr, None)
+                if isinstance(buf, torch.Tensor):
+                    self.buffers.append(buf)
+        ema_shadows = getattr(ema, "shadows", {}) or {}
+        ema_swa_shadows = getattr(ema, "swa_shadows", {}) or {}
+        self.shadows: dict[float, list[torch.Tensor]] = {
+            float(k): [b.detach().float().clone() for b in self.buffers] for k in ema_shadows.keys()
+        }
+        self.swa_shadows: dict[str, list[torch.Tensor]] = {
+            str(k): [b.detach().float().clone() for b in self.buffers] for k in ema_swa_shadows.keys()
+        }
+        cur_swa = getattr(ema, "swa_counts", {}) or {}
+        self._last_swa_counts: dict[str, int] = {str(k): int(cur_swa.get(k, 0)) for k in self.swa_shadows.keys()}
+
+    @torch.no_grad()
+    def sync_step(self, step: int) -> None:
+        """Apply the exact same EMA/SWA step weights to shadowed controller buffers (0-step lag after bias update)."""
+        if not self.buffers:
+            return
+        ema = self._ema
+        step_i = int(step)
+        upd_every = max(1, int(getattr(ema, "update_every", 1)))
+        if (step_i % upd_every) == 0 and self.shadows:
+            is_power = isinstance(ema, (ShardedPowerModelEMA, PowerModelEMA))
+            n_upd = int(getattr(ema, "num_updates", step_i))
+            for k, sh_list in self.shadows.items():
+                if hasattr(ema, "effective_decay"):
+                    decay = float(ema.effective_decay(k, step_i if is_power else n_upd))
+                    w = 1.0 - decay
+                else:
+                    w = 1.0 - float(k)
+                if w >= 1.0 - 1e-12:
+                    for dst, src in zip(sh_list, self.buffers):
+                        dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+                elif w > 0.0:
+                    for dst, src in zip(sh_list, self.buffers):
+                        dst.lerp_(src.to(device=dst.device, dtype=dst.dtype), w)
+
+        cur_swa = getattr(ema, "swa_counts", None)
+        if isinstance(cur_swa, dict) and self.swa_shadows:
+            for k, sh_list in self.swa_shadows.items():
+                c_now = int(cur_swa.get(k, 0))
+                c_prev = int(self._last_swa_counts.get(k, 0))
+                if c_now > c_prev:
+                    self._last_swa_counts[k] = c_now
+                    swa_w = 1.0 / float(c_now)
+                    if swa_w >= 1.0 - 1e-12:
+                        for dst, src in zip(sh_list, self.buffers):
+                            dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+                    else:
+                        for dst, src in zip(sh_list, self.buffers):
+                            dst.lerp_(src.to(device=dst.device, dtype=dst.dtype), swa_w)
+
+    def resolve_shadow(self, key: float | str) -> list[torch.Tensor] | None:
+        if isinstance(key, str):
+            ks = key.strip()
+            if ks in self.swa_shadows:
+                return self.swa_shadows[ks]
+            if ks.lower() in self.swa_shadows:
+                return self.swa_shadows[ks.lower()]
+            try:
+                fk = float(ks)
+            except ValueError:
+                return None
+        else:
+            fk = float(key)
+        if fk in self.shadows:
+            return self.shadows[fk]
+        for k_exist, val in self.shadows.items():
+            if abs(float(k_exist) - fk) <= 1e-9:
+                return val
+        return None
+
+
+def _attach_gmoe_buffer_shadow(ema: Any, gmoe_layers: Sequence[Any]) -> _GMoEBufferShadow | None:
+    """Attach `_GMoEBufferShadow` onto `ema` and wrap `ema.swap_in` preserving exact signature (`#1182`)."""
+    if ema is None or not gmoe_layers:
+        return None
+    shadow = _GMoEBufferShadow(ema, gmoe_layers)
+    if not shadow.buffers:
+        return None
+    ema._gmoe_buf_shadow = shadow
+    orig_swap_in = ema.swap_in
+
+    @functools.wraps(orig_swap_in)
+    @contextlib.contextmanager
+    def _gmoe_swap_in(key: float | str, *a: Any, **kw: Any) -> Iterator[None]:
+        sh_bufs = shadow.resolve_shadow(key)
+        buf_backup = [b.detach().clone() for b in shadow.buffers] if sh_bufs is not None else None
+        with orig_swap_in(key, *a, **kw):
+            if sh_bufs is not None:
+                with torch.no_grad():
+                    for dst, src in zip(shadow.buffers, sh_bufs):
+                        dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+            try:
+                yield
+            finally:
+                if buf_backup is not None:
+                    with torch.no_grad():
+                        for dst, src in zip(shadow.buffers, buf_backup):
+                            dst.copy_(src)
+
+    ema.swap_in = _gmoe_swap_in  # type: ignore[method-assign]
+    return shadow
+
+
 def _ema_fork_state(ema: Any) -> dict[str, Any] | None:
-    """Capture this rank's (possibly ZeRO-sharded) EMA / SWA shadows + counters."""
+    """Capture this rank's (possibly ZeRO-sharded) EMA / SWA shadows + counters + GMoE controller buffers."""
     if ema is None:
         return None
     st: dict[str, Any] = {"class": type(ema).__name__}
@@ -1528,6 +1657,11 @@ def _ema_fork_state(ema: Any) -> dict[str, Any] | None:
         val = getattr(ema, name, None)
         if isinstance(val, (int, float)):
             st[name] = val
+    buf_sh = getattr(ema, "_gmoe_buf_shadow", None)
+    if buf_sh is not None and getattr(buf_sh, "buffers", None):
+        st["gmoe_buf_shadows"] = {k: _to_cpu_tree(v) for k, v in buf_sh.shadows.items()}
+        st["gmoe_buf_swa_shadows"] = {k: _to_cpu_tree(v) for k, v in buf_sh.swa_shadows.items()}
+        st["gmoe_buf_last_swa_counts"] = dict(buf_sh._last_swa_counts)
     return st
 
 
@@ -1568,6 +1702,17 @@ def _load_ema_fork_state(ema: Any, st: dict[str, Any] | None) -> int:
     for name in ("num_updates", "_num_updates", "_step", "step_count"):
         if name in st and hasattr(ema, name):
             setattr(ema, name, st[name])
+    buf_sh = getattr(ema, "_gmoe_buf_shadow", None)
+    if buf_sh is not None and getattr(buf_sh, "buffers", None):
+        if "gmoe_buf_shadows" not in st:
+            raise ValueError("fork EMA state missing required 'gmoe_buf_shadows' for GMoE model")
+        n += _copy_into_tree(buf_sh.shadows, st["gmoe_buf_shadows"], "gmoe_buf_shadows")
+        if buf_sh.swa_shadows:
+            if "gmoe_buf_swa_shadows" not in st:
+                raise ValueError("fork EMA state missing required 'gmoe_buf_swa_shadows' for GMoE model")
+            n += _copy_into_tree(buf_sh.swa_shadows, st["gmoe_buf_swa_shadows"], "gmoe_buf_swa_shadows")
+        cur_swa = getattr(ema, "swa_counts", {}) or {}
+        buf_sh._last_swa_counts = {str(k): int(cur_swa.get(k, 0)) for k in buf_sh.swa_shadows.keys()}
     return n
 
 
@@ -6493,6 +6638,9 @@ class _PendingVOSStep:
     sprint_active: bool = False
     has_detailed_timing: bool = True
     is_profiled_opt: bool = True
+    gmoe_telemetry: dict[str, float] | None = None
+    gmoe_zloss_tensor: torch.Tensor | None = None
+    gmoe_telemetry_only: bool = False
 
 
 # =============================================================================
@@ -7253,6 +7401,73 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Gen 9B (#866): Optional override for Blackwell sm_103 Gluon NVFP4 MLP backward (None leaves module default)",
     )
+    # Gen 12 GMoE-G4 (`#1182`, Rev 2 integration plan & `#1178` experiment matrix)
+    p.add_argument(
+        "--gmoe-routed-scale",
+        type=float,
+        default=None,
+        help="Gen 12 GMoE-G4: Override routed_scale gamma (e.g. 4.0, 8.0, 16.0; None uses preset default)",
+    )
+    p.add_argument(
+        "--gmoe-w2-mult",
+        type=float,
+        default=None,
+        help="Gen 12 GMoE-G4: Override Step-0 experts.w2 init multiplier (e.g. 4.0, 2.1, 3.3; None uses preset default)",
+    )
+    p.add_argument(
+        "--gmoe-router-z-loss-coef",
+        type=float,
+        default=None,
+        help="Gen 12 GMoE-G4: Override ST-MoE router z-loss coef (default preset 1e-3; 0.0 disables)",
+    )
+    p.add_argument(
+        "--gmoe-router-lr",
+        type=float,
+        default=None,
+        help="Gen 12 GMoE-G4: Explicit router_w LR (e.g. 2.0e-3; never scaled by DynMBS stage LR mult)",
+    )
+    p.add_argument(
+        "--gmoe-expert-wd",
+        type=float,
+        default=None,
+        help="Gen 12 GMoE-G4: Explicit decoupled CautiousAdamW weight decay for aux_experts",
+    )
+    p.add_argument(
+        "--gmoe-expert-lr",
+        type=float,
+        default=None,
+        help="Gen 12B GMoE-G4: Explicit CautiousAdamW learning rate for aux_experts (None uses aux_lr)",
+    )
+    p.add_argument(
+        "--gmoe-aux-coef",
+        type=float,
+        default=None,
+        help="Gen 12B GMoE-G4: Override Switch load-balance aux_coef (None uses preset default 0.0)",
+    )
+    p.add_argument(
+        "--gmoe-norm-affine",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Gen 12B GMoE-G4: Learnable inner RMSNorm affine gain (5e3ce65 wake-affine recipe; None uses preset default)",
+    )
+    p.add_argument(
+        "--gmoe-router-init-std",
+        type=float,
+        default=None,
+        help="Gen 12B GMoE-G4: Override router_w init std (default 0.02; e.g. 0.012 for d_g=512)",
+    )
+    p.add_argument(
+        "--gmoe-bias-rate",
+        type=float,
+        default=None,
+        help="Gen 12 GMoE-G4: Base proportional bias controller rate u_0 (coupled as u_0 * lr_scale(t), frozen at progress >= 0.90)",
+    )
+    p.add_argument(
+        "--gmoe-use-gluon-fc2-combine-tma",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Gen 12 GMoE-G4: Opt-in Blackwell tcgen05 Gluon fc2+combine_tma expert kernel (default: None -> False)",
+    )
     p.add_argument("--prompt-recon-weight", type=float, default=0.05)
     p.add_argument("--aux-loss-weight", type=float, default=0.0)
     p.add_argument(
@@ -7404,6 +7619,12 @@ def build_vos_arg_parser() -> argparse.ArgumentParser:
         dest="channels_last_conv",
         action=argparse.BooleanOptionalAction,
         default=False,
+    )
+    p.add_argument(
+        "--sm103-loss-corr-pack",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable audited Blackwell sm_103 lossless loss_corr 5-pack (stem DW3x3+GN+widePW, ConvNeXt tcgen05 PW, HyenaND Toeplitz-GEMM, IC2 fused proto-margin, ACV Q2 tcgen05-bmm)",
     )
     p.add_argument(
         "--overlap-trunk-opt",
@@ -7691,8 +7912,22 @@ def _swap_in_ema_linear_combination(
     all_params: list[torch.Tensor] = list(getattr(ema, "_all_params", getattr(ema, "_params", [])))
     local_params: list[torch.Tensor] = list(getattr(ema, "_local_params", all_params))
     is_sharded = bool(getattr(ema, "shard_ema", False))
+    buf_shadow = getattr(ema, "_gmoe_buf_shadow", None)
+    resolved_bufs: list[tuple[list[torch.Tensor], float]] = []
+    if buf_shadow is not None and getattr(buf_shadow, "buffers", None):
+        for k, w in weighted_keys:
+            if abs(float(w)) <= 1e-12:
+                continue
+            bsh = buf_shadow.resolve_shadow(k)
+            if bsh is not None:
+                resolved_bufs.append((bsh, float(w)))
 
     backup = [p.detach().clone() for p in all_params]
+    buf_backup = (
+        [b.detach().clone() for b in buf_shadow.buffers]
+        if (buf_shadow is not None and resolved_bufs)
+        else None
+    )
     try:
         with torch.no_grad():
             for idx, p in enumerate(local_params):
@@ -7704,6 +7939,14 @@ def _swap_in_ema_linear_combination(
                 p.copy_(acc.to(dtype=p.dtype))
             if is_sharded and hasattr(ema, "_sync_sharded_params_fp32"):
                 ema._sync_sharded_params_fp32()
+            if buf_shadow is not None and resolved_bufs:
+                for b_idx, b_dst in enumerate(buf_shadow.buffers):
+                    b_acc: torch.Tensor | None = None
+                    for bsh_list, w in resolved_bufs:
+                        b_term = bsh_list[b_idx].to(device=b_dst.device, dtype=torch.float32)
+                        b_acc = b_term * w if b_acc is None else (b_acc + b_term * w)
+                    assert b_acc is not None
+                    b_dst.copy_(b_acc.to(dtype=b_dst.dtype))
         if hasattr(ema, "_invalidate_model_eval_cache"):
             ema._invalidate_model_eval_cache(invalidate_cache_fn)
         elif invalidate_cache_fn is not None:
@@ -7713,6 +7956,9 @@ def _swap_in_ema_linear_combination(
         with torch.no_grad():
             if all_params:
                 torch._foreach_copy_(all_params, backup)
+            if buf_shadow is not None and buf_backup is not None:
+                for b_dst, b_src in zip(buf_shadow.buffers, buf_backup):
+                    b_dst.copy_(b_src)
         if hasattr(ema, "_invalidate_model_eval_cache"):
             ema._invalidate_model_eval_cache(invalidate_cache_fn)
         elif invalidate_cache_fn is not None:
@@ -8140,6 +8386,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         gluon_nvfp4_bwd_arg = getattr(args, "gluon_nvfp4_mlp_bwd", None)
         if gluon_nvfp4_bwd_arg is not None and "use_gluon_nvfp4_bwd" in model_cfg_fields and "use_gluon_nvfp4_bwd" not in extra_model_kwargs:
             extra_model_kwargs["use_gluon_nvfp4_bwd"] = bool(gluon_nvfp4_bwd_arg)
+        # Gen 12 GMoE-G4 (`#1182`) model config overrides
+        for _cli_attr, _cfg_field, _cast in (
+            ("gmoe_routed_scale", "gmoe_routed_scale", float),
+            ("gmoe_w2_mult", "gmoe_w2_mult", float),
+            ("gmoe_router_z_loss_coef", "gmoe_router_z_loss_coef", float),
+            ("gmoe_aux_coef", "gmoe_aux_coef", float),
+            ("gmoe_norm_affine", "gmoe_norm_affine", bool),
+            ("gmoe_router_init_std", "gmoe_router_init_std", float),
+            ("gmoe_bias_rate", "gmoe_bias_rate", float),
+            ("gmoe_use_gluon_fc2_combine_tma", "gmoe_use_gluon_fc2_combine_tma", bool),
+        ):
+            _g_val = getattr(args, _cli_attr, None)
+            if _g_val is not None and _cfg_field in model_cfg_fields and _cfg_field not in extra_model_kwargs:
+                extra_model_kwargs[_cfg_field] = _cast(_g_val)
         hyena_backend = args.hyena_backend
         if hyena_backend == "auto":
             hyena_backend = "triton" if ctx.device.type == "cuda" else "pytorch"
@@ -8153,6 +8413,67 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             **extra_model_kwargs,
         ).to(ctx.device)
         broadcast_model_state(raw_model, src=0)
+
+        # Gen 12 GMoE-G4 (`#1182`): discover VideoGroupedMoE layers, apply defensive CLI overrides & alloc packed counts
+        try:
+            from second_opt.vos.gmoe import (
+                accumulate_gmoe_packed_counts,
+                alloc_gmoe_packed_counts,
+                collect_gmoe_layers,
+                compute_gmoe_telemetry,
+                gmoe_aux_z_loss_scope,
+                pop_gmoe_aux_z_loss,
+                update_route_biases,
+                zero_gmoe_step_counts,
+            )
+
+            gmoe_layers = collect_gmoe_layers(raw_model)
+        except ImportError:
+            gmoe_layers = []
+            accumulate_gmoe_packed_counts = None  # type: ignore[assignment]
+            alloc_gmoe_packed_counts = None  # type: ignore[assignment]
+            compute_gmoe_telemetry = None  # type: ignore[assignment]
+            gmoe_aux_z_loss_scope = None  # type: ignore[assignment]
+            pop_gmoe_aux_z_loss = None  # type: ignore[assignment]
+            update_route_biases = None  # type: ignore[assignment]
+            zero_gmoe_step_counts = None  # type: ignore[assignment]
+
+        has_gmoe = bool(gmoe_layers)
+        if has_gmoe:
+            _g_rs = getattr(args, "gmoe_routed_scale", None)
+            _g_zl = getattr(args, "gmoe_router_z_loss_coef", None)
+            _g_br = getattr(args, "gmoe_bias_rate", None)
+            _g_gl = getattr(args, "gmoe_use_gluon_fc2_combine_tma", None)
+            for _gl in gmoe_layers:
+                if _g_rs is not None:
+                    _gl.routed_scale = float(_g_rs)
+                if _g_zl is not None:
+                    _gl.router_z_loss_coef = float(_g_zl)
+                if _g_br is not None:
+                    _gl.bias_rate = float(_g_br)
+                if _g_gl is not None:
+                    _gl.use_gluon_fc2_combine_tma = bool(_g_gl)
+                    if hasattr(_gl, "experts"):
+                        _gl.experts.use_gluon_fc2_combine_tma = bool(_g_gl)
+            gmoe_base_bias_rate = (
+                float(_g_br) if _g_br is not None else float(getattr(gmoe_layers[0], "bias_rate", 0.01))
+            )
+            _gmoe_counts_template = alloc_gmoe_packed_counts(gmoe_layers, device=ctx.device)
+            _gmoe_counts_shape = tuple(_gmoe_counts_template.shape)
+            _gmoe_counts_numel = int(_gmoe_counts_template.numel())
+            # `[G12-P2-2]`: append 1 trailing `int64` bad-rank flag into ONE contiguous 1D all-reduce buffer
+            # (`gmoe_packed_counts` is a zero-copy view of `gmoe_packed_ar_buf[:-1]`) so any partial-rank NaN
+            # zeroes all ranks' counts on-device in the exact same single `all_reduce(SUM)` (0 extra syncs!).
+            gmoe_packed_ar_buf: torch.Tensor | None = torch.zeros(
+                (_gmoe_counts_numel + 1,), device=ctx.device, dtype=torch.int64
+            )
+            gmoe_packed_counts: torch.Tensor | None = gmoe_packed_ar_buf[:-1].view(_gmoe_counts_shape)
+            gmoe_window_counts: torch.Tensor | None = torch.zeros_like(gmoe_packed_counts)
+        else:
+            gmoe_base_bias_rate = 0.0
+            gmoe_packed_ar_buf = None
+            gmoe_packed_counts = None
+            gmoe_window_counts = None
 
         model_cfg: VOSModelConfig = raw_model.config
         # Gen 7B S9 (`#693`): Native lossless Triton fused GroupNorm+GELU toggle (17/17 orig GN intact!)
@@ -8395,6 +8716,15 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         if getattr(args, "channels_last_conv", False) and hasattr(raw_model, "enable_channels_last_conv"):
             raw_model.enable_channels_last_conv()
 
+        # Optional audited Blackwell sm_103 lossless loss_corr 5-pack (strictly BEFORE regional_compile & DDP!)
+        sm103_pack_report: dict[str, Any] | None = None
+        if getattr(args, "sm103_loss_corr_pack", False):
+            from second_opt.vos.sm103_speedups import apply_sm103_loss_corr_pack
+
+            sm103_pack_report = apply_sm103_loss_corr_pack(raw_model)
+            if ctx.is_main:
+                print(f"[init] sm_103 loss_corr 5-pack enabled: {sm103_pack_report}", flush=True)
+
         # Optional selective regional torch.compile STRICTLY BEFORE DDP (`#591` lifecycle, zero `_orig_mod.` drift!)
         use_regional_compile = bool(getattr(args, "compile_regions", False))
         if use_regional_compile:
@@ -8477,6 +8807,12 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
 
         # 3. Build optimizer & multi-decay EMA / ShardedPowerModelEMA + Late-Tail SWA
         opt_kwargs = json.loads(args.optimizer_kwargs) if args.optimizer_kwargs.strip() else {}
+        if getattr(args, "gmoe_router_lr", None) is not None:
+            opt_kwargs["router_lr"] = float(args.gmoe_router_lr)
+        if getattr(args, "gmoe_expert_wd", None) is not None:
+            opt_kwargs["expert_wd"] = float(args.gmoe_expert_wd)
+        if getattr(args, "gmoe_expert_lr", None) is not None:
+            opt_kwargs["expert_lr"] = float(args.gmoe_expert_lr)
         opt_key = args.optimizer.lower()
         if "kfac" in opt_key:
             opt_kwargs.setdefault("grad_accum", int(args.grad_accum))
@@ -8558,6 +8894,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 if ema_decays
                 else None
             )
+        gmoe_buf_shadow: _GMoEBufferShadow | None = (
+            _attach_gmoe_buffer_shadow(ema, gmoe_layers) if (ema is not None and has_gmoe) else None
+        )
 
         loss_sig = inspect.signature(VOSLoss.__init__).parameters
         loss_extra = json.loads(args.loss_kwargs) if str(getattr(args, "loss_kwargs", "{}")).strip() else {}
@@ -9492,6 +9831,10 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             entry["shadow_soup_best_name"] = best_soup_name
                             entry["shadow_soup_best_jf"] = float(best_soup_metrics["J_and_F"])
                             entry["shadow_soup_best_metrics"] = best_soup_metrics
+                            if best_soup_recipe is not None:
+                                entry["shadow_soup_best_recipe"] = [
+                                    [k, float(w)] for k, w in best_soup_recipe
+                                ]
 
             if clear_cache_after and hasattr(eval_loader, "clear_cache"):
                 eval_loader.clear_cache()
@@ -9727,8 +10070,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                         setattr(prefetcher, "_use_gated_aug", bool(getattr(prefetcher, "_gate_aug_on_bwd", False)))
         sprint_cd_frac = float(getattr(args, "sprint_dense_cooldown_frac", 0.20) or 0.0) if has_sprint_vos else 0.0
         self_calib_budget_s = float(getattr(args, "self_calibrate_budget", 0.0) or 0.0)
-        # Gen 9 (`#808` §4.3): Realistic BF16 cooldown slowdown for NVFP4 (1.24x) & MXFP8 (1.12x)
-        eff_bf16_cd_slowdown = 1.24 if nvfp4_enabled else (1.12 if fp8_enabled else 1.0)
+        # Gen 9 (`#808` §4.3) + Gen 12 (`#1178` §2.1): BF16 CD slowdown (GMoE experts already BF16 -> 1.14x vs 1.24x)
+        eff_bf16_cd_slowdown = (1.14 if has_gmoe else 1.24) if nvfp4_enabled else (1.12 if fp8_enabled else 1.0)
         self_calib = (
             SelfCalibratingStepBudget(
                 target_budget_s=max(10.0, self_calib_budget_s - 2.0),
@@ -9824,10 +10167,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
         recent_step_ms_by_hw: dict[int, list[float]] = {}
         total_steps = int(args.steps)
         pending: list[_PendingVOSStep] = []
+        last_gmoe_telemetry: dict[str, float] | None = None
 
         def _flush_pending(seg_elapsed_s: float) -> None:
             nonlocal cum_train_wall_s, warmup_wall_s, completed_steps, last_train_loss, cum_clips_seen, cum_frames_seen
-            nonlocal grad_clip_hits, grad_clip_total, loss_spike_count, running_loss_ema
+            nonlocal grad_clip_hits, grad_clip_total, loss_spike_count, running_loss_ema, last_gmoe_telemetry
 
             if not pending:
                 return
@@ -10011,6 +10355,13 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     else:
                         timing_stats.add(timing_record)
 
+                gmoe_tel_rec: dict[str, float] | None = None
+                if p.gmoe_telemetry is not None or p.gmoe_zloss_tensor is not None:
+                    gmoe_tel_rec = dict(p.gmoe_telemetry or {})
+                    if p.gmoe_zloss_tensor is not None:
+                        gmoe_tel_rec["gmoe_zloss"] = float(p.gmoe_zloss_tensor.item())
+                    last_gmoe_telemetry = dict(gmoe_tel_rec)
+
                 if p.is_log_step:
                     rec: dict[str, Any] = {
                         "event": "train",
@@ -10030,8 +10381,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     }
                     if update_rms_ratio is not None:
                         rec["update_rms_ratio"] = update_rms_ratio
+                    if gmoe_tel_rec:
+                        rec.update(gmoe_tel_rec)
                     _append_jsonl(rec)
                     if ctx.is_main:
+                        gmoe_msg = ""
+                        if gmoe_tel_rec:
+                            gmoe_msg = (
+                                f" gmoe(pmax={gmoe_tel_rec.get('gmoe_pmax', 0.0):.3f} "
+                                f"H={gmoe_tel_rec.get('gmoe_entropy', 0.0):.3f} "
+                                f"vio={gmoe_tel_rec.get('gmoe_maxvio', 0.0):.2f} "
+                                f"dead={gmoe_tel_rec.get('gmoe_dead_pct', 0.0):.1f}% "
+                                f"bmax={gmoe_tel_rec.get('gmoe_bmax', 0.0):.3f} "
+                                f"z={gmoe_tel_rec.get('gmoe_zloss', 0.0):.4f})"
+                            )
                         print(
                             f"[step {p.step:4d}/{total_steps}] loss={train_loss:.4f} "
                             f"lr={p.cur_lr:.2e} gnorm={grad_norm:.2f} "
@@ -10039,9 +10402,18 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                             f"bwd+ar={bwd_ms:.1f} opt={opt_total_ms:.1f} "
                             f"[dec={opt_sub['decomp_ms']:.1f} sync={opt_sub['sync_ms']:.1f}]) "
                             f"clips/s={clips_per_s:.1f} ({frames_per_s:.0f} fr/s, {tflops_gpu:.0f} TF/G) "
-                            f"vram={peak_alloc_gb:.1f}GB wall={cum_train_wall_s:.1f}s",
+                            f"vram={peak_alloc_gb:.1f}GB wall={cum_train_wall_s:.1f}s{gmoe_msg}",
                             flush=True,
                         )
+                elif p.gmoe_telemetry_only and gmoe_tel_rec:
+                    _append_jsonl(
+                        {
+                            "event": "gmoe_telemetry",
+                            "step": p.step,
+                            "wall_clock_s": round(cum_train_wall_s, 4),
+                            **gmoe_tel_rec,
+                        }
+                    )
             pending.clear()
 
         # Optional standalone --eval-only-checkpoint mode (0 train steps; runs primary + extra val & saves summary!)
@@ -10402,6 +10774,11 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 wsd_decay_type=str(args.wsd_decay_type),
             )
             cur_lr = set_lr_scale(optimizer, scale * cur_stage_lr_mult)
+            if has_gmoe and abs(cur_stage_lr_mult - 1.0) > 1e-9:
+                # `#1178` §1.2: NEVER scale `aux_router` LR by DynMBS stage LR mult (`router_lr` stays `base_lr * scale`)!
+                for _pg in optimizer.param_groups:
+                    if str(_pg.get("group_name", "")) == "aux_router":
+                        _pg["lr"] = float(_pg["base_lr"]) * float(scale)
 
             is_stage_entry_step = (
                 (step <= 2)
@@ -10788,6 +11165,15 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             assert prefetcher is not None
             step_clips = 0
             step_frames = 0
+            is_gmoe_tel_step = bool(
+                has_gmoe and (step == 1 or step % 50 == 0 or step == total_steps or (is_log_step and pending_max < 50))
+            )
+            gmoe_zloss_accum: torch.Tensor | None = None
+            if has_gmoe:
+                for _gl in gmoe_layers:
+                    _gl.capture_router_telemetry = is_gmoe_tel_step
+                assert zero_gmoe_step_counts is not None
+                zero_gmoe_step_counts(gmoe_layers, gmoe_packed_counts)
             for micro_step in range(ga_int):
                 t_d0 = time.perf_counter()
                 if use_cuda:
@@ -10849,177 +11235,216 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     )
                     target_masks_in = batch.target_masks
 
-                if use_cuda:
-                    f0, f1 = _fwd_ev_ring[ev_slot][micro_step]
-                    f0.record()
-                else:
-                    tf0 = time.perf_counter()
-
-                with amp_ctx_factory():
-                    model_extra: dict[str, Any] = {}
-                    if use_mo_step and model_accepts_valid_objects and batch.valid_objects is not None:
-                        model_extra["valid_objects"] = batch.valid_objects
-                    out = model(
-                        batch.frames,
-                        prompt_in,
-                        return_aux=(use_aux_sup or use_corr_aux or use_proto_loss),
-                        **model_extra,
-                    )
-                    crit_extra: dict[str, Any] = {}
-                    if use_mo_step:
-                        # CARBON P0-2 / ASTRA P1-4: supervise only the model's post-drop `valid_objects`!
-                        eff_valid_loss = out.get("valid_objects")
-                        if eff_valid_loss is None:
-                            eff_valid_loss = batch.valid_objects
-                        if criterion_accepts_valid_objects and eff_valid_loss is not None:
-                            crit_extra["valid_objects"] = eff_valid_loss
-                        if criterion_accepts_present_k and batch.present_masks_k is not None:
-                            crit_extra["present_masks_k"] = batch.present_masks_k
-                        if criterion_accepts_pred_iou and out.get("pred_iou") is not None:
-                            crit_extra["pred_iou"] = out["pred_iou"]
-                        if criterion_accepts_pred_occ and out.get("pred_occ") is not None:
-                            crit_extra["pred_occ"] = out["pred_occ"]
-                    # Gen 10B (`#969`): K=3 `corr_aux` is (B*K)-aligned and enriched inside `VOSMultiObjLossQ4`
-                    # (`_prepare_mo_corr_aux`), so only the K=1 `p_bwd` enrichment below stays K=1-only.
-                    corr_aux_payload = out.get("corr_aux") if (use_corr_aux or use_proto_loss) else None
-                    if corr_aux_payload and use_corr_aux and (not use_mo_step):
-                        corr_aux_payload = _enrich_corr_aux_bwd_warp(corr_aux_payload, batch.target_masks)
-                    if criterion_accepts_corr_aux and corr_aux_payload:
-                        crit_extra["corr_aux_dict"] = corr_aux_payload
-                        crit_extra["corr_aux_weight"] = cur_corr_aux_w
-                    point_logits = out.get("point_logits")
-                    point_coords = out.get("point_coords")
-                    point_valid = out.get("point_valid")
-                    use_pr_step = (
-                        point_logits is not None
-                        and point_coords is not None
-                        and pointrend_weight > 0.0
-                        and (not use_mo_step)
-                    )
-                    if use_pr_step and criterion_accepts_pointrend:
-                        crit_extra["point_logits"] = point_logits
-                        crit_extra["point_coords"] = point_coords
-                        if point_valid is not None and "point_valid" in criterion_fwd_sig:
-                            crit_extra["point_valid"] = point_valid
-                        crit_extra["pointrend_weight"] = pointrend_weight
-                    unc_logits = out.get("unc_logits")
-                    pass1_s4 = out.get("pass1_mask_logits_s4")
-                    if criterion_accepts_iter_corr and (unc_logits is not None or pass1_s4 is not None):
-                        if unc_logits is not None:
-                            crit_extra["unc_logits"] = unc_logits
-                            crit_extra["unc_weight"] = unc_weight
-                        if pass1_s4 is not None:
-                            crit_extra["pass1_mask_logits_s4"] = pass1_s4
-                            crit_extra["pass1_aux_weight"] = pass1_aux_weight
-                    if use_distractor_loss and criterion_accepts_distractor:
-                        crit_extra["distractor_mask"] = batch.distractor_mask
-                    if use_proto_loss and criterion_accepts_proto:
-                        f16_t = out.get("aux_f16")
-                        if f16_t is None:
-                            f16_t = out.get("f16")
-                        if f16_t is not None:
-                            crit_extra[proto_f16_arg_name] = f16_t
-                    loss, _ = criterion(
-                        out["mask_logits"],
-                        target_masks_in,
-                        occ_logits=out.get("occ_logits"),
-                        valid_frame_mask=batch.valid_frame_mask,
-                        ignore_pixel_mask=batch.ignore_pixel_mask,
-                        sample_weights=batch.sample_weights,
-                        aux_mask_logits=out.get("aux_mask_logits") if use_aux_sup else None,
-                        return_metrics=False,
-                        **crit_extra,
-                    )
-                    if (not criterion_accepts_corr_aux) and (not use_mo_step) and corr_aux_payload and cur_corr_aux_w > 0.0:
-                        loss = loss + cur_corr_aux_w * _compute_corr_aux_loss_dispatch(
-                            corr_aux_payload,
-                            batch.target_masks,
-                            valid_frame_mask=batch.valid_frame_mask,
-                        )
-                    if use_pr_step and (not criterion_accepts_pointrend):
-                        loss = loss + pointrend_weight * _compute_pointrend_loss_dispatch(
-                            point_logits,
-                            point_coords,
-                            batch.target_masks,
-                            valid_frame_mask=batch.valid_frame_mask,
-                            ignore_pixel_mask=batch.ignore_pixel_mask,
-                            point_valid=point_valid,
-                            sample_weights=batch.sample_weights,
-                        )
-                    elif point_logits is not None and not use_pr_step:
-                        # Keep pointrend_head params attached to graph for DDP static_graph=True if pointrend_weight==0
-                        loss = loss + 0.0 * point_logits.sum()
-                    if unc_logits is not None and (unc_weight <= 0.0 or not criterion_accepts_iter_corr):
-                        loss = loss + 0.0 * unc_logits.sum()
-                    if pass1_s4 is not None and (pass1_aux_weight <= 0.0 or not criterion_accepts_iter_corr):
-                        loss = loss + 0.0 * pass1_s4.sum()
-                    q8_bias_s4 = out.get("q8_bias_s4")
-                    q8_bg_lse_s4 = out.get("q8_bg_lse_s4")
-                    if q8_bias_s4 is not None and q8_bg_lse_s4 is not None:
-                        _q8_aux_w = float(getattr(args, "q8_aux_weight", 0.15) or 0.0)
-                        _q8_dist_w = float(getattr(args, "q8_dist_weight", 0.10) or 0.0)
-                        _q8_fn = getattr(_vos_metrics, "compute_causal_obj_dist_q8_loss", None)
-                        if callable(_q8_fn) and (not use_mo_step) and (_q8_aux_w > 0.0 or _q8_dist_w > 0.0):
-                            _q8_loss, _ = _q8_fn(
-                                q8_bias_s4,
-                                q8_bg_lse_s4,
-                                batch.target_masks,
-                                distractor_mask=batch.distractor_mask,
-                                valid_frame_mask=batch.valid_frame_mask,
-                                ignore_pixel_mask=batch.ignore_pixel_mask,
-                                aux_weight=_q8_aux_w,
-                                dist_weight=_q8_dist_w,
-                                return_metrics=False,
-                            )
-                            loss = loss + _q8_loss
-                        else:
-                            # Keep DDP(static_graph=True) happy when Q8 weights are 0.0!
-                            loss = loss + 0.0 * (q8_bias_s4.sum() + q8_bg_lse_s4.sum())
-                    # CARBON P1-1 / ASTRA P1-3: Standalone K=1 Term-4 `MemQualityHead` supervision (`pred_iou` + `pred_occ`).
-                    pred_iou_k1 = out.get("pred_iou")
-                    pred_occ_k1 = out.get("pred_occ")
-                    if (not use_mo_step) and (pred_iou_k1 is not None or pred_occ_k1 is not None):
-                        if (not criterion_accepts_pred_iou) or (not criterion_accepts_pred_occ):
-                            loss = loss + _compute_k1_mem_quality_loss(
-                                out["mask_logits"],
-                                batch.target_masks,
-                                pred_iou=pred_iou_k1 if (not criterion_accepts_pred_iou) else None,
-                                pred_occ=pred_occ_k1 if (not criterion_accepts_pred_occ) else None,
-                                valid_frame_mask=batch.valid_frame_mask,
-                                ignore_pixel_mask=batch.ignore_pixel_mask,
-                                sample_weights=batch.sample_weights,
-                            )
-                    scaled_loss = loss if ga_int == 1 else (loss / float(ga_int))
-
-                if use_cuda:
-                    f1.record()
-                    fwd_evs.append((f0, f1))
-                else:
-                    cpu_fwd_ms += (time.perf_counter() - tf0) * 1000.0
-                if ga_int == 1:
-                    loss_accum = loss.detach().to(torch.float32)
-                else:
-                    assert loss_accum is not None
-                    loss_accum += loss.detach().to(torch.float32) / float(ga_int)
-
-                suppress_sync = ctx.is_distributed and (
-                    is_profile_allreduce or micro_step < ga_int - 1
+                # `[GMOE-P1-6]`: wrap BOTH forward and backward inside `model.no_sync()` on non-final microbatches
+                # (DDP inspects `require_backward_grad_sync` during `model.forward()`!).
+                suppress_sync = bool(
+                    ctx.is_distributed
+                    and hasattr(model, "no_sync")
+                    and (is_profile_allreduce or micro_step < ga_int - 1)
                 )
                 sync_ctx = model.no_sync() if suppress_sync else contextlib.nullcontext()
-                if use_cuda:
-                    b0, b1 = _bwd_ev_ring[ev_slot][micro_step]
-                    b0.record()
-                else:
-                    tb0 = time.perf_counter()
 
                 with sync_ctx:
+                    if use_cuda:
+                        f0, f1 = _fwd_ev_ring[ev_slot][micro_step]
+                        f0.record()
+                    else:
+                        tf0 = time.perf_counter()
+
+                    _gmoe_aux_loss_micro: torch.Tensor | None = None
+                    _gmoe_zloss_micro: torch.Tensor | None = None
+                    with amp_ctx_factory():
+                        model_extra: dict[str, Any] = {}
+                        if use_mo_step and model_accepts_valid_objects and batch.valid_objects is not None:
+                            model_extra["valid_objects"] = batch.valid_objects
+                        if has_gmoe and gmoe_aux_z_loss_scope is not None:
+                            with gmoe_aux_z_loss_scope() as _gmoe_acc:
+                                out = model(
+                                    batch.frames,
+                                    prompt_in,
+                                    return_aux=(use_aux_sup or use_corr_aux or use_proto_loss),
+                                    **model_extra,
+                                )
+                        else:
+                            _gmoe_acc = None
+                            out = model(
+                                batch.frames,
+                                prompt_in,
+                                return_aux=(use_aux_sup or use_corr_aux or use_proto_loss),
+                                **model_extra,
+                            )
+                        if has_gmoe:
+                            assert accumulate_gmoe_packed_counts is not None and gmoe_packed_counts is not None
+                            accumulate_gmoe_packed_counts(gmoe_layers, gmoe_packed_counts)
+                            _gmoe_n_layers = float(
+                                max(1, (_gmoe_acc.count if _gmoe_acc is not None else 0) or len(gmoe_layers))
+                            )
+                            if _gmoe_acc is not None and _gmoe_acc.total is not None:
+                                _gmoe_aux_loss_micro = _gmoe_acc.total / _gmoe_n_layers
+                                if _gmoe_acc.z_loss_total is not None:
+                                    _gmoe_zloss_micro = _gmoe_acc.z_loss_total.detach().to(torch.float32) / _gmoe_n_layers
+                                else:
+                                    _gmoe_zloss_micro = _gmoe_aux_loss_micro.detach().to(torch.float32)
+                            elif pop_gmoe_aux_z_loss is not None:
+                                _popped_aux = pop_gmoe_aux_z_loss(gmoe_layers, device=ctx.device)
+                                if _popped_aux.requires_grad:
+                                    _gmoe_aux_loss_micro = _popped_aux / _gmoe_n_layers
+                                    _gmoe_zloss_micro = _gmoe_aux_loss_micro.detach().to(torch.float32)
+                        crit_extra: dict[str, Any] = {}
+                        if use_mo_step:
+                            # CARBON P0-2 / ASTRA P1-4: supervise only the model's post-drop `valid_objects`!
+                            eff_valid_loss = out.get("valid_objects")
+                            if eff_valid_loss is None:
+                                eff_valid_loss = batch.valid_objects
+                            if criterion_accepts_valid_objects and eff_valid_loss is not None:
+                                crit_extra["valid_objects"] = eff_valid_loss
+                            if criterion_accepts_present_k and batch.present_masks_k is not None:
+                                crit_extra["present_masks_k"] = batch.present_masks_k
+                            if criterion_accepts_pred_iou and out.get("pred_iou") is not None:
+                                crit_extra["pred_iou"] = out["pred_iou"]
+                            if criterion_accepts_pred_occ and out.get("pred_occ") is not None:
+                                crit_extra["pred_occ"] = out["pred_occ"]
+                        # Gen 10B (`#969`): K=3 `corr_aux` is (B*K)-aligned and enriched inside `VOSMultiObjLossQ4`
+                        # (`_prepare_mo_corr_aux`), so only the K=1 `p_bwd` enrichment below stays K=1-only.
+                        corr_aux_payload = out.get("corr_aux") if (use_corr_aux or use_proto_loss) else None
+                        if corr_aux_payload and use_corr_aux and (not use_mo_step):
+                            corr_aux_payload = _enrich_corr_aux_bwd_warp(corr_aux_payload, batch.target_masks)
+                        if criterion_accepts_corr_aux and corr_aux_payload:
+                            crit_extra["corr_aux_dict"] = corr_aux_payload
+                            crit_extra["corr_aux_weight"] = cur_corr_aux_w
+                        point_logits = out.get("point_logits")
+                        point_coords = out.get("point_coords")
+                        point_valid = out.get("point_valid")
+                        use_pr_step = (
+                            point_logits is not None
+                            and point_coords is not None
+                            and pointrend_weight > 0.0
+                            and (not use_mo_step)
+                        )
+                        if use_pr_step and criterion_accepts_pointrend:
+                            crit_extra["point_logits"] = point_logits
+                            crit_extra["point_coords"] = point_coords
+                            if point_valid is not None and "point_valid" in criterion_fwd_sig:
+                                crit_extra["point_valid"] = point_valid
+                            crit_extra["pointrend_weight"] = pointrend_weight
+                        unc_logits = out.get("unc_logits")
+                        pass1_s4 = out.get("pass1_mask_logits_s4")
+                        if criterion_accepts_iter_corr and (unc_logits is not None or pass1_s4 is not None):
+                            if unc_logits is not None:
+                                crit_extra["unc_logits"] = unc_logits
+                                crit_extra["unc_weight"] = unc_weight
+                            if pass1_s4 is not None:
+                                crit_extra["pass1_mask_logits_s4"] = pass1_s4
+                                crit_extra["pass1_aux_weight"] = pass1_aux_weight
+                        if use_distractor_loss and criterion_accepts_distractor:
+                            crit_extra["distractor_mask"] = batch.distractor_mask
+                        if use_proto_loss and criterion_accepts_proto:
+                            f16_t = out.get("aux_f16")
+                            if f16_t is None:
+                                f16_t = out.get("f16")
+                            if f16_t is not None:
+                                crit_extra[proto_f16_arg_name] = f16_t
+                        loss, _ = criterion(
+                            out["mask_logits"],
+                            target_masks_in,
+                            occ_logits=out.get("occ_logits"),
+                            valid_frame_mask=batch.valid_frame_mask,
+                            ignore_pixel_mask=batch.ignore_pixel_mask,
+                            sample_weights=batch.sample_weights,
+                            aux_mask_logits=out.get("aux_mask_logits") if use_aux_sup else None,
+                            return_metrics=False,
+                            **crit_extra,
+                        )
+                        if (not criterion_accepts_corr_aux) and (not use_mo_step) and corr_aux_payload and cur_corr_aux_w > 0.0:
+                            loss = loss + cur_corr_aux_w * _compute_corr_aux_loss_dispatch(
+                                corr_aux_payload,
+                                batch.target_masks,
+                                valid_frame_mask=batch.valid_frame_mask,
+                            )
+                        if use_pr_step and (not criterion_accepts_pointrend):
+                            loss = loss + pointrend_weight * _compute_pointrend_loss_dispatch(
+                                point_logits,
+                                point_coords,
+                                batch.target_masks,
+                                valid_frame_mask=batch.valid_frame_mask,
+                                ignore_pixel_mask=batch.ignore_pixel_mask,
+                                point_valid=point_valid,
+                                sample_weights=batch.sample_weights,
+                            )
+                        elif point_logits is not None and not use_pr_step:
+                            # Keep pointrend_head params attached to graph for DDP static_graph=True if pointrend_weight==0
+                            loss = loss + 0.0 * point_logits.sum()
+                        if unc_logits is not None and (unc_weight <= 0.0 or not criterion_accepts_iter_corr):
+                            loss = loss + 0.0 * unc_logits.sum()
+                        if pass1_s4 is not None and (pass1_aux_weight <= 0.0 or not criterion_accepts_iter_corr):
+                            loss = loss + 0.0 * pass1_s4.sum()
+                        q8_bias_s4 = out.get("q8_bias_s4")
+                        q8_bg_lse_s4 = out.get("q8_bg_lse_s4")
+                        if q8_bias_s4 is not None and q8_bg_lse_s4 is not None:
+                            _q8_aux_w = float(getattr(args, "q8_aux_weight", 0.15) or 0.0)
+                            _q8_dist_w = float(getattr(args, "q8_dist_weight", 0.10) or 0.0)
+                            _q8_fn = getattr(_vos_metrics, "compute_causal_obj_dist_q8_loss", None)
+                            if callable(_q8_fn) and (not use_mo_step) and (_q8_aux_w > 0.0 or _q8_dist_w > 0.0):
+                                _q8_loss, _ = _q8_fn(
+                                    q8_bias_s4,
+                                    q8_bg_lse_s4,
+                                    batch.target_masks,
+                                    distractor_mask=batch.distractor_mask,
+                                    valid_frame_mask=batch.valid_frame_mask,
+                                    ignore_pixel_mask=batch.ignore_pixel_mask,
+                                    aux_weight=_q8_aux_w,
+                                    dist_weight=_q8_dist_w,
+                                    return_metrics=False,
+                                )
+                                loss = loss + _q8_loss
+                            else:
+                                # Keep DDP(static_graph=True) happy when Q8 weights are 0.0!
+                                loss = loss + 0.0 * (q8_bias_s4.sum() + q8_bg_lse_s4.sum())
+                        # CARBON P1-1 / ASTRA P1-3: Standalone K=1 Term-4 `MemQualityHead` supervision (`pred_iou` + `pred_occ`).
+                        pred_iou_k1 = out.get("pred_iou")
+                        pred_occ_k1 = out.get("pred_occ")
+                        if (not use_mo_step) and (pred_iou_k1 is not None or pred_occ_k1 is not None):
+                            if (not criterion_accepts_pred_iou) or (not criterion_accepts_pred_occ):
+                                loss = loss + _compute_k1_mem_quality_loss(
+                                    out["mask_logits"],
+                                    batch.target_masks,
+                                    pred_iou=pred_iou_k1 if (not criterion_accepts_pred_iou) else None,
+                                    pred_occ=pred_occ_k1 if (not criterion_accepts_pred_occ) else None,
+                                    valid_frame_mask=batch.valid_frame_mask,
+                                    ignore_pixel_mask=batch.ignore_pixel_mask,
+                                    sample_weights=batch.sample_weights,
+                                )
+                        if _gmoe_aux_loss_micro is not None:
+                            loss = loss + _gmoe_aux_loss_micro.to(dtype=loss.dtype)
+                        scaled_loss = loss if ga_int == 1 else (loss / float(ga_int))
+
+                    if use_cuda:
+                        f1.record()
+                        fwd_evs.append((f0, f1))
+                    else:
+                        cpu_fwd_ms += (time.perf_counter() - tf0) * 1000.0
+                    if ga_int == 1:
+                        loss_accum = loss.detach().to(torch.float32)
+                    else:
+                        assert loss_accum is not None
+                        loss_accum += loss.detach().to(torch.float32) / float(ga_int)
+                    if _gmoe_zloss_micro is not None:
+                        _z_part = _gmoe_zloss_micro if ga_int == 1 else (_gmoe_zloss_micro / float(ga_int))
+                        gmoe_zloss_accum = _z_part if gmoe_zloss_accum is None else (gmoe_zloss_accum + _z_part)
+
+                    if use_cuda:
+                        b0, b1 = _bwd_ev_ring[ev_slot][micro_step]
+                        b0.record()
+                    else:
+                        tb0 = time.perf_counter()
+
                     scaled_loss.backward()
 
-                if use_cuda:
-                    b1.record()
-                    bwd_evs.append((b0, b1))
-                else:
-                    cpu_bwd_ms += (time.perf_counter() - tb0) * 1000.0
+                    if use_cuda:
+                        b1.record()
+                        bwd_evs.append((b0, b1))
+                    else:
+                        cpu_bwd_ms += (time.perf_counter() - tb0) * 1000.0
             assert loss_accum is not None
 
             # Gen 9 A1 (`#808` §2): F1c post-Step-1 `.backward()` split-core pinning (`cpu0=main, cpu1=autograd, cpu2=prefetch`)
@@ -11068,6 +11493,20 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 grad_norm_slot = _grad_norm_ring[ev_slot]
                 grad_norm_slot.copy_(grad_norm_t.detach().reshape(()))
 
+            # Gen 12 GMoE-G4 (`#1182` + `[G12-P2-2]`): single packed `[L*G*N' + 1]` `int64` async `all_reduce(SUM)`
+            # (trailing slot = local bad-rank flag) overlapped with `optimizer.step_async()`, 0 host syncs.
+            gmoe_ar_work = None
+            if has_gmoe and gmoe_packed_counts is not None and gmoe_packed_ar_buf is not None:
+                _gmoe_ok = torch.isfinite(loss_accum.reshape(()))
+                if grad_norm_slot is not None:
+                    _gmoe_ok = _gmoe_ok & torch.isfinite(grad_norm_slot.reshape(()))
+                if bool(getattr(zclip, "last_step_skipped", False)):
+                    _gmoe_ok = torch.zeros((), device=ctx.device, dtype=torch.bool)
+                gmoe_packed_counts.mul_(_gmoe_ok.to(dtype=gmoe_packed_counts.dtype))
+                gmoe_packed_ar_buf[-1:].copy_((~_gmoe_ok).to(dtype=torch.int64).reshape(1))
+                if ctx.is_distributed and dist.is_initialized():
+                    gmoe_ar_work = dist.all_reduce(gmoe_packed_ar_buf, op=dist.ReduceOp.SUM, async_op=True)
+
             w_before: torch.Tensor | None = None
             if is_log_step and sample_matrix_param is not None:
                 w_before = sample_matrix_param.data.detach().clone()
@@ -11085,6 +11524,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             )
             should_flush = (
                 flush_on_log
+                or is_gmoe_tel_step
                 or should_eval
                 or is_profile_allreduce
                 or is_stage_entry_step
@@ -11146,6 +11586,27 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     w_norm = w_before.norm().clamp_min(1e-12)
                     update_rms_t = diff_norm / w_norm
 
+            # Gen 12 GMoE-G4 (`#1182` + `[G12-P2-2]`): wait single async packed count+bad_rank all-reduce,
+            # zero all ranks on-device if any rank was non-finite (`bad_ranks > 0`), & apply cooldown-coupled
+            # proportional bias update `u(t) = bias_rate * lr_scale(t)` with hard freeze at `progress >= 0.90` BF16-CD!
+            gmoe_tel_step: dict[str, float] | None = None
+            if has_gmoe and gmoe_packed_counts is not None and gmoe_packed_ar_buf is not None:
+                if gmoe_ar_work is not None:
+                    gmoe_ar_work.wait()
+                _gmoe_all_ok = (gmoe_packed_ar_buf[-1] == 0).to(dtype=gmoe_packed_counts.dtype)
+                gmoe_packed_counts.mul_(_gmoe_all_ok)
+                if gmoe_window_counts is not None:
+                    gmoe_window_counts.add_(gmoe_packed_counts)
+                gmoe_freeze_bias = bool((progress >= 0.90) or (fp8_enabled and not fp8_active))
+                gmoe_eff_bias_rate = float(gmoe_base_bias_rate) * float(scale)
+                assert update_route_biases is not None
+                update_route_biases(
+                    gmoe_layers,
+                    gmoe_packed_counts,
+                    bias_rate=gmoe_eff_bias_rate,
+                    freeze=gmoe_freeze_bias,
+                )
+
             ema_evs: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
             cpu_ema_ms = 0.0
             if ema is not None and not ema_updated_in_opt:
@@ -11180,12 +11641,31 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     te0 = time.perf_counter()
                     _apply_ema_prox_and_update()
                     cpu_ema_ms = (time.perf_counter() - te0) * 1000.0
+            if gmoe_buf_shadow is not None:
+                gmoe_buf_shadow.sync_step(step)
 
+            # `[GMOE-GB-P2-3]`: record end-of-step event & `cpu_step_ms` BEFORE telemetry `.item()` readback
+            # so `cpu_step_ms` stays purely host-enqueue-only.
             if use_cuda and step_evs is not None:
                 step_evs[1].record()
             if _step_done_ring:
                 _step_done_ring[(step - 1) % len(_step_done_ring)].record()
             cpu_step_ms = (time.perf_counter() - t_cpu_step0) * 1000.0
+
+            if is_gmoe_tel_step and gmoe_packed_counts is not None:
+                assert compute_gmoe_telemetry is not None
+                gmoe_tel_step = compute_gmoe_telemetry(gmoe_layers, gmoe_packed_counts)
+                if gmoe_window_counts is not None and gmoe_window_counts.numel() > 0:
+                    _wc = gmoe_window_counts.float()
+                    _wact = _wc.sum(dim=-1) > 0
+                    if bool(_wact.any().item()):
+                        gmoe_tel_step["gmoe_window_dead_pct"] = float(
+                            100.0 * (_wc == 0).float().mean(dim=-1)[_wact].mean().item()
+                        )
+                    if step % 50 == 0:
+                        gmoe_window_counts.zero_()
+                if gmoe_zloss_accum is None:
+                    gmoe_tel_step.setdefault("gmoe_zloss", 0.0)
 
             pending.append(
                 _PendingVOSStep(
@@ -11218,6 +11698,9 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                     sprint_active=bool(sprint_active),
                     has_detailed_timing=True,
                     is_profiled_opt=profile_opt_this_step,
+                    gmoe_telemetry=gmoe_tel_step,
+                    gmoe_zloss_tensor=(gmoe_zloss_accum if is_gmoe_tel_step else None),
+                    gmoe_telemetry_only=bool(is_gmoe_tel_step and not is_log_step),
                 )
             )
 
@@ -11514,9 +11997,31 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 }
             if ema is not None and last_eval_entry is not None and "best_ema_decay" in last_eval_entry:
                 best_d = last_eval_entry["best_ema_decay"]
-                with ema.swap_in(best_d):
+                best_ind_jf = float(last_eval_entry.get("ema_val_jf", -1.0))
+                best_soup_jf = last_eval_entry.get("shadow_soup_best_jf")
+                best_soup_recipe_raw = last_eval_entry.get("shadow_soup_best_recipe")
+                # `[G12-P1-2]`: export winning shadow soup (weights + `_GMoEBufferShadow` `route_bias`)
+                # collectively across all ranks whenever `in_eval_shadow_soup` beats the best individual EMA/SWA!
+                use_soup_ckpt = bool(
+                    best_soup_recipe_raw
+                    and best_soup_jf is not None
+                    and float(best_soup_jf) > best_ind_jf
+                )
+                if use_soup_ckpt:
+                    soup_recipe = [(k, float(w)) for k, w in best_soup_recipe_raw]
+                    export_ctx = _swap_in_ema_linear_combination(ema, soup_recipe)
+                else:
+                    export_ctx = ema.swap_in(best_d)
+                with export_ctx:
                     if ctx.is_main and ckpt_payload is not None:
-                        ckpt_payload["best_ema_decay"] = best_d
+                        ckpt_payload["best_ema_decay"] = (
+                            str(last_eval_entry.get("shadow_soup_best_name", "shadow_soup"))
+                            if use_soup_ckpt
+                            else best_d
+                        )
+                        if use_soup_ckpt:
+                            ckpt_payload["best_ema_individual_decay"] = best_d
+                            ckpt_payload["shadow_soup_best_recipe"] = best_soup_recipe_raw
                         ckpt_payload["ema_state_dict"] = {
                             k: v.detach().to("cpu", copy=True) for k, v in unwrap_vos_model(raw_model).state_dict().items()
                         }
@@ -11545,6 +12050,8 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
             "grad_clip_frac": grad_clip_frac,
             "update_rms_ratio": mean_upd_rms,
         }
+        if last_gmoe_telemetry is not None:
+            results_dict["gmoe_telemetry"] = dict(last_gmoe_telemetry)
         if last_eval_entry is not None:
             results_dict["final_val_raw"] = last_eval_entry["raw"]
             results_dict["final_val_jf"] = last_eval_entry["val_jf"]
@@ -12089,6 +12596,19 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "nvfp4_qkv": nvfp4_qkv_enabled,
                 "nvfp4_qkv_min_m": nvfp4_qkv_min_m if nvfp4_qkv_enabled else None,
                 "nvfp4_qkv_skip_first_n": nvfp4_qkv_skip_first if nvfp4_qkv_enabled else None,
+                "has_gmoe": bool(has_gmoe),
+                "gmoe_num_layers": int(len(gmoe_layers)),
+                "gmoe_routed_scale": getattr(args, "gmoe_routed_scale", None),
+                "gmoe_w2_mult": getattr(args, "gmoe_w2_mult", None),
+                "gmoe_router_z_loss_coef": getattr(args, "gmoe_router_z_loss_coef", None),
+                "gmoe_router_lr": getattr(args, "gmoe_router_lr", None),
+                "gmoe_expert_wd": getattr(args, "gmoe_expert_wd", None),
+                "gmoe_expert_lr": getattr(args, "gmoe_expert_lr", None),
+                "gmoe_aux_coef": getattr(args, "gmoe_aux_coef", None),
+                "gmoe_norm_affine": getattr(args, "gmoe_norm_affine", None),
+                "gmoe_router_init_std": getattr(args, "gmoe_router_init_std", None),
+                "gmoe_bias_rate": getattr(args, "gmoe_bias_rate", None),
+                "gmoe_use_gluon_fc2_combine_tma": getattr(args, "gmoe_use_gluon_fc2_combine_tma", None),
                 "nvfp4_qkv_skip_last_n": nvfp4_qkv_skip_last if nvfp4_qkv_enabled else None,
                 "crossblock_l2": req_crossblock_l2,
                 "fp8_sdpa": req_fp8_sdpa,
@@ -12126,6 +12646,7 @@ def train_vos(args: argparse.Namespace) -> TrainResult:
                 "ohem_anneal_end": ohem_anneal_end,
                 "channels_last_2d": bool(getattr(args, "channels_last_conv", False)),
                 "compile_conv_heads": bool(getattr(args, "compile_regions", False)),
+                "sm103_loss_corr_pack": bool(getattr(args, "sm103_loss_corr_pack", False)),
                 "loss_version": loss_version,
                 "bf16_allreduce": use_bf16_allreduce,
                 "bucket_cap_mb": int(args.bucket_cap_mb),

@@ -81,7 +81,7 @@ if _HAS_TRITON:
         ).to(tl.float32)
         tl.store(p_ptr + offs, val, mask=mask, eviction_policy="evict_first")
 
-    _DIST_TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any]] = {}
+    _DIST_TRITON_CK_CACHE: dict[Any, tuple[Any, Any, Any, Any]] = {}
 
     def _can_use_fast_dist_triton_launch(runtime_args: tuple[Any, ...]) -> bool:
         if not _HAS_TRITON:
@@ -113,7 +113,7 @@ if _HAS_TRITON:
         if can_fast:
             entry = _DIST_TRITON_CK_CACHE.get(cache_key)
             if entry is not None:
-                run_fn, fn_handle, packed_meta = entry
+                run_fn, fn_handle, packed_meta, _ck_keepalive = entry
                 g0 = int(grid[0])
                 g1 = int(grid[1]) if len(grid) > 1 else 1
                 g2 = int(grid[2]) if len(grid) > 2 else 1
@@ -137,7 +137,10 @@ if _HAS_TRITON:
             and cache_key not in _DIST_TRITON_CK_CACHE
             and not torch.cuda.is_current_stream_capturing()
         ):
-            _DIST_TRITON_CK_CACHE[cache_key] = (ck.run, ck.function, ck.packed_metadata)
+            # Keep `ck` strongly referenced so its CUmodule (owning `ck.function`) cannot be GC-unloaded!
+            _DIST_TRITON_CK_CACHE.setdefault(
+                cache_key, (ck.run, ck.function, ck.packed_metadata, ck)
+            )
 
 
 def _is_flat_contig(t: torch.Tensor) -> bool:
@@ -288,6 +291,11 @@ class ShardingPlan:
     _sync_plans: dict[tuple[torch.dtype, torch.device], _SyncBucketPlan] = field(
         default_factory=dict, repr=False
     )
+    gmoe_expert_sharding: "ShardingPlan | None" = field(default=None, repr=False)
+    _all_gather_op: Callable[[torch.Tensor, torch.Tensor, Any, bool], Any] | None = field(
+        default=None, repr=False
+    )
+    _bf16_sync_plan: "_TypedPhasePlan | None" = field(default=None, repr=False)
 
     @property
     def owned_specs(self) -> list[MatrixParamSpec]:
@@ -378,25 +386,76 @@ class ShardingPlan:
         self,
         group: dist.ProcessGroup | None = None,
         comm_dtype: torch.dtype | None = None,
-    ) -> AsyncSyncHandle:
-        """Pack owned params via fused `_foreach_copy_` and launch non-blocking `all_gather_into_tensor`.
+    ) -> Any:
+        """Pack owned params and launch non-blocking `all_gather_into_tensor`.
 
-        Always communicates in native master parameter dtype (FP32) to guarantee exact bitwise
-        equality across all ranks. Call `.wait()` on the returned handle to complete and unpack
-        remote parameters via fused `_foreach_copy_`.
+        Supports native FP32 communication (exact bitwise equality across ranks) as well as
+        `comm_dtype=torch.bfloat16` (1-launch Triton FP32->BF16 pack + BF16->FP32 unpack into
+        STRICTLY remote `r != rank` params, preserving owner FP32 masters unrounded!).
         """
-        _ = comm_dtype
-        if self.world_size <= 1 or not dist.is_initialized():
+        if self.world_size <= 1 or (self._all_gather_op is None and not dist.is_initialized()):
             return AsyncSyncHandle([])
+
+        if comm_dtype == torch.bfloat16:
+            if self._bf16_sync_plan is None:
+                self._bf16_sync_plan = _build_typed_phase_plan(
+                    self.specs_by_rank, self.rank, self.world_size, torch.bfloat16
+                )
+            plan = self._bf16_sync_plan
+            if plan is None:
+                return PipelinedAsyncSyncHandle([])
+            if plan.local_params:
+                if plan.pack_can_triton and plan.pack_blocks > 0:
+                    assert (
+                        plan.pack_ptrs_dev is not None
+                        and plan.pack_offs_dev is not None
+                        and plan.pack_sizes_dev is not None
+                        and plan.pack_blk_tidx_dev is not None
+                        and plan.pack_blk_off_dev is not None
+                    )
+                    _fast_launch_dist_triton(
+                        _bf16_pack_from_fp32_kernel,
+                        ("bf16_pack", plan.device.index, int(plan.block_size), 4),
+                        (plan.pack_blocks,),
+                        (
+                            plan.pack_ptrs_dev,
+                            plan.pack_offs_dev,
+                            plan.pack_sizes_dev,
+                            plan.pack_blk_tidx_dev,
+                            plan.pack_blk_off_dev,
+                            plan.send_buf,
+                        ),
+                        {"BLOCK": plan.block_size, "num_warps": 4},
+                        plan.device,
+                    )
+                elif all(
+                    p.dtype == plan.comm_dtype and _is_flat_contig(p.data)
+                    for p in plan.local_params
+                ):
+                    local_views = [_flat_storage_view(p.data) for p in plan.local_params]
+                    torch._foreach_copy_(plan.send_views, local_views)
+                else:
+                    for sv, p in zip(plan.send_views, plan.local_params):
+                        sv.copy_(_flat_storage_view(p.data))
+            if self._all_gather_op is not None:
+                work = self._all_gather_op(plan.recv_buf, plan.send_buf, group, True)
+            else:
+                work = dist.all_gather_into_tensor(
+                    plan.recv_buf, plan.send_buf, group=group, async_op=True
+                )
+            return PipelinedAsyncSyncHandle([(work, plan)])
 
         pending: list[tuple[Any, _SyncBucketPlan]] = []
         for plan in self._get_or_build_sync_plans():
             if plan.local_params:
                 local_views = [_flat_storage_view(p.data) for p in plan.local_params]
                 torch._foreach_copy_(plan.send_views, local_views)
-            work = dist.all_gather_into_tensor(
-                plan.recv_buf, plan.send_buf, group=group, async_op=True
-            )
+            if self._all_gather_op is not None:
+                work = self._all_gather_op(plan.recv_buf, plan.send_buf, group, True)
+            else:
+                work = dist.all_gather_into_tensor(
+                    plan.recv_buf, plan.send_buf, group=group, async_op=True
+                )
             pending.append((work, plan))
         return AsyncSyncHandle(pending)
 
@@ -406,8 +465,15 @@ class ShardingPlan:
         group: dist.ProcessGroup | None = None,
         comm_dtype: torch.dtype | None = None,
     ) -> None:
-        """Synchronize all sharded 2D matrix parameters across ranks via batched all_gather."""
+        """Synchronize all sharded 2D matrix (+ registered GMoE expert) parameters across ranks."""
         self.sync_parameters_async(group=group, comm_dtype=comm_dtype).wait()
+        if self.gmoe_expert_sharding is not None and int(self.gmoe_expert_sharding.world_size) > 1:
+            if (
+                self.gmoe_expert_sharding._all_gather_op is None
+                and self._all_gather_op is not None
+            ):
+                self.gmoe_expert_sharding._all_gather_op = self._all_gather_op
+            self.gmoe_expert_sharding.sync_parameters(group=group, comm_dtype=comm_dtype)
 
 
 @dataclass
@@ -623,6 +689,7 @@ class SplitPhaseShardingPlan(ShardingPlan):
         route_fn: Callable[[MatrixParamSpec], bool] | None = None,
         mlp_param_ids: set[int] | None = None,
         aux_conv_sharding: ShardingPlan | None = None,
+        gmoe_expert_sharding: ShardingPlan | None = None,
         default_comm_dtype: torch.dtype = torch.bfloat16,
         all_gather_op: Callable[[torch.Tensor, torch.Tensor, Any, bool], Any] | None = None,
     ) -> None:
@@ -630,10 +697,10 @@ class SplitPhaseShardingPlan(ShardingPlan):
             rank=base_plan.rank,
             world_size=base_plan.world_size,
             specs_by_rank=base_plan.specs_by_rank,
-            owner_of=base_plan.owner_of,
+            owner_of=dict(base_plan.owner_of),
         )
         self.default_comm_dtype: torch.dtype = default_comm_dtype
-        self._all_gather_op = all_gather_op
+        self._all_gather_op = all_gather_op if all_gather_op is not None else base_plan._all_gather_op
         self._bf16_phase_plans: dict[str, _TypedPhasePlan | None] = {}
         self._sendbuf_offs_cache: dict[tuple[str, tuple[int, ...]], tuple[torch.Tensor, torch.Tensor, bool]] = {}
 
@@ -682,6 +749,31 @@ class SplitPhaseShardingPlan(ShardingPlan):
                 id(s.param) for s in aux_conv_sharding.owned_specs
             }
 
+        eff_gmoe = (
+            gmoe_expert_sharding
+            if gmoe_expert_sharding is not None
+            else base_plan.gmoe_expert_sharding
+        )
+        self.gmoe_expert_sharding: ShardingPlan | None = None
+        self.has_gmoe_experts: bool = False
+        self.gmoe_expert_owner_of: dict[int, int] = {}
+        self.gmoe_expert_all_param_ids: set[int] = set()
+        self.gmoe_expert_owned_param_ids: set[int] = set()
+        if (
+            eff_gmoe is not None
+            and int(eff_gmoe.world_size) == self.world_size
+            and any(bool(s) for s in eff_gmoe.specs_by_rank)
+        ):
+            self.gmoe_expert_sharding = eff_gmoe
+            self.has_gmoe_experts = True
+            self._phase_specs["gmoe_experts"] = eff_gmoe.specs_by_rank
+            self.gmoe_expert_owner_of = dict(eff_gmoe.owner_of)
+            self.gmoe_expert_all_param_ids = set(self.gmoe_expert_owner_of.keys())
+            self.gmoe_expert_owned_param_ids = {
+                id(s.param) for s in eff_gmoe.owned_specs
+            }
+            self.owner_of.update(self.gmoe_expert_owner_of)
+
     @classmethod
     def from_optimizer(
         cls,
@@ -699,10 +791,16 @@ class SplitPhaseShardingPlan(ShardingPlan):
             getattr(aux_opt, "aux_conv_sharding", None)
             or getattr(aux_opt, "_aux_conv_sharding", None)
         )
+        gmoe_expert_sharding = (
+            getattr(aux_opt, "gmoe_expert_sharding", None)
+            or getattr(aux_opt, "_gmoe_expert_sharding", None)
+            or getattr(base_plan, "gmoe_expert_sharding", None)
+        )
         return cls(
             base_plan,
             route_fn=route_fn if callable(route_fn) else None,
             aux_conv_sharding=aux_conv_sharding,
+            gmoe_expert_sharding=gmoe_expert_sharding,
             default_comm_dtype=default_comm_dtype,
             all_gather_op=all_gather_op,
         )
@@ -859,10 +957,12 @@ class SplitPhaseShardingPlan(ShardingPlan):
         if self.world_size <= 1 or (self._all_gather_op is None and not dist.is_initialized()):
             return
         if eff_dtype == torch.float32:
-            # Transient sequential FP32 phases keep peak temporary VRAM ~0.9 GiB and retain 0 B!
+            # Transient sequential FP32 phases keep peak temporary VRAM bounded and retain 0 B!
             phases: list[str] = ["mlp", "attn"] if self.has_split else ["full"]
             if self.has_aux_conv:
                 phases.append("aux_conv")
+            if self.has_gmoe_experts:
+                phases.append("gmoe_experts")
             for ph in phases:
                 h = self.sync_phase_async(ph, skip_pack=False, comm_dtype=torch.float32, group=group)
                 h.wait()
@@ -871,6 +971,8 @@ class SplitPhaseShardingPlan(ShardingPlan):
         self.sync_parameters_async(group=group, comm_dtype=eff_dtype).wait()
         if self.has_aux_conv:
             self.sync_phase_async("aux_conv", skip_pack=False, comm_dtype=eff_dtype, group=group).wait()
+        if self.has_gmoe_experts:
+            self.sync_phase_async("gmoe_experts", skip_pack=False, comm_dtype=eff_dtype, group=group).wait()
 
 
 class MockCollectiveAllGather:
@@ -961,12 +1063,60 @@ class MockCollectiveAllGather:
         return _op
 
 
+def _is_hybrid_normuon_bucket(spec: MatrixParamSpec) -> bool:
+    """Match `optimizers._is_normuon_matrix_spec` so hybrid OKLS+NorMuon buckets shard independently."""
+    name = spec.name.lower()
+    tokens = (
+        ".mlp.",
+        ".ffn.",
+        ".feed_forward.",
+        ".moe.",
+        ".gmoe.",
+        ".w1.",
+        ".w2.",
+        ".w3.",
+        ".fc1.",
+        ".fc2.",
+        ".gate_proj.",
+        ".up_proj.",
+        ".down_proj.",
+        ".bridges.",
+        ".bridge.",
+        ".w_bu.",
+        ".w_td.",
+        ".bu_proj.",
+        ".td_proj.",
+        ".act_proj.",
+        ".scatter_proj.",
+    )
+    if any(tok in name for tok in tokens):
+        return True
+    suffixes = (
+        "w1.weight",
+        "w2.weight",
+        "w3.weight",
+        "fc1.weight",
+        "fc2.weight",
+        "gate_proj.weight",
+        "up_proj.weight",
+        "down_proj.weight",
+        "w_bu.weight",
+        "w_td.weight",
+        "bu_proj.weight",
+        "td_proj.weight",
+        "act_proj.weight",
+        "scatter_proj.weight",
+    )
+    return name.endswith(suffixes)
+
+
 def build_sharding_plan(
     matrix_specs: list[MatrixParamSpec],
     rank: int,
     world_size: int,
     *,
     cost_mode: str = "eigh",
+    _allow_bucket_split: bool = True,
 ) -> ShardingPlan:
     """Assign 2D weight matrices evenly across `world_size` ranks.
 
@@ -997,6 +1147,42 @@ def build_sharding_plan(
                 for spec in by_layer[l]:
                     specs_by_rank[r].append(spec)
                     owner_of[id(spec.param)] = r
+    elif (
+        _allow_bucket_split
+        and world_size > 1
+        and any(_is_hybrid_normuon_bucket(s) for s in matrix_specs)
+        and any(not _is_hybrid_normuon_bucket(s) for s in matrix_specs)
+    ):
+        # Hybrid-layer models (e.g., dense early blocks + GMoE deep blocks) have non-uniform MLP
+        # shapes across layers. Sharding OKLS (attn/mixer) and NorMuon (MLP/bridge) buckets
+        # independently guarantees 100% uniform OKLS ownership per rank (preventing both
+        # 0-OKLS collective deadlocks on H2 and staggered-refresh bwd+ar stalls on H4!).
+        attn_specs = [s for s in matrix_specs if not _is_hybrid_normuon_bucket(s)]
+        mlp_specs = [s for s in matrix_specs if _is_hybrid_normuon_bucket(s)]
+        if len(attn_specs) >= world_size and len(mlp_specs) >= world_size:
+            attn_plan = build_sharding_plan(
+                attn_specs, rank=rank, world_size=world_size, cost_mode=cost_mode, _allow_bucket_split=False
+            )
+            mlp_plan = build_sharding_plan(
+                mlp_specs, rank=rank, world_size=world_size, cost_mode="muon", _allow_bucket_split=False
+            )
+            for r in range(world_size):
+                for spec in attn_plan.specs_by_rank[r]:
+                    specs_by_rank[r].append(spec)
+                    owner_of[id(spec.param)] = r
+                for spec in mlp_plan.specs_by_rank[r]:
+                    specs_by_rank[r].append(spec)
+                    owner_of[id(spec.param)] = r
+            return ShardingPlan(
+                rank=rank,
+                world_size=world_size,
+                specs_by_rank=specs_by_rank,
+                owner_of=owner_of,
+            )
+        # Fallback to unified LPT if either bucket has fewer specs than world_size.
+        return build_sharding_plan(
+            matrix_specs, rank=rank, world_size=world_size, cost_mode=cost_mode, _allow_bucket_split=False
+        )
     else:
         # Greedy LPT balancing by approximate eigh/NS cost (m^3 + n^3 using flattened 2D shape
         # so 4D/5D conv weights balance accurately), breaking ties by numel, followed by
@@ -1181,6 +1367,97 @@ def build_sharding_plan(
         specs_by_rank=specs_by_rank,
         owner_of=owner_of,
     )
+
+
+def build_gmoe_expert_sharding_plan(
+    expert_specs: list[MatrixParamSpec],
+    rank: int,
+    world_size: int,
+    *,
+    all_gather_op: Callable[[torch.Tensor, torch.Tensor, Any, bool], Any] | None = None,
+) -> ShardingPlan:
+    """Whole-tensor FP32 ZeRO-1 sharding for GMoE routed expert banks (`experts.{w1,w2}`).
+
+    When `len(layers) >= world_size` and `len(layers) % world_size == 0` with identical per-layer
+    numel (e.g., `L=8` layers × `2` expert tensors across `8` GPUs -> exact `1×w1 + 1×w2` per GPU),
+    uses exact layer-contiguous ownership (`100%` uniform `rank_numel`). Otherwise uses greedy LPT
+    by `numel` for minimal memory & `all_gather` padding imbalance.
+    """
+    specs_by_rank: list[list[MatrixParamSpec]] = [[] for _ in range(world_size)]
+    owner_of: dict[int, int] = {}
+    if not expert_specs:
+        return ShardingPlan(
+            rank=rank,
+            world_size=world_size,
+            specs_by_rank=specs_by_rank,
+            owner_of=owner_of,
+            _all_gather_op=all_gather_op,
+        )
+
+    ordered = sorted(expert_specs, key=lambda s: (int(s.layer_idx), str(s.role), str(s.name)))
+    layers = sorted({int(s.layer_idx) for s in ordered})
+    by_layer: dict[int, list[MatrixParamSpec]] = {l: [] for l in layers}
+    for s in ordered:
+        by_layer[int(s.layer_idx)].append(s)
+
+    layer_numels = {sum(s.numel for s in by_layer[l]) for l in layers}
+    if len(layers) >= world_size and len(layers) % world_size == 0 and len(layer_numels) == 1:
+        layers_per_rank = len(layers) // world_size
+        for r in range(world_size):
+            for l in layers[r * layers_per_rank : (r + 1) * layers_per_rank]:
+                for spec in by_layer[l]:
+                    specs_by_rank[r].append(spec)
+                    owner_of[id(spec.param)] = r
+    else:
+        n_loads = [0 for _ in range(world_size)]
+        lpt = sorted(
+            ordered,
+            key=lambda s: (-int(s.numel), int(s.layer_idx), str(s.role), str(s.name)),
+        )
+        for spec in lpt:
+            r = min(
+                range(world_size),
+                key=lambda i: (n_loads[i], len(specs_by_rank[i]), i),
+            )
+            specs_by_rank[r].append(spec)
+            n_loads[r] += int(spec.numel)
+            owner_of[id(spec.param)] = r
+
+    return ShardingPlan(
+        rank=rank,
+        world_size=world_size,
+        specs_by_rank=specs_by_rank,
+        owner_of=owner_of,
+        _all_gather_op=all_gather_op,
+    )
+
+
+def register_gmoe_expert_sharding(
+    base_plan: ShardingPlan,
+    expert_plan: ShardingPlan,
+) -> None:
+    """Register whole-tensor FP32 GMoE expert ownership into `base_plan` without mutating `specs_by_rank`.
+
+    Merges `expert_plan.owner_of` into `base_plan.owner_of` so `ShardedPowerModelEMA` automatically
+    shards GMoE expert EMA & SWA shadows identically to optimizer ownership, and attaches
+    `base_plan.gmoe_expert_sharding` for FP32 `swap_in()` and `SplitPhaseShardingPlan` phase registration.
+    """
+    if int(base_plan.world_size) != int(expert_plan.world_size):
+        raise ValueError(
+            f"register_gmoe_expert_sharding world_size mismatch: "
+            f"base={base_plan.world_size} vs expert={expert_plan.world_size}"
+        )
+    base_plan.gmoe_expert_sharding = expert_plan
+    base_plan.owner_of.update(expert_plan.owner_of)
+    if isinstance(base_plan, SplitPhaseShardingPlan) and any(bool(s) for s in expert_plan.specs_by_rank):
+        base_plan.has_gmoe_experts = True
+        base_plan._phase_specs["gmoe_experts"] = expert_plan.specs_by_rank
+        base_plan.gmoe_expert_owner_of = dict(expert_plan.owner_of)
+        base_plan.gmoe_expert_all_param_ids = set(base_plan.gmoe_expert_owner_of.keys())
+        base_plan.gmoe_expert_owned_param_ids = {
+            id(s.param) for s in expert_plan.owned_specs
+        }
+        base_plan._bf16_phase_plans.pop("gmoe_experts", None)
 
 
 class CudaStepTimer:

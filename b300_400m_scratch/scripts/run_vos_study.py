@@ -276,7 +276,13 @@ GEN11_ATTNRES_PRESETS: list[dict[str, Any]] = [
     {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_attnres_full_dualtap_2048_l8", "family": "corr_gdn2_v3", "tag": "g11_slimb_ic2_attnres_full_dualtap", "default_bs": 4},
 ]
 
-# All 116 official ~400M presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
+# 2 Gen 12 GMoE-G4 (`1.531B / 398.8M active` & `2.741B / 400.9M active`) official presets (`#1182` / `#1185`)
+GEN12_GMOE_PRESETS: list[dict[str, Any]] = [
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_gmoe_a_2048_l8", "family": "corr_gdn2_v3", "tag": "g12_slimb_ic2_gmoe_a", "default_bs": 4},
+    {"preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_gmoe_b_2048_l8", "family": "corr_gdn2_v3", "tag": "g12_slimb_ic2_gmoe_b", "default_bs": 4},
+]
+
+# All 118 official ~400M (active) presets aligned 1:1 with `src/second_opt/vos/models.py::VOS_PRESETS`
 ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     GEN1_ARCH_PRESETS
     + GEN1B_COMPOSE_PRESETS
@@ -290,6 +296,7 @@ ALL_OFFICIAL_PRESETS: list[dict[str, Any]] = (
     + GEN10_ARCH_PRESETS
     + GEN10B_ARCH_PRESETS
     + GEN11_ATTNRES_PRESETS
+    + GEN12_GMOE_PRESETS
 )
 
 # Default B300-optimized VOS optimizer kwargs (`#250` + `#314`/`#319` Gen 3 optimizers)
@@ -800,6 +807,19 @@ class VOSRunSpec:
     hmm_bayes_stay_abs: float | None = None
     hmm_bayes_tau_vis: float | None = None
     prefetch_slots: int | None = None
+    # Gen 12 GMoE-G4 (`#1182`) routing, Z-loss, router/expert opt & Gluon TMA flags (all None default -> 100% backward-compatible!)
+    gmoe_routed_scale: float | None = None
+    gmoe_w2_mult: float | None = None
+    gmoe_router_z_loss_coef: float | None = None
+    gmoe_router_lr: float | None = None
+    gmoe_expert_wd: float | None = None
+    gmoe_expert_lr: float | None = None
+    gmoe_aux_coef: float | None = None
+    gmoe_norm_affine: bool | None = None
+    gmoe_router_init_std: float | None = None
+    gmoe_bias_rate: float | None = None
+    gmoe_use_gluon_fc2_combine_tma: bool | None = None
+    sm103_loss_corr_pack: bool | None = None
     optimizer_kwargs: dict[str, Any] = field(default_factory=dict)
     model_kwargs: dict[str, Any] = field(default_factory=dict)
     extra_args: list[str] = field(default_factory=list)
@@ -1141,6 +1161,7 @@ def extract_run_metrics(summary: dict[str, Any]) -> dict[str, Any]:
             "ms640_tta_composed_s2l_rz_hmm_best",
         ),
         "extra_val_shadow_soup_best_jf": _opt_float(res.get("extra_val_shadow_soup_best_jf")),
+        "gmoe_telemetry": dict(res["gmoe_telemetry"]) if isinstance(res.get("gmoe_telemetry"), dict) else None,
     }
 
 
@@ -1257,6 +1278,31 @@ def is_valid_completed_run(
         if "aug_downscale_aa" in tc or expected_spec.aug_downscale_aa is not None:
             if bool(tc.get("aug_downscale_aa", False)) != exp_aa:
                 return False, None
+        # Gen 12 GMoE-G4 (`#1182`): verify all 7 GMoE knobs so mismatched routing/z-loss/WD/Gluon runs never collide!
+        for _gk in (
+            "gmoe_routed_scale",
+            "gmoe_w2_mult",
+            "gmoe_router_z_loss_coef",
+            "gmoe_router_lr",
+            "gmoe_expert_wd",
+            "gmoe_expert_lr",
+            "gmoe_aux_coef",
+            "gmoe_router_init_std",
+            "gmoe_bias_rate",
+        ):
+            _exp_gv = getattr(expected_spec, _gk, None)
+            _saved_gv = tc.get(_gk)
+            if _exp_gv is not None or _saved_gv is not None:
+                if _exp_gv is None or _saved_gv is None:
+                    return False, None
+                if abs(float(_saved_gv) - float(_exp_gv)) > 1e-7:
+                    return False, None
+        for _gbk in ("gmoe_use_gluon_fc2_combine_tma", "gmoe_norm_affine", "sm103_loss_corr_pack"):
+            _exp_gb = getattr(expected_spec, _gbk, None)
+            _saved_gb = tc.get(_gbk)
+            if _exp_gb is not None or _saved_gb is not None:
+                if bool(_saved_gb) != bool(_exp_gb):
+                    return False, None
     return True, summary
 
 
@@ -1607,6 +1653,36 @@ def build_torchrun_command(
         cmd.extend(["--hmm-bayes-tau-vis", f"{spec.hmm_bayes_tau_vis:.6g}"])
     if spec.prefetch_slots is not None:
         cmd.extend(["--prefetch-slots", str(int(spec.prefetch_slots))])
+    if spec.gmoe_routed_scale is not None:
+        cmd.extend(["--gmoe-routed-scale", f"{spec.gmoe_routed_scale:.6g}"])
+    if spec.gmoe_w2_mult is not None:
+        cmd.extend(["--gmoe-w2-mult", f"{spec.gmoe_w2_mult:.6g}"])
+    if spec.gmoe_router_z_loss_coef is not None:
+        cmd.extend(["--gmoe-router-z-loss-coef", f"{spec.gmoe_router_z_loss_coef:.6g}"])
+    if spec.gmoe_router_lr is not None:
+        cmd.extend(["--gmoe-router-lr", f"{spec.gmoe_router_lr:.8g}"])
+    if spec.gmoe_expert_wd is not None:
+        cmd.extend(["--gmoe-expert-wd", f"{spec.gmoe_expert_wd:.6g}"])
+    if spec.gmoe_expert_lr is not None:
+        cmd.extend(["--gmoe-expert-lr", f"{spec.gmoe_expert_lr:.8g}"])
+    if spec.gmoe_aux_coef is not None:
+        cmd.extend(["--gmoe-aux-coef", f"{spec.gmoe_aux_coef:.6g}"])
+    if spec.gmoe_norm_affine is True:
+        cmd.append("--gmoe-norm-affine")
+    elif spec.gmoe_norm_affine is False:
+        cmd.append("--no-gmoe-norm-affine")
+    if spec.gmoe_router_init_std is not None:
+        cmd.extend(["--gmoe-router-init-std", f"{spec.gmoe_router_init_std:.6g}"])
+    if spec.gmoe_bias_rate is not None:
+        cmd.extend(["--gmoe-bias-rate", f"{spec.gmoe_bias_rate:.6g}"])
+    if spec.gmoe_use_gluon_fc2_combine_tma is True:
+        cmd.append("--gmoe-use-gluon-fc2-combine-tma")
+    elif spec.gmoe_use_gluon_fc2_combine_tma is False:
+        cmd.append("--no-gmoe-use-gluon-fc2-combine-tma")
+    if spec.sm103_loss_corr_pack is True:
+        cmd.append("--sm103-loss-corr-pack")
+    elif spec.sm103_loss_corr_pack is False:
+        cmd.append("--no-sm103-loss-corr-pack")
     if spec.optimizer_kwargs:
         cmd.extend(["--optimizer-kwargs", json.dumps(spec.optimizer_kwargs, sort_keys=True)])
     if spec.model_kwargs:
@@ -1652,6 +1728,10 @@ _CALIB_IGNORED_OPT_KWARGS: frozenset[str] = frozenset(
         "min_lr_ratio",
         "wsd_decay_frac",
         "lr_scale",
+        "router_lr",
+        "gmoe_router_lr",
+        "expert_wd",
+        "gmoe_expert_wd",
     }
 )
 
@@ -1798,6 +1878,11 @@ def _calib_cache_key(
             else (str(spec.prog_res_mbs) if spec.prog_res_mbs else None)
         ),
         "probe_t_len": int(stage_t_len) if (stage_t_len is not None and int(stage_t_len) != 8) else None,
+        "gmoe_use_gluon_fc2_combine_tma": (
+            bool(spec.gmoe_use_gluon_fc2_combine_tma)
+            if spec.gmoe_use_gluon_fc2_combine_tma is not None
+            else None
+        ),
     }
     for gk, gv in gen3_extras.items():
         if gv is not None:
@@ -3102,6 +3187,18 @@ def load_custom_spec_file(
         hb_sabs_val = _get(item, "hmm_bayes_stay_abs", None)
         hb_tvis_val = _get(item, "hmm_bayes_tau_vis", None)
         pslots_val = _get(item, "prefetch_slots", None)
+        gmoe_rs_val = _get(item, "gmoe_routed_scale", None)
+        gmoe_w2m_val = _get(item, "gmoe_w2_mult", None)
+        gmoe_zl_val = _get(item, "gmoe_router_z_loss_coef", None)
+        gmoe_rlr_val = _get(item, "gmoe_router_lr", None)
+        gmoe_ewd_val = _get(item, "gmoe_expert_wd", None)
+        gmoe_elr_val = _get(item, "gmoe_expert_lr", None)
+        gmoe_aux_val = _get(item, "gmoe_aux_coef", None)
+        gmoe_na_raw = _get(item, "gmoe_norm_affine", None)
+        gmoe_ris_val = _get(item, "gmoe_router_init_std", None)
+        gmoe_br_val = _get(item, "gmoe_bias_rate", None)
+        gmoe_gl_raw = _get(item, "gmoe_use_gluon_fc2_combine_tma", None)
+        sm103_pack_raw = _get(item, "sm103_loss_corr_pack", None)
 
         specs.append(
             VOSRunSpec(
@@ -3109,7 +3206,7 @@ def load_custom_spec_file(
                 phase=str(item.get("phase", gen_name)),
                 model_preset=str(item["model_preset"]),
                 optimizer=opt_name,
-                lr=float(item.get("lr", DEFAULT_BASE_LRS.get(opt_name, 1e-3))),
+                lr=float(_get(item, "lr", DEFAULT_BASE_LRS.get(opt_name, 1e-3))),
                 aux_lr=float(aux_lr_val) if aux_lr_val is not None else None,
                 weight_decay=float(_get(item, "weight_decay", DEFAULT_BASE_WDS.get(opt_name, 0.05))),
                 beta2=float(beta2_val) if beta2_val is not None else None,
@@ -3261,6 +3358,18 @@ def load_custom_spec_file(
                 hmm_bayes_stay_abs=float(hb_sabs_val) if hb_sabs_val is not None else None,
                 hmm_bayes_tau_vis=float(hb_tvis_val) if hb_tvis_val is not None else None,
                 prefetch_slots=int(pslots_val) if pslots_val is not None else None,
+                gmoe_routed_scale=float(gmoe_rs_val) if gmoe_rs_val is not None else None,
+                gmoe_w2_mult=float(gmoe_w2m_val) if gmoe_w2m_val is not None else None,
+                gmoe_router_z_loss_coef=float(gmoe_zl_val) if gmoe_zl_val is not None else None,
+                gmoe_router_lr=float(gmoe_rlr_val) if gmoe_rlr_val is not None else None,
+                gmoe_expert_wd=float(gmoe_ewd_val) if gmoe_ewd_val is not None else None,
+                gmoe_expert_lr=float(gmoe_elr_val) if gmoe_elr_val is not None else None,
+                gmoe_aux_coef=float(gmoe_aux_val) if gmoe_aux_val is not None else None,
+                gmoe_norm_affine=bool(gmoe_na_raw) if gmoe_na_raw is not None else None,
+                gmoe_router_init_std=float(gmoe_ris_val) if gmoe_ris_val is not None else None,
+                gmoe_bias_rate=float(gmoe_br_val) if gmoe_br_val is not None else None,
+                gmoe_use_gluon_fc2_combine_tma=bool(gmoe_gl_raw) if gmoe_gl_raw is not None else None,
+                sm103_loss_corr_pack=bool(sm103_pack_raw) if sm103_pack_raw is not None else None,
                 optimizer_kwargs=opt_kw,
                 model_kwargs=mod_kw,
                 extra_args=base_extra_args + list(item.get("extra_args") or []),

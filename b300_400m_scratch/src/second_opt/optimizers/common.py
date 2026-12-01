@@ -932,11 +932,15 @@ def build_aux_param_groups(
     *,
     lr: float,
     embed_weight_decay: float = 0.0,
+    router_lr: float | None = None,
+    expert_wd: float | None = None,
+    expert_lr: float | None = None,
 ) -> list[dict[str, Any]]:
     """Build auxiliary AdamW param groups, honoring optional per-parameter tags.
 
-    Supports HyenaND / Vision / GDN2-M3 parameter annotations (`_lr_scale`, `_weight_decay`,
-    `_no_weight_decay`, plus name-based GDN2/M3 gate protection) without modifying
+    Supports HyenaND / Vision / GDN2-M3 / Gen 12 GMoE parameter annotations (`_lr_scale`,
+    `_weight_decay`, `_no_weight_decay`, `_router_param`, `_gmoe_expert_param`, `_eps`,
+    `_cautious`, `_cautious_wd`, plus name-based GDN2/M3 gate protection) without modifying
     `ParameterPartition`. For untagged models, returns the exact 2 groups from
     `partition.aux_param_groups(...)` unchanged.
     """
@@ -949,6 +953,12 @@ def build_aux_param_groups(
     has_any_tag = any(
         getattr(p, "_lr_scale", None) is not None
         or getattr(p, "_weight_decay", None) is not None
+        or bool(getattr(p, "_router_param", False))
+        or bool(getattr(p, "_gmoe_router_param", False))
+        or bool(getattr(p, "_gmoe_expert_param", False))
+        or getattr(p, "_eps", None) is not None
+        or getattr(p, "_cautious", None) is not None
+        or getattr(p, "_cautious_wd", None) is not None
         or (
             (bool(getattr(p, "_no_weight_decay", False)) or (id(p) in gdn2_no_wd_ids))
             and float(g.get("weight_decay", 0.0)) != 0.0
@@ -959,46 +969,80 @@ def build_aux_param_groups(
     if not has_any_tag:
         return raw_groups
 
-    # Group auxiliary params deterministically by (eff_lr, eff_wd, base_group_tag)
-    buckets: dict[tuple[str, float, float], list[nn.Parameter]] = {}
-    bucket_order: list[tuple[str, float, float]] = []
+    # Group auxiliary params deterministically by (tag, eff_lr, eff_wd, eff_eps, eff_caut, eff_cwd)
+    BucketKey = tuple[str, float, float, float | None, bool | None, bool | None]
+    buckets: dict[BucketKey, list[nn.Parameter]] = {}
+    bucket_order: list[BucketKey] = []
     for g in raw_groups:
         base_lr = float(g["lr"])
         base_wd = float(g["weight_decay"])
         base_name = str(g.get("group_name", "aux"))
         for p in g["params"]:
-            lr_scale = getattr(p, "_lr_scale", None)
-            eff_lr = base_lr * float(lr_scale) if lr_scale is not None else base_lr
-            if bool(getattr(p, "_no_weight_decay", False)) or (id(p) in gdn2_no_wd_ids):
+            is_router = bool(getattr(p, "_router_param", False)) or bool(
+                getattr(p, "_gmoe_router_param", False)
+            )
+            is_expert = bool(getattr(p, "_gmoe_expert_param", False))
+            if is_router:
+                tag = "aux_router"
+                eff_lr = float(2.0e-3 if router_lr is None else router_lr)
                 eff_wd = 0.0
+                eff_eps: float | None = float(getattr(p, "_eps", 1e-16))
+                eff_caut: bool | None = bool(getattr(p, "_cautious", False))
+                eff_cwd: bool | None = bool(getattr(p, "_cautious_wd", False))
+            elif is_expert:
+                tag = "aux_experts"
+                eff_lr = float(base_lr if expert_lr is None else expert_lr)
+                eff_wd = float(base_wd if expert_wd is None else expert_wd)
+                p_eps = getattr(p, "_eps", None)
+                eff_eps = None if p_eps is None else float(p_eps)
+                eff_caut = bool(getattr(p, "_cautious", True))
+                eff_cwd = bool(getattr(p, "_cautious_wd", True))
             else:
-                p_wd = getattr(p, "_weight_decay", None)
-                eff_wd = float(p_wd) if p_wd is not None else base_wd
-            if lr_scale is not None:
-                tag = "aux_lr_scaled"
-            elif eff_wd == 0.0:
-                tag = "aux_norms"
-            elif getattr(p, "_weight_decay", None) is not None:
-                tag = "aux_custom_wd"
-            else:
-                tag = base_name
-            key = (tag, eff_lr, eff_wd)
+                lr_scale = getattr(p, "_lr_scale", None)
+                eff_lr = base_lr * float(lr_scale) if lr_scale is not None else base_lr
+                if bool(getattr(p, "_no_weight_decay", False)) or (id(p) in gdn2_no_wd_ids):
+                    eff_wd = 0.0
+                else:
+                    p_wd = getattr(p, "_weight_decay", None)
+                    eff_wd = float(p_wd) if p_wd is not None else base_wd
+                if lr_scale is not None:
+                    tag = "aux_lr_scaled"
+                elif eff_wd == 0.0:
+                    tag = "aux_norms"
+                elif getattr(p, "_weight_decay", None) is not None:
+                    tag = "aux_custom_wd"
+                else:
+                    tag = base_name
+                p_eps = getattr(p, "_eps", None)
+                eff_eps = None if p_eps is None else float(p_eps)
+                p_caut = getattr(p, "_cautious", None)
+                eff_caut = None if p_caut is None else bool(p_caut)
+                p_cwd = getattr(p, "_cautious_wd", None)
+                eff_cwd = None if p_cwd is None else bool(p_cwd)
+            key: BucketKey = (tag, eff_lr, eff_wd, eff_eps, eff_caut, eff_cwd)
             if key not in buckets:
                 buckets[key] = []
                 bucket_order.append(key)
             buckets[key].append(p)
 
     out_groups: list[dict[str, Any]] = []
-    for tag, eff_lr, eff_wd in bucket_order:
-        out_groups.append(
-            {
-                "params": buckets[(tag, eff_lr, eff_wd)],
-                "lr": eff_lr,
-                "weight_decay": eff_wd,
-                "group_name": tag,
-                "is_aux": True,
-            }
-        )
+    for key in bucket_order:
+        tag, eff_lr, eff_wd, eff_eps, eff_caut, eff_cwd = key
+        grp: dict[str, Any] = {
+            "params": buckets[key],
+            "lr": eff_lr,
+            "base_lr": eff_lr,
+            "weight_decay": eff_wd,
+            "group_name": tag,
+            "is_aux": True,
+        }
+        if eff_eps is not None:
+            grp["eps"] = float(eff_eps)
+        if eff_caut is not None:
+            grp["cautious"] = bool(eff_caut)
+        if eff_cwd is not None:
+            grp["cautious_wd"] = bool(eff_cwd)
+        out_groups.append(grp)
     return out_groups
 
 
@@ -1074,6 +1118,9 @@ def _is_aux_conv_normuon_eligible(name: str, p: nn.Parameter) -> bool:
         getattr(p, "_lr_scale", None) is not None
         or getattr(p, "_weight_decay", None) is not None
         or bool(getattr(p, "_no_weight_decay", False))
+        or bool(getattr(p, "_router_param", False))
+        or bool(getattr(p, "_gmoe_router_param", False))
+        or bool(getattr(p, "_gmoe_expert_param", False))
     ):
         return False
     parts = [seg.lower() for seg in name.split(".") if seg != "_orig_mod"]
@@ -1794,7 +1841,7 @@ class CautiousAdamW(torch.optim.Optimizer):
                 if len(devices) > 1:
                     return None
                 use_caut_p = grp_caut and (p.ndim >= 2)
-                use_cwd_p = grp_cwd and (p.ndim >= 2)
+                use_cwd_p = grp_cwd and (p.ndim >= 2) and (float(group.get("weight_decay", 0.0)) > 0.0)
                 if (not use_caut_p) and use_cwd_p:
                     return None
 
@@ -2663,17 +2710,35 @@ class CautiousAdamW(torch.optim.Optimizer):
         return loss
 
 
-class _CompositeAuxOptimizer:
-    """Combines primary aux optimizer (`CautiousAdamW`) + optional Pre/Post-Trunk 4D-Conv NorMuon.
+class _MultiSyncHandle:
+    """Combines multiple async parameter-sync handles into one `.wait()` boundary."""
 
-    In Gen 7 (`W3-1c`) split mode:
+    def __init__(self, handles: list[Any]) -> None:
+        self._handles = [h for h in handles if h is not None]
+        self._waited = False
+
+    @torch.no_grad()
+    def wait(self) -> None:
+        if self._waited:
+            return
+        self._waited = True
+        for h in self._handles:
+            h.wait()
+
+
+class _CompositeAuxOptimizer:
+    """Combines primary aux optimizer (`CautiousAdamW`) + optional Pre/Post-Trunk 4D-Conv NorMuon
+    + optional Whole-Tensor FP32 GMoE Expert ZeRO-1 sync.
+
+    In Gen 7 (`W3-1c`) split mode (and/or Gen 12 GMoE expert ZeRO-1):
       - **Phase 1 (`step_pre_trunk`, on `main_stream` || high-priority `aux_side_stream`):**
-        Runs `CautiousAdamW` || replicated `pre_aux_conv_opt` (`15` tiny stem/corr params)
-        with **ZERO NCCL collectives** on `main_stream`!
-      - **Phase 2 (`step_post_trunk_async`, on `opt_stream`):**
-        Runs 8-way ZeRO-1 sharded `post_aux_conv_opt` (`19–21` heavy `mid_corr*`/`decoder.*`
-        params) + Collective `#1 ("aux_conv"` BF16 AG) hidden behind `stem` forward!
-    In legacy unsplit mode (`post_aux_conv_opt is None`):
+        Runs `CautiousAdamW` (incl. owned FP32 GMoE experts) || replicated `pre_aux_conv_opt`
+        (`15` tiny stem/corr params) with **ZERO NCCL collectives** on `main_stream`!
+      - **Phase 2 (`step_post_trunk_async`, on `side_stream`/`opt_stream`):**
+        Runs 8-way ZeRO-1 sharded `post_aux_conv_opt` + `"aux_conv"` BF16 AG and/or
+        `"gmoe_experts"` BF16 AG (waiting `_ev_cadamw_done` first so owned FP32 expert updates
+        are 100% visible) hidden behind `stem` forward!
+    In legacy unsplit mode (`has_post_trunk == False`):
       - `step_pre_trunk` / `step_with_sync` runs `CautiousAdamW` || `aux_conv_opt` + `"aux_conv"` AG.
     """
 
@@ -2686,6 +2751,7 @@ class _CompositeAuxOptimizer:
         pre_aux_conv_opt: torch.optim.Optimizer | None = None,
         post_aux_conv_opt: torch.optim.Optimizer | None = None,
         aux_conv_sharding: ShardingPlan | None = None,
+        gmoe_expert_sharding: ShardingPlan | None = None,
     ) -> None:
         self.sub_optimizers = list(sub_optimizers)
         self.post_aux_conv_opt = post_aux_conv_opt
@@ -2710,10 +2776,14 @@ class _CompositeAuxOptimizer:
             post_aux_conv_opt if post_aux_conv_opt is not None else (aux_conv_opt or self.pre_aux_conv_opt)
         )
         self.aux_conv_sharding = aux_conv_sharding
-        self.has_post_trunk: bool = self.post_aux_conv_opt is not None
+        self.gmoe_expert_sharding = gmoe_expert_sharding
+        self.has_post_trunk: bool = (self.post_aux_conv_opt is not None) or (
+            self.gmoe_expert_sharding is not None and int(self.gmoe_expert_sharding.world_size) > 1
+        )
         self._aux_side_stream: torch.cuda.Stream | None = None
         self._ev_aux_start: torch.cuda.Event | None = None
         self._ev_cadamw_done: torch.cuda.Event | None = None
+        self._ev_cadamw_recorded: bool = False
         self._refresh_param_groups()
 
     @property
@@ -2749,16 +2819,25 @@ class _CompositeAuxOptimizer:
                     p.grad.record_stream(stream)
 
     def zero_grad_pre_trunk_only(self, set_to_none: bool = True) -> None:
-        """Clear ONLY Phase-1 (`CautiousAdamW` + `pre_aux_conv_opt`) gradients."""
+        """Clear ONLY Phase-1 (`CautiousAdamW` + `pre_aux_conv_opt` + sharded GMoE expert) gradients."""
         for opt in (self.aux_adam_opt, self.pre_aux_conv_opt):
             if opt is not None:
                 opt.zero_grad(set_to_none=set_to_none)
         if (
-            not self.has_post_trunk
+            self.post_aux_conv_opt is None
             and self.aux_conv_sharding is not None
             and self.aux_conv_sharding.world_size > 1
         ):
             for spec in self.aux_conv_sharding.all_specs:
+                if set_to_none:
+                    spec.param.grad = None
+                elif spec.param.grad is not None:
+                    spec.param.grad.zero_()
+        if (
+            self.gmoe_expert_sharding is not None
+            and int(self.gmoe_expert_sharding.world_size) > 1
+        ):
+            for spec in self.gmoe_expert_sharding.all_specs:
                 if set_to_none:
                     spec.param.grad = None
                 elif spec.param.grad is not None:
@@ -2769,7 +2848,7 @@ class _CompositeAuxOptimizer:
         if self.post_aux_conv_opt is not None:
             self.post_aux_conv_opt.zero_grad(set_to_none=set_to_none)
         if (
-            self.has_post_trunk
+            self.post_aux_conv_opt is not None
             and self.aux_conv_sharding is not None
             and self.aux_conv_sharding.world_size > 1
         ):
@@ -2784,6 +2863,15 @@ class _CompositeAuxOptimizer:
             opt.zero_grad(set_to_none=set_to_none)
         if self.aux_conv_sharding is not None and self.aux_conv_sharding.world_size > 1:
             for spec in self.aux_conv_sharding.all_specs:
+                if set_to_none:
+                    spec.param.grad = None
+                elif spec.param.grad is not None:
+                    spec.param.grad.zero_()
+        if (
+            self.gmoe_expert_sharding is not None
+            and int(self.gmoe_expert_sharding.world_size) > 1
+        ):
+            for spec in self.gmoe_expert_sharding.all_specs:
                 if set_to_none:
                     spec.param.grad = None
                 elif spec.param.grad is not None:
@@ -2833,6 +2921,40 @@ class _CompositeAuxOptimizer:
             return self.aux_conv_sharding.sync_parameters_async()
         return None
 
+    def _launch_gmoe_expert_sync_async(
+        self,
+        *,
+        sharding: Any | None,
+        do_sync: bool,
+    ) -> Any | None:
+        from second_opt.distributed import SplitPhaseShardingPlan
+
+        want_exp_sync = bool(
+            do_sync
+            and self.gmoe_expert_sharding is not None
+            and int(self.gmoe_expert_sharding.world_size) > 1
+        )
+        if not want_exp_sync or self.gmoe_expert_sharding is None:
+            return None
+        if (
+            self._ev_cadamw_recorded
+            and self._ev_cadamw_done is not None
+            and torch.cuda.is_available()
+        ):
+            dev = next(
+                (s.param.device for s in self.gmoe_expert_sharding.all_specs if s.param.is_cuda),
+                None,
+            )
+            if dev is not None:
+                torch.cuda.current_stream(device=dev).wait_event(self._ev_cadamw_done)
+        if isinstance(sharding, SplitPhaseShardingPlan) and sharding.has_gmoe_experts:
+            return sharding.sync_phase_async(
+                "gmoe_experts",
+                skip_pack=False,
+                comm_dtype=sharding.default_comm_dtype,
+            )
+        return self.gmoe_expert_sharding.sync_parameters_async(comm_dtype=torch.bfloat16)
+
     @torch.no_grad()
     def step_pre_trunk(
         self,
@@ -2842,11 +2964,13 @@ class _CompositeAuxOptimizer:
     ) -> None:
         """Phase 1: run `CautiousAdamW` (high-prio `aux_side_stream`) || `pre_aux_conv_opt` (`main_stream`).
 
-        When `has_post_trunk` is True (`W3-1c`), executes ZERO NCCL collectives on `main_stream`!
+        When `has_post_trunk` is True (`W3-1c` / GMoE expert ZeRO-1), executes ZERO NCCL collectives
+        on `main_stream`!
         """
         adam_opt = self.aux_adam_opt
         pre_opt = self.pre_aux_conv_opt
-        sync_here = not self.has_post_trunk
+        sync_conv_here = self.post_aux_conv_opt is None
+        self._ev_cadamw_recorded = False
 
         if (
             adam_opt is not None
@@ -2873,8 +2997,9 @@ class _CompositeAuxOptimizer:
                 with torch.cuda.stream(self._aux_side_stream):
                     adam_opt.step()
                     self._ev_cadamw_done.record(self._aux_side_stream)
+                    self._ev_cadamw_recorded = True
                 pre_opt.step()
-                if sync_here:
+                if sync_conv_here:
                     h = self._launch_aux_conv_sync_async(
                         conv_opt=pre_opt, sharding=sharding, do_sync=do_sync
                     )
@@ -2885,9 +3010,19 @@ class _CompositeAuxOptimizer:
 
         if adam_opt is not None:
             adam_opt.step()
+            if torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
+                dev = next(
+                    (p.device for g in adam_opt.param_groups for p in g["params"] if p.is_cuda),
+                    None,
+                )
+                if dev is not None:
+                    if self._ev_cadamw_done is None:
+                        self._ev_cadamw_done = torch.cuda.Event()
+                    self._ev_cadamw_done.record(torch.cuda.current_stream(device=dev))
+                    self._ev_cadamw_recorded = True
         if pre_opt is not None:
             pre_opt.step()
-        if sync_here:
+        if sync_conv_here:
             h = self._launch_aux_conv_sync_async(
                 conv_opt=pre_opt, sharding=sharding, do_sync=do_sync
             )
@@ -2901,13 +3036,23 @@ class _CompositeAuxOptimizer:
         sharding: Any | None = None,
         do_sync: bool = True,
     ) -> Any | None:
-        """Phase 2: run sharded `post_aux_conv_opt` on current stream (`opt_stream`) + async AG."""
-        if self.post_aux_conv_opt is None:
+        """Phase 2: run sharded `post_aux_conv_opt` on current stream (`side_stream`/`opt_stream`) + async AGs."""
+        handles: list[Any] = []
+        if self.post_aux_conv_opt is not None:
+            self.post_aux_conv_opt.step()
+            h_conv = self._launch_aux_conv_sync_async(
+                conv_opt=self.post_aux_conv_opt, sharding=sharding, do_sync=do_sync
+            )
+            if h_conv is not None:
+                handles.append(h_conv)
+        h_exp = self._launch_gmoe_expert_sync_async(sharding=sharding, do_sync=do_sync)
+        if h_exp is not None:
+            handles.append(h_exp)
+        if not handles:
             return None
-        self.post_aux_conv_opt.step()
-        return self._launch_aux_conv_sync_async(
-            conv_opt=self.post_aux_conv_opt, sharding=sharding, do_sync=do_sync
-        )
+        if len(handles) == 1:
+            return handles[0]
+        return _MultiSyncHandle(handles)
 
     @torch.no_grad()
     def step_with_sync(
@@ -2992,6 +3137,12 @@ def resolve_aux_opt_kwargs(
     aux_corr_lr_scale = float(
         kwargs.get("aux_corr_lr_scale", kwargs.get("corr_lr_scale", default_aux_corr_lr_scale))
     )
+    router_lr_raw = kwargs.get("router_lr", kwargs.get("gmoe_router_lr", None))
+    router_lr = None if router_lr_raw is None else float(router_lr_raw)
+    expert_wd_raw = kwargs.get("expert_wd", kwargs.get("gmoe_expert_wd", None))
+    expert_wd = None if expert_wd_raw is None else float(expert_wd_raw)
+    expert_lr_raw = kwargs.get("expert_lr", kwargs.get("gmoe_expert_lr", None))
+    expert_lr = None if expert_lr_raw is None else float(expert_lr_raw)
     return {
         "aux_betas": aux_betas,
         "aux_eps": aux_eps,
@@ -3022,6 +3173,10 @@ def resolve_aux_opt_kwargs(
             else bool(kwargs["split_aux_conv_pre_post"])
         ),
         "pre_aux_conv_ns_mode": kwargs.get("pre_aux_conv_ns_mode", None),
+        "router_lr": router_lr,
+        "expert_wd": expert_wd,
+        "expert_lr": expert_lr,
+        "shard_gmoe_experts": bool(kwargs.get("shard_gmoe_experts", True)),
     }
 
 
@@ -3053,8 +3208,12 @@ def build_hybrid_matrix_optimizer(
     shard_aux_conv: bool = True,
     split_aux_conv_pre_post: bool | None = None,
     pre_aux_conv_ns_mode: str | None = None,
+    router_lr: float | None = None,
+    expert_wd: float | None = None,
+    expert_lr: float | None = None,
+    shard_gmoe_experts: bool = True,
 ) -> HybridOptimizer:
-    """Wrap a custom 2D-matrix optimizer with auxiliary AdamW / C-AdamW+CWD (+ optional 4D-Conv NorMuon)."""
+    """Wrap a custom 2D-matrix optimizer with auxiliary AdamW / C-AdamW+CWD (+ optional 4D-Conv NorMuon & GMoE ZeRO-1)."""
     conv_normuon_named: list[tuple[str, nn.Parameter]] = []
     effective_partition = partition
     if aux_conv_normuon and partition.embedding_params:
@@ -3072,8 +3231,64 @@ def build_hybrid_matrix_optimizer(
             )
 
     aux_groups = build_aux_param_groups(
-        effective_partition, lr=aux_lr, embed_weight_decay=embed_weight_decay
+        effective_partition,
+        lr=aux_lr,
+        embed_weight_decay=embed_weight_decay,
+        router_lr=router_lr,
+        expert_wd=expert_wd,
+        expert_lr=expert_lr,
     )
+
+    # Gen 12 Whole-Tensor FP32 Expert ZeRO-1 (`experts.{w1,w2}`): shard across ranks so each rank
+    # allocates AdamW FP32 moments & steps ONLY its owned expert tensors, then broadcasts via BF16 AG.
+    gmoe_expert_named = [
+        (pname, p)
+        for pname, p in effective_partition.embedding_params
+        if bool(getattr(p, "_gmoe_expert_param", False))
+    ]
+    gmoe_expert_sharding: ShardingPlan | None = None
+    if (
+        shard_gmoe_experts
+        and shard_optimizer
+        and not handles_own_sync
+        and sharding is not None
+        and int(sharding.world_size) > 1
+        and gmoe_expert_named
+    ):
+        from second_opt.distributed import (
+            build_gmoe_expert_sharding_plan,
+            register_gmoe_expert_sharding,
+        )
+
+        expert_specs = [
+            MatrixParamSpec(
+                name=pname,
+                param=p,
+                layer_idx=int(getattr(p, "_gmoe_layer_idx", 0)),
+                role=pname.rsplit(".", 1)[-1],
+            )
+            for pname, p in gmoe_expert_named
+        ]
+        gmoe_expert_sharding = build_gmoe_expert_sharding_plan(
+            expert_specs,
+            rank=int(sharding.rank),
+            world_size=int(sharding.world_size),
+            all_gather_op=getattr(sharding, "_all_gather_op", None),
+        )
+        register_gmoe_expert_sharding(sharding, gmoe_expert_sharding)
+        all_expert_ids = set(gmoe_expert_sharding.owner_of.keys())
+        owned_expert_ids = {id(s.param) for s in gmoe_expert_sharding.owned_specs}
+        sharded_aux_groups: list[dict[str, Any]] = []
+        for g in aux_groups:
+            kept = [
+                p
+                for p in g["params"]
+                if (id(p) not in all_expert_ids) or (id(p) in owned_expert_ids)
+            ]
+            if kept:
+                g["params"] = kept
+                sharded_aux_groups.append(g)
+        aux_groups = sharded_aux_groups
 
     mode = str(aux_opt_mode).lower()
     if mode in ("adamw", "default", "standard"):
@@ -3090,9 +3305,19 @@ def build_hybrid_matrix_optimizer(
     elif mode in ("cautious_adamw", "c_adamw", "cadamw"):
         for g in aux_groups:
             gname = str(g.get("group_name", ""))
-            no_caut = gname in ("aux_norms", "aux_lr_scaled", "aux_siren_pos", "aux_no_wd")
-            g["cautious"] = not no_caut
-            g["cautious_wd"] = bool(aux_cautious_wd) and (not no_caut)
+            no_caut = gname in (
+                "aux_norms",
+                "aux_lr_scaled",
+                "aux_siren_pos",
+                "aux_no_wd",
+                "aux_router",
+            )
+            caut = bool(g.get("cautious", not no_caut))
+            g["cautious"] = caut
+            g["cautious_wd"] = (
+                bool(g.get("cautious_wd", bool(aux_cautious_wd) and caut))
+                and (float(g.get("weight_decay", 0.0)) > 0.0)
+            )
             g["caut_cap"] = float(aux_caut_cap)
         aux_adam_opt = (
             CautiousAdamW(
@@ -3280,6 +3505,7 @@ def build_hybrid_matrix_optimizer(
                 pre_aux_conv_opt=pre_aux_conv_opt,
                 post_aux_conv_opt=post_aux_conv_opt,
                 aux_conv_sharding=post_aux_conv_sharding,
+                gmoe_expert_sharding=gmoe_expert_sharding,
             )
         else:
             aux_conv_sharding: ShardingPlan | None = None
@@ -3319,16 +3545,24 @@ def build_hybrid_matrix_optimizer(
                     aux_adam_opt=aux_adam_opt,
                     aux_conv_opt=aux_conv_opt,
                     aux_conv_sharding=aux_conv_sharding,
+                    gmoe_expert_sharding=gmoe_expert_sharding,
                 )
-            elif aux_conv_sharding is not None:
+            elif aux_conv_sharding is not None or gmoe_expert_sharding is not None:
                 aux_opt = _CompositeAuxOptimizer(
                     [aux_conv_opt],
                     aux_adam_opt=None,
                     aux_conv_opt=aux_conv_opt,
                     aux_conv_sharding=aux_conv_sharding,
+                    gmoe_expert_sharding=gmoe_expert_sharding,
                 )
             else:
                 aux_opt = aux_conv_opt
+    elif gmoe_expert_sharding is not None and aux_adam_opt is not None:
+        aux_opt = _CompositeAuxOptimizer(
+            [aux_adam_opt],
+            aux_adam_opt=aux_adam_opt,
+            gmoe_expert_sharding=gmoe_expert_sharding,
+        )
 
     return _RefreshableHybridOptimizer(
         matrix_opt=matrix_opt,

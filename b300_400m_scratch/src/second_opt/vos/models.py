@@ -431,6 +431,32 @@ class VOSModelConfig:
     attnres_mid_slot: bool = True
     attnres_lr_scale: float = 1.0
 
+    # Gen 12 — Blackwell `sm_103` Grouped MoE (`GMoE-G4`, Rev 2)
+    gmoe_preset: str = ""
+    gmoe_groups: int = 4
+    gmoe_experts_per_group: int = 128
+    gmoe_top_k: int = 8
+    gmoe_expert_ffn: int = 192
+    gmoe_shared_ffn: int = 2176
+    gmoe_routed_scale: float = 8.0
+    gmoe_w2_mult: float = 4.00
+    gmoe_aux_coef: float = 0.0
+    gmoe_router_z_loss_coef: float = 1e-3
+    gmoe_bias_rate: float = 0.01
+    gmoe_bias_mode: Literal["prop", "sign"] = "prop"
+    gmoe_bias_clip: float = 0.0
+    gmoe_norm_affine: bool = False
+    gmoe_score: Literal["softmax", "sigmoid"] = "softmax"
+    gmoe_norm_topk: bool = False
+    gmoe_act: Literal["swiglu", "relu2"] = "swiglu"
+    gmoe_use_fused_router: bool = True
+    gmoe_use_gluon_fc2_combine_tma: bool = False
+    gmoe_use_gluon_infer_resident: bool = False
+    gmoe_strict_fp32_router: bool = False
+    gmoe_layer_indices: tuple[int, ...] | None = None
+    gmoe_router_init_std: float = 0.02
+    gmoe_z_loss_centered: bool = False
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -7009,6 +7035,142 @@ GEN11_ATTNRES_PRESETS: tuple[str, ...] = tuple(arm[0] for arm in _GEN11_ATTNRES_
 GEN11_ATTNRES_DEBUG_PRESETS: tuple[str, ...] = tuple(arm[1] for arm in _GEN11_ATTNRES_ARMS)
 GEN11_ATTNRES_BUNDLES: dict[str, dict[str, Any]] = {arm[0]: dict(arm[2]) for arm in _GEN11_ATTNRES_ARMS}
 
+# -----------------------------------------------------------------------------
+# Gen 12 — Blackwell `sm_103` Grouped MoE (`GMoE-G4`, Rev 2) SlimB+IC2 Presets
+# -----------------------------------------------------------------------------
+# Exact 2 official ~400M-active presets (VOS_PRESETS: 116 -> 118) + debug twins:
+#   - `G12-A`: 1.531B total / 398.8M active (`G=4, N'=128, k'=8, F=192, I_s=2176`, safe primary `gamma=8, w2_mult=4.0, z_loss=1e-3`)
+#   - `G12-B`: 2.741B total / 400.9M active (`G=4, N'=256, k'=8, F=192, I_s=2176`, safe primary `gamma=8, w2_mult=4.0, z_loss=1e-3`)
+_GEN12_GMOE_ARMS: tuple[tuple[str, str, dict[str, Any], dict[str, Any]], ...] = (
+    (
+        "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_gmoe_a_2048_l8",
+        "debug_corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_gmoe_a",
+        dict(
+            use_iter_corr_2pass=True,
+            iter_corr_dim=64,
+            iter_corr_radius=2,
+            use_fast_ic2=True,
+            gmoe_preset="g12a_1p5b",
+            gmoe_groups=4,
+            gmoe_experts_per_group=128,
+            gmoe_top_k=8,
+            gmoe_expert_ffn=192,
+            gmoe_shared_ffn=2176,
+            gmoe_routed_scale=8.0,
+            gmoe_w2_mult=4.00,
+            gmoe_aux_coef=0.0,
+            gmoe_router_z_loss_coef=1e-3,
+            gmoe_bias_rate=0.01,
+            gmoe_bias_mode="prop",
+            gmoe_bias_clip=0.0,
+            gmoe_norm_affine=False,
+            gmoe_score="softmax",
+            gmoe_norm_topk=False,
+            gmoe_act="swiglu",
+            gmoe_use_fused_router=True,
+            gmoe_use_gluon_fc2_combine_tma=False,
+            gmoe_use_gluon_infer_resident=False,
+            gmoe_strict_fp32_router=False,
+        ),
+        dict(
+            use_iter_corr_2pass=True,
+            iter_corr_dim=32,
+            iter_corr_radius=2,
+            use_fast_ic2=True,
+            gmoe_preset="debug_g12a",
+            gmoe_groups=4,
+            gmoe_experts_per_group=8,
+            gmoe_top_k=2,
+            gmoe_expert_ffn=16,
+            gmoe_shared_ffn=64,
+            gmoe_routed_scale=8.0,
+            gmoe_w2_mult=4.00,
+            gmoe_aux_coef=0.0,
+            gmoe_router_z_loss_coef=1e-3,
+            gmoe_bias_rate=0.01,
+            gmoe_bias_mode="prop",
+            gmoe_bias_clip=0.0,
+            gmoe_norm_affine=False,
+            gmoe_score="softmax",
+            gmoe_norm_topk=False,
+            gmoe_act="swiglu",
+            gmoe_use_fused_router=True,
+            gmoe_use_gluon_fc2_combine_tma=False,
+            gmoe_use_gluon_infer_resident=False,
+            gmoe_strict_fp32_router=False,
+        ),
+    ),
+    (
+        "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_gmoe_b_2048_l8",
+        "debug_corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_gmoe_b",
+        dict(
+            use_iter_corr_2pass=True,
+            iter_corr_dim=64,
+            iter_corr_radius=2,
+            use_fast_ic2=True,
+            gmoe_preset="g12b_2p7b",
+            gmoe_groups=4,
+            gmoe_experts_per_group=256,
+            gmoe_top_k=8,
+            gmoe_expert_ffn=192,
+            gmoe_shared_ffn=2176,
+            gmoe_routed_scale=8.0,
+            gmoe_w2_mult=4.00,
+            gmoe_aux_coef=0.0,
+            gmoe_router_z_loss_coef=1e-3,
+            gmoe_bias_rate=0.01,
+            gmoe_bias_mode="prop",
+            gmoe_bias_clip=0.0,
+            gmoe_norm_affine=False,
+            gmoe_score="softmax",
+            gmoe_norm_topk=False,
+            gmoe_act="swiglu",
+            gmoe_use_fused_router=True,
+            gmoe_use_gluon_fc2_combine_tma=False,
+            gmoe_use_gluon_infer_resident=False,
+            gmoe_strict_fp32_router=False,
+        ),
+        dict(
+            use_iter_corr_2pass=True,
+            iter_corr_dim=32,
+            iter_corr_radius=2,
+            use_fast_ic2=True,
+            gmoe_preset="debug_g12b",
+            gmoe_groups=4,
+            gmoe_experts_per_group=16,
+            gmoe_top_k=2,
+            gmoe_expert_ffn=16,
+            gmoe_shared_ffn=64,
+            gmoe_routed_scale=8.0,
+            gmoe_w2_mult=4.00,
+            gmoe_aux_coef=0.0,
+            gmoe_router_z_loss_coef=1e-3,
+            gmoe_bias_rate=0.01,
+            gmoe_bias_mode="prop",
+            gmoe_bias_clip=0.0,
+            gmoe_norm_affine=False,
+            gmoe_score="softmax",
+            gmoe_norm_topk=False,
+            gmoe_act="swiglu",
+            gmoe_use_fused_router=True,
+            gmoe_use_gluon_fc2_combine_tma=False,
+            gmoe_use_gluon_infer_resident=False,
+            gmoe_strict_fp32_router=False,
+        ),
+    ),
+)
+
+for _g12_name, _g12_dbg_name, _g12_bundle, _g12_dbg_bundle in _GEN12_GMOE_ARMS:
+    if _g12_name in VOS_PRESETS or _g12_dbg_name in DEBUG_VOS_PRESETS:
+        raise RuntimeError(f"Gen 12 GMoE preset name collision: {_g12_name!r} / {_g12_dbg_name!r}")
+    VOS_PRESETS[_g12_name] = {**VOS_PRESETS[GEN10B_SLIMB_BASE_PRESET], **_g12_bundle}
+    DEBUG_VOS_PRESETS[_g12_dbg_name] = {**DEBUG_VOS_PRESETS[GEN10B_SLIMB_DEBUG_BASE_PRESET], **_g12_dbg_bundle}
+del _g12_name, _g12_dbg_name, _g12_bundle, _g12_dbg_bundle
+
+GEN12_GMOE_PRESETS: tuple[str, ...] = tuple(arm[0] for arm in _GEN12_GMOE_ARMS)
+GEN12_GMOE_DEBUG_PRESETS: tuple[str, ...] = tuple(arm[1] for arm in _GEN12_GMOE_ARMS)
+GEN12_GMOE_BUNDLES: dict[str, dict[str, Any]] = {arm[0]: dict(arm[2]) for arm in _GEN12_GMOE_ARMS}
+
 
 # =============================================================================
 # Shared Building Blocks (B300-Optimized SwiGLU / ReLU², Stems, Skip Decoders)
@@ -8644,6 +8806,7 @@ class VOSHybridBlock(nn.Module):
         rms_norm_eps: float = 1e-6,
         hyena_backend: Literal["auto", "triton", "pytorch"] = "auto",
         fft_chunk_size: int = 0,
+        gmoe_kwargs: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.kind = kind
@@ -8814,9 +8977,14 @@ class VOSHybridBlock(nn.Module):
             self.register_parameter("v_resid_logit", None)
         self.norm2 = RMSNorm(d_model, eps=rms_norm_eps)
         self.norm2.weight._no_weight_decay = True  # type: ignore[attr-defined]
-        self.mlp = VOSMLP(d_model, d_ff, mlp_type=mlp_type)
-        self.mlp._nvfp4_use_gluon_fwd = bool(use_gluon_nvfp4_fwd)  # type: ignore[attr-defined]
-        self.mlp._nvfp4_save_hpre_fp8 = bool(nvfp4_save_hpre_fp8)  # type: ignore[attr-defined]
+        if gmoe_kwargs is not None:
+            from second_opt.vos.gmoe import VideoGroupedMoE
+
+            self.mlp: nn.Module = VideoGroupedMoE(d_model=d_model, **gmoe_kwargs)
+        else:
+            self.mlp = VOSMLP(d_model, d_ff, mlp_type=mlp_type)
+            self.mlp._nvfp4_use_gluon_fwd = bool(use_gluon_nvfp4_fwd)  # type: ignore[attr-defined]
+            self.mlp._nvfp4_save_hpre_fp8 = bool(nvfp4_save_hpre_fp8)  # type: ignore[attr-defined]
 
     def _get_block_causal_mask(self, T: int, HW: int, device: torch.device) -> torch.Tensor:
         """Boolean mask `[1, 1, T*HW, T*HW]` where frame t attends strictly to frames 0..t."""
@@ -8835,60 +9003,61 @@ class VOSHybridBlock(nn.Module):
         dp: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run fused `Add+RMSNorm2 + MLP` returning deferred `(x_sum, mlp_delta)` for cross-block `L2` fusion."""
-        nv4 = _get_nvfp4_mlp()
-        if nv4 is not None and nv4.can_use_fused_add_rmsnorm_nvfp4_mlp(self.norm2, self.mlp, x_base):
-            amax_ring = getattr(self.mlp, "_nvfp4_amax_ring", None)
-            use_g_bwd = bool(getattr(self.mlp, "_nvfp4_use_gluon_bwd", True))
-            use_g_fwd = bool(getattr(self.mlp, "_nvfp4_use_gluon_fwd", False))
-            save_fp8 = bool(getattr(self.mlp, "_nvfp4_save_hpre_fp8", False))
-            nv4_kw: dict[str, Any] = {
-                "eps": float(self.norm2.eps),
-                "use_rht": bool(getattr(self.mlp, "_nvfp4_use_rht", True)),
-                "use_bwd_sr": bool(getattr(self.mlp, "_nvfp4_use_bwd_sr", True)),
-                "use_gluon_bwd": use_g_bwd,
-            }
-            if amax_ring is not None:
-                nv4_kw["amax_ring"] = amax_ring
-            _fn_sig = getattr(nv4, "_fused_add_rmsnorm_nvfp4_sig_params", None)
-            if _fn_sig is None:
-                _fn_sig = frozenset(inspect.signature(nv4.fused_add_rmsnorm_nvfp4_relu2_mlp).parameters)
-                nv4._fused_add_rmsnorm_nvfp4_sig_params = _fn_sig  # type: ignore[attr-defined]
-            if "use_gluon_fwd" in _fn_sig:
-                nv4_kw["use_gluon_fwd"] = use_g_fwd
-            if "save_hpre_fp8" in _fn_sig:
-                nv4_kw["save_hpre_fp8"] = save_fp8
-            x_sum, mlp_out = nv4.fused_add_rmsnorm_nvfp4_relu2_mlp(
-                x_base,
-                mix_delta,
-                self.norm2.weight,
-                self.mlp.w1.weight,
-                self.mlp.w2.weight,
-                **nv4_kw,
-            )
-            return x_sum, _drop_path(mlp_out, dp, self.training)
-        fp8f = _get_fp8_fused()
-        if fp8f is not None:
-            can_w1, can_full = fp8f.can_use_fused_add_rmsnorm_mlp(self.norm2, self.mlp, x_base)
-            if can_full:
-                x_sum, mlp_out = fp8f.fused_add_rmsnorm_relu2_mxfp8_mlp(
+        if isinstance(self.mlp, VOSMLP):
+            nv4 = _get_nvfp4_mlp()
+            if nv4 is not None and nv4.can_use_fused_add_rmsnorm_nvfp4_mlp(self.norm2, self.mlp, x_base):
+                amax_ring = getattr(self.mlp, "_nvfp4_amax_ring", None)
+                use_g_bwd = bool(getattr(self.mlp, "_nvfp4_use_gluon_bwd", True))
+                use_g_fwd = bool(getattr(self.mlp, "_nvfp4_use_gluon_fwd", False))
+                save_fp8 = bool(getattr(self.mlp, "_nvfp4_save_hpre_fp8", False))
+                nv4_kw: dict[str, Any] = {
+                    "eps": float(self.norm2.eps),
+                    "use_rht": bool(getattr(self.mlp, "_nvfp4_use_rht", True)),
+                    "use_bwd_sr": bool(getattr(self.mlp, "_nvfp4_use_bwd_sr", True)),
+                    "use_gluon_bwd": use_g_bwd,
+                }
+                if amax_ring is not None:
+                    nv4_kw["amax_ring"] = amax_ring
+                _fn_sig = getattr(nv4, "_fused_add_rmsnorm_nvfp4_sig_params", None)
+                if _fn_sig is None:
+                    _fn_sig = frozenset(inspect.signature(nv4.fused_add_rmsnorm_nvfp4_relu2_mlp).parameters)
+                    nv4._fused_add_rmsnorm_nvfp4_sig_params = _fn_sig  # type: ignore[attr-defined]
+                if "use_gluon_fwd" in _fn_sig:
+                    nv4_kw["use_gluon_fwd"] = use_g_fwd
+                if "save_hpre_fp8" in _fn_sig:
+                    nv4_kw["save_hpre_fp8"] = save_fp8
+                x_sum, mlp_out = nv4.fused_add_rmsnorm_nvfp4_relu2_mlp(
                     x_base,
                     mix_delta,
                     self.norm2.weight,
                     self.mlp.w1.weight,
                     self.mlp.w2.weight,
-                    eps=float(self.norm2.eps),
+                    **nv4_kw,
                 )
                 return x_sum, _drop_path(mlp_out, dp, self.training)
-            if can_w1:
-                x_sum, h_pre = fp8f.fused_add_rmsnorm_linear_mxfp8(
-                    x_base,
-                    mix_delta,
-                    self.norm2.weight,
-                    self.mlp.w1.weight,
-                    eps=float(self.norm2.eps),
-                )
-                mlp_out = self.mlp.w2(_relu2(h_pre))
-                return x_sum, _drop_path(mlp_out, dp, self.training)
+            fp8f = _get_fp8_fused()
+            if fp8f is not None:
+                can_w1, can_full = fp8f.can_use_fused_add_rmsnorm_mlp(self.norm2, self.mlp, x_base)
+                if can_full:
+                    x_sum, mlp_out = fp8f.fused_add_rmsnorm_relu2_mxfp8_mlp(
+                        x_base,
+                        mix_delta,
+                        self.norm2.weight,
+                        self.mlp.w1.weight,
+                        self.mlp.w2.weight,
+                        eps=float(self.norm2.eps),
+                    )
+                    return x_sum, _drop_path(mlp_out, dp, self.training)
+                if can_w1:
+                    x_sum, h_pre = fp8f.fused_add_rmsnorm_linear_mxfp8(
+                        x_base,
+                        mix_delta,
+                        self.norm2.weight,
+                        self.mlp.w1.weight,
+                        eps=float(self.norm2.eps),
+                    )
+                    mlp_out = self.mlp.w2(_relu2(h_pre))
+                    return x_sum, _drop_path(mlp_out, dp, self.training)
         x_sum, h2 = self.norm2.add_norm(x_base, mix_delta)
         return x_sum, _drop_path(self.mlp(h2), dp, self.training)
 
@@ -12543,7 +12712,7 @@ def _init_vos_block_weights(block: nn.Module, d_model: int, total_depth: int) ->
     if isinstance(blk_wo, nn.Linear):
         nn.init.normal_(blk_wo.weight, mean=0.0, std=resid_std)
     mlp = getattr(block, "mlp", None)
-    if mlp is not None:
+    if isinstance(mlp, VOSMLP):
         for nm in ("w1", "w3"):
             lin = getattr(mlp, nm, None)
             if isinstance(lin, nn.Linear):
@@ -21028,6 +21197,41 @@ class CorrHyena4DV3(BaseVOSModel):
         self.first_a_idx = next((i for i, k in enumerate(config.layer_pattern) if k == "A"), -1)
         self.use_value_resid = bool(config.use_value_resid) and (self.first_a_idx >= 0)
         L_denom = max(1, config.n_layers - 1)
+        gmoe_out_std = 0.02 / math.sqrt(2.0 * max(1, int(config.n_layers)))
+        gmoe_base_kwargs: dict[str, Any] | None = (
+            {
+                "groups": int(config.gmoe_groups),
+                "experts_per_group": int(config.gmoe_experts_per_group),
+                "top_k": int(config.gmoe_top_k),
+                "expert_ffn": int(config.gmoe_expert_ffn),
+                "shared_ffn": int(config.gmoe_shared_ffn),
+                "routed_scale": float(config.gmoe_routed_scale),
+                "out_std": float(gmoe_out_std),
+                "w2_mult": float(config.gmoe_w2_mult),
+                "aux_coef": float(config.gmoe_aux_coef),
+                "router_z_loss_coef": float(config.gmoe_router_z_loss_coef),
+                "bias_rate": float(config.gmoe_bias_rate),
+                "bias_mode": str(config.gmoe_bias_mode),
+                "bias_clip": float(config.gmoe_bias_clip),
+                "norm_affine": bool(config.gmoe_norm_affine),
+                "score": str(config.gmoe_score),
+                "norm_topk": bool(config.gmoe_norm_topk),
+                "act": str(config.gmoe_act),
+                "use_fused_router": bool(config.gmoe_use_fused_router),
+                "use_gluon_fc2_combine_tma": bool(config.gmoe_use_gluon_fc2_combine_tma),
+                "use_gluon_infer_resident": bool(config.gmoe_use_gluon_infer_resident),
+                "strict_fp32_router": bool(config.gmoe_strict_fp32_router),
+                "router_init_std": float(config.gmoe_router_init_std),
+                "z_loss_centered": bool(config.gmoe_z_loss_centered),
+            }
+            if bool(config.gmoe_preset)
+            else None
+        )
+        gmoe_layer_set: set[int] | None = (
+            {int(i) for i in config.gmoe_layer_indices}
+            if config.gmoe_layer_indices is not None
+            else None
+        )
         self.blocks = nn.ModuleList(
             [
                 VOSHybridBlock(
@@ -21085,6 +21289,11 @@ class CorrHyena4DV3(BaseVOSModel):
                     drop_path=config.drop_path_rate * (float(bi) / float(L_denom)),
                     rms_norm_eps=config.rms_norm_eps,
                     hyena_backend=config.hyena_backend,
+                    gmoe_kwargs=(
+                        {**gmoe_base_kwargs, "layer_idx": bi}
+                        if (gmoe_base_kwargs is not None and (gmoe_layer_set is None or bi in gmoe_layer_set))
+                        else None
+                    ),
                 )
                 for bi, kind in enumerate(config.layer_pattern)
             ]
@@ -22166,7 +22375,7 @@ class CorrHyena4DV3(BaseVOSModel):
                     if regs_in is None:
                         h_norm = h_norm.reshape(B, L_tok, C_dim)
                     mlp_out = _grad_ckpt_nvfp4_safe(orig_blk.forward_mlp_delta_normed, h_norm, nvfp4_blk=orig_blk)
-                elif hasattr(sess, "phase2_merge_mlp"):
+                elif hasattr(sess, "phase2_merge_mlp") and isinstance(orig_blk.mlp, VOSMLP):
                     mlp_raw = sess.phase2_merge_mlp(
                         p1_h,
                         local_i,
@@ -23787,6 +23996,18 @@ def build_vos_model(
         spec["img_size"] = int(img_size)
     spec["hyena_backend"] = hyena_backend
     spec["grad_checkpoint"] = bool(grad_checkpoint)
+    if "gmoe_preset" in overrides and overrides["gmoe_preset"]:
+        from second_opt.vos.gmoe import G12_PRESETS
+
+        gp_key = str(overrides["gmoe_preset"])
+        if gp_key in G12_PRESETS:
+            gp_cfg = G12_PRESETS[gp_key]
+            for fld, val in gp_cfg.to_kwargs().items():
+                if fld in ("d_model", "out_std", "recalibrate_aux"):
+                    continue
+                cfg_k = f"gmoe_{fld}"
+                if cfg_k not in overrides:
+                    spec[cfg_k] = val
     spec.update(overrides)
     if "bidir_adj" in spec and "corr_bidir_adj" not in overrides:
         spec["corr_bidir_adj"] = bool(spec.pop("bidir_adj"))
@@ -23847,9 +24068,18 @@ class VOSParameterPartition(ParameterPartition):
         self,
         lr: float,
         embed_weight_decay: float = 0.02,
+        *,
+        router_lr: float | None = None,
+        expert_wd: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Return exact 4-group aux AdamW param groups via `build_aux_param_groups()`."""
-        return build_aux_param_groups(self, lr=lr, embed_weight_decay=embed_weight_decay)
+        """Return exact aux AdamW param groups via `build_aux_param_groups()`."""
+        return build_aux_param_groups(
+            self,
+            lr=lr,
+            embed_weight_decay=embed_weight_decay,
+            router_lr=router_lr,
+            expert_wd=expert_wd,
+        )
 
 
 def partition_vos_model(model: nn.Module) -> VOSParameterPartition:
@@ -23874,7 +24104,10 @@ def partition_vos_model(model: nn.Module) -> VOSParameterPartition:
     aux_no_wd: list[tuple[str, nn.Parameter]] = []
     aux_film_wd: list[tuple[str, nn.Parameter]] = []
     aux_decay: list[tuple[str, nn.Parameter]] = []
+    aux_router: list[tuple[str, nn.Parameter]] = []
+    aux_experts: list[tuple[str, nn.Parameter]] = []
     seen_ids: set[int] = set()
+    frozen_ids: set[int] = set()
 
     def _claim(p: nn.Parameter) -> bool:
         pid = id(p)
@@ -23989,7 +24222,7 @@ def partition_vos_model(model: nn.Module) -> VOSParameterPartition:
                         )
                     )
 
-        # Block MLP 2D weights (`w1, [w3], w2`)
+        # Block MLP 2D weights (`w1, [w3], w2` for dense VOSMLP; `proj, merge, shared.{fc1,fc2}` for VideoGroupedMoE)
         mlp = getattr(blk, "mlp", None)
         if isinstance(mlp, VOSMLP):
             for role in ("w1", "w3", "w2"):
@@ -24004,6 +24237,51 @@ def partition_vos_model(model: nn.Module) -> VOSParameterPartition:
                             module=lin,
                         )
                     )
+        elif mlp is not None and hasattr(mlp, "router_w") and hasattr(mlp, "experts"):
+            from second_opt.vos.gmoe import VideoGroupedMoE
+
+            if isinstance(mlp, VideoGroupedMoE):
+                for attr_path, role, lin in (
+                    ("proj", "proj", mlp.proj),
+                    ("merge", "merge", mlp.merge),
+                    ("shared.fc1", "shared_fc1", mlp.shared.fc1),
+                    ("shared.fc2", "shared_fc2", mlp.shared.fc2),
+                ):
+                    if isinstance(lin, nn.Linear) and lin.weight.requires_grad and _claim(lin.weight):
+                        matrix_params.append(
+                            MatrixParamSpec(
+                                name=f"{prefix}.mlp.{attr_path}.weight",
+                                param=lin.weight,
+                                layer_idx=layer_idx,
+                                role=role,
+                                module=lin,
+                            )
+                        )
+                in_w = getattr(mlp.inner_norm, "weight", None)
+                if isinstance(in_w, nn.Parameter) and not in_w.requires_grad:
+                    frozen_ids.add(id(in_w))
+                rw = mlp.router_w
+                if isinstance(rw, nn.Parameter):
+                    if not rw.requires_grad:
+                        frozen_ids.add(id(rw))
+                    elif _claim(rw):
+                        rw._router_param = True  # type: ignore[attr-defined]
+                        rw._gmoe_router_param = True  # type: ignore[attr-defined]
+                        rw._no_weight_decay = True  # type: ignore[attr-defined]
+                        rw._cautious = False  # type: ignore[attr-defined]
+                        rw._cautious_wd = False  # type: ignore[attr-defined]
+                        rw._eps = 1e-16  # type: ignore[attr-defined]
+                        rw._gmoe_layer_idx = layer_idx  # type: ignore[attr-defined]
+                        aux_router.append((f"{prefix}.mlp.router_w", rw))
+                for ew_name in ("w1", "w2"):
+                    ew = getattr(mlp.experts, ew_name, None)
+                    if isinstance(ew, nn.Parameter):
+                        if not ew.requires_grad:
+                            frozen_ids.add(id(ew))
+                        elif _claim(ew):
+                            ew._gmoe_expert_param = True  # type: ignore[attr-defined]
+                            ew._gmoe_layer_idx = layer_idx  # type: ignore[attr-defined]
+                            aux_experts.append((f"{prefix}.mlp.experts.{ew_name}", ew))
 
     # 2. Sweep ALL remaining HyenaND3D modules (e.g. narrow Stages 1-2 in PyraHyena-UNETR) so their
     #    exact 4-group tags (`aux_siren_pos`, `aux_no_wd`, `aux_film_wd`, `aux_decay`) are ALWAYS honored!
@@ -24040,6 +24318,9 @@ def partition_vos_model(model: nn.Module) -> VOSParameterPartition:
 
     norm_types = (RMSNorm, RMSNorm2D, nn.LayerNorm, nn.GroupNorm, nn.BatchNorm2d, nn.BatchNorm3d)
     for raw_name, p in vos.named_parameters():
+        if not p.requires_grad:
+            frozen_ids.add(id(p))
+            continue
         if not _claim(p):
             continue
         clean_name = ".".join(seg for seg in raw_name.split(".") if seg != "_orig_mod")
@@ -24059,28 +24340,34 @@ def partition_vos_model(model: nn.Module) -> VOSParameterPartition:
             aux_decay.append((clean_name, p))
 
     all_ids = {id(p) for p in vos.parameters()}
-    if seen_ids != all_ids:
+    overlap = seen_ids & frozen_ids
+    if overlap or (seen_ids | frozen_ids) != all_ids:
         raise AssertionError(
-            f"partition_vos_model coverage mismatch: missing={len(all_ids - seen_ids)}, "
-            f"extra={len(seen_ids - all_ids)}"
+            f"partition_vos_model coverage mismatch: missing={len(all_ids - (seen_ids | frozen_ids))}, "
+            f"extra={len((seen_ids | frozen_ids) - all_ids)}, frozen_overlap={len(overlap)}"
         )
 
     # Combine into ParameterPartition fields cleanly so `build_aux_param_groups()` splits
-    # them into the EXACT 4 groups (`aux_lr_scaled`, `aux_norms`, `aux_custom_wd`, `aux_embeddings`)
-    # with ZERO double-scaling!
-    embedding_params = aux_film_wd + aux_decay
-    norm_params = aux_siren_pos + aux_no_wd
+    # them into the exact aux groups (`aux_lr_scaled`, `aux_norms`, `aux_custom_wd`,
+    # `aux_embeddings`, plus `aux_router` and `aux_experts` for GMoE) with ZERO double-scaling!
+    embedding_params = aux_film_wd + aux_decay + aux_experts
+    norm_params = aux_siren_pos + aux_no_wd + aux_router
+    vos_aux_groups: dict[str, list[tuple[str, nn.Parameter]]] = {
+        "aux_siren_pos": aux_siren_pos,
+        "aux_no_wd": aux_no_wd,
+        "aux_film_wd": aux_film_wd,
+        "aux_decay": aux_decay,
+    }
+    if aux_router:
+        vos_aux_groups["aux_router"] = aux_router
+    if aux_experts:
+        vos_aux_groups["aux_experts"] = aux_experts
 
     return VOSParameterPartition(
         matrix_params=matrix_params,
         embedding_params=embedding_params,
         norm_params=norm_params,
-        vos_aux_groups={
-            "aux_siren_pos": aux_siren_pos,
-            "aux_no_wd": aux_no_wd,
-            "aux_film_wd": aux_film_wd,
-            "aux_decay": aux_decay,
-        },
+        vos_aux_groups=vos_aux_groups,
     )
 
 
@@ -24120,6 +24407,9 @@ __all__ = [
     "GEN11_ATTNRES_BUNDLES",
     "GEN11_ATTNRES_DEBUG_PRESETS",
     "GEN11_ATTNRES_PRESETS",
+    "GEN12_GMOE_BUNDLES",
+    "GEN12_GMOE_DEBUG_PRESETS",
+    "GEN12_GMOE_PRESETS",
     "GatedDeltaCarryOver",
     "HybridS2ConvexUpsample2x",
     "HyenaEoMT",

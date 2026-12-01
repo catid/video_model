@@ -2264,6 +2264,7 @@ def _fused_rmsnorm_nvfp4_w6_v1(
         q_row_u16, s_row_u32, q_col_u16, s_col_u32, sr_seed_buf,
         R, R_pad, D, num_c_atoms, num_r_atoms, col_seed,
     )
+    s2_nw = 8 if not use_rht else 4
     s2_kw = {
         "USE_RHT": bool(use_rht),
         "USE_PTX": use_ptx,
@@ -2271,7 +2272,8 @@ def _fused_rmsnorm_nvfp4_w6_v1(
         "NEED_COL": bool(need_col),
         "SR_COL": sr_col_on,
         "USE_GPU_SEED": sr_col_on,
-        "num_warps": 4,
+        "num_warps": s2_nw,
+        **_rtn_occupancy_kw(s2_nw, sr_col_on),
     }
     s2_key = (
         "mlp_rn_s2",
@@ -2290,6 +2292,7 @@ def _fused_rmsnorm_nvfp4_w6_v1(
         bool(need_row),
         bool(need_col),
         sr_col_on,
+        s2_nw,
     )
     _fast_triton_launch(
         _rmsnorm_nvfp4_single_load_128x128_kernel, s2_key, (num_r_tiles, num_c_tiles), s2_args, s2_kw, xc.device
