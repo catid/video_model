@@ -1,0 +1,485 @@
+{
+  "schema_version": 1,
+  "note": "Internal full-length streaming benchmark (100% from-scratch, 512^2 square input, Full-Resolution DAVIS/LVOS/SA-V). Do not mix `chunk4` (semi-online) with `strict` (strictly causal N=1). External comparisons require official toolkits and DAVIS 480p.",
+  "config": {
+    "ckpt_path": "/home/catid/second/results_vos/gen14_1hr_dense_fork_soup/soup_2way_v9/checkpoint.pt",
+    "which": "ema",
+    "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_2048_l8",
+    "step": null,
+    "best_ema_decay": null,
+    "img_size": 512,
+    "train_t_len": 8,
+    "datasets": [
+      "davis2017",
+      "lvos_v2",
+      "sav"
+    ],
+    "mode": "strict",
+    "causality": "strict_causal_n1",
+    "window_size": 8,
+    "mem_recent": 2,
+    "mem_min_gap": 4,
+    "mem_policy": "spread",
+    "quality_source": "fg_conf",
+    "tta": "ms640",
+    "hmm": "none",
+    "sav_fps": 6,
+    "protocol": "official",
+    "bound_th": 0.008,
+    "val_manifest_sha256": "4484cfb5c484cb173c9b7840796fd00e54279fd64db413846bef38d535ab4f06",
+    "config_hash": "c5430d22cf3fd33d",
+    "merged_from_shards": 8,
+    "total_shard_wall_s": 5145.898,
+    "max_shard_wall_s": 655.242,
+    "total_forwards": 138190
+  },
+  "macro": {
+    "datasets": [
+      "davis2017",
+      "lvos_v2",
+      "sav"
+    ],
+    "independent_J": 0.6485346336756094,
+    "independent_F": 0.7199127787533305,
+    "independent_J_and_F": 0.6842237062144699,
+    "protocol_primary_J_and_F": 0.6825582850082426
+  },
+  "datasets": {
+    "davis2017": {
+      "n_videos": 30,
+      "n_objects": 61,
+      "independent": {
+        "n_objects": 61,
+        "n_scored_frames": 3923,
+        "J": 0.7659291371225736,
+        "F": 0.8261920103716268,
+        "J_and_F": 0.7960605737471003,
+        "reapp_J": 0.4419814042688123,
+        "reapp_n": 74,
+        "reapp_J_at_5": 0.2999907577916201,
+        "reapp_at_5_n": 30,
+        "absent_FP": 0.25925925925925924,
+        "absent_n": 54,
+        "flicker": 0.07052997589798501,
+        "flicker_gt": 0.06260240300542418,
+        "flicker_pairs": 811,
+        "decay_frame_buckets": {
+          "1_30": {
+            "n_frames": 1830,
+            "J": 0.8195064711457349,
+            "F": 0.8910236846597965,
+            "J_and_F": 0.8552650779027657
+          },
+          "31_100": {
+            "n_frames": 2090,
+            "J": 0.7316463655096181,
+            "F": 0.7793580293182839,
+            "J_and_F": 0.755502197413951
+          },
+          "101_plus": {
+            "n_frames": 3,
+            "J": 0.9392656264987197,
+            "F": 0.9829522560838023,
+            "J_and_F": 0.9611089412912609
+          }
+        },
+        "decay_time_buckets_s": {
+          "0_5s": {
+            "n_frames": 3923,
+            "J": 0.7727900950780762,
+            "F": 0.8316034873746859,
+            "J_and_F": 0.8021967912263811
+          },
+          "5_15s": {
+            "n_frames": 0,
+            "J": null,
+            "F": null,
+            "J_and_F": null
+          },
+          "15_60s": {
+            "n_frames": 0,
+            "J": null,
+            "F": null,
+            "J_and_F": null
+          },
+          "60s_plus": {
+            "n_frames": 0,
+            "J": null,
+            "F": null,
+            "J_and_F": null
+          }
+        },
+        "JF_reappear@1": 0.21261991822063997,
+        "JF_reappear@5": 0.3402836546248278,
+        "JF_reappear@10": 0.35585086876134087,
+        "num_reappear_events": 6,
+        "num_reappearing_objects": 3,
+        "decay_slope_per_100f": -0.24003292339418292,
+        "decay_slope_per_100_evalf": -0.24003292339418292,
+        "absent_fp_rate_0p1pct": 0.0,
+        "JF_by_age": {
+          "1-25": 0.8653307850797204,
+          "26-50": 0.7794229669036505,
+          "51-100": 0.7246039782463335,
+          "101-200": 0.9611089412912611,
+          "201-inf": null
+        },
+        "JF_by_age_num_objects": {
+          "1-25": 61,
+          "26-50": 61,
+          "51-100": 35,
+          "101-200": 1,
+          "201-inf": 0
+        }
+      },
+      "merged": {
+        "n_objects": 61,
+        "n_scored_frames": 3923,
+        "J": 0.7621586705585982,
+        "F": 0.8241233487936003,
+        "J_and_F": 0.7931410096760992,
+        "reapp_J": 0.447638263325626,
+        "reapp_n": 74,
+        "reapp_J_at_5": 0.3044663861081413,
+        "reapp_at_5_n": 30,
+        "absent_FP": 0.25925925925925924,
+        "absent_n": 54,
+        "flicker": 0.06895200760897978,
+        "flicker_gt": 0.06260240300542418,
+        "flicker_pairs": 811,
+        "decay_frame_buckets": {
+          "1_30": {
+            "n_frames": 1830,
+            "J": 0.8133482719892426,
+            "F": 0.8803064179219156,
+            "J_and_F": 0.8468273449555791
+          },
+          "31_100": {
+            "n_frames": 2090,
+            "J": 0.7333372316982905,
+            "F": 0.7872807694228761,
+            "J_and_F": 0.7603090005605831
+          },
+          "101_plus": {
+            "n_frames": 3,
+            "J": 0.9392656264987197,
+            "F": 0.9829522560838023,
+            "J_and_F": 0.9611089412912609
+          }
+        },
+        "decay_time_buckets_s": {
+          "0_5s": {
+            "n_frames": 3923,
+            "J": 0.7708182383046743,
+            "F": 0.8308249833441672,
+            "J_and_F": 0.8008216108244208
+          },
+          "5_15s": {
+            "n_frames": 0,
+            "J": null,
+            "F": null,
+            "J_and_F": null
+          },
+          "15_60s": {
+            "n_frames": 0,
+            "J": null,
+            "F": null,
+            "J_and_F": null
+          },
+          "60s_plus": {
+            "n_frames": 0,
+            "J": null,
+            "F": null,
+            "J_and_F": null
+          }
+        },
+        "JF_reappear@1": 0.21261991822063997,
+        "JF_reappear@5": 0.34590697434259216,
+        "JF_reappear@10": 0.36030593499722946,
+        "num_reappear_events": 6,
+        "num_reappearing_objects": 3,
+        "decay_slope_per_100f": -0.21778737443033722,
+        "decay_slope_per_100_evalf": -0.21778737443033722,
+        "absent_fp_rate_0p1pct": 0.0,
+        "JF_by_age": {
+          "1-25": 0.855885179381451,
+          "26-50": 0.7846776154757658,
+          "51-100": 0.7271471697170889,
+          "101-200": 0.9611089412912611,
+          "201-inf": null
+        },
+        "JF_by_age_num_objects": {
+          "1-25": 61,
+          "26-50": 61,
+          "51-100": 35,
+          "101-200": 1,
+          "201-inf": 0
+        }
+      },
+      "primary_protocol_view": "merged"
+    },
+    "lvos_v2": {
+      "n_videos": 140,
+      "n_objects": 239,
+      "independent": {
+        "n_objects": 239,
+        "n_scored_frames": 102593,
+        "J": 0.5877865640695605,
+        "F": 0.6570154741501956,
+        "J_and_F": 0.6224010191098781,
+        "reapp_J": 0.516667233788234,
+        "reapp_n": 38444,
+        "reapp_J_at_5": 0.3427632825587186,
+        "reapp_at_5_n": 3090,
+        "absent_FP": 0.40750256937307294,
+        "absent_n": 7784,
+        "flicker": 0.14119971302836018,
+        "flicker_gt": 0.04863403868898723,
+        "flicker_pairs": 13858,
+        "decay_frame_buckets": {
+          "1_30": {
+            "n_frames": 7156,
+            "J": 0.789897753147237,
+            "F": 0.8742305952138041,
+            "J_and_F": 0.8320641741805206
+          },
+          "31_100": {
+            "n_frames": 16660,
+            "J": 0.6622167871080886,
+            "F": 0.7392333479628839,
+            "J_and_F": 0.7007250675354861
+          },
+          "101_plus": {
+            "n_frames": 78777,
+            "J": 0.5098926938616146,
+            "F": 0.5918837247515798,
+            "J_and_F": 0.5508882093065972
+          }
+        },
+        "decay_time_buckets_s": {
+          "0_5s": {
+            "n_frames": 7156,
+            "J": 0.789897753147237,
+            "F": 0.8742305952138041,
+            "J_and_F": 0.8320641741805206
+          },
+          "5_15s": {
+            "n_frames": 14280,
+            "J": 0.6682547633702012,
+            "F": 0.7462159664672556,
+            "J_and_F": 0.7072353649187284
+          },
+          "15_60s": {
+            "n_frames": 48151,
+            "J": 0.53175786933414,
+            "F": 0.6062518172575045,
+            "J_and_F": 0.5690048432958223
+          },
+          "60s_plus": {
+            "n_frames": 33006,
+            "J": 0.48636603133740897,
+            "F": 0.5785268286947325,
+            "J_and_F": 0.5324464300160707
+          }
+        },
+        "JF_reappear@1": 0.2829390511951357,
+        "JF_reappear@5": 0.3861047856047476,
+        "JF_reappear@10": 0.43467531011301747,
+        "num_reappear_events": 696,
+        "num_reappearing_objects": 132,
+        "decay_slope_per_100f": -0.011316448548817047,
+        "decay_slope_per_100_evalf": -0.011316448548817047,
+        "absent_fp_rate_0p1pct": 0.2196813977389517,
+        "JF_by_age": {
+          "1-25": 0.8461903390137696,
+          "26-50": 0.7407563033965251,
+          "51-100": 0.6866049034968409,
+          "101-200": 0.6075188630198353,
+          "201-inf": 0.5584079753141512
+        },
+        "JF_by_age_num_objects": {
+          "1-25": 239,
+          "26-50": 238,
+          "51-100": 238,
+          "101-200": 238,
+          "201-inf": 217
+        }
+      },
+      "merged": {
+        "n_objects": 239,
+        "n_scored_frames": 102593,
+        "J": 0.5845086851094924,
+        "F": 0.6561399540149017,
+        "J_and_F": 0.620324319562197,
+        "reapp_J": 0.5122476517480695,
+        "reapp_n": 38444,
+        "reapp_J_at_5": 0.33958058835984767,
+        "reapp_at_5_n": 3090,
+        "absent_FP": 0.39015930113052416,
+        "absent_n": 7784,
+        "flicker": 0.1403907928298848,
+        "flicker_gt": 0.04863403868898723,
+        "flicker_pairs": 13858,
+        "decay_frame_buckets": {
+          "1_30": {
+            "n_frames": 7156,
+            "J": 0.790704291302379,
+            "F": 0.8759805865862662,
+            "J_and_F": 0.8333424389443226
+          },
+          "31_100": {
+            "n_frames": 16660,
+            "J": 0.6610758863373919,
+            "F": 0.7396962708713233,
+            "J_and_F": 0.7003860786043576
+          },
+          "101_plus": {
+            "n_frames": 78777,
+            "J": 0.5040892331986386,
+            "F": 0.5884880814628637,
+            "J_and_F": 0.5462886573307512
+          }
+        },
+        "decay_time_buckets_s": {
+          "0_5s": {
+            "n_frames": 7156,
+            "J": 0.790704291302379,
+            "F": 0.8759805865862662,
+            "J_and_F": 0.8333424389443226
+          },
+          "5_15s": {
+            "n_frames": 14280,
+            "J": 0.6674746555990547,
+            "F": 0.7468476477280477,
+            "J_and_F": 0.7071611516635512
+          },
+          "15_60s": {
+            "n_frames": 48151,
+            "J": 0.5271565992487922,
+            "F": 0.6041767621681979,
+            "J_and_F": 0.5656666807084951
+          },
+          "60s_plus": {
+            "n_frames": 33006,
+            "J": 0.4789888595312066,
+            "F": 0.5734098582499798,
+            "J_and_F": 0.5261993588905932
+          }
+        },
+        "JF_reappear@1": 0.2818130000255158,
+        "JF_reappear@5": 0.3854001659729374,
+        "JF_reappear@10": 0.43393168367158336,
+        "num_reappear_events": 696,
+        "num_reappearing_objects": 132,
+        "decay_slope_per_100f": -0.011809652024775776,
+        "decay_slope_per_100_evalf": -0.011809652024775776,
+        "absent_fp_rate_0p1pct": 0.1894912641315519,
+        "JF_by_age": {
+          "1-25": 0.8470728038125751,
+          "26-50": 0.7415474547029363,
+          "51-100": 0.686060334556602,
+          "101-200": 0.6053291596038173,
+          "201-inf": 0.554314693770761
+        },
+        "JF_by_age_num_objects": {
+          "1-25": 239,
+          "26-50": 238,
+          "51-100": 238,
+          "101-200": 238,
+          "201-inf": 217
+        }
+      },
+      "primary_protocol_view": "merged"
+    },
+    "sav": {
+      "n_videos": 155,
+      "n_objects": 293,
+      "independent": {
+        "n_objects": 293,
+        "n_scored_frames": 31674,
+        "J": 0.5918881998346938,
+        "F": 0.6765308517381692,
+        "J_and_F": 0.6342095257864315,
+        "reapp_J": 0.4610764670463723,
+        "reapp_n": 12298,
+        "reapp_J_at_5": 0.3621956348300525,
+        "reapp_at_5_n": 2693,
+        "absent_FP": 0.26960899086864903,
+        "absent_n": 8542,
+        "flicker": 0.12161894914602081,
+        "flicker_gt": 0.05798759374029941,
+        "flicker_pairs": 1895,
+        "decay_frame_buckets": {
+          "1_30": {
+            "n_frames": 8753,
+            "J": 0.6956320292129611,
+            "F": 0.8024747212122412,
+            "J_and_F": 0.7490533752126011
+          },
+          "31_100": {
+            "n_frames": 17203,
+            "J": 0.558848573809583,
+            "F": 0.6360211872630142,
+            "J_and_F": 0.5974348805362986
+          },
+          "101_plus": {
+            "n_frames": 5718,
+            "J": 0.5648842243806225,
+            "F": 0.6232639631735846,
+            "J_and_F": 0.5940740937771035
+          }
+        },
+        "decay_time_buckets_s": {
+          "0_5s": {
+            "n_frames": 8753,
+            "J": 0.6956320292129611,
+            "F": 0.8024747212122412,
+            "J_and_F": 0.7490533752126011
+          },
+          "5_15s": {
+            "n_frames": 15446,
+            "J": 0.5578320400986831,
+            "F": 0.636494118064629,
+            "J_and_F": 0.5971630790816561
+          },
+          "15_60s": {
+            "n_frames": 7475,
+            "J": 0.5655660627278118,
+            "F": 0.6252853081318969,
+            "J_and_F": 0.5954256854298543
+          },
+          "60s_plus": {
+            "n_frames": 0,
+            "J": null,
+            "F": null,
+            "J_and_F": null
+          }
+        },
+        "JF_reappear@1": 0.28467508764020044,
+        "JF_reappear@5": 0.4603989740157873,
+        "JF_reappear@10": 0.49977192777763935,
+        "num_reappear_events": 719,
+        "num_reappearing_objects": 251,
+        "decay_slope_per_100f": -0.12947768674261279,
+        "decay_slope_per_100_evalf": -0.12947768674261279,
+        "absent_fp_rate_0p1pct": 0.1162491219854835,
+        "JF_by_age": {
+          "1-25": 0.7597652144549625,
+          "26-50": 0.6316808789020898,
+          "51-100": 0.5746758063536719,
+          "101-200": 0.5840662458890601,
+          "201-inf": 0.6902843532500738
+        },
+        "JF_by_age_num_objects": {
+          "1-25": 293,
+          "26-50": 291,
+          "51-100": 277,
+          "101-200": 170,
+          "201-inf": 2
+        }
+      },
+      "merged": null,
+      "primary_protocol_view": "independent"
+    }
+  }
+}
