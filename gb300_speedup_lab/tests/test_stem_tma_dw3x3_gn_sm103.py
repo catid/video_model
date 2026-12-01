@@ -46,14 +46,19 @@ def test_reference_matches_upstream_fallback_cpu() -> None:
 
 
 def test_fp64_gradcheck_cpu() -> None:
-    torch.manual_seed(1)
-    x = torch.randn(2, 8, 5, 4, dtype=torch.float64, requires_grad=True)
-    dw = torch.randn(8, 1, 3, 3, dtype=torch.float64, requires_grad=True)
-    gw = torch.randn(8, dtype=torch.float64, requires_grad=True)
-    gb = torch.randn(8, dtype=torch.float64, requires_grad=True)
-    assert torch.autograd.gradcheck(
-        lambda a, b, c, d: sdw.stem_dw3x3_gn(a, b, c, d, num_groups=4), (x, dw, gw, gb), eps=1e-6, atol=1e-6
-    )
+    prev_thr = torch.get_num_threads()
+    torch.set_num_threads(min(prev_thr, 2))
+    try:
+        torch.manual_seed(1)
+        x = torch.randn(2, 8, 5, 4, dtype=torch.float64, requires_grad=True)
+        dw = torch.randn(8, 1, 3, 3, dtype=torch.float64, requires_grad=True)
+        gw = torch.randn(8, dtype=torch.float64, requires_grad=True)
+        gb = torch.randn(8, dtype=torch.float64, requires_grad=True)
+        assert torch.autograd.gradcheck(
+            lambda a, b, c, d: sdw.stem_dw3x3_gn(a, b, c, d, num_groups=4), (x, dw, gw, gb), eps=1e-6, atol=1e-6
+        )
+    finally:
+        torch.set_num_threads(prev_thr)
 
 
 def test_input_validation_cpu() -> None:
@@ -406,3 +411,369 @@ def test_unpatch_identity_checked_and_mode_validation_cpu() -> None:
         with pytest.raises(ValueError):
             sdw.stem_dw3x3_gn(x, w, None, None, num_groups=g)
         assert not sdw.can_use_stem_dw3x3_gn(x, w, g)
+    with pytest.raises(ValueError):
+        sdw.patch_stem_dw3x3_gn(ConvNeXtBlock2D(16), fast_pw_wide="bad")  # type: ignore[arg-type]
+
+
+def test_pw_mlp_resid_wide_cpu_parity_gradcheck_opcheck_and_faketensor() -> None:
+    """#1564: `stem_pw_mlp_resid_wide` CPU parity across layouts/dtypes/partial grads, FP64 gradcheck, opcheck, FakeTensor."""
+    import second_opt.vos.fused_gn_gelu as fgn
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    torch.manual_seed(17)
+    # 1. All 4 (h_cl, x_cl) x (w1_cl, w2_cl) x approximate combinations vs upstream `_fallback_convnext_pw_mlp_resid`.
+    for approx in ("none", "tanh"):
+        for h_cl in (False, True):
+            for x_cl in (False, True):
+                for w_cl in (False, True):
+                    h = torch.randn(2, 128, 3, 5)
+                    x = torch.randn(2, 128, 3, 5)
+                    w1 = torch.randn(256, 128, 1, 1) * 0.1
+                    w2 = torch.randn(128, 256, 1, 1) * 0.1
+                    if h_cl:
+                        h = h.to(memory_format=torch.channels_last)
+                    if x_cl:
+                        x = x.to(memory_format=torch.channels_last)
+                    if w_cl:
+                        w1 = w1.to(memory_format=torch.channels_last)
+                        w2 = w2.to(memory_format=torch.channels_last)
+                    dy = torch.randn_like(x)
+                    dup = lambda t: torch.empty_strided(t.shape, t.stride(), dtype=t.dtype).copy_(t).requires_grad_(True)  # noqa: E731
+                    h_r, x_r, w1_r, w2_r = (dup(t) for t in (h, x, w1, w2))
+                    h_g, x_g, w1_g, w2_g = (dup(t) for t in (h, x, w1, w2))
+                    assert sdw._is_strict_channels_last(w1_g) == w_cl
+                    yr = fgn._fallback_convnext_pw_mlp_resid(h_r, x_r, w1_r, w2_r, approx)
+                    yg = sdw.stem_pw_mlp_resid_wide(h_g, x_g, w1_g, w2_g, gelu_approximate=approx)
+                    assert yg.dtype == yr.dtype and yg.stride() == yr.stride()
+                    torch.testing.assert_close(yg, yr, rtol=1e-5, atol=1e-5)
+                    yr.backward(dy)
+                    yg.backward(dy)
+                    for t_in, gr, gg in (
+                        (h_g, h_r.grad, h_g.grad),
+                        (x_g, x_r.grad, x_g.grad),
+                        (w1_g, w1_r.grad, w1_g.grad),
+                        (w2_g, w2_r.grad, w2_g.grad),
+                    ):
+                        assert gr is not None and gg is not None
+                        assert gg.dtype == t_in.dtype and gg.stride() == t_in.stride()
+                        torch.testing.assert_close(gg, gr, rtol=1e-5, atol=1e-5)
+
+    # 2. Mixed dtypes (BF16 h + FP32 x & weights) + partial requires_grad subsets (including x-only -> 0 bwd op calls).
+    for reqs in ((False, True, False, False), (True, False, False, False), (False, False, True, False), (False, False, False, True), (True, True, False, True)):
+        h = torch.randn(2, 16, 2, 3, dtype=torch.bfloat16).to(memory_format=torch.channels_last).requires_grad_(reqs[0])
+        x = torch.randn(2, 16, 2, 3, dtype=torch.float32).to(memory_format=torch.channels_last).requires_grad_(reqs[1])
+        w1 = (torch.randn(32, 16, 1, 1, dtype=torch.float32) * 0.1).requires_grad_(reqs[2])
+        w2 = (torch.randn(16, 32, 1, 1, dtype=torch.float32) * 0.1).requires_grad_(reqs[3])
+        y = sdw.stem_pw_mlp_resid_wide(h, x, w1, w2)
+        assert y.dtype == torch.bfloat16
+        y.float().sum().backward()
+        for t, rq in zip((h, x, w1, w2), reqs):
+            if rq:
+                assert t.grad is not None and t.grad.dtype == t.dtype and t.grad.shape == t.shape
+            else:
+                assert t.grad is None
+
+    # 3. FP64 numerical gradcheck + `torch.library.opcheck` on CPU.
+    prev_thr = torch.get_num_threads()
+    torch.set_num_threads(min(prev_thr, 2))
+    try:
+        hd = torch.randn(2, 8, 2, 2, dtype=torch.float64, requires_grad=True)
+        xd = torch.randn(2, 8, 2, 2, dtype=torch.float64, requires_grad=True)
+        w1d = (torch.randn(16, 8, 1, 1, dtype=torch.float64) * 0.2).requires_grad_(True)
+        w2d = (torch.randn(8, 16, 1, 1, dtype=torch.float64) * 0.2).requires_grad_(True)
+        assert torch.autograd.gradcheck(lambda a, b, c, d: sdw.stem_pw_mlp_resid_wide(a, b, c, d, gelu_approximate="none"), (hd, xd, w1d, w2d))
+        assert torch.autograd.gradcheck(lambda a, b, c, d: sdw.stem_pw_mlp_resid_wide(a, b, c, d, gelu_approximate="tanh"), (hd, xd, w1d, w2d))
+        torch.library.opcheck(
+            sdw._pw_wide_fwd_op,
+            (hd, xd, w1d, w2d, sdw._PW_GELU_EXACT, sdw._PW_DTYPE_TO_CODE[torch.float64], False),
+            test_utils=("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic"),
+        )
+    finally:
+        torch.set_num_threads(prev_thr)
+
+    # 4. Degenerate & empty shapes (incl. H=W=1, C=1, N=0, H=0): exact FakeTensor stride parity & validation errors.
+    for shape in ((0, 128, 4, 4), (2, 128, 0, 4), (1, 128, 1, 1), (2, 128, 1, 1), (2, 1, 4, 4)):
+        N, C, H, W = shape
+        for cl in (False, True):
+            mf = torch.channels_last if cl else torch.contiguous_format
+            hr = torch.empty(shape, memory_format=mf).zero_().requires_grad_(True)
+            xr = torch.empty(shape, memory_format=mf).zero_().requires_grad_(True)
+            w1r = torch.empty((2 * C, C, 1, 1), memory_format=mf).zero_().requires_grad_(True)
+            w2r = torch.empty((C, 2 * C, 1, 1), memory_format=mf).zero_().requires_grad_(True)
+            yr = sdw.stem_pw_mlp_resid_wide(hr, xr, w1r, w2r)
+            yr.sum().backward()
+            with FakeTensorMode():
+                hf = torch.empty(shape, memory_format=mf, requires_grad=True)
+                xf = torch.empty(shape, memory_format=mf, requires_grad=True)
+                w1f = torch.empty((2 * C, C, 1, 1), memory_format=mf, requires_grad=True)
+                w2f = torch.empty((C, 2 * C, 1, 1), memory_format=mf, requires_grad=True)
+                yf = sdw.stem_pw_mlp_resid_wide(hf, xf, w1f, w2f)
+                yf.sum().backward()
+                assert yf.shape == yr.shape and yf.stride() == yr.stride()
+                assert hf.grad.stride() == hr.grad.stride() and w1f.grad.stride() == w1r.grad.stride()
+
+    # 5. Shape / dtype / approximate / op-boundary validation errors.
+    h0 = torch.randn(1, 16, 4, 4)
+    w1_0 = torch.randn(32, 16, 1, 1)
+    w2_0 = torch.randn(16, 32, 1, 1)
+    z0 = torch.randn(16, 32)
+    with pytest.raises(ValueError):
+        sdw.stem_pw_mlp_resid_wide(h0, torch.randn(1, 16, 4, 5), w1_0, w2_0)
+    with pytest.raises(ValueError):
+        sdw.stem_pw_mlp_resid_wide(h0, h0, torch.randn(32, 16, 3, 3), w2_0)
+    with pytest.raises(ValueError):
+        sdw.stem_pw_mlp_resid_wide(h0, h0, w1_0, w2_0, gelu_approximate="bad")
+    with pytest.raises(ValueError):
+        sdw.stem_pw_mlp_resid_wide(h0.long(), h0.long(), w1_0.long(), w2_0.long())
+    with pytest.raises(ValueError):
+        sdw._pw_wide_fwd_op(h0, h0, w1_0, w2_0, 99, 0, False)
+    with pytest.raises(ValueError):
+        sdw._pw_wide_fwd_op(h0, h0, w1_0, w2_0, 1, 99, False)
+    with pytest.raises(ValueError):
+        sdw._pw_wide_bwd_op(h0, h0, z0, z0, w1_0, w2_0, 99, 0, True, True, True, 0, 0, 0, False, False, False)
+    with pytest.raises(ValueError):
+        sdw._pw_wide_bwd_op(h0, h0, z0, z0, w1_0, w2_0, 1, 99, True, True, True, 0, 0, 0, False, False, False)
+    assert not sdw.can_use_stem_pw_mlp_resid_wide(h0, h0, w1_0, w2_0, "bad")
+    assert not sdw.can_use_stem_pw_mlp_resid_wide(h0.long(), h0.long(), w1_0.long(), w2_0.long(), "none")
+
+    # 6. `torch.compile(fullgraph=True, dynamic=True)` with `mark_dynamic` on batch dim (#1579 [P1-1] SymInt safety).
+    w1_dyn = (torch.randn(32, 16, 1, 1) * 0.1).to(memory_format=torch.channels_last).requires_grad_(True)
+    w2_dyn = (torch.randn(16, 32, 1, 1) * 0.1).to(memory_format=torch.channels_last).requires_grad_(True)
+    cfn_dyn = torch.compile(
+        lambda a, b, c, d: sdw.stem_pw_mlp_resid_wide(a, b, c, d),
+        backend="aot_eager",
+        fullgraph=True,
+        dynamic=True,
+    )
+    for n_b in (2, 5):
+        hd_b = torch.randn(n_b, 16, 4, 6).to(memory_format=torch.channels_last).requires_grad_(True)
+        xd_b = torch.randn(n_b, 16, 4, 6).to(memory_format=torch.channels_last).requires_grad_(True)
+        torch._dynamo.mark_dynamic(hd_b, 0)
+        torch._dynamo.mark_dynamic(xd_b, 0)
+        yd_b = cfn_dyn(hd_b, xd_b, w1_dyn, w2_dyn)
+        yd_b.sum().backward()
+        assert yd_b.shape == (n_b, 16, 4, 6) and hd_b.grad is not None and hd_b.grad.shape == (n_b, 16, 4, 6)
+
+    # 7. #1600 [P1-1], [P1-2], [P2-3]: zero eager `aten.zeros` bwd materialization, `mark_non_differentiable(z2, a2)`,
+    #    x-only `requires_grad` in-place `h` mutation safety, empty NCHW `x` + CL `dy` stride, and `AutocastCPU` parity.
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    for op in (
+        torch.ops.gb300_stem_dw.dw3x3_gn_fwd.default,
+        torch.ops.gb300_stem_dw.dw3x3_gn_bwd.default,
+        torch.ops.gb300_stem_dw.pw_mlp_resid_wide_fwd.default,
+        torch.ops.gb300_stem_dw.pw_mlp_resid_wide_bwd.default,
+    ):
+        assert op.has_kernel_for_dispatch_key("AutocastCUDA")
+        assert op.has_kernel_for_dispatch_key("AutocastCPU")
+
+    zeros_calls: list[Any] = []
+
+    class _ZeroSpy(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+            if "zeros" in str(func):
+                zeros_calls.append((str(func), args))
+            return func(*args, **(kwargs or {}))
+
+    hz = torch.randn(2, 16, 4, 4, requires_grad=True)
+    xz = torch.randn(2, 16, 4, 4, requires_grad=True)
+    w1z = (torch.randn(32, 16, 1, 1) * 0.1).requires_grad_(True)
+    w2z = (torch.randn(16, 32, 1, 1) * 0.1).requires_grad_(True)
+    yz_raw, z2_raw, a2_raw = sdw._pw_wide_fwd_op(hz, xz, w1z, w2z, sdw._PW_GELU_EXACT, 0, False)
+    assert yz_raw.requires_grad and not z2_raw.requires_grad and not a2_raw.requires_grad
+    with _ZeroSpy():
+        yz = sdw.stem_pw_mlp_resid_wide(hz, xz, w1z, w2z)
+        yz.sum().backward()
+    assert not zeros_calls, zeros_calls
+
+    h_mut = torch.randn(2, 16, 4, 4, requires_grad=False)
+    x_only = torch.randn(2, 16, 4, 4, requires_grad=True)
+    y_xonly = sdw.stem_pw_mlp_resid_wide(h_mut, x_only, w1z.detach(), w2z.detach())
+    h_mut.add_(1.0)
+    y_xonly.sum().backward()
+    assert x_only.grad is not None and x_only.grad.shape == x_only.shape
+
+    h_emp = torch.empty((2, 128, 0, 4), memory_format=torch.channels_last).requires_grad_(True)
+    x_emp = torch.empty((2, 128, 0, 4), memory_format=torch.contiguous_format).requires_grad_(True)
+    w1_emp = torch.zeros((256, 128, 1, 1), requires_grad=True)
+    w2_emp = torch.zeros((128, 256, 1, 1), requires_grad=True)
+    y_emp = sdw.stem_pw_mlp_resid_wide(h_emp, x_emp, w1_emp, w2_emp)
+    dy_emp_cl = torch.empty((2, 128, 0, 4), memory_format=torch.channels_last)
+    y_emp.backward(dy_emp_cl)
+    assert x_emp.grad is not None and x_emp.grad.stride() == x_emp.stride()
+
+    def _cpu_ac_fn(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
+        y = sdw.stem_pw_mlp_resid_wide(a, b, c, d)
+        return y.float().sum() + (1000.0 if y.dtype == torch.float32 else 0.0)
+
+    comp_cpu_ac = torch.compile(_cpu_ac_fn, backend="aot_eager", fullgraph=True)
+    for ac_dt in (torch.bfloat16, torch.float16):
+        for h_dt in (torch.float32, torch.bfloat16, torch.float16, torch.float64):
+            ha = torch.randn(2, 8, 2, 2, dtype=h_dt, requires_grad=True)
+            xa = torch.randn(2, 8, 2, 2, dtype=torch.float32, requires_grad=True)
+            w1a = (torch.randn(16, 8, 1, 1, dtype=h_dt) * 0.1).requires_grad_(True)
+            w2a = (torch.randn(8, 16, 1, 1, dtype=h_dt) * 0.1).requires_grad_(True)
+            with torch.amp.autocast("cpu", dtype=ac_dt):
+                y_up = fgn._fallback_convnext_pw_mlp_resid(ha.detach(), xa.detach(), w1a.detach(), w2a.detach(), "none")
+                y_got = sdw.stem_pw_mlp_resid_wide(ha, xa, w1a, w2a)
+                s_eag = _cpu_ac_fn(ha.detach(), xa.detach(), w1a.detach(), w2a.detach())
+                s_cmp = comp_cpu_ac(ha.detach(), xa.detach(), w1a.detach(), w2a.detach())
+            assert y_got.dtype == y_up.dtype, (ac_dt, h_dt, y_got.dtype, y_up.dtype)
+            torch.testing.assert_close(y_got.float(), y_up.float(), rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(s_cmp, s_eag, rtol=1e-5, atol=1e-5)
+            y_got.float().sum().backward()
+            assert ha.grad is not None and ha.grad.dtype == h_dt and xa.grad is not None and xa.grad.dtype == torch.float32
+
+
+@NEED_CUDA
+def test_pw_mlp_resid_wide_cuda_opcheck_compile_and_cnx103_composition(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1564/#1600: CUDA BF16+FP16 autocast parity, opcheck, fullgraph compile, and bidirectional `cnx103` composition."""
+    import importlib.util
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    import second_opt.vos.fused_gn_gelu as fgn
+    from second_opt.vos.models import HighResBoundaryStem
+
+    torch.manual_seed(29)
+    # 1. CUDA opcheck + AutocastCUDA parity (BF16 & FP16 + FP32 master weights, channels_last 1x1 weights).
+    for ac_dt in (torch.bfloat16, torch.float16):
+        hc = torch.randn(2, 128, 8, 8, device="cuda", dtype=ac_dt).to(memory_format=torch.channels_last).requires_grad_(True)
+        xc = torch.randn(2, 128, 8, 8, device="cuda", dtype=ac_dt).to(memory_format=torch.channels_last).requires_grad_(True)
+        w1c = (torch.randn(256, 128, 1, 1, device="cuda", dtype=torch.float32) * 0.1).to(memory_format=torch.channels_last).requires_grad_(True)
+        w2c = (torch.randn(128, 256, 1, 1, device="cuda", dtype=torch.float32) * 0.1).to(memory_format=torch.channels_last).requires_grad_(True)
+        if ac_dt == torch.bfloat16:
+            torch.library.opcheck(
+                sdw._pw_wide_fwd_op,
+                (hc, xc, w1c, w2c, sdw._PW_GELU_EXACT, sdw._PW_DTYPE_TO_CODE[torch.bfloat16], True),
+                test_utils=("test_schema", "test_autograd_registration", "test_faketensor"),
+            )
+        dy = torch.randn_like(hc)
+        h64, x64, w1_64, w2_64 = (t.detach().double().requires_grad_(True) for t in (hc, xc, w1c, w2c))
+        y64 = x64 + torch.nn.functional.conv2d(torch.nn.functional.gelu(torch.nn.functional.conv2d(h64, w1_64)), w2_64)
+        y64.backward(dy.double())
+        with torch.amp.autocast("cuda", dtype=ac_dt):
+            yc = sdw.stem_pw_mlp_resid_wide(hc, xc, w1c, w2c)
+        assert yc.dtype == ac_dt and sdw._is_strict_channels_last(yc)
+        yc.backward(dy)
+        assert w1c.grad is not None and w1c.grad.dtype == torch.float32 and sdw._is_strict_channels_last(w1c.grad)
+        assert w2c.grad is not None and w2c.grad.dtype == torch.float32 and sdw._is_strict_channels_last(w2c.grad)
+        torch.testing.assert_close(yc.double(), y64, rtol=2e-2, atol=2e-2)
+        for got, ref in ((hc.grad.double(), h64.grad), (xc.grad.double(), x64.grad), (w1c.grad.double(), w1_64.grad), (w2c.grad.double(), w2_64.grad)):
+            rel = (got - ref).norm() / ref.norm().clamp_min(1e-12)
+            assert rel.item() < 1e-2
+        if ac_dt == torch.bfloat16:
+            hc_bf16, xc_bf16, w1c_bf16, w2c_bf16, yc_bf16 = hc, xc, w1c, w2c, yc
+
+    # 2. `torch.compile(fullgraph=True)` keeps `gb300_stem_dw.pw_mlp_resid_wide_fwd` opaque (not split into mm+add).
+    seen_ops: list[str] = []
+
+    def backend(gm: torch.fx.GraphModule, example_inputs: list[torch.Tensor]):
+        seen_ops.extend(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
+        return gm.forward
+
+    comp_fn = torch.compile(
+        lambda a, b, c, d: sdw.stem_pw_mlp_resid_wide(a, b, c, d), backend=backend, fullgraph=True, dynamic=True
+    )
+    hc_d, xc_d = hc_bf16.detach(), xc_bf16.detach()
+    torch._dynamo.mark_dynamic(hc_d, 0)
+    torch._dynamo.mark_dynamic(xc_d, 0)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        y_comp = comp_fn(hc_d, xc_d, w1c_bf16.detach(), w2c_bf16.detach())
+    assert any("pw_mlp_resid_wide_fwd" in op for op in seen_ops), seen_ops
+    assert torch.equal(y_comp, yc_bf16.detach())
+
+    # 3. Bidirectional composition & unpatch with `fgn.fused_convnext_pw_mlp_resid` (`C<=64`) + `stem_pw_mlp_resid_wide` (`C>64`).
+    #    Tests BOTH a deterministic `fgn.fused_convnext_pw_mlp_resid` wrapper AND real `convnext_pw_mlp_resid_sm103` when present.
+    orig_fgn_pw = fgn.fused_convnext_pw_mlp_resid
+    calls: dict[str, list[int]] = {"c64_hook": [], "wide_pw": []}
+    real_wide = sdw.stem_pw_mlp_resid_wide
+
+    def spy_wide(h, x, w1, w2, *, gelu_approximate="none"):
+        calls["wide_pw"].append(int(h.shape[1]))
+        return real_wide(h, x, w1, w2, gelu_approximate=gelu_approximate)
+
+    monkeypatch.setattr(sdw, "stem_pw_mlp_resid_wide", spy_wide)
+
+    def install_c64_hook() -> None:
+        prev = fgn.fused_convnext_pw_mlp_resid
+
+        def wrapped(h, x, w1, w2, *, gelu_approximate="none"):
+            calls["c64_hook"].append(int(h.shape[1]))
+            return prev(h, x, w1, w2, gelu_approximate=gelu_approximate)
+
+        wrapped._prev = prev  # type: ignore[attr-defined]
+        fgn.fused_convnext_pw_mlp_resid = wrapped  # type: ignore[assignment]
+
+    def uninstall_c64_hook() -> None:
+        fgn.fused_convnext_pw_mlp_resid = fgn.fused_convnext_pw_mlp_resid._prev  # type: ignore[attr-defined]
+
+    frames = torch.randn(1, 2, 3, 64, 64, device="cuda", dtype=torch.bfloat16)
+    pm = torch.zeros(1, 1, 64, 64, device="cuda", dtype=torch.bfloat16)
+    for stem_first in (True, False):
+        for unpatch_stem_first in (True, False):
+            calls["c64_hook"].clear()
+            calls["wide_pw"].clear()
+            stem = HighResBoundaryStem(c2=64, c4=128).cuda()
+            stem._channels_last_input = True
+            for m in stem.modules():
+                if isinstance(m, torch.nn.Conv2d) and m.weight.ndim == 4:
+                    m.weight.data = m.weight.data.to(memory_format=torch.channels_last)
+            if stem_first:
+                sdw.patch_stem_dw3x3_gn(stem)
+                install_c64_hook()
+            else:
+                install_c64_hook()
+                sdw.patch_stem_dw3x3_gn(stem)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                f2, f4 = stem(frames, pm)
+            (f2.sum() + f4.sum()).backward()
+            assert calls["c64_hook"] == [64], calls
+            assert calls["wide_pw"] == [128], calls
+            if unpatch_stem_first:
+                assert sdw.unpatch_stem_dw3x3_gn(stem) == 2
+                uninstall_c64_hook()
+            else:
+                uninstall_c64_hook()
+                assert sdw.unpatch_stem_dw3x3_gn(stem) == 2
+            assert fgn.fused_convnext_pw_mlp_resid is orig_fgn_pw
+
+    # Also test real `convnext_pw_mlp_resid_sm103` in BOTH patch orders, asserting `gb300_cnx103.pw_mlp_resid_fwd` on C=64.
+    if importlib.util.find_spec("gb300_speedup_lab.loss_corr.convnext_pw_mlp_resid_sm103") is not None:
+        from gb300_speedup_lab.loss_corr.convnext_pw_mlp_resid_sm103 import (
+            patch_convnext_pw_mlp_resid_sm103,
+            unpatch_convnext_pw_mlp_resid_sm103,
+        )
+
+        dispatched: list[tuple[str, int]] = []
+
+        class _OpSpy(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+                fn_s = str(func)
+                if "gb300_cnx103.pw_mlp_resid_fwd" in fn_s or "gb300_stem_dw.pw_mlp_resid_wide_fwd" in fn_s:
+                    dispatched.append((fn_s, int(args[0].shape[1])))
+                return func(*args, **(kwargs or {}))
+
+        for stem_first in (True, False):
+            try:
+                calls["wide_pw"].clear()
+                dispatched.clear()
+                stem = HighResBoundaryStem(c2=64, c4=128).cuda()
+                stem._channels_last_input = True
+                for m in stem.modules():
+                    if isinstance(m, torch.nn.Conv2d) and m.weight.ndim == 4:
+                        m.weight.data = m.weight.data.to(memory_format=torch.channels_last)
+                if stem_first:
+                    sdw.patch_stem_dw3x3_gn(stem)
+                    patch_convnext_pw_mlp_resid_sm103(include_gen9=False)
+                else:
+                    patch_convnext_pw_mlp_resid_sm103(include_gen9=False)
+                    sdw.patch_stem_dw3x3_gn(stem)
+                with _OpSpy(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    f2, f4 = stem(frames, pm)
+                (f2.sum() + f4.sum()).backward()
+                assert calls["wide_pw"] == [128]
+                assert any("gb300_cnx103.pw_mlp_resid_fwd" in n and c == 64 for n, c in dispatched), dispatched
+                assert any("gb300_stem_dw.pw_mlp_resid_wide_fwd" in n and c == 128 for n, c in dispatched), dispatched
+                assert sdw.unpatch_stem_dw3x3_gn(stem) == 2
+            finally:
+                unpatch_convnext_pw_mlp_resid_sm103()

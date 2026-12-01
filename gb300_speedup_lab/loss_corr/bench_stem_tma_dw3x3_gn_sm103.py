@@ -93,7 +93,7 @@ def bench_op(N: int, C: int, H: int, W: int, iters: int, warm: int) -> dict[str,
     return out
 
 
-def bench_block(N: int, C: int, H: int, W: int, iters: int, warm: int) -> dict[str, float]:
+def bench_block(N: int, C: int, H: int, W: int, iters: int, warm: int, *, compiled: bool = False) -> dict[str, float]:
     """Full `ConvNeXtBlock2D` fwd+bwd: upstream native vs `patch_stem_dw3x3_gn` (+ Gen 9 shim for C=64)."""
     from second_opt.vos.models import ConvNeXtBlock2D
 
@@ -101,20 +101,34 @@ def bench_block(N: int, C: int, H: int, W: int, iters: int, warm: int) -> dict[s
     from gb300_speedup_lab.loss_corr.stem_tma_dw3x3_gn_sm103 import patch_stem_dw3x3_gn
 
     base = ConvNeXtBlock2D(C, expand=2).cuda().to(memory_format=torch.channels_last)
-    variants: dict[str, torch.nn.Module] = {"upstream": base}
+    for m in base.modules():
+        if isinstance(m, torch.nn.Conv2d) and m.weight.ndim == 4:
+            m.weight.data = m.weight.data.to(memory_format=torch.channels_last)
+    variants: dict[str, torch.nn.Module] = {"upstream": copy.deepcopy(base)}
     for mode in ("auto", "d3", "cudnn", "exact"):
         v = copy.deepcopy(base)
         patch_stem_dw3x3_gn(v, mode=mode)
         variants[mode] = v
+    v_nopw = copy.deepcopy(base)
+    patch_stem_dw3x3_gn(v_nopw, mode="cudnn", fast_pw_wide=False)
+    variants["cudnn_nopw"] = v_nopw
     if C == 64:
         g9 = copy.deepcopy(base)
         patch_gen9_decoder_2tap_ic2_fast(g9, patch_fpn_bilinear=False, patch_devos=False, patch_ic2=False, patch_sobel_up2x=False)
         variants["g9_shim"] = g9
+    if compiled:
+        from second_opt.vos.regional_compile import configure_dynamo_for_regional_compile
+
+        configure_dynamo_for_regional_compile()
+        for m in variants.values():
+            m.compile(mode="default", dynamic=False, fullgraph=True)
     x = torch.randn(N, C, H, W, device="cuda", dtype=torch.bfloat16).to(memory_format=torch.channels_last).requires_grad_(True)
     dy = torch.randn(N, C, H, W, device="cuda", dtype=torch.bfloat16).to(memory_format=torch.channels_last)
     out: dict[str, float] = {}
     for tag, m in variants.items():
         def fb(m: torch.nn.Module = m) -> None:
+            m.zero_grad(set_to_none=True)
+            x.grad = None
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 y = m(x)
             y.backward(dy)
@@ -131,41 +145,53 @@ def main() -> None:
     ap.add_argument("--warm", type=int, default=5)
     ap.add_argument("--mbs", type=str, default="4,8")
     ap.add_argument("--no-block", action="store_true")
+    ap.add_argument("--no-op", action="store_true")
+    ap.add_argument("--compiled", action="store_true")
     args = ap.parse_args()
-    res: dict[str, Any] = {"device": torch.cuda.get_device_name(), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    res: dict[str, Any] = {"device": torch.cuda.get_device_name(), "time": time.strftime("%Y-%m-%d %H:%M:%S"), "compiled": bool(args.compiled)}
     for mbs in [int(v) for v in args.mbs.split(",")]:
         N = mbs * 8
         tot: dict[str, float] = {}
+        tot_wide: dict[str, float] = {}
         for name, C, H, W, cnt in WALNUT_SHAPES:
-            r = bench_op(N, C, H, W, args.iters, args.warm)
+            r: dict[str, Any] = {} if args.no_op else bench_op(N, C, H, W, args.iters, args.warm)
             if not args.no_block:
-                r.update(bench_block(N, C, H, W, args.iters, args.warm))
+                r.update(bench_block(N, C, H, W, args.iters, args.warm, compiled=bool(args.compiled)))
             r["count"] = cnt
             res[f"mbs{mbs}/{name}"] = r
             for k, v in r.items():
                 if k.endswith("_ms"):
                     tot[k] = tot.get(k, 0.0) + v * cnt
-            print(
-                f"mbs={mbs} {name:44s} op upstream/exact fwd {r['upstream_fwd_ms']:.3f}/{r['exact_fwd_ms']:.3f} ms | "
+                    if C > 64:
+                        tot_wide[k] = tot_wide.get(k, 0.0) + v * cnt
+            op_str = (
+                "" if args.no_op else
+                f" op upstream/exact fwd {r['upstream_fwd_ms']:.3f}/{r['exact_fwd_ms']:.3f} ms | "
                 f"fwd+bwd {r['upstream_fwdbwd_ms']:.3f}/{r['exact_fwdbwd_ms']:.3f} ms | "
                 f"peak {r['upstream_peak_mib']:.0f}/{r['exact_peak_mib']:.0f} MiB"
+            )
+            print(
+                f"mbs={mbs} {name:44s}{op_str}"
                 + ("" if args.no_block else " | block wall " + " ".join(f"{k[6:-10]}={v:.3f}" for k, v in r.items() if k.startswith("block_") and k.endswith("_fwdbwd_ms"))
                    + " | block GPU " + " ".join(f"{k[6:-7]}={v:.3f}" for k, v in r.items() if k.startswith("block_") and k.endswith("_gpu_ms"))),
                 flush=True,
             )
             torch.cuda.empty_cache()
         res[f"mbs{mbs}/TOTAL_weighted"] = tot
+        res[f"mbs{mbs}/TOTAL_wide_Cgt64"] = tot_wide
         if not args.no_block:
+            pw_wide_delta = tot_wide.get("block_cudnn_nopw_gpu_ms", 0.0) - tot_wide.get("block_auto_gpu_ms", 0.0)
             print(
                 f"mbs={mbs} TOTAL blocks (x count): upstream {tot['block_upstream_fwdbwd_ms']:.3f} | "
                 f"auto {tot['block_auto_fwdbwd_ms']:.3f} (saved {tot['block_upstream_fwdbwd_ms'] - tot['block_auto_fwdbwd_ms']:.3f} ms/step) | "
-                f"cudnn {tot['block_cudnn_fwdbwd_ms']:.3f} | exact {tot['block_exact_fwdbwd_ms']:.3f}",
+                f"cudnn_nopw {tot['block_cudnn_nopw_fwdbwd_ms']:.3f} | cudnn {tot['block_cudnn_fwdbwd_ms']:.3f} | exact {tot['block_exact_fwdbwd_ms']:.3f}",
                 flush=True,
             )
             print(
                 f"mbs={mbs} TOTAL blocks GPU-kernel ms (x count): upstream {tot['block_upstream_gpu_ms']:.3f} | "
-                f"auto {tot['block_auto_gpu_ms']:.3f} (saved {tot['block_upstream_gpu_ms'] - tot['block_auto_gpu_ms']:.3f} ms/step) | "
-                f"d3 {tot['block_d3_gpu_ms']:.3f} | cudnn {tot['block_cudnn_gpu_ms']:.3f} | exact {tot['block_exact_gpu_ms']:.3f}",
+                f"auto {tot['block_auto_gpu_ms']:.3f} (saved {tot['block_upstream_gpu_ms'] - tot['block_auto_gpu_ms']:.3f} ms/step; "
+                f"pw_wide C>64 delta {pw_wide_delta:.3f} ms/step) | "
+                f"d3 {tot['block_d3_gpu_ms']:.3f} | cudnn_nopw {tot['block_cudnn_nopw_gpu_ms']:.3f} | exact {tot['block_exact_gpu_ms']:.3f}",
                 flush=True,
             )
     if args.out:
