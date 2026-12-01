@@ -14,6 +14,7 @@ and `docs/gen9_sub95ms_8gpu_roadmap.md` (`G9-K1` + `G9-K3`) as a zero-math-chang
 
 from __future__ import annotations
 
+import inspect
 import math
 import types
 from typing import Any
@@ -358,6 +359,7 @@ if _HAS_TRITON:
         OUT_E5M2: tl.constexpr,
         NEED_ROW: tl.constexpr,
         NEED_COL: tl.constexpr,
+        ROUND_FP32: tl.constexpr = True,
     ):
         """High-occupancy single-load `32×128` Dual-Axis MXFP8 quantizer w/ `uint32` `SWIZZLE_32_4_4` row scales."""
         pid_r32 = tl.program_id(0).to(tl.int64)
@@ -395,7 +397,10 @@ if _HAS_TRITON:
         m_in = r_in_m[:, None] & c_m[None, :]
         m_out = r_out_m[:, None] & c_m[None, :]
 
-        x_f32 = tl.load(x_ptr + r_offs[:, None] * C64 + c_offs[None, :], mask=m_in, other=0.0).to(tl.float32)
+        x_raw = tl.load(x_ptr + r_offs[:, None] * C64 + c_offs[None, :], mask=m_in, other=0.0)
+        # mirror upstream bb0530a [ASTRA-P1-9]: FP32 inputs are rounded to BF16 in-register (ZeRO-1 owner == peer
+        # parity) before the E8M0/E4M3 quantization -> keeps gen9 bit-exact vs `_mxfp8_quant_swizzled_kernel`
+        x_f32 = (x_raw.to(tl.bfloat16) if (ROUND_FP32 and x_raw.dtype == tl.float32) else x_raw).to(tl.float32)
 
         if NEED_ROW:
             x_r3d = tl.reshape(x_f32, (32, 4, 32))
@@ -494,7 +499,10 @@ if _HAS_TRITON:
         m_out = r_out_m[:, None] & c_m[None, :]
 
         src_ptr = x0_ptr if pid_z == 0 else x1_ptr
-        x_f32 = tl.load(src_ptr + r_offs[:, None] * C64 + c_offs[None, :], mask=m_in, other=0.0).to(tl.float32)
+        x_raw = tl.load(src_ptr + r_offs[:, None] * C64 + c_offs[None, :], mask=m_in, other=0.0)
+        # mirror upstream bb0530a [ASTRA-P1-9]: FP32 inputs are rounded to BF16 in-register (ZeRO-1 owner == peer
+        # parity) before the E8M0/E4M3 quantization -> keeps gen9 bit-exact vs `_mxfp8_quant_swizzled_kernel`
+        x_f32 = (x_raw.to(tl.bfloat16) if x_raw.dtype == tl.float32 else x_raw).to(tl.float32)
 
         if PACK_AXIS == 0:
             dst_tr = pid_z * nr64 + tr
@@ -835,6 +843,11 @@ def _swizzle_32_4_4_torch(scales_u8: torch.Tensor) -> torch.Tensor:
     return sw.view(r_full, c_full).view(torch.float8_e8m0fnu)
 
 
+def _gen9_round_fp32_to_bf16(x: torch.Tensor) -> torch.Tensor:
+    """FP32 inputs are rounded to BF16 before MXFP8 quantization (upstream ``_mxfp8_quant_swizzled_v2``)."""
+    return x.to(torch.bfloat16).float() if x.dtype == torch.float32 else x.float()
+
+
 def _quantize_mxfp8_axis_pytorch(
     x_2d: torch.Tensor,
     *,
@@ -859,7 +872,10 @@ def _impl_gen9_mxfp8_quant_u32(
     out_is_e5m2: bool,
     need_row: bool,
     need_col: bool,
+    round_fp32: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``round_fp32``: True mirrors upstream ``_mxfp8_quant_swizzled_kernel`` (bb0530a FP32->BF16 in-register, the
+    weight / FP8Linear quantizer); False mirrors raw activation quantizers (``fp8_fused`` pooled K/V, #1270-3)."""
     if x.ndim != 2:
         raise ValueError(f"Expected 2D [R, C] tensor, got {tuple(x.shape)}")
     target_dtype = _resolve_cuda_compute_dtype(x)
@@ -915,12 +931,14 @@ def _impl_gen9_mxfp8_quant_u32(
             "OUT_E5M2": bool(out_is_e5m2),
             "NEED_ROW": bool(need_row),
             "NEED_COL": bool(need_col),
+            "ROUND_FP32": bool(round_fp32),
             "num_warps": 4,
         }
         ck_key = (
             "mxfp8_u32_32",
             dev.index,
             xc.dtype,
+            bool(round_fp32),
             bool(out_is_e5m2),
             bool(need_row),
             bool(need_col),
@@ -940,8 +958,9 @@ def _impl_gen9_mxfp8_quant_u32(
             s_col_u8.view(torch.float8_e8m0fnu) if need_col else _gen9_empty_sentinel(dev, torch.float8_e8m0fnu),
         )
 
-    # Pure PyTorch reference fallback
-    x_pad = F.pad(xc.float(), (0, 0, 0, R_pad - R)) if R_pad != R else xc.float()
+    # Pure PyTorch reference fallback (FP32 -> BF16 rounding mirrors upstream bb0530a [ASTRA-P1-9], like the kernel)
+    xr = _gen9_round_fp32_to_bf16(xc) if round_fp32 else xc.float()
+    x_pad = F.pad(xr, (0, 0, 0, R_pad - R)) if R_pad != R else xr
     if need_row:
         q_row, s_row = _quantize_mxfp8_axis_pytorch(x_pad, out_is_e5m2=out_is_e5m2)
     else:
@@ -968,7 +987,9 @@ def _impl_gen9_mxfp8_quant_packed2_u32(
     pa = int(pack_axis)
     if pa not in (0, 1):
         raise ValueError(f"pack_axis must be 0 or 1, got {pa}")
-    target_dtype = _resolve_cuda_compute_dtype(x0)
+    # promote mixed input dtypes (an FP16 x0 must not truncate an FP32 x1 before the FP32->BF16 rounding, #1270 P2)
+    target_dtype = (_resolve_cuda_compute_dtype(x0) if (x0.is_cuda and torch.is_autocast_enabled("cuda"))
+                    else torch.promote_types(x0.dtype, x1.dtype))
     c0 = (x0.to(dtype=target_dtype) if x0.dtype != target_dtype else x0).contiguous()
     c1 = (x1.to(dtype=target_dtype) if x1.dtype != target_dtype else x1).contiguous()
     R, C = c0.shape
@@ -1056,8 +1077,8 @@ def _impl_gen9_mxfp8_quant_packed2_u32(
             s_col_u8.view(torch.float8_e8m0fnu) if need_col else _gen9_empty_sentinel(dev, torch.float8_e8m0fnu),
         )
 
-    # Pure PyTorch reference fallback
-    x_cat = torch.cat([c0.float(), c1.float()], dim=pa)
+    # Pure PyTorch reference fallback (FP32 -> BF16 rounding mirrors upstream bb0530a [ASTRA-P1-9], like the kernel)
+    x_cat = torch.cat([_gen9_round_fp32_to_bf16(c0), _gen9_round_fp32_to_bf16(c1)], dim=pa)
     if pa == 1 and R_pad != R:
         x_cat = F.pad(x_cat, (0, 0, 0, R_pad - R))
     if need_row:
@@ -1266,13 +1287,13 @@ def _impl_gen9_split3_bf16(src: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
 
 @torch.library.custom_op("gb300_lab::gen9_mxfp8_quant_u32_v1", mutates_args=())
 def _gen9_mxfp8_quant_u32_v1(
-    x: torch.Tensor, out_is_e5m2: bool, need_row: bool, need_col: bool
+    x: torch.Tensor, out_is_e5m2: bool, need_row: bool, need_col: bool, round_fp32: bool = True
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _impl_gen9_mxfp8_quant_u32(x, out_is_e5m2, need_row, need_col)
+    return _impl_gen9_mxfp8_quant_u32(x, out_is_e5m2, need_row, need_col, round_fp32)
 
 
 @_gen9_mxfp8_quant_u32_v1.register_fake
-def _(x: torch.Tensor, out_is_e5m2: bool, need_row: bool, need_col: bool):
+def _(x: torch.Tensor, out_is_e5m2: bool, need_row: bool, need_col: bool, round_fp32: bool = True):
     R, C = x.shape
     R_pad = _pad_up(R, 32)
     nr = _ceil_div(R_pad, 128)
@@ -1391,11 +1412,11 @@ def _(src: torch.Tensor):
 _GEN9_AUTOCAST_LIB = torch.library.Library("gb300_lab", "IMPL")
 
 
-def _ac_gen9_mxfp8_quant_u32(x, out_is_e5m2, need_row, need_col):
+def _ac_gen9_mxfp8_quant_u32(x, out_is_e5m2, need_row, need_col, round_fp32=True):
     dt = torch.get_autocast_dtype("cuda")
     xc = _cast_cuda_autocast_fp(x, dt)
     with torch.amp.autocast("cuda", enabled=False):
-        return _gen9_mxfp8_quant_u32_v1(xc, out_is_e5m2, need_row, need_col)
+        return _gen9_mxfp8_quant_u32_v1(xc, out_is_e5m2, need_row, need_col, round_fp32)
 
 
 def _ac_gen9_mxfp8_quant_packed2_u32(x0, x1, pack_axis, out_is_e5m2, need_row, need_col):
@@ -1442,11 +1463,12 @@ _GEN9_AUTOCAST_LIB.impl("gen9_split3_bf16_v1", _ac_gen9_split3_bf16, "AutocastCU
 
 
 def _exec_gen9_mxfp8_quant_u32(
-    x: torch.Tensor, out_is_e5m2: bool = False, need_row: bool = True, need_col: bool = True
+    x: torch.Tensor, out_is_e5m2: bool = False, need_row: bool = True, need_col: bool = True,
+    round_fp32: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     if _use_eager_fastpath(x):
-        return _impl_gen9_mxfp8_quant_u32(x, out_is_e5m2, need_row, need_col)
-    return _gen9_mxfp8_quant_u32_v1(x, out_is_e5m2, need_row, need_col)
+        return _impl_gen9_mxfp8_quant_u32(x, out_is_e5m2, need_row, need_col, round_fp32)
+    return _gen9_mxfp8_quant_u32_v1(x, out_is_e5m2, need_row, need_col, round_fp32)
 
 
 def _exec_gen9_mxfp8_quant_packed2_u32(
@@ -1542,6 +1564,7 @@ def _gen9_exec_nvfp4_mlp_single_load_delayed(
     need_row: bool,
     need_col: bool,
     force_exact_amax: bool,
+    use_sr_col: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Zero-custom_op-overhead eager launcher for `second_opt.vos.nvfp4_mlp`'s single-load delayed kernel (`B1`)."""
     s_idx = int(site_idx)
@@ -1585,14 +1608,22 @@ def _gen9_exec_nvfp4_mlp_single_load_delayed(
 
         q64_mat = _so_nv4m.get_rht64_block_diag_bf16(dev) if use_rht else xc
         use_ptx = _so_nv4m._is_blackwell_cuda(dev)
-        nw = 8 if fm == 2 else 4
+        # bb0530a launch guard (#1276): non-RHT keeps the full 128x128 tile live -> 8 warps (0 spills)
+        nw = 8 if (fm == 2 or not use_rht) else 4
         q_row_u16 = q_row_u8.view(torch.uint16) if need_row else q_col_u8.view(torch.uint16)
         s_row_u32 = s_row_u8.view(-1).view(torch.uint32) if need_row else s_col_u8.view(-1).view(torch.uint32)
         q_col_u16 = q_col_u8.view(torch.uint16) if need_col else q_row_u16
         s_col_u32 = s_col_u8.view(-1).view(torch.uint32) if need_col else s_row_u32
 
-        eff_seed = _so_nv4m._next_sr_seed() if (use_sr and auto_sr) else int(sr_seed)
-        eff_seed_i = (int(eff_seed) & 0x7FFFFFFF) if use_sr else 0
+        # exact upstream `_launch_single_load_cuda` parity (#1308 P2): SR_COL / seed draw / occupancy follow
+        # `use_sr_col` itself (the kernel ignores SR_COL when NEED_COL=False), keeping the global seed counter aligned
+        sr_col_on = bool(use_sr_col)
+        any_sr = bool(use_sr) or sr_col_on
+        if sr_col_on and not _gen9_kernel_has_arg(_so_nv4m._nvfp4_single_load_128x128_kernel, "SR_COL"):
+            raise RuntimeError("installed second_opt NVFP4 single-load kernel has no SR_COL support")
+        # seed policy mirrors upstream `_nvfp4_single_load_delayed_v1` (bb0530a): drawn iff any SR and auto_sr
+        eff_seed = _so_nv4m._next_sr_seed() if (any_sr and auto_sr) else int(sr_seed)
+        eff_seed_i = (int(eff_seed) & 0x7FFFFFFF) if any_sr else 0
         amax_slot = amax_ring[s_idx, 4:5]
         next_slot = amax_ring[s_idx, 5:6]
         r_args = (
@@ -1624,6 +1655,8 @@ def _gen9_exec_nvfp4_mlp_single_load_delayed(
             "TRACK_NEXT_AMAX": True,
             "IS_DELAYED": True,
             "num_warps": nw,
+            **({"SR_COL": True} if sr_col_on else {}),
+            **_gen9_occupancy_kw(nw, any_sr),
         }
         # Note: amax_slot & next_slot are 4-byte slices (not necessarily 16B aligned); pass 16B alignment check
         # directly on xc/dac/outputs/q64_mat via dedicated cache key using exact pointer-mod-16 tag on slots!
@@ -1644,7 +1677,7 @@ def _gen9_exec_nvfp4_mlp_single_load_delayed(
             _gen9_int_spec_tag(C),
             _gen9_int_spec_tag(num_c_atoms),
             _gen9_int_spec_tag(num_r_atoms),
-            _gen9_int_spec_tag(eff_seed_i),
+            sr_col_on,  # sr_seed is do_not_specialize upstream -> no per-seed specialization tag (#1269 P2)
         )
         other_aligned = all(
             (a.numel() == 0) or ((a.data_ptr() & 15) == 0)
@@ -1674,8 +1707,41 @@ def _gen9_exec_nvfp4_mlp_single_load_delayed(
     return _so_nv4m._nvfp4_single_load_delayed_v1(
         x, da, amax_ring, s_idx, float(headroom), int(fuse_mode),
         bool(use_rht), bool(use_sr), bool(auto_sr), int(sr_seed),
-        bool(need_row), bool(need_col), bool(force_exact_amax),
+        bool(need_row), bool(need_col), bool(force_exact_amax), **_gen9_sr_col_kw(use_sr_col),
     )
+
+
+def _gen9_kernel_has_arg(kernel: Any, name: str) -> bool:
+    return name in (getattr(kernel, "arg_names", ()) or ())
+
+
+def _gen9_fwd_col_sr(use_bwd_sr: bool) -> bool:
+    """Mirror upstream ``bb0530a`` CroissAttn Gap #1: SR on the forward-saved (backward-consumed) column operands
+    whenever ``use_bwd_sr`` (``_fwd_col_sr``; honours ``set_nvfp4_fwd_col_sr`` / env).  Older upstream -> False."""
+    f = getattr(_so_nv4m, "_fwd_col_sr", None)
+    return bool(f(bool(use_bwd_sr))) if callable(f) else False
+
+
+def _gen9_sr_col_kw(sr_col: bool) -> dict[str, Any]:
+    """``use_sr_col`` kwarg for upstream quantizers -- passed only when on (older upstream lacks the parameter)."""
+    return {"use_sr_col": True} if sr_col else {}
+
+
+def _gen9_occupancy_kw(num_warps: int, any_sr: bool) -> dict[str, Any]:
+    f = getattr(_so_nv4m, "_rtn_occupancy_kw", None)
+    return dict(f(int(num_warps), bool(any_sr))) if callable(f) else {}
+
+
+def _gen9_s2_sr_tail(sr_col_on: bool) -> tuple[tuple[int, ...], dict[str, Any]]:
+    """Runtime ``sr_seed`` tail + ``SR_COL`` constexpr for upstream's stage-2 ``_rmsnorm_nvfp4_single_load_128x128``
+    (``bb0530a`` added both).  Seed drawn exactly like upstream (``_next_sr_seed() & 0x7FFFFFFF`` iff SR col)."""
+    k = getattr(_so_nv4m, "_rmsnorm_nvfp4_single_load_128x128_kernel", None)
+    if not _gen9_kernel_has_arg(k, "sr_seed"):
+        if sr_col_on:
+            raise RuntimeError("installed second_opt stage-2 NVFP4 kernel has no sr_seed / SR_COL support")
+        return (), {}
+    seed = (_so_nv4m._next_sr_seed() & 0x7FFFFFFF) if sr_col_on else 0
+    return (seed,), ({"SR_COL": True} if sr_col_on else {})
 
 
 def _gen9_exec_nvfp4_mlp_rmsnorm_w6(
@@ -1689,6 +1755,7 @@ def _gen9_exec_nvfp4_mlp_rmsnorm_w6(
     use_rht: bool,
     need_row: bool,
     need_col: bool,
+    use_sr_col: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Zero-custom_op-overhead eager launcher for `second_opt.vos.nvfp4_mlp`'s 2-stage `Add+RMSNorm->NVFP4` (`B1`)."""
     if _use_eager_fastpath(x) and x.ndim == 2 and (x.shape[1] % 64 == 0) and 0 < x.shape[1] <= 4096 and x.shape[0] > 0 and (need_row or need_col):
@@ -1746,20 +1813,26 @@ def _gen9_exec_nvfp4_mlp_rmsnorm_w6(
         q_col_u16 = q_col_u8.view(torch.uint16) if need_col else q_row_u16
         s_col_u32 = s_col_u8.view(-1).view(torch.uint32) if need_col else s_row_u32
 
+        s2_seed_tail, s2_sr_kw = _gen9_s2_sr_tail(bool(use_sr_col) and bool(need_col))
+        s2_nw = 8 if not use_rht else 4  # #1276: non-RHT stage-2 spills 644-784 B at 4 warps, 0 B at 8
         s2_args = (
             x_sum_buf, rstd_buf, wc, q64_mat, s_global_row, s_global_col,
             q_row_u16, s_row_u32, q_col_u16, s_col_u32,
             R, R_pad, D, num_c_atoms, num_r_atoms,
-        )
+        ) + s2_seed_tail
         s2_kw = {
             "USE_RHT": bool(use_rht),
             "USE_PTX": use_ptx,
             "NEED_ROW": bool(need_row),
             "NEED_COL": bool(need_col),
-            "num_warps": 4,
+            "num_warps": s2_nw,
+            **s2_sr_kw,
+            **_gen9_occupancy_kw(s2_nw, bool(s2_sr_kw)),
         }
         s2_key = (
             "nv4m_rn_s2",
+            bool(s2_sr_kw),
+            s2_nw,
             dev.index,
             xc.dtype,
             wc.dtype,
@@ -1790,7 +1863,7 @@ def _gen9_exec_nvfp4_mlp_rmsnorm_w6(
     return _so_nv4m._fused_rmsnorm_nvfp4_w6_v1(
         x, residual, weight, float(eps),
         bool(has_residual), bool(store_x_sum), bool(store_rstd),
-        bool(use_rht), bool(need_row), bool(need_col),
+        bool(use_rht), bool(need_row), bool(need_col), **_gen9_sr_col_kw(use_sr_col),
     )
 
 
@@ -1803,6 +1876,7 @@ def _gen9_exec_nvfp4_rmsnorm_stage2_from_xsum(
     use_rht: bool,
     need_row: bool,
     need_col: bool,
+    use_sr_col: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run Stage-2 `128×128` `tcgen05` Q64-RHT NVFP4 quant directly from pre-computed `(x_sum, rstd, s_global)`."""
     R, D = x_sum.shape
@@ -1832,20 +1906,26 @@ def _gen9_exec_nvfp4_rmsnorm_stage2_from_xsum(
         s_row_u32 = s_row_u8.view(-1).view(torch.uint32) if need_row else s_col_u8.view(-1).view(torch.uint32)
         q_col_u16 = q_col_u8.view(torch.uint16) if need_col else q_row_u16
         s_col_u32 = s_col_u8.view(-1).view(torch.uint32) if need_col else s_row_u32
+        s2_seed_tail, s2_sr_kw = _gen9_s2_sr_tail(bool(use_sr_col) and bool(need_col))
+        s2_nw = 8 if not use_rht else 4  # #1276: non-RHT stage-2 spills 644-784 B at 4 warps, 0 B at 8
         s2_args = (
             x_sum, rstd, wc, q64_mat, s_global_row, s_global_col,
             q_row_u16, s_row_u32, q_col_u16, s_col_u32,
             R, R_pad, D, num_c_atoms, num_r_atoms,
-        )
+        ) + s2_seed_tail
         s2_kw = {
             "USE_RHT": bool(use_rht),
             "USE_PTX": use_ptx,
             "NEED_ROW": bool(need_row),
             "NEED_COL": bool(need_col),
-            "num_warps": 4,
+            "num_warps": s2_nw,
+            **s2_sr_kw,
+            **_gen9_occupancy_kw(s2_nw, bool(s2_sr_kw)),
         }
         s2_key = (
             "nv4m_rn_s2",
+            bool(s2_sr_kw),
+            s2_nw,
             dev.index,
             x_sum.dtype,
             wc.dtype,
@@ -1871,14 +1951,16 @@ def _gen9_exec_nvfp4_rmsnorm_stage2_from_xsum(
 
     # Fallback via PyTorch / custom_op reference
     hf = x_sum.float() * rstd.float().unsqueeze(-1) * weight.float().unsqueeze(0)
+    sr_col_fb = bool(use_sr_col) and bool(need_col)
+    seed_fb = (_so_nv4m._next_sr_seed() & 0x7FFFFFFF) if sr_col_fb else 0
     qr, sr, qc, sc, _, _ = _so_nv4m._nvfp4_single_load_pytorch_impl(
-        hf.to(dtype=x_sum.dtype), hf.to(dtype=x_sum.dtype), 0, bool(use_rht), False, 0,
-        bool(need_row), bool(need_col), s_global_override=s_global_row,
+        hf.to(dtype=x_sum.dtype), hf.to(dtype=x_sum.dtype), 0, bool(use_rht), False, seed_fb,
+        bool(need_row), bool(need_col), s_global_override=s_global_row, **_gen9_sr_col_kw(sr_col_fb),
     )
     if need_col and use_rht:
         _, _, qc, sc, _, _ = _so_nv4m._nvfp4_single_load_pytorch_impl(
-            hf.to(dtype=x_sum.dtype), hf.to(dtype=x_sum.dtype), 0, bool(use_rht), False, 0,
-            False, True, s_global_override=s_global_col,
+            hf.to(dtype=x_sum.dtype), hf.to(dtype=x_sum.dtype), 0, bool(use_rht), False, seed_fb,
+            False, True, s_global_override=s_global_col, **_gen9_sr_col_kw(sr_col_fb),
         )
     return qr, sr, qc, sc
 
@@ -2073,18 +2155,21 @@ class _Gen9AddRMSNormNVFP4MLPFastFn(torch.autograd.Function):
                 assert amax_ring is not None
                 _gen9_exec_nvfp4_mlp_rotate_ring(amax_ring)
 
+            # bb0530a CroissAttn Gap #1 parity: SR on every forward-saved col operand iff `_fwd_col_sr(use_bwd_sr)`
+            sr_col = _gen9_fwd_col_sr(use_bwd_sr)
             x_sum, rstd, h2_row, sh2_row, h2_col_t, sh2_col, sh2_g_row, sh2_g_col = _gen9_exec_nvfp4_mlp_rmsnorm_w6(
                 x_2d, res_2d, nw, float(eps), True, True, need_norm_bwd, bool(use_rht), True, bool(need_dw1),
+                use_sr_col=sr_col,
             )
             if delayed:
                 assert amax_ring is not None
                 w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _gen9_exec_nvfp4_mlp_single_load_delayed(
                     w1, empty, amax_ring, _so_nv4m.SITE_W1, float(headrooms[_so_nv4m.SITE_W1]), 0,
-                    bool(use_rht), False, False, 0, True, need_norm_bwd, False,
+                    bool(use_rht), False, True, 0, True, need_norm_bwd, False, use_sr_col=sr_col,
                 )
             else:
-                w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _so_nv4m._nvfp4_quant_dual_v1(
-                    w1, empty, 0, bool(use_rht), False, 0, True, need_norm_bwd
+                w1_row, sw1_row, w1_col_t, sw1_col, sw1_g = _so_nv4m._nvfp4_quant_dual_auto_sr_v1(
+                    w1, empty, 0, bool(use_rht), False, True, need_norm_bwd, **_gen9_sr_col_kw(sr_col)
                 )
             h_pre_pad = _nvfp4_scaled_mm_v2(h2_row, sh2_row, sh2_g_row, w1_row.t(), sw1_row, sw1_g)
             del h2_row, sh2_row, sh2_g_row, w1_row, sw1_row
@@ -2094,18 +2179,18 @@ class _Gen9AddRMSNormNVFP4MLPFastFn(torch.autograd.Function):
                 assert amax_ring is not None
                 a_row, sa_row, a_col_t, sa_col, sa_g = _gen9_exec_nvfp4_mlp_single_load_delayed(
                     h_pre, empty, amax_ring, _so_nv4m.SITE_A, float(headrooms[_so_nv4m.SITE_A]), 1,
-                    bool(use_rht), False, False, 0, True, bool(need_dw2), False,
+                    bool(use_rht), False, True, 0, True, bool(need_dw2), False, use_sr_col=sr_col,
                 )
                 w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _gen9_exec_nvfp4_mlp_single_load_delayed(
                     w2, empty, amax_ring, _so_nv4m.SITE_W2, float(headrooms[_so_nv4m.SITE_W2]), 0,
-                    bool(use_rht), False, False, 0, True, need_dh, False,
+                    bool(use_rht), False, True, 0, True, need_dh, False, use_sr_col=sr_col,
                 )
             else:
-                a_row, sa_row, a_col_t, sa_col, sa_g = _so_nv4m._nvfp4_quant_dual_v1(
-                    h_pre, empty, 1, bool(use_rht), False, 0, True, bool(need_dw2)
+                a_row, sa_row, a_col_t, sa_col, sa_g = _so_nv4m._nvfp4_quant_dual_auto_sr_v1(
+                    h_pre, empty, 1, bool(use_rht), False, True, bool(need_dw2), **_gen9_sr_col_kw(sr_col)
                 )
-                w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _so_nv4m._nvfp4_quant_dual_v1(
-                    w2, empty, 0, bool(use_rht), False, 0, True, need_dh
+                w2_row, sw2_row, w2_col_t, sw2_col, sw2_g = _so_nv4m._nvfp4_quant_dual_auto_sr_v1(
+                    w2, empty, 0, bool(use_rht), False, True, need_dh, **_gen9_sr_col_kw(sr_col)
                 )
             mlp_out = _nvfp4_scaled_mm_v2(a_row, sa_row, sa_g, w2_row.t(), sw2_row, sw2_g)
             del a_row, sa_row, w2_row, sw2_row
@@ -2600,8 +2685,10 @@ class _Gen9Q1V2SharedQKVNVFP4Fn(torch.autograd.Function):
                 assert amax_ring is not None
                 _so_nv4q._exec_rotate_amax_ring(amax_ring, need_bwd)
 
+            sr_col = _gen9_fwd_col_sr(use_bwd_sr)  # bb0530a CroissAttn Gap #1 parity (forward col operands)
             x_sum_raw, y_out, rstd, h_row, sh_row, h_col_t, sh_col, sh_g_row, sh_g_col = _so_nv4q._exec_rmsnorm_nvfp4_quant(
                 x_2d, res_2d, norm_w, float(eps), has_res, bool(return_y), bool(use_rht), True, need_any_dw,
+                **_gen9_sr_col_kw(sr_col),
             )
             x_eff = x_sum_raw if has_res else x_2d
 
@@ -2617,22 +2704,22 @@ class _Gen9Q1V2SharedQKVNVFP4Fn(torch.autograd.Function):
                     packed_w = True
                     w_row_all, sw_row_all, wq_col_t, swq_col, swq_g = _so_nv4q._exec_nvfp4_batched3_delayed(
                         wq, wk, wv, amax_ring, _so_nv4q.QKV_SITE_WQKV, float(headrooms[_so_nv4q.QKV_SITE_WQKV]),
-                        0, bool(use_rht), False, False, 0, True, need_dh,
+                        0, bool(use_rht), False, True, 0, True, need_dh, **_gen9_sr_col_kw(sr_col),
                     )
                     swk_g = swv_g = swq_g
                     wk_col_t = swk_col = wv_col_t = swv_col = empty
                 else:
                     wq_row, swq_row, wq_col_t, swq_col, swq_g = _so_nv4q._exec_nvfp4_single_load_delayed(
                         wq, empty, amax_ring, _so_nv4q.QKV_SITE_WQ, float(headrooms[_so_nv4q.QKV_SITE_WQ]),
-                        bool(use_rht), False, False, 0, True, need_dh, False,
+                        bool(use_rht), False, True, 0, True, need_dh, False, **_gen9_sr_col_kw(sr_col),
                     )
                     wk_row, swk_row, wk_col_t, swk_col, swk_g = _so_nv4q._exec_nvfp4_single_load_delayed(
                         wk, empty, amax_ring, _so_nv4q.QKV_SITE_WK, float(headrooms[_so_nv4q.QKV_SITE_WK]),
-                        bool(use_rht), False, False, 0, True, need_dh, False,
+                        bool(use_rht), False, True, 0, True, need_dh, False, **_gen9_sr_col_kw(sr_col),
                     )
                     wv_row, swv_row, wv_col_t, swv_col, swv_g = _so_nv4q._exec_nvfp4_single_load_delayed(
                         wv, empty, amax_ring, _so_nv4q.QKV_SITE_WV, float(headrooms[_so_nv4q.QKV_SITE_WV]),
-                        bool(use_rht), False, False, 0, True, need_dh, False,
+                        bool(use_rht), False, True, 0, True, need_dh, False, **_gen9_sr_col_kw(sr_col),
                     )
                     if (
                         wq.shape == wk.shape == wv.shape
@@ -2644,13 +2731,13 @@ class _Gen9Q1V2SharedQKVNVFP4Fn(torch.autograd.Function):
                         seed_wqkv_on_bwd = True
             else:
                 wq_row, swq_row, wq_col_t, swq_col, swq_g = _so_nv4q._exec_nvfp4_single_load_dual(
-                    wq, empty, bool(use_rht), False, 0, True, need_dh
+                    wq, empty, bool(use_rht), False, 0, True, need_dh, **_gen9_sr_col_kw(sr_col)
                 )
                 wk_row, swk_row, wk_col_t, swk_col, swk_g = _so_nv4q._exec_nvfp4_single_load_dual(
-                    wk, empty, bool(use_rht), False, 0, True, need_dh
+                    wk, empty, bool(use_rht), False, 0, True, need_dh, **_gen9_sr_col_kw(sr_col)
                 )
                 wv_row, swv_row, wv_col_t, swv_col, swv_g = _so_nv4q._exec_nvfp4_single_load_dual(
-                    wv, empty, bool(use_rht), False, 0, True, need_dh
+                    wv, empty, bool(use_rht), False, 0, True, need_dh, **_gen9_sr_col_kw(sr_col)
                 )
 
             if packed_w and use_packed_fwd:
@@ -2831,12 +2918,16 @@ class _Gen9Q1V2AsymQNVFP4KVMXFP8Fn(torch.autograd.Function):
             x_eff = x_sum_raw if has_res else x_2d
 
             # 2. Full-res Q NVFP4 Stage-2 quant (from L2-hot x_eff + rstd + analytical s_global)
+            sr_col = _gen9_fwd_col_sr(use_bwd_sr)  # bb0530a CroissAttn Gap #1 parity (forward col operands)
             h_row, sh_row, h_col_t, sh_col = _gen9_exec_nvfp4_rmsnorm_stage2_from_xsum(
-                x_eff, rstd, norm_w, sh_g_row, sh_g_col, bool(use_rht), True, bool(need_dwq),
+                x_eff, rstd, norm_w, sh_g_row, sh_g_col, bool(use_rht), True, bool(need_dwq), use_sr_col=sr_col,
             )
 
             # 3. Coalesced `u32` MXFP8 quant on `46 MB` L2-hot `h_kv` (replaces `134 MB` uncoalesced re-read!)
-            hkv_row, shkv_row, hkv_col_t, shkv_col = _exec_gen9_mxfp8_quant_u32(h_kv, False, True, need_dw_kv)
+            # pooled K/V activation: upstream fp8_fused quantizes it raw (no FP32->BF16 rounding, #1270-3)
+            hkv_row, shkv_row, hkv_col_t, shkv_col = _exec_gen9_mxfp8_quant_u32(
+                h_kv, False, True, need_dw_kv, round_fp32=False
+            )
             del h_kv
 
             # 4. Quantize `wq` (NVFP4) and `[wk; wv]` (1-launch packed-2 `u32` MXFP8!)
@@ -2844,11 +2935,11 @@ class _Gen9Q1V2AsymQNVFP4KVMXFP8Fn(torch.autograd.Function):
                 assert amax_ring is not None
                 wq_row, swq_row, wq_col_t, swq_col, swq_g = _so_nv4q._exec_nvfp4_single_load_delayed(
                     wq, empty, amax_ring, _so_nv4q.QKV_SITE_WQ, float(headrooms[_so_nv4q.QKV_SITE_WQ]),
-                    bool(use_rht), False, False, 0, True, need_dh, False,
+                    bool(use_rht), False, True, 0, True, need_dh, False, **_gen9_sr_col_kw(sr_col),
                 )
             else:
                 wq_row, swq_row, wq_col_t, swq_col, swq_g = _so_nv4q._exec_nvfp4_single_load_dual(
-                    wq, empty, bool(use_rht), False, 0, True, need_dh
+                    wq, empty, bool(use_rht), False, 0, True, need_dh, **_gen9_sr_col_kw(sr_col)
                 )
 
             q = _nvfp4_scaled_mm_v2(h_row, sh_row, sh_g_row, wq_row.t(), swq_row, swq_g)
@@ -3362,6 +3453,20 @@ def _gen9_block_can_use_nvfp4_qkv(
     return _so_nv4q.can_use_nvfp4_qkv(blk, x_ref, M, require_qkv=require_qkv)
 
 
+def _gen9_upstream_gluon_mlp_selected(mlp: nn.Module) -> bool:
+    """True when the installed upstream fused NVFP4 MLP supports Gluon / FP8-h_pre and the block selects any of them
+    (same attribute defaults as upstream ``VOSHybridBlock._apply_norm2_mlp_pair``)."""
+    params = getattr(_so_nv4m, "_gen9_fused_mlp_sig_params", None)
+    if params is None:
+        params = frozenset(inspect.signature(_so_nv4m.fused_add_rmsnorm_nvfp4_relu2_mlp).parameters)
+        _so_nv4m._gen9_fused_mlp_sig_params = params  # type: ignore[attr-defined]
+    return bool(
+        ("use_gluon_bwd" in params and bool(getattr(mlp, "_nvfp4_use_gluon_bwd", True)))
+        or ("use_gluon_fwd" in params and bool(getattr(mlp, "_nvfp4_use_gluon_fwd", False)))
+        or ("save_hpre_fp8" in params and bool(getattr(mlp, "_nvfp4_save_hpre_fp8", False)))
+    )
+
+
 def _gen9_apply_norm2_mlp_pair(
     self: VOSHybridBlock,
     x_base: torch.Tensor,
@@ -3373,6 +3478,10 @@ def _gen9_apply_norm2_mlp_pair(
     if getattr(self, "_gen9_patch_nvfp4_mlp_fast", True) and _so_nv4m.can_use_fused_add_rmsnorm_nvfp4_mlp(
         self.norm2, self.mlp, x_base
     ):
+        if _gen9_upstream_gluon_mlp_selected(self.mlp):
+            # #1270-2: upstream bb0530a routes this block through its Gluon sm_103 fwd/bwd (or FP8 h_pre save) by
+            # policy (`_nvfp4_use_gluon_bwd` defaults True) -> never silently override walnut's selection
+            return getattr(self, "_orig_gen9_apply_norm2_mlp_pair")(x_base, mix_delta, dp)
         amax_ring = getattr(self.mlp, "_nvfp4_amax_ring", None)
         x_sum, mlp_out = gen9_add_rmsnorm_nvfp4_relu2_mlp(
             x_base,

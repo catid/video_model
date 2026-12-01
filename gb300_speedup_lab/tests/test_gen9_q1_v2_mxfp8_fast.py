@@ -281,6 +281,11 @@ def test_gen9_nvfp4_mlp_fast_launch_multistep_exact_parity_and_nograd_guard() ->
 
     ring_ref = so_nv4m.create_nvfp4_amax_ring("cuda")
     ring_g9 = so_nv4m.create_nvfp4_amax_ring("cuda")
+    # upstream bb0530a defaults the delayed backward to its Gluon sm_103 path (`use_gluon_bwd=True`, different GEMM
+    # accumulation order for h_pre/dh); gen9 mirrors the Triton path, so compare bit-exactly against that one
+    import inspect as _inspect
+    _ref_params = _inspect.signature(so_nv4m.fused_add_rmsnorm_nvfp4_relu2_mlp).parameters
+    _ref_triton_kw = {k: False for k in ("use_gluon_fwd", "use_gluon_bwd") if k in _ref_params}
 
     for step in range(3):
         x_a = x0.clone().requires_grad_(True)
@@ -298,7 +303,7 @@ def test_gen9_nvfp4_mlp_fast_launch_multistep_exact_parity_and_nograd_guard() ->
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             xs_a, out_a = so_nv4m.fused_add_rmsnorm_nvfp4_relu2_mlp(
-                x_a, r_a, nw_a, w1_a, w2_a, amax_ring=ring_ref, use_rht=True, use_bwd_sr=False
+                x_a, r_a, nw_a, w1_a, w2_a, amax_ring=ring_ref, use_rht=True, use_bwd_sr=False, **_ref_triton_kw
             )
             xs_b, out_b = g9.gen9_add_rmsnorm_nvfp4_relu2_mlp(
                 x_b, r_b, nw_b, w1_b, w2_b, amax_ring=ring_g9, use_rht=True, use_bwd_sr=False
@@ -735,3 +740,92 @@ def test_gen9_asym_pool_cpu_fallback_no_input_alias() -> None:
     )
     assert x_sum.data_ptr() != x.data_ptr()
     assert torch.equal(x_sum, x)
+
+
+# =============================================================================
+# bb0530a parity (#1269): FP32->BF16 MXFP8 rounding on the CPU fallback + forward col SR threading
+# =============================================================================
+
+
+@pytest.mark.parametrize("R,C", [(128, 128), (256, 256)])
+def test_gen9_mxfp8_cpu_fallback_rounds_fp32_like_upstream(R: int, C: int) -> None:
+    torch.manual_seed(1269 + R)
+    x = torch.randn(R, C, dtype=torch.float32)
+    qr, sr, qc, sc = g9._exec_gen9_mxfp8_quant_u32(x, False, True, True)
+    ref = so_nv4q._exec_mxfp8_quant_swizzled(x, False, True)
+    for got, exp in zip((qr, sr, qc, sc), ref):
+        assert torch.equal(got.view(torch.uint8), exp.view(torch.uint8))
+    x1 = torch.randn(R, C, dtype=torch.float32)
+    pr, ps, pc, pcs = g9._exec_gen9_mxfp8_quant_packed2_u32(x, x1, 0, False, True, True)
+    ref2 = so_nv4q._exec_mxfp8_quant_swizzled(torch.cat([x, x1], 0).contiguous(), False, True)
+    for got, exp in zip((pr, ps, pc, pcs), ref2):
+        assert torch.equal(got.view(torch.uint8), exp.view(torch.uint8))
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL, reason="Blackwell sm_100+ required")
+@pytest.mark.skipif(not hasattr(so_nv4m, "_fwd_col_sr"), reason="upstream without forward col SR")
+def test_gen9_nvfp4_mlp_threads_forward_col_sr_like_upstream(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1269 P1: with use_bwd_sr=True gen9 must SR the forward-saved col operands exactly when upstream does
+    (`_fwd_col_sr`) -- i.e. draw fresh SR seeds for them -- and stay RTN (no seeds) when it is off."""
+    torch.manual_seed(1270)
+    M, D, D_ff = 256, 256, 512
+    x0 = torch.randn(M, D, device="cuda", dtype=torch.bfloat16)
+    r0 = torch.randn(M, D, device="cuda", dtype=torch.bfloat16)
+    nw0 = torch.randn(D, device="cuda") * 0.2 + 1.0
+    w10 = torch.randn(D_ff, D, device="cuda") * 0.04
+    w20 = torch.randn(D, D_ff, device="cuda") * 0.04
+    calls = {"n": 0}
+    orig = so_nv4m._next_sr_seed
+
+    def counting() -> int:
+        calls["n"] += 1
+        return orig()
+
+    monkeypatch.setattr(so_nv4m, "_next_sr_seed", counting)
+
+    def fwd(use_bwd_sr: bool, ring: torch.Tensor) -> int:
+        calls["n"] = 0
+        ts = [t.clone().requires_grad_(True) for t in (x0, r0, nw0, w10, w20)]
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            xs, out = g9.gen9_add_rmsnorm_nvfp4_relu2_mlp(*ts, amax_ring=ring, use_rht=True, use_bwd_sr=use_bwd_sr)
+        assert torch.isfinite(out).all()
+        return calls["n"]
+
+    assert fwd(False, so_nv4m.create_nvfp4_amax_ring("cuda")) == 0
+    ring_on = so_nv4m.create_nvfp4_amax_ring("cuda")
+    expect_sr = bool(so_nv4m._fwd_col_sr(True))
+    n_on = fwd(True, ring_on)                   # cold (exact) step
+    n_on_delayed = fwd(True, ring_on)           # delayed step (fast single-load path)
+    if expect_sr:
+        assert n_on >= 3 and n_on_delayed >= 3, (n_on, n_on_delayed)  # rmsnorm col + w1/a/w2 col operands
+    else:
+        assert n_on == 0 and n_on_delayed == 0
+
+
+@pytest.mark.skipif(not HAS_BLACKWELL, reason="Blackwell sm_100+ required")
+@pytest.mark.parametrize("use_rht,use_bwd_sr", [(False, True), (False, False), (True, True)])
+def test_gen9_nvfp4_mlp_non_rht_and_sr_col_launches_zero_spills(use_rht: bool, use_bwd_sr: bool) -> None:
+    """#1276: non-RHT single-load / stage-2 launches use 8 warps and RTN 4-warp launches cap at 168 regs
+    (upstream `_rtn_occupancy_kw`) -> every gen9-launched specialization must have 0 spills."""
+    torch.manual_seed(1276 + int(use_rht) + 2 * int(use_bwd_sr))
+    M, D, D_ff = 256, 256, 512
+    ring = so_nv4m.create_nvfp4_amax_ring("cuda")
+    for _ in range(2):  # cold exact step, then delayed fast single-load path
+        ts = [t.requires_grad_(True) for t in (
+            torch.randn(M, D, device="cuda", dtype=torch.bfloat16),
+            torch.randn(M, D, device="cuda", dtype=torch.bfloat16),
+            torch.randn(D, device="cuda") * 0.2 + 1.0,
+            torch.randn(D_ff, D, device="cuda") * 0.04,
+            torch.randn(D, D_ff, device="cuda") * 0.04,
+        )]
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            xs, out = g9.gen9_add_rmsnorm_nvfp4_relu2_mlp(*ts, amax_ring=ring, use_rht=use_rht,
+                                                          use_bwd_sr=use_bwd_sr)
+        (xs.float().sum() + out.float().sum()).backward()
+        assert torch.isfinite(out).all() and all(torch.isfinite(t.grad).all() for t in ts)
+    torch.cuda.synchronize()
+    for k, ck in g9.get_gen9_compiled_kernels().items():
+        if hasattr(ck, "_init_handles"):
+            ck._init_handles()
+        assert int(getattr(ck, "n_spills", 0)) == 0, (k, ck.n_spills)
+        assert int(getattr(ck.metadata, "shared", 0)) <= 99 * 1024, k
