@@ -9,10 +9,11 @@
 
 | Component | Path on `origin/main` | Verification Gate | Highlights |
 | :--- | :--- | :--- | :--- |
-| **GMoE / LatentMoE `sm_103` Kernels + Router-Wakeup Configs** | `gb300_speedup_lab/gmoe_vs_latentmoe/moe_bench/{kernels/{triton_grouped,triton_fullf,expert_ops}.py,layers/moe_layers.py,model.py,train.py}` + `configs/t128_*_wake*.json` | **`136/136` GB300 CUDA**, **`36/36` CPU**, **`0/0 B` spills** (`sm_103a --regAllocOptLevel=2`), `[audit-pass]` | SwiGLU `F=192` chunked `dau` **`24%` faster** (`0.86 vs 1.13 ms`, bit-identical); exact-zero `gate==0` & zero-factor guards (`dW2`/`dgate`/`dh` finite under `2^80` `dY`); `idx==E` zero-expert sentinel; exact LongCat-Flash proportional bias controller (`--bias-mode prop`); `routed_scale` (`γ`); `--adam-eps` / `--router-eps`. |
+| **GMoE / LatentMoE `sm_103` Kernels + Router-Wakeup Configs** | `gb300_speedup_lab/gmoe_vs_latentmoe/moe_bench/{kernels/{triton_grouped,triton_fullf,expert_ops}.py,layers/moe_layers.py,model.py,train.py}` + `configs/t128_*_wake*.json` (`5e3ce65`) | **`136/136` GB300 CUDA**, **`38/38` CPU**, **`0/0 B` spills** (`sm_103a --regAllocOptLevel=2`), `[audit-pass]` | SwiGLU `F=192` chunked `dau` **`24%` faster** (`0.86 vs 1.13 ms`, bit-identical); exact-zero `gate==0` & zero-factor guards (`dW2`/`dgate`/`dh` finite under `2^80` `dY`); `idx==E` zero-expert sentinel; LongCat proportional bias (`--bias-mode prop`); `routed_scale` (`γ`); `router_zloss`; `proj_detach`; `--adam-eps` / `--router-eps`. |
+| **Gluon `tcgen05` MoE Kernels (Opt-In)** | `gb300_speedup_lab/gmoe_vs_latentmoe/moe_bench/kernels/gluon_tcgen05_moe.py` (`821b858`) | Triple `0/0/0` audit, **`60/60` GB300**, **`37/37` `0 B` spills** | Opt-in winners: `fc2+combine_tma` **`1.25×`**, `proj_rmsnorm` **`1.11×`**, `T128` decode (`B <= 64`) **`1.14–1.26×`**. |
 | **Fused Router + Sort + Inference Parity** | `gb300_speedup_lab/gmoe_vs_latentmoe/moe_bench/kernels/fused_router_sort.py` + `bench/bench_infer_parity.py` (`262115b`) | Dual `0/0/0` audit, **`95/95` GB300**, **`196/196` `0 B` spills** (`<= 2 KiB` SMEM) | **`2.4–7.0×`** faster router+sort; **`-20.2%`** `T128` CUDAGraph decode (`B=64`); **`-45%`** `3.85B GMoE-FS` video FFN (matches `0.55B LatentMoE` at `512²`/`640²` with `7×` capacity and flat `308 MiB` BF16 / `63 MiB` NVFP4 active frame weights). |
-| **Stage-2 Video sVOS MoE Runner (Wave-1 Clean Baseline)** | `gb300_frontier_archs/moe_video/` (`2fc0289`) | Dual `0/0/0` audit, **`56/56` GB300**, `0` spills, `0/0` val leaks | `CorrGDN2-128M` (`d=1024, G=4`) `V0` / `V2b` / `V3` / `A1` / `A2` arms, fail-closed leak quarantine, scoped TF32 routers, branchless zero-sync bias updates, `norm_affine=False`. |
-| **Gen-9/10 `loss_corr` + `walnut_dropin` Fixes** | `gb300_speedup_lab/loss_corr/` + `gb300_speedup_lab/walnut_dropin/lifecycle_e2e.py` (`8f403ef`) | Dual `0/0/0` audit, **`35/35` GB300**, `0` spills | `S17`/`S19` GN+GELU exact-zero `dx`, `hr64` fail-fast on `is_causal=True`, `NativeTrainVOSEMAAdapter` nested-swap safety. |
+| **Stage-2 Video sVOS MoE Runner (Wave-1 + Wave-2)** | `gb300_frontier_archs/moe_video/` (`df7e1d9`) | Triple `0/0/0` audit, **`71/71` GB300**, `0` spills, `0/0` val leaks | `CorrGDN2-128M` (`d=1024, G=4`) `V0` / `V2b` / `V3` / `A1` / `A1_fg` / `A1_latent_fs` / `A2` / `A2_id` identity zero-experts, dual `BlocklistIndex`-parity firewall, BF16-safe `expert_normuon` sharding + static packed `all_reduce`, Hexa eval-cache invalidation (`-12 GiB` peak VRAM). |
+| **Priority-1 `opt_ema` + `stacked_speedups` + `loss_corr`** | `gb300_speedup_lab/{opt_ema,integration,loss_corr}/` (`0b4910f`, `ad8455b`, `6b20189`, `72a6ee6`) | Dual `0/0/0` audits, **`0 B` spills** | `opt_ema` FULL PR `world=1 -3.75 ms / world=8 -3.98..-9.45 ms`; IC2 fused proto-margin `-1.26 ms mbs4 / -1.86 ms mbs8`; stem/decoder DW3x3+GN auto dispatcher `-1.86 ms mbs4 / -4.61 ms mbs8`. |
 | **Upstream Read-Only Audit** | `gb300_speedup_lab/audits/ASTRA_UPSTREAM_SUBFOLDERS_AUDIT.md` (`94e38f8`) | Independent Astra 6.2 `xhigh` + CPU repro | **113 CPU-verified findings** across `b300_400m_scratch/` (incl. `1` P0 8-rank NCCL deadlock) and `hyena_attn_128m/` (`2` P0 leakage issues + `0.5404`-norm non-orthogonal RoPE). |
 
 ---
@@ -41,19 +42,43 @@ vanilla rows are 3-seed means.
      shrinks z̃ to RMS 0.03–0.62.
    - With a frozen gain (`norm_affine=False`, z̃ RMS pinned at √G=2) the 4 × 256-way top-8 group routers run away to
      pmax ≈ 1 and training diverges (val 4.43 → 5.92 between steps 2000 and 3500).
-   - Without γ (γ=1) both families wake but over-sharpen to near top-1 and lose 0.03–0.05 vs γ=32.
+   - Without γ (γ=1) both families wake but over-sharpen to near top-1 (`pmax → 0.99`, `dead ≈ 85%` on Stage-2 `V3`
+     when paired with `aux=0, wd=0, router_lr=3e-3`) and lose 0.03–0.05 vs γ=32. Never set `aux=0, wd=0, prop u=0.01`
+     at `γ=1` without a logit stabilizer (such as N-centered `router_zloss = coef·mean((lse − ln N_router)²)`).
 4. Do **not** add uncentred ST-MoE z-loss to bias-free softmax routers. `mean(lse²)` with lse ≈ ln N at uniform acts
-   as an N-dependent flattening penalty: maxvio 25–28 and worse loss for both families.
-5. Keep √G forward scaling (removing it costs +0.092). Zero-computation experts must be identity maps (LongCat Eq. 1 /
-   GMoE App. E), not zeros.
+   as an N-dependent flattening penalty: maxvio 25–28 and worse loss for both families. Use N-centered
+   `mean((lse − ln N_router)²)` instead (`moe_video/` `df7e1d9`).
+5. **Tune GMoE's peak LR separately — zero-tuning LR transfer from FG fails (`0.5×–0.7×` peak LR required).** Full
+   9-cell `200M`-token vanilla LR-transfer grid (`seed=0`, `pilot_code_v4`):
 
-**Where things stand.** Under the best recipe for each family, LatentMoE still leads GMoE by about 0.03 at 200M
-tokens. The GMoE wake recipe also has a 3× larger seed spread. Seeds and the 1B-token pair are in flight; see `REPORT.md` §4.
+   | Family (`s0`, `200M` tok) | `LR = 1.2e-3` (`1.0×`) | `LR = 8.4e-4` (`0.7×`) | `LR = 6.0e-4` (`0.5×`) | Family Argmin (`s0`) | Δ vs Tuned FG |
+   |---|---|---|---|---|---|
+   | **FG** (`N=256, K=8`) | **`3.7713`** (`vio 3.70`) | `3.7718` (`vio 2.03`) | `3.7763` (`vio 1.12`) | **`1.2e-3` (`3.7713`)** | `0.0000` |
+   | **LatentMoE-α4** (`N=1024, K=32`) | `3.8008` (`vio 5.12`) | **`3.7914`** (`vio 4.16`) | `3.7948` (`vio 3.76`) | **`8.4e-4` (`3.7914`)** | `+0.0201` |
+   | **GMoE-G4** (`G=4, N'=256, K'=8`) | `3.8117` (`vio 3.81`) | `3.7979` (`vio 2.69`) | **`3.7946`** (`vio 0.84`) | **`<= 6.0e-4` (`3.7946`)** | `+0.0233` |
+
+   - **Mechanism (`log.jsonl` telemetry):** Halving LR (`1.2e-3 → 6e-4`) slows Adam's shrinkage of `inner_norm.weight`,
+     raising `z̃` RMS `~0.75 → 1.165 → 1.531`, cutting `|b|max` `0.240 → 0.072` & `maxvio` **`3.81 → 0.84`**, and waking
+     early-layer L2/L3 `pmax` **`4.6× / 3.6×`** (`[0.0079, 0.0070] → [0.0363, 0.0253]`). *(Caution: under `wake_affine`
+     `γ=32`, fast `inner_norm.weight` shrinkage is what damps the `32×` routed scale, so validate LR separately per
+     recipe rather than copying vanilla's `0.5×` LR blindly into `γ=32`.)*
+   - **Always include `0.7×` and `0.5×` peak-LR arms in Gen 12 `GMoE-G4` gates.**
+6. Keep √G forward scaling (removing it costs +0.092). Zero-computation experts must be identity maps (LongCat Eq. 1 /
+   GMoE App. E), not zeros: Stage-2 Wave-2 **`A2_id`** (`E_zero(z) = z`) cured `fg_zero` from **`90.8% → 45.4%`** and
+   `boundary_zero` from **`88.6% → 38.8%` (`< bg_zero 40.3%`)**, gaining **`+0.95 pp` Pri Raw / `+0.69 pp` Pri HMM** and
+   `maxvio = 1.36` (`0%` dead on 6/7 blocks).
+
+**Where things stand (`200M` & `1B` tokens).**
+- At `200M` tokens under tuned per-family vanilla LR, **`LatentMoE-α4` (`3.7914`) and `GMoE-G4` (`3.7946`) tie within
+  `+0.0032` nats (`<1` seed SD)**, while `FG` (`3.7713`, `110.5 ms/step`) leads both by `+0.020–0.023` nats.
+- At **`1.0B` tokens** (matched `30,517`-step vanilla pair at `LR = 1.2e-3`, `--shards 12`), **`LatentMoE-α4` reaches
+  `3.3575` (`4143s`) vs `GMoE-G4` `3.3637` (`4168s`, `+0.6%` wall-clock)** — a **`+0.0062` statistical tie**, with GMoE
+  closing `-0.0214` nats during WSD cooldown (`24.4k → 30.5k`). See `REPORT.md` §4.3c–d for full curves.
 
 ### Quick-start commands
 ```bash
 cd gb300_speedup_lab/gmoe_vs_latentmoe
-python -m pytest -q tests/test_cpu.py tests/test_gpu_kernels.py      # 37 CPU, 136 GB300 (0 spills)
+python -m pytest -q tests/test_cpu.py tests/test_gpu_kernels.py      # 38 CPU, 136 GB300 (0 spills)
 # GMoE-G4, router wakeup (gamma=32 REQUIRES the learnable inner gain):
 python -m moe_bench.train --config configs/t128_gmoe_g4_wake_affine.json \
   --steps 6103 --batch 16 --seq 2048 --lr 1.2e-3 --seed 0 --router-wd 0 --adam-eps 1e-16 --out runs/gmoe_wake_affine
@@ -92,13 +117,11 @@ Clean apple-to-apple `180s` iso-time showdown on GB300 (`2fc0289`, leak-quaranti
 3. **Avoid three measured Blackwell traps:**
    - **Keep `W_merge` and `shared.fc2` on `cuBLASLt` `2CTA` (`tcgen05`):** Already runs at `24 µs/layer` (`1,580 TFLOPS`); do **not** add explicit-`cat` horizontal output fusion (net HBM regression on Video V3/A1).
    - **Keep `infer_wfmt="bf16"` default for sparse MoE:** Un-packed MXFP8/W4A8 grouped GEMM is currently `2.0–2.8×` slower than BF16 on sparse `BM=128` buckets (`0.76 vs 0.37 ms` video, `2.03 vs 0.72 ms` T128).
-   - **Don't run `expert_normuon.py` with `comm_dtype=bf16` on `origin/main` (`2fc0289`) yet:** `2fc0289`'s `sync_sharded_experts` overwrites FP32 owner masters on BF16 gather and reads `last_real_counts` before bias `all_reduce`. Both fixes are already implemented and finishing Astra 6.2 re-audit in our Wave-2 `moe_video/` bundle (landing next).
+   - **Pull `moe_video/` at `df7e1d9` or later for `comm_dtype=bf16`:** `df7e1d9` fixed `sync_sharded_experts` so FP32 owner masters are preserved bit-exact on BF16 gather and bias `all_reduce` uses deterministic static-layout `[L, ...]` int64 packing.
 
 ---
 
-## 5. Landing Next on `origin/main` (Hold Pulling Until Merged)
+## 5. In Flight (Overnight Scaling & Remaining Bundles)
 
-- **Wave-2 `moe_video/`** (`--router-wakeup`, `A2_id` identity zero-experts, `A1_fg` reserved-slot `24+8`, `A1_latent_fs`, and `expert_normuon.py` BF16-safe sharding + static-layout packed `all_reduce`): closing 5 Astra `[P1]`s (`#1262`) before merge & Wave-2 `gemini2` run.
-- **`opt_ema/` + `stacked_speedups.py` (`bb0530a` resync):** closing Astra `[P0]` column-major `P11` fix in `batched_trtri_lower_wave6` (`world=8, eff_mb=512`) + 3 `[P1]`s (`#1257`) before merge.
-- **`gluon_tcgen05_moe.py` & `gmoe_fast/`:** finishing audit/benchmarks; selective Gluon winners (`fc2+combine_tma` `1.25×`, `proj_rmsnorm` `1.11×`, `T128` decode `B=1/8/64` `1.14–1.26×`) will be exposed as opt-in drop-ins.
-- **Live 2-GPU Router-Wakeup 6-arm `200M` probe wave:** running right now across `gemini1` + `gemini2`; we'll publish exact before/after `val_loss` + per-layer `pmax` tables as soon as all 6 finish (~30–40 min).
+- **Overnight `1B`-token anchor & recipe runs (`gemini2`):** `t128_dense_1B_isotime_s0` (`4143s` matched wall-clock) → `t128_fg_1B_s0` (`1.2e-3`) → `1B` `pilot_code_v8` wake pair (`latent_a4_wake_1B_s0` + `gmoe_g4_wake_affine_1B_s0` at `1.2e-3`) → `1B` tuned-LR vanilla pair (`6e-4` GMoE vs `8.4e-4` LatentMoE).
+- **Remaining `fp8_trunk/`, `loss_corr/` Gen-10/11 `b6a1e0c` drift & `gmoe_fast/` bundles:** finishing dual/triple non-Anthropic audits before landing on `origin/main`.
