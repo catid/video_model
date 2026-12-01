@@ -38,7 +38,7 @@ hosts:
     vram_gb: 96
     cpu_threads: 128
     nic_mbps: 10000
-    cuda_home: /usr/local/cuda-13.2
+    cuda_home: /usr/local/cuda-13.4
     hf_sync_mode: direct
 
   ripper:
@@ -336,6 +336,13 @@ architectures:
   # Wave-22 ~128M Multi-Frame s8 Key->Value Memory Readout (M=3 age-dilated 5x5 + exact logsumexp + PS4xMemS8) (#662).
   vid_vit5_s8_sprint_mems8_128m:
     family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A + DiscMF + ObjPtr + MemQualityV2 + PS4xMemS8 + LocalCorrS8 + MultiFrameLocalCorrS8(M=3) + CompMemEnc"
+    target_params_m: 128.0
+  # Wave-24 ~128M Unbundled CompMemEnc & NoPE Positive/Negative ReID Pointer Bank Architectures (#698/#704).
+  vid_vit5_s8_sprint_compmem_only_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A + DiscMF + ObjPtr + MemQualityV2 + PS4x-GN + Unbundled CompMemEnc (no LocalCorrS8)"
+    target_params_m: 128.0
+  vid_vit5_s8_sprint_reidptr_128m:
+    family: "Native s4+s8 HyenaND + SPRINT 2H:2G:4A + DiscMF + NoPE ReIDObjPtrBank(M_pos=4,M_neg=4) + MemQualityV2 + PS4x-GN + LocalCorrS8 + CompMemEnc"
     target_params_m: 128.0
 
 # Optional built-in wave templates (external wave manifests can also be passed via --manifest).

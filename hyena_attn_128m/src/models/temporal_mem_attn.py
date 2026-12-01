@@ -5812,12 +5812,21 @@ class MemoryBankAttentionPropagatorMemV3(MemoryBankAttentionPropagatorMemQuality
 
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
-            p_other = compute_other_masks(p_m, valid_objects)
+            p_other = compute_other_masks(p_m, hp_mask)
             f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
             p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
-            v_prompt = mask_encoder(
-                f16_bk, p_m_bk, p_other.reshape(bk, 1, out_hw[0], out_hw[1])
-            ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
+            if getattr(mask_encoder, "supports_comp_mem", False):
+                p_comp_fg = compute_competitor_max_masks(p_m, valid_objects=valid_objects, seen_objects=hp_mask)
+                v_prompt = mask_encoder(
+                    f16_bk,
+                    p_m_bk,
+                    p_other.reshape(bk, 1, out_hw[0], out_hw[1]),
+                    comp_fg_mask=p_comp_fg.reshape(bk, 1, out_hw[0], out_hw[1]),
+                ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
+            else:
+                v_prompt = mask_encoder(
+                    f16_bk, p_m_bk, p_other.reshape(bk, 1, out_hw[0], out_hw[1])
+                ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
             prompt_dual = (
                 _dual_area_max_mask(p_m_bk, hc, wc).reshape(b, k, 2, nc).transpose(-2, -1).to(dtype=st_dtype)
             )
@@ -6004,9 +6013,18 @@ class MemoryBankAttentionPropagatorMemV3(MemoryBankAttentionPropagatorMemQuality
         if do_fifo_write and has_non_prompt:
             pred_other = compute_other_masks(probs, valid_objects)
             f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
-            v_pred = mask_encoder(
-                f16_bk, probs_bk, pred_other.reshape(bk, 1, out_hw[0], out_hw[1])
-            ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
+            if getattr(mask_encoder, "supports_comp_mem", False):
+                pred_comp_fg = compute_competitor_max_masks(probs, valid_objects=valid_objects, seen_objects=new_seen)
+                v_pred = mask_encoder(
+                    f16_bk,
+                    probs_bk,
+                    pred_other.reshape(bk, 1, out_hw[0], out_hw[1]),
+                    comp_fg_mask=pred_comp_fg.reshape(bk, 1, out_hw[0], out_hw[1]),
+                ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
+            else:
+                v_pred = mask_encoder(
+                    f16_bk, probs_bk, pred_other.reshape(bk, 1, out_hw[0], out_hw[1])
+                ).to(dtype=st_dtype).reshape(b, k, d, h16, w16)
             v_pred_gated = (v_pred * write_scale.to(dtype=st_dtype)[:, :, None, None, None]).to(dtype=st_dtype)
             v_pred_tok = v_pred_gated.reshape(b, k, d, n).transpose(-2, -1)
 
@@ -6548,7 +6566,7 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
 
         if prompt_mask is not None and has_any_prompt:
             p_m = prompt_mask.to(device=f16.device, dtype=st_dtype)
-            p_other = compute_other_masks(p_m, valid_objects)
+            p_other = compute_other_masks(p_m, hp_mask)
             f16_bk = f16.unsqueeze(1).expand(b, k, d, h16, w16).reshape(bk, d, h16, w16)
             p_m_bk = p_m.reshape(bk, 1, out_hw[0], out_hw[1])
             if getattr(mask_encoder, "supports_comp_mem", False):
@@ -6584,16 +6602,31 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
         new_seen = m_st.has_seen | hp_mask
         active_objects = valid_objects & new_seen
         has_seen_prev_valid = m_st.has_seen & valid_objects
-        readout = self.obj_ptr.read_and_negotiate(
-            readout=readout,
-            f16=f16,
-            ptr_state=p_st,
-            has_seen_prev=has_seen_prev_valid,
-            active_objects=active_objects,
-            cur_prompt_centroid=cur_prompt_centroid,
-            hp_mask=hp_mask,
-            st_dtype=st_dtype,
-        )
+        if getattr(self.obj_ptr, "supports_reid_slots", False):
+            reid_z_pix: Optional[torch.Tensor] = self.obj_ptr._encode_reid_pix(f16)
+            readout = self.obj_ptr.read_and_negotiate(
+                readout=readout,
+                f16=f16,
+                ptr_state=p_st,
+                has_seen_prev=has_seen_prev_valid,
+                active_objects=active_objects,
+                cur_prompt_centroid=cur_prompt_centroid,
+                hp_mask=hp_mask,
+                st_dtype=st_dtype,
+                z_pix=reid_z_pix,
+            )
+        else:
+            reid_z_pix = None
+            readout = self.obj_ptr.read_and_negotiate(
+                readout=readout,
+                f16=f16,
+                ptr_state=p_st,
+                has_seen_prev=has_seen_prev_valid,
+                active_objects=active_objects,
+                cur_prompt_centroid=cur_prompt_centroid,
+                hp_mask=hp_mask,
+                st_dtype=st_dtype,
+            )
 
         # 4. O(HW) s16 -> s8 Flow-Warped Prior + Wave-20 `LocalCorrS8` + `PS4x-GN` Mask Decode
         h8, w8 = p8.shape[-2], p8.shape[-1]
@@ -6816,17 +6849,34 @@ class MemoryBankAttentionPropagatorS8Corr(MemoryBankAttentionPropagatorMemV3):
             next_fifo_valid = m_st.fifo_valid
             next_fifo_qual = fifo_qual_cur
 
-        next_ptr_state = self.obj_ptr.update_ptr_state(
-            ptr_state=p_st,
-            feat_2d_prompt=v_prompt,
-            prompt_mask_s16=prompt_mask_s16,
-            feat_2d_pred=v_pred_gated if v_pred_gated is not None else readout,
-            pred_mask_s16=pred_mask_s16,
-            hp_mask=hp_mask,
-            is_conf_vis=is_conf_vis,
-            st_dtype=st_dtype,
-            run_online=has_non_prompt,
-        )
+        if getattr(self.obj_ptr, "supports_reid_slots", False):
+            next_ptr_state = self.obj_ptr.update_ptr_state(
+                ptr_state=p_st,
+                feat_2d_prompt=v_prompt,
+                prompt_mask_s16=prompt_mask_s16,
+                feat_2d_pred=v_pred_gated if v_pred_gated is not None else readout,
+                pred_mask_s16=pred_mask_s16,
+                hp_mask=hp_mask,
+                is_conf_vis=is_conf_vis,
+                st_dtype=st_dtype,
+                run_online=has_non_prompt,
+                f16=f16,
+                new_seen=active_objects,
+                q_score=q_score,
+                z_pix=reid_z_pix,
+            )
+        else:
+            next_ptr_state = self.obj_ptr.update_ptr_state(
+                ptr_state=p_st,
+                feat_2d_prompt=v_prompt,
+                prompt_mask_s16=prompt_mask_s16,
+                feat_2d_pred=v_pred_gated if v_pred_gated is not None else readout,
+                pred_mask_s16=pred_mask_s16,
+                hp_mask=hp_mask,
+                is_conf_vis=is_conf_vis,
+                st_dtype=st_dtype,
+                run_online=has_non_prompt,
+            )
 
         next_sensory = torch.where(new_seen[:, :, None, None, None], sensory_after_prompt, sensory_cur)
         next_s8_state = self.local_corr_s8.pack_next_state(phi_cur_s8=phi_cur_s8, state=s8_st, st_dtype=st_dtype)
@@ -7530,3 +7580,493 @@ class MemoryBankAttentionPropagatorMemS8(MemoryBankAttentionPropagatorS8Corr):
         if not return_quality:
             res = res[:-1]
         return tuple(res)
+
+
+# ---------------------------------------------------------------------------
+# Wave-24 NoPE / Non-Decaying ReID Pointer Slots + Hard-Distractor Negative Slot Memory
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ReIDObjPtrBankState(ObjPtrBankState):
+    """Wave-24 persistent NoPE positive & hard-distractor negative prototype bank (`+1,032 B/obj` in bf16).
+
+    Subclasses `ObjPtrBankState` directly so `S8CorrQualityMemAttnState` and Wave-23 `ChunkCarryState`
+    (`detach_state_tree`, `move_state_tree_device`, `tensor_tree_nbytes`) carry all slots with `0B` drift at `T=500`.
+    """
+
+    reid_pos_ptr: torch.Tensor    # [B, K, M_pos, D_reid] unit-L2 in st_dtype (slot 0 permanently pinned prompt)
+    reid_pos_valid: torch.Tensor  # [B, K, M_pos] bool
+    reid_neg_ptr: torch.Tensor    # [B, K, M_neg, D_reid] unit-L2 in st_dtype (slot 0 permanently pinned prompt distractor)
+    reid_neg_valid: torch.Tensor  # [B, K, M_neg] bool
+
+
+class ReIDObjPtrCrossAttnModule(ObjPtrCrossAttnModule):
+    """Wave-24 Extension of `ObjPtrCrossAttnModule`: NoPE / Non-Decaying ReID + Hard-Distractor Prototype Slots.
+
+    Directly targets 100-500 frame long-video reappearance & unannotated lookalike distractor swaps (MOSE / SA-V / LVOS):
+      1. **Strictly NoPE / RoPE-free / Centroid-free / Time-PE-free appearance space (`D_reid = 64`)**: zero
+         `ptr_time_emb`, zero `ptr_pos_enc(centroid)`, zero temporal phase decay regardless of video length or
+         post-occlusion screen teleportation.
+      2. **Non-Evicting Positive Prototype Bank (`M_pos = 4`)**: Slot `0` permanently pins the `t=0` prompt prototype
+         (never overwritten/decayed); Slots `1..3` use branchless diversity admission (`cos < 0.85` fills empty slots,
+         then quality-weighted EMA merges into the closest non-prompt cluster without touching Slot `0`).
+      3. **Hard-Distractor Negative Prototype Bank (`M_neg = 4`)**: Mines hard background/lookalike negatives from
+         `(1 - m_fg) * (2*other_fg + 0.5*ring_bg + 2*relu(pos_cos - 0.35))` — active on BOTH `K>1` annotated
+         competitors AND `K=1` unannotated lookalikes!
+      4. **FP32 Cosine Scores (`autocast(enabled=False)`) + Exact `0.00e+00` Step-0 Warm-Start**: Zero-init
+         `reid_gamma = 0.0` (`wd=0.0, _no_muon=True`), `7` strictly additive parameter tensors (`+25,026` params),
+         exact `0.00e+00` Step-0 parity vs `s8corr`/`ps4_memv3`/`memiou`/`objptr`/`discmf`, `0` graph breaks.
+    """
+
+    supports_reid_slots: bool = True
+
+    def __init__(
+        self,
+        mem_dim: int = 256,
+        num_heads: int = 8,
+        num_recent_ptrs: int = 6,
+        num_long_ptrs: int = 10,
+        long_ptr_stride: int = 8,
+        ptr_bottleneck: int = 128,
+        ptr_attn_dim: int = 128,
+        cross_mlp_ratio: float = 1.0,
+        inst_sim_dim: int = 64,
+        reid_dim: int = 64,
+        num_reid_pos: int = 4,
+        num_reid_neg: int = 4,
+        reid_div_thresh: float = 0.85,
+        reid_out_hidden: int = 32,
+    ) -> None:
+        super().__init__(
+            mem_dim=mem_dim,
+            num_heads=num_heads,
+            num_recent_ptrs=num_recent_ptrs,
+            num_long_ptrs=num_long_ptrs,
+            long_ptr_stride=long_ptr_stride,
+            ptr_bottleneck=ptr_bottleneck,
+            ptr_attn_dim=ptr_attn_dim,
+            cross_mlp_ratio=cross_mlp_ratio,
+            inst_sim_dim=inst_sim_dim,
+        )
+        self.reid_dim = int(reid_dim)
+        self.num_reid_pos = max(int(num_reid_pos), 2)
+        self.num_reid_neg = max(int(num_reid_neg), 2)
+        self.reid_div_thresh = float(reid_div_thresh)
+
+        self.reid_proj = nn.Linear(self.mem_dim, self.reid_dim, bias=False)
+        self.reid_out_proj = nn.Sequential(
+            nn.Linear(5, int(reid_out_hidden)),
+            nn.GELU(),
+            nn.Linear(int(reid_out_hidden), self.mem_dim),
+        )
+        self.reid_out_proj[0].weight._no_muon = True  # type: ignore[attr-defined]
+
+        self.reid_gamma = nn.Parameter(torch.tensor(0.0))
+        self.reid_logit_scale = nn.Parameter(torch.tensor(math.log(8.0)))
+        for p in (self.reid_gamma, self.reid_logit_scale):
+            p._no_weight_decay = True  # type: ignore[attr-defined]
+            p._no_muon = True  # type: ignore[attr-defined]
+
+    def init_state(
+        self,
+        batch_size: int,
+        num_objects: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> ReIDObjPtrBankState:
+        base = super().init_state(batch_size, num_objects, device, dtype)
+        return ReIDObjPtrBankState(
+            prompt_ptr=base.prompt_ptr,
+            hist_ptr=base.hist_ptr,
+            prompt_centroid=base.prompt_centroid,
+            hist_centroid=base.hist_centroid,
+            last_vis_centroid=base.last_vis_centroid,
+            hist_valid=base.hist_valid,
+            vis_write_count=base.vis_write_count,
+            reid_pos_ptr=torch.zeros(
+                (batch_size, num_objects, self.num_reid_pos, self.reid_dim), device=device, dtype=dtype
+            ),
+            reid_pos_valid=torch.zeros((batch_size, num_objects, self.num_reid_pos), device=device, dtype=torch.bool),
+            reid_neg_ptr=torch.zeros(
+                (batch_size, num_objects, self.num_reid_neg, self.reid_dim), device=device, dtype=dtype
+            ),
+            reid_neg_valid=torch.zeros((batch_size, num_objects, self.num_reid_neg), device=device, dtype=torch.bool),
+        )
+
+    def _encode_reid_pix(self, f16: torch.Tensor) -> torch.Tensor:
+        """O(1)-in-K NoPE unit-L2 appearance projection of `f16 [B, D, H16, W16]` -> `[B, N, D_reid]` FP32."""
+        b, d, h16, w16 = f16.shape
+        n = h16 * w16
+        f16_tok = f16.reshape(b, d, n).transpose(1, 2).contiguous()
+        return _safe_l2_normalize(
+            self.reid_proj(f16_tok.reshape(b * n, d)).reshape(b, n, self.reid_dim).float(), dim=-1
+        ).contiguous()
+
+    @staticmethod
+    def _extract_masked_proto(z_pix: torch.Tensor, weights: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """FP32 weighted prototype pooling `weights [B, K, N]` x `z_pix [B, N, D_r]` -> `(unit_proto, has_mass)`."""
+        w_f = weights.float().clamp_min(0.0)
+        mass = w_f.sum(dim=-1, keepdim=True)  # [B, K, 1]
+        has_mass = (mass > 1e-4).squeeze(-1)  # [B, K] bool
+        w_norm = (w_f / mass.clamp_min(1e-4)).contiguous()
+        with torch.amp.autocast(device_type=z_pix.device.type, enabled=False):
+            proto_raw = torch.bmm(w_norm, z_pix.float().contiguous())  # [B, K, D_r] FP32
+        proto = _safe_l2_normalize(proto_raw, dim=-1) * has_mass.float().unsqueeze(-1)
+        return proto, has_mass
+
+    def _update_nope_bank(
+        self,
+        bank_ptr: torch.Tensor,    # [B, K, M, D_r]
+        bank_valid: torch.Tensor,  # [B, K, M] bool
+        cur_proto: torch.Tensor,   # [B, K, D_r] FP32 unit-L2
+        can_write: torch.Tensor,   # [B, K] bool
+        alpha_merge: torch.Tensor, # [B, K] FP32 in (0, 1)
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Branchless non-evicting diversity admission + closest-slot EMA merge; Slot 0 is PERMANENTLY PINNED."""
+        bank_f = bank_ptr.float()
+        m_dyn = bank_f.shape[2] - 1
+        sims = (bank_f * cur_proto.unsqueeze(2)).sum(dim=-1)  # [B, K, M] FP32
+        sims_valid = sims.masked_fill(~bank_valid, -2.0)
+        max_sim = sims_valid.amax(dim=-1)  # [B, K]
+
+        dyn_ptr = bank_f[:, :, 1:]        # [B, K, M-1, D_r]
+        dyn_valid = bank_valid[:, :, 1:]  # [B, K, M-1]
+        has_empty = (~dyn_valid).any(dim=-1)
+        has_any_dyn = dyn_valid.any(dim=-1)
+        first_empty = (~dyn_valid).to(torch.int64).argmax(dim=-1)  # [B, K] in [0, M-2]
+        # W24-CARBON-2: seed Slot 1 on first confident visible frame (~has_any_dyn) so smooth
+        # pre-occlusion drift (cos >= 0.85) is tracked without touching Slot 0; Slots 2..3 remain
+        # strictly diversity-gated (max_sim < reid_div_thresh).
+        do_fill = can_write & has_empty & ((~has_any_dyn) | (max_sim < self.reid_div_thresh))
+
+        best_dyn = sims_valid[:, :, 1:].argmax(dim=-1)  # [B, K] in [0, M-2]
+        do_merge = can_write & (~do_fill) & has_any_dyn
+
+        fill_oh = F.one_hot(first_empty, num_classes=m_dyn).to(dtype=torch.bool) & do_fill.unsqueeze(-1)
+        merge_oh = F.one_hot(best_dyn, num_classes=m_dyn).to(dtype=torch.bool) & do_merge.unsqueeze(-1)
+
+        eff_alpha = torch.where(
+            max_sim < self.reid_div_thresh, (2.0 * alpha_merge).clamp_max(0.35), alpha_merge
+        ).unsqueeze(-1).unsqueeze(-1)  # [B, K, 1, 1]
+        cur_exp = cur_proto.unsqueeze(2).expand_as(dyn_ptr)
+        merged_dyn = _safe_l2_normalize((1.0 - eff_alpha) * dyn_ptr + eff_alpha * cur_exp, dim=-1)
+
+        next_dyn = torch.where(fill_oh.unsqueeze(-1), cur_exp, dyn_ptr)
+        next_dyn = torch.where(merge_oh.unsqueeze(-1), merged_dyn, next_dyn)
+        next_dyn_valid = dyn_valid | fill_oh
+
+        next_bank = torch.cat([bank_f[:, :, :1], next_dyn], dim=2)
+        next_valid = torch.cat([bank_valid[:, :, :1], next_dyn_valid], dim=2)
+        return next_bank, next_valid
+
+    def read_and_negotiate(
+        self,
+        readout: torch.Tensor,
+        f16: torch.Tensor,
+        ptr_state: ObjPtrBankState,
+        has_seen_prev: torch.Tensor,
+        active_objects: torch.Tensor,
+        cur_prompt_centroid: torch.Tensor,
+        hp_mask: torch.Tensor,
+        st_dtype: torch.dtype,
+        z_pix: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        base_out = super().read_and_negotiate(
+            readout=readout,
+            f16=f16,
+            ptr_state=ptr_state,
+            has_seen_prev=has_seen_prev,
+            active_objects=active_objects,
+            cur_prompt_centroid=cur_prompt_centroid,
+            hp_mask=hp_mask,
+            st_dtype=st_dtype,
+        )
+        assert isinstance(ptr_state, ReIDObjPtrBankState)
+        b, k, d, h16, w16 = readout.shape
+        bk = b * k
+        n = h16 * w16
+        m_pos = self.num_reid_pos
+        m_neg = self.num_reid_neg
+        d_r = self.reid_dim
+
+        z_pix = self._encode_reid_pix(f16) if z_pix is None else z_pix  # [B, N, D_r] FP32
+        z_pix_t = z_pix.transpose(1, 2).contiguous()  # [B, D_r, N] FP32
+        pos_flat = ptr_state.reid_pos_ptr.float().reshape(b, k * m_pos, d_r).contiguous()
+        neg_flat = ptr_state.reid_neg_ptr.float().reshape(b, k * m_neg, d_r).contiguous()
+
+        # Strictly FP32 cosine similarities under bf16 autocast (zero W22-STAB-1 downcasts)
+        with torch.amp.autocast(device_type=z_pix.device.type, enabled=False):
+            pos_cos = torch.bmm(pos_flat, z_pix_t).reshape(b, k, m_pos, n)  # [B, K, M_pos, N] FP32
+            neg_cos = torch.bmm(neg_flat, z_pix_t).reshape(b, k, m_neg, n)  # [B, K, M_neg, N] FP32
+
+        pos_v = ptr_state.reid_pos_valid
+        neg_v = ptr_state.reid_neg_valid
+        has_pos = pos_v.any(dim=2).unsqueeze(-1)  # [B, K, 1]
+        has_neg = neg_v.any(dim=2).unsqueeze(-1)  # [B, K, 1]
+
+        zeros_bkn = torch.zeros((b, k, n), device=readout.device, dtype=torch.float32)
+        pos_prompt_sim = torch.where(pos_v[:, :, 0:1], pos_cos[:, :, 0], zeros_bkn)
+        pos_bank_max = torch.where(has_pos, pos_cos.masked_fill(~pos_v.unsqueeze(-1), -2.0).amax(dim=2), zeros_bkn)
+        neg_bank_max = torch.where(has_neg, neg_cos.masked_fill(~neg_v.unsqueeze(-1), -2.0).amax(dim=2), zeros_bkn)
+        reid_margin = pos_bank_max - neg_bank_max
+
+        pos_active = active_objects & has_pos.squeeze(-1)
+        other_pos = self._leave_one_out_other_max(pos_bank_max, pos_active)
+        has_other = (pos_active.sum(dim=1, keepdim=True) > 1).unsqueeze(-1)
+        reid_loo_margin = torch.where(has_other & pos_active.unsqueeze(-1), pos_bank_max - other_pos, zeros_bkn)
+
+        scale = self.reid_logit_scale.float().exp().clamp(1.0, 25.0)
+        seen_act = has_seen_prev & active_objects
+        seen_f = seen_act.float().unsqueeze(-1)  # [B, K, 1]
+        reid_feats = torch.stack(
+            [
+                torch.tanh(pos_prompt_sim * scale * 0.25),
+                torch.tanh(pos_bank_max * scale * 0.25),
+                torch.tanh(neg_bank_max * scale * 0.25),
+                torch.tanh(reid_margin * scale * 0.25),
+                torch.tanh(reid_loo_margin * scale * 0.25),
+            ],
+            dim=-1,
+        ) * seen_f.unsqueeze(-1)  # [B, K, N, 5]
+
+        reid_res = (
+            self.reid_out_proj(reid_feats.to(dtype=st_dtype).reshape(bk * n, 5).contiguous())
+            .reshape(b, k, n, d)
+            .transpose(-2, -1)
+            .reshape(b, k, d, h16, w16)
+            .to(dtype=st_dtype)
+        )
+        reid_res = reid_res * seen_act.to(dtype=st_dtype)[:, :, None, None, None]
+        out = (base_out + self.reid_gamma.to(dtype=st_dtype) * reid_res).to(dtype=st_dtype)
+        if torch.is_grad_enabled():
+            reid_zero = (
+                z_pix.reshape(-1)[0] * 0.0
+                + self.reid_gamma.float() * 0.0
+                + self.reid_logit_scale.float() * 0.0
+            )
+            for p in self.reid_out_proj.parameters():
+                if p.requires_grad:
+                    reid_zero = reid_zero + p.reshape(-1)[0].float() * 0.0
+            out = out + reid_zero.to(dtype=out.dtype)
+        return out
+
+    def update_ptr_state(
+        self,
+        ptr_state: ObjPtrBankState,
+        feat_2d_prompt: Optional[torch.Tensor],
+        prompt_mask_s16: Optional[torch.Tensor],
+        feat_2d_pred: torch.Tensor,
+        pred_mask_s16: torch.Tensor,
+        hp_mask: torch.Tensor,
+        is_conf_vis: torch.Tensor,
+        st_dtype: torch.dtype,
+        run_online: bool = True,
+        f16: Optional[torch.Tensor] = None,
+        new_seen: Optional[torch.Tensor] = None,
+        q_score: Optional[torch.Tensor] = None,
+        z_pix: Optional[torch.Tensor] = None,
+    ) -> ReIDObjPtrBankState:
+        base_next = super().update_ptr_state(
+            ptr_state=ptr_state,
+            feat_2d_prompt=feat_2d_prompt,
+            prompt_mask_s16=prompt_mask_s16,
+            feat_2d_pred=feat_2d_pred,
+            pred_mask_s16=pred_mask_s16,
+            hp_mask=hp_mask,
+            is_conf_vis=is_conf_vis,
+            st_dtype=st_dtype,
+            run_online=run_online,
+        )
+        assert isinstance(ptr_state, ReIDObjPtrBankState)
+        if f16 is None and z_pix is None:
+            return ReIDObjPtrBankState(
+                prompt_ptr=base_next.prompt_ptr,
+                hist_ptr=base_next.hist_ptr,
+                prompt_centroid=base_next.prompt_centroid,
+                hist_centroid=base_next.hist_centroid,
+                last_vis_centroid=base_next.last_vis_centroid,
+                hist_valid=base_next.hist_valid,
+                vis_write_count=base_next.vis_write_count,
+                reid_pos_ptr=ptr_state.reid_pos_ptr.to(dtype=st_dtype),
+                reid_pos_valid=ptr_state.reid_pos_valid,
+                reid_neg_ptr=ptr_state.reid_neg_ptr.to(dtype=st_dtype),
+                reid_neg_valid=ptr_state.reid_neg_valid,
+            )
+
+        b, k = hp_mask.shape
+        h16, w16 = pred_mask_s16.shape[-2], pred_mask_s16.shape[-1]
+        n = h16 * w16
+        m_pos = self.num_reid_pos
+        d_r = self.reid_dim
+        device = pred_mask_s16.device
+        seen_for_other = new_seen if new_seen is not None else (hp_mask | is_conf_vis)
+
+        if z_pix is None:
+            assert f16 is not None
+            z_pix = self._encode_reid_pix(f16)  # [B, N, D_r] FP32
+        z_pix_det_t = z_pix.detach().transpose(1, 2).contiguous()  # [B, D_r, N]
+
+        pos_cur = ptr_state.reid_pos_ptr.float()
+        pos_val_cur = ptr_state.reid_pos_valid
+        neg_cur = ptr_state.reid_neg_ptr.float()
+        neg_val_cur = ptr_state.reid_neg_valid
+
+        # A. Permanently pinned Slot 0 prompt prototype + prompt-frame hard distractor (`hp_mask`)
+        cur_fg_2d: Optional[torch.Tensor] = None
+        if prompt_mask_s16 is not None:
+            m_p_2d = prompt_mask_s16.float().clamp(0.0, 1.0)
+            m_p = m_p_2d.reshape(b, k, n)
+            p_pos, p_pos_ok = self._extract_masked_proto(z_pix, m_p)
+            pin_pos = hp_mask & p_pos_ok
+            pos_slot0 = torch.where(pin_pos[:, :, None, None], p_pos.unsqueeze(2), pos_cur[:, :, :1])
+            pos_val0 = torch.where(pin_pos.unsqueeze(-1), torch.ones((b, k, 1), dtype=torch.bool, device=device), pos_val_cur[:, :, :1])
+            pos_after_p = torch.cat([pos_slot0, pos_cur[:, :, 1:]], dim=2)
+            pos_val_after_p = torch.cat([pos_val0, pos_val_cur[:, :, 1:]], dim=2)
+
+            # W24-CARBON-1: combine prompt masks (hp=True) with already-tracked pred masks (hp=False)
+            # so mid-video entering objects capture live competitors in Slot 0 with 0 unprompted prompt_mask leak!
+            cur_fg_2d = torch.where(
+                hp_mask[:, :, None, None],
+                m_p_2d,
+                pred_mask_s16.detach().float().clamp(0.0, 1.0),
+            )
+            other_p = compute_other_masks(cur_fg_2d, seen_for_other).reshape(b, k, n)
+            dil_p = F.max_pool2d(m_p_2d.reshape(b * k, 1, h16, w16), kernel_size=5, stride=1, padding=2).reshape(b, k, n)
+            ring_p = (dil_p - m_p).clamp(0.0, 1.0) * (1.0 - other_p).clamp(0.0, 1.0)
+            with torch.amp.autocast(device_type=z_pix.device.type, enabled=False):
+                sim_to_p = torch.bmm(p_pos.detach().contiguous(), z_pix_det_t)  # [B, K, N] FP32
+            w_neg_p = (
+                (1.0 - m_p).clamp(0.0, 1.0) * (2.0 * other_p + 0.5 * ring_p + 2.0 * F.relu(sim_to_p - 0.35))
+            ).clamp_min(0.0)
+            p_neg, p_neg_ok = self._extract_masked_proto(z_pix, w_neg_p)
+            pin_neg = hp_mask & p_neg_ok
+            neg_slot0 = torch.where(pin_neg[:, :, None, None], p_neg.unsqueeze(2), neg_cur[:, :, :1])
+            neg_val0 = torch.where(pin_neg.unsqueeze(-1), torch.ones((b, k, 1), dtype=torch.bool, device=device), neg_val_cur[:, :, :1])
+            neg_after_p = torch.cat([neg_slot0, neg_cur[:, :, 1:]], dim=2)
+            neg_val_after_p = torch.cat([neg_val0, neg_val_cur[:, :, 1:]], dim=2)
+        else:
+            pos_after_p, pos_val_after_p = pos_cur, pos_val_cur
+            neg_after_p, neg_val_after_p = neg_cur, neg_val_cur
+
+        # B. Online occlusion-frozen diversity admission + conservative EMA merge into dynamic slots `1..M-1`
+        if run_online:
+            q_f = (
+                q_score.detach().float().clamp(0.0, 1.0)
+                if q_score is not None
+                else torch.ones((b, k), device=device, dtype=torch.float32)
+            )
+            alpha = (0.10 * q_f).clamp(0.02, 0.15)
+            m_o_2d = pred_mask_s16.float().clamp(0.0, 1.0)
+            m_o = m_o_2d.reshape(b, k, n)
+
+            o_pos, o_pos_ok = self._extract_masked_proto(z_pix, m_o)
+            next_pos, next_pos_val = self._update_nope_bank(
+                pos_after_p, pos_val_after_p, o_pos, is_conf_vis & o_pos_ok, alpha
+            )
+
+            other_o = compute_other_masks(cur_fg_2d if cur_fg_2d is not None else m_o_2d, seen_for_other).reshape(b, k, n)
+            dil_o = F.max_pool2d(m_o_2d.reshape(b * k, 1, h16, w16), kernel_size=5, stride=1, padding=2).reshape(b, k, n)
+            ring_o = (dil_o - m_o).clamp(0.0, 1.0) * (1.0 - other_o).clamp(0.0, 1.0)
+            with torch.amp.autocast(device_type=z_pix.device.type, enabled=False):
+                pos_cos_o = torch.bmm(
+                    pos_after_p.detach().reshape(b, k * m_pos, d_r).contiguous(), z_pix_det_t
+                ).reshape(b, k, m_pos, n)
+            has_pos_o = pos_val_after_p.any(dim=2).unsqueeze(-1)
+            pos_max_o = torch.where(
+                has_pos_o,
+                pos_cos_o.masked_fill(~pos_val_after_p.unsqueeze(-1), -2.0).amax(dim=2),
+                torch.zeros((b, k, n), device=device, dtype=torch.float32),
+            )
+            w_neg_o = (
+                (1.0 - m_o).clamp(0.0, 1.0) * (2.0 * other_o + 0.5 * ring_o + 2.0 * F.relu(pos_max_o - 0.35))
+            ).clamp_min(0.0)
+            o_neg, o_neg_ok = self._extract_masked_proto(z_pix, w_neg_o)
+            next_neg, next_neg_val = self._update_nope_bank(
+                neg_after_p, neg_val_after_p, o_neg, is_conf_vis & o_neg_ok, alpha
+            )
+        else:
+            next_pos, next_pos_val = pos_after_p, pos_val_after_p
+            next_neg, next_neg_val = neg_after_p, neg_val_after_p
+
+        return ReIDObjPtrBankState(
+            prompt_ptr=base_next.prompt_ptr,
+            hist_ptr=base_next.hist_ptr,
+            prompt_centroid=base_next.prompt_centroid,
+            hist_centroid=base_next.hist_centroid,
+            last_vis_centroid=base_next.last_vis_centroid,
+            hist_valid=base_next.hist_valid,
+            vis_write_count=base_next.vis_write_count,
+            reid_pos_ptr=next_pos.to(dtype=st_dtype),
+            reid_pos_valid=next_pos_val,
+            reid_neg_ptr=next_neg.to(dtype=st_dtype),
+            reid_neg_valid=next_neg_val,
+        )
+
+
+class MemoryBankAttentionPropagatorReIDPtr(MemoryBankAttentionPropagatorS8Corr):
+    """Wave-24 Propagator: Wave-20 `S8Corr` + NoPE / Non-Decaying ReID & Hard-Distractor Prototype Slots.
+
+    Subclasses `MemoryBankAttentionPropagatorS8Corr` directly with ZERO duplicated `step_from_features` logic,
+    swapping `self.obj_ptr` for `ReIDObjPtrCrossAttnModule` (`+25,026` params, `+1,032 B/obj` bf16 state,
+    exact `0.00e+00` Step-0 warm-start from `s8corr` / `ps4_memv3` / `memiou` / `objptr` / `discmf`).
+    """
+
+    supports_reid_slots: bool = True
+
+    def __init__(
+        self,
+        mem_dim: int = 256,
+        num_layers: int = 4,
+        num_heads: int = 8,
+        max_recent_frames: int = 5,
+        num_object_slots: int = 16,
+        corr_dim: int = 128,
+        disc_dim: int = 64,
+        max_corr_tokens: int = 2048,
+        prev_vis_conf_thresh: float = 0.35,
+        prev_vis_min_area: float = 0.20,
+        num_recent_ptrs: int = 6,
+        num_long_ptrs: int = 10,
+        long_ptr_stride: int = 8,
+        qual_write_thresh: float = 0.35,
+        p8_dim: int = 256,
+        corr_s8_dim: int = 32,
+        corr_s8_radius: int = 2,
+        reid_dim: int = 64,
+        num_reid_pos: int = 4,
+        num_reid_neg: int = 4,
+        reid_div_thresh: float = 0.85,
+        reid_out_hidden: int = 32,
+    ) -> None:
+        super().__init__(
+            mem_dim=mem_dim,
+            num_layers=num_layers,
+            num_heads=num_heads,
+            max_recent_frames=max_recent_frames,
+            num_object_slots=num_object_slots,
+            corr_dim=corr_dim,
+            disc_dim=disc_dim,
+            max_corr_tokens=max_corr_tokens,
+            prev_vis_conf_thresh=prev_vis_conf_thresh,
+            prev_vis_min_area=prev_vis_min_area,
+            num_recent_ptrs=num_recent_ptrs,
+            num_long_ptrs=num_long_ptrs,
+            long_ptr_stride=long_ptr_stride,
+            qual_write_thresh=qual_write_thresh,
+            p8_dim=p8_dim,
+            corr_s8_dim=corr_s8_dim,
+            corr_s8_radius=corr_s8_radius,
+        )
+        self.obj_ptr = ReIDObjPtrCrossAttnModule(
+            mem_dim=mem_dim,
+            num_heads=num_heads,
+            num_recent_ptrs=num_recent_ptrs,
+            num_long_ptrs=num_long_ptrs,
+            long_ptr_stride=long_ptr_stride,
+            reid_dim=reid_dim,
+            num_reid_pos=num_reid_pos,
+            num_reid_neg=num_reid_neg,
+            reid_div_thresh=reid_div_thresh,
+            reid_out_hidden=reid_out_hidden,
+        )

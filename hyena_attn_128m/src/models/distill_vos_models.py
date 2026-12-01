@@ -61,6 +61,7 @@ from .temporal_mem_attn import (
     MemoryBankAttentionPropagatorMS8Corr,
     MemoryBankAttentionPropagatorMultiMask,
     MemoryBankAttentionPropagatorObjPtr,
+    MemoryBankAttentionPropagatorReIDPtr,
     MemoryBankAttentionPropagatorS8Corr,
     MemoryBankAttentionPropagatorV2,
     MemQualityHead,
@@ -184,6 +185,12 @@ WAVE22_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     "vid_vit5_s8_sprint_mems8_128m",
 )
 
+# Wave 24 Unbundled `CompMemEnc` Isolation & NoPE / Non-Decaying ReID + Hard-Distractor Pointer Slots (~128M ± 2%)
+WAVE24_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
+    "vid_vit5_s8_sprint_compmem_only_128m",
+    "vid_vit5_s8_sprint_reidptr_128m",
+)
+
 # Full registry exposed by build_distill_vos_model
 SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     DISTILL_ARCH_NAMES
@@ -201,6 +208,7 @@ SUPPORTED_DISTILL_ARCH_NAMES: Tuple[str, ...] = (
     + WAVE20_DISTILL_ARCH_NAMES
     + WAVE21_DISTILL_ARCH_NAMES
     + WAVE22_DISTILL_ARCH_NAMES
+    + WAVE24_DISTILL_ARCH_NAMES
 )
 
 # Unified multi-scale feature dims exposed by ALL models for fair Feature-KD
@@ -454,6 +462,31 @@ class CausalVideoDistillVOS(BaseDistillVOS):
                 num_recent_ptrs=6,
                 num_long_ptrs=10,
                 long_ptr_stride=8,
+            )
+        elif self.propagator_version == "reidptr_s8corr_memv3_16":
+            self.propagator = MemoryBankAttentionPropagatorReIDPtr(
+                mem_dim=mem_dim,
+                num_layers=mem_num_layers,
+                num_heads=8,
+                max_recent_frames=max_recent_frames,
+                num_object_slots=16,
+                corr_dim=128,
+                disc_dim=64,
+                max_corr_tokens=2048,
+                prev_vis_conf_thresh=0.35,
+                prev_vis_min_area=0.20,
+                num_recent_ptrs=6,
+                num_long_ptrs=10,
+                long_ptr_stride=8,
+                qual_write_thresh=0.35,
+                p8_dim=p8_dim,
+                corr_s8_dim=32,
+                corr_s8_radius=2,
+                reid_dim=64,
+                num_reid_pos=4,
+                num_reid_neg=4,
+                reid_div_thresh=0.85,
+                reid_out_hidden=32,
             )
         elif self.propagator_version == "mems8_memv3_16":
             self.propagator = MemoryBankAttentionPropagatorMemS8(
@@ -1288,12 +1321,16 @@ def _build_distill_vos_model_impl(
         "vid_vit5_s8_sprint_ms8film_128m",
         "vid_vit5_s8heavy_sprint_128m",
         "vid_vit5_s8_sprint_mems8_128m",
+        "vid_vit5_s8_sprint_compmem_only_128m",
+        "vid_vit5_s8_sprint_reidptr_128m",
     ):
         is_hgha = arch_name in ("vid_vit5_s8_hgha_corr16_128m", "vid_vit5_s8_hgha_itercorr_128m")
         is_sprint_deep = arch_name == "vid_vit5_s8_sprint_deep_memiou_128m"
         is_s8heavy = arch_name == "vid_vit5_s8heavy_sprint_128m"
         is_ms8film = arch_name == "vid_vit5_s8_sprint_ms8film_128m"
         is_mems8 = arch_name == "vid_vit5_s8_sprint_mems8_128m"
+        is_compmem_only = arch_name == "vid_vit5_s8_sprint_compmem_only_128m"
+        is_reidptr = arch_name == "vid_vit5_s8_sprint_reidptr_128m"
         is_sprint = arch_name in (
             "vid_vit5_s8_sprint_mfcorr16_128m",
             "vid_vit5_s8_sprint_discmf_128m",
@@ -1306,9 +1343,11 @@ def _build_distill_vos_model_impl(
             "vid_vit5_s8_sprint_ms8film_128m",
             "vid_vit5_s8heavy_sprint_128m",
             "vid_vit5_s8_sprint_mems8_128m",
+            "vid_vit5_s8_sprint_compmem_only_128m",
+            "vid_vit5_s8_sprint_reidptr_128m",
         )
         is_s8corr = arch_name in ("vid_vit5_s8_sprint_s8corr_128m", "vid_vit5_s8heavy_sprint_128m")
-        is_ps4_memv3 = arch_name == "vid_vit5_s8_sprint_ps4_memv3_128m"
+        is_ps4_memv3 = arch_name in ("vid_vit5_s8_sprint_ps4_memv3_128m", "vid_vit5_s8_sprint_compmem_only_128m")
         is_multimask = arch_name == "vid_vit5_s8_sprint_multimask_128m"
         is_memiou = arch_name in ("vid_vit5_s8_sprint_memiou_128m", "vid_vit5_s8_sprint_deep_memiou_128m")
         is_objptr = arch_name == "vid_vit5_s8_sprint_objptr_128m"
@@ -1322,6 +1361,8 @@ def _build_distill_vos_model_impl(
         )
         if arch_name == "vid_vit5_s8_hhha_128m":
             prop_ver = "v1"
+        elif is_reidptr:
+            prop_ver = "reidptr_s8corr_memv3_16"
         elif is_mems8:
             prop_ver = "mems8_memv3_16"
         elif is_ms8film:
@@ -1346,7 +1387,7 @@ def _build_distill_vos_model_impl(
             dec_ver = "ps4x_mems8_unc_itercorr2"
         elif is_ms8film:
             dec_ver = "ps4x_ms8film_unc_itercorr2"
-        elif is_s8corr:
+        elif is_s8corr or is_reidptr:
             dec_ver = "ps4x_s8corr_unc_itercorr2"
         elif is_ps4_memv3:
             dec_ver = "ps4x_unc_itercorr2"
@@ -1358,7 +1399,7 @@ def _build_distill_vos_model_impl(
             dec_ver = "itercorr2"
         else:
             dec_ver = "v1"
-        enc_ver = "comp_aware" if (is_s8corr or is_ms8film or is_mems8) else "shared"
+        enc_ver = "comp_aware" if (is_s8corr or is_ms8film or is_mems8 or is_compmem_only or is_reidptr) else "shared"
         if is_sprint_deep:
             # Wave-18 SPRINT-Deep 20-Block (5x H-G-A-A, D=640, heads=10, hidden=2816=11x256) -> 129.021M exact!
             block_pattern: Tuple[str, ...] = ("H_st", "G_st", "A_asym", "A_asym")

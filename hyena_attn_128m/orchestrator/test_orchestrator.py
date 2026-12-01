@@ -44,8 +44,7 @@ def test_cluster_inventory_zero_confounder_slots() -> None:
     cfg = load_distill_config(CLUSTER_DISTILL_YAML)
     hosts = cfg["hosts"]
     assert set(hosts.keys()) == {"foureyes", "ripper", "work", "loki", "acorn", "cashew"}
-    assert hosts["foureyes"]["cuda_home"] == "/usr/local/cuda-13.2"
-    for rh in ("ripper", "work", "loki", "acorn", "cashew"):
+    for rh in ("foureyes", "ripper", "work", "loki", "acorn", "cashew"):
         assert hosts[rh]["cuda_home"] == "/usr/local/cuda-13.4"
     assert hosts["cashew"]["hf_sync_mode"] == "lan_from"
     assert hosts["cashew"]["hf_sync_source_host"] == "acorn"
