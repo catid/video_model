@@ -1,6 +1,6 @@
 # Workstream B Report: GMoE (arXiv:2611.36205) vs LatentMoE on Blackwell sm_103
 
-_Status: final for 200M & complete 10-arm 1B Leaderboard (incl. symmetric 2×2 `{vanilla, wake} × {1.2e-3, opt-LR}` factorial); FG-wake-1B control in flight. Tables regenerate with `bench/analyze_runs.py`._
+_Status: final — complete 200M & 11-arm 1B Leaderboard (incl. symmetric 2×2 `{vanilla, wake} × {1.2e-3, opt-LR}` factorial + `FG-wake-1B` negative control). Tables regenerate with `bench/analyze_runs.py`._
 
 ## TL;DR
 - **Does GMoE (arXiv:2611.36205) learn faster than LatentMoE?** At T128 (`d=768, d_sub=192`, `128.9M` active / `1.445B`
@@ -10,15 +10,21 @@ _Status: final for 200M & complete 10-arm 1B Leaderboard (incl. symmetric 2×2 `
   - **200M tokens at shared `LR = 1.2e-3` (3 seeds):** `GMoE-G4` `3.8205 ± 0.008` trails `LatentMoE-α4` `3.7962 ± 0.0045`
     by `+0.024` at every checkpoint; ~20 fixed-LR GMoE variants were tested without overtaking `LatentMoE` (2-seed 200M
     wake at `1.2e-3`: `LatentMoE` `3.7734 ± 0.0011` vs `GMoE` `3.8014 ± 0.0195`).
-  - **Complete `1.000B`-token symmetric `2 × 2` (`{vanilla, wake} × {1.2e-3, opt-LR}`) factorial (`seed=0`, §4.3c):**
+  - **Complete `1.000B`-token symmetric `2 × 2` (`{vanilla, wake} × {1.2e-3, opt-LR}`) factorial + `FG-wake-1B` control (`seed=0`, §4.3c):**
     Optimal peak LR (`FG 1.2e-3 → LatentMoE 8.4e-4 → GMoE 6.0e-4`) and router wakeup (`γ=32, aux=0, prop u=0.01,
-    router_wd=0, ε=1e-16`) compose with **`92.0%` (`LatentMoE`) and `89.2%` (`GMoE`) orthogonal additivity**:
-    - **`LatentMoE-α4-wake @ 8.4e-4`:** **`3.3175`** (**10-arm SOTA**, `−0.0400` vs `1.2e-3` vanilla, **`−0.0338` vs
-      `FG-1B`**, **`−0.0983` vs `Dense-128M`**, **`maxvio = 2.35`** — lowest of all 10 runs!).
+    router_wd=0, ε=1e-16`) compose with **`92.0%` (`LatentMoE`) and `89.2%` (`GMoE`) orthogonal additivity**, yielding an
+    **unconfounded best-per-family `1B` ranking: `LatentMoE-α4` (`3.3175`) < `GMoE-G4` (`3.3315`) < `FG` (`3.3513`) <<
+    `Dense-128M` (`3.4158` isotime)**:
+    - **`LatentMoE-α4-wake @ 8.4e-4`:** **`3.3175`** (**11-arm SOTA**, `−0.0400` vs `1.2e-3` vanilla, **`−0.0338` vs
+      `FG-1B`**, **`−0.0983` vs `Dense-128M`**, **`maxvio = 2.35`** — lowest of all 10 MoE runs!).
     - **`GMoE-G4-wake-affine @ 6.0e-4`:** **`3.3315`** (`−0.0322` vs `1.2e-3` vanilla, **`−0.0198` vs `FG-1B`**, `maxvio =
       2.46`, **`|b|max = 0.0123`** — curing `1.2e-3`'s `L2` overshoot `zrms` `10.7×` from `0.0092 → 0.0983`). `LatentMoE`
-      retains a `−0.0140` wake edge because `W_r x` (`d=768`) is decoupled from `W_down`'s early-layer damping.
-      *(Caveat: `FG-1B` used the vanilla recipe; `t128_fg_wake_1B_s0` is running as the explicit wake control.)*
+      retains a `−0.0140` wake edge (`71%` opening in the last `3k` cooldown steps) from higher `8.4e-4` temperature +
+      decoupled `W_r x` (`d=768`).
+    - **`FG-wake-1B @ 1.2e-3` negative control (`3.3602`, `+0.0089` worse than vanilla `FG-1B` `3.3513`):** Closes `#1634`
+      rigorously — without a separate bottleneck (`W_down` or `inner_norm`), `Block.n2` cannot damp `γ=32` without starving
+      `FG`'s `shared` SwiGLU (`L1 n2_rms = 0.084 → ~142×` attenuation) while unattenuated layers (`L0/L11 pmax = 0.9997 /
+      0.9843`) hit router runaway (`maxvio = 9.33`, `|b|max = 0.996`).
     - **Zero-confound optimal-LR vanilla triad (`aux=1e-3 + sign`):** **`LatentMoE-α4 @ 8.4e-4` (`3.3410`)** and
       **`GMoE-G4 @ 6.0e-4` (`3.3416`)** tie within **`+0.0006` nats (`0.6` mnat)** and **both overtake `FG-1B @ 1.2e-3`
       (`3.3513`) by `−0.0103 / −0.0097`**, with `GMoE` leading on **`20/21` evals in `20k–30k`** at `1.73×` tighter balance
@@ -33,7 +39,7 @@ _Status: final for 200M & complete 10-arm 1B Leaderboard (incl. symmetric 2×2 `
     wake), while FG runs `18–21%` faster (`111.5 ms/step`).
   - At **850 s** (~14 min, 200M MoE budget), Dense-128M (`3.7104` at 351M tok) beats every MoE arm because `1.75×` step
     speed outweighs early MoE sample efficiency.
-  - At **4132–4306 s** (`69–72 min`, 1B MoE budget), **all nine `1B` MoE runs crush `Dense-128M` (`3.4158` at `53,552`
+  - At **4132–4306 s** (`69–72 min`, 1B MoE budget), **all ten `1B` MoE runs crush `Dense-128M` (`3.4158` at `53,552`
     steps = `1.755B` unique tokens, `--shards 18`) by `−0.0521` to `−0.0983` nats**. Equal-wall-clock break-even vs `FG-1B`
     (`111.5 ms/step`) is `< 115.8 ms/step` (tuned vanilla) / `< 126.8 ms/step` (`Latent-wake @ 8.4e-4`, which already leads
     `FG-1B` on WSD-matched 1-GPU eager wall-clock!) — beaten by `torch.compile` (`88.2 ms/step`) and `8× B300` EP.
@@ -249,7 +255,7 @@ for every arm. Code: `pilot_code_v6`.
 - **Best recipe per family (γ=32, free input scale), 2 seeds each: LatentMoE 3.7734 ± 0.0011 vs GMoE 3.8014 ± 0.0195,
   Δ = 0.028** in LatentMoE's favour. The GMoE recipe is also 18× noisier across seeds.
 
-### 4.3c Horizon: 1B tokens — Complete 10-arm Leaderboard & Symmetric `2 × 2` Factorial (seed 0, `--shards 12`, `gemini2` GB300)
+### 4.3c Horizon: 1B tokens — Complete 11-arm Leaderboard & Symmetric `2 × 2` Factorial (seed 0, `--shards 12`, `gemini2` GB300)
 
 | Rank | Arm (`1.000B` tok; `Dense` `1.755B`) | Recipe & LR | `ms/step` (`train_s`) | VRAM | `maxvio` | `\|b\|max` | `β` (`200M→1B`) | **Final** | **Δ vs `1.2e-3` Van.** | **Δ vs `FG-1B`** | **Δ vs `Dense`** |
 |---:|---|---|---|---|---|---|---|---|---|---|---|
@@ -259,44 +265,45 @@ for every arm. Code: `pilot_code_v6`.
 | 4 | **`LatentMoE-α4 @ 8.4e-4`** (`N=1024, K=32`) | **vanilla, `8.4e-4`** | `135.4` (`4132 s`) | `62.63 GiB` | `4.89` | `0.331` | `0.0786` | **`3.3410`** | `−0.0165` | `−0.0103` | `−0.0748` |
 | 5 | **`GMoE-G4 @ 6.0e-4`** (`G=4, N'=256, K'=8`) | **vanilla, `6.0e-4`** | `135.8` (`4145 s`) | `64.25 GiB` | `2.82` | `1.261` | **`0.0790`** | **`3.3416`** | `−0.0221` | `−0.0097` | `−0.0742` |
 | 6 | **`GMoE-G4-wake-affine @ 1.2e-3`** (`G=4, N'=256, K'=8`) | `wake, γ=32`, `1.2e-3` | `141.1` (`4306 s`) | `64.25 GiB` | `4.13` | `0.023` | `0.0763` | **`3.3497`** | `−0.0140` | `−0.0016` | `−0.0661` |
-| 7 | **`FG-1B` (`N=256, K=8`)** | **vanilla, `1.2e-3`** | **`111.5`** (`3403 s`) | **`55.40 GiB`** | `6.07` | `1.314` | `0.0734` | **`3.3513`** | `0.0000` | `0.0000` | `−0.0645` |
+| 7 | **`FG-1B` (`N=256, K=8`)** | **vanilla, `1.2e-3`** | **`111.5`** (`3403 s`) | `55.40 GiB` | `6.07` | `1.314` | `0.0734` | **`3.3513`** | `0.0000` | `0.0000` | `−0.0645` |
 | 8 | **`LatentMoE-α4` vanilla** (`N=1024, K=32`) | vanilla, `1.2e-3` | `135.8` (`4143 s`) | `62.63 GiB` | `6.55` | `0.330` | `0.0771` | **`3.3575`** | `0.0000` | `+0.0062` | `−0.0583` |
-| 9 | **`GMoE-G4` vanilla** (`G=4, N'=256, K'=8`) | vanilla, `1.2e-3` | `136.6` (`4168 s`) | `64.25 GiB` | `6.14` | `1.728` | `0.0777` | **`3.3637`** | `0.0000` | `+0.0124` | `−0.0521` |
-| 10 | **`Dense-128M` (`isotime`, `53,552` st)** | dense, `1.2e-3` | `77.4` (`4143 s`) | `38.54 GiB` | `0.00` | — | `0.0552`* | **`3.4158`** | — | `+0.0645` | `0.0000` |
+| 9 | **`FG-wake-1B` (`N=256, K=8`)** | **`wake, γ=32`, `1.2e-3`** | `112.6` (`3436 s`) | **`55.39 GiB`** | `9.33` | `0.996` | — (`1B`-only) | **`3.3602`** | **`+0.0089`** | `+0.0089` | `−0.0556` |
+| 10 | **`GMoE-G4` vanilla** (`G=4, N'=256, K'=8`) | vanilla, `1.2e-3` | `136.6` (`4168 s`) | `64.25 GiB` | `6.14` | `1.728` | `0.0777` | **`3.3637`** | `0.0000` | `+0.0124` | `−0.0521` |
+| 11 | **`Dense-128M` (`isotime`, `53,552` st)** | dense, `1.2e-3` | `77.4` (`4143 s`) | `38.54 GiB` | `0.00` | — | `0.0552`* | **`3.4158`** | — | `+0.0645` | `0.0000` |
 
 *\*Dense `β = 0.0552` is fitted from `200M` (`3.8511`) to `1.755B` (`3.4158`).*
 
-**Symmetric `2 × 2` (`{vanilla, wake} × {1.2e-3, opt-LR}`) `1.000B`-token factorial:**
+**Symmetric `2 × 2` (`{vanilla, wake} × {1.2e-3, opt-LR}`) `1.000B`-token factorial + `FG` wake control:**
 
 | Family (`1.000B` tok, `s0`) | Vanilla @ `1.2e-3` | Opt-LR Vanilla (`Δ_LR`) | Wake @ `1.2e-3` (`Δ_wake`) | **Wake @ Opt-LR (`Δ_comb`)** | Sum `Δ_LR + Δ_wake` | Additivity |
 |---|---|---|---|---|---|---|
 | **`LatentMoE-α4`** (`opt = 8.4e-4`) | `3.3575` | `3.3410` (`−0.0165`) | `3.3305` (`−0.0270`) | **`3.3175` (`−0.0400`)** | `−0.0435` | **`92.0%`** |
 | **`GMoE-G4`** (`opt = 6.0e-4`) | `3.3637` | `3.3416` (`−0.0221`) | `3.3497` (`−0.0140`) | **`3.3315` (`−0.0322`)** | `−0.0361` | **`89.2%`** |
+| **`FG` (`opt = 1.2e-3`, control)** | **`3.3513`** | `3.3513` (`0.0000`) | `3.3602` (**`+0.0089`**) | `3.3602` (`+0.0089`) | `+0.0089` | *(degrades)* |
 | **Δ (`GMoE − Latent`)** | `+0.0062` | **`+0.0006`** | `+0.0192` | **`+0.0140`** | — | — |
 
 **Step-matched `1B` MoE curves (`val_loss`):**
 
-| step | tok | **`LW@8.4e-4`** | `LW@1.2e-3` | **`GW@6.0e-4`** | `LV@8.4e-4` | `GV@6.0e-4` | `GW@1.2e-3` | **`FG@1.2e-3`** | `LV@1.2e-3` | `GV@1.2e-3` |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 500 | 16M | 5.7152 | 5.6170 | 5.7250 | 5.8130 | 5.9325 | **5.5254** | 5.6500 | 5.7000 | 5.6928 |
-| 1,000 | 33M | 4.9495 | 4.9068 | 5.0101 | 5.0783 | 5.1245 | **4.8870** | 4.9209 | 4.9743 | 4.9549 |
-| 6,000 | 197M | **3.9230** | 3.9388 | 3.9467 | 3.9384 | 3.9660 | 3.9692 | 3.9507 | 3.9664 | 3.9897 |
-| 15,000 | 492M | **3.6826** | 3.7103 | 3.6921 | 3.6963 | 3.7025 | 3.7412 | 3.7229 | 3.7324 | 3.7597 |
-| 20,000 | 655M | **3.6281** | 3.6625 | 3.6347 | 3.6445 | 3.6432 | 3.6937 | 3.6752 | 3.6831 | 3.7107 |
-| 23,500 | 770M | **3.6029** | 3.6407 | 3.6058 | 3.6164 | 3.6127 | 3.6707 | 3.6507 | 3.6602 | 3.6832 |
-| 24,000 | 786M | **3.6006** | 3.6371 | 3.6018 | 3.6127 | 3.6097 | 3.6687 | 3.6498 | 3.6585 | 3.6775 |
-| 24,500 | 803M | **3.5939** | 3.6347 | 3.5969 | 3.6051 | 3.6067 | 3.6626 | 3.6451 | 3.6517 | 3.6737 |
-| 25,000 | 819M | **3.5743** | 3.6112 | 3.5759 | 3.5875 | 3.5862 | 3.6424 | 3.6252 | 3.6319 | 3.6521 |
-| 30,000 | 983M | **3.3294** | 3.3451 | 3.3423 | 3.3528 | 3.3524 | 3.3645 | 3.3652 | 3.3715 | 3.3789 |
-| **30,517** | **1.000B** | **3.3175** | **3.3305** | **3.3315** | **3.3410** | **3.3416** | **3.3497** | **3.3513** | **3.3575** | **3.3637** |
+| step | tok | **`LW@8.4e-4`** | `LW@1.2e-3` | **`GW@6.0e-4`** | `LV@8.4e-4` | `GV@6.0e-4` | `GW@1.2e-3` | **`FG@1.2e-3`** | `LV@1.2e-3` | `FGW@1.2e-3` | `GV@1.2e-3` |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 500 | 16M | 5.7152 | 5.6170 | 5.7250 | 5.8130 | 5.9325 | **5.5254** | 5.6500 | 5.7000 | 5.5590 | 5.6928 |
+| 1,000 | 33M | 4.9495 | 4.9068 | 5.0101 | 5.0783 | 5.1245 | **4.8870** | 4.9209 | 4.9743 | 4.9063 | 4.9549 |
+| 6,000 | 197M | **3.9230** | 3.9388 | 3.9467 | 3.9384 | 3.9660 | 3.9692 | 3.9507 | 3.9664 | 3.9477 | 3.9897 |
+| 15,000 | 492M | **3.6826** | 3.7103 | 3.6921 | 3.6963 | 3.7025 | 3.7412 | 3.7229 | 3.7324 | 3.7242 | 3.7597 |
+| 20,000 | 655M | **3.6281** | 3.6625 | 3.6347 | 3.6445 | 3.6432 | 3.6937 | 3.6752 | 3.6831 | 3.6758 | 3.7107 |
+| 23,500 | 770M | **3.6029** | 3.6407 | 3.6058 | 3.6164 | 3.6127 | 3.6707 | 3.6507 | 3.6602 | 3.6520 | 3.6832 |
+| 24,000 | 786M | **3.6006** | 3.6371 | 3.6018 | 3.6127 | 3.6097 | 3.6687 | 3.6498 | 3.6585 | 3.6489 | 3.6775 |
+| 24,500 | 803M | **3.5939** | 3.6347 | 3.5969 | 3.6051 | 3.6067 | 3.6626 | 3.6451 | 3.6517 | 3.6466 | 3.6737 |
+| 25,000 | 819M | **3.5743** | 3.6112 | 3.5759 | 3.5875 | 3.5862 | 3.6424 | 3.6252 | 3.6319 | 3.6247 | 3.6521 |
+| 30,000 | 983M | **3.3294** | 3.3451 | 3.3423 | 3.3528 | 3.3524 | 3.3645 | 3.3652 | 3.3715 | 3.3739 | 3.3789 |
+| **30,517** | **1.000B** | **3.3175** | **3.3305** | **3.3315** | **3.3410** | **3.3416** | **3.3497** | **3.3513** | **3.3575** | **3.3602** | **3.3637** |
 
-- **Orthogonal additivity of optimal LR + router wakeup (`#1724`–`#1726`, `#1755`):**
+- **Orthogonal additivity of optimal LR + router wakeup (`#1724`–`#1726`, `#1755`, `#1779`):**
   - **`LatentMoE-α4-wake @ 8.4e-4` (`3.3175`)** combines `8.4e-4` (`−0.0165`) and wakeup (`−0.0270`) with **`92.0%`
     additivity (`−0.0400` total)**, leading every checkpoint from `6k → 30.5k`, breaking `3.60` at cooldown onset (`24.5k:
-    3.5939`, cooldown drop `−0.2765`), and setting the **lowest load-balance violation of all 10 runs (`maxvio = 2.35`,
+    3.5939`, cooldown drop `−0.2765`), and setting the **lowest load-balance violation of all 10 MoE runs (`maxvio = 2.35`,
     `|b|max = 0.0399`, `entropy = 5.90`, `12/12` layers awake `pmax = [0.028, 0.007, 0.021, 0.035..0.057]`, monotone
-    `latent_rms = [0.071..0.613]` mean `0.362`)**. *(Caveat: `FG-1B` used the vanilla recipe; `t128_fg_wake_1B_s0` is
-    running as the explicit `FG` wake control.)*
+    `latent_rms = [0.071..0.613]` mean `0.362`)**.
   - **`GMoE-G4-wake-affine @ 6.0e-4` (`3.3315`, @moe-scout `#1726`)** combines `6.0e-4 = 1/√G × 1.2e-3` (`−0.0221`) and
     `wake_affine` (`−0.0140`) with **`89.2%` additivity (`−0.0322` total; steady `−0.0101` over `GMoE @ 6.0e-4` across
     `15k → 30.5k` at identical `−0.2654` vs `−0.2651` cooldown drop)**, slashing `|b|max` **`102×`** (`1.261 → 0.0123`)
@@ -308,6 +315,17 @@ for every arm. Code: `pilot_code_v6`.
     **`1.2`-mnat tie with `LatentMoE-wake @ 8.4e-4` at `24,000` (`3.6018 vs 3.6006`; `27,500`: `3.4539 vs 3.4499`,
     `+0.0040`)**; **`71%` (`+0.0100`) of the `+0.0140` final gap opens in the last `3,000` cooldown steps (`27.5k → 30.5k`:
     `−0.1224 vs −0.1324`)** from `8.4e-4`'s `1.4×` higher SGD temperature + `LatentMoE`'s decoupled `W_r x` in `L0..L2`.
+  - **`FG-wake-1B @ 1.2e-3` negative control (`3.3602`, `#1766`, `#1768`, `#1779`) closes `#1634` in favour of subspace MoE:**
+    Applying the identical `γ=32` wake recipe (`aux=0, prop u=0.01, router_wd=0, ε=1e-16`) to `FG` (`N=256, K=8`, also
+    `FG`'s optimal `1.2e-3` LR) **degrades `FG` by `+0.0089` nats** (`3.3602` vs `3.3513`, `maxvio = 9.33` worst of all 10
+    MoE runs, `|b|max = 0.9962` pinned at the `1.0` clip ceiling, `entropy = 3.87`), trailing `Latent-wake @ 1.2e-3` by
+    `+0.0297` and `GMoE-wake-affine @ 1.2e-3` by `+0.0105`. Because `FG` lacks a separate subspace input projection
+    (`W_down` or `inner_norm`), `Block.n2` feeds `shared` (`I_s=960`), `routed` (`γ=32`), and `W_r` simultaneously:
+    damping `γ=32` shrinks `Block.n2` RMS (`n2_rms = [0.271, 0.084, 0.220, 0.109..0.322, 0.787]`, starving `L1`'s SwiGLU
+    `shared` branch by `1/0.084² ≈ 142×`) while unattenuated layers (`L0, L11, L2`) suffer `W_r · n2` router collapse
+    (`pmax = [0.9997, 0.0096, 0.5347, 0.0387..0.1985, 0.9843]`). This proves `γ=32` router wakeup is **architecturally
+    enabled by a dedicated bottleneck gain** (`LatentMoE`'s `W_down` or `GMoE`'s `inner_norm`), yielding a zero-confound
+    best-per-family `1B` ranking: **`LatentMoE-α4` (`3.3175`) < `GMoE-G4` (`3.3315`) < `FG` (`3.3513`) << `Dense-128M` (`3.4158`)**.
 - **Zero-confound vanilla `1B` triad (`#1676`–`#1689`):** Under 100% identical `aux=1e-3 + sign` routing at each family's
   verified `200M` argmin LR (`FG 1.2e-3`, `LatentMoE 8.4e-4`, `GMoE 6.0e-4 = 1/√G × 1.2e-3`), **both `4×`-subspace
   families overtake `FG-1B` (`3.3513`) by `−0.0103` (`Latent 3.3410`) and `−0.0097` (`GMoE 3.3416`), tying within
@@ -321,7 +339,7 @@ for every arm. Code: `pilot_code_v6`.
     `+7.1%`**) out-scales `FG @ 1.2e-3` (`β = 0.0734`, crossing `FG` around `~600M` tokens; `0.964B / 0.962B` tokens to
     hit `3.3513`) and `Dense-128M` (`β = 0.0552`).
 - **3-phase `GMoE-wake-affine @ 1.2e-3` (`3.3497`) vs `Latent-wake @ 1.2e-3` (`3.3305`, `#1633`–`#1658`):** At `1.2e-3`,
-  `GMoE-wake-affine` leads all 10 runs at `500..1,000` (`5.5254 / 4.8870`), holds the quadratic `γ · γ_norm² = 1`
+  `GMoE-wake-affine` leads all 10 MoE runs at `500..1,000` (`5.5254 / 4.8870`), holds the quadratic `γ · γ_norm² = 1`
   (`zrms = 2/√32 = 0.3536`) equilibrium in `L6..L10` (`mean 0.358`), overshoots `L2` to `zrms = 0.0092, pmax = 0.0041`
   (muting `L2` `99.93%`), and drops `−0.3190` over `24k → 30,517` to overtake `FG-1B` (`3.3497 vs 3.3513`), while
   `Latent-wake @ 1.2e-3` (`3.3305`, `−9.0%` plateau tokens vs `FG-1B`) avoids `L2` starvation via decoupled `W_r x`.
@@ -363,7 +381,7 @@ iso-step.
 - **Short budget (`850 s` = one 200M MoE run):** Dense-128M sees `351M` tokens (`10,722` steps) and reaches **`3.7104`**,
   beating every 200M MoE arm (best: FG at `3.7713`).
 - **Medium budget (`4132–4306 s = 69–72 min` = 1B narrow-MoE wall-clock, same `gemini2` GB300):**
-  **All nine `1B` MoE runs decisively cross over and beat Dense-128M at equal eager wall-clock**, despite Dense consuming
+  **All ten `1B` MoE runs decisively cross over and beat Dense-128M at equal eager wall-clock**, despite Dense consuming
   **`1.755B`** unique tokens (`53,552` steps at `77.37 ms/step = 423.5k tok/s`, `--shards 18`):
 
   | arm (`s0`) | LR | steps (tokens) | ms/step (`train_s`) | VRAM | `~815 s` | `~2037 s` | `~3403 s` (`FG` end) | **final (`≤ 4306 s`)** | **Δ vs Dense** |
@@ -374,8 +392,9 @@ iso-step.
   | **LatentMoE-α4-1B** | **`8.4e-4`** | `30,517` (`1.000B`) | `135.4` (**`4132 s`**) | `62.63 GiB` | `3.9384` (`808 s`) | `3.6963` (`2028 s`) | `3.5875` (`3384 s`) | **`3.3410`** (`4132 s`) | **`−0.0748`** |
   | **GMoE-G4-1B** | **`6.0e-4`** | `30,517` (`1.000B`) | `135.8` (`4145 s`) | `64.25 GiB` | `3.9660` (`813 s`) | `3.7025` (`2034 s`) | `3.5862` (`3394 s`) | **`3.3416`** (`3.3417` @ `4143 s`) | **`−0.0742`** |
   | **GMoE-G4-wake-affine-1B** | `1.2e-3` | `30,517` (`1.000B`) | `141.1` (`4306 s`) | `64.25 GiB` | `3.9692` (`845 s`) | `3.7506` (`2045 s`) | `3.6687` (`3386 s`) | **`3.3497`** (`3.3887` @ `4162 s`) | **`−0.0661`** |
-  | **FG-1B** (`N=256, K=8`) | `1.2e-3` | `30,517` (`1.000B`) | `111.5` (**`3403 s`**) | `55.40 GiB` | **`3.8840`** (`830 s`) | **`3.6876`** (`2058 s`) | **`3.3513`** (`3403 s`) | **`3.3513`** (`3403 s`) | **`−0.0645`** |
+  | **FG-1B** (`N=256, K=8`) | `1.2e-3` | `30,517` (`1.000B`) | `111.5` (**`3403 s`**) | `55.40 GiB` | `3.8840` (`830 s`) | **`3.6876`** (`2058 s`) | **`3.3513`** (`3403 s`) | **`3.3513`** (`3403 s`) | **`−0.0645`** |
   | **LatentMoE-α4-1B** | `1.2e-3` | `30,517` (`1.000B`) | `135.8` (`4143 s`) | `62.63 GiB` | `3.9664` (`811 s`) | `3.7324` (`2033 s`) | `3.6319` (`3393 s`) | **`3.3575`** (`4143 s`) | **`−0.0583`** |
+  | **FG-wake-1B** (`N=256, K=8`) | `1.2e-3` | `30,517` (`1.000B`) | `112.6` (`3436 s`) | `55.39 GiB` | **`3.8822`** (`841 s`) | `3.6943` (`2024 s`) | `3.3739` (`3378 s`) | **`3.3602`** (`3436 s`) | **`−0.0556`** |
   | **GMoE-G4-1B** | `1.2e-3` | `30,517` (`1.000B`) | `136.6` (`4168 s`) | `64.25 GiB` | `3.9897` (`813 s`) | `3.7597` (`2040 s`) | `3.6521` (`3410 s`) | **`3.3637`** (`4168 s`) | **`−0.0521`** |
   | **Dense-128M (`isotime`)** | `1.2e-3` | `53,552` (`1.755B`) | **`77.4`** (`4143 s`) | **`38.54 GiB`** | `3.9060` (`812 s`) | `3.7537` (`2050 s`) | `3.6855` (`3404 s`) | **`3.4158`** (`4143 s`) | `0.0000` |
 
