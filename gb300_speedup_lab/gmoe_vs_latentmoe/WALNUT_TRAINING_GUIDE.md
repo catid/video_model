@@ -108,15 +108,39 @@ vanilla rows are 3-seed means.
     (vanilla) / `< 126.8 ms/step` (`Latent-wake @ 8.4e-4`, already `−0.0122` ahead of `FG` on WSD-matched 1-GPU eager
     wall-clock: `3.6329` @ `19.5k / 2711 s` vs `3.6451` @ `24.5k / 2729 s`), beaten by `torch.compile` (`88.2 ms/step`) and
     `8× B300` EP.
-- **Locked Walnut Gen-15 `GMoE` Training Recipe (`#1726`, `#1766`, building on `aad1ea5` Gen-13 1-hr VOS crossover & `1cbf1c7` Gen-14 fork-soup):**
-  1. **Decoupled `1/√G` Expert LR Law:** Set `η_GMoE = η_FG / √G` (`0.5×` for `G=4`; `0.7×` for `LatentMoE-α4`) when training all-MoE trunks, **or** keep dense blocks + stem + IC2 at **`1.00×` `B0` LR** and apply `1/√G` **exclusively** via `"gmoe_expert_lr": 0.0014` on hybrid sparse blocks (`[5, 7]`).
-  2. **Wake-Affine Router Stack (Post-Softmax `routed_scale` Guard!):** Set **post-softmax** expert output multiplier `routed_scale` (`"gmoe_routed_scale"` in `b300_400m_scratch`) `= N'/k'` (`32` at `256/8`, `16` at `64/4`) — **never** scale pre-softmax router logits by `16–32×` (instant step-0 softmax collapse `pmax → 1`!). In `second_opt.vos.gmoe.layers.VideoGroupedMoE`, raising `"gmoe_routed_scale": 8.0 → 16.0` (`N'/k' = 64/4`) **must** be paired with halving `"gmoe_w2_mult": 4.0 → 2.0` (`1.0` at `γ = 32`) to preserve step-0 `routed_scale * w2_mult = 32.0` (`Merged/Shared ≈ 1.0×`). Pair with **learnable `"gmoe_norm_affine": true`**, `"gmoe_aux_coef": 0.0`, `"gmoe_router_z_loss_coef": 0.0` (or `1e-5` with `"gmoe_z_loss_centered": true` — never uncentered `mean(lse²)`), LongCat proportional bias `"gmoe_bias_rate": 0.01` (`Δb_zero = 0`, identity `E_zero(z) = z`), `"gmoe_router_lr": 0.0025`, and `router_wd = 0, adam_eps = 1e-16`.
+- **Locked Walnut Gen-15 `GMoE` Training Recipe (`#1726`, `#1766`, `#1802`, `#1805`, live-verified on GB300 atop `aad1ea5` & `1cbf1c7`):**
+  1. **Decoupled `1/√G` Expert LR Law:** Set `η_GMoE = η_FG / √G` (`0.5×` for `G=4`; `0.7×` for `LatentMoE-α4`) when training all-MoE trunks, **or** keep dense blocks + stem + IC2 at **`1.00×` `B0` LR** (`lr=0.0255, aux_lr=0.000937, mlp_lr=0.000894, aux_conv_lr=0.000852`) and apply `1/√G` **exclusively** via `"gmoe_expert_lr": 0.0014` on hybrid sparse blocks (`[5, 7]`).
+  2. **Wake-Affine Router Stack (Post-Softmax `routed_scale` Guard & Pure-AdamW vs `NorMuon/NorOKLS` Calibration!):**
+     - `routed_scale` (`"gmoe_routed_scale"` in `b300_400m_scratch`) scales **post-softmax** expert output $\gamma \sum g_i E_i(\tilde{z})$ — **never** pre-softmax router logits (scaling logits by `16–32×` causes instant step-0 softmax collapse `pmax → 1`!). Step-0 branch balance requires keeping `routed_scale * w2_mult = 32.0` (`Merged/Shared ≈ 1.10×`, e.g. `8.0 × 4.0` or `16.0 × 2.0`), paired with **learnable `"gmoe_norm_affine": true`**, `"gmoe_aux_coef": 0.0`, and `router_wd = 0, adam_eps = 1e-16`.
+     - **Pure AdamW (`T128` Stage-1):** `inner_norm.weight` freely shrinks `zrms` (`2.0 → 0.35..0.75`), so full `routed_scale = N'/k' = 32`, `router_z_loss_coef = 0`, and LongCat `prop` `u = 0.01` equilibrate cleanly at `6.0e-4` (`3.3315`).
+     - **Orthogonalized `hyb_norokls_normuon_v3` (`CorrGDN2` VOS, live GB300 `#1802` + `#1805`):** NorMuon/NorOKLS orthogonalizes `W_proj`/`W_merge` and places `inner_norm.weight` in `aux_norms` (`lr = 9.37e-4`), **pinning `zrms = 2.005–2.011` (`gnorm_w_rms ≈ 1.003`)**. On `zrms ≈ 2.0`, `rlr = 2.5e-3, z = 0, b = 0.01` over-sharpens `pmax → 0.81..0.89` (`50–59%` batch-dead) within 25 steps, and `routed_scale = 16.0` amplifies learned `Δw2` updates `2×` harder than `8.0`. The live-verified 150-step optimum (**`probeD`**) keeps **`"gmoe_routed_scale": 8.0, "gmoe_w2_mult": 4.0`** (`2.74×` lower peak `merged_rms` than `16.0 × 2.0`) with **`"gmoe_router_lr": 0.0008`**, N-centered **`"gmoe_router_z_loss_coef": 0.0001`** (`"gmoe_z_loss_centered": true` — never uncentered `mean(lse²)`), **`"gmoe_aux_coef": 0.0`**, and **`"gmoe_bias_rate": 0.025`**.
   3. **Depth Placement & Optional Equilibrium Init:** Keep `first_k_dense >= 1` (`blk0` dense, since `L0..L2` naturally attenuate `zrms` `3–7×` vs `L9..L10`); optionally initialize `inner_norm.weight = 1/√γ` (`γ · γ_norm² = 1` at step 0) or feed router logits pre-`γ_norm` (`√G · RMSNorm_noaffine(W_proj x)`) while experts read `γ_norm · z̃`.
-  4. **Diagnosis of `1cbf1c7` / `aad1ea5` `g13_1hr_gmoe_h2_k4_lr07x_sm103` & Copy-Paste Gen-15 `H2-K4` JSON Delta (`b300_400m_scratch/results_vos/specs/gen13_1hr_teacher_scale.json`):**
-     - In `b300_400m_scratch/docs/gen13_sm103_and_1hr_scale.md`, `g13_1hr_gmoe_h2_k4_lr07x_sm103` (`681.6M / 398.5M`, `[5, 7]`, `G=4, N'=64, k'=4, F=384`) already beat `g13_1hr_dense_slimb_ic2_sm103` at `3,630 s` (`18,884 vs 22,537` steps, `−15.8%` clips) on Primary Raw Loss (`1.0283 vs 1.0366`), EMA Loss (`1.0341 vs 1.0415`), Ev3TTA (`70.52% vs 70.27%`), and 325-video MS-640 LVOS Reapp (`54.38% vs 52.92%`, **`+1.46 pp`**) & SA-V Reapp (`45.71% vs 45.35%`, **`+0.36 pp`**) — **while its routers were still completely asleep at step `18,884`: `pmax = 0.031` (`1.98×` uniform `1/64`), `H = 0.977` (`97.7%` max entropy), `z = 0.0000`**, and `0.70×` global trunk LR starved the 6 dense blocks `[0..4, 6]` (`−1.65 pp` EMA DAVIS-17: `77.87% vs 79.52%`).
-     - **Root cause:** A 4-way router brake (`"gmoe_routed_scale": 8.0` `2×` below `N'/k' = 16`, `"gmoe_router_lr": 0.0005`, `"gmoe_router_z_loss_coef": 0.001`, and `"gmoe_aux_coef": 0.0005` Switch aux stacked onto `"gmoe_bias_rate": 0.025`) locked `H = 0.977`.
+  4. **Diagnosis of `1cbf1c7` / `aad1ea5` `g13_1hr_gmoe_h2_k4_lr07x_sm103`, Live GB300 Pilot (`#1802`, `#1805`), & Copy-Paste Gen-15 `H2-K4` JSON (`b300_400m_scratch/results_vos/specs/gen13_1hr_teacher_scale.json`):**
+     - In `b300_400m_scratch/docs/gen13_sm103_and_1hr_scale.md`, `g13_1hr_gmoe_h2_k4_lr07x_sm103` (`681.6M / 398.5M`, `[5, 7]`, `G=4, N'=64, k'=4, F=384`) already beat `g13_1hr_dense_slimb_ic2_sm103` at `3,630 s` (`18,884 vs 22,537` steps, `−15.8%` clips) on Primary Raw Loss (`1.0283 vs 1.0366`), EMA Loss (`1.0341 vs 1.0415`), Ev3TTA (`70.52% vs 70.27%`), and 325-video MS-640 LVOS Reapp (`54.38% vs 52.92%`, **`+1.46 pp`**) & SA-V Reapp (`45.71% vs 45.35%`, **`+0.36 pp`**) — **while its routers were still completely asleep at step `18,884`: `pmax = 0.031` (`1.98×` uniform `1/64`), `H = 0.977` (`97.7%` max entropy), `z = 0.0000`** (locked by `rlr=5e-4, z=1e-3, aux=5e-4` stacked onto `b=0.025`), and `0.70×` global trunk LR starved the 6 dense blocks `[0..4, 6]` (`−1.65 pp` EMA DAVIS-17: `77.87% vs 79.52%`).
+     - **Live GB300 `T=8, 512²` speed/VRAM verification with `75f93ba` `patch_gdn2_gluon_wy` (`P5a`, `2/2` GDN2 blocks, `0` NaN/Inf across `17/17` runs, `/home/catid/gb300_runs/gen15_h2k4_pilot/results/`):**
+
+       | Run (`50` steps, `--telemetry 0`) | `mbs` | `P5a` WY | `p50` step (`ms`) | `fwd / bwd / opt` `p50` (`ms`) | `TF/s` | Peak Alloc VRAM | Peak Res VRAM | Step-50 Loss |
+       |---|---:|---|---:|---|---:|---:|---:|---:|
+       | `g13_mbs4_speed` (`0.70×` LR) | `4` | Off | `123.52` | `40.08 / 66.31 / 2.87` | `682.9` | `65.27 GB` | `78.99 GB` | `0.5699` |
+       | `g15_mbs4_speed` (`1.00× B0` LR) | `4` | Off | `125.94` | `39.97 / 66.33 / 2.87` | `669.8` | `65.27 GB` | `78.99 GB` | **`0.4315`** (`−24.3%`) |
+       | **`g15_wy_mbs4_speed`** | `4` | **On (`2/2`)** | **`125.60` (`−0.34`)** | **`39.91 / 67.11 / 2.87`** | `671.6` | **`64.52 GB` (`−764 MiB`)** | **`78.25 GB` (`−754 MiB`)** | **`0.4315`** |
+       | `g13_mbs8_speed` (`0.70×` LR) | `8` | Off | `211.41` | `69.78 / 124.83 / 2.87` | `798.0` | `95.00 GB` | `108.18 GB` | `0.5843` |
+       | `g15_mbs8_speed` (`1.00× B0` LR) | `8` | Off | `211.20` | `69.47 / 125.07 / 2.87` | `798.8` | `95.00 GB` | `108.20 GB` | **`0.4437`** |
+       | **`g15_wy_mbs8_speed`** | `8` | **On (`2/2`)** | `213.36` (`+2.16`) | **`68.78` (`−0.69`)** / `126.80` (`+1.73`) / `2.87` | `790.7` | **`93.50 GB` (`−1,532 MiB`)** | **`106.73 GB` (`−1,509 MiB`)** | **`0.4437`** |
+
+     - **Live GB300 `50`-step & `150`-step router calibration (`mbs=4, P5a wy=1`, `#1802` + `#1805`):**
+       - At 50 steps, un-damped `(rlr=2.5e-3, z=0, aux=0, b=0.01)` over-sharpens `pmax → 0.808` (`H_norm = 0.168`, `50.0%` batch-dead), whereas adding `aux=5e-4` (`probeC`: `rlr=1e-3, z=3e-4, aux=5e-4, b=0.025`) immediately re-induces uniform sleep (`pmax = 0.049, H_norm = 0.965`, loss `0.4369` vs `0.4319`) — confirming **`gmoe_aux_coef = 0.0` is essential**.
+       - Over `150` steps (`s1 → s50 → s100 → s150`), **`probeD` (`rs=8.0, w2m=4.0, rlr=8e-4, z=1e-4, aux=0, b=0.025`)** strictly dominates `probeA` (`rs=16.0, w2m=2.0`) and `g13`:
+
+       | Arm (`mbs=4, P5a wy=1`, `64.58 GB` alloc) | `pmax` (`s1→50→100→150`) | `H_norm` (`s1→50→100→150`) | `dead%` / `wdead%` (`s150`) | `\|b\|max` (`s150`) | Peak `merged_rms` (`s100`) | `M/S` `blk5, blk7` (`s150`) | **Loss (`s50 → s150`)** |
+       |---|---|---|---|---:|---:|---|---|
+       | **`probeD` (`rs=8, w2m=4, rlr=8e-4, z=1e-4, aux=0, b=0.025`)** | **`.050→.295→.250→.233`** | **`.965→.689→.732→.753`** | **`8.6%` / `2.9%`**\* | **`0.352`** | **`384.6`** (**`2.74×` lower**) | **`189.8, 153.9`** | **`0.3919 → 0.0455` (`−60.5%`)** |
+       | `probeA` (`rs=16, w2m=2, rlr=8e-4, z=1e-4, aux=0, b=0.025`) | `.050→.290→.258→.229` | `.965→.701→.725→.748` | `9.8%` / `3.7%`\* | `0.389` | `1053.7` | `572.6, 129.7` | `0.3921 → 0.0457` |
+       | `g13` (`rs=8, w2m=4, 0.7× LR, rlr=5e-4, z=1e-3, aux=5e-4`) | `.050→.040→.044→.038` | `.965→.980→.979→.983` | `0.0%` / `0.0%` | `0.011` | `62.6` | `132.0, 34.7` | `0.5325 → 0.1152` |
+
+       *\*Remaining `~8.6%` batch-dead (`2.9%` window-dead) at `aux=0` on `--data-root synthetic` reflects `~90%` homogeneous i.i.d. Gaussian background pixels routing together while `prop` bias (`pmax` self-stabilizing `0.295 → 0.233`, `H_norm` rising `0.689 → 0.753`) spreads load.*
      - **Co-basin `55%`-fork soup compatibility (`1cbf1c7` `soup_2way_v9` = `68.96%` Pri / `69.13%` Indep / `80.18%` DAVIS-17 Indep on 325-video streaming):** Forking `H2-K4` at `--save-fork-frac 0.55` (`fork_step10386`, post-specialization, same `v9_noleak` manifest) locks expert slot alignment `(g, i)` across branches `B0 + B1` so FP64 weight-space averaging of `ema_state_dict` + `route_bias` suffers `0` expert-permutation collapse.
-     - **Exact Gen-15 `H2-K4` override for `b300_400m_scratch/results_vos/specs/gen13_1hr_teacher_scale.json`:**
+     - **Exact live-verified Gen-15 `H2-K4` (`probeD`) override for `b300_400m_scratch/results_vos/specs/gen13_1hr_teacher_scale.json`:**
        ```json
        {
          "run_name": "g15_1hr_gmoe_h2_k4_wake_b0lr_sm103",
@@ -125,16 +149,16 @@ vanilla rows are 3-seed means.
          "lr": 0.0255,
          "aux_lr": 0.000937,
          "weight_decay": 0.0042,
-         "gmoe_routed_scale": 16.0,
-         "gmoe_w2_mult": 2.0,
+         "gmoe_routed_scale": 8.0,
+         "gmoe_w2_mult": 4.0,
          "gmoe_norm_affine": true,
-         "gmoe_router_lr": 0.0025,
-         "gmoe_router_z_loss_coef": 0.0,
+         "gmoe_router_lr": 0.0008,
+         "gmoe_router_z_loss_coef": 0.0001,
          "gmoe_aux_coef": 0.0,
          "gmoe_router_init_std": 0.012,
          "gmoe_expert_lr": 0.0014,
          "gmoe_expert_wd": 0.032,
-         "gmoe_bias_rate": 0.01,
+         "gmoe_bias_rate": 0.025,
          "gmoe_use_gluon_fc2_combine_tma": true,
          "model_kwargs": {
            "gmoe_layer_indices": [5, 7],
