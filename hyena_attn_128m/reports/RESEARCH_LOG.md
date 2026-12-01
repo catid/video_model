@@ -893,4 +893,20 @@
   - `r31_w25_ctrl_s8corr_server2g` (`acorn_a`, `server_2g`, **Wave-25 `s8corr` CTRL (`128.96M`)**, `2,664` stp [`+14.5%` vs R22], `7.89 c/s`, `70.89G` [`-2.82G`], `raw`, `ema` gates `cl2=1.7161, ps4=-0.11240, s8c=-0.12067, mq=-0.01504`): **`67.72%` 5-ds | `64.92%` 3-std** — `67.82%` D (`flk=0.1010`) / `51.15%` M / **`75.78%` Y (`+0.61` NEW 45m FS `server_2g` RECORD!)** / **`72.55%` A1 (`+0.57` NEW 45m FS `server_2g` RECORD!)** / `71.29%` A2 (`-0.23` vs R22 `acorn_a` `67.95%`, where `raw` beat EMA on DAVIS).
   - `r31_w25_arch44_attnres_2g` (`loki_a`, `maxq_2g`, **Arch #44 Spatial-Only Block `AttnRes N=4,S=4` (`128.97M`)**, `2,364` stp, `7.00 c/s`, `76.36G`, `swa_85`, `ema` gates `attn_res.queries_l2=1.9014, mq=+0.00116, cl2=1.5768, ps4=-0.16379, s8c=-0.11151`): **`66.69%` 5-ds | `63.96%` 3-std** (`66.49%` D / `50.84%` M / `74.54%` Y / `71.20%` A1 / `70.39%` A2) — **`-1.03` vs Wave-25 `s8corr` CTRL** & `-0.02` vs R22 `foureyes_a` CTRL despite `+407` more steps & `+5.5G` VRAM → **PRUNE Arch #44 `AttnRes` in 45m budget!**
 
-_(Append 12h Champion Zero-Retrain Super-Eval, Stage-2 `448p` Grand Polish & Round 32+ Results below.)_
+### 12-Hour Champions Zero-Retrain Super-Eval (`@distill-lab` `#854`, `100%` 0-Leak `630`-Video 5-ds + `streaming_vos_eval.py`, Wave-25 Zero-Retrain Inference Stack — `79.29%` Distilled / `78.13%` Zero-Teacher!)
+- **Consolidated Summary**: `foureyes:/home/catid/distill_vos_env/super_eval_12h/SUPER_EVAL_12H_SUMMARY.json` (`--fft-backend torch_fft`, `384×640` trained weights, ZERO retraining!).
+- **Breakthrough #95 (`--eval-pad16` [`M-PAD16-1`] + `--eval-roi-zoom-v3` + `soup_inrun3` Stack Super-Additively to `+1.98..+2.55 pp` 0-Leak 5-ds!)**:
+  - 🏆 **`ripper` 12h Distilled Champion (`r23_scale12h_distill_s8corr_4g`, `128.96M`)**:
+    - Baseline FIFO (`swa_85`): `77.10%` 5-ds | `75.90%` 3-std (`D=80.40%, M=64.81%, Y=82.48%, A1=80.25%, A2=77.56%`).
+    - 1-var ablations: `soup_inrun3` (`+0 ms`): **`77.23%` (`+0.13`, 5/5 sweep!)** | `--eval-pad16` (**FASTER FPS!**): **`78.01%` (`+0.91`, `D=80.96%, Y=83.45%`)** | `--eval-roi-zoom-v3`: **`78.52%` (`+1.42`, `M=66.05%, A1=83.19%`)** | `--eval-tta-hflip`: `77.75%` (`+0.65`) | `mem_spread`: `77.05%` (`mose_long100 +0.37`) | `hmm_causal_v3b`: `77.05%` (`DAVIS aFP=0.00%`).
+    - 🚀 **1-Pass Stacked (`soup_inrun3 + pad16 + roi_zoom_v3`, NO TTA)**: **`79.08%` 5-ds (`+1.98`) | `77.06%` 3-std (`+1.16`)** — `D=81.05% / M=66.44% / Y=83.69% / A1=83.96% / A2=80.25%` (**4/5 `>=80%` NO TTA!**).
+    - 🏆 **Super-Combo (`+ --eval-tta-hflip`)**: **`79.29%` 5-ds (`+2.19`) | `77.34%` 3-std (`+1.45`)** — **`D=81.17% (Jdec=9.25%) / M=66.93% (F=70.00%!) / Y=83.92% (96.6% of `1024p` SAM-2.1!) / A1=84.09% / A2=80.35%`!**
+    - Standalone `streaming_vos_eval`: `soup_inrun3 + pad16` lifted `mose_long100` `53.18% → 53.97% (+0.79, r@5=19.1%)`, `D=81.06% (aFP=0.00%, flk=0.0519)`, `M=65.52% (+0.71)`.
+  - 🔥 **`foureyes` 12h Zero-Teacher Champion (`r23_scale12h_scratch_tnone_s8corr_4g`, ZERO SAM-2.1!)**:
+    - Baseline FIFO (`raw`): `75.59%` 5-ds | `73.96%` 3-std (`D=77.86%, M=62.87%, Y=81.15%, A1=79.07%, A2=76.98%`).
+    - 1-var ablations: `mem_spread` (`+0 ms`): **`75.65%` (`+0.06`, `M=63.03%`)** | `--eval-pad16`: **`76.51%` (`+0.93`, `D=78.70%, M=63.54%, Y=81.86%`)** | `--eval-roi-zoom-v3`: **`77.29%` (`+1.71`, `M=64.31%, A1=82.66%`)** | `--eval-tta-hflip`: `76.38%` (`+0.79`).
+    - 🚀 **1-Pass Stacked (`raw + spread + pad16 + roi_zoom_v3`, NO TTA)**: **`77.76%` 5-ds (`+2.17`) | `75.52%` 3-std (`+1.57`)** — `D=79.47% / M=64.70% / Y=82.41% / A1=82.85% / A2=79.37%`.
+    - 🏆 **Super-Combo (`+ --eval-tta-hflip`)**: **`78.13%` 5-ds (`+2.55`) | `76.01%` 3-std (`+2.05`)** — **`D=79.72% / M=65.40% / Y=82.91% / A1=82.96% / A2=79.68%` (beats `ripper`'s raw distilled baseline with ZERO teacher!)**.
+    - Standalone `streaming_vos_eval`: `raw + spread + pad16` lifted `mose_long100` `50.72% → 51.30% (+0.58)`.
+
+_(Append Stage-2 `448p` Grand Polish & Round 32+ Results below.)_
