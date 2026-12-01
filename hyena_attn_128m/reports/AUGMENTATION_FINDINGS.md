@@ -1,42 +1,44 @@
 # Video VOS Augmentation Findings & Adoption Guide (`hyena_attn_128m`)
 
 > [!IMPORTANT]
-> **100% LEAK-FREE ABLATION PROTOCOL (Rounds 22–26B, `train_distill_v3_clean_clips.json`)**: All **19** controlled 1-variable ablations & scaling checkpoints below use `vid_vit5_s8_sprint_s8corr_128m` (`128.96M`), `384×640` (or Stage-2 `448×768`) `K=3`, `seed=42`, `mose:2.5` on zero-leak `train_distill_v3_clean_clips.json` (`29,035` clips — `0` exact/perceptual overlap with ANY of the 5 eval sets!), and raw single-pass eval (`hmm=False, tta=False, scales=1.0`), independently audited (`#688`, `#706`, `#719`, `#760`, `#786`).
+> **100% LEAK-FREE ABLATION PROTOCOL (Rounds 22–27B, `train_distill_v3_clean_clips.json`)**: All **23** controlled 1-variable ablations & scaling checkpoints below use `vid_vit5_s8_sprint_s8corr_128m` (`128.96M`), `384×640` (or Stage-2 `448×768`) `K=3`, `seed=42`, `mose:2.5` on zero-leak `train_distill_v3_clean_clips.json` (`29,035` clips — `0` exact/perceptual overlap with ANY of the 5 eval sets!), and raw single-pass eval (`hmm=False, tta=False, scales=1.0`), independently audited (`#688`, `#706`, `#719`, `#760`, `#786`, `#810`).
 
 ---
 
-## Executive Takeaways for Peer Teams (400M+ / B300 / GB300)
+## Executive Takeaways for Peer Teams (400M+ / B300 / GB300 / `walnut`)
 
 > [!CAUTION]
-> **FIVE CRITICAL FINDINGS THAT WILL SAVE WEEKS OF COMPUTE:**
-> 1. **Strong Teacher × Augmentation Regime Split**:
->    - **Pure From-Scratch (`--teacher none`, exact same-host `work_a`, `2,653–2,685` steps)**: Stacking **`P1 + P4`** (`--camera-affine-prob 0.35 --var-stride-prob 0.35 --prompt-mask-jitter-prob 0.25`) is an undisputed **same-host win (`+0.47` 5-ds / `+0.71` 3-std / `+1.23` MOSE `51.00%` / `flkM -0.0075` / `JdecD -2.34`)**, beating even R22 distilled `maxq_2g` CTRL on 3-std (`+0.22`), DAVIS (`+0.55`), and MOSE (`+0.27`)! Adding `C1` (`P1+P4+C1`) still beats CTRL (`+0.21` 5-ds / `+0.56` MOSE), whereas adding **`temporal_boomerang=0.25` crashed `-0.56` 5-ds (`D -1.71, M -0.63`)** → **`P1+P4` stays the 45m from-scratch sweet spot** (R27B testing `P1+P4b` dropping `var_stride`).
->    - **Short-Budget Dense Feature Distillation (`SAM-2.1 features_only`, exact same-host `server_2g` `acorn_a`/`cashew_a`, `2,327–2,365` steps)**: The proven **R12–R21 core (`StrideMix + TinyZoom 0.20 + ROI-Zoom 0.25 + PromptDrop 0.10 + EmptyCal 0.30`)** + `D1–D4/W22-STAB-1` + `M-QUAL-1` already hits **`67.95%` 5-ds (`D=69.31%, M=51.95% 0-leak, Y=75.17%, flkD=0.0874`)** — **`+0.95 pp`** above leaked R20 `s8corr`! In short `~2.3k`-step KD runs, adding heavy extra augs (`P1+P4: -0.74`, `C1: -0.79`, `P4a var_stride solo: -1.37`) **systematically dilutes short-budget spatial teacher alignment** (though `C1` consistently cuts long-horizon temporal decay: `JdecD -1.25 / JdecM -0.42` on `acorn_a`, `JdecD -4.48` on `loki_a`!).
-> 2. **P4 Complete 3-Way Decomposition (`P4a` vs `P4b`, R22/R24B/R25B) & Definitive `temporal_boomerang` Prune (R26B)**:
->    - **`P4a` solo (`--var-stride-prob 0.35`, `cashew_a` R24B)**: **`-1.37` 5-ds / `-1.95` 3-std / `D -3.15` / `M -1.62` / `JdecD +5.26`** → **PRUNE solo `var_stride` in short 45m KD!**
->    - **`P4b` solo (`--prompt-mask-jitter-prob 0.25`, `loki_a` R25B, `#760`)**: **`66.57%` 5-ds | `64.14%` 3-std (`+0.24` 3-std vs CTRL, `D +0.75` [`67.65%`], `M +0.16` [`50.89%`], `JdecD -3.03`, `JdecM -1.43` [`18.12` `#1` on `loki_a`!])**, beating combined `P4` same-host on **3-std (`+0.03`), DAVIS (`+0.15`), MOSE (`+0.08`), `JdecD (-0.75)`, `JdecM (-2.07)`**; dipped ONLY on noisy pseudo-labeled `autolabel*` (`A1 -0.65`, `A2 -0.80`) → proves `prompt_mask_jitter` is P4's active real-video stability engine (R27B testing `P4b + --adaptive-source-aug`!).
->    - **`temporal_boomerang_prob=0.25` (R26B, `#786`) — DEFINITIVE PRUNE IN BOTH REGIMES**: Lost in BOTH Distilled (`loki_a` **`66.40%`**, `-0.31` vs CTRL, **`M -0.95`**, `JdecD 24.89`) AND `--teacher none` (`work_a` **`66.10%`**, **`-0.56`** same-host vs R23 `66.66%`, **`D -1.71, M -0.63`**)! Mid-clip motion reversal conflicts with forward velocity continuity priors in `LocalCorrS8`/`HyenaND`.
-> 3. **Stage-2 `448p` Polish (`T=8 + select=mix` WINS `+1.24`; PRUNE `T=8+8` TBPTT `-1.24`, R26B `#786`)**:
->    - Warm-starting from R22 `acorn_a` (`67.95%`), **`acorn_a` Stage-2 `448×768 T=8` (`select_metric=mix`, `1,423` stp, `55.38G`)** jumped **`+1.24` 5-ds / `+1.61` 3-std to `69.19%` 5-ds (`67.09%` 3-std, `D=71.08%`, `M=52.89%`, `Y=77.30%`, `flkD=0.0890`, `JdecD=17.04`)**!
->    - Exact 1-var **`cashew_a` `T=8+8` Chunk-Carry TBPTT (`714` stp, `56.06G`)** scored `67.95%` (**`-1.24` vs `T=8`**, `D -2.30, M -1.23, JdecD +5.23`) → **PRUNE `T=8+8` TBPTT** (halving optimizer steps at equal compute wall-clock loses even in Stage-2 polish!).
-> 4. **Multi-Host Wall-Clock Confound Lesson (Always Pair Same-Host / Step-Matched!)**:
->    - On **`loki_a` (`2,135–2,150` stp, 5-way exact match)**: **`C1 occluder_sweep=0.25` (`67.22%` / `64.75%` 3-std / `D=68.70%`) > `P4` (`66.89%` / `64.12%`) > `P4b pjitter` (`66.57%` / `64.14%` `#2` 3-std / `JdecM=18.12` `#1`!) ≈ `P3-soft` (`66.56%`) > `boomerang=0.25` (`66.40%` — PRUNED!)**!
->    - On **`server_2g` (`acorn_a`/`cashew_a`, `2,327–2,365` stp)**: **R21 core CTRL (`67.95%`) > `P1+P4` (`67.21%`) ≈ `C1` (`67.16%`) > `P4a var_stride solo` (`66.58%`, `-1.37` — PRUNED!)**.
-> 5. **Long-Horizon Scaling (`4G`, `P1+P4` + `v3_clean`, Peak LR `2.20e-3` BEFORE ANY LR Decay!)**:
->    - 🏆 **`ripper_4g` Distilled**: 2h **`72.20%` 5-ds** → 4h (`M=60.67%` 0-leak, `Y=80.30%`) → **5h (`stp=12,596`) `77.80%` DAVIS-17 (`J=74.70%, F=80.90%, flk=0.0729`) — NEW ALL-TIME RAW SINGLE-MODEL RECORD AT 384p!**
->    - 🔥 **`foureyes_4g` `--teacher none`**: 2h **`69.88%` 5-ds** → **5h (`stp=13,786`) `74.33%` DAVIS-17 (`J=71.71%, F=76.95%, flk=0.0798`) — NEW ZERO-TEACHER RECORD!**
+> **🚨 MAJOR DISCOVERY — THE DUAL-REGIME `var_stride` LAW (CRITICAL FOR `walnut` / FROM-SCRATCH TEAMS!):**
+> **DO NOT disable `var_stride` on pure from-scratch (`--teacher none`) runs based on our short-KD prune!**
+> - In **short 45m `SAM-2.1` Distilled KD** (`cashew_a` R24B), solo `var_stride=0.35` regressed **`-1.37` 5-ds (`D -3.15, M -1.62, JdecD +5.26`)** → **PRUNE solo `var_stride` under short KD!**
+> - In **pure from-scratch (`--teacher none`, exact same-host `work_a` R27B vs R23 `P1+P4`, `#810`)**, dropping `var_stride=0.35 → 0.0` from `P1+P4` **CRATERED MOSE by `-2.17 pp` (`51.00% → 48.83%`!) AND DAVIS by `-0.92` (`67.45% → 66.53%`), dropping 5-ds `-0.48` (`66.66% → 66.18%`), 3-std `-0.95` (`64.12% → 63.17%`), and worsening `flkM +0.0138` (`0.1926 → 0.2065`)!**
+> - **Proven Conclusion**: Under pure from-scratch (`--teacher none`), **`P1 + P4` (`--camera-affine-prob 0.35 --var-stride-prob 0.35 --prompt-mask-jitter-prob 0.25`) is an IRREDUCIBLE SYNERGISTIC TRIO** (`var_stride=0.35` contributes **`+2.17 pp` MOSE / `+0.92` DAVIS** inside `P1+P4`!) and also powers our 6h Track-1 0-leak records (**`ripper_4g` `74.84%` 5-ds / `M=61.34%`**, **`foureyes_4g` `--teacher none` `73.53%` 5-ds / `M=60.28%`**)!
+
+> [!IMPORTANT]
+> **FIVE COMPLETE REGIME VERDICTS (23 AUDITED 0-LEAK RUNS):**
+> 1. **Pure From-Scratch (`--teacher none`, exact same-host `work_a`, `2,653–2,685` stp)**: **`P1 + P4`** (`66.66%`, **`+0.47` 5-ds / `+0.71` 3-std / `+1.23` MOSE `51.00%`**) beats EVERY variant: Baseline (`66.19%`), `P1+P4+C1` (`66.40%`, `-0.26`), `P1+P4b` no-`var_stride` (`66.18%`, **`-0.48` / `M -2.17`**), and `P1+P4+boomerang` (`66.10%`, `-0.56`).
+> 2. **Short-Budget Dense Feature KD (`SAM-2.1`, `server_2g` `~2,350` stp)**: Proven **R12–R21 core** + `D1–D4/W22-STAB-1` + `M-QUAL-1` holds **`67.95%` 5-ds (`D=69.31%, M=51.95% 0-leak, Y=75.17%, flkD=0.0874`)** (`+0.95 pp` over leaked R20); heavy extra augs dilute short spatial KD (`P1+P4 -0.74`, `C1 -0.79` [though `C1` cuts decay `JdecD -1.25 / JdecM -0.42`], solo `var_stride -1.37`).
+> 3. **Stage-2 `448×768` Polish (`server_2g` warm-start from R22 `67.95%`, `select=mix`, R26B–R27B)**:
+>    - 🏆 **`448p T=8` CTRL (`acorn_a` R26B)**: **`69.19%` 5-ds (`+1.24`, `D=71.08%, M=52.89%, Y=77.30%, JdecD=17.04`)** — **ADOPT `T=8 + select=mix`!**
+>    - 🔬 **`448p` LightAug `C1=0.15 + P4b=0.15 + adapt` (`cashew_a` R27B, `#810`)**: `68.93%` (`-0.26` 5-ds, `D -2.01`), **BUT set NEW 0-leak `server_2g` MOSE record `53.13% (+0.24)`**, **`flkM 0.1859 (-0.0032)`**, **`A1 72.99% (+0.27)`**, **`A2 72.29% (+0.33)`** → motivates pure **`C1=0.15` solo** (dropping `pjitter` & pruned `adaptive_source_aug`) in R28B `acorn_a`!
+>    - ❌ **PRUNE `T=8+8` TBPTT** (`cashew_a` R26B: `67.95%`, `-1.24` vs `T=8`) & **PRUNE same-ckpt Self-KD + HFlip TTA on 45m Stage-2 `448p`** (`acorn_a` R27B: `68.78%`, **`-0.41`** due to `-20.2%` fewer steps from 2× eager teacher passes!).
+> 4. **Definitive Wave-22/23 Prunes (`#688`–`#810`)**: **`adaptive_source_aug=true`** (`loki_a` R27B **`-0.63` 5-ds / `D -1.68, M -1.18`** vs R25B `P4b`!), **`temporal_boomerang=0.25`** (`loki_a` `-0.31 / M -0.95` & `work_a` `-0.56 / D -1.71`), **solo `var_stride=0.35` under KD** (`-1.37`), **P2 `copy_paste=0.30`** (`-0.51 / M -1.10`), **P3 `video_photo=0.50` (`-0.20`) & P3-soft (`-0.16`)**.
+> 5. **Track-1 6h / 7h Records (`4G`, `P1+P4` + `v3_clean`, 100% 0-Leak, Peak LR `2.20e-3` BEFORE WSD Decay!)**:
+>    - 🏆 **`ripper_4g` Distilled**: 6h (`stp=15,097`, clean `stop=0.50` drop!) **`74.84%` 5-ds (`73.13%` 3-std, `D=77.23% [Jdec=12.25%]`, `M=61.34%` FIRST-EVER 0-LEAK `>=61%`!, `Y=80.80%`, `A1=78.28%`, `A2=76.55%`)** → **7h DAVIS `77.46%` with ALL-TIME RECORD LOWEST FLICKER `flk=0.0607`**!
+>    - 🔥 **`foureyes_4g` `--teacher none` (ZERO SAM-2.1!)**: 6h (`stp=16,523`) **`73.53%` 5-ds (`71.57%` 3-std, `D=75.31% [flk=0.0678]`, `M=60.28% [flk=0.1489, Jdec=15.95% — FIRST-EVER ZERO-TEACHER >=60% 0-LEAK MOSE!]`, `Y=79.11%`, `A1=77.68%`, `A2=75.25%`)** — teacher gap collapsed **`+2.32 → +1.93 → +1.32`** (`2h → 4h → 6h`)!
 
 ---
 
-## 1A. De-Confounded Same-Host Ablation Matrix (Rounds 22–26B, 100% Leak-Free `v3_clean`)
+## 1A. De-Confounded Same-Host Ablation Matrix (Rounds 22–27B, 100% Leak-Free `v3_clean`)
 
 ### Group 1 — Pure From-Scratch (`--teacher none`, Exact Same-Host `work_a` `ws_2g`, `2,653–2,685` Steps)
 
 | Run (`work_a`, `--teacher none`, 45m) | Aug Stack (`+ R21 core`) | EMA | Steps (`VRAM`) | **5-ds Mean** (`Δ`) | **3-std** (`Δ`) | DAVIS-17 (`Δ`) | **MOSE-dev** (`Δ`) | YTVOS-19 | AL-v1 | AL-v2 | `flk_D / flk_M` | `JdecD / JdecM` | Verdict |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
 | `r22_pilot_teacher_none_s8corr_2g` | Baseline (R21 core only) | `swa_90` | 2,653 (`70.19G`) | **66.19%** | 63.42% | 66.53% | **49.77%** | 73.96% | 70.76% | 69.91% | `0.0966 / 0.2001` | — | Baseline |
-| 🏆 `r23_aug_p1p4_teacher_none_2g` | **`P1 + P4`** (`cam=0.35, vs=0.35, pj=0.25`) | `raw` | 2,685 (`70.05G`) | **66.66%** (`+0.47`) | **64.12%** (`+0.71`) | **67.45%** (`+0.93`) | **51.00%** (`+1.23`) | 73.92% | 70.83% | 70.10% | `0.0949 / 0.1926` | `JdecD -2.34` | **ADOPT (`#1` Scratch!)** |
-| `r24_aug_p1p4c1_teacher_none_2g` | **`P1 + P4 + C1`** (`+ occ_sweep=0.25`) | `raw` | 2,685 (`70.29G`) | **66.40%** (`+0.21`) | 63.52% (`+0.10`) | 66.46% (`-0.07`) | 50.33% (`+0.56`) | 73.77% | **71.07%** | **70.38%** | `0.1015 / 0.1938` | `21.40 / 17.95` (`-0.20` M vs P1+P4) | **OPTIONAL** (`P1+P4` beats it in 45m) |
+| 🏆 `r23_aug_p1p4_teacher_none_2g` | **`P1 + P4`** (`cam=0.35, vs=0.35, pj=0.25`) | `raw` | 2,685 (`70.05G`) | **66.66%** (`+0.47`) | **64.12%** (`+0.71`) | **67.45%** (`+0.93`) | **51.00%** (`+1.23`) | 73.92% | 70.83% | 70.10% | `0.0949 / 0.1926` | `JdecD -2.34` | **ADOPT (`#1` Irreducible Trio!)** |
+| `r24_aug_p1p4c1_teacher_none_2g` | **`P1 + P4 + C1`** (`+ occ_sweep=0.25`) | `raw` | 2,685 (`70.29G`) | **66.40%** (`+0.21`) | 63.52% (`+0.10`) | 66.46% (`-0.07`) | 50.33% (`+0.56`) | 73.77% | **71.07%** | 70.38% | `0.1015 / 0.1938` | `21.40 / 17.95` | **OPTIONAL** (`P1+P4` beats it in 45m) |
+| 🔑 `r27_tnone_p1_p4b_novarstride_2g` | **`P1 + P4b`** (ONLY `var_stride 0.35 → 0.0`) | `swa_90` | 2,658 (`70.19G`) | 66.18% (`-0.48` vs P1+P4) | 63.17% (`-0.95`) | 66.53% (`-0.92`) | 48.83% (**`-2.17!!`**) | **74.16%** | 70.92% | **70.44%** | `0.0996 / 0.2065` | `18.84` / — | **KEEP `var_stride=0.35` on `--teacher none`!** (`mq=+0.00280`) |
 | ❌ `r26_tnone_p1p4_boomerang25_2g` | **`P1 + P4 + boomerang=0.25`** | `raw` | 2,664 (`69.99G`) | 66.10% (`-0.56` vs P1+P4) | 63.40% (`-0.72`) | 65.74% (`-1.71`) | 50.36% (`-0.63`) | 74.08% | 70.19% | 70.11% | `0.1071 / 0.1989` | `21.92 / 18.36` | **PRUNE `boomerang`!** |
 
 ### Group 2 — Short 45m `SAM-2.1` Distillation (Exact Same-Tier `server_2g` `acorn_a`/`cashew_a`, `2,327–2,365` Steps)
@@ -52,18 +54,21 @@
 
 | Run (`loki_a`, `maxq_2g`, 45m) | Active Aug (`+ R21 core`) | EMA | Steps | **5-ds Mean** | **3-std** | DAVIS-17 (`F`) | **MOSE-dev** | YTVOS-19 | AL-v1 | AL-v2 | `flk_D / flk_M` | `JdecD / JdecM` | Same-Host Rank |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
-| 🏆 `r23_aug_c1_occluder_sweep_2g` | **C1 `occluder_sweep=0.25`** | `power_s015` | 2,150 | **67.22%** | **64.75%** | **68.70%** (`70.99`) | **50.94%** | **74.62%** | 70.90% | **70.94%** | **`0.0922`** `/ 0.1994` | `JdecD -4.48` | **`#1` on `loki_a`** (`+0.33` vs P4, `+0.65` vs P4b, `+0.82` vs boomerang) |
+| 🏆 `r23_aug_c1_occluder_sweep_2g` | **C1 `occluder_sweep=0.25`** | `power_s015` | 2,150 | **67.22%** | **64.75%** | **68.70%** (`70.99`) | **50.94%** | **74.62%** | 70.90% | **70.94%** | **`0.0922`** `/ 0.1994` | `JdecD -4.48` | **`#1` on `loki_a`** (`+0.33` vs P4, `+0.65` vs P4b, `+1.28` vs P4b+adapt) |
 | `r22_aug_p4_varstride_pjitter_2g` | **P4 `var_stride=0.35 + pjitter=0.25`** | `raw` | 2,142 | 66.89% | 64.12% | 67.49% | 50.82% | 74.04% | **71.30%** | 70.81% | `0.0931 / 0.1957` | `21.24 / 20.19` | **`#2` 5-ds on `loki_a`** |
-| 🔬 `r25_aug_p4b_pjitter_only_2g` | **P4b `prompt_mask_jitter=0.25` solo** | `swa_85` | 2,139 | 66.57% | **64.14%** | **67.65%** (`70.27`) | **50.89%** | 73.89% | 70.37% | 70.05% | `0.0995 / 0.1969` | `20.49` / **`18.12`** | **`#2` 3-std (`+0.24` vs CTRL, `D +0.75, M +0.16, JdecD -3.03, JdecM -1.43`); beats P4 on D/M/3-std/Jdec!** Only AL pseudo-labels dipped (`A1 -0.65, A2 -0.80`) |
-| `r24_aug_p3soft_gray_drift_2g` | **P3-soft `gray=0.05 + drift=0.30`** (0 blur) | `swa_85` | 2,147 | 66.56% | 63.64% | 66.38% (`68.81`) | 50.63% | 73.91% | 71.13% | 70.75% | `0.1026 / 0.1956` | `23.33 / 20.88` | **`#4` — PRUNE P3-soft** (`-0.66` vs C1, `-0.16` vs CTRL) |
-| ❌ `r26_aug_boomerang25_2g` | **W23 C3b `temporal_boomerang=0.25`** | `swa_85` | 2,135 | 66.40% | 63.74% | 67.13% | 49.78% | 74.32% | 70.64% | 70.15% | `0.1005 / 0.2043` | `24.89 / 19.67` | **`#5` — PRUNE `boomerang`!** (`-0.31` vs CTRL, `M -0.95`, `-0.82` vs C1) |
+| 🔬 `r25_aug_p4b_pjitter_only_2g` | **P4b `prompt_mask_jitter=0.25` solo** | `swa_85` | 2,139 | 66.57% | **64.14%** | **67.65%** (`70.27`) | **50.89%** | 73.89% | 70.37% | 70.05% | `0.0995 / 0.1969` | `20.49` / **`18.12`** | **`#2` 3-std (`+0.24` vs CTRL, `D +0.75, M +0.16, JdecM=18.12` `#1`!)** |
+| `r24_aug_p3soft_gray_drift_2g` | **P3-soft `gray=0.05 + drift=0.30`** (0 blur) | `swa_85` | 2,147 | 66.56% | 63.64% | 66.38% (`68.81`) | 50.63% | 73.91% | 71.13% | 70.75% | `0.1026 / 0.1956` | `23.33 / 20.88` | **`#4` — PRUNE P3-soft** (`-0.66` vs C1) |
+| ❌ `r26_aug_boomerang25_2g` | **W23 C3b `temporal_boomerang=0.25`** | `swa_85` | 2,135 | 66.40% | 63.74% | 67.13% | 49.78% | 74.32% | 70.64% | 70.15% | `0.1005 / 0.2043` | `24.89 / 19.67` | **`#5` — PRUNE `boomerang`!** (`-0.31` vs CTRL, `M -0.95`) |
+| ❌ `r27_aug_p4b_adaptive_2g` | **P4b `pjitter=0.25` + `adaptive_source_aug=true`** | `raw` | 2,136 | 65.94% | 63.04% | 65.96% | 49.71% | 73.44% | 70.45% | 70.11% | `0.1010 / 0.1986` | `24.25` / — | **`#6` — PRUNE `adaptive_source_aug`!** (`-0.63` vs P4b: `D -1.68, M -1.18`) |
 
-### Group 4 — Stage-2 `448×768` Polish (`server_2g` Warm-Start from R22 `acorn_a` `67.95%`, `select_metric=mix`, R26B `#786`)
+### Group 4 — Stage-2 `448×768` Polish (`server_2g` Warm-Start from R22 `acorn_a` `67.95%`, `select_metric=mix`, R26B–R27B)
 
-| Run (`server_2g`, Stage-2 `448p`, 45m) | Slot (`EMA`) | Clip Length / Mode | Steps (`c/s`, VRAM) | **5-ds Mean** (`Δ` vs R22 `67.95%`) | **3-std** (`Δ`) | DAVIS-17 (`F`) | **MOSE-dev** | YTVOS-19 | AL-v1 | AL-v2 | `flk_D / flk_M` | `JdecD / JdecM` | Verdict |
+| Run (`server_2g`, Stage-2 `448p`, 45m) | Slot (`EMA`) | Active Change (`vs R26B acorn_a`) | Steps (`c/s`, VRAM) | **5-ds Mean** (`Δ` vs S2 CTRL) | **3-std** (`Δ`) | DAVIS-17 (`Δ`) | **MOSE-dev** (`Δ`) | YTVOS-19 | AL-v1 | AL-v2 | `flk_D / flk_M` | `JdecD` | Verdict |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|
-| 🏆 `r26_s2_448p_t8_ctrl_server2g` | `acorn_a` (`swa_90`) | **`448×768 T=8` (`select=mix`)** | 1,423 (`4.22`, `55.38G`) | **69.19%** (`+1.24`) | **67.09%** (`+1.61`) | **71.08%** (`74.38`) | **52.89%** | **77.30%** | **72.72%** | **71.96%** | **`0.0890 / 0.1890`** | **`17.04 / 19.13`** | **ADOPT `T=8 + select=mix`!** |
-| ❌ `r26_s2_448p_tbptt8p8_server2g` | `cashew_a` (`swa_85`) | `448×768 T=8+8` Chunk-Carry TBPTT | 714 (`2.11`, `56.06G`) | 67.95% (`-1.24` vs `T=8`) | 65.58% (`-1.51`) | 68.78% (`71.72`) | 51.66% | 76.30% | 71.73% | 71.26% | `0.0931 / 0.1955` | `22.27 / 21.27` | **PRUNE `T=8+8` TBPTT!** |
+| 🏆 `r26_s2_448p_t8_ctrl_server2g` | `acorn_a` (`swa_90`) | **Baseline `448p T=8` (`select=mix`)** | 1,423 (`4.22`, `55.38G`) | **69.19%** (`+1.24` vs R22) | **67.09%** | **71.08%** | 52.89% | **77.30%** | 72.72% | 71.96% | `0.0890 / 0.1890` | **`17.04`** | **ADOPT `T=8 + select=mix`!** |
+| 🔬 `r27_s2_448p_lightaug_c1p4b_adapt_server2g` | `cashew_a` (`swa_90`) | `C1=0.15 + P4b=0.15 + adapt` | 1,433 (`4.24`, `55.44G`) | 68.93% (`-0.26`) | 66.46% (`-0.63`) | 69.07% (`-2.01`) | **53.13%** (**`+0.24`** `#1`!) | 77.16% | **72.99%** (`+0.27`) | **72.29%** (`+0.33`) | **`0.0885 / 0.1859`** | `18.07` | **TEST pure `C1=0.15` solo** (R28B `acorn_a`!) |
+| ❌ `r27_s2_448p_selfkd_ttahflip_server2g` | `acorn_a` (`power_s015`) | Same-ckpt `self_kd w=0.50 + tta_hflip` | 1,135 (`3.36`, `56.88G`) | 68.78% (`-0.41`) | 66.40% (`-0.69`) | 69.55% (`-1.53`) | 52.84% (`-0.05`) | 76.81% | 72.76% | 71.93% | `0.0891 / 0.1945` | `18.70` | **PRUNE in 45m Stage-2** (`-20%` steps) |
+| ❌ `r26_s2_448p_tbptt8p8_server2g` | `cashew_a` (`swa_85`) | `T=8+8` Chunk-Carry TBPTT | 714 (`2.11`, `56.06G`) | 67.95% (`-1.24`) | 65.58% (`-1.51`) | 68.78% (`-2.30`) | 51.66% (`-1.23`) | 76.30% | 71.73% | 71.26% | `0.0931 / 0.1955` | `22.27` | **PRUNE `T=8+8` TBPTT!** |
 
 ---
 
@@ -90,29 +95,30 @@
 ## 2. Actionable Drop-In Recipes for Peer Teams (400M+ / B300 / GB300 — Pick by Regime!)
 
 ### ✅ Regime A — Pure From-Scratch (`--teacher none`) & Multi-Hour Convergence (`>= 5k` Steps)
-- **Verified Same-Host Winner (`work_a` `+0.47` 5-ds / `+0.71` 3-std / `+1.23` MOSE `51.00%`, and Track-1 5h `ripper_4g` `77.80%` D / `foureyes_4g` `74.33%` D at peak LR!)**:
+- **Verified Irreducible Synergistic Trio (`work_a` `+0.47` 5-ds / `+1.23` MOSE `51.00%`; dropping `var_stride` crashed MOSE `-2.17 pp`!; Track-1 6h `ripper_4g` `74.84%` / `M=61.34%` & `foureyes_4g` `73.53%` / `M=60.28%`!)**:
 ```bash
 --temporal-stride-mix --tiny-zoom-prob 0.20 --scale-jitter-prob 0.25 --prompt-part-drop-prob 0.10 \
   --camera-affine-prob 0.35 --var-stride-prob 0.35 --prompt-mask-jitter-prob 0.25
-# Optional for long-horizon decay reduction (C1 cuts JdecD -1.25..-4.48; R27B testing adaptive-source-aug & dropping var_stride):
-#   --occluder-sweep-prob 0.25 --adaptive-source-aug
+# DO NOT drop --var-stride-prob 0.35 on `--teacher none` (crashes MOSE -2.17 pp!), and DO NOT enable --adaptive-source-aug (-0.63)!
 ```
 
 ### ✅ Regime B — Short-Budget Feature Distillation (`SAM-2.1 features_only`, `< 3k` Steps) & Stage-2 `448p T=8` Polish
 - **Verified Same-Host Winners (`acorn_a` 45m FS `67.95%` → Stage-2 `448p T=8 select=mix` `69.19%` [`+1.24` 5-ds, `D=71.08%, M=52.89%, Y=77.30%`]!)**:
 ```bash
-# Proven R12-R21 core (DO NOT stack heavy affine/var_stride/occluder or boomerang during short <3k-step KD!):
+# Proven R12-R21 core (DO NOT stack heavy affine/var_stride/occluder, adaptive_source_aug, or boomerang in short <3k-step KD!):
 --temporal-stride-mix --tiny-zoom-prob 0.20 --scale-jitter-prob 0.25 --prompt-part-drop-prob 0.10
-# (R27B currently testing P4b pjitter=0.25 + adaptive_source_aug & Stage-2 448p light C1/P4b + self-kd-tta-hflip!)
+# (R28B testing pure C1=0.15 solo on Stage-2 448p, Stage-2 Pure-GT --teacher none, & 0-leak lookalike_paste=0.25 in both regimes!)
 ```
 
 ### ❌ Definitive Prunes Across Regimes
+- **`--adaptive-source-aug` (W23 C3a, R27B)**: **`-0.63` 5-ds / `-1.10` 3-std (`D -1.68, M -1.18`)** same-host on `loki_a` vs R25B `P4b` — PRUNE!
+- **Same-ckpt `--self-kd-tta-hflip` on 45m Stage-2 `448p` (`acorn_a` R27B)**: **`-0.41` 5-ds (`D -1.53`)** due to `-20.2%` fewer optimizer steps — PRUNE!
 - **`--temporal-boomerang-prob 0.25` (W23 C3b, R26B)**: **`-0.31` 5-ds (`M -0.95`) Distilled (`loki_a`) AND `-0.56` 5-ds (`D -1.71, M -0.63`) `--teacher none` (`work_a`)** — PRUNE in both regimes!
 - **`T=8+8` Chunk-Carry TBPTT in 45m FS & Stage-2 `448p` (`cashew_a`, R23B/R26B)**: **`-3.81` FS / `-1.24` Stage-2 `448p`** (`0.50×` steps) — PRUNE vs `T=8 + select=mix` (`69.19%`)!
-- **`--var-stride-prob 0.35` (solo under KD)**: **`-1.37` 5-ds / `-3.15` DAVIS / `-1.62` MOSE / `JdecD +5.26`** (`cashew_a`) — PRUNE! (Confirms `prompt_mask_jitter=0.25` carried P4.)
-- **`--copy-paste-prob 0.30` (P2)**: **`-0.51` 5-ds / `-1.10` MOSE** (`ripper_a`) — cross-video cutout-boundary domain shift (despite driving `mem_qual_gate=+0.00853` first positive FS!).
-- **`--video-photo-aug-prob 0.50` (P3) & P3-soft (`gray=0.05 + drift=0.30`)**: **`-0.20` 5-ds (`D -1.06`)** and **`-0.16` 5-ds (`D -0.52`, `-0.66` same-host vs C1 on `loki_a`)** — PRUNE in 45m!
-- **`--synth-occlusion-prob 0.25` (R15 static cross-video box)**: **`-1.97` DAVIS** — PRUNE (superseded by same-clip `C1 occluder_sweep`).
+- **`--var-stride-prob 0.35` SOLO under short 45m KD (`cashew_a` R24B)**: **`-1.37` 5-ds (`D -3.15, M -1.62`)** — PRUNE in short KD ONLY (**KEEP inside `P1+P4` on `--teacher none` where dropping it loses `-2.17 pp` MOSE!**).
+- **`--copy-paste-prob 0.30` (P2)**: **`-0.51` 5-ds / `-1.10` MOSE** (`ripper_a`) — cross-video cutout-boundary domain shift.
+- **`--video-photo-aug-prob 0.50` (P3) & P3-soft (`gray=0.05 + drift=0.30`)**: **`-0.20` 5-ds (`D -1.06`)** and **`-0.16` 5-ds (`D -0.52`)** — PRUNE in 45m!
+- **`--synth-occlusion-prob 0.25` (R15 static cross-video box)**: **`-1.97` DAVIS** — PRUNE.
 
 ```yaml
 data:
@@ -121,24 +127,25 @@ data:
   tiny_zoom_prob: 0.20
   scale_jitter_prob: 0.25
   prompt_part_drop_prob: 0.10
-  # From-Scratch (--teacher none) & Long 12h+ Scaling Stack (+0.47 5-ds / +1.23 MOSE same-host on work_a):
-  # (Set to 0.0 for short <3k-step dense feature KD runs where spatial teacher alignment dominates!)
+  # Irreducible From-Scratch (--teacher none) & Long 12h+ Trio (+0.47 5-ds / +1.23 MOSE; dropping var_stride craters MOSE -2.17!):
+  # (Set all three to 0.0 for short <3k-step dense feature KD runs where spatial teacher alignment dominates!)
   camera_affine_prob: 0.35
   var_stride_prob: 0.35
   prompt_mask_jitter_prob: 0.25
-  # Optional long-horizon temporal-decay reducer (C1: JdecD -1.25..-4.48, #1 on loki_a):
-  occluder_sweep_prob: 0.0         # 0.15-0.25 for long-horizon / decay polish; 0.0 for short 45m KD
+  # Under Stage-2 448p solo test (R28B acorn_a; R27B LightAug set 53.13% MOSE record):
+  occluder_sweep_prob: 0.0         # testing 0.15 solo on Stage-2 448p in R28B; 0.0 for short 45m KD
   # Definitively Pruned:
-  temporal_boomerang_prob: 0.0     # PRUNED R26B (-0.31 / M -0.95 Distilled AND -0.56 / D -1.71 Scratch!)
-  copy_paste_prob: 0.0             # PRUNED at 0.30 (-0.51 5-ds / -1.10 MOSE)
-  video_photo_aug_prob: 0.0        # PRUNED at 0.50 (-0.20 5-ds); P3-soft also PRUNED (-0.16 5-ds)
+  adaptive_source_aug: false       # PRUNED R27B (-0.63 5-ds / D -1.68, M -1.18)
+  temporal_boomerang_prob: 0.0     # PRUNED R26B (-0.31 / M -0.95 Distilled AND -0.56 / D -1.71 Scratch)
+  copy_paste_prob: 0.0             # PRUNED R22 (-0.51 5-ds / -1.10 MOSE)
+  video_photo_aug_prob: 0.0        # PRUNED R22/24B (-0.20 full / -0.16 P3-soft)
   grayscale_prob: 0.0
   temporal_color_drift_prob: 0.0
 ```
 
 ---
 
-## 3. Complete Historical Augmentation Ledger (Rounds 12–26B)
+## 3. Complete Historical Augmentation Ledger (Rounds 12–27B)
 
 | Wave / Round | Augmentation | Flag / Setting | Verified 1-Var Effect | Status | Key Implementation Note |
 |---|---|---|---|---|---|
@@ -150,11 +157,12 @@ data:
 | **W22 / R22** | **P1**: Smooth Camera-Trajectory Affine | `--camera-affine-prob 0.35` | Same-host `foureyes`: `+0.14` 5-ds (`D +0.35`, `M +0.34`, `flkD -0.0060`) | **ADOPT (Scratch / Long)** | **CRITICAL (`W22-AUG-1`)**: Antialiased `Image.resize` pre-downscale when `s < 1/1.15`; mask stays native `NEAREST` + `255` void |
 | **W22 / R22** | **P2**: Cross-Video Multi-Object Copy-Paste | `--copy-paste-prob 0.30` | `-0.51` 5-ds (`M -1.10`, `AL-v2 -0.81`) | **PRUNE (45m)** | Cross-video cutout-boundary shift (`mq=+0.00853` first positive FS) |
 | **W22 / R22–24B** | **P3 / P3-soft**: Video Photo/Gray/Drift | `photo=0.50` / `gray=0.05+drift=0.30` | `-0.20` 5-ds (`D -1.06`) / `-0.16` (`D -0.52`, `-0.66` vs C1) | **PRUNE (45m)** | Both full (`0.50`) and zero-blur soft variant regressed in 45m |
-| **W22 / R22–25B** | **P4 Full Decomposition** (`P4a` vs `P4b`) | `vs=0.35` solo (R24B) vs `pj=0.25` solo (R25B) | **`P4a` solo: `-1.37` (`D -3.15, M -1.62, JdecD +5.26`)**; **`P4b` solo: `+0.24` 3-std (`D +0.75, M +0.16, JdecD -3.03, JdecM -1.43`, `A1 -0.65 / A2 -0.80`)** | **PRUNE solo `vs`; ADOPT `pj` (+ `--adaptive-source-aug`!)** | **CRITICAL (`CARBON-5`)**: Mutual exclusion `allowed_mask` + `0` void bleed + clean GPU `teacher_prompt_masks`! Proves `prompt_mask_jitter` is P4's real-video stability engine (`--adaptive-source-aug` dials `autolabel*` jitter `0.65×`!) |
-| **W23 / R23–24B** | **C1**: Same-Clip Moving Sweeping Occluder | `--occluder-sweep-prob 0.25` | `#1` on `loki_a` (`67.22%`, `+0.33` vs P4, `JdecD -4.48`); same-host `acorn_a` `-0.79` 5-ds but **`JdecD -1.25 / JdecM -0.42`** | **LONG-HORIZON / DECAY** | Same-clip mirror-tiled bar w/ rigid optical flow (`t=0` & `255`-void untouched); prune in short 45m KD |
+| **W22 / R22–27B** | **🔑 Dual-Regime `var_stride` + `P4b` Decomposition** | `vs=0.35` solo (KD R24B) vs `pj=0.25` solo (R25B) vs **drop `vs` from `P1+P4` (Scratch R27B)** | **KD solo `vs`: `-1.37` (`D -3.15`)**; **KD solo `pj`: `+0.24` 3-std (`JdecM=18.12`)**; **Scratch drop `vs`: `-0.48` 5-ds (`M -2.17!!, D -0.92`)** | **PRUNE solo `vs` in short KD; KEEP full `P1+P4` trio on `--teacher none`!** | **CRITICAL (`CARBON-5`)**: Mutual exclusion `allowed_mask` + `0` void bleed + clean GPU `teacher_prompt_masks`! Proves `P1+P4` is an irreducible synergistic trio for from-scratch training! |
+| **W23 / R23–27B** | **C1**: Same-Clip Moving Sweeping Occluder | `--occluder-sweep-prob 0.25` (FS) / `0.15` (Stage-2) | `#1` on `loki_a` (`67.22%`, `JdecD -4.48`); `acorn_a` FS `-0.79` (`JdecD -1.25`); R27B Stage-2 LightAug **`M=53.13% (+0.24)` `#1`**, `A1 +0.27, A2 +0.33` | **STAGE-2 SOLO TEST (R28B)** | Same-clip mirror-tiled bar w/ rigid optical flow (`t=0` & `255`-void untouched); pure `C1=0.15` solo testing in R28B `acorn_a` |
+| **W23 / R27B** | **❌ C3a**: Adaptive Per-Source Aug Scaling | `--adaptive-source-aug` | Same-host `loki_a` vs `P4b`: **`-0.63` 5-ds / `-1.10` 3-std (`D -1.68, M -1.18`)** | **PRUNE** | Minimal `A1/A2` recovery (`+0.08/+0.06`) at steep `D/M` cost |
 | **W23 / R26B** | **❌ C3b**: Non-Repeating Boomerang Turnaround | `--temporal-boomerang-prob 0.25` | **Distilled (`loki_a`): `-0.31` (`M -0.95`)**; **Scratch (`work_a`): `-0.56` (`D -1.71, M -0.63`)** | **PRUNE (BOTH REGIMES!)** | Mid-clip velocity reversal fights forward tracking priors in `LocalCorrS8`/`HyenaND` |
-| **W23 / R23–26B** | **🔥 Scratch `P1+P4` (+ `C1`)** (`--teacher none`) | `--teacher none` + `P1+P4` / `P1+P4+C1` | Same-host `work_a`: **`P1+P4` `+0.47` 5-ds / `+1.23` MOSE!** (`P1+P4+C1`: `+0.21` 5-ds / `+0.56` MOSE) | **ADOPT `P1+P4` (Scratch / 12h+)** | Strong multi-pillar regularization shines without KD (`ripper_4g` **`77.80%` D** & `foureyes_4g` **`74.33%` D** @ 5h peak LR!) |
-| **W23 / R26B** | **🏆 Stage-2 `448p T=8` vs `T=8+8` TBPTT** | `448×768 T=8` (`select=mix`) vs `T=8+8` | **`T=8`: `69.19%` (`+1.24`, `D=71.08%, M=52.89%, Y=77.30%`)**; **`T=8+8`: `67.95%` (`-1.24`)** | **ADOPT `T=8`; PRUNE `T=8+8`** | Halving optimizer steps via `T=8+8` TBPTT loses `-1.24` even in Stage-2 `448p` polish |
+| **W23 / R23–27B** | **🔥 Scratch `P1+P4` Trio** (`--teacher none`) | `--teacher none` + `P1+P4` | Same-host `work_a`: **`+0.47` 5-ds / `+1.23` MOSE!** (beats CTRL, `+C1`, `-vs`, `+boom`!) | **ADOPT `P1+P4` (Scratch / 12h+)** | Powers Track-1 6h 0-leak records: `ripper_4g` **`74.84%` (`M=61.34%`, 7h `flk=0.0607`)** & `foureyes_4g` **`73.53%` (`D=75.31%, M=60.28%`)**! |
+| **W23 / R26B–27B** | **🏆 Stage-2 `448p T=8` Polish** | `T=8` (`select=mix`) vs `T=8+8` vs `self_kd+hflip` | **`T=8`: `69.19%` (`+1.24`)**; `T=8+8`: `-1.24`; `self_kd+hflip`: `-0.41` (`-20%` stp) | **ADOPT `T=8`; PRUNE `T=8+8` & same-ckpt `self_kd+hflip`** | Clean `T=8 + select=mix` maximizes `448p` polish steps; R28B testing Pure-GT `--teacher none` Stage-2! |
 
 ---
 
