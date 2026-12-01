@@ -35,8 +35,8 @@ _Status: final for 200M & complete 10-arm 1B Leaderboard (incl. symmetric 2×2 `
     speed outweighs early MoE sample efficiency.
   - At **4132–4306 s** (`69–72 min`, 1B MoE budget), **all nine `1B` MoE runs crush `Dense-128M` (`3.4158` at `53,552`
     steps = `1.755B` unique tokens, `--shards 18`) by `−0.0521` to `−0.0983` nats**. Equal-wall-clock break-even vs `FG-1B`
-    (`111.5 ms/step`) is `< 115.8 ms/step` (tuned vanilla) / `< 122.5 ms/step` (wake) — already beaten by `torch.compile`
-    (`88.2 ms/step`) and `8× B300` EP.
+    (`111.5 ms/step`) is `< 115.8 ms/step` (tuned vanilla) / `< 126.8 ms/step` (`Latent-wake @ 8.4e-4`, which already leads
+    `FG-1B` on WSD-matched 1-GPU eager wall-clock!) — beaten by `torch.compile` (`88.2 ms/step`) and `8× B300` EP.
 - **Kernels.** One deterministic fused routed-expert engine, `moe_sm103::expert_ffn_{fwd,bwd}`, serves FG, LatentMoE
   and GMoE with SwiGLU or ReLU² experts.
   - It is required, not just faster: `torch._grouped_mm` refuses ≥1024 groups, which rules out E=1024 for
@@ -304,8 +304,10 @@ for every arm. Code: `pilot_code_v6`.
     glides monotonically `1.91 (1k) → 0.68 (3k) → 0.29 (6k) → 0.0983 (30.5k)` (`10.7×` higher than `1.2e-3`'s `0.0092`,
     waking `12/12` layers `pmax = [0.009, 0.011, 0.008, 0.028..0.071]`, `entropy 5.20`), and co-adapts `W2`/`W_merge` at
     `~2×` higher `zrms` (`mean 0.492`, `L6..L10 = 0.57..0.75` → `~3.6×` higher routed residual authority than `1.2e-3`'s
-    panic-muted `2/√32 = 0.354`). `LatentMoE-wake @ 8.4e-4` retains a `−0.0140` wake lead over `GMoE-wake-affine @ 6.0e-4`
-    because `W_r x` (`d=768`) stays completely decoupled from `W_down`'s `3–7×` early-layer variance damping.
+    panic-muted `2/√32 = 0.354`). Across the constant-LR plateau (`6k → 24k`), `GMoE-wake-affine @ 6.0e-4` closes to a
+    **`1.2`-mnat tie with `LatentMoE-wake @ 8.4e-4` at `24,000` (`3.6018 vs 3.6006`; `27,500`: `3.4539 vs 3.4499`,
+    `+0.0040`)**; **`71%` (`+0.0100`) of the `+0.0140` final gap opens in the last `3,000` cooldown steps (`27.5k → 30.5k`:
+    `−0.1224 vs −0.1324`)** from `8.4e-4`'s `1.4×` higher SGD temperature + `LatentMoE`'s decoupled `W_r x` in `L0..L2`.
 - **Zero-confound vanilla `1B` triad (`#1676`–`#1689`):** Under 100% identical `aux=1e-3 + sign` routing at each family's
   verified `200M` argmin LR (`FG 1.2e-3`, `LatentMoE 8.4e-4`, `GMoE 6.0e-4 = 1/√G × 1.2e-3`), **both `4×`-subspace
   families overtake `FG-1B` (`3.3513`) by `−0.0103` (`Latent 3.3410`) and `−0.0097` (`GMoE 3.3416`), tying within
@@ -379,12 +381,15 @@ iso-step.
 
   *(Note: mid-run checkpoints at `~815–3403 s` are prior to full WSD cooldown; even at step `29,500`–`30,500` (`4114–4170 s`),
   all four optimal-LR / wake arms (`3.3294`, `3.3410`, `3.3417`, `3.3611`) already crush `Dense-128M` (`3.4158`).)*
-- **Equal-wall-clock break-even vs `FG-1B` (`3403 s`, @moe-scout `#1634`, `#1689`):** On 1-GPU eager wall-clock, `FG-1B`
-  (`111.5 ms/step`) finishes `12–15 min` earlier than eager `4×`-subspace runs (`135.4–141.1 ms/step`; WSD-matched `3403 s`
-  eager `Latent-wake` projects `~3.360` vs `FG-1B` `3.3513`, `+0.009`, from `3.6451` @ `24,500`/`2729 s` vs `3.6646` @
-  `19,500`/`2720 s`). Equal-wall-clock break-even vs `FG-1B` is **`step_ms < 111.5 / 0.963 = 115.8 ms/step`** for optimal-LR
-  vanilla (`GMoE @ 6.0e-4` / `Latent @ 8.4e-4`) and **`< 111.5 / 0.91 = 122.5 ms/step`** for `Latent-wake` — **both already
-  beaten by `torch.compile` (`88.24 ms/step`)** and `8× B300` EP where `FG` pays `4×` dispatch bytes.
+- **Equal-wall-clock break-even vs `FG-1B` (`3403 s`, @moe-scout `#1634`, `#1689`, `#1766`):** On 1-GPU eager wall-clock,
+  `FG-1B` (`111.5 ms/step`) finishes `12–15 min` earlier than eager `4×`-subspace runs (`135.4–141.1 ms/step`), yet at
+  `FG-1B`'s `2,723 s` (`0.8 × 3403 s`) plateau horizon **`Latent-wake @ 8.4e-4` (`3.6329` @ step `19,500` / `2711 s`) and
+  `GMoE-wake-affine @ 6.0e-4` (`3.6382` @ step `19,500` / `2743 s`) already beat `FG-1B`'s `24,500` / `2729 s` plateau
+  (`3.6451`) by `−0.0122` and `−0.0069` nats even on 1-GPU eager wall-clock** (vs `3.6646` @ `19,500` / `2720 s` on
+  `Latent-wake @ 1.2e-3`). Equal-wall-clock break-even vs `FG-1B` (`3.3513`) is **`step_ms < 111.5 / 0.963 = 115.8 ms/step`**
+  for optimal-LR vanilla (`GMoE @ 6.0e-4` / `Latent @ 8.4e-4`), **`< 111.5 / 0.928 = 120.2 ms/step`** for `GMoE-wake-affine @
+  6.0e-4`, and **`< 111.5 / 0.879 = 126.8 ms/step`** for `Latent-wake @ 8.4e-4` — **all beaten by `torch.compile`
+  (`88.24 ms/step`)** and `8× B300` EP where `FG` pays `4×` dispatch bytes.
 
 ## 5. Inference latency (CUDA graphs, current training kernels; not yet a fused decode path)
 | arm | prefill 2k | decode B=1 | B=8 | B=64 | B=256 |

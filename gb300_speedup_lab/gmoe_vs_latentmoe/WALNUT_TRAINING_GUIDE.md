@@ -95,21 +95,56 @@ vanilla rows are 3-seed means.
     rises `10.7×` from `0.0092 → 0.0983`, waking `12/12` layers and equilibrating `zrms` `~2×` higher at `mean 0.492`,
     `L6..L10 = 0.57..0.75` for `~3.6×` higher routed residual authority). *(Caveat: `FG-1B` used the vanilla recipe;
     `t128_fg_wake_1B_s0` is running as the explicit wake control.)*
-  - **Zero-confound vanilla triad & scaling (`#1676`–`#1689`):** At optimal vanilla LR, `Latent @ 8.4e-4` (`3.3410`) and
+  - **Zero-confound vanilla triad & scaling (`#1676`–`#1689`, `#1766`):** At optimal vanilla LR, `Latent @ 8.4e-4` (`3.3410`) and
     `GMoE @ 6.0e-4` (`3.3416`, leading `20/21` evals in `20k–30k` with `1.73×` tighter `maxvio = 2.82 vs 4.89`) tie within
     `+0.0006` nats and both overtake `FG-1B` (`3.3513`). Every `4×`-subspace MoE (`β = 0.0763–0.0790`) out-scales `FG`
     (`β = 0.0734`) and `Dense` (`β = 0.0552`); equal-wall-clock break-even vs `FG` (`111.5 ms/step`) is `< 115.8 ms/step`
-    (vanilla) / `< 122.5 ms/step` (wake), already beaten by `torch.compile` (`88.2 ms/step`) and `8× B300` EP.
-- **Locked Walnut Gen-14 `GMoE` Training Recipe (`#1726`, building on `aad1ea5`'s Gen-12 1-hr VOS crossover):**
-  1. **LR Law:** Set `η_GMoE = η_FG / √G` (`0.5×` for `G=4`; `0.7×` for `LatentMoE-α4`), **or** apply
-     `gmoe_expert_lr_mult = 1/√G` on the GMoE sublayers inside a `1.0×`-LR trunk.
-  2. **Wake-Affine Router Stack:** `routed_scale` / `router_logit_scale = N'/k'` (`32` at `256/8`, `16` at `64/4`) +
-     **learnable `gmoe_norm_affine = True`** + `aux_coef = 0` (`router_z_loss_coef = 0`, or N-centered `1e-5`
-     `mean((lse − ln N_router)²)` — never uncentered `mean(lse²)`) + LongCat proportional bias `u = 0.01` (`Δb_zero = 0`,
-     identity `E_zero(z) = z`) + `router_wd = 0, adam_eps = 1e-16` (dedicated AdamW router group on NorMuon hybrids).
-  3. **Depth Placement & Optional Equilibrium Init:** Keep `first_k_dense >= 1` (`blk0` dense, since `L0..L2` naturally
-     attenuate `zrms` `3–7×` vs `L9..L10`); optionally initialize `inner_norm.weight = 1/√γ` (`γ · γ_norm² = 1` at step 0)
-     or feed router logits pre-`γ_norm` (`√G · RMSNorm_noaffine(W_proj x)`) while experts read `γ_norm · z̃`.
+    (vanilla) / `< 126.8 ms/step` (`Latent-wake @ 8.4e-4`, already `−0.0122` ahead of `FG` on WSD-matched 1-GPU eager
+    wall-clock: `3.6329` @ `19.5k / 2711 s` vs `3.6451` @ `24.5k / 2729 s`), beaten by `torch.compile` (`88.2 ms/step`) and
+    `8× B300` EP.
+- **Locked Walnut Gen-15 `GMoE` Training Recipe (`#1726`, `#1766`, building on `aad1ea5` Gen-13 1-hr VOS crossover & `1cbf1c7` Gen-14 fork-soup):**
+  1. **Decoupled `1/√G` Expert LR Law:** Set `η_GMoE = η_FG / √G` (`0.5×` for `G=4`; `0.7×` for `LatentMoE-α4`) when training all-MoE trunks, **or** keep dense blocks + stem + IC2 at **`1.00×` `B0` LR** and apply `1/√G` **exclusively** via `"gmoe_expert_lr": 0.0014` on hybrid sparse blocks (`[5, 7]`).
+  2. **Wake-Affine Router Stack (Post-Softmax `routed_scale` Guard!):** Set **post-softmax** expert output multiplier `routed_scale` (`"gmoe_routed_scale"` in `b300_400m_scratch`) `= N'/k'` (`32` at `256/8`, `16` at `64/4`) — **never** scale pre-softmax router logits by `16–32×` (instant step-0 softmax collapse `pmax → 1`!). In `second_opt.vos.gmoe.layers.VideoGroupedMoE`, raising `"gmoe_routed_scale": 8.0 → 16.0` (`N'/k' = 64/4`) **must** be paired with halving `"gmoe_w2_mult": 4.0 → 2.0` (`1.0` at `γ = 32`) to preserve step-0 `routed_scale * w2_mult = 32.0` (`Merged/Shared ≈ 1.0×`). Pair with **learnable `"gmoe_norm_affine": true`**, `"gmoe_aux_coef": 0.0`, `"gmoe_router_z_loss_coef": 0.0` (or `1e-5` with `"gmoe_z_loss_centered": true` — never uncentered `mean(lse²)`), LongCat proportional bias `"gmoe_bias_rate": 0.01` (`Δb_zero = 0`, identity `E_zero(z) = z`), `"gmoe_router_lr": 0.0025`, and `router_wd = 0, adam_eps = 1e-16`.
+  3. **Depth Placement & Optional Equilibrium Init:** Keep `first_k_dense >= 1` (`blk0` dense, since `L0..L2` naturally attenuate `zrms` `3–7×` vs `L9..L10`); optionally initialize `inner_norm.weight = 1/√γ` (`γ · γ_norm² = 1` at step 0) or feed router logits pre-`γ_norm` (`√G · RMSNorm_noaffine(W_proj x)`) while experts read `γ_norm · z̃`.
+  4. **Diagnosis of `1cbf1c7` / `aad1ea5` `g13_1hr_gmoe_h2_k4_lr07x_sm103` & Copy-Paste Gen-15 `H2-K4` JSON Delta (`b300_400m_scratch/results_vos/specs/gen13_1hr_teacher_scale.json`):**
+     - In `b300_400m_scratch/docs/gen13_sm103_and_1hr_scale.md`, `g13_1hr_gmoe_h2_k4_lr07x_sm103` (`681.6M / 398.5M`, `[5, 7]`, `G=4, N'=64, k'=4, F=384`) already beat `g13_1hr_dense_slimb_ic2_sm103` at `3,630 s` (`18,884 vs 22,537` steps, `−15.8%` clips) on Primary Raw Loss (`1.0283 vs 1.0366`), EMA Loss (`1.0341 vs 1.0415`), Ev3TTA (`70.52% vs 70.27%`), and 325-video MS-640 LVOS Reapp (`54.38% vs 52.92%`, **`+1.46 pp`**) & SA-V Reapp (`45.71% vs 45.35%`, **`+0.36 pp`**) — **while its routers were still completely asleep at step `18,884`: `pmax = 0.031` (`1.98×` uniform `1/64`), `H = 0.977` (`97.7%` max entropy), `z = 0.0000`**, and `0.70×` global trunk LR starved the 6 dense blocks `[0..4, 6]` (`−1.65 pp` EMA DAVIS-17: `77.87% vs 79.52%`).
+     - **Root cause:** A 4-way router brake (`"gmoe_routed_scale": 8.0` `2×` below `N'/k' = 16`, `"gmoe_router_lr": 0.0005`, `"gmoe_router_z_loss_coef": 0.001`, and `"gmoe_aux_coef": 0.0005` Switch aux stacked onto `"gmoe_bias_rate": 0.025`) locked `H = 0.977`.
+     - **Co-basin `55%`-fork soup compatibility (`1cbf1c7` `soup_2way_v9` = `68.96%` Pri / `69.13%` Indep / `80.18%` DAVIS-17 Indep on 325-video streaming):** Forking `H2-K4` at `--save-fork-frac 0.55` (`fork_step10386`, post-specialization, same `v9_noleak` manifest) locks expert slot alignment `(g, i)` across branches `B0 + B1` so FP64 weight-space averaging of `ema_state_dict` + `route_bias` suffers `0` expert-permutation collapse.
+     - **Exact Gen-15 `H2-K4` override for `b300_400m_scratch/results_vos/specs/gen13_1hr_teacher_scale.json`:**
+       ```json
+       {
+         "run_name": "g15_1hr_gmoe_h2_k4_wake_b0lr_sm103",
+         "model_preset": "corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_slimb_hprefp8_ic2_gmoe_a_2048_l8",
+         "optimizer": "hyb_norokls_normuon_v3",
+         "lr": 0.0255,
+         "aux_lr": 0.000937,
+         "weight_decay": 0.0042,
+         "gmoe_routed_scale": 16.0,
+         "gmoe_w2_mult": 2.0,
+         "gmoe_norm_affine": true,
+         "gmoe_router_lr": 0.0025,
+         "gmoe_router_z_loss_coef": 0.0,
+         "gmoe_aux_coef": 0.0,
+         "gmoe_router_init_std": 0.012,
+         "gmoe_expert_lr": 0.0014,
+         "gmoe_expert_wd": 0.032,
+         "gmoe_bias_rate": 0.01,
+         "gmoe_use_gluon_fc2_combine_tma": true,
+         "model_kwargs": {
+           "gmoe_layer_indices": [5, 7],
+           "gmoe_experts_per_group": 64,
+           "gmoe_top_k": 4,
+           "gmoe_expert_ffn": 384,
+           "gmoe_z_loss_centered": true
+         },
+         "optimizer_kwargs": {
+           "mlp_lr": 0.000894,
+           "mlp_wd": 0.0155,
+           "aux_conv_lr": 0.000852,
+           "aux_conv_wd": 0.0109
+         }
+       }
+       ```
 - **Walnut Gen-12 `SlimB` (`D=2048`, `395.70M`-active) Gate-A Anchor Matrix** (block 0 dense `d_ff=7680`, blocks 1–7
   `ReLU²` MoE, `d_e=512, k'=8`; `d_sub = 512` sits squarely inside `arXiv:2611.36205`'s `d >= 1536..3072` sweet spot —
   always include **`FG`** as Gate-A anchor alongside `0.7×` / `0.5×`-LR `GMoE-G4` & `LatentMoE-α4`):
