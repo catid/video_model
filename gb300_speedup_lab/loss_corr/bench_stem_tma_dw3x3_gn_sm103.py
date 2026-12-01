@@ -42,6 +42,26 @@ def _cuda_ms(fn: Callable[[], Any], iters: int, warm: int) -> float:
     return float(sorted(times)[1])  # median of 3 repeats
 
 
+def _gpu_kernel_ms(fn: Callable[[], Any], iters: int, warm: int) -> float:
+    """Summed CUDA kernel/memcpy/memset time per call (torch.profiler). Unlike wall time this is not inflated by
+    host launch overhead, which dominates small shapes in an isolated microbench but is hidden in GPU-bound
+    512^2 training (<2% idle, b300_power_utilization_profile.md)."""
+    from torch.profiler import ProfilerActivity, profile
+
+    for _ in range(warm):
+        fn()
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        for _ in range(iters):
+            fn()
+        torch.cuda.synchronize()
+    tot_us = 0.0
+    for e in prof.events():
+        if e.device_type == torch.autograd.DeviceType.CUDA:
+            tot_us += e.time_range.elapsed_us()
+    return tot_us / iters / 1000.0
+
+
 def bench_op(N: int, C: int, H: int, W: int, iters: int, warm: int) -> dict[str, float]:
     import second_opt.vos.fused_gn_gelu as up
 
@@ -82,7 +102,7 @@ def bench_block(N: int, C: int, H: int, W: int, iters: int, warm: int) -> dict[s
 
     base = ConvNeXtBlock2D(C, expand=2).cuda().to(memory_format=torch.channels_last)
     variants: dict[str, torch.nn.Module] = {"upstream": base}
-    for mode in ("auto", "cudnn", "exact"):
+    for mode in ("auto", "d3", "cudnn", "exact"):
         v = copy.deepcopy(base)
         patch_stem_dw3x3_gn(v, mode=mode)
         variants[mode] = v
@@ -100,6 +120,7 @@ def bench_block(N: int, C: int, H: int, W: int, iters: int, warm: int) -> dict[s
             y.backward(dy)
 
         out[f"block_{tag}_fwdbwd_ms"] = _cuda_ms(fb, iters, warm)
+        out[f"block_{tag}_gpu_ms"] = _gpu_kernel_ms(fb, iters, warm)
     return out
 
 
@@ -128,7 +149,8 @@ def main() -> None:
                 f"mbs={mbs} {name:44s} op upstream/exact fwd {r['upstream_fwd_ms']:.3f}/{r['exact_fwd_ms']:.3f} ms | "
                 f"fwd+bwd {r['upstream_fwdbwd_ms']:.3f}/{r['exact_fwdbwd_ms']:.3f} ms | "
                 f"peak {r['upstream_peak_mib']:.0f}/{r['exact_peak_mib']:.0f} MiB"
-                + ("" if args.no_block else " | block " + " ".join(f"{k[6:-10]}={v:.3f}" for k, v in r.items() if k.startswith("block_"))),
+                + ("" if args.no_block else " | block wall " + " ".join(f"{k[6:-10]}={v:.3f}" for k, v in r.items() if k.startswith("block_") and k.endswith("_fwdbwd_ms"))
+                   + " | block GPU " + " ".join(f"{k[6:-7]}={v:.3f}" for k, v in r.items() if k.startswith("block_") and k.endswith("_gpu_ms"))),
                 flush=True,
             )
             torch.cuda.empty_cache()
@@ -138,6 +160,12 @@ def main() -> None:
                 f"mbs={mbs} TOTAL blocks (x count): upstream {tot['block_upstream_fwdbwd_ms']:.3f} | "
                 f"auto {tot['block_auto_fwdbwd_ms']:.3f} (saved {tot['block_upstream_fwdbwd_ms'] - tot['block_auto_fwdbwd_ms']:.3f} ms/step) | "
                 f"cudnn {tot['block_cudnn_fwdbwd_ms']:.3f} | exact {tot['block_exact_fwdbwd_ms']:.3f}",
+                flush=True,
+            )
+            print(
+                f"mbs={mbs} TOTAL blocks GPU-kernel ms (x count): upstream {tot['block_upstream_gpu_ms']:.3f} | "
+                f"auto {tot['block_auto_gpu_ms']:.3f} (saved {tot['block_upstream_gpu_ms'] - tot['block_auto_gpu_ms']:.3f} ms/step) | "
+                f"d3 {tot['block_d3_gpu_ms']:.3f} | cudnn {tot['block_cudnn_gpu_ms']:.3f} | exact {tot['block_exact_gpu_ms']:.3f}",
                 flush=True,
             )
     if args.out:

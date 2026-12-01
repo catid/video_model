@@ -8,9 +8,10 @@ Covers every `ConvNeXtBlock2D` in the walnut stem/decoder at 512^2 (`stem.s2_blk
    UPSTREAM `ConvNeXtBlock2D` dw3x3+GN code paths, so there is zero accuracy drift by construction:
      - `d3`:    upstream `fused_dw3x3_gn` (Gen 9 Lever D3 rolling-row Triton chain);
      - `cudnn`: upstream's own non-D3 branch `fused_groupnorm(self.dwconv(x))` (cuDNN depthwise conv).
-   `cudnn` is chosen at >= `DISPATCH_CFG["CUDNN_MIN_ELEMS"]` (40M) elements. Full-block fwd+bwd, GB300, summed over
-   the walnut blocks: mbs=4 15.49 -> 13.63 ms (-1.86 ms/step), mbs=8 26.94 -> 22.33 ms (-4.61 ms/step)
-   (`/home/catid/gb300_runs/stem_dw3x3/bench_v4_dispatch.json`). Existing non-class forwards (e.g. the Gen 9
+   `cudnn` is chosen at >= `DISPATCH_CFG["CUDNN_MIN_ELEMS"]` elements (default 0 = always, for C <= `CUDNN_MAX_C`).
+   Full-block fwd+bwd summed GPU-kernel time (GB300, walnut blocks x count): mbs=4 13.54 -> 11.32 ms (-2.22 ms/step),
+   mbs=8 26.31 -> 21.47 ms (-4.84 ms/step) (`/home/catid/gb300_runs/stem_dw3x3/bench_v5_gputime.json`; the v1 40M
+   threshold was tuned on launch-bound wall time and left 0.38 / 0.10 ms/step on the table). Existing non-class forwards (e.g. the Gen 9
    `_g9_convnext_s2_forward`, faster still on C=64) are left untouched unless `override_foreign=True`.
 
 2. **`stem_dw3x3_gn` / `mode="exact"`: BIT-IDENTICAL recompute-fused kernels (opt-in, memory saver).**
@@ -1115,11 +1116,17 @@ def stem_dw3x3_gn(
 # Shape-aware dispatch between the two UPSTREAM `ConvNeXtBlock2D` dw3x3+GN code paths (both lossless by
 # construction): `D3` = upstream `fused_dw3x3_gn` (rolling-row Triton), `CUDNN` = upstream's own non-D3 branch
 # (`self.dwconv(x)` cuDNN depthwise conv + `fused_groupnorm`). Full `ConvNeXtBlock2D` fwd+bwd on GB300 (bf16
-# NHWC, ms, upstream D3 -> cuDNN branch; /home/catid/gb300_runs/stem_dw3x3/bench_v3_dispatch.json):
-#   N=32: C64@256^2 3.078->2.520 | C128@128^2 1.719->1.481 | C192@64^2 1.277->1.308 | C256@64^2 1.223->1.227
-#   N=64: C64@256^2 6.094->4.867 | C128@128^2 3.276->2.748 | C192@64^2 1.682->1.299 | C256@64^2 1.923->1.584
-#   C256@32^2 (both N): +-2% (launch-bound) -> keep D3. Crossover ~40M elements.
-DISPATCH_CFG: dict[str, int] = {"CUDNN_MIN_ELEMS": 40 * 1024 * 1024, "CUDNN_MAX_C": 1024}
+# NHWC), summed GPU-kernel ms per call (torch.profiler), upstream D3 -> cuDNN branch
+# (/home/catid/gb300_runs/stem_dw3x3/bench_v5_gputime.json):
+#   N=32: C64@256^2 3.074->2.515 | C128@128^2 1.730->1.486 | C192@64^2 0.875->0.700 | C256@64^2 1.011->0.857 |
+#         C256@32^2 0.321->0.278
+#   N=64: C64@256^2 6.089->4.880 | C128@128^2 3.310->2.782 | C192@64^2 1.704->1.303 | C256@64^2 1.937->1.590 |
+#         C256@32^2 0.570->0.476
+# cuDNN wins at every walnut shape on GPU time, which is what counts in GPU-bound 512^2 training (<2% idle per
+# b300_power_utilization_profile.md). The v1 threshold (40M elements) came from isolated wall-time benches where
+# small shapes are host-launch-bound (D3 issues fewer launches); for launch-bound configs (e.g. 256^2 mbs=4)
+# set `DISPATCH_CFG["CUDNN_MIN_ELEMS"] = 40 * 1024 * 1024` to restore it.
+DISPATCH_CFG: dict[str, int] = {"CUDNN_MIN_ELEMS": 0, "CUDNN_MAX_C": 1024}
 MODE_AUTO = "auto"
 MODE_D3 = "d3"
 MODE_CUDNN = "cudnn"

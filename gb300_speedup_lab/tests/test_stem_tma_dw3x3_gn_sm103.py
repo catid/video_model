@@ -274,8 +274,17 @@ def test_opcheck_and_fullgraph_compile_cuda(impl: int) -> None:
         assert torch.equal(a.grad, b.grad)
 
 
-def test_dispatch_mode_choice_cpu() -> None:
+def test_dispatch_mode_choice_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
     mk = lambda *s: torch.empty(s, device="meta")  # noqa: E731
+    walnut = [(N, C, S, S) for N in (32, 64) for C, S in ((64, 256), (128, 128), (192, 64), (256, 64), (256, 32))]
+    # v2 default (GPU-time tuned, bench_v5_gputime.json): cuDNN branch at every walnut shape and tiny shapes.
+    assert sdw.DISPATCH_CFG["CUDNN_MIN_ELEMS"] == 0
+    for s in walnut + [(1, 8, 4, 4), (2, 64, 20, 23)]:
+        assert sdw.choose_dw3x3_gn_mode(mk(*s)) == sdw.MODE_CUDNN, s
+    # Channel cap still routes very wide inputs to D3.
+    assert sdw.choose_dw3x3_gn_mode(mk(1, sdw.DISPATCH_CFG["CUDNN_MAX_C"] + 1, 8, 8)) == sdw.MODE_D3
+    # The documented launch-bound override restores the v1 (40M element) wall-time routing.
+    monkeypatch.setitem(sdw.DISPATCH_CFG, "CUDNN_MIN_ELEMS", 40 * 1024 * 1024)
     assert sdw.choose_dw3x3_gn_mode(mk(32, 64, 256, 256)) == sdw.MODE_CUDNN
     assert sdw.choose_dw3x3_gn_mode(mk(64, 64, 256, 256)) == sdw.MODE_CUDNN
     assert sdw.choose_dw3x3_gn_mode(mk(32, 128, 128, 128)) == sdw.MODE_CUDNN
