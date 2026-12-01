@@ -17,37 +17,51 @@
 
 ---
 
-## 2. Paper-Exact Training Recipe (Critical for Waking Up MoE Routers)
+## 2. Router-Wakeup Training Recipe (measured on T128, 200M tokens, GB300; updated by @moe-kernels)
 
-Independent LaTeX verification (`arXiv:2611.36205` + `LongCat-Flash`) + exact 12-layer autograd revealed **four critical recipe invariants** — skipping them leaves early/mid-layer routers near-uniform (`99.1%` max entropy on Stage-2 `V2b` and flat L2–L5 on `T128`):
+**Measured results.** Every arm below is iso-active at 128.9M with 1.445B total params, LR 1.2e-3 WSD, seed 0. The
+vanilla rows are 3-seed means.
 
-1. **Set `aux_coef = 0.0` when using the proportional loss-free bias controller (`bias_mode="prop"`, `bias_rate=0.01`):**
-   - Exact update (`LongCat-Flash`): $\Delta b_i = 0.01 \cdot \left(\frac{K_e / K}{N} - \frac{c_i}{K \cdot T}\right)$ with $\Delta b_{\text{zero}} = 0$.
-   - Keeping `aux_coef = 1e-3` drove $\|g_{\text{aux}}\| / \|g_{\text{lm}}\| = 1.1\text{–}30.4$ across `L0..L11` (`45–304×` above LongCat's `0.10` ceiling), drowning task gradients. Proportional bias alone cuts `maxvio` by `6–9×` and $|b|_{\max}$ by `8–9×`.
-2. **Apply LongCat Eq. 4 variance scaling (`routed_scale` $\gamma = N'/k'$) identically across all compared MoE families:**
-   - With unnormalized top-$k$ softmax (`norm_topk=False`), $\sum_{i \in \text{TopK}} g_i = k'/N'$ (`8/256 = 0.03125` on `T128`, `48/512 = 0.09375` on `V2b`), causing **`65.5×` step-0 gate dilution** (`RMS(y_routed) = 0.00032` vs `RMS(y_shared) = 0.0211`). Setting `routed_scale = N'/k'` (e.g. `32.0` on `T128`) restores routed residual authority and amplifies task router gradients without destabilizing router LR.
-3. **Router optimizer hygiene (`eps=1e-16`, `weight_decay=0.0`, matched router LR):**
-   - Both GMoE-69B and LongCat-Flash set `AdamW eps = 1e-16` and `router_wd = 0.0`.
-   - On NorMuon/hybrid optimizers (e.g., `CorrGDN2` where matrix `lr = 0.030`), do **not** starve routers at `aux_lr = 9e-4` (`33×` smaller) — give the router group `lr ~ 3e-3, eps = 1e-16, weight_decay = 0.0`.
-4. **Geometry & Zero-Expert invariants:**
-   - **Groups `G = 4` with frozen `RMSNorm·√G` (`norm_affine=False`):** Removing `√G` degrades `T128` by `+0.092` nats; free affine $\gamma$ collapses early-layer subspace norms (`norm_affine=False` pins `RMS = 2.000`). Note `d = 768` (`d_sub = 192`) sits near GMoE's narrow-subspace floor (`arXiv:2611.36205` Fig. 6), while wider backbones (`d = 1024..2048` like `CorrGDN2` / `400M` VOS) give GMoE much stronger headroom.
-   - **Zero-computation experts MUST be identity mappings ($E_i(z) = z$)** (`y_g += gate_zero_sum * z_g` before `W_merge`, `0` GEMM FLOPs), **not** zero vectors $\mathbf{0}$ (which yield $d\text{gate}_{\text{zero}} \equiv 0$ and caused Stage-2 `A2` FG/boundary patches to dump `90.8%` of their routed budget into `E_zero(z) = 0`).
+| recipe | LatentMoE-α4 | GMoE-G4 |
+|---|---|---|
+| vanilla (aux 1e-3, sign bias, router wd 0.1, ε 1e-8) | 3.7962 ± 0.0045 | 3.8205 ± 0.0081 |
+| wake: aux 0 + prop u=0.01 + router wd 0 + ε 1e-16, γ=1 | 3.8030 (routers over-sharpen) | 3.8333 (routers over-sharpen) |
+| wake + γ=32, free expert-input scale | **3.7734 ± 0.001** (2 seeds) | **3.8014 ± 0.020** (2 seeds; learnable inner gain) |
+| wake + γ=32, frozen expert-input norm (RMS 2) | 3.7835 (stable) | **diverges** (pmax → 1) |
+| wake + γ=4/8 + ST-MoE z-loss 1e-3 | 3.8148 / 3.8059 | 3.9483 (γ=8) |
 
-### Quick-Start Commands (`origin/main`)
+**Recipe for both families:**
+1. `aux_coef = 0.0` together with the proportional loss-free bias (`bias_mode="prop"`, `bias_rate=0.01`), as in
+   LongCat-Flash and GMoE App. E: $\Delta b_i = 0.01\,(1/N - c_i/(K T))$.
+2. Router AdamW hygiene: `--router-wd 0 --adam-eps 1e-16`. On NorMuon-hybrid optimizers, give routers
+   `lr ~ 3e-3, eps 1e-16, wd 0`.
+3. LongCat Eq. 4 variance compensation `routed_scale` γ = N'/k' = 32, **only together with a free expert-input scale**:
+   - **LatentMoE:** un-normalized latent (default). The latent RMS shrinks to 0.16–0.69 and absorbs γ.
+   - **GMoE: `gmoe_norm_affine=True` is REQUIRED** (config `t128_gmoe_g4_wake_affine.json`). The inner-RMSNorm gain
+     shrinks z̃ to RMS 0.03–0.62.
+   - With a frozen gain (`norm_affine=False`, z̃ RMS pinned at √G=2) the 4 × 256-way top-8 group routers run away to
+     pmax ≈ 1 and training diverges (val 4.43 → 5.92 between steps 2000 and 3500).
+   - Without γ (γ=1) both families wake but over-sharpen to near top-1 and lose 0.03–0.05 vs γ=32.
+4. Do **not** add uncentred ST-MoE z-loss to bias-free softmax routers. `mean(lse²)` with lse ≈ ln N at uniform acts
+   as an N-dependent flattening penalty: maxvio 25–28 and worse loss for both families.
+5. Keep √G forward scaling (removing it costs +0.092). Zero-computation experts must be identity maps (LongCat Eq. 1 /
+   GMoE App. E), not zeros.
 
+**Where things stand.** Under the best recipe for each family, LatentMoE still leads GMoE by about 0.03 at 200M
+tokens. The GMoE wake recipe also has a 3× larger seed spread. Seeds and the 1B-token pair are in flight; see `REPORT.md` §4.
+
+### Quick-start commands
 ```bash
 cd gb300_speedup_lab/gmoe_vs_latentmoe
-
-# 1. Verify kernels & configs (CPU + GPU)
-python -m pytest -q tests/test_cpu.py
-python -m pytest -q tests/test_gpu_kernels.py
-
-# 2. Train GMoE-G4 with Router Wakeup (aux=0, prop u=0.01, gamma=32, eps=1e-16, wd=0)
-python -m moe_bench.train \
-  --config configs/t128_gmoe_g4_wake.json \
-  --steps 6103 --batch 16 --seq 2048 --lr 1.2e-3 --seed 0 \
-  --router-wd 0 --adam-eps 1e-16 --out /path/to/runs/t128_gmoe_g4_wake
+python -m pytest -q tests/test_cpu.py tests/test_gpu_kernels.py      # 37 CPU, 136 GB300 (0 spills)
+# GMoE-G4, router wakeup (gamma=32 REQUIRES the learnable inner gain):
+python -m moe_bench.train --config configs/t128_gmoe_g4_wake_affine.json \
+  --steps 6103 --batch 16 --seq 2048 --lr 1.2e-3 --seed 0 --router-wd 0 --adam-eps 1e-16 --out runs/gmoe_wake_affine
+# LatentMoE-alpha4, router wakeup:
+python -m moe_bench.train --config configs/t128_latent_a4_wake.json \
+  --steps 6103 --batch 16 --seq 2048 --lr 1.2e-3 --seed 0 --router-wd 0 --adam-eps 1e-16 --out runs/latent_wake
 ```
+`configs/t128_gmoe_g4_wake.json` (γ=32 with a frozen gain) is kept only as the divergence reproducer.
 
 ---
 

@@ -46,7 +46,7 @@ class ModelConfig:
     gmoe_forward_scale: bool = True
     gmoe_norm_mode: str = "global"   # global (paper) | per_group (diagnostic)
     gmoe_norm_affine: bool = True    # learnable inner-RMSNorm gain (paper unspecified); False = frozen gamma=1
-    gmoe_router_input: str = "proj"  # proj (paper: routers read z~_g) | x (diagnostic: sqrt(G)*RMSNorm(x_g))
+    gmoe_router_input: str = "proj"  # proj (paper: routers read z~_g) | x (sqrt(G)*RMSNorm(x_g)) | proj_detach
     init_std: float = 0.02
     tie_embeddings: bool = False
     shared_gate: bool = False

@@ -43,7 +43,7 @@ and all 12 FFNs are MoE. Every MoE arm has 128.9M active params, 1.445B total, a
 | fc1 gather+SwiGLU | 0.57 | 2830 | 272 |
 | fc2 rows | 0.28 | 2910 | 280 |
 | combine fwd | 0.18 | 2480 | – |
-| dau + dSwiGLU + dgate (full-F) | 0.99 | 2450 | 79 |
+| dau + dSwiGLU + dgate (chunked, zero-factor guarded) | 0.86 | – | – |
 | wgrad dW2 / dW1 | 0.26 / 0.43 | 3130 / 2810 | 300 / 360 |
 | dgrad fc1 rows | 0.37 | 3270 | 419 |
 | combine bwd | 0.16 | 2810 | – |
@@ -68,6 +68,21 @@ The remaining MoE overhead over Dense is ≈ 63 ms/step. By component:
 | optimizer over 1.445B params | 9.7 |
 
 Measured by @gluon-moe-kernels (#925).
+
+**Numerical robustness (Astra #1049/#1174, bug-hunter #1217/#1286).**
+- Every inf·0 product in the backward is guarded so that a zero factor gives exactly 0:
+  - gate==0 rows (`da`);
+  - the SwiGLU / ReLU² derivative factors;
+  - `aw = a·g`;
+  - the dgate partials `(a≠0)&(dAu≠0)`.
+- dW2 drops gate==0 rows by redirecting `src` out of range, which reads as 0 inside the K-grouped wgrad.
+- The zero-expert sentinel (`idx == E`) costs no FLOPs and gets an exact-zero gate gradient.
+- Sentinel rows' dgate partials are zero-initialised.
+- With the guards in place, the full-F SwiGLU dau epilogue spilled under ptxas `--regAllocOptLevel=2`, so SwiGLU uses
+  the chunked dau kernel. It is also faster at F=192: 0.86 vs 1.13 ms. ReLU² keeps full-F up to F=256.
+- Every reachable Triton specialization compiles with 0/0 B spills and SMEM ≤ 98.4 KiB. This is checked both offline
+  (`ptxas-blackwell --regAllocOptLevel=2`, div16) and at runtime (`test_triton_kernels_zero_spills`).
+- GB300 suite: 136 passed, 4 skipped. CPU suite: 37 passed.
 
 ## 3. Routing-balance finding (important for any softmax-router MoE)
 The aux-loss-free bias rate u=1e-3 (DeepSeek's value, designed for sigmoid scores ~0.5) oscillates under softmax
@@ -167,16 +182,30 @@ for every arm. Code: `pilot_code_v6`.
 
 | arm | γ | val loss | notes |
 |---|---|---|---|
-| LatentMoE-α4 wake | 32 | **3.7726** | −0.024 vs vanilla LatentMoE; ties FG (3.7713). Routers stay soft (pmax 0.016–0.075) |
+| LatentMoE-α4 wake | 32 | 3.7726 / 3.7741 (s0/s1) → **3.7734 ± 0.0011** | −0.023 vs vanilla LatentMoE; ties FG (3.7713). Routers stay soft (pmax 0.016–0.08) |
 | GMoE-G4 wake (frozen gain) | 32 | diverged | val 4.430 @2000 → 5.915 @3500. Per-group routers collapse to pmax ≈ 1, maxvio 11; stopped at step 3925 |
 | GMoE-G4 wake (frozen gain) | 1 | 3.8333 | +0.013 vs vanilla GMoE. Routers over-sharpen (pmax 0.42–0.997), maxvio 15, \|b\| saturates ≈ 1 |
 | LatentMoE-α4 wake | 1 | 3.8030 | +0.007 vs vanilla. Routers over-sharpen (pmax 0.34–0.89, entropy 2.15) |
-| GMoE / LatentMoE / FG wake + z-loss 1e-3 | 4, 8 | _running_ | ST-MoE router z-loss to bound logit growth (moe-scout #1278) |
+| **GMoE-G4 wake, learnable inner gain** | 32 | 3.7876 / 3.8152 (s0/s1) → **3.8014 ± 0.0195** | best GMoE on average, but the seed spread is 3× vanilla's. Gain absorbs γ (z̃ RMS 0.03–0.62); pmax ≤ 0.06 |
+| GMoE-G4 wake, frozen gain, routers read √G·RMSNorm(x_g) (xroute) | 32 | 3.8181 | no divergence (W_proj bypass stops the runaway, as predicted in #1335) but worse than the learnable gain |
+| GMoE-G4 wake, frozen gain, routers read z̃.detach() | 32 | 3.8296 | no divergence (cutting the W_proj↔router product-gradient path stops the runaway) but worse |
+| LatentMoE-α4-aligned wake, frozen latent RMS = 2 | 32 | 3.7835 | stays soft (pmax ≤ 0.05): a frozen input norm alone does not cause the GMoE divergence |
+| LatentMoE-α4 wake + z-loss 1e-3 | 8 / 4 | 3.8059 / 3.8148 | uncentred ST-MoE z-loss with bias-free routers flattens N-dependently; maxvio 25–27 |
+| GMoE-G4 wake (frozen gain) + z-loss 1e-3 | 8 | 3.9483 | worse; maxvio 28 |
 
-**Reading.** Dropping aux and router wd does wake every router layer in both families, but without a logit bound the
-routers collapse toward top-1. γ=32 keeps LatentMoE's 1024-way router soft, because the un-normalized latent can shrink
-(latent RMS 0.16–0.69). GMoE's frozen √G-normalized expert input cannot shrink, so γ·g blows up. Under every matched
-recipe so far, LatentMoE leads GMoE by 0.023–0.030.
+**Reading.**
+- Dropping aux and router wd does wake every router layer in both families, but without a logit bound the routers
+  collapse toward top-1.
+- LongCat γ=32 keeps routers soft as long as the expert-input scale can adapt:
+  - LatentMoE's un-normalized latent shrinks (RMS 0.16–0.69);
+  - GMoE's learnable inner gain shrinks z̃ (RMS 0.03–0.62).
+- With a frozen input norm, LatentMoE's 1024-way top-32 router still stays soft, but GMoE's 4 × 256-way top-8 routers
+  run away (pmax → 1).
+- The runaway needs the product path W_r,g·norm(W_proj x), as moe-scout predicted in #1335. Either routing from raw x
+  (3.8181) or detaching z̃ from the router (3.8296) prevents the divergence. Both are worse than letting the inner
+  gain absorb γ.
+- **Best recipe per family (γ=32, free input scale), 2 seeds each: LatentMoE 3.7734 ± 0.0011 vs GMoE 3.8014 ± 0.0195,
+  Δ = 0.028** in LatentMoE's favour. The GMoE recipe is also 18× noisier across seeds.
 
 ### 4.4 Iso-wall-clock
 Step times on one GB300 (32k tok/step, `bench/step_time_live.json`): Dense 78.0 ms, FG 111.5, LatentMoE 135.7,
@@ -198,4 +227,28 @@ B=1 decode is dominated by launch overhead: about 25 kernels per MoE layer. Clos
 router→gather-GEMV→combine decode kernel, which @gluon-moe-kernels is building as Pillar 3.
 
 ## 6. Reproduce / 8× B300
-See `README.md` and `run_pilot.sh` (phases `lrsweep`, `arms`, `isotime`).
+- **Tests (single GPU, ~5 min):** `pytest -q tests/test_cpu.py tests/test_gpu_kernels.py`. Expect 37 CPU passed and
+  136 GPU passed, 4 skipped. The suite includes a runtime 0-spill audit of every compiled Triton specialization.
+- **Kernel microbench:** `python bench/bench_kernels_micro.py 32768`.
+- **200M-token arm (one GPU):** `LR=1.2e-3 ./run_pilot.sh one <run_name> <config> <seed> [train flags]`. Use `TOKENS=`
+  to change the horizon and `--shards 12` for 1B tokens.
+  - Router-wakeup flags: `--router-wd 0 --adam-eps 1e-16`, plus the `*_wake*.json` configs.
+- **Matched iso-time Dense:** `./run_pilot.sh isotime t128_dense <seed> <budget_s>`.
+- **Analysis:** `python3 bench/analyze_runs.py <runs_dir>` regenerates the §4 tables from the `log.jsonl` files.
+- **8× B300 (walnut).** Two layouts:
+  - one arm on 8 GPUs: `torchrun --standalone --nproc_per_node 8 -m moe_bench.train ...`, global batch 262k tok/step;
+  - 8 independent arm × seed runs, one per GPU.
+  - Per-expert loads are all-reduced (SUM) before the bias update, with `broadcast_buffers=False`.
+  - The time budget is broadcast from rank 0.
+  - Experts are stacked tensors, so there are no unused-parameter hooks.
+  - See README "8x B300" for details and NCCL notes.
+- **Every reported run is reproducible from a frozen snapshot** with a sha256 list in `/dev/shm/moe_2611_36205/`:
+  `pilot_code_v2` (main seed-0), `v4` (seeds, fixgain, 1B), `v5` (prop), `v6`/`v7` (router wakeup, z-loss).
+
+## 7. Known limitations
+- **bf16 dgate rounding.** dgate is computed SonicMoE-style as ⟨dY·W2, unrounded A⟩, i.e. with A in fp32. This is a
+  documented small rounding difference vs autograd's ⟨dY, bf16(A)·W2ᵀ⟩.
+- **SwiGLU `a = silu(g)·u` is unguarded for non-finite `u`.** It can only trigger when H is already inf.
+- **B=1 decode is launch-bound** (§5). The fused decode path is owned by @gluon-moe-kernels.
+- **`torch._grouped_mm` / `_scaled_grouped_mm`** cannot be used for E ≥ 1024 or on sm_103. This is why the Triton
+  engine exists.

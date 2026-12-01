@@ -454,3 +454,21 @@ def test_router_zloss_matches_manual_and_trains_router():
         m.eval()
         m(x)
         assert float(m.aux_loss) == 0.0
+
+
+def test_gmoe_router_input_proj_detach():
+    """proj_detach: same forward as 'proj'; the router loss path does not reach W_proj / inner gain."""
+    torch.manual_seed(0)
+    x = torch.randn(2, 8, 64, dtype=torch.float64)
+    a = GroupedMoE(64, 4, 8, 2, 32, aux_coef_base=1e-2).double()
+    b = GroupedMoE(64, 4, 8, 2, 32, aux_coef_base=1e-2, router_input="proj_detach").double()
+    b.load_state_dict(a.state_dict())
+    a.train(); b.train()
+    ya, yb = a(x), b(x)
+    assert torch.equal(ya, yb)
+    # aux loss alone: gradient reaches W_proj only through the router path in "proj", never in "proj_detach"
+    a.zero_grad(); b.zero_grad()
+    a.aux_loss.backward(); b.aux_loss.backward()
+    assert a.proj.weight.grad is not None and a.proj.weight.grad.abs().sum() > 0
+    assert b.proj.weight.grad is None or b.proj.weight.grad.abs().sum() == 0
+    assert b.router_w.grad is not None and b.router_w.grad.abs().sum() > 0

@@ -218,9 +218,10 @@ class GroupedMoE(_MoEBase):
         if norm_mode not in ("global", "per_group"):
             raise ValueError(norm_mode)
         self.norm_mode = norm_mode  # "per_group": RMS over each d/G chunk (diagnostic variant, not the paper)
-        if router_input not in ("proj", "x"):
+        if router_input not in ("proj", "x", "proj_detach"):
             raise ValueError(router_input)
         # "x": routers read sqrt(G)*RMSNorm(x_g) (raw input slices) while experts still read z~_g (diagnostic, Astra #1197)
+        # "proj_detach": routers read z~_g.detach(), so W_proj / inner gain learn only through the experts (#1335)
         self.router_input = router_input
         self.router_w = nn.Parameter(torch.empty(groups, experts_per_group, self.d_sub))
         nn.init.normal_(self.router_w, std=init_std)
@@ -254,6 +255,8 @@ class GroupedMoE(_MoEBase):
             if self.router_input == "x":
                 xf = _atleast_fp32(flat)
                 rin = F.rms_norm(xf.view(t, self.groups, self.d_sub), (self.d_sub,), eps=1e-6) * self.scale
+            elif self.router_input == "proj_detach":
+                rin = zg.detach()
             else:
                 rin = zg
             logits = torch.einsum("tgd,gnd->tgn", rin.float(), self.router_w.float())
