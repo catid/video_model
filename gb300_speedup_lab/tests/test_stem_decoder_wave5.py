@@ -140,7 +140,9 @@ def test_wave5_zero_rmsnorm2d_standalone_and_order_invariance_meta() -> None:
     param_ids_before = {name: id(p) for name, p in m3.named_parameters()}
     r3 = patch_stem_decoder_lossless_wave5(m3, apply_fused_gn_gelu=True)
     assert r3.patched_fused_gn_gelu_gn == 17
-    assert r3.patched_fused_gn_gelu_conv == 10
+    # `#1340` item-1: upstream `ConvGNAct` natively fuses `GroupNorm + GELU`, so default `patched_conv_gn_act == 0`.
+    assert r3.patched_fused_gn_gelu_conv == 0
+    assert patch_fused_groupnorm_stem_decoder(m3, override_native_conv_gn_act=True).patched_conv_gn_act == 10
     assert r3.patched_sobel_convex_fused == 1
     assert sum(1 for m in m3.modules() if isinstance(m, nn.GroupNorm)) == 17
     assert {name: id(p) for name, p in m3.named_parameters()} == param_ids_before

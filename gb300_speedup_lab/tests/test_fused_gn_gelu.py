@@ -306,10 +306,18 @@ def test_patch_fused_groupnorm_full_vos_model_parity_and_idempotency() -> None:
     rep2 = patch_fused_groupnorm_stem_decoder(m_fast)  # idempotent!
 
     assert isinstance(rep1, FusedGroupNormPatchReport)
-    assert rep1.patched_conv_gn_act >= 8
+    assert rep1.patched_conv_gn_act == 0 and rep1.skipped_native_conv_gn_act >= 8
     assert rep1.patched_groupnorms >= 15
     assert rep1.patched_stems_p4 == 1
     assert rep2.patched_conv_gn_act == 0 and rep2.patched_groupnorms == 0
+    assert rep2.skipped_native_conv_gn_act == rep1.skipped_native_conv_gn_act
+
+    # Explicit override round-trip: `override_native_conv_gn_act=True` installs the lab forward, and
+    # calling again with `override_native_conv_gn_act=False` restores upstream's native `ConvGNAct.forward`.
+    rep_ovr = patch_fused_groupnorm_stem_decoder(m_fast, override_native_conv_gn_act=True)
+    assert rep_ovr.patched_conv_gn_act == rep1.skipped_native_conv_gn_act and rep_ovr.skipped_native_conv_gn_act == 0
+    rep_unovr = patch_fused_groupnorm_stem_decoder(m_fast, override_native_conv_gn_act=False)
+    assert rep_unovr.patched_conv_gn_act == 0 and rep_unovr.skipped_native_conv_gn_act == rep1.skipped_native_conv_gn_act
 
     # Zero state_dict / parameter churn & exact partition_vos_model preservation!
     assert list(m_fast.state_dict().keys()) == sd_keys_before
@@ -425,19 +433,23 @@ def test_fused_gn_gelu_speed_and_vram_savings_s2_512() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_fused_gn_gelu_full_stem_512_speed_vram_and_ckpt_cuda() -> None:
-    """Measure exact 400M HighResBoundaryStem (B=4, T=8, 512x512 BF16) speedup/VRAM + grad_checkpoint + N=0."""
+    """Measure exact 400M HighResBoundaryStem (B=4 & B=8, T=8, 512x512 BF16) speedup/VRAM + grad_checkpoint + N=0."""
     from torch.utils.checkpoint import checkpoint
-    from second_opt.vos.models import HighResBoundaryStem
+    from second_opt.vos.models import ConvGNAct, HighResBoundaryStem
 
     dev = torch.device("cuda")
     torch.manual_seed(21)
 
-    # 1. Zero-batch CUDA edge case + grad_checkpoint recompute parity
-    x0 = torch.empty((0, 64, 16, 16), device=dev, dtype=torch.bfloat16)
+    # 1. Zero-batch CUDA edge case (fwd + bwd) + grad_checkpoint recompute parity
+    x0 = torch.empty((0, 64, 16, 16), device=dev, dtype=torch.bfloat16, requires_grad=True)
     w0 = torch.ones((64,), device=dev, dtype=torch.float32, requires_grad=True)
     b0 = torch.zeros((64,), device=dev, dtype=torch.float32, requires_grad=True)
     y0 = fused_groupnorm_gelu(x0, w0, b0, num_groups=32, eps=1e-5)
     assert y0.shape == (0, 64, 16, 16)
+    y0.float().sum().backward()
+    assert x0.grad is not None and x0.grad.shape == (0, 64, 16, 16)
+    w0.grad = None
+    b0.grad = None
 
     x_ck = torch.randn((2, 64, 32, 32), device=dev, dtype=torch.bfloat16).to(memory_format=torch.channels_last)
     x_ck.requires_grad_(True)
@@ -451,27 +463,43 @@ def test_fused_gn_gelu_full_stem_512_speed_vram_and_ckpt_cuda() -> None:
     assert x_ck.grad is not None and torch.isfinite(x_ck.grad).all()
     assert w0.grad is not None and torch.isfinite(w0.grad).all()
 
-    # 2. Full 400M HighResBoundaryStem (c2=64, c4=128, B=4, T=8, 512x512 BF16 NHWC)
-    stem_ref = HighResBoundaryStem(c2=64, c4=128).to(dev)
-    for m in stem_ref.modules():
+    # 2. Full 400M HighResBoundaryStem (c2=64, c4=128, B=4 & B=8, T=8, 512x512 BF16 NHWC):
+    #    - `stem_ref`: true unfused PyTorch GroupNorm+GELU baseline (`_use_fused_gn_gelu = False`)
+    #    - `stem_ovr`: legacy lab `ConvGNAct` override (`override_native_conv_gn_act=True`)
+    #    - `stem_fast`: `#1340` item-1 default (preserves faster upstream native `ConvGNAct` fusion)
+    stem_base = HighResBoundaryStem(c2=64, c4=128).to(dev)
+    for m in stem_base.modules():
         if isinstance(m, nn.Conv2d):
             m.weight.data = m.weight.data.to(memory_format=torch.channels_last)
-    stem_ref._channels_last_input = True
-    stem_fast = copy.deepcopy(stem_ref)
+    stem_base._channels_last_input = True
+
+    stem_ref = copy.deepcopy(stem_base)
+    for m in stem_ref.modules():
+        m._use_fused_gn_gelu = False  # type: ignore[attr-defined]
+
+    stem_ovr = copy.deepcopy(stem_base)
+    rep_ovr = patch_fused_groupnorm_stem_decoder(stem_ovr, override_native_conv_gn_act=True)
+    assert rep_ovr.patched_conv_gn_act == 2 and rep_ovr.skipped_native_conv_gn_act == 0
+    assert rep_ovr.patched_groupnorms == 4 and rep_ovr.patched_stems_p4 == 1
+
+    stem_fast = copy.deepcopy(stem_base)
     rep = patch_fused_groupnorm_stem_decoder(stem_fast)
-    assert rep.patched_conv_gn_act == 2 and rep.patched_groupnorms == 4 and rep.patched_stems_p4 == 1
+    assert rep.patched_conv_gn_act == 0 and rep.skipped_native_conv_gn_act == 2
+    assert rep.patched_groupnorms == 4 and rep.patched_stems_p4 == 1
+    assert all("forward" not in m.__dict__ for m in stem_fast.modules() if isinstance(m, ConvGNAct))
 
     frames = torch.randn((4, 8, 3, 512, 512), device=dev, dtype=torch.bfloat16)
     pmask = (torch.rand((4, 1, 512, 512), device=dev) > 0.7).float()
 
-    def _step(st: nn.Module) -> None:
+    def _step(st: nn.Module, fr: torch.Tensor = frames, pm: torch.Tensor = pmask) -> None:
         st.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            f2, f4 = st(frames, pmask)
+            f2, f4 = st(fr, pm)
         (f2.float().sum() * 1e-4 + f4.float().sum() * 1e-4).backward()
 
     for _ in range(3):
         _step(stem_ref)
+        _step(stem_ovr)
         _step(stem_fast)
     torch.cuda.synchronize(dev)
 
@@ -487,31 +515,40 @@ def test_fused_gn_gelu_full_stem_512_speed_vram_and_ckpt_cuda() -> None:
     torch.cuda.synchronize(dev)
     v_fast = (torch.cuda.max_memory_allocated(dev) - m1) / (1024.0**3)
 
-    iters = 15
-    s0, e0 = torch.cuda.Event(True), torch.cuda.Event(True)
-    s0.record()
-    for _ in range(iters):
-        _step(stem_ref)
-    e0.record()
-    torch.cuda.synchronize(dev)
-    ms_ref = float(s0.elapsed_time(e0)) / iters
+    def _bench_ms(st: nn.Module, fr: torch.Tensor = frames, pm: torch.Tensor = pmask, iters: int = 15) -> float:
+        s_ev, e_ev = torch.cuda.Event(True), torch.cuda.Event(True)
+        s_ev.record()
+        for _ in range(iters):
+            _step(st, fr, pm)
+        e_ev.record()
+        torch.cuda.synchronize(dev)
+        return float(s_ev.elapsed_time(e_ev)) / iters
 
-    s1, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
-    s1.record()
-    for _ in range(iters):
-        _step(stem_fast)
-    e1.record()
+    ms_ref = _bench_ms(stem_ref)
+    ms_ovr = _bench_ms(stem_ovr)
+    ms_fast = _bench_ms(stem_fast)
+
+    # Also measure mbs=8 (B=8, T=8, 512x512 BF16) native-skip vs legacy lab override
+    frames8 = torch.randn((8, 8, 3, 512, 512), device=dev, dtype=torch.bfloat16)
+    pmask8 = (torch.rand((8, 1, 512, 512), device=dev) > 0.7).float()
+    for _ in range(2):
+        _step(stem_ovr, frames8, pmask8)
+        _step(stem_fast, frames8, pmask8)
     torch.cuda.synchronize(dev)
-    ms_fast = float(s1.elapsed_time(e1)) / iters
+    ms8_ovr = _bench_ms(stem_ovr, frames8, pmask8, iters=12)
+    ms8_fast = _bench_ms(stem_fast, frames8, pmask8, iters=12)
+    del frames8, pmask8
 
     print(
-        f"\n[P1-K6 400M HighResBoundaryStem B=4 T=8 512x512 BF16 fwd+bwd] "
-        f"ref={ms_ref:.3f} ms ({v_ref:.2f} GiB) -> "
-        f"fused={ms_fast:.3f} ms ({v_fast:.2f} GiB) "
-        f"({ms_ref / max(ms_fast, 1e-6):.2f}x, -{v_ref - v_fast:.2f} GiB!)"
+        f"\n[P1-K6 / #1340-1 400M HighResBoundaryStem 512x512 BF16 fwd+bwd] "
+        f"mbs=4: unfused_ref={ms_ref:.3f} ms ({v_ref:.2f} GiB), lab_override={ms_ovr:.3f} ms, "
+        f"native_skip={ms_fast:.3f} ms ({v_fast:.2f} GiB, {ms_fast - ms_ovr:+.3f} ms vs lab_override) | "
+        f"mbs=8: lab_override={ms8_ovr:.3f} ms -> native_skip={ms8_fast:.3f} ms ({ms8_fast - ms8_ovr:+.3f} ms)"
     )
-    assert ms_fast < ms_ref, f"Fused stem not faster than ref: {ms_fast:.3f} vs {ms_ref:.3f} ms"
+    assert ms_fast < ms_ref, f"Fused stem not faster than unfused ref: {ms_fast:.3f} vs {ms_ref:.3f} ms"
     assert v_fast < v_ref - 0.5, f"Expected >0.5 GiB stem VRAM drop, got {v_fast:.2f} vs {v_ref:.2f} GiB"
+    assert ms_fast < ms_ovr, f"Native ConvGNAct not faster than lab override at mbs=4: {ms_fast:.3f} vs {ms_ovr:.3f} ms"
+    assert ms8_fast < ms8_ovr, f"Native ConvGNAct not faster than lab override at mbs=8: {ms8_fast:.3f} vs {ms8_ovr:.3f} ms"
 
 
 def test_fused_gn_gelu_cpu_fallback_and_ddp_grad_checkpoint_invariants() -> None:
@@ -603,3 +640,448 @@ def test_gen10_d3_l2_flag_on_routes_to_upstream_and_default_stays_lab_cuda(
     xs = x[:4]
     lab_fn(xs, w, b, num_groups=8)
     assert calls[0] == 1
+
+
+# =============================================================================
+# `#1340` item-1, `#1891` `FakeTensor(cuda:1)` `SIGABRT` guard, & offline `sm_103a` PTXAS 0-spill gate
+# =============================================================================
+
+
+def test_1340_native_skip_faketensor_cuda1_sigabrt_and_opcheck(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `#1340` item-1 skip/override, `ic2_devos_fast_wave6` seam, `#1891` `cuda:1` FakeTensor, & custom-op contracts."""
+    import types
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    import gb300_speedup_lab.gen7b_kernels.ic2_devos_fast_wave6 as w6
+    import gb300_speedup_lab.loss_corr.fused_gn_gelu as lab
+    from second_opt.vos.models import ConvGNAct
+
+    # 1. `#1891` SIGABRT guardrail: when `CUDA_VISIBLE_DEVICES=1` (`device_count() <= 1`) is initialized,
+    #    C++ `AccumulateGrad` calls `getCurrentCUDAStream(device_index)` on `requires_grad=True` leaves, so
+    #    test `("cuda:1", True)` whenever `not torch.cuda.is_available() or device_count() > 1`, `("cuda:0", True)`
+    #    always, and `("cuda:1", False)` (`requires_grad=False`) unconditionally (`0` `SIGABRT` in both CPU & 1-GPU runs!).
+    fdevs = (
+        (("cuda:0", True), ("cuda:1", False))
+        if (torch.cuda.is_available() and torch.cuda.device_count() <= 1)
+        else (("cuda:1", True), ("cuda:0", True), ("cuda:1", False))
+    )
+    with FakeTensorMode():
+        for fdev, freq in fdevs:
+            x_fk = torch.randn((2, 64, 8, 8), device=fdev, dtype=torch.bfloat16).to(memory_format=torch.channels_last)
+            x_fk.requires_grad_(freq)
+            w_fk = torch.ones((64,), device=fdev, dtype=torch.float32, requires_grad=freq)
+            b_fk = torch.zeros((64,), device=fdev, dtype=torch.float32, requires_grad=freq)
+            y1_fk = fused_groupnorm_gelu(x_fk, w_fk, b_fk, num_groups=32, eps=1e-5)
+            y2_fk = fused_groupnorm(y1_fk, w_fk, b_fk, num_groups=32, eps=1e-5)
+            assert y1_fk.requires_grad == freq and y2_fk.requires_grad == freq and y2_fk.shape == x_fk.shape
+            yf_fk, mf_fk, rf_fk = lab._fused_gn_gelu_fwd_op(x_fk, w_fk, b_fk, 32, 1e-5, 1, 1, True)
+            dxf_fk, dwf_fk, dbf_fk = lab._fused_gn_gelu_bwd_op(
+                yf_fk, x_fk, w_fk, b_fk, mf_fk, rf_fk, 32, 1, True, True, True, True
+            )
+            assert dxf_fk.shape == x_fk.shape and dwf_fk.shape == (64,) and dbf_fk.shape == (64,)
+        bwd_dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+        x_fb = torch.randn((2, 64, 8, 8), device=bwd_dev, dtype=torch.bfloat16, requires_grad=True)
+        w_fb = torch.ones((64,), device=bwd_dev, dtype=torch.float32, requires_grad=True)
+        b_fb = torch.zeros((64,), device=bwd_dev, dtype=torch.float32, requires_grad=True)
+        fused_groupnorm_gelu(x_fb, w_fb, b_fb, num_groups=32, eps=1e-5).float().sum().backward()
+        assert x_fb.grad is not None and w_fb.grad is not None and b_fb.grad is not None
+
+    # 2. `#1340` item-1 + `ic2_devos_fast_wave6._apply_conv_gn_act_tail` cross-file seam:
+    #    `ConvGNAct` keeps native forward (`"forward" not in cga.__dict__`, `_fused_gn_gelu_patched` unset),
+    #    while `w6._apply_conv_gn_act_tail` still dispatches to upstream native `fused_groupnorm_gelu`.
+    cga = ConvGNAct(32, 64)
+    rep_def = patch_fused_groupnorm_stem_decoder(cga, patch_lossless_bf16_helpers=False)
+    assert rep_def.patched_conv_gn_act == 0 and rep_def.skipped_native_conv_gn_act == 1
+    assert "forward" not in cga.__dict__ and not getattr(cga, "_fused_gn_gelu_patched", False)
+
+    w6._prime_lazy_refs()
+    assert w6._NATIVE_FUSED_GN_GELU_FN is not None
+    native_hits = [0]
+    orig_native = w6._NATIVE_FUSED_GN_GELU_FN
+
+    def _native_spy(*a, **kw):  # type: ignore[no-untyped-def]
+        native_hits[0] += 1
+        return orig_native(*a, **kw)
+
+    monkeypatch.setattr(w6, "_NATIVE_FUSED_GN_GELU_FN", _native_spy)
+    cga_dev = "cuda:0" if (torch.cuda.is_available() and torch.cuda.device_count() <= 1) else "cuda:1"
+    with FakeTensorMode(), torch.device(cga_dev):
+        cga_fk = ConvGNAct(32, 64)
+        patch_fused_groupnorm_stem_decoder(cga_fk, patch_lossless_bf16_helpers=False)
+        h_fk = torch.randn((2, 64, 8, 8), dtype=torch.bfloat16)
+        out_fk = w6._apply_conv_gn_act_tail(cga_fk, h_fk)
+        assert out_fk.shape == h_fk.shape and native_hits[0] == 1
+        cga_fk._use_fused_gn_gelu = False  # type: ignore[attr-defined]
+        _ = w6._apply_conv_gn_act_tail(cga_fk, h_fk)
+        assert native_hits[0] == 1  # respects explicit `_use_fused_gn_gelu = False`!
+
+    # Foreign `cga.forward` override is never clobbered by either default or `override_native_conv_gn_act=True`.
+    cga_foreign = ConvGNAct(32, 64)
+    orig_cls_fwd = type(cga_foreign).forward
+
+    def _custom_fwd(self: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        return orig_cls_fwd(self, x)
+
+    cga_foreign.forward = types.MethodType(_custom_fwd, cga_foreign)  # type: ignore[method-assign]
+    r_f0 = patch_fused_groupnorm_stem_decoder(cga_foreign, patch_lossless_bf16_helpers=False)
+    r_f1 = patch_fused_groupnorm_stem_decoder(
+        cga_foreign, patch_lossless_bf16_helpers=False, override_native_conv_gn_act=True
+    )
+    assert r_f0.patched_conv_gn_act == 0 and r_f0.skipped_native_conv_gn_act == 0
+    assert r_f1.patched_conv_gn_act == 0 and cga_foreign.__dict__["forward"].__func__ is _custom_fwd
+
+    # Unhashable `nn.Module` (`__hash__ = None`) container safety in `_walk_modules_by_id`.
+    class _UnhashableWrap(nn.Module):
+        __hash__ = None  # type: ignore[assignment]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.cga = ConvGNAct(16, 32)
+
+    uh = _UnhashableWrap()
+    r_uh = patch_fused_groupnorm_stem_decoder(uh, patch_lossless_bf16_helpers=False)
+    assert r_uh.skipped_native_conv_gn_act == 1 and r_uh.patched_groupnorms == 1
+
+    # 3. `AutocastCUDA` & `AutocastCPU` dispatch keys registered on both custom ops.
+    for op in (
+        torch.ops.gb300_loss_corr.fused_gn_gelu_fwd.default,
+        torch.ops.gb300_loss_corr.fused_gn_gelu_bwd.default,
+    ):
+        assert op.has_kernel_for_dispatch_key("AutocastCUDA")
+        assert op.has_kernel_for_dispatch_key("AutocastCPU")
+
+    # 4. Live CUDA `opcheck`, `0` `aten.zeros` eager backward, & degenerate/empty FakeTensor stride parity.
+    if torch.cuda.is_available():
+        x_op = torch.randn((1, 16, 1, 1), device="cuda", dtype=torch.float32, requires_grad=True)
+        w_op = torch.ones((16,), device="cuda", dtype=torch.float32, requires_grad=True)
+        b_op = torch.zeros((16,), device="cuda", dtype=torch.float32, requires_grad=True)
+        torch.library.opcheck(
+            lab._fused_gn_gelu_fwd_op,
+            (x_op, w_op, b_op, 4, 1e-5, 1, 0, False),
+            test_utils=("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic"),
+        )
+        x_cl = torch.randn((2, 16, 4, 4), device="cuda", dtype=torch.bfloat16).to(memory_format=torch.channels_last)
+        x_cl.requires_grad_(True)
+        torch.library.opcheck(
+            lab._fused_gn_gelu_fwd_op,
+            (x_cl, w_op, b_op, 4, 1e-5, 2, 1, True),
+            test_utils=("test_schema", "test_autograd_registration", "test_faketensor", "test_aot_dispatch_dynamic"),
+        )
+
+        # Zero `aten.zeros` / `aten.zeros_like` materialization on non-differentiable `(mean, rstd)` in eager bwd.
+        zeros_ops: list[str] = []
+
+        class _ZeroSpy(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types_, args=(), kwargs=None):  # type: ignore[no-untyped-def]
+                s = str(func)
+                if "aten.zeros" in s:
+                    zeros_ops.append(s)
+                return func(*args, **(kwargs or {}))
+
+        xb = torch.randn((2, 32, 8, 8), device="cuda", dtype=torch.bfloat16).to(memory_format=torch.channels_last)
+        xb.requires_grad_(True)
+        wb = torch.ones((32,), device="cuda", dtype=torch.float32, requires_grad=True)
+        bb = torch.zeros((32,), device="cuda", dtype=torch.float32, requires_grad=True)
+        dyb = torch.randn_like(xb)
+        yb = fused_groupnorm_gelu(xb, wb, bb, num_groups=8, eps=1e-5)
+        zeros_ops.clear()
+        with _ZeroSpy():
+            yb.backward(dyb)
+        assert zeros_ops == [], f"Unexpected aten.zeros materialization in eager backward: {zeros_ops}"
+
+        # Empty (`N=0`, `H=0`) & singleton (`1x1`, `C=1`) real CUDA vs FakeTensor stride/grad parity.
+        for sh, g_n in (((0, 32, 4, 4), 8), ((2, 32, 0, 4), 8), ((1, 32, 1, 1), 8), ((2, 1, 4, 4), 1)):
+            C_s = sh[1]
+            for cl in (False, True):
+                mf = torch.channels_last if cl else torch.contiguous_format
+                xr = torch.empty(sh, device="cuda", dtype=torch.bfloat16, memory_format=mf).zero_().requires_grad_(True)
+                wr = torch.ones((C_s,), device="cuda", dtype=torch.float32, requires_grad=True)
+                br = torch.zeros((C_s,), device="cuda", dtype=torch.float32, requires_grad=True)
+                yr = fused_groupnorm_gelu(xr, wr, br, num_groups=g_n, eps=1e-5)
+                yr.float().sum().backward()
+                with FakeTensorMode():
+                    xf = torch.empty(sh, device="cuda", dtype=torch.bfloat16, memory_format=mf, requires_grad=True)
+                    wf = torch.ones((C_s,), device="cuda", dtype=torch.float32, requires_grad=True)
+                    bf = torch.zeros((C_s,), device="cuda", dtype=torch.float32, requires_grad=True)
+                    yf = fused_groupnorm_gelu(xf, wf, bf, num_groups=g_n, eps=1e-5)
+                    yf.float().sum().backward()
+                    assert yf.shape == yr.shape and yf.stride() == yr.stride()
+                    assert xf.grad is not None and yr is not None and xr.grad is not None
+                    assert xf.grad.stride() == xr.grad.stride()
+
+
+def _fgn_ptxas_specs() -> list[tuple[str, object, dict[str, str], dict[str, object], int, dict[str, int], bool]]:
+    import gb300_speedup_lab.loss_corr.fused_gn_gelu as lab
+
+    specs: list[tuple[str, object, dict[str, str], dict[str, object], int, dict[str, int], bool]] = []
+
+    # 1. _nhwc_gn_stats_pass1_kernel
+    for dt in ("*bf16", "*fp32", "*fp16"):
+        for bc in (32, 64, 128, 256):
+            bhw = lab._choose_block_hw(bc)
+            nw = lab._choose_num_warps(bc)
+            for shw in (1, 16, 32):
+                for aligned in (True, False):
+                    specs.append((
+                        f"s_p1_{dt[1:]}_bc{bc}_shw{shw}_al{int(aligned)}",
+                        lab._nhwc_gn_stats_pass1_kernel,
+                        {"x_ptr": dt, "part_cnt_ptr": "*fp32", "part_mean_ptr": "*fp32", "part_m2_ptr": "*fp32", "HW": "i32", "C": "i32"},
+                        {"SPLIT_HW": shw, "BLOCK_HW": bhw, "BLOCK_C": bc},
+                        nw,
+                        {},
+                        aligned,
+                    ))
+
+    # 2. _nhwc_gn_stats_merge_kernel
+    for shw in (1, 4, 8, 16, 32):
+        for aligned in (True, False):
+            specs.append((
+                f"s_mrg_shw{shw}_al{int(aligned)}",
+                lab._nhwc_gn_stats_merge_kernel,
+                {
+                    "part_cnt_ptr": "*fp32", "part_mean_ptr": "*fp32", "part_m2_ptr": "*fp32",
+                    "mean_out_ptr": "*fp32", "rstd_out_ptr": "*fp32",
+                    "C": "i32", "G": "i32", "C_PER_G": "i32", "eps": "fp32",
+                },
+                {"SPLIT_HW": shw},
+                1,
+                {},
+                aligned,
+            ))
+
+    # 3. _nhwc_gn_fwd_pass2_kernel
+    for dt, odt in (("*bf16", "*bf16"), ("*fp32", "*bf16"), ("*fp32", "*fp32"), ("*fp16", "*fp16")):
+        for bc in (32, 64, 128, 256):
+            bhw = lab._choose_block_hw(bc)
+            nw = lab._choose_num_warps(bc)
+            for gm in (0, 1, 2):
+                for aff, aligned in ((True, True), (True, False), (False, True)):
+                    specs.append((
+                        f"fwd2_{dt[1:]}_{odt[1:]}_bc{bc}_gm{gm}_af{int(aff)}_al{int(aligned)}",
+                        lab._nhwc_gn_fwd_pass2_kernel,
+                        {
+                            "x_ptr": dt, "w_ptr": "*fp32", "b_ptr": "*fp32",
+                            "mean_ptr": "*fp32", "rstd_ptr": "*fp32", "y_ptr": odt,
+                            "HW": "i32", "C": "i32", "G": "i32", "C_PER_G": "i32",
+                        },
+                        {"HAS_WEIGHT": aff, "HAS_BIAS": aff, "GELU_MODE": gm, "BLOCK_HW": bhw, "BLOCK_C": bc},
+                        nw,
+                        {},
+                        aligned,
+                    ))
+
+    # 4. _nhwc_gn_bwd_pass1_kernel
+    for dt in ("*bf16", "*fp32", "*fp16"):
+        for bc in (32, 64, 128, 256):
+            bhw = lab._choose_block_hw(bc)
+            nw = lab._choose_num_warps(bc)
+            for gm in (0, 1, 2):
+                mreg = lab._bwd_maxnreg_kw(gm, bc)
+                for shw, aff, aligned in ((32, True, True), (1, True, False), (32, False, True)):
+                    specs.append((
+                        f"bwd1_{dt[1:]}_bc{bc}_gm{gm}_shw{shw}_af{int(aff)}_al{int(aligned)}",
+                        lab._nhwc_gn_bwd_pass1_kernel,
+                        {
+                            "dy_ptr": dt, "x_ptr": dt, "w_ptr": "*fp32", "b_ptr": "*fp32",
+                            "mean_ptr": "*fp32", "rstd_ptr": "*fp32", "part_ds_ptr": "*fp32", "part_db_ptr": "*fp32",
+                            "HW": "i32", "C": "i32", "G": "i32", "C_PER_G": "i32",
+                        },
+                        {
+                            "HAS_WEIGHT": aff, "HAS_BIAS": aff, "GELU_MODE": gm,
+                            "SPLIT_HW": shw, "BLOCK_HW": bhw, "BLOCK_C": bc,
+                        },
+                        nw,
+                        mreg,
+                        aligned,
+                    ))
+
+    # 5. _nhwc_gn_bwd_reduce_c1c2_kernel
+    for aff in (True, False):
+        for shw in (1, 8, 16, 32):
+            for aligned in (True, False):
+                specs.append((
+                    f"bwd_c12_af{int(aff)}_shw{shw}_al{int(aligned)}",
+                    lab._nhwc_gn_bwd_reduce_c1c2_kernel,
+                    {
+                        "part_ds_ptr": "*fp32", "part_db_ptr": "*fp32", "w_ptr": "*fp32",
+                        "ds_nc_ptr": "*fp32", "db_nc_ptr": "*fp32", "c1_ptr": "*fp32", "c2_ptr": "*fp32",
+                        "HW": "i32", "C": "i32", "G": "i32", "C_PER_G": "i32",
+                    },
+                    {"HAS_WEIGHT": aff, "SPLIT_HW": shw},
+                    1,
+                    {},
+                    aligned,
+                ))
+
+    # 6. _nhwc_gn_bwd_dwdb_kernel
+    for wdt in ("*fp32", "*bf16", "*fp16"):
+        for ndw, ndb in ((True, True), (True, False), (False, True)):
+            for aligned in (True, False):
+                specs.append((
+                    f"bwd_dwdb_{wdt[1:]}_{int(ndw)}_{int(ndb)}_al{int(aligned)}",
+                    lab._nhwc_gn_bwd_dwdb_kernel,
+                    {"ds_nc_ptr": "*fp32", "db_nc_ptr": "*fp32", "dw_ptr": wdt, "db_ptr": wdt, "N": "i32", "C": "i32"},
+                    {"NEEDS_DW": ndw, "NEEDS_DB": ndb, "BLOCK_C": 64},
+                    2,
+                    {},
+                    aligned,
+                ))
+
+    # 7. _nhwc_gn_bwd_pass2_dx_kernel
+    for dt, dyt in (("*bf16", "*bf16"), ("*fp32", "*bf16"), ("*fp32", "*fp32"), ("*fp16", "*fp16")):
+        for bc in (32, 64, 128, 256):
+            bhw = lab._choose_block_hw(bc)
+            nw = lab._choose_num_warps(bc)
+            for gm in (0, 1, 2):
+                mreg = lab._bwd_maxnreg_kw(gm, bc)
+                for aff, aligned in ((True, True), (True, False), (False, True)):
+                    specs.append((
+                        f"bwd2_{dt[1:]}_{dyt[1:]}_bc{bc}_gm{gm}_af{int(aff)}_al{int(aligned)}",
+                        lab._nhwc_gn_bwd_pass2_dx_kernel,
+                        {
+                            "dy_ptr": dyt, "x_ptr": dt, "w_ptr": "*fp32", "b_ptr": "*fp32",
+                            "mean_ptr": "*fp32", "rstd_ptr": "*fp32", "c1_ptr": "*fp32", "c2_ptr": "*fp32",
+                            "dx_ptr": dt, "HW": "i32", "C": "i32", "G": "i32", "C_PER_G": "i32",
+                        },
+                        {"HAS_WEIGHT": aff, "HAS_BIAS": aff, "GELU_MODE": gm, "BLOCK_HW": bhw, "BLOCK_C": bc},
+                        nw,
+                        mreg,
+                        aligned,
+                    ))
+
+    return specs
+
+
+def _fgn_ptxas_worker(indices: list[int], scratch_root: str) -> dict[str, object]:
+    import os
+    import re
+    import subprocess
+    import tempfile
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+
+    ptxas = os.path.join(os.path.dirname(triton.__file__), "backends/nvidia/bin/ptxas-blackwell")
+    target = GPUTarget("cuda", 103, 32)
+    spill_re = re.compile(r"(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads")
+    stack_re = re.compile(r"(\d+)\s+bytes\s+stack\s+frame")
+    reg_re = re.compile(r"Used\s+(\d+)\s+registers")
+    all_specs = _fgn_ptxas_specs()
+    bad: list[tuple[object, ...]] = []
+    max_regs = 0
+    max_smem = 0
+
+    os.makedirs(scratch_root, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch_root) as td:
+        for idx in indices:
+            name, fn, sig, cexpr, nw, mreg, aligned = all_specs[idx]
+            attrs = {}
+            if aligned:
+                arg_names = fn.arg_names  # type: ignore[attr-defined]
+                for k, ty in sig.items():
+                    if ty.startswith("*") or k in ("HW", "C"):
+                        attrs[(arg_names.index(k),)] = [["tt.divisibility", 16]]
+            opts = {"num_warps": nw, **mreg}
+            ck = triton.compile(ASTSource(fn=fn, signature=sig, constexprs=cexpr, attrs=attrs), target=target, options=opts)
+            smem = int(ck.metadata.shared)
+            max_smem = max(max_smem, smem)
+            if smem > 99 * 1024 or int(getattr(ck, "n_spills", 0)) != 0:
+                bad.append((name, "triton_compile", int(getattr(ck, "n_spills", 0)), smem))
+                continue
+            ptx_path = os.path.join(td, f"{name}.ptx")
+            with open(ptx_path, "w", encoding="utf-8") as f:
+                f.write(ck.asm["ptx"])
+            for mode_name, flags in (
+                ("O3", ["--gpu-name=sm_103a", "-v", "-O3"]),
+                ("lineinfo_opt2", ["--gpu-name=sm_103a", "-v", "-lineinfo", "--regAllocOptLevel=2"]),
+            ):
+                r = subprocess.run(
+                    [ptxas, *flags, ptx_path, "-o", os.devnull],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                if r.returncode != 0:
+                    bad.append((name, mode_name, "rc", r.returncode, r.stderr[-300:]))
+                    continue
+                ms = spill_re.search(r.stderr)
+                mk = stack_re.search(r.stderr)
+                mr = reg_re.search(r.stderr)
+                if ms is None or mk is None or mr is None:
+                    bad.append((name, mode_name, "parse", r.stderr[-300:]))
+                    continue
+                sp_s, sp_l = int(ms.group(1)), int(ms.group(2))
+                stk = int(mk.group(1))
+                regs = int(mr.group(1))
+                max_regs = max(max_regs, regs)
+                if sp_s != 0 or sp_l != 0 or stk != 0 or regs > 255:
+                    bad.append((name, mode_name, sp_s, sp_l, stk, regs))
+
+    return {"checked": len(indices), "bad": bad, "max_regs": max_regs, "max_smem": max_smem}
+
+
+def test_offline_sm103a_ptxas_zero_spills() -> None:
+    """Offline `sm_103a` `ptxas-blackwell` audit across all 7 entry kernels under `-O3` & `-lineinfo --regAllocOptLevel=2`."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import tempfile
+
+    scratch_root = "/home/catid/gb300_runs/fgn_ptxas_scratch"
+    os.makedirs(scratch_root, exist_ok=True)
+    n_specs = len(_fgn_ptxas_specs())
+    assert n_specs >= 400
+    n_workers = min(12, n_specs)
+
+    env = dict(os.environ)
+    env.pop("PYTHONSAFEPATH", None)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["OMP_NUM_THREADS"] = "1"
+    env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
+
+    with tempfile.TemporaryDirectory(dir=scratch_root) as td:
+        procs: list[tuple[subprocess.Popen[str], str]] = []
+        for w_idx in range(n_workers):
+            out_p = os.path.join(td, f"w_{w_idx}.json")
+            p = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--ptxas-worker", str(w_idx), str(n_workers), out_p],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            procs.append((p, out_p))
+
+        tot_checked = 0
+        all_bad: list[object] = []
+        max_regs = 0
+        max_smem = 0
+        for p, out_p in procs:
+            out_s, err_s = p.communicate(timeout=300)
+            assert p.returncode == 0, f"PTXAS worker failed (rc={p.returncode}): {out_s}\n{err_s}"
+            with open(out_p, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            tot_checked += int(d["checked"])
+            all_bad.extend(d["bad"])
+            max_regs = max(max_regs, int(d["max_regs"]))
+            max_smem = max(max_smem, int(d["max_smem"]))
+
+    assert tot_checked == n_specs
+    assert max_smem <= 99 * 1024, f"SMEM exceeded 99 KiB: {max_smem}"
+    assert max_regs <= 255, f"Regs exceeded 255: {max_regs}"
+    assert all_bad == [], f"PTXAS spill/stack violations ({len(all_bad)}): {all_bad[:10]}"
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+
+    if len(sys.argv) == 5 and sys.argv[1] == "--ptxas-worker":
+        w_i, n_w, out_file = int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+        res = _fgn_ptxas_worker(list(range(w_i, len(_fgn_ptxas_specs()), n_w)), "/home/catid/gb300_runs/fgn_ptxas_scratch")
+        with open(out_file, "w", encoding="utf-8") as f_out:
+            json.dump(res, f_out)
+        sys.exit(0)
+    sys.exit(pytest.main([__file__, *sys.argv[1:]]))

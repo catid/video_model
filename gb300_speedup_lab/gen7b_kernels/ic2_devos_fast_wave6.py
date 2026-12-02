@@ -53,6 +53,7 @@ except Exception:  # pragma: no cover
 
 _LOG2E = tl.constexpr(1.4426950408889634) if _HAS_TRITON else 1.4426950408889634
 _FUSED_GN_GELU_FN: Any = None
+_NATIVE_FUSED_GN_GELU_FN: Any = None
 _CONV_GN_ACT_CLS: Any = None
 _CORR_KERNELS_MOD: Any = None
 _EXTRACT_FG_BG_FN: Any = None
@@ -62,7 +63,7 @@ _SPATIAL_GRAD_MAG_FN: Any = None
 
 def _prime_lazy_refs() -> None:
     """Populate module-level refs once at patch time so `torch.compile(fullgraph=True)` hits zero lazy imports."""
-    global _FUSED_GN_GELU_FN, _CONV_GN_ACT_CLS, _CORR_KERNELS_MOD
+    global _FUSED_GN_GELU_FN, _NATIVE_FUSED_GN_GELU_FN, _CONV_GN_ACT_CLS, _CORR_KERNELS_MOD
     global _EXTRACT_FG_BG_FN, _DUAL_AREA_MAX_FN, _SPATIAL_GRAD_MAG_FN
 
     if _CONV_GN_ACT_CLS is None:
@@ -73,10 +74,37 @@ def _prime_lazy_refs() -> None:
         _DUAL_AREA_MAX_FN = _vos_models._dual_area_max_prompt
         _SPATIAL_GRAD_MAG_FN = _vos_models._spatial_grad_mag
         _CORR_KERNELS_MOD = _vos_models._get_corr_kernels()
+        _up_fgn = _vos_models._get_fused_gn() if hasattr(_vos_models, "_get_fused_gn") else None
+        _NATIVE_FUSED_GN_GELU_FN = getattr(_up_fgn, "fused_groupnorm_gelu", None) if _up_fgn is not None else None
     if _FUSED_GN_GELU_FN is None:
         from gb300_speedup_lab.loss_corr.fused_gn_gelu import fused_groupnorm_gelu
 
         _FUSED_GN_GELU_FN = fused_groupnorm_gelu
+
+
+def _apply_conv_gn_act_tail(cga: nn.Module, h: torch.Tensor) -> torch.Tensor:
+    """Apply `GroupNorm + GELU` honoring BOTH lab `_fused_gn_gelu_patched` and native `_use_fused_gn_gelu`."""
+    if isinstance(cga.norm, nn.GroupNorm) and isinstance(cga.act, nn.GELU):
+        if getattr(cga, "_fused_gn_gelu_patched", False):
+            return _FUSED_GN_GELU_FN(
+                h,
+                cga.norm.weight,
+                cga.norm.bias,
+                num_groups=int(cga.norm.num_groups),
+                eps=float(cga.norm.eps),
+                gelu_approximate=str(getattr(cga.act, "approximate", "none")),
+            )
+        if getattr(cga, "_use_fused_gn_gelu", _NATIVE_FUSED_GN_GELU_FN is not None):
+            gn_fn = _NATIVE_FUSED_GN_GELU_FN if _NATIVE_FUSED_GN_GELU_FN is not None else _FUSED_GN_GELU_FN
+            return gn_fn(
+                h,
+                cga.norm.weight,
+                cga.norm.bias,
+                num_groups=int(cga.norm.num_groups),
+                eps=float(cga.norm.eps),
+                gelu_approximate=str(getattr(cga.act, "approximate", "none")),
+            )
+    return cga.act(cga.norm(h))
 
 
 def _resolve_cuda_compute_dtype(ref: torch.Tensor) -> torch.dtype:
@@ -1218,20 +1246,7 @@ def _conv_gn_act_zero_cat(cga: nn.Module, *xs: torch.Tensor) -> torch.Tensor:
             h = part if h is None else (h + part)
             c_off += ct
         assert h is not None
-        if (
-            getattr(cga, "_fused_gn_gelu_patched", False)
-            or getattr(cga, "_use_fused_gn_gelu", False)
-        ) and isinstance(cga.norm, nn.GroupNorm) and isinstance(cga.act, nn.GELU):
-            gn_fn = _FUSED_GN_GELU_FN
-            return gn_fn(
-                h,
-                cga.norm.weight,
-                cga.norm.bias,
-                num_groups=int(cga.norm.num_groups),
-                eps=float(cga.norm.eps),
-                gelu_approximate=str(getattr(cga.act, "approximate", "none")),
-            )
-        return cga.act(cga.norm(h))
+        return _apply_conv_gn_act_tail(cga, h)
     return cga(torch.cat(xs, dim=1))
 
 
@@ -1615,20 +1630,7 @@ def _wave6_sobel_s4_ps4x_forward(
                 edges_s4 = edges_s4 if edges_s4.dtype == target_dtype else edges_s4.to(dtype=target_dtype)
                 h = h + F.conv2d(edges_s4, w[:, c_f4 + 4 * c_s2 :], None)
 
-        if (
-            getattr(cga0, "_fused_gn_gelu_patched", False)
-            or getattr(cga0, "_use_fused_gn_gelu", False)
-        ) and isinstance(cga0.norm, nn.GroupNorm) and isinstance(cga0.act, nn.GELU):
-            fused = _FUSED_GN_GELU_FN(
-                h,
-                cga0.norm.weight,
-                cga0.norm.bias,
-                num_groups=int(cga0.norm.num_groups),
-                eps=float(cga0.norm.eps),
-                gelu_approximate=str(getattr(cga0.act, "approximate", "none")),
-            )
-        else:
-            fused = cga0.act(cga0.norm(h))
+        fused = _apply_conv_gn_act_tail(cga0, h)
         for i in range(1, len(self.weight_net)):
             fused = self.weight_net[i](fused)
     else:

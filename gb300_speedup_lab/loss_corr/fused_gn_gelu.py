@@ -108,6 +108,13 @@ def _choose_num_warps(BLOCK_C: int) -> int:
     return 8 if BLOCK_C >= 256 else 4
 
 
+def _bwd_maxnreg_kw(gelu_mode: int, block_c: int) -> dict[str, int]:
+    """Prevent `ptxas-blackwell` heuristic self-caps (`72-128` regs) from spilling `4-12 B` in GELU bwd kernels."""
+    if int(gelu_mode) == _GELU_NONE:
+        return {}
+    return {"maxnreg": 255 if int(block_c) >= 256 else 168}
+
+
 def _choose_split_hw(HW: int, BLOCK_HW: int) -> int:
     total_tiles = (HW + BLOCK_HW - 1) // BLOCK_HW
     if total_tiles <= 2:
@@ -552,6 +559,15 @@ def _to_nhwc_contiguous_4d(t: torch.Tensor) -> torch.Tensor:
     return t.to(memory_format=torch.channels_last).permute(0, 2, 3, 1)
 
 
+def _nhwc_to_4d_out(t_nhwc: torch.Tensor, N: int, C: int, H: int, W: int, channels_last: bool) -> torch.Tensor:
+    out = t_nhwc.permute(0, 3, 1, 2)
+    if channels_last:
+        return out
+    out = out.contiguous()
+    canon = (C * H * W, H * W, W, 1)
+    return out if out.stride() == canon else out.as_strided((N, C, H, W), canon)
+
+
 @torch.library.custom_op("gb300_loss_corr::fused_gn_gelu_fwd", mutates_args=())
 def _fused_gn_gelu_fwd_op(
     x: torch.Tensor,
@@ -593,42 +609,41 @@ def _fused_gn_gelu_fwd_op(
     part_mean = torch.empty((N, SPLIT_HW, C), device=x.device, dtype=torch.float32)
     part_m2 = torch.empty((N, SPLIT_HW, C), device=x.device, dtype=torch.float32)
 
-    _nhwc_gn_stats_pass1_kernel[(SPLIT_HW, N, n_c_tiles)](
-        x_nhwc, part_cnt, part_mean, part_m2,
-        HW, C,
-        SPLIT_HW=SPLIT_HW,
-        BLOCK_HW=BLOCK_HW,
-        BLOCK_C=BLOCK_C,
-        num_warps=n_warps,
-    )
-    _nhwc_gn_stats_merge_kernel[(N, G)](
-        part_cnt, part_mean, part_m2,
-        mean_out, rstd_out,
-        C, G, C_per_G, float(eps),
-        SPLIT_HW=SPLIT_HW,
-        num_warps=1,
-    )
+    with torch.cuda.device(x.device):
+        _nhwc_gn_stats_pass1_kernel[(SPLIT_HW, N, n_c_tiles)](
+            x_nhwc, part_cnt, part_mean, part_m2,
+            HW, C,
+            SPLIT_HW=SPLIT_HW,
+            BLOCK_HW=BLOCK_HW,
+            BLOCK_C=BLOCK_C,
+            num_warps=n_warps,
+        )
+        _nhwc_gn_stats_merge_kernel[(N, G)](
+            part_cnt, part_mean, part_m2,
+            mean_out, rstd_out,
+            C, G, C_per_G, float(eps),
+            SPLIT_HW=SPLIT_HW,
+            num_warps=1,
+        )
 
-    has_w = weight is not None
-    has_b = bias is not None
-    w_arg = weight.contiguous() if has_w else mean_out
-    b_arg = bias.contiguous() if has_b else mean_out
+        has_w = weight is not None
+        has_b = bias is not None
+        w_arg = weight.contiguous() if has_w else mean_out
+        b_arg = bias.contiguous() if has_b else mean_out
 
-    _nhwc_gn_fwd_pass2_kernel[(triton.cdiv(HW, BLOCK_HW), N, n_c_tiles)](
-        x_nhwc, w_arg, b_arg, mean_out, rstd_out, y_nhwc,
-        HW, C, G, C_per_G,
-        HAS_WEIGHT=has_w,
-        HAS_BIAS=has_b,
-        GELU_MODE=int(gelu_mode),
-        BLOCK_HW=BLOCK_HW,
-        BLOCK_C=BLOCK_C,
-        num_warps=n_warps,
-    )
+        _nhwc_gn_fwd_pass2_kernel[(triton.cdiv(HW, BLOCK_HW), N, n_c_tiles)](
+            x_nhwc, w_arg, b_arg, mean_out, rstd_out, y_nhwc,
+            HW, C, G, C_per_G,
+            HAS_WEIGHT=has_w,
+            HAS_BIAS=has_b,
+            GELU_MODE=int(gelu_mode),
+            BLOCK_HW=BLOCK_HW,
+            BLOCK_C=BLOCK_C,
+            num_warps=n_warps,
+        )
 
-    # Zero-copy view back to (N, C, H, W) channels_last (or contiguous NCHW if requested)
-    y_out = y_nhwc.permute(0, 3, 1, 2)
-    if not out_channels_last:
-        y_out = y_out.contiguous()
+    # Zero-copy view back to (N, C, H, W) channels_last (or canonical contiguous NCHW if requested)
+    y_out = _nhwc_to_4d_out(y_nhwc, N, C, H, W, bool(out_channels_last))
     return y_out, mean_out, rstd_out
 
 
@@ -675,7 +690,7 @@ def _fused_gn_gelu_bwd_op(
 
     if N == 0 or HW == 0:
         dx = (
-            torch.zeros((N, C, H, W), device=x.device, dtype=x.dtype, memory_format=dx_mem_fmt)
+            torch.empty((N, C, H, W), device=x.device, dtype=x.dtype, memory_format=dx_mem_fmt).zero_()
             if needs_dx
             else torch.empty((0,), device=x.device, dtype=x.dtype)
         )
@@ -705,81 +720,83 @@ def _fused_gn_gelu_bwd_op(
     SPLIT_HW = _choose_split_hw(HW, BLOCK_HW)
     n_warps = _choose_num_warps(BLOCK_C)
     n_c_tiles = triton.cdiv(C, BLOCK_C)
+    mreg_kw = _bwd_maxnreg_kw(int(gelu_mode), BLOCK_C)
 
     part_ds = torch.empty((N, SPLIT_HW, C), device=x.device, dtype=torch.float32)
     part_db = torch.empty((N, SPLIT_HW, C), device=x.device, dtype=torch.float32)
 
-    _nhwc_gn_bwd_pass1_kernel[(SPLIT_HW, N, n_c_tiles)](
-        dy_nhwc, x_nhwc, w_arg, b_arg, mean_c, rstd_c,
-        part_ds, part_db,
-        HW, C, G, C_per_G,
-        HAS_WEIGHT=has_w,
-        HAS_BIAS=has_b,
-        GELU_MODE=int(gelu_mode),
-        SPLIT_HW=SPLIT_HW,
-        BLOCK_HW=BLOCK_HW,
-        BLOCK_C=BLOCK_C,
-        num_warps=n_warps,
-    )
-
-    ds_nc = torch.empty((N, C), device=x.device, dtype=torch.float32)
-    db_nc = torch.empty((N, C), device=x.device, dtype=torch.float32)
-    c1 = torch.empty((N, G), device=x.device, dtype=torch.float32)
-    c2 = torch.empty((N, G), device=x.device, dtype=torch.float32)
-
-    _nhwc_gn_bwd_reduce_c1c2_kernel[(N, G)](
-        part_ds, part_db, w_arg,
-        ds_nc, db_nc, c1, c2,
-        HW, C, G, C_per_G,
-        HAS_WEIGHT=has_w,
-        SPLIT_HW=SPLIT_HW,
-        num_warps=1,
-    )
-
-    eff_dw = bool(needs_dw and has_w)
-    eff_db = bool(needs_db and has_b)
-    if eff_dw or eff_db:
-        dw_out = (
-            torch.empty((C,), device=x.device, dtype=weight.dtype)
-            if eff_dw
-            else torch.empty((0,), device=x.device, dtype=torch.float32)
-        )
-        db_out = (
-            torch.empty((C,), device=x.device, dtype=bias.dtype)
-            if eff_db
-            else torch.empty((0,), device=x.device, dtype=torch.float32)
-        )
-        _nhwc_gn_bwd_dwdb_kernel[(triton.cdiv(C, 64),)](
-            ds_nc, db_nc,
-            dw_out if eff_dw else mean_c,
-            db_out if eff_db else mean_c,
-            N, C,
-            NEEDS_DW=eff_dw,
-            NEEDS_DB=eff_db,
-            BLOCK_C=64,
-            num_warps=2,
-        )
-    else:
-        dw_out = torch.empty((0,), device=x.device, dtype=torch.float32)
-        db_out = torch.empty((0,), device=x.device, dtype=torch.float32)
-
-    if needs_dx:
-        dx_nhwc = torch.empty((N, H, W, C), device=x.device, dtype=x.dtype)
-        _nhwc_gn_bwd_pass2_dx_kernel[(triton.cdiv(HW, BLOCK_HW), N, n_c_tiles)](
-            dy_nhwc, x_nhwc, w_arg, b_arg, mean_c, rstd_c, c1, c2, dx_nhwc,
+    with torch.cuda.device(x.device):
+        _nhwc_gn_bwd_pass1_kernel[(SPLIT_HW, N, n_c_tiles)](
+            dy_nhwc, x_nhwc, w_arg, b_arg, mean_c, rstd_c,
+            part_ds, part_db,
             HW, C, G, C_per_G,
             HAS_WEIGHT=has_w,
             HAS_BIAS=has_b,
             GELU_MODE=int(gelu_mode),
+            SPLIT_HW=SPLIT_HW,
             BLOCK_HW=BLOCK_HW,
             BLOCK_C=BLOCK_C,
             num_warps=n_warps,
+            **mreg_kw,
         )
-        dx_out = dx_nhwc.permute(0, 3, 1, 2)
-        if not dx_channels_last:
-            dx_out = dx_out.contiguous()
-    else:
-        dx_out = torch.empty((0,), device=x.device, dtype=x.dtype)
+
+        ds_nc = torch.empty((N, C), device=x.device, dtype=torch.float32)
+        db_nc = torch.empty((N, C), device=x.device, dtype=torch.float32)
+        c1 = torch.empty((N, G), device=x.device, dtype=torch.float32)
+        c2 = torch.empty((N, G), device=x.device, dtype=torch.float32)
+
+        _nhwc_gn_bwd_reduce_c1c2_kernel[(N, G)](
+            part_ds, part_db, w_arg,
+            ds_nc, db_nc, c1, c2,
+            HW, C, G, C_per_G,
+            HAS_WEIGHT=has_w,
+            SPLIT_HW=SPLIT_HW,
+            num_warps=1,
+        )
+
+        eff_dw = bool(needs_dw and has_w)
+        eff_db = bool(needs_db and has_b)
+        if eff_dw or eff_db:
+            dw_out = (
+                torch.empty((C,), device=x.device, dtype=weight.dtype)
+                if eff_dw
+                else torch.empty((0,), device=x.device, dtype=torch.float32)
+            )
+            db_out = (
+                torch.empty((C,), device=x.device, dtype=bias.dtype)
+                if eff_db
+                else torch.empty((0,), device=x.device, dtype=torch.float32)
+            )
+            _nhwc_gn_bwd_dwdb_kernel[(triton.cdiv(C, 64),)](
+                ds_nc, db_nc,
+                dw_out if eff_dw else mean_c,
+                db_out if eff_db else mean_c,
+                N, C,
+                NEEDS_DW=eff_dw,
+                NEEDS_DB=eff_db,
+                BLOCK_C=64,
+                num_warps=2,
+            )
+        else:
+            dw_out = torch.empty((0,), device=x.device, dtype=torch.float32)
+            db_out = torch.empty((0,), device=x.device, dtype=torch.float32)
+
+        if needs_dx:
+            dx_nhwc = torch.empty((N, H, W, C), device=x.device, dtype=x.dtype)
+            _nhwc_gn_bwd_pass2_dx_kernel[(triton.cdiv(HW, BLOCK_HW), N, n_c_tiles)](
+                dy_nhwc, x_nhwc, w_arg, b_arg, mean_c, rstd_c, c1, c2, dx_nhwc,
+                HW, C, G, C_per_G,
+                HAS_WEIGHT=has_w,
+                HAS_BIAS=has_b,
+                GELU_MODE=int(gelu_mode),
+                BLOCK_HW=BLOCK_HW,
+                BLOCK_C=BLOCK_C,
+                num_warps=n_warps,
+                **mreg_kw,
+            )
+            dx_out = _nhwc_to_4d_out(dx_nhwc, N, C, H, W, bool(dx_channels_last))
+        else:
+            dx_out = torch.empty((0,), device=x.device, dtype=x.dtype)
 
     return dx_out, dw_out, db_out
 
@@ -820,8 +837,10 @@ def _fused_gn_gelu_bwd_fake(
 
 
 def _fused_gn_gelu_setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple[Any, ...]) -> None:
-    x, weight, bias, num_groups, _eps, gelu_mode, _out_dtype_code, out_channels_last = inputs
+    x, weight, bias, num_groups, _eps, gelu_mode, _out_dtype_code, _out_channels_last = inputs
     _y, mean, rstd = output
+    ctx.mark_non_differentiable(mean, rstd)
+    ctx.set_materialize_grads(False)
     ctx.save_for_backward(x, weight, bias, mean, rstd)
     ctx.num_groups = int(num_groups)
     ctx.gelu_mode = int(gelu_mode)
@@ -830,10 +849,12 @@ def _fused_gn_gelu_setup_context(ctx: Any, inputs: tuple[Any, ...], output: tupl
 
 def _fused_gn_gelu_backward(
     ctx: Any,
-    dy: torch.Tensor,
+    dy: torch.Tensor | None,
     _dmean: torch.Tensor | None,
     _drstd: torch.Tensor | None,
 ) -> tuple[torch.Tensor | None, ...]:
+    if dy is None:
+        return (None, None, None, None, None, None, None, None)
     x, weight, bias, mean, rstd = ctx.saved_tensors
     needs_dx = bool(ctx.needs_input_grad[0])
     needs_dw = bool(ctx.needs_input_grad[1] and weight is not None)
@@ -860,6 +881,42 @@ _fused_gn_gelu_fwd_op.register_autograd(
     _fused_gn_gelu_backward,
     setup_context=_fused_gn_gelu_setup_context,
 )
+
+_FGN_AUTOCAST_LIB = torch.library.Library("gb300_loss_corr", "IMPL")
+
+
+def _fused_gn_gelu_fwd_autocast_cuda(x, weight, bias, num_groups, eps, gelu_mode, out_dtype_code, out_channels_last):  # type: ignore[no-untyped-def]
+    with torch.amp.autocast("cuda", enabled=False):
+        return _fused_gn_gelu_fwd_op(x, weight, bias, num_groups, eps, gelu_mode, out_dtype_code, out_channels_last)
+
+
+def _fused_gn_gelu_bwd_autocast_cuda(  # type: ignore[no-untyped-def]
+    dy, x, weight, bias, mean, rstd, num_groups, gelu_mode, needs_dx, needs_dw, needs_db, dx_channels_last
+):
+    with torch.amp.autocast("cuda", enabled=False):
+        return _fused_gn_gelu_bwd_op(
+            dy, x, weight, bias, mean, rstd, num_groups, gelu_mode, needs_dx, needs_dw, needs_db, dx_channels_last
+        )
+
+
+def _fused_gn_gelu_fwd_autocast_cpu(x, weight, bias, num_groups, eps, gelu_mode, out_dtype_code, out_channels_last):  # type: ignore[no-untyped-def]
+    with torch.amp.autocast("cpu", enabled=False):
+        return _fused_gn_gelu_fwd_op(x, weight, bias, num_groups, eps, gelu_mode, out_dtype_code, out_channels_last)
+
+
+def _fused_gn_gelu_bwd_autocast_cpu(  # type: ignore[no-untyped-def]
+    dy, x, weight, bias, mean, rstd, num_groups, gelu_mode, needs_dx, needs_dw, needs_db, dx_channels_last
+):
+    with torch.amp.autocast("cpu", enabled=False):
+        return _fused_gn_gelu_bwd_op(
+            dy, x, weight, bias, mean, rstd, num_groups, gelu_mode, needs_dx, needs_dw, needs_db, dx_channels_last
+        )
+
+
+_FGN_AUTOCAST_LIB.impl("fused_gn_gelu_fwd", _fused_gn_gelu_fwd_autocast_cuda, "AutocastCUDA")
+_FGN_AUTOCAST_LIB.impl("fused_gn_gelu_bwd", _fused_gn_gelu_bwd_autocast_cuda, "AutocastCUDA")
+_FGN_AUTOCAST_LIB.impl("fused_gn_gelu_fwd", _fused_gn_gelu_fwd_autocast_cpu, "AutocastCPU")
+_FGN_AUTOCAST_LIB.impl("fused_gn_gelu_bwd", _fused_gn_gelu_bwd_autocast_cpu, "AutocastCPU")
 
 
 # =============================================================================
@@ -1002,6 +1059,45 @@ class FusedGroupNormPatchReport:
     patched_dual_path_s4: int = 0
     patched_sobel_ups: int = 0
     patched_decoders_interp: int = 0
+    skipped_native_conv_gn_act: int = 0
+
+
+def _walk_modules_by_id(root: nn.Module) -> list[nn.Module]:
+    """Iterative `id()`-deduped module walk safe on unhashable (`__hash__ = None`) `nn.Module` subclasses."""
+    out: list[nn.Module] = []
+    seen: set[int] = set()
+    stack: list[nn.Module] = [root]
+    while stack:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        out.append(cur)
+        children = list(getattr(cur, "_modules", {}).values())
+        for ch in reversed(children):
+            if isinstance(ch, nn.Module):
+                stack.append(ch)
+    return out
+
+
+def _conv_gn_act_natively_fuses(cga: Any) -> bool:
+    """True iff upstream `ConvGNAct` already fuses `GroupNorm + GELU` via `second_opt.vos.fused_gn_gelu`.
+
+    Post-`060f16e` (`bb0530a` / `b6a1e0c` / `a5c03ee`), upstream `ConvGNAct._apply_norm_act` dispatches directly to
+    `second_opt.vos.fused_gn_gelu.fused_groupnorm_gelu` (L2-chunked multi-warp merge + rational GELU: 9.27 ms vs the
+    lab override's 9.78 ms on the 400M 512^2 stem, #1340 item-1), so overriding `ConvGNAct.forward` is skipped by
+    default whenever native fusion is active.
+    """
+    from second_opt.vos.models import ConvGNAct
+
+    return bool(
+        type(cga) is ConvGNAct
+        and hasattr(ConvGNAct, "_apply_norm_act")
+        and "_apply_norm_act" not in cga.__dict__
+        and getattr(cga, "_use_fused_gn_gelu", True)
+        and _get_upstream_fgn() is not None
+    )
 
 
 def _fused_conv_gn_act_forward(self: Any, x: torch.Tensor) -> torch.Tensor:
@@ -1145,11 +1241,15 @@ def patch_fused_groupnorm_stem_decoder(
     include_corr_enc: bool = True,
     patch_all_groupnorms: bool = True,
     patch_lossless_bf16_helpers: bool = True,
+    override_native_conv_gn_act: bool = False,
 ) -> FusedGroupNormPatchReport:
     """Drop-in 100% lossless pure-BF16 NHWC `GroupNorm (+ GELU)` patcher for VOS models.
 
     Preserves 100% identical module types (`nn.GroupNorm`, `ConvGNAct`), `state_dict()` keys,
     `nn.Parameter` identities, `partition_vos_model()` (`aux_no_wd`), `DDP`, and `regional_compile`.
+    When `override_native_conv_gn_act=False` (default, `#1340` item-1), `ConvGNAct` modules that already
+    fuse `GroupNorm + GELU` natively in upstream `second_opt` keep their faster native `ConvGNAct.forward`
+    (`-0.51 ms` @ `mbs=4`, `-1.0 ms` @ `mbs=8` on 400M `HighResBoundaryStem`).
     Idempotent: calling twice is a safe no-op.
     """
     from second_opt.vos.models import (
@@ -1180,7 +1280,7 @@ def patch_fused_groupnorm_stem_decoder(
 
     seen_ids: set[int] = set()
     for root in roots:
-        for mod in root.modules():
+        for mod in _walk_modules_by_id(root):
             orig = getattr(mod, "_orig_mod", mod)
             oid = id(orig)
             if oid in seen_ids:
@@ -1191,11 +1291,18 @@ def patch_fused_groupnorm_stem_decoder(
                 isinstance(orig, ConvGNAct)
                 and isinstance(getattr(orig, "norm", None), nn.GroupNorm)
                 and isinstance(getattr(orig, "act", None), nn.GELU)
-                and not getattr(orig, "_fused_gn_gelu_patched", False)
             ):
-                orig.forward = types.MethodType(_fused_conv_gn_act_forward, orig)  # type: ignore[method-assign]
-                orig._fused_gn_gelu_patched = True  # type: ignore[attr-defined]
-                report.patched_conv_gn_act += 1
+                if not override_native_conv_gn_act and _conv_gn_act_natively_fuses(orig):
+                    cur_fwd = orig.__dict__.get("forward")
+                    if isinstance(cur_fwd, types.MethodType) and cur_fwd.__func__ is _fused_conv_gn_act_forward:
+                        orig.__dict__.pop("forward", None)
+                        orig.__dict__.pop("_fused_gn_gelu_patched", None)
+                    if "forward" not in orig.__dict__:
+                        report.skipped_native_conv_gn_act += 1
+                elif not getattr(orig, "_fused_gn_gelu_patched", False) and "forward" not in orig.__dict__:
+                    orig.forward = types.MethodType(_fused_conv_gn_act_forward, orig)  # type: ignore[method-assign]
+                    orig._fused_gn_gelu_patched = True  # type: ignore[attr-defined]
+                    report.patched_conv_gn_act += 1
 
             if isinstance(orig, nn.GroupNorm) and not getattr(orig, "_fused_gn_patched", False):
                 orig.forward = types.MethodType(_fused_groupnorm_forward, orig)  # type: ignore[method-assign]
@@ -1210,7 +1317,7 @@ def patch_fused_groupnorm_stem_decoder(
             _bf16_sobel_compute_edges_s2,
         )
 
-        for mod in raw.modules():
+        for mod in _walk_modules_by_id(raw):
             orig = getattr(mod, "_orig_mod", mod)
             if isinstance(orig, HighResBoundaryStem) and not getattr(orig, "_p4_slice_add_patched", False):
                 orig.forward = types.MethodType(_gen10_compile_stem_p4_forward, orig)  # type: ignore[method-assign]
