@@ -27,6 +27,7 @@ from .components import (
     _safe_l2_normalize,
     _spatial_grad_mag,
 )
+from .triton_sm120_ops import FusedGNGELUSequential
 
 
 def _masked_proto_cosine_multi_fp32(
@@ -150,7 +151,7 @@ class PS4xCompIC2MaskDecoder(PS4xS8CorrMaskDecoder):
 
         # 2. Competitive Anchor-Verified IC2 s=4 Refinement Block (GroupNorm only — ZERO RMSNorm2D)
         g_comp = _gn_groups(self.comp_hidden, max_groups=8)
-        self.comp_ic2_refine_4 = nn.Sequential(
+        self.comp_ic2_refine_4 = FusedGNGELUSequential(
             nn.Conv2d(64 + self.COMP_IC2_CHANNELS, self.comp_hidden, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(g_comp, self.comp_hidden),
             nn.GELU(),

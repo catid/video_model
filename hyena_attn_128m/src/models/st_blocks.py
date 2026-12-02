@@ -29,6 +29,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .sdpa_utils import maybe_enable_blackwell_cudnn_sdpa
+from .triton_sm120_ops import TritonDWConv2d
 
 from nvSubquadratic.nvsubquadratic.lazy_config import LazyConfig, instantiate
 from nvSubquadratic.nvsubquadratic.modules.ckconv_nd import CKConvND, _grid_is_single_per_axis
@@ -213,7 +214,7 @@ def _build_spatial_hyena2d_mixer(
                     fft_backend=effective_backend,
                     use_chunked_fftconv=False,
                 ),
-                short_conv_cfg=LazyConfig(nn.Conv2d)(
+                short_conv_cfg=LazyConfig(TritonDWConv2d)(
                     in_channels=3 * hidden_dim,
                     out_channels=3 * hidden_dim,
                     kernel_size=3,
@@ -1500,7 +1501,7 @@ class CausalSTConvBlock(nn.Module):
 
         # 1. Per-frame spatial depthwise conv + gated pointwise mix
         self.norm_s = RMSNorm(dim=self.dim, eps=1e-6, use_quack=False)
-        self.dwconv = nn.Conv2d(
+        self.dwconv = TritonDWConv2d(
             self.dim,
             self.dim,
             kernel_size=spatial_kernel_size,

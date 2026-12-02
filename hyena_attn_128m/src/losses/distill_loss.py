@@ -34,6 +34,7 @@ Components:
 from __future__ import annotations
 
 import math
+import os
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 import torch
@@ -41,6 +42,24 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 NEG_INF_LOGIT = -1e4
+_DEFAULT_LOSS_CHUNK_FRAMES = 4
+
+
+def _resolve_loss_chunk_frames(chunk_frames: Optional[int] = None) -> int:
+    """Resolve Wave-26 lossless frame-chunk size for full-res VOS/KD losses (`0` -> legacy unchunked).
+
+    Controlled by explicit `chunk_frames` arg or env var `DISTILL_VOS_LOSS_CHUNK_FRAMES`
+    (default `4`, cutting peak full-res FP32 autograd activations by `~2.5-5.0 GiB` with `< 1e-6` parity).
+    """
+    if chunk_frames is not None:
+        return max(0, int(chunk_frames))
+    raw = os.environ.get("DISTILL_VOS_LOSS_CHUNK_FRAMES", "").strip()
+    if not raw:
+        return _DEFAULT_LOSS_CHUNK_FRAMES
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return _DEFAULT_LOSS_CHUNK_FRAMES
 
 
 def soft_aggregate_logits(
@@ -83,6 +102,7 @@ def _compute_supervision_masks(
     w: int,
     device: torch.device,
     seen_before: Optional[torch.Tensor] = None,
+    need_raw_bin: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute strictly leak-free per-object and per-pixel supervision masks.
 
@@ -121,9 +141,17 @@ def _compute_supervision_masks(
         target_flat = target_masks.to(device=device, dtype=torch.long).reshape(b * t, h, w)[bt_mask]
         void_pix = target_flat == 255  # [N_sup, H, W]
         if n_sup > 0 and k > 0:
-            obj_indices = torch.arange(1, k + 1, device=device, dtype=torch.long).view(1, k, 1, 1)
-            raw_bin = target_flat.unsqueeze(1) == obj_indices  # [N_sup, K, H, W]
-            prompted_pix = (raw_bin & prompted_now_flat.unsqueeze(-1).unsqueeze(-1)).any(dim=1)
+            if need_raw_bin:
+                obj_indices = torch.arange(1, k + 1, device=device, dtype=torch.long).view(1, k, 1, 1)
+                raw_bin = target_flat.unsqueeze(1) == obj_indices  # [N_sup, K, H, W]
+                prompted_pix = (raw_bin & prompted_now_flat.unsqueeze(-1).unsqueeze(-1)).any(dim=1)
+            else:
+                raw_bin = torch.zeros((0, k, 0, 0), dtype=torch.bool, device=device)
+                prompted_pix = torch.zeros_like(void_pix)
+                for obj_j in range(k):
+                    prompted_pix = prompted_pix | (
+                        (target_flat == (obj_j + 1)) & prompted_now_flat[:, obj_j].view(n_sup, 1, 1)
+                    )
         else:
             raw_bin = torch.zeros((n_sup, k, h, w), dtype=torch.bool, device=device)
             prompted_pix = torch.zeros_like(void_pix)
@@ -136,16 +164,135 @@ def _compute_supervision_masks(
     return seen_obj, sup_obj, bt_mask, active_obj_flat, target_flat, raw_bin, ignore_pix
 
 
+class _ChunkedBootstrappedCEPerFrameFn(torch.autograd.Function):
+    """Memory-optimal analytical chunked OHEM Bootstrapped Cross-Entropy in strict FP32.
+
+    Streams `chunk_frames` frames at a time so `[N, C, H, W]` FP32 `logits_safe`, `log_softmax`,
+    and `per_pixel` buffers are NEVER simultaneously retained for backward, while saving exact
+    `topk_idx` for bit-identical tie breaking and exact `isfinite -> -1e4` zero-grad parity.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        logits: torch.Tensor,
+        target: torch.Tensor,
+        top_p: float,
+        min_pixels: int,
+        ignore_index: int,
+        chunk_frames: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        n, _c, h, w = logits.shape
+        hw = h * w
+        device = logits.device
+        p = float(top_p)
+        use_topk = p < 1.0
+        k_top = max(min(int(round(hw * p)), hw), min(int(min_pixels), hw)) if use_topk else hw
+        step_n = max(1, int(chunk_frames))
+
+        ce_num = torch.empty((n,), device=device, dtype=torch.float32)
+        ce_den = torch.empty((n,), device=device, dtype=torch.float32)
+        idx_dtype = torch.int32 if hw < (1 << 31) else torch.int64
+        topk_idx_all: Optional[torch.Tensor] = (
+            torch.empty((n, k_top), device=device, dtype=idx_dtype) if use_topk else None
+        )
+
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
+            for n0 in range(0, n, step_n):
+                n1 = min(n0 + step_n, n)
+                cn = n1 - n0
+                lg = logits[n0:n1].float()
+                tgt = target[n0:n1].long()
+                lg_safe = torch.where(torch.isfinite(lg), lg, torch.full_like(lg, NEG_INF_LOGIT))
+                per_pix = F.cross_entropy(lg_safe, tgt, ignore_index=ignore_index, reduction="none")
+                valid_flat = (tgt != ignore_index).reshape(cn, hw).float()
+                flat = per_pix.reshape(cn, hw)
+                if use_topk:
+                    topk_vals, topk_idx = torch.topk(flat, k=k_top, dim=1, sorted=False)
+                    topk_valid = torch.gather(valid_flat, 1, topk_idx)
+                    ce_num[n0:n1] = (topk_vals * topk_valid).sum(dim=1)
+                    ce_den[n0:n1] = topk_valid.sum(dim=1)
+                    assert topk_idx_all is not None
+                    topk_idx_all[n0:n1] = topk_idx.to(dtype=idx_dtype)
+                else:
+                    ce_num[n0:n1] = (flat * valid_flat).sum(dim=1)
+                    ce_den[n0:n1] = valid_flat.sum(dim=1)
+
+        ctx.save_for_backward(logits, target, topk_idx_all)
+        ctx.ignore_index = int(ignore_index)
+        ctx.chunk_frames = step_n
+        ctx.use_topk = use_topk
+        ctx.mark_non_differentiable(ce_den)
+        return ce_num, ce_den
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        grad_ce_num: Optional[torch.Tensor],
+        _grad_ce_den: Optional[torch.Tensor],
+    ) -> Tuple[Optional[torch.Tensor], None, None, None, None, None]:
+        logits, target, topk_idx_all = ctx.saved_tensors
+        if (not ctx.needs_input_grad[0]) or grad_ce_num is None:
+            return None, None, None, None, None, None
+
+        n, c, h, w = logits.shape
+        hw = h * w
+        device = logits.device
+        ignore_index = int(ctx.ignore_index)
+        step_n = int(ctx.chunk_frames)
+        use_topk = bool(ctx.use_topk)
+
+        grad_logits = torch.empty(logits.shape, device=device, dtype=logits.dtype)
+        g_num_f = grad_ce_num.float()
+
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
+            for n0 in range(0, n, step_n):
+                n1 = min(n0 + step_n, n)
+                cn = n1 - n0
+                lg = logits[n0:n1].float()
+                tgt = target[n0:n1].long()
+                finite_mask = torch.isfinite(lg)
+                lg_safe = torch.where(finite_mask, lg, torch.full_like(lg, NEG_INF_LOGIT))
+                probs = F.softmax(lg_safe, dim=1)  # [cn, C, H, W] FP32
+                valid_bool = tgt != ignore_index
+                valid_flat = valid_bool.reshape(cn, hw).float()
+
+                if use_topk:
+                    assert topk_idx_all is not None
+                    idx = topk_idx_all[n0:n1].long()
+                    v_sel = torch.gather(valid_flat, 1, idx)
+                    w_pix = torch.zeros((cn, hw), device=device, dtype=torch.float32)
+                    w_pix.scatter_add_(1, idx, v_sel)
+                else:
+                    w_pix = valid_flat
+
+                w_pix = (w_pix * g_num_f[n0:n1].unsqueeze(1)).reshape(cn, 1, h, w)
+                tgt_clamped = tgt.clamp(0, c - 1).unsqueeze(1)
+                d_lg = probs * w_pix
+                d_lg.scatter_add_(1, tgt_clamped, -w_pix)
+                d_lg = torch.where(finite_mask, d_lg, torch.zeros_like(d_lg))
+                grad_logits[n0:n1] = d_lg.to(dtype=logits.dtype)
+
+        return grad_logits, None, None, None, None, None
+
+
 class BootstrappedCrossEntropyLoss(nn.Module):
     """Online Hard Example Mining (top-p pixel) Cross-Entropy Loss in FP32."""
 
-    def __init__(self, top_p: float = 0.15, min_pixels: int = 128, ignore_index: int = 255) -> None:
+    def __init__(
+        self,
+        top_p: float = 0.15,
+        min_pixels: int = 128,
+        ignore_index: int = 255,
+        chunk_frames: Optional[int] = None,
+    ) -> None:
         super().__init__()
         if not (0.0 < top_p <= 1.0):
             raise ValueError(f"top_p must be in (0, 1], got {top_p}")
         self.top_p = float(top_p)
         self.min_pixels = int(min_pixels)
         self.ignore_index = int(ignore_index)
+        self.chunk_frames = chunk_frames
 
     def forward(
         self,
@@ -153,11 +300,18 @@ class BootstrappedCrossEntropyLoss(nn.Module):
         target: torch.Tensor,
         top_p: Optional[float] = None,
     ) -> torch.Tensor:
+        if logits.shape[0] == 0:
+            return logits.float().sum() * 0.0
+        cf = _resolve_loss_chunk_frames(self.chunk_frames)
+        p = self.top_p if top_p is None else float(top_p)
+        if cf > 0 and logits.ndim == 4 and logits.shape[2] * logits.shape[3] > 0:
+            ce_num, ce_den = _ChunkedBootstrappedCEPerFrameFn.apply(
+                logits, target, p, self.min_pixels, self.ignore_index, cf
+            )
+            return ce_num.sum() / ce_den.sum().clamp_min(1.0)
+
         logits_fp32 = logits.float()
         target_long = target.long()
-        if logits_fp32.shape[0] == 0:
-            return logits_fp32.sum() * 0.0
-
         logits_safe = torch.where(
             torch.isfinite(logits_fp32),
             logits_fp32,
@@ -172,7 +326,6 @@ class BootstrappedCrossEntropyLoss(nn.Module):
         valid_flat = valid_pix.reshape(n, -1)
         hw = flat.shape[1]
 
-        p = self.top_p if top_p is None else float(top_p)
         if p >= 1.0:
             denom = valid_flat.float().sum().clamp_min(1.0)
             return (flat * valid_flat.float()).sum() / denom
@@ -189,12 +342,18 @@ class BootstrappedCrossEntropyLoss(nn.Module):
         top_p: Optional[float] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Return per-frame `(weighted_loss_sum, valid_pixel_count)` of shape `[N]` for hard-frame mining."""
+        if logits.shape[0] == 0:
+            z = logits.new_zeros((0,), dtype=torch.float32)
+            return z, z
+        cf = _resolve_loss_chunk_frames(self.chunk_frames)
+        p = self.top_p if top_p is None else float(top_p)
+        if cf > 0 and logits.ndim == 4 and logits.shape[2] * logits.shape[3] > 0:
+            return _ChunkedBootstrappedCEPerFrameFn.apply(
+                logits, target, p, self.min_pixels, self.ignore_index, cf
+            )
+
         logits_fp32 = logits.float()
         target_long = target.long()
-        if logits_fp32.shape[0] == 0:
-            z = logits_fp32.new_zeros((0,), dtype=torch.float32)
-            return z, z
-
         logits_safe = torch.where(
             torch.isfinite(logits_fp32),
             logits_fp32,
@@ -209,7 +368,6 @@ class BootstrappedCrossEntropyLoss(nn.Module):
         valid_flat = valid_pix.reshape(n, -1).float()
         hw = flat.shape[1]
 
-        p = self.top_p if top_p is None else float(top_p)
         if p >= 1.0:
             return (flat * valid_flat).sum(dim=1), valid_flat.sum(dim=1)
 
@@ -361,6 +519,680 @@ def _downsample_gt_tiny_safe(
     return target_ce_c, y_bin_c, vp_c
 
 
+@torch.no_grad()
+def _build_chunk_target_bin_and_ce(
+    target_c: torch.Tensor,
+    active_c: torch.Tensor,
+    ignore_c: torch.Tensor,
+    k: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build chunk-local `(target_bin_c [cn,K,H,W] FP32, target_ce_c [cn,H,W] int64, vp_c [cn,1,H,W] FP32)`."""
+    device = target_c.device
+    obj_ids = torch.arange(1, k + 1, device=device, dtype=torch.long).view(1, k, 1, 1)
+    raw_bin_c = target_c.unsqueeze(1) == obj_ids
+    target_bin_c = raw_bin_c.float().masked_fill((~active_c).unsqueeze(-1).unsqueeze(-1), 0.0)
+    fg_any_c = target_bin_c.sum(dim=1) > 0.5
+    target_ce_c = torch.where(fg_any_c, target_bin_c.argmax(dim=1) + 1, torch.zeros_like(target_c))
+    target_ce_c = torch.where(ignore_c, torch.full_like(target_ce_c, 255), target_ce_c)
+    vp_c = (~ignore_c).unsqueeze(1).float()
+    return target_bin_c, target_ce_c, vp_c
+
+
+@torch.no_grad()
+def _compute_gt_stats_and_downsamples(
+    target_flat: torch.Tensor,
+    active_obj_flat: torch.Tensor,
+    ignore_pix: torch.Tensor,
+    k: int,
+    chunk_frames: int,
+    nearest_hw: Optional[Tuple[int, int]] = None,
+    tiny_safe_hws: Sequence[Tuple[int, int]] = (),
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+]:
+    """Compute `(valid_pix_count, fg_pix_count)` + downsampled GT masks chunk-by-chunk (0 full-res `target_bin`)."""
+    n_sup, h, w = target_flat.shape
+    device = target_flat.device
+    step_n = max(1, int(chunk_frames))
+
+    valid_pix_count = torch.empty((n_sup, 1), device=device, dtype=torch.float32)
+    fg_pix_count = torch.empty((n_sup, k), device=device, dtype=torch.float32)
+
+    nearest_bufs: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+    if nearest_hw is not None:
+        h8, w8 = int(nearest_hw[0]), int(nearest_hw[1])
+        nearest_bufs = (
+            torch.empty((n_sup, h8, w8), device=device, dtype=torch.long),
+            torch.empty((n_sup, k, h8, w8), device=device, dtype=torch.float32),
+            torch.empty((n_sup, 1, h8, w8), device=device, dtype=torch.bool),
+        )
+
+    unique_tiny_hws = tuple(dict.fromkeys((int(sh), int(sw)) for sh, sw in tiny_safe_hws))
+    tiny_bufs: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    for sh, sw in unique_tiny_hws:
+        tiny_bufs[(sh, sw)] = (
+            torch.empty((n_sup, sh, sw), device=device, dtype=torch.long),
+            torch.empty((n_sup, k, sh, sw), device=device, dtype=torch.float32),
+            torch.empty((n_sup, 1, sh, sw), device=device, dtype=torch.bool),
+        )
+
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        for n0 in range(0, n_sup, step_n):
+            n1 = min(n0 + step_n, n_sup)
+            tb_c, tce_c, vp_c = _build_chunk_target_bin_and_ce(
+                target_flat[n0:n1], active_obj_flat[n0:n1], ignore_pix[n0:n1], k
+            )
+            vpc_c = vp_c.sum(dim=(-2, -1))            # [cn, 1]
+            fgc_c = (tb_c * vp_c).sum(dim=(-2, -1))   # [cn, K]
+            valid_pix_count[n0:n1] = vpc_c
+            fg_pix_count[n0:n1] = fgc_c
+
+            if nearest_bufs is not None and nearest_hw is not None:
+                h8, w8 = int(nearest_hw[0]), int(nearest_hw[1])
+                tce_8 = F.interpolate(
+                    tce_c.unsqueeze(1).float(), size=(h8, w8), mode="nearest"
+                ).squeeze(1).long()
+                tb_8 = F.interpolate(tb_c, size=(h8, w8), mode="nearest")
+                vp_8 = (tce_8 != 255).unsqueeze(1)
+                nearest_bufs[0][n0:n1] = tce_8
+                nearest_bufs[1][n0:n1] = tb_8
+                nearest_bufs[2][n0:n1] = vp_8
+
+            if unique_tiny_hws:
+                is_vis_c = active_obj_flat[n0:n1] & (vpc_c >= 1.0) & (fgc_c >= 0.5)
+                for sh, sw in unique_tiny_hws:
+                    tce_s, ybin_s, vp_s = _downsample_gt_tiny_safe(
+                        target_bin=tb_c, vp_f=vp_c, is_vis_obj=is_vis_c, size_hw=(sh, sw)
+                    )
+                    tiny_bufs[(sh, sw)][0][n0:n1] = tce_s
+                    tiny_bufs[(sh, sw)][1][n0:n1] = ybin_s
+                    tiny_bufs[(sh, sw)][2][n0:n1] = vp_s
+
+    return valid_pix_count, fg_pix_count, nearest_bufs, tiny_bufs
+
+
+class _ChunkedHardVOSFullResFn(torch.autograd.Function):
+    """Wave-26 Memory-Optimal Analytical Chunked Full-Res HardVOSLoss Core (strict FP32).
+
+    Unifies all 6 full-resolution `(H, W)` pixel losses — Bootstrapped OHEM CE, Soft/Tversky Dice,
+    Binary BCE, Empty-Frame Top-K Max-Logit, Morphological Boundary Band (BCE+Dice), and Pass-1
+    Uncertainty-Weighted BCE — into a single frame-chunked forward and analytical backward pass.
+    Eliminates all simultaneous `[N_sup, K/K+1, H, W]` FP32 autograd activation buffers (`-2.5..3.5 GiB`
+    per GPU at `512p B=4` / `384p B=8`) while maintaining `< 1e-6` fwd+bwd parity with legacy.
+    """
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        raw_obj_logits: torch.Tensor,
+        raw_logits: Optional[torch.Tensor],
+        bt_indices: torch.Tensor,
+        target_flat: torch.Tensor,
+        active_obj_flat: torch.Tensor,
+        ignore_pix: torch.Tensor,
+        valid_pix_count: torch.Tensor,
+        fg_pix_count: torch.Tensor,
+        vm: torch.Tensor,
+        vm_w: torch.Tensor,
+        obj_w: torch.Tensor,
+        is_vis_obj: torch.Tensor,
+        u1_c: Optional[torch.Tensor],
+        ce_weight: float,
+        dice_weight: float,
+        bce_weight: float,
+        top_p: float,
+        min_pixels: int,
+        tversky_beta: float,
+        dice_smooth: float,
+        hard_frame_mine_alpha: float,
+        empty_max_logit_weight: float,
+        empty_max_logit_margin: float,
+        empty_topk_pixels: int,
+        boundary_loss_weight: float,
+        boundary_kernel: int,
+        aux_pass1_unc_boost: float,
+        chunk_frames: int,
+        compute_gt_iou: bool,
+    ) -> Tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        b, t, k, h, w = raw_obj_logits.shape
+        bt = b * t
+        hw = h * w
+        n_sup = int(bt_indices.shape[0])
+        device = raw_obj_logits.device
+        step_n = max(1, int(chunk_frames))
+        has_raw_logits = raw_logits is not None
+
+        p_top = float(top_p)
+        use_topk = p_top < 1.0
+        k_top = max(min(int(round(hw * p_top)), hw), min(int(min_pixels), hw)) if use_topk else hw
+        idx_dtype = torch.int32 if hw < (1 << 31) else torch.int64
+
+        do_empty = float(empty_max_logit_weight) > 0.0
+        k_emp = min(int(empty_topk_pixels), hw) if do_empty else 0
+        do_boundary = float(boundary_loss_weight) > 0.0
+        do_unc = (u1_c is not None) and (float(aux_pass1_unc_boost) > 0.0)
+        do_iou = bool(compute_gt_iou)
+
+        ce_num_f = torch.empty((n_sup,), device=device, dtype=torch.float32)
+        ce_den_f = torch.empty((n_sup,), device=device, dtype=torch.float32)
+        ce_topk_idx: Optional[torch.Tensor] = (
+            torch.empty((n_sup, k_top), device=device, dtype=idx_dtype) if use_topk else None
+        )
+
+        dice_inter = torch.empty((n_sup, k), device=device, dtype=torch.float32)
+        dice_denom = torch.empty((n_sup, k), device=device, dtype=torch.float32)
+        bce_map = torch.empty((n_sup, k), device=device, dtype=torch.float32)
+
+        emp_idx: Optional[torch.Tensor] = (
+            torch.empty((n_sup, k, k_emp), device=device, dtype=idx_dtype) if do_empty else None
+        )
+        frame_empty = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_empty else None
+
+        bnd_inter = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_boundary else None
+        bnd_denom = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_boundary else None
+        bnd_pix_cnt = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_boundary else None
+        obj_bnd_loss = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_boundary else None
+
+        bce_unc_map = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_unc else None
+        w_unc_den = torch.ones((n_sup, 1), device=device, dtype=torch.float32) if do_unc else None
+
+        gt_iou = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_iou else torch.zeros(
+            (0, k), device=device, dtype=torch.float32
+        )
+
+        w_p = 2.0 * (1.0 - float(tversky_beta))
+        w_y = 2.0 * float(tversky_beta)
+        smooth_f = float(dice_smooth)
+        pad_b = int(boundary_kernel) // 2
+
+        obj_bt = raw_obj_logits.reshape(bt, k, h, w)
+        lg_bt = raw_logits.reshape(bt, k + 1, h, w) if raw_logits is not None else None
+        obj_ids_1k = torch.arange(1, k + 1, device=device, dtype=torch.long).view(1, k, 1, 1)
+
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
+            for n0 in range(0, n_sup, step_n):
+                n1 = min(n0 + step_n, n_sup)
+                cn = n1 - n0
+                idx_bt = bt_indices[n0:n1]
+                act_c = active_obj_flat[n0:n1]
+                act_4d = act_c.unsqueeze(-1).unsqueeze(-1)
+                ign_c = ignore_pix[n0:n1]
+                tb_c, tce_c, vp_c = _build_chunk_target_bin_and_ce(
+                    target_flat[n0:n1].long(), act_c, ign_c, k
+                )
+
+                obj_raw_c = obj_bt.index_select(0, idx_bt).float()
+                if lg_bt is not None:
+                    lg_raw_c = lg_bt.index_select(0, idx_bt).float()
+                    lg_fg_sup_c = torch.where(
+                        act_4d, lg_raw_c[:, 1:], torch.full_like(lg_raw_c[:, 1:], NEG_INF_LOGIT)
+                    )
+                    lg_sup_c = torch.cat([lg_raw_c[:, :1], lg_fg_sup_c], dim=1)
+                else:
+                    lg_fg_sup_c = torch.where(
+                        act_4d, obj_raw_c, torch.full_like(obj_raw_c, NEG_INF_LOGIT)
+                    )
+                    lg_sup_c = torch.cat([torch.zeros_like(obj_raw_c[:, :1]), lg_fg_sup_c], dim=1)
+
+                lg_safe_c = torch.where(
+                    torch.isfinite(lg_sup_c), lg_sup_c, torch.full_like(lg_sup_c, NEG_INF_LOGIT)
+                )
+
+                # 1. Bootstrapped CE on chunk
+                per_pix = F.cross_entropy(lg_safe_c, tce_c, ignore_index=255, reduction="none")
+                valid_ce_flat = (tce_c != 255).reshape(cn, hw).float()
+                flat_ce = per_pix.reshape(cn, hw)
+                if use_topk:
+                    topk_vals, topk_i = torch.topk(flat_ce, k=k_top, dim=1, sorted=False)
+                    topk_valid = torch.gather(valid_ce_flat, 1, topk_i)
+                    ce_num_f[n0:n1] = (topk_vals * topk_valid).sum(dim=1)
+                    ce_den_f[n0:n1] = topk_valid.sum(dim=1)
+                    assert ce_topk_idx is not None
+                    ce_topk_idx[n0:n1] = topk_i.to(dtype=idx_dtype)
+                else:
+                    ce_num_f[n0:n1] = (flat_ce * valid_ce_flat).sum(dim=1)
+                    ce_den_f[n0:n1] = valid_ce_flat.sum(dim=1)
+
+                # 2. Soft Dice / Tversky-Dice on chunk
+                probs_fg_c = F.softmax(lg_safe_c, dim=1)[:, 1:]
+                p_v = probs_fg_c * vp_c
+                y_v = tb_c * vp_c
+                inter_c = (p_v * y_v).sum(dim=(-2, -1))
+                if float(tversky_beta) == 0.5:
+                    denom_c = p_v.sum(dim=(-2, -1)) + y_v.sum(dim=(-2, -1))
+                else:
+                    denom_c = w_p * p_v.sum(dim=(-2, -1)) + w_y * y_v.sum(dim=(-2, -1))
+                dice_inter[n0:n1] = inter_c
+                dice_denom[n0:n1] = denom_c
+
+                # Optional detached GT IoU for pred_iou head (zero extra full-res pass!)
+                if do_iou:
+                    pred_cls = lg_safe_c.argmax(dim=1)
+                    pred_bin_k = ((pred_cls.unsqueeze(1) == obj_ids_1k) & (~ign_c).unsqueeze(1)).float()
+                    inter_k = (pred_bin_k * y_v).sum(dim=(-2, -1))
+                    union_k = (pred_bin_k + y_v - pred_bin_k * y_v).sum(dim=(-2, -1)).clamp_min(1.0)
+                    gt_iou[n0:n1] = (inter_k / union_k).clamp(0.0, 1.0)
+
+                # 3. Binary BCE on chunk
+                obj_safe_c = obj_raw_c.clamp(-30.0, 30.0)
+                bce_pix_c = F.binary_cross_entropy_with_logits(obj_safe_c, tb_c, reduction="none")
+                vpc_c = valid_pix_count[n0:n1].clamp_min(1.0)
+                bce_map[n0:n1] = (bce_pix_c * vp_c).sum(dim=(-2, -1)) / vpc_c
+
+                # 3b. Empty-Frame Top-K Max-Logit Calibration on chunk
+                if do_empty:
+                    assert emp_idx is not None and frame_empty is not None
+                    emp_lg = torch.where(
+                        (~ign_c).unsqueeze(1).expand_as(obj_safe_c),
+                        obj_safe_c,
+                        torch.full_like(obj_safe_c, NEG_INF_LOGIT),
+                    ).reshape(cn, k, hw)
+                    top_z, top_ei = torch.topk(emp_lg, k=k_emp, dim=-1, sorted=False)
+                    emp_idx[n0:n1] = top_ei.to(dtype=idx_dtype)
+                    top_pen = F.softplus(top_z + float(empty_max_logit_margin))
+                    k_eff_c = valid_pix_count[n0:n1].clamp(min=1.0, max=float(k_emp))
+                    frame_empty[n0:n1] = top_pen.sum(dim=-1) / k_eff_c
+
+                # 3c. Morphological Boundary Band (BCE + Soft-Dice) on chunk
+                if do_boundary:
+                    assert (
+                        bnd_inter is not None
+                        and bnd_denom is not None
+                        and bnd_pix_cnt is not None
+                        and obj_bnd_loss is not None
+                    )
+                    tb_4d = tb_c.reshape(cn * k, 1, h, w)
+                    dil = F.max_pool2d(tb_4d, kernel_size=int(boundary_kernel), stride=1, padding=pad_b)
+                    ero = -F.max_pool2d(-tb_4d, kernel_size=int(boundary_kernel), stride=1, padding=pad_b)
+                    band_v = (dil - ero).clamp(0.0, 1.0).reshape(cn, k, h, w) * vp_c
+                    b_cnt = band_v.sum(dim=(-2, -1))
+                    bce_band_c = (bce_pix_c * band_v).sum(dim=(-2, -1)) / b_cnt.clamp_min(1.0)
+                    p_sig_c = torch.sigmoid(obj_safe_c)
+                    ib_c = (p_sig_c * tb_c * band_v).sum(dim=(-2, -1))
+                    db_c = (p_sig_c * band_v).sum(dim=(-2, -1)) + (tb_c * band_v).sum(dim=(-2, -1))
+                    dice_band_c = 1.0 - (2.0 * ib_c + 1.0) / (db_c + 1.0)
+                    bnd_pix_cnt[n0:n1] = b_cnt
+                    bnd_inter[n0:n1] = ib_c
+                    bnd_denom[n0:n1] = db_c
+                    obj_bnd_loss[n0:n1] = 0.5 * (bce_band_c + dice_band_c)
+
+                # 4b-unc. Pass-1 Uncertainty-Weighted BCE on chunk
+                if do_unc:
+                    assert u1_c is not None and bce_unc_map is not None and w_unc_den is not None
+                    u1_sl = u1_c[n0:n1]
+                    if (u1_sl.shape[-2], u1_sl.shape[-1]) != (h, w):
+                        u1_full_c = F.interpolate(
+                            u1_sl, size=(h, w), mode="bilinear", align_corners=False
+                        ).clamp(0.0, 1.0)
+                    else:
+                        u1_full_c = u1_sl
+                    w_unc_c = (1.0 + float(aux_pass1_unc_boost) * u1_full_c) * vp_c
+                    w_den_c = w_unc_c.sum(dim=(-2, -1)).clamp_min(1.0)
+                    w_unc_den[n0:n1] = w_den_c
+                    bce_unc_map[n0:n1] = (bce_pix_c * w_unc_c).sum(dim=(-2, -1)) / w_den_c
+
+            # Final scalar reductions (strictly FP32, exact legacy formulas)
+            dice_nk = 1.0 - (2.0 * dice_inter + smooth_f) / (dice_denom + smooth_f)
+            if float(hard_frame_mine_alpha) > 0.0:
+                ce_f = ce_num_f / ce_den_f.clamp_min(1.0)
+                vm_f_sum = vm_w.sum(dim=1).clamp_min(1.0)
+                dice_f = (dice_nk * vm_w).sum(dim=1) / vm_f_sum
+                bce_f = (bce_map * vm_w).sum(dim=1) / vm_f_sum
+                loss_f = (
+                    float(ce_weight) * ce_f
+                    + float(dice_weight) * dice_f
+                    + float(bce_weight) * bce_f
+                )
+                valid_f_flt = (
+                    (valid_pix_count.squeeze(1) >= 1.0) & (vm.sum(dim=1) >= 0.5)
+                ).float()
+                n_valid_f = valid_f_flt.sum()
+                mean_loss = (loss_f * valid_f_flt).sum() / n_valid_f.clamp_min(1.0)
+                active_mining = (n_valid_f >= 1.5) & (mean_loss > 1e-8)
+                ratio = loss_f / mean_loss.clamp_min(1e-8)
+                w_raw = (1.0 + float(hard_frame_mine_alpha) * (ratio - 1.0)).clamp(0.5, 2.5)
+                w_frame = torch.where(active_mining, w_raw, torch.ones_like(w_raw)) * valid_f_flt
+            else:
+                w_frame = torch.ones((n_sup,), device=device, dtype=torch.float32)
+
+            ce_total_den = (ce_den_f * w_frame).sum().clamp_min(1.0)
+            loss_ce = (ce_num_f * w_frame).sum() / ce_total_den
+
+            vm_wf = vm_w * w_frame.unsqueeze(1)
+            vm_wf_denom = vm_wf.sum().clamp_min(1.0)
+            loss_dice = (dice_nk * vm_wf).sum() / vm_wf_denom
+            loss_bce = (bce_map * vm_wf).sum() / vm_wf_denom
+
+            vm_denom = vm.sum().clamp_min(1.0)
+            vm_w_denom = vm_w.sum().clamp_min(1.0)
+
+            if do_empty:
+                assert frame_empty is not None
+                is_empty_obj = active_obj_flat & (fg_pix_count < 0.5) & (valid_pix_count >= 1.0)
+                emp_w = is_empty_obj.float()
+                loss_empty = (frame_empty * emp_w).sum() / vm_denom
+            else:
+                emp_w = None
+                loss_empty = torch.zeros((), device=device, dtype=torch.float32)
+
+            if do_boundary:
+                assert bnd_pix_cnt is not None and obj_bnd_loss is not None
+                is_vis_bnd = is_vis_obj & (bnd_pix_cnt >= 1.0)
+                bnd_w = is_vis_bnd.float() * obj_w
+                loss_boundary = (obj_bnd_loss * bnd_w).sum() / vm_w_denom
+            else:
+                bnd_w = None
+                loss_boundary = torch.zeros((), device=device, dtype=torch.float32)
+
+            if do_unc:
+                assert bce_unc_map is not None
+                loss_unc_focus = (bce_unc_map * vm_w).sum() / vm_w_denom
+            else:
+                loss_unc_focus = torch.zeros((), device=device, dtype=torch.float32)
+
+        target_save = (
+            torch.where(
+                (target_flat >= 1) & (target_flat <= k),
+                target_flat,
+                torch.zeros_like(target_flat),
+            ).to(dtype=torch.uint8)
+            if k <= 250
+            else target_flat
+        )
+
+        ctx.save_for_backward(
+            raw_obj_logits,
+            raw_logits,
+            bt_indices,
+            target_save,
+            active_obj_flat,
+            ignore_pix,
+            valid_pix_count,
+            vm_w,
+            vm_wf,
+            w_frame,
+            ce_total_den,
+            vm_wf_denom,
+            vm_denom,
+            vm_w_denom,
+            ce_topk_idx,
+            dice_inter,
+            dice_denom,
+            emp_idx,
+            emp_w,
+            bnd_inter,
+            bnd_denom,
+            bnd_pix_cnt,
+            bnd_w,
+            u1_c,
+            w_unc_den,
+        )
+        ctx.has_raw_logits = has_raw_logits
+        ctx.use_topk = use_topk
+        ctx.tversky_beta = float(tversky_beta)
+        ctx.dice_smooth = smooth_f
+        ctx.do_empty = do_empty
+        ctx.empty_max_logit_margin = float(empty_max_logit_margin)
+        ctx.k_emp = k_emp
+        ctx.do_boundary = do_boundary
+        ctx.boundary_kernel = int(boundary_kernel)
+        ctx.do_unc = do_unc
+        ctx.aux_pass1_unc_boost = float(aux_pass1_unc_boost)
+        ctx.chunk_frames = step_n
+        ctx.mark_non_differentiable(gt_iou)
+        return loss_ce, loss_dice, loss_bce, loss_empty, loss_boundary, loss_unc_focus, gt_iou
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        g_ce: Optional[torch.Tensor],
+        g_dice: Optional[torch.Tensor],
+        g_bce: Optional[torch.Tensor],
+        g_empty: Optional[torch.Tensor],
+        g_boundary: Optional[torch.Tensor],
+        g_unc_focus: Optional[torch.Tensor],
+        _g_iou: Optional[torch.Tensor],
+    ) -> Tuple[Optional[torch.Tensor], ...]:
+        (
+            raw_obj_logits,
+            raw_logits,
+            bt_indices,
+            target_flat,
+            active_obj_flat,
+            ignore_pix,
+            valid_pix_count,
+            vm_w,
+            vm_wf,
+            w_frame,
+            ce_total_den,
+            vm_wf_denom,
+            vm_denom,
+            vm_w_denom,
+            ce_topk_idx,
+            dice_inter,
+            dice_denom,
+            emp_idx,
+            emp_w,
+            bnd_inter,
+            bnd_denom,
+            bnd_pix_cnt,
+            bnd_w,
+            u1_c,
+            w_unc_den,
+        ) = ctx.saved_tensors
+
+        needs_obj = bool(ctx.needs_input_grad[0])
+        needs_lg = bool(ctx.has_raw_logits and ctx.needs_input_grad[1])
+        need_lg_path = needs_lg or ((not ctx.has_raw_logits) and needs_obj)
+
+        n_none_tail = 27  # 29 total inputs minus (raw_obj_logits, raw_logits)
+        if not (needs_obj or needs_lg):
+            return (None, None) + (None,) * n_none_tail
+
+        b, t, k, h, w = raw_obj_logits.shape
+        bt = b * t
+        hw = h * w
+        n_sup = int(bt_indices.shape[0])
+        device = raw_obj_logits.device
+        step_n = int(ctx.chunk_frames)
+
+        # Allocate contiguous grad buffers so `.view(bt, ...)` is guaranteed zero-copy alias even
+        # when 5D input logits have non-mergeable `(B, T)` strides (e.g. `[T,B,K,H,W].transpose(0,1)`).
+        grad_obj: Optional[torch.Tensor] = (
+            torch.zeros(raw_obj_logits.shape, device=device, dtype=raw_obj_logits.dtype)
+            if needs_obj
+            else None
+        )
+        grad_lg: Optional[torch.Tensor] = (
+            torch.zeros(raw_logits.shape, device=device, dtype=raw_logits.dtype)
+            if (needs_lg and raw_logits is not None)
+            else None
+        )
+
+        do_ce_b = need_lg_path and (g_ce is not None)
+        do_dice_b = need_lg_path and (g_dice is not None)
+        do_bce_b = needs_obj and (g_bce is not None)
+        do_empty_b = needs_obj and ctx.do_empty and (g_empty is not None)
+        do_bnd_b = needs_obj and ctx.do_boundary and (g_boundary is not None)
+        do_unc_b = needs_obj and ctx.do_unc and (g_unc_focus is not None)
+
+        if not (do_ce_b or do_dice_b or do_bce_b or do_empty_b or do_bnd_b or do_unc_b):
+            return (grad_obj, grad_lg) + (None,) * n_none_tail
+
+        w_p = 2.0 * (1.0 - float(ctx.tversky_beta))
+        smooth_f = float(ctx.dice_smooth)
+        pad_b = int(ctx.boundary_kernel) // 2
+
+        obj_bt = raw_obj_logits.reshape(bt, k, h, w)
+        lg_bt = raw_logits.reshape(bt, k + 1, h, w) if raw_logits is not None else None
+        grad_obj_bt = grad_obj.view(bt, k, h, w) if grad_obj is not None else None
+        grad_lg_bt = grad_lg.view(bt, k + 1, h, w) if grad_lg is not None else None
+
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
+            g_ce_f = g_ce.float() if g_ce is not None else None
+            g_dice_f = g_dice.float() if g_dice is not None else None
+            g_bce_f = g_bce.float() if g_bce is not None else None
+            g_empty_f = g_empty.float() if g_empty is not None else None
+            g_bnd_f = g_boundary.float() if g_boundary is not None else None
+            g_unc_f = g_unc_focus.float() if g_unc_focus is not None else None
+
+            for n0 in range(0, n_sup, step_n):
+                n1 = min(n0 + step_n, n_sup)
+                cn = n1 - n0
+                idx_bt = bt_indices[n0:n1]
+                act_c = active_obj_flat[n0:n1]
+                act_4d = act_c.unsqueeze(-1).unsqueeze(-1)
+                ign_c = ignore_pix[n0:n1]
+                tb_c, tce_c, vp_c = _build_chunk_target_bin_and_ce(
+                    target_flat[n0:n1].long(), act_c, ign_c, k
+                )
+                obj_raw_c = obj_bt.index_select(0, idx_bt).float()
+
+                # --- Branch A: Softmax / Multi-Object Logits (CE + SoftDice) ---
+                d_lg_from_obj: Optional[torch.Tensor] = None
+                if do_ce_b or do_dice_b:
+                    if lg_bt is not None:
+                        lg_raw_c = lg_bt.index_select(0, idx_bt).float()
+                        lg_fg_sup_c = torch.where(
+                            act_4d, lg_raw_c[:, 1:], torch.full_like(lg_raw_c[:, 1:], NEG_INF_LOGIT)
+                        )
+                        lg_sup_c = torch.cat([lg_raw_c[:, :1], lg_fg_sup_c], dim=1)
+                    else:
+                        lg_fg_sup_c = torch.where(
+                            act_4d, obj_raw_c, torch.full_like(obj_raw_c, NEG_INF_LOGIT)
+                        )
+                        lg_sup_c = torch.cat([torch.zeros_like(obj_raw_c[:, :1]), lg_fg_sup_c], dim=1)
+
+                    lg_fin_c = torch.isfinite(lg_sup_c)
+                    lg_safe_c = torch.where(
+                        lg_fin_c, lg_sup_c, torch.full_like(lg_sup_c, NEG_INF_LOGIT)
+                    )
+                    probs_c = F.softmax(lg_safe_c, dim=1)  # [cn, K+1, H, W] FP32
+                    d_lg_safe = torch.zeros_like(probs_c)
+
+                    if do_ce_b:
+                        assert g_ce_f is not None
+                        valid_ce_flat = (tce_c != 255).reshape(cn, hw).float()
+                        if ctx.use_topk:
+                            assert ce_topk_idx is not None
+                            ti = ce_topk_idx[n0:n1].long()
+                            v_sel = torch.gather(valid_ce_flat, 1, ti)
+                            w_ce = torch.zeros((cn, hw), device=device, dtype=torch.float32)
+                            w_ce.scatter_add_(1, ti, v_sel)
+                        else:
+                            w_ce = valid_ce_flat
+                        s_ce = g_ce_f * (w_frame[n0:n1] / ce_total_den)
+                        w_ce = (w_ce * s_ce.unsqueeze(1)).reshape(cn, 1, h, w)
+                        d_ce = probs_c * w_ce
+                        d_ce.scatter_add_(1, tce_c.clamp(0, k).unsqueeze(1), -w_ce)
+                        d_lg_safe.add_(d_ce)
+
+                    if do_dice_b:
+                        assert g_dice_f is not None
+                        s_dice = g_dice_f * (vm_wf[n0:n1] / vm_wf_denom)  # [cn, K]
+                        inter_c = dice_inter[n0:n1]
+                        denom_s = dice_denom[n0:n1] + smooth_f
+                        a_y = (-2.0 * s_dice / denom_s).unsqueeze(-1).unsqueeze(-1)
+                        a_p = (s_dice * w_p * (2.0 * inter_c + smooth_f) / (denom_s * denom_s)).unsqueeze(-1).unsqueeze(-1)
+                        g_p_fg = vp_c * (a_y * tb_c + a_p)  # [cn, K, H, W]
+                        probs_fg = probs_c[:, 1:]
+                        dot = (probs_fg * g_p_fg).sum(dim=1, keepdim=True)
+                        d_lg_safe[:, 0:1].addcmul_(probs_c[:, 0:1], dot, value=-1.0)
+                        d_lg_safe[:, 1:].add_(probs_fg * (g_p_fg - dot))
+
+                    lg_grad_mask = torch.cat([lg_fin_c[:, :1], act_4d & lg_fin_c[:, 1:]], dim=1)
+                    d_lg_raw = torch.where(lg_grad_mask, d_lg_safe, torch.zeros_like(d_lg_safe))
+                    if grad_lg_bt is not None:
+                        grad_lg_bt.index_copy_(0, idx_bt, d_lg_raw.to(dtype=grad_lg_bt.dtype))
+                    elif not ctx.has_raw_logits:
+                        d_lg_from_obj = d_lg_raw[:, 1:]
+
+                # --- Branch B: Binary Object Logits (BCE + Empty + Boundary + Pass1 Unc) ---
+                if needs_obj:
+                    assert grad_obj_bt is not None
+                    d_obj_safe = torch.zeros(obj_raw_c.shape, device=device, dtype=torch.float32)
+                    obj_safe_c = obj_raw_c.clamp(-30.0, 30.0)
+                    need_psig = do_bce_b or do_bnd_b or do_unc_b
+                    p_sig_c = torch.sigmoid(obj_safe_c) if need_psig else None
+
+                    if do_bce_b:
+                        assert g_bce_f is not None and p_sig_c is not None
+                        s_bce = (
+                            g_bce_f
+                            * (vm_wf[n0:n1] / vm_wf_denom)
+                            / valid_pix_count[n0:n1].clamp_min(1.0)
+                        ).unsqueeze(-1).unsqueeze(-1)
+                        d_obj_safe.add_((p_sig_c - tb_c) * vp_c * s_bce)
+
+                    if do_unc_b:
+                        assert g_unc_f is not None and p_sig_c is not None and u1_c is not None and w_unc_den is not None
+                        u1_sl = u1_c[n0:n1]
+                        if (u1_sl.shape[-2], u1_sl.shape[-1]) != (h, w):
+                            u1_full_c = F.interpolate(
+                                u1_sl, size=(h, w), mode="bilinear", align_corners=False
+                            ).clamp(0.0, 1.0)
+                        else:
+                            u1_full_c = u1_sl
+                        w_unc_c = (1.0 + float(ctx.aux_pass1_unc_boost) * u1_full_c) * vp_c
+                        s_unc = (
+                            g_unc_f * (vm_w[n0:n1] / vm_w_denom) / w_unc_den[n0:n1]
+                        ).unsqueeze(-1).unsqueeze(-1)
+                        d_obj_safe.add_((p_sig_c - tb_c) * w_unc_c * s_unc)
+
+                    if do_bnd_b:
+                        assert (
+                            g_bnd_f is not None
+                            and p_sig_c is not None
+                            and bnd_inter is not None
+                            and bnd_denom is not None
+                            and bnd_pix_cnt is not None
+                            and bnd_w is not None
+                        )
+                        tb_4d = tb_c.reshape(cn * k, 1, h, w)
+                        dil = F.max_pool2d(tb_4d, kernel_size=int(ctx.boundary_kernel), stride=1, padding=pad_b)
+                        ero = -F.max_pool2d(-tb_4d, kernel_size=int(ctx.boundary_kernel), stride=1, padding=pad_b)
+                        band_v = (dil - ero).clamp(0.0, 1.0).reshape(cn, k, h, w) * vp_c
+                        s_bnd = 0.5 * g_bnd_f * (bnd_w[n0:n1] / vm_w_denom)  # [cn, K]
+                        s_bnd_bce = (s_bnd / bnd_pix_cnt[n0:n1].clamp_min(1.0)).unsqueeze(-1).unsqueeze(-1)
+                        d_obj_safe.add_((p_sig_c - tb_c) * band_v * s_bnd_bce)
+                        ib_c = bnd_inter[n0:n1]
+                        db_s = bnd_denom[n0:n1] + 1.0
+                        ab_y = (-2.0 * s_bnd / db_s).unsqueeze(-1).unsqueeze(-1)
+                        ab_p = (s_bnd * (2.0 * ib_c + 1.0) / (db_s * db_s)).unsqueeze(-1).unsqueeze(-1)
+                        d_p_sig = band_v * (ab_y * tb_c + ab_p)
+                        d_obj_safe.add_(d_p_sig * p_sig_c * (1.0 - p_sig_c))
+
+                    if do_empty_b:
+                        assert g_empty_f is not None and emp_idx is not None and emp_w is not None
+                        ei = emp_idx[n0:n1].long()  # [cn, K, k_emp]
+                        top_z = obj_safe_c.reshape(cn, k, hw).gather(2, ei)
+                        v_sel_e = (~ign_c).reshape(cn, 1, hw).expand(cn, k, hw).gather(2, ei).float()
+                        k_eff_c = valid_pix_count[n0:n1].clamp(min=1.0, max=float(ctx.k_emp))
+                        s_emp = (g_empty_f * (emp_w[n0:n1] / vm_denom) / k_eff_c).unsqueeze(-1)
+                        g_top = torch.sigmoid(top_z + float(ctx.empty_max_logit_margin)) * v_sel_e * s_emp
+                        d_obj_safe.view(cn, k, hw).scatter_add_(2, ei, g_top)
+
+                    # Exact PyTorch clamp(-30, 30) backward boundary: strict (-30 < x < 30)
+                    in_clamp = (obj_raw_c > -30.0) & (obj_raw_c < 30.0)
+                    d_obj_raw = torch.where(in_clamp, d_obj_safe, torch.zeros_like(d_obj_safe))
+                    if d_lg_from_obj is not None:
+                        d_obj_raw = d_obj_raw + d_lg_from_obj
+                    grad_obj_bt.index_copy_(0, idx_bt, d_obj_raw.to(dtype=grad_obj_bt.dtype))
+
+        return (grad_obj, grad_lg) + (None,) * n_none_tail
+
+
 class HardVOSLoss(nn.Module):
     """Hard GT multi-object VOS loss (Bootstrapped CE + Soft Dice + Binary BCE + Aux 1/8).
 
@@ -399,6 +1231,7 @@ class HardVOSLoss(nn.Module):
         multimask_iou_beta: float = 0.1,
         hard_frame_mine_alpha: float = 0.0,
         tversky_beta: float = 0.5,
+        chunk_frames: Optional[int] = None,
     ) -> None:
         super().__init__()
         if float(empty_max_logit_weight) < 0.0:
@@ -495,8 +1328,11 @@ class HardVOSLoss(nn.Module):
         self.multimask_iou_beta = float(multimask_iou_beta)
         self.hard_frame_mine_alpha = float(hard_frame_mine_alpha)
         self.tversky_beta = float(tversky_beta)
+        self.chunk_frames = chunk_frames
 
-        self.ce_loss = BootstrappedCrossEntropyLoss(top_p=bootstrapped_top_p)
+        self.ce_loss = BootstrappedCrossEntropyLoss(
+            top_p=bootstrapped_top_p, chunk_frames=chunk_frames
+        )
         self.dice_loss = SoftDiceLoss(smooth=1.0, tversky_beta=self.tversky_beta)
 
     def current_top_p(self, step: int = 0, progress: Optional[float] = None) -> float:
@@ -510,6 +1346,481 @@ class HardVOSLoss(nn.Module):
         frac = max(0.0, min(1.0, float(step) / float(self.warmup_steps)))
         return 1.0 - frac * (1.0 - self.bootstrapped_top_p)
 
+    def _forward_chunked(
+        self,
+        outputs: Mapping[str, torch.Tensor],
+        target_masks: torch.Tensor,
+        has_prompt: torch.Tensor,
+        valid_objects: Optional[torch.Tensor],
+        step: int,
+        progress: Optional[float],
+        seen_before: Optional[torch.Tensor],
+        chunk_frames: int,
+    ) -> Dict[str, torch.Tensor]:
+        raw_obj = outputs["obj_logits"]  # [B, T, K, H, W] (kept in original dtype; zero upfront FP32 copy!)
+        b, t, k, h, w = raw_obj.shape
+        device = raw_obj.device
+
+        seen_obj, _sup_obj, bt_mask, active_obj_flat, target_flat, _raw_bin, ignore_pix = (
+            _compute_supervision_masks(
+                target_masks=target_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                b=b,
+                t=t,
+                k=k,
+                h=h,
+                w=w,
+                device=device,
+                seen_before=seen_before,
+                need_raw_bin=False,
+            )
+        )
+
+        raw_logits: Optional[torch.Tensor] = outputs.get("logits")
+        kp1 = k + 1
+        top_p = self.current_top_p(step=step, progress=progress)
+
+        n_sup = int(active_obj_flat.shape[0])
+        if n_sup == 0 or k == 0:
+            zero = raw_obj.float().sum() * 0.0
+            if raw_logits is not None and raw_logits.requires_grad:
+                zero = zero + raw_logits.float().sum() * 0.0
+            aux8 = outputs.get("aux_logits_8")
+            if aux8 is not None and aux8.requires_grad:
+                zero = zero + aux8.float().sum() * 0.0
+            for opt_k in _OPTIONAL_HEAD_KEYS:
+                opt_v = outputs.get(opt_k)
+                if opt_v is not None and opt_v.requires_grad:
+                    zero = zero + opt_v.float().sum() * 0.0
+            return {
+                "loss": zero,
+                "loss_ce": zero.detach(),
+                "loss_dice": zero.detach(),
+                "loss_bce": zero.detach(),
+                "loss_aux": zero.detach(),
+                "loss_empty": zero.detach(),
+                "loss_boundary": zero.detach(),
+                "loss_aux_pass1": zero.detach(),
+                "loss_unc": zero.detach(),
+                "loss_iou": zero.detach(),
+                "loss_occ": zero.detach(),
+                "loss_dist": zero.detach(),
+                "loss_multimask": zero.detach(),
+                "loss_multimask_iou": zero.detach(),
+                "top_p": torch.tensor(top_p, device=device),
+            }
+
+        bt_indices = bt_mask.nonzero(as_tuple=False).squeeze(1)
+
+        # Collect any low-res auxiliary/head target sizes so we compute all GT stats + downsamples
+        # in one chunked pass without EVER allocating full-res [N_sup, K, H, W] FP32 `target_bin`!
+        aux_logits_raw = outputs.get("aux_logits_8") if self.aux_weight > 0.0 else None
+        nearest_hw: Optional[Tuple[int, int]] = None
+        if aux_logits_raw is not None:
+            nearest_hw = (int(aux_logits_raw.shape[-2]), int(aux_logits_raw.shape[-1]))
+
+        tiny_safe_hws: list[Tuple[int, int]] = []
+        p1_key: Optional[str] = None
+        p1_raw: Optional[torch.Tensor] = None
+        unc_raw: Optional[torch.Tensor] = None
+        if self.aux_pass1_weight > 0.0:
+            p1_key, p1_raw = _extract_pass1_logits(outputs)
+            if p1_raw is not None:
+                hc, wc = int(p1_raw.shape[-2]), int(p1_raw.shape[-1])
+                tiny_safe_hws.append((hc, wc))
+                unc_raw = outputs.get("unc_logits")
+                if unc_raw is not None:
+                    hu, wu = int(unc_raw.shape[-2]), int(unc_raw.shape[-1])
+                    if (hu, wu) != (hc, wc):
+                        tiny_safe_hws.append((hu, wu))
+
+        disc_raw: Optional[torch.Tensor] = None
+        disc_used_opt = False
+        if self.distractor_margin_weight > 0.0:
+            disc_raw = outputs.get("disc_s16_feats")
+            if disc_raw is not None:
+                disc_used_opt = True
+            else:
+                disc_raw = outputs.get("feat_16")
+            if disc_raw is not None:
+                if disc_raw.ndim != 5 or disc_raw.shape[:2] != (b, t):
+                    raise ValueError(
+                        f"Expected 5D [B, T, D, H16, W16] disc_s16_feats/feat_16 matching {(b, t)}, "
+                        f"got {tuple(disc_raw.shape)}"
+                    )
+                tiny_safe_hws.append((int(disc_raw.shape[-2]), int(disc_raw.shape[-1])))
+
+        mm_logits_raw: Optional[torch.Tensor] = None
+        if self.multimask_oracle_weight > 0.0:
+            mm_logits_raw = outputs.get("multimask_logits")
+            if mm_logits_raw is not None:
+                if (
+                    mm_logits_raw.ndim != 6
+                    or mm_logits_raw.shape[:3] != (b, t, k)
+                    or mm_logits_raw.shape[3] < 1
+                ):
+                    raise ValueError(
+                        f"Expected 6D multimask_logits [B, T, K, M>=1, Hm, Wm] matching {(b, t, k)}, "
+                        f"got {tuple(mm_logits_raw.shape)}"
+                    )
+                tiny_safe_hws.append((int(mm_logits_raw.shape[-2]), int(mm_logits_raw.shape[-1])))
+
+        valid_pix_count, fg_pix_count, nearest_bufs, tiny_bufs = _compute_gt_stats_and_downsamples(
+            target_flat=target_flat,
+            active_obj_flat=active_obj_flat,
+            ignore_pix=ignore_pix,
+            k=k,
+            chunk_frames=chunk_frames,
+            nearest_hw=nearest_hw,
+            tiny_safe_hws=tiny_safe_hws,
+        )
+
+        has_valid_pix = valid_pix_count >= 1.0  # [N_sup, 1]
+        active_obj_valid = active_obj_flat & has_valid_pix  # [N_sup, K]
+        vm = active_obj_valid.float()
+        is_vis_obj = active_obj_valid & (fg_pix_count >= 0.5)
+        if self.tiny_obj_loss_boost > 1.0:
+            area_frac = fg_pix_count / valid_pix_count.clamp_min(1.0)
+            raw_boost = torch.sqrt(self.tiny_obj_area_thresh / area_frac.clamp_min(1e-6))
+            boost = raw_boost.clamp(min=1.0, max=self.tiny_obj_loss_boost)
+            obj_w = torch.where(is_vis_obj, boost, torch.ones_like(boost))
+            vm_w = vm * obj_w
+            dice_valid_mask: torch.Tensor = vm_w
+        else:
+            obj_w = torch.ones_like(vm)
+            vm_w = vm
+            dice_valid_mask = active_obj_valid
+
+        fg_sup_mask = active_obj_flat.unsqueeze(-1).unsqueeze(-1)
+        used_opt_keys: set[str] = set()
+        zero_scalar = torch.zeros((), device=device, dtype=torch.float32)
+
+        # Compute Pass-1 coarse + optional detached u1_c BEFORE full-res core so `loss_unc_focus`
+        # folds directly into the single chunked full-res pass with 0 full-res `bce_pix`/`w_unc_pix`!
+        loss_p1_coarse = zero_scalar
+        loss_unc = zero_scalar
+        u1_c: Optional[torch.Tensor] = None
+        if self.aux_pass1_weight > 0.0 and p1_raw is not None:
+            if p1_key is not None and p1_key in _OPTIONAL_HEAD_KEYS:
+                used_opt_keys.add(p1_key)
+            p1 = p1_raw.float()
+            _, _, p1_c, hc, wc = p1.shape
+            if p1_c == k:
+                p1_mc = soft_aggregate_logits(p1, valid_objects=valid_objects, seen_objects=seen_obj)
+            elif p1_c == kp1:
+                p1_mc = p1
+            else:
+                raise ValueError(
+                    f"Expected {p1_key} channel dim {k} or {kp1}, got shape={tuple(p1.shape)}"
+                )
+            p1_flat = p1_mc.reshape(b * t, kp1, hc, wc).index_select(0, bt_indices)
+            p1_fg_sup = torch.where(
+                fg_sup_mask,
+                p1_flat[:, 1:],
+                torch.full_like(p1_flat[:, 1:], NEG_INF_LOGIT),
+            )
+            p1_sup = torch.cat([p1_flat[:, :1], p1_fg_sup], dim=1)
+            p1_safe = torch.where(
+                torch.isfinite(p1_sup),
+                p1_sup,
+                torch.full_like(p1_sup, NEG_INF_LOGIT),
+            )
+            target_ce_c, y_bin_c, vp_c = tiny_bufs[(hc, wc)]
+            p1_ce = self.ce_loss(p1_safe, target_ce_c, top_p=top_p)
+            p1_dice = self.dice_loss(
+                F.softmax(p1_safe, dim=1)[:, 1:],
+                y_bin_c,
+                valid_mask=dice_valid_mask,
+                valid_pixels=vp_c,
+            )
+            loss_p1_coarse = 0.5 * (p1_ce + p1_dice)
+
+            if self.aux_pass1_unc_boost > 0.0:
+                with torch.no_grad():
+                    p1_probs = F.softmax(p1_safe.detach(), dim=1)
+                    if kp1 >= 2:
+                        top2 = torch.topk(p1_probs, k=2, dim=1, sorted=True).values
+                        u1_c = (1.0 - (top2[:, 0:1] - top2[:, 1:2]).abs()).clamp(0.0, 1.0)
+                    else:
+                        u1_c = torch.zeros((n_sup, 1, hc, wc), dtype=torch.float32, device=device)
+
+            if unc_raw is not None:
+                used_opt_keys.add("unc_logits")
+                unc_f = unc_raw.float()
+                _, _, unc_c, hu, wu = unc_f.shape
+                unc_flat = unc_f.reshape(b * t, unc_c, hu, wu).index_select(0, bt_indices).clamp(-30.0, 30.0)
+                with torch.no_grad():
+                    if (hc, wc) != (hu, wu):
+                        p1_u = F.interpolate(
+                            p1_safe.detach(), size=(hu, wu), mode="bilinear", align_corners=False
+                        )
+                        tce_u, ybin_u, vp_u = tiny_bufs[(hu, wu)]
+                    else:
+                        p1_u = p1_safe.detach()
+                        tce_u, ybin_u, vp_u = target_ce_c, y_bin_c, vp_c
+                    if unc_c == 1:
+                        p1_pred_u = p1_u.argmax(dim=1)
+                        err_tgt = ((p1_pred_u != tce_u) & vp_u[:, 0]).float().unsqueeze(1)
+                        fg_u = ((tce_u > 0) & vp_u[:, 0]).float().unsqueeze(1)
+                        dil_u = F.max_pool2d(fg_u, kernel_size=3, stride=1, padding=1)
+                        ero_u = -F.max_pool2d(-fg_u, kernel_size=3, stride=1, padding=1)
+                        w_u = (1.0 + 2.0 * (dil_u - ero_u).clamp(0.0, 1.0)) * vp_u.float()
+                        vis_gate = is_vis_obj.any(dim=1).float().view(-1, 1)
+                        u_denom = has_valid_pix.float().sum().clamp_min(1.0)
+                    elif unc_c == k:
+                        err_tgt = (((p1_u[:, 1:] > 0.0).float() != ybin_u) & vp_u).float()
+                        yb_flat = ybin_u.reshape(n_sup * k, 1, hu, wu)
+                        dil_u = F.max_pool2d(yb_flat, kernel_size=3, stride=1, padding=1)
+                        ero_u = -F.max_pool2d(-yb_flat, kernel_size=3, stride=1, padding=1)
+                        w_u = (1.0 + 2.0 * (dil_u - ero_u).clamp(0.0, 1.0).reshape(n_sup, k, hu, wu)) * vp_u.float()
+                        vis_gate = is_vis_obj.float()
+                        u_denom = vm.sum().clamp_min(1.0)
+                    else:
+                        raise ValueError(
+                            f"Expected unc_logits channel dim 1 or {k}, got shape={tuple(unc_f.shape)}"
+                        )
+                bce_u = F.binary_cross_entropy_with_logits(unc_flat, err_tgt, reduction="none")
+                pt_u = torch.exp(-bce_u)
+                alpha_u = torch.where(err_tgt > 0.5, torch.full_like(bce_u, 0.75), torch.full_like(bce_u, 0.25))
+                focal_u = alpha_u * ((1.0 - pt_u) ** 2.0) * bce_u
+                frame_u = (focal_u * w_u).sum(dim=(-2, -1)) / w_u.sum(dim=(-2, -1)).clamp_min(1.0)
+                loss_unc = (frame_u * vis_gate).sum() / u_denom
+
+        # Unified chunked full-res (H, W) loss core (CE + SoftDice + BCE + Empty + Boundary + Pass1Unc)
+        pred_iou_raw = outputs.get("pred_iou") if self.iou_head_weight > 0.0 else None
+        compute_gt_iou = pred_iou_raw is not None
+        loss_ce, loss_dice, loss_bce, loss_empty, loss_boundary, loss_unc_focus, gt_iou = (
+            _ChunkedHardVOSFullResFn.apply(
+                raw_obj,
+                raw_logits,
+                bt_indices,
+                target_flat,
+                active_obj_flat,
+                ignore_pix,
+                valid_pix_count,
+                fg_pix_count,
+                vm,
+                vm_w,
+                obj_w,
+                is_vis_obj,
+                u1_c,
+                self.ce_weight,
+                self.dice_weight,
+                self.bce_weight,
+                top_p,
+                self.ce_loss.min_pixels,
+                self.tversky_beta,
+                self.dice_loss.smooth,
+                self.hard_frame_mine_alpha,
+                self.empty_max_logit_weight,
+                self.empty_max_logit_margin,
+                self.empty_topk_pixels,
+                self.boundary_loss_weight,
+                self.boundary_kernel,
+                self.aux_pass1_unc_boost,
+                chunk_frames,
+                compute_gt_iou,
+            )
+        )
+
+        # Combine Pass-1 coarse + unc_focus + unc_logits identically to legacy lines 824-879
+        if self.aux_pass1_weight > 0.0 and p1_raw is not None:
+            if self.aux_pass1_unc_boost > 0.0:
+                loss_aux_pass1 = 0.5 * loss_p1_coarse + 0.5 * loss_unc_focus
+            else:
+                loss_aux_pass1 = loss_p1_coarse
+            if unc_raw is not None:
+                loss_aux_pass1 = loss_aux_pass1 + 0.25 * loss_unc
+        else:
+            loss_aux_pass1 = zero_scalar
+
+        # 4. Auxiliary 1/8 supervision
+        loss_aux = zero_scalar
+        if aux_logits_raw is not None and nearest_bufs is not None:
+            aux_logits = aux_logits_raw.float()
+            _, _, aux_c, h8, w8 = aux_logits.shape
+            if aux_c == k:
+                aux_logits = soft_aggregate_logits(aux_logits, valid_objects=valid_objects, seen_objects=seen_obj)
+            aux_flat = aux_logits.reshape(b * t, kp1, h8, w8).index_select(0, bt_indices)
+            target_ce_8, target_bin_8, valid_pix_8 = nearest_bufs
+            aux_fg_sup = torch.where(
+                fg_sup_mask,
+                aux_flat[:, 1:],
+                torch.full_like(aux_flat[:, 1:], NEG_INF_LOGIT),
+            )
+            aux_sup = torch.cat([aux_flat[:, :1], aux_fg_sup], dim=1)
+            aux_safe = torch.where(
+                torch.isfinite(aux_sup),
+                aux_sup,
+                torch.full_like(aux_sup, NEG_INF_LOGIT),
+            )
+            aux_ce = self.ce_loss(aux_safe, target_ce_8, top_p=top_p)
+            aux_dice = self.dice_loss(
+                F.softmax(aux_safe, dim=1)[:, 1:],
+                target_bin_8,
+                valid_mask=dice_valid_mask,
+                valid_pixels=valid_pix_8,
+            )
+            loss_aux = 0.5 * (aux_ce + aux_dice)
+
+        # 4c. Mask-Quality IoU Head Supervision (`gt_iou` already computed inside chunked full-res forward!)
+        loss_iou = zero_scalar
+        if pred_iou_raw is not None:
+            if tuple(pred_iou_raw.shape) != (b, t, k):
+                raise ValueError(
+                    f"Expected pred_iou shape {(b, t, k)}, got {tuple(pred_iou_raw.shape)}"
+                )
+            used_opt_keys.add("pred_iou")
+            pred_iou_flat = pred_iou_raw.float().reshape(b * t, k).index_select(0, bt_indices).clamp(0.0, 1.0)
+            iou_valid = vm * is_vis_obj.float()
+            iou_err = F.smooth_l1_loss(
+                pred_iou_flat, gt_iou, beta=self.iou_head_beta, reduction="none"
+            )
+            loss_iou = (iou_err * iou_valid).sum() / iou_valid.sum().clamp_min(1.0)
+
+        # 4d. Occlusion-Presence Head Supervision
+        loss_occ = zero_scalar
+        if self.occ_head_weight > 0.0:
+            pred_occ_raw = outputs.get("pred_occ")
+            if pred_occ_raw is not None:
+                if tuple(pred_occ_raw.shape) != (b, t, k):
+                    raise ValueError(
+                        f"Expected pred_occ shape {(b, t, k)}, got {tuple(pred_occ_raw.shape)}"
+                    )
+                used_opt_keys.add("pred_occ")
+                pred_occ_flat = pred_occ_raw.float().reshape(b * t, k).index_select(0, bt_indices).clamp(-30.0, 30.0)
+                vis_tgt = is_vis_obj.float()
+                occ_valid = vm * (valid_pix_count >= 1.0).float()
+                bce_occ = F.binary_cross_entropy_with_logits(pred_occ_flat, vis_tgt, reduction="none")
+                if self.occ_head_focal_gamma > 0.0:
+                    pt_occ = torch.exp(-bce_occ)
+                    focal_occ = ((1.0 - pt_occ) ** self.occ_head_focal_gamma) * bce_occ
+                else:
+                    focal_occ = bce_occ
+                loss_occ = (focal_occ * occ_valid).sum() / occ_valid.sum().clamp_min(1.0)
+
+        # 4e. Hard-Distractor Cosine Margin Loss
+        loss_dist = zero_scalar
+        if disc_raw is not None:
+            if disc_used_opt:
+                used_opt_keys.add("disc_s16_feats")
+            _, _, d_ch, h16, w16 = disc_raw.shape
+            f_raw_f = disc_raw.float()
+            f_norm = f_raw_f / (f_raw_f.pow(2).sum(dim=2, keepdim=True) + 1e-8).sqrt()
+            f_sup = f_norm.reshape(b * t, d_ch, h16, w16).index_select(0, bt_indices)
+            l_pix = h16 * w16
+            _, y_bin_16, vp_16 = tiny_bufs[(h16, w16)]
+            f_flat = f_sup.reshape(n_sup, d_ch, l_pix)
+            fg_m = y_bin_16.reshape(n_sup, k, l_pix)
+            vp_m = vp_16.reshape(n_sup, 1, l_pix).float()
+            bg_m = ((1.0 - fg_m) * vp_m) > 0.5
+            fg_cnt = fg_m.sum(dim=-1, keepdim=True)
+            with torch.amp.autocast(device_type=f_flat.device.type, enabled=False):
+                proto_raw = torch.bmm(fg_m.float(), f_flat.transpose(1, 2)) / fg_cnt.clamp_min(1.0)
+                proto_fg = proto_raw / (proto_raw.pow(2).sum(dim=-1, keepdim=True) + 1e-8).sqrt()
+                sim = torch.bmm(proto_fg, f_flat)
+            pos_sim = (sim * fg_m).sum(dim=-1) / fg_cnt.squeeze(-1).clamp_min(1.0)
+            q_neg = min(self.distractor_topk, l_pix)
+            neg_masked = torch.where(bg_m, sim, torch.full_like(sim, -2.0))
+            top_neg = torch.topk(neg_masked, k=q_neg, dim=-1, sorted=False).values
+            valid_neg = (top_neg > -1.5).float()
+            per_neg_viol = (
+                F.relu(top_neg - pos_sim.unsqueeze(-1) + self.distractor_margin) * valid_neg
+            )
+            margin_viol = per_neg_viol.sum(dim=-1) / valid_neg.sum(dim=-1).clamp_min(1.0)
+            has_fg_16 = (fg_cnt.squeeze(-1) >= 0.5).float()
+            has_bg_16 = bg_m.any(dim=-1).float()
+            dist_valid = vm * is_vis_obj.float() * has_fg_16 * has_bg_16
+            loss_dist = (margin_viol * dist_valid).sum() / dist_valid.sum().clamp_min(1.0)
+
+        # 4f. SAM-2.1 Multi-Mask Oracle Loss
+        loss_multimask = zero_scalar
+        loss_mm_iou = zero_scalar
+        if mm_logits_raw is not None:
+            used_opt_keys.add("multimask_logits")
+            _, _, _, m_cnt, hm, wm = mm_logits_raw.shape
+            mm_flat = mm_logits_raw.float().reshape(b * t, k, m_cnt, hm, wm).index_select(0, bt_indices).clamp(-30.0, 30.0)
+            _, y_bin_m, vp_m = tiny_bufs[(hm, wm)]
+            vp_m_f = vp_m.float().unsqueeze(2)
+            y_m = y_bin_m.unsqueeze(2)
+            bce_m = F.binary_cross_entropy_with_logits(
+                mm_flat, y_m.expand_as(mm_flat), reduction="none"
+            )
+            bce_per = (bce_m * vp_m_f).sum(dim=(-2, -1)) / vp_m_f.sum(dim=(-2, -1)).clamp_min(1.0)
+            prob_m = torch.sigmoid(mm_flat) * vp_m_f
+            y_mv = y_m * vp_m_f
+            inter_soft = (prob_m * y_mv).sum(dim=(-2, -1))
+            denom_soft = prob_m.sum(dim=(-2, -1)) + y_mv.sum(dim=(-2, -1))
+            dice_per = 1.0 - (2.0 * inter_soft + 1.0) / (denom_soft + 1.0)
+            mask_loss_m = 0.5 * bce_per + 0.5 * dice_per
+            has_vp_m = (vp_m_f.squeeze(2).sum(dim=(-2, -1)) >= 1.0).float()
+            vis_f = is_vis_obj.float()
+            mm_valid = vm * has_vp_m
+            wta_loss = mask_loss_m.min(dim=-1).values
+            empty_loss = mask_loss_m.mean(dim=-1)
+            per_slot_mm = vis_f * wta_loss + (1.0 - vis_f) * empty_loss
+            loss_mm_mask = (per_slot_mm * mm_valid).sum() / mm_valid.sum().clamp_min(1.0)
+
+            mm_iou_raw = outputs.get("multimask_iou")
+            if mm_iou_raw is not None and self.multimask_iou_weight > 0.0:
+                if tuple(mm_iou_raw.shape) != (b, t, k, m_cnt):
+                    raise ValueError(
+                        f"Expected multimask_iou shape {(b, t, k, m_cnt)}, got {tuple(mm_iou_raw.shape)}"
+                    )
+                used_opt_keys.add("multimask_iou")
+                mm_iou_flat = mm_iou_raw.float().reshape(b * t, k, m_cnt).index_select(0, bt_indices).clamp(0.0, 1.0)
+                with torch.no_grad():
+                    pred_bin_m = (mm_flat.detach() > 0.0).float() * vp_m_f
+                    inter_m = (pred_bin_m * y_mv).sum(dim=(-2, -1))
+                    union_m = (pred_bin_m + y_mv - pred_bin_m * y_mv).sum(dim=(-2, -1)).clamp_min(1.0)
+                    gt_mm_iou = (inter_m / union_m).clamp(0.0, 1.0)
+                mm_iou_valid = (vm * vis_f * has_vp_m).unsqueeze(-1)
+                mm_iou_err = F.smooth_l1_loss(
+                    mm_iou_flat, gt_mm_iou, beta=self.multimask_iou_beta, reduction="none"
+                )
+                loss_mm_iou = (mm_iou_err * mm_iou_valid).sum() / (
+                    mm_iou_valid.sum() * float(m_cnt)
+                ).clamp_min(1.0)
+
+            loss_multimask = loss_mm_mask + self.multimask_iou_weight * loss_mm_iou
+
+        total = (
+            self.ce_weight * loss_ce
+            + self.dice_weight * loss_dice
+            + self.bce_weight * loss_bce
+            + self.aux_weight * loss_aux
+            + self.empty_max_logit_weight * loss_empty
+            + self.boundary_loss_weight * loss_boundary
+            + self.aux_pass1_weight * loss_aux_pass1
+            + self.iou_head_weight * loss_iou
+            + self.occ_head_weight * loss_occ
+            + self.distractor_margin_weight * loss_dist
+            + self.multimask_oracle_weight * loss_multimask
+        )
+        for opt_k in _OPTIONAL_HEAD_KEYS:
+            if opt_k not in used_opt_keys:
+                opt_v = outputs.get(opt_k)
+                if opt_v is not None and opt_v.requires_grad:
+                    total = total + opt_v.float().sum() * 0.0
+        return {
+            "loss": total,
+            "loss_ce": loss_ce.detach(),
+            "loss_dice": loss_dice.detach(),
+            "loss_bce": loss_bce.detach(),
+            "loss_aux": loss_aux.detach(),
+            "loss_empty": loss_empty.detach(),
+            "loss_boundary": loss_boundary.detach(),
+            "loss_aux_pass1": loss_aux_pass1.detach(),
+            "loss_unc": loss_unc.detach(),
+            "loss_iou": loss_iou.detach(),
+            "loss_occ": loss_occ.detach(),
+            "loss_dist": loss_dist.detach(),
+            "loss_multimask": loss_multimask.detach(),
+            "loss_multimask_iou": loss_mm_iou.detach(),
+            "top_p": torch.tensor(top_p, device=device),
+        }
+
     def forward(
         self,
         outputs: Mapping[str, torch.Tensor],
@@ -520,6 +1831,25 @@ class HardVOSLoss(nn.Module):
         progress: Optional[float] = None,
         seen_before: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
+        cf = _resolve_loss_chunk_frames(self.chunk_frames)
+        raw_obj_check = outputs["obj_logits"]
+        raw_lg_check = outputs.get("logits")
+        if (
+            cf > 0
+            and raw_obj_check.ndim == 5
+            and (raw_lg_check is None or (raw_lg_check.ndim == 5 and raw_lg_check.shape[2] == raw_obj_check.shape[2] + 1))
+        ):
+            return self._forward_chunked(
+                outputs=outputs,
+                target_masks=target_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                step=step,
+                progress=progress,
+                seen_before=seen_before,
+                chunk_frames=cf,
+            )
+
         obj_logits = outputs["obj_logits"].float()  # [B, T, K, H, W]
         b, t, k, h, w = obj_logits.shape
         device = obj_logits.device
@@ -1362,6 +2692,315 @@ class MultiScaleFeatureKDLoss(nn.Module):
         }
 
 
+class _ChunkedMaskLogitKDFn(torch.autograd.Function):
+    """Wave-26 Memory-Optimal Analytical Chunked MaskLogitKDLoss in strict FP32.
+
+    Eliminates all simultaneous `[N_sup, K/K+1, H, W]` FP32 student/teacher/KL/log_softmax
+    autograd activations (`-1.3..2.5 GiB` per call at `384p..512p B=4`) with `< 1e-6` fwd+bwd parity.
+    """
+
+    @staticmethod
+    def _boundary_edge_chunk(teacher_probs: torch.Tensor, boundary_kernel: int) -> torch.Tensor:
+        cn, k, h, w = teacher_probs.shape
+        p = teacher_probs.reshape(cn * k, 1, h, w)
+        pad = boundary_kernel // 2
+        dil = F.max_pool2d(p, kernel_size=boundary_kernel, stride=1, padding=pad)
+        ero = -F.max_pool2d(-p, kernel_size=boundary_kernel, stride=1, padding=pad)
+        return (dil - ero).clamp(0.0, 1.0).reshape(cn, k, h, w)
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        student_obj_logits: torch.Tensor,
+        teacher_obj_logits: torch.Tensor,
+        teacher2_obj_logits: Optional[torch.Tensor],
+        bt_indices: torch.Tensor,
+        active_obj_flat: torch.Tensor,
+        ignore_pix: torch.Tensor,
+        temperature: float,
+        binary_weight: float,
+        multiclass_weight: float,
+        boundary_alpha: float,
+        boundary_kernel: int,
+        ensemble_alpha: float,
+        chunk_frames: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        b, t, k, h, w = student_obj_logits.shape
+        bt = b * t
+        n_sup = int(bt_indices.shape[0])
+        device = student_obj_logits.device
+        step_n = max(1, int(chunk_frames))
+
+        tau = float(temperature)
+        tau2 = tau * tau
+        do_bin = float(binary_weight) > 0.0
+        do_mc = float(multiclass_weight) > 0.0
+        b_alpha = float(boundary_alpha)
+        b_kern = int(boundary_kernel)
+        ens_a = float(ensemble_alpha)
+        use_ens = teacher2_obj_logits is not None
+
+        s_bt = student_obj_logits.reshape(bt, k, h, w)
+        ht, wt = int(teacher_obj_logits.shape[-2]), int(teacher_obj_logits.shape[-1])
+        t_bt = teacher_obj_logits.detach().reshape(bt, k, ht, wt)
+        t2_bt: Optional[torch.Tensor] = None
+        ht2, wt2 = 0, 0
+        if teacher2_obj_logits is not None:
+            ht2, wt2 = int(teacher2_obj_logits.shape[-2]), int(teacher2_obj_logits.shape[-1])
+            t2_bt = teacher2_obj_logits.detach().reshape(bt, k, ht2, wt2)
+
+        per_obj = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_bin else None
+        w_bin_sum = torch.zeros((n_sup, k), device=device, dtype=torch.float32) if do_bin else None
+        kl_mc_num = torch.zeros((n_sup,), device=device, dtype=torch.float32) if do_mc else None
+        w_mc_sum = torch.zeros((n_sup,), device=device, dtype=torch.float32) if do_mc else None
+
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
+            for n0 in range(0, n_sup, step_n):
+                n1 = min(n0 + step_n, n_sup)
+                idx_bt = bt_indices[n0:n1]
+                act_c = active_obj_flat[n0:n1]
+                act_4d = act_c.unsqueeze(-1).unsqueeze(-1)
+                vp_3d = (~ignore_pix[n0:n1]).float()
+                vp_4d = vp_3d.unsqueeze(1)
+
+                s_safe = s_bt.index_select(0, idx_bt).float().clamp(-30.0, 30.0)
+                t_c = t_bt.index_select(0, idx_bt).float()
+                if (ht, wt) != (h, w):
+                    t_c = F.interpolate(t_c, size=(h, w), mode="bilinear", align_corners=False)
+                t_safe = t_c.clamp(-30.0, 30.0)
+
+                t2_safe: Optional[torch.Tensor] = None
+                if t2_bt is not None:
+                    t2_c = t2_bt.index_select(0, idx_bt).float()
+                    if (ht2, wt2) != (h, w):
+                        t2_c = F.interpolate(t2_c, size=(h, w), mode="bilinear", align_corners=False)
+                    t2_safe = t2_c.clamp(-30.0, 30.0)
+
+                if b_alpha > 0.0:
+                    if t2_safe is not None:
+                        p_t_raw = ens_a * torch.sigmoid(t_safe) + (1.0 - ens_a) * torch.sigmoid(t2_safe)
+                    else:
+                        p_t_raw = torch.sigmoid(t_safe)
+                    edge_nk = _ChunkedMaskLogitKDFn._boundary_edge_chunk(p_t_raw, b_kern)
+                    w_bin_pix = (1.0 + b_alpha * edge_nk) * vp_4d
+                    edge_mc = edge_nk.masked_fill(~act_4d, 0.0).max(dim=1).values
+                    w_mc_pix = (1.0 + b_alpha * edge_mc) * vp_3d
+                else:
+                    w_bin_pix = vp_4d.expand_as(s_safe)
+                    w_mc_pix = vp_3d
+
+                if do_bin:
+                    assert per_obj is not None and w_bin_sum is not None
+                    s_scaled = s_safe / tau
+                    t_scaled = t_safe / tau
+                    if t2_safe is not None:
+                        p_t = ens_a * torch.sigmoid(t_scaled) + (1.0 - ens_a) * torch.sigmoid(t2_safe / tau)
+                        h_t = torch.special.entr(p_t) + torch.special.entr(1.0 - p_t)
+                    else:
+                        p_t = torch.sigmoid(t_scaled)
+                        h_t = F.binary_cross_entropy_with_logits(t_scaled, p_t, reduction="none")
+                    bce_st = F.binary_cross_entropy_with_logits(s_scaled, p_t, reduction="none")
+                    kl_bin = tau2 * (bce_st - h_t)
+                    wbs_c = w_bin_pix.sum(dim=(-2, -1))
+                    w_bin_sum[n0:n1] = wbs_c
+                    per_obj[n0:n1] = (kl_bin * w_bin_pix).sum(dim=(-2, -1)) / wbs_c.clamp_min(1.0)
+
+                if do_mc:
+                    assert kl_mc_num is not None and w_mc_sum is not None
+                    neg = torch.full_like(s_safe, NEG_INF_LOGIT)
+                    s_fg = torch.where(act_4d, s_safe / tau, neg)
+                    t_fg = torch.where(act_4d, t_safe / tau, neg)
+                    zeros_bg = torch.zeros_like(s_fg[:, :1])
+                    s_mc = torch.cat([zeros_bg, s_fg], dim=1)
+                    t_mc = torch.cat([zeros_bg, t_fg], dim=1)
+                    log_p_s = F.log_softmax(s_mc, dim=1)
+                    if t2_safe is not None:
+                        t2_fg = torch.where(act_4d, t2_safe / tau, neg)
+                        t2_mc = torch.cat([zeros_bg, t2_fg], dim=1)
+                        p_t_mc = ens_a * F.softmax(t_mc, dim=1) + (1.0 - ens_a) * F.softmax(t2_mc, dim=1)
+                        ce_st_mc = -torch.where(
+                            p_t_mc > 0.0, p_t_mc * log_p_s, torch.zeros_like(log_p_s)
+                        ).sum(dim=1)
+                        h_t_mc = torch.special.entr(p_t_mc).sum(dim=1)
+                        kl_mc = tau2 * (ce_st_mc - h_t_mc)
+                    else:
+                        log_p_t = F.log_softmax(t_mc, dim=1)
+                        p_t_mc = log_p_t.exp()
+                        kl_mc = tau2 * (p_t_mc * (log_p_t - log_p_s)).sum(dim=1)
+                    kl_mc_num[n0:n1] = (kl_mc * w_mc_pix).sum(dim=(-2, -1))
+                    w_mc_sum[n0:n1] = w_mc_pix.sum(dim=(-2, -1))
+
+            if do_bin:
+                assert per_obj is not None and w_bin_sum is not None
+                vm = active_obj_flat.float() * (w_bin_sum > 0.0).float()
+                vm_denom = vm.sum().clamp_min(1.0)
+                loss_bin = (per_obj * vm).sum() / vm_denom
+            else:
+                vm = None
+                vm_denom = None
+                loss_bin = torch.zeros((), device=device, dtype=torch.float32)
+
+            if do_mc:
+                assert kl_mc_num is not None and w_mc_sum is not None
+                w_mc_denom = w_mc_sum.sum().clamp_min(1.0)
+                loss_mc = kl_mc_num.sum() / w_mc_denom
+            else:
+                w_mc_denom = None
+                loss_mc = torch.zeros((), device=device, dtype=torch.float32)
+
+        ctx.save_for_backward(
+            student_obj_logits,
+            teacher_obj_logits.detach(),
+            teacher2_obj_logits.detach() if teacher2_obj_logits is not None else None,
+            bt_indices,
+            active_obj_flat,
+            ignore_pix,
+            w_bin_sum,
+            vm,
+            vm_denom,
+            w_mc_denom,
+        )
+        ctx.temperature = tau
+        ctx.do_bin = do_bin
+        ctx.do_mc = do_mc
+        ctx.boundary_alpha = b_alpha
+        ctx.boundary_kernel = b_kern
+        ctx.ensemble_alpha = ens_a
+        ctx.use_ens = use_ens
+        ctx.chunk_frames = step_n
+        return loss_bin, loss_mc
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any,
+        g_bin: Optional[torch.Tensor],
+        g_mc: Optional[torch.Tensor],
+    ) -> Tuple[Optional[torch.Tensor], ...]:
+        (
+            student_obj_logits,
+            teacher_obj_logits,
+            teacher2_obj_logits,
+            bt_indices,
+            active_obj_flat,
+            ignore_pix,
+            w_bin_sum,
+            vm,
+            vm_denom,
+            w_mc_denom,
+        ) = ctx.saved_tensors
+        n_none_tail = 12
+        if not ctx.needs_input_grad[0]:
+            return (None,) + (None,) * n_none_tail
+
+        b, t, k, h, w = student_obj_logits.shape
+        bt = b * t
+        n_sup = int(bt_indices.shape[0])
+        device = student_obj_logits.device
+        step_n = int(ctx.chunk_frames)
+
+        # Contiguous allocation + `.view()` guarantees zero-copy alias even for `(B, T)`-transposed inputs.
+        grad_s = torch.zeros(student_obj_logits.shape, device=device, dtype=student_obj_logits.dtype)
+        do_bin_b = ctx.do_bin and (g_bin is not None)
+        do_mc_b = ctx.do_mc and (g_mc is not None)
+        if not (do_bin_b or do_mc_b):
+            return (grad_s,) + (None,) * n_none_tail
+
+        tau = float(ctx.temperature)
+        b_alpha = float(ctx.boundary_alpha)
+        b_kern = int(ctx.boundary_kernel)
+        ens_a = float(ctx.ensemble_alpha)
+
+        s_bt = student_obj_logits.reshape(bt, k, h, w)
+        grad_s_bt = grad_s.view(bt, k, h, w)
+        ht, wt = int(teacher_obj_logits.shape[-2]), int(teacher_obj_logits.shape[-1])
+        t_bt = teacher_obj_logits.reshape(bt, k, ht, wt)
+        t2_bt: Optional[torch.Tensor] = None
+        ht2, wt2 = 0, 0
+        if teacher2_obj_logits is not None:
+            ht2, wt2 = int(teacher2_obj_logits.shape[-2]), int(teacher2_obj_logits.shape[-1])
+            t2_bt = teacher2_obj_logits.reshape(bt, k, ht2, wt2)
+
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, enabled=False):
+            g_bin_f = g_bin.float() if g_bin is not None else None
+            g_mc_f = g_mc.float() if g_mc is not None else None
+
+            for n0 in range(0, n_sup, step_n):
+                n1 = min(n0 + step_n, n_sup)
+                idx_bt = bt_indices[n0:n1]
+                act_c = active_obj_flat[n0:n1]
+                act_4d = act_c.unsqueeze(-1).unsqueeze(-1)
+                vp_3d = (~ignore_pix[n0:n1]).float()
+                vp_4d = vp_3d.unsqueeze(1)
+
+                s_raw = s_bt.index_select(0, idx_bt).float()
+                s_safe = s_raw.clamp(-30.0, 30.0)
+                t_c = t_bt.index_select(0, idx_bt).float()
+                if (ht, wt) != (h, w):
+                    t_c = F.interpolate(t_c, size=(h, w), mode="bilinear", align_corners=False)
+                t_safe = t_c.clamp(-30.0, 30.0)
+
+                t2_safe: Optional[torch.Tensor] = None
+                if t2_bt is not None:
+                    t2_c = t2_bt.index_select(0, idx_bt).float()
+                    if (ht2, wt2) != (h, w):
+                        t2_c = F.interpolate(t2_c, size=(h, w), mode="bilinear", align_corners=False)
+                    t2_safe = t2_c.clamp(-30.0, 30.0)
+
+                if b_alpha > 0.0:
+                    if t2_safe is not None:
+                        p_t_raw = ens_a * torch.sigmoid(t_safe) + (1.0 - ens_a) * torch.sigmoid(t2_safe)
+                    else:
+                        p_t_raw = torch.sigmoid(t_safe)
+                    edge_nk = _ChunkedMaskLogitKDFn._boundary_edge_chunk(p_t_raw, b_kern)
+                    w_bin_pix = (1.0 + b_alpha * edge_nk) * vp_4d
+                    edge_mc = edge_nk.masked_fill(~act_4d, 0.0).max(dim=1).values
+                    w_mc_pix = (1.0 + b_alpha * edge_mc) * vp_3d
+                else:
+                    w_bin_pix = vp_4d.expand_as(s_safe)
+                    w_mc_pix = vp_3d
+
+                d_s_safe = torch.zeros_like(s_safe)
+
+                if do_bin_b:
+                    assert g_bin_f is not None and vm is not None and vm_denom is not None and w_bin_sum is not None
+                    p_s = torch.sigmoid(s_safe / tau)
+                    if t2_safe is not None:
+                        p_t = ens_a * torch.sigmoid(t_safe / tau) + (1.0 - ens_a) * torch.sigmoid(t2_safe / tau)
+                    else:
+                        p_t = torch.sigmoid(t_safe / tau)
+                    s_bin = (
+                        g_bin_f * tau * (vm[n0:n1] / vm_denom) / w_bin_sum[n0:n1].clamp_min(1.0)
+                    ).unsqueeze(-1).unsqueeze(-1)
+                    d_s_safe.add_((p_s - p_t) * w_bin_pix * s_bin)
+
+                if do_mc_b:
+                    assert g_mc_f is not None and w_mc_denom is not None
+                    neg = torch.full_like(s_safe, NEG_INF_LOGIT)
+                    s_fg = torch.where(act_4d, s_safe / tau, neg)
+                    t_fg = torch.where(act_4d, t_safe / tau, neg)
+                    zeros_bg = torch.zeros_like(s_fg[:, :1])
+                    s_mc = torch.cat([zeros_bg, s_fg], dim=1)
+                    t_mc = torch.cat([zeros_bg, t_fg], dim=1)
+                    p_s_mc = F.softmax(s_mc, dim=1)
+                    if t2_safe is not None:
+                        t2_fg = torch.where(act_4d, t2_safe / tau, neg)
+                        t2_mc = torch.cat([zeros_bg, t2_fg], dim=1)
+                        p_t_mc = ens_a * F.softmax(t_mc, dim=1) + (1.0 - ens_a) * F.softmax(t2_mc, dim=1)
+                    else:
+                        p_t_mc = F.softmax(t_mc, dim=1)
+                    s_mc_scale = (g_mc_f * tau / w_mc_denom) * w_mc_pix.unsqueeze(1)
+                    d_mc_fg = torch.where(
+                        act_4d, (p_s_mc[:, 1:] - p_t_mc[:, 1:]) * s_mc_scale, torch.zeros_like(s_safe)
+                    )
+                    d_s_safe.add_(d_mc_fg)
+
+                in_clamp = (s_raw > -30.0) & (s_raw < 30.0)
+                d_s_raw = torch.where(in_clamp, d_s_safe, torch.zeros_like(d_s_safe))
+                grad_s_bt.index_copy_(0, idx_bt, d_s_raw.to(dtype=grad_s_bt.dtype))
+
+        return (grad_s,) + (None,) * n_none_tail
+
+
 class MaskLogitKDLoss(nn.Module):
     """Temperature-scaled Mask Logit KD (Binary Soft-KL + Multi-Object KL + Boundary Weighting).
 
@@ -1375,6 +3014,7 @@ class MaskLogitKDLoss(nn.Module):
         multiclass_weight: float = 0.5,
         boundary_alpha: float = 0.0,
         boundary_kernel: int = 3,
+        chunk_frames: Optional[int] = None,
     ) -> None:
         super().__init__()
         if temperature <= 0.0:
@@ -1386,6 +3026,7 @@ class MaskLogitKDLoss(nn.Module):
         self.boundary_kernel = int(boundary_kernel)
         if self.boundary_kernel < 1 or self.boundary_kernel % 2 == 0:
             raise ValueError(f"boundary_kernel must be a positive odd integer, got {boundary_kernel}")
+        self.chunk_frames = chunk_frames
 
     def _compute_boundary_edge(self, teacher_probs: torch.Tensor) -> torch.Tensor:
         """Pure-GPU morphological gradient (dilate - erode) in [0, 1] along teacher mask boundaries."""
@@ -1407,15 +3048,62 @@ class MaskLogitKDLoss(nn.Module):
         ensemble_alpha: float = 0.5,
         seen_before: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
-        s_obj = student_obj_logits.float()            # [B, T, K, H, W]
-        t_obj = teacher_obj_logits.detach().float()   # [B, T, K, Ht, Wt]
-        b, t, k, h, w = s_obj.shape
-        device = s_obj.device
-
         use_ens = teacher2_obj_logits is not None
         ens_a = float(ensemble_alpha)
         if use_ens and (not math.isfinite(ens_a) or not (0.0 <= ens_a <= 1.0)):
             raise ValueError(f"ensemble_alpha must be finite and in [0, 1], got {ensemble_alpha}")
+
+        cf = _resolve_loss_chunk_frames(self.chunk_frames)
+        if cf > 0 and student_obj_logits.ndim == 5:
+            b, t, k, h, w = student_obj_logits.shape
+            device = student_obj_logits.device
+            _seen, _sup, bt_mask, active_obj_flat, _tflat, _rbin, ignore_pix = _compute_supervision_masks(
+                target_masks=target_masks,
+                has_prompt=has_prompt,
+                valid_objects=valid_objects,
+                b=b,
+                t=t,
+                k=k,
+                h=h,
+                w=w,
+                device=device,
+                seen_before=seen_before,
+                need_raw_bin=False,
+            )
+            if active_obj_flat.shape[0] == 0 or k == 0:
+                zero = student_obj_logits.float().sum() * 0.0
+                return {
+                    "loss_logit_kd": zero,
+                    "loss_logit_bin": zero.detach(),
+                    "loss_logit_mc": zero.detach(),
+                }
+            bt_indices = bt_mask.nonzero(as_tuple=False).squeeze(1)
+            loss_bin, loss_mc = _ChunkedMaskLogitKDFn.apply(
+                student_obj_logits,
+                teacher_obj_logits,
+                teacher2_obj_logits,
+                bt_indices,
+                active_obj_flat,
+                ignore_pix,
+                self.temperature,
+                self.binary_weight,
+                self.multiclass_weight,
+                self.boundary_alpha,
+                self.boundary_kernel,
+                ens_a,
+                cf,
+            )
+            total = self.binary_weight * loss_bin + self.multiclass_weight * loss_mc
+            return {
+                "loss_logit_kd": total,
+                "loss_logit_bin": loss_bin.detach(),
+                "loss_logit_mc": loss_mc.detach(),
+            }
+
+        s_obj = student_obj_logits.float()            # [B, T, K, H, W]
+        t_obj = teacher_obj_logits.detach().float()   # [B, T, K, Ht, Wt]
+        b, t, k, h, w = s_obj.shape
+        device = s_obj.device
 
         _seen, _sup, bt_mask, active_obj_flat, _tflat, _rbin, ignore_pix = _compute_supervision_masks(
             target_masks=target_masks,
@@ -1825,6 +3513,7 @@ class DistillVOSLoss(nn.Module):
         self_kd_schedule: str = "constant",
         self_kd_min_ratio: float = 0.0,
         self_kd_ens_alpha: float = 0.5,
+        loss_chunk_frames: Optional[int] = None,
     ) -> None:
         super().__init__()
         if not (0.0 <= stage1_frac < 1.0):
@@ -1960,6 +3649,7 @@ class DistillVOSLoss(nn.Module):
             multimask_iou_beta=multimask_iou_beta,
             hard_frame_mine_alpha=hard_frame_mine_alpha,
             tversky_beta=tversky_beta,
+            chunk_frames=loss_chunk_frames,
         )
         self.feature_kd = MultiScaleFeatureKDLoss(
             scale_weights=feat_scale_weights,
@@ -1999,6 +3689,7 @@ class DistillVOSLoss(nn.Module):
             multiclass_weight=logit_multiclass_weight,
             boundary_alpha=logit_boundary_alpha,
             boundary_kernel=logit_boundary_kernel,
+            chunk_frames=loss_chunk_frames,
         )
         self.self_kd_logit_loss = MaskLogitKDLoss(
             temperature=self_kd_temperature,
@@ -2006,6 +3697,7 @@ class DistillVOSLoss(nn.Module):
             multiclass_weight=self_kd_multiclass_weight,
             boundary_alpha=self_kd_boundary_alpha,
             boundary_kernel=self_kd_boundary_kernel,
+            chunk_frames=loss_chunk_frames,
         )
         self.affinity_kd = SpatialAffinityKDLoss(
             mode=affinity_mode,

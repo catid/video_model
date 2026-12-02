@@ -19,6 +19,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .base_vos import compute_other_masks, soft_aggregate_logits
+from .triton_sm120_ops import (
+    FusedGNGELUSequential,
+    TritonDWConv2d,
+    maybe_fused_groupnorm,
+    maybe_fused_groupnorm_gelu,
+    run_seq_fused_gn_gelu,
+)
 
 
 def _gn_groups(channels: int, max_groups: int = 16) -> int:
@@ -54,7 +61,7 @@ class ConvNeXtBlock2D(nn.Module):
         super().__init__()
         pad = kernel_size // 2
         hidden = int(round(dim * mlp_ratio))
-        self.dwconv = nn.Conv2d(dim, dim, kernel_size=kernel_size, padding=pad, groups=dim)
+        self.dwconv = TritonDWConv2d(dim, dim, kernel_size=kernel_size, padding=pad, groups=dim)
         self.norm = LayerNorm2d(dim)
         self.pwconv1 = nn.Conv2d(dim, hidden, kernel_size=1)
         self.act = nn.GELU()
@@ -84,8 +91,8 @@ class ResBlock2D(nn.Module):
         self.act = nn.GELU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.act(self.gn1(self.conv1(x)))
-        h = self.gn2(self.conv2(h))
+        h = maybe_fused_groupnorm_gelu(self.conv1(x), self.gn1, self.act)
+        h = maybe_fused_groupnorm(self.conv2(h), self.gn2)
         return self.act(x + h)
 
 
@@ -111,22 +118,22 @@ class SharedFPNNeck(nn.Module):
         self.p8_dim = p8_dim
         self.p4_dim = p4_dim
 
-        self.lat32 = nn.Sequential(
+        self.lat32 = FusedGNGELUSequential(
             nn.Conv2d(c32, mem_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(mem_dim), mem_dim),
         )
-        self.lat16 = nn.Sequential(
+        self.lat16 = FusedGNGELUSequential(
             nn.Conv2d(c16, mem_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(mem_dim), mem_dim),
         )
-        self.fuse16 = nn.Sequential(
+        self.fuse16 = FusedGNGELUSequential(
             nn.Conv2d(mem_dim, mem_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(mem_dim), mem_dim),
             nn.GELU(),
             ConvNeXtBlock2D(mem_dim, kernel_size=5, mlp_ratio=2.0),
         )
 
-        self.lat8 = nn.Sequential(
+        self.lat8 = FusedGNGELUSequential(
             nn.Conv2d(c8, p8_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(p8_dim), p8_dim),
         )
@@ -135,18 +142,18 @@ class SharedFPNNeck(nn.Module):
             if mem_dim == p8_dim
             else nn.Conv2d(mem_dim, p8_dim, kernel_size=1, bias=False)
         )
-        self.fuse8 = nn.Sequential(
+        self.fuse8 = FusedGNGELUSequential(
             nn.Conv2d(p8_dim, p8_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(p8_dim), p8_dim),
             nn.GELU(),
         )
 
-        self.lat4 = nn.Sequential(
+        self.lat4 = FusedGNGELUSequential(
             nn.Conv2d(c4, p4_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(p4_dim), p4_dim),
         )
         self.td_8to4 = nn.Conv2d(p8_dim, p4_dim, kernel_size=1, bias=False)
-        self.fuse4 = nn.Sequential(
+        self.fuse4 = FusedGNGELUSequential(
             nn.Conv2d(p4_dim, p4_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(p4_dim), p4_dim),
             nn.GELU(),
@@ -192,7 +199,7 @@ class SimpleFPNNeck(nn.Module):
         self.p4_dim = p4_dim
 
         # 1/16 branch
-        self.branch16 = nn.Sequential(
+        self.branch16 = FusedGNGELUSequential(
             nn.Conv2d(in_dim, mem_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(mem_dim), mem_dim),
             nn.GELU(),
@@ -204,7 +211,7 @@ class SimpleFPNNeck(nn.Module):
 
         # 1/8 branch (2x transposed conv)
         mid8 = in_dim // 2
-        self.branch8 = nn.Sequential(
+        self.branch8 = FusedGNGELUSequential(
             nn.ConvTranspose2d(in_dim, mid8, kernel_size=2, stride=2, bias=False),
             nn.GroupNorm(_gn_groups(mid8), mid8),
             nn.GELU(),
@@ -219,7 +226,7 @@ class SimpleFPNNeck(nn.Module):
         # 1/4 branch (4x transposed conv)
         mid4_a = in_dim // 2
         mid4_b = in_dim // 4
-        self.branch4 = nn.Sequential(
+        self.branch4 = FusedGNGELUSequential(
             nn.ConvTranspose2d(in_dim, mid4_a, kernel_size=2, stride=2, bias=False),
             nn.GroupNorm(_gn_groups(mid4_a), mid4_a),
             nn.GELU(),
@@ -282,15 +289,15 @@ class MultiTapSimpleFPNNeck(nn.Module):
         self.p4_dim = int(p4_dim)
 
         # 1/16 deep semantic fusion (blocks 11 + 15)
-        self.lat15 = nn.Sequential(
+        self.lat15 = FusedGNGELUSequential(
             nn.Conv2d(self.in_dim, self.mem_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(self.mem_dim), self.mem_dim),
         )
-        self.lat11 = nn.Sequential(
+        self.lat11 = FusedGNGELUSequential(
             nn.Conv2d(self.in_dim, self.mem_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(self.mem_dim), self.mem_dim),
         )
-        self.fuse16 = nn.Sequential(
+        self.fuse16 = FusedGNGELUSequential(
             nn.GELU(),
             nn.Conv2d(self.mem_dim, self.mem_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(self.mem_dim), self.mem_dim),
@@ -299,15 +306,15 @@ class MultiTapSimpleFPNNeck(nn.Module):
         )
 
         # 1/8 mid-depth unfold (block 7) + top-down semantic guidance from f16_out
-        self.up8_t7 = nn.Sequential(
+        self.up8_t7 = FusedGNGELUSequential(
             nn.ConvTranspose2d(self.in_dim, self.p8_dim, kernel_size=2, stride=2, bias=False),
             nn.GroupNorm(_gn_groups(self.p8_dim), self.p8_dim),
         )
-        self.td_16to8 = nn.Sequential(
+        self.td_16to8 = FusedGNGELUSequential(
             nn.Conv2d(self.mem_dim, self.p8_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(self.p8_dim), self.p8_dim),
         )
-        self.fuse8 = nn.Sequential(
+        self.fuse8 = FusedGNGELUSequential(
             nn.GELU(),
             nn.Conv2d(self.p8_dim, self.p8_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(self.p8_dim), self.p8_dim),
@@ -316,18 +323,18 @@ class MultiTapSimpleFPNNeck(nn.Module):
 
         # 1/4 early-depth unfold (block 3) + top-down guidance from p8_full
         mid4 = self.p8_dim
-        self.up4_t3 = nn.Sequential(
+        self.up4_t3 = FusedGNGELUSequential(
             nn.ConvTranspose2d(self.in_dim, mid4, kernel_size=2, stride=2, bias=False),
             nn.GroupNorm(_gn_groups(mid4), mid4),
             nn.GELU(),
             nn.ConvTranspose2d(mid4, self.p4_dim, kernel_size=2, stride=2, bias=False),
             nn.GroupNorm(_gn_groups(self.p4_dim), self.p4_dim),
         )
-        self.td_8to4 = nn.Sequential(
+        self.td_8to4 = FusedGNGELUSequential(
             nn.Conv2d(self.p8_dim, self.p4_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(self.p4_dim), self.p4_dim),
         )
-        self.fuse4 = nn.Sequential(
+        self.fuse4 = FusedGNGELUSequential(
             nn.GELU(),
             nn.Conv2d(self.p4_dim, self.p4_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(self.p4_dim), self.p4_dim),
@@ -394,7 +401,7 @@ class HybridStemFPNNeck(nn.Module):
         self.p4_dim = p4_dim
 
         # 1/16 semantic trunk projection
-        self.branch16 = nn.Sequential(
+        self.branch16 = FusedGNGELUSequential(
             nn.Conv2d(c16, mem_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(mem_dim), mem_dim),
             nn.GELU(),
@@ -405,7 +412,7 @@ class HybridStemFPNNeck(nn.Module):
         )
 
         # 1/8 skip lateral + top-down fusion
-        self.lat8 = nn.Sequential(
+        self.lat8 = FusedGNGELUSequential(
             nn.Conv2d(c8, p8_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(p8_dim), p8_dim),
         )
@@ -414,7 +421,7 @@ class HybridStemFPNNeck(nn.Module):
             if mem_dim == p8_dim
             else nn.Conv2d(mem_dim, p8_dim, kernel_size=1, bias=False)
         )
-        self.fuse8 = nn.Sequential(
+        self.fuse8 = FusedGNGELUSequential(
             nn.Conv2d(p8_dim, p8_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(p8_dim), p8_dim),
             nn.GELU(),
@@ -422,12 +429,12 @@ class HybridStemFPNNeck(nn.Module):
         )
 
         # 1/4 skip lateral + top-down fusion (crisp fine-edge detail)
-        self.lat4 = nn.Sequential(
+        self.lat4 = FusedGNGELUSequential(
             nn.Conv2d(c4, p4_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(p4_dim), p4_dim),
         )
         self.td_8to4 = nn.Conv2d(p8_dim, p4_dim, kernel_size=1, bias=False)
-        self.fuse4 = nn.Sequential(
+        self.fuse4 = FusedGNGELUSequential(
             nn.Conv2d(p4_dim, p4_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(p4_dim), p4_dim),
             nn.GELU(),
@@ -517,9 +524,7 @@ def _conv_seq_split_kshared(
     )
     c_out, h_out, w_out = y_obj.shape[1], y_obj.shape[2], y_obj.shape[3]
     x = (y_obj.reshape(b, k, c_out, h_out, w_out) + y_img.unsqueeze(1)).reshape(b * k, c_out, h_out, w_out)
-    for idx in range(1, len(seq)):
-        x = seq[idx](x)
-    return x
+    return run_seq_fused_gn_gelu(seq, x, start_idx=1)
 
 
 class SharedMaskValueEncoder(nn.Module):
@@ -530,7 +535,7 @@ class SharedMaskValueEncoder(nn.Module):
     def __init__(self, mem_dim: int = 256) -> None:
         super().__init__()
         self.mem_dim = mem_dim
-        self.mask_stem = nn.Sequential(
+        self.mask_stem = FusedGNGELUSequential(
             nn.Conv2d(2, 32, kernel_size=3, stride=2, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(32), 32),
             nn.GELU(),
@@ -544,7 +549,7 @@ class SharedMaskValueEncoder(nn.Module):
             nn.GroupNorm(_gn_groups(mem_dim), mem_dim),
             nn.GELU(),
         )
-        self.fuse = nn.Sequential(
+        self.fuse = FusedGNGELUSequential(
             nn.Conv2d(mem_dim * 2, mem_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(mem_dim), mem_dim),
             nn.GELU(),
@@ -624,7 +629,7 @@ class CompAwareMaskValueEncoder(SharedMaskValueEncoder):
         self.comp_hidden = int(comp_hidden)
         self.comp_f16_proj = nn.Conv2d(mem_dim, self.comp_f16_dim, kernel_size=1, bias=False)
         # Input channels: [comp_area_16 (1), comp_max_16 (1), self_x_comp_overlap_16 (1), f16_comp (comp_f16_dim)]
-        self.comp_s16_enc = nn.Sequential(
+        self.comp_s16_enc = FusedGNGELUSequential(
             nn.Conv2d(3 + self.comp_f16_dim, self.comp_hidden, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(self.comp_hidden), self.comp_hidden),
             nn.GELU(),
@@ -697,13 +702,13 @@ class SharedHighResMaskDecoder(nn.Module):
         p4_dim: int = 128,
     ) -> None:
         super().__init__()
-        self.in_fuse = nn.Sequential(
+        self.in_fuse = FusedGNGELUSequential(
             nn.Conv2d(mem_dim * 2, mem_dim, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(mem_dim), mem_dim),
             nn.GELU(),
             ResBlock2D(mem_dim),
         )
-        self.up8_conv = nn.Sequential(
+        self.up8_conv = FusedGNGELUSequential(
             nn.Conv2d(mem_dim + p8_dim, 128, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(128), 128),
             nn.GELU(),
@@ -711,7 +716,7 @@ class SharedHighResMaskDecoder(nn.Module):
         )
         self.aux_head_8 = nn.Conv2d(128, 1, kernel_size=1)
 
-        self.up4_conv = nn.Sequential(
+        self.up4_conv = FusedGNGELUSequential(
             nn.Conv2d(128 + p4_dim, 64, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(64), 64),
             nn.GELU(),
@@ -843,7 +848,7 @@ class IterCorr2PassMaskDecoder(SharedHighResMaskDecoder):
             nn.Conv2d(p4_dim, self.proto4_dim, kernel_size=1, bias=False),
             LayerNorm2d(self.proto4_dim),
         )
-        self.refiner_4 = nn.Sequential(
+        self.refiner_4 = FusedGNGELUSequential(
             nn.Conv2d(64 + self.PROTO_EDGE_CHANNELS, 64, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(64), 64),
             nn.GELU(),
@@ -983,7 +988,7 @@ class UncIterCorr2PassMaskDecoder(IterCorr2PassMaskDecoder):
             proto4_dim=proto4_dim,
         )
         self.unc_dim = int(unc_dim)
-        self.unc_refiner_4 = nn.Sequential(
+        self.unc_refiner_4 = FusedGNGELUSequential(
             nn.Conv2d(64 + self.UNC_FLOW_CHANNELS, self.unc_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(self.unc_dim), self.unc_dim),
             nn.GELU(),
@@ -1169,7 +1174,7 @@ class MultiMaskUncIterCorr2PassMaskDecoder(UncIterCorr2PassMaskDecoder):
             unc_dim=unc_dim,
         )
         self.mm_dim = int(mm_dim)
-        self.mm_branch_4 = nn.Sequential(
+        self.mm_branch_4 = FusedGNGELUSequential(
             nn.Conv2d(64 + self.unc_dim + 1, self.mm_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(self.mm_dim), self.mm_dim),
             nn.GELU(),
@@ -1378,7 +1383,7 @@ class PS4xUncIterCorr2PassMaskDecoder(UncIterCorr2PassMaskDecoder):
         )
         self.ps4_dim = int(ps4_dim)
         # Input: [x4 (64), u_feat (unc_dim), norm_l4 (1), grad_l4 (1)]
-        self.ps4_proj = nn.Sequential(
+        self.ps4_proj = FusedGNGELUSequential(
             nn.Conv2d(64 + self.unc_dim + 2, self.ps4_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(self.ps4_dim), self.ps4_dim),
             nn.GELU(),
@@ -1578,7 +1583,7 @@ class PS4xS8CorrMaskDecoder(PS4xUncIterCorr2PassMaskDecoder):
             ps4_dim=ps4_dim,
         )
         self.s8_corr_hidden = int(s8_corr_hidden)
-        self.s8_corr_fuse = nn.Sequential(
+        self.s8_corr_fuse = FusedGNGELUSequential(
             nn.Conv2d(self.S8_CORR_CHANNELS, self.s8_corr_hidden, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(self.s8_corr_hidden), self.s8_corr_hidden),
             nn.GELU(),
@@ -1807,7 +1812,7 @@ class PS4xMS8FiLMMaskDecoder(PS4xS8CorrMaskDecoder):
         )
         self.film_hidden = int(film_hidden)
         # 1. Top-Down s16->s8 Memory-Conditioned Skip FiLM (`+25,153` params at mem_dim=256, p8_dim=256, h=32)
-        self.td_film_s16 = nn.Sequential(
+        self.td_film_s16 = FusedGNGELUSequential(
             nn.Conv2d(mem_dim, self.film_hidden, kernel_size=1, bias=False),
             nn.GroupNorm(_gn_groups(self.film_hidden), self.film_hidden),
             nn.GELU(),
@@ -1818,7 +1823,7 @@ class PS4xMS8FiLMMaskDecoder(PS4xS8CorrMaskDecoder):
         self.film_gamma._no_muon = True  # type: ignore[attr-defined]
 
         # 2. Dilated d=2 (±32px) stride-8 local 4D correspondence branch (`+5,313` params at h=32)
-        self.ms8_d2_fuse = nn.Sequential(
+        self.ms8_d2_fuse = FusedGNGELUSequential(
             nn.Conv2d(self.S8_CORR_CHANNELS, self.s8_corr_hidden, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(self.s8_corr_hidden), self.s8_corr_hidden),
             nn.GELU(),
@@ -2131,7 +2136,7 @@ class PS4xMemS8MaskDecoder(PS4xS8CorrMaskDecoder):
             s8_corr_hidden=s8_corr_hidden,
         )
         self.mems8_hidden = int(mems8_hidden)
-        self.mems8_fuse = nn.Sequential(
+        self.mems8_fuse = FusedGNGELUSequential(
             nn.Conv2d(self.MEMS8_IN_CHANNELS, self.mems8_hidden, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_gn_groups(self.mems8_hidden), self.mems8_hidden),
             nn.GELU(),
