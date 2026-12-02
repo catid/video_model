@@ -745,3 +745,26 @@ def test_vos_loss_v2_bug_hunter_regressions() -> None:
     loss_ok, _ = fus_nan(lc2, t2, occ_logits=o2, return_metrics=False)
     loss_ok.backward()
     assert torch.isfinite(loss_ok).all() and torch.isfinite(lc2.grad).all()
+
+
+def test_fused_vos_loss_v2_fails_closed_on_unimplemented_upstream_terms_cpu() -> None:
+    """6c29c46+ `VOSLoss` unc / pass1 / distractor terms are not fused: refuse instead of silently dropping them."""
+    import pytest as _pytest
+
+    from second_opt.vos.metrics import VOSLoss
+
+    from gb300_speedup_lab.loss_corr.fused_vos_loss_v2 import FusedVOSLossV2, patch_vos_loss_v2
+
+    for name in ("unc_weight", "pass1_aux_weight", "distractor_loss_weight"):
+        crit = VOSLoss(loss_version="v2")
+        if not hasattr(crit, name):
+            continue
+        setattr(crit, name, 0.25)
+        with _pytest.raises(NotImplementedError, match=name):
+            patch_vos_loss_v2(crit)
+    fused = patch_vos_loss_v2(VOSLoss(loss_version="v2"))
+    assert isinstance(fused, FusedVOSLossV2)
+    for setter in ("set_unc_weight", "set_pass1_aux_weight", "set_distractor_loss_weight"):
+        getattr(fused, setter)(0.0)
+        with _pytest.raises(NotImplementedError):
+            getattr(fused, setter)(0.1)

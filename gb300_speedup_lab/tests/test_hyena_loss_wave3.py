@@ -539,7 +539,13 @@ def test_vos_loss_wave3_exact_parity_no_lovasz_vs_ref_and_fused(H, W, use_ign, u
         outs[name] = (lo.item(), met, li.grad, oi.grad, a1.grad, a2.grad)
 
     # Exact parity vs FusedVOSLossV2 (all 14 metrics + all 4 gradients!)
-    assert set(outs["w3"][1].keys()) == set(outs["fused"][1].keys()) == set(outs["ref"][1].keys())
+    # Wave-3 now reports the full upstream VOSLoss key set (6c29c46 `loss_pass1_s4/unc/distractor` as fail-closed 0.0).
+    # `FusedVOSLossV2` (loss-corr-kernels' file) may still lack those 3 keys -> only require it to be a subset.
+    assert set(outs["w3"][1].keys()) == set(outs["ref"][1].keys())
+    assert set(outs["fused"][1].keys()) <= set(outs["ref"][1].keys())
+    for k in ("loss_pass1_s4", "loss_unc", "loss_distractor"):
+        if k in outs["ref"][1]:
+            assert outs["w3"][1][k] == 0.0 and outs["ref"][1][k] == 0.0, k
     assert abs(outs["w3"][0] - outs["fused"][0]) < 1e-4
     assert abs(outs["w3"][0] - outs["ref"][0]) < 2e-3
     for k in outs["fused"][1]:

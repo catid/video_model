@@ -31,9 +31,15 @@ import pytest
 import torch
 import torch.nn as nn
 
-_REPO = Path("/home/catid/video_model")
-for _p in (str(_REPO), str(_REPO / "b300_400m_scratch" / "src")):
-    if _p not in sys.path:
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REPO = _REPO_ROOT
+_SRC_ROOT = _REPO_ROOT / "b300_400m_scratch" / "src"
+import importlib.util as _ilu
+
+for _p in (str(_REPO_ROOT), str(_SRC_ROOT)):
+    _mod = "gb300_speedup_lab" if _p == str(_REPO_ROOT) else "second_opt"
+    # Only fall back to the in-repo tree when the package is not already importable (e.g. a `PYTHONPATH` overlay).
+    if _ilu.find_spec(_mod) is None and _p not in sys.path:
         sys.path.insert(0, _p)
 
 from gb300_speedup_lab.loss_corr import hyena_640_gridz_and_fft_wave10 as w10
@@ -666,3 +672,394 @@ def test_gpu_blackwell_hardware_audit_zero_spills_and_smem_cap():
         f"[BLACKWELL HW AUDIT PASS] {len(compiled)} specs checked: "
         f"0 spills, max SMEM = {max_smem / 1024:.2f} KiB, ck_cache={len(w10._TRITON_CK_CACHE)}"
     )
+
+
+# =============================================================================
+# 7. bb0530a (Gen 10A/10B) Upstream-Drift Re-Sync: ALL 4 lab Hyena patchers delegate to native upstream
+# =============================================================================
+
+
+def _bb_hyena(dev: str = "cpu", *, H: int = 8, W: int = 8, T: int = 4, d_model: int = 64, k_groups: int = 8,
+              mode: str = "2d_plus_1d_causal", short_conv_mode: str = "separable", backend: str = "pytorch",
+              dtype: torch.dtype = torch.float32, seed: int = 0):
+    from second_opt.vos.hyena_nd import HyenaND3D
+
+    torch.manual_seed(seed)
+    return HyenaND3D(
+        d_model=d_model,
+        kernel_groups=k_groups,
+        l_cache=(T, H, W),
+        spatial_temporal_mode=mode,
+        short_conv_mode=short_conv_mode,
+        film_mode="none",
+        backend=backend,
+    ).to(device=dev, dtype=dtype)
+
+
+_BB_LAB_MODS = (
+    "gb300_speedup_lab.loss_corr.corr_hyena_fast",
+    "gb300_speedup_lab.loss_corr.hyena_loss_wave3",
+    "gb300_speedup_lab.loss_corr.hyena_q3_wave7",
+    "gb300_speedup_lab.loss_corr.hyena_640_gridz_and_fft_wave10",
+)
+
+
+def _bb_lab_overrides(mod: nn.Module) -> list[str]:
+    out = []
+    for attr in ("forward", "_forward_from_qkv", "_run_fftconv2d_eval_cached"):
+        b = mod.__dict__.get(attr)
+        if b is not None and getattr(getattr(b, "__func__", b), "__module__", None) in _BB_LAB_MODS:
+            out.append(attr)
+    return out
+
+
+def _bb_apply_all_hyena_patchers(m: nn.Module) -> dict[str, int]:
+    from gb300_speedup_lab.loss_corr.corr_hyena_fast import patch_hyena_fused_dw1d_gate
+    from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import patch_hyena_wave3
+    from gb300_speedup_lab.loss_corr.hyena_q3_wave7 import patch_hyena_q3_wave7
+
+    return {
+        "dw1d": patch_hyena_fused_dw1d_gate(m),
+        "w3": patch_hyena_wave3(m),
+        "q3": patch_hyena_q3_wave7(m).patched_modules,
+        "w10": patch_hyena_640_wave10(m).patched_modules,
+    }
+
+
+def test_cpu_bb0530a_native_detection_and_all_patchers_delegate_bit_exact():
+    """On Gen10 upstream every lab Hyena patcher installs NOTHING (counts/flags kept) -> bit-exact upstream."""
+    from gb300_speedup_lab.loss_corr import corr_hyena_fast as chf
+
+    if not chf.hyena_upstream_native_gen10():
+        pytest.skip("pre-bb0530a upstream base")
+    ref = _bb_hyena()
+    for order in ("dw1d,w3,q3,w10", "w10,q3,w3,dw1d"):
+        m = copy.deepcopy(ref)
+        pids = {k: id(v) for k, v in m.named_parameters()}
+        from gb300_speedup_lab.loss_corr.corr_hyena_fast import patch_hyena_fused_dw1d_gate
+        from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import patch_hyena_wave3
+        from gb300_speedup_lab.loss_corr.hyena_q3_wave7 import patch_hyena_q3_wave7
+
+        fns = {
+            "dw1d": lambda mm: patch_hyena_fused_dw1d_gate(mm),
+            "w3": lambda mm: patch_hyena_wave3(mm),
+            "q3": lambda mm: patch_hyena_q3_wave7(mm).patched_modules,
+            "w10": lambda mm: patch_hyena_640_wave10(mm),
+        }
+        for name in order.split(","):
+            r = fns[name](m)
+            if name == "w10":
+                assert r.patched_modules == 1 and r.delegated_upstream_native == 1
+        assert _bb_lab_overrides(m) == []
+        for a in ("forward", "_forward_from_qkv", "_run_fftconv2d_eval_cached"):
+            assert a not in m.__dict__, f"{order}: unexpected instance override {a}"
+        for flag in ("_hyena_fused_dw1d_gate_patched", "_hyena_wave3_patched", "_hyena_q3_wave7_patched",
+                     "_hyena_640_wave10_patched", "_hyena_delegated_upstream_native"):
+            assert getattr(m, flag, False) is True, flag
+        assert {k: id(v) for k, v in m.named_parameters()} == pids
+        # Idempotent
+        assert _bb_apply_all_hyena_patchers(m) == {"dw1d": 0, "w3": 0, "q3": 0, "w10": 0}
+
+        torch.manual_seed(1)
+        x = torch.randn(2, 4, 8, 8, 64)
+        with torch.no_grad():
+            assert torch.equal(m(x), ref(x))
+            xf = x.reshape(2, 4 * 64, 64)
+            assert torch.equal(m(xf, grid_thw=(4, 8, 8)), ref(xf, grid_thw=(4, 8, 8)))
+    # Unpatch contract still holds on the delegated path.
+    m = copy.deepcopy(ref)
+    patch_hyena_640_wave10(m)
+    assert unpatch_hyena_640_wave10(m) == 1
+    assert not getattr(m, "_hyena_640_wave10_patched", False)
+
+
+def test_cpu_bb0530a_vos_block_fused_qkv_kwargs_wo_fn_is_flat_accepted():
+    """VOSHybridBlock fused-QKV dispatch passes `wo_fn` (+ `is_flat`); every patched module must honour both."""
+    from gb300_speedup_lab.loss_corr import corr_hyena_fast as chf
+
+    if not chf.hyena_upstream_native_gen10():
+        pytest.skip("pre-bb0530a upstream base")
+    ref = _bb_hyena()
+    m = copy.deepcopy(ref)
+    _bb_apply_all_hyena_patchers(m)
+    torch.manual_seed(2)
+    x = torch.randn(2, 4, 8, 8, 64)
+    with torch.no_grad():
+        q, k, v = ref.wq(x), ref.wk(x), ref.wv(x)
+        wo2 = lambda y: ref.wo(y) * 2.0  # noqa: E731
+        y_ref = ref._forward_from_qkv(x, q, k, v, wo_fn=wo2, is_flat=True)
+        y_pat = m._forward_from_qkv(x, q, k, v, wo_fn=wo2, is_flat=True)
+        assert y_pat.shape == (2, 4 * 64, 64) and torch.equal(y_pat, y_ref)
+        assert torch.equal(y_ref, 2.0 * ref._forward_from_qkv(x, q, k, v, is_flat=True))
+
+
+@pytest.mark.parametrize("which", ["dw1d", "w3", "q3", "w10"])
+def test_cpu_bb0530a_legacy_install_fails_closed_to_upstream_on_wo_fn(which, monkeypatch):
+    """Forced legacy install (pre-Gen10 path): new kwargs (`wo_fn`/`is_flat`) delegate to the upstream class method."""
+    from gb300_speedup_lab.loss_corr import corr_hyena_fast as chf
+    from gb300_speedup_lab.loss_corr import hyena_loss_wave3 as hw3
+    from gb300_speedup_lab.loss_corr import hyena_q3_wave7 as hq3
+
+    monkeypatch.setattr(chf, "hyena_upstream_native_gen10", lambda: False)
+    monkeypatch.setattr(hw3, "hyena_upstream_native_gen10", lambda: False)
+    ref = _bb_hyena()
+    m = copy.deepcopy(ref)
+    if which == "dw1d":
+        assert chf.patch_hyena_fused_dw1d_gate(m) == 1
+    elif which == "w3":
+        assert hw3.patch_hyena_wave3(m) == 1
+    elif which == "q3":
+        assert hq3.patch_hyena_q3_wave7(m).patched_modules == 1
+    else:
+        assert patch_hyena_640_wave10(m).patched_modules == 1
+    assert "_forward_from_qkv" in _bb_lab_overrides(m)
+    import inspect as _insp
+
+    params = _insp.signature(m._forward_from_qkv).parameters
+    assert "wo_fn" in params and "is_flat" in params
+    torch.manual_seed(3)
+    x = torch.randn(2, 4, 8, 8, 64)
+    with torch.no_grad():
+        q, k, v = ref.wq(x), ref.wk(x), ref.wv(x)
+        wo2 = lambda y: ref.wo(y) * 2.0  # noqa: E731
+        assert torch.equal(
+            m._forward_from_qkv(x, q, k, v, wo_fn=wo2, is_flat=True),
+            ref._forward_from_qkv(x, q, k, v, wo_fn=wo2, is_flat=True),
+        )
+
+    # Re-sync (#1378 [P1-5]): once native, re-running the SAME patcher strips the stale legacy override even though
+    # its `_*_patched` marker is already set (the native check now precedes the marker short-circuit).
+    monkeypatch.setattr(chf, "hyena_upstream_native_gen10", lambda: True)
+    monkeypatch.setattr(hw3, "hyena_upstream_native_gen10", lambda: True)
+    if which == "dw1d":
+        assert chf.patch_hyena_fused_dw1d_gate(m) == 1
+    elif which == "w3":
+        assert hw3.patch_hyena_wave3(m) == 1
+    elif which == "q3":
+        assert hq3.patch_hyena_q3_wave7(m).patched_modules == 1
+    else:
+        r = patch_hyena_640_wave10(m)
+        assert r.patched_modules == 1 and r.delegated_upstream_native == 1
+    assert _bb_lab_overrides(m) == []
+    with torch.no_grad():
+        assert torch.equal(m._forward_from_qkv(x, q, k, v, wo_fn=wo2), ref._forward_from_qkv(x, q, k, v, wo_fn=wo2))
+
+
+def _bb_has_cuda_native() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    from gb300_speedup_lab.loss_corr import corr_hyena_fast as chf
+
+    return chf.hyena_upstream_native_gen10()
+
+
+@pytest.mark.skipif(not _bb_has_cuda_native(), reason="CUDA + bb0530a upstream required")
+@pytest.mark.parametrize("H,W", [(40, 40), (16, 16)])
+def test_gpu_bb0530a_all_patchers_bit_exact_fwd_bwd_and_native_w10_used(H, W, monkeypatch):
+    """GB300: patched (delegated) == Gen10 upstream bit-exactly (fwd + all grads); 40^2 runs upstream-native W10."""
+    from second_opt.vos import hyena_nd as hnd
+
+    calls = {"w10": 0}
+    real = hnd._hyena640_fftconv2d_fwd_op
+
+    def _spy(*a, **kw):
+        calls["w10"] += 1
+        return real(*a, **kw)
+
+    monkeypatch.setattr(hnd, "_hyena640_fftconv2d_fwd_op", _spy)
+    ref = _bb_hyena("cuda", H=H, W=W, T=4, d_model=256, k_groups=32, backend="triton", dtype=torch.bfloat16)
+    m = copy.deepcopy(ref)
+    _bb_apply_all_hyena_patchers(m)
+    assert _bb_lab_overrides(m) == []
+    torch.manual_seed(4)
+    x0 = torch.randn(2, 4, H, W, 256, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn(2, 4, H, W, 256, device="cuda", dtype=torch.bfloat16)
+
+    def _run(mod):
+        mod.zero_grad(set_to_none=True)
+        x = x0.clone().requires_grad_(True)
+        y = mod(x)
+        y.backward(dy)
+        return {"y": y.detach(), "dx": x.grad, **{n: p.grad.clone() for n, p in mod.named_parameters() if p.grad is not None}}
+
+    c0 = calls["w10"]
+    o_r = _run(ref)
+    n_ref = calls["w10"] - c0
+    # Upstream run-to-run reproducibility floor (some upstream SIREN/kernel-gen dW reductions use float atomics).
+    o_rr = [_run(ref), _run(ref)]
+    o_p = _run(m)
+    assert o_p.keys() == o_r.keys()
+    assert torch.equal(o_p["y"], o_r["y"]) and torch.equal(o_p["dx"], o_r["dx"])
+    for k in o_r:
+        floor = max(float((o[k].float() - o_r[k].float()).abs().max()) for o in o_rr)
+        diff = float((o_p[k].float() - o_r[k].float()).abs().max())
+        if k.startswith(("kernel_gen.", "mask.", "temporal_kernel.")):
+            # Tiny SIREN/mask/temporal-kernel params: upstream's fused SIREN3 dW/d(omega) reductions use float
+            # atomics, so even upstream-vs-upstream is only reproducible to ~1 BF16 ULP of the grad magnitude.
+            ulp = float(o_r[k].float().abs().max()) * 2.0 ** -7
+            assert diff <= max(2.0 * floor, 2.0 * ulp), f"{k}: {diff:.3e} (upstream floor {floor:.3e}, ulp {ulp:.3e})"
+        else:
+            assert diff <= floor, f"{k}: patched-vs-upstream {diff:.3e} > upstream-vs-upstream {floor:.3e}"
+    if H > 32:
+        assert n_ref >= 1 and calls["w10"] - c0 == 4 * n_ref, calls  # upstream-native Wave-10 on ALL arms
+    # Eval cache path (`toep_w10` spectra) also bit-exact.
+    ref.eval()
+    m.eval()
+    with torch.no_grad():
+        xe = torch.randn(1, 4, H, W, 256, device="cuda", dtype=torch.bfloat16)
+        assert torch.equal(m(xe), ref(xe))
+        assert torch.equal(m(xe), ref(xe))  # cached
+
+
+# =============================================================================
+# bb0530a re-sync: `triton_anchor_bwd_warp_fast` mirrors upstream shape validation (fail closed, CPU + GPU)
+# =============================================================================
+def test_bb0530a_anchor_bwd_warp_fast_shape_guards_match_upstream_cpu() -> None:
+    from second_opt.vos import corr_kernels as ck_mod
+    from gb300_speedup_lab.loss_corr import corr_hyena_fast as chf
+
+    up = chf._ORIG_CK_FUNCS.get("triton_anchor_bwd_warp", ck_mod.triton_anchor_bwd_warp)
+    B, T, N, C = 2, 3, 16, 8
+    torch.manual_seed(0)
+    q = torch.randn(B, T, N, C)
+    k = torch.randn(B, N, C)
+    y = torch.rand(B, T, N)
+    lse = torch.randn(B, T, N)
+    good = chf.triton_anchor_bwd_warp_fast(q, k, y, 2.0, lse_col=lse)
+    assert torch.equal(good, up(q, k, y, 2.0, lse_col=lse))
+    assert torch.equal(chf.triton_anchor_bwd_warp_fast(q, k.unsqueeze(1), y, 2.0), up(q, k.unsqueeze(1), y, 2.0))
+    bad_cases = [
+        (q[0], k, y, None),                      # 3D q
+        (q, torch.randn(B, N + 1, C), y, None),  # k N mismatch
+        (q, k, torch.rand(B, T, N + 1), None),   # y_t mismatch
+        (q, k, y, torch.randn(B, T, N - 1)),     # lse_col mismatch
+    ]
+    has_upstream_guards = "shape mismatch" in __import__("inspect").getsource(ck_mod.triton_anchor_bwd_warp)
+    for qq, kk, yy, ll in bad_cases:
+        with pytest.raises(ValueError, match="triton_anchor_bwd_warp"):
+            chf.triton_anchor_bwd_warp_fast(qq, kk, yy, 2.0, lse_col=ll)
+        if has_upstream_guards:
+            with pytest.raises(ValueError, match="triton_anchor_bwd_warp"):
+                up(qq, kk, yy, 2.0, lse_col=ll)
+    # impl-level guards (custom-op entry points)
+    with pytest.raises(ValueError, match="_anchor_bwd_warp_fast_fwd_impl"):
+        chf._anchor_bwd_warp_fast_fwd_impl(q, torch.randn(B, N, C + 1), y, torch.ones(1), lse, True)
+    with pytest.raises(ValueError, match="_anchor_bwd_warp_fast_bwd_impl"):
+        chf._anchor_bwd_warp_fast_bwd_impl(q, k, y, torch.ones(1), lse, y, torch.rand(B, T, N + 2))
+
+
+def test_bb0530a_patch_vos_loss_v2_wave3_rejects_gen10_multi_obj_criterion_cpu() -> None:
+    """`bb0530a`: the Wave-3 single-object loss wrapper must refuse the native K>1 `VOSMultiObjLossQ4`."""
+    import torch.nn as _nn
+
+    lkq4 = pytest.importorskip("second_opt.vos.loss_kernels_q4")
+    if not hasattr(lkq4, "VOSMultiObjLossQ4"):
+        pytest.skip("pre-Gen-10 upstream base")
+    mo = lkq4.VOSMultiObjLossQ4.__new__(lkq4.VOSMultiObjLossQ4)
+    _nn.Module.__init__(mo)
+
+    class _Wrap(_nn.Module):
+        def __init__(self, base: _nn.Module) -> None:
+            super().__init__()
+            self.base_criterion = base
+
+    for crit in (mo, _Wrap(mo)):
+        with pytest.raises(NotImplementedError, match="VOSMultiObjLossQ4"):
+            __import__('gb300_speedup_lab.loss_corr.hyena_loss_wave3', fromlist=['x']).patch_vos_loss_v2_wave3(crit)
+        with pytest.raises(NotImplementedError, match="VOSMultiObjLossQ4"):
+            __import__('gb300_speedup_lab.loss_corr.hyena_loss_wave3', fromlist=['x']).patch_hyena_loss_wave3(None, crit)
+
+
+def test_cpu_bb0530a_wave3_loss_fails_closed_on_unimplemented_upstream_terms():
+    """VOSLoss unc/pass1_aux/distractor terms are signature-gated in train_vos -> Wave-3 must refuse, not drop."""
+    from second_opt.vos.metrics import VOSLoss
+
+    hw3 = __import__("gb300_speedup_lab.loss_corr.hyena_loss_wave3", fromlist=["x"])
+    for kw in ({"unc_weight": 0.5}, {"pass1_aux_weight": 0.2}, {"distractor_loss_weight": 0.1}):
+        with pytest.raises(NotImplementedError, match=next(iter(kw))):
+            hw3.patch_vos_loss_v2_wave3(VOSLoss(**kw))
+    dummy = hw3.FastVOSLossV2Wave3.__new__(hw3.FastVOSLossV2Wave3)
+    for setter in ("set_unc_weight", "set_pass1_aux_weight", "set_distractor_loss_weight"):
+        with pytest.raises(NotImplementedError):
+            getattr(hw3.FastVOSLossV2Wave3, setter)(dummy, 0.3)
+        getattr(hw3.FastVOSLossV2Wave3, setter)(dummy, 0.0)  # train_vos Stage-1 `0.0` stays allowed
+
+
+def test_cpu_bb0530a_w10_unpatch_callable_identity_fails_closed():
+    """#1378 [P1-5]: unpatch restores only if the live callables are still Wave-10's; an outer re-patch is not clobbered."""
+    import types as _types
+
+    from gb300_speedup_lab.loss_corr import corr_hyena_fast as chf
+
+    if not chf.hyena_upstream_native_gen10():
+        pytest.skip("pre-bb0530a upstream base")
+    ref = _bb_hyena()
+    m = copy.deepcopy(ref)
+    patch_hyena_640_wave10(m)
+    assert unpatch_hyena_640_wave10(m) == 1
+    assert all(a not in m.__dict__ for a in ("forward", "_forward_from_qkv", "_run_fftconv2d_eval_cached"))
+    assert not hasattr(m, "_w10_installed") and not getattr(m, "_hyena_640_wave10_patched", False)
+
+    m2 = copy.deepcopy(ref)
+    patch_hyena_640_wave10(m2)
+    outer = _types.MethodType(lambda self, *a, **kw: "outer", m2)
+    m2._forward_from_qkv = outer
+    with pytest.raises(RuntimeError, match="re-patched by another wrapper"):
+        unpatch_hyena_640_wave10(m2)
+    assert m2.__dict__["_forward_from_qkv"] is outer and m2._hyena_640_wave10_patched is True
+
+
+def test_cpu_bb0530a_legacy_w10_install_then_unpatch_restores_originals(monkeypatch):
+    from gb300_speedup_lab.loss_corr import corr_hyena_fast as chf
+
+    monkeypatch.setattr(chf, "hyena_upstream_native_gen10", lambda: False)
+    m = _bb_hyena()
+    assert patch_hyena_640_wave10(m).patched_modules == 1
+    assert set(_bb_lab_overrides(m)) == {"_forward_from_qkv", "_run_fftconv2d_eval_cached"}
+    assert unpatch_hyena_640_wave10(m) == 1
+    assert all(a not in m.__dict__ for a in ("forward", "_forward_from_qkv", "_run_fftconv2d_eval_cached"))
+
+
+def _bb_foreign_fwd_from_qkv(self, *a, **kw):  # defined in a NON-lab module -> treated as a foreign (e.g. Gluon) override
+    return type(self)._forward_from_qkv(self, *a, **kw)
+
+
+def test_cpu_bb0530a_w10_native_keeps_foreign_override_and_unpatch_ok():
+    """#1460 5a: patch_gluon -> patch_wave10 -> unpatch_wave10 must keep the foreign override and not raise."""
+    import types as _types
+
+    from gb300_speedup_lab.loss_corr import corr_hyena_fast as chf
+
+    if not chf.hyena_upstream_native_gen10():
+        pytest.skip("pre-bb0530a upstream base")
+    m = _bb_hyena()
+    foreign = _types.MethodType(_bb_foreign_fwd_from_qkv, m)
+    m._forward_from_qkv = foreign
+    rep = patch_hyena_640_wave10(m)
+    assert rep.patched_modules == 1 and m.__dict__["_forward_from_qkv"] is foreign
+    assert unpatch_hyena_640_wave10(m) == 1
+    assert m.__dict__["_forward_from_qkv"] is foreign and not getattr(m, "_hyena_640_wave10_patched", False)
+
+
+def test_cpu_bb0530a_unpatch_corr_kernels_module_identity_keeps_outer_override():
+    """#1460 5a: unpatch_corr_kernels_module must not displace a later (e.g. S18) override of a corr_kernels function."""
+    from second_opt.vos import corr_kernels as ck_mod
+    from gb300_speedup_lab.loss_corr import corr_hyena_fast as chf
+
+    chf.unpatch_corr_kernels_module()
+    orig_bwd = ck_mod.triton_anchor_bwd_warp
+    orig_cv = ck_mod.triton_anchor_cost_volume_v2
+    try:
+        chf.patch_anchor_cv_fast(None)
+        assert ck_mod.triton_anchor_bwd_warp is chf.triton_anchor_bwd_warp_fast
+
+        def _outer(*a, **kw):  # stands in for S18's `triton_anchor_bwd_warp_s18`
+            return chf.triton_anchor_bwd_warp_fast(*a, **kw)
+
+        ck_mod.triton_anchor_bwd_warp = _outer
+        assert chf.unpatch_corr_kernels_module() == 1  # only the cost-volume function was still ours
+        assert ck_mod.triton_anchor_bwd_warp is _outer
+        assert ck_mod.triton_anchor_cost_volume_v2 is orig_cv
+    finally:
+        ck_mod.triton_anchor_bwd_warp = orig_bwd
+        ck_mod.triton_anchor_cost_volume_v2 = orig_cv

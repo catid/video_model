@@ -466,23 +466,27 @@ def test_reset_nvfp4_amax_rings_and_native_1716a62_qkv_cooldown() -> None:
     assert qkv_k not in NATIVE_RING_SEEDED_MASK
 
     cd_off = set_cooldown_bf16(root, enabled=False, flush_okls=False)
-    assert cd_off["nvfp4_toggled"] == 1
+    assert cd_off["nvfp4_toggled"] == 2
     assert cd_off["nvfp4_qkv_toggled"] == 1
     assert root.native_blk._nvfp4_active is False
+    assert root.lab_blk.nvfp4_active is False
     assert root.native_blk._nvfp4_qkv_active is False
 
-    # Re-enabling (`False -> True`) must restore active flags, zero native rings, AND clear native `_RING_SEEDED_MASK`!
+    # Re-enabling (`False -> True`) must restore active flags, zero native & duck-typed lab rings, AND clear `_RING_SEEDED_MASK`!
     root.native_blk._nvfp4_amax_ring.fill_(7)
     root.native_blk._nvfp4_qkv_amax_ring.fill_(9)
+    root.lab_blk._nvfp4_wave6_amax_ring.fill_(5)
     NATIVE_RING_SEEDED_MASK[mlp_k] = 0x3F
     NATIVE_RING_SEEDED_MASK[qkv_k] = 0xFFFF
     cd_on = set_cooldown_bf16(root, enabled=True, flush_okls=False)
-    assert cd_on["nvfp4_toggled"] == 1
+    assert cd_on["nvfp4_toggled"] == 2
     assert cd_on["nvfp4_qkv_toggled"] == 1
     assert root.native_blk._nvfp4_active is True
+    assert root.lab_blk.nvfp4_active is True
     assert root.native_blk._nvfp4_qkv_active is True
     assert int(root.native_blk._nvfp4_amax_ring.abs().sum().item()) == 0
     assert int(root.native_blk._nvfp4_qkv_amax_ring.abs().sum().item()) == 0
+    assert int(root.lab_blk._nvfp4_wave6_amax_ring.abs().sum().item()) == 0
     assert mlp_k not in NATIVE_RING_SEEDED_MASK
     assert qkv_k not in NATIVE_RING_SEEDED_MASK
 
@@ -2047,7 +2051,9 @@ def test_gen8b_ddp_nocg_presets_on_1716a62_ptrbank_ps4x_real_data() -> None:
     assert handle.meta["ptr_distractor_mfbank_wave8"]["patched_native_ptr_banks"] == 1
     assert handle.meta["ptr_distractor_mfbank_wave8"]["added_params"] == 0
     assert handle.meta["mfbank_corr_q2_wave7"]["patched_mf_bank"] == 1
-    assert handle.meta["mfbank_corr_q2_wave7"]["patched_mid_corr_v3"] == 1
+    q2_meta = handle.meta["mfbank_corr_q2_wave7"]
+    # `bb0530a` Gen 10 multi-object V3 mid-corr forward stays native (fail-safe skip).
+    assert q2_meta["patched_mid_corr_v3"] + q2_meta.get("skipped_mid_corr_v3_gen10", 0) == 1
     assert handle.meta["wave7_q1_nvfp4_qkv"]["q1_nvfp4_blocks"] == 6
     assert handle.meta["native_crossblock_l2_enabled"] is True
 
@@ -2271,7 +2277,11 @@ def test_gen9_s16_helpers_and_hooks_cpu() -> None:
     assert pre_both["hyena_640_wave10"]["patched"] == 1
     assert pre_both["gluon_nvfp4_hyena_sm103"]["hyena_patched"] == 1
     assert h_one._forward_from_qkv.__func__ is _gluon_hyena_forward_from_qkv
-    assert h_one._orig_gluon_forward_from_qkv.__func__ is _w10_hyena_forward_from_qkv
+    # `bb0530a` Gen 10: upstream absorbed Wave-10, so the lab patch delegates and Gluon wraps the native class method.
+    w10_or_native = (_w10_hyena_forward_from_qkv, HyenaND3D._forward_from_qkv)
+    assert h_one._orig_gluon_forward_from_qkv.__func__ in w10_or_native
+    if getattr(h_one, "_hyena_delegated_upstream_native", False):
+        assert h_one._orig_gluon_forward_from_qkv.__func__ is HyenaND3D._forward_from_qkv
 
     # Out-of-order 2-call safety: Gluon first, then Wave-10 -> MUST re-layer Gluon on top of Wave-10!
     h_two = HyenaND3D(d_model=64, kernel_groups=8, l_cache=(2, 8, 8), film_mode="none", backend="pytorch")
@@ -2280,7 +2290,9 @@ def test_gen9_s16_helpers_and_hooks_cpu() -> None:
     assert pre_two["hyena_640_wave10"]["patched"] == 1
     assert pre_two["gluon_nvfp4_hyena_sm103"]["hyena_patched"] == 1
     assert h_two._forward_from_qkv.__func__ is _gluon_hyena_forward_from_qkv
-    assert h_two._orig_gluon_forward_from_qkv.__func__ is _w10_hyena_forward_from_qkv
+    assert h_two._orig_gluon_forward_from_qkv.__func__ in w10_or_native
+    if getattr(h_two, "_hyena_delegated_upstream_native", False):
+        assert h_two._orig_gluon_forward_from_qkv.__func__ is HyenaND3D._forward_from_qkv
     # Toggle helper on WalnutStackHandle
     h_gl = WalnutStackHandle(model=h_two, raw_model=h_two)
     assert h_gl.set_gluon_sm103_enabled(False) == 1
@@ -2369,11 +2381,15 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
         assert len(gns) == 22
         assert all(getattr(m, "_fused_gn_patched", False) for m in gns)
         assert not any(type(m).__name__ == "RMSNorm2D" for m in handle.raw_model.modules())
+        from second_opt.vos.models import DecoderIterCorr2Pass
+        from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import gen11_ic2_is_fp32_proto
+
+        _exp_ic2 = 0 if gen11_ic2_is_fp32_proto(DecoderIterCorr2Pass) else 1
         s16_meta = handle.meta["gen9_decoder_2tap_ic2_fast"]
         assert s16_meta["patched_fpn_decoder"] == 1
         assert s16_meta["patched_convnext_s2"] == 2
         assert s16_meta["patched_devos_skip"] == 1
-        assert s16_meta["patched_iter_corr"] == 1
+        assert s16_meta["patched_iter_corr"] == _exp_ic2
         assert s16_meta["patched_sobel_up2x"] == 1
         assert handle.meta["hyena_640_wave10"]["patched"] == 2
         assert handle.meta["ptr_distractor_mfbank_wave8"]["patched_native_ptr_banks"] == 1
@@ -2509,7 +2525,7 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
         assert h_ll.trunk_cg_stats()["enabled"] is False
         assert isinstance(h_ll.criterion, VOSLossQ4)
         assert h_ll.meta["gen9_decoder_2tap_ic2_fast"]["patched_devos_skip"] == 1
-        assert h_ll.meta["gen9_decoder_2tap_ic2_fast"]["patched_iter_corr"] == 1
+        assert h_ll.meta["gen9_decoder_2tap_ic2_fast"]["patched_iter_corr"] == _exp_ic2
         assert h_ll.meta["hyena_640_wave10"]["patched"] == 2
         assert h_ll.meta["gen9_mxfp8_v2"]["blocks_patched"] == 8
         assert h_ll.meta["opt_wave5_gen9_okls"]["patched_count"] >= 1
@@ -2531,7 +2547,12 @@ def test_gen9_s16_2tap_devos_ic2_ptrbank_ddp_presets() -> None:
         assert cd_ll["fp8_toggled"] == 48
         assert cd_ll["nvfp4_toggled"] == 0
         assert cd_ll["nvfp4_qkv_toggled"] == 0
-        assert cd_ll["s15_fp8_sdpa_toggled"] == 0
+        # `bb0530a` Gen 10: every upstream `FlashAttention3D` natively carries `s15_fp8_sdpa_active` (ctor flag), so the
+        # cooldown toggle counts the native attention mixers even on the lossless (non-S15-patched) preset.
+        n_native_s15 = len(
+            {id(m) for m in h_ll.raw_model.modules() if "s15_fp8_sdpa_active" in vars(m) and not hasattr(m, "_orig_s15_use_fp8_sdpa")}
+        )
+        assert cd_ll["s15_fp8_sdpa_toggled"] == n_native_s15
     finally:
         del h_ll
         torch.cuda.empty_cache()
@@ -2674,7 +2695,12 @@ def test_gen9_s17_gluon_ddp_2tap_devos_ic2_ptrbank_gpu() -> None:
         assert any(isinstance(k, tuple) and k[0] == "nv4_tma40k" for k in ck_640), (
             f"Expected Gluon 40 KiB TMA kernel 'nv4_tma40k' to execute @ 640^2 B=4 T=8; got {ck_640}"
         )
-        assert len(h640.get_hyena640_compiled_kernels()) > 0, "Expected 640^2 Hyena to delegate to Wave-10!"
+        # `bb0530a` Gen 10 absorbed Wave-10 upstream (`_hyena640_*` / `toep_w10`): the lab patch delegates to the native
+        # path, so the lab kernel cache stays empty and upstream's own W10 kernels run instead.
+        hy_delegated = any(
+            getattr(m, "_hyena_delegated_upstream_native", False) for m in handle.raw_model.modules()
+        )
+        assert hy_delegated or len(h640.get_hyena640_compiled_kernels()) > 0, "Expected 640^2 Hyena to delegate to Wave-10!"
 
         # 4. Step-90% BF16 cooldown @ BOTH `512^2` and `640^2` (`0` recompiles, NVFP4 off while lossless Gluon Hyena stays active!)
         c_before_cd = dynamo_compile_count()

@@ -2078,11 +2078,42 @@ def _w10_hyena_forward_from_qkv(
     return out.view(B, T * H * W, C) if is_flat else out
 
 
+_W10_ATTRS: tuple[str, str, str] = ("forward", "_forward_from_qkv", "_run_fftconv2d_eval_cached")
+
+
+def _w10_is_class_method_binding(c: Any) -> bool:
+    """An instance attribute that is just the CLASS method bound to its own instance (what an outer wrapper's unpatch
+    restores when the original was the class method) is behaviourally identical to having no instance override."""
+    f = getattr(c, "__func__", None)
+    obj = getattr(c, "__self__", None)
+    name = getattr(f, "__name__", None)
+    return f is not None and obj is not None and name is not None and getattr(type(obj), name, None) is f
+
+
+def _w10_same_callable(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    if a is None and _w10_is_class_method_binding(b):
+        return True
+    if b is None and _w10_is_class_method_binding(a):
+        return True
+    if a is None or b is None:
+        return False
+    return getattr(a, "__func__", a) is getattr(b, "__func__", b) and getattr(a, "__self__", None) is getattr(b, "__self__", None)
+
+
 @dataclass
 class Hyena640Wave10PatchReport:
+    # `patched_modules` counts every covered module (lab-installed OR upstream-native delegated).
     patched_modules: int = 0
     skipped_already_patched: int = 0
     total_hyena_modules: int = 0
+    # bb0530a+: modules left on upstream's NATIVE Wave-10 (`_hyena640_fftconv2d_*` + `toep_w10` eval cache +
+    # gridZ chunking + fused SIREN3/z_dtype gate + Q3/MXFP8-wo) path with no lab override.
+    delegated_upstream_native: int = 0
+    # True when upstream W10 is natively present but disabled via `SECOND_HYENA_WAVE10=0` (env kill switch wins;
+    # upstream then uses its v1 FFT-conv for >32^2 2D grids while 3D gridZ chunking stays active).
+    upstream_w10_disabled: bool = False
 
 
 def patch_hyena_640_wave10(model: nn.Module) -> Hyena640Wave10PatchReport:
@@ -2091,14 +2122,36 @@ def patch_hyena_640_wave10(model: nn.Module) -> Hyena640Wave10PatchReport:
     Preserves `100%` of original `nn.Parameter` IDs & grad strides, `wo_fn` MXFP8/NVFP4 hooks,
     native `1716a62` Q3 Pre/Post-FFT, eval filter caching, `H, W <= 32` upstream passthrough,
     and is order-independent with `patch_hyena_q3_wave7` / `patch_hyena_wave3`.
+
+    bb0530a+ upstream (`hyena_upstream_native_gen10()`): upstream absorbed this Wave-10 path natively (plus the
+    fused SIREN3 `z_dtype` gate and fused post-FFT MXFP8 `wo` that our `_w10_hyena_forward_from_qkv` never mirrored),
+    so modules are covered by DELEGATION: originals are still saved (unpatch contract unchanged), stale lab
+    overrides are stripped, and NO lab method is installed.
     """
+    import warnings
+
+    from second_opt.vos import hyena_nd as _hnd
     from second_opt.vos.hyena_nd import HyenaND3D
 
+    from gb300_speedup_lab.loss_corr.corr_hyena_fast import (
+        hyena_upstream_native_gen10,
+        restore_upstream_hyena_methods,
+    )
+
+    native = hyena_upstream_native_gen10()
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
         raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
     rep = Hyena640Wave10PatchReport()
+    if native and not bool(getattr(_hnd, "_HYENA_WAVE10_ENABLED", True)):
+        rep.upstream_w10_disabled = True
+        warnings.warn(
+            "patch_hyena_640_wave10: upstream native Wave-10 is disabled via SECOND_HYENA_WAVE10=0; delegating to "
+            "upstream anyway (env kill switch respected; >32^2 2D grids use upstream v1 FFT-conv).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     seen: set[int] = set()
     for mod in raw.modules():
         orig = mod
@@ -2112,6 +2165,15 @@ def patch_hyena_640_wave10(model: nn.Module) -> Hyena640Wave10PatchReport:
             continue
         rep.total_hyena_modules += 1
         if getattr(orig, "_hyena_640_wave10_patched", False):
+            # Native check BEFORE the marker short-circuit (#1378 [P1-5]): a stale legacy W10 install (or any other
+            # stale lab Hyena override) is stripped so upstream-native W10 runs; the unpatch contract is preserved by
+            # pointing the installed-callable record at "no instance override".
+            if native and restore_upstream_hyena_methods(orig):
+                orig._w10_installed = {a: orig.__dict__.get(a) for a in _W10_ATTRS}  # type: ignore[attr-defined]  # live (foreign kept)
+                orig._hyena_delegated_upstream_native = True  # type: ignore[attr-defined]
+                rep.delegated_upstream_native += 1
+                rep.patched_modules += 1
+                continue
             rep.skipped_already_patched += 1
             continue
 
@@ -2123,9 +2185,16 @@ def patch_hyena_640_wave10(model: nn.Module) -> Hyena640Wave10PatchReport:
             for name in ("_hyena_q3_wave7_patched", "_hyena_wave3_patched", "_hyena_fused_dw1d_gate_patched")
         }
 
-        orig.forward = types.MethodType(HyenaND3D.forward, orig)  # type: ignore[method-assign]
-        orig._forward_from_qkv = types.MethodType(_w10_hyena_forward_from_qkv, orig)  # type: ignore[attr-defined]
-        orig._run_fftconv2d_eval_cached = types.MethodType(_w10_run_fftconv2d_eval_cached, orig)  # type: ignore[attr-defined]
+        if native:
+            restore_upstream_hyena_methods(orig)
+            orig._hyena_delegated_upstream_native = True  # type: ignore[attr-defined]
+            rep.delegated_upstream_native += 1
+            orig._w10_installed = {a: orig.__dict__.get(a) for a in _W10_ATTRS}  # type: ignore[attr-defined]  # live (foreign kept)
+        else:
+            orig.forward = types.MethodType(HyenaND3D.forward, orig)  # type: ignore[method-assign]
+            orig._forward_from_qkv = types.MethodType(_w10_hyena_forward_from_qkv, orig)  # type: ignore[attr-defined]
+            orig._run_fftconv2d_eval_cached = types.MethodType(_w10_run_fftconv2d_eval_cached, orig)  # type: ignore[attr-defined]
+            orig._w10_installed = {a: orig.__dict__[a] for a in _W10_ATTRS}  # type: ignore[attr-defined]
         orig._hyena_640_wave10_patched = True  # type: ignore[attr-defined]
         orig._hyena_q3_wave7_patched = True  # type: ignore[attr-defined]
         orig._hyena_wave3_patched = True  # type: ignore[attr-defined]
@@ -2158,10 +2227,24 @@ def unpatch_hyena_640_wave10(model: nn.Module) -> int:
         if not getattr(orig, "_hyena_640_wave10_patched", False):
             continue
 
+        # Callable-identity check (#1378 [P1-5]): only restore if the live attributes are still exactly what
+        # Wave-10 installed; if an outer wrapper re-patched them afterwards, fail closed instead of clobbering it.
+        installed = getattr(orig, "_w10_installed", None)
+        if installed is not None:
+            for a in _W10_ATTRS:
+                if not _w10_same_callable(orig.__dict__.get(a), installed.get(a)):
+                    raise RuntimeError(
+                        f"unpatch_hyena_640_wave10: `{a}` was re-patched by another wrapper after Wave-10; "
+                        "unpatch the outer wrapper first (refusing to clobber it)."
+                    )
         orig.clear_eval_filter_cache()
-        orig.forward = orig._orig_w10_forward  # type: ignore[method-assign]
-        orig._forward_from_qkv = orig._orig_w10_forward_from_qkv  # type: ignore[attr-defined]
-        orig._run_fftconv2d_eval_cached = orig._orig_w10_run_eval_cached  # type: ignore[attr-defined]
+        for a, saved_name in zip(_W10_ATTRS, ("_orig_w10_forward", "_orig_w10_forward_from_qkv", "_orig_w10_run_eval_cached")):
+            saved = getattr(orig, saved_name)
+            fn = getattr(saved, "__func__", None)
+            if fn is not None and fn is getattr(type(orig), a, None) and getattr(saved, "__self__", None) is orig:
+                orig.__dict__.pop(a, None)  # original was the plain class method -> no instance override
+            else:
+                setattr(orig, a, saved)
         prev_flags = getattr(orig, "_orig_w10_prev_flags", {})
         for name, (existed, val) in prev_flags.items():
             if existed:
@@ -2174,6 +2257,8 @@ def unpatch_hyena_640_wave10(model: nn.Module) -> int:
             "_orig_w10_forward_from_qkv",
             "_orig_w10_run_eval_cached",
             "_orig_w10_prev_flags",
+            "_w10_installed",
+            "_hyena_delegated_upstream_native",
         ):
             if hasattr(orig, attr):
                 delattr(orig, attr)

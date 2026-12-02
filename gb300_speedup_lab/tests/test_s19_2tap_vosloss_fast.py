@@ -912,3 +912,52 @@ def test_s19_gn_bwd_tanh_fp16_c128_large_hw_zero_spills() -> None:
     assert cks
     for name, ck in cks.items():
         assert int(getattr(ck, "n_spills", 0)) == 0, f"{name}: spills={ck.n_spills}"
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_s19_p1_patch_embed_gen10_kwargs_kobj_and_id_delegation(device: str) -> None:
+    """`bb0530a` Gen 10 `PromptPatchEmbed.forward(..., valid_objects=, id_emb_s16=, ...)` parity (K=1/K=3)."""
+    import inspect
+
+    from second_opt.vos.models import PromptPatchEmbed
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if "valid_objects" not in inspect.signature(PromptPatchEmbed.forward).parameters:
+        pytest.skip("pre-Gen-10 upstream base")
+    dev = torch.device(device)
+    torch.manual_seed(1101)
+    H = W = 128
+    T, D = 3, 128
+    for dual_max in (False, True):
+        m_ref = PromptPatchEmbed(d_model=D, patch_size=16, dual_max=dual_max).to(dev)
+        m_fast = PromptPatchEmbed(d_model=D, patch_size=16, dual_max=dual_max).to(dev)
+        m_fast.load_state_dict(m_ref.state_dict())
+        assert patch_s19_2tap_vosloss_fast(m_fast).patched_patch_embed == 1
+        frames = torch.randn((2, T, 3, H, W), device=dev) * 0.5
+        for K in (1, 3):
+            pm = (torch.rand((2, K, H, W), device=dev) > 0.7).float()
+            valid = torch.ones((2, K), device=dev, dtype=torch.bool)
+            valid[1, 0] = False
+            id16 = torch.randn((2, K, D), device=dev)
+            id16m = torch.randn((2, K, D), device=dev)
+            g16 = torch.tensor(0.3, device=dev)
+            cases: list[dict] = [{}, {"valid_objects": valid}, {"valid_objects": None}]
+            cases.append({"valid_objects": valid, "id_emb_s16": id16, "id_emb_s16_max": id16m, "id_gamma_s16": g16})
+            for kw in cases:
+                m_ref.zero_grad(set_to_none=True)
+                m_fast.zero_grad(set_to_none=True)
+                dy = torch.randn((2, T, H // 16, W // 16, D), device=dev) * 0.1
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device == "cuda")):
+                    y_ref = m_ref(frames, pm, **kw)
+                    (y_ref.float() * dy).sum().backward()
+                    y_fast = m_fast(frames, pm, **kw)
+                    (y_fast.float() * dy).sum().backward()
+                atol, rtol = (3e-2, 2e-2) if device == "cuda" else (1e-5, 1e-5)
+                torch.testing.assert_close(y_fast.float(), y_ref.float(), atol=atol, rtol=rtol)
+                for (n1, p1), (_, p2) in zip(m_ref.named_parameters(), m_fast.named_parameters()):
+                    assert (p1.grad is None) == (p2.grad is None), n1
+                    if p1.grad is not None:
+                        rel = float((p1.grad - p2.grad).abs().max()) / max(float(p1.grad.abs().max()), 1e-4)
+                        assert rel < (2e-2 if device == "cuda" else 1e-5), (K, sorted(kw), n1, rel)
+        unpatch_s19_2tap_vosloss_fast(m_fast)

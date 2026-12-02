@@ -103,7 +103,9 @@ def _fast_launch(
     g0 = grid[0]
     g1 = grid[1] if len(grid) > 1 else 1
     g2 = grid[2] if len(grid) > 2 else 1
-    stream = torch.cuda.current_stream().cuda_stream
+    # Launch on the operands' device stream (matches dense S15 `_s15_fast_triton_launch`), not the ambient device's.
+    dev = next((a.device for a in args if isinstance(a, torch.Tensor) and a.is_cuda), None)
+    stream = torch.cuda.current_stream(dev).cuda_stream
     run_fn(g0, g1, g2, stream, fn_handle, packed_meta, None, None, None, *args)
 
 
@@ -972,12 +974,18 @@ def _s15_asymkv_topk_fp8_sdpa_fwd_v1(
 
     if _HAS_TRITON and qc.is_cuda and is_cudnn_fp8_sdpa_available(dev):
         if rotate_ring and amax_ring.numel() >= _s15.S15_RING_NUM_SITES * _s15.S15_RING_SLOTS:
+            # Rotate the delayed-dS row too on 5-row rings (mirrors `fa3d_fused_fp8_sdpa` `#935 P1-1`).
+            n_rot_sites = (
+                int(_s15.S15_RING_ROWS)
+                if (hasattr(_s15, "_s15_ring_has_ds") and _s15._s15_ring_has_ds(amax_ring))
+                else int(_s15.S15_RING_NUM_SITES)
+            )
             _fast_launch(
                 _s15._s15_rotate_amax_ring_kernel,
                 (1,),
-                ("s15_tk_rot", dev.index),
+                ("s15_tk_rot", dev.index, n_rot_sites),
                 amax_ring,
-                NUM_SITES=_s15.S15_RING_NUM_SITES,
+                NUM_SITES=n_rot_sites,
                 num_warps=1,
             )
 
@@ -1354,6 +1362,17 @@ def _s15_asymkv_topk_fp8_sdpa_bwd_v1(
     qkv_sc = qkv_scales.contiguous()
     stats_c = stats.contiguous()
     sm_ds_coef = float(sm_scale) * float(ds_scale_coef)
+    # Mirror `fa3d_fused_fp8_sdpa` delayed observed-dS state (ring row `S15_SITE_DS`) when the S15 module has it;
+    # legacy 4-row rings / older modules keep the stateless `sm_scale * ds_scale_coef` heuristic.
+    ds_kernels_new = hasattr(_s15, "_s15_ring_has_ds")
+    has_ds = bool(ds_kernels_new and _s15._s15_ring_has_ds(amax_ring))
+    if ds_kernels_new:
+        sm_ds_coef = abs(float(sm_scale)) * float(ds_scale_coef)
+        ds_tail: tuple[Any, ...] = (float(_s15.S15_DS_HEADROOM), sm_ds_coef / 64.0, 0.5 * float(D) * abs(float(sm_scale)))
+        ds_kw: dict[str, Any] = {"HAS_DS": has_ds}
+    else:
+        ds_tail = ()
+        ds_kw = {}
 
     if _HAS_TRITON and q_in.is_cuda and is_cudnn_fp8_sdpa_available(dev):
         if use_delayed_do:
@@ -1368,9 +1387,9 @@ def _s15_asymkv_topk_fp8_sdpa_bwd_v1(
                 _fast_launch(
                     _s15._s15_fp8_do_delayed_quant_kernel,
                     (n_b_do,),
-                    ("s15_tk_do_del", dev.index, bool(update_next_do)),
-                    do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef,
-                    UPDATE_NEXT=bool(update_next_do), BLOCK=BLOCK_DO, num_warps=8,
+                    ("s15_tk_do_del", dev.index, bool(update_next_do), has_ds),
+                    do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef, *ds_tail,
+                    UPDATE_NEXT=bool(update_next_do), BLOCK=BLOCK_DO, num_warps=8, **ds_kw,
                 )
             elif do_c.stride(-1) == 1 and D in (64, 128, 256):
                 src_sb, src_sh, src_sl, _ = do_c.stride()
@@ -1381,11 +1400,11 @@ def _s15_asymkv_topk_fp8_sdpa_bwd_v1(
                 _fast_launch(
                     _s15._s15_fp8_do_delayed_quant_strided_kernel,
                     (n_progs_do,),
-                    ("s15_tk_do_strided", dev.index, D, bool(update_next_do)),
+                    ("s15_tk_do_strided", dev.index, D, bool(update_next_do), has_ds),
                     do_c, amax_ring, qkv_sc, do_fp8, bwd_scales,
                     src_sb, src_sh, src_sl, dst_sb, dst_sh, dst_sl,
-                    B, H, L_q, n_tiles_l, float(hr_do), sm_ds_coef,
-                    D=D, BLOCK_L=BLOCK_L, UPDATE_NEXT=bool(update_next_do), num_warps=4,
+                    B, H, L_q, n_tiles_l, float(hr_do), sm_ds_coef, *ds_tail,
+                    D=D, BLOCK_L=BLOCK_L, UPDATE_NEXT=bool(update_next_do), num_warps=4, **ds_kw,
                 )
             else:
                 do_m = do_c.transpose(1, 2).contiguous().transpose(1, 2) if q_is_blhd else do_c.contiguous()
@@ -1397,9 +1416,9 @@ def _s15_asymkv_topk_fp8_sdpa_bwd_v1(
                 _fast_launch(
                     _s15._s15_fp8_do_delayed_quant_kernel,
                     (n_b_do,),
-                    ("s15_tk_do_del", dev.index, bool(update_next_do)),
-                    do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef,
-                    UPDATE_NEXT=bool(update_next_do), BLOCK=BLOCK_DO, num_warps=8,
+                    ("s15_tk_do_del", dev.index, bool(update_next_do), has_ds),
+                    do_src, amax_ring, qkv_sc, do_dst, bwd_scales, N_do, float(hr_do), sm_ds_coef, *ds_tail,
+                    UPDATE_NEXT=bool(update_next_do), BLOCK=BLOCK_DO, num_warps=8, **ds_kw,
                 )
         else:
             if do_c.stride() != q_fp8.stride():
@@ -1408,9 +1427,21 @@ def _s15_asymkv_topk_fp8_sdpa_bwd_v1(
             if seed_do_ring and amax_ring.numel() >= _s15.S15_RING_NUM_SITES * _s15.S15_RING_SLOTS:
                 _s15._s15_seed_ring_from_do_scales_kernel[(1,)](bwd_scales, amax_ring, num_warps=1)
 
-        dq_sdpa, dk_sdpa, dv_sdpa = _s15._s15_cudnn_fp8_exec_bwd(
-            q_fp8, k_fp8, v_fp8, o_c, do_fp8, stats_c, qkv_sc, bwd_scales, float(sm_scale), out_dtype
-        )
+        if has_ds:
+            ds_amax = torch.empty((4,), device=dev, dtype=torch.float32)
+            dq_sdpa, dk_sdpa, dv_sdpa = _s15._s15_cudnn_fp8_exec_bwd(
+                q_fp8, k_fp8, v_fp8, o_c, do_fp8, stats_c, qkv_sc, bwd_scales, float(sm_scale), out_dtype,
+                amax_out=ds_amax,
+            )
+            # Record the observed dS coefficient for the next step's delayed `scale_dP` (fa3d `#935 P1-1`).
+            _fast_launch(
+                _s15._s15_ds_observe_kernel, (1,), ("s15_tk_ds_obs", dev.index),
+                ds_amax, bwd_scales, qkv_sc, amax_ring, num_warps=1,
+            )
+        else:
+            dq_sdpa, dk_sdpa, dv_sdpa = _s15._s15_cudnn_fp8_exec_bwd(
+                q_fp8, k_fp8, v_fp8, o_c, do_fp8, stats_c, qkv_sc, bwd_scales, float(sm_scale), out_dtype
+            )
         del do_fp8, bwd_scales
 
         dq_blhd = dq_sdpa.transpose(1, 2)

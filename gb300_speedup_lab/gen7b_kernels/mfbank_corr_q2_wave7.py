@@ -35,7 +35,9 @@ under `torch.compile(fullgraph=True)`**, **`0.0` exact determinism (zero non-det
 """
 from __future__ import annotations
 
+import contextlib
 import copy
+import inspect
 import math
 import time
 import types
@@ -2276,6 +2278,35 @@ def triton_anchor_cv_q2(
 # =============================================================================
 
 
+_ADJ_FP32_POLICY: list[bool] = []
+
+
+def _probe_adj_fp32_policy() -> bool:
+    try:
+        from second_opt.vos.models import AdjacentFrameCostVolume
+
+        src = inspect.getsource(AdjacentFrameCostVolume.forward)
+    except (ImportError, OSError, TypeError):
+        return True  # unknown upstream: keep the strictly-FP32 (newest) policy
+    return "autocast(device_type=phi.device.type, enabled=False)" in src
+
+
+try:
+    _assume_constant = torch._dynamo.assume_constant_result  # type: ignore[attr-defined]
+except AttributeError:  # pragma: no cover
+    def _assume_constant(fn: Any) -> Any:
+        return fn
+
+
+@_assume_constant
+def adj_fp32_policy() -> bool:
+    """`b6a1e0c` `[P2-P2-1]` upstream keeps the adjacent-flow `softmax @ grid` FP32 outside autocast; `bb0530a` ran it
+    under the ambient autocast. Mirrors whichever upstream is live (cached; primed at patch time)."""
+    if not _ADJ_FP32_POLICY:
+        _ADJ_FP32_POLICY.append(_probe_adj_fp32_policy())
+    return _ADJ_FP32_POLICY[0]
+
+
 def adj_c2d_stats_flow_pytorch(
     c2d: torch.Tensor,
     scale_t: torch.Tensor | float,
@@ -2285,17 +2316,22 @@ def adj_c2d_stats_flow_pytorch(
     k_sz = 2 * int(radius) + 1
     k2 = k_sz * k_sz
     calc_dt = torch.float64 if c2d.dtype == torch.float64 else torch.float32
-    c_f = c2d.to(dtype=calc_dt)
-    sc = scale_t.to(device=c2d.device, dtype=calc_dt) if isinstance(scale_t, torch.Tensor) else float(scale_t)
-    attn = torch.softmax(c_f * sc, dim=-1)
-    offs = torch.linspace(-1.0, 1.0, k_sz, device=c2d.device, dtype=calc_dt)
-    dy, dx = torch.meshgrid(offs, offs, indexing="ij")
-    grid = torch.stack([dy, dx], dim=-1).reshape(k2, 2)
-    u_adj = torch.matmul(attn, grid)
-    top2 = c_f.topk(k=min(2, k2), dim=-1).values
-    s_max = top2[..., 0:1]
-    s_mrg = top2[..., 0:1] - top2[..., 1:2] if top2.shape[-1] == 2 else torch.zeros_like(s_max)
-    return torch.cat([u_adj, s_max, s_mrg], dim=-1).to(dtype=c2d.dtype)
+    # Version-aware autocast policy (exact mirror of the live upstream compiled/eager fallback path).
+    ac_ctx = (
+        torch.amp.autocast(device_type=c2d.device.type, enabled=False) if adj_fp32_policy() else contextlib.nullcontext()
+    )
+    with ac_ctx:
+        c_f = c2d.to(dtype=calc_dt)
+        sc = scale_t.to(device=c2d.device, dtype=calc_dt) if isinstance(scale_t, torch.Tensor) else float(scale_t)
+        attn = torch.softmax(c_f * sc, dim=-1)
+        offs = torch.linspace(-1.0, 1.0, k_sz, device=c2d.device, dtype=calc_dt)
+        dy, dx = torch.meshgrid(offs, offs, indexing="ij")
+        grid = torch.stack([dy, dx], dim=-1).reshape(k2, 2)
+        u_adj = torch.matmul(attn, grid)
+        top2 = c_f.topk(k=min(2, k2), dim=-1).values
+        s_max = top2[..., 0:1]
+        s_mrg = top2[..., 0:1] - top2[..., 1:2] if top2.shape[-1] == 2 else torch.zeros_like(s_max)
+        return torch.cat([u_adj, s_max, s_mrg], dim=-1).to(dtype=c2d.dtype)
 
 
 if _HAS_TRITON:
@@ -3496,6 +3532,15 @@ class CorrInQ2FusedBlock(nn.Module):
 # =============================================================================
 
 
+def _is_gen10_mid_corr_v3(block: nn.Module) -> bool:
+    """True when `block`'s CLASS forward is the `bb0530a` Gen 10 multi-object signature (instance overrides ignored)."""
+    try:
+        params = inspect.signature(type(block).forward).parameters
+    except (TypeError, ValueError):
+        return True
+    return any(k in params for k in ("valid_objects", "id_emb_mid"))
+
+
 @dataclass
 class MFBankCorrQ2PatchReport:
     patched_mf_bank: int = 0
@@ -3503,8 +3548,12 @@ class MFBankCorrQ2PatchReport:
     patched_anchor_cv: int = 0
     patched_mid_corr_v3: int = 0
     patched_mid_corr_v2: int = 0
+    # `bb0530a` Gen 10: upstream `MidTrunkDualCorrBlockV3.forward` natively runs `l2_normalize_last_fast` +
+    # `triton_concat_rmsnorm` and adds K-object / `valid_objects` / `id_emb_mid` / `trunk_fb` / pointer /
+    # `CausalObjDistQ8Triton.forward_mid` paths, so the Wave-7D replacement is left unpatched (never drop features).
     compiled_corr_in_mods: int = 0
     compiled_mid_corr_mods: int = 0
+    skipped_mid_corr_v3_gen10: int = 0  # appended last: keeps the pre-Gen-10 positional field order
 
 
 def patch_mfbank_corr_q2_wave7(
@@ -3543,6 +3592,7 @@ def patch_mfbank_corr_q2_wave7(
 
     report = MFBankCorrQ2PatchReport()
     seen: set[int] = set()
+    adj_fp32_policy()  # prime the upstream-policy probe outside any Dynamo trace
 
     for mod in model.modules():
         orig = getattr(mod, "_orig_mod", mod)
@@ -3568,7 +3618,14 @@ def patch_mfbank_corr_q2_wave7(
                 orig._q2_wave7_patched = True  # type: ignore[attr-defined]
             report.patched_anchor_cv += 1
 
-        if patch_mid_corr_block and isinstance(orig, MidTrunkDualCorrBlockV3):
+        if patch_mid_corr_block and isinstance(orig, MidTrunkDualCorrBlockV3) and _is_gen10_mid_corr_v3(orig):
+            # Migrate a stale pre-Gen-10 Wave-7D instance override back to the native Gen 10 forward.
+            inst_fwd = orig.__dict__.get("forward")
+            if getattr(inst_fwd, "__func__", None) is _q2_mid_corr_block_v3_forward:
+                del orig.forward  # only the stale Wave-7D override; never an outer wrapper (e.g. HR64 TopK)
+            orig._q2_wave7_patched = False  # type: ignore[attr-defined]
+            report.skipped_mid_corr_v3_gen10 += 1
+        elif patch_mid_corr_block and isinstance(orig, MidTrunkDualCorrBlockV3):
             if not getattr(orig, "_q2_wave7_patched", False):
                 orig.forward = types.MethodType(_q2_mid_corr_block_v3_forward, orig)  # type: ignore[method-assign]
                 orig._q2_wave7_patched = True  # type: ignore[attr-defined]

@@ -2152,6 +2152,101 @@ _gdn2_core_fwd_op.register_autograd(_core_bwd, setup_context=_core_setup_ctx)
 # =============================================================================
 # 6. Drop-In Patcher `patch_gdn2_fast(model)` (Stacks with `fp8_trunk` & `compile_stem`!)
 # =============================================================================
+# bb0530a (Gen 10A/10B) drift guard: upstream `FrameChunkGatedDeltaNet2._forward_from_qkv` natively dispatches
+# the Blackwell Gluon sm103 core (`use_gluon_gdn2`) -> native Wave-6 (`cache_fwd_intermediates`) -> legacy core,
+# plus `occ_logit`/`occ_logit_mid` occlusion-freeze and the NVFP4/MXFP8 `wo_fn` out-projection. Our lab paths
+# mirror none of the Gluon/cache dispatch, so on such upstreams the patchers DELEGATE (install nothing and
+# restore any stale lab override) instead of silently bypassing the faster upstream path.
+_GDN2_LAB_SHIM_MODULES: frozenset[str] = frozenset({
+    __name__,
+    "gb300_speedup_lab.loss_corr.gdn2_core_wave6",
+})
+
+
+def gdn2_upstream_native_gen10() -> bool:
+    """True when upstream GDN2 natively owns the fast path (Gluon sm103 + Wave-6 + occ-freeze + `wo_fn`)."""
+    import inspect
+
+    from second_opt.vos import gdn2 as _g
+
+    if not hasattr(_g, "_GDN2CoreWave6Fn") or not callable(getattr(_g, "_get_gdn2_gluon_sm103", None)):
+        return False
+    try:
+        pq = inspect.signature(FrameChunkGatedDeltaNet2._forward_from_qkv).parameters
+        pf = inspect.signature(FrameChunkGatedDeltaNet2.forward).parameters
+    except (TypeError, ValueError):
+        return False
+    return all(p in pq for p in ("occ_logit", "occ_logit_mid", "wo_fn")) and all(
+        p in pf for p in ("occ_logit", "occ_logit_mid")
+    )
+
+
+def restore_upstream_gdn2_methods(mod: nn.Module) -> int:
+    """Drop instance-level `forward`/`_forward_from_qkv` overrides installed by OUR lab GDN2 shims only."""
+    restored = 0
+    for attr in ("forward", "_forward_from_qkv"):
+        bound = mod.__dict__.get(attr)
+        if bound is None:
+            continue
+        fn = getattr(bound, "__func__", bound)
+        if fn is getattr(type(mod), attr, None) or getattr(fn, "__module__", None) in _GDN2_LAB_SHIM_MODULES:
+            del mod.__dict__[attr]
+            restored += 1
+    return restored
+
+
+def _gdn2_needs_upstream(
+    mixer: FrameChunkGatedDeltaNet2,
+    occ_logit: torch.Tensor | None,
+    occ_logit_mid: torch.Tensor | None,
+) -> bool:
+    """Features the lab GDN2 paths do NOT mirror bit-exactly -> must run the saved upstream method."""
+    return (
+        occ_logit is not None
+        or occ_logit_mid is not None
+        or bool(getattr(mixer, "use_occ_freeze", False))
+        or bool(getattr(mixer, "use_m3", False))
+    )
+
+
+def _gdn2_delegate_post_qkv(
+    mixer: FrameChunkGatedDeltaNet2,
+    saved_attr: str,
+    x_flat: torch.Tensor,
+    q_flat: torch.Tensor,
+    k_flat: torch.Tensor,
+    v_flat: torch.Tensor,
+    *,
+    B: int,
+    L: int,
+    thw: tuple[int, int, int],
+    is_5d: bool,
+    n_prefix_tokens: int,
+    frame_vis: torch.Tensor | None,
+    occ_logit: torch.Tensor | None,
+    occ_logit_mid: torch.Tensor | None,
+    init_state: torch.Tensor | None,
+    return_state: bool,
+    wo_fn: Any,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    fn = getattr(mixer, saved_attr, None)
+    if fn is None:
+        fn = types.MethodType(type(mixer)._forward_from_qkv, mixer)
+    kw: dict[str, Any] = dict(
+        B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens,
+        frame_vis=frame_vis, init_state=init_state, return_state=return_state,
+    )
+    # Only forward optional new-API kwargs when set, so an older upstream without them fails closed (TypeError)
+    # rather than silently dropping occlusion-freeze / fused out-projection.
+    if occ_logit is not None:
+        kw["occ_logit"] = occ_logit
+    if occ_logit_mid is not None:
+        kw["occ_logit_mid"] = occ_logit_mid
+    if wo_fn is not None:
+        kw["wo_fn"] = wo_fn
+    return fn(x_flat, q_flat, k_flat, v_flat, **kw)
+
+
 def _gdn2_fast_post_qkv(
     mixer: FrameChunkGatedDeltaNet2,
     x_flat: torch.Tensor,
@@ -2165,9 +2260,19 @@ def _gdn2_fast_post_qkv(
     is_5d: bool,
     n_prefix_tokens: int = 0,
     frame_vis: torch.Tensor | None = None,
+    occ_logit: torch.Tensor | None = None,
+    occ_logit_mid: torch.Tensor | None = None,
     init_state: torch.Tensor | None = None,
     return_state: bool = False,
+    wo_fn: Any = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    if _gdn2_needs_upstream(mixer, occ_logit, occ_logit_mid):
+        return _gdn2_delegate_post_qkv(
+            mixer, "_orig_gdn2_fast_post_qkv", x_flat, q_flat, k_flat, v_flat,
+            B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens, frame_vis=frame_vis,
+            occ_logit=occ_logit, occ_logit_mid=occ_logit_mid, init_state=init_state,
+            return_state=return_state, wo_fn=wo_fn,
+        )
     T, H_sp, W_sp = int(thw[0]), int(thw[1]), int(thw[2])
     N = H_sp * W_sp
     R = int(n_prefix_tokens)
@@ -2182,14 +2287,14 @@ def _gdn2_fast_post_qkv(
         and (D % 2 == 0)
     )
     if not can_fast:
-        # Clean exact PyTorch/orig fallback on CPU or unsupported D
-        orig_fwd = getattr(mixer, "_orig_gdn2_forward", None)
-        if orig_fwd is not None and not is_5d:
-            return orig_fwd(
-                x_flat, grid_thw=thw, n_prefix_tokens=R,
-                frame_vis=frame_vis, init_state=init_state, return_state=return_state,
-            )
-        raise RuntimeError(f"Unsupported gdn2_fast config: cuda={q_flat.is_cuda}, dtype={q_flat.dtype}, D={D}")
+        # Exact upstream post-QKV fallback on CPU / unsupported D (uses the PRE-PROJECTED q/k/v, so fused
+        # NVFP4/MXFP8 QKV producers and `wo_fn` stay honoured instead of re-projecting x_flat).
+        return _gdn2_delegate_post_qkv(
+            mixer, "_orig_gdn2_fast_post_qkv", x_flat, q_flat, k_flat, v_flat,
+            B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=R, frame_vis=frame_vis,
+            occ_logit=None, occ_logit_mid=None, init_state=init_state,
+            return_state=return_state, wo_fn=wo_fn,
+        )
 
     compiling = torch.compiler.is_compiling()
 
@@ -2204,6 +2309,9 @@ def _gdn2_fast_post_qkv(
     pin_t0 = bool(mixer.pin_t0_vis and T > 0)
     if pin_t0 and T == 1:
         vis_in = torch.ones((B, 1), device=x_flat.device, dtype=torch.float32)
+        if frame_vis is None and torch.is_grad_enabled():
+            # Mirror upstream: touch vis_proj with zero weight so DDP(find_unused_parameters=False) never hangs at T=1.
+            vis_in = vis_in + 0.0 * mixer.vis_proj(x_pool).reshape(B, 1).float()
         vis_is_logit = False
     elif frame_vis is not None:
         vis_in = frame_vis.reshape(B, T)
@@ -2249,7 +2357,7 @@ def _gdn2_fast_post_qkv(
         )
 
     o_flat = out_4d.reshape(B, L, mixer.d_attn)
-    out = mixer.wo(o_flat) if mixer.wo is not None else o_flat
+    out = (wo_fn(o_flat) if wo_fn is not None else mixer.wo(o_flat)) if mixer.wo is not None else o_flat
     if is_5d:
         out_dim = mixer.d_model if mixer.wo is not None else mixer.d_attn
         out = out.view(B, T, H_sp, W_sp, out_dim)
@@ -2265,6 +2373,8 @@ def _gdn2_fast_forward(
     grid_thw: tuple[int, int, int] | None = None,
     n_prefix_tokens: int = 0,
     frame_vis: torch.Tensor | None = None,
+    occ_logit: torch.Tensor | None = None,
+    occ_logit_mid: torch.Tensor | None = None,
     init_state: torch.Tensor | None = None,
     return_state: bool = False,
     prompt_mask: torch.Tensor | None = None,
@@ -2272,8 +2382,18 @@ def _gdn2_fast_forward(
     v0_resid: torch.Tensor | None = None,
     v_resid_lambda: torch.Tensor | float | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    del prompt_mask, conditioning, v0_resid, v_resid_lambda
-    if not x.is_cuda or self.backend == "pytorch" or self.head_dim not in (16, 32, 64, 128):
+    del prompt_mask, conditioning, v0_resid, v_resid_lambda  # upstream also ignores these compat kwargs
+    if (
+        not x.is_cuda
+        or self.backend == "pytorch"
+        or self.head_dim not in (16, 32, 64, 128)
+        or _gdn2_needs_upstream(self, occ_logit, occ_logit_mid)
+    ):
+        occ_kw: dict[str, Any] = {}
+        if occ_logit is not None:
+            occ_kw["occ_logit"] = occ_logit
+        if occ_logit_mid is not None:
+            occ_kw["occ_logit_mid"] = occ_logit_mid
         return self._orig_gdn2_forward(  # type: ignore[attr-defined]
             x,
             grid_thw=grid_thw,
@@ -2281,6 +2401,7 @@ def _gdn2_fast_forward(
             frame_vis=frame_vis,
             init_state=init_state,
             return_state=return_state,
+            **occ_kw,
         )
 
     is_5d = x.ndim == 5
@@ -2324,13 +2445,31 @@ def patch_gdn2_fast(model: nn.Module) -> int:
     (seamless stacking with `fp8_trunk` `P0-K3` `_gdn2_post_qkv`!) and marks
     `mixer._gdn2_fast_patched = True` (so `compile_stem`'s `_patch_gdn2_compiled_prologue`
     yields cleanly without overwriting). Returns the number of patched modules.
+
+    bb0530a+ upstream (`gdn2_upstream_native_gen10()`): upstream ctor already sets `_gdn2_fast_patched=True`
+    (-> 0 here). If that flag was cleared explicitly, the module is still covered by DELEGATION: no lab
+    override is installed (any stale lab override is removed) so upstream's Gluon sm103 / Wave-6 /
+    occ-freeze / `wo_fn` dispatch runs, and it is counted with `_gdn2_fast_delegated_upstream=True`.
     """
+    native = gdn2_upstream_native_gen10()
     patched = 0
     for mod in model.modules():
         if isinstance(mod, FrameChunkGatedDeltaNet2):
+            if native:
+                # Native check FIRST (#1378 [P1-5]): a stale legacy install (marker already True) must still be
+                # stripped so upstream's Gluon/W6/occ/`wo_fn` dispatch runs; pristine modules (ctor marker) -> 0.
+                stripped = restore_upstream_gdn2_methods(mod)
+                if getattr(mod, "_gdn2_fast_patched", False) and not stripped:
+                    continue
+                mod._gdn2_fast_patched = True  # type: ignore[attr-defined]
+                mod._gdn2_fast_delegated_upstream = True  # type: ignore[attr-defined]
+                patched += 1
+                continue
             if getattr(mod, "_gdn2_fast_patched", False):
                 continue
             mod._orig_gdn2_forward = mod.forward  # type: ignore[attr-defined]
+            if hasattr(mod, "_forward_from_qkv"):
+                mod._orig_gdn2_fast_post_qkv = mod._forward_from_qkv  # type: ignore[attr-defined]
             mod.forward = types.MethodType(_gdn2_fast_forward, mod)  # type: ignore[method-assign]
 
             def _bound_post_qkv(
@@ -2345,13 +2484,20 @@ def patch_gdn2_fast(model: nn.Module) -> int:
                 thw: tuple[int, int, int],
                 is_5d: bool,
                 n_prefix_tokens: int = 0,
-            ) -> torch.Tensor:
-                out = _gdn2_fast_post_qkv(
+                frame_vis: torch.Tensor | None = None,
+                occ_logit: torch.Tensor | None = None,
+                occ_logit_mid: torch.Tensor | None = None,
+                init_state: torch.Tensor | None = None,
+                return_state: bool = False,
+                wo_fn: Any = None,
+            ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+                # Full upstream signature: frame_vis/init_state/return_state were previously dropped here.
+                return _gdn2_fast_post_qkv(
                     m, x_flat, q_flat, k_flat, v_flat,
                     B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens,
+                    frame_vis=frame_vis, occ_logit=occ_logit, occ_logit_mid=occ_logit_mid,
+                    init_state=init_state, return_state=return_state, wo_fn=wo_fn,
                 )
-                assert isinstance(out, torch.Tensor)
-                return out
 
             mod._forward_from_qkv = types.MethodType(_bound_post_qkv, mod)  # type: ignore[attr-defined]
             mod._gdn2_fast_patched = True  # type: ignore[attr-defined]
@@ -2363,5 +2509,7 @@ def patch_gdn2_fast(model: nn.Module) -> int:
 
 
 __all__ = [
+    "gdn2_upstream_native_gen10",
     "patch_gdn2_fast",
+    "restore_upstream_gdn2_methods",
 ]

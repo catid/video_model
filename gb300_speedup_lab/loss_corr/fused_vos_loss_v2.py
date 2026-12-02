@@ -23,7 +23,8 @@ mode and regional `torch.compile(mode="default", dynamic=False)`:
 """
 from __future__ import annotations
 
-from typing import Any, Sequence
+import contextlib
+from typing import Any, Iterator, Sequence
 
 import torch
 import torch.nn as nn
@@ -33,6 +34,8 @@ import triton.language as tl
 
 from second_opt.vos.metrics import (
     VOSLoss,
+    _compute_joint_empty_loss,
+    _morphological_boundary_band,
     _sampled_lovasz_hinge_visible,
     compute_corr_aux_loss,
     compute_pointrend_loss,
@@ -3353,6 +3356,8 @@ class FusedVOSLossV2(VOSLoss):
     ) -> None:
         self._bufs_ready: bool = False
         super().__init__(*args, **kwargs)
+        for _name in _FV2_UNSUPPORTED_TERMS:
+            _fv2_reject_term(_name, getattr(self, _name, 0.0))
         if lovasz_mode not in ("hist_exact", "tile_stratified", "ref"):
             raise ValueError(f"Unsupported lovasz_mode={lovasz_mode!r}")
         self.lovasz_mode = str(lovasz_mode)
@@ -3361,45 +3366,289 @@ class FusedVOSLossV2(VOSLoss):
 
     def _init_gpu_weight_buffers(self, device: torch.device | str | None = None) -> None:
         dev = torch.device(device) if device is not None else torch.device("cpu")
-        for name in _ANNEALED_WEIGHT_FIELDS:
-            val = float(getattr(self, name))
+        with torch.inference_mode(False):
+            for name in _ANNEALED_WEIGHT_FIELDS:
+                val = float(getattr(self, name))
+                self.register_buffer(
+                    f"_buf_{name}",
+                    torch.tensor(val, dtype=torch.float32, device=dev),
+                    persistent=False,
+                )
+                setattr(self, f"_en_{name}", val > 0.0)
             self.register_buffer(
-                f"_buf_{name}",
-                torch.tensor(val, dtype=torch.float32, device=dev),
+                "_buf_lov_seed",
+                torch.tensor(1337, dtype=torch.int32, device=dev),
                 persistent=False,
             )
-            setattr(self, f"_en_{name}", val > 0.0)
-        self.register_buffer(
-            "_buf_lov_seed",
-            torch.tensor(1337, dtype=torch.int32, device=dev),
-            persistent=False,
-        )
         self._en_occ_pos_weight_ne1 = abs(float(self.occ_pos_weight) - 1.0) > 1e-9
+        for _sname in (
+            "ohem_weight",
+            "tversky_weight",
+            "prompt_recon_weight",
+            "occ_weight",
+            "focal_weight",
+            "boundary_weight",
+            "ohem_label_smoothing",
+            "scale_area_beta",
+        ):
+            setattr(self, f"_en_{_sname}", float(getattr(self, _sname, 0.0)) > 0.0)
+        self._en_ohem_pos_weight_ne1 = abs(float(self.ohem_pos_weight) - 1.0) > 1e-9
+        self._sticky_ohem_max_frac = float(min(1.0, max(0.35, float(self.ohem_top_frac))))
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _ensure_lov_seed_slot
+
+        _ensure_lov_seed_slot(self)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state.pop("_compiled_call_impl", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        st = dict(state)
+        st.pop("_compiled_call_impl", None)
+        self.__dict__.update(st)
+        object.__setattr__(self, "_gb300_dp_replica", False)
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _register_lov_seed_slot
+
+        _register_lov_seed_slot(self)
+
+    def __copy__(self) -> Any:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _private_ro_ctx,
+            _register_lov_seed_slot,
+        )
+
+        cp = self.__class__.__new__(self.__class__)
+        cp.__dict__.update(self.__dict__)
+        cp.__dict__.pop("_compiled_call_impl", None)
+        object.__setattr__(cp, "_gb300_dp_replica", False)
+        object.__setattr__(cp, "_buffers", dict(self._buffers))
+        with _private_ro_ctx():
+            for bk in list(cp._buffers.keys()):
+                cur_b = cp._buffers.get(bk)
+                if isinstance(cur_b, torch.Tensor) and not cur_b.is_meta:
+                    cp._buffers[bk] = cur_b.detach().clone()
+        _register_lov_seed_slot(cp)
+        return cp
+
+    def _replicate_for_data_parallel(self) -> Any:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _private_ro_ctx,
+            _register_lov_seed_slot,
+        )
+
+        replica = super()._replicate_for_data_parallel()
+        replica.__dict__.pop("_compiled_call_impl", None)
+        object.__setattr__(replica, "_gb300_dp_replica", True)
+        with _private_ro_ctx():
+            for bk in list(replica._buffers.keys()):
+                cur_b = replica._buffers.get(bk)
+                if isinstance(cur_b, torch.Tensor) and not cur_b.is_meta:
+                    replica._buffers[bk] = cur_b.detach().clone()
+        _register_lov_seed_slot(replica)
+        return replica
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        # Keep FP32 scalar buffers in exact `torch.float32` (and `_buf_lov_seed` in `int32`) across `.bfloat16()` / `.half()` /
+        # `.double()`, moving device only (`#1674-1`), handling full/partial `meta -> to_empty` (`#1845-4b` / `#1853-2a`),
+        # preserving direct edits across `real -> meta -> to_empty` (`#1872-3c`), and rolling back on exception (`#1872-4c`).
+        orig_buffers = dict(self._buffers)
+        meta_snap: dict[str, torch.Tensor] = self.__dict__.get("_meta_pre_snapshot", {})
+        if not isinstance(meta_snap, dict):
+            meta_snap = {}
+        with torch.inference_mode(False):
+            pre_f32 = {
+                f"_buf_{name}": (self._buffers[f"_buf_{name}"], self._buffers[f"_buf_{name}"].detach().clone(), name)
+                for name in _ANNEALED_WEIGHT_FIELDS
+                if f"_buf_{name}" in self._buffers and isinstance(self._buffers[f"_buf_{name}"], torch.Tensor)
+            }
+            seed_ref = self._buffers.get("_buf_lov_seed")
+            pre_seed = (seed_ref, seed_ref.detach().clone()) if isinstance(seed_ref, torch.Tensor) else None
+        try:
+            ret = super()._apply(fn, recurse=recurse)
+            with torch.inference_mode(False):
+                new_meta_snap = dict(meta_snap)
+                for k, (old_ref, old_t, name) in pre_f32.items():
+                    cur_t = self._buffers.get(k)
+                    if not isinstance(cur_t, torch.Tensor):
+                        continue
+                    if old_t.is_meta:
+                        if cur_t.is_meta:
+                            if cur_t.dtype != torch.float32:
+                                self._buffers[k] = torch.empty(old_t.shape, dtype=torch.float32, device="meta")
+                        elif k in new_meta_snap:
+                            self._buffers[k] = new_meta_snap.pop(k).to(device=cur_t.device, dtype=torch.float32)
+                        else:
+                            self._buffers[k] = torch.tensor(
+                                float(getattr(self, name, 0.0)), dtype=torch.float32, device=cur_t.device
+                            )
+                    elif cur_t.is_meta:
+                        new_meta_snap[k] = old_t.detach().to(device="cpu", dtype=torch.float32).clone()
+                        if cur_t.dtype != torch.float32:
+                            self._buffers[k] = torch.empty(old_t.shape, dtype=torch.float32, device="meta")
+                    elif (cur_t is not old_ref) or cur_t.dtype != torch.float32 or cur_t.device != old_t.device:
+                        self._buffers[k] = old_t.to(device=cur_t.device, dtype=torch.float32)
+                        new_meta_snap.pop(k, None)
+                cur_seed = self._buffers.get("_buf_lov_seed")
+                if pre_seed is not None and isinstance(cur_seed, torch.Tensor):
+                    seed_old_ref, seed_old_t = pre_seed
+                    if seed_old_t.is_meta:
+                        if cur_seed.is_meta:
+                            if cur_seed.dtype != torch.int32:
+                                self._buffers["_buf_lov_seed"] = torch.empty(seed_old_t.shape, dtype=torch.int32, device="meta")
+                        elif "_buf_lov_seed" in new_meta_snap:
+                            self._buffers["_buf_lov_seed"] = new_meta_snap.pop("_buf_lov_seed").to(
+                                device=cur_seed.device, dtype=torch.int32
+                            )
+                        else:
+                            self._buffers["_buf_lov_seed"] = torch.tensor(
+                                int(self.__dict__.get("_py_lov_seed", 1337)), dtype=torch.int32, device=cur_seed.device
+                            )
+                    elif cur_seed.is_meta:
+                        new_meta_snap["_buf_lov_seed"] = seed_old_t.detach().to(device="cpu", dtype=torch.int32).clone()
+                        if cur_seed.dtype != torch.int32:
+                            self._buffers["_buf_lov_seed"] = torch.empty(seed_old_t.shape, dtype=torch.int32, device="meta")
+                    elif (cur_seed is not seed_old_ref) or cur_seed.dtype != torch.int32 or cur_seed.device != seed_old_t.device:
+                        self._buffers["_buf_lov_seed"] = seed_old_t.to(device=cur_seed.device, dtype=torch.int32)
+                        new_meta_snap.pop("_buf_lov_seed", None)
+                object.__setattr__(self, "_meta_pre_snapshot", new_meta_snap)
+        except BaseException:
+            self._buffers.clear()
+            self._buffers.update(orig_buffers)
+            raise
+        return ret
 
     def _sync_weight_buf(self, name: str, val: float) -> None:
         buf = getattr(self, f"_buf_{name}", None)
         if buf is not None:
-            buf.fill_(float(val))
-        object.__setattr__(self, f"_en_{name}", float(val) > 0.0)
+            if buf.is_meta:
+                msnap = self.__dict__.get("_meta_pre_snapshot")
+                if isinstance(msnap, dict) and isinstance(msnap.get(f"_buf_{name}"), torch.Tensor):
+                    new_msnap = dict(msnap)
+                    with torch.inference_mode(False), torch.no_grad():
+                        b_copy = msnap[f"_buf_{name}"].detach().clone()
+                        b_copy.fill_(float(val))
+                    new_msnap[f"_buf_{name}"] = b_copy
+                    object.__setattr__(self, "_meta_pre_snapshot", new_msnap)
+            else:
+                from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _private_ro_ctx
+
+                with _private_ro_ctx(buf), torch.no_grad():
+                    if buf.is_inference() and not isinstance(buf, torch._subclasses.FakeTensor):
+                        buf = buf.detach().clone()
+                        self._buffers[f"_buf_{name}"] = buf
+                    buf.fill_(float(val))
+        sticky = bool(self.__dict__.get("_sticky_enable_gates", False))
+        if float(val) > 0.0:
+            object.__setattr__(self, f"_en_{name}", True)
+        elif not sticky:
+            object.__setattr__(self, f"_en_{name}", False)
         if name == "occ_pos_weight":
-            object.__setattr__(self, "_en_occ_pos_weight_ne1", abs(float(val) - 1.0) > 1e-9)
+            if abs(float(val) - 1.0) > 1e-9:
+                object.__setattr__(self, "_en_occ_pos_weight_ne1", True)
+            elif not sticky:
+                object.__setattr__(self, "_en_occ_pos_weight_ne1", False)
+        elif name == "ohem_top_frac":
+            prev_hw = float(self.__dict__.get("_sticky_ohem_max_frac", 0.35))
+            if float(val) > prev_hw:
+                object.__setattr__(self, "_sticky_ohem_max_frac", float(min(1.0, float(val))))
 
     def __setattr__(self, name: str, value: Any) -> None:
+        # Direct assignment (e.g. annealing `crit.distractor_loss_weight = w`) must fail closed exactly like `set_*`.
+        if name in _FV2_UNSUPPORTED_TERMS or name in _FV2_GEN9_TERMS:
+            _fv2_reject_term(name, value)
+        if name in ("distractor_topk_pixels", "distractor_min_pixels", "distractor_topk_blend"):
+            from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _coerce_scalar_float, _to_f32_scalar
+
+            fv_d = _coerce_scalar_float(name, value)
+            if name == "distractor_topk_pixels":
+                if int(fv_d) > 0:
+                    raise NotImplementedError(
+                        f"FusedVOSLossV2 does not implement `{name}` (got {value!r})"
+                    )
+                return
+            if name == "distractor_min_pixels":
+                if _to_f32_scalar(fv_d) != 4.0:
+                    raise NotImplementedError(
+                        f"FusedVOSLossV2 does not implement `{name} != 4.0` (got {value!r})"
+                    )
+                return
+            raise NotImplementedError(
+                f"FusedVOSLossV2 does not implement `{name}` (got {value!r})"
+            )
+        if (
+            self.__dict__.get("_gb300_dp_replica", False)
+            and name.startswith("_buf_")
+            and name in self._buffers
+            and isinstance(value, torch.Tensor)
+            and not torch.compiler.is_compiling()
+            and not value.is_meta
+            and not isinstance(value, torch._subclasses.FakeTensor)
+        ):
+            from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _private_ro_ctx
+
+            with _private_ro_ctx(value):
+                value = value.detach().clone()
         super().__setattr__(name, value)
-        if name in _ANNEALED_WEIGHT_FIELDS_SET and self.__dict__.get("_bufs_ready", False):
-            self._sync_weight_buf(name, float(value))
+        if self.__dict__.get("_bufs_ready", False):
+            sticky = bool(self.__dict__.get("_sticky_enable_gates", False))
+            if name in _ANNEALED_WEIGHT_FIELDS_SET:
+                self._sync_weight_buf(name, float(value))
+            elif name in (
+                "ohem_weight",
+                "tversky_weight",
+                "prompt_recon_weight",
+                "occ_weight",
+                "focal_weight",
+                "boundary_weight",
+                "ohem_label_smoothing",
+                "scale_area_beta",
+            ):
+                if float(value) > 0.0:
+                    object.__setattr__(self, f"_en_{name}", True)
+                elif not sticky and f"_en_{name}" in self.__dict__:
+                    object.__setattr__(self, f"_en_{name}", False)
+            elif name == "ohem_pos_weight":
+                if abs(float(value) - 1.0) > 1e-9:
+                    object.__setattr__(self, "_en_ohem_pos_weight_ne1", True)
+                elif not sticky and "_en_ohem_pos_weight_ne1" in self.__dict__:
+                    object.__setattr__(self, "_en_ohem_pos_weight_ne1", False)
 
     def _ensure_buffers_device(self, device: torch.device) -> None:
-        buf0 = self._buf_aux_weight
-        if buf0.device != device and not torch.compiler.is_compiling():
-            for name in _ANNEALED_WEIGHT_FIELDS:
-                bname = f"_buf_{name}"
-                setattr(self, bname, getattr(self, bname).to(device=device))
-            self._buf_lov_seed = self._buf_lov_seed.to(device=device)
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _ensure_lov_seed_slot
+
+        if not torch.compiler.is_compiling():
+            _ensure_lov_seed_slot(self)
+            buf0 = self._buf_aux_weight
+            need_move = buf0.device != device or buf0.is_inference() or self._buf_lov_seed.is_inference()
+            if need_move:
+                with torch.inference_mode(False):
+                    for name in _ANNEALED_WEIGHT_FIELDS:
+                        bname = f"_buf_{name}"
+                        b = getattr(self, bname)
+                        self._buffers[bname] = b.detach().to(device=device, dtype=torch.float32).clone()
+                    self._buffers["_buf_lov_seed"] = (
+                        self._buf_lov_seed.detach().to(device=device, dtype=torch.int32).clone()
+                    )
 
     def _get_buf(self, name: str, device: torch.device) -> torch.Tensor:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _ensure_lov_seed_slot,
+            _private_ro_ctx,
+            _snap_ro_buf,
+            _vos_q4_snap_mod_buf_op,
+        )
+
+        if torch.compiler.is_compiling():
+            ref_t = torch.empty((), device=device, dtype=torch.float32)
+            return _vos_q4_snap_mod_buf_op(ref_t, _ensure_lov_seed_slot(self), f"_buf_{name}", [])
         buf = getattr(self, f"_buf_{name}")
-        return buf if buf.device == device else buf.to(device=device)
+        if buf.device == device and not buf.is_inference():
+            out = buf
+        else:
+            with _private_ro_ctx(buf):
+                out = buf.detach().to(device=device).clone()
+        return _snap_ro_buf(out)
 
     def set_ohem_top_frac(self, frac: float) -> None:
         super().set_ohem_top_frac(frac)
@@ -3431,10 +3680,70 @@ class FusedVOSLossV2(VOSLoss):
     def set_corr_aux_weight(self, weight: float) -> None:
         super().set_corr_aux_weight(weight)
 
-    def _advance_lov_seed(self, device: torch.device) -> torch.Tensor:
-        # 0-D GPU int32 buffer increment: fresh Lovasz PRNG every step even under torch.compile (0 recompiles!)
-        self._buf_lov_seed.add_(1000003)
-        return self._get_buf("lov_seed", device)
+    # ---- Fail-closed guards for upstream `VOSLoss` terms this fused path does NOT implement (6c29c46+) -----------
+    # `train_vos` only forwards `unc_logits` / `pass1_mask_logits_s4` / `distractor_mask` when the criterion's forward
+    # signature accepts them, so a non-zero weight here would otherwise be SILENTLY dropped.
+    def set_unc_weight(self, weight: float) -> None:
+        _fv2_reject_term("unc_weight", weight)
+        self.unc_weight = 0.0
+
+    def set_pass1_aux_weight(self, weight: float) -> None:
+        _fv2_reject_term("pass1_aux_weight", weight)
+        self.pass1_aux_weight = 0.0
+
+    def set_distractor_loss_weight(self, weight: float) -> None:
+        _fv2_reject_term("distractor_loss_weight", weight)
+        self.distractor_loss_weight = 0.0
+
+    def set_distractor_topk_pixels(self, k: int) -> None:
+        setattr(self, "distractor_topk_pixels", k)
+
+    def set_distractor_min_pixels(self, min_pixels: float) -> None:
+        setattr(self, "distractor_min_pixels", min_pixels)
+
+    def set_distractor_topk_blend(self, blend: float) -> None:
+        setattr(self, "distractor_topk_blend", blend)
+
+    def set_proto_loss_weight(self, weight: float) -> None:
+        _fv2_reject_term("proto_loss_weight", weight)
+
+    def set_flicker_loss_weight(self, weight: float) -> None:
+        _fv2_reject_term("flicker_loss_weight", weight)
+
+    def set_flicker_occ_weight(self, weight: float) -> None:
+        _fv2_reject_term("flicker_occ_weight", weight)
+
+    def set_occ_brier_weight(self, weight: float) -> None:
+        _fv2_reject_term("occ_brier_weight", weight)
+
+    def _advance_lov_seed(self, device: torch.device, x_ref: torch.Tensor | None = None) -> torch.Tensor:
+        # 0-D GPU int32 buffer increment: fresh Lovasz PRNG every step even under torch.compile (`_EffectType.ORDERED`
+        # `MUST_SAVE`, 0 recompiles, 0 HOP mutations, `#1700-4c`) and exact Pass-1 replay across nested `checkpoint` (`#1669-7`).
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _ensure_lov_seed_slot,
+            _loss_ckpt_record_or_replay,
+            _private_ro_ctx,
+            _vos_q4_advance_lov_seed_op,
+        )
+
+        if torch.compiler.is_compiling():
+            ref_t = x_ref.detach() if x_ref is not None else torch.empty((), device=device, dtype=torch.float32)
+            return _vos_q4_advance_lov_seed_op(ref_t, _ensure_lov_seed_slot(self), 1000003, True)
+
+        def _adv() -> torch.Tensor:
+            with _private_ro_ctx(self._buf_lov_seed):
+                b = self._buf_lov_seed
+                if b.is_inference():
+                    b = b.detach().clone()
+                    self._buffers["_buf_lov_seed"] = b
+                b.detach().add_(1000003)
+                return b.detach().to(device=device, dtype=torch.int32).clone()
+
+        out = _loss_ckpt_record_or_replay(_adv, sac_op_tag="fv2_adv_lov_seed")
+        if out.device == device:
+            return out
+        with _private_ro_ctx(out):
+            return out.to(device=device)
 
     def _lightweight_mask_loss_v2(
         self,
@@ -3449,9 +3758,11 @@ class FusedVOSLossV2(VOSLoss):
         is_soft_targets: bool = False,
     ) -> torch.Tensor:
         if logits_sub.shape[1] == 0:
-            return logits_sub.sum().float() * 0.0
+            return logits_sub.sum(dtype=torch.float32) * 0.0
         dev = logits_sub.device
         empty_t = torch.empty((1,), dtype=torch.float32, device=dev)
+        eff_ow = self.ohem_weight if bool(self.__dict__.get("_en_ohem_weight", self.ohem_weight > 0.0)) else 0.0
+        eff_tw = self.tversky_weight if bool(self.__dict__.get("_en_tversky_weight", self.tversky_weight > 0.0)) else 0.0
         lw_args = (
             logits_sub,
             targets_sub,
@@ -3464,17 +3775,17 @@ class FusedVOSLossV2(VOSLoss):
             scale_w_override if scale_w_override is not None else empty_t,
             scale_w_override is not None,
             self._get_buf("empty_max_logit_weight", dev),
-            self.ohem_weight,
-            self.ohem_pos_weight,
-            self.ohem_label_smoothing,
-            self.tversky_weight,
+            eff_ow,
+            self.ohem_pos_weight if bool(self.__dict__.get("_en_ohem_pos_weight_ne1", True)) else 1.0,
+            self.ohem_label_smoothing if bool(self.__dict__.get("_en_ohem_label_smoothing", True)) else 0.0,
+            eff_tw,
             self.tversky_alpha,
             self.tversky_beta,
             self.dice_eps,
             self._en_empty_max_logit_weight,
             self.empty_topk_pixels,
             self.empty_max_logit_margin,
-            self.scale_area_beta,
+            self.scale_area_beta if bool(self.__dict__.get("_en_scale_area_beta", True)) else 0.0,
             self.scale_area_ref,
             self.scale_area_min,
             self.scale_area_max,
@@ -3501,7 +3812,7 @@ class FusedVOSLossV2(VOSLoss):
     ):
         bsz, t_sub, _, h, w = logits_sub.shape
         device = logits_sub.device
-        zero = logits_sub.sum().float() * 0.0
+        zero = logits_sub.sum(dtype=torch.float32) * 0.0
         if t_sub == 0:
             e2 = torch.zeros((bsz, 0), dtype=torch.float32, device=device)
             e1 = torch.zeros((0, 1), dtype=torch.float32, device=device)
@@ -3512,14 +3823,14 @@ class FusedVOSLossV2(VOSLoss):
         has_sw_ov = scale_w_override is not None
         empty_t = torch.empty((1,), dtype=torch.float32, device=device)
 
-        do_ohem = self.ohem_weight > 0.0
-        do_tversky = self.tversky_weight > 0.0
+        do_ohem = bool(self.__dict__.get("_en_ohem_weight", self.ohem_weight > 0.0))
+        do_tversky = bool(self.__dict__.get("_en_tversky_weight", self.tversky_weight > 0.0))
         do_bd_tversky = (not lightweight) and self._en_boundary_tversky_weight
         do_empty = self._en_empty_max_logit_weight
         do_topz = do_empty or need_topz_for_joint
         do_lovasz = (not lightweight) and self._en_lovasz_weight
         use_ref_lovasz = do_lovasz and (self.lovasz_mode == "ref")
-        lov_seed_buf = self._advance_lov_seed(device)
+        lov_seed_buf = self._advance_lov_seed(device, x_ref=logits_sub)
 
         core_args = (
             logits_sub,
@@ -3534,9 +3845,9 @@ class FusedVOSLossV2(VOSLoss):
             has_sw_ov,
             self._get_buf("ohem_top_frac", device),
             self.ohem_min_pixels,
-            self.ohem_pos_weight,
-            self.ohem_label_smoothing,
-            self.boundary_weight,
+            self.ohem_pos_weight if bool(self.__dict__.get("_en_ohem_pos_weight_ne1", True)) else 1.0,
+            self.ohem_label_smoothing if bool(self.__dict__.get("_en_ohem_label_smoothing", True)) else 0.0,
+            self.boundary_weight if bool(self.__dict__.get("_en_boundary_weight", True)) else 0.0,
             self.boundary_radius,
             self.tversky_alpha,
             self.tversky_beta,
@@ -3544,7 +3855,7 @@ class FusedVOSLossV2(VOSLoss):
             self.empty_topk_pixels,
             self.lovasz_num_points,
             self.lovasz_error_ordered,
-            self.scale_area_beta,
+            self.scale_area_beta if bool(self.__dict__.get("_en_scale_area_beta", True)) else 0.0,
             self.scale_area_ref,
             self.scale_area_min,
             self.scale_area_max,
@@ -3608,9 +3919,9 @@ class FusedVOSLossV2(VOSLoss):
             loss_empty = zero
 
         total = (
-            self.ohem_weight * loss_ohem
+            (self.ohem_weight if do_ohem else 0.0) * loss_ohem
             + self._get_buf("lovasz_weight", device) * loss_lovasz
-            + self.tversky_weight * loss_tversky
+            + (self.tversky_weight if do_tversky else 0.0) * loss_tversky
             + self._get_buf("boundary_tversky_weight", device) * loss_bd_tversky
             + self._get_buf("empty_max_logit_weight", device) * loss_empty
         )
@@ -3629,6 +3940,367 @@ class FusedVOSLossV2(VOSLoss):
             emp_fw_2d,
         )
 
+    def _sticky_mask_loss_v1_cpu(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        pixel_valid: torch.Tensor | None,
+        frame_valid: torch.Tensor,
+        sample_weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz, t_sub, _, h, w = logits.shape
+        zero = logits.sum() * 0.0
+        if bsz == 0 or t_sub == 0 or (h * w) == 0:
+            return zero, zero, zero
+        bce_raw = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+        probs = torch.sigmoid(logits)
+        if bool(self.__dict__.get("_en_focal_weight", self.focal_weight > 0.0)):
+            p_t = probs * targets + (1.0 - probs) * (1.0 - targets)
+            alpha_t = float(self.focal_alpha) * targets + (1.0 - float(self.focal_alpha)) * (1.0 - targets)
+            focal_raw = alpha_t * ((1.0 - p_t).clamp(min=0.0) ** float(self.focal_gamma)) * bce_raw
+            pix_loss = float(self.bce_weight) * bce_raw + float(self.focal_weight) * focal_raw
+        else:
+            pix_loss = float(self.bce_weight) * bce_raw
+        if bool(self.__dict__.get("_en_boundary_weight", self.boundary_weight > 0.0)):
+            from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _no_sac_ctx
+
+            with torch.no_grad(), _no_sac_ctx(targets):
+                r_v1 = int(self.boundary_radius)
+                band = (
+                    torch.zeros_like(targets)
+                    if r_v1 <= 0
+                    else _morphological_boundary_band(
+                        targets.reshape(bsz * t_sub, 1, h, w), radius=r_v1
+                    ).reshape(bsz, t_sub, 1, h, w)
+                )
+                b_mult = 1.0 + float(self.boundary_weight) * band
+                pix_w: torch.Tensor | None = b_mult if pixel_valid is None else (pixel_valid * b_mult)
+        else:
+            pix_w = pixel_valid
+        if pix_w is None:
+            has_valid_pix = frame_valid
+            frame_bce_focal = pix_loss.mean(dim=(2, 3, 4))
+        else:
+            frame_pix_denom = pix_w.sum(dim=(2, 3, 4))
+            has_valid_pix = (frame_pix_denom > 0.0).float() * frame_valid
+            frame_bce_focal = (pix_loss * pix_w).sum(dim=(2, 3, 4)) / frame_pix_denom.clamp(min=1.0)
+        if pixel_valid is None:
+            inter = (probs * targets).sum(dim=(2, 3, 4))
+            denom = probs.sum(dim=(2, 3, 4)) + targets.sum(dim=(2, 3, 4))
+        else:
+            p_masked = probs * pixel_valid
+            t_masked = targets * pixel_valid
+            inter = (p_masked * t_masked).sum(dim=(2, 3, 4))
+            denom = p_masked.sum(dim=(2, 3, 4)) + t_masked.sum(dim=(2, 3, 4))
+        deps = float(self.dice_eps)
+        frame_dice = 1.0 - (2.0 * inter + deps) / (denom + deps)
+        fw = has_valid_pix * sample_weights.view(bsz, 1)
+        fw_raw = fw.sum()
+        fw_sum = fw_raw.clamp(min=1.0)
+        any_valid = (fw_raw > 0.0).float()
+        loss_bf = (frame_bce_focal * fw).sum() / fw_sum * any_valid
+        loss_dice = (frame_dice * fw).sum() / fw_sum * any_valid
+        total = loss_bf + float(self.dice_weight) * loss_dice
+        return loss_bf, loss_dice, total
+
+    def _sticky_mask_loss_v2_cpu(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        pixel_valid: torch.Tensor | None,
+        frame_valid: torch.Tensor,
+        sample_weights: torch.Tensor,
+        *,
+        gt_vis_override: torch.Tensor | None = None,
+        scale_w_override: torch.Tensor | None = None,
+        is_soft_targets: bool = False,
+        lightweight: bool = False,
+        return_bd_tversky: bool = False,
+        return_top_z: bool = False,
+    ) -> tuple[Any, ...]:
+        """Pure-tensor sticky-gated CPU `v2` core: `0` `.item()` calls (`fullgraph=True, dynamic=True` clean, `#1669-P2`),
+        exact current-`k` OHEM mining even after `ohem_top_frac == 1.0 -> 0.25` (`#1669-3`), and `_snap_ro_buf` isolation."""
+        bsz, t_sub, _, h, w = logits.shape
+        zero = logits.sum() * 0.0
+        n_frames = bsz * t_sub
+        hw = h * w
+        if n_frames == 0 or hw == 0:
+            if return_bd_tversky and return_top_z:
+                return zero, zero, zero, zero, zero, zero, None, None
+            if return_bd_tversky:
+                return zero, zero, zero, zero, zero, zero
+            return zero, zero, zero, zero, zero
+
+        device = logits.device
+        en_ohem = bool(self.__dict__.get("_en_ohem_weight", self.ohem_weight > 0.0))
+        en_tv = bool(self.__dict__.get("_en_tversky_weight", self.tversky_weight > 0.0))
+        en_bd = bool(self.__dict__.get("_en_boundary_weight", self.boundary_weight > 0.0))
+        en_ls = bool(self.__dict__.get("_en_ohem_label_smoothing", self.ohem_label_smoothing > 0.0))
+        en_pw = bool(self.__dict__.get("_en_ohem_pos_weight_ne1", abs(float(self.ohem_pos_weight) - 1.0) > 1e-9))
+        en_sa = bool(self.__dict__.get("_en_scale_area_beta", self.scale_area_beta > 0.0))
+        en_lov = bool(self._en_lovasz_weight)
+        en_bdtv = bool(self._en_boundary_tversky_weight)
+        en_emp = bool(self._en_empty_max_logit_weight)
+
+        with torch.no_grad():
+            if pixel_valid is None:
+                valid_count = logits.new_ones((bsz, t_sub, hw)).sum(dim=-1)
+                has_valid_pix = frame_valid
+                fg_area = targets.sum(dim=(2, 3, 4)) if (gt_vis_override is None or scale_w_override is None) else None
+            else:
+                valid_count = pixel_valid.sum(dim=(2, 3, 4))
+                has_valid_pix = (valid_count > 0.0).float() * frame_valid
+                fg_area = (
+                    (targets * pixel_valid).sum(dim=(2, 3, 4))
+                    if (gt_vis_override is None or scale_w_override is None)
+                    else None
+                )
+            gt_vis = gt_vis_override if gt_vis_override is not None else (fg_area > 0.5).float()  # type: ignore[operator]
+            if scale_w_override is not None:
+                scale_w = scale_w_override
+            elif en_sa:
+                assert fg_area is not None
+                area_frac = (fg_area / valid_count.clamp(min=1.0)).clamp(min=float(self.scale_area_min))
+                scale_w = (float(self.scale_area_ref) / area_frac).pow(float(self.scale_area_beta)).clamp(
+                    min=1.0, max=float(self.scale_area_max)
+                )
+            else:
+                scale_w = torch.ones((bsz, t_sub), dtype=torch.float32, device=device)
+
+        fw = has_valid_pix * sample_weights.view(bsz, 1)
+        fw_raw = fw.sum()
+        fw_sum = fw_raw.clamp(min=1.0)
+        any_valid = (fw_raw > 0.0).float()
+        vis_fw = fw * gt_vis * scale_w
+        vis_raw = vis_fw.sum()
+        vis_fw_sum = vis_raw.clamp(min=1.0)
+        any_vis = (vis_raw > 0.0).float()
+        emp_fw = fw * (1.0 - gt_vis)
+        any_emp = (emp_fw.sum() > 0.0).float()
+
+        r_bd = int(self.boundary_radius)
+        band: torch.Tensor | None = None
+        if (not lightweight) and (en_ohem and en_bd or en_bdtv):
+            from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _no_sac_ctx
+
+            with torch.no_grad(), _no_sac_ctx(targets):
+                t_bin_bd = (targets > 0.0).float() if is_soft_targets else targets
+                band_raw = (
+                    torch.zeros_like(t_bin_bd)
+                    if r_bd <= 0
+                    else _morphological_boundary_band(t_bin_bd.reshape(n_frames, 1, h, w), radius=r_bd).reshape(
+                        bsz, t_sub, 1, h, w
+                    )
+                )
+                # Gate small spatial dims identically to `CompilableVOSLoss` without Python `SymInt` `<` branches!
+                min_hw_t = logits.new_ones((h,)).sum().minimum(logits.new_ones((w,)).sum())
+                band_ohem_ok = (min_hw_t >= float(max(32, 2 * max(0, r_bd) + 1))).to(dtype=torch.float32)
+                band_bdtv_ok = (min_hw_t >= float(2 * max(0, r_bd) + 1)).to(dtype=torch.float32)
+                band = band_raw
+        else:
+            band_ohem_ok = zero
+            band_bdtv_ok = zero
+
+        if en_ohem:
+            if en_ls and not is_soft_targets:
+                eps_ls = float(self.ohem_label_smoothing)
+                t_smooth = targets * (1.0 - eps_ls) + 0.5 * eps_ls
+                t_bce = torch.where(gt_vis.view(bsz, t_sub, 1, 1, 1) > 0.5, t_smooth, targets)
+            else:
+                t_bce = targets
+            if en_pw:
+                pw_t = logits.new_tensor(float(self.ohem_pos_weight))
+                bce_raw = F.binary_cross_entropy_with_logits(logits, t_bce, reduction="none", pos_weight=pw_t)
+            else:
+                bce_raw = F.binary_cross_entropy_with_logits(logits, t_bce, reduction="none")
+            if (not lightweight) and en_bd and band is not None:
+                with torch.no_grad():
+                    b_mult = 1.0 + (float(self.boundary_weight) * band_ohem_ok) * band
+                    pix_w: torch.Tensor | None = b_mult if pixel_valid is None else (pixel_valid * b_mult)
+            else:
+                pix_w = pixel_valid
+            if lightweight:
+                if pix_w is None:
+                    frame_ohem = bce_raw.mean(dim=(2, 3, 4))
+                else:
+                    frame_ohem = (bce_raw * pix_w).sum(dim=(2, 3, 4)) / pix_w.sum(dim=(2, 3, 4)).clamp(min=1.0)
+            else:
+                bce_flat = bce_raw.reshape(n_frames, hw)
+                pos_idx = torch.arange(hw, device=device, dtype=torch.float32).unsqueeze(0)
+                hw_f64 = logits.new_ones((hw,), dtype=torch.float64).sum()
+                hw_t = hw_f64.to(dtype=torch.float32)
+                k_min = hw_t.clamp(max=float(max(1, int(self.ohem_min_pixels))))
+                frac_f64 = self._get_buf("ohem_top_frac", device).to(dtype=torch.float64)
+                k_t = torch.minimum(
+                    torch.maximum(torch.round(frac_f64 * hw_f64).to(dtype=torch.float32), k_min),
+                    hw_t,
+                )
+                ohem_mask = (pos_idx < k_t).to(dtype=torch.float32)
+                if pix_w is None:
+                    with torch.no_grad():
+                        idx_ohem = torch.sort(bce_flat, dim=-1, descending=True).indices
+                    sel_bce = bce_flat.gather(1, idx_ohem)
+                    frame_ohem = ((sel_bce * ohem_mask).sum(dim=1) / k_t.clamp(min=1.0)).reshape(bsz, t_sub)
+                else:
+                    pw_flat = pix_w.reshape(n_frames, hw)
+                    with torch.no_grad():
+                        score_ohem = bce_flat * pw_flat
+                        if pixel_valid is not None:
+                            score_ohem = score_ohem.masked_fill(pixel_valid.reshape(n_frames, hw) <= 0.5, -1.0)
+                        idx_ohem = torch.sort(score_ohem, dim=-1, descending=True).indices
+                    sel_bce = bce_flat.gather(1, idx_ohem)
+                    sel_w = pw_flat.gather(1, idx_ohem) * ohem_mask
+                    frame_ohem = ((sel_bce * sel_w).sum(dim=1) / sel_w.sum(dim=1).clamp(min=1.0)).reshape(bsz, t_sub)
+            loss_ohem = (frame_ohem * fw).sum() / fw_sum * any_valid
+        else:
+            loss_ohem = zero
+
+        if (not lightweight) and en_lov:
+            t_lov = (targets > 0.0).float() if is_soft_targets else targets
+            pv_flat_lov = None if pixel_valid is None else pixel_valid.reshape(n_frames, hw)
+            frame_lovasz = _sampled_lovasz_hinge_visible(
+                logits.reshape(n_frames, hw),
+                t_lov.reshape(n_frames, hw),
+                pv_flat_lov,
+                n_pts=self.lovasz_num_points,
+                error_ordered=self.lovasz_error_ordered,
+            ).reshape(bsz, t_sub)
+            loss_lovasz = (frame_lovasz * vis_fw).sum() / vis_fw_sum * any_vis
+        else:
+            loss_lovasz = zero
+
+        need_probs = en_tv or ((not lightweight) and en_bdtv and band is not None)
+        probs_v2 = torch.sigmoid(logits) if need_probs else None
+        deps_v2 = float(self.dice_eps)
+        tva = float(self.tversky_alpha)
+        tvb = float(self.tversky_beta)
+        if en_tv:
+            assert probs_v2 is not None
+            if pixel_valid is None:
+                tp = (probs_v2 * targets).sum(dim=(2, 3, 4))
+                fp = (probs_v2 * (1.0 - targets)).sum(dim=(2, 3, 4))
+                fn = ((1.0 - probs_v2) * targets).sum(dim=(2, 3, 4))
+            else:
+                p_m = probs_v2 * pixel_valid
+                t_m = targets * pixel_valid
+                tp = (p_m * t_m).sum(dim=(2, 3, 4))
+                fp = (p_m * (1.0 - targets)).sum(dim=(2, 3, 4))
+                fn = ((1.0 - probs_v2) * t_m).sum(dim=(2, 3, 4))
+            frame_tv = 1.0 - (tp + deps_v2) / (tp + tva * fp + tvb * fn + deps_v2)
+            loss_tversky = (frame_tv * vis_fw).sum() / vis_fw_sum * any_vis
+        else:
+            loss_tversky = zero
+
+        if (not lightweight) and en_bdtv and band is not None:
+            assert probs_v2 is not None
+            bw = band if pixel_valid is None else (band * pixel_valid)
+            p_b = probs_v2 * bw
+            t_b = targets * bw
+            tp_b = (p_b * targets).sum(dim=(2, 3, 4))
+            fp_b = (p_b * (1.0 - targets)).sum(dim=(2, 3, 4))
+            fn_b = ((1.0 - probs_v2) * t_b).sum(dim=(2, 3, 4))
+            frame_bdtv = 1.0 - (tp_b + deps_v2) / (tp_b + tva * fp_b + tvb * fn_b + deps_v2)
+            loss_bd_tversky = (frame_bdtv * vis_fw).sum() / vis_fw_sum * any_vis * band_bdtv_ok
+        else:
+            loss_bd_tversky = zero
+
+        top_z_out: torch.Tensor | None = None
+        top_z_valid_out: torch.Tensor | None = None
+        if en_emp or return_top_z:
+            k_emp = max(1, int(self.empty_topk_pixels))
+            src_z = logits if pixel_valid is None else logits.masked_fill(pixel_valid <= 0.5, -1e4)
+            sort_res = torch.sort(src_z.reshape(n_frames, hw), dim=-1, descending=True)
+            sorted_z = sort_res.values[:, :k_emp]
+            top_z_raw = sorted_z.reshape(bsz, t_sub, -1)
+            if return_top_z:
+                top_z_out = top_z_raw
+                if pixel_valid is not None:
+                    top_z_valid_out = pixel_valid.reshape(n_frames, hw).gather(1, sort_res.indices[:, :k_emp])
+            if en_emp:
+                frame_empty = F.softplus(top_z_raw + float(self.empty_max_logit_margin)).mean(dim=-1)
+                loss_empty = (frame_empty * emp_fw).sum() / fw_sum * any_emp
+            else:
+                loss_empty = zero
+        else:
+            loss_empty = zero
+
+        total = (
+            (float(self.ohem_weight) if en_ohem else 0.0) * loss_ohem
+            + self._get_buf("lovasz_weight", device) * loss_lovasz
+            + (float(self.tversky_weight) if en_tv else 0.0) * loss_tversky
+            + self._get_buf("boundary_tversky_weight", device) * loss_bd_tversky
+            + self._get_buf("empty_max_logit_weight", device) * loss_empty
+        )
+        if return_bd_tversky and return_top_z:
+            return loss_ohem, loss_lovasz, loss_tversky, loss_empty, total, loss_bd_tversky, top_z_out, top_z_valid_out
+        if return_bd_tversky:
+            return loss_ohem, loss_lovasz, loss_tversky, loss_empty, total, loss_bd_tversky
+        return loss_ohem, loss_lovasz, loss_tversky, loss_empty, total
+
+    @contextlib.contextmanager
+    def _ckpt_py_scalar_guard(self) -> Iterator[None]:
+        if torch.compiler.is_compiling():
+            yield
+            return
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _VOS_Q4_SCALAR_FIELDS,
+            _get_ckpt_replay_lock,
+            _loss_ckpt_active_stack_with_inv,
+            _loss_ckpt_record_or_replay_ex,
+        )
+
+        stack = _loss_ckpt_active_stack_with_inv()
+        if not stack:
+            yield
+            return
+        _FV2_CKPT_GATE_KEYS = (
+            "_sticky_enable_gates",
+            "_sticky_ohem_max_frac",
+            "_en_ohem_weight",
+            "_en_tversky_weight",
+            "_en_lovasz_weight",
+            "_en_aux_weight",
+            "_en_boundary_tversky_weight",
+            "_en_empty_max_logit_weight",
+            "_en_joint_empty_weight",
+            "_en_occ_weight",
+            "_en_prompt_recon_weight",
+            "_en_corr_aux_weight",
+            "_en_pointrend_weight",
+            "_en_focal_weight",
+            "_en_boundary_weight",
+            "_en_scale_area_beta",
+            "_en_ohem_label_smoothing",
+            "_en_ohem_pos_weight_ne1",
+            "_en_occ_pos_weight_ne1",
+            "_en_occ_focal_gamma",
+            "loss_version",
+            "aux_native_res",
+            "lovasz_mode",
+            "lovasz_num_points",
+            "lovasz_error_ordered",
+            "ohem_min_pixels",
+            "boundary_radius",
+            "empty_topk_pixels",
+        )
+        all_keys = _VOS_Q4_SCALAR_FIELDS + _FV2_CKPT_GATE_KEYS
+        d = self.__dict__
+        snap, was_replayed = _loss_ckpt_record_or_replay_ex(
+            lambda: {k: d[k] for k in all_keys if k in d},
+            stack_info=stack,
+            sac_op_tag="fv2_gate_guard",
+        )
+        if not was_replayed:
+            yield
+            return
+        with _get_ckpt_replay_lock(self):
+            saved = {k: d[k] for k in snap if k in d}
+            d.update(snap)
+            try:
+                yield
+            finally:
+                d.update(saved)
+
     def _mask_loss_v2(
         self,
         logits: torch.Tensor,
@@ -3643,24 +4315,428 @@ class FusedVOSLossV2(VOSLoss):
         lightweight: bool = False,
         return_bd_tversky: bool = False,
     ) -> tuple[torch.Tensor, ...]:
-        if not logits.is_cuda:
-            return super()._mask_loss_v2(
+        with self._ckpt_py_scalar_guard():
+            if not logits.is_cuda:
+                if self.__dict__.get("_sticky_enable_gates", False) or torch.compiler.is_compiling():
+                    with torch.amp.autocast(device_type=logits.device.type, enabled=False):
+                        return self._sticky_mask_loss_v2_cpu(
+                            logits.float(),
+                            targets.float(),
+                            None if pixel_valid is None else pixel_valid.float(),
+                            frame_valid.float(),
+                            sample_weights.float(),
+                            gt_vis_override=None if gt_vis_override is None else gt_vis_override.float(),
+                            scale_w_override=None if scale_w_override is None else scale_w_override.float(),
+                            is_soft_targets=is_soft_targets,
+                            lightweight=lightweight,
+                            return_bd_tversky=return_bd_tversky,
+                        )
+                from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _sanitize_vosloss_scalar_cache
+
+                _sanitize_vosloss_scalar_cache(self)
+                return super()._mask_loss_v2(
+                    logits, targets, pixel_valid, frame_valid, sample_weights,
+                    gt_vis_override=gt_vis_override, scale_w_override=scale_w_override,
+                    is_soft_targets=is_soft_targets, lightweight=lightweight,
+                    return_bd_tversky=return_bd_tversky,
+                )
+            self._ensure_buffers_device(logits.device)
+            res = self._fused_mask_loss_v2_impl(
                 logits, targets, pixel_valid, frame_valid, sample_weights,
                 gt_vis_override=gt_vis_override, scale_w_override=scale_w_override,
                 is_soft_targets=is_soft_targets, lightweight=lightweight,
-                return_bd_tversky=return_bd_tversky,
+                need_topz_for_joint=False,
             )
-        self._ensure_buffers_device(logits.device)
-        res = self._fused_mask_loss_v2_impl(
-            logits, targets, pixel_valid, frame_valid, sample_weights,
-            gt_vis_override=gt_vis_override, scale_w_override=scale_w_override,
-            is_soft_targets=is_soft_targets, lightweight=lightweight,
-            need_topz_for_joint=False,
-        )
-        loss_ohem, loss_lovasz, loss_tversky, loss_empty, total, loss_bd_tversky = res[:6]
-        if return_bd_tversky:
-            return loss_ohem, loss_lovasz, loss_tversky, loss_empty, total, loss_bd_tversky
-        return loss_ohem, loss_lovasz, loss_tversky, loss_empty, total
+            loss_ohem, loss_lovasz, loss_tversky, loss_empty, total, loss_bd_tversky = res[:6]
+            if return_bd_tversky:
+                return loss_ohem, loss_lovasz, loss_tversky, loss_empty, total, loss_bd_tversky
+            return loss_ohem, loss_lovasz, loss_tversky, loss_empty, total
+
+    def _forward_sticky_ref(
+        self,
+        mask_logits: torch.Tensor,
+        target_masks: torch.Tensor,
+        *,
+        occ_logits: torch.Tensor | None = None,
+        valid_frame_mask: torch.Tensor | None = None,
+        ignore_pixel_mask: torch.Tensor | None = None,
+        sample_weights: torch.Tensor | None = None,
+        aux_mask_logits: Sequence[torch.Tensor] | None = None,
+        corr_aux_dict: dict[str, Any] | Sequence[Any] | None = None,
+        corr_aux_weight: float | None = None,
+        point_logits: torch.Tensor | None = None,
+        point_coords: torch.Tensor | None = None,
+        point_valid: torch.Tensor | None = None,
+        pointrend_weight: float | None = None,
+        return_metrics: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        self._ensure_buffers_device(mask_logits.device)
+        with torch.amp.autocast(device_type=mask_logits.device.type, enabled=False):
+            logits = mask_logits.float()
+            targets = target_masks.float()
+            if logits.ndim == 4:
+                logits = logits.unsqueeze(2)
+            if targets.ndim == 4:
+                targets = targets.unsqueeze(2)
+            if logits.shape != targets.shape:
+                if logits.shape[:3] == targets.shape[:3]:
+                    bsz_r, t_r, c_r = logits.shape[:3]
+                    if bsz_r * t_r == 0:
+                        logits = logits.new_zeros(targets.shape)
+                    else:
+                        logits = F.interpolate(
+                            logits.reshape(bsz_r * t_r, c_r, logits.shape[-2], logits.shape[-1]),
+                            size=(targets.shape[-2], targets.shape[-1]),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).reshape_as(targets)
+                else:
+                    raise ValueError(
+                        f"mask_logits shape {logits.shape} incompatible with target_masks {targets.shape}"
+                    )
+            bsz, t_len, _, h, w = logits.shape
+            dev = logits.device
+            vf = (
+                torch.ones((bsz, t_len), dtype=torch.float32, device=dev)
+                if valid_frame_mask is None
+                else valid_frame_mask.to(device=dev, dtype=torch.float32)
+            )
+            if ignore_pixel_mask is None:
+                ign_full = None
+                pv = None
+            else:
+                ign = ignore_pixel_mask.to(device=dev, dtype=torch.float32)
+                if ign.ndim == 4:
+                    ign = ign.unsqueeze(2)
+                if ign.shape[-2:] != (h, w):
+                    if bsz * t_len == 0:
+                        ign = ign.new_zeros((bsz, t_len, 1, h, w))
+                    else:
+                        ign = F.interpolate(
+                            ign.reshape(bsz * t_len, 1, ign.shape[-2], ign.shape[-1]),
+                            size=(h, w),
+                            mode="nearest",
+                        ).reshape(bsz, t_len, 1, h, w)
+                ign_full = ign.clamp(0.0, 1.0)
+                pv = (1.0 - ign_full) * vf.view(bsz, t_len, 1, 1, 1)
+            sw = (
+                torch.ones((bsz,), dtype=torch.float32, device=dev)
+                if sample_weights is None
+                else sample_weights.to(device=dev, dtype=torch.float32)
+            )
+            zero = logits.sum() * 0.0
+            logits_prop = logits[:, 1:].contiguous() if t_len > 1 else logits[:, 1:]
+            targets_prop = targets[:, 1:].contiguous() if t_len > 1 else targets[:, 1:]
+            pv_prop = None if pv is None else pv[:, 1:].contiguous()
+            pv_t0 = None if pv is None else pv[:, :1].contiguous()
+            en_sa = bool(self.__dict__.get("_en_scale_area_beta", self.scale_area_beta > 0.0))
+            if t_len > 1:
+                with torch.no_grad():
+                    if pv_prop is None:
+                        vc_p = logits.new_ones((bsz, t_len - 1, h * w)).sum(dim=-1)
+                        fg_p = targets_prop.sum(dim=(2, 3, 4))
+                    else:
+                        vc_p = pv_prop.sum(dim=(2, 3, 4))
+                        fg_p = (targets_prop * pv_prop).sum(dim=(2, 3, 4))
+                    gt_vis_prop: torch.Tensor | None = (fg_p > 0.5).float()
+                    if en_sa:
+                        af_p = (fg_p / vc_p.clamp(min=1.0)).clamp(min=float(self.scale_area_min))
+                        scale_w_prop: torch.Tensor | None = (
+                            (float(self.scale_area_ref) / af_p)
+                            .pow(float(self.scale_area_beta))
+                            .clamp(min=1.0, max=float(self.scale_area_max))
+                        )
+                    else:
+                        scale_w_prop = torch.ones((bsz, t_len - 1), dtype=torch.float32, device=dev)
+            else:
+                gt_vis_prop = None
+                scale_w_prop = None
+
+            occ_sub: torch.Tensor | None = None
+            if occ_logits is not None and t_len > 1:
+                occ_l = occ_logits.float()
+                occ_sub = occ_l[:, 1:, 0] if occ_l.ndim == 3 else occ_l[:, 1:]
+            need_je_topz = (occ_sub is not None) and bool(self._en_joint_empty_weight) and (t_len > 1)
+            prop_top_z: torch.Tensor | None = None
+            prop_top_z_valid: torch.Tensor | None = None
+
+            if self.loss_version == "v1":
+                if t_len > 1:
+                    prop_bf, prop_dice, prop_total = self._sticky_mask_loss_v1_cpu(
+                        logits_prop, targets_prop, pv_prop, vf[:, 1:], sw
+                    )
+                else:
+                    prop_bf = prop_dice = prop_total = zero
+                prop_lovasz = prop_empty = prop_bd_tversky = zero
+            else:
+                if t_len > 1:
+                    _res = self._sticky_mask_loss_v2_cpu(
+                        logits_prop,
+                        targets_prop,
+                        pv_prop,
+                        vf[:, 1:],
+                        sw,
+                        gt_vis_override=gt_vis_prop,
+                        scale_w_override=scale_w_prop,
+                        is_soft_targets=False,
+                        return_bd_tversky=True,
+                        return_top_z=need_je_topz,
+                    )
+                    prop_bf, prop_lovasz, prop_dice, prop_empty, prop_total, prop_bd_tversky = _res[:6]
+                    prop_top_z = _res[6] if len(_res) > 6 else None
+                    prop_top_z_valid = _res[7] if len(_res) > 7 else None
+                else:
+                    prop_bf = prop_lovasz = prop_dice = prop_empty = prop_total = prop_bd_tversky = zero
+
+            total_loss = prop_total
+            if bool(self.__dict__.get("_en_prompt_recon_weight", self.prompt_recon_weight > 0.0)):
+                l_t0 = logits[:, :1].contiguous()
+                t_t0 = targets[:, :1].contiguous()
+                if self.loss_version == "v1":
+                    _, _, recon_loss = self._sticky_mask_loss_v1_cpu(l_t0, t_t0, pv_t0, vf[:, :1], sw)
+                else:
+                    _, _, _, _, recon_loss = self._sticky_mask_loss_v2_cpu(
+                        l_t0, t_t0, pv_t0, vf[:, :1], sw, lightweight=True
+                    )
+                total_loss = total_loss + float(self.prompt_recon_weight) * recon_loss
+            else:
+                recon_loss = zero
+
+            if occ_sub is not None and bool(self.__dict__.get("_en_occ_weight", self.occ_weight > 0.0)) and t_len > 1:
+                assert gt_vis_prop is not None
+                if self._en_occ_pos_weight_ne1:
+                    occ_bce = F.binary_cross_entropy_with_logits(
+                        occ_sub, gt_vis_prop, reduction="none", pos_weight=self._get_buf("occ_pos_weight", dev)
+                    )
+                else:
+                    occ_bce = F.binary_cross_entropy_with_logits(occ_sub, gt_vis_prop, reduction="none")
+                if self._en_occ_focal_gamma:
+                    occ_p = torch.sigmoid(occ_sub)
+                    occ_pt = occ_p * gt_vis_prop + (1.0 - occ_p) * (1.0 - gt_vis_prop)
+                    occ_bce = ((1.0 - occ_pt).clamp(min=0.0) ** self._get_buf("occ_focal_gamma", dev)) * occ_bce
+                fw_occ = vf[:, 1:] * sw.view(bsz, 1)
+                fw_occ_raw = fw_occ.sum()
+                occ_loss = (occ_bce * fw_occ).sum() / fw_occ_raw.clamp(min=1.0) * (fw_occ_raw > 0.0).float()
+                total_loss = total_loss + float(self.occ_weight) * occ_loss
+            else:
+                occ_loss = zero
+
+            if need_je_topz and bsz > 0 and (h * w) > 0:
+                assert occ_sub is not None and gt_vis_prop is not None
+                has_vp_je = vf[:, 1:] if pv_prop is None else ((pv_prop.sum(dim=(2, 3, 4)) > 0.0).float() * vf[:, 1:])
+                fw_je = has_vp_je * sw.view(bsz, 1)
+                fw_je_sum = fw_je.sum().clamp(min=1.0)
+                emp_fw_je = fw_je * (1.0 - gt_vis_prop)
+                any_emp_je = (emp_fw_je.sum() > 0.0).float()
+                if self.loss_version == "v1":
+                    joint_empty_loss = _compute_joint_empty_loss(
+                        logits_prop,
+                        occ_sub,
+                        pv_prop,
+                        emp_fw_je,
+                        fw_je_sum,
+                        any_emp_je,
+                        topk_pixels=int(self.empty_topk_pixels),
+                        margin=float(self.empty_max_logit_margin),
+                    )
+                else:
+                    if prop_top_z is None:
+                        k_emp_je = max(1, int(self.empty_topk_pixels))
+                        src_je = logits_prop if pv_prop is None else logits_prop.masked_fill(pv_prop <= 0.5, -1e4)
+                        sort_je = torch.sort(src_je.reshape(bsz * (t_len - 1), h * w), dim=-1, descending=True)
+                        prop_top_z = sort_je.values[:, :k_emp_je].reshape(bsz, t_len - 1, -1)
+                        if pv_prop is not None:
+                            prop_top_z_valid = pv_prop.reshape(bsz * (t_len - 1), h * w).gather(
+                                1, sort_je.indices[:, :k_emp_je]
+                            )
+                    joint_empty_loss = compute_joint_empty_from_top_z(
+                        prop_top_z.reshape(bsz * (t_len - 1), -1),
+                        prop_top_z_valid,
+                        occ_sub,
+                        emp_fw_je,
+                        fw_je_sum,
+                        any_emp_je,
+                        margin=float(self.empty_max_logit_margin),
+                    )
+                total_loss = total_loss + self._get_buf("joint_empty_weight", dev) * joint_empty_loss
+            else:
+                joint_empty_loss = zero
+
+            aux_loss_total = zero
+            if aux_mask_logits and self._en_aux_weight and t_len > 1:
+                n_aux = len(aux_mask_logits)
+                ign_prop = None if ign_full is None else ign_full[:, 1:].contiguous()
+                for aux in aux_mask_logits:
+                    aux_f = aux.float()
+                    if aux_f.ndim == 4:
+                        aux_f = aux_f.unsqueeze(2)
+                    aux_prop = aux_f[:, 1:].contiguous()
+                    ha, wa = aux_prop.shape[-2], aux_prop.shape[-1]
+                    if self.loss_version == "v1":
+                        if (ha, wa) != (h, w):
+                            b_a, t_a, c_a = aux_prop.shape[:3]
+                            aux_prop = F.interpolate(
+                                aux_prop.reshape(b_a * t_a, c_a, ha, wa),
+                                size=(h, w),
+                                mode="bilinear",
+                                align_corners=False,
+                            ).reshape(b_a, t_a, c_a, h, w)
+                        _, _, a_loss = self._sticky_mask_loss_v1_cpu(
+                            aux_prop, targets_prop, pv_prop, vf[:, 1:], sw
+                        )
+                    elif self.aux_native_res and (ha, wa) != (h, w):
+                        t_aux, ign_aux = self._downsample_for_aux(targets_prop, ign_prop, ha, wa)
+                        pv_aux = (
+                            None
+                            if ign_aux is None
+                            else (1.0 - ign_aux) * vf[:, 1:].view(bsz, t_len - 1, 1, 1, 1)
+                        )
+                        _, _, _, _, a_loss = self._sticky_mask_loss_v2_cpu(
+                            aux_prop,
+                            t_aux,
+                            pv_aux,
+                            vf[:, 1:],
+                            sw,
+                            gt_vis_override=gt_vis_prop,
+                            scale_w_override=scale_w_prop,
+                            is_soft_targets=True,
+                            lightweight=True,
+                        )
+                    else:
+                        if (ha, wa) != (h, w):
+                            b_a, t_a, c_a = aux_prop.shape[:3]
+                            aux_prop = F.interpolate(
+                                aux_prop.reshape(b_a * t_a, c_a, ha, wa),
+                                size=(h, w),
+                                mode="bilinear",
+                                align_corners=False,
+                            ).reshape(b_a, t_a, c_a, h, w)
+                        _, _, _, _, a_loss = self._sticky_mask_loss_v2_cpu(
+                            aux_prop,
+                            targets_prop,
+                            pv_prop,
+                            vf[:, 1:],
+                            sw,
+                            gt_vis_override=gt_vis_prop,
+                            scale_w_override=scale_w_prop,
+                            is_soft_targets=False,
+                        )
+                    aux_loss_total = aux_loss_total + (a_loss / float(n_aux))
+                total_loss = total_loss + self._get_buf("aux_weight", dev) * aux_loss_total
+
+            sticky_gates_r = bool(self.__dict__.get("_sticky_enable_gates", False))
+            if sticky_gates_r and corr_aux_weight is not None and float(corr_aux_weight) > 0.0 and not torch.compiler.is_compiling():
+                object.__setattr__(self, "_en_corr_aux_weight", True)
+            use_corr_r = bool(corr_aux_dict) and (t_len > 1) and (
+                (self._en_corr_aux_weight or (corr_aux_weight is not None and float(corr_aux_weight) > 0.0))
+                if sticky_gates_r
+                else (
+                    (corr_aux_weight is not None and float(corr_aux_weight) > 0.0)
+                    or (corr_aux_weight is None and self._en_corr_aux_weight)
+                )
+            )
+            if use_corr_r:
+                corr_aux_loss = compute_corr_aux_loss(
+                    corr_aux_dict,
+                    targets,
+                    gt_vis_prop,
+                    valid_frame_mask=vf[:, 1:],
+                    sample_weights=sw,
+                    dice_eps=float(self.dice_eps),
+                )
+                eff_cw = (
+                    torch.tensor(float(max(0.0, corr_aux_weight)), dtype=torch.float32, device=dev)
+                    if corr_aux_weight is not None
+                    else self._get_buf("corr_aux_weight", dev)
+                )
+                total_loss = total_loss + eff_cw * corr_aux_loss
+            else:
+                corr_aux_loss = zero
+
+            if sticky_gates_r and pointrend_weight is not None and float(pointrend_weight) > 0.0 and not torch.compiler.is_compiling():
+                object.__setattr__(self, "_en_pointrend_weight", True)
+            use_pr_r = (point_logits is not None) and (point_coords is not None) and (t_len > 1) and (
+                (self._en_pointrend_weight or (pointrend_weight is not None and float(pointrend_weight) > 0.0))
+                if sticky_gates_r
+                else (
+                    (pointrend_weight is not None and float(pointrend_weight) > 0.0)
+                    or (pointrend_weight is None and self._en_pointrend_weight)
+                )
+            )
+            if use_pr_r:
+                pointrend_loss = compute_pointrend_loss(
+                    point_logits,
+                    point_coords,
+                    targets,
+                    gt_vis=gt_vis_prop,
+                    valid_frame_mask=vf[:, 1:],
+                    ignore_pixel_mask=ign_full,
+                    point_valid=point_valid,
+                    sample_weights=sw,
+                )
+                eff_pw = (
+                    torch.tensor(float(max(0.0, pointrend_weight)), dtype=torch.float32, device=dev)
+                    if pointrend_weight is not None
+                    else self._get_buf("pointrend_weight", dev)
+                )
+                total_loss = total_loss + eff_pw * pointrend_loss
+            else:
+                pointrend_loss = zero
+
+            if not return_metrics:
+                return total_loss, {}
+
+            if torch.compiler.is_compiling():
+                z0_s = zero.detach()
+                metrics_s: dict[str, Any] = {
+                    "loss_total": total_loss.detach(),
+                    "loss_bce_focal": prop_bf.detach(),
+                    "loss_dice": prop_dice.detach(),
+                    "loss_occ": occ_loss.detach(),
+                    "loss_joint_empty": joint_empty_loss.detach(),
+                    "loss_recon": recon_loss.detach(),
+                    "loss_aux": aux_loss_total.detach(),
+                    "loss_corr_aux": corr_aux_loss.detach(),
+                    "loss_pointrend": pointrend_loss.detach(),
+                    "loss_pass1_s4": z0_s,
+                    "loss_unc": z0_s,
+                    "loss_distractor": z0_s,
+                }
+                if self.loss_version == "v2":
+                    metrics_s["loss_ohem_bce"] = prop_bf.detach()
+                    metrics_s["loss_lovasz"] = prop_lovasz.detach()
+                    metrics_s["loss_tversky"] = prop_dice.detach()
+                    metrics_s["loss_bd_tversky"] = prop_bd_tversky.detach()
+                    metrics_s["loss_empty"] = prop_empty.detach()
+                if self.__dict__.get("_emit_gen9_zero_metrics", False):
+                    for _gk in ("loss_proto", "loss_flicker", "loss_flicker_occ", "loss_occ_brier"):
+                        metrics_s[_gk] = z0_s
+                return total_loss, metrics_s
+
+            metrics: dict[str, float] = {
+                "loss_total": float(total_loss.detach().item()),
+                "loss_bce_focal": float(prop_bf.detach().item()),
+                "loss_dice": float(prop_dice.detach().item()),
+                "loss_occ": float(occ_loss.detach().item()),
+                "loss_joint_empty": float(joint_empty_loss.detach().item()),
+                "loss_recon": float(recon_loss.detach().item()),
+                "loss_aux": float(aux_loss_total.detach().item()),
+                "loss_corr_aux": float(corr_aux_loss.detach().item()),
+                "loss_pointrend": float(pointrend_loss.detach().item()),
+                "loss_pass1_s4": 0.0,
+                "loss_unc": 0.0,
+                "loss_distractor": 0.0,
+            }
+            if self.loss_version == "v2":
+                metrics["loss_ohem_bce"] = float(prop_bf.detach().item())
+                metrics["loss_lovasz"] = float(prop_lovasz.detach().item())
+                metrics["loss_tversky"] = float(prop_dice.detach().item())
+                metrics["loss_bd_tversky"] = float(prop_bd_tversky.detach().item())
+                metrics["loss_empty"] = float(prop_empty.detach().item())
+            if self.__dict__.get("_emit_gen9_zero_metrics", False):
+                for _gk in ("loss_proto", "loss_flicker", "loss_flicker_occ", "loss_occ_brier"):
+                    metrics[_gk] = 0.0
+            return total_loss, metrics
 
     def forward(
         self,
@@ -3680,8 +4756,57 @@ class FusedVOSLossV2(VOSLoss):
         pointrend_weight: float | None = None,
         return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
+        with self._ckpt_py_scalar_guard():
+            return self._forward_impl(
+                mask_logits,
+                target_masks,
+                occ_logits=occ_logits,
+                valid_frame_mask=valid_frame_mask,
+                ignore_pixel_mask=ignore_pixel_mask,
+                sample_weights=sample_weights,
+                aux_mask_logits=aux_mask_logits,
+                corr_aux_dict=corr_aux_dict,
+                corr_aux_weight=corr_aux_weight,
+                point_logits=point_logits,
+                point_coords=point_coords,
+                point_valid=point_valid,
+                pointrend_weight=pointrend_weight,
+                return_metrics=return_metrics,
+            )
+
+    def _forward_impl(
+        self,
+        mask_logits: torch.Tensor,
+        target_masks: torch.Tensor,
+        *,
+        occ_logits: torch.Tensor | None = None,
+        valid_frame_mask: torch.Tensor | None = None,
+        ignore_pixel_mask: torch.Tensor | None = None,
+        sample_weights: torch.Tensor | None = None,
+        aux_mask_logits: Sequence[torch.Tensor] | None = None,
+        corr_aux_dict: dict[str, Any] | Sequence[Any] | None = None,
+        corr_aux_weight: float | None = None,
+        point_logits: torch.Tensor | None = None,
+        point_coords: torch.Tensor | None = None,
+        point_valid: torch.Tensor | None = None,
+        pointrend_weight: float | None = None,
+        return_metrics: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
         if (self.loss_version != "v2") or (not mask_logits.is_cuda):
-            return super().forward(
+            if self.__dict__.get("_sticky_enable_gates", False) or torch.compiler.is_compiling():
+                return self._forward_sticky_ref(
+                    mask_logits, target_masks,
+                    occ_logits=occ_logits, valid_frame_mask=valid_frame_mask,
+                    ignore_pixel_mask=ignore_pixel_mask, sample_weights=sample_weights,
+                    aux_mask_logits=aux_mask_logits, corr_aux_dict=corr_aux_dict,
+                    corr_aux_weight=corr_aux_weight, point_logits=point_logits,
+                    point_coords=point_coords, point_valid=point_valid,
+                    pointrend_weight=pointrend_weight, return_metrics=return_metrics,
+                )
+            from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _sanitize_vosloss_scalar_cache
+
+            _sanitize_vosloss_scalar_cache(self)
+            loss, metrics = super().forward(
                 mask_logits, target_masks,
                 occ_logits=occ_logits, valid_frame_mask=valid_frame_mask,
                 ignore_pixel_mask=ignore_pixel_mask, sample_weights=sample_weights,
@@ -3690,6 +4815,10 @@ class FusedVOSLossV2(VOSLoss):
                 point_coords=point_coords, point_valid=point_valid,
                 pointrend_weight=pointrend_weight, return_metrics=return_metrics,
             )
+            if return_metrics and self.__dict__.get("_emit_gen9_zero_metrics", False):
+                for _gk in ("loss_proto", "loss_flicker", "loss_flicker_occ", "loss_occ_brier"):
+                    metrics.setdefault(_gk, 0.0)
+            return loss, metrics
 
         self._ensure_buffers_device(mask_logits.device)
 
@@ -3740,7 +4869,7 @@ class FusedVOSLossV2(VOSLoss):
                 else sample_weights.to(device=device, dtype=torch.float32)
             )
 
-            zero = logits_in.sum().float() * 0.0
+            zero = logits_in.sum(dtype=torch.float32) * 0.0
             logits_prop = logits_in[:, 1:]
             targets_prop = targets_in[:, 1:]
             pv_prop = None if pv is None else pv[:, 1:]
@@ -3785,7 +4914,7 @@ class FusedVOSLossV2(VOSLoss):
             total_loss = prop_total
 
             # t = 0 prompt reconstruction via ultra-lean 2-launch lightweight kernel!
-            if self.prompt_recon_weight > 0.0:
+            if bool(self.__dict__.get("_en_prompt_recon_weight", self.prompt_recon_weight > 0.0)):
                 recon_loss = self._lightweight_mask_loss_v2(
                     logits_in[:, :1],
                     targets_in[:, :1],
@@ -3799,7 +4928,7 @@ class FusedVOSLossV2(VOSLoss):
                 recon_loss = zero
 
             # Occlusion classification loss
-            if occ_sub is not None and self.occ_weight > 0.0 and t_len > 1:
+            if occ_sub is not None and bool(self.__dict__.get("_en_occ_weight", self.occ_weight > 0.0)) and t_len > 1:
                 assert gt_vis_prop is not None
                 if self._en_occ_pos_weight_ne1:
                     occ_bce = F.binary_cross_entropy_with_logits(
@@ -3892,9 +5021,16 @@ class FusedVOSLossV2(VOSLoss):
                 total_loss = total_loss + self._get_buf("aux_weight", device) * aux_loss_total
 
             # Bidirectional cost-volume auxiliary supervision
+            sticky_gates = bool(self.__dict__.get("_sticky_enable_gates", False))
+            if sticky_gates and corr_aux_weight is not None and float(corr_aux_weight) > 0.0 and not torch.compiler.is_compiling():
+                object.__setattr__(self, "_en_corr_aux_weight", True)
             use_corr = bool(corr_aux_dict) and (t_len > 1) and (
-                (corr_aux_weight is not None and float(corr_aux_weight) > 0.0)
-                or (corr_aux_weight is None and self._en_corr_aux_weight)
+                (self._en_corr_aux_weight or (corr_aux_weight is not None and float(corr_aux_weight) > 0.0))
+                if sticky_gates
+                else (
+                    (corr_aux_weight is not None and float(corr_aux_weight) > 0.0)
+                    or (corr_aux_weight is None and self._en_corr_aux_weight)
+                )
             )
             if use_corr:
                 assert corr_aux_dict is not None
@@ -3907,7 +5043,7 @@ class FusedVOSLossV2(VOSLoss):
                     dice_eps=self.dice_eps,
                 )
                 eff_cw = (
-                    float(max(0.0, corr_aux_weight))
+                    torch.tensor(float(max(0.0, corr_aux_weight)), dtype=torch.float32, device=device)
                     if corr_aux_weight is not None
                     else self._get_buf("corr_aux_weight", device)
                 )
@@ -3916,9 +5052,15 @@ class FusedVOSLossV2(VOSLoss):
                 corr_aux_loss = zero
 
             # Post-decoder PointRend supervision
+            if sticky_gates and pointrend_weight is not None and float(pointrend_weight) > 0.0 and not torch.compiler.is_compiling():
+                object.__setattr__(self, "_en_pointrend_weight", True)
             use_pr = (point_logits is not None) and (point_coords is not None) and (t_len > 1) and (
-                (pointrend_weight is not None and float(pointrend_weight) > 0.0)
-                or (pointrend_weight is None and self._en_pointrend_weight)
+                (self._en_pointrend_weight or (pointrend_weight is not None and float(pointrend_weight) > 0.0))
+                if sticky_gates
+                else (
+                    (pointrend_weight is not None and float(pointrend_weight) > 0.0)
+                    or (pointrend_weight is None and self._en_pointrend_weight)
+                )
             )
             if use_pr:
                 assert point_logits is not None and point_coords is not None
@@ -3933,7 +5075,7 @@ class FusedVOSLossV2(VOSLoss):
                     sample_weights=sw,
                 )
                 eff_pw = (
-                    float(max(0.0, pointrend_weight))
+                    torch.tensor(float(max(0.0, pointrend_weight)), dtype=torch.float32, device=device)
                     if pointrend_weight is not None
                     else self._get_buf("pointrend_weight", device)
                 )
@@ -3943,6 +5085,33 @@ class FusedVOSLossV2(VOSLoss):
 
             if not return_metrics:
                 return total_loss, {}
+
+            if torch.compiler.is_compiling():
+                z0_s = zero.detach()
+                metrics_s: dict[str, Any] = {
+                    "loss_total": total_loss.detach(),
+                    "loss_bce_focal": prop_bf.detach(),
+                    "loss_dice": prop_dice.detach(),
+                    "loss_occ": occ_loss.detach(),
+                    "loss_joint_empty": joint_empty_loss.detach(),
+                    "loss_recon": recon_loss.detach(),
+                    "loss_aux": aux_loss_total.detach(),
+                    "loss_corr_aux": corr_aux_loss.detach(),
+                    "loss_pointrend": pointrend_loss.detach(),
+                    "loss_pass1_s4": z0_s,
+                    "loss_unc": z0_s,
+                    "loss_distractor": z0_s,
+                }
+                if self.loss_version == "v2":
+                    metrics_s["loss_ohem_bce"] = prop_bf.detach()
+                    metrics_s["loss_lovasz"] = prop_lovasz.detach()
+                    metrics_s["loss_tversky"] = prop_dice.detach()
+                    metrics_s["loss_bd_tversky"] = prop_bd_tversky.detach()
+                    metrics_s["loss_empty"] = prop_empty.detach()
+                if self.__dict__.get("_emit_gen9_zero_metrics", False):
+                    for _gk in ("loss_proto", "loss_flicker", "loss_flicker_occ", "loss_occ_brier"):
+                        metrics_s[_gk] = z0_s
+                return total_loss, metrics_s
 
             metrics: dict[str, float] = {
                 "loss_total": float(total_loss.detach().item()),
@@ -3959,8 +5128,85 @@ class FusedVOSLossV2(VOSLoss):
                 "loss_tversky": float(prop_dice.detach().item()),
                 "loss_bd_tversky": float(prop_bd_tversky.detach().item()),
                 "loss_empty": float(prop_empty.detach().item()),
+                # Key parity with upstream `VOSLoss` (6c29c46+): fail-closed disabled here, so exactly 0.0.
+                "loss_pass1_s4": 0.0,
+                "loss_unc": 0.0,
+                "loss_distractor": 0.0,
             }
+            if self.__dict__.get("_emit_gen9_zero_metrics", False):
+                for _gk in ("loss_proto", "loss_flicker", "loss_flicker_occ", "loss_occ_brier"):
+                    metrics[_gk] = 0.0
             return total_loss, metrics
+
+
+_FV2_UNSUPPORTED_TERMS: tuple[str, ...] = ("unc_weight", "pass1_aux_weight", "distractor_loss_weight")
+_FV2_GEN9_TERMS: tuple[str, ...] = (
+    "proto_loss_weight", "flicker_loss_weight", "flicker_mask_weight", "flicker_occ_weight", "occ_brier_weight",
+)
+
+
+def _fv2_reject_term(name: str, weight: Any) -> None:
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _positive_scalar
+
+    if _positive_scalar(weight):
+        raise NotImplementedError(
+            f"FusedVOSLossV2 does not implement upstream VOSLoss `{name}` (got {weight!r}); train_vos would "
+            "silently drop it (signature-gated kwargs). Use the upstream VOSLoss / Q4 criterion for this run."
+        )
+
+
+_NATIVE_TO_FV2_EN: tuple[tuple[str, str], ...] = (
+    ("_enable_focal", "_en_focal_weight"),
+    ("_enable_boundary", "_en_boundary_weight"),
+    ("_enable_ohem_ls", "_en_ohem_label_smoothing"),
+    ("_enable_ohem_pw", "_en_ohem_pos_weight_ne1"),
+    ("_enable_scale_area", "_en_scale_area_beta"),
+    ("_enable_bd_tversky", "_en_boundary_tversky_weight"),
+    ("_enable_empty", "_en_empty_max_logit_weight"),
+    ("_enable_lovasz", "_en_lovasz_weight"),
+    ("_enable_joint_empty", "_en_joint_empty_weight"),
+    ("_enable_aux", "_en_aux_weight"),
+    ("_enable_corr_aux", "_en_corr_aux_weight"),
+    ("_enable_pointrend", "_en_pointrend_weight"),
+    ("_enable_occ_pw", "_en_occ_pos_weight_ne1"),
+    ("_enable_occ_focal", "_en_occ_focal_gamma"),
+    ("_enable_ohem", "_en_ohem_weight"),
+    ("_enable_tversky", "_en_tversky_weight"),
+    ("_enable_prompt_recon", "_en_prompt_recon_weight"),
+    ("_enable_occ", "_en_occ_weight"),
+)
+
+
+def sync_fused_v2_enable_gates(out: FusedVOSLossV2, src: Any) -> None:
+    """Propagate native `CompilableVOSLoss` / `VOSLossQ4` / `FusedVOSLossV2` gates & metric flags (#1576/#1620/#1621)."""
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+        _effective_base_gate,
+        _iter_criterion_chain,
+        _own_attr,
+    )
+
+    any_native_gate = any(_own_attr(_c, "_sticky_enable_gates", False) is True for _c in _iter_criterion_chain(src))
+    for src_flag, dst_flag in _NATIVE_TO_FV2_EN:
+        gv = _effective_base_gate(src, src_flag)
+        if isinstance(gv, bool):
+            any_native_gate = True
+            object.__setattr__(out, dst_flag, gv)
+    if any_native_gate:
+        object.__setattr__(out, "_sticky_enable_gates", True)
+    hw_vals = [float(out.__dict__.get("_sticky_ohem_max_frac", 0.35))]
+    for _c in _iter_criterion_chain(src):
+        for _hk in ("_ohem_max_frac", "_sticky_ohem_max_frac"):
+            _hv = _own_attr(_c, _hk, None)
+            if isinstance(_hv, (int, float)) and not isinstance(_hv, bool):
+                hw_vals.append(float(_hv))
+    object.__setattr__(out, "_sticky_ohem_max_frac", float(min(1.0, max(hw_vals))))
+    emit_g9 = any(
+        (_own_attr(_c, "_emit_gen9_zero_metrics", False) is True)
+        or (isinstance(_own_attr(_c, "_py_scalars", None), dict) and "proto_loss_weight" in _own_attr(_c, "_py_scalars"))
+        for _c in _iter_criterion_chain(src)
+    )
+    if emit_g9:
+        object.__setattr__(out, "_emit_gen9_zero_metrics", True)
 
 
 def patch_vos_loss_v2(
@@ -3970,53 +5216,79 @@ def patch_vos_loss_v2(
     device: torch.device | str | None = None,
 ) -> FusedVOSLossV2:
     """Convert an existing `VOSLoss` instance into a drop-in `FusedVOSLossV2`."""
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+        _effective_base_scalar,
+        gated_effective_base_scalar,
+        reject_gen9_extra_loss_terms,
+        reject_multi_obj_criterion,
+        reject_unimplemented_loss_terms,
+        unwrap_transparent_criterion,
+    )
+
+    reject_multi_obj_criterion(criterion, "patch_vos_loss_v2")
+    reject_gen9_extra_loss_terms(criterion, "patch_vos_loss_v2")
+    reject_unimplemented_loss_terms(criterion, _FV2_UNSUPPORTED_TERMS, "patch_vos_loss_v2")
     if isinstance(criterion, FusedVOSLossV2):
         criterion.lovasz_mode = str(lovasz_mode)
         if device is not None:
             criterion._ensure_buffers_device(torch.device(device))
         return criterion
 
-    return FusedVOSLossV2(
-        loss_version=criterion.loss_version,
-        bce_weight=criterion.bce_weight,
-        focal_weight=criterion.focal_weight,
-        focal_gamma=criterion.focal_gamma,
-        focal_alpha=criterion.focal_alpha,
-        dice_weight=criterion.dice_weight,
-        boundary_weight=criterion.boundary_weight,
-        boundary_radius=criterion.boundary_radius,
-        occ_weight=criterion.occ_weight,
-        prompt_recon_weight=criterion.prompt_recon_weight,
-        aux_weight=criterion.aux_weight,
-        dice_eps=criterion.dice_eps,
-        ohem_weight=criterion.ohem_weight,
-        ohem_top_frac=criterion.ohem_top_frac,
-        ohem_min_pixels=criterion.ohem_min_pixels,
-        ohem_pos_weight=criterion.ohem_pos_weight,
-        ohem_label_smoothing=criterion.ohem_label_smoothing,
-        lovasz_weight=criterion.lovasz_weight,
-        lovasz_num_points=criterion.lovasz_num_points,
-        lovasz_error_ordered=criterion.lovasz_error_ordered,
-        tversky_weight=criterion.tversky_weight,
-        tversky_alpha=criterion.tversky_alpha,
-        tversky_beta=criterion.tversky_beta,
-        boundary_tversky_weight=criterion.boundary_tversky_weight,
-        corr_aux_weight=criterion.corr_aux_weight,
-        empty_max_logit_weight=criterion.empty_max_logit_weight,
-        empty_max_logit_margin=criterion.empty_max_logit_margin,
-        empty_topk_pixels=criterion.empty_topk_pixels,
-        scale_area_beta=criterion.scale_area_beta,
-        scale_area_ref=criterion.scale_area_ref,
-        scale_area_min=criterion.scale_area_min,
-        scale_area_max=criterion.scale_area_max,
-        occ_pos_weight=criterion.occ_pos_weight,
-        occ_focal_gamma=criterion.occ_focal_gamma,
-        joint_empty_weight=criterion.joint_empty_weight,
-        pointrend_weight=criterion.pointrend_weight,
-        aux_native_res=criterion.aux_native_res,
+    owner = unwrap_transparent_criterion(criterion)
+    eff_dev = device
+    if eff_dev is None:
+        buf = getattr(owner, "_buf_aux_weight", None)
+        if isinstance(buf, torch.Tensor):
+            eff_dev = buf.device
+    _gs = lambda n, d=0.0: gated_effective_base_scalar(criterion, n, d)  # noqa: E731
+
+    def _rs(n: str, d: float = 0.0) -> float:
+        rv = _effective_base_scalar(criterion, n)
+        return float(rv) if rv is not None else float(getattr(owner, n, d))
+
+    out = FusedVOSLossV2(
+        loss_version=owner.loss_version,
+        bce_weight=_rs("bce_weight"),
+        focal_weight=_rs("focal_weight"),
+        focal_gamma=_rs("focal_gamma"),
+        focal_alpha=_rs("focal_alpha"),
+        dice_weight=_rs("dice_weight"),
+        boundary_weight=_rs("boundary_weight"),
+        boundary_radius=owner.boundary_radius,
+        occ_weight=_gs("occ_weight"),
+        prompt_recon_weight=_gs("prompt_recon_weight"),
+        aux_weight=_rs("aux_weight"),
+        dice_eps=_rs("dice_eps"),
+        ohem_weight=_gs("ohem_weight"),
+        ohem_top_frac=_rs("ohem_top_frac"),
+        ohem_min_pixels=owner.ohem_min_pixels,
+        ohem_pos_weight=_rs("ohem_pos_weight", 1.0),
+        ohem_label_smoothing=_rs("ohem_label_smoothing"),
+        lovasz_weight=_rs("lovasz_weight"),
+        lovasz_num_points=owner.lovasz_num_points,
+        lovasz_error_ordered=owner.lovasz_error_ordered,
+        tversky_weight=_gs("tversky_weight"),
+        tversky_alpha=_rs("tversky_alpha"),
+        tversky_beta=_rs("tversky_beta"),
+        boundary_tversky_weight=_rs("boundary_tversky_weight"),
+        corr_aux_weight=_rs("corr_aux_weight"),
+        empty_max_logit_weight=_rs("empty_max_logit_weight"),
+        empty_max_logit_margin=_rs("empty_max_logit_margin"),
+        empty_topk_pixels=owner.empty_topk_pixels,
+        scale_area_beta=_rs("scale_area_beta"),
+        scale_area_ref=_rs("scale_area_ref"),
+        scale_area_min=_rs("scale_area_min"),
+        scale_area_max=_rs("scale_area_max"),
+        occ_pos_weight=_rs("occ_pos_weight", 1.0),
+        occ_focal_gamma=_rs("occ_focal_gamma"),
+        joint_empty_weight=_rs("joint_empty_weight"),
+        pointrend_weight=_rs("pointrend_weight"),
+        aux_native_res=owner.aux_native_res,
         lovasz_mode=lovasz_mode,
-        device=device,
+        device=eff_dev,
     )
+    sync_fused_v2_enable_gates(out, criterion)
+    return out
 
 
 __all__ = [

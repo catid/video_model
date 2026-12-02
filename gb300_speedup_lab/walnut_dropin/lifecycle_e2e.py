@@ -55,6 +55,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import math
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
@@ -755,6 +756,101 @@ def _flush_optimizer_curvature_on_precision_switch(optimizer: Any) -> int:
     return refreshed
 
 
+def _iter_modules_by_id(root: nn.Module) -> Iterator[nn.Module]:
+    """Yield every reachable submodule via `_modules` using `id()` dedup (safe for unhashable custom `nn.Module`s, `#1804-3b`)."""
+    seen: set[int] = set()
+    stack: list[Any] = [root]
+    while stack:
+        m = stack.pop()
+        if m is None:
+            continue
+        mid = id(m)
+        if mid in seen:
+            continue
+        seen.add(mid)
+        yield m
+        kids = getattr(m, "_modules", None)
+        if isinstance(kids, dict):
+            for ch in reversed(list(kids.values())):
+                if ch is not None and id(ch) not in seen:
+                    stack.append(ch)
+
+
+def _rebind_ring_attr(orig: Any, attr: str, new_r: torch.Tensor) -> None:
+    bufs = getattr(orig, "_buffers", None)
+    if isinstance(bufs, dict) and attr in bufs:
+        bufs[attr] = new_r
+    else:
+        setattr(orig, attr, new_r)
+
+
+def _zero_tensor_safe(t: torch.Tensor) -> None:
+    """Zero `t` in place without crashing on broadcast/zero-stride, overlapping, `_neg_view()`, or `conj()` views (`#1920-3`)."""
+    if t.is_meta or t.numel() == 0:
+        return
+    with torch.inference_mode(t.is_inference()), torch.no_grad():
+        raw = t._neg_view() if t.is_neg() else t
+        if raw.is_conj():
+            raw = raw.conj()
+        try:
+            raw.zero_()
+        except RuntimeError:
+            st = raw.untyped_storage()
+            es = raw.element_size()
+            base_1d = torch.empty(0, dtype=raw.dtype, device=raw.device).set_(st, 0, (int(st.nbytes()) // es,), (1,))
+            idx = torch.tensor([int(raw.storage_offset())], dtype=torch.int64, device=raw.device)
+            for sz, sd in zip(raw.shape, raw.stride()):
+                if sz == 0:
+                    return
+                if sd != 0 and sz > 1:
+                    idx = (idx.unsqueeze(-1) + torch.arange(sz, dtype=torch.int64, device=raw.device) * sd).reshape(-1)
+            base_1d.index_fill_(0, idx.unique(), 0)
+
+
+def _materialize_non_inference_ring(
+    ring: torch.Tensor,
+    *,
+    orig: Any = None,
+    attr: str | None = None,
+    zero: bool = True,
+) -> torch.Tensor:
+    """Materialize a normal non-inference tensor if `ring.is_inference()` and rebind on `orig` (`#1804-3a`)."""
+    if ring.is_meta:
+        return ring
+    if not ring.is_inference():
+        if zero:
+            _zero_tensor_safe(ring)
+        return ring
+    if orig is not None and attr is not None:
+        with torch.inference_mode(False):
+            new_r = ring.detach().clone()
+            if zero:
+                _zero_tensor_safe(new_r)
+        _rebind_ring_attr(orig, attr, new_r)
+        return new_r
+    if zero:
+        with torch.inference_mode():
+            _zero_tensor_safe(ring)
+    return ring
+
+
+def _clear_ring_seeded_host_state(ring: torch.Tensor, mod_names: tuple[str, ...]) -> None:
+    for _mn in mod_names:
+        _m = sys.modules.get(_mn)
+        if _m is None:
+            continue
+        _mask_d = getattr(_m, "_RING_SEEDED_MASK", None)
+        _key_fn = getattr(_m, "_ring_key", None)
+        if isinstance(_mask_d, dict):
+            if callable(_key_fn):
+                try:
+                    _mask_d.pop(_key_fn(ring), None)
+                    continue
+                except Exception:
+                    pass
+            _mask_d.clear()
+
+
 def reset_nvfp4_amax_rings(model: nn.Module) -> dict[str, int]:
     """Reset ALL NVFP4 delayed-amax rings (Wave 6A MLP, Wave 7A `Q1` QKV+O, & native `1716a62` MLP/QKV+O).
 
@@ -779,15 +875,30 @@ def reset_nvfp4_amax_rings(model: nn.Module) -> dict[str, int]:
     except Exception:
         native_reset = None
 
-    def _do_reset(ring: torch.Tensor) -> None:
+    remapped_inf = _InfStorageRemapper()
+
+    def _reset_existing(ring: torch.Tensor, *, was_inf: bool = False) -> None:
         if lab_reset is not None:
             lab_reset(ring)
         if native_reset is not None:
             native_reset(ring)
-        if lab_reset is None and native_reset is None:
-            ring.zero_()
+        if lab_reset is None and native_reset is None and not was_inf and not ring.is_meta:
+            _zero_tensor_safe(ring)
 
-    for mod in raw.modules():
+    def _do_reset(orig: Any, attr: str, ring: torch.Tensor) -> torch.Tensor:
+        old_ring = ring
+        was_inf = (not ring.is_meta) and ring.is_inference()
+        if was_inf:
+            _clear_ring_seeded_host_state(
+                ring,
+                ("gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2", "second_opt.vos.nvfp4_mlp"),
+            )
+            ring = _materialize_non_inference_ring(ring, orig=orig, attr=attr, zero=True)
+            ring = remapped_inf.register(old_ring, ring, orig=orig, attr=attr, zero=True)
+        _reset_existing(ring, was_inf=was_inf)
+        return ring
+
+    for mod in _iter_modules_by_id(raw):
         orig = mod
         while hasattr(orig, "_orig_mod"):
             orig = getattr(orig, "_orig_mod")
@@ -797,29 +908,314 @@ def reset_nvfp4_amax_rings(model: nn.Module) -> dict[str, int]:
         seen_mods.add(oid)
         for attr in ("_nvfp4_wave6_amax_ring", "_nvfp4_amax_ring"):
             ring = getattr(orig, attr, None)
-            if isinstance(ring, torch.Tensor) and id(ring) not in seen_rings:
-                seen_rings.add(id(ring))
-                _do_reset(ring)
-                mlp_count += 1
+            if isinstance(ring, torch.Tensor):
+                rid = id(ring)
+                remapped_r, already_seen = remapped_inf.lookup_with_status(ring)
+                if remapped_r is not None:
+                    # Preserve shared ring / `.detach()` aliasing across holders without double-counting,
+                    # while still resetting distinct slices (`slab[0]` vs `slab[1]`) sharing one storage (`#1872-5b`).
+                    _clear_ring_seeded_host_state(
+                        ring,
+                        ("gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2", "second_opt.vos.nvfp4_mlp"),
+                    )
+                    _rebind_ring_attr(orig, attr, remapped_r)
+                    if not already_seen:
+                        seen_rings.add(rid)
+                        _reset_existing(remapped_r, was_inf=False)
+                        seen_rings.add(id(remapped_r))
+                        mlp_count += 1
+                elif rid not in seen_rings:
+                    seen_rings.add(rid)
+                    new_r = _do_reset(orig, attr, ring)
+                    seen_rings.add(id(new_r))
+                    mlp_count += 1
         for attr in ("_wave7_qkv_amax_ring", "_nvfp4_qkv_amax_ring"):
             ring = getattr(orig, attr, None)
-            if isinstance(ring, torch.Tensor) and id(ring) not in seen_rings:
-                seen_rings.add(id(ring))
-                _do_reset(ring)
-                qkv_count += 1
+            if isinstance(ring, torch.Tensor):
+                rid = id(ring)
+                remapped_r, already_seen = remapped_inf.lookup_with_status(ring)
+                if remapped_r is not None:
+                    _clear_ring_seeded_host_state(
+                        ring,
+                        ("gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2", "second_opt.vos.nvfp4_mlp"),
+                    )
+                    _rebind_ring_attr(orig, attr, remapped_r)
+                    if not already_seen:
+                        seen_rings.add(rid)
+                        _reset_existing(remapped_r, was_inf=False)
+                        seen_rings.add(id(remapped_r))
+                        qkv_count += 1
+                elif rid not in seen_rings:
+                    seen_rings.add(rid)
+                    new_r = _do_reset(orig, attr, ring)
+                    seen_rings.add(id(new_r))
+                    qkv_count += 1
+
+    # Sanitize any `inference_mode`-constructed S15 rings BEFORE delegating to `_s15_reset_all` (`#1804-3a` / `#1828-5a`),
+    # keeping shared S15 ring holders (incl. `.detach()` aliases) aliased to ONE materialized non-inference storage (`#1872-5b`).
+    s15_targets: list[tuple[Any, torch.Tensor]] = []
+    seen_s15_mods: set[int] = set()
+    remapped_s15_inf = _InfStorageRemapper()
+    for mod in _iter_modules_by_id(raw):
+        orig = mod
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen_s15_mods:
+            continue
+        seen_s15_mods.add(oid)
+        ring = getattr(orig, "_s15_fp8_sdpa_amax_ring", None)
+        if isinstance(ring, torch.Tensor):
+            rid = id(ring)
+            remapped_s = remapped_s15_inf.lookup(ring)
+            if remapped_s is None:
+                remapped_s = remapped_inf.lookup(ring)
+            if remapped_s is not None:
+                _evict_s15_old_ring_keys(ring)
+                _rebind_ring_attr(orig, "_s15_fp8_sdpa_amax_ring", remapped_s)
+                ring = remapped_s
+            elif rid not in seen_rings:
+                if (not ring.is_meta) and ring.is_inference():
+                    old_s15_r = ring
+                    _clear_s15_ring_state_fallback(ring, orig=orig, attr="_s15_fp8_sdpa_amax_ring")
+                    new_r = getattr(orig, "_s15_fp8_sdpa_amax_ring", ring)
+                    new_r = remapped_s15_inf.register(
+                        old_s15_r, new_r, orig=orig, attr="_s15_fp8_sdpa_amax_ring", zero=True
+                    )
+                    ring = new_r
+            s15_targets.append((orig, ring))
+    remapped_inf.clear()
+    remapped_s15_inf.clear()
 
     s15_count = 0
     try:
-        from gb300_speedup_lab.fp8_trunk.fa3d_fused_fp8_sdpa import reset_s15_amax_rings
+        from gb300_speedup_lab.fp8_trunk.fa3d_fused_fp8_sdpa import reset_s15_amax_rings as _s15_reset_all
+    except ImportError:
+        _s15_reset_all = None
 
-        s15_count = int(reset_s15_amax_rings(raw))
-    except Exception:
-        s15_count = 0
+    use_s15_fallback = _s15_reset_all is None
+    if _s15_reset_all is not None:
+        try:
+            s15_count = int(_s15_reset_all(raw))
+        except TypeError as exc:
+            if "unhashable" not in str(exc):
+                raise
+            use_s15_fallback = True
+        else:
+            if s15_targets:
+                unique_s15 = len({id(r) for _, r in s15_targets})
+                if s15_count > unique_s15:
+                    s15_count = unique_s15
+    if use_s15_fallback:
+        # Track S15 side-state cleanup separately from NVFP4 `seen_rings` so an unhashable module sharing
+        # one ring across NVFP4 & S15 still clears its S15 seeded mask / dS side-ring (`#1845-5b`).
+        seen_s15_rings: set[int] = set()
+        for orig, ring in s15_targets:
+            rid_s15 = id(ring)
+            if rid_s15 not in seen_s15_rings:
+                seen_s15_rings.add(rid_s15)
+                _clear_s15_ring_state_fallback(ring, orig=orig, attr="_s15_fp8_sdpa_amax_ring")
+                s15_count += 1
 
     out = {"mlp_rings_reset": mlp_count, "qkv_rings_reset": qkv_count, "total": mlp_count + qkv_count + s15_count}
     if s15_count > 0:
         out["s15_rings_reset"] = s15_count
     return out
+
+
+class _InfStorageRemapper:
+    """Storage-keyed `inference_mode` ring remapper (`#1853-4b` / `#1872-5b`): preserves aliasing across
+    identical tensors, `.detach()` aliases, and sub-views sharing an `untyped_storage()`, while holding
+    strong refs to replaced originals and their storages until the full sweep finishes."""
+
+    def __init__(self) -> None:
+        self._by_storage: dict[
+            tuple[int, int, str],
+            tuple[torch.Tensor, dict[tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype, bool, bool], torch.Tensor]],
+        ] = {}
+        self._kept_olds: list[Any] = []
+
+    @staticmethod
+    def _skey(t: torch.Tensor) -> tuple[int, int, str] | None:
+        if t.is_meta:
+            return None
+        st = t.untyped_storage()
+        return (int(st.data_ptr()), int(st.nbytes()), str(t.device))
+
+    @staticmethod
+    def _vkey(t: torch.Tensor) -> tuple[int, tuple[int, ...], tuple[int, ...], torch.dtype, bool, bool]:
+        return (int(t.storage_offset()), tuple(t.shape), tuple(t.stride()), t.dtype, bool(t.is_neg()), bool(t.is_conj()))
+
+    def __bool__(self) -> bool:
+        return bool(self._by_storage)
+
+    def contains(self, t: torch.Tensor) -> bool:
+        sk = self._skey(t)
+        return sk is not None and sk in self._by_storage
+
+    def lookup_with_status(self, t: torch.Tensor) -> tuple[torch.Tensor | None, bool]:
+        sk = self._skey(t)
+        if sk is None or sk not in self._by_storage:
+            return None, False
+        dst_u8, vcache = self._by_storage[sk]
+        vk = self._vkey(t)
+        if vk in vcache:
+            return vcache[vk], True
+        with torch.inference_mode(False), torch.no_grad():
+            if dst_u8.numel() == 0:
+                vw = torch.empty(t.shape, dtype=t.dtype, device=t.device)
+            else:
+                vw = torch.empty(0, dtype=t.dtype, device=t.device).set_(
+                    dst_u8.untyped_storage(), t.storage_offset(), t.shape, t.stride()
+                )
+            if t.is_neg():
+                vw = vw._neg_view()
+            if t.is_conj():
+                vw = vw.conj()
+        vcache[vk] = vw
+        return vw, False
+
+    def lookup(self, t: torch.Tensor) -> torch.Tensor | None:
+        return self.lookup_with_status(t)[0]
+
+    def register(
+        self,
+        old_t: torch.Tensor,
+        new_t: torch.Tensor,
+        *,
+        orig: Any = None,
+        attr: str | None = None,
+        zero: bool = False,
+    ) -> torch.Tensor:
+        sk = self._skey(old_t)
+        if sk is None:
+            return new_t
+        orig_st = old_t.untyped_storage()
+        self._kept_olds.append(old_t)
+        self._kept_olds.append(orig_st)
+        with torch.inference_mode(False), torch.no_grad():
+            old_nb = int(orig_st.nbytes())
+            new_st = new_t.untyped_storage()
+            new_nb = int(new_st.nbytes())
+            need_full_st = old_nb > 0 and (
+                old_nb > new_nb
+                or old_t.is_neg()
+                or old_t.is_conj()
+                or int(old_t.storage_offset()) != 0
+                or not old_t.is_contiguous()
+            )
+            if need_full_st:
+                src_u8 = torch.empty(0, dtype=torch.uint8, device=old_t.device).set_(orig_st, 0, (old_nb,), (1,))
+                dst_u8 = src_u8.clone()
+                vw = torch.empty(0, dtype=old_t.dtype, device=old_t.device).set_(
+                    dst_u8.untyped_storage(), old_t.storage_offset(), old_t.shape, old_t.stride()
+                )
+                if zero:
+                    _zero_tensor_safe(vw)
+                if old_t.is_neg():
+                    vw = vw._neg_view()
+                if old_t.is_conj():
+                    vw = vw.conj()
+                new_t = vw
+                if orig is not None and attr is not None:
+                    _rebind_ring_attr(orig, attr, new_t)
+            elif new_nb == 0:
+                dst_u8 = torch.empty(0, dtype=torch.uint8, device=new_t.device)
+            else:
+                dst_u8 = torch.empty(0, dtype=torch.uint8, device=new_t.device).set_(new_st, 0, (new_nb,), (1,))
+        self._by_storage[sk] = (dst_u8, {self._vkey(old_t): new_t})
+        return new_t
+
+    def clear(self) -> None:
+        self._kept_olds.clear()
+
+
+def _evict_s15_old_ring_keys(old_ring: torch.Tensor) -> None:
+    """Evict `old_ring`'s S15 side-state keys without touching any other model's rings (`#1853-4a`)."""
+    s15_mod = sys.modules.get("gb300_speedup_lab.fp8_trunk.fa3d_fused_fp8_sdpa")
+    if s15_mod is None:
+        return
+    key_fn = getattr(s15_mod, "_s15_ring_key", None) or getattr(s15_mod, "_ring_key", None)
+    if not callable(key_fn):
+        return
+    try:
+        rk_old = key_fn(old_ring)
+    except Exception:
+        return
+    if rk_old is None:
+        return
+    for dname in ("_S15_RING_SEEDED_MASK", "_S15_RING_SEEDED_VERSION", "_S15_DS_RINGS", "_RING_SEEDED_MASK"):
+        d_obj = getattr(s15_mod, dname, None)
+        if isinstance(d_obj, dict):
+            d_obj.pop(rk_old, None)
+
+
+def _clear_s15_ring_state_fallback(
+    ring: torch.Tensor,
+    *,
+    orig: Any = None,
+    attr: str | None = None,
+) -> None:
+    """Zero `ring` AND clear `fa3d_fused_fp8_sdpa` seeded bitmask, version table, & `dS` side-ring (`#1700-1` / `#1804-3a`)."""
+    old_ring = ring
+    ring = _materialize_non_inference_ring(ring, orig=orig, attr=attr, zero=True)
+    s15_mod = sys.modules.get("gb300_speedup_lab.fp8_trunk.fa3d_fused_fp8_sdpa")
+    if s15_mod is None:
+        return
+    clear_fn = getattr(s15_mod, "_s15_clear_overlapping_ring_host_state", None)
+    if callable(clear_fn) and not ring.is_meta and not ring.is_inference():
+        clear_fn(ring)
+        if old_ring is not ring and not old_ring.is_inference():
+            clear_fn(old_ring)
+        elif old_ring is not ring:
+            key_fn_old = getattr(s15_mod, "_s15_ring_key", None) or getattr(s15_mod, "_ring_key", None)
+            if callable(key_fn_old):
+                try:
+                    rk_old = key_fn_old(old_ring)
+                    for dname in ("_S15_RING_SEEDED_MASK", "_S15_RING_SEEDED_VERSION", "_S15_DS_RINGS", "_RING_SEEDED_MASK"):
+                        d_obj = getattr(s15_mod, dname, None)
+                        if isinstance(d_obj, dict):
+                            d_obj.pop(rk_old, None)
+                except Exception:
+                    pass
+        return
+    key_fn = getattr(s15_mod, "_s15_ring_key", None) or getattr(s15_mod, "_ring_key", None)
+    rks: list[Any] = []
+    if callable(key_fn):
+        for cand in (old_ring, ring):
+            try:
+                k_c = key_fn(cand)
+                if k_c is not None and k_c not in rks:
+                    rks.append(k_c)
+            except Exception:
+                pass
+    mask_d = getattr(s15_mod, "_S15_RING_SEEDED_MASK", None)
+    ver_d = getattr(s15_mod, "_S15_RING_SEEDED_VERSION", None)
+    ds_d = getattr(s15_mod, "_S15_DS_RINGS", None)
+    legacy_d = getattr(s15_mod, "_RING_SEEDED_MASK", None)
+    cur_ver = 0 if (ring.is_meta or ring.is_inference()) else int(ring._version)
+    # Never wipe unrelated models' live S15 state on a key miss (`#1845-5a`): only update entries matching `rks`.
+    if isinstance(mask_d, dict):
+        for rk in rks:
+            if rk in mask_d:
+                mask_d[rk] = 0
+    if isinstance(ver_d, dict):
+        for rk in rks:
+            if rk in ver_d:
+                ver_d[rk] = cur_ver
+    if isinstance(ds_d, dict):
+        for dk in rks:
+            if dk in ds_d:
+                ds = ds_d.get(dk)
+                if isinstance(ds, torch.Tensor) and not ds.is_meta:
+                    if ds.is_inference():
+                        with torch.inference_mode(False):
+                            ds_d[dk] = ds.detach().clone().zero_()
+                    else:
+                        ds.zero_()
+    if isinstance(legacy_d, dict):
+        for rk in rks:
+            legacy_d.pop(rk, None)
 
 
 def set_cooldown_bf16(
@@ -835,113 +1231,326 @@ def set_cooldown_bf16(
 
     Designed for Step-90% BF16 cooldown (`enabled=False`) with **0 Dynamo recompiles**:
       1. Calls `second_opt.vos.fp8_linear.set_fp8_enabled(raw_model, enabled)`.
-      2. Calls `set_all_nvfp4_enabled(raw_model, enabled)` (`OptimizedModule`-deduped across Wave 6A
-         MLP, Wave 7A `Q1` QKV+O, & native `second_opt` MLPs), plus toggles native `1716a62`
-         `_nvfp4_qkv_active` blocks and `set_cudnn_fp8_attn_enabled(raw_model, enabled)`, and
-         synchronizes `.fp8_active` / `.fp8_attn_active` flags on any patched block/MLP/mixer.
+      2. Performs a single `OptimizedModule`-deduped pass across Wave 6A MLPs, Wave 7A `Q1` QKV+O,
+         & native `second_opt` NVFP4 MLP / `1716a62` QKV blocks, plus `set_cudnn_fp8_attn_enabled`
+         and `set_s15_fp8_sdpa_enabled`, and synchronizes `.fp8_active` / `.fp8_attn_active` flags.
       3. When `flush_okls=True` and `optimizer is not None` (and transitioning to BF16), invokes
          `on_precision_switch()` / `request_refresh()` across optimizer sub-components (exact
          parity with `train_vos.py:2985-3006` + `6c29c46` `pre/post_aux_conv_opt`).
     """
-    from second_opt.vos.fp8_linear import set_fp8_enabled
+    from second_opt.vos.fp8_linear import FP8Linear, set_fp8_enabled
 
     raw = _unwrap_model(model)
     flag = bool(enabled)
-    fp8_toggled = int(set_fp8_enabled(raw, flag))
+    try:
+        fp8_toggled = int(set_fp8_enabled(raw, flag))
+    except TypeError as exc:
+        if "unhashable" not in str(exc):
+            raise
+        fp8_toggled = 0
+        for mod in _iter_modules_by_id(raw):
+            if isinstance(mod, FP8Linear):
+                mod.fp8_enabled = flag
+                fp8_toggled += 1
 
     nvfp4_toggled = 0
     nvfp4_qkv_toggled = 0
-    # Capture native `1716a62` `_nvfp4_enabled` MLP rings transitioning `False -> True` BEFORE calling
-    # lab `set_all_nvfp4_enabled` (which zeroes `_nvfp4_amax_ring` via lab's reset without clearing
-    # `second_opt.vos.nvfp4_mlp._RING_SEEDED_MASK`!).
-    native_mlp_rings_to_reset: list[torch.Tensor] = []
-    if flag:
-        seen_n_mlp: set[int] = set()
-        for mod in raw.modules():
-            orig = mod
-            while hasattr(orig, "_orig_mod"):
-                orig = getattr(orig, "_orig_mod")
-            oid = id(orig)
-            if oid in seen_n_mlp:
-                continue
-            seen_n_mlp.add(oid)
-            if getattr(orig, "_nvfp4_enabled", False) and (not bool(getattr(orig, "_nvfp4_active", True))):
-                ring = getattr(orig, "_nvfp4_amax_ring", None)
-                if isinstance(ring, torch.Tensor):
-                    native_mlp_rings_to_reset.append(ring)
 
-    used_unified_nvfp4 = False
     try:
-        from gb300_speedup_lab.fp8_trunk.nvfp4_shared_qkv_crossblock import set_all_nvfp4_enabled
+        from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import NVFP4ReLU2MLP as _LabNVFP4MLP
+    except ImportError:
+        _LabNVFP4MLP = ()  # type: ignore[assignment,misc]
+    try:
+        from gb300_speedup_lab.fp8_trunk.nvfp4_shared_qkv_crossblock import _Wave7BlockMixin as _LabW7BlockMixin
+    except ImportError:
+        _LabW7BlockMixin = ()  # type: ignore[assignment,misc]
+    try:
+        from gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2 import reset_nvfp4_amax_ring as _lab_ring_reset
+    except ImportError:
+        _lab_ring_reset = None
+    try:
+        from second_opt.vos.nvfp4_mlp import reset_nvfp4_amax_ring as _native_ring_reset
+    except ImportError:
+        _native_ring_reset = None
 
-        nv_info = set_all_nvfp4_enabled(raw, flag)
-        nvfp4_toggled = int(nv_info.get("mlp_toggled", 0))
-        nvfp4_qkv_toggled = int(nv_info.get("qkv_toggled", 0))
-        used_unified_nvfp4 = True
-    except Exception:
-        used_unified_nvfp4 = False
+    remapped_cd_inf = _InfStorageRemapper()
 
-    if not used_unified_nvfp4:
-        try:
-            from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import set_nvfp4_enabled
+    def _reset_lab_ring(orig: Any, attr: str, ring: torch.Tensor) -> None:
+        old_ring = ring
+        remapped_r, already_seen = remapped_cd_inf.lookup_with_status(ring)
+        if remapped_r is not None:
+            _clear_ring_seeded_host_state(ring, ("gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2",))
+            _rebind_ring_attr(orig, attr, remapped_r)
+            if already_seen:
+                return
+            ring = remapped_r
+            was_inf = False
+        else:
+            was_inf = (not ring.is_meta) and ring.is_inference()
+            if was_inf:
+                _clear_ring_seeded_host_state(ring, ("gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2",))
+                ring = _materialize_non_inference_ring(ring, orig=orig, attr=attr, zero=True)
+                ring = remapped_cd_inf.register(old_ring, ring, orig=orig, attr=attr, zero=True)
+        if _lab_ring_reset is not None:
+            _lab_ring_reset(ring)
+        else:
+            if not ring.is_meta and not was_inf:
+                _zero_tensor_safe(ring)
+            _clear_ring_seeded_host_state(ring, ("gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2",))
 
-            nvfp4_toggled = int(set_nvfp4_enabled(raw, flag))
-        except Exception:
-            nvfp4_toggled = 0
+    def _reset_native_ring(orig: Any, attr: str, ring: torch.Tensor) -> None:
+        old_ring = ring
+        remapped_r, already_seen = remapped_cd_inf.lookup_with_status(ring)
+        if remapped_r is not None:
+            _clear_ring_seeded_host_state(ring, ("second_opt.vos.nvfp4_mlp",))
+            _rebind_ring_attr(orig, attr, remapped_r)
+            if already_seen:
+                return
+            ring = remapped_r
+            was_inf = False
+        else:
+            was_inf = (not ring.is_meta) and ring.is_inference()
+            if was_inf:
+                _clear_ring_seeded_host_state(ring, ("second_opt.vos.nvfp4_mlp",))
+                ring = _materialize_non_inference_ring(ring, orig=orig, attr=attr, zero=True)
+                ring = remapped_cd_inf.register(old_ring, ring, orig=orig, attr=attr, zero=True)
+        if _native_ring_reset is not None:
+            _native_ring_reset(ring)
+        else:
+            if not ring.is_meta and not was_inf:
+                _zero_tensor_safe(ring)
+            _clear_ring_seeded_host_state(ring, ("second_opt.vos.nvfp4_mlp",))
 
-    if native_mlp_rings_to_reset:
-        try:
-            from second_opt.vos.nvfp4_mlp import reset_nvfp4_amax_ring as _native_ring_reset
-        except Exception:
-            _native_ring_reset = None
-        for ring in native_mlp_rings_to_reset:
-            if _native_ring_reset is not None:
-                _native_ring_reset(ring)
-            else:
-                ring.zero_()
-
-    # Also toggle native `1716a62` `_nvfp4_qkv_enabled` blocks cleanly without double-counting Wave 7A blocks
-    seen_native_qkv: set[int] = set()
-    for mod in raw.modules():
+    seen_nvfp4: set[int] = set()
+    nvfp4_mods: list[Any] = []
+    for mod in _iter_modules_by_id(raw):
         orig = mod
         while hasattr(orig, "_orig_mod"):
             orig = getattr(orig, "_orig_mod")
         oid = id(orig)
-        if oid in seen_native_qkv:
+        if oid in seen_nvfp4:
             continue
-        if getattr(orig, "_nvfp4_qkv_enabled", False) and not getattr(orig, "_wave7_q1_qkv_allowed", False):
-            seen_native_qkv.add(oid)
-            was_en = bool(getattr(orig, "_nvfp4_qkv_active", True))
-            orig._nvfp4_qkv_active = flag  # type: ignore[attr-defined]
-            if flag and (not was_en):
-                ring = getattr(orig, "_nvfp4_qkv_amax_ring", None)
-                if isinstance(ring, torch.Tensor):
-                    try:
-                        from second_opt.vos.nvfp4_mlp import reset_nvfp4_amax_ring as _n_reset
+        seen_nvfp4.add(oid)
+        nvfp4_mods.append(orig)
 
-                        _n_reset(ring)
-                    except Exception:
-                        ring.zero_()
+        orig_d = getattr(orig, "__dict__", {}) or {}
+        is_native_mlp = (
+            ("_nvfp4_enabled" in orig_d or hasattr(type(orig), "_nvfp4_enabled"))
+            and not isinstance(orig, _LabNVFP4MLP)
+        )
+        if is_native_mlp:
+            if bool(getattr(orig, "_nvfp4_enabled", False)):
+                was_n_en = bool(getattr(orig, "_nvfp4_active", True))
+                if flag and (not was_n_en):
+                    w6_n_ring = getattr(orig, "_nvfp4_wave6_amax_ring", None)
+                    if isinstance(w6_n_ring, torch.Tensor):
+                        _reset_lab_ring(orig, "_nvfp4_wave6_amax_ring", w6_n_ring)
+                    n_ring = getattr(orig, "_nvfp4_amax_ring", None)
+                    if isinstance(n_ring, torch.Tensor):
+                        # Evict BOTH lab & native seeded-mask registries using the ORIGINAL `n_ring` BEFORE rebinding (`#1872-5a`)!
+                        if (not n_ring.is_meta) and n_ring.is_inference():
+                            _clear_ring_seeded_host_state(n_ring, ("second_opt.vos.nvfp4_mlp",))
+                        _reset_lab_ring(orig, "_nvfp4_amax_ring", n_ring)
+                        n_ring_now = getattr(orig, "_nvfp4_amax_ring", n_ring)
+                        if isinstance(n_ring_now, torch.Tensor):
+                            _reset_native_ring(orig, "_nvfp4_amax_ring", n_ring_now)
+                # Commit active flag ONLY AFTER ring resets succeed so retries never skip resets (`#1872-5c`).
+                orig._nvfp4_active = flag  # type: ignore[attr-defined]
+                nvfp4_toggled += 1
+        elif (
+            isinstance(orig, _LabNVFP4MLP)
+            or hasattr(orig, "_nvfp4_wave6_amax_ring")
+            or ("nvfp4_active" in orig_d and not isinstance(orig, _LabW7BlockMixin))
+        ):
+            was_w6_en = bool(getattr(orig, "nvfp4_active", True))
+            if flag and (not was_w6_en):
+                for _rattr in ("_nvfp4_wave6_amax_ring", "_nvfp4_amax_ring"):
+                    _r = getattr(orig, _rattr, None)
+                    if isinstance(_r, torch.Tensor):
+                        _reset_lab_ring(orig, _rattr, _r)
+            orig.nvfp4_active = flag  # type: ignore[attr-defined]
+            nvfp4_toggled += 1
+
+        if getattr(orig, "_wave7_q1_qkv_allowed", False):
+            was_w7_en = bool(getattr(orig, "nvfp4_qkv_active", True))
+            if flag and (not was_w7_en):
+                w7_ring = getattr(orig, "_wave7_qkv_amax_ring", None)
+                if isinstance(w7_ring, torch.Tensor):
+                    _reset_lab_ring(orig, "_wave7_qkv_amax_ring", w7_ring)
+            orig.nvfp4_qkv_active = flag  # type: ignore[attr-defined]
             nvfp4_qkv_toggled += 1
+        elif getattr(orig, "_nvfp4_qkv_enabled", False):
+            was_nq_en = bool(getattr(orig, "_nvfp4_qkv_active", True))
+            if flag and (not was_nq_en):
+                nq_ring = getattr(orig, "_nvfp4_qkv_amax_ring", None)
+                if isinstance(nq_ring, torch.Tensor):
+                    _reset_native_ring(orig, "_nvfp4_qkv_amax_ring", nq_ring)
+            orig._nvfp4_qkv_active = flag  # type: ignore[attr-defined]
+            nvfp4_qkv_toggled += 1
+
+    # Pre-sanitize any `inference_mode`-constructed `_cudnn_fp8_ds_coef_state` AND zero normal non-inference
+    # `_cudnn_fp8_ds_coef_state` on `False -> True` re-enable across BOTH hashable and unhashable modules (`#1828-5b` / `#1843-3`).
+    seen_cdn_pre: set[int] = set()
+    cdn_mods: list[Any] = []
+    pre_cdn_active: list[tuple[Any, bool]] = []
+    for mod in _iter_modules_by_id(raw):
+        orig_c = mod
+        while hasattr(orig_c, "_orig_mod"):
+            orig_c = getattr(orig_c, "_orig_mod")
+        if id(orig_c) in seen_cdn_pre:
+            continue
+        seen_cdn_pre.add(id(orig_c))
+        if hasattr(orig_c, "cudnn_fp8_attn_active"):
+            cdn_mods.append(orig_c)
+            was_c_pre = bool(getattr(orig_c, "cudnn_fp8_attn_active"))
+            pre_cdn_active.append((orig_c, was_c_pre))
+            st = orig_c.__dict__.get("_cudnn_fp8_ds_coef_state", None)
+            if not isinstance(st, torch.Tensor):
+                st = getattr(orig_c, "_cudnn_fp8_ds_coef_state", None)
+            if isinstance(st, torch.Tensor) and not st.is_meta:
+                should_zero_c = bool(flag and (not was_c_pre))
+                if st.is_inference():
+                    remapped_st, _ = remapped_cd_inf.lookup_with_status(st)
+                    if remapped_st is not None:
+                        _rebind_ring_attr(orig_c, "_cudnn_fp8_ds_coef_state", remapped_st)
+                        if should_zero_c:
+                            _zero_tensor_safe(remapped_st)
+                    else:
+                        new_st = _materialize_non_inference_ring(
+                            st, orig=orig_c, attr="_cudnn_fp8_ds_coef_state", zero=should_zero_c
+                        )
+                        remapped_cd_inf.register(
+                            st, new_st, orig=orig_c, attr="_cudnn_fp8_ds_coef_state", zero=should_zero_c
+                        )
+                elif should_zero_c:
+                    _zero_tensor_safe(st)
 
     cudnn_fp8_toggled = 0
     try:
         from gb300_speedup_lab.fp8_trunk.cudnn_fp8_sdpa_probe import set_cudnn_fp8_attn_enabled
+    except ImportError:
+        set_cudnn_fp8_attn_enabled = None  # type: ignore[assignment]
+    if set_cudnn_fp8_attn_enabled is not None:
+        try:
+            cudnn_fp8_toggled = int(set_cudnn_fp8_attn_enabled(raw, flag))
+        except (TypeError, RuntimeError) as exc:
+            is_unhash = isinstance(exc, TypeError) and ("unhashable" in str(exc))
+            is_overlap = isinstance(exc, RuntimeError) and ("more than one element" in str(exc))
+            if not (is_unhash or is_overlap):
+                raise
+            for orig_c, was_c in pre_cdn_active:
+                st = orig_c.__dict__.get("_cudnn_fp8_ds_coef_state", None)
+                if not isinstance(st, torch.Tensor):
+                    st = getattr(orig_c, "_cudnn_fp8_ds_coef_state", None)
+                if flag and not was_c and isinstance(st, torch.Tensor) and not st.is_meta:
+                    _materialize_non_inference_ring(st, orig=orig_c, attr="_cudnn_fp8_ds_coef_state", zero=True)
+                orig_c.cudnn_fp8_attn_active = flag  # type: ignore[attr-defined]
+                cudnn_fp8_toggled += 1
 
-        cudnn_fp8_toggled = int(set_cudnn_fp8_attn_enabled(raw, flag))
-    except Exception:
-        cudnn_fp8_toggled = 0
+    # Pre-capture S15 module active states BEFORE invoking helper so execution failure never leaves half-flipped stale state (#1700-1).
+    pre_s15: list[tuple[nn.Module, bool, bool, bool]] = []
+    seen_s15_pre: set[int] = set()
+    for mod in _iter_modules_by_id(raw):
+        orig = mod
+        while hasattr(orig, "_orig_mod"):
+            orig = getattr(orig, "_orig_mod")
+        oid = id(orig)
+        if oid in seen_s15_pre:
+            continue
+        seen_s15_pre.add(oid)
+        if hasattr(orig, "s15_fp8_sdpa_active"):
+            has_use = hasattr(orig, "use_fp8_sdpa")
+            pre_s15.append(
+                (
+                    orig,
+                    bool(getattr(orig, "s15_fp8_sdpa_active", True)),
+                    has_use,
+                    bool(getattr(orig, "use_fp8_sdpa", False)) if has_use else False,
+                )
+            )
+            if flag:
+                s15_r_pre = getattr(orig, "_s15_fp8_sdpa_amax_ring", None)
+                if isinstance(s15_r_pre, torch.Tensor) and (not s15_r_pre.is_meta):
+                    remapped_s, already_seen_s = remapped_cd_inf.lookup_with_status(s15_r_pre)
+                    if remapped_s is not None:
+                        _evict_s15_old_ring_keys(s15_r_pre)
+                        _rebind_ring_attr(orig, "_s15_fp8_sdpa_amax_ring", remapped_s)
+                        if not already_seen_s and not bool(getattr(orig, "s15_fp8_sdpa_active", True)):
+                            _zero_tensor_safe(remapped_s)
+                    elif s15_r_pre.is_inference() and not bool(getattr(orig, "s15_fp8_sdpa_active", True)):
+                        _clear_s15_ring_state_fallback(s15_r_pre, orig=orig, attr="_s15_fp8_sdpa_amax_ring")
+                        new_s15_r = getattr(orig, "_s15_fp8_sdpa_amax_ring", s15_r_pre)
+                        remapped_cd_inf.register(
+                            s15_r_pre, new_s15_r, orig=orig, attr="_s15_fp8_sdpa_amax_ring", zero=True
+                        )
+
+    if remapped_cd_inf:
+        # Unified post-materialization rebind sweep across ALL ring holders (`nvfp4_mods` + `cdn_mods` + `pre_s15`),
+        # matching by storage identity so `.detach()` and view aliases stay aliased across active/inactive holders (`#1845-5c`/`#1872-5b`).
+        for orig in nvfp4_mods:
+            for _rattr in ("_nvfp4_wave6_amax_ring", "_nvfp4_amax_ring", "_wave7_qkv_amax_ring", "_nvfp4_qkv_amax_ring"):
+                _r = getattr(orig, _rattr, None)
+                if isinstance(_r, torch.Tensor):
+                    _rm = remapped_cd_inf.lookup(_r)
+                    if _rm is not None:
+                        _clear_ring_seeded_host_state(
+                            _r, ("gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2", "second_opt.vos.nvfp4_mlp")
+                        )
+                        _rebind_ring_attr(orig, _rattr, _rm)
+        for orig_c in cdn_mods:
+            _st = orig_c.__dict__.get("_cudnn_fp8_ds_coef_state", None)
+            if not isinstance(_st, torch.Tensor):
+                _st = getattr(orig_c, "_cudnn_fp8_ds_coef_state", None)
+            if isinstance(_st, torch.Tensor):
+                _rm_st = remapped_cd_inf.lookup(_st)
+                if _rm_st is not None:
+                    _rebind_ring_attr(orig_c, "_cudnn_fp8_ds_coef_state", _rm_st)
+        for orig, _, _, _ in pre_s15:
+            _sr = getattr(orig, "_s15_fp8_sdpa_amax_ring", None)
+            if isinstance(_sr, torch.Tensor):
+                _rm_sr = remapped_cd_inf.lookup(_sr)
+                if _rm_sr is not None:
+                    _evict_s15_old_ring_keys(_sr)
+                    _rebind_ring_attr(orig, "_s15_fp8_sdpa_amax_ring", _rm_sr)
+        remapped_cd_inf.clear()
 
     s15_fp8_sdpa_toggled = 0
     try:
-        from gb300_speedup_lab.fp8_trunk.fa3d_fused_fp8_sdpa import set_s15_fp8_sdpa_enabled
-
-        s15_fp8_sdpa_toggled = int(set_s15_fp8_sdpa_enabled(raw, flag))
-    except Exception:
-        s15_fp8_sdpa_toggled = 0
+        from gb300_speedup_lab.fp8_trunk.fa3d_fused_fp8_sdpa import set_s15_fp8_sdpa_enabled as _s15_set_en
+    except ImportError:
+        _s15_set_en = None
+    use_s15_set_fallback = _s15_set_en is None
+    if _s15_set_en is not None:
+        try:
+            s15_fp8_sdpa_toggled = int(_s15_set_en(raw, flag))
+        except TypeError as exc:
+            if "unhashable" in str(exc):
+                use_s15_set_fallback = True
+            else:
+                for orig, was_s15, has_use, was_use in pre_s15:
+                    orig.s15_fp8_sdpa_active = was_s15  # type: ignore[attr-defined]
+                    if has_use:
+                        orig.use_fp8_sdpa = was_use  # type: ignore[attr-defined]
+                raise
+        except Exception:
+            for orig, was_s15, has_use, was_use in pre_s15:
+                orig.s15_fp8_sdpa_active = was_s15  # type: ignore[attr-defined]
+                if has_use:
+                    orig.use_fp8_sdpa = was_use  # type: ignore[attr-defined]
+            raise
+    if use_s15_set_fallback:
+        for orig, was_s15, _, _ in pre_s15:
+            orig.s15_fp8_sdpa_active = flag  # type: ignore[attr-defined]
+            if hasattr(orig, "_orig_s15_use_fp8_sdpa"):
+                orig.use_fp8_sdpa = True if flag else bool(orig._orig_s15_use_fp8_sdpa)  # type: ignore[attr-defined]
+            if flag and (not was_s15):
+                s15_ring = getattr(orig, "_s15_fp8_sdpa_amax_ring", None)
+                if isinstance(s15_ring, torch.Tensor):
+                    _clear_s15_ring_state_fallback(s15_ring, orig=orig, attr="_s15_fp8_sdpa_amax_ring")
+            s15_fp8_sdpa_toggled += 1
 
     # Ensure `fp8_active` / `fp8_attn_active` flags on patched blocks/MLPs/mixers stay in sync too
-    for mod in raw.modules():
+    for mod in _iter_modules_by_id(raw):
         if hasattr(mod, "fp8_active"):
             mod.fp8_active = flag
         if hasattr(mod, "fp8_attn_active"):
@@ -1219,8 +1828,12 @@ def _invalidate_hyena_eval_caches(model: Any) -> None:
     except ImportError:
         invalidate_eval_filter_cache = None  # type: ignore[assignment]
     if invalidate_eval_filter_cache is not None:
-        invalidate_eval_filter_cache(model)
-    for mod in model.modules():
+        try:
+            invalidate_eval_filter_cache(model)
+        except TypeError as exc:
+            if "unhashable" not in str(exc):
+                raise
+    for mod in _iter_modules_by_id(model):
         for attr in ("invalidate_eval_filter_cache", "clear_eval_filter_cache"):
             m_fn = getattr(mod, attr, None)
             if callable(m_fn):
@@ -1365,7 +1978,7 @@ class WalnutStackHandle:
 def _model_has_fp8_linears(raw_model: nn.Module) -> bool:
     from second_opt.vos.fp8_linear import FP8Linear
 
-    return any(isinstance(m, FP8Linear) for m in raw_model.modules())
+    return any(isinstance(m, FP8Linear) for m in _iter_modules_by_id(raw_model))
 
 
 def _fa3d_sparse_post_qkv_with_sdpa_override(
@@ -1511,7 +2124,7 @@ def _upgrade_asymkv_nvfp4_blocks(model: nn.Module) -> int:
 
     target_cls = _get_fused_asymkv_norm2_nvfp4_cls()
     upgraded = 0
-    for mod in model.modules():
+    for mod in _iter_modules_by_id(model):
         if isinstance(mod, FusedAsymKVHybridBlock) and isinstance(getattr(mod, "mlp", None), NVFP4ReLU2MLP):
             if not isinstance(mod, target_cls):
                 mod.__class__ = target_cls
@@ -1563,7 +2176,7 @@ def _apply_nvfp4_with_min_m(
 
 
 def _model_has_ptr_dist_bank(raw_model: nn.Module) -> bool:
-    for mod in raw_model.modules():
+    for mod in _iter_modules_by_id(raw_model):
         orig = getattr(mod, "_orig_mod", mod)
         if bool(getattr(orig, "use_ptr_dist_bank", False)):
             return True
@@ -1578,7 +2191,7 @@ def _set_native_crossblock_l2(raw_model: nn.Module, enabled: bool) -> int:
         return int(set_crossblock_l2_enabled(raw_model, bool(enabled)))
     except Exception:
         count = 0
-        for mod in raw_model.modules():
+        for mod in _iter_modules_by_id(raw_model):
             orig = getattr(mod, "_orig_mod", mod)
             if hasattr(orig, "_enable_crossblock_l2"):
                 setattr(orig, "_enable_crossblock_l2", bool(enabled))
@@ -1812,6 +2425,7 @@ def apply_walnut_pre_opt_stack(
                 "patched_adj_corr": int(rep_q2.patched_adj_corr),
                 "patched_anchor_cv": int(rep_q2.patched_anchor_cv),
                 "patched_mid_corr_v3": int(rep_q2.patched_mid_corr_v3),
+                "skipped_mid_corr_v3_gen10": int(getattr(rep_q2, "skipped_mid_corr_v3_gen10", 0)),
                 "patched_mid_corr_v2": int(rep_q2.patched_mid_corr_v2),
             }
         elif f in ("wave7_l2_crossblock", "wave7_q1_nvfp4_qkv"):
@@ -3213,7 +3827,7 @@ def run_full_lifecycle_verification(
         del live_snap
 
         trunk_cg_stats = handle.trunk_cg_stats()
-        n_groupnorms = sum(1 for m in handle.raw_model.modules() if isinstance(m, nn.GroupNorm))
+        n_groupnorms = sum(1 for m in _iter_modules_by_id(handle.raw_model) if isinstance(m, nn.GroupNorm))
         return {
             "preset": preset,
             "model_preset": handle.meta.get("model_preset"),

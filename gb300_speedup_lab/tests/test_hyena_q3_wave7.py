@@ -734,6 +734,25 @@ def test_saved_activation_vram_reduction_2x_hyena() -> None:
         torch.cuda.empty_cache()
         return saved_mb
 
+    from gb300_speedup_lab.loss_corr import corr_hyena_fast as _chf
+
+    if _chf.hyena_upstream_native_gen10():
+        # bb0530a+: upstream HyenaND3D natively runs Q3 pre/post-FFT, so the "pre-Q3" reference no longer exists and
+        # `patch_hyena_q3_wave7` delegates. Guard instead: delegated == upstream, and upstream-native is at least as
+        # lean as the legacy lab Q3 shim (forced install).
+        mb_up = _measure_saved_mb(False)
+        mb_pat = _measure_saved_mb(True)
+        # Same code path -> only caching-allocator noise (measured 4.3 MiB of 3117 MiB on GB300).
+        assert abs(mb_pat - mb_up) <= 0.01 * mb_up + 8.0, f"delegated q3 != upstream: {mb_pat:.1f} vs {mb_up:.1f} MiB"
+        _orig_native = _chf.hyena_upstream_native_gen10
+        _chf.hyena_upstream_native_gen10 = lambda: False  # type: ignore[assignment]
+        try:
+            mb_leg = _measure_saved_mb(True)
+        finally:
+            _chf.hyena_upstream_native_gen10 = _orig_native  # type: ignore[assignment]
+        assert mb_up <= mb_leg + 0.01 * mb_leg + 8.0, f"upstream-native {mb_up:.1f} MiB > legacy lab Q3 {mb_leg:.1f} MiB"
+        return
+
     mb_060 = _measure_saved_mb(False)
     mb_q3 = _measure_saved_mb(True)
     saved_delta_mb = mb_060 - mb_q3

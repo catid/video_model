@@ -76,7 +76,12 @@ def test_wave5_zero_rmsnorm2d_standalone_and_order_invariance_meta() -> None:
     src = open(w5_mod.__file__, "r").read()
     assert "rmsnorm2d_stem_decoder" not in src
     assert "RMSNorm2D" not in src.replace("Zero-`RMSNorm2D`", "").replace("ZERO `RMSNorm2D`", "").replace("zero `RMSNorm2D`", "")
-    assert ".amax(" not in src
+    # `#53` guard: no `amax` on activations. The ONLY allowed site is the `bb0530a` bit-exact mirror of the
+    # upstream K-object prompt union (`gen10_prompt_union`, non-grad prompt mask, identical op to upstream).
+    assert src.count(".amax(") == 1
+    _pu = src[src.index("def gen10_prompt_union(") :]
+    _pu = _pu[: _pu.index("\ndef ", 1)]
+    assert ".amax(dim=1, keepdim=True)" in _pu
     assert "_ExcludeDispatchKeyGuard" not in src
     assert "_lib.impl" not in src
     assert "_opoverload" not in src
@@ -104,7 +109,10 @@ def test_wave5_zero_rmsnorm2d_standalone_and_order_invariance_meta() -> None:
     r1_w5_idem = patch_stem_decoder_lossless_wave5(m1)
     assert r1_gn.patched_groupnorms == 17
     assert r1_w5.patched_stems_p4 == 1
-    assert r1_w5.patched_dual_path_s4 == 1
+    # `b6a1e0c` `[AMP-P1-2]`: the BF16 DualPathS4 shim is NOT installed over an FP32 upstream (fail closed).
+    _fp32_dp = w5_mod.gen11_dual_path_is_fp32()
+    assert r1_w5.patched_dual_path_s4 == (0 if _fp32_dp else 1)
+    assert r1_w5.skipped_upstream_fp32_dual_path == (1 if _fp32_dp else 0)
     assert r1_w5.patched_decoders_interp == 1
     assert r1_w5.patched_sobel_edges_bf16 == 1
     assert r1_w5.patched_sobel_convex_fused == 1
@@ -639,9 +647,19 @@ def test_wave5_gb300_512_pilot_speed_and_vram() -> None:
         f"  SobelBoundaryConvexUpsample2x: base={sobel_stats['base']} | s9={sobel_stats['s9']} | s10={sobel_stats['s10']}\n"
         f"  400M Stem+DecoderV2 (fwd+bwd): base={sd_stats['base']} | s9={sd_stats['s9']} | s10={sd_stats['s10']}"
     )
-    # S10 must strictly beat BOTH base and S9 on speed AND VRAM!
-    assert sobel_stats["s10"][0] < sobel_stats["s9"][0] < sobel_stats["base"][0]
-    assert sobel_stats["s10"][1] < sobel_stats["s9"][1] < sobel_stats["base"][1]
+    # S10 must strictly beat BOTH base and S9 on full Stem+DecoderV2 speed AND VRAM!
+    # (On Gen 8+ upstream where SobelBoundaryConvexUpsample2x already absorbed S10 D4 `forward_zero_cat` +
+    # `triton_sobel_convex_upsample_2x_v3`, standalone `s9` already runs S10, so `s9` and `s10` tie within jitter
+    # while both beat `base` by >25% speed and >45% VRAM.)
+    _sobel_absorbed_s10 = hasattr(SobelBoundaryConvexUpsample2x(d2=64, scale=2).weight_net, "forward_zero_cat")
+    if _sobel_absorbed_s10:
+        assert max(sobel_stats["s10"][0], sobel_stats["s9"][0]) < sobel_stats["base"][0] * 0.85
+        assert sobel_stats["s10"][0] <= sobel_stats["s9"][0] * 1.20
+        assert max(sobel_stats["s10"][1], sobel_stats["s9"][1]) < sobel_stats["base"][1] * 0.60
+        assert sobel_stats["s10"][1] <= sobel_stats["s9"][1] + 16.0
+    else:
+        assert sobel_stats["s10"][0] < sobel_stats["s9"][0] < sobel_stats["base"][0]
+        assert sobel_stats["s10"][1] < sobel_stats["s9"][1] < sobel_stats["base"][1]
     assert sd_stats["s10"][0] < sd_stats["s9"][0] < sd_stats["base"][0]
     assert sd_stats["s10"][1] < sd_stats["s9"][1] < sd_stats["base"][1]
 
@@ -799,3 +817,523 @@ def test_wave5_walnut_gen8a_native_fused_gn_autocast_fake_strides_and_ddp_grads(
         assert param.grad.stride() == param.stride(), (
             f"DDP grad-stride mismatch on {p_name}: grad={param.grad.stride()} != param={param.stride()}"
         )
+
+
+# =============================================================================
+# 5. Gen 10A/10B (`bb0530a`) signature-compat parity vs the Gen 10 upstream modules (CPU + GB300)
+# =============================================================================
+
+import contextlib  # noqa: E402
+import inspect  # noqa: E402
+from typing import Any  # noqa: E402
+
+import gb300_speedup_lab.loss_corr.fused_gn_gelu as _g10_fgn  # noqa: E402
+import gb300_speedup_lab.loss_corr.gen9_decoder_2tap_ic2_fast as _g10_g9  # noqa: E402
+import gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 as _g10_w5  # noqa: E402
+
+_G10_DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"))]
+
+
+@contextlib.contextmanager
+def _g10_spy_class_forward(cls: type) -> Any:
+    """Count calls of the UNPATCHED upstream class forward (`type(self).forward` delegation target)."""
+    calls: list[dict[str, Any]] = []
+    orig = cls.__dict__["forward"]
+
+    def _spy(self: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        return orig(self, *args, **kwargs)
+
+    cls.forward = _spy  # type: ignore[method-assign]
+    try:
+        yield calls
+    finally:
+        cls.forward = orig  # type: ignore[method-assign]
+
+
+def _g10_param_names(fn: Any) -> list[str]:
+    return [n for n in inspect.signature(fn).parameters if n != "self"]
+
+
+# Upstream `agg_logits` marks invalid objects with a `-1e4` sentinel (`-9984` once rounded to BF16). Sentinel
+# positions must match EXACTLY and are excluded from both the diff and the tolerance scale (#1378 [P1-6b]), so a
+# large sentinel can never mask an error in the valid logits.
+_G10_SENTINEL_LE = -9000.0
+
+
+def _g10_maxdiff(a: Any, b: Any) -> float:
+    if isinstance(a, dict):
+        assert set(a) == set(b), f"output key drift: {sorted(set(a) ^ set(b))}"
+        return max([_g10_maxdiff(a[k], b[k]) for k in a] + [0.0])
+    if isinstance(a, (list, tuple)):
+        assert len(a) == len(b)
+        return max([_g10_maxdiff(x, y) for x, y in zip(a, b)] + [0.0])
+    if torch.is_tensor(a):
+        assert torch.is_tensor(b) and a.shape == b.shape, (getattr(a, "shape", None), getattr(b, "shape", None))
+        if a.numel() == 0:
+            return 0.0
+        af, bf = a.detach().float(), b.detach().float()
+        if af.is_floating_point():
+            sa, sb = af <= _G10_SENTINEL_LE, bf <= _G10_SENTINEL_LE
+            assert torch.equal(sa, sb), "invalid-object sentinel positions differ"
+            if bool(sa.any()):
+                assert torch.equal(af[sa], bf[sb]), "invalid-object sentinel values differ"
+                keep = ~sa
+                return float((af[keep] - bf[keep]).abs().max().item()) if bool(keep.any()) else 0.0
+        return float((af - bf).abs().max().item())
+    return 0.0
+
+
+def _g10_absmax(a: Any) -> float:
+    if isinstance(a, dict):
+        return max([_g10_absmax(v) for v in a.values()] + [0.0])
+    if isinstance(a, (list, tuple)):
+        return max([_g10_absmax(v) for v in a] + [0.0])
+    if torch.is_tensor(a) and a.numel():
+        af = a.detach().float()
+        if af.is_floating_point():
+            af = af[af > _G10_SENTINEL_LE]
+            if af.numel() == 0:
+                return 0.0
+        return float(af.abs().max().item())
+    return 0.0
+
+
+def test_gen10_maxdiff_sentinel_split_cpu() -> None:
+    """The E2E comparator must not let the -1e4 sentinel inflate the tolerance (#1378 [P1-6b])."""
+    a = torch.tensor([0.1, -1e4, 0.3])
+    assert _g10_absmax({"agg_logits": a}) == pytest.approx(0.3)
+    assert _g10_maxdiff({"x": a}, {"x": torch.tensor([0.1, -1e4, 0.8])}) == pytest.approx(0.5)
+    with pytest.raises(AssertionError):
+        _g10_maxdiff({"x": a}, {"x": torch.tensor([0.1, 0.2, 0.3])})
+    ab = a.to(torch.bfloat16)
+    assert _g10_absmax(ab) == pytest.approx(0.3, rel=1e-2)
+
+
+def test_gen10_shim_signatures_match_upstream_exactly() -> None:
+    """Drift guard: every shimmed forward accepts EXACTLY the Gen 10 upstream parameter list (names + order)."""
+    from second_opt.vos.models import HighResBoundaryStem, SimpleFPNSkipDecoder, SobelBoundaryConvexUpsample2x
+
+    up_stem = _g10_param_names(HighResBoundaryStem.forward)
+    up_dec = _g10_param_names(SimpleFPNSkipDecoder.forward)
+    up_sobel = _g10_param_names(SobelBoundaryConvexUpsample2x.forward)
+    assert {"id_emb_s4", "valid_objects", "id_gamma_s4"} <= set(up_stem)
+    assert set(_g10_w5.GEN10_DECODER_NEW_KWARGS) <= set(up_dec)
+    assert {"repeat_k", "batch_size", "num_frames"} <= set(up_sobel)
+    for fn in (_g10_w5._wave5_zero_copy_p4_stem_forward, _g10_fgn._gen10_compile_stem_p4_forward):
+        assert _g10_param_names(fn) == up_stem, fn.__name__
+    for fn in (
+        _g10_w5._wave5_bf16_simple_fpn_decoder_forward,
+        _g10_fgn._gen10_compile_stem_decoder_forward,
+        _g10_g9._g9_simple_fpn_decoder_forward,
+    ):
+        assert _g10_param_names(fn) == up_dec, fn.__name__
+    for fn in (_g10_w5._wave5_sobel_convex_upsample_forward, _g10_g9._g9_sobel_up2x_forward):
+        assert _g10_param_names(fn) == up_sobel, fn.__name__
+    # Defaults must match upstream (neutral) defaults exactly.
+    for fn, up in (
+        (_g10_w5._wave5_zero_copy_p4_stem_forward, HighResBoundaryStem.forward),
+        (_g10_w5._wave5_bf16_simple_fpn_decoder_forward, SimpleFPNSkipDecoder.forward),
+        (_g10_g9._g9_simple_fpn_decoder_forward, SimpleFPNSkipDecoder.forward),
+        (_g10_w5._wave5_sobel_convex_upsample_forward, SobelBoundaryConvexUpsample2x.forward),
+        (_g10_g9._g9_sobel_up2x_forward, SobelBoundaryConvexUpsample2x.forward),
+    ):
+        sp, su = inspect.signature(fn).parameters, inspect.signature(up).parameters
+        for n in _g10_param_names(up):
+            assert sp[n].default == su[n].default and sp[n].kind == su[n].kind, (fn.__name__, n)
+
+
+def test_gen10_prompt_union_mirrors_upstream_bit_exact() -> None:
+    torch.manual_seed(3)
+    for K in (1, 2, 4):
+        pm = torch.rand(3, K, 9, 7)
+        pm[0, 0, 0, 0] = -0.0
+        assert _g10_w5.gen10_prompt_union(pm, None) is pm if K == 1 else torch.equal(
+            _g10_w5.gen10_prompt_union(pm, None), pm.amax(dim=1, keepdim=True)
+        )
+        for vo in (torch.ones(3, K, dtype=torch.bool), torch.rand(3, K) > 0.5, torch.zeros(3, K, dtype=torch.bool)):
+            ref = (pm * vo.to(pm.dtype)[:, :, None, None]).amax(dim=1, keepdim=True)
+            got = _g10_w5.gen10_prompt_union(pm, vo)
+            assert got.shape == (3, 1, 9, 7) and torch.equal(got, ref)
+
+
+@pytest.mark.parametrize("device", _G10_DEVICES)
+@pytest.mark.parametrize("patcher", ["w5", "fgn"])
+@pytest.mark.parametrize("channels_last", [False, True])
+def test_gen10_stem_valid_objects_union_and_id_emb_delegation(device: str, patcher: str, channels_last: bool) -> None:
+    """K=1 + `valid_objects` & K>1 prompt union stay on the fast path bit-exactly; `id_emb_s4` delegates."""
+    from second_opt.vos.models import HighResBoundaryStem
+
+    torch.manual_seed(11)
+    ref = HighResBoundaryStem(c2=16, c4=32).to(device)
+    if channels_last:
+        ref._channels_last_input = True
+        ref = ref.to(memory_format=torch.channels_last)
+    pat = copy.deepcopy(ref)
+    if patcher == "w5":
+        rep = patch_stem_decoder_lossless_wave5(
+            pat, patch_dual_path_s4=False, patch_decoder_bf16_interp=False, patch_sobel_edges_bf16=False, patch_sobel_convex_fused=False
+        )
+        assert rep.patched_stems_p4 == 1
+    else:
+        rep = _g10_fgn.patch_fused_groupnorm_stem_decoder(pat, patch_all_groupnorms=False, include_corr_enc=False)
+        assert rep.patched_stems_p4 == 1 and rep.patched_conv_gn_act == 0
+    B, T, H, W = 2, 3, 32, 32
+    frames = torch.randn(B, T, 3, H, W, device=device)
+    cases: list[tuple[int, Any, bool]] = [
+        (1, None, False),
+        (1, torch.ones(B, 1, dtype=torch.bool, device=device), False),
+        (1, torch.tensor([[True], [False]], device=device), False),
+        (3, None, False),
+        (3, torch.tensor([[True, False, True], [False, True, True]], device=device), False),
+        (3, torch.tensor([[True, False, True], [False, True, True]], device=device), True),
+    ]
+    for K, vo, with_id in cases:
+        pm = (torch.rand(B, K, H, W, device=device) > 0.6).float()
+        kw: dict[str, Any] = {"valid_objects": vo}
+        if with_id:
+            kw["id_emb_s4"] = torch.randn(B, K, 32, device=device)
+            kw["id_gamma_s4"] = torch.tensor(0.3, device=device)
+        for p in ref.parameters():
+            p.grad = None
+        for p in pat.parameters():
+            p.grad = None
+        r2, r4 = ref(frames, pm, **kw)
+        (r2.float().square().mean() + r4.float().square().mean()).backward()
+        with _g10_spy_class_forward(HighResBoundaryStem) as calls:
+            o2, o4 = pat(frames, pm, **kw)
+        (o2.float().square().mean() + o4.float().square().mean()).backward()
+        assert len(calls) == (1 if with_id else 0), (K, vo, with_id, len(calls))
+        assert torch.equal(r2, o2) and torch.equal(r4, o4), (K, with_id)
+        assert o4.stride() == r4.stride()
+        for (n, pr), po in zip(ref.named_parameters(), pat.parameters()):
+            assert (pr.grad is None) == (po.grad is None), n
+            if pr.grad is not None:
+                if device == "cpu":
+                    assert torch.equal(pr.grad, po.grad), n
+                else:  # cuDNN wgrad split-K atomics are run-to-run nondeterministic (~1e-9) even ref-vs-ref
+                    torch.testing.assert_close(po.grad, pr.grad, rtol=1e-5, atol=1e-7, msg=n)
+
+
+@pytest.mark.parametrize("device", _G10_DEVICES)
+def test_gen10_sobel_hoist_delegates_and_legacy_fast_path(device: str) -> None:
+    """`repeat_k>1` hoisted Sobel delegates to upstream (exact); non-hoisted calls keep the fused fast path."""
+    from second_opt.vos.models import SobelBoundaryConvexUpsample2x
+
+    torch.manual_seed(5)
+    ref = SobelBoundaryConvexUpsample2x(d2=16, scale=2).to(device)
+    with torch.no_grad():
+        ref.edge_head.weight.normal_(std=0.1)
+    pat = copy.deepcopy(ref)
+    rep = patch_stem_decoder_lossless_wave5(pat)
+    assert rep.patched_sobel_convex_fused == 1
+    B, K, T, H2 = 2, 3, 2, 8
+    rgb = torch.randn(B, T, 3, 2 * H2, 2 * H2, device=device)
+    f2_bk = torch.randn(B * K * T, 16, H2, H2, device=device)
+    hk = {"repeat_k": K, "batch_size": B, "num_frames": T}
+    with torch.no_grad():
+        up_r, mag_r = ref(f2_bk, (2 * H2, 2 * H2), frames_rgb=rgb, return_sobel_mag=True, **hk)
+        with _g10_spy_class_forward(SobelBoundaryConvexUpsample2x) as calls:
+            up_p, mag_p = pat(f2_bk, (2 * H2, 2 * H2), frames_rgb=rgb, return_sobel_mag=True, **hk)
+        assert len(calls) == 1 and calls[0]["repeat_k"] == K and calls[0]["batch_size"] == B
+        tol = 1e-6 if device == "cpu" else 2e-3
+        assert _g10_maxdiff(up_r, up_p) <= tol and _g10_maxdiff(mag_r, mag_p) <= tol
+        # Non-hoisted (legacy K=1 shape, explicit neutral kwargs): fused fast path, no delegation.
+        f2 = torch.randn(B * T, 16, H2, H2, device=device)
+        up_r = ref(f2, (2 * H2, 2 * H2), frames_rgb=rgb, repeat_k=1, batch_size=None, num_frames=None)
+        with _g10_spy_class_forward(SobelBoundaryConvexUpsample2x) as calls:
+            up_p = pat(f2, (2 * H2, 2 * H2), frames_rgb=rgb, repeat_k=1, batch_size=None, num_frames=None)
+        assert len(calls) == 0
+        assert _g10_maxdiff(up_r, up_p) <= (1e-5 if device == "cpu" else 2e-3)
+        # repeat_k>1 but mismatched N (no hoist upstream either) -> legacy semantics, fast path.
+        up_r = ref(f2_bk, (2 * H2, 2 * H2), frames_rgb=None, **hk)
+        with _g10_spy_class_forward(SobelBoundaryConvexUpsample2x) as calls:
+            up_p = pat(f2_bk, (2 * H2, 2 * H2), frames_rgb=None, **hk)
+        assert len(calls) == 0
+        assert _g10_maxdiff(up_r, up_p) <= (1e-5 if device == "cpu" else 2e-3)
+
+
+def test_gen10_decoder_k_gt1_and_feature_flags_delegate_with_full_kwargs_stub() -> None:
+    """K>1 / id-bank / s8_recmem / q8 readout -> upstream class forward receives ALL Gen 10 kwargs verbatim."""
+
+    class _Dec:
+        use_fast_2tap_v2 = False
+        use_occ_head_v2 = False
+        hr64_ridgelda = None
+        s8_win_fusion = None
+        ring_proto_s4 = None
+        use_multi_obj_idbank = False
+        s8_recmem = None
+
+        def forward(self, *args: Any, **kwargs: Any) -> Any:
+            return ("class", kwargs)
+
+    taps = [torch.zeros(1, 2, 2, 2, 4)]
+    fs = torch.zeros(2, 4, 4, 4)
+    sentinels = {k: object() for k in _g10_w5.GEN10_DECODER_NEW_KWARGS}
+    shims = (
+        _g10_w5._wave5_bf16_simple_fpn_decoder_forward,
+        _g10_fgn._gen10_compile_stem_decoder_forward,
+        _g10_g9._g9_simple_fpn_decoder_forward,
+    )
+    variants: list[tuple[str, Any, dict[str, Any]]] = [
+        ("K3", torch.zeros(1, 3, 8, 8), {}),
+        ("idbank", torch.zeros(1, 1, 8, 8), {"use_multi_obj_idbank": True}),
+        ("recmem", torch.zeros(1, 1, 8, 8), {"s8_recmem": nn.Identity()}),
+    ]
+    for shim in shims:
+        for tag, pm, attrs in variants:
+            d = _Dec()
+            for k, v in attrs.items():
+                setattr(d, k, v)
+            out = shim(d, taps, fs, fs, (8, 8), prompt_mask=pm, **sentinels)
+            assert out[0] == "class", (shim.__name__, tag)
+            for k, v in sentinels.items():
+                assert out[1][k] is v, (shim.__name__, tag, k)
+            assert out[1]["prompt_mask"] is pm
+        # q8: active only when BOTH state and readout fn are given.
+        q8 = {"q8_state": torch.zeros(1), "q8_readout_fn": lambda f4, s: None}
+        out = shim(_Dec(), taps, fs, fs, (8, 8), prompt_mask=torch.zeros(1, 1, 8, 8), **q8)
+        assert out[0] == "class" and out[1]["q8_readout_fn"] is q8["q8_readout_fn"]
+
+
+def _g10_build(preset: str, device: str) -> nn.Module:
+    from second_opt.vos.models import build_vos_model
+
+    torch.manual_seed(0)
+    m = build_vos_model(preset, t_len=2, img_size=64, hyena_backend="pytorch", grad_checkpoint=False)
+    return m.to(device).eval()
+
+
+def _g10_patch(name: str, m: nn.Module) -> None:
+    if name == "w5":
+        patch_stem_decoder_lossless_wave5(m)
+    elif name == "fgn":
+        _g10_fgn.patch_fused_groupnorm_stem_decoder(m)
+    elif name == "g9":
+        _g10_g9.patch_gen9_decoder_2tap_ic2_fast(m)
+    elif name == "w6":
+        from gb300_speedup_lab.gen7b_kernels.ic2_devos_fast_wave6 import patch_ic2_devos_fast_wave6
+
+        patch_ic2_devos_fast_wave6(m)
+    elif name == "w8":
+        from gb300_speedup_lab.loss_corr.ps4x_sobel_wave8 import patch_ps4x_sobel_wave8
+
+        patch_ps4x_sobel_wave8(m)
+    elif name == "all":
+        from gb300_speedup_lab.gen7b_kernels.ic2_devos_fast_wave6 import patch_ic2_devos_fast_wave6
+        from gb300_speedup_lab.loss_corr.ps4x_sobel_wave8 import patch_ps4x_sobel_wave8
+
+        patch_ic2_devos_fast_wave6(m)
+        patch_ps4x_sobel_wave8(m)
+        _g10_g9.patch_gen9_decoder_2tap_ic2_fast(m)
+        patch_stem_decoder_lossless_wave5(m)
+    else:  # pragma: no cover
+        raise ValueError(name)
+
+
+_G10_PRESETS_K1 = [
+    "debug_corrgdn2_3to1_asym_mfbank_2tap_ic2",  # legacy Sobel s2 convex-up + DeVOS + IC2 (lab fast paths)
+    "debug_corrgdn2_3to1_asym_mfbank_ps4x_ic2",  # legacy PS4x + DeVOS + IC2
+    "debug_corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_s8recmem",  # Gen 10 s8_recmem decoder
+    "debug_corrgdn2_2h2g4a_asym_mfbank_fast2tap_ic2_q8_s8win2",  # Gen 9B q8 readout + occ_head_v2
+]
+_G10_PRESETS_MO = [
+    "debug_corrgdn2_2h2g4a_asym_mfbank_fast2tap_v2_mo_idbank_k3",
+    "debug_corrgdn2_2h2g4a_asym_mfbank_fast2tap_ic2_mo_idbank_k3",
+]
+
+
+def _g10_e2e_case(preset: str, patcher: str, device: str, K: int, with_valid: bool) -> None:
+    """CPU: FP32. CUDA: strict FP32 (TF32 off) parity + loose BF16-autocast smoke (lab fused GN/IC2/DeVOS kernels
+    round differently from upstream in BF16, e.g. `corr_aux.lse_col` ~0.09 @ |14|, independent of `bb0530a`)."""
+    ref = _g10_build(preset, device)
+    pat = copy.deepcopy(ref)
+    _g10_patch(patcher, pat)
+    g = torch.Generator().manual_seed(1234)
+    B = 2
+    frames = torch.randn(B, 2, 3, 64, 64, generator=g).to(device)
+    pm = (torch.rand(B, K, 64, 64, generator=g) > 0.5).float().to(device)
+    kw: dict[str, Any] = {"return_aux": True}
+    if with_valid:
+        vo = torch.ones(B, K, dtype=torch.bool)
+        if K > 1:
+            vo[1, -1] = False
+        kw["valid_objects"] = vo.to(device)
+    tf32 = (torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        with torch.no_grad():
+            out_r = ref(frames, pm, **kw)
+            out_p = pat(frames, pm, **kw)
+        assert out_r["mask_logits"].shape == (B, 2, K, 64, 64)
+        d = _g10_maxdiff(out_r, out_p)
+        scale = max(_g10_absmax(out_r), 1.0)
+        tol = 1e-4 if device == "cpu" else 2e-4
+        assert d <= tol * scale, f"{preset} {patcher} K={K} valid={with_valid} {device}: maxdiff={d} (scale {scale})"
+        if device == "cuda":
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                out_r = ref(frames, pm, **kw)
+                out_p = pat(frames, pm, **kw)
+            assert set(out_r) == set(out_p)
+            ml_r, ml_p = out_r["mask_logits"].float(), out_p["mask_logits"].float()
+            assert torch.isfinite(ml_p).all()
+            assert (ml_r - ml_p).abs().max().item() <= 5e-2 * max(1.0, ml_r.abs().max().item())
+    finally:
+        torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = tf32
+
+
+@pytest.mark.parametrize("device", _G10_DEVICES)
+@pytest.mark.parametrize("patcher", ["w5", "fgn", "g9", "all"])
+@pytest.mark.parametrize("preset", _G10_PRESETS_K1)
+def test_gen10_corrhyena4dv3_k1_valid_objects_e2e_parity(device: str, patcher: str, preset: str) -> None:
+    """`CorrHyena4DV3` always passes `valid_objects` + the Gen 10 decoder kwargs: no TypeError, upstream parity."""
+    for with_valid in (False, True):
+        _g10_e2e_case(preset, patcher, device, 1, with_valid)
+
+
+@pytest.mark.parametrize("device", _G10_DEVICES)
+@pytest.mark.parametrize("patcher", ["w5", "fgn", "g9", "all"])
+@pytest.mark.parametrize("preset", _G10_PRESETS_MO)
+@pytest.mark.parametrize("K", [1, 3])
+def test_gen10_corrhyena4dv3_multi_object_idbank_e2e_parity(device: str, patcher: str, preset: str, K: int) -> None:
+    """MultiObjIDBank (K=1 & K=3, `valid_objects` masking, `agg_logits`): every shim delegates, upstream parity."""
+    _g10_e2e_case(preset, patcher, device, K, True)
+
+
+def test_gen10_corrhyena4dv3_train_mode_grad_parity_cpu() -> None:
+    """Train-mode fwd+bwd grad parity (K=1 legacy fast paths and K=3 id-bank delegation) on CPU FP32."""
+    for preset, K in (("debug_corrgdn2_3to1_asym_mfbank_2tap_ic2", 1), (_G10_PRESETS_MO[0], 3)):
+        ref = _g10_build(preset, "cpu").train()
+        pat = copy.deepcopy(ref)
+        _g10_patch("all", pat)
+        g = torch.Generator().manual_seed(77)
+        frames = torch.randn(2, 2, 3, 64, 64, generator=g)
+        pm = (torch.rand(2, K, 64, 64, generator=g) > 0.5).float()
+        vo = torch.ones(2, K, dtype=torch.bool)
+        losses = []
+        for m in (ref, pat):
+            torch.manual_seed(99)
+            out = m(frames, pm, return_aux=True, valid_objects=vo)
+            loss = out["mask_logits"].square().mean() + out["occ_logits"].square().mean()
+            loss.backward()
+            losses.append(loss.detach())
+        assert torch.allclose(losses[0], losses[1], rtol=1e-5, atol=1e-6)
+        for (n, pr), po in zip(ref.named_parameters(), pat.parameters()):
+            assert (pr.grad is None) == (po.grad is None), n
+            if pr.grad is not None:
+                assert torch.allclose(pr.grad, po.grad, rtol=1e-3, atol=1e-5), n
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_gen10_patched_stem_and_sobel_fullgraph_compile_with_new_kwargs_cuda() -> None:
+    """`torch.compile(fullgraph=True)` (0 graph breaks) through the Gen 10 compat paths on GB300."""
+    from second_opt.vos.models import HighResBoundaryStem, SobelBoundaryConvexUpsample2x
+
+    torch.manual_seed(21)
+    torch._dynamo.reset()
+    stem_ref = HighResBoundaryStem(c2=16, c4=32).cuda()
+    stem = copy.deepcopy(stem_ref)
+    patch_stem_decoder_lossless_wave5(stem)
+    sob_ref = SobelBoundaryConvexUpsample2x(d2=16, scale=2).cuda()
+    sob = copy.deepcopy(sob_ref)
+    patch_stem_decoder_lossless_wave5(sob)
+    c_stem = torch.compile(stem, fullgraph=True, dynamic=False)
+    c_sob = torch.compile(sob, fullgraph=True, dynamic=False)
+    frames = torch.randn(2, 2, 3, 32, 32, device="cuda")
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        for K, vo in ((1, torch.tensor([[True], [False]], device="cuda")), (3, torch.tensor([[1, 0, 1], [1, 1, 0]], device="cuda").bool())):
+            pm = (torch.rand(2, K, 32, 32, device="cuda") > 0.5).float()
+            r2, r4 = stem_ref(frames, pm, valid_objects=vo)
+            o2, o4 = c_stem(frames, pm, valid_objects=vo)
+            assert (r2.float() - o2.float()).abs().max().item() <= 2e-2
+            assert (r4.float() - o4.float()).abs().max().item() <= 2e-2
+        rgb = torch.randn(2, 2, 3, 16, 16, device="cuda")
+        f2_bk = torch.randn(2 * 3 * 2, 16, 8, 8, device="cuda")
+        kw = {"frames_rgb": rgb, "repeat_k": 3, "batch_size": 2, "num_frames": 2}
+        up_r = sob_ref(f2_bk, (16, 16), **kw)
+        up_c = c_sob(f2_bk, (16, 16), **kw)
+        assert (up_r.float() - up_c.float()).abs().max().item() <= 2e-2
+        f2 = torch.randn(4, 16, 8, 8, device="cuda")
+        up_r = sob_ref(f2, (16, 16), frames_rgb=rgb)
+        up_c = c_sob(f2, (16, 16), frames_rgb=rgb)
+        assert (up_r.float() - up_c.float()).abs().max().item() <= 2e-2
+
+
+# =============================================================================
+# 6. `b6a1e0c` `[AMP-P1-*]` FP32-under-autocast upstream detection (DualPathS4 + IC2 shims fail closed)
+# =============================================================================
+
+
+def test_gen11_amp_p1_probes_detect_fp32_upstream_cpu() -> None:
+    import inspect as _inspect
+
+    from second_opt.vos.models import DecoderIterCorr2Pass, DualPathS4PromptSkip
+
+    class _OldDP:
+        def forward(self, emb_5d: Any) -> Any:  # bb0530a-style BF16 prototype cosine
+            e0_f = emb_5d[:, 0].float()
+            return e0_f
+
+    class _NewDP:
+        def forward(self, emb_5d: Any) -> Any:  # b6a1e0c-style
+            # [AMP-P1-2]: keep FP32 prototype cosine
+            e_f = emb_5d.float()
+            return e_f
+
+    class _OldIC2:
+        def forward(self, phi_s8_f: Any) -> Any:
+            phi_bhwc_f = phi_s8_f.permute(0, 1, 3, 4, 2).contiguous()
+            return phi_bhwc_f
+
+    class _NewIC2:
+        def forward(self, phi_bhwc: Any) -> Any:
+            phi_bhwc_f = phi_bhwc.float()
+            return phi_bhwc_f
+
+    class _NewIC2Sub(_NewIC2):  # MRO resolution of an inherited upstream forward
+        pass
+
+    assert not _g10_w5.gen11_dual_path_is_fp32(_OldDP) and _g10_w5.gen11_dual_path_is_fp32(_NewDP)
+    assert not _g10_w5.gen11_ic2_is_fp32_proto(_OldIC2) and _g10_w5.gen11_ic2_is_fp32_proto(_NewIC2)
+    assert _g10_w5.gen11_ic2_is_fp32_proto(_NewIC2Sub)
+    # Live upstream: probe == presence of the FP32 code path in the actual upstream source.
+    dp_src = _inspect.getsource(DualPathS4PromptSkip.forward)
+    ic_src = _inspect.getsource(DecoderIterCorr2Pass.forward)
+    assert _g10_w5.gen11_dual_path_is_fp32() == ("e_f = emb_5d.float()" in dp_src or "[AMP-P1-2]" in dp_src)
+    assert _g10_w5.gen11_ic2_is_fp32_proto() == ("phi_bhwc_f = phi_bhwc.float()" in ic_src or "[AMP-P1-3]" in ic_src)
+
+
+@pytest.mark.parametrize("force_fp32", [False, True])
+def test_gen11_patchers_keep_fp32_upstream_dual_path_and_ic2_cpu(monkeypatch: pytest.MonkeyPatch, force_fp32: bool) -> None:
+    """With a `[AMP-P1-*]` upstream, NO lab BF16 DualPathS4 / IC2 forward may be installed (fail closed)."""
+    from second_opt.vos.models import DecoderIterCorr2Pass, DualPathS4PromptSkip
+
+    from gb300_speedup_lab.gen7b_kernels.ic2_devos_fast_wave6 import patch_ic2_devos_fast_wave6
+
+    if force_fp32:
+        monkeypatch.setattr(_g10_w5, "gen11_dual_path_is_fp32", lambda cls=None: True)
+        monkeypatch.setattr(_g10_w5, "gen11_ic2_is_fp32_proto", lambda cls=None: True)
+    fp32_dp = _g10_w5.gen11_dual_path_is_fp32()
+    fp32_ic = _g10_w5.gen11_ic2_is_fp32_proto()
+    for name in ("w5", "fgn", "g9", "w6"):
+        m = _g10_build("debug_corrgdn2_3to1_asym_mfbank_2tap_ic2", "cpu")
+        if name == "w5":
+            rep = patch_stem_decoder_lossless_wave5(m)
+            assert rep.skipped_upstream_fp32_dual_path == (1 if fp32_dp else 0)
+        elif name == "fgn":
+            _g10_fgn.patch_fused_groupnorm_stem_decoder(m)
+        elif name == "g9":
+            rep = _g10_g9.patch_gen9_decoder_2tap_ic2_fast(m)
+            assert rep.skipped_upstream_fp32_ic2 == (1 if fp32_ic else 0)
+            assert rep.patched_iter_corr == (0 if fp32_ic else 1)
+        else:
+            rep = patch_ic2_devos_fast_wave6(m)
+            assert rep.skipped_upstream_fp32_ic2 == (1 if fp32_ic else 0)
+            assert rep.patched_iter_corr_2pass == (0 if fp32_ic else 1)
+        for mod in m.modules():
+            if isinstance(mod, DualPathS4PromptSkip) and name in ("w5", "fgn", "w6"):
+                assert ("forward" in mod.__dict__) == (not fp32_dp), name
+            if isinstance(mod, DecoderIterCorr2Pass) and name in ("g9", "w6"):
+                assert ("forward" in mod.__dict__) == (not fp32_ic), name

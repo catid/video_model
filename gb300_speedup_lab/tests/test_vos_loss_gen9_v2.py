@@ -670,3 +670,85 @@ def test_vos_loss_gen9_pilot_benchmark_smoke() -> None:
         assert lp["speedup"] > 1.5, f"Expected L_proto T={t_len} speedup > 1.5x, got {lp}"
         assert lp["fast_ms"] < 1.5, f"Expected L_proto T={t_len} < 1.5 ms, got {lp}"
         assert lp["fast_gib"] <= lp["ref_gib"] + 0.05
+
+
+def test_vos_loss_gen9_v2_1528_annealed_base_and_setattr_cpu() -> None:
+    """#1528 P1-1 & P1-2: import annealed CompilableVOSLoss distractor buffer + preserve on unpatch,
+    and sync direct `g.<weight> = ...` attribute assignments through setters & overlap guards."""
+    from gb300_speedup_lab.loss_corr.fused_vos_loss_v2 import patch_vos_loss_v2
+    from gb300_speedup_lab.loss_corr.hyena_loss_wave3 import patch_vos_loss_v2_wave3
+
+    cpu = torch.device("cpu")
+    torch.manual_seed(7)
+    y, d = _make_synthetic_vos_masks(1, 3, 16, 16, cpu)
+    z = torch.randn(1, 3, 1, 16, 16)
+    occ = torch.randn(1, 3, 1)
+
+    # 1. Direct attribute writes on VOSLossGen9V2 sync _buf_*, _*_active, and fail-closed guards.
+    base_v = VOSLoss(loss_version="v2", aux_weight=0.4)
+    g0 = patch_vos_loss_gen9_v2(
+        base_v, device=cpu, wrap_q4_base=False, distractor_loss_weight=0.0,
+        proto_loss_weight=0.0, flicker_mask_weight=0.0, flicker_occ_weight=0.0,
+    )
+    assert g0._dist_active is False and g0._proto_active is False and g0._flick_m_active is False
+    g0.distractor_loss_weight = torch.tensor(0.25)
+    g0.proto_loss_weight = 0.05
+    g0.flicker_mask_weight = 0.12
+    g0.flicker_occ_weight = 0.06
+    g0.aux_weight = 0.77
+    assert g0._dist_active is True and float(g0._buf_dist_w.item()) == pytest.approx(0.25)
+    assert g0._proto_active is True and float(g0._buf_proto_w.item()) == pytest.approx(0.05)
+    assert g0._flick_m_active is True and float(g0._buf_flick_m_w.item()) == pytest.approx(0.12)
+    assert g0._flick_o_active is True and float(g0._buf_flick_o_w.item()) == pytest.approx(0.06)
+    assert float(base_v.aux_weight) == pytest.approx(0.77)
+    g0.proto_loss_weight = 0.0
+    assert g0._proto_active is False and float(g0._buf_proto_w.item()) == 0.0
+    with pytest.raises(NotImplementedError):
+        g0.flicker_loss_weight = 0.5
+    with pytest.raises(NotImplementedError):
+        g0.occ_brier_weight = torch.tensor(0.5)
+
+    import inspect as _inspect
+
+    rc = pytest.importorskip("second_opt.vos.regional_compile")
+    if "enable_distractor_schedule" not in _inspect.signature(rc.CompilableVOSLoss.__init__).parameters:
+        pytest.skip("pre-schedule CompilableVOSLoss")
+    # 2. Annealed CompilableVOSLoss._buf_distractor_loss_weight imported & restored on unpatch (#1528 P1-1).
+    c = rc.CompilableVOSLoss(
+        VOSLoss(loss_version="v2", distractor_loss_weight=0.0), device=cpu, compile_core=False,
+        enable_distractor_schedule=True,
+    )
+    c._buf_distractor_loss_weight.fill_(1.0)
+    g = patch_vos_loss_gen9_v2(
+        c, device=cpu, wrap_q4_base=True, proto_loss_weight=0.0, flicker_mask_weight=0.0, flicker_occ_weight=0.0
+    )
+    assert g._dist_active is True and float(g._buf_dist_w.item()) == pytest.approx(1.0)
+    l_g, m_g = g(z, y, occ_logits=occ, distractor_mask=d)
+    assert m_g["loss_distractor_v2"] > 0.0
+    # Overlap guard also fires on direct `g.proto_loss_weight = 0.05` if native proto became active on base!
+    c.set_proto_loss_weight(0.1)
+    with pytest.raises(NotImplementedError):
+        g.proto_loss_weight = 0.05
+    c._enable_proto = False
+    c._buf_proto_loss_weight.fill_(0.0)
+    c._py_scalars["proto_loss_weight"] = 0.0
+    u = unpatch_vos_loss_gen9_v2(g)
+    assert u is c and float(c._buf_distractor_loss_weight.item()) == pytest.approx(1.0)
+
+    # 3. Explicit False gate on CompilableVOSLoss is honored & never overwritten on unpatch (#1577: NO zeroing needed!).
+    c_off = rc.CompilableVOSLoss(
+        VOSLoss(loss_version="v2", distractor_loss_weight=0.0, aux_weight=0.4), device=cpu, compile_core=False,
+        enable_distractor_schedule=False,
+    )
+    c_off._buf_distractor_loss_weight.fill_(1.0)
+    c_off._buf_aux_weight.fill_(0.65)
+    g_off = patch_vos_loss_gen9_v2(
+        c_off, device=cpu, wrap_q4_base=True, proto_loss_weight=0.0, flicker_mask_weight=0.0, flicker_occ_weight=0.0
+    )
+    assert g_off._dist_active is False and float(g_off._buf_dist_w.item()) == 0.0
+    unpatch_vos_loss_gen9_v2(g_off)
+    assert c_off._enable_distractor is False and float(c_off._buf_distractor_loss_weight.item()) == pytest.approx(1.0)
+    fv2 = patch_vos_loss_v2(c_off, device=cpu)
+    w3 = patch_vos_loss_v2_wave3(c_off, device=cpu, use_cudagraph=False)
+    assert float(fv2.aux_weight) == pytest.approx(0.65)
+    assert float(w3.aux_weight) == pytest.approx(0.65)

@@ -36,6 +36,8 @@ Triton `3.9.0`) with ZERO edits to `b300_400m_scratch/`:
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import math
 from typing import Any
 
@@ -2230,7 +2232,7 @@ def triton_distractor_loss_v2(
     bsz, t_full = z5.shape[0], z5.shape[1]
     t_sub = (t_full - 1) if slice_prop else t_full
     if t_sub <= 0:
-        return mask_logits.sum().float() * 0.0
+        return mask_logits.sum(dtype=torch.float32) * 0.0
     if (not _HAS_TRITON) or (not mask_logits.is_cuda) or mask_logits.dtype == torch.float64:
         return distractor_loss_v2_pytorch(
             mask_logits,
@@ -2583,8 +2585,8 @@ def triton_temporal_flicker_loss(
     z5 = _norm_5d_prop(mask_logits)
     bsz, t_full = z5.shape[0], z5.shape[1]
     if t_full <= 2:
-        zero = mask_logits.sum().float() * 0.0
-        return zero, (occ_logits.sum().float() * 0.0 if occ_logits is not None else zero)
+        zero = mask_logits.sum(dtype=torch.float32) * 0.0
+        return zero, (occ_logits.sum(dtype=torch.float32) * 0.0 if occ_logits is not None else zero)
     if (not _HAS_TRITON) or (not mask_logits.is_cuda) or mask_logits.dtype == torch.float64:
         return temporal_flicker_loss_pytorch(
             mask_logits,
@@ -2917,7 +2919,7 @@ def triton_sibling_proto_loss(
     """Gen 9 Pure-Triton 3.9 `L_proto` on `corr_aux["q"]`/`["k"]`, CPU/CUDA safe."""
     bsz, t_full, n_tok, c_dim = q.shape
     if t_full <= 1:
-        return q.sum().float() * 0.0 + k.sum().float() * 0.0
+        return q.sum(dtype=torch.float32) * 0.0 + k.sum(dtype=torch.float32) * 0.0
     if (
         (not _HAS_TRITON)
         or (not q.is_cuda)
@@ -2981,6 +2983,43 @@ def triton_sibling_proto_loss(
 # =============================================================================
 
 
+_NATIVE_GEN9_OWNED_TERMS: tuple[str, ...] = ("proto_loss_weight", "flicker_loss_weight", "flicker_occ_weight")
+_NATIVE_GEN9_ENABLE_FLAGS: tuple[str, ...] = ("_enable_proto", "_enable_flicker", "_enable_flicker_occ")
+
+
+def _reject_overlapping_native_gen9_terms(base_criterion: nn.Module, **_unused: float) -> None:
+    """`VOSLossGen9V2` owns proto / flicker supervision: a base (`CompilableVOSLoss` a077ac9+) with its own active
+    native proto / flicker terms cannot be shared correctly (native proto would lose `distractor_mask` under
+    `use_dist_v2`, metrics would be overwritten, flicker would double-apply), so refuse it (#1378 / #1460)."""
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _iter_criterion_chain, _term_is_active
+
+    clash = [
+        f"{type(c).__name__}.{name}"
+        for c in _iter_criterion_chain(base_criterion)
+        for name in _NATIVE_GEN9_OWNED_TERMS
+        if _term_is_active(c, name)
+    ]
+    if clash:
+        raise NotImplementedError(
+            f"VOSLossGen9V2: base criterion has active native Gen 9 terms {clash}; VOSLossGen9V2 owns proto / flicker "
+            "supervision and would apply them twice or starve them. Disable them on the base (or skip vos_loss_gen9_v2)."
+        )
+
+
+def _assert_base_native_gen9_inactive(base_criterion: nn.Module) -> None:
+    """Hot-path guard (Python attributes only, no device sync): a base whose native proto / flicker was enabled AFTER
+    wrapping (e.g. `base.set_flicker_loss_weight(1)`) must fail closed instead of double-applying."""
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _iter_criterion_chain, _own_attr
+
+    for c in _iter_criterion_chain(base_criterion):
+        for flag in _NATIVE_GEN9_ENABLE_FLAGS:
+            if _own_attr(c, flag, False) is True:
+                raise NotImplementedError(
+                    f"VOSLossGen9V2: base {type(c).__name__}.{flag} became active after wrapping; proto / flicker would "
+                    "be applied twice. Disable it on the base."
+                )
+
+
 class VOSLossGen9V2(nn.Module):
     """Composable Gen 9 Loss Frontier wrapping `VOSLossQ4` (or `VOSLoss`) + `L_dist v2` + `L_proto` + `L_flicker`.
 
@@ -3003,6 +3042,7 @@ class VOSLossGen9V2(nn.Module):
         distractor_guard_radius: int = 2,
         distractor_topk: int = 512,
         distractor_topk_frac: float = 0.5,
+        distractor_topk_pixels: int | None = None,
         proto_loss_weight: float = 0.05,
         proto_tau_same: float = 0.25,
         proto_tau_anc: float = 0.20,
@@ -3010,108 +3050,744 @@ class VOSLossGen9V2(nn.Module):
         flicker_occ_weight: float = 0.05,
         flicker_halo_radius: int = 3,
     ) -> None:
+        object.__setattr__(self, "_gen9_bufs_ready", False)
         super().__init__()
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _coerce_scalar_float,
+            _effective_base_gate,
+            _effective_base_scalar,
+            _iter_criterion_chain,
+            _own_attr,
+            _to_f32_scalar,
+            gated_effective_base_scalar,
+            reject_multi_obj_criterion,
+            unwrap_transparent_criterion,
+        )
+
+        # Pre-validate ALL constructor scalars/ints BEFORE mutating or silencing `base_criterion` (`#1669-P2`).
+        pw_f = _coerce_scalar_float("proto_loss_weight", proto_loss_weight)
+        fm_f = _coerce_scalar_float("flicker_mask_weight", flicker_mask_weight)
+        fo_f = _coerce_scalar_float("flicker_occ_weight", flicker_occ_weight)
+        dgr_i = int(_coerce_scalar_float("distractor_guard_radius", distractor_guard_radius))
+        dtk_i = int(_coerce_scalar_float("distractor_topk", distractor_topk))
+        dtkf_f = _coerce_scalar_float("distractor_topk_frac", distractor_topk_frac)
+        pts_f = _coerce_scalar_float("proto_tau_same", proto_tau_same)
+        pta_f = _coerce_scalar_float("proto_tau_anc", proto_tau_anc)
+        fhr_i = int(_coerce_scalar_float("flicker_halo_radius", flicker_halo_radius))
+        reject_multi_obj_criterion(base_criterion, "VOSLossGen9V2")
+        _reject_overlapping_native_gen9_terms(
+            base_criterion,
+            proto_loss_weight=pw_f,
+            flicker_mask_weight=fm_f,
+            flicker_occ_weight=fo_f,
+        )
         self.base_criterion = base_criterion
+        _scalar_owner = unwrap_transparent_criterion(base_criterion)
+        object.__setattr__(self, "_scalar_owner_fallback", _scalar_owner)
+        try:
+            _bparams = inspect.signature(_scalar_owner.forward).parameters
+            object.__setattr__(self, "_base_fwd_params", frozenset(_bparams))
+            object.__setattr__(
+                self, "_base_fwd_var_kw", any(p.kind is inspect.Parameter.VAR_KEYWORD for p in _bparams.values())
+            )
+        except (TypeError, ValueError):
+            object.__setattr__(self, "_base_fwd_params", frozenset())
+            object.__setattr__(self, "_base_fwd_var_kw", True)
         dev = torch.device(device) if device is not None else self._infer_device(base_criterion)
         self.use_dist_v2 = bool(use_dist_v2)
 
+        _base_eff_dw = gated_effective_base_scalar(base_criterion, "distractor_loss_weight", 0.15)
         eff_dw = (
-            float(distractor_loss_weight)
+            _coerce_scalar_float("distractor_loss_weight", distractor_loss_weight)
             if distractor_loss_weight is not None
-            else float(getattr(base_criterion, "distractor_loss_weight", 0.15))
+            else _base_eff_dw
         )
         eff_dm = (
-            float(distractor_margin)
+            _coerce_scalar_float("distractor_margin", distractor_margin)
             if distractor_margin is not None
-            else float(getattr(base_criterion, "distractor_margin", 0.5))
+            else gated_effective_base_scalar(base_criterion, "distractor_margin", 0.5)
         )
         eff_dg = (
-            float(distractor_gamma)
+            _coerce_scalar_float("distractor_gamma", distractor_gamma)
             if distractor_gamma is not None
-            else float(getattr(base_criterion, "distractor_gamma", 1.0))
+            else gated_effective_base_scalar(base_criterion, "distractor_gamma", 1.0)
         )
 
-        # Save original base distractor weight and silence base v1 L_dist so L_dist v2 never double-counts!
-        self._base_orig_distractor_weight = float(getattr(base_criterion, "distractor_loss_weight", 0.0))
+        # Save original effective base distractor weight and silence base v1 L_dist on `_scalar_owner` when needed (#1528/#1576/#1620/#1669).
+        _base_dist_gate = _effective_base_gate(base_criterion, "_enable_distractor")
+        _base_raw_dw = _effective_base_scalar(base_criterion, "distractor_loss_weight")
+        self._base_orig_distractor_weight = float(_base_eff_dw)
+        object.__setattr__(self, "_base_orig_dist_enable", _own_attr(_scalar_owner, "_enable_distractor", None))
+        self._base_silenced_distractor = False
+        object.__setattr__(self, "_q4_saved_dist_state", None)
+        object.__setattr__(self, "_comp_silenced_buf_ver", None)
         if self.use_dist_v2:
-            if hasattr(base_criterion, "set_distractor_loss_weight"):
-                base_criterion.set_distractor_loss_weight(0.0)
-            elif hasattr(base_criterion, "distractor_loss_weight"):
-                base_criterion.distractor_loss_weight = 0.0
+            if distractor_topk_pixels is not None and int(_coerce_scalar_float("distractor_topk_pixels", distractor_topk_pixels)) > 0:
+                raise NotImplementedError(
+                    "VOSLossGen9V2(use_dist_v2=True) uses `distractor_topk`, not v1 `distractor_topk_pixels`"
+                )
+            for _bc in _iter_criterion_chain(base_criterion):
+                if _bc is self:
+                    continue
+                if int(_own_attr(_bc, "distractor_topk_pixels", 0) or 0) > 0:
+                    raise NotImplementedError(
+                        f"VOSLossGen9V2(use_dist_v2=True): base `{type(_bc).__name__}` has `distractor_topk_pixels > 0`, "
+                        "which would be silenced; pass `use_dist_v2=False` to preserve base v1 top-K distractor."
+                    )
+                _bc_bufs = getattr(_bc, "__dict__", {}).get("_buffers", {}) or {}
+                _bc_dmp_b = _bc_bufs.get("_buf_distractor_min_pixels")
+                _bc_sc = _own_attr(_bc, "_py_scalars")
+                if isinstance(_bc_dmp_b, torch.Tensor) and _bc_dmp_b.numel() == 1 and not _bc_dmp_b.is_meta:
+                    _bc_dmp = float(_bc_dmp_b.detach().float().item())
+                elif isinstance(_bc_sc, dict) and "distractor_min_pixels" in _bc_sc:
+                    _bc_dmp = float(_bc_sc["distractor_min_pixels"])
+                else:
+                    _raw_bdmp = _own_attr(_bc, "distractor_min_pixels", None)
+                    _bc_dmp = float(_raw_bdmp) if isinstance(_raw_bdmp, (int, float)) and not isinstance(_raw_bdmp, bool) else None
+                if _bc_dmp is not None and _to_f32_scalar(_bc_dmp) != 4.0:
+                    raise NotImplementedError(
+                        f"VOSLossGen9V2(use_dist_v2=True): base `{type(_bc).__name__}` has `distractor_min_pixels={_bc_dmp}` != 4.0, "
+                        "which would be silenced; pass `use_dist_v2=False` to preserve base `distractor_min_pixels`."
+                    )
+            if (_base_dist_gate is not False) and (_base_raw_dw is None or _base_raw_dw != 0.0):
+                if "_q4_mutated_scalars" in getattr(_scalar_owner, "__dict__", {}):
+                    _q4_mut = _scalar_owner.__dict__["_q4_mutated_scalars"]
+                    _q4_gen = _scalar_owner.__dict__.get("_q4_scalar_gen", {})
+                    _q4_last = _scalar_owner.__dict__.get("_q4_last_set_buf", {})
+                    _q4_db = _scalar_owner._buf_distractor_loss_weight
+                    _sv_py0 = float(_scalar_owner._py_scalars["distractor_loss_weight"])
+                    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _SCALAR_BANK_INDEX, _private_ro_ctx
+
+                    _sb_dist_idx = _SCALAR_BANK_INDEX["distractor_loss_weight"]
+                    _q4_msnap0 = getattr(_scalar_owner, "__dict__", {}).get("_meta_pre_snapshot")
+                    _q4_sb_snap0 = _q4_msnap0.get("_buf_scalar_bank") if isinstance(_q4_msnap0, dict) else None
+                    if not _q4_db.is_meta:
+                        _sv_buf0 = float(_q4_db.detach().float().item())
+                    elif isinstance(_q4_sb_snap0, torch.Tensor) and not _q4_sb_snap0.is_meta:
+                        _sv_buf0 = float(_q4_sb_snap0[_sb_dist_idx].detach().float().item())
+                    else:
+                        _sv_buf0 = _sv_py0
+                    _sv_en0 = bool(_scalar_owner._enable_distractor)
+                    _sv_gen0 = int(_q4_gen.get("distractor_loss_weight", 0)) if isinstance(_q4_gen, dict) else 0
+                    _sv_mut0 = "distractor_loss_weight" in _q4_mut
+                    _sv_last0 = _q4_last.get("distractor_loss_weight")
+                    _did_tag_negz = False
+
+                    with _private_ro_ctx(_q4_db), torch.no_grad():
+                        _scalar_owner._py_scalars["distractor_loss_weight"] = 0.0
+                        # Tag silenced slot `[6]` in shared `_buf_scalar_bank` with IEEE-754 `-0.0` (`copysign < 0`,
+                        # `== 0.0` everywhere, preserved across `.half()`/`.bfloat16()`/`.double()`/`deepcopy`/`pickle`)
+                        # so sibling scalar edits never false-trigger `buf_touched`, while explicit `.zero_()` / `.fill_(0.0)`
+                        # flips sign to `+0.0` (`#1576-P1-5` + `#1669-6d` + `#1700-5b`).
+                        if not _q4_db.is_meta:
+                            _q4_db.copy_(torch.copysign(torch.zeros_like(_q4_db), torch.tensor(-1.0, dtype=_q4_db.dtype, device=_q4_db.device)))
+                            _did_tag_negz = True
+                        elif isinstance(_q4_msnap0, dict) and isinstance(_q4_sb_snap0, torch.Tensor) and not _q4_sb_snap0.is_meta:
+                            _new_q4_ms0 = dict(_q4_msnap0)
+                            with torch.inference_mode(False):
+                                _sbc0 = _q4_sb_snap0.detach().clone()
+                                _sbc0[_sb_dist_idx].copy_(
+                                    torch.copysign(
+                                        torch.zeros_like(_sbc0[_sb_dist_idx]),
+                                        torch.tensor(-1.0, dtype=_sbc0.dtype, device=_sbc0.device),
+                                    )
+                                )
+                                _new_q4_ms0["_buf_scalar_bank"] = _sbc0
+                                if isinstance(_q4_msnap0.get("_buf_call_w8"), torch.Tensor) and not _q4_msnap0["_buf_call_w8"].is_meta:
+                                    _w8c0 = _q4_msnap0["_buf_call_w8"].detach().clone()
+                                    _w8c0[6].fill_(0.0)
+                                    _new_q4_ms0["_buf_call_w8"] = _w8c0
+                            object.__setattr__(_scalar_owner, "_meta_pre_snapshot", _new_q4_ms0)
+                            _did_tag_negz = True
+                        if isinstance(_q4_last, dict):
+                            _q4_last["distractor_loss_weight"] = 0.0
+                    object.__setattr__(
+                        self,
+                        "_q4_saved_dist_state",
+                        (
+                            _sv_buf0,
+                            _sv_py0,
+                            _sv_en0,
+                            _sv_gen0,
+                            _sv_mut0,
+                            _sv_last0,
+                            _did_tag_negz,
+                        ),
+                    )
+                    object.__setattr__(_scalar_owner, "_enable_distractor", False)
+                    self._base_silenced_distractor = True
+                elif hasattr(_scalar_owner, "set_distractor_loss_weight"):
+                    _c_dbuf = getattr(_scalar_owner, "__dict__", {}).get("_buffers", {}).get("_buf_distractor_loss_weight")
+                    if isinstance(_c_dbuf, torch.Tensor) and _c_dbuf.is_meta and type(_scalar_owner).__name__ == "CompilableVOSLoss":
+                        _osc_m = _own_attr(_scalar_owner, "_py_scalars")
+                        if isinstance(_osc_m, dict) and "distractor_loss_weight" in _osc_m:
+                            _osc_m["distractor_loss_weight"] = 0.0
+                    else:
+                        _scalar_owner.set_distractor_loss_weight(0.0)
+                    if isinstance(_own_attr(_scalar_owner, "_enable_distractor", None), bool):
+                        object.__setattr__(_scalar_owner, "_enable_distractor", False)
+                    if isinstance(_c_dbuf, torch.Tensor) and not _c_dbuf.is_meta:
+                        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _private_ro_ctx
+
+                        with _private_ro_ctx(_c_dbuf), torch.no_grad():
+                            _c_dbuf.copy_(
+                                torch.copysign(
+                                    torch.zeros_like(_c_dbuf),
+                                    torch.tensor(-1.0, dtype=_c_dbuf.dtype, device=_c_dbuf.device),
+                                )
+                            )
+                        object.__setattr__(self, "_comp_silenced_negzero", True)
+                    self._base_silenced_distractor = True
+                elif hasattr(_scalar_owner, "distractor_loss_weight"):
+                    _scalar_owner.distractor_loss_weight = 0.0
+                    self._base_silenced_distractor = True
+        else:
+            # `use_dist_v2=False`: base owns distractor supervision, so validate `distractor_topk_pixels` support BEFORE
+            # mutating `_scalar_owner` (`#1644-P2c`), then forward explicit constructor overrides (#1576/#1620).
+            tk_iv: int | None = None
+            has_tk_support = False
+            if distractor_topk_pixels is not None:
+                tk_iv = int(_coerce_scalar_float("distractor_topk_pixels", distractor_topk_pixels))
+                has_tk_support = (
+                    not getattr(_scalar_owner, "_q4_wave7_patched", False)
+                    and not getattr(_scalar_owner, "_bufs_ready", False)
+                    and (
+                        callable(getattr(_scalar_owner, "set_distractor_topk_pixels", None))
+                        or hasattr(_scalar_owner, "distractor_topk_pixels")
+                    )
+                )
+                if tk_iv > 0 and not has_tk_support:
+                    raise NotImplementedError(
+                        f"VOSLossGen9V2 base does not implement `distractor_topk_pixels` (got {distractor_topk_pixels!r})"
+                    )
+            if eff_dw > 0.0 and getattr(_scalar_owner, "_bufs_ready", False):
+                raise NotImplementedError(
+                    f"VOSLossGen9V2(use_dist_v2=False) base `{type(_scalar_owner).__name__}` does not implement `distractor_loss_weight` (got {eff_dw!r})"
+                )
+            if distractor_loss_weight is not None:
+                if hasattr(_scalar_owner, "set_distractor_loss_weight"):
+                    _scalar_owner.set_distractor_loss_weight(eff_dw)
+                elif hasattr(_scalar_owner, "distractor_loss_weight"):
+                    _scalar_owner.distractor_loss_weight = eff_dw
+            if distractor_margin is not None and hasattr(_scalar_owner, "distractor_margin"):
+                setattr(_scalar_owner, "distractor_margin", eff_dm)
+            if distractor_gamma is not None and hasattr(_scalar_owner, "distractor_gamma"):
+                setattr(_scalar_owner, "distractor_gamma", eff_dg)
+            if tk_iv is not None and has_tk_support:
+                setter_tk0 = getattr(_scalar_owner, "set_distractor_topk_pixels", None)
+                if callable(setter_tk0):
+                    setter_tk0(tk_iv)
+                else:
+                    setattr(_scalar_owner, "distractor_topk_pixels", tk_iv)
 
         self.distractor_loss_weight = eff_dw
         self.distractor_margin = eff_dm
         self.distractor_gamma = eff_dg
-        self.distractor_guard_radius = int(distractor_guard_radius)
-        self.distractor_topk = int(distractor_topk)
-        self.distractor_topk_frac = float(distractor_topk_frac)
+        self.distractor_guard_radius = dgr_i
+        self.distractor_topk = dtk_i
+        self.distractor_topk_frac = dtkf_f
 
-        self.proto_loss_weight = float(proto_loss_weight)
-        self.proto_tau_same = float(proto_tau_same)
-        self.proto_tau_anc = float(proto_tau_anc)
+        self.proto_loss_weight = pw_f
+        self.proto_tau_same = pts_f
+        self.proto_tau_anc = pta_f
 
-        self.flicker_mask_weight = float(flicker_mask_weight)
-        self.flicker_occ_weight = float(flicker_occ_weight)
-        self.flicker_halo_radius = int(flicker_halo_radius)
+        self.flicker_mask_weight = fm_f
+        self.flicker_occ_weight = fo_f
+        self.flicker_halo_radius = fhr_i
 
         # Boolean activity gates (keeps Dynamo guards invariant when annealing non-zero float weights!)
         self._dist_active: bool = eff_dw > 0.0
-        self._proto_active: bool = float(proto_loss_weight) > 0.0
-        self._flick_m_active: bool = float(flicker_mask_weight) > 0.0
-        self._flick_o_active: bool = float(flicker_occ_weight) > 0.0
+        self._proto_active: bool = pw_f > 0.0
+        self._flick_m_active: bool = fm_f > 0.0
+        self._flick_o_active: bool = fo_f > 0.0
 
-        # 0-D FP32 GPU buffers for zero-recompile annealing
-        self.register_buffer("_buf_dist_w", torch.tensor(eff_dw, dtype=torch.float32, device=dev), persistent=False)
-        self.register_buffer("_buf_proto_w", torch.tensor(float(proto_loss_weight), dtype=torch.float32, device=dev), persistent=False)
-        self.register_buffer("_buf_flick_m_w", torch.tensor(float(flicker_mask_weight), dtype=torch.float32, device=dev), persistent=False)
-        self.register_buffer("_buf_flick_o_w", torch.tensor(float(flicker_occ_weight), dtype=torch.float32, device=dev), persistent=False)
+        # 0-D FP32 GPU buffers for zero-recompile annealing (allocated outside `inference_mode`, `#1669-1`)
+        with torch.inference_mode(False):
+            self.register_buffer("_buf_dist_w", torch.tensor(eff_dw, dtype=torch.float32, device=dev), persistent=False)
+            self.register_buffer("_buf_proto_w", torch.tensor(pw_f, dtype=torch.float32, device=dev), persistent=False)
+            self.register_buffer("_buf_flick_m_w", torch.tensor(fm_f, dtype=torch.float32, device=dev), persistent=False)
+            self.register_buffer("_buf_flick_o_w", torch.tensor(fo_f, dtype=torch.float32, device=dev), persistent=False)
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _ensure_lov_seed_slot
+
+        _ensure_lov_seed_slot(self)
+        object.__setattr__(self, "_gen9_bufs_ready", True)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        # Keep Gen 9 scalar weight buffers strictly in `torch.float32`, moving device only (`#1674-1`),
+        # handling full/partial `meta -> to_empty` (`#1845-4b` / `#1853-2a`), preserving direct edits across
+        # `real -> meta -> to_empty` (`#1872-3c`), and rolling back on exception (`#1872-4c`).
+        g9_f32_map = (
+            ("_buf_dist_w", "distractor_loss_weight"),
+            ("_buf_proto_w", "proto_loss_weight"),
+            ("_buf_flick_m_w", "flicker_mask_weight"),
+            ("_buf_flick_o_w", "flicker_occ_weight"),
+        )
+        orig_buffers = dict(self._buffers)
+        meta_snap: dict[str, torch.Tensor] = self.__dict__.get("_meta_pre_snapshot", {})
+        if not isinstance(meta_snap, dict):
+            meta_snap = {}
+        with torch.inference_mode(False):
+            pre_f32 = {
+                k: (self._buffers[k], self._buffers[k].detach().clone(), attr_n)
+                for k, attr_n in g9_f32_map
+                if k in self._buffers and isinstance(self._buffers[k], torch.Tensor)
+            }
+        try:
+            ret = super()._apply(fn, recurse=recurse)
+            with torch.inference_mode(False):
+                new_meta_snap = dict(meta_snap)
+                for k, (old_ref, old_t, attr_n) in pre_f32.items():
+                    cur_t = self._buffers.get(k)
+                    if not isinstance(cur_t, torch.Tensor):
+                        continue
+                    if old_t.is_meta:
+                        if cur_t.is_meta:
+                            if cur_t.dtype != torch.float32:
+                                self._buffers[k] = torch.empty(old_t.shape, dtype=torch.float32, device="meta")
+                        elif k in new_meta_snap:
+                            self._buffers[k] = new_meta_snap.pop(k).to(device=cur_t.device, dtype=torch.float32)
+                        else:
+                            self._buffers[k] = torch.tensor(
+                                float(getattr(self, attr_n, 0.0)), dtype=torch.float32, device=cur_t.device
+                            )
+                    elif cur_t.is_meta:
+                        new_meta_snap[k] = old_t.detach().to(device="cpu", dtype=torch.float32).clone()
+                        if cur_t.dtype != torch.float32:
+                            self._buffers[k] = torch.empty(old_t.shape, dtype=torch.float32, device="meta")
+                    elif (cur_t is not old_ref) or cur_t.dtype != torch.float32 or cur_t.device != old_t.device:
+                        self._buffers[k] = old_t.to(device=cur_t.device, dtype=torch.float32)
+                        new_meta_snap.pop(k, None)
+                object.__setattr__(self, "_meta_pre_snapshot", new_meta_snap)
+        except BaseException:
+            self._buffers.clear()
+            self._buffers.update(orig_buffers)
+            raise
+        return ret
+
+    def _resolve_scalar_owner(self) -> Any:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _isolate_compilable_vos_loss,
+            unwrap_transparent_criterion,
+        )
+
+        mods = self.__dict__.get("_modules")
+        base = mods.get("base_criterion") if isinstance(mods, dict) else None
+        owner = unwrap_transparent_criterion(base) if base is not None else self.__dict__.get("_scalar_owner_fallback")
+        if self.__dict__.get("_gb300_dp_replica", False) and not torch.compiler.is_compiling():
+            # Strip source-bound `_compiled_call_impl` on ALL replicated child base types (`#1853-3b`),
+            # traverse `_modules["_orig_mod"]` + rebind `OptimizedModule.forward` onto replicated `_orig_mod` (`#1872-4a`),
+            # and isolate upstream `CompilableVOSLoss` replicas (`#1843-2a` / `#1846-1`).
+            cur_m: Any = base
+            seen_cm: set[int] = set()
+            while isinstance(cur_m, nn.Module) and id(cur_m) not in seen_cm:
+                seen_cm.add(id(cur_m))
+                cur_m.__dict__.pop("_compiled_call_impl", None)
+                cmods = cur_m.__dict__.get("_modules")
+                nxt = cmods.get("_orig_mod") if isinstance(cmods, dict) else None
+                if not isinstance(nxt, nn.Module):
+                    nxt = cur_m.__dict__.get("_orig_mod")
+                if (
+                    type(cur_m).__name__ == "OptimizedModule"
+                    and isinstance(nxt, nn.Module)
+                    and hasattr(cur_m, "dynamo_ctx")
+                    and getattr(cur_m.__dict__.get("_torchdynamo_orig_callable"), "__self__", None) is not nxt
+                ):
+                    cur_m.__dict__["_torchdynamo_orig_callable"] = nxt.forward
+                    cur_m.__dict__["forward"] = cur_m.dynamo_ctx(nxt.forward)
+                if not isinstance(nxt, nn.Module) and isinstance(cmods, dict) and "module" in cmods:
+                    nxt = cmods["module"]
+                cur_m = nxt
+            if isinstance(owner, nn.Module):
+                owner.__dict__.pop("_compiled_call_impl", None)
+            if (
+                owner is not None
+                and type(owner).__name__ == "CompilableVOSLoss"
+                and not owner.__dict__.get("_gb300_comp_dp_isolated", False)
+            ):
+                _isolate_compilable_vos_loss(owner, mark_dp_isolated=True)
+        return owner
+
+    @property
+    def _scalar_owner(self) -> Any:
+        return self._resolve_scalar_owner()
+
+    def __getstate__(self) -> dict[str, Any]:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _make_criterion_pickle_safe
+
+        state = dict(self.__dict__)
+        state.pop("_scalar_owner", None)
+        state.pop("_compiled_call_impl", None)
+        if "_modules" in state and isinstance(state["_modules"], dict):
+            mods = dict(state["_modules"])
+            if "base_criterion" in mods and mods["base_criterion"] is not None:
+                mods["base_criterion"] = _make_criterion_pickle_safe(mods["base_criterion"])
+            state["_modules"] = mods
+        if "_scalar_owner_fallback" in state and state["_scalar_owner_fallback"] is not None:
+            state["_scalar_owner_fallback"] = _make_criterion_pickle_safe(state["_scalar_owner_fallback"])
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _register_lov_seed_slot,
+            _restore_stripped_compiled_core,
+            unwrap_transparent_criterion,
+        )
+
+        st = dict(state)
+        legacy_owner = st.pop("_scalar_owner", None)
+        st.pop("_compiled_call_impl", None)
+        self.__dict__.update(st)
+        object.__setattr__(self, "_gb300_dp_replica", False)
+        _register_lov_seed_slot(self)
+        base = self._modules.get("base_criterion") if "_modules" in self.__dict__ else None
+        if base is not None:
+            _restore_stripped_compiled_core(base)
+            object.__setattr__(self, "_scalar_owner_fallback", unwrap_transparent_criterion(base))
+        elif legacy_owner is not None:
+            _restore_stripped_compiled_core(legacy_owner)
+            object.__setattr__(self, "_scalar_owner_fallback", legacy_owner)
+        elif self.__dict__.get("_scalar_owner_fallback") is not None:
+            _restore_stripped_compiled_core(self.__dict__["_scalar_owner_fallback"])
+
+    @staticmethod
+    def _clone_child_criterion_tree(mod: nn.Module, *, for_dp: bool) -> nn.Module:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _clone_criterion_tree
+
+        return _clone_criterion_tree(mod, for_dp=for_dp)
+
+    def __copy__(self) -> Any:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _private_ro_ctx,
+            _register_lov_seed_slot,
+        )
+
+        cp = self.__class__.__new__(self.__class__)
+        cp.__dict__.update(self.__dict__)
+        cp.__dict__.pop("_scalar_owner", None)
+        cp.__dict__.pop("_compiled_call_impl", None)
+        object.__setattr__(cp, "_gb300_dp_replica", False)
+        object.__setattr__(cp, "_buffers", dict(self._buffers))
+        object.__setattr__(cp, "_modules", dict(self._modules))
+        base_c = cp._modules.get("base_criterion")
+        if isinstance(base_c, nn.Module):
+            cp._modules["base_criterion"] = self._clone_child_criterion_tree(base_c, for_dp=False)
+        with _private_ro_ctx():
+            for bk in ("_buf_dist_w", "_buf_proto_w", "_buf_flick_m_w", "_buf_flick_o_w"):
+                cur_b = cp._buffers.get(bk)
+                if isinstance(cur_b, torch.Tensor) and not cur_b.is_meta:
+                    cp._buffers[bk] = cur_b.detach().clone()
+        _register_lov_seed_slot(cp)
+        return cp
+
+    def _replicate_for_data_parallel(self) -> Any:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _private_ro_ctx,
+            _register_lov_seed_slot,
+        )
+
+        replica = super()._replicate_for_data_parallel()
+        replica.__dict__.pop("_scalar_owner", None)
+        replica.__dict__.pop("_compiled_call_impl", None)
+        object.__setattr__(replica, "_gb300_dp_replica", True)
+        base_r = replica._modules.get("base_criterion") if "_modules" in replica.__dict__ else None
+        if isinstance(base_r, nn.Module):
+            replica._modules["base_criterion"] = self._clone_child_criterion_tree(base_r, for_dp=True)
+        with _private_ro_ctx():
+            for bk in ("_buf_dist_w", "_buf_proto_w", "_buf_flick_m_w", "_buf_flick_o_w"):
+                cur_b = replica._buffers.get(bk)
+                if isinstance(cur_b, torch.Tensor) and not cur_b.is_meta:
+                    replica._buffers[bk] = cur_b.detach().clone()
+        _register_lov_seed_slot(replica)
+        return replica
 
     @staticmethod
     def _infer_device(mod: nn.Module) -> torch.device:
-        for b in mod.buffers():
-            return b.device
-        for p in mod.parameters():
-            return p.device
+        # Walk `_modules` / `_buffers` / `_parameters` by `id()` so unhashable custom `nn.Module`s never crash (`#1804-3b`).
+        seen: set[int] = set()
+        stack: list[Any] = [mod]
+        param_dev: torch.device | None = None
+        while stack:
+            m = stack.pop()
+            if m is None or id(m) in seen:
+                continue
+            seen.add(id(m))
+            bufs = getattr(m, "_buffers", None)
+            if isinstance(bufs, dict):
+                for b in bufs.values():
+                    if isinstance(b, torch.Tensor):
+                        return b.device
+            if param_dev is None:
+                params = getattr(m, "_parameters", None)
+                if isinstance(params, dict):
+                    for p in params.values():
+                        if isinstance(p, torch.Tensor):
+                            param_dev = p.device
+                            break
+            kids = getattr(m, "_modules", None)
+            if isinstance(kids, dict):
+                for ch in reversed(list(kids.values())):
+                    if ch is not None and id(ch) not in seen:
+                        stack.append(ch)
+        if param_dev is not None:
+            return param_dev
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
         try:
             return super().__getattr__(name)
         except AttributeError:
+            if not self.__dict__.get("_gen9_bufs_ready", False) or name in (
+                "_buf_dist_w",
+                "_buf_proto_w",
+                "_buf_flick_m_w",
+                "_buf_flick_o_w",
+                "_dist_active",
+                "_proto_active",
+                "_flick_m_active",
+                "_flick_o_active",
+                "_q4_saved_dist_state",
+                "_scalar_owner",
+                "_scalar_owner_fallback",
+                "_gen9_bufs_ready",
+            ):
+                raise
+            owner = self._resolve_scalar_owner()
+            if owner is not None:
+                try:
+                    return getattr(owner, name)
+                except AttributeError:
+                    if owner is self.base_criterion:
+                        raise
             return getattr(self.base_criterion, name)
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _VOS_Q4_SCALAR_FIELDS,
+            _coerce_scalar_float,
+            _positive_scalar,
+            _private_ro_ctx,
+            _to_f32_scalar,
+        )
+
+        if name == "flicker_loss_weight":
+            if isinstance(value, torch.Tensor) or _positive_scalar(value):
+                raise NotImplementedError(
+                    f"VOSLossGen9V2 splits `flicker_loss_weight` into `flicker_mask_weight` and `flicker_occ_weight` (got {value!r})"
+                )
+            return
+        if (
+            self.__dict__.get("_gb300_dp_replica", False)
+            and name in ("_buf_dist_w", "_buf_proto_w", "_buf_flick_m_w", "_buf_flick_o_w")
+            and isinstance(value, torch.Tensor)
+            and not torch.compiler.is_compiling()
+            and not value.is_meta
+            and not isinstance(value, torch._subclasses.FakeTensor)
+        ):
+            with _private_ro_ctx(value):
+                value = value.detach().clone()
+            super().__setattr__(name, value)
+            return
+        if name == "base_criterion":
+            super().__setattr__(name, value)
+            return
+        if self.__dict__.get("_gen9_bufs_ready", False):
+            owner = self._resolve_scalar_owner()
+            if name == "distractor_loss_weight":
+                self.set_distractor_loss_weight(_coerce_scalar_float(name, value))
+                return
+            if name == "proto_loss_weight":
+                self.set_proto_loss_weight(_coerce_scalar_float(name, value))
+                return
+            if name == "flicker_mask_weight":
+                self.set_flicker_mask_weight(_coerce_scalar_float(name, value))
+                return
+            if name == "flicker_occ_weight":
+                self.set_flicker_occ_weight(_coerce_scalar_float(name, value))
+                return
+            if name == "occ_brier_weight":
+                setter = getattr(owner, "set_occ_brier_weight", None)
+                if callable(setter):
+                    setter(_coerce_scalar_float(name, value))
+                    return
+                if isinstance(value, torch.Tensor) or _positive_scalar(value):
+                    raise NotImplementedError(f"VOSLossGen9V2 base does not implement `occ_brier_weight` (got {value!r})")
+                return
+            if name == "distractor_topk_pixels":
+                iv = int(_coerce_scalar_float(name, value))
+                if self.use_dist_v2:
+                    if iv > 0:
+                        raise NotImplementedError(
+                            "VOSLossGen9V2(use_dist_v2=True) uses `distractor_topk`, not v1 `distractor_topk_pixels`"
+                        )
+                    return
+                if not getattr(owner, "_q4_wave7_patched", False) and not getattr(owner, "_bufs_ready", False):
+                    setter_tk = getattr(owner, "set_distractor_topk_pixels", None)
+                    if callable(setter_tk):
+                        setter_tk(iv)
+                        return
+                    if hasattr(owner, "distractor_topk_pixels"):
+                        setattr(owner, "distractor_topk_pixels", iv)
+                        return
+                if iv > 0:
+                    raise NotImplementedError(f"VOSLossGen9V2 base does not implement `distractor_topk_pixels` (got {value!r})")
+                return
+            if name == "distractor_min_pixels":
+                fv_mp = _coerce_scalar_float(name, value)
+                if self.use_dist_v2:
+                    raise NotImplementedError(
+                        "VOSLossGen9V2(use_dist_v2=True) does not implement `distractor_min_pixels` "
+                        "(L_dist v2 evaluates all valid sibling pixels + top-K hard mining)"
+                    )
+                owner_bufs = getattr(owner, "__dict__", {}).get("_buffers", {}) or {}
+                if (
+                    not getattr(owner, "_q4_wave7_patched", False)
+                    and not getattr(owner, "_bufs_ready", False)
+                    and (callable(getattr(owner, "set_distractor_min_pixels", None)) or "_buf_distractor_min_pixels" in owner_bufs)
+                ):
+                    setter_mp = getattr(owner, "set_distractor_min_pixels", None)
+                    if callable(setter_mp):
+                        setter_mp(fv_mp)
+                    else:
+                        setattr(owner, name, fv_mp)
+                    return
+                if _to_f32_scalar(fv_mp) != 4.0:
+                    raise NotImplementedError(
+                        f"VOSLossGen9V2 base does not implement `distractor_min_pixels != 4.0` (got {value!r})"
+                    )
+                return
+            if name == "distractor_topk_blend":
+                fv_tb = _coerce_scalar_float(name, value)
+                if self.use_dist_v2:
+                    raise NotImplementedError(
+                        "VOSLossGen9V2(use_dist_v2=True) uses `distractor_topk_frac`, not v1 `distractor_topk_blend`"
+                    )
+                owner_bufs = getattr(owner, "__dict__", {}).get("_buffers", {}) or {}
+                if (
+                    not getattr(owner, "_q4_wave7_patched", False)
+                    and not getattr(owner, "_bufs_ready", False)
+                    and (callable(getattr(owner, "set_distractor_topk_blend", None)) or "_buf_distractor_topk_blend" in owner_bufs)
+                ):
+                    setter_tb = getattr(owner, "set_distractor_topk_blend", None)
+                    if callable(setter_tb):
+                        setter_tb(fv_tb)
+                    else:
+                        setattr(owner, name, fv_tb)
+                    return
+                raise NotImplementedError(f"VOSLossGen9V2 base does not implement `distractor_topk_blend` (got {value!r})")
+            if name in ("distractor_margin", "distractor_gamma"):
+                v = _coerce_scalar_float(name, value)
+                object.__setattr__(self, name, v)
+                if (not self.use_dist_v2) and hasattr(owner, name):
+                    setattr(owner, name, v)
+                return
+            if name in _VOS_Q4_SCALAR_FIELDS:
+                v_sc = _coerce_scalar_float(name, value)
+                if (
+                    not getattr(owner, "_q4_wave7_patched", False)
+                    and not getattr(owner, "_bufs_ready", False)
+                ):
+                    ob_d = getattr(owner, "__dict__", {}).get("_buffers")
+                    bk_n = f"_buf_{name}"
+                    if isinstance(ob_d, dict) and isinstance(ob_d.get(bk_n), torch.Tensor):
+                        with _private_ro_ctx(ob_d[bk_n]):
+                            ob_d[bk_n] = ob_d[bk_n].detach().clone()
+                setter = getattr(owner, f"set_{name}", None)
+                with _private_ro_ctx():
+                    if callable(setter):
+                        setter(v_sc)
+                    else:
+                        setattr(owner, name, v_sc)
+                return
+        super().__setattr__(name, value)
+
+    def _fill_weight_buf_safe(self, buf_name: str, v: float) -> None:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _private_ro_ctx
+
+        buf = self._buffers.get(buf_name)
+        if not isinstance(buf, torch.Tensor):
+            return
+        if buf.is_meta:
+            msnap = self.__dict__.get("_meta_pre_snapshot")
+            if isinstance(msnap, dict) and isinstance(msnap.get(buf_name), torch.Tensor):
+                new_msnap = dict(msnap)
+                with torch.inference_mode(False), torch.no_grad():
+                    b_copy = msnap[buf_name].detach().clone()
+                    b_copy.fill_(v)
+                new_msnap[buf_name] = b_copy
+                object.__setattr__(self, "_meta_pre_snapshot", new_msnap)
+            return
+        with _private_ro_ctx(buf), torch.no_grad():
+            if buf.is_inference() and not isinstance(buf, torch._subclasses.FakeTensor):
+                buf = buf.detach().clone()
+                self._buffers[buf_name] = buf
+            buf.fill_(v)
+
     def set_distractor_loss_weight(self, val: float) -> None:
-        v = float(val)
-        self.distractor_loss_weight = v
-        self._dist_active = v > 0.0
-        with torch.no_grad():
-            self._buf_dist_w.fill_(v)
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _coerce_scalar_float, _private_ro_ctx
+
+        v = _coerce_scalar_float("distractor_loss_weight", val)
         if not self.use_dist_v2:
-            if hasattr(self.base_criterion, "set_distractor_loss_weight"):
-                self.base_criterion.set_distractor_loss_weight(v)
-            elif hasattr(self.base_criterion, "distractor_loss_weight"):
-                self.base_criterion.distractor_loss_weight = v
+            owner = self._resolve_scalar_owner()
+            if (
+                not getattr(owner, "_q4_wave7_patched", False)
+                and not getattr(owner, "_bufs_ready", False)
+            ):
+                ob_d = getattr(owner, "__dict__", {}).get("_buffers")
+                if isinstance(ob_d, dict) and isinstance(ob_d.get("_buf_distractor_loss_weight"), torch.Tensor):
+                    with _private_ro_ctx(ob_d["_buf_distractor_loss_weight"]):
+                        ob_d["_buf_distractor_loss_weight"] = ob_d["_buf_distractor_loss_weight"].detach().clone()
+            with _private_ro_ctx():
+                if hasattr(owner, "set_distractor_loss_weight"):
+                    owner.set_distractor_loss_weight(v)
+                elif hasattr(owner, "distractor_loss_weight"):
+                    owner.distractor_loss_weight = v
+        object.__setattr__(self, "distractor_loss_weight", v)
+        object.__setattr__(self, "_dist_active", v > 0.0)
+        self._fill_weight_buf_safe("_buf_dist_w", v)
 
     def set_proto_loss_weight(self, val: float) -> None:
-        v = float(val)
-        self.proto_loss_weight = v
-        self._proto_active = v > 0.0
-        with torch.no_grad():
-            self._buf_proto_w.fill_(v)
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _coerce_scalar_float
+
+        v = _coerce_scalar_float("proto_loss_weight", val)
+        if v > 0.0:
+            _reject_overlapping_native_gen9_terms(self.base_criterion)
+            _assert_base_native_gen9_inactive(self.base_criterion)
+        object.__setattr__(self, "proto_loss_weight", v)
+        object.__setattr__(self, "_proto_active", v > 0.0)
+        self._fill_weight_buf_safe("_buf_proto_w", v)
 
     def set_flicker_mask_weight(self, val: float) -> None:
-        v = float(val)
-        self.flicker_mask_weight = v
-        self._flick_m_active = v > 0.0
-        with torch.no_grad():
-            self._buf_flick_m_w.fill_(v)
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _coerce_scalar_float
+
+        v = _coerce_scalar_float("flicker_mask_weight", val)
+        if v > 0.0:
+            _reject_overlapping_native_gen9_terms(self.base_criterion)
+            _assert_base_native_gen9_inactive(self.base_criterion)
+        object.__setattr__(self, "flicker_mask_weight", v)
+        object.__setattr__(self, "_flick_m_active", v > 0.0)
+        self._fill_weight_buf_safe("_buf_flick_m_w", v)
 
     def set_flicker_occ_weight(self, val: float) -> None:
-        v = float(val)
-        self.flicker_occ_weight = v
-        self._flick_o_active = v > 0.0
-        with torch.no_grad():
-            self._buf_flick_o_w.fill_(v)
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _coerce_scalar_float
+
+        v = _coerce_scalar_float("flicker_occ_weight", val)
+        if v > 0.0:
+            _reject_overlapping_native_gen9_terms(self.base_criterion)
+            _assert_base_native_gen9_inactive(self.base_criterion)
+        object.__setattr__(self, "flicker_occ_weight", v)
+        object.__setattr__(self, "_flick_o_active", v > 0.0)
+        self._fill_weight_buf_safe("_buf_flick_o_w", v)
+
+    def set_distractor_topk_pixels(self, k: int) -> None:
+        setattr(self, "distractor_topk_pixels", k)
+
+    def set_distractor_min_pixels(self, min_pixels: float) -> None:
+        setattr(self, "distractor_min_pixels", min_pixels)
+
+    def set_distractor_topk_blend(self, blend: float) -> None:
+        setattr(self, "distractor_topk_blend", blend)
 
     def apply_gen9_loss_schedule(
         self,
@@ -3133,10 +3809,142 @@ class VOSLossGen9V2(nn.Module):
         self.set_distractor_loss_weight(w)
         return w
 
-    def _clone_override_buf(self, base_buf: torch.Tensor, override: float | None) -> torch.Tensor:
+    def _clone_override_buf(
+        self,
+        base_buf: torch.Tensor,
+        override: float | None,
+        *,
+        buf_name: str | None = None,
+        x_ref: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _ensure_lov_seed_slot,
+            _private_ro_ctx,
+            _snap_ro_buf,
+            _vos_q4_snap_mod_buf_op,
+        )
+
+        target_dev = x_ref.device if x_ref is not None else base_buf.device
         if override is None:
-            return base_buf.clone() if torch.is_grad_enabled() else base_buf
-        return base_buf.new_full((), float(override))
+            if torch.compiler.is_compiling() and buf_name is not None:
+                ref_t = x_ref.detach() if x_ref is not None else torch.empty((), device=target_dev, dtype=torch.float32)
+                return _vos_q4_snap_mod_buf_op(ref_t, _ensure_lov_seed_slot(self), buf_name, [])
+            out = _snap_ro_buf(base_buf)
+            if out.device == target_dev:
+                return out
+            with _private_ro_ctx(out):
+                return out.to(device=target_dev)
+        with _private_ro_ctx():
+            return torch.full((), float(override), dtype=base_buf.dtype, device=target_dev)
+
+    @contextlib.contextmanager
+    def _ckpt_gen9_gate_guard(self) -> Any:
+        if torch.compiler.is_compiling():
+            yield None, False
+            return
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import (
+            _VOS_Q4_SCALAR_FIELDS,
+            _get_ckpt_replay_lock,
+            _iter_criterion_chain,
+            _loss_ckpt_active_stack_with_inv,
+            _loss_ckpt_record_or_replay_ex,
+            _private_ro_ctx,
+        )
+
+        stack = _loss_ckpt_active_stack_with_inv()
+        if not stack:
+            yield None, False
+            return
+
+        _G9_KEYS = (
+            "_dist_active", "_proto_active", "_flick_m_active", "_flick_o_active",
+            "distractor_guard_radius", "distractor_topk", "distractor_topk_frac",
+            "distractor_margin", "distractor_gamma", "proto_tau_same", "proto_tau_anc",
+            "flicker_halo_radius",
+        )
+        _BASE_CFG_KEYS = _VOS_Q4_SCALAR_FIELDS + (
+            "distractor_topk_pixels", "distractor_min_pixels", "distractor_topk_blend",
+            "distractor_guard_radius", "loss_version", "aux_native_res",
+            "lovasz_error_ordered", "lovasz_num_points", "ohem_min_pixels",
+            "boundary_radius", "empty_topk_pixels",
+        )
+        owner = self._resolve_scalar_owner()
+        is_comp_owner = (
+            owner is not None
+            and not getattr(owner, "_q4_wave7_patched", False)
+            and not getattr(owner, "_bufs_ready", False)
+        )
+        plain_chain = [
+            c
+            for c in _iter_criterion_chain(self.base_criterion)
+            if c is not self
+            and not getattr(c, "_q4_wave7_patched", False)
+            and not getattr(c, "_bufs_ready", False)
+        ]
+
+        def _make_snap() -> tuple[
+            dict[str, Any],
+            list[tuple[Any, dict[str, Any], dict[str, Any] | None]],
+            dict[str, torch.Tensor] | None,
+        ]:
+            d_s = self.__dict__
+            g9_d = {k: d_s[k] for k in _G9_KEYS if k in d_s}
+            chain_snaps: list[tuple[Any, dict[str, Any], dict[str, Any] | None]] = []
+            for cm in plain_chain:
+                od = getattr(cm, "__dict__", {})
+                c_attrs = {k: v for k, v in od.items() if k.startswith("_enable_") and isinstance(v, bool)}
+                for k in _BASE_CFG_KEYS:
+                    if k in od:
+                        c_attrs[k] = od[k]
+                c_py = dict(od["_py_scalars"]) if isinstance(od.get("_py_scalars"), dict) else None
+                chain_snaps.append((cm, c_attrs, c_py))
+            o_bufs: dict[str, torch.Tensor] | None = None
+            if is_comp_owner and owner is not None:
+                ob = getattr(owner, "__dict__", {}).get("_buffers")
+                if isinstance(ob, dict):
+                    with _private_ro_ctx():
+                        o_bufs = {
+                            bk: bv.detach().clone()
+                            for bk, bv in ob.items()
+                            if isinstance(bv, torch.Tensor)
+                            and bv.is_floating_point()
+                            and bv.numel() == 1
+                            and not bk.startswith("_buf_call_")
+                        }
+            return g9_d, chain_snaps, o_bufs
+
+        (g9_rep, chain_rep, o_bufs_rep), was_rep = _loss_ckpt_record_or_replay_ex(
+            _make_snap, stack_info=stack, sac_op_tag="gen9_gate_guard"
+        )
+        if not was_rep:
+            yield o_bufs_rep, False
+            return
+
+        with _get_ckpt_replay_lock(self):
+            d_self = self.__dict__
+            saved_g9 = {k: d_self[k] for k in g9_rep if k in d_self}
+            d_self.update(g9_rep)
+            saved_chain: list[tuple[Any, dict[str, Any], dict[str, Any] | None]] = []
+            for cm, c_attrs, c_py in chain_rep:
+                od = getattr(cm, "__dict__", {})
+                sv_attrs = {k: od[k] for k in c_attrs if k in od}
+                od.update(c_attrs)
+                sv_py: dict[str, Any] | None = None
+                if c_py is not None and isinstance(od.get("_py_scalars"), dict):
+                    sv_py = dict(od["_py_scalars"])
+                    od["_py_scalars"].clear()
+                    od["_py_scalars"].update(c_py)
+                saved_chain.append((cm, sv_attrs, sv_py))
+            try:
+                yield o_bufs_rep, True
+            finally:
+                d_self.update(saved_g9)
+                for cm, sv_attrs, sv_py in saved_chain:
+                    od2 = getattr(cm, "__dict__", {})
+                    od2.update(sv_attrs)
+                    if sv_py is not None and isinstance(od2.get("_py_scalars"), dict):
+                        od2["_py_scalars"].clear()
+                        od2["_py_scalars"].update(sv_py)
 
     def forward(
         self,
@@ -3157,34 +3965,240 @@ class VOSLossGen9V2(nn.Module):
         proto_loss_weight: float | None = None,
         flicker_mask_weight: float | None = None,
         flicker_occ_weight: float | None = None,
+        point_logits: torch.Tensor | None = None,
+        point_coords: torch.Tensor | None = None,
+        point_valid: torch.Tensor | None = None,
+        pointrend_weight: float | None = None,
+        aux_f16: Any = None,
         return_metrics: bool = True,
         **extra_kwargs: Any,
     ) -> tuple[torch.Tensor, dict[str, float]]:
+        with self._ckpt_gen9_gate_guard() as (_ckpt_owner_bufs, _ckpt_was_replayed):
+            return self._forward_impl(
+                mask_logits,
+                target_masks,
+                occ_logits=occ_logits,
+                valid_frame_mask=valid_frame_mask,
+                ignore_pixel_mask=ignore_pixel_mask,
+                sample_weights=sample_weights,
+                aux_mask_logits=aux_mask_logits,
+                corr_aux_dict=corr_aux_dict,
+                corr_aux_weight=corr_aux_weight,
+                pass1_mask_logits_s4=pass1_mask_logits_s4,
+                unc_logits=unc_logits,
+                distractor_mask=distractor_mask,
+                distractor_loss_weight=distractor_loss_weight,
+                proto_loss_weight=proto_loss_weight,
+                flicker_mask_weight=flicker_mask_weight,
+                flicker_occ_weight=flicker_occ_weight,
+                point_logits=point_logits,
+                point_coords=point_coords,
+                point_valid=point_valid,
+                pointrend_weight=pointrend_weight,
+                aux_f16=aux_f16,
+                return_metrics=return_metrics,
+                _ckpt_owner_bufs=_ckpt_owner_bufs,
+                _ckpt_was_replayed=_ckpt_was_replayed,
+                **extra_kwargs,
+            )
+
+    def _forward_impl(
+        self,
+        mask_logits: torch.Tensor,
+        target_masks: torch.Tensor,
+        *,
+        occ_logits: torch.Tensor | None = None,
+        valid_frame_mask: torch.Tensor | None = None,
+        ignore_pixel_mask: torch.Tensor | None = None,
+        sample_weights: torch.Tensor | None = None,
+        aux_mask_logits: Any = None,
+        corr_aux_dict: dict[str, Any] | list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+        corr_aux_weight: float | None = None,
+        pass1_mask_logits_s4: torch.Tensor | None = None,
+        unc_logits: torch.Tensor | None = None,
+        distractor_mask: torch.Tensor | None = None,
+        distractor_loss_weight: float | None = None,
+        proto_loss_weight: float | None = None,
+        flicker_mask_weight: float | None = None,
+        flicker_occ_weight: float | None = None,
+        point_logits: torch.Tensor | None = None,
+        point_coords: torch.Tensor | None = None,
+        point_valid: torch.Tensor | None = None,
+        pointrend_weight: float | None = None,
+        aux_f16: Any = None,
+        return_metrics: bool = True,
+        _ckpt_owner_bufs: dict[str, torch.Tensor] | None = None,
+        _ckpt_was_replayed: bool = False,
+        **extra_kwargs: Any,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _sanitize_vosloss_scalar_cache
+
+        if not torch.compiler.is_compiling():
+            _sanitize_vosloss_scalar_cache(self.base_criterion)
+
         # Pass distractor_mask=None to base_criterion when L_dist v2 owns distractor supervision
         base_dist_mask = None if self.use_dist_v2 else distractor_mask
         base_kw: dict[str, Any] = dict(extra_kwargs)
+        # Named (not **kwargs) so `train_vos`'s signature-gated forwarding keeps PointRend / native-proto inputs.
+        _assert_base_native_gen9_inactive(self.base_criterion)
+        for _nk in _NATIVE_GEN9_OWNED_TERMS:
+            if _nk in base_kw:
+                _nv = base_kw.pop(_nk)
+                if _nv is not None:
+                    if isinstance(_nv, torch.Tensor) or float(_nv) > 0.0:
+                        raise NotImplementedError(
+                            f"VOSLossGen9V2: per-call native `{_nk}` > 0 would double-apply the term this wrapper owns"
+                        )
+                    if _nk == "flicker_loss_weight" and flicker_mask_weight is None:
+                        flicker_mask_weight = 0.0
+        for _k, _v in (
+            ("point_logits", point_logits),
+            ("point_coords", point_coords),
+            ("point_valid", point_valid),
+            ("pointrend_weight", pointrend_weight),
+            ("aux_f16", aux_f16),
+            ("pass1_mask_logits_s4", pass1_mask_logits_s4),
+            ("unc_logits", unc_logits),
+        ):
+            # Forward only what the base accepts: e.g. `aux_f16` / inactive S4 kwargs on `FusedVOSLossV2`/`Wave3` (#1669-P2).
+            if _v is not None and (self._base_fwd_var_kw or _k in self._base_fwd_params):
+                base_kw[_k] = _v
+        if (not self.use_dist_v2) and distractor_loss_weight is not None:
+            if self._base_fwd_var_kw or "distractor_loss_weight" in self._base_fwd_params:
+                base_kw["distractor_loss_weight"] = distractor_loss_weight
+            elif isinstance(distractor_loss_weight, torch.Tensor) or float(distractor_loss_weight) > 0.0:
+                raise NotImplementedError(
+                    f"VOSLossGen9V2(use_dist_v2=False): base `{type(self.base_criterion).__name__}` does not accept "
+                    f"`distractor_loss_weight={distractor_loss_weight!r}`"
+                )
         if corr_aux_dict is not None:
             base_kw["corr_aux_dict"] = corr_aux_dict
         if corr_aux_weight is not None:
             base_kw["corr_aux_weight"] = corr_aux_weight
-        if pass1_mask_logits_s4 is not None:
-            base_kw["pass1_mask_logits_s4"] = pass1_mask_logits_s4
-        if unc_logits is not None:
-            base_kw["unc_logits"] = unc_logits
-        if base_dist_mask is not None:
+        if base_dist_mask is not None and (self._base_fwd_var_kw or "distractor_mask" in self._base_fwd_params):
             base_kw["distractor_mask"] = base_dist_mask
 
-        total_loss, metrics = self.base_criterion(
-            mask_logits,
-            target_masks,
-            occ_logits=occ_logits,
-            valid_frame_mask=valid_frame_mask,
-            ignore_pixel_mask=ignore_pixel_mask,
-            sample_weights=sample_weights,
-            aux_mask_logits=aux_mask_logits,
-            return_metrics=return_metrics,
-            **base_kw,
+        # Isolate upstream `CompilableVOSLoss` scalar & `_buf_call_*` buffers per forward (#1669-6c, #1669-7, #1700-5b, #1845-3b):
+        # - Every forward (including under `torch.compile`!) gets fresh `_buf_call_*` 0-D tensors so `pass1_aux_weight=1.0`
+        #   then `3.0` never bumps a saved tensor's version;
+        # - Normal eager forwards detach-clone live `_buf_*` after `base_criterion` WITHOUT reverting to pre-call tensors;
+        # - Checkpoint Pass-2 recompute temporarily installs Pass-1 `_ckpt_owner_bufs` and restores live buffers only where untouched.
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _VOS_Q4_SCALAR_FIELDS, _private_ro_ctx
+
+        _KNOWN_WEIGHT_BUFS = frozenset(
+            f"_buf_{_fn}"
+            for _fn in (
+                _VOS_Q4_SCALAR_FIELDS
+                + (
+                    "distractor_topk_pixels",
+                    "distractor_min_pixels",
+                    "distractor_topk_blend",
+                    "occ_brier_weight",
+                    "proto_loss_weight",
+                    "flicker_mask_weight",
+                    "flicker_occ_weight",
+                    "flicker_loss_weight",
+                )
+            )
         )
+
+        _owner = self._resolve_scalar_owner()
+        _replay_restore: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None
+        _clone_after_keys: list[str] | None = None
+        _compiled_restore: dict[str, torch.Tensor] | None = None
+        if (
+            _owner is not None
+            and not getattr(_owner, "_q4_wave7_patched", False)
+            and not getattr(_owner, "_bufs_ready", False)
+        ):
+            _obufs = getattr(_owner, "__dict__", {}).get("_buffers")
+            if isinstance(_obufs, dict) and _obufs:
+                if torch.compiler.is_compiling():
+                    # Restrict compiled buffer isolation/restore strictly to `_buf_call_*` (all tensor dtypes/shapes, `#1872-4b`)
+                    # & known loss-weight `_buf_*` so base state buffers are never erased (`#1853-3a`), staging atomically (`#1872-4c`).
+                    _staged_c: dict[str, torch.Tensor] = {}
+                    _restore_c: dict[str, torch.Tensor] = {}
+                    for _bk, _bv in list(_obufs.items()):
+                        if isinstance(_bv, torch.Tensor) and (
+                            _bk.startswith("_buf_call_")
+                            or (_bk in _KNOWN_WEIGHT_BUFS and _bv.is_floating_point() and _bv.numel() == 1)
+                        ):
+                            _staged_c[_bk] = _bv.detach().clone()
+                            _restore_c[_bk] = _bv
+                    _compiled_restore = _restore_c
+                    _obufs.update(_staged_c)
+                else:
+                    _need_scalar_iso = torch.is_grad_enabled() or (_ckpt_owner_bufs is not None)
+                    with _private_ro_ctx():
+                        if _ckpt_was_replayed and _ckpt_owner_bufs is not None:
+                            _staged_r: dict[str, torch.Tensor] = {}
+                            _restore_r: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+                            for _bk, _bv in list(_obufs.items()):
+                                if isinstance(_bv, torch.Tensor) and (
+                                    _bk.startswith("_buf_call_")
+                                    or (_bk in _KNOWN_WEIGHT_BUFS and _bv.is_floating_point() and _bv.numel() == 1)
+                                ):
+                                    if _bk.startswith("_buf_call_"):
+                                        _staged_r[_bk] = _bv.detach().clone()
+                                    elif _bk in _ckpt_owner_bufs:
+                                        _rep_t = _ckpt_owner_bufs[_bk].detach().to(device=_bv.device, dtype=_bv.dtype).clone()
+                                        _staged_r[_bk] = _rep_t
+                                        _restore_r[_bk] = (_rep_t, _bv)
+                            _replay_restore = _restore_r
+                            _obufs.update(_staged_r)
+                        else:
+                            _staged_e: dict[str, torch.Tensor] = {}
+                            _ca_keys: list[str] | None = [] if _need_scalar_iso else None
+                            for _bk, _bv in list(_obufs.items()):
+                                if isinstance(_bv, torch.Tensor) and (
+                                    _bk.startswith("_buf_call_")
+                                    or (_bk in _KNOWN_WEIGHT_BUFS and _bv.is_floating_point() and _bv.numel() == 1)
+                                ):
+                                    if _bk.startswith("_buf_call_"):
+                                        # Always allocate fresh `_buf_call_*` per call (even in `no_grad()`, `#1800-4a` / `#1872-4b`)!
+                                        _staged_e[_bk] = _bv.detach().clone()
+                                    elif _need_scalar_iso:
+                                        if _ckpt_owner_bufs is not None and _bk in _ckpt_owner_bufs:
+                                            # Always `.clone()` snapshot (`#1800-4c`: `.to()` is a no-op on same dev/dtype)!
+                                            _staged_e[_bk] = _ckpt_owner_bufs[_bk].detach().to(
+                                                device=_bv.device, dtype=_bv.dtype
+                                            ).clone()
+                                        else:
+                                            _staged_e[_bk] = _bv.detach().clone()
+                                        assert _ca_keys is not None
+                                        _ca_keys.append(_bk)
+                            _clone_after_keys = _ca_keys
+                            _obufs.update(_staged_e)
+        try:
+            total_loss, metrics = self.base_criterion(
+                mask_logits,
+                target_masks,
+                occ_logits=occ_logits,
+                valid_frame_mask=valid_frame_mask,
+                ignore_pixel_mask=ignore_pixel_mask,
+                sample_weights=sample_weights,
+                aux_mask_logits=aux_mask_logits,
+                return_metrics=return_metrics,
+                **base_kw,
+            )
+        finally:
+            if _owner is not None:
+                _obufs2 = getattr(_owner, "__dict__", {}).get("_buffers")
+                if isinstance(_obufs2, dict):
+                    if _compiled_restore is not None:
+                        for _bk, _orig_t in _compiled_restore.items():
+                            _obufs2[_bk] = _orig_t
+                    else:
+                        with _private_ro_ctx():
+                            if _replay_restore is not None:
+                                for _bk, (_rep_t, _live_t) in _replay_restore.items():
+                                    if _obufs2.get(_bk) is _rep_t:
+                                        _obufs2[_bk] = _live_t
+                            elif _clone_after_keys is not None:
+                                for _bk in _clone_after_keys:
+                                    _cur_t = _obufs2.get(_bk)
+                                    if isinstance(_cur_t, torch.Tensor):
+                                        _obufs2[_bk] = _cur_t.detach().clone()
 
         # 1. Gen 9 `L_dist` v2 (Hybrid Mean + Top-512 Hard-Sibling Mining)
         dist_active = self._dist_active if distractor_loss_weight is None else (float(distractor_loss_weight) > 0.0)
@@ -3204,7 +4218,9 @@ class VOSLossGen9V2(nn.Module):
                 topk_frac=self.distractor_topk_frac,
                 slice_prop=True,
             )
-            w_d_buf = self._clone_override_buf(self._buf_dist_w, distractor_loss_weight)
+            w_d_buf = self._clone_override_buf(
+                self._buf_dist_w, distractor_loss_weight, buf_name="_buf_dist_w", x_ref=mask_logits
+            )
             total_loss = total_loss + w_d_buf * dist_v2_loss
 
         # 2. Gen 9 `L_proto` (Free `s=16` `corr_aux["q"]/["k"]` Dual-Margin Contrastive Repulsion)
@@ -3237,7 +4253,9 @@ class VOSLossGen9V2(nn.Module):
                         tau_anc=self.proto_tau_anc,
                     )
                 proto_loss = acc_proto / float(len(valid_ca))
-                w_p_buf = self._clone_override_buf(self._buf_proto_w, proto_loss_weight)
+                w_p_buf = self._clone_override_buf(
+                    self._buf_proto_w, proto_loss_weight, buf_name="_buf_proto_w", x_ref=mask_logits
+                )
                 total_loss = total_loss + w_p_buf * proto_loss
 
         # 3. Gen 9 `L_flicker` (GT-Gated `7x7` Static-Support Mask + `occ` Consistency)
@@ -3256,16 +4274,32 @@ class VOSLossGen9V2(nn.Module):
                 halo_radius=self.flicker_halo_radius,
             )
             if fm_active:
-                w_fm_buf = self._clone_override_buf(self._buf_flick_m_w, flicker_mask_weight)
+                w_fm_buf = self._clone_override_buf(
+                    self._buf_flick_m_w, flicker_mask_weight, buf_name="_buf_flick_m_w", x_ref=mask_logits
+                )
                 total_loss = total_loss + w_fm_buf * flick_m_loss
+            else:
+                flick_m_loss = total_loss.new_zeros(())
             if fo_active and occ_logits is not None:
-                w_fo_buf = self._clone_override_buf(self._buf_flick_o_w, flicker_occ_weight)
+                w_fo_buf = self._clone_override_buf(
+                    self._buf_flick_o_w, flicker_occ_weight, buf_name="_buf_flick_o_w", x_ref=mask_logits
+                )
                 total_loss = total_loss + w_fo_buf * flick_o_loss
+            else:
+                flick_o_loss = total_loss.new_zeros(())
 
         if not return_metrics:
             return total_loss, {}
 
-        out_m = dict(metrics)
+        out_m: dict[str, Any] = dict(metrics)
+        if torch.compiler.is_compiling():
+            out_m["loss_total"] = total_loss.detach()
+            out_m["loss_distractor_v2"] = dist_v2_loss.detach()
+            out_m["loss_proto"] = proto_loss.detach()
+            out_m["loss_flicker_mask"] = flick_m_loss.detach()
+            out_m["loss_flicker_occ"] = flick_o_loss.detach()
+            return total_loss, out_m
+
         out_m["loss_total"] = float(total_loss.detach().item())
         out_m["loss_distractor_v2"] = float(dist_v2_loss.detach().item())
         out_m["loss_proto"] = float(proto_loss.detach().item())
@@ -3284,18 +4318,23 @@ def patch_vos_loss_gen9_v2(
     distractor_guard_radius: int = 2,
     distractor_topk: int = 512,
     distractor_topk_frac: float = 0.5,
+    distractor_topk_pixels: int | None = None,
     proto_loss_weight: float = 0.05,
     flicker_mask_weight: float = 0.10,
     flicker_occ_weight: float = 0.05,
 ) -> VOSLossGen9V2:
     """Wrap an existing `VOSLoss` (upgrading to `VOSLossQ4` when `wrap_q4_base=True`) in `VOSLossGen9V2`."""
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import reject_multi_obj_criterion
+
+    reject_multi_obj_criterion(criterion, "patch_vos_loss_gen9_v2")
     if isinstance(criterion, VOSLossGen9V2):
         return criterion
     base = criterion
     if wrap_q4_base:
         from second_opt.vos.metrics import VOSLoss
+        from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import unwrap_transparent_criterion
 
-        if type(base) is VOSLoss:
+        if type(unwrap_transparent_criterion(base)) is VOSLoss and type(base) is VOSLoss:
             from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import patch_vos_loss_q4_wave7
 
             base = patch_vos_loss_q4_wave7(base, device=device, compile_core=False)
@@ -3307,6 +4346,7 @@ def patch_vos_loss_gen9_v2(
         distractor_guard_radius=distractor_guard_radius,
         distractor_topk=distractor_topk,
         distractor_topk_frac=distractor_topk_frac,
+        distractor_topk_pixels=distractor_topk_pixels,
         proto_loss_weight=proto_loss_weight,
         flicker_mask_weight=flicker_mask_weight,
         flicker_occ_weight=flicker_occ_weight,
@@ -3317,13 +4357,124 @@ def unpatch_vos_loss_gen9_v2(criterion: nn.Module) -> nn.Module:
     """Cleanly unwrap `VOSLossGen9V2`, restoring base criterion's original `distractor_loss_weight`."""
     if not isinstance(criterion, VOSLossGen9V2):
         return criterion
+    from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _effective_base_scalar, _own_attr, _private_ro_ctx
+
     base = criterion.base_criterion
-    if criterion.use_dist_v2:
-        orig_w = float(criterion._base_orig_distractor_weight)
-        if hasattr(base, "set_distractor_loss_weight"):
-            base.set_distractor_loss_weight(orig_w)
-        elif hasattr(base, "distractor_loss_weight"):
-            base.distractor_loss_weight = orig_w
+    owner = criterion._resolve_scalar_owner()
+    if criterion.use_dist_v2 and getattr(criterion, "_base_silenced_distractor", True):
+        q4_saved = criterion.__dict__.get("_q4_saved_dist_state")
+        if q4_saved is not None and "_q4_mutated_scalars" in getattr(owner, "__dict__", {}):
+            if len(q4_saved) == 7:
+                sv_buf, sv_py, sv_en, sv_gen, sv_was_mut, sv_last, sv_has_negz = q4_saved
+            else:
+                sv_buf, sv_py, sv_en, sv_gen, sv_was_mut, sv_last = q4_saved
+                sv_has_negz = False
+            q4_mut = owner.__dict__["_q4_mutated_scalars"]
+            q4_gen = owner.__dict__.get("_q4_scalar_gen", {})
+            cur_gen = int(q4_gen.get("distractor_loss_weight", 0)) if isinstance(q4_gen, dict) else 0
+            from gb300_speedup_lab.gen7b_kernels.vos_loss_q4_wave7 import _SCALAR_BANK_INDEX
+
+            _sb_dist_idx_u = _SCALAR_BANK_INDEX["distractor_loss_weight"]
+
+            def _sync_q4_owner_meta_dist(val_f: float) -> None:
+                oms = getattr(owner, "__dict__", {}).get("_meta_pre_snapshot")
+                if not isinstance(oms, dict):
+                    return
+                new_oms = dict(oms)
+                changed = False
+                if isinstance(oms.get("_buf_scalar_bank"), torch.Tensor) and not oms["_buf_scalar_bank"].is_meta:
+                    with torch.inference_mode(False), torch.no_grad():
+                        sbc = oms["_buf_scalar_bank"].detach().clone()
+                        sbc[_sb_dist_idx_u].fill_(val_f)
+                    new_oms["_buf_scalar_bank"] = sbc
+                    changed = True
+                if isinstance(oms.get("_buf_call_w8"), torch.Tensor) and not oms["_buf_call_w8"].is_meta:
+                    with torch.inference_mode(False), torch.no_grad():
+                        w8c = oms["_buf_call_w8"].detach().clone()
+                        w8c[6].fill_(val_f)
+                    new_oms["_buf_call_w8"] = w8c
+                    changed = True
+                if changed:
+                    object.__setattr__(owner, "_meta_pre_snapshot", new_oms)
+
+            cur_dbuf = owner._buf_distractor_loss_weight.detach()
+            if cur_dbuf.is_meta:
+                oms_r = getattr(owner, "__dict__", {}).get("_meta_pre_snapshot")
+                sb_r = oms_r.get("_buf_scalar_bank") if isinstance(oms_r, dict) else None
+                if isinstance(sb_r, torch.Tensor) and not sb_r.is_meta:
+                    cur_raw = float(sb_r[_sb_dist_idx_u].detach().float().item())
+                    buf_touched = (cur_raw != 0.0) or (bool(sv_has_negz) and math.copysign(1.0, cur_raw) > 0.0)
+                else:
+                    cur_raw = float(owner._py_scalars.get("distractor_loss_weight", 0.0))
+                    buf_touched = cur_raw != 0.0
+            else:
+                cur_raw = float(cur_dbuf.float().item())
+                buf_touched = (cur_raw != 0.0) or (bool(sv_has_negz) and math.copysign(1.0, cur_raw) > 0.0)
+            cur_buf = 0.0 if cur_raw == 0.0 else cur_raw
+            # Only restore if caller didn't mutate `owner.distractor_loss_weight` OR `_buf_distractor_loss_weight` after silencing (#1620-4a / #1644-2 / #1669-6d / #1700-5b / #1873-2 / #1897-2).
+            if cur_gen == int(sv_gen) and not buf_touched:
+                with _private_ro_ctx(owner._buf_distractor_loss_weight), torch.no_grad():
+                    owner._py_scalars["distractor_loss_weight"] = float(sv_py)
+                    if not owner._buf_distractor_loss_weight.is_meta:
+                        owner._buf_distractor_loss_weight.fill_(float(sv_buf))
+                        owner._buf_w8[6].fill_(float(sv_buf))
+                    else:
+                        _sync_q4_owner_meta_dist(float(sv_buf))
+                    q4_last = owner.__dict__.get("_q4_last_set_buf")
+                    if isinstance(q4_last, dict) and sv_last is not None:
+                        q4_last["distractor_loss_weight"] = float(sv_last)
+                object.__setattr__(owner, "_enable_distractor", bool(sv_en))
+                if not sv_was_mut:
+                    q4_mut.discard("distractor_loss_weight")
+            elif cur_gen == int(sv_gen) and buf_touched:
+                # Buffer-only edit while silenced (`#1644-2` / `#1669-6d` / `#1700-5b`): keep edited value (incl. explicit `.zero_()`),
+                # sync Python scalar, and enable gate iff edited value > 0 (or pre-silence gate when positive).
+                with _private_ro_ctx(owner._buf_distractor_loss_weight), torch.no_grad():
+                    owner._py_scalars["distractor_loss_weight"] = float(cur_buf)
+                    if not owner._buf_distractor_loss_weight.is_meta:
+                        owner._buf_distractor_loss_weight.fill_(float(cur_buf))
+                        owner._buf_w8[6].fill_(float(cur_buf))
+                    else:
+                        _sync_q4_owner_meta_dist(float(cur_buf))
+                    q4_last = owner.__dict__.get("_q4_last_set_buf")
+                    if isinstance(q4_last, dict) and sv_last is not None:
+                        q4_last["distractor_loss_weight"] = float(sv_last)
+                object.__setattr__(owner, "_enable_distractor", bool(sv_en) if cur_buf > 0.0 else False)
+                if not sv_was_mut:
+                    q4_mut.discard("distractor_loss_weight")
+        else:
+            cur_dw = _effective_base_scalar(owner, "distractor_loss_weight")
+            has_comp_negz = bool(criterion.__dict__.get("_comp_silenced_negzero", False))
+            c_dbuf = getattr(owner, "__dict__", {}).get("_buffers", {}).get("_buf_distractor_loss_weight")
+            comp_buf_touched = False
+            if isinstance(c_dbuf, torch.Tensor) and c_dbuf.numel() == 1 and not c_dbuf.is_meta:
+                cur_cf = float(c_dbuf.detach().float().item())
+                comp_buf_touched = (cur_cf != 0.0) or (has_comp_negz and math.copysign(1.0, cur_cf) > 0.0)
+            if (cur_dw is None or cur_dw == 0.0) and not comp_buf_touched:
+                orig_w = float(criterion._base_orig_distractor_weight)
+                if isinstance(c_dbuf, torch.Tensor) and c_dbuf.is_meta and type(owner).__name__ == "CompilableVOSLoss":
+                    osc_m = _own_attr(owner, "_py_scalars")
+                    if isinstance(osc_m, dict) and "distractor_loss_weight" in osc_m:
+                        osc_m["distractor_loss_weight"] = orig_w
+                elif hasattr(owner, "set_distractor_loss_weight"):
+                    owner.set_distractor_loss_weight(orig_w)
+                elif hasattr(owner, "distractor_loss_weight"):
+                    owner.distractor_loss_weight = orig_w
+                orig_en = criterion.__dict__.get("_base_orig_dist_enable")
+                if isinstance(orig_en, bool) and isinstance(_own_attr(owner, "_enable_distractor", None), bool):
+                    object.__setattr__(owner, "_enable_distractor", orig_en)
+            elif _own_attr(owner, "_enable_distractor", None) is False and (comp_buf_touched or (cur_dw is not None and cur_dw != 0.0)):
+                # Buffer-only edit while silenced on `CompilableVOSLoss` (`#1644-2` / `#1669-6d` / `#1700-5b`): keep edited value (incl. `.zero_()`)!
+                eff_c_dw = 0.0 if (cur_dw is None or cur_dw == 0.0) else float(cur_dw)
+                if isinstance(c_dbuf, torch.Tensor) and c_dbuf.numel() == 1 and not c_dbuf.is_meta:
+                    with torch.inference_mode(False), torch.no_grad():
+                        c_dbuf.fill_(eff_c_dw)
+                osc = _own_attr(owner, "_py_scalars")
+                if isinstance(osc, dict) and "distractor_loss_weight" in osc:
+                    osc["distractor_loss_weight"] = eff_c_dw
+                orig_en = criterion.__dict__.get("_base_orig_dist_enable")
+                if isinstance(orig_en, bool):
+                    object.__setattr__(owner, "_enable_distractor", bool(orig_en) if eff_c_dw > 0.0 else False)
     return base
 
 

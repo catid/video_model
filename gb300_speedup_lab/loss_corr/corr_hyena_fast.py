@@ -1222,7 +1222,17 @@ def _anchor_bwd_warp_fast_fwd_impl(
     q: torch.Tensor, k: torch.Tensor, y_t: torch.Tensor,
     scale: torch.Tensor, lse_col_in: torch.Tensor, has_lse_col: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if q.ndim != 4:
+        raise ValueError(f"_anchor_bwd_warp_fast_fwd_impl expects 4D q=(B,T,N,C), got {tuple(q.shape)}")
     B, T, N, C = q.shape
+    if k.ndim != 3 or tuple(k.shape) != (B, N, C):
+        raise ValueError(f"_anchor_bwd_warp_fast_fwd_impl k shape mismatch: {tuple(k.shape)} vs {(B, N, C)}")
+    if y_t.ndim != 3 or tuple(y_t.shape[:3]) != (B, T, N):
+        raise ValueError(f"_anchor_bwd_warp_fast_fwd_impl y_t shape mismatch: {tuple(y_t.shape)} vs {(B, T, N)}")
+    if has_lse_col and (lse_col_in.ndim != 3 or tuple(lse_col_in.shape[:3]) != (B, T, N)):
+        raise ValueError(
+            f"_anchor_bwd_warp_fast_fwd_impl lse_col shape mismatch: {tuple(lse_col_in.shape)} vs {(B, T, N)}"
+        )
     comp_dtype = torch.get_autocast_dtype("cuda") if (q.is_cuda and torch.is_autocast_enabled("cuda")) else q.dtype
     qc = q.to(dtype=comp_dtype).contiguous()
     kc = k.to(dtype=comp_dtype).contiguous()
@@ -1254,7 +1264,20 @@ def _anchor_bwd_warp_fast_bwd_impl(
     q: torch.Tensor, k: torch.Tensor, y_t: torch.Tensor,
     scale: torch.Tensor, lse_col: torch.Tensor, pbwd: torch.Tensor, dpbwd: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if q.ndim != 4:
+        raise ValueError(f"_anchor_bwd_warp_fast_bwd_impl expects 4D q=(B,T,N,C), got {tuple(q.shape)}")
     B, T, N, C = q.shape
+    if k.ndim != 3 or tuple(k.shape) != (B, N, C):
+        raise ValueError(f"_anchor_bwd_warp_fast_bwd_impl k shape mismatch: {tuple(k.shape)} vs {(B, N, C)}")
+    if y_t.ndim != 3 or tuple(y_t.shape[:3]) != (B, T, N):
+        raise ValueError(f"_anchor_bwd_warp_fast_bwd_impl y_t shape mismatch: {tuple(y_t.shape)} vs {(B, T, N)}")
+    if lse_col.ndim != 3 or tuple(lse_col.shape[:3]) != (B, T, N):
+        raise ValueError(f"_anchor_bwd_warp_fast_bwd_impl lse_col shape mismatch: {tuple(lse_col.shape)} vs {(B, T, N)}")
+    if pbwd.ndim != 3 or tuple(pbwd.shape[:3]) != (B, T, N) or dpbwd.ndim != 3 or tuple(dpbwd.shape[:3]) != (B, T, N):
+        raise ValueError(
+            f"_anchor_bwd_warp_fast_bwd_impl pbwd/dpbwd shape mismatch: "
+            f"pbwd={tuple(pbwd.shape)}, dpbwd={tuple(dpbwd.shape)} vs {(B, T, N)}"
+        )
     comp_dtype = torch.get_autocast_dtype("cuda") if (q.is_cuda and torch.is_autocast_enabled("cuda")) else q.dtype
     qc = q.to(dtype=comp_dtype).contiguous()
     kc = k.to(dtype=comp_dtype).contiguous()
@@ -1363,8 +1386,22 @@ def triton_anchor_bwd_warp_fast(
     lse_col: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Drop-in fast `triton_anchor_bwd_warp` (`T`-split `bwd_dk` + `tl.math.exp2` + dual eager/compile)."""
+    # bb0530a re-sync: mirror upstream `triton_anchor_bwd_warp` shape validation (fail closed, before any fallback).
+    if q.ndim != 4:
+        raise ValueError(f"triton_anchor_bwd_warp expects 4D q=(B,T,N,C), got {tuple(q.shape)}")
+    B, T, N, C = q.shape
     k3 = k.squeeze(1) if k.ndim == 4 else k
-    C = q.shape[-1]
+    if k3.ndim != 3 or tuple(k3.shape) != (B, N, C):
+        raise ValueError(f"triton_anchor_bwd_warp k shape mismatch: {tuple(k3.shape)} vs expected {(B, N, C)}")
+    if target_masks_ds.ndim != 3 or tuple(target_masks_ds.shape[:3]) != (B, T, N):
+        raise ValueError(
+            f"triton_anchor_bwd_warp target_masks_ds shape mismatch: "
+            f"{tuple(target_masks_ds.shape)} vs expected {(B, T, N)}"
+        )
+    if lse_col is not None and (lse_col.ndim != 3 or tuple(lse_col.shape[:3]) != (B, T, N)):
+        raise ValueError(
+            f"triton_anchor_bwd_warp lse_col shape mismatch: {tuple(lse_col.shape)} vs expected {(B, T, N)}"
+        )
     if (not q.is_cuda) or (q.dtype not in (torch.bfloat16, torch.float16, torch.float32)) or C > 256:
         return anchor_bwd_warp_pytorch(q, k3, target_masks_ds, logit_scale, lse_col=lse_col)
 
@@ -2044,6 +2081,96 @@ def hyena_fused_dw1d_t_inner_gate(
     return _HyenaFusedDW1DGateFn.apply(qs_in, ks_in, vs_in, w_t, in_norm_w, float(eps), bool(causal_temporal))
 
 
+# =============================================================================
+# bb0530a (Gen 10A/10B) drift guard shared by ALL lab `HyenaND3D` shims
+# (`corr_hyena_fast`, `hyena_loss_wave3`, `hyena_q3_wave7`, `hyena_640_gridz_and_fft_wave10`).
+# Upstream `HyenaND3D._forward_from_qkv` now natively owns: Q3 pre/post-FFT seams, fused dw1d_t+gate, fused
+# SIREN3+Gauss mask (SFU sin, FP32-train exact gate via `z_dtype`), fused post-FFT MXFP8 `wo`, `wo_fn`/`is_flat`,
+# Wave-10 640^2 RFFT-Toeplitz + `toep_w10` eval cache, and gridZ>65,535 3D chunking. Every lab post-QKV shim
+# mirrors only a strict subset (none take `wo_fn`/`is_flat`; none use the fused SIREN3 / MXFP8-wo paths), so on
+# such upstreams the patchers DELEGATE: install nothing, strip stale lab overrides, keep flags/counts.
+# =============================================================================
+_HYENA_LAB_SHIM_MODULES: frozenset[str] = frozenset({
+    __name__,
+    "gb300_speedup_lab.loss_corr.hyena_loss_wave3",
+    "gb300_speedup_lab.loss_corr.hyena_q3_wave7",
+    "gb300_speedup_lab.loss_corr.hyena_640_gridz_and_fft_wave10",
+})
+_HYENA_PATCHED_METHODS: tuple[str, ...] = ("forward", "_forward_from_qkv", "_run_fftconv2d_eval_cached")
+
+
+def hyena_upstream_native_gen10() -> bool:
+    """True when upstream `HyenaND3D` natively subsumes every lab Hyena shim (bb0530a Gen 10+)."""
+    import inspect
+
+    from second_opt.vos import hyena_nd as _hnd
+
+    need = (
+        "_hyena640_fftconv2d_fwd_op",
+        "_hyena640_fftconv2d_eval_cached_op",
+        "hyena_q3_pre_fft",
+        "hyena_q3_post_fft",
+        "hyena_fused_dw1d_t_inner_gate",
+        "_HYENA_WAVE10_ENABLED",
+    )
+    if not all(hasattr(_hnd, n) for n in need):
+        return False
+    try:
+        pq = inspect.signature(_hnd.HyenaND3D._forward_from_qkv).parameters
+        pm = inspect.signature(_hnd.HyenaND3D._can_use_fused_siren3_mask).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return all(k in pq for k in ("is_flat", "conditioning", "prompt_mask", "z_fg", "wo_fn")) and ("z_dtype" in pm)
+
+
+def restore_upstream_hyena_methods(mod: nn.Module) -> int:
+    """Drop instance-level overrides installed by OUR lab Hyena shims (or class-identical rebinds) only."""
+    restored = 0
+    for attr in _HYENA_PATCHED_METHODS:
+        bound = mod.__dict__.get(attr)
+        if bound is None:
+            continue
+        fn = getattr(bound, "__func__", bound)
+        if fn is getattr(type(mod), attr, None) or getattr(fn, "__module__", None) in _HYENA_LAB_SHIM_MODULES:
+            del mod.__dict__[attr]
+            restored += 1
+    return restored
+
+
+def hyena_post_qkv_needs_upstream(
+    mixer: HyenaND3D, *, is_flat: bool, wo_fn: Any, conditioning: torch.Tensor | None = None
+) -> bool:
+    """Legacy (pre-Gen-10) lab post-QKV paths do not implement these -> run the upstream class method."""
+    del conditioning
+    return bool(is_flat) or (wo_fn is not None) or (getattr(mixer, "film_mode", "none") == "external")
+
+
+def hyena_delegate_upstream_post_qkv(
+    mixer: HyenaND3D,
+    x_5d: torch.Tensor | None,
+    q_proj: torch.Tensor,
+    k_proj: torch.Tensor,
+    v_proj: torch.Tensor,
+    *,
+    is_flat: bool = False,
+    conditioning: torch.Tensor | None = None,
+    prompt_mask: torch.Tensor | None = None,
+    z_fg: torch.Tensor | None = None,
+    wo_fn: Any = None,
+) -> torch.Tensor:
+    """Run the pristine upstream CLASS `_forward_from_qkv` (never the patched instance attr -> no recursion).
+
+    `is_flat` / `wo_fn` are only forwarded when set, so an older upstream lacking them fails closed (TypeError)
+    instead of silently dropping the fused out-projection.
+    """
+    kw: dict[str, Any] = {"conditioning": conditioning, "prompt_mask": prompt_mask, "z_fg": z_fg}
+    if is_flat:
+        kw["is_flat"] = True
+    if wo_fn is not None:
+        kw["wo_fn"] = wo_fn
+    return type(mixer)._forward_from_qkv(mixer, x_5d, q_proj, k_proj, v_proj, **kw)
+
+
 def _hyena_fast_post_qkv(
     mixer: HyenaND3D,
     h_5d: torch.Tensor | None,
@@ -2051,11 +2178,18 @@ def _hyena_fast_post_qkv(
     k_proj: torch.Tensor,
     v_proj: torch.Tensor,
     *,
+    is_flat: bool = False,
     prompt_mask: torch.Tensor | None = None,
     conditioning: torch.Tensor | None = None,
     z_fg: torch.Tensor | None = None,
+    wo_fn: Any = None,
 ) -> torch.Tensor:
     """Post-QKV path of `HyenaND3D` fusing `dwconv1d_t + inner_gate` (stacks with `fp8_trunk`!)."""
+    if hyena_post_qkv_needs_upstream(mixer, is_flat=is_flat, wo_fn=wo_fn):
+        return hyena_delegate_upstream_post_qkv(
+            mixer, h_5d, q_proj, k_proj, v_proj, is_flat=is_flat,
+            conditioning=conditioning, prompt_mask=prompt_mask, z_fg=z_fg, wo_fn=wo_fn,
+        )
     B, T, H, W, C = q_proj.shape
     use_triton = mixer._use_triton(q_proj)
     if mixer.film_mode == "none":
@@ -2708,11 +2842,22 @@ def patch_local_4d_corr_fast(model: nn.Module | None = None, *, patch_module: bo
 
 
 def unpatch_corr_kernels_module() -> int:
-    """Restore original `second_opt.vos.corr_kernels` functions saved before patching."""
+    """Restore original `second_opt.vos.corr_kernels` functions saved before patching.
+
+    Callable-identity checked (#1460 5a): an attribute is restored only if it still holds OUR fast function; if a
+    later patcher (e.g. S18 `triton_anchor_bwd_warp_s18`) replaced it, that outer override is left in place and only
+    our bookkeeping is dropped. Returns the number of attributes actually restored.
+    """
+    ours = {
+        "triton_anchor_cost_volume_v2": triton_anchor_cost_volume_v2_fast,
+        "triton_anchor_bwd_warp": triton_anchor_bwd_warp_fast,
+        "triton_local_4d_corr": triton_local_4d_corr_fast,
+    }
     restored = 0
     for attr, orig_fn in list(_ORIG_CK_FUNCS.items()):
-        setattr(_ck, attr, orig_fn)
-        restored += 1
+        if getattr(_ck, attr, None) is ours.get(attr):
+            setattr(_ck, attr, orig_fn)
+            restored += 1
     _ORIG_CK_FUNCS.clear()
     return restored
 
@@ -2720,12 +2865,26 @@ def unpatch_corr_kernels_module() -> int:
 def patch_hyena_fused_dw1d_gate(model: nn.Module) -> int:
     """Patch all `HyenaND3D(short_conv_mode="separable")` modules with fused `dwconv1d_t + inner_gate`.
 
+    bb0530a+ upstream (`hyena_upstream_native_gen10()`): covered by DELEGATION (no lab override installed; stale lab
+    overrides stripped; module counted + flagged) so upstream's superset fast path runs bit-exactly.
+
     Installs BOTH `mixer.forward` AND `mixer._forward_from_qkv` (matching `fp8_trunk/fused_rmsnorm_qkv_mxfp8.py:1473`)
     so it stacks cleanly with `P0-K3` in either patch order!
     """
+    native = hyena_upstream_native_gen10()
     patched = 0
     for mod in model.modules():
         if isinstance(mod, HyenaND3D) and mod.short_conv_mode == "separable":
+            if native:
+                # bb0530a+: upstream natively runs Q3 pre-FFT / fused dw1d_t+gate (+ wo_fn, fused SIREN3, W10).
+                # Native check BEFORE the legacy marker (#1378 [P1-5]): strip stale lab overrides first.
+                stripped = restore_upstream_hyena_methods(mod)
+                if getattr(mod, "_hyena_fused_dw1d_gate_patched", False) and not stripped:
+                    continue
+                mod._hyena_fused_dw1d_gate_patched = True  # type: ignore[attr-defined]
+                mod._hyena_delegated_upstream_native = True  # type: ignore[attr-defined]
+                patched += 1
+                continue
             if getattr(mod, "_hyena_fused_dw1d_gate_patched", False):
                 continue
             mod._orig_hyena_forward = mod.forward  # type: ignore[attr-defined]
@@ -2755,7 +2914,11 @@ def patch_corr_hyena_fast(
 
 
 __all__ = [
+    "hyena_delegate_upstream_post_qkv",
     "hyena_fused_dw1d_t_inner_gate",
+    "hyena_post_qkv_needs_upstream",
+    "hyena_upstream_native_gen10",
+    "restore_upstream_hyena_methods",
     "patch_anchor_cv_fast",
     "patch_corr_hyena_fast",
     "patch_hyena_fused_dw1d_gate",

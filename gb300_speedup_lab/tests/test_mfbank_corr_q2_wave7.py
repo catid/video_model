@@ -14,8 +14,12 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _SRC_ROOT = _REPO_ROOT / "b300_400m_scratch" / "src"
+import importlib.util as _ilu
+
 for _p in (str(_REPO_ROOT), str(_SRC_ROOT)):
-    if _p not in sys.path:
+    _mod = "gb300_speedup_lab" if _p == str(_REPO_ROOT) else "second_opt"
+    # Only fall back to the in-repo tree when the package is not already importable (e.g. a `PYTHONPATH` overlay).
+    if _ilu.find_spec(_mod) is None and _p not in sys.path:
         sys.path.insert(0, _p)
 
 from gb300_speedup_lab.gen7b_kernels import mfbank_corr_q2_wave7 as q2  # noqa: E402
@@ -720,7 +724,9 @@ def test_cuda_full_modules_parity_and_fullgraph_compile() -> None:
     ).to(dev)
     mid_q2 = copy.deepcopy(mid_ref)
     rep = q2.patch_mfbank_corr_q2_wave7(mid_q2)
-    assert rep.patched_mid_corr_v3 == 1 and rep.patched_mf_bank == 1 and rep.patched_anchor_cv == 1 and rep.patched_adj_corr == 1
+    # `bb0530a` Gen 10 multi-object V3 forward is left native (fail-safe skip); sub-modules are still Q2-patched.
+    assert rep.patched_mid_corr_v3 + rep.skipped_mid_corr_v3_gen10 == 1
+    assert rep.patched_mf_bank == 1 and rep.patched_anchor_cv == 1 and rep.patched_adj_corr == 1
 
     x0 = torch.randn(B, T, Hp, Wp, 256, device=dev, dtype=torch.bfloat16)
     occ0 = torch.randn(B, T, 8, device=dev, dtype=torch.bfloat16)
@@ -829,7 +835,8 @@ def test_cuda_full_vos_model_patch_preserves_params_groupnorm_and_idempotency() 
     rep1 = q2.patch_mfbank_corr_q2_wave7(model, compile_corr_in=True, compile_mid_corr=True)
     rep2 = q2.patch_mfbank_corr_q2_wave7(model, compile_corr_in=True, compile_mid_corr=True)
     assert rep1 == rep2, "patch_mfbank_corr_q2_wave7 must be idempotent!"
-    assert rep1.patched_mf_bank >= 1 and rep1.patched_mid_corr_v3 >= 1 and rep1.patched_anchor_cv >= 2
+    assert rep1.patched_mf_bank >= 1 and rep1.patched_anchor_cv >= 2
+    assert rep1.patched_mid_corr_v3 + rep1.skipped_mid_corr_v3_gen10 >= 1
     assert rep1.compiled_corr_in_mods == 2 and rep1.compiled_mid_corr_mods == 1
 
     # 100% nn.Parameter IDs, state_dict keys, and nn.GroupNorm preserved!
@@ -967,3 +974,22 @@ def test_cuda_q2_eda7b58_ptr_dist_bank_parity() -> None:
     assert (pr.grad.float() - pq.grad.float()).abs().max().item() < 2e-2
 
 
+
+
+def test_q2_gen10_removes_stale_wave7d_override_even_without_flag_cpu() -> None:
+    """#1513 P1-4: a stale Wave-7D instance forward is removed by exact identity, regardless of the patched flag."""
+    import inspect as _inspect
+    import types as _types
+
+    if "valid_objects" not in _inspect.signature(MidTrunkDualCorrBlockV3.forward).parameters:
+        pytest.skip("pre-Gen-10 upstream base")
+    blk = MidTrunkDualCorrBlockV3(d_in=64, c_mid=32, radius=1, out_dim=32, use_mf_bank=False)
+    blk.forward = _types.MethodType(q2._q2_mid_corr_block_v3_forward, blk)
+    blk._q2_wave7_patched = False
+    rep = q2.patch_mfbank_corr_q2_wave7(blk, compile_corr_in=False, compile_mid_corr=False)
+    assert rep.skipped_mid_corr_v3_gen10 == 1 and "forward" not in blk.__dict__
+    # A foreign outer wrapper is never removed.
+    sentinel = lambda *a, **k: None  # noqa: E731
+    blk.forward = sentinel
+    q2.patch_mfbank_corr_q2_wave7(blk, compile_corr_in=False, compile_mid_corr=False)
+    assert blk.__dict__.get("forward") is sentinel

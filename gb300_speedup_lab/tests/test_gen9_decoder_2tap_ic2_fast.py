@@ -16,11 +16,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-_REPO_ROOT = Path("/home/catid/video_model")
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 _SRC_DIR = _REPO_ROOT / "b300_400m_scratch" / "src"
-for p in (str(_REPO_ROOT), str(_SRC_DIR)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+# Only add fallbacks for packages that are NOT already importable, so an overlay `PYTHONPATH` (e.g. the
+# `/dev/shm/b6` b6a1e0c upstream) is never hijacked back to this checkout's `bb0530a` tree (#1464 item 1).
+import importlib.util as _ilu  # noqa: E402
+
+if _ilu.find_spec("gb300_speedup_lab") is None and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+if _ilu.find_spec("second_opt") is None and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
 
 from gb300_speedup_lab.loss_corr import gen9_decoder_2tap_ic2_fast as g9dec
 from gb300_speedup_lab.loss_corr.gen9_decoder_2tap_ic2_fast import (
@@ -134,7 +139,12 @@ def test_cpu_meta_walnut_gen8b_preset_coverage(
     assert rep.patched_fpn_decoder == exp_fpn
     assert rep.patched_convnext_s2 == exp_cnx
     assert rep.patched_devos_skip == exp_devos
-    assert rep.patched_iter_corr == exp_ic2
+    # `b6a1e0c` `[AMP-P1-3]`: the BF16-proto IC2 shim is NOT installed over an FP32-proto upstream (fail closed).
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import gen11_ic2_is_fp32_proto
+
+    fp32_ic2 = gen11_ic2_is_fp32_proto()
+    assert rep.patched_iter_corr == (0 if fp32_ic2 else exp_ic2)
+    assert rep.skipped_upstream_fp32_ic2 == (exp_ic2 if fp32_ic2 else 0)
     assert rep.patched_sobel_up2x == exp_sobel
     assert rep.skipped_unsupported == 0
 
@@ -146,13 +156,14 @@ def test_cpu_meta_walnut_gen8b_preset_coverage(
 
     # Idempotent 2nd patch
     rep2 = patch_gen9_decoder_2tap_ic2_fast(model)
-    total = exp_fpn + exp_cnx + exp_devos + exp_ic2 + exp_sobel
+    total = exp_fpn + exp_cnx + exp_devos + (0 if fp32_ic2 else exp_ic2) + exp_sobel
     assert rep2.patched_fpn_decoder == 0
     assert rep2.patched_convnext_s2 == 0
     assert rep2.patched_devos_skip == 0
     assert rep2.patched_iter_corr == 0
     assert rep2.patched_sobel_up2x == 0
     assert rep2.skipped_already_patched == total
+    assert rep2.skipped_upstream_fp32_ic2 == (exp_ic2 if fp32_ic2 else 0)
 
     # Clean unpatch restores exact count
     restored = unpatch_gen9_decoder_2tap_ic2_fast(model)
@@ -836,6 +847,10 @@ def test_gpu_live_ic2_integration_and_ddp_strides(use_compile: bool, T: int, has
     m_ref = DecoderIterCorr2Pass(d4=128, c_corr=64, radius=2).cuda().to(memory_format=torch.channels_last)
     nn.init.normal_(m_ref.iter_fb_s4[2].weight, std=0.05)
     m_got = copy.deepcopy(m_ref)
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import gen11_ic2_is_fp32_proto
+
+    if gen11_ic2_is_fp32_proto():
+        pytest.skip("b6a1e0c [AMP-P1-3] FP32-proto upstream: Gen 9 BF16 IC2 shim intentionally not installed")
     rep = patch_gen9_decoder_2tap_ic2_fast(m_got)
     assert rep.patched_iter_corr == 1
 
@@ -1098,7 +1113,10 @@ def test_gpu_live_full_preset90_decoder_and_cudagraph():
 
     dec_got = copy.deepcopy(dec_ref)
     rep = patch_gen9_decoder_2tap_ic2_fast(dec_got)
-    assert (rep.patched_fpn_decoder, rep.patched_convnext_s2, rep.patched_devos_skip, rep.patched_iter_corr, rep.patched_sobel_up2x) == (1, 1, 1, 1, 1)
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import gen11_ic2_is_fp32_proto
+
+    _ic2 = 0 if gen11_ic2_is_fp32_proto() else 1  # b6a1e0c [AMP-P1-3]: IC2 stays on the FP32 upstream forward
+    assert (rep.patched_fpn_decoder, rep.patched_convnext_s2, rep.patched_devos_skip, rep.patched_iter_corr, rep.patched_sobel_up2x) == (1, 1, 1, _ic2, 1)
 
     B, T = 2, 4
     taps = [
@@ -1258,7 +1276,9 @@ def test_gpu_regression_519_poisoned_allocator_and_convnext_fp32_autocast():
     torch.testing.assert_close(y.float(), yr.float(), atol=2e-2, rtol=2e-2)
     torch.testing.assert_close(we.grad.float(), wer.grad.float(), atol=5e-2, rtol=3e-2)
 
-    # 3. ConvNeXtBlock2D with FP32 input under autocast(bf16) must match upstream FP32 residual dtype
+    # 3. ConvNeXtBlock2D with FP32 input under autocast(bf16) must match the UPSTREAM residual dtype.
+    #    (`a077ac9`+ upstream `fused_convnext_pw_mlp_resid` returns the autocast dtype; the g9 shim defers to the
+    #    saved upstream forward for FP32-under-autocast inputs, so dtype + values must match upstream exactly.)
     m_ref = ConvNeXtBlock2D(dim=64, expand=2, norm_type="gn").cuda().to(memory_format=torch.channels_last)
     m_got = copy.deepcopy(m_ref)
     patch_gen9_decoder_2tap_ic2_fast(m_got)
@@ -1266,7 +1286,7 @@ def test_gpu_regression_519_poisoned_allocator_and_convnext_fp32_autocast():
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         o_ref = m_ref(x_fp32)
         o_got = m_got(x_fp32)
-    assert o_got.dtype == o_ref.dtype == torch.float32
+    assert o_got.dtype == o_ref.dtype
     torch.testing.assert_close(o_got, o_ref, atol=1e-4, rtol=1e-4)
 
 
@@ -1297,3 +1317,347 @@ def test_gpu_blackwell_hardware_audit_zero_spills_and_smem_cap():
     assert not spilled, f"Register spills detected on Blackwell: {spilled}"
     assert not over_smem, f"SMEM > 99 KiB detected on Blackwell: {over_smem}"
     print(f"[BLACKWELL HW AUDIT PASS] {len(compiled)} specs checked: 0 spills, max SMEM = {max_smem / 1024:.2f} KiB, ck_cache={len(g9dec._TRITON_CK_CACHE)}")
+
+
+# =============================================================================
+# Gen 10A/10B (`bb0530a`) signature-compat: decoder fallback chain + Sobel hoist (CPU + GB300)
+# =============================================================================
+
+import contextlib  # noqa: E402
+
+_G10_DEVICES = ["cpu", pytest.param("cuda", marks=NEED_CUDA)]
+
+
+@contextlib.contextmanager
+def _g10_spy_class_forward(cls: type) -> Any:
+    calls: list[dict[str, Any]] = []
+    orig = cls.__dict__["forward"]
+
+    def _spy(self: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(dict(kwargs))
+        return orig(self, *args, **kwargs)
+
+    cls.forward = _spy  # type: ignore[method-assign]
+    try:
+        yield calls
+    finally:
+        cls.forward = orig  # type: ignore[method-assign]
+
+
+class _G10LegacyDec:
+    """Stub legacy decoder (no `a077ac9` / `bb0530a` features) so only the Gen 10 dispatch logic is exercised."""
+
+    use_fast_2tap_v2 = False
+    use_occ_head_v2 = False
+    hr64_ridgelda = None
+    s8_win_fusion = None
+    ring_proto_s4 = None
+    use_multi_obj_idbank = False
+    s8_recmem = None
+
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
+        return ("class", kwargs)
+
+
+def _g10_old_orig(
+    taps: Any,
+    f_s2: Any,
+    f_s4: Any,
+    out_hw: Any,
+    *,
+    prompt_mask: Any = None,
+    return_aux: bool = False,
+    frames_rgb: Any = None,
+    u_flow_s16: Any = None,
+    occ_stats: Any = None,
+    mid_dist_margin: Any = None,
+    slot_bias_s4: Any = None,
+    slot_fn_s4: Any = None,
+    aux0_override: Any = None,
+    return_feats: bool = False,
+) -> Any:
+    """Pre-`bb0530a` saved original (accepts none of the Gen 10 kwargs)."""
+    return ("old", {"prompt_mask": prompt_mask, "mid_dist_margin": mid_dist_margin})
+
+
+def test_gen10_g9_decoder_fallback_chain_and_delegation_cpu() -> None:
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import GEN10_DECODER_NEW_KWARGS
+
+    taps = [torch.zeros(1, 2, 2, 2, 4)]
+    fs = torch.zeros(2, 4, 4, 4)  # CPU -> g9 always takes the saved-original fallback on the neutral path
+    pm1 = torch.zeros(1, 1, 8, 8)
+    neutral = {
+        "valid_objects": torch.ones(1, 1, dtype=torch.bool),
+        "id_emb_dec": torch.zeros(1, 1, 4),
+        "mid_readout_k": torch.zeros(1),
+        "s8_write_scale": torch.zeros(1),
+        "s8_qual_ok": torch.zeros(1),
+        "q8_state": torch.zeros(1),  # inactive without q8_readout_fn -> upstream ignores it
+    }
+    # (a) pre-`bb0530a` saved original: neutral Gen 10 kwargs are dropped (provably unused upstream).
+    d = _G10LegacyDec()
+    d._orig_g9_fpn_forward = _g10_old_orig
+    out = g9dec._g9_simple_fpn_decoder_forward(d, taps, fs, fs, (8, 8), prompt_mask=pm1, **neutral)
+    assert out[0] == "old" and out[1]["prompt_mask"] is pm1
+    assert d._orig_g9_fpn_gen10_kw == frozenset()
+    # (b) Gen 10-aware saved original (bound upstream-like forward): non-None neutral kwargs are forwarded.
+    d2 = _G10LegacyDec()
+    d2._orig_g9_fpn_forward = d2.forward
+    out = g9dec._g9_simple_fpn_decoder_forward(d2, taps, fs, fs, (8, 8), prompt_mask=pm1, **neutral)
+    assert out[0] == "class"
+    for k, v in neutral.items():
+        assert out[1][k] is v, k
+    assert "q8_readout_fn" not in out[1]
+    assert d2._orig_g9_fpn_gen10_kw == frozenset(GEN10_DECODER_NEW_KWARGS)
+    # (c) Non-neutral (K>1, id-bank, s8_recmem, active q8): upstream CLASS forward with ALL kwargs, even when
+    #     the saved original is a pre-`bb0530a` forward that would reject them.
+    fn = lambda f4, s: None  # noqa: E731
+    for pm, attrs, extra in (
+        (torch.zeros(1, 3, 8, 8), {}, {}),
+        (pm1, {"use_multi_obj_idbank": True}, {}),
+        (pm1, {"s8_recmem": nn.Identity()}, {}),
+        (pm1, {}, {"q8_readout_fn": fn}),
+    ):
+        d3 = _G10LegacyDec()
+        d3._orig_g9_fpn_forward = _g10_old_orig
+        for k, v in attrs.items():
+            setattr(d3, k, v)
+        out = g9dec._g9_simple_fpn_decoder_forward(d3, taps, fs, fs, (8, 8), prompt_mask=pm, **neutral, **extra)
+        assert out[0] == "class", attrs
+        for k in GEN10_DECODER_NEW_KWARGS:
+            assert k in out[1]
+        for k, v in neutral.items():
+            assert out[1][k] is v
+
+
+def test_gen10_g9_unpatch_clears_gen10_cache_cpu() -> None:
+    from second_opt.vos.models import build_vos_model
+
+    m = build_vos_model(
+        "debug_corrgdn2_3to1_asym_mfbank_2tap_ic2", t_len=2, img_size=64, hyena_backend="pytorch", grad_checkpoint=False
+    ).eval()
+    patch_gen9_decoder_2tap_ic2_fast(m)
+    with torch.no_grad():
+        m(torch.randn(1, 2, 3, 64, 64), (torch.rand(1, 1, 64, 64) > 0.5).float(), valid_objects=torch.ones(1, 1, dtype=torch.bool))
+    assert "_orig_g9_fpn_gen10_kw" in m.decoder.__dict__
+    assert unpatch_gen9_decoder_2tap_ic2_fast(m) >= 1
+    assert "_orig_g9_fpn_gen10_kw" not in m.decoder.__dict__ and "_orig_g9_fpn_forward" not in m.decoder.__dict__
+
+
+@pytest.mark.parametrize("device", _G10_DEVICES)
+def test_gen10_g9_sobel_up2x_hoist_delegation_and_fast_path(device: str) -> None:
+    from second_opt.vos.models import SobelBoundaryConvexUpsample2x
+
+    torch.manual_seed(9)
+    ref = SobelBoundaryConvexUpsample2x(d2=16, scale=2).to(device)
+    with torch.no_grad():
+        ref.edge_head.weight.normal_(std=0.1)
+    pat = copy.deepcopy(ref)
+    rep = patch_gen9_decoder_2tap_ic2_fast(pat)
+    assert rep.patched_sobel_up2x == 1
+    B, K, T, H2 = 2, 3, 2, 8
+    rgb = torch.randn(B, T, 3, 2 * H2, 2 * H2, device=device)
+    f2_bk = torch.randn(B * K * T, 16, H2, H2, device=device)
+    hk = {"repeat_k": K, "batch_size": B, "num_frames": T}
+    with torch.no_grad(), _tf32_off():
+        up_r, mag_r = ref(f2_bk, (2 * H2, 2 * H2), frames_rgb=rgb, return_sobel_mag=True, **hk)
+        with _g10_spy_class_forward(SobelBoundaryConvexUpsample2x) as calls:
+            up_p, mag_p = pat(f2_bk, (2 * H2, 2 * H2), frames_rgb=rgb, return_sobel_mag=True, **hk)
+        assert len(calls) == 1 and calls[0]["repeat_k"] == K and calls[0]["num_frames"] == T
+        assert torch.equal(up_r, up_p) and torch.equal(mag_r, mag_p)
+        f2 = torch.randn(B * T, 16, H2, H2, device=device)
+        up_r = ref(f2, (2 * H2, 2 * H2), frames_rgb=rgb, repeat_k=1, batch_size=None, num_frames=None)
+        with _g10_spy_class_forward(SobelBoundaryConvexUpsample2x) as calls:
+            up_p = pat(f2, (2 * H2, 2 * H2), frames_rgb=rgb, repeat_k=1, batch_size=None, num_frames=None)
+        assert len(calls) == 0  # CUDA: fused v3 kernel; CPU: saved bound original (not the class attr)
+        tol = 0.0 if device == "cpu" else 2e-3
+        assert (up_r - up_p).abs().max().item() <= tol
+
+
+def test_gen10_g9_stacked_unpatch_identity_checked_cpu() -> None:
+    """#1378 [P1-5]: `patch_gen9 -> patch_wave5 -> unpatch_gen9` must keep Wave 5 installed AND consistent."""
+    import types as _types
+
+    import gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 as w5
+    from second_opt.vos.models import build_vos_model
+
+    def _mk() -> nn.Module:
+        torch.manual_seed(0)
+        return build_vos_model(
+            "debug_corrgdn2_3to1_asym_mfbank_2tap_ic2", t_len=2, img_size=64, hyena_backend="pytorch", grad_checkpoint=False
+        ).eval()
+
+    frames = torch.randn(1, 2, 3, 64, 64)
+    pm = (torch.rand(1, 1, 64, 64) > 0.5).float()
+    ref = _mk()
+    w5.patch_stem_decoder_lossless_wave5(ref)
+    with torch.no_grad():
+        out_ref = ref(frames, pm)["mask_logits"]
+
+    m = _mk()
+    patch_gen9_decoder_2tap_ic2_fast(m)
+    w5.patch_stem_decoder_lossless_wave5(m)
+    dec = m.decoder
+    assert dec.__dict__["forward"].__func__ is w5._wave5_bf16_simple_fpn_decoder_forward
+    unpatch_gen9_decoder_2tap_ic2_fast(m)
+    assert dec.__dict__["forward"].__func__ is w5._wave5_bf16_simple_fpn_decoder_forward
+    assert dec._wave5_decoder_interp_patched and dec._bf16_interp_patched
+    assert not any(k.startswith("_orig_g9_") for mod in m.modules() for k in mod.__dict__)
+    sob = dec.s2_convex_up
+    assert sob.__dict__["forward"].__func__ is w5._wave5_sobel_convex_upsample_forward
+    # IC2 / DeVOS / ConvNeXt shims (not overridden by Wave 5) are restored.
+    for sub in (dec.iter_corr, dec.devos_skip):
+        f = sub.__dict__.get("forward")
+        assert f is None or f.__func__ is type(sub).forward, type(sub).__name__
+    rep = w5.patch_stem_decoder_lossless_wave5(m)
+    assert rep.patched_decoders_interp == 0  # still installed -> idempotent no-op is now CORRECT
+    with torch.no_grad():
+        assert torch.equal(m(frames, pm)["mask_logits"], out_ref)
+
+    # Reverse stacking: wave5 -> gen9 -> unpatch(gen9) restores the Wave 5 forward exactly.
+    m2 = _mk()
+    w5.patch_stem_decoder_lossless_wave5(m2)
+    patch_gen9_decoder_2tap_ic2_fast(m2)
+    assert unpatch_gen9_decoder_2tap_ic2_fast(m2) >= 1
+    assert m2.decoder.__dict__["forward"].__func__ is w5._wave5_bf16_simple_fpn_decoder_forward
+
+    # An outer wrapper that still CHAINS to the Gen 9 shim -> fail closed.
+    m3 = _mk()
+    patch_gen9_decoder_2tap_ic2_fast(m3)
+    d3 = m3.decoder
+    d3._outer_restore_target = d3.forward
+    d3.forward = _types.MethodType(lambda self, *a, **k: self._outer_restore_target(*a, **k), d3)
+    with pytest.raises(RuntimeError, match="still chains"):
+        unpatch_gen9_decoder_2tap_ic2_fast(m3)
+
+
+def test_gen11_native_check_runs_before_marker_early_return_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1378 [P1-5]: a stale pre-existing BF16 IC2 / DualPath shim is removed once upstream is `[AMP-P1-*]` FP32."""
+    import gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 as w5
+    from gb300_speedup_lab.gen7b_kernels.ic2_devos_fast_wave6 import patch_ic2_devos_fast_wave6
+    from second_opt.vos.models import DecoderIterCorr2Pass, DualPathS4PromptSkip, build_vos_model
+
+    def _mk() -> nn.Module:
+        return build_vos_model(
+            "debug_corrgdn2_3to1_asym_mfbank_2tap_ic2", t_len=2, img_size=64, hyena_backend="pytorch", grad_checkpoint=False
+        )
+
+    m = _mk()
+    monkeypatch.setattr(w5, "gen11_ic2_is_fp32_proto", lambda cls=None: False)
+    monkeypatch.setattr(w5, "gen11_dual_path_is_fp32", lambda cls=None: False)
+    patch_gen9_decoder_2tap_ic2_fast(m)
+    w5.patch_stem_decoder_lossless_wave5(m)
+    ic2 = next(x for x in m.modules() if isinstance(x, DecoderIterCorr2Pass))
+    dp = next(x for x in m.modules() if isinstance(x, DualPathS4PromptSkip))
+    assert "_orig_g9_ic2_forward" in ic2.__dict__ and "forward" in dp.__dict__
+    monkeypatch.setattr(w5, "gen11_ic2_is_fp32_proto", lambda cls=None: True)
+    monkeypatch.setattr(w5, "gen11_dual_path_is_fp32", lambda cls=None: True)
+    rep = patch_gen9_decoder_2tap_ic2_fast(m)
+    assert rep.skipped_upstream_fp32_ic2 == 1 and "_orig_g9_ic2_forward" not in ic2.__dict__
+    rep5 = w5.patch_stem_decoder_lossless_wave5(m)
+    assert rep5.skipped_upstream_fp32_dual_path == 1
+    assert "forward" not in dp.__dict__ and not getattr(dp, "_wave5_dual_path_s4_patched", False)
+    # wave6 stale IC2 shim
+    m6 = _mk()
+    monkeypatch.setattr(w5, "gen11_ic2_is_fp32_proto", lambda cls=None: False)
+    patch_ic2_devos_fast_wave6(m6)
+    ic6 = next(x for x in m6.modules() if isinstance(x, DecoderIterCorr2Pass))
+    assert "forward" in ic6.__dict__
+    monkeypatch.setattr(w5, "gen11_ic2_is_fp32_proto", lambda cls=None: True)
+    assert patch_ic2_devos_fast_wave6(m6).skipped_upstream_fp32_ic2 == 1
+    assert "forward" not in ic6.__dict__ and not getattr(ic6, "_wave6_ic2_patched", False)
+    # P1-K6 (`fused_gn_gelu`) stale compile-stem BF16 DualPath shim
+    from gb300_speedup_lab.loss_corr.fused_gn_gelu import patch_fused_groupnorm_stem_decoder
+
+    mf = _mk()
+    monkeypatch.setattr(w5, "gen11_dual_path_is_fp32", lambda cls=None: False)
+    patch_fused_groupnorm_stem_decoder(mf)
+    dpf = next(x for x in mf.modules() if isinstance(x, DualPathS4PromptSkip))
+    assert dpf.__dict__["forward"].__func__.__name__ == "_bf16_dual_path_s4_forward"
+    monkeypatch.setattr(w5, "gen11_dual_path_is_fp32", lambda cls=None: True)
+    patch_fused_groupnorm_stem_decoder(mf)
+    assert "forward" not in dpf.__dict__ and not getattr(dpf, "_bf16_patched", False)
+
+
+def test_gen10_g9_unpatch_refuses_unknown_or_wrapping_outer_forward_cpu() -> None:
+    """#1460 [P1-5a]: an unknown / decorated outer decoder forward over the Gen 9 shim -> refuse BEFORE mutating."""
+    import functools
+    import types as _types
+
+    from second_opt.vos.models import build_vos_model
+
+    def _mk() -> nn.Module:
+        torch.manual_seed(0)
+        return build_vos_model(
+            "debug_corrgdn2_3to1_asym_mfbank_2tap_ic2", t_len=2, img_size=64, hyena_backend="pytorch", grad_checkpoint=False
+        ).eval()
+
+    frames = torch.randn(1, 2, 3, 64, 64)
+    pm = (torch.rand(1, 1, 64, 64) > 0.5).float()
+    # (1) functools.wraps-style decorator closing over the bound Gen 9 shim.
+    m = _mk()
+    patch_gen9_decoder_2tap_ic2_fast(m)
+    dec = m.decoder
+    inner = dec.forward
+
+    @functools.wraps(inner)
+    def _decorated(*a, **k):  # type: ignore[no-untyped-def]
+        return inner(*a, **k)
+
+    dec.forward = _decorated  # type: ignore[method-assign]
+    snap = {id(mod): dict(mod.__dict__) for mod in m.modules()}
+    with pytest.raises(RuntimeError, match="wraps the Gen 9 shim|still chains"):
+        unpatch_gen9_decoder_2tap_ic2_fast(m)
+    for mod in m.modules():  # pre-validation: NOTHING was mutated (incl. other modules' shims)
+        assert set(mod.__dict__) == set(snap[id(mod)])
+    with torch.no_grad():
+        m(frames, pm)  # decorated decoder still works (its Gen 9 restore target is intact)
+    # (2) Opaque unknown forward that does not reach the shim -> still refused (cannot prove independence).
+    m2 = _mk()
+    patch_gen9_decoder_2tap_ic2_fast(m2)
+    m2.decoder.forward = _types.MethodType(lambda self, *a, **k: type(self).forward(self, *a, **k), m2.decoder)
+    with pytest.raises(RuntimeError, match="unknown forward"):
+        unpatch_gen9_decoder_2tap_ic2_fast(m2)
+    # (3) Restored class-method binding counts as "no override".
+    m3 = _mk()
+    patch_gen9_decoder_2tap_ic2_fast(m3)
+    m3.decoder.forward = _types.MethodType(type(m3.decoder).forward, m3.decoder)
+    assert unpatch_gen9_decoder_2tap_ic2_fast(m3) >= 1
+    assert "_orig_g9_fpn_forward" not in m3.decoder.__dict__
+
+
+def test_gen11_ic2_cleanup_removes_both_gen9_and_wave6_shims_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1460 [P1-5c]: on an FP32-proto upstream EITHER patcher removes BOTH stale BF16 IC2 shims (any stacking)."""
+    import gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 as w5
+    from gb300_speedup_lab.gen7b_kernels.ic2_devos_fast_wave6 import patch_ic2_devos_fast_wave6
+    from second_opt.vos.models import DecoderIterCorr2Pass, build_vos_model
+
+    def _mk() -> nn.Module:
+        return build_vos_model(
+            "debug_corrgdn2_3to1_asym_mfbank_2tap_ic2", t_len=2, img_size=64, hyena_backend="pytorch", grad_checkpoint=False
+        )
+
+    for order in (("g9", "w6"), ("w6", "g9")):
+        for cleaner in ("g9", "w6"):
+            m = _mk()
+            monkeypatch.setattr(w5, "gen11_ic2_is_fp32_proto", lambda cls=None: False)
+            for p in order:
+                (patch_gen9_decoder_2tap_ic2_fast if p == "g9" else patch_ic2_devos_fast_wave6)(m)
+            ic2 = next(x for x in m.modules() if isinstance(x, DecoderIterCorr2Pass))
+            assert "forward" in ic2.__dict__
+            monkeypatch.setattr(w5, "gen11_ic2_is_fp32_proto", lambda cls=None: True)
+            (patch_gen9_decoder_2tap_ic2_fast if cleaner == "g9" else patch_ic2_devos_fast_wave6)(m)
+            assert "forward" not in ic2.__dict__, (order, cleaner)
+            assert "_orig_g9_ic2_forward" not in ic2.__dict__ and not getattr(ic2, "_wave6_ic2_patched", False)
+
+
+def test_gen11_probe_is_compile_disabled_and_fails_safe_cpu() -> None:
+    """#1460 [P1-5b]: probe never traced by Dynamo, and an unreadable upstream source defaults to the SAFE answer."""
+    import gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 as w5
+
+    for fn in (w5.upstream_method_source_has, w5.gen11_dual_path_is_fp32, w5.gen11_ic2_is_fp32_proto):
+        assert getattr(fn, "_dynamo_marked_constant", False), fn  # assume_constant_result: eager, no graph break
+    Dyn = type("DynNoSource", (), {"forward": eval("lambda self, x: x")})  # source unavailable -> OSError
+    assert w5.upstream_method_source_has(Dyn, "forward", "never-present") is True
+    assert w5.upstream_method_source_has(Dyn, "forward", "never-present2", on_error=False) is False
+    assert w5.gen11_ic2_is_fp32_proto(Dyn) is True and w5.gen11_dual_path_is_fp32(Dyn) is True

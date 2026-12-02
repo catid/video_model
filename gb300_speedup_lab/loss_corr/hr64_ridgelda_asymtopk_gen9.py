@@ -2047,7 +2047,13 @@ def forward_fa3d_asymkv_topk(
         k_base_cos, k_base_sin = attn._get_asym_kv_rope(thw, x_flat.device, stride=s, t_offset=0)
 
     v0_eff: torch.Tensor | None = None
-    if v0_resid is not None:
+    build_v0 = getattr(attn, "build_v0_asym_topk", None)
+    v0_mode = getattr(attn, "asym_kv_v0_resid_mode", None)
+    if v0_resid is not None and callable(build_v0) and v0_mode is not None:
+        # `bb0530a` Gen 10: Top-K tokens take their `s×s` parent's `v0` (`parent_gather`), the exact full-res
+        # token (`exact_gather`), or no residual at all (`off`), exactly as upstream `FlashAttention3D.forward`.
+        v0_eff = build_v0(v0_resid, topk_idx, B, thw, R, stride=s, mode=v0_mode)
+    elif v0_resid is not None:
         L_v0 = int(v0_resid.shape[1])
         if L_v0 in (L_kv, L_base):
             v0_eff = v0_resid
@@ -2056,6 +2062,8 @@ def forward_fa3d_asymkv_topk(
             v0_eff = asymkv_topk_pool_gather(
                 v0_flat, topk_idx, thw, n_prefix_tokens=R, stride=s, unique_indices=True
             ).view(B, L_kv, attn.n_kv_heads, attn.head_dim)
+        else:
+            raise ValueError(f"AsymKV-TopK v0_resid length {L_v0} matches none of L_kv={L_kv}, L_base={L_base}, L_q={L_q}")
 
     causal_flag = (attn.is_causal if is_causal is None else bool(is_causal)) and (attn_mask is None) and (L_q == L_kv)
 
@@ -2327,6 +2335,16 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
                 if hr64.occ_proj is not None and "occ_logits" in out and out["occ_logits"] is not None:
                     occ_l = out["occ_logits"]
                     occ_delta = hr64.occ_proj(stats.to(dtype=hr64.occ_proj.weight.dtype)).to(dtype=occ_l.dtype)
+                    if occ_delta.shape != occ_l.shape:
+                        # `bb0530a` Gen 10 K>1: decoder stats are `[B*K, T, 1]` while `occ_logits` is `[B, T, K]`;
+                        # mirror upstream's `occ_logits.view(B, K, T).permute(0, 2, 1)` exactly.
+                        if occ_l.ndim != 3 or occ_delta.numel() != occ_l.numel():
+                            raise RuntimeError(
+                                f"HR64 occ residual shape {tuple(occ_delta.shape)} incompatible with occ_logits "
+                                f"{tuple(occ_l.shape)}"
+                            )
+                        b_o, t_o, k_o = (int(v) for v in occ_l.shape)
+                        occ_delta = occ_delta.reshape(b_o, k_o, t_o).permute(0, 2, 1)
                     out["occ_logits"] = occ_l + occ_delta
             wrapper_s8._last_hr64_stats = None
             state_bus["topk_idx"] = None
@@ -2368,6 +2386,14 @@ def patch_model_hr64_ridgelda_asymtopk_gen9(
             saved["mid_corr_orig_forward"] = orig_mid_fwd
 
             def _wrapped_mid_fwd(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                pm_arg = kwargs.get("prompt_mask", args[1] if len(args) > 1 else None)
+                if isinstance(pm_arg, torch.Tensor) and pm_arg.ndim == 4 and int(pm_arg.shape[1]) > 1:
+                    # `bb0530a` Gen 10 multi-object: the per-object `[B*K]` mid-corr salience cannot drive the shared
+                    # `[B]` trunk TopK; fail closed instead of silently disabling AsymKV-TopK.
+                    raise NotImplementedError(
+                        "HR64 AsymKV-TopK does not support Gen 10 multi-object (K>1) prompts; "
+                        "use enable_asymkv_topk=False for multi_obj_k > 1 runs"
+                    )
                 state_bus["p_mid"] = None
                 state_bus["fg_bg_margin"] = None
                 state_bus["topk_idx"] = None

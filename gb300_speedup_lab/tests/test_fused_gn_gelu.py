@@ -533,3 +533,73 @@ def test_fused_gn_gelu_cpu_fallback_and_ddp_grad_checkpoint_invariants() -> None
     y0 = fused_groupnorm_gelu(x0, w, b, num_groups=4, eps=1e-5)
     assert y0.shape == (0, 16, 8, 8)
 
+
+
+# =============================================================================
+# Gen 10A (`bb0530a`) upstream `fused_gn_gelu.py` drift: D3 persistent-L2 dispatch mirror
+# =============================================================================
+
+
+def test_gen10_d3_l2_routing_mirrors_upstream_flag_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Upstream `bb0530a` routes `fused_groupnorm(_gelu)` to the D3 L2 kernel iff flag && `_can_use_d3_l2_gn`."""
+    import gb300_speedup_lab.loss_corr.fused_gn_gelu as lab
+    import second_opt.vos.fused_gn_gelu as up
+
+    assert lab._get_upstream_fgn() is up
+    assert up.is_d3_l2_chunk_gn_enabled() is False  # `bb0530a` default (and `use_d3_l2_chunk_gn` is not wired)
+    big = torch.empty((8, 32, 128, 128))
+    small = torch.empty((4, 32, 128, 128))
+    wide = torch.empty((8, 256, 128, 128))
+    assert lab._upstream_d3_l2_module(big) is None
+    monkeypatch.setattr(up, "_D3_L2_CHUNK_GN_ENABLED", True)
+    assert lab._upstream_d3_l2_module(big) is up
+    assert lab._upstream_d3_l2_module(small) is None
+    assert lab._upstream_d3_l2_module(wide) is None
+    # CPU tensors still take the exact FP32 fallback before any dispatch (same as upstream).
+    w = torch.randn(32)
+    b = torch.randn(32)
+    x = torch.randn(8, 32, 4, 4)
+    torch.testing.assert_close(
+        fused_groupnorm_gelu(x, w, b, num_groups=8), up.fused_groupnorm_gelu(x, w, b, num_groups=8), rtol=0, atol=0
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("gelu", [True, False])
+def test_gen10_d3_l2_flag_on_routes_to_upstream_and_default_stays_lab_cuda(
+    monkeypatch: pytest.MonkeyPatch, gelu: bool
+) -> None:
+    import second_opt.vos.fused_gn_gelu as up
+
+    torch.manual_seed(31)
+    x = torch.randn((8, 32, 128, 128), device="cuda", dtype=torch.bfloat16).to(memory_format=torch.channels_last)
+    w = torch.randn(32, device="cuda")
+    b = torch.randn(32, device="cuda")
+    lab_fn = fused_groupnorm_gelu if gelu else fused_groupnorm
+    up_name = "fused_groupnorm_gelu" if gelu else "fused_groupnorm"
+    up_fn = getattr(up, up_name)
+    calls = [0]
+
+    def _spy(*a, **k):  # type: ignore[no-untyped-def]
+        calls[0] += 1
+        return up_fn(*a, **k)
+
+    # Default (flag off): lab kernel, no upstream call, matches upstream's own default path.
+    monkeypatch.setattr(up, up_name, _spy)
+    y_lab = lab_fn(x, w, b, num_groups=8)
+    assert calls[0] == 0
+    monkeypatch.setattr(up, up_name, up_fn)
+    y_up = up_fn(x, w, b, num_groups=8)
+    torch.testing.assert_close(y_lab.float(), y_up.float(), rtol=0, atol=1.6e-2)
+    assert y_lab.stride() == y_up.stride() and y_lab.dtype == y_up.dtype
+    # Flag on: lab routes through upstream's own dispatch (D3 L2 kernel) -> bit-identical to upstream.
+    monkeypatch.setattr(up, "_D3_L2_CHUNK_GN_ENABLED", True)
+    y_up_d3 = up_fn(x, w, b, num_groups=8)
+    monkeypatch.setattr(up, up_name, _spy)
+    y_lab_d3 = lab_fn(x, w, b, num_groups=8)
+    assert calls[0] == 1
+    assert torch.equal(y_lab_d3, y_up_d3)
+    # Shapes outside `_can_use_d3_l2_gn` keep the lab kernel even with the flag on.
+    xs = x[:4]
+    lab_fn(xs, w, b, num_groups=8)
+    assert calls[0] == 1

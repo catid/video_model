@@ -43,12 +43,19 @@ engineered specifically for NVIDIA GB300 (`sm_103`) & 8× B300 DDP training:
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import math
+import struct
+import sys
+import threading
 from typing import Any, Sequence
+import weakref
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as _torch_ckpt
 import triton
 import triton.language as tl
 
@@ -141,8 +148,12 @@ _MAX_CK_CACHE_ENTRIES: int = 2048
 
 
 def _can_use_cache(device: torch.device, compiling: bool) -> bool:
-    """Guard module-global tensor caches against `torch.compile`, `FakeTensorMode`, and CUDA Graph capture!"""
-    if compiling or (torch.utils._python_dispatch._get_current_dispatch_mode() is not None):
+    """Guard module-global tensor caches against `torch.compile`, `inference_mode`, `FakeTensorMode`, and CUDA Graph capture!"""
+    if (
+        compiling
+        or torch.is_inference_mode_enabled()
+        or (torch.utils._python_dispatch._get_current_dispatch_mode() is not None)
+    ):
         return False
     if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         return False
@@ -5174,7 +5185,8 @@ def _exec_pixel_core_fwd(
             )
             if compute_total:
                 assert eff_w8_buf is not None and total_out is not None
-                total_out.copy_(torch.dot(losses8, eff_w8_buf.detach().float()))
+                with _no_sac_ctx(total_out, losses8, eff_w8_buf):
+                    total_out.copy_(torch.dot(losses8, eff_w8_buf.detach().float()))
         meta = torch.zeros((n_frames, _META_F32_COLS), dtype=torch.float32, device=dev)
         imeta = torch.zeros((n_frames, _META_I32_COLS), dtype=torch.int32, device=dev)
         band_u8 = torch.zeros((n_frames, h, w), dtype=torch.uint8, device=dev) if has_band else torch.zeros((1,), dtype=torch.uint8, device=dev)
@@ -5236,7 +5248,12 @@ def _exec_pixel_core_fwd(
             logits_sub.data_ptr() | targets_sub.data_ptr() | ign_sub.data_ptr() | dist_sub.data_ptr()
             | vf_c.data_ptr() | sw_c.data_ptr() | occ_c.data_ptr()
         )
-        std_bufs = True
+        std_bufs = (
+            ohem_top_frac_buf.dtype is torch.float32
+            and pos_w_buf.dtype is torch.float32
+            and w8_ptr.dtype is torch.float32
+            and lov_seed_buf.dtype is torch.int64
+        )
     else:
         ptr_or = (
             logits_sub.data_ptr() | targets_sub.data_ptr() | ign_sub.data_ptr() | dist_sub.data_ptr()
@@ -5680,7 +5697,7 @@ def _exec_pixel_core_bwd(
             logits_sub.data_ptr() | targets_sub.data_ptr() | ign_sub.data_ptr() | dist_sub.data_ptr()
             | d_logits.data_ptr() | vf_c.data_ptr() | occ_c.data_ptr() | g8_c.data_ptr() | d_occ.data_ptr()
         )
-        std_bufs = True
+        std_bufs = (pos_w_buf.dtype is torch.float32 and w8_ptr.dtype is torch.float32)
     else:
         ptr_or = (
             logits_sub.data_ptr() | targets_sub.data_ptr() | ign_sub.data_ptr() | dist_sub.data_ptr()
@@ -5828,7 +5845,8 @@ def _exec_lw_v2_fwd(
             loss = (ohem_w_buf * l8[0] + tv_w_buf * l8[2] + emp_w_buf * l8[4]).clone(memory_format=torch.contiguous_format)
             if use_outer_w:
                 assert outer_w_buf is not None and weighted_out is not None
-                weighted_out.copy_(loss * (outer_w_buf.detach().float() * float(outer_scale)))
+                with _no_sac_ctx(weighted_out, loss, outer_w_buf):
+                    weighted_out.copy_(loss * (outer_w_buf.detach().float() * float(outer_scale)))
         return (
             loss,
             torch.zeros((n_frames, 16), dtype=torch.float32, device=dev),
@@ -5864,7 +5882,7 @@ def _exec_lw_v2_fwd(
 
     if trust_bufs:
         ptr_or = logits_sub.data_ptr() | targets_sub.data_ptr() | ign_sub.data_ptr() | vf_c.data_ptr() | sw_c.data_ptr()
-        std_bufs = True
+        std_bufs = (ohem_w_buf.dtype is torch.float32 and pos_w_buf.dtype is torch.float32 and ow_ptr.dtype is torch.float32)
     else:
         ptr_or = (
             logits_sub.data_ptr() | targets_sub.data_ptr() | ign_sub.data_ptr()
@@ -6083,7 +6101,7 @@ def _exec_lw_v2_bwd(
 
     if trust_bufs:
         ptr_or = logits_sub.data_ptr() | targets_sub.data_ptr() | ign_sub.data_ptr() | vf_c.data_ptr() | gl_c.data_ptr() | d_logits.data_ptr()
-        std_bufs = True
+        std_bufs = (pos_w_buf.dtype is torch.float32 and ls_buf.dtype is torch.float32 and emp_margin_buf.dtype is torch.float32)
     else:
         ptr_or = (
             logits_sub.data_ptr() | targets_sub.data_ptr() | ign_sub.data_ptr() | vf_c.data_ptr()
@@ -6221,7 +6239,8 @@ def _exec_s4_unc_pass1_fwd(
             l2_out = torch.stack([l_p1, l_u], dim=0).contiguous()
             if compute_total:
                 assert eff_s4_w2_buf is not None and total_out is not None
-                total_out.copy_(torch.dot(l2_out, eff_s4_w2_buf.detach().float()))
+                with _no_sac_ctx(total_out, l2_out, eff_s4_w2_buf):
+                    total_out.copy_(torch.dot(l2_out, eff_s4_w2_buf.detach().float()))
         return (
             l2_out,
             torch.zeros((n_frames, h4, w4), dtype=torch.float32, device=dev),
@@ -6267,7 +6286,7 @@ def _exec_s4_unc_pass1_fwd(
             p1_sub.data_ptr() | ul_sub.data_ptr() | targets_full_sub.data_ptr() | ign_full_sub.data_ptr()
             | vf_c.data_ptr() | sw_c.data_ptr() | gv_c.data_ptr() | scw_c.data_ptr()
         )
-        std_bufs = True
+        std_bufs = (ohem_w_buf.dtype is torch.float32 and pos_w_buf.dtype is torch.float32 and w2_ptr.dtype is torch.float32)
     else:
         ptr_or = (
             p1_sub.data_ptr() | ul_sub.data_ptr() | targets_full_sub.data_ptr() | ign_full_sub.data_ptr()
@@ -6518,7 +6537,11 @@ def _exec_s4_unc_pass1_bwd(
 
     if trust_bufs:
         ptr_or = p1_sub.data_ptr() | ul_sub.data_ptr() | vf_c.data_ptr() | gl2_c.data_ptr() | d_p1.data_ptr() | d_ul.data_ptr()
-        std_bufs = True
+        std_bufs = (
+            pos_w_buf.dtype is torch.float32
+            and emp_margin_buf.dtype is torch.float32
+            and eff_s4_w2_buf.dtype is torch.float32
+        )
     else:
         ptr_or = (
             p1_sub.data_ptr() | ul_sub.data_ptr() | gt_area_s4.data_ptr() | flags_u8.data_ptr()
@@ -6562,7 +6585,8 @@ def _exec_s4_unc_pass1_bwd(
 class _VOSQ4PixelCoreFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, *args: Any):
-        out = _exec_pixel_core_fwd(*args)
+        with _no_sac_ctx(args[0]):
+            out = _exec_pixel_core_fwd(*args)
         (
             logits_sub, targets_sub, ign_sub, has_ign, occ_sub, has_occ, dist_sub, has_dist, vf_sub, sw,
             gt_vis_ov, has_gv_ov, scale_w_ov, has_sw_ov,
@@ -6629,7 +6653,8 @@ class _VOSQ4PixelCoreFn(torch.autograd.Function):
 class _VOSQ4LwV2Fn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, *args: Any):
-        loss, lw_meta, lw_imeta, lw_coeffs = _exec_lw_v2_fwd(*args)
+        with _no_sac_ctx(args[0]):
+            loss, lw_meta, lw_imeta, lw_coeffs = _exec_lw_v2_fwd(*args)
         (
             logits_sub, targets_sub, ign_sub, has_ign, vf_sub, sw, gt_vis_ov, has_gv_ov,
             scale_w_ov, has_sw_ov, ohem_w_buf, pos_w_buf, ls_buf, tv_w_buf, tv_alpha_buf,
@@ -6671,7 +6696,8 @@ class _VOSQ4LwV2Fn(torch.autograd.Function):
 class _VOSQ4S4UncPass1Fn(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, *args: Any):
-        losses2, gt_area_s4, flags_u8, ign_s4, has_area_cnt, s4_meta, s4_imeta, s4_coeffs = _exec_s4_unc_pass1_fwd(*args)
+        with _no_sac_ctx(args[0]):
+            losses2, gt_area_s4, flags_u8, ign_s4, has_area_cnt, s4_meta, s4_imeta, s4_coeffs = _exec_s4_unc_pass1_fwd(*args)
         (
             p1_sub, ul_sub, targets_full_sub, ign_full_sub, has_ign, vf_sub, sw,
             gt_vis_sub, scale_w_sub, ohem_w_buf, pos_w_buf, tv_w_buf, tv_alpha_buf,
@@ -6761,37 +6787,38 @@ class _VOSQ4MainLossFn(torch.autograd.Function):
         dist_prop = dist_full[:, 1:] if do_dist else empty_f
         occ_sub = (occ_in[:, 1:, 0] if occ_in.ndim == 3 else occ_in[:, 1:]) if need_occ else empty_f
 
-        main_total = torch.empty((), dtype=torch.float32, device=dev)
-        losses8, gt_vis_2d, scale_w_2d, meta, imeta, band_u8, lov_idx, lov_dz, dist_clean_u8 = _exec_pixel_core_fwd(
-            logits_prop, targets_prop, ign_prop, has_ign, occ_sub, need_occ, dist_prop, do_dist,
-            vf_prop, sw, empty_f, False, empty_f, False,
-            ohem_top_frac_buf, pos_w_buf, bd_w_buf, ls_buf, tv_alpha_buf, tv_beta_buf,
-            dice_eps_buf, emp_margin_buf, scale_beta_buf, scale_ref_buf, scale_min_buf, scale_max_buf,
-            dist_margin_buf, dist_gamma_buf, occ_pw_buf, occ_fg_buf, lov_seed_buf,
-            ohem_min_pixels, boundary_radius, empty_topk_pixels, lovasz_num_points, dist_guard_radius,
-            lovasz_error_ordered, do_ohem, enable_boundary, use_ohem_ls, do_tversky, do_bd_tversky,
-            do_empty, do_jemp, do_lovasz, do_dist, do_occ, do_occ_focal, False, False,
-            eff_w8_buf=eff_w8_buf, total_out=main_total, lov_seed_i=lov_seed_i,
-            stream=stream, use_cache=use_cache, compiling=False, trust_bufs=True,
-        )
-
-        if do_prompt_recon:
-            ign_t0 = ign_full[:, :1] if has_ign else empty_f
-            recon_weighted = torch.empty((), dtype=torch.float32, device=dev)
-            recon_raw, lw_meta, lw_imeta, lw_coeffs = _exec_lw_v2_fwd(
-                logits_in[:, :1], targets_in[:, :1], ign_t0, has_ign, vf_t0, sw,
-                empty_f, False, empty_f, False,
-                ohem_w_buf, pos_w_buf, ls_buf, tv_w_buf, tv_alpha_buf, tv_beta_buf,
-                dice_eps_buf, emp_w_buf, emp_margin_buf,
-                scale_beta_buf, scale_ref_buf, scale_min_buf, scale_max_buf,
-                empty_topk_pixels, do_ohem, use_ohem_ls, do_tversky, do_empty, False,
-                outer_w_buf=recon_w_buf, outer_scale=1.0, weighted_out=recon_weighted,
+        with _no_sac_ctx(logits_in):
+            main_total = torch.empty((), dtype=torch.float32, device=dev)
+            losses8, gt_vis_2d, scale_w_2d, meta, imeta, band_u8, lov_idx, lov_dz, dist_clean_u8 = _exec_pixel_core_fwd(
+                logits_prop, targets_prop, ign_prop, has_ign, occ_sub, need_occ, dist_prop, do_dist,
+                vf_prop, sw, empty_f, False, empty_f, False,
+                ohem_top_frac_buf, pos_w_buf, bd_w_buf, ls_buf, tv_alpha_buf, tv_beta_buf,
+                dice_eps_buf, emp_margin_buf, scale_beta_buf, scale_ref_buf, scale_min_buf, scale_max_buf,
+                dist_margin_buf, dist_gamma_buf, occ_pw_buf, occ_fg_buf, lov_seed_buf,
+                ohem_min_pixels, boundary_radius, empty_topk_pixels, lovasz_num_points, dist_guard_radius,
+                lovasz_error_ordered, do_ohem, enable_boundary, use_ohem_ls, do_tversky, do_bd_tversky,
+                do_empty, do_jemp, do_lovasz, do_dist, do_occ, do_occ_focal, False, False,
+                eff_w8_buf=eff_w8_buf, total_out=main_total, lov_seed_i=lov_seed_i,
                 stream=stream, use_cache=use_cache, compiling=False, trust_bufs=True,
             )
-            main_total.add_(recon_weighted)
-        else:
-            recon_raw = empty_f[0]
-            lw_meta = lw_imeta = lw_coeffs = empty_f
+
+            if do_prompt_recon:
+                ign_t0 = ign_full[:, :1] if has_ign else empty_f
+                recon_weighted = torch.empty((), dtype=torch.float32, device=dev)
+                recon_raw, lw_meta, lw_imeta, lw_coeffs = _exec_lw_v2_fwd(
+                    logits_in[:, :1], targets_in[:, :1], ign_t0, has_ign, vf_t0, sw,
+                    empty_f, False, empty_f, False,
+                    ohem_w_buf, pos_w_buf, ls_buf, tv_w_buf, tv_alpha_buf, tv_beta_buf,
+                    dice_eps_buf, emp_w_buf, emp_margin_buf,
+                    scale_beta_buf, scale_ref_buf, scale_min_buf, scale_max_buf,
+                    empty_topk_pixels, do_ohem, use_ohem_ls, do_tversky, do_empty, False,
+                    outer_w_buf=recon_w_buf, outer_scale=1.0, weighted_out=recon_weighted,
+                    stream=stream, use_cache=use_cache, compiling=False, trust_bufs=True,
+                )
+                main_total = main_total + recon_weighted
+            else:
+                recon_raw = empty_f[0]
+                lw_meta = lw_imeta = lw_coeffs = empty_f
 
         ctx.save_for_backward(
             logits_in, occ_in, targets_in, ign_full, dist_full, vf_prop, vf_t0, sw, eff_w8_buf,
@@ -6915,18 +6942,19 @@ class _VOSQ4AuxLwFn(torch.autograd.Function):
         has_ign, ha, wa, empty_topk_pixels, do_ohem, use_ohem_ls, do_tversky, do_empty, outer_scale, stream, use_cache = cfg
         dev = aux_in.device
         empty_f = _get_dummies(dev, use_cache=use_cache)[0]
-        t_aux, ign_aux_buf = _exec_downsample_aux(targets_prop, ign_prop, has_ign, ha, wa, stream=stream, compiling=False)
-        ign_in = ign_aux_buf if has_ign else empty_f
-        weighted_out = torch.empty((), dtype=torch.float32, device=dev)
-        raw_loss, lw_meta, lw_imeta, lw_coeffs = _exec_lw_v2_fwd(
-            aux_in[:, 1:], t_aux, ign_in, has_ign, vf_prop, sw, gt_vis_prop, True, scale_w_prop, True,
-            ohem_w_buf, pos_w_buf, ls_buf, tv_w_buf, tv_alpha_buf, tv_beta_buf,
-            dice_eps_buf, emp_w_buf, emp_margin_buf,
-            scale_beta_buf, scale_ref_buf, scale_min_buf, scale_max_buf,
-            empty_topk_pixels, do_ohem, use_ohem_ls, do_tversky, do_empty, True,
-            outer_w_buf=aux_w_buf, outer_scale=outer_scale, weighted_out=weighted_out,
-            stream=stream, use_cache=use_cache, compiling=False, trust_bufs=True,
-        )
+        with _no_sac_ctx(aux_in):
+            t_aux, ign_aux_buf = _exec_downsample_aux(targets_prop, ign_prop, has_ign, ha, wa, stream=stream, compiling=False)
+            ign_in = ign_aux_buf if has_ign else empty_f
+            weighted_out = torch.empty((), dtype=torch.float32, device=dev)
+            raw_loss, lw_meta, lw_imeta, lw_coeffs = _exec_lw_v2_fwd(
+                aux_in[:, 1:], t_aux, ign_in, has_ign, vf_prop, sw, gt_vis_prop, True, scale_w_prop, True,
+                ohem_w_buf, pos_w_buf, ls_buf, tv_w_buf, tv_alpha_buf, tv_beta_buf,
+                dice_eps_buf, emp_w_buf, emp_margin_buf,
+                scale_beta_buf, scale_ref_buf, scale_min_buf, scale_max_buf,
+                empty_topk_pixels, do_ohem, use_ohem_ls, do_tversky, do_empty, True,
+                outer_w_buf=aux_w_buf, outer_scale=outer_scale, weighted_out=weighted_out,
+                stream=stream, use_cache=use_cache, compiling=False, trust_bufs=True,
+            )
         ctx.save_for_backward(
             aux_in, t_aux, ign_in, vf_prop, sw, gt_vis_prop, scale_w_prop, lw_meta, lw_imeta, lw_coeffs,
             ohem_w_buf, pos_w_buf, ls_buf, tv_w_buf, tv_alpha_buf, tv_beta_buf, dice_eps_buf,
@@ -6990,14 +7018,15 @@ class _VOSQ4S4FullFn(torch.autograd.Function):
     ):
         has_ign, empty_topk_pixels, do_pass1, do_p1_ohem, do_p1_tv, do_p1_empty, do_unc, stream, use_cache = cfg
         dev = p1_in.device
-        s4_total = torch.empty((), dtype=torch.float32, device=dev)
-        losses2, gt_area_s4, flags_u8, ign_s4, has_area_cnt, s4_meta, s4_imeta, s4_coeffs = _exec_s4_unc_pass1_fwd(
-            p1_in[:, 1:], ul_in[:, 1:], targets_prop, ign_prop, has_ign, vf_prop, sw, gt_vis_prop, scale_w_prop,
-            ohem_w_buf, pos_w_buf, tv_w_buf, tv_alpha_buf, tv_beta_buf, dice_eps_buf, emp_w_buf, emp_margin_buf,
-            empty_topk_pixels, do_pass1, do_p1_ohem, do_p1_tv, do_p1_empty, do_unc,
-            eff_s4_w2_buf=eff_s4_w2_buf, total_out=s4_total,
-            stream=stream, use_cache=use_cache, compiling=False, trust_bufs=True,
-        )
+        with _no_sac_ctx(p1_in, ul_in):
+            s4_total = torch.empty((), dtype=torch.float32, device=dev)
+            losses2, gt_area_s4, flags_u8, ign_s4, has_area_cnt, s4_meta, s4_imeta, s4_coeffs = _exec_s4_unc_pass1_fwd(
+                p1_in[:, 1:], ul_in[:, 1:], targets_prop, ign_prop, has_ign, vf_prop, sw, gt_vis_prop, scale_w_prop,
+                ohem_w_buf, pos_w_buf, tv_w_buf, tv_alpha_buf, tv_beta_buf, dice_eps_buf, emp_w_buf, emp_margin_buf,
+                empty_topk_pixels, do_pass1, do_p1_ohem, do_p1_tv, do_p1_empty, do_unc,
+                eff_s4_w2_buf=eff_s4_w2_buf, total_out=s4_total,
+                stream=stream, use_cache=use_cache, compiling=False, trust_bufs=True,
+            )
         ctx.save_for_backward(
             p1_in, ul_in, targets_prop, ign_prop, vf_prop, sw, gt_vis_prop, scale_w_prop, eff_s4_w2_buf,
             gt_area_s4, flags_u8, ign_s4, has_area_cnt, s4_meta, s4_imeta, s4_coeffs,
@@ -7480,6 +7509,966 @@ def _vos_q4_s4_backward(ctx: Any, grad_losses2: torch.Tensor, *unused: Any):
 _vos_q4_s4_unc_pass1_fwd_op.register_autograd(_vos_q4_s4_backward, setup_context=_vos_q4_s4_setup_ctx)
 
 
+try:
+    from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
+
+    _HAS_ORDERED_EFFECTS = True
+except Exception:  # pragma: no cover
+    _EffectType = None  # type: ignore[assignment]
+    _register_effectful_op = None  # type: ignore[assignment]
+    _HAS_ORDERED_EFFECTS = False
+
+
+_LOV_SEED_SLOTS: dict[int, weakref.ref[nn.Module]] = {}
+_LOV_SEED_NEXT_SLOT: list[int] = [1]
+
+
+def _is_fake_mode_active() -> bool:
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    cur = torch.utils._python_dispatch._get_current_dispatch_mode()
+    if isinstance(cur, FakeTensorMode):
+        return True
+    try:
+        from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
+
+        return any(isinstance(m, FakeTensorMode) for m in _get_current_dispatch_mode_stack())
+    except Exception:
+        return False
+
+
+@contextlib.contextmanager
+def _disable_sac_modes_only() -> Any:
+    """Temporarily suspend ONLY SAC `_CachingTorchDispatchMode`/`_CachedTorchDispatchMode` while keeping
+    `torch.autograd.graph.allow_mutation_on_saved_tensors()` (`_CloneArgBeforeMutateMode`) and all other
+    user `TorchDispatchMode`s active (`#1845-2a`)."""
+    if _SAC_CACHING_CLS is None and _SAC_CACHED_CLS is None:
+        yield
+        return
+    pd = torch.utils._python_dispatch
+    stack = pd._get_current_dispatch_mode_stack()
+    if not stack:
+        yield
+        return
+    sac_types = tuple(c for c in (_SAC_CACHING_CLS, _SAC_CACHED_CLS) if c is not None)
+    if not any(isinstance(m, sac_types) for m in stack):
+        yield
+        return
+    deepest = next(i for i, m in enumerate(stack) if isinstance(m, sac_types))
+    n_pop = len(stack) - deepest
+    popped: list[Any] = []
+    kept: list[Any] = []
+    for _ in range(n_pop):
+        popped.append(pd._pop_mode())
+    for m in reversed(popped):
+        if not isinstance(m, sac_types):
+            pd._push_mode(m)
+            kept.append(m)
+    try:
+        yield
+    finally:
+        for _ in range(len(kept)):
+            pd._pop_mode()
+        for m in reversed(popped):
+            pd._push_mode(m)
+
+
+@contextlib.contextmanager
+def _private_ro_ctx(*tensors: Any) -> Any:
+    """Bypass SAC dispatch modes + `inference_mode` for private non-grad scalar/seed metadata clones
+    while keeping `allow_mutation_on_saved_tensors()` active (`#1800-3b` / `#1845-2a`)."""
+    if (
+        torch.compiler.is_compiling()
+        or _is_fake_mode_active()
+        or any(isinstance(t, torch._subclasses.FakeTensor) for t in tensors)
+    ):
+        with torch.inference_mode(False):
+            yield
+        return
+    with _disable_sac_modes_only(), torch.inference_mode(False):
+        yield
+
+
+@contextlib.contextmanager
+def _no_sac_ctx(*tensors: Any) -> Any:
+    """Bypass SAC dispatch modes for internal scratch ops in eager `autograd.Function`s while keeping
+    `allow_mutation_on_saved_tensors()` active (`#1828-3a` / `#1845-2a`)."""
+    if (
+        torch.compiler.is_compiling()
+        or torch.utils._python_dispatch._get_current_dispatch_mode() is None
+        or _is_fake_mode_active()
+        or any(isinstance(t, torch._subclasses.FakeTensor) for t in tensors)
+    ):
+        yield
+        return
+    with _disable_sac_modes_only():
+        yield
+
+
+def _register_lov_seed_slot(mod: nn.Module) -> torch.Tensor:
+    sid = _LOV_SEED_NEXT_SLOT[0]
+    _LOV_SEED_NEXT_SLOT[0] = sid + 1
+    _LOV_SEED_SLOTS[sid] = weakref.ref(mod, lambda _r, _s=sid: _LOV_SEED_SLOTS.pop(_s, None))
+    with _private_ro_ctx():
+        sid_t = torch.tensor(sid, dtype=torch.int64, device="cpu")
+    object.__setattr__(mod, "_lov_seed_slot_id", sid)
+    object.__setattr__(mod, "_lov_seed_slot_t", sid_t)
+    return sid_t
+
+
+def _ensure_lov_seed_slot(mod: nn.Module) -> torch.Tensor:
+    t = mod.__dict__.get("_lov_seed_slot_t")
+    if torch.compiler.is_compiling() and isinstance(t, torch.Tensor):
+        return t
+    sid = mod.__dict__.get("_lov_seed_slot_id")
+    if isinstance(sid, int) and isinstance(t, torch.Tensor):
+        ref = _LOV_SEED_SLOTS.get(sid)
+        if ref is not None and ref() is mod:
+            return t
+    return _register_lov_seed_slot(mod)
+
+
+@torch.library.custom_op("gb300_gen7b::vos_q4_clone_ro_buf", mutates_args=())
+def _vos_q4_clone_ro_buf_op(buf: torch.Tensor) -> torch.Tensor:
+    def _mk() -> torch.Tensor:
+        with _private_ro_ctx(buf):
+            return buf.detach().clone()
+
+    out = _loss_ckpt_record_or_replay(
+        _mk,
+        sac_op_tag="vos_q4_clone_ro_buf",
+        sac_op=torch.ops.gb300_gen7b.vos_q4_clone_ro_buf.default,
+    )
+    if out.device == buf.device:
+        return out
+    with _private_ro_ctx(buf, out):
+        return out.to(device=buf.device)
+
+
+@_vos_q4_clone_ro_buf_op.register_fake
+def _vos_q4_clone_ro_buf_fake(buf: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(buf, memory_format=torch.preserve_format)
+
+
+def _vos_q4_clone_ro_buf_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+    return None
+
+
+def _vos_q4_clone_ro_buf_backward(ctx: Any, grad_output: torch.Tensor) -> torch.Tensor:
+    return grad_output
+
+
+_vos_q4_clone_ro_buf_op.register_autograd(
+    _vos_q4_clone_ro_buf_backward,
+    setup_context=_vos_q4_clone_ro_buf_setup_ctx,
+)
+
+
+@torch.library.custom_op("gb300_gen7b::vos_q4_advance_lov_seed", mutates_args=())
+def _vos_q4_advance_lov_seed_op(
+    x_ref: torch.Tensor, slot_id_t: torch.Tensor, delta: int, out_i32: bool
+) -> torch.Tensor:
+    dt = torch.int32 if out_i32 else torch.int64
+    if isinstance(x_ref, torch._subclasses.FakeTensor) or isinstance(slot_id_t, torch._subclasses.FakeTensor):
+        return torch.full((), int(delta), dtype=dt, device=x_ref.device)
+    ref = _LOV_SEED_SLOTS.get(int(slot_id_t.item()))
+    mod = ref() if ref is not None else None
+    if mod is None:
+        with _private_ro_ctx(x_ref):
+            return torch.full((), int(delta), dtype=dt, device=x_ref.device)
+
+    def _adv_op() -> torch.Tensor:
+        with _private_ro_ctx(x_ref):
+            buf = mod._buffers.get("_buf_lov_seed")
+            if not isinstance(buf, torch.Tensor):
+                return torch.full((), int(delta), dtype=dt, device=x_ref.device)
+            if buf.is_inference():
+                buf = buf.detach().clone()
+                mod._buffers["_buf_lov_seed"] = buf
+            if int(delta) != 0:
+                buf.detach().add_(int(delta))
+                if "_py_lov_seed" in mod.__dict__:
+                    mod._py_lov_seed = int(mod._py_lov_seed) + int(delta)
+            return buf.detach().to(device=x_ref.device, dtype=dt).clone()
+
+    out = _loss_ckpt_record_or_replay(
+        _adv_op,
+        sac_op_tag="vos_q4_advance_lov_seed",
+        sac_op=torch.ops.gb300_gen7b.vos_q4_advance_lov_seed.default,
+    )
+    if out.device == x_ref.device and out.dtype == dt:
+        return out
+    with _private_ro_ctx(x_ref, out):
+        return out.to(device=x_ref.device, dtype=dt)
+
+
+@_vos_q4_advance_lov_seed_op.register_fake
+def _vos_q4_advance_lov_seed_fake(
+    x_ref: torch.Tensor, slot_id_t: torch.Tensor, delta: int, out_i32: bool
+) -> torch.Tensor:
+    return torch.empty((), dtype=(torch.int32 if out_i32 else torch.int64), device=x_ref.device)
+
+
+@torch.library.custom_op("gb300_gen7b::vos_q4_snap_mod_buf", mutates_args=())
+def _vos_q4_snap_mod_buf_op(
+    x_ref: torch.Tensor, slot_id_t: torch.Tensor, buf_name: str, shape: list[int]
+) -> torch.Tensor:
+    if isinstance(x_ref, torch._subclasses.FakeTensor) or isinstance(slot_id_t, torch._subclasses.FakeTensor):
+        return torch.zeros(shape, dtype=torch.float32, device=x_ref.device)
+    ref = _LOV_SEED_SLOTS.get(int(slot_id_t.item()))
+    mod = ref() if ref is not None else None
+    if mod is None:
+        with _private_ro_ctx(x_ref):
+            return torch.zeros(shape, dtype=torch.float32, device=x_ref.device)
+    buf = mod._buffers.get(buf_name)
+    if not isinstance(buf, torch.Tensor):
+        with _private_ro_ctx(x_ref):
+            return torch.zeros(shape, dtype=torch.float32, device=x_ref.device)
+
+    def _mk() -> torch.Tensor:
+        with _private_ro_ctx(x_ref, buf):
+            return buf.detach().to(device=x_ref.device, dtype=torch.float32).clone(
+                memory_format=torch.contiguous_format
+            )
+
+    out = _loss_ckpt_record_or_replay(
+        _mk,
+        sac_op_tag="vos_q4_snap_mod_buf",
+        sac_op=torch.ops.gb300_gen7b.vos_q4_snap_mod_buf.default,
+    )
+    if out.device == x_ref.device:
+        return out
+    with _private_ro_ctx(x_ref, out):
+        return out.to(device=x_ref.device)
+
+
+@_vos_q4_snap_mod_buf_op.register_fake
+def _vos_q4_snap_mod_buf_fake(
+    x_ref: torch.Tensor, slot_id_t: torch.Tensor, buf_name: str, shape: list[int]
+) -> torch.Tensor:
+    return torch.empty(shape, dtype=torch.float32, device=x_ref.device)
+
+
+def _vos_q4_snap_mod_buf_setup_ctx(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+    return None
+
+
+def _vos_q4_snap_mod_buf_backward(ctx: Any, grad_output: torch.Tensor) -> tuple[None, None, None, None]:
+    return (None, None, None, None)
+
+
+_vos_q4_snap_mod_buf_op.register_autograd(
+    _vos_q4_snap_mod_buf_backward,
+    setup_context=_vos_q4_snap_mod_buf_setup_ctx,
+)
+
+
+if _HAS_ORDERED_EFFECTS and _register_effectful_op is not None and _EffectType is not None:
+    _register_effectful_op(torch.ops.gb300_gen7b.vos_q4_clone_ro_buf.default, _EffectType.ORDERED)
+    _register_effectful_op(torch.ops.gb300_gen7b.vos_q4_advance_lov_seed.default, _EffectType.ORDERED)
+    _register_effectful_op(torch.ops.gb300_gen7b.vos_q4_snap_mod_buf.default, _EffectType.ORDERED)
+
+
+_LOSS_CKPT_IMPL_CODE = getattr(getattr(_torch_ckpt, "_checkpoint_impl", None), "__code__", None)
+_CKPT_FN_CLS = getattr(_torch_ckpt, "CheckpointFunction", None)
+_CKPT_FN_FWD_CODE = getattr(getattr(_CKPT_FN_CLS, "forward", None), "__code__", None)
+_CKPT_FN_BWD_CODE = getattr(getattr(_CKPT_FN_CLS, "backward", None), "__code__", None)
+_SAC_CACHING_CLS = getattr(_torch_ckpt, "_CachingTorchDispatchMode", None)
+_SAC_CACHED_CLS = getattr(_torch_ckpt, "_CachedTorchDispatchMode", None)
+_SAC_STORAGE_KEY_FN = getattr(_torch_ckpt, "_sac_storage_key", None)
+_LOSS_CKPT_TLS = threading.local()
+_CKPT_REPLAY_LOCKS: dict[int, threading.RLock] = {}
+_CKPT_LOCK_INIT = threading.Lock()
+
+
+def _get_ckpt_replay_lock(mod: Any) -> threading.RLock:
+    """Per-instance reentrant lock keyed by `id(mod)` (pickle/deepcopy/unhashable-safe) for concurrent CPU+CUDA recompute threads."""
+    mid = id(mod)
+    lk = _CKPT_REPLAY_LOCKS.get(mid)
+    if lk is not None:
+        return lk
+    with _CKPT_LOCK_INIT:
+        lk = _CKPT_REPLAY_LOCKS.get(mid)
+        if lk is None:
+            lk = threading.RLock()
+            _CKPT_REPLAY_LOCKS[mid] = lk
+            weakref.finalize(mod, _CKPT_REPLAY_LOCKS.pop, mid, None)
+        return lk
+
+
+def _extract_sac_storage_ids_from_ctx(root: Any) -> set[int]:
+    """Recursively extract `id(mode.storage)` for all SAC `_CachingTorchDispatchMode` / `_CachedTorchDispatchMode`
+    owned by a checkpoint's `forward_context` / `recompute_context` (`ExitStack`, `@contextmanager`, closures,
+    Python 3.13 `FrameLocalsProxy`, custom wrappers with `__dict__`/`__slots__`, `#1872-1a` / `#1873-1` / `#1920-2`)."""
+    out: set[int] = set()
+    if root is None or (_SAC_CACHING_CLS is None and _SAC_CACHED_CLS is None):
+        return out
+    from collections.abc import Mapping
+    import functools
+    import types
+
+    stack: list[Any] = [root]
+    seen: set[int] = set()
+    steps = 0
+    while stack and steps < 512:
+        obj = stack.pop()
+        if obj is None or isinstance(obj, (int, float, str, bytes, bool, torch.Tensor, nn.Module, type, types.ModuleType)):
+            continue
+        oid = id(obj)
+        if oid in seen:
+            continue
+        seen.add(oid)
+        steps += 1
+        if (
+            (_SAC_CACHING_CLS is not None and isinstance(obj, _SAC_CACHING_CLS))
+            or (_SAC_CACHED_CLS is not None and isinstance(obj, _SAC_CACHED_CLS))
+        ):
+            st = getattr(obj, "storage", None)
+            if st is not None:
+                out.add(id(st))
+            continue
+        if isinstance(obj, (tuple, list, set, frozenset)):
+            stack.extend(obj)
+            continue
+        if isinstance(obj, Mapping):
+            try:
+                stack.extend(obj.values())
+            except Exception:
+                pass
+            continue
+        if isinstance(obj, types.GeneratorType):
+            gf2 = obj.gi_frame
+            if gf2 is not None:
+                stack.append(gf2.f_locals)
+            continue
+        if isinstance(obj, types.FunctionType):
+            clos = obj.__closure__
+            if clos:
+                for cell in clos:
+                    try:
+                        stack.append(cell.cell_contents)
+                    except ValueError:
+                        pass
+            continue
+        if isinstance(obj, types.MethodType):
+            stack.append(obj.__self__)
+            continue
+        if isinstance(obj, functools.partial):
+            stack.append(obj.func)
+            stack.extend(obj.args)
+            if obj.keywords:
+                stack.extend(obj.keywords.values())
+            continue
+        # Handle `collections.deque` (e.g. `ExitStack._exit_callbacks`) and arbitrary non-str iterables safely
+        if type(obj).__name__ == "deque":
+            try:
+                stack.extend(obj)
+            except Exception:
+                pass
+            continue
+        try:
+            d = object.__getattribute__(obj, "__dict__")
+        except AttributeError:
+            d = None
+        if isinstance(d, dict):
+            stack.extend(d.values())
+        for cls in type(obj).__mro__:
+            slots = getattr(cls, "__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for sn in slots:
+                if sn in ("__dict__", "__weakref__"):
+                    continue
+                try:
+                    stack.append(object.__getattribute__(obj, sn))
+                except AttributeError:
+                    pass
+    return out
+
+
+def _group_nested_sac_runs(entries: list[tuple[int, Any, int]]) -> list[list[tuple[int, Any, int]]]:
+    """Group contiguous dispatch-mode frames (`same sac_key` & distinct `storage_id`s) belonging to a single op call.
+    Within each run `[M_outer, ..., M_inner]`, `run[-1]` is the innermost-entered SAC mode (`owner`) and `run[:-1]`
+    are outer SAC modes shadowed by it; runs are ordered innermost op call -> outermost op call (`#1860-2b`/`#1872-1b,1c`)."""
+    runs: list[list[tuple[int, Any, int]]] = []
+    cur: list[tuple[int, Any, int]] = []
+    seen_st: set[int] = set()
+    for ent in entries:
+        st_id, skey, _ = ent
+        if cur and (skey != cur[-1][1] or st_id in seen_st):
+            runs.append(cur)
+            cur = []
+            seen_st.clear()
+        cur.append(ent)
+        seen_st.add(st_id)
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def _collapse_nested_sac_runs(entries: list[tuple[int, Any, int]]) -> list[tuple[int, Any, int]]:
+    """Collapse each dispatch-mode run to its innermost-entered owner mode (`run[-1]`)."""
+    return [run[-1] for run in _group_nested_sac_runs(entries)]
+
+
+def _loss_ckpt_inspect_sac_by_frame(
+    expected_func: Any = None,
+) -> dict[int, tuple[list[tuple[int, Any, int]], list[tuple[int, Any, int]], list[tuple[int, Any, int]], list[tuple[int, Any, int]]]]:
+    """Walk the live call stack once (`innermost -> outermost`), extracting each `_CheckpointFrame`'s owned SAC
+    storage IDs from `forward_context` / `recompute_context` (caching `frame._gb300_sac_st_ids`) and attaching each
+    active SAC `_CachingTorchDispatchMode` / `_CachedTorchDispatchMode` dispatch frame strictly to the checkpoint
+    frame that owns it (never misattributing an outer SAC mode to an inner plain `checkpoint`, `#1872-1a` / `#1873-1`)."""
+    if (_SAC_CACHING_CLS is None and _SAC_CACHED_CLS is None) or torch.compiler.is_compiling():
+        return {}
+    # Collect active SAC dispatch entries (tagged with `enc_ckpt_idx = len(ckpt_frames)` at stack visit time),
+    # checkpoint frames, and per-bracket user Python frames in one pass (innermost -> outermost).
+    sac_events: list[tuple[int, bool, bool, tuple[int, Any, int]]] = []  # (enc_ckpt_idx, is_direct, is_caching, (st_id, sac_key, idx))
+    ckpt_frames: list[tuple[int, set[int]]] = []  # (fid, owned_sids)
+    bracket_frames: dict[int, list[Any]] = {}
+    seen_fids: set[int] = set()
+    f = sys._getframe(1)
+    while f is not None:
+        c = f.f_code
+        s = f.f_locals.get("self")
+        if _SAC_CACHING_CLS is not None and isinstance(s, _SAC_CACHING_CLS):
+            func = f.f_locals.get("func")
+            if func is not None:
+                sac_key = _SAC_STORAGE_KEY_FN(func, f.f_locals.get("args", ())) if callable(_SAC_STORAGE_KEY_FN) else func
+                # `_CachingTorchDispatchMode.__torch_dispatch__` calls `func(*args)` BEFORE incrementing `func_counter[key]`.
+                idx = int(s.func_counter.get(sac_key, 0))
+                sac_events.append((len(ckpt_frames), bool(expected_func is not None and func is expected_func), True, (id(s.storage), sac_key, idx)))
+        elif _SAC_CACHED_CLS is not None and isinstance(s, _SAC_CACHED_CLS):
+            func = f.f_locals.get("func")
+            if func is not None:
+                sac_key = _SAC_STORAGE_KEY_FN(func, f.f_locals.get("args", ())) if callable(_SAC_STORAGE_KEY_FN) else func
+                # `_CachedTorchDispatchMode.__torch_dispatch__` increments `func_counter[key]` BEFORE calling `func(*args)`.
+                idx = int(s.func_counter.get(sac_key, 1)) - 1
+                sac_events.append((len(ckpt_frames), bool(expected_func is not None and func is expected_func), False, (id(s.storage), sac_key, idx)))
+        else:
+            ckpt_obj: Any = None
+            owned_sids: set[int] | None = None
+            if _LOSS_CKPT_IMPL_CODE is not None and c is _LOSS_CKPT_IMPL_CODE:
+                gen = f.f_locals.get("gen")
+                gf = getattr(gen, "gi_frame", None)
+                ckpt_obj = gf.f_locals.get("new_frame") if gf is not None else None
+                if ckpt_obj is not None:
+                    cached_sids = getattr(ckpt_obj, "_gb300_sac_st_ids", None)
+                    if isinstance(cached_sids, set):
+                        owned_sids = cached_sids
+                    else:
+                        owned_sids = _extract_sac_storage_ids_from_ctx(gf.f_locals.get("forward_context")) | _extract_sac_storage_ids_from_ctx(
+                            gf.f_locals.get("recompute_context")
+                        )
+                        try:
+                            setattr(ckpt_obj, "_gb300_sac_st_ids", owned_sids)
+                        except Exception:
+                            pass
+            elif c.co_name == "unpack_hook" and "checkpoint.py" in c.co_filename:
+                cand = f.f_locals.get("frame")
+                if cand is not None and type(cand).__name__ == "_CheckpointFrame":
+                    ckpt_obj = cand
+                    cached_sids = getattr(ckpt_obj, "_gb300_sac_st_ids", None)
+                    if isinstance(cached_sids, set) and cached_sids:
+                        owned_sids = cached_sids
+                    else:
+                        owned_sids = _extract_sac_storage_ids_from_ctx(getattr(ckpt_obj, "recompute_fn", None))
+                        try:
+                            setattr(ckpt_obj, "_gb300_sac_st_ids", owned_sids)
+                        except Exception:
+                            pass
+            elif _CKPT_FN_FWD_CODE is not None and c is _CKPT_FN_FWD_CODE:
+                ckpt_obj = f.f_locals.get("ctx")
+                owned_sids = set()
+            elif (
+                _CKPT_FN_BWD_CODE is not None
+                and c is _CKPT_FN_BWD_CODE
+                and ("outputs" not in f.f_locals)
+                and ("outputs_with_grad" not in f.f_locals)
+            ):
+                ckpt_obj = f.f_locals.get("ctx")
+                owned_sids = set()
+            if ckpt_obj is not None and id(ckpt_obj) not in seen_fids:
+                fid = id(ckpt_obj)
+                seen_fids.add(fid)
+                ckpt_frames.append((fid, owned_sids if owned_sids is not None else set()))
+            elif ckpt_obj is None:
+                fn_c = c.co_filename
+                if (
+                    fn_c != __file__
+                    and "torch/utils/checkpoint.py" not in fn_c
+                    and "torch/_ops.py" not in fn_c
+                    and "torch/_library/" not in fn_c
+                    and "torch/_compile.py" not in fn_c
+                    and "torch/_dynamo/" not in fn_c
+                ):
+                    bracket_frames.setdefault(len(ckpt_frames), []).append(f)
+        f = f.f_back
+
+    if not sac_events or not ckpt_frames:
+        return {}
+
+    # Map each `st_id` owned by a checkpoint `context_fn` to its owning checkpoint frame.
+    # For any unowned in-body `with sac_mode:` (`st_id not in sid_to_fid`), resolve which checkpoint bracket
+    # holds `st_id` (`#1920-2`) and attach strictly to that owning frame — NEVER leaking a child checkpoint's
+    # manual `M_in` into an outer ancestor checkpoint frame (`#1920-1`), while preserving single-frame `#1872-1c`!
+    sid_to_fid: dict[int, int] = {}
+    for fid, sids in ckpt_frames:
+        for sid in sids:
+            if sid not in sid_to_fid:
+                sid_to_fid[sid] = fid
+
+    bracket_sids_cache: dict[int, set[int]] = {}
+
+    def _bracket_sids(bidx: int) -> set[int]:
+        cached_b = bracket_sids_cache.get(bidx)
+        if cached_b is not None:
+            return cached_b
+        import types
+
+        sids_b: set[int] = set()
+        for pyf in bracket_frames.get(bidx, ()):
+            sids_b |= _extract_sac_storage_ids_from_ctx(pyf.f_locals)
+            fg = pyf.f_globals
+            if isinstance(fg, dict):
+                ref_g = [
+                    fg[nm]
+                    for nm in pyf.f_code.co_names
+                    if nm in fg and not isinstance(fg[nm], (types.ModuleType, type))
+                ]
+                if ref_g:
+                    sids_b |= _extract_sac_storage_ids_from_ctx(ref_g)
+        bracket_sids_cache[bidx] = sids_b
+        return sids_b
+
+    resolved_unowned: dict[tuple[int, int], int | None] = {}
+
+    def _resolve_unowned_fid(st_id: int, enc_idx: int) -> int | None:
+        rkey = (st_id, enc_idx)
+        if rkey in resolved_unowned:
+            return resolved_unowned[rkey]
+        n_ck = len(ckpt_frames)
+        # Scan innermost -> outermost brackets: `enc_idx .. n_ck - 1` belong to `ckpt_frames[k]`;
+        # bracket `n_ck` is OUTSIDE all checkpoints (an external `with sac:` not owned by any checkpoint).
+        found_fid: int | None = None
+        matched_any = False
+        for k in range(enc_idx, n_ck + 1):
+            if st_id in _bracket_sids(k):
+                matched_any = True
+                found_fid = ckpt_frames[k][0] if k < n_ck else None
+                break
+        if not matched_any:
+            found_fid = ckpt_frames[enc_idx][0]
+        resolved_unowned[rkey] = found_fid
+        return found_fid
+
+    by_frame: dict[
+        int,
+        tuple[list[tuple[int, Any, int]], list[tuple[int, Any, int]], list[tuple[int, Any, int]], list[tuple[int, Any, int]]],
+    ] = {}
+    for enc_idx, is_direct, is_caching, ent in sac_events:
+        if enc_idx >= len(ckpt_frames):
+            continue
+        st_id = ent[0]
+        if st_id in sid_to_fid:
+            tgt_fid: int | None = sid_to_fid[st_id]
+        else:
+            tgt_fid = _resolve_unowned_fid(st_id, enc_idx)
+        if tgt_fid is None:
+            continue
+        bucket = by_frame.get(tgt_fid)
+        if bucket is None:
+            bucket = ([], [], [], [])
+            by_frame[tgt_fid] = bucket
+        if is_direct:
+            (bucket[0] if is_caching else bucket[1]).append(ent)
+        else:
+            (bucket[2] if is_caching else bucket[3]).append(ent)
+    return by_frame
+
+
+def _loss_ckpt_active_sac_modes(
+    expected_func: Any = None,
+) -> tuple[
+    list[tuple[int, Any, int]],
+    list[tuple[int, Any, int]],
+    list[tuple[int, Any, int]],
+    list[tuple[int, Any, int]],
+]:
+    """Compatibility helper returning flattened `(direct_caching, direct_cached, enclosing_caching, enclosing_cached)`."""
+    by_frame = _loss_ckpt_inspect_sac_by_frame(expected_func)
+    dc1: list[tuple[int, Any, int]] = []
+    dc2: list[tuple[int, Any, int]] = []
+    ec1: list[tuple[int, Any, int]] = []
+    ec2: list[tuple[int, Any, int]] = []
+    for a, b, c, d in by_frame.values():
+        dc1.extend(a)
+        dc2.extend(b)
+        ec1.extend(c)
+        ec2.extend(d)
+    return dc1, dc2, ec1, ec2
+
+
+def _loss_ckpt_active_stack_with_inv() -> list[tuple[Any, bool, int]]:
+    """Return outermost-to-innermost `[(frame_or_ctx, is_recomputing, py_frame_id), ...]` across nested `checkpoint(use_reentrant=False/True)`."""
+    if torch.compiler.is_compiling() or torch.is_inference_mode_enabled():
+        return []
+    top_fn = getattr(getattr(torch._C, "_autograd", None), "_top_saved_tensors_default_hooks", None)
+    has_saved_hook = callable(top_fn) and (top_fn(False) is not None)
+    if (not has_saved_hook) and (_CKPT_FN_CLS is None):
+        return []
+    inner_to_outer: list[tuple[Any, bool, int]] = []
+    seen_ids: set[int] = set()
+    f = sys._getframe(1)
+    while f is not None:
+        c = f.f_code
+        if has_saved_hook:
+            if _LOSS_CKPT_IMPL_CODE is not None and c is _LOSS_CKPT_IMPL_CODE:
+                gen = f.f_locals.get("gen")
+                gf = getattr(gen, "gi_frame", None)
+                nf = gf.f_locals.get("new_frame") if gf is not None else None
+                if nf is not None and id(nf) not in seen_ids:
+                    seen_ids.add(id(nf))
+                    inner_to_outer.append((nf, False, id(f)))
+            elif c.co_name == "unpack_hook" and "checkpoint.py" in c.co_filename:
+                fr = f.f_locals.get("frame")
+                if fr is not None and type(fr).__name__ == "_CheckpointFrame" and id(fr) not in seen_ids:
+                    seen_ids.add(id(fr))
+                    inner_to_outer.append((fr, True, id(f)))
+        if _CKPT_FN_FWD_CODE is not None and c is _CKPT_FN_FWD_CODE:
+            ctx = f.f_locals.get("ctx")
+            if ctx is not None and id(ctx) not in seen_ids:
+                seen_ids.add(id(ctx))
+                inner_to_outer.append((ctx, False, id(f)))
+        elif (
+            _CKPT_FN_BWD_CODE is not None
+            and c is _CKPT_FN_BWD_CODE
+            and ("outputs" not in f.f_locals)
+            and ("outputs_with_grad" not in f.f_locals)
+        ):
+            ctx = f.f_locals.get("ctx")
+            if ctx is not None and id(ctx) not in seen_ids:
+                seen_ids.add(id(ctx))
+                inner_to_outer.append((ctx, True, id(f)))
+        f = f.f_back
+    inner_to_outer.reverse()
+    return inner_to_outer
+
+
+def _loss_ckpt_active_stack() -> list[tuple[Any, bool]]:
+    """Return outermost-to-innermost `[(frame_or_ctx, is_recomputing), ...]` across nested `checkpoint(use_reentrant=False/True)` (`#1700-4a`)."""
+    return [(fr, is_rec) for fr, is_rec, _ in _loss_ckpt_active_stack_with_inv()]
+
+
+def _loss_ckpt_active_frame() -> tuple[Any | None, bool]:
+    stack = _loss_ckpt_active_stack()
+    return stack[-1] if stack else (None, False)
+
+
+def _loss_ckpt_record_or_replay_ex(
+    make_val: Any,
+    *,
+    frame_info: tuple[Any | None, bool] | None = None,
+    stack_info: list[Any] | None = None,
+    sac_op_tag: Any = None,
+    sac_op: Any = None,
+) -> tuple[Any, bool]:
+    """Replay from the INNERMOST recomputing frame (thread- & invocation-isolated cursor) and record onto EVERY active Pass-1 frame
+    strictly inside `src_recomp` (`#1669-7` / `#1700-4a` / `#1800-2`), using exact SAC `(storage_id, sac_key, sac_idx, tag)` keys ONLY for custom ops (`#1831-1`)."""
+    if stack_info is None:
+        stack_inv = _loss_ckpt_active_stack_with_inv()
+    elif stack_info and len(stack_info[0]) == 3:
+        stack_inv = stack_info
+    else:
+        live_inv = {id(fr): inv for fr, _, inv in _loss_ckpt_active_stack_with_inv()}
+        stack_inv = [(fr, bool(is_rec), live_inv.get(id(fr), 0)) for fr, is_rec in stack_info]
+    if not stack_inv and frame_info is not None and frame_info[0] is not None:
+        stack_inv = [(frame_info[0], bool(frame_info[1]), 0)]
+    if not stack_inv:
+        return make_val(), False
+
+    sac_by_frame = _loss_ckpt_inspect_sac_by_frame(sac_op)
+
+    src_recomp: Any | None = None
+    src_inv: int = 0
+    src_idx: int = -1
+    for idx_s in range(len(stack_inv) - 1, -1, -1):
+        fr, is_rec, inv_id = stack_inv[idx_s]
+        if is_rec:
+            src_recomp = fr
+            src_inv = inv_id
+            src_idx = idx_s
+            break
+
+    def _resolve_sac_runs_key(
+        runs: list[list[tuple[int, Any, int]]],
+        shadow_map: dict[tuple[int, Any], set[int]],
+    ) -> tuple[tuple[int, Any, int], ...]:
+        """Convert grouped dispatch-mode runs `[M_outer, ..., M_inner]` into exact unshadowed owner keys
+        `(owner_st_id, sac_key, raw_idx - shadowed_count)` while recording outer shadowed invocations (`#1872-1b/1c`)."""
+        key_parts: list[tuple[int, Any, int]] = []
+        for run in runs:
+            owner = run[-1]
+            for sh in run[:-1]:
+                sk_sh = (sh[0], sh[1])
+                sset = shadow_map.get(sk_sh)
+                if sset is None:
+                    sset = set()
+                    shadow_map[sk_sh] = sset
+                sset.add(sh[2])
+            sh_before = shadow_map.get((owner[0], owner[1]))
+            eff_idx = owner[2] - (len(sh_before) if sh_before is not None else 0)
+            key_parts.append((owner[0], owner[1], eff_idx))
+        return tuple(key_parts)
+
+    tid_fn = getattr(torch._C, "_current_graph_task_id", None)
+    tid = int(tid_fn()) if callable(tid_fn) else -1
+
+    was_replayed = False
+    if src_recomp is not None:
+        _, src_dir_cached, _, src_enc_cached = sac_by_frame.get(id(src_recomp), ([], [], [], []))
+        tls_sh = getattr(_LOSS_CKPT_TLS, "sac_shadowed", None)
+        if tls_sh is None:
+            tls_sh = {}
+            _LOSS_CKPT_TLS.sac_shadowed = tls_sh
+        sh_state_key = id(src_recomp)
+        sh_rec = tls_sh.get(sh_state_key)
+        if sh_rec is None or sh_rec[0] != tid or sh_rec[1] != src_inv:
+            sh_rec = [tid, src_inv, {}]
+            tls_sh[sh_state_key] = sh_rec
+        p2_shadow_map: dict[tuple[int, Any], set[int]] = sh_rec[2]
+
+        tls_lag = getattr(_LOSS_CKPT_TLS, "sac_lag", None)
+        if tls_lag is None:
+            tls_lag = {}
+            _LOSS_CKPT_TLS.sac_lag = tls_lag
+
+        def _get_lag_rec(ns_key: Any) -> list[Any]:
+            lk = (id(src_recomp), ns_key)
+            rec = tls_lag.get(lk)
+            if rec is None or rec[0] != tid or rec[1] != src_inv:
+                rec = [tid, src_inv, 0, None, -1]  # [tid, src_inv, lag, last_raw_eff_idx, last_p1_idx]
+                tls_lag[lk] = rec
+            return rec
+
+        sac_matched = False
+        if src_dir_cached:
+            dir_runs = _group_nested_sac_runs(src_dir_cached)
+            dir_key = _resolve_sac_runs_key(dir_runs, p2_shadow_map)
+            sac_map = getattr(src_recomp, "_gb300_loss_ckpt_sac", None)
+            if isinstance(sac_map, dict):
+                d_st, d_sk, d_eff = dir_key[0]
+                lag_rec = _get_lag_rec(("dir", d_st, d_sk, sac_op_tag))
+                lag, last_raw, last_p1 = lag_rec[2], lag_rec[3], lag_rec[4]
+                chosen_idx: int | None = None
+                if last_raw is not None and d_eff == last_raw:
+                    if (d_st, d_sk, last_p1, sac_op_tag) in sac_map:
+                        chosen_idx = last_p1
+                else:
+                    cand_idx = d_eff + lag
+                    if cand_idx > last_p1 and (d_st, d_sk, cand_idx, sac_op_tag) in sac_map:
+                        chosen_idx = cand_idx
+                    else:
+                        # Monotonic lag alignment when a Pass-1 inner `MUST_SAVE` no-op (`do_rec=False`) bumped
+                        # the outer SAC counter without calling `_loss_ckpt_record_or_replay_ex` (`#1897-1`).
+                        min_gt = max(cand_idx, last_p1)
+                        best_k: int | None = None
+                        for mk in sac_map.keys():
+                            if (
+                                isinstance(mk, tuple)
+                                and len(mk) == 4
+                                and mk[0] == d_st
+                                and mk[1] == d_sk
+                                and mk[3] == sac_op_tag
+                                and isinstance(mk[2], int)
+                                and mk[2] > min_gt
+                            ):
+                                if best_k is None or mk[2] < best_k:
+                                    best_k = mk[2]
+                        if best_k is not None:
+                            chosen_idx = best_k
+                            lag_rec[2] = best_k - d_eff
+                if chosen_idx is not None:
+                    lag_rec[3] = d_eff
+                    lag_rec[4] = chosen_idx
+                    val = sac_map[(d_st, d_sk, chosen_idx, sac_op_tag)]
+                    was_replayed = True
+                    sac_matched = True
+        if sac_matched:
+            if src_enc_cached:
+                _resolve_sac_runs_key(_group_nested_sac_runs(src_enc_cached), p2_shadow_map)
+        else:
+            fifo_map = getattr(src_recomp, "_gb300_loss_ckpt_fifo_by_op", None)
+            fifo = None
+            fifo_key: Any = sac_op_tag
+            if isinstance(fifo_map, dict):
+                if src_enc_cached and not src_dir_cached:
+                    enc_runs = _group_nested_sac_runs(src_enc_cached)
+                    enc_path_key = _resolve_sac_runs_key(enc_runs, p2_shadow_map)
+                    # Apply any active per-component monotonic lag (`#1897-1` for enclosing SAC ops too).
+                    shifted_parts: list[tuple[int, Any, int]] = []
+                    enc_lag_recs: list[tuple[list[Any], int]] = []
+                    for st_e, sk_e, eff_e in enc_path_key:
+                        erec = _get_lag_rec(("enc", st_e, sk_e, sac_op_tag))
+                        enc_lag_recs.append((erec, eff_e))
+                        if erec[3] is not None and eff_e == erec[3] and erec[4] >= 0:
+                            shifted_parts.append((st_e, sk_e, erec[4]))
+                        else:
+                            shifted_parts.append((st_e, sk_e, eff_e + erec[2]))
+                    shifted_path = tuple(shifted_parts)
+                    ek = (sac_op_tag, shifted_path)
+                    if ek in fifo_map:
+                        fifo = fifo_map[ek]
+                        fifo_key = ek
+                        for (erec, eff_e), (_, _, aligned_i) in zip(enc_lag_recs, shifted_path):
+                            erec[3] = eff_e
+                            erec[4] = aligned_i
+                    else:
+                        # Search for lexicographically smallest matching Pass-1 enclosing path strictly >= shifted_path
+                        # and monotonic wrt `last_p1` on any component whose raw `eff_e` advanced.
+                        best_path: tuple[tuple[int, Any, int], ...] | None = None
+                        n_comp = len(enc_path_key)
+                        for fk in fifo_map.keys():
+                            if (
+                                isinstance(fk, tuple)
+                                and len(fk) == 2
+                                and fk[0] == sac_op_tag
+                                and isinstance(fk[1], tuple)
+                                and len(fk[1]) == n_comp
+                            ):
+                                cand_p = fk[1]
+                                ok_p = True
+                                for idx_c in range(n_comp):
+                                    c_st, c_sk, c_i = cand_p[idx_c]
+                                    s_st, s_sk, s_i = shifted_path[idx_c]
+                                    erec_c, eff_c = enc_lag_recs[idx_c]
+                                    if c_st != s_st or c_sk != s_sk or not isinstance(c_i, int):
+                                        ok_p = False
+                                        break
+                                    if erec_c[3] is not None and eff_c == erec_c[3]:
+                                        if c_i != erec_c[4]:
+                                            ok_p = False
+                                            break
+                                    else:
+                                        min_allowed = max(s_i, erec_c[4] + 1)
+                                        if c_i < min_allowed:
+                                            ok_p = False
+                                            break
+                                if ok_p and (best_path is None or tuple(x[2] for x in cand_p) < tuple(x[2] for x in best_path)):
+                                    best_path = cand_p
+                        if best_path is not None:
+                            ek_b = (sac_op_tag, best_path)
+                            fifo = fifo_map[ek_b]
+                            fifo_key = ek_b
+                            for (erec, eff_e), (_, _, aligned_i) in zip(enc_lag_recs, best_path):
+                                erec[2] = aligned_i - eff_e
+                                erec[3] = eff_e
+                                erec[4] = aligned_i
+                elif not src_dir_cached:
+                    fifo = fifo_map.get(sac_op_tag)
+                    fifo_key = sac_op_tag
+            if fifo:
+                tls_cur = getattr(_LOSS_CKPT_TLS, "cursors", None)
+                if tls_cur is None:
+                    tls_cur = {}
+                    _LOSS_CKPT_TLS.cursors = tls_cur
+                ckey = (id(src_recomp), fifo_key)
+                cur = tls_cur.get(ckey)
+                if cur is None or cur[0] != tid or cur[1] != src_inv:
+                    cur = [tid, src_inv, 0]
+                    tls_cur[ckey] = cur
+                idx = cur[2]
+                if idx >= len(fifo):
+                    idx = 0
+                cur[2] = idx + 1
+                val = fifo[idx]
+                was_replayed = True
+            else:
+                val = make_val()
+    else:
+        val = make_val()
+
+    # Record ONLY into Pass-1 frames strictly INSIDE `src_recomp` (never polluting forward-mode ancestors, `#1800-2`!).
+    for fr, is_rec, _ in stack_inv[src_idx + 1:]:
+        if not is_rec:
+            fr_dir_caching, _, fr_enc_caching, _ = sac_by_frame.get(id(fr), ([], [], [], []))
+            p1_shadow_map = getattr(fr, "_gb300_loss_ckpt_sac_shadowed", None)
+            if not isinstance(p1_shadow_map, dict):
+                p1_shadow_map = {}
+                setattr(fr, "_gb300_loss_ckpt_sac_shadowed", p1_shadow_map)
+            dst_map = getattr(fr, "_gb300_loss_ckpt_fifo_by_op", None)
+            if not isinstance(dst_map, dict):
+                dst_map = {}
+                setattr(fr, "_gb300_loss_ckpt_fifo_by_op", dst_map)
+            if fr_dir_caching:
+                # Direct SAC op owned by `fr`: record ONLY in `sac_map` (and advance enclosing shadow map if any) so
+                # a `MUST_SAVE` direct op NEVER pollutes plain `dst_map[sac_op_tag]` or enclosing FIFOs (`#1896-1a`).
+                dir_runs_p1 = _group_nested_sac_runs(fr_dir_caching)
+                dir_key_p1 = _resolve_sac_runs_key(dir_runs_p1, p1_shadow_map)
+                if fr_enc_caching:
+                    _resolve_sac_runs_key(_group_nested_sac_runs(fr_enc_caching), p1_shadow_map)
+                sac_map = getattr(fr, "_gb300_loss_ckpt_sac", None)
+                if not isinstance(sac_map, dict):
+                    sac_map = {}
+                    setattr(fr, "_gb300_loss_ckpt_sac", sac_map)
+                sac_map[(dir_key_p1[0][0], dir_key_p1[0][1], dir_key_p1[0][2], sac_op_tag)] = val
+            elif fr_enc_caching:
+                # Record STRICTLY under the exact enclosing call path (`#1851-2` / `#1872-1b,1c`) so neither
+                # un-enclosed `dst_map[sac_op_tag]` nor ancestor enclosing op FIFOs are polluted!
+                enc_runs_p1 = _group_nested_sac_runs(fr_enc_caching)
+                enc_path_p1 = _resolve_sac_runs_key(enc_runs_p1, p1_shadow_map)
+                ek_p1 = (sac_op_tag, enc_path_p1)
+                efifo = dst_map.get(ek_p1)
+                if efifo is None:
+                    efifo = []
+                    dst_map[ek_p1] = efifo
+                efifo.append(val)
+            else:
+                dst_fifo = dst_map.get(sac_op_tag)
+                if dst_fifo is None:
+                    dst_fifo = []
+                    dst_map[sac_op_tag] = dst_fifo
+                dst_fifo.append(val)
+    return val, was_replayed
+
+
+def _loss_ckpt_record_or_replay(make_val: Any, *, sac_op_tag: Any = None, sac_op: Any = None) -> Any:
+    val, _ = _loss_ckpt_record_or_replay_ex(make_val, sac_op_tag=sac_op_tag, sac_op=sac_op)
+    return val
+
+
+def _snap_ro_buf(buf: torch.Tensor) -> torch.Tensor:
+    """Snapshot a non-grad scalar/bank buffer per forward; `_EffectType.ORDERED` (`MUST_SAVE`) under `torch.compile`
+    (`#1700-4c`) AND nested-stack recorded/replayed across `checkpoint(use_reentrant=False/True)` (`#1669-7` / `#1700-4a` / `#1800-3b`)."""
+    if torch.compiler.is_compiling():
+        if not buf.requires_grad:
+            return _vos_q4_clone_ro_buf_op(buf)
+        return buf
+    stack = _loss_ckpt_active_stack_with_inv()
+    if not stack and not torch.is_grad_enabled():
+        return buf
+
+    def _mk() -> torch.Tensor:
+        with _private_ro_ctx(buf):
+            return buf.detach().clone()
+
+    out, _ = _loss_ckpt_record_or_replay_ex(_mk, stack_info=stack, sac_op_tag="snap_ro_buf")
+    if out.device == buf.device:
+        return out
+    with _private_ro_ctx(buf, out):
+        return out.to(device=buf.device)
+
+
+def _sanitize_vosloss_scalar_cache(criterion: Any) -> None:
+    """Evict `inference_mode()` tensors cached in upstream `VOSLoss._scalar_cache` (`#1700-3`)."""
+    if torch.compiler.is_compiling():
+        return
+    for c in _iter_criterion_chain(criterion):
+        sc = getattr(c, "__dict__", {}).get("_scalar_cache")
+        if isinstance(sc, dict) and sc:
+            for k in [ck for ck, cv in sc.items() if isinstance(cv, torch.Tensor) and cv.is_inference()]:
+                sc.pop(k, None)
+
+
 # ---------------------------------------------------------------------------
 # Public `torch.library.Library` `AutocastCUDA` Registration (0 private internals!)
 # ---------------------------------------------------------------------------
@@ -7491,6 +8480,9 @@ def _register_q4_autocast_passthrough(op_name: str, op_fn: Any) -> None:
     _Q4_AUTOCAST_LIB.impl(op_name, _autocast_impl, "AutocastCUDA")
 
 
+_register_q4_autocast_passthrough("vos_q4_clone_ro_buf", _vos_q4_clone_ro_buf_op)
+_register_q4_autocast_passthrough("vos_q4_advance_lov_seed", _vos_q4_advance_lov_seed_op)
+_register_q4_autocast_passthrough("vos_q4_snap_mod_buf", _vos_q4_snap_mod_buf_op)
 _register_q4_autocast_passthrough("vos_q4_downsample_aux", _vos_q4_downsample_aux_op)
 _register_q4_autocast_passthrough("vos_q4_pixel_core_fwd", _vos_q4_pixel_core_fwd_op)
 _register_q4_autocast_passthrough("vos_q4_pixel_core_bwd", _vos_q4_pixel_core_bwd_op)
@@ -7503,20 +8495,377 @@ _register_q4_autocast_passthrough("vos_q4_s4_unc_pass1_bwd", _vos_q4_s4_unc_pass
 # ---------------------------------------------------------------------------
 # Drop-In `VOSLossQ4` Module (100% `eda7b58` `VOSLoss` + `CompilableVOSLoss` Compatible!)
 # ---------------------------------------------------------------------------
-_W8_INDEX: dict[str, int] = {
-    "ohem_weight": 0,
-    "lovasz_weight": 1,
-    "tversky_weight": 2,
-    "boundary_tversky_weight": 3,
-    "empty_max_logit_weight": 4,
-    "joint_empty_weight": 5,
-    "distractor_loss_weight": 6,
-    "occ_weight": 7,
-}
-_S4_W2_INDEX: dict[str, int] = {
-    "pass1_aux_weight": 0,
-    "unc_weight": 1,
-}
+_W8_ORDER: tuple[str, ...] = (
+    "ohem_weight",
+    "lovasz_weight",
+    "tversky_weight",
+    "boundary_tversky_weight",
+    "empty_max_logit_weight",
+    "joint_empty_weight",
+    "distractor_loss_weight",
+    "occ_weight",
+)
+_W8_INDEX: dict[str, int] = {n: i for i, n in enumerate(_W8_ORDER)}
+_S4_W2_ORDER: tuple[str, ...] = ("pass1_aux_weight", "unc_weight")
+_S4_W2_INDEX: dict[str, int] = {n: i for i, n in enumerate(_S4_W2_ORDER)}
+_SCALAR_BANK_ORDER: tuple[str, ...] = (
+    _W8_ORDER
+    + _S4_W2_ORDER
+    + tuple(_n for _n in _VOS_Q4_SCALAR_FIELDS if _n not in _W8_INDEX and _n not in _S4_W2_INDEX)
+)
+_SCALAR_BANK_INDEX: dict[str, int] = {n: i for i, n in enumerate(_SCALAR_BANK_ORDER)}
+_SB_BCE_W = _SCALAR_BANK_INDEX["bce_weight"]
+_SB_FOCAL_W = _SCALAR_BANK_INDEX["focal_weight"]
+_SB_FOCAL_G = _SCALAR_BANK_INDEX["focal_gamma"]
+_SB_FOCAL_A = _SCALAR_BANK_INDEX["focal_alpha"]
+_SB_DICE_W = _SCALAR_BANK_INDEX["dice_weight"]
+_SB_BD_W = _SCALAR_BANK_INDEX["boundary_weight"]
+_SB_RECON_W = _SCALAR_BANK_INDEX["prompt_recon_weight"]
+_SB_AUX_W = _SCALAR_BANK_INDEX["aux_weight"]
+_SB_DICE_EPS = _SCALAR_BANK_INDEX["dice_eps"]
+_SB_OHEM_W = _SCALAR_BANK_INDEX["ohem_weight"]
+_SB_OHEM_TF = _SCALAR_BANK_INDEX["ohem_top_frac"]
+_SB_OHEM_PW = _SCALAR_BANK_INDEX["ohem_pos_weight"]
+_SB_OHEM_LS = _SCALAR_BANK_INDEX["ohem_label_smoothing"]
+_SB_TV_W = _SCALAR_BANK_INDEX["tversky_weight"]
+_SB_TV_A = _SCALAR_BANK_INDEX["tversky_alpha"]
+_SB_TV_B = _SCALAR_BANK_INDEX["tversky_beta"]
+_SB_CORR_W = _SCALAR_BANK_INDEX["corr_aux_weight"]
+_SB_EMP_W = _SCALAR_BANK_INDEX["empty_max_logit_weight"]
+_SB_EMP_M = _SCALAR_BANK_INDEX["empty_max_logit_margin"]
+_SB_SA_B = _SCALAR_BANK_INDEX["scale_area_beta"]
+_SB_SA_REF = _SCALAR_BANK_INDEX["scale_area_ref"]
+_SB_SA_MIN = _SCALAR_BANK_INDEX["scale_area_min"]
+_SB_SA_MAX = _SCALAR_BANK_INDEX["scale_area_max"]
+_SB_OCC_PW = _SCALAR_BANK_INDEX["occ_pos_weight"]
+_SB_OCC_FG = _SCALAR_BANK_INDEX["occ_focal_gamma"]
+_SB_PR_W = _SCALAR_BANK_INDEX["pointrend_weight"]
+_SB_DIST_M = _SCALAR_BANK_INDEX["distractor_margin"]
+_SB_DIST_G = _SCALAR_BANK_INDEX["distractor_gamma"]
+
+
+def _criterion_needs_pickle_fix(obj: Any, visiting: set[int] | None = None) -> bool:
+    """Cycle-safe check for whether `obj` or any reachable child has a Dynamo-compiled `_compiled_core` (`#1872-3a`)."""
+    if obj is None:
+        return False
+    d = getattr(obj, "__dict__", None)
+    if not isinstance(d, dict):
+        return False
+    oid = id(obj)
+    if visiting is None:
+        visiting = set()
+    if oid in visiting:
+        return False
+    visiting.add(oid)
+    if (
+        "_compiled_core" in d
+        and hasattr(d["_compiled_core"], "_torchdynamo_orig_callable")
+        and not isinstance(obj, VOSLossQ4)
+    ):
+        return True
+    inner_om = d.get("_orig_mod")
+    if inner_om is not None and _criterion_needs_pickle_fix(inner_om, visiting):
+        return True
+    mods = d.get("_modules", {})
+    if isinstance(mods, dict):
+        for mv in mods.values():
+            if mv is not None and _criterion_needs_pickle_fix(mv, visiting):
+                return True
+    return False
+
+
+def _make_criterion_pickle_safe(obj: Any, memo: dict[int, Any] | None = None) -> Any:
+    """Return a shallow-copied wrapper chain with any unpicklable `CompilableVOSLoss._compiled_core` bound-method wrapper
+    stripped (`_stripped_compiled_core=True`), preserving shared child identity, handling module cycles, and rebinding
+    eager `_compiled_core` onto `dup._core_forward` (`#1668-1` / `#1872-3a`)."""
+    if obj is None:
+        return None
+    d = getattr(obj, "__dict__", None)
+    if not isinstance(d, dict):
+        return obj
+    if memo is None:
+        memo = {}
+    oid = id(obj)
+    if oid in memo:
+        return memo[oid]
+    if not _criterion_needs_pickle_fix(obj):
+        memo[oid] = obj
+        return obj
+    has_bad_cc = (
+        "_compiled_core" in d
+        and hasattr(d["_compiled_core"], "_torchdynamo_orig_callable")
+        and not isinstance(obj, VOSLossQ4)
+    )
+    dup = copy.copy(obj)
+    memo[oid] = dup
+    dup_d = dict(d)
+    if has_bad_cc:
+        dup_d.pop("_compiled_core", None)
+        dup_d["_stripped_compiled_core"] = True
+    elif (
+        "_compiled_core" in dup_d
+        and getattr(dup_d["_compiled_core"], "__self__", None) is obj
+        and hasattr(dup, "_core_forward")
+    ):
+        dup_d["_compiled_core"] = dup._core_forward
+    inner_om = d.get("_orig_mod")
+    if inner_om is not None:
+        dup_d["_orig_mod"] = _make_criterion_pickle_safe(inner_om, memo)
+    mods = d.get("_modules", {})
+    if isinstance(mods, dict):
+        new_mods = dict(mods)
+        for mk, mv in mods.items():
+            if mv is not None:
+                new_mods[mk] = _make_criterion_pickle_safe(mv, memo)
+        dup_d["_modules"] = new_mods
+    dup.__dict__ = dup_d
+    return dup
+
+
+def _restore_stripped_compiled_core(obj: Any, seen: set[int] | None = None) -> None:
+    if obj is None:
+        return
+    oid = id(obj)
+    if seen is None:
+        seen = set()
+    if oid in seen:
+        return
+    seen.add(oid)
+    d = getattr(obj, "__dict__", None)
+    if not isinstance(d, dict):
+        return
+    if d.pop("_stripped_compiled_core", False) and hasattr(obj, "_core_forward"):
+        obj._compiled_core = torch.compile(
+            obj._core_forward,
+            mode=str(d.get("_compile_mode", "default")),
+            dynamic=bool(d.get("_compile_dynamic", False)),
+            fullgraph=bool(d.get("_compile_fullgraph", True)),
+        )
+    if d.get("_orig_mod") is not None:
+        _restore_stripped_compiled_core(d["_orig_mod"], seen)
+    mods = d.get("_modules")
+    if isinstance(mods, dict):
+        for mv in mods.values():
+            if mv is not None:
+                _restore_stripped_compiled_core(mv, seen)
+
+
+def _isolate_compilable_vos_loss(comp_mod: Any, *, mark_dp_isolated: bool = False) -> None:
+    """Fully isolate a copied/replicated upstream `CompilableVOSLoss` instance (`#1843-2a` / `#1846-1`):
+    copies `_py_scalars`, resets `_zero_{ignore,distractor}_cache`, detach-clones 1-element `_buffers`,
+    drops `_compiled_call_impl`, and rebinds `_compiled_core` onto `comp_mod._core_forward`."""
+    d = getattr(comp_mod, "__dict__", None)
+    if not isinstance(d, dict):
+        return
+    d.pop("_compiled_call_impl", None)
+    if isinstance(d.get("_py_scalars"), dict):
+        object.__setattr__(comp_mod, "_py_scalars", dict(d["_py_scalars"]))
+    if "_zero_ignore_cache" in d:
+        object.__setattr__(comp_mod, "_zero_ignore_cache", {})
+    if "_zero_distractor_cache" in d:
+        object.__setattr__(comp_mod, "_zero_distractor_cache", {})
+    rep_bufs = d.get("_buffers")
+    if isinstance(rep_bufs, dict):
+        new_bufs = dict(rep_bufs)
+        with _private_ro_ctx():
+            for bk, bv in list(new_bufs.items()):
+                if (
+                    isinstance(bv, torch.Tensor)
+                    and bv.numel() == 1
+                    and not bv.is_meta
+                    and not isinstance(bv, torch._subclasses.FakeTensor)
+                ):
+                    new_bufs[bk] = bv.detach().clone()
+        object.__setattr__(comp_mod, "_buffers", new_bufs)
+    if hasattr(comp_mod, "_core_forward"):
+        cur_cc = d.get("_compiled_core")
+        if cur_cc is not None and hasattr(cur_cc, "_torchdynamo_orig_callable"):
+            object.__setattr__(
+                comp_mod,
+                "_compiled_core",
+                torch.compile(
+                    comp_mod._core_forward,
+                    mode=str(d.get("_compile_mode", "default")),
+                    dynamic=bool(d.get("_compile_dynamic", False)),
+                    fullgraph=bool(d.get("_compile_fullgraph", True)),
+                ),
+            )
+        elif cur_cc is not None:
+            object.__setattr__(comp_mod, "_compiled_core", comp_mod._core_forward)
+    if mark_dp_isolated:
+        object.__setattr__(comp_mod, "_gb300_comp_dp_isolated", True)
+
+
+_OPTIMIZED_MODULE_HOOK_ATTRS: tuple[str, ...] = (
+    "_forward_hooks",
+    "_forward_pre_hooks",
+    "_backward_hooks",
+    "_backward_pre_hooks",
+    "_forward_hooks_with_kwargs",
+    "_forward_hooks_always_called",
+    "_forward_pre_hooks_with_kwargs",
+    "_state_dict_hooks",
+    "_state_dict_pre_hooks",
+    "_load_state_dict_pre_hooks",
+    "_load_state_dict_post_hooks",
+)
+
+
+def _clone_buffer_dict_storage_preserving(
+    bufs: dict[str, Any], *, inference_only: bool = False, owner_dict: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Detach-clone non-meta buffers in `bufs` (either all 1-element + shared-storage banks when `inference_only=False`,
+    or all `is_inference()` tensors + co-aliased views in `bufs` and optional `owner_dict` when `inference_only=True`)
+    while preserving view aliasing across tensors sharing an `untyped_storage()` (`#1872-3b,3c` / `#1873-3`)."""
+    new_bufs = dict(bufs)
+    # Group candidate tensors by underlying storage `(data_ptr, nbytes, device)` so bank views stay aliased!
+    groups: dict[tuple[int, int, str], list[tuple[str, torch.Tensor]]] = {}
+    all_by_st: dict[tuple[int, int, str], list[tuple[bool, str, torch.Tensor]]] = {}
+    for bk, bv in new_bufs.items():
+        if not isinstance(bv, torch.Tensor) or isinstance(bv, torch._subclasses.FakeTensor):
+            continue
+        if bv.is_meta:
+            if inference_only and bv.is_inference():
+                with torch.inference_mode(False):
+                    new_bufs[bk] = torch.empty_like(bv)
+            continue
+        st = bv.untyped_storage()
+        skey = (int(st.data_ptr()), int(st.nbytes()), str(bv.device))
+        all_by_st.setdefault(skey, []).append((True, bk, bv))
+        if inference_only:
+            if bv.is_inference():
+                groups.setdefault(skey, []).append((bk, bv))
+        else:
+            if bv.numel() == 1:
+                groups.setdefault(skey, []).append((bk, bv))
+    if isinstance(owner_dict, dict) and groups:
+        for ak, av in list(owner_dict.items()):
+            if ak == "_buffers" or not isinstance(av, torch.Tensor) or av.is_meta or isinstance(av, torch._subclasses.FakeTensor):
+                continue
+            st = av.untyped_storage()
+            skey = (int(st.data_ptr()), int(st.nbytes()), str(av.device))
+            if skey in groups:
+                all_by_st.setdefault(skey, []).append((False, ak, av))
+    if not groups:
+        return new_bufs
+    with _private_ro_ctx(), torch.no_grad():
+        for skey in groups:
+            members = all_by_st.get(skey, [(True, bk, bv) for bk, bv in groups[skey]])
+            if len(members) == 1:
+                is_buf, bk, bv = members[0]
+                cl = bv.detach().clone()
+                if is_buf:
+                    new_bufs[bk] = cl
+                elif isinstance(owner_dict, dict):
+                    owner_dict[bk] = cl
+            else:
+                # Clone the entire backing storage once as `uint8` and re-view every co-aliased buffer/attr on it.
+                rep_t = members[0][2]
+                orig_st = rep_t.untyped_storage()
+                nbytes = int(orig_st.nbytes())
+                if nbytes == 0:
+                    for is_buf, bk, bv in members:
+                        cl = bv.detach().clone()
+                        if is_buf:
+                            new_bufs[bk] = cl
+                        elif isinstance(owner_dict, dict):
+                            owner_dict[bk] = cl
+                else:
+                    src_u8 = torch.empty(0, dtype=torch.uint8, device=rep_t.device).set_(orig_st, 0, (nbytes,), (1,))
+                    dst_u8 = src_u8.clone()
+                    dst_st = dst_u8.untyped_storage()
+                    for is_buf, bk, bv in members:
+                        vw = torch.empty(0, dtype=bv.dtype, device=bv.device).set_(
+                            dst_st, bv.storage_offset(), bv.shape, bv.stride()
+                        )
+                        if bv.is_neg():
+                            vw = vw._neg_view()
+                        if bv.is_conj():
+                            vw = vw.conj()
+                        if is_buf:
+                            new_bufs[bk] = vw
+                        elif isinstance(owner_dict, dict):
+                            owner_dict[bk] = vw
+    return new_bufs
+
+
+def _clone_criterion_tree(
+    mod: nn.Module, *, for_dp: bool, memo: dict[int, nn.Module] | None = None
+) -> nn.Module:
+    """Recursively copy/replicate a wrapped criterion tree without clobbering custom `__copy__` `_buffers`/`_modules`
+    (`#1843-1`), dropping `_compiled_call_impl` (`#1845-4a`), rebinding `OptimizedModule` wrappers around cloned
+    `_orig_mod` while preserving hooks (`#1853-1c` / `#1872-3b`), isolating `_parameters` & scalar `_buffers`
+    (`#1872-3b` / `#1873-3`), and isolating `CompilableVOSLoss` (`#1846-1`)."""
+    if memo is None:
+        memo = {}
+    mid = id(mod)
+    if mid in memo:
+        return memo[mid]
+    if type(mod).__name__ == "OptimizedModule" and hasattr(mod, "_orig_mod") and hasattr(mod, "dynamo_ctx"):
+        inner_om0 = mod._orig_mod
+        cloned_om = _clone_criterion_tree(inner_om0, for_dp=for_dp, memo=memo) if isinstance(inner_om0, nn.Module) else inner_om0
+        rep = type(mod)(cloned_om, mod.dynamo_ctx)
+        for hk in _OPTIMIZED_MODULE_HOOK_ATTRS:
+            hv = mod.__dict__.get(hk)
+            if isinstance(hv, dict) and hv:
+                object.__setattr__(rep, hk, type(hv)(hv))
+        memo[mid] = rep
+        return rep
+    if for_dp and hasattr(mod, "_replicate_for_data_parallel"):
+        rep = mod._replicate_for_data_parallel()
+    else:
+        rep = copy.copy(mod)
+        if isinstance(getattr(mod, "_modules", None), dict) and rep._modules is mod._modules:
+            object.__setattr__(rep, "_modules", dict(mod._modules))
+        if isinstance(getattr(mod, "_parameters", None), dict) and rep._parameters is mod._parameters:
+            object.__setattr__(rep, "_parameters", dict(mod._parameters))
+        if isinstance(getattr(mod, "_buffers", None), dict) and rep._buffers is mod._buffers:
+            object.__setattr__(rep, "_buffers", _clone_buffer_dict_storage_preserving(mod._buffers, inference_only=False))
+    rep.__dict__.pop("_compiled_call_impl", None)
+    memo[mid] = rep
+    if type(mod).__name__ == "CompilableVOSLoss":
+        _isolate_compilable_vos_loss(rep, mark_dp_isolated=False)
+    mods = getattr(mod, "_modules", None)
+    rep_mods = getattr(rep, "_modules", None)
+    if isinstance(mods, dict) and isinstance(rep_mods, dict):
+        for k, ch in mods.items():
+            if isinstance(ch, nn.Module) and rep_mods.get(k) is ch:
+                rep_mods[k] = _clone_criterion_tree(ch, for_dp=for_dp, memo=memo)
+    inner_om = mod.__dict__.get("_orig_mod") if isinstance(getattr(mod, "__dict__", None), dict) else None
+    if isinstance(inner_om, nn.Module) and rep.__dict__.get("_orig_mod") is inner_om:
+        object.__setattr__(rep, "_orig_mod", _clone_criterion_tree(inner_om, for_dp=for_dp, memo=memo))
+    return rep
+
+
+def _mask_corr_aux_tree(obj: Any, w_buf: torch.Tensor) -> Any:
+    """Recursively mask floating-point `torch.Tensor` leaves inside `corr_aux_dict` (`dict` or `list`/`tuple`) with
+    `w_buf > 0`, leaving integer/bool leaves untouched and keeping predicates on each leaf's device (`#1853-1a`/`#1872-2c`)."""
+    if isinstance(obj, torch.Tensor):
+        if not obj.is_floating_point():
+            return obj
+        cond = w_buf > 0.0
+        if cond.device != obj.device:
+            cond = cond.to(device=obj.device)
+        z = torch.zeros((), dtype=obj.dtype, device=obj.device)
+        return torch.where(cond, obj, z)
+    if isinstance(obj, dict):
+        return {k: _mask_corr_aux_tree(v, w_buf) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_mask_corr_aux_tree(v, w_buf) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_mask_corr_aux_tree(v, w_buf) for v in obj)
+    return obj
+
+
+_Q4_F32_BUF_NAMES: tuple[str, ...] = (
+    "_buf_scalar_bank",
+    "_buf_call_w8",
+    "_buf_call_s4_w2",
+    "_buf_zero",
+    "_buf_one",
+    "_buf_call_corr_aux_weight",
+    "_buf_call_pointrend_weight",
+)
 
 
 class VOSLossQ4(nn.Module):
@@ -7539,96 +8888,311 @@ class VOSLossQ4(nn.Module):
 
         object.__setattr__(self, "_py_scalars", {})
         object.__setattr__(self, "_buffers_ready", False)
-        object.__setattr__(self, "_base_v1", base if str(getattr(base, "loss_version", "v2")).lower() == "v1" else None)
+        reject_multi_obj_criterion(base, "VOSLossQ4")
+        reject_gen9_extra_loss_terms(base, "VOSLossQ4")
+        base_owner = unwrap_transparent_criterion(base)
+        # Keep the wrapped criterion (unregistered) so unpatch can hand back e.g. `DataParallel` / `CompilableVOSLoss` intact.
+        object.__setattr__(self, "_q4_orig_criterion", base)
+        # `a077ac9`+ `CompilableVOSLoss` reports the (here all-zero) Gen 9 extra terms; keep its metrics key set (#1644-P2a).
+        _emit_g9 = any(
+            (_own_attr(_c, "_emit_gen9_zero_metrics", False) is True)
+            or (isinstance(_own_attr(_c, "_py_scalars", None), dict) and "proto_loss_weight" in _own_attr(_c, "_py_scalars"))
+            for _c in _iter_criterion_chain(base)
+        )
+        object.__setattr__(self, "_emit_gen9_zero_metrics", _emit_g9)
+        _sticky_g = any(
+            (type(_c).__name__ == "CompilableVOSLoss") or bool(_own_attr(_c, "_sticky_enable_gates", False))
+            for _c in _iter_criterion_chain(base)
+        )
+        object.__setattr__(self, "_sticky_enable_gates", _sticky_g)
 
-        self.loss_version: str = str(getattr(base, "loss_version", "v2")).strip().lower()
-        self.boundary_radius: int = int(getattr(base, "boundary_radius", 2))
-        self.ohem_min_pixels: int = int(getattr(base, "ohem_min_pixels", 4096))
-        self.lovasz_num_points: int = int(getattr(base, "lovasz_num_points", 16384))
-        self.lovasz_error_ordered: bool = bool(getattr(base, "lovasz_error_ordered", True))
-        self.empty_topk_pixels: int = max(1, int(getattr(base, "empty_topk_pixels", 1024)))
-        self.aux_native_res: bool = bool(getattr(base, "aux_native_res", True))
-        self.distractor_guard_radius: int = max(0, int(getattr(base, "distractor_guard_radius", 2)))
+        self.loss_version: str = str(getattr(base_owner, "loss_version", "v2")).strip().lower()
+        self.boundary_radius: int = int(getattr(base_owner, "boundary_radius", 2))
+        self.ohem_min_pixels: int = int(getattr(base_owner, "ohem_min_pixels", 4096))
+        self.lovasz_num_points: int = int(getattr(base_owner, "lovasz_num_points", 16384))
+        self.lovasz_error_ordered: bool = bool(getattr(base_owner, "lovasz_error_ordered", True))
+        self.empty_topk_pixels: int = max(1, int(getattr(base_owner, "empty_topk_pixels", 1024)))
+        self.aux_native_res: bool = bool(getattr(base_owner, "aux_native_res", True))
+        self.distractor_guard_radius: int = max(0, int(getattr(base_owner, "distractor_guard_radius", 2)))
         self._fixed_lovasz_seed: bool = bool(fixed_lovasz_seed)
         self._py_lov_seed: int = int(lovasz_seed)
+        _register_lov_seed_slot(self)
         self._compile_core: bool = bool(compile_core)
+        self._compile_mode: str = str(mode)
+        self._compile_dynamic: bool = bool(dynamic)
+        self._compile_fullgraph: bool = bool(fullgraph)
         self._q4_wave7_patched: bool = True
 
         for name in _VOS_Q4_SCALAR_FIELDS:
-            default_v = 0.5 if name == "distractor_margin" else (1.0 if name == "distractor_gamma" else 0.0)
-            val = float(getattr(base, name, default_v))
-            self._py_scalars[name] = val
+            default_v = 0.5 if name == "distractor_margin" else (1.0 if name == "distractor_gamma" else (1.0 if name in ("ohem_pos_weight", "occ_pos_weight") else 0.0))
+            self._py_scalars[name] = float(getattr(base_owner, name, default_v))
+
+        # Unified 35-float scalar bank allocated outside `inference_mode` (`#1669-1`) so buffers can always be saved for bwd.
+        with torch.inference_mode(False):
+            bank_init = [self._py_scalars[n] for n in _SCALAR_BANK_ORDER]
+            self.register_buffer("_buf_scalar_bank", torch.tensor(bank_init, dtype=torch.float32, device=dev), persistent=False)
+            self.register_buffer("_buf_w8", self._buf_scalar_bank[0:8], persistent=False)
+            self.register_buffer("_buf_call_w8", torch.tensor(bank_init[0:8], dtype=torch.float32, device=dev), persistent=False)
+            self.register_buffer("_buf_s4_w2", self._buf_scalar_bank[8:10], persistent=False)
+            self.register_buffer("_buf_call_s4_w2", torch.tensor(bank_init[8:10], dtype=torch.float32, device=dev), persistent=False)
+            self.register_buffer("_buf_zero", torch.zeros((), dtype=torch.float32, device=dev), persistent=False)
+            self.register_buffer("_buf_one", torch.ones((), dtype=torch.float32, device=dev), persistent=False)
+
+            for name, b_idx in _SCALAR_BANK_INDEX.items():
+                self.register_buffer(f"_buf_{name}", self._buf_scalar_bank[b_idx], persistent=False)
+
             self.register_buffer(
-                f"_buf_{name}",
-                torch.tensor(val, dtype=torch.float32, device=dev),
+                "_buf_call_corr_aux_weight",
+                torch.tensor(float(getattr(base_owner, "corr_aux_weight", 0.0)), dtype=torch.float32, device=dev),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_buf_call_pointrend_weight",
+                torch.tensor(float(getattr(base_owner, "pointrend_weight", 0.0)), dtype=torch.float32, device=dev),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_buf_lov_seed",
+                torch.tensor(int(lovasz_seed), dtype=torch.int64, device=dev),
                 persistent=False,
             )
 
-        w8_init = [
-            self._py_scalars["ohem_weight"],
-            self._py_scalars["lovasz_weight"],
-            self._py_scalars["tversky_weight"],
-            self._py_scalars["boundary_tversky_weight"],
-            self._py_scalars["empty_max_logit_weight"],
-            self._py_scalars["joint_empty_weight"],
-            self._py_scalars["distractor_loss_weight"],
-            self._py_scalars["occ_weight"],
-        ]
-        self.register_buffer("_buf_w8", torch.tensor(w8_init, dtype=torch.float32, device=dev), persistent=False)
-        self.register_buffer("_buf_call_w8", torch.tensor(w8_init, dtype=torch.float32, device=dev), persistent=False)
-
-        s4_w2_init = [self._py_scalars["pass1_aux_weight"], self._py_scalars["unc_weight"]]
-        self.register_buffer("_buf_s4_w2", torch.tensor(s4_w2_init, dtype=torch.float32, device=dev), persistent=False)
-        self.register_buffer("_buf_call_s4_w2", torch.tensor(s4_w2_init, dtype=torch.float32, device=dev), persistent=False)
-        self.register_buffer("_buf_zero", torch.zeros((), dtype=torch.float32, device=dev), persistent=False)
-
-        self.register_buffer(
-            "_buf_call_corr_aux_weight",
-            torch.tensor(float(getattr(base, "corr_aux_weight", 0.0)), dtype=torch.float32, device=dev),
-            persistent=False,
-        )
-        self.register_buffer(
-            "_buf_call_pointrend_weight",
-            torch.tensor(float(getattr(base, "pointrend_weight", 0.0)), dtype=torch.float32, device=dev),
-            persistent=False,
-        )
-        self.register_buffer(
-            "_buf_lov_seed",
-            torch.tensor(int(lovasz_seed), dtype=torch.int64, device=dev),
-            persistent=False,
-        )
-
-        self._enable_boundary: bool = float(getattr(base, "boundary_weight", 0.0)) > 0.0
-        self._enable_ohem: bool = float(getattr(base, "ohem_weight", 0.0)) > 0.0
-        self._enable_ohem_ls: bool = float(getattr(base, "ohem_label_smoothing", 0.0)) > 0.0
-        self._enable_lovasz: bool = float(getattr(base, "lovasz_weight", 0.0)) > 0.0
-        self._enable_tversky: bool = float(getattr(base, "tversky_weight", 0.0)) > 0.0
-        self._enable_bd_tversky: bool = float(getattr(base, "boundary_tversky_weight", 0.0)) > 0.0
-        self._enable_empty: bool = float(getattr(base, "empty_max_logit_weight", 0.0)) > 0.0
-        self._enable_prompt_recon: bool = float(getattr(base, "prompt_recon_weight", 0.0)) > 0.0
-        self._enable_occ: bool = float(getattr(base, "occ_weight", 0.0)) > 0.0
-        self._enable_occ_pw: bool = float(getattr(base, "occ_pos_weight", 1.0)) != 1.0
-        self._enable_occ_focal: bool = float(getattr(base, "occ_focal_gamma", 0.0)) > 0.0
-        self._enable_joint_empty: bool = float(getattr(base, "joint_empty_weight", 0.0)) > 0.0
-        self._enable_aux: bool = float(getattr(base, "aux_weight", 0.0)) > 0.0
-        self._enable_corr_aux: bool = float(getattr(base, "corr_aux_weight", 0.0)) > 0.0
-        self._enable_pointrend: bool = float(getattr(base, "pointrend_weight", 0.0)) > 0.0
-        self._enable_unc: bool = float(getattr(base, "unc_weight", 0.0)) > 0.0
-        self._enable_pass1_aux: bool = float(getattr(base, "pass1_aux_weight", 0.0)) > 0.0
-        self._enable_distractor: bool = float(getattr(base, "distractor_loss_weight", 0.0)) > 0.0
+        self._enable_focal: bool = float(getattr(base_owner, "focal_weight", 0.0)) > 0.0
+        self._enable_boundary: bool = float(getattr(base_owner, "boundary_weight", 0.0)) > 0.0
+        self._enable_ohem: bool = float(getattr(base_owner, "ohem_weight", 0.0)) > 0.0
+        self._enable_ohem_ls: bool = float(getattr(base_owner, "ohem_label_smoothing", 0.0)) > 0.0
+        self._enable_ohem_pw: bool = float(getattr(base_owner, "ohem_pos_weight", 1.0)) != 1.0
+        self._enable_lovasz: bool = float(getattr(base_owner, "lovasz_weight", 0.0)) > 0.0
+        self._enable_tversky: bool = float(getattr(base_owner, "tversky_weight", 0.0)) > 0.0
+        self._enable_bd_tversky: bool = float(getattr(base_owner, "boundary_tversky_weight", 0.0)) > 0.0
+        self._enable_empty: bool = float(getattr(base_owner, "empty_max_logit_weight", 0.0)) > 0.0
+        self._enable_scale_area: bool = float(getattr(base_owner, "scale_area_beta", 0.0)) > 0.0
+        self._enable_prompt_recon: bool = float(getattr(base_owner, "prompt_recon_weight", 0.0)) > 0.0
+        self._enable_occ: bool = float(getattr(base_owner, "occ_weight", 0.0)) > 0.0
+        self._enable_occ_pw: bool = float(getattr(base_owner, "occ_pos_weight", 1.0)) != 1.0
+        self._enable_occ_focal: bool = float(getattr(base_owner, "occ_focal_gamma", 0.0)) > 0.0
+        self._enable_joint_empty: bool = float(getattr(base_owner, "joint_empty_weight", 0.0)) > 0.0
+        self._enable_aux: bool = float(getattr(base_owner, "aux_weight", 0.0)) > 0.0
+        self._enable_corr_aux: bool = float(getattr(base_owner, "corr_aux_weight", 0.0)) > 0.0
+        self._enable_pointrend: bool = float(getattr(base_owner, "pointrend_weight", 0.0)) > 0.0
+        self._enable_unc: bool = float(getattr(base_owner, "unc_weight", 0.0)) > 0.0
+        self._enable_pass1_aux: bool = float(getattr(base_owner, "pass1_aux_weight", 0.0)) > 0.0
+        self._enable_distractor: bool = float(getattr(base_owner, "distractor_loss_weight", 0.0)) > 0.0
         self._zero_distractor_cache: dict[tuple[int, int, int, int, str, int | None], torch.Tensor] = {}
 
         object.__setattr__(self, "_buffers_ready", True)
 
-        if compile_core:
+        # Import RAW live weights (preserving dormant `_buf_*` values) and copy all 21 native `_enable_*` gates
+        # independently so per-call overrides that flip a gate see the preserved buffer on subsequent calls (#1576).
+        for _name in _VOS_Q4_SCALAR_FIELDS:
+            _v = _effective_base_scalar(base, _name)
+            if _v is not None and _v != self._py_scalars[_name]:
+                self._update_scalar(_name, _v)
+        for _flag in [a for a in vars(self) if a.startswith("_enable_")]:
+            _bflag = _effective_base_gate(base, _flag)
+            if isinstance(_bflag, bool):
+                object.__setattr__(self, _flag, _bflag)  # native gate is authoritative (True AND False)
+        # Track post-wrap scalar, direct-buffer, and gate mutations without `.item()` GPU syncs (#1513/#1576/#1620).
+        object.__setattr__(self, "_q4_mutated_scalars", set())
+        object.__setattr__(self, "_q4_scalar_gen", {n: 0 for n in _VOS_Q4_SCALAR_FIELDS})
+        _init_bufs = {n: _to_f32_scalar(self._py_scalars[n]) for n in _VOS_Q4_SCALAR_FIELDS}
+        object.__setattr__(self, "_q4_init_buf_vals", _init_bufs)
+        object.__setattr__(self, "_q4_last_set_buf", dict(_init_bufs))
+        object.__setattr__(
+            self, "_q4_init_enable_flags", {f: bool(getattr(self, f)) for f in vars(self) if f.startswith("_enable_")}
+        )
+        _hw_vals = [0.35, float(self._py_scalars["ohem_top_frac"])]
+        for _c in _iter_criterion_chain(base):
+            for _hk in ("_ohem_max_frac", "_sticky_ohem_max_frac"):
+                _hv = _own_attr(_c, _hk, None)
+                if isinstance(_hv, (int, float)) and not isinstance(_hv, bool):
+                    _hw_vals.append(float(_hv))
+        object.__setattr__(self, "_sticky_ohem_max_frac", float(min(1.0, max(_hw_vals))))
+
+        self._rebuild_compiled_core()
+
+    def _rebind_scalar_bank_views(self) -> None:
+        if "_buf_scalar_bank" in self._buffers:
+            bank = self._buffers["_buf_scalar_bank"]
+            self._buffers["_buf_w8"] = bank[0:8]
+            self._buffers["_buf_s4_w2"] = bank[8:10]
+            for _n, _idx in _SCALAR_BANK_INDEX.items():
+                self._buffers[f"_buf_{_n}"] = bank[_idx]
+
+    def _rebuild_compiled_core(self) -> None:
+        if bool(self.__dict__.get("_compile_core", False)):
             self._compiled_core = torch.compile(
                 self._core_forward,
-                mode=mode,
-                dynamic=bool(dynamic),
-                fullgraph=bool(fullgraph),
+                mode=str(self.__dict__.get("_compile_mode", "default")),
+                dynamic=bool(self.__dict__.get("_compile_dynamic", False)),
+                fullgraph=bool(self.__dict__.get("_compile_fullgraph", True)),
             )
         else:
             self._compiled_core = self._core_forward
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state.pop("_compiled_core", None)
+        state.pop("_compiled_call_impl", None)
+        if "_q4_orig_criterion" in state:
+            state["_q4_orig_criterion"] = _make_criterion_pickle_safe(state["_q4_orig_criterion"])
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self.__dict__.pop("_compiled_call_impl", None)
+        object.__setattr__(self, "_gb300_dp_replica", False)
+        _register_lov_seed_slot(self)
+        self._rebind_scalar_bank_views()
+        if "_q4_orig_criterion" in self.__dict__:
+            _restore_stripped_compiled_core(self.__dict__["_q4_orig_criterion"])
+        self._rebuild_compiled_core()
+
+    def _clone_mutable_meta_for_copy(self, dst: Any, *, is_dp_replica: bool) -> None:
+        dst.__dict__.pop("_compiled_call_impl", None)
+        object.__setattr__(dst, "_gb300_dp_replica", bool(is_dp_replica))
+        object.__setattr__(dst, "_py_scalars", dict(self._py_scalars))
+        object.__setattr__(dst, "_zero_distractor_cache", {})
+        if "_q4_orig_criterion" in self.__dict__:
+            orig_c = self.__dict__["_q4_orig_criterion"]
+            if isinstance(orig_c, nn.Module):
+                # `_q4_orig_criterion` is unregistered (outside `_modules`), so always clone with `for_dp=False`
+                # so `nn.Parameter`s on `orig_c` are never stripped on DataParallel replicas (`#1853-1c`).
+                object.__setattr__(dst, "_q4_orig_criterion", _clone_criterion_tree(orig_c, for_dp=False))
+        if "_q4_mutated_scalars" in self.__dict__:
+            object.__setattr__(dst, "_q4_mutated_scalars", set(self.__dict__["_q4_mutated_scalars"]))
+        for dk in ("_q4_scalar_gen", "_q4_init_buf_vals", "_q4_last_set_buf", "_q4_init_enable_flags"):
+            if dk in self.__dict__ and isinstance(self.__dict__[dk], dict):
+                object.__setattr__(dst, dk, dict(self.__dict__[dk]))
+        msnap = self.__dict__.get("_meta_pre_snapshot")
+        if isinstance(msnap, dict):
+            with torch.inference_mode(False):
+                object.__setattr__(
+                    dst,
+                    "_meta_pre_snapshot",
+                    {k: (v.detach().clone() if isinstance(v, torch.Tensor) else v) for k, v in msnap.items()},
+                )
+        with _private_ro_ctx():
+            for bk in (
+                "_buf_scalar_bank",
+                "_buf_lov_seed",
+                "_buf_call_corr_aux_weight",
+                "_buf_call_pointrend_weight",
+                "_buf_call_s4_w2",
+                "_buf_call_w8",
+            ):
+                cur_b = dst._buffers.get(bk)
+                if isinstance(cur_b, torch.Tensor) and not cur_b.is_meta:
+                    dst._buffers[bk] = cur_b.detach().clone()
+        _register_lov_seed_slot(dst)
+        dst._rebind_scalar_bank_views()
+        dst._rebuild_compiled_core()
+
+    def __copy__(self) -> Any:
+        cp = self.__class__.__new__(self.__class__)
+        cp.__dict__.update(self.__dict__)
+        object.__setattr__(cp, "_buffers", dict(self._buffers))
+        self._clone_mutable_meta_for_copy(cp, is_dp_replica=False)
+        return cp
+
+    def _replicate_for_data_parallel(self) -> Any:
+        # Give every DataParallel replica its own slot ID, independent scalar/seed buffers, `_py_scalars`, & bound `_compiled_core` (`#1800-3c` / `#1828-2b`).
+        replica = super()._replicate_for_data_parallel()
+        self._clone_mutable_meta_for_copy(replica, is_dp_replica=True)
+        return replica
+
+    def _apply(self, fn: Any, recurse: bool = True) -> Any:
+        # Keep FP32 scalar buffers in exact `torch.float32` (and `_buf_lov_seed` in `int64`) across `.bfloat16()` / `.half()` /
+        # `.double()`, moving device only (`#1669-2` / `#1674-1`), handling full/partial `meta -> to_empty` (`#1845-4b` / `#1853-2a`),
+        # preserving direct buffer edits across `real -> meta -> to_empty` (`#1872-3c`), and rolling back on exception (`#1872-4c`).
+        orig_buffers = dict(self._buffers)
+        meta_snap: dict[str, torch.Tensor] = self.__dict__.get("_meta_pre_snapshot", {})
+        if not isinstance(meta_snap, dict):
+            meta_snap = {}
+        with torch.inference_mode(False):
+            pre_f32 = {
+                k: (self._buffers[k], self._buffers[k].detach().clone())
+                for k in _Q4_F32_BUF_NAMES
+                if k in self._buffers and isinstance(self._buffers[k], torch.Tensor)
+            }
+            seed_ref = self._buffers.get("_buf_lov_seed")
+            pre_seed = (seed_ref, seed_ref.detach().clone()) if isinstance(seed_ref, torch.Tensor) else None
+        try:
+            ret = super()._apply(fn, recurse=recurse)
+            with torch.inference_mode(False):
+                new_meta_snap = dict(meta_snap)
+                for k, (old_ref, old_t) in pre_f32.items():
+                    cur_t = self._buffers.get(k)
+                    if not isinstance(cur_t, torch.Tensor):
+                        continue
+                    if old_t.is_meta:
+                        if cur_t.is_meta:
+                            if cur_t.dtype != torch.float32:
+                                self._buffers[k] = torch.empty(old_t.shape, dtype=torch.float32, device="meta")
+                        elif k in new_meta_snap:
+                            self._buffers[k] = new_meta_snap.pop(k).to(device=cur_t.device, dtype=torch.float32)
+                        elif k == "_buf_scalar_bank":
+                            vals = [float(self._py_scalars.get(n, 0.0)) for n in _SCALAR_BANK_ORDER]
+                            self._buffers[k] = torch.tensor(vals, dtype=torch.float32, device=cur_t.device)
+                        elif k == "_buf_call_w8":
+                            self._buffers[k] = torch.tensor(
+                                [float(self._py_scalars.get(n, 0.0)) for n in _W8_ORDER], dtype=torch.float32, device=cur_t.device
+                            )
+                        elif k == "_buf_call_s4_w2":
+                            self._buffers[k] = torch.tensor(
+                                [float(self._py_scalars.get(n, 0.0)) for n in _S4_W2_ORDER], dtype=torch.float32, device=cur_t.device
+                            )
+                        elif k == "_buf_call_corr_aux_weight":
+                            self._buffers[k] = torch.tensor(
+                                float(self._py_scalars.get("corr_aux_weight", 0.0)), dtype=torch.float32, device=cur_t.device
+                            )
+                        elif k == "_buf_call_pointrend_weight":
+                            self._buffers[k] = torch.tensor(
+                                float(self._py_scalars.get("pointrend_weight", 0.0)), dtype=torch.float32, device=cur_t.device
+                            )
+                        elif k == "_buf_zero":
+                            self._buffers[k] = torch.tensor(0.0, dtype=torch.float32, device=cur_t.device)
+                        elif k == "_buf_one":
+                            self._buffers[k] = torch.tensor(1.0, dtype=torch.float32, device=cur_t.device)
+                        else:
+                            self._buffers[k] = torch.zeros(cur_t.shape, dtype=torch.float32, device=cur_t.device)
+                    elif cur_t.is_meta:
+                        new_meta_snap[k] = old_t.detach().to(device="cpu", dtype=torch.float32).clone()
+                        if cur_t.dtype != torch.float32:
+                            self._buffers[k] = torch.empty(old_t.shape, dtype=torch.float32, device="meta")
+                    elif (cur_t is not old_ref) or cur_t.dtype != torch.float32 or cur_t.device != old_t.device:
+                        self._buffers[k] = old_t.to(device=cur_t.device, dtype=torch.float32)
+                        new_meta_snap.pop(k, None)
+                cur_seed = self._buffers.get("_buf_lov_seed")
+                if pre_seed is not None and isinstance(cur_seed, torch.Tensor):
+                    seed_old_ref, seed_old_t = pre_seed
+                    if seed_old_t.is_meta:
+                        if cur_seed.is_meta:
+                            if cur_seed.dtype != torch.int64:
+                                self._buffers["_buf_lov_seed"] = torch.empty(seed_old_t.shape, dtype=torch.int64, device="meta")
+                        elif "_buf_lov_seed" in new_meta_snap:
+                            self._buffers["_buf_lov_seed"] = new_meta_snap.pop("_buf_lov_seed").to(
+                                device=cur_seed.device, dtype=torch.int64
+                            )
+                        else:
+                            self._buffers["_buf_lov_seed"] = torch.tensor(
+                                int(self.__dict__.get("_py_lov_seed", 1337)), dtype=torch.int64, device=cur_seed.device
+                            )
+                    elif cur_seed.is_meta:
+                        new_meta_snap["_buf_lov_seed"] = seed_old_t.detach().to(device="cpu", dtype=torch.int64).clone()
+                        if cur_seed.dtype != torch.int64:
+                            self._buffers["_buf_lov_seed"] = torch.empty(seed_old_t.shape, dtype=torch.int64, device="meta")
+                    elif (cur_seed is not seed_old_ref) or cur_seed.dtype != torch.int64 or cur_seed.device != seed_old_t.device:
+                        self._buffers["_buf_lov_seed"] = seed_old_t.to(device=cur_seed.device, dtype=torch.int64)
+                        new_meta_snap.pop("_buf_lov_seed", None)
+                object.__setattr__(self, "_meta_pre_snapshot", new_meta_snap)
+                self._rebind_scalar_bank_views()
+        except BaseException:
+            self._buffers.clear()
+            self._buffers.update(orig_buffers)
+            self._rebind_scalar_bank_views()
+            raise
+        return ret
 
     def __getattr__(self, name: str) -> Any:
         py_scalars = self.__dict__.get("_py_scalars")
@@ -7638,62 +9202,193 @@ class VOSLossQ4(nn.Module):
 
     def _update_scalar(self, name: str, value: float) -> None:
         v = float(value)
+        mut = self.__dict__.get("_q4_mutated_scalars")
+        if mut is not None:
+            mut.add(name)
+        gen = self.__dict__.get("_q4_scalar_gen")
+        if isinstance(gen, dict):
+            gen[name] = int(gen.get(name, 0)) + 1
         self._py_scalars[name] = v
-        buf: torch.Tensor = getattr(self, f"_buf_{name}")
-        buf.fill_(v)
-        w8_idx = _W8_INDEX.get(name)
-        if w8_idx is not None:
-            self._buf_w8[w8_idx].fill_(v)
-        s4_idx = _S4_W2_INDEX.get(name)
-        if s4_idx is not None:
-            self._buf_s4_w2[s4_idx].fill_(v)
-        if v > 0.0:
-            if name == "boundary_weight":
-                self._enable_boundary = True
-            elif name == "ohem_weight":
-                self._enable_ohem = True
-            elif name == "ohem_label_smoothing":
-                self._enable_ohem_ls = True
-            elif name == "lovasz_weight":
-                self._enable_lovasz = True
-            elif name == "tversky_weight":
-                self._enable_tversky = True
-            elif name == "boundary_tversky_weight":
-                self._enable_bd_tversky = True
-            elif name == "empty_max_logit_weight":
-                self._enable_empty = True
-            elif name == "prompt_recon_weight":
-                self._enable_prompt_recon = True
-            elif name == "occ_weight":
-                self._enable_occ = True
-            elif name == "occ_focal_gamma":
-                self._enable_occ_focal = True
-            elif name == "joint_empty_weight":
-                self._enable_joint_empty = True
-            elif name == "aux_weight":
-                self._enable_aux = True
-            elif name == "corr_aux_weight":
-                self._enable_corr_aux = True
-            elif name == "pointrend_weight":
-                self._enable_pointrend = True
-            elif name == "unc_weight":
-                self._enable_unc = True
-            elif name == "pass1_aux_weight":
-                self._enable_pass1_aux = True
-            elif name == "distractor_loss_weight":
-                self._enable_distractor = True
-        if name == "occ_pos_weight" and v != 1.0:
-            self._enable_occ_pw = True
+        bank = self._buf_scalar_bank
+        if not bank.is_meta:
+            with _private_ro_ctx(bank), torch.no_grad():
+                if bank.is_inference() and not isinstance(bank, torch._subclasses.FakeTensor):
+                    bank = bank.detach().clone()
+                    self._buffers["_buf_scalar_bank"] = bank
+                    self._rebind_scalar_bank_views()
+                bank[_SCALAR_BANK_INDEX[name]].fill_(v)
+        else:
+            msnap = self.__dict__.get("_meta_pre_snapshot")
+            if isinstance(msnap, dict):
+                new_msnap = dict(msnap)
+                changed_ms = False
+                sb_snap = msnap.get("_buf_scalar_bank")
+                if isinstance(sb_snap, torch.Tensor):
+                    with torch.inference_mode(False), torch.no_grad():
+                        sb_c = sb_snap.detach().clone()
+                        sb_c[_SCALAR_BANK_INDEX[name]].fill_(v)
+                    new_msnap["_buf_scalar_bank"] = sb_c
+                    changed_ms = True
+                if name in _W8_ORDER and isinstance(msnap.get("_buf_call_w8"), torch.Tensor):
+                    with torch.inference_mode(False), torch.no_grad():
+                        w8_c = msnap["_buf_call_w8"].detach().clone()
+                        w8_c[_W8_ORDER.index(name)].fill_(v)
+                    new_msnap["_buf_call_w8"] = w8_c
+                    changed_ms = True
+                if name in _S4_W2_ORDER and isinstance(msnap.get("_buf_call_s4_w2"), torch.Tensor):
+                    with torch.inference_mode(False), torch.no_grad():
+                        s4_c = msnap["_buf_call_s4_w2"].detach().clone()
+                        s4_c[_S4_W2_ORDER.index(name)].fill_(v)
+                    new_msnap["_buf_call_s4_w2"] = s4_c
+                    changed_ms = True
+                if name == "corr_aux_weight" and isinstance(msnap.get("_buf_call_corr_aux_weight"), torch.Tensor):
+                    with torch.inference_mode(False), torch.no_grad():
+                        cw_c = msnap["_buf_call_corr_aux_weight"].detach().clone()
+                        cw_c.fill_(v)
+                    new_msnap["_buf_call_corr_aux_weight"] = cw_c
+                    changed_ms = True
+                if name == "pointrend_weight" and isinstance(msnap.get("_buf_call_pointrend_weight"), torch.Tensor):
+                    with torch.inference_mode(False), torch.no_grad():
+                        pw_c = msnap["_buf_call_pointrend_weight"].detach().clone()
+                        pw_c.fill_(v)
+                    new_msnap["_buf_call_pointrend_weight"] = pw_c
+                    changed_ms = True
+                if changed_ms:
+                    object.__setattr__(self, "_meta_pre_snapshot", new_msnap)
+        last_b = self.__dict__.get("_q4_last_set_buf")
+        if isinstance(last_b, dict):
+            last_b[name] = _to_f32_scalar(v)
+        sticky_or_cc = bool(self.__dict__.get("_sticky_enable_gates", False)) or bool(self.__dict__.get("_compile_core", False))
+        _pos_gate_map = {
+            "focal_weight": "_enable_focal",
+            "boundary_weight": "_enable_boundary",
+            "ohem_weight": "_enable_ohem",
+            "ohem_label_smoothing": "_enable_ohem_ls",
+            "lovasz_weight": "_enable_lovasz",
+            "tversky_weight": "_enable_tversky",
+            "boundary_tversky_weight": "_enable_bd_tversky",
+            "empty_max_logit_weight": "_enable_empty",
+            "scale_area_beta": "_enable_scale_area",
+            "prompt_recon_weight": "_enable_prompt_recon",
+            "occ_weight": "_enable_occ",
+            "occ_focal_gamma": "_enable_occ_focal",
+            "joint_empty_weight": "_enable_joint_empty",
+            "aux_weight": "_enable_aux",
+            "corr_aux_weight": "_enable_corr_aux",
+            "pointrend_weight": "_enable_pointrend",
+            "unc_weight": "_enable_unc",
+            "pass1_aux_weight": "_enable_pass1_aux",
+            "distractor_loss_weight": "_enable_distractor",
+        }
+        gate_attr = _pos_gate_map.get(name)
+        if gate_attr is not None:
+            if v > 0.0:
+                setattr(self, gate_attr, True)
+            elif not sticky_or_cc:
+                setattr(self, gate_attr, False)
+        if name == "ohem_pos_weight":
+            if v != 1.0:
+                self._enable_ohem_pw = True
+            elif not sticky_or_cc:
+                self._enable_ohem_pw = False
+        if name == "occ_pos_weight":
+            if v != 1.0:
+                self._enable_occ_pw = True
+            elif not sticky_or_cc:
+                self._enable_occ_pw = False
+        if name == "ohem_top_frac":
+            prev_hw = float(self.__dict__.get("_sticky_ohem_max_frac", 0.35))
+            if v > prev_hw:
+                object.__setattr__(self, "_sticky_ohem_max_frac", float(min(1.0, v)))
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if self.__dict__.get("_buffers_ready", False) and name in _VOS_Q4_SCALAR_FIELDS:
-            self._update_scalar(name, float(value))
+        # Gen 9 extra terms are not implemented here: a positive / non-default post-wrap write must fail closed (#1645-2).
+        if name in _GEN9_EXTRA_LOSS_WEIGHTS and _positive_scalar(value):
+            raise NotImplementedError(f"VOSLossQ4 does not implement Gen 9 term `{name}` (got {value!r})")
+        if name == "distractor_topk_pixels":
+            iv = int(_coerce_scalar_float(name, value))
+            if iv > 0:
+                raise NotImplementedError(f"VOSLossQ4 does not implement `{name}` (got {value!r})")
             return
+        if name == "distractor_min_pixels":
+            fv = _coerce_scalar_float(name, value)
+            if _to_f32_scalar(fv) != 4.0:
+                raise NotImplementedError(f"VOSLossQ4 does not implement `{name} != 4.0` (got {value!r})")
+            return
+        if name == "distractor_topk_blend":
+            _ = _coerce_scalar_float(name, value)
+            raise NotImplementedError(f"VOSLossQ4 does not implement `{name}` (got {value!r})")
+        if self.__dict__.get("_buffers_ready", False) and name in _VOS_Q4_SCALAR_FIELDS:
+            self._update_scalar(name, _coerce_scalar_float(name, value))
+            return
+        if (
+            self.__dict__.get("_buffers_ready", False)
+            and isinstance(value, torch.Tensor)
+            and not torch.compiler.is_compiling()
+            and not value.is_meta
+            and not isinstance(value, torch._subclasses.FakeTensor)
+        ):
+            is_dp_rep = bool(self.__dict__.get("_gb300_dp_replica", False))
+            if name == "_buf_scalar_bank":
+                if is_dp_rep:
+                    with _private_ro_ctx(value):
+                        value = value.detach().clone()
+                super().__setattr__(name, value)
+                self._rebind_scalar_bank_views()
+                return
+            if is_dp_rep and name in (
+                "_buf_lov_seed",
+                "_buf_call_corr_aux_weight",
+                "_buf_call_pointrend_weight",
+                "_buf_call_s4_w2",
+                "_buf_call_w8",
+            ):
+                with _private_ro_ctx(value):
+                    value = value.detach().clone()
+                super().__setattr__(name, value)
+                return
+            bank = self._buffers.get("_buf_scalar_bank")
+            if (
+                isinstance(bank, torch.Tensor)
+                and not bank.is_meta
+                and not isinstance(bank, torch._subclasses.FakeTensor)
+                and value.device == bank.device
+                and not value.requires_grad
+            ):
+                view: torch.Tensor | None = None
+                if name == "_buf_w8":
+                    view = bank[0:8]
+                elif name == "_buf_s4_w2":
+                    view = bank[8:10]
+                elif name.startswith("_buf_") and name[5:] in _SCALAR_BANK_INDEX:
+                    view = bank[_SCALAR_BANK_INDEX[name[5:]]]
+                if view is not None and value.shape == view.shape:
+                    if value.data_ptr() != view.data_ptr():
+                        with _private_ro_ctx(bank, value):
+                            view.copy_(value.detach().to(dtype=view.dtype))
+                    self._buffers[name] = view
+                    return
         super().__setattr__(name, value)
 
     def set_lovasz_seed(self, seed: int, *, fixed: bool | None = None) -> None:
-        self._py_lov_seed = int(seed)
-        self._buf_lov_seed.fill_(int(seed))
+        s_val = int(seed)
+        buf = self._buf_lov_seed
+        if not buf.is_meta:
+            with _private_ro_ctx(buf), torch.no_grad():
+                if buf.is_inference() and not isinstance(buf, torch._subclasses.FakeTensor):
+                    buf = buf.detach().clone()
+                    self._buffers["_buf_lov_seed"] = buf
+                buf.fill_(s_val)
+        else:
+            msnap = self.__dict__.get("_meta_pre_snapshot")
+            if isinstance(msnap, dict) and isinstance(msnap.get("_buf_lov_seed"), torch.Tensor):
+                new_msnap = dict(msnap)
+                with torch.inference_mode(False), torch.no_grad():
+                    s_copy = msnap["_buf_lov_seed"].detach().clone()
+                    s_copy.fill_(s_val)
+                new_msnap["_buf_lov_seed"] = s_copy
+                object.__setattr__(self, "_meta_pre_snapshot", new_msnap)
+        self._py_lov_seed = s_val
         if fixed is not None:
             self._fixed_lovasz_seed = bool(fixed)
 
@@ -7736,6 +9431,27 @@ class VOSLossQ4(nn.Module):
     def set_distractor_loss_weight(self, weight: float) -> None:
         self._update_scalar("distractor_loss_weight", max(0.0, float(weight)))
 
+    def set_distractor_topk_pixels(self, k: int) -> None:
+        setattr(self, "distractor_topk_pixels", k)
+
+    def set_distractor_min_pixels(self, min_pixels: float) -> None:
+        setattr(self, "distractor_min_pixels", min_pixels)
+
+    def set_distractor_topk_blend(self, blend: float) -> None:
+        setattr(self, "distractor_topk_blend", blend)
+
+    def set_proto_loss_weight(self, weight: float) -> None:
+        setattr(self, "proto_loss_weight", weight)
+
+    def set_flicker_loss_weight(self, weight: float) -> None:
+        setattr(self, "flicker_loss_weight", weight)
+
+    def set_flicker_occ_weight(self, weight: float) -> None:
+        setattr(self, "flicker_occ_weight", weight)
+
+    def set_occ_brier_weight(self, weight: float) -> None:
+        setattr(self, "occ_brier_weight", weight)
+
     def _get_zero_distractor_mask(
         self, bsz: int, t_len: int, h: int, w: int, device: torch.device
     ) -> torch.Tensor:
@@ -7774,6 +9490,372 @@ class VOSLossQ4(nn.Module):
             return _vos_q4_downsample_aux_op(targets_prop, ign_prop, has_ign, ha, wa)
         return _exec_downsample_aux(targets_prop, ign_prop, has_ign, ha, wa)
 
+    def _mask_loss_v1_core(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        pixel_valid: torch.Tensor | None,
+        frame_valid: torch.Tensor,
+        sample_weights: torch.Tensor,
+        *,
+        sbank: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bsz, t_sub, _, h, w = logits.shape
+        if t_sub == 0:
+            zero = logits.sum() * 0.0
+            return zero, zero, zero
+        sb = sbank if sbank is not None else _snap_ro_buf(self._buf_scalar_bank)
+        bce_raw = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+        probs = torch.sigmoid(logits)
+        cc_ns_m = bool(self._compile_core) and not bool(self.__dict__.get("_sticky_enable_gates", False))
+        if self._enable_focal:
+            p_t = probs * targets + (1.0 - probs) * (1.0 - targets)
+            fa = sb[_SB_FOCAL_A]
+            alpha_t = fa * targets + (1.0 - fa) * (1.0 - targets)
+            focal_raw = alpha_t * ((1.0 - p_t).clamp(min=0.0).pow(sb[_SB_FOCAL_G])) * bce_raw
+            w_foc = sb[_SB_FOCAL_W].clamp(min=0.0) if cc_ns_m else sb[_SB_FOCAL_W]
+            pix_loss = sb[_SB_BCE_W] * bce_raw + w_foc * focal_raw
+        else:
+            pix_loss = sb[_SB_BCE_W] * bce_raw
+        if self._enable_boundary:
+            with torch.no_grad(), _no_sac_ctx(targets):
+                band = _morphological_boundary_band(
+                    targets.reshape(bsz * t_sub, 1, h, w), radius=self.boundary_radius
+                ).reshape(bsz, t_sub, 1, h, w)
+                w_bd = sb[_SB_BD_W].clamp(min=0.0) if cc_ns_m else sb[_SB_BD_W]
+                b_mult = 1.0 + w_bd * band
+                pix_w: torch.Tensor | None = b_mult if pixel_valid is None else (pixel_valid * b_mult)
+        else:
+            pix_w = pixel_valid
+        if pix_w is None:
+            has_valid_pix = frame_valid
+            frame_bce_focal = pix_loss.mean(dim=(2, 3, 4))
+        else:
+            frame_pix_denom = pix_w.sum(dim=(2, 3, 4))
+            has_valid_pix = (frame_pix_denom > 0.0).float() * frame_valid
+            frame_bce_focal = (pix_loss * pix_w).sum(dim=(2, 3, 4)) / frame_pix_denom.clamp(min=1.0)
+        if pixel_valid is None:
+            inter = (probs * targets).sum(dim=(2, 3, 4))
+            denom = probs.sum(dim=(2, 3, 4)) + targets.sum(dim=(2, 3, 4))
+        else:
+            p_masked = probs * pixel_valid
+            t_masked = targets * pixel_valid
+            inter = (p_masked * t_masked).sum(dim=(2, 3, 4))
+            denom = p_masked.sum(dim=(2, 3, 4)) + t_masked.sum(dim=(2, 3, 4))
+        deps = sb[_SB_DICE_EPS]
+        frame_dice = 1.0 - (2.0 * inter + deps) / (denom + deps)
+        fw = has_valid_pix * sample_weights.view(bsz, 1)
+        fw_raw = fw.sum()
+        fw_sum = fw_raw.clamp(min=1.0)
+        any_valid = (fw_raw > 0.0).float()
+        loss_bf = (frame_bce_focal * fw).sum() / fw_sum * any_valid
+        loss_dice = (frame_dice * fw).sum() / fw_sum * any_valid
+        total = loss_bf + sb[_SB_DICE_W] * loss_dice
+        return loss_bf, loss_dice, total
+
+    def _v1_core_forward(
+        self,
+        mask_logits: torch.Tensor,
+        target_masks: torch.Tensor,
+        occ_logits: torch.Tensor | None,
+        valid_frame_mask: torch.Tensor | None,
+        ignore_pixel_mask: torch.Tensor | None,
+        sample_weights: torch.Tensor | None,
+        aux_mask_logits: Sequence[torch.Tensor] | None,
+        corr_aux_dict: dict[str, Any] | Sequence[Any] | None,
+        eff_corr_w_buf: torch.Tensor,
+        point_logits: torch.Tensor | None,
+        point_coords: torch.Tensor | None,
+        point_valid: torch.Tensor | None,
+        eff_pr_w_buf: torch.Tensor,
+        unc_logits: torch.Tensor | None,
+        pass1_mask_logits_s4: torch.Tensor | None,
+        eff_s4_w2_buf: torch.Tensor,
+        distractor_mask: torch.Tensor | None,
+        eff_w8_buf: torch.Tensor,
+        sbank: torch.Tensor | None = None,
+        *,
+        eff_en_corr: bool | None = None,
+        eff_en_pr: bool | None = None,
+        eff_en_p1: bool | None = None,
+        eff_en_unc: bool | None = None,
+        eff_en_dist: bool | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Pure-tensor FP32 `loss_version='v1'` core (`0` `.item()`, `fullgraph=True` & zero-weight gate safe)."""
+        sb = sbank if sbank is not None else _snap_ro_buf(self._buf_scalar_bank)
+        use_corr_v1 = self._enable_corr_aux if eff_en_corr is None else eff_en_corr
+        use_pr_v1 = self._enable_pointrend if eff_en_pr is None else eff_en_pr
+        use_p1_v1 = self._enable_pass1_aux if eff_en_p1 is None else eff_en_p1
+        use_unc_v1 = self._enable_unc if eff_en_unc is None else eff_en_unc
+        use_dist_v1 = self._enable_distractor if eff_en_dist is None else eff_en_dist
+        with torch.amp.autocast(device_type=mask_logits.device.type, enabled=False):
+            logits = mask_logits.float()
+            targets = target_masks.float()
+            if logits.ndim == 4:
+                logits = logits.unsqueeze(2)
+            if targets.ndim == 4:
+                targets = targets.unsqueeze(2)
+            if logits.shape != targets.shape:
+                if logits.shape[:3] == targets.shape[:3]:
+                    bsz_r, t_r, c_r = logits.shape[:3]
+                    logits = F.interpolate(
+                        logits.reshape(bsz_r * t_r, c_r, logits.shape[-2], logits.shape[-1]),
+                        size=(targets.shape[-2], targets.shape[-1]),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).reshape_as(targets)
+                else:
+                    raise ValueError(
+                        f"mask_logits shape {logits.shape} incompatible with target_masks {targets.shape}"
+                    )
+            bsz, t_len, _, h, w = logits.shape
+            dev = logits.device
+            vf = (
+                torch.ones((bsz, t_len), dtype=torch.float32, device=dev)
+                if valid_frame_mask is None
+                else valid_frame_mask.to(device=dev, dtype=torch.float32)
+            )
+            if ignore_pixel_mask is None:
+                ign_full = None
+                pv = None
+            else:
+                ign = ignore_pixel_mask.to(device=dev, dtype=torch.float32)
+                if ign.ndim == 4:
+                    ign = ign.unsqueeze(2)
+                if ign.shape[-2:] != (h, w):
+                    ign = F.interpolate(
+                        ign.reshape(bsz * t_len, 1, ign.shape[-2], ign.shape[-1]),
+                        size=(h, w),
+                        mode="nearest",
+                    ).reshape(bsz, t_len, 1, h, w)
+                ign_full = ign.clamp(0.0, 1.0)
+                pv = (1.0 - ign_full) * vf.view(bsz, t_len, 1, 1, 1)
+            sw = (
+                torch.ones((bsz,), dtype=torch.float32, device=dev)
+                if sample_weights is None
+                else sample_weights.to(device=dev, dtype=torch.float32)
+            )
+            cc_ns_v1 = bool(self._compile_core) and not bool(self.__dict__.get("_sticky_enable_gates", False))
+            zero = logits[:, :0].sum() * 0.0
+            logits_prop = logits[:, 1:].contiguous() if t_len > 1 else logits[:, 1:]
+            targets_prop = targets[:, 1:].contiguous() if t_len > 1 else targets[:, 1:]
+            pv_prop = None if pv is None else pv[:, 1:].contiguous()
+            pv_t0 = None if pv is None else pv[:, :1].contiguous()
+            if t_len > 1:
+                with torch.no_grad():
+                    fg_prop = targets_prop.sum(dim=(2, 3, 4)) if pv_prop is None else (targets_prop * pv_prop).sum(dim=(2, 3, 4))
+                    gt_vis_prop: torch.Tensor | None = (fg_prop > 0.5).float()
+                prop_bf, prop_dice, total_loss = self._mask_loss_v1_core(
+                    logits_prop, targets_prop, pv_prop, vf[:, 1:], sw, sbank=sb
+                )
+            else:
+                gt_vis_prop = None
+                prop_bf = prop_dice = total_loss = zero
+
+            w_recon_v1 = sb[_SB_RECON_W].clamp(min=0.0) if cc_ns_v1 else sb[_SB_RECON_W]
+            w_occ_v1 = eff_w8_buf[7].clamp(min=0.0) if cc_ns_v1 else eff_w8_buf[7]
+            w_jemp_v1 = eff_w8_buf[5].clamp(min=0.0) if cc_ns_v1 else eff_w8_buf[5]
+            w_dist_v1 = eff_w8_buf[6].clamp(min=0.0) if cc_ns_v1 else eff_w8_buf[6]
+            w_aux_v1 = sb[_SB_AUX_W].clamp(min=0.0) if cc_ns_v1 else sb[_SB_AUX_W]
+            w_corr_v1 = eff_corr_w_buf.clamp(min=0.0) if cc_ns_v1 else eff_corr_w_buf
+            w_pr_v1 = eff_pr_w_buf.clamp(min=0.0) if cc_ns_v1 else eff_pr_w_buf
+            w_p1_v1 = eff_s4_w2_buf[0].clamp(min=0.0) if cc_ns_v1 else eff_s4_w2_buf[0]
+            w_unc_v1 = eff_s4_w2_buf[1].clamp(min=0.0) if cc_ns_v1 else eff_s4_w2_buf[1]
+
+            if self._enable_prompt_recon:
+                l_t0_v1 = torch.where(w_recon_v1 > 0.0, logits[:, :1], 0.0).contiguous() if cc_ns_v1 else logits[:, :1].contiguous()
+                t_t0_v1 = torch.where(w_recon_v1 > 0.0, targets[:, :1], 0.0).contiguous() if cc_ns_v1 else targets[:, :1].contiguous()
+                pv_t0_v1 = (
+                    torch.where(w_recon_v1 > 0.0, pv_t0, 1.0).contiguous()
+                    if (cc_ns_v1 and pv_t0 is not None)
+                    else pv_t0
+                )
+                _, _, recon_loss = self._mask_loss_v1_core(
+                    l_t0_v1, t_t0_v1, pv_t0_v1, vf[:, :1], sw, sbank=sb
+                )
+                total_loss = total_loss + w_recon_v1 * recon_loss
+            else:
+                recon_loss = zero
+
+            occ_sub: torch.Tensor | None = None
+            if occ_logits is not None and t_len > 1:
+                occ_l = occ_logits.float()
+                occ_sub = occ_l[:, 1:, 0] if occ_l.ndim == 3 else occ_l[:, 1:]
+
+            if occ_sub is not None and self._enable_occ and t_len > 1:
+                assert gt_vis_prop is not None
+                occ_sub_occ = torch.where(w_occ_v1 > 0.0, occ_sub, 0.0) if cc_ns_v1 else occ_sub
+                if self._enable_occ_pw:
+                    occ_bce = F.binary_cross_entropy_with_logits(
+                        occ_sub_occ, gt_vis_prop, reduction="none", pos_weight=sb[_SB_OCC_PW]
+                    )
+                else:
+                    occ_bce = F.binary_cross_entropy_with_logits(occ_sub_occ, gt_vis_prop, reduction="none")
+                if self._enable_occ_focal:
+                    occ_p = torch.sigmoid(occ_sub_occ)
+                    occ_pt = occ_p * gt_vis_prop + (1.0 - occ_p) * (1.0 - gt_vis_prop)
+                    occ_bce = ((1.0 - occ_pt).clamp(min=0.0).pow(sb[_SB_OCC_FG])) * occ_bce
+                fw_occ = vf[:, 1:] * sw.view(bsz, 1)
+                fw_occ_raw = fw_occ.sum()
+                occ_loss = (occ_bce * fw_occ).sum() / fw_occ_raw.clamp(min=1.0) * (fw_occ_raw > 0.0).float()
+                total_loss = total_loss + w_occ_v1 * occ_loss
+            else:
+                occ_loss = zero
+
+            if occ_sub is not None and self._enable_joint_empty and t_len > 1:
+                assert gt_vis_prop is not None
+                occ_sub_je = torch.where(w_jemp_v1 > 0.0, occ_sub, 0.0) if cc_ns_v1 else occ_sub
+                has_vp_je = vf[:, 1:] if pv_prop is None else ((pv_prop.sum(dim=(2, 3, 4)) > 0.0).float() * vf[:, 1:])
+                fw_je = has_vp_je * sw.view(bsz, 1)
+                fw_je_sum = fw_je.sum().clamp(min=1.0)
+                emp_fw_je = fw_je * (1.0 - gt_vis_prop)
+                any_emp_je = (emp_fw_je.sum() > 0.0).float()
+                log_p = (F.logsigmoid(occ_sub_je).view(bsz, t_len - 1, 1, 1, 1) + F.logsigmoid(logits_prop)).clamp(max=-1e-6)
+                z_joint = log_p - torch.log((-torch.expm1(log_p)).clamp(min=1e-7))
+                if pv_prop is not None:
+                    z_joint = z_joint.masked_fill(pv_prop <= 0.5, -1e4)
+                hw_je = h * w
+                k_emp_je = min(max(1, self.empty_topk_pixels), hw_je)
+                if k_emp_je >= hw_je:
+                    frame_jemp = F.softplus(z_joint + sb[_SB_EMP_M]).mean(dim=(2, 3, 4))
+                else:
+                    top_zj = torch.topk(
+                        z_joint.reshape(bsz * (t_len - 1), hw_je), k=k_emp_je, dim=-1, largest=True, sorted=False
+                    ).values
+                    frame_jemp = F.softplus(top_zj + sb[_SB_EMP_M]).mean(dim=-1).reshape(bsz, t_len - 1)
+                joint_empty_loss = (frame_jemp * emp_fw_je).sum() / fw_je_sum * any_emp_je
+                total_loss = total_loss + w_jemp_v1 * joint_empty_loss
+            else:
+                joint_empty_loss = zero
+
+            aux_loss_total = zero
+            if aux_mask_logits and self._enable_aux and t_len > 1:
+                n_aux = len(aux_mask_logits)
+                for aux in aux_mask_logits:
+                    aux_f = aux.float()
+                    if cc_ns_v1:
+                        aux_f = torch.where(w_aux_v1 > 0.0, aux_f, 0.0)
+                    if aux_f.ndim == 4:
+                        aux_f = aux_f.unsqueeze(2)
+                    aux_prop = aux_f[:, 1:].contiguous()
+                    ha, wa = int(aux_prop.shape[-2]), int(aux_prop.shape[-1])
+                    if (ha, wa) != (h, w):
+                        b_a, t_a, c_a = aux_prop.shape[:3]
+                        aux_prop = F.interpolate(
+                            aux_prop.reshape(b_a * t_a, c_a, ha, wa),
+                            size=(h, w),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).reshape(b_a, t_a, c_a, h, w)
+                    _, _, a_loss = self._mask_loss_v1_core(aux_prop, targets_prop, pv_prop, vf[:, 1:], sw, sbank=sb)
+                    aux_loss_total = aux_loss_total + (a_loss / float(n_aux))
+                total_loss = total_loss + w_aux_v1 * aux_loss_total
+
+            if corr_aux_dict and use_corr_v1 and t_len > 1:
+                _cad_v1 = _mask_corr_aux_tree(corr_aux_dict, w_corr_v1) if cc_ns_v1 else corr_aux_dict
+                corr_aux_loss = compute_corr_aux_loss(
+                    _cad_v1, targets, gt_vis_prop,
+                    valid_frame_mask=vf[:, 1:], sample_weights=sw, dice_eps=sb[_SB_DICE_EPS],  # type: ignore[arg-type]
+                )
+                total_loss = total_loss + w_corr_v1 * corr_aux_loss
+            else:
+                corr_aux_loss = zero
+
+            if point_logits is not None and point_coords is not None and use_pr_v1 and t_len > 1:
+                _pl_v1 = torch.where(w_pr_v1 > 0.0, point_logits, 0.0) if cc_ns_v1 else point_logits
+                _pc_v1 = (
+                    torch.where(w_pr_v1 > 0.0, point_coords, 0.0)
+                    if (cc_ns_v1 and point_coords.is_floating_point())
+                    else point_coords
+                )
+                pointrend_loss = compute_pointrend_loss(
+                    _pl_v1, _pc_v1, targets, gt_vis=gt_vis_prop,
+                    valid_frame_mask=vf[:, 1:], ignore_pixel_mask=ign_full,
+                    point_valid=point_valid, sample_weights=sw,
+                )
+                total_loss = total_loss + w_pr_v1 * pointrend_loss
+            else:
+                pointrend_loss = zero
+
+            if pass1_mask_logits_s4 is not None and use_p1_v1 and t_len > 1:
+                p1_f = pass1_mask_logits_s4.float()
+                if cc_ns_v1:
+                    p1_f = torch.where(w_p1_v1 > 0.0, p1_f, 0.0)
+                if p1_f.ndim == 4:
+                    p1_f = p1_f.unsqueeze(2)
+                p1_prop = p1_f[:, 1:].contiguous()
+                h4_p, w4_p = int(p1_prop.shape[-2]), int(p1_prop.shape[-1])
+                if (h4_p, w4_p) != (h, w):
+                    b_p, t_p, c_p = p1_prop.shape[:3]
+                    p1_up = F.interpolate(
+                        p1_prop.reshape(b_p * t_p, c_p, h4_p, w4_p),
+                        size=(h, w),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).reshape(b_p, t_p, c_p, h, w)
+                else:
+                    p1_up = p1_prop
+                _, _, pass1_s4_loss = self._mask_loss_v1_core(p1_up, targets_prop, pv_prop, vf[:, 1:], sw, sbank=sb)
+                total_loss = total_loss + w_p1_v1 * pass1_s4_loss
+            else:
+                pass1_s4_loss = zero
+
+            if unc_logits is not None and pass1_mask_logits_s4 is not None and use_unc_v1 and t_len > 1:
+                _ul_v1 = torch.where(w_unc_v1 > 0.0, unc_logits, 0.0) if cc_ns_v1 else unc_logits
+                _p1u_v1 = torch.where(w_unc_v1 > 0.0, pass1_mask_logits_s4, 0.0) if cc_ns_v1 else pass1_mask_logits_s4
+                unc_loss = compute_uncertainty_loss(
+                    _ul_v1, _p1u_v1, targets, gt_vis=gt_vis_prop,
+                    valid_frame_mask=vf[:, 1:], ignore_pixel_mask=ign_full, sample_weights=sw,
+                )
+                total_loss = total_loss + w_unc_v1 * unc_loss
+            else:
+                unc_loss = zero
+
+            if distractor_mask is not None and use_dist_v1 and t_len > 1:
+                _dm_v1 = (
+                    torch.where(w_dist_v1 > 0.0, distractor_mask, 0.0)
+                    if (cc_ns_v1 and distractor_mask.is_floating_point())
+                    else distractor_mask
+                )
+                dist_loss = compute_distractor_loss(
+                    logits, targets, _dm_v1,
+                    valid_frame_mask=vf, ignore_pixel_mask=ign_full, sample_weights=sw,
+                    margin=sb[_SB_DIST_M], gamma=sb[_SB_DIST_G],
+                    guard_radius=self.distractor_guard_radius, slice_prop=True,
+                )
+                total_loss = total_loss + w_dist_v1 * dist_loss
+            else:
+                dist_loss = zero
+
+            jemp_det = joint_empty_loss.detach()
+            dist_det = dist_loss.detach()
+            occ_det = occ_loss.detach()
+            recon_det_v1 = recon_loss.detach()
+            aux_det_v1 = aux_loss_total.detach()
+            corr_det_v1 = corr_aux_loss.detach()
+            pr_det_v1 = pointrend_loss.detach()
+            p1_det_v1 = pass1_s4_loss.detach()
+            unc_det_v1 = unc_loss.detach()
+            if cc_ns_v1:
+                jemp_det = torch.where(w_jemp_v1 > 0.0, jemp_det, 0.0)
+                dist_det = torch.where(w_dist_v1 > 0.0, dist_det, 0.0)
+                occ_det = torch.where(w_occ_v1 > 0.0, occ_det, 0.0)
+                recon_det_v1 = torch.where(w_recon_v1 > 0.0, recon_det_v1, 0.0)
+                aux_det_v1 = torch.where(w_aux_v1 > 0.0, aux_det_v1, 0.0)
+                corr_det_v1 = torch.where(w_corr_v1 > 0.0, corr_det_v1, 0.0)
+                pr_det_v1 = torch.where(w_pr_v1 > 0.0, pr_det_v1, 0.0)
+                p1_det_v1 = torch.where(w_p1_v1 > 0.0, p1_det_v1, 0.0)
+                unc_det_v1 = torch.where(w_unc_v1 > 0.0, unc_det_v1, 0.0)
+            losses8_det = torch.stack(
+                [prop_bf.detach(), zero, prop_dice.detach(), zero, zero, jemp_det, dist_det, occ_det],
+                dim=0,
+            )
+            s4_l2_det = torch.stack([p1_det_v1, unc_det_v1], dim=0)
+            return (
+                total_loss, losses8_det, s4_l2_det,
+                recon_det_v1, aux_det_v1, corr_det_v1, pr_det_v1,
+            )
+
     def _core_forward(
         self,
         mask_logits: torch.Tensor,
@@ -7795,8 +9877,41 @@ class VOSLossQ4(nn.Module):
         distractor_mask: torch.Tensor | None,
         eff_w8_buf: torch.Tensor,
         lov_seed_buf: torch.Tensor,
+        sbank: torch.Tensor | None = None,
+        *,
+        eff_en_corr: bool | None = None,
+        eff_en_pr: bool | None = None,
+        eff_en_p1: bool | None = None,
+        eff_en_unc: bool | None = None,
+        eff_en_dist: bool | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Pure-tensor zero-graph-break Q4 core (ZERO `.item()`, ZERO full-res FP32 copies, 1-dot 8-loss combine!)."""
+        sb = (
+            sbank
+            if sbank is not None
+            else (
+                _vos_q4_snap_mod_buf_op(
+                    mask_logits.detach(), _ensure_lov_seed_slot(self), "_buf_scalar_bank", [len(_VOS_Q4_SCALAR_FIELDS)]
+                )
+                if torch.compiler.is_compiling()
+                else _snap_ro_buf(self._buf_scalar_bank)
+            )
+        )
+        use_corr_c = self._enable_corr_aux if eff_en_corr is None else eff_en_corr
+        use_pr_c = self._enable_pointrend if eff_en_pr is None else eff_en_pr
+        use_p1_c = self._enable_pass1_aux if eff_en_p1 is None else eff_en_p1
+        use_unc_c = self._enable_unc if eff_en_unc is None else eff_en_unc
+        use_dist_c = self._enable_distractor if eff_en_dist is None else eff_en_dist
+        if self.loss_version != "v2":
+            return self._v1_core_forward(
+                mask_logits, target_masks, occ_logits, valid_frame_mask, ignore_pixel_mask,
+                sample_weights, aux_mask_logits, corr_aux_dict, eff_corr_w_buf,
+                point_logits, point_coords, point_valid, eff_pr_w_buf,
+                unc_logits, pass1_mask_logits_s4, eff_s4_w2_buf, distractor_mask, eff_w8_buf,
+                sbank=sb,
+                eff_en_corr=use_corr_c, eff_en_pr=use_pr_c, eff_en_p1=use_p1_c,
+                eff_en_unc=use_unc_c, eff_en_dist=use_dist_c,
+            )
         with torch.amp.autocast(device_type=mask_logits.device.type, enabled=False):
             logits_in = mask_logits.unsqueeze(2) if mask_logits.ndim == 4 else mask_logits
             targets_in = target_masks.unsqueeze(2) if target_masks.ndim == 4 else target_masks
@@ -7848,7 +9963,7 @@ class VOSLossQ4(nn.Module):
                     ).reshape(bsz, t_len, 1, h, w)
                 ign_full = ign.to(device=dev)
 
-            do_dist = (distractor_mask is not None) and self._enable_distractor and (t_len > 1)
+            do_dist = (distractor_mask is not None) and use_dist_c and (t_len > 1)
             dist_full: torch.Tensor | None = None
             if do_dist:
                 assert distractor_mask is not None
@@ -7870,10 +9985,67 @@ class VOSLossQ4(nn.Module):
             do_jemp = (occ_logits is not None) and self._enable_joint_empty and (t_len > 1)
             do_occ = (occ_logits is not None) and self._enable_occ and (t_len > 1)
             need_occ = do_jemp or do_occ
+            eff_ohem_pw_buf = sb[_SB_OHEM_PW] if self._enable_ohem_pw else self._buf_one
+            eff_scale_area_buf = sb[_SB_SA_B] if self._enable_scale_area else self._buf_zero
+            eff_occ_pw_buf = sb[_SB_OCC_PW] if self._enable_occ_pw else self._buf_one
+            b_ohem_w = sb[_SB_OHEM_W]
+            b_ohem_tf = sb[_SB_OHEM_TF]
+            b_bd_w = sb[_SB_BD_W]
+            b_ohem_ls = sb[_SB_OHEM_LS]
+            b_tv_w = sb[_SB_TV_W]
+            b_tv_a = sb[_SB_TV_A]
+            b_tv_b = sb[_SB_TV_B]
+            b_dice_eps = sb[_SB_DICE_EPS]
+            b_emp_w = sb[_SB_EMP_W]
+            b_emp_m = sb[_SB_EMP_M]
+            b_sa_ref = sb[_SB_SA_REF]
+            b_sa_min = sb[_SB_SA_MIN]
+            b_sa_max = sb[_SB_SA_MAX]
+            b_dist_m = sb[_SB_DIST_M]
+            b_dist_g = sb[_SB_DIST_G]
+            b_occ_fg = sb[_SB_OCC_FG]
+            b_recon_w = sb[_SB_RECON_W]
+            b_aux_w = sb[_SB_AUX_W]
+            cc_ns_v2 = bool(self._compile_core) and not bool(self.__dict__.get("_sticky_enable_gates", False))
+            if cc_ns_v2:
+                eff_w8_buf = eff_w8_buf.clamp(min=0.0)
+                eff_s4_w2_buf = eff_s4_w2_buf.clamp(min=0.0)
+                eff_corr_w_buf = eff_corr_w_buf.clamp(min=0.0)
+                eff_pr_w_buf = eff_pr_w_buf.clamp(min=0.0)
+                b_recon_w = b_recon_w.clamp(min=0.0)
+                b_aux_w = b_aux_w.clamp(min=0.0)
+                b_ohem_w = b_ohem_w.clamp(min=0.0)
+                b_tv_w = b_tv_w.clamp(min=0.0)
+                b_emp_w = b_emp_w.clamp(min=0.0)
+            if cc_ns_v2 and occ_logits is not None and need_occ:
+                if do_occ and do_jemp:
+                    _occ_active_m = (eff_w8_buf[7] > 0.0) | (eff_w8_buf[5] > 0.0)
+                elif do_occ:
+                    _occ_active_m = eff_w8_buf[7] > 0.0
+                else:
+                    _occ_active_m = eff_w8_buf[5] > 0.0
+                occ_logits = torch.where(_occ_active_m, occ_logits, 0.0)
+            if cc_ns_v2 and do_dist and dist_full.is_floating_point():
+                dist_full = torch.where(eff_w8_buf[6] > 0.0, dist_full, 0.0)
+                dist_prop = dist_full[:, 1:]
 
             if not compiling:
                 # Super-lean eager path: 0 SliceBackward0, 0 AddBackward0, 0 aten::dot, 0 aten::mul!
                 if t_len > 1:
+                    logits_main = logits_in
+                    targets_main = targets_in
+                    ign_main = ign_full if has_ign else empty_f
+                    if cc_ns_v2 and self._enable_prompt_recon:
+                        logits_main = torch.cat(
+                            [torch.where(b_recon_w > 0.0, logits_in[:, :1], 0.0), logits_in[:, 1:]], dim=1
+                        )
+                        targets_main = torch.cat(
+                            [torch.where(b_recon_w > 0.0, targets_in[:, :1], 0.0), targets_in[:, 1:]], dim=1
+                        )
+                        if has_ign and ign_full is not None and ign_full.is_floating_point():
+                            ign_main = torch.cat(
+                                [torch.where(b_recon_w > 0.0, ign_full[:, :1], 0.0), ign_full[:, 1:]], dim=1
+                            )
                     main_cfg = (
                         has_ign, need_occ, do_dist, self._enable_prompt_recon,
                         self.ohem_min_pixels, self.boundary_radius, self.empty_topk_pixels,
@@ -7884,40 +10056,47 @@ class VOSLossQ4(nn.Module):
                         self._py_lov_seed, st, use_cache,
                     )
                     total_loss, losses8_det, recon_det, gt_vis_prop, scale_w_prop = _VOSQ4MainLossFn.apply(
-                        logits_in,
+                        logits_main,
                         occ_logits if need_occ else empty_f,
-                        targets_in,
-                        ign_full if has_ign else empty_f,
+                        targets_main,
+                        ign_main,
                         dist_full if do_dist else empty_f,
                         vf_prop, vf_t0, sw, eff_w8_buf,
-                        self._buf_ohem_weight, self._buf_ohem_top_frac, self._buf_ohem_pos_weight,
-                        self._buf_boundary_weight, self._buf_ohem_label_smoothing, self._buf_tversky_weight,
-                        self._buf_tversky_alpha, self._buf_tversky_beta, self._buf_dice_eps,
-                        self._buf_empty_max_logit_weight, self._buf_empty_max_logit_margin,
-                        self._buf_scale_area_beta, self._buf_scale_area_ref,
-                        self._buf_scale_area_min, self._buf_scale_area_max,
-                        self._buf_distractor_margin, self._buf_distractor_gamma,
-                        self._buf_occ_pos_weight, self._buf_occ_focal_gamma,
-                        self._buf_prompt_recon_weight, lov_seed_buf, main_cfg,
+                        b_ohem_w, b_ohem_tf, eff_ohem_pw_buf,
+                        b_bd_w, b_ohem_ls, b_tv_w,
+                        b_tv_a, b_tv_b, b_dice_eps,
+                        b_emp_w, b_emp_m,
+                        eff_scale_area_buf, b_sa_ref,
+                        b_sa_min, b_sa_max,
+                        b_dist_m, b_dist_g,
+                        eff_occ_pw_buf, b_occ_fg,
+                        b_recon_w, lov_seed_buf, main_cfg,
                     )
                 else:
-                    total_loss = logits_in.reshape(-1)[:1].sum().float() * 0.0
+                    total_loss = logits_in.reshape(-1)[:0].sum(dtype=torch.float32)
                     losses8_det = torch.zeros((8,), dtype=torch.float32, device=dev)
                     gt_vis_prop = None
                     scale_w_prop = None
                     if self._enable_prompt_recon:
+                        l_t0_e = torch.where(b_recon_w > 0.0, logits_in[:, :1], 0.0) if cc_ns_v2 else logits_in[:, :1]
+                        t_t0_e = torch.where(b_recon_w > 0.0, targets_in[:, :1], 0.0) if cc_ns_v2 else targets_in[:, :1]
+                        i_t0_e = (
+                            torch.where(b_recon_w > 0.0, ign_t0, 0.0)
+                            if (cc_ns_v2 and has_ign and ign_t0.is_floating_point())
+                            else ign_t0
+                        )
                         recon_loss = self._call_lw_v2(
-                            logits_in[:, :1], targets_in[:, :1], ign_t0, has_ign, vf_t0, sw,
+                            l_t0_e, t_t0_e, i_t0_e, has_ign, vf_t0, sw,
                             empty_f, False, empty_f, False,
-                            self._buf_ohem_weight, self._buf_ohem_pos_weight, self._buf_ohem_label_smoothing,
-                            self._buf_tversky_weight, self._buf_tversky_alpha, self._buf_tversky_beta,
-                            self._buf_dice_eps, self._buf_empty_max_logit_weight, self._buf_empty_max_logit_margin,
-                            self._buf_scale_area_beta, self._buf_scale_area_ref,
-                            self._buf_scale_area_min, self._buf_scale_area_max,
+                            b_ohem_w, eff_ohem_pw_buf, b_ohem_ls,
+                            b_tv_w, b_tv_a, b_tv_b,
+                            b_dice_eps, b_emp_w, b_emp_m,
+                            eff_scale_area_buf, b_sa_ref,
+                            b_sa_min, b_sa_max,
                             self.empty_topk_pixels, self._enable_ohem, self._enable_ohem_ls,
                             self._enable_tversky, self._enable_empty, False,
                         )
-                        total_loss = total_loss + self._buf_prompt_recon_weight * recon_loss
+                        total_loss = total_loss + b_recon_w * recon_loss
                         recon_det = recon_loss.detach()
                     else:
                         recon_det = zero
@@ -7934,13 +10113,13 @@ class VOSLossQ4(nn.Module):
                         occ_sub if need_occ else empty_f, need_occ,
                         dist_prop, do_dist,
                         vf_prop, sw, empty_f, False, empty_f, False,
-                        self._buf_ohem_top_frac, self._buf_ohem_pos_weight, self._buf_boundary_weight,
-                        self._buf_ohem_label_smoothing, self._buf_tversky_alpha, self._buf_tversky_beta,
-                        self._buf_dice_eps, self._buf_empty_max_logit_margin,
-                        self._buf_scale_area_beta, self._buf_scale_area_ref,
-                        self._buf_scale_area_min, self._buf_scale_area_max,
-                        self._buf_distractor_margin, self._buf_distractor_gamma,
-                        self._buf_occ_pos_weight, self._buf_occ_focal_gamma,
+                        b_ohem_tf, eff_ohem_pw_buf, b_bd_w,
+                        b_ohem_ls, b_tv_a, b_tv_b,
+                        b_dice_eps, b_emp_m,
+                        eff_scale_area_buf, b_sa_ref,
+                        b_sa_min, b_sa_max,
+                        b_dist_m, b_dist_g,
+                        eff_occ_pw_buf, b_occ_fg,
                         lov_seed_buf,
                         self.ohem_min_pixels, self.boundary_radius, self.empty_topk_pixels,
                         self.lovasz_num_points, self.distractor_guard_radius, self.lovasz_error_ordered,
@@ -7951,24 +10130,31 @@ class VOSLossQ4(nn.Module):
                     total_loss = torch.dot(losses8, eff_w8_buf)
                     losses8_det = losses8.detach()
                 else:
-                    total_loss = logits_in.reshape(-1)[:1].sum().float() * 0.0
+                    total_loss = logits_in.reshape(-1)[:0].sum(dtype=torch.float32)
                     losses8_det = torch.zeros((8,), dtype=torch.float32, device=dev)
                     gt_vis_prop = None
                     scale_w_prop = None
 
                 if self._enable_prompt_recon:
+                    l_t0_c = torch.where(b_recon_w > 0.0, logits_in[:, :1], 0.0) if cc_ns_v2 else logits_in[:, :1]
+                    t_t0_c = torch.where(b_recon_w > 0.0, targets_in[:, :1], 0.0) if cc_ns_v2 else targets_in[:, :1]
+                    i_t0_c = (
+                        torch.where(b_recon_w > 0.0, ign_t0, 0.0)
+                        if (cc_ns_v2 and has_ign and ign_t0.is_floating_point())
+                        else ign_t0
+                    )
                     recon_loss = self._call_lw_v2(
-                        logits_in[:, :1], targets_in[:, :1], ign_t0, has_ign, vf_t0, sw,
+                        l_t0_c, t_t0_c, i_t0_c, has_ign, vf_t0, sw,
                         empty_f, False, empty_f, False,
-                        self._buf_ohem_weight, self._buf_ohem_pos_weight, self._buf_ohem_label_smoothing,
-                        self._buf_tversky_weight, self._buf_tversky_alpha, self._buf_tversky_beta,
-                        self._buf_dice_eps, self._buf_empty_max_logit_weight, self._buf_empty_max_logit_margin,
-                        self._buf_scale_area_beta, self._buf_scale_area_ref,
-                        self._buf_scale_area_min, self._buf_scale_area_max,
+                        b_ohem_w, eff_ohem_pw_buf, b_ohem_ls,
+                        b_tv_w, b_tv_a, b_tv_b,
+                        b_dice_eps, b_emp_w, b_emp_m,
+                        eff_scale_area_buf, b_sa_ref,
+                        b_sa_min, b_sa_max,
                         self.empty_topk_pixels, self._enable_ohem, self._enable_ohem_ls,
                         self._enable_tversky, self._enable_empty, False,
                     )
-                    total_loss = total_loss + self._buf_prompt_recon_weight * recon_loss
+                    total_loss = total_loss + b_recon_w * recon_loss
                     recon_det = recon_loss.detach()
                 else:
                     recon_det = zero
@@ -7981,6 +10167,8 @@ class VOSLossQ4(nn.Module):
                 aux_comp_acc: torch.Tensor | None = None
                 for aux in aux_mask_logits:
                     aux_in = aux.unsqueeze(2) if aux.ndim == 4 else aux
+                    if self._compile_core and not self.__dict__.get("_sticky_enable_gates", False):
+                        aux_in = torch.where(b_aux_w > 0.0, aux_in, 0.0)
                     ha, wa = int(aux_in.shape[-2]), int(aux_in.shape[-1])
                     if self.aux_native_res and (ha, wa) != (h, w):
                         if not compiling:
@@ -7991,12 +10179,12 @@ class VOSLossQ4(nn.Module):
                             )
                             a_weighted, a_raw = _VOSQ4AuxLwFn.apply(
                                 aux_in, targets_prop, ign_prop, vf_prop, sw, gt_vis_prop, scale_w_prop,
-                                self._buf_ohem_weight, self._buf_ohem_pos_weight, self._buf_ohem_label_smoothing,
-                                self._buf_tversky_weight, self._buf_tversky_alpha, self._buf_tversky_beta,
-                                self._buf_dice_eps, self._buf_empty_max_logit_weight, self._buf_empty_max_logit_margin,
-                                self._buf_scale_area_beta, self._buf_scale_area_ref,
-                                self._buf_scale_area_min, self._buf_scale_area_max,
-                                self._buf_aux_weight, aux_cfg,
+                                b_ohem_w, eff_ohem_pw_buf, b_ohem_ls,
+                                b_tv_w, b_tv_a, b_tv_b,
+                                b_dice_eps, b_emp_w, b_emp_m,
+                                eff_scale_area_buf, b_sa_ref,
+                                b_sa_min, b_sa_max,
+                                b_aux_w, aux_cfg,
                             )
                             total_loss = total_loss + a_weighted
                             aux_raw_acc = a_raw if aux_raw_acc is None else (aux_raw_acc + a_raw)
@@ -8006,11 +10194,11 @@ class VOSLossQ4(nn.Module):
                             a_loss = self._call_lw_v2(
                                 aux_prop, t_aux, ign_aux_buf if has_ign else empty_f, has_ign,
                                 vf_prop, sw, gt_vis_prop, True, scale_w_prop, True,
-                                self._buf_ohem_weight, self._buf_ohem_pos_weight, self._buf_ohem_label_smoothing,
-                                self._buf_tversky_weight, self._buf_tversky_alpha, self._buf_tversky_beta,
-                                self._buf_dice_eps, self._buf_empty_max_logit_weight, self._buf_empty_max_logit_margin,
-                                self._buf_scale_area_beta, self._buf_scale_area_ref,
-                                self._buf_scale_area_min, self._buf_scale_area_max,
+                                b_ohem_w, eff_ohem_pw_buf, b_ohem_ls,
+                                b_tv_w, b_tv_a, b_tv_b,
+                                b_dice_eps, b_emp_w, b_emp_m,
+                                eff_scale_area_buf, b_sa_ref,
+                                b_sa_min, b_sa_max,
                                 self.empty_topk_pixels, self._enable_ohem, self._enable_ohem_ls,
                                 self._enable_tversky, self._enable_empty, True,
                             )
@@ -8028,13 +10216,13 @@ class VOSLossQ4(nn.Module):
                         al8, _, _ = self._call_pixel_core(
                             aux_prop, targets_prop, ign_prop, has_ign, empty_f, False, empty_f, False,
                             vf_prop, sw, gt_vis_prop, True, scale_w_prop, True,
-                            self._buf_ohem_top_frac, self._buf_ohem_pos_weight, self._buf_boundary_weight,
-                            self._buf_ohem_label_smoothing, self._buf_tversky_alpha, self._buf_tversky_beta,
-                            self._buf_dice_eps, self._buf_empty_max_logit_margin,
-                            self._buf_scale_area_beta, self._buf_scale_area_ref,
-                            self._buf_scale_area_min, self._buf_scale_area_max,
-                            self._buf_distractor_margin, self._buf_distractor_gamma,
-                            self._buf_occ_pos_weight, self._buf_occ_focal_gamma,
+                            b_ohem_tf, eff_ohem_pw_buf, b_bd_w,
+                            b_ohem_ls, b_tv_a, b_tv_b,
+                            b_dice_eps, b_emp_m,
+                            eff_scale_area_buf, b_sa_ref,
+                            b_sa_min, b_sa_max,
+                            b_dist_m, b_dist_g,
+                            eff_occ_pw_buf, b_occ_fg,
                             lov_seed_buf,
                             self.ohem_min_pixels, self.boundary_radius, self.empty_topk_pixels,
                             self.lovasz_num_points, self.distractor_guard_radius, self.lovasz_error_ordered,
@@ -8042,11 +10230,11 @@ class VOSLossQ4(nn.Module):
                             self._enable_tversky, self._enable_bd_tversky, self._enable_empty,
                             False, self._enable_lovasz, False, False, False, False, False,
                         )
-                        a_loss = torch.dot(al8, self._buf_w8)
+                        a_loss = torch.dot(al8, eff_w8_buf)
                         aux_comp_acc = a_loss if aux_comp_acc is None else (aux_comp_acc + a_loss)
                 if aux_comp_acc is not None:
                     aux_c = aux_comp_acc if n_aux == 1 else (aux_comp_acc * inv_n_aux)
-                    total_loss = total_loss + self._buf_aux_weight * aux_c
+                    total_loss = total_loss + b_aux_w * aux_c
                     aux_raw_acc = aux_c.detach() if aux_raw_acc is None else (aux_raw_acc * inv_n_aux + aux_c.detach())
                     aux_det = aux_raw_acc
                 else:
@@ -8055,20 +10243,27 @@ class VOSLossQ4(nn.Module):
             else:
                 aux_det = zero
 
-            if corr_aux_dict and self._enable_corr_aux and t_len > 1:
+            if corr_aux_dict and use_corr_c and t_len > 1:
+                _cad_in = _mask_corr_aux_tree(corr_aux_dict, eff_corr_w_buf) if cc_ns_v2 else corr_aux_dict
                 corr_aux_loss = compute_corr_aux_loss(
-                    corr_aux_dict, targets_in.float(), gt_vis_prop,
+                    _cad_in, targets_in.float(), gt_vis_prop,
                     valid_frame_mask=vf_prop, sample_weights=sw,
-                    dice_eps=self._buf_dice_eps,  # type: ignore[arg-type]
+                    dice_eps=b_dice_eps,  # type: ignore[arg-type]
                 )
                 total_loss = total_loss + eff_corr_w_buf * corr_aux_loss
                 corr_det = corr_aux_loss.detach()
             else:
                 corr_det = zero
 
-            if point_logits is not None and point_coords is not None and self._enable_pointrend and t_len > 1:
+            if point_logits is not None and point_coords is not None and use_pr_c and t_len > 1:
+                _pl_in = torch.where(eff_pr_w_buf > 0.0, point_logits, 0.0) if cc_ns_v2 else point_logits
+                _pc_in = (
+                    torch.where(eff_pr_w_buf > 0.0, point_coords, 0.0)
+                    if (cc_ns_v2 and point_coords.is_floating_point())
+                    else point_coords
+                )
                 pointrend_loss = compute_pointrend_loss(
-                    point_logits, point_coords, targets_in.float(), gt_vis=gt_vis_prop,
+                    _pl_in, _pc_in, targets_in.float(), gt_vis=gt_vis_prop,
                     valid_frame_mask=vf_prop,
                     ignore_pixel_mask=ign_full.float().clamp(0.0, 1.0) if ign_full is not None else None,
                     point_valid=point_valid, sample_weights=sw,
@@ -8078,11 +10273,11 @@ class VOSLossQ4(nn.Module):
             else:
                 pr_det = zero
 
-            want_p1 = (pass1_mask_logits_s4 is not None) and self._enable_pass1_aux and (t_len > 1)
+            want_p1 = (pass1_mask_logits_s4 is not None) and use_p1_c and (t_len > 1)
             want_unc = (
                 (unc_logits is not None)
                 and (pass1_mask_logits_s4 is not None)
-                and self._enable_unc
+                and use_unc_c
                 and (t_len > 1)
             )
             if want_p1 or want_unc:
@@ -8094,6 +10289,18 @@ class VOSLossQ4(nn.Module):
                     ul_in = unc_logits.unsqueeze(2) if unc_logits.ndim == 4 else unc_logits
                 else:
                     ul_in = p1_in.detach()
+                if cc_ns_v2:
+                    if want_unc:
+                        _p1_for_unc = torch.where(
+                            eff_s4_w2_buf[1] > 0.0,
+                            torch.nan_to_num(p1_in.detach(), nan=-1.0, posinf=1.0, neginf=-1.0),
+                            0.0,
+                        )
+                        p1_in = torch.where(eff_s4_w2_buf[0] > 0.0, p1_in, _p1_for_unc) if want_p1 else _p1_for_unc
+                        ul_in = torch.where(eff_s4_w2_buf[1] > 0.0, ul_in, 0.0)
+                    else:
+                        p1_in = torch.where(eff_s4_w2_buf[0] > 0.0, p1_in, 0.0)
+                        ul_in = p1_in.detach()
 
                 if ul_in.shape == p1_in.shape:
                     if not compiling:
@@ -8105,9 +10312,9 @@ class VOSLossQ4(nn.Module):
                         s4_total, s4_l2_det = _VOSQ4S4FullFn.apply(
                             p1_in, ul_in, targets_prop, ign_prop, vf_prop, sw, gt_vis_prop, scale_w_prop,
                             eff_s4_w2_buf,
-                            self._buf_ohem_weight, self._buf_ohem_pos_weight, self._buf_tversky_weight,
-                            self._buf_tversky_alpha, self._buf_tversky_beta, self._buf_dice_eps,
-                            self._buf_empty_max_logit_weight, self._buf_empty_max_logit_margin,
+                            b_ohem_w, eff_ohem_pw_buf, b_tv_w,
+                            b_tv_a, b_tv_b, b_dice_eps,
+                            b_emp_w, b_emp_m,
                             s4_cfg,
                         )
                         total_loss = total_loss + s4_total
@@ -8115,9 +10322,9 @@ class VOSLossQ4(nn.Module):
                         l2_s4 = self._call_s4_unc_pass1(
                             p1_in[:, 1:], ul_in[:, 1:], targets_prop, ign_prop, has_ign, vf_prop, sw,
                             gt_vis_prop, scale_w_prop,
-                            self._buf_ohem_weight, self._buf_ohem_pos_weight, self._buf_tversky_weight,
-                            self._buf_tversky_alpha, self._buf_tversky_beta, self._buf_dice_eps,
-                            self._buf_empty_max_logit_weight, self._buf_empty_max_logit_margin,
+                            b_ohem_w, eff_ohem_pw_buf, b_tv_w,
+                            b_tv_a, b_tv_b, b_dice_eps,
+                            b_emp_w, b_emp_m,
                             self.empty_topk_pixels, want_p1, self._enable_ohem, self._enable_tversky,
                             self._enable_empty, want_unc,
                         )
@@ -8129,9 +10336,9 @@ class VOSLossQ4(nn.Module):
                         l2_p1 = self._call_s4_unc_pass1(
                             p1_sub, p1_sub.detach(), targets_prop, ign_prop, has_ign, vf_prop, sw,
                             gt_vis_prop, scale_w_prop,
-                            self._buf_ohem_weight, self._buf_ohem_pos_weight, self._buf_tversky_weight,
-                            self._buf_tversky_alpha, self._buf_tversky_beta, self._buf_dice_eps,
-                            self._buf_empty_max_logit_weight, self._buf_empty_max_logit_margin,
+                            b_ohem_w, eff_ohem_pw_buf, b_tv_w,
+                            b_tv_a, b_tv_b, b_dice_eps,
+                            b_emp_w, b_emp_m,
                             self.empty_topk_pixels, True, self._enable_ohem, self._enable_tversky,
                             self._enable_empty, False,
                         )
@@ -8141,8 +10348,10 @@ class VOSLossQ4(nn.Module):
                         p1_val = zero
                     if want_unc:
                         assert unc_logits is not None
+                        _ul_s4 = torch.where(eff_s4_w2_buf[1] > 0.0, unc_logits, 0.0) if cc_ns_v2 else unc_logits
+                        _p1_s4 = torch.where(eff_s4_w2_buf[1] > 0.0, pass1_mask_logits_s4, 0.0) if cc_ns_v2 else pass1_mask_logits_s4
                         unc_val = compute_uncertainty_loss(
-                            unc_logits, pass1_mask_logits_s4, targets_in.float(),
+                            _ul_s4, _p1_s4, targets_in.float(),
                             gt_vis=gt_vis_prop, valid_frame_mask=vf_prop,
                             ignore_pixel_mask=ign_full.float().clamp(0.0, 1.0) if ign_full is not None else None,
                             sample_weights=sw,
@@ -8153,6 +10362,15 @@ class VOSLossQ4(nn.Module):
                     s4_l2_det = torch.stack([p1_val.detach(), unc_val.detach()], dim=0)
             else:
                 s4_l2_det = torch.zeros((2,), dtype=torch.float32, device=dev)
+
+            if cc_ns_v2:
+                # Match non-sticky `VOSLoss` metrics (`0.0` for terms annealed to `0.0`) with `0` Dynamo recompiles (`#1851-3`).
+                losses8_det = torch.where(eff_w8_buf > 0.0, losses8_det, 0.0)
+                s4_l2_det = torch.where(eff_s4_w2_buf > 0.0, s4_l2_det, 0.0)
+                recon_det = torch.where(b_recon_w > 0.0, recon_det, 0.0)
+                aux_det = torch.where(b_aux_w > 0.0, aux_det, 0.0)
+                corr_det = torch.where(eff_corr_w_buf > 0.0, corr_det, 0.0)
+                pr_det = torch.where(eff_pr_w_buf > 0.0, pr_det, 0.0)
 
             return (total_loss, losses8_det, s4_l2_det, recon_det, aux_det, corr_det, pr_det)
 
@@ -8180,121 +10398,294 @@ class VOSLossQ4(nn.Module):
         distractor_loss_weight: float | None = None,
         return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        if self.loss_version != "v2":
-            base_v1 = self.__dict__.get("_base_v1")
-            if base_v1 is None:
-                base_v1 = VOSLoss(
-                    loss_version="v1", bce_weight=self.bce_weight, focal_weight=self.focal_weight,
-                    focal_gamma=self.focal_gamma, focal_alpha=self.focal_alpha, dice_weight=self.dice_weight,
-                    boundary_weight=self.boundary_weight, boundary_radius=self.boundary_radius,
-                    occ_weight=self.occ_weight, prompt_recon_weight=self.prompt_recon_weight,
-                    aux_weight=self.aux_weight, dice_eps=self.dice_eps, corr_aux_weight=self.corr_aux_weight,
-                    occ_pos_weight=self.occ_pos_weight, occ_focal_gamma=self.occ_focal_gamma,
-                    joint_empty_weight=self.joint_empty_weight, pointrend_weight=self.pointrend_weight,
-                    unc_weight=self.unc_weight, pass1_aux_weight=self.pass1_aux_weight,
-                    distractor_loss_weight=self.distractor_loss_weight,
-                    distractor_margin=self.distractor_margin,
-                    distractor_gamma=self.distractor_gamma,
-                    distractor_guard_radius=self.distractor_guard_radius,
-                )
-            return base_v1(
-                mask_logits, target_masks, occ_logits=occ_logits, valid_frame_mask=valid_frame_mask,
-                ignore_pixel_mask=ignore_pixel_mask, sample_weights=sample_weights,
-                aux_mask_logits=aux_mask_logits, corr_aux_dict=corr_aux_dict, corr_aux_weight=corr_aux_weight,
-                point_logits=point_logits, point_coords=point_coords, point_valid=point_valid,
-                pointrend_weight=pointrend_weight, unc_logits=unc_logits,
-                pass1_mask_logits_s4=pass1_mask_logits_s4, unc_weight=unc_weight,
-                pass1_aux_weight=pass1_aux_weight, distractor_mask=distractor_mask,
-                distractor_loss_weight=distractor_loss_weight, return_metrics=return_metrics,
-            )
-
-        if self._buf_aux_weight.device != mask_logits.device:
+        compiling = torch.compiler.is_compiling()
+        if not compiling and self._buf_aux_weight.device != mask_logits.device:
             self.to(mask_logits.device)
+        _Q4_GATE_CFG_KEYS = (
+            "_enable_focal", "_enable_boundary", "_enable_occ", "_enable_prompt_recon",
+            "_enable_aux", "_enable_ohem", "_enable_ohem_pw", "_enable_ohem_ls",
+            "_enable_lovasz", "_enable_tversky", "_enable_bd_tversky", "_enable_corr_aux",
+            "_enable_empty", "_enable_scale_area", "_enable_occ_pw", "_enable_occ_focal",
+            "_enable_joint_empty", "_enable_pointrend", "_enable_unc", "_enable_pass1_aux",
+            "_enable_distractor", "_fixed_lovasz_seed", "loss_version", "aux_native_res",
+            "lovasz_error_ordered", "lovasz_num_points", "ohem_min_pixels", "boundary_radius",
+            "empty_topk_pixels", "distractor_guard_radius",
+        )
+        saved_live_gates: dict[str, Any] | None = None
+        saved_live_py_sc: dict[str, float] | None = None
+        replay_lk: threading.RLock | None = None
+        if not compiling:
+            ckpt_stack = _loss_ckpt_active_stack_with_inv()
+            if ckpt_stack:
+                d_self = self.__dict__
+                (rep_gates, rep_py_sc), gate_was_replayed = _loss_ckpt_record_or_replay_ex(
+                    lambda: (
+                        {k: d_self[k] for k in _Q4_GATE_CFG_KEYS if k in d_self},
+                        dict(self._py_scalars),
+                    ),
+                    stack_info=ckpt_stack,
+                    sac_op_tag="q4_gate_snap",
+                )
+                if gate_was_replayed:
+                    replay_lk = _get_ckpt_replay_lock(self)
+                    replay_lk.acquire()
+                    saved_live_gates = {k: d_self[k] for k in rep_gates if k in d_self}
+                    saved_live_py_sc = dict(self._py_scalars)
+                    d_self.update(rep_gates)
+                    self._py_scalars.clear()
+                    self._py_scalars.update(rep_py_sc)
 
-        if self._enable_lovasz and not self._fixed_lovasz_seed:
-            self._py_lov_seed += 1
-            if self._compile_core or torch.compiler.is_compiling():
-                self._buf_lov_seed.add_(1)
+        saved_py_seed = self._py_lov_seed
+        restore_py_seed = False
+        try:
+            if self.loss_version == "v2" and self._enable_lovasz and not self._fixed_lovasz_seed:
+                if compiling:
+                    lov_seed_for_fwd = _vos_q4_advance_lov_seed_op(
+                        mask_logits.detach(), _ensure_lov_seed_slot(self), 1, False
+                    )
+                else:
+                    def _adv_q4_lov_seed() -> tuple[int, torch.Tensor]:
+                        self._py_lov_seed += 1
+                        with _private_ro_ctx(self._buf_lov_seed):
+                            if self._compile_core:
+                                self._buf_lov_seed.detach().add_(1)
+                            return int(self._py_lov_seed), self._buf_lov_seed.detach().clone()
 
-        if corr_aux_weight is None:
-            eff_corr_buf = self._buf_corr_aux_weight
-        else:
-            cw = max(0.0, float(corr_aux_weight))
-            if cw > 0.0:
-                self._enable_corr_aux = True
-            with torch.no_grad():
-                self._buf_call_corr_aux_weight.fill_(cw)
-                eff_corr_buf = self._buf_call_corr_aux_weight.clone()
+                    (rec_py_seed, rec_buf_seed), restore_py_seed = _loss_ckpt_record_or_replay_ex(
+                        _adv_q4_lov_seed, sac_op_tag="q4_adv_lov_seed"
+                    )
+                    self._py_lov_seed = int(rec_py_seed)
+                    if rec_buf_seed.device == mask_logits.device:
+                        lov_seed_for_fwd = rec_buf_seed
+                    else:
+                        with _private_ro_ctx(rec_buf_seed):
+                            lov_seed_for_fwd = rec_buf_seed.to(device=mask_logits.device)
+            else:
+                lov_seed_for_fwd = (
+                    _vos_q4_advance_lov_seed_op(mask_logits.detach(), _ensure_lov_seed_slot(self), 0, False)
+                    if compiling
+                    else self._buf_lov_seed
+                )
 
-        if pointrend_weight is None:
-            eff_pr_buf = self._buf_pointrend_weight
-        else:
-            pw = max(0.0, float(pointrend_weight))
-            if pw > 0.0:
-                self._enable_pointrend = True
-            with torch.no_grad():
-                self._buf_call_pointrend_weight.fill_(pw)
-                eff_pr_buf = self._buf_call_pointrend_weight.clone()
+            eager_sbank: torch.Tensor | None = None
+            if compiling:
+                eager_sbank = _vos_q4_snap_mod_buf_op(
+                    mask_logits.detach(), _ensure_lov_seed_slot(self), "_buf_scalar_bank", [len(_VOS_Q4_SCALAR_FIELDS)]
+                )
+            elif not self._compile_core:
+                eager_sbank = _snap_ro_buf(self._buf_scalar_bank)
 
-        if pass1_aux_weight is None and unc_weight is None:
-            eff_s4_w2_buf = self._buf_s4_w2
-        else:
-            with torch.no_grad():
-                self._buf_call_s4_w2.copy_(self._buf_s4_w2)
-                if pass1_aux_weight is not None:
-                    p1w = max(0.0, float(pass1_aux_weight))
-                    if p1w > 0.0:
-                        self._enable_pass1_aux = True
-                    self._buf_call_s4_w2[0].fill_(p1w)
-                if unc_weight is not None:
-                    uw = max(0.0, float(unc_weight))
-                    if uw > 0.0:
-                        self._enable_unc = True
-                    self._buf_call_s4_w2[1].fill_(uw)
-                eff_s4_w2_buf = self._buf_call_s4_w2.clone()
-
-        if distractor_loss_weight is None:
-            eff_w8_buf = self._buf_w8
-        else:
-            dw = max(0.0, float(distractor_loss_weight))
-            if dw > 0.0:
-                self._enable_distractor = True
-            with torch.no_grad():
-                self._buf_call_w8.copy_(self._buf_w8)
-                self._buf_call_w8[6].fill_(dw)
-                eff_w8_buf = self._buf_call_w8.clone()
-
-        # Match `eda7b58` `CompilableVOSLoss`: uniform bool tensor when distractor is active -> 0 Dynamo recompiles!
-        eff_dist_mask: torch.Tensor | None
-        if self._enable_distractor:
-            t_shape = target_masks.shape
-            t_bsz, t_t = int(t_shape[0]), int(t_shape[1])
-            t_h, t_w = int(t_shape[-2]), int(t_shape[-1])
-            if distractor_mask is None:
-                eff_dist_mask = self._get_zero_distractor_mask(t_bsz, t_t, t_h, t_w, mask_logits.device)
-            elif distractor_mask.dtype == torch.bool:
-                eff_dist_mask = (
-                    distractor_mask.unsqueeze(2) if distractor_mask.ndim == 4 else distractor_mask
+            dev_m = mask_logits.device
+            sticky_gates = bool(self.__dict__.get("_sticky_enable_gates", False))
+            if corr_aux_weight is None:
+                eff_corr_buf = (
+                    eager_sbank[_SB_CORR_W]
+                    if eager_sbank is not None
+                    else _snap_ro_buf(self._buf_corr_aux_weight)
                 )
             else:
-                eff_dist_mask = distractor_mask > 0.5
-                if eff_dist_mask.ndim == 4:
-                    eff_dist_mask = eff_dist_mask.unsqueeze(2)
-        else:
-            eff_dist_mask = None
+                cw = max(0.0, float(corr_aux_weight))
+                if sticky_gates and cw > 0.0:
+                    self._enable_corr_aux = True
+                if compiling:
+                    eff_corr_buf = torch.full((), cw, dtype=torch.float32, device=dev_m)
+                else:
+                    with _private_ro_ctx(self._buf_call_corr_aux_weight):
+                        if self._buf_call_corr_aux_weight.is_inference() and not self._buf_call_corr_aux_weight.is_meta:
+                            self._buffers["_buf_call_corr_aux_weight"] = self._buf_call_corr_aux_weight.detach().clone()
+                        self._buf_call_corr_aux_weight.fill_(cw)
+                    eff_corr_buf = _snap_ro_buf(self._buf_call_corr_aux_weight)
 
-        (
-            total_loss, losses8_det, s4_l2_det, recon_det, aux_det, corr_det, pr_det,
-        ) = self._compiled_core(
-            mask_logits, target_masks, occ_logits, valid_frame_mask, ignore_pixel_mask,
-            sample_weights, aux_mask_logits, corr_aux_dict, eff_corr_buf,
-            point_logits, point_coords, point_valid, eff_pr_buf,
-            unc_logits, pass1_mask_logits_s4, eff_s4_w2_buf,
-            eff_dist_mask, eff_w8_buf, self._buf_lov_seed,
-        )
+            if pointrend_weight is None:
+                eff_pr_buf = (
+                    eager_sbank[_SB_PR_W]
+                    if eager_sbank is not None
+                    else _snap_ro_buf(self._buf_pointrend_weight)
+                )
+            else:
+                pw = max(0.0, float(pointrend_weight))
+                if sticky_gates and pw > 0.0:
+                    self._enable_pointrend = True
+                if compiling:
+                    eff_pr_buf = torch.full((), pw, dtype=torch.float32, device=dev_m)
+                else:
+                    with _private_ro_ctx(self._buf_call_pointrend_weight):
+                        if self._buf_call_pointrend_weight.is_inference() and not self._buf_call_pointrend_weight.is_meta:
+                            self._buffers["_buf_call_pointrend_weight"] = self._buf_call_pointrend_weight.detach().clone()
+                        self._buf_call_pointrend_weight.fill_(pw)
+                    eff_pr_buf = _snap_ro_buf(self._buf_call_pointrend_weight)
+
+            if pass1_aux_weight is None and unc_weight is None:
+                eff_s4_w2_buf = (
+                    eager_sbank[8:10]
+                    if eager_sbank is not None
+                    else _snap_ro_buf(self._buf_s4_w2)
+                )
+            else:
+                if compiling:
+                    base_s4 = eager_sbank[8:10] if eager_sbank is not None else _snap_ro_buf(self._buf_s4_w2)
+                    if pass1_aux_weight is not None:
+                        p1w_c = max(0.0, float(pass1_aux_weight))
+                        if sticky_gates and p1w_c > 0.0:
+                            self._enable_pass1_aux = True
+                        p1_t = torch.full((), p1w_c, dtype=torch.float32, device=dev_m)
+                    else:
+                        p1_t = base_s4[0]
+                    if unc_weight is not None:
+                        uw_c = max(0.0, float(unc_weight))
+                        if sticky_gates and uw_c > 0.0:
+                            self._enable_unc = True
+                        uw_t = torch.full((), uw_c, dtype=torch.float32, device=dev_m)
+                    else:
+                        uw_t = base_s4[1]
+                    eff_s4_w2_buf = torch.stack([p1_t, uw_t], dim=0)
+                else:
+                    with _private_ro_ctx(self._buf_call_s4_w2, self._buf_s4_w2):
+                        if self._buf_call_s4_w2.is_inference() and not self._buf_call_s4_w2.is_meta:
+                            self._buffers["_buf_call_s4_w2"] = self._buf_call_s4_w2.detach().clone()
+                        self._buf_call_s4_w2.copy_(self._buf_s4_w2)
+                        if pass1_aux_weight is not None:
+                            p1w = max(0.0, float(pass1_aux_weight))
+                            if sticky_gates and p1w > 0.0:
+                                self._enable_pass1_aux = True
+                            self._buf_call_s4_w2[0].fill_(p1w)
+                        if unc_weight is not None:
+                            uw = max(0.0, float(unc_weight))
+                            if sticky_gates and uw > 0.0:
+                                self._enable_unc = True
+                            self._buf_call_s4_w2[1].fill_(uw)
+                    eff_s4_w2_buf = _snap_ro_buf(self._buf_call_s4_w2)
+
+            if distractor_loss_weight is None:
+                eff_w8_buf = (
+                    eager_sbank[0:8]
+                    if eager_sbank is not None
+                    else _snap_ro_buf(self._buf_w8)
+                )
+            else:
+                dw = max(0.0, float(distractor_loss_weight))
+                if sticky_gates and dw > 0.0:
+                    self._enable_distractor = True
+                if compiling:
+                    base_w8 = eager_sbank[0:8] if eager_sbank is not None else _snap_ro_buf(self._buf_w8)
+                    dw_t = torch.full((1,), dw, dtype=torch.float32, device=dev_m)
+                    eff_w8_buf = torch.cat([base_w8[:6], dw_t, base_w8[7:]], dim=0)
+                else:
+                    with _private_ro_ctx(self._buf_call_w8, self._buf_w8):
+                        if self._buf_call_w8.is_inference() and not self._buf_call_w8.is_meta:
+                            self._buffers["_buf_call_w8"] = self._buf_call_w8.detach().clone()
+                        self._buf_call_w8.copy_(self._buf_w8)
+                        self._buf_call_w8[6].fill_(dw)
+                    eff_w8_buf = _snap_ro_buf(self._buf_call_w8)
+
+            # Effective per-call auxiliary gates (`#1800-1` / `#1831-2`: honor sticky `CompilableVOSLoss` semantics
+            # when `_sticky_enable_gates=True`, and exact per-call `0.0` / `None` gating on non-sticky `VOSLoss`!).
+            if sticky_gates:
+                eff_en_corr = self._enable_corr_aux or (corr_aux_weight is not None and float(corr_aux_weight) > 0.0)
+                eff_en_pr = self._enable_pointrend or (pointrend_weight is not None and float(pointrend_weight) > 0.0)
+                eff_en_p1 = self._enable_pass1_aux or (pass1_aux_weight is not None and float(pass1_aux_weight) > 0.0)
+                eff_en_unc = self._enable_unc or (unc_weight is not None and float(unc_weight) > 0.0)
+                eff_en_dist = self._enable_distractor or (
+                    distractor_loss_weight is not None and float(distractor_loss_weight) > 0.0
+                )
+            else:
+                eff_en_corr = (float(corr_aux_weight) > 0.0) if corr_aux_weight is not None else self._enable_corr_aux
+                eff_en_pr = (float(pointrend_weight) > 0.0) if pointrend_weight is not None else self._enable_pointrend
+                eff_en_p1 = (float(pass1_aux_weight) > 0.0) if pass1_aux_weight is not None else self._enable_pass1_aux
+                eff_en_unc = (float(unc_weight) > 0.0) if unc_weight is not None else self._enable_unc
+                eff_en_dist = (
+                    (float(distractor_loss_weight) > 0.0) if distractor_loss_weight is not None else self._enable_distractor
+                )
+            eff_dist_mask: torch.Tensor | None
+            use_dist_eff = eff_en_dist
+            if use_dist_eff:
+                t_shape = target_masks.shape
+                if distractor_mask is None:
+                    if compiling:
+                        eff_dist_mask = torch.zeros(
+                            (t_shape[0], t_shape[1], 1, t_shape[-2], t_shape[-1]),
+                            dtype=torch.bool,
+                            device=dev_m,
+                        )
+                    else:
+                        eff_dist_mask = self._get_zero_distractor_mask(
+                            int(t_shape[0]), int(t_shape[1]), int(t_shape[-2]), int(t_shape[-1]), dev_m
+                        )
+                elif distractor_mask.dtype == torch.bool:
+                    eff_dist_mask = (
+                        distractor_mask.unsqueeze(2) if distractor_mask.ndim == 4 else distractor_mask
+                    )
+                else:
+                    eff_dist_mask = distractor_mask > 0.5
+                    if eff_dist_mask.ndim == 4:
+                        eff_dist_mask = eff_dist_mask.unsqueeze(2)
+            else:
+                eff_dist_mask = None
+
+            if eager_sbank is not None:
+                (
+                    total_loss, losses8_det, s4_l2_det, recon_det, aux_det, corr_det, pr_det,
+                ) = self._core_forward(
+                    mask_logits, target_masks, occ_logits, valid_frame_mask, ignore_pixel_mask,
+                    sample_weights, aux_mask_logits, corr_aux_dict, eff_corr_buf,
+                    point_logits, point_coords, point_valid, eff_pr_buf,
+                    unc_logits, pass1_mask_logits_s4, eff_s4_w2_buf,
+                    eff_dist_mask, eff_w8_buf, lov_seed_for_fwd, sbank=eager_sbank,
+                    eff_en_corr=eff_en_corr, eff_en_pr=eff_en_pr, eff_en_p1=eff_en_p1,
+                    eff_en_unc=eff_en_unc, eff_en_dist=eff_en_dist,
+                )
+            else:
+                (
+                    total_loss, losses8_det, s4_l2_det, recon_det, aux_det, corr_det, pr_det,
+                ) = self._compiled_core(
+                    mask_logits, target_masks, occ_logits, valid_frame_mask, ignore_pixel_mask,
+                    sample_weights, aux_mask_logits, corr_aux_dict, eff_corr_buf,
+                    point_logits, point_coords, point_valid, eff_pr_buf,
+                    unc_logits, pass1_mask_logits_s4, eff_s4_w2_buf,
+                    eff_dist_mask, eff_w8_buf, lov_seed_for_fwd,
+                    eff_en_corr=eff_en_corr, eff_en_pr=eff_en_pr, eff_en_p1=eff_en_p1,
+                    eff_en_unc=eff_en_unc, eff_en_dist=eff_en_dist,
+                )
+        finally:
+            if restore_py_seed:
+                self._py_lov_seed = saved_py_seed
+            if saved_live_gates is not None:
+                self.__dict__.update(saved_live_gates)
+            if saved_live_py_sc is not None:
+                self._py_scalars.clear()
+                self._py_scalars.update(saved_live_py_sc)
+            if replay_lk is not None:
+                replay_lk.release()
 
         if not return_metrics:
             return total_loss, {}
+
+        if compiling:
+            z0_m = total_loss.detach() * 0.0
+            metrics_c: dict[str, Any] = {
+                "loss_total": total_loss.detach(),
+                "loss_bce_focal": losses8_det[0],
+                "loss_dice": losses8_det[2],
+                "loss_occ": losses8_det[7],
+                "loss_joint_empty": losses8_det[5],
+                "loss_recon": recon_det,
+                "loss_aux": aux_det,
+                "loss_corr_aux": corr_det,
+                "loss_pointrend": pr_det,
+                "loss_pass1_s4": s4_l2_det[0],
+                "loss_unc": s4_l2_det[1],
+                "loss_distractor": losses8_det[6],
+            }
+            if self.loss_version == "v2":
+                metrics_c["loss_ohem_bce"] = losses8_det[0]
+                metrics_c["loss_lovasz"] = losses8_det[1]
+                metrics_c["loss_tversky"] = losses8_det[2]
+                metrics_c["loss_bd_tversky"] = losses8_det[3]
+                metrics_c["loss_empty"] = losses8_det[4]
+            if self._emit_gen9_zero_metrics:
+                for k in ("loss_proto", "loss_flicker", "loss_flicker_occ", "loss_occ_brier"):
+                    metrics_c[k] = z0_m
+            return total_loss, metrics_c
 
         vals = torch.cat(
             [
@@ -8304,7 +10695,7 @@ class VOSLossQ4(nn.Module):
             ],
             dim=0,
         ).tolist()
-        return total_loss, {
+        metrics = {
             "loss_total": float(vals[10]),
             "loss_bce_focal": float(vals[0]),
             "loss_dice": float(vals[2]),
@@ -8317,12 +10708,363 @@ class VOSLossQ4(nn.Module):
             "loss_pass1_s4": float(vals[8]),
             "loss_unc": float(vals[9]),
             "loss_distractor": float(vals[6]),
-            "loss_ohem_bce": float(vals[0]),
-            "loss_lovasz": float(vals[1]),
-            "loss_tversky": float(vals[2]),
-            "loss_bd_tversky": float(vals[3]),
-            "loss_empty": float(vals[4]),
         }
+        if self.loss_version == "v2":
+            metrics["loss_ohem_bce"] = float(vals[0])
+            metrics["loss_lovasz"] = float(vals[1])
+            metrics["loss_tversky"] = float(vals[2])
+            metrics["loss_bd_tversky"] = float(vals[3])
+            metrics["loss_empty"] = float(vals[4])
+        if self._emit_gen9_zero_metrics:
+            for k in ("loss_proto", "loss_flicker", "loss_flicker_occ", "loss_occ_brier"):
+                metrics[k] = 0.0
+        return total_loss, metrics
+
+
+_GEN9_EXTRA_LOSS_WEIGHTS: tuple[str, ...] = (
+    "proto_loss_weight",
+    "flicker_loss_weight",
+    "flicker_mask_weight",
+    "flicker_occ_weight",
+    "occ_brier_weight",
+)
+# `CompilableVOSLoss` runtime enable flags (`enable_*_schedule=True` keeps a 0-weight term live for buffer annealing).
+_TERM_ENABLE_FLAGS: dict[str, str] = {
+    "proto_loss_weight": "_enable_proto",
+    "flicker_loss_weight": "_enable_flicker",
+    "flicker_occ_weight": "_enable_flicker_occ",
+    "occ_brier_weight": "_enable_occ_brier",
+    "unc_weight": "_enable_unc",
+    "pass1_aux_weight": "_enable_pass1_aux",
+    "distractor_loss_weight": "_enable_distractor",
+}
+_NATIVE_TO_FV2_EN_MAP: dict[str, str] = {
+    "_enable_focal": "_en_focal_weight",
+    "_enable_boundary": "_en_boundary_weight",
+    "_enable_ohem_ls": "_en_ohem_label_smoothing",
+    "_enable_ohem_pw": "_en_ohem_pos_weight_ne1",
+    "_enable_scale_area": "_en_scale_area_beta",
+    "_enable_bd_tversky": "_en_boundary_tversky_weight",
+    "_enable_empty": "_en_empty_max_logit_weight",
+    "_enable_lovasz": "_en_lovasz_weight",
+    "_enable_joint_empty": "_en_joint_empty_weight",
+    "_enable_aux": "_en_aux_weight",
+    "_enable_corr_aux": "_en_corr_aux_weight",
+    "_enable_pointrend": "_en_pointrend_weight",
+    "_enable_occ_pw": "_en_occ_pos_weight_ne1",
+    "_enable_occ_focal": "_en_occ_focal_gamma",
+    "_enable_ohem": "_en_ohem_weight",
+    "_enable_tversky": "_en_tversky_weight",
+    "_enable_prompt_recon": "_en_prompt_recon_weight",
+    "_enable_occ": "_en_occ_weight",
+}
+
+
+def _to_f32_scalar(val: float) -> float:
+    """Exact IEEE-754 float32 rounding in pure Python (`0` GPU->CPU `.item()` syncs)."""
+    return float(struct.unpack("f", struct.pack("f", float(val)))[0])
+
+
+def _own_attr(obj: Any, name: str, default: Any = None) -> Any:
+    """Instance-own attribute lookup that never goes through a forwarding `__getattr__` (e.g. `VOSLossGen9V2`)."""
+    d = getattr(obj, "__dict__", {})
+    if name in d:
+        return d[name]
+    for cls in type(obj).__mro__:
+        if name in vars(cls) and not callable(vars(cls)[name]):
+            return vars(cls)[name]
+    return default
+
+
+def _positive_scalar(value: Any) -> bool:
+    """True for a positive Python number OR a positive 0-D/1-element non-meta tensor (never silently accept tensor writes)."""
+    try:
+        if isinstance(value, torch.Tensor):
+            if value.dtype == torch.bool or value.is_complex() or value.is_meta:
+                return False
+            return bool(value.numel() > 0 and float(value.detach().float().max().item()) > 0.0)
+        if isinstance(value, (bool, complex)):
+            return False
+        return float(value or 0.0) > 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _coerce_scalar_float(name: str, value: Any) -> float:
+    """Validate finite numeric / 0-D non-grad tensor scalar writes (reject `None`, `bool`, `complex`, `NaN`/`Inf`, grad tensors)."""
+    if isinstance(value, torch.Tensor):
+        if value.requires_grad:
+            raise ValueError(f"Cannot assign grad-requiring Tensor to scalar `{name}`")
+        if value.dtype == torch.bool or value.is_complex() or (
+            not value.is_floating_point()
+            and value.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+        ):
+            raise TypeError(f"Unsupported Tensor dtype {value.dtype} for scalar `{name}`")
+        if value.numel() != 1:
+            raise ValueError(f"Expected 1-element Tensor for scalar `{name}`, got shape {tuple(value.shape)}")
+        fv = float(value.detach().float().item())
+    else:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"Expected numeric scalar for `{name}`, got {type(value).__name__}")
+        fv = float(value)
+    if not math.isfinite(fv):
+        raise ValueError(f"Expected finite scalar for `{name}`, got {fv!r}")
+    return fv
+
+
+def _is_semantic_loss_criterion(obj: Any) -> bool:
+    """True for concrete loss criteria (`VOSLoss`, `CompilableVOSLoss`, `VOSLossQ4`, `VOSLossGen9V2`, `VOSMultiObjLossQ4`)."""
+    if isinstance(obj, VOSLoss):
+        return True
+    if _own_attr(obj, "_gen9_bufs_ready", None) is not None or _own_attr(obj, "_q4_wave7_patched", False) is True:
+        return True
+    if isinstance(_own_attr(obj, "_py_scalars", None), dict):
+        return True
+    return type(obj).__name__ in ("VOSMultiObjLossQ4", "VOSLossGen9V2", "VOSLossQ4", "CompilableVOSLoss")
+
+
+def unwrap_transparent_criterion(crit: Any) -> Any:
+    """See through transparent execution shells (`OptimizedModule._orig_mod`, `DataParallel`/`DDP` `.module`),
+    stopping immediately at any semantic loss criterion (#1620-4d / #1872-4a)."""
+    cur = crit
+    for _ in range(8):
+        if cur is None or _is_semantic_loss_criterion(cur):
+            break
+        d = getattr(cur, "__dict__", {}) or {}
+        mods = d.get("_modules", {}) or {}
+        # Prefer `_modules["_orig_mod"]` over `__dict__["_orig_mod"]` so DataParallel replicas resolve the
+        # replicated `_orig_mod` instead of a stale source reference (`#1872-4a`).
+        inner = mods.get("_orig_mod")
+        if not isinstance(inner, nn.Module):
+            inner = d.get("_orig_mod")
+        if not isinstance(inner, nn.Module) and isinstance(
+            cur, (nn.DataParallel, nn.parallel.DistributedDataParallel)
+        ):
+            inner = mods.get("module")
+            if not isinstance(inner, nn.Module):
+                inner = d.get("module")
+        if not isinstance(inner, nn.Module) or inner is cur:
+            break
+        cur = inner
+    return cur
+
+
+_SCALAR_ENABLE_GATE_OFF: dict[str, tuple[str, float]] = {
+    "focal_weight": ("_enable_focal", 0.0),
+    "boundary_weight": ("_enable_boundary", 0.0),
+    "ohem_weight": ("_enable_ohem", 0.0),
+    "ohem_label_smoothing": ("_enable_ohem_ls", 0.0),
+    "ohem_pos_weight": ("_enable_ohem_pw", 1.0),
+    "lovasz_weight": ("_enable_lovasz", 0.0),
+    "tversky_weight": ("_enable_tversky", 0.0),
+    "boundary_tversky_weight": ("_enable_bd_tversky", 0.0),
+    "empty_max_logit_weight": ("_enable_empty", 0.0),
+    "scale_area_beta": ("_enable_scale_area", 0.0),
+    "prompt_recon_weight": ("_enable_prompt_recon", 0.0),
+    "occ_weight": ("_enable_occ", 0.0),
+    "occ_pos_weight": ("_enable_occ_pw", 1.0),
+    "occ_focal_gamma": ("_enable_occ_focal", 0.0),
+    "joint_empty_weight": ("_enable_joint_empty", 0.0),
+    "aux_weight": ("_enable_aux", 0.0),
+    "corr_aux_weight": ("_enable_corr_aux", 0.0),
+    "pointrend_weight": ("_enable_pointrend", 0.0),
+    "unc_weight": ("_enable_unc", 0.0),
+    "pass1_aux_weight": ("_enable_pass1_aux", 0.0),
+    "distractor_loss_weight": ("_enable_distractor", 0.0),
+}
+_ALL_ENABLE_FLAGS: dict[str, str] = {
+    **_TERM_ENABLE_FLAGS,
+    **{k: v[0] for k, v in _SCALAR_ENABLE_GATE_OFF.items()},
+}
+_FLAG_TO_SCALAR_NAME: dict[str, str] = {v: k for k, v in _ALL_ENABLE_FLAGS.items()}
+
+
+def _iter_criterion_chain(criterion: Any) -> Any:
+    """Yield unwrapped semantic criteria along the `base_criterion` chain, outer-to-inner (#1620-4d)."""
+    seen: set[int] = set()
+    cur = unwrap_transparent_criterion(criterion)
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        yield cur
+        mods = getattr(cur, "__dict__", {}).get("_modules", {}) or {}
+        nxt = _own_attr(cur, "base_criterion")
+        if nxt is None:
+            nxt = mods.get("base_criterion")
+        cur = unwrap_transparent_criterion(nxt) if nxt is not None else None
+
+
+def _effective_base_scalar(base: Any, name: str) -> float | None:
+    """Live value of `name` across transparent/criterion wrappers (`_buf_{name}` > `_py_scalars` > attribute)."""
+    for c in _iter_criterion_chain(base):
+        if _own_attr(c, "_gen9_bufs_ready", False) is True:
+            if name == "distractor_loss_weight":
+                if bool(_own_attr(c, "use_dist_v2", False)):
+                    bd = getattr(c, "__dict__", {}).get("_buffers", {}).get("_buf_dist_w")
+                    if isinstance(bd, torch.Tensor) and bd.numel() == 1 and not bd.is_meta:
+                        return float(bd.detach().float().item())
+                    return float(_own_attr(c, name, 0.0))
+                continue
+            if name in ("distractor_margin", "distractor_gamma"):
+                if bool(_own_attr(c, "use_dist_v2", False)):
+                    v_dm = _own_attr(c, name)
+                    if isinstance(v_dm, (int, float)) and not isinstance(v_dm, bool):
+                        return float(v_dm)
+                continue
+            continue
+        bufs = getattr(c, "__dict__", {}).get("_buffers", {}) or {}
+        b = bufs.get(f"_buf_{name}")
+        if isinstance(b, torch.Tensor) and b.numel() == 1 and not b.is_meta:
+            sc_chk = _own_attr(c, "_py_scalars")
+            last_b = _own_attr(c, "_q4_last_set_buf")
+            cur_b = float(b.detach().float().item())
+            # Preserve full Python float64 precision when `_buf_{name}` was not directly edited after `_update_scalar`.
+            if isinstance(sc_chk, dict) and name in sc_chk and isinstance(last_b, dict) and name in last_b and cur_b == float(last_b[name]):
+                return float(sc_chk[name])
+            return cur_b
+        sc = _own_attr(c, "_py_scalars")
+        if isinstance(sc, dict) and name in sc:
+            return float(sc[name])
+        v = _own_attr(c, name)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+    return None
+
+
+def _effective_base_gate(base: Any, flag: str) -> bool | None:
+    """Effective boolean `_enable_*` gate across transparent/criterion wrappers (`None` if no explicit gate)."""
+    fv2_flag = _NATIVE_TO_FV2_EN_MAP.get(flag)
+    for c in _iter_criterion_chain(base):
+        if _own_attr(c, "_gen9_bufs_ready", False) is True:
+            if flag == "_enable_distractor" and bool(_own_attr(c, "use_dist_v2", False)):
+                return bool(_own_attr(c, "_dist_active", False))
+            continue
+        gv = _own_attr(c, flag, None)
+        if isinstance(gv, bool):
+            return gv
+        if fv2_flag is not None and _own_attr(c, "_sticky_enable_gates", False) is True:
+            fv2_gv = _own_attr(c, fv2_flag, None)
+            if isinstance(fv2_gv, bool):
+                return fv2_gv
+    return None
+
+
+def gated_effective_base_scalar(base: Any, name: str, default: float = 0.0) -> float:
+    """Effective live scalar value on `base`, honoring an explicit `False` native `_enable_*` gate (#1513/#1576)."""
+    gate = _SCALAR_ENABLE_GATE_OFF.get(name)
+    if gate is not None and _effective_base_gate(base, gate[0]) is False:
+        return float(gate[1])
+    v = _effective_base_scalar(base, name)
+    if v is not None:
+        return float(v)
+    owner = unwrap_transparent_criterion(base)
+    return float(getattr(owner, name, default))
+
+
+def _term_is_active(c: Any, name: str) -> bool:
+    c = unwrap_transparent_criterion(c)
+    flag = _ALL_ENABLE_FLAGS.get(name)
+    if flag is not None:
+        bflag = _own_attr(c, flag, None)
+        if bflag is None and _own_attr(c, "_sticky_enable_gates", False) is True:
+            fv2_flag = _NATIVE_TO_FV2_EN_MAP.get(flag)
+            if fv2_flag is not None:
+                bflag = _own_attr(c, fv2_flag, None)
+        if bflag is False:
+            return False
+        if bflag is True:
+            return True
+
+    def _pos(v: Any) -> bool:
+        try:
+            if isinstance(v, torch.Tensor):
+                if v.is_meta:
+                    return False
+                return bool(v.numel() > 0 and float(v.detach().float().max().item()) > 0.0)
+            return float(v or 0.0) > 0.0
+        except (TypeError, ValueError):
+            return False
+
+    scalars = _own_attr(c, "_py_scalars")
+    if isinstance(scalars, dict) and name in scalars and _pos(scalars[name]):
+        return True
+    if _pos(_own_attr(c, name, 0.0)):
+        return True
+    bufs = getattr(c, "__dict__", {}).get("_buffers", {}) or {}
+    bname = f"_buf_{name}"
+    if bname in bufs and bufs[bname] is not None and _pos(bufs[bname]):
+        return True
+    return False
+
+
+def reject_unimplemented_loss_terms(
+    criterion: Any, terms: tuple[str, ...], who: str, label: str = "loss terms"
+) -> None:
+    """Refuse to wrap when any of `terms` is active ANYWHERE in the criterion chain: positive weight attribute, Gen 9
+    `_py_scalars`, positive (annealed) `_buf_*` buffer, or a live `enable_*_schedule` flag."""
+    active: list[str] = []
+    for c in _iter_criterion_chain(criterion):
+        for k in terms:
+            if _term_is_active(c, k):
+                active.append(f"{type(c).__name__}.{k}")
+    if active:
+        raise NotImplementedError(
+            f"{who}: criterion has active {label} {active} that this fused single-object wrapper does not "
+            "implement; wrapping would silently drop them. Use the native criterion (or `vos_loss_gen9_v2`)."
+        )
+
+
+def reject_gen9_extra_loss_terms(criterion: Any, who: str) -> None:
+    """Gen 9 extras (`CompilableVOSLoss` a077ac9+ proto / flicker / occ-Brier / top-K distractor, `VOSLossGen9V2`
+    proto / flicker-mask / flicker-occ / v2 distractor) are not implemented by single-object fused wrappers."""
+    reject_unimplemented_loss_terms(criterion, _GEN9_EXTRA_LOSS_WEIGHTS, who, label="Gen 9 extra loss terms")
+    extra: list[str] = []
+    for c in _iter_criterion_chain(criterion):
+        # `VOSLossGen9V2` own gates/buffers (survive direct `g.proto_loss_weight = 0` assignment).
+        for gate in ("_dist_active", "_proto_active", "_flick_m_active", "_flick_o_active"):
+            if _own_attr(c, gate, False) is True and not (gate == "_dist_active" and not _own_attr(c, "use_dist_v2", False)):
+                extra.append(f"{type(c).__name__}.{gate}")
+        bufs = getattr(c, "__dict__", {}).get("_buffers", {}) or {}
+        bnames = ("_buf_proto_w", "_buf_flick_m_w", "_buf_flick_o_w") + (
+            ("_buf_dist_w",) if bool(_own_attr(c, "use_dist_v2", False)) else ()
+        )
+        for bname in bnames:
+            if bname in bufs and _positive_scalar(bufs[bname]):
+                extra.append(f"{type(c).__name__}.{bname}")
+        if int(_own_attr(c, "distractor_topk_pixels", 0) or 0) > 0:
+            extra.append(f"{type(c).__name__}.distractor_topk_pixels")
+        dmp_buf = bufs.get("_buf_distractor_min_pixels")
+        dmp_sc = _own_attr(c, "_py_scalars")
+        if isinstance(dmp_buf, torch.Tensor) and dmp_buf.numel() == 1 and not dmp_buf.is_meta:
+            dmp_val: float | None = float(dmp_buf.detach().float().item())
+        elif isinstance(dmp_sc, dict) and "distractor_min_pixels" in dmp_sc:
+            dmp_val = float(dmp_sc["distractor_min_pixels"])
+        else:
+            raw_dmp = _own_attr(c, "distractor_min_pixels", None)
+            dmp_val = float(raw_dmp) if isinstance(raw_dmp, (int, float)) and not isinstance(raw_dmp, bool) else None
+        if dmp_val is not None and _to_f32_scalar(dmp_val) != 4.0:
+            extra.append(f"{type(c).__name__}.distractor_min_pixels")
+        if bool(_own_attr(c, "use_dist_v2", False)) and _term_is_active(c, "distractor_loss_weight"):
+            extra.append(f"{type(c).__name__}.distractor_loss_weight(v2)")
+    if extra:
+        raise NotImplementedError(
+            f"{who}: criterion has active Gen 9 extra loss terms {extra} that this fused single-object wrapper does "
+            "not implement; wrapping would silently drop them. Use the native criterion (or `vos_loss_gen9_v2`)."
+        )
+
+
+def reject_multi_obj_criterion(criterion: Any, who: str) -> None:
+    """`bb0530a` Gen 10: never wrap the native K>1 `VOSMultiObjLossQ4` in a single-object loss (silent term drop)."""
+    try:
+        from second_opt.vos.loss_kernels_q4 import VOSMultiObjLossQ4
+    except ImportError:
+        return
+    for c in _iter_criterion_chain(criterion):
+        if isinstance(c, VOSMultiObjLossQ4):
+            raise NotImplementedError(
+                f"{who}: criterion is (or wraps) the native Gen 10 multi-object `VOSMultiObjLossQ4` "
+                "(K>1 soft-aggregated CE + competition + MemQuality terms); a single-object wrapper would silently "
+                "drop those terms. Disable this loss feature for multi_obj_k > 1 runs."
+            )
 
 
 def patch_vos_loss_q4_wave7(
@@ -8337,6 +11079,7 @@ def patch_vos_loss_q4_wave7(
     fixed_lovasz_seed: bool = False,
 ) -> VOSLossQ4:
     """Wrap any `VOSLoss` (or `CompilableVOSLoss`) into a Wave 7D `Q4` `VOSLossQ4` drop-in."""
+    reject_multi_obj_criterion(criterion, "patch_vos_loss_q4_wave7")
     if isinstance(criterion, VOSLossQ4):
         if device is not None:
             criterion.to(device)
@@ -8353,50 +11096,225 @@ def patch_vos_loss_q4_wave7(
     )
 
 
+def _q4_current_scalar(criterion: VOSLossQ4, name: str) -> float:
+    """Current scalar value on `criterion`, honoring direct `criterion._buf_{name}.fill_(...)` edits (#1576 / #1873-2)."""
+    buf = getattr(criterion, f"_buf_{name}", None)
+    last_b = criterion.__dict__.get("_q4_last_set_buf", {})
+    cur_b: float | None = None
+    if isinstance(buf, torch.Tensor) and buf.numel() == 1:
+        if not buf.is_meta:
+            cur_b = float(buf.detach().float().item())
+        else:
+            msnap = criterion.__dict__.get("_meta_pre_snapshot")
+            sb_snap = msnap.get("_buf_scalar_bank") if isinstance(msnap, dict) else None
+            idx_s = _SCALAR_BANK_INDEX.get(name)
+            if isinstance(sb_snap, torch.Tensor) and idx_s is not None and not sb_snap.is_meta:
+                cur_b = float(sb_snap[idx_s].detach().float().item())
+    if cur_b is not None and (name not in last_b or cur_b != float(last_b[name])):
+        return cur_b
+    return float(getattr(criterion, name))
+
+
 def unpatch_vos_loss_q4_wave7(criterion: VOSLossQ4) -> VOSLoss:
-    """Reconstruct a stock `VOSLoss` with identical hyperparameters from a `VOSLossQ4`."""
+    """Undo `patch_vos_loss_q4_wave7`: hand back the original non-`VOSLoss` criterion (e.g. `CompilableVOSLoss` /
+    `DataParallel`) with post-wrap scalar, direct-buffer, and gate mutations re-applied; else rebuild `VOSLoss`."""
+    orig = criterion.__dict__.get("_q4_orig_criterion")
+    if orig is not None and type(orig) is not VOSLoss:
+        orig_owner = unwrap_transparent_criterion(orig)
+        mutated = set(criterion.__dict__.get("_q4_mutated_scalars", set()))
+        init_bufs = criterion.__dict__.get("_q4_init_buf_vals", {})
+        last_b = criterion.__dict__.get("_q4_last_set_buf", {})
+        msnap_u = criterion.__dict__.get("_meta_pre_snapshot")
+        sb_snap_u = msnap_u.get("_buf_scalar_bank") if isinstance(msnap_u, dict) else None
+        pending_ops: list[tuple[str, float, bool, bool]] = []
+        for name in _VOS_Q4_SCALAR_FIELDS:
+            buf = getattr(criterion, f"_buf_{name}", None)
+            cur_b: float | None = None
+            if isinstance(buf, torch.Tensor) and buf.numel() == 1:
+                if not buf.is_meta:
+                    cur_b = float(buf.detach().float().item())
+                elif isinstance(sb_snap_u, torch.Tensor) and name in _SCALAR_BANK_INDEX and not sb_snap_u.is_meta:
+                    cur_b = float(sb_snap_u[_SCALAR_BANK_INDEX[name]].detach().float().item())
+            direct_buf_edit = cur_b is not None and (
+                (name in last_b and cur_b != float(last_b[name]))
+                or (name not in last_b and name in init_bufs and cur_b != float(init_bufs[name]))
+            )
+            in_mut = name in mutated
+            if not in_mut and not direct_buf_edit:
+                continue
+            val = float(cur_b) if direct_buf_edit and cur_b is not None else float(criterion._py_scalars[name])
+            # Pre-validate unsupported terms on `orig_owner` (e.g. `FusedVOSLossV2`) BEFORE mutating any attribute (#1669-P2).
+            if _own_attr(orig_owner, "_bufs_ready", False) is True and name in (
+                "unc_weight", "pass1_aux_weight", "distractor_loss_weight"
+            ) and val > 0.0:
+                raise NotImplementedError(
+                    f"unpatch_vos_loss_q4_wave7: cannot restore active `{name}={val}` onto `{type(orig_owner).__name__}`"
+                )
+            pending_ops.append((name, val, direct_buf_edit, in_mut))
+        # Materialize ANY `is_inference()` buffers on `orig_owner` together per shared storage BEFORE applying edits
+        # so inference bank views (`_buf_occ_weight = _bank[0]`) stay aliased (`#1872-3c` / `#1873-2`).
+        obuf_dict = getattr(orig_owner, "__dict__", {}).get("_buffers", {})
+        if pending_ops and isinstance(obuf_dict, dict):
+            has_inf_buf = any(
+                isinstance(bv, torch.Tensor) and bv.is_inference() and not isinstance(bv, torch._subclasses.FakeTensor)
+                for bv in obuf_dict.values()
+            )
+            if has_inf_buf:
+                new_obufs = _clone_buffer_dict_storage_preserving(
+                    obuf_dict, inference_only=True, owner_dict=getattr(orig_owner, "__dict__", None)
+                )
+                obuf_dict.clear()
+                obuf_dict.update(new_obufs)
+        for name, val, direct_buf_edit, in_mut in pending_ops:
+            obuf = obuf_dict.get(f"_buf_{name}") if isinstance(obuf_dict, dict) else None
+            if direct_buf_edit and not in_mut:
+                # Direct `_buf_*` edit (`#1620-4b` / `#1669-6b`): update dormant/live buffer AND own scalar attr WITHOUT flipping `_enable_*`!
+                if isinstance(obuf, torch.Tensor) and obuf.numel() == 1:
+                    if not obuf.is_meta:
+                        with _private_ro_ctx(obuf), torch.no_grad():
+                            obuf.fill_(val)
+                    else:
+                        # Keep `orig_owner._meta_pre_snapshot` in sync when `orig_owner` is on `meta` (`#1897-2`).
+                        omsnap = getattr(orig_owner, "__dict__", {}).get("_meta_pre_snapshot")
+                        if isinstance(omsnap, dict):
+                            new_omsnap = dict(omsnap)
+                            changed_oms = False
+                            bkey = f"_buf_{name}"
+                            if isinstance(omsnap.get(bkey), torch.Tensor):
+                                with torch.inference_mode(False), torch.no_grad():
+                                    tc = omsnap[bkey].detach().clone()
+                                    tc.fill_(float(val))
+                                new_omsnap[bkey] = tc
+                                changed_oms = True
+                            if name in _SCALAR_BANK_INDEX and isinstance(omsnap.get("_buf_scalar_bank"), torch.Tensor):
+                                with torch.inference_mode(False), torch.no_grad():
+                                    sbc = omsnap["_buf_scalar_bank"].detach().clone()
+                                    sbc[_SCALAR_BANK_INDEX[name]].fill_(float(val))
+                                new_omsnap["_buf_scalar_bank"] = sbc
+                                changed_oms = True
+                            if name in _W8_ORDER and isinstance(omsnap.get("_buf_call_w8"), torch.Tensor):
+                                with torch.inference_mode(False), torch.no_grad():
+                                    w8c = omsnap["_buf_call_w8"].detach().clone()
+                                    w8c[_W8_ORDER.index(name)].fill_(float(val))
+                                new_omsnap["_buf_call_w8"] = w8c
+                                changed_oms = True
+                            if name in _S4_W2_ORDER and isinstance(omsnap.get("_buf_call_s4_w2"), torch.Tensor):
+                                with torch.inference_mode(False), torch.no_grad():
+                                    s4c = omsnap["_buf_call_s4_w2"].detach().clone()
+                                    s4c[_S4_W2_ORDER.index(name)].fill_(float(val))
+                                new_omsnap["_buf_call_s4_w2"] = s4c
+                                changed_oms = True
+                            if name == "corr_aux_weight" and isinstance(omsnap.get("_buf_call_corr_aux_weight"), torch.Tensor):
+                                with torch.inference_mode(False), torch.no_grad():
+                                    cwc = omsnap["_buf_call_corr_aux_weight"].detach().clone()
+                                    cwc.fill_(float(val))
+                                new_omsnap["_buf_call_corr_aux_weight"] = cwc
+                                changed_oms = True
+                            if name == "pointrend_weight" and isinstance(omsnap.get("_buf_call_pointrend_weight"), torch.Tensor):
+                                with torch.inference_mode(False), torch.no_grad():
+                                    pwc = omsnap["_buf_call_pointrend_weight"].detach().clone()
+                                    pwc.fill_(float(val))
+                                new_omsnap["_buf_call_pointrend_weight"] = pwc
+                                changed_oms = True
+                            if changed_oms:
+                                object.__setattr__(orig_owner, "_meta_pre_snapshot", new_omsnap)
+                    osc = _own_attr(orig_owner, "_py_scalars")
+                    if isinstance(osc, dict) and name in osc:
+                        osc[name] = val
+                    elif name in getattr(orig_owner, "__dict__", {}):
+                        object.__setattr__(orig_owner, name, val)
+                elif hasattr(orig_owner, name):
+                    gate_info = _SCALAR_ENABLE_GATE_OFF.get(name)
+                    if gate_info is None or bool(getattr(criterion, gate_info[0], True)):
+                        if _own_attr(orig_owner, "_bufs_ready", False) is True and name in getattr(orig_owner, "__dict__", {}):
+                            object.__setattr__(orig_owner, name, val)
+                        else:
+                            setattr(orig_owner, name, val)
+                continue
+            setter = getattr(orig_owner, f"set_{name}", None)
+            with _private_ro_ctx():
+                if callable(setter):
+                    if isinstance(obuf, torch.Tensor) and obuf.is_meta and type(orig_owner).__name__ == "CompilableVOSLoss":
+                        # Upstream `CompilableVOSLoss.set_*` calls `.fill_()` on `_buf_*`; on `meta` skip buffer fill
+                        # and update `_py_scalars` / `_enable_*` directly (`#1873-2`).
+                        osc2 = _own_attr(orig_owner, "_py_scalars")
+                        if isinstance(osc2, dict) and name in osc2:
+                            osc2[name] = float(val)
+                        ginfo = _SCALAR_ENABLE_GATE_OFF.get(name)
+                        if ginfo is not None and float(val) > 0.0 and isinstance(_own_attr(orig_owner, ginfo[0], None), bool):
+                            object.__setattr__(orig_owner, ginfo[0], True)
+                    else:
+                        setter(val)
+                elif hasattr(orig_owner, name):
+                    setattr(orig_owner, name, val)
+        init_flags = criterion.__dict__.get("_q4_init_enable_flags", {})
+        for flag, init_fv in init_flags.items():
+            cur_fv = bool(getattr(criterion, flag))
+            sc_for_flag = _FLAG_TO_SCALAR_NAME.get(flag)
+            if cur_fv != bool(init_fv) or (sc_for_flag is not None and sc_for_flag in mutated):
+                if isinstance(_own_attr(orig_owner, flag, None), bool):
+                    object.__setattr__(orig_owner, flag, cur_fv)
+                fv2_flag = _NATIVE_TO_FV2_EN_MAP.get(flag)
+                if fv2_flag is not None and (
+                    _own_attr(orig_owner, "_sticky_enable_gates", False) is True
+                    or isinstance(_own_attr(orig_owner, fv2_flag, None), bool)
+                ):
+                    object.__setattr__(orig_owner, fv2_flag, cur_fv)
+                    if _own_attr(orig_owner, "_bufs_ready", False) is True:
+                        object.__setattr__(orig_owner, "_sticky_enable_gates", True)
+        hw_q4 = criterion.__dict__.get("_sticky_ohem_max_frac")
+        if isinstance(hw_q4, (int, float)):
+            if isinstance(_own_attr(orig_owner, "_ohem_max_frac", None), (int, float)):
+                object.__setattr__(
+                    orig_owner, "_ohem_max_frac", float(min(1.0, max(float(orig_owner._ohem_max_frac), float(hw_q4))))
+                )
+            if _own_attr(orig_owner, "_bufs_ready", False) is True:
+                prev_ohw = float(_own_attr(orig_owner, "_sticky_ohem_max_frac", 0.35) or 0.35)
+                object.__setattr__(orig_owner, "_sticky_ohem_max_frac", float(min(1.0, max(prev_ohw, float(hw_q4)))))
+        return orig
+    _cs = lambda n: _q4_current_scalar(criterion, n)  # noqa: E731
     return VOSLoss(
         loss_version=criterion.loss_version,
-        bce_weight=criterion.bce_weight,
-        focal_weight=criterion.focal_weight,
-        focal_gamma=criterion.focal_gamma,
-        focal_alpha=criterion.focal_alpha,
-        dice_weight=criterion.dice_weight,
-        boundary_weight=criterion.boundary_weight,
+        bce_weight=_cs("bce_weight"),
+        focal_weight=_cs("focal_weight") if criterion._enable_focal else 0.0,
+        focal_gamma=_cs("focal_gamma"),
+        focal_alpha=_cs("focal_alpha"),
+        dice_weight=_cs("dice_weight"),
+        boundary_weight=_cs("boundary_weight") if criterion._enable_boundary else 0.0,
         boundary_radius=criterion.boundary_radius,
-        occ_weight=criterion.occ_weight,
-        prompt_recon_weight=criterion.prompt_recon_weight,
-        aux_weight=criterion.aux_weight,
-        dice_eps=criterion.dice_eps,
-        ohem_weight=criterion.ohem_weight,
-        ohem_top_frac=criterion.ohem_top_frac,
+        occ_weight=_cs("occ_weight") if criterion._enable_occ else 0.0,
+        prompt_recon_weight=_cs("prompt_recon_weight") if criterion._enable_prompt_recon else 0.0,
+        aux_weight=_cs("aux_weight") if criterion._enable_aux else 0.0,
+        dice_eps=_cs("dice_eps"),
+        ohem_weight=_cs("ohem_weight") if criterion._enable_ohem else 0.0,
+        ohem_top_frac=_cs("ohem_top_frac"),
         ohem_min_pixels=criterion.ohem_min_pixels,
-        ohem_pos_weight=criterion.ohem_pos_weight,
-        ohem_label_smoothing=criterion.ohem_label_smoothing,
-        lovasz_weight=criterion.lovasz_weight,
+        ohem_pos_weight=_cs("ohem_pos_weight") if criterion._enable_ohem_pw else 1.0,
+        ohem_label_smoothing=_cs("ohem_label_smoothing") if criterion._enable_ohem_ls else 0.0,
+        lovasz_weight=_cs("lovasz_weight") if criterion._enable_lovasz else 0.0,
         lovasz_num_points=criterion.lovasz_num_points,
         lovasz_error_ordered=criterion.lovasz_error_ordered,
-        tversky_weight=criterion.tversky_weight,
-        tversky_alpha=criterion.tversky_alpha,
-        tversky_beta=criterion.tversky_beta,
-        boundary_tversky_weight=criterion.boundary_tversky_weight,
-        corr_aux_weight=criterion.corr_aux_weight,
-        empty_max_logit_weight=criterion.empty_max_logit_weight,
-        empty_max_logit_margin=criterion.empty_max_logit_margin,
+        tversky_weight=_cs("tversky_weight") if criterion._enable_tversky else 0.0,
+        tversky_alpha=_cs("tversky_alpha"),
+        tversky_beta=_cs("tversky_beta"),
+        boundary_tversky_weight=_cs("boundary_tversky_weight") if criterion._enable_bd_tversky else 0.0,
+        corr_aux_weight=_cs("corr_aux_weight") if criterion._enable_corr_aux else 0.0,
+        empty_max_logit_weight=_cs("empty_max_logit_weight") if criterion._enable_empty else 0.0,
+        empty_max_logit_margin=_cs("empty_max_logit_margin"),
         empty_topk_pixels=criterion.empty_topk_pixels,
-        scale_area_beta=criterion.scale_area_beta,
-        scale_area_ref=criterion.scale_area_ref,
-        scale_area_min=criterion.scale_area_min,
-        scale_area_max=criterion.scale_area_max,
-        occ_pos_weight=criterion.occ_pos_weight,
-        occ_focal_gamma=criterion.occ_focal_gamma,
-        joint_empty_weight=criterion.joint_empty_weight,
-        pointrend_weight=criterion.pointrend_weight,
-        unc_weight=criterion.unc_weight,
-        pass1_aux_weight=criterion.pass1_aux_weight,
-        distractor_loss_weight=criterion.distractor_loss_weight,
-        distractor_margin=criterion.distractor_margin,
-        distractor_gamma=criterion.distractor_gamma,
+        scale_area_beta=_cs("scale_area_beta") if criterion._enable_scale_area else 0.0,
+        scale_area_ref=_cs("scale_area_ref"),
+        scale_area_min=_cs("scale_area_min"),
+        scale_area_max=_cs("scale_area_max"),
+        occ_pos_weight=_cs("occ_pos_weight") if criterion._enable_occ_pw else 1.0,
+        occ_focal_gamma=_cs("occ_focal_gamma") if criterion._enable_occ_focal else 0.0,
+        joint_empty_weight=_cs("joint_empty_weight") if criterion._enable_joint_empty else 0.0,
+        pointrend_weight=_cs("pointrend_weight") if criterion._enable_pointrend else 0.0,
+        unc_weight=_cs("unc_weight") if criterion._enable_unc else 0.0,
+        pass1_aux_weight=_cs("pass1_aux_weight") if criterion._enable_pass1_aux else 0.0,
+        distractor_loss_weight=_cs("distractor_loss_weight") if criterion._enable_distractor else 0.0,
+        distractor_margin=_cs("distractor_margin"),
+        distractor_gamma=_cs("distractor_gamma"),
         distractor_guard_radius=criterion.distractor_guard_radius,
         aux_native_res=criterion.aux_native_res,
     )

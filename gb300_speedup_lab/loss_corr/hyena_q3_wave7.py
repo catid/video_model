@@ -2014,8 +2014,21 @@ def _hyena_q3_forward_from_qkv(
     conditioning: torch.Tensor | None = None,
     prompt_mask: torch.Tensor | None = None,
     z_fg: torch.Tensor | None = None,
+    wo_fn: Any = None,
 ) -> torch.Tensor:
     """Gen 8 `Q3` post-QKV pipeline on top of `060f16e`'s built-in Wave-3 `FFTConv2D`."""
+    from gb300_speedup_lab.loss_corr.corr_hyena_fast import (
+        hyena_delegate_upstream_post_qkv,
+        hyena_post_qkv_needs_upstream,
+    )
+
+    # `wo_fn` (NVFP4/MXFP8 fused out-proj from VOSHybridBlock) and `film_mode="external"` are not mirrored here.
+    # (`is_flat` IS handled below via the final `.view`, so it does not force delegation.)
+    if hyena_post_qkv_needs_upstream(self, is_flat=False, wo_fn=wo_fn):
+        return hyena_delegate_upstream_post_qkv(
+            self, x_5d, q_proj, k_proj, v_proj, is_flat=is_flat,
+            conditioning=conditioning, prompt_mask=prompt_mask, z_fg=z_fg, wo_fn=wo_fn,
+        )
     B, T, H, W, C = q_proj.shape
     use_triton = self._use_triton(q_proj)
     if self.film_mode == "none":
@@ -2297,6 +2310,12 @@ def patch_hyena_q3_wave7(model: nn.Module) -> HyenaQ3Wave7PatchReport:
     s1_elig = 0
     s2_elig = 0
 
+    from gb300_speedup_lab.loss_corr.corr_hyena_fast import (
+        hyena_upstream_native_gen10,
+        restore_upstream_hyena_methods,
+    )
+
+    native = hyena_upstream_native_gen10()
     for mod in model.modules():
         if isinstance(mod, HyenaND3D):
             total += 1
@@ -2311,10 +2330,22 @@ def patch_hyena_q3_wave7(model: nn.Module) -> HyenaQ3Wave7PatchReport:
             if mod.spatial_temporal_mode != "3d" and mod.temporal_kernel is not None:
                 s2_elig += 1
 
+            if native:
+                # bb0530a+: upstream natively runs Q3 pre/post-FFT (+ wo_fn, fused SIREN3, MXFP8-wo, W10, gridZ).
+                # Native check BEFORE the legacy marker (#1378 [P1-5]): strip stale lab overrides first.
+                stripped = restore_upstream_hyena_methods(mod)
+                if getattr(mod, "_hyena_q3_wave7_patched", False) and not stripped:
+                    skipped += 1
+                    continue
+                mod._hyena_fused_dw1d_gate_patched = True  # type: ignore[attr-defined]
+                mod._hyena_wave3_patched = True  # type: ignore[attr-defined]
+                mod._hyena_q3_wave7_patched = True  # type: ignore[attr-defined]
+                mod._hyena_delegated_upstream_native = True  # type: ignore[attr-defined]
+                patched += 1
+                continue
             if getattr(mod, "_hyena_q3_wave7_patched", False):
                 skipped += 1
                 continue
-
             # Re-bind forward -> HyenaND3D.forward (which delegates to self._forward_from_qkv)
             # so even if patch_hyena_wave3 ran earlier, both forward() and _forward_from_qkv()
             # execute Q3!

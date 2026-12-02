@@ -1671,6 +1671,7 @@ class IC2DeVOSWave6PatchReport:
     patched_fused_gn_gelu_gn: int = 0
     patched_sobel_convex_fused: int = 0
     patched_dual_path_s4: int = 0
+    skipped_upstream_fp32_ic2: int = 0
 
 
 def patch_ic2_devos_fast_wave6(
@@ -1698,6 +1699,10 @@ def patch_ic2_devos_fast_wave6(
     )
 
     _prime_lazy_refs()
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import (
+        gen11_ic2_is_fp32_proto,
+        gen11_remove_bf16_ic2_shims,
+    )
 
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
@@ -1751,6 +1756,12 @@ def patch_ic2_devos_fast_wave6(
             orig.forward = types.MethodType(_wave6_devos_deformable_skip_forward, orig)  # type: ignore[method-assign]
             orig._wave6_devos_patched = True  # type: ignore[attr-defined]
             report.patched_devos_skip += 1
+
+        elif isinstance(orig, DecoderIterCorr2Pass) and gen11_ic2_is_fp32_proto(type(orig)):
+            # `b6a1e0c` `[AMP-P1-3]`: upstream prototype section is FP32 -> keep (or restore) the upstream forward,
+            # checked BEFORE the `_wave6_ic2_patched` marker so a stale shim never survives (#1378 [P1-5]).
+            gen11_remove_bf16_ic2_shims(orig)  # Wave 6 AND Gen 9 stale shims (#1460 [P1-5c])
+            report.skipped_upstream_fp32_ic2 += 1
 
         elif isinstance(orig, DecoderIterCorr2Pass) and not getattr(orig, "_wave6_ic2_patched", False):
             orig.forward = types.MethodType(_wave6_iter_corr_2pass_forward, orig)  # type: ignore[method-assign]

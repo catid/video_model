@@ -373,7 +373,11 @@ def test_t16_long_horizon_compile_parity_and_cooldown_zero_recompiles() -> None:
     convert_vos_trunk_to_fp8(model, FP8Config(enabled=True, recipe="mxfp8", min_m=32, min_dim=32))
     patch_vos_mlp_fused_relu2(model)
     patch_trunk_fused_rmsnorm_mxfp8(model, fuse_norm2=True)
-    assert patch_gdn2_fast(model) == 2
+    n_gdn2 = patch_gdn2_fast(model)
+    # `bb0530a` Gen 10: upstream GDN2 ctors already mark `_gdn2_fast_patched` (native fused prologue) -> 0 new installs.
+    gdn2_mixers = [b.mixer for b in model.blocks if type(b.mixer).__name__ == "FrameChunkGatedDeltaNet2"]
+    assert len(gdn2_mixers) == 2 and all(getattr(m, "_gdn2_fast_patched", False) for m in gdn2_mixers)
+    assert n_gdn2 in (0, 2)
     patch_channels_last_1x1(model)
 
     part = partition_vos_model(model)

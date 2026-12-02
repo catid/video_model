@@ -671,3 +671,69 @@ def test_ps4x_w8_gb300_512_t8_t16_pilot_benchmark() -> None:
         assert summary[tag]["wave8"][0] < summary[tag]["wave6c"][0]
         assert summary[tag]["wave8"][1] < summary[tag]["wave6c"][1]
         assert summary[tag]["wave8"][1] <= summary[tag]["live_060f16e"][1] + 0.5
+
+
+# =============================================================================
+# Gen 10A/10B (`bb0530a`) compat: PS4x under `CorrHyena4DV3` (`valid_objects`) + K-object `BK` batches
+# =============================================================================
+
+
+def _g10_ps4x_maxdiff(a, b) -> float:  # type: ignore[no-untyped-def]
+    if isinstance(a, dict):
+        assert set(a) == set(b), sorted(set(a) ^ set(b))
+        return max([_g10_ps4x_maxdiff(a[k], b[k]) for k in a] + [0.0])
+    if isinstance(a, (list, tuple)):
+        assert len(a) == len(b)
+        return max([_g10_ps4x_maxdiff(x, y) for x, y in zip(a, b)] + [0.0])
+    if torch.is_tensor(a):
+        assert a.shape == b.shape
+        return float((a.detach().float() - b.detach().float()).abs().max().item()) if a.numel() else 0.0
+    return 0.0
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA"))]
+)
+def test_gen10_ps4x_w8_corrhyena4dv3_valid_objects_and_bk_batch_parity(device: str) -> None:
+    """`SobelS4PixelShuffle4x.forward` is unchanged in `bb0530a`, but the Gen 10 decoder now feeds it
+    `valid_objects`-carrying K=1 calls and (for K>1) `f_s2_eff`/`rgb_bk` expanded to `B*K*T` / `(B*K, T)`."""
+    import contextlib
+
+    from second_opt.vos.models import _repeat_b_k_t_4d, build_vos_model
+
+    torch.manual_seed(0)
+    ref = build_vos_model(
+        "debug_corrgdn2_3to1_asym_mfbank_ps4x_ic2", t_len=2, img_size=64, hyena_backend="pytorch", grad_checkpoint=False
+    ).to(device).eval()
+    pat = copy.deepcopy(ref)
+    assert patch_ps4x_sobel_wave8(pat).patched_ps4x_modules == 1
+    captured: dict[str, object] = {}
+
+    def _hook(mod, args, kwargs):  # type: ignore[no-untyped-def]
+        captured["args"], captured["kwargs"] = args, dict(kwargs)
+
+    h = ref.decoder.pixelshuffle_4x.register_forward_pre_hook(_hook, with_kwargs=True)
+    g = torch.Generator().manual_seed(99)
+    B, T, K = 2, 2, 3
+    frames = torch.randn(B, T, 3, 64, 64, generator=g).to(device)
+    pm = (torch.rand(B, 1, 64, 64, generator=g) > 0.5).float().to(device)
+    vo = torch.ones(B, 1, dtype=torch.bool, device=device)
+    ac = torch.autocast("cuda", dtype=torch.bfloat16) if device == "cuda" else contextlib.nullcontext()
+    tol = 1e-4 if device == "cpu" else 3e-2
+    with torch.no_grad(), ac:
+        out_r = ref(frames, pm, return_aux=True, valid_objects=vo)
+        h.remove()
+        out_p = pat(frames, pm, return_aux=True, valid_objects=vo)
+        assert _g10_ps4x_maxdiff(out_r, out_p) <= tol * max(1.0, float(out_r["mask_logits"].float().abs().max()))
+        # K>1 BK batch exactly as the Gen 10 decoder builds it (non-hoisted PS4x path).
+        f4, f_s2, out_hw = captured["args"]  # type: ignore[misc]
+        kw = captured["kwargs"]
+        f4_bk = _repeat_b_k_t_4d(f4, B, K, T)
+        f_s2_bk = _repeat_b_k_t_4d(f_s2, B, K, T)
+        rgb = kw["frames_rgb"]
+        rgb_bk = rgb.unsqueeze(1).expand(B, K, T, 3, rgb.shape[-2], rgb.shape[-1]).reshape(B * K, T, 3, rgb.shape[-2], rgb.shape[-1])
+        slot = torch.randn(B * K * T, 1, f4.shape[-2], f4.shape[-1], generator=g).to(device=device, dtype=f4.dtype)
+        r = ref.decoder.pixelshuffle_4x(f4_bk, f_s2_bk, out_hw, frames_rgb=rgb_bk, slot_bias_s4=slot, return_sobel_mag=True)
+        p = pat.decoder.pixelshuffle_4x(f4_bk, f_s2_bk, out_hw, frames_rgb=rgb_bk, slot_bias_s4=slot, return_sobel_mag=True)
+        assert r[0].shape == (B * K * T, 1, 64, 64)
+        assert _g10_ps4x_maxdiff(r, p) <= tol * max(1.0, float(r[0].float().abs().max()))

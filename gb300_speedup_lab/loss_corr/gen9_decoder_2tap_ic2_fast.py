@@ -3705,6 +3705,21 @@ def _g9_fpn_orig_accepts_mdm(dec: Any) -> bool:
     return bool(v)
 
 
+def _g9_fpn_orig_gen10_kwargs(dec: Any) -> frozenset[str]:
+    """Cached: which `bb0530a` decoder kwargs the saved original decoder forward accepts.
+
+    Only consulted on the Gen 10-neutral (legacy K=1) path, where upstream provably ignores all of them, so a
+    pre-`bb0530a` saved original that rejects a kwarg loses nothing by not receiving it.
+    """
+    v = dec.__dict__.get("_orig_g9_fpn_gen10_kw")
+    if v is None:
+        from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import GEN10_DECODER_NEW_KWARGS
+
+        v = frozenset(k for k in GEN10_DECODER_NEW_KWARGS if _a077_fn_accepts_kw(dec._orig_g9_fpn_forward, k))
+        dec._orig_g9_fpn_gen10_kw = v
+    return v
+
+
 def _a077_decoder_uses_new_features(dec: Any) -> bool:
     """True when a post-`a077ac9` `SimpleFPNSkipDecoder` enables a feature our fused forward does not implement.
 
@@ -4068,10 +4083,31 @@ def _g9_sobel_up2x_forward(
     *,
     logits_s2_bias: torch.Tensor | None = None,
     return_sobel_mag: bool = False,
+    repeat_k: int = 1,
+    batch_size: int | None = None,
+    num_frames: int | None = None,
 ) -> Any:
-    """Drop-in Gen 9 `SobelBoundaryConvexUpsample2x.forward` (100% coalesced NHWC `sobel_convex_up2x_v3`!)."""
+    """Drop-in Gen 9 `SobelBoundaryConvexUpsample2x.forward` (100% coalesced NHWC `sobel_convex_up2x_v3`!).
+
+    `bb0530a` compat: accepts `repeat_k/batch_size/num_frames`. The K>1 hoisted-Sobel path delegates to the
+    unpatched upstream class forward; non-hoisted calls are semantically identical to the legacy signature.
+    """
     from second_opt.vos.models import _bilinear_keep_dtype
 
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import gen10_sobel_hoists
+
+    if gen10_sobel_hoists(f2, frames_rgb, repeat_k, batch_size, num_frames):
+        return type(self).forward(
+            self,
+            f2,
+            out_hw,
+            frames_rgb=frames_rgb,
+            logits_s2_bias=logits_s2_bias,
+            return_sobel_mag=return_sobel_mag,
+            repeat_k=repeat_k,
+            batch_size=batch_size,
+            num_frames=num_frames,
+        )
     if (
         not f2.is_cuda
         or not _HAS_TRITON
@@ -4181,13 +4217,71 @@ def _g9_simple_fpn_decoder_forward(
     mid_dist_margin: torch.Tensor | None = None,
     slot_bias_s4: torch.Tensor | None = None,
     slot_fn_s4: Any | None = None,
+    q8_state: torch.Tensor | None = None,
+    q8_readout_fn: Any | None = None,
     aux0_override: torch.Tensor | None = None,
     return_feats: bool = False,
+    valid_objects: torch.Tensor | None = None,
+    id_emb_dec: torch.Tensor | None = None,
+    mid_readout_k: torch.Tensor | None = None,
+    s8_write_scale: torch.Tensor | None = None,
+    s8_qual_ok: torch.Tensor | None = None,
 ) -> dict[str, Any]:
-    """Drop-in Gen 9 `SimpleFPNSkipDecoder.forward` using zero-atomic `triton_bilinear_2x` across all 2x upsamples!"""
+    """Drop-in Gen 9 `SimpleFPNSkipDecoder.forward` using zero-atomic `triton_bilinear_2x` across all 2x upsamples!
+
+    `bb0530a` compat: accepts the full Gen 10 signature. K>1 / `use_multi_obj_idbank` / `s8_recmem` / active
+    q8 readout delegate to the unpatched upstream class forward with ALL kwargs. Otherwise (legacy K=1) the
+    Gen 10 kwargs are provably unused upstream, so the fast path is bit-exact and the saved-original fallback
+    only receives the Gen 10 kwargs it accepts.
+    """
     from second_opt.vos.models import SobelBoundaryConvexUpsample2x, _seq_forward_zero_cat
 
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import (
+        gen10_decoder_needs_upstream,
+        gen10_upstream_decoder_forward,
+    )
+
+    if gen10_decoder_needs_upstream(self, prompt_mask, q8_state, q8_readout_fn):
+        return gen10_upstream_decoder_forward(
+            self,
+            taps,
+            f_s2,
+            f_s4,
+            out_hw,
+            prompt_mask=prompt_mask,
+            return_aux=return_aux,
+            frames_rgb=frames_rgb,
+            u_flow_s16=u_flow_s16,
+            occ_stats=occ_stats,
+            mid_dist_margin=mid_dist_margin,
+            slot_bias_s4=slot_bias_s4,
+            slot_fn_s4=slot_fn_s4,
+            q8_state=q8_state,
+            q8_readout_fn=q8_readout_fn,
+            aux0_override=aux0_override,
+            return_feats=return_feats,
+            valid_objects=valid_objects,
+            id_emb_dec=id_emb_dec,
+            mid_readout_k=mid_readout_k,
+            s8_write_scale=s8_write_scale,
+            s8_qual_ok=s8_qual_ok,
+        )
+
     if not f_s4.is_cuda or not _HAS_TRITON or _a077_decoder_uses_new_features(self):
+        g10_ok = _g9_fpn_orig_gen10_kwargs(self)
+        g10_kw = {
+            k: v
+            for k, v in (
+                ("q8_state", q8_state),
+                ("q8_readout_fn", q8_readout_fn),
+                ("valid_objects", valid_objects),
+                ("id_emb_dec", id_emb_dec),
+                ("mid_readout_k", mid_readout_k),
+                ("s8_write_scale", s8_write_scale),
+                ("s8_qual_ok", s8_qual_ok),
+            )
+            if v is not None and k in g10_ok
+        }
         return self._orig_g9_fpn_forward(
             taps,
             f_s2,
@@ -4206,6 +4300,7 @@ def _g9_simple_fpn_decoder_forward(
             **_a077_non_none_kwargs(
                 mid_dist_margin=(mid_dist_margin if _g9_fpn_orig_accepts_mdm(self) else None)
             ),
+            **g10_kw,
         )
 
     B, T, Hp, Wp, _ = taps[-1].shape
@@ -4347,6 +4442,7 @@ class Gen9DecoderFastPatchReport:
     patched_sobel_up2x: int = 0
     skipped_already_patched: int = 0
     skipped_unsupported: int = 0
+    skipped_upstream_fp32_ic2: int = 0
 
 
 def patch_gen9_decoder_2tap_ic2_fast(
@@ -4413,7 +4509,17 @@ def patch_gen9_decoder_2tap_ic2_fast(
                 rep.patched_devos_skip += 1
 
         if patch_ic2 and isinstance(orig, DecoderIterCorr2Pass):
-            if hasattr(orig, "_orig_g9_ic2_forward"):
+            from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import gen11_ic2_is_fp32_proto
+
+            if gen11_ic2_is_fp32_proto(type(orig)):
+                # `b6a1e0c` `[AMP-P1-3]`: upstream prototype section is FP32; this shim mirrors the pre-b6a1e0c
+                # BF16 math -> keep (or restore) the upstream forward (fail closed) until re-synced. Checked BEFORE
+                # the marker early-return so a stale pre-existing shim never survives (#1378 [P1-5]).
+                from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import gen11_remove_bf16_ic2_shims
+
+                gen11_remove_bf16_ic2_shims(orig)  # Gen 9 AND Wave 6 stale shims (#1460 [P1-5c])
+                rep.skipped_upstream_fp32_ic2 += 1
+            elif hasattr(orig, "_orig_g9_ic2_forward"):
                 rep.skipped_already_patched += 1
             elif orig.radius == 2:
                 orig._orig_g9_ic2_forward = orig.forward
@@ -4435,13 +4541,137 @@ def patch_gen9_decoder_2tap_ic2_fast(
     return rep
 
 
+_G9_SAVED_ATTRS: tuple[str, ...] = (
+    "_orig_g9_fpn_forward",
+    "_orig_g9_convnext_forward",
+    "_orig_g9_devos_forward",
+    "_orig_g9_ic2_forward",
+    "_orig_g9_sobel_up2x_forward",
+)
+
+
+def _g9_shim_func(attr: str) -> Any:
+    return {
+        "_orig_g9_fpn_forward": _g9_simple_fpn_decoder_forward,
+        "_orig_g9_convnext_forward": _g9_convnext_s2_forward,
+        "_orig_g9_devos_forward": _g9_devos_skip_forward,
+        "_orig_g9_ic2_forward": _g9_iter_corr_2pass_forward,
+        "_orig_g9_sobel_up2x_forward": _g9_sobel_up2x_forward,
+    }[attr]
+
+
+def _g9_is_bound_to(obj: Any, fn: Any) -> bool:
+    return isinstance(obj, types.MethodType) and obj.__func__ is fn
+
+
+# Lab forwards KNOWN not to chain to a previously installed instance forward (they delegate to the class forward):
+# replacing a Gen 9 shim with one of these leaves the Gen 9 shim unreachable, so unpatch may drop its bookkeeping.
+_G9_INDEPENDENT_OVERRIDES: dict[str, frozenset[str]] = {
+    "_orig_g9_fpn_forward": frozenset({"_wave5_bf16_simple_fpn_decoder_forward", "_gen10_compile_stem_decoder_forward"}),
+    "_orig_g9_sobel_up2x_forward": frozenset({"_wave5_sobel_convex_upsample_forward"}),
+    "_orig_g9_convnext_forward": frozenset(),
+    "_orig_g9_devos_forward": frozenset({"_wave6_devos_deformable_skip_forward"}),
+    "_orig_g9_ic2_forward": frozenset({"_wave6_iter_corr_2pass_forward"}),
+}
+
+
+def _g9_reachable(obj: Any, fn: Any, depth: int = 0) -> bool:
+    """Conservatively detect whether `obj` (a callable) can reach the Gen 9 shim `fn` (bound, wrapped, closure)."""
+    if obj is None or depth > 6:
+        return False
+    if obj is fn or _g9_is_bound_to(obj, fn):
+        return True
+    for nxt in (getattr(obj, "__wrapped__", None), getattr(obj, "__func__", None)):
+        if nxt is not None and nxt is not obj and _g9_reachable(nxt, fn, depth + 1):
+            return True
+    for cell in getattr(obj, "__closure__", None) or ():
+        try:
+            if _g9_reachable(cell.cell_contents, fn, depth + 1):
+                return True
+        except ValueError:  # empty cell
+            continue
+    return False
+
+
+def _g9_check_restorable(orig: nn.Module, attr: str) -> None:
+    """Raise (BEFORE any mutation) if removing the Gen 9 shim `attr` could break or silently revert a stacked patch."""
+    if attr not in orig.__dict__:
+        return
+    fn = _g9_shim_func(attr)
+    cur = orig.__dict__.get("forward")
+    for k, v in orig.__dict__.items():
+        if k not in ("forward", attr) and _g9_reachable(v, fn):
+            raise RuntimeError(
+                f"unpatch_gen9_decoder_2tap_ic2_fast: {type(orig).__name__}.{k} still chains to the Gen 9 shim "
+                f"({fn.__name__}); unpatch the outer patch first"
+            )
+    if _g9_is_bound_to(cur, fn):
+        return
+    if cur is None or getattr(cur, "__func__", None) is type(orig).forward:
+        return  # no override / class-method binding: the Gen 9 shim is simply no longer installed
+    if _g9_reachable(cur, fn):
+        raise RuntimeError(
+            f"unpatch_gen9_decoder_2tap_ic2_fast: the installed {type(orig).__name__}.forward wraps the Gen 9 shim "
+            f"({fn.__name__}); unpatch the outer patch first"
+        )
+    from gb300_speedup_lab.loss_corr.stem_decoder_lossless_wave5 import _lab_shim_name
+
+    if _lab_shim_name(cur) not in _G9_INDEPENDENT_OVERRIDES[attr]:
+        raise RuntimeError(
+            f"unpatch_gen9_decoder_2tap_ic2_fast: unknown forward {cur!r} installed over the Gen 9 shim on "
+            f"{type(orig).__name__}; refusing to drop the Gen 9 restore target it may depend on"
+        )
+
+
+def _g9_restore_one(orig: nn.Module, attr: str) -> bool:
+    """Remove ONE Gen 9 shim from `orig`, keeping stacked patches consistent (identity-checked, #1378 [P1-5]).
+
+    - Our shim is the installed `forward`: restore the saved callable (+ `_bf16_interp_patched` bookkeeping).
+    - Another patch replaced our forward WITHOUT chaining to it (e.g. Wave 5 installed afterwards): leave that outer
+      forward and ITS flags untouched and only drop our bookkeeping (restoring would silently revert the outer patch
+      while its `*_patched` flag still claims it is installed).
+    - An outer patch still CHAINS to our shim (holds it as its restore target): fail closed with `RuntimeError`.
+    Returns True iff a forward was actually restored.
+    """
+    if attr not in orig.__dict__:
+        return False
+    _g9_check_restorable(orig, attr)
+    fn = _g9_shim_func(attr)
+    cur = orig.__dict__.get("forward")
+    ours = _g9_is_bound_to(cur, fn)
+    if ours:
+        orig.forward = orig.__dict__[attr]  # type: ignore[method-assign]
+    delattr(orig, attr)
+    if attr == "_orig_g9_fpn_forward":
+        if ours:
+            had_prev = getattr(orig, "_orig_g9_had_bf16_interp", False)
+            prev_val = getattr(orig, "_orig_g9_prev_bf16_interp", False)
+            if had_prev:
+                orig._bf16_interp_patched = prev_val  # type: ignore[attr-defined]
+            elif hasattr(orig, "_bf16_interp_patched"):
+                delattr(orig, "_bf16_interp_patched")
+        for meta_attr in (
+            "_orig_g9_had_bf16_interp",
+            "_orig_g9_prev_bf16_interp",
+            "_orig_g9_fpn_accepts_mdm",
+            "_orig_g9_fpn_gen10_kw",
+        ):
+            if meta_attr in orig.__dict__:
+                delattr(orig, meta_attr)
+    return ours
+
+
 def unpatch_gen9_decoder_2tap_ic2_fast(model: nn.Module) -> int:
-    """Cleanly restore original `forward` methods on all Gen 9 decoder-patched modules."""
+    """Restore original `forward` methods on all Gen 9 decoder-patched modules (stack-safe, identity-checked).
+
+    Returns the number of forwards actually restored. Shims that a later patch already replaced (without chaining)
+    only have their bookkeeping removed; a later patch that still chains to a Gen 9 shim raises `RuntimeError`.
+    """
     raw: nn.Module = model
     while hasattr(raw, "module") or hasattr(raw, "_orig_mod"):
         raw = raw.module if hasattr(raw, "module") else raw._orig_mod
 
-    restored = 0
+    targets: list[nn.Module] = []
     seen: set[int] = set()
     for mod in raw.modules():
         orig = mod
@@ -4451,30 +4681,15 @@ def unpatch_gen9_decoder_2tap_ic2_fast(model: nn.Module) -> int:
         if oid in seen:
             continue
         seen.add(oid)
-        for attr in (
-            "_orig_g9_fpn_forward",
-            "_orig_g9_convnext_forward",
-            "_orig_g9_devos_forward",
-            "_orig_g9_ic2_forward",
-            "_orig_g9_sobel_up2x_forward",
-        ):
-            if hasattr(orig, attr):
-                orig.forward = getattr(orig, attr)
-                delattr(orig, attr)
-                if attr == "_orig_g9_fpn_forward":
-                    had_prev = getattr(orig, "_orig_g9_had_bf16_interp", False)
-                    prev_val = getattr(orig, "_orig_g9_prev_bf16_interp", False)
-                    if had_prev:
-                        orig._bf16_interp_patched = prev_val  # type: ignore[attr-defined]
-                    elif hasattr(orig, "_bf16_interp_patched"):
-                        delattr(orig, "_bf16_interp_patched")
-                    for meta_attr in (
-                        "_orig_g9_had_bf16_interp",
-                        "_orig_g9_prev_bf16_interp",
-                        "_orig_g9_fpn_accepts_mdm",
-                    ):
-                        if hasattr(orig, meta_attr):
-                            delattr(orig, meta_attr)
+        targets.append(orig)
+    # Validate EVERYTHING first so a refusal never leaves the model half-unpatched.
+    for orig in targets:
+        for attr in _G9_SAVED_ATTRS:
+            _g9_check_restorable(orig, attr)
+    restored = 0
+    for orig in targets:
+        for attr in _G9_SAVED_ATTRS:
+            if _g9_restore_one(orig, attr):
                 restored += 1
     return restored
 
