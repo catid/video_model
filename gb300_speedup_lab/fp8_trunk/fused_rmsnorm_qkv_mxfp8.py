@@ -7,7 +7,7 @@ modules 100% intact for `NorOKLS(2048)`, `NorMuon`, `PowerModelEMA`, and `set_fp
 BF16 cooldown.
 
 Blackwell (`sm_103`) guardrails enforced:
-  - 100% pure Triton 3.9 (NO `QuACK RMSNorm` anywhere — zero variable-aspect CuTeDSL JIT hangs!).
+  - 100% pure Triton 3.9 (zero external CuTeDSL RMSNorm dependencies — zero variable-aspect JIT hangs!).
   - Fixed-tile working set <= 16 KB/CTA (SMEM << 99 KB); `grid = (num_r_tiles * 4,)` covers
     all `SWIZZLE_32_4_4` border padding deterministically with zero atomics and zero races.
   - Every `@torch.library.custom_op` explicitly handles `torch.is_autocast_enabled("cuda")`
@@ -18,13 +18,16 @@ Blackwell (`sm_103`) guardrails enforced:
 
 from __future__ import annotations
 
+import contextlib
+import inspect
+import sys
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from second_opt.model import _relu2
+from second_opt.model import RMSNorm, _relu2
 from second_opt.vos.attention_3d import FlashAttention3D, _apply_norm_and_3d_rope
 from second_opt.vos.fp8_linear import (
     FP8_E4M3_MAX,
@@ -56,11 +59,246 @@ from second_opt.vos.models import VOSHybridBlock, VOSMLP, _drop_path
 
 from .fused_relu2_mxfp8 import (
     FusedReLU2MXFP8MLP,
-    _has_module_hooks,
     _mxfp8_relu2_bwd_quant_v1,
     _mxfp8_relu2_fwd_quant_v1,
-    _resolve_cuda_compute_dtype,
 )
+
+
+def _resolve_cuda_compute_dtype(x: torch.Tensor) -> torch.dtype:
+    """`LowerPrecisionFp`-accurate CUDA autocast guard (`fp16`/`bf16`/`fp32` -> autocast dtype; `fp64` preserved)."""
+    if x.is_cuda and torch.is_autocast_enabled("cuda") and x.dtype in (torch.float16, torch.bfloat16, torch.float32):
+        return torch.get_autocast_dtype("cuda")
+    return x.dtype
+
+
+def _cast_cuda_autocast_fp(t: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
+    if t.is_cuda and t.dtype in (torch.float16, torch.bfloat16, torch.float32) and t.dtype != dt:
+        return t.to(dtype=dt)
+    return t
+
+
+@contextlib.contextmanager
+def _no_autocast():
+    with torch.amp.autocast("cuda", enabled=False), torch.amp.autocast("cpu", enabled=False):
+        yield
+
+
+def _is_fake_or_abstract_m1(t: torch.Tensor | None = None) -> bool:
+    if torch.compiler.is_compiling():
+        return True
+    if t is not None:
+        if torch._subclasses.fake_tensor.is_fake(t):
+            return True
+        if torch._C._functorch.is_functorch_wrapped_tensor(t):
+            return True
+    if torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.FAKE) is not None:
+        return True
+    return False
+
+
+def _has_active_proxy_mode_m1() -> bool:
+    pt_mod = getattr(getattr(getattr(torch, "fx", None), "experimental", None), "proxy_tensor", None)
+    get_pm = getattr(pt_mod, "get_proxy_mode", None)
+    return bool(callable(get_pm) and get_pm() is not None)
+
+
+def _is_standalone_fake_m1(*tensors: Any) -> bool:
+    if torch.compiler.is_compiling() or _has_active_proxy_mode_m1():
+        return False
+    for t in tensors:
+        if isinstance(t, torch.Tensor) and torch._subclasses.fake_tensor.is_fake(t):
+            return True
+    return False
+
+
+def _find_oob_initialized_cuda_fake_m1(*tensors: Any) -> torch.Tensor | None:
+    if torch.compiler.is_compiling():
+        return None
+    n_dev: int | None = None
+    for t in tensors:
+        if isinstance(t, torch.Tensor) and torch._subclasses.fake_tensor.is_fake(t) and t.device.type == "cuda":
+            if n_dev is None:
+                n_dev = int(torch.cuda.device_count())
+                if n_dev <= 0:
+                    return None
+            idx = 0 if t.device.index is None else int(t.device.index)
+            if idx < 0 or idx >= n_dev:
+                return t
+    return None
+
+
+def _has_oob_initialized_cuda_fake_m1(*tensors: Any) -> bool:
+    return _find_oob_initialized_cuda_fake_m1(*tensors) is not None
+
+
+def _make_oob_fake_out_m1(
+    ref_t: torch.Tensor, shape: tuple[int, ...], dtype: torch.dtype, want_grad: bool
+) -> torch.Tensor:
+    fm = getattr(ref_t, "fake_mode", None)
+    fm_ctx = fm if fm is not None else contextlib.nullcontext()
+    with fm_ctx, torch.no_grad():
+        return torch.empty(shape, device=ref_t.device, dtype=dtype, requires_grad=bool(want_grad))
+
+
+def _finalize_oob_fake_out_m1(t: torch.Tensor, want_grad: bool) -> torch.Tensor:
+    fm = getattr(t, "fake_mode", None)
+    fm_ctx = fm if fm is not None else contextlib.nullcontext()
+    with fm_ctx, torch.no_grad():
+        td = t.detach()
+        return td.clone().requires_grad_(True) if want_grad else td
+
+
+def _prep_fake_grad_arg_m1(t: torch.Tensor, want_grad: bool) -> torch.Tensor:
+    tc = t.clone() if t.is_inference() else t
+    return tc if want_grad else tc.detach()
+
+
+def _split_autograd_proxy_m1(fake_fn: Any) -> Any:
+    def _dec(raw_cls: type) -> Any:
+        impl_cls: Any = type(
+            raw_cls.__name__,
+            (torch.autograd.Function,),
+            {
+                "__module__": raw_cls.__module__,
+                "__doc__": raw_cls.__doc__,
+                "forward": raw_cls.__dict__["forward"],
+                "backward": raw_cls.__dict__["backward"],
+            },
+        )
+
+        class _Proxy:
+            _impl = impl_cls
+            forward = staticmethod(impl_cls.forward)
+            backward = staticmethod(impl_cls.backward)
+
+            @staticmethod
+            def apply(*args: Any) -> Any:
+                if _is_standalone_fake_m1(*args) or _has_oob_initialized_cuda_fake_m1(*args):
+                    return fake_fn(*args)
+                return impl_cls.apply(*args)
+
+        _Proxy.__name__ = raw_cls.__name__
+        _Proxy.__qualname__ = raw_cls.__qualname__
+        _Proxy.__module__ = raw_cls.__module__
+        _Proxy.__doc__ = raw_cls.__doc__
+        return _Proxy
+
+    return _dec
+
+
+@contextlib.contextmanager
+def _maybe_cuda_device(t: torch.Tensor):
+    if t.is_cuda and not _is_fake_or_abstract_m1(t) and torch.cuda.is_available():
+        with torch.cuda.device(t.device):
+            yield
+    else:
+        yield
+
+
+def _contig16(t: torch.Tensor) -> torch.Tensor:
+    c = t.resolve_neg().resolve_conj().contiguous()
+    if (
+        c.is_cuda
+        and (not torch.compiler.is_compiling())
+        and (type(c) is torch.Tensor or type(c) is nn.Parameter)
+        and not torch._C._functorch.is_functorch_wrapped_tensor(c)
+        and (c.data_ptr() & 15) != 0
+    ):
+        return c.clone(memory_format=torch.contiguous_format)
+    return c
+
+
+def _has_module_hooks(mod: nn.Module) -> bool:
+    """Detect module-local hooks, global module hooks, and instance `forward` overrides (#1790-5c)."""
+    mod_ns = nn.modules.module
+    return bool(
+        getattr(mod, "_forward_pre_hooks", None)
+        or getattr(mod, "_forward_hooks", None)
+        or getattr(mod, "_backward_hooks", None)
+        or getattr(mod, "_backward_pre_hooks", None)
+        or getattr(mod, "_full_backward_hooks", None)
+        or getattr(mod, "_full_backward_pre_hooks", None)
+        or getattr(mod_ns, "_global_forward_hooks", None)
+        or getattr(mod_ns, "_global_forward_pre_hooks", None)
+        or getattr(mod_ns, "_global_backward_hooks", None)
+        or getattr(mod_ns, "_global_backward_pre_hooks", None)
+        or ("forward" in mod.__dict__)
+    )
+
+
+def _unwrap_known_wrapper_m1(mod: nn.Module) -> nn.Module:
+    cur: nn.Module = mod
+    seen: set[int] = set()
+    while id(cur) not in seen:
+        seen.add(id(cur))
+        cls_mod = getattr(type(cur), "__module__", "")
+        if type(cur).__name__ == "OptimizedModule" or "torch._dynamo" in cls_mod:
+            orig = getattr(cur, "_orig_mod", None)
+            if isinstance(orig, nn.Module) and orig is not cur:
+                cur = orig
+                continue
+        if isinstance(cur, (nn.parallel.DistributedDataParallel, nn.DataParallel)):
+            cur = cur.module
+            continue
+        if "fully_shard" in cls_mod or type(cur).__name__ == "FullyShardedDataParallel":
+            inner = getattr(cur, "_fsdp_wrapped_module", getattr(cur, "module", None))
+            if isinstance(inner, nn.Module) and inner is not cur:
+                cur = inner
+                continue
+        break
+    return cur
+
+
+def _walk_modules_by_id(root: nn.Module):
+    """Yield deduplicated unwrapped modules under `root` by `id()` without hashing `nn.Module` (#1787-5)."""
+    seen_raw: set[int] = set()
+    seen_out: set[int] = set()
+    queue = [_unwrap_known_wrapper_m1(root)]
+    while queue:
+        raw = queue.pop(0)
+        rid = id(raw)
+        if rid in seen_raw:
+            continue
+        seen_raw.add(rid)
+        u = _unwrap_known_wrapper_m1(raw)
+        uid = id(u)
+        if uid not in seen_out:
+            seen_out.add(uid)
+            yield u
+        for child in u._modules.values():
+            if child is not None:
+                queue.append(child)
+
+
+_M1_RE_CKPT_CLS: Any = getattr(torch.utils.checkpoint, "CheckpointFunction", None)
+_M1_RE_CKPT_FWD_CODE: Any = getattr(getattr(_M1_RE_CKPT_CLS, "forward", None), "__code__", None)
+_M1_RE_CKPT_BWD_CODE: Any = getattr(getattr(_M1_RE_CKPT_CLS, "backward", None), "__code__", None)
+
+
+def _in_reentrant_ckpt_pass1_m1() -> bool:
+    if torch.compiler.is_compiling() or _M1_RE_CKPT_FWD_CODE is None:
+        return False
+    f = sys._getframe(1)
+    while f is not None:
+        co = f.f_code
+        if co is _M1_RE_CKPT_BWD_CODE and ("outputs" not in f.f_locals) and ("outputs_with_grad" not in f.f_locals):
+            return False
+        if co is _M1_RE_CKPT_FWD_CODE:
+            ctx = f.f_locals.get("ctx")
+            if ctx is not None and bool(getattr(ctx, "next_functions", ())):
+                return True
+        f = f.f_back
+    return False
+
+
+def _callable_accepts_kwarg(fn: Any, kw_name: str) -> bool:
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return (kw_name in params) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 try:
     import triton
@@ -104,8 +342,8 @@ if _HAS_TRITON:
     ):
         pid_r32 = tl.program_id(0).to(tl.int64)
         R64 = tl.full((), R, tl.int64)
-        R_pad64 = tl.full((), R_pad, tl.int64)
-        D64 = tl.full((), D, tl.int64)
+        R_pad64 = tl.multiple_of(R_pad, 32).to(tl.int64)
+        D64 = tl.multiple_of(D, 32).to(tl.int64)
         nr64 = tl.full((), num_r_tiles, tl.int64)
         nc64 = tl.full((), num_c_tiles, tl.int64)
 
@@ -272,6 +510,69 @@ if _HAS_TRITON:
 # =============================================================================
 
 
+def _validate_fused_rmsnorm_mxfp8_args(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    add_residual: bool,
+) -> tuple[Any, int]:
+    if x.ndim != 2:
+        raise ValueError(f"Expected 2D [R, D] tensor, got {tuple(x.shape)}")
+    R0, D0 = x.shape
+    D_i = int(D0)
+    if D_i <= 0 or (D_i % 32 != 0):
+        raise ValueError(f"MXFP8 requires D > 0 and D % 32 == 0, got D={D_i}")
+    if weight.ndim != 1 or int(weight.shape[0]) != D_i or weight.device != x.device:
+        raise ValueError(
+            f"Expected 1D RMSNorm weight of shape ({D_i},) on {x.device}, got {tuple(weight.shape)} on {weight.device}"
+        )
+    if add_residual and (residual.shape != x.shape or residual.device != x.device):
+        raise ValueError(
+            f"add_residual=True requires residual matching x ({tuple(x.shape)}, {x.device}), "
+            f"got ({tuple(residual.shape)}, {residual.device})"
+        )
+    return R0, D_i
+
+
+def _validate_rmsnorm_bwd_multi_args(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    dy1: torch.Tensor,
+    dy2: torch.Tensor,
+    dy3: torch.Tensor,
+    dy4: torch.Tensor,
+    dsum: torch.Tensor,
+    rstd: torch.Tensor,
+    has_dy2: bool,
+    has_dy3: bool,
+    has_dy4: bool,
+    has_dsum: bool,
+) -> tuple[Any, int]:
+    if x.ndim != 2:
+        raise ValueError(f"Expected 2D [N, D] tensor, got {tuple(x.shape)}")
+    N0, D0 = x.shape
+    D_i = int(D0)
+    if D_i <= 0:
+        raise ValueError(f"Expected D > 0, got D={D_i}")
+    if weight.ndim != 1 or int(weight.shape[0]) != D_i or weight.device != x.device:
+        raise ValueError(
+            f"RMSNorm bwd weight mismatch: {tuple(weight.shape)}@{weight.device} vs ({D_i},)@{x.device}"
+        )
+    if dy1.shape != x.shape or dy1.device != x.device:
+        raise ValueError(f"RMSNorm bwd dy1 mismatch: {tuple(dy1.shape)}@{dy1.device} vs {tuple(x.shape)}@{x.device}")
+    if has_dy2 and (dy2.shape != x.shape or dy2.device != x.device):
+        raise ValueError(f"RMSNorm bwd dy2 mismatch: {tuple(dy2.shape)}@{dy2.device} vs {tuple(x.shape)}@{x.device}")
+    if has_dy3 and (dy3.shape != x.shape or dy3.device != x.device):
+        raise ValueError(f"RMSNorm bwd dy3 mismatch: {tuple(dy3.shape)}@{dy3.device} vs {tuple(x.shape)}@{x.device}")
+    if has_dy4 and (dy4.shape != x.shape or dy4.device != x.device):
+        raise ValueError(f"RMSNorm bwd dy4 mismatch: {tuple(dy4.shape)}@{dy4.device} vs {tuple(x.shape)}@{x.device}")
+    if has_dsum and (dsum.shape != x.shape or dsum.device != x.device):
+        raise ValueError(f"RMSNorm bwd dsum mismatch: {tuple(dsum.shape)}@{dsum.device} vs {tuple(x.shape)}@{x.device}")
+    if rstd.ndim != 1 or rstd.shape[0] != N0 or rstd.device != x.device or rstd.dtype not in (torch.float32, torch.float64):
+        raise ValueError(f"RMSNorm bwd rstd mismatch: {tuple(rstd.shape)} {rstd.dtype}@{rstd.device}")
+    return N0, D_i
+
+
 @torch.library.custom_op("gb300_lab::fused_rmsnorm_mxfp8_quant_v1", mutates_args=())
 def _fused_rmsnorm_mxfp8_quant_v1(
     x: torch.Tensor,
@@ -287,81 +588,130 @@ def _fused_rmsnorm_mxfp8_quant_v1(
     Non-requested optional tensors (`x_sum` when `not add_residual`, `y_out` when `not write_y`,
     `q_col_t`/`s_col` when `not dual_axis`) are allocated as empty `(0,)` placeholders (zero aliasing!).
     """
-    if x.ndim != 2:
-        raise ValueError(f"Expected 2D [R, D] tensor, got {tuple(x.shape)}")
-    target_dtype = _resolve_cuda_compute_dtype(x)
-    xc = (x.to(dtype=target_dtype) if x.dtype != target_dtype else x).contiguous()
-    if add_residual:
-        if residual.shape != xc.shape:
-            raise ValueError(f"residual shape {tuple(residual.shape)} != x shape {tuple(xc.shape)}")
-        rc = (residual.to(dtype=target_dtype) if residual.dtype != target_dtype else residual).contiguous()
-    else:
-        rc = xc
-    wc = weight.contiguous()
-    R, D = xc.shape
-    if D % 32 != 0:
-        raise ValueError(f"MXFP8 requires D % 32 == 0, got D={D}")
+    _validate_fused_rmsnorm_mxfp8_args(x, residual, weight, add_residual)
+    # #1790-3a: `x_sum` ALWAYS preserves `aten::add` promoted dtype (`fp32 + fp32 -> fp32`, `fp16 + bf16 -> fp32`, `fp64 -> fp64`)!
+    target_dtype = torch.promote_types(x.dtype, residual.dtype) if add_residual else x.dtype
+    R, D = int(x.shape[0]), int(x.shape[1])
     R_pad = _pad_up(R, 32)
     out_fp8 = torch.float8_e4m3fn
 
-    if _HAS_TRITON and xc.is_cuda:
-        num_r_tiles = _ceil_div(R_pad, 128)
-        num_c_tiles = _ceil_div(D, 128)
-        x_sum = torch.empty((R, D), device=xc.device, dtype=target_dtype) if add_residual else torch.empty((0,), device=xc.device, dtype=target_dtype)
-        y_out = torch.empty((R, D), device=xc.device, dtype=target_dtype) if write_y else torch.empty((0,), device=xc.device, dtype=target_dtype)
-        rstd = torch.empty((R,), device=xc.device, dtype=torch.float32)
-        q_row = torch.empty((R_pad, D), device=xc.device, dtype=out_fp8)
-        s_row_u8 = torch.empty((num_r_tiles * 128, num_c_tiles * 4), device=xc.device, dtype=torch.uint8)
+    is_f64 = target_dtype == torch.float64 or weight.dtype == torch.float64
+    f64_sum_pre: torch.Tensor | None = None
+    if is_f64 and _HAS_TRITON and x.is_cuda and R > 0:
+        with _no_autocast(), torch.cuda.device(x.device):
+            if add_residual:
+                f64_sum_pre = (x.to(dtype=torch.float64) + residual.to(dtype=torch.float64)).to(dtype=target_dtype)
+            else:
+                f64_sum_pre = x.to(dtype=torch.float64)
+            xc = _contig16(f64_sum_pre.float())
+            rc = xc
+            wc = _contig16(weight.float() if weight.dtype == torch.float64 else weight)
+        k_add_res = False
+        k_write_y = False
+    else:
+        xc = _contig16(x.to(dtype=target_dtype) if x.dtype != target_dtype else x)
+        rc = _contig16(residual.to(dtype=target_dtype) if residual.dtype != target_dtype else residual) if add_residual else xc
+        wc = _contig16(weight)
+        k_add_res = bool(add_residual)
+        k_write_y = bool(write_y)
+
+    if (
+        _HAS_TRITON
+        and xc.is_cuda
+        and R > 0
+        and xc.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and wc.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        with torch.cuda.device(xc.device):
+            num_r_tiles = _ceil_div(R_pad, 128)
+            num_c_tiles = _ceil_div(D, 128)
+            if f64_sum_pre is not None:
+                x_sum = f64_sum_pre if add_residual else torch.empty((0,), device=xc.device, dtype=target_dtype)
+                y_out = torch.empty((0,), device=xc.device, dtype=target_dtype)
+            else:
+                x_sum = torch.empty((R, D), device=xc.device, dtype=target_dtype) if add_residual else torch.empty((0,), device=xc.device, dtype=target_dtype)
+                y_out = torch.empty((R, D), device=xc.device, dtype=target_dtype) if write_y else torch.empty((0,), device=xc.device, dtype=target_dtype)
+            rstd = torch.empty((R,), device=xc.device, dtype=torch.float32)
+            q_row = torch.empty((R_pad, D), device=xc.device, dtype=out_fp8)
+            s_row_u8 = torch.empty((num_r_tiles * 128, num_c_tiles * 4), device=xc.device, dtype=torch.uint8)
+            if dual_axis:
+                q_col_t = torch.empty((D, R_pad), device=xc.device, dtype=out_fp8)
+                s_col_u8 = torch.empty((num_c_tiles * 128, num_r_tiles * 4), device=xc.device, dtype=torch.uint8)
+            else:
+                q_col_t = torch.empty((0,), device=xc.device, dtype=out_fp8)
+                s_col_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
+
+            _fused_rmsnorm_mxfp8_quant_kernel[(num_r_tiles * 4,)](
+                xc,
+                rc,
+                wc,
+                x_sum if k_add_res else xc,
+                y_out if k_write_y else xc,
+                rstd,
+                q_row,
+                s_row_u8.view(-1),
+                q_col_t if dual_axis else q_row,
+                s_col_u8.view(-1) if dual_axis else s_row_u8.view(-1),
+                R,
+                R_pad,
+                D,
+                num_r_tiles,
+                num_c_tiles,
+                eps=float(eps),
+                FP8_MAX=FP8_E4M3_MAX,
+                ADD_RESIDUAL=k_add_res,
+                WRITE_Y=k_write_y,
+                DUAL_AXIS=bool(dual_axis),
+                num_warps=4,
+                maxnreg=255,
+            )
+            if f64_sum_pre is not None and write_y:
+                with _no_autocast():
+                    y_out = (f64_sum_pre * rstd.to(dtype=torch.float64).unsqueeze(-1) * weight.to(dtype=torch.float64).unsqueeze(0)).to(dtype=target_dtype)
+            return x_sum, y_out, rstd, q_row, s_row_u8.view(torch.float8_e8m0fnu), q_col_t, s_col_u8.view(torch.float8_e8m0fnu)
+
+    # Pure PyTorch reference fallback (CPU, R == 0, or non-Triton; #1790-3c: exact float64 & zero autocast)
+    with _no_autocast():
+        if R == 0:
+            x_sum = torch.empty((0, D), device=xc.device, dtype=target_dtype) if add_residual else torch.empty((0,), device=xc.device, dtype=target_dtype)
+            y_out = torch.empty((0, D), device=xc.device, dtype=target_dtype) if write_y else torch.empty((0,), device=xc.device, dtype=target_dtype)
+            rstd = torch.empty((0,), device=xc.device, dtype=torch.float32)
+            num_c_tiles = _ceil_div(D, 128)
+            return (
+                x_sum,
+                y_out,
+                rstd,
+                torch.empty((0, D), device=xc.device, dtype=out_fp8),
+                torch.empty((0, num_c_tiles * 4), device=xc.device, dtype=torch.float8_e8m0fnu),
+                torch.empty((D, 0), device=xc.device, dtype=out_fp8) if dual_axis else torch.empty((0,), device=xc.device, dtype=out_fp8),
+                torch.empty((num_c_tiles * 128, 0), device=xc.device, dtype=torch.float8_e8m0fnu) if dual_axis else torch.empty((0,), device=xc.device, dtype=torch.float8_e8m0fnu),
+            )
+        acc_dt = torch.float64 if (target_dtype == torch.float64 or weight.dtype == torch.float64) else torch.float32
+        alias_ptrs = (x.data_ptr(), residual.data_ptr()) if add_residual else (x.data_ptr(),)
+        if add_residual:
+            x_sum_r = (x.to(dtype=acc_dt) + residual.to(dtype=acc_dt)).to(dtype=target_dtype)
+            x_sum = x_sum_r.clone() if x_sum_r.data_ptr() in alias_ptrs else x_sum_r
+            s_acc = x_sum.to(dtype=acc_dt)
+        else:
+            x_sum = torch.empty((0,), device=xc.device, dtype=target_dtype)
+            s_acc = x.to(dtype=acc_dt)
+        rstd_acc = torch.rsqrt(s_acc.square().mean(dim=-1) + float(eps))
+        rstd = rstd_acc.to(dtype=torch.float32)
+        yf = s_acc * rstd_acc.unsqueeze(-1) * weight.to(dtype=acc_dt).unsqueeze(0)
+        if write_y:
+            y_r = yf.to(dtype=target_dtype)
+            y_out = y_r.clone() if y_r.data_ptr() in alias_ptrs else y_r
+        else:
+            y_out = torch.empty((0,), device=xc.device, dtype=target_dtype)
+        yf_f32 = yf.float()
+        y_pad = F.pad(yf_f32, (0, 0, 0, R_pad - R)) if R_pad != R else yf_f32
+        q_row, s_row = _quantize_mxfp8_axis_pytorch(y_pad, out_is_e5m2=False)
         if dual_axis:
-            q_col_t = torch.empty((D, R_pad), device=xc.device, dtype=out_fp8)
-            s_col_u8 = torch.empty((num_c_tiles * 128, num_r_tiles * 4), device=xc.device, dtype=torch.uint8)
+            q_col_t, s_col = _quantize_mxfp8_axis_pytorch(y_pad.t().contiguous(), out_is_e5m2=False)
         else:
             q_col_t = torch.empty((0,), device=xc.device, dtype=out_fp8)
-            s_col_u8 = torch.empty((0,), device=xc.device, dtype=torch.uint8)
-
-        _fused_rmsnorm_mxfp8_quant_kernel[(num_r_tiles * 4,)](
-            xc,
-            rc,
-            wc,
-            x_sum if add_residual else xc,
-            y_out if write_y else xc,
-            rstd,
-            q_row,
-            s_row_u8.view(-1),
-            q_col_t if dual_axis else q_row,
-            s_col_u8.view(-1) if dual_axis else s_row_u8.view(-1),
-            R,
-            R_pad,
-            D,
-            num_r_tiles,
-            num_c_tiles,
-            eps=float(eps),
-            FP8_MAX=FP8_E4M3_MAX,
-            ADD_RESIDUAL=add_residual,
-            WRITE_Y=write_y,
-            DUAL_AXIS=dual_axis,
-            num_warps=4,
-        )
-        return x_sum, y_out, rstd, q_row, s_row_u8.view(torch.float8_e8m0fnu), q_col_t, s_col_u8.view(torch.float8_e8m0fnu)
-
-    # Pure PyTorch reference fallback (CPU or non-Triton)
-    if add_residual:
-        x_sum = (xc.float() + rc.float()).to(dtype=target_dtype)
-        sf = x_sum.float()
-    else:
-        x_sum = torch.empty((0,), device=xc.device, dtype=target_dtype)
-        sf = xc.float()
-    rstd = torch.rsqrt(sf.square().mean(dim=-1) + float(eps))
-    yf = sf * rstd.unsqueeze(-1) * wc.float().unsqueeze(0)
-    y_out = yf.to(dtype=target_dtype) if write_y else torch.empty((0,), device=xc.device, dtype=target_dtype)
-    y_pad = F.pad(yf, (0, 0, 0, R_pad - R)) if R_pad != R else yf
-    q_row, s_row = _quantize_mxfp8_axis_pytorch(y_pad, out_is_e5m2=False)
-    if dual_axis:
-        q_col_t, s_col = _quantize_mxfp8_axis_pytorch(y_pad.t().contiguous(), out_is_e5m2=False)
-    else:
-        q_col_t = torch.empty((0,), device=xc.device, dtype=out_fp8)
-        s_col = torch.empty((0,), device=xc.device, dtype=torch.float8_e8m0fnu)
-    return x_sum, y_out, rstd, q_row, s_row, q_col_t, s_col
+            s_col = torch.empty((0,), device=xc.device, dtype=torch.float8_e8m0fnu)
+        return x_sum, y_out, rstd, q_row, s_row, q_col_t, s_col
 
 
 @_fused_rmsnorm_mxfp8_quant_v1.register_fake
@@ -374,8 +724,8 @@ def _(
     write_y: bool,
     dual_axis: bool,
 ):
-    target_dtype = x.dtype
-    R, D = x.shape
+    R, D = _validate_fused_rmsnorm_mxfp8_args(x, residual, weight, add_residual)
+    target_dtype = torch.promote_types(x.dtype, residual.dtype) if add_residual else x.dtype
     R_pad = _pad_up(R, 32)
     out_fp8 = torch.float8_e4m3fn
     num_r_tiles = _ceil_div(R_pad, 128)
@@ -405,16 +755,13 @@ def _fused_rmsnorm_mxfp8_quant_autocast_cuda(
     dual_axis: bool,
 ):
     dt = torch.get_autocast_dtype("cuda")
-    with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-        x_c = x.to(dtype=dt) if (x.is_cuda and x.dtype == torch.float32) else x
-        res_c = (
-            residual.to(dtype=dt)
-            if (add_residual and residual.is_cuda and residual.dtype == torch.float32)
-            else residual
+    with torch.amp.autocast("cuda", enabled=False):
+        x_sum, y_out, rstd, q_row, s_row, q_col_t, s_col = _fused_rmsnorm_mxfp8_quant_v1._opoverload(
+            x, residual, weight, eps, add_residual, write_y, dual_axis
         )
-        return _fused_rmsnorm_mxfp8_quant_v1._opoverload(
-            x_c, res_c, weight, eps, add_residual, write_y, dual_axis
-        )
+        if write_y and y_out.is_cuda and y_out.dtype in (torch.float16, torch.bfloat16, torch.float32) and y_out.dtype != dt:
+            y_out = y_out.to(dtype=dt)
+        return x_sum, y_out, rstd, q_row, s_row, q_col_t, s_col
 
 
 _fused_rmsnorm_mxfp8_quant_v1._lib.impl(
@@ -440,72 +787,121 @@ def _rmsnorm_bwd_multi_v1(
     has_dy4: bool,
     has_dsum: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if x.ndim != 2:
-        raise ValueError(f"Expected 2D [N, D] tensor, got {tuple(x.shape)}")
-    target_dtype = _resolve_cuda_compute_dtype(x)
-    xc = (x.to(dtype=target_dtype) if x.dtype != target_dtype else x).contiguous()
-    wc = weight.contiguous()
-    dy1c = dy1.contiguous()
-    dy2c = dy2.contiguous() if has_dy2 else dy1c
-    dy3c = dy3.contiguous() if has_dy3 else dy1c
-    dy4c = dy4.contiguous() if has_dy4 else dy1c
-    dsumc = dsum.contiguous() if has_dsum else dy1c
-    rstdc = rstd.contiguous()
-    N, D = xc.shape
+    _validate_rmsnorm_bwd_multi_args(
+        x, weight, dy1, dy2, dy3, dy4, dsum, rstd, has_dy2, has_dy3, has_dy4, has_dsum
+    )
+    # #1790-3b & #1792-2b: Never downcast `x` or `dsum`; allocate `dx` directly in `out_dt` with fused `HAS_DSUM`!
+    out_dt = torch.promote_types(x.dtype, dsum.dtype) if has_dsum else x.dtype
+    N, D = int(x.shape[0]), int(x.shape[1])
+    if N == 0:
+        return torch.empty((0, D), device=x.device, dtype=out_dt), torch.zeros((D,), device=weight.device, dtype=weight.dtype)
 
-    if _HAS_TRITON and xc.is_cuda and D <= 8192:
-        dx = torch.empty((N, D), device=xc.device, dtype=target_dtype)
-        BLOCK_D = triton.next_power_of_2(D)
-        if N < 4096:
-            rpp = max(1, N // 128)
-        elif N <= 32768:
-            rpp = 16
-        else:
-            rpp = 32
-        n_progs = triton.cdiv(N, rpp)
-        dw_part = torch.empty((n_progs, D), device=xc.device, dtype=torch.float32)
-        nw = 4 if BLOCK_D <= 4096 else 16
-        _rmsnorm_bwd_multi_kernel[(n_progs,)](
-            xc,
-            wc,
-            dy1c,
-            dy2c,
-            dy3c,
-            dy4c,
-            dsumc,
-            rstdc,
-            dx,
-            dw_part,
-            N,
-            D=D,
-            ROWS_PER_PROG=rpp,
-            BLOCK_D=BLOCK_D,
-            HAS_DY2=has_dy2,
-            HAS_DY3=has_dy3,
-            HAS_DY4=has_dy4,
-            HAS_DSUM=has_dsum,
-            num_warps=nw,
+    triton_dtypes = (torch.float16, torch.bfloat16, torch.float32)
+    xc = _contig16(x)
+    wc = _contig16(weight)
+    dy1c = _contig16(dy1)
+    dy2c = _contig16(dy2) if has_dy2 else dy1c
+    dy3c = _contig16(dy3) if has_dy3 else dy1c
+    dy4c = _contig16(dy4) if has_dy4 else dy1c
+    fuse_dsum = bool(has_dsum and dsum.dtype in triton_dtypes and out_dt in triton_dtypes)
+    dsumc = _contig16(dsum) if fuse_dsum else dy1c
+    rstdc = _contig16(rstd)
+
+    if (
+        _HAS_TRITON
+        and xc.is_cuda
+        and 0 < D <= 8192
+        and N > 0
+        and out_dt in triton_dtypes
+        and rstdc.dtype == torch.float32
+        and xc.dtype in triton_dtypes
+        and wc.dtype in triton_dtypes
+        and dy1c.dtype in triton_dtypes
+        and dy2c.dtype in triton_dtypes
+        and dy3c.dtype in triton_dtypes
+        and dy4c.dtype in triton_dtypes
+        and dsumc.dtype in triton_dtypes
+    ):
+        with torch.cuda.device(xc.device):
+            dx = torch.empty((N, D), device=xc.device, dtype=out_dt)
+            BLOCK_D = triton.next_power_of_2(D)
+            rpp = 1 if N < 512 else (4 if N < 2048 else (16 if N <= 32768 else 32))
+            n_progs = triton.cdiv(N, rpp)
+            dw_part = torch.empty((n_progs, D), device=xc.device, dtype=torch.float32)
+            any_fp32 = (
+                xc.dtype == torch.float32
+                or out_dt == torch.float32
+                or wc.dtype == torch.float32
+                or dy1c.dtype == torch.float32
+                or (has_dy2 and dy2c.dtype == torch.float32)
+                or (has_dy3 and dy3c.dtype == torch.float32)
+                or (has_dy4 and dy4c.dtype == torch.float32)
+                or (fuse_dsum and dsumc.dtype == torch.float32)
+            )
+            nw = 4 if (BLOCK_D < 1024 or (BLOCK_D == 1024 and not any_fp32)) else 8
+            _rmsnorm_bwd_multi_kernel[(n_progs,)](
+                xc,
+                wc,
+                dy1c,
+                dy2c,
+                dy3c,
+                dy4c,
+                dsumc,
+                rstdc,
+                dx,
+                dw_part,
+                N,
+                D=D,
+                ROWS_PER_PROG=rpp,
+                BLOCK_D=BLOCK_D,
+                HAS_DY2=has_dy2,
+                HAS_DY3=has_dy3,
+                HAS_DY4=has_dy4,
+                HAS_DSUM=fuse_dsum,
+                num_warps=nw,
+                maxnreg=255,
+            )
+            dw = dw_part.sum(dim=0).to(dtype=wc.dtype)
+            if has_dsum and not fuse_dsum:
+                dsum_r = _contig16(dsum)
+                acc_d = torch.float64 if torch.float64 in (dx.dtype, dsum_r.dtype, out_dt) else torch.float32
+                return (dx.to(dtype=acc_d) + dsum_r.to(dtype=acc_d)).to(dtype=out_dt), dw
+            return (dx.to(dtype=out_dt) if dx.dtype != out_dt else dx), dw
+
+    # Pure PyTorch reference fallback (exact float64 when x/dy/weight/dsum/rstd use float64!)
+    with _no_autocast():
+        dsum_r = _contig16(dsum) if has_dsum else xc
+        acc_dt = (
+            torch.float64
+            if torch.float64 in (
+                xc.dtype, wc.dtype, dy1c.dtype, dy2c.dtype, dy3c.dtype, dy4c.dtype,
+                dsum_r.dtype if has_dsum else xc.dtype,
+                rstdc.dtype,
+            )
+            else torch.float32
         )
-        dw = dw_part.sum(dim=0).to(dtype=wc.dtype)
-        return dx, dw
-
-    # Pure PyTorch reference fallback
-    xf = xc.float()
-    dy = dy1c.float()
-    if has_dy2:
-        dy = dy + dy2c.float()
-    if has_dy3:
-        dy = dy + dy3c.float()
-    if has_dy4:
-        dy = dy + dy4c.float()
-    xhat = xf * rstdc.float().unsqueeze(-1)
-    dw = (dy * xhat).sum(dim=0).to(dtype=wc.dtype)
-    wdy = dy * wc.float().unsqueeze(0)
-    c = (wdy * xhat).mean(dim=-1, keepdim=True)
-    dx_f = (wdy - xhat * c) * rstdc.float().unsqueeze(-1)
-    if has_dsum:
-        dx_f = dx_f + dsumc.float()
-    return dx_f.to(dtype=target_dtype), dw
+        xf = xc.to(dtype=acc_dt)
+        dy = dy1c.to(dtype=acc_dt)
+        if has_dy2:
+            dy = dy + dy2c.to(dtype=acc_dt)
+        if has_dy3:
+            dy = dy + dy3c.to(dtype=acc_dt)
+        if has_dy4:
+            dy = dy + dy4c.to(dtype=acc_dt)
+        rstd_a = rstdc.to(dtype=acc_dt).unsqueeze(-1)
+        xhat = xf * rstd_a
+        dw_raw = (dy * xhat).sum(dim=0).to(dtype=wc.dtype).contiguous()
+        dw = dw_raw.clone() if dw_raw.data_ptr() == weight.data_ptr() else dw_raw
+        wdy = dy * wc.to(dtype=acc_dt).unsqueeze(0)
+        c = (wdy * xhat).mean(dim=-1, keepdim=True)
+        dx_f = (wdy - xhat * c) * rstd_a
+        if has_dsum:
+            dx_f = dx_f + dsum_r.to(dtype=acc_dt)
+        dx_out = dx_f.to(dtype=out_dt).contiguous()
+        alias_ptrs = (x.data_ptr(), dsum.data_ptr()) if has_dsum else (x.data_ptr(),)
+        if dx_out.data_ptr() in alias_ptrs:
+            dx_out = dx_out.clone()
+        return dx_out, dw
 
 
 @_rmsnorm_bwd_multi_v1.register_fake
@@ -523,9 +919,13 @@ def _(
     has_dy4: bool,
     has_dsum: bool,
 ):
+    N, D = _validate_rmsnorm_bwd_multi_args(
+        x, weight, dy1, dy2, dy3, dy4, dsum, rstd, has_dy2, has_dy3, has_dy4, has_dsum
+    )
+    out_dt = torch.promote_types(x.dtype, dsum.dtype) if has_dsum else x.dtype
     return (
-        torch.empty(x.shape, device=x.device, dtype=x.dtype),
-        torch.empty(weight.shape, device=weight.device, dtype=weight.dtype),
+        torch.empty((N, D), device=x.device, dtype=out_dt),
+        torch.empty((D,), device=weight.device, dtype=weight.dtype),
     )
 
 
@@ -544,11 +944,9 @@ def _rmsnorm_bwd_multi_autocast_cuda(
     has_dy4: bool,
     has_dsum: bool,
 ):
-    dt = torch.get_autocast_dtype("cuda")
-    with torch._C._ExcludeDispatchKeyGuard(torch._C.DispatchKeySet(torch._C.DispatchKey.AutocastCUDA)):
-        x_c = x.to(dtype=dt) if (x.is_cuda and x.dtype == torch.float32) else x
+    with torch.amp.autocast("cuda", enabled=False):
         return _rmsnorm_bwd_multi_v1._opoverload(
-            x_c, weight, dy1, dy2, dy3, dy4, dsum, rstd, has_dy2, has_dy3, has_dy4, has_dsum
+            x, weight, dy1, dy2, dy3, dy4, dsum, rstd, has_dy2, has_dy3, has_dy4, has_dsum
         )
 
 
@@ -631,7 +1029,55 @@ def rmsnorm_bwd_multi(
 # =============================================================================
 
 
-class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
+def _fake_rmsnorm_shared_qkv_mxfp8(
+    x_2d: torch.Tensor,
+    norm_w: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    eps: float,
+    return_y: bool,
+    need_dx: bool,
+    need_dnorm_w: bool,
+    need_dwq: bool,
+    need_dwk: bool,
+    need_dwv: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    M = int(x_2d.shape[0])
+    D = int(x_2d.shape[1])
+    need_dh = bool(need_dx or need_dnorm_w)
+    any_bwd = bool(need_dh or need_dwq or need_dwk or need_dwv)
+    y_dt = _resolve_cuda_compute_dtype(x_2d)
+    oob = _find_oob_initialized_cuda_fake_m1(x_2d, norm_w, wq, wk, wv)
+    if oob is not None:
+        return (
+            _make_oob_fake_out_m1(oob, (M, D) if return_y else (0,), y_dt, bool(return_y and need_dh)),
+            _make_oob_fake_out_m1(oob, (M, int(wq.shape[0])), torch.bfloat16, bool(need_dh or need_dwq)),
+            _make_oob_fake_out_m1(oob, (M, int(wk.shape[0])), torch.bfloat16, bool(need_dh or need_dwk)),
+            _make_oob_fake_out_m1(oob, (M, int(wv.shape[0])), torch.bfloat16, bool(need_dh or need_dwv)),
+        )
+    grad_ctx = contextlib.nullcontext() if any_bwd else torch.no_grad()
+    with _no_autocast(), grad_ctx:
+        xd = _prep_fake_grad_arg_m1(x_2d, bool(need_dx))
+        nwd = _prep_fake_grad_arg_m1(norm_w, bool(need_dnorm_w))
+        wqd = _prep_fake_grad_arg_m1(wq, bool(need_dwq))
+        wkd = _prep_fake_grad_arg_m1(wk, bool(need_dwk))
+        wvd = _prep_fake_grad_arg_m1(wv, bool(need_dwv))
+        acc_dt = torch.float64 if any(t.dtype == torch.float64 for t in (xd, nwd, wqd, wkd, wvd)) else torch.float32
+        xf = xd.to(acc_dt)
+        h = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + float(eps)) * nwd.to(acc_dt)
+        y_out = h.to(dtype=y_dt).clone() if return_y else xd.new_empty((0,), dtype=y_dt)
+        hf = h.float()
+        return (
+            y_out,
+            F.linear(hf, wqd.float()).to(dtype=torch.bfloat16),
+            F.linear(hf, wkd.float()).to(dtype=torch.bfloat16),
+            F.linear(hf, wvd.float()).to(dtype=torch.bfloat16),
+        )
+
+
+@_split_autograd_proxy_m1(_fake_rmsnorm_shared_qkv_mxfp8)
+class _FusedRMSNormSharedQKVMXFP8Fn:
     """Fused `RMSNorm` + 1x Shared Dual-Axis MXFP8 Quant -> `wq, wk, wv` (+ optional BF16 `h` for GDN2/FiLM).
 
     Eliminates 2x duplicate QKV quantizations, 2x duplicate saved `h_col_t` activations,
@@ -654,19 +1100,26 @@ class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
         need_dwk: bool,
         need_dwv: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         M = x_2d.shape[0]
         need_dh = bool(need_dx or need_dnorm_w)
         need_any_dw = bool(need_dwq or need_dwk or need_dwv)
         need_bwd = bool(need_dh or need_any_dw)
         empty = x_2d.new_empty((0,))
 
-        with torch.amp.autocast("cuda", enabled=False):
+        xc = _contig16(x_2d)
+        nwc = _contig16(norm_w)
+        wqc = _contig16(wq)
+        wkc = _contig16(wk)
+        wvc = _contig16(wv)
+
+        with torch.amp.autocast("cuda", enabled=False), _maybe_cuda_device(xc):
             _, y_out, rstd, h_row, sh_row, h_col_t, sh_col = _fused_rmsnorm_mxfp8_quant_v1(
-                x_2d, empty, norm_w, float(eps), False, bool(return_y), need_any_dw
+                xc, empty, nwc, float(eps), False, bool(return_y), need_any_dw
             )
-            wq_row, swq_row, wq_col_t, swq_col = quantize_mxfp8_swizzled(wq, False, need_dh)
-            wk_row, swk_row, wk_col_t, swk_col = quantize_mxfp8_swizzled(wk, False, need_dh)
-            wv_row, swv_row, wv_col_t, swv_col = quantize_mxfp8_swizzled(wv, False, need_dh)
+            wq_row, swq_row, wq_col_t, swq_col = quantize_mxfp8_swizzled(wqc, False, need_dh)
+            wk_row, swk_row, wk_col_t, swk_col = quantize_mxfp8_swizzled(wkc, False, need_dh)
+            wv_row, swv_row, wv_col_t, swv_col = quantize_mxfp8_swizzled(wvc, False, need_dh)
 
             q = F.scaled_mm(
                 h_row, wq_row.t(), sh_row, F.ScalingType.BlockWise1x32,
@@ -694,10 +1147,10 @@ class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
         if not return_y:
             ctx.mark_non_differentiable(y_out)
 
-        if need_bwd:
+        if need_bwd and any(ctx.needs_input_grad[:5]):
             ctx.save_for_backward(
-                x_2d if need_dh else empty,
-                norm_w if need_dh else empty,
+                xc if need_dh else empty,
+                nwc if need_dh else empty,
                 rstd if need_dh else empty,
                 h_col_t if need_any_dw else empty,
                 sh_col if need_any_dw else empty,
@@ -748,6 +1201,10 @@ class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
         ) = ctx.saved_tensors
         M = ctx.M
 
+        has_gy = bool(ctx.return_y and grad_y_aux is not None and grad_y_aux.numel() > 0)
+        if grad_q is None and grad_k is None and grad_v is None and not has_gy:
+            return (None,) * 12
+
         dx = None
         dnorm_w = None
         dwq = None
@@ -756,9 +1213,10 @@ class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
 
         dh_terms: list[torch.Tensor] = []
 
-        with torch.amp.autocast("cuda", enabled=False):
+        dev_ref = next(t for t in (grad_q, grad_k, grad_v, grad_y_aux, x_2d, h_col_t) if t is not None)
+        with torch.amp.autocast("cuda", enabled=False), _maybe_cuda_device(dev_ref):
             if grad_q is not None and (need_dh or need_dwq):
-                dqc = grad_q.contiguous()
+                dqc = _contig16(grad_q)
                 dq_row, sdq_row, dq_col_t, sdq_col = quantize_mxfp8_swizzled(dqc, False, need_dwq)
                 if need_dh:
                     dh_q = F.scaled_mm(
@@ -782,7 +1240,7 @@ class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
                         dwq = dwq.to(ctx.wq_dtype)
 
             if grad_k is not None and (need_dh or need_dwk):
-                dkc = grad_k.contiguous()
+                dkc = _contig16(grad_k)
                 dk_row, sdk_row, dk_col_t, sdk_col = quantize_mxfp8_swizzled(dkc, False, need_dwk)
                 if need_dh:
                     dh_k = F.scaled_mm(
@@ -806,7 +1264,7 @@ class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
                         dwk = dwk.to(ctx.wk_dtype)
 
             if grad_v is not None and (need_dh or need_dwv):
-                dvc = grad_v.contiguous()
+                dvc = _contig16(grad_v)
                 dv_row, sdv_row, dv_col_t, sdv_col = quantize_mxfp8_swizzled(dvc, False, need_dwv)
                 if need_dh:
                     dh_v = F.scaled_mm(
@@ -829,26 +1287,55 @@ class _FusedRMSNormSharedQKVMXFP8Fn(torch.autograd.Function):
                     if dwv.dtype != ctx.wv_dtype:
                         dwv = dwv.to(ctx.wv_dtype)
 
-            if need_dh and ctx.return_y and grad_y_aux is not None and grad_y_aux.numel() > 0:
-                dh_terms.append(grad_y_aux.contiguous())
+            if need_dh and has_gy and grad_y_aux is not None:
+                dh_terms.append(_contig16(grad_y_aux))
 
-            if need_dh:
-                if len(dh_terms) > 0:
-                    dx_raw, dnorm_w_raw = rmsnorm_bwd_multi(x_2d, norm_w, rstd, dh_terms, dsum=None)
-                    if need_dx:
-                        dx = dx_raw.to(dtype=ctx.x_dtype) if dx_raw.dtype != ctx.x_dtype else dx_raw
-                    if need_dnorm_w:
-                        dnorm_w = dnorm_w_raw
-                else:
-                    if need_dx:
-                        dx = torch.zeros_like(x_2d)
-                    if need_dnorm_w:
-                        dnorm_w = torch.zeros_like(norm_w)
+            if need_dh and len(dh_terms) > 0:
+                dx_raw, dnorm_w_raw = rmsnorm_bwd_multi(x_2d, norm_w, rstd, dh_terms, dsum=None)
+                if need_dx:
+                    dx = dx_raw.to(dtype=ctx.x_dtype) if dx_raw.dtype != ctx.x_dtype else dx_raw
+                if need_dnorm_w:
+                    dnorm_w = dnorm_w_raw
 
         return dx, dnorm_w, dwq, dwk, dwv, None, None, None, None, None, None, None
 
 
-class _FusedAddRMSNormLinearMXFP8Fn(torch.autograd.Function):
+def _fake_add_rmsnorm_linear_mxfp8(
+    x_2d: torch.Tensor,
+    res_2d: torch.Tensor,
+    norm_w: torch.Tensor,
+    w1: torch.Tensor,
+    eps: float,
+    need_dx: bool,
+    need_dres: bool,
+    need_dnorm_w: bool,
+    need_dw1: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    M, D = int(x_2d.shape[0]), int(x_2d.shape[1])
+    need_dh2 = bool(need_dx or need_dres or need_dnorm_w)
+    any_bwd = bool(need_dh2 or need_dw1)
+    sum_dt = _resolve_cuda_compute_dtype(x_2d)
+    oob = _find_oob_initialized_cuda_fake_m1(x_2d, res_2d, norm_w, w1)
+    if oob is not None:
+        return (
+            _make_oob_fake_out_m1(oob, (M, D), sum_dt, bool(need_dx or need_dres)),
+            _make_oob_fake_out_m1(oob, (M, int(w1.shape[0])), torch.bfloat16, any_bwd),
+        )
+    grad_ctx = contextlib.nullcontext() if any_bwd else torch.no_grad()
+    with _no_autocast(), grad_ctx:
+        xd = _prep_fake_grad_arg_m1(x_2d, bool(need_dx))
+        rd = _prep_fake_grad_arg_m1(res_2d, bool(need_dres))
+        nwd = _prep_fake_grad_arg_m1(norm_w, bool(need_dnorm_w))
+        w1d = _prep_fake_grad_arg_m1(w1, bool(need_dw1))
+        acc_dt = torch.float64 if any(t.dtype == torch.float64 for t in (xd, rd, nwd, w1d)) else torch.float32
+        x_sum = (xd.to(acc_dt) + rd.to(acc_dt)).to(dtype=sum_dt).clone()
+        xf = x_sum.to(acc_dt)
+        h2 = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + float(eps)) * nwd.to(acc_dt)
+        return x_sum, F.linear(h2.float(), w1d.float()).to(dtype=torch.bfloat16)
+
+
+@_split_autograd_proxy_m1(_fake_add_rmsnorm_linear_mxfp8)
+class _FusedAddRMSNormLinearMXFP8Fn:
     """Fused `x_sum = x + res; h2 = RMSNorm(x_sum); out = w1(h2)` without materializing BF16 `h2`."""
 
     @staticmethod
@@ -864,15 +1351,21 @@ class _FusedAddRMSNormLinearMXFP8Fn(torch.autograd.Function):
         need_dnorm_w: bool,
         need_dw1: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         M = x_2d.shape[0]
         need_dh2 = bool(need_dx or need_dres or need_dnorm_w)
         need_bwd = bool(need_dh2 or need_dw1)
 
-        with torch.amp.autocast("cuda", enabled=False):
+        xc = _contig16(x_2d)
+        rc = _contig16(res_2d)
+        nwc = _contig16(norm_w)
+        w1c = _contig16(w1)
+
+        with torch.amp.autocast("cuda", enabled=False), _maybe_cuda_device(xc):
             x_sum, _, rstd, h2_row, sh2_row, h2_col_t, sh2_col = _fused_rmsnorm_mxfp8_quant_v1(
-                x_2d, res_2d, norm_w, float(eps), True, False, bool(need_dw1)
+                xc, rc, nwc, float(eps), True, False, bool(need_dw1)
             )
-            w1_row, sw1_row, w1_col_t, sw1_col = quantize_mxfp8_swizzled(w1, False, need_dh2)
+            w1_row, sw1_row, w1_col_t, sw1_col = quantize_mxfp8_swizzled(w1c, False, need_dh2)
             out = F.scaled_mm(
                 h2_row, w1_row.t(), sh2_row, F.ScalingType.BlockWise1x32,
                 sw1_row, F.ScalingType.BlockWise1x32,
@@ -882,11 +1375,11 @@ class _FusedAddRMSNormLinearMXFP8Fn(torch.autograd.Function):
             if out.shape[0] != M:
                 out = out.narrow(0, 0, M)
 
-        if need_bwd:
+        if need_bwd and any(ctx.needs_input_grad[:4]):
             empty = x_2d.new_empty((0,))
             ctx.save_for_backward(
                 x_sum if need_dh2 else empty,
-                norm_w if need_dh2 else empty,
+                nwc if need_dh2 else empty,
                 rstd if need_dh2 else empty,
                 h2_col_t if need_dw1 else empty,
                 sh2_col if need_dw1 else empty,
@@ -906,7 +1399,7 @@ class _FusedAddRMSNormLinearMXFP8Fn(torch.autograd.Function):
         need_dnorm_w = bool(ctx.needs_input_grad[2])
         need_dw1 = bool(ctx.needs_input_grad[3])
         need_dh2 = need_dx or need_dres or need_dnorm_w
-        if not (need_dh2 or need_dw1):
+        if not (need_dh2 or need_dw1) or (grad_x_sum is None and grad_out is None):
             return (None,) * 9
 
         x_sum, norm_w, rstd, h2_col_t, sh2_col, w1_col_t, sw1_col = ctx.saved_tensors
@@ -917,17 +1410,18 @@ class _FusedAddRMSNormLinearMXFP8Fn(torch.autograd.Function):
         dnorm_w = None
         dw1 = None
 
-        with torch.amp.autocast("cuda", enabled=False):
+        dev_ref = grad_out if grad_out is not None else grad_x_sum
+        assert dev_ref is not None
+        with torch.amp.autocast("cuda", enabled=False), _maybe_cuda_device(dev_ref):
             if grad_out is None:
-                if need_dx and grad_x_sum is not None:
-                    dx = grad_x_sum.to(dtype=ctx.x_dtype)
-                if need_dres and grad_x_sum is not None:
-                    dres = grad_x_sum.to(dtype=ctx.res_dtype)
-                if need_dnorm_w:
-                    dnorm_w = torch.zeros_like(norm_w)
-                return dx, dres, dnorm_w, None, None, None, None, None, None
+                gxs = _contig16(grad_x_sum) if grad_x_sum is not None else None
+                if need_dx and gxs is not None:
+                    dx = gxs.to(dtype=ctx.x_dtype)
+                if need_dres and gxs is not None:
+                    dres = gxs.to(dtype=ctx.res_dtype)
+                return dx, dres, None, None, None, None, None, None, None
 
-            dy = grad_out.contiguous()
+            dy = _contig16(grad_out)
             dy_row, sdy_row, dy_col_t, sdy_col = quantize_mxfp8_swizzled(dy, False, need_dw1)
 
             if need_dw1:
@@ -950,8 +1444,9 @@ class _FusedAddRMSNormLinearMXFP8Fn(torch.autograd.Function):
                 )
                 if dh2.shape[0] != M:
                     dh2 = dh2.narrow(0, 0, M)
+                gxs_c = _contig16(grad_x_sum) if grad_x_sum is not None else None
                 dx_tot, dnorm_w_raw = rmsnorm_bwd_multi(
-                    x_sum, norm_w, rstd, [dh2], dsum=grad_x_sum
+                    x_sum, norm_w, rstd, [dh2], dsum=gxs_c
                 )
                 if need_dx:
                     dx = dx_tot.to(dtype=ctx.x_dtype) if dx_tot.dtype != ctx.x_dtype else dx_tot
@@ -963,7 +1458,46 @@ class _FusedAddRMSNormLinearMXFP8Fn(torch.autograd.Function):
         return dx, dres, dnorm_w, dw1, None, None, None, None, None
 
 
-class _FusedAddRMSNormReLU2MLPMXFP8Fn(torch.autograd.Function):
+def _fake_add_rmsnorm_relu2_mlp_mxfp8(
+    x_2d: torch.Tensor,
+    res_2d: torch.Tensor,
+    norm_w: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    eps: float,
+    need_dx: bool,
+    need_dres: bool,
+    need_dnorm_w: bool,
+    need_dw1: bool,
+    need_dw2: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    M, D = int(x_2d.shape[0]), int(x_2d.shape[1])
+    need_dh2 = bool(need_dx or need_dres or need_dnorm_w)
+    any_bwd = bool(need_dh2 or need_dw1 or need_dw2)
+    sum_dt = _resolve_cuda_compute_dtype(x_2d)
+    oob = _find_oob_initialized_cuda_fake_m1(x_2d, res_2d, norm_w, w1, w2)
+    if oob is not None:
+        return (
+            _make_oob_fake_out_m1(oob, (M, D), sum_dt, bool(need_dx or need_dres)),
+            _make_oob_fake_out_m1(oob, (M, int(w2.shape[0])), torch.bfloat16, any_bwd),
+        )
+    grad_ctx = contextlib.nullcontext() if any_bwd else torch.no_grad()
+    with _no_autocast(), grad_ctx:
+        xd = _prep_fake_grad_arg_m1(x_2d, bool(need_dx))
+        rd = _prep_fake_grad_arg_m1(res_2d, bool(need_dres))
+        nwd = _prep_fake_grad_arg_m1(norm_w, bool(need_dnorm_w))
+        w1d = _prep_fake_grad_arg_m1(w1, bool(need_dw1))
+        w2d = _prep_fake_grad_arg_m1(w2, bool(need_dw2))
+        acc_dt = torch.float64 if any(t.dtype == torch.float64 for t in (xd, rd, nwd, w1d, w2d)) else torch.float32
+        x_sum = (xd.to(acc_dt) + rd.to(acc_dt)).to(dtype=sum_dt).clone()
+        xf = x_sum.to(acc_dt)
+        h2 = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + float(eps)) * nwd.to(acc_dt)
+        a = torch.relu(F.linear(h2.float(), w1d.float())).square()
+        return x_sum, F.linear(a, w2d.float()).to(dtype=torch.bfloat16)
+
+
+@_split_autograd_proxy_m1(_fake_add_rmsnorm_relu2_mlp_mxfp8)
+class _FusedAddRMSNormReLU2MLPMXFP8Fn:
     """Stacked P0-K2 + P0-K3: `x_sum = x + res; mlp_out = w2(relu^2(w1(RMSNorm(x_sum))))`.
 
     Zero BF16 `h2`, zero BF16 `a`, zero BF16 `dh_pre` materialized in HBM!
@@ -984,26 +1518,33 @@ class _FusedAddRMSNormReLU2MLPMXFP8Fn(torch.autograd.Function):
         need_dw1: bool,
         need_dw2: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         M = x_2d.shape[0]
         need_dh2 = bool(need_dx or need_dres or need_dnorm_w)
         need_dh_pre = bool(need_dh2 or need_dw1)
         need_bwd = bool(need_dh_pre or need_dw2)
 
-        with torch.amp.autocast("cuda", enabled=False):
+        xc = _contig16(x_2d)
+        rc = _contig16(res_2d)
+        nwc = _contig16(norm_w)
+        w1c = _contig16(w1)
+        w2c = _contig16(w2)
+
+        with torch.amp.autocast("cuda", enabled=False), _maybe_cuda_device(xc):
             x_sum, _, rstd, h2_row, sh2_row, h2_col_t, sh2_col = _fused_rmsnorm_mxfp8_quant_v1(
-                x_2d, res_2d, norm_w, float(eps), True, False, bool(need_dw1)
+                xc, rc, nwc, float(eps), True, False, bool(need_dw1)
             )
-            w1_row, sw1_row, w1_col_t, sw1_col = quantize_mxfp8_swizzled(w1, False, need_dh2)
+            w1_row, sw1_row, w1_col_t, sw1_col = quantize_mxfp8_swizzled(w1c, False, need_dh2)
             h_pre_pad = F.scaled_mm(
                 h2_row, w1_row.t(), sh2_row, F.ScalingType.BlockWise1x32,
                 sw1_row, F.ScalingType.BlockWise1x32,
                 swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
                 output_dtype=torch.bfloat16, use_fast_accum=False,
             )
-            h_pre = h_pre_pad.narrow(0, 0, M) if h_pre_pad.shape[0] != M else h_pre_pad
+            h_pre = _contig16(h_pre_pad.narrow(0, 0, M) if h_pre_pad.shape[0] != M else h_pre_pad)
 
             a_row, sa_row, a_col_t, sa_col = _mxfp8_relu2_fwd_quant_v1(h_pre, bool(need_dw2))
-            w2_row, sw2_row, w2_col_t, sw2_col = quantize_mxfp8_swizzled(w2, False, need_dh_pre)
+            w2_row, sw2_row, w2_col_t, sw2_col = quantize_mxfp8_swizzled(w2c, False, need_dh_pre)
             mlp_out = F.scaled_mm(
                 a_row, w2_row.t(), sa_row, F.ScalingType.BlockWise1x32,
                 sw2_row, F.ScalingType.BlockWise1x32,
@@ -1013,11 +1554,11 @@ class _FusedAddRMSNormReLU2MLPMXFP8Fn(torch.autograd.Function):
             if mlp_out.shape[0] != M:
                 mlp_out = mlp_out.narrow(0, 0, M)
 
-        if need_bwd:
+        if need_bwd and any(ctx.needs_input_grad[:5]):
             empty = x_2d.new_empty((0,))
             ctx.save_for_backward(
                 x_sum if need_dh2 else empty,
-                norm_w if need_dh2 else empty,
+                nwc if need_dh2 else empty,
                 rstd if need_dh2 else empty,
                 h_pre if need_dh_pre else empty,
                 h2_col_t if need_dw1 else empty,
@@ -1045,7 +1586,7 @@ class _FusedAddRMSNormReLU2MLPMXFP8Fn(torch.autograd.Function):
         need_dw2 = bool(ctx.needs_input_grad[4])
         need_dh2 = need_dx or need_dres or need_dnorm_w
         need_dh_pre = need_dh2 or need_dw1
-        if not (need_dh_pre or need_dw2):
+        if not (need_dh_pre or need_dw2) or (grad_x_sum is None and grad_mlp_out is None):
             return (None,) * 11
 
         (
@@ -1070,17 +1611,18 @@ class _FusedAddRMSNormReLU2MLPMXFP8Fn(torch.autograd.Function):
         dw1 = None
         dw2 = None
 
-        with torch.amp.autocast("cuda", enabled=False):
+        dev_ref = grad_mlp_out if grad_mlp_out is not None else grad_x_sum
+        assert dev_ref is not None
+        with torch.amp.autocast("cuda", enabled=False), _maybe_cuda_device(dev_ref):
             if grad_mlp_out is None:
-                if need_dx and grad_x_sum is not None:
-                    dx = grad_x_sum.to(dtype=ctx.x_dtype)
-                if need_dres and grad_x_sum is not None:
-                    dres = grad_x_sum.to(dtype=ctx.res_dtype)
-                if need_dnorm_w:
-                    dnorm_w = torch.zeros_like(norm_w)
-                return dx, dres, dnorm_w, None, None, None, None, None, None, None, None
+                gxs = _contig16(grad_x_sum) if grad_x_sum is not None else None
+                if need_dx and gxs is not None:
+                    dx = gxs.to(dtype=ctx.x_dtype)
+                if need_dres and gxs is not None:
+                    dres = gxs.to(dtype=ctx.res_dtype)
+                return dx, dres, None, None, None, None, None, None, None, None, None
 
-            dy = grad_mlp_out.contiguous()
+            dy = _contig16(grad_mlp_out)
             dy_row, sdy_row, dy_col_t, sdy_col = quantize_mxfp8_swizzled(dy, False, need_dw2)
 
             if need_dw2:
@@ -1101,8 +1643,8 @@ class _FusedAddRMSNormReLU2MLPMXFP8Fn(torch.autograd.Function):
                     swizzle_a=F.SwizzleType.SWIZZLE_32_4_4, swizzle_b=F.SwizzleType.SWIZZLE_32_4_4,
                     output_dtype=torch.bfloat16, use_fast_accum=False,
                 )
-                da = da_pad.narrow(0, 0, M) if da_pad.shape[0] != M else da_pad
-                dh_row, sdh_row, dh_col_t, sdh_col = _mxfp8_relu2_bwd_quant_v1(h_pre, da, need_dw1)
+                da = _contig16(da_pad.narrow(0, 0, M) if da_pad.shape[0] != M else da_pad)
+                dh_row, sdh_row, dh_col_t, sdh_col = _mxfp8_relu2_bwd_quant_v1(_contig16(h_pre), da, need_dw1)
 
                 if need_dw1:
                     out_dt = torch.float32 if ctx.w1_dtype == torch.float32 else torch.bfloat16
@@ -1124,8 +1666,9 @@ class _FusedAddRMSNormReLU2MLPMXFP8Fn(torch.autograd.Function):
                     )
                     if dh2.shape[0] != M:
                         dh2 = dh2.narrow(0, 0, M)
+                    gxs_c = _contig16(grad_x_sum) if grad_x_sum is not None else None
                     dx_tot, dnorm_w_raw = rmsnorm_bwd_multi(
-                        x_sum, norm_w, rstd, [dh2], dsum=grad_x_sum
+                        x_sum, norm_w, rstd, [dh2], dsum=gxs_c
                     )
                     if need_dx:
                         dx = dx_tot.to(dtype=ctx.x_dtype) if dx_tot.dtype != ctx.x_dtype else dx_tot
@@ -1148,40 +1691,62 @@ def fused_rmsnorm_shared_qkv_mxfp8(
     return_y: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Functional fused `RMSNorm` + 1x shared MXFP8 QKV supporting arbitrary leading dims."""
+    if x.ndim < 1:
+        raise ValueError(f"Expected x.ndim >= 1, got {tuple(x.shape)}")
     orig_shape = x.shape
-    D = orig_shape[-1]
+    D = int(orig_shape[-1])
+    if D <= 0 or (D % 32 != 0):
+        raise ValueError(f"Expected D > 0 and D % 32 == 0, got D={D}")
+    if norm_weight.ndim != 1 or int(norm_weight.shape[0]) != D or norm_weight.device != x.device:
+        raise ValueError(f"norm_weight {tuple(norm_weight.shape)}@{norm_weight.device} != ({D},)@{x.device}")
+    for w_name, w_t in (("wq", wq), ("wk", wk), ("wv", wv)):
+        if w_t.ndim != 2 or int(w_t.shape[1]) != D or int(w_t.shape[0]) <= 0 or (int(w_t.shape[0]) % 32 != 0) or w_t.device != x.device:
+            raise ValueError(f"Invalid {w_name}={tuple(w_t.shape)}@{w_t.device} for D={D}@{x.device}")
+    req_dx = bool(x.requires_grad)
+    req_dnw = bool(norm_weight.requires_grad)
+    req_dwq = bool(wq.requires_grad)
+    req_dwk = bool(wk.requires_grad)
+    req_dwv = bool(wv.requires_grad)
     M = x.numel() // D
-    target_dtype = _resolve_cuda_compute_dtype(x)
-    x_in = x.to(dtype=target_dtype) if (x.is_cuda and x.dtype != target_dtype and torch.is_autocast_enabled("cuda")) else x
-    x_2d = x_in.reshape(M, D).contiguous()
-    nw = norm_weight if norm_weight.is_contiguous() else norm_weight.contiguous()
-    wqc = wq if wq.is_contiguous() else wq.contiguous()
-    wkc = wk if wk.is_contiguous() else wk.contiguous()
-    wvc = wv if wv.is_contiguous() else wv.contiguous()
-
-    grad_en = torch.is_grad_enabled()
-    y_2d, q_2d, k_2d, v_2d = _FusedRMSNormSharedQKVMXFP8Fn.apply(
-        x_2d,
-        nw,
-        wqc,
-        wkc,
-        wvc,
-        float(eps),
-        bool(return_y),
-        bool(grad_en and x_2d.requires_grad),
-        bool(grad_en and nw.requires_grad),
-        bool(grad_en and wqc.requires_grad),
-        bool(grad_en and wkc.requires_grad),
-        bool(grad_en and wvc.requires_grad),
-    )
-    prefix = orig_shape[:-1]
-    y_out = y_2d.view(*prefix, D) if return_y else None
-    return (
-        y_out,
-        q_2d.view(*prefix, wqc.shape[0]),
-        k_2d.view(*prefix, wkc.shape[0]),
-        v_2d.view(*prefix, wvc.shape[0]),
-    )
+    grad_en = torch.is_grad_enabled() or _in_reentrant_ckpt_pass1_m1()
+    oob_fake = _has_oob_initialized_cuda_fake_m1(x, norm_weight, wq, wk, wv)
+    with (torch.no_grad() if oob_fake else contextlib.nullcontext()):
+        target_dtype = _resolve_cuda_compute_dtype(x)
+        x_in = x.to(dtype=target_dtype) if (x.is_cuda and x.dtype != target_dtype and torch.is_autocast_enabled("cuda")) else x
+        x_2d = _contig16(x_in.reshape(M, D))
+        nw = _contig16(norm_weight)
+        wqc = _contig16(wq)
+        wk_src = wk.clone() if wk is wq else wk
+        wkc = _contig16(wk_src)
+        wv_src = wv.clone() if (wv is wq or wv is wk) else wv
+        wvc = _contig16(wv_src)
+        y_2d, q_2d, k_2d, v_2d = _FusedRMSNormSharedQKVMXFP8Fn.apply(
+            x_2d,
+            nw,
+            wqc,
+            wkc,
+            wvc,
+            float(eps),
+            bool(return_y),
+            bool(grad_en and req_dx),
+            bool(grad_en and req_dnw),
+            bool(grad_en and req_dwq),
+            bool(grad_en and req_dwk),
+            bool(grad_en and req_dwv),
+        )
+        prefix = orig_shape[:-1]
+        y_out = y_2d.view(*prefix, D) if return_y else None
+        q_o = q_2d.view(*prefix, wqc.shape[0])
+        k_o = k_2d.view(*prefix, wkc.shape[0])
+        v_o = v_2d.view(*prefix, wvc.shape[0])
+    if oob_fake:
+        need_dh = bool(grad_en and (req_dx or req_dnw))
+        if y_out is not None:
+            y_out = _finalize_oob_fake_out_m1(y_out, need_dh)
+        q_o = _finalize_oob_fake_out_m1(q_o, bool(need_dh or (grad_en and req_dwq)))
+        k_o = _finalize_oob_fake_out_m1(k_o, bool(need_dh or (grad_en and req_dwk)))
+        v_o = _finalize_oob_fake_out_m1(v_o, bool(need_dh or (grad_en and req_dwv)))
+    return (y_out, q_o, k_o, v_o)
 
 
 # =============================================================================
@@ -1294,12 +1859,16 @@ def _gdn2_post_qkv(
     thw: tuple[int, int, int],
     is_5d: bool,
     n_prefix_tokens: int = 0,
+    occ_logit: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute post-QKV path of `FrameChunkGatedDeltaNet2` (mirrors `gdn2.py:1398-1535`)."""
     custom_post = getattr(mixer, "_forward_from_qkv", None)
     if custom_post is not None:
+        extra_g: dict[str, Any] = {}
+        if occ_logit is not None and _callable_accepts_kwarg(custom_post, "occ_logit"):
+            extra_g["occ_logit"] = occ_logit
         return custom_post(
-            x_flat, q_flat, k_flat, v_flat, B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens
+            x_flat, q_flat, k_flat, v_flat, B=B, L=L, thw=thw, is_5d=is_5d, n_prefix_tokens=n_prefix_tokens, **extra_g
         )
 
     T, H_sp, W_sp = thw
@@ -1635,13 +2204,44 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
     def fp8_active(self, value: bool) -> None:
         flag = bool(value)
         self._fp8_active = flag
-        for mod in self.modules():
+        for mod in _walk_modules_by_id(self):
             if isinstance(mod, FP8Linear):
                 mod.fp8_enabled = flag
             elif isinstance(mod, FusedReLU2MXFP8MLP):
                 mod.fp8_active = flag
 
     _fuse_norm2: bool = True
+
+    def _mixer_has_custom_forward(self) -> bool:
+        mixer = self.mixer
+        if "forward" in mixer.__dict__:
+            return True
+        if "_forward_from_qkv" in type(mixer).__dict__ or "_forward_from_qkv" in mixer.__dict__:
+            return False
+        if self.kind == "H":
+            return type(mixer).forward is not HyenaND3D.forward
+        if self.kind == "G":
+            return type(mixer).forward is not FrameChunkGatedDeltaNet2.forward
+        if self.kind == "A":
+            return type(mixer).forward is not FlashAttention3D.forward
+        return not hasattr(mixer, "_forward_from_qkv")
+
+    def _is_salience_topk_active(
+        self,
+        thw: tuple[int, int, int] | None,
+        n_prefix_tokens: int,
+        attn_mask: torch.Tensor | None,
+        salience_map: torch.Tensor | None,
+    ) -> bool:
+        if self.kind != "A" or salience_map is None:
+            return False
+        fn = getattr(self, "_can_run_asym_topk_salience", None)
+        if callable(fn):
+            return bool(fn(thw, n_prefix_tokens, attn_mask, salience_map))
+        return bool(
+            getattr(self, "_fa_accepts_salience", False)
+            and int(getattr(self.mixer, "asym_kv_topk_k", 0)) > 0
+        )
 
     def _can_use_fused_qkv(
         self,
@@ -1670,12 +2270,23 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
                 return False
         if self.kind == "Y" and not hasattr(self.mixer, "_forward_from_qkv"):
             return False
-        if _has_module_hooks(self.norm1) or _has_module_hooks(self.mixer):
+        if (
+            _has_module_hooks(self.norm1)
+            or (type(self.norm1).forward is not RMSNorm.forward)
+            or _has_module_hooks(self.mixer)
+            or self._mixer_has_custom_forward()
+        ):
             return False
         wq = getattr(self.mixer, "wq", None)
         wk = getattr(self.mixer, "wk", None)
         wv = getattr(self.mixer, "wv", None)
         if not (isinstance(wq, FP8Linear) and isinstance(wk, FP8Linear) and isinstance(wv, FP8Linear)):
+            return False
+        if (
+            type(wq).forward is not FP8Linear.forward
+            or type(wk).forward is not FP8Linear.forward
+            or type(wv).forward is not FP8Linear.forward
+        ):
             return False
         if wq.bias is not None or wk.bias is not None or wv.bias is not None:
             return False
@@ -1695,77 +2306,140 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
             return False, False
         if getattr(self.mlp, "_skip_fused_norm2_mxfp8", False):
             return False, False
-        if _has_module_hooks(self.norm2) or _has_module_hooks(self.mlp):
+        if (
+            _has_module_hooks(self.norm2)
+            or ("add_norm" in self.norm2.__dict__)
+            or (type(self.norm2).forward is not RMSNorm.forward)
+            or (type(self.norm2).add_norm is not RMSNorm.add_norm)
+            or _has_module_hooks(self.mlp)
+            or (type(self.mlp).forward not in (VOSMLP.forward, FusedReLU2MXFP8MLP.forward))
+        ):
             return False, False
         w1 = self.mlp.w1
         w2 = self.mlp.w2
-        if not isinstance(w1, FP8Linear) or w1.fp8_cfg.recipe != "mxfp8" or _has_module_hooks(w1):
+        if (
+            not isinstance(w1, FP8Linear)
+            or (type(w1).forward is not FP8Linear.forward)
+            or w1.bias is not None
+            or w1.fp8_cfg.recipe != "mxfp8"
+            or _has_module_hooks(w1)
+        ):
             return False, False
         if not w1._can_use_fp8(x, M):
             return False, False
         can_full_mlp = (
             isinstance(self.mlp, FusedReLU2MXFP8MLP)
+            and (type(self.mlp).forward is FusedReLU2MXFP8MLP.forward)
             and getattr(self.mlp, "fp8_active", True)
             and isinstance(w2, FP8Linear)
+            and (type(w2).forward is FP8Linear.forward)
+            and w2.bias is None
             and w2.fp8_cfg.recipe == "mxfp8"
             and not _has_module_hooks(w2)
             and w2._can_use_fp8(x, M)
         )
         return True, can_full_mlp
 
-    def _run_norm2_mlp(self, x_res: torch.Tensor, mix_out: torch.Tensor) -> torch.Tensor:
-        dp = self.drop_path
+    def _apply_norm2_mlp_pair(
+        self,
+        x_res: torch.Tensor,
+        mix_out: torch.Tensor,
+        dp: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         orig_shape = x_res.shape
         D = orig_shape[-1]
         M = x_res.numel() // D
         can_n2, can_full = self._can_use_fused_norm2_w1(x_res, M)
         if not can_n2:
+            if _has_module_hooks(self.norm2) or ("forward" in self.norm2.__dict__) or (type(self.norm2).forward is not RMSNorm.forward):
+                sum_dt = torch.promote_types(x_res.dtype, mix_out.dtype)
+                with _no_autocast():
+                    x_sum = (x_res.to(dtype=sum_dt) if x_res.dtype != sum_dt else x_res) + (
+                        mix_out.to(dtype=sum_dt) if mix_out.dtype != sum_dt else mix_out
+                    )
+                return x_sum, _drop_path(self.mlp(self.norm2(x_sum)), dp, self.training)
             x_sum, h2 = self.norm2.add_norm(x_res, mix_out)
-            return x_sum + _drop_path(self.mlp(h2), dp, self.training)
+            return x_sum, _drop_path(self.mlp(h2), dp, self.training)
 
-        target_dtype = _resolve_cuda_compute_dtype(x_res)
-        x_in = x_res.to(dtype=target_dtype) if (x_res.is_cuda and x_res.dtype != target_dtype and torch.is_autocast_enabled("cuda")) else x_res
-        r_in = mix_out.to(dtype=x_in.dtype) if mix_out.dtype != x_in.dtype else mix_out
-        x_2d = x_in.reshape(M, D).contiguous()
-        r_2d = r_in.reshape(M, D).contiguous()
-        nw2 = self.norm2.weight if self.norm2.weight.is_contiguous() else self.norm2.weight.contiguous()
-        w1c = self.mlp.w1.weight if self.mlp.w1.weight.is_contiguous() else self.mlp.w1.weight.contiguous()
-        grad_en = torch.is_grad_enabled()
+        req_dx = bool(x_res.requires_grad)
+        req_dr = bool(mix_out.requires_grad)
+        req_dnw = bool(self.norm2.weight.requires_grad)
+        req_dw1 = bool(self.mlp.w1.weight.requires_grad)
+        grad_en = torch.is_grad_enabled() or _in_reentrant_ckpt_pass1_m1()
+        oob_fake = _has_oob_initialized_cuda_fake_m1(
+            x_res, mix_out, self.norm2.weight, self.mlp.w1.weight, self.mlp.w2.weight
+        )
+        with (torch.no_grad() if oob_fake else contextlib.nullcontext()):
+            r_src = mix_out.clone() if mix_out is x_res else mix_out
+            x_2d = _contig16(x_res.reshape(M, D))
+            r_2d = _contig16(r_src.reshape(M, D))
+            nw2 = _contig16(self.norm2.weight)
+            w1c = _contig16(self.mlp.w1.weight)
 
-        if can_full:
-            w2c = self.mlp.w2.weight if self.mlp.w2.weight.is_contiguous() else self.mlp.w2.weight.contiguous()
-            x_sum_2d, mlp_out_2d = _FusedAddRMSNormReLU2MLPMXFP8Fn.apply(
+            if can_full:
+                req_dw2 = bool(self.mlp.w2.weight.requires_grad)
+                w2_src = self.mlp.w2.weight.clone() if self.mlp.w2.weight is self.mlp.w1.weight else self.mlp.w2.weight
+                w2c = _contig16(w2_src)
+                x_sum_2d, mlp_out_2d = _FusedAddRMSNormReLU2MLPMXFP8Fn.apply(
+                    x_2d,
+                    r_2d,
+                    nw2,
+                    w1c,
+                    w2c,
+                    float(self.norm2.eps),
+                    bool(grad_en and req_dx),
+                    bool(grad_en and req_dr),
+                    bool(grad_en and req_dnw),
+                    bool(grad_en and req_dw1),
+                    bool(grad_en and req_dw2),
+                )
+                x_sum = x_sum_2d.view(orig_shape)
+                mlp_out = mlp_out_2d.view(*orig_shape[:-1], w2c.shape[0])
+                if oob_fake:
+                    x_sum = _finalize_oob_fake_out_m1(x_sum, bool(grad_en and (req_dx or req_dr)))
+                    mlp_out = _finalize_oob_fake_out_m1(
+                        mlp_out, bool(grad_en and (req_dx or req_dr or req_dnw or req_dw1 or req_dw2))
+                    )
+                    return x_sum, mlp_out
+                return x_sum, _drop_path(mlp_out, dp, self.training)
+
+            x_sum_2d, h_pre_2d = _FusedAddRMSNormLinearMXFP8Fn.apply(
                 x_2d,
                 r_2d,
                 nw2,
                 w1c,
-                w2c,
                 float(self.norm2.eps),
-                bool(grad_en and x_2d.requires_grad),
-                bool(grad_en and r_2d.requires_grad),
-                bool(grad_en and nw2.requires_grad),
-                bool(grad_en and w1c.requires_grad),
-                bool(grad_en and w2c.requires_grad),
+                bool(grad_en and req_dx),
+                bool(grad_en and req_dr),
+                bool(grad_en and req_dnw),
+                bool(grad_en and req_dw1),
             )
             x_sum = x_sum_2d.view(orig_shape)
-            mlp_out = mlp_out_2d.view(orig_shape)
-            return x_sum + _drop_path(mlp_out, dp, self.training)
-
-        x_sum_2d, h_pre_2d = _FusedAddRMSNormLinearMXFP8Fn.apply(
-            x_2d,
-            r_2d,
-            nw2,
-            w1c,
-            float(self.norm2.eps),
-            bool(grad_en and x_2d.requires_grad),
-            bool(grad_en and r_2d.requires_grad),
-            bool(grad_en and nw2.requires_grad),
-            bool(grad_en and w1c.requires_grad),
-        )
-        x_sum = x_sum_2d.view(orig_shape)
-        h_pre = h_pre_2d.view(*orig_shape[:-1], w1c.shape[0])
+            h_pre = h_pre_2d.view(*orig_shape[:-1], w1c.shape[0])
+            if oob_fake:
+                req_dw2 = bool(self.mlp.w2.weight.requires_grad)
+                x_sum = _finalize_oob_fake_out_m1(x_sum, bool(grad_en and (req_dx or req_dr)))
+                mlp_oob = _make_oob_fake_out_m1(
+                    x_sum,
+                    (*orig_shape[:-1], int(self.mlp.w2.weight.shape[0])),
+                    torch.bfloat16,
+                    bool(grad_en and (req_dx or req_dr or req_dnw or req_dw1 or req_dw2)),
+                )
+                return x_sum, mlp_oob
         mlp_out = self.mlp.w2(_relu2(h_pre))
-        return x_sum + _drop_path(mlp_out, dp, self.training)
+        return x_sum, _drop_path(mlp_out, dp, self.training)
+
+    def _apply_norm2_mlp(
+        self,
+        x_base: torch.Tensor,
+        mix_delta: torch.Tensor,
+        dp: float,
+    ) -> torch.Tensor:
+        x_sum, mlp_delta = self._apply_norm2_mlp_pair(x_base, mix_delta, dp)
+        return x_sum + mlp_delta
+
+    def _run_norm2_mlp(self, x_res: torch.Tensor, mix_out: torch.Tensor) -> torch.Tensor:
+        return self._apply_norm2_mlp(x_res, mix_out, self.drop_path)
 
     def forward_flat_registers(
         self,
@@ -1786,24 +2460,6 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
         """
         if self.kind == "H":
             raise ValueError("forward_flat_registers is only valid for kind in ('G', 'Y', 'A')")
-        if (
-            (self.kind == "G" and occ_logit is not None and getattr(self, "_gdn2_accepts_occ_freeze", False))
-            or (self.kind == "A" and salience_map is not None and getattr(self, "_fa_accepts_salience", False))
-        ):
-            extra_kw: dict[str, Any] = {}
-            if occ_logit is not None:
-                extra_kw["occ_logit"] = occ_logit
-            if salience_map is not None:
-                extra_kw["salience_map"] = salience_map
-            return super().forward_flat_registers(
-                x_cat,
-                grid_thw=grid_thw,
-                n_prefix_tokens=n_prefix_tokens,
-                prompt_mask=prompt_mask,
-                v0_resid=v0_resid,
-                return_kv=return_kv,
-                **extra_kw,
-            )
         dp = self.drop_path
         kv_out: tuple[torch.Tensor, torch.Tensor] | None = None
         B, L, _C = x_cat.shape
@@ -1811,7 +2467,22 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
         R = int(n_prefix_tokens)
         M = B * L
 
-        if self._can_use_fused_qkv(x_cat, M, thw=(T, H_sp, W_sp)):
+        occ_fwd_active = bool(
+            self.kind == "G"
+            and occ_logit is not None
+            and getattr(self, "_gdn2_accepts_occ_freeze", False)
+            and _callable_accepts_kwarg(self.mixer.forward, "occ_logit")
+        )
+        occ_qkv_ok = bool(
+            not occ_fwd_active
+            or (
+                getattr(self, "_gdn2_qkv_accepts_occ_freeze", False)
+                and _callable_accepts_kwarg(getattr(self.mixer, "_forward_from_qkv", None), "occ_logit")
+            )
+        )
+        salience_active = self._is_salience_topk_active((T, H_sp, W_sp), R, None, salience_map)
+
+        if not salience_active and occ_qkv_ok and self._can_use_fused_qkv(x_cat, M, thw=(T, H_sp, W_sp)):
             if self.kind == "G":
                 assert isinstance(self.mixer, FrameChunkGatedDeltaNet2)
                 h_cat, q_f, k_f, v_f = fused_rmsnorm_shared_qkv_mxfp8(
@@ -1822,6 +2493,7 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
                 mix_cat_raw = _gdn2_post_qkv(
                     self.mixer, h_cat, q_f, k_f, v_f,
                     B=B, L=L, thw=(T, H_sp, W_sp), is_5d=False, n_prefix_tokens=R,
+                    occ_logit=occ_logit if occ_fwd_active else None,
                 )
             elif self.kind == "Y":
                 h_cat, q_f, k_f, v_f = fused_rmsnorm_shared_qkv_mxfp8(
@@ -1855,20 +2527,55 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
         else:
             h_cat = self.norm1(x_cat)
             if self.kind == "G":
-                mix_cat_raw = self.mixer(h_cat, grid_thw=(T, H_sp, W_sp), n_prefix_tokens=R)
+                g_kw: dict[str, Any] = {"grid_thw": (T, H_sp, W_sp), "n_prefix_tokens": R}
+                if occ_fwd_active:
+                    g_kw["occ_logit"] = occ_logit
+                mix_cat_raw = self.mixer(h_cat, **g_kw)
             elif self.kind == "Y":
                 mix_cat_raw = self.mixer(
                     h_cat, grid_thw=(T, H_sp, W_sp), n_prefix_tokens=R, prompt_mask=prompt_mask
                 )
             else:
-                fa_kw_r: dict[str, Any] = {"grid_thw": (T, H_sp, W_sp), "n_prefix_tokens": R}
-                if self.use_value_resid and v0_resid is not None:
-                    fa_kw_r["v0_resid"] = v0_resid
-                    fa_kw_r["v_resid_lambda"] = self.v_resid_logit
-                if return_kv:
-                    mix_cat_raw, kv_out = self.mixer(h_cat, return_kv=True, **fa_kw_r)
+                v0_eff = v0_resid if self.use_value_resid else None
+                v_lam = self.v_resid_logit if (self.use_value_resid and v0_resid is not None) else None
+                if (
+                    salience_active
+                    and salience_map is not None
+                    and not _has_module_hooks(self.mixer)
+                    and not self._mixer_has_custom_forward()
+                    and hasattr(self, "_forward_fa_asym_topk")
+                    and hasattr(self.mixer, "build_asym_kv_topk")
+                    and _callable_accepts_kwarg(getattr(self.mixer, "_forward_from_qkv", None), "kv_cos_sin")
+                ):
+                    fa_res_s = self._forward_fa_asym_topk(
+                        h_cat,
+                        x_cat,
+                        B=B,
+                        L=L,
+                        thw=(T, H_sp, W_sp),
+                        is_5d=False,
+                        n_prefix_tokens=R,
+                        attn_mask=None,
+                        salience_map=salience_map,
+                        v0_resid=v0_eff,
+                        v_resid_lambda=v_lam,
+                        return_kv=return_kv,
+                    )
+                    if return_kv:
+                        mix_cat_raw, kv_out = fa_res_s
+                    else:
+                        mix_cat_raw = fa_res_s
                 else:
-                    mix_cat_raw = self.mixer(h_cat, **fa_kw_r)
+                    fa_kw_r: dict[str, Any] = {"grid_thw": (T, H_sp, W_sp), "n_prefix_tokens": R}
+                    if v0_eff is not None:
+                        fa_kw_r["v0_resid"] = v0_eff
+                        fa_kw_r["v_resid_lambda"] = v_lam
+                    if salience_map is not None and _callable_accepts_kwarg(self.mixer.forward, "salience_map"):
+                        fa_kw_r["salience_map"] = salience_map
+                    if return_kv:
+                        mix_cat_raw, kv_out = self.mixer(h_cat, return_kv=True, **fa_kw_r)
+                    else:
+                        mix_cat_raw = self.mixer(h_cat, **fa_kw_r)
 
         mix_cat = _drop_path(mix_cat_raw, dp, self.training)
         out_cat = self._run_norm2_mlp(x_cat, mix_cat)
@@ -1887,17 +2594,34 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
         salience_map: torch.Tensor | None = None,
         return_kv: bool = False,
     ) -> Any:
-        # Fallback if vis_gate/occ_logit/salience_map is active or fp8_active is disabled
+        thw_5d = (int(x.shape[1]), int(x.shape[2]), int(x.shape[3])) if x.ndim == 5 else None
+        r_cnt = int(registers.shape[1]) if registers is not None else 0
+        attn_mask_5d = (
+            self._get_block_causal_mask(int(x.shape[1]), int(x.shape[2]) * int(x.shape[3]), x.device)
+            if (self.kind == "A" and registers is None and self.causal_temporal and x.ndim == 5 and int(x.shape[1]) > 1)
+            else None
+        )
+        salience_active = self._is_salience_topk_active(thw_5d, r_cnt, attn_mask_5d, salience_map)
+
+        # Fallback if vis_gate is active or fp8_active is disabled
         if (
             not getattr(self, "fp8_active", True)
             or (self.kind == "G" and self._gdn2_accepts_vis and vis_gate is not None)
-            or (self.kind == "G" and occ_logit is not None and getattr(self, "_gdn2_accepts_occ_freeze", False))
-            or (self.kind == "A" and salience_map is not None and getattr(self, "_fa_accepts_salience", False))
         ):
             extra_kw: dict[str, Any] = {}
-            if occ_logit is not None:
+            if occ_logit is not None and _callable_accepts_kwarg(self.mixer.forward, "occ_logit"):
                 extra_kw["occ_logit"] = occ_logit
-            if salience_map is not None:
+            if salience_map is not None and (
+                _callable_accepts_kwarg(self.mixer.forward, "salience_map")
+                or (
+                    salience_active
+                    and not _has_module_hooks(self.mixer)
+                    and not self._mixer_has_custom_forward()
+                    and hasattr(self, "_forward_fa_asym_topk")
+                    and hasattr(self.mixer, "build_asym_kv_topk")
+                    and _callable_accepts_kwarg(getattr(self.mixer, "_forward_from_qkv", None), "kv_cos_sin")
+                )
+            ):
                 extra_kw["salience_map"] = salience_map
             return super().forward(
                 x,
@@ -1915,7 +2639,24 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
 
         if registers is None:
             M = x.numel() // x.shape[-1]
-            if self._can_use_fused_qkv(x, M, thw=(int(x.shape[1]), int(x.shape[2]), int(x.shape[3]))):
+            occ_fwd_5d = bool(
+                self.kind == "G"
+                and occ_logit is not None
+                and getattr(self, "_gdn2_accepts_occ_freeze", False)
+                and _callable_accepts_kwarg(self.mixer.forward, "occ_logit")
+            )
+            occ_qkv_5d_ok = bool(
+                not occ_fwd_5d
+                or (
+                    getattr(self, "_gdn2_qkv_accepts_occ_freeze", False)
+                    and _callable_accepts_kwarg(getattr(self.mixer, "_forward_from_qkv", None), "occ_logit")
+                )
+            )
+            if (
+                not salience_active
+                and occ_qkv_5d_ok
+                and self._can_use_fused_qkv(x, M, thw=(int(x.shape[1]), int(x.shape[2]), int(x.shape[3])))
+            ):
                 if self.kind == "H":
                     assert isinstance(self.mixer, HyenaND3D)
                     need_h = self.mixer.film_mode != "none"
@@ -1938,6 +2679,7 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
                     mix_out = _gdn2_post_qkv(
                         self.mixer, h_flat, q_f, k_f, v_f, B=B, L=T * H_sp * W_sp,
                         thw=(T, H_sp, W_sp), is_5d=True, n_prefix_tokens=0,
+                        occ_logit=occ_logit if occ_fwd_5d else None,
                     )
                 elif self.kind == "Y":
                     B, T, H_sp, W_sp, C = x.shape
@@ -1962,15 +2704,10 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
                         x_flat, self.norm1.weight, self.mixer.wq.weight, self.mixer.wk.weight, self.mixer.wv.weight,
                         eps=self.norm1.eps, return_y=False,
                     )
-                    attn_mask = (
-                        self._get_block_causal_mask(T, H_sp * W_sp, x.device)
-                        if (self.causal_temporal and T > 1)
-                        else None
-                    )
                     fa_res = _fa3d_post_qkv(
                         self.mixer, q_f, k_f, v_f,
                         B=B, L=L, thw=(T, H_sp, W_sp), is_5d=True,
-                        attn_mask=attn_mask, n_prefix_tokens=0,
+                        attn_mask=attn_mask_5d, n_prefix_tokens=0,
                         return_kv=return_kv,
                         v0_resid=v0_resid if self.use_value_resid else None,
                         v_resid_lambda=self.v_resid_logit if (self.use_value_resid and v0_resid is not None) else None,
@@ -1984,22 +2721,57 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
                 if self.kind == "H":
                     mix_out = self.mixer(h, prompt_mask=prompt_mask, conditioning=conditioning)
                 elif self.kind == "G":
-                    mix_out = self.mixer(h)
+                    if occ_fwd_5d:
+                        mix_out = self.mixer(h, occ_logit=occ_logit)
+                    else:
+                        mix_out = self.mixer(h)
                 elif self.kind == "Y":
                     mix_out = self.mixer(h, prompt_mask=prompt_mask)
                 else:
-                    fa_kw: dict[str, Any] = {}
-                    if self.causal_temporal and h.shape[1] > 1:
-                        fa_kw["attn_mask"] = self._get_block_causal_mask(
-                            h.shape[1], h.shape[2] * h.shape[3], h.device
+                    B, T, H_sp, W_sp, C = x.shape
+                    L = T * H_sp * W_sp
+                    v0_eff = v0_resid if self.use_value_resid else None
+                    v_lam = self.v_resid_logit if (self.use_value_resid and v0_resid is not None) else None
+                    if (
+                        salience_active
+                        and salience_map is not None
+                        and not _has_module_hooks(self.mixer)
+                        and not self._mixer_has_custom_forward()
+                        and hasattr(self, "_forward_fa_asym_topk")
+                        and hasattr(self.mixer, "build_asym_kv_topk")
+                        and _callable_accepts_kwarg(getattr(self.mixer, "_forward_from_qkv", None), "kv_cos_sin")
+                    ):
+                        fa_res_s = self._forward_fa_asym_topk(
+                            h.reshape(B, L, C),
+                            x,
+                            B=B,
+                            L=L,
+                            thw=(T, H_sp, W_sp),
+                            is_5d=True,
+                            n_prefix_tokens=0,
+                            attn_mask=attn_mask_5d,
+                            salience_map=salience_map,
+                            v0_resid=v0_eff,
+                            v_resid_lambda=v_lam,
+                            return_kv=return_kv,
                         )
-                    if self.use_value_resid and v0_resid is not None:
-                        fa_kw["v0_resid"] = v0_resid
-                        fa_kw["v_resid_lambda"] = self.v_resid_logit
-                    if return_kv:
-                        mix_out, kv_out = self.mixer(h, return_kv=True, **fa_kw)
+                        if return_kv:
+                            mix_out, kv_out = fa_res_s
+                        else:
+                            mix_out = fa_res_s
                     else:
-                        mix_out = self.mixer(h, **fa_kw)
+                        fa_kw: dict[str, Any] = {}
+                        if attn_mask_5d is not None:
+                            fa_kw["attn_mask"] = attn_mask_5d
+                        if v0_eff is not None:
+                            fa_kw["v0_resid"] = v0_eff
+                            fa_kw["v_resid_lambda"] = v_lam
+                        if salience_map is not None and _callable_accepts_kwarg(self.mixer.forward, "salience_map"):
+                            fa_kw["salience_map"] = salience_map
+                        if return_kv:
+                            mix_out, kv_out = self.mixer(h, return_kv=True, **fa_kw)
+                        else:
+                            mix_out = self.mixer(h, **fa_kw)
 
             mix_out = _drop_path(mix_out, dp, self.training)
             out = self._run_norm2_mlp(x, mix_out)
@@ -2034,6 +2806,8 @@ class FusedRMSNormMXFP8HybridBlock(VOSHybridBlock):
             n_prefix_tokens=R,
             prompt_mask=prompt_mask,
             v0_resid=v0_resid,
+            occ_logit=occ_logit,
+            salience_map=salience_map,
             return_kv=return_kv,
         )
         if return_kv:
@@ -2054,29 +2828,69 @@ def patch_trunk_fused_rmsnorm_mxfp8(
 
     Preserves separate `wq, wk, wv, wo, w1, w2` `FP8Linear` objects & `nn.Parameter` identities
     for 100% `NorOKLS(2048)` / `NorMuon` / `PowerModelEMA` / `state_dict()` compatibility.
-    Composes cleanly with `patch_vos_mlp_fused_relu2(model)` in either call order!
+    Composes cleanly with `patch_vos_mlp_fused_relu2(model)` in either call order, and skips custom
+    `VOSHybridBlock` subclasses (e.g. `Wave7NativeHybridBlock`) or instance `forward` overrides (#1790-5c, #1794-3)!
     """
     patched = 0
-    for mod in model.modules():
-        if isinstance(mod, VOSHybridBlock):
-            if not isinstance(mod, FusedRMSNormMXFP8HybridBlock):
-                mod._orig_hybrid_blk_cls = mod.__class__  # type: ignore[attr-defined]
-                mod.__class__ = FusedRMSNormMXFP8HybridBlock
-            mod._fp8_active = True  # Preserve existing FP8Linear.fp8_enabled state!
+    for mod in _walk_modules_by_id(model):
+        if not isinstance(mod, VOSHybridBlock):
+            continue
+        if ("forward" in mod.__dict__) or ("forward_flat_registers" in mod.__dict__):
+            continue
+        if type(mod) is VOSHybridBlock:
+            mod._orig_rmsnorm_mxfp8_attrs = {  # type: ignore[attr-defined]
+                k: (k in mod.__dict__, mod.__dict__.get(k)) for k in ("_fp8_active", "_fuse_norm2")
+            }
+            mod._orig_hybrid_blk_cls = mod.__class__  # type: ignore[attr-defined]
+            mod._patched_by_rmsnorm_mxfp8 = True  # type: ignore[attr-defined]
+            mod.__class__ = FusedRMSNormMXFP8HybridBlock
+            mod._fp8_active = True
+            mod._fuse_norm2 = bool(fuse_norm2)
+            patched += 1
+        elif isinstance(mod, FusedRMSNormMXFP8HybridBlock):
+            # Idempotent update on `FusedRMSNormMXFP8HybridBlock` and its lab subclasses without overwriting class or ownership tag!
+            mod._fp8_active = True
             mod._fuse_norm2 = bool(fuse_norm2)
             patched += 1
     return {"patched": patched}
 
 
 def unpatch_trunk_fused_rmsnorm_mxfp8(model: nn.Module) -> int:
-    """Restore patched `FusedRMSNormMXFP8HybridBlock` instances back to `VOSHybridBlock`."""
+    """Restore ONLY `patch_trunk_fused_rmsnorm_mxfp8`-upgraded `FusedRMSNormMXFP8HybridBlock` instances back to `VOSHybridBlock`
+    (never clobbering active subclasses or unowned `FusedRMSNormMXFP8HybridBlock` instances, #1787-4, #1794-3, #1967)."""
     restored = 0
-    for mod in model.modules():
-        if isinstance(mod, FusedRMSNormMXFP8HybridBlock):
-            orig_cls = getattr(mod, "_orig_hybrid_blk_cls", VOSHybridBlock)
+    for mod in _walk_modules_by_id(model):
+        if not getattr(mod, "_patched_by_rmsnorm_mxfp8", False):
+            continue
+        orig_cls = getattr(mod, "_orig_hybrid_blk_cls", VOSHybridBlock)
+        orig_attrs = getattr(mod, "_orig_rmsnorm_mxfp8_attrs", None)
+        if type(mod) is FusedRMSNormMXFP8HybridBlock:
             mod.__class__ = orig_cls
-            if hasattr(mod, "_orig_hybrid_blk_cls"):
-                delattr(mod, "_orig_hybrid_blk_cls")
+            if isinstance(orig_attrs, dict):
+                for k, (had_k, prev_v) in orig_attrs.items():
+                    if had_k:
+                        setattr(mod, k, prev_v)
+                    elif k in mod.__dict__:
+                        del mod.__dict__[k]
+            for meta_k in ("_orig_hybrid_blk_cls", "_patched_by_rmsnorm_mxfp8", "_orig_rmsnorm_mxfp8_attrs"):
+                if meta_k in mod.__dict__:
+                    del mod.__dict__[meta_k]
+            restored += 1
+        elif (
+            isinstance(mod, FusedRMSNormMXFP8HybridBlock)
+            and getattr(mod, "_orig_asym_hybrid_blk_cls", None) is FusedRMSNormMXFP8HybridBlock
+        ):
+            mod._orig_asym_hybrid_blk_cls = orig_cls  # type: ignore[attr-defined]
+            saved_asym = getattr(mod, "_orig_asym_blk_saved_attrs", None)
+            if isinstance(saved_asym, dict) and isinstance(orig_attrs, dict):
+                for k, (had_k, prev_v) in orig_attrs.items():
+                    if had_k:
+                        saved_asym[k] = prev_v
+                    else:
+                        saved_asym.pop(k, None)
+            for meta_k in ("_orig_hybrid_blk_cls", "_patched_by_rmsnorm_mxfp8", "_orig_rmsnorm_mxfp8_attrs"):
+                if meta_k in mod.__dict__:
+                    del mod.__dict__[meta_k]
             restored += 1
     return restored
 

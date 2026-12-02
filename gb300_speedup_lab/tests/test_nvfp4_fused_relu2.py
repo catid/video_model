@@ -36,9 +36,14 @@ import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 _ROOT = Path(__file__).resolve().parents[2]
-for _p in (str(_ROOT), str(_ROOT / "b300_400m_scratch" / "src")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+# #1506: never shadow a caller-supplied upstream overlay on PYTHONPATH -- only add
+# the in-repo `b300_400m_scratch/src` when `second_opt` is not importable at all.
+import importlib.util as _ilu  # noqa: E402
+
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+if _ilu.find_spec("second_opt") is None:
+    sys.path.append(str(_ROOT / "b300_400m_scratch" / "src"))
 
 from second_opt.vos.fp8_linear import FP8Config, FP8Linear, set_fp8_enabled
 from second_opt.vos.models import VOSHybridBlock
@@ -301,24 +306,38 @@ def test_autocast_cuda_and_fake_tensor_non_aliasing() -> None:
     x_bf16 = x_f32.bfloat16()
     da_bf16 = da_f32.bfloat16()
 
-    # AutocastCUDA on nvfp4_single_load_dual_v1 must cast FP32 -> BF16 (matching explicit BF16 bit-for-bit!)
+    # AutocastCUDA on forward `fuse_mode=1` (`relu2_fwd`) casts FP32 -> BF16 (matching explicit BF16 bit-for-bit!),
+    # while backward `fuse_mode=2` (`relu2_bwd`) preserves FP32 `h_pre, da` (#1733-4 & #1792-2a, matching explicit FP32 bit-for-bit!)
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_ac_fwd = nvfp4_single_load_quant_dual(x_f32, da_f32, fuse_mode=1, use_rht=True, use_sr=False)
         out_ac = nvfp4_single_load_quant_dual(x_f32, da_f32, fuse_mode=2, use_rht=True, use_sr=False)
-    out_bf = nvfp4_single_load_quant_dual(x_bf16, da_bf16, fuse_mode=2, use_rht=True, use_sr=False)
-    for a, b in zip(out_ac, out_bf):
+    out_bf_fwd = nvfp4_single_load_quant_dual(x_bf16, da_bf16, fuse_mode=1, use_rht=True, use_sr=False)
+    out_f32_bwd = nvfp4_single_load_quant_dual(x_f32, da_f32, fuse_mode=2, use_rht=True, use_sr=False)
+    for a, b in zip(out_ac_fwd, out_bf_fwd):
+        assert torch.equal(a.view(torch.uint8) if a.dtype != torch.float32 else a,
+                           b.view(torch.uint8) if b.dtype != torch.float32 else b)
+    for a, b in zip(out_ac, out_f32_bwd):
         assert torch.equal(a.view(torch.uint8) if a.dtype != torch.float32 else a,
                            b.view(torch.uint8) if b.dtype != torch.float32 else b)
 
-    # AutocastCUDA on nvfp4_single_load_delayed_v1
+    # AutocastCUDA on nvfp4_single_load_delayed_v1 (`fuse_mode=1` -> BF16; `fuse_mode=2` -> preserves FP32)
+    ring_ac1 = create_nvfp4_amax_ring("cuda")
+    ring_bf1 = create_nvfp4_amax_ring("cuda")
     ring_ac = create_nvfp4_amax_ring("cuda")
-    ring_bf = create_nvfp4_amax_ring("cuda")
+    ring_f32 = create_nvfp4_amax_ring("cuda")
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        d_ac1 = nvfp4_single_load_quant_delayed(x_f32, ring_ac1, SITE_A, da=da_f32, headroom=2.0, fuse_mode=1, use_rht=True)
         d_ac = nvfp4_single_load_quant_delayed(x_f32, ring_ac, SITE_DH, da=da_f32, headroom=2.0, fuse_mode=2, use_rht=True)
-    d_bf = nvfp4_single_load_quant_delayed(x_bf16, ring_bf, SITE_DH, da=da_bf16, headroom=2.0, fuse_mode=2, use_rht=True)
-    for a, b in zip(d_ac, d_bf):
+    d_bf1 = nvfp4_single_load_quant_delayed(x_bf16, ring_bf1, SITE_A, da=da_bf16, headroom=2.0, fuse_mode=1, use_rht=True)
+    d_f32 = nvfp4_single_load_quant_delayed(x_f32, ring_f32, SITE_DH, da=da_f32, headroom=2.0, fuse_mode=2, use_rht=True)
+    for a, b in zip(d_ac1, d_bf1):
         assert torch.equal(a.view(torch.uint8) if a.dtype != torch.float32 else a,
                            b.view(torch.uint8) if b.dtype != torch.float32 else b)
-    assert torch.equal(ring_ac, ring_bf)
+    assert torch.equal(ring_ac1, ring_bf1)
+    for a, b in zip(d_ac, d_f32):
+        assert torch.equal(a.view(torch.uint8) if a.dtype != torch.float32 else a,
+                           b.view(torch.uint8) if b.dtype != torch.float32 else b)
+    assert torch.equal(ring_ac, ring_f32)
 
     # FakeTensorMode exact shapes, dtypes, and ZERO storage aliasing
     with FakeTensorMode():
@@ -427,15 +446,20 @@ def test_wave6_fused_rmsnorm_nvfp4_parity_autocast_and_fake() -> None:
         assert _cos(dq_row_w6, dq_row_ref) > 0.9999
         assert _cos(dq_col_w6, dq_col_ref) > 0.9999
 
-    # AutocastCUDA: casts FP32 x/res -> BF16 while preserving FP32 weight!
+    # AutocastCUDA (#1790-3a): preserves FP32 residual highway `x_sum` when `has_residual=True`,
+    # and casts standalone `x` (`residual=None`) FP32 -> BF16 while preserving FP32 weight!
     xf = torch.randn(192, 256, device=dev, dtype=torch.float32)
     rf = torch.randn(192, 256, device=dev, dtype=torch.float32)
     wf = torch.ones(256, device=dev, dtype=torch.float32) + 0.1234567
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         o_ac = wave6_fused_add_rmsnorm_nvfp4_quant(xf, rf, wf, use_rht=True)
-    o_bf = wave6_fused_add_rmsnorm_nvfp4_quant(xf.bfloat16(), rf.bfloat16(), wf, use_rht=True)
-    assert o_ac[0].dtype == torch.bfloat16
-    assert torch.equal(o_ac[0], o_bf[0]) and torch.equal(o_ac[6], o_bf[6]) and torch.equal(o_ac[7], o_bf[7])
+        o_ac_nr = wave6_fused_add_rmsnorm_nvfp4_quant(xf, None, wf, use_rht=True)
+    o_f32 = wave6_fused_add_rmsnorm_nvfp4_quant(xf, rf, wf, use_rht=True)
+    o_bf_nr = wave6_fused_add_rmsnorm_nvfp4_quant(xf.bfloat16(), None, wf, use_rht=True)
+    assert o_ac[0].dtype == torch.float32 and torch.equal(o_ac[0], xf + rf)
+    assert torch.equal(o_ac[0], o_f32[0]) and torch.equal(o_ac[6], o_f32[6]) and torch.equal(o_ac[7], o_f32[7])
+    assert o_ac_nr[0].dtype == torch.bfloat16
+    assert torch.equal(o_ac_nr[0], o_bf_nr[0]) and torch.equal(o_ac_nr[6], o_bf_nr[6]) and torch.equal(o_ac_nr[7], o_bf_nr[7])
 
     # FakeTensorMode non-aliasing & exact shapes
     with FakeTensorMode():
@@ -1046,9 +1070,10 @@ def test_wave6_composition_native_second_opt_nvfp4() -> None:
 
     blk0 = model.blocks[0]
     x_hi = torch.randn(1, 2, 16, 16, 256, device=dev, dtype=torch.bfloat16, requires_grad=True)  # M=512 >= min_m
-    with patch.object(
-        w6_mod, "fused_add_rmsnorm_nvfp4_relu2_mlp_wave6", wraps=w6_mod.fused_add_rmsnorm_nvfp4_relu2_mlp_wave6
-    ) as spy_w6:
+    # bb0530a+: `VOSHybridBlock.forward` dispatches norm2+MLP via `_apply_norm2_mlp_pair`; Wave 6A overrides BOTH the
+    # pair (deferred `(x_sum, mlp_delta)`) and the legacy `_apply_norm2_mlp`, so the lab fn must be reached (#1506).
+    spy_mod, spy_name = w6_mod, "fused_add_rmsnorm_nvfp4_relu2_mlp_wave6"
+    with patch.object(spy_mod, spy_name, wraps=getattr(spy_mod, spy_name)) as spy_w6:
         for _ in range(2):
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 out = blk0(x_hi)
@@ -1104,12 +1129,30 @@ def test_wave6_kernel_smem_zero_spills_and_7block_speedup_pilot() -> None:
     sc = torch.empty((256 * 4,), device=dev, dtype=torch.uint32)
     sg = torch.empty((1,), device=dev, dtype=torch.float32)
 
-    for tag, fm, sr_flag, nw in [("plain_rtn", 0, False, 4), ("relu2_fwd", 1, False, 4), ("plain_sr", 0, True, 4), ("relu2_bwd", 2, True, 8)]:
+    from gb300_speedup_lab.fp8_trunk.nvfp4_fused_relu2 import _w6_rtn_occupancy_kw
+
+    gbuf = torch.zeros((1,), device=dev, dtype=torch.int32)
+    x32_probe = torch.randn(256, 256, device=dev, dtype=torch.float32)
+    # (tag, fuse_mode, USE_SR, SR_COL, IS_WEIGHT, USE_GPU_SEED, USE_RHT, x) -- bb0530a/b6a1e0c guardrail variants included.
+    variants = [
+        ("plain_rtn", 0, False, False, False, False, True, x_probe),
+        ("relu2_fwd", 1, False, False, False, False, True, x_probe),
+        ("plain_sr", 0, True, False, False, False, True, x_probe),
+        ("relu2_bwd", 2, True, False, False, True, True, x_probe),
+        ("plain_srcol_gpu", 0, False, True, False, True, True, x_probe),
+        ("relu2_fwd_srcol", 1, False, True, False, True, True, x_probe),
+        ("weight_fp32_srcol", 0, False, True, True, True, True, x32_probe),
+        ("weight_fp32_nort", 0, False, True, True, True, False, x32_probe),
+        ("plain_nort_rtn", 0, False, False, False, False, False, x_probe),
+    ]
+    for tag, fm, sr_flag, sr_col, is_w, gpu_seed, rht, xp in variants:
+        nw = 8 if (fm == 2 or not rht) else 4
         k = _nvfp4_single_load_128x128_kernel[(2, 2)](
-            x_probe, da_probe, q64, ring[0, 4:5], ring[0, 5:6], sg,
-            qr, sr, qc, sc, 256, 256, 256, 4, 4, 42, float(1.5 / 2688.0),
-            FUSE_MODE=fm, USE_RHT=True, USE_SR=sr_flag, USE_PTX=True,
-            NEED_ROW=True, NEED_COL=True, TRACK_NEXT_AMAX=True, num_warps=nw,
+            xp, da_probe, q64 if rht else xp, ring[0, 4:5], ring[0, 5:6], sg,
+            qr, sr, qc, sc, gbuf, 256, 256, 256, 4, 4, 42, float(1.5 / 2688.0),
+            FUSE_MODE=fm, USE_RHT=rht, USE_SR=sr_flag, USE_PTX=True,
+            NEED_ROW=True, NEED_COL=True, TRACK_NEXT_AMAX=True, SR_COL=sr_col, IS_WEIGHT=is_w,
+            USE_GPU_SEED=gpu_seed, num_warps=nw, **_w6_rtn_occupancy_kw(nw, sr_flag or sr_col),
         )
         assert k.n_spills == 0, f"{tag} spilled registers: {k.n_spills}"
         assert k.metadata.shared <= 99 * 1024, f"{tag} SMEM {k.metadata.shared} > 99 KB"
@@ -1132,11 +1175,13 @@ def test_wave6_kernel_smem_zero_spills_and_7block_speedup_pilot() -> None:
     sr_n = torch.empty((2 * 128 * 32,), device=dev, dtype=torch.uint32)
     qc_n = torch.empty((2048, 64), device=dev, dtype=torch.uint16)
     sc_n = torch.empty((16 * 128 * 4,), device=dev, dtype=torch.uint32)
-    k_s2 = _rmsnorm_nvfp4_single_load_128x128_kernel[(2, 16)](
-        xs_p, rstd_p, w_n, q64, sgr_p, sgc_p, qr_n, sr_n, qc_n, sc_n,
-        256, 256, 2048, 32, 4, USE_RHT=True, USE_PTX=True, NEED_ROW=True, NEED_COL=True, num_warps=4,
-    )
-    assert k_s2.n_spills == 0 and k_s2.metadata.shared <= 99 * 1024
+    for sr_col, gpu_seed in ((False, False), (True, False), (True, True)):
+        k_s2 = _rmsnorm_nvfp4_single_load_128x128_kernel[(2, 16)](
+            xs_p, rstd_p, w_n, q64, sgr_p, sgc_p, qr_n, sr_n, qc_n, sc_n, gbuf,
+            256, 256, 2048, 32, 4, 1234, USE_RHT=True, USE_PTX=True, NEED_ROW=True, NEED_COL=True,
+            SR_COL=sr_col, USE_GPU_SEED=gpu_seed, num_warps=4,
+        )
+        assert k_s2.n_spills == 0 and k_s2.metadata.shared <= 99 * 1024, (sr_col, gpu_seed, k_s2.n_spills)
 
     # 2. CUDAGraph 1-block (x7) speedup pilot at 512^2 T=8 (M=32800) & T=16 (M=65568) + 0 VRAM increase!
     def _bench_cg(fn, warm: int = 3, it: int = 15) -> tuple[float, int]:
@@ -1169,7 +1214,8 @@ def test_wave6_kernel_smem_zero_spills_and_7block_speedup_pilot() -> None:
         return ms, peak_mem
 
     K, H = 2048, 7680
-    for M, min_save_ms in ((32800, 2.0), (65568, 4.0)):
+    # Calibrated for incremental Wave 6A delayed-`amax` + 2-stage `norm2_fwd` delta over upgraded single-pass Q64-RHT M3 `run_ref` (#1977: ~+0.50 ms @ M=32800, ~+1.43 ms @ M=65568)
+    for M, min_save_ms in ((32800, 0.35), (65568, 1.0)):
         x = torch.randn(M, K, device=dev, dtype=torch.bfloat16, requires_grad=True)
         res = torch.randn(M, K, device=dev, dtype=torch.bfloat16, requires_grad=True)
         nw = torch.ones(K, device=dev, dtype=torch.float32, requires_grad=True)

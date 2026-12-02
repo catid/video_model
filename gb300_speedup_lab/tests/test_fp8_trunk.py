@@ -278,12 +278,12 @@ def test_custom_ops_autocast_and_fake_tensor_no_aliasing() -> None:
     w_fp32 = torch.ones(D, device=device, dtype=torch.float32)
     rstd_fp32 = torch.ones(R, device=device, dtype=torch.float32)
 
-    # 1. Under CUDA BF16 autocast, FP32 inputs MUST produce BF16 outputs (never silent FP32!)
+    # 1. Under CUDA BF16 autocast, `x_sum` & `dx` preserve FP32 residual precision (#1790-3a,3b), while `y_out` casts to BF16!
     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
         x_sum, y_out, rstd, q_row, s_row, q_col_t, s_col = _fused_rmsnorm_mxfp8_quant_v1(
             x_fp32, res_fp32, w_fp32, 1e-6, True, True, True
         )
-        assert x_sum.dtype == torch.bfloat16
+        assert x_sum.dtype == torch.float32
         assert y_out.dtype == torch.bfloat16
         assert rstd.dtype == torch.float32
         assert q_row.dtype == torch.float8_e4m3fn and q_col_t.dtype == torch.float8_e4m3fn
@@ -297,7 +297,7 @@ def test_custom_ops_autocast_and_fake_tensor_no_aliasing() -> None:
             x_fp32, w_fp32, da_fp32, da_fp32, da_fp32, da_fp32, res_fp32, rstd_fp32,
             True, True, False, True,
         )
-        assert dx.dtype == torch.bfloat16 and dw.dtype == torch.float32
+        assert dx.dtype == torch.float32 and dw.dtype == torch.float32
         assert dx.data_ptr() != x_fp32.data_ptr() and dw.data_ptr() != w_fp32.data_ptr()
 
         qr_f, sr_f, qc_f, sc_f = _mxfp8_relu2_fwd_quant_v1(x_fp32, True)
@@ -917,6 +917,7 @@ def test_end_to_end_corrgdn2_patched_optimizer_and_cooldown() -> None:
 # =============================================================================
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("out_bhld", [False, True])
 @pytest.mark.parametrize("n_prefix", [0, 8])
 @pytest.mark.parametrize("v0_mode", ["none", "fixed", "scalar", "per_head"])
@@ -1006,6 +1007,7 @@ def test_fa3d_qkv_prep_fwd_bwd_exact_parity(out_bhld: bool, n_prefix: int, v0_mo
         assert _rel_l2(lam0.grad, lam_r.grad) < 6e-3
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_fa3d_qkv_prep_bug29_regressions_and_faketensor():
     """Regression tests for #29 audit fixes: None upstream grad, FP32 under autocast, FakeTensorMode."""
     from torch._subclasses.fake_tensor import FakeTensorMode
@@ -1052,6 +1054,7 @@ def test_fa3d_qkv_prep_bug29_regressions_and_faketensor():
             assert outs[3].dtype == torch.float32  # rstd stays FP32!
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("bhld_contig", [True, False])
 def test_mxfp8_quant_bhld_to_blc_bit_exact_and_out_proj(bhld_contig: bool):
     """Verify `mxfp8_quant_bhld_to_blc_v1` is bit-exact vs `quantize_mxfp8_swizzled` & parity on `wo`."""
@@ -1098,6 +1101,7 @@ def test_mxfp8_quant_bhld_to_blc_bit_exact_and_out_proj(bhld_contig: bool):
     assert _rel_l2(w_f.grad, wo.weight.grad) < 1e-4
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("patch_order", ["m1_then_m2a", "m2a_then_m1"])
 def test_fa3d_fused_prep_stacks_with_m1_and_cooldown(patch_order: str):
     """Verify `patch_fa3d_fused_prep` stacks cleanly with M1 in BOTH orders, supports bias fallback & cooldown."""
@@ -1171,6 +1175,7 @@ def test_fa3d_fused_prep_stacks_with_m1_and_cooldown(patch_order: str):
 # =============================================================================
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("L", [520, 4616])
 def test_triton_fp8_fa_sm103_fwd_bwd_parity(L: int):
     """Verify `triton_fp8_fa_sm103` fwd+bwd parity vs cuDNN SDPA (including non-128-multiple L!)."""
@@ -1200,6 +1205,7 @@ def test_triton_fp8_fa_sm103_fwd_bwd_parity(L: int):
     assert _cos_sim(v0.grad, vr.grad) > 0.997, f"L={L} dv_cos={_cos_sim(v0.grad, vr.grad):.6f}"
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_triton_fp8_fa_sm103_static_guard_cooldown_and_faketensor():
     """Verify strict STATIC_TRAIN_LS guard, variable-aspect val/eval/cooldown cuDNN fallback,
     AutocastCUDA + FakeTensorMode compliance, and clean patch/unpatch.
@@ -1281,6 +1287,7 @@ def test_triton_fp8_fa_sm103_static_guard_cooldown_and_faketensor():
 # =============================================================================
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_nvfp4_rht16_orthogonality_and_butterfly_exactness():
     """Verify `get_rht16_matrix` is exact orthogonal (`Q @ Q^T == I`) and matches Triton butterfly."""
     from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import (
@@ -1315,6 +1322,7 @@ def test_nvfp4_rht16_orthogonality_and_butterfly_exactness():
         ) < 5e-3
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_nvfp4_backward_sr_unbiasedness_and_rht_snr_gain():
     """Verify backward Stochastic Rounding is unbiased (`E[Q_SR(g)] == g`) & RHT boosts outlier SNR."""
     from gb300_speedup_lab.fp8_trunk.nvfp4_mlp import (
@@ -1366,6 +1374,7 @@ def test_nvfp4_backward_sr_unbiasedness_and_rht_snr_gain():
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_nvfp4_mlp_parity_faketensor_and_surgical_8layer_patching():
     """Verify NVFP4 MLP fwd+bwd parity, FakeTensorMode+autocast, surgical `blocks[0..6]` patching,
     M1 stacking (`block 7` keeps MXFP8 while `blocks[0..6]` run NVFP4!), and 10% BF16 cooldown!

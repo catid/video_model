@@ -37,9 +37,14 @@ import torch.nn.functional as F
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 _ROOT = Path(__file__).resolve().parents[2]
-for _p in (str(_ROOT), str(_ROOT / "b300_400m_scratch" / "src")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+# #1506: never shadow a caller-supplied upstream overlay on PYTHONPATH -- only add
+# the in-repo `b300_400m_scratch/src` when `second_opt` is not importable at all.
+import importlib.util as _ilu  # noqa: E402
+
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+if _ilu.find_spec("second_opt") is None:
+    sys.path.append(str(_ROOT / "b300_400m_scratch" / "src"))
 
 from second_opt.vos.fp8_fused import (
     fused_rmsnorm_asym_kv_qkv_mxfp8 as _ref_asym_mxfp8,
@@ -277,6 +282,7 @@ def test_wave7_patch_unpatch_section51_guards_and_fake_tensor() -> None:
     with FakeTensorMode():
         fx = torch.empty((256, 256), dtype=torch.bfloat16)
         fr = torch.empty((256, 256), dtype=torch.bfloat16)
+        f_kv = torch.empty((160, 256), dtype=torch.bfloat16)
         fw = torch.empty((256,), dtype=torch.float32)
         f_rstd = torch.empty((256,), dtype=torch.float32)
         f_ring = torch.empty((16, 6), dtype=torch.int32)
@@ -292,12 +298,12 @@ def test_wave7_patch_unpatch_section51_guards_and_fake_tensor() -> None:
         f_ds = torch.empty((2,), dtype=torch.float32)
         in_st = {
             t.untyped_storage()
-            for t in (fx, fr, fw, f_rstd, f_ring, f_regs, f_tok, f_bhld, f_h, f_v, f_om, f_vall, f_opre, f_ow, f_ds)
+            for t in (fx, fr, f_kv, fw, f_rstd, f_ring, f_regs, f_tok, f_bhld, f_h, f_v, f_om, f_vall, f_opre, f_ow, f_ds)
         }
         for outs in (
             _wave7_fused_rmsnorm_mxfp8_quant_v1(fx, fr, fw, 1e-6, True, True, True),
             _wave7_fused_rmsnorm_nvfp4_quant_v1(fx, fr, fw, 1e-6, True, True, True, True, True),
-            _wave7_rmsnorm_bwd_asym_kv_dsum_v1(fx, fw, f_rstd, fx, fx, fx, fr, True, True, True, True, 2, 128, 8, 2, 8, 8, 2),
+            _wave7_rmsnorm_bwd_asym_kv_dsum_v1(fx, fw, f_rstd, fx, f_kv, f_kv, fr, True, True, True, True, 2, 128, 0, 2, 8, 8, 2),
             (_wave7_fused_add_cat_prefix_v1(f_regs, f_tok, f_tok),),
             _wave7_nvfp4_bhld_quant_delayed_v1(f_bhld, f_ring, 8, 1.5, True, True, True, False),
             _wave7_hyena_outer_gate_mxfp8_quant_v1(f_h, f_h, f_v, fw, fw, 1e-6, True, True),
@@ -412,8 +418,40 @@ def test_wave7_l2_asymkv_add_rmsnorm_mxfp8_parity_and_grads(thw: tuple[int, int,
 
 @pytest.mark.skipif(not HAS_BLACKWELL, reason="Blackwell sm_100+ required")
 @pytest.mark.parametrize("has_res", [True, False])
-def test_wave7_q1_add_rmsnorm_shared_qkv_nvfp4_parity_fp32_dw_and_10step(has_res: bool) -> None:
-    """Q1 zero-pass `(Add+)RMSNorm1 + Shared-QKV NVFP4`: FP32 `dw`, high SNR, & 10-step SGD trajectory parity."""
+@pytest.mark.parametrize("fwd_col_sr", [True, False])
+def test_wave7_q1_add_rmsnorm_shared_qkv_nvfp4_parity_fp32_dw_and_10step(has_res: bool, fwd_col_sr: bool) -> None:
+    """Q1 zero-pass `(Add+)RMSNorm1 + Shared-QKV NVFP4`: FP32 `dw`, high SNR, & 10-step SGD trajectory parity.
+
+    bb0530a CroissAttn Gap #1 (Walnut Guardrail #2): forward col operands (h for dW, wq/wk/wv for dX) are now
+    stochastically rounded when `use_bwd_sr` -- unbiased but higher variance -- and block scales use upstream's
+    `_e4m3_ceil` (never clip, slightly coarser step). Measured 10-step weight-trajectory cos on GB300: 0.9970 with
+    fwd col-SR, 0.9978 with the upstream kill switch (`set_nvfp4_fwd_col_sr(False)`; ceil-only); was 0.998+ with RTN
+    scales. Bounds: 0.996 (col-SR on) / 0.997 (kill switch).
+    """
+    from gb300_speedup_lab.fp8_trunk import nvfp4_fused_relu2 as _w6_mod
+    from second_opt.vos import nvfp4_mlp as _up_nv4
+
+    if not hasattr(_up_nv4, "set_nvfp4_fwd_col_sr"):
+        pytest.skip("pre-bb0530a upstream (no fwd col-SR switch)")
+    prev_col_sr = _up_nv4.set_nvfp4_fwd_col_sr(fwd_col_sr)
+    prev_up_cnt = getattr(_up_nv4, "_SR_STEP_COUNTER", None)
+    prev_up_seeded = getattr(_up_nv4, "_SR_RANK_SEEDED", None)
+    prev_w6_cnt = _w6_mod._WAVE6_SR_STEP_COUNTER
+    prev_w6_seeded = _w6_mod._WAVE6_SR_RANK_SEEDED
+    _w6_mod.seed_nvfp4_sr_rank(0, 704 + int(has_res))
+    try:
+        _run_q1_shared_qkv_10step(has_res, 0.996 if fwd_col_sr else 0.997)
+    finally:
+        _up_nv4.set_nvfp4_fwd_col_sr(prev_col_sr)
+        if prev_up_cnt is not None:
+            _up_nv4._SR_STEP_COUNTER = prev_up_cnt
+        if prev_up_seeded is not None:
+            _up_nv4._SR_RANK_SEEDED = prev_up_seeded
+        _w6_mod._WAVE6_SR_STEP_COUNTER = prev_w6_cnt
+        _w6_mod._WAVE6_SR_RANK_SEEDED = prev_w6_seeded
+
+
+def _run_q1_shared_qkv_10step(has_res: bool, traj_cos: float) -> None:
     torch.manual_seed(704 + int(has_res))
     dev = torch.device("cuda")
     M, D = 512, 256
@@ -462,7 +500,8 @@ def test_wave7_q1_add_rmsnorm_shared_qkv_nvfp4_parity_fp32_dw_and_10step(has_res
                 pw.sub_(0.005 * pw.grad)
                 pr.grad = pw.grad = None
 
-    assert _cos(wqw, wqr) > 0.998 and _cos(wkw, wkr) > 0.998 and _cos(wvw, wvr) > 0.998 and _cos(nww, nwr) > 0.998
+    assert _cos(wqw, wqr) > traj_cos and _cos(wkw, wkr) > traj_cos and _cos(wvw, wvr) > traj_cos
+    assert _cos(nww, nwr) > traj_cos
 
 
 @pytest.mark.skipif(not HAS_BLACKWELL, reason="Blackwell sm_100+ required")
@@ -846,8 +885,14 @@ def test_wave7_smem_zero_spills_and_512_t8_t16_speed_vram_pilot() -> None:
     s_r4 = torch.empty((2 * 32 * 128,), device=dev, dtype=torch.uint32)
     q_c4 = torch.empty((2048, 64), device=dev, dtype=torch.uint16)
     s_c4 = torch.empty((16 * 4 * 128,), device=dev, dtype=torch.uint32)
+    gbuf = torch.zeros((1,), device=dev, dtype=torch.int32)  # b6a1e0c GPU int32 CUDA-Graph-safe SR seed buffer
     k3 = _wave7_rmsnorm_nvfp4_128x128_kernel[(2, 16)](
-        xs, rstd, w, q64, sgr, sgc, y, q_r4, s_r4, q_c4, s_c4, 256, 256, 2048, 32, 4,
+        xs, rstd, w, q64, sgr, sgc, y, q_r4, s_r4, q_c4, s_c4, gbuf, 256, 256, 2048, 32, 4, 1234,
+        USE_RHT=True, USE_PTX=True, WRITE_Y=True, NEED_ROW=True, NEED_COL=True, SR_COL=True, USE_GPU_SEED=True,
+        num_warps=4,
+    )
+    k3r = _wave7_rmsnorm_nvfp4_128x128_kernel[(2, 16)](
+        xs, rstd, w, q64, sgr, sgc, y, q_r4, s_r4, q_c4, s_c4, gbuf, 256, 256, 2048, 32, 4, 0,
         USE_RHT=True, USE_PTX=True, WRITE_Y=True, NEED_ROW=True, NEED_COL=True, num_warps=4,
     )
     q_r4_b3 = torch.empty((3, 256, 512), device=dev, dtype=torch.uint16)
@@ -856,10 +901,18 @@ def test_wave7_smem_zero_spills_and_512_t8_t16_speed_vram_pilot() -> None:
     s_c4_b3 = torch.empty((16 * 3 * 4 * 128,), device=dev, dtype=torch.uint32)
     k3b = _wave7_nvfp4_batched3_128x128_kernel[(2, 16, 3)](
         x, r, xs, q64, ring, sgr,
-        q_r4_b3, s_r4_b3, q_c4_b3, s_c4_b3,
+        q_r4_b3, s_r4_b3, q_c4_b3, s_c4_b3, gbuf,
         256, 256, 2048, 2, 16, 32, 4, QKV_SITE_WQ, 0, float(1.25 / 2688.0),
-        PACK_MODE=0, USE_RHT=True, USE_SR=True, USE_PTX=True, NEED_ROW=True, NEED_COL=True,
-        TRACK_NEXT_AMAX=True, IS_DELAYED=True, num_warps=4,
+        PACK_MODE=0, USE_RHT=True, USE_SR=False, USE_PTX=True, NEED_ROW=True, NEED_COL=True,
+        TRACK_NEXT_AMAX=True, IS_DELAYED=True, SR_COL=True, USE_GPU_SEED=True, num_warps=4,
+    )
+    x32 = x.float()
+    k3w = _wave7_nvfp4_batched3_128x128_kernel[(2, 16, 3)](
+        x32, x32, x32, x32, ring, sgr,
+        q_r4_b3, s_r4_b3, q_c4_b3, s_c4_b3, gbuf,
+        256, 256, 2048, 2, 16, 32, 4, QKV_SITE_WQ, 0, float(1.25 / 2688.0),
+        PACK_MODE=0, USE_RHT=False, USE_SR=False, USE_PTX=True, NEED_ROW=True, NEED_COL=True,
+        TRACK_NEXT_AMAX=True, IS_DELAYED=True, SR_COL=True, num_warps=4,
     )
     q_r4_g3 = torch.empty((256, 3 * 512), device=dev, dtype=torch.uint16)
     s_r4_g3 = torch.empty((2 * 3 * 32 * 128,), device=dev, dtype=torch.uint32)
@@ -867,10 +920,10 @@ def test_wave7_smem_zero_spills_and_512_t8_t16_speed_vram_pilot() -> None:
     s_c4_g3 = torch.empty((3 * 16 * 4 * 128,), device=dev, dtype=torch.uint32)
     k3g = _wave7_nvfp4_batched3_128x128_kernel[(2, 16, 3)](
         x, r, xs, q64, ring, sgr,
-        q_r4_g3, s_r4_g3, q_c4_g3, s_c4_g3,
+        q_r4_g3, s_r4_g3, q_c4_g3, s_c4_g3, gbuf,
         256, 256, 2048, 2, 16, 32, 4, QKV_SITE_WQ, 0, float(2.0 / 2688.0),
         PACK_MODE=1, USE_RHT=True, USE_SR=True, USE_PTX=True, NEED_ROW=True, NEED_COL=True,
-        TRACK_NEXT_AMAX=True, IS_DELAYED=True, num_warps=4,
+        TRACK_NEXT_AMAX=True, IS_DELAYED=True, USE_GPU_SEED=True, num_warps=4,
     )
     dx_b = torch.empty_like(x)
     dw_p = torch.empty((16, 2048), device=dev, dtype=torch.float32)
@@ -886,11 +939,18 @@ def test_wave7_smem_zero_spills_and_512_t8_t16_speed_vram_pilot() -> None:
 
     bhld_p = torch.randn(2, 16, 128, 128, device=dev, dtype=torch.bfloat16)
     k6 = _wave7_nvfp4_bhld_single_load_128x128_kernel[(2, 16)](
-        bhld_p, q64, ring[8, 4:5], ring[8, 5:6], sgr, q_r4, s_r4, q_c4, s_c4,
+        bhld_p, q64, ring[8, 4:5], ring[8, 5:6], sgr, q_r4, s_r4, q_c4, s_c4, gbuf,
         bhld_p.stride(0), bhld_p.stride(1), bhld_p.stride(2),
-        256, 256, 128, 2048, 128, 32, 4, 0, float(1.5 / 2688.0),
+        256, 256, 128, 2048, 128, 32, 4, 1234, float(1.5 / 2688.0),
         USE_RHT=True, USE_SR=False, USE_PTX=True, NEED_ROW=True, NEED_COL=True,
-        TRACK_NEXT_AMAX=True, IS_DELAYED=True, num_warps=4,
+        TRACK_NEXT_AMAX=True, IS_DELAYED=True, SR_COL=True, USE_GPU_SEED=True, num_warps=4,
+    )
+    k6n = _wave7_nvfp4_bhld_single_load_128x128_kernel[(2, 16)](
+        bhld_p, bhld_p, ring[8, 4:5], ring[8, 5:6], sgr, q_r4, s_r4, q_c4, s_c4, gbuf,
+        bhld_p.stride(0), bhld_p.stride(1), bhld_p.stride(2),
+        256, 256, 128, 2048, 128, 32, 4, 1234, float(1.5 / 2688.0),
+        USE_RHT=False, USE_SR=False, USE_PTX=True, NEED_ROW=True, NEED_COL=True,
+        TRACK_NEXT_AMAX=True, IS_DELAYED=True, SR_COL=True, num_warps=8,
     )
     h_p = torch.randn(2, 2048, 128, device=dev, dtype=torch.bfloat16)
     v_p = torch.randn(2, 128, 2048, device=dev, dtype=torch.bfloat16)
@@ -906,9 +966,9 @@ def test_wave7_smem_zero_spills_and_512_t8_t16_speed_vram_pilot() -> None:
         USE_SHORTCUT=True, USE_RHT=True, BLOCK_R=32, BLOCK_C=128, num_warps=4,
     )
     k9 = _wave7_hyena_outer_gate_nvfp4_128x128_kernel[(2, 16)](
-        h_p, h_p, v_p, sc_p, w, rstd, q64, sgr, sgc, q_r4, s_r4, q_c4, s_c4,
-        256, 256, 128, 2048, 32, 4, USE_SHORTCUT=True, USE_RHT=True, USE_PTX=True,
-        NEED_ROW=True, NEED_COL=True, num_warps=8,
+        h_p, h_p, v_p, sc_p, w, rstd, q64, sgr, sgc, q_r4, s_r4, q_c4, s_c4, gbuf,
+        256, 256, 128, 2048, 32, 4, 1234, USE_SHORTCUT=True, USE_RHT=True, USE_PTX=True,
+        NEED_ROW=True, NEED_COL=True, SR_COL=True, USE_GPU_SEED=True, num_warps=8,
     )
     om_p = torch.randn(2, 2, 16, 60, 128, device=dev, dtype=torch.bfloat16)
     vall_p = torch.randn(2, 128, 16, 128, device=dev, dtype=torch.bfloat16)
@@ -922,15 +982,17 @@ def test_wave7_smem_zero_spills_and_512_t8_t16_speed_vram_pilot() -> None:
         H=16, eps=1e-6, FP8_MAX=448.0, HAS_PREFIX=True, DUAL_AXIS=True, num_warps=4,
     )
     k11 = _wave7_gdn2_out_norm_skip_nvfp4_d128_kernel[(2, 16)](
-        om_p, vall_p, opre_p, ow_g, ds_g, q64, rstd_g, sgr, sgc, q_r4, s_r4, q_c4, s_c4,
-        vall_p.stride(0), vall_p.stride(1), 8, 2, 60, 128, 256, 256, 4,
+        om_p, vall_p, opre_p, ow_g, ds_g, q64, rstd_g, sgr, sgc, q_r4, s_r4, q_c4, s_c4, gbuf,
+        vall_p.stride(0), vall_p.stride(1), 8, 2, 60, 128, 256, 256, 4, 1234,
         H=16, eps=1e-6, SQRT_D_OVER_MAX=math.sqrt(128.0) / 2688.0,
-        HAS_PREFIX=True, USE_RHT=True, USE_PTX=True, NEED_ROW=True, NEED_COL=True, num_warps=8,
+        HAS_PREFIX=True, USE_RHT=True, USE_PTX=True, NEED_ROW=True, NEED_COL=True,
+        SR_COL=True, USE_GPU_SEED=True, num_warps=8,
     )
     for name, kern in [
-        ("stats", k1), ("rmsnorm_mxfp8_1stage", k2), ("rmsnorm_nvfp4", k3),
-        ("nvfp4_batched3_w", k3b), ("nvfp4_batched3_grad", k3g),
-        ("asym_bwd_dsum", k4), ("add_cat_prefix", k5), ("bhld_nvfp4", k6), ("hyena_mxfp8_nw8", k7),
+        ("stats", k1), ("rmsnorm_mxfp8_1stage", k2), ("rmsnorm_nvfp4", k3), ("rmsnorm_nvfp4_rtn", k3r),
+        ("nvfp4_batched3_w", k3b), ("nvfp4_batched3_w_fp32_nort", k3w), ("nvfp4_batched3_grad", k3g),
+        ("asym_bwd_dsum", k4), ("add_cat_prefix", k5), ("bhld_nvfp4", k6), ("bhld_nvfp4_nort", k6n),
+        ("hyena_mxfp8_nw8", k7),
         ("hyena_rstd", k8), ("hyena_nvfp4", k9), ("gdn2_mxfp8", k10), ("gdn2_nvfp4", k11),
     ]:
         print(f"  [sm_103] {name:22s}: regs={kern.n_regs:3d} spills={kern.n_spills} smem={kern.metadata.shared/1024:5.1f}KB")
@@ -2218,3 +2280,135 @@ def test_wave7_gdn2_fused_core_wo_applies_occ_freeze_gpu(R: int) -> None:
         w7_mod._Wave7GDN2CoreWoFusedFn.apply = orig_apply  # type: ignore[method-assign]
     assert torch.equal(ys["occ"], ys["mid"])
     assert _cos(ys["occ"], ys["none"]) < 0.9999, "occ_logit must change the output (not silently dropped)"
+
+
+# =============================================================================
+# #1385-1 / #1385-2: runner forwards Gen10 `occ_logit_mid`; deepcopy re-targets parent refs + `wo` hooks
+# =============================================================================
+
+
+def test_wave7_deepcopy_retargets_parent_ref_and_wo_hook_cpu() -> None:
+    torch.manual_seed(1385)
+    blk = _make_hybrid_block("G", D=256, D_ff=512, head_dim=128, l_cache=(1, 4, 4), device="cpu")
+    patch_trunk_crossblock_l2_q1(nn.ModuleList([blk]), mode="l2", nvfp4_min_m=128)
+    mixer = blk.mixer
+    assert mixer._wave7_parent_blk_ref() is blk
+    cp = copy.deepcopy(blk)
+    assert cp.mixer._wave7_parent_blk_ref() is cp, "deepcopy must re-target the parent back-reference"
+    if getattr(mixer.wo, "_wave7_wo_hooked", False):
+        with torch.no_grad():
+            cp.mixer.wo.weight.mul_(2.0)
+        xin = torch.randn(3, mixer.wo.in_features)
+        y_src = mixer.wo(xin)
+        y_cp = cp.mixer.wo(xin)
+        assert torch.allclose(y_cp, 2.0 * y_src, rtol=1e-5, atol=1e-5), "copied wo must use its OWN weights"
+    import pickle
+
+    assert pickle.loads(pickle.dumps(mixer._wave7_parent_blk_ref))() is None
+
+
+def test_wave7_runner_forwards_mid_occ_logit_to_post_mid_gdn2_cpu() -> None:
+    torch.manual_seed(1386)
+    B, T, Hs, Ws, D = 1, 2, 4, 4, 256
+    blocks = nn.ModuleList([
+        _make_hybrid_block("H", D=D, D_ff=512, l_cache=(T, Hs, Ws), device="cpu"),
+        _make_hybrid_block("G", D=D, D_ff=512, head_dim=128, l_cache=(T, Hs, Ws), device="cpu"),
+    ])
+    blocks[1]._gdn2_accepts_occ_freeze = True
+    patch_trunk_crossblock_l2_q1(blocks, mode="l2", nvfp4_min_m=128)
+    occ = torch.randn(B, T)
+    seen: list[Any] = []
+    g = blocks[1]
+    for name in ("forward_5d_pending", "forward_flat_registers_pending", "forward"):
+        orig = getattr(g, name)
+
+        def _spy(*a, _orig=orig, **kw):
+            seen.append(kw.get("occ_logit"))
+            kw.pop("occ_logit", None) if kw.get("occ_logit") is not None else None
+            return _orig(*a, **kw)
+
+        setattr(g, name, _spy)
+
+    class _Mid(nn.Module):
+        def forward(self, x, prompt_mask, occ_stats_in=None, return_corr_aux=False):
+            z = torch.zeros_like(x)
+            return {
+                "delta_x": z, "u_flow": None, "occ_stats": None, "mid_mask_logits": None, "log_g": None,
+                "conf": None, "occ_logit_mid": occ, "salience_map": None,
+            }
+
+    x = torch.randn(B, T, Hs, Ws, D)
+    run_crossblock_trunk_sequence(blocks, x, mid_requery_idx=0, mid_corr_block=_Mid())
+    assert any(o is occ for o in seen), "post-mid G block must receive the mid-block occ_logit"
+
+
+def test_wave7_patched_blocks_pickle_roundtrip_cpu() -> None:
+    """#1506-P0-4: patched blocks (instance `_forward_from_qkv` / `wo.forward` patches) pickle + deepcopy cleanly,
+    re-bind to the restored module, and unpatch restores the class methods."""
+    import pickle
+
+    torch.manual_seed(1510)
+    for kind in ("G", "H", "A"):
+        blk = _make_hybrid_block(kind, D=256, D_ff=512, head_dim=128, l_cache=(1, 4, 4), device="cpu")
+        patch_trunk_crossblock_l2_q1(nn.ModuleList([blk]), mode="l2", nvfp4_min_m=128)
+        rt = pickle.loads(pickle.dumps(blk))
+        cp = copy.deepcopy(blk)
+        for other in (rt, cp):
+            for name in ("_forward_from_qkv", "_run_out_proj"):
+                patched = other.mixer.__dict__.get(name)
+                if patched is not None and hasattr(patched, "obj"):
+                    assert patched.obj is other.mixer, (kind, name)
+            wo = getattr(other.mixer, "wo", None)
+            if wo is not None and getattr(wo, "_wave7_wo_hooked", False):
+                assert wo.forward.obj is wo and wo._orig_wave7_wo_fwd.obj is wo
+                xin = torch.randn(2, wo.in_features)
+                assert torch.equal(wo(xin), blk.mixer.wo(xin))
+        unpatch_trunk_crossblock_l2_q1(nn.ModuleList([rt]))
+        for name in ("_forward_from_qkv", "_run_out_proj"):
+            assert name not in rt.mixer.__dict__, (kind, name)
+        if getattr(rt.mixer, "wo", None) is not None:
+            assert "forward" not in rt.mixer.wo.__dict__
+
+
+def test_wave7_runner_forwards_valid_objects_id_emb_and_delta_prefix_cpu() -> None:
+    """#1506-P0-3: Gen10 mid conditioning (`valid_objects` / `id_emb_mid`) reaches the mid block and its
+    `delta_prefix` is added to the register prefix (upstream models.py:20908/20931 mirror)."""
+    torch.manual_seed(1511)
+    B, T, Hs, Ws, D, R = 1, 2, 4, 4, 256, 8
+    blocks = nn.ModuleList([
+        _make_hybrid_block("H", D=D, D_ff=512, l_cache=(T, Hs, Ws), device="cpu"),
+        _make_hybrid_block("H", D=D, D_ff=512, l_cache=(T, Hs, Ws), device="cpu"),
+    ])
+    seen: dict[str, Any] = {}
+    dpref = torch.randn(B, 4, D)
+
+    class _Mid(nn.Module):
+        def forward(self, x, prompt_mask, occ_stats_in=None, return_corr_aux=False, **kw):
+            seen.update(kw)
+            return {
+                "delta_x": torch.zeros_like(x), "u_flow": None, "occ_stats": None, "mid_mask_logits": None,
+                "log_g": None, "conf": None, "delta_prefix": dpref,
+            }
+
+    regs = torch.randn(B, R, D)
+    vo = torch.tensor([[1, 0, 0]])
+    ide = torch.randn(B, 3, D)
+    x = torch.randn(B, T, Hs, Ws, D)
+    out_a = run_crossblock_trunk_sequence(
+        blocks, x, regs=regs, mid_requery_idx=0, mid_corr_block=_Mid(), valid_objects=vo, id_emb_mid=ide,
+    )
+    assert seen.get("valid_objects") is vo and seen.get("id_emb_mid") is ide
+
+    class _Mid0(_Mid):
+        def forward(self, *a, **kw):
+            o = super().forward(*a, **kw)
+            o["delta_prefix"] = torch.zeros_like(dpref)
+            return o
+
+    out_b = run_crossblock_trunk_sequence(blocks, x, regs=regs, mid_requery_idx=0, mid_corr_block=_Mid0())
+    ra, rb = out_a.get("regs"), out_b.get("regs")
+    xa, xb = out_a.get("x_out"), out_b.get("x_out")
+    if ra is not None and rb is not None:
+        assert not torch.equal(ra, rb), "delta_prefix must change the register stream"
+    else:
+        assert not torch.equal(xa, xb), "delta_prefix must change the downstream tokens"
