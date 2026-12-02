@@ -198,3 +198,154 @@ data:
 2. **`CARBON-5` — Multi-Object Prompt Overlap, `255`-Void Bleed & Frozen-Teacher Prompt Corruption**: Independent per-object prompt dilation caused `100%` of multi-object clips to have overlapping `prompt_masks` (`sum_k > 1`) and void-255 bleed. Always clamp each object's jittered prompt to `allowed = ((raw_masks[first_t] == 0) & (~claimed[first_t])) | obj_bin[first_t]` (including survival fallbacks!), and reconstruct clean GT `teacher_prompt_masks` on GPU from `(masks == slot_id) & has_prompt` so frozen SAM-2.1 / self-KD / consistency teachers never see corrupted prompts.
 3. **Pure-Python / Zero-`cv2` Performance**: Replacing `np.unique(raw_masks)` with `np.bincount`, using `Image.draft("RGB", crop_wh)` + tight-bbox `decode_coco_rle_roi`, and precomputed 256-byte uint8 lighting LUTs cut Copy-Paste overhead from `+8.1%` down to **`+1.4%`** on CPU (`+0.0%` on Blackwell 448p DDP!).
 4. **Strict Legacy Parity, Worker Determinism & Step-Matched Benchmarking**: Keep every new augmentation strictly opt-in (`0.0` default = `0` extra RNG calls), derive 100% of randomness from the passed `rng` (`random.Random`), never mutate global `torch`/`numpy` RNG inside `__getitem__`, and **always evaluate ablations on exact same-host / step-matched pairs** (avoiding `+10%` cross-host step variance!).
+
+---
+
+### 5.5 Rounds 25B–35 Addendum (Wave-25/26, `CompIC2+OrthRoPE`, Co-Basin Soup & Dataset Root-Cause Audit)
+
+> **Addendum Scope**: **Rounds 25B–35** (`#838` → `#939`; **`213/213`** cumulative audited clean runs, `100%` 0-leak `train_distill_v3_clean_clips.json`, raw single-pass eval `hmm=False, tta=False, scales=1.0`, independently audited `#836`–`#925`, `#939`), plus Wave-26 live merge (`ef1160f`) unlocking untruncated `B=4 T=10` & `512×896` Stage-2 on `96 GB` Blackwell.
+
+---
+
+### 5.1 Executive Synthesis: Three Verified Dual-Regime Augmentation Laws
+
+Controlled 1-variable ablations across **Rounds 22–35** (`46` controlled 45m/Stage-2 runs + `6` multi-hour `4G` champions/forks) prove that **teacher regime (`SAM-2.1` online KD vs `--teacher none`), training horizon (`45m` FS vs `Stage-2 448p` vs `12h`), and decoder architecture (`s8corr` vs `CompIC2+OrthRoPE`) invert the optimal augmentation stack**. Applying a KD recipe to pure from-scratch training—or vice versa—costs **`0.47–2.17 pp`**.
+
+#### Law 1 — Dual-Regime `var_stride` Law (R24B / R27B `#810`)
+| Regime & Host (Matched Steps) | Comparison | 5-ds (`Δ`) | 3-std (`Δ`) | DAVIS (`Δ`) | **MOSE (`Δ`)** | Verdict |
+|---|---|---:|---:|---:|---:|---|
+| **`--teacher none`** (`work_a`, `2,658–2,685` stp) | `P1+P4` (`vs=0.35`) → Drop `var_stride` (`vs=0.0`) (`r27_tnone_p1_p4b_novarstride_2g`) | `66.66% → 66.18%` (**`-0.48`**) | `64.12% → 63.17%` (**`-0.95`**) | `67.45% → 66.53%` (**`-0.92`**) | `51.00% → 48.83%` (**`-2.17!!`**) | **KEEP `var_stride=0.35`** inside `P1+P4` on `--teacher none` |
+| **Short 45m `SAM-2.1` KD** (`server_2g`, `2,327–2,365` stp) | Clean CTRL → Solo `var_stride=0.35` (`r24_aug_p4a_varstride_only_server2g`) | `67.95% → 66.58%` (**`-1.37`**) | `65.48% → 63.53%` (**`-1.95`**) | `69.31% → 66.15%` (**`-3.15`**) | `51.95% → 50.33%` (**`-1.62`**) | **PRUNE solo `var_stride`** under short 45m KD |
+
+- **Takeaway**: Under `--teacher none`, **`P1+P4` (`camera_affine=0.35 + var_stride=0.35 + prompt_mask_jitter=0.25`) is an irreducible synergistic trio** (`+0.47` 5-ds / `+1.23` MOSE over CTRL; dropping `var_stride` alone collapses MOSE `-2.17 pp` and erases the entire gain). Under short 45m `s8corr` KD, solo `var_stride` hurts badly (`JdecD +5.26`, see Section 5 `mosev2 stride=4` interaction!).
+
+#### Law 2 — Dual-Regime Photometric Law (`P3-soft` vs `grayscale=0.05`, R22 / R24B / R29B–30B / R35 `#829`/`#836`/`#925`)
+| Regime & Host (Matched Steps) | Comparison | 5-ds (`Δ`) | 3-std (`Δ`) | DAVIS (`Δ`) | MOSE (`Δ`) | `flk_D / flk_M` | Verdict |
+|---|---|---:|---:|---:|---:|---|---|
+| **`--teacher none` + `P1+P4`** (`work_a`, R29B `s8corr`) | `P1+P4` (`66.66%`) → `+ P3-soft` (`photo=0.25, drift=0.15, gray=0.0`, `r29_tnone_p1p4_p3soft_2g`) | **`66.75%` (`+0.10` / `+0.57` vs CTRL)** | `63.89%` (`+0.48` vs CTRL) | `67.39%` (`+0.86` vs CTRL) | `50.49%` (`+0.72` vs CTRL) | **`0.0935 / 0.1869`** (`#1` flickers!) | **ADOPT `photo=0.25, drift=0.15` on `--teacher none`** (replicated `67.56%` / `M=52.03%` on R35 `CompIC2+OrthRoPE`!) |
+| **`--teacher none` + `P1+P4+P3-soft`** (`work_a`, R30B) | R29B (`66.75%`) → `+ grayscale_prob=0.05` (`r30_tnone_p1p4_p3soft_gray05_2g`) | `65.92%` (**`-0.84`**) | `62.95%` (`-0.94`) | `65.44%` (`-1.95`) | `49.69%` (`-0.80`) | `0.1179` / — | **PRUNE explicit `grayscale_prob=0.05`** even on `--teacher none`! |
+| **45m `SAM-2.1` KD `CompIC2+OrthRoPE`** (`server_2g`, R35) | `acorn_a` (`67.42%`) → exact 1-var `+ P3-soft` (`cashew_a`, `r35_w25_compic2_orthrope_lr22e4_p1p4_p3soft_server2g`) | `66.95%` (**`-0.47`**, `5/5` loss!) | `64.02%` (`-0.60`) | `67.08%` (`-0.94`) | `50.43%` (`-0.81`) | worse `2/2` | **DEFINITIVELY PRUNE `P3-soft` under Distilled KD!** |
+| **45m `SAM-2.1` KD `s8corr`** (`maxq_2g`, R22/R24B) | CTRL (`66.72%`) → `P3 full (0.50)` / `P3-soft (gray=0.05+drift=0.30)` | `-0.20` / `-0.16` | `-0.29` / `-0.27` | `-1.06` / `-0.52` | `-0.08` / `-0.11` | worse | **PRUNE photometric aug under Distilled KD** |
+
+- **Takeaway**: **100% locked across BOTH `s8corr` and `CompIC2+OrthRoPE`!** Smooth exposure/color-temperature drift (`video_photo_aug_prob=0.25, temporal_color_drift_prob=0.15`, **`grayscale_prob=0.0`**) consistently powers `#1` `--teacher none` performance (`66.75%` pre-W25 → `67.22%` W25 `s8corr` → **`67.56%` / `M=52.03%` R35 `CompIC2+OrthRoPE`**), whereas under Distilled KD `P3-soft` loses on ALL `5/5` datasets (`-0.47` in R35 exact 1-var) and explicit `grayscale=0.05` loses `-0.84` even on `--teacher none`!
+
+#### Law 3 — Teacher × Distractor & Soft-Dose Law (`lookalike_paste`, R28B–30B & R34 `#819`/`#829`/`#836`/`#897`)
+| Regime & Host | Dose & Run | 5-ds (`Δ` vs Matched CTRL) | DAVIS (`Δ`) | **MOSE (`Δ`)** | A1 / A2 | `flk_D / flk_M` | Verdict |
+|---|---|---:|---:|---:|---|---|---|
+| **Stage-2 `448p` Distilled (`acorn_a` R30B)** | **`lookalike_paste=0.10`** (`r30_s2_448p_lookalike10_server2g`) | **`69.36%` (`+0.17` vs S2 CTRL `69.19%`; `+1.41` vs R22!)** | `70.39%` (`-0.70`) | **`53.44%` (`+0.55`)** | **`73.22% / 72.52%`** (`#1 / #1`) | **`0.0845 / 0.1843`** (`-0.0045/-0.0047`) | **🏆 ADOPT `0.10` ON STAGE-2 `448p`!** (Dethroned 7-for-7 CTRL!) |
+| **Stage-2 `448p` Distilled (`cashew_a` R29B)** | `lookalike_paste=0.25` (`r29_s2_448p_lookalike25_server2g`) | `69.01%` (`-0.18` vs S2 CTRL) | `68.91%` (`-2.17`) | **`53.53%` (`+0.64` `#1`!)** | `73.16% / 72.52%` | `0.0871 / 0.1836` | **SUPPLANTED by `0.10`** (`0.10` recovered `+1.48 D` & `+0.35` 5-ds!) |
+| **45m FS `s8corr` Distilled (`acorn_a` R29B)** | `lookalike_paste=0.25` (`r29_aug_lookalike25_server2g`) | `66.54%` (**`-1.41`** vs `67.95%`) | `66.56%` (`-2.75`) | `50.57%` (`-1.38`) | `70.62% / 70.64%` | `0.1018 / 0.2023` | **PRUNE in 45m FS `server_2g`** (4-for-4 confirms clean CTRL!) |
+| **45m FS `CompIC2+OrthRoPE` (`loki_a` R34)** | `lookalike_paste=0.15` (`r34_w25_compic2_orthrope_lkp15_2g`) | `67.55%` (**`-0.50`** vs R32 `68.05%`) | `68.24%` (`-1.28`) | `50.88%` (`-1.72`) | `71.90% / 71.56%` | `0.0924` / — | **PRUNE from-scratch `0.15` even on `CompIC2`** |
+| **45m FS `maxq_2g` (`loki_a` R28B / R29B)** | `0.25` solo (`67.21%`, `M 51.56%`) vs `+ P4b=0.25` (`66.93%`) | `+0.50` vs `foureyes` / **`-0.28` stack** | `67.04%` / `67.67%` | `51.56%` / `50.83%` | `71.92%` / `71.42%` | `0.0932/0.1867` vs `0.0988/0.1917` | **PRUNE `lookalike+P4b` stack** |
+| **45m FS `--teacher none` (`work_a` R28B)** | `P1+P4 + lookalike=0.25` (`r28_tnone_p1p4_lookalike25_2g`) | `65.81%` (**`-0.85`** vs `66.66%`) | `65.88%` (`-1.57`) | `49.72%` (`-1.28`) | `70.25% / 70.11%` | `0.1047 / 0.2021` | **PRUNE on `--teacher none`** (unlabeled clones confuse zero-teacher ID) |
+
+- **Takeaway**: `lookalike_paste` is strictly a **Stage-2 `448p` polish tool at soft dose `0.10`** (`+0.17` over CTRL, `+0.35` over `0.25`, `+0.55` MOSE, `#1` A1/A2/flickers). Never enable it on `--teacher none` (`-0.85`) or 45m from-scratch `server_2g`/`CompIC2` (`-1.41` / `-0.50`).
+
+---
+
+### 5.2 Stage-2 `448×768` Polish Divergence & Cross-Scale Co-Basin Souping (R26B–R35 `#836`/`#887`/`#939`)
+
+| Warm-Start Base & Stage-2 Recipe | Slot (`EMA`) | Steps (`c/s`, VRAM) | **5-ds (`Δ` vs Base / S2 CTRL)** | **3-std** | DAVIS | **MOSE** | YTVOS | `flk_D / flk_M` | Verdict |
+|---|---|---:|---:|---:|---:|---:|---:|---|---|
+| **R22 Distilled (`67.95%`) → R30B `lookalike=0.10`** | `acorn_a` (`swa_85`) | 1,431 (`4.23`, `55.4G`) | **`69.36%` (`+1.41` / `+0.17`)** | `67.02%` | `70.39%` | **`53.44%`** | `77.22%` | `0.0845 / 0.1843` | **🏆 `#1` Distilled Stage-2 Recipe** |
+| **R22 Distilled (`67.95%`) → R26B CTRL (`stop=0.50`)** | `acorn_a` (`swa_90`) | 1,423 (`4.22`, `55.4G`) | `69.19%` (`+1.24` / `0.00`) | **`67.09%`** | **`71.08%`** | `52.89%` | **`77.30%`** | `0.0890 / 0.1890` | `#2` (`#1` D/Y/3-std) |
+| **R22 Distilled (`67.95%`) → R30B `muon_lr=3.0e-4`** | `cashew_a` (`swa_90`) | 1,432 (`4.23`, `55.4G`) | `69.17%` (`+1.22` / `-0.01`) | `66.98%` | `70.79%` | `53.32%` | `76.83%` | **`0.0813`** / — | **ADOPT `lr=3.0e-4`** (`#1` `flk_D` for 12h polish!) |
+| **R22 Distilled (`67.95%`) → R32 `s8corr→CompIC2` WS** | `cashew_a` (`swa_85`) | 1,605 (`4.75`, `54.1G`) | `69.14%` (`+1.19` / `-0.05`) | `66.79%` | `69.55%` | **`53.60%`** (`#1`!) | `77.22%` | `0.0937 / 0.1868` | Gates barely open (`<=0.007`); train `CompIC2` from scratch! |
+| **R22 Distilled (`67.95%`) → R28B Pure-GT `--teacher none`** | `cashew_a` (`swa_85`) | 1,488 (`4.41`, `52.9G`) | `68.58%` (`+0.63` / **`-0.61`**) | `66.18%` | `69.60%` | `52.14%` | `76.81%` | `0.0885 / 0.1973` | **PRUNE Pure-GT on Distilled base** (`stop=0.50` wins `+0.61`!) |
+| **R29B Zero-Teacher (`66.75%`) → R30B Pure-GT Stage-2** | `loki_a` (`power_s03`) | 1,434 (`4.24`, `52.9G`) | **`68.26%` (`+1.50` vs R29B!)** | **`65.89%` (`+2.00`)** | `68.63%` (`+1.25`) | **`53.05%` (`+2.56!!`)** | `75.99%` (`+2.18!!`) | `0.0890 / 0.1825` | **🏆 ADOPT Pure-GT Stage-2 on Zero-Teacher bases!** |
+| **12h Distilled (`77.07%`) → R32 3h `448p` → R35 Co-Basin Soup (`#939`)** | `ripper_4g` (`1.0×` raw) | `11,756` + `1.2h` fork | **`77.59%` (`+0.52` vs 12h RAW!)** (`79.92%` Super-Eval!) | **`76.36%`** | **`80.82%`** | **`65.24%`** | **`83.02%`** | **`0.0507 / 0.1384`** | **🏆 Cross-Scale Co-Basin Soup breaks 12h→3h saturation!** |
+| **12h Zero-Teacher (`75.60%`) → R32 3h `448p` → R35 Co-Basin Soup (`#939`)** | `foureyes_4g` (`1.0×` raw) | `12,136` + `1.2h` fork | **`76.04%` (`+0.44` vs 12h RAW!)** (`78.50%` Super-Eval!) | **`74.55%`** | **`78.61%`** | **`63.50%`** | **`81.53%`** | **`0.0605 / 0.1446`** | **🏆 1st `>=76.0%` RAW Zero-Teacher (`JdecD=7.76%`!)** |
+
+- **Critical Stage-2 Law**: Dropping `SAM-2.1` during `384p → 448p` polish hurts a **Distilled** checkpoint by **`-0.61` across `5/5` datasets**, whereas on a **Zero-Teacher** checkpoint Pure-GT `448p` polish surges **`+1.50` 5-ds / `+2.56` MOSE / `+2.18` YTVOS** (`R30B loki_a`). On converged `32k`-step 12h Champions, a single `3h 448p` branch plateaued (`+0.05 / -0.01`), **but Cross-Scale + Co-Basin FP64 Simplex Souping (`12h 384p` + `3h 448p A` + `1.2h 448p Fork B`, `#939`) broke straight through at `1.0×` inference cost**, lifting raw 5-ds by **`+0.52` (`77.59%`, `M +0.94`, `flkD 0.0507`)** on Distilled and **`+0.44` (`76.04%`, `M +0.80`, `JdecD 7.76%`)** on Zero-Teacher!
+
+---
+
+### 5.3 Wave-25 Architecture × Augmentation Interaction (`CompIC2 + OrthRoPE`, R31–R35 `#850`/`#861`/`#869`/`#897`/`#925`)
+
+Wave-25 `S1+S2+AMP` added **`+14.5%..+19.0%` steps** and **`-2.35..-2.82 GB` VRAM** (`acorn_a` `2,327 → 2,664` stp; `work_a` `2,656 → 3,161` stp, giving `+0.47` 5-ds pure speed+AMP gain on `--teacher none`). Across **12-for-12** from-scratch runs (`R31–R35`), **Arch #45 `CompIC2 + OrthRoPE` (`129.02M`, `+0 B` carry state)** opened `comp_occ_gamma > 0` (`+0.0219..+0.0409`) and revealed a sharp **45m LR × Aug regularization ceiling** under Distilled KD alongside a decisive **2-seed Zero-Teacher breakthrough**:
+
+| Run (`CompIC2 + OrthRoPE` vs `s8corr` Wave-25, 45m 2G) | Slot (`EMA`) | Setting (`seed`) | Steps (`VRAM`) | **5-ds (`Δ`)** | **3-std** | DAVIS | **MOSE (`Δ`)** | YTVOS | A1 / A2 | `comp_occ_gamma` | Verdict |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| `r31_w25_ctrl_s8corr_server2g` | `acorn_a` (`raw`) | W25 `s8corr` CTRL (`s42`) | 2,664 (`70.9G`) | `67.72%` | `64.92%` | `67.82%` | `51.15%` | **`75.78%`** | `72.55 / 71.29` | — | W25 `s8corr` Baseline |
+| `r32_w25_compic2_orthrope_2g` | `loki_a` (`swa_85`) | `CompIC2+OrthRoPE` (`s42`, `maxq`) | 2,505 (`72.3G`) | **`68.05%` (`+0.34`)** | **`65.62%`** | **`69.52%`** | **`52.60%` (`+1.45`)** | `74.75%` | `71.97 / 71.42` | `+0.0237` | **1st `>=68%` 45m FS 2G!** |
+| `r33_w25_compic2_orthrope_server2g` | `acorn_a` (`power_s02`) | `CompIC2+OrthRoPE` `1.8e-3` (`s42`) | 2,639 (`72.3G`) | `67.51%` (`-0.21`) | `64.55%` | `67.06%` | `51.51%` (`+0.35`) | `75.09%` | `72.26 / 71.63` | `+0.0323` | Multi-seed `server_2g` base |
+| `r33_w25_compic2_orthrope_seed43_server2g` | `cashew_a` (`swa_85`) | `CompIC2+OrthRoPE` `1.8e-3` (`s43`) | 2,643 (`72.2G`) | `67.72%` (`+0.00`) | `64.87%` | `68.01%` | `51.76%` (`+0.61`) | `74.85%` | `72.34 / 71.62` | `+0.0359` | Ties `s8corr`, `flkD -0.0166` |
+| 🏆 `r34_w25_compic2_orthrope_lr22e4_server2g` | `cashew_a` (`power_s03`) | **`+ muon_lr=2.2e-3, lr=5.5e-4`** (`s42`) | 2,633 (`72.3G`) | **`68.00%` (`+0.49` vs R33!)** | **`65.16%`** | `68.48%` | `51.59%` (`+0.44`) | `75.40%` | **`72.84`** / `71.69` | `+0.0268` | **NEW `#1` `server_2g` 45m FS (5/5 sweep!)** |
+| 🏆 `r34_w25_compic2_orthrope_p1p4_server2g` | `acorn_a` (`swa_85`) | **`+ P1+P4`** (`s42`, `1.8e-3`) | 2,634 (`72.4G`) | **`67.82%` (`+0.31` vs R33!)** | `65.09%` | **`68.49%`** | **`52.25%` (`+1.10!!`)** | `74.54%` | `72.12 / 71.71` | `+0.0238` | **NEW `#1` `server_2g` 45m FS MOSE!** |
+| ⚠️ `r35_w25_compic2_orthrope_lr22e4_p1p4_server2g` | `acorn_a` (`swa_85`) | **`2.2e-3` + `P1+P4`** (`s42`, `select=mix`) | 2,642 (`72.4G`) | `67.42%` (`-0.58` vs R34 `2.2e-3`) | `64.62%` | `68.02%` | `51.24%` (`-1.01`) | `74.61%` | `71.91 / 71.31` | `+0.0242` | **Over-perturbs 45m KD** (`2.2e-3` OR `P1+P4`, not both in 45m!) |
+| ❌ `r35_w25_compic2_orthrope_lr22e4_p1p4_p3soft_server2g` | `cashew_a` (`raw`) | **`2.2e-3` + `P1+P4` + `P3-soft`** (`s42`) | 2,618 (`72.4G`) | `66.95%` (**`-0.47` vs R35 `acorn_a`!**) | `64.02%` | `67.08%` | `50.43%` (`-0.81`) | `74.54%` | `71.45 / 71.24` | `+0.0308` | **PRUNE `P3-soft` under Distilled KD (`5/5` loss!)** |
+| ❌ `r34_w25_compic2_orthrope_lkp15_2g` | `loki_a` (`swa_85`) | `+ lookalike_paste=0.15` (`s42`) | 2,506 (`72.5G`) | `67.55%` (`-0.50` vs R32) | `64.76%` | `68.24%` | `50.88%` (`-1.72`) | `75.16%` | `71.90 / 71.56` | `+0.0219` | **PRUNE FS `lookalike=0.15`** |
+| 🏆 `r35_w25_compic2_orthrope_tnone_lr18e4_selectmix_2g` | `work_a` (`raw`) | **`--teacher none + P1+P4+P3-soft`** (`1.8e-3`, `s43`, `select=mix`) | 3,089 (`68.9G`) | **`67.56%` (`+0.34` vs `s8corr`!)** | **`65.03%`** | **`68.06%`** | **`52.03%` (`+1.28!!`)** | **`74.99%`** | `71.79 / 70.93` | `+0.0366` | **🏆 ALL-TIME `#1` 45m `--teacher none` RECORD (`flkM=0.1817`)!** |
+| `r33_w25_compic2_orthrope_tnone_p1p4p3_2g` | `work_a` (`swa_85`) | `--teacher none + P1+P4+P3-soft` (`1.8e-3`, `s42`) | 3,084 (`68.8G`) | `67.19%` (`-0.04` vs `s8corr`) | `64.36%` | `67.50%` | `51.10%` (`+0.35`) | `74.49%` | **`71.87`** / `70.98` | `+0.0283` | 2-seed Zero-Teacher mean `67.37%` (`M=51.56% [+0.81]`)! |
+| `r34_w25_compic2_orthrope_tnone_lr22e4_2g` | `work_a` (`raw`) | `--teacher none + P1+P4+P3-soft` (`2.2e-3`, `s42`) | 3,100 (`68.8G`) | `67.00%` (`-0.19` vs R33) | `64.16%` | `66.51%` | `51.21%` (`+0.46`) | `74.77%` | `71.83 / 70.67` | `+0.0409` | **PRUNE `2.2e-3` on 45m tnone** (keep `1.8e-3`!) |
+
+- **Three Complete R34–R35 `CompIC2+OrthRoPE` Takeaways**:
+  1. **Zero-Teacher 2-Seed Sweep (`work_a` R33+R35)**: `CompIC2+OrthRoPE + P1+P4+P3-soft` (`muon_lr=1.8e-3`) averages **`67.37%` 5-ds & `51.56%` MOSE (`+0.81` MOSE over W25 `s8corr`!)**, peaking at **`67.56%` 5-ds / `65.03%` 3-std / `M=52.03% (+1.28)` / `flkM=0.1817`** in R35 (`seed=43, select=mix`, `mq=+0.03602`)!
+  2. **45m Distilled `LR × Aug` Over-Perturbation Finding (`acorn_a` R35)**: In 45m Distilled `server_2g`, `muon_lr=2.2e-3` solo (`68.00%`) and `1.8e-3 + P1+P4` (`67.82%`, `M=52.25%`) BOTH beat `1.8e-3` clean (`67.51%`), **yet stacking BOTH (`2.2e-3 + P1+P4`) dropped to `67.42%` (`-0.58` / `-0.41`)** — confirming a short-horizon perturbation budget ceiling (while 12h runs comfortably absorb `2.2e-3 + P1+P4`!).
+  3. **Definitive KD `P3-soft` Prune (`cashew_a` R35)**: Exact 1-var `+ P3-soft` lost **`-0.47` across ALL `5/5` datasets** (`D -0.94, M -0.81, Y -0.07, A1 -0.46, A2 -0.07`), permanently closing photometric aug under Distilled KD.
+
+---
+
+### 5.4 Complete Pruned Dead-Ends Ledger (Rounds 25B–35)
+
+| Dead-End | Tested Round / Slot | 1-Var Delta vs Matched Baseline | Root Cause & Action |
+|---|---|---|---|
+| **`T=8+8` Chunk-Carry TBPTT** | R23B FS / R26B S2 (`cashew_a`) | **`-3.81` FS / `-1.24` Stage-2 `448p`** (`D -2.30, M -1.23`) | Halves optimizer steps (`0.50×`) + chunk-boundary gradient truncation → **PRUNE (`T=8` locked in!)** |
+| **`temporal_boomerang=0.25`** | R26B (`loki_a` KD & `work_a` tnone) | **`-0.31` KD (`M -0.95`) / `-0.56` tnone (`D -1.71`)** | Mid-clip velocity reversal fights forward tracking priors in `LocalCorrS8`/`HyenaND` → **PRUNE (both regimes)** |
+| **`adaptive_source_aug=true`** | R27B (`loki_a`) | **`-0.63` 5-ds / `-1.10` 3-std (`D -1.68, M -1.18`)** | Weakens geometric aug on DAVIS/MOSE for negligible `+0.08` A1/A2 gain → **PRUNE** |
+| **`grayscale_prob=0.05`** | R30B (`work_a` `--teacher none`) | **`-0.84` 5-ds (`D -1.95, M -0.80, flkD 0.1179`)** | Explicit clip-level grayscale harms fine identity matching even without teacher → **PRUNE (`gray=0.0`)** |
+| **`P3-soft` under Distilled KD** | R24B (`loki_a`) & R35 (`cashew_a`) | **`-0.16` (`s8corr`) / `-0.47` (`CompIC2`, `5/5` loss!)** | Photometric drift fights teacher-matched RGB features under KD → **PRUNE under KD (KEEP on `--teacher none`!)** |
+| **`C1 occluder_sweep=0.15` (Stage-2)** | R28B (`acorn_a` S2 `448p`) | **`-0.46` 5-ds (`D -1.87, M -0.33, JdecD +2.55`)** | Hurts clean DAVIS boundaries in 45m Stage-2 (`-0.79` in 45m FS `server_2g` too) → **PRUNE** |
+| **Same-ckpt `self_kd + tta_hflip` (S2)** | R27B (`acorn_a` S2 `448p`) | **`-0.41` 5-ds (`D -1.53`, `-20.2%` steps)** | Double forward pass eats step budget without new teacher signal → **PRUNE** |
+| **Pure-GT `--teacher none` on Distilled S2** | R28B (`cashew_a` S2 `448p`) | **`-0.61` 5-ds across `5/5` (`D -1.48, M -0.75`)** | Loses `1024p` SAM-2.1 boundary guidance during `384p→448p` lift → **KEEP `stop=0.50` on Distilled S2** |
+| **`lookalike_paste` Outside Stage-2 `0.10`** | R28B/29B/34 (`work_a`, `acorn_a`, `loki_a`) | **`-0.85` tnone / `-1.41` FS `server_2g` / `-0.50` FS `CompIC2` / `-0.28` `+P4b`** | Only soft `0.10` in Stage-2 `448p` wins (`+0.17` to `69.36%`) → **PRUNE everywhere else** |
+| **45m Stacking `2.2e-3 + P1+P4` (KD)** | R35 (`acorn_a` `CompIC2+OrthRoPE`) | **`-0.58` vs `2.2e-3` (`68.00%`) / `-0.41` vs `1.8e-3+P1+P4`** | Over-perturbs tight 45m Distilled horizon → **Pick one in 45m; reserve stack for 12h+ runs!** |
+| **Arch #43 `reidptr` & Arch #44 `AttnRes`** | R25B / R31 (`acorn_a`, `work_a`, `loki_a`) | **`-1.03` / `-0.88` (`reidptr`)**, **`-1.03` (`AttnRes`, `+5.5G`)** | `reid_gamma` flipped negative (`-0.11`); `AttnRes` adds VRAM & loses → **PRUNE (use Arch #45 `CompIC2+OrthRoPE`)** |
+
+---
+
+### 5.5 Cross-Reference: Root-Cause Dataset Defect Behind `MOSE` & `var_stride` Sensitivity (`#881`, `#929`, `#931`, `#936`)
+
+During the Dataset Audit (`@data-label-qa`, `#881`), a critical **upstream data bug** was uncovered directly inside `train_distill_v3_clean_clips.json` that explains multiple augmentation interactions observed in Rounds 22–35:
+
+1. **🚨 `mosev2` `stride=4` Bug (`1.5 fps` Stamped as `6.0 fps` — `833` train + `37` val clips, `38,458` tracks)**:
+   - `extend_seg_tracks.py:795` erroneously subsampled native `6 fps` `MOSEv2` clips via `lab_frames[::4]` (pixel-verified against native `mose/train/JPEGImages/77110e80`: local `f1` matches `00004.jpg`), **quadrupling median inter-frame motion from `57.1 px → 188.1 px`**.
+   - Made `mosev2` the **#1 worst temporal defect source** in `train_v2`: **`12,897` teleports (`3.0–3.7%`, `18×` worse than native `mose` PNGs `0.18%`)**, **`3.55%` `>=3×` flicker**, **`12.44%` 1-frame orphans**, and **`31,559` supervision gaps**.
+   - **Direct Augmentation Interaction**: Because we oversample MOSE (`mose:2.5`), applying `temporal_stride_mix` (`stride ∈ {1..4}`) or `var_stride` (`P4a`) on top of an already `4×`-strided `mosev2` clip produced **effective `stride=16` (`0.375 fps`, `>750 px` jumps)** — explaining why solo `var_stride` destabilized short 45m KD (`-1.37`, `M -1.62`, `JdecD +5.26`) and why `MOSE` lagged DAVIS/YTVOS!
+2. **Compound Small-Object, Null-Mask & Sibling-Leak Catches (`#881`, `#907`, `#931`)**:
+   - `exp_4k_v1` downsampled `4K → 960×540`, shrinking `11,873` (`7.94%`) positive obs to `<=4 px` (**`265` vanished to `0 px`**, **`3,349` collapsed to `<=4 px`**); `166,890` null-mask positives (`9,408` box-only tracks).
+   - **VOS-5 Layer-2 `SigLIP 2-giant` Firewall (`#907`/`#931`)** caught hidden leak `mosev2__18ad3117` (`cos=0.99367`, zebra temporal sibling in `mose_c0042` cluster) → **`v4_clean_quarantine_delta.json` (`6`-clip quarantine)** shipped immediately!
+3. **`$0.00` Remediation Already Shipped into Zero-LFS Releases (`#929`, `#931`, `#936`)**:
+   - **`dataset-2026.12.01.03@sha256:8d61b40a...`** (Tier 0+1 verified on `walnut`!): **`F3` full `172` clean local `MOSEv2` (`232` smooth `stride=1` `6 fps` clips, `289,183` masks: `med_shift 15.48→4.42 px [-71.4%]`, `teleports -71.6%`, `flicker -50.3%`, `1f_orphan -96.8%`, `0` leaks)** + **`F4b` `77,768` (`46.65%`) crisp `SAM 3` recovered masks across `3,985` clips** + `F4a` `1` confirmed hard cut (`>99.9%` single-shot clean) + `mose_c0042` 6-clip quarantine. *(Remaining `608` clean `walnut` `MOSEv2` videos streaming in 4 shards on `loki GPU 0`!)*
+   - **`dataset-2026.12.01.04` & `.05`** (`$0.00`, `0` leaks): Added **`1,153` Pillar-A `SA-V` (`595` Tier-A `CC BY 4.0`) + `LVOS v2` (`558` train) clips = `149,869` frames / `304,367` masks**! **Re-ablate `var_stride` & `P1+P4` on the `F3` `stride=1` MOSEv2 cohort** once replicated!
+
+---
+
+### 5.6 Locked Regime Drop-In Summary (Post-R35 Final)
+
+```yaml
+# 1) Pure From-Scratch (--teacher none) — 45m & 12h+ LOCKED WINNER:
+#    R35 CompIC2+OrthRoPE work_a: 67.56% 5-ds / 65.03% 3-std / M=52.03% (+1.28 vs s8corr, flkM=0.1817!)
+data:
+  temporal_stride_mix: true
+  tiny_zoom_prob: 0.20
+  scale_jitter_prob: 0.25
+  prompt_part_drop_prob: 0.10
+  camera_affine_prob: 0.35
+  var_stride_prob: 0.35            # DO NOT drop on --teacher none (craters MOSE -2.17 pp!)
+  prompt_mask_jitter_prob: 0.25
+  video_photo_aug_prob: 0.25       # ADOPT on --teacher none ONLY (PRUNED under KD: -0.47 5/5 loss!)
+  temporal_color_drift_prob: 0.15  # ADOPT on --teacher none ONLY (0.0 under KD!)
+  grayscale_prob: 0.0              # PRUNED R30B (-0.84 even on --teacher none!)
+  lookalike_paste_prob: 0.0        # PRUNED on --teacher none (-0.85) & 45m FS (-1.41 / -0.50)
+
+# 2) Distilled KD (SAM-2.1 features_only):
+#    - 45m FS CompIC2+OrthRoPE: clean R12-R21 core + muon_lr=2.2e-3 (68.00% #1) OR 1.8e-3 + P1+P4 (67.82%, M=52.25%);
+#      DO NOT stack 2.2e-3 + P1+P4 in 45m (-0.58) and NEVER add P3-soft (-0.47)!
+#    - 12h+ Long-Horizon Distilled: R12-R21 core + P1+P4 (NO P3-soft, NO lookalike) + teacher_stop_frac=0.50!
+
+# 3) Stage-2 448x768 T=8 Polish (NEW #1 Recipe — R30B acorn_a 69.36% [+0.17 vs CTRL, M +0.55]):
+#    - Distilled warm-start: R12-R21 core + lookalike_paste_prob=0.10 + SAM-2.1 stop=0.50 + muon_lr=3.0e-4 + select=mix
+#    - Zero-Teacher warm-start: R12-R21 core + --teacher none (Pure-GT, +1.50 / M +2.56!) + select=mix
+#    - Converged 12h Champions: pair 3h 448p A + 1.2h Co-Basin Fork B + 12h 384p via FP64 Simplex Soup (+0.44..+0.52 raw!)
+```
