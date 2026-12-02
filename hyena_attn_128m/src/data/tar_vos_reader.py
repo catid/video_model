@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import random
 import threading
@@ -169,6 +170,126 @@ def _fill_roi_from_runs(
     return out
 
 
+def _occ_box_overlaps_canvas(
+    box_xywh: Any,
+    full_w: int,
+    full_h: int,
+    out_w: int,
+    out_h: int,
+) -> bool:
+    """Return True iff `[x, y, w, h]` projects to a non-empty clamped box inside `(out_w, out_h)`."""
+    if not isinstance(box_xywh, Sequence) or isinstance(box_xywh, (str, bytes)) or len(box_xywh) < 4:
+        return False
+    try:
+        bx = float(box_xywh[0])
+        by = float(box_xywh[1])
+        bw = float(box_xywh[2])
+        bh = float(box_xywh[3])
+    except (TypeError, ValueError):
+        return False
+    if not (np.isfinite(bx) and np.isfinite(by) and np.isfinite(bw) and np.isfinite(bh)):
+        return False
+    if bw <= 0.0 or bh <= 0.0 or out_w <= 0 or out_h <= 0:
+        return False
+    sx = float(out_w) / float(max(int(full_w), 1))
+    sy = float(out_h) / float(max(int(full_h), 1))
+    x0 = max(0, min(int(out_w), int(np.floor(bx * sx))))
+    y0 = max(0, min(int(out_h), int(np.floor(by * sy))))
+    x1 = max(0, min(int(out_w), int(np.ceil((bx + bw) * sx))))
+    y1 = max(0, min(int(out_h), int(np.ceil((by + bh) * sy))))
+    return (x1 > x0) and (y1 > y0)
+
+
+def _compute_surviving_occ_uncertain(
+    chosen_tracks: Sequence[Tuple[int, float, int, Mapping[str, Any], Dict[int, int]]],
+    surviving: Sequence[int],
+    frame_indices: Sequence[int],
+    raw_masks: Sequence[np.ndarray],
+    *,
+    allow_void_ignore: bool,
+    val_mode: bool,
+    full_w: int,
+    full_h: int,
+    out_w: int,
+    out_h: int,
+    decode_to_out: Any,
+) -> np.ndarray:
+    """Compute exact per-`(frame, surviving_obj)` boolean `occ_uncertain [T, K]` for `HardVOSLoss.loss_occ`.
+
+    `occ_uncertain[ti, k]` is `True` strictly when surviving track `k` has `0` unvoided positive
+    pixels on frame `ti` AND has a void-eligible visible observation (`hard_positive`/`soft_positive`/
+    `ignore` painted void `255` via missing mask, empty/vanished RLE, `ignore` tier, or `msw <= 0.0`).
+    Strictly `False` on `verified_absent`/`absent`/missing frames, on visible masked frames, and
+    whenever `val_mode=True` or `allow_void_ignore=False`. Immune to `camera_affine`/`zoom_out`
+    border `255` padding.
+    """
+    t_len = len(frame_indices)
+    k_surv = len(surviving)
+    occ_unc = np.zeros((t_len, k_surv), dtype=np.bool_)
+    if (not allow_void_ignore) or val_mode or k_surv == 0:
+        return occ_unc
+
+    for k_idx, old_oid in enumerate(surviving):
+        _, _, _, tr, fmap = chosen_tracks[old_oid - 1]
+        tiers = tr.get("tiers") or ()
+        boxes = tr.get("boxes") or ()
+        masks = tr.get("masks") or ()
+        for ti, fn in enumerate(frame_indices):
+            if bool((raw_masks[ti] == old_oid).any()):
+                continue
+            pos_i = fmap.get(fn)
+            if pos_i is None:
+                continue
+            tier = str(tiers[pos_i]) if pos_i < len(tiers) else "hard_positive"
+            if tier not in ("hard_positive", "soft_positive", "ignore"):
+                continue
+            b_xywh = boxes[pos_i] if pos_i < len(boxes) else None
+            m_rle = masks[pos_i] if pos_i < len(masks) else None
+            has_box = _occ_box_overlaps_canvas(b_xywh, full_w, full_h, out_w, out_h)
+            if not _is_positive_mask_obs(tr, pos_i):
+                if has_box:
+                    occ_unc[ti, k_idx] = True
+                elif m_rle and bool(decode_to_out(m_rle, b_xywh).any()):
+                    occ_unc[ti, k_idx] = True
+            elif has_box and m_rle:
+                # Rare case: positive-tier RLE decoded to 0 px on output canvas (empty placeholder
+                # or vanished on 4K nearest downscale) vs real mask 100%-occluded by a foreground
+                # track in painter's order.
+                if not bool(decode_to_out(m_rle, b_xywh).any()):
+                    occ_unc[ti, k_idx] = True
+    return occ_unc
+
+
+def load_tar_clip_rgb_masks_and_occ_uncertain(
+    pool: "PreadFilePool",
+    video_meta: Mapping[str, Any],
+    vroot: Path,
+    frame_indices: Sequence[int],
+    *,
+    max_objects: Optional[int] = None,
+    rng: Optional[random.Random] = None,
+    allow_void_ignore: bool = True,
+    val_mode: bool = False,
+    min_mask_pixels: int = 16,
+) -> Tuple[List[Image.Image], List[np.ndarray], List[int], Dict[int, int], np.ndarray]:
+    """Convenience 5-tuple wrapper returning `(rgbs, masks, oids, first_map, occ_uncertain [T, K])`."""
+    occ_buf: List[np.ndarray] = []
+    rgbs, masks, oids, first_map = load_tar_clip_rgb_and_masks(
+        pool,
+        video_meta,
+        vroot,
+        frame_indices,
+        max_objects=max_objects,
+        rng=rng,
+        allow_void_ignore=allow_void_ignore,
+        val_mode=val_mode,
+        min_mask_pixels=min_mask_pixels,
+        out_occ_uncertain=occ_buf,
+    )
+    occ_unc = occ_buf[0] if occ_buf else np.zeros((len(frame_indices), len(oids)), dtype=np.bool_)
+    return rgbs, masks, oids, first_map, occ_unc
+
+
 class PreadFilePool:
     """Process-local, thread-safe read-only `os.pread` file-descriptor pool (fork & spawn safe)."""
 
@@ -249,11 +370,28 @@ class PreadFilePool:
             pass
 
 
-def _is_positive_mask_obs(tr: Mapping[str, Any], pos_i: int) -> bool:
-    """Return True iff track observation `pos_i` is a valid positive mask observation (not ignore/box-only)."""
+def _is_positive_tier_obs(tr: Mapping[str, Any], pos_i: int) -> bool:
+    """Return True iff track observation `pos_i` has a positive supervision tier (`hard_positive`/`soft_positive`)."""
     tiers = tr.get("tiers") or ()
     tier = str(tiers[pos_i]) if pos_i < len(tiers) else "hard_positive"
-    if tier not in ("hard_positive", "soft_positive"):
+    return tier in ("hard_positive", "soft_positive")
+
+
+def _is_void_eligible_tier_obs(tr: Mapping[str, Any], pos_i: int) -> bool:
+    """Return True iff observation `pos_i` of a selected track should paint void `255` when unmasked.
+
+    Covers `hard_positive`, `soft_positive`, and `ignore` (e.g., partial/ambiguous visible-box
+    frames across `pillar_a_sav`, `autolabel_v2`, and `autolabel_4k`), while keeping genuinely
+    absent tiers (`verified_absent`, `absent`, `negative`, `background`) strictly pure background `0`.
+    """
+    tiers = tr.get("tiers") or ()
+    tier = str(tiers[pos_i]) if pos_i < len(tiers) else "hard_positive"
+    return tier in ("hard_positive", "soft_positive", "ignore")
+
+
+def _is_positive_mask_obs(tr: Mapping[str, Any], pos_i: int) -> bool:
+    """Return True iff track observation `pos_i` is a valid positive mask observation (not ignore/box-only)."""
+    if not _is_positive_tier_obs(tr, pos_i):
         return False
     masks = tr.get("masks") or ()
     if pos_i >= len(masks) or not masks[pos_i]:
@@ -270,6 +408,38 @@ def _is_ignore_mask_obs(tr: Mapping[str, Any], pos_i: int) -> bool:
     tier = str(tiers[pos_i]) if pos_i < len(tiers) else "hard_positive"
     masks = tr.get("masks") or ()
     return tier == "ignore" and pos_i < len(masks) and bool(masks[pos_i])
+
+
+def _box_xywh_to_out_xyxy(
+    box_xywh: Any,
+    full_w: int,
+    full_h: int,
+    out_w: int,
+    out_h: int,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Project a native `[x, y, w, h]` box onto clamped `(x0, y0, x1, y1)` in `(out_w, out_h)` canvas coords."""
+    if not isinstance(box_xywh, Sequence) or isinstance(box_xywh, (str, bytes)) or len(box_xywh) < 4:
+        return None
+    try:
+        bx = float(box_xywh[0])
+        by = float(box_xywh[1])
+        bw = float(box_xywh[2])
+        bh = float(box_xywh[3])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(bx) and math.isfinite(by) and math.isfinite(bw) and math.isfinite(bh)):
+        return None
+    if bw <= 0.0 or bh <= 0.0 or out_w <= 0 or out_h <= 0:
+        return None
+    sx = float(out_w) / float(max(int(full_w), 1))
+    sy = float(out_h) / float(max(int(full_h), 1))
+    x0 = max(0, min(int(out_w), int(math.floor(bx * sx))))
+    y0 = max(0, min(int(out_h), int(math.floor(by * sy))))
+    x1 = max(0, min(int(out_w), int(math.ceil((bx + bw) * sx))))
+    y1 = max(0, min(int(out_h), int(math.ceil((by + bh) * sy))))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0, y0, x1, y1)
 
 
 def _track_frame_pos_map(tr: Mapping[str, Any]) -> Dict[int, int]:
@@ -294,6 +464,7 @@ def load_tar_clip_rgb_and_masks(
     allow_void_ignore: bool = True,
     val_mode: bool = False,
     min_mask_pixels: int = 16,
+    out_occ_uncertain: Optional[List[np.ndarray]] = None,
 ) -> Tuple[List[Image.Image], List[np.ndarray], List[int], Dict[int, int]]:
     """Decode `frame_indices` RGBs and selective uint8 composited masks directly from TAR + JSONL.
 
@@ -413,9 +584,16 @@ def load_tar_clip_rgb_and_masks(
         )
 
     raw_masks: List[np.ndarray] = []
+    # Wave-27 Missing-Mask & Ignore-Tier Void Guard: defer ALL surviving-track void masks/rings/boxes
+    # until after k_cap LUT remapping so (1) unselected overflow pool tracks never paint void over
+    # background, and (2) any dropped track pixels overlapping a surviving track's void mask/box
+    # become void 255 (never leaking false background 0).
+    frame_void_boxes: List[List[Tuple[int, int, int, int, int]]] = []
+    frame_void_masks_by_slot: List[List[Tuple[int, np.ndarray]]] = []
     for ti, fn in enumerate(frame_indices):
         clean_items: List[Tuple[int, int, np.ndarray]] = []  # (area, temp_oid, bool_mask)
-        void_masks: List[np.ndarray] = []
+        cur_void_boxes: List[Tuple[int, int, int, int, int]] = []
+        cur_void_masks_by_slot: List[Tuple[int, np.ndarray]] = []
         for slot_i, (_, _, _, tr, fmap) in enumerate(chosen_tracks, start=1):
             pos_i = fmap.get(fn)
             if pos_i is None:
@@ -429,26 +607,41 @@ def load_tar_clip_rgb_and_masks(
                 area = int(m_bool.sum())
                 if area >= 1:
                     clean_items.append((area, slot_i, m_bool))
+                elif allow_void_ignore and not val_mode:
+                    # Positive-tier observation with valid box whose RLE decoded to 0 px -> void 255
+                    xyxy = _box_xywh_to_out_xyxy(b_xywh, full_w, full_h, out_w, out_h)
+                    if xyxy is not None:
+                        cur_void_boxes.append((slot_i, xyxy[0], xyxy[1], xyxy[2], xyxy[3]))
                 if allow_void_ignore and not val_mode:
                     rings = tr.get("mask_ignore_rings") or ()
                     if pos_i < len(rings) and rings[pos_i]:
                         rm = _decode_to_out(rings[pos_i], b_xywh)
                         if rm.any():
-                            void_masks.append(rm)
-            elif allow_void_ignore and not val_mode and _is_ignore_mask_obs(tr, pos_i) and m_rle:
-                im_bool = _decode_to_out(m_rle, b_xywh)
-                if im_bool.any():
-                    void_masks.append(im_bool)
+                            cur_void_masks_by_slot.append((slot_i, rm))
+            elif allow_void_ignore and not val_mode and _is_void_eligible_tier_obs(tr, pos_i):
+                # Selected track is visibly present (`hard_positive`/`soft_positive`/`ignore`) on
+                # frame `fn`, but lacks an active positive mask (`None`, `tier=="ignore"`, or
+                # `mask_supervision_weight<=0`). Paint tight RLE silhouette (if non-empty) or visible
+                # box as void `255` — NEVER pure background `0`! (`verified_absent`/`absent` stays `0`.)
+                used_mask = False
+                if m_rle:
+                    im_bool = _decode_to_out(m_rle, b_xywh)
+                    if im_bool.any():
+                        cur_void_masks_by_slot.append((slot_i, im_bool))
+                        used_mask = True
+                if not used_mask:
+                    xyxy = _box_xywh_to_out_xyxy(b_xywh, full_w, full_h, out_w, out_h)
+                    if xyxy is not None:
+                        cur_void_boxes.append((slot_i, xyxy[0], xyxy[1], xyxy[2], xyxy[3]))
 
         canvas = np.zeros((out_h, out_w), dtype=np.uint8)
         # Painter's order: descending area -> smaller foreground objects painted cleanly on top
         clean_items.sort(key=lambda item: (-item[0], item[1]))
         for _area, temp_oid, m_bool in clean_items:
             canvas[m_bool] = temp_oid
-        if void_masks:
-            for vm in void_masks:
-                canvas[(canvas == 0) & vm] = 255
         raw_masks.append(canvas)
+        frame_void_boxes.append(cur_void_boxes)
+        frame_void_masks_by_slot.append(cur_void_masks_by_slot)
 
     # 4. Filter to surviving non-empty tracks, enforce k_cap, and remap contiguously 1..K
     first_vis: Dict[int, int] = {}
@@ -473,6 +666,23 @@ def load_tar_clip_rgb_and_masks(
         if len(surviving) >= k_cap:
             break
 
+    if out_occ_uncertain is not None:
+        out_occ_uncertain.append(
+            _compute_surviving_occ_uncertain(
+                chosen_tracks,
+                surviving,
+                frame_indices,
+                raw_masks,
+                allow_void_ignore=allow_void_ignore,
+                val_mode=val_mode,
+                full_w=full_w,
+                full_h=full_h,
+                out_w=out_w,
+                out_h=out_h,
+                decode_to_out=_decode_to_out,
+            )
+        )
+
     lut = np.zeros(256, dtype=np.uint8)
     for new_oid, old_oid in enumerate(surviving, start=1):
         lut[old_oid] = new_oid
@@ -480,6 +690,16 @@ def load_tar_clip_rgb_and_masks(
         lut[255] = 255
 
     final_masks = [lut[c] for c in raw_masks]
+    if allow_void_ignore and not val_mode and surviving:
+        surviving_set = set(surviving)
+        for ti, fm in enumerate(final_masks):
+            for slot_i, vm in frame_void_masks_by_slot[ti]:
+                if slot_i in surviving_set:
+                    fm[(fm == 0) & vm] = 255
+            for slot_i, x0, y0, x1, y1 in frame_void_boxes[ti]:
+                if slot_i in surviving_set:
+                    roi = fm[y0:y1, x0:x1]
+                    roi[roi == 0] = 255
     final_oids = list(range(1, len(surviving) + 1))
     final_first_map = {new_oid: first_vis[old_oid] for new_oid, old_oid in enumerate(surviving, start=1)}
     return rgb_list, final_masks, final_oids, final_first_map

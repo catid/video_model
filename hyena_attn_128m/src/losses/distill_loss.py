@@ -1356,10 +1356,15 @@ class HardVOSLoss(nn.Module):
         progress: Optional[float],
         seen_before: Optional[torch.Tensor],
         chunk_frames: int,
+        occ_uncertain: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         raw_obj = outputs["obj_logits"]  # [B, T, K, H, W] (kept in original dtype; zero upfront FP32 copy!)
         b, t, k, h, w = raw_obj.shape
         device = raw_obj.device
+        if occ_uncertain is not None and tuple(occ_uncertain.shape) != (b, t, k):
+            raise ValueError(
+                f"Expected occ_uncertain shape {(b, t, k)}, got {tuple(occ_uncertain.shape)}"
+            )
 
         seen_obj, _sup_obj, bt_mask, active_obj_flat, target_flat, _raw_bin, ignore_pix = (
             _compute_supervision_masks(
@@ -1692,6 +1697,13 @@ class HardVOSLoss(nn.Module):
                 pred_occ_flat = pred_occ_raw.float().reshape(b * t, k).index_select(0, bt_indices).clamp(-30.0, 30.0)
                 vis_tgt = is_vis_obj.float()
                 occ_valid = vm * (valid_pix_count >= 1.0).float()
+                if occ_uncertain is not None:
+                    occ_unc_flat = (
+                        occ_uncertain.to(device=device, dtype=torch.bool)
+                        .reshape(b * t, k)
+                        .index_select(0, bt_indices)
+                    )
+                    occ_valid = occ_valid * (~occ_unc_flat).float()
                 bce_occ = F.binary_cross_entropy_with_logits(pred_occ_flat, vis_tgt, reduction="none")
                 if self.occ_head_focal_gamma > 0.0:
                     pt_occ = torch.exp(-bce_occ)
@@ -1830,6 +1842,7 @@ class HardVOSLoss(nn.Module):
         step: int = 0,
         progress: Optional[float] = None,
         seen_before: Optional[torch.Tensor] = None,
+        occ_uncertain: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         cf = _resolve_loss_chunk_frames(self.chunk_frames)
         raw_obj_check = outputs["obj_logits"]
@@ -1848,11 +1861,16 @@ class HardVOSLoss(nn.Module):
                 progress=progress,
                 seen_before=seen_before,
                 chunk_frames=cf,
+                occ_uncertain=occ_uncertain,
             )
 
         obj_logits = outputs["obj_logits"].float()  # [B, T, K, H, W]
         b, t, k, h, w = obj_logits.shape
         device = obj_logits.device
+        if occ_uncertain is not None and tuple(occ_uncertain.shape) != (b, t, k):
+            raise ValueError(
+                f"Expected occ_uncertain shape {(b, t, k)}, got {tuple(occ_uncertain.shape)}"
+            )
 
         seen_obj, _sup_obj, bt_mask, active_obj_flat, target_flat, raw_bin, ignore_pix = (
             _compute_supervision_masks(
@@ -2251,6 +2269,9 @@ class HardVOSLoss(nn.Module):
                 pred_occ_flat = pred_occ_raw.float().reshape(b * t, k)[bt_mask].clamp(-30.0, 30.0)
                 vis_tgt = is_vis_obj.float()  # [N_sup, K] in {0, 1} over non-void pixels
                 occ_valid = vm * (valid_pix_count >= 1.0).float()  # exclude all-void frames
+                if occ_uncertain is not None:
+                    occ_unc_flat = occ_uncertain.to(device=device, dtype=torch.bool).reshape(b * t, k)[bt_mask]
+                    occ_valid = occ_valid * (~occ_unc_flat).float()
                 bce_occ = F.binary_cross_entropy_with_logits(pred_occ_flat, vis_tgt, reduction="none")
                 if self.occ_head_focal_gamma > 0.0:
                     pt_occ = torch.exp(-bce_occ)
@@ -3905,6 +3926,7 @@ class DistillVOSLoss(nn.Module):
         seen_before: Optional[torch.Tensor] = None,
         sup_loss_scale: Optional[torch.Tensor | float] = None,
         all_frame_loss_scale: Optional[torch.Tensor | float] = None,
+        occ_uncertain: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Compute total video distillation loss and full metric breakdown."""
         st = self.current_stage_state(progress)
@@ -3982,6 +4004,7 @@ class DistillVOSLoss(nn.Module):
                 step=step,
                 progress=progress,
                 seen_before=seen_before,
+                occ_uncertain=occ_uncertain,
             )
             gt_term = w_gt * gt_res["loss"]
             if sup_loss_scale is not None:

@@ -251,6 +251,7 @@ def build_distill_runner_command(
     group: str | None = None,
     config_overrides: dict[str, Any] | None = None,
     extra_args: list[str] | None = None,
+    extra_env: dict[str, Any] | None = None,
     no_resume: bool = False,
     final_full_eval: bool = True,
 ) -> tuple[str, dict[str, str], str, str, dict[str, Any] | None, dict[str, Any]]:
@@ -271,6 +272,11 @@ def build_distill_runner_command(
     effective_cfg_path = f"{run_dir}/effective_config.yaml" if overlay is not None else cfg_path_abs
 
     cuda_str = ",".join(str(g) for g in gpu_ids)
+    merged_extra: dict[str, str] = {}
+    if host_cfg.get("nccl_env"):
+        merged_extra.update({str(k): str(v) for k, v in host_cfg["nccl_env"].items()})
+    if extra_env:
+        merged_extra.update({str(k): str(v) for k, v in extra_env.items()})
     env = build_distill_env(
         safe_id,
         env_root=defaults["env_root"],
@@ -285,7 +291,7 @@ def build_distill_runner_command(
         cuda_cache_maxsize=str(defaults.get("cuda_cache_maxsize", "4294967296")),
         master_port=master_port,
         omp_num_threads=int(defaults.get("omp_num_threads", 4)),
-        extra=host_cfg.get("nccl_env"),
+        extra=merged_extra or None,
     )
 
     module_name = train_module or str(defaults.get("train_module", "src.train_distill"))
@@ -784,6 +790,7 @@ def _execute_single_launch(
     group: str | None = None,
     config_overrides: dict[str, Any] | None = None,
     extra_args: list[str] | None = None,
+    extra_env: dict[str, Any] | None = None,
     no_resume: bool = False,
     final_full_eval: bool = True,
     no_sync: bool = False,
@@ -830,6 +837,7 @@ def _execute_single_launch(
         group=group,
         config_overrides=config_overrides,
         extra_args=extra_args,
+        extra_env=extra_env,
         no_resume=no_resume,
         final_full_eval=final_full_eval,
     )
@@ -1041,6 +1049,7 @@ def cmd_launch_wave(args: argparse.Namespace) -> int:
                 group=item.get("group"),
                 config_overrides=ov or None,
                 extra_args=item.get("extra_args"),
+                extra_env=item.get("env"),
                 no_resume=bool(item.get("no_resume", args.no_resume)),
                 final_full_eval=bool(item.get("final_full_eval", not args.no_final_full_eval)),
                 no_sync=True,  # already synced once above

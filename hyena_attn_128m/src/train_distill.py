@@ -4514,6 +4514,12 @@ def main() -> None:
             prompt_masks = batch["prompt_masks"].to(device, non_blocking=True)
             has_prompt = batch["has_prompt"].to(device, non_blocking=True)
             valid_objects = batch["valid_objects"].to(device, non_blocking=True)
+            occ_uncertain_raw = batch.get("occ_uncertain")
+            occ_uncertain = (
+                occ_uncertain_raw.to(device, dtype=torch.bool, non_blocking=True)
+                if occ_uncertain_raw is not None
+                else None
+            )
 
             # Fast GPU-side non-prompt frame random occlusion (strictly never modifies prompt frames!)
             frames_student = (
@@ -4695,6 +4701,9 @@ def main() -> None:
                     prompt_masks_c = prompt_masks[:, c0:c1].contiguous()
                     teacher_prompt_masks_c = teacher_prompt_masks[:, c0:c1].contiguous()
                     has_prompt_c = has_prompt[:, c0:c1].contiguous()
+                    occ_uncertain_c = (
+                        occ_uncertain[:, c0:c1].contiguous() if occ_uncertain is not None else None
+                    )
                 else:
                     c0, c1 = 0, total_t
                     frames_c = frames
@@ -4704,6 +4713,7 @@ def main() -> None:
                     prompt_masks_c = prompt_masks
                     teacher_prompt_masks_c = teacher_prompt_masks
                     has_prompt_c = has_prompt
+                    occ_uncertain_c = occ_uncertain
 
                 # Frozen video teacher(s) forward (strictly no_grad, bf16; skipped cleanly after teacher_stop_frac)
                 teacher_out: Optional[Dict[str, torch.Tensor]] = None
@@ -4871,6 +4881,7 @@ def main() -> None:
                         seen_before=seen_before,
                         sup_loss_scale=sup_frac_t,
                         all_frame_loss_scale=(all_frac if n_chunks > 1 else None),
+                        occ_uncertain=occ_uncertain_c,
                     )
                     loss = loss_dict["loss"] * inv_ga
                     if cons_t1 is not None and consistency_loss_fn is not None and "obj_logits" in student_out:

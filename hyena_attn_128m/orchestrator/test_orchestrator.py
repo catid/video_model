@@ -264,3 +264,36 @@ def test_multi_teacher_cli_flags_and_dry_run() -> None:
         "facebook/dinov2-with-registers-large",
     ]
 
+
+def test_per_run_extra_env_override_and_home_guard() -> None:
+    cfg = load_distill_config(CLUSTER_DISTILL_YAML)
+    sw = resolve_slot(cfg, "work_a")
+    cmd, env, *_ = build_distill_runner_command(
+        run_id="r41_env_test",
+        slot_name=sw["slot"],
+        tier=sw["tier"],
+        host_name=sw["host"],
+        gpu_ids=sw["gpu_ids"],
+        master_port=sw["master_port"],
+        defaults=cfg["defaults"],
+        host_cfg=sw["host_cfg"],
+        config_rel_or_abs="configs/vid_vit5_s8_sprint_compic2_128m.yaml",
+        arch="vid_vit5_s8_sprint_compic2_orthrope_128m",
+        extra_env={"DISTILL_VOS_TRITON_SM120": "0"},
+    )
+    assert env["DISTILL_VOS_TRITON_SM120"] == "0"
+    assert "export DISTILL_VOS_TRITON_SM120=0" in cmd
+    with pytest.raises(ValueError, match="Forbidden storage path"):
+        build_distill_runner_command(
+            run_id="r41_env_bad",
+            slot_name=sw["slot"],
+            tier=sw["tier"],
+            host_name=sw["host"],
+            gpu_ids=sw["gpu_ids"],
+            master_port=sw["master_port"],
+            defaults=cfg["defaults"],
+            host_cfg=sw["host_cfg"],
+            extra_env={"TMPDIR": "/tmp/nope"},
+        )
+
+

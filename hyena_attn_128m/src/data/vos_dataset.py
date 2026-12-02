@@ -460,6 +460,10 @@ class VOSTrainClipDataset(Dataset):
     adaptive_source_aug: bool = False
     adaptive_source_aug_scales: Optional[Dict[str, Dict[str, float]]] = None
     temporal_boomerang_prob: float = 0.0
+    # Wave-27 long-horizon 6 fps defaults on class so `object.__new__(VOSTrainClipDataset)` stays compatible.
+    long_horizon_min_frames: int = 60
+    long_horizon_max_stride: int = 20
+    long_horizon_short_prob: float = 0.25
 
     def __init__(
         self,
@@ -519,6 +523,9 @@ class VOSTrainClipDataset(Dataset):
         temporal_boomerang_prob: float = 0.0,
         temporal_stride_mix: bool = False,
         temporal_stride_choices: Tuple[int, ...] = (1, 2, 3, 4),
+        long_horizon_min_frames: int = 60,
+        long_horizon_max_stride: int = 20,
+        long_horizon_short_prob: float = 0.25,
         autolabel_data_root: Optional[str | Path] = None,
         dataset_roots: Optional[Mapping[str, str | Path]] = None,
         verify_roots: bool = True,
@@ -726,6 +733,19 @@ class VOSTrainClipDataset(Dataset):
                 f"temporal_stride_choices must contain positive ints, got {temporal_stride_choices}"
             )
         self.temporal_stride_choices: Tuple[int, ...] = parsed_strides
+        self.long_horizon_min_frames = int(long_horizon_min_frames)
+        if self.long_horizon_min_frames < 2:
+            raise ValueError(
+                f"long_horizon_min_frames must be >= 2, got {long_horizon_min_frames}"
+            )
+        self.long_horizon_max_stride = int(long_horizon_max_stride)
+        if self.long_horizon_max_stride < 0:
+            raise ValueError(
+                f"long_horizon_max_stride must be >= 0, got {long_horizon_max_stride}"
+            )
+        self.long_horizon_short_prob = _validate_prob(
+            "long_horizon_short_prob", long_horizon_short_prob
+        )
         self.base_seed = int(seed)
         self._pread_pool = PreadFilePool(max_open_fds=64)
 
@@ -886,14 +906,57 @@ class VOSTrainClipDataset(Dataset):
         effective_shares = {ds_name: weight_by_ds[ds_name] / total_w for ds_name in present_ds}
         return weights, resolved_mult, effective_shares
 
+    @staticmethod
+    def _extract_video_fps(video: Mapping[str, Any]) -> Optional[float]:
+        """Return explicit finite clip FPS if provided in manifest metadata, else None."""
+        for key in ("fps", "effective_fps", "sample_fps"):
+            raw = video.get(key)
+            if raw is not None:
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(val) and val > 0.0:
+                    return val
+        return None
+
+    def _resolve_long_horizon_max_stride(self, video: Mapping[str, Any], n: int, t: int) -> int:
+        """Wave-27: Compute expanded long-horizon stride cap for long high-FPS clips (`n >= 60`).
+
+        Returns `0` (exact legacy behavior, zero extra RNG draws) whenever:
+          - Long-horizon scaling is disabled (`long_horizon_max_stride <= 0`), OR
+          - `n < long_horizon_min_frames` (default 60: all `<=32f` `v3_clean` clips stay bit-exact!), OR
+          - Clip is low-FPS (`<= 2.5 fps`, via explicit `fps` metadata or legacy `1.5 fps`
+            `reid__*` `v3_clean` naming when `fps` is omitted).
+        Otherwise returns `min(cap, (n - 1) // max(1, t - 1))` (with `cap <= 20`, proportionally
+        scaled if explicit intermediate FPS is present, defaulting to `20` at `>= 6 fps`).
+        """
+        lh_cap = int(self.long_horizon_max_stride)
+        if lh_cap <= 0 or n < int(self.long_horizon_min_frames) or t <= 1:
+            return 0
+        fps = self._extract_video_fps(video)
+        if fps is not None:
+            if fps <= 2.5:
+                return 0
+            fps_cap = max(5, int(round(5.0 * (fps / 1.5))))
+            lh_cap = min(lh_cap, fps_cap)
+        else:
+            vid_id = str(video.get("video_id") or "")
+            uid = str(video.get("uid") or "")
+            if vid_id.startswith("reid__") or uid.startswith("reid__") or "/reid__" in uid:
+                return 0
+        fit_cap = (n - 1) // max(1, t - 1)
+        return min(lh_cap, fit_cap)
+
     def _sample_var_stride_indices(
         self,
         n: int,
         t: int,
         non_empty: List[int],
         rng: random.Random,
+        long_horizon_max_stride: int = 0,
     ) -> List[int]:
-        """Wave-22 Pillar 4a: Non-uniform variable temporal jump sampling.
+        """Wave-22 Pillar 4a (+ Wave-27 long-horizon 6 fps scaling): Non-uniform temporal jump sampling.
 
         Preserves strict invariants:
           - ``len(indices) == t``
@@ -901,9 +964,9 @@ class VOSTrainClipDataset(Dataset):
           - Monotonic order (strictly increasing forward or strictly decreasing backward when a
             valid anchor has ``>= t - 1`` available span, with zero duplicate frames)
           - Supports two complementary patterns (50/50):
-              * Pattern A: Mixed per-step deltas ``d_i in {1..5}`` dynamically fit to available span.
+              * Pattern A: Mixed per-step deltas ``d_i`` dynamically fit to available span.
               * Pattern B: Burst-Jump-Reappearance (fine tracking steps interrupted by 1-2 large
-                leaps up to ``var_stride_max_jump``, working even on 19-frame ``autolabel_v2`` clips).
+                leaps up to ``var_stride_max_jump``, scaled for long high-FPS clips).
         """
         if not non_empty:
             non_empty = list(range(n))
@@ -938,15 +1001,30 @@ class VOSTrainClipDataset(Dataset):
                 return [min(anchor + i, n - 1) for i in range(t)]
             return [max(anchor - i, 0) for i in range(t)]
 
-        start = int(rng.choice(valid_anchors))
+        base_max_j = max(2, int(self.var_stride_max_jump))
+        lh_max = int(long_horizon_max_stride)
+        use_lh = (lh_max > 5) and (rng.random() >= float(self.long_horizon_short_prob))
+        if use_lh:
+            min_lh_avail = min((n - 1) // 2, max(m, (lh_max * m) // 2))
+            lh_anchors = [
+                i for i in valid_anchors if (((n - 1 - i) if not reverse else i) >= min_lh_avail)
+            ]
+            start = int(rng.choice(lh_anchors if lh_anchors else valid_anchors))
+        else:
+            start = int(rng.choice(valid_anchors))
         avail = (n - 1 - start) if not reverse else start
-        max_j = max(2, int(self.var_stride_max_jump))
+        max_j = max(base_max_j, min(56, lh_max * 3)) if use_lh else base_max_j
 
         if avail == m:
             deltas = [1] * m
         elif rng.random() < 0.5:
             # Pattern A: Non-uniform mixed step deltas fit cleanly within `avail`.
-            choices = tuple(min(d, max_j) for d in (1, 1, 2, 2, 3, 4, 5))
+            if use_lh:
+                mid1 = max(5, lh_max // 2)
+                mid2 = min(lh_max, max(mid1 + 1, (3 * lh_max) // 4))
+                choices = tuple(min(d, max_j) for d in (1, 2, 3, 4, mid1, mid2, lh_max))
+            else:
+                choices = tuple(min(d, max_j) for d in (1, 1, 2, 2, 3, 4, 5))
             deltas = [int(rng.choice(choices)) for _ in range(m)]
             excess = sum(deltas) - avail
             while excess > 0:
@@ -958,7 +1036,8 @@ class VOSTrainClipDataset(Dataset):
                 excess -= 1
         else:
             # Pattern B: Burst-Jump-Reappearance (slow tracking -> sudden large leap -> re-acquire).
-            deltas = [int(rng.choice((1, 1, 2))) for _ in range(m)]
+            base_steps = (1, 2, 3, 4) if use_lh else (1, 1, 2)
+            deltas = [int(rng.choice(base_steps)) for _ in range(m)]
             excess = sum(deltas) - avail
             while excess > 0:
                 reducible = [k for k, d in enumerate(deltas) if d > 1]
@@ -975,7 +1054,8 @@ class VOSTrainClipDataset(Dataset):
                 for j_pos in cand_pos[:n_jumps]:
                     room = min(max_j - deltas[j_pos], slack)
                     if room >= 2:
-                        add_j = rng.randint(2, room)
+                        lo_j = max(2, room // 4) if use_lh else 2
+                        add_j = rng.randint(lo_j, room)
                         deltas[j_pos] += add_j
                         slack -= add_j
 
@@ -1122,14 +1202,17 @@ class VOSTrainClipDataset(Dataset):
         if eff_boom > 0.0 and rng.random() < eff_boom:
             return self._sample_boomerang_indices(n, t, non_empty, rng)
 
+        lh_max = self._resolve_long_horizon_max_stride(video, n, t)
+
         eff_var_stride = self._eff_aug_prob("var_stride_prob", self.var_stride_prob, ds_name)
         if eff_var_stride > 0.0 and rng.random() < eff_var_stride:
-            return self._sample_var_stride_indices(n, t, non_empty, rng)
+            return self._sample_var_stride_indices(n, t, non_empty, rng, long_horizon_max_stride=lh_max)
 
         if self.temporal_stride_mix:
-            # Multi-stride mixture strictly over `temporal_stride_choices` (default {1, 2, 3, 4}),
-            # capped to video length `n`, preserving monotonic ordering & strict frame-0 visibility
-            # (indices[0] is ALWAYS in `non_empty` and avoids tail-clamping duplicates when n >= t).
+            # Multi-stride mixture over `temporal_stride_choices` (default {1, 2, 3, 4}),
+            # automatically expanded on long high-FPS clips (`n >= 60`, e.g. 6 fps F3/SA-V/LVOS/Pillar B)
+            # to cover BOTH smooth short motion (1..4) AND long-horizon occlusion spans (5..lh_max),
+            # while staying bit-for-bit identical on `<60f` and `1.5 fps` (`reid__*`) `v3_clean` clips.
             if not non_empty:
                 non_empty = list(range(n))
             reverse = rng.random() < self.reverse_prob
@@ -1141,26 +1224,69 @@ class VOSTrainClipDataset(Dataset):
                     return [i for i in non_empty if i + req <= n - 1]
                 return [i for i in non_empty if i - req >= 0]
 
-            eligible: List[Tuple[int, List[int]]] = []
-            for s in self.temporal_stride_choices:
-                anc = _anchors_for(s, reverse)
-                if anc:
-                    eligible.append((s, anc))
-            if not eligible:
-                rev_alt = not reverse
+            base_max = self.temporal_stride_choices[-1]
+            if base_max > 1 and lh_max > base_max:
+                long_strides = range(base_max + 1, lh_max + 1)
+                short_elig: List[Tuple[int, List[int]]] = []
+                long_elig: List[Tuple[int, List[int]]] = []
                 for s in self.temporal_stride_choices:
-                    anc = _anchors_for(s, rev_alt)
+                    anc = _anchors_for(s, reverse)
+                    if anc:
+                        short_elig.append((s, anc))
+                for s in long_strides:
+                    anc = _anchors_for(s, reverse)
+                    if anc:
+                        long_elig.append((s, anc))
+                if not short_elig and not long_elig:
+                    rev_alt = not reverse
+                    for s in self.temporal_stride_choices:
+                        anc = _anchors_for(s, rev_alt)
+                        if anc:
+                            short_elig.append((s, anc))
+                    for s in long_strides:
+                        anc = _anchors_for(s, rev_alt)
+                        if anc:
+                            long_elig.append((s, anc))
+                    if short_elig or long_elig:
+                        reverse = rev_alt
+
+                if short_elig or long_elig:
+                    if short_elig and long_elig:
+                        sp_f = float(self.long_horizon_short_prob)
+                        eff_sp = (
+                            sp_f
+                            if (sp_f <= 0.0 or sp_f >= 1.0)
+                            else max(sp_f, len(short_elig) / (len(short_elig) + 3.0 * len(long_elig)))
+                        )
+                        pool = short_elig if (rng.random() < eff_sp) else long_elig
+                    else:
+                        pool = long_elig if long_elig else short_elig
+                    stride, valid_anchors = rng.choice(pool)
+                    start = rng.choice(valid_anchors)
+                    if not reverse:
+                        return [start + i * stride for i in range(t)]
+                    return [start - i * stride for i in range(t)]
+            else:
+                eligible: List[Tuple[int, List[int]]] = []
+                for s in self.temporal_stride_choices:
+                    anc = _anchors_for(s, reverse)
                     if anc:
                         eligible.append((s, anc))
-                if eligible:
-                    reverse = rev_alt
+                if not eligible:
+                    rev_alt = not reverse
+                    for s in self.temporal_stride_choices:
+                        anc = _anchors_for(s, rev_alt)
+                        if anc:
+                            eligible.append((s, anc))
+                    if eligible:
+                        reverse = rev_alt
 
-            if eligible:
-                stride, valid_anchors = rng.choice(eligible)
-                start = rng.choice(valid_anchors)
-                if not reverse:
-                    return [start + i * stride for i in range(t)]
-                return [start - i * stride for i in range(t)]
+                if eligible:
+                    stride, valid_anchors = rng.choice(eligible)
+                    start = rng.choice(valid_anchors)
+                    if not reverse:
+                        return [start + i * stride for i in range(t)]
+                    return [start - i * stride for i in range(t)]
 
             # Short-video fallback (n < t or all visible frames mid-clip): preserve frame-0 visibility
             # and monotonic ordering while choosing the direction with maximum real frame coverage.
@@ -1172,6 +1298,43 @@ class VOSTrainClipDataset(Dataset):
             if not reverse:
                 return [min(anchor + i, n - 1) for i in range(t)]
             return [max(anchor - i, 0) for i in range(t)]
+
+        if self.max_stride > 1 and lh_max > self.max_stride:
+            if not non_empty:
+                non_empty = list(range(n))
+            reverse = rng.random() < self.reverse_prob
+            span_steps = max(t - 1, 0)
+
+            def _anchors_lh(s: int, rev: bool) -> List[int]:
+                req = s * span_steps
+                if not rev:
+                    return [i for i in non_empty if i + req <= n - 1]
+                return [i for i in non_empty if i - req >= 0]
+
+            short_elig = [(s, anc) for s in range(1, self.max_stride + 1) if (anc := _anchors_lh(s, reverse))]
+            long_elig = [(s, anc) for s in range(self.max_stride + 1, lh_max + 1) if (anc := _anchors_lh(s, reverse))]
+            if not short_elig and not long_elig:
+                rev_alt = not reverse
+                short_elig = [(s, anc) for s in range(1, self.max_stride + 1) if (anc := _anchors_lh(s, rev_alt))]
+                long_elig = [(s, anc) for s in range(self.max_stride + 1, lh_max + 1) if (anc := _anchors_lh(s, rev_alt))]
+                if short_elig or long_elig:
+                    reverse = rev_alt
+            if short_elig or long_elig:
+                if short_elig and long_elig:
+                    sp_f = float(self.long_horizon_short_prob)
+                    eff_sp = (
+                        sp_f
+                        if (sp_f <= 0.0 or sp_f >= 1.0)
+                        else max(sp_f, len(short_elig) / (len(short_elig) + 3.0 * len(long_elig)))
+                    )
+                    pool = short_elig if (rng.random() < eff_sp) else long_elig
+                else:
+                    pool = long_elig if long_elig else short_elig
+                stride, valid_anchors = rng.choice(pool)
+                start = rng.choice(valid_anchors)
+                if not reverse:
+                    return [start + i * stride for i in range(t)]
+                return [start - i * stride for i in range(t)]
 
         max_useful_stride = max(1, (n - 1) // max(t - 1, 1) + 1)
         stride = rng.randint(1, min(self.max_stride, max_useful_stride))
@@ -1479,6 +1642,7 @@ class VOSTrainClipDataset(Dataset):
         rng: random.Random,
         vid_idx: Optional[int] = None,
         dataset_name: Optional[str] = None,
+        out_synthetic_oids: Optional[set[int]] = None,
     ) -> Tuple[torch.Tensor, np.ndarray, Optional[int]]:
         """Clip-consistent geometric + photometric augmentations with strict NEAREST mask resizing.
 
@@ -1691,6 +1855,9 @@ class VOSTrainClipDataset(Dataset):
         eff_priority_oid = roi_oid if placed_roi else None
         eff_copy_paste = self._eff_aug_prob("copy_paste_prob", self.copy_paste_prob, dataset_name)
         if eff_copy_paste > 0.0:
+            pre_cp_present: Optional[np.ndarray] = None
+            if out_synthetic_oids is not None:
+                pre_cp_present = np.bincount(raw_masks.ravel(), minlength=256) > 0
             cropped_rgbs_np, raw_masks, eff_priority_oid = self._apply_cross_video_copy_paste(
                 cropped_rgbs_np=cropped_rgbs_np,
                 raw_masks=raw_masks,
@@ -1699,6 +1866,11 @@ class VOSTrainClipDataset(Dataset):
                 rng=rng,
                 eff_prob=eff_copy_paste,
             )
+            if pre_cp_present is not None and out_synthetic_oids is not None:
+                post_cp_present = np.bincount(raw_masks.ravel(), minlength=256) > 0
+                for oid_cand in range(1, 255):
+                    if post_cp_present[oid_cand] and not pre_cp_present[oid_cand]:
+                        out_synthetic_oids.add(oid_cand)
         if self.synth_occlusion_prob > 0.0:
             cropped_rgbs_np, raw_masks, eff_priority_oid = self._apply_synthetic_midclip_occlusion(
                 cropped_rgbs_np=cropped_rgbs_np,
@@ -3409,7 +3581,9 @@ class VOSTrainClipDataset(Dataset):
         vroot: Path = video["_resolved_root"]
 
         frame_indices = self._sample_frame_indices(video, rng)
+        tar_occ_unc: Optional[np.ndarray] = None
         if video.get("storage") == "ustar_tar":
+            tar_occ_buf: List[np.ndarray] = []
             rgb_list, mask_list, _, _ = load_tar_clip_rgb_and_masks(
                 self._pread_pool,
                 video,
@@ -3419,7 +3593,10 @@ class VOSTrainClipDataset(Dataset):
                 rng=rng,
                 allow_void_ignore=True,
                 val_mode=False,
+                out_occ_uncertain=tar_occ_buf,
             )
+            if tar_occ_buf:
+                tar_occ_unc = tar_occ_buf[0]
         else:
             rgb_list = []
             mask_list = []
@@ -3429,8 +3606,14 @@ class VOSTrainClipDataset(Dataset):
                 mask_list.append(_read_mask_uint8(resolve_frame_file(vroot, f_meta["mask_rel"])))
 
         ds_name = str(video.get("dataset", "unknown"))
+        synthetic_oids: set[int] = set()
         frames_tensor, raw_masks, priority_oid = self._apply_paired_augmentations(
-            rgb_list, mask_list, rng, vid_idx=vid_idx, dataset_name=ds_name
+            rgb_list,
+            mask_list,
+            rng,
+            vid_idx=vid_idx,
+            dataset_name=ds_name,
+            out_synthetic_oids=synthetic_oids,
         )
 
         # Select up to max_objects present in the cropped clip (strictly excluding void label 255!)
@@ -3454,6 +3637,7 @@ class VOSTrainClipDataset(Dataset):
         prompt_masks = torch.zeros((t_len, k_max, h, w), dtype=torch.float32)
         has_prompt = torch.zeros((t_len, k_max), dtype=torch.bool)
         valid_objects = torch.zeros((k_max,), dtype=torch.bool)
+        occ_uncertain = torch.zeros((t_len, k_max), dtype=torch.bool)
 
         claimed_prompt: Optional[np.ndarray] = None
         slot_idx = 0
@@ -3495,6 +3679,14 @@ class VOSTrainClipDataset(Dataset):
                 claimed_prompt[first_t] |= prompt_bin
             prompt_masks[first_t, slot_idx] = torch.from_numpy(prompt_bin.astype(np.float32))
             target_masks[torch.from_numpy(obj_bin)] = slot_idx + 1
+            if (
+                tar_occ_unc is not None
+                and raw_oid not in synthetic_oids
+                and 1 <= raw_oid <= tar_occ_unc.shape[1]
+            ):
+                occ_uncertain[:, slot_idx] = torch.from_numpy(
+                    tar_occ_unc[:, raw_oid - 1] & (per_frame_area == 0)
+                )
             slot_idx += 1
 
         void_mask = raw_masks == 255
@@ -3511,6 +3703,7 @@ class VOSTrainClipDataset(Dataset):
             "prompt_masks": prompt_masks,
             "has_prompt": has_prompt,
             "valid_objects": valid_objects,
+            "occ_uncertain": occ_uncertain,
             "uid": str(video.get("uid", f"vid_{vid_idx}")),
             "dataset": str(video.get("dataset", "unknown")),
         }

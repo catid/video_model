@@ -1,8 +1,10 @@
 """Wave-26 Blackwell `sm_120` Lossless Triton Kernels: Fused NHWC `GroupNorm (+ GELU)` & `S18-P1` `dw2d_dw`.
 
 Design invariants:
-- Strictly opt-in / auto-gated (`DISTILL_VOS_TRITON_SM120=auto|1|0`, default `auto`) with
-  100% exact PyTorch fallback on CPU or ineligible shapes/dtypes.
+- Strictly opt-in / auto-gated (`DISTILL_VOS_TRITON_SM120=auto|1|0`, default `auto`, plus
+  `DISTILL_VOS_TRITON_DWCONV=auto|1|0`, default `auto` which gates `TritonDWConv2d` OFF on
+  `PyTorch >= 2.14` where native `F.conv2d` is `2.6x-3.2x` faster while keeping `FusedGNGELU` ON)
+  with 100% exact PyTorch fallback on CPU or ineligible shapes/dtypes.
 - Preserves exact `nn.GroupNorm` spatial mean-centering & anchor-shifted FP32 Block-Welford
   statistics (ZERO `RMSNorm2D`, ZERO `use_quack`, zero catastrophic cancellation at `|mean|=1e5`).
 - Strict FP32 mean/var, `dz` (`[A05]`), and `dw`/`db` accumulators (ZERO silent BF16 downcasts
@@ -50,6 +52,39 @@ _CODE_TO_DTYPE: dict[int, torch.dtype] = {v: k for k, v in _DTYPE_TO_CODE.items(
 
 _TRITON_SM120_OVERRIDE: Optional[bool] = None
 _TRITON_GN_ALLOW_NCHW_OVERRIDE: Optional[bool] = None
+_TRITON_DWCONV_OVERRIDE: Optional[bool] = None
+
+
+def _parse_torch_major_minor(version_str: str) -> Tuple[int, int]:
+    """Parse leading `(major, minor)` integers from `torch.__version__` (e.g. `'2.14.0+cu132' -> (2, 14)`)."""
+    parts = str(version_str).strip().split(".")
+    nums: list[int] = []
+    for part in parts[:2]:
+        digits = []
+        for ch in part:
+            if ch.isdigit():
+                digits.append(ch)
+            else:
+                break
+        if not digits:
+            return (0, 0)
+        nums.append(int("".join(digits)))
+    if len(nums) < 2:
+        return (0, 0)
+    return (nums[0], nums[1])
+
+
+def _default_triton_dwconv_auto(version_str: Optional[str] = None) -> bool:
+    """Default `DISTILL_VOS_TRITON_DWCONV=auto` policy.
+
+    On `PyTorch >= 2.14` (e.g. `2.14.0+cu132`), native `F.conv2d` beats `TritonDWConv2d` by
+    `2.6x-3.2x` on NHWC depthwise shapes while `FusedGNGELU` retains its `-26 ms/step` and
+    `-1.28G` VRAM win on `CL=1`; hence `auto` defaults `TritonDWConv2d` OFF on `PyTorch >= 2.14`
+    (and ON on parseable `PyTorch < 2.14`).
+    """
+    ver = torch.__version__ if version_str is None else str(version_str)
+    mm = _parse_torch_major_minor(ver)
+    return mm != (0, 0) and mm < (2, 14)
 
 
 def _parse_env_bool(name: str, default: bool) -> bool:
@@ -63,17 +98,34 @@ def _parse_env_bool(name: str, default: bool) -> bool:
     return default
 
 
-# Cached at import time so `is_triton_sm120_enabled()` never calls `os.environ.get()`
-# inside a `torch.compile(fullgraph=True)` trace (0 Dynamo graph breaks!).
+def _parse_env_auto_bool(name: str, auto_default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw or raw == "auto":
+        return bool(auto_default)
+    if raw in ("1", "true", "on", "yes", "enabled"):
+        return True
+    if raw in ("0", "false", "off", "no", "disabled"):
+        return False
+    return bool(auto_default)
+
+
+# Cached at import time so `is_triton_sm120_enabled()` / `is_triton_dwconv_enabled()` never call
+# `os.environ.get()` inside a `torch.compile(fullgraph=True)` trace (0 Dynamo graph breaks!).
 _TRITON_SM120_ENV_ENABLED: bool = _parse_env_bool("DISTILL_VOS_TRITON_SM120", True)
 _TRITON_GN_ALLOW_NCHW_ENV: bool = _parse_env_bool("DISTILL_VOS_TRITON_GN_ALLOW_NCHW", False)
+_TRITON_DWCONV_ENV_ENABLED: bool = _parse_env_auto_bool(
+    "DISTILL_VOS_TRITON_DWCONV", _default_triton_dwconv_auto()
+)
 
 
 def refresh_triton_sm120_env() -> None:
-    """Re-read `DISTILL_VOS_TRITON_SM120*` environment variables outside compiled traces."""
-    global _TRITON_SM120_ENV_ENABLED, _TRITON_GN_ALLOW_NCHW_ENV
+    """Re-read `DISTILL_VOS_TRITON_*` environment variables outside compiled traces."""
+    global _TRITON_SM120_ENV_ENABLED, _TRITON_GN_ALLOW_NCHW_ENV, _TRITON_DWCONV_ENV_ENABLED
     _TRITON_SM120_ENV_ENABLED = _parse_env_bool("DISTILL_VOS_TRITON_SM120", True)
     _TRITON_GN_ALLOW_NCHW_ENV = _parse_env_bool("DISTILL_VOS_TRITON_GN_ALLOW_NCHW", False)
+    _TRITON_DWCONV_ENV_ENABLED = _parse_env_auto_bool(
+        "DISTILL_VOS_TRITON_DWCONV", _default_triton_dwconv_auto()
+    )
 
 
 def set_triton_sm120_enabled(enabled: Optional[bool]) -> None:
@@ -88,11 +140,31 @@ def set_triton_gn_allow_nchw(allow: Optional[bool]) -> None:
     _TRITON_GN_ALLOW_NCHW_OVERRIDE = None if allow is None else bool(allow)
 
 
+def set_triton_dwconv_enabled(enabled: Optional[bool]) -> None:
+    """Override `TritonDWConv2d` / `dwconv2d_s18` dispatch (`None` restores cached env flag)."""
+    global _TRITON_DWCONV_OVERRIDE
+    _TRITON_DWCONV_OVERRIDE = None if enabled is None else bool(enabled)
+
+
 def is_triton_sm120_enabled() -> bool:
     """Return True iff Wave-26 Triton `sm_120` kernels are enabled (compile-safe pure bool read)."""
     if _TRITON_SM120_OVERRIDE is not None:
         return bool(_TRITON_SM120_OVERRIDE)
     return bool(_TRITON_SM120_ENV_ENABLED)
+
+
+def is_triton_dwconv_enabled() -> bool:
+    """Return True iff `TritonDWConv2d` / `dwconv2d_s18` custom-op dispatch is enabled (compile-safe).
+
+    Respects the master `DISTILL_VOS_TRITON_SM120` kill-switch first, then the independent
+    `DISTILL_VOS_TRITON_DWCONV` (`auto|1|0`) toggle so `FusedGNGELU` can stay ON while
+    `TritonDWConv2d` defaults OFF on `PyTorch >= 2.14`.
+    """
+    if not is_triton_sm120_enabled():
+        return False
+    if _TRITON_DWCONV_OVERRIDE is not None:
+        return bool(_TRITON_DWCONV_OVERRIDE)
+    return bool(_TRITON_DWCONV_ENV_ENABLED)
 
 
 def _is_triton_gn_allow_nchw() -> bool:
@@ -1884,7 +1956,7 @@ def dwconv2d_s18(
         and int(padding) == (k // 2)
         and x.dtype in _DTYPE_TO_CODE
         and out_dtype in _DTYPE_TO_CODE
-        and (force_custom_op or (is_triton_sm120_enabled() and _HAS_TRITON and x.is_cuda))
+        and (force_custom_op or (is_triton_dwconv_enabled() and _HAS_TRITON and x.is_cuda))
     )
     if not use_op:
         return F.conv2d(x, weight, bias, stride=1, padding=int(padding), dilation=1, groups=c)
@@ -1920,7 +1992,7 @@ class TritonDWConv2d(nn.Conv2d):
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if (
             self._dw2d_s18_eligible
-            and is_triton_sm120_enabled()
+            and is_triton_dwconv_enabled()
             and _HAS_TRITON
             and input.is_cuda
             and input.ndim == 4
